@@ -32,6 +32,7 @@
 | MEV 套利（Base 同链 DEX 原子套利：执行合约、热钱包、发送与结清、页面启用与 `--set-mev`） | [docs/mev.md](docs/mev.md) |
 | 资金费组合（多所多账户资金费套利：采集、求解、路径规划、模拟盘） | [docs/fundingbook.md](docs/fundingbook.md) |
 | 行情监控（含海力士溢价监控与告警） | [docs/monitor.md](docs/monitor.md) |
+| Apyx 监控（`apxUSD`、`apyUSD`、Curve 双池、Morpho 池与脱锚比率） | [docs/apyx.md](docs/apyx.md) |
 | 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](docs/chain-arb.md) |
 | EQN 快讯、行情监控「异动行情」页签 | [docs/news.md](docs/news.md) |
 | Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](docs/var-screener.md) |

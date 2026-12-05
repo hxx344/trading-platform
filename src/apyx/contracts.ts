@@ -1,0 +1,111 @@
+// 以太坊主网 Apyx 2.0 监控常量与公开只读数据源配置（docs/apyx.md）。
+// 全程只读公开链上状态与行情，不包含任何私钥或账户凭据。
+
+export const APYX_CONTRACTS = {
+  apxUsd: '0x98A878b1Cd98131B271883B390f68D2c90674665',
+  apyUsd: '0x38EEb52F0771140d10c4E9A9a72349A329Fe8a6A',
+  usdc: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+  crOracle: '0x2037a5Eb67aa9B2FBF50042B724D8c4dB80F23b4',
+  strcOracle: '0xf4d2076277fff631EFC4385Ab36b1f7734218d23',
+  curveApxUsdc: '0x6F63deEDc9870D6c16FC644C6654748352cdc87c',
+  curveApyApx: '0xe41be7B340f7c2EDA4DA1e99b42Ee1b228b526b7',
+  morphoBlue: '0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb',
+  multicall3: '0xcA11bde05977b3631167028862bE2a173976CA11',
+} as const;
+
+export const APYX_DECIMALS = {
+  apxUsd: 18,
+  apyUsd: 18,
+  usdc: 6,
+  oracle: 8,
+} as const;
+
+/** Morpho Blue 核心市场 bytes32 ID，供主网直读 market(bytes32) 兜底（防止 GraphQL 退场或故障）。 */
+export const MORPHO_CORE_MARKETS = [
+  {
+    marketId: '0x9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291',
+    label: 'apyUSD / USDC',
+    collateralSymbol: 'apyUSD',
+    collateralAddress: APYX_CONTRACTS.apyUsd,
+    collateralDecimals: APYX_DECIMALS.apyUsd,
+    loanSymbol: 'USDC',
+    loanAddress: APYX_CONTRACTS.usdc,
+    loanDecimals: APYX_DECIMALS.usdc,
+    lltv: 0.86,
+  },
+  {
+    marketId: '0xe23380494e365453f72f736f2d941959ae945773eb67a06cf4f538c7c4201264',
+    label: 'apyUSD / apxUSD',
+    collateralSymbol: 'apyUSD',
+    collateralAddress: APYX_CONTRACTS.apyUsd,
+    collateralDecimals: APYX_DECIMALS.apyUsd,
+    loanSymbol: 'apxUSD',
+    loanAddress: APYX_CONTRACTS.apxUsd,
+    loanDecimals: APYX_DECIMALS.apxUsd,
+    lltv: 0.86,
+  },
+] as const;
+
+export const DEFAULT_ETH_RPC_URLS = [
+  'https://ethereum-rpc.publicnode.com',
+  'https://eth.llamarpc.com',
+  'https://1rpc.io/eth',
+  'https://eth.drpc.org',
+] as const;
+
+export const MORPHO_GRAPHQL_URL = 'https://blue-api.morpho.org/graphql';
+export const BINANCE_FAPI_BASE = 'https://fapi.binance.com';
+
+/** Curve 深度与滑点探测档位（美元/等值名义金额）；现货探针 1,000 以避开 0 舍入与过小尘埃。 */
+export const CURVE_SPOT_PROBE_UNITS = 1_000;
+export const CURVE_DEPTH_TIERS = [10_000, 100_000, 500_000] as const;
+
+/** 基于 2026-07-30 至 12-05 共 128 天主网历史统计的比率参考带与休市估算参数。 */
+export const APYX_REFERENCE = {
+  peg: 1.0,
+  calmMedian: 0.9896,
+  median128d: 0.9865,
+  stressMedian: 0.9775,
+  p5Dip: 0.9432,
+  dipTrigger: 0.94,
+  extremeDip: 0.92,
+  offHoursBeta: 0.8,
+  oracleOffHoursMs: 2 * 3_600_000,
+} as const;
+
+export function normalizeAddress(address: string): string {
+  return address.trim().toLowerCase();
+}
+
+export function rpcEndpointLabel(url: string, isCustom = false): string {
+  if (isCustom) return 'custom-rpc';
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return 'rpc';
+  }
+}
+
+/**
+ * 解析公开以太坊 RPC 列表：可选环境覆盖仅接受 https:// URL，
+ * 避免向非加密地址或本地服务发起请求，且对外日志只输出脱敏标签。
+ */
+export function resolveEthRpcUrls(envUrl = process.env.APYX_ETH_RPC_URL): { urls: string[]; customUrl: string | null } {
+  let customUrl: string | null = null;
+  if (typeof envUrl === 'string' && envUrl.trim()) {
+    try {
+      const parsed = new URL(envUrl.trim());
+      if (parsed.protocol === 'https:' && parsed.hostname) {
+        customUrl = parsed.toString();
+      }
+    } catch {
+      customUrl = null;
+    }
+  }
+  const urls: string[] = [];
+  if (customUrl) urls.push(customUrl);
+  for (const url of DEFAULT_ETH_RPC_URLS) {
+    if (!urls.includes(url)) urls.push(url);
+  }
+  return { urls, customUrl };
+}

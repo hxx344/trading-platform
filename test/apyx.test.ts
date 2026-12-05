@@ -1,0 +1,857 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { AbiCoder, Interface } from 'ethers';
+import { APYX_CONTRACTS, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
+import { buildPreviousOracleRoundIds, createApyxFeed } from '../src/apyx/feed.ts';
+import { classifyRatioZone, computeApyxRatios, computeOffHoursAnchor } from '../src/apyx/model.ts';
+import { createApyxMorphoClient } from '../src/apyx/morpho.ts';
+import { createApyxRpcClient } from '../src/apyx/rpc.ts';
+import { createApyxStore, downsampleMinMax } from '../src/apyx/store.ts';
+import { createApyxStrcClient } from '../src/apyx/strc.ts';
+import type { PerpetualQuote } from '../src/vendor/perpetual-types.ts';
+
+const mc3Iface = new Interface([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) view returns ((bool success, bytes returnData)[])',
+]);
+const coder = AbiCoder.defaultAbiCoder();
+
+const u256 = (v: bigint): string => coder.encode(['uint256'], [v]);
+const addr = (a: string): string => coder.encode(['address'], [a]);
+const roundData = (roundId: bigint, answer: bigint, updatedAt: bigint): string =>
+  coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [roundId, answer, updatedAt - 10n, updatedAt, roundId]);
+const morphoMarket = (supply: bigint, borrow: bigint, updatedAt: bigint): string =>
+  coder.encode(['uint128', 'uint128', 'uint128', 'uint128', 'uint128', 'uint128'], [supply, supply, borrow, borrow, updatedAt, 0n]);
+
+function buildMockSnapshotReturn(opts: {
+  revert500k?: boolean;
+  wrongCoins?: boolean;
+  crRoundId?: bigint;
+  crAnswer?: bigint;
+  crUpdatedSec?: bigint;
+} = {}): string {
+  const nowSec = opts.crUpdatedSec ?? 1_775_375_531n;
+  const roundId = opts.crRoundId ?? ((1n << 64n) | 791n);
+  const crAnswer = opts.crAnswer ?? 88_841_400n;
+  const results: { success: boolean; returnData: string }[] = [
+    { success: true, returnData: u256(24_811_595n) }, // blockNumber
+    { success: true, returnData: u256(nowSec + 60n) }, // blockTimestamp
+    { success: true, returnData: u256(70_000_000n * 10n ** 18n) }, // apxTotalSupply
+    { success: true, returnData: u256(40_000_000n * 10n ** 18n) }, // apyTotalSupply
+    { success: true, returnData: u256(58_784_000n * 10n ** 18n) }, // apyTotalAssets
+    { success: true, returnData: u256(1_469_600_000_000_000_000n) }, // convertToAssets(1e18) = 1.4696
+    { success: true, returnData: roundData(roundId, crAnswer, nowSec) }, // crOracle
+    { success: true, returnData: roundData((1n << 64n) | 50n, 8_710_040_000n, nowSec - 3600n) }, // strcOracle 87.1004
+    { success: true, returnData: u256(27_800_000n * 10n ** 18n) }, // morpho apyUSD
+    { success: true, returnData: u256(1_810_000n * 10n ** 18n) }, // morpho apxUSD
+    { success: true, returnData: u256(176_500_000n * 10n ** 6n) }, // morpho USDC
+    // Curve 1: apxUSD/USDC
+    { success: true, returnData: addr(opts.wrongCoins ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd) },
+    { success: true, returnData: addr(opts.wrongCoins ? APYX_CONTRACTS.apxUsd : APYX_CONTRACTS.usdc) },
+    { success: true, returnData: u256(2_200_000n * 10n ** 18n) }, // apxUSD bal
+    { success: true, returnData: u256(1_800_000n * 10n ** 6n) }, // USDC bal
+    { success: true, returnData: u256(1_176_470_588_235_294_117_647n) }, // buy 1000 USDC -> 1176.47 apx (0.85)
+    { success: true, returnData: u256(849_000_000n) }, // sell 1000 apx -> 849 USDC (0.849)
+    // tiers 10k / 100k / 500k
+    { success: true, returnData: u256(11_750_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(8_480_000_000n) },
+    { success: true, returnData: u256(116_000_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(84_000_000_000n) },
+    { success: !opts.revert500k, returnData: opts.revert500k ? '0x' : u256(550_000_000_000_000_000_000_000n) },
+    { success: !opts.revert500k, returnData: opts.revert500k ? '0x' : u256(400_000_000_000n) },
+    // Curve 2: apyUSD/apxUSD
+    { success: true, returnData: addr(APYX_CONTRACTS.apyUsd) },
+    { success: true, returnData: addr(APYX_CONTRACTS.apxUsd) },
+    { success: true, returnData: u256(1_000_000n * 10n ** 18n) },
+    { success: true, returnData: u256(1_200_000n * 10n ** 18n) },
+    { success: true, returnData: u256(689_655_172_413_793_103_448n) }, // buy 1000 apx -> 689.655 apy (1.45)
+    { success: true, returnData: u256(1_448_000_000_000_000_000_000n) }, // sell 1000 apy -> 1448 apx (1.448)
+    { success: true, returnData: u256(6_890_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(14_460_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(68_000_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(143_500_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(330_000_000_000_000_000_000_000n) },
+    { success: true, returnData: u256(700_000_000_000_000_000_000_000n) },
+    // Morpho core markets (2)
+    { success: true, returnData: morphoMarket(25_000_000_000_000n, 24_750_000_000_000n, nowSec) }, // 25M USDC, 99% util
+    { success: true, returnData: morphoMarket(3_000_000n * 10n ** 18n, 2_400_000n * 10n ** 18n, nowSec) }, // 3M apxUSD, 80% util
+  ];
+  return mc3Iface.encodeFunctionResult('aggregate3', [results]);
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+test('resolveEthRpcUrls 仅接受 https 覆盖并对自定义节点脱敏', () => {
+  const rejected = resolveEthRpcUrls('http://127.0.0.1:8545');
+  assert.equal(rejected.customUrl, null);
+  const ok = resolveEthRpcUrls('https://eth-mainnet.example.invalid/v2/secret-key-123');
+  assert.equal(ok.customUrl, 'https://eth-mainnet.example.invalid/v2/secret-key-123');
+  assert.equal(ok.urls[0], ok.customUrl);
+});
+
+test('RPC Multicall3 正常解码、$500k 局部回退、币种校验与 429 故障切换脱敏', async () => {
+  const secretUrl = 'https://secret.example.invalid/v2/MY_SECRET_KEY';
+  const backupUrl = 'https://backup.example.invalid';
+  const calls: string[] = [];
+  let t = 1_775_376_000_000;
+
+  const client = createApyxRpcClient({
+    urls: [secretUrl, backupUrl],
+    customUrl: secretUrl,
+    now: () => t,
+    fetchImpl: async url => {
+      calls.push(url);
+      if (url === secretUrl) {
+        return new Response('rate limit', { status: 429, headers: { 'retry-after': '30' } });
+      }
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ revert500k: true }) });
+    },
+  });
+
+  const snap = await client.fetchOnchainSnapshot();
+  assert.deepEqual(calls, [secretUrl, backupUrl]);
+  assert.equal(snap.endpointLabel, 'backup.example.invalid');
+  assert.equal(snap.blockNumber, 24_811_595);
+  assert.equal(snap.cappedCr, 0.888414);
+  assert.equal(snap.apyVaultRate, 1.4696);
+  assert.equal(snap.curves.apxUsdc.coinsVerified, true);
+  assert.equal(snap.curves.apxUsdc.tiers[0]!.buyAvailable, true);
+  assert.equal(snap.curves.apxUsdc.tiers[2]!.buyAvailable, false);
+  assert.equal(snap.curves.apxUsdc.tiers[2]!.sellAvailable, false);
+  assert.ok(snap.curves.apxUsdc.tiers[2]!.buyReason?.includes('流动性不足'));
+  assert.equal(snap.morphoCoreMarkets.size, 2);
+
+  // 冷却期间优先跳过 429 的 secretUrl
+  calls.length = 0;
+  t += 10_000;
+  await client.fetchOnchainSnapshot();
+  assert.deepEqual(calls, [backupUrl]);
+
+  // 两个节点都失败时，报错不包含自定义 RPC 的密钥路径
+  const failClient = createApyxRpcClient({
+    urls: [secretUrl],
+    customUrl: secretUrl,
+    fetchImpl: async () => new Response('err', { status: 500 }),
+  });
+  await assert.rejects(
+    () => failClient.fetchOnchainSnapshot(),
+    (err: Error) => {
+      assert.ok(err.message.includes('custom-rpc'));
+      assert.ok(!err.message.includes('MY_SECRET_KEY'));
+      return true;
+    },
+  );
+
+  // coins(0)/coins(1) 不匹配时拒绝返回伪造价格
+  const badCoinsClient = createApyxRpcClient({
+    urls: [backupUrl],
+    fetchImpl: async () => jsonResponse({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ wrongCoins: true }) }),
+  });
+  const badSnap = await badCoinsClient.fetchOnchainSnapshot();
+  assert.equal(badSnap.curves.apxUsdc.coinsVerified, false);
+  assert.equal(badSnap.curves.apxUsdc.spotMidPrice, null);
+});
+
+test('Morpho GraphQL 解析与故障时自动切回链上核心市场兜底', async () => {
+  const onchainCore = new Map([
+    [MORPHO_CORE_MARKETS[0].marketId.toLowerCase(), {
+      totalSupplyAssets: 25_000_000_000_000n,
+      totalSupplyShares: 25_000_000_000_000n,
+      totalBorrowAssets: 24_750_000_000_000n,
+      totalBorrowShares: 24_750_000_000_000n,
+      lastUpdate: 1_775_375_600n,
+      fee: 0n,
+    }],
+  ]);
+  const spots = { apxSpotMid: 0.85, apyInApxMid: 1.45, apyImpliedUsd: 1.2325 };
+
+  const gqlClient = createApyxMorphoClient({
+    fetchImpl: async () => jsonResponse({
+      data: {
+        byCollateral: {
+          items: [{
+            marketId: MORPHO_CORE_MARKETS[0].marketId,
+            listed: true,
+            lltv: '860000000000000000',
+            collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
+            loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+            state: {
+              supplyAssets: 25_000_000_000_000,
+              borrowAssets: 24_750_000_000_000,
+              liquidityAssets: 250_000_000_000,
+              supplyAssetsUsd: 25_000_000,
+              borrowAssetsUsd: 24_750_000,
+              liquidityAssetsUsd: 250_000,
+              utilization: 0.99,
+              supplyApy: 0.312,
+              borrowApy: 0.345,
+              price: '1305610000000000000000000',
+            },
+          }],
+        },
+        byLoan: { items: [] },
+      },
+    }),
+  });
+  const okRes = await gqlClient.fetchMarkets(onchainCore, spots);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.markets.length, 1);
+  assert.equal(okRes.markets[0]!.source, 'graphql');
+  assert.equal(okRes.markets[0]!.lltv, 0.86);
+  assert.equal(okRes.markets[0]!.oraclePrice, 1.30561);
+  assert.ok((okRes.markets[0]!.oracleVsSpotPct ?? 0) > 5);
+
+  const failClient = createApyxMorphoClient({
+    fetchImpl: async () => new Response('down', { status: 503 }),
+  });
+  const fbRes = await failClient.fetchMarkets(onchainCore, spots);
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.markets.length, 1);
+  assert.equal(fbRes.markets[0]!.source, 'onchain_fallback');
+  assert.equal(fbRes.markets[0]!.utilization, 0.99);
+  assert.equal(fbRes.markets[0]!.borrowApy, null);
+  assert.ok(fbRes.error?.includes('链上核心市场'));
+});
+
+test('STRC 行情优先复用监控、降级 Binance 公开接口、拒绝臆测周期并处理 451', async () => {
+  const t = 1_775_376_000_000;
+  const live: PerpetualQuote[] = [
+    {
+      exchange: 'hyperliquid', symbol: 'xyz:STRC', base: 'STRC', quoteCurrency: 'USDC',
+      bid: 86.9, ask: 87.1, mark: 87.0, last: 87.0,
+      fundingRate: -0.0001, fundingIntervalHours: 1, nextFundingAt: t + 3600_000,
+      sourceTime: t, receivedAt: t - 5_000, transport: 'ws', markAt: t - 5_000, fundingAt: t - 10_000,
+    },
+    {
+      exchange: 'binance', symbol: 'STRCUSDT', base: 'STRC', quoteCurrency: 'USDT',
+      bid: 87.05, ask: 87.15, mark: 87.10, last: 87.10,
+      fundingRate: -0.0002, fundingIntervalHours: 4, nextFundingAt: t + 3600_000,
+      sourceTime: t, receivedAt: t - 2_000, transport: 'ws', markAt: t - 2_000, fundingAt: t - 5_000,
+    },
+  ];
+  const reuseClient = createApyxStrcClient({ perpetualQuotes: () => live, now: () => t });
+  const r1 = await reuseClient.fetchComparison(87.0);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.comparison.source, 'monitor');
+  assert.equal(r1.comparison.primaryVenue, 'binance');
+  assert.equal(r1.comparison.venues.length, 2);
+  assert.ok((r1.comparison.fundingAnnualized ?? 0) < 0);
+
+  // 降级 Binance，且缺少 STRCUSDT 的 fundingInfo 时不臆测 8h 周期
+  const noInfoClient = createApyxStrcClient({
+    now: () => t,
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) {
+        return jsonResponse({ symbol: 'STRCUSDT', markPrice: '86.50', lastFundingRate: '-0.0003', time: t });
+      }
+      return jsonResponse([{ symbol: 'BTCUSDT', fundingIntervalHours: 8 }]);
+    },
+  });
+  const r2 = await noInfoClient.fetchComparison(87.1);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.comparison.source, 'binance_public');
+  assert.equal(r2.comparison.markPrice, 86.5);
+  assert.equal(r2.comparison.fundingAnnualized, null);
+
+  // HTTP 451 地区限制优雅降级
+  const geoClient = createApyxStrcClient({
+    now: () => t,
+    fetchImpl: async () => new Response('restricted', { status: 451 }),
+  });
+  const r3 = await geoClient.fetchComparison(87.1);
+  assert.equal(r3.ok, false);
+  assert.ok(r3.error?.includes('451'));
+});
+
+test('SQLite 持久化、L214 重启单调防覆写、降级内存与保峰保谷抽样', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-store-'));
+  try {
+    const s1 = createApyxStore({ dir, log: () => {} });
+    const baseT = 1_775_376_000_000;
+    assert.equal(s1.recordSample({
+      cappedCr: 0.8884, apxUsd: 0.85, apyInApx: 1.45, apyVaultRate: 1.4696, apyImpliedUsd: 1.2325,
+      strcUsd: 87.1, apxToCr: 0.9568, apyToVault: 0.9867, apyToNav: 0.944,
+      curveUsdcBal: 1_800_000, morphoUsdcUtil: 0.99, morphoUsdcBorrowApy: 0.34, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.12,
+    }, baseT), true);
+    assert.equal(s1.upsertOracleRounds([
+      { roundId: '18446744073709552406', at: baseT - 3600_000, cr: 0.8890 },
+      { roundId: '18446744073709552407', at: baseT, cr: 0.8884 },
+    ]), 2);
+    // 同一进程时钟倒退被拒
+    assert.equal(s1.recordSample({
+      cappedCr: 0.99, apxUsd: 0.99, apyInApx: 1.45, apyVaultRate: 1.4696, apyImpliedUsd: 1.43,
+      strcUsd: 87.1, apxToCr: 1.0, apyToVault: 0.99, apyToNav: 0.99,
+      curveUsdcBal: 1_800_000, morphoUsdcUtil: 0.9, morphoUsdcBorrowApy: 0.2, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.1,
+    }, baseT - 600_000), false);
+    s1.close();
+
+    // 重启后加载 bootMaxBucketAt，绝不覆写 baseT 旧桶，但允许写入下一个 5m 桶
+    const s2 = createApyxStore({ dir, log: () => {} });
+    assert.equal(s2.hasOracleRound('18446744073709552407'), true);
+    assert.equal(s2.recordSample({
+      cappedCr: 0.5, apxUsd: 0.5, apyInApx: 1.0, apyVaultRate: 1.4, apyImpliedUsd: 0.5,
+      strcUsd: 50, apxToCr: 0.5, apyToVault: 0.5, apyToNav: 0.5,
+      curveUsdcBal: 0, morphoUsdcUtil: 0, morphoUsdcBorrowApy: 0, morphoApxUtil: 0, morphoApxBorrowApy: 0,
+    }, baseT), false);
+    assert.equal(s2.recordSample({
+      cappedCr: 0.8884, apxUsd: 0.83, apyInApx: 1.44, apyVaultRate: 1.4696, apyImpliedUsd: 1.1952,
+      strcUsd: 86.5, apxToCr: 0.9343, apyToVault: 0.9799, apyToNav: 0.9154,
+      curveUsdcBal: 1_600_000, morphoUsdcUtil: 0.995, morphoUsdcBorrowApy: 0.42, morphoApxUtil: 0.82, morphoApxBorrowApy: 0.15,
+    }, baseT + 300_000), true);
+    const hist = s2.history('24h', baseT + 600_000);
+    assert.equal(hist.samples.length, 2);
+    assert.equal(hist.samples[0]!.apxToCr, 0.9568);
+    assert.equal(hist.samples[1]!.apxToCr, 0.9343);
+    assert.equal(hist.oracleRounds.length, 2);
+    s2.close();
+
+    // 坏文件触发降级至内存缓存且不崩溃
+    const corruptDir = mkdtempSync(join(tmpdir(), 'apyx-corrupt-'));
+    try {
+      writeFileSync(join(corruptDir, 'apyx.sqlite'), 'not-a-sqlite-file', 'utf8');
+      const s3 = createApyxStore({ dir: corruptDir, log: () => {} });
+      assert.equal(s3.status().degraded, true);
+      assert.ok(s3.status().error?.includes('降级为内存缓存'));
+      assert.equal(s3.recordSample({
+        cappedCr: 0.88, apxUsd: 0.85, apyInApx: 1.45, apyVaultRate: 1.47, apyImpliedUsd: 1.23,
+        strcUsd: 87, apxToCr: 0.96, apyToVault: 0.98, apyToNav: 0.94,
+        curveUsdcBal: 1e6, morphoUsdcUtil: 0.9, morphoUsdcBorrowApy: 0.2, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.1,
+      }, baseT), true);
+      assert.equal(s3.history('24h', baseT + 60_000).samples.length, 1);
+      s3.close();
+    } finally {
+      rmSync(corruptDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 保峰保谷抽样保留砸盘极端低点 0.8851
+  const dense = Array.from({ length: 1_500 }, (_, i) => ({
+    at: i * 60_000,
+    v: i === 777 ? 0.8851 : 0.985 + ((i % 5) * 0.001),
+  }));
+  const sampled = downsampleMinMax(dense, 720, p => p.v);
+  assert.ok(sampled.length <= 720);
+  assert.ok(sampled.some(p => p.v === 0.8851));
+});
+
+test('Feed 休市参考锚分离、Chainlink phase 边界回填与手动刷新 10s 冷却', async () => {
+  // phase 边界计算不跨 phase 且不下溢
+  const roundAt3 = (2n << 64n) | 3n;
+  assert.deepEqual(buildPreviousOracleRoundIds(roundAt3, 50), [(2n << 64n) | 2n, (2n << 64n) | 1n]);
+  assert.deepEqual(buildPreviousOracleRoundIds((2n << 64n) | 1n, 50), []);
+
+  // 休市估算参考锚（β=0.80）仅在 offHours 时生效且封顶 1.0
+  assert.equal(computeOffHoursAnchor(0.8884, 87.1, 87.1, false), null);
+  const estDown = computeOffHoursAnchor(0.8884, 87.1, 82.745, true, 0.8); // STRC -5% -> CR -4%
+  assert.ok(estDown !== null && estDown < 0.8884 && estDown > 0.84);
+  assert.equal(computeOffHoursAnchor(0.99, 87.1, 100, true, 0.8), 1.0);
+  assert.equal(classifyRatioZone(0.915), 'extreme_dip');
+  assert.equal(classifyRatioZone(0.935), 'dip_watch');
+  assert.equal(classifyRatioZone(0.96), 'stress');
+  assert.equal(classifyRatioZone(0.985), 'normal');
+  assert.equal(classifyRatioZone(1.005), 'premium');
+  const ratios = computeApyxRatios({
+    apxSpotMid: 0.8495, apyInApxMid: 1.449, cappedCr: 0.888414, estimatedLiveCr: estDown, apyVaultRate: 1.4696, strcPerpUsd: 87.1,
+  });
+  assert.ok(ratios.apxToCr !== null && ratios.apxToCr < 0.96);
+
+  let t = 1_775_386_000_000; // 比 crUpdatedSec 晚超 2 小时 -> offHours = true
+  let rpcCalls = 0;
+  let backfillBatches = 0;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    backfillPauseMs: 0,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        rpcCalls++;
+        return {
+          endpointLabel: 'mock-rpc',
+          blockNumber: 24_811_595,
+          blockTimestamp: t,
+          apxTotalSupply: 70_000_000,
+          apyTotalSupply: 40_000_000,
+          apyTotalAssetsInApx: 58_784_000,
+          apyVaultRate: 1.4696,
+          stakedSharePct: 83.98,
+          cappedCr: 0.888414,
+          cappedCrRoundId: ((1n << 64n) | 4n).toString(),
+          cappedCrUpdatedAt: t - 3 * 3_600_000,
+          strcOracleUsd: 87.1,
+          strcOracleUpdatedAt: t - 3 * 3_600_000,
+          flashLoanCaps: { apyUsd: 27_800_000, apxUsd: 1_810_000, usdc: 176_500_000 },
+          curves: {
+            apxUsdc: {
+              id: 'apx_usdc', name: 'Curve apxUSD / USDC', address: APYX_CONTRACTS.curveApxUsdc,
+              baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true,
+              baseBalance: 2_200_000, quoteBalance: 1_800_000, quoteSharePct: 49.05, tvlUsd: 3_670_000,
+              spotBuyPrice: 0.8505, spotSellPrice: 0.8485, spotMidPrice: 0.8495, spotSpreadBps: 23.5, tiers: [],
+            },
+            apyApx: {
+              id: 'apy_apx', name: 'Curve apyUSD / apxUSD', address: APYX_CONTRACTS.curveApyApx,
+              baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true,
+              baseBalance: 1_000_000, quoteBalance: 1_200_000, quoteSharePct: 45.3, tvlUsd: 2_250_000,
+              spotBuyPrice: 1.45, spotSellPrice: 1.448, spotMidPrice: 1.449, spotSpreadBps: 13.8, tiers: [],
+            },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch(ids) {
+        backfillBatches++;
+        return ids.map((id, i) => ({ roundId: id.toString(), at: t - (4 + i) * 3_600_000, cr: 0.89 + i * 0.001 }));
+      },
+    },
+    morpho: {
+      async fetchMarkets() {
+        return { ok: true, markets: [], error: null, detail: 'mock' };
+      },
+    },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return {
+          ok: true,
+          comparison: {
+            source: 'monitor', primaryVenue: 'binance', markPrice: 82.745,
+            fundingAnnualized: -0.15, oraclePrice, perpVsOraclePct: -5, venues: [],
+          },
+          error: null,
+          detail: 'mock',
+        };
+      },
+    },
+  });
+
+  // 手动刷新 + 10s 冷却拦截
+  const first = await feed.refreshNow();
+  assert.equal(first.refreshed, true);
+  assert.equal(rpcCalls, 1);
+  assert.equal(first.snapshot.protocol.cappedCrOffHours, true);
+  assert.ok(first.snapshot.protocol.estimatedLiveCr !== null && first.snapshot.protocol.estimatedLiveCr < 0.888414);
+
+  t += 3_000;
+  const second = await feed.refreshNow();
+  assert.equal(second.refreshed, false);
+  assert.equal(second.cooldownRemainingMs, 7_000);
+  assert.equal(rpcCalls, 1);
+
+  // loop 跑一轮后立即停机，校验回填跑完 phase 边界 (4 -> 3,2,1)
+  let stopped = false;
+  const ctx = {
+    stopped: () => stopped,
+    async pause() { stopped = true; },
+  };
+  t += 15_000;
+  const loopDone = feed.loop(ctx);
+  setTimeout(() => { stopped = true; feed.shutdown(); }, 50);
+  await loopDone;
+  assert.equal(backfillBatches, 1);
+  const hist = feed.history('all');
+  assert.equal(hist.oracleRounds.length, 4);
+  assert.equal(hist.storage.backfillState, 'done');
+  feed.close();
+});
+
+test('P1-1：STRC 与 Morpho 采集失败过期后不复用旧价且绝不污染历史样本', async () => {
+  let t = 1_775_386_000_000;
+  let strcFail = false;
+  let morphoFail = false;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock-rpc',
+          blockNumber: 24_811_600,
+          blockTimestamp: t,
+          apxTotalSupply: 70_000_000,
+          apyTotalSupply: 40_000_000,
+          apyTotalAssetsInApx: 58_784_000,
+          apyVaultRate: 1.4696,
+          stakedSharePct: 83.98,
+          cappedCr: 0.888414,
+          cappedCrRoundId: ((1n << 64n) | 10n).toString(),
+          cappedCrUpdatedAt: t - 4 * 3_600_000, // 休市
+          strcOracleUsd: 87.1,
+          strcOracleUpdatedAt: t - 4 * 3_600_000,
+          flashLoanCaps: { apyUsd: 27_800_000, apxUsd: 1_810_000, usdc: 176_500_000 },
+          curves: {
+            apxUsdc: {
+              id: 'apx_usdc', name: 'Curve apxUSD / USDC', address: APYX_CONTRACTS.curveApxUsdc,
+              baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true,
+              baseBalance: 2_200_000, quoteBalance: 1_800_000, quoteSharePct: 49, tvlUsd: 3_670_000,
+              spotBuyPrice: 0.85, spotSellPrice: 0.848, spotMidPrice: 0.849, spotSpreadBps: 23.5, tiers: [],
+            },
+            apyApx: {
+              id: 'apy_apx', name: 'Curve apyUSD / apxUSD', address: APYX_CONTRACTS.curveApyApx,
+              baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true,
+              baseBalance: 1_000_000, quoteBalance: 1_200_000, quoteSharePct: 45, tvlUsd: 2_250_000,
+              spotBuyPrice: 1.45, spotSellPrice: 1.448, spotMidPrice: 1.449, spotSpreadBps: 13.8, tiers: [],
+            },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: {
+      async fetchMarkets() {
+        if (morphoFail) return { ok: false, markets: [], error: 'GraphQL 故障', detail: '故障' };
+        return {
+          ok: true,
+          markets: [{
+            marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
+            label: 'apyUSD / USDC', source: 'graphql', listed: true,
+            collateralSymbol: 'apyUSD', collateralAddress: APYX_CONTRACTS.apyUsd,
+            loanSymbol: 'USDC', loanAddress: APYX_CONTRACTS.usdc, lltv: 0.86,
+            oraclePrice: 1.3, oracleVsSpotPct: 5,
+            supplyAssets: 25_000_000, borrowAssets: 24_750_000, liquidityAssets: 250_000,
+            supplyUsd: 25_000_000, borrowUsd: 24_750_000, liquidityUsd: 250_000,
+            utilization: 0.99, borrowApy: 0.35, supplyApy: 0.32,
+          }],
+          error: null,
+          detail: 'GraphQL 1 池',
+        };
+      },
+    },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        if (strcFail) {
+          return {
+            ok: false,
+            comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice, perpVsOraclePct: null, venues: [] },
+            error: 'HTTP 451',
+            detail: 'HTTP 451',
+          };
+        }
+        return {
+          ok: true,
+          comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 84.0, fundingAnnualized: -0.2, oraclePrice, perpVsOraclePct: -3.56, venues: [] },
+          error: null,
+          detail: '复用监控',
+        };
+      },
+    },
+  });
+
+  // 第 1 轮全部成功，休市估算锚与历史样本均存在
+  const s1 = await feed.pollOnce();
+  assert.ok(s1.protocol.estimatedLiveCr !== null);
+  assert.equal(s1.strc.markPrice, 84.0);
+  assert.equal(s1.morpho.markets.length, 1);
+
+  // 10 分钟后 STRC 与 Morpho 同时故障，RPC 仍正常：新样本桶不得写入过期 STRC / Morpho，快照退回 null/空数组
+  t += 10 * 60_000;
+  strcFail = true;
+  morphoFail = true;
+  const s2 = await feed.pollOnce();
+  assert.equal(s2.sources.rpc.ok, true);
+  assert.equal(s2.sources.strc.ok, false);
+  assert.equal(s2.strc.markPrice, null);
+  assert.equal(s2.protocol.estimatedLiveCr, null);
+  assert.equal(s2.ratios.apxToEstimatedCr, null);
+  assert.equal(s2.ratios.apxToStrc100, null);
+  assert.equal(s2.morpho.markets.length, 0);
+
+  const hist = feed.history('24h');
+  assert.equal(hist.samples.length, 2);
+  assert.equal(hist.samples[0]!.strcUsd, 84.0);
+  assert.equal(hist.samples[0]!.morphoUsdcUtil, 0.99);
+  assert.equal(hist.samples[1]!.strcUsd, null, '失败轮次不得落盘过期 STRC');
+  assert.equal(hist.samples[1]!.morphoUsdcUtil, null, '失败轮次不得落盘过期 Morpho');
+  feed.close();
+});
+
+test('P1-2：Chainlink 回填超批、中断与空批不误标 done，续做完整补齐到 aggRoundId=1', async () => {
+  const t = 1_775_386_000_000;
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-backfill-'));
+  try {
+    const s1 = createApyxStore({ dir, log: () => {} });
+    s1.upsertOracleRounds([10n, 9n, 8n, 7n].map(n => ({
+      roundId: ((1n << 64n) | n).toString(),
+      at: t - Number(10n - n) * 3_600_000,
+      cr: 0.9,
+    })));
+    s1.close();
+
+    // 第 1 次重启：单批空返回 -> 必须保持 partial
+    let emptyMode = true;
+    const fetchedAggs: bigint[] = [];
+    const mkFeed = () => createApyxFeed({
+      dir,
+      now: () => t,
+      log: () => {},
+      backfillBatchSize: 3,
+      maxBackfillBatches: 1,
+      backfillPauseMs: 0,
+      rpc: {
+        async fetchOnchainSnapshot() {
+          return {
+            endpointLabel: 'mock', blockNumber: 1, blockTimestamp: t,
+            apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: null, stakedSharePct: null,
+            cappedCr: 0.8884, cappedCrRoundId: ((1n << 64n) | 10n).toString(), cappedCrUpdatedAt: t,
+            strcOracleUsd: null, strcOracleUpdatedAt: null,
+            flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+            curves: {
+              apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+              apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+            },
+            morphoCoreMarkets: new Map(),
+          };
+        },
+        async fetchOracleRoundsBatch(ids) {
+          if (emptyMode) return [];
+          for (const id of ids) fetchedAggs.push(id & ((1n << 64n) - 1n));
+          return ids.map(id => ({
+            roundId: id.toString(),
+            at: t - Number(10n - (id & ((1n << 64n) - 1n))) * 3_600_000,
+            cr: 0.9,
+          }));
+        },
+      },
+      morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+      strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+    });
+
+    const f1 = mkFeed();
+    let stop1 = false;
+    const p1 = f1.loop({ stopped: () => stop1, async pause() {} });
+    await new Promise(r => setTimeout(r, 30));
+    stop1 = true;
+    f1.shutdown();
+    await p1;
+    assert.equal(f1.view({ touch: false }).storage.backfillState, 'partial', '空批不得标 done');
+    f1.close();
+
+    // 第 2 次重启：恢复 RPC，maxBackfillBatches=1 -> 先补 6,5,4 停在 partial
+    emptyMode = false;
+    const f2 = mkFeed();
+    let stop2 = false;
+    const p2 = f2.loop({ stopped: () => stop2, async pause() {} });
+    await new Promise(r => setTimeout(r, 30));
+    stop2 = true;
+    f2.shutdown();
+    await p2;
+    assert.deepEqual(fetchedAggs, [6n, 5n, 4n]);
+    assert.equal(f2.view({ touch: false }).storage.backfillState, 'partial');
+    f2.close();
+
+    // 第 3 次重启：从 minAgg=4 继续补齐 3,2,1 并正式标 done
+    const f3 = mkFeed();
+    let stop3 = false;
+    const p3 = f3.loop({ stopped: () => stop3, async pause() {} });
+    await new Promise(r => setTimeout(r, 30));
+    stop3 = true;
+    f3.shutdown();
+    await p3;
+    assert.deepEqual(fetchedAggs, [6n, 5n, 4n, 3n, 2n, 1n]);
+    assert.equal(f3.view({ touch: false }).storage.backfillState, 'done');
+    assert.equal(f3.history('all').oracleRounds.length, 10);
+    f3.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Round 2 P1 回归：库中已有 aggRoundId=1..4（常态），离线后 head=10，命中批上限、部分返回与重启留洞 {6,5} 时绝不误标 done 并完整补齐
+  const holeDir = mkdtempSync(join(tmpdir(), 'apyx-backfill-hole-'));
+  try {
+    const seed = createApyxStore({ dir: holeDir, log: () => {} });
+    seed.upsertOracleRounds([1n, 2n, 3n, 4n].map(n => ({
+      roundId: ((1n << 64n) | n).toString(),
+      at: t - Number(10n - n) * 3_600_000,
+      cr: 0.92,
+    })));
+    seed.close();
+
+    let dropFiveOnce = true;
+    const reqLog: bigint[][] = [];
+    const mkHoleFeed = () => createApyxFeed({
+      dir: holeDir,
+      now: () => t,
+      log: () => {},
+      backfillBatchSize: 3,
+      maxBackfillBatches: 1,
+      backfillPauseMs: 0,
+      rpc: {
+        async fetchOnchainSnapshot() {
+          return {
+            endpointLabel: 'mock', blockNumber: 1, blockTimestamp: t,
+            apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: null, stakedSharePct: null,
+            cappedCr: 0.8884, cappedCrRoundId: ((1n << 64n) | 10n).toString(), cappedCrUpdatedAt: t,
+            strcOracleUsd: null, strcOracleUpdatedAt: null,
+            flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+            curves: {
+              apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+              apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+            },
+            morphoCoreMarkets: new Map(),
+          };
+        },
+        async fetchOracleRoundsBatch(ids) {
+          const aggs = ids.map(id => id & ((1n << 64n) - 1n));
+          reqLog.push(aggs);
+          // 模拟 6,5 同批请求时仅返回 6（5 临时回退）
+          const keep = dropFiveOnce && aggs.includes(5n) ? ids.filter(id => (id & ((1n << 64n) - 1n)) !== 5n) : ids;
+          if (dropFiveOnce && aggs.includes(5n)) dropFiveOnce = false;
+          return keep.map(id => ({
+            roundId: id.toString(),
+            at: t - Number(10n - (id & ((1n << 64n) - 1n))) * 3_600_000,
+            cr: 0.9,
+          }));
+        },
+      },
+      morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+      strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+    });
+
+    const runPass = async () => {
+      const f = mkHoleFeed();
+      let stop = false;
+      const done = f.loop({ stopped: () => stop, async pause() {} });
+      await new Promise(r => setTimeout(r, 30));
+      stop = true;
+      f.shutdown();
+      await done;
+      const state = f.view({ touch: false }).storage.backfillState;
+      const count = f.history('all').oracleRounds.length;
+      f.close();
+      return { state, count };
+    };
+
+    // Pass 1：抓 [9,8,7] 命中批上限 -> 即使库中已有 agg=1，也必须保持 partial（留洞 6,5）
+    const p1 = await runPass();
+    assert.equal(p1.state, 'partial');
+    assert.equal(p1.count, 8);
+
+    // Pass 2：抓 [6,5] 仅返回 [6]（5 丢失）-> 必须保持 partial
+    const p2 = await runPass();
+    assert.equal(p2.state, 'partial');
+    assert.equal(p2.count, 9);
+
+    // Pass 3：仅重抓缺失的 [5] -> 全量 1..10 补齐并标 done
+    const p3 = await runPass();
+    assert.equal(p3.state, 'done');
+    assert.equal(p3.count, 10);
+    assert.deepEqual(reqLog, [[9n, 8n, 7n], [6n, 5n], [5n]]);
+  } finally {
+    rmSync(holeDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-3 & P2-1：空闲 5m 第 4 分钟冷打开不误闪过期，且 0–30s 打开由 rescheduleWaiter 自动到期唤醒', async () => {
+  // 1) P2-1：idlePollMs=300_000，第 4 分钟（240s > 180s 活跃过期阈值）首次打开页面不误报 stale
+  let t1 = 1_775_386_000_000;
+  const coldFeed = createApyxFeed({
+    now: () => t1,
+    log: () => {},
+    enableBackfill: false,
+    activePollMs: 30_000,
+    idlePollMs: 300_000,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock', blockNumber: 1, blockTimestamp: t1,
+          apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: null, stakedSharePct: null,
+          cappedCr: 0.8884, cappedCrRoundId: ((1n << 64n) | 1n).toString(), cappedCrUpdatedAt: t1,
+          strcOracleUsd: null, strcOracleUpdatedAt: null,
+          flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+  });
+  await coldFeed.pollOnce();
+  t1 += 240_000; // 空闲第 4 分钟（> 180s 活跃下限，仍在 5m 周期内）
+  const coldSnap = coldFeed.view({ touch: true });
+  assert.equal(coldSnap.staleAfterMs, 660_000);
+  assert.equal(coldSnap.stale, false, '空闲第 4 分钟冷打开不得误闪过期');
+  coldFeed.close();
+
+  // 2) P1-3：0–activePollMs 内单次 touch，通过 rescheduleWaiter 自主缩短 60s 长休眠到期唤醒（不靠第二次 touch）
+  let t2 = 1_775_386_000_000;
+  let polls = 0;
+  const wakeFeed = createApyxFeed({
+    now: () => t2,
+    log: () => {},
+    enableBackfill: false,
+    activePollMs: 80,
+    idlePollMs: 60_000,
+    activeViewerTtlMs: 5_000,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        polls++;
+        return {
+          endpointLabel: 'mock', blockNumber: polls, blockTimestamp: t2,
+          apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: null, stakedSharePct: null,
+          cappedCr: 0.8884, cappedCrRoundId: ((1n << 64n) | 1n).toString(), cappedCrUpdatedAt: t2,
+          strcOracleUsd: null, strcOracleUpdatedAt: null,
+          flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.45, spotMidPrice: 1.45, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+  });
+
+  let stopped = false;
+  const loopDone = wakeFeed.loop({ stopped: () => stopped, async pause() {} });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(polls, 1);
+
+  // t2 仅推进 20ms (< activePollMs=80ms)，仅调用一次 touch：rescheduleWaiter 应把 60s 缩短至 ~60ms 并自动到期唤醒
+  t2 += 20;
+  wakeFeed.view({ touch: true });
+  await new Promise(r => setTimeout(r, 140));
+  assert.ok(polls >= 2, `rescheduleWaiter 应自主缩短长休眠到期唤醒，实际 polls=${polls}`);
+
+  stopped = true;
+  wakeFeed.shutdown();
+  await loopDone;
+  wakeFeed.close();
+});
+
+test('RPC 响应超 2 MiB 限制与总预算耗尽保护，以及 STRC 缺 mark 时保留新鲜 bid/ask', async () => {
+  const hugeClient = createApyxRpcClient({
+    urls: ['https://huge.example.invalid'],
+    fetchImpl: async () => new Response('x'.repeat(2 * 1024 * 1024 + 64), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  await assert.rejects(() => hugeClient.fetchOnchainSnapshot(), /大小限制|均失败/);
+
+  const t = 1_775_386_000_000;
+  const strcClient = createApyxStrcClient({
+    now: () => t,
+    perpetualQuotes: () => [{
+      exchange: 'lighter', symbol: 'STRC-USD', base: 'STRC',
+      bid: 86.9, ask: 87.1, mark: null, last: null,
+      fundingRate: -0.0001, fundingIntervalHours: 1,
+      receivedAt: t - 5_000, markAt: t - 900_000, bidAskAt: t - 3_000, fundingAt: t - 5_000,
+    }],
+  });
+  const res = await strcClient.fetchComparison(87.0);
+  assert.equal(res.ok, true);
+  assert.equal(res.comparison.markPrice, 87.0);
+});

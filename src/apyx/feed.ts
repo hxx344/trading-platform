@@ -1,0 +1,571 @@
+// Apyx 独立监控采集调度器（docs/apyx.md）：
+// 1) 双频轮询（L049 扣除本轮耗时）：页面 120s 内有查看时 30s 刷新，无查看时退回 5 分钟采样沉淀历史；
+// 2) 启动与出现新预言机轮次时有界增量回填 Chainlink Capped CR 历史（每批 50 轮、最多 25 批，严格止于 phase 边界）；
+// 3) 单飞手动刷新（10s 冷却）与优雅停机中止；任一子源故障仅局部降级并保留可读中文错误。
+import { anySignal } from '../any-signal.mjs';
+import { untilAborted } from '../until-aborted.ts';
+import { APYX_CONTRACTS, APYX_REFERENCE, MORPHO_CORE_MARKETS } from './contracts.ts';
+import {
+  computeApyxRatios,
+  computeOffHoursAnchor,
+  roundNum,
+  type ApyxHistoryRange,
+  type ApyxHistoryView,
+  type ApyxSnapshotView,
+  type ApyxSourceHealth,
+  type ApyxStorageStatus,
+  type CurvePoolMetrics,
+  type MorphoMarketMetrics,
+  type StrcComparisonMetrics,
+} from './model.ts';
+import { createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
+import { createApyxRpcClient, type ApyxRpcClient, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
+import { createApyxStore, type ApyxStore } from './store.ts';
+import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput } from './strc.ts';
+
+export const APYX_ACTIVE_POLL_MS = 30_000;
+export const APYX_IDLE_POLL_MS = 300_000;
+export const APYX_ACTIVE_VIEWER_TTL_MS = 120_000;
+export const APYX_REFRESH_COOLDOWN_MS = 10_000;
+export const APYX_BACKFILL_BATCH_SIZE = 50;
+export const APYX_MAX_BACKFILL_BATCHES = 25;
+export const APYX_BACKFILL_PAUSE_MS = 200;
+
+const AGGREGATOR_ROUND_MASK = (1n << 64n) - 1n;
+
+export interface ApyxFeedOptions {
+  dir?: string;
+  rpc?: ApyxRpcClient;
+  morpho?: ApyxMorphoClient;
+  strc?: ApyxStrcClient;
+  store?: ApyxStore;
+  perpetualQuotes?: () => readonly StrcPerpetualQuoteInput[];
+  fetchImpl?: FetchImpl;
+  now?: () => number;
+  log?: (line: string) => void;
+  activePollMs?: number;
+  idlePollMs?: number;
+  activeViewerTtlMs?: number;
+  refreshCooldownMs?: number;
+  backfillBatchSize?: number;
+  maxBackfillBatches?: number;
+  backfillPauseMs?: number;
+  enableBackfill?: boolean;
+}
+
+export interface ApyxRefreshResult {
+  refreshed: boolean;
+  cooldownRemainingMs: number;
+  snapshot: ApyxSnapshotView;
+}
+
+export interface ApyxLoopContext {
+  stopped(): boolean;
+  pause(ms: number): Promise<void>;
+}
+
+export interface ApyxFeed {
+  view(options?: { touch?: boolean }): ApyxSnapshotView;
+  history(range: ApyxHistoryRange): ApyxHistoryView;
+  refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult>;
+  pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView>;
+  loop(context: ApyxLoopContext): Promise<void>;
+  shutdown(): void;
+  close(): void;
+}
+
+function emptyPool(
+  id: 'apx_usdc' | 'apy_apx',
+  name: string,
+  address: string,
+  baseSymbol: string,
+  quoteSymbol: string,
+): CurvePoolMetrics {
+  return {
+    id, name, address, baseSymbol, quoteSymbol,
+    coinsVerified: false,
+    baseBalance: null, quoteBalance: null, quoteSharePct: null, tvlUsd: null,
+    spotBuyPrice: null, spotSellPrice: null, spotMidPrice: null, spotSpreadBps: null,
+    tiers: [],
+  };
+}
+
+function emptyStrc(oraclePrice: number | null): StrcComparisonMetrics {
+  return {
+    source: 'none',
+    primaryVenue: null,
+    markPrice: null,
+    fundingAnnualized: null,
+    oraclePrice,
+    perpVsOraclePct: null,
+    venues: [],
+  };
+}
+
+/** 计算 Chainlink 同 phase 内往回追溯的下一批 roundId，遇 aggRoundId == 0 严格停止不跨 phase。 */
+export function buildPreviousOracleRoundIds(latestRoundId: bigint, count: number): bigint[] {
+  const phase = latestRoundId >> 64n;
+  const agg = latestRoundId & AGGREGATOR_ROUND_MASK;
+  if (agg <= 1n || count <= 0) return [];
+  const out: bigint[] = [];
+  let cursor = agg - 1n;
+  while (cursor >= 1n && out.length < count) {
+    out.push((phase << 64n) | cursor);
+    cursor -= 1n;
+  }
+  return out;
+}
+
+export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
+  const now = options.now ?? Date.now;
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const activePollMs = options.activePollMs ?? APYX_ACTIVE_POLL_MS;
+  const idlePollMs = options.idlePollMs ?? APYX_IDLE_POLL_MS;
+  const activeViewerTtlMs = options.activeViewerTtlMs ?? APYX_ACTIVE_VIEWER_TTL_MS;
+  const refreshCooldownMs = options.refreshCooldownMs ?? APYX_REFRESH_COOLDOWN_MS;
+  const backfillBatchSize = options.backfillBatchSize ?? APYX_BACKFILL_BATCH_SIZE;
+  const maxBackfillBatches = options.maxBackfillBatches ?? APYX_MAX_BACKFILL_BATCHES;
+  const backfillPauseMs = options.backfillPauseMs ?? APYX_BACKFILL_PAUSE_MS;
+  const enableBackfill = options.enableBackfill ?? true;
+
+  const rpc = options.rpc ?? createApyxRpcClient({ fetchImpl: options.fetchImpl, now });
+  const morpho = options.morpho ?? createApyxMorphoClient({ fetchImpl: options.fetchImpl, now });
+  const strc = options.strc ?? createApyxStrcClient({ perpetualQuotes: options.perpetualQuotes, fetchImpl: options.fetchImpl, now });
+  const store = options.store ?? createApyxStore({ dir: options.dir, now, log });
+  const ownsStore = options.store === undefined;
+
+  const stopController = new AbortController();
+  let lastViewedAt = 0;
+  let lastPollAt = 0;
+  let lastScheduledIntervalMs = idlePollMs;
+  let lastManualRefreshAt = 0;
+  let inflightPoll: Promise<ApyxSnapshotView> | null = null;
+  let wakeWaiter: (() => void) | null = null;
+  let rescheduleWaiter: ((newDelayMs: number) => void) | null = null;
+  let sleepUntil: number | null = null;
+
+  let lastOnchain: OnchainSnapshotResult | null = null;
+  let lastMorphoMarkets: MorphoMarketMetrics[] = [];
+  let lastStrc: StrcComparisonMetrics = emptyStrc(null);
+
+  let rpcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
+  let morphoHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
+  let strcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
+
+  let backfillState: ApyxStorageStatus['backfillState'] = 'idle';
+  let backfilledHeadRoundId: string | null = null;
+  let backfillRunning = false;
+
+  function isActiveViewer(t: number): boolean {
+    return lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs;
+  }
+
+  function currentPollIntervalMs(t: number): number {
+    return isActiveViewer(t) ? activePollMs : idlePollMs;
+  }
+
+  function buildSnapshotView(t: number): ApyxSnapshotView {
+    const activeViewer = isActiveViewer(t);
+    const pollIntervalMs = currentPollIntervalMs(t);
+    // P2-1：从空闲 5m 切入活跃 30s 时，在唤醒采集完成前沿用上一轮实际调度间隔计算有效期，避免冷打开误闪红字过期
+    const effectiveIntervalMs = Math.max(pollIntervalMs, lastScheduledIntervalMs);
+    const staleAfterMs = Math.max(180_000, effectiveIntervalMs * 2 + 60_000);
+
+    const onchain = lastOnchain;
+    const apxUsdc = onchain?.curves.apxUsdc ?? emptyPool('apx_usdc', 'Curve apxUSD / USDC', APYX_CONTRACTS.curveApxUsdc, 'apxUSD', 'USDC');
+    const apyApx = onchain?.curves.apyApx ?? emptyPool('apy_apx', 'Curve apyUSD / apxUSD', APYX_CONTRACTS.curveApyApx, 'apyUSD', 'apxUSD');
+
+    const cappedCr = onchain?.cappedCr ?? null;
+    const cappedCrUpdatedAt = onchain?.cappedCrUpdatedAt ?? null;
+    const cappedCrOffHours = cappedCrUpdatedAt !== null && t - cappedCrUpdatedAt > APYX_REFERENCE.oracleOffHoursMs;
+    const strcOracleUsd = onchain?.strcOracleUsd ?? null;
+    const apyVaultRate = onchain?.apyVaultRate ?? null;
+    const apyOfficialNavUsd = cappedCr !== null && apyVaultRate !== null
+      ? roundNum(cappedCr * apyVaultRate, 5)
+      : null;
+
+    // P1-1：STRC 与 Morpho 严格校验新鲜度，超期不再复用过期报价计算休市估算锚与比率
+    const strcExpired = strcHealth.at === null
+      || t - strcHealth.at > staleAfterMs
+      || (!strcHealth.ok && t - strcHealth.at > Math.max(180_000, activePollMs * 3));
+    const strcComparison: StrcComparisonMetrics = strcExpired
+      ? emptyStrc(strcOracleUsd)
+      : {
+        ...lastStrc,
+        oraclePrice: strcOracleUsd,
+        perpVsOraclePct: lastStrc.markPrice !== null && strcOracleUsd !== null && strcOracleUsd > 0
+          ? roundNum(((lastStrc.markPrice - strcOracleUsd) / strcOracleUsd) * 100, 2)
+          : null,
+      };
+
+    const morphoExpired = morphoHealth.at === null
+      || t - morphoHealth.at > staleAfterMs
+      || (!morphoHealth.ok && t - morphoHealth.at > Math.max(180_000, activePollMs * 3));
+    const visibleMorphoMarkets = morphoExpired ? [] : lastMorphoMarkets;
+
+    const estimatedLiveCr = computeOffHoursAnchor(
+      cappedCr,
+      strcOracleUsd,
+      strcComparison.markPrice,
+      cappedCrOffHours,
+      APYX_REFERENCE.offHoursBeta,
+    );
+
+    const ratios = computeApyxRatios({
+      apxSpotMid: apxUsdc.spotMidPrice,
+      apyInApxMid: apyApx.spotMidPrice,
+      cappedCr,
+      estimatedLiveCr,
+      apyVaultRate,
+      strcPerpUsd: strcComparison.markPrice,
+    });
+
+    const flashCaps = onchain?.flashLoanCaps ?? { apyUsd: null, apxUsd: null, usdc: null };
+    const apyUsdValueUsd = flashCaps.apyUsd !== null && ratios.apyImpliedUsd !== null
+      ? roundNum(flashCaps.apyUsd * ratios.apyImpliedUsd, 2)
+      : null;
+
+    const stale = rpcHealth.at === null || t - rpcHealth.at > staleAfterMs;
+
+    return {
+      generatedAt: lastPollAt || t,
+      blockNumber: onchain?.blockNumber ?? null,
+      blockTimestamp: onchain?.blockTimestamp ?? null,
+      staleAfterMs,
+      stale,
+      pollIntervalMs,
+      activeViewer,
+      sources: {
+        rpc: { ...rpcHealth },
+        morpho: { ...morphoHealth },
+        strc: { ...strcHealth },
+      },
+      storage: store.status(backfillState),
+      protocol: {
+        apxTotalSupply: onchain?.apxTotalSupply ?? null,
+        apyTotalSupply: onchain?.apyTotalSupply ?? null,
+        apyTotalAssetsInApx: onchain?.apyTotalAssetsInApx ?? null,
+        apyVaultRate,
+        stakedSharePct: onchain?.stakedSharePct ?? null,
+        cappedCr,
+        cappedCrRoundId: onchain?.cappedCrRoundId ?? null,
+        cappedCrUpdatedAt,
+        cappedCrOffHours,
+        strcOracleUsd,
+        strcOracleUpdatedAt: onchain?.strcOracleUpdatedAt ?? null,
+        apyOfficialNavUsd,
+        estimatedLiveCr,
+        estimatedLiveBeta: APYX_REFERENCE.offHoursBeta,
+      },
+      ratios,
+      reference: APYX_REFERENCE,
+      curves: { apxUsdc, apyApx },
+      morpho: {
+        flashLoanCaps: {
+          apyUsd: flashCaps.apyUsd,
+          apxUsd: flashCaps.apxUsd,
+          usdc: flashCaps.usdc,
+          apyUsdValueUsd,
+        },
+        markets: visibleMorphoMarkets,
+      },
+      strc: strcComparison,
+    };
+  }
+
+  async function runPoll(signal?: AbortSignal): Promise<ApyxSnapshotView> {
+    const mergedSignal = anySignal([stopController.signal, signal]);
+    const [rpcRes, strcRes] = await Promise.allSettled([
+      rpc.fetchOnchainSnapshot(mergedSignal),
+      strc.fetchComparison(lastOnchain?.strcOracleUsd ?? null, mergedSignal),
+    ]);
+
+    const tRpc = now();
+    let rpcSucceeded = false;
+    if (rpcRes.status === 'fulfilled') {
+      lastOnchain = rpcRes.value;
+      rpcHealth = { ok: true, at: tRpc, error: null, detail: rpcRes.value.endpointLabel };
+      rpcSucceeded = true;
+      if (rpcRes.value.cappedCrRoundId && rpcRes.value.cappedCrUpdatedAt && rpcRes.value.cappedCr !== null) {
+        store.upsertOracleRounds([{
+          roundId: rpcRes.value.cappedCrRoundId,
+          at: rpcRes.value.cappedCrUpdatedAt,
+          cr: rpcRes.value.cappedCr,
+        }]);
+      }
+    } else if (!mergedSignal.aborted) {
+      const msg = rpcRes.reason instanceof Error ? rpcRes.reason.message : '以太坊 RPC 采集失败';
+      rpcHealth = { ok: false, at: rpcHealth.at, error: msg, detail: rpcHealth.detail };
+    }
+
+    let strcSucceeded = false;
+    if (strcRes.status === 'fulfilled') {
+      const outcome = strcRes.value;
+      if (outcome.ok) {
+        lastStrc = outcome.comparison;
+        strcHealth = { ok: true, at: now(), error: null, detail: outcome.detail };
+        strcSucceeded = true;
+      } else {
+        strcHealth = { ok: false, at: strcHealth.at, error: outcome.error, detail: outcome.detail };
+      }
+    } else if (!mergedSignal.aborted) {
+      strcHealth = { ok: false, at: strcHealth.at, error: 'STRC 永续行情采集失败', detail: strcHealth.detail };
+    }
+
+    const spots = {
+      apxSpotMid: lastOnchain?.curves.apxUsdc.spotMidPrice ?? null,
+      apyInApxMid: lastOnchain?.curves.apyApx.spotMidPrice ?? null,
+      apyImpliedUsd: lastOnchain?.curves.apxUsdc.spotMidPrice && lastOnchain?.curves.apyApx.spotMidPrice
+        ? lastOnchain.curves.apxUsdc.spotMidPrice * lastOnchain.curves.apyApx.spotMidPrice
+        : null,
+    };
+    const coreMap = rpcSucceeded ? (lastOnchain?.morphoCoreMarkets ?? new Map()) : new Map();
+    let morphoSucceeded = false;
+    if (!mergedSignal.aborted) {
+      try {
+        const mOutcome = await morpho.fetchMarkets(coreMap, spots, mergedSignal);
+        if (mOutcome.ok) {
+          lastMorphoMarkets = mOutcome.markets;
+          morphoSucceeded = true;
+        }
+        morphoHealth = {
+          ok: mOutcome.ok,
+          at: mOutcome.ok ? now() : morphoHealth.at,
+          error: mOutcome.error,
+          detail: mOutcome.detail,
+        };
+      } catch (error) {
+        if (!mergedSignal.aborted) {
+          const msg = error instanceof Error ? error.message : 'Morpho 采集失败';
+          morphoHealth = { ok: false, at: morphoHealth.at, error: msg, detail: morphoHealth.detail };
+        }
+      }
+    }
+
+    lastPollAt = now();
+    lastScheduledIntervalMs = currentPollIntervalMs(lastPollAt);
+    const snapshot = buildSnapshotView(lastPollAt);
+
+    if (rpcSucceeded && (snapshot.protocol.cappedCr !== null || snapshot.curves.apxUsdc.spotMidPrice !== null)) {
+      const usdcMarketId = MORPHO_CORE_MARKETS[0].marketId.toLowerCase();
+      const apxMarketId = MORPHO_CORE_MARKETS[1].marketId.toLowerCase();
+      const usdcMarket = morphoSucceeded ? snapshot.morpho.markets.find(m => m.marketId === usdcMarketId) : undefined;
+      const apxMarket = morphoSucceeded ? snapshot.morpho.markets.find(m => m.marketId === apxMarketId) : undefined;
+      store.recordSample({
+        cappedCr: snapshot.protocol.cappedCr,
+        apxUsd: snapshot.curves.apxUsdc.spotMidPrice,
+        apyInApx: snapshot.curves.apyApx.spotMidPrice,
+        apyVaultRate: snapshot.protocol.apyVaultRate,
+        apyImpliedUsd: snapshot.ratios.apyImpliedUsd,
+        // P1-1：仅本轮成功获取的新鲜 STRC / Morpho 指标才落盘，绝不把过期缓存写入新采样桶
+        strcUsd: strcSucceeded ? snapshot.strc.markPrice : null,
+        apxToCr: snapshot.ratios.apxToCr,
+        apyToVault: snapshot.ratios.apyToVault,
+        apyToNav: snapshot.ratios.apyToOfficialNav,
+        curveUsdcBal: snapshot.curves.apxUsdc.quoteBalance,
+        morphoUsdcUtil: usdcMarket?.utilization ?? null,
+        morphoUsdcBorrowApy: usdcMarket?.borrowApy ?? null,
+        morphoApxUtil: apxMarket?.utilization ?? null,
+        morphoApxBorrowApy: apxMarket?.borrowApy ?? null,
+      }, lastPollAt);
+    }
+
+    return snapshot;
+  }
+
+  function pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView> {
+    if (!inflightPoll) {
+      const work = runPoll().finally(() => {
+        if (inflightPoll === work) inflightPoll = null;
+      });
+      inflightPoll = work;
+    }
+    return untilAborted(inflightPoll, signal);
+  }
+
+  async function sleepAbortable(ms: number, context: ApyxLoopContext): Promise<void> {
+    if (ms <= 0 || stopController.signal.aborted || context.stopped()) return;
+    await new Promise<void>(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        stopController.signal.removeEventListener('abort', done);
+        if (wakeWaiter === done) {
+          wakeWaiter = null;
+          rescheduleWaiter = null;
+          sleepUntil = null;
+        }
+        resolve();
+      };
+      const arm = (delay: number): void => {
+        if (settled) return;
+        if (timer) clearTimeout(timer);
+        if (delay <= 0) { done(); return; }
+        sleepUntil = now() + delay;
+        timer = setTimeout(done, delay);
+        timer.unref?.();
+      };
+      wakeWaiter = done;
+      rescheduleWaiter = arm;
+      stopController.signal.addEventListener('abort', done, { once: true });
+      arm(ms);
+    });
+  }
+
+  async function maybeBackfillOracle(context: ApyxLoopContext): Promise<void> {
+    if (!enableBackfill || backfillRunning || stopController.signal.aborted || context.stopped()) return;
+    const headRaw = lastOnchain?.cappedCrRoundId;
+    if (!headRaw || headRaw === backfilledHeadRoundId) return;
+    let headRound: bigint;
+    try { headRound = BigInt(headRaw); } catch { return; }
+    const phase = headRound >> 64n;
+    const headAgg = headRound & AGGREGATOR_ROUND_MASK;
+    if (headAgg <= 1n) {
+      backfilledHeadRoundId = headRaw;
+      backfillState = 'done';
+      return;
+    }
+
+    backfillRunning = true;
+    backfillState = 'running';
+    let batchesUsed = 0;
+    let incomplete = false;
+    let hitBatchCap = false;
+
+    const flushBatch = async (batchIds: bigint[], hasMoreAfter: boolean): Promise<boolean> => {
+      if (batchIds.length === 0) return true;
+      if (batchesUsed >= maxBackfillBatches) {
+        hitBatchCap = true;
+        return false;
+      }
+      const fetched = await rpc.fetchOracleRoundsBatch(batchIds, stopController.signal);
+      batchesUsed++;
+      if (fetched.length > 0) store.upsertOracleRounds(fetched);
+      // 严守 L093：批内全部缺失轮次均须返回才算本批完整；任一缺失保留在库外并标 partial 待下轮续补
+      const fetchedSet = new Set(fetched.map(r => r.roundId));
+      const allCovered = batchIds.every(id => fetchedSet.has(id.toString()));
+      if (!allCovered) {
+        incomplete = true;
+        return false;
+      }
+      if (hasMoreAfter && backfillPauseMs > 0) {
+        await sleepAbortable(backfillPauseMs, context);
+      }
+      return true;
+    };
+
+    try {
+      // 从 headAgg - 1 单向扫至 agg === 1：O(1) 跳过内存已知轮次，按批打包所有缺口（含离线/故障遗留的中间洞）
+      let batch: bigint[] = [];
+      for (let agg = headAgg - 1n; agg >= 1n; agg -= 1n) {
+        if (stopController.signal.aborted || context.stopped()) {
+          incomplete = true;
+          break;
+        }
+        const roundId = (phase << 64n) | agg;
+        if (store.hasOracleRound(roundId.toString())) continue;
+        batch.push(roundId);
+        if (batch.length >= backfillBatchSize) {
+          const ok = await flushBatch(batch, agg > 1n);
+          batch = [];
+          if (!ok) break;
+        }
+      }
+      if (!incomplete && !hitBatchCap && batch.length > 0) {
+        await flushBatch(batch, false);
+      }
+
+      if (!incomplete && !hitBatchCap && !stopController.signal.aborted && !context.stopped()) {
+        backfilledHeadRoundId = headRaw;
+        backfillState = 'done';
+      } else {
+        backfillState = 'partial';
+      }
+    } catch (error) {
+      if (!stopController.signal.aborted) {
+        log(`apyx: 预言机历史回填中断：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+        backfillState = 'partial';
+      }
+    } finally {
+      backfillRunning = false;
+    }
+  }
+
+  return {
+    view(opts = {}): ApyxSnapshotView {
+      const t = now();
+      if (opts.touch !== false) {
+        lastViewedAt = t;
+        // P1-3：无论是否首次切入活跃态，只要当前休眠截止晚于活跃节拍（lastPollAt + activePollMs），立刻唤醒或缩短定时器
+        const targetWakeAt = lastPollAt + activePollMs;
+        if (lastPollAt > 0 && sleepUntil !== null && sleepUntil > targetWakeAt) {
+          const remaining = targetWakeAt - t;
+          if (remaining <= 0) wakeWaiter?.();
+          else rescheduleWaiter?.(Math.max(50, remaining));
+        }
+      }
+      return buildSnapshotView(t);
+    },
+
+    history(range: ApyxHistoryRange): ApyxHistoryView {
+      return store.history(range, now(), backfillState);
+    },
+
+    async refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult> {
+      const t = now();
+      lastViewedAt = t;
+      if (inflightPoll) {
+        const snapshot = await untilAborted(inflightPoll, signal);
+        return { refreshed: true, cooldownRemainingMs: 0, snapshot };
+      }
+      const elapsed = t - lastManualRefreshAt;
+      if (lastManualRefreshAt > 0 && elapsed < refreshCooldownMs) {
+        return {
+          refreshed: false,
+          cooldownRemainingMs: refreshCooldownMs - elapsed,
+          snapshot: buildSnapshotView(t),
+        };
+      }
+      lastManualRefreshAt = t;
+      const snapshot = await pollOnce(signal);
+      return { refreshed: true, cooldownRemainingMs: 0, snapshot };
+    },
+
+    pollOnce,
+
+    async loop(context: ApyxLoopContext): Promise<void> {
+      while (!context.stopped() && !stopController.signal.aborted) {
+        const started = now();
+        try {
+          await pollOnce();
+        } catch (error) {
+          if (!stopController.signal.aborted) {
+            log(`apyx: 采集轮次异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+          }
+        }
+        if (context.stopped() || stopController.signal.aborted) break;
+        await maybeBackfillOracle(context);
+        if (context.stopped() || stopController.signal.aborted) break;
+        const interval = currentPollIntervalMs(now());
+        lastScheduledIntervalMs = interval;
+        const elapsed = Math.max(0, now() - started);
+        const delay = Math.max(1_000, interval - elapsed);
+        await sleepAbortable(delay, context);
+      }
+    },
+
+    shutdown(): void {
+      if (!stopController.signal.aborted) stopController.abort(new DOMException('Apyx 服务正在停止', 'AbortError'));
+      wakeWaiter?.();
+    },
+
+    close(): void {
+      if (!stopController.signal.aborted) stopController.abort(new DOMException('Apyx 服务已关闭', 'AbortError'));
+      wakeWaiter?.();
+      if (ownsStore) store.close();
+    },
+  };
+}

@@ -51,6 +51,7 @@
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》，内容见 [mev.md](mev.md) 第 5 节 |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
+| 链上 | Apyx 监控 | `#/apyx` | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控页（v0.182.0，R2，回滚版本 v0.181.0）》，做法见 [apyx.md](apyx.md) |
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
 | 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
 | 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
@@ -1117,3 +1118,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **对照与定位**：工作台无同功能页面；沿用本仓库既有 `.vl-page`、`.vl-tabs`、`.vl-sources`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式写在 `web/src/styles.css` 末尾（`.aw-*`），零内联 `style=` 与 `<script>`。归属左侧「交易中心」工作区，仅当配置了 `asterWick` 时显示。
 - **四个子页签与纯函数表单**：地址栏支持 `#/aster-wick`（运行总览）、`#/aster-wick/universe`（选币与挂单网）、`#/aster-wick/settings`（参数与风控）与 `#/aster-wick/history`（流水与收益）；参数草稿转换、校验、黑白名单解析、实盘确认文案与请求构造全部抽离在无 DOM 的 `web/src/aster-wick-form.ts`，由 `test/aster-wick.test.ts` 覆盖。所有写操作经 `/api/trade-requests/v1/write/aster-wick/*` 发送并带 `requestId` 幂等回执。
 - **本地替身预览**：`pnpm build:web; node scripts/dev-aster-wick.ts [--port 4739]`，不连外网、不用真实密钥。详见 [aster-wick.md](aster-wick.md)。
+
+## Apyx 独立监控页（v0.182.0，R2，回滚版本 v0.181.0）
+
+- **对照页面与样式**：工作台无同功能页面；沿用 `.aster-desk` / `.aster-module` 面板体系、`StateViews.tsx`、`use-live-resource.ts` 与 `svg-plot.tsx`，模块样式全部使用 `tokens.css` 变量写在 `web/src/styles.css` 末尾（`.aster-desk .apyx-*`），零内联 `style=` 与 `<script>`（满足页面 CSP）。侧栏登记于「链上」工作区「链上折价套利」之后（`#/apyx`）。
+- **页面结构（`web/src/ApyxPage.tsx` / `web/src/ApyxCharts.tsx` / `web/src/apyx-form.ts`）**：
+  - 顶部页头、5 枚数据源健康胶囊（`ETH RPC`、`预言机`、`Morpho`、`STRC`、`历史库`）与带 10 秒单飞冷却的「立即刷新」按钮（`POST /api/apyx/refresh`，纳入 `web/src/api.ts` 只读查询白名单，组件卸载自动中止在途请求）；
+  - 4 张核心 KPI 卡（`apxUSD / Capped CR` 脱锚比与区间标签、`apxUSD 现货 / 链上 CR`、`apyUSD / 金库净值` 与隐含价、Morpho 0% 闪电贷上限与峰值利用率）；
+  - 3 视角 × 5 区间（`24h / 7天 / 30天 / 90天 / 全部`）`SvgPlot` 历史趋势图（核心比率含参考线与折价警示带、Chainlink Capped CR 阶梯线与价格对照、Morpho 利用率与借款年化）；按窗口跨度动态计算采样断线阈值（避免长窗口 720 点抽稀误断线），固定窗口左边界钳制至 `history.from`；
+  - 协议发行/预言机与脱锚比率矩阵双栏、Curve 两池余额与 `10k / 100k / 500k` 买卖滑点分档表（明确标明买投 `quote`、卖换 `quote`，单档 revert 降级展示「不可用」）、Morpho Blue 借贷池表（>90% 利用率红标、GraphQL 故障展示「链上兜底」）、STRC 多所永续对照表与折叠主网合约清单。
+- **浏览器验收**：在本地离线替身预览 `node scripts/dev-apyx.ts --port 4739` 完成 `1280×800` 与 `390×844` 双视口实测，核验全部 7 个区块、三组图表与五档区间切换、悬停 tooltip、Curve `500.0k` 不可用标识、Morpho `99.09%` 利用率、双击刷新冷却与折叠合约清单；两视口均零横向溢出、非 tooltip 内联 `[style]` 为 `0`、零 console/pageerror/CSP 报错。详情见 [apyx.md](apyx.md) 与 [2026-12-05-apyx.md](reviews/2026-12-05-apyx.md)。

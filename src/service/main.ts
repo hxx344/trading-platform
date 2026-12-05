@@ -63,6 +63,7 @@ import { ASSET_DB_FILE } from '../asset/db.ts';
 import { assetModule } from '../asset/module.ts';
 import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
+import { apyxModule } from '../apyx/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
@@ -100,6 +101,7 @@ import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
+import { openApyx, type ApyxServiceOptions } from './apyx.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
 import type { NewsOptions } from '../news/feed.ts';
@@ -332,6 +334,8 @@ export interface StartOptions {
   news?: NewsOptions;
   /** Var 标的筛选（docs/var-screener.md）；不给就不连。命令行入口提供默认选项，由模块读取配置开关。 */
   varScreener?: VarScreenerOptions;
+  /** Apyx 独立监控（docs/apyx.md）；不给就不连。命令行入口默认开启只读公开链上与行情监控。 */
+  apyx?: ApyxServiceOptions;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
   dexSocketPath?: string;
   /** 测试替换 Variational 会话与执行传输。 */
@@ -364,7 +368,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -672,6 +676,10 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     sendTest: ivRobot ? text => sendFeishu(ivRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined) : undefined,
     log: line => process.stderr.write(`${line}\n`),
   }) : undefined;
+  // Apyx 独立监控（docs/apyx.md）：纯公开只读以太坊链上/Morpho/STRC 监控，只写 apyx.sqlite。
+  const apyx = apyxOptions
+    ? openApyx(dir, { perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [], ...apyxOptions }, { log: line => process.stderr.write(`${line}\n`) })
+    : undefined;
   // ASTER 配对双边错价挂单拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite + 按需盘口 WS。
   const asterDepthStream = createAsterDepthStream({
     ...(connect ? { connect } : {}),
@@ -797,6 +805,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     const when = (active: unknown) => active ? 'required' : 'absent';
     const newsLifecycle = when(config.news !== false && newsOptions);
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
+    const apyxLifecycle = when(apyx);
     const moduleManifest = {
       oil: declareExecutorModule('executor',
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
@@ -888,6 +897,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
       fundingbook: declareExecutorModule('executor', { http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
         fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown })),
+      apyx: declareExecutorModule('executor', { http: 'apyx', shell: 'apyx', run: apyxLifecycle, beginStop: apyxLifecycle },
+        apyxModule(apyx && { views: apyx.views, loop: apyx.loop, shutdown: apyx.shutdown })),
       asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(verifyAsterLedgerExecution(asterLedgerExecution(executor)), balanceHistory)),
       asterUnwind: declareExecutorModule('executor', { http: 'asterUnwind', run: 'required', beginStop: 'required' },
         asterUnwindModule({ views: asterUnwind.views, loop: asterUnwind.loop, beginStop: asterUnwind.beginStop })),
@@ -899,7 +910,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.close(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1008,6 +1019,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       oilPnl?.close();
       hynixBalance?.close();
       optionsIv?.close();
+      apyx?.close();
       asterUnwind.close();
       await asterWick?.drain();
       locks.release();
@@ -1057,7 +1069,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

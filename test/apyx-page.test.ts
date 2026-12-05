@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { APYX_REFERENCE } from '../src/apyx/contracts.ts';
+import { apyxHttp } from '../src/apyx/http.ts';
+import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
+import {
+  buildMorphoPlotData,
+  buildPricePlotData,
+  buildRatioPlotData,
+  fmtAge,
+  fmtCompactUsd,
+  fmtRatio,
+  fmtSignedPct,
+  parseApyxHistory,
+  parseApyxSnapshot,
+  sampleGapThresholdMs,
+  zoneMeta,
+} from '../web/src/apyx-form.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import { createHarness } from './harness.ts';
+
+function sampleHistory(now: number): ApyxHistoryView {
+  return {
+    range: '7d',
+    from: now - 7 * 86_400_000,
+    to: now,
+    generatedAt: now,
+    storage: {
+      persisted: true, degraded: false, error: null,
+      oracleRounds: 3, sampleCount: 3, backfillState: 'done',
+      oldestOracleAt: now - 3 * 86_400_000, latestOracleAt: now - 3_600_000,
+      oldestSampleAt: now - 2 * 3_600_000, latestSampleAt: now,
+    },
+    reference: APYX_REFERENCE,
+    oracleRounds: [
+      { roundId: '1', at: now - 3 * 86_400_000, cr: 1.0 },
+      { roundId: '2', at: now - 86_400_000, cr: 0.945 },
+      { roundId: '3', at: now - 3_600_000, cr: 0.8884 },
+    ],
+    samples: [
+      {
+        at: now - 2 * 3_600_000, cappedCr: 0.8884, apxUsd: 0.862, apyInApx: 1.45, apyVaultRate: 1.4696,
+        apyImpliedUsd: 1.2499, strcUsd: 87.5, apxToCr: 0.9703, apyToVault: 0.9867, apyToNav: 0.9574,
+        curveUsdcBal: 1_900_000, morphoUsdcUtil: 0.96, morphoUsdcBorrowApy: 0.28, morphoApxUtil: 0.78, morphoApxBorrowApy: 0.11,
+      },
+      // 中间间隔 1.5 小时 (> 30m)，须在图表中插入断线空行
+      {
+        at: now - 30 * 60_000, cappedCr: 0.8884, apxUsd: 0.831, apyInApx: 1.44, apyVaultRate: 1.4696,
+        apyImpliedUsd: 1.1966, strcUsd: 86.2, apxToCr: 0.9354, apyToVault: 0.9799, apyToNav: 0.9165,
+        curveUsdcBal: 1_550_000, morphoUsdcUtil: 0.992, morphoUsdcBorrowApy: 0.41, morphoApxUtil: 0.82, morphoApxBorrowApy: 0.14,
+      },
+      {
+        at: now, cappedCr: 0.8884, apxUsd: 0.8495, apyInApx: 1.449, apyVaultRate: 1.4696,
+        apyImpliedUsd: 1.2309, strcUsd: 87.1, apxToCr: 0.9562, apyToVault: 0.986, apyToNav: 0.9428,
+        curveUsdcBal: 1_800_000, morphoUsdcUtil: 0.988, morphoUsdcBorrowApy: 0.34, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.12,
+      },
+    ],
+  };
+}
+
+test('apyx-form：解析校验、格式化与区间文案', () => {
+  assert.throws(() => parseApyxSnapshot(null), /格式无效/);
+  assert.throws(() => parseApyxSnapshot({ generatedAt: 1 }), /缺少必要字段/);
+  assert.throws(() => parseApyxHistory({ samples: [] }), /缺少序列字段/);
+
+  assert.equal(fmtRatio(0.95624), '0.9562');
+  assert.equal(fmtRatio(null), '—');
+  assert.equal(fmtSignedPct(-4.38), '-4.38%');
+  assert.equal(fmtSignedPct(1.2), '+1.20%');
+  assert.equal(fmtCompactUsd(27_800_000), '$27.80M');
+  assert.equal(fmtAge(1_000_000 - 120_000, 1_000_000), '2 分钟前');
+  assert.equal(zoneMeta('extreme_dip').tone, 'err');
+  assert.equal(zoneMeta('dip_watch').label, '脱锚关注区');
+  assert.equal(zoneMeta('normal').tone, 'ok');
+});
+
+test('apyx-form：三组历史图构造、动态断线、价格图严格有序无折返、横轴钳制与冷启动', () => {
+  const now = 1_775_386_000_000;
+  // 24h 窗口（gapThreshold = 30m），且故意放入一条窗口前 3 天的预言机参考轮次和窗口内中间预言机轮次
+  const h24 = parseApyxHistory({
+    ...sampleHistory(now),
+    range: '24h',
+    from: now - 24 * 3_600_000,
+    to: now,
+    oracleRounds: [
+      { roundId: '1', at: now - 3 * 86_400_000, cr: 1.0 },
+      { roundId: '2', at: now - 15 * 60_000, cr: 0.885 },
+    ],
+  });
+
+  const ratios = buildRatioPlotData(h24);
+  assert.equal(ratios.hasData, true);
+  assert.equal(ratios.hoverRows.length, 3);
+  assert.equal(ratios.rows.length, 4, '24h 下 90m 缺口应插入 1 个断线空行');
+  assert.equal(ratios.rows[1]!.apxToCr, undefined);
+
+  const prices = buildPricePlotData(h24);
+  assert.equal(prices.hasData, true);
+  // 横轴左边界严守 history.from，不被 3 天前的休市参考轮次拉宽到 72 小时
+  assert.equal(prices.xDomain[0], h24.from);
+  // rows 严格按 time 升序，绝无向过去折返
+  for (let i = 1; i < prices.rows.length; i++) {
+    assert.ok(prices.rows[i]!.time > prices.rows[i - 1]!.time, `rows[${i}] 必须严格升序`);
+  }
+  // 落在连续非缺口段（now-30m 与 now 之间）的预言机更新（now-15m）不应打断 apxUsd 折线
+  const midOracleRow = prices.rows.find(r => r.time === now - 15 * 60_000);
+  assert.ok(midOracleRow && typeof midOracleRow.apxUsd === 'number', '中间预言机点应插值保持价格线连续');
+  // 真实 90m 采样缺口处保留断线空行且不打断 oracleCr
+  assert.ok(prices.rows.some(r => r.apxUsd === null && r.oracleCr !== null), '缺口行只断采样不断预言机阶梯');
+
+  // P1-4：30d 抽稀后（相邻点间隔 90 分钟）为连续走势，动态阈值不得将其误切成散点
+  const h30d: ApyxHistoryView = {
+    ...sampleHistory(now),
+    range: '30d',
+    from: now - 30 * 86_400_000,
+    to: now,
+    samples: Array.from({ length: 10 }, (_, i) => ({
+      at: now - (10 - i) * 90 * 60_000,
+      cappedCr: 0.95, apxUsd: 0.93, apyInApx: 1.45, apyVaultRate: 1.4696, apyImpliedUsd: 1.3485,
+      strcUsd: 92, apxToCr: 0.9789, apyToVault: 0.9867, apyToNav: 0.9659,
+      curveUsdcBal: 2_000_000, morphoUsdcUtil: 0.9, morphoUsdcBorrowApy: 0.2, morphoApxUtil: 0.8, morphoApxBorrowApy: 0.1,
+    })),
+  };
+  assert.ok(sampleGapThresholdMs(h30d) > 90 * 60_000);
+  const r30 = buildRatioPlotData(h30d);
+  assert.equal(r30.rows.length, 10, '30d 连续抽稀点不得误插断线');
+
+  const morpho = buildMorphoPlotData(h24);
+  assert.equal(morpho.hasData, true);
+  assert.equal(morpho.yDomain[0], 0);
+  assert.ok(morpho.yDomain[1] >= 100);
+
+  // 刚部署尚无 5m 采样但已有预言机回填轮次时，CR 与价格图立即可画
+  const cold = { ...h24, samples: [] };
+  assert.equal(buildRatioPlotData(cold).hasData, false);
+  assert.equal(buildPricePlotData(cold).hasData, true);
+});
+
+test('apyxHttp：路由校验、range 非法/重复 400、只读令牌 touch=false', async () => {
+  const touches: boolean[] = [];
+  const ranges: string[] = [];
+  let refreshed = 0;
+  const mockSnap = {
+    generatedAt: 1, blockNumber: 1, blockTimestamp: 1, staleAfterMs: 180_000, stale: false,
+    pollIntervalMs: 30_000, activeViewer: true,
+    sources: { rpc: { ok: true, at: 1, error: null, detail: null }, morpho: { ok: true, at: 1, error: null, detail: null }, strc: { ok: true, at: 1, error: null, detail: null } },
+    storage: { persisted: false, degraded: false, error: null, oracleRounds: 0, sampleCount: 0, backfillState: 'idle', oldestOracleAt: null, latestOracleAt: null, oldestSampleAt: null, latestSampleAt: null },
+    protocol: {}, ratios: {}, reference: APYX_REFERENCE, curves: {}, morpho: {}, strc: {},
+  } as unknown as ApyxSnapshotView;
+
+  const mod = apyxHttp({
+    view(opts) { touches.push(opts?.touch !== false); return mockSnap; },
+    history(range) { ranges.push(range); return sampleHistory(1_775_386_000_000); },
+    async refresh() { refreshed++; return { refreshed: true, cooldownRemainingMs: 0, snapshot: mockSnap }; },
+  });
+
+  const getMain = mod.routes.find(r => r.method === 'GET' && r.path === '/api/apyx')!;
+  const getHist = mod.routes.find(r => r.method === 'GET' && r.path === '/api/apyx/history')!;
+  const postRef = mod.routes.find(r => r.method === 'POST' && r.path === '/api/apyx/refresh')!;
+
+  const mkReq = (url: string, access: 'session' | 'read-token') => ({
+    url: new URL(url, 'http://127.0.0.1'),
+    method: 'GET',
+    params: [],
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+    guardReply() {},
+    ...(access === 'session' ? { access: 'session' as const, sessionId: 's1' } : { access: 'read-token' as const }),
+  });
+
+  await getMain.handle(mkReq('/api/apyx', 'session'));
+  await getMain.handle(mkReq('/api/apyx', 'read-token'));
+  assert.deepEqual(touches, [true, false]);
+
+  const hOk = await getHist.handle(mkReq('/api/apyx/history?range=30d', 'session'));
+  assert.equal('status' in hOk && hOk.status, 200);
+  assert.deepEqual(ranges, ['30d']);
+
+  const hBad = await getHist.handle(mkReq('/api/apyx/history?range=1y', 'session'));
+  assert.equal('status' in hBad && hBad.status, 400);
+
+  const hDup = await getHist.handle(mkReq('/api/apyx/history?range=7d&range=30d', 'session'));
+  assert.equal('status' in hDup && hDup.status, 400);
+
+  const pRef = await postRef.handle({ ...mkReq('/api/apyx/refresh', 'session'), method: 'POST' });
+  assert.equal('status' in pRef && pRef.status, 200);
+  assert.equal(refreshed, 1);
+
+  // 中止/超时返回 504 而非 500
+  const ac = new AbortController();
+  ac.abort(new DOMException('timeout', 'TimeoutError'));
+  const abortMod = apyxHttp({
+    view: () => mockSnap,
+    history: () => sampleHistory(1_775_386_000_000),
+    async refresh(sig) { throw sig?.reason ?? new Error('aborted'); },
+  });
+  const abortPost = abortMod.routes.find(r => r.method === 'POST' && r.path === '/api/apyx/refresh')!;
+  const pTimeout = await abortPost.handle({ ...mkReq('/api/apyx/refresh', 'session'), method: 'POST', signal: ac.signal });
+  assert.equal('status' in pTimeout && pTimeout.status, 504);
+});
+
+test('真实 HTTP 宿主集成：ReadViewCache 204 协商、会话/CSRF 鉴权与只读令牌 public 边界', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-http-'));
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir });
+  const { token } = readTokens.generate({ name: 'apyx-public', scopes: ['public'] });
+  const touches: boolean[] = [];
+  const snap: ApyxSnapshotView = {
+    generatedAt: 1_775_386_000_000, blockNumber: 24_811_595, blockTimestamp: 1_775_386_000_000,
+    staleAfterMs: 180_000, stale: false, pollIntervalMs: 30_000, activeViewer: true,
+    sources: { rpc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, morpho: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, strc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' } },
+    storage: { persisted: false, degraded: false, error: null, oracleRounds: 1, sampleCount: 1, backfillState: 'done', oldestOracleAt: 1, latestOracleAt: 1, oldestSampleAt: 1, latestSampleAt: 1 },
+    protocol: { apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80, cappedCr: 0.89, cappedCrRoundId: '1', cappedCrUpdatedAt: 1, cappedCrOffHours: false, strcOracleUsd: 87, strcOracleUpdatedAt: 1, apyOfficialNavUsd: 1.3, estimatedLiveCr: null, estimatedLiveBeta: 0.8 },
+    ratios: { apxToCr: 0.95, apxToCrDiscountPct: -5, zone: 'stress', apxToEstimatedCr: null, apxToEstimatedCrDiscountPct: null, apyToVault: 0.98, apyToVaultDiscountPct: -2, apyImpliedUsd: 1.23, apyToOfficialNav: 0.94, apyToOfficialNavDiscountPct: -6, apxToStrc100: 0.97, apxToStrc100DiscountPct: -3, reversionToMedianPct: 3.8 },
+    reference: APYX_REFERENCE,
+    curves: {
+      apxUsdc: { id: 'apx_usdc', name: 'a', address: '0x1', baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.84, spotMidPrice: 0.845, spotSpreadBps: 10, tiers: [] },
+      apyApx: { id: 'apy_apx', name: 'b', address: '0x2', baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.45, spotSellPrice: 1.44, spotMidPrice: 1.445, spotSpreadBps: 10, tiers: [] },
+    },
+    morpho: { flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1, apyUsdValueUsd: 1 }, markets: [] },
+    strc: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: 87, perpVsOraclePct: null, venues: [] },
+  };
+
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'apyx-test-login',
+    readTokens,
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view(opts) { touches.push(opts?.touch !== false); return snap; },
+      history: range => ({ ...sampleHistory(1_775_386_000_000), range }),
+      refresh: async () => ({ refreshed: true, cooldownRemainingMs: 0, snapshot: snap }),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // 未登录 401
+  assert.equal((await fetch(`${base}/api/apyx`)).status, 401);
+  assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 401);
+
+  // 登录会话：GET 200 + ReadViewCache 204 协商
+  const login = await fetch(`${base}/login?token=apyx-test-login`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+  const r1 = await fetch(`${base}/api/apyx`, { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(r1.status, 200);
+  const ver = r1.headers.get(READ_VERSION);
+  assert.ok(ver);
+  const r2 = await fetch(`${base}/api/apyx`, { headers: { cookie, [READ_CACHE]: ver! } });
+  assert.equal(r2.status, 204);
+
+  // POST /api/apyx/refresh 缺 x-pa-executor 返回 403 CSRF；带头返回 200
+  assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 200);
+
+  // 只读令牌（public）：允许 GET /api/apyx（touch=false）与 /api/apyx/history?range=7d，拒绝 POST /api/apyx/refresh 与多余参数
+  const rt1 = await fetch(`${base}/api/apyx`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(rt1.status, 200);
+  assert.equal(touches.at(-1), false);
+  assert.equal((await fetch(`${base}/api/apyx/history?range=7d`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+  assert.equal((await fetch(`${base}/api/apyx/history?range=7d&extra=1`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+});

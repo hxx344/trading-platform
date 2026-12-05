@@ -1,0 +1,369 @@
+// Apyx 独立监控模块共享数据模型与纯比率计算（docs/apyx.md）。
+import { APYX_REFERENCE } from './contracts.ts';
+import { scaleBigInt } from './abi.ts';
+
+export type ApyxHistoryRange = '24h' | '7d' | '30d' | '90d' | 'all';
+export const APYX_HISTORY_RANGES: readonly ApyxHistoryRange[] = ['24h', '7d', '30d', '90d', 'all'];
+
+export type ApyxRatioZone = 'premium' | 'normal' | 'stress' | 'dip_watch' | 'extreme_dip' | 'unknown';
+
+export interface ApyxSourceHealth {
+  ok: boolean;
+  at: number | null;
+  error: string | null;
+  detail: string | null;
+}
+
+export interface ApyxProtocolMetrics {
+  apxTotalSupply: number | null;
+  apyTotalSupply: number | null;
+  apyTotalAssetsInApx: number | null;
+  /** ERC-4626 convertToAssets(1e18)：1 枚 apyUSD 对应多少枚 apxUSD。 */
+  apyVaultRate: number | null;
+  /** 锁仓进 apyUSD 金库的 apxUSD 占比（0–100）。 */
+  stakedSharePct: number | null;
+  /** 链上 Accountable + Chainlink 封顶抵押率（0x2037...23b4，<=1.0）。 */
+  cappedCr: number | null;
+  cappedCrRoundId: string | null;
+  cappedCrUpdatedAt: number | null;
+  /** 预言机是否已超 2 小时未更新（通常对应美股休市或周末）。 */
+  cappedCrOffHours: boolean;
+  /** Chainlink STRC/USD 喂价（0xf4d2...8d23）。 */
+  strcOracleUsd: number | null;
+  strcOracleUpdatedAt: number | null;
+  /** 理论 apyUSD 官方净值（美元）= cappedCr * apyVaultRate。 */
+  apyOfficialNavUsd: number | null;
+  /** 休市参考估算实时锚（仅当预言机休市且有 STRC 永续现价时计算，不覆盖官方 CR）。 */
+  estimatedLiveCr: number | null;
+  estimatedLiveBeta: number;
+}
+
+export interface CurveDepthTierQuote {
+  amount: number;
+  /** buy: 用 quote 买入 base；sell: 卖出 base 换 quote。 */
+  buyEffPrice: number | null;
+  buySlippageBps: number | null;
+  buyAvailable: boolean;
+  buyReason: string | null;
+  sellEffPrice: number | null;
+  sellSlippageBps: number | null;
+  sellAvailable: boolean;
+  sellReason: string | null;
+}
+
+export interface CurvePoolMetrics {
+  id: 'apx_usdc' | 'apy_apx';
+  name: string;
+  address: string;
+  baseSymbol: string;
+  quoteSymbol: string;
+  coinsVerified: boolean;
+  baseBalance: number | null;
+  quoteBalance: number | null;
+  /** 按现货价折算的 quote 侧占池子总价值比例（0–100，越低代表池子越失衡/流动性枯竭）。 */
+  quoteSharePct: number | null;
+  /** 池子估算总 TVL（美元，仅当可换算为美元时有效）。 */
+  tvlUsd: number | null;
+  /** 1k 小单探测买价（买入 1 base 需支付多少 quote）。 */
+  spotBuyPrice: number | null;
+  /** 1k 小单探测卖价（卖出 1 base 可获得多少 quote）。 */
+  spotSellPrice: number | null;
+  spotMidPrice: number | null;
+  spotSpreadBps: number | null;
+  tiers: CurveDepthTierQuote[];
+}
+
+export interface MorphoMarketMetrics {
+  marketId: string;
+  label: string;
+  source: 'graphql' | 'onchain_fallback';
+  listed: boolean | null;
+  collateralSymbol: string;
+  collateralAddress: string;
+  loanSymbol: string;
+  loanAddress: string;
+  lltv: number;
+  /** 链上预言机价（单位：loan / collateral）。 */
+  oraclePrice: number | null;
+  /** 相对二级市场现货价的预言机偏离（正值表示预言机高于现货，单位 %）。 */
+  oracleVsSpotPct: number | null;
+  supplyAssets: number | null;
+  borrowAssets: number | null;
+  liquidityAssets: number | null;
+  supplyUsd: number | null;
+  borrowUsd: number | null;
+  liquidityUsd: number | null;
+  /** 利用率（0–1）。 */
+  utilization: number | null;
+  /** 借款年化（小数，如 0.325 = 32.5%）。 */
+  borrowApy: number | null;
+  /** 存款年化（小数）。 */
+  supplyApy: number | null;
+}
+
+export interface MorphoFlashLoanCaps {
+  apyUsd: number | null;
+  apxUsd: number | null;
+  usdc: number | null;
+  apyUsdValueUsd: number | null;
+}
+
+export interface StrcVenueQuote {
+  venue: string;
+  symbol: string;
+  markPrice: number | null;
+  bid: number | null;
+  ask: number | null;
+  spreadBps: number | null;
+  /** 年化资金费率（小数，负值表示空头付费）。 */
+  fundingAnnualized: number | null;
+  fundingIntervalHours: number | null;
+  updatedAt: number | null;
+}
+
+export interface StrcComparisonMetrics {
+  source: 'monitor' | 'binance_public' | 'none';
+  primaryVenue: string | null;
+  markPrice: number | null;
+  fundingAnnualized: number | null;
+  oraclePrice: number | null;
+  perpVsOraclePct: number | null;
+  venues: StrcVenueQuote[];
+}
+
+export interface ApyxRatios {
+  /** 核心脱锚比率：apxUSD 现货中间价 / 链上 Capped CR。 */
+  apxToCr: number | null;
+  apxToCrDiscountPct: number | null;
+  /** 脱锚区间分类。 */
+  zone: ApyxRatioZone;
+  /** 休市参考：apxUSD / 休市估算实时锚（β=0.80）。 */
+  apxToEstimatedCr: number | null;
+  apxToEstimatedCrDiscountPct: number | null;
+  /** apyUSD 二级市场汇率 / ERC-4626 金库净值（反映 20 天冷却期折价）。 */
+  apyToVault: number | null;
+  apyToVaultDiscountPct: number | null;
+  /** apyUSD 隐含美元价（apxUSD 美元价 * Curve apyUSD/apxUSD）。 */
+  apyImpliedUsd: number | null;
+  /** apyUSD 隐含美元价 / 官方净值 (CR * apyVaultRate)。 */
+  apyToOfficialNav: number | null;
+  apyToOfficialNavDiscountPct: number | null;
+  /** 对照：apxUSD / (STRC 永续 / 100)。 */
+  apxToStrc100: number | null;
+  apxToStrc100DiscountPct: number | null;
+  /** 相对 128 天历史中位数 (0.9865) 的回归空间（百分比，正值表示低于中位数）。 */
+  reversionToMedianPct: number | null;
+}
+
+export interface ApyxStorageStatus {
+  persisted: boolean;
+  degraded: boolean;
+  error: string | null;
+  oracleRounds: number;
+  sampleCount: number;
+  backfillState: 'idle' | 'running' | 'done' | 'partial';
+  oldestOracleAt: number | null;
+  latestOracleAt: number | null;
+  oldestSampleAt: number | null;
+  latestSampleAt: number | null;
+}
+
+export interface ApyxSnapshotView {
+  generatedAt: number;
+  blockNumber: number | null;
+  blockTimestamp: number | null;
+  staleAfterMs: number;
+  stale: boolean;
+  pollIntervalMs: number;
+  activeViewer: boolean;
+  sources: {
+    rpc: ApyxSourceHealth;
+    morpho: ApyxSourceHealth;
+    strc: ApyxSourceHealth;
+  };
+  storage: ApyxStorageStatus;
+  protocol: ApyxProtocolMetrics;
+  ratios: ApyxRatios;
+  reference: typeof APYX_REFERENCE;
+  curves: {
+    apxUsdc: CurvePoolMetrics;
+    apyApx: CurvePoolMetrics;
+  };
+  morpho: {
+    flashLoanCaps: MorphoFlashLoanCaps;
+    markets: MorphoMarketMetrics[];
+  };
+  strc: StrcComparisonMetrics;
+}
+
+export interface ApyxSamplePoint {
+  at: number;
+  cappedCr: number | null;
+  apxUsd: number | null;
+  apyInApx: number | null;
+  apyVaultRate: number | null;
+  apyImpliedUsd: number | null;
+  strcUsd: number | null;
+  apxToCr: number | null;
+  apyToVault: number | null;
+  apyToNav: number | null;
+  curveUsdcBal: number | null;
+  morphoUsdcUtil: number | null;
+  morphoUsdcBorrowApy: number | null;
+  morphoApxUtil: number | null;
+  morphoApxBorrowApy: number | null;
+}
+
+export interface ApyxOracleRoundPoint {
+  roundId: string;
+  at: number;
+  cr: number;
+}
+
+export interface ApyxHistoryView {
+  range: ApyxHistoryRange;
+  from: number;
+  to: number;
+  generatedAt: number;
+  storage: ApyxStorageStatus;
+  reference: typeof APYX_REFERENCE;
+  samples: ApyxSamplePoint[];
+  oracleRounds: ApyxOracleRoundPoint[];
+}
+
+export function roundNum(value: number | null, digits = 6): number | null {
+  if (value === null || !Number.isFinite(value)) return null;
+  const f = 10 ** digits;
+  return Math.round(value * f) / f;
+}
+
+export function ratioAndPct(numerator: number | null, denominator: number | null): { ratio: number | null; pct: number | null } {
+  if (numerator === null || denominator === null || !Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
+    return { ratio: null, pct: null };
+  }
+  const ratio = numerator / denominator;
+  return { ratio: roundNum(ratio, 5), pct: roundNum((ratio - 1) * 100, 2) };
+}
+
+export function classifyRatioZone(apxToCr: number | null): ApyxRatioZone {
+  if (apxToCr === null || !Number.isFinite(apxToCr)) return 'unknown';
+  if (apxToCr >= APYX_REFERENCE.peg) return 'premium';
+  if (apxToCr >= APYX_REFERENCE.stressMedian) return 'normal';
+  if (apxToCr > APYX_REFERENCE.dipTrigger) return 'stress';
+  if (apxToCr > APYX_REFERENCE.extremeDip) return 'dip_watch';
+  return 'extreme_dip';
+}
+
+export function computeOffHoursAnchor(
+  cappedCr: number | null,
+  strcOracleUsd: number | null,
+  strcPerpUsd: number | null,
+  offHours: boolean,
+  beta = APYX_REFERENCE.offHoursBeta,
+): number | null {
+  if (!offHours || cappedCr === null || strcOracleUsd === null || strcPerpUsd === null) return null;
+  if (cappedCr <= 0 || strcOracleUsd <= 0 || strcPerpUsd <= 0) return null;
+  const delta = (strcPerpUsd - strcOracleUsd) / strcOracleUsd;
+  const est = cappedCr * (1 + beta * delta);
+  if (!Number.isFinite(est) || est <= 0) return null;
+  return roundNum(Math.min(APYX_REFERENCE.peg, est), 6);
+}
+
+export function computeCurveTier(params: {
+  amount: number;
+  spotBuy: number | null;
+  spotSell: number | null;
+  buyOutBase: number | null;
+  buyOk: boolean;
+  sellOutQuote: number | null;
+  sellOk: boolean;
+}): CurveDepthTierQuote {
+  const { amount, spotBuy, spotSell, buyOutBase, buyOk, sellOutQuote, sellOk } = params;
+  const buyValid = buyOk && buyOutBase !== null && Number.isFinite(buyOutBase) && buyOutBase > 0;
+  const buyEffPrice = buyValid ? roundNum(amount / buyOutBase, 5) : null;
+  const buySlippageBps = buyEffPrice !== null && spotBuy !== null && spotBuy > 0
+    ? roundNum(((buyEffPrice - spotBuy) / spotBuy) * 10_000, 1)
+    : null;
+
+  const sellValid = sellOk && sellOutQuote !== null && Number.isFinite(sellOutQuote) && sellOutQuote > 0;
+  const sellEffPrice = sellValid ? roundNum(sellOutQuote / amount, 5) : null;
+  const sellSlippageBps = sellEffPrice !== null && spotSell !== null && spotSell > 0
+    ? roundNum(((spotSell - sellEffPrice) / spotSell) * 10_000, 1)
+    : null;
+
+  return {
+    amount,
+    buyEffPrice,
+    buySlippageBps,
+    buyAvailable: buyValid,
+    buyReason: buyValid ? null : '池子流动性不足或报价回退',
+    sellEffPrice,
+    sellSlippageBps,
+    sellAvailable: sellValid,
+    sellReason: sellValid ? null : '池子流动性不足或报价回退',
+  };
+}
+
+/** Morpho Blue 预言机精度换算：rawPrice / 10^(36 + loanDecimals - collateralDecimals)。 */
+export function computeMorphoOraclePrice(rawPrice: bigint | null, loanDecimals: number, collateralDecimals: number): number | null {
+  if (rawPrice === null || rawPrice <= 0n) return null;
+  const exp = 36 + loanDecimals - collateralDecimals;
+  if (exp < 0 || exp > 48) return null;
+  return roundNum(scaleBigInt(rawPrice, exp, 8), 6);
+}
+
+export function computeApyxRatios(input: {
+  apxSpotMid: number | null;
+  apyInApxMid: number | null;
+  cappedCr: number | null;
+  estimatedLiveCr: number | null;
+  apyVaultRate: number | null;
+  strcPerpUsd: number | null;
+}): ApyxRatios {
+  const { apxSpotMid, apyInApxMid, cappedCr, estimatedLiveCr, apyVaultRate, strcPerpUsd } = input;
+  const cr = ratioAndPct(apxSpotMid, cappedCr);
+  const est = ratioAndPct(apxSpotMid, estimatedLiveCr);
+  const vault = ratioAndPct(apyInApxMid, apyVaultRate);
+  const apyImpliedUsd = apxSpotMid !== null && apyInApxMid !== null && apxSpotMid > 0 && apyInApxMid > 0
+    ? roundNum(apxSpotMid * apyInApxMid, 5)
+    : null;
+  const officialNav = cappedCr !== null && apyVaultRate !== null && cappedCr > 0 && apyVaultRate > 0
+    ? cappedCr * apyVaultRate
+    : null;
+  const nav = ratioAndPct(apyImpliedUsd, officialNav);
+  const strc100 = strcPerpUsd !== null && strcPerpUsd > 0 ? strcPerpUsd / 100 : null;
+  const strc = ratioAndPct(apxSpotMid, strc100);
+  const reversionToMedianPct = cr.ratio !== null && cr.ratio > 0
+    ? roundNum(((APYX_REFERENCE.median128d - cr.ratio) / cr.ratio) * 100, 2)
+    : null;
+
+  return {
+    apxToCr: cr.ratio,
+    apxToCrDiscountPct: cr.pct,
+    zone: classifyRatioZone(cr.ratio),
+    apxToEstimatedCr: est.ratio,
+    apxToEstimatedCrDiscountPct: est.pct,
+    apyToVault: vault.ratio,
+    apyToVaultDiscountPct: vault.pct,
+    apyImpliedUsd,
+    apyToOfficialNav: nav.ratio,
+    apyToOfficialNavDiscountPct: nav.pct,
+    apxToStrc100: strc.ratio,
+    apxToStrc100DiscountPct: strc.pct,
+    reversionToMedianPct,
+  };
+}
+
+export function validHistoryRange(value: unknown): value is ApyxHistoryRange {
+  return typeof value === 'string' && (APYX_HISTORY_RANGES as readonly string[]).includes(value);
+}
+
+export function rangeDurationMs(range: ApyxHistoryRange): number | null {
+  switch (range) {
+    case '24h': return 24 * 3_600_000;
+    case '7d': return 7 * 86_400_000;
+    case '30d': return 30 * 86_400_000;
+    case '90d': return 90 * 86_400_000;
+    case 'all': return null;
+  }
+}

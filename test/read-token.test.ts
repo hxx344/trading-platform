@@ -116,7 +116,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
       ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'ondo', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
-      ...['asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
+      ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
     ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
@@ -141,7 +141,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }
@@ -185,6 +185,11 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/var-screener?symbol=BTC', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener/screen?sort=paybackAsc&limit=20&window=24h', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener/funding-stats?symbol=BTC&grade=medium_plus&limit=20', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/apyx', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/apyx/history?range=7d', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/apyx?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/apyx/history?range=7d&foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/apyx/refresh', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/native-spread/state', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/fundingbook/round?id=1', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/mev/state', 'http://x')), 'portfolio');

@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -43,6 +43,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // MEV 套利（docs/mev.md）：总是显示；还没启用时页面是启用向导。
   mev: { workspace: 'onchain', text: 'MEV 套利', href: '#/mev' },
   'chain-arb': { workspace: 'onchain', text: '链上折价套利', href: '#/chain-arb' },
+  // Apyx 独立监控（docs/apyx.md）：纯只读公开链上与 Morpho 池监控，命令行入口默认启用。
+  apyx: { workspace: 'onchain', text: 'Apyx 监控', href: '#/apyx' },
   status: { workspace: 'system', text: '运行状态', href: '#/status' },
   logs: { workspace: 'system', text: '日志', href: '#/logs' },
   // 飞书告警（docs/feishu-alerts.md）：没有单独设置的飞书通知按类别开关；总是显示。

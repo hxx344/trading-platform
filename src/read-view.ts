@@ -14,6 +14,7 @@ const displayGets = [
   // The page reads these every 2 and 5 seconds, and between two reads the lists mostly stay as they were.
   /^\/api\/news(?:\/moves)?$/,
   /^\/api\/var-screener(?:\/(?:screen|funding-stats|history))?$/,
+  /^\/api\/apyx(?:\/history)?$/,
 ];
 const displayPost = /^\/api\/monitor\/perpetual\/(?:metrics|funding-history|scanner-data|quality)$/;
 

@@ -223,3 +223,48 @@
 - 永续的自动平仓、换边时的自动反手、按 delta 动态调整。
 - 把比例写进配置、定时或自动开仓时带永续。
 - 永续的盈亏进「收益」页。
+
+## Deribit IV 监控（v0.181.0）
+
+2026-12-05 用户决定：先在期权模块（`#/options`）内做 Deribit 公开波动率监控，用于观察低波布局窗口、期限结构与远期（60–210 天）期权候选，为后续远期买波策略做准备。
+
+定级 R2（公开只读行情采集、缓存与时效、独立状态库、飞书阈值告警、公开只读令牌路由与前端新页签；不触及实盘下单、凭据、`options.sqlite`、主库或安装脚本）。回滚版本 `v0.180.0`。
+
+### 用户可见行为
+
+- 期权模块新增独立页签「IV 监控」（`#/options/iv`），由独立执行模块 `optionsIv` 挂载，命令行入口默认开启、无需 `config.json` 配置或 Deribit 密钥。
+  - 已配置 Bybit `options` 时作为第 6 个页签展示，Bybit 启动失败返回 503 时不影响 `#/options/iv` 正常读取；
+  - 未配置或已停用 Bybit `options` 时，侧栏仍显示「期权」，进入 `#/options` 直接展示 IV 监控页签，不发 `/api/options/state` 请求（原 Bybit 交易接口仍保持 404）。
+- 数据来源：Deribit 公开 REST（`get_volatility_index_data`、`get_historical_volatility`、`get_book_summary_by_currency`、`get_instruments`），覆盖 BTC 与 ETH。
+  - 小时 DVOL、15D RV 与期权链摘要每 60 秒轮询一次（扣减本轮耗时，3 分钟无新快照标为陈旧）；365 日日线 DVOL 每 15 分钟刷新（支持 `continuation` 有界向后分页，停滞或触及页数上限标为不完整）；合约目录每 30 分钟刷新并在发现新合约时受 60 秒冷却补刷。
+  - 拆分部署经 `market` 进程的 `deribitIv.*` 只读操作拉取；旧版 `market` 进程返回 404 时在页面提示更新或重启行情服务，不越过进程隔离直连公网。单进程与测试模式回退到本地只读抓取。
+- 指标口径：
+  - 全部波动率字段（DVOL、RV、ATM IV、`mark_iv`、偏度、坡度）均为年化百分点；
+  - 历史分位（30D / 90D / 365D）按日线收盘计算经验中位分位，IV Rank 按窗口 OHLC 高低点归一化至 0–100%，并标明有效样本天数与完整度；
+  - 期限结构按到期日聚合最接近远期价（`underlying_price`）的 ATM IV，用 Black-76（`r=0`、期货远期标价）估算合约 Δ 并抽取 25Δ Call/Put 计算 `RR25` 与 `BF25`；近月（~10D）对比远期（~120D）给出 `slopeFarMinusFront` 与正斜率/平坦/倒挂判断；
+  - 远期低波筛选覆盖 60–210 DTE、估算 `|Δ|` 0.10–0.55 的合约及同到期日 ATM 跨式组合：币本位报价乘以对应到期日 `underlying_price` 折算 USD 成本，缺单边报价时保留 `null`（显示 `--`，不按 0 计价差）；
+  - 综合状态信号区分低波布局窗口、波动率飙升/异动、期限结构倒挂、IV 低于 RV 贴水与常规区间，附量化原因。
+- 飞书阈值告警与独立库 `options-iv.sqlite`：
+  - 告警默认关闭；可在页面折叠面板配置监控币种、低波 365D 分位/绝对 DVOL 上限、高波分位、24h 飙升、期限倒挂、冷却分钟（5–10080）与回差幅度，保存采用 `expectedRevision` 乐观锁（冲突回 409）。
+  - 触发状态与冷却跨重启保存在 `options-iv.sqlite`（与 `options.sqlite` 和主库隔离），低波/高波分位规则要求 365D 历史样本完整才触发；有 `feishuMonitor` 队列时优先发行情告警机器人，否则发主告警机器人；支持 60 秒限频的测试消息发送。
+  - 期限结构低频快照每 15 分钟记 1 条、保留 90 天，启动时按币种恢复末行来源时间水位，仅写入严格更新的快照。
+- 接口（须登录）：
+  - `GET /api/options/iv?currency=BTC|ETH&window=7d|30d|90d|365d`（纯内存读；同时开放只读令牌 `public` 范围与 MCP `module_state(module='options', view='iv')`）；
+  - `GET /api/options/iv/alerts`、`POST /api/options/iv/alerts`、`POST /api/options/iv/alerts/test`（仅登录会话可用，只读令牌一律 403）。
+
+### 影响面
+
+- 新增：`src/market/deribit-iv-data.ts`、`src/options/iv-math.ts`、`src/options/iv-store.ts`、`src/options/iv-monitor.ts`、`src/options/iv-http.ts`、`src/options/iv-module.ts`、`src/service/options-iv.ts`、`web/src/options-iv-types.ts`、`web/src/options-iv-form.ts`、`web/src/OptionsIv.tsx`、`scripts/dev-options-iv.ts`。
+- 修改：`src/market/modules.ts`、`src/shell-view.ts`、`src/service/executor-modules.ts`、`src/service/main.ts`、`src/read-token.ts`、`src/read-view.ts`、`tools/mcp/readonly.ts`、`deploy/component-digests.mjs`、`web/src/route-parse.ts`、`web/src/App.tsx`、`web/src/OptionsPage.tsx`、`web/src/styles.css`。
+- 原 Bybit 期权交易路径（`src/options/engine.ts`、`orders.ts`、`module-http.ts`、`options.sqlite`）与 `config.json` / `secrets.json` 零改动。
+
+### 失败与回滚
+
+- Deribit 不可达或单接口超时：保留上次有效缓存，标出具体失败项并在超过 3 分钟后标记陈旧，不触发新告警。
+- `options-iv.sqlite` 无法打开：监控照常在内存运行，仅告警保存返回 503，不阻塞服务启动。
+- 回滚到 `v0.180.0`：直接 `sudo bash install.sh --version v0.180.0`，无需改配置或迁移数据库；数据目录中的 `options-iv.sqlite` 旧版本不读。
+
+### 本次不做
+
+- Deribit API 密钥接入、账户持仓读取或自动下单；
+- Deribit WebSocket 推送与 Bybit 期权链合并展示。

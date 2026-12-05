@@ -929,22 +929,25 @@ export const TOOLS: readonly Tool[] = [
     },
   },
   {
-    name: 'module_state', scope: 'portfolio',
+    name: 'module_state', scope: ['public', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请关闭 opportunities/history 或改看单轮 roundId',
-    description: `各独立模块状态：options（state|performance|rfq|market，expiry 为 13 位毫秒时间戳）、crossex（opportunities/history 布尔裁剪）、ondo（state|rewards+window）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
+    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、crossex（opportunities/history 布尔裁剪）、ondo（state|rewards+window）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
     inputSchema: schema({
       module: { type: 'string', enum: ['options', 'crossex', 'ondo', 'native_spread', 'fundingbook', 'mev'] },
-      view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'rewards', 'symbols', 'round'] },
+      view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'iv', 'rewards', 'symbols', 'round'] },
       opportunities: { type: 'boolean' },
       history: { type: 'boolean' },
       expiry: { type: 'string', pattern: EXPIRY_PATTERN.source },
+      currency: { type: 'string', enum: ['BTC', 'ETH'] },
+      ivWindow: { type: 'string', enum: ['7d', '30d', '90d', '365d'] },
       window: { type: 'integer', minimum: 1, maximum: 1440 },
       roundId: { type: 'integer', minimum: 1, maximum: 1_000_000_000 },
     }, ['module']),
-    run: async (args, get) => {
+    run: async (args, get, scopes) => {
       const module = pick(args, 'module', ['options', 'crossex', 'ondo', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
-      const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'rewards', 'symbols', 'round'] as const, 'state');
+      const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'iv', 'rewards', 'symbols', 'round'] as const, 'state');
+      requireScope(scopes, module === 'options' && view === 'iv' ? 'public' : 'portfolio', `module_state(${module}:${view})`);
       if (args.opportunities !== undefined && (typeof args.opportunities !== 'boolean' || module !== 'crossex')) {
         throw new ToolInputError('opportunities 只适用于 crossex，取 true 或 false');
       }
@@ -953,6 +956,12 @@ export const TOOLS: readonly Tool[] = [
       }
       if (args.expiry !== undefined && (module !== 'options' || view !== 'market')) {
         throw new ToolInputError('expiry 只适用于 options 的 view=market');
+      }
+      if (args.currency !== undefined && (module !== 'options' || view !== 'iv')) {
+        throw new ToolInputError('currency 只适用于 options 的 view=iv');
+      }
+      if (args.ivWindow !== undefined && (module !== 'options' || view !== 'iv')) {
+        throw new ToolInputError('ivWindow 只适用于 options 的 view=iv');
       }
       if (args.window !== undefined && (module !== 'ondo' || view !== 'rewards')) {
         throw new ToolInputError('window 只适用于 ondo 的 view=rewards');
@@ -964,8 +973,30 @@ export const TOOLS: readonly Tool[] = [
         throw new ToolInputError('view=performance 只适用于 options');
       }
       if (module === 'options') {
-        if (view !== 'state' && view !== 'performance' && view !== 'rfq' && view !== 'market') {
-          throw new ToolInputError('options 的 view 须为 state、performance、rfq 或 market');
+        if (view !== 'state' && view !== 'performance' && view !== 'rfq' && view !== 'market' && view !== 'iv') {
+          throw new ToolInputError('options 的 view 须为 state、performance、rfq、market 或 iv');
+        }
+        if (view === 'iv') {
+          const qs = new URLSearchParams();
+          if (args.currency !== undefined) {
+            if (args.currency !== 'BTC' && args.currency !== 'ETH') throw new ToolInputError('currency 须为 BTC 或 ETH');
+            qs.set('currency', args.currency);
+          }
+          if (args.ivWindow !== undefined) {
+            if (args.ivWindow !== '7d' && args.ivWindow !== '30d' && args.ivWindow !== '90d' && args.ivWindow !== '365d') {
+              throw new ToolInputError('ivWindow 须为 7d、30d、90d 或 365d');
+            }
+            qs.set('window', args.ivWindow);
+          }
+          const query = qs.toString();
+          const raw = await optional(get, `/api/options/iv${query ? `?${query}` : ''}`);
+          if (isPlainObject(raw) && isPlainObject(raw.detail) && Array.isArray(raw.detail.candidates)) {
+            const { candidates, ...detailRest } = raw.detail;
+            const fitted = fitArrayBudget({ ...raw, detail: detailRest }, 'candidates', candidates, BUDGET_BYTES);
+            const { candidates: trimmed, ...topRest } = fitted as Record<string, unknown>;
+            return { ...topRest, detail: { ...detailRest, candidates: trimmed } };
+          }
+          return raw;
         }
         if (view === 'market') {
           let path = '/api/options/market';

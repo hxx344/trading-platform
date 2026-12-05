@@ -123,6 +123,7 @@ export function App() {
     for (const entry of ['oil', 'options', 'asset', 'crossex', 'ondo', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
       if (state.modules[entry]) available.add(entry);
     }
+    if (state.modules.optionsIv) available.add('options');
     if (state.modules.varScreener) available.add('var-screener');
     if (state.modules.asterWick) available.add('aster-wick');
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
@@ -177,7 +178,7 @@ export function App() {
       case 'news': return <NewsPage onExpired={onExpired} />;
       case 'var-screener': return <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
-      case 'options': return <OptionsPage tab={route.tab} onExpired={onExpired} />;
+      case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
       case 'asset': return <AssetPage onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'ondo': return <OndoPage onExpired={onExpired} />;

@@ -233,6 +233,7 @@ test('页面地址：#/pair/<配对>、#/status 与 #/settings 分别打开详�
   assert.deepEqual(parseRoute('#/options/orders'), { page: 'options', tab: 'orders' });
   assert.deepEqual(parseRoute('#/options/performance'), { page: 'options', tab: 'performance' });
   assert.deepEqual(parseRoute('#/options/rfq'), { page: 'options', tab: 'rfq' });
+  assert.deepEqual(parseRoute('#/options/iv'), { page: 'options', tab: 'iv' });
   assert.deepEqual(parseRoute('#/options/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex', tab: 'positions' });
   for (const tab of ['trade', 'hedge', 'orders', 'settings'] as const) assert.deepEqual(parseRoute(`#/crossex/${tab}`), { page: 'crossex', tab });

@@ -1615,6 +1615,9 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     if (path.startsWith('/api/options/market')) {
       return { expiries: ['1798156800000'], rows: Array.from({ length: 90 }, (_, i) => ({ strike: 1000 + i, pad })) };
     }
+    if (path.startsWith('/api/options/iv')) {
+      return { selectedCurrency: 'BTC', window: '90d', detail: { dvol: 52, candidates: Array.from({ length: 80 }, (_, i) => ({ instrumentName: `BTC-25DEC26-${80000 + i * 500}-C`, pad })) } };
+    }
     if (path === '/api/fundingbook/state') {
       return {
         running: true,
@@ -1631,6 +1634,15 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   const deniedAlerts = await call(fakeGet, 'perpetual_monitor', { view: 'alerts' }, async () => ['public']);
   assert.equal(deniedAlerts.result?.isError, true);
   assert.match(deniedAlerts.result!.content[0]!.text, /没有 portfolio 范围/);
+  // public 令牌可调用 module_state(options, view=iv)，但不能调用 options 的 portfolio 视图；仅 portfolio 令牌调用 view=iv 被拒
+  const okPublicIv = await call(fakeGet, 'module_state', { module: 'options', view: 'iv', currency: 'ETH', ivWindow: '30d' }, async () => ['public']);
+  assert.equal(okPublicIv.result?.isError, undefined);
+  const deniedPublicOpt = await call(fakeGet, 'module_state', { module: 'options', view: 'state' }, async () => ['public']);
+  assert.equal(deniedPublicOpt.result?.isError, true);
+  assert.match(deniedPublicOpt.result!.content[0]!.text, /没有 portfolio 范围/);
+  const deniedPortfolioIv = await call(fakeGet, 'module_state', { module: 'options', view: 'iv' }, async () => ['portfolio']);
+  assert.equal(deniedPortfolioIv.result?.isError, true);
+  assert.match(deniedPortfolioIv.result!.content[0]!.text, /没有 public 范围/);
 
   // 契约校验：aster_pair(unwind) 必传 pairId；options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）
   assert.match((await call(fakeGet, 'aster_pair', { view: 'unwind' })).result!.content[0]!.text, /pairId/);
@@ -1659,6 +1671,7 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     ['market_quotes', { view: 'candles', market: 'hynix', days: 3, points: 25 }],
     ['module_state', { module: 'options', view: 'rfq' }],
     ['module_state', { module: 'options', view: 'market', expiry: '1798156800000' }],
+    ['module_state', { module: 'options', view: 'iv', currency: 'BTC', ivWindow: '90d' }],
     ['module_state', { module: 'crossex', history: false }],
     ['module_state', { module: 'ondo', view: 'rewards', window: 60 }],
     ['module_state', { module: 'native_spread', view: 'state' }],
@@ -1673,6 +1686,7 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   }
   assert.ok(seen.includes('/api/aster/unwind/state?pairId=xau'));
   assert.ok(seen.includes('/api/options/market?expiry=1798156800000'));
+  assert.ok(seen.includes('/api/options/iv?currency=BTC&window=90d'));
   assert.ok(seen.includes('/api/monitor/perpetual/quote?base=BTC'));
   assert.ok(seen.includes('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=15'));
   assert.ok(seen.includes('/api/state?jobs=0'));

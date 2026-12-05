@@ -27,6 +27,7 @@ hooks.deregister();
 // call sites always receive the market IPC implementation. Any other importer still adds the file and its children.
 const localReaders = new Map([
   ['src/service/monitor.ts', ['src/chain-arb/read.ts']],
+  ['src/service/options-iv.ts', ['src/market/deribit-iv-data.ts']],
   ['src/monitor/anthropic.ts', ['src/monitor/market-readers.ts']],
   ['src/monitor/hynix.ts', ['src/monitor/market-readers.ts']],
   ['src/monitor/oil.ts', ['src/monitor/market-readers.ts']],

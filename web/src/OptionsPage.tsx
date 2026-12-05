@@ -13,6 +13,7 @@ import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { PerformancePane, type PerformanceChoice } from './OptionsPerformance.tsx';
 import { RfqPane } from './OptionsRfq.tsx';
+import { IvPane } from './OptionsIv.tsx';
 
 // The options page follows the workbench Greeks desk (modules/greeks/app/static/index.html and app.js, 2f0593d): the
 // page header, five tabs (执行台, 持仓, 组合执行, 收益 in OptionsPerformance.tsx, 组合询价 in OptionsRfq.tsx), the alert strip, then the desk grid — strategy figures, the chain, the
@@ -26,10 +27,10 @@ const ACTIVE_MS = 1_000;
 const IDLE_MS = 5_000;
 const MARKET_MS = 10_000;
 const WRITE_TIMEOUT_MS = 30_000;
-export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq';
+export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv';
 const TABS: { tab: OptionsTab; href: string; text: string }[] = [
   { tab: 'desk', href: '#/options', text: '执行台' }, { tab: 'positions', href: '#/options/positions', text: '持仓' }, { tab: 'orders', href: '#/options/orders', text: '组合执行' },
-  { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' },
+  { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' }, { tab: 'iv', href: '#/options/iv', text: 'IV 监控' },
 ];
 const STOP_CONFIRM = '停止只撤未成交委托，已成交部分保留。确认停止？';
 const acceptsTask = (answer: TaskAccepted, planId: string) => answer?.planId === planId && /^[0-9a-f]{16}$/.test(answer.taskId)
@@ -263,7 +264,13 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
   </dialog>;
 }
 
-export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: () => void }) {
+export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTab; hasDesk?: boolean | null; hasIv?: boolean | null; onExpired: () => void }) {
+  // While /api/shell is still loading (null), do not poll Bybit /api/options/* so IV-only deployments emit zero 404s.
+  const shellPending = hasDesk === null;
+  const deskEnabled = hasDesk === undefined ? true : hasDesk === true;
+  const ivEnabled = hasIv === undefined ? true : hasIv === true;
+  const activeTab: OptionsTab = shellPending ? (tab === 'iv' ? 'iv' : 'desk') : !deskEnabled && ivEnabled ? 'iv' : tab === 'iv' && !ivEnabled ? 'desk' : tab;
+  const visibleTabs = shellPending ? (tab === 'iv' ? TABS.filter(item => item.tab === 'iv') : []) : TABS.filter(item => item.tab === 'iv' ? ivEnabled : deskEnabled);
   const [mode, setMode] = useState<StrategyMode | null>(null);
   const [preset, setPreset] = useState<string>('');
   const [custom, setCustom] = useState('');
@@ -291,7 +298,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   const planRef = useRef(plan);
   planRef.current = plan;
   const busyRef = useRef(false);
-  const state = useLiveResource<OptionsState>(OPTIONS_STATE_PATH, { intervalMs: busyRef.current ? ACTIVE_MS : IDLE_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired });
+  const state = useLiveResource<OptionsState>(OPTIONS_STATE_PATH, { intervalMs: busyRef.current ? ACTIVE_MS : IDLE_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled });
   const data = state.data;
   busyRef.current = data?.busy === true;
   const strategy = mode ?? data?.settings.strategyMode ?? 'iron_condor';
@@ -299,11 +306,11 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   const quantity = parseQuantity(quantityInput);
   // M50's leg sits on the ~14-day expiry, so its chain is read for the previewed expiry rather than the nearest Sunday.
   const [chainExpiry, setChainExpiry] = useState<number | null>(null);
-  const market = useLiveResource<OptionsMarket>(chainExpiry === null ? '/api/options/market' : `/api/options/market?expiry=${chainExpiry}`, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: tab === 'desk' });
+  const market = useLiveResource<OptionsMarket>(chainExpiry === null ? '/api/options/market' : `/api/options/market?expiry=${chainExpiry}`, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' });
   // M50: the day's signal is part of the address, so a new day or a flipped side starts a fresh read instead of showing the old leg.
   const m50Key = strategy === 'trend_m50' ? `${data?.m50?.day ?? ''}|${data?.m50?.signal?.side ?? ''}` : '';
   const previewPath = `/api/options/preview?quantity=${encodeURIComponent(quantity ?? '1')}&mode=${strategy}${m50Key ? `&signal=${encodeURIComponent(m50Key)}` : ''}`;
-  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: tab === 'desk' && quantity !== null });
+  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && quantity !== null });
   // An M50 read refused by the service (409: no signal yet, side changed) must not leave the last day's leg on the desk;
   // a passing timeout keeps the last preview as other reads do.
   const m50Stale = strategy === 'trend_m50' && (previewRead.error as { status?: number } | null)?.status === 409;
@@ -453,23 +460,28 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
   return <div className="options-desk">
     <header className="ph">
       <div className="ph-main">
-        <div className="ph-title"><h1>BTC 期权执行台</h1><span className="status-chip" data-mode="live">主网实盘 · {data?.account ?? '--'}</span></div>
-        <div className="ph-meta"><span>{strategy === 'trend_m50' ? 'M50 每日 08:15 信号 / 约 14 天到期' : '周五开仓 / 周日到期'}</span><span className="sep" aria-hidden="true" /><a href="#/options/orders">{hero ? `${hero.type === 'close' ? '平仓' : '开仓'}执行中 · ${STATUS_TEXT[hero.status]}` : '当前无活动执行'}</a><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
+        {deskEnabled ? <>
+          <div className="ph-title"><h1>BTC 期权执行台</h1><span className="status-chip" data-mode="live">主网实盘 · {data?.account ?? '--'}</span></div>
+          <div className="ph-meta"><span>{strategy === 'trend_m50' ? 'M50 每日 08:15 信号 / 约 14 天到期' : '周五开仓 / 周日到期'}</span><span className="sep" aria-hidden="true" /><a href="#/options/orders">{hero ? `${hero.type === 'close' ? '平仓' : '开仓'}执行中 · ${STATUS_TEXT[hero.status]}` : '当前无活动执行'}</a><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
+        </> : <>
+          <div className="ph-title"><h1>期权 IV 监控</h1><span className="status-chip" data-mode="live">Deribit 公开行情 · 只读</span></div>
+          <div className="ph-meta"><span>BTC / ETH 隐含波动率、期限结构与远期低波候选</span><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
+        </>}
       </div>
-      <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{marketAt ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}` : '行情同步中'}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div>
+      {deskEnabled ? <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{marketAt ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}` : '行情同步中'}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div> : null}
     </header>
     <nav className="subnav" aria-label="期权页面">
-      {TABS.map(item => <a key={item.tab} className={`tab${item.tab === tab ? ' active' : ''}`} href={item.href} aria-current={item.tab === tab ? 'page' : undefined}>{item.text}{item.tab === 'positions' && positionsCount ? <span className="count">{positionsCount}</span> : null}{item.tab === 'orders' && activeTasks.length ? <span className="count">{activeTasks.length}</span> : null}{item.tab === 'rfq' && data?.rfqActive ? <span className="count">进行中</span> : null}</a>)}
+      {visibleTabs.map(item => <a key={item.tab} className={`tab${item.tab === activeTab ? ' active' : ''}`} href={item.href} aria-current={item.tab === activeTab ? 'page' : undefined}>{item.text}{item.tab === 'positions' && positionsCount ? <span className="count">{positionsCount}</span> : null}{item.tab === 'orders' && activeTasks.length ? <span className="count">{activeTasks.length}</span> : null}{item.tab === 'rfq' && data?.rfqActive ? <span className="count">进行中</span> : null}</a>)}
     </nav>
-    <div className="strip">
+    {deskEnabled && activeTab !== 'iv' ? <div className="strip">
       {data?.reconciliation.pendingOrders ? <span className="item strip-count">{data.reconciliation.pendingOrders} 笔订单未结束</span> : null}
       {strip.map(text => <span key={text} className="item strip-alert">{text}</span>)}
       <span className="item">{schedule?.applicable === false ? 'M50 按每日信号手动确认' : schedule?.enabled ? `定时开仓 ${scheduleTime(schedule)}` : '只手动开仓'}{schedule?.marketFallback ? ' + IOC 兜底' : ''} · 每腿 {data?.settings.legQty ?? '--'} BTC · 最大亏损上限 {data ? money(data.settings.maxRiskUsd) : '--'} · 保证金上限 {data ? money(data.settings.maxMarginUsd) : '--'}</span>
-    </div>
+    </div> : null}
     <main className="shell">
-      <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} />
-      {notice ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
-      {tab === 'desk' ? <div className="tab-pane">
+      {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} /> : null}
+      {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
+      {activeTab === 'iv' ? <IvPane onExpired={onExpired} /> : shellPending ? <div className="empty">等待服务模块状态…</div> : activeTab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">
           <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(preview?.netCreditUsd)}</strong><small>每组策略</small></article>
           <article className="kpi"><span className="l">最大亏损</span><strong>{preview?.unboundedLoss ? '无上限' : money(preview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
@@ -518,7 +530,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
             <HealthPanel state={data} />
           </div>
         </div>
-      </div> : tab === 'positions' ? <div className="tab-pane"><div className="pos-grid">
+      </div> : activeTab === 'positions' ? <div className="tab-pane"><div className="pos-grid">
         <Panel className="tracked-panel" title="跟踪策略" detail={<span className="muted">{data?.tracked.mode ? strategyName(data.tracked.mode) : '无'}</span>} right={data?.tracked.groupId ? `开仓任务 ${data.tracked.groupId}` : undefined}>
           {data?.tracked.legs.length ? <div className="positions">{data.tracked.legs.map(leg => <div className="position-row" key={`${leg.symbol}|${leg.side}`}><strong>{leg.symbol}</strong><span>{leg.side} · {quantityText(leg.size)}</span><span className="muted">跟踪数量</span></div>)}</div> : <div className="empty">没有跟踪中的策略</div>}
           <p className="panel-f">平仓只平跟踪数量。持仓在交易所被手动平掉时，须有交易所平仓历史且再读持仓仍不在，才会退役对应的腿。</p>
@@ -530,7 +542,7 @@ export function OptionsPage({ tab, onExpired }: { tab: OptionsTab; onExpired: ()
           <div className="subhead log-title">成交与手续费<span>FILLS</span></div>
           {data?.executions.length ? <div className="executions">{data.executions.map(item => <div className="execution-row" key={item.execId}><strong>{item.symbol}</strong><span>{item.side} {item.execQty.toFixed(4)} · {money(item.execPrice)}{item.chainPrice !== null ? ` · 链基准 ${item.chainPrice.toFixed(4)}` : ''} · {utcTime(item.execTime)}</span><span className="exec-fee">-{item.execFee.toFixed(6)} {item.feeCurrency}</span></div>)}</div> : <div className="executions empty">暂无成交记录</div>}
         </section>
-      </div></div> : tab === 'performance' ? <div className="tab-pane"><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></div> : tab === 'rfq' ? <RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /> : <div className="tab-pane">
+      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></div> : activeTab === 'rfq' ? <RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /> : <div className="tab-pane">
         <section className="panel orders-panel" aria-label="组合执行" data-state={state.error ? 'stale' : 'ready'}>
           <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{state.error ? '刷新失败' : state.receivedAt ? `已同步 ${utcTime(state.receivedAt).slice(6)}` : '等待同步'}</span></div>
           <div className="orders-toolbar"><span>执行中 {activeTasks.length} 组 · 最近结束 {history.length} 组</span><span>前台每 {busy ? 1 : 5} 秒</span></div>

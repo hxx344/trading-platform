@@ -407,6 +407,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
   - `/api/{oil,hynix,goldoil}/market`（纯内存执行盘口）；
   - `/api/native-spread/state`、`/api/native-spread/symbols`、`/api/fundingbook/state`、`/api/fundingbook/round`（`id`）、`/api/mev/state`；
   - `/api/options/market`（`expiry`）、`/api/options/rfq`、`/api/ondo/rewards`（`window`）；
+  - **`public` 范围另增（v0.181.0）**：`/api/options/iv`（`currency`、`window`，Deribit 公开 IV 监控内存快照，告警配置接口不开放）；`module_state` 的 `options` 同步支持 `view='iv'`（可选 `currency`、`ivWindow`，候选列表按 90 KiB 预算裁剪）。
   - `/api/monitor/perpetual/{alerts,paper,crossex-settings,chain-arb-background}`。
 - **打码补强（`src/read-redact.ts`）**：`IDENTIFIER_FIELDS` 新增 `rpchost` 与 `executor`（MEV 合约地址与私有 RPC 主机名；`operator` 在监控告警规则中为 `gte`/`lte` 比较符，故不加进字段表，MEV 的 `0x` 热钱包地址由按值规则稳定转为 `addr-`）；`DIAGNOSTIC_FIELD` 新增 `[a-z]*fault`（覆盖 `MevStateView.fault`）。
 

@@ -406,6 +406,8 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // Reading the moves keeps the EQN poll going for another 90 seconds (src/news/feed.ts): public, bounded, no credential.
   { path: '/api/news', scope: 'public', query: [] },
   { path: '/api/news/moves', scope: 'public', query: [] },
+  // Deribit public IV monitor snapshot (in-memory only, no exchange call, no account data).
+  { path: '/api/options/iv', scope: 'public', query: ['currency', 'window'] },
   // 令牌读取不唤醒按需 WS / 公开 REST（touch: false），只读当前内存快照与本地历史；支持服务端筛选与分页避免超 512 KiB。
   { path: '/api/var-screener', scope: 'public', query: ['compact', 'onlyOpen', 'symbol', 'venue', 'category'] },
   {

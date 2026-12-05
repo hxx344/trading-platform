@@ -734,3 +734,76 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .aw-grid,.aw-grid-2{grid-template-columns:1fr}
   .aw-search{width:100%}
 }
+
+/* 本服务：期权模块 Deribit IV 监控页签（OptionsIv.tsx，docs/options.md）。 */
+.options-desk{min-width:0;max-width:100%}
+.options-desk .subnav{max-width:100%}
+.options-desk .iv-pane{display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%}
+.options-desk .iv-pane>.panel,.options-desk .iv-pane .panel-b{min-width:0;max-width:100%}
+.options-desk .iv-overview-panel .right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.options-desk .iv-coin-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.options-desk .iv-coin-card{display:flex;flex-direction:column;gap:8px;padding:12px 14px;text-align:left;min-width:0;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);transition:border-color .15s ease,background-color .15s ease}
+.options-desk .iv-coin-card:hover{background:var(--surface-3);border-color:var(--surface-6)}
+.options-desk .iv-coin-card.active{border-color:var(--accent);background:var(--surface-3)}
+.options-desk .iv-coin-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.options-desk .iv-coin-head strong{font-size:.9375rem;font-weight:650}
+.options-desk .iv-coin-nums{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:.75rem;color:var(--text-secondary)}
+.options-desk .iv-coin-nums b{font-family:var(--font-mono);color:var(--text-primary);font-weight:600}
+.options-desk .iv-coin-nums small{font-family:var(--font-mono);color:var(--text-tertiary)}
+.options-desk .iv-regime-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:.6875rem;font-weight:600;border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-secondary)}
+.options-desk .iv-regime-badge[data-tone="good"]{color:var(--emerald);background:var(--emerald-soft);border-color:rgba(45,190,135,.35)}
+.options-desk .iv-regime-badge[data-tone="danger"]{color:var(--error);background:var(--error-soft);border-color:var(--error-border)}
+.options-desk .iv-regime-badge[data-tone="warn"]{color:var(--warning);background:var(--warning-soft);border-color:var(--warning-border)}
+.options-desk .iv-regime-badge[data-tone="info"]{color:var(--info);background:var(--info-soft);border-color:rgba(110,168,254,.35)}
+.options-desk .iv-signal-banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 14px;padding:10px 14px;border-radius:var(--radius-md);border:1px solid var(--surface-5);background:var(--surface-2);font-size:.8125rem;line-height:1.55;overflow-wrap:anywhere}
+.options-desk .iv-signal-banner strong{font-weight:650}
+.options-desk .iv-signal-banner[data-tone="good"]{border-color:rgba(45,190,135,.4);background:var(--emerald-soft);color:var(--emerald)}
+.options-desk .iv-signal-banner[data-tone="danger"]{border-color:var(--error-border);background:var(--error-soft);color:#FF9AA1}
+.options-desk .iv-signal-banner[data-tone="warn"]{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.options-desk .iv-signal-banner[data-tone="info"]{border-color:rgba(110,168,254,.4);background:var(--info-soft);color:var(--info)}
+.options-desk .iv-charts-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;min-width:0}
+.options-desk .iv-charts-grid>.panel{min-width:0;max-width:100%}
+.options-desk .iv-plot-box{height:240px;margin-top:8px;min-width:0}
+.options-desk .iv-window-group{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.options-desk .iv-window-group .table-toggle.active{border-color:var(--accent);color:var(--accent)}
+.options-desk .swatch.iv-call{background:var(--emerald)}
+.options-desk .swatch.iv-put{background:var(--error)}
+.options-desk .iv-filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 0 12px;margin-bottom:10px;border-bottom:1px solid var(--surface-4);font-size:.75rem;color:var(--text-secondary)}
+.options-desk .iv-filter-bar label{display:inline-flex;align-items:center;gap:6px}
+.options-desk .iv-filter-bar select{height:30px;padding:2px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary)}
+.options-desk .iv-inline-check{cursor:pointer}
+.options-desk .iv-table-wrap{width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.options-desk .iv-table{width:100%;border-collapse:collapse;font-size:.75rem;white-space:nowrap}
+.options-desk .iv-table th{background:var(--surface-3);color:var(--text-tertiary);font-weight:500;text-align:left;padding:7px 10px;border-bottom:1px solid var(--surface-4)}
+.options-desk .iv-table td{padding:7px 10px;border-bottom:1px solid var(--surface-4);color:var(--text-primary)}
+.options-desk .iv-table th.r,.options-desk .iv-table td.r{text-align:right}
+.options-desk .iv-table td.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.options-desk .iv-table tbody tr:hover{background:var(--surface-3)}
+.options-desk .iv-table td.iv-msg-cell{white-space:normal;min-width:260px;overflow-wrap:anywhere}
+.options-desk .iv-side-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:.6875rem;font-weight:600;font-family:var(--font-mono)}
+.options-desk .iv-side-tag.call{color:var(--emerald);background:var(--emerald-soft)}
+.options-desk .iv-side-tag.put{color:var(--error);background:var(--error-soft)}
+.options-desk .iv-alerts-panel>summary.iv-alerts-summary{list-style:none;cursor:pointer;margin-bottom:0;border-bottom:0}
+.options-desk .iv-alerts-panel[open]>summary.iv-alerts-summary{margin-bottom:12px;border-bottom:1px solid var(--line)}
+.options-desk .iv-alerts-panel>summary.iv-alerts-summary::-webkit-details-marker{display:none}
+.options-desk .iv-alerts-body{display:flex;flex-direction:column;gap:12px}
+.options-desk .iv-alert-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px}
+.options-desk .iv-check-field,.options-desk .iv-check-group{display:flex;align-items:center;gap:10px;flex-wrap:wrap;grid-column:span 3;font-size:.8125rem;color:var(--text-primary)}
+.options-desk .iv-check-group label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.options-desk .iv-field-label{color:var(--text-secondary);font-size:.75rem}
+.options-desk .iv-input-field{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:.75rem;color:var(--text-secondary)}
+.options-desk .iv-input-field input{height:32px;width:100%;min-width:0;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-family:var(--font-mono)}
+.options-desk .iv-alert-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.options-desk .iv-history-block{display:flex;flex-direction:column;gap:8px;margin-top:4px;min-width:0}
+.options-desk .iv-history-block h3{font-size:.8125rem;color:var(--text-secondary)}
+@media (max-width:960px){
+  .options-desk .iv-charts-grid{grid-template-columns:1fr}
+  .options-desk .iv-alert-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .options-desk .iv-check-field,.options-desk .iv-check-group{grid-column:span 2}
+}
+@media (max-width:640px){
+  .options-desk .iv-coin-switch{grid-template-columns:1fr}
+  .options-desk .iv-alert-grid{grid-template-columns:1fr}
+  .options-desk .iv-check-field,.options-desk .iv-check-group{grid-column:span 1}
+  .options-desk .iv-plot-box{height:210px}
+}

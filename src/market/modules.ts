@@ -2,6 +2,7 @@ import type { OwnedCapabilityDeclaration } from '../module-capabilities.ts';
 import type { NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 import { createBookOperations } from './books.ts';
+import { createDeribitIvData } from './deribit-iv-data.ts';
 import { createFundingRankingData } from './funding-ranking-data.ts';
 import { bindMarketOperations } from './module-capabilities.ts';
 import { createMonitorData } from './monitor-data.ts';
@@ -15,6 +16,7 @@ const feedGroup = { owner: 'market', capabilities: { call: 'required', stream: '
 const marketModules = {
   books: readGroup,
   options: readGroup,
+  deribitIv: readGroup,
   fundingRanking: { owner: 'market', capabilities: { call: 'required', close: 'required' } },
   monitor: feedGroup,
   news: feedGroup,
@@ -30,6 +32,7 @@ export function createMarketModules(
 ): Readonly<Record<string, MarketOperations>> {
   const books = bindMarketOperations('books', marketModules.books, createBookOperations());
   const options = bindMarketOperations('options', marketModules.options, createOptionData());
+  const deribitIv = bindMarketOperations('deribitIv', marketModules.deribitIv, createDeribitIvData());
   const { fundingFeed, screenerFunding, ...monitorBindings } = createMonitorData();
   const monitor = bindMarketOperations('monitor', marketModules.monitor, monitorBindings);
   const fundingRanking = bindMarketOperations('fundingRanking', marketModules.fundingRanking,
@@ -40,5 +43,5 @@ export function createMarketModules(
   const venues = createVenueFeeds();
   const ondo = bindMarketOperations('ondo', marketModules.ondo, venues);
   const crossex = bindMarketOperations('crossex', marketModules.crossex, venues);
-  return { books, options, fundingRanking, monitor, news, varScreener, ondo, crossex };
+  return { books, options, deribitIv, fundingRanking, monitor, news, varScreener, ondo, crossex };
 }

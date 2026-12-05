@@ -115,6 +115,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     const sources = [
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
       ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'ondo', 'options'].map(module => `../src/${module}/module-http.ts`),
+      '../src/options/iv-http.ts',
       ...['asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
     ];
@@ -124,6 +125,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
       '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/crossex/instruments', '/api/crossex/market',
       '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/ondo/rewards', '/api/ondo/rewards/book', '/api/options/market', '/api/options/preview', '/api/options/rfq',
+      '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
@@ -174,6 +176,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/feishu-alerts', 'http://x')), 'system');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/diagnostics', 'http://x')), 'system');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/summary', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/options/iv', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&window=90d', 'http://x')), true);
+    assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&extra=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/options/iv/alerts', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/quote?base=BTC', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=20', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener?symbol=BTC', 'http://x')), 'public');

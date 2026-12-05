@@ -8,6 +8,12 @@
       "port": 4733
     },
     {
+      "name": "monitor-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-monitor.ts", "--port", "4731"],
+      "port": 4731
+    },
+    {
       "name": "varlighter-preview",
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-varlighter.ts", "--port", "4746"],

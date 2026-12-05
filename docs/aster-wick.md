@@ -1,7 +1,7 @@
 # `aster-wick`：Aster 挂单接针 + Binance 同步对冲模块
 
 > **风险等级：R3（高风险）** — 涉及 Aster / Binance 真实资金双边开平仓下单、账户凭据与并发写边界、独立状态库持久化及模块启停守卫。
-> **回滚基线**：首版模块基线 `v0.179.0`；页面凭据录入与动态激活（第 9 节）基线 `v0.185.1`。
+> **回滚基线**：首版模块基线 `v0.179.0`；页面凭据录入与动态激活（第 9 节）基线 `v0.185.1`；服务重启自动恢复（第 11 节）基线 `v0.188.0`。
 
 ---
 
@@ -106,7 +106,7 @@
 - **挂单网与动量撤单（`Quoter`）**：直连 Binance `wss://fstream.binance.com/stream` `@bookTicker`（新鲜度 `<= 1500 ms`，使用 `anySignal` 遵守 L206），维护 5 分钟 EMA 平滑基差（限幅 `[-25, +25] bps`）。A 档默认 `±80/130/220 bps`（`2000/3000/3000` 美元），B 档默认 `±120/220/350 bps`（`800/1200/1500` 美元），一律 `GTX` Post-Only；严格 Phase A 先撤后补、逆向逼近急撤 vs 有利远离惰性节流；单币 1s `>= 30 bps` / 5s `>= 80 bps` 或 BTC 1m `>= 150 bps` 时撤销近档进入冷却。
 - **即时对冲（`Hedger`）**：Aster 用户流 `wk-*` 推送快路径 + 3 秒 REST 对账兜底；按单币单飞锁计算精确十进制净差额（`src/decimal.ts`，L208）；发单前先落库 `wick_hedges(status='inflight')`（L095/L212）；L084 减险 3 级通道（35 bps IOC → 80 bps IOC → 盘口点差 `< 150 bps` 时 MARKET 兜底）；未知结果按原 `clientOrderId` 有界轮询并结合查单后最新持仓核验（L039/L091/L092/L093），超时或超限置 `attention` + `halted` + 飞书加急告警。
 - **回归平仓（`Unwinder`）**：价差收窄至 `<= exitTargetBps`（默认 15 bps）或收回 `>= 75%` 偏离、持仓满 `maxHoldMinutes`（默认 20 分钟）或临近付息结算前 5 分钟自动触发；默认方案 A（Aster `GTX reduceOnly` 追价 → 成交即刻 Binance IOC 跟平，超 120s 降级双边 IOC），支持切换方案 B（双边 IOC）及页面手动一键强平。
-- **全局熔断与停服恢复**：总在途名义上限 40,000 美元、最大活跃持仓币数 6、当日亏损上限 300 美元（`halted`）、连续 3 笔净亏自动暂停 15 分钟、单币裸露 `> 500` 美元持续 `> 5s` 立即 `halted`；`SIGTERM` 优雅 `drain` 撤清 `wk-*` 并最多等 5s 确认在途对冲；冷启动绝不自动 `running`，先核验 `inflight`/`unknown` 对冲单并清理孤儿 `wk-*`。
+- **全局熔断与停服恢复**：总在途名义上限 40,000 美元、最大活跃持仓币数 6、当日亏损上限 300 美元（`halted`）、连续 3 笔净亏自动暂停 15 分钟、单币裸露 `> 500` 美元持续 `> 5s` 立即 `halted`；`SIGTERM` 优雅 `drain` 撤清 `wk-*` 并最多等 5s 确认在途对冲，**保留持久化运行意图不覆写**；冷启动先核验 `inflight`/`unknown` 对冲单并清理孤儿 `wk-*`，核验与预检全部干净时按停机前状态自动恢复（见第 11 节）。
 
 ---
 
@@ -120,6 +120,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 4. `wick_hedges`：Binance `wh-*` 对冲/平仓逐笔执行与幂等恢复表
 5. `wick_telemetry`：端到端延时与事件采样（保留 14 天定期清理）
 6. `wick_commands`：交易请求幂等回执表（接入 `/api/trade-requests/v1/*`，L204）
+7. `wick_runtime_state`：单行持久化运行意图（`desired_status`/`desired_mode`/账户身份三元组/原因/连亏冷却截止时间；随 v0.189.0 增量补建，保持 `schema_version = 1` 向后兼容 `v0.188.0`）
 
 ---
 
@@ -188,3 +189,31 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 栏名改为「Aster 账户地址（user）」，提示写明可填独立钱包或子账号地址、不填主钱包地址；相关校验文案同步把「主钱包地址」改为「账户地址」。
   - `shared_wallet` 与 `shared_signer` 的报错指出撞上的是哪一项（如「ASTER 账户「main」的账户地址」「MEV 热钱包」）并给出子账号的填法。归属由 `AsterWickSetupConflicts.describeAddress` 提供（`src/service/main.ts`），只在已判定冲突后用于拼文案，不参与判定；未提供时退回通用说法。保存时与启动时的校验共用同一文案。
 - **待实测**：同一主钱包名下第三个子账号实盘跑接针尚未在真实账户上验证（子账号间保证金隔离、单向持仓模式、用户流），按第 8 节清单先影子后小额核对，结果回填 [live-results.md](live-results.md)。
+
+---
+
+## 11. 服务更新与重启自动恢复（v0.189.0，R3）
+
+### 11.1 R3 变更前对齐
+
+- **用户可见行为**：
+  1. 持久化模块最新运行意图（`stopped` / `shadow` / `running` / `paused` / `halted`，含 `mode`、暂停/停机原因及连亏冷却截止时间）。
+  2. 服务升级或重启（含 `SIGTERM` 优雅停机与异常退出后重启）后，冷启动先完成全部未结对冲恢复、交易所 `wk-*` 遗留挂单撤清与 DB 实盘挂单查单；确认账户身份三元组一致、L207 凭据文件有效、无异常且实盘预检通过后，自动恢复停机前的 `shadow` / `running` / `paused` 状态并推送飞书进度通知。
+  3. 页面运行总览顶部展示「服务重启已自动恢复」或「重启自动恢复已拦截」提示（`recoveryNotice`），可点「知道了」收起，人工执行任一启停操作后服务端自动清空；实盘启动确认弹窗同步告知重启自动恢复与异常拦截规则。
+- **影响面**：`src/aster-wick/types.ts`、`src/aster-wick/store.ts`、`src/aster-wick/engine.ts`、`src/aster-wick/quoter.ts`、`src/service/aster-wick.ts`、`src/service/feishu-alerts.ts`、`web/src/AsterWickPage.tsx`、`web/src/AsterWickSetup.tsx`、`web/src/aster-wick-form.ts`、`scripts/dev-aster-wick.ts`、`test/aster-wick.test.ts`、`test/aster-wick-setup.test.ts`。不改动 `src/aster-wick/http.ts`、`src/control/main.ts`、`executor-live.sqlite` 与 `deploy/install.sh`。
+- **失败表现与回滚方案**：
+  - 回滚基线：**`v0.188.0`**（`sudo bash install.sh --version v0.188.0`）。
+  - `wick_runtime_state` 以增量 `CREATE TABLE IF NOT EXISTS` 建在 `aster-wick.sqlite` 内，**保持 `PRAGMA user_version = 1` 不变**；回滚至 `v0.188.0` 时旧版完全忽略该表，零报错、无需改配置或删库。
+  - 任意安全门禁不通过（存在 `attention` / 未结对冲 / 未确认实盘挂单 / L207 凭据失效 / 停机窗口成交 / 今日实盘已触日亏上限 / 实盘预检失败 / 跨账户配置变更）均 fail-closed 降级为 `halted`、`paused(live)` 或 `stopped`，覆写持久化防再次重启幽灵自启，并推送 `aster-wick-fault` 告警。
+- **本期明确不做**：不新增独立“禁用重启自动恢复”配置开关；不跳过冷启动账本核验、停机窗口成交拦截或实盘预检；不在 `initialize()` 内阻塞等待完整选币池扫描。
+
+### 11.2 实际做法与安全边界
+
+1. **写入时机与 `drain()` 隔离**：`start`、`pause`（在发起异步撤单前先落盘 `paused`，并在页面连亏冷却期提供「取消自动恢复」按钮）、`stop`（在发起异步撤单前先落盘 `paused`/`stopped`，防止撤单途中遇 `SIGTERM`/崩溃重启复活 `running`）、`emergencyCancel`（在发起异步撤单前即落盘 `halted`）、`enterHalted`、`handlePositionClosed`（连亏暂停）与冷却到期切回运行时（带 `lifecycleActive === 0` 互斥与 `lifecycleGeneration` 递增）同步写入 `wick_runtime_state`；`beginStop()` / `drain()` 绝不覆写运行意图，且 `WickQuoter.cancelSlotInner` 按订单自身 `order.mode` 决定是否发交易所撤单。
+2. **账户身份绑定与凭据变更清零**：`wick_runtime_state` 绑定 `(asterAccountId, binanceSource, binanceAccountId)`；冷启动三元组不匹配时丢弃旧意图并覆写落地态。页面 `setup()` 写入凭据后与 `reset()` 删除凭据后均调用 `clearWickRuntimeState(dir)`（文件不存在时不建库），且 `setup()` 派生的新代次显式传 `allowAutoResume: false` 兜底，确保新录入、更换或移除后重录的账户绝不自动启动。
+3. **有界冷启动预检、严密未决挂单拦截与两阶段恢复**：
+   - L207 磁盘凭据校验覆盖冷启动外部调用之前、各阶段与预检每次退避重试之前；失效立即停机，绝不复用已吊销的内存密钥发签名请求。
+   - 冷启动遗留挂单撤单失败、`-2011` 后查单失败、DB 活动实盘单查回非终态且补撤未达终态、或预检期间异步触发 `halted`/`attention`/新成交时，一律按 L091 拦截自动恢复并落盘安全终态。
+   - `initialize()` 阶段仅执行账本核验与轻量化实盘预检（`allOpenOrdersDetailed` 首次失败且需恢复实盘时有界补读 1 次；`getPositionMode` / `accountBalance` / `dedicated` Binance `preflight` 区分硬拒绝不重试 vs 瞬时网络故障按 `[1s, 2s]` 退避最多 3 次，单次 `anySignal([signal], 8s)`，收到 `signal` 中止时立刻退出且**保留原持久化意图不覆写**）。
+   - 恢复成功后立即启动 Binance WS（订阅活跃持仓 + `BTCUSDT`）并置 `lastScanAt = 0`，选币池刷新与杠杆确认在暴露引擎后由 `stepOnce` 首拍后台非阻塞推进（扫描失败带 15s 退避；连亏冷却到期切回运行时无条件同步完整选币池至 WS）；实盘冷启动给予 15s `asterStreamWarmupUntil` 预热窗口，用户流连上前绝不挂新单也不误报断流故障，超时未连即转入正常断流保护与告警。
+4. **待实测**：真实服务器上执行页面「系统更新」触发执行面重启后的影子/实盘自动恢复与真实 Aster 用户流衔接（本机以替身与单测验证）。

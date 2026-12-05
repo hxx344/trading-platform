@@ -293,7 +293,7 @@ export function AsterWickSetupPanel({
       </div>
       <div className="panel-body">
         <p className="vl-note">
-          <Spin /> 正在核对本地账本、连接用户流并清理历史孤儿挂单，完成后将自动切换至运行总览（默认停止状态，不会自动挂单）。
+          <Spin /> 正在核对本地账本、连接用户流并清理历史孤儿挂单，完成后将自动切换至运行总览（首次配置默认停止；服务重启将在核验通过后按原状态恢复）。
         </p>
       </div>
     </section>;

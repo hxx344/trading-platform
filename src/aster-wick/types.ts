@@ -4,6 +4,28 @@ import { add, cmp, decimal, floorToStep, fromUnits, isZero, mul, sub, units } fr
 
 export type WickMode = 'shadow' | 'live';
 export type WickEngineStatus = 'stopped' | 'shadow' | 'running' | 'pausing' | 'paused' | 'draining' | 'halted';
+export type WickPersistedStatus = 'stopped' | 'shadow' | 'running' | 'paused' | 'halted';
+
+export interface WickRuntimeStateRecord {
+  desiredStatus: WickPersistedStatus;
+  desiredMode: WickMode;
+  asterAccountId: string;
+  binanceSource: 'oil' | 'dedicated';
+  binanceAccountId: string;
+  pauseReason: string | null;
+  haltReason: string | null;
+  lossCooldownUntil: number | null;
+  updatedAt: number;
+}
+
+export interface WickRecoveryNotice {
+  kind: 'resumed' | 'blocked';
+  previousStatus: WickPersistedStatus;
+  previousMode: WickMode;
+  currentStatus: WickEngineStatus;
+  message: string;
+  at: number;
+}
 export type WickTier = 'A' | 'B';
 export type WickOrderRole = 'catch' | 'unwind';
 export type WickDirection = 'long_aster' | 'short_aster';

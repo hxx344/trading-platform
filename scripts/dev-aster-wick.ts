@@ -18,10 +18,11 @@ import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { demoHttp } from './demo-http.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' }, setup: { type: 'boolean', default: false } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' }, setup: { type: 'boolean', default: false }, recovered: { type: 'boolean', default: false } } });
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 const setupMode = values.setup === true;
+const recoveredMode = values.recovered === true;
 
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-aster-wick-'));
@@ -285,8 +286,23 @@ if (wick) {
     updatedAt: now - 74_940,
   });
 
-  await wick.initialize(new AbortController().signal);
-  await wick.start({ requestId: '00000000-0000-4000-8000-000000000099', mode: 'shadow' }, 'demo-session');
+  if (recoveredMode) {
+    wick.store.saveRuntimeState({
+      desiredStatus: 'shadow',
+      desiredMode: 'shadow',
+      asterAccountId: '0x111122223333444455556666777788889999abcd',
+      binanceSource: 'oil',
+      binanceAccountId: binanceBinding.accountId,
+      pauseReason: null,
+      haltReason: null,
+      lossCooldownUntil: null,
+      updatedAt: now - 5_000,
+    });
+    await wick.initialize(new AbortController().signal);
+  } else {
+    await wick.initialize(new AbortController().signal);
+    await wick.start({ requestId: '00000000-0000-4000-8000-000000000099', mode: 'shadow' }, 'demo-session');
+  }
 }
 
 const httpTarget = wickManager ? wickManager.views : wick!;

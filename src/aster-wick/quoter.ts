@@ -829,7 +829,8 @@ export class WickQuoter {
     const startedAt = this.now();
 
     try {
-      if (mode === 'shadow') {
+      const orderMode = order.mode;
+      if (orderMode === 'shadow') {
         const closed = mergeOrderMonotonic(this.store.getOrder(order.clientOrderId), {
           ...order, status: 'canceled', updatedAt: startedAt, closedAt: startedAt,
         });
@@ -859,7 +860,7 @@ export class WickQuoter {
       );
       const doneAt = this.now();
       this.store.insertTelemetry({
-        at: doneAt, mode, kind: 'cancel', symbol: order.symbol,
+        at: doneAt, mode: orderMode, kind: 'cancel', symbol: order.symbol,
         wsDelayMs: null, prepMs: null, roundTripMs: doneAt - startedAt, expectedSlipBps: null, actualSlipBps: null,
         note: urgent ? '紧急撤单' : '惰性改挂撤单',
       });

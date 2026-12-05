@@ -151,6 +151,7 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
   onChanged: () => Promise<void>;
 }) {
   const dialog = useDialogGuard();
+  const [dismissedRecoveryAt, setDismissedRecoveryAt] = useState<number | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
   const writeBusyRef = useRef(write.busy);
@@ -165,6 +166,8 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
       ? '存在未平仓的实盘仓位，暂不能切换至影子观测'
       : null;
   const running = state.status === 'running' || state.status === 'shadow';
+  const coolingPaused = state.status === 'paused' && state.lossCooldownUntil !== null;
+  const canPause = running || coolingPaused;
   const isLive = state.mode === 'live' && state.status === 'running';
 
   const doStart = async (mode: WickMode) => {
@@ -223,24 +226,31 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
   const doPause = () => {
     const seen = stateRef.current;
     if (writeBusyRef.current !== null) return;
+    const cancellingCooldown = seen.status === 'paused' && seen.lossCooldownUntil !== null;
     void write.run('pause', () => submitDomainTrade('aster-wick', 'pause', requestId =>
       api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/pause`), { body: sessionActionBody(requestId, seen.sessionId) }), {
-      accepts: ans => ans?.status === 'paused' || ans?.status === 'stopped',
+      accepts: ans => (cancellingCooldown
+        ? (ans?.status === 'paused' && ans.lossCooldownUntil === null) || ans?.status === 'stopped'
+        : ans?.status === 'paused' || ans?.status === 'stopped'),
       stop: {
         target: `pause:${seen.sessionId}`,
         visible: dialog.isAlive,
         current: async () => {
           const latest = await api<WickStateView>(STATE_PATH);
-          return dialog.isAlive() && latest.sessionId === seen.sessionId && (latest.status === 'running' || latest.status === 'shadow');
+          return dialog.isAlive()
+            && latest.sessionId === seen.sessionId
+            && (latest.status === 'running' || latest.status === 'shadow' || (latest.status === 'paused' && latest.lossCooldownUntil !== null));
         },
-        confirm: original => dialog.confirm(scopedStopQuestion(original, '确认暂停开新单并撤回接针挂单？'), {
-          title: '确认再次暂停开新单', confirmLabel: '确认暂停', tone: 'danger',
+        confirm: original => dialog.confirm(scopedStopQuestion(original, cancellingCooldown ? '确认取消连亏自动恢复并保持人工暂停？' : '确认暂停开新单并撤回接针挂单？'), {
+          title: cancellingCooldown ? '确认再次取消自动恢复' : '确认再次暂停开新单', confirmLabel: '确认暂停', tone: 'danger',
         }),
       },
     }), result => {
       if (result.state === 'cancelled') return '已取消再次暂停。';
       void onChanged();
-      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '已暂停开新单并撤回接针挂单';
+      return result.state === 'recovered'
+        ? confirmedDomainTrade(result.requestId)
+        : cancellingCooldown ? '已取消连亏自动恢复，保持人工暂停' : '已暂停开新单并撤回接针挂单';
     });
   };
 
@@ -357,6 +367,15 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
   const winRate = state.todayStats.total > 0 ? `${Math.round((state.todayStats.wins / state.todayStats.total) * 100)}%` : '—';
 
   return <div className="aw-stack">
+    {state.recoveryNotice && dismissedRecoveryAt !== state.recoveryNotice.at ? (
+      <Callout
+        tone={state.recoveryNotice.kind === 'resumed' ? 'info' : 'warning'}
+        action={{ label: '知道了', onClick: () => setDismissedRecoveryAt(state.recoveryNotice!.at) }}
+      >
+        <strong>{state.recoveryNotice.kind === 'resumed' ? '服务重启已自动恢复' : '重启自动恢复已拦截'}</strong>
+        ：{state.recoveryNotice.message}（{stamp(state.recoveryNotice.at)}）
+      </Callout>
+    ) : null}
     {state.status === 'halted' ? (
       <Callout tone="error"><strong>策略已熔断停机（halted）</strong>：{state.haltReason ?? '发生严重风控或对冲异常'}。请先核实下方异常仓位，处置完毕后再重新启动。</Callout>
     ) : null}
@@ -380,8 +399,8 @@ function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
           <button type="button" className="button primary" disabled={write.busy !== null || isLive || blocker !== null || liveError !== null} title={blocker ?? undefined} onClick={() => void doStart('live')}>
             <Play size={14} aria-hidden="true" />启动实盘
           </button>
-          <button type="button" className="button secondary" disabled={write.busy !== null || !running} onClick={doPause}>
-            <Pause size={14} aria-hidden="true" />暂停开新单
+          <button type="button" className="button secondary" disabled={write.busy !== null || !canPause} title={coolingPaused ? '取消连亏到期自动恢复，转为人工暂停' : undefined} onClick={doPause}>
+            <Pause size={14} aria-hidden="true" />{coolingPaused ? '取消自动恢复' : '暂停开新单'}
           </button>
           <button type="button" className="button secondary" disabled={write.busy !== null || state.status === 'stopped' || state.status === 'halted'} onClick={doStop}>
             <Square size={14} aria-hidden="true" />停止

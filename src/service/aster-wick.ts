@@ -14,6 +14,7 @@ import type { TradeRequestResolution } from '../trade-request.ts';
 import { runUserStream, type SocketLike } from './stream.ts';
 import type { AsterWickServiceConfig } from './aster-wick-config.ts';
 import { WickEngine, type EngineAsterApi, type WickStateView } from '../aster-wick/engine.ts';
+import { clearWickRuntimeState } from '../aster-wick/store.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
 import {
@@ -169,6 +170,7 @@ export function openAsterWick(
   let pendingLock: { release(): void } | null = null;
   let pendingAddresses: readonly string[] = [];
   let pendingUsesOil = false;
+  let nextGenAllowAutoResume = true;
   let shut = false;
   let mutating = false;
   let wakeLoop: (() => void) | null = null;
@@ -313,7 +315,7 @@ export function openAsterWick(
     throw new ContractError(503, 'unavailable', '尚未配置 Aster 接针专用账户，请先在本页录入账户凭据');
   }
 
-  function buildEngineFor(id: ResolvedIdentity): { engine: WickEngine; asterTrading: AsterTradingConnector | null } {
+  function buildEngineFor(id: ResolvedIdentity, allowAutoResume: boolean): { engine: WickEngine; asterTrading: AsterTradingConnector | null } {
     const asterTrading = options.createAster
       ? null
       : new AsterTradingConnector({
@@ -358,6 +360,7 @@ export function openAsterWick(
             }
           },
       isCredentialsValid: id.managed ? undefined : isPageCredentialsIntact,
+      allowAutoResume,
       onAlert: (category, text) => {
         try { hooks.notify(category, text); } catch { /* notification failure never blocks engine */ }
       },
@@ -523,6 +526,13 @@ export function openAsterWick(
         asterUser: nextIdentity.aster.user,
         binanceAccountId: nextIdentity.binanceBinding.accountId,
       });
+      try {
+        clearWickRuntimeState(dir);
+      } catch (cause) {
+        hooks.log(`aster-wick: 清理旧运行态失败：${sanitizeErrorText(cause, 140)}`);
+      }
+      // Fail-closed: generations spawned by page setup() NEVER auto-resume even if runtime state cleanup hit a transient lock
+      nextGenAllowAutoResume = false;
       pendingLock = newLock;
       newLock = null;
       activeIdentity = nextIdentity;
@@ -597,6 +607,11 @@ export function openAsterWick(
         if (prevIdentity) stage = 'error';
         throw new ContractError(500, 'storage', msg);
       }
+      try {
+        clearWickRuntimeState(dir);
+      } catch (cause) {
+        hooks.log(`aster-wick: 移除凭据后清理运行态失败：${sanitizeErrorText(cause, 140)}`);
+      }
       activeIdentity = null;
       activeFingerprint = null;
       storedFileOnDisk = false;
@@ -665,7 +680,9 @@ export function openAsterWick(
       }
       if (genStopped()) return;
 
-      const built = buildEngineFor(id);
+      const allowAutoResume = nextGenAllowAutoResume;
+      nextGenAllowAutoResume = true;
+      const built = buildEngineFor(id, allowAutoResume);
       created = built.engine;
       writeLastAccount(dir, {
         asterUser: id.aster.user,

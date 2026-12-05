@@ -1,12 +1,14 @@
 // Lifecycle orchestrator for aster-wick: serialized command queue, durable rejection receipts,
 // cold-start orphan fill recovery, non-blocking budget-safe schedulers, L205 real-time guards, and idempotent drain.
 import { createHash } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
 import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport, LimitOrderRequest, MarketOrderRequest, OpenOrderSummary } from '../aster/trading.ts';
-import type { VenueConnector } from '../connector.ts';
+import { VenueError, type VenueConnector } from '../connector.ts';
 import { ContractError, pageCursor, type AccountBinding, type PageCursor } from '../contracts.ts';
 import { isZero, sub } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
 import type { FetchLike } from '../live/http.ts';
+import { PreflightError } from '../live/permissions.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
 import { isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
@@ -23,18 +25,54 @@ import {
   type WickEngineStatus,
   type WickMode,
   type WickOrderRecord,
+  type WickPersistedStatus,
   type WickPositionRecord,
+  type WickRecoveryNotice,
+  type WickRuntimeStateRecord,
 } from './types.ts';
 import { WickUnwinder } from './unwinder.ts';
 
 const WS_STABLE_RECOVERY_MS = 10_000;
 const WS_WARMUP_MS = 5_000;
+const ASTER_STREAM_WARMUP_MS = 15_000;
+const PREFLIGHT_TIMEOUT_MS = 8_000;
+const PREFLIGHT_RETRY_DELAYS_MS = [1_000, 2_000] as const;
+const SCAN_ERROR_RETRY_MS = 15_000;
 const RECONCILE_HEALTHY_MS = 15_000;
 const RECONCILE_DEGRADED_MS = 5_000;
 const BASIS_POLL_MS = 15_000;
 const BALANCE_INTERVAL_MS = 30_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const DRAIN_MAX_WAIT_MS = 5_000;
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isHardPreflightError(error: unknown): boolean {
+  if (error instanceof ContractError || error instanceof PreflightError) return true;
+  if (error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent')) return true;
+  return false;
+}
+
+function livePositionFingerprint(positions: readonly WickPositionRecord[]): string {
+  return positions
+    .map(p => `${p.id}|${p.status}|${p.asterQty}|${p.asterClosedQty}|${p.binanceQty}|${p.binanceClosedQty}`)
+    .sort()
+    .join(';');
+}
 
 export interface EngineAsterApi {
   allLimitRules(options: { signal: AbortSignal }): Promise<AsterContractSummary[]>;
@@ -75,6 +113,12 @@ export interface WickEngineDeps {
   wsFactory?: WebSocketFactory;
   now?: () => number;
   log?: (line: string) => void;
+  /** Optional overrides for bounded cold-start preflight retries and Aster user-stream warmup (mainly for tests). */
+  preflightRetryDelaysMs?: readonly number[];
+  preflightTimeoutMs?: number;
+  asterStreamWarmupMs?: number;
+  /** When false (e.g. fresh generation spawned by page setup()), ignore and clear any persisted runtime intent. */
+  allowAutoResume?: boolean;
 }
 
 export interface DailyStatsSummary {
@@ -99,6 +143,7 @@ export interface WickStateView {
   haltReason: string | null;
   pauseReason: string | null;
   lossCooldownUntil: number | null;
+  recoveryNotice: WickRecoveryNotice | null;
   marginGuarded: boolean;
   wsOutageGuarded: boolean;
   asterStreamHealthy: boolean;
@@ -150,6 +195,10 @@ export class WickEngine {
   private readonly notifyAlert: (category: 'aster-wick-fault' | 'aster-wick-progress', text: string) => void;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
+  private readonly preflightRetryDelaysMs: readonly number[];
+  private readonly preflightTimeoutMs: number;
+  private readonly asterStreamWarmupMs: number;
+  private readonly allowAutoResume: boolean;
 
   readonly store: WickStore;
   readonly feed: BinanceBookFeed;
@@ -169,9 +218,11 @@ export class WickEngine {
   private haltReason: string | null = null;
   private pauseReason: string | null = null;
   private lossCooldownUntil: number | null = null;
+  private recoveryNotice: WickRecoveryNotice | null = null;
   private marginGuarded = false;
   private wsOutageGuarded = false;
   private asterStreamStableSince: number | null = null;
+  private asterStreamWarmupUntil: number | null = null;
   private universe: UniverseSnapshot = { scannedAt: 0, active: [], excluded: [], l205BlockedSymbols: [], error: null };
   private readonly universeBySymbol = new Map<string, UniverseSymbolEntry>();
   /** Tracks `${symbol}:${leverage}` confirmed on Aster (P2-3). */
@@ -190,6 +241,8 @@ export class WickEngine {
   private stopCtrl = new AbortController();
   private unsubAsterOrders: (() => void) | null = null;
   private initialized = false;
+  private coldStartPhase = false;
+  private coldStartWsFills = 0;
   private stopping = false;
   private dbClosed = false;
   private drainPromise: Promise<void> | null = null;
@@ -225,6 +278,10 @@ export class WickEngine {
     this.notifyAlert = deps.onAlert ?? (() => undefined);
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? (line => process.stderr.write(`[aster-wick] ${line}\n`));
+    this.preflightRetryDelaysMs = deps.preflightRetryDelaysMs ?? PREFLIGHT_RETRY_DELAYS_MS;
+    this.preflightTimeoutMs = deps.preflightTimeoutMs ?? PREFLIGHT_TIMEOUT_MS;
+    this.asterStreamWarmupMs = deps.asterStreamWarmupMs ?? ASTER_STREAM_WARMUP_MS;
+    this.allowAutoResume = deps.allowAutoResume ?? true;
 
     this.store = openWickStore(deps.dataDir, this.now);
     const loaded = this.store.getConfig();
@@ -294,19 +351,73 @@ export class WickEngine {
   }
 
   /**
-   * Cold-start recovery (P0-1 / P0-4):
+   * Cold-start recovery & persisted state resumption:
    * 1. Recover persisted `inflight`/`unknown` Binance hedges
    * 2. Reconcile ALL live exchange `wk-*` open orders (capture any partial/full fills during downtime BEFORE canceling)
    * 3. Reconcile ALL DB `closed_at IS NULL` live orders missing from `openOrders` via `queryOrder` (never blindly mark canceled!)
-   * 4. Never auto-enter `running`
+   * 4. Restore persisted runtime intent (`shadow`/`running`/`paused`/`halted`/`stopped`) ONLY when account identity,
+   *    L207 credentials, reconciliation, risk limits, and live preflight all pass; fail closed on any anomaly.
    */
   async initialize(signal: AbortSignal): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    this.coldStartPhase = true;
+    this.coldStartWsFills = 0;
+    try {
+      await this.initializeInner(signal);
+    } finally {
+      this.coldStartPhase = false;
+    }
+  }
+
+  private async initializeInner(signal: AbortSignal): Promise<void> {
+    const rawSaved = this.store.getRuntimeState();
+    if (!this.allowAutoResume && rawSaved !== null) {
+      this.store.clearRuntimeState();
+    }
+    const saved = this.allowAutoResume ? rawSaved : null;
+    const identityMismatch = saved !== null && !this.identityMatches(saved);
+    const effectiveSaved = identityMismatch ? null : saved;
+    if (identityMismatch) {
+      this.log('冷启动检测到持久化运行态与当前账户配置不一致，已忽略旧账户自动恢复意图');
+    }
+
+    // L207: verify disk credentials BEFORE issuing any signed external calls (hedger/openOrders/preflight)
+    if (this.isCredentialsValid && !this.isCredentialsValid()) {
+      const preLivePositions = this.store.listActivePositions('live');
+      const preLiveOrders = this.store.listActiveOrders('live');
+      const hadNonStoppedIntent = effectiveSaved !== null && effectiveSaved.desiredStatus !== 'stopped';
+      if (hadNonStoppedIntent || preLivePositions.length > 0 || preLiveOrders.length > 0) {
+        this.status = 'halted';
+        this.mode = preLivePositions.length > 0 || preLiveOrders.length > 0 ? 'live' : (effectiveSaved?.desiredMode ?? 'live');
+        this.lossCooldownUntil = null;
+        this.pauseReason = null;
+        this.haltReason = '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常，冷启动已拒绝自动恢复并停机';
+        this.bumpSessionId();
+        this.persistRuntimeState('halted');
+        if (effectiveSaved && effectiveSaved.desiredStatus !== 'stopped' && effectiveSaved.desiredStatus !== 'halted') {
+          this.recoveryNotice = {
+            kind: 'blocked',
+            previousStatus: effectiveSaved.desiredStatus,
+            previousMode: effectiveSaved.desiredMode,
+            currentStatus: 'halted',
+            message: `重启前为「${this.persistedLabel(effectiveSaved)}」，但凭据文件校验未通过，已拦截自动恢复并停机`,
+            at: this.now(),
+          };
+        }
+        this.notifyAlert('aster-wick-fault', `【Aster 接针凭据失效停机】${this.haltReason}`);
+      } else {
+        this.status = 'stopped';
+      }
+      return;
+    }
 
     // P0-4: Real Aster user-stream events are ALWAYS hardcoded to mode='live' (never this.mode!)
     this.unsubAsterOrders = this.aster.subscribePrefixedOrders(WICK_ORDER_PREFIX, (accountId, report) => {
       if (this.dbClosed || accountId.toLowerCase() !== this.asterAccountId.toLowerCase()) return;
+      if (this.coldStartPhase && !isZero(report.filledQuantity)) {
+        this.coldStartWsFills++;
+      }
       if (report.clientOrderId.startsWith(`${WICK_ORDER_PREFIX}u`)) {
         void this.unwinder.handleAsterUnwindUpdate(report, this.config, this.stopCtrl.signal, true).catch(err => {
           if (!this.dbClosed) this.log(`平仓推单处理未捕获异常：${sanitizeErrorText(err)}`);
@@ -324,24 +435,554 @@ export class WickEngine {
     });
     if (signal.aborted || this.stopping) return;
 
+    const wantsLiveResume = effectiveSaved !== null && (
+      effectiveSaved.desiredStatus === 'running'
+      || (effectiveSaved.desiredStatus === 'paused' && effectiveSaved.desiredMode === 'live' && effectiveSaved.lossCooldownUntil !== null)
+    );
+
     // 2. Inspect and cancel orphan live `wk-*` open orders, capturing any fills accrued before/during cancel
-    let orphanFillsDetected = 0;
+    let venueCheck = await this.reconcileVenueOpenOrders(signal, signal);
+    if (signal.aborted || this.stopping) return;
+    if (!venueCheck.venueOpenReadOk && wantsLiveResume) {
+      if (this.isCredentialsValid && !this.isCredentialsValid()) {
+        // Defer cleanly to L207 check below without making another signed request
+      } else {
+        const retryReadSignal = anySignal([signal], this.preflightTimeoutMs);
+        venueCheck = await this.reconcileVenueOpenOrders(signal, retryReadSignal);
+        if (signal.aborted || this.stopping) return;
+      }
+    }
+    let orphanFillsDetected = venueCheck.orphanFillsDetected;
+    let unresolvedLiveOrders = venueCheck.unresolvedCount;
+    const { venueOpenIds, venueOpenReadOk } = venueCheck;
+
+    // 3. Reconcile DB open live orders that were NOT in venue openOrders (they may have filled while process was down!)
+    const dbActive = this.store.listActiveOrders();
+    for (const ord of dbActive) {
+      if (ord.mode === 'shadow') {
+        this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
+        continue;
+      }
+      if (venueOpenIds.has(ord.clientOrderId)) continue; // already handled above
+      if (!venueOpenReadOk) {
+        unresolvedLiveOrders++;
+        continue;
+      }
+      if (this.isCredentialsValid && !this.isCredentialsValid()) {
+        unresolvedLiveOrders++;
+        break;
+      }
+      try {
+        let queried = await this.aster.queryOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, { signal });
+        if (queried) {
+          const hadPriorFill = !isZero(ord.filledQty) || !isZero(queried.filledQuantity);
+          if (!isZero(queried.filledQuantity)) {
+            orphanFillsDetected++;
+            await this.ingestColdStartOrderFill(queried, signal);
+          }
+          if (!isTerminalOrderStatus(queried.status)) {
+            // Order still open on exchange despite missing from earlier openOrders snapshot -> attempt cancel & verify terminal
+            try {
+              const cancelRes = await this.aster.cancelOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, {
+                signal, beforeSend: () => undefined,
+              });
+              if ('missing' in cancelRes) {
+                queried = await this.aster.queryOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, { signal });
+              } else {
+                queried = cancelRes;
+              }
+              if (queried && !isZero(queried.filledQuantity)) {
+                orphanFillsDetected++;
+                await this.ingestColdStartOrderFill(queried, signal);
+              }
+            } catch {
+              unresolvedLiveOrders++;
+              continue;
+            }
+          }
+          if (queried && isTerminalOrderStatus(queried.status)) {
+            this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(ord.clientOrderId), {
+              ...ord,
+              exchangeOrderId: queried.orderId || ord.exchangeOrderId,
+              filledQty: queried.filledQuantity,
+              avgPrice: queried.averagePrice ?? ord.avgPrice,
+              status: queried.status,
+              updatedAt: this.now(),
+              closedAt: this.now(),
+            }));
+          } else if (queried === null) {
+            // L093: never close an order with observed fills as canceled on -2013
+            if (hadPriorFill) unresolvedLiveOrders++;
+            else this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
+          } else {
+            unresolvedLiveOrders++;
+          }
+        } else if (!isZero(ord.filledQty)) {
+          // L093: never close an order with previously observed fills as canceled on -2013
+          unresolvedLiveOrders++;
+        } else {
+          // Explicit -2013: order never existed or already purged without fill
+          this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
+        }
+      } catch {
+        unresolvedLiveOrders++;
+      }
+    }
+
+    if (signal.aborted || this.stopping) return;
+
+    const at = this.now();
+    const activeLivePositions = this.store.listActivePositions('live');
+    const activeLiveOrders = this.store.listActiveOrders('live');
+    const allActivePositions = this.store.listActivePositions();
+    const attnCount = Math.max(recovery.attentionCount, this.store.listAttentionPositions().length);
+    const unsettledHedgesCount = this.store.listUnsettledHedges().length;
+    const inFlightHedgesCount = this.hedger.activeInFlightCount();
+    const hedgingLiveCount = activeLivePositions.filter(p => p.status === 'hedging').length;
+
+    // Priority 1: Severe reconciliation anomalies, unresolved/open live orders, unsettled/in-flight hedges, or already halted -> halted
+    if (
+      this.status === 'halted'
+      || recovery.requiresHalt
+      || attnCount > 0
+      || unresolvedLiveOrders > 0
+      || activeLiveOrders.length > 0
+      || unsettledHedgesCount > 0
+      || inFlightHedgesCount > 0
+      || hedgingLiveCount > 0
+    ) {
+      const priorHaltReason = this.status === 'halted' ? this.haltReason : null;
+      this.status = 'halted';
+      this.mode = (
+        activeLivePositions.length > 0
+        || activeLiveOrders.length > 0
+        || unresolvedLiveOrders > 0
+        || unsettledHedgesCount > 0
+        || inFlightHedgesCount > 0
+      ) ? 'live' : (effectiveSaved?.desiredMode ?? 'live');
+      this.lossCooldownUntil = null;
+      this.pauseReason = null;
+      this.haltReason = priorHaltReason
+        ?? (attnCount > 0
+          ? `冷启动恢复检测到 ${attnCount} 笔待人工核对仓位`
+          : unsettledHedgesCount > 0 || inFlightHedgesCount > 0 || hedgingLiveCount > 0
+            ? `冷启动检测到未结清或在途实盘对冲（${Math.max(unsettledHedgesCount, inFlightHedgesCount, hedgingLiveCount)} 笔），请人工核实后解除`
+            : `冷启动存在 ${Math.max(unresolvedLiveOrders, activeLiveOrders.length)} 笔实盘遗留挂单无法确认终态，请核实后解除`);
+      this.bumpSessionId();
+      this.persistRuntimeState('halted');
+      if (effectiveSaved && effectiveSaved.desiredStatus !== 'stopped' && effectiveSaved.desiredStatus !== 'halted') {
+        this.recoveryNotice = {
+          kind: 'blocked',
+          previousStatus: effectiveSaved.desiredStatus,
+          previousMode: effectiveSaved.desiredMode,
+          currentStatus: 'halted',
+          message: `重启前为「${this.persistedLabel(effectiveSaved)}」，但${this.haltReason}，已拦截自动恢复并停机`,
+          at,
+        };
+      }
+      if (!priorHaltReason) {
+        this.notifyAlert('aster-wick-fault', `【Aster 接针冷启动停机】${this.haltReason}，已保持 halted 等待人工核实`);
+      }
+      return;
+    }
+
+    // Priority 2: L207 revoked/tampered credentials on disk (re-check after async Steps 1-3)
+    if (this.isCredentialsValid && !this.isCredentialsValid()) {
+      const hadNonStoppedIntent = effectiveSaved !== null && effectiveSaved.desiredStatus !== 'stopped';
+      if (hadNonStoppedIntent || activeLivePositions.length > 0) {
+        this.status = 'halted';
+        this.mode = activeLivePositions.length > 0 ? 'live' : (effectiveSaved?.desiredMode ?? 'live');
+        this.lossCooldownUntil = null;
+        this.pauseReason = null;
+        this.haltReason = '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常，冷启动已拒绝自动恢复并停机';
+        this.bumpSessionId();
+        this.persistRuntimeState('halted');
+        if (effectiveSaved && effectiveSaved.desiredStatus !== 'stopped' && effectiveSaved.desiredStatus !== 'halted') {
+          this.recoveryNotice = {
+            kind: 'blocked',
+            previousStatus: effectiveSaved.desiredStatus,
+            previousMode: effectiveSaved.desiredMode,
+            currentStatus: 'halted',
+            message: `重启前为「${this.persistedLabel(effectiveSaved)}」，但凭据文件校验未通过，已拦截自动恢复并停机`,
+            at,
+          };
+        }
+        this.notifyAlert('aster-wick-fault', `【Aster 接针凭据失效停机】${this.haltReason}`);
+      } else {
+        this.status = 'stopped';
+      }
+      return;
+    }
+
+    // Priority 3: Engine was halted before shutdown -> never auto-clear halted
+    if (effectiveSaved?.desiredStatus === 'halted') {
+      this.status = 'halted';
+      this.mode = effectiveSaved.desiredMode;
+      this.lossCooldownUntil = null;
+      this.pauseReason = null;
+      this.haltReason = effectiveSaved.haltReason || '停机前处于异常停机状态，请人工核实后重新启动';
+      this.bumpSessionId();
+      return;
+    }
+
+    // Priority 4: Unexpected live fills accrued during downtime or cold-start WS stream -> downgrade to paused(live)
+    const totalDowntimeFills = orphanFillsDetected + this.coldStartWsFills;
+    if (totalDowntimeFills > 0) {
+      this.status = 'paused';
+      this.mode = 'live';
+      this.lossCooldownUntil = null;
+      this.haltReason = null;
+      this.pauseReason = `冷启动补记停机窗口成交 ${totalDowntimeFills} 笔，已暂停开新单，请核实持仓`;
+      this.feed.setSymbols(this.store.listActivePositions('live').map(p => p.symbol));
+      this.feed.start();
+      this.bumpSessionId();
+      this.persistRuntimeState('paused');
+      if (effectiveSaved && (effectiveSaved.desiredStatus === 'running' || effectiveSaved.desiredStatus === 'shadow' || effectiveSaved.lossCooldownUntil !== null)) {
+        this.recoveryNotice = {
+          kind: 'blocked',
+          previousStatus: effectiveSaved.desiredStatus,
+          previousMode: effectiveSaved.desiredMode,
+          currentStatus: 'paused',
+          message: `重启前为「${this.persistedLabel(effectiveSaved)}」，但${this.pauseReason}`,
+          at,
+        };
+      }
+      this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${this.pauseReason}`);
+      return;
+    }
+
+    // Priority 5: No valid intent or intent was stopped
+    if (!effectiveSaved || effectiveSaved.desiredStatus === 'stopped') {
+      if (activeLivePositions.length > 0) {
+        this.status = 'paused';
+        this.mode = 'live';
+        this.lossCooldownUntil = null;
+        this.haltReason = null;
+        this.pauseReason = '冷启动检测到在途实盘持仓，已暂停开新单，请确认是否继续运行或平仓';
+        this.feed.setSymbols(activeLivePositions.map(p => p.symbol));
+        this.feed.start();
+        this.bumpSessionId();
+        if (identityMismatch) {
+          this.persistRuntimeState('paused');
+          if (saved && saved.desiredStatus !== 'stopped' && saved.desiredStatus !== 'halted') {
+            const msg = '检测到账户或对冲腿配置已变更，已忽略原账户运行态并因在途实盘持仓保持暂停开新单';
+            this.recoveryNotice = {
+              kind: 'blocked',
+              previousStatus: saved.desiredStatus,
+              previousMode: saved.desiredMode,
+              currentStatus: 'paused',
+              message: msg,
+              at,
+            };
+            this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${msg}`);
+          }
+        }
+      } else {
+        this.status = 'stopped';
+        this.mode = effectiveSaved?.desiredMode ?? 'shadow';
+        this.pauseReason = null;
+        this.haltReason = null;
+        this.lossCooldownUntil = null;
+        if (identityMismatch) {
+          this.persistRuntimeState('stopped');
+          if (saved && saved.desiredStatus !== 'stopped' && saved.desiredStatus !== 'halted') {
+            const msg = '检测到账户或对冲腿配置已变更，已忽略原账户的运行状态并保持停止，请核对后手动启动';
+            this.recoveryNotice = {
+              kind: 'blocked',
+              previousStatus: saved.desiredStatus,
+              previousMode: saved.desiredMode,
+              currentStatus: 'stopped',
+              message: msg,
+              at,
+            };
+            this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${msg}`);
+          }
+        }
+      }
+      return;
+    }
+
+    // Priority 6: Manual pause (no loss cooldown timer)
+    if (effectiveSaved.desiredStatus === 'paused' && effectiveSaved.lossCooldownUntil === null) {
+      const forcedLive = activeLivePositions.length > 0 && effectiveSaved.desiredMode !== 'live';
+      this.status = 'paused';
+      this.mode = forcedLive ? 'live' : effectiveSaved.desiredMode;
+      this.lossCooldownUntil = null;
+      this.haltReason = null;
+      this.pauseReason = effectiveSaved.pauseReason ?? '服务重启后保持暂停开新单（在途持仓继续监控平仓）';
+      if (allActivePositions.length > 0) {
+        this.feed.setSymbols(allActivePositions.map(p => p.symbol));
+        this.feed.start();
+      }
+      this.bumpSessionId();
+      if (forcedLive) this.persistRuntimeState('paused');
+      this.recoveryNotice = {
+        kind: 'resumed',
+        previousStatus: 'paused',
+        previousMode: effectiveSaved.desiredMode,
+        currentStatus: 'paused',
+        message: '服务重启后已保持停机前的暂停开新单状态（在途持仓继续监控平仓）',
+        at,
+      };
+      return;
+    }
+
+    // Priority 7: Loss-cooldown pause still active (not yet expired)
+    if (effectiveSaved.desiredStatus === 'paused' && effectiveSaved.lossCooldownUntil !== null && at < effectiveSaved.lossCooldownUntil) {
+      if (effectiveSaved.desiredMode === 'live') {
+        const preLiveFp = livePositionFingerprint(activeLivePositions);
+        const preWsFills = this.coldStartWsFills;
+        const preflight = await this.checkLiveColdStartGate(signal, venueOpenReadOk);
+        if (signal.aborted || this.stopping) return;
+        if (this.interceptLateColdStartAnomaly(effectiveSaved, preLiveFp, preWsFills)) return;
+        if (!preflight.ok) {
+          this.handleLiveColdStartBlocked(effectiveSaved, preflight.reason, this.store.listActivePositions('live'), preflight.credentialsRevoked);
+          return;
+        }
+        this.applyAsterBalance(preflight.balance);
+        this.status = 'paused';
+        this.mode = 'live';
+        this.haltReason = null;
+        this.lossCooldownUntil = effectiveSaved.lossCooldownUntil;
+        this.pauseReason = effectiveSaved.pauseReason ?? '连亏暂停冷却中，到期后将自动恢复实盘';
+        this.wsOutageGuarded = false;
+        this.asterStreamWarmupUntil = this.now() + this.asterStreamWarmupMs;
+        this.lastScanAt = 0;
+        this.feed.setSymbols(this.store.listActivePositions().map(p => p.symbol));
+        this.feed.start();
+        this.bumpSessionId();
+        this.recoveryNotice = {
+          kind: 'resumed',
+          previousStatus: 'paused',
+          previousMode: 'live',
+          currentStatus: 'paused',
+          message: '服务重启核验通过，仍在连亏冷却暂停期，到期后将自动恢复实盘',
+          at: this.now(),
+        };
+        this.notifyAlert('aster-wick-progress', '【Aster 接针重启已恢复】服务重启核验通过，继续保持连亏冷却暂停，到期后自动恢复实盘');
+        return;
+      }
+      // Shadow cooldown pause (defensive completeness)
+      if (activeLivePositions.length > 0 || activeLiveOrders.length > 0) {
+        this.blockShadowDueToLiveOpen(effectiveSaved, activeLivePositions, at);
+        return;
+      }
+      this.status = 'paused';
+      this.mode = 'shadow';
+      this.haltReason = null;
+      this.lossCooldownUntil = effectiveSaved.lossCooldownUntil;
+      this.pauseReason = effectiveSaved.pauseReason ?? '服务重启后保持冷却暂停';
+      this.lastScanAt = 0;
+      this.feed.setSymbols(allActivePositions.map(p => p.symbol));
+      this.feed.start();
+      this.bumpSessionId();
+      this.recoveryNotice = {
+        kind: 'resumed',
+        previousStatus: 'paused',
+        previousMode: 'shadow',
+        currentStatus: 'paused',
+        message: '服务重启后继续保持冷却暂停，到期后将自动恢复影子观测',
+        at,
+      };
+      return;
+    }
+
+    // Priority 8: Resume shadow mode (either desiredStatus === 'shadow' or expired shadow cooldown)
+    const resumeTargetMode: WickMode = effectiveSaved.desiredStatus === 'shadow'
+      ? 'shadow'
+      : effectiveSaved.desiredStatus === 'running'
+        ? 'live'
+        : effectiveSaved.desiredMode;
+
+    if (resumeTargetMode === 'shadow') {
+      if (activeLivePositions.length > 0 || activeLiveOrders.length > 0) {
+        this.blockShadowDueToLiveOpen(effectiveSaved, activeLivePositions, at);
+        return;
+      }
+      this.status = 'shadow';
+      this.mode = 'shadow';
+      this.pauseReason = null;
+      this.haltReason = null;
+      this.lossCooldownUntil = null;
+      this.wsOutageGuarded = false;
+      this.asterStreamWarmupUntil = null;
+      this.lastScanAt = 0;
+      this.feed.setSymbols(allActivePositions.map(p => p.symbol));
+      this.feed.start();
+      this.bumpSessionId();
+      this.persistRuntimeState('shadow');
+      this.recoveryNotice = {
+        kind: 'resumed',
+        previousStatus: effectiveSaved.desiredStatus,
+        previousMode: effectiveSaved.desiredMode,
+        currentStatus: 'shadow',
+        message: '服务重启核验通过，已自动恢复影子观测（shadow）',
+        at,
+      };
+      this.notifyAlert('aster-wick-progress', '【Aster 接针已自动恢复】服务重启核验通过，已恢复影子观测 (shadow)');
+      return;
+    }
+
+    // Priority 9: Resume live running (either desiredStatus === 'running' or expired live loss cooldown)
+    const preLiveFp = livePositionFingerprint(activeLivePositions);
+    const preWsFills = this.coldStartWsFills;
+    const preflight = await this.checkLiveColdStartGate(signal, venueOpenReadOk);
+    if (signal.aborted || this.stopping) return;
+    if (this.interceptLateColdStartAnomaly(effectiveSaved, preLiveFp, preWsFills)) return;
+    if (!preflight.ok) {
+      this.handleLiveColdStartBlocked(effectiveSaved, preflight.reason, this.store.listActivePositions('live'), preflight.credentialsRevoked);
+      return;
+    }
+
+    this.applyAsterBalance(preflight.balance);
+    this.status = 'running';
+    this.mode = 'live';
+    this.pauseReason = null;
+    this.haltReason = null;
+    this.lossCooldownUntil = null;
+    this.wsOutageGuarded = false;
+    this.asterStreamWarmupUntil = this.now() + this.asterStreamWarmupMs;
+    this.lastScanAt = 0;
+    this.feed.setSymbols(this.store.listActivePositions().map(p => p.symbol));
+    this.feed.start();
+    this.bumpSessionId();
+    this.persistRuntimeState('running');
+    this.recoveryNotice = {
+      kind: 'resumed',
+      previousStatus: effectiveSaved.desiredStatus,
+      previousMode: effectiveSaved.desiredMode,
+      currentStatus: 'running',
+      message: '服务重启核验与实盘预检全部通过，已自动恢复实盘运行（live）',
+      at: this.now(),
+    };
+    this.notifyAlert('aster-wick-progress', '【Aster 接针已自动恢复】服务重启核验与实盘预检通过，已恢复实盘运行 (live)');
+  }
+
+  /** L091 post-await check for cold-start Priority 7/9: never overwrite concurrent halt/attention/unsettled hedges/position changes. */
+  private interceptLateColdStartAnomaly(
+    saved: WickRuntimeStateRecord,
+    preLiveFingerprint: string,
+    preWsFills: number,
+  ): boolean {
+    const at = this.now();
+    if (this.status === 'halted') {
+      const reason = this.haltReason || '冷启动预检期间触发异常停机';
+      this.mode = 'live';
+      this.haltReason = reason;
+      this.lossCooldownUntil = null;
+      this.pauseReason = null;
+      this.bumpSessionId();
+      this.persistRuntimeState('halted');
+      this.recoveryNotice = {
+        kind: 'blocked',
+        previousStatus: saved.desiredStatus,
+        previousMode: saved.desiredMode,
+        currentStatus: 'halted',
+        message: `重启前为「${this.persistedLabel(saved)}」，但预检期间触发停机（${reason}），已拦截自动恢复`,
+        at,
+      };
+      return true;
+    }
+    const attn = this.store.listAttentionPositions();
+    const liveOrders = this.store.listActiveOrders('live');
+    const latestLivePos = this.store.listActivePositions('live');
+    const unsettledHedges = this.store.listUnsettledHedges().length;
+    const inFlightHedges = this.hedger.activeInFlightCount();
+    const hedgingPos = latestLivePos.filter(p => p.status === 'hedging').length;
+    if (attn.length > 0 || liveOrders.length > 0 || unsettledHedges > 0 || inFlightHedges > 0 || hedgingPos > 0) {
+      const reason = attn.length > 0
+        ? `冷启动预检期间检测到 ${attn.length} 笔待人工核对仓位`
+        : unsettledHedges > 0 || inFlightHedges > 0 || hedgingPos > 0
+          ? `冷启动预检期间检测到未结清或在途实盘对冲（${Math.max(unsettledHedges, inFlightHedges, hedgingPos)} 笔）`
+          : `冷启动预检期间检测到 ${liveOrders.length} 笔未终结实盘挂单`;
+      this.mode = 'live';
+      this.enterHalted(reason);
+      this.bumpSessionId();
+      this.recoveryNotice = {
+        kind: 'blocked',
+        previousStatus: saved.desiredStatus,
+        previousMode: saved.desiredMode,
+        currentStatus: 'halted',
+        message: `重启前为「${this.persistedLabel(saved)}」，但${reason}，已拦截自动恢复并停机`,
+        at,
+      };
+      this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${reason}，已停机等待人工核实`);
+      return true;
+    }
+    if (livePositionFingerprint(latestLivePos) !== preLiveFingerprint || this.coldStartWsFills > preWsFills) {
+      const today = this.todayStatsFor('live', at);
+      if (today.netPnlUsd <= -this.config.dailyLossLimitUsd) {
+        const reason = `冷启动预检期间发生实盘成交且当日累计净亏 $${Math.abs(today.netPnlUsd).toFixed(2)} 已达上限 $${this.config.dailyLossLimitUsd}`;
+        this.mode = 'live';
+        this.enterHalted(reason);
+        this.bumpSessionId();
+        this.recoveryNotice = {
+          kind: 'blocked',
+          previousStatus: saved.desiredStatus,
+          previousMode: saved.desiredMode,
+          currentStatus: 'halted',
+          message: `重启前为「${this.persistedLabel(saved)}」，但${reason}，已拦截自动恢复并停机`,
+          at,
+        };
+        this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${reason}`);
+        return true;
+      }
+      const reason = '冷启动预检期间检测到实盘成交或持仓变更，已暂停开新单等待人工核实';
+      this.status = 'paused';
+      this.mode = 'live';
+      this.lossCooldownUntil = null;
+      this.haltReason = null;
+      this.pauseReason = reason;
+      if (latestLivePos.length > 0) {
+        this.feed.setSymbols(latestLivePos.map(p => p.symbol));
+        this.feed.start();
+      }
+      this.bumpSessionId();
+      this.persistRuntimeState('paused');
+      this.recoveryNotice = {
+        kind: 'blocked',
+        previousStatus: saved.desiredStatus,
+        previousMode: saved.desiredMode,
+        currentStatus: 'paused',
+        message: `重启前为「${this.persistedLabel(saved)}」，但${reason}`,
+        at,
+      };
+      this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${reason}`);
+      return true;
+    }
+    return false;
+  }
+
+  private async reconcileVenueOpenOrders(signal: AbortSignal, openReadSignal: AbortSignal): Promise<{
+    venueOpenIds: Set<string>;
+    venueOpenReadOk: boolean;
+    orphanFillsDetected: number;
+    unresolvedCount: number;
+  }> {
     const venueOpenIds = new Set<string>();
     let venueOpenReadOk = false;
+    let orphanFillsDetected = 0;
+    let unresolvedCount = 0;
     try {
-      const openOrders = await this.aster.allOpenOrdersDetailed(this.asterAccountId, { signal });
+      const openOrders = await this.aster.allOpenOrdersDetailed(this.asterAccountId, { signal: openReadSignal });
       venueOpenReadOk = true;
       const orphans = openOrders.filter(o => o.clientOrderId.startsWith(WICK_ORDER_PREFIX));
       for (const orphan of orphans) {
+        if (signal.aborted || this.stopping) break;
+        if (this.isCredentialsValid && !this.isCredentialsValid()) {
+          unresolvedCount++;
+          break;
+        }
         venueOpenIds.add(orphan.clientOrderId);
-        // Cancel orphan and inspect returned report (or query on -2011)
+        // Cancel orphan and strictly verify terminal status & accrued fills (L039 / L093 / L212)
         try {
           const cancelRes = await this.aster.cancelOrder(this.asterAccountId, orphan.symbol, orphan.clientOrderId, {
             signal, beforeSend: () => undefined,
           });
           let finalRep: LimitOrderReport | null = null;
           if ('missing' in cancelRes) {
-            finalRep = await this.aster.queryOrder(this.asterAccountId, orphan.symbol, orphan.clientOrderId, { signal }).catch(() => null);
+            // Do NOT swallow query errors as null: only an explicit -2013 null response proves order gone without fill
+            finalRep = await this.aster.queryOrder(this.asterAccountId, orphan.symbol, orphan.clientOrderId, { signal });
           } else {
             finalRep = cancelRes;
           }
@@ -352,6 +993,8 @@ export class WickEngine {
             }
             if (isTerminalOrderStatus(finalRep.status)) {
               this.markOrderClosedSafe(finalRep.clientOrderId, finalRep.status);
+            } else {
+              unresolvedCount++;
             }
           } else if (!isZero(orphan.filledQuantity)) {
             orphanFillsDetected++;
@@ -368,77 +1011,230 @@ export class WickEngine {
               status: 'partially-filled',
               updateTime: this.now(),
             }, signal);
+            unresolvedCount++;
+          } else {
+            this.markOrderClosedSafe(orphan.clientOrderId, 'canceled');
           }
         } catch (err) {
-          this.log(`冷启动撤回遗留挂单 ${orphan.clientOrderId} 失败：${sanitizeErrorText(err)}`);
+          if (signal.aborted || this.stopping) break;
+          unresolvedCount++;
+          this.log(`冷启动撤回或核查遗留挂单 ${orphan.clientOrderId} 失败：${sanitizeErrorText(err)}`);
         }
       }
-      if (orphans.length > 0) this.log(`冷启动核查并清理遗留 wk-* 挂单 ${orphans.length} 笔`);
+      if (orphans.length > 0) this.log(`冷启动核查并清理遗留 wk-* 挂单 ${orphans.length} 笔（未确认终态 ${unresolvedCount} 笔）`);
     } catch (error) {
-      if (signal.aborted || this.stopping) return;
+      if (signal.aborted || this.stopping) return { venueOpenIds, venueOpenReadOk, orphanFillsDetected, unresolvedCount };
       this.log(`冷启动读取遗留挂单失败：${sanitizeErrorText(error)}`);
     }
-    if (signal.aborted || this.stopping) return;
+    return { venueOpenIds, venueOpenReadOk, orphanFillsDetected, unresolvedCount };
+  }
 
-    // 3. Reconcile DB open live orders that were NOT in venue openOrders (they may have filled while process was down!)
-    const dbActive = this.store.listActiveOrders();
-    let unresolvedLiveOrders = 0;
-    for (const ord of dbActive) {
-      if (ord.mode === 'shadow') {
-        this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
-        continue;
+  private bumpSessionId(): void {
+    this.sessionSeq++;
+    this.sessionId = `wk-s-${this.sessionSeq}-${this.now()}`;
+    this.readGeneration++;
+  }
+
+  private identityMatches(saved: WickRuntimeStateRecord): boolean {
+    return saved.asterAccountId.toLowerCase() === this.asterAccountId.toLowerCase()
+      && saved.binanceSource === this.binanceSource
+      && saved.binanceAccountId === this.binanceBinding.accountId;
+  }
+
+  private persistedLabel(saved: Pick<WickRuntimeStateRecord, 'desiredStatus' | 'desiredMode' | 'lossCooldownUntil'>): string {
+    if (saved.desiredStatus === 'running') return '实盘运行';
+    if (saved.desiredStatus === 'shadow') return '影子观测';
+    if (saved.desiredStatus === 'paused') return saved.lossCooldownUntil !== null ? '连亏冷却暂停' : '暂停开新单';
+    if (saved.desiredStatus === 'halted') return '异常停机';
+    return '已停止';
+  }
+
+  private persistRuntimeState(
+    desiredStatus: WickPersistedStatus,
+    overrides?: { mode?: WickMode; pauseReason?: string | null; haltReason?: string | null; lossCooldownUntil?: number | null },
+  ): void {
+    if (this.dbClosed) return;
+    this.store.saveRuntimeState({
+      desiredStatus,
+      desiredMode: overrides?.mode ?? this.mode,
+      asterAccountId: this.asterAccountId.toLowerCase(),
+      binanceSource: this.binanceSource,
+      binanceAccountId: this.binanceBinding.accountId,
+      pauseReason: overrides && 'pauseReason' in overrides ? (overrides.pauseReason ?? null) : (desiredStatus === 'paused' ? this.pauseReason : null),
+      haltReason: overrides && 'haltReason' in overrides ? (overrides.haltReason ?? null) : (desiredStatus === 'halted' ? this.haltReason : null),
+      lossCooldownUntil: overrides && 'lossCooldownUntil' in overrides ? (overrides.lossCooldownUntil ?? null) : (desiredStatus === 'paused' ? this.lossCooldownUntil : null),
+      updatedAt: this.now(),
+    });
+  }
+
+  private async runLivePreflight(signal: AbortSignal, afterAwait?: () => void): Promise<AsterAccountBalance> {
+    const posMode = await this.aster.getPositionMode(this.asterAccountId, { signal });
+    afterAwait?.();
+    if (posMode !== 'one-way') {
+      throw new ContractError(409, 'position_mode_mismatch', 'Aster 专用账户当前为双向持仓模式，请先在 Aster 切换为单向持仓（One-Way / BOTH）后再启动实盘');
+    }
+    const bal = await this.aster.accountBalance(this.asterAccountId, { signal });
+    afterAwait?.();
+    if (!bal.canTrade) {
+      throw new ContractError(409, 'account_cannot_trade', 'Aster 专用账户当前不可交易');
+    }
+    if (this.binanceSource === 'dedicated' && this.binance.preflight) {
+      await this.binance.preflight(this.binanceBinding, { signal });
+      afterAwait?.();
+    }
+    return bal;
+  }
+
+  private assertColdStartCredentialsIntact(): void {
+    if (this.isCredentialsValid && !this.isCredentialsValid()) {
+      throw new ContractError(409, 'credentials_revoked', '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常');
+    }
+  }
+
+  private async runLivePreflightWithRetry(signal: AbortSignal): Promise<AsterAccountBalance> {
+    const totalAttempts = this.preflightRetryDelaysMs.length + 1;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
+      if (signal.aborted || this.stopping) {
+        throw new Error('aborted');
       }
-      if (venueOpenIds.has(ord.clientOrderId)) continue; // already handled above
-      if (!venueOpenReadOk) {
-        unresolvedLiveOrders++;
-        continue;
-      }
+      // L207: verify disk credentials BEFORE every signed preflight attempt
+      this.assertColdStartCredentialsIntact();
+      const attemptSignal = anySignal([signal], this.preflightTimeoutMs);
       try {
-        const queried = await this.aster.queryOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, { signal });
-        if (queried) {
-          if (!isZero(queried.filledQuantity)) {
-            orphanFillsDetected++;
-            await this.ingestColdStartOrderFill(queried, signal);
-          }
-          if (isTerminalOrderStatus(queried.status)) {
-            this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(ord.clientOrderId), {
-              ...ord,
-              exchangeOrderId: queried.orderId || ord.exchangeOrderId,
-              filledQty: queried.filledQuantity,
-              avgPrice: queried.averagePrice ?? ord.avgPrice,
-              status: queried.status,
-              updatedAt: this.now(),
-              closedAt: this.now(),
-            }));
-          }
-        } else {
-          // Explicit -2013: order never existed or already purged without fill
-          this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
+        return await this.runLivePreflight(attemptSignal, () => this.assertColdStartCredentialsIntact());
+      } catch (error) {
+        lastError = error;
+        if (signal.aborted || this.stopping) throw error;
+        if (isHardPreflightError(error)) throw error;
+        if (attempt < this.preflightRetryDelaysMs.length) {
+          const delayMs = this.preflightRetryDelaysMs[attempt]!;
+          this.log(`冷启动实盘预检第 ${attempt + 1}/${totalAttempts} 次瞬时失败，${delayMs}ms 后重试：${sanitizeErrorText(error)}`);
+          await sleepWithSignal(delayMs, signal);
         }
-      } catch {
-        unresolvedLiveOrders++;
       }
     }
+    throw lastError;
+  }
 
-    if (signal.aborted || this.stopping) return;
-    const attnCount = Math.max(recovery.attentionCount, this.store.listAttentionPositions().length);
-    if (recovery.requiresHalt || attnCount > 0 || unresolvedLiveOrders > 0) {
+  private async checkLiveColdStartGate(
+    signal: AbortSignal,
+    venueOpenReadOk: boolean,
+  ): Promise<{ ok: true; balance: AsterAccountBalance } | { ok: false; reason: string; credentialsRevoked?: boolean }> {
+    if (this.isCredentialsValid && !this.isCredentialsValid()) {
+      return { ok: false, reason: '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常', credentialsRevoked: true };
+    }
+    if (!venueOpenReadOk) {
+      return { ok: false, reason: '冷启动无法读取 Aster 活动挂单，无法确认无遗留委托' };
+    }
+    const today = this.todayStatsFor('live');
+    if (today.netPnlUsd <= -this.config.dailyLossLimitUsd) {
+      return { ok: false, reason: `今日实盘累计净亏 $${Math.abs(today.netPnlUsd).toFixed(2)} 已达上限 $${this.config.dailyLossLimitUsd}` };
+    }
+    try {
+      const balance = await this.runLivePreflightWithRetry(signal);
+      if (signal.aborted || this.stopping) {
+        return { ok: false, reason: '服务正在停止' };
+      }
+      if (this.isCredentialsValid && !this.isCredentialsValid()) {
+        return { ok: false, reason: '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常', credentialsRevoked: true };
+      }
+      return { ok: true, balance };
+    } catch (error) {
+      if (
+        (error instanceof ContractError && error.code === 'credentials_revoked')
+        || (this.isCredentialsValid && !this.isCredentialsValid())
+      ) {
+        return { ok: false, reason: '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常', credentialsRevoked: true };
+      }
+      return { ok: false, reason: `实盘启动前检查失败：${sanitizeErrorText(error)}` };
+    }
+  }
+
+  private handleLiveColdStartBlocked(
+    saved: WickRuntimeStateRecord,
+    reason: string,
+    activeLivePositions: readonly WickPositionRecord[],
+    credentialsRevoked = false,
+  ): void {
+    const at = this.now();
+    const credRevoked = credentialsRevoked || (this.isCredentialsValid !== undefined && !this.isCredentialsValid());
+    if (credRevoked) {
+      const credReason = '磁盘上的 Aster 接针凭据文件已被移除、改写或权限异常，冷启动已拒绝自动恢复并停机';
       this.status = 'halted';
-      this.haltReason = attnCount > 0
-        ? `冷启动恢复检测到 ${attnCount} 笔待人工核对仓位`
-        : `冷启动存在 ${unresolvedLiveOrders} 笔实盘遗留挂单无法确认终态，请核实后解除`;
-      this.notifyAlert('aster-wick-fault', `【Aster 接针冷启动停机】${this.haltReason}，已保持 halted 等待人工核实`);
-    } else if (this.store.listActivePositions('live').length > 0 || orphanFillsDetected > 0) {
-      this.status = 'paused';
       this.mode = 'live';
-      this.pauseReason = orphanFillsDetected > 0
-        ? `冷启动补记停机窗口成交 ${orphanFillsDetected} 笔，已暂停开新单，请核实持仓`
-        : '冷启动检测到在途实盘持仓，已暂停开新单，请确认是否继续运行或平仓';
-      this.feed.setSymbols(this.store.listActivePositions('live').map(p => p.symbol));
+      this.lossCooldownUntil = null;
+      this.pauseReason = null;
+      this.haltReason = credReason;
+      this.bumpSessionId();
+      this.persistRuntimeState('halted');
+      this.recoveryNotice = {
+        kind: 'blocked',
+        previousStatus: saved.desiredStatus,
+        previousMode: saved.desiredMode,
+        currentStatus: 'halted',
+        message: `重启前为「${this.persistedLabel(saved)}」，但${credReason}`,
+        at,
+      };
+      this.notifyAlert('aster-wick-fault', `【Aster 接针凭据失效停机】${credReason}`);
+      return;
+    }
+
+    this.mode = 'live';
+    this.lossCooldownUntil = null;
+    this.haltReason = null;
+    if (activeLivePositions.length > 0) {
+      this.status = 'paused';
+      this.pauseReason = `重启自动恢复实盘被拦截（${reason}），因存在 ${activeLivePositions.length} 笔未平实盘持仓已暂停开新单`;
+      this.feed.setSymbols(activeLivePositions.map(p => p.symbol));
       this.feed.start();
+      this.bumpSessionId();
+      this.persistRuntimeState('paused');
     } else {
       this.status = 'stopped';
+      this.pauseReason = null;
+      this.bumpSessionId();
+      this.persistRuntimeState('stopped');
     }
+    this.recoveryNotice = {
+      kind: 'blocked',
+      previousStatus: saved.desiredStatus,
+      previousMode: saved.desiredMode,
+      currentStatus: this.status,
+      message: `重启前为「${this.persistedLabel(saved)}」，但${reason}，已拦截自动恢复并${this.status === 'paused' ? '暂停开新单（监控在途持仓）' : '保持停止'}`,
+      at,
+    };
+    this.notifyAlert(
+      'aster-wick-fault',
+      `【Aster 接针重启恢复已拦截】${reason}，当前已保持${this.status === 'paused' ? '暂停开新单（监控在途持仓）' : '停止'}，请人工核查后重新启动`,
+    );
+  }
+
+  private blockShadowDueToLiveOpen(
+    saved: WickRuntimeStateRecord,
+    activeLivePositions: readonly WickPositionRecord[],
+    at: number,
+  ): void {
+    this.status = 'paused';
+    this.mode = 'live';
+    this.lossCooldownUntil = null;
+    this.haltReason = null;
+    this.pauseReason = '冷启动检测到未结清实盘持仓或挂单，已拒绝自动恢复影子观测并切入实盘暂停';
+    if (activeLivePositions.length > 0) {
+      this.feed.setSymbols(activeLivePositions.map(p => p.symbol));
+      this.feed.start();
+    }
+    this.bumpSessionId();
+    this.persistRuntimeState('paused');
+    this.recoveryNotice = {
+      kind: 'blocked',
+      previousStatus: saved.desiredStatus,
+      previousMode: saved.desiredMode,
+      currentStatus: 'paused',
+      message: this.pauseReason,
+      at,
+    };
+    this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${this.pauseReason}`);
   }
 
   private async ingestColdStartOrderFill(report: LimitOrderReport, signal: AbortSignal): Promise<void> {
@@ -805,20 +1601,7 @@ export class WickEngine {
         // Live preflight checks on both Aster and (for dedicated) Binance — wrap venue errors as 409 so rejected receipt persists (Round-2 P1-3)
         let bal: AsterAccountBalance;
         try {
-          const posMode = await this.aster.getPositionMode(this.asterAccountId, { signal: this.stopCtrl.signal });
-          this.assertStartStillValid(myGen);
-          if (posMode !== 'one-way') {
-            throw new ContractError(409, 'position_mode_mismatch', 'Aster 专用账户当前为双向持仓模式，请先在 Aster 切换为单向持仓（One-Way / BOTH）后再启动实盘');
-          }
-          bal = await this.aster.accountBalance(this.asterAccountId, { signal: this.stopCtrl.signal });
-          this.assertStartStillValid(myGen);
-          if (!bal.canTrade) {
-            throw new ContractError(409, 'account_cannot_trade', 'Aster 专用账户当前不可交易');
-          }
-          if (this.binanceSource === 'dedicated' && this.binance.preflight) {
-            await this.binance.preflight(this.binanceBinding, { signal: this.stopCtrl.signal });
-            this.assertStartStillValid(myGen);
-          }
+          bal = await this.runLivePreflight(this.stopCtrl.signal, () => this.assertStartStillValid(myGen));
         } catch (error) {
           if (error instanceof ContractError) throw error;
           throw new ContractError(409, 'preflight_failed', `实盘启动前检查失败：${sanitizeErrorText(error)}`);
@@ -836,6 +1619,16 @@ export class WickEngine {
         this.log(`启动选币扫描失败：${sanitizeErrorText(err)}`);
       });
       this.assertStartStillValid(myGen);
+      if (input.mode === 'shadow') {
+        if (
+          this.status === 'running'
+          || this.store.listActivePositions('live').length > 0
+          || this.store.listActiveOrders('live').length > 0
+          || this.quoter.activeOrderCount() > 0
+        ) {
+          throw new ContractError(409, 'live_active', '存在实盘运行态、未平实盘持仓或未撤清挂单，无法切换影子模式');
+        }
+      }
       // Include open position symbols (even if dropped from active universe) so unwinder keeps live feeds (Round-3 P2-2)
       this.feed.setSymbols([
         ...this.universe.active.map(u => u.symbol),
@@ -848,10 +1641,11 @@ export class WickEngine {
       this.status = input.mode === 'live' ? 'running' : 'shadow';
       this.pauseReason = null;
       this.lossCooldownUntil = null;
+      this.recoveryNotice = null;
       this.wsOutageGuarded = false;
-      this.sessionSeq++;
-      this.sessionId = `wk-s-${this.sessionSeq}-${this.now()}`;
-      this.readGeneration++;
+      this.asterStreamWarmupUntil = null;
+      this.bumpSessionId();
+      this.persistRuntimeState(this.status);
 
       this.notifyAlert(
         'aster-wick-progress',
@@ -880,17 +1674,33 @@ export class WickEngine {
       if (this.status === 'halted') {
         throw new ContractError(409, 'halted', '当前处于异常停机状态，不能暂停，请先核实异常后重新启动');
       }
+      const hadCooldown = this.lossCooldownUntil !== null;
       this.lossCooldownUntil = null;
-      if (this.status === 'stopped' || this.status === 'paused') return { referenceId: this.sessionId, value: this.stateView() };
+      if (this.status === 'stopped') return { referenceId: this.sessionId, value: this.stateView() };
+      const pauseReason = '页面人工暂停开新单（在途持仓继续监控平仓）';
+      if (this.status === 'paused') {
+        if (hadCooldown) {
+          this.pauseReason = pauseReason;
+          this.recoveryNotice = null;
+          this.persistRuntimeState('paused', { pauseReason, lossCooldownUntil: null });
+        }
+        return { referenceId: this.sessionId, value: this.stateView() };
+      }
       const myGen = ++this.lifecycleGeneration;
       this.status = 'pausing';
       this.readGeneration++;
+      // Persist paused intent BEFORE async cancelAll so crash or SIGTERM mid-cancel never resumes running (L095)
+      this.persistRuntimeState('paused', { pauseReason, lossCooldownUntil: null });
       await this.quoter.cancelAll(this.mode, this.stopCtrl.signal);
+      // Check concurrent enterHalted() BEFORE stopping early-return (even if beginStop() set status='draining')
+      if (this.isHalted() || this.haltReason !== null) this.assertNotInterrupted(myGen, '暂停');
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       // Re-check halted/generation after await so concurrent enterHalted() is NEVER overwritten (Round-3 P1-2)
       this.assertNotInterrupted(myGen, '暂停');
       this.status = 'paused';
-      this.pauseReason = '页面人工暂停开新单（在途持仓继续监控平仓）';
+      this.pauseReason = pauseReason;
+      this.recoveryNotice = null;
+      this.persistRuntimeState('paused');
       return { referenceId: this.sessionId, value: this.stateView() };
     });
   }
@@ -905,29 +1715,47 @@ export class WickEngine {
       const myGen = ++this.lifecycleGeneration;
       this.status = 'pausing';
       this.readGeneration++;
+      // Persist stop/pause intent BEFORE async cancelAll so crash or SIGTERM mid-cancel never resumes running (L095)
+      const preHasLivePos = this.store.listActivePositions('live').length > 0;
+      this.persistRuntimeState(preHasLivePos ? 'paused' : 'stopped', {
+        mode: preHasLivePos ? 'live' : this.mode,
+        pauseReason: preHasLivePos ? '已发起停止撤单，因存在未平实盘持仓保持暂停' : null,
+        lossCooldownUntil: null,
+      });
       await this.quoter.cancelAll(this.mode, this.stopCtrl.signal);
+      if (this.isHalted() || this.haltReason !== null) this.assertNotInterrupted(myGen, '停止');
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       // Re-check halted/generation after await so concurrent enterHalted() is NEVER overwritten (Round-3 P1-2)
       this.assertNotInterrupted(myGen, '停止');
       const activeLive = this.store.listActivePositions('live');
       if (activeLive.length > 0) {
         this.status = 'paused';
+        this.mode = 'live';
         this.pauseReason = `已撤清全部接针挂单，但仍有 ${activeLive.length} 笔未平实盘持仓，请先强平或待其平仓完成后再完全停止`;
+        this.recoveryNotice = null;
+        this.persistRuntimeState('paused');
         return { referenceId: this.sessionId, value: this.stateView() };
       }
       // Keep running in paused mode if any live order failed cancel or remains non-terminal so stepOnce keeps sweeping/reconciling (Round-3 P0-1)
       const remainingLiveOrders = this.store.listActiveOrders('live').length;
       if (this.quoter.activeOrderCount() > 0 || remainingLiveOrders > 0) {
         this.status = 'paused';
+        if (remainingLiveOrders > 0) this.mode = 'live';
         this.pauseReason = `仍有 ${Math.max(this.quoter.activeOrderCount(), remainingLiveOrders)} 笔实盘挂单未确认撤清，已保持暂停继续补撤与对账`;
+        this.recoveryNotice = null;
+        this.persistRuntimeState('paused');
         return { referenceId: this.sessionId, value: this.stateView() };
       }
       await this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal);
+      if (this.isHalted() || this.haltReason !== null) this.assertNotInterrupted(myGen, '停止');
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       this.assertNotInterrupted(myGen, '停止');
       this.feed.stop();
       this.status = 'stopped';
       this.pauseReason = null;
+      this.recoveryNotice = null;
+      this.asterStreamWarmupUntil = null;
+      this.persistRuntimeState('stopped');
       return { referenceId: this.sessionId, value: this.stateView() };
     });
   }
@@ -935,10 +1763,17 @@ export class WickEngine {
   emergencyCancel(input: { requestId: string; expectedSessionId: string; reason?: string }, sessionId: string): Promise<WickStateView> {
     return this.runIdempotent('emergency-cancel', input.requestId, sessionId, input, 'aster-wick-emergency', async () => {
       this.assertSessionMatch(input.expectedSessionId);
+      const safeReason = sanitizeErrorText(input.reason, 120) || '页面触发一键急停全撤';
       this.lossCooldownUntil = null;
+      this.pauseReason = null;
+      this.haltReason = safeReason;
+      this.recoveryNotice = null;
+      this.asterStreamWarmupUntil = null;
       this.lifecycleGeneration++;
       this.readGeneration++;
       this.status = 'draining';
+      // Persist halted intent immediately BEFORE async cancels so a crash or SIGTERM mid-cancel never resumes running
+      this.persistRuntimeState('halted', { haltReason: safeReason, pauseReason: null, lossCooldownUntil: null });
       await Promise.allSettled([
         this.quoter.cancelAll(this.mode, this.stopCtrl.signal),
         this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal),
@@ -955,8 +1790,8 @@ export class WickEngine {
         }
       } catch { /* best effort */ }
       this.status = 'halted';
-      const safeReason = sanitizeErrorText(input.reason, 120) || '页面触发一键急停全撤';
       this.haltReason = safeReason;
+      this.persistRuntimeState('halted');
       this.notifyAlert('aster-wick-fault', `【Aster 接针急停全撤】${safeReason}，所有 wk-* 挂单已发起撤销`);
       return { referenceId: this.sessionId, value: this.stateView() };
     });
@@ -1015,6 +1850,7 @@ export class WickEngine {
       haltReason: this.haltReason,
       pauseReason: this.pauseReason,
       lossCooldownUntil: this.lossCooldownUntil,
+      recoveryNotice: this.recoveryNotice,
       marginGuarded: this.marginGuarded,
       wsOutageGuarded: this.wsOutageGuarded,
       asterStreamHealthy: this.isAsterStreamHealthy(),
@@ -1110,9 +1946,12 @@ export class WickEngine {
     if (this.status === 'halted' && this.haltReason) return;
     this.lifecycleGeneration++;
     this.lossCooldownUntil = null;
+    this.pauseReason = null;
     this.status = 'halted';
     this.haltReason = safe;
+    this.asterStreamWarmupUntil = null;
     this.readGeneration++;
+    this.persistRuntimeState('halted');
     void this.quoter.cancelAll(this.mode, this.stopCtrl.signal).catch(err => {
       if (!this.dbClosed) this.log(`停机全撤异常：${sanitizeErrorText(err)}`);
     });
@@ -1131,6 +1970,7 @@ export class WickEngine {
       this.lossCooldownUntil = this.now() + this.config.lossPauseMinutes * 60_000;
       this.status = 'paused';
       this.pauseReason = `连续 ${today.consecutiveLosses} 笔净亏，自动暂停 ${this.config.lossPauseMinutes} 分钟`;
+      this.persistRuntimeState('paused');
       void this.quoter.cancelAll('live', this.stopCtrl.signal).catch(err => {
         if (!this.dbClosed) this.log(`连亏暂停全撤异常：${sanitizeErrorText(err)}`);
       });
@@ -1300,10 +2140,43 @@ export class WickEngine {
       });
     }
 
-    if (this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil) {
-      this.lossCooldownUntil = null;
-      this.pauseReason = null;
-      this.status = this.mode === 'live' ? 'running' : 'shadow';
+    if (this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil && this.lifecycleActive === 0 && !this.stopping) {
+      if (this.mode === 'live') {
+        const attn = this.store.listAttentionPositions().length;
+        const today = this.todayStatsFor('live', at);
+        if (attn > 0) {
+          this.enterHalted(`连亏冷却到期时存在 ${attn} 笔待人工核对仓位`);
+          this.notifyAlert('aster-wick-fault', `【Aster 接针冷却恢复拦截】${this.haltReason}`);
+          return;
+        }
+        if (today.netPnlUsd <= -this.config.dailyLossLimitUsd) {
+          this.lifecycleGeneration++;
+          this.readGeneration++;
+          this.lossCooldownUntil = null;
+          this.pauseReason = `连亏冷却到期，但今日实盘累计净亏 $${Math.abs(today.netPnlUsd).toFixed(2)} 已达上限 $${this.config.dailyLossLimitUsd}，已取消自动恢复`;
+          this.persistRuntimeState('paused');
+          this.notifyAlert('aster-wick-fault', `【Aster 接针冷却恢复拦截】${this.pauseReason}`);
+        } else {
+          this.lifecycleGeneration++;
+          this.readGeneration++;
+          this.lossCooldownUntil = null;
+          this.pauseReason = null;
+          this.status = 'running';
+          // Always sync full universe + active positions into feed on cooldown resume (feed may already be running with subset symbols)
+          this.feed.setSymbols([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)]);
+          if (this.feed.health().startedAt === null) this.feed.start();
+          this.persistRuntimeState('running');
+        }
+      } else {
+        this.lifecycleGeneration++;
+        this.readGeneration++;
+        this.lossCooldownUntil = null;
+        this.pauseReason = null;
+        this.status = 'shadow';
+        this.feed.setSymbols([...this.universe.active.map(u => u.symbol), ...this.store.listActivePositions().map(p => p.symbol)]);
+        if (this.feed.health().startedAt === null) this.feed.start();
+        this.persistRuntimeState('shadow');
+      }
     }
 
     // Sweep any lingering catch orders if paused/halted (belt-and-suspenders for Round-2 P0-1)
@@ -1313,9 +2186,11 @@ export class WickEngine {
       });
     }
 
-    // 2. Non-blocking periodic universe scan (5m, P1-1)
+    // 2. Non-blocking periodic universe scan (5m, P1-1; bounded 15s retry backoff on scan errors)
     if (at - this.lastScanAt >= this.config.scanIntervalSec * 1_000 && !this.scanInFlight) {
       void this.refreshUniverse(signal).catch(err => {
+        const retryAt = this.now() - this.config.scanIntervalSec * 1_000 + SCAN_ERROR_RETRY_MS;
+        this.lastScanAt = Math.max(this.lastScanAt, retryAt);
         this.universe = { ...this.universe, error: sanitizeErrorText(err) };
       });
     }
@@ -1326,17 +2201,24 @@ export class WickEngine {
     const feedFresh = this.feed.isFresh(this.config.bookFreshnessMs);
     const asterStreamOk = this.mode === 'shadow' || this.isAsterStreamHealthy();
     if (asterStreamOk) {
+      this.asterStreamWarmupUntil = null;
       if (this.asterStreamStableSince === null) this.asterStreamStableSince = at;
     } else {
       this.asterStreamStableSince = null;
     }
+    const asterWarmingUp = this.mode === 'live'
+      && !asterStreamOk
+      && this.asterStreamWarmupUntil !== null
+      && at < this.asterStreamWarmupUntil;
 
-    if (!warmingUp && (!feedFresh || !asterStreamOk)) {
+    const binanceOutage = !warmingUp && !feedFresh;
+    const asterOutage = !asterWarmingUp && !asterStreamOk;
+    if (binanceOutage || asterOutage) {
       if (!this.wsOutageGuarded && (this.status === 'running' || this.status === 'shadow')) {
         this.wsOutageGuarded = true;
         await this.quoter.cancelAll(this.mode, signal);
         if (this.mode === 'live') {
-          this.notifyAlert('aster-wick-fault', `【Aster 接针流中断保护】${!feedFresh ? 'Binance 行情流超期' : 'Aster 用户流断开'}，已撤回全部接针挂单`);
+          this.notifyAlert('aster-wick-fault', `【Aster 接针流中断保护】${binanceOutage ? 'Binance 行情流超期' : 'Aster 用户流断开'}，已撤回全部接针挂单`);
         }
       }
     } else if (this.wsOutageGuarded && feedFresh && asterStreamOk) {
@@ -1378,7 +2260,7 @@ export class WickEngine {
       const activePosSymbols = new Set(activePositions.map(p => p.symbol));
       const overNotional = openNotional >= this.config.maxTotalNotionalUsd;
       const overSymbols = activePosSymbols.size >= this.config.maxActiveSymbols;
-      const canOpenNew = !this.wsOutageGuarded && !this.marginGuarded && !overNotional && !overSymbols && !warmingUp;
+      const canOpenNew = !this.wsOutageGuarded && !this.marginGuarded && !overNotional && !overSymbols && !warmingUp && !asterWarmingUp;
 
       let localL205: Set<string>;
       try {

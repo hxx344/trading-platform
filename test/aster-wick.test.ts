@@ -1,20 +1,21 @@
 // Comprehensive unit & R3 failure-path tests for aster-wick (docs/aster-wick.md section 10.1).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { AsterOrderError, orderStreamUpdate, type AsterAccountBalance, type AsterContractSummary, type AsterDepth, type AsterPremiumIndex, type AsterTicker24h, type LimitMarketRule, type LimitOrderReport, type LimitOrderRequest, type MarketOrderRequest } from '../src/aster/trading.ts';
 import { POST_ONLY_REJECT_CODE } from '../src/aster/client.ts';
-import { BinanceBookFeed } from '../src/aster-wick/binance-feed.ts';
+import { BinanceBookFeed, type WsLike } from '../src/aster-wick/binance-feed.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
 import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
 import { WickQuoter } from '../src/aster-wick/quoter.ts';
 import { UniverseScanner, computeDepthMetrics, readLocalBinanceL205 } from '../src/aster-wick/scanner.ts';
-import { openWickStore } from '../src/aster-wick/store.ts';
+import { clearWickRuntimeState, openWickStore, WICK_DB_FILE } from '../src/aster-wick/store.ts';
 import {
   commonDecimalStep,
   DEFAULT_WICK_CONFIG,
@@ -28,6 +29,7 @@ import {
 import { WickUnwinder, computePositionPnl } from '../src/aster-wick/unwinder.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
+import { PreflightError } from '../src/live/permissions.ts';
 import { encodeRule } from '../src/native-spread/records.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 import { assertDistinctSigners, parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
@@ -956,6 +958,7 @@ test('前端纯函数 aster-wick-form：草稿校验边界、黑白名单规范�
     haltReason: null,
     pauseReason: null,
     lossCooldownUntil: null,
+    recoveryNotice: null,
     marginGuarded: false,
     wsOutageGuarded: false,
     asterStreamHealthy: true,
@@ -973,6 +976,7 @@ test('前端纯函数 aster-wick-form：草稿校验边界、黑白名单规范�
   const confirm = liveStartConfirmText({ ...mockState, exposure: { ...mockState.exposure, attentionCount: 0 } });
   assert.match(confirm, /L205 同账户隔离/);
   assert.match(confirm, /Maker 优先/);
+  assert.match(confirm, /自动恢复实盘/);
 
   // Parity checks (Frontend P1-3 / P1-4 / P2-3)
   assert.ok(ok.ok);
@@ -2175,5 +2179,1101 @@ test('AsterWick SQLite 预编译、dailyClosedStats 与 telemetrySummary 分层�
     lStore.close();
   } finally {
     cleanDir(limitDir);
+  }
+});
+
+// ---- 10. R3 Restart Auto-Recovery & Fail-Closed Guard Suite ----------------------------------------
+
+function makeStubWsFactory(): () => WsLike {
+  return () => {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const emit = (type: string, ev: unknown) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+    };
+    const t = setTimeout(() => emit('open', {}), 1);
+    t.unref?.();
+    return {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) { set = new Set(); listeners.set(type, set); }
+        set.add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      close() { clearTimeout(t); },
+    };
+  };
+}
+
+function makeStubEngine(
+  dir: string,
+  overrides: Partial<ConstructorParameters<typeof WickEngine>[0]> = {},
+): WickEngine {
+  return new WickEngine({
+    dataDir: dir,
+    asterAccountName: 'wick',
+    asterAccountId: '0x111122223333444455556666777788889999abcd',
+    binanceSource: 'oil',
+    binanceBinding: BINDING,
+    aster: makeFakeAsterApi(),
+    binance: makeFakeBinanceConnector(),
+    l205Check: async () => ({ blocked: new Map() }),
+    fetchImpl: (async () => new Response('{"symbols":[]}', { status: 200 })) as typeof fetch,
+    wsFactory: makeStubWsFactory(),
+    isAsterStreamHealthy: () => true,
+    preflightRetryDelaysMs: [5, 10],
+    preflightTimeoutMs: 500,
+    asterStreamWarmupMs: 15_000,
+    log: () => undefined,
+    ...overrides,
+  });
+}
+
+test('R3 持久化与回滚兼容：旧 v1 库平滑补建 wick_runtime_state、user_version 保持 1、clearWickRuntimeState 无库不建文件', () => {
+  const emptyDir = tempDir();
+  try {
+    // 1. No DB yet -> clearWickRuntimeState must NOT create aster-wick.sqlite
+    clearWickRuntimeState(emptyDir);
+    assert.equal(existsSync(join(emptyDir, WICK_DB_FILE)), false, '未建库时清理运行态不得提前创建 SQLite 文件');
+
+    // 2. Simulate pre-upgrade v0.186.3 database (user_version = 1 without wick_runtime_state table)
+    const legacyDb = new DatabaseSync(join(emptyDir, WICK_DB_FILE));
+    legacyDb.exec(`
+      CREATE TABLE wick_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, json TEXT NOT NULL);
+      INSERT INTO wick_config (id, revision, updated_at, json) VALUES (1, 1, 1000, '${JSON.stringify(DEFAULT_WICK_CONFIG)}');
+      CREATE TABLE wick_orders (client_order_id TEXT PRIMARY KEY, exchange_order_id TEXT, mode TEXT NOT NULL, symbol TEXT NOT NULL, role TEXT NOT NULL, tier INTEGER NOT NULL, side TEXT NOT NULL, price TEXT NOT NULL, qty TEXT NOT NULL, filled_qty TEXT NOT NULL, accounted_qty TEXT NOT NULL DEFAULT '0', avg_price TEXT, anchor_price TEXT NOT NULL, target_bps REAL NOT NULL, status TEXT NOT NULL, position_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER);
+      CREATE TABLE wick_positions (id TEXT PRIMARY KEY, mode TEXT NOT NULL, symbol TEXT NOT NULL, direction TEXT NOT NULL, status TEXT NOT NULL, aster_qty TEXT NOT NULL, aster_avg_price TEXT NOT NULL, aster_closed_qty TEXT NOT NULL, aster_close_avg_price TEXT, binance_qty TEXT NOT NULL, binance_avg_price TEXT, binance_closed_qty TEXT NOT NULL, binance_close_avg_price TEXT, residual_qty TEXT NOT NULL, entry_spread_bps REAL, exit_spread_bps REAL, realized_pnl_usd TEXT, fees_usd TEXT, net_pnl_usd TEXT, opened_at INTEGER NOT NULL, hedged_at INTEGER, unwinding_at INTEGER, closed_at INTEGER, attention_reason TEXT, updated_at INTEGER NOT NULL);
+      CREATE TABLE wick_hedges (client_order_id TEXT PRIMARY KEY, position_id TEXT NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, order_type TEXT NOT NULL, limit_price TEXT, qty TEXT NOT NULL, filled_qty TEXT NOT NULL, avg_price TEXT, fee_usd TEXT, status TEXT NOT NULL, remote_id TEXT, sent_at INTEGER NOT NULL, ack_at INTEGER, fill_trigger_at INTEGER NOT NULL, error TEXT);
+      CREATE TABLE wick_telemetry (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, mode TEXT NOT NULL, kind TEXT NOT NULL, symbol TEXT NOT NULL, ws_delay_ms REAL, prep_ms REAL, round_trip_ms REAL, expected_slip_bps REAL, actual_slip_bps REAL, note TEXT);
+      CREATE TABLE wick_commands (request_id TEXT PRIMARY KEY, operation TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', rejection_code TEXT, reference_kind TEXT NOT NULL, reference_id TEXT NOT NULL, accepted_at INTEGER NOT NULL, response_json TEXT NOT NULL, session_digest TEXT);
+      PRAGMA user_version = 1;
+    `);
+    legacyDb.close();
+
+    // 3. Upgrade opens cleanly, keeps PRAGMA user_version = 1 for seamless rollback to v0.186.3
+    const store = openWickStore(emptyDir);
+    const uv = (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    assert.equal(uv, 1, 'PRAGMA user_version 必须保持 1 以确保回滚至 v0.186.3 兼容');
+    assert.equal(store.getRuntimeState(), null, '旧库首次升级时运行态为空');
+
+    store.saveRuntimeState({
+      desiredStatus: 'shadow',
+      desiredMode: 'shadow',
+      asterAccountId: '0x111122223333444455556666777788889999ABCD',
+      binanceSource: 'oil',
+      binanceAccountId: '10008899',
+      pauseReason: null,
+      haltReason: null,
+      lossCooldownUntil: null,
+      updatedAt: 2000,
+    });
+    const read = store.getRuntimeState();
+    assert.equal(read?.desiredStatus, 'shadow');
+    assert.equal(read?.asterAccountId, '0x111122223333444455556666777788889999abcd');
+    store.close();
+
+    // 4. clearWickRuntimeState removes only wick_runtime_state without touching wick_config
+    clearWickRuntimeState(emptyDir);
+    const reopened = openWickStore(emptyDir);
+    assert.equal(reopened.getRuntimeState(), null);
+    assert.equal(reopened.getConfig().revision, 1);
+    reopened.close();
+  } finally {
+    cleanDir(emptyDir);
+  }
+});
+
+test('R3 重启自动恢复：shadow 与 live 正常重启恢复、生成新 sessionId、Aster 流冷启动预热不误报且超时触发保护', async () => {
+  const dir = tempDir();
+  try {
+    let clock = Date.UTC(2026, 11, 6, 1, 0, 0);
+    const alerts: { cat: string; text: string }[] = [];
+
+    // 1. Start shadow -> seed active shadow order & shadow position -> drain() -> restart
+    const e1 = makeStubEngine(dir, { now: () => clock });
+    await e1.initialize(new AbortController().signal);
+    const startedShadow = await e1.start({ requestId: '10000000-0000-4000-8000-000000000001', mode: 'shadow' }, 'sess-1');
+    assert.equal(startedShadow.status, 'shadow');
+    e1.store.upsertOrder({
+      clientOrderId: 'wk-c-shadow-old', exchangeOrderId: null, mode: 'shadow', symbol: 'ALGOUSDT', role: 'catch',
+      tier: 1, side: 'buy', price: '0.19', qty: '100', filledQty: '0', accountedQty: '0', avgPrice: null,
+      anchorPrice: '0.20', targetBps: 80, status: 'new', positionId: null, createdAt: clock, updatedAt: clock, closedAt: null,
+    });
+    e1.store.upsertPosition({
+      id: '33333333-3333-4333-8333-333333333301', mode: 'shadow', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedged',
+      asterQty: '100', asterAvgPrice: '0.19', asterClosedQty: '0', asterCloseAvgPrice: null,
+      binanceQty: '100', binanceAvgPrice: '0.20', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+      residualQty: '0', entrySpreadBps: 500, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock, hedgedAt: clock, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+    });
+    await e1.drain();
+    // drain() must preserve desiredStatus='shadow'
+    const sCheck = openWickStore(dir);
+    assert.equal(sCheck.getRuntimeState()?.desiredStatus, 'shadow', 'drain() 不得覆写持久化运行意图');
+    sCheck.close();
+
+    clock += 5_000;
+    const e2 = makeStubEngine(dir, { now: () => clock, onAlert: (cat, text) => alerts.push({ cat, text }) });
+    await e2.initialize(new AbortController().signal);
+    const v2 = e2.stateView();
+    assert.equal(v2.status, 'shadow', '影子观测重启后应自动恢复 shadow');
+    assert.equal(v2.mode, 'shadow');
+    assert.notEqual(v2.sessionId, 'wk-s-0', '自动恢复须生成新 sessionId 防止 L202 冲突');
+    assert.notEqual(v2.sessionId, startedShadow.sessionId);
+    assert.equal(v2.recoveryNotice?.kind, 'resumed');
+    assert.equal(v2.feedHealth.startedAt !== null, true, '恢复后应立即启动 Binance 行情流');
+    assert.equal(e2.store.getOrder('wk-c-shadow-old')?.status, 'canceled', '冷启动须清理遗留影子挂单');
+    assert.ok(alerts.some(a => a.cat === 'aster-wick-progress' && a.text.includes('影子观测')));
+
+    // Manual stop clears recoveryNotice and persists stopped
+    await e2.stop({ requestId: '10000000-0000-4000-8000-000000000002', expectedSessionId: v2.sessionId }, 'sess-2');
+    assert.equal(e2.stateView().recoveryNotice, null);
+    assert.equal(e2.store.getRuntimeState()?.desiredStatus, 'stopped');
+
+    // 2. Start live -> drain() -> restart with Aster stream still connecting (warmup check)
+    const startedLive = await e2.start({ requestId: '10000000-0000-4000-8000-000000000003', mode: 'live', confirmLive: true }, 'sess-2');
+    assert.equal(startedLive.status, 'running');
+    await e2.drain();
+
+    clock += 5_000;
+    alerts.length = 0;
+    let astHealthy = false;
+    const e3 = makeStubEngine(dir, {
+      now: () => clock,
+      isAsterStreamHealthy: () => astHealthy,
+      asterStreamWarmupMs: 15_000,
+      onAlert: (cat, text) => alerts.push({ cat, text }),
+    });
+    await e3.initialize(new AbortController().signal);
+    const v3 = e3.stateView();
+    assert.equal(v3.status, 'running', '实盘核验干净重启后应自动恢复 running');
+    assert.equal(v3.mode, 'live');
+    assert.equal(v3.balances.asterAvailableUsd, '20000', '恢复实盘后应同步应用预检余额');
+    assert.equal(v3.recoveryNotice?.kind, 'resumed');
+    assert.ok(alerts.some(a => a.cat === 'aster-wick-progress' && a.text.includes('实盘运行')));
+
+    // Within 15s Aster user-stream warmup window, stepOnce must NOT trigger spurious outage fault alert
+    alerts.length = 0;
+    // Simulate Binance feed tick so only Aster stream is still warming up
+    e3.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
+    await (e3 as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(e3.stateView().wsOutageGuarded, false, 'Aster 用户流预热窗口内不得误报断流保护');
+    assert.equal(alerts.some(a => a.cat === 'aster-wick-fault'), false);
+
+    // Past 15s warmup window while Aster stream STILL disconnected -> MUST trigger outage guard + alert
+    clock += 16_000;
+    e3.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
+    await (e3 as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(e3.stateView().wsOutageGuarded, true, '预热超时后 Aster 用户流仍未连接必须触发断流保护');
+    assert.ok(alerts.some(a => a.cat === 'aster-wick-fault' && a.text.includes('Aster 用户流断开')));
+
+    // Once Aster stream connects and stabilizes for 10s, guard clears
+    astHealthy = true;
+    await (e3 as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    clock += 11_000;
+    e3.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
+    await (e3 as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(e3.stateView().wsOutageGuarded, false);
+    await e3.drain();
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('R3 重启状态保真：人工 pause、stop 因在途仓滞留 paused、emergencyCancel 与空仓 halted 均不误恢复 running', async () => {
+  const dir = tempDir();
+  try {
+    let clock = Date.UTC(2026, 11, 6, 2, 0, 0);
+
+    // 1. Manual pause -> restart stays paused
+    const e1 = makeStubEngine(dir, { now: () => clock });
+    await e1.initialize(new AbortController().signal);
+    const s1 = await e1.start({ requestId: '20000000-0000-4000-8000-000000000001', mode: 'live', confirmLive: true }, 'sess');
+    await e1.pause({ requestId: '20000000-0000-4000-8000-000000000002', expectedSessionId: s1.sessionId }, 'sess');
+    await e1.drain();
+
+    const e2 = makeStubEngine(dir, { now: () => clock + 1000 });
+    await e2.initialize(new AbortController().signal);
+    assert.equal(e2.stateView().status, 'paused', '人工暂停重启后应保持 paused');
+    assert.equal(e2.stateView().mode, 'live');
+    assert.equal(e2.stateView().lossCooldownUntil, null);
+
+    // 2. stop() held in paused due to open live position -> restart MUST stay paused (never resume running!)
+    const s2 = await e2.start({ requestId: '20000000-0000-4000-8000-000000000003', mode: 'live', confirmLive: true }, 'sess');
+    e2.store.upsertPosition({
+      id: '33333333-3333-4333-8333-333333333302', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedged',
+      asterQty: '100', asterAvgPrice: '0.20', asterClosedQty: '0', asterCloseAvgPrice: null,
+      binanceQty: '100', binanceAvgPrice: '0.20', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+      residualQty: '0', entrySpreadBps: 100, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+      openedAt: clock, hedgedAt: clock, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+    });
+    const stoppedHeld = await e2.stop({ requestId: '20000000-0000-4000-8000-000000000004', expectedSessionId: s2.sessionId }, 'sess');
+    assert.equal(stoppedHeld.status, 'paused');
+    await e2.drain();
+
+    const e3 = makeStubEngine(dir, { now: () => clock + 2000 });
+    await e3.initialize(new AbortController().signal);
+    assert.equal(e3.stateView().status, 'paused', 'stop 因实盘活仓滞留 paused 后重启绝不能恢复 running');
+    assert.equal(e3.stateView().feedHealth.startedAt !== null, true, '带活仓暂停恢复后应启动行情流监控平仓');
+
+    // Close position, trigger emergencyCancel (empty-position halted) -> restart MUST remain halted
+    e3.store.upsertPosition({
+      ...e3.store.getPosition('33333333-3333-4333-8333-333333333302')!,
+      status: 'closed', asterClosedQty: '100', binanceClosedQty: '100', closedAt: clock + 2500, updatedAt: clock + 2500,
+    });
+    await e3.emergencyCancel({ requestId: '20000000-0000-4000-8000-000000000005', expectedSessionId: e3.stateView().sessionId, reason: '风控演练急停' }, 'sess');
+    await e3.drain();
+
+    const e4 = makeStubEngine(dir, { now: () => clock + 3000 });
+    await e4.initialize(new AbortController().signal);
+    assert.equal(e4.stateView().status, 'halted', '急停后空仓重启仍必须保持 halted');
+    assert.match(e4.stateView().haltReason ?? '', /风控演练急停/);
+    await e4.drain();
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('R3 连亏冷却重启矩阵：未到期保持冷却到期自动恢复、人工 pause 取消冷却、预检失败清冷却拦截、已到期直接走实盘预检', async () => {
+  const dir = tempDir();
+  try {
+    let clock = Date.UTC(2026, 11, 6, 3, 0, 0);
+    const cooldownUntil = clock + 15 * 60_000;
+
+    // Seed active cooldown pause
+    const s = openWickStore(dir, () => clock);
+    s.saveRuntimeState({
+      desiredStatus: 'paused',
+      desiredMode: 'live',
+      asterAccountId: '0x111122223333444455556666777788889999abcd',
+      binanceSource: 'oil',
+      binanceAccountId: BINDING.accountId,
+      pauseReason: '连续 3 笔净亏，自动暂停 15 分钟',
+      haltReason: null,
+      lossCooldownUntil: cooldownUntil,
+      updatedAt: clock,
+    });
+    s.close();
+
+    // 1. Restart BEFORE cooldown expiry with healthy preflight -> stays paused with original lossCooldownUntil, resumes when clock passes it
+    clock += 60_000;
+    const e1 = makeStubEngine(dir, { now: () => clock });
+    await e1.initialize(new AbortController().signal);
+    assert.equal(e1.stateView().status, 'paused');
+    assert.equal(e1.stateView().lossCooldownUntil, cooldownUntil);
+
+    // Advance past cooldown -> stepOnce transitions to running and persists running
+    clock = cooldownUntil + 1_000;
+    e1.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
+    await (e1 as unknown as { stepOnce(sig: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(e1.stateView().status, 'running');
+    assert.equal(e1.store.getRuntimeState()?.desiredStatus, 'running');
+    assert.equal(e1.store.getRuntimeState()?.lossCooldownUntil, null);
+    await e1.drain();
+
+    // 2. Restart BEFORE cooldown expiry with manual pause override -> cancels cooldown in DB
+    const nextCooldown = clock + 15 * 60_000;
+    const s2 = openWickStore(dir, () => clock);
+    s2.saveRuntimeState({
+      desiredStatus: 'paused', desiredMode: 'live',
+      asterAccountId: '0x111122223333444455556666777788889999abcd', binanceSource: 'oil', binanceAccountId: BINDING.accountId,
+      pauseReason: '连亏冷却中', haltReason: null, lossCooldownUntil: nextCooldown, updatedAt: clock,
+    });
+    s2.close();
+
+    const e2 = makeStubEngine(dir, { now: () => clock });
+    await e2.initialize(new AbortController().signal);
+    await e2.pause({ requestId: '30000000-0000-4000-8000-000000000001', expectedSessionId: e2.stateView().sessionId }, 'sess');
+    assert.equal(e2.store.getRuntimeState()?.lossCooldownUntil, null, '人工点 pause 应取消连亏冷却计时并持久化');
+    await e2.drain();
+
+    // 3. Restart BEFORE cooldown expiry with HARD preflight failure (hedge mode) -> clears cooldown & blocks even after clock passes
+    const thirdCooldown = clock + 15 * 60_000;
+    const s3 = openWickStore(dir, () => clock);
+    s3.saveRuntimeState({
+      desiredStatus: 'paused', desiredMode: 'live',
+      asterAccountId: '0x111122223333444455556666777788889999abcd', binanceSource: 'oil', binanceAccountId: BINDING.accountId,
+      pauseReason: '连亏冷却中', haltReason: null, lossCooldownUntil: thirdCooldown, updatedAt: clock,
+    });
+    s3.close();
+
+    let posModeCalls = 0;
+    const e3 = makeStubEngine(dir, {
+      now: () => clock,
+      aster: makeFakeAsterApi({ getPositionMode: async () => { posModeCalls++; return 'hedge'; } }),
+    });
+    await e3.initialize(new AbortController().signal);
+    assert.equal(posModeCalls, 1, '双向持仓硬拒绝不得重试');
+    assert.equal(e3.stateView().status, 'stopped');
+    assert.equal(e3.stateView().lossCooldownUntil, null);
+    assert.equal(e3.store.getRuntimeState()?.desiredStatus, 'stopped');
+    clock = thirdCooldown + 1_000;
+    await (e3 as unknown as { stepOnce(sig: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+    assert.equal(e3.stateView().status, 'stopped', '被拦截清冷却后时钟到期绝不复活');
+    await e3.drain();
+
+    // 4. Restart AFTER cooldown already expired -> runs full preflight and resumes running immediately
+    const expiredCooldown = clock - 60_000;
+    const s4 = openWickStore(dir, () => clock);
+    s4.saveRuntimeState({
+      desiredStatus: 'paused', desiredMode: 'live',
+      asterAccountId: '0x111122223333444455556666777788889999abcd', binanceSource: 'oil', binanceAccountId: BINDING.accountId,
+      pauseReason: '连亏冷却中', haltReason: null, lossCooldownUntil: expiredCooldown, updatedAt: clock - 120_000,
+    });
+    s4.close();
+
+    const e4 = makeStubEngine(dir, { now: () => clock });
+    await e4.initialize(new AbortController().signal);
+    assert.equal(e4.stateView().status, 'running', '停机期间冷却已到期且预检通过时应直接恢复 running');
+    assert.equal(e4.store.getRuntimeState()?.desiredStatus, 'running');
+    assert.equal(e4.store.getRuntimeState()?.lossCooldownUntil, null);
+    await e4.drain();
+  } finally {
+    cleanDir(dir);
+  }
+});
+
+test('R3 冷启动拦截全矩阵：瞬时重试/硬拒绝不重试/挂单读取补查/日亏上限/孤儿成交/abort 保留意图/实盘仓禁切影子/跨账户三元组隔离', async () => {
+  const seedRunning = (dir: string, clock: number, mode: 'live' | 'shadow' = 'live') => {
+    const st = openWickStore(dir, () => clock);
+    st.saveRuntimeState({
+      desiredStatus: mode === 'live' ? 'running' : 'shadow',
+      desiredMode: mode,
+      asterAccountId: '0x111122223333444455556666777788889999abcd',
+      binanceSource: 'oil',
+      binanceAccountId: BINDING.accountId,
+      pauseReason: null,
+      haltReason: null,
+      lossCooldownUntil: null,
+      updatedAt: clock - 1_000,
+    });
+    st.close();
+  };
+
+  // A. Transient preflight failure (2 fails then success) -> retries & recovers running
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 0, 0);
+      seedRunning(dir, clock);
+      let calls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => {
+            calls++;
+            if (calls <= 2) throw new VenueError('read-failed', 'temporary 502');
+            return 'one-way';
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(calls, 3, '瞬时网络故障应按有界退避重试至第 3 次成功');
+      assert.equal(eng.stateView().status, 'running');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // B. Transient preflight exhausts all 3 retries -> blocked, persists stopped so subsequent restart doesn't ghost-start
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 5, 0);
+      seedRunning(dir, clock);
+      let calls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => { calls++; throw new VenueError('read-failed', 'upstream timeout'); },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(calls, 3);
+      assert.equal(eng.stateView().status, 'stopped');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'stopped', '拦截后必须覆写持久化防幽灵自启');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // C. Hard rejection (PreflightError on dedicated Binance) -> NEVER retries (1 call only)
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 10, 0);
+      const st = openWickStore(dir, () => clock);
+      st.saveRuntimeState({
+        desiredStatus: 'running', desiredMode: 'live',
+        asterAccountId: '0x111122223333444455556666777788889999abcd',
+        binanceSource: 'dedicated', binanceAccountId: '99990001',
+        pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: clock - 1_000,
+      });
+      st.close();
+      let preflightCalls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        binanceSource: 'dedicated',
+        binanceBinding: { ...BINDING, accountId: '99990001' },
+        binance: makeFakeBinanceConnector({
+          preflight: async () => { preflightCalls++; throw new PreflightError('API Key 未勾选合约交易权限'); },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(preflightCalls, 1, 'PreflightError 属于硬拒绝，不得重试');
+      assert.equal(eng.stateView().status, 'stopped');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // D. allOpenOrdersDetailed fails once then succeeds on bounded retry -> recovers; fails twice -> blocks live resume
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 15, 0);
+      seedRunning(dir, clock);
+      let openCalls = 0;
+      const engOk = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          allOpenOrdersDetailed: async () => {
+            openCalls++;
+            if (openCalls === 1) throw new VenueError('read-failed', 'blip');
+            return [];
+          },
+        }),
+      });
+      await engOk.initialize(new AbortController().signal);
+      assert.equal(openCalls, 2);
+      assert.equal(engOk.stateView().status, 'running');
+      await engOk.drain();
+
+      seedRunning(dir, clock + 10_000);
+      let failCalls = 0;
+      const engFail = makeStubEngine(dir, {
+        now: () => clock + 10_000,
+        aster: makeFakeAsterApi({
+          allOpenOrdersDetailed: async () => { failCalls++; throw new VenueError('read-failed', 'down'); },
+        }),
+      });
+      await engFail.initialize(new AbortController().signal);
+      assert.equal(failCalls, 2);
+      assert.equal(engFail.stateView().status, 'stopped', '活动挂单持续读不到时拒绝自动恢复实盘');
+      assert.equal(engFail.stateView().recoveryNotice?.kind, 'blocked');
+      await engFail.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // E. Abort mid-preflight retry (second restart / SIGTERM) -> exits cleanly AND preserves desiredStatus='running'
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 20, 0);
+      seedRunning(dir, clock);
+      const ac = new AbortController();
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        preflightRetryDelaysMs: [5_000, 5_000],
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => {
+            setTimeout(() => ac.abort(), 15);
+            throw new VenueError('read-failed', 'network flap');
+          },
+        }),
+      });
+      await eng.initialize(ac.signal);
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'running', '预检途中收到中止信号不得覆写原 running 意图');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // F. Daily loss limit reached before restart -> blocks running (stopped if flat, paused if open live position)
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 25, 0);
+      seedRunning(dir, clock);
+      const st = openWickStore(dir, () => clock);
+      st.upsertPosition({
+        id: '33333333-3333-4333-8333-333333333309', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'closed',
+        asterQty: '1000', asterAvgPrice: '1', asterClosedQty: '1000', asterCloseAvgPrice: '0.6',
+        binanceQty: '1000', binanceAvgPrice: '1', binanceClosedQty: '1000', binanceCloseAvgPrice: '1',
+        residualQty: '0', entrySpreadBps: 50, exitSpreadBps: 5, realizedPnlUsd: '-400', feesUsd: '0', netPnlUsd: '-400',
+        openedAt: clock - 10_000, hedgedAt: clock - 9_000, unwindingAt: clock - 2_000, closedAt: clock - 1_000,
+        attentionReason: null, updatedAt: clock - 1_000,
+      });
+      st.close();
+      const eng = makeStubEngine(dir, { now: () => clock });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'stopped');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      assert.match(eng.stateView().recoveryNotice?.message ?? '', /上限/);
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // G. Downtime orphan fill detected -> downgrades running to paused(live) & persists paused
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 30, 0);
+      seedRunning(dir, clock);
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          allOpenOrdersDetailed: async () => [{
+            clientOrderId: 'wk-c-orphan-1', orderId: '991', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+            price: '0.19', quantity: '100', filledQuantity: '50', status: 'partially-filled', updateTime: clock - 500,
+          }],
+          cancelOrder: async () => ({
+            clientOrderId: 'wk-c-orphan-1', orderId: '991', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+            price: '0.19', quantity: '100', filledQuantity: '50', averagePrice: '0.19', status: 'canceled', updateTime: clock,
+          }),
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'paused', '停机窗口成交须拦截自动恢复并降级 paused');
+      assert.equal(eng.stateView().mode, 'live');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'paused');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // H. Shadow intent while DB has open live position -> refuses shadow, downgrades paused(live)
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 35, 0);
+      seedRunning(dir, clock, 'shadow');
+      const st = openWickStore(dir, () => clock);
+      st.upsertPosition({
+        id: '33333333-3333-4333-8333-333333333310', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedged',
+        asterQty: '100', asterAvgPrice: '0.20', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '100', binanceAvgPrice: '0.20', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 90, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 5_000, hedgedAt: clock - 4_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock - 4_000,
+      });
+      st.close();
+      const eng = makeStubEngine(dir, { now: () => clock });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'paused');
+      assert.equal(eng.stateView().mode, 'live');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'paused');
+      assert.equal(eng.store.getRuntimeState()?.desiredMode, 'live');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // I. Cross-account tuple mismatch (different Aster address or Binance source/accountId) -> ignores old running intent
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 4, 40, 0);
+      seedRunning(dir, clock, 'live');
+      const engDifferentAster = makeStubEngine(dir, {
+        now: () => clock,
+        asterAccountId: '0x222233334444555566667777888899990000eeee',
+      });
+      await engDifferentAster.initialize(new AbortController().signal);
+      assert.equal(engDifferentAster.stateView().status, 'stopped', '切换账户后绝不能用旧账户意图自动启动实盘');
+      assert.equal(engDifferentAster.stateView().recoveryNotice?.kind, 'blocked');
+      assert.equal(engDifferentAster.store.getRuntimeState()?.desiredStatus, 'stopped');
+      assert.equal(engDifferentAster.store.getRuntimeState()?.asterAccountId, '0x222233334444555566667777888899990000eeee');
+      await engDifferentAster.drain();
+
+      // Also verify binanceSource and binanceAccountId mismatches individually
+      seedRunning(dir, clock + 1_000, 'live');
+      const engDiffSource = makeStubEngine(dir, { now: () => clock + 1_000, binanceSource: 'dedicated' });
+      await engDiffSource.initialize(new AbortController().signal);
+      assert.equal(engDiffSource.stateView().status, 'stopped', 'binanceSource 变更后不得沿用旧运行意图');
+      await engDiffSource.drain();
+
+      seedRunning(dir, clock + 2_000, 'live');
+      const engDiffBnId = makeStubEngine(dir, {
+        now: () => clock + 2_000,
+        binanceBinding: { ...BINDING, accountId: '99998888' },
+      });
+      await engDiffBnId.initialize(new AbortController().signal);
+      assert.equal(engDiffBnId.stateView().status, 'stopped', 'binanceAccountId 变更后不得沿用旧运行意图');
+      await engDiffBnId.drain();
+    } finally { cleanDir(dir); }
+  }
+});
+
+test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中 SIGTERM 防复活、冷启动日亏熔断不降级、冷却恢复补订选币池、并发切影子防竞态与 L207 窗口零发单', async () => {
+  const seedRunning = (dir: string, clock: number) => {
+    const st = openWickStore(dir, () => clock);
+    st.saveRuntimeState({
+      desiredStatus: 'running', desiredMode: 'live',
+      asterAccountId: '0x111122223333444455556666777788889999abcd',
+      binanceSource: 'oil', binanceAccountId: BINDING.accountId,
+      pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: clock - 1_000,
+    });
+    st.close();
+  };
+
+  // 1. P0-1a/b/c: cancelOrder throws, -2011 followed by queryOrder error, and Step 3 non-terminal order -> MUST halt, NEVER auto-resume running
+  for (const variant of ['cancel_throw', 'missing_query_throw', 'step3_non_terminal'] as const) {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 0, 0);
+      seedRunning(dir, clock);
+      if (variant === 'step3_non_terminal') {
+        const st = openWickStore(dir, () => clock);
+        st.upsertOrder({
+          clientOrderId: 'wk-c-stuck-live', exchangeOrderId: '777', mode: 'live', symbol: 'ALGOUSDT', role: 'catch',
+          tier: 1, side: 'buy', price: '0.19', qty: '100', filledQty: '0', accountedQty: '0', avgPrice: null,
+          anchorPrice: '0.20', targetBps: 80, status: 'new', positionId: null, createdAt: clock - 5_000, updatedAt: clock - 5_000, closedAt: null,
+        });
+        st.close();
+      }
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          allOpenOrdersDetailed: async () => variant === 'step3_non_terminal' ? [] : [{
+            clientOrderId: 'wk-c-orphan-unres', orderId: '888', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+            price: '0.19', quantity: '100', filledQuantity: '0', status: 'new', updateTime: clock - 2_000,
+          }],
+          cancelOrder: async () => {
+            if (variant === 'cancel_throw') throw new VenueError('uncertain', 'cancel timeout');
+            if (variant === 'missing_query_throw') return { missing: true as const };
+            return {
+              clientOrderId: 'wk-c-stuck-live', orderId: '777', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+            };
+          },
+          queryOrder: async () => {
+            if (variant === 'missing_query_throw') throw new VenueError('read-failed', 'query blip');
+            return {
+              clientOrderId: 'wk-c-stuck-live', orderId: '777', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+            };
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'halted', `${variant} 未确认终态实盘挂单必须强制 halted`);
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'halted');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 2. P0-2: stop() and pause() interrupted by SIGTERM (beginStop) mid-cancelAll NEVER resume running after restart
+  for (const action of ['stop', 'pause'] as const) {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 10, 0);
+      let releaseCancel!: () => void;
+      const cancelEntered = new Promise<void>(resolve => { releaseCancel = resolve; });
+      let finishCancel!: () => void;
+      const cancelBarrier = new Promise<void>(resolve => { finishCancel = resolve; });
+
+      const eng1 = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
+            opts.beforeSend();
+            releaseCancel();
+            await cancelBarrier;
+            return {
+              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
+              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
+            };
+          },
+        }),
+      });
+      await eng1.initialize(new AbortController().signal);
+      const started = await eng1.start({ requestId: '40000000-0000-4000-8000-000000000001', mode: 'live', confirmLive: true }, 'sess');
+      // Place one active live quote in quoter so cancelAll hits our barrier
+      eng1.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', B: '1000', a: '0.2002', A: '1000', T: clock });
+      await eng1.quoter.reconcileAll({
+        universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal,
+      });
+      assert.ok(eng1.quoter.activeOrderCount() > 0);
+
+      const opPromise = action === 'stop'
+        ? eng1.stop({ requestId: '40000000-0000-4000-8000-000000000002', expectedSessionId: started.sessionId }, 'sess')
+        : eng1.pause({ requestId: '40000000-0000-4000-8000-000000000002', expectedSessionId: started.sessionId }, 'sess');
+      await cancelEntered;
+      eng1.beginStop();
+      finishCancel();
+      await opPromise;
+      await eng1.drain();
+
+      const eng2 = makeStubEngine(dir, { now: () => clock + 2_000 });
+      await eng2.initialize(new AbortController().signal);
+      assert.equal(eng2.stateView().status, action === 'stop' ? 'stopped' : 'paused', `${action} 撤单途中遇 SIGTERM 重启后绝不能复活 running`);
+      await eng2.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 3. P1-1: Cold-start ingestColdStartOrderFill triggers daily loss halt -> MUST stay halted, NEVER downgraded to paused by Priority 4
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 20, 0);
+      seedRunning(dir, clock);
+      const st = openWickStore(dir, () => clock);
+      st.upsertPosition({
+        id: '55555555-5555-4555-8555-555555555501', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'unwinding',
+        asterQty: '1000', asterAvgPrice: '1.0000', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '1000', binanceAvgPrice: '1.0000', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 50, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 30_000, hedgedAt: clock - 29_000, unwindingAt: clock - 5_000, closedAt: null, attentionReason: null, updatedAt: clock - 5_000,
+      });
+      st.upsertOrder({
+        clientOrderId: 'wk-u-loss-close', exchangeOrderId: '555', mode: 'live', symbol: 'ALGOUSDT', role: 'unwind',
+        tier: 0, side: 'sell', price: '0.5000', qty: '1000', filledQty: '0', accountedQty: '0', avgPrice: null,
+        anchorPrice: '1.0000', targetBps: 0, status: 'new', positionId: '55555555-5555-4555-8555-555555555501',
+        createdAt: clock - 5_000, updatedAt: clock - 5_000, closedAt: null,
+      });
+      st.close();
+
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          queryOrder: async (_acc, symbol, clientOrderId) => ({
+            clientOrderId, orderId: '555', symbol, side: 'sell', positionSide: 'BOTH',
+            price: '0.5000', quantity: '1000', filledQuantity: '1000', averagePrice: '0.5000', status: 'filled', updateTime: clock - 1_000,
+          }),
+        }),
+        binance: makeFakeBinanceConnector({
+          quote: async symbol => ({ venue: 'binance', symbol, bid: '1.0000', ask: '1.0000', receivedAt: clock, sourceTime: clock, connectionGeneration: 1, sequence: 1, complete: true }),
+          place: async (_b, req, opts) => {
+            opts.beforeSend();
+            return {
+              clientOrderId: req.clientOrderId, remoteId: 'bn-close-1', symbol: req.symbol, side: req.side,
+              quantity: req.quantity, filledQuantity: req.quantity, averagePrice: '1.0000', status: 'filled', terminal: true, updatedAt: clock,
+            };
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'halted', '冷启动平仓触发日亏熔断必须保持 halted，绝不能被 Priority 4 降级成 paused');
+      assert.match(eng.stateView().haltReason ?? '', /超过上限/);
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'halted');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 4. P1-2 & P0-3: Cooldown resume syncs full universe to already-started feed; stepOnce cooldown never races concurrent start('shadow'); quoter cancels live orders via Aster even if mode='shadow'
+  {
+    const dir = tempDir();
+    try {
+      let clock = Date.UTC(2026, 11, 6, 5, 30, 0);
+      const cooldownUntil = clock + 10_000;
+      const st = openWickStore(dir, () => clock);
+      st.saveRuntimeState({
+        desiredStatus: 'paused', desiredMode: 'live',
+        asterAccountId: '0x111122223333444455556666777788889999abcd',
+        binanceSource: 'oil', binanceAccountId: BINDING.accountId,
+        pauseReason: '连亏暂停', haltReason: null, lossCooldownUntil: cooldownUntil, updatedAt: clock - 1_000,
+      });
+      st.close();
+
+      let cancelSentToAster = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
+            opts.beforeSend();
+            cancelSentToAster++;
+            return {
+              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
+              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
+            };
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'paused');
+      assert.equal(eng.feed.health().subscribedCount, 1, '空仓冷却恢复初期仅订阅 BTCUSDT');
+
+      // Populate universe during cooldown (simulating first-tick scan completing while paused)
+      (eng as unknown as { universe: { scannedAt: number; active: UniverseSymbolEntry[]; excluded: []; l205BlockedSymbols: []; error: null } }).universe = {
+        scannedAt: clock, active: [SAMPLE_UNIVERSE_ENTRY], excluded: [], l205BlockedSymbols: [], error: null,
+      };
+      (eng as unknown as { universeBySymbol: Map<string, UniverseSymbolEntry> }).universeBySymbol.set('ALGOUSDT', SAMPLE_UNIVERSE_ENTRY);
+      (eng as unknown as { lastScanAt: number }).lastScanAt = clock;
+
+      // Test P0-3: while start('shadow') is mid-await, advancing clock past cooldown + calling stepOnce MUST NOT flip to live running
+      let releaseScan!: () => void;
+      const scanBlocked = new Promise<void>(resolve => { releaseScan = resolve; });
+      const origScan = eng.scanner.scan.bind(eng.scanner);
+      eng.scanner.scan = async () => { await scanBlocked; return { scannedAt: clock, active: [SAMPLE_UNIVERSE_ENTRY], excluded: [], l205BlockedSymbols: [], error: null }; };
+      const shadowStartP = eng.start({ requestId: '40000000-0000-4000-8000-000000000010', mode: 'shadow' }, 'sess');
+      clock = cooldownUntil + 5_000;
+      await (eng as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+      assert.notEqual(eng.stateView().status, 'running', '并发 start(shadow) 执行期间 stepOnce 不得拉起实盘');
+      releaseScan();
+      await shadowStartP;
+      eng.scanner.scan = origScan;
+      assert.equal(eng.stateView().status, 'shadow');
+
+      // Now verify P1-2: cooldown expiry with no concurrent lifecycle command syncs full universe to feed
+      (eng as unknown as { status: string; mode: string; lossCooldownUntil: number | null; lastScanAt: number }).status = 'paused';
+      (eng as unknown as { mode: string }).mode = 'live';
+      (eng as unknown as { lossCooldownUntil: number | null }).lossCooldownUntil = clock - 1;
+      eng.feed.setSymbols([]);
+      assert.equal(eng.feed.health().subscribedCount, 1);
+      await (eng as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'running');
+      assert.equal(eng.feed.health().subscribedCount, 2, '冷却到期切回 running 必须同步完整选币池到已启动的 WS');
+
+      // Also verify quoter cancelSlotInner uses order.mode (live order ALWAYS sends real Aster DELETE even if caller passes 'shadow')
+      eng.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', B: '1000', a: '0.2002', A: '1000', T: clock });
+      await eng.quoter.reconcileAll({
+        universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal,
+      });
+      assert.ok(eng.quoter.activeOrderCount() > 0);
+      await eng.quoter.cancelAll('shadow', new AbortController().signal);
+      assert.ok(cancelSentToAster > 0, '实盘挂单即使传入 shadow 撤单也必须真正调用交易所 cancelOrder');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 5. P1-3 (L207) & Warmup zero-quote verification:
+  // 5a: Credentials already revoked before initialize() -> ZERO signed external calls, halts immediately
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 40, 0);
+      seedRunning(dir, clock);
+      let externalCalls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        isCredentialsValid: () => false,
+        aster: makeFakeAsterApi({
+          allOpenOrdersDetailed: async () => { externalCalls++; return []; },
+          getPositionMode: async () => { externalCalls++; return 'one-way'; },
+          accountBalance: async (acc) => { externalCalls++; return { accountId: acc, canTrade: true, availableBalance: '10000', totalWalletBalance: '10000', totalMarginBalance: '10000', receivedAt: clock }; },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(externalCalls, 0, 'L207 凭据启动前已吊销时不得发出任何签名外部请求');
+      assert.equal(eng.stateView().status, 'halted');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 5b: Credentials revoked DURING preflight backoff retry -> stops after 1st attempt with exact credential haltReason
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 45, 0);
+      seedRunning(dir, clock);
+      let credsValid = true;
+      let modeCalls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        isCredentialsValid: () => credsValid,
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => {
+            modeCalls++;
+            credsValid = false; // revoked during transient failure
+            throw new VenueError('read-failed', 'transient 502');
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(modeCalls, 1, 'L207 退避窗内凭据吊销后绝不得继续第 2 次签名预检');
+      assert.equal(eng.stateView().status, 'halted');
+      assert.match(eng.stateView().haltReason ?? '', /凭据文件/);
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 5c: Aster user-stream 15s warmup window -> ZERO live placeLimit orders while universe & Binance feed are ready
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 5, 50, 0);
+      seedRunning(dir, clock);
+      let placedLive = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        isAsterStreamHealthy: () => false,
+        asterStreamWarmupMs: 15_000,
+        aster: makeFakeAsterApi({
+          placeLimit: async (_acc, req, opts) => {
+            opts.beforeSend();
+            placedLive++;
+            return {
+              clientOrderId: req.clientOrderId, orderId: 'p1', symbol: req.symbol, side: req.side, positionSide: req.positionSide,
+              price: req.price, quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', updateTime: clock,
+            };
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'running');
+      (eng as unknown as { universe: { scannedAt: number; active: UniverseSymbolEntry[]; excluded: []; l205BlockedSymbols: []; error: null } }).universe = {
+        scannedAt: clock, active: [SAMPLE_UNIVERSE_ENTRY], excluded: [], l205BlockedSymbols: [], error: null,
+      };
+      (eng as unknown as { universeBySymbol: Map<string, UniverseSymbolEntry> }).universeBySymbol.set('ALGOUSDT', SAMPLE_UNIVERSE_ENTRY);
+      (eng as unknown as { lastScanAt: number }).lastScanAt = clock;
+      (eng as unknown as { leverageConfirmed: Set<string> }).leverageConfirmed.add(`ALGOUSDT:${DEFAULT_WICK_CONFIG.leverage}`);
+      eng.feed.ingestPayload({ s: 'BTCUSDT', b: '95000', B: '10', a: '95001', A: '10', T: clock });
+      eng.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', B: '1000', a: '0.2002', A: '1000', T: clock });
+
+      await (eng as unknown as { stepOnce(s: AbortSignal): Promise<void> }).stepOnce(new AbortController().signal);
+      assert.equal(placedLive, 0, 'Aster 用户流预热窗口未连上前严禁挂出任何实盘新单');
+      assert.equal(eng.stateView().wsOutageGuarded, false);
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 6. Round-2 P1 / P2 regression:
+  // 6a: Pre-flight window same-position qty increase (row count unchanged!) -> intercepted by fingerprint into paused(live)
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 6, 0, 0);
+      seedRunning(dir, clock);
+      const st = openWickStore(dir, () => clock);
+      st.upsertPosition({
+        id: '66666666-6666-4666-8666-666666666601', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedged',
+        asterQty: '100', asterAvgPrice: '0.20', asterClosedQty: '0', asterCloseAvgPrice: null,
+        binanceQty: '100', binanceAvgPrice: '0.20', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+        residualQty: '0', entrySpreadBps: 80, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+        openedAt: clock - 10_000, hedgedAt: clock - 9_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock - 9_000,
+      });
+      st.close();
+      let engRef: WickEngine | null = null;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => {
+            // Simulate concurrent fill merging into the EXISTING position row during preflight await
+            const existing = engRef!.store.getPosition('66666666-6666-4666-8666-666666666601')!;
+            engRef!.store.upsertPosition({ ...existing, asterQty: '250', binanceQty: '250', updatedAt: clock });
+            return 'one-way';
+          },
+        }),
+      });
+      engRef = eng;
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'paused', '预检窗口内同仓位合并加仓（行数不变）必须被指纹捕获并降级 paused');
+      assert.equal(eng.stateView().mode, 'live');
+      assert.equal(eng.stateView().recoveryNotice?.kind, 'blocked');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'paused');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 6b: Pre-flight window triggers enterHalted() or leaves hedging position -> halts with desiredMode === 'live' (never 'shadow')
+  for (const kind of ['late_halt', 'late_hedging'] as const) {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 6, 5, 0);
+      seedRunning(dir, clock);
+      let engRef: WickEngine | null = null;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          getPositionMode: async () => {
+            if (kind === 'late_halt') {
+              (engRef as unknown as { enterHalted(r: string): void }).enterHalted('预检期间对冲异常');
+            } else {
+              engRef!.store.upsertPosition({
+                id: '66666666-6666-4666-8666-666666666602', mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedging',
+                asterQty: '100', asterAvgPrice: '0.20', asterClosedQty: '0', asterCloseAvgPrice: null,
+                binanceQty: '0', binanceAvgPrice: null, binanceClosedQty: '0', binanceCloseAvgPrice: null,
+                residualQty: '100', entrySpreadBps: null, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+                openedAt: clock, hedgedAt: null, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: clock,
+              });
+            }
+            return 'one-way';
+          },
+        }),
+      });
+      engRef = eng;
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'halted', `${kind} 必须拦截自动恢复并保持 halted`);
+      assert.equal(eng.stateView().mode, 'live', `${kind} 停机模式必须为 live 而非初始 shadow`);
+      assert.equal(eng.store.getRuntimeState()?.desiredMode, 'live');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'halted');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 6c: Step 3 partially-filled live order returns -2011 on cancel and -2013 (null) on follow-up query -> L093 MUST halt (not close as canceled)
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 6, 10, 0);
+      seedRunning(dir, clock);
+      const st = openWickStore(dir, () => clock);
+      st.upsertOrder({
+        clientOrderId: 'wk-c-partial-missing', exchangeOrderId: '667', mode: 'live', symbol: 'ALGOUSDT', role: 'catch',
+        tier: 1, side: 'buy', price: '0.19', qty: '100', filledQty: '30', accountedQty: '30', avgPrice: '0.19',
+        anchorPrice: '0.20', targetBps: 80, status: 'partially-filled', positionId: null, createdAt: clock - 5_000, updatedAt: clock - 5_000, closedAt: null,
+      });
+      st.close();
+      let qCalls = 0;
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          queryOrder: async () => {
+            qCalls++;
+            if (qCalls === 1) {
+              return {
+                clientOrderId: 'wk-c-partial-missing', orderId: '667', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+                price: '0.19', quantity: '100', filledQuantity: '30', averagePrice: '0.19', status: 'partially-filled', updateTime: clock - 1_000,
+              };
+            }
+            return null; // -2013 after -2011 cancel despite prior partial fill
+          },
+          cancelOrder: async () => ({ missing: true as const }),
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      assert.equal(eng.stateView().status, 'halted', 'L093 已见部分成交的订单补撤遇 -2013 必须进入 halted');
+      assert.equal(eng.store.getOrder('wk-c-partial-missing')?.closedAt, null, '不得将该未核实部分成交单标记为已关闭 canceled');
+      await eng.drain();
+    } finally { cleanDir(dir); }
+  }
+
+  // 6d: pause() interrupted by enterHalted() followed by beginStop() MUST reject with 409 halted instead of accepted draining
+  {
+    const dir = tempDir();
+    try {
+      const clock = Date.UTC(2026, 11, 6, 6, 15, 0);
+      let entered!: () => void;
+      const cancelEntered = new Promise<void>(resolve => { entered = resolve; });
+      let finish!: () => void;
+      const cancelWait = new Promise<void>(resolve => { finish = resolve; });
+      const eng = makeStubEngine(dir, {
+        now: () => clock,
+        aster: makeFakeAsterApi({
+          cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
+            opts.beforeSend();
+            entered();
+            await cancelWait;
+            return {
+              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
+              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
+            };
+          },
+        }),
+      });
+      await eng.initialize(new AbortController().signal);
+      const started = await eng.start({ requestId: '40000000-0000-4000-8000-000000000020', mode: 'live', confirmLive: true }, 'sess');
+      eng.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.2000', B: '1000', a: '0.2002', A: '1000', T: clock });
+      await eng.quoter.reconcileAll({
+        universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: new AbortController().signal,
+      });
+      const pauseP = eng.pause({ requestId: '40000000-0000-4000-8000-000000000021', expectedSessionId: started.sessionId }, 'sess');
+      await cancelEntered;
+      (eng as unknown as { enterHalted(r: string): void }).enterHalted('并发熔断');
+      eng.beginStop();
+      finish();
+      await assert.rejects(() => pauseP, (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'halted');
+      assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'halted');
+      await eng.drain();
+    } finally { cleanDir(dir); }
   }
 });

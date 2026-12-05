@@ -427,6 +427,7 @@ export function liveStartConfirmText(state: WickStateView): string {
     `• Binance 对冲腿：${bnText}`,
     `• 敞口与日亏上限：总名义 ${formatUsd(state.config.maxTotalNotionalUsd, 0)} / 最多 ${state.config.maxActiveSymbols} 币 / 日亏熔断 ${formatUsd(state.config.dailyLossLimitUsd, 0)}`,
     `• 平仓方式：${state.config.unwindMode === 'maker_first' ? 'Aster GTX Maker 优先 + Binance IOC 秒跟（超时降级双边 IOC）' : '双边 IOC 快平'}`,
+    '• 服务重启策略：更新或重启后，若冷启动核验与实盘预检全部通过将自动恢复实盘；检出异常或停机窗口成交则自动拦截。',
   ];
   if (state.status === 'halted') {
     lines.push(`• 本次将同时解除上次异常停机状态（原因：${state.haltReason ?? '未知'}）。`);

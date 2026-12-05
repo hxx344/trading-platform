@@ -1007,3 +1007,168 @@ test('P1-2/P2-6 并发与宿主 HTTP 边界：MEV 并发同密钥竞态、写盘
     cleanDir(dir);
   }
 });
+
+test('R3 重启恢复与凭据管理集成：重启自动恢复影子、setup 重录/换绑与 reset 移除后清空意图绝不自启、L207 删文件拒恢复', async () => {
+  const dir = tempDir();
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const { binance } = createSimulatedVenues(Date.now);
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+
+  const stubWsFactory = () => {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const t = setTimeout(() => { for (const fn of listeners.get('open') ?? []) fn({}); }, 1);
+    t.unref?.();
+    return {
+      readyState: 1,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        let s = listeners.get(type);
+        if (!s) { s = new Set(); listeners.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) { listeners.get(type)?.delete(fn); },
+      close() { clearTimeout(t); },
+    };
+  };
+
+  const makeManager = () => openAsterWick({
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb: store.db,
+  }, dir, {
+    locks: async () => ({ release() {} }),
+    createAster: () => createStubAster(),
+    createBinance: () => binance,
+    wsFactory: stubWsFactory,
+    fetchImpl: (async () => new Response('{"symbols":[]}', { status: 200 })) as typeof fetch,
+  }, {
+    log: () => undefined,
+    notify: () => undefined,
+  });
+
+  try {
+    // 1. Setup -> start shadow -> drain -> recreate manager (simulate service restart) -> auto-resumes shadow
+    const run1 = makeFakeRunContext();
+    const mgr1 = makeManager();
+    const lp1 = mgr1.loop(run1.ctx);
+    await mgr1.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil' });
+    await waitFor(() => mgr1.engine() !== null);
+    assert.equal(mgr1.engine()!.stateView().status, 'stopped');
+    await mgr1.views.start({ requestId: '90000000-0000-4000-8000-000000000001', mode: 'shadow' }, 'sess-1');
+    assert.equal(mgr1.engine()!.stateView().status, 'shadow');
+    run1.stop();
+    await mgr1.drain();
+    await lp1;
+
+    const run2 = makeFakeRunContext();
+    const mgr2 = makeManager();
+    const lp2 = mgr2.loop(run2.ctx);
+    await waitFor(() => mgr2.engine() !== null);
+    assert.equal(mgr2.engine()!.stateView().status, 'shadow', '服务重启后应自动恢复影子观测');
+    assert.equal(mgr2.engine()!.stateView().recoveryNotice?.kind, 'resumed');
+
+    // 2. Stop -> reset() -> re-setup SAME account -> MUST stay stopped (clearWickRuntimeState cleared intent)
+    const curSid = mgr2.engine()!.stateView().sessionId;
+    await mgr2.views.stop({ requestId: '90000000-0000-4000-8000-000000000002', expectedSessionId: curSid }, 'sess-2');
+    // Manually plant a stale shadow intent right before reset to prove reset() explicitly clears it
+    mgr2.engine()!.store.saveRuntimeState({
+      desiredStatus: 'shadow', desiredMode: 'shadow',
+      asterAccountId: USER_A.toLowerCase(), binanceSource: 'oil', binanceAccountId: OIL_BINDING.accountId,
+      pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: Date.now(),
+    });
+    await mgr2.views.reset({ confirm: USER_A });
+    await mgr2.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil' });
+    await waitFor(() => mgr2.engine() !== null);
+    assert.equal(mgr2.engine()!.stateView().status, 'stopped', 'reset 后重新录入同账户绝不能自动启动');
+
+    // 3. Re-enter credentials via setup() directly while stopped with stale DB intent -> setup() clears intent
+    mgr2.engine()!.store.saveRuntimeState({
+      desiredStatus: 'running', desiredMode: 'live',
+      asterAccountId: USER_A.toLowerCase(), binanceSource: 'oil', binanceAccountId: OIL_BINDING.accountId,
+      pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: Date.now(),
+    });
+    await mgr2.views.setup({ asterUser: USER_B, asterPrivateKey: KEY_B, binanceSource: 'oil', confirm: USER_A });
+    await waitFor(() => mgr2.engine()?.stateView().asterAccountId.toLowerCase() === USER_B.toLowerCase());
+    assert.equal(mgr2.engine()!.stateView().status, 'stopped', '更换账户后必须保持 stopped');
+
+    // 4. L207: start shadow -> remove credentials file on disk -> running tick halts -> restart with restored creds stays halted
+    await mgr2.views.start({ requestId: '90000000-0000-4000-8000-000000000003', mode: 'shadow' }, 'sess-3');
+    removeCredentials(dir);
+    await waitFor(() => mgr2.engine()!.stateView().status === 'halted');
+    run2.stop();
+    await mgr2.drain();
+    await lp2;
+
+    // Even if credentials file is later put back on disk outside UI, persisted halted blocks auto-resume
+    writeCredentials(dir, {
+      version: 1,
+      asterAccountName: 'wick',
+      aster: { user: USER_B, signer: SIGNER_B, privateKey: KEY_B },
+      binanceSource: 'oil',
+      updatedAt: Date.now(),
+    });
+    const run3 = makeFakeRunContext();
+    const mgr3 = makeManager();
+    const lp3 = mgr3.loop(run3.ctx);
+    await waitFor(() => mgr3.engine() !== null);
+    assert.equal(mgr3.engine()!.stateView().status, 'halted', 'L207 凭据失效停机后重启必须保持 halted');
+    run3.stop();
+    await mgr3.drain();
+    await lp3;
+
+    // 5. setup() failing during acquireLocks rolls back cleanly AND preserves original account's persisted runtime intent
+    const stKeep = openWickStore(dir);
+    stKeep.saveRuntimeState({
+      desiredStatus: 'shadow', desiredMode: 'shadow',
+      asterAccountId: USER_B.toLowerCase(), binanceSource: 'oil', binanceAccountId: OIL_BINDING.accountId,
+      pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: Date.now(),
+    });
+    stKeep.close();
+
+    let rejectNextLock = false;
+    const run4 = makeFakeRunContext();
+    const mgr4 = openAsterWick({
+      oilBinanceBinding: OIL_BINDING,
+      oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
+      otherAddresses: () => [],
+      asterClient: client,
+      executorDb: store.db,
+    }, dir, {
+      locks: async () => {
+        if (rejectNextLock) { rejectNextLock = false; throw new Error('simulated lock busy'); }
+        return { release() {} };
+      },
+      createAster: () => createStubAster(),
+      createBinance: () => binance,
+      wsFactory: stubWsFactory,
+      fetchImpl: (async () => new Response('{"symbols":[]}', { status: 200 })) as typeof fetch,
+    }, {
+      log: () => undefined,
+      notify: () => undefined,
+    });
+    const lp4 = mgr4.loop(run4.ctx);
+    await waitFor(() => mgr4.engine() !== null);
+    assert.equal(mgr4.engine()!.stateView().status, 'shadow');
+    await mgr4.views.stop({ requestId: '90000000-0000-4000-8000-000000000004', expectedSessionId: mgr4.engine()!.stateView().sessionId }, 'sess-4');
+    // Plant shadow intent to simulate failure before writeCredentials
+    mgr4.engine()!.store.saveRuntimeState({
+      desiredStatus: 'shadow', desiredMode: 'shadow',
+      asterAccountId: USER_B.toLowerCase(), binanceSource: 'oil', binanceAccountId: OIL_BINDING.accountId,
+      pauseReason: null, haltReason: null, lossCooldownUntil: null, updatedAt: Date.now(),
+    });
+    rejectNextLock = true;
+    await assert.rejects(
+      () => mgr4.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil', confirm: USER_B }),
+      (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'account_locked',
+    );
+    await waitFor(() => mgr4.engine() !== null);
+    assert.equal(mgr4.engine()!.stateView().status, 'shadow', 'setup() 在写盘前失败回滚时不得破坏原账户持久化运行态');
+    run4.stop();
+    await mgr4.drain();
+    await lp4;
+  } finally {
+    store.close();
+    cleanDir(dir);
+  }
+});

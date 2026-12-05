@@ -2,6 +2,7 @@
 // Separated from executor-live.sqlite so rolling back to v0.179.0 never hits schema_newer.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PageCursor } from '../contracts.ts';
 import { cmp, sub } from '../decimal.ts';
@@ -14,7 +15,9 @@ import {
   type WickHedgeRecord,
   type WickMode,
   type WickOrderRecord,
+  type WickPersistedStatus,
   type WickPositionRecord,
+  type WickRuntimeStateRecord,
   type WickTelemetryRecord,
 } from './types.ts';
 
@@ -47,6 +50,9 @@ export interface WickStore {
   tx<T>(fn: () => T): T;
   getConfig(): WickConfigRow;
   saveConfig(config: WickConfig, expectedRevision: number, updatedAt: number): WickConfigRow | null;
+  getRuntimeState(): WickRuntimeStateRecord | null;
+  saveRuntimeState(state: WickRuntimeStateRecord): void;
+  clearRuntimeState(): void;
   upsertOrder(order: WickOrderRecord): void;
   bindOrderPosition(clientOrderId: string, positionId: string, updatedAt: number): void;
   getOrder(clientOrderId: string): WickOrderRecord | null;
@@ -207,6 +213,21 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
         PRAGMA user_version = ${WICK_SCHEMA_VERSION};
       `);
     }
+    // Additive runtime state table (kept at user_version = 1 so rolling back to v0.188.0 stays compatible).
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS wick_runtime_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        desired_status TEXT NOT NULL,
+        desired_mode TEXT NOT NULL,
+        aster_account_id TEXT NOT NULL,
+        binance_source TEXT NOT NULL,
+        binance_account_id TEXT NOT NULL,
+        pause_reason TEXT,
+        halt_reason TEXT,
+        loss_cooldown_until INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+    `);
     const existingCfg = db.prepare('SELECT id FROM wick_config WHERE id = 1').get();
     if (!existingCfg) {
       db.prepare('INSERT INTO wick_config (id, revision, updated_at, json) VALUES (1, 1, ?, ?)').run(now(), JSON.stringify(DEFAULT_WICK_CONFIG));
@@ -270,6 +291,24 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
 
   const stmtGetConfig = db.prepare('SELECT revision, updated_at, json FROM wick_config WHERE id = 1');
   const stmtSaveConfig = db.prepare('UPDATE wick_config SET revision = revision + 1, updated_at = ?, json = ? WHERE id = 1 AND revision = ?');
+  const stmtGetRuntimeState = db.prepare('SELECT * FROM wick_runtime_state WHERE id = 1');
+  const stmtSaveRuntimeState = db.prepare(`
+    INSERT INTO wick_runtime_state (
+      id, desired_status, desired_mode, aster_account_id, binance_source, binance_account_id,
+      pause_reason, halt_reason, loss_cooldown_until, updated_at
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      desired_status = excluded.desired_status,
+      desired_mode = excluded.desired_mode,
+      aster_account_id = excluded.aster_account_id,
+      binance_source = excluded.binance_source,
+      binance_account_id = excluded.binance_account_id,
+      pause_reason = excluded.pause_reason,
+      halt_reason = excluded.halt_reason,
+      loss_cooldown_until = excluded.loss_cooldown_until,
+      updated_at = excluded.updated_at
+  `);
+  const stmtClearRuntimeState = db.prepare('DELETE FROM wick_runtime_state WHERE id = 1');
   const stmtUpsertOrder = db.prepare(`
     INSERT INTO wick_orders (
       client_order_id, exchange_order_id, mode, symbol, role, tier, side, price, qty, filled_qty, accounted_qty, avg_price,
@@ -473,6 +512,52 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
         if (Number(res.changes) === 0) return null;
         return { config, revision: expectedRevision + 1, updatedAt };
       });
+    },
+
+    getRuntimeState(): WickRuntimeStateRecord | null {
+      const row = stmtGetRuntimeState.get() as Record<string, unknown> | undefined;
+      if (!row) return null;
+      const desiredStatus = String(row.desired_status) as WickPersistedStatus;
+      const desiredMode = String(row.desired_mode) as WickMode;
+      const binanceSource = String(row.binance_source);
+      if (
+        !['stopped', 'shadow', 'running', 'paused', 'halted'].includes(desiredStatus)
+        || (desiredMode !== 'shadow' && desiredMode !== 'live')
+        || (binanceSource !== 'oil' && binanceSource !== 'dedicated')
+      ) {
+        return null;
+      }
+      const rawCooldown = row.loss_cooldown_until === null ? null : Number(row.loss_cooldown_until);
+      const rawUpdatedAt = Number(row.updated_at);
+      return {
+        desiredStatus,
+        desiredMode,
+        asterAccountId: String(row.aster_account_id).toLowerCase(),
+        binanceSource,
+        binanceAccountId: String(row.binance_account_id),
+        pauseReason: row.pause_reason === null ? null : String(row.pause_reason),
+        haltReason: row.halt_reason === null ? null : String(row.halt_reason),
+        lossCooldownUntil: rawCooldown !== null && Number.isFinite(rawCooldown) ? rawCooldown : null,
+        updatedAt: Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : 0,
+      };
+    },
+
+    saveRuntimeState(state: WickRuntimeStateRecord): void {
+      stmtSaveRuntimeState.run(
+        state.desiredStatus,
+        state.desiredMode,
+        state.asterAccountId.toLowerCase(),
+        state.binanceSource,
+        state.binanceAccountId,
+        state.pauseReason,
+        state.haltReason,
+        state.lossCooldownUntil,
+        state.updatedAt,
+      );
+    },
+
+    clearRuntimeState(): void {
+      stmtClearRuntimeState.run();
     },
 
     upsertOrder(order: WickOrderRecord): void {
@@ -763,4 +848,23 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
       try { db.close(); } catch { /* ignore */ }
     },
   };
+}
+
+/**
+ * Clear persisted runtime intent without creating aster-wick.sqlite when absent.
+ * Invoked after credential setup/replacement or reset so newly saved/re-entered accounts never auto-start.
+ */
+export function clearWickRuntimeState(dir: string): void {
+  const file = join(dir, WICK_DB_FILE);
+  if (!existsSync(file)) return;
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout=5000;');
+    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wick_runtime_state'").get();
+    if (table) {
+      db.prepare('DELETE FROM wick_runtime_state').run();
+    }
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
 }

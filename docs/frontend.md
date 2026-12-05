@@ -1181,3 +1181,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **后端只读缓存与 SQLite 热路径**：修复 `/api/apyx/history` 时间戳漂移导致 `ReadViewCache` 204 失效的问题并缓存 5 档区间查询；严守红线（排除实盘持仓、盘口、下单预览、Apyx CoW 执行、Aster 接针凭据配置及飞书机器人状态）扩充 `displayGets` 的 204 / `READ_BASE` 增量协商覆盖；为 `MevStore`/`MevEngine` 与 `WickStore` 补齐 SQLite 语句预编译与写版本号缓存，`AsterWickPage` 仅在就绪且位于概览页签（`state !== null && tab === 'overview'`）订阅 `/telemetry?hours=24`。详见 [apyx.md](apyx.md)、[mev.md](mev.md)、[aster-wick.md](aster-wick.md) 与 [2026-12-06-perf-backend-cache.md](reviews/2026-12-06-perf-backend-cache.md)。
 - **公开/纸面页 `retain` 切页复用与 `memo` 隔离 2s 重绘**：为 `ApyxPage`（监控与历史）、`OptionsIv`、`NewsPage`、`MonitorMoves` 与 `FundingBookPage` 5 处公开/纸面读路径启用 `useLiveResource` `retain` 复用（含模块停用、`generation` 换代、401/403/404/423、写后一致及防时钟回拨失效守卫，严禁触碰 `execLive`/实盘持仓/盘口）；引入页面隐藏停表的 `useCoarseNow` 修复 `AssetPositions` `memo` 击穿，并对 7 处非交易台展示组件补齐 `memo` 隔离 `App` 每 2s `/api/shell` 心跳重绘。详见 [2026-12-06-perf-web-retain-memo.md](reviews/2026-12-06-perf-web-retain-memo.md)。
 - **回滚**：`sudo bash install.sh --version v0.186.0`（无配置与数据库表结构迁移，新增只读索引完全向后兼容）。
+
+## Apyx 飞书监控面板（`#/apyx`，v0.188.0，R2，回滚版本 v0.187.0）
+
+- **布局与交互（`web/src/ApyxAlertsPanel.tsx` / `web/src/apyx-alerts-form.ts` / `web/src/ApyxPage.tsx` / `web/src/styles.css`）**：
+  - 在 `#/apyx` 页头状态胶囊条新增「飞书监控」（未开启 / 已开启 / 扫描异常），并在「行情监控」页签顶部挂载折叠面板 `<details className="apyx-details apyx-alerts-panel">`（未展开不轮询）；沿用 `.apyx-form-grid`、`.apyx-field`、`.apyx-pill` 与 `tokens.css` 变量，零内联 `style=`。
+  - 表单转换与边界校验全部抽离至无 DOM 的 `apyx-alerts-form.ts`（直接复用后端 `APYX_ALERT_BOUNDS`）；草稿严格绑定 `baseRevision` 乐观锁（L089），后台 15 秒轮询不覆盖未保存编辑，保存后 `alerts.commit(updated)` 立即淘汰旧读取并刷新页头胶囊，409 冲突展示「载入最新设置」按钮；支持「发送测试飞书」、Curve 砸盘扫描状态胶囊条及最近 20 条（库内 100 条）触发历史表。
+- **浏览器验收**：在本地离线替身预览 `node scripts/dev-apyx.ts --port 4749` 上完成 `1280×800` 与 `390×844` 双视口实测：核验初始未开启胶囊、展开面板 3 开关 + 12 参数 + 2 条预置历史、非法阈值（5m < 单笔）拦截与撤销、启用保存后胶囊切为「已开启」且自动评估入队 4 条实时预警、测试飞书发送成功以及 390px 宽单列表单与历史表容器内横向滚动；两视口均零整页横向溢出、零内联 `[style]`、零 console/pageerror/CSP 报错。详情见 [apyx.md](apyx.md) 第 7 节。

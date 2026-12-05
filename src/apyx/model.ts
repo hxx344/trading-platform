@@ -170,6 +170,13 @@ export interface ApyxStorageStatus {
   latestSampleAt: number | null;
 }
 
+export interface ApyxAlertsSummary {
+  enabled: boolean;
+  activeRuleCount: number;
+  recentCount: number;
+  swapScanOk: boolean;
+}
+
 export interface ApyxSnapshotView {
   generatedAt: number;
   blockNumber: number | null;
@@ -196,6 +203,7 @@ export interface ApyxSnapshotView {
     markets: MorphoMarketMetrics[];
   };
   strc: StrcComparisonMetrics;
+  alertsSummary?: ApyxAlertsSummary;
 }
 
 export interface ApyxSamplePoint {

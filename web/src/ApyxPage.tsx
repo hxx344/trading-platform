@@ -10,6 +10,7 @@ import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetr
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
+import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
 import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
 import { ApyxTradeTab } from './ApyxTradeTab.tsx';
@@ -252,6 +253,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <span className={`apyx-pill ${snap.storage.degraded ? 'warn' : snap.storage.persisted ? 'ok' : 'muted'}`}>
               历史库 {snap.storage.degraded ? '内存降级' : snap.storage.persisted ? 'SQLite' : '内存中'}
             </span>
+            {snap.alertsSummary ? (
+              <span className={`apyx-pill ${snap.alertsSummary.enabled ? (snap.alertsSummary.swapScanOk ? 'ok' : 'warn') : 'muted'}`}>
+                飞书监控 {snap.alertsSummary.enabled ? (snap.alertsSummary.swapScanOk ? '已开启' : '扫描异常') : '未开启'}
+              </span>
+            ) : null}
           </> : null}
         </div>
         <button
@@ -373,6 +379,12 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     </div>
 
     <div className="apyx-body">
+      <ApyxAlertsPanel
+        summary={snap.alertsSummary}
+        onExpired={onExpired}
+        onSaved={() => { void live.refresh(); }}
+      />
+
       <ApyxCharts
         history={histLive.data}
         loading={histLive.status === 'loading'}

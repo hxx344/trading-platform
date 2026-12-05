@@ -51,6 +51,14 @@ export interface MorphoOnchainMarket {
   fee: bigint;
 }
 
+export interface DecodedCurveTokenExchange {
+  buyer: string;
+  soldId: number;
+  tokensSoldRaw: bigint;
+  boughtId: number;
+  tokensBoughtRaw: bigint;
+}
+
 function strip0x(hex: string): string {
   if (typeof hex !== 'string' || !/^0x[0-9a-fA-F]*$/.test(hex)) {
     throw new Error('无效的十六进制数据');
@@ -235,4 +243,40 @@ export function parseRawBigInt(value: unknown): bigint | null {
 export function toTokenUnits(wholeAmount: number, decimals: number): bigint {
   if (!Number.isInteger(wholeAmount) || wholeAmount < 0) throw new RangeError('数量须为非负整数');
   return BigInt(wholeAmount) * (10n ** BigInt(decimals));
+}
+
+/**
+ * 解码 Curve StableSwap-NG TokenExchange(address indexed buyer, int128 sold_id, uint256 tokens_sold, int128 bought_id, uint256 tokens_bought)。
+ * 仅接受合法的 2+ topic 与 4×32B data；畸形日志返回 null（不抛异常阻断整批解析）。
+ */
+export function decodeCurveTokenExchangeLog(
+  topics: readonly string[],
+  data: string,
+  expectedTopic0?: string,
+): DecodedCurveTokenExchange | null {
+  if (!Array.isArray(topics) || topics.length < 2) return null;
+  const t0 = topics[0];
+  const t1 = topics[1];
+  if (typeof t0 !== 'string' || typeof t1 !== 'string') return null;
+  if (expectedTopic0 && t0.toLowerCase() !== expectedTopic0.toLowerCase()) return null;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(t1)) return null;
+  if (typeof data !== 'string' || !/^0x[0-9a-fA-F]{256,}$/.test(data)) return null;
+  try {
+    const buyer = decodeAddress(t1, 0);
+    const soldIdBig = decodeInt256(data, 0);
+    const tokensSoldRaw = decodeUint256(data, 1);
+    const boughtIdBig = decodeInt256(data, 2);
+    const tokensBoughtRaw = decodeUint256(data, 3);
+    if (soldIdBig < 0n || soldIdBig > 15n || boughtIdBig < 0n || boughtIdBig > 15n) return null;
+    if (tokensSoldRaw <= 0n || tokensBoughtRaw <= 0n) return null;
+    return {
+      buyer,
+      soldId: Number(soldIdBig),
+      tokensSoldRaw,
+      boughtId: Number(boughtIdBig),
+      tokensBoughtRaw,
+    };
+  } catch {
+    return null;
+  }
 }

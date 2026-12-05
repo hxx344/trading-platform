@@ -264,6 +264,17 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
  * `feishu` in notify.sqlite. Delivery is read from the outbox each alert was queued in, whatever the robot is now; an
  * outbox that could not be opened throws, which the alert service shows and retries.
  */
+/** 独立行情告警出站队列（notify-monitor.sqlite）的开启条件：覆盖行情监控、期权 IV 监控与 Apyx 监控。 */
+export function shouldOpenMonitorOutbox(input: {
+  hasMonitor: boolean;
+  hasOptionsIv: boolean;
+  hasApyx: boolean;
+  hasFeishuMonitor: boolean;
+  outboxExists: boolean;
+}): boolean {
+  return (input.hasMonitor || input.hasOptionsIv || input.hasApyx) && (input.hasFeishuMonitor || input.outboxExists);
+}
+
 export function marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutboxError, send }: {
   secrets: Pick<ServiceSecrets, 'feishu' | 'feishuMonitor'>; notifier: Pick<Notifier, 'notify' | 'notifyRepeating' | 'delivery'>; monitorOutbox: Pick<Notifier, 'notify' | 'notifyRepeating' | 'delivery'> | null; monitorOutboxError: string | null;
   send: (secret: FeishuSecret, text: string, opportunityReceipt?: boolean) => Promise<unknown>;
@@ -572,7 +583,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // no event log behind it); without it they queue with the ASTER messages in notify.sqlite (M-3a). The file is opened while
   // it exists even after the robot is removed, so the panel still reads the delivery of what was queued there.
   let monitorOutbox: Notifier | null = null, monitorOutboxError: string | null = null;
-  if (config.monitor && (secrets.feishuMonitor || existsSync(join(dir, MONITOR_OUTBOX_FILE)))) {
+  if (shouldOpenMonitorOutbox({
+    hasMonitor: Boolean(config.monitor),
+    hasOptionsIv: Boolean(optionsIvOptions),
+    hasApyx: Boolean(apyxOptions),
+    hasFeishuMonitor: Boolean(secrets.feishuMonitor),
+    outboxExists: existsSync(join(dir, MONITOR_OUTBOX_FILE)),
+  })) {
     try {
       monitorOutbox = createNotifier({ file: join(dir, MONITOR_OUTBOX_FILE), feishu: secrets.feishuMonitor ?? null, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
         chainArbNotificationExpiry,
@@ -668,8 +685,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
-  // Deribit 期权 IV 监控（docs/options.md）：公开只读采集，独立库 options-iv.sqlite，不依赖 Bybit 期权账户。
-  const ivRobot = secrets.feishuMonitor && monitorOutbox
+  // Deribit 期权 IV 监控（docs/options.md）与 Apyx 监控飞书告警共用行情告警机器人（feishuMonitor 优先，回落主告警机器人 feishu）。
+  const monitorRobot = secrets.feishuMonitor && monitorOutbox
     ? { name: '行情告警机器人', secret: secrets.feishuMonitor, queue: (text: string) => monitorOutbox!.notify(text) !== null }
     : secrets.feishu
       ? { name: '主告警机器人', secret: secrets.feishu, queue: (text: string) => notifier.notify(text) !== null }
@@ -678,9 +695,9 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     dir,
     marketClient,
     options: optionsIvOptions,
-    robotName: ivRobot?.name ?? null,
-    notify: ivRobot ? text => ivRobot.queue(text) : undefined,
-    sendTest: ivRobot ? text => sendFeishu(ivRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined) : undefined,
+    robotName: monitorRobot?.name ?? null,
+    notify: monitorRobot ? text => monitorRobot.queue(text) : undefined,
+    sendTest: monitorRobot ? text => sendFeishu(monitorRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined) : undefined,
     log: line => process.stderr.write(`${line}\n`),
   }) : undefined;
   // Apyx 独立监控 + 以太坊主网 CoW Swap 动态限价单与 Binance STRCUSDT 自动对冲（docs/apyx.md）。
@@ -698,6 +715,11 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       }, {
         log: line => process.stderr.write(`${line}\n`),
         notify: (category, text) => notifier.notify(text, category),
+        monitorRobotName: monitorRobot?.name ?? null,
+        monitorNotify: monitorRobot ? text => monitorRobot.queue(text) : undefined,
+        monitorSendTest: monitorRobot
+          ? text => sendFeishu(monitorRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined)
+          : undefined,
       })
     : undefined;
   apyxRef = apyx;

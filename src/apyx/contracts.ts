@@ -71,6 +71,15 @@ export const BINANCE_FAPI_BASE = 'https://fapi.binance.com';
 export const CURVE_SPOT_PROBE_UNITS = 1_000;
 export const CURVE_DEPTH_TIERS = [10_000, 100_000, 500_000] as const;
 
+/**
+ * Curve StableSwap-NG TokenExchange(address indexed buyer, int128 sold_id, uint256 tokens_sold, int128 bought_id, uint256 tokens_bought)
+ * 用于监听 Curve apxUSD/USDC 主池的大额 apxUSD 砸盘（sold_id=0 -> bought_id=1）。
+ * 公开 RPC（如 1rpc 限 50 块、drpc 限 100 块）对 eth_getLogs 块跨度有硬限制，按 40 块分片、单轮最多 3 片（120 块）。
+ */
+export const CURVE_TOKEN_EXCHANGE_TOPIC = '0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140';
+export const CURVE_LOG_CHUNK_BLOCKS = 40;
+export const CURVE_LOG_MAX_CHUNKS_PER_POLL = 3;
+
 /** 基于 2026-07-30 至 12-05 共 128 天主网历史统计的比率参考带与休市估算参数。 */
 export const APYX_REFERENCE = {
   peg: 1.0,

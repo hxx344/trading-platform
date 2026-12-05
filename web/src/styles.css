@@ -976,6 +976,15 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .apyx-tier-row{display:grid;grid-template-columns:64px minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center}
 .aster-desk .apyx-list{margin:0;padding-left:18px;display:grid;gap:4px;font-size:12px;color:var(--text-secondary)}
 .aster-desk .apyx-exec-table{min-width:680px}
+.aster-desk .apyx-alerts-summary{justify-content:space-between;flex-wrap:wrap;gap:8px 12px}
+.aster-desk .apyx-alerts-title{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 220px}
+.aster-desk .apyx-alerts-title>span{font-size:13px;font-weight:600;color:var(--text-primary)}
+.aster-desk .apyx-alerts-title>small{font-size:11px;font-weight:400;color:var(--text-tertiary);line-height:1.4}
+.aster-desk .apyx-alerts-summary-right{margin-left:auto}
+.aster-desk .apyx-alerts-toggles{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center}
+.aster-desk .apyx-alerts-history{display:flex;flex-direction:column;gap:8px;min-width:0;padding-top:4px;border-top:1px solid var(--surface-4)}
+.aster-desk .apyx-alert-table{min-width:640px}
+.aster-desk .apyx-alert-msg{white-space:normal;word-break:break-word;min-width:260px;font-size:11.5px;line-height:1.5;color:var(--text-primary)}
 .aster-desk .apyx-panel .vl-note{margin:10px 14px 0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .aster-desk .apyx-panel .vl-note.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
 .aster-desk .apyx-panel .vl-note.error{border-color:var(--error-border);background:var(--error-soft);color:var(--error)}

@@ -7,6 +7,7 @@ import {
   ABI_SELECTORS,
   decodeAddress,
   decodeAggregate3,
+  decodeCurveTokenExchangeLog,
   decodeMorphoMarket,
   decodeRoundData,
   decodeUint256,
@@ -26,7 +27,10 @@ import {
   APYX_CONTRACTS,
   APYX_DECIMALS,
   CURVE_DEPTH_TIERS,
+  CURVE_LOG_CHUNK_BLOCKS,
+  CURVE_LOG_MAX_CHUNKS_PER_POLL,
   CURVE_SPOT_PROBE_UNITS,
+  CURVE_TOKEN_EXCHANGE_TOPIC,
   MORPHO_CORE_MARKETS,
   normalizeAddress,
   resolveEthRpcUrls,
@@ -83,9 +87,31 @@ export interface OnchainSnapshotResult {
   morphoCoreMarkets: ReadonlyMap<string, MorphoOnchainMarket>;
 }
 
+export interface CurveApxUsdcSwapEvent {
+  blockNumber: number;
+  logIndex: number;
+  txHash: string;
+  buyer: string;
+  /** 卖出 apxUSD 数量（Curve apxUSD/USDC 池 sold_id=0 -> bought_id=1）。 */
+  soldApxUsd: number;
+  /** 换得 USDC 数量。 */
+  boughtUsdc: number;
+  /** 成交均价（USDC / apxUSD）。 */
+  avgPrice: number;
+}
+
+export interface CurveSwapScanResult {
+  events: CurveApxUsdcSwapEvent[];
+  scannedFromBlock: number;
+  scannedToBlock: number;
+  truncated: boolean;
+  endpointLabel: string;
+}
+
 export interface ApyxRpcClient {
   fetchOnchainSnapshot(signal?: AbortSignal): Promise<OnchainSnapshotResult>;
   fetchOracleRoundsBatch(roundIds: readonly bigint[], signal?: AbortSignal): Promise<ApyxOracleRoundPoint[]>;
+  fetchCurveApxUsdcSwaps?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<CurveSwapScanResult>;
 }
 
 class RpcHttpError extends Error {
@@ -283,14 +309,16 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
   const roundBudgetMs = options.roundBudgetMs ?? DEFAULT_ROUND_BUDGET_MS;
 
   const cooldownUntil = new Map<string, number>();
+  // eth_getLogs 独立冷却表，防止某些公开节点拒绝 getLogs 时连累主 eth_call 快照采集
+  const logCooldownUntil = new Map<string, number>();
   let nextRpcId = 1;
 
-  function orderedEndpoints(): string[] {
+  function orderedEndpoints(table: ReadonlyMap<string, number> = cooldownUntil): string[] {
     const t = now();
     const ready: string[] = [];
     const cooling: { url: string; until: number }[] = [];
     for (const url of urls) {
-      const until = cooldownUntil.get(url) ?? 0;
+      const until = table.get(url) ?? 0;
       if (until <= t) ready.push(url);
       else cooling.push({ url, until });
     }
@@ -298,25 +326,31 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
     return [...ready, ...cooling.map(c => c.url)];
   }
 
-  async function ethCallMulticall(calls: readonly Multicall3Call[], signal?: AbortSignal): Promise<{ label: string; results: Multicall3Result[] }> {
+  async function requestRpc<T>(params: {
+    method: string;
+    rpcParams: unknown[];
+    table: Map<string, number>;
+    parse: (result: unknown, label: string) => { ok: true; value: T } | { ok: false; error: string };
+    signal?: AbortSignal;
+    budgetMs?: number;
+  }): Promise<{ label: string; value: T }> {
     if (urls.length === 0) throw new Error('未配置可用的以太坊 RPC 地址');
-    const callData = encodeAggregate3(calls);
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: nextRpcId++,
-      method: 'eth_call',
-      params: [{ to: APYX_CONTRACTS.multicall3, data: callData }, 'latest'],
+      method: params.method,
+      params: params.rpcParams,
     });
-    const roundDeadline = now() + roundBudgetMs;
+    const roundDeadline = now() + (params.budgetMs ?? roundBudgetMs);
     const errors: string[] = [];
 
-    for (const url of orderedEndpoints()) {
-      if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+    for (const url of orderedEndpoints(params.table)) {
+      if (params.signal?.aborted) throw params.signal.reason ?? new DOMException('已中止', 'AbortError');
       const remaining = roundDeadline - now();
       if (remaining <= 200) break;
       const label = rpcEndpointLabel(url, customUrl !== null && url === customUrl);
       const timeoutMs = Math.min(perEndpointTimeoutMs, remaining);
-      const reqSignal = anySignal([signal], timeoutMs);
+      const reqSignal = anySignal([params.signal], timeoutMs);
       try {
         const response = await fetchImpl(url, {
           method: 'POST',
@@ -330,7 +364,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           const retryAfter = parseRetryAfterMs(response);
           const err = new RpcHttpError(response.status, retryAfter, `HTTP ${response.status}`);
           const cd = response.status === 429 ? (retryAfter ?? RATE_LIMIT_COOLDOWN_MS) : ERROR_COOLDOWN_MS;
-          cooldownUntil.set(url, now() + cd);
+          params.table.set(url, now() + cd);
           errors.push(formatRpcError(label, err));
           continue;
         }
@@ -339,30 +373,52 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           error?: { message?: unknown };
         };
         if (payload && typeof payload === 'object' && payload.error) {
-          cooldownUntil.set(url, now() + ERROR_COOLDOWN_MS);
+          params.table.set(url, now() + ERROR_COOLDOWN_MS);
           errors.push(`${label} JSON-RPC 错误`);
           continue;
         }
-        if (typeof payload?.result !== 'string' || !/^0x[0-9a-fA-F]+$/.test(payload.result)) {
-          cooldownUntil.set(url, now() + ERROR_COOLDOWN_MS);
-          errors.push(`${label} 返回结果格式无效`);
+        const parsed = params.parse(payload?.result, label);
+        if (!parsed.ok) {
+          params.table.set(url, now() + ERROR_COOLDOWN_MS);
+          errors.push(parsed.error);
           continue;
         }
-        const results = decodeAggregate3(payload.result);
-        if (results.length !== calls.length) {
-          cooldownUntil.set(url, now() + ERROR_COOLDOWN_MS);
-          errors.push(`${label} Multicall 返回条数不匹配`);
-          continue;
-        }
-        cooldownUntil.delete(url);
-        return { label, results };
+        params.table.delete(url);
+        return { label, value: parsed.value };
       } catch (error) {
-        if (signal?.aborted) throw error;
-        cooldownUntil.set(url, now() + ERROR_COOLDOWN_MS);
+        if (params.signal?.aborted) throw error;
+        params.table.set(url, now() + ERROR_COOLDOWN_MS);
         errors.push(formatRpcError(label, error));
       }
     }
     throw new Error(errors.length > 0 ? `所有以太坊 RPC 均失败：${errors.slice(0, 3).join('；')}` : '以太坊 RPC 请求超时');
+  }
+
+  async function ethCallMulticall(calls: readonly Multicall3Call[], signal?: AbortSignal): Promise<{ label: string; results: Multicall3Result[] }> {
+    const callData = encodeAggregate3(calls);
+    const { label, value } = await requestRpc<Multicall3Result[]>({
+      method: 'eth_call',
+      rpcParams: [{ to: APYX_CONTRACTS.multicall3, data: callData }, 'latest'],
+      table: cooldownUntil,
+      signal,
+      parse(result, epLabel) {
+        if (typeof result !== 'string' || !/^0x[0-9a-fA-F]+$/.test(result)) {
+          return { ok: false, error: `${epLabel} 返回结果格式无效` };
+        }
+        const results = decodeAggregate3(result);
+        if (results.length !== calls.length) {
+          return { ok: false, error: `${epLabel} Multicall 返回条数不匹配` };
+        }
+        return { ok: true, value: results };
+      },
+    });
+    return { label, results: value };
+  }
+
+  function parseHexUint(value: unknown): number | null {
+    if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) return null;
+    const n = Number(BigInt(value));
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
   }
 
   return {
@@ -528,6 +584,90 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         } catch { /* skip bad round */ }
       }
       return out;
+    },
+
+    async fetchCurveApxUsdcSwaps(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<CurveSwapScanResult> {
+      if (!Number.isSafeInteger(fromBlock) || !Number.isSafeInteger(toBlock) || fromBlock <= 0 || toBlock < fromBlock) {
+        throw new Error('无效的区块扫描范围');
+      }
+      const maxSpan = CURVE_LOG_CHUNK_BLOCKS * CURVE_LOG_MAX_CHUNKS_PER_POLL;
+      const truncated = toBlock - fromBlock + 1 > maxSpan;
+      const effectiveFrom = truncated ? toBlock - maxSpan + 1 : fromBlock;
+      const poolAddress = normalizeAddress(APYX_CONTRACTS.curveApxUsdc);
+
+      const events: CurveApxUsdcSwapEvent[] = [];
+      let lastLabel = 'rpc';
+      const totalDeadline = now() + roundBudgetMs;
+
+      for (let cursor = effectiveFrom; cursor <= toBlock; cursor += CURVE_LOG_CHUNK_BLOCKS) {
+        if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+        const chunkEnd = Math.min(toBlock, cursor + CURVE_LOG_CHUNK_BLOCKS - 1);
+        const remainingBudget = totalDeadline - now();
+        if (remainingBudget <= 200) throw new Error('Curve 砸盘日志扫描超出单轮时限');
+
+        const { label, value: rawLogs } = await requestRpc<unknown[]>({
+          method: 'eth_getLogs',
+          rpcParams: [{
+            address: APYX_CONTRACTS.curveApxUsdc,
+            fromBlock: `0x${cursor.toString(16)}`,
+            toBlock: `0x${chunkEnd.toString(16)}`,
+            topics: [CURVE_TOKEN_EXCHANGE_TOPIC],
+          }],
+          table: logCooldownUntil,
+          signal,
+          budgetMs: remainingBudget,
+          parse(result, epLabel) {
+            if (!Array.isArray(result)) {
+              return { ok: false, error: `${epLabel} eth_getLogs 返回格式无效` };
+            }
+            if (result.length > 2_000) {
+              return { ok: false, error: `${epLabel} eth_getLogs 返回条数异常` };
+            }
+            return { ok: true, value: result };
+          },
+        });
+        lastLabel = label;
+
+        for (const item of rawLogs) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          if (rec.removed === true) continue;
+          if (typeof rec.address !== 'string' || normalizeAddress(rec.address) !== poolAddress) continue;
+          const txHash = typeof rec.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(rec.transactionHash)
+            ? rec.transactionHash.toLowerCase()
+            : null;
+          const blockNum = parseHexUint(rec.blockNumber);
+          const logIndex = parseHexUint(rec.logIndex);
+          if (!txHash || blockNum === null || logIndex === null || blockNum < cursor || blockNum > chunkEnd) continue;
+          if (!Array.isArray(rec.topics) || typeof rec.data !== 'string') continue;
+          const decoded = decodeCurveTokenExchangeLog(rec.topics as string[], rec.data, CURVE_TOKEN_EXCHANGE_TOPIC);
+          if (!decoded) continue;
+          // 仅筛选卖出 apxUSD (coin0) 换入 USDC (coin1) 的砸盘方向
+          if (decoded.soldId !== 0 || decoded.boughtId !== 1) continue;
+          const soldApxUsd = roundNum(scaleBigInt(decoded.tokensSoldRaw, APYX_DECIMALS.apxUsd, 4), 2);
+          const boughtUsdc = roundNum(scaleBigInt(decoded.tokensBoughtRaw, APYX_DECIMALS.usdc, 4), 2);
+          if (soldApxUsd === null || boughtUsdc === null || soldApxUsd <= 0 || boughtUsdc <= 0) continue;
+          const avgPrice = roundNum(boughtUsdc / soldApxUsd, 5) ?? 0;
+          events.push({
+            blockNumber: blockNum,
+            logIndex,
+            txHash,
+            buyer: decoded.buyer,
+            soldApxUsd,
+            boughtUsdc,
+            avgPrice,
+          });
+        }
+      }
+
+      events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+      return {
+        events,
+        scannedFromBlock: effectiveFrom,
+        scannedToBlock: toBlock,
+        truncated,
+        endpointLabel: lastLabel,
+      };
     },
   };
 }

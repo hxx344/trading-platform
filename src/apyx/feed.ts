@@ -4,6 +4,7 @@
 // 3) 单飞手动刷新（10s 冷却）与优雅停机中止；任一子源故障仅局部降级并保留可读中文错误。
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
+import { createApyxAlertEngine, type ApyxAlertsView } from './alerts.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, MORPHO_CORE_MARKETS } from './contracts.ts';
 import {
   computeApyxRatios,
@@ -53,6 +54,10 @@ export interface ApyxFeedOptions {
   enableBackfill?: boolean;
   /** 当 CoW 执行引擎运行中或持仓时返回 true，强制监控采集维持高频活跃周期并按需唤醒。 */
   fastPollActive?: () => boolean;
+  /** 飞书监控告警推送通道（优先复用 feishuMonitor，其次主告警机器人 feishu）。 */
+  alertRobotName?: string | null;
+  alertNotify?: (text: string) => boolean;
+  alertSendTest?: (text: string) => Promise<void>;
 }
 
 export interface ApyxRefreshResult {
@@ -71,6 +76,10 @@ export interface ApyxFeed {
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult>;
   pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView>;
+  alertsEnabled(): boolean;
+  alertsView(): ApyxAlertsView;
+  saveAlerts(body: unknown): ApyxAlertsView;
+  testAlert(): Promise<{ ok: true; robot: string; sentAt: number }>;
   wake(): void;
   loop(context: ApyxLoopContext): Promise<void>;
   shutdown(): void;
@@ -161,8 +170,22 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   let backfilledHeadRoundId: string | null = null;
   let backfillRunning = false;
 
+  const alerts = createApyxAlertEngine({
+    store,
+    robotName: options.alertRobotName ?? null,
+    notify: options.alertNotify,
+    sendTest: options.alertSendTest,
+    now,
+    log,
+    onEnabledChange(enabled) {
+      if (enabled) maybeWakeForActivePoll(now());
+    },
+  });
+
   function isActiveViewer(t: number): boolean {
-    return (lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs) || Boolean(fastPollActive?.());
+    return (lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs)
+      || Boolean(fastPollActive?.())
+      || alerts.isEnabled();
   }
 
   function currentPollIntervalMs(t: number): number {
@@ -277,6 +300,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         markets: visibleMorphoMarkets,
       },
       strc: strcComparison,
+      alertsSummary: alerts.summary(),
     };
   }
 
@@ -377,6 +401,43 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       }, lastPollAt);
     }
 
+    if (!mergedSignal.aborted) {
+      // 1) Curve apxUSD/USDC 链上砸盘事件增量扫描（仅在启用砸盘告警、RPC 成功且币种校验通过时执行，失败局部降级）
+      if (
+        rpcSucceeded
+        && rpc.fetchCurveApxUsdcSwaps
+        && snapshot.curves.apxUsdc.coinsVerified
+        && snapshot.blockNumber !== null
+        && alerts.needsSwapScan()
+      ) {
+        const range = alerts.nextSwapScanRange(snapshot.blockNumber, lastPollAt);
+        if (range) {
+          try {
+            const scan = await rpc.fetchCurveApxUsdcSwaps(range.fromBlock, range.toBlock, mergedSignal);
+            if (!mergedSignal.aborted) {
+              alerts.recordSwapScanResult(scan, snapshot, now(), range.epoch);
+            }
+          } catch (error) {
+            if (!mergedSignal.aborted) {
+              const msg = error instanceof Error ? error.message : 'Curve 砸盘日志扫描失败';
+              alerts.recordSwapScanFailure(msg, now(), range.epoch);
+              log(`apyx-alerts: Curve 砸盘日志扫描失败：${msg.slice(0, 160)}`);
+            }
+          }
+        }
+      }
+
+      // 2) 全量快照阈值与状态机评估（不依赖页面活跃，内部严控各子源新鲜度）
+      if (!mergedSignal.aborted) {
+        try {
+          alerts.evaluateSnapshot(snapshot, now());
+        } catch (error) {
+          log(`apyx-alerts: 告警评估异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+        }
+      }
+    }
+
+    snapshot.alertsSummary = alerts.summary();
     return snapshot;
   }
 
@@ -560,6 +621,22 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     },
 
     pollOnce,
+
+    alertsEnabled(): boolean {
+      return alerts.isEnabled();
+    },
+
+    alertsView(): ApyxAlertsView {
+      return alerts.view();
+    },
+
+    saveAlerts(body: unknown): ApyxAlertsView {
+      return alerts.save(body);
+    },
+
+    testAlert(): Promise<{ ok: true; robot: string; sentAt: number }> {
+      return alerts.testAlert(lastPollAt > 0 ? buildSnapshotView(now()) : null);
+    },
 
     async loop(context: ApyxLoopContext): Promise<void> {
       while (!context.stopped() && !stopController.signal.aborted) {

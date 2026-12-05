@@ -6,6 +6,17 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import {
+  APYX_ALERT_HISTORY_MAX,
+  DEFAULT_APYX_ALERT_CONFIG,
+  parseApyxAlertConfig,
+  type ApyxAlertConfig,
+  type ApyxAlertConfigRecord,
+  type ApyxAlertHistoryRow,
+  type ApyxAlertPersistence,
+  type ApyxAlertRuleState,
+} from './alerts.ts';
 import { APYX_REFERENCE } from './contracts.ts';
 import {
   rangeDurationMs,
@@ -51,6 +62,30 @@ CREATE TABLE IF NOT EXISTS apyx_samples (
   morpho_apx_util REAL,
   morpho_apx_borrow_apy REAL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS apyx_alert_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  revision INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS apyx_alert_state (
+  rule_key TEXT PRIMARY KEY,
+  armed INTEGER NOT NULL,
+  last_triggered_at INTEGER,
+  last_value REAL,
+  meta TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS apyx_alert_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  message TEXT NOT NULL,
+  value REAL,
+  threshold REAL,
+  delivered TEXT NOT NULL
+);
 `;
 
 export interface ApyxStoreOptions {
@@ -59,7 +94,7 @@ export interface ApyxStoreOptions {
   log?: (line: string) => void;
 }
 
-export interface ApyxStore {
+export interface ApyxStore extends ApyxAlertPersistence {
   recordSample(sample: Omit<ApyxSamplePoint, 'at'>, at: number): boolean;
   upsertOracleRounds(rounds: readonly ApyxOracleRoundPoint[]): number;
   hasOracleRound(roundId: string): boolean;
@@ -174,6 +209,14 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     roundsRange: SqlStmt;
     roundsAll: SqlStmt;
     prevRound: SqlStmt;
+    getAlertConfig: SqlStmt;
+    insertAlertConfig: SqlStmt;
+    updateAlertConfig: SqlStmt;
+    listAlertStates: SqlStmt;
+    upsertAlertState: SqlStmt;
+    insertAlertHistory: SqlStmt;
+    trimAlertHistory: SqlStmt;
+    listAlertHistory: SqlStmt;
   }
   let stmts: ApyxStmts | null = null;
   type CachedStatus = Omit<ApyxStorageStatus, 'backfillState'>;
@@ -191,6 +234,14 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   const memSamples = new Map<number, ApyxSamplePoint>();
   const memRounds = new Map<string, ApyxOracleRoundPoint>();
   const knownRoundIds = new Set<string>();
+  let memAlertConfig: ApyxAlertConfigRecord = {
+    revision: 0,
+    config: { ...DEFAULT_APYX_ALERT_CONFIG },
+    updatedAt: null,
+  };
+  const memAlertStates = new Map<string, ApyxAlertRuleState>();
+  let memAlertHistory: ApyxAlertHistoryRow[] = [];
+  let memAlertHistorySeq = 0;
 
   function invalidateReadCache(): void {
     statusCache = null;
@@ -243,6 +294,31 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         roundsRange: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC'),
         roundsAll: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds ORDER BY updated_at ASC'),
         prevRound: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at < ? ORDER BY updated_at DESC LIMIT 1'),
+        getAlertConfig: conn.prepare('SELECT revision, json, updated_at AS updatedAt FROM apyx_alert_config WHERE id = 1'),
+        insertAlertConfig: conn.prepare('INSERT INTO apyx_alert_config (id, revision, json, updated_at) VALUES (1, ?, ?, ?)'),
+        updateAlertConfig: conn.prepare('UPDATE apyx_alert_config SET revision = ?, json = ?, updated_at = ? WHERE id = 1 AND revision = ?'),
+        listAlertStates: conn.prepare('SELECT rule_key AS ruleKey, armed, last_triggered_at AS lastTriggeredAt, last_value AS lastValue, meta, updated_at AS updatedAt FROM apyx_alert_state'),
+        upsertAlertState: conn.prepare(`
+          INSERT INTO apyx_alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(rule_key) DO UPDATE SET
+            armed = excluded.armed,
+            last_triggered_at = excluded.last_triggered_at,
+            last_value = excluded.last_value,
+            meta = excluded.meta,
+            updated_at = excluded.updated_at
+        `),
+        insertAlertHistory: conn.prepare(`
+          INSERT INTO apyx_alert_history (at, kind, severity, message, value, threshold, delivered)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `),
+        trimAlertHistory: conn.prepare(`
+          DELETE FROM apyx_alert_history WHERE id NOT IN (SELECT id FROM apyx_alert_history ORDER BY id DESC LIMIT ?)
+        `),
+        listAlertHistory: conn.prepare(`
+          SELECT id, at, kind, severity, message, value, threshold, delivered
+          FROM apyx_alert_history ORDER BY id DESC LIMIT ?
+        `),
       };
       db = conn;
       invalidateReadCache();
@@ -513,6 +589,171 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         try { db.close(); } catch { /* ignore */ }
         db = null;
       }
+    },
+
+    alertStorageAvailable(): boolean {
+      if (closed) return false;
+      return !degraded;
+    },
+
+    alertStorageError(): string | null {
+      return dbError;
+    },
+
+    getAlertConfig(): ApyxAlertConfigRecord {
+      const conn = !degraded && db ? db : null;
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
+        try {
+          const row = prepared.getAlertConfig.get() as { revision: number; json: string; updatedAt: number } | undefined;
+          if (!row) return { revision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG }, updatedAt: null };
+          try {
+            const parsed = parseApyxAlertConfig(JSON.parse(row.json));
+            return { revision: row.revision, config: parsed, updatedAt: row.updatedAt };
+          } catch {
+            return { revision: row.revision, config: { ...DEFAULT_APYX_ALERT_CONFIG }, updatedAt: row.updatedAt };
+          }
+        } catch (error) {
+          degrade('读取告警配置', error);
+        }
+      }
+      return { revision: memAlertConfig.revision, config: { ...memAlertConfig.config }, updatedAt: memAlertConfig.updatedAt };
+    },
+
+    saveAlertConfig(next: ApyxAlertConfig, expectedRevision: number, at: number): ApyxAlertConfigRecord {
+      const validated = parseApyxAlertConfig(next);
+      if (closed || degraded) {
+        throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 不可用，无法保存飞书监控配置');
+      }
+      if (filePath) {
+        const conn = openDb();
+        const prepared = conn ? stmts : null;
+        if (!conn || !prepared) {
+          throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 不可用，无法保存飞书监控配置');
+        }
+        try {
+          const row = prepared.getAlertConfig.get() as { revision: number; updatedAt: number } | undefined;
+          const currentRevision = row?.revision ?? 0;
+          if (expectedRevision !== currentRevision) {
+            throw new ContractError(409, 'stale_revision', '飞书监控设置已被其他页面更新，请刷新后再保存');
+          }
+          const revision = currentRevision + 1;
+          const json = JSON.stringify(validated);
+          if (!row) {
+            prepared.insertAlertConfig.run(revision, json, at);
+          } else {
+            const updated = prepared.updateAlertConfig.run(revision, json, at, expectedRevision);
+            if (Number(updated.changes) !== 1) {
+              throw new ContractError(409, 'stale_revision', '飞书监控设置已被其他页面更新，请刷新后再保存');
+            }
+          }
+          const saved: ApyxAlertConfigRecord = { revision, config: validated, updatedAt: at };
+          memAlertConfig = { revision, config: { ...validated }, updatedAt: at };
+          return saved;
+        } catch (error) {
+          if (error instanceof ContractError) throw error;
+          degrade('保存告警配置', error);
+          throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 写入失败，无法保存飞书监控配置');
+        }
+      }
+      if (expectedRevision !== memAlertConfig.revision) {
+        throw new ContractError(409, 'stale_revision', '飞书监控设置已被其他页面更新，请刷新后再保存');
+      }
+      const saved: ApyxAlertConfigRecord = { revision: memAlertConfig.revision + 1, config: validated, updatedAt: at };
+      memAlertConfig = { revision: saved.revision, config: { ...validated }, updatedAt: at };
+      return saved;
+    },
+
+    getAlertStates(): Map<string, ApyxAlertRuleState> {
+      const conn = !degraded && db ? db : null;
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
+        try {
+          const rows = prepared.listAlertStates.all() as {
+            ruleKey: string; armed: number; lastTriggeredAt: number | null; lastValue: number | null; meta: string | null; updatedAt: number;
+          }[];
+          const out = new Map<string, ApyxAlertRuleState>();
+          for (const r of rows) {
+            out.set(r.ruleKey, {
+              ruleKey: r.ruleKey,
+              armed: r.armed !== 0,
+              lastTriggeredAt: r.lastTriggeredAt,
+              lastValue: r.lastValue,
+              meta: r.meta,
+              updatedAt: r.updatedAt,
+            });
+          }
+          return out;
+        } catch (error) {
+          degrade('读取告警状态', error);
+        }
+      }
+      return new Map([...memAlertStates.entries()].map(([k, v]) => [k, { ...v }]));
+    },
+
+    saveAlertState(state: ApyxAlertRuleState): void {
+      if (closed) return;
+      memAlertStates.set(state.ruleKey, { ...state });
+      const conn = openDb();
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
+        try {
+          prepared.upsertAlertState.run(
+            state.ruleKey,
+            state.armed ? 1 : 0,
+            state.lastTriggeredAt,
+            state.lastValue,
+            state.meta,
+            state.updatedAt,
+          );
+        } catch (error) {
+          degrade('保存告警状态', error);
+        }
+      }
+    },
+
+    appendAlertHistory(row: Omit<ApyxAlertHistoryRow, 'id'>): ApyxAlertHistoryRow {
+      if (!closed) {
+        const conn = openDb();
+        const prepared = conn ? stmts : null;
+        if (conn && prepared) {
+          try {
+            const info = prepared.insertAlertHistory.run(
+              row.at, row.kind, row.severity, row.message, row.value, row.threshold, row.delivered,
+            );
+            prepared.trimAlertHistory.run(APYX_ALERT_HISTORY_MAX);
+            const id = Number(info.lastInsertRowid);
+            if (id > memAlertHistorySeq) memAlertHistorySeq = id;
+            const saved: ApyxAlertHistoryRow = { id, ...row };
+            memAlertHistory = [saved, ...memAlertHistory].slice(0, APYX_ALERT_HISTORY_MAX);
+            return saved;
+          } catch (error) {
+            degrade('写入告警历史', error);
+          }
+        }
+      }
+      memAlertHistorySeq = Math.max(memAlertHistorySeq, memAlertHistory[0]?.id ?? 0) + 1;
+      const saved: ApyxAlertHistoryRow = { id: memAlertHistorySeq, ...row };
+      memAlertHistory = [saved, ...memAlertHistory].slice(0, APYX_ALERT_HISTORY_MAX);
+      return saved;
+    },
+
+    listAlertHistory(limit = APYX_ALERT_HISTORY_MAX): ApyxAlertHistoryRow[] {
+      const cap = Math.max(1, Math.min(APYX_ALERT_HISTORY_MAX, Math.trunc(limit)));
+      const conn = !degraded && db ? db : null;
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
+        try {
+          const rows = prepared.listAlertHistory.all(cap) as unknown as ApyxAlertHistoryRow[];
+          for (const r of rows) {
+            if (r.id > memAlertHistorySeq) memAlertHistorySeq = r.id;
+          }
+          return rows;
+        } catch (error) {
+          degrade('查询告警历史', error);
+        }
+      }
+      return memAlertHistory.slice(0, cap);
     },
   };
 }

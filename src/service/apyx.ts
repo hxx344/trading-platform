@@ -22,6 +22,9 @@ export interface ApyxServiceOptions extends Omit<ApyxFeedOptions, 'dir' | 'log' 
 interface Hooks {
   log: (line: string) => void;
   notify?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
+  monitorRobotName?: string | null;
+  monitorNotify?: (text: string) => boolean;
+  monitorSendTest?: (text: string) => Promise<void>;
 }
 
 export interface ApyxManager {
@@ -55,6 +58,9 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     dir,
     ...feedOpts,
     fastPollActive: () => Boolean(exec?.isHighFreqNeeded()),
+    alertRobotName: hooks.monitorRobotName ?? null,
+    alertNotify: hooks.monitorNotify,
+    alertSendTest: hooks.monitorSendTest,
     log: hooks.log,
   });
 
@@ -95,6 +101,9 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       view: opts => feed.view(opts),
       history: range => feed.history(range),
       refresh: signal => feed.refreshNow(signal),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
       exec,
       execError,
     },

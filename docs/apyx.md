@@ -123,3 +123,19 @@
   - L205 双向防撞：Apyx 开挂单前核查 Binance 外部 `STRCUSDT` 持仓/挂单（包含远端空仓被 ADL/强平/外部平清归零时的漂移核对）及本地 `locks`/`native_spread_rules`；`native-spread`、`aster-wick` 与设置页关闭 `oil` 模块（`oilSwitchBlockers`）均实时拦截 Apyx 活跃/未结或建库失败（fail-closed）期间的 `STRCUSDT` 操作。
   - **崩溃恢复与停机排空**：CoW 成交认领与建仓/卖单退出记录、Binance 对冲结果与仓位累计均采用单事务原子落库；冷启动 `recoverOnBoot` 单飞执行，核查未结 `approve`、未结 Binance 委托、中断中的 `hedging`/`unwinding` 持仓与远端孤儿 CoW 单（有钱包但 CoW API 不可达时保持阻断实盘启动）；到期未报成交订单须满 `validTo + 60s` 后查链上 `GPv2Settlement.filledAmount`，若发现晚成交立即落盘 `attention` 持仓并停机阻断重启；服务优雅停机时先排空在途对冲并撤清全部未终态买单，再刷新飞书告警并关闭 `apyx-exec.sqlite`。
 
+## 7 Apyx 飞书行情与砸盘监控（v0.188.0，R2）
+
+- **风险定级与回滚**：**R2（中风险）** — 仅增只读链上 `eth_getLogs` 扫描、飞书监控规则评估、`apyx.sqlite` 三张新增表（只加不改）、仅限登录会话的 `/api/apyx/alerts*` 路由及前端配置面板；不触碰 CoW 实盘执行逻辑、`apyx-exec.sqlite`、热钱包、`config.json`、`secrets.json`、只读令牌白名单或 `install.sh` / systemd。**回滚版本**：**`v0.187.0`**（`sudo bash install.sh --version v0.187.0`；旧版本只读 `oracle_rounds` 与 `apyx_samples`，自动忽略新增三表）。
+- **机器人通道与开关边界**：复用平台既有 `secrets.json` 飞书机器人——优先 `feishuMonitor`（`notify-monitor.sqlite`，当仅启用 `apyx` 或 `optionsIv` 且配置 `feishuMonitor` 时也会自动开启），未配置时回落主告警机器人 `feishu`（`notify.sqlite`）；不新增自定义 Webhook 输入。总开关默认 `enabled: false`（升级重启不自动刷屏），在 `#/apyx`「行情监控」页内展开「飞书行情与砸盘监控」面板开启并可直发测试消息（60 秒限频）；不纳入 `#/feishu-alerts`（该页仅管无参数执行开关 `apyx-fault`/`apyx-progress`）。
+- **覆盖规则与口径（`src/apyx/alerts.ts`）**：
+  - **`apx_dump_tx`（apxUSD 单笔大额砸盘，默认 `≥ 100,000 apxUSD`）**：通过 `createApyxRpcClient().fetchCurveApxUsdcSwaps` 调用 `eth_getLogs` 监听 Curve `apxUSD/USDC` 池 `TokenExchange`（`sold_id=0 → bought_id=1`，要求 `coinsVerified=true`，按 `<= 40` 块分片、单轮最多 3 片 `120` 块、正常增量固定保留 2 块回看重叠覆盖备节点 1–2 块同步滞后与链顶 1 块重组、忽略 `removed: true`，且使用独立 `logCooldownUntil` 冷却表避免影响主 `eth_call` 快照）；同 `txHash` 拆单合并，按 `txHash` 持久化去重（冷启动或重新启用时以当前区块建立 `minScanBlock` 基线、不补报历史砸盘，配置停用/重置通过代次淘汰在途异步扫描），单轮超 3 笔尾部自动汇总防刷屏。
+  - **`apx_dump_window`（5 分钟累计砸盘，默认 `≥ 300,000 apxUSD`）**：基于 12 秒/块估算链上时间的 5 分钟滑动窗口累计，触发后按 `cooldownMinutes` 冷却、回落至半阈以下静默重武装。
+  - **`live_cr_discount` / `live_cr_premium`（偏离实时理论 CR，默认折价 `≥ 4.0%` / 溢价 `≥ 2.0%`）**：双独立阈值（避免常态折价导致对称阈值误报），要求 ETH RPC 与 STRC 均新鲜且 `coinsVerified=true`。
+  - **`capped_cr_discount`（相对官方 Capped CR 脱锚，默认 `≥ 6.0%`）**：不依赖 STRC，STRC 不可用时仍保底。
+  - **`cr_floor`（官方 Capped CR 跌破下限，默认 `≤ 0.90`）与 `cr_round_drop`（官方 Capped CR 单轮骤降，默认 `≥ 1.0%`）**：`cr_floor` 回差重武装线封顶 `0.9999` 防触顶锁死；`cr_round_drop` 按新到的 `cappedCrRoundId` 天然去重。
+  - **`apy_vault_discount`（apyUSD 金库折价，默认 `≥ 3.0%`）、`curve_usdc_low`（Curve 池 USDC 占比，默认 `≤ 15.0%`）、`morpho_util_high`（Morpho 两核心池利用率，默认 `≥ 95.0%`，按 `marketId` 独立追踪）、`source_stale`（ETH RPC 连续异常/过期 `≥ 5 分钟`）**。
+  - 统一 `cooldownMinutes`（默认 30 分钟，1–1440）、`hysteresisPct`（默认 0.5 百分点，0–20）与 `notifyRecovery`（默认开启，状态规则越过回差带回归后推送恢复通知）；所有数值阈值均可留空关闭。
+- **高频轮询联动与存储**：开启飞书监控（`enabled === true`）后 `createApyxFeed` 自动维持 **30 秒**活跃轮询，防止无人看页时退回 5 分钟漏掉短时砸盘与脱锚。配置（含乐观锁 `revision`）、规则状态（含砸盘块游标与最近 200 条已报 `txHash`）与最近 100 条触发历史落盘至 `apyx.sqlite` 新增三表（`apyx_alert_config`、`apyx_alert_state`、`apyx_alert_history`），库损坏时保存答 503 且不影响主快照。
+- **接口（`src/apyx/http.ts`，仅登录会话，只读令牌 403，不入 `ReadViewCache`）**：`GET /api/apyx/alerts`、`POST /api/apyx/alerts`（带 `expectedRevision`）、`POST /api/apyx/alerts/test`；`GET /api/apyx` 快照附轻量只读摘要 `alertsSummary`。
+
+

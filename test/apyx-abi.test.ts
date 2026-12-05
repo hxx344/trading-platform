@@ -4,6 +4,7 @@ import { AbiCoder, id, Interface } from 'ethers';
 import {
   ABI_SELECTORS,
   decodeAggregate3,
+  decodeCurveTokenExchangeLog,
   decodeMorphoMarket,
   decodeRoundData,
   encodeAddress,
@@ -15,7 +16,7 @@ import {
   parseRawBigInt,
   scaleBigInt,
 } from '../src/apyx/abi.ts';
-import { APYX_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import { computeMorphoOraclePrice } from '../src/apyx/model.ts';
 
 test('ABI_SELECTORS 与 ethers.id 逐字节一致', () => {
@@ -113,4 +114,34 @@ test('Chainlink RoundData 与 Morpho market 解码及大整数精度缩放', () 
   assert.equal(parseRawBigInt(123456), 123456n);
   assert.equal(parseRawBigInt(12.34), null);
   assert.ok(Math.abs(scaleBigInt(bigSupply, 18, 6) - 70_123_456.789012) < 1e-6);
+});
+
+test('Curve TokenExchange topic0 与解码结果和 ethers 逐字节一致', () => {
+  assert.equal(
+    CURVE_TOKEN_EXCHANGE_TOPIC,
+    id('TokenExchange(address,int128,uint256,int128,uint256)').toLowerCase(),
+  );
+  const coder = AbiCoder.defaultAbiCoder();
+  const buyer = '0x1234567890abcdef1234567890abcdef12345678';
+  const topicBuyer = `0x${encodeAddress(buyer)}`;
+  const soldRaw = 150_000n * 10n ** 18n;
+  const boughtRaw = 124_500n * 10n ** 6n;
+  const data = coder.encode(['int128', 'uint256', 'int128', 'uint256'], [0n, soldRaw, 1n, boughtRaw]);
+
+  const decoded = decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], data, CURVE_TOKEN_EXCHANGE_TOPIC);
+  assert.deepEqual(decoded, {
+    buyer,
+    soldId: 0,
+    tokensSoldRaw: soldRaw,
+    boughtId: 1,
+    tokensBoughtRaw: boughtRaw,
+  });
+
+  // topic0 不匹配、data 截断、数量为 0 或非法 coinId 均返回 null
+  assert.equal(decodeCurveTokenExchangeLog(['0x' + '11'.repeat(32), topicBuyer], data, CURVE_TOKEN_EXCHANGE_TOPIC), null);
+  assert.equal(decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], '0x1234', CURVE_TOKEN_EXCHANGE_TOPIC), null);
+  const zeroData = coder.encode(['int128', 'uint256', 'int128', 'uint256'], [0n, 0n, 1n, boughtRaw]);
+  assert.equal(decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], zeroData, CURVE_TOKEN_EXCHANGE_TOPIC), null);
+  const badIdData = coder.encode(['int128', 'uint256', 'int128', 'uint256'], [-1n, soldRaw, 1n, boughtRaw]);
+  assert.equal(decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], badIdData, CURVE_TOKEN_EXCHANGE_TOPIC), null);
 });

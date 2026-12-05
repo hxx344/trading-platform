@@ -1,0 +1,1114 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { AbiCoder } from 'ethers';
+import { encodeAddress } from '../src/apyx/abi.ts';
+import {
+  aggregateCurveDumpsByTx,
+  APYX_ALERT_HISTORY_MAX,
+  APYX_SOURCE_STALE_ALERT_MS,
+  createApyxAlertEngine,
+  DEFAULT_APYX_ALERT_CONFIG,
+  parseApyxAlertConfig,
+  type ApyxAlertConfig,
+} from '../src/apyx/alerts.ts';
+import { APYX_CONTRACTS, APYX_REFERENCE, CURVE_TOKEN_EXCHANGE_TOPIC, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import { createApyxFeed } from '../src/apyx/feed.ts';
+import { apyxHttp } from '../src/apyx/http.ts';
+import { computeApyxRatios, type ApyxSnapshotView } from '../src/apyx/model.ts';
+import { createApyxRpcClient, type CurveSwapScanResult, type OnchainSnapshotResult } from '../src/apyx/rpc.ts';
+import { APYX_DB_FILE, createApyxStore } from '../src/apyx/store.ts';
+import { ContractError } from '../src/contracts.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
+import { openApyx } from '../src/service/apyx.ts';
+import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
+import { shouldOpenMonitorOutbox } from '../src/service/main.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import {
+  apyxAlertConfigToDraft,
+  apyxAlertDraftDirty,
+  apyxAlertDraftToConfig,
+  apyxAlertKindLabel,
+} from '../web/src/apyx-alerts-form.ts';
+import { createHarness } from './harness.ts';
+
+function makeSnapshot(overrides: {
+  at?: number;
+  blockNumber?: number;
+  stale?: boolean;
+  rpcOk?: boolean;
+  rpcError?: string | null;
+  coinsVerified?: boolean;
+  apyCoinsVerified?: boolean;
+  apxMid?: number;
+  cappedCr?: number;
+  cappedCrRoundId?: string;
+  cappedCrUpdatedAt?: number;
+  estimatedLiveCr?: number | null;
+  strcOk?: boolean;
+  strcMark?: number | null;
+  apyVaultRate?: number;
+  apyInApx?: number;
+  curveUsdcSharePct?: number;
+  curveUsdcBalance?: number;
+  morphoOk?: boolean;
+  morphoUsdcUtil?: number;
+  morphoApxUtil?: number;
+} = {}): ApyxSnapshotView {
+  const at = overrides.at ?? 1_775_400_000_000;
+  const apxMid = overrides.apxMid ?? 0.94;
+  const cappedCr = overrides.cappedCr ?? 0.96;
+  const estimatedLiveCr = overrides.estimatedLiveCr === undefined ? 0.95 : overrides.estimatedLiveCr;
+  const apyVaultRate = overrides.apyVaultRate ?? 1.47;
+  const apyInApx = overrides.apyInApx ?? 1.455;
+  const strcMark = overrides.strcMark === undefined ? 95.0 : overrides.strcMark;
+  const ratios = computeApyxRatios({
+    apxSpotMid: apxMid,
+    apyInApxMid: apyInApx,
+    cappedCr,
+    estimatedLiveCr,
+    apyVaultRate,
+    strcPerpUsd: strcMark,
+  });
+  return {
+    generatedAt: at,
+    blockNumber: overrides.blockNumber ?? 24_811_600,
+    blockTimestamp: at - 5_000,
+    staleAfterMs: 180_000,
+    stale: overrides.stale ?? false,
+    pollIntervalMs: 30_000,
+    activeViewer: true,
+    sources: {
+      rpc: { ok: overrides.rpcOk ?? true, at, error: overrides.rpcError ?? null, detail: 'mock-rpc' },
+      morpho: { ok: overrides.morphoOk ?? true, at, error: null, detail: 'mock-morpho' },
+      strc: { ok: overrides.strcOk ?? true, at, error: null, detail: 'mock-strc' },
+    },
+    storage: {
+      persisted: true,
+      degraded: false,
+      error: null,
+      oracleRounds: 10,
+      sampleCount: 10,
+      backfillState: 'done',
+      oldestOracleAt: at - 86_400_000,
+      latestOracleAt: at - 60_000,
+      oldestSampleAt: at - 86_400_000,
+      latestSampleAt: at - 60_000,
+    },
+    protocol: {
+      apxTotalSupply: 70_000_000,
+      apyTotalSupply: 40_000_000,
+      apyTotalAssetsInApx: 58_800_000,
+      apyVaultRate,
+      stakedSharePct: 84,
+      cappedCr,
+      cappedCrRoundId: overrides.cappedCrRoundId ?? '18446744073709552407',
+      cappedCrUpdatedAt: overrides.cappedCrUpdatedAt ?? at - 120_000,
+      cappedCrOffHours: false,
+      strcOracleUsd: 96,
+      strcOracleUpdatedAt: at - 120_000,
+      apyOfficialNavUsd: cappedCr * apyVaultRate,
+      cappedCrAtCap: cappedCr >= 0.9999,
+      estimatedLiveCr,
+      estimatedLiveBeta: 0.8,
+    },
+    ratios,
+    reference: APYX_REFERENCE,
+    curves: {
+      apxUsdc: {
+        id: 'apx_usdc',
+        name: 'Curve apxUSD / USDC',
+        address: APYX_CONTRACTS.curveApxUsdc,
+        baseSymbol: 'apxUSD',
+        quoteSymbol: 'USDC',
+        coinsVerified: overrides.coinsVerified ?? true,
+        baseBalance: 2_500_000,
+        quoteBalance: overrides.curveUsdcBalance ?? 1_000_000,
+        quoteSharePct: overrides.curveUsdcSharePct ?? 30,
+        tvlUsd: 3_350_000,
+        spotBuyPrice: apxMid + 0.001,
+        spotSellPrice: apxMid - 0.001,
+        spotMidPrice: apxMid,
+        spotSpreadBps: 20,
+        tiers: [],
+      },
+      apyApx: {
+        id: 'apy_apx',
+        name: 'Curve apyUSD / apxUSD',
+        address: APYX_CONTRACTS.curveApyApx,
+        baseSymbol: 'apyUSD',
+        quoteSymbol: 'apxUSD',
+        coinsVerified: overrides.apyCoinsVerified ?? true,
+        baseBalance: 1_100_000,
+        quoteBalance: 1_400_000,
+        quoteSharePct: 45,
+        tvlUsd: 2_800_000,
+        spotBuyPrice: apyInApx + 0.001,
+        spotSellPrice: apyInApx - 0.001,
+        spotMidPrice: apyInApx,
+        spotSpreadBps: 14,
+        tiers: [],
+      },
+    },
+    morpho: {
+      flashLoanCaps: { apyUsd: 27_000_000, apxUsd: 1_800_000, usdc: 150_000_000, apyUsdValueUsd: 37_000_000 },
+      markets: [
+        {
+          marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
+          label: MORPHO_CORE_MARKETS[0].label,
+          source: 'graphql',
+          listed: true,
+          collateralSymbol: 'apyUSD',
+          collateralAddress: APYX_CONTRACTS.apyUsd,
+          loanSymbol: 'USDC',
+          loanAddress: APYX_CONTRACTS.usdc,
+          lltv: 0.86,
+          oraclePrice: 1.4,
+          oracleVsSpotPct: 1,
+          supplyAssets: 25_000_000,
+          borrowAssets: 22_000_000,
+          liquidityAssets: 3_000_000,
+          supplyUsd: 25_000_000,
+          borrowUsd: 22_000_000,
+          liquidityUsd: 3_000_000,
+          utilization: overrides.morphoUsdcUtil ?? 0.88,
+          borrowApy: 0.15,
+          supplyApy: 0.13,
+        },
+        {
+          marketId: MORPHO_CORE_MARKETS[1].marketId.toLowerCase(),
+          label: MORPHO_CORE_MARKETS[1].label,
+          source: 'graphql',
+          listed: true,
+          collateralSymbol: 'apyUSD',
+          collateralAddress: APYX_CONTRACTS.apyUsd,
+          loanSymbol: 'apxUSD',
+          loanAddress: APYX_CONTRACTS.apxUsd,
+          lltv: 0.86,
+          oraclePrice: 1.47,
+          oracleVsSpotPct: 0.5,
+          supplyAssets: 3_000_000,
+          borrowAssets: 2_400_000,
+          liquidityAssets: 600_000,
+          supplyUsd: 2_800_000,
+          borrowUsd: 2_250_000,
+          liquidityUsd: 550_000,
+          utilization: overrides.morphoApxUtil ?? 0.80,
+          borrowApy: 0.11,
+          supplyApy: 0.09,
+        },
+      ],
+    },
+    strc: {
+      source: overrides.strcOk === false ? 'none' : 'monitor',
+      primaryVenue: overrides.strcOk === false ? null : 'binance',
+      markPrice: strcMark,
+      fundingAnnualized: -0.2,
+      oraclePrice: 96,
+      perpVsOraclePct: strcMark !== null ? Math.round(((strcMark - 96) / 96) * 10_000) / 100 : null,
+      venues: [],
+    },
+  };
+}
+
+function makeSwapLog(params: {
+  blockNumber: number;
+  logIndex: number;
+  txHash: string;
+  buyer?: string;
+  soldId: number;
+  soldUnits: bigint;
+  boughtId: number;
+  boughtUnits: bigint;
+  removed?: boolean;
+}) {
+  const coder = AbiCoder.defaultAbiCoder();
+  const buyer = params.buyer ?? '0x1111111111111111111111111111111111111111';
+  return {
+    address: APYX_CONTRACTS.curveApxUsdc,
+    blockNumber: `0x${params.blockNumber.toString(16)}`,
+    logIndex: `0x${params.logIndex.toString(16)}`,
+    transactionHash: params.txHash,
+    topics: [CURVE_TOKEN_EXCHANGE_TOPIC, `0x${encodeAddress(buyer)}`],
+    data: coder.encode(['int128', 'uint256', 'int128', 'uint256'], [BigInt(params.soldId), params.soldUnits, BigInt(params.boughtId), params.boughtUnits]),
+    ...(params.removed ? { removed: true } : {}),
+  };
+}
+
+test('配置校验与前端表单 1:1 边界对齐、关系约束与 dirty 判定', () => {
+  const draft = apyxAlertConfigToDraft(DEFAULT_APYX_ALERT_CONFIG);
+  assert.equal(apyxAlertDraftDirty(draft, DEFAULT_APYX_ALERT_CONFIG), false);
+  const parsed = apyxAlertDraftToConfig(draft);
+  assert.ok('config' in parsed);
+  assert.deepEqual(parseApyxAlertConfig(parsed.config), DEFAULT_APYX_ALERT_CONFIG);
+
+  // 允许把各可选阈值留空关闭
+  const allOffDraft = {
+    ...draft,
+    enabled: true,
+    dumpTxApxUsd: '',
+    dump5mApxUsd: '',
+    liveCrDiscountPct: '',
+    liveCrPremiumPct: '',
+    cappedCrDiscountPct: '',
+    cappedCrFloor: '',
+    crRoundDropPct: '',
+    apyVaultDiscountPct: '',
+    curveUsdcShareMinPct: '',
+    morphoUtilMaxPct: '',
+  };
+  const allOff = apyxAlertDraftToConfig(allOffDraft);
+  assert.ok('config' in allOff);
+  assert.equal(parseApyxAlertConfig(allOff.config).dumpTxApxUsd, null);
+  assert.equal(apyxAlertDraftDirty(allOffDraft, DEFAULT_APYX_ALERT_CONFIG), true);
+
+  // 5 分钟累计阈值不能小于单笔砸盘阈值（前后端一致拒绝）
+  const badWindow = { ...draft, dumpTxApxUsd: '200000', dump5mApxUsd: '150000' };
+  assert.ok('error' in apyxAlertDraftToConfig(badWindow));
+  assert.throws(
+    () => parseApyxAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, dumpTxApxUsd: 200_000, dump5mApxUsd: 150_000 }),
+    (err: unknown) => err instanceof ContractError && err.status === 400,
+  );
+
+  // 越界、非整数冷却、未知字段拦截
+  assert.ok('error' in apyxAlertDraftToConfig({ ...draft, cooldownMinutes: '1.5' }));
+  assert.ok('error' in apyxAlertDraftToConfig({ ...draft, cappedCrFloor: '1.0' }));
+  assert.ok('error' in apyxAlertDraftToConfig({ ...draft, liveCrDiscountPct: '0.1' }));
+  assert.throws(
+    () => parseApyxAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, extraKey: 1 }),
+    (err: unknown) => err instanceof ContractError && err.status === 400,
+  );
+  assert.equal(apyxAlertKindLabel('apx_dump_tx'), 'apxUSD 单笔砸盘');
+});
+
+test('RPC eth_getLogs 分片扫描：40 块切分、超 120 块截断、忽略 removed/买盘、独立冷却切换节点', async () => {
+  const requests: { url: string; method: string; from: number; to: number }[] = [];
+  const tx1 = '0x' + 'a1'.repeat(32);
+  const tx2 = '0x' + 'b2'.repeat(32);
+  const txBuy = '0x' + 'c3'.repeat(32);
+  const txRemoved = '0x' + 'd4'.repeat(32);
+
+  const client = createApyxRpcClient({
+    urls: ['https://rpc-a.example', 'https://rpc-b.example'],
+    fetchImpl: async (url, init) => {
+      const req = JSON.parse(String(init.body)) as { method: string; params: [{ fromBlock: string; toBlock: string }] };
+      const from = Number(BigInt(req.params[0].fromBlock));
+      const to = Number(BigInt(req.params[0].toBlock));
+      requests.push({ url, method: req.method, from, to });
+
+      // rpc-a 对 eth_getLogs 返回 JSON-RPC 限流错误，触发切换至 rpc-b
+      if (url === 'https://rpc-a.example') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'limit' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      const logs = [];
+      if (from <= 1050 && to >= 1050) {
+        logs.push(
+          // 有效砸盘：sold_id=0 (apxUSD) -> bought_id=1 (USDC)
+          makeSwapLog({ blockNumber: 1050, logIndex: 2, txHash: tx1, soldId: 0, soldUnits: 120_000n * 10n ** 18n, boughtId: 1, boughtUnits: 100_800n * 10n ** 6n }),
+          // 反向买盘（USDC -> apxUSD）：应忽略
+          makeSwapLog({ blockNumber: 1050, logIndex: 3, txHash: txBuy, soldId: 1, soldUnits: 200_000n * 10n ** 6n, boughtId: 0, boughtUnits: 230_000n * 10n ** 18n }),
+          // 重组撤销日志：应忽略
+          makeSwapLog({ blockNumber: 1050, logIndex: 4, txHash: txRemoved, soldId: 0, soldUnits: 500_000n * 10n ** 18n, boughtId: 1, boughtUnits: 400_000n * 10n ** 6n, removed: true }),
+        );
+      }
+      if (from <= 1110 && to >= 1110) {
+        logs.push(
+          makeSwapLog({ blockNumber: 1110, logIndex: 1, txHash: tx2, soldId: 0, soldUnits: 80_000n * 10n ** 18n, boughtId: 1, boughtUnits: 66_400n * 10n ** 6n }),
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: logs }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  // 请求跨度 200 块（921..1120），应截断为最近 120 块（1001..1120）并按 40 块分 3 片
+  const res = await client.fetchCurveApxUsdcSwaps!(921, 1120);
+  assert.equal(res.truncated, true);
+  assert.equal(res.scannedFromBlock, 1001);
+  assert.equal(res.scannedToBlock, 1120);
+  assert.equal(res.endpointLabel, 'rpc-b.example');
+  assert.equal(res.events.length, 2);
+  assert.equal(res.events[0]!.txHash, tx1);
+  assert.equal(res.events[0]!.soldApxUsd, 120_000);
+  assert.equal(res.events[0]!.boughtUsdc, 100_800);
+  assert.equal(res.events[0]!.avgPrice, 0.84);
+  assert.equal(res.events[1]!.txHash, tx2);
+
+  // rpc-a 失败冷却后，后两片应直接走 rpc-b，不再重复尝试 rpc-a
+  const rpcBReqs = requests.filter(r => r.url === 'https://rpc-b.example');
+  assert.deepEqual(rpcBReqs.map(r => [r.from, r.to]), [[1001, 1040], [1041, 1080], [1081, 1120]]);
+  assert.equal(requests.filter(r => r.url === 'https://rpc-a.example').length, 1);
+});
+
+test('单笔与 5 分钟大额砸盘：同 tx 拆单合并、冷启动不补报、跨重启去重、超 3 笔防刷屏与滑窗重武装', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-dump-'));
+  let clock = 1_775_400_000_000;
+  const sent: string[] = [];
+  const store1 = createApyxStore({ dir, now: () => clock, log: () => {} });
+  let store2: ReturnType<typeof createApyxStore> | null = null;
+  t.after(() => {
+    store1.close();
+    store2?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const engine1 = createApyxAlertEngine({
+    store: store1,
+    robotName: '行情告警机器人',
+    notify: text => { sent.push(text); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+
+  const cfg: ApyxAlertConfig = {
+    ...DEFAULT_APYX_ALERT_CONFIG,
+    enabled: true,
+    dumpTxApxUsd: 100_000,
+    dump5mApxUsd: 250_000,
+    cooldownMinutes: 10,
+  };
+  engine1.save({ expectedRevision: 0, config: cfg });
+
+  // 冷启动首轮：建立游标基线，返回 null，不补报历史砸盘
+  assert.equal(engine1.nextSwapScanRange(24_811_600, clock), null);
+  assert.equal(engine1.view().swapScan.lastScannedBlock, 24_811_600);
+
+  // 同笔 tx 拆成两笔 60k + 55k = 115k >= 100k 合并告警
+  clock += 30_000;
+  const snap1 = makeSnapshot({ at: clock, blockNumber: 24_811_602 });
+  assert.deepEqual(engine1.nextSwapScanRange(24_811_602, clock), { fromBlock: 24_811_601, toBlock: 24_811_602, epoch: 1 });
+  const txSplit = '0x' + '11'.repeat(32);
+  const aggregated = aggregateCurveDumpsByTx([
+    { blockNumber: 24_811_601, logIndex: 1, txHash: txSplit, buyer: '0x1', soldApxUsd: 60_000, boughtUsdc: 54_000, avgPrice: 0.9 },
+    { blockNumber: 24_811_601, logIndex: 2, txHash: txSplit, buyer: '0x1', soldApxUsd: 55_000, boughtUsdc: 49_500, avgPrice: 0.9 },
+  ]);
+  assert.equal(aggregated.length, 1);
+  assert.equal(aggregated[0]!.soldApxUsd, 115_000);
+  assert.equal(aggregated[0]!.swapCount, 2);
+
+  const scan1: CurveSwapScanResult = {
+    events: [
+      { blockNumber: 24_811_601, logIndex: 1, txHash: txSplit, buyer: '0x1', soldApxUsd: 60_000, boughtUsdc: 54_000, avgPrice: 0.9 },
+      { blockNumber: 24_811_601, logIndex: 2, txHash: txSplit, buyer: '0x1', soldApxUsd: 55_000, boughtUsdc: 49_500, avgPrice: 0.9 },
+    ],
+    scannedFromBlock: 24_811_601,
+    scannedToBlock: 24_811_602,
+    truncated: false,
+    endpointLabel: 'mock',
+  };
+  engine1.recordSwapScanResult(scan1, snap1, clock);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /同笔交易拆 2 次换币/);
+  assert.match(sent[0]!, /115,000 apxUSD/);
+
+  // 2 分钟后再来 4 笔大额砸盘（总计进入 5m 滑窗 > 250k）：前 2 笔单发 + 余 2 笔汇总（共 3 条单笔类）+ 1 条 5m 累计告警
+  clock += 120_000;
+  const snap2 = makeSnapshot({ at: clock, blockNumber: 24_811_612 });
+  const scan2: CurveSwapScanResult = {
+    events: [
+      { blockNumber: 24_811_605, logIndex: 1, txHash: '0x' + '22'.repeat(32), buyer: '0x2', soldApxUsd: 105_000, boughtUsdc: 94_000, avgPrice: 0.89524 },
+      { blockNumber: 24_811_607, logIndex: 1, txHash: '0x' + '33'.repeat(32), buyer: '0x2', soldApxUsd: 110_000, boughtUsdc: 98_000, avgPrice: 0.89091 },
+      { blockNumber: 24_811_609, logIndex: 1, txHash: '0x' + '44'.repeat(32), buyer: '0x2', soldApxUsd: 120_000, boughtUsdc: 106_000, avgPrice: 0.88333 },
+      { blockNumber: 24_811_611, logIndex: 1, txHash: '0x' + '55'.repeat(32), buyer: '0x2', soldApxUsd: 130_000, boughtUsdc: 114_000, avgPrice: 0.87692 },
+    ],
+    scannedFromBlock: 24_811_603,
+    scannedToBlock: 24_811_612,
+    truncated: false,
+    endpointLabel: 'mock',
+  };
+  engine1.recordSwapScanResult(scan2, snap2, clock);
+  assert.equal(sent.length, 5);
+  assert.match(sent[3]!, /连续大额砸盘汇总/);
+  assert.match(sent[4]!, /5 分钟累计大额砸盘/);
+  store1.close();
+
+  // 模拟进程重启：重开同一 apyx.sqlite，同一 txHash 不再重复告警，游标接着上一块继续
+  store2 = createApyxStore({ dir, now: () => clock, log: () => {} });
+  const sent2: string[] = [];
+  const engine2 = createApyxAlertEngine({
+    store: store2,
+    robotName: '行情告警机器人',
+    notify: text => { sent2.push(text); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+  assert.equal(engine2.view().revision, 1);
+  assert.equal(engine2.view().swapScan.lastScannedBlock, 24_811_612);
+  assert.equal(engine2.view().history.length, 5);
+
+  clock += 30_000;
+  engine2.recordSwapScanResult(scan1, makeSnapshot({ at: clock, blockNumber: 24_811_614 }), clock);
+  assert.equal(sent2.length, 0);
+});
+
+test('实时 CR 折溢价、官方 CR 脱锚/下限/单轮骤降、apyUSD 金库、Curve 失衡、Morpho 与数据源过期规则', () => {
+  let clock = 1_775_400_000_000;
+  const sent: string[] = [];
+  const store = createApyxStore({ now: () => clock, log: () => {} });
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '主告警机器人',
+    notify: text => { sent.push(text); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+
+  engine.save({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      dumpTxApxUsd: null,
+      dump5mApxUsd: null,
+      liveCrDiscountPct: 4,
+      liveCrPremiumPct: 2,
+      cappedCrDiscountPct: 6,
+      cappedCrFloor: 0.99,
+      crRoundDropPct: 1,
+      apyVaultDiscountPct: 3,
+      curveUsdcShareMinPct: 15,
+      morphoUtilMaxPct: 95,
+      sourceStaleEnabled: true,
+      cooldownMinutes: 10,
+      hysteresisPct: 1,
+      notifyRecovery: true,
+    },
+  });
+
+  // 1) 基线正常快照：不触发任何告警
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.985,
+    cappedCr: 0.995,
+    cappedCrRoundId: '100',
+    estimatedLiveCr: 0.99,
+    apyVaultRate: 1.47,
+    apyInApx: 1.455,
+    curveUsdcSharePct: 30,
+    morphoUsdcUtil: 0.88,
+    morphoApxUtil: 0.80,
+  }), clock);
+  assert.equal(sent.length, 0);
+
+  // 2) 多项同时突破阈值（实时 CR 折价 -6.2%、官方 CR 脱锚 -6.7%、CR 跌破 0.99 且单轮骤降 2.5%、金库折价 -4.1%、Curve 12%、Morpho USDC 97%）
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.905,
+    cappedCr: 0.97,
+    cappedCrRoundId: '101',
+    estimatedLiveCr: 0.965,
+    apyVaultRate: 1.47,
+    apyInApx: 1.41,
+    curveUsdcSharePct: 12,
+    morphoUsdcUtil: 0.97,
+    morphoApxUtil: 0.82,
+  }), clock);
+  const kinds1 = engine.view().history.map(h => h.kind);
+  assert.ok(kinds1.includes('live_cr_discount'));
+  assert.ok(kinds1.includes('capped_cr_discount'));
+  assert.ok(kinds1.includes('cr_floor'));
+  assert.ok(kinds1.includes('cr_round_drop'));
+  assert.ok(kinds1.includes('apy_vault_discount'));
+  assert.ok(kinds1.includes('curve_usdc_low'));
+  assert.ok(kinds1.includes('morpho_util_high'));
+  assert.equal(sent.length, 7);
+
+  // 3) 持续异常：状态型规则处于非武装态、单轮骤降 roundId 相同，不重复刷屏
+  clock += 60_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.90,
+    cappedCr: 0.97,
+    cappedCrRoundId: '101',
+    estimatedLiveCr: 0.965,
+    apyVaultRate: 1.47,
+    apyInApx: 1.40,
+    curveUsdcSharePct: 11,
+    morphoUsdcUtil: 0.98,
+    morphoApxUtil: 0.82,
+  }), clock);
+  assert.equal(sent.length, 7);
+
+  // 4) STRC 过期时，不应误触实时 CR 溢价/折价；回升至回差外（包括封顶 CR=1.00 时 cr_floor 须能重武装）应发恢复通知
+  clock += 60_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.995,
+    cappedCr: 1.0,
+    cappedCrRoundId: '102',
+    estimatedLiveCr: 0.998,
+    apyVaultRate: 1.47,
+    apyInApx: 1.46,
+    curveUsdcSharePct: 22,
+    morphoUsdcUtil: 0.85,
+    morphoApxUtil: 0.80,
+  }), clock);
+  const recoveryRows = engine.view().history.filter(h => h.severity === 'recovery');
+  assert.equal(recoveryRows.length, 6); // 除 cr_round_drop 外 6 条状态规则全部恢复并重武装
+
+  // 5) 溢价测试：STRC 异常/过期抑制 live_cr_premium；STRC 正常则触发
+  const beforePrem = sent.length;
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.99,
+    cappedCr: 1.0,
+    cappedCrRoundId: '102',
+    estimatedLiveCr: 0.95,
+    strcOk: false,
+    strcMark: null,
+  }), clock);
+  assert.equal(sent.length, beforePrem);
+
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.99,
+    cappedCr: 1.0,
+    cappedCrRoundId: '102',
+    estimatedLiveCr: 0.95,
+    strcOk: true,
+    strcMark: 90,
+  }), clock);
+  assert.equal(sent.length, beforePrem + 1);
+  assert.equal(engine.view().history[0]!.kind, 'live_cr_premium');
+
+  // 6) ETH RPC 连续异常 >= 5 分钟触发 source_stale，恢复后发恢复通知
+  const beforeStale = sent.length;
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, rpcOk: false, stale: true, rpcError: '超时' }), clock);
+  assert.equal(sent.length, beforeStale);
+  clock += APYX_SOURCE_STALE_ALERT_MS;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, rpcOk: false, stale: true, rpcError: '超时' }), clock);
+  assert.equal(sent.length, beforeStale + 1);
+  assert.equal(engine.view().history[0]!.kind, 'source_stale');
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, rpcOk: true, stale: false, apxMid: 0.995, cappedCr: 1.0, cappedCrRoundId: '102', estimatedLiveCr: 0.995 }), clock);
+  const lastTwo = engine.view().history.slice(0, 2);
+  assert.ok(lastTwo.some(row => row.kind === 'source_stale' && row.severity === 'recovery'));
+  assert.ok(lastTwo.some(row => row.kind === 'live_cr_premium' && row.severity === 'recovery'));
+});
+
+test('apyx.sqlite 乐观锁 409、100 条历史裁剪与库损坏 503 降级', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-db-'));
+  const corruptDir = mkdtempSync(join(tmpdir(), 'apyx-alerts-corrupt-'));
+  const store = createApyxStore({ dir, log: () => {} });
+  let badStore: ReturnType<typeof createApyxStore> | null = null;
+  t.after(() => {
+    store.close();
+    badStore?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(corruptDir, { recursive: true, force: true });
+  });
+  const saved = store.saveAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, enabled: true }, 0, 1_000);
+  assert.equal(saved.revision, 1);
+
+  assert.throws(
+    () => store.saveAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, enabled: false }, 0, 2_000),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'stale_revision',
+  );
+
+  for (let i = 0; i < APYX_ALERT_HISTORY_MAX + 25; i++) {
+    store.appendAlertHistory({
+      at: 1_000 + i,
+      kind: 'live_cr_discount',
+      severity: 'warning',
+      message: `msg-${i}`,
+      value: 5,
+      threshold: 4,
+      delivered: 'queued',
+    });
+  }
+  const hist = store.listAlertHistory(APYX_ALERT_HISTORY_MAX);
+  assert.equal(hist.length, APYX_ALERT_HISTORY_MAX);
+  assert.equal(hist[0]!.message, `msg-${APYX_ALERT_HISTORY_MAX + 24}`);
+
+  // 损坏的 apyx.sqlite 自动降级，返回 storageAvailable=false 且保存抛 503
+  writeFileSync(join(corruptDir, APYX_DB_FILE), 'not-a-valid-sqlite-database');
+  badStore = createApyxStore({ dir: corruptDir, log: () => {} });
+  assert.equal(badStore.alertStorageAvailable(), false);
+  const badEngine = createApyxAlertEngine({ store: badStore, log: () => {} });
+  assert.equal(badEngine.view().storageAvailable, false);
+  assert.throws(
+    () => badEngine.save({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true } }),
+    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'storage_unavailable',
+  );
+});
+
+test('createApyxFeed 集成：开启告警维持 30s 轮询、getLogs 失败局部降级、测试推送限频与失败重置', async () => {
+  let clock = 1_775_400_000_000;
+  let block = 24_811_600;
+  let failSwaps = false;
+  let failTest = false;
+  const testTexts: string[] = [];
+
+  const mockOnchain = (): OnchainSnapshotResult => ({
+    endpointLabel: 'mock-rpc',
+    blockNumber: block,
+    blockTimestamp: clock - 4_000,
+    apxTotalSupply: 70_000_000,
+    apyTotalSupply: 40_000_000,
+    apyTotalAssetsInApx: 58_800_000,
+    apyVaultRate: 1.47,
+    stakedSharePct: 84,
+    cappedCr: 0.96,
+    cappedCrRoundId: '500',
+    cappedCrUpdatedAt: clock - 60_000,
+    strcOracleUsd: 96,
+    strcOracleUpdatedAt: clock - 60_000,
+    flashLoanCaps: { apyUsd: 10_000_000, apxUsd: 1_000_000, usdc: 100_000_000 },
+    curves: {
+      apxUsdc: {
+        id: 'apx_usdc', name: 'Curve apxUSD / USDC', address: APYX_CONTRACTS.curveApxUsdc,
+        baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true,
+        baseBalance: 2_000_000, quoteBalance: 1_000_000, quoteSharePct: 33, tvlUsd: 3_000_000,
+        spotBuyPrice: 0.951, spotSellPrice: 0.949, spotMidPrice: 0.95, spotSpreadBps: 20, tiers: [],
+      },
+      apyApx: {
+        id: 'apy_apx', name: 'Curve apyUSD / apxUSD', address: APYX_CONTRACTS.curveApyApx,
+        baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true,
+        baseBalance: 1_000_000, quoteBalance: 1_450_000, quoteSharePct: 49, tvlUsd: 2_800_000,
+        spotBuyPrice: 1.461, spotSellPrice: 1.459, spotMidPrice: 1.46, spotSpreadBps: 14, tiers: [],
+      },
+    },
+    morphoCoreMarkets: new Map(),
+  });
+
+  const feed = createApyxFeed({
+    now: () => clock,
+    enableBackfill: false,
+    log: () => {},
+    alertRobotName: '行情告警机器人',
+    alertNotify: () => true,
+    alertSendTest: async text => {
+      if (failTest) throw new Error('feishu timeout');
+      testTexts.push(text);
+    },
+    rpc: {
+      async fetchOnchainSnapshot() { return mockOnchain(); },
+      async fetchOracleRoundsBatch() { return []; },
+      async fetchCurveApxUsdcSwaps(fromBlock, toBlock) {
+        if (failSwaps) throw new Error('eth_getLogs 限流');
+        return { events: [], scannedFromBlock: fromBlock, scannedToBlock: toBlock, truncated: false, endpointLabel: 'mock' };
+      },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return {
+          ok: true,
+          comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95.5, fundingAnnualized: -0.1, oraclePrice, perpVsOraclePct: -0.52, venues: [] },
+          error: null,
+          detail: 'mock',
+        };
+      },
+    },
+  });
+
+  // 告警关闭且无人查看：退回 5 分钟低频轮询
+  const s0 = await feed.pollOnce();
+  assert.equal(s0.pollIntervalMs, 300_000);
+  assert.equal(s0.alertsSummary?.enabled, false);
+
+  // 开启告警：自动维持 30s 高频轮询
+  feed.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true } });
+  const s1 = await feed.pollOnce();
+  assert.equal(s1.pollIntervalMs, 30_000);
+  assert.equal(s1.alertsSummary?.enabled, true);
+
+  // 下一块 eth_getLogs 失败：仅局部降级 swapScanOk=false，主快照仍正常返回
+  block += 3;
+  clock += 30_000;
+  failSwaps = true;
+  const s2 = await feed.pollOnce();
+  assert.equal(s2.sources.rpc.ok, true);
+  assert.equal(s2.alertsSummary?.swapScanOk, false);
+  assert.match(feed.alertsView().swapScan.error ?? '', /限流/);
+
+  // 测试推送：失败 502 重置冷却 -> 再次发送 200 成功 -> 冷却内 429 拦截
+  failTest = true;
+  await assert.rejects(() => feed.testAlert(), (err: unknown) => err instanceof ContractError && err.status === 502);
+  failTest = false;
+  const okRes = await feed.testAlert();
+  assert.equal(okRes.robot, '行情告警机器人');
+  assert.equal(testTexts.length, 1);
+  await assert.rejects(() => feed.testAlert(), (err: unknown) => err instanceof ContractError && err.status === 429);
+
+  // 未配置机器人返回 400 no_robot
+  const noRobotFeed = createApyxFeed({ enableBackfill: false, log: () => {} });
+  await assert.rejects(() => noRobotFeed.testAlert(), (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'no_robot');
+  feed.close();
+  noRobotFeed.close();
+});
+
+test('HTTP 宿主集成：/api/apyx/alerts* 登录/CSRF/只读令牌 403、乐观锁 409 与 ReadViewCache 隔离', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-http-'));
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir });
+  const { token } = readTokens.generate({ name: 'apyx-public', scopes: ['public'] });
+  const testSent: string[] = [];
+
+  const feed = createApyxFeed({
+    dir,
+    enableBackfill: false,
+    log: () => {},
+    alertRobotName: '行情告警机器人',
+    alertNotify: () => true,
+    alertSendTest: async text => { testSent.push(text); },
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock', blockNumber: 100, blockTimestamp: Date.now(),
+          apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80,
+          cappedCr: 0.96, cappedCrRoundId: '1', cappedCrUpdatedAt: Date.now(), strcOracleUsd: 95, strcOracleUpdatedAt: Date.now(),
+          flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1 },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.95, spotSellPrice: 0.95, spotMidPrice: 0.95, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.46, spotSellPrice: 1.46, spotMidPrice: 1.46, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice, perpVsOraclePct: null, venues: [] }, error: null, detail: 'mock' }; } },
+  });
+  await feed.pollOnce();
+
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'apyx-alerts-login',
+    readTokens,
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view: opts => feed.view(opts),
+      history: r => feed.history(r),
+      refresh: s => feed.refreshNow(s),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 未登录 401
+  assert.equal((await fetch(`${base}/api/apyx/alerts`)).status, 401);
+  assert.equal((await fetch(`${base}/api/apyx/alerts/test`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 401);
+
+  // 只读令牌一律 403（不影响 /api/apyx 200）
+  assert.equal((await fetch(`${base}/api/apyx`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+  assert.equal((await fetch(`${base}/api/apyx/alerts`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/alerts`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/alerts/test`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+
+  // 登录会话读写与 CSRF 校验
+  const login = await fetch(`${base}/login?token=apyx-alerts-login`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  // /api/apyx/alerts 不进 ReadViewCache（即使带 READ_CACHE 仍始终返回 200）
+  const g1 = await fetch(`${base}/api/apyx/alerts`, { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(g1.status, 200);
+  assert.equal(g1.headers.get(READ_VERSION), null);
+  const body1 = await g1.json() as { revision: number; config: ApyxAlertConfig };
+  assert.equal(body1.revision, 0);
+  assert.equal(body1.config.enabled, false);
+
+  // POST 缺 x-pa-executor 返回 403
+  assert.equal((await fetch(`${base}/api/apyx/alerts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true } }),
+  })).status, 403);
+
+  // 带头保存 200，重复旧版本 409
+  const p1 = await fetch(`${base}/api/apyx/alerts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, liveCrDiscountPct: 3.5 } }),
+  });
+  assert.equal(p1.status, 200);
+  const saved = await p1.json() as { revision: number; config: ApyxAlertConfig };
+  assert.equal(saved.revision, 1);
+  assert.equal(saved.config.liveCrDiscountPct, 3.5);
+
+  const pConflict = await fetch(`${base}/api/apyx/alerts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: false } }),
+  });
+  assert.equal(pConflict.status, 409);
+
+  // POST /api/apyx/alerts/test 成功
+  const pTest = await fetch(`${base}/api/apyx/alerts/test`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  });
+  assert.equal(pTest.status, 200);
+  assert.equal(testSent.length, 1);
+
+  // GET /api/apyx 携带 alertsSummary：同态命中 ReadViewCache 204，切换告警开关后缓存失效返 200
+  const s1 = await fetch(`${base}/api/apyx`, { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(s1.status, 200);
+  const v1 = s1.headers.get(READ_VERSION);
+  assert.ok(v1);
+  const s2 = await fetch(`${base}/api/apyx`, { headers: { cookie, [READ_CACHE]: v1! } });
+  assert.equal(s2.status, 204);
+
+  const pOff = await fetch(`${base}/api/apyx/alerts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ expectedRevision: 1, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: false } }),
+  });
+  assert.equal(pOff.status, 200);
+  const s3 = await fetch(`${base}/api/apyx`, { headers: { cookie, [READ_CACHE]: v1! } });
+  assert.equal(s3.status, 200);
+  assert.notEqual(s3.headers.get(READ_VERSION), v1);
+  const s3Full = await fetch(`${base}/api/apyx`, { headers: { cookie } });
+  assert.equal(s3Full.status, 200);
+  const s3Body = await s3Full.json() as { alertsSummary?: { enabled: boolean } };
+  assert.equal(s3Body.alertsSummary?.enabled, false);
+});
+
+test('P1/P2 回归：2 块回看重叠补捕滞后备节点砸盘、多分片中途失败不推进、在途扫描代次淘汰与重组处理', async () => {
+  // 1) 多分片中途失败（第 1 片成功、第 2 片全节点失败）：抛错，不静默返回部分结果（L093）
+  const partialFailRpc = createApyxRpcClient({
+    urls: ['https://rpc-only.example'],
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init.body)) as { params: [{ fromBlock: string }] };
+      const from = Number(BigInt(req.params[0].fromBlock));
+      if (from === 1001) {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: [] }), { status: 200 });
+      }
+      return new Response('rate limited', { status: 429 });
+    },
+  });
+  await assert.rejects(() => partialFailRpc.fetchCurveApxUsdcSwaps!(1001, 1080), /所有以太坊 RPC 均失败/);
+
+  // 2) 跨节点滞后 1 块场景：首轮推进到 24_811_605 时备节点仅同步到 604 返回空；下轮在 607 以 2 块回看（604..607）补捕 605 砸盘且不重复告警
+  let clock = 1_775_400_000_000;
+  const sent: string[] = [];
+  const store = createApyxStore({ now: () => clock, log: () => {} });
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '行情告警机器人',
+    notify: text => { sent.push(text); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+  engine.save({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, dumpTxApxUsd: 100_000, dump5mApxUsd: 500_000 } });
+
+  // 冷启动建基线 600（minScanBlock = 601）：备节点滞后至 598 不得跌破基线，推进至 599/600 均不穿透 minScanBlock
+  assert.equal(engine.nextSwapScanRange(24_811_600, clock), null);
+  assert.equal(engine.nextSwapScanRange(24_811_598, clock), null);
+  assert.equal(engine.view().swapScan.lastScannedBlock, 24_811_600);
+  assert.equal(engine.nextSwapScanRange(24_811_599, clock), null);
+  assert.equal(engine.nextSwapScanRange(24_811_600, clock), null);
+  clock += 30_000;
+  const r1 = engine.nextSwapScanRange(24_811_605, clock)!;
+  assert.deepEqual({ from: r1.fromBlock, to: r1.toBlock }, { from: 24_811_601, to: 24_811_605 });
+  // 模拟备节点滞后至 604，对 601..605 返回空日志，但游标推进到 605
+  engine.recordSwapScanResult({ events: [], scannedFromBlock: 24_811_601, scannedToBlock: 24_811_605, truncated: false, endpointLabel: 'lag-node' }, makeSnapshot({ at: clock, blockNumber: 24_811_605 }), clock, r1.epoch);
+  assert.equal(sent.length, 0);
+
+  // 下轮块高 607：回看 2 块 -> fromBlock = 604（覆盖 605），补捕发生在 605 的大额砸盘
+  clock += 30_000;
+  const r2 = engine.nextSwapScanRange(24_811_607, clock)!;
+  assert.deepEqual({ from: r2.fromBlock, to: r2.toBlock }, { from: 24_811_604, to: 24_811_607 });
+  const laggedTx = '0x' + 'ee'.repeat(32);
+  const dumpEv = { blockNumber: 24_811_605, logIndex: 0, txHash: laggedTx, buyer: '0x9', soldApxUsd: 150_000, boughtUsdc: 130_000, avgPrice: 0.86667 };
+  engine.recordSwapScanResult({ events: [dumpEv], scannedFromBlock: 24_811_604, scannedToBlock: 24_811_607, truncated: false, endpointLabel: 'sync-node' }, makeSnapshot({ at: clock, blockNumber: 24_811_607 }), clock, r2.epoch);
+  assert.equal(sent.length, 1);
+
+  // 再下轮块高 608：回看 606..608（即便重扫到同 txHash 也不重复告警）
+  clock += 30_000;
+  const r3 = engine.nextSwapScanRange(24_811_608, clock)!;
+  assert.deepEqual({ from: r3.fromBlock, to: r3.toBlock }, { from: 24_811_606, to: 24_811_608 });
+  engine.recordSwapScanResult({ events: [dumpEv], scannedFromBlock: 24_811_606, scannedToBlock: 24_811_608, truncated: false, endpointLabel: 'sync-node' }, makeSnapshot({ at: clock, blockNumber: 24_811_608 }), clock, r3.epoch);
+  assert.equal(sent.length, 1);
+
+  // 3) 轻度重组回退（<=10 块）同步回退游标；大幅落后（>10 块）忽略不倒退
+  clock += 10_000;
+  assert.equal(engine.nextSwapScanRange(24_811_605, clock), null);
+  assert.equal(engine.view().swapScan.lastScannedBlock, 24_811_605);
+  assert.equal(engine.nextSwapScanRange(24_811_500, clock), null);
+  assert.equal(engine.view().swapScan.lastScannedBlock, 24_811_605);
+
+  // 4) 在途扫描期间关闭再重开（L089 代次淘汰）：迟到的旧 epoch 响应与错误均被丢弃
+  clock += 20_000;
+  const inflight = engine.nextSwapScanRange(24_811_610, clock)!;
+  engine.save({ expectedRevision: 1, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: false } });
+  engine.save({ expectedRevision: 2, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, dumpTxApxUsd: 100_000, dump5mApxUsd: 500_000 } });
+  assert.equal(engine.view().swapScan.lastScannedBlock, null);
+  const lateTx = '0x' + 'ff'.repeat(32);
+  engine.recordSwapScanResult({
+    events: [{ blockNumber: 24_811_609, logIndex: 0, txHash: lateTx, buyer: '0x9', soldApxUsd: 200_000, boughtUsdc: 170_000, avgPrice: 0.85 }],
+    scannedFromBlock: inflight.fromBlock,
+    scannedToBlock: inflight.toBlock,
+    truncated: false,
+    endpointLabel: 'late-node',
+  }, makeSnapshot({ at: clock, blockNumber: 24_811_610 }), clock, inflight.epoch);
+  engine.recordSwapScanFailure('late timeout', clock, inflight.epoch);
+  assert.equal(sent.length, 1);
+  assert.equal(engine.view().swapScan.lastScannedBlock, null);
+  assert.equal(engine.view().swapScan.ok, true);
+  assert.equal(engine.view().swapScan.error, null);
+});
+
+test('P2/P3 回归：停用重开不发陈旧恢复、coinsVerified=false 抑制、降级历史 ID 递增、过期测试提示与 monitorOutbox 接线', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-reg-'));
+  let clock = 1_775_400_000_000;
+  const sent: string[] = [];
+  const store = createApyxStore({ dir, now: () => clock, log: () => {} });
+  const outbox = createNotifier({
+    file: join(dir, MONITOR_OUTBOX_FILE),
+    feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-apyx', secret: null },
+    fetchImpl: async () => new Response(JSON.stringify({ code: 0 }), { status: 200 }),
+    events: () => [],
+    latestSeq: () => 0,
+    pairs: () => [],
+    incidentPair: () => null,
+  });
+  t.after(() => {
+    outbox.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1) 无 config.monitor 仅启 apyx + feishuMonitor 时应打开 monitorOutbox，并验证 openApyx -> monitorNotify 真实入队 notify-monitor.sqlite
+  assert.equal(shouldOpenMonitorOutbox({ hasMonitor: false, hasOptionsIv: false, hasApyx: true, hasFeishuMonitor: true, outboxExists: false }), true);
+  assert.equal(shouldOpenMonitorOutbox({ hasMonitor: false, hasOptionsIv: false, hasApyx: true, hasFeishuMonitor: false, outboxExists: false }), false);
+  const apyxDir = mkdtempSync(join(tmpdir(), 'apyx-open-outbox-'));
+  let queuedId: number | null = null;
+  const mgr = openApyx(apyxDir, {
+    enableExec: false,
+    enableBackfill: false,
+    now: () => clock,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock', blockNumber: 200, blockTimestamp: clock - 2_000,
+          apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80,
+          cappedCr: 0.96, cappedCrRoundId: '2', cappedCrUpdatedAt: clock - 10_000, strcOracleUsd: 96, strcOracleUpdatedAt: clock - 10_000,
+          flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1 },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.85, spotSellPrice: 0.85, spotMidPrice: 0.85, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.46, spotSellPrice: 1.46, spotMidPrice: 1.46, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 96, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'mock' }; } },
+  }, {
+    log: () => {},
+    monitorRobotName: '行情告警机器人',
+    monitorNotify: text => { queuedId = outbox.notify(text); return queuedId !== null; },
+  });
+  t.after(() => {
+    mgr.close();
+    rmSync(apyxDir, { recursive: true, force: true });
+  });
+  mgr.views.saveAlerts!({
+    expectedRevision: 0,
+    config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, dumpTxApxUsd: null, dump5mApxUsd: null, cappedCrDiscountPct: 6, liveCrDiscountPct: null },
+  });
+  await mgr.views.refresh();
+  assert.notEqual(queuedId, null);
+  assert.equal(outbox.delivery([queuedId!]).size, 1);
+  assert.equal(outbox.delivery([queuedId!]).get(queuedId!)?.sentAt, null);
+
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '行情告警机器人',
+    notify: text => { sent.push(text); return true; },
+    sendTest: async text => { sent.push(text); },
+    now: () => clock,
+    log: () => {},
+  });
+  const baseRegCfg: ApyxAlertConfig = {
+    ...DEFAULT_APYX_ALERT_CONFIG,
+    enabled: true,
+    dumpTxApxUsd: null,
+    dump5mApxUsd: null,
+    cappedCrDiscountPct: null,
+    liveCrDiscountPct: 4,
+    notifyRecovery: true,
+    cooldownMinutes: 10,
+  };
+  engine.save({ expectedRevision: 0, config: baseRegCfg });
+
+  // coinsVerified=false 时抑制折价/曲线告警
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, coinsVerified: false, apxMid: 0.85, estimatedLiveCr: 0.95, cappedCr: 0.96, curveUsdcSharePct: 5 }), clock);
+  assert.equal(sent.length, 0);
+
+  // 正常触发 live_cr_discount
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, apxMid: 0.89, estimatedLiveCr: 0.95, cappedCr: 0.96 }), clock);
+  assert.equal(sent.length, 1);
+
+  // 关闭总开关后再重开，行情已回归平价：静默重武装，不应补发陈旧恢复通知
+  engine.save({ expectedRevision: 1, config: { ...baseRegCfg, enabled: false } });
+  engine.save({ expectedRevision: 2, config: baseRegCfg });
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, apxMid: 0.96, estimatedLiveCr: 0.95, cappedCr: 0.96 }), clock);
+  assert.equal(sent.length, 1);
+
+  // 再次触发并转溢价恢复时，恢复文案应为「已回归平价/溢价」而非「收窄至负百分比」
+  clock += 11 * 60_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, apxMid: 0.89, estimatedLiveCr: 0.95, cappedCr: 0.96 }), clock);
+  assert.equal(sent.length, 2);
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({ at: clock, apxMid: 0.965, estimatedLiveCr: 0.95, cappedCr: 0.96 }), clock);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2]!, /已回归平价\/溢价/);
+
+  // 过期快照（含首轮无任何读数）下测试飞书应附清晰提示
+  await engine.testAlert(makeSnapshot({ at: clock, stale: true, rpcOk: false }));
+  assert.match(sent[3]!, /当前链上快照已过期\/异常/);
+  clock += 65_000;
+  const emptyStaleSnap = makeSnapshot({ at: clock, stale: true, rpcOk: false });
+  emptyStaleSnap.curves.apxUsdc.spotMidPrice = null;
+  emptyStaleSnap.curves.apxUsdc.quoteBalance = null;
+  emptyStaleSnap.protocol.estimatedLiveCr = null;
+  emptyStaleSnap.protocol.cappedCr = null;
+  await engine.testAlert(emptyStaleSnap);
+  assert.match(sent[4]!, /当前尚无可用链上读数（ETH RPC 异常）/);
+
+  // SQLite 写入历史后关闭库模拟降级，再追加内存历史 ID 须严格单调递增不碰撞
+  const beforeMaxId = store.listAlertHistory(10)[0]!.id;
+  assert.ok(beforeMaxId >= 2);
+  store.close();
+  const memRow = store.appendAlertHistory({
+    at: clock + 1_000,
+    kind: 'source_stale',
+    severity: 'warning',
+    message: 'degraded-row',
+    value: 5,
+    threshold: 5,
+    delivered: 'log_only',
+  });
+  assert.equal(memRow.id, beforeMaxId + 1);
+});

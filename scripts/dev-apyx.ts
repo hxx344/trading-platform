@@ -88,11 +88,39 @@ for (let i = 0; i < totalPoints; i++) {
   }, at);
 }
 
+// 预置 2 条示例飞书监控触发历史，便于离线页面验收告警配置与历史展示
+apyxStore.appendAlertHistory({
+  at: now - 42 * 60_000,
+  kind: 'apx_dump_tx',
+  severity: 'warning',
+  value: 185_000,
+  threshold: 100_000,
+  delivered: 'queued',
+  message: '【Apyx 监控 · apxUSD 大额砸盘】Curve 主池单笔卖出 185,000 apxUSD → 153,827 USDC，成交均价 $0.8315（相对实时 CR -4.94%）｜区块 #24811420 · tx 0x7c9a3f1b…e42108',
+});
+apyxStore.appendAlertHistory({
+  at: now - 18 * 60_000,
+  kind: 'live_cr_discount',
+  severity: 'warning',
+  value: 4.94,
+  threshold: 4,
+  delivered: 'queued',
+  message: '【Apyx 监控 · 低于实时 CR 超阈】apxUSD 相对实时理论 CR 折价 4.94%（阈值 ≥ 4%）｜apxUSD $0.8315｜实时理论 CR 0.87467',
+});
+
 let tick = 0;
 const feed = createApyxFeed({
   store: apyxStore,
   enableBackfill: false,
   refreshCooldownMs: 2_000,
+  alertRobotName: '行情告警机器人（离线替身）',
+  alertNotify: text => {
+    process.stdout.write(`[dev-apyx 飞书入队] ${text}\n`);
+    return true;
+  },
+  alertSendTest: async text => {
+    process.stdout.write(`[dev-apyx 飞书测试] ${text}\n`);
+  },
   rpc: {
     async fetchOnchainSnapshot() {
       tick++;
@@ -166,6 +194,15 @@ const feed = createApyxFeed({
       };
     },
     async fetchOracleRoundsBatch() { return []; },
+    async fetchCurveApxUsdcSwaps(fromBlock, toBlock) {
+      return {
+        events: [],
+        scannedFromBlock: fromBlock,
+        scannedToBlock: toBlock,
+        truncated: false,
+        endpointLabel: 'dev-sim-rpc',
+      };
+    },
   },
   morpho: {
     async fetchMarkets(_core, spots) {
@@ -342,7 +379,15 @@ const run = runExecutor({
   app,
   passes: ['jobs', 'transfers'],
   ...demoHttp(executor, {
-    modules: [apyxHttp({ view: opts => feed.view(opts), history: r => feed.history(r), refresh: s => feed.refreshNow(s), exec: apyxExec })],
+    modules: [apyxHttp({
+      view: opts => feed.view(opts),
+      history: r => feed.history(r),
+      refresh: s => feed.refreshNow(s),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+      exec: apyxExec,
+    })],
     flags: { apyx: true },
   }),
   tradeRequests: { apyx: apyxTradeRequests(apyxExec) },

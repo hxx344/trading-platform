@@ -1,9 +1,10 @@
 // Apyx 独立监控与 CoW Swap 实盘执行 HTTP 路由（docs/apyx.md）。
 // - GET /api/apyx、GET /api/apyx/history 允许公开只读令牌访问（且令牌访问不唤醒 30s 活跃轮询）；
-// - POST /api/apyx/refresh 及全部 /api/apyx/exec/* 仅允许已登录页面会话（带 x-pa-executor: 1），只读令牌一律返回 403。
+// - POST /api/apyx/refresh、/api/apyx/alerts* 及全部 /api/apyx/exec/* 仅允许已登录页面会话（写操作带 x-pa-executor: 1），只读令牌一律返回 403。
 import { ContractError, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
+import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
 import type { ApyxExecMode } from './exec-types.ts';
 import type { ApyxRefreshResult } from './feed.ts';
@@ -13,6 +14,9 @@ export interface ApyxViews {
   view(options?: { touch?: boolean }): ApyxSnapshotView;
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refresh(signal?: AbortSignal): Promise<ApyxRefreshResult>;
+  alertsView?(): ApyxAlertsView;
+  saveAlerts?(body: unknown): ApyxAlertsView;
+  testAlert?(): Promise<{ ok: true; robot: string; sentAt: number }>;
   exec?: ApyxExecEngine;
   execError?: string | null;
 }
@@ -25,7 +29,7 @@ const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 
 function requireSession(request: ModuleRequest): string {
   if (request.access !== 'session') {
-    throw new ContractError(403, 'read_only', 'Apyx 执行与热钱包接口不对只读令牌开放，请通过网页会话访问');
+    throw new ContractError(403, 'read_only', 'Apyx 执行、热钱包与告警配置接口不对只读令牌开放，请通过网页会话访问');
   }
   return request.sessionId;
 }
@@ -148,6 +152,35 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
             }
             return { status: 500, body: { code: 'internal', message: 'Apyx 手动刷新失败' } };
           }
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/apyx/alerts',
+        handle(request: ModuleRequest) {
+          requireSession(request);
+          if (!apyx?.alertsView) return missing();
+          return ok(apyx.alertsView());
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/apyx/alerts',
+        async handle(request: ModuleRequest) {
+          requireSession(request);
+          if (!apyx?.saveAlerts) return missing();
+          return ok(apyx.saveAlerts(await request.readJson()));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/apyx/alerts/test',
+        timeoutMs: 15_000,
+        async handle(request: ModuleRequest) {
+          requireSession(request);
+          if (!apyx?.testAlert) return missing();
+          await request.readJson();
+          return ok(await apyx.testAlert());
         },
       },
 

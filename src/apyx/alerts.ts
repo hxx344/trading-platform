@@ -1,0 +1,1169 @@
+// Apyx 监控飞书阈值与大额砸盘告警引擎（docs/apyx.md）。
+// - 零 node:* 运行时依赖，类型与边界常量可供前端表单复用，保证前后端 1:1 校验一致；
+// - 覆盖 apxUSD 单笔/5分钟大额砸盘、相对实时理论 CR 折溢价、相对官方 Capped CR 脱锚、
+//   Capped CR 下限与单轮骤降、apyUSD 金库折价、Curve 池 USDC 失衡、Morpho 核心池高利用率与 ETH RPC 持续异常；
+// - 带乐观锁配置保存（L089）、跨重启冷却/回差重武装/交易哈希去重与 60s 限频测试发送。
+import { ContractError, exactKeys } from '../contracts.ts';
+import { MORPHO_CORE_MARKETS } from './contracts.ts';
+import { roundNum, type ApyxAlertsSummary, type ApyxSnapshotView } from './model.ts';
+export type { ApyxAlertsSummary };
+import type { CurveApxUsdcSwapEvent, CurveSwapScanResult } from './rpc.ts';
+
+export const APYX_ALERT_KINDS = [
+  'apx_dump_tx',
+  'apx_dump_window',
+  'live_cr_discount',
+  'live_cr_premium',
+  'capped_cr_discount',
+  'cr_floor',
+  'cr_round_drop',
+  'apy_vault_discount',
+  'curve_usdc_low',
+  'morpho_util_high',
+  'source_stale',
+] as const;
+
+export type ApyxAlertKind = typeof APYX_ALERT_KINDS[number];
+export type ApyxAlertSeverity = 'info' | 'warning' | 'critical' | 'recovery';
+export type ApyxAlertDelivered = 'queued' | 'log_only' | 'failed';
+
+export interface ApyxAlertConfig {
+  enabled: boolean;
+  /** 单笔大额砸盘阈值（apxUSD，1,000–50,000,000，null 关闭）。 */
+  dumpTxApxUsd: number | null;
+  /** 5 分钟累计砸盘阈值（apxUSD，5,000–100,000,000，null 关闭）。 */
+  dump5mApxUsd: number | null;
+  /** apxUSD 相对实时理论 CR 折价阈值（%，正数如 4 表示 <= -4.0%，null 关闭）。 */
+  liveCrDiscountPct: number | null;
+  /** apxUSD 相对实时理论 CR 溢价阈值（%，正数如 2 表示 >= +2.0%，null 关闭）。 */
+  liveCrPremiumPct: number | null;
+  /** apxUSD 相对官方 Capped CR 折价阈值（%，正数如 6 表示 <= -6.0% / 0.94，null 关闭）。 */
+  cappedCrDiscountPct: number | null;
+  /** 官方 Capped CR 跌破下限（绝对值如 0.90，null 关闭）。 */
+  cappedCrFloor: number | null;
+  /** 官方 Capped CR 单轮骤降阈值（%，如 1 表示单轮跌 >= 1.0%，null 关闭）。 */
+  crRoundDropPct: number | null;
+  /** apyUSD 相对 ERC-4626 金库净值折价阈值（%，正数如 3 表示 <= -3.0%，null 关闭）。 */
+  apyVaultDiscountPct: number | null;
+  /** Curve apxUSD/USDC 池 USDC 占比下限（%，如 15 表示 <= 15.0%，null 关闭）。 */
+  curveUsdcShareMinPct: number | null;
+  /** Morpho 核心池利用率上限（%，如 95 表示 >= 95.0%，null 关闭）。 */
+  morphoUtilMaxPct: number | null;
+  /** 主网 ETH RPC 连续异常或快照持续过期 >= 5 分钟时告警。 */
+  sourceStaleEnabled: boolean;
+  /** 同规则重复触发最小冷却时间（分钟，1–1440）。 */
+  cooldownMinutes: number;
+  /** 百分比类规则退出告警区间的回差重武装幅度（百分点，0–20）。 */
+  hysteresisPct: number;
+  /** 状态型规则退出告警区间后是否推送恢复通知。 */
+  notifyRecovery: boolean;
+}
+
+export interface ApyxAlertConfigRecord {
+  revision: number;
+  config: ApyxAlertConfig;
+  updatedAt: number | null;
+}
+
+export interface ApyxAlertRuleState {
+  ruleKey: string;
+  armed: boolean;
+  lastTriggeredAt: number | null;
+  lastValue: number | null;
+  meta: string | null;
+  updatedAt: number;
+}
+
+export interface ApyxAlertHistoryRow {
+  id: number;
+  at: number;
+  kind: ApyxAlertKind;
+  severity: ApyxAlertSeverity;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+  delivered: ApyxAlertDelivered;
+}
+
+export interface ApyxSwapScanStatus {
+  active: boolean;
+  ok: boolean;
+  lastScannedBlock: number | null;
+  lastScanAt: number | null;
+  window5mSoldApxUsd: number;
+  window5mTxCount: number;
+  truncated: boolean;
+  error: string | null;
+}
+
+export interface ApyxAlertsView {
+  storageAvailable: boolean;
+  storageError: string | null;
+  robotAvailable: boolean;
+  robotName: string | null;
+  revision: number;
+  updatedAt: number | null;
+  config: ApyxAlertConfig;
+  swapScan: ApyxSwapScanStatus;
+  history: ApyxAlertHistoryRow[];
+}
+
+export interface ApyxAlertPersistence {
+  alertStorageAvailable(): boolean;
+  alertStorageError(): string | null;
+  getAlertConfig(): ApyxAlertConfigRecord;
+  saveAlertConfig(next: ApyxAlertConfig, expectedRevision: number, at: number): ApyxAlertConfigRecord;
+  getAlertStates(): Map<string, ApyxAlertRuleState>;
+  saveAlertState(state: ApyxAlertRuleState): void;
+  appendAlertHistory(row: Omit<ApyxAlertHistoryRow, 'id'>): ApyxAlertHistoryRow;
+  listAlertHistory(limit?: number): ApyxAlertHistoryRow[];
+}
+
+export const APYX_ALERT_HISTORY_MAX = 100;
+export const APYX_DUMP_WINDOW_MS = 5 * 60_000;
+export const APYX_SOURCE_STALE_ALERT_MS = 5 * 60_000;
+export const APYX_TEST_ALERT_COOLDOWN_MS = 60_000;
+const MAX_REPORTED_TXS = 200;
+const MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL = 3;
+const MAX_MESSAGE_CHARS = 1_400;
+const ETH_BLOCK_MS = 12_000;
+/** 正常增量扫描固定回看 2 块，覆盖公开 RPC 备节点 1–2 块同步滞后与链顶 1 块重组（配合 txHash 持久去重，零额外请求）。 */
+export const CURVE_LOG_OVERLAP_BLOCKS = 2;
+const META_LAST_CR_ROUND = 'meta:last_cr_round';
+const META_SWAP_CURSOR = 'meta:swap_cursor';
+
+export const APYX_ALERT_BOUNDS = {
+  dumpTxApxUsd: { min: 1_000, max: 50_000_000, digits: 0, label: '单笔大额砸盘阈值（apxUSD）' },
+  dump5mApxUsd: { min: 5_000, max: 100_000_000, digits: 0, label: '5 分钟累计砸盘阈值（apxUSD）' },
+  liveCrDiscountPct: { min: 0.5, max: 50, digits: 2, label: '偏离实时 CR 折价阈值（%）' },
+  liveCrPremiumPct: { min: 0.5, max: 50, digits: 2, label: '偏离实时 CR 溢价阈值（%）' },
+  cappedCrDiscountPct: { min: 0.5, max: 50, digits: 2, label: '相对官方 CR 折价阈值（%）' },
+  cappedCrFloor: { min: 0.5, max: 0.999, digits: 4, label: '官方 CR 下限' },
+  crRoundDropPct: { min: 0.1, max: 30, digits: 2, label: '官方 CR 单轮骤降阈值（%）' },
+  apyVaultDiscountPct: { min: 0.5, max: 50, digits: 2, label: 'apyUSD 金库折价阈值（%）' },
+  curveUsdcShareMinPct: { min: 1, max: 45, digits: 2, label: 'Curve 池 USDC 占比下限（%）' },
+  morphoUtilMaxPct: { min: 50, max: 100, digits: 2, label: 'Morpho 核心池利用率上限（%）' },
+  cooldownMinutes: { min: 1, max: 1_440, digits: 0, label: '同规则冷却时间（分钟）' },
+  hysteresisPct: { min: 0, max: 20, digits: 2, label: '回差重武装幅度（百分点）' },
+} as const;
+
+export const DEFAULT_APYX_ALERT_CONFIG: ApyxAlertConfig = {
+  enabled: false,
+  dumpTxApxUsd: 100_000,
+  dump5mApxUsd: 300_000,
+  liveCrDiscountPct: 4,
+  liveCrPremiumPct: 2,
+  cappedCrDiscountPct: 6,
+  cappedCrFloor: 0.9,
+  crRoundDropPct: 1,
+  apyVaultDiscountPct: 3,
+  curveUsdcShareMinPct: 15,
+  morphoUtilMaxPct: 95,
+  sourceStaleEnabled: true,
+  cooldownMinutes: 30,
+  hysteresisPct: 0.5,
+  notifyRecovery: true,
+};
+
+function roundDigits(value: number, digits: number): number {
+  const f = 10 ** digits;
+  return Math.round(value * f) / f;
+}
+
+function nullableBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的数字或留空`);
+  }
+  return roundDigits(value, spec.digits);
+}
+
+function requiredBounded(
+  value: unknown,
+  spec: { min: number; max: number; digits: number; label: string },
+  integer = false,
+): number {
+  if (
+    typeof value !== 'number'
+    || !Number.isFinite(value)
+    || (integer && !Number.isInteger(value))
+    || value < spec.min
+    || value > spec.max
+  ) {
+    throw new ContractError(400, 'invalid_value', `${spec.label}须为 ${spec.min} 到 ${spec.max} 的${integer ? '整数' : '数字'}`);
+  }
+  return integer ? value : roundDigits(value, spec.digits);
+}
+
+export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
+  const input = exactKeys(raw, [
+    'enabled',
+    'dumpTxApxUsd',
+    'dump5mApxUsd',
+    'liveCrDiscountPct',
+    'liveCrPremiumPct',
+    'cappedCrDiscountPct',
+    'cappedCrFloor',
+    'crRoundDropPct',
+    'apyVaultDiscountPct',
+    'curveUsdcShareMinPct',
+    'morphoUtilMaxPct',
+    'sourceStaleEnabled',
+    'cooldownMinutes',
+    'hysteresisPct',
+    'notifyRecovery',
+  ]);
+  if (typeof input.enabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'enabled 须为 true 或 false');
+  }
+  if (typeof input.sourceStaleEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'sourceStaleEnabled 须为 true 或 false');
+  }
+  if (typeof input.notifyRecovery !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'notifyRecovery 须为 true 或 false');
+  }
+  const dumpTxApxUsd = nullableBounded(input.dumpTxApxUsd, APYX_ALERT_BOUNDS.dumpTxApxUsd);
+  const dump5mApxUsd = nullableBounded(input.dump5mApxUsd, APYX_ALERT_BOUNDS.dump5mApxUsd);
+  if (dumpTxApxUsd !== null && dump5mApxUsd !== null && dump5mApxUsd < dumpTxApxUsd) {
+    throw new ContractError(400, 'invalid_value', '5 分钟累计砸盘阈值不能小于单笔大额砸盘阈值');
+  }
+  return {
+    enabled: input.enabled,
+    dumpTxApxUsd,
+    dump5mApxUsd,
+    liveCrDiscountPct: nullableBounded(input.liveCrDiscountPct, APYX_ALERT_BOUNDS.liveCrDiscountPct),
+    liveCrPremiumPct: nullableBounded(input.liveCrPremiumPct, APYX_ALERT_BOUNDS.liveCrPremiumPct),
+    cappedCrDiscountPct: nullableBounded(input.cappedCrDiscountPct, APYX_ALERT_BOUNDS.cappedCrDiscountPct),
+    cappedCrFloor: nullableBounded(input.cappedCrFloor, APYX_ALERT_BOUNDS.cappedCrFloor),
+    crRoundDropPct: nullableBounded(input.crRoundDropPct, APYX_ALERT_BOUNDS.crRoundDropPct),
+    apyVaultDiscountPct: nullableBounded(input.apyVaultDiscountPct, APYX_ALERT_BOUNDS.apyVaultDiscountPct),
+    curveUsdcShareMinPct: nullableBounded(input.curveUsdcShareMinPct, APYX_ALERT_BOUNDS.curveUsdcShareMinPct),
+    morphoUtilMaxPct: nullableBounded(input.morphoUtilMaxPct, APYX_ALERT_BOUNDS.morphoUtilMaxPct),
+    sourceStaleEnabled: input.sourceStaleEnabled,
+    cooldownMinutes: requiredBounded(input.cooldownMinutes, APYX_ALERT_BOUNDS.cooldownMinutes, true),
+    hysteresisPct: requiredBounded(input.hysteresisPct, APYX_ALERT_BOUNDS.hysteresisPct),
+    notifyRecovery: input.notifyRecovery,
+  };
+}
+
+export function countActiveApyxAlertRules(config: ApyxAlertConfig): number {
+  let count = 0;
+  if (config.dumpTxApxUsd !== null) count++;
+  if (config.dump5mApxUsd !== null) count++;
+  if (config.liveCrDiscountPct !== null) count++;
+  if (config.liveCrPremiumPct !== null) count++;
+  if (config.cappedCrDiscountPct !== null) count++;
+  if (config.cappedCrFloor !== null) count++;
+  if (config.crRoundDropPct !== null) count++;
+  if (config.apyVaultDiscountPct !== null) count++;
+  if (config.curveUsdcShareMinPct !== null) count++;
+  if (config.morphoUtilMaxPct !== null) count++;
+  if (config.sourceStaleEnabled) count++;
+  return count;
+}
+
+export interface AggregatedApxDumpTx {
+  txHash: string;
+  blockNumber: number;
+  buyer: string;
+  soldApxUsd: number;
+  boughtUsdc: number;
+  avgPrice: number;
+  swapCount: number;
+}
+
+/** 按 txHash 合并同笔交易内多条 Curve apxUSD->USDC 拆单日志，防止路由拆分漏报或重复计数。 */
+export function aggregateCurveDumpsByTx(events: readonly CurveApxUsdcSwapEvent[]): AggregatedApxDumpTx[] {
+  const byTx = new Map<string, AggregatedApxDumpTx>();
+  for (const ev of events) {
+    if (!ev.txHash || ev.soldApxUsd <= 0 || ev.boughtUsdc <= 0) continue;
+    const key = ev.txHash.toLowerCase();
+    const existing = byTx.get(key);
+    if (existing) {
+      existing.soldApxUsd = roundDigits(existing.soldApxUsd + ev.soldApxUsd, 2);
+      existing.boughtUsdc = roundDigits(existing.boughtUsdc + ev.boughtUsdc, 2);
+      existing.avgPrice = roundDigits(existing.boughtUsdc / existing.soldApxUsd, 5);
+      existing.swapCount += 1;
+      if (ev.blockNumber > existing.blockNumber) existing.blockNumber = ev.blockNumber;
+    } else {
+      byTx.set(key, {
+        txHash: key,
+        blockNumber: ev.blockNumber,
+        buyer: ev.buyer,
+        soldApxUsd: roundDigits(ev.soldApxUsd, 2),
+        boughtUsdc: roundDigits(ev.boughtUsdc, 2),
+        avgPrice: roundDigits(ev.boughtUsdc / ev.soldApxUsd, 5),
+        swapCount: 1,
+      });
+    }
+  }
+  return [...byTx.values()].sort((a, b) => a.blockNumber - b.blockNumber || (a.txHash < b.txHash ? -1 : 1));
+}
+
+function formatAlertTimeBj(at: number): string {
+  return `${new Date(at + 8 * 3_600_000).toISOString().slice(0, 19).replace('T', ' ')} 北京时间`;
+}
+
+function fmtAmount(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '--';
+  if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(v) >= 1_000) return `${Math.round(v).toLocaleString('en-US')}`;
+  return v.toFixed(2);
+}
+
+function fmtPrice(v: number | null, digits = 4): string {
+  return v !== null && Number.isFinite(v) ? `$${v.toFixed(digits)}` : '--';
+}
+
+function fmtRatio(v: number | null, digits = 4): string {
+  return v !== null && Number.isFinite(v) ? v.toFixed(digits) : '--';
+}
+
+function fmtSignedPct(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '--';
+  return `${v > 0 ? '+' : ''}${v.toFixed(2)}%`;
+}
+
+function shortHex(hex: string): string {
+  return hex.length > 14 ? `${hex.slice(0, 10)}…${hex.slice(-6)}` : hex;
+}
+
+function trimMessage(text: string): string {
+  return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS - 1)}…` : text;
+}
+
+function errorSummary(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 160);
+}
+
+interface SwapCursorMeta {
+  lastBlock: number | null;
+  /** 允许回看的最早区块号（防止回看重叠越过冷启动/重新开启时的基线块补报历史砸盘）。 */
+  minScanBlock: number | null;
+  reportedTxs: string[];
+}
+
+interface LastCrRoundMeta {
+  roundId: string;
+  cr: number;
+  updatedAt: number | null;
+}
+
+interface WindowDumpEntry {
+  txHash: string;
+  at: number;
+  soldApxUsd: number;
+  boughtUsdc: number;
+}
+
+function parseSwapCursorMeta(raw: string | null): SwapCursorMeta {
+  if (!raw) return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+  try {
+    const parsed = JSON.parse(raw) as { lastBlock?: unknown; minScanBlock?: unknown; reportedTxs?: unknown };
+    const lastBlock = typeof parsed.lastBlock === 'number' && Number.isSafeInteger(parsed.lastBlock) && parsed.lastBlock > 0
+      ? parsed.lastBlock
+      : null;
+    const minScanBlock = typeof parsed.minScanBlock === 'number' && Number.isSafeInteger(parsed.minScanBlock) && parsed.minScanBlock > 0
+      ? parsed.minScanBlock
+      : (lastBlock !== null ? lastBlock + 1 : null);
+    const reportedTxs = Array.isArray(parsed.reportedTxs)
+      ? parsed.reportedTxs.filter((x): x is string => typeof x === 'string' && /^0x[0-9a-f]{64}$/.test(x)).slice(-MAX_REPORTED_TXS)
+      : [];
+    return { lastBlock, minScanBlock, reportedTxs };
+  } catch {
+    return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+  }
+}
+
+function parseLastCrRoundMeta(raw: string | null): LastCrRoundMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { roundId?: unknown; cr?: unknown; updatedAt?: unknown };
+    if (typeof parsed.roundId !== 'string' || !parsed.roundId || typeof parsed.cr !== 'number' || !Number.isFinite(parsed.cr) || parsed.cr <= 0) {
+      return null;
+    }
+    const updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null;
+    return { roundId: parsed.roundId, cr: parsed.cr, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+export interface ApyxAlertEngineOptions {
+  store: ApyxAlertPersistence;
+  robotName?: string | null;
+  notify?: (text: string) => boolean;
+  sendTest?: (text: string) => Promise<void>;
+  now?: () => number;
+  log?: (line: string) => void;
+  onEnabledChange?: (enabled: boolean) => void;
+}
+
+export interface ApyxSwapScanRange {
+  fromBlock: number;
+  toBlock: number;
+  epoch: number;
+}
+
+export interface ApyxAlertEngine {
+  isEnabled(): boolean;
+  needsSwapScan(): boolean;
+  nextSwapScanRange(currentBlock: number, at: number): ApyxSwapScanRange | null;
+  recordSwapScanResult(result: CurveSwapScanResult, snapshot: ApyxSnapshotView, at: number, epoch?: number): void;
+  recordSwapScanFailure(error: string, at: number, epoch?: number): void;
+  evaluateSnapshot(snapshot: ApyxSnapshotView, at: number): void;
+  summary(): ApyxAlertsSummary;
+  view(): ApyxAlertsView;
+  save(body: unknown): ApyxAlertsView;
+  testAlert(snapshot: ApyxSnapshotView | null): Promise<{ ok: true; robot: string; sentAt: number }>;
+}
+
+const CORE_MORPHO_MAP = new Map<string, string>(
+  MORPHO_CORE_MARKETS.map(m => [m.marketId.toLowerCase(), m.label]),
+);
+
+export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAlertEngine {
+  const { store, notify, sendTest, onEnabledChange } = options;
+  const robotName = options.robotName ?? null;
+  const now = options.now ?? Date.now;
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+
+  let configRecord: ApyxAlertConfigRecord = store.getAlertConfig();
+  const ruleStates = store.getAlertStates();
+  let memoryHistory: ApyxAlertHistoryRow[] = store.listAlertHistory(APYX_ALERT_HISTORY_MAX);
+
+  let swapCursor: SwapCursorMeta = parseSwapCursorMeta(ruleStates.get(META_SWAP_CURSOR)?.meta ?? null);
+  let reportedTxSet = new Set<string>(swapCursor.reportedTxs);
+  let lastCrRound: LastCrRoundMeta | null = parseLastCrRoundMeta(ruleStates.get(META_LAST_CR_ROUND)?.meta ?? null);
+
+  let windowEntries: WindowDumpEntry[] = [];
+  let windowTxSet = new Set<string>();
+  let swapScanEpoch = 0;
+  let swapScanOk = true;
+  let swapScanError: string | null = null;
+  let swapScanAt: number | null = null;
+  let swapScanTruncated = false;
+
+  let rpcProblemSince: number | null = null;
+  let lastTestAt = 0;
+
+  function persistState(state: ApyxAlertRuleState): void {
+    ruleStates.set(state.ruleKey, state);
+    try {
+      store.saveAlertState(state);
+    } catch (error) {
+      log(`apyx-alerts: 保存规则状态失败：${errorSummary(error)}`);
+    }
+  }
+
+  function persistSwapCursor(at: number): void {
+    if (swapCursor.reportedTxs.length > MAX_REPORTED_TXS) {
+      swapCursor.reportedTxs = swapCursor.reportedTxs.slice(-MAX_REPORTED_TXS);
+      reportedTxSet = new Set(swapCursor.reportedTxs);
+    }
+    persistState({
+      ruleKey: META_SWAP_CURSOR,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: swapCursor.lastBlock,
+      meta: JSON.stringify(swapCursor),
+      updatedAt: at,
+    });
+  }
+
+  function persistLastCrRound(next: LastCrRoundMeta, at: number): void {
+    lastCrRound = next;
+    persistState({
+      ruleKey: META_LAST_CR_ROUND,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: next.cr,
+      meta: JSON.stringify(next),
+      updatedAt: at,
+    });
+  }
+
+  function dispatch(row: Omit<ApyxAlertHistoryRow, 'id' | 'delivered'>): ApyxAlertHistoryRow {
+    const text = trimMessage(row.message);
+    let delivered: ApyxAlertDelivered = 'log_only';
+    if (notify) {
+      try {
+        delivered = notify(text) ? 'queued' : 'log_only';
+      } catch (error) {
+        delivered = 'failed';
+        log(`apyx-alerts: 飞书入队失败：${errorSummary(error)}`);
+      }
+    }
+    if (delivered === 'log_only') {
+      log(`告警：${text}`);
+    }
+    const fullRow: Omit<ApyxAlertHistoryRow, 'id'> = { ...row, message: text, delivered };
+    try {
+      const saved = store.appendAlertHistory(fullRow);
+      memoryHistory = [saved, ...memoryHistory].slice(0, APYX_ALERT_HISTORY_MAX);
+      return saved;
+    } catch (error) {
+      log(`apyx-alerts: 写入告警历史失败：${errorSummary(error)}`);
+      const nextId = (memoryHistory[0]?.id ?? 0) + 1;
+      const fallback: ApyxAlertHistoryRow = { id: nextId, ...fullRow };
+      memoryHistory = [fallback, ...memoryHistory].slice(0, APYX_ALERT_HISTORY_MAX);
+      return fallback;
+    }
+  }
+
+  function evaluateStateRule(params: {
+    ruleKey: string;
+    kind: ApyxAlertKind;
+    severity: ApyxAlertSeverity;
+    triggered: boolean;
+    rearm: boolean;
+    value: number | null;
+    threshold: number | null;
+    message: string;
+    recoveryMessage?: string;
+    at: number;
+    cooldownMs: number;
+  }): void {
+    const prev = ruleStates.get(params.ruleKey) ?? {
+      ruleKey: params.ruleKey,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: null,
+      meta: null,
+      updatedAt: params.at,
+    };
+
+    if (!prev.armed) {
+      if (params.rearm) {
+        persistState({ ...prev, armed: true, lastValue: params.value, updatedAt: params.at });
+        if (configRecord.config.notifyRecovery && params.recoveryMessage) {
+          dispatch({
+            at: params.at,
+            kind: params.kind,
+            severity: 'recovery',
+            message: params.recoveryMessage,
+            value: params.value,
+            threshold: params.threshold,
+          });
+        }
+      }
+      return;
+    }
+
+    if (!params.triggered) return;
+    if (prev.lastTriggeredAt !== null && params.at - prev.lastTriggeredAt < params.cooldownMs) return;
+
+    dispatch({
+      at: params.at,
+      kind: params.kind,
+      severity: params.severity,
+      message: params.message,
+      value: params.value,
+      threshold: params.threshold,
+    });
+    persistState({
+      ruleKey: params.ruleKey,
+      armed: false,
+      lastTriggeredAt: params.at,
+      lastValue: params.value,
+      meta: prev.meta,
+      updatedAt: params.at,
+    });
+  }
+
+  function pruneWindow(at: number): void {
+    const cutoff = at - APYX_DUMP_WINDOW_MS;
+    if (windowEntries.length === 0) return;
+    const kept = windowEntries.filter(e => e.at >= cutoff);
+    if (kept.length !== windowEntries.length) {
+      windowEntries = kept;
+      windowTxSet = new Set(kept.map(e => e.txHash));
+    }
+  }
+
+  function windowStats(at: number): { soldApxUsd: number; boughtUsdc: number; txCount: number } {
+    pruneWindow(at);
+    let sold = 0;
+    let bought = 0;
+    for (const e of windowEntries) {
+      sold += e.soldApxUsd;
+      bought += e.boughtUsdc;
+    }
+    return { soldApxUsd: roundDigits(sold, 2), boughtUsdc: roundDigits(bought, 2), txCount: windowEntries.length };
+  }
+
+  function rearmKey(ruleKey: string, at: number): void {
+    const prev = ruleStates.get(ruleKey);
+    if (prev && !prev.armed) {
+      persistState({ ...prev, armed: true, updatedAt: at });
+    }
+  }
+
+  function rearmAllStateRules(at: number): void {
+    for (const [key, state] of ruleStates.entries()) {
+      if (key.startsWith('meta:')) continue;
+      if (!state.armed) {
+        persistState({ ...state, armed: true, updatedAt: at });
+      }
+    }
+  }
+
+  function formatDiscountRecovery(discount: number, rearmAt: number): string {
+    return discount <= 0
+      ? `已回归平价/溢价（当前 ${fmtSignedPct(-discount)}，恢复线 ≤ ${rearmAt}%）`
+      : `折价已收窄至 ${discount.toFixed(2)}%（恢复线 ≤ ${rearmAt}%）`;
+  }
+
+  function buildPriceContext(snapshot: ApyxSnapshotView): string {
+    const parts: string[] = [];
+    if (snapshot.curves.apxUsdc.spotMidPrice !== null) {
+      parts.push(`apxUSD ${fmtPrice(snapshot.curves.apxUsdc.spotMidPrice)}`);
+    }
+    if (snapshot.protocol.estimatedLiveCr !== null) {
+      parts.push(`实时理论 CR ${fmtRatio(snapshot.protocol.estimatedLiveCr, 5)}（偏离 ${fmtSignedPct(snapshot.ratios.apxToEstimatedCrDiscountPct)}）`);
+    }
+    if (snapshot.protocol.cappedCr !== null) {
+      parts.push(`官方 CR ${fmtRatio(snapshot.protocol.cappedCr, 5)}（偏离 ${fmtSignedPct(snapshot.ratios.apxToCrDiscountPct)}）`);
+    }
+    if (snapshot.curves.apxUsdc.quoteBalance !== null) {
+      const share = snapshot.curves.apxUsdc.quoteSharePct !== null ? ` / 占比 ${snapshot.curves.apxUsdc.quoteSharePct.toFixed(1)}%` : '';
+      parts.push(`Curve 池余 ${fmtAmount(snapshot.curves.apxUsdc.quoteBalance)} USDC${share}`);
+    }
+    return parts.join('｜');
+  }
+
+  return {
+    isEnabled(): boolean {
+      return configRecord.config.enabled;
+    },
+
+    needsSwapScan(): boolean {
+      const cfg = configRecord.config;
+      return cfg.enabled && (cfg.dumpTxApxUsd !== null || cfg.dump5mApxUsd !== null);
+    },
+
+    nextSwapScanRange(currentBlock: number, at: number): ApyxSwapScanRange | null {
+      if (!this.needsSwapScan()) return null;
+      if (!Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (swapCursor.lastBlock === null) {
+        // 冷启动或首次启用：以当前区块建立基线，minScanBlock = currentBlock + 1，不补报历史砸盘
+        swapCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1, reportedTxs: swapCursor.reportedTxs };
+        persistSwapCursor(at);
+        swapScanOk = true;
+        swapScanError = null;
+        swapScanAt = at;
+        swapScanTruncated = false;
+        return null;
+      }
+      if (currentBlock < swapCursor.lastBlock) {
+        // 轻微重组（<=10 块）同步回退游标，但不低于冷启动/重开基线 minScanBlock - 1；大幅落后视作异常 RPC 节点，跳过本轮
+        if (swapCursor.lastBlock - currentBlock <= 10) {
+          const minRetreat = swapCursor.minScanBlock !== null ? swapCursor.minScanBlock - 1 : currentBlock;
+          const retreated = Math.max(minRetreat, currentBlock);
+          if (retreated !== swapCursor.lastBlock) {
+            swapCursor.lastBlock = retreated;
+            persistSwapCursor(at);
+          }
+        }
+        return null;
+      }
+      if (currentBlock === swapCursor.lastBlock) return null;
+      // 保留 2 块回看重叠，覆盖备节点 1–2 块滞后与链顶 1 块重组；严格守住 floor 绝不穿透冷启动基线
+      const floor = swapCursor.minScanBlock ?? (swapCursor.lastBlock + 1);
+      if (currentBlock < floor) return null;
+      const fromBlock = Math.max(floor, swapCursor.lastBlock - CURVE_LOG_OVERLAP_BLOCKS + 1);
+      return { fromBlock, toBlock: currentBlock, epoch: swapScanEpoch };
+    },
+
+    recordSwapScanResult(result: CurveSwapScanResult, snapshot: ApyxSnapshotView, at: number, epoch = swapScanEpoch): void {
+      // L089：若请求在途期间配置已关闭或重置砸盘扫描，丢弃陈旧响应，防止覆盖基线或倒灌旧告警
+      if (epoch !== swapScanEpoch || !this.needsSwapScan()) return;
+      swapScanOk = true;
+      swapScanError = null;
+      swapScanAt = at;
+      swapScanTruncated = result.truncated;
+
+      const cfg = configRecord.config;
+      const headBlock = snapshot.blockNumber ?? result.scannedToBlock;
+      const headTime = snapshot.blockTimestamp ?? at;
+
+      const aggregated = aggregateCurveDumpsByTx(result.events);
+      const largeTxs: AggregatedApxDumpTx[] = [];
+
+      for (const tx of aggregated) {
+        const blocksAgo = Math.max(0, headBlock - tx.blockNumber);
+        const estAt = Math.min(at, headTime - blocksAgo * ETH_BLOCK_MS);
+        if (!windowTxSet.has(tx.txHash) && estAt >= at - APYX_DUMP_WINDOW_MS) {
+          windowEntries.push({
+            txHash: tx.txHash,
+            at: estAt,
+            soldApxUsd: tx.soldApxUsd,
+            boughtUsdc: tx.boughtUsdc,
+          });
+          windowTxSet.add(tx.txHash);
+        }
+        if (
+          cfg.enabled
+          && cfg.dumpTxApxUsd !== null
+          && tx.soldApxUsd >= cfg.dumpTxApxUsd
+          && !reportedTxSet.has(tx.txHash)
+        ) {
+          largeTxs.push(tx);
+        }
+      }
+
+      // 推进游标与已报 txHash 集合，确保跨重启不重复告警
+      swapCursor.lastBlock = result.scannedToBlock;
+      for (const tx of largeTxs) {
+        reportedTxSet.add(tx.txHash);
+        swapCursor.reportedTxs.push(tx.txHash);
+      }
+      persistSwapCursor(at);
+
+      if (!cfg.enabled) return;
+
+      // 1. 单笔大额砸盘（按 txHash 持久去重；单轮超过 3 笔时尾部合并防刷屏）
+      if (cfg.dumpTxApxUsd !== null && largeTxs.length > 0) {
+        const ctx = buildPriceContext(snapshot);
+        const directCount = largeTxs.length <= MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL
+          ? largeTxs.length
+          : MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL - 1;
+
+        for (let i = 0; i < directCount; i++) {
+          const tx = largeTxs[i]!;
+          const crRef = snapshot.protocol.estimatedLiveCr ?? snapshot.protocol.cappedCr;
+          const crLabel = snapshot.protocol.estimatedLiveCr !== null ? '实时 CR' : '官方 CR';
+          const execDisc = crRef !== null && crRef > 0
+            ? roundNum(((tx.avgPrice - crRef) / crRef) * 100, 2)
+            : null;
+          const splitNote = tx.swapCount > 1 ? `（同笔交易拆 ${tx.swapCount} 次换币）` : '';
+          dispatch({
+            at,
+            kind: 'apx_dump_tx',
+            severity: tx.soldApxUsd >= cfg.dumpTxApxUsd * 2 ? 'critical' : 'warning',
+            value: tx.soldApxUsd,
+            threshold: cfg.dumpTxApxUsd,
+            message: `【Apyx 监控 · apxUSD 大额砸盘】Curve 主池单笔卖出 ${fmtAmount(tx.soldApxUsd)} apxUSD → ${fmtAmount(tx.boughtUsdc)} USDC${splitNote}，成交均价 ${fmtPrice(tx.avgPrice)}`
+              + (execDisc !== null ? `（相对${crLabel} ${fmtSignedPct(execDisc)}）` : '')
+              + `｜区块 #${tx.blockNumber} · tx ${shortHex(tx.txHash)}｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+
+        if (largeTxs.length > directCount) {
+          const rest = largeTxs.slice(directCount);
+          const restSold = roundDigits(rest.reduce((s, t) => s + t.soldApxUsd, 0), 2);
+          const restBought = roundDigits(rest.reduce((s, t) => s + t.boughtUsdc, 0), 2);
+          const restAvg = restSold > 0 ? roundDigits(restBought / restSold, 5) : null;
+          const maxTx = rest.reduce((best, t) => (t.soldApxUsd > best.soldApxUsd ? t : best), rest[0]!);
+          dispatch({
+            at,
+            kind: 'apx_dump_tx',
+            severity: 'critical',
+            value: restSold,
+            threshold: cfg.dumpTxApxUsd,
+            message: `【Apyx 监控 · apxUSD 连续大额砸盘汇总】本轮另捕获 ${rest.length} 笔超阈砸盘，合计卖出 ${fmtAmount(restSold)} apxUSD → ${fmtAmount(restBought)} USDC（均价 ${fmtPrice(restAvg)}，最大单笔 ${fmtAmount(maxTx.soldApxUsd)} apxUSD · tx ${shortHex(maxTx.txHash)}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      }
+
+      // 2. 5 分钟累计砸盘（滑动窗口 + 冷却 + 降回半阈以下静默重武装）
+      if (cfg.dump5mApxUsd !== null) {
+        const stats = windowStats(at);
+        const avgPx = stats.soldApxUsd > 0 ? roundDigits(stats.boughtUsdc / stats.soldApxUsd, 5) : null;
+        evaluateStateRule({
+          ruleKey: 'apx_dump_window',
+          kind: 'apx_dump_window',
+          severity: stats.soldApxUsd >= cfg.dump5mApxUsd * 1.5 ? 'critical' : 'warning',
+          triggered: stats.soldApxUsd >= cfg.dump5mApxUsd,
+          rearm: stats.soldApxUsd <= cfg.dump5mApxUsd * 0.5,
+          value: stats.soldApxUsd,
+          threshold: cfg.dump5mApxUsd,
+          cooldownMs: cfg.cooldownMinutes * 60_000,
+          at,
+          message: `【Apyx 监控 · 5 分钟累计大额砸盘】Curve apxUSD/USDC 池近 5 分钟累计卖出 ${fmtAmount(stats.soldApxUsd)} apxUSD（${stats.txCount} 笔，换得 ${fmtAmount(stats.boughtUsdc)} USDC，均价 ${fmtPrice(avgPx)}，阈值 ${fmtAmount(cfg.dump5mApxUsd)}）｜${buildPriceContext(snapshot)}（${formatAlertTimeBj(at)}）`,
+        });
+      }
+    },
+
+    recordSwapScanFailure(error: string, at: number, epoch = swapScanEpoch): void {
+      if (epoch !== swapScanEpoch || !this.needsSwapScan()) return;
+      swapScanOk = false;
+      swapScanError = error.slice(0, 160);
+      swapScanAt = at;
+    },
+
+    evaluateSnapshot(snapshot: ApyxSnapshotView, at: number): void {
+      const cfg = configRecord.config;
+      const rpcFresh = snapshot.sources.rpc.ok && !snapshot.stale;
+
+      // 无论总开关是否开启，有新鲜官方 CR 轮次时始终维护上一轮基线，防止开关重开瞬间误报陈旧跨天轮次
+      const crVal = snapshot.protocol.cappedCr;
+      const crRoundId = snapshot.protocol.cappedCrRoundId;
+      let crRoundChanged: { prev: LastCrRoundMeta; curr: LastCrRoundMeta } | null = null;
+      if (rpcFresh && crVal !== null && crVal > 0 && crRoundId) {
+        const currMeta: LastCrRoundMeta = { roundId: crRoundId, cr: crVal, updatedAt: snapshot.protocol.cappedCrUpdatedAt };
+        if (!lastCrRound) {
+          persistLastCrRound(currMeta, at);
+        } else if (lastCrRound.roundId !== crRoundId) {
+          let isNewer = true;
+          try {
+            isNewer = BigInt(crRoundId) > BigInt(lastCrRound.roundId);
+          } catch {
+            isNewer = true;
+          }
+          if (isNewer) {
+            crRoundChanged = { prev: lastCrRound, curr: currMeta };
+            persistLastCrRound(currMeta, at);
+          }
+        }
+      }
+
+      if (!cfg.enabled) return;
+
+      const cooldownMs = cfg.cooldownMinutes * 60_000;
+      const h = cfg.hysteresisPct;
+      const ctx = buildPriceContext(snapshot);
+
+      // 无新块时也裁剪 5 分钟砸盘窗口并允许滑出后重武装
+      if (cfg.dump5mApxUsd !== null) {
+        const stats = windowStats(at);
+        if (stats.soldApxUsd <= cfg.dump5mApxUsd * 0.5) {
+          rearmKey('apx_dump_window', at);
+        }
+      }
+
+      // 11. 主网 ETH RPC 数据源持续异常或过期 >= 5 分钟
+      if (cfg.sourceStaleEnabled) {
+        if (!rpcFresh) {
+          if (rpcProblemSince === null) rpcProblemSince = at;
+          const outageMs = at - rpcProblemSince;
+          evaluateStateRule({
+            ruleKey: 'source_stale',
+            kind: 'source_stale',
+            severity: 'warning',
+            triggered: outageMs >= APYX_SOURCE_STALE_ALERT_MS,
+            rearm: false,
+            value: roundDigits(outageMs / 60_000, 1),
+            threshold: Math.round(APYX_SOURCE_STALE_ALERT_MS / 60_000),
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · ETH RPC 异常】主网链上采集已连续异常/过期 ${(outageMs / 60_000).toFixed(1)} 分钟（原因：${snapshot.sources.rpc.error ?? '快照过期'}），期间链上脱锚与砸盘检测暂停（${formatAlertTimeBj(at)}）`,
+          });
+        } else {
+          rpcProblemSince = null;
+          evaluateStateRule({
+            ruleKey: 'source_stale',
+            kind: 'source_stale',
+            severity: 'info',
+            triggered: false,
+            rearm: true,
+            value: 0,
+            threshold: Math.round(APYX_SOURCE_STALE_ALERT_MS / 60_000),
+            cooldownMs,
+            at,
+            message: '',
+            recoveryMessage: `【Apyx 监控 · ETH RPC 已恢复】主网链上采集恢复正常（区块 #${snapshot.blockNumber ?? '--'}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      } else {
+        rpcProblemSince = null;
+      }
+
+      // 后续链上与价差规则均要求 ETH RPC 快照新鲜，严防过期缓存误报（D2/L049）
+      if (!rpcFresh) return;
+
+      const apxPoolVerified = snapshot.curves.apxUsdc.coinsVerified;
+      const apyPoolVerified = snapshot.curves.apyApx.coinsVerified;
+      const strcFresh = snapshot.sources.strc.ok && snapshot.strc.markPrice !== null;
+
+      // 3 & 4. apxUSD 偏离全天候实时理论 CR（折价 / 溢价双独立阈值）
+      const liveDiff = snapshot.ratios.apxToEstimatedCrDiscountPct;
+      if (apxPoolVerified && strcFresh && liveDiff !== null && snapshot.protocol.estimatedLiveCr !== null) {
+        const capHint = snapshot.protocol.cappedCrAtCap ? '（注：官方 CR 处于 1.00 封顶，理论折算偏保守）' : '';
+        if (cfg.liveCrDiscountPct !== null) {
+          const discount = roundDigits(-liveDiff, 2);
+          const rearmAt = Math.max(0, roundDigits(cfg.liveCrDiscountPct - h, 2));
+          evaluateStateRule({
+            ruleKey: 'live_cr_discount',
+            kind: 'live_cr_discount',
+            severity: discount >= cfg.liveCrDiscountPct * 1.5 ? 'critical' : 'warning',
+            triggered: discount >= cfg.liveCrDiscountPct,
+            rearm: discount <= rearmAt && discount < cfg.liveCrDiscountPct,
+            value: discount,
+            threshold: cfg.liveCrDiscountPct,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · 低于实时 CR 超阈】apxUSD 相对实时理论 CR 折价 ${discount.toFixed(2)}%（阈值 ≥ ${cfg.liveCrDiscountPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（vs 预言机 ${fmtSignedPct(snapshot.strc.perpVsOraclePct)}）${capHint}（${formatAlertTimeBj(at)}）`,
+            recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 相对实时理论 CR ${formatDiscountRecovery(discount, rearmAt)}｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+
+        if (cfg.liveCrPremiumPct !== null) {
+          const premium = roundDigits(liveDiff, 2);
+          const rearmAt = Math.max(0, roundDigits(cfg.liveCrPremiumPct - h, 2));
+          evaluateStateRule({
+            ruleKey: 'live_cr_premium',
+            kind: 'live_cr_premium',
+            severity: 'info',
+            triggered: premium >= cfg.liveCrPremiumPct,
+            rearm: premium <= rearmAt && premium < cfg.liveCrPremiumPct,
+            value: premium,
+            threshold: cfg.liveCrPremiumPct,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · 高于实时 CR 超阈】apxUSD 相对实时理论 CR 溢价 +${premium.toFixed(2)}%（阈值 ≥ +${cfg.liveCrPremiumPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（vs 预言机 ${fmtSignedPct(snapshot.strc.perpVsOraclePct)}）${capHint}（${formatAlertTimeBj(at)}）`,
+            recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 相对实时理论 CR 溢价已回落至 ${fmtSignedPct(liveDiff)}（恢复线 ≤ +${rearmAt}%）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      }
+
+      // 5. apxUSD 相对官方 Capped CR 脱锚折价（不依赖 STRC，STRC 不可用时仍保底）
+      const cappedDiff = snapshot.ratios.apxToCrDiscountPct;
+      if (apxPoolVerified && cfg.cappedCrDiscountPct !== null && cappedDiff !== null) {
+        const discount = roundDigits(-cappedDiff, 2);
+        const rearmAt = Math.max(0, roundDigits(cfg.cappedCrDiscountPct - h, 2));
+        evaluateStateRule({
+          ruleKey: 'capped_cr_discount',
+          kind: 'capped_cr_discount',
+          severity: discount >= Math.max(cfg.cappedCrDiscountPct * 1.3, 8) ? 'critical' : 'warning',
+          triggered: discount >= cfg.cappedCrDiscountPct,
+          rearm: discount <= rearmAt && discount < cfg.cappedCrDiscountPct,
+          value: discount,
+          threshold: cfg.cappedCrDiscountPct,
+          cooldownMs,
+          at,
+          message: `【Apyx 监控 · 相对官方 CR 脱锚】apxUSD / Capped CR = ${fmtRatio(snapshot.ratios.apxToCr)}（折价 ${discount.toFixed(2)}%，阈值 ≥ ${cfg.cappedCrDiscountPct}%）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 相对官方 CR ${formatDiscountRecovery(discount, rearmAt)}｜${ctx}（${formatAlertTimeBj(at)}）`,
+        });
+      }
+
+      // 6. 官方 Capped CR 跌破下限（注意封顶于 1.00，重武装线最高 0.9999 防永久锁死）
+      if (cfg.cappedCrFloor !== null && crVal !== null) {
+        const rearmCr = Math.min(0.9999, roundDigits(cfg.cappedCrFloor + h / 100, 5));
+        evaluateStateRule({
+          ruleKey: 'cr_floor',
+          kind: 'cr_floor',
+          severity: 'critical',
+          triggered: crVal <= cfg.cappedCrFloor,
+          rearm: crVal >= rearmCr && crVal > cfg.cappedCrFloor,
+          value: crVal,
+          threshold: cfg.cappedCrFloor,
+          cooldownMs,
+          at,
+          message: `【Apyx 监控 · 官方 CR 跌破下限】Chainlink Capped CR 降至 ${fmtRatio(crVal, 6)}（≤ 下限 ${fmtRatio(cfg.cappedCrFloor, 4)}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          recoveryMessage: `【Apyx 监控 · 恢复】Chainlink Capped CR 已回升至 ${fmtRatio(crVal, 6)}（恢复线 ≥ ${fmtRatio(rearmCr, 4)}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+        });
+      }
+
+      // 7. 官方 Capped CR 单轮骤降（仅比对连续新轮次，按 roundId 天然去重）
+      if (cfg.crRoundDropPct !== null && crRoundChanged) {
+        const { prev, curr } = crRoundChanged;
+        const gapOk = prev.updatedAt === null || curr.updatedAt === null || curr.updatedAt - prev.updatedAt <= 7 * 86_400_000;
+        if (gapOk && prev.cr > 0) {
+          const dropPct = roundDigits(((prev.cr - curr.cr) / prev.cr) * 100, 2);
+          if (dropPct >= cfg.crRoundDropPct) {
+            dispatch({
+              at,
+              kind: 'cr_round_drop',
+              severity: dropPct >= cfg.crRoundDropPct * 2 ? 'critical' : 'warning',
+              value: dropPct,
+              threshold: cfg.crRoundDropPct,
+              message: `【Apyx 监控 · 官方 CR 单轮骤降】Chainlink Capped CR 由 ${fmtRatio(prev.cr, 6)} 降至 ${fmtRatio(curr.cr, 6)}（单轮跌 ${dropPct.toFixed(2)}%，阈值 ≥ ${cfg.crRoundDropPct}%）｜${ctx}（${formatAlertTimeBj(at)}）`,
+            });
+          }
+        }
+      }
+
+      // 8. apyUSD 相对 ERC-4626 金库净值折价
+      const apyVaultDiff = snapshot.ratios.apyToVaultDiscountPct;
+      if (apyPoolVerified && cfg.apyVaultDiscountPct !== null && apyVaultDiff !== null) {
+        const discount = roundDigits(-apyVaultDiff, 2);
+        const rearmAt = Math.max(0, roundDigits(cfg.apyVaultDiscountPct - h, 2));
+        evaluateStateRule({
+          ruleKey: 'apy_vault_discount',
+          kind: 'apy_vault_discount',
+          severity: discount >= cfg.apyVaultDiscountPct * 1.5 ? 'critical' : 'warning',
+          triggered: discount >= cfg.apyVaultDiscountPct,
+          rearm: discount <= rearmAt && discount < cfg.apyVaultDiscountPct,
+          value: discount,
+          threshold: cfg.apyVaultDiscountPct,
+          cooldownMs,
+          at,
+          message: `【Apyx 监控 · apyUSD 金库折价超阈】apyUSD / 金库净值 = ${fmtRatio(snapshot.ratios.apyToVault)}（折价 ${discount.toFixed(2)}%，阈值 ≥ ${cfg.apyVaultDiscountPct}%）｜Curve apyUSD/apxUSD ${fmtRatio(snapshot.curves.apyApx.spotMidPrice)} vs 金库净值 ${fmtRatio(snapshot.protocol.apyVaultRate)}｜综合相对官方 NAV ${fmtSignedPct(snapshot.ratios.apyToOfficialNavDiscountPct)}（${formatAlertTimeBj(at)}）`,
+          recoveryMessage: `【Apyx 监控 · 恢复】apyUSD 相对金库净值${formatDiscountRecovery(discount, rearmAt)}（${formatAlertTimeBj(at)}）`,
+        });
+      }
+
+      // 9. Curve apxUSD/USDC 池 USDC 占比过低（池子失衡 / 流动性枯竭）
+      const usdcShare = snapshot.curves.apxUsdc.quoteSharePct;
+      if (apxPoolVerified && cfg.curveUsdcShareMinPct !== null && usdcShare !== null) {
+        const rearmShare = Math.min(99, roundDigits(cfg.curveUsdcShareMinPct + h, 2));
+        evaluateStateRule({
+          ruleKey: 'curve_usdc_low',
+          kind: 'curve_usdc_low',
+          severity: usdcShare <= Math.min(cfg.curveUsdcShareMinPct * 0.6, 10) ? 'critical' : 'warning',
+          triggered: usdcShare <= cfg.curveUsdcShareMinPct,
+          rearm: usdcShare >= rearmShare && usdcShare > cfg.curveUsdcShareMinPct,
+          value: usdcShare,
+          threshold: cfg.curveUsdcShareMinPct,
+          cooldownMs,
+          at,
+          message: `【Apyx 监控 · Curve 池失衡】Curve apxUSD/USDC 池 USDC 占比降至 ${usdcShare.toFixed(2)}%（≤ 阈值 ${cfg.curveUsdcShareMinPct}%），当前余 ${fmtAmount(snapshot.curves.apxUsdc.quoteBalance)} USDC / ${fmtAmount(snapshot.curves.apxUsdc.baseBalance)} apxUSD｜${ctx}（${formatAlertTimeBj(at)}）`,
+          recoveryMessage: `【Apyx 监控 · 恢复】Curve apxUSD/USDC 池 USDC 占比已回升至 ${usdcShare.toFixed(2)}%（恢复线 ≥ ${rearmShare}%），当前余 ${fmtAmount(snapshot.curves.apxUsdc.quoteBalance)} USDC（${formatAlertTimeBj(at)}）`,
+        });
+      }
+
+      // 10. Morpho 核心池高利用率（按 marketId 独立追踪）
+      if (cfg.morphoUtilMaxPct !== null && snapshot.sources.morpho.ok) {
+        const rearmUtil = Math.max(0, roundDigits(cfg.morphoUtilMaxPct - h, 2));
+        for (const market of snapshot.morpho.markets) {
+          const coreLabel = CORE_MORPHO_MAP.get(market.marketId.toLowerCase());
+          if (!coreLabel || market.utilization === null || !Number.isFinite(market.utilization)) continue;
+          const utilPct = roundDigits(market.utilization * 100, 2);
+          const borrowApyText = market.borrowApy !== null ? `，借款年化 ${(market.borrowApy * 100).toFixed(2)}%` : '';
+          const liqText = market.liquidityAssets !== null ? `，可借余 ${fmtAmount(market.liquidityAssets)} ${market.loanSymbol}` : '';
+          evaluateStateRule({
+            ruleKey: `morpho_util_high:${market.marketId.toLowerCase()}`,
+            kind: 'morpho_util_high',
+            severity: utilPct >= 98 ? 'critical' : 'warning',
+            triggered: utilPct >= cfg.morphoUtilMaxPct,
+            rearm: utilPct <= rearmUtil && utilPct < cfg.morphoUtilMaxPct,
+            value: utilPct,
+            threshold: cfg.morphoUtilMaxPct,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · Morpho 高利用率】${coreLabel} 利用率升至 ${utilPct.toFixed(2)}%（≥ 阈值 ${cfg.morphoUtilMaxPct}%）${borrowApyText}${liqText}（${formatAlertTimeBj(at)}）`,
+            recoveryMessage: `【Apyx 监控 · 恢复】Morpho ${coreLabel} 利用率已回落至 ${utilPct.toFixed(2)}%（恢复线 ≤ ${rearmUtil}%）${liqText}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      }
+    },
+
+    summary(): ApyxAlertsSummary {
+      return {
+        enabled: configRecord.config.enabled,
+        activeRuleCount: countActiveApyxAlertRules(configRecord.config),
+        recentCount: memoryHistory.length,
+        swapScanOk: !this.needsSwapScan() || swapScanOk,
+      };
+    },
+
+    view(): ApyxAlertsView {
+      const stats = windowStats(now());
+      return {
+        storageAvailable: store.alertStorageAvailable(),
+        storageError: store.alertStorageError(),
+        robotAvailable: Boolean(robotName),
+        robotName,
+        revision: configRecord.revision,
+        updatedAt: configRecord.updatedAt,
+        config: { ...configRecord.config },
+        swapScan: {
+          active: this.needsSwapScan(),
+          ok: !this.needsSwapScan() || swapScanOk,
+          lastScannedBlock: swapCursor.lastBlock,
+          lastScanAt: swapScanAt,
+          window5mSoldApxUsd: stats.soldApxUsd,
+          window5mTxCount: stats.txCount,
+          truncated: swapScanTruncated,
+          error: swapScanError,
+        },
+        history: [...memoryHistory],
+      };
+    },
+
+    save(body: unknown): ApyxAlertsView {
+      if (!store.alertStorageAvailable()) {
+        throw new ContractError(503, 'storage_unavailable', store.alertStorageError() ?? 'apyx.sqlite 不可用，无法保存飞书监控设置');
+      }
+      const raw = exactKeys(body, ['expectedRevision', 'config']);
+      if (typeof raw.expectedRevision !== 'number' || !Number.isSafeInteger(raw.expectedRevision) || raw.expectedRevision < 0) {
+        throw new ContractError(400, 'invalid_value', 'expectedRevision 须为非负整数');
+      }
+      const next = parseApyxAlertConfig(raw.config);
+      const prev = configRecord.config;
+      const at = now();
+      configRecord = store.saveAlertConfig(next, raw.expectedRevision, at);
+
+      // 阈值变化时自动重武装对应规则（保留 lastTriggeredAt 冷却防瞬间刷屏）
+      if (prev.dump5mApxUsd !== next.dump5mApxUsd) rearmKey('apx_dump_window', at);
+      if (prev.liveCrDiscountPct !== next.liveCrDiscountPct) rearmKey('live_cr_discount', at);
+      if (prev.liveCrPremiumPct !== next.liveCrPremiumPct) rearmKey('live_cr_premium', at);
+      if (prev.cappedCrDiscountPct !== next.cappedCrDiscountPct) rearmKey('capped_cr_discount', at);
+      if (prev.cappedCrFloor !== next.cappedCrFloor) rearmKey('cr_floor', at);
+      if (prev.apyVaultDiscountPct !== next.apyVaultDiscountPct) rearmKey('apy_vault_discount', at);
+      if (prev.curveUsdcShareMinPct !== next.curveUsdcShareMinPct) rearmKey('curve_usdc_low', at);
+      if (prev.morphoUtilMaxPct !== next.morphoUtilMaxPct) {
+        for (const m of MORPHO_CORE_MARKETS) rearmKey(`morpho_util_high:${m.marketId.toLowerCase()}`, at);
+      }
+
+      if (prev.sourceStaleEnabled && !next.sourceStaleEnabled) rearmKey('source_stale', at);
+
+      const prevSwapOn = prev.enabled && (prev.dumpTxApxUsd !== null || prev.dump5mApxUsd !== null);
+      const nextSwapOn = next.enabled && (next.dumpTxApxUsd !== null || next.dump5mApxUsd !== null);
+      if (!prevSwapOn && nextSwapOn) {
+        // 新开启砸盘扫描：递增代次淘汰在途请求，清空旧块游标（保留已报 txHash），下轮从最新区块起扫
+        swapScanEpoch += 1;
+        swapCursor = { lastBlock: null, minScanBlock: null, reportedTxs: swapCursor.reportedTxs };
+        persistSwapCursor(at);
+        windowEntries = [];
+        windowTxSet.clear();
+        swapScanOk = true;
+        swapScanTruncated = false;
+        swapScanError = null;
+      } else if (!nextSwapOn) {
+        if (prevSwapOn) swapScanEpoch += 1;
+        windowEntries = [];
+        windowTxSet.clear();
+        swapScanOk = true;
+        swapScanTruncated = false;
+        swapScanError = null;
+      }
+
+      if (prev.enabled && !next.enabled) {
+        // 关闭总开关时静默重武装所有状态规则（保留冷却时间戳），避免后续重启监控补发陈旧恢复通知
+        rearmAllStateRules(at);
+      }
+
+      if (!next.enabled) {
+        rpcProblemSince = null;
+      }
+
+      if (prev.enabled !== next.enabled) {
+        onEnabledChange?.(next.enabled);
+      }
+      return this.view();
+    },
+
+    async testAlert(snapshot: ApyxSnapshotView | null): Promise<{ ok: true; robot: string; sentAt: number }> {
+      if (!sendTest || !robotName) {
+        throw new ContractError(400, 'no_robot', '未配置飞书告警机器人（secrets.json 中无 feishuMonitor / feishu）');
+      }
+      const at = now();
+      if (lastTestAt > 0 && at - lastTestAt < APYX_TEST_ALERT_COOLDOWN_MS) {
+        const wait = Math.ceil((APYX_TEST_ALERT_COOLDOWN_MS - (at - lastTestAt)) / 1_000);
+        throw new ContractError(429, 'rate_limited', `测试消息发送过于频繁，请 ${wait} 秒后再试`);
+      }
+      const priceCtx = snapshot ? buildPriceContext(snapshot) : '';
+      const stale = Boolean(snapshot && (snapshot.stale || !snapshot.sources.rpc.ok));
+      const ctx = priceCtx
+        ? `${stale ? '（注：当前链上快照已过期/异常，以下为缓存读数）' : ''}${priceCtx}`
+        : (stale ? '当前尚无可用链上读数（ETH RPC 异常）' : '尚未采集到首轮链上快照');
+      const statusText = configRecord.config.enabled
+        ? `监控已开启（${countActiveApyxAlertRules(configRecord.config)} 项规则激活）`
+        : '监控当前未开启（仅测试通道）';
+      const text = trimMessage(`【Apyx 监控 · 飞书测试】连接正常（${statusText}）｜${ctx}（${formatAlertTimeBj(at)}）`);
+      lastTestAt = at;
+      try {
+        await sendTest(text);
+      } catch (error) {
+        lastTestAt = 0;
+        throw new ContractError(502, 'feishu_failed', `测试消息发送失败：${errorSummary(error)}`);
+      }
+      return { ok: true, robot: robotName, sentAt: at };
+    },
+  };
+}

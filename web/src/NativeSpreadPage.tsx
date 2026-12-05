@@ -1,12 +1,14 @@
 import { ArrowLeftRight, ChevronDown, CircleAlert, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
 import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { Choice, JobsSection } from './OilPage.tsx';
+import { Choice, JobsSection } from './trading-shared.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+import './trading.css';
 import type { OilJob } from './oil-types.ts';
 import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, tradeRequests } from './trade-request-client.ts';
@@ -19,7 +21,7 @@ import {
 } from './native-spread-form.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, type SessionView } from './monitor-variational.ts';
-import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
+const VariationalSessionForm = lazy(() => import('./MonitorVariationalSession.tsx').then(m => ({ default: m.VariationalSessionForm })));
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
 import type { NativePairFunding, NativeSpreadFunding } from '../../src/native-spread/funding.ts';
@@ -893,7 +895,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
           {showVarSession ? '收起 Var token 配置' : varInfo?.configured ? '管理 Var token' : '配置 Var token'}
         </button>
       </div>
-      {showVarSession ? <VariationalSessionForm
+      {showVarSession ? <LazyBoundary what="Variational 会话配置" className="execution-message warning"><Suspense fallback={<p className="trading-footnote" role="status">正在加载 Variational 会话配置…</p>}><VariationalSessionForm
         id="native-spread-var-session"
         now={Date.now()}
         endpoints={NATIVE_VAR_SESSION_ENDPOINTS}
@@ -903,7 +905,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         onClose={closeVarSession}
         onSaved={onVarSessionChanged}
         onExpired={sessionExpired}
-      /> : null}
+      /></Suspense></LazyBoundary> : null}
     </section>
 
     {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} /> : null}

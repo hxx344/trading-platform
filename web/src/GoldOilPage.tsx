@@ -6,7 +6,7 @@ import { clock, label } from './labels.ts';
 import { ACTIVE_STATUSES, type OilSymbol, type OilVenue } from './oil-form.ts';
 import { DEFAULT_GOLDOIL_FORM, GOLDOIL_LABEL, GOLDOIL_SYMBOLS, LEG_FIELDS, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, HEDGE_TYPES, allowedOrderTypes, hedgeVenueFor, closeQuantities, describeGoldOilIntent, draftGoldOilLegs, goldOilFormToIntent, type GoldOilForm, type GoldOilHeld, type GoldOilIntent, type GoldOilSymbol } from './goldoil-form.ts';
 import { bookTitle, crossPairs, type CrossRow, type OilBook, type OilConfirmResult, type OilJob, type OilPreview, type OilState } from './oil-types.ts';
-import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, chased, type PositionsKind } from './OilPage.tsx';
+import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, chased, type PositionsKind } from './trading-shared.tsx';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource, type LiveResource } from './use-live-resource.ts';

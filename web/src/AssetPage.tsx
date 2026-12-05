@@ -6,18 +6,17 @@
 // are a status line under the alerts.
 import './asset.css';
 import { Check, ChevronRight, Eye, Info, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, TriangleAlert, X } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from './api.ts';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { newRequestId } from './request-ids.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { readFailure } from './live-resource.ts';
 import { AssetTrend } from './AssetTrend.tsx';
-import { CONNECTIONS_PATH, ConnectionsView, SIDE_EXCHANGES, pendingText } from './AssetConnections.tsx';
-import { CONNECTION_NAMES, type CardExchange } from './asset-connection-form.ts';
+import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, pendingText, type CardExchange } from './asset-connection-form.ts';
 import { startRefreshLoop } from './asset-refresh-loop.ts';
-import { IMPORT_PATH, ImportPanel } from './AssetImport.tsx';
-import { importGate } from './asset-import-gate.ts';
+import { IMPORT_PATH, importGate } from './asset-import-gate.ts';
 import { cnyShort, cultivation } from './asset-cultivation.ts';
 import { isExchangeMode, EXCHANGE_NAMES, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type HistoryRow } from '../../src/asset/views.ts';
 import type { Asset, Withdrawal } from '../../src/asset/types.ts';
@@ -25,6 +24,9 @@ import {
   IMPORT_COMMAND, badge, detailHeads, detailLine, detailNote, detailSubtitle, detailTitle, fullStamp, fxView, money, periodFxTitle, periodKind, periodSource,
   priceText, quantityText, stamp, staleRow, statusTone, zhMoney,
 } from './asset-format.ts';
+
+const ConnectionsView = lazy(() => import('./AssetConnections.tsx').then(m => ({ default: m.ConnectionsView })));
+const ImportPanel = lazy(() => import('./AssetImport.tsx').then(m => ({ default: m.ImportPanel })));
 
 export const ASSET_STATE_PATH = '/api/asset/state';
 export const ASSET_READ_TIMEOUT_MS = 10_000;
@@ -77,23 +79,25 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   // its refresh(), as here: the loop's enabled() is only asked on page events, its minute timer calls refresh). The panel
   // holds the gate while mounted, so leaving it any way resumes the syncs; the flag only says whether to show it.
   const [importOpen, setImportOpen] = useState(false), [gate] = useState(importGate);
-  const toggleImport = (open: boolean) => { setImportOpen(open); if (open) writer.clear(); };
+  const importOpenRef = useRef(importOpen);
+  importOpenRef.current = importOpen;
+  const toggleImport = (open: boolean) => { importOpenRef.current = open; setImportOpen(open); if (open) writer.clear(); };
   // The panel goes with the example notice (a workbench re-import made the ledger personal) and does not come back with it.
   const showsExample = ledger.data?.ledger?.dataKind === 'example';
-  useEffect(() => { if (!showsExample) setImportOpen(false); }, [showsExample]);
+  useEffect(() => { if (!showsExample) { importOpenRef.current = false; setImportOpen(false); } }, [showsExample]);
   // The workbench's startRefreshLoop: a sync every minute while the page is shown and online, and one when it comes back.
   const sync = useRef(writer.sync), stopSync = useRef(writer.stopSync);
   useEffect(() => { sync.current = writer.sync; stopSync.current = writer.stopSync; });
   useEffect(() => {
     if (!imported) return;
-    const loop = startRefreshLoop({ page: document, view: window, enabled: () => !document.hidden && navigator.onLine, onActivity: active => { if (!active) stopSync.current(); }, refresh: () => { if (!gate.held) void sync.current(false); } });
+    const loop = startRefreshLoop({ page: document, view: window, enabled: () => !document.hidden && navigator.onLine, onActivity: active => { if (!active) stopSync.current(); }, refresh: () => { if (!importOpenRef.current && !gate.held) void sync.current(false); } });
     return () => loop.stop();
   }, [imported, gate]);
 
-  const navigate = useCallback((next: View) => { setView(next); setImportOpen(false); if (next !== 'connections') setConnecting(null); window.scrollTo({ top: 0 }); }, []);
+  const navigate = useCallback((next: View) => { setView(next); importOpenRef.current = false; setImportOpen(false); if (next !== 'connections') setConnecting(null); window.scrollTo({ top: 0 }); }, []);
   const goHistory = useCallback(() => navigate('history'), [navigate]);
   const goWithdrawals = useCallback(() => navigate('withdrawals'), [navigate]);
-  const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
+  const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); importOpenRef.current = false; setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
   const onVarSessionChanged = useCallback(() => { void state.refresh(); void refreshLedger(); void refreshHistory(); }, [state.refresh, refreshLedger, refreshHistory]);
 
   const stateError = readFailure(state), ledgerError = readFailure(ledger);
@@ -128,7 +132,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   // The workbench's importNotice and its dialog (A-6), the dialog as a panel under the notice.
   const example = data?.ledger?.dataKind === 'example'
     ? <><div className="notice import-notice"><Info size={15} aria-hidden="true" /><div><strong>当前为示例数据，尚未导入你的原表</strong><p>这里的资产和金额是演示内容。导入原表后才会显示你的真实持仓和历史。</p></div><button type="button" className="button primary" disabled={writer.busy || importOpen} onClick={() => toggleImport(true)}>导入原表数据</button></div>
-      {importOpen ? <ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /> : null}</> : null;
+      {importOpen ? <LazyBoundary key="asset-import" what="原表导入面板" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载原表导入面板…" />}><ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /></Suspense></LazyBoundary> : null}</> : null;
   return <div className="asset-desk">
     <div className="ledger-head">
       <h1 className="ledger-title">资产账本</h1>
@@ -148,7 +152,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
           {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} historyError={readFailure(history)} version={version} example={example} writer={writer} onHistory={goHistory} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History history={history.data?.imported ? history.data : null} error={readFailure(history)} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
-            : <ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} />}
+            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </>}
     </div>

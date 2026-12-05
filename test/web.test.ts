@@ -1,7 +1,8 @@
 // The built page: what the loader accepts and refuses, how the server hands it out, and the page's request-id rule.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import ts from 'typescript';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -58,6 +59,20 @@ test('页面文件：仓库里的构建产物能通过同一检查', { skip: exi
   const app = loadWebApp();
   assert.ok(app.assets.size >= 2, '至少一个脚本和一个样式');
   assert.doesNotThrow(() => checkIndexHtml(app.index.toString('utf8')));
+});
+
+test('页面文件：资源数量达到 192 上限可加载，超过上限时拒绝', () => {
+  const okDir = fixture(dir => {
+    for (let i = 0; i < 190; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
+  });
+  try {
+    assert.equal(loadWebApp(okDir).assets.size, 192);
+  } finally {
+    rmSync(okDir, { recursive: true, force: true });
+  }
+  refused(dir => {
+    for (let i = 0; i < 191; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
+  }, /页面文件过多（193 个）/);
 });
 
 test('HTTP：构建出的页面与 /assets 须登录，页面 CSP 不放行内联脚本和样式', async () => {
@@ -286,4 +301,110 @@ test('设置页划转表单：秒与毫秒互换，非法或超出范围的秒�
   assert.deepEqual(transferBody({ ...draft, cooldownMs: '86400', checkIntervalMs: '3600' }), { config: { ...config, cooldownMs: 86_400_000, checkIntervalMs: 3_600_000 } });
   assert.deepEqual(transferChanges(config, { ...config, threshold: '20', checkIntervalMs: 10_000 }), ['差额门槛 10 → 20 USD1', '检查间隔 2.5 → 10 秒']);
   assert.deepEqual(transferChanges(config, config), []);
+});
+
+const REPO_ROOT = join(import.meta.dirname, '..');
+const readWebSrc = (rel: string): string => readFileSync(join(REPO_ROOT, 'web', 'src', rel), 'utf8');
+const staticModuleImports = (source: string): string[] => {
+  const file = ts.createSourceFile('entry.tsx', source, ts.ScriptTarget.Latest);
+  const specs: string[] = [];
+  for (const node of file.statements) {
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteralLike(node.moduleSpecifier) || node.importClause?.isTypeOnly) continue;
+    const named = node.importClause?.namedBindings;
+    const hasValueBinding = !node.importClause || Boolean(node.importClause.name)
+      || (named && ts.isNamespaceImport(named))
+      || (named && ts.isNamedImports(named) && named.elements.some(el => !el.isTypeOnly));
+    if (hasValueBinding) specs.push(node.moduleSpecifier.text);
+  }
+  return specs;
+};
+const builtAssetImports = (assetText: string): string[] => {
+  const deps = new Set<string>();
+  for (const m of assetText.matchAll(/import\s*(?:\{[^}]*\}|[^;"\n]+)\s*from"\.\/([^"]+\.js)"|import"\.\/([^"]+\.js)"/g)) {
+    const file = m[1] ?? m[2];
+    if (file) deps.add(file);
+  }
+  return [...deps];
+};
+
+test('分包与公共提取：trading-shared 不含样式与原油专属代码，双腿页面解除对 OilPage 强依赖且各懒加载入口只保留类型/动态引用', () => {
+  const shared = readWebSrc('trading-shared.tsx');
+  assert.doesNotMatch(shared, /\.css['"]/, 'trading-shared.tsx 不应直接引入 CSS');
+  for (const oilOnly of ['OIL_STATE_PATH', 'OIL_POSITIONS', 'BZUSDT', 'CLUSDT']) {
+    assert.ok(!shared.includes(oilOnly), `trading-shared.tsx 不应包含原油专属标识：${oilOnly}`);
+  }
+
+  for (const file of ['OilPage.tsx', 'HynixPage.tsx', 'GoldOilPage.tsx', 'NativeSpreadPage.tsx']) {
+    assert.ok(staticModuleImports(readWebSrc(file)).includes('./trading.css'), `${file} 须显式引入 trading.css`);
+  }
+  for (const file of ['HynixPage.tsx', 'HynixBalance.tsx', 'GoldOilPage.tsx', 'NativeSpreadPage.tsx']) {
+    const imports = staticModuleImports(readWebSrc(file));
+    assert.ok(!imports.includes('./OilPage.tsx'), `${file} 不得静态依赖 OilPage.tsx`);
+  }
+
+  const cases: { file: string; forbiddenStatic: string[]; requiredDynamic: string[] }[] = [
+    { file: 'OilPage.tsx', forbiddenStatic: ['./OilRules.tsx', './OilPnl.tsx'], requiredDynamic: ['./OilRules.tsx', './OilPnl.tsx'] },
+    { file: 'HynixPage.tsx', forbiddenStatic: ['./OilPage.tsx', './OilRules.tsx'], requiredDynamic: ['./OilRules.tsx'] },
+    { file: 'NativeSpreadPage.tsx', forbiddenStatic: ['./OilPage.tsx', './MonitorVariationalSession.tsx'], requiredDynamic: ['./MonitorVariationalSession.tsx'] },
+    { file: 'crossex/CrossexPage.tsx', forbiddenStatic: ['./TradingTerminal.tsx', './ManualHedgePanel.tsx', './HistoryPanel.tsx', './SettingsForm.tsx', './TradeReview.tsx'], requiredDynamic: ['./TradingTerminal.tsx', './ManualHedgePanel.tsx', './HistoryPanel.tsx', './SettingsForm.tsx', './TradeReview.tsx'] },
+    { file: 'OptionsPage.tsx', forbiddenStatic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'], requiredDynamic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'] },
+    { file: 'MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualCrossExSettings.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualCrossExSettings.tsx', './PerpetualPreferencesTransfer.tsx'] },
+    { file: 'AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
+  ];
+
+  for (const item of cases) {
+    const src = readWebSrc(item.file);
+    const imports = staticModuleImports(src);
+    for (const mod of item.forbiddenStatic) {
+      assert.ok(!imports.includes(mod), `${item.file} 不应存在静态值导入：${mod}`);
+    }
+    for (const mod of item.requiredDynamic) {
+      assert.ok(src.includes(`import('${mod}')`), `${item.file} 须按需动态导入：${mod}`);
+    }
+    assert.ok(src.includes('LazyBoundary') && src.includes('Suspense'), `${item.file} 须为懒加载面板包上 LazyBoundary 与 Suspense`);
+  }
+
+  const optionsSrc = readWebSrc('OptionsPage.tsx');
+  assert.match(optionsSrc, /OptionsPerformance\.tsx[^\r\n]*memo\(m\.PerformancePane\)/);
+  assert.match(optionsSrc, /OptionsIv\.tsx[^\r\n]*memo\(m\.IvPane\)/);
+  assert.doesNotMatch(optionsSrc, /OptionsRfq\.tsx[^\r\n]*memo\(/, 'OptionsRfq 含 2 秒/过期时间渲染，不应套 memo');
+  const perpSrc = readWebSrc('MonitorPerpetual.tsx');
+  assert.ok(perpSrc.includes('toolsVisited'), 'MonitorPerpetual 折叠工具区须按 toolsVisited 延后挂载');
+});
+
+test('构建产物分包：目标页面静态依赖不包含已拆出的懒加载与重型子模块', { skip: existsSync(join(WEB_DIST, 'assets')) ? false : '未构建（pnpm build:web）' }, () => {
+  const assetDir = join(WEB_DIST, 'assets');
+  const jsFiles = readdirSync(assetDir).filter(name => name.endsWith('.js'));
+  const findChunk = (prefix: string): string => {
+    const found = jsFiles.find(name => name.startsWith(prefix));
+    assert.ok(found, `缺少构建分包：${prefix}*.js`);
+    return found;
+  };
+  const checkIsolation = (entryPrefix: string, forbiddenPrefixes: string[]): void => {
+    const entry = findChunk(entryPrefix);
+    const visited = new Set<string>([entry]);
+    const queue = [entry];
+    const reachable: string[] = [];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const dep of builtAssetImports(readFileSync(join(assetDir, current), 'utf8'))) {
+        if (visited.has(dep)) continue;
+        visited.add(dep);
+        reachable.push(dep);
+        queue.push(dep);
+      }
+    }
+    for (const forbidden of forbiddenPrefixes) {
+      assert.ok(!reachable.some(dep => dep.startsWith(forbidden)), `${entry} 静态依赖传递图不应包含 ${forbidden}*：实际 [${reachable.join(', ')}]`);
+    }
+  };
+
+  checkIsolation('NativeSpreadPage-', ['OilPage-', 'MonitorVariationalSession-']);
+  checkIsolation('HynixPage-', ['OilPage-', 'OilRules-']);
+  checkIsolation('GoldOilPage-', ['OilPage-']);
+  checkIsolation('OilPage-', ['OilRules-', 'OilPnl-']);
+  checkIsolation('OptionsPage-', ['crypto-', 'OptionsRfq-', 'OptionsIv-', 'OptionsPerformance-']);
+  checkIsolation('CrossexPage-', ['TradingTerminal-', 'ManualHedgePanel-', 'HistoryPanel-', 'SettingsForm-', 'TradeReview-']);
+  checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualCrossExSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
+  checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
 });

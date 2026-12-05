@@ -2,14 +2,14 @@ import { Activity, Bell, Star, ChevronDown, ChevronLeft, ChevronRight, RefreshCw
 import { Fragment, lazy, Suspense, useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 // perpetual.css first: the detail components' own styles load after it, as in the workbench (they are lazy chunks there).
 import './perpetual.css';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { usePerpetualFeed } from './use-perpetual-feed.ts';
 import { usePerpetualFx } from './use-perpetual-fx.ts';
 import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
 import { usePerpetualQuality } from './use-perpetual-quality.ts';
-import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey } from '../../src/vendor/perpetual-quality.ts';
-import { QualityCell, QualityEvidence } from './PerpetualQuality.tsx';
+import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey, type OpportunityQuality } from '../../src/vendor/perpetual-quality.ts';
 import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { ScannerRangeFilters } from './PerpetualScannerFilters.tsx';
 import { createScannerDataPairSelector, scannerDataHistoryForPair } from '../../src/vendor/perpetual-scanner-data.ts';
@@ -19,11 +19,7 @@ import { nextScannerSort, parseScannerSort, scannerSortRequirements, sortScanner
 import { DEFAULT_CAPITAL_ASSUMPTIONS, normalizeCapitalAssumptions, parseCapitalAssumptions, type CapitalAssumptions } from '../../src/vendor/capital-metrics.mjs';
 import { defaultQualityBudget, parseQualityBudget } from '../../src/vendor/perpetual-fees.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
-import PerpetualFeeSettings from './PerpetualFeeSettings.tsx';
 import { NativeSpreadImportButton, type NativeSpreadImportOptions } from './NativeSpreadImportButton.tsx';
-import { PerpetualExecution } from './PerpetualExecution.tsx';
-import PerpetualExit from './PerpetualExit.tsx';
-import PerpetualManualPairs from './PerpetualManualPairs.tsx';
 import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
 import { perpetualWorkspaceLink, withoutMonitorLink, type PerpetualWorkspace } from './monitor-link.ts';
 import { visiblePerpetualSnapshot, classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRankingSelector, defaultPerpetualFilters, normalizedFunding8h, parsePerpetualPreferences, perpetualSpreadKey, quotePriceTime, type PerpetualFilters, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
@@ -32,15 +28,28 @@ import { SCANNER_CATEGORIES, SCANNER_COLUMNS, annualizedFundingPercent, defaultS
 import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, ScannerMenu, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
 import { CrossExImportButton, type CrossExImportOptions } from './CrossExImportButton.tsx';
 import { usePerpetualCrossExSettings, type PerpetualCrossExController } from './use-perpetual-crossex-settings.ts';
-import PerpetualCrossExSettings from './PerpetualCrossExSettings.tsx';
 import PerpetualPushToggle from './PerpetualPushToggle.tsx';
 import { filterCrossExRanking, spotTransferPairEvidence, spotTransferPairState } from '../../src/vendor/perpetual-crossex-eligibility.ts';
-import PerpetualPreferencesTransfer from './PerpetualPreferencesTransfer.tsx';
 import { RelatedPositions } from './MonitorRelated.tsx';
 import { groupScannerRows, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, type ScannerRowGroup, formatBreakEvenHours, formatRunDuration, fundingStabilityView, normalizeScannerPrincipal, parseScannerPrincipal } from './perpetual-scanner.ts';
 
 const PerpetualHealth = lazy(() => import('./PerpetualHealth.tsx'));
 const PerpetualAlerts = lazy(() => import('./PerpetualAlerts.tsx'));
+const QualityEvidence = lazy(() => import('./PerpetualQuality.tsx').then(m => ({ default: m.QualityEvidence })));
+const PerpetualFeeSettings = lazy(() => import('./PerpetualFeeSettings.tsx'));
+const PerpetualExecution = lazy(() => import('./PerpetualExecution.tsx').then(m => ({ default: m.PerpetualExecution })));
+const PerpetualExit = lazy(() => import('./PerpetualExit.tsx'));
+const PerpetualManualPairs = lazy(() => import('./PerpetualManualPairs.tsx'));
+const PerpetualCrossExSettings = lazy(() => import('./PerpetualCrossExSettings.tsx'));
+const PerpetualPreferencesTransfer = lazy(() => import('./PerpetualPreferencesTransfer.tsx'));
+
+function QualityCell({ quality, pairLabel, onInspect }: { quality: OpportunityQuality; pairLabel: string; onInspect: () => void }) {
+  return <button type="button" className={`perp-quality-grade ${quality.grade}`} aria-label={`查看 ${pairLabel} 聚合质量依据：${quality.label}${quality.score === null ? "" : `，${quality.score} 分`}，数据覆盖 ${quality.coverage}%`} onClick={onInspect}>
+    <strong>{quality.label}<b>{quality.score === null ? "—" : quality.score}<small>{quality.score === null ? "" : "/100"}</small></b></strong>
+    <span>数据覆盖 {quality.coverage}%</span>
+    <span className="perp-quality-signals">{Object.entries(quality.profiles).map(([key, profile]) => <span key={key} className={profile.status} title={profile.detail}>{profile.label}</span>)}</span>
+  </button>;
+}
 // Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
 type DetailTab = "execution" | "quality" | "exit" | "quotes";
 
@@ -188,6 +197,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
   const ranges = useMemo(() => compileScannerRanges(rangeInputs), [rangeInputs]);
   const quoteRanges = useMemo(() => compileScannerRanges(parseScannerRangeInputs({ spread: rangeInputs.spread, fundingSpread: rangeInputs.fundingSpread, annualized: rangeInputs.annualized })), [rangeInputs.spread, rangeInputs.fundingSpread, rangeInputs.annualized]);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [toolsVisited, setToolsVisited] = useState(false);
   const visibleColumns = useMemo(() => SCANNER_COLUMNS.filter(column => scanner.columns.includes(column.id)), [scanner.columns]);
   const categorySet = useMemo(() => new Set(scanner.categories), [scanner.categories]);
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
@@ -509,13 +519,14 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
   function resetFilters() { setHubPair({}); clearRanges(); setScanner(previous => ({ ...previous, categories: defaultScannerPreferences.categories })); updateFilters({ ...defaultPerpetualFilters, favorites: filters.favorites, favoritePairs: filters.favoritePairs, blockedPairs: filters.blockedPairs }); }
   function blockPair(row: PerpetualSpread) { updateFilters({ blockedPairs: [...new Set([...(filters.blockedPairs ?? []), perpetualSpreadKey(row)])].slice(-1000) }); }
   function openTool(tool: "health" | "alerts") {
+    setToolsVisited(true);
     setToolsOpen(true);
     if (tool === "health") setHealthOpen(true);
     else { setAlertsVisited(true); setAlertsOpen(true); }
     requestAnimationFrame(() => document.getElementById(tool === "health" ? "perpetual-health-region" : "perpetual-alert-region")?.scrollIntoView({ behavior: "auto", block: "nearest" }));
   }
   function configureAlert(row: PerpetualSpread) {
-    setToolsOpen(true); setAlertPair(row); setAlertsVisited(true); setAlertsOpen(true);
+    setToolsVisited(true); setToolsOpen(true); setAlertPair(row); setAlertsVisited(true); setAlertsOpen(true);
     requestAnimationFrame(() => document.getElementById("perpetual-alert-region")?.scrollIntoView({ behavior: "auto", block: "nearest" }));
   }
 
@@ -548,8 +559,8 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
       history.pushState(null, '', url);
       window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }}>原生跨所套利</a><button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
-    {workspace === "funding-ranking" ? <Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense>
-      : workspace === "positions" ? <Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense> : workspace === "chart" ? chartSelection ? <Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={visibleData} active={marketActive && Boolean(crossex.data) && !crossex.error} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={crossex.error || problem}/></Suspense> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
+    {workspace === "funding-ranking" ? <LazyBoundary key="funding-ranking" what="资金费率排行" className="perp-notice"><Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense></LazyBoundary>
+      : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={visibleData} active={marketActive && Boolean(crossex.data) && !crossex.error} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={crossex.error || problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
     <div className="scanner-toolbar">
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
         <button type="button" aria-pressed={view === "rank" && !fundingSort} onClick={() => changeOpportunityMode(false)}>价格套利</button>
@@ -667,9 +678,9 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
           <div className="perp-inspection-bar"><p role="status"><strong>行情已暂停</strong> · 保留 {stamp(data?.generatedAt)} 的排名与报价{now - row.updatedAt > (data?.staleAfterMs ?? 30_000) ? " · 报价已过期，仅供核对" : ""}</p><button type="button" onClick={() => setInspection(null)}>收起并恢复</button></div>
           <div className="scanner-detail-evidence"><button type="button" className="perp-refresh" onClick={() => openChart(row)}>创建价差图表 · 资金费稳定度</button><SpotTransferEvidence row={row} settings={crossex} now={now}/><DelistingNotice quote={row.long} now={now}/><DelistingNotice quote={row.short} now={now}/><FundingHistory long={fundingHistoryReport?.legs[`${row.long.exchange}:${row.long.symbol}`]} short={fundingHistoryReport?.legs[`${row.short.exchange}:${row.short.symbol}`]} now={now}/><p>所需资本 {rowCapital.capitalPercent === null ? "—" : `${rowCapital.capitalPercent.toFixed(1)}%`} 多腿名义 · ROC（{capitalAssumptions.holdingHours}h）{scannerPercent(rowRoc.rocPercent, 2)} · 资金费年化 ROC {scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}{rowRoc.reason ? ` · ${rowRoc.reason}` : ""}</p>{fundingScenario ? <p>未来 24h 资金费 {percent(fundingScenario.fundingPercent, 4)} · 未来 24h 扣费后 {percent(fundingScenario.estimatedNetPercent, 4)}{fundingScenario.reasons.length ? ` · ${fundingScenario.reasons[0]}` : ""}</p> : null}</div>
           <div className="perp-detail-navigation"><div role="tablist" aria-label="组合详情" onKeyDown={event => { const tabs: DetailTab[] = ["execution", "quality", "exit", "quotes"]; const index = tabs.indexOf(detailTab); const next = event.key === "ArrowRight" ? tabs[(index + 1) % tabs.length] : event.key === "ArrowLeft" ? tabs[(index + tabs.length - 1) % tabs.length] : event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[tabs.length - 1] : null; if (next) { event.preventDefault(); setDetailTab(next); document.getElementById(`${detailId}-tab-${next}`)?.focus(); } }}>{([{ id: "execution", label: "成交与持有" }, { id: "quality", label: "质量依据" }, { id: "exit", label: "平仓与跟踪" }, { id: "quotes", label: "各平台报价" }] as const).map(tab => <button type="button" role="tab" key={tab.id} id={`${detailId}-tab-${tab.id}`} aria-selected={detailTab === tab.id} tabIndex={detailTab === tab.id ? 0 : -1} aria-controls={`${detailId}-content`} onClick={() => setDetailTab(tab.id)}>{tab.label}</button>)}</div><div className="perp-detail-actions"><CrossExImportButton row={row} pairLabel={pairLabel} options={importOptions} readNow={readNow}/><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow}/><button type="button" onClick={() => configureAlert(row)}><Bell size={13}/>{fundingSort ? "设置价差提醒" : "设置提醒"}</button><button type="button" onClick={() => blockPair(row)}><X size={13}/>屏蔽组合</button></div></div>
-          <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${detailTab}`} className="perp-detail-content"><Suspense fallback={<p role="status">正在加载组合详情…</p>}>
+          <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${detailTab}`} className="perp-detail-content"><LazyBoundary key={`${rowKey}:${detailTab}`} what="组合详情" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合详情…</p>}>
             {detailTab === "execution" ? <><PerpetualExecution onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/><PerpetualTrend history={history} now={now} crossCurrency={row.crossCurrency}/></> : detailTab === "quality" ? <QualityEvidence row={row} report={qualityReport} quality={quality} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/> : detailTab === "exit" ? <PerpetualExit onExpired={onExpired} long={row.long} short={row.short} budget={qualityBudget} active={opportunitiesActive} now={now} onRegistered={() => { leaveChart("positions"); document.getElementById("perp-positions-tab")?.focus(); }}/> : <QuoteDetails crossex={crossex} quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/>}
-          </Suspense></div>
+          </Suspense></LazyBoundary></div>
         </td></tr> : null}{openPageGroup && rowKey === lastShownKey && openPageGroup.others.length > shownChildren ? <tr className="scanner-group-more"><td colSpan={visibleColumns.length + 3}>
           <span>{openPageGroup.base} 还有 {openPageGroup.others.length - shownChildren} 个组合未显示：每页最多同时读取 {SCANNER_ROW_BUDGET} 个组合的历史与指标。</span>
           {filters.search !== openPageGroup.base ? <button type="button" onClick={() => { const base = openPageGroup.base; updateFilters({ search: base }); setOpenGroup(base); }}>只看 {openPageGroup.base}</button> : <button type="button" onClick={toggleGrouping}>关闭聚合后翻页查看</button>}
@@ -679,7 +690,7 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
     </div>}
     <div className="perp-pagination"><span>{totalItems ? `${(visiblePage - 1) * itemPageSize + 1}–${Math.min(visiblePage * itemPageSize, totalItems)} / ${totalItems} ${view === "rank" ? groups ? "币种" : "组合" : "报价"}` : `0 ${view === "rank" ? groups ? "币种" : "组合" : "报价"}`}<small>每页 {itemPageSize} {groups ? "个币种" : "条"}{groups ? ` · 共 ${ranking.length} 组合` : ""}</small></span><div><button type="button" aria-label="上一页" disabled={visiblePage <= 1} onClick={() => changePage(visiblePage - 1)}><ChevronLeft size={16}/></button><span>{visiblePage} / {totalPages}</span><button type="button" aria-label="下一页" disabled={visiblePage >= totalPages} onClick={() => changePage(visiblePage + 1)}><ChevronRight size={16}/></button></div></div>
     {view === "rank" ? <p className="scanner-data-note">点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，历史每 5 分钟更新，首次回补期间显示采集状态。展开组合可查看双腿累计与成本估算。</p> : null}
-    <details className="scanner-tools" open={toolsOpen} onToggle={event => setToolsOpen(event.currentTarget.open)}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
+    <details className="scanner-tools" open={toolsOpen} onToggle={event => { const open = event.currentTarget.open; setToolsOpen(open); if (open) setToolsVisited(true); }}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
       <details className="scanner-advanced-filters"><summary>更多筛选与排序设置</summary>
         <div className="perp-filter-fields">
           <label>价差排序<select aria-label="价差排序" value={filters.sortBy ?? "gross"} onChange={event => updateFilters({ sortBy: event.target.value as PerpetualFilters["sortBy"] })}><option value="gross">毛价差从高到低</option><option value="net">净价差从高到低</option><option value="funding">资金费差从高到低 / 8h</option></select></label>
@@ -703,12 +714,12 @@ export function PerpetualPanel({ onExpired, crossExAvailable, nativeSpreadAvaila
         <button type="button" className="perp-tool-button" title="选择七所并按现货买卖汇率比较；模拟资格由 CrossEx 模块再次核对" onClick={() => { changeView("rank"); updateFilters({ exchanges: ["binance", "bybit", "okx", "gate", "kraken", "hyperliquid", "lighter"], crossCurrency: true, pairMode: "all", priceMode: "book", search: "", favoritesOnly: false, sortBy: "gross", minSpreadPercent: 0 }); }}>CrossEx 七所</button>
         <button type="button" className="perp-tool-button" title="仅筛选 Binance、Bybit、OKX 同计价币组合，对应原生跨所套利范围" onClick={() => { changeView("rank"); updateFilters({ exchanges: ["binance", "bybit", "okx"], crossCurrency: false, pairMode: "cex-cex", priceMode: "book", search: "", favoritesOnly: false, sortBy: "gross", minSpreadPercent: 0 }); }}>原生三所</button>
       </div>
-      <Suspense fallback={null}><PerpetualManualPairs onExpired={onExpired} snapshot={visibleData} mode={filters.priceMode} now={now} budget={qualityBudget} active={opportunitiesActive && toolsOpen} paused={paused}/></Suspense>
-      <div id="perpetual-health-region" hidden={!healthOpen}><Suspense fallback={<p role="status">正在加载报价健康…</p>}>{healthOpen ? <PerpetualHealth onExpired={onExpired} active={toolsOpen && healthOpen} defaultOpen/> : null}</Suspense></div>
-      <div id="perpetual-alert-region" hidden={!alertsOpen}><Suspense fallback={<p role="status">正在加载机会提醒…</p>}>{alertsVisited ? <PerpetualAlerts onExpired={onExpired} active={toolsOpen && alertsOpen} pair={alertPair} budget={qualityBudget} defaultOpen/> : null}</Suspense></div>
-      <PerpetualCrossExSettings settings={crossex} now={now}/>
-      <PerpetualPreferencesTransfer />
-      <PerpetualFeeSettings budget={qualityBudget} onChange={next => { setInspection(null); setQualityBudget(next); }}/>
+      {toolsVisited ? <LazyBoundary what="自选交易对管理" className="perp-notice"><Suspense fallback={<p role="status">正在加载自选交易对管理…</p>}><PerpetualManualPairs onExpired={onExpired} snapshot={visibleData} mode={filters.priceMode} now={now} budget={qualityBudget} active={opportunitiesActive && toolsOpen} paused={paused}/></Suspense></LazyBoundary> : null}
+      <div id="perpetual-health-region" hidden={!healthOpen}><LazyBoundary what="报价健康" className="perp-notice"><Suspense fallback={<p role="status">正在加载报价健康…</p>}>{healthOpen ? <PerpetualHealth onExpired={onExpired} active={toolsOpen && healthOpen} defaultOpen/> : null}</Suspense></LazyBoundary></div>
+      <div id="perpetual-alert-region" hidden={!alertsOpen}><LazyBoundary what="机会提醒" className="perp-notice"><Suspense fallback={<p role="status">正在加载机会提醒…</p>}>{alertsVisited ? <PerpetualAlerts onExpired={onExpired} active={toolsOpen && alertsOpen} pair={alertPair} budget={qualityBudget} defaultOpen/> : null}</Suspense></LazyBoundary></div>
+      {toolsVisited ? <LazyBoundary what="CrossEx 跨所资格设置" className="perp-notice"><Suspense fallback={<p role="status">正在加载 CrossEx 资格设置…</p>}><PerpetualCrossExSettings settings={crossex} now={now}/></Suspense></LazyBoundary> : null}
+      {toolsVisited ? <LazyBoundary what="配置导入与导出" className="perp-notice"><Suspense fallback={<p role="status">正在加载配置导入导出…</p>}><PerpetualPreferencesTransfer /></Suspense></LazyBoundary> : null}
+      {toolsVisited ? <LazyBoundary what="质量评分与成本设置" className="perp-notice"><Suspense fallback={<p role="status">正在加载质量评分设置…</p>}><PerpetualFeeSettings budget={qualityBudget} onChange={next => { setInspection(null); setQualityBudget(next); }}/></Suspense></LazyBoundary> : null}
       <p className="perp-quality-caption">{qualityLoading ? "质量资料更新中" : qualityReport ? `质量资料最近读取 ${stamp(qualityReport.generatedAt)}` : "质量资料采集中"} · {quoteQuality.stale} 条报价过期 / {quoteQuality.unavailable} 条暂缺</p>
       {qualityError || qualityReport?.error ? <p className="perp-quality-notice" role="status">{qualityError || qualityReport?.error}</p> : null}
     </div></details>

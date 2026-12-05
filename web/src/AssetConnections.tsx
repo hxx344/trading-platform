@@ -6,13 +6,12 @@ import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { newRequestId } from './request-ids.ts';
 import { money, stamp } from './asset-format.ts';
-import { CONNECTION_NAMES, connectionCredentials, type ConnectionExchange, type CardExchange, type DirectCardExchange, type BitgetMode } from './asset-connection-form.ts';
+import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, connectionCredentials, pendingText, type ConnectionExchange, type CardExchange, type DirectCardExchange, type BitgetMode } from './asset-connection-form.ts';
 import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
 import { ASSET_VAR_SESSION_ENDPOINTS } from './monitor-variational.ts';
 import type { AsterAccount, Ledger } from '../../src/asset/types.ts';
 import type { Writer } from './AssetPage.tsx';
 
-export const CONNECTIONS_PATH = '/api/asset/connections';
 export const CONNECTIONS_DELETE_PATH = '/api/asset/connections/delete';
 export const ASTER_ADD_PATH = '/api/asset/aster-accounts/add';
 export const ASTER_EDIT_PATH = '/api/asset/aster-accounts/edit';
@@ -21,8 +20,6 @@ const ASTER_LIMIT = 10;
 
 /** The exchanges with one connection each; Aster has its accounts panel instead. */
 const CARD_EXCHANGES = ['bybit', 'binance', 'okx', 'gate', 'bitget', 'variational', 'hyperliquid', 'rh-lighter'] as const satisfies readonly CardExchange[];
-/** The side panel's order, Aster included (dashboard.tsx 数据连接). */
-export const SIDE_EXCHANGES = ['bybit', 'binance', 'okx', 'gate', 'bitget', 'aster', 'variational', 'hyperliquid', 'rh-lighter'] as const satisfies readonly ConnectionExchange[];
 
 const DESCRIPTIONS: Record<CardExchange, string> = {
   bitget: '仅用于链上折价扫描，核验当前账户在所选网络的充值地址。',
@@ -55,12 +52,6 @@ const PANEL_HELP: Record<DirectCardExchange, string> = {
 
 const REGIONS = [['global', '国际站'], ['nl', '荷兰'], ['tr', '土耳其'], ['kz', '哈萨克斯坦'], ['ge', '格鲁吉亚'], ['ae', '阿联酋'], ['eu', '欧洲']] as const;
 const ADDRESS_PATTERN = '\\s*0x[0-9a-fA-F]{40}\\s*';
-
-/** The side panel's line for a connection that is not set up yet (dashboard.tsx 数据连接). */
-export function pendingText(exchange: ConnectionExchange): string {
-  if (exchange === 'bitget') return '待连接充值核验接口';
-  return exchange === 'variational' ? '待配置共享 Omni 会话' : exchange === 'hyperliquid' ? '待填写主账户地址' : exchange === 'rh-lighter' ? '待填写 L1 钱包地址' : exchange === 'gate' ? '待连接资产读取接口' : '待连接只读接口';
-}
 
 type Props = {
   connections: Ledger['connections'];

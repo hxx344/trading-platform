@@ -5,7 +5,7 @@ import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
 import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, contractName, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
-import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './OilPage.tsx';
+import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './trading-shared.tsx';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 
 // The H2 panel of the hynix page (docs/hynix.md section 7): each venue's two legs by USDT notional, the net exposure and

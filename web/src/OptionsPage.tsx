@@ -1,5 +1,6 @@
 import './options.css';
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -11,9 +12,11 @@ import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
-import { PerformancePane, type PerformanceChoice } from './OptionsPerformance.tsx';
-import { RfqPane } from './OptionsRfq.tsx';
-import { IvPane } from './OptionsIv.tsx';
+import type { PerformanceChoice } from './OptionsPerformance.tsx';
+
+const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));
+const RfqPane = lazy(() => import('./OptionsRfq.tsx').then(m => ({ default: m.RfqPane })));
+const IvPane = lazy(() => import('./OptionsIv.tsx').then(m => ({ default: memo(m.IvPane) })));
 
 // The options page follows the workbench Greeks desk (modules/greeks/app/static/index.html and app.js, 2f0593d): the
 // page header, five tabs (执行台, 持仓, 组合执行, 收益 in OptionsPerformance.tsx, 组合询价 in OptionsRfq.tsx), the alert strip, then the desk grid — strategy figures, the chain, the
@@ -481,7 +484,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     <main className="shell">
       {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} /> : null}
       {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
-      {activeTab === 'iv' ? <IvPane onExpired={onExpired} /> : shellPending ? <div className="empty">等待服务模块状态…</div> : activeTab === 'desk' ? <div className="tab-pane">
+      {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : activeTab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">
           <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(preview?.netCreditUsd)}</strong><small>每组策略</small></article>
           <article className="kpi"><span className="l">最大亏损</span><strong>{preview?.unboundedLoss ? '无上限' : money(preview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
@@ -542,7 +545,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <div className="subhead log-title">成交与手续费<span>FILLS</span></div>
           {data?.executions.length ? <div className="executions">{data.executions.map(item => <div className="execution-row" key={item.execId}><strong>{item.symbol}</strong><span>{item.side} {item.execQty.toFixed(4)} · {money(item.execPrice)}{item.chainPrice !== null ? ` · 链基准 ${item.chainPrice.toFixed(4)}` : ''} · {utcTime(item.execTime)}</span><span className="exec-fee">-{item.execFee.toFixed(6)} {item.feeCurrency}</span></div>)}</div> : <div className="executions empty">暂无成交记录</div>}
         </section>
-      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></div> : activeTab === 'rfq' ? <RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /> : <div className="tab-pane">
+      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div> : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : <div className="tab-pane">
         <section className="panel orders-panel" aria-label="组合执行" data-state={state.error ? 'stale' : 'ready'}>
           <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{state.error ? '刷新失败' : state.receivedAt ? `已同步 ${utcTime(state.receivedAt).slice(6)}` : '等待同步'}</span></div>
           <div className="orders-toolbar"><span>执行中 {activeTasks.length} 组 · 最近结束 {history.length} 组</span><span>前台每 {busy ? 1 : 5} 秒</span></div>

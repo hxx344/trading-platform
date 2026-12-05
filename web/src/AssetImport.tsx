@@ -9,9 +9,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { ImportReply, ImportSummary } from '../../src/asset/views.ts';
 import { money } from './asset-format.ts';
 import type { Writer } from './AssetPage.tsx';
-import type { ImportGate } from './asset-import-gate.ts';
+import { IMPORT_PATH, type ImportGate } from './asset-import-gate.ts';
 
-export const IMPORT_PATH = '/api/asset/import';
 /** The workbench's limit (lib/source-ledger.ts IMPORT_MAX_BYTES); the server refuses a larger body too. */
 export const IMPORT_MAX_BYTES = 5 * 1024 * 1024;
 /** Where install.sh puts the converter (under its install directory, TP_APP_DIR) and how it is run; the service never runs it. */

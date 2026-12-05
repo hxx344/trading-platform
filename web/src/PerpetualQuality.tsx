@@ -1,5 +1,5 @@
-// 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-panel.tsx（提交 c84ba27）的 QualityCell、PositioningOverviewCard、
-// QualityEvidence 三个组件（第 139–197 行）与它们用到的格式化常量（第 61–74 行）；只给两个组件加 export、改导入；本仓库面板文件已较长，单独成文件。
+// 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-panel.tsx（提交 c84ba27）的 PositioningOverviewCard 与
+// QualityEvidence 两个组件（第 139–197 行）与它们用到的格式化常量（第 61–74 行）；QualityCell 已保留在 MonitorPerpetual.tsx 以避免列表渲染静态依赖此重分块。
 import { ChevronDown } from "lucide-react";
 import { pairQualityHistory, type OpportunityQuality, type PerpetualQualityReport } from "../../src/vendor/perpetual-quality.ts";
 import type { PerpetualSpread } from "../../src/vendor/perpetual-spreads.ts";
@@ -16,14 +16,6 @@ const finite = (value: number | null | undefined): value is number => typeof val
 const share = (value: number | null | undefined, digits = 1) => finite(value) ? `${(value * 100).toFixed(digits)}%` : "—";
 const usd = (value: number | null | undefined) => finite(value) && value > 0 ? usdFormat.format(value) : "—";
 const deviation = (value: number | null | undefined) => finite(value) ? `${value.toFixed(4)} 百分点` : "—";
-
-export function QualityCell({ quality, pairLabel, onInspect }: { quality: OpportunityQuality; pairLabel: string; onInspect: () => void }) {
-  return <button type="button" className={`perp-quality-grade ${quality.grade}`} aria-label={`查看 ${pairLabel} 聚合质量依据：${quality.label}${quality.score === null ? "" : `，${quality.score} 分`}，数据覆盖 ${quality.coverage}%`} onClick={onInspect}>
-    <strong>{quality.label}<b>{quality.score === null ? "—" : quality.score}<small>{quality.score === null ? "" : "/100"}</small></b></strong>
-    <span>数据覆盖 {quality.coverage}%</span>
-    <span className="perp-quality-signals">{Object.entries(quality.profiles).map(([key, profile]) => <span key={key} className={profile.status} title={profile.detail}>{profile.label}</span>)}</span>
-  </button>;
-}
 
 function PositioningOverviewCard({ base, report, venues, now }: { base: string; report: PerpetualQualityReport | null; venues: Map<string, PerpetualExchange>; now: number }) {
   const overview = report?.positioningOverview?.[base];

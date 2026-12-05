@@ -1,5 +1,5 @@
 import { ArrowRightLeft, ChevronDown, LoaderCircle, RefreshCw } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
@@ -9,12 +9,14 @@ import { isFourLegPreview, type FourLegConfirmResult, type FourLegPreview } from
 import { bookTitle, crossPairs, type CrossRow, type HynixState, type OilBook, type OilConfirmResult, type OilJob, type OilPreview, type OilState } from './oil-types.ts';
 import { BalancePanel } from './HynixBalance.tsx';
 import { readBalance } from './hynix-balance.ts';
-import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, FourLegInputs, FourLegPreviewCard, chased, venuePairs, type PositionsKind } from './OilPage.tsx';
-import { OilRules } from './OilRules.tsx';
+import { ACCOUNT_MODE, ACTIVE_MS, Choice, IDLE_MS, JOB_STATUS, JobsSection, MARKET_MS, OIL_READ_TIMEOUT_MS, ORDER_TYPE, PositionsPanel, SyncLine, buys, errorText, hedgeNote, operation, staleness, statusOf, venueName, FourLegInputs, FourLegPreviewCard, chased, venuePairs, type PositionsKind } from './trading-shared.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { acceptedFourLegText, acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource, type LiveResource } from './use-live-resource.ts';
 import './trading.css';
+
+const OilRules = lazy(() => import('./OilRules.tsx').then(m => ({ default: m.OilRules })));
 
 // The SK hynix page (docs/hynix.md), laid out as the workbench trading page's hynix market (TradingSpread /
 // TradingExecution, workbench origin/main 7745181; styles are the ones trading.css already copied for oil): the premium
@@ -353,6 +355,6 @@ export function HynixPage({ onExpired }: { onExpired: () => void }) {
         <JobsSection jobs={state.data.jobs} stale={stale} tracked={tracked} onUntrack={() => setTracked(null)} onChanged={() => { void state.refresh(); }} />
         <OrderForm state={state.data} onAccepted={accepted} />
       </section>}
-    {state.data ? <OilRules market="hynix" onExpired={onExpired} /> : null}
+    {state.data ? <LazyBoundary what="海力士自动规则" className="trading-footnote trading-warning"><Suspense fallback={<p className="trading-footnote" role="status">正在加载自动规则…</p>}><OilRules market="hynix" onExpired={onExpired} /></Suspense></LazyBoundary> : null}
   </div>;
 }

@@ -5,9 +5,10 @@
 // 指向本仓库（运行版本的源代码）；交易写入异常后按原编号查权威回执，401 立即提示重新登录。
 // 子页面地址为 #/crossex[/trade|/hedge|/orders|/settings]。
 import './crossex.css';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ArrowLeftRight, RefreshCw, LayoutDashboard, CandlestickChart, ListOrdered, Settings2 } from 'lucide-react';
 import { api, writeTradeRequest } from '../api.ts';
+import { LazyBoundary } from '../LazyBoundary.tsx';
 import { cleanHubQuery } from '../../../src/vendor/hub-navigation.mjs';
 import { newRequestId } from '../request-ids.ts';
 import { createLatestRead } from './latest-read.ts';
@@ -25,12 +26,14 @@ import type { PendingRequest } from './live-requests.ts';
 import { CROSSEX_API, CROSSEX_BOOTSTRAP_PATH, CROSSEX_SETTINGS_PATH, sessionExpired } from './crossex-api.ts';
 import AccountOverview from './AccountOverview.tsx';
 import PortfolioPanel from './PortfolioPanel.tsx';
-import TradingTerminal from './TradingTerminal.tsx';
-import ManualHedgePanel from './ManualHedgePanel.tsx';
 import { useInstruments } from './live-market.ts';
-import SettingsForm from './SettingsForm.tsx';
-import HistoryPanel from './HistoryPanel.tsx';
-import { CancelReview, TradeReview } from './TradeReview.tsx';
+
+const TradingTerminal = lazy(() => import('./TradingTerminal.tsx'));
+const ManualHedgePanel = lazy(() => import('./ManualHedgePanel.tsx'));
+const SettingsForm = lazy(() => import('./SettingsForm.tsx'));
+const HistoryPanel = lazy(() => import('./HistoryPanel.tsx'));
+const TradeReview = lazy(() => import('./TradeReview.tsx').then(m => ({ default: m.TradeReview })));
+const CancelReview = lazy(() => import('./TradeReview.tsx').then(m => ({ default: m.CancelReview })));
 
 import type { CrossexTab } from '../route-parse.ts';
 export type { CrossexTab };
@@ -305,20 +308,20 @@ export function CrossexPage({ tab, onExpired }: { tab: CrossexTab; onExpired: ()
       <button type="button" disabled={busy} onClick={() => void queryPending(request)} aria-label={`查询原请求 ${request.id}`}>查询原请求</button>
     </div>)}</section>}
     {notice && <div className={'notice ' + (notice.uncertain ? 'warning' : 'success')} role="status"><span>{notice.message}</span><button type="button" aria-label="关闭状态提示" onClick={() => setNotice(null)}>×</button></div>}
-    {tab === 'settings' && <SettingsForm config={connectionInfo?.config || null} connection={connectionInfo?.connection ?? null} limits={connectionInfo?.limits ?? null} ready={!!connectionInfo} loading={bootstrapLoading} loadError={bootstrapError} retry={() => void refreshBootstrap()} busy={busy} save={async input => !!await mutate(CROSSEX_SETTINGS_PATH, input)}/>}
+    {preview && <LazyBoundary key={preview.id} what="订单核对弹窗" className="notice error" onDismiss={closePreview} dismissLabel="关闭"><Suspense fallback={<div className="notice" role="status"><span>正在加载订单核对弹窗…</span><button type="button" onClick={closePreview} aria-label="取消订单核对">×</button></div>}><TradeReview key={preview.id} preview={preview} now={now} busy={busy} disabled={positionPreviewInvalid || (preview.legs.some(leg => !leg.reduceOnly) ? openingDisabled : tradingDisabled)} invalidReason={positionPreviewInvalid ? '持仓数量、方向或账户已变化，请关闭并重新预览。' : undefined} error={error} rejected={confirmRejected} close={closePreview} confirm={() => void confirmOrder()} repreview={live && String(live.connection.version) === String(preview.connectionVersion) ? () => void repreviewOrder() : undefined}/></Suspense></LazyBoundary>}
+    {cancelSelection && <LazyBoundary key={cancelSelection.target.orderId} what="撤单核对弹窗" className="notice error" onDismiss={() => reviewCancel(null)} dismissLabel="关闭"><Suspense fallback={<div className="notice" role="status"><span>正在加载撤单核对弹窗…</span><button type="button" onClick={() => reviewCancel(null)} aria-label="取消撤单核对">×</button></div>}><CancelReview order={cancelSelection.order} target={cancelSelection.target} busy={busy} valid={cancelSelectionValid} close={() => reviewCancel(null)} confirm={() => void confirmCancel()}/></Suspense></LazyBoundary>}
+    {tab === 'settings' && <LazyBoundary key="settings" what="账户设置" className="notice error"><Suspense fallback={<div className="empty panel loading-state" role="status"><p>正在加载账户设置…</p></div>}><SettingsForm config={connectionInfo?.config || null} connection={connectionInfo?.connection ?? null} limits={connectionInfo?.limits ?? null} ready={!!connectionInfo} loading={bootstrapLoading} loadError={bootstrapError} retry={() => void refreshBootstrap()} busy={busy} save={async input => !!await mutate(CROSSEX_SETTINGS_PATH, input)}/></Suspense></LazyBoundary>}
     {tab === 'settings' ? null : !state || !live ? <div className="empty panel loading-state"><p>{readError ? '账户状态尚未读取，可重试或先查看账户设置。' : '正在读取 Gate CrossEx 账户状态…'}</p><div className="filters"><button type="button" disabled={busy} onClick={() => void refresh(true)}>重试账户状态</button><button type="button" className="primary" onClick={() => go('settings')}>账户设置</button></div></div> : <>
       <div className="account-identity strip"><div>{alerts.length ? <span className="strip-alert warning"><AlertTriangle size={13}/>{alerts.length} 项提醒</span> : <span className="strip-quiet">无提醒</span>}<i className="strip-sep"/><span className="strip-brand">Gate CrossEx</span><strong>{live.connection.accountId ? 'UID ' + live.connection.accountId : live.connection.connected ? 'UID 未返回' : '账户尚未连接'}</strong><span>Key {live.connection.keySuffix ? '•••• ' + live.connection.keySuffix : '—'}</span><span>{live.connection.positionMode === 'SINGLE' ? '单向持仓' : live.connection.positionMode === 'DUAL' ? '双向持仓' : '持仓模式待查询'}</span><span className={accountStale ? 'warning' : 'positive'}>{liveStatus(accountStatus)}</span><i className="strip-sep"/><span>账户来源 {time(live.asOf)}</span></div><div><button type="button" className="text-button" disabled={busy || !live.connection.configured} onClick={() => void queryAccount()}><RefreshCw size={12}/>{busy ? '处理中…' : '查询账户与订单'}</button></div></div>
       {alerts.length > 0 && <ul className="strip-risks" role="status" aria-label="交易风险提示">{alerts.map(item => <li key={item}><AlertCircle size={13}/><span>{item}</span></li>)}</ul>}
       {state.config.entryPaused && (tab === 'trade' || tab === 'hedge') && <p className="inline-state warning">新开仓已暂停，可在设置中恢复；仍可手动平仓和撤单。</p>}
       {tab === 'positions' && <><AccountOverview live={live} stale={accountStale}/><PortfolioPanel positionFundingRates={state.positionFundingRates} now={now} fundingOpportunities={state.fundingOpportunities || []} marketStale={marketStale} live={{ ...live, stale: accountStale }} instruments={instruments.items} disabled={tradingDisabled || !!preview} preview={previewOrder} previewError={error} budget={state.config.notionalPerLeg} entryPaused={!!state.config.entryPaused} capacityContext={capacityContext!} catalogError={instruments.error} close={positions => previewOrder({ kind: 'close', positions })}/></>}
-      {tab === 'trade' && <TradingTerminal instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} active={hub.readActive} background={hub.background} disabled={openingDisabled} preview={previewOrder} capacityContext={capacityContext!}/>}
-      {tab === 'hedge' && <ManualHedgePanel key={initial.importId ?? 'manual'} initial={initial} opportunities={state.opportunities || []} readNow={() => serverClock.current.now()} clearPreview={clearHedgePreview} instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} slippageBps={state.config.slippageBps} fx={state.fx} active={hub.readActive} background={hub.background} disabled={openingDisabled} fundingOpportunities={state.fundingOpportunities || []} now={now} monitorStale={marketStale} preview={previewOrder} capacityContext={capacityContext!}/>}
-      {tab === 'orders' && <HistoryPanel live={live} mayCancel={mayCancelOrder} querying={busy} query={() => void queryAccount()} cancel={order => { if (mayCancelOrder(order)) reviewCancel(selectCancelOrder(live, order)); }}/>}
+      {tab === 'trade' && <LazyBoundary key="trade" what="双边交易终端" className="notice error"><Suspense fallback={<div className="empty panel loading-state" role="status"><p>正在加载交易终端…</p></div>}><TradingTerminal instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} active={hub.readActive} background={hub.background} disabled={openingDisabled} preview={previewOrder} capacityContext={capacityContext!}/></Suspense></LazyBoundary>}
+      {tab === 'hedge' && <LazyBoundary key="hedge" what="手动对冲与机会带入" className="notice error"><Suspense fallback={<div className="empty panel loading-state" role="status"><p>正在加载对冲面板…</p></div>}><ManualHedgePanel key={initial.importId ?? 'manual'} initial={initial} opportunities={state.opportunities || []} readNow={() => serverClock.current.now()} clearPreview={clearHedgePreview} instruments={instruments.items} catalogError={instruments.error} live={live} budget={state.config.notionalPerLeg} slippageBps={state.config.slippageBps} fx={state.fx} active={hub.readActive} background={hub.background} disabled={openingDisabled} fundingOpportunities={state.fundingOpportunities || []} now={now} monitorStale={marketStale} preview={previewOrder} capacityContext={capacityContext!}/></Suspense></LazyBoundary>}
+      {tab === 'orders' && <LazyBoundary key="orders" what="历史订单" className="notice error"><Suspense fallback={<div className="empty panel loading-state" role="status"><p>正在加载订单列表…</p></div>}><HistoryPanel live={live} mayCancel={mayCancelOrder} querying={busy} query={() => void queryAccount()} cancel={order => { if (mayCancelOrder(order)) reviewCancel(selectCancelOrder(live, order)); }}/></Suspense></LazyBoundary>}
 
     </>}
     <footer className="app-footer"><span><i className="status-dot"/>手动实盘 · 北京时间 · 2 秒状态刷新</span><span><a href="https://github.com/hxx344/trading-platform" target="_blank" rel="noreferrer">源代码</a><b>·</b><a href="https://github.com/your-quantguy/gate-crossex" target="_blank" rel="noreferrer">参考 your-quantguy/gate-crossex</a><b>·</b><a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer">AGPL-3.0-only</a></span></footer>
   </div>
-  {preview && <TradeReview key={preview.id} preview={preview} now={now} busy={busy} disabled={positionPreviewInvalid || (preview.legs.some(leg => !leg.reduceOnly) ? openingDisabled : tradingDisabled)} invalidReason={positionPreviewInvalid ? '持仓数量、方向或账户已变化，请关闭并重新预览。' : undefined} error={error} rejected={confirmRejected} close={closePreview} confirm={() => void confirmOrder()} repreview={live && String(live.connection.version) === String(preview.connectionVersion) ? () => void repreviewOrder() : undefined}/>}
-  {cancelSelection && <CancelReview order={cancelSelection.order} target={cancelSelection.target} busy={busy} valid={cancelSelectionValid} close={() => reviewCancel(null)} confirm={() => void confirmCancel()}/>}
   </div></div>;
 }

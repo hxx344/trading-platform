@@ -37,7 +37,7 @@ interface RecordingOptions {
   /** 名单或开关变化后由引擎重排行情订阅，再回调 syncLegs；没给时直接 syncLegs。 */
   resync?(): void;
   scalpTargets?: () => readonly RecordingScalpTarget[];
-  streamOf(venue: LiveVenue): Pick<LiveStream, 'running' | 'topAt'> | null;
+  streamOf(venue: LiveVenue): Pick<LiveStream, 'running' | 'topAt' | 'topSource'> | null;
   varGapMs: number;
   now(): number;
   log(line: string): void;
@@ -190,8 +190,9 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     const name = marketLegs.get(`${venue}:${marketId}`);
     if (name === undefined) return;
     try {
-      const top = streamOf(venue)?.topAt(marketId, time);
-      if (top) recorder.tick(name, top.bid, top.ask, time);
+      const stream = streamOf(venue), top = stream?.topAt(marketId, time);
+      // 这一行就是刚到的那次推送：带上推送自带的交易所时间（第 63 节），没有的场所为 null。
+      if (top) recorder.tick(name, top.bid, top.ask, time, null, null, stream?.topSource?.(marketId, top.at) ?? null);
     } catch { /* 录制不影响推送判断 */ }
   }
 

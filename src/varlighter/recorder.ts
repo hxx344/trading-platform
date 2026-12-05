@@ -97,6 +97,8 @@ export function normalizeRecordSettings(raw: unknown, warn?: (line: string) => v
 export const TICK_KEYFRAME_MS = 60_000;
 /** 缓冲与已交出未确认的行数上限；超出的丢弃并计数。 */
 export const TICK_MAX_PENDING = 200_000;
+/** 行情自带的交易所时间与本机时刻相差超过这么久就不记（第 63 节）：缺字段、单位不对或测试桩的占位值。 */
+export const TICK_SRC_MAX_SKEW_MS = 600_000;
 /** 工作线程退出后这么久才重新拉起。 */
 export const TICK_RESPAWN_MS = 30_000;
 /** 同一配对、结果、方向、原因（数字不计）的没开成的信号在这段时间里只记第一条。 */
@@ -411,25 +413,29 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
 
   /** 追加一行并推进这条腿的游标；缓冲已满时丢弃，并让下一行之前先记断点。 */
   const qtyOrNull = (value: number | null | undefined): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-  function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null): boolean {
+  const srcOrNull = (value: number | null | undefined, t: number): number | null =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && Math.abs(t - value) <= TICK_SRC_MAX_SKEW_MS ? value : null;
+  function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null, src: number | null = null): boolean {
     // 同一毫秒内按序号区分；时钟回拨时沿用上一条的毫秒，保证同一条腿的 k 单调递增。
     if (state.seen && t <= state.ms) state.n++; else { state.ms = t; state.n = 0; }
     state.seen = true;
     if (state.n >= TICK_SEQ || ticks.length + (inFlight?.ticks.length ?? 0) >= maxPending) { stats.dropped++; state.gap = true; return false; }
     const bq = bid === null || ask === null ? null : qtyOrNull(bidQty);
     const aq = bid === null || ask === null ? null : qtyOrNull(askQty);
-    ticks.push(bq === null && aq === null ? [key, state.ms * TICK_SEQ + state.n, bid, ask] : [key, state.ms * TICK_SEQ + state.n, bid, ask, bq, aq]);
+    // 交易所时间与调用方给的本机时刻 t 比较（不是回拨后沿用的 state.ms），断点行不带。
+    const source = bid === null || ask === null ? null : srcOrNull(src, t), cursor = state.ms * TICK_SEQ + state.n;
+    ticks.push(source !== null ? [key, cursor, bid, ask, bq, aq, source] : bq === null && aq === null ? [key, cursor, bid, ask] : [key, cursor, bid, ask, bq, aq]);
     return true;
   }
   /** 记一行；没写进缓冲时不更新这条腿「最后记下的价」，下一秒的核对会再补。 */
-  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null): boolean {
+  function push(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null, src: number | null = null): boolean {
     if (state.gap) {
       // 缺口自描述：前面可能缺行时先记一条断点，读取方不会把缺口当成「价格没变」。
       if (!emit(key, state, t, null, null)) return false;
       state.gap = false; state.bid = null; state.ask = null; state.bidQty = null; state.askQty = null; state.at = t;
       if (bid === null) return true;
     }
-    if (!emit(key, state, t, bid, ask, bidQty, askQty)) return false;
+    if (!emit(key, state, t, bid, ask, bidQty, askQty, src)) return false;
     const valid = bid !== null && ask !== null;
     state.bid = bid; state.ask = ask; state.bidQty = valid ? qtyOrNull(bidQty) : null; state.askQty = valid ? qtyOrNull(askQty) : null; state.at = t;
     return true;
@@ -547,12 +553,12 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
         sink.arcusRefs?.(pairs);
       } catch { /* 录制不影响调用方 */ }
     },
-    /** 行情流通知一档变化或轮询腿收到报价时调用；返回是否写入内存缓冲。 */
-    tick(key: string, bid: number, ask: number, t: number, bidQty: number | null = null, askQty: number | null = null): boolean {
+    /** 行情流通知一档变化或轮询腿收到报价时调用；返回是否写入内存缓冲。src 是这次推送自带的交易所毫秒时间（第 63 节），没有不传。 */
+    tick(key: string, bid: number, ask: number, t: number, bidQty: number | null = null, askQty: number | null = null, src: number | null = null): boolean {
       if (!sink || closed || !enabled) return false;
       try {
         const state = legs.get(key);
-        return !!(state && bid > 0 && ask >= bid && push(key, state, t, bid, ask, bidQty, askQty));
+        return !!(state && bid > 0 && ask >= bid && push(key, state, t, bid, ask, bidQty, askQty, src));
       } catch { stats.dropped++; return false; }
     },
     /** 轮询腿单轮漏采时标记缺口，下一条报价到达时先按当时报价时刻写断点。 */

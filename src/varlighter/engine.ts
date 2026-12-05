@@ -3817,11 +3817,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           : legKey(side === 'a' ? parsed.a : parsed.b);
     }
     const found = db ? db.ticksAfter(leg, after, limit) : [];
-    const includeQty = leg.startsWith('binance:') || found.some(row => row.bidQty !== null || row.askQty !== null);
+    // 本页有带交易所时间的行就给 6 列（挂单量两列占位，位置固定）；一行都没有时列与原来相同（第 63 节）。
+    const includeSrc = found.some(row => row.src !== undefined);
+    const includeQty = includeSrc || leg.startsWith('binance:') || found.some(row => row.bidQty !== null || row.askQty !== null);
     const rows: TicksView['rows'] = [];
     let bytes = 0;
     for (const row of found) {
-      const item: TicksView['rows'][number] = includeQty
+      const item: TicksView['rows'][number] = includeSrc
+        ? [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.bidQty, row.askQty, row.src ?? null]
+        : includeQty
         ? [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.bidQty, row.askQty]
         : [Math.floor(row.k / TICK_SEQ), row.bid, row.ask];
       bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
@@ -3830,7 +3834,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     return {
       leg,
-      columns: includeQty ? ['t', 'bid', 'ask', 'bidQty', 'askQty'] : ['t', 'bid', 'ask'],
+      columns: includeSrc ? ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src'] : includeQty ? ['t', 'bid', 'ask', 'bidQty', 'askQty'] : ['t', 'bid', 'ask'],
       rows,
       next: found.length && (found.length === limit || rows.length < found.length) ? found[rows.length - 1].k : null,
       ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: TICK_RETENTION_DAYS,

@@ -153,7 +153,7 @@ node tools/varlighter/backtest.ts --symbol rh:AAPL --hours 168 --params '{"entry
 node tools/varlighter/backtest.ts --symbol rh:AAPL --grid '{"entryBps":[15,20,25,30],"exitBps":[-5,0,5]}'
 ```
 
-本机样本从上次的最后一条接着拉，所以可以积累超过服务器 14 天保留期的历史；回测时长 `--hours` 以本机样本为准，省略时回放全部（扣除第一个基线窗口）。回测输出的 `gaps` 列出本机样本里超过 30 分钟的空档（停服或拉取间隔超过保留期），分析时注意这些时段没有数据；`skipped` 不为 0 说明本机文件里有重复或乱序的行，删掉该配对的 `.jsonl` 重新拉取即可。加 `--ticks` 时，逐笔存到同一缓存目录的 `ticks/<腿键哈希>.jsonl`（每行 `[t,bid,ask]`，含挂单量的 Binance 参考腿等为 `[t,bid,ask,bidQty,askQty]`），信号存到 `signals.jsonl`，各有一个 `.cursor.json` 记下续拉位置；见 [dexspread.md](dexspread.md) 第 33 节。
+本机样本从上次的最后一条接着拉，所以可以积累超过服务器 14 天保留期的历史；回测时长 `--hours` 以本机样本为准，省略时回放全部（扣除第一个基线窗口）。回测输出的 `gaps` 列出本机样本里超过 30 分钟的空档（停服或拉取间隔超过保留期），分析时注意这些时段没有数据；`skipped` 不为 0 说明本机文件里有重复或乱序的行，删掉该配对的 `.jsonl` 重新拉取即可。加 `--ticks` 时，逐笔存到同一缓存目录的 `ticks/<腿键哈希>.jsonl`（每行 `[t,bid,ask]`，含挂单量的 Binance 参考腿等为 `[t,bid,ask,bidQty,askQty]`，v0.187.0 起带交易所时间的页为 `[t,bid,ask,bidQty,askQty,src]`，见 [dexspread.md](dexspread.md) 第 63 节），信号存到 `signals.jsonl`，各有一个 `.cursor.json` 记下续拉位置；见 [dexspread.md](dexspread.md) 第 33 节。
 
 用法：先让 AI 看总览与模拟盘，找出赚钱和亏钱的配对与平仓原因；再用 `grid` 扫入场、出场、止损、最低净利等参数；要改策略逻辑时改 `strategy.ts`、`stats.ts` 等，再用同一批样本对比改动前后。回测结果不会改平台上的参数：参数要在页面上保存，代码改动照常审查、发布。回测与模拟盘同规则，但仍有第 12 节的局限（例如盘口冲击为近似、止损按公开报价判断），回测赚钱不等于实盘赚钱。
 
@@ -168,6 +168,8 @@ v0.93.0 起总览表格的「模拟盘」列排在标的后面，带复选框：
 ## 11 回退
 
 （后续通用 DEX 价差演进及性能与缓存改动（见 [dexspread.md](dexspread.md) 第 62 节，均不改既有库表列结构）回滚详见 [dexspread.md](dexspread.md) 各节。）
+
+从 v0.187.0 回到 v0.186.3：`ticks.sqlite` 新增的 `src_ms` 可空列对 v0.186.3 完全兼容，直接降级即可（[dexspread.md](dexspread.md) 第 63.4 节）。
 
 从 v0.174.0 回到 v0.173.0：`ticks.sqlite` 新增的 `bid_qty`/`ask_qty` 可空列对 `v0.173.0` 完全兼容；但涉及剥头皮 `trail` 退出模式时，回滚前必须先平掉全部 `trail` 持仓并将 `trail` 配对配置切回 `reverse`/`flip`/`mirror`/`hold` 后再降级（未用 `trail` 的配对与预设均已省略 `trailBps`，见 [dexspread.md](dexspread.md) 第 58.3 节）。
 

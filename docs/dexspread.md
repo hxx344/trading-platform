@@ -1321,7 +1321,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 ### 30.5 只读接口
 
-- `GET /api/varlighter/ticks?symbol=<配对键>&leg=<a|b|binance|arcus>&after=<游标>&limit=<1–20000>`：这条腿 `after` 之后的行，按 `k` 升序。应答 `{ leg, columns: ['t','bid','ask'], rows, next, firstAt, lastAt, retentionDays }`；`next` 是下一页的 `after`，读完为 `null`。从某个时刻读起时 `after = 毫秒 × 1000 - 1`。每页行数据不超过 480 KiB。只按腿键读库，不看配对是否仍在采集。v0.161.0 起新增 `leg=arcus`（第 48 节）。
+- `GET /api/varlighter/ticks?symbol=<配对键>&leg=<a|b|binance|arcus>&after=<游标>&limit=<1–20000>`：这条腿 `after` 之后的行，按 `k` 升序。应答 `{ leg, columns: ['t','bid','ask'], rows, next, firstAt, lastAt, retentionDays }`；`next` 是下一页的 `after`，读完为 `null`。从某个时刻读起时 `after = 毫秒 × 1000 - 1`。每页行数据不超过 480 KiB。只按腿键读库，不看配对是否仍在采集。v0.161.0 起新增 `leg=arcus`（第 48 节）。v0.174.0 起含挂单量的页多 `bidQty`、`askQty` 两列（第 58 节），v0.187.0 起带交易所时间的页再多一列 `src`（第 63 节）。
 - `GET /api/varlighter/signals?symbol=<配对键，可省>&after=<id>&limit=<1–1000>`：到线信号，按 `id` 升序，`next` 同上；每页行数据同样不超过 480 KiB。`reason` 是实盘检查给出的原文，可能带可用余额这类数字（与 `state`、`live` 视图里已开放的内容相同）。
 - 两个接口都读本地库（主线程的只读连接），加入只读令牌白名单（范围 `portfolio`）；只读 MCP 的 `varlighter` 工具新增 `view=ticks`（参数 `symbol`、`leg`、`after`、`limit` 最多 1000、默认 500）与 `view=signals`（`symbol` 可省）。
 - `/api/varlighter/state` 的 `sources.record` 给出录制是否启用（`on`）、跟踪的腿数（`legs`）、已确认逐笔和信号数（`written`、`signals`）、丢弃（`dropped`）、积压（`pending`，含缓冲和已交出未确认的逐笔与信号）、最近成功写入时刻（`lastWriteAt`）和错误（`error`）。这些计数属于 DEX 服务本次启动后的配对双腿与信号。共享录制库的 `bytes` 是最近一次维护时的在用页字节数，和停写标志 `full` 一起随双腿批次应答带回。未收到容量读数时为 `null`。
@@ -2394,3 +2394,40 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
 - **影响面**：限于 DEX 价差后端 `src/varlighter/*`、前端 `web/src/varlighter/*`、对应单测与本文档，不改交易下单、风控状态机、独立进程协议或通用组件。
 - **回滚（`sudo bash install.sh --version <合入发布时的上一正式版>`）**：无需改配置或清理数据；新增的 `events_kind_id` 为 `CREATE INDEX IF NOT EXISTS` 只读索引（允许旧版完全忽略），`LeadView.catalogVersion` 为可选字段，`lead?compact=1` 为既有查询参数的既有语义扩展。
 - **验证**：详见审查记录 [reviews/2026-12-06-perf-varlighter.md](reviews/2026-12-06-perf-varlighter.md)。
+
+## 63. 逐笔录制加录行情的交易所时间（区块时间 / 撮合时间）（v0.187.0，R3，回滚版本 v0.186.3）
+
+定为 R3 的原因：给独立录制库 `ticks.sqlite` 的 `ticks` 表加一列并做迁移（[code-review.md](code-review.md) 第 2 节「各模块状态库的结构与迁移」），同时扩展只读 API / MCP 的返回列。不涉及下单、凭据与部署。
+
+### 63.1 为什么要加
+
+逐笔行的游标 `k` 只有本机接收时刻。剥头皮回测（第 35 节）按「信号后 `latencyMs` 时录到的 Entropy 一档」判断成交，而录到的一档比链上状态晚到。2026-12-06 用服务器录制与 146 笔实盘开仓、反手单对照：回测填 750 毫秒时预测成交率 43%（实盘 31%），要填到 850–900 毫秒才对得上；101 笔未成交单里有 14% 在收到未成交应答时录制的一档仍显示可成交。差值就是 Entropy 行情的到达延迟，但库里没有交易所时间，量不出来。Hyperliquid 的 `bbo`、`l2Book` 推送自带区块时间 `time`，Binance `@bookTicker` 自带撮合时间 `T`，此前都被丢弃。
+
+### 63.2 用户可见行为
+
+- 页面没有变化。
+- `GET /api/varlighter/ticks` 与 MCP `varlighter(view="ticks")`：一页里只要有带交易所时间的行，`columns` 就是 `['t', 'bid', 'ask', 'bidQty', 'askQty', 'src']`，`src` 是该行所依据的那次推送自带的交易所毫秒时间（Entropy / XYZ 为区块时间，Binance 为撮合时间 `T`，没有 `T` 用事件时间 `E`），没有的行为 `null`。一页里一行都没有时列与原来相同（3 列或 5 列）。
+- `src` 只写在「收到推送当时写下的行」上：每秒核对补的行、60 秒同价关键帧、断点、Var 轮询腿、Lighter 与 Arcus 腿都是 `null`。因此凡 `src` 非空的行，`t − src` 就是这次推送从交易所时间到本机接收的毫秒数（含本机与交易所的时钟差，不校正）。
+- 升级前已录的行没有交易所时间，保持 `null`，补不回来。
+
+### 63.3 做法
+
+- [feeds.ts](../src/varlighter/feeds.ts)：`HyperliquidStream` 记下每个市场最近一个一档点所依据的推送时间（`bbo` 的 `data.time`、`l2Book` 推送的 `data.time`、`l2Book` 确认查询应答的 `time`），由可选方法 `LiveStream.topSource(marketId, at)` 给出；`at` 必须等于那个点的接收时刻，否则为 `null`。`TopPoint` 不变，判断与下单路径不读这个值。断线与市场换币种时清掉。
+- [recording.ts](../src/varlighter/recording.ts)：`onTop` 把 `topSource` 的结果随这一行交给录制器。[binance-ticks.ts](../src/varlighter/binance-ticks.ts)：把 `T`（没有则 `E`）交给录制器。
+- [recorder.ts](../src/varlighter/recorder.ts)：`tick()` 多一个可选的 `src`；必须是正的安全整数且与本机时刻相差不超过 10 分钟（`TICK_SRC_MAX_SKEW_MS`），否则按没有处理。带 `src` 的行在缓冲里是 7 元组 `[leg, k, bid, ask, bidQty, askQty, src]`，其余行的形状不变。
+- [tick-store.ts](../src/varlighter/tick-store.ts)：`ticks` 新增可空列 `src_ms INTEGER`；`openTickStore` 对没有这一列的库 `ALTER TABLE ticks ADD COLUMN src_ms INTEGER`（只改表定义，不重写已有行，20 GiB 的库也是即时完成）。`openTickReader` 沿用第 58.2 节的做法：写入端迁移之前按 `NULL` 读，之后每次读取时发现新列就换成带列的语句，长期持有的只读连接不用重开。`ticksAfter` 的行只在有值时带 `src` 属性。
+- [engine.ts](../src/varlighter/engine.ts) `ticksPage` 与 [views.ts](../src/varlighter/views.ts) `TickViewColumns` 加 6 列形态。`scalp-worker.ts` 仍只读 `k, bid, ask`，回测口径这次不变。
+
+### 63.4 影响面、失败与回滚
+
+- **影响面**：DEX 价差服务的录制线程与只读 `ticks` 接口；`tools/varlighter/pull.ts` 把行原样写进本机文件，行可能多出第 6 个元素。主库、交易状态、下单路径都不碰。
+- **体积**：带 `src` 的行每行多约 6 字节（整数列），按 NVDA 一条 Entropy 腿每天约 15 万行、Binance 腿约 43 万行估，每个币种每天多 3–4 MiB，相对 20 GiB 上限可忽略。
+- **失败**：迁移在 `openTickStore` 的同一个事务里，失败时录制线程启动失败并按原有规则 30 秒后重试（第 30 节），不影响判断与下单；推送里的时间缺失或离谱时只是这一行的 `src` 为空，价格照录。
+- **回滚**：`sudo bash install.sh --version v0.186.3`。`src_ms` 是可空列，v0.186.3 的读写语句都显式列出列名，直接降级即可，不需要改库；降级后新行的 `src_ms` 为空。
+
+### 63.5 本次不做
+
+- 不改回测取价口径（按交易所时间对齐两条腿）：先攒够带 `src` 的录制、量出滞后分布再定。
+- 不估本机与 Hyperliquid 的时钟差；Binance 一侧已有第 55 节的时钟探针，Hyperliquid 没有公开的对时接口，先看 `t − src` 的原始分布（其下限给出时钟差的上界）。
+- 不在页面与 `scalp_telemetry` 里加 Entropy 行情滞后的滚动统计。
+- 不录 Lighter、Var、Arcus 的来源时间。

@@ -304,6 +304,8 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   assert.deepEqual(binance.sent, [{ method: 'SUBSCRIBE', params: ['btcusdt@bookTicker'], id: 1 }]);
   state.clock = T0 + 1_000; binance.push(ticker('BTCUSDT', '100.02', '100.03'));
   state.clock = T0 + 2_000; binance.push(ticker('BTCUSDT', '100.04', '100.05'));
+  // 带撮合时间 T 的推送随行录下交易所时间（第 63 节）；上面两条的 T 是占位的 1，离本机时刻太远，不记。
+  state.clock = T0 + 3_000; binance.push({ ...ticker('BTCUSDT', '100.06', '100.07'), T: T0 + 2_950, E: T0 + 2_960 });
   engine.close(); closed = true;
   await settle();
   assert.deepEqual(state.logs.filter(line => line.includes('逐笔录制') || line.includes('Binance')), []);
@@ -311,7 +313,8 @@ test('引擎：启用配对对应的 Binance 合约随两腿一起录；只读�
   const second = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'second.sqlite')), tickStoreFile: tickFile, connect: () => new FakeSocket(), now: () => T0 + 10_000 });
   closing(() => second.close());
   const page = second.views.ticks(LIVE_BTC, 'binance', null, null);
-  assert.deepEqual([page.leg, page.columns, page.rows, page.next, page.firstAt, page.lastAt], ['binance:BTCUSDT', ['t', 'bid', 'ask', 'bidQty', 'askQty'], [[T0 + 1_000, null, null, null, null], [T0 + 1_000, 100.02, 100.03, 1, 1], [T0 + 2_000, 100.04, 100.05, 1, 1]], null, T0 + 1_000, T0 + 2_000]);
+  assert.deepEqual([page.leg, page.columns, page.rows, page.next, page.firstAt, page.lastAt], ['binance:BTCUSDT', ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src'], [[T0 + 1_000, null, null, null, null, null], [T0 + 1_000, 100.02, 100.03, 1, 1, null], [T0 + 2_000, 100.04, 100.05, 1, 1, null], [T0 + 3_000, 100.06, 100.07, 1, 1, T0 + 2_950]], null, T0 + 1_000, T0 + 3_000]);
+  assert.deepEqual(second.views.ticks(LIVE_BTC, 'binance', null, '3').columns, ['t', 'bid', 'ask', 'bidQty', 'askQty'], '没有来源时间的页仍是 5 列');
   assert.equal(second.views.ticks(LIVE_BTC, 'binance', String(k(T0 + 1_000, 1)), '1').rows.length, 1);
   assert.equal(second.views.ticks(LIVE_BTC, 'a', null, null).leg, 'rh:BTC', '两腿的读法不变');
   assert.throws(() => second.views.ticks('lighter:NVDA|entropy:NVDA', 'binance', null, null), (error: { status?: number; code?: string }) => error.status === 404 && error.code === 'binance_unmapped');

@@ -264,6 +264,8 @@ export interface LiveStream {
   topAt(marketId: number, t: number): TopPoint | null;
   /** t 时刻所用一档的买卖价最近变化时刻；同价确认不算变化。没有实现时调用方退回 topAt 的确认时刻。 */
   topChangedAt?(marketId: number, t: number): number | null;
+  /** 接收时刻为 at 的那个一档点所依据的推送自带的交易所毫秒时间（docs/dexspread.md 第 63 节）；不是最近一个点、或推送没带时间为 null。只供逐笔录制。 */
+  topSource?(marketId: number, at: number): number | null;
   /** t 时刻所在连续连接区间的存活证明时刻（同连接段内最新收包或段结束时刻，不晚于 t）；用于区分静默但健康的 bbo 与真断线。 */
   segmentAliveAt?(t: number): number | null;
   /** 要订阅完整盘口的市场：编号 → 订阅用的代码（Lighter 不用，Entropy 是 io: 代码）；新加的立即订阅，去掉的退订。 */
@@ -814,6 +816,8 @@ export class HyperliquidStream implements LiveStream {
   private readonly topChanges = new Map<number, number[]>();
   private readonly ctx = new Map<number, CtxPoint[]>();
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
+  /** 每个市场最近一个一档点的接收时刻与它所依据的推送的区块时间（第 63 节）。 */
+  private readonly topSources = new Map<number, { at: number; src: number }>();
   private readonly segments: Segment[] = [];
   private since: number | null = null;
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
@@ -842,7 +846,7 @@ export class HyperliquidStream implements LiveStream {
   /** 更新要订阅一档与市场状态的市场；新加的立即订阅，去掉的退订。去掉或换了币种的编号立即清空一档与市场状态的历史。 */
   setMarkets(markets: ReadonlyMap<number, string>): void {
     // Entropy 的市场编号是目录里的序号：目录变动后同一编号可能换了币种，旧币种的价格不能算到新币种上。
-    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); this.liveTopSizes.delete(id); }
+    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); this.liveTopSizes.delete(id); this.topSources.delete(id); }
     this.coins = new Map(markets);
     this.byCoin.clear();
     for (const [id, coin] of markets) this.byCoin.set(coin, id);
@@ -916,6 +920,10 @@ export class HyperliquidStream implements LiveStream {
   topChangedAt(marketId: number, t: number): number | null {
     const segment = this.segmentAt(t);
     return segment ? Math.max(segment.start, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start) : null;
+  }
+  topSource(marketId: number, at: number): number | null {
+    const source = this.topSources.get(marketId);
+    return source && source.at === at ? source.src : null;
   }
   /** t 时刻所在连续连接区间的存活证明时刻（未断线且已收包时的 lastMessageAt，历史分段为 segment.end，不晚于 t）；不在连续区间返回 null。 */
   segmentAliveAt(t: number): number | null {
@@ -1007,7 +1015,7 @@ export class HyperliquidStream implements LiveStream {
     if (channel === 'bbo' && payload) {
       const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined, bbo = payload.bbo;
       if (id === undefined || !Array.isArray(bbo)) return;
-      this.record(id, now, decimal(object(bbo[0])?.px), decimal(object(bbo[1])?.px), positiveDecimal(object(bbo[0])?.sz), positiveDecimal(object(bbo[1])?.sz));
+      this.record(id, now, decimal(object(bbo[0])?.px), decimal(object(bbo[1])?.px), positiveDecimal(object(bbo[0])?.sz), positiveDecimal(object(bbo[1])?.sz), payload.time);
       return;
     }
     if (channel === 'activeAssetCtx' && payload) {
@@ -1039,7 +1047,7 @@ export class HyperliquidStream implements LiveStream {
         const bid = levels.bids[0]?.[0] ?? null, ask = levels.asks[0]?.[0] ?? null, previous = this.top.get(topId)?.at(-1);
         const bidSz = positiveDecimal(levels.bids[0]?.[1]), askSz = positiveDecimal(levels.asks[0]?.[1]);
         if (bid !== null && ask !== null && bid > 0 && ask >= bid) this.liveTopSizes.set(topId, { bid, ask, bidSz, askSz, at: now });
-        if (!previous || previous.bid !== bid || previous.ask !== ask || now - previous.at >= ENTROPY_BOOK_TOP_MS) this.record(topId, now, bid, ask, bidSz, askSz);
+        if (!previous || previous.bid !== bid || previous.ask !== ask || now - previous.at >= ENTROPY_BOOK_TOP_MS) this.record(topId, now, bid, ask, bidSz, askSz, payload.time);
       }
       return;
     }
@@ -1055,13 +1063,15 @@ export class HyperliquidStream implements LiveStream {
       if (!book) return;
       try {
         const levels = parseL2Levels(book);
-        this.record(id, now, levels.bids[0]?.[0] ?? null, levels.asks[0]?.[0] ?? null, positiveDecimal(levels.bids[0]?.[1]), positiveDecimal(levels.asks[0]?.[1]));
+        this.record(id, now, levels.bids[0]?.[0] ?? null, levels.asks[0]?.[0] ?? null, positiveDecimal(levels.bids[0]?.[1]), positiveDecimal(levels.asks[0]?.[1]), book.time);
       } catch { /* 格式不对的回应跳过 */ }
     }
   }
-  private record(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null = null, askSz: number | null = null): void {
+  /** time 是推送自带的区块毫秒时间，原样传入；不是正整数的不记。 */
+  private record(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null = null, askSz: number | null = null, time?: unknown): void {
     if (bid === null || ask === null || !(bid > 0 && ask >= bid)) return;
     this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
+    if (typeof time === 'number' && Number.isSafeInteger(time) && time > 0) this.topSources.set(id, { at: now, src: time }); else this.topSources.delete(id);
     const points = this.top.get(id) ?? [], previous = points.at(-1);
     points.push({ at: now, bid, ask, mark: null, index: null, funding: null });
     this.top.set(id, points);
@@ -1084,7 +1094,7 @@ export class HyperliquidStream implements LiveStream {
       if (last && last.end === null) last.end = this.state.lastMessageAt ?? now;
     }
     this.state.connected = false;
-    this.subscribed.clear(); this.posts.clear(); this.confirmAt.clear(); this.books.clear(); this.liveTopSizes.clear();
+    this.subscribed.clear(); this.posts.clear(); this.confirmAt.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();

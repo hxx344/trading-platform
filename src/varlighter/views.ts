@@ -196,9 +196,10 @@ export interface StoredEventView { id: number; at: number; kind: string; symbol:
 
 /** 原始样本的一页（docs/mcp.md 第 8.3 节）：rows 每行按 columns 的顺序；next 为本页最后一条的时刻，读完为 null。format 是样本格式版本（v0.88.0 起为 2）。 */
 export interface SamplesView { symbol: string; format: number; columns: (keyof Sample)[]; rows: unknown[][]; next: number | null; firstAt: number | null; retentionDays: number }
-/** 一条腿的逐笔一档的一页（docs/dexspread.md 第 30 节）：rows 每行按 columns 返回（通常为 [t, bid, ask]，Binance 腿或含挂单量的腿为 [t, bid, ask, bidQty, askQty]），买卖价为 null 是断点；next 是续读游标（原样传回 after），读完为 null。 */
-export type TickViewColumns = ['t', 'bid', 'ask'] | ['t', 'bid', 'ask', 'bidQty', 'askQty'];
-export type TickViewRow = [number, number | null, number | null] | [number, number | null, number | null, number | null, number | null];
+/** 一条腿的逐笔一档的一页（docs/dexspread.md 第 30 节）：rows 每行按 columns 返回（通常为 [t, bid, ask]，Binance 腿或含挂单量的腿为 [t, bid, ask, bidQty, askQty]，本页有带交易所时间的行时再加一列 src，见第 63 节），买卖价为 null 是断点；next 是续读游标（原样传回 after），读完为 null。 */
+export type TickViewColumns = ['t', 'bid', 'ask'] | ['t', 'bid', 'ask', 'bidQty', 'askQty'] | ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src'];
+export type TickViewRow = [number, number | null, number | null] | [number, number | null, number | null, number | null, number | null]
+  | [number, number | null, number | null, number | null, number | null, number | null];
 export interface TicksView { leg: string; columns: TickViewColumns; rows: TickViewRow[]; next: number | null; firstAt: number | null; lastAt: number | null; retentionDays: number }
 /** 到线信号的一页（第 30 节）：next 是本页最后一条的 id，读完为 null。 */
 export interface SignalsView { symbol: string | null; rows: SignalRecord[]; next: number | null; retentionDays: number }

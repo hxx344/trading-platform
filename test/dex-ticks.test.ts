@@ -11,11 +11,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { varLighterViews, routePage } from '../src/dex/host.ts';
 import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
-import type { SocketLike } from '../src/varlighter/feeds.ts';
+import { HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
-import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
+import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, TICK_SRC_MAX_SKEW_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
@@ -1635,4 +1635,147 @@ test('tickStore：旧 4 列库自动兼容迁移、旧版本写入兼容与断�
     { k: k(T0 + 4), bid: 180.22, ask: 180.32, bidQty: null, askQty: null },
   ]);
   assert.deepEqual(postReader.ticksAfter('rh:NVDA', 0, 10), [{ k: k(T0), bid: 180, ask: 180.3, bidQty: null, askQty: null }]);
+});
+
+test('交易所时间：6 列旧库原位加列，长期只读连接自动切换，回退的旧写入语句照常可写；只读视图有来源时间的页给 6 列', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  // v0.186.3 的表结构：有挂单量两列，没有 src_ms。
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    CREATE TABLE legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+    CREATE TABLE ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, bid_qty REAL, ask_qty REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+    INSERT INTO legs (id, key) VALUES (1, 'rh:BTC'), (2, 'lighter:BTC');
+    INSERT INTO ticks (leg, k, bid, ask, bid_qty, ask_qty) VALUES (1, ${k(T0)}, 100, 100.02, NULL, NULL), (2, ${k(T0)}, 99.99, 100.01, 3, 4);
+  `);
+  raw.close();
+  const longLived = openTickReader(file);
+  closing(() => longLived.close());
+  assert.deepEqual(longLived.ticksAfter('rh:BTC', 0, 10), [{ k: k(T0), bid: 100, ask: 100.02, bidQty: null, askQty: null }], '迁移前按没有来源时间读');
+
+  const store = openTickStore(file);
+  assert.equal(store.appendTicks([
+    ['rh:BTC', k(T0 + 1), 100.01, 100.03, null, null, T0 - 79],
+    ['rh:BTC', k(T0 + 2), null, null, null, null, T0], // 断点不带来源时间
+    ['rh:BTC', k(T0 + 3), 100.02, 100.04, 5, 6, 1.5], // 不是正整数的不记
+    ['rh:BTC', k(T0 + 4), 100.03, 100.05, null, null, -1],
+    ['rh:BTC', k(T0 + 5), 100.04, 100.06],
+  ]), 5);
+  const expected = [
+    { k: k(T0 + 1), bid: 100.01, ask: 100.03, bidQty: null, askQty: null, src: T0 - 79 },
+    { k: k(T0 + 2), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0 + 3), bid: 100.02, ask: 100.04, bidQty: 5, askQty: 6 },
+    { k: k(T0 + 4), bid: 100.03, ask: 100.05, bidQty: null, askQty: null },
+    { k: k(T0 + 5), bid: 100.04, ask: 100.06, bidQty: null, askQty: null },
+  ];
+  assert.deepEqual(longLived.ticksAfter('rh:BTC', k(T0), 10), expected, '写入端迁移后同一个只读连接读出来源时间');
+  assert.deepEqual(longLived.ticksAfter('lighter:BTC', 0, 10), [{ k: k(T0), bid: 99.99, ask: 100.01, bidQty: 3, askQty: 4 }], '升级前的行保持没有来源时间');
+  store.close();
+  // 再开一次不重复加列；回退到 v0.186.3 后的写入语句（显式六列）仍可写。
+  openTickStore(file).close();
+  const compat = new DatabaseSync(file);
+  try { compat.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty) VALUES (?, ?, ?, ?, ?, ?)').run(1, k(T0 + 6), 100.05, 100.07, null, null); }
+  finally { compat.close(); }
+  assert.deepEqual(longLived.ticksAfter('rh:BTC', k(T0 + 5), 10), [{ k: k(T0 + 6), bid: 100.05, ask: 100.07, bidQty: null, askQty: null }]);
+
+  const engine = createVarLighterEngine({ store: openVarLighterStore(path.join(dir, 'view.sqlite')), tickStoreFile: file, connect: () => new FakeSocket(), now: () => T0 + 10_000 });
+  closing(() => engine.close());
+  const page = engine.views.ticks(LIVE_BTC, 'a', null, null);
+  assert.deepEqual([page.leg, page.columns], ['rh:BTC', ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src']]);
+  assert.deepEqual(page.rows, [
+    [T0, 100, 100.02, null, null, null], [T0 + 1, 100.01, 100.03, null, null, T0 - 79], [T0 + 2, null, null, null, null, null],
+    [T0 + 3, 100.02, 100.04, 5, 6, null], [T0 + 4, 100.03, 100.05, null, null, null], [T0 + 5, 100.04, 100.06, null, null, null], [T0 + 6, 100.05, 100.07, null, null, null],
+  ]);
+  assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', String(k(T0 + 4)), null).columns, ['t', 'bid', 'ask'], '一行来源时间都没有的页，列与原来相同');
+  assert.deepEqual(engine.views.ticks(LIVE_BTC, 'b', null, null).columns, ['t', 'bid', 'ask', 'bidQty', 'askQty']);
+});
+
+test('交易所时间：录制器只给收到推送当时写下的行带来源时间，离谱的值、断点、每秒核对与关键帧都不带', () => {
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  let top: TopQuote | null = { bid: 100, ask: 100.02 };
+  recorder.setLegs(new Map([['entropy:NVDA', () => top], ['binance:NVDAUSDT', null]]));
+  recorder.tick('entropy:NVDA', 100, 100.02, T0, null, null, T0 - 120);
+  recorder.tick('entropy:NVDA', 100.01, 100.03, T0 + 5, null, null, T0 + 5 + TICK_SRC_MAX_SKEW_MS + 1); // 与本机时刻差得离谱
+  recorder.tick('entropy:NVDA', 100.02, 100.04, T0 + 6, null, null, 1.5);
+  recorder.tick('entropy:NVDA', 100.03, 100.05, T0 + 7, null, null, T0 + 7 - TICK_SRC_MAX_SKEW_MS);
+  recorder.tick('binance:NVDAUSDT', 180.1, 180.2, T0 + 8, 12, 0, T0 + 3);
+  recorder.tick('binance:NVDAUSDT', 180.2, 180.3, T0 + 9, 12, 7, 1); // 测试桩里的占位时间
+  top = { bid: 100.5, ask: 100.6 };
+  recorder.flush(T0 + 1_000);
+  assert.deepEqual(sink.state.batches[0]!.ticks, [
+    ['entropy:NVDA', k(T0), null, null],
+    ['entropy:NVDA', k(T0, 1), 100, 100.02, null, null, T0 - 120],
+    ['entropy:NVDA', k(T0 + 5), 100.01, 100.03],
+    ['entropy:NVDA', k(T0 + 6), 100.02, 100.04],
+    ['entropy:NVDA', k(T0 + 7), 100.03, 100.05, null, null, T0 + 7 - TICK_SRC_MAX_SKEW_MS],
+    ['binance:NVDAUSDT', k(T0 + 8), null, null],
+    ['binance:NVDAUSDT', k(T0 + 8, 1), 180.1, 180.2, 12, 0, T0 + 3],
+    ['binance:NVDAUSDT', k(T0 + 9), 180.2, 180.3, 12, 7],
+    ['entropy:NVDA', k(T0 + 1_000), 100.5, 100.6],
+  ]);
+  sink.ack(sink.state.batches[0]!);
+  recorder.flush(T0 + 1_000 + TICK_KEYFRAME_MS);
+  assert.deepEqual(sink.state.batches[1]!.ticks, [['entropy:NVDA', k(T0 + 1_000 + TICK_KEYFRAME_MS), 100.5, 100.6]], '关键帧不带来源时间');
+});
+
+test('交易所时间：Hyperliquid 的 bbo 与 l2Book 推送的区块时间只对应刚到的那个一档点，录制随行写下', async t => {
+  let clock = T0;
+  const sockets: FakeSocket[] = [], tops: number[] = [];
+  const stream = new HyperliquidStream({ connect: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; }, now: () => clock, onTop: id => tops.push(id) });
+  t.after(() => stream.close());
+  stream.setMarkets(new Map([[0, 'io:NVDA'], [1, 'io:SNDK']]));
+  stream.setDepthMarkets(new Map([[1, 'io:SNDK']]));
+  stream.start();
+  sockets[0]!.open();
+  sockets[0]!.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0 - 140, bbo: [{ px: '180.00', sz: '5', n: 1 }, { px: '180.10', sz: '5', n: 1 }] } });
+  const point = stream.topAt(0, clock)!;
+  assert.deepEqual([point.at, point.bid, point.ask, 'src' in point, stream.topSource(0, clock), stream.topSource(0, clock - 1), stream.topSource(1, clock)],
+    [T0, 180, 180.1, false, T0 - 140, null, null], '一档点的形状不变，区块时间另给');
+  clock = T0 + 300;
+  sockets[0]!.push({ channel: 'l2Book', data: { coin: 'io:SNDK', time: T0 + 210, levels: [[{ px: '99.9', sz: '10', n: 1 }], [{ px: '100.1', sz: '10', n: 1 }]] } });
+  assert.equal(stream.topSource(1, clock), T0 + 210);
+  clock = T0 + 600;
+  sockets[0]!.push({ channel: 'bbo', data: { coin: 'io:NVDA', bbo: [{ px: '180.05', sz: '5', n: 1 }, { px: '180.15', sz: '5', n: 1 }] } });
+  assert.deepEqual([stream.topAt(0, clock)?.bid, stream.topSource(0, clock), stream.topSource(0, T0)], [180.05, null, null], '没带时间的推送不沿用上一条的区块时间');
+  clock = T0 + 900;
+  sockets[0]!.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: '1795000000000', bbo: [{ px: '180.06', sz: '5', n: 1 }, { px: '180.16', sz: '5', n: 1 }] } });
+  assert.equal(stream.topSource(0, clock), null, '不是数字的时间不记');
+  clock = T0 + 1_200;
+  sockets[0]!.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0 + 1_100, bbo: [{ px: '180.07', sz: '5', n: 1 }, { px: '180.17', sz: '5', n: 1 }] } });
+  assert.equal(stream.topSource(0, clock), T0 + 1_100);
+  sockets[0]!.onclose?.({});
+  assert.equal(stream.topSource(0, clock), null, '断线清掉');
+  assert.equal(tops.length, 5);
+
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: ['BTC'] }, T0);
+  let now = T0;
+  const recording = createDexRecording({
+    store, sink: handlers => directTickSink(file, handlers, () => now),
+    activeKeys: () => [pair.key], pairOf: key => key === pair.key ? pair : undefined, pairs: () => [pair],
+    marketOf: (venue, symbol) => [pair.a, pair.b].find(leg => leg.venue === venue && leg.symbol === symbol)?.market,
+    streamOf: venue => ({
+      running: true, topAt: (_id, at) => ({ at, bid: 99, ask: 101, mark: null, index: null, funding: null }),
+      ...(venue === 'rh' ? { topSource: (_id: number, at: number) => at - 80 } : {}),
+    }),
+    now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+  });
+  recording.syncLegs();
+  recording.onTop('rh', pair.a.market.id, now);
+  recording.onTop('lighter', pair.b.market.id, now);
+  now += 1_000;
+  recording.flush();
+  await recording.close();
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.deepEqual(reader.ticksAfter('rh:BTC', 0, 10), [
+    { k: k(T0), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0, 1), bid: 99, ask: 101, bidQty: null, askQty: null, src: T0 - 80 },
+  ]);
+  assert.deepEqual(reader.ticksAfter('lighter:BTC', 0, 10), [
+    { k: k(T0), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0, 1), bid: 99, ask: 101, bidQty: null, askQty: null },
+  ], '行情流没有来源时间的场所照旧');
 });

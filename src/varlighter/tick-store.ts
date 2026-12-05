@@ -13,8 +13,8 @@ export const TICK_MIN_FREE_BYTES = 2 * 1024 ** 3;
 /** 游标 k = 本机接收毫秒 × TICK_SEQ + 同一毫秒内的序号。 */
 export const TICK_SEQ = 1000;
 
-/** 一条逐笔一档：腿键「场所:代码」、游标 k、买一、卖一；买卖价为 null 是断点（一档不可用）。 */
-export type TickRow = [leg: string, k: number, bid: number | null, ask: number | null, bidQty?: number | null, askQty?: number | null];
+/** 一条逐笔一档：腿键「场所:代码」、游标 k、买一、卖一；买卖价为 null 是断点（一档不可用）。src 是这一行所依据的推送自带的交易所毫秒时间（第 63 节），没有为 null。 */
+export type TickRow = [leg: string, k: number, bid: number | null, ask: number | null, bidQty?: number | null, askQty?: number | null, src?: number | null];
 export type SignalOutcome = 'opened' | 'blocked' | 'unsent';
 /** 一次到线信号的判断结果。 */
 export interface SignalRow {
@@ -31,6 +31,7 @@ export function freeBytesOf(file: string): number | null {
 
 const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const qtyNum = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+const srcNum = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 
 // 旧库没有记录已删除的最大 id。为升级后的新行保留独立编号段，保留旧行及客户端手里的游标。
 // 旧录制器每秒至多交 1 万个信号，发到这个编号需要 890 多年；新编号仍是 JS 安全整数。
@@ -50,7 +51,7 @@ export function openTickStore(file: string) {
     const hadSignals = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'signals'").get();
     db.exec(`
       CREATE TABLE IF NOT EXISTS legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
-      CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, bid_qty REAL, ask_qty REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, bid_qty REAL, ask_qty REAL, src_ms INTEGER, PRIMARY KEY (leg, k)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS signals (
         id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
         deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL
@@ -69,6 +70,8 @@ export function openTickStore(file: string) {
     const tickCols = new Set((db.prepare('PRAGMA table_info(ticks)').all() as { name: string }[]).map(col => col.name));
     if (!tickCols.has('bid_qty')) db.exec('ALTER TABLE ticks ADD COLUMN bid_qty REAL;');
     if (!tickCols.has('ask_qty')) db.exec('ALTER TABLE ticks ADD COLUMN ask_qty REAL;');
+    // 可空列只改表定义，不重写已有行；旧版本的读写都显式列出列名，回退不受影响（第 63 节）。
+    if (!tickCols.has('src_ms')) db.exec('ALTER TABLE ticks ADD COLUMN src_ms INTEGER;');
     db.prepare('INSERT OR IGNORE INTO signal_cursor (singleton, floor) VALUES (1, ?)').run(hadSignals ? LEGACY_SIGNAL_CURSOR_FLOOR : 0);
     // 仅在清理抬高水位或 SQLite 要复用编号时写额外数据。触发器随库保留，回退后的旧写入程序同样遵守。
     db.exec(`
@@ -86,7 +89,7 @@ export function openTickStore(file: string) {
   const legIds = new Map<string, number>();
   const addLeg = db.prepare('INSERT OR IGNORE INTO legs (key) VALUES (?)'), legId = db.prepare('SELECT id FROM legs WHERE key = ?');
   const allLegs = db.prepare('SELECT id FROM legs');
-  const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty) VALUES (?, ?, ?, ?, ?, ?)');
+  const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty, src_ms) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
   const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
@@ -121,12 +124,12 @@ export function openTickStore(file: string) {
       if (!rows.length) return 0;
       return transaction(() => {
         let written = 0;
-        for (const [leg, k, bid, ask, bidQty, askQty] of rows) {
+        for (const [leg, k, bid, ask, bidQty, askQty, src] of rows) {
           if (typeof leg !== 'string' || !Number.isSafeInteger(k) || k < 0) continue;
           const b = num(bid), a = num(ask);
           const bq = b === null || a === null ? null : qtyNum(bidQty);
           const aq = b === null || a === null ? null : qtyNum(askQty);
-          written += Number(addTick.run(idOf(leg), k, b, a, bq, aq).changes);
+          written += Number(addTick.run(idOf(leg), k, b, a, bq, aq, b === null || a === null ? null : srcNum(src)).changes);
         }
         return written;
       });
@@ -179,40 +182,42 @@ export function openTickReader(file: string) {
     try {
       db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON');
       const tableInfo = db.prepare('PRAGMA table_info(ticks)');
-      const hasQtyCols = (): boolean => {
+      // 写入端迁移之前旧库缺后加的列：缺的按 NULL 读，每次读取时再看一眼，补齐后换成带列的语句。
+      const columns = (): { qty: boolean; src: boolean } => {
         const tickCols = new Set((tableInfo.all() as { name: string }[]).map(col => col.name));
-        return tickCols.has('bid_qty') && tickCols.has('ask_qty');
+        return { qty: tickCols.has('bid_qty') && tickCols.has('ask_qty'), src: tickCols.has('src_ms') };
       };
-      const hasQty = hasQtyCols();
+      const pageOf = (has: { qty: boolean; src: boolean }) => db.prepare(
+        `SELECT k, bid, ask, ${has.qty ? 'bid_qty, ask_qty' : 'NULL AS bid_qty, NULL AS ask_qty'}, ${has.src ? 'src_ms' : 'NULL AS src_ms'} FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?`);
+      const has = columns();
       return {
         legId: db.prepare('SELECT id FROM legs WHERE key = ?'),
-        hasQtyCols,
-        hasQty,
-        page: db.prepare(hasQty
-          ? 'SELECT k, bid, ask, bid_qty, ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'
-          : 'SELECT k, bid, ask, NULL AS bid_qty, NULL AS ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?'),
+        columns, pageOf, has,
+        page: pageOf(has),
         first: db.prepare('SELECT min(k) AS k FROM ticks WHERE leg = ?'), last: db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?'),
         signalsAll: db.prepare('SELECT * FROM signals WHERE id > ? ORDER BY id LIMIT ?'), signalsPair: db.prepare('SELECT * FROM signals WHERE pair = ? AND id > ? ORDER BY id LIMIT ?'),
       };
     } catch (error) { db.close(); throw error; }
   })();
-  const { legId, hasQtyCols, first, last, signalsAll, signalsPair } = prepared;
-  let { hasQty, page } = prepared;
+  const { legId, columns, pageOf, first, last, signalsAll, signalsPair } = prepared;
+  let { has, page } = prepared;
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
   let refStatement: typeof first | null = null;
   let sourceRefStatement: typeof first | null = null;
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
-    ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null; bidQty: number | null; askQty: number | null }[] {
+    /** src 只在这一行有交易所时间时才有这个属性（第 63 节）。 */
+    ticksAfter(leg: string, after: number, limit: number): { k: number; bid: number | null; ask: number | null; bidQty: number | null; askQty: number | null; src?: number }[] {
       const id = idOf(leg);
       if (id === null) return [];
-      if (!hasQty && hasQtyCols()) {
-        hasQty = true;
-        page = db.prepare('SELECT k, bid, ask, bid_qty, ask_qty FROM ticks WHERE leg = ? AND k > ? ORDER BY k LIMIT ?');
+      if (!has.qty || !has.src) {
+        const now = columns();
+        if (now.qty !== has.qty || now.src !== has.src) { has = now; page = pageOf(has); }
       }
-      return (page.all(id, after, limit) as { k: number; bid: number | null; ask: number | null; bid_qty: number | null; ask_qty: number | null }[]).map(row => ({
-        k: Number(row.k), bid: num(row.bid), ask: num(row.ask), bidQty: qtyNum(row.bid_qty), askQty: qtyNum(row.ask_qty),
-      }));
+      return (page.all(id, after, limit) as { k: number; bid: number | null; ask: number | null; bid_qty: number | null; ask_qty: number | null; src_ms: number | null }[]).map(row => {
+        const src = srcNum(row.src_ms);
+        return { k: Number(row.k), bid: num(row.bid), ask: num(row.ask), bidQty: qtyNum(row.bid_qty), askQty: qtyNum(row.ask_qty), ...(src !== null ? { src } : {}) };
+      });
     },
     /** 这条腿最早与最晚一行的毫秒时刻；没有记录为 null。 */
     range(leg: string): { firstAt: number | null; lastAt: number | null } {

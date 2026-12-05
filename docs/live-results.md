@@ -427,3 +427,14 @@
 - **Binance `STRCUSDT` 实盘合约规则与 L205**：在真实 `oil` Binance 账户（PM 或标准账户）下核实 `STRCUSDT` 的真实 `exchangeInfo`（`tickSize`、`quantityStep`、`minQuantity`、`minNotional`、`contractType`）与 `bookTicker` 点差，以及 `nativePositions` / `allOpenOrderSymbols` 与 `native-spread`、`aster-wick` 的双向 L205 隔离。
 - **CoW 主网限价单挂单、改价与撤单**：先以极深折价（如 `-15%`，单档 `$500`）启动实盘观察 2–3 轮 180s 短有效期滚动挂单，核实 CoW API 接受 EIP-712 `GPv2Order` 与 `OrderCancellations` 批量零 Gas 撤单、30s 保护窗内不双挂、到期后 `validTo + 60s` 链上 `GPv2Settlement.filledAmount` 核验正常。
 - **小额实盘闭环**：实盘成交一笔后核对 CoW 正盈余全额入仓、Binance `STRCUSDT` 自动开空对冲成交价与滑点，以及回归或手动退出 `apxUSD → USDC` 卖单成交后的 `reduceOnly` 自动平空与已实现盈亏统计。
+
+## 待实测：逐笔录制的交易所时间（[dexspread.md](dexspread.md) 第 63 节，v0.187.0）
+
+只在单元测试上验证过，尚未在真实服务器上跑过。上线后经只读 MCP `varlighter(view="ticks")` 核对并回填本节：
+
+- 升级后 DEX 服务日志里没有「逐笔录制线程启动失败」，`sources.record` 的 `written` 继续增长、`dropped` 没有因升级多出来；`ticks.sqlite` 的 `ticks` 表多出 `src_ms` 列，升级前的行仍可读。
+- `binance:NVDAUSDT|entropy:NVDA` 的 `leg=b`（Entropy）与 `leg=binance` 新行是否带 `src`；`columns` 是否为 6 列。
+- Entropy 腿 `t − src` 的分布（p10 / p50 / p90 / 最大）：这就是区块时间到本机接收的毫秒数，含时钟差。2026-12-06 用实盘订单反推的回测等效延迟比名义多 100–150 毫秒，看实测是否落在这个量级；出现负值说明本机时钟慢于链上时间。
+- Binance 腿 `t − src` 与第 55 节 `rawMs` 是否一致。
+- 每秒核对补的行与 60 秒关键帧是否确实没有 `src`；一天下来库的增长是否与估计的每币种 3–4 MiB 相符。
+- 按 `src` 对齐两条腿重放 146 笔实盘开仓、反手单时，预测成交率是否回到实盘的 31% 附近（决定回测是否改成按交易所时间取价）。

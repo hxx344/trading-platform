@@ -165,7 +165,9 @@ export function createBinanceTickFeed({ connect, fetchImpl, now, monoNow, log, r
     if (last && last.bid === bid && last.ask === ask && !shouldRecordSamePriceQty(last, bidQty, askQty, monoAt)) return;
     const t = now();
     tops.set(symbol, { bid, ask, ...(bidQty !== null ? { bidQty } : {}), ...(askQty !== null ? { askQty } : {}), monoAt }); lastTickAt = t;
-    recorder.tick(BINANCE_LEG_PREFIX + symbol, bid, ask, t, bidQty, askQty);
+    // 撮合时间 T（没有用事件时间 E）随行录下（第 63 节）；是否可信由录制器按与本机时刻的差判断。
+    const src = typeof data.T === 'number' ? data.T : typeof data.E === 'number' ? data.E : null;
+    recorder.tick(BINANCE_LEG_PREFIX + symbol, bid, ask, t, bidQty, askQty, src);
   }
   /** 同代码不一定是同一个标的（美股代码与代币重名）：逐个配对核对，合约的中间价对不上这个配对任何一条腿的标记价就不给它录。标记价还没有时先不判。 */
   function judge(symbol: string, mid: number): void {

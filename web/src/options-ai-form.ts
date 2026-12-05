@@ -1,0 +1,193 @@
+// Pure, DOM-free helpers and validation for the Options AI proposal tab (tested in test/options-ai-form.test.ts).
+import type {
+  AiAction,
+  AiConfidence,
+  AiDirection,
+  AiEffort,
+  AiProposalRecord,
+  AiProposalStatus,
+  AiRunStatus,
+  AiSettings,
+  CustomComboEvaluation,
+} from './options-ai-types.ts';
+import type { CustomRiskType, Preview } from './options-types.ts';
+
+export const OPTIONS_AI_PATH = '/api/options/ai';
+export const OPTIONS_AI_REFRESH_PATH = '/api/options/ai/refresh';
+export const OPTIONS_AI_CANCEL_PATH = '/api/options/ai/cancel';
+export const OPTIONS_AI_SETTINGS_PATH = '/api/options/ai/settings';
+export const optionsAiIgnorePath = (proposalId: string): string => `/api/options/ai/proposals/${encodeURIComponent(proposalId)}/ignore`;
+
+export const AI_EFFORT_OPTIONS: readonly { value: '' | AiEffort; label: string }[] = [
+  { value: '', label: '默认' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'xhigh', label: 'xhigh' },
+  { value: 'max', label: 'max' },
+];
+
+export const AI_ACTION_LABEL: Record<AiAction, string> = {
+  open: '建议开仓',
+  close: '建议平仓',
+  hold: '继续持有',
+  wait: '暂且观望',
+};
+
+export const AI_DIRECTION_LABEL: Record<AiDirection, string> = {
+  bullish: '偏多',
+  bearish: '偏空',
+  neutral: '中性震荡',
+  volatility: '波动率结构',
+};
+
+export const AI_CONFIDENCE_LABEL: Record<AiConfidence, string> = {
+  high: '高置信',
+  medium: '中置信',
+  low: '低置信',
+};
+
+export const AI_STATUS_LABEL: Record<AiProposalStatus, string> = {
+  active: '待确认',
+  invalid: '风控拦截',
+  ignored: '已忽略',
+  executed: '已提交执行',
+  superseded: '已被新提案替代',
+  expired: '已过期',
+};
+
+export const AI_RISK_TYPE_LABEL: Record<CustomRiskType, string> = {
+  defined: '限定风险',
+  calendar_covered: '跨期覆盖',
+  naked_short: '含裸卖腿',
+};
+
+export const AI_RUN_STATUS_LABEL: Record<AiRunStatus, string> = {
+  running: '分析中',
+  succeeded: '成功',
+  failed: '失败',
+  cancelled: '已中止',
+  auth_expired: '凭据过期',
+};
+
+/** Builds the POST /api/options/plans body for an actionable AI proposal (never sends raw legs from client). */
+export function aiPlanBody(proposal: Pick<AiProposalRecord, 'id' | 'output'>): Record<string, unknown> | null {
+  if (proposal.output.action === 'open') return { operation: 'open', mode: 'ai_custom', proposalId: proposal.id };
+  if (proposal.output.action === 'close') return { operation: 'close' };
+  return null;
+}
+
+/** Single-expiry open proposals can reuse the standard expiry PayoffChart; cross-expiry combos cannot. */
+export function aiCanShowPayoff(
+  proposal: Pick<AiProposalRecord, 'output'>,
+  evaluation: CustomComboEvaluation | null,
+): evaluation is CustomComboEvaluation {
+  return proposal.output.action === 'open' && evaluation !== null && !evaluation.crossExpiry && evaluation.legs.length > 0;
+}
+
+export function aiPayoffPreview(evaluation: CustomComboEvaluation): Pick<Preview, 'netCreditUsd' | 'legs' | 'index' | 'unboundedLoss'> {
+  return {
+    netCreditUsd: evaluation.estimatedNetUsd,
+    legs: evaluation.legs,
+    index: evaluation.index,
+    unboundedLoss: evaluation.unboundedLoss,
+  };
+}
+
+export interface AiSettingsDraft {
+  enabled: boolean;
+  intervalMinutes: string;
+  notifyFeishu: boolean;
+  allowNakedShort: boolean;
+  maxRiskUsd: string;
+  maxMarginUsd: string;
+  defaultQty: string;
+  model: string;
+  effort: '' | AiEffort;
+  timeoutSeconds: string;
+}
+
+export function aiSettingsToDraft(settings: AiSettings): AiSettingsDraft {
+  return {
+    enabled: settings.enabled,
+    intervalMinutes: String(settings.intervalMinutes),
+    notifyFeishu: settings.notifyFeishu,
+    allowNakedShort: settings.allowNakedShort,
+    maxRiskUsd: settings.maxRiskUsd === null ? '' : String(settings.maxRiskUsd),
+    maxMarginUsd: settings.maxMarginUsd === null ? '' : String(settings.maxMarginUsd),
+    defaultQty: settings.defaultQty,
+    model: settings.model ?? '',
+    effort: settings.effort ?? '',
+    timeoutSeconds: String(settings.timeoutSeconds),
+  };
+}
+
+export function aiDraftDirty(draft: AiSettingsDraft, base: AiSettings): boolean {
+  const initial = aiSettingsToDraft(base);
+  return (Object.keys(initial) as (keyof AiSettingsDraft)[]).some(key => draft[key] !== initial[key]);
+}
+
+const QTY_RE = /^\d{1,4}(\.\d{1,8})?$/;
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/;
+
+export function parseAiSettingsDraft(
+  draft: AiSettingsDraft,
+  expectedRevision: number,
+  hardLimits: { maxRiskUsd: number; maxMarginUsd: number },
+): { body: Record<string, unknown> } | { error: string } {
+  const intervalText = draft.intervalMinutes.trim();
+  if (!/^\d+$/.test(intervalText)) return { error: '定时分析间隔须为 30 到 1440 的整数（分钟）' };
+  const intervalMinutes = Number(intervalText);
+  if (intervalMinutes < 30 || intervalMinutes > 1440) return { error: '定时分析间隔须为 30 到 1440 的整数（分钟）' };
+
+  const timeoutText = draft.timeoutSeconds.trim();
+  if (!/^\d+$/.test(timeoutText)) return { error: '单次超时须为 30 到 600 的整数（秒）' };
+  const timeoutSeconds = Number(timeoutText);
+  if (timeoutSeconds < 30 || timeoutSeconds > 600) return { error: '单次超时须为 30 到 600 的整数（秒）' };
+
+  const parseCap = (text: string, hard: number, label: string): { value: number | null } | { error: string } => {
+    const trimmed = text.trim();
+    if (trimmed === '') return { value: null };
+    if (!/^\d+(\.\d+)?$/.test(trimmed)) return { error: `${label}须为正数或留空` };
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return { error: `${label}须为正数或留空` };
+    if (num > hard) return { error: `${label}不能高于账户上限 ${hard} USD` };
+    return { value: num };
+  };
+  const riskCap = parseCap(draft.maxRiskUsd, hardLimits.maxRiskUsd, 'AI 最大亏损上限');
+  if ('error' in riskCap) return riskCap;
+  const marginCap = parseCap(draft.maxMarginUsd, hardLimits.maxMarginUsd, 'AI 保证金上限');
+  if ('error' in marginCap) return marginCap;
+
+  const qtyText = draft.defaultQty.trim();
+  if (!QTY_RE.test(qtyText) || !(Number(qtyText) > 0) || Number(qtyText) > 1_000) {
+    return { error: '默认参考数量须为不超过 1000 的正数（最多 8 位小数）' };
+  }
+  const modelText = draft.model.trim();
+  if (modelText !== '' && !MODEL_RE.test(modelText)) {
+    return { error: '模型名称仅允许字母、数字与常见分隔符（1–80 字符）' };
+  }
+
+  return {
+    body: {
+      expectedRevision,
+      enabled: draft.enabled,
+      intervalMinutes,
+      notifyFeishu: draft.notifyFeishu,
+      allowNakedShort: draft.allowNakedShort,
+      maxRiskUsd: riskCap.value,
+      maxMarginUsd: marginCap.value,
+      defaultQty: qtyText.replace(/^0+(?=\d)/, ''),
+      model: modelText === '' ? null : modelText,
+      effort: draft.effort === '' ? null : draft.effort,
+      timeoutSeconds,
+    },
+  };
+}
+
+export function formatDte(expiry: number, now: number): string {
+  const days = (expiry - now) / 86_400_000;
+  if (!Number.isFinite(days)) return '--';
+  if (days < 1) return `${Math.max(0, Math.round(days * 24))}h`;
+  return `${days.toFixed(1)}d`;
+}

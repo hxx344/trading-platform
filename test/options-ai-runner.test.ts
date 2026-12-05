@@ -1,0 +1,176 @@
+// Tests for headless `agy -p` runner: strict env allowlist (zero secret inheritance), JSON envelope parsing,
+// real child-process execution via a Node stub (happy path + schema file cleanup, auth_expired, timeout kill,
+// abort cancellation, stdout overflow kill, missing binary ENOENT).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildSafeChildEnv, createAgyCliRunner, parseAgyJsonEnvelope } from '../src/options/ai-runner.ts';
+
+let stubSeq = 0;
+function writeStub(dir: string, code: string): string {
+  const file = join(dir, `agy-stub-${++stubSeq}.mjs`);
+  writeFileSync(file, code, 'utf8');
+  return file;
+}
+
+test('buildSafeChildEnv：仅保留白名单变量，剔除交易密钥与无关环境，支持 TP_OPTIONS_AI_HOME', () => {
+  const env = buildSafeChildEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/default',
+    HTTP_PROXY: 'http://127.0.0.1:7890',
+    TP_OPTIONS_AI_HOME: '/var/lib/agy-home',
+    BYBIT_API_SECRET: 'super-secret',
+    GEMINI_API_KEY: 'should-not-leak',
+    TP_SESSION_SECRET: 'nope',
+    AWS_SECRET_ACCESS_KEY: 'nope',
+  });
+  assert.equal(env.PATH, '/usr/bin');
+  assert.equal(env.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(env.HOME, '/var/lib/agy-home');
+  assert.equal(env.BYBIT_API_SECRET, undefined);
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.TP_SESSION_SECRET, undefined);
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+});
+
+test('parseAgyJsonEnvelope：支持 structured_output 与 response JSON，识别 auth_expired 与错误状态', () => {
+  const ok1 = parseAgyJsonEnvelope(JSON.stringify({ status: 'SUCCESS', conversation_id: 'c1', structured_output: { action: 'wait' }, usage: { input: 100 } }), '');
+  assert.equal(ok1.ok, true);
+  if (ok1.ok) {
+    assert.deepEqual(ok1.output, { action: 'wait' });
+    assert.equal(ok1.conversationId, 'c1');
+    assert.deepEqual(ok1.usage, { input: 100 });
+  }
+
+  const ok2 = parseAgyJsonEnvelope(JSON.stringify({ status: 'SUCCESS', response: '{"action":"hold"}' }), '');
+  assert.equal(ok2.ok, true);
+  if (ok2.ok) assert.deepEqual(ok2.output, { action: 'hold' });
+
+  const auth1 = parseAgyJsonEnvelope(JSON.stringify({ status: 'ERROR', error: 'Authentication required (code: -32000)' }), '');
+  assert.equal(auth1.ok, false);
+  if (!auth1.ok) assert.equal(auth1.kind, 'auth_expired');
+
+  const auth2 = parseAgyJsonEnvelope('', 'Error: Credentials expired, please sign in');
+  assert.equal(auth2.ok, false);
+  if (!auth2.ok) assert.equal(auth2.kind, 'auth_expired');
+
+  const badJson = parseAgyJsonEnvelope('not json', '');
+  assert.equal(badJson.ok, false);
+  if (!badJson.ok) assert.equal(badJson.kind, 'invalid_output');
+
+  const cancelled = parseAgyJsonEnvelope(JSON.stringify({ status: 'CANCELED', error: 'user interrupted' }), '');
+  assert.equal(cancelled.ok, false);
+  if (!cancelled.ok) assert.equal(cancelled.kind, 'cancelled');
+});
+
+test('createAgyCliRunner：正常调用传入隔离参数/stdin/schema 并清理临时 schema 文件，不泄露父进程密钥', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ai-runner-ok-'));
+  const workDir = join(dir, 'work');
+  try {
+    const stub = writeStub(dir, `
+      import { readFileSync } from 'node:fs';
+      const args = process.argv.slice(2);
+      const schemaIdx = args.indexOf('--json-schema');
+      const schemaPath = schemaIdx >= 0 ? args[schemaIdx + 1] : '';
+      const schemaText = schemaPath ? readFileSync(schemaPath, 'utf8') : '';
+      let stdin = '';
+      for await (const chunk of process.stdin) stdin += chunk;
+      process.stdout.write(JSON.stringify({
+        status: 'SUCCESS',
+        conversation_id: 'conv-test-1',
+        structured_output: {
+          echoArgs: args,
+          stdinLen: stdin.length,
+          hasSchema: schemaText.includes('"action"'),
+          leakedSecret: process.env.SECRET_SHOULD_NOT_EXIST ?? null,
+        },
+      }));
+    `);
+    const runner = createAgyCliRunner({
+      bin: process.execPath,
+      baseArgs: [stub],
+      workDir,
+      envSource: { ...process.env, SECRET_SHOULD_NOT_EXIST: 'top-secret' },
+    });
+    const res = await runner.run({
+      runId: 'run001',
+      prompt: 'hello bybit options prompt',
+      schema: { type: 'object', properties: { action: { type: 'string' } } },
+      timeoutMs: 10_000,
+      model: 'gemini-2.5-pro',
+      effort: 'medium',
+      signal: new AbortController().signal,
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      const out = res.output as { echoArgs: string[]; stdinLen: number; hasSchema: boolean; leakedSecret: string | null };
+      assert.ok(out.echoArgs.includes('-p'));
+      assert.ok(out.echoArgs.includes('--mode') && out.echoArgs.includes('plan'));
+      assert.ok(out.echoArgs.includes('--sandbox'));
+      assert.ok(out.echoArgs.includes('--disable-slash-commands'));
+      assert.ok(out.echoArgs.includes('--model') && out.echoArgs.includes('gemini-2.5-pro'));
+      assert.ok(out.echoArgs.includes('--effort') && out.echoArgs.includes('medium'));
+      assert.equal(out.stdinLen, 'hello bybit options prompt'.length);
+      assert.equal(out.hasSchema, true);
+      assert.equal(out.leakedSecret, null, '父进程密钥不得传入子进程');
+    }
+    assert.equal(existsSync(join(workDir, 'schema-run001.json')), false, '临时 schema 文件须在结束后删除');
+    assert.deepEqual(readdirSync(workDir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createAgyCliRunner：凭据过期、主动取消、stdout 超限、缺少二进制文件均按分类收尾', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ai-runner-err-'));
+  const workDir = join(dir, 'work');
+  try {
+    // 1) auth_expired
+    const authStub = writeStub(dir, `
+      process.stderr.write('Authentication required: please sign in');
+      process.exit(1);
+    `);
+    const authRunner = createAgyCliRunner({ bin: process.execPath, baseArgs: [authStub], workDir });
+    const authRes = await authRunner.run({ runId: 'r-auth', prompt: 'x', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(authRes.ok, false);
+    if (!authRes.ok) assert.equal(authRes.kind, 'auth_expired');
+
+    // 2) abort cancellation kills hung child
+    const hangStub = writeStub(dir, `
+      setInterval(() => {}, 1000);
+    `);
+    const hangRunner = createAgyCliRunner({ bin: process.execPath, baseArgs: [hangStub], workDir });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 120);
+    const cancelRes = await hangRunner.run({ runId: 'r-cancel', prompt: 'x', schema: {}, timeoutMs: 15_000, signal: controller.signal });
+    assert.equal(cancelRes.ok, false);
+    if (!cancelRes.ok) assert.equal(cancelRes.kind, 'cancelled');
+    assert.equal(existsSync(join(workDir, 'schema-r-cancel.json')), false);
+
+    // 3) stdout exceeds maxStdoutBytes -> output_limit
+    const floodStub = writeStub(dir, `
+      process.stdout.write('A'.repeat(4096));
+    `);
+    const floodRunner = createAgyCliRunner({ bin: process.execPath, baseArgs: [floodStub], workDir, maxStdoutBytes: 512 });
+    const floodRes = await floodRunner.run({ runId: 'r-flood', prompt: 'x', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(floodRes.ok, false);
+    if (!floodRes.ok) assert.equal(floodRes.kind, 'output_limit');
+
+    // 4) timeout kills hung child
+    const timeoutRunner = createAgyCliRunner({ bin: process.execPath, baseArgs: [hangStub], workDir, timeoutGraceMs: 20 });
+    const timeoutRes = await timeoutRunner.run({ runId: 'r-timeout', prompt: 'x', schema: {}, timeoutMs: 120, signal: new AbortController().signal });
+    assert.equal(timeoutRes.ok, false);
+    if (!timeoutRes.ok) assert.equal(timeoutRes.kind, 'timeout');
+    assert.equal(existsSync(join(workDir, 'schema-r-timeout.json')), false);
+
+    // 5) missing binary -> not_found
+    const missingRunner = createAgyCliRunner({ bin: join(dir, 'does-not-exist-agy-bin'), workDir });
+    const missingRes = await missingRunner.run({ runId: 'r-miss', prompt: 'x', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(missingRes.ok, false);
+    if (!missingRes.ok) assert.equal(missingRes.kind, 'not_found');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

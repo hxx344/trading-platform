@@ -4,7 +4,7 @@ import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  autoOpenConfirm, chainLines, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
+  autoOpenConfirm, chainLines, formatPlanLimit, HEDGE_PRESETS, hedgePlanLines, hedgeTaskLine, isActive, parseHedgeRatio, money, orderState, payoffAt, payoffCurve, planBody, planLimit, parseQuantity, quantityText, QUANTITY_PRESETS,
   signedMoney, startBody, STATUS_TEXT, scheduleTime, strategyName, legWord, m50Summary, taskSummary, utcDate, utcTime,
 } from './options-form.ts';
 import type { ChainRow, GreekName, OptionsMarket, OptionsState, Plan, Preview, PreviewView, ScheduleView, StrategyMode, Task, TaskAccepted } from './options-types.ts';
@@ -17,6 +17,7 @@ import type { PerformanceChoice } from './OptionsPerformance.tsx';
 const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));
 const RfqPane = lazy(() => import('./OptionsRfq.tsx').then(m => ({ default: m.RfqPane })));
 const IvPane = lazy(() => import('./OptionsIv.tsx').then(m => ({ default: memo(m.IvPane) })));
+const AiPane = lazy(() => import('./OptionsAi.tsx').then(m => ({ default: m.OptionsAiPane })));
 
 // The options page follows the workbench Greeks desk (modules/greeks/app/static/index.html and app.js, 2f0593d): the
 // page header, five tabs (执行台, 持仓, 组合执行, 收益 in OptionsPerformance.tsx, 组合询价 in OptionsRfq.tsx), the alert strip, then the desk grid — strategy figures, the chain, the
@@ -30,10 +31,10 @@ const ACTIVE_MS = 1_000;
 const IDLE_MS = 5_000;
 const MARKET_MS = 10_000;
 const WRITE_TIMEOUT_MS = 30_000;
-export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv';
+export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai';
 const TABS: { tab: OptionsTab; href: string; text: string }[] = [
   { tab: 'desk', href: '#/options', text: '执行台' }, { tab: 'positions', href: '#/options/positions', text: '持仓' }, { tab: 'orders', href: '#/options/orders', text: '组合执行' },
-  { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' }, { tab: 'iv', href: '#/options/iv', text: 'IV 监控' },
+  { tab: 'performance', href: '#/options/performance', text: '收益' }, { tab: 'rfq', href: '#/options/rfq', text: '组合询价' }, { tab: 'ai', href: '#/options/ai', text: 'AI 提案' }, { tab: 'iv', href: '#/options/iv', text: 'IV 监控' },
 ];
 const STOP_CONFIRM = '停止只撤未成交委托，已成交部分保留。确认停止？';
 const acceptsTask = (answer: TaskAccepted, planId: string) => answer?.planId === planId && /^[0-9a-f]{16}$/.test(answer.taskId)
@@ -193,7 +194,7 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
   const unknown = summary.legs.some(leg => leg.unknown);
   const message = task.error ?? (task.netBlocked ? '净价限制已触发，未成交委托已停止。' : task.riskBlocked ? '组合风险超出上限，未成交委托已停止。' : null);
   return <article className="execution-card" data-active={String(active)}>
-    <div className="execution-card-head"><div><h3>{task.scheduled ? <span className="lock-badge scheduled-tag">定时</span> : null}{task.rfq ? <span className="lock-badge scheduled-tag" title={`询价 ${task.rfq.rfqId} · 报价 ${task.rfq.quoteId}`}>询价 · {task.rfq.deskCode || '做市商'}</span> : null}{task.type === 'close' ? '平仓组合' : '开仓组合'} · {strategyName(task.mode)}</h3><span className="execution-status">{STATUS_TEXT[task.status]}{unknown ? ' · 成交待核对' : ''}</span></div>
+    <div className="execution-card-head"><div><h3>{task.scheduled ? <span className="lock-badge scheduled-tag">定时</span> : null}{task.aiProposalId ? <span className="lock-badge scheduled-tag" title={`来自 AI 提案 ${task.aiProposalId}`}>AI 提案</span> : null}{task.rfq ? <span className="lock-badge scheduled-tag" title={`询价 ${task.rfq.rfqId} · 报价 ${task.rfq.quoteId}`}>询价 · {task.rfq.deskCode || '做市商'}</span> : null}{task.type === 'close' ? '平仓组合' : '开仓组合'} · {strategyName(task.mode)}</h3><span className="execution-status">{STATUS_TEXT[task.status]}{unknown ? ' · 成交待核对' : ''}</span></div>
       <span>耗时 {Math.floor(elapsed / 60)}分 {elapsed % 60}秒</span>
       {active ? <button type="button" className="button stop-execution" disabled={stopped || stopping} onClick={() => onStop(task)}>{stopped ? '已请求停止 · 等待终态' : stopping ? '停止请求待核对…' : '停止执行'}</button> : null}</div>
     <div className="execution-progress"><span>完成 {summary.completedLegs} / {summary.totalLegs} 腿</span><span>{summary.ratio === null ? '进度待核对' : `${Math.round(summary.ratio * 100)}%`}</span><progress max={1} value={summary.ratio ?? undefined} aria-label="组合成交进度" /></div>
@@ -226,7 +227,8 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
 function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit }: { plan: Plan | null; error: string | null; sending: boolean; pending: boolean; fallback: boolean; onClose: () => void; onSubmit: (limit: string) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [limit, setLimit] = useState('');
-  const [confirmed, setConfirmed] = useState(false);
+  // Bind confirmation to the exact planId so switching plans is unconfirmed on the very same render frame.
+  const [confirmedPlanId, setConfirmedPlanId] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   // Counted from when the plan arrived over the server's own lifetime (expiresAt − createdAt, both server clock), so a
   // browser clock that is off does not expire a fresh plan; the server still refuses a late start.
@@ -238,9 +240,9 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
     if (!plan && element.open) element.close();
   }, [plan]);
   useEffect(() => {
-    if (!plan) return;
-    setLimit(planLimit(plan) === null ? '' : String(planLimit(plan)));
-    setConfirmed(false);
+    if (!plan) { setConfirmedPlanId(null); return; }
+    setLimit(formatPlanLimit(planLimit(plan)));
+    setConfirmedPlanId(null);
     setDeadline(Date.now() + Math.max(0, plan.expiresAt - plan.createdAt));
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1_000);
@@ -249,19 +251,20 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
   const closing = plan?.operation === 'close';
   const left = plan ? Math.max(0, Math.ceil((deadline - now) / 1000)) : 0;
   const expired = left <= 0 && !pending;
-  useEffect(() => { if (plan && expired) setConfirmed(false); }, [plan, expired]);
+  const confirmed = plan !== null && !expired && confirmedPlanId === plan.planId;
+  useEffect(() => { if (plan && expired && confirmedPlanId === plan.planId) setConfirmedPlanId(null); }, [plan, expired, confirmedPlanId]);
   return <dialog ref={dialog} className="trade-dialog" aria-labelledby="planTitle" onCancel={event => { event.preventDefault(); onClose(); }}>
     {plan ? <>
       <div className="dialog-head"><div><div className="kicker">确认固定交易方案</div><h2 id="planTitle">{closing ? '核对平仓方案' : '核对开仓方案'}</h2></div><button className="link-button" type="button" onClick={onClose}>关闭</button></div>
-      <p className="plan-environment">主网实盘 · {closing ? '跟踪持仓的实际剩余数量' : strategyName(plan.mode)}</p>
+      <p className="plan-environment">主网实盘 · {closing ? '跟踪持仓的实际剩余数量' : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}</p>
       <p className="plan-expiry" role="timer" aria-live="off">{left > 0 ? `方案 ${left} 秒后过期，过期后须重新核对` : pending ? '方案已过期；上次提交结果未知，仍可点确认用同一请求编号核对' : '方案已过期，请关闭后重新核对'}</p>
       <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>参考价 {number(leg.referencePrice)} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
-      <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(plan.estimatedGrossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(plan.estimatedFeeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(plan.estimatedNetUsd)}</strong></div><div><span>预估保证金</span><strong>{money(plan.estimatedMarginUsd)}</strong></div></div>
-      <label id="planNetLabel" htmlFor="planNetLimit">{closing ? '最多接受的平仓净支出（含预估手续费）· USD' : '最低接受的开仓净收入（扣预估手续费）· USD'}</label>
-      <input id="planNetLimit" type="text" inputMode="decimal" autoComplete="off" value={limit} readOnly={pending} onChange={event => setLimit(event.target.value)} aria-describedby="planRisk planError" />
-      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : ''}各腿分别执行；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : ''}{!closing && fallback ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量和届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
+      <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(plan.estimatedGrossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(plan.estimatedFeeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(plan.estimatedNetUsd)}</strong></div><div><span>预估保证金</span><strong>{money(plan.estimatedMarginUsd)}</strong></div>{!closing && plan.mode === 'ai_custom' ? <div><span>保守最大亏损</span><strong className="loss">{plan.unboundedLoss ? '无上限' : money(plan.maxLossUsd ?? null)}</strong></div> : null}</div>
+      <label id="planNetLabel" htmlFor="planNetLimit">{closing ? '最多接受的平仓净支出（含预估手续费）· USD' : '最低接受的开仓净收入（扣预估手续费，负数表示最多净支出）· USD'}</label>
+      <input id="planNetLimit" type="text" autoComplete="off" value={limit} readOnly={pending} onChange={event => setLimit(event.target.value)} aria-describedby="planRisk planError" />
+      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}各腿分别执行（先买后卖）；净价限制不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{closing ? '净支出为负数表示平仓应取得净收入。' : plan.estimatedNetUsd < 0 ? '当前为净支出组合：最低净收入填负数（如 -1500 表示最多净支出 1500 USD）。' : ''}{!closing && fallback ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的最低净收入限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量和届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
       <p id="planError" className="loss" role="status">{error ?? ''}</p>
-      <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmed(event.target.checked)} /><span>{closing ? '我确认按以上合约、方向和实际剩余数量平仓。' : `我确认以上固定合约、方向、数量与净价限制${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
+      <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmedPlanId(event.target.checked && plan ? plan.planId : null)} /><span>{closing ? '我确认按以上合约、方向和实际剩余数量平仓。' : `我确认以上固定合约、方向、数量与净价限制${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : plan.riskType === 'naked_short' ? '，并了解含未对冲卖出腿的组合风险' : plan.riskType === 'calendar_covered' ? '，并了解跨到期日路径风险' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
       <button className="button primary" type="button" disabled={!confirmed || sending || expired} data-busy={sending ? '' : undefined} onClick={() => onSubmit(limit)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>
     </> : null}
   </dialog>;
@@ -466,9 +469,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         {deskEnabled ? <>
           <div className="ph-title"><h1>BTC 期权执行台</h1><span className="status-chip" data-mode="live">主网实盘 · {data?.account ?? '--'}</span></div>
           <div className="ph-meta"><span>{strategy === 'trend_m50' ? 'M50 每日 08:15 信号 / 约 14 天到期' : '周五开仓 / 周日到期'}</span><span className="sep" aria-hidden="true" /><a href="#/options/orders">{hero ? `${hero.type === 'close' ? '平仓' : '开仓'}执行中 · ${STATUS_TEXT[hero.status]}` : '当前无活动执行'}</a><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
-        </> : <>
+        </> : ivEnabled ? <>
           <div className="ph-title"><h1>期权 IV 监控</h1><span className="status-chip" data-mode="live">Deribit 公开行情 · 只读</span></div>
           <div className="ph-meta"><span>BTC / ETH 隐含波动率、期限结构与远期低波候选</span><span className="sep" aria-hidden="true" /><span>时间统一为 UTC</span></div>
+        </> : <>
+          <div className="ph-title"><h1>期权</h1></div>
+          <div className="ph-meta"><span>当前未启用 Bybit 期权或 Deribit IV 监控模块</span></div>
         </>}
       </div>
       {deskEnabled ? <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{marketAt ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}` : '行情同步中'}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div> : null}
@@ -484,7 +490,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     <main className="shell">
       {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} /> : null}
       {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
-      {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : activeTab === 'desk' ? <div className="tab-pane">
+      {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : !deskEnabled && !ivEnabled ? <div className="tab-pane"><div className="empty">当前未启用 Bybit 期权或 IV 监控模块。</div></div> : activeTab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">
           <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(preview?.netCreditUsd)}</strong><small>每组策略</small></article>
           <article className="kpi"><span className="l">最大亏损</span><strong>{preview?.unboundedLoss ? '无上限' : money(preview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
@@ -545,7 +551,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <div className="subhead log-title">成交与手续费<span>FILLS</span></div>
           {data?.executions.length ? <div className="executions">{data.executions.map(item => <div className="execution-row" key={item.execId}><strong>{item.symbol}</strong><span>{item.side} {item.execQty.toFixed(4)} · {money(item.execPrice)}{item.chainPrice !== null ? ` · 链基准 ${item.chainPrice.toFixed(4)}` : ''} · {utcTime(item.execTime)}</span><span className="exec-fee">-{item.execFee.toFixed(6)} {item.feeCurrency}</span></div>)}</div> : <div className="executions empty">暂无成交记录</div>}
         </section>
-      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div> : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : <div className="tab-pane">
+      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div> : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : activeTab === 'ai' ? <LazyBoundary key="ai" what="期权 AI 提案" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 AI 提案…</div>}><AiPane onExpired={onExpired} onOpenPlan={created => { if (planRef.current || sendingRef.current) return; setPlanError(null); setPlan(created); }} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : <div className="tab-pane">
         <section className="panel orders-panel" aria-label="组合执行" data-state={state.error ? 'stale' : 'ready'}>
           <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{state.error ? '刷新失败' : state.receivedAt ? `已同步 ${utcTime(state.receivedAt).slice(6)}` : '等待同步'}</span></div>
           <div className="orders-toolbar"><span>执行中 {activeTasks.length} 组 · 最近结束 {history.length} 组</span><span>前台每 {busy ? 1 : 5} 秒</span></div>

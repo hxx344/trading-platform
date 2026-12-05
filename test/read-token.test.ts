@@ -124,7 +124,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',
       '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
       '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/crossex/instruments', '/api/crossex/market',
-      '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/ondo/rewards', '/api/ondo/rewards/book', '/api/options/market', '/api/options/preview', '/api/options/rfq',
+      '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/ondo/rewards', '/api/ondo/rewards/book', '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
       '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
@@ -142,7 +142,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/aster-wick/setup', '/api/aster-wick/setup/reset']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }
@@ -181,6 +181,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&window=90d', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&extra=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/options/iv/alerts', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/options/ai', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/quote?base=BTC', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/opportunities-v2?quotes=0&limit=20', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/var-screener?symbol=BTC', 'http://x')), 'public');

@@ -44,8 +44,8 @@ export const ALERT_CATEGORIES = [
   { id: 'job-native', group: 'trading', name: '原生跨所任务进度', detail: '原生跨所任务已确认、完成、已停止', critical: false },
   { id: 'hynix-balance', group: 'trading', name: '海力士两腿失衡', detail: '两腿失衡建议调平、尽快处理、升级、30 分钟重复提醒与恢复平衡通知（阈值在海力士页修改）', critical: true },
   { id: 'rules-blocked', group: 'trading', name: '自动规则受阻', detail: '原油、海力士、金油自动规则受阻', critical: true },
-  { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失', critical: true },
-  { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，重试后已启动', critical: false },
+  { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失、AI 提案凭据过期或异常', critical: true },
+  { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，AI 提案建议与凭据恢复，重试后已启动', critical: false },
   { id: 'crossex-fault', group: 'crossex', name: 'CrossEx 异常', detail: '订单结果未知、需人工处理、账户读取失败、执行锁失效、恢复后待核对订单与恢复失败、未启动', critical: true },
   { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 进度', detail: '执行已确认、已结束，重试后已启动', critical: false },
   { id: 'ondo-risk', group: 'ondo', name: 'Ondo 风险提醒', detail: '撤单未获确认、会话停止等挂单引擎的风险提醒', critical: true },
@@ -69,7 +69,7 @@ export const mevCategory = (text: string): AlertCategory => /^【MEV 套利(?:�
  *  completed task is progress only with nothing after it or a fully filled hedge (hedgeText): a hedge that was cut short,
  *  not sent or left open by a closing asks for a manual step and stays with the faults. */
 export const optionsCategory = (text: string): AlertCategory =>
-  /^期权\S*任务 \S+ (?:已确认：|结束：已完成(?:；BTC 永续（[^）]*）：\S+ \S+ \S+ 已成交(?:，均价 \S+)?)?$)|^期权询价开仓已成交|^期权 M50（[^）]*）：指数 |^【期权已启动】/.test(text) ? 'options-progress' : 'options-fault';
+  /^期权\S*任务 \S+ (?:已确认：|结束：已完成(?:；BTC 永续（[^）]*）：\S+ \S+ \S+ 已成交(?:，均价 \S+)?)?$)|^期权询价开仓已成交|^期权 M50（[^）]*）：指数 |^期权 AI 提案：|^【期权已启动】/.test(text) ? 'options-progress' : 'options-fault';
 
 export interface AlertSettingsView {
   /** False when the switches could not be opened: every category is sent and saves are refused. */

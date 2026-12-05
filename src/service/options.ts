@@ -7,18 +7,22 @@ import type { MarketClient } from '../market/ipc.ts';
 // is retried every 60 s (createOptionsSupervisor). Only config.json / secrets.json that do not parse refuse start.
 import { join } from 'node:path';
 import { ContractError, exactKeys, reject } from '../contracts.ts';
+import type { FlashView } from '../news/feed.ts';
 import { domainRequest, preflightRefusal, type DomainRequestEditor } from './domain-request-journal.ts';
 import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import type { FetchLike } from '../live/http.ts';
 import { bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from '../live/permissions.ts';
 import { describe, type LiveCredentials } from '../live/values.ts';
+import type { AiRunner } from '../options/ai-runner.ts';
+import { AI_TICK_MS, createOptionsAiService, type OptionsAiService } from '../options/ai-service.ts';
+import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../options/ai-store.ts';
 import { createOptionsClient, type OptionsClient } from '../options/client.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, validHedgeRatio } from '../options/hedge.ts';
-import { SCHEDULE_TICK_MS, createOptionsEngine, type OptionsEngine } from '../options/engine.ts';
+import { SCHEDULE_TICK_MS, createOptionsEngine, type OptionsEngine, type Task } from '../options/engine.ts';
 import { MARKET_REFRESH_MS, createOptionMarket, type OptionMarket } from '../options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../options/store.ts';
-import { DEFAULT_ESTIMATES, STRATEGY_MODES, type StrategyMode } from '../options/strategy.ts';
+import { DEFAULT_ESTIMATES, STRATEGY_MODES, type StrategyMode, type TaskStrategyMode } from '../options/strategy.ts';
 import type { OptionsConfig } from './options-config.ts';
 import { anySignal } from '../any-signal.mjs';
 
@@ -104,10 +108,10 @@ export async function prepareOptions(config: OptionsConfig, credentials: LiveCre
   } catch (error) { locks.release(); throw error; }
 }
 
-export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void> }): OptionsEngine {
+export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
   const { config } = runtime;
   return createOptionsEngine({
-    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}),
+    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}),
     settings: {
       maxRiskUsd: config.limits.maxRiskUsd, maxMarginUsd: config.limits.maxMarginUsd, legQty: config.legQty, strategyMode: config.strategyMode,
       orderTimeoutMs: config.orderTimeoutSeconds * 1000, estimates: { ...DEFAULT_ESTIMATES, feeRate: config.feeRate, marginBufferPct: config.marginBufferPct, marginMode: config.marginMode },
@@ -135,8 +139,16 @@ const usd = (value: unknown, name: string): number | undefined => {
   return value;
 };
 
+const PROPOSAL_ID = /^[0-9a-f]{16}$/;
+const RUN_ID = /^[0-9a-f]{16}$/;
+const planMode = (value: unknown): TaskStrategyMode | undefined => {
+  if (value === undefined || value === null) return undefined;
+  if (value === 'ai_custom') return 'ai_custom';
+  return mode(value);
+};
+
 /** The page's reads and writes; request bodies are checked here, the engine answers ContractError on a refusal. */
-export function optionsViews(engine: OptionsEngine) {
+export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
   function run<T>(operation: string, id: unknown, subject: string | undefined, intent: unknown,
     perform: (editor?: DomainRequestEditor) => T | Promise<T>, allowWithoutReceipt = false): T | Promise<T> {
     const request = domainRequest(id, subject, OPTIONS_REQUEST_ID);
@@ -169,11 +181,20 @@ export function optionsViews(engine: OptionsEngine) {
     state: () => engine.stateView(),
     performance: () => engine.performanceView(),
     plan: async (body: unknown) => {
-      const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct']);
+      const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct', 'proposalId']);
       if (value.operation !== 'open' && value.operation !== 'close') reject('invalid_value', 'operation 须为 open 或 close');
-      if (value.operation === 'close' && (value.quantity !== undefined || value.mode !== undefined || value.hedgeRatioPct !== undefined)) reject('invalid_value', '平仓计划不接受数量、策略或永续比例');
+      if (value.operation === 'close' && (value.quantity !== undefined || value.mode !== undefined || value.hedgeRatioPct !== undefined || value.proposalId !== undefined)) reject('invalid_value', '平仓计划不接受数量、策略、提案编号或永续比例');
+      const strategy = planMode(value.mode);
+      if (strategy === 'ai_custom') {
+        if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+        if (value.quantity !== undefined || value.hedgeRatioPct !== undefined) reject('invalid_value', 'AI 提案方案不接受自定义数量或永续比例');
+        if (typeof value.proposalId !== 'string' || !PROPOSAL_ID.test(value.proposalId)) return reject('invalid_value', 'proposalId 无效');
+        const resolved = ai.resolveOpenProposal(value.proposalId);
+        return engine.createPlan({ operation: 'open', mode: 'ai_custom', proposalId: resolved.proposalId, customLegs: resolved.customLegs, customLimits: resolved.customLimits });
+      }
+      if (value.proposalId !== undefined) reject('invalid_value', 'proposalId 仅用于 ai_custom 方案');
       if (value.hedgeRatioPct !== undefined && !validHedgeRatio(value.hedgeRatioPct)) reject('invalid_value', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
-      const qty = quantity(value.quantity), strategy = mode(value.mode);
+      const qty = quantity(value.quantity);
       return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
     },
     start: async (body: unknown, subject?: string) => {
@@ -221,6 +242,29 @@ export function optionsViews(engine: OptionsEngine) {
       const replay = original && engine.replayRfqCancel(original, rfqId);
       return replay ?? run('rfq-cancel', value.requestId, subject, [rfqId], editor => engine.cancelRfq({ rfqId }, editor, original), true);
     },
+    ai: () => {
+      if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      return ai.view();
+    },
+    aiRefresh: () => {
+      if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      return ai.refresh();
+    },
+    aiCancel: (body: unknown) => {
+      if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      const value = exactKeys(body, ['runId']);
+      if (typeof value.runId !== 'string' || !RUN_ID.test(value.runId)) return reject('invalid_value', 'runId 无效');
+      return ai.cancel(value.runId);
+    },
+    aiSettings: (body: unknown) => {
+      if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      return ai.saveSettings(body);
+    },
+    aiIgnore: (proposalId: string) => {
+      if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+      if (!PROPOSAL_ID.test(proposalId)) reject('invalid_value', 'proposalId 无效');
+      return ai.ignoreProposal(proposalId);
+    },
   };
 }
 export type OptionsViews = ReturnType<typeof optionsViews>;
@@ -229,7 +273,7 @@ export type OptionsViews = ReturnType<typeof optionsViews>;
  * The chain every 10 s, reconciliation every 15 s, account health every 15 s, the Friday scheduler every 5 s, the 收益 ledger and samples every 15 s and an unfinished RFQ every 3 s; each round's reads carry their own
  * timeout and a failure only marks the view. On stop, running tasks are stopped and their orders cancelled and read back.
  */
-export function optionsLoops(runtime: OptionsRuntime, engine: OptionsEngine, context: { stopped(): boolean; pause(ms: number): Promise<void> }, log: (line: string) => void): Promise<void>[] {
+export function optionsLoops(runtime: OptionsRuntime, engine: OptionsEngine, context: { stopped(): boolean; pause(ms: number): Promise<void> }, log: (line: string) => void, ai?: OptionsAiService): Promise<void>[] {
   const every = (spacingMs: number, name: string, round: () => Promise<unknown>) => (async () => {
     while (!context.stopped()) {
       const started = Date.now();
@@ -246,9 +290,10 @@ export function optionsLoops(runtime: OptionsRuntime, engine: OptionsEngine, con
     every(SCHEDULE_TICK_MS, 'M50 信号', engine.trendTick),
     every(PERFORMANCE_TICK_MS, '收益采样', engine.performanceTick),
     every(RFQ_TICK_MS, '询价核对', engine.rfqTick),
+    ...(ai ? [every(AI_TICK_MS, 'AI 提案巡检', ai.tick)] : []),
     (async () => {
       while (!context.stopped()) await context.pause(IDLE_MS);
-      await engine.close();
+      await Promise.allSettled([engine.close(), ai?.close()]);
     })(),
   ];
 }
@@ -284,11 +329,11 @@ export function optionsSwitchBlockers(options: Pick<OptionsSupervisor, 'running'
  * the config parser should have refused (no bybitOptions key).
  */
 export function createOptionsSupervisor(config: OptionsConfig, credentials: LiveCredentials | undefined, dir: string,
-  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number } = {},
+  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient, aiRunner, readNewsFlash }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number; aiRunner?: AiRunner; readNewsFlash?: () => Promise<FlashView | null> } = {},
   { notify, log }: { notify: (text: string) => void; log: (line: string) => void }): OptionsSupervisor {
   if (!credentials) throw new Error('配置了 options，但密钥文件里没有 bybitOptions');
   const aborter = new AbortController(), startedAt = Date.now(), every = retryMs >= 1000 ? `每 ${Math.round(retryMs / 1000)} 秒重试` : `每 ${retryMs} 毫秒重试`;
-  let running: { runtime: OptionsRuntime; engine: OptionsEngine; views: OptionsViews } | undefined, problem: OptionsStartError | null = null;
+  let running: { runtime: OptionsRuntime; engine: OptionsEngine; ai: OptionsAiService; views: OptionsViews } | undefined, problem: OptionsStartError | null = null;
   let attempt: Promise<void> | null = null, closing: Promise<void> | undefined;
   const start = (): Promise<void> => {
     if (running || aborter.signal.aborted) return Promise.resolve();
@@ -297,15 +342,48 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       try {
         const runtime = await prepareOptions(config, credentials, dir, { marketClient, ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(preflightTimeoutMs === undefined ? {} : { preflightTimeoutMs }), signal: aborter.signal });
         let engine: OptionsEngine;
+        let aiRef: OptionsAiService | null = null;
+        let aiStore: ReturnType<typeof openOptionsAiStore> | null = null;
+        let views: OptionsViews;
         try {
           if (aborter.signal.aborted) throw new OptionsStartError('unreachable', '服务正在停止');
-          try { engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}) }); } catch (error) { throw new OptionsStartError('state', describe(error)); }
+          try {
+            engine = createEngineFor(runtime, {
+              notify, log, ...(now ? { now } : {}),
+              onTaskAccepted: task => {
+                if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
+                else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
+              },
+              recheckCustomProposal: proposalId => {
+                if (!aiRef) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
+                return aiRef.resolveOpenProposal(proposalId);
+              },
+            });
+          } catch (error) { throw new OptionsStartError('state', describe(error)); }
+          aiStore = openOptionsAiStore(join(dir, OPTIONS_AI_DATABASE), { defaultQty: config.legQty, log });
+          aiRef = createOptionsAiService({
+            store: aiStore,
+            market: runtime.market,
+            client: runtime.client,
+            engine,
+            estimates: { ...DEFAULT_ESTIMATES, feeRate: config.feeRate, marginBufferPct: config.marginBufferPct, marginMode: config.marginMode },
+            hardLimits: config.limits,
+            orderTimeoutMs: config.orderTimeoutSeconds * 1000,
+            dir,
+            ...(aiRunner ? { runner: aiRunner } : {}),
+            ...(readNewsFlash ? { readNewsFlash } : {}),
+            notify,
+            log,
+            ...(now ? { now } : {}),
+          });
+          views = optionsViews(engine, aiRef);
         } catch (error) {
+          try { aiStore?.close(); } catch { /* best effort */ }
           try { runtime.store.close(); } catch { /* best effort */ }
           runtime.locks.release();
           throw error;
         }
-        running = { runtime, engine, views: optionsViews(engine) };
+        running = { runtime, engine, ai: aiRef, views };
         problem = null;
       } catch (error) {
         problem = error instanceof OptionsStartError ? error : new OptionsStartError('other', describe(error));
@@ -336,6 +414,11 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       rfqCreate: async (body, subject) => current().rfqCreate(body, subject),
       rfqExecute: async (body, subject) => current().rfqExecute(body, subject),
       rfqCancel: async (body, subject) => current().rfqCancel(body, subject),
+      ai: () => current().ai(),
+      aiRefresh: () => current().aiRefresh(),
+      aiCancel: body => current().aiCancel(body),
+      aiSettings: body => current().aiSettings(body),
+      aiIgnore: proposalId => current().aiIgnore(proposalId),
       tradeRequestStatus: (operation, id, subject) => current().tradeRequestStatus(operation, id, subject),
     },
     async loop(context, { notifyOnce, notify: post }) {
@@ -363,13 +446,17 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       if (!running) return;
       if (failed && !context.stopped()) { log('期权重试后已启动'); tell(() => post('【期权已启动】重试后通过启动检查，开始轮询账户')); }
       // Also when stopping: the loops end at once and the last one closes the engine (stops its tasks, cancels their orders).
-      await Promise.all(optionsLoops(running.runtime, running.engine, context, log));
+      await Promise.all(optionsLoops(running.runtime, running.engine, context, log, running.ai));
     },
-    abort: () => aborter.abort(),
+    abort: () => { aborter.abort(); running?.ai.abort(); },
     stop: () => closing ??= (async () => {
       aborter.abort();
       await attempt;
-      if (running) { try { running.runtime.store.close(); } catch { /* best effort */ } running.runtime.locks.release(); }
+      if (running) {
+        try { await running.ai.close(); } catch { /* best effort */ }
+        try { running.runtime.store.close(); } catch { /* best effort */ }
+        running.runtime.locks.release();
+      }
     })(),
   };
 }

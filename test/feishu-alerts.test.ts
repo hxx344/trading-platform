@@ -44,7 +44,7 @@ test('按标题归类：进度与恢复单列，其余（含没见过的标题�
   for (const title of ['', '开始实盘', '日汇总', '日汇总更新']) assert.equal(mevCategory(`【MEV 套利${title}】x`), 'mev-info', title);
   assert.equal(mevCategory('【MEV 套利已停止实盘】连续回滚'), 'mev-fault');
   assert.equal(STATUS_NAMES.completed, '已完成', '期权归类按这个状态名匹配');
-  for (const text of ['期权开仓任务 ab12 已确认：BTC-C、BTC-P', '期权定时开仓任务 ab12 结束：已完成', '期权开仓任务 ab12 结束：已完成；BTC 永续（期权数量的 50%）：买入开多 0.1 BTCUSDT 已成交，均价 90000', '期权询价开仓已成交（做市商）：BTC-C', '期权 M50（2026-12-03）：指数 90000，MA50 88000，建议开仓卖 PUT，请到期权页面确认', '【期权已启动】重试后通过启动检查，开始轮询账户']) assert.equal(optionsCategory(text), 'options-progress', text);
+  for (const text of ['期权开仓任务 ab12 已确认：BTC-C、BTC-P', '期权定时开仓任务 ab12 结束：已完成', '期权开仓任务 ab12 结束：已完成；BTC 永续（期权数量的 50%）：买入开多 0.1 BTCUSDT 已成交，均价 90000', '期权询价开仓已成交（做市商）：BTC-C', '期权 M50（2026-12-03）：指数 90000，MA50 88000，建议开仓卖 PUT，请到期权页面确认', '期权 AI 提案：建议开仓（跨期看涨对角，Sell 0.1 BTC-15NOV26-102000-C）— 请到期权「AI 提案」页核对并手动确认', '【期权已启动】重试后通过启动检查，开始轮询账户']) assert.equal(optionsCategory(text), 'options-progress', text);
   const hedged = (status: Hedge['status'], extra: Partial<Hedge> = {}) => `期权开仓任务 ab12 结束：已完成；${hedgeText({ symbol: 'BTCUSDT', side: 'Buy', ratioPct: 50, orderQty: '0.1', filledQty: '0.04', avgPrice: null, status, message: null, ...extra } as unknown as Hedge)}`;
   assert.equal(optionsCategory(hedged('filled', { avgPrice: '90000' })), 'options-progress');
   for (const status of ['partial', 'unfilled', 'not_sent', 'skipped', 'pending', 'sending', 'unknown'] as const) assert.equal(optionsCategory(hedged(status)), 'options-fault', status);
@@ -52,7 +52,7 @@ test('按标题归类：进度与恢复单列，其余（含没见过的标题�
   assert.equal(optionsCategory('期权平仓任务 ab12 结束：已完成；开仓时买入的 0.1 BTC 永续不会自动平仓，请手动处理'), 'options-fault');
   assert.equal(optionsCategory('期权开仓任务 ab12 结束：已完成（x）'), 'options-fault');
   for (const text of ['期权开仓任务 ab12 结束：失败（x）', '期权开仓任务 ab12 结束：部分成交', '期权平仓任务 ab12 结束：已停止', '期权开仓任务 ab12 有订单状态未确认，已停止自动重试', '期权询价 1 选中的报价没有成交：已过期', '期权定时开仓未执行（2026-W49）：原因未知',
-    '期权 M50（2026-12-03）：08:15 后一小时仍没读到均线信号', '【期权未启动】账户检查没有通过']) assert.equal(optionsCategory(text), 'options-fault', text);
+    '期权 M50（2026-12-03）：08:15 后一小时仍没读到均线信号', '期权 AI 异常：agy 登录凭据已过期或未登录，定时分析已自动暂停', '【期权未启动】账户检查没有通过']) assert.equal(optionsCategory(text), 'options-fault', text);
 });
 
 test('事件归类：任务的确认与正常结束按品种，转人工、失败与读不到详情归异常；ADL 完成但有结果未知的减仓单归异常', () => {

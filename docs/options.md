@@ -268,3 +268,60 @@
 
 - Deribit API 密钥接入、账户持仓读取或自动下单；
 - Deribit WebSocket 推送与 Bybit 期权链合并展示。
+
+## AI 提案与跨到期日组合（`agy -p`，手动确认）
+
+2026-12-06 用户决定：在现有 Bybit 期权模块（`#/options`）内新增轻量 `agy -p` 无头模式驱动的「AI 提案 + 手动确认」能力，支持任意 1–4 腿合法 Bybit BTC 期权组合（含跨到期日日历/对角等）；AI 对自身持仓仅观察 Bybit 期权账户持仓（不含其他交易所或模块持仓），绝不自动下单。
+
+定级 R3（新增任意 1–4 腿含跨到期日组合的计划生成、风险/保证金预留与跟价下单，`options.sqlite` 写入 `mode: 'ai_custom'` 的任务，新增独立库 `options-ai.sqlite` 及 `agy -p` 子进程执行与页面确认入口）。回滚版本 `v0.190.0`。
+
+### 用户可见行为
+
+- **入口与页签**：配置并启用 Bybit 期权后，`#/options` 新增懒加载子页签「AI 提案」（`#/options/ai`）；未配置 Bybit 期权（纯 Deribit IV 模式）时不显示。
+- **输入边界（仅观察 Bybit 期权持仓）**：每次分析由服务端聚合当前 Bybit BTC 多到期日期权链摘要（真实 USDC 买一/卖一、点差、IV、Delta、期限结构与 25Δ 偏度）、BTC 指数与近 60 日日线实际波动率（RV）、当前 Bybit 期权账户持仓/Greeks/跟踪策略/保证金健康度、本服务 EQN 快讯（若已启用，清洗并包裹在每次随机边界内；未启用优雅降级），以及独立库中的上次提案记忆（上次判断、止盈与失效条件、近 5 次提案摘要），经 `stdin` 传给无头 `agy -p --input-format text --output-format json --json-schema <schema> --mode plan --sandbox --disable-slash-commands --print-timeout <sec>s`。
+- **任意 1–4 腿与跨到期日组合（`ai_custom`）**：
+  - 支持单腿买/卖、垂直价差、铁鹰、风险逆转、跨到期日日历/对角等 1–4 条不重复的 Bybit BTC 期权腿，各腿到期日须满足 `max(2h, orderTimeoutMs) <= expiry - now <= 150 天`（150 天上限为引擎 180 天平仓退役核对窗口保留 30 天余量）。
+  - **风险与保证金硬校验**：
+    - 每条买腿按已见最高买价预留权利金与手续费；每条卖腿按 Bybit 官方 `shortOrderMargin` 取价格区间最差值并叠加 `marginBufferPct`（不因买腿冲抵而低估），总预留保证金须 `<= maxMarginUsd`（及 AI 设置中更严上限）。
+    - 按 Call / Put 分别从远到期到近到期检查累积净头寸：存在负累积即判为含裸卖腿（`naked_short`；Call 裸卖标记 `unboundedLoss = true`；Put 跨期裸卖按远到近仅允许同到期或更远买 Put 冲抵，叠加 Call 端错配计算保守最大亏损），若 AI 设置关闭「允许含裸卖腿提案」则拒绝执行；纯买方、单到期日全覆盖、跨到期日时间覆盖（卖近买远，`calendar_covered`）还须满足保守最大亏损 `<= maxRiskUsd`。其中 `calendar_covered` 的保守最大亏损按近月到期同步结清远月口径估算，若近月交割后继续持有远月仍存在二次波动路径风险（在页面与确认框明确提示）。
+  - **先买后卖与净价限制**：复用现有「先买后卖」两轮限价跟价引擎（先完成全部买腿再发卖腿；平仓先买回卖腿再卖出买腿）和净价预留（净支出组合以负数 `minNetIncomeUsd` 拦截超支）。
+- **页面提案与手动确认**：
+  - 展示运行状态、凭据状态、最新提案（方向、市场判断、核心逻辑、止盈/失效条件、逐腿实时 Bybit 盘口明细与服务端重算的风险/保证金/净额 KPI；单到期日基于 `options-form.ts` 的 `payoffCurve`/`payoffAt` 绘制 SVG 到期盈亏图，跨期不画失真单到期日曲线）。
+  - 支持手动「立即分析」（单飞互斥、15 秒冷却）、「中止分析」（绑定 `runId`）、忽略提案，以及折叠面板保存定时分析开关（默认关）、间隔、飞书通知开关、是否允许含裸卖腿、更严风险/保证金上限、模型/推理档位/超时（`expectedRevision` 乐观锁）。
+  - 点击「带入确认框下单」通过 `POST /api/options/plans`（`operation: 'open', mode: 'ai_custom', proposalId`；若建议平仓走 `{ operation: 'close' }`）由服务端按已存提案重读最新 Bybit 行情生成固定方案，弹出共享 `PlanDialog`，勾选确认后走 `POST /api/v1/trade-requests/options/tasks` 执行。
+- **跨到期日跟踪、退役与收益页**：
+  - 跟踪腿按单腿 `symbol|side` 退役，近月先到期退役后远月继续持仓并正常计算盯市浮盈与采样（采样与 90 天归档按 `maxExpiry` 判断）；近月到期 + 远月提前平仓混合结清可正确合并已实现收益。
+  - 跨到期日组合在收益页 `expiry` 保持 `null`、`eligible` 为 `false`，不纳入单一到期日综合曲线，排除原因明确标为「跨到期日组合不纳入单一到期日综合统计」。
+- **飞书告警与凭据恢复**：
+  - 新生成可执行提案（`open` / `close`）按动作与合约指纹去重后发 `options-progress`（「期权 AI 提案：…」）；`hold` / `wait` 不发。
+  - `agy` 报凭据过期/未登录时持久化 `auth_expired` 状态、自动暂停定时分析、去重发一条 `options-fault` 告警并在页面展示 `agy acp --login` 恢复指引；手动重新分析成功后自动恢复。
+- **接口（均须登录与 `x-pa-executor`，只读令牌一律 403）**：
+  - `GET /api/options/ai`
+  - `POST /api/options/ai/refresh`
+  - `POST /api/options/ai/cancel`（须带 `runId`）
+  - `POST /api/options/ai/settings`（须带 `expectedRevision`）
+  - `POST /api/options/ai/proposals/<id>/ignore`
+  - `POST /api/options/plans` 扩展支持 `{ operation: 'open', mode: 'ai_custom', proposalId }`。
+
+### 影响面
+
+- 新增：`src/options/ai-schema.ts`、`src/options/ai-context.ts`、`src/options/ai-store.ts`、`src/options/ai-runner.ts`、`src/options/ai-service.ts`、`web/src/options-ai-types.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`scripts/dev-options-ai.ts`、`test/options-custom.test.ts`、`test/options-ai-*.test.ts`。
+- 修改：`src/options/strategy.ts`、`src/options/performance.ts`、`src/options/engine.ts`、`src/options/module-http.ts`、`src/service/options.ts`、`src/service/observer-modules.ts`、`src/service/main.ts`、`src/service/feishu-alerts.ts`、`web/src/route-parse.ts`、`web/src/options-types.ts`、`web/src/options-form.ts`、`web/src/OptionsPage.tsx`、`web/src/styles.css`、`docs/options.md`、`docs/frontend.md`。
+- 不改：`config.json` / `secrets.json` 格式、`src/options/orders.ts`、`src/options/market.ts`、`src/options/store.ts`、`src/options/rfq.ts`、`src/read-token.ts`、`deploy/install.sh` 与 systemd 单元。
+- 运维前提（Linux）：`deploy/trading-platform.service` 启用了 `ProtectHome=yes` 且服务用户为 `trading-platform`（`HOME=/var/lib/trading-platform`），因此 `agy` 须安装在系统路径（如 `/usr/local/bin/agy`）并以 `trading-platform` 用户在 `HOME`（或 `TP_OPTIONS_AI_HOME`）下完成 `agy acp --login`；同 UID 子进程并非内核文件隔离边界（见 LESSONS L211），子进程使用白名单环境变量不透传交易密钥，且最终交易严格依赖服务端校验与人工确认。
+
+### 失败与回滚
+
+- `agy` 缺失、超时、输出超限或格式无效：单次运行记入 `ai_runs` 失败日志，保留上次有效提案与记忆，不阻断期权交易引擎。
+- `agy` 凭据过期：自动暂停定时分析并去重告警，人工重新登录后手动触发一次即恢复。
+- `options-ai.sqlite` 不可打开或不可写：期权交易、对账、收益与行情照常运行，仅 AI 页读/写返回降级或 503。
+- EQN 快讯关闭或 `indexKline` 失败：优雅降级，不阻塞分析。
+- 停服或模块关闭：立即中止在途 `agy` 进程组并关闭 `options-ai.sqlite`。
+- 回滚到 `v0.190.0`：先在「组合执行」确认没有进行中或需人工核对的任务（跨期持仓建议平仓或到期后再回滚以保留完整 MTM 采样），再执行 `sudo bash install.sh --version v0.190.0`，无需修改 `config.json` 与 `secrets.json`；`options-ai.sqlite` 旧版本不读，已开出的 1–4 腿 `ai_custom` 持仓旧版本 `closeSnapshot` 仍可手动平仓。
+
+### 本次不做
+
+- AI 自动下单、自动平仓、自动止盈止损、AI 驱动 RFQ 或 AI 附带 BTC 永续对冲；
+- 观察其他交易所或其他模块的持仓；
+- 跨到期日组合纳入单一到期日综合收益曲线；
+- `agy acp` 页面对话流或直接调用 Gemini API Key 适配器（已保留 `AiRunner` 抽象接口供后续扩展）。

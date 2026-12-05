@@ -1,0 +1,339 @@
+// Headless `agy -p` runner with pluggable AiRunner interface, strict environment allowlist (never inheriting trading
+// secrets), isolated workdir, stdin prompt transfer, bounded output capture, process-group cleanup, and anySignal
+// timeout composition (LESSONS L206 / L211).
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { anySignal } from '../any-signal.mjs';
+import { MODEL_SLUG_RE, type AiEffort } from './ai-schema.ts';
+
+export type AiRunFailureKind = 'auth_expired' | 'not_found' | 'timeout' | 'cancelled' | 'output_limit' | 'invalid_output' | 'exec_error';
+
+export interface AiRunRequest {
+  runId: string;
+  prompt: string;
+  schema: Record<string, unknown>;
+  timeoutMs: number;
+  model?: string | null;
+  effort?: AiEffort | null;
+  signal: AbortSignal;
+}
+
+export interface AiRunSuccess {
+  ok: true;
+  output: unknown;
+  conversationId?: string;
+  durationMs: number;
+  usage?: Record<string, number>;
+}
+
+export interface AiRunFailure {
+  ok: false;
+  kind: AiRunFailureKind;
+  message: string;
+  durationMs: number;
+}
+
+export type AiRunResult = AiRunSuccess | AiRunFailure;
+
+export interface AiRunner {
+  readonly provider: string;
+  readonly bin: string;
+  run(request: AiRunRequest): Promise<AiRunResult>;
+}
+
+export const MAX_STDOUT_BYTES = 256 * 1024;
+export const MAX_STDERR_BYTES = 64 * 1024;
+const KILL_GRACE_MS = 3_000;
+
+const SAFE_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'SystemRoot',
+  'ComSpec',
+] as const;
+
+const AUTH_EXPIRED_RE = /authentication required|not authenticated|please sign in|login required|credentials?\s+(?:expired|missing|not found|invalid)|invalid_grant|unauthenticated|code["':\s]+-32000/i;
+
+/** Builds a minimal allowlisted environment for the child process so parent secrets never leak via env inheritance. */
+export function buildSafeChildEnv(source: Readonly<Record<string, string | undefined>> = process.env, homeOverride?: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_ENV_KEYS) {
+    const value = source[key];
+    if (typeof value === 'string' && value.length > 0) env[key] = value;
+  }
+  const customHome = homeOverride?.trim() || source.TP_OPTIONS_AI_HOME?.trim();
+  if (customHome) {
+    env.HOME = customHome;
+    if (process.platform === 'win32') env.USERPROFILE = customHome;
+  }
+  return env;
+}
+
+export function isAuthExpiredMessage(text: string): boolean {
+  return AUTH_EXPIRED_RE.test(text);
+}
+
+/** Extracts the structured schema object from an `agy -p --output-format json --json-schema` stdout envelope. */
+export function parseAgyJsonEnvelope(stdout: string, stderr: string): { ok: true; output: unknown; conversationId?: string; usage?: Record<string, number> } | { ok: false; kind: AiRunFailureKind; message: string } {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    const errText = stderr.trim();
+    if (errText && isAuthExpiredMessage(errText)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${errText.slice(0, 240)}` };
+    return { ok: false, kind: 'invalid_output', message: errText ? `agy 未返回 JSON 输出：${errText.slice(0, 240)}` : 'agy 未返回任何输出' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    if (isAuthExpiredMessage(`${trimmed}\n${stderr}`)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${(stderr.trim() || trimmed).slice(0, 240)}` };
+    return { ok: false, kind: 'invalid_output', message: `agy 输出不是合法 JSON：${trimmed.slice(0, 200)}` };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, kind: 'invalid_output', message: 'agy JSON 顶层不是对象' };
+  }
+  const envelope = parsed as Record<string, unknown>;
+  const status = typeof envelope.status === 'string' ? envelope.status.toUpperCase() : '';
+  const errorText = typeof envelope.error === 'string' ? envelope.error.trim() : '';
+  if (status !== 'SUCCESS') {
+    const detail = errorText || stderr.trim() || (status ? `状态 ${status}` : '未返回 SUCCESS');
+    if (isAuthExpiredMessage(detail)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${detail.slice(0, 240)}` };
+    if (status === 'CANCELED' || status === 'INTERRUPTED') return { ok: false, kind: 'cancelled', message: `agy 运行被中断：${detail.slice(0, 200)}` };
+    return { ok: false, kind: 'exec_error', message: `agy 返回失败：${detail.slice(0, 240)}` };
+  }
+  let output: unknown = envelope.structured_output;
+  if (output == null && typeof envelope.response === 'string' && envelope.response.trim()) {
+    try { output = JSON.parse(envelope.response.trim()); }
+    catch { return { ok: false, kind: 'invalid_output', message: 'agy response 字段不是合法 JSON' }; }
+  }
+  if (output === undefined || output === null || typeof output !== 'object' || Array.isArray(output)) {
+    return { ok: false, kind: 'invalid_output', message: 'agy 未返回 structured_output 对象' };
+  }
+  const conversationId = typeof envelope.conversation_id === 'string' && envelope.conversation_id ? envelope.conversation_id : undefined;
+  const usage = typeof envelope.usage === 'object' && envelope.usage !== null && !Array.isArray(envelope.usage)
+    ? Object.fromEntries(Object.entries(envelope.usage as Record<string, unknown>).filter(([, v]) => typeof v === 'number' && Number.isFinite(v)) as [string, number][])
+    : undefined;
+  return { ok: true, output, ...(conversationId ? { conversationId } : {}), ...(usage ? { usage } : {}) };
+}
+
+function terminateChild(child: ChildProcessWithoutNullStreams): void {
+  const pid = child.pid;
+  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  const send = (sig: NodeJS.Signals) => {
+    try {
+      if (process.platform !== 'win32') process.kill(-pid, sig);
+      else child.kill(sig);
+    } catch {
+      try { child.kill(sig); } catch { /* already exited */ }
+    }
+  };
+  send('SIGTERM');
+  const force = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) send('SIGKILL');
+    try { child.stdout.destroy(); } catch { /* ignore */ }
+    try { child.stderr.destroy(); } catch { /* ignore */ }
+  }, KILL_GRACE_MS);
+  force.unref?.();
+}
+
+export interface AgyCliRunnerOptions {
+  bin?: string;
+  baseArgs?: readonly string[];
+  homeDir?: string;
+  workDir: string;
+  envSource?: Readonly<Record<string, string | undefined>>;
+  now?: () => number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  timeoutGraceMs?: number;
+}
+
+/** Creates the production `agy -p` headless CLI runner (also testable with a stub binary via `bin` + `baseArgs`). */
+export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
+  const envSource = options.envSource ?? process.env;
+  const bin = options.bin?.trim() || envSource.TP_OPTIONS_AI_BIN?.trim() || 'agy';
+  const baseArgs = options.baseArgs ?? [];
+  const now = options.now ?? Date.now;
+  const maxStdout = options.maxStdoutBytes ?? MAX_STDOUT_BYTES;
+  const maxStderr = options.maxStderrBytes ?? MAX_STDERR_BYTES;
+  const timeoutGraceMs = options.timeoutGraceMs ?? 5_000;
+
+  return {
+    provider: 'agy-headless',
+    bin,
+    async run(request: AiRunRequest): Promise<AiRunResult> {
+      const started = now();
+      if (request.signal.aborted) return { ok: false, kind: 'cancelled', message: '分析已取消', durationMs: 0 };
+      const timeoutSec = Math.max(10, Math.min(600, Math.ceil(request.timeoutMs / 1000)));
+      if (request.model && !MODEL_SLUG_RE.test(request.model)) {
+        return { ok: false, kind: 'exec_error', message: '模型参数不合法', durationMs: 0 };
+      }
+
+      try { mkdirSync(options.workDir, { recursive: true, mode: 0o700 }); }
+      catch (error) {
+        return { ok: false, kind: 'exec_error', message: `无法创建 AI 隔离工作目录：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
+      }
+      const safeId = request.runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'run';
+      const schemaFile = join(options.workDir, `schema-${safeId}.json`);
+      try { writeFileSync(schemaFile, JSON.stringify(request.schema), { encoding: 'utf8', mode: 0o600 }); }
+      catch (error) {
+        return { ok: false, kind: 'exec_error', message: `无法写入 Schema 临时文件：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
+      }
+
+      const args = [
+        ...baseArgs,
+        '-p',
+        '--input-format', 'text',
+        '--output-format', 'json',
+        '--json-schema', schemaFile,
+        '--mode', 'plan',
+        '--sandbox',
+        '--disable-slash-commands',
+        '--print-timeout', `${timeoutSec}s`,
+        ...(request.model ? ['--model', request.model] : []),
+        ...(request.effort ? ['--effort', request.effort] : []),
+      ];
+      const env = buildSafeChildEnv(envSource, options.homeDir);
+
+      try {
+        return await new Promise<AiRunResult>(resolve => {
+          let settled = false;
+          let abortReason: 'timeout' | 'cancelled' | 'output_limit' | null = null;
+          let stdoutBytes = 0;
+          let stderrBytes = 0;
+          const stdoutChunks: Buffer[] = [];
+          const stderrChunks: Buffer[] = [];
+          // Wall-clock deadline via anySignal (L206): grace beyond --print-timeout so agy can finish flushing JSON.
+          const combined = anySignal([request.signal], request.timeoutMs + timeoutGraceMs);
+          let child: ChildProcessWithoutNullStreams;
+          const finish = (result: AiRunResult) => {
+            if (settled) return;
+            settled = true;
+            combined.removeEventListener('abort', onAbort);
+            resolve(result);
+          };
+
+          const onAbort = () => {
+            abortReason = request.signal.aborted ? 'cancelled' : 'timeout';
+            if (child) terminateChild(child);
+          };
+
+          try {
+            child = spawn(bin, args, {
+              shell: false,
+              cwd: options.workDir,
+              env,
+              detached: process.platform !== 'win32',
+              stdio: ['pipe', 'pipe', 'pipe'],
+              windowsHide: true,
+            });
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            finish({
+              ok: false,
+              kind: code === 'ENOENT' ? 'not_found' : 'exec_error',
+              message: code === 'ENOENT' ? `未找到可执行文件 ${bin}（请安装 agy 至系统路径或设置 TP_OPTIONS_AI_BIN）` : `启动 agy 失败：${error instanceof Error ? error.message : String(error)}`,
+              durationMs: Math.max(0, now() - started),
+            });
+            return;
+          }
+
+          combined.addEventListener('abort', onAbort, { once: true });
+          if (combined.aborted) onAbort();
+
+          const onOutputLimit = () => {
+            if (abortReason !== null) return;
+            abortReason = 'output_limit';
+            terminateChild(child);
+            try { child.stdout.destroy(); } catch { /* ignore */ }
+            try { child.stderr.destroy(); } catch { /* ignore */ }
+          };
+
+          child.stdout.on('data', (chunk: Buffer) => {
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > maxStdout) {
+              onOutputLimit();
+              return;
+            }
+            stdoutChunks.push(chunk);
+          });
+          child.stderr.on('data', (chunk: Buffer) => {
+            stderrBytes += chunk.length;
+            if (stderrBytes > maxStderr) {
+              // Cap stderr without discarding the tail signal if stdout stays valid, or stop runaway stderr.
+              if (stderrBytes > maxStderr * 2) onOutputLimit();
+              return;
+            }
+            stderrChunks.push(chunk);
+          });
+          child.stdin.on('error', () => { /* child may exit before stdin finishes */ });
+          child.stdin.end(request.prompt, 'utf8');
+
+          child.on('error', error => {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            finish({
+              ok: false,
+              kind: code === 'ENOENT' ? 'not_found' : 'exec_error',
+              message: code === 'ENOENT' ? `未找到可执行文件 ${bin}（请安装 agy 至系统路径或设置 TP_OPTIONS_AI_BIN）` : `执行 agy 失败：${error.message}`,
+              durationMs: Math.max(0, now() - started),
+            });
+          });
+
+          child.on('close', (code, signal) => {
+            const durationMs = Math.max(0, now() - started);
+            if (abortReason === 'cancelled') {
+              finish({ ok: false, kind: 'cancelled', message: '分析已取消', durationMs });
+              return;
+            }
+            if (abortReason === 'timeout') {
+              finish({ ok: false, kind: 'timeout', message: `agy 分析超过 ${timeoutSec} 秒已强制终止`, durationMs });
+              return;
+            }
+            if (abortReason === 'output_limit') {
+              finish({ ok: false, kind: 'output_limit', message: 'agy 输出超过大小上限已终止', durationMs });
+              return;
+            }
+            const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+            const stderr = Buffer.concat(stderrChunks).toString('utf8');
+            const parsed = parseAgyJsonEnvelope(stdout, stderr);
+            if (parsed.ok) {
+              finish({
+                ok: true,
+                output: parsed.output,
+                ...(parsed.conversationId ? { conversationId: parsed.conversationId } : {}),
+                ...(parsed.usage ? { usage: parsed.usage } : {}),
+                durationMs,
+              });
+              return;
+            }
+            const exitNote = code !== 0 && code !== null ? `（退出码 ${code}）` : signal ? `（信号 ${signal}）` : '';
+            finish({ ok: false, kind: parsed.kind, message: `${parsed.message}${exitNote}`, durationMs });
+          });
+        });
+      } finally {
+        try { rmSync(schemaFile, { force: true }); } catch { /* best effort */ }
+      }
+    },
+  };
+}

@@ -100,7 +100,7 @@ async function asterRuns(call: (path: string) => Promise<{ status: number; body:
 
 /** Every options route answers 503 options_unavailable naming the reason; writes too, before anything is sent. */
 async function optionsRefused(call: (path: string, body?: unknown) => Promise<{ status: number; body: Record<string, any> }>, reason: RegExp): Promise<void> {
-  for (const path of ['/api/options/state', '/api/options/market', '/api/options/performance', '/api/options/rfq']) {
+  for (const path of ['/api/options/state', '/api/options/market', '/api/options/performance', '/api/options/rfq', '/api/options/ai']) {
     const answer = await call(path);
     assert.equal(answer.status, 503, path);
     assert.equal(answer.body.code, 'options_unavailable', path);
@@ -111,6 +111,7 @@ async function optionsRefused(call: (path: string, body?: unknown) => Promise<{ 
     ['/api/options/tasks', { planId: 'a'.repeat(32), requestId: 'isolation-1', confirmLive: true }],
     ['/api/options/auto-open', { enabled: true }],
     ['/api/options/rfq', { requestId: 'isolation-2', confirmLive: true }],
+    ['/api/options/ai/refresh', {}],
   ];
   for (const [path, body] of writes) { const answer = await call(path, body); assert.deepEqual([answer.status, answer.body.code], [503, 'options_unavailable'], path); }
 }

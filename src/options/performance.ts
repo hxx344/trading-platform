@@ -6,7 +6,7 @@
 import { decimal, fromUnits, units } from '../decimal.ts';
 import type { ExecutionRecord, Position } from './account.ts';
 import type { Row } from './client.ts';
-import type { Side, StrategyMode } from './strategy.ts';
+import type { Side, TaskStrategyMode } from './strategy.ts';
 
 const ONE = units('1');
 const EPS = units('0.00000001');
@@ -57,7 +57,7 @@ export function optionExpiry(symbol: string): number | null {
 
 /** What the report needs of a task (engine Task satisfies it). */
 export interface GroupInput {
-  type: 'open' | 'close'; status: string; acceptedAt: number; strategyStatus: 'open' | 'closed' | null; closedAt?: number | null; mode: StrategyMode;
+  type: 'open' | 'close'; status: string; acceptedAt: number; strategyStatus: 'open' | 'closed' | null; closedAt?: number | null; mode: TaskStrategyMode;
   legs: Record<string, { side: Side; qty: string }>; closureEvidence: Record<string, Row[]>; openingGroup: string | null;
 }
 /** What the report needs of an order record (engine JournalEntry satisfies it). */
@@ -74,9 +74,9 @@ export interface SeriesPoint extends SamplePoint { groupId: string; cumulative: 
 export type GroupStatus = 'open' | 'closed' | 'pending';
 export type ClosureKind = 'early' | 'expiry' | 'unknown' | 'holding';
 export interface GroupReport {
-  id: string; openedAt: number | null; strategyMode: StrategyMode | null; closedAt: number | null; currency: string; status: GroupStatus; issues: string[];
+  id: string; openedAt: number | null; strategyMode: TaskStrategyMode | null; closedAt: number | null; currency: string; status: GroupStatus; issues: string[];
   legCount: number; openPremium: number | null; openFee: number | null; closeFee: number | null; deliveryFee: number;
-  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; eligible: boolean;
+  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; maxExpiry: number | null; eligible: boolean;
   closureKind: ClosureKind; exclusionReason: string; remainingQty: number; source: 'executions' | 'exchange_closed_positions';
   fills: ExecutionRecord[]; samples: SamplePoint[]; sampleCount: number;
 }
@@ -90,6 +90,7 @@ interface Lot { execution: ExecutionRecord; remaining: bigint; qty: bigint; pric
 interface Bucket {
   id: string; meta: GroupInput | null; lots: Lot[]; closes: ExecutionRecord[]; issues: string[];
   openFee: bigint; closeFee: bigint; premium: bigint; realized: bigint; opened: number | null; closed: number | null; currencies: Set<string>;
+  legOpenFee: Map<string, bigint>; legCloseFee: Map<string, bigint>; legPremium: Map<string, bigint>; legRealized: Map<string, bigint>;
 }
 const legKey = (symbol: string, side: string): string => `${symbol}|${side}`;
 const splitLeg = (key: string): [string, string] => [key.slice(0, key.lastIndexOf('|')), key.slice(key.lastIndexOf('|') + 1)];
@@ -113,7 +114,10 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     if (group && !entry.terminal && group.openingGroup) pendingCloses.add(group.openingGroup);
   }
   const buckets = new Map<string, Bucket>();
-  const bucket = (id: string, group: GroupInput | null): Bucket => ({ id, meta: group, lots: [], closes: [], issues: [], openFee: 0n, closeFee: 0n, premium: 0n, realized: 0n, opened: null, closed: null, currencies: new Set() });
+  const bucket = (id: string, group: GroupInput | null): Bucket => ({
+    id, meta: group, lots: [], closes: [], issues: [], openFee: 0n, closeFee: 0n, premium: 0n, realized: 0n, opened: null, closed: null, currencies: new Set(),
+    legOpenFee: new Map(), legCloseFee: new Map(), legPremium: new Map(), legRealized: new Map(),
+  });
   for (const [id, group] of Object.entries(groups)) if (group.type === 'open') buckets.set(id, bucket(id, group));
 
   const ordered = [...new Map(executions.map(item => [item.execId, item])).values()].sort((a, b) => a.execTime - b.execTime || (a.execId < b.execId ? -1 : a.execId > b.execId ? 1 : 0));
@@ -140,9 +144,13 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       buckets.set(groupId!, target);
       if (!currencyOk) target.issues.push('手续费币种无法换算');
       target.currencies.add(currency);
+      const openKey = legKey(execution.symbol, execution.side);
+      const legPrem = (execution.side === 'Sell' ? 1n : -1n) * mul(qty, price);
       target.lots.push({ execution, remaining: qty, qty, price, fee });
       target.openFee += fee;
-      target.premium += (execution.side === 'Sell' ? 1n : -1n) * mul(qty, price);
+      target.premium += legPrem;
+      target.legOpenFee.set(openKey, (target.legOpenFee.get(openKey) ?? 0n) + fee);
+      target.legPremium.set(openKey, (target.legPremium.get(openKey) ?? 0n) + legPrem);
       target.opened = Math.min(target.opened ?? execution.execTime, execution.execTime);
       continue;
     }
@@ -174,6 +182,8 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     }
     target!.realized += pnl;
     target!.closeFee += fee;
+    target!.legRealized.set(closeLeg, (target!.legRealized.get(closeLeg) ?? 0n) + pnl);
+    target!.legCloseFee.set(closeLeg, (target!.legCloseFee.get(closeLeg) ?? 0n) + fee);
     target!.closes.push(execution);
     target!.closed = execution.execTime;
   }
@@ -226,24 +236,37 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     let earlyClose = item.closes.some(close => { const expiry = expiryFor(close.symbol); return expiry !== null && close.execTime < expiry; });
     earlyClose ||= earlyGroups.has(id); // Even an unmatched partial fill is evidence of an early reduction.
     let verifiedExpiry = false;
-    // Exchange closure evidence replaces, never adds to, fill-based P&L.
+    // Exchange closure evidence replaces, never adds to, fill-based P&L. Cross-expiry groups can retire front legs via
+    // exchange closure evidence while back legs stay open (or later close early via executions), so evidence is validated
+    // per leg: when every target leg has valid evidence the whole group uses exchange closure evidence (identical to the
+    // single-expiry path); when only a subset of legs have evidence, those legs use closure evidence while remaining legs
+    // keep fill-based accounting and live MTM sampling.
     const targets = expected.size ? expected : actual.size ? actual : fromLegs();
+    const evidencedKeys = new Set<string>();
     if (Object.keys(evidence).length && targets.size) {
+      const CLOCK_SKEW_SLACK_MS = 60_000;
+      const minOpenedAt = group ? Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS) : 0;
+      const priorClosedIds = group ? Object.entries(groups)
+        .filter(([otherId, other]) => otherId !== id && other.strategyStatus === 'closed' && other.closedAt != null && other.closedAt <= group.acceptedAt)
+        .map(([otherId]) => otherId) : [];
+      const activeTargets = [...targets.entries()].filter(([, qty]) => qty > EPS);
+      const allTargetsEvidenced = activeTargets.length > 0 && activeTargets.every(([key]) => (evidence[key]?.length ?? 0) > 0);
       try {
-        const CLOCK_SKEW_SLACK_MS = 60_000;
-        const minOpenedAt = group ? Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS) : 0;
-        const priorClosedIds = group ? Object.entries(groups)
-          .filter(([otherId, other]) => otherId !== id && other.strategyStatus === 'closed' && other.closedAt != null && other.closedAt <= group.acceptedAt)
-          .map(([otherId]) => otherId) : [];
         let net = 0n, openingFee = 0n, closingFee = 0n, delivery = 0n, premium = 0n;
         const opened: number[] = [], closedTimes: number[] = [], currencies = new Set<string>(), seen = new Set<string>();
         let expiryVerified = true, evidenceEarly = false;
-        for (const [key, qty] of targets) {
-          if (qty <= EPS) continue;
+        const validatedKeys: string[] = [];
+        for (const [key, qty] of activeTargets) {
+          const legRows = evidence[key] ?? [];
+          if (!legRows.length) {
+            if (allTargetsEvidenced) throw new Error('Closure quantity mismatch');
+            expiryVerified = false;
+            continue;
+          }
           const [symbol, side] = splitLeg(key);
           const priorCloseExec = priorClosedIds.reduce((max, otherId) => Math.max(max, closeExecByGroup.get(otherId)?.get(key) ?? 0), 0);
           let total = 0n;
-          for (const row of evidence[key] ?? []) {
+          for (const row of legRows) {
             const identity = closureRowIdentity(row);
             if (seen.has(identity)) continue;
             seen.add(identity);
@@ -266,12 +289,44 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
             currencies.add(settlementCurrency(symbol));
           }
           if (abs(total - qty) > EPS) throw new Error('Closure quantity mismatch');
+          validatedKeys.push(key);
         }
         if (!closedTimes.length) throw new Error('No closure amounts');
-        Object.assign(item, { realized: net, openFee: openingFee, closeFee: closingFee, premium, opened: Math.min(...opened), closed: Math.max(...closedTimes), currencies, issues: [] });
-        closed = true; source = 'exchange_closed_positions'; deliveryFee = delivery;
-        earlyClose ||= evidenceEarly;
-        verifiedExpiry = expiryVerified && !earlyClose;
+        for (const key of validatedKeys) evidencedKeys.add(key);
+        if (allTargetsEvidenced) {
+          Object.assign(item, { realized: net, openFee: openingFee, closeFee: closingFee, premium, opened: Math.min(...opened), closed: Math.max(...closedTimes), currencies, issues: [] });
+          closed = true; source = 'exchange_closed_positions'; deliveryFee = delivery;
+          earlyClose ||= evidenceEarly;
+          verifiedExpiry = expiryVerified && !earlyClose;
+        } else {
+          // Partial retirement (e.g. cross-expiry front leg expired while back leg stays open or closed via trade).
+          let combinedRealized = net, combinedOpenFee = openingFee, combinedCloseFee = closingFee, combinedPremium = premium;
+          const combinedCurrencies = new Set(currencies);
+          let remainingLegsClosed = true;
+          for (const [key] of activeTargets) {
+            if (evidencedKeys.has(key)) continue;
+            const [symbol] = splitLeg(key);
+            combinedCurrencies.add(settlementCurrency(symbol));
+            combinedRealized += item.legRealized.get(key) ?? 0n;
+            combinedOpenFee += item.legOpenFee.get(key) ?? 0n;
+            combinedCloseFee += item.legCloseFee.get(key) ?? 0n;
+            combinedPremium += item.legPremium.get(key) ?? 0n;
+            const legLots = lots.filter(lot => legKey(lot.execution.symbol, lot.execution.side) === key);
+            if (!legLots.length || legLots.some(lot => lot.remaining > EPS)) remainingLegsClosed = false;
+          }
+          item.realized = combinedRealized;
+          item.openFee = combinedOpenFee;
+          item.closeFee = combinedCloseFee;
+          item.premium = combinedPremium;
+          item.opened = Math.min(...opened, ...(item.opened === null ? [] : [item.opened]));
+          item.currencies = combinedCurrencies;
+          deliveryFee = delivery;
+          earlyClose ||= evidenceEarly;
+          if (remainingLegsClosed) {
+            closed = true;
+            item.closed = Math.max(...closedTimes, ...(item.closed === null ? [] : [item.closed]));
+          }
+        }
       } catch {
         if (!closed) item.issues.push('交割或平仓收益待核对');
       }
@@ -281,10 +336,11 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     if (item.currencies.size !== 1) item.issues.push('结算币种待核对');
     if (pendingCloses.has(id)) item.issues.push('平仓成交仍待确认');
     const issues = [...new Set(item.issues)];
+    const activeLots = evidencedKeys.size ? lots.filter(lot => !evidencedKeys.has(legKey(lot.execution.symbol, lot.execution.side))) : lots;
     let floating: bigint | null = null;
-    if (positions && !closed && lots.length && !issues.length) {
+    if (positions && !closed && activeLots.length && !issues.length) {
       const residuals = new Map<string, bigint>();
-      for (const lot of lots) { const key = legKey(lot.execution.symbol, lot.execution.side); residuals.set(key, (residuals.get(key) ?? 0n) + lot.remaining); }
+      for (const lot of activeLots) { const key = legKey(lot.execution.symbol, lot.execution.side); residuals.set(key, (residuals.get(key) ?? 0n) + lot.remaining); }
       let total = 0n, complete = true;
       for (const [key, qty] of residuals) {
         if (qty <= EPS) continue;
@@ -293,18 +349,22 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
         if (matches.length !== 1 || remainingOwners.get(key)?.size !== 1) { complete = false; break; }
         // This combination's own cost, not the account-wide average.
         const mark = exact(matches[0]!.markPrice);
-        total += sum(lots.filter(lot => lot.execution.symbol === symbol && lot.execution.side === side).map(lot => (side === 'Buy' ? 1n : -1n) * mul(mark - lot.price, lot.remaining)));
+        total += sum(activeLots.filter(lot => lot.execution.symbol === symbol && lot.execution.side === side).map(lot => (side === 'Buy' ? 1n : -1n) * mul(mark - lot.price, lot.remaining)));
       }
       if (complete) floating = total;
     }
     const currency = item.currencies.size === 1 ? [...item.currencies][0]! : '待确认';
     const legSymbols = [...(actual.size ? actual : targets).keys()].map(key => splitLeg(key)[0]);
-    const expirySet = new Set(legSymbols.map(expiryFor));
+    const parsedExpiries = legSymbols.map(expiryFor);
+    const allValidExpiries = parsedExpiries.length > 0 && parsedExpiries.every((value): value is number => value !== null);
+    const expirySet = new Set(parsedExpiries);
     const expiry = expirySet.size === 1 ? [...expirySet][0]! : null;
+    const maxExpiry = allValidExpiries ? Math.max(...parsedExpiries) : null;
+    const multiExpiry = allValidExpiries && expirySet.size > 1;
     const eligible = closed && !issues.length && verifiedExpiry && expiry !== null;
-    const closureKind: ClosureKind = earlyClose ? 'early' : eligible ? 'expiry' : closed ? 'unknown' : 'holding';
-    const exclusionReason = eligible ? '' : earlyClose ? '有提前平仓（含部分减仓），整组不纳入综合统计' : closed ? '到期结算证据待核实' : '持仓尚未到期结束';
-    const remainingFees = sum(lots.map(lot => div(mul(lot.fee, lot.remaining), lot.qty)));
+    const closureKind: ClosureKind = earlyClose ? 'early' : (eligible || (closed && !issues.length && verifiedExpiry && multiExpiry)) ? 'expiry' : closed ? 'unknown' : 'holding';
+    const exclusionReason = eligible ? '' : earlyClose ? '有提前平仓（含部分减仓），整组不纳入综合统计' : closed && multiExpiry && verifiedExpiry && !issues.length ? '跨到期日组合不纳入单一到期日综合统计' : closed ? '到期结算证据待核实' : '持仓尚未到期结束';
+    const remainingFees = sum(activeLots.map(lot => div(mul(lot.fee, lot.remaining), lot.qty)));
     const known = lots.length > 0 || source !== 'executions';
     rows.push({
       id, openedAt: item.opened ?? group?.acceptedAt ?? null, strategyMode: group?.mode ?? null,
@@ -313,7 +373,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       openPremium: known ? amount(item.premium) : null, openFee: known ? amount(item.openFee) : null, closeFee: known ? amount(item.closeFee) : null,
       deliveryFee: amount(deliveryFee), netPnl: issues.length ? null : amount(item.realized), floatingPnl: floating === null ? null : amount(floating),
       markToMarketPnl: floating !== null && !issues.length ? amount(item.realized + floating - remainingFees) : null,
-      expiry, eligible, closureKind, exclusionReason, remainingQty: closed ? 0 : amount(sum(lots.map(lot => lot.remaining))), source,
+      expiry, maxExpiry, eligible, closureKind, exclusionReason, remainingQty: closed ? 0 : amount(sum(activeLots.map(lot => lot.remaining))), source,
       fills: [...lots.map(lot => lot.execution), ...item.closes], samples: [], sampleCount: 0,
     });
   }

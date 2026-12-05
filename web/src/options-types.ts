@@ -4,6 +4,8 @@
 export type Side = 'Buy' | 'Sell';
 export type OptionType = 'Call' | 'Put';
 export type StrategyMode = 'iron_condor' | 'short_strangle' | 'trend_m50';
+export type TaskStrategyMode = StrategyMode | 'ai_custom';
+export type CustomRiskType = 'defined' | 'calendar_covered' | 'naked_short';
 export type TaskStatus = 'accepted' | 'running' | 'stopping' | 'recovering' | 'recovery_needed' | 'completed' | 'partial' | 'stopped' | 'failed';
 
 export interface ChainRow {
@@ -28,11 +30,15 @@ export interface PreviewView { preview: Preview; riskProblem: string | null }
 
 export interface PlanLeg { symbol: string; side: Side; qty: string; expiry: number; strike: number; optionType: OptionType; referencePrice: number }
 export interface Plan {
-  planId: string; operation: 'open' | 'close'; mode: StrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
+  planId: string; operation: 'open' | 'close'; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full. */
   hedge?: PlanHedge;
+  proposalId?: string;
+  riskType?: CustomRiskType;
+  crossExpiry?: boolean;
+  maxLossUsd?: number | null;
 }
 export interface PlanHedge {
   ratioPct: number; symbol: string; side: Side; targetQty: string; heldQty: string; orderQty: string;
@@ -50,13 +56,14 @@ export interface TaskAccepted { taskId: string; status: TaskStatus; operation: '
 export interface Task {
   id: string; type: 'open' | 'close'; status: TaskStatus; planId: string; requestId: string;
   acceptedAt: number; startedAt: number | null; finishedAt: number | null; stopRequested: boolean; stopRequestedAt: number | null;
-  mode: StrategyMode; legs: Record<string, PlanLeg & { chainPrice: number }>; links: string[];
+  mode: TaskStrategyMode; legs: Record<string, PlanLeg & { chainPrice: number }>; links: string[];
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null; netBlocked: boolean; riskBlocked: boolean;
   openingGroup: string | null; strategyStatus: 'open' | 'closed' | null; closedAt: number | null; closeReason: string | null; error: string | null;
   scheduled?: boolean;
   /** An opening filled by an RFQ quote (G2c); absent on ordinary tasks. */
   rfq?: { rfqId: string; quoteId: string; deskCode: string };
   hedge?: Hedge;
+  aiProposalId?: string;
 }
 export interface OrderRow {
   link: string; taskId: string; symbol: string; side: Side; qty: string; reduceOnly: boolean; status: string; terminal: boolean;
@@ -92,7 +99,7 @@ export interface ScheduleView {
 export interface OptionsState {
   settings: { maxRiskUsd: number; maxMarginUsd: number; legQty: string; strategyMode: StrategyMode; orderTimeoutSeconds: number; feeRate: number; marginBufferPct: number; marginMode: string };
   account: string; busy: boolean; tasks: Task[]; orders: OrderRow[];
-  tracked: { groupId: string | null; legs: { symbol: string; side: Side; size: string }[]; mode: StrategyMode | null };
+  tracked: { groupId: string | null; legs: { symbol: string; side: Side; size: string }[]; mode: TaskStrategyMode | null };
   positions: { rows: Position[]; at: number } | null; positionsError: string | null;
   greeks: GreeksSummary; health: AccountHealth | null;
   reconciliation: { error: string | null; lastSuccessAt: number | null; pendingOrders: number };
@@ -135,9 +142,9 @@ export interface PerformancePoint { time: number; pnl: number; terminal?: true; 
 export interface PerformanceSeriesPoint extends PerformancePoint { groupId: string; cumulative: number }
 export interface PerformanceFill extends Execution { openingGroup: string | null }
 export interface PerformanceGroup {
-  id: string; openedAt: number | null; strategyMode: StrategyMode | null; closedAt: number | null; currency: string; status: 'open' | 'closed' | 'pending'; issues: string[];
+  id: string; openedAt: number | null; strategyMode: TaskStrategyMode | null; closedAt: number | null; currency: string; status: 'open' | 'closed' | 'pending'; issues: string[];
   legCount: number; openPremium: number | null; openFee: number | null; closeFee: number | null; deliveryFee: number;
-  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; eligible: boolean;
+  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; maxExpiry?: number | null; eligible: boolean;
   closureKind: 'early' | 'expiry' | 'unknown' | 'holding'; exclusionReason: string; remainingQty: number; source: 'executions' | 'exchange_closed_positions';
   fills: PerformanceFill[]; samples: PerformancePoint[]; sampleCount: number; archived?: boolean;
 }

@@ -101,5 +101,8 @@ export function prepareObserverModules({ config, dir, news, varScreener, marketC
     },
   } satisfies Record<string, ExecutorModule>;
   const varDirectory = varUnit && { listingDetail: varUnit.listingDetail, nativeBases: varUnit.nativeBases };
-  return { modules, varDirectory };
+  const readNewsFlash = newsUnit ? async (): Promise<FlashView | null> => {
+    try { return await newsUnit.flash(); } catch { return null; }
+  } : undefined;
+  return { modules, varDirectory, readNewsFlash };
 }

@@ -2,7 +2,7 @@
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
 // 2f0593d).
-import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, ScheduleView, StrategyMode, Task, TaskStatus, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
+import type { ChainRow, Execution, Hedge, PlanHedge, M50View, OptionsState, OrderRow, PerformanceGroup, PerformancePoint, PerformanceSeries, PerformanceView, Plan, Preview, ScheduleView, StrategyMode, Task, TaskStatus, TaskStrategyMode, RfqQuote, RfqRecord, RfqView } from './options-types.ts';
 
 export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'];
 export const isActive = (task: Pick<Task, 'status'>): boolean => ACTIVE_STATUSES.includes(task.status);
@@ -10,7 +10,7 @@ export const STATUS_TEXT: Record<TaskStatus, string> = {
   accepted: '已受理', running: '执行中', stopping: '请求停止 · 正在核对', recovering: '恢复中 · 正在核对', recovery_needed: '状态待核对',
   completed: '全部成交', stopped: '已停止', partial: '部分成交 · 已结束', failed: '执行失败',
 };
-export const strategyName = (mode: StrategyMode | null | undefined): string => mode === 'short_strangle' ? '双腿卖出' : mode === 'trend_m50' ? 'M50 均线择边' : '四腿铁鹰';
+export const strategyName = (mode: TaskStrategyMode | null | undefined): string => mode === 'short_strangle' ? '双腿卖出' : mode === 'trend_m50' ? 'M50 均线择边' : mode === 'ai_custom' ? 'AI 提案组合' : '四腿铁鹰';
 /** Legs of a mode, for the open button and the risk checkbox. */
 export const legWord = (mode: StrategyMode): string => mode === 'trend_m50' ? '单腿' : mode === 'short_strangle' ? '两腿' : '四腿';
 const sideText = (side: 'Put' | 'Call'): string => `卖 ${side}`;
@@ -74,7 +74,7 @@ export function hedgeTaskLine(hedge: Hedge): { label: string; tone: 'profit' | '
  * cost (both after the estimated fees). Empty keeps the plan's own limit; anything else must be a finite number.
  */
 export function startBody(plan: Plan, requestId: string, limitText: string): { body: Record<string, unknown> } | { error: string } {
-  const text = limitText.trim();
+  const text = limitText.trim().replace(/^−/, '-');
   const body: Record<string, unknown> = { planId: plan.planId, requestId, confirmLive: true };
   if (text === '') return { body };
   if (!/^-?\d+(\.\d+)?$/.test(text) || !Number.isFinite(Number(text)) || Math.abs(Number(text)) > 10_000_000) return { error: '净价限制须为数字（USD）' };
@@ -82,6 +82,13 @@ export function startBody(plan: Plan, requestId: string, limitText: string): { b
   return { body };
 }
 export const planLimit = (plan: Plan): number | null => plan.operation === 'open' ? plan.minNetIncomeUsd : plan.maxNetCostUsd;
+/** Formats a numeric net limit without scientific notation (e.g. -5e-7 -> "0") so startBody always accepts untouched defaults. */
+export function formatPlanLimit(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '';
+  const rounded = Math.abs(value) < 5e-5 ? 0 : value;
+  const fixed = rounded.toFixed(4).replace(/\.?0+$/, '');
+  return fixed === '-0' ? '0' : fixed;
+}
 
 /** The expiry P&L of the previewed strategy at one index price, as the workbench draws it (USD, net credit included). */
 export function payoffAt(price: number, preview: Pick<Preview, 'netCreditUsd' | 'legs'>): number {
@@ -96,9 +103,10 @@ export interface PayoffCurve { low: number; high: number; samples: { price: numb
 /** 121 samples over the strikes widened by 32 % of their span (at least 1 000), and where the curve crosses zero. */
 export function payoffCurve(preview: Pick<Preview, 'netCreditUsd' | 'legs'> & { index?: number | null }): PayoffCurve | null {
   if (!preview.legs.length) return null;
-  // A single leg (M50) has no second strike: span a quarter of its strike, about ±8% after the 0.32 margins, and reach
-  // the index so the spot line stays on the chart when the leg is far out.
-  const single = preview.legs.length === 1, index = preview.index;
+  // A single strike (M50 single leg, or a same-strike straddle/synthetic) has no spread width: span 25% of strike
+  // (~±8% after 0.32 margins) and include spot so the spot line stays visible.
+  const uniqueStrikes = new Set(preview.legs.map(leg => leg.strike));
+  const single = uniqueStrikes.size === 1, index = preview.index;
   const strikes = [...preview.legs.map(leg => leg.strike), ...(single && typeof index === 'number' && index > 0 ? [index] : [])];
   const lowStrike = Math.min(...strikes), highStrike = Math.max(...strikes), span = Math.max(1_000, highStrike - lowStrike, single ? preview.legs[0]!.strike * 0.25 : 0);
   const low = Math.max(0, lowStrike - span * 0.32), high = highStrike + span * 0.32;

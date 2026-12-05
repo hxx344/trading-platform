@@ -1,0 +1,190 @@
+// Pure tests for the Options AI frontend helpers (web/src/options-ai-form.ts), route parsing (#/options/ai),
+// and shared strategy labels (web/src/options-form.ts).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseRoute } from '../web/src/route-parse.ts';
+import { formatPlanLimit, payoffCurve, startBody, strategyName } from '../web/src/options-form.ts';
+import { parseAiSettingsInput } from '../src/options/ai-schema.ts';
+import {
+  aiCanShowPayoff,
+  aiDraftDirty,
+  aiPayoffPreview,
+  aiPlanBody,
+  aiSettingsToDraft,
+  formatDte,
+  optionsAiIgnorePath,
+  parseAiSettingsDraft,
+} from '../web/src/options-ai-form.ts';
+import type { Plan } from '../web/src/options-types.ts';
+import type { AiSettings, CustomComboEvaluation } from '../web/src/options-ai-types.ts';
+
+const baseSettings: AiSettings = {
+  enabled: false,
+  intervalMinutes: 240,
+  notifyFeishu: true,
+  allowNakedShort: true,
+  maxRiskUsd: 400,
+  maxMarginUsd: null,
+  defaultQty: '0.1',
+  model: 'gemini-2.5-pro',
+  effort: 'medium',
+  timeoutSeconds: 180,
+};
+
+const sampleEval = (crossExpiry: boolean): CustomComboEvaluation => ({
+  mode: 'ai_custom',
+  riskType: crossExpiry ? 'calendar_covered' : 'defined',
+  hasNakedShort: false,
+  unboundedLoss: false,
+  crossExpiry,
+  expiry: 1_700_000_000_000,
+  maxExpiry: crossExpiry ? 1_701_000_000_000 : 1_700_000_000_000,
+  legs: [{
+    symbol: 'BTC-15NOV26-102000-C',
+    side: 'Buy',
+    optionType: 'Call',
+    strike: 102_000,
+    delta: 0.35,
+    qty: '0.1',
+    mark: 410,
+    targetDelta: 0.35,
+    estimatedFeeUsd: 1,
+    feeCapUsd: 5,
+    feeBasisPrice: 420,
+    expiry: 1_700_000_000_000,
+    bid: 400,
+    ask: 420,
+    iv: 0.55,
+    priceBound: 420,
+  }],
+  netCreditUsd: -41,
+  estimatedGrossUsd: -42,
+  estimatedFeeUsd: 1,
+  estimatedNetUsd: -43,
+  maxLossUsd: 43,
+  maxProfitUsd: crossExpiry ? null : 100,
+  estimatedMarginUsd: 43,
+  estimatedTradingCostUsd: 1,
+  estimatedInitialMarginUsd: 43,
+  estimatedMaintenanceMarginUsd: 0,
+  marginBasis: 'regular_order_im',
+  marginMode: 'REGULAR_MARGIN',
+  marginBufferPct: 0.1,
+  feeRate: 0.0003,
+  feeCapPct: 0.125,
+  index: 100_000,
+  marketAt: 1_699_900_000_000,
+});
+
+test('路由与策略名称：#/options/ai 解析为 options/ai，ai_custom 显示中文标签', () => {
+  assert.deepEqual(parseRoute('#/options/ai'), { page: 'options', tab: 'ai' });
+  assert.equal(strategyName('ai_custom'), 'AI 提案组合');
+  assert.equal(optionsAiIgnorePath('0123456789abcdef'), '/api/options/ai/proposals/0123456789abcdef/ignore');
+});
+
+test('aiPlanBody 与到期盈亏图判定：仅传 proposalId，跨期不画单一到期图', () => {
+  assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'open' } as never }), {
+    operation: 'open',
+    mode: 'ai_custom',
+    proposalId: 'abcd1234abcd1234',
+  });
+  assert.deepEqual(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'close' } as never }), { operation: 'close' });
+  assert.equal(aiPlanBody({ id: 'abcd1234abcd1234', output: { action: 'wait' } as never }), null);
+
+  const single = sampleEval(false);
+  const cross = sampleEval(true);
+  assert.equal(aiCanShowPayoff({ output: { action: 'open' } as never }, single), true);
+  assert.equal(aiCanShowPayoff({ output: { action: 'open' } as never }, cross), false);
+  assert.equal(aiCanShowPayoff({ output: { action: 'close' } as never }, single), false);
+  assert.equal(aiPayoffPreview(single).netCreditUsd, -43);
+});
+
+test('aiSettingsToDraft 与 parseAiSettingsDraft：校验范围、上限与非法模型字符', () => {
+  const draft = aiSettingsToDraft(baseSettings);
+  assert.equal(draft.maxRiskUsd, '400');
+  assert.equal(draft.maxMarginUsd, '');
+  const ok = parseAiSettingsDraft(draft, 3, { maxRiskUsd: 500, maxMarginUsd: 1_000 });
+  assert.ok('body' in ok);
+  if ('body' in ok) {
+    assert.equal(ok.body.expectedRevision, 3);
+    assert.equal(ok.body.maxRiskUsd, 400);
+    assert.equal(ok.body.maxMarginUsd, null);
+    assert.equal(ok.body.model, 'gemini-2.5-pro');
+    assert.equal(ok.body.effort, 'medium');
+  }
+
+  const checkErr = (patch: Partial<typeof draft>, re: RegExp) => {
+    const res = parseAiSettingsDraft({ ...draft, ...patch }, 3, { maxRiskUsd: 500, maxMarginUsd: 1_000 });
+    assert.ok('error' in res, `应拒绝 ${JSON.stringify(patch)}`);
+    if ('error' in res) assert.match(res.error, re);
+  };
+  checkErr({ intervalMinutes: '15' }, /30 到 1440/);
+  checkErr({ timeoutSeconds: '900' }, /30 到 600/);
+  checkErr({ maxRiskUsd: '600' }, /不能高于账户上限/);
+  checkErr({ maxMarginUsd: '0' }, /正数或留空/);
+  checkErr({ defaultQty: '0' }, /默认参考数量/);
+  checkErr({ model: 'bad;cmd' }, /模型名称/);
+  checkErr({ model: '--no-sandbox' }, /模型名称/);
+  checkErr({ model: 'gemini --mode agent' }, /模型名称/);
+
+  // Cross-layer contract: frontend draft output passes backend parseAiSettingsInput verbatim
+  if ('body' in ok) {
+    const serverParsed = parseAiSettingsInput(ok.body, { maxRiskUsd: 500, maxMarginUsd: 1_000 });
+    assert.equal(serverParsed.expectedRevision, 3);
+    assert.equal(serverParsed.settings.model, 'gemini-2.5-pro');
+  }
+  assert.equal(aiDraftDirty(draft, baseSettings), false);
+  assert.equal(aiDraftDirty({ ...draft, intervalMinutes: '120' }, baseSettings), true);
+});
+
+test('formatPlanLimit、负净收入 startBody（含 Unicode 负号）与同行权价跨式 payoffCurve', () => {
+  assert.equal(formatPlanLimit(-5e-7), '0');
+  assert.equal(formatPlanLimit(0), '0');
+  assert.equal(formatPlanLimit(-1500.25), '-1500.25');
+  assert.equal(formatPlanLimit(null), '');
+
+  const aiPlan: Plan = {
+    planId: 'a'.repeat(32),
+    operation: 'open',
+    mode: 'ai_custom',
+    proposalId: '0123456789abcdef',
+    riskType: 'calendar_covered',
+    crossExpiry: true,
+    maxLossUsd: 420,
+    createdAt: 1,
+    expiresAt: 30_001,
+    legs: [],
+    estimatedGrossUsd: -400,
+    estimatedFeeUsd: 12,
+    estimatedNetUsd: -412,
+    estimatedMarginUsd: 600,
+    unboundedLoss: false,
+    minNetIncomeUsd: -412,
+    maxNetCostUsd: null,
+  };
+  const negOk = startBody(aiPlan, 'req-ai-0001', '−450.5');
+  assert.ok('body' in negOk);
+  if ('body' in negOk) assert.equal(negOk.body.minNetIncomeUsd, -450.5);
+  const tinyDefault = startBody({ ...aiPlan, minNetIncomeUsd: -5e-7 }, 'req-ai-0002', formatPlanLimit(-5e-7));
+  assert.ok('body' in tinyDefault);
+  if ('body' in tinyDefault) assert.equal(tinyDefault.body.minNetIncomeUsd, 0);
+
+  // Same-strike straddle (2 legs at 100,000) must span ±8%+ and find 2 breakevens
+  const straddle = payoffCurve({
+    netCreditUsd: -3000,
+    index: 100_000,
+    legs: [
+      { symbol: 'BTC-22NOV26-100000-C', side: 'Buy', optionType: 'Call', strike: 100_000, delta: 0.5, qty: '1', mark: 1500, targetDelta: 0.5, estimatedFeeUsd: 0, feeCapUsd: 0, feeBasisPrice: 1500 },
+      { symbol: 'BTC-22NOV26-100000-P', side: 'Buy', optionType: 'Put', strike: 100_000, delta: -0.5, qty: '1', mark: 1500, targetDelta: 0.5, estimatedFeeUsd: 0, feeCapUsd: 0, feeBasisPrice: 1500 },
+    ],
+  });
+  assert.ok(straddle !== null);
+  assert.ok(straddle.high - straddle.low >= 15_000, `同行权价跨式横轴宽度不应塌缩：${straddle.high - straddle.low}`);
+  assert.equal(straddle.breakevens.length, 2);
+});
+
+test('formatDte：不足 1 天按小时，1 天以上按 1 位小数天', () => {
+  const base = 1_700_000_000_000;
+  assert.equal(formatDte(base + 12 * 3_600_000, base), '12h');
+  assert.equal(formatDte(base + 7.5 * 86_400_000, base), '7.5d');
+});

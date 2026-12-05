@@ -104,7 +104,8 @@ import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, type ApyxServiceOptions } from './apyx.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
-import type { NewsOptions } from '../news/feed.ts';
+import type { AiRunner } from '../options/ai-runner.ts';
+import type { FlashView, NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
 const NOTIFY_MS = 2_000;
@@ -330,6 +331,8 @@ export interface StartOptions {
   optionsPreflightMs?: number;
   /** Tests shorten the retry after a failed options start (OPTIONS_RETRY_MS). */
   optionsRetryMs?: number;
+  /** Tests replace the headless agy -p runner for options AI proposals. */
+  optionsAiRunner?: AiRunner;
   /** Tests stand in for Gate and the CrossEx public readers and shorten the start check (only with config.crossex). */
   crossexOptions?: CrossexOptions;
   /** Tests stand in for the Ondo venue (only with config.ondo). */
@@ -378,7 +381,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -392,10 +395,19 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // rest of the service runs (options.ts createOptionsSupervisor). Its task messages wait here until the notifier exists.
   let optionsNotify: ((text: string) => void) | null = null;
   const optionsEarly: string[] = [];
+  let readNewsFlash: (() => Promise<FlashView | null>) | null = null;
+  const newsEnabled = config.news !== false && newsOptions !== undefined;
   let options: OptionsSupervisor | undefined;
   try {
     options = config.options ? createOptionsSupervisor(config.options, secrets.bybitOptions, dir,
-      { marketClient, ...(optionsFetch ? { fetchImpl: optionsFetch } : {}), ...(optionsPreflightMs === undefined ? {} : { preflightTimeoutMs: optionsPreflightMs }), ...(optionsRetryMs === undefined ? {} : { retryMs: optionsRetryMs }) },
+      {
+        marketClient,
+        ...(optionsFetch ? { fetchImpl: optionsFetch } : {}),
+        ...(optionsPreflightMs === undefined ? {} : { preflightTimeoutMs: optionsPreflightMs }),
+        ...(optionsRetryMs === undefined ? {} : { retryMs: optionsRetryMs }),
+        ...(optionsAiRunner ? { aiRunner: optionsAiRunner } : {}),
+        ...(newsEnabled ? { readNewsFlash: () => readNewsFlash ? readNewsFlash() : Promise.resolve(null) } : {}),
+      },
       { notify: text => { if (optionsNotify) optionsNotify(text); else optionsEarly.push(text); }, log: line => process.stderr.write(`${line}\n`) }) : undefined;
     await options?.start();
   } catch (error) { oil?.locks.release(); throw error; }
@@ -433,7 +445,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     try { store.close(); } finally { await releaseOil(); }
     throw error;
   }
-  const { modules: observers, varDirectory } = observation;
+  const { modules: observers, varDirectory, readNewsFlash: newsFlashReader } = observation;
+  readNewsFlash = newsFlashReader ?? null;
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
   const varFetch = variationalFetch ?? createVariationalFetch();

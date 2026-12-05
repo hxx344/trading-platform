@@ -14,12 +14,19 @@ export interface OptionsHttpViews {
   rfqCreate(body: unknown, subject?: string): Promise<unknown>;
   rfqExecute(body: unknown, subject?: string): Promise<unknown>;
   rfqCancel(body: unknown, subject?: string): Promise<unknown>;
+  ai?(): unknown;
+  aiRefresh?(): unknown;
+  aiCancel?(body: unknown): unknown;
+  aiSettings?(body: unknown): unknown;
+  aiIgnore?(proposalId: string): unknown;
   tradeRequestStatus?(operation: string, requestId: string, subject: string): TradeRequestResolution;
 }
 
 const prefix = '/api/options/';
 const stopTask = /^\/api\/options\/tasks\/([0-9a-f]{16})\/stop$/;
+const ignoreProposal = /^\/api\/options\/ai\/proposals\/([0-9a-f]{16})\/ignore$/;
 const unavailable = { status: 404, body: { code: 'not_found', message: '本服务没有配置期权模块' } };
+const aiUnavailable = { status: 404, body: { code: 'not_found', message: '未启用期权 AI 提案' } };
 const ok = (body: unknown) => ({ status: 200, body });
 
 const subject = (request: ModuleRequest): string | undefined => request.access === 'session' ? request.sessionId : undefined;
@@ -52,6 +59,11 @@ const routes = [
   route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson(), subject(request)))),
   route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson(), subject(request)))),
   route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson(), subject(request)))),
+  route('GET', `${prefix}ai`, view => view.ai ? ok(view.ai()) : aiUnavailable),
+  route('POST', `${prefix}ai/refresh`, view => view.aiRefresh ? ok(view.aiRefresh()) : aiUnavailable),
+  route('POST', `${prefix}ai/cancel`, async (view, request) => view.aiCancel ? ok(view.aiCancel(await request.readJson())) : aiUnavailable),
+  route('POST', `${prefix}ai/settings`, async (view, request) => view.aiSettings ? ok(view.aiSettings(await request.readJson())) : aiUnavailable),
+  route('POST', ignoreProposal, (view, request) => view.aiIgnore ? ok(view.aiIgnore(request.params[0]!)) : aiUnavailable),
 ];
 
 export const OPTIONS_HTTP_CONTRACT: ModuleHttpContract = {

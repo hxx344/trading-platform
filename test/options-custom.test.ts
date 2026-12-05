@@ -1,0 +1,573 @@
+// Custom 1-4 leg & cross-expiry option combos (ai_custom): risk classification, conservative margin/loss budgets,
+// buy-before-sell execution order, live re-checks, cross-expiry performance accounting, and v0.186.3 rollback safety.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContractError } from '../src/contracts.ts';
+import { createOptionsClient } from '../src/options/client.ts';
+import { createOptionsEngine, type OptionsEngine, type TaskStatus } from '../src/options/engine.ts';
+import { createOptionMarket, type OptionRow } from '../src/options/market.ts';
+import { buildPerformance, type GroupInput } from '../src/options/performance.ts';
+import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
+import {
+  DEFAULT_ESTIMATES,
+  StrategyError,
+  analyzeCustomCoverage,
+  evaluateCustomCombo,
+  reserveCustomRisk,
+  validateCustomStructure,
+} from '../src/options/strategy.ts';
+import type { ExecutionRecord, Position } from '../src/options/account.ts';
+import { EXPIRY, FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
+
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const NEAR_DAY = '15NOV26';
+const FAR_DAY = '22NOV26';
+const FAR_EXPIRY = Date.UTC(2026, 10, 22, 8);
+const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed', 'recovery_needed'];
+const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+
+function makeRow(symbol: string, optionType: 'Call' | 'Put', strike: number, expiry: number, bid: number, ask: number, mark = (bid + ask) / 2): OptionRow {
+  return {
+    symbol,
+    optionType,
+    strike,
+    expiry,
+    bid,
+    ask,
+    mark,
+    bidSize: 5,
+    askSize: 5,
+    delta: optionType === 'Call' ? 0.35 : -0.35,
+    iv: 0.55,
+    volume: 15,
+    openInterest: 100,
+    minQty: '0.01',
+    qtyStep: '0.01',
+    maxQty: '500',
+    tick: '5',
+  };
+}
+
+interface Setup {
+  fake: FakeOptions;
+  market: ReturnType<typeof createOptionMarket>;
+  engine: OptionsEngine;
+  store: OptionsStore;
+  dir: string;
+  accepted: string[];
+  hooks: { skewMs: number };
+  dispose(): void;
+}
+
+function setup({ maxRiskUsd = 50_000, maxMarginUsd = 50_000, base = FRIDAY }: { maxRiskUsd?: number; maxMarginUsd?: number; base?: number } = {}): Setup {
+  const started = Date.now();
+  const hooks = { skewMs: 0 };
+  const now = () => base + (Date.now() - started) + hooks.skewMs;
+  const fake = new FakeOptions(now);
+  const client = createOptionsClient({ credentials: { apiKey: 'options-custom-key', apiSecret: 'options-custom-secret' }, fetchImpl: async (url, init) => fake.fetch(url, init) });
+  const market = createOptionMarket(client, { now });
+  const dir = mkdtempSync(join(tmpdir(), 'options-custom-'));
+  const store = openOptionsStore(join(dir, 'options.sqlite'));
+  const accepted: string[] = [];
+  const engine = createOptionsEngine({
+    client,
+    market,
+    store,
+    uid: UID,
+    now,
+    notify: () => undefined,
+    log: () => undefined,
+    onTaskAccepted: task => { accepted.push(`${task.type}:${task.id}:${task.aiProposalId ?? ''}`); },
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+    pollMs: 20,
+    sampleMs: 40,
+    settings: { maxRiskUsd, maxMarginUsd, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  return {
+    fake,
+    market,
+    engine,
+    store,
+    dir,
+    accepted,
+    hooks,
+    dispose: () => {
+      try { store.close(); } catch { /* closed */ }
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function until(check: () => boolean, ms = 8_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('等待超时');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+test('自定义结构分类：区分限定风险、跨期覆盖、裸卖（含反向日历与比例价差）', () => {
+  // Single-leg pure buy -> defined
+  assert.deepEqual(
+    analyzeCustomCoverage([{ side: 'Buy', optionType: 'Call', strike: 100_000, qty: 0.1, expiry: EXPIRY }]),
+    { riskType: 'defined', hasNakedShort: false, unboundedLoss: false, crossExpiry: false, hasShort: false },
+  );
+  // Single-expiry bull call spread -> defined
+  assert.deepEqual(
+    analyzeCustomCoverage([
+      { side: 'Buy', optionType: 'Call', strike: 100_000, qty: 0.1, expiry: EXPIRY },
+      { side: 'Sell', optionType: 'Call', strike: 106_000, qty: 0.1, expiry: EXPIRY },
+    ]),
+    { riskType: 'defined', hasNakedShort: false, unboundedLoss: false, crossExpiry: false, hasShort: true },
+  );
+  // Cross-expiry calendar / diagonal (sell near, buy far) -> calendar_covered
+  assert.deepEqual(
+    analyzeCustomCoverage([
+      { side: 'Sell', optionType: 'Call', strike: 102_000, qty: 0.1, expiry: EXPIRY },
+      { side: 'Buy', optionType: 'Call', strike: 106_000, qty: 0.1, expiry: FAR_EXPIRY },
+    ]),
+    { riskType: 'calendar_covered', hasNakedShort: false, unboundedLoss: false, crossExpiry: true, hasShort: true },
+  );
+  // Reverse calendar (sell far, buy near) -> naked_short + unboundedLoss for Call
+  assert.deepEqual(
+    analyzeCustomCoverage([
+      { side: 'Buy', optionType: 'Call', strike: 102_000, qty: 0.1, expiry: EXPIRY },
+      { side: 'Sell', optionType: 'Call', strike: 106_000, qty: 0.1, expiry: FAR_EXPIRY },
+    ]),
+    { riskType: 'naked_short', hasNakedShort: true, unboundedLoss: true, crossExpiry: true, hasShort: true },
+  );
+  // Short ratio spread (buy 0.1, sell 0.2) -> naked_short
+  assert.equal(
+    analyzeCustomCoverage([
+      { side: 'Buy', optionType: 'Put', strike: 96_000, qty: 0.1, expiry: EXPIRY },
+      { side: 'Sell', optionType: 'Put', strike: 90_000, qty: 0.2, expiry: EXPIRY },
+    ]).riskType,
+    'naked_short',
+  );
+  // Risk reversal (sell Put, buy Call) -> naked_short (Put short uncovered, bounded)
+  const rr = analyzeCustomCoverage([
+    { side: 'Sell', optionType: 'Put', strike: 94_000, qty: 0.1, expiry: EXPIRY },
+    { side: 'Buy', optionType: 'Call', strike: 106_000, qty: 0.1, expiry: FAR_EXPIRY },
+  ]);
+  assert.deepEqual({ riskType: rr.riskType, hasNakedShort: rr.hasNakedShort, unboundedLoss: rr.unboundedLoss }, { riskType: 'naked_short', hasNakedShort: true, unboundedLoss: false });
+  // Validation bounds: 0 legs or >4 legs refused
+  assert.throws(() => validateCustomStructure({}), StrategyError);
+  assert.throws(() => validateCustomStructure({
+    a: { side: 'Buy', optionType: 'Call', strike: 96_000, qty: 0.1, expiry: EXPIRY },
+    b: { side: 'Buy', optionType: 'Call', strike: 98_000, qty: 0.1, expiry: EXPIRY },
+    c: { side: 'Buy', optionType: 'Call', strike: 100_000, qty: 0.1, expiry: EXPIRY },
+    d: { side: 'Buy', optionType: 'Call', strike: 102_000, qty: 0.1, expiry: EXPIRY },
+    e: { side: 'Buy', optionType: 'Call', strike: 104_000, qty: 0.1, expiry: EXPIRY },
+  }), StrategyError);
+});
+
+test('自定义估值与风控预留：跨期对角价差保守最大亏损含行权价差，裸卖无界且遵守单调性', () => {
+  const nearCall = makeRow(symbolOf(102_000, 'C', NEAR_DAY), 'Call', 102_000, EXPIRY, 400, 420, 410);
+  const farCall = makeRow(symbolOf(106_000, 'C', FAR_DAY), 'Call', 106_000, FAR_EXPIRY, 580, 620, 600);
+  const chain = [nearCall, farCall];
+  const diagonal = evaluateCustomCombo(chain, {
+    legs: [
+      { symbol: nearCall.symbol, side: 'Sell', qty: '0.1' },
+      { symbol: farCall.symbol, side: 'Buy', qty: '0.1' },
+    ],
+    index: 100_000,
+    estimates: DEFAULT_ESTIMATES,
+    marketAt: FRIDAY,
+  });
+  assert.equal(diagonal.riskType, 'calendar_covered');
+  assert.equal(diagonal.crossExpiry, true);
+  assert.equal(diagonal.hasNakedShort, false);
+  assert.equal(diagonal.expiry, EXPIRY);
+  assert.equal(diagonal.maxExpiry, FAR_EXPIRY);
+  // Worst net debit = ask(620)*0.1 - bid(400)*0.1 = 22 USD; strike gap = (106k-102k)*0.1 = 400 USD; plus fees.
+  assert.ok(diagonal.maxLossUsd !== null && diagonal.maxLossUsd > 420 && diagonal.maxLossUsd < 440, `maxLoss=${diagonal.maxLossUsd}`);
+  assert.equal(diagonal.maxProfitUsd, null, '跨到期日不标固定最大盈利');
+  assert.ok(diagonal.estimatedMarginUsd > 0);
+
+  // Monotonicity check: higher buy price bound increases reserved margin & maxLoss
+  const baseLegs = {
+    [nearCall.symbol]: { side: 'Sell' as const, optionType: 'Call' as const, strike: 102_000, qty: 0.1, expiry: EXPIRY, mark: 410, priceBound: 400 },
+    [farCall.symbol]: { side: 'Buy' as const, optionType: 'Call' as const, strike: 106_000, qty: 0.1, expiry: FAR_EXPIRY, mark: 600, priceBound: 620 },
+  };
+  const r1 = reserveCustomRisk(baseLegs, { ...DEFAULT_ESTIMATES, index: 100_000 });
+  const r2 = reserveCustomRisk({ ...baseLegs, [farCall.symbol]: { ...baseLegs[farCall.symbol]!, priceBound: 700, priceCeiling: 700 } }, { ...DEFAULT_ESTIMATES, index: 100_000 });
+  assert.ok(r2.marginUsd > r1.marginUsd);
+  assert.ok(r2.lossUsd! > r1.lossUsd!);
+});
+
+test('跨期自定义组合执行：先买后卖，买腿未成交绝不挂卖腿；正常成交后可平仓且同样先买回空腿', async () => {
+  const s = setup();
+  try {
+    await s.market.refresh();
+    const nearShort = symbolOf(102_000, 'C', NEAR_DAY);
+    const farLong = symbolOf(106_000, 'C', FAR_DAY);
+    const customLegs = [
+      { symbol: nearShort, side: 'Sell' as const, qty: '0.1' },
+      { symbol: farLong, side: 'Buy' as const, qty: '0.1' },
+    ];
+
+    // 1) Buy leg rests until timeout without filling -> cancelled cleanly, zero sell orders ever sent
+    s.fake.modes.set(farLong, 'rest');
+    const failPlan = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: '0123456789abcdef',
+      customLegs,
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    assert.equal(failPlan.mode, 'ai_custom');
+    assert.equal(failPlan.crossExpiry, true);
+    assert.equal(failPlan.proposalId, '0123456789abcdef');
+    const failStart = await s.engine.startTask({ planId: failPlan.planId, requestId: 'custom-fail-buy-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[failStart.taskId]!.status));
+    const createCalls = s.fake.calls.filter(c => c.path === '/v5/order/create').map(c => ({ symbol: c.body!.symbol, side: c.body!.side }));
+    assert.ok(createCalls.length >= 1);
+    assert.ok(createCalls.every(c => c.symbol === farLong && c.side === 'Buy'), `买腿失败后不得发卖单：${JSON.stringify(createCalls)}`);
+
+    // 2) Happy path: reconcile resolves dropped buy order, then buys far leg BEFORE selling near leg
+    s.fake.modes.clear();
+    await s.engine.reconcileOnce();
+    s.fake.calls.length = 0;
+    const plan = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'fedcba9876543210',
+      customLegs,
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'custom-open-ok-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[started.taskId]!.status));
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed');
+    assert.equal(task.mode, 'ai_custom');
+    assert.equal(task.aiProposalId, 'fedcba9876543210');
+    assert.ok(s.accepted.includes(`open:${task.id}:fedcba9876543210`));
+    const openOrders = s.fake.calls.filter(c => c.path === '/v5/order/create').map(c => `${c.body!.side}:${c.body!.symbol}`);
+    assert.deepEqual(openOrders, [`Buy:${farLong}`, `Sell:${nearShort}`], '开仓必须先买后卖');
+    assert.equal(s.engine.stateView().tracked.mode, 'ai_custom');
+    assert.equal(s.engine.stateView().tracked.legs.length, 2);
+
+    // 3) Close tracked cross-expiry combo: buys back near short leg BEFORE selling far long leg
+    s.fake.calls.length = 0;
+    const closePlan = await s.engine.createPlan({ operation: 'close' });
+    const closeStart = await s.engine.startTask({ planId: closePlan.planId, requestId: 'custom-close-ok-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[closeStart.taskId]!.status));
+    assert.equal(s.engine.state().tasks[closeStart.taskId]!.status, 'completed');
+    const closeOrders = s.fake.calls.filter(c => c.path === '/v5/order/create').map(c => `${c.body!.side}:${c.body!.symbol}`);
+    assert.deepEqual(closeOrders, [`Buy:${nearShort}`, `Sell:${farLong}`], '平仓必须先买回空腿再卖多腿');
+    assert.equal(s.engine.stateView().tracked.legs.length, 0);
+  } finally {
+    s.dispose();
+  }
+});
+
+test('自定义组合门槛：禁止裸卖、超过限额（+$1）、实时价偏离风控或负净收入阈值拦截', async () => {
+  const s = setup({ maxRiskUsd: 500, maxMarginUsd: 1_000 });
+  try {
+    await s.market.refresh();
+    const nearShort = symbolOf(102_000, 'C', NEAR_DAY);
+    const farLong = symbolOf(106_000, 'C', FAR_DAY);
+    const nakedPut = symbolOf(94_000, 'P', NEAR_DAY);
+
+    // Naked short disallowed by customLimits
+    await assert.rejects(
+      s.engine.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: 'aaaaaaaaaaaaaaaa',
+        customLegs: [{ symbol: nakedPut, side: 'Sell', qty: '0.1' }],
+        customLimits: { maxRiskUsd: 500, maxMarginUsd: 1_000, allowNakedShort: false },
+      }),
+      refused('naked_short_disallowed'),
+    );
+
+    // Compute exact margin & maxLoss then reject tight risk cap
+    const diagLegs = [
+      { symbol: nearShort, side: 'Sell' as const, qty: '0.1' },
+      { symbol: farLong, side: 'Buy' as const, qty: '0.1' },
+    ];
+    const evalRes = evaluateCustomCombo(s.market.snapshot()!.rows, { legs: diagLegs, index: 100_000, estimates: DEFAULT_ESTIMATES, marketAt: FRIDAY });
+    await assert.rejects(
+      s.engine.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: 'bbbbbbbbbbbbbbbb',
+        customLegs: diagLegs,
+        customLimits: { maxRiskUsd: Math.max(1, evalRes.maxLossUsd! - 1), maxMarginUsd: 10_000, allowNakedShort: false },
+      }),
+      refused('risk_limit'),
+    );
+
+    // Live price shift between plan and startTask triggers risk_limit re-check
+    const plan = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'cccccccccccccccc',
+      customLegs: diagLegs,
+      customLimits: { maxRiskUsd: evalRes.maxLossUsd! + 20, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    s.fake.shifts.set(farLong, 500);
+    await s.market.refresh();
+    await assert.rejects(
+      s.engine.startTask({ planId: plan.planId, requestId: 'custom-drift-01', confirmLive: true }),
+      refused('risk_limit'),
+    );
+  } finally {
+    s.dispose();
+  }
+});
+
+test('跨到期日收益账本：近腿先到期交割、远腿仍在仓时继续浮盈；远腿提前平仓合并结算；全部到期不进单期综合曲线', () => {
+  const nearSym = symbolOf(102_000, 'C', NEAR_DAY);
+  const farSym = symbolOf(106_000, 'C', FAR_DAY);
+  const fill = (id: string, symbol: string, side: 'Buy' | 'Sell', price: number, fee: number, at: number, group = 'g1', opening: string | null = null): ExecutionRecord => ({
+    execId: id,
+    symbol,
+    side,
+    orderId: id,
+    orderLinkId: `tpo-${group}-${id}`,
+    execFee: fee,
+    feeCurrency: 'USDC',
+    execPrice: price,
+    execQty: 0.1,
+    execTime: at,
+    feeRate: 0.0003,
+    closedSize: null,
+    execType: 'Trade',
+    reduceOnly: opening !== null,
+    taskId: group,
+    openingGroup: opening,
+    chainPrice: null,
+    chainPriceDiff: null,
+  });
+
+  // Case 1: near leg settled by expiry, far leg still open -> group stays open with floating PnL on far leg
+  const nearEvidence = {
+    symbol: nearSym,
+    side: 'Sell',
+    qty: '0.1',
+    openTime: String(FRIDAY),
+    closeTime: String(EXPIRY),
+    avgEntryPrice: '400',
+    totalPnl: '38', // net realized on near short after fees
+    totalOpenFee: '1',
+    totalCloseFee: '0',
+    deliveryFee: '1',
+  };
+  const openGroup: GroupInput = {
+    type: 'open',
+    status: 'completed',
+    acceptedAt: FRIDAY,
+    strategyStatus: 'open',
+    mode: 'ai_custom',
+    legs: {
+      [nearSym]: { side: 'Sell', qty: '0.1' },
+      [farSym]: { side: 'Buy', qty: '0.1' },
+    },
+    closureEvidence: { [`${nearSym}|Sell`]: [nearEvidence] },
+    openingGroup: null,
+  };
+  const openFills = [
+    fill('o1', nearSym, 'Sell', 400, 1, FRIDAY),
+    fill('o2', farSym, 'Buy', 600, 1, FRIDAY + 1_000),
+  ];
+  const farPos: Position[] = [{ symbol: farSym, side: 'Buy', size: '0.1', avgPrice: 600, markPrice: 800, unrealisedPnl: 20 }];
+  const r1 = buildPerformance({ groups: { g1: openGroup }, executions: openFills, journal: {}, positions: farPos, samples: new Map(), sampleSeconds: 60 });
+  const g1 = r1.groups[0]!;
+  assert.equal(g1.status, 'open');
+  assert.equal(g1.expiry, null);
+  assert.equal(g1.maxExpiry, FAR_EXPIRY);
+  assert.equal(g1.remainingQty, 0.1);
+  // Realized = +38 (near evidence), floating on far = (800 - 600) * 0.1 = +20, remaining open fee on far = 1 -> MTM = 57
+  assert.equal(g1.netPnl, 38);
+  assert.equal(g1.floatingPnl, 20);
+  assert.equal(g1.markToMarketPnl, 57);
+  assert.equal(g1.eligible, false);
+
+  // Case 2: near leg expired + far leg manually closed early -> closed cleanly with combined netPnl
+  const closeFill = fill('c1', farSym, 'Sell', 850, 1, EXPIRY + DAY_MS, 'close1', 'g1');
+  const closedMixed: GroupInput = { ...openGroup, strategyStatus: 'closed' };
+  const r2 = buildPerformance({ groups: { g1: closedMixed }, executions: [...openFills, closeFill], journal: {}, positions: [], samples: new Map(), sampleSeconds: 60 });
+  const g2 = r2.groups[0]!;
+  assert.equal(g2.status, 'closed');
+  assert.equal(g2.closureKind, 'early');
+  // Near = +38, Far = (850 - 600)*0.1 - 1 - 1 = +23 -> Total = +61
+  assert.equal(g2.netPnl, 61);
+  assert.equal(g2.eligible, false);
+
+  // Case 3: both legs expired via closureEvidence -> closed, expiry=null, maxExpiry=FAR_EXPIRY, excluded from single-expiry series
+  const farEvidence = {
+    symbol: farSym,
+    side: 'Buy',
+    qty: '0.1',
+    openTime: String(FRIDAY),
+    closeTime: String(FAR_EXPIRY),
+    avgEntryPrice: '600',
+    totalPnl: '25',
+    totalOpenFee: '1',
+    totalCloseFee: '0',
+    deliveryFee: '0',
+  };
+  const bothExpired: GroupInput = {
+    ...openGroup,
+    strategyStatus: 'closed',
+    closureEvidence: {
+      [`${nearSym}|Sell`]: [nearEvidence],
+      [`${farSym}|Buy`]: [farEvidence],
+    },
+  };
+  const r3 = buildPerformance({ groups: { g1: bothExpired }, executions: openFills, journal: {}, positions: [], samples: new Map(), sampleSeconds: 60 });
+  const g3 = r3.groups[0]!;
+  assert.equal(g3.status, 'closed');
+  assert.equal(g3.netPnl, 63);
+  assert.equal(g3.expiry, null);
+  assert.equal(g3.maxExpiry, FAR_EXPIRY);
+  assert.equal(g3.eligible, false);
+  assert.equal(g3.exclusionReason, '跨到期日组合不纳入单一到期日综合统计');
+  assert.deepEqual(r3.series, []);
+});
+
+test('跨到期日采样：performanceTick 对 expiry=null 但 maxExpiry 未过期的组合照常采样', async () => {
+  const s = setup();
+  try {
+    await s.market.refresh();
+    const nearShort = symbolOf(102_000, 'C', NEAR_DAY);
+    const farLong = symbolOf(106_000, 'C', FAR_DAY);
+    const plan = await s.engine.createPlan({
+      operation: 'open',
+      mode: 'ai_custom',
+      proposalId: 'dddddddddddddddd',
+      customLegs: [
+        { symbol: nearShort, side: 'Sell', qty: '0.1' },
+        { symbol: farLong, side: 'Buy', qty: '0.1' },
+      ],
+      customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+    });
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'custom-sample-01', confirmLive: true });
+    await until(() => TERMINAL.includes(s.engine.state().tasks[started.taskId]!.status));
+    await s.engine.reconcileOnce();
+    await s.engine.performanceTick();
+    const samples = s.store.samples();
+    assert.ok((samples.get(started.taskId)?.length ?? 0) >= 1, '跨到期日持仓应产生收益采样点');
+
+    // Rollback compatibility: reopen same options.sqlite and verify task & tracked state restore intact
+    const reopened = openOptionsStore(join(s.dir, 'options.sqlite'));
+    try {
+      const restored = createOptionsEngine({
+        client: createOptionsClient({ credentials: { apiKey: 'options-custom-key', apiSecret: 'options-custom-secret' }, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+        market: s.market,
+        store: reopened,
+        uid: UID,
+        now: () => FRIDAY + HOUR_MS,
+        notify: () => undefined,
+        log: () => undefined,
+        settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+      });
+      assert.equal(restored.state().tasks[started.taskId]?.mode, 'ai_custom');
+      assert.equal(restored.stateView().tracked.groupId, started.taskId);
+      assert.equal(restored.stateView().tracked.legs.length, 2);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    s.dispose();
+  }
+});
+
+test('跨期裸卖 Put 与混合 Call+Put 最大亏损（P0-1）：反向 Put 日历绝不算 0，叠加 Call 错配', () => {
+  // 1) Reverse Put calendar: Buy near 100k Put (T1) + Sell far 100k Put (T2) -> near Buy cannot cover far Sell
+  const nearPut = makeRow(symbolOf(100_000, 'P', NEAR_DAY), 'Put', 100_000, EXPIRY, 400, 420, 410);
+  const farPut = makeRow(symbolOf(100_000, 'P', FAR_DAY), 'Put', 100_000, FAR_EXPIRY, 760, 800, 780);
+  const revPut = evaluateCustomCombo([nearPut, farPut], {
+    legs: [
+      { symbol: nearPut.symbol, side: 'Buy', qty: '0.1' },
+      { symbol: farPut.symbol, side: 'Sell', qty: '0.1' },
+    ],
+    index: 100_000,
+    estimates: DEFAULT_ESTIMATES,
+    marketAt: FRIDAY,
+  });
+  assert.equal(revPut.riskType, 'naked_short');
+  assert.equal(revPut.unboundedLoss, false);
+  // Worst loss must reflect full 100_000 * 0.1 = $10,000 downside minus net credit (~$34), NEVER $0!
+  assert.ok(revPut.maxLossUsd !== null && revPut.maxLossUsd > 9_900 && revPut.maxLossUsd < 10_050, `revPut.maxLossUsd=${revPut.maxLossUsd}`);
+
+  // 2) Mixed naked short Put + cross-expiry covered Call diagonal -> sum Put downside + Call strike mismatch
+  const nakedPut50k = makeRow(symbolOf(50_000, 'P', NEAR_DAY), 'Put', 50_000, EXPIRY, 200, 220, 210);
+  const shortCall90k = makeRow(symbolOf(90_000, 'C', NEAR_DAY), 'Call', 90_000, EXPIRY, 11_000, 11_100, 11_050);
+  const longCall110k = makeRow(symbolOf(110_000, 'C', FAR_DAY), 'Call', 110_000, FAR_EXPIRY, 1_500, 1_600, 1_550);
+  const mixed = evaluateCustomCombo([nakedPut50k, shortCall90k, longCall110k], {
+    legs: [
+      { symbol: nakedPut50k.symbol, side: 'Sell', qty: '0.01' },
+      { symbol: shortCall90k.symbol, side: 'Sell', qty: '0.5' },
+      { symbol: longCall110k.symbol, side: 'Buy', qty: '0.5' },
+    ],
+    index: 100_000,
+    estimates: DEFAULT_ESTIMATES,
+    marketAt: FRIDAY,
+  });
+  assert.equal(mixed.riskType, 'naked_short');
+  assert.equal(mixed.unboundedLoss, false);
+  // Put downside = 500, Call mismatch = (110k - 90k)*0.5 = 10,000, minus net credit (~4,700) -> ~5,800 (>> 500!)
+  assert.ok(mixed.maxLossUsd !== null && mixed.maxLossUsd > 5_000, `mixed.maxLossUsd=${mixed.maxLossUsd}`);
+});
+
+test('自定义组合 150 天最长到期上限（P1-1）与 30 秒计划期内重查（P2-2）', async () => {
+  const s = setup();
+  try {
+    await s.market.refresh();
+    // 1) Expiry > 150 days rejected with expiry_too_far (shift clock back 160d before FAR_EXPIRY)
+    s.hooks.skewMs = -155 * DAY_MS;
+    await s.market.refresh();
+    await assert.rejects(
+      s.engine.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: 'eeeeeeeeeeeeeeee',
+        customLegs: [{ symbol: symbolOf(106_000, 'C', FAR_DAY), side: 'Buy', qty: '0.1' }],
+        customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+      }),
+      refused('expiry_too_far'),
+    );
+
+    // 2) recheckCustomProposal invoked in startTask blocks execution if proposal was ignored or tightened after plan creation
+    s.hooks.skewMs = 0;
+    await s.market.refresh();
+    let allowRecheck = true;
+    const store2 = openOptionsStore(join(s.dir, 'options-recheck.sqlite'));
+    try {
+      const engine2 = createOptionsEngine({
+        client: createOptionsClient({ credentials: { apiKey: 'options-custom-key', apiSecret: 'options-custom-secret' }, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+        market: s.market,
+        store: store2,
+        uid: UID,
+        now: () => s.market.snapshot()!.at,
+        recheckCustomProposal: () => {
+          if (!allowRecheck) throw new ContractError(409, 'proposal_inactive', '提案已忽略');
+          return { customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false } };
+        },
+        settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+      });
+      const plan = await engine2.createPlan({
+        operation: 'open',
+        mode: 'ai_custom',
+        proposalId: '1111222233334444',
+        customLegs: [{ symbol: symbolOf(102_000, 'C', NEAR_DAY), side: 'Buy', qty: '0.1' }],
+        customLimits: { maxRiskUsd: 5_000, maxMarginUsd: 10_000, allowNakedShort: false },
+      });
+      allowRecheck = false;
+      await assert.rejects(
+        engine2.startTask({ planId: plan.planId, requestId: 'custom-recheck-01', confirmLive: true }),
+        refused('proposal_inactive'),
+      );
+    } finally {
+      store2.close();
+    }
+  } finally {
+    s.dispose();
+  }
+});

@@ -1,0 +1,339 @@
+// Tests for OptionsAiService: single-flight, manual cooldown, L202 runId-scoped cancel, live re-evaluation,
+// invalid proposal marking, ignore/execute memory updates, scheduled tick, auth_expired pause + single Feishu alert +
+// recovery notice, 6h fingerprint dedup, optimistic lock conflict, and 503 store degradation.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContractError } from '../src/contracts.ts';
+import { createOptionsClient } from '../src/options/client.ts';
+import { createOptionsEngine } from '../src/options/engine.ts';
+import { createOptionMarket } from '../src/options/market.ts';
+import { openOptionsStore } from '../src/options/store.ts';
+import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
+import type { AiRunRequest, AiRunResult, AiRunner } from '../src/options/ai-runner.ts';
+import { createOptionsAiService } from '../src/options/ai-service.ts';
+import { DEFAULT_AI_SETTINGS } from '../src/options/ai-schema.ts';
+import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../src/options/ai-store.ts';
+import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
+
+const NEAR_CALL = symbolOf(102_000, 'C', '15NOV26');
+const FAR_CALL = symbolOf(106_000, 'C', '22NOV26');
+
+const validCrossExpiryOutput = (overrides: Record<string, unknown> = {}) => ({
+  action: 'open',
+  title: '卖近月 102k Call 买远月 106k Call 对角',
+  strategyLabel: '跨期看涨对角价差',
+  direction: 'bullish',
+  confidence: 'medium',
+  marketAssessment: '近月隐波高于远月，适合卖出近月保护远月',
+  thesis: '获取近月时间衰减并保留远月上行保护',
+  takeProfitCondition: '组合浮盈达 40% 平仓',
+  invalidationCondition: '跌破 95000 止损',
+  riskNotes: '临近近月到期注意 Gamma 放大',
+  legs: [
+    { symbol: NEAR_CALL, side: 'Sell', qty: '0.1', rationale: '卖出近月高估权利金' },
+    { symbol: FAR_CALL, side: 'Buy', qty: '0.1', rationale: '远月多腿覆盖上行风险' },
+  ],
+  ...overrides,
+});
+
+const refused = (status: number, code: string) => (error: unknown) =>
+  error instanceof ContractError && error.status === status && error.code === code;
+
+async function until(check: () => boolean, ms = 5_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('等待超时');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+function makeEnv(runImpl: (req: AiRunRequest) => Promise<AiRunResult>, { hardLimits = { maxRiskUsd: 2_000, maxMarginUsd: 4_000 }, manualCooldownMs = 15_000, breakAiStore = false } = {}) {
+  let clock = FRIDAY;
+  const now = () => clock;
+  const advance = (ms: number) => { clock += ms; };
+  const fake = new FakeOptions(now);
+  const client = createOptionsClient({ credentials: { apiKey: 'ai-svc-key', apiSecret: 'ai-svc-secret' }, fetchImpl: async (url, init) => fake.fetch(url, init) });
+  const market = createOptionMarket(client, { now });
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ai-service-'));
+  const optStore = openOptionsStore(join(dir, 'options.sqlite'));
+  const notices: string[] = [];
+  const logs: string[] = [];
+  const engine = createOptionsEngine({
+    client,
+    market,
+    store: optStore,
+    uid: UID,
+    now,
+    notify: () => undefined,
+    log: line => logs.push(line),
+    settings: { maxRiskUsd: hardLimits.maxRiskUsd, maxMarginUsd: hardLimits.maxMarginUsd, legQty: '0.1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  const aiDbPath = join(dir, OPTIONS_AI_DATABASE);
+  if (breakAiStore) mkdirSync(aiDbPath);
+  const aiStore = openOptionsAiStore(aiDbPath, { defaultQty: '0.1', log: line => logs.push(line) });
+  const runner: AiRunner = { provider: 'fake-agy', bin: 'fake-agy', run: runImpl };
+  let idSeq = 0;
+  const service = createOptionsAiService({
+    store: aiStore,
+    market,
+    client,
+    engine,
+    estimates: DEFAULT_ESTIMATES,
+    hardLimits,
+    orderTimeoutMs: 600,
+    dir,
+    runner,
+    notify: text => notices.push(text),
+    log: line => logs.push(line),
+    now,
+    newId: () => (++idSeq).toString(16).padStart(16, '0'),
+    manualCooldownMs,
+  });
+  return {
+    fake,
+    market,
+    engine,
+    aiStore,
+    service,
+    notices,
+    logs,
+    now,
+    advance,
+    async dispose() {
+      await service.close();
+      try { optStore.close(); } catch { /* closed */ }
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('手动刷新单飞锁、冷却、L202 按 runId 精确中止，以及正常生成跨期提案与忽略/执行记入记忆', async () => {
+  let releaseGate!: () => void;
+  let gate: Promise<void> | null = new Promise(resolve => { releaseGate = resolve; });
+  let mode: 'ok' | 'wait-abort' = 'wait-abort';
+
+  const env = makeEnv(async req => {
+    if (mode === 'wait-abort' && gate) {
+      await new Promise<void>(resolve => {
+        if (req.signal.aborted) return resolve();
+        req.signal.addEventListener('abort', () => resolve(), { once: true });
+        gate!.then(resolve);
+      });
+      if (req.signal.aborted) return { ok: false, kind: 'cancelled', message: '分析已取消', durationMs: 5 };
+    }
+    return { ok: true, output: validCrossExpiryOutput(), durationMs: 42 };
+  });
+
+  try {
+    await env.market.refresh();
+    // Start first run -> busy blocks second refresh; wrong runId refused (L202); matching runId cancels it
+    const first = env.service.refresh();
+    assert.throws(() => env.service.refresh(), refused(409, 'ai_busy'));
+    assert.throws(() => env.service.cancel('ffffffffffffffff'), refused(409, 'run_mismatch'));
+    assert.deepEqual(env.service.cancel(first.runId), { cancelled: true, runId: first.runId });
+    releaseGate();
+    gate = null;
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().runs[0]!.status, 'cancelled');
+
+    // Cooldown enforced within 15s
+    assert.throws(() => env.service.refresh(), refused(409, 'ai_cooldown'));
+
+    // After cooldown: generates active cross-expiry proposal, sends Feishu notice
+    env.advance(16_000);
+    await env.market.refresh();
+    mode = 'ok';
+    const second = env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const v = env.service.view();
+    assert.equal(v.runs[0]!.id, second.runId);
+    assert.equal(v.runs[0]!.status, 'succeeded');
+    assert.ok(v.latest !== null);
+    assert.equal(v.latest.proposal.status, 'active');
+    assert.equal(v.latest.proposal.crossExpiry, true);
+    assert.equal(v.latest.live?.executable, true);
+    assert.equal(v.latest.live?.evaluation?.riskType, 'calendar_covered');
+    assert.equal(env.notices.length, 1);
+    assert.match(env.notices[0]!, /^期权 AI 提案：建议开仓/);
+
+    // resolveOpenProposal returns server-side legs & limits
+    const resolved = env.service.resolveOpenProposal(v.latest.proposal.id);
+    assert.equal(resolved.customLegs.length, 2);
+    assert.equal(resolved.customLegs[0]!.symbol, NEAR_CALL);
+
+    // Same fingerprint within 6h does NOT send duplicate Feishu alert; prior active proposal becomes superseded
+    env.advance(20_000);
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.notices.length, 1, '6 小时内同指纹提案不重复发飞书');
+    const proposals = env.service.view().proposals;
+    assert.equal(proposals[0]!.status, 'active');
+    assert.equal(proposals[1]!.status, 'superseded');
+    assert.throws(() => env.service.resolveOpenProposal(proposals[1]!.id), refused(409, 'proposal_inactive'));
+
+    // Ignore proposal updates status & memory
+    const ignored = env.service.ignoreProposal(proposals[0]!.id);
+    assert.equal(ignored.status, 'ignored');
+    assert.equal(env.service.view().memory.recent[0]!.outcomeNote, '用户已忽略此提案');
+    assert.throws(() => env.service.resolveOpenProposal(proposals[0]!.id), refused(409, 'proposal_inactive'));
+
+    // New proposal -> markExecuted updates status & memory
+    env.advance(20_000);
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const activeId = env.service.view().latest!.proposal.id;
+    env.service.markExecuted(activeId, 'task-999');
+    const afterExec = env.service.view().proposals.find(p => p.id === activeId)!;
+    assert.equal(afterExec.status, 'executed');
+    assert.equal(afterExec.taskId, 'task-999');
+    assert.match(env.service.view().memory.recent[0]!.outcomeNote!, /task-999/);
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('服务端风控拦截无效提案、wait/hold 不发飞书、乐观锁防覆盖', async () => {
+  let nextOutput: unknown = validCrossExpiryOutput({
+    legs: [{ symbol: 'BTC-99DEC29-999000-C', side: 'Buy', qty: '0.1', rationale: '不存在合约' }],
+  });
+  const env = makeEnv(async () => ({ ok: true, output: nextOutput, durationMs: 15 }), { manualCooldownMs: 0 });
+  try {
+    await env.market.refresh();
+    // 1) Invalid contract -> saved as status='invalid', never executable, no Feishu alert
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const v1 = env.service.view();
+    assert.equal(v1.latest!.proposal.status, 'invalid');
+    assert.ok(v1.latest!.proposal.validationErrors.some(msg => msg.includes('不在当前 Bybit 期权链中')));
+    assert.equal(v1.latest!.live!.executable, false);
+    assert.equal(env.notices.length, 0);
+    assert.throws(() => env.service.resolveOpenProposal(v1.latest!.proposal.id), refused(409, 'proposal_inactive'));
+
+    // 2) wait action -> active proposal, not executable, silent (no Feishu)
+    nextOutput = validCrossExpiryOutput({ action: 'wait', legs: [] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().latest!.proposal.status, 'active');
+    assert.equal(env.service.view().latest!.live!.executable, false);
+    assert.equal(env.notices.length, 0);
+
+    // 3) Optimistic lock on settings (L089)
+    const rev0 = env.service.view().revision;
+    const saved = env.service.saveSettings({ expectedRevision: rev0, ...DEFAULT_AI_SETTINGS, allowNakedShort: false });
+    assert.equal(saved.revision, rev0 + 1);
+    assert.throws(
+      () => env.service.saveSettings({ expectedRevision: rev0, ...DEFAULT_AI_SETTINGS, intervalMinutes: 120 }),
+      refused(409, 'config_changed'),
+    );
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('定时巡检与凭据过期闭环：auth_expired 自动停定时、同一轮只告警一次，手动成功恢复通知', async () => {
+  let failAuth = true;
+  const env = makeEnv(async () => failAuth
+    ? { ok: false, kind: 'auth_expired', message: 'Authentication required', durationMs: 12 }
+    : { ok: true, output: validCrossExpiryOutput({ action: 'hold', legs: [] }), durationMs: 25 },
+  { manualCooldownMs: 0 });
+
+  try {
+    await env.market.refresh();
+    // Enable scheduled tick
+    env.service.saveSettings({ expectedRevision: 0, ...DEFAULT_AI_SETTINGS, enabled: true, intervalMinutes: 60 });
+    assert.equal(env.service.view().settings.enabled, true);
+
+    // Tick triggers scheduled run -> auth_expired -> auto-disables schedule + sends 1 fault alert
+    await env.service.tick();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().auth.ok, false);
+    assert.equal(env.service.view().settings.enabled, false, 'auth_expired 后自动关闭定时分析');
+    assert.equal(env.notices.filter(t => t.startsWith('期权 AI 异常：')).length, 1);
+
+    // Second manual attempt while still expired -> does NOT spam duplicate auth alert in same episode
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.notices.filter(t => t.startsWith('期权 AI 异常：')).length, 1);
+
+    // Further tick does nothing while auth is expired
+    env.advance(120 * 60_000);
+    await env.market.refresh();
+    await env.service.tick();
+    assert.equal(env.service.view().running, null);
+
+    // Manual retry succeeds after user re-logged in -> clears auth error & sends recovery notice
+    failAuth = false;
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.service.view().auth.ok, true);
+    assert.ok(env.notices.some(t => t.includes('agy 登录凭据已恢复')));
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('options-ai.sqlite 打不开时优雅降级：view 标明不可用，写操作答 503 ai_store_unavailable', async () => {
+  const env = makeEnv(async () => ({ ok: true, output: validCrossExpiryOutput(), durationMs: 10 }), { breakAiStore: true });
+  try {
+    await env.market.refresh();
+    const v = env.service.view();
+    assert.equal(v.available, false);
+    assert.ok(v.storeError && v.storeError.includes('options-ai.sqlite'));
+    assert.throws(() => env.service.refresh(), refused(503, 'ai_store_unavailable'));
+    assert.throws(() => env.service.saveSettings({ expectedRevision: 0, ...DEFAULT_AI_SETTINGS }), refused(503, 'ai_store_unavailable'));
+    assert.throws(() => env.service.ignoreProposal('0123456789abcdef'), refused(503, 'ai_store_unavailable'));
+    assert.throws(() => env.service.resolveOpenProposal('0123456789abcdef'), refused(503, 'ai_store_unavailable'));
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('运行期写库失败不触发未处理拒绝也不卡死单飞锁（P0-2），分析中收紧设置即时生效（P2-1）', async () => {
+  // 1) Tighten settings mid-run (notifyFeishu=false) with healthy DB -> applies to finished run, zero Feishu sent
+  let release1!: () => void;
+  const gate1 = new Promise<void>(resolve => { release1 = resolve; });
+  const env1 = makeEnv(async () => {
+    await gate1;
+    return { ok: true, output: validCrossExpiryOutput(), durationMs: 20 };
+  }, { manualCooldownMs: 0 });
+  try {
+    await env1.market.refresh();
+    env1.service.refresh();
+    env1.service.saveSettings({ expectedRevision: 0, ...DEFAULT_AI_SETTINGS, notifyFeishu: false });
+    release1();
+    await until(() => env1.service.view().running === null);
+    assert.equal(env1.service.view().latest?.proposal.status, 'active');
+    assert.equal(env1.notices.length, 0, '分析期间关闭飞书后不得再推送');
+  } finally {
+    await env1.dispose();
+  }
+
+  // 2) Runtime SQLite unavailable/closed mid-run -> zero unhandledRejection, releases activeRun, never notifies unsaved proposal
+  let release2!: () => void;
+  const gate2 = new Promise<void>(resolve => { release2 = resolve; });
+  const env2 = makeEnv(async () => {
+    await gate2;
+    return { ok: true, output: validCrossExpiryOutput(), durationMs: 20 };
+  }, { manualCooldownMs: 0 });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await env2.market.refresh();
+    env2.service.refresh();
+    env2.aiStore.close();
+    release2();
+    await until(() => env2.service.view().running === null);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0, '运行期 SQLite 异常绝不能产生 unhandledRejection');
+    assert.equal(env2.notices.length, 0, '未持久化的提案不得推送飞书');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await env2.dispose();
+  }
+});

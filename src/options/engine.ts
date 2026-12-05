@@ -17,7 +17,7 @@ import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, fill
 import type { OptionsStore } from './store.ts';
 import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
-import { M50_MIN_MS, StrategyError, buildStrategy, legCount, marginBound, maximumLoss, reserveShortMargin, trendSignal, validateStructure, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TrendSignal } from './strategy.ts';
+import { CUSTOM_MAX_EXPIRY_MS, CUSTOM_MIN_EXPIRY_MS, M50_MIN_MS, StrategyError, buildStrategy, evaluateCustomCombo, legCount, marginBound, maximumLoss, reserveCustomRisk, reserveShortMargin, trendSignal, validateStructure, type CustomComboEvaluation, type CustomLegInput, type CustomRiskType, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TaskStrategyMode, type TrendSignal } from './strategy.ts';
 
 export const PLAN_TTL_MS = 30_000;
 export const POLL_MS = 1_000;
@@ -71,22 +71,31 @@ export type Operation = 'open' | 'close';
 export interface PlanLeg { symbol: string; side: Side; qty: string; expiry: number; strike: number; optionType: OptionType; referencePrice: number }
 interface NetLeg extends PlanLeg { priceBound: number; feePriceCeiling?: number }
 export interface FeeContext { index: number; feeRate: number; feeCapPct: number }
+export interface CustomRiskLimits { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean }
 export interface Plan {
-  planId: string; operation: Operation; mode: StrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
+  planId: string; operation: Operation; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full (hedge.ts). */
   hedge?: PlanHedge;
+  /** AI proposal opening (ai_custom): source proposal id and conservative risk metadata. */
+  proposalId?: string;
+  riskType?: CustomRiskType;
+  crossExpiry?: boolean;
+  maxLossUsd?: number | null;
 }
-interface SavedPlan { plan: Plan; feeContext: FeeContext; closeFingerprint: string | null; instrumentFingerprint: string }
+interface SavedPlan {
+  plan: Plan; feeContext: FeeContext; closeFingerprint: string | null; instrumentFingerprint: string;
+  customLimits?: { maxRiskUsd: number; maxMarginUsd: number; allowNakedShort: boolean };
+}
 
 export interface Task {
   id: string; type: Operation; status: TaskStatus; planId: string; requestId: string; fingerprint: string;
   acceptedAt: number; startedAt: number | null; finishedAt: number | null; stopRequested: boolean; stopRequestedAt: number | null;
-  mode: StrategyMode; legs: Record<string, PlanLeg & { chainPrice: number }>; links: string[];
+  mode: TaskStrategyMode; legs: Record<string, PlanLeg & { chainPrice: number }>; links: string[];
   netLegs: Record<string, NetLeg>; feeContext: FeeContext; minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   netBlocked: boolean; reserved: { grossUsd: number; feeUsd: number; netUsd: number } | null;
-  risk: { legs: Record<string, RiskLeg>; context: MarginContext; budgetUsd: number; reservedUsd: number } | null; riskBlocked: boolean;
+  risk: { legs: Record<string, RiskLeg>; context: MarginContext; budgetUsd: number; reservedUsd: number; riskBudgetUsd?: number; reservedLossUsd?: number; riskType?: CustomRiskType } | null; riskBlocked: boolean;
   openingGroup: string | null; strategyStatus: 'open' | 'closed' | null; closedAt: number | null; closeReason: string | null;
   closureEvidence: Record<string, Row[]>; error: string | null; notified: string[];
   /** Admitted by the Friday scheduler: it dispatches only inside the opening window. */
@@ -95,6 +104,8 @@ export interface Task {
   rfq?: { rfqId: string; quoteId: string; deskCode: string };
   /** The BTC perpetual beside an M50 opening; absent when it was not asked for and in older documents. */
   hedge?: Hedge;
+  /** Source AI proposal id when opened from the AI 提案 tab; absent in older documents. */
+  aiProposalId?: string;
 }
 export interface JournalEntry {
   taskId: string; symbol: string; side: Side; qty: string; reduceOnly: boolean; tick: string;
@@ -152,11 +163,22 @@ export interface EngineSettings {
 export interface EngineOptions {
   client: OptionsClient; market: OptionMarket; store: OptionsStore; uid: string; settings: EngineSettings;
   now?: () => number; log?: (line: string) => void; notify?: (text: string) => void;
+  onTaskAccepted?: (task: Task) => void;
+  /** Re-validates an ai_custom proposal status and returns latest AI risk limits right before live admission (L091). */
+  recheckCustomProposal?: (proposalId: string) => { customLimits?: CustomRiskLimits };
   sleep?: (ms: number) => Promise<void>; pollMs?: number; sampleMs?: number; newId?: () => string;
   /** How long after its create an order with no id that Bybit does not know settles as not submitted (reconcileOrder). */
   missingSettleMs?: number;
 }
-export interface PlanRequest { operation: Operation; quantity?: string; mode?: StrategyMode; /** M50 opening only: also open the BTC perpetual, this percentage of the option quantity. */ hedgeRatioPct?: number }
+export interface PlanRequest {
+  operation: Operation; quantity?: string; mode?: TaskStrategyMode;
+  /** M50 opening only: also open the BTC perpetual, this percentage of the option quantity. */
+  hedgeRatioPct?: number;
+  /** Server-resolved custom legs for mode === 'ai_custom' (never trusted from raw client input). */
+  proposalId?: string;
+  customLegs?: readonly CustomLegInput[];
+  customLimits?: CustomRiskLimits;
+}
 export interface TaskRequest { planId: string; requestId: string; confirmLive: boolean; minNetIncomeUsd?: number; maxNetCostUsd?: number }
 
 const conflict = (code: string, message: string): never => { throw new ContractError(409, code, message); };
@@ -204,7 +226,7 @@ function restore(raw: unknown, uid: string): OptionsState {
   return value as OptionsState;
 }
 
-export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
+export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, recheckCustomProposal, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
   const state = restore(store.load(), uid);
   const plans = new Map<string, SavedPlan>();
   const workers = new Map<string, Promise<void>>();
@@ -466,6 +488,87 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     catch (error) { if (error instanceof StrategyError) return conflict(error.code, error.message); throw error; }
   }
 
+  function resolveCustomLimits(limits?: CustomRiskLimits): { maxRiskUsd: number; maxMarginUsd: number; allowNakedShort: boolean } {
+    const maxRiskUsd = limits?.maxRiskUsd !== undefined && Number.isFinite(limits.maxRiskUsd) && limits.maxRiskUsd > 0
+      ? Math.min(settings.maxRiskUsd, limits.maxRiskUsd) : settings.maxRiskUsd;
+    const maxMarginUsd = limits?.maxMarginUsd !== undefined && Number.isFinite(limits.maxMarginUsd) && limits.maxMarginUsd > 0
+      ? Math.min(settings.maxMarginUsd, limits.maxMarginUsd) : settings.maxMarginUsd;
+    return { maxRiskUsd, maxMarginUsd, allowNakedShort: limits?.allowNakedShort !== false };
+  }
+
+  function validateCustomExpiry(legs: readonly PlanLeg[]): void {
+    const minLeft = Math.max(CUSTOM_MIN_EXPIRY_MS, settings.orderTimeoutMs);
+    const maxDays = Math.floor(CUSTOM_MAX_EXPIRY_MS / 86_400_000);
+    const at = now();
+    for (const leg of legs) {
+      if (leg.expiry - at < minLeft) {
+        const hours = Math.ceil(minLeft / 3_600_000);
+        conflict('calendar', `${leg.symbol} 距离到期不足 ${hours} 小时，不允许开仓`);
+      }
+      if (leg.expiry - at > CUSTOM_MAX_EXPIRY_MS) {
+        conflict('expiry_too_far', `${leg.symbol} 距离到期超过 ${maxDays} 天上限，无法保证 180 天退役核对窗口`);
+      }
+    }
+  }
+
+  function evaluateCustomFromSnapshot(customLegs: readonly CustomLegInput[], limits: { maxRiskUsd: number; maxMarginUsd: number; allowNakedShort: boolean }): {
+    evaluation: CustomComboEvaluation;
+    legs: PlanLeg[];
+    risk: NonNullable<Task['risk']>;
+  } {
+    const snapshot = freshSnapshot();
+    const legs = customLegs.map(leg => planLeg(leg.symbol, leg.side, leg.qty));
+    validateCustomExpiry(legs);
+    let evaluation: CustomComboEvaluation;
+    try {
+      evaluation = evaluateCustomCombo(snapshot.rows, { legs: customLegs, index: snapshot.index, estimates: settings.estimates, marketAt: snapshot.at });
+    } catch (error) {
+      if (error instanceof StrategyError) return conflict(error.code, error.message);
+      throw error;
+    }
+    if (!limits.allowNakedShort && evaluation.hasNakedShort) {
+      conflict('naked_short_disallowed', 'AI 提案设置当前禁止包含未对冲卖出腿的组合');
+    }
+    const riskLegs: Record<string, RiskLeg> = {};
+    for (const leg of legs) {
+      const row = rowOf(leg.symbol);
+      if (!row || row.expiry !== leg.expiry || row.strike !== leg.strike || row.optionType !== leg.optionType) {
+        conflict('instrument_changed', '策略腿与行情里的合约不一致了');
+      }
+      riskLegs[leg.symbol] = {
+        side: leg.side, optionType: leg.optionType, strike: leg.strike, qty: Number(leg.qty),
+        expiry: row!.expiry, mark: row!.mark, priceBound: leg.referencePrice,
+      };
+    }
+    if (Object.keys(riskLegs).length !== legs.length) conflict('structure', '策略里有重复的合约');
+    const context = marginContext();
+    try {
+      const reserved = reserveCustomRisk(riskLegs, context);
+      if (reserved.marginUsd > limits.maxMarginUsd) {
+        conflict('risk_limit', `按当前盘口价，组合预留保证金 ${reserved.marginUsd.toFixed(2)} 超过上限 ${limits.maxMarginUsd}`);
+      }
+      if (!reserved.hasNakedShort && reserved.lossUsd !== null && reserved.lossUsd > limits.maxRiskUsd) {
+        conflict('risk_limit', `按当前盘口价，组合保守最大亏损 ${reserved.lossUsd.toFixed(2)} 超过上限 ${limits.maxRiskUsd}`);
+      }
+      return {
+        evaluation,
+        legs,
+        risk: {
+          legs: reserved.legs,
+          context,
+          budgetUsd: limits.maxMarginUsd,
+          reservedUsd: reserved.marginUsd,
+          riskBudgetUsd: limits.maxRiskUsd,
+          ...(reserved.lossUsd !== null ? { reservedLossUsd: reserved.lossUsd } : {}),
+          riskType: reserved.riskType,
+        },
+      };
+    } catch (error) {
+      if (error instanceof StrategyError) return conflict(error.code, error.message);
+      throw error;
+    }
+  }
+
   function initialRisk(view: Preview): NonNullable<Task['risk']> {
     const legs: Record<string, RiskLeg> = {};
     for (const leg of view.legs) {
@@ -630,7 +733,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (absent.some(([key]) => !evidence.has(key) && !still.has(key))) throw new Error('部分已不在持仓里的跟踪腿还没有平仓历史');
   }
 
-  async function closeSnapshot(): Promise<{ legs: PlanLeg[]; mode: StrategyMode; fingerprint: string }> {
+  async function closeSnapshot(): Promise<{ legs: PlanLeg[]; mode: TaskStrategyMode; fingerprint: string }> {
     const current = await syncPositions();
     const sizes = { ...state.tracked.sizes }, symbols = trackedSymbols();
     const legs: PlanLeg[] = [], exchange: [string, string, string][] = [];
@@ -643,7 +746,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       exchange.push([position.symbol, position.side, position.size]);
     }
     if (!legs.length) return conflict('nothing_to_close', '没有可平的跟踪策略腿');
-    const mode = (state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode : undefined) ?? 'iron_condor';
+    const mode: TaskStrategyMode = (state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode : undefined) ?? 'iron_condor';
     if (legs.length > legCount(mode)) conflict('structure', '跟踪策略的腿数超过策略结构');
     const fingerprint = sortedJson({ openingGroup: state.tracked.groupId, tracked: Object.entries(sizes).sort(), exchange: exchange.sort() });
     return { legs, mode, fingerprint };
@@ -652,26 +755,43 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   // ---- plans and tasks -------------------------------------------------------------------------------------------
   async function createPlan(request: PlanRequest): Promise<Plan> {
     return admitted(async () => {
-      let legs: PlanLeg[], mode: StrategyMode, margin = 0, unbounded: boolean, closeFingerprint: string | null = null, hedge: PlanHedge | undefined;
+      let legs: PlanLeg[], mode: TaskStrategyMode, margin = 0, unbounded: boolean, closeFingerprint: string | null = null, hedge: PlanHedge | undefined;
+      let proposalId: string | undefined, riskType: CustomRiskType | undefined, crossExpiry: boolean | undefined, maxLossUsd: number | null | undefined;
+      let customLimits: SavedPlan['customLimits'];
+      const requestedMode: TaskStrategyMode = request.mode ?? settings.strategyMode;
       if (request.hedgeRatioPct !== undefined) {
-        if (request.operation !== 'open' || (request.mode ?? settings.strategyMode) !== 'trend_m50') invalid('hedge_mode', '只有 M50 开仓可以同时开 BTC 永续');
+        if (request.operation !== 'open' || requestedMode !== 'trend_m50') invalid('hedge_mode', '只有 M50 开仓可以同时开 BTC 永续');
         if (!validHedgeRatio(request.hedgeRatioPct)) invalid('hedge_ratio', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
       }
       if (request.operation === 'open') {
         if (Object.keys(state.tracked.sizes).length) await syncPositions();
         if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '先平掉跟踪中的策略再开新仓');
         await market.refresh();
-        const view = preview(request.quantity ?? settings.legQty, request.mode ?? settings.strategyMode);
-        validateRisk(view);
-        legs = view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty));
-        validateEntry(view);
-        if (legs.some(leg => leg.expiry !== view.expiry)) conflict('instrument_changed', '预览的到期日与合约不一致了');
-        ({ mode, estimatedMarginUsd: margin, unboundedLoss: unbounded } = view);
-        if (request.hedgeRatioPct !== undefined) hedge = await planHedge(request.hedgeRatioPct, legs[0]!);
+        if (requestedMode === 'ai_custom') {
+          if (!request.customLegs?.length) return invalid('structure', '自定义组合方案需要指定合约腿');
+          customLimits = resolveCustomLimits(request.customLimits);
+          const built = evaluateCustomFromSnapshot(request.customLegs, customLimits);
+          legs = built.legs;
+          mode = 'ai_custom';
+          margin = built.evaluation.estimatedMarginUsd;
+          unbounded = built.evaluation.unboundedLoss;
+          proposalId = request.proposalId;
+          riskType = built.evaluation.riskType;
+          crossExpiry = built.evaluation.crossExpiry;
+          maxLossUsd = built.evaluation.maxLossUsd;
+        } else {
+          const view = preview(request.quantity ?? settings.legQty, requestedMode);
+          validateRisk(view);
+          legs = view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty));
+          validateEntry(view);
+          if (legs.some(leg => leg.expiry !== view.expiry)) conflict('instrument_changed', '预览的到期日与合约不一致了');
+          ({ mode, estimatedMarginUsd: margin, unboundedLoss: unbounded } = view);
+          if (request.hedgeRatioPct !== undefined) hedge = await planHedge(request.hedgeRatioPct, legs[0]!);
+        }
       } else {
         await market.refresh();
         ({ legs, mode, fingerprint: closeFingerprint } = await closeSnapshot());
-        unbounded = marginBound(mode);
+        unbounded = mode === 'ai_custom' ? (state.tracked.groupId ? state.tasks[state.tracked.groupId]?.risk?.riskType === 'naked_short' : false) : marginBound(mode);
       }
       freshSnapshot();
       const context = feeContext();
@@ -683,9 +803,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, estimatedMarginUsd: margin, unboundedLoss: unbounded,
         minNetIncomeUsd: request.operation === 'open' ? net : null, maxNetCostUsd: request.operation === 'close' ? -net : null,
         ...(hedge ? { hedge } : {}),
+        ...(proposalId ? { proposalId } : {}),
+        ...(riskType ? { riskType } : {}),
+        ...(crossExpiry !== undefined ? { crossExpiry } : {}),
+        ...(maxLossUsd !== undefined ? { maxLossUsd } : {}),
       };
       for (const [id, saved] of plans) if (saved.plan.expiresAt <= created) plans.delete(id);
-      plans.set(plan.planId, { plan: structuredClone(plan), feeContext: context, closeFingerprint, instrumentFingerprint: instrumentFingerprint(legs) });
+      plans.set(plan.planId, { plan: structuredClone(plan), feeContext: context, closeFingerprint, instrumentFingerprint: instrumentFingerprint(legs), ...(customLimits ? { customLimits } : {}) });
       return plan;
     });
   }
@@ -713,15 +837,37 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (Object.keys(state.tracked.sizes).length) await syncPositions();
         if (Object.keys(state.tracked.sizes).length) conflict('strategy_open', '跟踪持仓变了，请重新生成计划');
         await market.refresh();
-        let view: Preview;
-        try { view = preview(plan.legs[0]!.qty, plan.mode); } catch { return conflict('strategy_changed', '已确认的策略已不可用，请重新生成计划'); }
-        validatePlan(saved);
-        if (view.mode !== plan.mode || legIdentity(view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty))) !== legIdentity(plan.legs)) conflict('strategy_changed', '选中的合约变了，请重新生成并确认计划');
-        validateRisk(view);
-        validateEntry(view);
-        openingBaseline = await readPmBaseline('manual_open');
-        validatePlan(saved);
-        risk = initialRisk(view);
+        if (plan.mode === 'ai_custom') {
+          const customInput: CustomLegInput[] = plan.legs.map(leg => ({ symbol: leg.symbol, side: leg.side, qty: leg.qty }));
+          const verifyCustom = () => {
+            validatePlan(saved);
+            let effective = resolveCustomLimits(saved.customLimits);
+            if (plan.proposalId && recheckCustomProposal) {
+              const latest = resolveCustomLimits(recheckCustomProposal(plan.proposalId).customLimits);
+              effective = {
+                maxRiskUsd: Math.min(effective.maxRiskUsd, latest.maxRiskUsd),
+                maxMarginUsd: Math.min(effective.maxMarginUsd, latest.maxMarginUsd),
+                allowNakedShort: effective.allowNakedShort && latest.allowNakedShort,
+              };
+            }
+            const built = evaluateCustomFromSnapshot(customInput, effective);
+            if (legIdentity(built.legs) !== legIdentity(plan.legs)) conflict('strategy_changed', '选中的合约变了，请重新生成并确认计划');
+            return built.risk;
+          };
+          verifyCustom();
+          openingBaseline = await readPmBaseline('manual_open');
+          risk = verifyCustom();
+        } else {
+          let view: Preview;
+          try { view = preview(plan.legs[0]!.qty, plan.mode); } catch { return conflict('strategy_changed', '已确认的策略已不可用，请重新生成计划'); }
+          validatePlan(saved);
+          if (view.mode !== plan.mode || legIdentity(view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty))) !== legIdentity(plan.legs)) conflict('strategy_changed', '选中的合约变了，请重新生成并确认计划');
+          validateRisk(view);
+          validateEntry(view);
+          openingBaseline = await readPmBaseline('manual_open');
+          validatePlan(saved);
+          risk = initialRisk(view);
+        }
       } else {
         await market.refresh();
         validatePlan(saved);
@@ -731,7 +877,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }
       // The refreshes above may have used the plan's time or changed the chain: check again after the last await.
       validatePlan(saved);
-      if (plan.operation === 'open') {
+      if (plan.operation === 'open' && plan.mode !== 'ai_custom') {
         let final: string;
         try { final = legIdentity(preview(plan.legs[0]!.qty, plan.mode).legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty))); }
         catch { return conflict('strategy_changed', '已确认的策略已不可用，请重新生成计划'); }
@@ -758,6 +904,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         openingGroup: plan.operation === 'close' ? state.tracked.groupId : null, strategyStatus: plan.operation === 'open' ? 'open' : null,
         closedAt: null, closeReason: null, closureEvidence: {}, error: null, notified: [],
         ...(scheduled ? { scheduled: true } : {}),
+        ...(plan.proposalId ? { aiProposalId: plan.proposalId } : {}),
         ...(plan.hedge ? { hedge: {
           ratioPct: plan.hedge.ratioPct, symbol: HEDGE_SYMBOL, side: plan.hedge.side, link: `tph-${id}`, status: 'pending' as const,
           optionQty: null, targetQty: null, heldQty: null, orderQty: null, price: null, orderId: '', filledQty: '0', avgPrice: null,
@@ -769,6 +916,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
       if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
       save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
+      try { onTaskAccepted?.(task); } catch (error) { log(`期权任务已受理回调失败：${describe(error)}`); }
       announce(task);
       const worker = locked(() => runTask(id)).finally(() => workers.delete(id));
       workers.set(id, worker);
@@ -1253,11 +1401,31 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     for (const [symbol, price] of Object.entries(prices)) {
       if (!Number.isFinite(price) || price <= 0) throw new Error('执行价无效');
       const leg = proposed[symbol]!;
-      if (marginBound(task.mode)) {
+      if (task.mode === 'ai_custom' || marginBound(task.mode)) {
         leg.priceFloor = Math.min(price, leg.priceFloor ?? leg.priceBound);
         leg.priceCeiling = Math.max(price, leg.priceCeiling ?? leg.priceBound);
         leg.priceBound = price;
       } else leg.priceBound = leg.side === 'Buy' ? Math.max(price, leg.priceBound) : Math.min(price, leg.priceBound);
+    }
+    if (task.mode === 'ai_custom') {
+      freshSnapshot();
+      const current = marginContext();
+      const context: MarginContext = { ...saved.context, index: current.index };
+      for (const key of ['feeRate', 'feeCapPct', 'mmFactor', 'maxImFactor', 'minImFactor', 'liquidationFeeRate', 'marginBufferPct'] as const) context[key] = Math.max(saved.context[key], current[key]);
+      for (const [symbol, leg] of Object.entries(proposed)) {
+        const row = rowOf(symbol);
+        if (!row || row.optionType !== leg.optionType || row.strike !== leg.strike || row.expiry !== leg.expiry) throw new Error('组合腿的行情与原始腿不一致');
+        leg.mark = row.mark;
+      }
+      const reserved = reserveCustomRisk(proposed, context);
+      const marginBudget = Math.min(settings.maxMarginUsd, saved.budgetUsd);
+      if (reserved.marginUsd > marginBudget) throw new Error(`执行价使组合保证金 ${reserved.marginUsd.toFixed(2)} 超过预算 ${marginBudget}`);
+      const monotonicLoss = reserved.lossUsd === null ? null : Math.max(saved.reservedLossUsd ?? 0, reserved.lossUsd);
+      if (!reserved.hasNakedShort && monotonicLoss !== null) {
+        const riskBudget = Math.min(settings.maxRiskUsd, saved.riskBudgetUsd ?? settings.maxRiskUsd);
+        if (monotonicLoss > riskBudget) throw new Error(`执行价使组合最大亏损 ${monotonicLoss.toFixed(2)} 超过上限 ${riskBudget}`);
+      }
+      return { legs: reserved.legs, context, reservedUsd: reserved.marginUsd, ...(monotonicLoss !== null ? { reservedLossUsd: monotonicLoss } : {}), riskType: reserved.riskType };
     }
     if (marginBound(task.mode)) {
       freshSnapshot();
@@ -1292,6 +1460,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const riskLeg = task.risk?.legs[symbol];
     if (mismatch(riskLeg?.side, riskLeg?.qty)) { task.riskBlocked = true; save(); throw new Error('订单与原始策略的数量或方向不一致'); }
     if (price === null && task.mode === 'iron_condor') return;
+    if (price === null && task.mode === 'ai_custom' && Object.values(task.legs).every(leg => leg.side === 'Buy')) return;
     let next: ReturnType<typeof proposedRisk>;
     try {
       next = proposedRisk(task, price === null ? {} : { [symbol]: price });
@@ -1783,8 +1952,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       // Status, value and expiry do not depend on the samples, so this build skips them; its cost stays flat as they grow.
       let archivedThisTick = false;
       for (const row of buildPerformance({ ...performanceInput(at), samples: new Map() }).groups) {
-        if (!archivedThisTick && row.status === 'closed' && row.expiry !== null && row.closedAt !== null
-          && Math.max(row.expiry, row.closedAt) < at - archiveAgeMs && !archiveChecked.has(row.id)) {
+        const groupExpiry = row.maxExpiry ?? row.expiry;
+        if (!archivedThisTick && row.status === 'closed' && groupExpiry !== null && row.closedAt !== null
+          && Math.max(groupExpiry, row.closedAt) < at - archiveAgeMs && !archiveChecked.has(row.id)) {
           const history = samples.get(row.id);
           if (history && history.length > GROUP_POINTS && history[0].archiveGap === undefined) {
             const retained = thinPoints(history, GROUP_POINTS, SAMPLE_GAP_MS, point => Number(point.pnl))
@@ -1796,7 +1966,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           }
           archiveChecked.add(row.id);
         }
-        if (row.status !== 'open' || row.markToMarketPnl === null || row.expiry === null || at >= row.expiry) continue;
+        if (row.status !== 'open' || row.markToMarketPnl === null || groupExpiry === null || at >= groupExpiry) continue;
         const history = samples.get(row.id) ?? [];
         const last = history.at(-1);
         if (last && at - last.time < PERFORMANCE_SAMPLE_MS) continue;

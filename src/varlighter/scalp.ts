@@ -6,12 +6,16 @@ import { type Leg } from './model.ts';
 export type ScalpExit = 'hold' | 'reverse' | 'mirror' | 'flip' | 'trail';
 export const SCALP_EXITS: readonly ScalpExit[] = ['hold', 'reverse', 'mirror', 'flip', 'trail'];
 export const DEFAULT_SCALP_TRAIL_BPS = 6;
+/** 撮合取价的时间轴（第 64 节）：exchange 按 Entropy 行的交易所时间，local 按本机接收时刻（原口径）。 */
+export type ScalpFillClock = 'exchange' | 'local';
+export const SCALP_FILL_CLOCKS: readonly ScalpFillClock[] = ['exchange', 'local'];
 export interface ScalpParams {
   /** 开仓：领先腿 windowMs 内中间价走了不少于这么多基点。 */ triggerBps: number;
   /** 平仓：领先腿反向走了不少于这么多基点（hold、trail 不用）。 */ exitBps: number;
   /** 移动止盈/止损：持仓期间领先腿自最有利极值逆向回撤不少于这么多基点时平仓（仅 trail 使用）。 */ trailBps?: number;
   windowMs: number;
   /** 发单到撮合的毫秒数：开仓、反手与平仓都按这个延迟后的一档成交。 */ latencyMs: number;
+  /** 撮合取价的时间轴；缺省按 local（页面与接口请求缺省补 exchange）。 */ fillClock?: ScalpFillClock;
   /** IOC 限价比信号时的对价再让多少基点（开仓与反手）。 */ limitBps: number;
   /** Entropy 同窗口已朝同方向走了「阈值 × 这个比例」以上就算已经跟上，不开（mirror、flip 平仓同理）。 */ followShare: number;
   exit: ScalpExit;
@@ -24,10 +28,10 @@ export const SCALP_HOURS_MAX = 72;
 /** 回放结束时最后一行距今超过这么久就当不知道价（录制每 60 秒至少一条关键帧，第 30.2 节）。 */
 export const SCALP_STALE_MS = 65_000;
 export const SCALP_TRADES_SHOWN = 200;
-/** 两条腿合计读入的逐笔行数上限：每行 24 字节，约 240 MB；工作线程与实盘同一个 DEX 进程，超过就拒绝、请缩短小时数。 */
+/** 两条腿合计读入的逐笔行数上限：每行 24 字节（按交易所时间取价时 Entropy 腿读入期间每行再多 16 字节），约 240 MB；工作线程与实盘同一个 DEX 进程，超过就拒绝、请缩短小时数。 */
 export const SCALP_ROWS_MAX = 10_000_000;
 
-const RANGES: Record<Exclude<keyof ScalpParams, 'exit'>, [min: number, max: number, label: string]> = {
+const RANGES: Record<Exclude<keyof ScalpParams, 'exit' | 'fillClock'>, [min: number, max: number, label: string]> = {
   triggerBps: [0.5, 200, '开仓阈值（基点）'], exitBps: [0.5, 200, '平仓阈值（基点）'], trailBps: [0.5, 200, '回撤止盈阈值（基点）'],
   windowMs: [100, 10_000, '判断窗口（毫秒）'], latencyMs: [0, 5000, '下单延迟（毫秒）'],
   limitBps: [0, 100, '限价余量（基点）'], followShare: [0, 1, '已跟上比例'], maxHoldSec: [1, 86_400, '最长持有（秒）'], notionalUsd: [1, 1_000_000, '每笔名义金额（美元）'], feeBps: [-50, 50, '每边手续费（基点）'],
@@ -383,11 +387,13 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
   if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > SCALP_HOURS_MAX) fail(`剥头皮回测时长须为 1 到 ${SCALP_HOURS_MAX} 小时的整数`);
   if (raw.params !== undefined && (raw.params === null || typeof raw.params !== 'object' || Array.isArray(raw.params))) fail('回测参数须为对象');
   const given = (raw.params ?? {}) as Record<string, unknown>;
-  const extra = Object.keys(given).find(key => !(key in RANGES) && key !== 'exit');
+  const extra = Object.keys(given).find(key => !(key in RANGES) && key !== 'exit' && key !== 'fillClock');
   if (extra) fail(`回测参数包含未知字段 ${extra.slice(0, 40)}`);
   const exit = given.exit === undefined ? SCALP_DEFAULTS.exit : given.exit;
   if (!SCALP_EXITS.includes(exit as ScalpExit)) fail('平仓方式须为 hold、reverse、mirror、flip 或 trail');
-  const pick = (key: Exclude<keyof ScalpParams, 'exit'>, fallback: number | null): number => {
+  const fillClock = given.fillClock === undefined ? 'exchange' : given.fillClock;
+  if (!SCALP_FILL_CLOCKS.includes(fillClock as ScalpFillClock)) fail('撮合取价须为 exchange（交易所时间）或 local（本机接收时间）');
+  const pick = (key: Exclude<keyof ScalpParams, 'exit' | 'fillClock'>, fallback: number | null): number => {
     const [min, max, label] = RANGES[key], value = given[key] === undefined ? fallback : given[key];
     if (value === null) return fail(`${label}未知，请填写`);
     if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) fail(`${label}须在 ${min} 到 ${max} 之间`);
@@ -398,15 +404,36 @@ export function scalpRequest(body: unknown, defaultFeeBps: (symbol: string) => n
   const params: ScalpParams = {
     triggerBps, exitBps: pick('exitBps', triggerBps),
     ...(trailBps !== undefined ? { trailBps } : {}),
-    windowMs: pick('windowMs', SCALP_DEFAULTS.windowMs), latencyMs: pick('latencyMs', SCALP_DEFAULTS.latencyMs),
+    windowMs: pick('windowMs', SCALP_DEFAULTS.windowMs), latencyMs: pick('latencyMs', SCALP_DEFAULTS.latencyMs), fillClock: fillClock as ScalpFillClock,
     limitBps: pick('limitBps', SCALP_DEFAULTS.limitBps), followShare: pick('followShare', SCALP_DEFAULTS.followShare), exit: exit as ScalpExit,
     maxHoldSec: pick('maxHoldSec', SCALP_DEFAULTS.maxHoldSec), notionalUsd: pick('notionalUsd', SCALP_DEFAULTS.notionalUsd), feeBps: pick('feeBps', defaultFeeBps(symbol)),
   };
   return { symbol, hours: hours as number, params };
 }
 
-/** 一条腿的逐笔：t 为本机接收毫秒（升序），买卖价 NaN 为断点。 */
-export interface ScalpLeg { t: Float64Array; bid: Float64Array; ask: Float64Array; n: number }
+/** 一条腿的逐笔：t 为本机接收毫秒（升序），买卖价 NaN 为断点。x 是每行的交易所毫秒时间（不回退），只有按交易所时间取价的 Entropy 腿才有。 */
+export interface ScalpLeg { t: Float64Array; bid: Float64Array; ask: Float64Array; n: number; x?: Float64Array; srcRows?: number; lagMs?: number | null }
+
+/**
+ * 每行的交易所时间轴（第 64.2 节）：有来源时间的行用它，没有的行用「本机接收时刻 − 带来源时间行的滞后中位数」，
+ * 再取到当前行为止的最大值保证不回退。src 里 NaN 表示没有；一行都没有时返回 null（没有滞后可估）。
+ */
+export function exchangeAxis(t: Float64Array, src: Float64Array, n: number): { x: Float64Array; srcRows: number; lagMs: number } | null {
+  let srcRows = 0;
+  for (let i = 0; i < n; i++) if (!Number.isNaN(src[i]!)) srcRows++;
+  if (!srcRows) return null;
+  const lags = new Float64Array(srcRows);
+  for (let i = 0, j = 0; i < n; i++) if (!Number.isNaN(src[i]!)) lags[j++] = t[i]! - src[i]!;
+  lags.sort();
+  const lagMs = lags[srcRows >> 1]!, x = new Float64Array(n);
+  let last = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const at = Number.isNaN(src[i]!) ? t[i]! - lagMs : src[i]!;
+    last = at > last ? at : last;
+    x[i] = last;
+  }
+  return { x, srcRows, lagMs };
+}
 
 export type ScalpHow = 'reverse' | 'flip' | 'trail' | 'timeout' | 'end';
 export interface ScalpTrade { openedAt: number; closedAt: number; side: 'long' | 'short'; entry: number; exit: number; netBps: number; netUsd: number; how: ScalpHow }
@@ -424,21 +451,23 @@ export interface ScalpResult {
   symbol: string; from: number; to: number; params: ScalpParams;
   lead: { leg: string; rows: number; firstAt: number | null; lastAt: number | null };
   entropy: { leg: string; rows: number; firstAt: number | null; lastAt: number | null };
+  /** 撮合取价实际用的时间轴、Entropy 腿带交易所时间的行数、估算用的滞后中位数（第 64 节）。 */
+  clock: { used: ScalpFillClock; srcRows: number; lagMs: number | null };
   trades: ScalpTrade[]; equity: { t: number; net: number }[]; summary: ScalpSummary;
 }
 
-function indexAt(leg: ScalpLeg, at: number): number {
+function indexAt(leg: ScalpLeg, at: number, axis: Float64Array = leg.t): number {
   let lo = 0, hi = leg.n - 1, found = -1;
-  while (lo <= hi) { const mid = (lo + hi) >> 1; if (leg.t[mid]! <= at) { found = mid; lo = mid + 1; } else hi = mid - 1; }
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (axis[mid]! <= at) { found = mid; lo = mid + 1; } else hi = mid - 1; }
   return found;
 }
-/** at 时刻的一档；不知道（还没有行、断点、断点之前的那段、最后一行太旧）为 null。 */
-export function scalpTop(leg: ScalpLeg, at: number): { bid: number; ask: number; mid: number } | null {
-  const i = indexAt(leg, at);
+/** at 时刻的一档；不知道（还没有行、断点、断点之前的那段、最后一行太旧）为 null。axis 缺省是本机接收时刻，传 leg.x 则按交易所时间。 */
+export function scalpTop(leg: ScalpLeg, at: number, axis: Float64Array = leg.t): { bid: number; ask: number; mid: number } | null {
+  const i = indexAt(leg, at, axis);
   if (i < 0) return null;
   const bid = leg.bid[i]!, ask = leg.ask[i]!;
   if (Number.isNaN(bid) || Number.isNaN(ask)) return null;
-  if (i + 1 < leg.n ? Number.isNaN(leg.bid[i + 1]!) : at - leg.t[i]! > SCALP_STALE_MS) return null;
+  if (i + 1 < leg.n ? Number.isNaN(leg.bid[i + 1]!) : at - axis[i]! > SCALP_STALE_MS) return null;
   return { bid, ask, mid: (bid + ask) / 2 };
 }
 
@@ -446,6 +475,9 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   const trades: ScalpTrade[] = [];
   let sent = 0, filled = 0, flipSent = 0, flipFilled = 0, unknown = 0, unclosed = false;
   let pos: { dir: number; px: number; at: number; bestLeadMid: number } | null = null, busyUntil = -Infinity;
+  // 撮合价的时间轴：按交易所时间且这条腿有交易所时间轴才用它，否则是本机接收时刻（第 64.2 节）。
+  const used: ScalpFillClock = p.fillClock === 'exchange' && ent.x ? 'exchange' : 'local', fillAxis = used === 'exchange' ? ent.x! : ent.t;
+  const fillTop = (at: number) => scalpTop(ent, at, fillAxis);
   const hold = p.maxHoldSec * 1000, trailBps = p.trailBps ?? DEFAULT_SCALP_TRAIL_BPS, usd = (bps: number) => bps * p.notionalUsd / 10_000;
   const openPos = (t: number, dir: number, px: number, fallbackLeadMid: number): { dir: number; px: number; at: number; bestLeadMid: number } => {
     const fillAt = t + p.latencyMs;
@@ -458,7 +490,7 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   };
   /** 吃单平仓：latencyMs 后按对价成交，不设限价；那一刻不知道价就不平，下一行再试。 */
   const close = (t: number, how: ScalpHow): boolean => {
-    const fill = scalpTop(ent, t + p.latencyMs);
+    const fill = fillTop(t + p.latencyMs);
     if (!fill || !pos) return false;
     record(t + p.latencyMs, pos.dir > 0 ? fill.bid : fill.ask, how);
     pos = null; busyUntil = t + p.latencyMs;
@@ -467,7 +499,7 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   /** IOC：限价 = 信号时对价 ± limitBps，latencyMs 后对价不越过限价按那一刻的对价成交；返回成交价或 null。 */
   const ioc = (t: number, dir: number, signal: { bid: number; ask: number }): number | null => {
     busyUntil = t + p.latencyMs;
-    const fill = scalpTop(ent, t + p.latencyMs);
+    const fill = fillTop(t + p.latencyMs);
     if (!fill) return null;
     const limit = dir > 0 ? signal.ask * (1 + p.limitBps / 10_000) : signal.bid * (1 - p.limitBps / 10_000);
     const px = dir > 0 ? fill.ask : fill.bid;
@@ -535,7 +567,8 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   const bps = trades.map(trade => trade.netBps);
   const range = (leg: ScalpLeg) => ({ rows: leg.n, firstAt: leg.n ? leg.t[0]! : null, lastAt: leg.n ? leg.t[leg.n - 1]! : null });
   return {
-    symbol, from, to, params: p, lead: { leg: legs.lead, ...range(lead) }, entropy: { leg: legs.entropy, ...range(ent) }, trades, equity,
+    symbol, from, to, params: p, lead: { leg: legs.lead, ...range(lead) }, entropy: { leg: legs.entropy, ...range(ent) },
+    clock: { used, srcRows: ent.srcRows ?? 0, lagMs: ent.lagMs ?? null }, trades, equity,
     summary: {
       sent, filled, flipSent, flipFilled, trades: count, wins, winRate: count ? wins / count : null, avgNetBps: mean,
       stdErrBps: variance === null ? null : Math.sqrt(variance / count), medianHoldMs: holds.length ? holds[holds.length >> 1]! : null,

@@ -5,7 +5,7 @@ import type { AccountFunding, AccountTrade, AccountVenue } from '../../../src/va
 import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSettings } from '../../../src/varlighter/live.ts';
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
-import type { ScalpExit, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
+import type { ScalpExit, ScalpFillClock, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
@@ -514,7 +514,12 @@ export const SCALP_EXIT_OPTIONS: readonly { id: ScalpExit; label: string }[] = [
   { id: 'hold', label: '只按最长持有平（对照）' },
 ];
 export const SCALP_HOW_LABELS: Record<ScalpHow, string> = { reverse: '反向平仓', flip: '反手', trail: '峰值回撤', timeout: '到最长持有', end: '期末' };
-type ScalpNumber = Exclude<keyof ScalpParams, 'exit'>;
+type ScalpNumber = Exclude<keyof ScalpParams, 'exit' | 'fillClock'>;
+/** 撮合取价的时间轴（docs/dexspread.md 第 64 节）。 */
+export const SCALP_FILL_CLOCK_OPTIONS: readonly { id: ScalpFillClock; label: string }[] = [
+  { id: 'exchange', label: '交易所时间（区块时间）' },
+  { id: 'local', label: '本机接收时间（旧口径）' },
+];
 /** 与服务端 scalpRequest 同样的范围（服务端仍会再校验）。 */
 export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
   { key: 'triggerBps', label: '开仓阈值', min: 0.5, max: 200, unit: '基点', hint: '领先腿在判断窗口内走了至少这么多' },
@@ -528,7 +533,7 @@ export const SCALP_FIELDS: readonly NumberField<ScalpNumber>[] = [
   { key: 'notionalUsd', label: '每笔名义金额', min: 1, max: 1_000_000, unit: '美元' },
   { key: 'feeBps', label: '每边手续费', min: -50, max: 50, unit: '基点', hint: '负值表示返佣超过实扣（净返佣）' },
 ];
-export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit };
+export type ScalpForm = Record<ScalpNumber, string> & { exit: ScalpExit; fillClock: ScalpFillClock };
 /** 格式化剥头皮回测默认费率输入，去掉 IEEE-754 浮点尾零并把 -0 归零。 */
 export function formatScalpFeeInput(feeBps: number | null | undefined): string {
   if (!finite(feeBps)) return '';
@@ -537,7 +542,7 @@ export function formatScalpFeeInput(feeBps: number | null | undefined): string {
 }
 /** 默认表单：同服务端默认值；手续费取 Entropy 腿的净费率，未知时留空要填。 */
 export function scalpForm(feeBps: number | null): ScalpForm {
-  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: formatScalpFeeInput(feeBps), exit: 'flip' };
+  return { triggerBps: '8', exitBps: '8', trailBps: '6', windowMs: '1000', followShare: '0.5', latencyMs: '700', limitBps: '2', maxHoldSec: '300', notionalUsd: '1000', feeBps: formatScalpFeeInput(feeBps), exit: 'flip', fillClock: 'exchange' };
 }
 /** 剥头皮的持有时间：一分钟以内按秒（多为几秒），否则同 duration。 */
 export function holdText(ms: number | null | undefined): string {
@@ -548,7 +553,7 @@ const SCALP_BACKTEST_PAIR_RE = /^binance:[A-Za-z0-9._-]{1,24}\|entropy:[A-Za-z0-
 export function scalpBody(symbol: string, hours: number, form: ScalpForm): Parsed<Record<string, unknown>> {
   if (!SCALP_BACKTEST_PAIR_RE.test(symbol)) return { ok: false, error: '配对键无效（仅支持 Binance 美股永续领先 + Entropy 交易，如 binance:NVDAUSDT|entropy:NVDA）' };
   if (!SCALP_HOURS.includes(hours)) return { ok: false, error: '回测时长须为 6、24、48 或 72 小时' };
-  const params: Record<string, unknown> = { exit: form.exit };
+  const params: Record<string, unknown> = { exit: form.exit, fillClock: form.fillClock };
   for (const field of SCALP_FIELDS) {
     if (field.key === 'trailBps' && form.exit !== 'trail') continue;
     if (field.key === 'exitBps' && (form.exit === 'hold' || form.exit === 'trail')) continue;

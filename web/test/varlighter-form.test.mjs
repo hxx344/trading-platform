@@ -219,6 +219,8 @@ test('scalp backtest form: defaults match the server, field ranges agree, only E
   assert.equal(scalpBody(key, 168, scalpForm(0)).ok, false);
   assert.equal(scalpBody(key, 24, scalpForm(null)).ok, false, '手续费未知要填');
   assert.equal(scalpBody(key, 24, { ...scalpForm(0), exit: 'mirror' }).value.params.exit, 'mirror');
+  assert.equal(body.value.params.fillClock, 'exchange', '默认按交易所时间取撮合价');
+  assert.equal(scalpRequest(scalpBody(key, 24, { ...scalpForm(0.25), fillClock: 'local' }).value, () => null).params.fillClock, 'local');
   const trailBody = scalpBody(key, 24, { ...scalpForm(0.25), exit: 'trail', trailBps: '5.5', exitBps: '0.1' });
   assert.equal(trailBody.ok, true, 'trail 模式下隐藏的 exitBps 不阻塞提交');
   assert.deepEqual([trailBody.value.params.exit, trailBody.value.params.trailBps], ['trail', 5.5]);

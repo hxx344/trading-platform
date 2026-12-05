@@ -1014,6 +1014,17 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **布局与交互（`NativeSpreadPage.tsx` / `native-spread-form.ts` / `api.ts` / `styles.css`）**：在 `#/native-spread` 顶部工具条增加「刷新持仓与资产」（调用 `POST /api/native-spread/refresh`，纳入 `web/src/api.ts` 只读查询 POST 白名单），展示「执行账户资产」（按 `USDT`、`USD 联合估值`、`USDC` 分列且附分所状态徽章 `实时 / 已过期 / 读取中 / 读取失败`，按服务端同源时钟 `portfolio.now` 判定新鲜度）、「相关套利仓位」（配对持仓含 `跨币结算` / `自动规则` / `两腿不等量` 标签与一键「带入平仓」、未配平单腿敞口表、可展开的 `<details>` 各账户原始持仓明细）；OKX 保证金模式错配、规则占用或数据陈旧/表单锁定时禁用「带入平仓」并悬停提示原因；无内联 `style=`，全部样式使用 `tokens.css` 与 `styles.css`（含 761px 以上 `.trading-position-table.native-table-wide` 紧凑单元格留白）。
 - **浏览器验收（`node scripts/dev-monitor.ts --seed-native --port 4749`）**：覆盖 `1280×800` 与 `390×844` 双视口、Binance（`USDT`）/ Bybit（`USD`）/ Variational（`USDC`）资产与持仓、`BTCUSDT` 同币配对、动态跨币结算 `KAITOUSDT`（`跨币结算` 标签不合并总额）、未配平 `ETHUSDT`、展开 5 条原始腿、点击「刷新持仓与资产」（HTTP `200`）、`BTCUSDT` 点击「带入平仓」→「预览双腿委托」（`200`）→「确定发送」（`200`，成交并自动刷新清除 `BTCUSDT`）；`[style]` 属性数为 `0`，两视口页面 `scrollWidth <= innerWidth` 均无整页溢出（并在验收后收紧桌面表格内边距消除 `1280px` 下操作列右缘约 `36px` 表格内滑）。
 
+## 原生跨所套利：页面重排为交易工作区（v0.183.0，R2，回滚版本 v0.182.0）
+
+只改 `#/native-spread` 的区块顺序与样式，不改接口、表单到请求的转换、确认与请求编号逻辑。工作台没有同功能页面，沿用本页已有部件。
+
+- **区块顺序（`NativeSpreadPage.tsx`）**：页头 → Variational 会话条 → 概览条（`OverviewStrip`，原「执行账户资产」面板里的四格汇总，没有绑定账户时不显示）→ 交易工作区（`.ns-workspace`：「双边标的详情」与「双腿委托」）→ 「相关套利仓位」→ 「执行账户资产」（账户明细表与口径说明）→ 自动规则 → 执行任务。重排前委托表单排在两块持仓面板之后，1280 宽度下要滚过约 1400px 才能下单。
+- **交易工作区**：`.ns-workspace-box` 是容器查询的容器，宽度不小于 960px 时详情在左、委托在右（右栏 340px，`position:sticky`），更窄时委托在上、详情在下（文档顺序即委托在前，手机上先看到表单）。出现委托预览（`.ns-plan-review`）时用 `:has()` 让委托面板占满整行，预览表不需要横向滚动，「返回修改」后恢复并排。
+- **委托表单**：合约输入、常用标的、多空交易所与数量等字段改放进两列网格 `.ns-form-grid`（最宽 560px）；多空交易所一行三格，中间的互换按钮改为图标按钮，保留 `title` 并加 `aria-label`「互换多空交易所方向」；预览按钮与表单同宽。
+- **双边标的详情**：`.ns-details-panel` 自身作为容器，四格指标、两腿卡片与深度表按面板宽度换列（860px 以下指标两列，760px 以下两腿与深度各一列，520px 以下指标与键值一列），取代原先按视口宽度的规则，因为面板现在既可能占满整行也可能与委托并排。
+- **相关套利仓位**：各账户读取状态由每个账户一行改为同一行内换行排列（`.native-coverage`，手机上仍每个账户一行）；「各账户持仓明细」默认收起。
+- **浏览器验收**：无头 Chrome，`node scripts/dev-monitor.ts --seed-native --port 4749`（带持仓）与 `node scripts/dev-var-screener.ts --port 4735`（带双边详情），`1280×800` 与 `390×844`。1280 下工作区两列 `656px 340px`，整页高度由 2745px 降到 2267px（同一份持仓种子）；`BTCUSDT` 点「带入平仓」后表单切到手动平仓、数量 `0.05` 并聚焦数量框，预览后工作区变为单列 `1010px`、预览表 `scrollWidth = clientWidth = 942`，「返回修改」后恢复两列；390 下工作区单列 `356px`。两个宽度整页 `scrollWidth <= innerWidth`（`1270 / 380`），表格框以外没有元素越出视口，`.oil-page [style]` 为 `0`，没有控制台与 CSP 报错。审查记录见 [reviews/2026-12-05-native-spread-layout.md](reviews/2026-12-06-native-spread-layout.md)。
+
 ## 飞书告警页（v0.154.0，R2，回滚版本 v0.153.0）
 
 - 范围：系统工作区新页面「飞书告警」（`#/feishu-alerts`，日志与设置之间，总是显示），集中放此前没有任何页面设置的飞书告警的开关。工作台没有对应页面，版式由本项目已有部件拼成：设置页的面板（`section.panel`）、运行状态页的数据表（`table.data`）与状态徽标，新增样式只有 `table.data.feishu-alert-table` 的几条规则（名称列换行、说明文字、开关、窄屏列）。做法、类别表与关闭后的行为见 [feishu-alerts.md](feishu-alerts.md)。

@@ -564,7 +564,6 @@ span.news-coin{cursor:default}
 .oil-page .variational-session-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .oil-page .variational-session-actions button[type="submit"]{min-height:34px;padding:6px 14px;border:1px solid var(--accent);border-radius:var(--radius-sm);background:var(--accent);color:var(--primary-foreground);font-weight:600;font-size:12px}
 .oil-page .variational-session-actions .variational-session-reload{min-height:34px;padding:6px 12px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-primary);font-size:12px}
-.oil-page .ns-swap-wrap{display:flex;align-items:flex-end}
 .oil-page .ns-core-chips{display:flex;flex-wrap:wrap;gap:6px;margin:-4px 0 6px}
 .oil-page .ns-chip{padding:3px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-pill);background:var(--surface-2);color:var(--text-secondary);font-size:12px}
 .oil-page .ns-chip.active{border-color:var(--accent);background:var(--accent-subtle);color:var(--accent);font-weight:600}
@@ -597,13 +596,37 @@ span.news-coin{cursor:default}
 .oil-page .ns-indicative-box>div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .oil-page .ns-note{line-height:1.6}
 .oil-page .ns-mini-table{min-width:0}
-@media(max-width:1080px){
+/* 详情面板按自身宽度换列：它既会占满整行，也会和委托面板并排。 */
+.oil-page .ns-details-panel{container-type:inline-size;container-name:ns-details}
+@container ns-details (max-width:860px){
   .oil-page .ns-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container ns-details (max-width:760px){
   .oil-page .ns-legs-grid,.oil-page .ns-depth-grid{grid-template-columns:minmax(0,1fr)}
 }
-.oil-page .ns-depth-meta .text-button{border:0;background:none;padding:0;min-height:0;color:var(--accent);cursor:pointer;font-size:inherit}
-@media(max-width:760px){
+@container ns-details (max-width:520px){
   .oil-page .ns-kpi-grid,.oil-page .ns-kv-grid{grid-template-columns:minmax(0,1fr)}
+}
+.oil-page .ns-depth-meta .text-button{border:0;background:none;padding:0;min-height:0;color:var(--accent);cursor:pointer;font-size:inherit}
+/* 交易工作区：够宽时详情在左、委托在右；出现委托预览时委托占满整行，预览表不用横向滚动。 */
+.oil-page .ns-workspace-box{container-type:inline-size;container-name:ns-workspace;min-width:0}
+.oil-page .ns-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
+@container ns-workspace (min-width:960px){
+  .oil-page .ns-workspace{grid-template-columns:minmax(0,1fr) 340px}
+  .oil-page .ns-workspace>.ns-ticket{grid-column:2;grid-row:1;position:sticky;top:calc(var(--topbar-height) + 12px);max-height:calc(100dvh - var(--topbar-height) - 24px);overflow:auto}
+  .oil-page .ns-workspace>.ns-details-panel{grid-column:1;grid-row:1}
+  .oil-page .ns-workspace:has(.ns-plan-review){grid-template-columns:minmax(0,1fr)}
+  .oil-page .ns-workspace:has(.ns-plan-review)>.ns-ticket{grid-column:1;position:static;max-height:none}
+  .oil-page .ns-workspace:has(.ns-plan-review)>.ns-details-panel{grid-row:2}
+}
+.oil-page .ns-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:560px;margin-bottom:14px}
+.oil-page .ns-form-grid .ns-span-all{grid-column:1/-1}
+.oil-page .ns-form-grid .ns-core-chips{margin:-4px 0 0}
+.oil-page .ns-venue-row{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:end}
+.oil-page .ns-swap{padding-inline:9px}
+.oil-page .ns-ticket fieldset>.button.primary{width:100%;max-width:560px;justify-content:center}
+.oil-page .ns-ticket fieldset>span[role="status"]{display:block;margin-top:8px;font-size:12px;color:var(--text-secondary);line-height:1.6}
+@media(max-width:760px){
   .oil-page .ns-kpi-grid,.oil-page .ns-legs-grid,.oil-page .ns-depth-grid{padding-inline:14px}
   .oil-page .variational-session-field input{font-size:16px}
   .oil-page .variational-session-actions button{flex:1 1 auto}
@@ -632,6 +655,10 @@ span.news-coin{cursor:default}
   .trading-position-table.native-table-wide th:first-child{padding-left:12px}
   .trading-position-table.native-table-wide td:last-child{padding-right:12px}
 }
+.native-overview .native-summary-grid{border-block:0}
+.trading-funding-coverage.native-coverage{display:flex;flex-wrap:wrap;gap:6px 28px}
+.trading-funding-coverage.native-coverage>p{flex-basis:100%;margin-bottom:2px}
+.trading-funding-coverage.native-coverage>div+div{margin-top:0}
 .native-raw-details{border-top:1px solid var(--surface-4)}
 .native-raw-details>summary{display:flex;align-items:center;gap:6px;padding:11px 16px;font-size:12px;font-weight:550;color:var(--text-secondary);cursor:pointer;list-style:none}
 .native-raw-details>summary::-webkit-details-marker{display:none}
@@ -647,6 +674,7 @@ span.news-coin{cursor:default}
   .native-summary-card{padding:11px 14px}
   .native-cell-stack{align-items:flex-start}
   .native-table-wide td.native-wide-col{grid-column:1/-1}
+  .trading-funding-coverage.native-coverage>div{flex-basis:100%}
 }
 /* 飞书告警页（FeishuAlertsPage.tsx，docs/feishu-alerts.md）：名称列换行并带说明，开关旁的状态文字；窄屏不显示最近修改列。 */
 table.data.feishu-alert-table td.alert-name{white-space:normal}

@@ -21,7 +21,7 @@ import type { MevSecrets, MevServiceConfig } from './mev-config.ts';
 /** 测试里替换节点传输与时钟。 */
 export interface MevOptions { fetchImpl?: FetchLike; now?: () => number; pollMs?: number }
 /** 运维文件里的 `mev`（两处都有才算）与本服务其他用途的钱包地址（热钱包必须专用）。 */
-export interface MevSource { config?: MevServiceConfig | undefined; secrets?: MevSecrets | undefined; others?: readonly string[] }
+export interface MevSource { config?: MevServiceConfig | undefined; secrets?: MevSecrets | undefined; others?: readonly string[] | (() => readonly string[]) }
 interface Hooks { log: (line: string) => void; notify: (key: string, text: string) => unknown }
 interface LoopContext { stopped(): boolean; pause(ms: number): Promise<void> }
 
@@ -38,7 +38,7 @@ export interface MevViews {
   rpc(body: unknown): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
-export interface MevManager { views: MevViews; loop(context: LoopContext): Promise<void>; shutdown(): void; engine(): MevEngine | null }
+export interface MevManager { views: MevViews; loop(context: LoopContext): Promise<void>; shutdown(): void; engine(): MevEngine | null; operatorAddress(): string | null }
 
 /** 未就绪时多久读一次热钱包的余额与部署结果。 */
 export const SETUP_POLL_MS = 3_000;
@@ -58,7 +58,8 @@ const explicitlyRejected = (error: RpcError): boolean => error.code === -32601 |
   || /^(?:insufficient funds|intrinsic gas too low|invalid sender|max fee per gas less than block base fee)\b/i.test(error.message);
 
 export function openMev(source: MevSource, dir: string, options: MevOptions, hooks: Hooks): MevManager {
-  const now = options.now ?? Date.now, others = source.others ?? [];
+  const now = options.now ?? Date.now;
+  const resolveOthers = (): readonly string[] => (typeof source.others === 'function' ? source.others() : (source.others ?? []));
   const managed = source.config && source.secrets ? { config: source.config, secrets: source.secrets } : null;
   const say = (key: string, text: string) => { try { hooks.notify(key, text); } catch { /* 通知失败不影响模块 */ } };
 
@@ -66,7 +67,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   cleanWalletTemps(dir);
   if (!managed) try { wallet = readWallet(dir); } catch (cause) { error = errorText(cause); hooks.log(`mev: ${error}，模块等待在页面重新录入`); }
   // 专用钱包的检查在录入时做过；之后新增的账户若与热钱包相同，这里不再采用它。
-  if (wallet && others.some(address => address.toLowerCase() === addressOf(wallet!.privateKey))) {
+  if (wallet && resolveOthers().some(address => address.toLowerCase() === addressOf(wallet!.privateKey))) {
     wallet = null; error = '已录入的热钱包与本平台的某个账户共用同一个钱包，未采用；请录入一个专用的热钱包';
     hooks.log(`mev: ${error}`);
   }
@@ -517,7 +518,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       if (managed) pageWallet();
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       if (wallet) throw new MevError(409, 'exists', '已经录入过热钱包；要更换先在页面移除');
-      const input = parseSetup(body, others);
+      const input = parseSetup(body, resolveOthers());
       save(input);
       error = null;
       const address = addressOf(input.privateKey);
@@ -569,6 +570,10 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   return {
     views,
     engine: () => engine,
+    operatorAddress: () => {
+      if (managed) return addressOf(managed.secrets.privateKey);
+      return wallet ? addressOf(wallet.privateKey) : null;
+    },
     /** 停服：不再签名与发送，中止在途的节点请求。已发出的交易留在库里，下次启动按回执、nonce 与区块号核对。 */
     shutdown(): void { shut = true; engine?.quiesce(); abort.abort(); requestDb?.close(); requestDb = undefined; deploymentRequests = undefined; },
     async loop(context: LoopContext): Promise<void> {

@@ -1,0 +1,536 @@
+// Apyx CoW Swap 动态限价单 + Binance STRCUSDT 自动对冲共享类型、配置校验与精确 BigInt 定价数学（docs/apyx.md 第 6 节）。
+// 严守 L208：所有链上原始数量、价格限价与 Binance 对冲量均以 BigInt/精确十进制计算，避免浮点舍入导致成交越界。
+import { ContractError } from '../contracts.ts';
+import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
+import { APYX_DECIMALS, APYX_REFERENCE } from './contracts.ts';
+
+export type ApyxExecMode = 'observe' | 'live';
+export type ApyxExecStatus = 'stopped' | 'running' | 'paused' | 'halted';
+
+export interface ApyxTierConfig {
+  /** 相对保守定价锚的折价百分比（硬约束 >= 8.0%，最高 50.0%）。 */
+  discountPct: number;
+  /** 单档挂单金额（USDC，如 500、1000、1500）。 */
+  amountUsdc: number;
+  enabled: boolean;
+}
+
+export interface ApyxExecConfig {
+  tiers: ApyxTierConfig[];
+  /** 总在途买单 + 持有 apxUSD 成本名义硬上限（USDC）。 */
+  maxTotalUsdc: number;
+  /** CoW 限价单有效期（秒，120–300）。 */
+  orderTtlSec: number;
+  /** 距到期提前滚动重挂时间（秒，20–120，须 < orderTtlSec - 30）。 */
+  refreshLeadSec: number;
+  /** 保守锚变动超过该 bps 时主动撤单并重挂（10–500）。 */
+  repriceThresholdBps: number;
+  /** Binance STRCUSDT 对冲比率（0.50–1.00，默认 0.80 对应 Apyx ~20% 现金缓冲）。 */
+  hedgeRatio: number;
+  /** 第 1 轮 IOC 限价对冲允许滑点（bps）。 */
+  hedgeSlip1Bps: number;
+  /** 第 2 轮 IOC 限价对冲允许滑点（bps）。 */
+  hedgeSlip2Bps: number;
+  /** 前两轮 IOC 未全成时是否启用市价兜底。 */
+  hedgeMarketFallback: boolean;
+  /** 允许市价兜底的 Binance STRCUSDT 盘口点差上限（bps）。 */
+  hedgeMaxSpreadBps: number;
+  /** 回归卖出退出目标比率 apxUSD / 锚（如 0.975）。 */
+  exitTargetRatio: number;
+  /** 退出 CoW 卖单相对 Curve 卖价的让利（bps，促进 Solver 快速撮合）。 */
+  exitDiscountBps: number;
+  /** 最长持仓时长（小时，超期自动触发回归/退出流程）。 */
+  maxHoldHours: number;
+  /** STRC 1 分钟跌幅熔断撤单阈值（%）。 */
+  strcDrop1mPct: number;
+  /** STRC 5 分钟跌幅熔断撤单阈值（%）。 */
+  strcDrop5mPct: number;
+  /** STRC 急跌熔断后买单冷却秒数。 */
+  strcCooldownSec: number;
+  /** Chainlink Capped CR 单轮下移停机熔断阈值（%）。 */
+  crDropStepPct: number;
+  /** Chainlink Capped CR 绝对下限（跌破立即停机全撤）。 */
+  minCappedCr: number;
+  /** 主网 RPC 快照最大允许陈旧秒数。 */
+  maxRpcStaleSec: number;
+  /** Binance STRCUSDT 报价最大允许陈旧秒数。 */
+  maxStrcStaleSec: number;
+  /** 单日已实现亏损硬熔断上限（USD）。 */
+  maxDailyLossUsd: number;
+  /** 热钱包 ETH 余额最低警戒线（ETH）。 */
+  minEthGas: number;
+}
+
+export const APYX_MIN_DISCOUNT_PCT = 8.0;
+export const APYX_MAX_DISCOUNT_PCT = 50.0;
+export const APYX_MAX_TIERS = 5;
+
+export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
+  tiers: [
+    { discountPct: 8.0, amountUsdc: 500, enabled: true },
+    { discountPct: 10.0, amountUsdc: 1000, enabled: true },
+    { discountPct: 12.0, amountUsdc: 1500, enabled: true },
+  ],
+  maxTotalUsdc: 3000,
+  orderTtlSec: 180,
+  refreshLeadSec: 45,
+  repriceThresholdBps: 35,
+  hedgeRatio: 0.8,
+  hedgeSlip1Bps: 25,
+  hedgeSlip2Bps: 60,
+  hedgeMarketFallback: true,
+  hedgeMaxSpreadBps: 120,
+  exitTargetRatio: 0.975,
+  exitDiscountBps: 15,
+  maxHoldHours: 72,
+  strcDrop1mPct: 2.5,
+  strcDrop5mPct: 5.0,
+  strcCooldownSec: 180,
+  crDropStepPct: 1.5,
+  minCappedCr: 0.85,
+  maxRpcStaleSec: 45,
+  maxStrcStaleSec: 20,
+  maxDailyLossUsd: 500,
+  minEthGas: 0.008,
+};
+
+function finiteInRange(value: unknown, min: number, max: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw new ContractError(400, 'invalid_config', `${label} 须介于 ${min} 与 ${max} 之间`);
+  }
+  return value;
+}
+
+function intInRange(value: unknown, min: number, max: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ContractError(400, 'invalid_config', `${label} 须为介于 ${min} 与 ${max} 之间的整数`);
+  }
+  return value;
+}
+
+export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ContractError(400, 'invalid_config', '配置须为 JSON 对象');
+  }
+  const obj = raw as Record<string, unknown>;
+  const allowed = new Set(Object.keys(DEFAULT_APYX_EXEC_CONFIG));
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new ContractError(400, 'invalid_config', `未知配置字段：${key}`);
+  }
+  if (!Array.isArray(obj.tiers) || obj.tiers.length < 1 || obj.tiers.length > APYX_MAX_TIERS) {
+    throw new ContractError(400, 'invalid_config', `挂单档位须包含 1–${APYX_MAX_TIERS} 档`);
+  }
+  const tiers: ApyxTierConfig[] = [];
+  const seenDiscounts = new Set<string>();
+  let enabledCount = 0;
+  let minEnabledDiscount = Infinity;
+  for (let i = 0; i < obj.tiers.length; i++) {
+    const row = obj.tiers[i];
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new ContractError(400, 'invalid_config', `第 ${i + 1} 档格式无效`);
+    }
+    const rec = row as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      if (k !== 'discountPct' && k !== 'amountUsdc' && k !== 'enabled') {
+        throw new ContractError(400, 'invalid_config', `第 ${i + 1} 档包含未知字段：${k}`);
+      }
+    }
+    const discountPct = Math.round(finiteInRange(rec.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `第 ${i + 1} 档脱锚折价(%)`) * 100) / 100;
+    const amountUsdc = Math.round(finiteInRange(rec.amountUsdc, 50, 500_000, `第 ${i + 1} 档金额(USDC)`) * 100) / 100;
+    if (typeof rec.enabled !== 'boolean') {
+      throw new ContractError(400, 'invalid_config', `第 ${i + 1} 档 enabled 须为布尔值`);
+    }
+    const dk = discountPct.toFixed(2);
+    if (seenDiscounts.has(dk)) {
+      throw new ContractError(400, 'invalid_config', `档位折价 ${discountPct}% 重复`);
+    }
+    seenDiscounts.add(dk);
+    if (rec.enabled) {
+      enabledCount++;
+      if (discountPct < minEnabledDiscount) minEnabledDiscount = discountPct;
+    }
+    tiers.push({ discountPct, amountUsdc, enabled: rec.enabled });
+  }
+  if (enabledCount === 0) {
+    throw new ContractError(400, 'invalid_config', '至少须启用一个挂单档位');
+  }
+  tiers.sort((a, b) => a.discountPct - b.discountPct);
+
+  const maxTotalUsdc = Math.round(finiteInRange(obj.maxTotalUsdc, 100, 1_000_000, '总仓位上限(USDC)') * 100) / 100;
+  for (const tier of tiers) {
+    if (tier.enabled && tier.amountUsdc > maxTotalUsdc) {
+      throw new ContractError(400, 'invalid_config', `启用档位（-${tier.discountPct}%）单档金额 ${tier.amountUsdc} USDC 不能超过总上限 ${maxTotalUsdc} USDC`);
+    }
+  }
+  const orderTtlSec = intInRange(obj.orderTtlSec, 120, 300, '挂单有效期(秒)');
+  const refreshLeadSec = intInRange(obj.refreshLeadSec, 20, 120, '提前重挂秒数');
+  if (refreshLeadSec >= orderTtlSec - 30) {
+    throw new ContractError(400, 'invalid_config', '提前重挂秒数须至少比挂单有效期小 30 秒');
+  }
+  const repriceThresholdBps = intInRange(obj.repriceThresholdBps, 10, 500, '改价重挂阈值(bps)');
+  const hedgeRatio = Math.round(finiteInRange(obj.hedgeRatio, 0.5, 1.0, 'STRC 对冲比率') * 1000) / 1000;
+  const hedgeSlip1Bps = intInRange(obj.hedgeSlip1Bps, 5, 300, '首轮对冲滑点(bps)');
+  const hedgeSlip2Bps = intInRange(obj.hedgeSlip2Bps, 10, 500, '二轮对冲滑点(bps)');
+  if (hedgeSlip2Bps < hedgeSlip1Bps) {
+    throw new ContractError(400, 'invalid_config', '二轮对冲滑点不能小于首轮滑点');
+  }
+  if (typeof obj.hedgeMarketFallback !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'hedgeMarketFallback 须为布尔值');
+  }
+  const hedgeMaxSpreadBps = intInRange(obj.hedgeMaxSpreadBps, 10, 500, '市价兜底点差上限(bps)');
+  const exitTargetRatio = Math.round(finiteInRange(obj.exitTargetRatio, 0.85, 1.01, '回归退出目标比率') * 10000) / 10000;
+  const shallowestBuyRatio = 1 - minEnabledDiscount / 100;
+  if (exitTargetRatio <= shallowestBuyRatio + 0.01) {
+    throw new ContractError(400, 'invalid_config', `回归退出目标比率（${exitTargetRatio}）须高于最浅买单比率（${shallowestBuyRatio.toFixed(4)}）至少 0.01`);
+  }
+  const exitDiscountBps = intInRange(obj.exitDiscountBps, 0, 200, '退出卖单让利(bps)');
+  const maxHoldHours = intInRange(obj.maxHoldHours, 1, 720, '最长持仓小时数');
+  const strcDrop1mPct = Math.round(finiteInRange(obj.strcDrop1mPct, 0.5, 20, 'STRC 1分钟急跌熔断(%)') * 100) / 100;
+  const strcDrop5mPct = Math.round(finiteInRange(obj.strcDrop5mPct, 1.0, 30, 'STRC 5分钟急跌熔断(%)') * 100) / 100;
+  if (strcDrop5mPct < strcDrop1mPct) {
+    throw new ContractError(400, 'invalid_config', 'STRC 5分钟急跌阈值不能小于 1分钟阈值');
+  }
+  const strcCooldownSec = intInRange(obj.strcCooldownSec, 30, 3600, '急跌熔断冷却(秒)');
+  const crDropStepPct = Math.round(finiteInRange(obj.crDropStepPct, 0.2, 20, 'CR 单轮下移熔断(%)') * 100) / 100;
+  const minCappedCr = Math.round(finiteInRange(obj.minCappedCr, 0.5, 0.99, 'CR 绝对下限') * 10000) / 10000;
+  const maxRpcStaleSec = intInRange(obj.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)');
+  const maxStrcStaleSec = intInRange(obj.maxStrcStaleSec, 5, 120, 'STRC 报价陈旧上限(秒)');
+  const maxDailyLossUsd = Math.round(finiteInRange(obj.maxDailyLossUsd, 20, 100_000, '单日亏损硬熔断(USD)') * 100) / 100;
+  const minEthGas = Math.round(finiteInRange(obj.minEthGas, 0.001, 1.0, 'ETH Gas 警戒下限') * 10000) / 10000;
+
+  return {
+    tiers,
+    maxTotalUsdc,
+    orderTtlSec,
+    refreshLeadSec,
+    repriceThresholdBps,
+    hedgeRatio,
+    hedgeSlip1Bps,
+    hedgeSlip2Bps,
+    hedgeMarketFallback: obj.hedgeMarketFallback,
+    hedgeMaxSpreadBps,
+    exitTargetRatio,
+    exitDiscountBps,
+    maxHoldHours,
+    strcDrop1mPct,
+    strcDrop5mPct,
+    strcCooldownSec,
+    crDropStepPct,
+    minCappedCr,
+    maxRpcStaleSec,
+    maxStrcStaleSec,
+    maxDailyLossUsd,
+    minEthGas,
+  };
+}
+
+export interface ConservativeAnchorResult {
+  ok: boolean;
+  anchorCr: number | null;
+  cappedCr: number | null;
+  liveEstimatedCr: number | null;
+  strcAdjusted: boolean;
+  reason: string | null;
+}
+
+/**
+ * 保守实时定价锚：
+ * 1) 以 Chainlink 官方 Capped CR 为硬上限，绝不追 Curve 现价；
+ * 2) 当存在新鲜 STRC 永续现价与 Chainlink STRC/USD 基价时，按 β=0.80 折算实时估值，
+ *    取 min(cappedCr, liveEstimatedCr) — STRC 盘中或休市下跌立即同步压低买价，STRC 上涨时不高于官方 CR；
+ * 3) 美股休市（cappedCrOffHours）且缺少新鲜 STRC 现价时 fail-closed 拒绝挂单，防周末盲挂。
+ */
+export function computeConservativeAnchor(input: {
+  cappedCr: number | null;
+  cappedCrOffHours: boolean;
+  strcOracleUsd: number | null;
+  strcLiveUsd: number | null;
+  minCappedCr: number;
+  beta?: number;
+}): ConservativeAnchorResult {
+  const { cappedCr, cappedCrOffHours, strcOracleUsd, strcLiveUsd, minCappedCr, beta = APYX_REFERENCE.offHoursBeta } = input;
+  if (cappedCr === null || !Number.isFinite(cappedCr) || cappedCr <= 0) {
+    return { ok: false, anchorCr: null, cappedCr: null, liveEstimatedCr: null, strcAdjusted: false, reason: '缺少有效的链上 Capped CR 喂价' };
+  }
+  if (cappedCr < minCappedCr) {
+    return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: `链上 Capped CR（${cappedCr.toFixed(4)}）跌破下限 ${minCappedCr.toFixed(4)}` };
+  }
+  const hasStrcPair = strcOracleUsd !== null && Number.isFinite(strcOracleUsd) && strcOracleUsd > 0
+    && strcLiveUsd !== null && Number.isFinite(strcLiveUsd) && strcLiveUsd > 0;
+
+  if (cappedCrOffHours && !hasStrcPair) {
+    return {
+      ok: false,
+      anchorCr: null,
+      cappedCr,
+      liveEstimatedCr: null,
+      strcAdjusted: false,
+      reason: '美股休市期间缺少新鲜 STRC 永续现价，按 fail-closed 暂停挂新单',
+    };
+  }
+
+  let liveEstimatedCr: number | null = null;
+  if (hasStrcPair) {
+    const delta = (strcLiveUsd! - strcOracleUsd!) / strcOracleUsd!;
+    const rawEst = cappedCr * (1 + beta * delta);
+    if (!Number.isFinite(rawEst) || rawEst <= 0) {
+      return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: 'STRC 折算实时锚无效' };
+    }
+    liveEstimatedCr = Math.round(Math.min(APYX_REFERENCE.peg, rawEst) * 1e6) / 1e6;
+  }
+
+  const anchorCr = liveEstimatedCr !== null ? Math.min(cappedCr, liveEstimatedCr) : cappedCr;
+  if (anchorCr < minCappedCr) {
+    return {
+      ok: false,
+      anchorCr: null,
+      cappedCr,
+      liveEstimatedCr,
+      strcAdjusted: liveEstimatedCr !== null && liveEstimatedCr < cappedCr,
+      reason: `保守实时锚（${anchorCr.toFixed(4)}）低于安全下限 ${minCappedCr.toFixed(4)}`,
+    };
+  }
+  return {
+    ok: true,
+    anchorCr: Math.round(anchorCr * 1e6) / 1e6,
+    cappedCr,
+    liveEstimatedCr,
+    strcAdjusted: liveEstimatedCr !== null && liveEstimatedCr < cappedCr,
+    reason: null,
+  };
+}
+
+const PRICE_SCALE = 100_000_000n; // 1e8 精确价格标度
+const DEC_DIFF_SCALE = 10n ** BigInt(APYX_DECIMALS.apxUsd - APYX_DECIMALS.usdc); // 1e12
+
+function ceilDiv(num: bigint, den: bigint): bigint {
+  if (den <= 0n) throw new RangeError('除数须为正整数');
+  if (num <= 0n) return 0n;
+  return (num + den - 1n) / den;
+}
+
+/**
+ * 买单精确 BigInt 换算（卖 USDC[6] 买 apxUSD[18]）：
+ * - sellAmountRaw = round(amountUsdc * 1e6)
+ * - buyAmountRaw = ceil(sellAmountRaw * 1e12 * 1e8 / priceScaled)
+ * 保证实际成交均价 sellUsdc / buyApx <= limitPriceUsd（严格不买贵）。
+ */
+export function computeBuyOrderAmounts(amountUsdc: number, limitPriceUsd: number): {
+  sellAmountRaw: bigint;
+  buyAmountRaw: bigint;
+  effectiveLimitPrice: number;
+} {
+  if (!Number.isFinite(amountUsdc) || amountUsdc <= 0) throw new RangeError('买单 USDC 金额无效');
+  if (!Number.isFinite(limitPriceUsd) || limitPriceUsd <= 0 || limitPriceUsd > 1.5) throw new RangeError('买单限价无效');
+  const sellAmountRaw = BigInt(Math.round(amountUsdc * 1e6));
+  const priceScaled = BigInt(Math.round(limitPriceUsd * 1e8));
+  if (sellAmountRaw <= 0n || priceScaled <= 0n) throw new RangeError('换算数量为零');
+  const buyAmountRaw = ceilDiv(sellAmountRaw * DEC_DIFF_SCALE * PRICE_SCALE, priceScaled);
+  if (buyAmountRaw <= 0n) throw new RangeError('买单目标 apxUSD 为零');
+  const effectiveLimitPrice = Number((sellAmountRaw * DEC_DIFF_SCALE * PRICE_SCALE) / buyAmountRaw) / 1e8;
+  return { sellAmountRaw, buyAmountRaw, effectiveLimitPrice };
+}
+
+/**
+ * 卖单精确 BigInt 换算（卖 apxUSD[18] 买 USDC[6]）：
+ * - buyAmountRaw = ceil(sellApxRaw * priceScaled / (1e12 * 1e8))
+ * 保证实际成交均价 buyUsdc / sellApx >= minPriceUsd（严格不卖亏）。
+ */
+export function computeSellOrderAmounts(sellApxRaw: bigint, minPriceUsd: number): {
+  sellAmountRaw: bigint;
+  buyAmountRaw: bigint;
+  effectiveLimitPrice: number;
+} {
+  if (sellApxRaw <= 0n) throw new RangeError('卖单 apxUSD 数量无效');
+  if (!Number.isFinite(minPriceUsd) || minPriceUsd <= 0 || minPriceUsd > 1.5) throw new RangeError('卖单最低价无效');
+  const priceScaled = BigInt(Math.round(minPriceUsd * 1e8));
+  if (priceScaled <= 0n) throw new RangeError('卖单限价标度为零');
+  const buyAmountRaw = ceilDiv(sellApxRaw * priceScaled, DEC_DIFF_SCALE * PRICE_SCALE);
+  if (buyAmountRaw <= 0n) throw new RangeError('卖单目标 USDC 为零');
+  const effectiveLimitPrice = Number((buyAmountRaw * DEC_DIFF_SCALE * PRICE_SCALE) / sellApxRaw) / 1e8;
+  return { sellAmountRaw: sellApxRaw, buyAmountRaw, effectiveLimitPrice };
+}
+
+/**
+ * 精确换算 Binance STRCUSDT 目标空单数量（L208）：
+ * targetNotionalUsd = (filledApxRaw / 1e18) * anchorCr * hedgeRatio
+ * targetQty = floorToStep(targetNotionalUsd / strcRefPrice, qtyStep)
+ */
+export function computeStrcHedgeQty(params: {
+  filledApxRaw: bigint;
+  anchorCr: number;
+  hedgeRatio: number;
+  strcRefPrice: string;
+  qtyStep: string;
+}): { targetNotionalUsd: number; qty: string } {
+  const { filledApxRaw, anchorCr, hedgeRatio, strcRefPrice, qtyStep } = params;
+  if (filledApxRaw <= 0n) return { targetNotionalUsd: 0, qty: '0' };
+  if (!Number.isFinite(anchorCr) || anchorCr <= 0 || !Number.isFinite(hedgeRatio) || hedgeRatio <= 0) {
+    return { targetNotionalUsd: 0, qty: '0' };
+  }
+  let refUnits: bigint;
+  try {
+    refUnits = units(decimal(strcRefPrice, 'positive'));
+  } catch {
+    return { targetNotionalUsd: 0, qty: '0' };
+  }
+  // 全程定点 BigInt：notional(1e8) = filledApxRaw * anchorScaled * ratioScaled / 1e24
+  // qty(1e18 units) = notional1e8 * 1e28 / refUnits，绝不经 Number 截断价格或数量
+  const anchorScaled = BigInt(Math.round(anchorCr * 1e8));
+  const ratioScaled = BigInt(Math.round(hedgeRatio * 1e6));
+  if (anchorScaled <= 0n || ratioScaled <= 0n || refUnits <= 0n) return { targetNotionalUsd: 0, qty: '0' };
+
+  const notional1e8 = (filledApxRaw * anchorScaled * ratioScaled) / (10n ** 24n);
+  const qtyUnits = (notional1e8 * (10n ** 28n)) / refUnits;
+  const floored = floorToStep(fromUnits(qtyUnits), qtyStep);
+  const targetNotionalUsd = Number(notional1e8) / 1e8;
+  return { targetNotionalUsd, qty: floored };
+}
+
+/** 计算给定基准价偏移 bps 后的合法挂单价（全程精确 BigInt 向上或向下取整到 tickSize，零浮点漂移）。 */
+export function priceAtOffsetBps(
+  basePrice: string,
+  offsetBps: number,
+  tickSize: string,
+  mode: 'ceil' | 'floor',
+): string {
+  if (!Number.isFinite(offsetBps) || offsetBps <= -10_000 || offsetBps >= 10_000) {
+    throw new RangeError('offsetBps 超出有效范围');
+  }
+  const baseUnits = units(decimal(basePrice, 'positive'));
+  const tickUnits = units(decimal(tickSize, 'positive'));
+  const factorNum = BigInt(10_000 + Math.round(offsetBps));
+  const num = baseUnits * factorNum;
+  const denom = tickUnits * 10_000n;
+  const steps = mode === 'floor' ? num / denom : (num + denom - 1n) / denom;
+  return fromUnits(steps * tickUnits);
+}
+
+/** 清理报错字符串，剥离潜在的 64 位私钥十六进制串与带密钥的 URL 路径/查询串。 */
+export function sanitizeExecError(error: unknown, maxLen = 200): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '未知错误');
+  const cleaned = raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, match => {
+      try { return `https://${new URL(match).hostname}/***`; } catch { return '[url-redacted]'; }
+    })
+    .replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, '[hex64-redacted]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+  return cleaned.slice(0, maxLen) || '未知错误';
+}
+
+export type CowOrderSide = 'buy_apx' | 'sell_apx';
+export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown';
+
+export interface ApyxCowOrderRecord {
+  orderUid: string;
+  mode: ApyxExecMode;
+  side: CowOrderSide;
+  tierIndex: number | null;
+  positionId: string | null;
+  owner: string;
+  sellToken: string;
+  buyToken: string;
+  sellAmountRaw: string;
+  buyAmountRaw: string;
+  executedSellRaw: string;
+  executedBuyRaw: string;
+  /** 已原子计入仓位与触发对冲/平仓的 apxUSD 原始数量（防重复记账）。 */
+  accountedApxRaw: string;
+  limitPriceUsd: number;
+  anchorCrAtCreate: number;
+  discountPct: number | null;
+  validTo: number;
+  status: CowOrderStatus;
+  createdAt: number;
+  updatedAt: number;
+  cancelRequestedAt: number | null;
+  error: string | null;
+}
+
+export type ApyxPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';
+
+export interface ApyxPositionRecord {
+  id: string;
+  mode: ApyxExecMode;
+  status: ApyxPositionStatus;
+  apxQtyRaw: string;
+  apxSoldRaw: string;
+  entryUsdcRaw: string;
+  exitUsdcRaw: string;
+  entryAvgPriceUsd: number;
+  exitAvgPriceUsd: number | null;
+  anchorCrAtEntry: number;
+  hedgeRatio: number;
+  targetStrcQty: string;
+  hedgedStrcQty: string;
+  unwoundStrcQty: string;
+  hedgeAvgPrice: string | null;
+  unwindAvgPrice: string | null;
+  hedgeFeeUsd: number;
+  realizedPnlUsd: number | null;
+  openedAt: number;
+  closedAt: number | null;
+  updatedAt: number;
+  attentionReason: string | null;
+}
+
+export type ApyxHedgeRole = 'hedge' | 'unwind';
+export type ApyxHedgeStatus = 'inflight' | 'unknown' | 'filled' | 'partial' | 'rejected' | 'canceled';
+
+export interface ApyxHedgeRecord {
+  clientOrderId: string;
+  positionId: string;
+  mode: ApyxExecMode;
+  role: ApyxHedgeRole;
+  attempt: number;
+  symbol: string;
+  side: 'buy' | 'sell';
+  positionSide: 'short';
+  reduceOnly: boolean;
+  orderType: 'LIMIT_IOC' | 'MARKET';
+  limitPrice: string | null;
+  qty: string;
+  filledQty: string;
+  avgPrice: string | null;
+  feeUsd: number | null;
+  status: ApyxHedgeStatus;
+  remoteId: string | null;
+  sentAt: number;
+  ackAt: number | null;
+  error: string | null;
+}
+
+export type ApproveTxStatus = 'prepared' | 'sent' | 'confirmed' | 'reverted' | 'replaced' | 'rejected';
+
+export interface ApyxApproveTxRecord {
+  txHash: string;
+  owner: string;
+  token: 'USDC' | 'apxUSD';
+  spender: string;
+  amountRaw: string;
+  nonce: number;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  worstFeeWei: string;
+  status: ApproveTxStatus;
+  blockNumber: number | null;
+  blockHash: string | null;
+  createdAt: number;
+  updatedAt: number;
+  error: string | null;
+}
+
+export interface ApyxCommandRecord {
+  requestId: string;
+  subject: string;
+  operation: string;
+  state: 'accepted' | 'rejected';
+  rejectionCode: 'invalid_request' | 'precondition_failed' | 'not_permitted' | null;
+  referenceKind: string;
+  referenceId: string;
+  payloadHash: string;
+  responseJson: string;
+  acceptedAt: number;
+}

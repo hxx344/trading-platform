@@ -467,6 +467,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let wiring: ServiceWiring;
   let oilRules: OilRulesRuntime | undefined;
   let asterWick: WickEngine | undefined;
+  let apyxRef: ReturnType<typeof openApyx> | undefined;
   try {
     wiring = await wireService(config, secrets, store, {
       ...(fetchImpl ? { fetchImpl } : {}),
@@ -478,19 +479,23 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         executorRef = exec;
         variationalSession.syncTradingAccount();
       },
-      ...(config.asterWick?.binanceSource === 'oil'
-        ? {
-            checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
-              if (!venues.includes('binance') || !asterWick) return;
-              const sym = symbol.trim().toUpperCase();
-              const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
-              const busy = asterWick.busySymbols();
-              if (busy.has(sym) || busy.has(normalized)) {
-                throw new ContractError(409, 'aster_wick_busy', `${normalized} 正在「Aster 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 Aster 接针页暂停或平仓`);
-              }
-            },
+      checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
+        if (!venues.includes('binance')) return;
+        const sym = symbol.trim().toUpperCase();
+        const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
+        if (config.asterWick?.binanceSource === 'oil' && asterWick) {
+          const busy = asterWick.busySymbols();
+          if (busy.has(sym) || busy.has(normalized)) {
+            throw new ContractError(409, 'aster_wick_busy', `${normalized} 正在「Aster 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 Aster 接针页暂停或平仓`);
           }
-        : {}),
+        }
+        if (apyxRef) {
+          const apyxBusy = apyxRef.busySymbols();
+          if (apyxBusy.has(sym) || apyxBusy.has(normalized)) {
+            throw new ContractError(409, 'apyx_busy', `${normalized} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离），请先在 Apyx 页面停止实盘并平仓`);
+          }
+        }
+      },
     });
   }
   catch (error) { store.close(); releaseOil(); throw error; }
@@ -518,6 +523,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // modules this service runs; they are read on each request, once the modules below exist.
   const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(config.asterWick ? ['aster-wick' as const] : []),
+    ...(apyxRef ? ['apyx' as const] : []),
     ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(ondo ? ['ondo' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
     onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });
@@ -658,8 +664,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
-  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。
-  const mev = openMev({ config: config.mev, secrets: secrets.mev, others: [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]) }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
+  // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 ASTER / Apyx 双向动态互斥。
+  const asterWallets = [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]);
+  const mev = openMev({
+    config: config.mev,
+    secrets: secrets.mev,
+    others: () => [...asterWallets, ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : [])],
+  }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
   // Deribit 期权 IV 监控（docs/options.md）：公开只读采集，独立库 options-iv.sqlite，不依赖 Bybit 期权账户。
@@ -677,10 +688,24 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     sendTest: ivRobot ? text => sendFeishu(ivRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined) : undefined,
     log: line => process.stderr.write(`${line}\n`),
   }) : undefined;
-  // Apyx 独立监控（docs/apyx.md）：纯公开只读以太坊链上/Morpho/STRC 监控，只写 apyx.sqlite。
+  // Apyx 独立监控 + 以太坊主网 CoW Swap 动态限价单与 Binance STRCUSDT 自动对冲（docs/apyx.md）。
+  const oilBinanceConnector = oil?.connectors.find(c => c.venue === 'binance');
+  const oilBinanceBinding = oil?.config.accounts.find(a => a.venue === 'binance');
+  const oilBinanceKey = oilBinanceBinding ? accountKey(oilBinanceBinding) : null;
   const apyx = apyxOptions
-    ? openApyx(dir, { perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [], ...apyxOptions }, { log: line => process.stderr.write(`${line}\n`) })
+    ? openApyx(dir, {
+        perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
+        ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
+        otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : [])],
+        ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),
+        peerBusySymbols: () => (config.asterWick?.binanceSource === 'oil' && asterWick ? asterWick.busySymbols() : new Set()),
+        ...apyxOptions,
+      }, {
+        log: line => process.stderr.write(`${line}\n`),
+        notify: (category, text) => notifier.notify(text, category),
+      })
     : undefined;
+  apyxRef = apyx;
   // ASTER 配对双边错价挂单拆单平仓（docs/aster-unwind.md）：独立状态库 aster-unwind.sqlite + 按需盘口 WS。
   const asterDepthStream = createAsterDepthStream({
     ...(connect ? { connect } : {}),
@@ -731,7 +756,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
           onAlert: (category, text) => notifier.notify(text, category),
           log: line => process.stderr.write(`[aster-wick] ${line}\n`),
           ...(wickCfg.binanceSource === 'oil'
-            ? { readLocalL205Blocked: () => new Set(readLocalBinanceL205(store.db, binanceAccKey).keys()) }
+            ? {
+                readLocalL205Blocked: () => new Set([
+                  ...readLocalBinanceL205(store.db, binanceAccKey).keys(),
+                  ...(apyx ? apyx.busySymbols() : []),
+                ]),
+              }
             : {}),
           l205Check: async signal => {
             const blocked = new Map<string, string>();
@@ -761,6 +791,11 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
               const localBlocked = readLocalBinanceL205(store.db, binanceAccKey);
               for (const [sym, reason] of localBlocked) {
                 if (!blocked.has(sym)) blocked.set(sym, reason);
+              }
+              if (apyx) {
+                for (const sym of apyx.busySymbols()) {
+                  if (!blocked.has(sym)) blocked.set(sym, 'Apyx 脱锚执行正在使用同一 Binance 账户对冲或挂单（L205 隔离）');
+                }
               }
             }
             return { blocked };
@@ -823,12 +858,15 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
             executor,
             store.db,
             oilRules,
-            config.asterWick?.binanceSource === 'oil'
-              ? () => [
-                  'Aster 接针正在复用 oil 的 Binance 账户，请先在设置页关闭「Aster 接针」后再关闭执行账户',
-                  ...(asterWick ? asterWick.busy() : []),
-                ]
-              : undefined,
+            () => [
+              ...(config.asterWick?.binanceSource === 'oil'
+                ? [
+                    'Aster 接针正在复用 oil 的 Binance 账户，请先在设置页关闭「Aster 接针」后再关闭执行账户',
+                    ...(asterWick ? asterWick.busy() : []),
+                  ]
+                : []),
+              ...(apyx ? apyx.busy() : []),
+            ],
           ),
           rules: oilRules && { tick: oilRules.tick, notices: oilRules.notices, noticeSent: oilRules.noticeSent },
           pnl: oilPnl && { sample: oilPnl.sample, syncLedgers: oilPnl.syncLedgers },
@@ -917,7 +955,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.close(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -927,7 +965,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
     tradeRequests: {
-      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick, options: options?.views, crossex: crossex?.views,
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick, apyx: apyx?.views.exec, options: options?.views, crossex: crossex?.views,
         ondo: ondo?.views, mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
@@ -1012,6 +1050,8 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       if (lateLeaseLoss) {
         try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
       }
+      // 先排空 Apyx 买单与在途 STRC 对冲，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开
+      await apyx?.drain();
       await Promise.race([Promise.all([notifier.flush(), monitorOutbox?.flush()]), new Promise(resolve => setTimeout(resolve, FINAL_FLUSH_MS).unref())]);
       if (monitor) await settleMonitor(monitor);
       readTokens.flush();
@@ -1026,7 +1066,6 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       oilPnl?.close();
       hynixBalance?.close();
       optionsIv?.close();
-      apyx?.close();
       asterUnwind.close();
       await asterWick?.drain();
       locks.release();

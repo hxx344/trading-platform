@@ -1,8 +1,11 @@
-// Apyx 独立监控模块 HTTP 路由（docs/apyx.md）。
-// GET /api/apyx、GET /api/apyx/history 允许公开只读令牌访问（且令牌访问不唤醒 30s 活跃轮询）；
-// POST /api/apyx/refresh 仅允许已登录页面会话（带 x-pa-executor: 1）。
-import { ContractError } from '../contracts.ts';
-import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
+// Apyx 独立监控与 CoW Swap 实盘执行 HTTP 路由（docs/apyx.md）。
+// - GET /api/apyx、GET /api/apyx/history 允许公开只读令牌访问（且令牌访问不唤醒 30s 活跃轮询）；
+// - POST /api/apyx/refresh 及全部 /api/apyx/exec/* 仅允许已登录页面会话（带 x-pa-executor: 1），只读令牌一律返回 403。
+import { ContractError, exactKeys, parsePage } from '../contracts.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
+import type { ApyxExecEngine } from './exec-engine.ts';
+import type { ApyxExecMode } from './exec-types.ts';
 import type { ApyxRefreshResult } from './feed.ts';
 import { validHistoryRange, type ApyxHistoryRange, type ApyxHistoryView, type ApyxSnapshotView } from './model.ts';
 
@@ -10,12 +13,90 @@ export interface ApyxViews {
   view(options?: { touch?: boolean }): ApyxSnapshotView;
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refresh(signal?: AbortSignal): Promise<ApyxRefreshResult>;
+  exec?: ApyxExecEngine;
+  execError?: string | null;
+}
+
+const EXEC_BASE = '/api/apyx/exec';
+const UNWIND_RE = /^\/api\/apyx\/exec\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
+const DISMISS_RE = /^\/api\/apyx\/exec\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
+
+const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
+
+function requireSession(request: ModuleRequest): string {
+  if (request.access !== 'session') {
+    throw new ContractError(403, 'read_only', 'Apyx 执行与热钱包接口不对只读令牌开放，请通过网页会话访问');
+  }
+  return request.sessionId;
+}
+
+function requireRequestId(raw: unknown): string {
+  if (!validTradeRequestId(raw)) throw new ContractError(400, 'invalid_request_id', '缺少有效的 requestId');
+  return raw;
+}
+
+function parseModeFilter(raw: string | null): ApyxExecMode | 'all' {
+  if (raw === 'observe' || raw === 'live' || raw === 'all') return raw;
+  return 'all';
+}
+
+export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeRequestStatusReader {
+  return {
+    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve'],
+    writePaths: [
+      `${EXEC_BASE}/config`,
+      `${EXEC_BASE}/start`,
+      `${EXEC_BASE}/pause`,
+      `${EXEC_BASE}/stop`,
+      `${EXEC_BASE}/emergency-cancel`,
+      `${EXEC_BASE}/wallet/approve`,
+      UNWIND_RE,
+      DISMISS_RE,
+    ],
+    read({ operation, requestId }, { subject }) {
+      if (!exec) return { state: 'unavailable' };
+      const cmd = exec.command(requestId, subject);
+      if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
+      if (cmd.state === 'rejected') {
+        return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
+      }
+      let value: unknown;
+      try { value = JSON.parse(cmd.responseJson); } catch { value = undefined; }
+      return {
+        state: 'accepted',
+        receipt: { acceptedAt: cmd.acceptedAt, reference: { kind: cmd.referenceKind, id: cmd.referenceId } },
+        result: value !== undefined ? { state: 'available', value } : { state: 'unavailable' },
+      };
+    },
+  };
 }
 
 export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
-  const missing = () => ({
+  const missing = (): ModuleJsonReply => ({
     status: 404,
     body: { code: 'not_found', message: apyx ? '不存在' : '本服务未启用 Apyx 监控模块' },
+  });
+
+  const execRoute = (
+    method: ModuleRoute['method'],
+    path: ModuleRoute['path'],
+    handle: (exec: ApyxExecEngine, request: ModuleRequest, sessionId: string) => ModuleJsonReply | Promise<ModuleJsonReply>,
+    timeoutMs?: number,
+  ): ModuleRoute => ({
+    method,
+    path,
+    ...(timeoutMs ? { timeoutMs } : {}),
+    async handle(request) {
+      const sessionId = requireSession(request);
+      if (!apyx) return missing();
+      if (!apyx.exec) {
+        return {
+          status: 503,
+          body: { code: 'exec_unavailable', message: apyx.execError ?? 'Apyx CoW 执行引擎当前不可用（监控数据仍可正常查看）' },
+        };
+      }
+      return await handle(apyx.exec, request, sessionId);
+    },
   });
 
   return {
@@ -55,6 +136,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         path: '/api/apyx/refresh',
         timeoutMs: 25_000,
         async handle(request: ModuleRequest) {
+          requireSession(request);
           if (!apyx) return missing();
           try {
             await request.readJson();
@@ -68,7 +150,101 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           }
         },
       },
+
+      // ---- CoW 执行与对冲（仅网页登录会话） ----
+      execRoute('GET', `${EXEC_BASE}/state`, exec => ok(exec.stateView())),
+      execRoute('GET', `${EXEC_BASE}/history`, (exec, { url: { searchParams } }) => {
+        const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
+        return ok(exec.historyView({
+          before: page.before,
+          limit: page.limit,
+          mode: parseModeFilter(searchParams.get('mode')),
+        }));
+      }),
+      execRoute('POST', `${EXEC_BASE}/config`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
+        return ok(await exec.saveConfig({
+          requestId: requireRequestId(body.requestId),
+          expectedRevision: body.expectedRevision,
+          config: body.config,
+        }, sessionId));
+      }),
+      execRoute('POST', `${EXEC_BASE}/start`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'mode', 'expectedRevision'], ['confirmWallet', 'confirmBinanceAccount']);
+        return ok(await exec.start({
+          requestId: requireRequestId(body.requestId),
+          mode: body.mode,
+          expectedRevision: body.expectedRevision,
+          confirmWallet: typeof body.confirmWallet === 'string' ? body.confirmWallet : null,
+          confirmBinanceAccount: typeof body.confirmBinanceAccount === 'string' ? body.confirmBinanceAccount : null,
+        }, sessionId));
+      }, 30_000),
+      execRoute('POST', `${EXEC_BASE}/pause`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await exec.pause({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+        }, sessionId));
+      }),
+      execRoute('POST', `${EXEC_BASE}/stop`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await exec.stop({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+        }, sessionId));
+      }),
+      execRoute('POST', `${EXEC_BASE}/emergency-cancel`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId'], ['expectedSessionId']);
+        return ok(await exec.emergencyCancel({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+        }, sessionId));
+      }),
+      execRoute('POST', UNWIND_RE, async (exec, request, sessionId) => {
+        const match = UNWIND_RE.exec(request.url.pathname);
+        if (!match) return missing();
+        const body = exactKeys(await request.readJson(), ['requestId'], ['expectedSessionId', 'forceCloseShortOnly']);
+        return ok(await exec.unwindPosition({
+          requestId: requireRequestId(body.requestId),
+          positionId: match[1]!,
+          expectedSessionId: body.expectedSessionId,
+          forceCloseShortOnly: body.forceCloseShortOnly,
+        }, sessionId));
+      }, 30_000),
+      execRoute('POST', DISMISS_RE, async (exec, request, sessionId) => {
+        const match = DISMISS_RE.exec(request.url.pathname);
+        if (!match) return missing();
+        const body = exactKeys(await request.readJson(), ['requestId'], ['note']);
+        return ok(await exec.dismissPosition({
+          requestId: requireRequestId(body.requestId),
+          positionId: match[1]!,
+          note: body.note,
+        }, sessionId));
+      }),
+
+      // ---- 专用热钱包与有界授权 ----
+      execRoute('POST', `${EXEC_BASE}/wallet/setup`, async (exec, request) => {
+        return ok(await exec.setupWallet(await request.readJson()));
+      }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/wallet/rpc`, async (exec, request) => {
+        return ok(await exec.updateWalletRpc(await request.readJson()));
+      }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/wallet/reset`, async (exec, request) => {
+        return ok(await exec.resetWallet(await request.readJson()));
+      }),
+      execRoute('POST', `${EXEC_BASE}/wallet/approve`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'token', 'amount', 'confirmWallet']);
+        return ok(await exec.approveToken({
+          requestId: requireRequestId(body.requestId),
+          token: body.token,
+          amount: body.amount,
+          confirmWallet: body.confirmWallet,
+        }, sessionId));
+      }, 45_000),
     ],
-    fallbacks: [{ prefix: '/api/apyx/', handle: missing }],
+    fallbacks: [
+      { prefix: `${EXEC_BASE}/`, handle: request => { requireSession(request); return missing(); } },
+      { prefix: '/api/apyx/', handle: missing },
+    ],
   };
 }

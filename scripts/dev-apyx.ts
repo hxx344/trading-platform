@@ -4,12 +4,18 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { APYX_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
+import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
-import { apyxHttp } from '../src/apyx/http.ts';
+import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
 import { createApyxStore } from '../src/apyx/store.ts';
+import type { AccountBinding, Instrument, Quote } from '../src/contracts.ts';
+import type { OrderReport, VenueConnector } from '../src/connector.ts';
+import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
+import { AbiCoder } from 'ethers';
 import { createExecutor } from '../src/executor.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
@@ -239,6 +245,95 @@ const feed = createApyxFeed({
 
 await feed.pollOnce();
 
+// 离线替身 CoW / 主网 RPC / Binance 连接器，供四页签浏览器端到端验收
+const cowOrders = new Map<string, CowRemoteOrder>();
+const devCow: CowClient = {
+  async postOrder(payload, expectedUid) {
+    cowOrders.set(expectedUid, {
+      uid: expectedUid, owner: payload.from, receiver: payload.receiver,
+      sellToken: payload.sellToken, buyToken: payload.buyToken,
+      sellAmount: payload.sellAmount, buyAmount: payload.buyAmount,
+      executedSellAmount: '0', executedBuyAmount: '0', executedSellAmountBeforeFees: '0', executedFeeAmount: '0',
+      validTo: payload.validTo, kind: payload.kind, status: 'open', creationDate: new Date().toISOString(),
+    });
+    return expectedUid;
+  },
+  async getOrder(uid) { return cowOrders.get(uid) ?? null; },
+  async listAccountOrders(owner) { return [...cowOrders.values()].filter(o => o.owner === owner.toLowerCase()); },
+  async cancelOrders(payload) {
+    for (const uid of payload.orderUids) {
+      const o = cowOrders.get(uid);
+      if (o && o.status === 'open') o.status = 'cancelled';
+    }
+  },
+};
+const coder = AbiCoder.defaultAbiCoder();
+const devRpc = (): RpcClient => {
+  const handle = (method: string, params: readonly unknown[]): unknown => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') return { number: '0x17d7840', timestamp: '0x6b49d200', baseFeePerGas: '0x3b9aca00', hash: '0x' + 'aa'.repeat(32) };
+    if (method === 'eth_getBalance') return '0x' + (150_000_000_000_000_000n).toString(16);
+    if (method === 'eth_getTransactionCount') return '0x2';
+    if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
+    if (method === 'eth_estimateGas') return '0xc350';
+    if (method === 'eth_sendRawTransaction') return '0x' + 'dd'.repeat(32);
+    if (method === 'eth_getTransactionReceipt') {
+      return { transactionHash: params[0], from: '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a', status: '0x1', blockNumber: '0x17d7840', blockHash: '0x' + 'aa'.repeat(32), gasUsed: '0xc350', effectiveGasPrice: '0x59682f00' };
+    }
+    if (method === 'eth_call') {
+      const callObj = params[0] as { to: string; data: string };
+      const to = callObj.to.toLowerCase();
+      const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === '0x70a08231') return coder.encode(['uint256'], [15_000_000_000n]);
+      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === '0x70a08231') return coder.encode(['uint256'], [0n]);
+      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === '0xdd62ed3e') return coder.encode(['uint256'], [5_000_000_000n]);
+      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === '0xdd62ed3e') return coder.encode(['uint256'], [5_000n * 10n ** 18n]);
+      if (to === COW_CONTRACTS.settlement.toLowerCase()) return coder.encode(['uint256'], [0n]);
+    }
+    return '0x0';
+  };
+  return {
+    async request(method, params) { return handle(method, params); },
+    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> { return calls.map(c => ({ ok: true as const, result: handle(c.method, c.params) })); },
+  };
+};
+const devBnBinding: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: 'dev-bn-1001', accountMode: 'standard', credentialVersion: 1 };
+const devBinance: VenueConnector = {
+  venue: 'binance',
+  capabilities: { transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, requestValidityMs: 10_000 },
+  async instrument(symbol): Promise<Instrument> {
+    return {
+      venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1',
+      tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '10000', maxMarketQuantity: '5000',
+      minNotional: '5', catalogVersion: 'dev-1', assetClass: 'equity',
+    };
+  },
+  async quote(symbol): Promise<Quote> {
+    const t = Date.now();
+    return { venue: 'binance', symbol, bid: '85.39', ask: '85.45', sourceTime: t, receivedAt: t, connectionGeneration: 1, sequence: 1, complete: true };
+  },
+  async account() { return { venue: 'binance', accountId: devBnBinding.accountId, positionModes: { STRCUSDT: 'one-way' }, positions: [], openOrders: [], receivedAt: Date.now() }; },
+  async nativePositions() { return { venue: 'binance', accountId: devBnBinding.accountId, positions: [], receivedAt: Date.now() }; },
+  async allOpenOrderSymbols() { return []; },
+  async place(_b, o, opts): Promise<OrderReport> {
+    opts.beforeSend();
+    return { clientOrderId: o.clientOrderId, remoteId: `dev-${Date.now()}`, symbol: o.symbol, side: o.side, quantity: o.quantity, filledQuantity: o.quantity, averagePrice: '85.40', status: 'filled', terminal: true, updatedAt: Date.now() };
+  },
+  async query() { return null; },
+  async cancel(_b, o): Promise<OrderReport> { return { clientOrderId: o.clientOrderId, remoteId: 'dev-c', symbol: o.symbol, side: o.side, quantity: o.quantity, filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: Date.now() }; },
+};
+
+const apyxExec = new ApyxExecEngine({
+  dataDir: dir,
+  getMonitorSnapshot: () => feed.view({ touch: false }),
+  binance: devBinance,
+  binanceBinding: devBnBinding,
+  cowClient: devCow,
+  createRpcClient: () => devRpc(),
+  log: () => {},
+});
+await apyxExec.tick();
+
 const run = runExecutor({
   executor,
   store,
@@ -247,13 +342,14 @@ const run = runExecutor({
   app,
   passes: ['jobs', 'transfers'],
   ...demoHttp(executor, {
-    modules: [apyxHttp({ view: opts => feed.view(opts), history: r => feed.history(r), refresh: s => feed.refreshNow(s) })],
+    modules: [apyxHttp({ view: opts => feed.view(opts), history: r => feed.history(r), refresh: s => feed.refreshNow(s), exec: apyxExec })],
     flags: { apyx: true },
   }),
-  startedMessage: `Apyx 监控预览（替身数据）已启动，数据目录 ${dir}`,
-  background: context => [feed.loop(context)],
-  onStopping: () => feed.shutdown(),
-  onStopped: () => { feed.close(); apyxStore.close(); },
+  tradeRequests: { apyx: apyxTradeRequests(apyxExec) },
+  startedMessage: `Apyx 监控与执行预览（替身数据）已启动，数据目录 ${dir}`,
+  background: context => [feed.loop(context), apyxExec.loop(context)],
+  onStopping: () => { feed.shutdown(); apyxExec.shutdown(); },
+  onStopped: async () => { await apyxExec.drain(); feed.close(); apyxStore.close(); },
 });
 
 let link = '';

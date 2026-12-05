@@ -5,6 +5,8 @@ export const ABI_SELECTORS = {
   totalSupply: '0x18160ddd',
   totalAssets: '0x01e1d114',
   balanceOf: '0x70a08231',
+  allowance: '0xdd62ed3e',
+  approve: '0x095ea7b3',
   convertToAssets: '0x07a2d13a',
   latestRoundData: '0xfeaf968c',
   getRoundData: '0x9a6fc8f5',

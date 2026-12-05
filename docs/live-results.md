@@ -416,3 +416,13 @@
 - **影子观测阶段**：确认直连 Binance `wss://fstream.binance.com/stream` `@bookTicker` 热订阅/退订在 35 币规模下的到达延迟与 24h 重连连续性；确认 Aster `/fapi/v1/exchangeInfo`、`24hr`、`premiumIndex` 与 50 档深度扫描耗时及真实权重消耗（预期常规 200–250/分钟，不挤占划转/ADL 配额）。
 - **L205 隔离实测**：复用 `oil` 的 Binance 账户时，确认外部已有持仓、普通/条件委托、执行器 `locks` 及活跃原生跨所规则标的均准确进入「被自动隔离 / 剔除的标的」清单，且原生跨所预览/启动/确认在同一标的被 `aster-wick` 占用时稳定返回 409。
 - **小额实盘端到端**：先将每档金额调低至 50–100 美元、总名义上限 500 美元启动实盘，核对 Aster 单向持仓预检、`GTX` `-5022` 拒单频次、真实接针成交后 `ORDER_TRADE_UPDATE` 推送延时与 Binance 同步对冲（PM `/papi/v1/um` 或标准 `/fapi/v1`）往返 P50/P90 及滑点，以及方案 A Aster `GTX reduceOnly` 回归平仓与超时降级双边 IOC 的真实成交表现。
+
+## 待实测：Apyx CoW Swap 实盘执行与 Binance STRCUSDT 自动对冲（apyx.md 第 6 节，v0.185.0）
+
+只在替身主网 RPC、替身 CoW OrderBook API、替身 Binance 连接器、ethers v6 签名逐字节对拍、本地替身预览与故障注入测试上验证过，尚未在真实以太坊主网热钱包与真实 Binance 账户上下单。部署后按以下清单用小额确认，结果回填本节与 [apyx.md](apyx.md) 第 6 节：
+
+- **24/7 理论 CR 与 Hyperliquid 公开兜底**：核实监控页「实时理论 CR」与 Apyx 官网 Redemption Value 的偏差，以及服务器在 Binance 公开接口受限或未开 `monitor.perpetual` 时正确展示 `Hyperliquid 公开`（`xyz:STRC` 1h 资金费）。
+- **热钱包与有界授权**：在 `#/apyx/wallet` 录入小额独立以太坊主网热钱包（确认 `apyx-wallet.json` 权限 `0600`）并配置稳定主网 RPC；对官方 `GPv2VaultRelayer` 发起一笔小额有界 `USDC` 授权与一次 `0` 撤销，核实 EIP-1559 Gas 估算、`checkApproveReceipt`（含 `eth_chainId` 与规范块校验）及链上授权余额刷新一致。
+- **Binance `STRCUSDT` 实盘合约规则与 L205**：在真实 `oil` Binance 账户（PM 或标准账户）下核实 `STRCUSDT` 的真实 `exchangeInfo`（`tickSize`、`quantityStep`、`minQuantity`、`minNotional`、`contractType`）与 `bookTicker` 点差，以及 `nativePositions` / `allOpenOrderSymbols` 与 `native-spread`、`aster-wick` 的双向 L205 隔离。
+- **CoW 主网限价单挂单、改价与撤单**：先以极深折价（如 `-15%`，单档 `$500`）启动实盘观察 2–3 轮 180s 短有效期滚动挂单，核实 CoW API 接受 EIP-712 `GPv2Order` 与 `OrderCancellations` 批量零 Gas 撤单、30s 保护窗内不双挂、到期后 `validTo + 60s` 链上 `GPv2Settlement.filledAmount` 核验正常。
+- **小额实盘闭环**：实盘成交一笔后核对 CoW 正盈余全额入仓、Binance `STRCUSDT` 自动开空对冲成交价与滑点，以及回归或手动退出 `apxUSD → USDC` 卖单成交后的 `reduceOnly` 自动平空与已实现盈亏统计。

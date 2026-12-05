@@ -23,6 +23,8 @@ test('ABI_SELECTORS 与 ethers.id 逐字节一致', () => {
     totalSupply: 'totalSupply()',
     totalAssets: 'totalAssets()',
     balanceOf: 'balanceOf(address)',
+    allowance: 'allowance(address,address)',
+    approve: 'approve(address,uint256)',
     convertToAssets: 'convertToAssets(uint256)',
     latestRoundData: 'latestRoundData()',
     getRoundData: 'getRoundData(uint80)',

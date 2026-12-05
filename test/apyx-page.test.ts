@@ -10,6 +10,9 @@ import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, validateApyxExecConfig } from '../src/apyx/exec-types.ts';
+import { configToDraft, validateConfigDraft } from '../web/src/apyx-exec-form.ts';
+import { parseRoute } from '../web/src/route-parse.ts';
 import {
   buildMorphoPlotData,
   buildPricePlotData,
@@ -217,7 +220,7 @@ test('真实 HTTP 宿主集成：ReadViewCache 204 协商、会话/CSRF 鉴权�
     staleAfterMs: 180_000, stale: false, pollIntervalMs: 30_000, activeViewer: true,
     sources: { rpc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, morpho: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, strc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' } },
     storage: { persisted: false, degraded: false, error: null, oracleRounds: 1, sampleCount: 1, backfillState: 'done', oldestOracleAt: 1, latestOracleAt: 1, oldestSampleAt: 1, latestSampleAt: 1 },
-    protocol: { apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80, cappedCr: 0.89, cappedCrRoundId: '1', cappedCrUpdatedAt: 1, cappedCrOffHours: false, strcOracleUsd: 87, strcOracleUpdatedAt: 1, apyOfficialNavUsd: 1.3, estimatedLiveCr: null, estimatedLiveBeta: 0.8 },
+    protocol: { apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80, cappedCr: 0.89, cappedCrRoundId: '1', cappedCrUpdatedAt: 1, cappedCrOffHours: false, cappedCrAtCap: false, strcOracleUsd: 87, strcOracleUpdatedAt: 1, apyOfficialNavUsd: 1.3, estimatedLiveCr: 0.89, estimatedLiveBeta: 0.8 },
     ratios: { apxToCr: 0.95, apxToCrDiscountPct: -5, zone: 'stress', apxToEstimatedCr: null, apxToEstimatedCrDiscountPct: null, apyToVault: 0.98, apyToVaultDiscountPct: -2, apyImpliedUsd: 1.23, apyToOfficialNav: 0.94, apyToOfficialNavDiscountPct: -6, apxToStrc100: 0.97, apxToStrc100DiscountPct: -3, reversionToMedianPct: 3.8 },
     reference: APYX_REFERENCE,
     curves: {
@@ -271,4 +274,20 @@ test('真实 HTTP 宿主集成：ReadViewCache 204 协商、会话/CSRF 鉴权�
   assert.equal((await fetch(`${base}/api/apyx/history?range=7d`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
   assert.equal((await fetch(`${base}/api/apyx/history?range=7d&extra=1`, { headers: { authorization: `Bearer ${token}` } })).status, 403);
   assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+});
+
+test('Apyx 四页签路由解析与前后端配置表单校验一致性', () => {
+  assert.deepEqual(parseRoute('#/apyx'), { page: 'apyx', tab: 'monitor' });
+  assert.deepEqual(parseRoute('#/apyx/trade'), { page: 'apyx', tab: 'trade' });
+  assert.deepEqual(parseRoute('#/apyx/wallet'), { page: 'apyx', tab: 'wallet' });
+  assert.deepEqual(parseRoute('#/apyx/history'), { page: 'apyx', tab: 'history' });
+
+  const draft = configToDraft(DEFAULT_APYX_EXEC_CONFIG);
+  const parsed = validateConfigDraft(draft);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(validateApyxExecConfig(parsed.config), DEFAULT_APYX_EXEC_CONFIG);
+  }
+  const badDraft = { ...draft, tiers: [{ discountPct: '7.9', amountUsdc: '500', enabled: true }] };
+  assert.equal(validateConfigDraft(badDraft).ok, false);
 });

@@ -1,13 +1,28 @@
-// Apyx 独立监控页（#/apyx，docs/apyx.md）：
-// 聚焦 apxUSD / apyUSD 相对官方 Capped CR 与金库净值的脱锚比率、Curve 两池深度滑点、
-// Morpho Blue 0% 闪电贷额度与核心借贷池利用率/利率，以及 STRC 永续对照与休市参考锚。
+// Apyx 独立监控与 CoW Swap 实盘执行页（#/apyx，docs/apyx.md）：
+// - 行情监控（#/apyx）：聚焦 apxUSD / apyUSD 脱锚比率、全天候实时理论 CR（β=0.80）、Curve 池深与 Morpho 闪电贷；
+// - CoW 执行与对冲（#/apyx/trade）：以太坊主网 apxUSD/USDC 动态限价单 + Binance STRCUSDT 自动对冲；
+// - 热钱包与授权（#/apyx/wallet）：专用主网热钱包、自定义 RPC 与 GPv2VaultRelayer 有界授权；
+// - 成交记录（#/apyx/history）：已平仓交易与 STRC 对冲明细复合分页。
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
-import { APYX_CONTRACTS } from '../../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
 import { ApyxCharts } from './ApyxCharts.tsx';
+import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
+import { ApyxTradeTab } from './ApyxTradeTab.tsx';
+import { ApyxWalletTab } from './ApyxWalletTab.tsx';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
+import {
+  APYX_EXEC_BASE,
+  APYX_TABS,
+  apyxHref,
+  EXEC_STATUS_LABELS,
+  EXEC_STATUS_TONES,
+  type ApyxTab,
+} from './apyx-exec-form.ts';
 import {
   APYX_HISTORY_PATH,
   APYX_HISTORY_POLL_MS,
@@ -101,7 +116,7 @@ function CurvePoolCard({ pool }: { pool: CurvePoolMetrics }) {
   </div>;
 }
 
-export function ApyxPage({ onExpired }: { onExpired: () => void }) {
+export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => void }) {
   const [range, setRange] = useState<ApyxHistoryRange>('7d');
   const [chartTab, setChartTab] = useState<ApyxChartTab>('ratios');
   const [refreshing, setRefreshing] = useState(false);
@@ -120,9 +135,16 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
   });
 
   const histLive = useLiveResource<ApyxHistoryView>(`${APYX_HISTORY_PATH}?range=${range}`, {
-    intervalMs: APYX_HISTORY_POLL_MS,
+    intervalMs: tab === 'monitor' ? APYX_HISTORY_POLL_MS : null,
     timeoutMs: APYX_READ_TIMEOUT_MS,
+    enabled: tab === 'monitor',
     parse: parseApyxHistory,
+    onExpired,
+  });
+
+  const execLive = useLiveResource<ApyxExecStateView>(`${APYX_EXEC_BASE}/state`, {
+    intervalMs: tab === 'trade' || tab === 'wallet' ? 4_000 : 15_000,
+    timeoutMs: 10_000,
     onExpired,
   });
 
@@ -161,7 +183,7 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
     }
   }, [refreshing, live, histLive, onExpired]);
 
-  if (!live.data) {
+  if (tab === 'monitor' && !live.data) {
     if (live.status === 'error' || live.status === 'offline') {
       return <StatePanel kind="error" title="无法读取 Apyx 监控数据" detail={live.error?.message ?? '网络离线'}>
         <button type="button" className="button secondary" onClick={() => void live.refresh()}>重试</button>
@@ -171,41 +193,57 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
   }
 
   const snap = live.data;
+  const execState = execLive.data;
   const now = Date.now();
-  const zone = zoneMeta(snap.ratios.zone);
-  const maxMorphoUtil = snap.morpho.markets.reduce<number | null>(
-    (acc, m) => (m.utilization !== null && (acc === null || m.utilization > acc) ? m.utilization : acc),
-    null,
-  );
-  const morphoHasFallback = snap.morpho.markets.some(m => m.source === 'onchain_fallback');
+  const zone = zoneMeta(snap?.ratios.zone ?? 'unknown');
+  const maxMorphoUtil = snap
+    ? snap.morpho.markets.reduce<number | null>(
+      (acc, m) => (m.utilization !== null && (acc === null || m.utilization > acc) ? m.utilization : acc),
+      null,
+    )
+    : null;
+  const morphoHasFallback = Boolean(snap?.morpho.markets.some(m => m.source === 'onchain_fallback'));
 
-  return <section className="panel apyx-panel" aria-label="Apyx 监控" data-apyx>
+  return <section className="panel apyx-panel" aria-label="Apyx 监控与执行" data-apyx>
     <div className="section-head apyx-head">
       <div>
-        <h2>Apyx 监控（apxUSD · apyUSD · Morpho）</h2>
+        <h2>Apyx（apxUSD · apyUSD · CoW Swap 执行）</h2>
         <p className="apyx-subtitle">
-          主锚为以太坊链上 Accountable × Chainlink 封顶抵押率（Capped CR），<code>STRC/100</code> 与休市估算仅作对照参考。
+          主锚为以太坊链上 Accountable × Chainlink 封顶抵押率（Capped CR），全天候叠加 STRC 永续实时理论 CR（β=0.80，不覆盖官方 CR）；实盘仅在 <code>apxUSD/USDC</code> 挂 CoW 限价单并对冲 Binance <code>STRCUSDT</code>。
         </p>
       </div>
       <div className="apyx-head-right">
-        <div className="apyx-health-strip" role="status" aria-label="数据源状态">
-          <span className={`apyx-pill ${snap.sources.rpc.ok && !snap.stale ? 'ok' : 'err'}`}>
-            ETH RPC {snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}
-          </span>
-          <span className={`apyx-pill ${snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok'}`}>
-            预言机 {snap.protocol.cappedCr === null ? '无数据' : snap.protocol.cappedCrOffHours ? '美股休市' : '活跃'}
-          </span>
-          <span className={`apyx-pill ${snap.sources.morpho.ok ? (morphoHasFallback ? 'warn' : 'ok') : 'err'}`}>
-            Morpho {snap.sources.morpho.ok ? (morphoHasFallback ? '链上兜底' : '正常') : '异常'}
-          </span>
-          <span className={`apyx-pill ${snap.sources.strc.ok ? 'ok' : snap.sources.strc.error ? 'err' : 'muted'}`}>
-            STRC {snap.sources.strc.ok
-              ? (snap.strc.source === 'monitor' ? '复用监控' : snap.strc.source === 'binance_public' ? 'Binance 公开' : '正常')
-              : (snap.sources.strc.error ? '异常' : '未接入')}
-          </span>
-          <span className={`apyx-pill ${snap.storage.degraded ? 'warn' : snap.storage.persisted ? 'ok' : 'muted'}`}>
-            历史库 {snap.storage.degraded ? '内存降级' : snap.storage.persisted ? 'SQLite' : '内存中'}
-          </span>
+        <div className="apyx-health-strip" role="status" aria-label="数据源与执行状态">
+          {execState ? (
+            <span className={`apyx-pill ${EXEC_STATUS_TONES[execState.status]}`}>
+              执行 {EXEC_STATUS_LABELS[execState.status]}（{execState.mode === 'live' ? '实盘' : '观察'}）
+            </span>
+          ) : null}
+          {snap ? <>
+            <span className={`apyx-pill ${snap.sources.rpc.ok && !snap.stale ? 'ok' : 'err'}`}>
+              ETH RPC {snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}
+            </span>
+            <span className={`apyx-pill ${snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok'}`}>
+              预言机 {snap.protocol.cappedCr === null ? '无数据' : snap.protocol.cappedCrOffHours ? '美股休市' : '活跃'}
+            </span>
+            <span className={`apyx-pill ${snap.sources.morpho.ok ? (morphoHasFallback ? 'warn' : 'ok') : 'err'}`}>
+              Morpho {snap.sources.morpho.ok ? (morphoHasFallback ? '链上兜底' : '正常') : '异常'}
+            </span>
+            <span className={`apyx-pill ${snap.sources.strc.ok ? 'ok' : snap.sources.strc.error ? 'err' : 'muted'}`}>
+              STRC {snap.sources.strc.ok
+                ? (snap.strc.source === 'monitor'
+                  ? '复用监控'
+                  : snap.strc.source === 'binance_public'
+                    ? 'Binance 公开'
+                    : snap.strc.source === 'hyperliquid_public'
+                      ? 'Hyperliquid 公开'
+                      : '正常')
+                : (snap.sources.strc.error ? '异常' : '未接入')}
+            </span>
+            <span className={`apyx-pill ${snap.storage.degraded ? 'warn' : snap.storage.persisted ? 'ok' : 'muted'}`}>
+              历史库 {snap.storage.degraded ? '内存降级' : snap.storage.persisted ? 'SQLite' : '内存中'}
+            </span>
+          </> : null}
         </div>
         <button
           type="button"
@@ -219,6 +257,36 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
       </div>
     </div>
 
+    <nav className="apyx-nav-tabs" aria-label="Apyx 功能页签">
+      {APYX_TABS.map(item => (
+        <a key={item.id} href={apyxHref(item.id)} className="apyx-nav-tab" aria-current={tab === item.id ? 'page' : undefined}>
+          {item.label}
+        </a>
+      ))}
+    </nav>
+
+    <DomainTradeRecovery domain="apyx" onAcknowledged={() => { void execLive.refresh(); }} />
+
+    {tab === 'trade' ? (
+      execState ? (
+        <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
+      ) : execLive.status === 'error' || execLive.status === 'offline' ? (
+        <StatePanel kind="error" title="无法读取 Apyx 执行状态" detail={execLive.error?.message ?? '执行面不可用或网络离线'}>
+          <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
+        </StatePanel>
+      ) : <StatePanel kind="loading" title="正在加载 Apyx CoW 执行状态…" />
+    ) : tab === 'wallet' ? (
+      execState ? (
+        <ApyxWalletTab state={execState} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
+      ) : execLive.status === 'error' || execLive.status === 'offline' ? (
+        <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
+          <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
+        </StatePanel>
+      ) : <StatePanel kind="loading" title="正在加载热钱包与授权状态…" />
+    ) : tab === 'history' ? (
+      <ApyxHistoryTab onExpired={onExpired} />
+    ) : snap ? <>
+
     {live.error ? <p className="panel-note err">页面轮询失败：{live.error.message}（停留在 {clock(live.receivedAt)}）</p> : null}
     {refreshNote ? <p className="panel-note">{refreshNote}</p> : null}
     {snap.stale ? <p className="panel-note err">链上快照已过期（最近成功：{fmtAge(snap.sources.rpc.at, now)}），请核查 RPC 状态或稍后重试。</p> : null}
@@ -230,8 +298,13 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
       <p className="panel-note">
         Chainlink Capped CR 距上次更新已 {fmtAge(snap.protocol.cappedCrUpdatedAt, now)}（通常为美股休市/周末暂停喂价）。
         {snap.protocol.estimatedLiveCr !== null
-          ? ` 按 STRC 永续现价与经验 β=${snap.protocol.estimatedLiveBeta.toFixed(2)} 推算休市参考锚为 ${fmtRatio(snap.protocol.estimatedLiveCr)}（对应比率 ${fmtRatio(snap.ratios.apxToEstimatedCr)}，不覆盖官方 CR）。`
-          : ' 暂缺新鲜 STRC 永续价格，休市参考锚未计算。'}
+          ? ` 全天候实时理论 CR（β=${snap.protocol.estimatedLiveBeta.toFixed(2)}）为 ${fmtRatio(snap.protocol.estimatedLiveCr, 5)}（对应 apxUSD / 理论 CR ${fmtRatio(snap.ratios.apxToEstimatedCr)}，折价 ${fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}，不覆盖官方 CR）。`
+          : ' 暂缺新鲜 STRC 永续价格，实时理论 CR 暂未计算。'}
+      </p>
+    ) : null}
+    {snap.protocol.cappedCrAtCap ? (
+      <p className="panel-note">
+        提示：官方链上 Capped CR 当前处于 1.00 封顶区间（真实超额抵押率可能高于 1.00），据此向下折算的实时理论 CR 偏保守。
       </p>
     ) : null}
 
@@ -249,12 +322,12 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
 
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>apxUSD 现货 / 链上 CR</span>
-          <span className="apyx-kpi-tag">点差 {fmtBps(snap.curves.apxUsdc.spotSpreadBps)}</span>
+          <span>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</span>
+          <span className="apyx-kpi-tag">STRC vs 预言机 {fmtSignedPct(snap.strc.perpVsOraclePct)}</span>
         </div>
-        <strong className="num">{fmtUsdPrice(snap.curves.apxUsdc.spotMidPrice)} / {fmtRatio(snap.protocol.cappedCr)}</strong>
+        <strong className="num">{fmtRatio(snap.protocol.estimatedLiveCr, 5)} / {fmtRatio(snap.ratios.apxToEstimatedCr)}</strong>
         <small>
-          CR 更新 {fmtAge(snap.protocol.cappedCrUpdatedAt, now)} · 轮询 {Math.round(snap.pollIntervalMs / 1000)}s
+          apxUSD / 理论 CR 折价 {fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)} · 官方 CR {fmtRatio(snap.protocol.cappedCr, 5)}（{fmtAge(snap.protocol.cappedCrUpdatedAt, now)}）
         </small>
       </div>
 
@@ -311,8 +384,12 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
             <div><dt>理论 apyUSD 官方净值</dt><dd className="num">{fmtUsdPrice(snap.protocol.apyOfficialNavUsd)}</dd></div>
             <div><dt>Chainlink STRC / USD</dt><dd className="num">{fmtUsdPrice(snap.protocol.strcOracleUsd, 2)}（{fmtAge(snap.protocol.strcOracleUpdatedAt, now)}）</dd></div>
             <div>
-              <dt>休市参考估算 CR（β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</dt>
-              <dd className="num">{snap.protocol.estimatedLiveCr !== null ? fmtRatio(snap.protocol.estimatedLiveCr, 6) : '仅休市且有永续价时显示'}</dd>
+              <dt>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</dt>
+              <dd className="num">
+                {snap.protocol.estimatedLiveCr !== null
+                  ? `${fmtRatio(snap.protocol.estimatedLiveCr, 6)}（STRC ${fmtSignedPct(snap.strc.perpVsOraclePct)}）`
+                  : '暂缺新鲜 STRC 永续报价'}
+              </dd>
             </div>
           </dl>
         </section>
@@ -340,7 +417,7 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
                   </td>
                 </tr>
                 <tr>
-                  <td>apxUSD / 休市估算锚<small className="apyx-cell-sub">美股休市参考（不覆盖主锚）</small></td>
+                  <td>apxUSD / 实时理论 CR<small className="apyx-cell-sub">全天候按 STRC 永续折算（β=0.80，不覆盖官方 CR）</small></td>
                   <td className="num">{fmtRatio(snap.ratios.apxToEstimatedCr)}</td>
                   <td className="num">{fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}</td>
                 </tr>
@@ -521,9 +598,12 @@ export function ApyxPage({ onExpired }: { onExpired: () => void }) {
             <div><dt>Curve apyUSD / apxUSD</dt><dd className="apyx-mono">{APYX_CONTRACTS.curveApyApx}</dd></div>
             <div><dt>Morpho Blue 单例</dt><dd className="apyx-mono">{APYX_CONTRACTS.morphoBlue}</dd></div>
             <div><dt>Multicall3</dt><dd className="apyx-mono">{APYX_CONTRACTS.multicall3}</dd></div>
+            <div><dt>CoW GPv2Settlement</dt><dd className="apyx-mono">{COW_CONTRACTS.settlement}</dd></div>
+            <div><dt>CoW GPv2VaultRelayer</dt><dd className="apyx-mono">{COW_CONTRACTS.vaultRelayer}</dd></div>
           </dl>
         </div>
       </details>
     </div>
+    </> : null}
   </section>;
 }

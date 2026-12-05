@@ -13,6 +13,17 @@ export const APYX_CONTRACTS = {
   multicall3: '0xcA11bde05977b3631167028862bE2a173976CA11',
 } as const;
 
+/** 以太坊主网 CoW Protocol (Gnosis Protocol v2) 官方核心合约与 API（硬编码白名单，docs/apyx.md 第 6 节）。 */
+export const ETH_MAINNET_CHAIN_ID = 1n;
+export const COW_CONTRACTS = {
+  settlement: '0x9008D19f58AAbD9eD0D60971565AA8510560ab41',
+  vaultRelayer: '0xC92E8bdf79f0507f65a392b0ab4667716BFE0110',
+} as const;
+export const COW_API_BASE = 'https://api.cow.fi/mainnet';
+export const APYX_WALLET_FILE = 'apyx-wallet.json';
+export const APYX_EXEC_DB_FILE = 'apyx-exec.sqlite';
+export const APYX_HEDGE_SYMBOL = 'STRCUSDT';
+
 export const APYX_DECIMALS = {
   apxUsd: 18,
   apyUsd: 18,
@@ -84,6 +95,17 @@ export function rpcEndpointLabel(url: string, isCustom = false): string {
   } catch {
     return 'rpc';
   }
+}
+
+/** 校验用户录入的主网 RPC URL：允许 https，或本机/内网/Tailscale 自建节点的 http，严禁携带账号密码或 hash。 */
+export function validEthRpcUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) return false;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
+  return parsed.protocol === 'http:'
+    && /^(localhost|127\.0\.0\.1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)$/.test(parsed.hostname);
 }
 
 /**

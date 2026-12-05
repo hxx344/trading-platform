@@ -5,7 +5,7 @@ import {
 import { api } from './api.ts';
 import { newRequestId } from './request-ids.ts';
 
-type Domain = Extract<TradeRequestDomain, 'aster-gtx' | 'aster-wick' | 'options' | 'ondo' | 'mev'>;
+type Domain = Extract<TradeRequestDomain, 'aster-gtx' | 'aster-wick' | 'apyx' | 'options' | 'ondo' | 'mev'>;
 export type PendingDomainRequest = {
   operation: string; requestId: string; stopTarget?: string; previewId?: string; retained?: boolean; volatile?: boolean;
 };

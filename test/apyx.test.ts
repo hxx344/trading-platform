@@ -349,8 +349,8 @@ test('Feed 休市参考锚分离、Chainlink phase 边界回填与手动刷新 1
   assert.deepEqual(buildPreviousOracleRoundIds(roundAt3, 50), [(2n << 64n) | 2n, (2n << 64n) | 1n]);
   assert.deepEqual(buildPreviousOracleRoundIds((2n << 64n) | 1n, 50), []);
 
-  // 休市估算参考锚（β=0.80）仅在 offHours 时生效且封顶 1.0
-  assert.equal(computeOffHoursAnchor(0.8884, 87.1, 87.1, false), null);
+  // 全天候实时理论 CR（β=0.80）：盘中与休市均可算且上限封顶 1.0，不覆盖官方链上 CR
+  assert.equal(computeOffHoursAnchor(0.8884, 87.1, 87.1, false), 0.8884);
   const estDown = computeOffHoursAnchor(0.8884, 87.1, 82.745, true, 0.8); // STRC -5% -> CR -4%
   assert.ok(estDown !== null && estDown < 0.8884 && estDown > 0.84);
   assert.equal(computeOffHoursAnchor(0.99, 87.1, 100, true, 0.8), 1.0);

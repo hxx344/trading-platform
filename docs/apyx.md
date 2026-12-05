@@ -37,13 +37,13 @@
 
 - **公开 RPC 故障转移**：内置公开以太坊 RPC 列表（`ethereum-rpc.publicnode.com`、`eth.llamarpc.com`、`1rpc.io/eth`、`eth.drpc.org`），支持通过环境变量 `APYX_ETH_RPC_URL`（仅允许 `https://`）指定首选节点；错误文案脱敏不暴露自定义 URL。单节点超时 8 秒，429/5xx 进入冷却并顺延切换。
 - **Morpho Blue 公开 GraphQL（`https://blue-api.morpho.org/graphql`）**：拉取以太坊主网抵押品或借贷资产命中 `apxUSD`/`apyUSD` 的全部市场，按 `marketId` 去重，提供 `borrowApy`/`supplyApy`、预言机价与新市场发现；请求失败时降级使用同区块直读的链上 `Morpho.market(bytes32)` 数据，不阻断主视图。
-- **STRC 永续合约对照**：优先复用本服务已运行的 `monitor.perpetual` 中 `STRC` 实时报价（核对盘口 60 秒、资金费 5 分钟新鲜度）；未配置行情监控时公开读取 Binance `STRCUSDT`（`premiumIndex` + 10 分钟缓存 `fundingInfo`，缺失时拒绝猜测 8h 周期；418/429 冷却、451 地域受限优雅降级）。
+- **STRC 永续合约对照**：优先复用本服务已运行的 `monitor.perpetual` 中 `STRC` 实时报价（核对盘口 60 秒、资金费 5 分钟新鲜度）；未配置行情监控时先公开读取 Binance `STRCUSDT`（`premiumIndex` + 10 分钟缓存 `fundingInfo`，缺失时拒绝猜测 8h 周期；418/429 冷却、451 地域受限优雅降级），Binance 不可用或 451 时只读回落至 Hyperliquid 公开 `POST https://api.hyperliquid.xyz/info`（`{"type":"metaAndAssetCtxs","dex":"xyz"}`）读取 `xyz:STRC` `markPx`/`midPx` 与 1h `funding`。**实盘自动对冲严格只采信 `oil` Binance 执行连接器自身新鲜盘口**，绝不用 Hyperliquid 公开回落替代实盘对冲盘口。
 
 ### 2.2 核心比率与口径说明
 
 - **`apxUSD / 链上 CR`**（核心脱锚比率）：`apxUSD 现货中间价 / Capped CR`（`apxUsdc.spotMidPrice / cappedCr`）。
   - 历史参考带（2026-07-30 至 12-05，128 天实证）：平稳期中位数 **`0.9896`**、全期中位数 **`0.9865`**、压力期中位数 **`0.9775`**、P5 极端线 **`0.9432`**；`≤ 0.94` 标为高关注接针区。
-- **`apxUSD / 休市估算实时锚（β=0.80）`**：当链上 CR 预言机超过 2 小时未更新（美股休市或周末）且存在有效 STRC 永续现价与 Chainlink `STRC/USD` 基价时，额外给出 `CR × (1 + 0.80 × (STRC_perp / STRC_oracle − 1))` 作为休市参考估算，**不覆盖**官方链上 CR 与主脱锚比率。
+- **`apxUSD / 实时理论 CR（β=0.80）`**：只要存在有效 Chainlink `Capped CR`、Chainlink `STRC/USD` 基价与新鲜 STRC 永续现价，即**全天候 24/7** 按 `clamp(CR × (1 + 0.80 × (STRC_perp / STRC_oracle − 1)), 0, 1.0)` 实时折算理论赎回净值（`β = 0.80` 对应 Apyx 官网约 78.53% STRC / 21.31% 现金储备结构），并单独展示 `apxUSD / 实时理论 CR` 脱锚折价与 STRC 相对预言机涨跌幅，**绝不覆盖**官方链上 `Capped CR`；当 `Capped CR ≥ 0.9999`（`cappedCrAtCap`）时提示官方 CR 已受 1.00 封顶约束，向下折算属保守估计。
 - **`apyUSD 市场汇率 / 金库净值`**：`Curve(apyUSD/apxUSD) / convertToAssets(1e18)`，反映因 20 天解锁冷却期导致的二级市场折溢价。
 - **`apyUSD 隐含美元价 / 官方 NAV`**：`(Curve_apyUSD_in_apx × Curve_apxUSD_in_USDC) / (CR × convertToAssets(1e18))`，反映 `apyUSD` 相对底层官方净值的综合折价。
 - **`apxUSD / (STRC / 100)`**：对照指标，仅用于观察现金缓冲阻尼与 STRC 对冲基差。
@@ -67,12 +67,59 @@
   - 顶部状态胶囊 + 4 格核心 KPI + 3 视图 `SvgPlot` 历史走势（核心比率 / 链上 CR 全历史与价格对照 / Morpho 利用率与借款 APY）+ 协议预言机与比率对照双栏 + Curve 双池滑点梯队表 + Morpho 借贷池与闪电贷上限 + STRC 多所永续对照 + 折叠合约与口径说明。
   - 本地离线替身预览：`pnpm build:web; node scripts/dev-apyx.ts --port 4739`。
 
-## 5 验证记录
+## 5 只读监控验证记录（v0.182.0）
 
-- **本机验证（Windows）**：
-  - TypeScript 全量检查（`tsc -p tsconfig.json`、`tsc -p web/tsconfig.json`）与 Vite 生产构建（`pnpm build:web`）通过；
-  - 组件指纹核查（`node deploy/component-digests.mjs .`）：`src/apyx/*` 与 `src/service/apyx.ts` 仅归属 `executor`，未改动 `market`/`control`/`dex` 指纹；
-  - 单元测试：`test/apyx-abi.test.ts`（13 个选择器及 `aggregate3`/`RoundData`/`MorphoMarket` 与 `ethers` 逐字节校验）、`test/apyx.test.ts`（RPC 429 故障切换与脱敏、`$500k` revert、`coins()` 失配、Morpho GraphQL 降级链上兜底、STRC 监控复用与 Binance 451/缺周期、SQLite L214 重启单调与损坏库降级、STRC/Morpho 过期不污染历史、Chainlink 多批/中断/空批续做、空闲 0–30s 唤醒）、`test/apyx-page.test.ts`（图表长窗口动态断线、价格图严格有序无折返与横轴钳制、真实 `createExecutorServer` + `ReadViewCache` 204 + CSRF + 只读令牌 `public` 边界与 `touch: false`）、`test/architecture.test.ts`、`test/read-view.test.ts`、`test/workspace-nav.test.ts`、`web/test/api.test.mjs`、`test/read-token.test.ts`（白名单）与 `test/executor-modules.test.ts` 全部通过；
-  - 双视口浏览器验收（`node scripts/dev-apyx.ts --port 4739`）：`1280×800` 与 `390×844` 均零横向溢出、零 console/pageerror/CSP 报错、零非 tooltip 内联 `[style]`，7 大区块、三组 `SvgPlot` 曲线与五档区间、悬停提示、双击刷新冷却和折叠合约清单均核验通过。
-- **独立审查**：详见 [2026-12-05-apyx.md](reviews/2026-12-05-apyx.md)。
-- **未在本机运行（交由 Linux CI 与线上核验）**：全量 `pnpm test` 与 Ubuntu `deploy/test-install.sh` / systemd 验收，以及生产服务器长期运行下的 90 天 `apyx.sqlite` 体积与真实公网 RPC 连续稳定性。
+- **本机验证（Windows）**：TypeScript 全量检查、Vite 生产构建、`deploy/component-digests.mjs` 指纹隔离（仅 `executor`）、`test/apyx-abi.test.ts`、`test/apyx.test.ts`、`test/apyx-page.test.ts`、边界回归及 1280×800 / 390×844 双视口浏览器验收通过；独立审查见 [2026-12-05-apyx.md](reviews/2026-12-05-apyx.md)。
+
+## 6 以太坊主网 CoW Swap 动态限价单 + Binance STRCUSDT 自动对冲（R3）
+
+### 6.1 R3 变更前对齐
+
+- **风险定级**：**R3（高风险）** — 新增以太坊主网专用热钱包私钥存储与 EIP-1559 链上 ERC-20 `approve` 交易发送、CoW Protocol 链下 EIP-712 限价单签名与撤单、复用 `oil` Binance 永续账户自动开平 `STRCUSDT` 空单、独立执行状态库 `apyx-exec.sqlite` 与交易回执域 `'apyx'`。
+- **用户可见变化**：
+  - 「Apyx 监控」（`#/apyx`）升级为四页签工作台：**行情监控**（`#/apyx`，原有只读面板完整保留，并常驻显示 24/7 实时理论 CR 与 `cappedCrAtCap` 提示）、**CoW 执行与对冲**（`#/apyx/trade`）、**热钱包与授权**（`#/apyx/wallet`）、**成交记录**（`#/apyx/history`）。
+  - 交易标的固定为以太坊主网 **`apxUSD / USDC`**；默认支持**观察模式**与**实盘模式**，冷启动始终 `stopped`，实盘须通过全套预检与二次确认方可启动。
+  - 页面内录入专用主网热钱包（`apyx-wallet.json`，`0o600` 原子替换），支持有界 ERC-20 授权/撤销（仅允许授权官方 `GPv2VaultRelayer`），拒绝与 ASTER / MEV 共用私钥。
+  - CoW 买单成交后，按实际成交 `apxUSD` 增量自动在复用的 `oil` Binance 账户做空 `STRCUSDT` 对冲（默认对冲比率 `0.80`，反映约 20% 现金缓冲阻尼，可调 `0.50–1.00`）；价格回归目标区间、超时或手动强平时，挂出 CoW `apxUSD → USDC` 卖单，成交后自动 `reduceOnly` 平清对应 Binance 空单。
+  - 新增飞书告警分组「Apyx 脱锚执行」（`apyx-fault` / `apyx-progress`）与统一交易回执域 `'apyx'`（`/api/trade-requests/v1/*`）。
+- **影响面**：
+  - 新增后端模块：`src/apyx/cow-eip712.ts`、`src/apyx/cow-client.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-types.ts`、`src/apyx/exec-store.ts`、`src/apyx/hedger.ts`、`src/apyx/exec-engine.ts`。
+  - 扩展既有文件：`src/apyx/contracts.ts`、`src/apyx/abi.ts`、`src/apyx/model.ts`、`src/apyx/strc.ts`、`src/apyx/feed.ts`、`src/apyx/http.ts`、`src/service/apyx.ts`、`src/service/mev.ts`、`src/service/feishu-alerts.ts`、`src/service/independent-trade-requests.ts`、`src/trade-request.ts`、`src/service/main.ts`、`web/src/ApyxPage.tsx`、`web/src/route-parse.ts`、`web/src/App.tsx`、`web/src/domain-trade-requests.ts`、`web/src/DomainTradeRecovery.tsx`、`web/src/styles.css`、`scripts/dev-apyx.ts`。
+  - 新增前端文件：`web/src/apyx-exec-form.ts`、`web/src/ApyxTradeTab.tsx`、`web/src/ApyxWalletTab.tsx`、`web/src/ApyxHistoryTab.tsx`。
+  - **明确不改**：主库 `executor-live.sqlite`、只读库 `apyx.sqlite` 结构、`config.json` / `secrets.json` 格式、`deploy/install.sh` 与 systemd 单元、`src/market/*`、`src/dex/*`、`src/control/*`、`package.json` 运行时零依赖；只读令牌 `public` 白名单仅保持 `/api/apyx` 与 `/api/apyx/history`，`/api/apyx/exec/*` 一律 403 拒绝只读令牌。
+- **失败处置与回滚基线**：
+  - **fail-closed 原则**：以太坊主网 RPC 过期、Chainlink CR 过期/单轮骤降/低于下限、美股休市时 STRC 报价过期、STRC 短时急跌、CoW API 连续失败、Binance L205 冲突或 `apyx-exec.sqlite` 异常，均立即冻结开新买单并按级别撤销活动开仓单、进入 `halted` 并推送飞书告警；暂停/停机期间持续核对未到期 CoW 挂单防止撤单竞态晚成交遗漏对冲。
+  - **回滚版本**：**`v0.184.1`**（`sudo bash install.sh --version v0.184.1`）。回滚前在 `#/apyx/trade` 点击「急停全撤」并等待在途 CoW 挂单过期结清、平清 `apxUSD` 与 `STRCUSDT` 持仓；回退后旧版本自动忽略 `apyx-exec.sqlite` 与 `apyx-wallet.json`，`apyx.sqlite` 零变更。
+- **本次不做**：
+  - 不交易 `apyUSD`，不做 Morpho 闪电贷套利；
+  - 不做链上 `GPv2Settlement.invalidateOrder`（常规撤单零 Gas 走链下 `DELETE /api/v1/orders` + 短 `validTo`）；
+  - 不接入只读 MCP 暴露热钱包或持仓接口；
+  - 不支持 Safe / ERC-1271 合约钱包签名（后续可沿当前 `wallet.ts` 抽象平滑扩展）。
+
+### 6.2 定价锚、档位与 CoW Swap 协议边界
+
+- **主网核心合约（硬编码白名单，不可通过配置改写）**：
+  - `GPv2Settlement`：`0x9008D19f58AAbD9eD0D60971565AA8510560ab41`（EIP-712 Domain：`Gnosis Protocol` / `v2` / `chainId: 1`）
+  - `GPv2VaultRelayer`：`0xC92E8bdf79f0507f65a392b0ab4667716BFE0110`（唯一允许 ERC-20 `approve` 的 spender）
+  - CoW 主网 OrderBook API：`https://api.cow.fi/mainnet`（`POST /api/v1/orders`、`DELETE /api/v1/orders`、`GET /api/v1/orders/{uid}`、`GET /api/v1/account/{owner}/orders`）
+- **保守实时定价锚**：
+  - 官方 Chainlink `Capped CR` 为上限；当同时存在新鲜 STRC 永续现价与 Chainlink `STRC/USD` 基价时，折算 `liveEstimatedCr = clamp(cappedCr × (1 + β × (STRC_perp / STRC_oracle - 1)), 0, 1.0)`（$\beta = 0.80$），**实盘挂单定价锚取 `min(cappedCr, liveEstimatedCr)`**——盘中或休市 STRC 下跌时立即下调挂单买价防被逆向成交，且绝不高于官方 `Capped CR`、绝不跟随 Curve 盘口追高。
+  - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单并撤销活动开仓单。
+- **三档梯度买单与短有效期滚动重挂**：
+  - 默认三档脱锚折价：**`-8.0%` / `-10.0%` / `-12.0%`**（所有买单折价下限硬约束 `>= 8.0%` 相对实时锚），默认单档保守起步 **`500 / 1,000 / 1,500 USDC`**、总在途+持仓硬上限 **`3,000 USDC`**（均可在页面调大或调整档位）。
+  - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver = operator`，`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 45 秒或实时锚偏移超过 `repriceThresholdBps`（默认 35 bps）时链下零 Gas 撤单并经 30 秒结算保护窗核清后重挂，防止批拍卖竞态双成交。
+  - `BigInt` 精确计算（L208）：买单 `sellAmount` 为整数 USDC（6 位精度），`buyAmount` 按 `(sellAmount × 10^12) / limitPrice` **向上取整**，保证实际成交均价严格不高于目标限价；卖单 `buyAmount` 同理向上取整。
+
+### 6.3 钱包安全硬约束与 Binance L205 四道隔离
+
+- **钱包签名白名单硬锁（`src/apyx/cow-eip712.ts` + `src/apyx/wallet.ts`）**：
+  - 仅签发 `chainId === 1`、`verifyingContract === GPv2Settlement`、交易对严格属于 `(USDC → apxUSD)` 或 `(apxUSD → USDC)`、`receiver === operator`、`feeAmount === 0n`、`partiallyFillable === false`、`validTo` 在 `[now + 60s, now + 600s]` 范围内的 EIP-712 订单。
+  - 链上 EIP-1559 交易仅允许 `value === 0n`、`to ∈ {USDC, apxUSD}`、`data` 为 `approve(GPv2VaultRelayer, boundedAmount)`（上限不超过硬顶或手动指定额度，且支持一键 `approve(..., 0)` 撤销）。
+  - 热钱包 `apyx-wallet.json` 以 `0o600` 原子写入临时文件并 `fsync` + `rename`，启动与移除自动清理残留 `.tmp`；与 ASTER 账户/签名器及 MEV 热钱包双向动态互斥；私钥与自定义 RPC URL 绝不进入日志、HTTP 响应、SQLite 或飞书告警。
+- **Binance `STRCUSDT` 自动对冲与 L205 隔离**：
+  - 复用 `oil` 配置的 Binance 永续连接器（共享 `exchangeInfo` 缓存与进程锁），**绝不调用** `pnlPositions`/`ledger`（仅原油/海力士/金油白名单）。
+  - 对冲目标空单量按实际 `apxUSD` 成交增量（经 `claimCowFillDelta` 同事务去重，含 CoW 正盈余）计算：`floorToStep(filledApxQty × effectiveAnchorCr × hedgeRatio / strcRefPrice, qtyStep)`；挂出 CoW 买单前预检每档折算 STRC 名义额满足 Binance `minNotional × 1.25` 与 `minQuantity`。
+  - 3 档渐进 `LIMIT_IOC`（默认 25 bps / 60 bps 滑点）→ 盘口点差达标时的 `MARKET` 兜底；减险 `reduceOnly` 平仓拥有独立 5 轮通道（L084）；未知结果严格按 L039/L091/L092/L093（满 `requestValidityMs` + `!sawWorkingOrder` + 连续 2 次干净 `null` + 后置 `account(['STRCUSDT'])` 校验，兼容 `one-way`/`hedge`）核验，失败转 `attention` + `halted` + 飞书加急告警。
+  - L205 双向防撞：Apyx 开挂单前核查 Binance 外部 `STRCUSDT` 持仓/挂单（包含远端空仓被 ADL/强平/外部平清归零时的漂移核对）及本地 `locks`/`native_spread_rules`；`native-spread`、`aster-wick` 与设置页关闭 `oil` 模块（`oilSwitchBlockers`）均实时拦截 Apyx 活跃/未结或建库失败（fail-closed）期间的 `STRCUSDT` 操作。
+  - **崩溃恢复与停机排空**：CoW 成交认领与建仓/卖单退出记录、Binance 对冲结果与仓位累计均采用单事务原子落库；冷启动 `recoverOnBoot` 单飞执行，核查未结 `approve`、未结 Binance 委托、中断中的 `hedging`/`unwinding` 持仓与远端孤儿 CoW 单（有钱包但 CoW API 不可达时保持阻断实盘启动）；到期未报成交订单须满 `validTo + 60s` 后查链上 `GPv2Settlement.filledAmount`，若发现晚成交立即落盘 `attention` 持仓并停机阻断重启；服务优雅停机时先排空在途对冲并撤清全部未终态买单，再刷新飞书告警并关闭 `apyx-exec.sqlite`。
+

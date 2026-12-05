@@ -51,7 +51,7 @@
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》，内容见 [mev.md](mev.md) 第 5 节 |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
-| 链上 | Apyx 监控 | `#/apyx` | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控页（v0.182.0，R2，回滚版本 v0.181.0）》，做法见 [apyx.md](apyx.md) |
+| 链上 | Apyx 监控 | `#/apyx`（及 `/trade`、`/wallet`、`/history`） | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页（v0.185.0，R3，回滚版本 v0.184.1）》，做法见 [apyx.md](apyx.md) |
 | 系统 | 运行状态 | `#/status` | 总是 | F2、《日志页与定时摘要状态》 |
 | 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
 | 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
@@ -1154,3 +1154,12 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 3 视角 × 5 区间（`24h / 7天 / 30天 / 90天 / 全部`）`SvgPlot` 历史趋势图（核心比率含参考线与折价警示带、Chainlink Capped CR 阶梯线与价格对照、Morpho 利用率与借款年化）；按窗口跨度动态计算采样断线阈值（避免长窗口 720 点抽稀误断线），固定窗口左边界钳制至 `history.from`；
   - 协议发行/预言机与脱锚比率矩阵双栏、Curve 两池余额与 `10k / 100k / 500k` 买卖滑点分档表（明确标明买投 `quote`、卖换 `quote`，单档 revert 降级展示「不可用」）、Morpho Blue 借贷池表（>90% 利用率红标、GraphQL 故障展示「链上兜底」）、STRC 多所永续对照表与折叠主网合约清单。
 - **浏览器验收**：在本地离线替身预览 `node scripts/dev-apyx.ts --port 4739` 完成 `1280×800` 与 `390×844` 双视口实测，核验全部 7 个区块、三组图表与五档区间切换、悬停 tooltip、Curve `500.0k` 不可用标识、Morpho `99.09%` 利用率、双击刷新冷却与折叠合约清单；两视口均零横向溢出、非 tooltip 内联 `[style]` 为 `0`、零 console/pageerror/CSP 报错。详情见 [apyx.md](apyx.md) 与 [2026-12-05-apyx.md](reviews/2026-12-05-apyx.md)。
+
+## Apyx CoW Swap 实盘执行页（`#/apyx/trade`、`/wallet`、`/history`，v0.185.0，R3，回滚版本 v0.184.1）
+
+- **四页签工作台**：在原 `#/apyx` 页头下新增四枚导航页签（`行情监控`、`CoW 执行与对冲`、`热钱包与授权`、`成交记录`），沿用 `.aster-desk .apyx-*` 样式体系与 `tokens.css` 变量（含 `.apyx-panel .vl-note`），零内联样式与脚本；顶部挂接 `DomainTradeRecovery`（`domain='apyx'`）呈现中断或待核对的编号写操作。
+- **监控页增强**：主 KPI 与协议卡常驻展示 24/7「实时理论 CR」（$\beta=0.80$）、`apxUSD / 实时理论 CR` 折价与 STRC 相对预言机涨跌幅；当 `cappedCrAtCap` 为真时提示官方 CR 已受 1.00 封顶约束；STRC 源支持显示 `Hyperliquid 公开` 回落标签。
+- **执行、钱包与历史页签（`web/src/ApyxTradeTab.tsx` / `ApyxWalletTab.tsx` / `ApyxHistoryTab.tsx` / `apyx-exec-form.ts`）**：
+  - 表单转换、参数硬边界校验（折价 `>= 8%`、跨字段取整对齐后端）、实盘启动阻断项与二次确认文案全部抽离至无 DOM 的 `apyx-exec-form.ts`；
+  - 全部写操作经 `submitDomainTrade('apyx', ...)` 与 `useDialogGuard` 保护，支持确认弹窗后全字段复核、保存参数并发编辑保护（L089）、`paused` 态「停止会话」、`stop` 态直读服务端最新状态校验以及 `ApyxHistoryTab` 切换筛选 `AbortController` 取消旧请求。
+  - 本地离线替身预览：`pnpm build:web; node scripts/dev-apyx.ts --port 4739`（内置虚拟主网 RPC、CoW 与 Binance 替身，不连外网、不用真实密钥）。

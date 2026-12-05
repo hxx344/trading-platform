@@ -1,12 +1,15 @@
 // STRC 永续合约对照行情采集（docs/apyx.md）：
 // 1) 优先零开销复用行情监控永续采集（monitor.perpetual.liveQuotes），覆盖 Binance / Hyperliquid / Lighter 等多所；
 // 2) 未启行情监控或监控中尚无新鲜 STRC 报价时，降级读取 Binance 公开 premiumIndex + fundingInfo（缓存 10 分钟、容忍 1 小时旧值）；
-// 3) 拒绝臆测资金费周期：缺少 STRCUSDT 的 fundingInfo 周期时将年化费率置为 null。
+// 3) 若 Binance 公开接口不可用/超时/451 受限，继续只读兜底 Hyperliquid HIP-3 xyz 盘（POST /info metaAndAssetCtxs, dex:"xyz" -> xyz:STRC，1h 资金费）；
+// 4) 拒绝臆测资金费周期：Binance 缺少 STRCUSDT 的 fundingInfo 周期时将年化费率置为 null；Hyperliquid 兜底仅用于只读监控与理论 CR 估算。
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { BINANCE_FAPI_BASE } from './contracts.ts';
 import { ratioAndPct, roundNum, type StrcComparisonMetrics, type StrcVenueQuote } from './model.ts';
 import type { FetchImpl } from './rpc.ts';
+
+export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 
 export interface StrcPerpetualQuoteInput {
   exchange: string;
@@ -62,6 +65,7 @@ export interface ApyxStrcClient {
 export interface ApyxStrcOptions {
   perpetualQuotes?: () => readonly StrcPerpetualQuoteInput[];
   binanceBaseUrl?: string;
+  hyperliquidInfoUrl?: string;
   fetchImpl?: FetchImpl;
   now?: () => number;
   timeoutMs?: number;
@@ -168,13 +172,109 @@ function buildComparison(
 export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcClient {
   const perpetualQuotes = options.perpetualQuotes;
   const baseUrl = (options.binanceBaseUrl ?? BINANCE_FAPI_BASE).replace(/\/+$/, '');
+  const hlInfoUrl = options.hyperliquidInfoUrl ?? HYPERLIQUID_INFO_URL;
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? BINANCE_TIMEOUT_MS;
 
   let binanceCooldownUntil = 0;
   let binanceCooldownReason: string | null = null;
+  let hlCooldownUntil = 0;
+  let hlCooldownReason: string | null = null;
   let fundingInfoCache: { intervals: Map<string, number>; fetchedAt: number } | null = null;
+
+  async function fetchHyperliquidFallback(
+    oraclePrice: number | null,
+    binanceErr: string,
+    signal?: AbortSignal,
+  ): Promise<StrcFetchOutcome> {
+    const t = now();
+    if (t < hlCooldownUntil) {
+      const msg = `${binanceErr}；Hyperliquid 兜底冷却中（${hlCooldownReason ?? '暂不可用'}）`;
+      return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+    }
+    const reqSignal = anySignal([signal], timeoutMs);
+    try {
+      const response = await fetchImpl(hlInfoUrl, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'metaAndAssetCtxs', dex: 'xyz' }),
+        redirect: 'error',
+        signal: reqSignal,
+      });
+      if (!response.ok) {
+        try { await response.body?.cancel(); } catch { /* ignore */ }
+        hlCooldownUntil = now() + (response.status === 429 ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS);
+        hlCooldownReason = `Hyperliquid 返回 HTTP ${response.status}`;
+        const msg = `${binanceErr}；${hlCooldownReason}`;
+        return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+      }
+      const data = await readJsonResponse(response, { maxBytes: MAX_BINANCE_BYTES, signal: reqSignal });
+      if (!Array.isArray(data) || data.length < 2) {
+        hlCooldownUntil = now() + ERROR_COOLDOWN_MS;
+        hlCooldownReason = 'Hyperliquid metaAndAssetCtxs 结构无效';
+        const msg = `${binanceErr}；${hlCooldownReason}`;
+        return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+      }
+      const meta = data[0] as { universe?: unknown } | null;
+      const ctxs = data[1];
+      if (!meta || !Array.isArray(meta.universe) || !Array.isArray(ctxs)) {
+        hlCooldownUntil = now() + ERROR_COOLDOWN_MS;
+        hlCooldownReason = 'Hyperliquid 合约目录结构无效';
+        const msg = `${binanceErr}；${hlCooldownReason}`;
+        return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+      }
+      const idx = meta.universe.findIndex(item => {
+        if (!item || typeof item !== 'object') return false;
+        const name = String((item as { name?: unknown }).name ?? '').trim().toUpperCase();
+        return name === 'XYZ:STRC' || name === 'STRC';
+      });
+      if (idx < 0 || idx >= ctxs.length) {
+        hlCooldownUntil = now() + ERROR_COOLDOWN_MS;
+        hlCooldownReason = 'Hyperliquid xyz 盘未找到 STRC 合约';
+        const msg = `${binanceErr}；${hlCooldownReason}`;
+        return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+      }
+      const ctx = ctxs[idx] as { markPx?: unknown; midPx?: unknown; funding?: unknown } | null;
+      const markPrice = finitePos(ctx?.markPx) ?? finitePos(ctx?.midPx);
+      if (markPrice === null) {
+        hlCooldownUntil = now() + ERROR_COOLDOWN_MS;
+        hlCooldownReason = 'Hyperliquid xyz:STRC 未返回有效价格';
+        const msg = `${binanceErr}；${hlCooldownReason}`;
+        return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+      }
+      const rate1h = finiteDecimal(ctx?.funding);
+      const fundingAnnualized = annualizeFunding(rate1h, 1);
+      hlCooldownUntil = 0;
+      hlCooldownReason = null;
+      const rawName = String((meta.universe[idx] as { name?: unknown }).name ?? 'xyz:STRC');
+      const venue: StrcVenueQuote = {
+        venue: 'hyperliquid',
+        symbol: rawName,
+        markPrice: roundNum(markPrice, 4),
+        bid: null,
+        ask: null,
+        spreadBps: null,
+        fundingAnnualized,
+        fundingIntervalHours: 1,
+        updatedAt: now(),
+      };
+      return {
+        ok: true,
+        comparison: buildComparison('hyperliquid_public', [venue], oraclePrice),
+        error: null,
+        detail: 'Hyperliquid 公开兜底（xyz:STRC）',
+      };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      hlCooldownUntil = now() + ERROR_COOLDOWN_MS;
+      hlCooldownReason = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
+        ? 'Hyperliquid 公开接口超时'
+        : 'Hyperliquid 公开接口暂不可用';
+      const msg = `${binanceErr}；${hlCooldownReason}`;
+      return { ok: false, comparison: buildComparison('none', [], oraclePrice), error: msg, detail: msg };
+    }
+  }
 
   async function resolveBinanceIntervalHours(symbol: string, signal?: AbortSignal): Promise<number | null> {
     const t = now();
@@ -235,12 +335,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
       }
 
       if (t < binanceCooldownUntil) {
-        return {
-          ok: false,
-          comparison: buildComparison('none', [], oraclePrice),
-          error: binanceCooldownReason ?? 'Binance STRC 接口冷却中',
-          detail: binanceCooldownReason ?? '冷却中',
-        };
+        return fetchHyperliquidFallback(oraclePrice, binanceCooldownReason ?? 'Binance STRC 接口冷却中', signal);
       }
 
       const reqSignal = anySignal([signal], timeoutMs);
@@ -267,12 +362,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
             binanceCooldownUntil = now() + ERROR_COOLDOWN_MS;
             binanceCooldownReason = `Binance 公共接口返回 HTTP ${response.status}`;
           }
-          return {
-            ok: false,
-            comparison: buildComparison('none', [], oraclePrice),
-            error: binanceCooldownReason,
-            detail: binanceCooldownReason,
-          };
+          return fetchHyperliquidFallback(oraclePrice, binanceCooldownReason, signal);
         }
 
         const data = await readJsonResponse(response, { maxBytes: MAX_BINANCE_BYTES, signal: reqSignal }) as {
@@ -283,12 +373,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
         };
         const markPrice = finitePos(data?.markPrice);
         if (markPrice === null) {
-          return {
-            ok: false,
-            comparison: buildComparison('none', [], oraclePrice),
-            error: 'Binance STRCUSDT 未返回有效标记价',
-            detail: '无有效标记价',
-          };
+          return fetchHyperliquidFallback(oraclePrice, 'Binance STRCUSDT 未返回有效标记价', signal);
         }
         const rate = finiteDecimal(data?.lastFundingRate);
         const intervalHours = await resolveBinanceIntervalHours('STRCUSDT', signal);
@@ -322,12 +407,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
         if (error instanceof ExchangeResponseError) msg = 'Binance 响应异常';
         else if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) msg = 'Binance 公开接口超时';
         binanceCooldownReason = msg;
-        return {
-          ok: false,
-          comparison: buildComparison('none', [], oraclePrice),
-          error: msg,
-          detail: msg,
-        };
+        return fetchHyperliquidFallback(oraclePrice, msg, signal);
       }
     },
   };

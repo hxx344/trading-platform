@@ -129,7 +129,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
-      '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/history', '/api/aster-wick/telemetry'];
+      '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/history', '/api/aster-wick/telemetry',
+      '/api/apyx/exec/state', '/api/apyx/exec/history'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
       if (path === '/api/read-token/self') continue;   // the token's own route, below

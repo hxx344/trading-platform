@@ -51,6 +51,8 @@ export interface ApyxFeedOptions {
   maxBackfillBatches?: number;
   backfillPauseMs?: number;
   enableBackfill?: boolean;
+  /** 当 CoW 执行引擎运行中或持仓时返回 true，强制监控采集维持高频活跃周期并按需唤醒。 */
+  fastPollActive?: () => boolean;
 }
 
 export interface ApyxRefreshResult {
@@ -69,6 +71,7 @@ export interface ApyxFeed {
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult>;
   pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView>;
+  wake(): void;
   loop(context: ApyxLoopContext): Promise<void>;
   shutdown(): void;
   close(): void;
@@ -127,6 +130,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   const maxBackfillBatches = options.maxBackfillBatches ?? APYX_MAX_BACKFILL_BATCHES;
   const backfillPauseMs = options.backfillPauseMs ?? APYX_BACKFILL_PAUSE_MS;
   const enableBackfill = options.enableBackfill ?? true;
+  const fastPollActive = options.fastPollActive;
 
   const rpc = options.rpc ?? createApyxRpcClient({ fetchImpl: options.fetchImpl, now });
   const morpho = options.morpho ?? createApyxMorphoClient({ fetchImpl: options.fetchImpl, now });
@@ -157,7 +161,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   let backfillRunning = false;
 
   function isActiveViewer(t: number): boolean {
-    return lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs;
+    return (lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs) || Boolean(fastPollActive?.());
   }
 
   function currentPollIntervalMs(t: number): number {
@@ -207,9 +211,10 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       cappedCr,
       strcOracleUsd,
       strcComparison.markPrice,
-      cappedCrOffHours,
+      true,
       APYX_REFERENCE.offHoursBeta,
     );
+    const cappedCrAtCap = cappedCr !== null && cappedCr >= APYX_REFERENCE.peg - 0.0001;
 
     const ratios = computeApyxRatios({
       apxSpotMid: apxUsdc.spotMidPrice,
@@ -254,6 +259,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         strcOracleUsd,
         strcOracleUpdatedAt: onchain?.strcOracleUpdatedAt ?? null,
         apyOfficialNavUsd,
+        cappedCrAtCap,
         estimatedLiveCr,
         estimatedLiveBeta: APYX_REFERENCE.offHoursBeta,
       },
@@ -494,20 +500,29 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     }
   }
 
+  const maybeWakeForActivePoll = (t: number): void => {
+    const targetWakeAt = lastPollAt + activePollMs;
+    if (lastPollAt > 0 && sleepUntil !== null && sleepUntil > targetWakeAt) {
+      const remaining = targetWakeAt - t;
+      if (remaining <= 0) wakeWaiter?.();
+      else rescheduleWaiter?.(Math.max(50, remaining));
+    }
+  };
+
   return {
     view(opts = {}): ApyxSnapshotView {
       const t = now();
       if (opts.touch !== false) {
         lastViewedAt = t;
-        // P1-3：无论是否首次切入活跃态，只要当前休眠截止晚于活跃节拍（lastPollAt + activePollMs），立刻唤醒或缩短定时器
-        const targetWakeAt = lastPollAt + activePollMs;
-        if (lastPollAt > 0 && sleepUntil !== null && sleepUntil > targetWakeAt) {
-          const remaining = targetWakeAt - t;
-          if (remaining <= 0) wakeWaiter?.();
-          else rescheduleWaiter?.(Math.max(50, remaining));
-        }
+        maybeWakeForActivePoll(t);
+      } else if (fastPollActive?.()) {
+        maybeWakeForActivePoll(t);
       }
       return buildSnapshotView(t);
+    },
+
+    wake(): void {
+      maybeWakeForActivePoll(now());
     },
 
     history(range: ApyxHistoryRange): ApyxHistoryView {

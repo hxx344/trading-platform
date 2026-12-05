@@ -1,0 +1,246 @@
+// 以太坊主网 CoW Protocol OrderBook HTTP 客户端（docs/apyx.md 第 6 节）。
+// 使用 anySignal（L206）与有上限 JSON 读取，明确区分“明确被拒（4xx）”、“查无（404）”与“结果不确定（408/429/5xx/超时/断连）”。
+import { anySignal } from '../any-signal.mjs';
+import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
+import { COW_API_BASE } from './contracts.ts';
+import type { CowCancellationsPayload, CowOrderCreationPayload } from './cow-eip712.ts';
+import { unpackCowOrderUid } from './cow-eip712.ts';
+import type { FetchImpl } from './rpc.ts';
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_COW_BYTES = 2 * 1024 * 1024;
+
+export type CowRemoteStatus = 'open' | 'fulfilled' | 'cancelled' | 'expired' | 'presignaturePending';
+
+export interface CowRemoteOrder {
+  uid: string;
+  owner: string;
+  receiver: string;
+  sellToken: string;
+  buyToken: string;
+  sellAmount: string;
+  buyAmount: string;
+  executedSellAmount: string;
+  executedBuyAmount: string;
+  executedSellAmountBeforeFees: string;
+  executedFeeAmount: string;
+  validTo: number;
+  kind: string;
+  status: CowRemoteStatus;
+  creationDate: string | null;
+}
+
+export type CowApiErrorKind = 'rejected' | 'not_found' | 'rate_limited' | 'uncertain';
+
+export class CowApiError extends Error {
+  readonly kind: CowApiErrorKind;
+  readonly httpStatus: number | null;
+  readonly errorType: string | null;
+  constructor(kind: CowApiErrorKind, message: string, options: { httpStatus?: number | null; errorType?: string | null } = {}) {
+    super(message.slice(0, 240));
+    this.name = 'CowApiError';
+    this.kind = kind;
+    this.httpStatus = options.httpStatus ?? null;
+    this.errorType = options.errorType ?? null;
+  }
+}
+
+export interface CowClient {
+  postOrder(payload: CowOrderCreationPayload, expectedUid: string, signal?: AbortSignal): Promise<string>;
+  getOrder(orderUid: string, signal?: AbortSignal): Promise<CowRemoteOrder | null>;
+  listAccountOrders(owner: string, options: { limit?: number; offset?: number }, signal?: AbortSignal): Promise<CowRemoteOrder[]>;
+  cancelOrders(payload: CowCancellationsPayload, signal?: AbortSignal): Promise<void>;
+}
+
+export interface CowClientOptions {
+  baseUrl?: string;
+  fetchImpl?: FetchImpl;
+  timeoutMs?: number;
+}
+
+const VALID_STATUSES = new Set<CowRemoteStatus>(['open', 'fulfilled', 'cancelled', 'expired', 'presignaturePending']);
+
+function bigIntStr(value: unknown, fallback?: string): string | null {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return value.trim();
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return fallback ?? null;
+}
+
+function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const uid = typeof rec.uid === 'string' ? rec.uid.trim().toLowerCase() : '';
+  try { unpackCowOrderUid(uid); } catch { return null; }
+  const status = typeof rec.status === 'string' ? rec.status as CowRemoteStatus : null;
+  if (!status || !VALID_STATUSES.has(status)) return null;
+  const sellToken = typeof rec.sellToken === 'string' ? rec.sellToken.trim().toLowerCase() : '';
+  const buyToken = typeof rec.buyToken === 'string' ? rec.buyToken.trim().toLowerCase() : '';
+  const owner = typeof rec.owner === 'string' ? rec.owner.trim().toLowerCase() : '';
+  const receiver = typeof rec.receiver === 'string' && rec.receiver.trim() ? rec.receiver.trim().toLowerCase() : owner;
+  if (!/^0x[0-9a-f]{40}$/.test(sellToken) || !/^0x[0-9a-f]{40}$/.test(buyToken) || !/^0x[0-9a-f]{40}$/.test(owner) || !/^0x[0-9a-f]{40}$/.test(receiver)) {
+    return null;
+  }
+  const sellAmount = bigIntStr(rec.sellAmount);
+  const buyAmount = bigIntStr(rec.buyAmount);
+  // 禁止对已成交量静默回退为 '0'，防止 API 缺字段时将已成交单误判为零成交终态
+  const executedSellAmount = bigIntStr(rec.executedSellAmount);
+  const executedBuyAmount = bigIntStr(rec.executedBuyAmount);
+  const executedSellAmountBeforeFees = bigIntStr(rec.executedSellAmountBeforeFees, executedSellAmount ?? undefined);
+  const executedFeeAmount = bigIntStr(rec.executedFeeAmount, '0');
+  const validTo = typeof rec.validTo === 'number' && Number.isSafeInteger(rec.validTo) && rec.validTo > 0 ? rec.validTo : null;
+  if (!sellAmount || !buyAmount || !executedSellAmount || !executedBuyAmount || !executedSellAmountBeforeFees || !executedFeeAmount || validTo === null) {
+    return null;
+  }
+  return {
+    uid,
+    owner,
+    receiver,
+    sellToken,
+    buyToken,
+    sellAmount,
+    buyAmount,
+    executedSellAmount,
+    executedBuyAmount,
+    executedSellAmountBeforeFees,
+    executedFeeAmount,
+    validTo,
+    kind: typeof rec.kind === 'string' ? rec.kind : 'sell',
+    status,
+    creationDate: typeof rec.creationDate === 'string' ? rec.creationDate : null,
+  };
+}
+
+async function readErrorBody(response: Response, signal: AbortSignal): Promise<{ errorType: string | null; description: string | null }> {
+  try {
+    const data = await readJsonResponse(response, { maxBytes: 32 * 1024, signal }) as { errorType?: unknown; description?: unknown };
+    return {
+      errorType: typeof data?.errorType === 'string' ? data.errorType.slice(0, 64) : null,
+      description: typeof data?.description === 'string' ? data.description.slice(0, 160) : null,
+    };
+  } catch {
+    return { errorType: null, description: null };
+  }
+}
+
+export function createCowClient(options: CowClientOptions = {}): CowClient {
+  const baseUrl = (options.baseUrl ?? COW_API_BASE).replace(/\/+$/, '');
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  async function requestJson(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    body: unknown | undefined,
+    signal?: AbortSignal,
+    allowNotFound = false,
+  ): Promise<unknown> {
+    const reqSignal = anySignal([signal], timeoutMs);
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          accept: 'application/json',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        redirect: 'error',
+        signal: reqSignal,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const msg = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
+        ? `CoW API 请求超时（${timeoutMs}ms）`
+        : 'CoW API 网络连接失败';
+      throw new CowApiError('uncertain', msg);
+    }
+
+    if (allowNotFound && response.status === 404) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return null;
+    }
+
+    if (!response.ok) {
+      const errInfo = await readErrorBody(response, reqSignal);
+      const suffix = [errInfo.errorType, errInfo.description].filter(Boolean).join(': ');
+      if (response.status === 429) {
+        throw new CowApiError('rate_limited', `CoW API 限流（HTTP 429）${suffix ? ` ${suffix}` : ''}`, { httpStatus: 429, errorType: errInfo.errorType });
+      }
+      if (response.status === 408 || response.status >= 500) {
+        throw new CowApiError('uncertain', `CoW API 服务异常（HTTP ${response.status}）${suffix ? ` ${suffix}` : ''}`, { httpStatus: response.status, errorType: errInfo.errorType });
+      }
+      if (response.status === 404) {
+        throw new CowApiError('not_found', `CoW API 未找到对象（HTTP 404）${suffix ? ` ${suffix}` : ''}`, { httpStatus: 404, errorType: errInfo.errorType });
+      }
+      throw new CowApiError('rejected', `CoW API 拒绝请求（HTTP ${response.status}）${suffix ? ` ${suffix}` : ''}`, { httpStatus: response.status, errorType: errInfo.errorType });
+    }
+
+    if (response.status === 204) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return undefined;
+    }
+    try {
+      return await readJsonResponse(response, { maxBytes: MAX_COW_BYTES, signal: reqSignal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const msg = error instanceof ExchangeResponseError && error.code === 'response_limit'
+        ? 'CoW API 响应超过大小上限'
+        : 'CoW API 响应 JSON 解析失败';
+      throw new CowApiError('uncertain', msg, { httpStatus: response.status });
+    }
+  }
+
+  return {
+    async postOrder(payload, expectedUid, signal): Promise<string> {
+      const expected = expectedUid.toLowerCase();
+      const result = await requestJson('POST', '/api/v1/orders', payload, signal);
+      if (typeof result !== 'string') {
+        throw new CowApiError('uncertain', 'CoW 建单返回格式无效（非 orderUid 字符串）');
+      }
+      const returned = result.trim().toLowerCase();
+      if (returned !== expected) {
+        throw new CowApiError('uncertain', 'CoW 建单返回的 orderUid 与本地签名摘要不一致，需查单核对');
+      }
+      return returned;
+    },
+
+    async getOrder(orderUid, signal): Promise<CowRemoteOrder | null> {
+      const normalized = orderUid.toLowerCase();
+      unpackCowOrderUid(normalized);
+      const raw = await requestJson('GET', `/api/v1/orders/${encodeURIComponent(normalized)}`, undefined, signal, true);
+      if (raw === null) return null;
+      const parsed = parseRemoteOrder(raw);
+      if (!parsed || parsed.uid !== normalized) {
+        throw new CowApiError('uncertain', 'CoW 查单返回结构异常或 orderUid 不匹配');
+      }
+      return parsed;
+    },
+
+    async listAccountOrders(owner, { limit = 50, offset = 0 } = {}, signal): Promise<CowRemoteOrder[]> {
+      const normalized = owner.trim().toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(normalized)) throw new Error('无效的钱包地址');
+      const clampedLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+      const clampedOffset = Math.max(0, Math.trunc(offset));
+      const raw = await requestJson(
+        'GET',
+        `/api/v1/account/${normalized}/orders?limit=${clampedLimit}&offset=${clampedOffset}`,
+        undefined,
+        signal,
+      );
+      if (!Array.isArray(raw)) {
+        throw new CowApiError('uncertain', 'CoW 账户订单列表返回非数组');
+      }
+      const orders: CowRemoteOrder[] = [];
+      for (const item of raw) {
+        const parsed = parseRemoteOrder(item);
+        if (!parsed) throw new CowApiError('uncertain', 'CoW 账户订单列表包含无法解析的订单记录');
+        orders.push(parsed);
+      }
+      return orders;
+    },
+
+    async cancelOrders(payload, signal): Promise<void> {
+      await requestJson('DELETE', '/api/v1/orders', payload, signal);
+    },
+  };
+}

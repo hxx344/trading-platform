@@ -24,6 +24,9 @@ import { monitorScopes } from '../src/shell-view.ts';
 import { demoHttp } from './demo-http.ts';
 import { ALERT_GROUPS, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { createNativeSpreadFunding } from '../src/native-spread/funding.ts';
+import { nativeSpreadHttp } from '../src/native-spread/module-http.ts';
+import { nativeSpreadExecution } from '../src/service/executor-capabilities.ts';
 
 const { values } = parseArgs({ options: { port: { type: 'string', default: '4731' }, 'seed-native': { type: 'boolean', default: false } } });
 const port = Number(values.port);
@@ -92,11 +95,24 @@ const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), {
   robot: true, groups: () => new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]),
   onChange: text => { process.stdout.write(`[替身飞书·入队] ${text}\n`); },
 });
+// Stand-in funding rates for the native positions panel: fixed per venue, so the pair nets are visible offline.
+const fundingJson = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+const nativeFunding = createNativeSpreadFunding({
+  fetchImpl: (async (url: string) => {
+    const u = new URL(url), symbol = u.searchParams.get('symbol') ?? '';
+    const nextFundingTime = (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000;
+    if (u.pathname === '/fapi/v1/premiumIndex') return fundingJson({ symbol, lastFundingRate: symbol === 'KAITOUSDT' ? '0.00032' : '0.0001', nextFundingTime });
+    if (u.pathname === '/fapi/v1/fundingInfo') return fundingJson([{ symbol: 'KAITOUSDT', fundingIntervalHours: 4 }]);
+    if (u.pathname === '/v5/market/tickers') return fundingJson({ retCode: 0, result: { list: [{ symbol, fundingRate: '0.00004', fundingIntervalHour: '8', nextFundingTime: String(nextFundingTime) }] } });
+    return new Response('{}', { status: 404 });
+  }) as never,
+  variationalFetch: (async () => fundingJson({ predicted_funding_rate: 0.1752, funding_interval_s: 3600 })) as never,
+});
 const monitorPage = monitorViews(monitor);
 const run = runExecutor({
   executor, store, dir, port, app, passes: ['jobs'],
   ...demoHttp(executor, {
-    modules: [monitorHttp(monitorPage), newsHttp(() => newsViews(news))], flags: { news: true },
+    modules: [monitorHttp(monitorPage), newsHttp(() => newsViews(news)), nativeSpreadHttp(nativeSpreadExecution(executor), { funding: nativeFunding })], flags: { news: true },
     monitor: () => monitorScopes(monitorPage.state()),
     views: {
       feishuAlerts: { view: () => alertSettings.view(), save: body => alertSettings.save(body) },

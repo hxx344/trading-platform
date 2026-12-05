@@ -391,7 +391,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 - **失败与回滚**：
   - 若某新路由或打码有漏，测试逐路由锁死 0 外网请求与无敏感原值；线上可随时页面吊销令牌，或执行 `sudo bash install.sh --version v0.178.0` 回退，无需配置或数据库迁移，已有 v2 令牌照常可用。新版 MCP 客户端连旧版服务端时通过 `/api/read-token/self` 缺 `limits` 自动回退 2 并发，`var_screener` 遇到旧服 403/404 自动降级到 `/api/var-screener?compact=1`。
 - **本期不做**：
-  - 除第 9 节已开放的 `GET /api/asset/positions` 外，其余 `/api/asset/*` 继续不开放；一切 POST/PUT 写操作、SSE 推送及会触发外部交易所/RPC 查询的 GET（`observe`、`native-spread/details`、`crossex/{instruments,market}`、`crossex/state?funding=1`、`ondo/rewards/book`、`monitor/*/exchanges/*`、`perpetual/{fx,chain-arb,chain-arb-scan}`、各类会话与凭据接口）继续拒绝 403。
+  - 除第 9 节已开放的 `GET /api/asset/positions` 外，其余 `/api/asset/*` 继续不开放；一切 POST/PUT 写操作、SSE 推送及会触发外部交易所/RPC 查询的 GET（`observe`、`native-spread/details`、`native-spread/funding`、`crossex/{instruments,market}`、`crossex/state?funding=1`、`ondo/rewards/book`、`monitor/*/exchanges/*`、`perpetual/{fx,chain-arb,chain-arb-scan}`、各类会话与凭据接口）继续拒绝 403。
 
 ### 10.2 新增/扩展白名单与打码
 

@@ -239,7 +239,7 @@ function formatQtyText(value: number): string {
       : value.toFixed(8).replace(/\.?0+$/, '') || '0';
 }
 
-function finiteNumber(value: unknown): number | null {
+export function finiteNumber(value: unknown): number | null {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -253,7 +253,7 @@ function positiveNum(value: unknown): number | null {
   return n !== null && n > 0 ? n : null;
 }
 
-function normalizeTimestampMs(value: unknown): number | null {
+export function normalizeTimestampMs(value: unknown): number | null {
   const n = finiteNumber(value);
   if (n !== null && n > 0) {
     return n < 10_000_000_000 ? Math.round(n * 1_000) : Math.round(n);
@@ -383,7 +383,7 @@ function sumDepthUsd(levels: readonly ParsedBookLevel[], count: number): string 
   return total;
 }
 
-function fundingNumbers(rate: number | null, intervalHours: number | null): { rate: number | null; intervalHours: number | null; rate8h: number | null; annualized: number | null } {
+export function fundingNumbers(rate: number | null, intervalHours: number | null): { rate: number | null; intervalHours: number | null; rate8h: number | null; annualized: number | null } {
   if (rate === null || !Number.isFinite(rate) || Math.abs(rate) > 1 || intervalHours === null || !Number.isFinite(intervalHours) || intervalHours <= 0 || intervalHours > 24) {
     return { rate: null, intervalHours, rate8h: null, annualized: null };
   }

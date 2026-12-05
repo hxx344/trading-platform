@@ -34,6 +34,11 @@ Variational 连接器在准备发送市价单后重新读取磁盘会话，核�
 - **资金费对比**：两腿当前/预测单期费率（Variational 取 `predicted_funding_rate`，OKX `nextAt` 取 `fundingTime ?? nextFundingTime` 并校验 `settleCcy === 'USDT' && state === 'live'` 与无交割时间）、周期（1h/4h/8h）、折算 8h 与年化、下次结算时间，以及自动按多空方向计算的净资金费差与净收/净付方向；
 - **盘口深度与买卖点差**：CEX 展示 L2 前 5 档（可展开前 10 档，无边框 `.text-button`）、`$1k`/`$10k`/`$100k`/目标数量吃单 VWAP 与 bps 冲击（前 20 档深度不足以完全成交时标注 `*` 及图例说明）；Variational 明确标注 **「OLP 询价分档（非 CLOB 订单簿）」**，展示公开三档报价（`Base`、`1k`、`100k`）、登录后按同 `probeQty` 并发拉取的认证实时询价（`indicative`）与 `qty_limits` 可交易上下限/步长，以及 Var 市场开休市状态、总 OI 与 24h 成交量、双方合约规格与当前绑定账户持仓。
 
+「跨所配对持仓」的资金费差（`v0.184.0`，`GET /api/native-spread/funding` 与 `src/native-spread/funding.ts`）一次读取全部配对两腿的资金费，只走公开接口，不读盘口、账户与认证询价：
+- **查询**：`pairs` 为逗号分隔的 `合约:做多交易所:做空交易所`，最多 40 组；合约须是 1:1 加密或股票/ETF 线性永续，两腿交易所不同，不允许重复项或其它参数，否则 400。需要登录会话，只读令牌不可访问（会触发对外读取）。
+- **来源**：CEX 腿先用行情监控里不超过 120 秒的资金费；没有时 Binance 读 `premiumIndex`（周期取 `fundingInfo`，缓存 10 分钟，不在表内按 8 小时），Bybit 读 `tickers`，OKX 读 `funding-rate`（周期取两次结算时间之差）。Variational 读公开的 `/funding/v2`（不带会话凭据，股票/ETF 用 `perpetual_rwa_future`），失败时回退 Var 标的筛选的统计快照。
+- **口径与限制**：每腿给出单期费率、周期、折算 8 小时与年化；配对的 `net8h`、`netAnnualized` 为空腿减多腿，`direction` 为 `earn` / `pay` / `flat`。任一腿读不到时该腿与净值为空，不影响其它配对。成功结果按「交易所:合约」缓存 45 秒，失败不缓存；一次查询同时读取的腿不超过 6 条（Binance 各腿另外共用一次 `fundingInfo` 下载，失败后 30 秒内不重试），整次查询 15 秒到点后未读完的腿留空返回。Var 标的筛选的统计快照超过 10 分钟不采用，非永续或未通过 1:1 核对的股票/ETF 不读。显示的是当前（预测）费率，不是已结算的资金费收支。
+
 ### 执行账户资产与相关套利仓位（`v0.152.0` / `v0.152.1`）
 
 `#/native-spread` 页面展示「执行账户资产」与「相关套利仓位」（`v0.183.0` 起页面重排：四格汇总在页面上方，其下是「双边标的详情」与「双腿委托」并排的交易工作区，再往下是「相关套利仓位」和「执行账户资产」明细，见 [frontend.md](frontend.md)《原生跨所套利：页面重排为交易工作区》；数据来自 `src/dual-leg/native-portfolio.ts` 挂载于 `GET /api/native-spread/state` 的 `portfolio` 字段，支持头部「刷新持仓与资产」触发 `POST /api/native-spread/refresh`，手动刷新带 2 秒节流与并发去重，未读新绑定自动旁路节流，不改动任何执行或下单状态机）：

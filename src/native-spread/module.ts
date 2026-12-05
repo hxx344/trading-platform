@@ -15,6 +15,7 @@ export interface NativeSpreadModuleSources {
   };
   nativeBases?(): readonly string[] | null | undefined;
   details(input: unknown, signal: AbortSignal): Promise<unknown>;
+  funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
   markSessionDisconnected?(): Promise<unknown>;
 }
 
@@ -43,6 +44,7 @@ export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sourc
       return { symbols: bases.map(base => `${base}USDT`), bases, core: [...NATIVE_SYMBOLS], source: live ? 'var-screener' : 'static' };
     },
     details: (input, signal) => sources.details(input, signal),
+    ...(sources.funding ? { funding: sources.funding } : {}),
   });
   return {
     http, shell: { key: 'nativeSpread', enabled: () => http.enabled() || undefined },

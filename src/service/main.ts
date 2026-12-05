@@ -40,6 +40,7 @@ import { createVariationalSession, type VariationalAccountTarget } from '../moni
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
 import { createNativeSpreadDetails } from '../native-spread/details.ts';
+import { createNativeSpreadFunding } from '../native-spread/funding.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
@@ -789,6 +790,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
+  const nativeFunding = createNativeSpreadFunding({
+    ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
+    variationalFetch: varFetch,
+    perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
+    varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
+  });
   const balanceHistory = (pairId: string, range: string) => {
     if (samples) return samples.history(pairId, range);
     const window = balanceWindow(range, Date.now());
@@ -838,7 +845,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
             tradingView: variationalSession.tradingView, update: variationalSession.update,
             refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
           },
-          nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails,
+          nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails, funding: nativeFunding,
           markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
         }),
       ),

@@ -12,6 +12,7 @@ export interface NativeSpreadHttpViews {
   };
   symbols?(): unknown;
   details?(input: unknown, signal: AbortSignal): Promise<unknown>;
+  funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
 }
 
 export interface NativeSpreadHttpExecution {
@@ -56,6 +57,13 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         const query = Object.fromEntries(url.searchParams);
         if (Object.keys(query).length !== url.searchParams.size) return { status: 400, body: { code: 'invalid_query', message: '查询参数重复' } };
         return ok(await views.details(query, signal));
+      } },
+      { method: 'GET', path: '/api/native-spread/funding', timeoutMs: 20_000, handle: async ({ url, signal }) => {
+        if (!execution.nativeConfigured()) return noNative;
+        if (!views?.funding) return { status: 503, body: { code: 'not_ready', message: '原生跨所资金费读取尚未初始化' } };
+        const query = Object.fromEntries(url.searchParams);
+        if (Object.keys(query).length !== url.searchParams.size) return { status: 400, body: { code: 'invalid_query', message: '查询参数重复' } };
+        return ok(await views.funding(query, signal));
       } },
       { method: 'POST', path: '/api/native-spread/request-status', handle: async request =>
         ok(execution.nativeRequestStatus(await request.readJson(), session(request))) },

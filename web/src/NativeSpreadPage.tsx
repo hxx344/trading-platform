@@ -14,13 +14,15 @@ import { confirmPendingStop } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
-  balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeMarginModeLabel, nativeReadState, prefillNativeClose, VENUE_SETTLE, type NativeForm, type NativeSlotState,
+  balanceCurrencyLabel, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
+  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeMarginModeLabel, nativeReadState, prefillNativeClose, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NATIVE_VAR_SESSION_ENDPOINTS, parseSessionView, SESSION_STATUS_LABELS, type SessionView } from './monitor-variational.ts';
 import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
+import { NativeSymbolInput } from './NativeSymbolInput.tsx';
+import type { NativePairFunding, NativeSpreadFunding } from '../../src/native-spread/funding.ts';
 
 const phases = { waiting: '等待开仓', holding: '等待平仓', working: '委托执行中', review: '需人工核对', ended: '已结束' };
 const modes = { open: '手动开仓', close: '手动平仓', auto: '自动开平仓' };
@@ -188,12 +190,17 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
   </section>;
 }
 
-function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
+function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onExpired }: {
   portfolio: NativePortfolioView; stale: boolean; now: number; formLocked: boolean;
-  onPrefillClose: (pair: NativeSpreadPositionPair) => void;
+  onPrefillClose: (pair: NativeSpreadPositionPair) => void; onExpired: () => void;
 }) {
   const maxAgeMs = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
   const { accounts, pairs, legs, unmatched, summary } = portfolio;
+  const fundingPath = nativeFundingPath(pairs);
+  const funding = useLiveResource<NativeSpreadFunding>(fundingPath ?? '/api/native-spread/funding', {
+    intervalMs: 30_000, timeoutMs: 20_000, enabled: fundingPath !== null, onExpired,
+  });
+  const fundingByKey = new Map<string, NativePairFunding>((funding.data?.pairs ?? []).map(item => [`${item.symbol}:${item.longVenue}:${item.shortVenue}`, item]));
   const accountCoverage = (account: NativeAccountPortfolioView) => {
     const read = nativeReadState(account.positions, stale, now, maxAgeMs);
     return <div key={`${account.venue}:${account.accountId}`}>
@@ -206,13 +213,13 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
   };
   const pairDisplayTitle = (symbol: string, base: string, assetClass: 'crypto' | 'equity' | 'other') =>
     assetClass === 'crypto' ? symbol : base;
-  const legMetaLine = (leg: { venueSymbol: string; marginMode: 'cross' | 'isolated' | null; accountMode: string; leverage: string | null; liquidationPrice: string | null }, compareSymbol: string) => {
-    const parts: string[] = [];
+  const legMetaLine = (leg: { venueSymbol: string; quoteCurrency: string; marginMode: 'cross' | 'isolated' | null; accountMode: string; leverage: string | null; liquidationPrice: string | null }, compareSymbol: string) => {
+    const parts: string[] = [leg.quoteCurrency];
     if (leg.venueSymbol && leg.venueSymbol !== compareSymbol) parts.push(leg.venueSymbol);
     const mode = nativeMarginModeLabel(leg.marginMode ?? leg.accountMode);
     if (mode && mode !== '—') parts.push(mode);
     if (leg.leverage) parts.push(`${formatNativeQty(leg.leverage)}×`);
-    if (leg.liquidationPrice) parts.push(`强平 ${formatNativeQty(leg.liquidationPrice)}`);
+    if (leg.liquidationPrice) parts.push(`强平 ${formatNativePrice(leg.liquidationPrice)}`);
     return parts.join(' · ');
   };
   return <section className="trading-panel native-positions-panel" aria-labelledby="native-positions-title">
@@ -231,18 +238,18 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
       {pairs.length ? <>
         <div className="native-subsection-head">
           <h3>跨所配对持仓</h3>
-          <span>{pairs.length} 组配对 · 毛价差沿用（空腿 − 多腿）/ 多腿口径</span>
+          <span>{pairs.length} 组配对 · 毛价差 =（空腿 − 多腿）/ 多腿 · 资金费差 = 空腿 − 多腿（折算 8 小时，正值为净收取，约每 30 秒更新）{funding.error && funding.data ? <em className="trading-warning"> 资金费读取失败，显示的是上次结果</em> : null}</span>
         </div>
         <div className="trading-position-scroll">
-          <table className="trading-position-table native-table-wide" aria-label="跨所套利配对仓位">
+          <table className="trading-position-table native-table-wide native-pairs-table" aria-label="跨所套利配对仓位">
             <thead>
               <tr>
-                <th scope="col">合约 / 方向</th>
-                <th scope="col">已配对 / 净敞口<small>标的数量</small></th>
-                <th scope="col">多腿（做多）</th>
-                <th scope="col">空腿（做空）</th>
-                <th scope="col">开仓 / 当前毛价差</th>
-                <th scope="col">配对名义 / 浮盈亏<small>按结算币种</small></th>
+                <th scope="col">合约 / 配对数量</th>
+                <th scope="col" className="native-text-col">多腿</th>
+                <th scope="col" className="native-text-col">空腿</th>
+                <th scope="col">毛价差<small>开仓 / 当前</small></th>
+                <th scope="col">资金费差<small>8 小时 / 年化</small></th>
+                <th scope="col">浮盈亏 / 配对名义<small>按结算币种</small></th>
                 <th scope="col">操作</th>
               </tr>
             </thead>
@@ -256,12 +263,24 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                   : pair.ruleId ? '自动规则管理中，请先停止规则后再手动管理' : '同币同所存在运行中的自动规则或缺少账户绑定'
                 : stale ? '执行状态已过期，请等待连接恢复后再平仓'
                 : formLocked ? '双腿委托表单正在预览或核对原请求，请先完成或返回修改' : undefined;
-              const longMeta = legMetaLine(pair.long, pair.symbol);
-              const shortMeta = legMetaLine(pair.short, pair.symbol);
+              const legCell = (side: 'long' | 'short') => {
+                const leg = pair[side], meta = legMetaLine(leg, pair.symbol);
+                return <div className="native-leg">
+                  <span className="native-leg-head">
+                    <span className={`trading-side${side === 'short' ? ' short' : ''}`}>{side === 'long' ? '多' : '空'}</span>
+                    <strong>{VENUE_NAMES[side === 'long' ? pair.longVenue : pair.shortVenue]}</strong>
+                    <span>{formatNativeQty(leg.totalQuantity)} {pair.base}</span>
+                  </span>
+                  <small>均价 {formatNativePrice(leg.entryPrice)} · 标记 {formatNativePrice(leg.markPrice)}</small>
+                  {meta ? <small>{meta}</small> : null}
+                </div>;
+              };
+              const fundingKey = nativeFundingKey(pair);
+              const fundingItem = fundingKey ? fundingByKey.get(fundingKey) : undefined;
               return <tr key={pair.id}>
                 <th scope="row" className="trading-leg-name">
                   <strong>{pairDisplayTitle(pair.symbol, pair.base, pair.assetClass)}</strong>
-                  <span>{VENUE_NAMES[pair.longVenue]}（{pair.long.quoteCurrency}）多 / {VENUE_NAMES[pair.shortVenue]}（{pair.short.quoteCurrency}）空</span>
+                  <span className={unbalanced ? 'trading-warning' : undefined}>{formatNativeQty(pair.matchedQuantity)} {pair.base}{unbalanced ? ` · 净敞口 ${formatNativeQty(pair.netQuantity)}` : ''}</span>
                   <div className="native-cell-tags">
                     {pair.assetClass !== 'crypto' ? <span className={`native-tag${pair.assetClass === 'equity' ? ' accent' : ''}`}>{nativeAssetClassLabel(pair.assetClass)}</span> : null}
                     {pair.crossSettlement ? <span className="native-tag warn">跨币结算</span> : null}
@@ -269,41 +288,32 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                     {unbalanced ? <span className="native-tag warn">两腿不等量</span> : null}
                   </div>
                 </th>
-                <td data-label="已配对 / 净敞口">
-                  <div className="native-cell-stack">
-                    <span>{formatNativeQty(pair.matchedQuantity)} {pair.base}</span>
-                    <small className={unbalanced ? 'trading-warning' : undefined}>净敞口 {formatNativeQty(pair.netQuantity)} {pair.base}</small>
-                  </div>
-                </td>
-                <td data-label="多腿（做多）">
-                  <div className="native-cell-stack">
-                    <span><span className="trading-side">多</span> {formatNativeQty(pair.long.totalQuantity)} {pair.base}</span>
-                    <small>均价 {formatNativeQty(pair.long.entryPrice)} · 标记 {formatNativeQty(pair.long.markPrice)}</small>
-                    {longMeta ? <small>{longMeta}</small> : null}
-                    <small className={polarity(pair.long.matchedUnrealizedPnl)}>浮盈亏 {moneyWithCurrency(pair.long.matchedUnrealizedPnl, pair.long.quoteCurrency, true)}</small>
-                  </div>
-                </td>
-                <td data-label="空腿（做空）">
-                  <div className="native-cell-stack">
-                    <span><span className="trading-side short">空</span> {formatNativeQty(pair.short.totalQuantity)} {pair.base}</span>
-                    <small>均价 {formatNativeQty(pair.short.entryPrice)} · 标记 {formatNativeQty(pair.short.markPrice)}</small>
-                    {shortMeta ? <small>{shortMeta}</small> : null}
-                    <small className={polarity(pair.short.matchedUnrealizedPnl)}>浮盈亏 {moneyWithCurrency(pair.short.matchedUnrealizedPnl, pair.short.quoteCurrency, true)}</small>
-                  </div>
-                </td>
-                <td data-label="开仓 / 当前毛价差">
+                <td data-label="多腿" className="native-text-col">{legCell('long')}</td>
+                <td data-label="空腿" className="native-text-col">{legCell('short')}</td>
+                <td data-label="毛价差（开仓 / 当前）">
                   <div className="native-cell-stack">
                     <span>开仓 {formatNativePercent(pair.entrySpreadPercent, true)}</span>
-                    <small>当前 {formatNativePercent(pair.markSpreadPercent, true)}</small>
+                    <span>当前 {formatNativePercent(pair.markSpreadPercent, true)}</span>
                   </div>
                 </td>
-                <td data-label="配对名义 / 浮盈亏">
+                <td data-label="资金费差（8 小时 / 年化）">
+                  {!fundingKey ? <span className="native-dim" title="非 1:1 原生永续合约，不读取资金费">—</span>
+                    : !fundingItem ? <span className="native-dim">{funding.error ? '读取失败' : funding.data ? '—' : '读取中…'}</span>
+                    : <div className="native-cell-stack">
+                      <span className={`native-strong ${fundingItem.direction === 'earn' ? 'trading-positive' : fundingItem.direction === 'pay' ? 'trading-negative' : ''}`}>{formatFundingRate(fundingItem.net8h)}</span>
+                      <small>年化 {formatFundingRate(fundingItem.netAnnualized, 2)}</small>
+                      <small>多 {formatFundingRate(fundingItem.long.rate8h)} · 空 {formatFundingRate(fundingItem.short.rate8h)}</small>
+                    </div>}
+                </td>
+                <td data-label="浮盈亏 / 配对名义">
                   {pair.crossSettlement ? <div className="native-cell-stack">
-                    <span>多 {moneyWithCurrency(pair.long.matchedNotional, pair.long.quoteCurrency)} · <em className={polarity(pair.long.matchedUnrealizedPnl)}>{formatNativeMoney(pair.long.matchedUnrealizedPnl, true)}</em></span>
-                    <small>空 {moneyWithCurrency(pair.short.matchedNotional, pair.short.quoteCurrency)} · <em className={polarity(pair.short.matchedUnrealizedPnl)}>{formatNativeMoney(pair.short.matchedUnrealizedPnl, true)}</em></small>
+                    <span className={polarity(pair.long.matchedUnrealizedPnl)}>多 {moneyWithCurrency(pair.long.matchedUnrealizedPnl, pair.long.quoteCurrency, true)}</span>
+                    <span className={polarity(pair.short.matchedUnrealizedPnl)}>空 {moneyWithCurrency(pair.short.matchedUnrealizedPnl, pair.short.quoteCurrency, true)}</span>
+                    <small>名义 {moneyWithCurrency(pair.long.matchedNotional, pair.long.quoteCurrency)} / {moneyWithCurrency(pair.short.matchedNotional, pair.short.quoteCurrency)}</small>
                   </div> : <div className="native-cell-stack">
-                    <span>{moneyWithCurrency(pair.notional, pair.quoteCurrency)}</span>
-                    <small className={polarity(pair.unrealizedPnl)}>{moneyWithCurrency(pair.unrealizedPnl, pair.quoteCurrency, true)}</small>
+                    <span className={`native-strong ${polarity(pair.unrealizedPnl) ?? ''}`}>{moneyWithCurrency(pair.unrealizedPnl, pair.quoteCurrency, true)}</span>
+                    <small>多 {formatNativeMoney(pair.long.matchedUnrealizedPnl, true)} · 空 {formatNativeMoney(pair.short.matchedUnrealizedPnl, true)}</small>
+                    <small>名义 {moneyWithCurrency(pair.notional, pair.quoteCurrency)}</small>
                   </div>}
                 </td>
                 <td data-label="操作" className="native-wide-col">
@@ -363,14 +373,14 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                 </td>
                 <td data-label="开仓均价 / 标记价">
                   <div className="native-cell-stack">
-                    <span>{formatNativeQty(item.entryPrice)}</span>
-                    <small>标记 {formatNativeQty(item.markPrice)}</small>
+                    <span>{formatNativePrice(item.entryPrice)}</span>
+                    <small>标记 {formatNativePrice(item.markPrice)}</small>
                   </div>
                 </td>
                 <td data-label="杠杆 / 强平价">
                   <div className="native-cell-stack">
                     <span>{item.leverage ? `${formatNativeQty(item.leverage)}×` : '—'}</span>
-                    <small>{item.liquidationPrice ? `强平 ${formatNativeQty(item.liquidationPrice)}` : '强平 —'}</small>
+                    <small>{item.liquidationPrice ? `强平 ${formatNativePrice(item.liquidationPrice)}` : '强平 —'}</small>
                   </div>
                 </td>
                 <td data-label="敞口名义">{moneyWithCurrency(item.notional, item.quoteCurrency)}</td>
@@ -430,14 +440,14 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose }: {
                 </td>
                 <td data-label="开仓均价 / 标记价">
                   <div className="native-cell-stack">
-                    <span>{formatNativeQty(leg.entryPrice)}</span>
-                    <small>标记 {formatNativeQty(leg.markPrice)}</small>
+                    <span>{formatNativePrice(leg.entryPrice)}</span>
+                    <small>标记 {formatNativePrice(leg.markPrice)}</small>
                   </div>
                 </td>
                 <td data-label="杠杆 / 强平价">
                   <div className="native-cell-stack">
                     <span>{leg.leverage ? `${formatNativeQty(leg.leverage)}×` : '—'}</span>
-                    <small>{leg.liquidationPrice ? `强平 ${formatNativeQty(leg.liquidationPrice)}` : '强平 —'}</small>
+                    <small>{leg.liquidationPrice ? `强平 ${formatNativePrice(leg.liquidationPrice)}` : '强平 —'}</small>
                   </div>
                 </td>
                 <td data-label="名义价值">{moneyWithCurrency(leg.notional, leg.quoteCurrency)}</td>
@@ -657,26 +667,18 @@ function Ticket({
       <fieldset disabled={!!plan || busy}><legend className="visually-hidden">原生跨所委托参数</legend>
         <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => set('mode', value)} /></div>
         <div className="ns-form-grid">
-          <label className="execution-choice ns-span-all">1:1 原生永续合约
-            <input
-              type="text"
-              list="native-spread-symbols"
-              autoComplete="off"
-              autoCapitalize="characters"
-              spellCheck={false}
-              maxLength={24}
-              value={form.symbol}
-              placeholder="如 BTCUSDT / INTC"
-              onChange={event => set('symbol', event.target.value.toUpperCase().replace(/\s+/g, ''))}
-              onBlur={() => {
-                const normalized = normalizeNativeSymbol(form.symbol);
-                if (normalized && normalized !== form.symbol) set('symbol', normalized);
-              }}
-            />
-            <datalist id="native-spread-symbols">
-              {availableSymbols.map(sym => <option key={sym} value={sym} />)}
-            </datalist>
-          </label>
+          <NativeSymbolInput
+            className="ns-span-all"
+            label="1:1 原生永续合约"
+            value={form.symbol}
+            symbols={availableSymbols}
+            placeholder="如 BTCUSDT / INTC"
+            onChange={value => set('symbol', value)}
+            onCommit={() => {
+              const normalized = normalizeNativeSymbol(form.symbol);
+              if (normalized && normalized !== form.symbol) set('symbol', normalized);
+            }}
+          />
           <div className="ns-core-chips ns-span-all" aria-label="常用标的快速切换">
             {NATIVE_BASES.slice(0, 6).map(itemBase => {
               const sym = `${itemBase}USDT`;
@@ -929,7 +931,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       />
     </div></div>
 
-    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked} onPrefillClose={triggerClosePrefill} />
+    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>自动规则</h2></header>

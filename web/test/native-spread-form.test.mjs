@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  balanceCurrencyLabel, formatNativeMoney, formatNativePercent, formatNativeQty, hasOkxMarginMismatch,
+  balanceCurrencyLabel, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
+  matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, varScreenerNativeHref,
 } from '../src/native-spread-form.ts';
@@ -248,4 +249,31 @@ test('原生组合状态判定、数值格式化、带入平仓、币种标签�
   assert.equal(nativeMarginModeLabel('one-way'), '单向全仓');
   assert.deepEqual(['crypto', 'equity', 'other'].map(nativeAssetClassLabel), ['加密永续', '股票/ETF', '其他永续']);
   assert.deepEqual(['USDT', 'USD', 'USDC'].map(balanceCurrencyLabel), ['USDT', 'USD 联合估值', 'USDC']);
+});
+
+test('持仓表的价格、资金费率格式与资金费查询路径', () => {
+  assert.deepEqual(['351.7291666666667', '1075.747153152286', '137.519743', '0.708512345', '98000', null, 'x'].map(formatNativePrice),
+    ['351.7292', '1,075.75', '137.5197', '0.708512', '98,000', '—', '—']);
+  assert.deepEqual([0.00025, -0.00012, 0, null, Number.NaN, 0.000000001].map(value => formatFundingRate(value)), ['+0.0250%', '-0.0120%', '0.0000%', '—', '—', '0.0000%']);
+  assert.equal(formatFundingRate(0.2738, 2), '+27.38%');
+  assert.equal(nativeFundingKey({ symbol: 'TAOUSDT', longVenue: 'binance', shortVenue: 'variational', tradableNative: true }), 'TAOUSDT:binance:variational');
+  assert.equal(nativeFundingKey({ symbol: 'not a symbol', longVenue: 'binance', shortVenue: 'bybit', tradableNative: true }), null);
+  assert.equal(nativeFundingKey({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'binance', tradableNative: true }), null);
+  assert.equal(nativeFundingKey({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', tradableNative: false }), null);
+  assert.equal(nativeFundingPath([]), null);
+  assert.equal(nativeFundingPath([{ symbol: 'not a symbol', longVenue: 'binance', shortVenue: 'bybit', tradableNative: true }]), null);
+  // Sorted and de-duplicated so the same holdings keep one shared request path.
+  assert.equal(nativeFundingPath([
+    { symbol: 'TAOUSDT', longVenue: 'binance', shortVenue: 'variational', tradableNative: true },
+    { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', tradableNative: true },
+    { symbol: 'TAOUSDT', longVenue: 'binance', shortVenue: 'variational', tradableNative: true },
+  ]), `/api/native-spread/funding?pairs=${encodeURIComponent('BTCUSDT:binance:bybit,TAOUSDT:binance:variational')}`);
+});
+
+test('合约候选：前缀优先、包含其次，超出上限时报告总数', () => {
+  const symbols = ['BTCUSDT', 'ETHUSDT', 'WBTCUSDT', 'BTTUSDT', 'SOLUSDT'];
+  assert.deepEqual(matchNativeSymbols(symbols, ''), { items: symbols, total: 5 });
+  assert.deepEqual(matchNativeSymbols(symbols, ' bt '), { items: ['BTCUSDT', 'BTTUSDT', 'WBTCUSDT'], total: 3 });
+  assert.deepEqual(matchNativeSymbols(symbols, 'usdt', 2), { items: ['BTCUSDT', 'ETHUSDT'], total: 5 });
+  assert.deepEqual(matchNativeSymbols(symbols, 'DOGE'), { items: [], total: 0 });
 });

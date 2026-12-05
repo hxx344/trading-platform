@@ -1,8 +1,8 @@
 import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
-import { parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
+import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
-import { isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
+import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
 import { canonicalBase } from '../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
@@ -204,6 +204,48 @@ export function formatNativePercent(value: string | null | undefined, signed = f
   return `${signed && num > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted}%`;
 }
 
+/** Prices keep enough digits to compare two venues without the raw feed's 12+ decimals. */
+export function formatNativePrice(value: string | null | undefined): string {
+  if (value == null || value.trim() === '') return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '—';
+  const abs = Math.abs(num);
+  return new Intl.NumberFormat('en-US', abs >= 1000 ? { maximumFractionDigits: 2 } : abs >= 1 ? { maximumFractionDigits: 4 } : { maximumSignificantDigits: 6 }).format(num);
+}
+
+/** A funding rate given as a fraction (0.0001 = 0.01%), signed. */
+export function formatFundingRate(rate: number | null | undefined, digits = 4): string {
+  if (rate == null || !Number.isFinite(rate)) return '—';
+  const text = (rate * 100).toFixed(digits);
+  return `${rate > 0 && Number(text) !== 0 ? '+' : ''}${text}%`;
+}
+
+type FundingPair = Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'tradableNative'>;
+
+/** The key a pair has in GET /api/native-spread/funding, or null for a pair that is not a verified 1:1 native perpetual. */
+export function nativeFundingKey(pair: FundingPair): string | null {
+  const symbol = normalizeNativeSymbol(pair.symbol);
+  if (!pair.tradableNative || !symbol || !isDynamicNativeSymbol(symbol) || !nativeBaseOf(symbol) || pair.longVenue === pair.shortVenue) return null;
+  return `${symbol}:${pair.longVenue}:${pair.shortVenue}`;
+}
+
+export function nativeFundingPath(pairs: readonly FundingPair[]): string | null {
+  const keys = [...new Set(pairs.flatMap(pair => nativeFundingKey(pair) ?? []))].sort().slice(0, NATIVE_FUNDING_MAX_PAIRS);
+  return keys.length ? `/api/native-spread/funding?pairs=${encodeURIComponent(keys.join(','))}` : null;
+}
+
+/** Candidates for the contract input: symbols starting with the typed text first, then those containing it. */
+export function matchNativeSymbols(symbols: readonly string[], query: string, limit = 50): { items: string[]; total: number } {
+  const text = query.toUpperCase().replace(/\s+/g, '');
+  if (!text) return { items: symbols.slice(0, limit), total: symbols.length };
+  const starts: string[] = [], contains: string[] = [];
+  for (const symbol of symbols) {
+    const at = symbol.indexOf(text);
+    if (at === 0) starts.push(symbol);
+    else if (at > 0) contains.push(symbol);
+  }
+  return { items: [...starts, ...contains].slice(0, limit), total: starts.length + contains.length };
+}
 export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,

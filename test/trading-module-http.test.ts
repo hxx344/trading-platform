@@ -124,6 +124,29 @@ test('原生详情拒绝重复参数并在 HTTP 客户端断开时中止读取',
   });
 });
 
+test('原生资金费接口转发配对查询、拒绝重复参数，未接线时 503，只读令牌不可访问', async () => {
+  const seen: unknown[] = [];
+  const view = { fetchedAt: 1, pairs: [] };
+  await withTradingHttp(executor => {
+    const module = nativeSpreadHttp(executor, { async funding(input: unknown) { seen.push(input); return view; } });
+    assert.equal(registerModuleHttp([module]).match('GET', '/api/native-spread/funding')?.timeoutMs, 20_000);
+    return [module];
+  }, async (base, cookie, readToken) => {
+    const root = `${base}/api/native-spread/funding`;
+    const bad = await fetch(`${root}?pairs=BTCUSDT:binance:bybit&pairs=ETHUSDT:binance:bybit`, { headers: { cookie } });
+    assert.equal(bad.status, 400);
+    const ok = await fetch(`${root}?pairs=BTCUSDT:binance:bybit`, { headers: { cookie } });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), view);
+    assert.deepEqual(seen, [{ pairs: 'BTCUSDT:binance:bybit' }]);
+    assert.equal((await fetch(`${root}?pairs=BTCUSDT:binance:bybit`, { headers: { authorization: `Bearer ${readToken}` } })).status, 403);
+    assert.equal((await fetch(`${root}?pairs=BTCUSDT:binance:bybit`)).status, 401);
+  });
+  await withTradingHttp(executor => [nativeSpreadHttp(executor, {})], async (base, cookie) => {
+    assert.equal((await fetch(`${base}/api/native-spread/funding?pairs=BTCUSDT:binance:bybit`, { headers: { cookie } })).status, 503);
+  });
+});
+
 test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退', async () => {
   const empty = () => ({});
   const read = async () => ({});

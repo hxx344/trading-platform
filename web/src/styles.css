@@ -626,6 +626,20 @@ span.news-coin{cursor:default}
 .oil-page .ns-swap{padding-inline:9px}
 .oil-page .ns-ticket fieldset>.button.primary{width:100%;max-width:560px;justify-content:center}
 .oil-page .ns-ticket fieldset>span[role="status"]{display:block;margin-top:8px;font-size:12px;color:var(--text-secondary);line-height:1.6}
+/* 合约输入的候选列表：自绘组合框，替代浏览器原生 datalist 弹层。 */
+.oil-page .ns-symbol{position:relative}
+.oil-page .ns-symbol input{width:100%;padding-right:34px}
+.oil-page .ns-symbol-toggle{position:absolute;inset:0 0 0 auto;width:32px;display:grid;place-items:center;border:0;background:none;padding:0;min-height:0;color:var(--text-tertiary);cursor:pointer}
+.oil-page .ns-symbol-toggle:hover{color:var(--text-primary)}
+.oil-page .ns-symbol-toggle svg{transition:transform .16s ease}
+.oil-page .ns-symbol.open .ns-symbol-toggle svg{transform:rotate(180deg)}
+.oil-page .ns-symbol-list{position:absolute;z-index:20;top:calc(100% + 4px);left:0;right:0;max-height:220px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;margin:0;padding:4px;list-style:none;background:var(--surface-3);border:1px solid var(--surface-6);border-radius:var(--radius-md);box-shadow:var(--shadow-md)}
+.oil-page .ns-symbol-list li[role="option"]{display:flex;align-items:baseline;padding:7px 10px;border-radius:var(--radius-sm);font-family:var(--font-mono);font-size:12px;line-height:1.3;color:var(--text-tertiary);cursor:pointer}
+.oil-page .ns-symbol-list li[role="option"] strong{font-weight:600;color:var(--text-primary)}
+.oil-page .ns-symbol-list li[role="option"].active{background:var(--surface-5)}
+.oil-page .ns-symbol-list li[role="option"][aria-selected="true"],.oil-page .ns-symbol-list li[role="option"][aria-selected="true"] strong{color:var(--accent)}
+.oil-page .ns-symbol-note{padding:7px 10px;font-size:11px;line-height:1.5;color:var(--text-tertiary)}
+@media(prefers-reduced-motion:reduce){.oil-page .ns-symbol-toggle svg{transition:none}}
 @media(max-width:760px){
   .oil-page .ns-kpi-grid,.oil-page .ns-legs-grid,.oil-page .ns-depth-grid{padding-inline:14px}
   .oil-page .variational-session-field input{font-size:16px}
@@ -650,6 +664,21 @@ span.news-coin{cursor:default}
 .native-tag.warn{background:var(--warning-soft);color:var(--warning)}
 .native-tag.accent{background:var(--accent-subtle);color:var(--accent)}
 .native-table-wide td .button{min-height:28px;padding:4px 10px;font-size:11px}
+/* 跨所配对持仓：两腿列左对齐成块，数值列右对齐，行间加分隔线。 */
+.native-pairs-table th.native-text-col,.native-pairs-table td.native-text-col{text-align:left}
+.native-pairs-table .trading-leg-name>span.trading-warning{color:var(--warning)}
+.native-leg{display:flex;flex-direction:column;align-items:flex-start;gap:3px}
+.native-leg-head{display:inline-flex;flex-wrap:wrap;align-items:center;gap:3px 6px;color:var(--text-secondary)}
+.native-leg-head>*{white-space:nowrap}
+.native-leg-head strong{font-weight:600;color:var(--text-primary)}
+.native-leg small{font-size:11px;color:var(--text-tertiary)}
+.native-strong{font-size:.78125rem;font-weight:650}
+.native-dim{color:var(--text-tertiary)}
+@media(min-width:761px){
+  .trading-position-table.native-pairs-table tbody th,.trading-position-table.native-pairs-table tbody td{padding-block:11px}
+  .native-pairs-table tbody tr+tr>th,.native-pairs-table tbody tr+tr>td{border-top:1px solid var(--surface-4)}
+  .native-pairs-table td:last-child{vertical-align:middle}
+}
 @media(min-width:761px){
   .trading-position-table.native-table-wide th,.trading-position-table.native-table-wide td{padding:8px}
   .trading-position-table.native-table-wide th:first-child{padding-left:12px}

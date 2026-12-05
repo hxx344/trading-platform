@@ -47,6 +47,8 @@ export function nativeIntent(ticket: NativeTicket, bounds?: [string, string]): P
     legs: [leg(ticket.longVenue, 'long', 0), leg(ticket.shortVenue, 'short', 1)], native: ticket };
 }
 export const NATIVE_PORTFOLIO_READ_MS = 15_000;
+/** Most pairs one GET /api/native-spread/funding read accepts. */
+export const NATIVE_FUNDING_MAX_PAIRS = 40;
 
 export function sameNativePair(a: NativePair, b: NativePair): boolean {
   return a.symbol === b.symbol && (a.longVenue === b.longVenue || a.longVenue === b.shortVenue || a.shortVenue === b.longVenue || a.shortVenue === b.shortVenue);

@@ -789,3 +789,8 @@
 .app-shell > .workspace > .app-content > .app-content-inner:has(.perp-scanner) { max-width: none; }
 /* 末列表头的读屏文字是 1px 的绝对定位块，贴在右对齐的表头右缘外，表格放得下时也多出 1px 横向滚动条；改为贴左缘。 */
 .perp-scanner .perp-scanner-table > thead > tr > th:last-child > .perp-sr-only { left: 0; }
+/* —— 本服务补充 —— 交易入口列对齐：单元格沿用数值列的右对齐，两个入口又按内容定宽，有无禁用原因时按钮左右错位；
+ * 宽屏上表格的富余宽度还会摊进这一列。改为两条等宽轨道靠左排，列宽固定为两条轨道加间距与内边距，富余宽度留给数据列。 */
+.perp-scanner .perp-scanner-table > thead > tr > th[data-column="crossexImport"] { width: 224px; min-width: 224px; }
+.perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > td[data-column="crossexImport"] { text-align: left; }
+.perp-scanner .scanner-trade-entries { display: grid; grid-auto-flow: row; grid-template-columns: repeat(2, 104px); grid-auto-columns: auto; justify-content: start; }

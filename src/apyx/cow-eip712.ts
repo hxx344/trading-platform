@@ -1,12 +1,14 @@
-// 以太坊主网 CoW Protocol (GPv2) 零外部依赖 EIP-712 订单与撤单签名器（docs/apyx.md 第 6 节）。
+// 以太坊主网 CoW Protocol (GPv2) 零外部依赖 EIP-712 / ERC-1271 订单与撤单签名器（docs/apyx.md 第 6 节）。
 // 强制白名单硬锁：
 // - 仅允许以太坊主网（chainId = 1）与官方 GPv2Settlement（0x9008...ab41）；
 // - 仅允许 USDC <-> apxUSD 双向交易对，禁止任何其他 ERC-20；
-// - receiver 必须严格等于签名热钱包自身，feeAmount 必须为 0，partiallyFillable 必须为 false（Fill-or-Kill）；
+// - receiver 必须严格等于交易主体自身（EOA 模式为热钱包，Vault 模式为金库合约地址）；
+// - feeAmount 必须为 0，partiallyFillable 必须为 false（Fill-or-Kill）；
 // - validTo 强制落在短有效期窗口 [60s, 600s] 内，禁止签发长期/永久限价单。
 import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
 import { bytesOf, callData, concatBytes, hexOf, isAddress, lower } from '../mev/codec.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
+import { encodeVaultEip1271Signature, signVaultOrderApproval } from './vault-deploy.ts';
 
 const utf8 = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'utf8'));
 
@@ -102,6 +104,8 @@ export interface CowOrderParams {
   buyTokenBalance?: 'erc20';
 }
 
+export type CowSigningScheme = 'eip712' | 'eip1271';
+
 export interface CowOrderCreationPayload {
   sellToken: string;
   buyToken: string;
@@ -116,13 +120,16 @@ export interface CowOrderCreationPayload {
   partiallyFillable: false;
   sellTokenBalance: 'erc20';
   buyTokenBalance: 'erc20';
-  signingScheme: 'eip712';
+  signingScheme: CowSigningScheme;
   signature: string;
   from: string;
 }
 
 export interface SignedCowOrder {
   owner: string;
+  signer: string;
+  signingScheme: CowSigningScheme;
+  vaultEpoch: bigint | null;
   orderStructHash: string;
   orderDigest: string;
   orderUid: string;
@@ -158,7 +165,7 @@ export function validateWhitelistedCowOrder(
   appData: string;
   appDataHash: string;
 } {
-  if (!isAddress(owner)) throw new Error('无效的签名钱包地址');
+  if (!isAddress(owner) || /^0x0{40}$/i.test(owner)) throw new Error('无效的交易钱包地址');
   const ownerLower = lower(owner);
   if (!isAddress(params.sellToken) || !isAddress(params.buyToken)) {
     throw new Error('订单代币地址无效');
@@ -171,7 +178,7 @@ export function validateWhitelistedCowOrder(
     throw new Error('白名单拦截：仅允许以太坊主网 USDC <-> apxUSD 双向交易对');
   }
   if (!isAddress(params.receiver) || lower(params.receiver) !== ownerLower) {
-    throw new Error('白名单拦截：订单收款地址必须严格等于热钱包自身');
+    throw new Error('白名单拦截：订单收款地址必须严格等于交易主体地址');
   }
   if (params.kind !== undefined && params.kind !== 'sell') {
     throw new Error('白名单拦截：仅允许 kind = sell 限价单');
@@ -277,7 +284,7 @@ export function unpackCowOrderUid(orderUid: string): { orderDigest: string; owne
   return { orderDigest, owner, validTo };
 }
 
-/** 对通过白名单校验的 CoW 限价单进行纯 TS EIP-712 签名并生成提交载荷。 */
+/** 对通过白名单校验的 EOA CoW 限价单进行纯 TS EIP-712 签名并生成提交载荷。 */
 export function signCowOrder(
   params: CowOrderParams,
   privateKey: string,
@@ -291,6 +298,9 @@ export function signCowOrder(
   const orderUid = packCowOrderUid(digest, owner, checked.validTo);
   return {
     owner,
+    signer: owner,
+    signingScheme: 'eip712',
+    vaultEpoch: null,
     orderStructHash: hexOf(structHash),
     orderDigest: hexOf(digest),
     orderUid,
@@ -312,6 +322,85 @@ export function signCowOrder(
       signingScheme: 'eip712',
       signature,
       from: owner,
+    },
+  };
+}
+
+/**
+ * 为 ApyxCowVault 签发 ERC-1271 CoW 限价单：
+ * - from / receiver / orderUid.owner 均为金库合约地址；
+ * - operator 私钥仅签署金库域隔离的 VaultOrderApproval(orderDigest, epoch)；
+ * - 完整 signature = abi.encode(GPv2OrderData, epoch, operatorSig)，透传给金库 isValidSignature。
+ */
+export function signVaultCowOrder(
+  params: CowOrderParams,
+  options: {
+    vaultAddress: string;
+    operatorPrivateKey: string;
+    orderEpoch: bigint;
+    nowSec?: number;
+  },
+): SignedCowOrder {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  if (!isAddress(options.vaultAddress) || /^0x0{40}$/i.test(options.vaultAddress)) {
+    throw new Error('无效的 Vault 金库合约地址');
+  }
+  const vault = lower(options.vaultAddress);
+  const operator = lower(addressOf(options.operatorPrivateKey));
+  if (operator === vault) {
+    throw new Error('冷热分权拦截：操作员热钱包地址不能与金库地址相同');
+  }
+  if (typeof options.orderEpoch !== 'bigint' || options.orderEpoch <= 0n) {
+    throw new Error('金库 orderEpoch 须为正整数');
+  }
+  const checked = validateWhitelistedCowOrder(params, vault, nowSec);
+  const structHash = hashCowOrderStruct(checked);
+  const digest = computeCowOrderDigest(structHash);
+  const digestHex = hexOf(digest);
+  const orderUid = packCowOrderUid(digest, vault, checked.validTo);
+  const operatorSig = signVaultOrderApproval(
+    vault,
+    digestHex,
+    options.orderEpoch,
+    options.operatorPrivateKey,
+    ETH_MAINNET_CHAIN_ID,
+  );
+  const signature = encodeVaultEip1271Signature({
+    sellToken: checked.sellToken,
+    buyToken: checked.buyToken,
+    receiver: checked.receiver,
+    sellAmount: checked.sellAmount,
+    buyAmount: checked.buyAmount,
+    validTo: checked.validTo,
+    appData: checked.appDataHash,
+  }, options.orderEpoch, operatorSig);
+
+  return {
+    owner: vault,
+    signer: operator,
+    signingScheme: 'eip1271',
+    vaultEpoch: options.orderEpoch,
+    orderStructHash: hexOf(structHash),
+    orderDigest: digestHex,
+    orderUid,
+    signature,
+    payload: {
+      sellToken: checked.sellToken,
+      buyToken: checked.buyToken,
+      receiver: checked.receiver,
+      sellAmount: checked.sellAmount.toString(),
+      buyAmount: checked.buyAmount.toString(),
+      validTo: checked.validTo,
+      appData: checked.appData,
+      appDataHash: checked.appDataHash,
+      feeAmount: '0',
+      kind: 'sell',
+      partiallyFillable: false,
+      sellTokenBalance: 'erc20',
+      buyTokenBalance: 'erc20',
+      signingScheme: 'eip1271',
+      signature,
+      from: vault,
     },
   };
 }

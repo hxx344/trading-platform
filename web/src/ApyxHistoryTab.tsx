@@ -3,10 +3,10 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type { ApyxExecMode, ApyxHedgeRecord, ApyxPositionRecord } from '../../src/apyx/exec-types.ts';
 import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
-import type { PageCursor } from '../../src/contracts.ts';
+import { pageCursor, type PageCursor } from '../../src/contracts.ts';
 import { api, ApiError } from './api.ts';
 import { fmtDateTime } from './apyx-form.ts';
-import { APYX_EXEC_BASE, formatRawToken } from './apyx-exec-form.ts';
+import { APYX_EXEC_BASE, formatRawToken, shortHex } from './apyx-exec-form.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 
 type HistoryItem = ApyxPositionRecord & { hedges: ApyxHedgeRecord[] };
@@ -35,7 +35,7 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
     setError(null);
     try {
       const qs = new URLSearchParams({ mode, limit: '25' });
-      if (cursor) qs.set('before', `${cursor.at}:${cursor.id}`);
+      if (cursor) qs.set('before', pageCursor(cursor.at, cursor.id));
       const res = await api<HistoryReply>(`${APYX_EXEC_BASE}/history?${qs}`, {
         timeoutMs: 12_000,
         signal: ctrl.signal,
@@ -120,7 +120,14 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
                       </button>
                       <small className="apyx-cell-sub">{fmtDateTime(item.closedAt)}</small>
                     </td>
-                    <td><span className={`apyx-pill ${item.mode === 'live' ? 'err' : 'info'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span></td>
+                    <td>
+                      <span className={`apyx-pill ${item.mode === 'live' ? 'err' : 'info'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span>
+                      <small className="apyx-cell-sub">
+                        {item.walletMode === 'vault'
+                          ? `Vault ${shortHex(item.vaultAddress ?? item.tradingAddress, 6, 4)}`
+                          : 'EOA'}
+                      </small>
+                    </td>
                     <td className="num">{formatRawToken(item.apxQtyRaw, APYX_DECIMALS.apxUsd, 2)}</td>
                     <td className="num">${item.entryAvgPriceUsd.toFixed(4)} → {item.exitAvgPriceUsd !== null ? `$${item.exitAvgPriceUsd.toFixed(4)}` : '—'}</td>
                     <td className="num">{item.hedgedStrcQty}</td>

@@ -196,7 +196,8 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
   const maxRpcStaleSec = intInRange(obj.maxRpcStaleSec, 15, 180, '主网 RPC 陈旧上限(秒)');
   const maxStrcStaleSec = intInRange(obj.maxStrcStaleSec, 5, 120, 'STRC 报价陈旧上限(秒)');
   const maxDailyLossUsd = Math.round(finiteInRange(obj.maxDailyLossUsd, 20, 100_000, '单日亏损硬熔断(USD)') * 100) / 100;
-  const minEthGas = Math.round(finiteInRange(obj.minEthGas, 0.001, 1.0, 'ETH Gas 警戒下限') * 10000) / 10000;
+  // 允许配置 0（Vault 纯短有效期无 Gas 模式），默认仍为 0.008 ETH
+  const minEthGas = Math.round(finiteInRange(obj.minEthGas, 0, 1.0, 'ETH Gas 警戒下限') * 10000) / 10000;
 
   return {
     tiers,
@@ -419,12 +420,57 @@ export function sanitizeExecError(error: unknown, maxLen = 200): string {
   return cleaned.slice(0, maxLen) || '未知错误';
 }
 
+/** Vault 链上价格硬护栏纯 BigInt 交叉相乘校对，严守 L208，与 ApyxCowVault.sol 逐比特同口径。 */
+export function computeVaultEffectiveMaxBuy1e8(
+  cr1e8: bigint,
+  minBuyDiscountBps: number,
+  ownerMaxBuyPrice1e8: bigint,
+): bigint {
+  if (cr1e8 <= 0n || ownerMaxBuyPrice1e8 <= 0n || minBuyDiscountBps < 0 || minBuyDiscountBps > 10_000) return 0n;
+  const oracleBuyCap = (cr1e8 * BigInt(10_000 - minBuyDiscountBps)) / 10_000n;
+  return oracleBuyCap < ownerMaxBuyPrice1e8 ? oracleBuyCap : ownerMaxBuyPrice1e8;
+}
+
+export function computeVaultEffectiveMinSell1e8(
+  cr1e8: bigint,
+  minSellCrRatioBps: number,
+  ownerMinSellPrice1e8: bigint,
+): bigint {
+  if (cr1e8 <= 0n || ownerMinSellPrice1e8 <= 0n || minSellCrRatioBps < 0) return 0n;
+  const oracleSellFloor = minSellCrRatioBps === 0
+    ? 0n
+    : (cr1e8 * BigInt(minSellCrRatioBps) + 9_999n) / 10_000n;
+  return oracleSellFloor > ownerMinSellPrice1e8 ? oracleSellFloor : ownerMinSellPrice1e8;
+}
+
+export function vaultBuyOrderSatisfiesGuard(
+  sellUsdcRaw: bigint,
+  buyApxRaw: bigint,
+  effectiveMaxBuy1e8: bigint,
+): boolean {
+  return effectiveMaxBuy1e8 > 0n && sellUsdcRaw > 0n && buyApxRaw > 0n && sellUsdcRaw * 10n ** 20n <= buyApxRaw * effectiveMaxBuy1e8;
+}
+
+export function vaultSellOrderSatisfiesGuard(
+  sellApxRaw: bigint,
+  buyUsdcRaw: bigint,
+  effectiveMinSell1e8: bigint,
+): boolean {
+  return effectiveMinSell1e8 > 0n && sellApxRaw > 0n && buyUsdcRaw > 0n && buyUsdcRaw * 10n ** 20n >= sellApxRaw * effectiveMinSell1e8;
+}
+
+export type ApyxWalletMode = 'eoa' | 'vault';
 export type CowOrderSide = 'buy_apx' | 'sell_apx';
 export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown';
 
 export interface ApyxCowOrderRecord {
   orderUid: string;
   mode: ApyxExecMode;
+  walletMode: ApyxWalletMode;
+  vaultAddress: string | null;
+  signingScheme: 'eip712' | 'eip1271';
+  operatorAddress: string | null;
+  vaultEpoch: string | null;
   side: CowOrderSide;
   tierIndex: number | null;
   positionId: string | null;
@@ -453,6 +499,9 @@ export type ApyxPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' |
 export interface ApyxPositionRecord {
   id: string;
   mode: ApyxExecMode;
+  walletMode: ApyxWalletMode;
+  vaultAddress: string | null;
+  tradingAddress: string | null;
   status: ApyxPositionStatus;
   apxQtyRaw: string;
   apxSoldRaw: string;
@@ -509,6 +558,27 @@ export interface ApyxApproveTxRecord {
   token: 'USDC' | 'apxUSD';
   spender: string;
   amountRaw: string;
+  nonce: number;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  worstFeeWei: string;
+  status: ApproveTxStatus;
+  blockNumber: number | null;
+  blockHash: string | null;
+  createdAt: number;
+  updatedAt: number;
+  error: string | null;
+}
+
+export type ApyxVaultTxKind = 'invalidate_orders' | 'bump_epoch' | 'emergency_pause';
+
+export interface ApyxVaultTxRecord {
+  txHash: string;
+  vaultAddress: string;
+  operatorAddress: string;
+  kind: ApyxVaultTxKind;
+  orderUids: string[];
   nonce: number;
   gasLimit: string;
   maxFeePerGas: string;

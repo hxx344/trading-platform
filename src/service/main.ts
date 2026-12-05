@@ -694,7 +694,12 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   const mev = openMev({
     config: config.mev,
     secrets: secrets.mev,
-    others: () => [...asterWallets, ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
+    others: () => [
+      ...asterWallets,
+      ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
+      ...(apyxRef?.tradingAddress() ? [apyxRef.tradingAddress()!] : []),
+      ...(asterWick?.asterWalletAddresses() ?? []),
+    ],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
@@ -765,6 +770,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       ...asterWallets,
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
       ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
+      ...(apyxRef?.tradingAddress() ? [apyxRef.tradingAddress()!] : []),
     ],
     // 只用于拒绝文案：指出撞上的是哪个已登记账户，方便分清主钱包与子账号（docs/aster-wick.md 第 10 节）。
     describeAddress: address => {
@@ -773,7 +779,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         if (account.signer.toLowerCase() === address) return ` ASTER 账户「${name}」的 API 钱包`;
       }
       if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
-      if (apyxRef?.walletAddress()?.toLowerCase() === address) return ' Apyx 钱包';
+      if (apyxRef?.walletAddress()?.toLowerCase() === address || apyxRef?.tradingAddress()?.toLowerCase() === address) return ' Apyx 钱包';
       return null;
     },
     peerBusySymbols: () => (apyx ? apyx.busySymbols() : new Set()),

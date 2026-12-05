@@ -1,9 +1,11 @@
-// Apyx 独立监控页离线替身预览：仅绑定 127.0.0.1，注入逼真历史与脱锚/回退/高利用率场景，不访问真实外网。
-//   pnpm build:web; node scripts/dev-apyx.ts [--port 4739]
+// Apyx 独立监控与 Vault 执行页离线替身预览：仅绑定 127.0.0.1，注入逼真历史与脱锚/回退/高利用率/ERC-1271 金库场景，不访问真实外网。
+//   pnpm build:web; node scripts/dev-apyx.ts [--port 4739] [--unconfigured]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { AbiCoder, keccak256, Transaction } from 'ethers';
+import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
@@ -12,10 +14,19 @@ import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
 import { createApyxStore } from '../src/apyx/store.ts';
+import { VAULT_RUNTIME_CODE } from '../src/apyx/vault-artifact.ts';
+import {
+  DEFAULT_VAULT_GUARD_CONFIG,
+  encodeBumpOrderEpochCall,
+  encodeEmergencyPauseCall,
+  encodeGetVaultStateCall,
+  encodeInvalidateCowOrderCall,
+  encodeInvalidateCowOrdersCall,
+  encodeIsValidSignatureCall,
+} from '../src/apyx/vault-deploy.ts';
 import type { AccountBinding, Instrument, Quote } from '../src/contracts.ts';
 import type { OrderReport, VenueConnector } from '../src/connector.ts';
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
-import { AbiCoder } from 'ethers';
 import { createExecutor } from '../src/executor.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
@@ -23,7 +34,12 @@ import { openStore } from '../src/store.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { demoHttp } from './demo-http.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' } } });
+const { values } = parseArgs({
+  options: {
+    port: { type: 'string', default: '4739' },
+    unconfigured: { type: 'boolean', default: false },
+  },
+});
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 
@@ -57,7 +73,6 @@ apyxStore.upsertOracleRounds(rounds);
 const totalPoints = 240;
 for (let i = 0; i < totalPoints; i++) {
   const offsetMin = (totalPoints - i) * 30;
-  // 留出一段 90 分钟断档（测试 SvgPlot 断线）
   if (offsetMin >= 600 && offsetMin <= 690) continue;
   const at = now - offsetMin * 60_000;
   const isCrash = offsetMin <= 720 && offsetMin >= 300;
@@ -282,7 +297,39 @@ const feed = createApyxFeed({
 
 await feed.pollOnce();
 
-// 离线替身 CoW / 主网 RPC / Binance 连接器，供四页签浏览器端到端验收
+// 离线替身 ERC-1271 Vault 合约状态 / CoW / 主网 RPC / Binance 连接器
+const DEV_VAULT_ADDR = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const DEV_OWNER_ADDR = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const DEV_ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+// 离线演示专用固定占位私钥，严禁用于真实链上资产
+const DEV_OPERATOR_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
+const DEV_OPERATOR_ADDR = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+
+const SEL_GET_VAULT_STATE = encodeGetVaultStateCall();
+const SEL_EMERGENCY_PAUSE = encodeEmergencyPauseCall();
+const SEL_BUMP_EPOCH = encodeBumpOrderEpochCall();
+const DUMMY_UID = '0x' + '11'.repeat(56);
+const SEL_INVALIDATE_ONE = encodeInvalidateCowOrderCall(DUMMY_UID).slice(0, 10);
+const SEL_INVALIDATE_MANY = encodeInvalidateCowOrdersCall([DUMMY_UID]).slice(0, 10);
+const SEL_IS_VALID_SIG = encodeIsValidSignatureCall('0x' + '00'.repeat(32), '0x').slice(0, 10);
+
+const devVaultState = {
+  owner: DEV_OWNER_ADDR,
+  pendingOwner: DEV_ZERO_ADDR,
+  operator: DEV_OPERATOR_ADDR,
+  paused: false,
+  orderEpoch: 1n,
+  // 设 ownerMaxBuyPrice = $0.8000，使 -8% 档位（约 $0.8047）直观触发链上护栏拦截，同时 -10% / -12% 正常通过
+  guard: {
+    ...DEFAULT_VAULT_GUARD_CONFIG,
+    ownerMaxBuyPrice: 80_000_000n,
+  },
+};
+const invalidatedUids = new Set<string>();
+const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string }>();
+let devBlockNum = 25_000_000;
+let devOpNonce = 2;
+
 const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
   async postOrder(payload, expectedUid) {
@@ -304,28 +351,132 @@ const devCow: CowClient = {
     }
   },
 };
+
 const coder = AbiCoder.defaultAbiCoder();
 const devRpc = (): RpcClient => {
+  const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-block-${numHex}`, 'utf8'));
   const handle = (method: string, params: readonly unknown[]): unknown => {
+    const blockSec = Math.floor(Date.now() / 1000);
     if (method === 'eth_chainId') return '0x1';
-    if (method === 'eth_getBlockByNumber') return { number: '0x17d7840', timestamp: '0x6b49d200', baseFeePerGas: '0x3b9aca00', hash: '0x' + 'aa'.repeat(32) };
-    if (method === 'eth_getBalance') return '0x' + (150_000_000_000_000_000n).toString(16);
-    if (method === 'eth_getTransactionCount') return '0x2';
+    if (method === 'eth_getBlockByNumber') {
+      const tag = String(params[0] ?? 'latest');
+      const numHex = tag.startsWith('0x') ? tag : `0x${devBlockNum.toString(16)}`;
+      return {
+        number: numHex,
+        timestamp: `0x${blockSec.toString(16)}`,
+        baseFeePerGas: '0x3b9aca00',
+        hash: blockHashFor(numHex),
+      };
+    }
+    if (method === 'eth_getCode') {
+      const addr = String(params[0] ?? '').toLowerCase();
+      return addr === DEV_VAULT_ADDR ? VAULT_RUNTIME_CODE : '0x';
+    }
+    if (method === 'eth_getBalance') {
+      const addr = String(params[0] ?? '').toLowerCase();
+      return addr === DEV_VAULT_ADDR ? '0x0' : `0x${(150_000_000_000_000_000n).toString(16)}`;
+    }
+    if (method === 'eth_getTransactionCount') {
+      return `0x${devOpNonce.toString(16)}`;
+    }
     if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
-    if (method === 'eth_estimateGas') return '0xc350';
-    if (method === 'eth_sendRawTransaction') return '0x' + 'dd'.repeat(32);
+    if (method === 'eth_estimateGas') return '0x15f90';
+    if (method === 'eth_sendRawTransaction') {
+      const rawTx = String(params[0] ?? '');
+      const parsed = Transaction.from(rawTx);
+      const txHash = (parsed.hash ?? keccak256(rawTx)).toLowerCase();
+      const dataHex = (parsed.data ?? '0x').toLowerCase();
+      const sel = dataHex.slice(0, 10);
+      if (sel === SEL_EMERGENCY_PAUSE) {
+        devVaultState.paused = true;
+      } else if (sel === SEL_BUMP_EPOCH) {
+        devVaultState.orderEpoch += 1n;
+      } else if (sel === SEL_INVALIDATE_MANY) {
+        const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
+        for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
+      } else if (sel === SEL_INVALIDATE_ONE) {
+        const uid = String(coder.decode(['bytes'], `0x${dataHex.slice(10)}`)[0]);
+        invalidatedUids.add(uid.toLowerCase());
+      }
+      devBlockNum += 1;
+      devOpNonce += 1;
+      const bHex = `0x${devBlockNum.toString(16)}`;
+      txReceipts.set(txHash, {
+        blockNumber: bHex,
+        blockHash: blockHashFor(bHex),
+        from: (parsed.from ?? DEV_OPERATOR_ADDR).toLowerCase(),
+      });
+      return txHash;
+    }
     if (method === 'eth_getTransactionReceipt') {
-      return { transactionHash: params[0], from: '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a', status: '0x1', blockNumber: '0x17d7840', blockHash: '0x' + 'aa'.repeat(32), gasUsed: '0xc350', effectiveGasPrice: '0x59682f00' };
+      const hash = String(params[0] ?? '').toLowerCase();
+      const rec = txReceipts.get(hash);
+      if (!rec) return null;
+      return {
+        transactionHash: hash,
+        from: rec.from,
+        status: '0x1',
+        blockNumber: rec.blockNumber,
+        blockHash: rec.blockHash,
+        gasUsed: '0xc350',
+        effectiveGasPrice: '0x59682f00',
+      };
     }
     if (method === 'eth_call') {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
-      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === '0x70a08231') return coder.encode(['uint256'], [15_000_000_000n]);
-      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === '0x70a08231') return coder.encode(['uint256'], [0n]);
-      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === '0xdd62ed3e') return coder.encode(['uint256'], [5_000_000_000n]);
-      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === '0xdd62ed3e') return coder.encode(['uint256'], [5_000n * 10n ** 18n]);
-      if (to === COW_CONTRACTS.settlement.toLowerCase()) return coder.encode(['uint256'], [0n]);
+      if (to === DEV_VAULT_ADDR) {
+        if (sel === SEL_GET_VAULT_STATE) {
+          const g = devVaultState.guard;
+          return coder.encode(
+            ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
+            [
+              devVaultState.owner,
+              devVaultState.pendingOwner,
+              devVaultState.operator,
+              devVaultState.paused,
+              devVaultState.orderEpoch,
+              g.minOracleCr,
+              g.maxOracleCr,
+              g.maxOracleStaleSec,
+              g.ownerMaxBuyPrice,
+              g.minBuyDiscountBps,
+              g.maxOrderDuration,
+              g.allowSellOrders,
+              g.ownerMinSellPrice,
+              g.minSellCrRatioBps,
+            ],
+          );
+        }
+        if (sel === SEL_IS_VALID_SIG) {
+          return '0x1626ba7e' + '00'.repeat(28);
+        }
+      }
+      if (to === APYX_CONTRACTS.crOracle.toLowerCase() && sel === ABI_SELECTORS.latestRoundData) {
+        const roundId = (1n << 64n) | 791n;
+        return coder.encode(
+          ['uint80', 'int256', 'uint256', 'uint256', 'uint80'],
+          [roundId, 88_841_400n, BigInt(blockSec - 120), BigInt(blockSec - 60), roundId],
+        );
+      }
+      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === ABI_SELECTORS.balanceOf) {
+        return coder.encode(['uint256'], [15_000_000_000n]);
+      }
+      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === ABI_SELECTORS.balanceOf) {
+        return coder.encode(['uint256'], [0n]);
+      }
+      if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === ABI_SELECTORS.allowance) {
+        return coder.encode(['uint256'], [5_000_000_000n]);
+      }
+      if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === ABI_SELECTORS.allowance) {
+        return coder.encode(['uint256'], [5_000n * 10n ** 18n]);
+      }
+      if (to === COW_CONTRACTS.settlement.toLowerCase()) {
+        const uid = String(coder.decode(['bytes'], `0x${callObj.data.slice(10)}`)[0]);
+        const amt = invalidatedUids.has(uid.toLowerCase()) ? ((1n << 256n) - 1n) : 0n;
+        return coder.encode(['uint256'], [amt]);
+      }
     }
     return '0x0';
   };
@@ -334,6 +485,7 @@ const devRpc = (): RpcClient => {
     async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> { return calls.map(c => ({ ok: true as const, result: handle(c.method, c.params) })); },
   };
 };
+
 const devBnBinding: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: 'dev-bn-1001', accountMode: 'standard', credentialVersion: 1 };
 const devBinance: VenueConnector = {
   venue: 'binance',
@@ -369,6 +521,120 @@ const apyxExec = new ApyxExecEngine({
   createRpcClient: () => devRpc(),
   log: () => {},
 });
+
+// 预置 2 条已结清历史仓位及对冲明细，便于验收 #/apyx/history
+const pos1Id = '11111111-1111-4111-8111-111111111111';
+const pos2Id = '22222222-2222-4222-8222-222222222222';
+apyxExec.store.tx(() => {
+  apyxExec.store.insertPosition({
+    id: pos1Id,
+    mode: 'live',
+    walletMode: 'vault',
+    vaultAddress: DEV_VAULT_ADDR,
+    tradingAddress: DEV_VAULT_ADDR,
+    status: 'closed',
+    apxQtyRaw: (1_282n * 10n ** 18n).toString(),
+    apxSoldRaw: (1_282n * 10n ** 18n).toString(),
+    entryUsdcRaw: (1_000n * 10n ** 6n).toString(),
+    exitUsdcRaw: (1_094_800_000n).toString(),
+    entryAvgPriceUsd: 0.78,
+    exitAvgPriceUsd: 0.854,
+    anchorCrAtEntry: 0.875,
+    hedgeRatio: 0.8,
+    targetStrcQty: '10.2',
+    hedgedStrcQty: '10.2',
+    unwoundStrcQty: '10.2',
+    hedgeAvgPrice: '86.10',
+    unwindAvgPrice: '85.80',
+    hedgeFeeUsd: 0.72,
+    realizedPnlUsd: 97.14,
+    openedAt: now - 16 * 3_600_000,
+    closedAt: now - 4 * 3_600_000,
+    updatedAt: now - 4 * 3_600_000,
+    attentionReason: null,
+  });
+  apyxExec.store.insertHedge({
+    clientOrderId: 'apx-h-dev-vault-1',
+    positionId: pos1Id,
+    mode: 'live',
+    role: 'hedge',
+    attempt: 1,
+    symbol: 'STRCUSDT',
+    side: 'sell',
+    positionSide: 'short',
+    reduceOnly: false,
+    orderType: 'LIMIT_IOC',
+    limitPrice: '85.90',
+    qty: '10.2',
+    filledQty: '10.2',
+    avgPrice: '86.10',
+    feeUsd: 0.36,
+    status: 'filled',
+    remoteId: 'sim-bn-101',
+    sentAt: now - 16 * 3_600_000,
+    ackAt: now - 16 * 3_600_000 + 250,
+    error: null,
+  });
+  apyxExec.store.insertHedge({
+    clientOrderId: 'apx-u-dev-vault-1',
+    positionId: pos1Id,
+    mode: 'live',
+    role: 'unwind',
+    attempt: 1,
+    symbol: 'STRCUSDT',
+    side: 'buy',
+    positionSide: 'short',
+    reduceOnly: true,
+    orderType: 'LIMIT_IOC',
+    limitPrice: '86.00',
+    qty: '10.2',
+    filledQty: '10.2',
+    avgPrice: '85.80',
+    feeUsd: 0.36,
+    status: 'filled',
+    remoteId: 'sim-bn-102',
+    sentAt: now - 4 * 3_600_000,
+    ackAt: now - 4 * 3_600_000 + 220,
+    error: null,
+  });
+  apyxExec.store.insertPosition({
+    id: pos2Id,
+    mode: 'observe',
+    walletMode: 'eoa',
+    vaultAddress: null,
+    tradingAddress: DEV_OPERATOR_ADDR,
+    status: 'closed',
+    apxQtyRaw: (625n * 10n ** 18n).toString(),
+    apxSoldRaw: (625n * 10n ** 18n).toString(),
+    entryUsdcRaw: (500n * 10n ** 6n).toString(),
+    exitUsdcRaw: (536n * 10n ** 6n).toString(),
+    entryAvgPriceUsd: 0.8,
+    exitAvgPriceUsd: 0.8576,
+    anchorCrAtEntry: 0.8884,
+    hedgeRatio: 0.8,
+    targetStrcQty: '5.1',
+    hedgedStrcQty: '5.1',
+    unwoundStrcQty: '5.1',
+    hedgeAvgPrice: '87.20',
+    unwindAvgPrice: '87.10',
+    hedgeFeeUsd: 0.35,
+    realizedPnlUsd: 36.16,
+    openedAt: now - 30 * 3_600_000,
+    closedAt: now - 22 * 3_600_000,
+    updatedAt: now - 22 * 3_600_000,
+    attentionReason: null,
+  });
+});
+
+if (!values.unconfigured) {
+  await apyxExec.setupWallet({
+    mode: 'vault',
+    vaultAddress: DEV_VAULT_ADDR,
+    operatorPrivateKey: DEV_OPERATOR_PK,
+    expectedOwner: DEV_OWNER_ADDR,
+  });
+  await apyxExec.recoverOnBoot(new AbortController().signal);
+}
 await apyxExec.tick();
 
 const run = runExecutor({
@@ -391,7 +657,7 @@ const run = runExecutor({
     flags: { apyx: true },
   }),
   tradeRequests: { apyx: apyxTradeRequests(apyxExec) },
-  startedMessage: `Apyx 监控与执行预览（替身数据）已启动，数据目录 ${dir}`,
+  startedMessage: `Apyx 监控与 Vault 执行预览（替身数据）已启动，数据目录 ${dir}`,
   background: context => [feed.loop(context), apyxExec.loop(context)],
   onStopping: () => { feed.shutdown(); apyxExec.shutdown(); },
   onStopped: async () => { await apyxExec.drain(); feed.close(); apyxStore.close(); },
@@ -402,6 +668,9 @@ for (let i = 0; i < 40 && !link; i++) {
   try { link = readFileSync(join(dir, 'access-url'), 'utf8').trim(); } catch { await new Promise(r => setTimeout(r, 50)); }
 }
 process.stdout.write(`登录并打开 Apyx 监控页：${link}#/apyx\n`);
+if (!values.unconfigured) {
+  process.stdout.write(`已预配置离线 Vault 金库：${DEV_VAULT_ADDR}（Owner ${DEV_OWNER_ADDR} / Operator ${DEV_OPERATOR_ADDR}）\n`);
+}
 
 const stop = () => {
   void run.shutdown('signal').finally(() => {

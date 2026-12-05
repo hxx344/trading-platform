@@ -33,6 +33,7 @@ export interface ApyxManager {
   busy(): string[];
   busySymbols(): ReadonlySet<string>;
   walletAddress(): string | null;
+  tradingAddress(): string | null;
   loop(context: ApyxLoopContext): Promise<void>;
   shutdown(): void;
   drain(): Promise<void>;
@@ -112,6 +113,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     busy: () => exec ? exec.busy() : (execError ? [execError] : []),
     busySymbols: () => exec ? exec.busySymbols() : (execError ? new Set([APYX_HEDGE_SYMBOL]) : new Set()),
     walletAddress: () => exec ? exec.walletAddress() : null,
+    tradingAddress: () => exec ? exec.tradingAddress() : null,
     shutdown(): void {
       feed.shutdown();
       exec?.shutdown();

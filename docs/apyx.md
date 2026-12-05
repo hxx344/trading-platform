@@ -90,11 +90,11 @@
 - **失败处置与回滚基线**：
   - **fail-closed 原则**：以太坊主网 RPC 过期、Chainlink CR 过期/单轮骤降/低于下限、美股休市时 STRC 报价过期、STRC 短时急跌、CoW API 连续失败、Binance L205 冲突或 `apyx-exec.sqlite` 异常，均立即冻结开新买单并按级别撤销活动开仓单、进入 `halted` 并推送飞书告警；暂停/停机期间持续核对未到期 CoW 挂单防止撤单竞态晚成交遗漏对冲。
   - **回滚版本**：**`v0.184.1`**（`sudo bash install.sh --version v0.184.1`）。回滚前在 `#/apyx/trade` 点击「急停全撤」并等待在途 CoW 挂单过期结清、平清 `apxUSD` 与 `STRCUSDT` 持仓；回退后旧版本自动忽略 `apyx-exec.sqlite` 与 `apyx-wallet.json`，`apyx.sqlite` 零变更。
-- **本次不做**：
+- **本次不做（一期 R3 基线；ERC-1271 代理金库扩展见第 8 节）**：
   - 不交易 `apyUSD`，不做 Morpho 闪电贷套利；
-  - 不做链上 `GPv2Settlement.invalidateOrder`（常规撤单零 Gas 走链下 `DELETE /api/v1/orders` + 短 `validTo`）；
+  - EOA（`eip712`）模式不做链上 `GPv2Settlement.invalidateOrder`（常规撤单零 Gas 走链下 `DELETE /api/v1/orders` + 短 `validTo`）；后续第 8 节接入的 `ApyxCowVault`（`eip1271`）因 CoW API 禁止合约单走离链 `DELETE`，改为常规临期/上行零 Gas + 下行/风控/急停走链上 `invalidateCowOrders` / `bumpOrderEpoch` + `emergencyPause`；
   - 不接入只读 MCP 暴露热钱包或持仓接口；
-  - 不支持 Safe / ERC-1271 合约钱包签名（后续可沿当前 `wallet.ts` 抽象平滑扩展）。
+  - 不支持任意第三方通用 Safe 合约钱包直连签单（后续第 8 节扩展支持本系统专用、由硬件钱包或 Safe 多签掌控 `owner` 的冷热分权合约金库 `ApyxCowVault`）。
 
 ### 6.2 定价锚、档位与 CoW Swap 协议边界
 
@@ -138,4 +138,74 @@
 - **高频轮询联动与存储**：开启飞书监控（`enabled === true`）后 `createApyxFeed` 自动维持 **30 秒**活跃轮询，防止无人看页时退回 5 分钟漏掉短时砸盘与脱锚。配置（含乐观锁 `revision`）、规则状态（含砸盘块游标与最近 200 条已报 `txHash`）与最近 100 条触发历史落盘至 `apyx.sqlite` 新增三表（`apyx_alert_config`、`apyx_alert_state`、`apyx_alert_history`），库损坏时保存答 503 且不影响主快照。
 - **接口（`src/apyx/http.ts`，仅登录会话，只读令牌 403，不入 `ReadViewCache`）**：`GET /api/apyx/alerts`、`POST /api/apyx/alerts`（带 `expectedRevision`）、`POST /api/apyx/alerts/test`；`GET /api/apyx` 快照附轻量只读摘要 `alertsSummary`。
 
+## 8 ERC-1271 代理金库（ApyxCowVault）冷热分权扩展（R3）
 
+在保留第 6 节 EOA（`eip712`）兼容路径的前提下，新增专用冷热分权合约金库 `contracts/ApyxCowVault.sol`（`eip1271`）：资金与资产权限留存冷钱包/Safe 多签掌控的 `owner`，服务器仅保留零提币/零授权权限的 `operator` 热私钥用于链下签单及紧急链上风控作废，且严禁两模式静默降级或互换。
+
+### 8.1 合约与冷热分权边界（`contracts/ApyxCowVault.sol`）
+
+- **回滚基线**：**`v0.193.0`**（当前分支已变基对齐主干提交 `bc5c2c55`，回滚命令 `sudo bash install.sh --version v0.193.0`；另见 §8.4 关于 `v0.193.0` 及之前 `v1` SQLite 与 `v0.184.1` 引入 `apyx-exec.sqlite` 前基线的停机清理步骤）。
+
+- **主网硬编码协议地址**：无升级代理、不可自毁，外围关键资金/状态变更函数均受重入锁（`_status`）保护；`receive()` 一律 `revert EthRejected()`，仅保留 `withdrawETH` 应对强制注币救援。
+  - `MAINNET_CHAIN_ID = 1`
+  - `USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`、`APX_USD = 0x98A878b1Cd98131B271883B390f68D2c90674665`
+  - `SETTLEMENT = 0x9008D19f58AAbD9eD0D60971565AA8510560ab41`（`GPv2Settlement`，`COW_DOMAIN_SEPARATOR = 0xc078f884a2676e1345748b1feace7b0abee5d00ecadb6e574dcdd109a63e8943`）
+  - `VAULT_RELAYER = 0xC92E8bdf79f0507f65a392b0ab4667716BFE0110`（`GPv2VaultRelayer`）
+  - `CR_ORACLE = 0x2037a5Eb67aa9B2FBF50042B724D8c4dB80F23b4`（Chainlink Capped CR，8 位小数 `1e8`）
+- **冷钱包 `owner`（`Ownable2Step`）**：通过 `transferOwnership` + `acceptOwnership` / `cancelOwnershipTransfer` 两步交接，永久禁用 `renounceOwnership()`（回滚 `RenounceOwnershipDisabled()`）；构造与设参强约束 `owner != operator` 且非零 `pendingOwner != operator`。`owner` 独占：
+  - 存取与救援：`withdrawToken`、`rescueERC20`、`withdrawETH`；
+  - 有界授权：`approveRelayer`（硬上限 `MAX_USDC_APPROVAL = 10_000_000 * 1e6`、`MAX_APX_APPROVAL = 10_000_000 * 1e18`，兼容先归零非零授权的 USDT 式代币及无返回值 ERC-20）、`revokeRelayerApprovals`；
+  - 护栏、任免与解停：`setGuardConfig`、`setOperator`、`pause`、`unpause`（以及与 `operator` 共享紧急作废/急停权）。
+- **热钱包 `operator`**：链上**零提币、零转账、零授权、零改护栏、零 `unpause` 权限**；仅能链下签名 `VaultOrderApproval(bytes32 orderDigest,uint256 epoch)`，以及在链上触发 `emergencyPause()`（锁定后须由 `owner` 调用 `unpause()` 恢复）、`bumpOrderEpoch()` 与 `invalidateCowOrder` / `invalidateCowOrders`（单批上限 `MAX_INVALIDATE_BATCH = 50`）。
+- **Owner 有界授权风控要求**：合约层不设单笔/单 Epoch 累计买入总额封顶或链上 `STRC` 辅助校验；若美股休市期间 `CR_ORACLE` 在 `maxOracleStaleSec`（默认 `7` 天）内合理未更新且恰逢市场暴跌叠加 `operator` 私钥泄露，被盗签名单的最大成交敞口受限于当前 `VAULT_RELAYER` 的 `USDC` 授权额度。**`owner` 必须仅按实际风险预算分批设置 `approveRelayer` 上限，切勿直接满额授权 `10,000,000` 硬顶。**
+
+### 8.2 `isValidSignature` 8 位护栏、跨边隔离与 CoW `eip1271` 撤单
+
+- **签名与域绑定**：`isValidSignature(bytes32 orderDigest, bytes calldata signature)` 严格 `view`（返回 `0x1626ba7e` / `0xffffffff`，并配套 `inspectOrder` 返回原因码 `0..20`）。校验 `block.chainid == 1`、`!paused`、`!invalidatedDigests[orderDigest]`、`operator != address(0)`；解码 `signature`（`>= 576` 字节；不足返回 `0xffffffff`，若 ABI 偏移指针非法则在 `abi.decode` 回滚而不放行），校验证书域 `ApyxCowVault` v1 与 `epoch == orderEpoch`、ECDSA 长度 `65` 字节 + EIP-2 低 `s`（`<= SECP256K1N_HALF`）+ `v ∈ {27, 28}` + `ecrecover == operator`，并在链上重算 `GPv2Settlement` 订单摘要严格等于 `orderDigest`。
+- **订单字段锁定**：`receiver == address(this)`、交易对仅限 `USDC <-> apxUSD`、`feeAmount == 0`、`kind == keccak256("sell")`（FOK）、`partiallyFillable == false`、`sellTokenBalance == BALANCE_ERC20`、`buyTokenBalance == BALANCE_ERC20`、非零数量、`block.timestamp < validTo <= block.timestamp + maxOrderDuration`（`[60, 600]` 秒，默认 `600` 秒）。
+- **预言机与 8 位整数交叉相乘护栏**：
+  - 读取 `CR_ORACLE.latestRoundData()`，要求 `answer > 0 && roundId > 0 && answeredInRound >= roundId && updatedAt > 0 && updatedAt <= block.timestamp`、`block.timestamp - updatedAt <= maxOracleStaleSec`（`[3_600, 1_209_600]` 秒，默认 `604_800` 秒覆盖周末与长假）及 `minOracleCr <= answer <= maxOracleCr`（配置范围 `[0.10e8, 1.05e8]`，默认 `[0.80e8, 1.00e8]`）。
+  - 买单（`USDC -> apxUSD`）：`effectiveMaxBuy = min(ownerMaxBuyPrice, floor(cr * (10_000 - minBuyDiscountBps) / 10_000))`，校验 `sellAmount * 1e20 <= buyAmount * effectiveMaxBuy`（`CROSS_MUL_SCALE = 1e20`，零 1-wei 舍入绕过）。
+  - 卖单（`apxUSD -> USDC`）：受 `allowSellOrders` 控制；`effectiveMinSell = max(ownerMinSellPrice, minSellCrRatioBps == 0 ? 0 : ceil(cr * minSellCrRatioBps / 10_000))`，校验 `buyAmount * 1e20 >= sellAmount * effectiveMinSell`。
+  - **跨边隔离不变量**：`_setGuardConfig` 与 `src/apyx/vault-deploy.ts:validateGuardConfig` 在 `allowSellOrders == true` 时强制校验 `ownerMinSellPrice > ownerMaxBuyPrice` 且 `(minSellCrRatioBps == 0 || minSellCrRatioBps > 10_000 - minBuyDiscountBps)`；`DEFAULT_VAULT_GUARD_CONFIG` 默认 `ownerMaxBuyPrice = 92_000_000n`（`$0.92`）、`minBuyDiscountBps = 800`（`8%`）、`allowSellOrders = false`、`ownerMinSellPrice = 94_000_000n`（`$0.94`）、`minSellCrRatioBps = 9_500`（`95%`），保证任意有效 CR 下均有 `effectiveMaxBuy < effectiveMinSell`。
+- **CoW `eip1271` 撤单与同块成交竞态保护**：CoW Orderbook API 对非 ECDSA 订单拒绝离链 `DELETE /api/v1/orders` 与 `replacedOrder`（HTTP 400 `OnChainOrder`）。常规临期与锚价上行靠短 `validTo` 零 Gas 过期；需要主动废单时经 `invalidateCowOrders` 或 `bumpOrderEpoch`（`>50` 笔）或紧急 `emergencyPause()` 处置。`_invalidateCowOrder` 先查询 `GPv2Settlement.filledAmount(orderUid)`，仅当 `filled == 0` 时调用 `invalidateOrder(orderUid)`，防止同块 Solver 先成交后被误标 `2^256 - 1`。
+
+### 8.3 编译产物、离线部署脚本与打包边界
+
+- **本批核心变更清单**：
+  - 合约与构建产物：`contracts/ApyxCowVault.sol`、`contracts/test/ApyxMocks.sol`、`scripts/apyx-compile.ts`、`src/apyx/vault-artifact.ts`、`src/apyx/vault-deploy.ts`、`scripts/deploy-apyx-vault.ts`；
+  - 后端与服务接线：`src/apyx/cow-eip712.ts`、`src/apyx/cow-client.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-types.ts`、`src/apyx/exec-store.ts`、`src/apyx/exec-engine.ts`、`src/apyx/http.ts`、`src/service/apyx.ts`、`src/service/main.ts`；
+  - 前端与预览/测试/文档：`web/src/{ApyxHistoryTab,ApyxPage,ApyxTradeTab,ApyxWalletTab,DomainTradeRecovery}.tsx`、`web/src/apyx-exec-form.ts`、`web/src/styles.css`、`scripts/dev-apyx.ts`、`test/apyx-vault-contract.test.ts`、`test/apyx-{cow-eip712,exec,page}.test.ts`、`docs/apyx.md`、`docs/frontend.md`。
+- `scripts/apyx-compile.ts`（`solc 0.8.30`，无 immutable，输出 `src/apyx/vault-artifact.ts`）与 `src/apyx/vault-deploy.ts`（零联网纯 calldata 编码、`VaultOrderApproval` 签名与状态解码）。
+- `scripts/deploy-apyx-vault.ts` 提供 `--encode-deploy`、`--encode-owner-call` 与只读 `--inspect`（`inspectVaultOnchain` 按合约 `maxOracleStaleSec` 与 `[minOracleCr, maxOracleCr]` 计算 `oracle.valid: boolean`，异常/陈旧/越界/缺状态统一 `false`）；严禁读取私钥或广播交易。
+- `deploy/package.sh` 与 `deploy/component-digests.mjs`：`contracts/`、`scripts/apyx-compile.ts`、`scripts/deploy-apyx-vault.ts`、`scripts/dev-apyx.ts`、`test/` 均不入发布压缩包；`src/apyx/vault-artifact.ts` 与 `src/apyx/vault-deploy.ts` 仅归属 `executor` 组件，`control` / `market` / `dex` 摘要零变化。
+
+### 8.4 后端接线、`apyx-exec.sqlite` v2 迁移与回滚边界
+
+- **CoW 签名、撤单与服务接线（`src/apyx/cow-eip712.ts`、`src/apyx/cow-client.ts`、`src/apyx/exec-engine.ts`、`src/service/apyx.ts`、`src/service/main.ts`、`scripts/dev-apyx.ts`）**：
+  - `src/apyx/cow-eip712.ts` 新增 `signVaultCowOrder`（`signingScheme: 'eip1271'`，`from` / `receiver` / `orderUid.owner` 为金库地址，`operator` 仅签署 `VaultOrderApproval(orderDigest, epoch)`）；`src/apyx/cow-client.ts` 在 `cancelOrders` 运行时拒绝非 `'eip712'` 载荷走离链 `DELETE /api/v1/orders`。
+  - `src/apyx/exec-engine.ts` 支持 `eoa` / `vault` 双模式执行、Vault 挂单链上 `invalidateCowOrders` / `bumpOrderEpoch` 作废、按仓位串行互斥退出、`oracleValid !== true` / 缺 Gas fail-closed 阻断及冷启动孤儿单对账；`src/service/apyx.ts` 暴露 `tradingAddress()`，`src/service/main.ts` 将 `walletAddress()` 与 `tradingAddress()` 同时纳入 MEV / Aster-Wick 跨模块钱包互斥检查；`scripts/dev-apyx.ts` 同步升级本地离线预览替身以覆盖 ERC-1271 Vault 流程。
+
+- **热钱包配置与持续核验（`src/apyx/wallet.ts`、`src/apyx/exec-types.ts`、`src/apyx/http.ts`）**：
+  - `apyx-wallet.json` 扩展支持 `mode: 'vault'`（字段 `operatorPrivateKey`、`vaultAddress`、可选 `expectedOwner`、`rpcUrl`），拒绝 `expectedOwner`、`operator` 与 `vaultAddress` 任意两两重合；保留 `mode: 'eoa'` 兼容路径。
+  - 传入 `expectedOwner` 时强制当场核验链上 `codeVerified && vault.owner === expectedOwner`（失败或 RPC 异常直接回滚删除钱包文件拒绝录入），并在运行时巡检、实盘前阻断与退出卖单前持续校验。
+  - `validateApyxExecConfig` 允许 `minEthGas` 配置低至 `0`（默认仍为 `0.008` ETH，Vault 纯短有效期无 Gas 模式）；`POST /api/apyx/exec/wallet/approve` 在 Vault 模式下返回 `403`（拒绝热钱包代为授权）。
+  - 新增金库只读/应急接口（仅登录会话，只读令牌 403）：`POST /api/apyx/exec/vault/owner-calldata`（只读生成 Owner/Safe calldata）、`POST /api/apyx/exec/vault/emergency-pause`（`requestId` + `confirmWallet` 核对 `tradingAddress`）、`POST /api/apyx/exec/vault/invalidate-orders`（支持 `mode: 'orders' | 'bump_epoch'` 与 `orderUids`）。
+- **SQLite v1 -> v2 无损迁移（`src/apyx/exec-store.ts`）**：
+  - `APYX_EXEC_SCHEMA_VERSION = 2`：`ApyxExecStore.migrate()` 对既有 v1 `apyx-exec.sqlite` 幂等执行 `ensureColumn`，向 `apyx_cow_orders` 补齐 `wallet_mode`（默认 `'eoa'`）、`vault_address`、`signing_scheme`（默认 `'eip712'`）、`operator_address`、`vault_epoch` 并在 `(owner, status, valid_to)` 建索引；向 `apyx_positions` 补齐 `wallet_mode`（默认 `'eoa'`）、`vault_address`、`trading_address`；新建 `apyx_vault_txs` 记录链上 `emergencyPause` / `bumpOrderEpoch` / `invalidateCowOrders` 的 Gas、交易哈希与 L213 块哈希回执，并将 `PRAGMA user_version` 升至 `2`。
+  - **高版本防降级保护与回滚说明**：
+    - `ApyxExecStore.migrate()` 强校验 `if (version > APYX_EXEC_SCHEMA_VERSION)` 直接抛错拒启。
+    - **回滚至 `v0.193.0`（`sudo bash install.sh --version v0.193.0`，含早期 R3 `APYX_EXEC_SCHEMA_VERSION = 1` 构建）与 R3 之前基线（`v0.184.1`）**：
+      - 先在界面或金库上完成停机作废（`invalidateCowOrders` / `bumpOrderEpoch` / `emergencyPause`）并等待在途挂单结清、平清 `apxUSD` 与 `STRCUSDT` 持仓、`revokeRelayerApprovals` 收回授权。
+      - 若回滚至包含 `APYX_EXEC_SCHEMA_VERSION = 1` 的旧版（如 `v0.193.0` 或更早含 `v1` 库的 R3 构建）：因 `PRAGMA user_version = 2 > 1`，旧版 `v1` `ApyxExecStore` 会拒绝打开已升至 `v2` 的 `apyx-exec.sqlite`；须在确认无活动挂单与持仓后停机，备份归档并移出 `apyx-exec.sqlite*` 与 `apyx-wallet.json` 再启动旧版并按需重新绑定 EOA 热钱包。
+      - 若回滚至 R3 一期引入前的 `v0.184.1`（无 `apyx-exec.sqlite`）：`v0.184.1` 不会打开 `apyx-exec.sqlite` 与 `apyx-wallet.json`，`apyx.sqlite` 保持零变更。
+
+### 8.5 前端接入与验收记录
+
+- **前端页签与冷热分权交互**：详见 [frontend.md](frontend.md)《Apyx ERC-1271 代理金库（冷热分权）前端接入》（`web/src/apyx-exec-form.ts` 同步合约与后端护栏规则、`guardDraftFromVaultState` 保留 8 位小数、`liveStartBlocker` 强校验 `oracleValid === true`、主动筛选当前 Vault `live` 活动挂单并在超 50 笔时引导切至 `bump_epoch`，弹窗二次确认后执行状态防漂移复核）。
+- **本地检查与测试（变基 `origin/main` 后全部代码修改完毕实跑）**：
+  - `pnpm check`：退出码 `0`（前后端 TypeScript 严格检查通过）；
+  - `pnpm build:web`：退出码 `0`（`✓ 2210 modules transformed`）；
+  - `node --test test/apyx-vault-contract.test.ts`：**10/10 通过**（0 失败 0 跳过，覆盖编译产物一致性、Ownable2Step 冷热分权、USDT/无返回值有界授权、ETH 拒收与重入防护、`MockGPv2Settlement` 端到端买卖结算、同块成交竞态、跨边隔离 PoC、500 轮 Fuzz 与 `effMax < effMin` 不变量、状态机守恒及 `deploy-apyx-vault.ts` 预言机校验）；
+  - `node --test test/apyx-abi.test.ts test/apyx-cow-eip712.test.ts test/apyx-exec.test.ts test/apyx.test.ts test/apyx-vault-contract.test.ts test/apyx-page.test.ts`：**57/57 通过**（0 失败 0 跳过）；
+  - `node --test --test-isolation=none test/executor-modules.test.ts`：**21/21 通过**（0 失败 0 跳过）。

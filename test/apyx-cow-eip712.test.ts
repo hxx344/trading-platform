@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { AbiCoder, Interface, Transaction, TypedDataEncoder, Wallet, id } from 'ethers';
+import { compile, VAULT_MOCKS_SOURCE, VAULT_SOURCE } from '../scripts/apyx-compile.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from '../src/apyx/contracts.ts';
+import { createCowClient } from '../src/apyx/cow-client.ts';
 import {
   COW_DEFAULT_APP_DATA,
   COW_DEFAULT_APP_DATA_HASH,
@@ -14,6 +17,7 @@ import {
   encodeCowFilledAmountCall,
   signCowCancellations,
   signCowOrder,
+  signVaultCowOrder,
   unpackCowOrderUid,
 } from '../src/apyx/cow-eip712.ts';
 import {
@@ -21,19 +25,43 @@ import {
   computeConservativeAnchor,
   computeSellOrderAmounts,
   computeStrcHedgeQty,
+  computeVaultEffectiveMaxBuy1e8,
+  computeVaultEffectiveMinSell1e8,
   DEFAULT_APYX_EXEC_CONFIG,
   priceAtOffsetBps,
   sanitizeExecError,
   validateApyxExecConfig,
+  vaultBuyOrderSatisfiesGuard,
+  vaultSellOrderSatisfiesGuard,
 } from '../src/apyx/exec-types.ts';
 import {
+  DEFAULT_VAULT_GUARD_CONFIG,
+  encodeGetVaultStateCall,
+  encodeInspectOrderCall,
+  encodeIsValidSignatureCall,
+  encodeVaultDeploymentData,
+  VAULT_MAX_USDC_APPROVAL,
+} from '../src/apyx/vault-deploy.ts';
+import {
+  buildVaultOwnerCalldata,
   MAX_APPROVE_FEE_WEI,
   MAX_APPROVE_GAS_LIMIT,
   MAX_APPROVE_USDC_RAW,
+  parseApyxWalletSetup,
   signApproveTransaction,
+  signVaultOperatorTx,
   type PlannedApproveTx,
+  type PlannedVaultOperatorTx,
 } from '../src/apyx/wallet.ts';
 import { hexOf } from '../src/mev/codec.ts';
+
+const require = createRequire(import.meta.url);
+const fromVm = createRequire(require.resolve('@ethereumjs/vm'));
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const { createVM } = require('@ethereumjs/vm') as any;
+const util = fromVm('@ethereumjs/util') as any;
+const { createBlock } = fromVm('@ethereumjs/block') as any;
+const { Common, Mainnet, Hardfork } = fromVm('@ethereumjs/common') as any;
 
 const TEST_PK = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const TEST_WALLET = new Wallet(TEST_PK);
@@ -363,4 +391,271 @@ test('保守定价锚、BigInt 舍入精度、STRC 对冲换算与配置硬边�
   assert.ok(!redacted.includes('secretKey123'));
   assert.ok(!redacted.includes('0123456789abcdef'));
   assert.ok(redacted.includes('eth-mainnet.g.alchemy.com/***'));
+});
+
+test('signVaultCowOrder（eip1271）与真实 @ethereumjs/vm ApyxCowVault.isValidSignature / inspectOrder 逐字节贯通', async () => {
+  const OWNER_PK = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const OP_PK = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const ownerAddr = new Wallet(OWNER_PK).address.toLowerCase();
+  const opAddr = new Wallet(OP_PK).address.toLowerCase();
+  const nowSec = 1_800_000_000;
+
+  const common = new Common({ chain: Mainnet, hardfork: Hardfork.Cancun });
+  const vm = await createVM({ common });
+  const compiled = compile([VAULT_SOURCE, VAULT_MOCKS_SOURCE]);
+  const block = createBlock({ header: { number: 26_600_000n, timestamp: BigInt(nowSec) } }, { common });
+
+  const oracleIface = new Interface(compiled.get('MockChainlinkCrOracle')!.abi as unknown as any[]);
+  const settlementIface = new Interface(compiled.get('MockGPv2Settlement')!.abi as unknown as any[]);
+  await vm.stateManager.putCode(
+    util.createAddressFromString(APYX_CONTRACTS.crOracle),
+    util.hexToBytes(compiled.get('MockChainlinkCrOracle')!.runtime),
+  );
+  await vm.stateManager.putCode(
+    util.createAddressFromString(COW_CONTRACTS.settlement),
+    util.hexToBytes(compiled.get('MockGPv2Settlement')!.runtime),
+  );
+  await vm.evm.runCall({
+    caller: util.createAddressFromString(ownerAddr),
+    to: util.createAddressFromString(APYX_CONTRACTS.crOracle),
+    data: util.hexToBytes(oracleIface.encodeFunctionData('setRoundData', [1n, 99_000_000n, BigInt(nowSec - 20), BigInt(nowSec - 10), 1n])),
+    gasLimit: 5_000_000n,
+    block,
+  });
+  await vm.evm.runCall({
+    caller: util.createAddressFromString(ownerAddr),
+    to: util.createAddressFromString(COW_CONTRACTS.settlement),
+    data: util.hexToBytes(settlementIface.encodeFunctionData('init', [COW_CONTRACTS.vaultRelayer])),
+    gasLimit: 5_000_000n,
+    block,
+  });
+
+  const deployRes = await vm.evm.runCall({
+    caller: util.createAddressFromString(ownerAddr),
+    data: util.hexToBytes(encodeVaultDeploymentData(ownerAddr, opAddr, DEFAULT_VAULT_GUARD_CONFIG)),
+    gasLimit: 10_000_000n,
+    block,
+  });
+  assert.equal(deployRes.execResult.exceptionError, undefined);
+  const vaultAddr = String(deployRes.createdAddress).toLowerCase();
+
+  // 使用 backend-dev 的 signVaultCowOrder 签发 CoW 买单（0.99 CR * 0.90 = 0.891 <= 8% 折价上限）
+  const buy = computeBuyOrderAmounts(1000, 0.891);
+  const signed = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, {
+    vaultAddress: vaultAddr,
+    operatorPrivateKey: OP_PK,
+    orderEpoch: 1n,
+    nowSec,
+  });
+
+  assert.equal(signed.signingScheme, 'eip1271');
+  assert.equal(signed.owner, vaultAddr);
+  assert.equal(signed.signer, opAddr);
+  assert.equal(signed.vaultEpoch, 1n);
+  assert.equal(signed.payload.from, vaultAddr);
+  assert.equal(signed.payload.receiver, vaultAddr);
+  assert.equal(signed.payload.signingScheme, 'eip1271');
+  assert.equal(unpackCowOrderUid(signed.orderUid).owner, vaultAddr);
+
+  const validRes = await vm.evm.runCall({
+    to: util.createAddressFromString(vaultAddr),
+    data: util.hexToBytes(encodeIsValidSignatureCall(signed.orderDigest, signed.signature)),
+    isStatic: true,
+    gasLimit: 5_000_000n,
+    block,
+  });
+  assert.equal(validRes.execResult.exceptionError, undefined);
+  assert.equal(AbiCoder.defaultAbiCoder().decode(['bytes4'], util.bytesToHex(validRes.execResult.returnValue))[0], '0x1626ba7e');
+
+  const inspectRes = await vm.evm.runCall({
+    to: util.createAddressFromString(vaultAddr),
+    data: util.hexToBytes(encodeInspectOrderCall(signed.orderDigest, signed.signature)),
+    isStatic: true,
+    gasLimit: 5_000_000n,
+    block,
+  });
+  assert.equal(inspectRes.execResult.exceptionError, undefined);
+  const [okFlag, reasonCode] = AbiCoder.defaultAbiCoder().decode(['bool', 'uint8'], util.bytesToHex(inspectRes.execResult.returnValue));
+  assert.equal(okFlag, true);
+  assert.equal(reasonCode, 0n);
+
+  const stateRes = await vm.evm.runCall({
+    to: util.createAddressFromString(vaultAddr),
+    data: util.hexToBytes(encodeGetVaultStateCall()),
+    isStatic: true,
+    gasLimit: 5_000_000n,
+    block,
+  });
+  assert.equal(stateRes.execResult.exceptionError, undefined);
+
+  // 白名单拦截越权 Vault 订单（receiver != vault / operator == vault / epoch <= 0）
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: opAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, { vaultAddress: vaultAddr, operatorPrivateKey: OP_PK, orderEpoch: 1n, nowSec }), /收款地址/);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: opAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, { vaultAddress: opAddr, operatorPrivateKey: OP_PK, orderEpoch: 1n, nowSec }), /操作员热钱包地址不能与金库地址相同/);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, { vaultAddress: vaultAddr, operatorPrivateKey: OP_PK, orderEpoch: 0n, nowSec }), /orderEpoch/);
+});
+
+test('Vault 钱包校验、Guard 护栏算术、minEthGas=0、Owner calldata、Operator 交易白名单与 CoW eip1271 撤单拦截', async () => {
+  const OWNER_ADDR = new Wallet('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').address.toLowerCase();
+  const OP_PK = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const VAULT_ADDR = '0x9999999999999999999999999999999999999999';
+  const OTHER_VAULT = '0x8888888888888888888888888888888888888888';
+
+  // 1) Vault 护栏交叉相乘与 minEthGas = 0 配置边界
+  const maxBuy1e8 = computeVaultEffectiveMaxBuy1e8(99_000_000n, 800, 95_000_000n);
+  assert.equal(maxBuy1e8, 91_080_000n);
+  const okBuy = computeBuyOrderAmounts(1000, 0.9107);
+  assert.equal(vaultBuyOrderSatisfiesGuard(okBuy.sellAmountRaw, okBuy.buyAmountRaw, maxBuy1e8), true);
+  const badBuy = computeBuyOrderAmounts(1000, 0.92);
+  assert.equal(vaultBuyOrderSatisfiesGuard(badBuy.sellAmountRaw, badBuy.buyAmountRaw, maxBuy1e8), false);
+  const minSell1e8 = computeVaultEffectiveMinSell1e8(99_000_000n, 9_900, 96_000_000n);
+  assert.equal(minSell1e8, 98_010_000n);
+  const okSell = computeSellOrderAmounts(1000n * 10n ** 18n, 0.985);
+  assert.equal(vaultSellOrderSatisfiesGuard(okSell.sellAmountRaw, okSell.buyAmountRaw, minSell1e8), true);
+  assert.equal(validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0 }).minEthGas, 0);
+
+  // 2) parseApyxWalletSetup：兼容 EOA，支持 Vault 并拦截冷热地址混淆及跨模块复用
+  const compatEoa = parseApyxWalletSetup({ privateKey: TEST_PK }, []);
+  assert.equal(compatEoa.mode, 'eoa');
+  assert.equal(compatEoa.tradingAddress, TEST_WALLET.address.toLowerCase());
+  const parsedVault = parseApyxWalletSetup({
+    mode: 'vault',
+    operatorPrivateKey: OP_PK,
+    vaultAddress: VAULT_ADDR,
+    expectedOwner: OWNER_ADDR,
+  }, [TEST_WALLET.address]);
+  assert.equal(parsedVault.mode, 'vault');
+  assert.equal(parsedVault.operatorAddress, OP_ADDR);
+  assert.equal(parsedVault.tradingAddress, VAULT_ADDR);
+  assert.throws(() => parseApyxWalletSetup({
+    mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: OP_ADDR,
+  }, []), /Operator/);
+  assert.throws(() => parseApyxWalletSetup({
+    mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: VAULT_ADDR, expectedOwner: OP_ADDR,
+  }, []), /Owner/);
+  assert.throws(() => parseApyxWalletSetup({
+    mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: VAULT_ADDR, expectedOwner: VAULT_ADDR,
+  }, []), /Owner/);
+  assert.throws(() => parseApyxWalletSetup({
+    mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: VAULT_ADDR,
+  }, [OP_ADDR]), /已被本平台其他模块/);
+  assert.throws(() => parseApyxWalletSetup({
+    mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: VAULT_ADDR,
+  }, [VAULT_ADDR]), /Vault 金库地址不能与本平台其他模块地址冲突/);
+
+  // 3) Owner 冷钱包 calldata 生成器（只读、零私钥）
+  const deployCall = buildVaultOwnerCalldata({ action: 'deploy', owner: OWNER_ADDR, operator: OP_ADDR });
+  assert.equal(deployCall.to, null);
+  assert.equal(deployCall.value, '0');
+  assert.ok(deployCall.data.startsWith('0x') && deployCall.data.length > 2000);
+  const approveCall = buildVaultOwnerCalldata({
+    action: 'approveRelayer',
+    vaultAddress: VAULT_ADDR,
+    token: 'USDC',
+    amount: '500000',
+  });
+  assert.equal(approveCall.to, VAULT_ADDR);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'approveRelayer',
+    vaultAddress: VAULT_ADDR,
+    token: 'USDC',
+    amount: (VAULT_MAX_USDC_APPROVAL / 1_000_000n + 1n).toString(),
+  }), /上限/);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'setOperator',
+    vaultAddress: VAULT_ADDR,
+    newOperator: VAULT_ADDR,
+  }), /金库地址/);
+
+  // 4) Operator 链上交易白名单硬锁
+  const fakeOrder = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: VAULT_ADDR,
+    sellAmount: okBuy.sellAmountRaw,
+    buyAmount: okBuy.buyAmountRaw,
+    validTo: 1_800_000_180,
+  }, { vaultAddress: VAULT_ADDR, operatorPrivateKey: OP_PK, orderEpoch: 1n, nowSec: 1_800_000_000 });
+  const vaultIface = new Interface(['function invalidateCowOrders(bytes[])', 'function transfer(address,uint256)']);
+  const invData = vaultIface.encodeFunctionData('invalidateCowOrders', [[fakeOrder.orderUid]]).toLowerCase() as `0x${string}`;
+  const validPlan: PlannedVaultOperatorTx = {
+    vaultAddress: VAULT_ADDR,
+    operatorAddress: OP_ADDR,
+    kind: 'invalidate_orders',
+    orderUids: [fakeOrder.orderUid],
+    nonce: 0,
+    gasLimit: '180000',
+    maxFeePerGas: '30000000000',
+    maxPriorityFeePerGas: '1500000000',
+    worstFeeWei: (180_000n * 30_000_000_000n).toString(),
+    maxFeeWeiCap: (50_000_000_000_000_000n).toString(),
+    maxGasLimitCap: '180000',
+    tx: {
+      chainId: 1n,
+      nonce: 0n,
+      maxPriorityFeePerGas: 1_500_000_000n,
+      maxFeePerGas: 30_000_000_000n,
+      gasLimit: 180_000n,
+      to: VAULT_ADDR,
+      value: 0n,
+      data: invData,
+    },
+  };
+  const signedOpTx = signVaultOperatorTx(validPlan, OP_PK);
+  assert.ok(signedOpTx.hash.startsWith('0x') && signedOpTx.raw.startsWith('0x02'));
+  assert.throws(() => signVaultOperatorTx({ ...validPlan, tx: { ...validPlan.tx, to: OTHER_VAULT } }, OP_PK), /Vault 合约/);
+  assert.throws(() => signVaultOperatorTx({ ...validPlan, tx: { ...validPlan.tx, value: 1n } }, OP_PK), /value/);
+  assert.throws(() => signVaultOperatorTx({
+    ...validPlan,
+    tx: { ...validPlan.tx, data: vaultIface.encodeFunctionData('transfer', [OP_ADDR, 1n]).toLowerCase() as `0x${string}` },
+  }, OP_PK), /invalidateCowOrders/);
+  const foreignOrder = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: OTHER_VAULT,
+    sellAmount: okBuy.sellAmountRaw,
+    buyAmount: okBuy.buyAmountRaw,
+    validTo: 1_800_000_180,
+  }, { vaultAddress: OTHER_VAULT, operatorPrivateKey: OP_PK, orderEpoch: 1n, nowSec: 1_800_000_000 });
+  assert.throws(() => signVaultOperatorTx({
+    ...validPlan,
+    orderUids: [foreignOrder.orderUid],
+  }, OP_PK), /vault_uid_mismatch|不属于当前金库/);
+
+  // 5) cow-client cancelOrders 运行时拦截 eip1271 离链撤单
+  const cow = createCowClient({
+    fetchImpl: async () => { throw new Error('network should not be called'); },
+  });
+  await assert.rejects(
+    cow.cancelOrders({ orderUids: [fakeOrder.orderUid], signature: '0x1234', signingScheme: 'eip1271' as unknown as 'eip712' }),
+    /eip712/,
+  );
 });

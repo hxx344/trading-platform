@@ -240,6 +240,10 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
     },
 
     async cancelOrders(payload, signal): Promise<void> {
+      // CoW OrderBook DELETE /api/v1/orders 仅支持 ECDSA（eip712/ethsign），Vault eip1271 订单必须走链上作废。
+      if ((payload as { signingScheme?: unknown }).signingScheme !== 'eip712') {
+        throw new CowApiError('rejected', 'CoW 链下撤单仅支持 EOA eip712，Vault eip1271 订单须链上作废');
+      }
       await requestJson('DELETE', '/api/v1/orders', payload, signal);
     },
   };

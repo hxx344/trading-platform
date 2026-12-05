@@ -971,7 +971,14 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .apyx-form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px}
 .aster-desk .apyx-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .aster-desk .apyx-field label{font-size:11.5px;color:var(--text-tertiary)}
-.aster-desk .apyx-field input[type="text"],.aster-desk .apyx-field input[type="password"],.aster-desk .apyx-field input[type="number"]{width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:12.5px;font-family:var(--font-mono)}
+.aster-desk .apyx-field input[type="text"],.aster-desk .apyx-field input[type="password"],.aster-desk .apyx-field input[type="number"],.aster-desk .apyx-field select{width:100%;min-width:0;box-sizing:border-box;padding:7px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:12.5px;font-family:var(--font-mono)}
+.aster-desk .apyx-field select{font-family:var(--font-sans)}
+.aster-desk .apyx-field-span-2{grid-column:span 2}
+.aster-desk .apyx-preset-row{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.aster-desk .apyx-code-block{margin:0;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-0);color:var(--text-primary);font-family:var(--font-mono);font-size:11.5px;line-height:1.5;word-break:break-all;white-space:pre-wrap;max-height:180px;overflow-y:auto}
+.aster-desk .apyx-vault-emg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0}
+.aster-desk .apyx-danger-zone{border-color:var(--error-border)}
+.aster-desk .apyx-danger-subcard{border-color:var(--error-border);background:var(--error-soft)}
 .aster-desk .apyx-check{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-primary);cursor:pointer;min-height:32px}
 .aster-desk .apyx-tier-row{display:grid;grid-template-columns:64px minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center}
 .aster-desk .apyx-list{margin:0;padding-left:18px;display:grid;gap:4px;font-size:12px;color:var(--text-secondary)}
@@ -991,11 +998,12 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .apyx-panel .vl-note .apyx-btn-row,.aster-desk .apyx-panel .vl-note button{margin-top:6px}
 @media(max-width:1080px){
   .aster-desk .apyx-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .aster-desk .apyx-grid-2{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .apyx-grid-2,.aster-desk .apyx-vault-emg-grid{grid-template-columns:minmax(0,1fr)}
   .aster-desk .apyx-form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:760px){
-  .aster-desk .apyx-kpis,.aster-desk .apyx-kv-grid,.aster-desk .apyx-mini-kv,.aster-desk .apyx-addr-grid,.aster-desk .apyx-form-grid{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .apyx-kpis,.aster-desk .apyx-kv-grid,.aster-desk .apyx-mini-kv,.aster-desk .apyx-addr-grid,.aster-desk .apyx-form-grid,.aster-desk .apyx-vault-emg-grid{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .apyx-field-span-2{grid-column:auto}
   .aster-desk .apyx-tier-row{grid-template-columns:56px minmax(0,1fr) minmax(0,1fr)}
   .aster-desk .apyx-body{padding:10px;gap:10px}
   .aster-desk .apyx-card{padding:11px}

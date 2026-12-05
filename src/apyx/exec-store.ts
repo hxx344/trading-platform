@@ -17,10 +17,28 @@ import {
   type ApyxExecMode,
   type ApyxHedgeRecord,
   type ApyxPositionRecord,
+  type ApyxVaultTxRecord,
+  type ApyxWalletMode,
   type CowOrderStatus,
 } from './exec-types.ts';
 
-export const APYX_EXEC_SCHEMA_VERSION = 1;
+export const APYX_EXEC_SCHEMA_VERSION = 2;
+
+export type ApyxCowOrderInsert = Omit<
+  ApyxCowOrderRecord,
+  'walletMode' | 'vaultAddress' | 'signingScheme' | 'operatorAddress' | 'vaultEpoch'
+> & Partial<Pick<
+  ApyxCowOrderRecord,
+  'walletMode' | 'vaultAddress' | 'signingScheme' | 'operatorAddress' | 'vaultEpoch'
+>>;
+
+export type ApyxPositionInsert = Omit<
+  ApyxPositionRecord,
+  'walletMode' | 'vaultAddress' | 'tradingAddress'
+> & Partial<Pick<
+  ApyxPositionRecord,
+  'walletMode' | 'vaultAddress' | 'tradingAddress'
+>>;
 
 export interface ApyxExecConfigState {
   config: ApyxExecConfig;
@@ -111,6 +129,11 @@ export class ApyxExecStore {
       CREATE TABLE IF NOT EXISTS apyx_cow_orders (
         order_uid TEXT PRIMARY KEY,
         mode TEXT NOT NULL,
+        wallet_mode TEXT NOT NULL DEFAULT 'eoa',
+        vault_address TEXT,
+        signing_scheme TEXT NOT NULL DEFAULT 'eip712',
+        operator_address TEXT,
+        vault_epoch TEXT,
         side TEXT NOT NULL,
         tier_index INTEGER,
         position_id TEXT,
@@ -138,6 +161,9 @@ export class ApyxExecStore {
       CREATE TABLE IF NOT EXISTS apyx_positions (
         id TEXT PRIMARY KEY,
         mode TEXT NOT NULL,
+        wallet_mode TEXT NOT NULL DEFAULT 'eoa',
+        vault_address TEXT,
+        trading_address TEXT,
         status TEXT NOT NULL,
         apx_qty_raw TEXT NOT NULL,
         apx_sold_raw TEXT NOT NULL,
@@ -161,6 +187,26 @@ export class ApyxExecStore {
       );
       CREATE INDEX IF NOT EXISTS idx_apyx_pos_status ON apyx_positions (status, opened_at DESC);
       CREATE INDEX IF NOT EXISTS idx_apyx_pos_closed ON apyx_positions (closed_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS apyx_vault_txs (
+        tx_hash TEXT PRIMARY KEY,
+        vault_address TEXT NOT NULL,
+        operator_address TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        order_uids_json TEXT NOT NULL,
+        nonce INTEGER NOT NULL,
+        gas_limit TEXT NOT NULL,
+        max_fee_per_gas TEXT NOT NULL,
+        max_priority_fee_per_gas TEXT NOT NULL,
+        worst_fee_wei TEXT NOT NULL,
+        status TEXT NOT NULL,
+        block_number INTEGER,
+        block_hash TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_apyx_vault_tx_status ON apyx_vault_txs (status, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS apyx_hedges (
         client_order_id TEXT PRIMARY KEY,
@@ -201,8 +247,27 @@ export class ApyxExecStore {
       );
       CREATE INDEX IF NOT EXISTS idx_apyx_commands_at ON apyx_commands (accepted_at DESC);
     `);
+
+    // 幂等兼容 v1 -> v2 列迁移（旧库数据与已平仓/在途单零丢失）
+    this.ensureColumn('apyx_cow_orders', 'wallet_mode', "TEXT NOT NULL DEFAULT 'eoa'");
+    this.ensureColumn('apyx_cow_orders', 'vault_address', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'signing_scheme', "TEXT NOT NULL DEFAULT 'eip712'");
+    this.ensureColumn('apyx_cow_orders', 'operator_address', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'vault_epoch', 'TEXT');
+    this.ensureColumn('apyx_positions', 'wallet_mode', "TEXT NOT NULL DEFAULT 'eoa'");
+    this.ensureColumn('apyx_positions', 'vault_address', 'TEXT');
+    this.ensureColumn('apyx_positions', 'trading_address', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
+
     if (version < APYX_EXEC_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${APYX_EXEC_SCHEMA_VERSION};`);
+    }
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some(c => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
     }
   }
 
@@ -333,12 +398,83 @@ export class ApyxExecStore {
     return rows.map(r => this.mapApprove(r));
   }
 
+  // ---- Vault Operator Txs ----
+
+  private mapVaultTx(r: Record<string, unknown>): ApyxVaultTxRecord {
+    let orderUids: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.order_uids_json ?? '[]'));
+      if (Array.isArray(parsed)) orderUids = parsed.map(x => String(x).toLowerCase());
+    } catch { orderUids = []; }
+    return {
+      txHash: String(r.tx_hash),
+      vaultAddress: String(r.vault_address),
+      operatorAddress: String(r.operator_address),
+      kind: r.kind as ApyxVaultTxRecord['kind'],
+      orderUids,
+      nonce: Number(r.nonce),
+      gasLimit: String(r.gas_limit),
+      maxFeePerGas: String(r.max_fee_per_gas),
+      maxPriorityFeePerGas: String(r.max_priority_fee_per_gas),
+      worstFeeWei: String(r.worst_fee_wei),
+      status: r.status as ApyxVaultTxRecord['status'],
+      blockNumber: r.block_number === null ? null : Number(r.block_number),
+      blockHash: r.block_hash === null ? null : String(r.block_hash),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+      error: r.error === null ? null : String(r.error),
+    };
+  }
+
+  insertVaultTx(rec: ApyxVaultTxRecord): void {
+    this.db.prepare(`
+      INSERT INTO apyx_vault_txs (
+        tx_hash, vault_address, operator_address, kind, order_uids_json, nonce, gas_limit,
+        max_fee_per_gas, max_priority_fee_per_gas, worst_fee_wei, status, block_number, block_hash,
+        created_at, updated_at, error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      rec.txHash, rec.vaultAddress, rec.operatorAddress, rec.kind, JSON.stringify(rec.orderUids),
+      rec.nonce, rec.gasLimit, rec.maxFeePerGas, rec.maxPriorityFeePerGas, rec.worstFeeWei,
+      rec.status, rec.blockNumber, rec.blockHash, rec.createdAt, rec.updatedAt, rec.error,
+    );
+  }
+
+  updateVaultTx(rec: ApyxVaultTxRecord): void {
+    this.db.prepare(`
+      UPDATE apyx_vault_txs
+      SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?
+      WHERE tx_hash = ?
+    `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, rec.txHash);
+  }
+
+  listPendingVaultTxs(vaultAddress?: string): ApyxVaultTxRecord[] {
+    const sql = vaultAddress
+      ? `SELECT * FROM apyx_vault_txs WHERE vault_address = ? AND status IN ('prepared', 'sent') ORDER BY created_at ASC`
+      : `SELECT * FROM apyx_vault_txs WHERE status IN ('prepared', 'sent') ORDER BY created_at ASC`;
+    const rows = (vaultAddress ? this.db.prepare(sql).all(vaultAddress.toLowerCase()) : this.db.prepare(sql).all()) as Record<string, unknown>[];
+    return rows.map(r => this.mapVaultTx(r));
+  }
+
+  listRecentVaultTxs(limit = 15, vaultAddress?: string): ApyxVaultTxRecord[] {
+    const sql = vaultAddress
+      ? 'SELECT * FROM apyx_vault_txs WHERE vault_address = ? ORDER BY created_at DESC LIMIT ?'
+      : 'SELECT * FROM apyx_vault_txs ORDER BY created_at DESC LIMIT ?';
+    const rows = (vaultAddress ? this.db.prepare(sql).all(vaultAddress.toLowerCase(), limit) : this.db.prepare(sql).all(limit)) as Record<string, unknown>[];
+    return rows.map(r => this.mapVaultTx(r));
+  }
+
   // ---- CoW Orders ----
 
   private mapCowOrder(r: Record<string, unknown>): ApyxCowOrderRecord {
     return {
       orderUid: String(r.order_uid),
       mode: r.mode as ApyxExecMode,
+      walletMode: (r.wallet_mode === 'vault' ? 'vault' : 'eoa') as ApyxWalletMode,
+      vaultAddress: r.vault_address === null || r.vault_address === undefined ? null : String(r.vault_address),
+      signingScheme: r.signing_scheme === 'eip1271' ? 'eip1271' : 'eip712',
+      operatorAddress: r.operator_address === null || r.operator_address === undefined ? null : String(r.operator_address),
+      vaultEpoch: r.vault_epoch === null || r.vault_epoch === undefined ? null : String(r.vault_epoch),
       side: r.side as ApyxCowOrderRecord['side'],
       tierIndex: r.tier_index === null ? null : Number(r.tier_index),
       positionId: r.position_id === null ? null : String(r.position_id),
@@ -362,15 +498,22 @@ export class ApyxExecStore {
     };
   }
 
-  insertCowOrder(rec: ApyxCowOrderRecord): void {
+  insertCowOrder(rec: ApyxCowOrderInsert): void {
+    const walletMode: ApyxWalletMode = rec.walletMode ?? 'eoa';
+    const vaultAddress = rec.vaultAddress ?? null;
+    const signingScheme = rec.signingScheme ?? (walletMode === 'vault' ? 'eip1271' : 'eip712');
+    const operatorAddress = rec.operatorAddress ?? null;
+    const vaultEpoch = rec.vaultEpoch ?? null;
     this.db.prepare(`
       INSERT INTO apyx_cow_orders (
-        order_uid, mode, side, tier_index, position_id, owner, sell_token, buy_token,
+        order_uid, mode, wallet_mode, vault_address, signing_scheme, operator_address, vault_epoch,
+        side, tier_index, position_id, owner, sell_token, buy_token,
         sell_amount_raw, buy_amount_raw, executed_sell_raw, executed_buy_raw, accounted_apx_raw,
         limit_price_usd, anchor_cr_at_create, discount_pct, valid_to, status, created_at, updated_at, cancel_requested_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      rec.orderUid, rec.mode, rec.side, rec.tierIndex, rec.positionId, rec.owner, rec.sellToken, rec.buyToken,
+      rec.orderUid, rec.mode, walletMode, vaultAddress, signingScheme, operatorAddress, vaultEpoch,
+      rec.side, rec.tierIndex, rec.positionId, rec.owner, rec.sellToken, rec.buyToken,
       rec.sellAmountRaw, rec.buyAmountRaw, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
       rec.limitPriceUsd, rec.anchorCrAtCreate, rec.discountPct, rec.validTo, rec.status, rec.createdAt, rec.updatedAt,
       rec.cancelRequestedAt, rec.error,
@@ -516,6 +659,9 @@ export class ApyxExecStore {
       const pos: ApyxPositionRecord = {
         id: params.positionId,
         mode: claim.order.mode,
+        walletMode: claim.order.walletMode,
+        vaultAddress: claim.order.vaultAddress,
+        tradingAddress: claim.order.owner,
         status: 'hedging',
         apxQtyRaw: claim.deltaApxRaw.toString(),
         apxSoldRaw: '0',
@@ -594,6 +740,8 @@ export class ApyxExecStore {
   recordOnchainLateFillAttention(params: {
     orderUid: string;
     filledAmountRaw: bigint;
+    executedSellRaw?: bigint;
+    executedBuyRaw?: bigint;
     positionId: string;
     hedgeRatio: number;
     reason: string;
@@ -602,6 +750,34 @@ export class ApyxExecStore {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
       if (!order) return null;
+
+      const sellTarget = BigInt(order.sellAmountRaw);
+      const buyTarget = BigInt(order.buyAmountRaw);
+      const prevSell = BigInt(order.executedSellRaw);
+      const prevBuy = BigInt(order.executedBuyRaw);
+      const candidateSell = params.executedSellRaw !== undefined && params.executedSellRaw > 0n
+        ? params.executedSellRaw
+        : (params.filledAmountRaw > 0n ? params.filledAmountRaw : sellTarget);
+      const effectiveSell = candidateSell > prevSell ? candidateSell : prevSell;
+
+      const inferredBuy = effectiveSell > 0n && sellTarget > 0n
+        ? (effectiveSell >= sellTarget ? buyTarget : (effectiveSell * buyTarget) / sellTarget)
+        : buyTarget;
+      const candidateBuy = params.executedBuyRaw !== undefined && params.executedBuyRaw > 0n
+        ? params.executedBuyRaw
+        : inferredBuy;
+      const effectiveBuy = candidateBuy > prevBuy ? candidateBuy : prevBuy;
+
+      const prevAccounted = BigInt(order.accountedApxRaw);
+      const nextApxAccounted = order.side === 'buy_apx' ? effectiveBuy : effectiveSell;
+      const effectiveAccountedApx = nextApxAccounted > prevAccounted ? nextApxAccounted : prevAccounted;
+
+      const nextExecFields = {
+        executedSellRaw: effectiveSell.toString(),
+        executedBuyRaw: effectiveBuy.toString(),
+        accountedApxRaw: effectiveAccountedApx.toString(),
+      };
+
       let pos = order.positionId ? this.getPosition(order.positionId) : null;
       if (pos) {
         if (pos.status !== 'closed') {
@@ -613,20 +789,32 @@ export class ApyxExecStore {
           };
           this.updatePosition(pos);
         }
-        this.updateCowOrder({ ...order, status: 'filled', updatedAt: params.now, error: params.reason });
+        this.updateCowOrder({
+          ...order,
+          ...nextExecFields,
+          status: 'filled',
+          updatedAt: params.now,
+          error: params.reason,
+        });
         return pos;
       }
 
       if (order.side === 'buy_apx') {
+        const apxNum = scaleBigInt(effectiveBuy, APYX_DECIMALS.apxUsd, 6);
+        const usdcNum = scaleBigInt(effectiveSell, APYX_DECIMALS.usdc, 6);
+        const entryAvgPriceUsd = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : order.limitPriceUsd;
         pos = {
           id: params.positionId,
           mode: order.mode,
+          walletMode: order.walletMode,
+          vaultAddress: order.vaultAddress,
+          tradingAddress: order.owner,
           status: 'attention',
-          apxQtyRaw: order.buyAmountRaw,
+          apxQtyRaw: effectiveBuy.toString(),
           apxSoldRaw: '0',
-          entryUsdcRaw: params.filledAmountRaw > 0n ? params.filledAmountRaw.toString() : order.sellAmountRaw,
+          entryUsdcRaw: effectiveSell.toString(),
           exitUsdcRaw: '0',
-          entryAvgPriceUsd: order.limitPriceUsd,
+          entryAvgPriceUsd,
           exitAvgPriceUsd: null,
           anchorCrAtEntry: order.anchorCrAtCreate,
           hedgeRatio: params.hedgeRatio,
@@ -643,12 +831,57 @@ export class ApyxExecStore {
           attentionReason: params.reason,
         };
         this.insertPosition(pos);
-        this.updateCowOrder({ ...order, status: 'filled', positionId: pos.id, updatedAt: params.now, error: params.reason });
+        this.updateCowOrder({
+          ...order,
+          ...nextExecFields,
+          status: 'filled',
+          positionId: pos.id,
+          updatedAt: params.now,
+          error: params.reason,
+        });
         return pos;
       }
 
-      this.updateCowOrder({ ...order, status: 'filled', updatedAt: params.now, error: params.reason });
-      return null;
+      const soldNum = scaleBigInt(effectiveSell, APYX_DECIMALS.apxUsd, 6);
+      const exitUsdcNum = scaleBigInt(effectiveBuy, APYX_DECIMALS.usdc, 6);
+      const exitAvgPriceUsd = soldNum > 0 ? Math.round((exitUsdcNum / soldNum) * 1e6) / 1e6 : order.limitPriceUsd;
+      pos = {
+        id: params.positionId,
+        mode: order.mode,
+        walletMode: order.walletMode,
+        vaultAddress: order.vaultAddress,
+        tradingAddress: order.owner,
+        status: 'attention',
+        apxQtyRaw: effectiveSell.toString(),
+        apxSoldRaw: effectiveSell.toString(),
+        entryUsdcRaw: '0',
+        exitUsdcRaw: effectiveBuy.toString(),
+        entryAvgPriceUsd: order.limitPriceUsd,
+        exitAvgPriceUsd,
+        anchorCrAtEntry: order.anchorCrAtCreate,
+        hedgeRatio: params.hedgeRatio,
+        targetStrcQty: '0',
+        hedgedStrcQty: '0',
+        unwoundStrcQty: '0',
+        hedgeAvgPrice: null,
+        unwindAvgPrice: null,
+        hedgeFeeUsd: 0,
+        realizedPnlUsd: null,
+        openedAt: params.now,
+        closedAt: null,
+        updatedAt: params.now,
+        attentionReason: params.reason,
+      };
+      this.insertPosition(pos);
+      this.updateCowOrder({
+        ...order,
+        ...nextExecFields,
+        status: 'filled',
+        positionId: pos.id,
+        updatedAt: params.now,
+        error: params.reason,
+      });
+      return pos;
     });
   }
 
@@ -658,6 +891,9 @@ export class ApyxExecStore {
     return {
       id: String(r.id),
       mode: r.mode as ApyxExecMode,
+      walletMode: (r.wallet_mode === 'vault' ? 'vault' : 'eoa') as ApyxWalletMode,
+      vaultAddress: r.vault_address === null || r.vault_address === undefined ? null : String(r.vault_address),
+      tradingAddress: r.trading_address === null || r.trading_address === undefined ? null : String(r.trading_address),
       status: r.status as ApyxPositionRecord['status'],
       apxQtyRaw: String(r.apx_qty_raw),
       apxSoldRaw: String(r.apx_sold_raw),
@@ -681,16 +917,19 @@ export class ApyxExecStore {
     };
   }
 
-  insertPosition(pos: ApyxPositionRecord): void {
+  insertPosition(pos: ApyxPositionInsert): void {
+    const walletMode: ApyxWalletMode = pos.walletMode ?? 'eoa';
+    const vaultAddress = pos.vaultAddress ?? null;
+    const tradingAddress = pos.tradingAddress ?? null;
     this.db.prepare(`
       INSERT INTO apyx_positions (
-        id, mode, status, apx_qty_raw, apx_sold_raw, entry_usdc_raw, exit_usdc_raw,
+        id, mode, wallet_mode, vault_address, trading_address, status, apx_qty_raw, apx_sold_raw, entry_usdc_raw, exit_usdc_raw,
         entry_avg_price_usd, exit_avg_price_usd, anchor_cr_at_entry, hedge_ratio,
         target_strc_qty, hedged_strc_qty, unwound_strc_qty, hedge_avg_price, unwind_avg_price,
         hedge_fee_usd, realized_pnl_usd, opened_at, closed_at, updated_at, attention_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      pos.id, pos.mode, pos.status, pos.apxQtyRaw, pos.apxSoldRaw, pos.entryUsdcRaw, pos.exitUsdcRaw,
+      pos.id, pos.mode, walletMode, vaultAddress, tradingAddress, pos.status, pos.apxQtyRaw, pos.apxSoldRaw, pos.entryUsdcRaw, pos.exitUsdcRaw,
       pos.entryAvgPriceUsd, pos.exitAvgPriceUsd, pos.anchorCrAtEntry, pos.hedgeRatio,
       pos.targetStrcQty, pos.hedgedStrcQty, pos.unwoundStrcQty, pos.hedgeAvgPrice, pos.unwindAvgPrice,
       pos.hedgeFeeUsd, pos.realizedPnlUsd, pos.openedAt, pos.closedAt, pos.updatedAt, pos.attentionReason,

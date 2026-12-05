@@ -46,7 +46,7 @@ function parseModeFilter(raw: string | null): ApyxExecMode | 'all' {
 
 export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeRequestStatusReader {
   return {
-    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve'],
+    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve', 'vault-emergency-pause', 'vault-invalidate'],
     writePaths: [
       `${EXEC_BASE}/config`,
       `${EXEC_BASE}/start`,
@@ -54,6 +54,8 @@ export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeReques
       `${EXEC_BASE}/stop`,
       `${EXEC_BASE}/emergency-cancel`,
       `${EXEC_BASE}/wallet/approve`,
+      `${EXEC_BASE}/vault/emergency-pause`,
+      `${EXEC_BASE}/vault/invalidate-orders`,
       UNWIND_RE,
       DISMISS_RE,
     ],
@@ -263,7 +265,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         return ok(await exec.updateWalletRpc(await request.readJson()));
       }, 25_000),
       execRoute('POST', `${EXEC_BASE}/wallet/reset`, async (exec, request) => {
-        return ok(await exec.resetWallet(await request.readJson()));
+        const body = exactKeys(await request.readJson(), ['confirm']);
+        return ok(await exec.resetWallet(body));
       }),
       execRoute('POST', `${EXEC_BASE}/wallet/approve`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'token', 'amount', 'confirmWallet']);
@@ -272,6 +275,30 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           token: body.token,
           amount: body.amount,
           confirmWallet: body.confirmWallet,
+        }, sessionId));
+      }, 45_000),
+      execRoute('POST', `${EXEC_BASE}/vault/owner-calldata`, async (exec, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['action'],
+          ['vaultAddress', 'owner', 'operator', 'guardConfig', 'token', 'amount', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei'],
+        );
+        return ok(exec.ownerCalldata(body));
+      }),
+      execRoute('POST', `${EXEC_BASE}/vault/emergency-pause`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
+        return ok(await exec.vaultEmergencyPause({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+        }, sessionId));
+      }, 45_000),
+      execRoute('POST', `${EXEC_BASE}/vault/invalidate-orders`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet'], ['mode', 'orderUids']);
+        return ok(await exec.vaultInvalidateOrders({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+          mode: body.mode,
+          orderUids: body.orderUids,
         }, sessionId));
       }, 45_000),
     ],

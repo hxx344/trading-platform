@@ -12,7 +12,23 @@ import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
 import { DEFAULT_APYX_EXEC_CONFIG, validateApyxExecConfig } from '../src/apyx/exec-types.ts';
-import { configToDraft, validateConfigDraft } from '../web/src/apyx-exec-form.ts';
+import type { ApyxExecStateView } from '../src/apyx/exec-engine.ts';
+import { buildVaultOwnerCalldata } from '../src/apyx/wallet.ts';
+import {
+  buildOwnerCalldataRequest,
+  configToDraft,
+  DEFAULT_VAULT_GUARD_DRAFT,
+  filterActiveVaultOrders,
+  formatOwnerCalldataPayloadJson,
+  guardDraftFromVaultState,
+  liveStartBlocker,
+  liveStartConfirmText,
+  validateConfigDraft,
+  validateVaultGuardDraft,
+  validateWalletSetupDraft,
+  ZERO_ETH_ADDRESS,
+  type VaultOwnerCalldataDraft,
+} from '../web/src/apyx-exec-form.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import {
   APYX_HISTORY_STALE_MS,
@@ -296,6 +312,358 @@ test('Apyx 四页签路由解析与前后端配置表单校验一致性', () => 
   }
   const badDraft = { ...draft, tiers: [{ discountPct: '7.9', amountUsdc: '500', enabled: true }] };
   assert.equal(validateConfigDraft(badDraft).ok, false);
+
+  // minEthGas = 0（零 Gas 纯短有效期模式）前后端均须放行，负数或超上限拒绝
+  const zeroGasDraft = { ...draft, minEthGas: '0' };
+  const zeroGasParsed = validateConfigDraft(zeroGasDraft);
+  assert.equal(zeroGasParsed.ok, true);
+  if (zeroGasParsed.ok) {
+    assert.equal(validateApyxExecConfig(zeroGasParsed.config).minEthGas, 0);
+  }
+  assert.equal(validateConfigDraft({ ...draft, minEthGas: '-0.001' }).ok, false);
+  assert.equal(validateConfigDraft({ ...draft, minEthGas: '1.01' }).ok, false);
+});
+
+test('Vault 前端表单：Setup 校验、GuardConfig 往返与 Calldata 生成前后端对齐', () => {
+  const vaultAddr = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const ownerAddr = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const opAddr = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+  const dummyPk = '11'.repeat(32);
+
+  // 1) Wallet setup 校验
+  const okVaultSetup = validateWalletSetupDraft({
+    mode: 'vault',
+    vaultAddress: vaultAddr,
+    operatorPrivateKey: dummyPk,
+    expectedOwner: ownerAddr,
+    privateKey: '',
+    rpcUrl: 'https://eth.example.com',
+  });
+  assert.equal(okVaultSetup.ok, true);
+  if (okVaultSetup.ok && okVaultSetup.payload.mode === 'vault') {
+    assert.equal(okVaultSetup.payload.operatorPrivateKey, `0x${dummyPk}`);
+    assert.equal(okVaultSetup.payload.expectedOwner, ownerAddr);
+  }
+  assert.equal(validateWalletSetupDraft({
+    mode: 'vault', vaultAddress: ZERO_ETH_ADDRESS, operatorPrivateKey: dummyPk, expectedOwner: '', privateKey: '', rpcUrl: '',
+  }).ok, false);
+  assert.equal(validateWalletSetupDraft({
+    mode: 'vault', vaultAddress: vaultAddr, operatorPrivateKey: dummyPk, expectedOwner: vaultAddr, privateKey: '', rpcUrl: '',
+  }).ok, false);
+  assert.equal(validateWalletSetupDraft({
+    mode: 'eoa', vaultAddress: '', operatorPrivateKey: '', expectedOwner: '', privateKey: 'bad', rpcUrl: '',
+  }).ok, false);
+
+  // 2) GuardDraft 校验、8 位精度保留与跨边护栏隔离
+  const guardFromState = guardDraftFromVaultState({
+    vaultAddress: vaultAddr,
+    codeVerified: true,
+    codeHashMismatch: false,
+    owner: ownerAddr,
+    pendingOwner: ZERO_ETH_ADDRESS,
+    operator: opAddr,
+    operatorMatches: true,
+    ownerSeparationOk: true,
+    paused: false,
+    orderEpoch: '2',
+    minOracleCrRaw: '80123456',
+    maxOracleCrRaw: '100000000',
+    maxOracleStaleSec: 604800,
+    ownerMaxBuyPriceRaw: '91255005',
+    minBuyDiscountBps: 850,
+    maxOrderDuration: 300,
+    allowSellOrders: true,
+    ownerMinSellPriceRaw: '94000001',
+    minSellCrRatioBps: 9600,
+    oracleCrRaw: '98000000',
+    oracleUpdatedAtSec: 1_775_386_000,
+    oracleValid: true,
+    vaultEthWei: '0',
+    checkedAt: 1_775_386_000_000,
+    error: null,
+  });
+  assert.equal(guardFromState.minOracleCr, '0.80123456');
+  assert.equal(guardFromState.ownerMaxBuyPrice, '0.91255005');
+  assert.equal(guardFromState.ownerMinSellPrice, '0.94000001');
+  assert.equal(guardFromState.allowSellOrders, true);
+  assert.equal(validateVaultGuardDraft(guardFromState).ok, true);
+  assert.equal(validateVaultGuardDraft({ ...DEFAULT_VAULT_GUARD_DRAFT, minOracleCr: '1.01', maxOracleCr: '1.00' }).ok, false);
+
+  // 默认模板与开启卖单跨边隔离（ownerMinSellPrice > ownerMaxBuyPrice 且 minSellCrRatioBps > 10000 - minBuyDiscountBps）
+  assert.equal(Number(DEFAULT_VAULT_GUARD_DRAFT.ownerMinSellPrice) > Number(DEFAULT_VAULT_GUARD_DRAFT.ownerMaxBuyPrice), true);
+  assert.equal(validateVaultGuardDraft({
+    ...DEFAULT_VAULT_GUARD_DRAFT,
+    allowSellOrders: true,
+  }).ok, true);
+  assert.equal(validateVaultGuardDraft({
+    ...DEFAULT_VAULT_GUARD_DRAFT,
+    allowSellOrders: true,
+    ownerMaxBuyPrice: '0.92',
+    ownerMinSellPrice: '0.92',
+  }).ok, false);
+  assert.equal(validateVaultGuardDraft({
+    ...DEFAULT_VAULT_GUARD_DRAFT,
+    allowSellOrders: true,
+    minBuyDiscountBps: '800',
+    minSellCrRatioBps: '9200',
+  }).ok, false);
+  assert.equal(validateVaultGuardDraft({
+    ...DEFAULT_VAULT_GUARD_DRAFT,
+    allowSellOrders: true,
+    minSellCrRatioBps: '0',
+  }).ok, true);
+
+  // 开启卖单时的前端 GuardConfig 与后端 buildVaultOwnerCalldata 跨边校验同步一致
+  const sellEnabledReq = buildOwnerCalldataRequest({
+    action: 'setGuardConfig',
+    vaultAddress: vaultAddr,
+    owner: ownerAddr,
+    operator: opAddr,
+    newOperator: ZERO_ETH_ADDRESS,
+    newOwner: ownerAddr,
+    token: 'USDC',
+    approveAmount: '5000',
+    tokenAddress: APYX_CONTRACTS.usdc,
+    to: ownerAddr,
+    amountRaw: '100000000',
+    amountWei: '100000000000000000',
+    guard: { ...DEFAULT_VAULT_GUARD_DRAFT, allowSellOrders: true },
+  });
+  assert.equal(sellEnabledReq.ok, true);
+  if (sellEnabledReq.ok) {
+    const reply = buildVaultOwnerCalldata(sellEnabledReq.body, { vaultAddress: vaultAddr, operatorAddress: opAddr });
+    assert.equal(reply.to, vaultAddr);
+    assert.ok(reply.data.startsWith('0x'));
+  }
+
+  // 3) 全套 Owner Calldata 构造直连后端 buildVaultOwnerCalldata 验证逐字段兼容
+  const baseDraft: VaultOwnerCalldataDraft = {
+    action: 'deploy',
+    vaultAddress: vaultAddr,
+    owner: ownerAddr,
+    operator: opAddr,
+    newOperator: ZERO_ETH_ADDRESS,
+    newOwner: '0xcccccccccccccccccccccccccccccccccccccccc',
+    token: 'USDC',
+    approveAmount: '5000',
+    tokenAddress: APYX_CONTRACTS.usdc,
+    to: ownerAddr,
+    amountRaw: '100000000',
+    amountWei: '100000000000000000',
+    guard: DEFAULT_VAULT_GUARD_DRAFT,
+  };
+  const actions: VaultOwnerCalldataDraft['action'][] = [
+    'deploy', 'approveRelayer', 'revokeRelayerApprovals', 'setGuardConfig',
+    'setOperator', 'pause', 'unpause', 'bumpOrderEpoch',
+    'withdrawToken', 'rescueERC20', 'transferOwnership', 'acceptOwnership',
+    'cancelOwnershipTransfer', 'withdrawETH',
+  ];
+  for (const action of actions) {
+    const req = buildOwnerCalldataRequest({ ...baseDraft, action });
+    assert.equal(req.ok, true, `action=${action} 应校验通过`);
+    if (req.ok) {
+      const reply = buildVaultOwnerCalldata(req.body, { vaultAddress: vaultAddr, operatorAddress: opAddr });
+      assert.ok(reply.data.startsWith('0x') && reply.data.length >= 10);
+      const copied = JSON.parse(formatOwnerCalldataPayloadJson(reply)) as { to: string | null; value: string; data: string; summary: string };
+      assert.equal(copied.to, action === 'deploy' ? null : vaultAddr);
+      assert.equal(copied.value, '0');
+      assert.equal(copied.data, reply.data);
+      assert.equal(copied.summary, reply.description);
+    }
+  }
+});
+
+test('Vault liveStartBlocker 与 liveStartConfirmText 预检与二次确认文案', () => {
+  const vaultAddr = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const ownerAddr = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const opAddr = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+  const baseVaultState = (): ApyxExecStateView => ({
+    available: true,
+    mode: 'observe',
+    status: 'stopped',
+    sessionId: null,
+    bootRecovered: true,
+    bootRecoveryError: null,
+    haltReason: null,
+    cooldownUntil: null,
+    cooldownReason: null,
+    blockReason: null,
+    config: { ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0 },
+    configRevision: 3,
+    configUpdatedAt: 1,
+    anchor: {
+      ok: true,
+      anchorCr: 0.9,
+      cappedCr: 0.9,
+      liveEstimatedCr: 0.9,
+      strcAdjusted: false,
+      reason: null,
+      strcRefPrice: 90,
+      strcSource: 'binance_connector',
+      strcDrop1mPct: 0,
+      strcDrop5mPct: 0,
+      curveApxSpotSell: 0.88,
+    },
+    tierPreviews: [
+      {
+        tierIndex: 0, discountPct: 8, amountUsdc: 500, enabled: true, limitPriceUsd: 0.828,
+        estApxQty: 603.86, estStrcQty: '5.3', estStrcNotionalUsd: 480, hedgeable: true, hedgeBlockReason: null,
+        vaultAllowed: false, vaultBlockReason: '买单限价 $0.8280 高于 Vault 链上上限 $0.8200',
+        activeOrderUid: null, activeOrderStatus: null,
+      },
+      {
+        tierIndex: 1, discountPct: 10, amountUsdc: 1000, enabled: true, limitPriceUsd: 0.81,
+        estApxQty: 1234.56, estStrcQty: '10.8', estStrcNotionalUsd: 970, hedgeable: true, hedgeBlockReason: null,
+        vaultAllowed: true, vaultBlockReason: null,
+        activeOrderUid: null, activeOrderStatus: null,
+      },
+    ],
+    wallet: {
+      configured: true,
+      mode: 'vault',
+      address: vaultAddr,
+      tradingAddress: vaultAddr,
+      operatorAddress: opAddr,
+      vaultAddress: vaultAddr,
+      approveSupported: false,
+      rpcHost: 'eth.example.com',
+      customRpc: true,
+      error: null,
+      onchain: {
+        address: vaultAddr,
+        chainId: 1,
+        blockNumber: 25_000_000,
+        blockTimestamp: 1_800_000_000_000,
+        nonce: 2,
+        ethWei: '0',
+        usdcBalanceRaw: '2000000000',
+        apxBalanceRaw: '0',
+        usdcAllowanceRaw: '2000000000',
+        apxAllowanceRaw: '0',
+        checkedAt: 1,
+      },
+      vault: {
+        vaultAddress: vaultAddr,
+        codeVerified: true,
+        codeHashMismatch: false,
+        owner: ownerAddr,
+        pendingOwner: ZERO_ETH_ADDRESS,
+        operator: opAddr,
+        operatorMatches: true,
+        ownerSeparationOk: true,
+        paused: false,
+        orderEpoch: '1',
+        minOracleCrRaw: '80000000',
+        maxOracleCrRaw: '100000000',
+        maxOracleStaleSec: 604800,
+        ownerMaxBuyPriceRaw: '82000000',
+        minBuyDiscountBps: 800,
+        maxOrderDuration: 600,
+        allowSellOrders: false,
+        ownerMinSellPriceRaw: '90000000',
+        minSellCrRatioBps: 9500,
+        oracleCrRaw: '90000000',
+        oracleUpdatedAtSec: 1_800_000_000,
+        oracleValid: true,
+        vaultEthWei: '0',
+        checkedAt: 1,
+        error: null,
+      },
+      onchainError: null,
+      pendingApproves: [],
+      recentApproves: [],
+      pendingVaultTxs: [],
+      recentVaultTxs: [],
+    },
+    binance: {
+      configured: true,
+      accountId: 'bn-1',
+      accountMode: 'standard',
+      symbol: 'STRCUSDT',
+      rules: null,
+      book: null,
+      l205BlockedReason: null,
+    },
+    summary: {
+      activeOrderCount: 0, activeBuyNotionalUsdc: 0, openPositionCount: 0, attentionPositionCount: 0,
+      heldApxUsd: 0, heldCostUsdc: 0, netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000,
+    },
+    liveReady: true,
+    liveBlockers: [],
+    activeOrders: [],
+    recentOrders: [],
+    activePositions: [],
+    recentHedges: [],
+    updatedAt: 1,
+  });
+
+  // 至少 1 档满足护栏且 minEthGas=0，允许启动
+  const okView = baseVaultState();
+  assert.equal(liveStartBlocker(okView, null), null);
+
+  // 确认文案完整包含金库、Owner、Operator、Binance 账户与护栏摘要
+  const confirm = liveStartConfirmText(okView);
+  assert.match(confirm, /Vault 金库地址：0xaaaaaaaa/);
+  assert.match(confirm, /冷钱包 Owner：0xbbbbbbbb/);
+  assert.match(confirm, /代理 Operator：0x19e7e376/);
+  assert.match(confirm, /Binance #bn-1/);
+  assert.match(confirm, /链上护栏摘要：买价≤\$0\.82/);
+
+  // 阻断条件逐项验证
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, paused: true } } }, null) ?? '', /锁定/);
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, codeVerified: false } } }, null) ?? '', /合约代码/);
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, operatorMatches: false } } }, null) ?? '', /operator/i);
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, oracleValid: false } } }, null) ?? '', /预言机/);
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, vault: { ...okView.wallet.vault!, oracleValid: null } } }, null) ?? '', /预言机/);
+  assert.match(liveStartBlocker({ ...okView, wallet: { ...okView.wallet, onchain: { ...okView.wallet.onchain!, usdcAllowanceRaw: '100000000' } } }, null) ?? '', /授权不足/);
+  assert.match(liveStartBlocker({ ...okView, config: { ...okView.config, minEthGas: 0.008 } }, null) ?? '', /ETH/);
+  assert.match(liveStartBlocker({
+    ...okView,
+    tierPreviews: okView.tierPreviews.map(t => ({ ...t, vaultAllowed: false, vaultBlockReason: '买单高于护栏上限' })),
+  }, null) ?? '', /买单高于护栏上限/);
+
+  // 活动 Vault 挂单过滤：严格排除观察模式、非当前金库、EOA 与已终态订单
+  const mkOrder = (overrides: Partial<ApyxExecStateView['activeOrders'][number]>): ApyxExecStateView['activeOrders'][number] => ({
+    orderUid: '0x' + 'aa'.repeat(56),
+    mode: 'live',
+    walletMode: 'vault',
+    vaultAddress: vaultAddr,
+    signingScheme: 'eip1271',
+    operatorAddress: opAddr,
+    vaultEpoch: '1',
+    side: 'buy_apx',
+    tierIndex: 0,
+    positionId: null,
+    owner: vaultAddr,
+    sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    sellAmountRaw: '500000000',
+    buyAmountRaw: '600000000000000000000',
+    executedSellRaw: '0',
+    executedBuyRaw: '0',
+    accountedApxRaw: '0',
+    limitPriceUsd: 0.8,
+    anchorCrAtCreate: 0.9,
+    discountPct: 10,
+    validTo: 1_800_000_180,
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 1,
+    cancelRequestedAt: null,
+    error: null,
+    ...overrides,
+  });
+  const filtered = filterActiveVaultOrders({
+    ...okView,
+    activeOrders: [
+      mkOrder({ orderUid: '0x' + '11'.repeat(56) }),
+      mkOrder({ orderUid: 'obs-buy-1', mode: 'observe' }),
+      mkOrder({ orderUid: '0x' + '22'.repeat(56), vaultAddress: '0x9999999999999999999999999999999999999999', owner: '0x9999999999999999999999999999999999999999' }),
+      mkOrder({ orderUid: '0x' + '33'.repeat(56), walletMode: 'eoa', vaultAddress: null }),
+      mkOrder({ orderUid: '0x' + '44'.repeat(56), status: 'canceled' }),
+    ],
+  });
+  assert.deepEqual(filtered.map(o => o.orderUid), ['0x' + '11'.repeat(56)]);
 });
 
 test('apyxRetention 与 apyxHistoryRetention：时钟保护、过期判定与切页/换代失效', async () => {

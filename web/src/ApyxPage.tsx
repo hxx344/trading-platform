@@ -224,11 +224,16 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       </div>
       <div className="apyx-head-right">
         <div className="apyx-health-strip" role="status" aria-label="数据源与执行状态">
-          {execState ? (
+          {execState ? <>
             <span className={`apyx-pill ${EXEC_STATUS_TONES[execState.status]}`}>
               执行 {EXEC_STATUS_LABELS[execState.status]}（{execState.mode === 'live' ? '实盘' : '观察'}）
             </span>
-          ) : null}
+            {execState.wallet.mode === 'vault' ? (
+              <span className={`apyx-pill ${execState.wallet.vault?.paused ? 'err' : 'info'}`}>
+                {execState.wallet.vault?.paused ? 'Vault 已锁定' : 'Vault 冷热分权'}
+              </span>
+            ) : null}
+          </> : null}
           {snap ? <>
             <span className={`apyx-pill ${!snap.sources.rpc.ok || isSnapshotStale || live.status === 'offline' || live.error ? 'err' : syncingCached ? 'warn' : 'ok'}`}>
               ETH RPC {snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}

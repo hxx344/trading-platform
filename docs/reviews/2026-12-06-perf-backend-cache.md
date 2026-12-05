@@ -1,8 +1,8 @@
 # R2 独立代码审查记录：后端只读缓存与 SQLite 热路径优化（并行战线 B）
 
 - **日期**：2026-12-06
-- **分支与基线**：`perf/backend-read-cache`（基于 `origin/main` `1202f463` / `v0.184.0`）
-- **回滚版本**：**合入发布时的上一正式版**（执行 `sudo bash install.sh --version <合入发布时的上一正式版>`；本批不涉及数据库表结构、配置项或安装脚本迁移）
+- **分支与基线**：`perf/backend-read-cache`（基于 `origin/main` `1202f463` / `v0.184.0`，合入至 `v0.186.0` 并发布为 `v0.186.1`；合入 `v0.186.0` Aster 接针页面配置向导后，`web/src/AsterWickPage.tsx` 保留 `state !== null && tab === 'overview'` 隔离保护，并补齐 `/api/apyx/exec/*` 与 `/api/aster-wick/setup*` 红线断言）
+- **回滚版本**：`v0.186.0`（执行 `sudo bash install.sh --version v0.186.0`；本批不涉及数据库表结构、配置项或安装脚本迁移）
 - **风险等级**：**R2**（展示接口 `ReadViewCache` 范围扩展、只读时间戳锚定、SQLite 语句预编译与汇总读缓存、前端页签订阅范围收敛；不触碰实盘下单、风控强平、凭据鉴权、`src/varlighter/*`、`src/http.ts`、`install.sh` 及表结构）
 - **改动范围**：
   - 服务端：`src/read-view.ts`、`src/apyx/store.ts`、`src/apyx/feed.ts`、`src/fundingbook/engine.ts`、`src/mev/store.ts`、`src/mev/engine.ts`、`src/aster-wick/store.ts`、`src/aster-wick/engine.ts`

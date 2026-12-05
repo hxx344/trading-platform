@@ -7,7 +7,7 @@
   - 业务页面拆包与按需加载：`web/src/OilPage.tsx`、`web/src/HynixPage.tsx`、`web/src/HynixBalance.tsx`、`web/src/GoldOilPage.tsx`、`web/src/NativeSpreadPage.tsx`、`web/src/OptionsPage.tsx`、`web/src/MonitorPerpetual.tsx`、`web/src/PerpetualQuality.tsx`、`web/src/crossex/CrossexPage.tsx`、`web/src/AssetPage.tsx`、`web/src/AssetConnections.tsx`、`web/src/AssetImport.tsx`
   - 审查记录：`docs/reviews/2026-12-06-perf-web-bundles.md`（本文件）
 - **等级与审查方式**：**R2**。不涉及实盘下单逻辑、凭据鉴权、安装激活脚本或数据库表结构变更，主要影响前端拆包、图标独立分包、静态资源上限与动态加载边界。采用「作者自审 + `research` 独立只读子代理对照 `docs/code-review.md` D1–D7 审查 + 问题修复后复验」。
-- **回滚版本**：**合入发布时的上一正式版**（由总指挥合入发布时统一回填，回滚无需迁移配置或数据）。
+- **回滚版本**：`v0.186.0`（合入发布版本 `v0.186.1`，执行 `sudo bash install.sh --version v0.186.0` 即可无损回滚，无需迁移配置或数据；四路全量合入后 `web/dist/assets` 总文件数为 `104 / 192`）。
 
 ## 一、独立审查结论
 

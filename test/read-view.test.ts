@@ -53,7 +53,8 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
     '/api/varlighter/state', '/api/varlighter/live', '/api/varlighter/scalp', '/api/varlighter/accounts',
     '/api/varlighter/order-bench', '/api/varlighter/order-bench/run',
-    '/api/aster-wick/state', '/api/aster-wick/universe', '/api/mev/state',
+    '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/mev/state',
+    '/api/apyx/exec/state', '/api/apyx/exec/history',
     '/api/native-spread/state', '/api/native-spread/details', '/api/native-spread/var-session',
     '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/monitor/perpetual/chain-arb-background']) {
     assert.equal(isDisplayRead('GET', path), false, path);

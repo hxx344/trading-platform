@@ -149,7 +149,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 2. **撤单/停机竞态闭环**：`WickQuoter` 以 `cancelAllEpoch` + `inFlightOps` 同时追踪在途发单与在途撤单；`WickEngine.stop()` 若仍有未确认终态的实盘挂单则保持 `paused` 继续补撤与兜底对账；`pause()` / `stop()` 拒绝覆盖 `halted`（含异步撤单窗口内并发触发的熔断停机）。
 3. **L205 双向实时隔离**：`readLocalBinanceL205` 在每拍挂单前同步读取 `locks` 与 `native_spread_rules`（读取 `ticket.symbol` 且涉及 Binance，读库或解析异常时 fail-closed 全撤）；`createBinanceConnector.allOpenOrderSymbols` 合并普通挂单与条件单；反向碰撞检查下沉到 `createNativeExecution`（覆盖 `prepareNative`、`startNative` 与 `/api/confirm`）；`config.ts` 与 `oilSwitchBlockers` 禁止在 `asterWick` 复用 `oil` 时单独停用 `oil`，并禁止 `dedicated` 与 `oil` 共用同一 Binance `accountId`。
 4. **自适应 REST 权重与游标分页**：REST 对账在流健康且无实盘持仓时降频至 15 秒（降级或持仓时 5 秒），基差/影子盘口每 15 秒轮询 5 币，常规运行权重约 200–250/分钟；历史接口 `/api/aster-wick/history` 采用 `(closed_at, id)` 复合 `PageCursor` 分页；所有 4xx 业务拒绝（含实盘预检失败）均持久化为 `rejected` 命令回执以解除前端 `DomainTradeRecovery` 挂起。
-5. **只读热路径与前端请求收敛**：`openWickStore()` 初始化阶段全量预编译静态 SQLite 语句，并以分表写版本号、事务回滚失效与时间下界标记缓存 `dailyClosedStats` 与两层 `telemetrySummary`；前端 `AsterWickPage` 将 `/telemetry?hours=24` 订阅改为 `enabled: tab === 'overview'` 并受控于页签判断的 `refreshAll`，消除概览首屏与 `/state` 串行瀑布及非概览页签的冗余遥测查询。
+5. **只读热路径与前端请求收敛**：`openWickStore()` 初始化阶段全量预编译静态 SQLite 语句，并以分表写版本号、事务回滚失效与时间下界标记缓存 `dailyClosedStats` 与两层 `telemetrySummary`；前端 `AsterWickPage` 将 `/telemetry?hours=24` 订阅改为 `enabled: state !== null && tab === 'overview'`（保留 v0.186.0 未配置向导态隔离）并按页签决定是否并发刷新 `refreshAll`，消除非概览页签的冗余遥测查询与概览页手动刷新串行等待。
 
 ### 首版实盘上线前的现场核实清单
 

@@ -1165,3 +1165,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 表单转换、参数硬边界校验（折价 `>= 8%`、跨字段取整对齐后端）、实盘启动阻断项与二次确认文案全部抽离至无 DOM 的 `apyx-exec-form.ts`；
   - 全部写操作经 `submitDomainTrade('apyx', ...)` 与 `useDialogGuard` 保护，支持确认弹窗后全字段复核、保存参数并发编辑保护（L089）、`paused` 态「停止会话」、`stop` 态直读服务端最新状态校验以及 `ApyxHistoryTab` 切换筛选 `AbortController` 取消旧请求。
   - 本地离线替身预览：`pnpm build:web; node scripts/dev-apyx.ts --port 4739`（内置虚拟主网 RPC、CoW 与 Binance 替身，不连外网、不用真实密钥）。
+
+## 全站页面提速与后端只读热路径优化（v0.186.1，R2，回滚版本 v0.186.0）
+
+承接 `v0.183.1` / `v0.185.1` Var 标的筛选优化经验，由 4 条无文件冲突并行战线统一合入，全面降低全站首屏/切页脚本体积、接口往返载荷与后端重复 SQLite/聚合开销；不改动实盘下单执行、风控状态机、凭据鉴权与数据库表列定义。
+
+- **DEX 价差全链路提速（`#/varlighter`）**：`VarLighterPage` 主分块由 `368.98 kB` 降至 `48.30 kB`（gzip `16.98 kB`，降幅 `86.9%`），7 个子页签按需懒加载、4 个独立页签去瀑布并行挂载且后台 `/state` 降至 30s；领先测速消除 1s 刷盘击穿 30s 存储摘要并以 `?compact=1` + `catalogVersion` 复用合约目录（常规载荷缩减 `54.6%`）；服务端为平仓统计、Entropy 成交切片与事件索引增加版本化只读缓存。详见 [dexspread.md](dexspread.md) 与 [2026-12-06-perf-varlighter.md](reviews/2026-12-06-perf-varlighter.md)。
+- **多页前端拆包、图标合包与资源上限扩容**：抽离 `web/src/trading-shared.tsx` 切断海力士/金油/原生跨所对原油页的静态耦合，`OilPage` 主块降至 `27.73 kB`；为原油、海力士、原生跨所、期权（隔离 `OptionsRfq` + `crypto`）、合约监控（14 个折叠工具/图表子块）、CrossEx（5 个子页签/复核弹窗）及资产页（连接/导入）补齐按需懒加载；`web/vite.config.ts` 新增 `vendor-icons`（`17.09 kB`）合并零碎 `lucide-react` 图标块，`src/web-assets.ts` 将 `MAX_ASSETS` 由 `96` 扩至 `192`（四路合入终版共 `104` 个资产文件，预留 88 个余量）。详见 [2026-12-06-perf-web-bundles.md](reviews/2026-12-06-perf-web-bundles.md)。
+- **后端只读缓存与 SQLite 热路径**：修复 `/api/apyx/history` 时间戳漂移导致 `ReadViewCache` 204 失效的问题并缓存 5 档区间查询；严守红线（排除实盘持仓、盘口、下单预览、Apyx CoW 执行、Aster 接针凭据配置及飞书机器人状态）扩充 `displayGets` 的 204 / `READ_BASE` 增量协商覆盖；为 `MevStore`/`MevEngine` 与 `WickStore` 补齐 SQLite 语句预编译与写版本号缓存，`AsterWickPage` 仅在就绪且位于概览页签（`state !== null && tab === 'overview'`）订阅 `/telemetry?hours=24`。详见 [apyx.md](apyx.md)、[mev.md](mev.md)、[aster-wick.md](aster-wick.md) 与 [2026-12-06-perf-backend-cache.md](reviews/2026-12-06-perf-backend-cache.md)。
+- **公开/纸面页 `retain` 切页复用与 `memo` 隔离 2s 重绘**：为 `ApyxPage`（监控与历史）、`OptionsIv`、`NewsPage`、`MonitorMoves` 与 `FundingBookPage` 5 处公开/纸面读路径启用 `useLiveResource` `retain` 复用（含模块停用、`generation` 换代、401/403/404/423、写后一致及防时钟回拨失效守卫，严禁触碰 `execLive`/实盘持仓/盘口）；引入页面隐藏停表的 `useCoarseNow` 修复 `AssetPositions` `memo` 击穿，并对 7 处非交易台展示组件补齐 `memo` 隔离 `App` 每 2s `/api/shell` 心跳重绘。详见 [2026-12-06-perf-web-retain-memo.md](reviews/2026-12-06-perf-web-retain-memo.md)。
+- **回滚**：`sudo bash install.sh --version v0.186.0`（无配置与数据库表结构迁移，新增只读索引完全向后兼容）。

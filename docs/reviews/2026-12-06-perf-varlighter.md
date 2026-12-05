@@ -2,8 +2,8 @@
 
 - 日期：2026-12-06
 - 分级：R2（不涉及交易下单执行、风控状态机、资金账本、鉴权凭据或既有表结构/列定义修改；新增 `events_kind_id` 只读索引、版本化内存缓存与前端按页签懒加载分块）
-- 工作分支：`perf/varlighter-speedup`（基线提交 `1202f463` / `v0.184.0`）
-- 回滚版本：合入发布时的上一正式版
+- 工作分支：`perf/varlighter-speedup`（基线提交 `1202f463` / `v0.184.0`，合入发布版本 `v0.186.1`）
+- 回滚版本：`v0.186.0`（`sudo bash install.sh --version v0.186.0`；无需迁移配置或数据）
 - 设计参考：[dexspread.md](../dexspread.md)（第 62 节）、[varlighter.md](../varlighter.md)、[code-review.md](../code-review.md)
 
 ## 变更范围
@@ -20,7 +20,7 @@
 - 结果：**P0 `0` / P1 `0` / P2 `3` / P3 `3`**。
 - 已核实通过的维度：D1（24h 滑窗严格不等式与跨 UTC 日界、Entropy 切片/汇总与负费率守恒、`readiness()` 等价性）、D2（`PRAGMA data_version` 结合 `closedLiveRev` / `entropyFillRev`、失败事务安全性、`catalogVersion` 与 `<datalist>`/`useMemo` 引用稳定性）、D3（`tradeDecision`/`checkOpen`/`finish` 下单决策路径与视图缓存完全隔离、`LazyBoundary` `key={tab}` 重置与独立页签 30s 降频不阻塞）、D4（无新增写权限或内联 `style=`）。
 - 问题与处置清单：
-  - **[P2-1]（已登记，待合入阶段统筹）** `web/dist/assets/` 当前产物共计 **95 个文件**，距 `src/web-assets.ts` 硬上限 `MAX_ASSETS = 96` 仅余 1 个名额（主因 7 个懒加载页签拆分后 `lucide-react` 跨分块共享图标拆出约 14 个微小文件）。由于本次文件边界禁止改动 `src/web-assets.ts` 与 `web/vite.config.ts`，已先通过收口跨页签小工具函数至 `varlighter-form.ts` 消除 2 个共享表单分块并保住 `95 <= 96` 与 `dev-varlighter.ts` 正常启动；建议总指挥在合入多条并行前端优化分支时统筹评估上调 `MAX_ASSETS` 或在 `web/vite.config.ts` 归并 `lucide-react` 小图标分组。
+  - **[P2-1]（已在同版 `v0.186.1` 合入统筹解决）** 单独分支 `web/dist/assets/` 为 95/96；随 `perf/web-bundles` 同版合入 `web/vite.config.ts` 的 `vendor-icons` 图标合包与 `src/web-assets.ts` `MAX_ASSETS = 192` 后，全站四路合入终版资产文件数为 **`104 / 192`**，彻底消除上限余量风险。
   - **[P2-2]（已修）** `docs/dexspread.md` 第 62 节引用的本审查记录尚待创建 → 已按规范创建本文件。
   - **[P2-3]（已修）** 新增性能单测尚缺部分失败与边界场景：
     - `test/dex-lead.test.ts` 补齐 `flushBatch` 写盘抛错时不虚增内存计数且暴露 `storage.error`、`removeWatcher` 与 `pruneBatch`（`deleted > 0`）在 30s TTL 窗口内立即失效摘要缓存；

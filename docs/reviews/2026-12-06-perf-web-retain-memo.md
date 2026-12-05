@@ -1,7 +1,7 @@
 # R2 独立代码审查记录：前端切页复用 `retain` 与 `memo` 消除 2s 无效重绘（战线 C）
 
 - **日期**：2026-12-06
-- **分支与基线**：`perf/web-retain-memo`（基于 `origin/main` `f846703f` / `v0.185.1`，回滚版本：**合入发布时的上一正式版**，具体版本号与回滚命令由总指挥统一合入发布后回填）
+- **分支与基线**：`perf/web-retain-memo`（基于 `origin/main` `f846703f` / `v0.185.1`，合入至 `v0.186.0` 并发布为 `v0.186.1`；回滚版本：`v0.186.0`，执行 `sudo bash install.sh --version v0.186.0` 即可无损回滚，无需迁移配置或数据）
 - **风险等级**：R2（前端展示态 `retain` 缓存与失效守卫、`useCoarseNow` 局部粗粒度时钟及非交易台 `memo` 优化；未改动 `src/*` 后端、资金执行、凭据鉴权、安装部署与数据库结构，严禁对实盘持仓/盘口/交易执行状态启用 `retain`，严禁对依赖父级 2s 刷新的交易台裸加 `memo`）
 - **改动范围**：
   - 核心 Hook、路由壳与缓存辅助：`web/src/use-live-resource.ts`、`web/src/App.tsx`、`web/src/apyx-form.ts`、`web/src/options-iv-form.ts`

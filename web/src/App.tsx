@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Coins, Gauge, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Coins, Crosshair, Gauge, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -38,6 +38,7 @@ const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default:
 const CrossexPage = lazy(() => import('./crossex/CrossexPage.tsx').then(m => ({ default: memo(m.CrossexPage) })));
 const OndoPage = lazy(() => import('./ondo/OndoPage.tsx').then(m => ({ default: m.OndoPage })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
+const AsterWickPage = lazy(() => import('./AsterWickPage.tsx').then(m => ({ default: memo(m.AsterWickPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
 const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
@@ -59,7 +60,7 @@ function readCollapsed(): boolean {
 }
 
 const ALWAYS: readonly NavEntry[] = ['pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -123,6 +124,7 @@ export function App() {
       if (state.modules[entry]) available.add(entry);
     }
     if (state.modules.varScreener) available.add('var-screener');
+    if (state.modules.asterWick) available.add('aster-wick');
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
     if (state.modules.asset) available.add('positions');
     if (state.modules.nativeSpread || state.modules.oil || state.modules.varScreener || state.monitor?.perpetual) available.add('native-spread');
@@ -180,6 +182,7 @@ export function App() {
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'ondo': return <OndoPage onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} symbol={route.symbol} onExpired={onExpired} />;
+      case 'aster-wick': return <AsterWickPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;

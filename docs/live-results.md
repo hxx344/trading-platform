@@ -408,3 +408,11 @@
 
 - **T3 自返 80% + 推荐人 T4 全返 50% 实领对账**：在下一期双周返佣发放并收到推荐人链下全返后，分别核对自领 HYPE 与 `expectedSelfRebateUsd`（80%）、推荐人实转金额与 `expectedReferrerRebateUsd`（50%），以及合计返佣率是否符合 130%（Growth Mode 单边净 `-0.2592 bps` / 往返 `-0.5184 bps`）；同时确认剥头皮钱包在 Entropy 侧已正确绑定推荐人 T4 邀请码。
 - **延迟返佣现金流与 `dailyLossUsd` 观察**：在高频交易日对比当日 `todayNetUsd`（含 130% 预期返佣）与 `todayNetBeforeRebateUsd`（实时实扣 USDC 后净值）及账户可用余额变化，确认是否存在微亏高频刷量导致返前现金支出显著超出日亏上限的情况，再决定是否增加独立的返前日亏提醒。
+
+## 待实测：Aster 接针（aster-wick.md，v0.180.0）
+
+只在替身 Aster/Binance 连接器、本地替身预览服务与自动化故障注入测试上验证过，尚未在真实服务器和真实资金账户上实测。部署后按以下清单逐项确认，结果回填本节与 [aster-wick.md](aster-wick.md) 第 8 节：
+
+- **影子观测阶段**：确认直连 Binance `wss://fstream.binance.com/stream` `@bookTicker` 热订阅/退订在 35 币规模下的到达延迟与 24h 重连连续性；确认 Aster `/fapi/v1/exchangeInfo`、`24hr`、`premiumIndex` 与 50 档深度扫描耗时及真实权重消耗（预期常规 200–250/分钟，不挤占划转/ADL 配额）。
+- **L205 隔离实测**：复用 `oil` 的 Binance 账户时，确认外部已有持仓、普通/条件委托、执行器 `locks` 及活跃原生跨所规则标的均准确进入「被自动隔离 / 剔除的标的」清单，且原生跨所预览/启动/确认在同一标的被 `aster-wick` 占用时稳定返回 409。
+- **小额实盘端到端**：先将每档金额调低至 50–100 美元、总名义上限 500 美元启动实盘，核对 Aster 单向持仓预检、`GTX` `-5022` 拒单频次、真实接针成交后 `ORDER_TRADE_UPDATE` 推送延时与 Binance 同步对冲（PM `/papi/v1/um` 或标准 `/fapi/v1`）往返 P50/P90 及滑点，以及方案 A Aster `GTX reduceOnly` 回归平仓与超时降级双边 IOC 的真实成交表现。

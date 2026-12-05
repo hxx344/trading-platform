@@ -1,0 +1,1009 @@
+// Aster 接针 + Binance 同步对冲页（#/aster-wick，docs/aster-wick.md、docs/frontend.md）。
+// 零内联样式与脚本（满足严格 CSP）；复用了 varlighter.css 与 parts.tsx 的基础卡片/徽章/图表部件。
+import './varlighter/varlighter.css';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Pause, Play, RefreshCw, Save, ShieldAlert, Square } from 'lucide-react';
+import type { WickStateView } from '../../src/aster-wick/engine.ts';
+import type { WickTelemetrySummary } from '../../src/aster-wick/store.ts';
+import type { UniverseSnapshot, WickConfig, WickMode, WickPositionRecord } from '../../src/aster-wick/types.ts';
+import type { QuoteSlotSummary } from '../../src/aster-wick/quoter.ts';
+import { api, ApiError } from './api.ts';
+import { useDialogGuard } from './AppDialog.tsx';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
+import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
+import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
+import { useLiveResource } from './use-live-resource.ts';
+import { Badge, EquityChart, Metric, useWrite } from './varlighter/parts.tsx';
+import { tradeRequestWritePath } from '../../src/trade-request.ts';
+import {
+  ASTER_WICK_BASE,
+  ASTER_WICK_TABS,
+  asterWickHref,
+  configToDraft,
+  DIRECTION_LABELS,
+  emergencyCancelConfirmText,
+  ENGINE_STATUS_LABELS,
+  ENGINE_STATUS_TONES,
+  EXCLUDED_CATEGORY_LABELS,
+  formatBps,
+  formatCompactUsd,
+  formatDuration,
+  formatMs,
+  formatSignedUsd,
+  formatUsd,
+  liveStartBlocker,
+  liveStartConfirmText,
+  POSITION_STATUS_LABELS,
+  POSITION_STATUS_TONES,
+  saveConfigBody,
+  sessionActionBody,
+  shortAddress,
+  startBody,
+  validateDraft,
+  type AsterWickTab,
+  type WickConfigDraft,
+} from './aster-wick-form.ts';
+
+type UniverseView = UniverseSnapshot & { activeQuotes: QuoteSlotSummary[]; at: number };
+type HistoryView = { items: WickPositionRecord[]; nextBefore: string | null };
+type CursorState = string | null | undefined;
+type Write = ReturnType<typeof useWrite>;
+
+const STATE_PATH = `${ASTER_WICK_BASE}/state`;
+const UNIVERSE_PATH = `${ASTER_WICK_BASE}/universe`;
+
+const stamp = (at: number | null) => at ? new Date(at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+
+export function AsterWickPage({ tab, onExpired }: { tab: AsterWickTab; onExpired: () => void }) {
+  const live = useLiveResource<WickStateView>(STATE_PATH, { intervalMs: 2_500, timeoutMs: 10_000, onExpired });
+  const telemetry = useLiveResource<WickTelemetrySummary>(`${ASTER_WICK_BASE}/telemetry?hours=24`, {
+    intervalMs: tab === 'overview' ? 10_000 : null,
+    timeoutMs: 10_000,
+    enabled: live.data !== null,
+    onExpired,
+  });
+  const write = useWrite();
+  const state = live.data;
+  const liveError = live.error?.message ?? null;
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([live.refresh(), telemetry.refresh()]);
+  }, [live, telemetry]);
+
+  return <div className="vl-page aw-page" data-aster-wick>
+    <header className="wb-heading">
+      <div>
+        <h1>Aster 接针</h1>
+        <p>以 Binance 实时盘口 + 平滑基差为锚，在 Aster 活跃山寨币双边远档挂 GTX 接针单，成交后毫秒级在 Binance 同步对冲，待价差回归或超时平仓。</p>
+      </div>
+      {state ? <StatusChips state={state} /> : null}
+    </header>
+
+    <nav className="vl-tabs" aria-label="Aster 接针页签">
+      {ASTER_WICK_TABS.map(item => (
+        <a key={item.id} href={asterWickHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>
+      ))}
+    </nav>
+
+    {live.error && state ? (
+      <p className="vl-note err" role="status">刷新失败：{live.error.message}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）</p>
+    ) : null}
+
+    <DomainTradeRecovery domain="aster-wick" onAcknowledged={() => { write.clear(); void refreshAll(); }} />
+    {write.message ? <Callout tone={write.message.tone} action={{ label: '知道了', onClick: write.clear }}>{write.message.text}</Callout> : null}
+
+    {!state ? (
+      live.status === 'error' || live.status === 'offline'
+        ? <StatePanel kind="error" title="读取 Aster 接针模块失败" detail={live.error?.message ?? '网络离线或模块未配置'} />
+        : <StatePanel kind="loading" title="加载 Aster 接针状态…" />
+    ) : tab === 'overview' ? (
+      <OverviewTab state={state} telemetry={telemetry.data} liveError={liveError} write={write} onChanged={refreshAll} />
+    ) : tab === 'universe' ? (
+      <UniverseTab state={state} onExpired={onExpired} />
+    ) : tab === 'settings' ? (
+      <SettingsTab state={state} liveError={liveError} write={write} onChanged={refreshAll} />
+    ) : (
+      <HistoryTab onExpired={onExpired} />
+    )}
+  </div>;
+}
+
+function StatusChips({ state }: { state: WickStateView }) {
+  const engineTone = ENGINE_STATUS_TONES[state.status];
+  const wsOk = state.feedHealth.connected && !state.wsOutageGuarded;
+  const wsTone = state.status === 'stopped' ? '' : wsOk ? 'ok' : 'bad';
+  const astTone = state.mode === 'shadow' || state.status === 'stopped' ? '' : state.asterStreamHealthy ? 'ok' : 'bad';
+  return <div className="vl-sources" aria-label="引擎健康状态">
+    <span className={`vl-chip ${engineTone}`}><i />{ENGINE_STATUS_LABELS[state.status]}</span>
+    <span className={`vl-chip ${wsTone}`} title={state.feedHealth.lastError ?? undefined}>
+      <i />Binance WS {state.feedHealth.connected ? `${state.feedHealth.subscribedCount} 路 · ${formatMs(state.feedHealth.lastMessageAgeMs)}` : '未连接'}
+    </span>
+    <span className={`vl-chip ${astTone}`}><i />Aster 用户流 {state.asterStreamHealthy ? '正常' : '未连'}</span>
+    <span className="vl-chip info"><i />{state.binanceSource === 'oil' ? 'L205 共用隔离' : '独立 Binance'}</span>
+  </div>;
+}
+
+function OverviewTab({ state, telemetry, liveError, write, onChanged }: {
+  state: WickStateView;
+  telemetry: WickTelemetrySummary | null;
+  liveError: string | null;
+  write: Write;
+  onChanged: () => Promise<void>;
+}) {
+  const dialog = useDialogGuard();
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const writeBusyRef = useRef(write.busy);
+  writeBusyRef.current = write.busy;
+  const liveErrorRef = useRef(liveError);
+  liveErrorRef.current = liveError;
+
+  const blocker = liveStartBlocker(state);
+  const shadowBlocker = state.status === 'running'
+    ? '实盘运行中，请先暂停或停止后再切换影子观测'
+    : state.positions.some(p => p.mode === 'live')
+      ? '存在未平仓的实盘仓位，暂不能切换至影子观测'
+      : null;
+  const running = state.status === 'running' || state.status === 'shadow';
+  const isLive = state.mode === 'live' && state.status === 'running';
+
+  const doStart = async (mode: WickMode) => {
+    const seen = stateRef.current;
+    if (writeBusyRef.current !== null || liveErrorRef.current !== null) return;
+    if (mode === 'live') {
+      const block = liveStartBlocker(seen);
+      if (block) {
+        void dialog.alert(block, { title: '暂不能启动实盘', tone: 'warning' });
+        return;
+      }
+      const ok = await dialog.confirm(liveStartConfirmText(seen), { title: '确认启动 Aster 接针实盘', confirmLabel: '确认启动实盘', tone: 'danger' });
+      if (!ok || !dialog.isAlive()) return;
+    } else {
+      if (seen.status === 'running' || seen.positions.some(p => p.mode === 'live')) return;
+      if (seen.status === 'halted') {
+        const ok = await dialog.confirm(`当前处于异常停机状态（${seen.haltReason ?? '未知'}），确认解除停机并启动影子模式？`, {
+          title: '解除停机并启动影子观测',
+          confirmLabel: '确认启动影子',
+          tone: 'default',
+        });
+        if (!ok || !dialog.isAlive()) return;
+      }
+    }
+    if (writeBusyRef.current !== null) return;
+    if (liveErrorRef.current !== null) {
+      void dialog.alert('状态刷新失败，无法确认当前风控与仓位状态，已取消启动，请待连接恢复后重试。', { title: '状态已过期', tone: 'warning' });
+      return;
+    }
+    const latest = stateRef.current;
+    const unchanged = latest.configRevision === seen.configRevision
+      && latest.status === seen.status
+      && latest.sessionId === seen.sessionId
+      && latest.haltReason === seen.haltReason
+      && latest.mode === seen.mode
+      && (mode !== 'live' || liveStartBlocker(latest) === null)
+      && (mode !== 'shadow' || !latest.positions.some(p => p.mode === 'live'));
+    if (!unchanged) {
+      void dialog.alert('运行状态或风控参数在确认期间已发生变化，已取消启动，请核对最新状态后再试。', { title: '状态已变更', tone: 'warning' });
+      return;
+    }
+    void write.run(`start-${mode}`, () => submitDomainTrade('aster-wick', 'start', requestId =>
+      api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/start`), {
+        body: startBody(requestId, mode, {
+          confirmLive: mode === 'live',
+          clearHalt: seen.status === 'halted',
+          expectedRevision: seen.configRevision,
+          expectedSessionId: seen.sessionId,
+        }),
+      }), { accepts: ans => ans?.status === (mode === 'live' ? 'running' : 'shadow') }), result => {
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : `已启动${mode === 'live' ? '实盘模式' : '影子观测模式'}`;
+    });
+  };
+
+  const doPause = () => {
+    const seen = stateRef.current;
+    if (writeBusyRef.current !== null) return;
+    void write.run('pause', () => submitDomainTrade('aster-wick', 'pause', requestId =>
+      api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/pause`), { body: sessionActionBody(requestId, seen.sessionId) }), {
+      accepts: ans => ans?.status === 'paused' || ans?.status === 'stopped',
+      stop: {
+        target: `pause:${seen.sessionId}`,
+        visible: dialog.isAlive,
+        current: async () => {
+          const latest = await api<WickStateView>(STATE_PATH);
+          return dialog.isAlive() && latest.sessionId === seen.sessionId && (latest.status === 'running' || latest.status === 'shadow');
+        },
+        confirm: original => dialog.confirm(scopedStopQuestion(original, '确认暂停开新单并撤回接针挂单？'), {
+          title: '确认再次暂停开新单', confirmLabel: '确认暂停', tone: 'danger',
+        }),
+      },
+    }), result => {
+      if (result.state === 'cancelled') return '已取消再次暂停。';
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '已暂停开新单并撤回接针挂单';
+    });
+  };
+
+  const doStop = () => {
+    const seen = stateRef.current;
+    if (writeBusyRef.current !== null) return;
+    void write.run('stop', () => submitDomainTrade('aster-wick', 'stop', requestId =>
+      api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/stop`), { body: sessionActionBody(requestId, seen.sessionId) }), {
+      accepts: ans => ans?.status === 'stopped' || ans?.status === 'paused',
+      stop: {
+        target: `stop:${seen.sessionId}`,
+        visible: dialog.isAlive,
+        current: async () => {
+          const latest = await api<WickStateView>(STATE_PATH);
+          return dialog.isAlive() && latest.sessionId === seen.sessionId && latest.status !== 'stopped' && latest.status !== 'halted';
+        },
+        confirm: original => dialog.confirm(scopedStopQuestion(original, '确认停止当前 Aster 接针会话？'), {
+          title: '确认再次停止', confirmLabel: '确认停止', tone: 'danger',
+        }),
+      },
+    }), result => {
+      if (result.state === 'cancelled') return '已取消再次停止。';
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '已执行停止请求';
+    });
+  };
+
+  const doEmergencyCancel = () => {
+    const seen = stateRef.current;
+    if (writeBusyRef.current !== null) return;
+    void write.run('emergency', () => submitDomainTrade('aster-wick', 'emergency-cancel', requestId =>
+      api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/emergency-cancel`), {
+        body: sessionActionBody(requestId, seen.sessionId, { reason: '页面触发急停全撤' }),
+      }), {
+      accepts: ans => ans?.status === 'halted',
+      stop: {
+        target: `emergency:${seen.sessionId}`,
+        visible: dialog.isAlive,
+        checkFirst: true,
+        confirmFirst: true,
+        current: async () => {
+          const latest = await api<WickStateView>(STATE_PATH);
+          return dialog.isAlive() && latest.sessionId === seen.sessionId && (latest.status !== 'halted' || latest.exposure.activeQuotesCount > 0);
+        },
+        confirm: original => dialog.confirm(scopedStopQuestion(original, emergencyCancelConfirmText(stateRef.current)), {
+          title: original ? '确认再次急停全撤' : '急停全撤确认',
+          confirmLabel: '立即全撤并停机',
+          tone: 'danger',
+        }),
+      },
+    }), result => {
+      if (result.state === 'cancelled') return '已取消急停全撤。';
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '已触发急停全撤并切换至停机状态';
+    });
+  };
+
+  const doForceUnwind = (pos: WickPositionRecord) => {
+    const seen = stateRef.current;
+    if (writeBusyRef.current !== null) return;
+    void write.run(`unwind-${pos.id}`, () => submitDomainTrade('aster-wick', 'unwind', requestId =>
+      api<WickPositionRecord>(tradeRequestWritePath(`${ASTER_WICK_BASE}/positions/${pos.id}/unwind`), {
+        body: sessionActionBody(requestId, seen.sessionId),
+      }), {
+      accepts: ans => Boolean(ans?.id),
+      stop: {
+        target: `unwind:${seen.sessionId}:${pos.id}`,
+        visible: dialog.isAlive,
+        checkFirst: true,
+        confirmFirst: true,
+        current: async () => {
+          const latest = await api<WickStateView>(STATE_PATH);
+          const target = latest.positions.find(p => p.id === pos.id);
+          return dialog.isAlive()
+            && latest.sessionId === seen.sessionId
+            && target !== undefined
+            && target.asterQty === pos.asterQty
+            && target.status !== 'attention'
+            && target.status !== 'closed'
+            && target.status !== 'hedging';
+        },
+        confirm: original => dialog.confirm(
+          scopedStopQuestion(original, `确认立刻按双边 IOC 强制平仓 ${pos.symbol}（Aster 数量 ${pos.asterQty}）？`),
+          { title: original ? '确认再次手工强平' : '手工强平确认', confirmLabel: '立即强平', tone: 'danger' },
+        ),
+      },
+    }), result => {
+      if (result.state === 'cancelled') return '已取消手工强平。';
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : `${pos.symbol} 已发起强平`;
+    });
+  };
+
+  const doDismissAttention = async (pos: WickPositionRecord) => {
+    if (writeBusyRef.current !== null || liveErrorRef.current !== null) return;
+    const ok = await dialog.confirm(
+      `确认已在 Aster 与 Binance 交易所核实 ${pos.symbol} 的实际持仓并完成人工处置？归档后该仓位将移出异常列表，并允许重新启动策略。`,
+      { title: '人工核对归档', confirmLabel: '已核实并归档', tone: 'danger' },
+    );
+    if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
+    if (!stateRef.current.positions.some(p => p.id === pos.id && p.status === 'attention')) {
+      void dialog.alert('该异常仓位状态已变更，请刷新核对。', { title: '状态已变更', tone: 'warning' });
+      return;
+    }
+    void write.run(`dismiss-${pos.id}`, () => submitDomainTrade('aster-wick', 'dismiss', requestId =>
+      api<WickPositionRecord>(tradeRequestWritePath(`${ASTER_WICK_BASE}/positions/${pos.id}/dismiss`), {
+        body: { requestId, note: '页面核实归档' },
+      }), { accepts: ans => ans?.status === 'closed' }), result => {
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : `${pos.symbol} 异常仓位已归档`;
+    });
+  };
+
+  const winRate = state.todayStats.total > 0 ? `${Math.round((state.todayStats.wins / state.todayStats.total) * 100)}%` : '—';
+
+  return <div className="aw-stack">
+    {state.status === 'halted' ? (
+      <Callout tone="error"><strong>策略已熔断停机（halted）</strong>：{state.haltReason ?? '发生严重风控或对冲异常'}。请先核实下方异常仓位，处置完毕后再重新启动。</Callout>
+    ) : null}
+    {state.status === 'paused' && state.pauseReason ? (
+      <Callout tone="warning"><strong>已暂停开新单</strong>：{state.pauseReason}{state.lossCooldownUntil ? `（预计 ${stamp(state.lossCooldownUntil)} 自动恢复）` : ''}</Callout>
+    ) : null}
+    {state.marginGuarded ? (
+      <Callout tone="warning">Aster 可用保证金比例低于风控下限（{Math.round(state.config.minAsterFreeMarginRatio * 100)}%），已自动暂停新开挂单，仅保留现有仓位平仓。</Callout>
+    ) : null}
+    {state.wsOutageGuarded ? (
+      <Callout tone="warning">行情或用户推送流刚发生中断，已撤回全部接针挂单；稳定连续 10 秒后自动恢复复挂。</Callout>
+    ) : null}
+
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>总控与账户边界</h2>
+        <div className="wb-toolbar">
+          <button type="button" className="button secondary" disabled={write.busy !== null || state.status === 'shadow' || shadowBlocker !== null || liveError !== null} title={shadowBlocker ?? undefined} onClick={() => void doStart('shadow')}>
+            <Play size={14} aria-hidden="true" />启动影子观测
+          </button>
+          <button type="button" className="button primary" disabled={write.busy !== null || isLive || blocker !== null || liveError !== null} title={blocker ?? undefined} onClick={() => void doStart('live')}>
+            <Play size={14} aria-hidden="true" />启动实盘
+          </button>
+          <button type="button" className="button secondary" disabled={write.busy !== null || !running} onClick={doPause}>
+            <Pause size={14} aria-hidden="true" />暂停开新单
+          </button>
+          <button type="button" className="button secondary" disabled={write.busy !== null || state.status === 'stopped' || state.status === 'halted'} onClick={doStop}>
+            <Square size={14} aria-hidden="true" />停止
+          </button>
+          <button type="button" className="button danger" disabled={write.busy !== null || (state.status === 'halted' && state.exposure.activeQuotesCount === 0)} onClick={doEmergencyCancel}>
+            <ShieldAlert size={14} aria-hidden="true" />急停全撤
+          </button>
+        </div>
+      </div>
+      <div className="panel-body aw-account-bar">
+        <span>Aster 专用账户：<strong>{state.asterAccountName}</strong>（<code className="aw-mono">{shortAddress(state.asterAccountId)}</code>）</span>
+        <span>Binance 对冲腿：<strong>{state.binanceSource === 'oil' ? '复用 oil 统一账户' : '独立 Binance'}</strong>（<code className="aw-mono">***{state.binanceAccountId.slice(-4)}</code> · {state.binanceAccountMode}）</span>
+        <span>平仓模式：<strong>{state.config.unwindMode === 'maker_first' ? '方案 A · Maker 优先' : '方案 B · 双边 IOC'}</strong></span>
+        <span>会话编号：<code className="aw-mono">{state.sessionId}</code></span>
+      </div>
+      {!isLive && blocker ? <p className="vl-note">暂不能启动实盘：{blocker}</p> : null}
+    </section>
+
+    <div className="aw-kpi-grid">
+      <Metric
+        label="Aster 可用保证金"
+        value={formatUsd(state.balances.asterAvailableUsd, 0)}
+        foot={`Aster 可用占比 ${state.balances.asterFreeRatio === null ? '—' : `${Math.round(state.balances.asterFreeRatio * 100)}%`} · BN 可用 ${formatUsd(state.balances.binanceAvailableUsd, 0)}`}
+        tone={state.marginGuarded ? 'down' : ''}
+      />
+      <div className={state.exposure.attentionCount > 0 ? 'aw-metric-danger' : undefined}>
+        <Metric
+          label="在途持仓 / 挂单敞口"
+          value={formatUsd(state.exposure.openPositionsNotionalUsd, 0)}
+          foot={`持仓 ${state.exposure.openPositionsCount} 笔 (${state.exposure.activePositionSymbols.length}/${state.config.maxActiveSymbols} 币) · 挂单 ${state.exposure.activeQuotesCount} 张 (${formatCompactUsd(state.exposure.activeQuotesNotionalUsd)})${state.exposure.attentionCount > 0 ? ` · 待核对 ${state.exposure.attentionCount} 笔` : ''}`}
+          tone={state.exposure.attentionCount > 0 ? 'down' : ''}
+        />
+      </div>
+      <Metric
+        label={`今日（UTC）已实现净盈亏（${state.mode === 'live' ? '实盘' : '影子'}）`}
+        value={formatSignedUsd(state.todayStats.netPnlUsd)}
+        foot={`${state.todayStats.total} 笔（胜率 ${winRate} · 连亏 ${state.todayStats.consecutiveLosses}/${state.config.maxConsecutiveLosses}）`}
+        tone={state.todayStats.netPnlUsd > 0 ? 'up' : state.todayStats.netPnlUsd < 0 ? 'down' : ''}
+      />
+      <Metric
+        label="24h 对冲延时（P50 / P90）"
+        value={`${formatMs(telemetry?.p50RoundTripMs)} / ${formatMs(telemetry?.p90RoundTripMs)}`}
+        foot={`样本 ${telemetry?.hedgeCount ?? 0} 笔 · 均滑点 ${formatBps(telemetry?.avgSlipBps)} · 动量撤单 ${telemetry?.momentumCancelCount ?? 0}`}
+      />
+    </div>
+
+    <section className="panel">
+      <div className="panel-heading">
+        <h2><AlertTriangle size={15} aria-hidden="true" />在途持仓与待核对（{state.positions.length}）</h2>
+        <span className="muted">实盘待人工核对（attention）须人工在两所核对后归档</span>
+      </div>
+      {state.positions.length === 0 ? (
+        <TableEmpty>当前无在途接针持仓，等待 Aster 远档接针成交。</TableEmpty>
+      ) : (
+        <div className="table-wrap">
+          <table className="data aw-table">
+            <thead>
+              <tr>
+                <th>标的 / 模式</th>
+                <th>方向</th>
+                <th>状态</th>
+                <th>Aster 成交（量 / 均价）</th>
+                <th>Binance 对冲（量 / 均价）</th>
+                <th>入场毛价差</th>
+                <th>持仓时长</th>
+                <th>说明 / 操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.positions.map(pos => (
+                <tr key={pos.id} className={pos.status === 'attention' ? 'aw-row-attention' : undefined}>
+                  <td>
+                    <strong>{pos.symbol}</strong>{' '}
+                    <Badge tone={pos.mode === 'live' ? 'ok' : 'info'}>{pos.mode === 'live' ? '实盘' : '影子'}</Badge>
+                  </td>
+                  <td>{DIRECTION_LABELS[pos.direction]}</td>
+                  <td><Badge tone={POSITION_STATUS_TONES[pos.status]}>{POSITION_STATUS_LABELS[pos.status]}</Badge></td>
+                  <td className="aw-mono">{pos.asterQty} @ {pos.asterAvgPrice}</td>
+                  <td className="aw-mono">{pos.binanceQty} @ {pos.binanceAvgPrice ?? '—'}</td>
+                  <td className="aw-mono">{formatBps(pos.entrySpreadBps)}</td>
+                  <td>{formatDuration(state.updatedAt - pos.openedAt)}</td>
+                  <td>
+                    {pos.attentionReason ? <p className="aw-reason">{pos.attentionReason}</p> : null}
+                    <div className="aw-actions">
+                      {pos.status === 'attention' ? (
+                        <button type="button" className="button secondary" disabled={write.busy !== null || liveError !== null} onClick={() => void doDismissAttention(pos)}>
+                          <CheckCircle2 size={13} aria-hidden="true" />核实归档
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button danger"
+                          disabled={write.busy !== null || pos.status === 'hedging'}
+                          title={pos.status === 'hedging' ? '对冲腿仍在执行中，请等待对冲完成后再操作' : undefined}
+                          onClick={() => doForceUnwind(pos)}
+                        >
+                          一键强平
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>当前活动接针挂单（展示前 12 条，共 {state.activeQuotes.length} 条）</h2>
+        <a className="aw-link" href={asterWickHref('universe')}>查看完整挂单网 →</a>
+      </div>
+      {state.activeQuotes.length === 0 ? (
+        <TableEmpty>当前没有挂出的接针单。</TableEmpty>
+      ) : (
+        <div className="table-wrap">
+          <table className="data aw-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>方向 / 档位</th>
+                <th>挂单价</th>
+                <th>数量</th>
+                <th>目标偏离</th>
+                <th>当前实时距离</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.activeQuotes.slice(0, 12).map(q => (
+                <tr key={`${q.symbol}-${q.side}-${q.tier}`}>
+                  <td><strong>{q.symbol}</strong></td>
+                  <td><Badge tone={q.side === 'buy' ? 'ok' : 'bad'}>{q.side === 'buy' ? '买接下针' : '卖接上针'}</Badge> T{q.tier}</td>
+                  <td className="aw-mono">{q.price ?? '—'}</td>
+                  <td className="aw-mono">{q.qty ?? '—'}</td>
+                  <td className="aw-mono">{q.targetBps !== null ? `${q.targetBps} bps` : '—'}</td>
+                  <td className="aw-mono">{q.liveDistanceBps !== null ? `${q.liveDistanceBps} bps` : '—'}</td>
+                  <td><Badge>{q.status}</Badge></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  </div>;
+}
+
+function UniverseTab({ state, onExpired }: { state: WickStateView; onExpired: () => void }) {
+  const res = useLiveResource<UniverseView>(UNIVERSE_PATH, { intervalMs: 5_000, timeoutMs: 10_000, onExpired });
+  const [tierFilter, setTierFilter] = useState<'ALL' | 'A' | 'B'>('ALL');
+  const [search, setSearch] = useState('');
+  const [excludedOpen, setExcludedOpen] = useState(false);
+  const initOpenRef = useRef(false);
+  const data = res.data;
+
+  useEffect(() => {
+    if (!initOpenRef.current && data) {
+      initOpenRef.current = true;
+      if (data.excluded.some(e => e.category === 'l205')) setExcludedOpen(true);
+    }
+  }, [data]);
+
+  const quotesBySymbol = useMemo(() => {
+    const map = new Map<string, QuoteSlotSummary[]>();
+    for (const q of data?.activeQuotes ?? []) {
+      const list = map.get(q.symbol) ?? [];
+      list.push(q);
+      map.set(q.symbol, list);
+    }
+    return map;
+  }, [data]);
+
+  const filtered = useMemo(() => {
+    const term = search.trim().toUpperCase();
+    return (data?.active ?? []).filter(item => {
+      if (tierFilter !== 'ALL' && item.tier !== tierFilter) return false;
+      if (term && !item.symbol.includes(term)) return false;
+      return true;
+    });
+  }, [data, tierFilter, search]);
+
+  if (!data) {
+    return res.status === 'error' || res.status === 'offline'
+      ? <StatePanel kind="error" title="读取选币池失败" detail={res.error?.message} />
+      : <StatePanel kind="loading" title="加载选币池与挂单网…" />;
+  }
+
+  const l205List = data.excluded.filter(e => e.category === 'l205');
+  const otherExcluded = data.excluded.filter(e => e.category !== 'l205');
+
+  return <div className="aw-stack">
+    {res.error ? (
+      <p className="vl-note err" role="status">选币池刷新失败：{res.error.message}（停留在 {res.receivedAt ? new Date(res.receivedAt).toLocaleTimeString() : '—'}）</p>
+    ) : null}
+    {data.error ? <Callout tone="warning">最近一轮选币刷新出错：{data.error}</Callout> : null}
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>活跃接针标的池（{filtered.length} / {data.active.length}，上限 {state.config.maxSymbols}）</h2>
+        <div className="wb-toolbar">
+          <input className="aw-input aw-search" type="search" placeholder="筛选币种（如 ALGO）" value={search} onChange={e => setSearch(e.target.value)} aria-label="筛选币种" />
+          <div className="vl-seg" role="group" aria-label="按档位筛选">
+            {(['ALL', 'A', 'B'] as const).map(k => (
+              <button key={k} type="button" aria-pressed={tierFilter === k} onClick={() => setTierFilter(k)}>
+                {k === 'ALL' ? '全部' : `${k} 档`}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="button secondary" onClick={() => void res.refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
+        </div>
+      </div>
+      <p className="panel-note">最近扫描：{stamp(data.scannedAt)} · 活动挂单共 {data.activeQuotes.length} 张 · 已自动避让 L205 冲突标的 {data.l205BlockedSymbols.length} 个</p>
+      {filtered.length === 0 ? (
+        <TableEmpty>暂无符合条件的选币标的（启动影子或实盘后自动刷新选币池）。</TableEmpty>
+      ) : (
+        <div className="table-wrap">
+          <table className="data aw-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>档位</th>
+                <th>Binance 50bps 深度</th>
+                <th>Aster 50bps 深度</th>
+                <th>BN 滑点</th>
+                <th>实时 / EMA 基差</th>
+                <th>资金费（AS / BN）</th>
+                <th>风控状态</th>
+                <th>活动挂单</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map(u => {
+                const qs = quotesBySymbol.get(u.symbol) ?? [];
+                const cooling = u.momentumCoolingUntil !== null && u.momentumCoolingUntil > data.at;
+                return <tr key={u.symbol}>
+                  <td><strong>{u.symbol}</strong></td>
+                  <td><Badge tone={u.tier === 'A' ? 'ok' : 'info'}>{u.tier} 档</Badge></td>
+                  <td className="aw-mono">{formatCompactUsd(u.binanceDepth50BpsUsd)}</td>
+                  <td className="aw-mono">{formatCompactUsd(u.asterDepth50BpsUsd)}</td>
+                  <td className="aw-mono">{u.binanceSlipBps.toFixed(1)} bps</td>
+                  <td className="aw-mono">{formatBps(u.liveBasisBps)} / {formatBps(u.emaBasisBps)}</td>
+                  <td className="aw-mono">{u.asterFundingRatePct.toFixed(3)}% / {u.binanceFundingRatePct.toFixed(3)}%</td>
+                  <td>
+                    {u.basisPaused ? <Badge tone="warn">基差暂停</Badge>
+                      : u.fundingPaused ? <Badge tone="warn">费率冻结</Badge>
+                        : cooling ? <Badge tone="warn">动量冷却</Badge>
+                          : <Badge tone="ok">正常挂单</Badge>}
+                  </td>
+                  <td className="aw-mono">
+                    {qs.length === 0 ? '—' : qs.map(q => `${q.side === 'buy' ? 'B' : 'S'}${q.tier}:${q.price}`).join(' · ')}
+                  </td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+
+    <details className="panel aw-disclosure" open={excludedOpen} onToggle={e => setExcludedOpen(e.currentTarget.open)}>
+      <summary className="panel-heading">
+        <h2>被自动隔离 / 剔除的标的（L205 隔离 {l205List.length} 个 · 其他过滤 {otherExcluded.length} 个）</h2>
+        <span className="aw-disclosure-cue">
+          {excludedOpen ? <><ChevronDown size={14} aria-hidden="true" />收起</> : <><ChevronRight size={14} aria-hidden="true" />展开</>}
+        </span>
+      </summary>
+      <div className="panel-body">
+        {data.excluded.length === 0 ? (
+          <p className="muted">本轮扫描无被剔除的重合标的。</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="data aw-table">
+              <thead>
+                <tr><th>标的</th><th>分类</th><th>剔除 / 隔离原因</th></tr>
+              </thead>
+              <tbody>
+                {[...l205List, ...otherExcluded].map(item => (
+                  <tr key={`${item.category}-${item.symbol}`}>
+                    <td><strong>{item.symbol}</strong></td>
+                    <td><Badge tone={item.category === 'l205' ? 'warn' : ''}>{EXCLUDED_CATEGORY_LABELS[item.category]}</Badge></td>
+                    <td>{item.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </details>
+  </div>;
+}
+
+function SettingsTab({ state, liveError, write, onChanged }: {
+  state: WickStateView;
+  liveError: string | null;
+  write: Write;
+  onChanged: () => Promise<void>;
+}) {
+  const [base, setBase] = useState<{ rev: number; cfg: WickConfig }>(() => ({ rev: state.configRevision, cfg: state.config }));
+  const [draft, setDraft] = useState<WickConfigDraft>(() => configToDraft(state.config));
+  const [dirty, setDirty] = useState(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => {
+    if (!dirty && state.configRevision !== base.rev) {
+      setBase({ rev: state.configRevision, cfg: state.config });
+      setDraft(configToDraft(state.config));
+    }
+  }, [state.config, state.configRevision, dirty, base.rev]);
+
+  const setField = <K extends keyof WickConfigDraft>(key: K, value: WickConfigDraft[K]) => {
+    setDirty(true);
+    setDraft(prev => ({ ...prev, [key]: value }));
+  };
+
+  const validation = useMemo(() => validateDraft(draft, base.cfg), [draft, base.cfg]);
+  const hasConflict = dirty && state.configRevision !== base.rev;
+
+  const reset = () => {
+    setBase({ rev: state.configRevision, cfg: state.config });
+    setDraft(configToDraft(state.config));
+    setDirty(false);
+  };
+
+  const save = () => {
+    if (!validation.ok || write.busy !== null || hasConflict || liveError !== null) return;
+    const expectedRev = base.rev;
+    const submittedDraft = draft;
+    const submittedCfg = validation.config;
+    void write.run('save-config', () => submitDomainTrade('aster-wick', 'config', requestId =>
+      api<WickStateView>(tradeRequestWritePath(`${ASTER_WICK_BASE}/config`), {
+        body: saveConfigBody(requestId, expectedRev, submittedCfg),
+      }), { accepts: ans => typeof ans?.configRevision === 'number' && ans.configRevision > expectedRev }), result => {
+      if (result.state === 'submitted') {
+        setBase({ rev: result.value.configRevision, cfg: result.value.config });
+        if (draftRef.current === submittedDraft) {
+          setDraft(configToDraft(result.value.config));
+          setDirty(false);
+        }
+      } else if (result.state === 'recovered' && draftRef.current === submittedDraft) {
+        setDirty(false);
+      }
+      void onChanged();
+      return result.state === 'recovered' ? confirmedDomainTrade(result.requestId) : '参数与风控配置已保存并即时生效';
+    });
+  };
+
+  return <div className="aw-stack">
+    {hasConflict ? (
+      <Callout tone="warning" action={{ label: '重新加载最新配置', onClick: reset }}>
+        <strong>配置修订已变更</strong>：当前服务端已是修订 #{state.configRevision}，而本页草稿基于修订 #{base.rev}。请重新加载最新配置后再修改，避免覆盖其他会话的变更。
+      </Callout>
+    ) : null}
+    {!validation.ok ? (
+      <Callout tone="error"><strong>参数校验未通过</strong>：{validation.errors.join('；')}</Callout>
+    ) : null}
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>参数与风控设置（当前修订 #{state.configRevision}{dirty ? ` · 编辑自 #${base.rev}` : ''}）</h2>
+        <div className="wb-toolbar">
+          <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={reset}>放弃修改</button>
+          <button type="button" className="button primary" disabled={!dirty || !validation.ok || hasConflict || liveError !== null || write.busy !== null} onClick={save}>
+            <Save size={14} aria-hidden="true" />保存配置
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-body aw-form-sections">
+        <fieldset className="aw-fieldset">
+          <legend>1. 自动选币门槛</legend>
+          <div className="aw-grid">
+            <label className="aw-field"><span>最大监控币数 (1–50)</span><input className="aw-input" value={draft.maxSymbols} onChange={e => setField('maxSymbols', e.target.value)} /></label>
+            <label className="aw-field"><span>选币刷新周期 (秒)</span><input className="aw-input" value={draft.scanIntervalSec} onChange={e => setField('scanIntervalSec', e.target.value)} /></label>
+            <label className="aw-field"><span>Aster 24h 最低量 ($)</span><input className="aw-input" value={draft.minAsterVol24hUsd} onChange={e => setField('minAsterVol24hUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>Binance 24h 最低量 ($)</span><input className="aw-input" value={draft.minBinanceVol24hUsd} onChange={e => setField('minBinanceVol24hUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 50bps 最低深度 ($)</span><input className="aw-input" value={draft.tierAMinDepth50BpsUsd} onChange={e => setField('tierAMinDepth50BpsUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 5k 最大滑点 (bps)</span><input className="aw-input" value={draft.tierAMaxSlip5kBps} onChange={e => setField('tierAMaxSlip5kBps', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 50bps 最低深度 ($)</span><input className="aw-input" value={draft.tierBMinDepth50BpsUsd} onChange={e => setField('tierBMinDepth50BpsUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 2k 最大滑点 (bps)</span><input className="aw-input" value={draft.tierBMaxSlip2kBps} onChange={e => setField('tierBMaxSlip2kBps', e.target.value)} /></label>
+            <label className="aw-field"><span>基差暂停阈值 (bps)</span><input className="aw-input" value={draft.maxLiveBasisBps} onChange={e => setField('maxLiveBasisBps', e.target.value)} /></label>
+            <label className="aw-field"><span>资金费绝对值上限 (%)</span><input className="aw-input" value={draft.maxAbsFundingRatePct} onChange={e => setField('maxAbsFundingRatePct', e.target.value)} /></label>
+            <label className="aw-check"><input type="checkbox" checked={draft.excludeTopCaps} onChange={e => setField('excludeTopCaps', e.target.checked)} />排除主流大币（BTC/ETH/SOL 等）</label>
+            <label className="aw-check"><input type="checkbox" checked={draft.allowMultiplier} onChange={e => setField('allowMultiplier', e.target.checked)} />允许两所同名 1000* 倍数合约</label>
+          </div>
+        </fieldset>
+
+        <fieldset className="aw-fieldset">
+          <legend>2. A / B 档梯度挂单与动量保护</legend>
+          <div className="aw-grid">
+            <label className="aw-field"><span>A 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierABps1} onChange={e => setField('tierABps1', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierAUsd1} onChange={e => setField('tierAUsd1', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierABps2} onChange={e => setField('tierABps2', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T2 金额 ($)</span><input className="aw-input" value={draft.tierAUsd2} onChange={e => setField('tierAUsd2', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierABps3} onChange={e => setField('tierABps3', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档 T3 金额 ($)</span><input className="aw-input" value={draft.tierAUsd3} onChange={e => setField('tierAUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>A 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierAMaxSideUsd} onChange={e => setField('tierAMaxSideUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>目标杠杆倍数</span><input className="aw-input" value={draft.leverage} onChange={e => setField('leverage', e.target.value)} /></label>
+
+            <label className="aw-field"><span>B 档 T1 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps1} onChange={e => setField('tierBBps1', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T1 金额 ($)</span><input className="aw-input" value={draft.tierBUsd1} onChange={e => setField('tierBUsd1', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T2 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps2} onChange={e => setField('tierBBps2', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T2 金额 ($)</span><input className="aw-input" value={draft.tierBUsd2} onChange={e => setField('tierBUsd2', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T3 偏离 (bps)</span><input className="aw-input" value={draft.tierBBps3} onChange={e => setField('tierBBps3', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档 T3 金额 ($)</span><input className="aw-input" value={draft.tierBUsd3} onChange={e => setField('tierBUsd3', e.target.value)} /></label>
+            <label className="aw-field"><span>B 档单币单侧上限 ($)</span><input className="aw-input" value={draft.tierBMaxSideUsd} onChange={e => setField('tierBMaxSideUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>逆向逼近急撤 (bps)</span><input className="aw-input" value={draft.shrinkTriggerBps} onChange={e => setField('shrinkTriggerBps', e.target.value)} /></label>
+
+            <label className="aw-field"><span>远离惰性改挂 (bps)</span><input className="aw-input" value={draft.expandTriggerBps} onChange={e => setField('expandTriggerBps', e.target.value)} /></label>
+            <label className="aw-field"><span>1 秒动量撤单 (bps)</span><input className="aw-input" value={draft.momentum1sBps} onChange={e => setField('momentum1sBps', e.target.value)} /></label>
+            <label className="aw-field"><span>5 秒动量撤单 (bps)</span><input className="aw-input" value={draft.momentum5sBps} onChange={e => setField('momentum5sBps', e.target.value)} /></label>
+            <label className="aw-field"><span>BTC 1 分钟熔断 (bps)</span><input className="aw-input" value={draft.btc1mCrashBps} onChange={e => setField('btc1mCrashBps', e.target.value)} /></label>
+          </div>
+        </fieldset>
+
+        <fieldset className="aw-fieldset">
+          <legend>3. 对冲与回归平仓</legend>
+          <div className="aw-grid">
+            <label className="aw-field">
+              <span>平仓默认方式</span>
+              <select className="aw-input" value={draft.unwindMode} onChange={e => setField('unwindMode', e.target.value as 'maker_first' | 'bilateral_ioc')}>
+                <option value="maker_first">方案 A：Aster GTX Maker 优先 + Binance IOC 秒跟（推荐）</option>
+                <option value="bilateral_ioc">方案 B：回归达标双边直接 IOC 快平</option>
+              </select>
+            </label>
+            <label className="aw-field"><span>回归止盈价差 (bps)</span><input className="aw-input" value={draft.exitTargetBps} onChange={e => setField('exitTargetBps', e.target.value)} /></label>
+            <label className="aw-field"><span>收益收回触发比例 (%)</span><input className="aw-input" value={draft.exitCaptureRatioPct} onChange={e => setField('exitCaptureRatioPct', e.target.value)} /></label>
+            <label className="aw-field"><span>最长持仓强平 (分钟)</span><input className="aw-input" value={draft.maxHoldMinutes} onChange={e => setField('maxHoldMinutes', e.target.value)} /></label>
+            <label className="aw-field"><span>Maker 平仓超时转 IOC (秒)</span><input className="aw-input" value={draft.makerUnwindTimeoutSec} onChange={e => setField('makerUnwindTimeoutSec', e.target.value)} /></label>
+            <label className="aw-field"><span>对冲一轮滑点 (bps)</span><input className="aw-input" value={draft.hedgeSlip1Bps} onChange={e => setField('hedgeSlip1Bps', e.target.value)} /></label>
+            <label className="aw-field"><span>对冲二轮滑点 (bps)</span><input className="aw-input" value={draft.hedgeSlip2Bps} onChange={e => setField('hedgeSlip2Bps', e.target.value)} /></label>
+            <label className="aw-field"><span>市价兜底点差上限 (bps)</span><input className="aw-input" value={draft.hedgeMaxSpreadBps} onChange={e => setField('hedgeMaxSpreadBps', e.target.value)} /></label>
+            <label className="aw-check"><input type="checkbox" checked={draft.hedgeMarketFallback} onChange={e => setField('hedgeMarketFallback', e.target.checked)} />第 3 轮允许 MARKET 强制锁仓兜底</label>
+          </div>
+        </fieldset>
+
+        <fieldset className="aw-fieldset">
+          <legend>4. 全局风控与熔断</legend>
+          <div className="aw-grid">
+            <label className="aw-field"><span>总在途名义上限 ($)</span><input className="aw-input" value={draft.maxTotalNotionalUsd} onChange={e => setField('maxTotalNotionalUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>最大同时活跃持仓币数</span><input className="aw-input" value={draft.maxActiveSymbols} onChange={e => setField('maxActiveSymbols', e.target.value)} /></label>
+            <label className="aw-field"><span>当日累计亏损熔断 ($)</span><input className="aw-input" value={draft.dailyLossLimitUsd} onChange={e => setField('dailyLossLimitUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>连亏自动暂停次数</span><input className="aw-input" value={draft.maxConsecutiveLosses} onChange={e => setField('maxConsecutiveLosses', e.target.value)} /></label>
+            <label className="aw-field"><span>连亏暂停时长 (分钟)</span><input className="aw-input" value={draft.lossPauseMinutes} onChange={e => setField('lossPauseMinutes', e.target.value)} /></label>
+            <label className="aw-field"><span>单币裸露熔断阈值 ($)</span><input className="aw-input" value={draft.maxNakedExposureUsd} onChange={e => setField('maxNakedExposureUsd', e.target.value)} /></label>
+            <label className="aw-field"><span>裸露容忍时长 (秒)</span><input className="aw-input" value={draft.maxNakedDurationSec} onChange={e => setField('maxNakedDurationSec', e.target.value)} /></label>
+          </div>
+        </fieldset>
+
+        <fieldset className="aw-fieldset">
+          <legend>5. 手工黑白名单（逗号或空格分隔，如 ALGO, PENGU）</legend>
+          <div className="aw-grid aw-grid-2">
+            <label className="aw-field"><span>优先白名单（仍受 L205 与同价校验约束）</span><input className="aw-input" value={draft.allowlistText} onChange={e => setField('allowlistText', e.target.value)} placeholder="如：ALGOUSDT, STRKUSDT" /></label>
+            <label className="aw-field"><span>永久黑名单</span><input className="aw-input" value={draft.denylistText} onChange={e => setField('denylistText', e.target.value)} placeholder="如：BULLAUSDT" /></label>
+          </div>
+        </fieldset>
+      </div>
+    </section>
+  </div>;
+}
+
+function HistoryTab({ onExpired }: { onExpired: () => void }) {
+  const [hours, setHours] = useState<number>(24);
+  const [mode, setMode] = useState<'all' | 'live' | 'shadow'>('all');
+  const [extraItems, setExtraItems] = useState<WickPositionRecord[]>([]);
+  const [nextBefore, setNextBefore] = useState<CursorState>(undefined);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const loadGenRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+
+  const telPath = `${ASTER_WICK_BASE}/telemetry?hours=${hours}&mode=${mode}`;
+  const histPath = `${ASTER_WICK_BASE}/history?limit=30&mode=${mode}`;
+  const tel = useLiveResource<WickTelemetrySummary>(telPath, { intervalMs: 10_000, timeoutMs: 10_000, onExpired });
+  const hist = useLiveResource<HistoryView>(histPath, { intervalMs: 10_000, timeoutMs: 10_000, onExpired });
+
+  useEffect(() => {
+    loadGenRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    setExtraItems([]);
+    setNextBefore(undefined);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+  }, [mode]);
+
+  useEffect(() => () => {
+    loadGenRef.current += 1;
+    loadAbortRef.current?.abort();
+  }, []);
+
+  const items = useMemo(() => {
+    const out: WickPositionRecord[] = [];
+    const seen = new Set<string>();
+    for (const row of [...(hist.data?.items ?? []), ...extraItems]) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row);
+    }
+    return out;
+  }, [hist.data, extraItems]);
+
+  const cursor: string | null = nextBefore !== undefined ? nextBefore : (hist.data?.nextBefore ?? null);
+
+  const loadMore = async () => {
+    if (cursor === null || loadingMore) return;
+    const gen = loadGenRef.current;
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const qs = new URLSearchParams({ limit: '30', mode, before: cursor });
+      const page = await api<HistoryView>(`${ASTER_WICK_BASE}/history?${qs}`, { signal: ac.signal, timeoutMs: 10_000 });
+      if (ac.signal.aborted || gen !== loadGenRef.current) return;
+      setExtraItems(prev => {
+        const seen = new Set(prev.map(i => i.id));
+        const merged = [...prev];
+        for (const item of page.items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setNextBefore(page.nextBefore);
+    } catch (error) {
+      if (ac.signal.aborted || gen !== loadGenRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
+      setLoadMoreError(error instanceof Error ? error.message : '加载更多历史记录失败');
+    } finally {
+      if (gen === loadGenRef.current) setLoadingMore(false);
+    }
+  };
+
+  const chartPoints = useMemo(() => {
+    const raw = tel.data?.equityCurve ?? [];
+    if (!raw.length) return [];
+    const first = raw[0]!;
+    return [{ t: first.at - 60_000, net: 0 }, ...raw.map(p => ({ t: p.at, net: p.cumNetPnlUsd }))];
+  }, [tel.data]);
+
+  return <div className="aw-stack">
+    {tel.error ? <p className="vl-note err" role="status">遥测数据刷新失败：{tel.error.message}</p> : null}
+    {hist.error ? <p className="vl-note err" role="status">历史流水刷新失败：{hist.error.message}</p> : null}
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>累计净盈亏曲线与对冲延时遥测</h2>
+        <div className="wb-toolbar">
+          <div className="vl-seg" role="group" aria-label="时间范围">
+            {([6, 24, 72, 168] as const).map(h => (
+              <button key={h} type="button" aria-pressed={hours === h} onClick={() => setHours(h)}>
+                {h === 168 ? '7 天' : `${h}h`}
+              </button>
+            ))}
+          </div>
+          <div className="vl-seg" role="group" aria-label="模式筛选">
+            {([['all', '全部'], ['live', '实盘'], ['shadow', '影子']] as const).map(([m, label]) => (
+              <button key={m} type="button" aria-pressed={mode === m} onClick={() => setMode(m)}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="panel-body">
+        <div className="aw-kpi-grid">
+          <Metric label="对冲样本" value={String(tel.data?.hedgeCount ?? 0)} foot={`均滑点 ${formatBps(tel.data?.avgSlipBps)}`} />
+          <Metric label="对冲往返 P50 / P90" value={`${formatMs(tel.data?.p50RoundTripMs)} / ${formatMs(tel.data?.p90RoundTripMs)}`} foot={`最大 ${formatMs(tel.data?.maxRoundTripMs)}`} />
+          <Metric label="Aster WS 推送 P50" value={formatMs(tel.data?.p50WsDelayMs)} foot={`WS 断连 ${tel.data?.wsOutageCount ?? 0} 次`} />
+          <Metric label="挂撤与动量事件" value={`${tel.data?.cancelCount ?? 0} / ${tel.data?.momentumCancelCount ?? 0}`} foot={`GTX -5022 拒单 ${tel.data?.gtxRejectCount ?? 0} 次`} />
+        </div>
+        {chartPoints.length >= 2 ? (
+          <div className="vl-chart small aw-chart-wrap">
+            <EquityChart points={chartPoints} label="Aster 接针累计净盈亏走势" />
+          </div>
+        ) : (
+          <p className="muted">所选时间窗口内暂无已平仓记录，暂不绘制曲线。</p>
+        )}
+      </div>
+    </section>
+
+    <section className="panel">
+      <div className="panel-heading">
+        <h2>历史已平仓位明细（{items.length}）</h2>
+      </div>
+      {items.length === 0 ? (
+        <TableEmpty>暂无已平仓历史记录。</TableEmpty>
+      ) : (
+        <>
+          <div className="table-wrap">
+            <table className="data aw-table">
+              <thead>
+                <tr>
+                  <th>平仓时间</th>
+                  <th>模式</th>
+                  <th>标的</th>
+                  <th>方向</th>
+                  <th>数量</th>
+                  <th>入场 / 出场价差</th>
+                  <th>毛利</th>
+                  <th>手续费</th>
+                  <th>净盈亏</th>
+                  <th>持仓时长</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map(row => {
+                  const net = Number(row.netPnlUsd ?? '0');
+                  return <tr key={row.id}>
+                    <td className="aw-mono">{stamp(row.closedAt)}</td>
+                    <td><Badge tone={row.mode === 'live' ? 'ok' : 'info'}>{row.mode === 'live' ? '实盘' : '影子'}</Badge></td>
+                    <td><strong>{row.symbol}</strong></td>
+                    <td>{row.direction === 'long_aster' ? '接下针' : '接上针'}</td>
+                    <td className="aw-mono">{row.asterQty}</td>
+                    <td className="aw-mono">{formatBps(row.entrySpreadBps)} → {formatBps(row.exitSpreadBps)}</td>
+                    <td className="aw-mono">{formatSignedUsd(row.realizedPnlUsd)}</td>
+                    <td className="aw-mono">{formatUsd(row.feesUsd)}</td>
+                    <td className={`aw-mono ${net > 0 ? 'aw-pos' : net < 0 ? 'aw-neg' : ''}`}>{formatSignedUsd(row.netPnlUsd)}</td>
+                    <td>{row.closedAt ? formatDuration(row.closedAt - row.openedAt) : '—'}</td>
+                  </tr>;
+                })}
+              </tbody>
+            </table>
+          </div>
+          {loadMoreError ? <p className="vl-note err" role="status">加载更多失败：{loadMoreError}</p> : null}
+          {cursor !== null ? (
+            <div className="panel-body aw-load-more">
+              <button type="button" className="button secondary" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? '加载中…' : '加载更多历史记录'}
+              </button>
+            </div>
+          ) : null}
+        </>
+      )}
+    </section>
+  </div>;
+}

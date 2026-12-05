@@ -4,10 +4,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'aster' | 'trading' | 'options' | 'crossex' | 'ondo' | 'dex' | 'mev';
+export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'trading' | 'options' | 'crossex' | 'ondo' | 'dex' | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
-  system: '系统与服务', aster: 'ASTER 配对', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
+  system: '系统与服务', aster: 'ASTER 配对', 'aster-wick': 'Aster 接针', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
   crossex: 'CrossEx', ondo: 'Ondo 挂单奖励', dex: 'DEX 价差', mev: 'MEV 套利',
 };
 
@@ -32,6 +32,8 @@ export const ALERT_CATEGORIES = [
   { id: 'adl-done', group: 'aster', name: 'ADL 处理结果', detail: 'ADL 已平衡、ADL 重新开始', critical: false },
   { id: 'unwind-fault', group: 'aster', name: '双边拆单暂停', detail: '双边拆单暂停告警、因 ADL 自动暂停、停服撤单未结清', critical: true },
   { id: 'unwind-progress', group: 'aster', name: '双边拆单进度', detail: '双边拆单启动、平仓完成', critical: false },
+  { id: 'aster-wick-fault', group: 'aster-wick', name: 'Aster 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停', critical: true },
+  { id: 'aster-wick-progress', group: 'aster-wick', name: 'Aster 接针启动与成交', detail: '启动运行、接针成交并完成对冲、回归平仓收益汇总', critical: false },
   { id: 'job-fault', group: 'trading', name: '任务转人工与失败', detail: '原油、海力士、调平、金油、原生跨所任务转人工或失败，四腿成交不等、首腿偏离与另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务', critical: true },
   { id: 'job-oil', group: 'trading', name: '原油任务进度', detail: '原油任务已确认、完成、已停止', critical: false },
   { id: 'job-hynix', group: 'trading', name: '海力士任务进度', detail: '海力士双腿任务已确认、完成、已停止', critical: false },

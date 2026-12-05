@@ -1,3 +1,4 @@
+import type { Venue } from '../contracts.ts';
 import type { ExecutionEntryBinding, ExecutionEntryContext, ExecutionEntryModule } from '../execution-entry-contracts.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { createNativeExecution } from './executor-runtime.ts';
@@ -7,9 +8,11 @@ import type { createNativeRules } from './rules.ts';
 export interface NativeExecutionOptions {
   /** The process that owns native-spread accounts lends its rule journal to the execution entry. */
   nativeRules?: typeof createNativeRules;
+  /** Optional L205 reverse collision guard (e.g. aster-wick sharing the same Binance account). */
+  checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void;
 }
 
-export function createNativeExecutionModule({ store, connectors, environment }: ExecutionEntryContext, { nativeRules }: NativeExecutionOptions) {
+export function createNativeExecutionModule({ store, connectors, environment }: ExecutionEntryContext, { nativeRules, checkExternalNativeConflict }: NativeExecutionOptions) {
   let native: ReturnType<typeof createNativeExecution>;
   return {
     pair: {
@@ -24,7 +27,7 @@ export function createNativeExecutionModule({ store, connectors, environment }: 
     },
     bind({ executor, pairExecution }: ExecutionEntryBinding) {
       // Recovering native orders still needs the pair policy when no new rules can be created.
-      native = createNativeExecution({ db: store.db, connectors, environment, executor, pairExecution, createNativeRules: nativeRules });
+      native = createNativeExecution({ db: store.db, connectors, environment, executor, pairExecution, createNativeRules: nativeRules, checkExternalNativeConflict });
       const { api } = native;
       const tradeRequests: TradeRequestStatusReader = {
         writePaths: ['/api/native-spread/start', '/api/native-spread/stop'],

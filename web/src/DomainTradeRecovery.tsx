@@ -12,6 +12,7 @@ const operations: Record<string, string> = {
   'rfq-create': '发起询价', 'rfq-execute': '执行报价', 'rfq-cancel': '取消询价',
   stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',
   'live-start': '开始实盘', 'live-stop': '停止实盘', deploy: '部署合约',
+  config: '保存参数', 'emergency-cancel': '急停全撤', unwind: '强平仓位', dismiss: '核实归档',
 };
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };

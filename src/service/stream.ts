@@ -167,6 +167,7 @@ export function createStreamStatus(accounts: readonly string[], now: () => numbe
       if (reason) { row.lastError = reason; row.lastErrorAt = now(); }
     },
     onMessage(accountId: string): void { const row = rows.get(accountId); if (row) row.lastMessageAt = now(); },
+    isConnected(accountId: string): boolean { return rows.get(accountId)?.connected === true; },
     view: () => [...rows].map(([accountId, row]) => ({ account: mask(accountId), ...row })),
   };
 }

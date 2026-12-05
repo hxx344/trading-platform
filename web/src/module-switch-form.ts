@@ -3,7 +3,7 @@
 // server-side tests import it. The states are those of src/service/module-switch.ts, restated here because the page
 // does not build against node modules.
 
-export type SwitchKey = 'oil' | 'options' | 'monitor' | 'asset' | 'crossex' | 'ondo' | 'news' | 'varScreener';
+export type SwitchKey = 'oil' | 'options' | 'monitor' | 'asset' | 'crossex' | 'ondo' | 'asterWick' | 'news' | 'varScreener';
 /** on: runs; off: switched off, settings kept; absent: never set up. */
 export interface ModuleState { key: SwitchKey; label: string; state: 'on' | 'off' | 'absent' }
 
@@ -15,6 +15,7 @@ export const SWITCH_EFFECTS: Record<SwitchKey, string> = {
   asset: '「资产」「持仓」页面停用，账本同步停止。已有的账本数据保留。',
   crossex: '「CrossEx」页面停用，不再下单和核对委托。Gate 账户里已有的持仓与挂单不会被平掉或撤销。',
   ondo: '「Ondo 挂单奖励」页面停用，奖励市场的采样停止。',
+  asterWick: '「Aster 接针」页面停用，自动选币、挂单网与对冲平仓循环停止。停用前须先撤清活动挂单并结清全部实盘持仓。',
   news: '「快讯」页面与行情监控的「异动行情」页签停用，不再连接 EQN。',
   varScreener: '「Var 标的筛选」页面停用，原生跨所套利的标的列表退回内置清单。',
 };

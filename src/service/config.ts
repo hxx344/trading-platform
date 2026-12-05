@@ -18,6 +18,7 @@ import { parseAssetConfig, type AssetConfig } from './asset-config.ts';
 import { parseOptionsConfig, parseOptionsSecrets, type OptionsConfig } from './options-config.ts';
 import { parseCrossexConfig, parseCrossexSecrets, type CrossexServiceConfig } from './crossex-config.ts';
 import { parseOndoConfig, parseOndoSecrets, type OndoCredentials, type OndoServiceConfig } from './ondo-config.ts';
+import { parseAsterWickConfig, parseAsterWickSecrets, type AsterWickServiceConfig } from './aster-wick-config.ts';
 import { assertDedicatedWallet, parseMevConfig, parseMevSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
 import { parseWatchConfig, parseWatchSecret, type WatchConfig, type WatchSecret } from './watch.ts';
 import { MODULE_FLAGS, MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
@@ -48,6 +49,8 @@ export interface ServiceConfig {
   crossex?: CrossexServiceConfig;
   /** The Ondo maker-reward module; absent means none (ondo-config.ts). */
   ondo?: OndoServiceConfig;
+  /** Aster 接针 + Binance 同步对冲模块（docs/aster-wick.md）；没有就不开。 */
+  asterWick?: AsterWickServiceConfig;
   /** MEV 套利（Base 同链 DEX 原子套利，docs/mev.md）；没有就不开。 */
   mev?: MevServiceConfig;
   /** The scheduled ASTER summary card (summary.ts); absent: every 60 minutes. 0 turns it off. */
@@ -77,6 +80,7 @@ export interface ServiceSecrets {
   /** The options module's Bybit key; only with options configured. */ bybitOptions?: LiveCredentials;
   /** The CrossEx module's Gate key; only with crossex configured. */ gate?: LiveCredentials;
   /** The Ondo API key; optional even with ondo configured. */ ondo?: OndoCredentials;
+  /** Aster 接针独立 Binance 对冲账户密钥（仅 binanceSource='dedicated' 时必填）。 */ asterWickBinance?: LiveCredentials;
   /** MEV 套利的节点地址与热钱包私钥；config.json 配了 mev 时必须有。 */ mev?: MevSecrets;
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
 }
@@ -157,6 +161,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   const asset = modules.includes('asset') ? parseAssetConfig(value.asset) : undefined;
   const crossex = modules.includes('crossex') ? parseCrossexConfig(value.crossex) : undefined;
   const ondo = modules.includes('ondo') ? parseOndoConfig(value.ondo) : undefined;
+  const asterWick = modules.includes('asterWick') ? parseAsterWickConfig(value.asterWick) : undefined;
   const mev = modules.includes('mev') ? parseMevConfig(value.mev) : undefined;
   const pairsInput: unknown = hasModule && value.pairs === undefined ? [] : value.pairs;
   if (typeof value.secretsFile !== 'string' || !isAbsolute(value.secretsFile)) throw new Error('secretsFile 必须是绝对路径');
@@ -182,6 +187,22 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   // One sub-account in two pairs would have two balancers moving its money.
   const subs = pairs.flatMap(pair => [pair.long, pair.short]);
   if (new Set(subs).size !== subs.length) throw new Error('同一子账户不能出现在两个配对或同一配对两侧');
+  if (asterWick) {
+    const pairAccounts = new Set(pairs.flatMap(pair => [pair.main, pair.long, pair.short]));
+    if (pairAccounts.has(asterWick.asterAccount)) {
+      throw new Error(`asterWick.asterAccount（${asterWick.asterAccount}）不能与划转配对共用账户，请为 Aster 接针配置独立专用账户`);
+    }
+    if (asterWick.binanceSource === 'oil') {
+      if (!(oil && oil.accounts.some(a => a.venue === 'binance'))) {
+        throw new Error('asterWick.binanceSource 为 oil，但 config.json 未配置包含 Binance 的 oil.accounts');
+      }
+      if (disabledModules.includes('oil') && !disabledModules.includes('asterWick')) {
+        throw new Error('Aster 接针正在复用 oil 的 Binance 账户，不能单独停用 oil；请先停用 asterWick 或改为独立 Binance 账户');
+      }
+    } else if (asterWick.binanceAccount && oil && oil.accounts.some(a => a.venue === 'binance' && a.accountId === asterWick.binanceAccount!.accountId)) {
+      throw new Error(`asterWick.binanceSource 为 dedicated 时，binanceAccount.accountId（${asterWick.binanceAccount.accountId}）不能与 oil.accounts 的 Binance 账户相同；如需共用请将 binanceSource 设为 oil`);
+    }
+  }
   // The routine reads must fit under the limit less the ADL reserve, or balance reads and scans are refused all the time.
   const needed = pairs.reduce((sum, pair) => sum + pairWeightPerMinute(pair), BUDGET_HEADROOM);
   const limitPerMinute = budgetRaw.limitPerMinute === undefined ? Math.max(1200, Math.ceil(needed * 6 / 5)) : integer(budgetRaw.limitPerMinute, 100, IP_CEILING, '每分钟请求权重上限');
@@ -196,7 +217,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
-  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+  return { port, host, budget: { limitPerMinute, adlReserve }, secretsFile: value.secretsFile, pairs, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}), ...(asterWick ? { asterWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
@@ -215,8 +236,8 @@ export function activeConfig(config: ServiceConfig): ServiceConfig {
   return active;
 }
 
-export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, crossex = false, ondo = false): ServiceSecrets {
-  const value = exactSecretKeys(raw, ['accounts'], ['feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev', ...(oilVenues.length ? VENUES : []), ...(options ? ['bybitOptions'] : []), ...(crossex ? ['gate'] : []), ...(ondo ? ['ondo'] : [])]);
+export function parseServiceSecrets(raw: unknown, needed: readonly string[], oilVenues: readonly Venue[] = [], options = false, crossex = false, ondo = false, asterWickDedicatedBinance = false): ServiceSecrets {
+  const value = exactSecretKeys(raw, ['accounts'], ['feishu', 'feishuScheduled', 'feishuMonitor', 'watch', 'mev', 'asterWickBinance', ...(oilVenues.length ? VENUES : []), ...(options ? ['bybitOptions'] : []), ...(crossex ? ['gate'] : []), ...(ondo ? ['ondo'] : [])]);
   if (value.accounts === null || typeof value.accounts !== 'object' || Array.isArray(value.accounts)) throw new Error('accounts 须为 { 账户名: { user, signer, privateKey } }');
   const accounts = new Map<string, AsterCredentials>();
   for (const [name, item] of Object.entries(value.accounts as Record<string, unknown>)) {
@@ -233,7 +254,8 @@ export function parseServiceSecrets(raw: unknown, needed: readonly string[], oil
   const ondoKey = ondo ? parseOndoSecrets(value) : undefined;
   // `mev` 不随配置开关：从工作台导入等只带部分模块标志的调用方读到已有的 mev 密钥时不应报「不支持的字段」。
   const mev = parseMevSecrets(value);
-  return { accounts, feishu, ...(watch ? { watch } : {}), ...(feishuScheduled ? { feishuScheduled } : {}), ...(feishuMonitor ? { feishuMonitor } : {}), ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}), ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}), ...(crossex ? { gate: parseCrossexSecrets(value) } : {}), ...(ondoKey ? { ondo: ondoKey } : {}), ...(mev ? { mev } : {}) };
+  const asterWickBinance = parseAsterWickSecrets(value, asterWickDedicatedBinance);
+  return { accounts, feishu, ...(watch ? { watch } : {}), ...(feishuScheduled ? { feishuScheduled } : {}), ...(feishuMonitor ? { feishuMonitor } : {}), ...(oilVenues.length ? { exchanges: parseOilSecrets(value, oilVenues) } : {}), ...(options ? { bybitOptions: parseOptionsSecrets(value) } : {}), ...(crossex ? { gate: parseCrossexSecrets(value) } : {}), ...(ondoKey ? { ondo: ondoKey } : {}), ...(asterWickBinance ? { asterWickBinance } : {}), ...(mev ? { mev } : {}) };
 }
 
 function parseFeishu(raw: unknown, name: string): FeishuSecret | null {
@@ -260,13 +282,35 @@ export function assertDistinctSigners(config: ServiceConfig, secrets: ServiceSec
     const shared = subSigners.get(signer(pair.main));
     if (shared !== undefined) throw new Error(`主账户 ${pair.main} 与子账户 ${shared} 使用同一个 API 钱包；划转不带 user，必须为主账户单独配置 API 钱包`);
   }
+  if (config.asterWick) {
+    const wickSigner = signer(config.asterWick.asterAccount);
+    for (const pair of config.pairs) {
+      for (const name of [pair.main, pair.long, pair.short]) {
+        if (signer(name) === wickSigner) {
+          throw new Error(`Aster 接针专用账户 ${config.asterWick.asterAccount} 与配对账户 ${name} 使用同一个 signer；为防队列争抢 ADL/划转，须使用独立 API 钱包`);
+        }
+      }
+    }
+  }
 }
 
 export function loadServiceSecrets(config: ServiceConfig, read = readPrivateFile): ServiceSecrets {
   const raw = parsePrivateJson(read(config.secretsFile, '密钥文件'), '密钥文件');
   // parseAsterCredentials never quotes a key; other messages name only account names and fields.
   try {
-    const secrets = parseServiceSecrets(raw, [...new Set(config.pairs.flatMap(pair => [pair.main, pair.long, pair.short]))], config.oil?.accounts.map(account => account.venue) ?? [], config.options !== undefined, config.crossex !== undefined, config.ondo !== undefined);
+    const neededAccounts = [
+      ...config.pairs.flatMap(pair => [pair.main, pair.long, pair.short]),
+      ...(config.asterWick ? [config.asterWick.asterAccount] : []),
+    ];
+    const secrets = parseServiceSecrets(
+      raw,
+      [...new Set(neededAccounts)],
+      config.oil?.accounts.map(account => account.venue) ?? [],
+      config.options !== undefined,
+      config.crossex !== undefined,
+      config.ondo !== undefined,
+      config.asterWick?.binanceSource === 'dedicated',
+    );
     assertDistinctSigners(config, secrets);
     if (config.watch && !secrets.watch) throw new Error('config.json 配了 watch，密钥文件须有 watch.token');
     if (config.mev) {

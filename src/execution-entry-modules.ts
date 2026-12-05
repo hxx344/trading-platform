@@ -13,7 +13,10 @@ export function createExecutionEntryModules(context: ExecutionEntryContext, opti
   return {
     oil: oilExecution,
     hynix: createHynixExecution({ environment: context.environment }, { checkHynixRebalance: options.checkHynixRebalance }),
-    native: createNativeExecutionModule(context, { nativeRules: options.nativeRules }),
+    native: createNativeExecutionModule(context, {
+      nativeRules: options.nativeRules,
+      checkExternalNativeConflict: options.checkExternalNativeConflict,
+    }),
     goldoil: goldOilExecution,
   } satisfies Readonly<Record<Market, ExecutionEntryModule>>;
 }

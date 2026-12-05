@@ -58,8 +58,19 @@ export interface LimitOrderRequest {
   symbol: string;
   side: 'buy' | 'sell';
   positionSide: 'LONG' | 'SHORT' | 'BOTH';
-  timeInForce?: 'GTX' | 'HIDDEN';
+  timeInForce?: 'GTX' | 'HIDDEN' | 'IOC' | 'GTC';
+  /** One-way mode defaults to true for aster-unwind compatibility; pass false for opening orders. */
+  reduceOnly?: boolean;
   price: string;
+  quantity: string;
+}
+
+export interface MarketOrderRequest {
+  clientOrderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  reduceOnly?: boolean;
   quantity: string;
 }
 
@@ -75,6 +86,42 @@ export interface LimitOrderReport {
   averagePrice: string | null;
   status: LimitOrderStatus;
   updateTime: number;
+  lastFilledQuantity?: string;
+  lastFilledPrice?: string | null;
+  tradeTime?: number;
+}
+
+export interface AsterTicker24h {
+  symbol: string;
+  lastPrice: string;
+  quoteVolume: string;
+  count: number;
+}
+
+export interface AsterPremiumIndex {
+  symbol: string;
+  markPrice: string;
+  indexPrice: string | null;
+  lastFundingRate: string;
+  nextFundingTime: number;
+}
+
+export interface AsterAccountBalance {
+  accountId: string;
+  canTrade: boolean;
+  availableBalance: string;
+  totalWalletBalance: string;
+  totalMarginBalance: string;
+  receivedAt: number;
+}
+
+export interface AsterContractSummary extends LimitMarketRule {
+  baseAsset: string;
+  contractType: string;
+  underlyingType: string;
+  status: string;
+  percentPriceUp: string | null;
+  percentPriceDown: string | null;
 }
 
 export interface LimitMarketRule {
@@ -138,12 +185,12 @@ export function limitOrderReport(data: unknown): LimitOrderReport {
   };
 }
 
-/** An ORDER_TRADE_UPDATE push for a bilateral unwind order (`unw-*`), or null for any other event. */
-export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
+/** An ORDER_TRADE_UPDATE push for a prefixed order (`unw-*` by default, or e.g. `wk-*`), or null for any other event. */
+export function orderStreamUpdate(event: unknown, prefix = 'unw-'): LimitOrderReport | null {
   if (!isRecord(event) || event.e !== 'ORDER_TRADE_UPDATE' || !isRecord(event.o)) return null;
   const order = event.o;
   const clientId = order.c;
-  if (typeof clientId !== 'string' || !clientId.startsWith('unw-')) return null;
+  if (typeof clientId !== 'string' || !clientId.startsWith(prefix)) return null;
   const status = ORDER_STATUS[String(order.X)];
   if (!status) return null;
   try {
@@ -154,6 +201,8 @@ export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
     if ((status === 'new' || status === 'rejected') && !isZero(filledQuantity)) return null;
     const created = time(order.T ?? event.T ?? event.E ?? 0, '委托时间');
     const updated = Math.max(created, time(event.T ?? event.E ?? order.T ?? 0, '事件时间'));
+    const lastFilledQuantity = order.l === undefined || order.l === null || order.l === '' ? undefined : num(order.l, '单次成交');
+    const lastFilledPrice = order.L === undefined || order.L === null || order.L === '' ? undefined : price(order.L, '单次成交价');
     return {
       clientOrderId: clientId,
       orderId: identifier(order.i, '委托订单号'),
@@ -166,6 +215,9 @@ export function orderStreamUpdate(event: unknown): LimitOrderReport | null {
       averagePrice: isZero(filledQuantity) ? null : price(order.ap, '成交均价'),
       status,
       updateTime: updated,
+      ...(lastFilledQuantity !== undefined ? { lastFilledQuantity } : {}),
+      ...(lastFilledPrice !== undefined ? { lastFilledPrice } : {}),
+      ...(created > 0 ? { tradeTime: created } : {}),
     };
   } catch { return null; }
 }
@@ -296,6 +348,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
   private readonly now: () => number;
   private readonly listeners = new Set<(accountId: string, row: unknown) => void>();
   private readonly orderListeners = new Set<(accountId: string, row: LimitOrderReport) => void>();
+  private readonly prefixedOrderListeners = new Map<string, Set<(accountId: string, row: LimitOrderReport) => void>>();
   private exchangeInfo: { at: number; symbols: Map<string, Record<string, unknown>> } | null = null;
   constructor({ client, credentials, now = Date.now }: AsterTradingOptions) {
     this.client = client; this.credentials = credentials; this.now = now;
@@ -344,6 +397,164 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
       if (typeof item.symbol !== 'string' || typeof item.clientOrderId !== 'string') throw new ShapeError('挂单缺少合约或客户订单号');
       return { symbol: item.symbol, clientOrderId: item.clientOrderId };
     }), false);
+  }
+
+  /** Every open order of the account with full price/qty fields (weight 40, normal priority). */
+  async allOpenOrdersDetailed(accountId: string, { signal }: CallOptions): Promise<OpenOrderSummary[]> {
+    const rows = await this.openOrders(accountId, 'all', signal, 'normal');
+    return this.shaped(() => rows.map(row => {
+      const item = record(row, '挂单');
+      if (typeof item.symbol !== 'string' || typeof item.clientOrderId !== 'string') throw new ShapeError('挂单缺少合约或客户订单号');
+      const status = ORDER_STATUS[String(item.status ?? 'NEW')];
+      if (!status) throw new ShapeError('挂单状态无效');
+      return {
+        symbol: item.symbol,
+        clientOrderId: item.clientOrderId,
+        orderId: identifier(item.orderId, '交易所订单号'),
+        side: sideOf(item.side),
+        positionSide: positionSideOf(item.positionSide),
+        price: price(item.price, '委托限价'),
+        quantity: num(item.origQty, '委托数量', 'positive'),
+        filledQuantity: num(item.executedQty ?? '0', '成交数量'),
+        status,
+      };
+    }), false);
+  }
+
+  /** Account margin balance summary (weight 5, normal priority). */
+  async accountBalance(accountId: string, { signal }: CallOptions): Promise<AsterAccountBalance> {
+    const startedAt = this.now();
+    const raw = await this.read(accountId, '/fapi/v3/accountWithJoinMargin', {}, 5, signal, 'normal');
+    return this.shaped(() => {
+      const info = record(raw, '账户余额');
+      if (typeof info.canTrade !== 'boolean') throw new ShapeError('账户交易权限字段缺失或无效');
+      const canTrade = info.canTrade;
+      const assets = Array.isArray(info.assets) ? info.assets : [];
+      const usdt = assets.find(item => isRecord(item) && item.asset === 'USDT');
+      const availableBalance = info.availableBalance !== undefined
+        ? num(info.availableBalance, '可用余额', 'any')
+        : usdt && isRecord(usdt) && usdt.availableBalance !== undefined
+          ? num(usdt.availableBalance, 'USDT可用余额', 'any')
+          : '0';
+      const totalWalletBalance = info.totalWalletBalance !== undefined
+        ? num(info.totalWalletBalance, '钱包总额', 'any')
+        : usdt && isRecord(usdt) && usdt.walletBalance !== undefined
+          ? num(usdt.walletBalance, 'USDT钱包余额', 'any')
+          : availableBalance;
+      const totalMarginBalance = info.totalMarginBalance !== undefined
+        ? num(info.totalMarginBalance, '保证金总额', 'any')
+        : usdt && isRecord(usdt) && usdt.marginBalance !== undefined
+          ? num(usdt.marginBalance, 'USDT保证金余额', 'any')
+          : totalWalletBalance;
+      return { accountId, canTrade, availableBalance, totalWalletBalance, totalMarginBalance, receivedAt: startedAt };
+    }, false);
+  }
+
+  /** Position mode of the account ('one-way' or 'hedge', weight 30, normal priority). */
+  async getPositionMode(accountId: string, { signal }: CallOptions): Promise<'one-way' | 'hedge'> {
+    const raw = await this.read(accountId, '/fapi/v3/positionSide/dual', {}, 30, signal, 'normal');
+    return this.shaped(() => {
+      const info = record(raw, '持仓模式');
+      if (typeof info.dualSidePosition !== 'boolean') throw new ShapeError('持仓模式字段无效');
+      return info.dualSidePosition ? 'hedge' : 'one-way';
+    }, false);
+  }
+
+  /** Set leverage for one symbol (weight 1, normal priority). */
+  async setLeverage(accountId: string, symbol: string, leverage: number, { signal, beforeSend }: Partial<SendOptions> & CallOptions): Promise<{ symbol: string; leverage: number }> {
+    const value = Math.trunc(leverage);
+    if (!Number.isSafeInteger(value) || value < 1 || value > 50) throw new VenueError('not-sent', 'ASTER 杠杆倍数无效');
+    const reply = await this.client.signed(
+      this.creds(accountId, true),
+      { method: 'POST', path: '/fapi/v3/leverage', params: { symbol, leverage: String(value) }, weight: 1, priority: 'normal', withUser: true },
+      { signal, beforeSend: beforeSend ?? (() => undefined) },
+    );
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '设置杠杆');
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+    return { symbol, leverage: value };
+  }
+
+  /** Public catalog summary for all USDT perpetual contracts (normal priority, uses shared exchangeInfo cache). */
+  async allLimitRules({ signal }: CallOptions): Promise<AsterContractSummary[]> {
+    const symbols = await this.loadExchangeInfo('normal', signal);
+    const out: AsterContractSummary[] = [];
+    for (const [symbol, row] of symbols) {
+      try {
+        if (typeof row.quoteAsset !== 'string' || row.quoteAsset !== 'USDT') continue;
+        const types = row.orderTypes ?? row.OrderType;
+        if (!Array.isArray(types) || types.some(kind => typeof kind !== 'string')) continue;
+        const tif = row.timeInForce;
+        if (tif !== undefined && (!Array.isArray(tif) || tif.some(kind => typeof kind !== 'string'))) continue;
+        const rule = limitMarketRule(row);
+        const filters = Array.isArray(row.filters) ? row.filters : [];
+        const pct = filters.find(item => isRecord(item) && item.filterType === 'PERCENT_PRICE');
+        const percentPriceUp = pct && isRecord(pct) && pct.multiplierUp !== undefined ? price(pct.multiplierUp, '涨停倍率') : null;
+        const percentPriceDown = pct && isRecord(pct) && pct.multiplierDown !== undefined ? price(pct.multiplierDown, '跌停倍率') : null;
+        const tradingLimit = row.status === 'TRADING' && types.includes('LIMIT');
+        const supportsGtx = tradingLimit && (!Array.isArray(tif) || tif.length === 0 || tif.includes('GTX'));
+        const supportsHidden = tradingLimit && Array.isArray(tif) && tif.includes('HIDDEN');
+        out.push({
+          symbol,
+          baseAsset: typeof row.baseAsset === 'string' ? row.baseAsset : symbol.slice(0, -4),
+          contractType: typeof row.contractType === 'string' ? row.contractType : '',
+          underlyingType: typeof row.underlyingType === 'string' ? row.underlyingType : '',
+          status: typeof row.status === 'string' ? row.status : '',
+          ...rule,
+          tradable: supportsGtx || supportsHidden,
+          supportsGtx,
+          supportsHidden,
+          quoteAsset: row.quoteAsset,
+          percentPriceUp,
+          percentPriceDown,
+        });
+      } catch {
+        // Ignore single malformed contract rows so one unusual symbol cannot break universe refresh.
+      }
+    }
+    return out;
+  }
+
+  /** Public 24h ticker snapshot for all symbols (weight 40, normal priority). */
+  async tickers24h({ signal }: CallOptions): Promise<AsterTicker24h[]> {
+    const reply = await this.client.public('/fapi/v3/ticker/24hr', {}, 40, 'normal', signal);
+    const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'ticker24h');
+    if (failure) throw fail(failure, false);
+    return this.shaped(() => {
+      const rows = list(reply.data, '24h行情', 5_000);
+      const out: AsterTicker24h[] = [];
+      for (const item of rows) {
+        if (!isRecord(item) || typeof item.symbol !== 'string') continue;
+        try {
+          const lastPrice = num(item.lastPrice, '最新价');
+          const quoteVolume = num(item.quoteVolume ?? '0', '24h成交额');
+          const count = typeof item.count === 'number' && Number.isFinite(item.count) ? Math.trunc(item.count) : 0;
+          out.push({ symbol: item.symbol, lastPrice, quoteVolume, count });
+        } catch { /* skip single malformed row */ }
+      }
+      return out;
+    }, false);
+  }
+
+  /** Public premium index & funding rate snapshot for all symbols (weight 10, normal priority). */
+  async premiumIndex({ signal }: CallOptions): Promise<AsterPremiumIndex[]> {
+    const reply = await this.client.public('/fapi/v3/premiumIndex', {}, 10, 'normal', signal);
+    const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'premiumIndex');
+    if (failure) throw fail(failure, false);
+    return this.shaped(() => {
+      const rows = list(reply.data, '资金费率', 5_000);
+      const out: AsterPremiumIndex[] = [];
+      for (const item of rows) {
+        if (!isRecord(item) || typeof item.symbol !== 'string') continue;
+        try {
+          const markPrice = num(item.markPrice, '标记价格');
+          const indexPrice = price(item.indexPrice, '指数价格');
+          const lastFundingRate = num(item.lastFundingRate ?? '0', '资金费率', 'any');
+          const nextFundingTime = time(item.nextFundingTime ?? 0, '下次结算时间');
+          out.push({ symbol: item.symbol, markPrice, indexPrice, lastFundingRate, nextFundingTime });
+        } catch { /* skip single malformed row */ }
+      }
+      return out;
+    }, false);
   }
 
   /** Positions from positionRisk cross-checked against the account's own position list, plus canTrade and open orders. */
@@ -502,9 +713,10 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     }), false);
   }
 
-  /** Limit reduce-only order (GTX post-only by default, or HIDDEN; normal priority). */
+  /** Limit order (GTX post-only by default, or HIDDEN / IOC / GTC; normal priority). One-way mode defaults to reduceOnly=true for aster-unwind compatibility. */
   async placeLimit(accountId: string, request: LimitOrderRequest, { signal, beforeSend }: SendOptions): Promise<LimitOrderReport> {
-    const timeInForce = request.timeInForce === 'HIDDEN' ? 'HIDDEN' : 'GTX';
+    const timeInForce = request.timeInForce ?? 'GTX';
+    const reduceOnly = request.positionSide === 'BOTH' ? (request.reduceOnly ?? true) : false;
     const params: Record<string, string> = {
       symbol: request.symbol,
       side: request.side === 'buy' ? 'BUY' : 'SELL',
@@ -515,10 +727,29 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
       quantity: request.quantity,
       newClientOrderId: request.clientOrderId,
       newOrderRespType: 'RESULT',
-      ...(request.positionSide === 'BOTH' ? { reduceOnly: 'true' } : {}),
+      ...(reduceOnly ? { reduceOnly: 'true' } : {}),
     };
     const reply = await this.client.signed(this.creds(accountId, true), { method: 'POST', path: '/fapi/v3/order', params, weight: 1, priority: 'normal', withUser: true }, { signal, beforeSend });
     const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '限价下单');
+    if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
+    return this.shaped(() => limitOrderReport(reply.data), true);
+  }
+
+  /** Normal-priority market order (never spends the ADL reserve). */
+  async placeMarket(accountId: string, request: MarketOrderRequest, { signal, beforeSend }: SendOptions): Promise<LimitOrderReport> {
+    const reduceOnly = request.positionSide === 'BOTH' ? (request.reduceOnly ?? true) : false;
+    const params: Record<string, string> = {
+      symbol: request.symbol,
+      side: request.side === 'buy' ? 'BUY' : 'SELL',
+      positionSide: request.positionSide,
+      type: 'MARKET',
+      quantity: request.quantity,
+      newClientOrderId: request.clientOrderId,
+      newOrderRespType: 'RESULT',
+      ...(reduceOnly ? { reduceOnly: 'true' } : {}),
+    };
+    const reply = await this.client.signed(this.creds(accountId, true), { method: 'POST', path: '/fapi/v3/order', params, weight: 1, priority: 'normal', withUser: true }, { signal, beforeSend });
+    const failure = classify(reply, UNWIND_ORDER_REJECTIONS, this.client.requestBudget, '市价下单');
     if (failure) throw failOrder(failure.kind === 'not-found' ? { ...failure, kind: 'unknown' } : failure);
     return this.shaped(() => limitOrderReport(reply.data), true);
   }
@@ -576,14 +807,35 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
     this.orderListeners.add(listener);
     return () => { this.orderListeners.delete(listener); };
   }
-  /** Feeds one raw user-stream message of an account; ADL closes go to ADL listeners, unwind updates to order listeners. */
+  subscribePrefixedOrders(prefix: string, listener: (accountId: string, row: LimitOrderReport) => void): () => void {
+    let set = this.prefixedOrderListeners.get(prefix);
+    if (!set) {
+      set = new Set();
+      this.prefixedOrderListeners.set(prefix, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.prefixedOrderListeners.delete(prefix);
+    };
+  }
+  /** Feeds one raw user-stream message of an account; ADL closes go to ADL listeners, prefixed updates to order listeners. */
   push(accountId: string, event: unknown): void {
     const row = streamEvidence(event);
     if (row) for (const listener of this.listeners) listener(accountId, row);
     if (this.orderListeners.size) {
-      const order = orderStreamUpdate(event);
+      const order = orderStreamUpdate(event, 'unw-');
       if (order) {
         for (const listener of this.orderListeners) {
+          try { listener(accountId, order); } catch { /* keep stream isolation */ }
+        }
+      }
+    }
+    if (this.prefixedOrderListeners.size) {
+      for (const [prefix, listeners] of this.prefixedOrderListeners) {
+        const order = orderStreamUpdate(event, prefix);
+        if (!order) continue;
+        for (const listener of listeners) {
           try { listener(accountId, order); } catch { /* keep stream isolation */ }
         }
       }

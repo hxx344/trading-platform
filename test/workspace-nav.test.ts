@@ -13,6 +13,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/crossex', 'crossex', '交易中心'], ['#/crossex/trade', 'crossex', '交易中心'], ['#/crossex/hedge', 'crossex', '交易中心'],
     ['#/crossex/orders', 'crossex', '交易中心'], ['#/crossex/settings', 'crossex', '交易中心'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
+    ['#/aster-wick', 'aster-wick', '交易中心'], ['#/aster-wick/universe', 'aster-wick', '交易中心'], ['#/aster-wick/settings', 'aster-wick', '交易中心'], ['#/aster-wick/history', 'aster-wick', '交易中心'], ['#/aster-wick/unknown', 'pairs', '策略与风险'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/unknown', 'pairs', '策略与风险'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'pairs', '策略与风险'],
@@ -37,7 +38,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['pairs', 'fundingbook'], '资金费组合在配对组之后');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions'], '持仓在资产之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'feishu-alerts', 'settings']);
-  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'ondo', 'varlighter'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，Ondo 之后是 DEX 价差');
+  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'ondo', 'varlighter', 'aster-wick'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，Ondo 之后是 DEX 价差与 Aster 接针');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'system']);
   // A service with only the ASTER pairs (no oil, options, monitor, asset or CrossEx configured).
   const bare = workspaceGroups(new Set<NavEntry>(['pairs', 'status', 'logs', 'settings']));

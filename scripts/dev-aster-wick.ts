@@ -1,0 +1,291 @@
+// Aster 接针页（#/aster-wick，docs/aster-wick.md）本地替身预览：零外网、零真实密钥，预置逼真的选币池、挂单网、在途持仓、异常核对样本与历史曲线。
+//   pnpm build:web; node scripts/dev-aster-wick.ts [--port 4739]
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport } from '../src/aster/trading.ts';
+import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
+import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
+import type { WsLike } from '../src/aster-wick/binance-feed.ts';
+import type { AccountBinding } from '../src/contracts.ts';
+import { createExecutor } from '../src/executor.ts';
+import { runExecutor } from '../src/runtime.ts';
+import { createSimulatedVenues } from '../src/simulation.ts';
+import { openStore } from '../src/store.ts';
+import { loadWebApp } from '../src/web-assets.ts';
+import { demoHttp } from './demo-http.ts';
+
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4739' } } });
+const port = Number(values.port);
+if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
+
+const app = loadWebApp();
+const dir = mkdtempSync(join(tmpdir(), 'tp-dev-aster-wick-'));
+const now = Date.now();
+
+const MOCK_COINS = [
+  { symbol: 'ALGOUSDT', base: 'ALGO', mid: 0.165, astVol: 4_800_000, binVol: 48_000_000, astDepth: 18_000, binDepth: 95_000, tick: '0.0001', step: '1' },
+  { symbol: 'PENGUUSDT', base: 'PENGU', mid: 0.0112, astVol: 7_200_000, binVol: 82_000_000, astDepth: 23_000, binDepth: 134_000, tick: '0.000001', step: '10' },
+  { symbol: 'STRKUSDT', base: 'STRK', mid: 0.184, astVol: 3_600_000, binVol: 44_000_000, astDepth: 15_000, binDepth: 78_000, tick: '0.0001', step: '1' },
+  { symbol: '1000PEPEUSDT', base: '1000PEPE', mid: 0.0094, astVol: 9_100_000, binVol: 210_000_000, astDepth: 32_000, binDepth: 260_000, tick: '0.000001', step: '10' },
+  { symbol: 'EVAAUSDT', base: 'EVAA', mid: 0.62, astVol: 920_000, binVol: 14_500_000, astDepth: 4_200, binDepth: 26_000, tick: '0.0001', step: '1' },
+  { symbol: 'BTWUSDT', base: 'BTW', mid: 0.032, astVol: 1_500_000, binVol: 22_000_000, astDepth: 6_500, binDepth: 42_000, tick: '0.00001', step: '10' },
+  { symbol: 'BULLAUSDT', base: 'BULLA', mid: 0.085, astVol: 450_000, binVol: 12_000_000, astDepth: 1_200, binDepth: 4_800, tick: '0.0001', step: '1' },
+];
+
+function makeDepth(mid: number, depth50Usd: number): { bids: [string, string][]; asks: [string, string][] } {
+  const levels = 10;
+  const perLvlUsd = depth50Usd / levels;
+  const bids: [string, string][] = [];
+  const asks: [string, string][] = [];
+  for (let i = 0; i < levels; i++) {
+    const offset = 0.0004 * (i + 1);
+    const bp = (mid * (1 - offset)).toFixed(6);
+    const ap = (mid * (1 + offset)).toFixed(6);
+    bids.push([bp, (perLvlUsd / Number(bp)).toFixed(2)]);
+    asks.push([ap, (perLvlUsd / Number(ap)).toFixed(2)]);
+  }
+  return { bids, asks };
+}
+
+const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (url.includes('/fapi/v1/exchangeInfo')) {
+    return json({
+      symbols: MOCK_COINS.map(c => ({
+        symbol: c.symbol, baseAsset: c.base, status: 'TRADING', contractType: 'PERPETUAL', underlyingType: 'COIN',
+        underlyingSubType: ['Layer1'], quoteAsset: 'USDT', marginAsset: 'USDT', deliveryDate: 4133404800000,
+        orderTypes: ['LIMIT', 'MARKET'], timeInForce: ['GTC', 'IOC', 'GTX'],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: c.tick },
+          { filterType: 'LOT_SIZE', stepSize: c.step, minQty: c.step, maxQty: '10000000' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: c.step, minQty: c.step, maxQty: '10000000' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      })),
+    });
+  }
+  if (url.includes('/fapi/v1/ticker/24hr')) {
+    return json(MOCK_COINS.map(c => ({ symbol: c.symbol, lastPrice: String(c.mid), quoteVolume: String(c.binVol) })));
+  }
+  if (url.includes('/fapi/v1/premiumIndex')) {
+    return json(MOCK_COINS.map(c => ({ symbol: c.symbol, markPrice: String(c.mid), lastFundingRate: '0.0001', nextFundingTime: Date.now() + 3_600_000 })));
+  }
+  if (url.includes('/fapi/v1/depth')) {
+    const sym = new URL(url).searchParams.get('symbol') ?? 'ALGOUSDT';
+    const coin = MOCK_COINS.find(c => c.symbol === sym) ?? MOCK_COINS[0]!;
+    return json(makeDepth(coin.mid, coin.binDepth));
+  }
+  return new Response('{}', { status: 404 });
+}) as typeof fetch;
+
+const fakeAster: EngineAsterApi = {
+  async allLimitRules(): Promise<AsterContractSummary[]> {
+    return MOCK_COINS.map(c => ({
+      symbol: c.symbol, baseAsset: c.base, contractType: 'PERPETUAL', underlyingType: 'COIN', status: 'TRADING',
+      tickSize: c.tick, minPrice: c.tick, maxPrice: '100000', quantityStep: c.step, minQuantity: c.step, maxQuantity: '10000000',
+      minNotional: '5', quoteAsset: 'USDT', tradable: true, supportsGtx: true, supportsHidden: false,
+      percentPriceUp: '1.1', percentPriceDown: '0.9',
+    }));
+  },
+  async limitRule(symbol: string): Promise<LimitMarketRule> {
+    const c = MOCK_COINS.find(item => item.symbol === symbol) ?? MOCK_COINS[0]!;
+    return {
+      symbol: c.symbol, tickSize: c.tick, minPrice: c.tick, maxPrice: '100000', quantityStep: c.step, minQuantity: c.step, maxQuantity: '10000000',
+      minNotional: '5', quoteAsset: 'USDT', tradable: true, supportsGtx: true, supportsHidden: false,
+    };
+  },
+  async tickers24h(): Promise<AsterTicker24h[]> {
+    return MOCK_COINS.map(c => ({ symbol: c.symbol, lastPrice: String(c.mid), quoteVolume: String(c.astVol), count: 12_000 }));
+  },
+  async premiumIndex(): Promise<AsterPremiumIndex[]> {
+    return MOCK_COINS.map(c => ({ symbol: c.symbol, markPrice: String(c.mid), indexPrice: String(c.mid), lastFundingRate: '0.00012', nextFundingTime: Date.now() + 3_600_000 }));
+  },
+  async depth(symbol: string): Promise<AsterDepth> {
+    const coin = MOCK_COINS.find(c => c.symbol === symbol) ?? MOCK_COINS[0]!;
+    const d = makeDepth(coin.mid * 1.0003, coin.astDepth);
+    return { symbol, bids: d.bids, asks: d.asks, lastUpdateId: 1, venueTime: Date.now(), receivedAt: Date.now() };
+  },
+  async placeLimit(_acc, req): Promise<LimitOrderReport> {
+    return {
+      clientOrderId: req.clientOrderId, orderId: '90001', symbol: req.symbol, side: req.side, positionSide: req.positionSide,
+      price: req.price, quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', updateTime: Date.now(),
+    };
+  },
+  async placeMarket(_acc, req): Promise<LimitOrderReport> {
+    const coin = MOCK_COINS.find(c => c.symbol === req.symbol) ?? MOCK_COINS[0]!;
+    return {
+      clientOrderId: req.clientOrderId, orderId: '90002', symbol: req.symbol, side: req.side, positionSide: req.positionSide,
+      price: String(coin.mid), quantity: req.quantity, filledQuantity: req.quantity, averagePrice: String(coin.mid), status: 'filled', updateTime: Date.now(),
+    };
+  },
+  async cancelOrder() { return { missing: true as const }; },
+  async queryOrder() { return null; },
+  async allOpenOrdersDetailed() { return []; },
+  async positions() { return { accountId: '0x0', receivedAt: Date.now(), positions: [] }; },
+  async accountBalance(accountId): Promise<AsterAccountBalance> {
+    return { accountId, canTrade: true, availableBalance: '18420.50', totalWalletBalance: '22000.00', totalMarginBalance: '22180.40', receivedAt: Date.now() };
+  },
+  async getPositionMode() { return 'one-way'; },
+  async setLeverage(_acc, symbol, leverage) { return { symbol, leverage }; },
+  subscribePrefixedOrders() { return () => undefined; },
+};
+
+// Local fake WS that feeds live-looking ticks every 800ms
+const wsListeners = new Set<(event: unknown) => void>();
+const wsFactory = (): WsLike => {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  const emit = (type: string, ev: unknown) => {
+    for (const fn of listeners.get(type) ?? []) fn(ev);
+  };
+  setTimeout(() => emit('open', {}), 10);
+  const msgForward = (ev: unknown) => emit('message', ev);
+  wsListeners.add(msgForward);
+  return {
+    readyState: 1,
+    addEventListener(type, fn) {
+      let s = listeners.get(type);
+      if (!s) { s = new Set(); listeners.set(type, s); }
+      s.add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    close() { wsListeners.delete(msgForward); },
+  };
+};
+
+const tickTimer = setInterval(() => {
+  const ts = Date.now();
+  for (const c of MOCK_COINS) {
+    const jitter = 1 + (Math.sin(ts / 3000 + c.mid * 100) * 0.0005);
+    const bid = (c.mid * jitter * 0.9998).toFixed(6);
+    const ask = (c.mid * jitter * 1.0002).toFixed(6);
+    const payload = JSON.stringify({ data: { s: c.symbol, b: bid, B: '50000', a: ask, A: '50000', T: ts } });
+    for (const fn of wsListeners) fn({ data: payload });
+  }
+  const btcPayload = JSON.stringify({ data: { s: 'BTCUSDT', b: '95400.0', B: '12', a: '95401.0', A: '10', T: ts } });
+  for (const fn of wsListeners) fn({ data: btcPayload });
+}, 800);
+tickTimer.unref?.();
+
+const store = openStore(join(dir, 'executor.sqlite'));
+const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
+const service = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
+if (!service.acquire()) throw new Error('写入租约被占用');
+
+const binanceBinding: AccountBinding = {
+  venue: 'binance', environment: 'mainnet', accountId: '10008899', accountMode: 'portfolio-margin', credentialVersion: 1,
+};
+
+const wick = new WickEngine({
+  dataDir: dir,
+  asterAccountName: 'wick-demo',
+  asterAccountId: '0x111122223333444455556666777788889999abcd',
+  binanceSource: 'oil',
+  binanceBinding,
+  aster: fakeAster,
+  binance,
+  fetchImpl: fakeFetch,
+  wsFactory,
+  isAsterStreamHealthy: () => true,
+  l205Check: async () => ({
+    blocked: new Map([['BTWUSDT', 'Binance 账户已有外部持仓（空 52120），按 L205 隔离跳过']]),
+  }),
+});
+
+// Seed realistic history + 1 active hedged position + 1 attention position + telemetry samples
+for (let i = 0; i < 6; i++) {
+  const closedAt = now - (6 - i) * 35 * 60_000;
+  const pnl = i === 2 ? -4.2 : 12.5 + i * 3.8;
+  const fees = 1.65;
+  wick.store.upsertPosition({
+    id: `00000000-0000-4000-8000-00000000000${i + 1}`,
+    mode: 'shadow',
+    symbol: MOCK_COINS[i % 4]!.symbol,
+    direction: i % 2 === 0 ? 'short_aster' : 'long_aster',
+    status: 'closed',
+    asterQty: '12000',
+    asterAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    asterClosedQty: '12000',
+    asterCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    binanceQty: '12000',
+    binanceAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    binanceClosedQty: '12000',
+    binanceCloseAvgPrice: String(MOCK_COINS[i % 4]!.mid),
+    residualQty: '0',
+    entrySpreadBps: 112.5 + i * 14,
+    exitSpreadBps: 9.4,
+    realizedPnlUsd: (pnl + fees).toFixed(4),
+    feesUsd: fees.toFixed(4),
+    netPnlUsd: pnl.toFixed(4),
+    openedAt: closedAt - 185_000,
+    hedgedAt: closedAt - 184_900,
+    unwindingAt: closedAt - 12_000,
+    closedAt,
+    attentionReason: null,
+    updatedAt: closedAt,
+  });
+  wick.store.insertTelemetry({
+    at: closedAt - 184_900, mode: 'shadow', kind: 'hedge', symbol: MOCK_COINS[i % 4]!.symbol,
+    wsDelayMs: 18 + i * 4, prepMs: 3, roundTripMs: 38 + i * 9, expectedSlipBps: 35, actualSlipBps: 2.1 + i * 0.4, note: '第 1 轮 LIMIT_IOC',
+  });
+}
+wick.store.upsertPosition({
+  id: '11111111-1111-4111-8111-111111111111',
+  mode: 'shadow',
+  symbol: 'ALGOUSDT',
+  direction: 'short_aster',
+  status: 'hedged',
+  asterQty: '12000',
+  asterAvgPrice: '0.1672',
+  asterClosedQty: '0',
+  asterCloseAvgPrice: null,
+  binanceQty: '12000',
+  binanceAvgPrice: '0.1651',
+  binanceClosedQty: '0',
+  binanceCloseAvgPrice: null,
+  residualQty: '0',
+  entrySpreadBps: 127.2,
+  exitSpreadBps: null,
+  realizedPnlUsd: null,
+  feesUsd: null,
+  netPnlUsd: null,
+  openedAt: now - 75_000,
+  hedgedAt: now - 74_940,
+  unwindingAt: null,
+  closedAt: null,
+  attentionReason: null,
+  updatedAt: now - 74_940,
+});
+
+await wick.initialize(new AbortController().signal);
+await wick.start({ requestId: '00000000-0000-4000-8000-000000000099', mode: 'shadow' }, 'demo-session');
+
+const run = runExecutor({
+  executor: service, store, dir, port, app, passes: [],
+  tradeRequests: { 'aster-wick': asterWickTradeRequests(wick) },
+  ...demoHttp(service, {
+    modules: [asterWickHttp(wick)],
+    flags: { asterWick: true },
+  }),
+  startedMessage: `Aster 接针预览（替身后端）已启动，数据目录 ${dir}`,
+  background: ctx => [wick.runLoop(ctx)],
+});
+
+let link = '';
+for (let i = 0; i < 100 && !link; i++) {
+  try { link = readFileSync(join(dir, 'access-url'), 'utf8').trim().split('\n').at(-1)!; }
+  catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+}
+process.stdout.write(`登录预览地址：${link ? `${link.replace(/#.*$/, '')}#/aster-wick` : `http://127.0.0.1:${port}/#/aster-wick`}\n`);
+
+const stop = async () => {
+  clearInterval(tickTimer);
+  await wick.drain().catch(() => undefined);
+  await run.shutdown('signal');
+  rmSync(dir, { recursive: true, force: true });
+  process.exit(0);
+};
+process.on('SIGINT', () => void stop());
+process.on('SIGTERM', () => void stop());

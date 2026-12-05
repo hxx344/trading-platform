@@ -691,3 +691,46 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
     row-gap: 0;
   }
 }
+
+/* ========== Aster 接针页（#/aster-wick，docs/aster-wick.md） ========== */
+.aw-page{min-width:0}
+.aw-page .vl-chip.info i{background:var(--info)}
+.aw-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+.aw-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.aw-metric-danger .vl-metric{border-color:var(--error);background:var(--error-soft)}
+.aw-account-bar{display:flex;flex-wrap:wrap;gap:12px 20px;font-size:.75rem;color:var(--text-secondary)}
+.aw-account-bar strong{color:var(--text-primary)}
+.aw-mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.aw-table{width:100%;min-width:680px}
+.aw-table th,.aw-table td{white-space:nowrap}
+.aw-row-attention{background:var(--error-soft)}
+.aw-reason{margin:0 0 6px;font-size:.75rem;color:var(--error);white-space:normal;max-width:260px}
+.aw-actions{display:flex;flex-wrap:wrap;gap:6px}
+.aw-link{color:var(--accent);font-size:.75rem;font-weight:500}
+.aw-link:hover{text-decoration:underline}
+.aw-input{min-height:var(--control-height);padding:5px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-size:.8125rem;min-width:0;width:100%}
+.aw-search{width:180px}
+.aw-disclosure>summary{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;list-style:none}
+.aw-disclosure>summary::-webkit-details-marker{display:none}
+.aw-disclosure-cue{display:inline-flex;align-items:center;gap:4px;font-size:.75rem;color:var(--text-secondary);white-space:nowrap}
+.aw-chart-wrap{margin-top:12px}
+.aw-form-sections{display:flex;flex-direction:column;gap:16px}
+.aw-fieldset{margin:0;padding:12px 14px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.aw-fieldset>legend{padding:0 6px;font-size:.8125rem;font-weight:600;color:var(--text-primary)}
+.aw-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 12px;margin-top:8px}
+.aw-grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.aw-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.aw-field>span{font-size:.75rem;color:var(--text-secondary)}
+.aw-check{display:inline-flex;align-items:center;gap:8px;font-size:.75rem;color:var(--text-primary);align-self:end;min-height:var(--control-height);cursor:pointer}
+.aw-pos{color:var(--emerald);font-weight:600}
+.aw-neg{color:var(--error);font-weight:600}
+.aw-load-more{align-items:center}
+@media(max-width:1080px){
+  .aw-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aw-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:640px){
+  .aw-kpi-grid{grid-template-columns:1fr}
+  .aw-grid,.aw-grid-2{grid-template-columns:1fr}
+  .aw-search{width:100%}
+}

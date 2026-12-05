@@ -19,6 +19,7 @@
 | 新模块接入、范围与决策 | [docs/plan.md](docs/plan.md) |
 | 执行器、划转、ADL 语义 | [docs/executor.md](docs/executor.md) |
 | ASTER 配对双边错价 GTX 拆单平仓 | [docs/aster-unwind.md](docs/aster-unwind.md) |
+| Aster 接针（远档 GTX 挂单接针 + Binance 同步对冲与回归平仓） | [docs/aster-wick.md](docs/aster-wick.md) |
 | 原油双腿 | [docs/oil.md](docs/oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](docs/hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](docs/goldoil.md) |

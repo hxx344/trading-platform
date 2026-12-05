@@ -1,0 +1,199 @@
+// HTTP module routes and numbered TradeRequestStatusReader for aster-wick.
+// Strictly session-only (read-only tokens return 403 in v1 per docs/aster-wick.md).
+// Enforces composite PageCursor pagination (P1-2), mandatory expectedSessionId (P1-4/L202),
+// durable rejected command resolution (Frontend P0-1), and input sanitization (P2-4).
+import { ContractError, exactKeys, parsePage } from '../contracts.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
+import type { WickEngine } from './engine.ts';
+import { sanitizeErrorText, type WickMode } from './types.ts';
+
+const basePath = '/api/aster-wick';
+const unwindPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
+const dismissPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
+
+const unconfigured: ModuleJsonReply = { status: 404, body: { code: 'not_found', message: '本服务未启用 Aster 接针模块' } };
+const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
+const notFound: ModuleJsonReply = { status: 404, body: { code: 'not_found', message: '不存在' } };
+
+function requireSession(request: ModuleRequest): string {
+  if (request.access !== 'session') throw new ContractError(403, 'read_token_forbidden', 'Aster 接针接口暂不对只读令牌开放，请通过网页会话访问');
+  return request.sessionId;
+}
+
+function requireRequestId(raw: unknown): string {
+  if (!validTradeRequestId(raw)) throw new ContractError(400, 'invalid_request_id', '缺少有效的 requestId');
+  return raw;
+}
+
+function requireSessionToken(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^wk-s-[0-9-]+$/.test(raw) || raw.length > 64) {
+    throw new ContractError(400, 'invalid_session_id', '缺少有效的 expectedSessionId');
+  }
+  return raw;
+}
+
+function parseOptionalText(raw: unknown, maxLen: number, fieldName: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new ContractError(400, 'invalid_text', `${fieldName} 须为字符串`);
+  if (raw.length > maxLen) throw new ContractError(400, 'invalid_text', `${fieldName} 长度不能超过 ${maxLen} 字符`);
+  return sanitizeErrorText(raw, maxLen);
+}
+
+function parseModeFilter(raw: string | null): WickMode | 'all' {
+  if (raw === 'shadow' || raw === 'live' || raw === 'all') return raw;
+  return 'all';
+}
+
+export function asterWickTradeRequests(engine: WickEngine | undefined): TradeRequestStatusReader {
+  return {
+    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss'],
+    writePaths: [
+      `${basePath}/config`,
+      `${basePath}/start`,
+      `${basePath}/pause`,
+      `${basePath}/stop`,
+      `${basePath}/emergency-cancel`,
+      unwindPath,
+      dismissPath,
+    ],
+    read({ operation, requestId }, { subject }) {
+      if (!engine) return { state: 'unavailable' };
+      const cmd = engine.command(requestId, subject);
+      if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
+      if (cmd.state === 'rejected') {
+        return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
+      }
+      let value: unknown;
+      try { value = JSON.parse(cmd.responseJson); } catch { value = undefined; }
+      return {
+        state: 'accepted',
+        receipt: { acceptedAt: cmd.acceptedAt, reference: { kind: cmd.referenceKind, id: cmd.referenceId } },
+        result: value !== undefined ? { state: 'available', value } : { state: 'unavailable' },
+      };
+    },
+  };
+}
+
+export function asterWickHttp(engine: WickEngine | undefined): ModuleHttp {
+  const route = (
+    method: ModuleRoute['method'],
+    path: ModuleRoute['path'],
+    handle: (target: WickEngine, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>,
+  ): ModuleRoute => ({
+    method,
+    path,
+    async handle(request) {
+      requireSession(request);
+      if (!engine) return unconfigured;
+      return await handle(engine, request);
+    },
+  });
+
+  return {
+    key: 'asterWick',
+    enabled: () => engine !== undefined,
+    routes: [
+      route('GET', `${basePath}/state`, target => ok(target.stateView())),
+      route('GET', `${basePath}/universe`, target => ok(target.universeView())),
+      route('GET', `${basePath}/history`, (target, { url: { searchParams } }) => {
+        const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
+        return ok(target.historyView({
+          before: page.before,
+          limit: page.limit,
+          mode: parseModeFilter(searchParams.get('mode')),
+        }));
+      }),
+      route('GET', `${basePath}/telemetry`, (target, { url: { searchParams } }) => {
+        const rawHours = Number(searchParams.get('hours') ?? '24');
+        const hours = Number.isFinite(rawHours) ? rawHours : 24;
+        return ok(target.telemetryView(hours, parseModeFilter(searchParams.get('mode'))));
+      }),
+      route('POST', `${basePath}/config`, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
+        const requestId = requireRequestId(body.requestId);
+        if (typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 1) {
+          throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
+        }
+        return ok(await target.saveConfig({ requestId, expectedRevision: body.expectedRevision, config: body.config }, sessionId));
+      }),
+      route('POST', `${basePath}/start`, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'mode'], ['confirmLive', 'clearHalt', 'expectedRevision', 'expectedSessionId']);
+        const requestId = requireRequestId(body.requestId);
+        if (body.mode !== 'shadow' && body.mode !== 'live') {
+          throw new ContractError(400, 'invalid_mode', 'mode 必须是 shadow 或 live');
+        }
+        let expectedRevision: number | undefined;
+        if (body.expectedRevision !== undefined) {
+          if (typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 1) {
+            throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
+          }
+          expectedRevision = body.expectedRevision;
+        }
+        const expectedSessionId = body.expectedSessionId === undefined ? undefined : requireSessionToken(body.expectedSessionId);
+        return ok(await target.start({
+          requestId,
+          mode: body.mode,
+          confirmLive: body.confirmLive === true,
+          clearHalt: body.clearHalt === true,
+          expectedRevision,
+          expectedSessionId,
+        }, sessionId));
+      }),
+      route('POST', `${basePath}/pause`, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await target.pause({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: requireSessionToken(body.expectedSessionId),
+        }, sessionId));
+      }),
+      route('POST', `${basePath}/stop`, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await target.stop({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: requireSessionToken(body.expectedSessionId),
+        }, sessionId));
+      }),
+      route('POST', `${basePath}/emergency-cancel`, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId'], ['reason']);
+        return ok(await target.emergencyCancel({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: requireSessionToken(body.expectedSessionId),
+          reason: parseOptionalText(body.reason, 120, 'reason'),
+        }, sessionId));
+      }),
+      route('POST', unwindPath, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await target.forceUnwindPosition({
+          requestId: requireRequestId(body.requestId),
+          positionId: request.params[0]!,
+          expectedSessionId: requireSessionToken(body.expectedSessionId),
+        }, sessionId));
+      }),
+      route('POST', dismissPath, async (target, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson(), ['requestId'], ['note']);
+        return ok(await target.dismissPosition({
+          requestId: requireRequestId(body.requestId),
+          positionId: request.params[0]!,
+          note: parseOptionalText(body.note, 120, 'note') ?? '',
+        }, sessionId));
+      }),
+    ],
+    fallbacks: [
+      {
+        prefix: '/api/aster-wick/',
+        handle: request => {
+          requireSession(request);
+          return engine ? notFound : unconfigured;
+        },
+      },
+    ],
+  };
+}

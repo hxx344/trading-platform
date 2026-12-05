@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -34,6 +34,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   ondo: { workspace: 'trading', text: 'Ondo 挂单奖励', href: '#/ondo' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。
   varlighter: { workspace: 'trading', text: 'DEX 价差', href: '#/varlighter' },
+  // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：config.json 配了 asterWick 时显示。
+  'aster-wick': { workspace: 'trading', text: 'Aster 接针', href: '#/aster-wick' },
   pairs: { workspace: 'strategy', text: '配对组', href: '#/' },
   // 资金费组合（docs/fundingbook.md）：总是显示；默认不启用，在页面的设置里启用。
   fundingbook: { workspace: 'strategy', text: '资金费组合', href: '#/fundingbook' },

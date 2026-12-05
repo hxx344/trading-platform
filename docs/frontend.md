@@ -1109,3 +1109,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 工具栏提供 6 档时间范围（`1 天 / 3 天 / 7 天 / 14 天 / 30 天 / 全部`，默认 `7 天`）、剥头皮配对筛选下拉（`mergeScalpProfitPairs` 自动过滤非 `binance:*|entropy:*` 旧键防 400）、「叠加毛盈亏」复选框及覆盖/降采样提示；下方配 4 张 `.vl-metrics.inset` 区间指标卡（区间净盈亏含返/返前/返佣/毛、区间最大回撤含返/返前与持有中位、胜率与盈亏比/均笔、去 Top5 或单笔最佳与实扣费）。
   - 切换窗口或标的期间通过独立 `cachedView` 保留上一份完整视图并标「切换中…」，不卸载闪跳且新窗口报错时不伪装旧窗口曲线（L089）；旧版服务 404 时立即停止轮询并走 `buildLegacyScalpProfitView` 基于内存最近 50 笔成交降级绘制。全部样式仅使用 `tokens.css` 变量写在 `varlighter.css` 末尾，零内联 `style=`。
 - **浏览器验收**：在本地预览服务 `node scripts/dev-varlighter.ts --port 4758`（跨 18 天 18 笔双标的、0%/80%/130% 返佣、阶段回撤与同毫秒合并种子）上完成 `1280×900` 与 `390×844` 双视口实测：默认 `7 天` 展示 14 笔 `+$6.70` / 回撤 `$2.07` / 胜率 `71.4%`（盈亏比 `3.24`）/ 去 Top5 `+$0.45`，双图悬停同步呈现十字线与单点明细；切换 `1 天 / 14 天 / 30 天 / 全部` 全部 HTTP 200，`14 天 / 30 天 / 全部` 呈现「全量逐笔记录始于 …（更早仅含升级前保留样本）」；切换 `SNDK` / `NVDA` 单标的与勾选「叠加毛盈亏」（主图路径 3 → 4 条、图例新增「毛盈亏」）正常；两视口 `scrollWidth <= clientWidth`（`1280px` 宽 `1269.6px`、`390px` 宽 `380px`，KPI 2×2 网格与工具栏 3 行排布清晰）、非 `.svg-plot-tooltip` 内联 `[style]` 数为 `0`、全程 `0` console/pageerror/CSP 报错。详情见 [dexspread.md](dexspread.md) 第 61 节与 [2026-12-05-dexspread-scalp-profit-curve.md](reviews/2026-12-05-dexspread-scalp-profit-curve.md)。
+
+## Aster 接针页（`#/aster-wick`，v0.180.0，R3，回滚版本 v0.179.0）
+
+- **对照与定位**：工作台无同功能页面；沿用本仓库既有 `.vl-page`、`.vl-tabs`、`.vl-sources`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式写在 `web/src/styles.css` 末尾（`.aw-*`），零内联 `style=` 与 `<script>`。归属左侧「交易中心」工作区，仅当配置了 `asterWick` 时显示。
+- **四个子页签与纯函数表单**：地址栏支持 `#/aster-wick`（运行总览）、`#/aster-wick/universe`（选币与挂单网）、`#/aster-wick/settings`（参数与风控）与 `#/aster-wick/history`（流水与收益）；参数草稿转换、校验、黑白名单解析、实盘确认文案与请求构造全部抽离在无 DOM 的 `web/src/aster-wick-form.ts`，由 `test/aster-wick.test.ts` 覆盖。所有写操作经 `/api/trade-requests/v1/write/aster-wick/*` 发送并带 `requestId` 幂等回执。
+- **本地替身预览**：`pnpm build:web; node scripts/dev-aster-wick.ts [--port 4739]`，不连外网、不用真实密钥。详见 [aster-wick.md](aster-wick.md)。

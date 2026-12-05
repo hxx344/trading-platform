@@ -13,6 +13,8 @@ import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose,
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
   nativeSpreads?: boolean;
+  /** Optional opt-in for exact same-multiplier crypto USDT perpetuals (e.g. 1000SHIBUSDT) used by aster-wick. */
+  allowMultiplierCrypto?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
   fetchImpl?: FetchLike;
@@ -104,11 +106,15 @@ function untilAborted<T>(flight: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+const MULTIPLIER_CRYPTO_SYMBOL = /^(?:10{3,7}|1M)[A-Z0-9]{1,16}USDT$/;
+
 export function createBinanceConnector(options: BinanceConnectorOptions): VenueConnector {
   const MAX_CACHED_RULES = 256;
   const nativeSpreads = options.nativeSpreads === true;
-  const canRead = (symbol: string): boolean => isBookSymbol('binance', symbol, nativeSpreads);
-  const canOrder = (symbol: string): boolean => isOrderSymbol('binance', symbol, nativeSpreads);
+  const allowMultiplierCrypto = options.allowMultiplierCrypto === true;
+  const isMultiplierCrypto = (symbol: string): boolean => allowMultiplierCrypto && MULTIPLIER_CRYPTO_SYMBOL.test(symbol);
+  const canRead = (symbol: string): boolean => isBookSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol);
+  const canOrder = (symbol: string): boolean => isOrderSymbol('binance', symbol, nativeSpreads) || isMultiplierCrypto(symbol);
   const pinnedReadSymbols = new Set<string>(VENUE_READ_SYMBOLS.binance);
   const knownDynamicSymbols: string[] = [];
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
@@ -330,7 +336,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const matches = bySymbol.get(symbol) ?? [];
     if (matches.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
     const row = record(matches[0], '合约');
-    const isNative = isNativeSymbol(symbol);
+    const isNative = isNativeSymbol(symbol) || isMultiplierCrypto(symbol);
     let assetClass: 'crypto' | 'equity' | undefined;
     if (isNative) {
       const base = symbol.slice(0, -4);
@@ -431,7 +437,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       const restricted = symbols !== undefined;
       let wantedSet: Set<string> | null = null;
       if (restricted) {
-        if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
+        if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol) && !isMultiplierCrypto(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
         wantedSet = new Set(symbols);
       }
       const routes = endpoints(binding.accountMode);
@@ -729,6 +735,24 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         }
       }
       return { venue: 'binance', accountId, positionModes, positions, openOrders, receivedAt: now() };
+    }),
+
+    allOpenOrderSymbols: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<string[]> => {
+      const routes = endpoints(binding.accountMode);
+      const [ordinary, conditional] = await Promise.all([
+        signed(binding, routes.openOrders, {}, { signal }),
+        signed(binding, routes.openAlgoOrders, {}, { signal }),
+      ]);
+      const symbols = new Set<string>();
+      for (const item of list(ordinary, '全部活动委托', 5_000)) {
+        const row = record(item, '活动委托');
+        if (typeof row.symbol === 'string' && row.symbol) symbols.add(row.symbol.toUpperCase());
+      }
+      for (const item of list(conditional, '全部条件委托', 5_000)) {
+        const row = record(item, '条件委托');
+        if (typeof row.symbol === 'string' && row.symbol) symbols.add(row.symbol.toUpperCase());
+      }
+      return [...symbols];
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode }: PlaceOptions): Promise<OrderReport> {

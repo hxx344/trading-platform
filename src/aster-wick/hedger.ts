@@ -1,0 +1,940 @@
+// Millisecond Binance hedge & unwind leg executor for aster-wick (R3 core).
+// Enforces:
+// - Durable SQLite transactional fill deduplication via `wick_orders.accounted_qty` (P0-1)
+// - Immediate transactional accrual of partial/recovered Binance fills into `wick_positions` (P0-3)
+// - Persist-before-send transactional write of `wick_hedges(status='inflight')` (L095 / L212)
+// - Risk-reducing 3-step graded IOC -> MARKET fallback clamped to maxMarketQty (L084 / P0-3)
+// - Strict L039/L091/L092/L093 unknown-order verification requiring >= requestValidityMs + 2 consecutive clean null reads + openOrders & position check
+import { randomBytes, randomUUID } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
+import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
+import type { AccountBinding } from '../contracts.ts';
+import { add, cmp, decimal, floorToStep, isZero, min, mul, sub } from '../decimal.ts';
+import type { BinanceBookFeed } from './binance-feed.ts';
+import type { QuoterFillEvent } from './quoter.ts';
+import type { WickStore } from './store.ts';
+import {
+  diffBps,
+  priceAtOffsetBps,
+  sanitizeErrorText,
+  weightedAvgPrice,
+  WICK_HEDGE_PREFIX,
+  type SymbolContractRules,
+  type WickConfig,
+  type WickHedgeRecord,
+  type WickHedgeRole,
+  type WickPositionRecord,
+} from './types.ts';
+
+const UNKNOWN_BACKOFF_MS = [1_500, 2_500, 3_500, 4_000, 4_500, 5_000, 5_000];
+const UNKNOWN_MAX_ELAPSED_MS = 30_000;
+const BINANCE_TAKER_FEE_RATE = 0.0004;
+
+export interface HedgerDeps {
+  binance: VenueConnector;
+  binanceBinding: AccountBinding;
+  feed: BinanceBookFeed;
+  store: WickStore;
+  getRules: (symbol: string) => SymbolContractRules | undefined;
+  onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
+  onHaltRequired: (reason: string, positionId: string) => void;
+  onAlert: (category: 'fault' | 'progress', text: string) => void;
+  now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+export interface HedgeLegOutcome {
+  ok: boolean;
+  filledQty: string;
+  avgPrice: string | null;
+  remainingQty: string;
+  attentionReason: string | null;
+}
+
+export interface RecoveryReport {
+  checked: number;
+  resolved: number;
+  attentionCount: number;
+  requiresHalt: boolean;
+}
+
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const sig = anySignal([signal], ms);
+    sig.addEventListener('abort', () => resolve(), { once: true });
+  });
+}
+
+function makeHedgeOrderId(role: WickHedgeRole, attempt: number): string {
+  return `${WICK_HEDGE_PREFIX}${role === 'hedge' ? 'h' : 'u'}${attempt}-${randomBytes(5).toString('hex')}`;
+}
+
+export class WickHedger {
+  private readonly binance: VenueConnector;
+  private readonly binanceBinding: AccountBinding;
+  private readonly feed: BinanceBookFeed;
+  private readonly store: WickStore;
+  private readonly getRules: (symbol: string) => SymbolContractRules | undefined;
+  private readonly onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
+  private readonly onHaltRequired: (reason: string, positionId: string) => void;
+  private readonly onAlert: (category: 'fault' | 'progress', text: string) => void;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+
+  /** Per-symbol single-flight queue to serialize partial fills, hedges & unwind legs. */
+  private readonly queues = new Map<string, Promise<void>>();
+  private inFlightCount = 0;
+
+  constructor(deps: HedgerDeps) {
+    this.binance = deps.binance;
+    this.binanceBinding = deps.binanceBinding;
+    this.feed = deps.feed;
+    this.store = deps.store;
+    this.getRules = deps.getRules;
+    this.onFillOpened = deps.onFillOpened;
+    this.onHaltRequired = deps.onHaltRequired;
+    this.onAlert = deps.onAlert;
+    this.now = deps.now ?? Date.now;
+    this.sleep = deps.sleep ?? defaultSleep;
+  }
+
+  activeInFlightCount(): number {
+    return this.inFlightCount;
+  }
+
+  /** Enqueue one Aster catch fill event onto the symbol's single-flight hedge queue. */
+  handleAsterFill(fill: QuoterFillEvent, config: WickConfig, signal: AbortSignal): Promise<WickPositionRecord | null> {
+    return this.enqueueSymbol(fill.symbol, () => this.processAsterFill(fill, config, signal));
+  }
+
+  /** Execute a Binance reduceOnly unwind leg for an existing position (used by Unwinder). */
+  executeBinanceUnwind(
+    positionId: string,
+    qty: string,
+    config: WickConfig,
+    signal: AbortSignal,
+    triggerAt = this.now(),
+  ): Promise<HedgeLegOutcome> {
+    const pos = this.store.getPosition(positionId);
+    if (!pos) return Promise.resolve({ ok: false, filledQty: '0', avgPrice: null, remainingQty: qty, attentionReason: '仓位不存在' });
+    return this.enqueueSymbol(pos.symbol, () => this.runBinanceUnwind(positionId, qty, config, signal, triggerAt));
+  }
+
+  /** Cold-start recovery: verify all persisted `inflight`/`unknown` Binance legs before any quoting. */
+  async recoverUnsettledHedges(signal: AbortSignal): Promise<RecoveryReport> {
+    const unsettled = this.store.listUnsettledHedges();
+    let resolved = 0;
+    let attentionCount = 0;
+
+    for (const hedge of unsettled) {
+      if (signal.aborted) break;
+      if (hedge.mode === 'shadow') {
+        this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '冷启动清理未结影子对冲' });
+        resolved++;
+        continue;
+      }
+
+      const pos = this.store.getPosition(hedge.positionId);
+      if (!pos) {
+        this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '关联仓位缺失' });
+        resolved++;
+        continue;
+      }
+
+      const orderReq = this.reconstructOrderRequest(hedge, pos);
+      const outcome = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true);
+      if (outcome.settled) {
+        resolved++;
+        if (!isZero(outcome.filledQty) && outcome.avgPrice) {
+          this.accrueBinanceLegToPosition(pos.id, hedge.role, outcome.filledQty, outcome.avgPrice);
+        }
+      } else {
+        attentionCount++;
+        this.escalateAttention(pos.id, outcome.reason ?? `冷启动核验对冲单 ${hedge.clientOrderId} 无法确认结果`);
+      }
+    }
+
+    for (const pos of this.store.listActivePositions('live')) {
+      if (pos.status === 'attention') {
+        attentionCount++;
+      } else if (pos.status === 'hedging') {
+        const gap = sub(pos.asterQty, pos.binanceQty);
+        const gapUsd = Math.max(0, Number(gap)) * Number(pos.asterAvgPrice);
+        if (gapUsd >= 5 || isZero(pos.binanceQty)) {
+          attentionCount++;
+          this.escalateAttention(pos.id, `冷启动发现未对冲裸露仓位 ${pos.symbol} 净差 ${gap}（约 $${gapUsd.toFixed(1)}）`);
+        } else {
+          // Recovered Binance hedge covered the position -> promote to hedged so Unwinder manages exits (Round-2 P1-1)
+          const at = this.now();
+          this.store.upsertPosition({ ...pos, status: 'hedged', hedgedAt: pos.hedgedAt ?? at, updatedAt: at });
+        }
+      }
+    }
+
+    return {
+      checked: unsettled.length,
+      resolved,
+      attentionCount,
+      requiresHalt: attentionCount > 0,
+    };
+  }
+
+  private enqueueSymbol<T>(symbol: string, work: () => Promise<T>): Promise<T> {
+    const prev = this.queues.get(symbol) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = prev.then(() => gate, () => gate);
+    this.queues.set(symbol, tail);
+
+    return (async () => {
+      await prev;
+      this.inFlightCount++;
+      try {
+        return await work();
+      } finally {
+        this.inFlightCount = Math.max(0, this.inFlightCount - 1);
+        release();
+        void tail.then(() => {
+          if (this.queues.get(symbol) === tail) this.queues.delete(symbol);
+        });
+      }
+    })();
+  }
+
+  private async processAsterFill(fill: QuoterFillEvent, config: WickConfig, signal: AbortSignal): Promise<WickPositionRecord | null> {
+    const direction = fill.side === 'buy' ? 'long_aster' : 'short_aster';
+    const at = this.now();
+
+    // P0-1: Durable transactional dedup + position accrual in ONE atomic SQLite transaction
+    const claimed = this.store.tx(() => {
+      let ord = this.store.getOrder(fill.clientOrderId);
+      if (!ord) {
+        ord = {
+          clientOrderId: fill.clientOrderId,
+          exchangeOrderId: fill.exchangeOrderId,
+          mode: fill.mode,
+          symbol: fill.symbol,
+          role: 'catch',
+          tier: 1,
+          side: fill.side,
+          price: decimal(fill.avgPrice, 'positive'),
+          qty: decimal(fill.filledQty, 'positive'),
+          filledQty: decimal(fill.filledQty, 'positive'),
+          accountedQty: '0',
+          avgPrice: decimal(fill.avgPrice, 'positive'),
+          anchorPrice: decimal(fill.avgPrice, 'positive'),
+          targetBps: 0,
+          status: fill.status,
+          positionId: null,
+          createdAt: at,
+          updatedAt: at,
+          closedAt: fill.status === 'filled' ? at : null,
+        };
+        this.store.upsertOrder(ord);
+      }
+      const deltaQty = this.store.claimOrderFillDelta(fill.clientOrderId, fill.filledQty, at);
+      if (isZero(deltaQty)) return null;
+
+      const openList = this.store.listActivePositions(fill.mode);
+      const existing = openList.find(p => p.symbol === fill.symbol && p.direction === direction && (p.status === 'hedging' || p.status === 'hedged'));
+      let target: WickPositionRecord;
+      if (existing) {
+        const nextQty = add(existing.asterQty, deltaQty);
+        const nextAvg = weightedAvgPrice(existing.asterQty, existing.asterAvgPrice, deltaQty, fill.avgPrice);
+        target = {
+          ...existing,
+          status: 'hedging',
+          asterQty: nextQty,
+          asterAvgPrice: nextAvg,
+          updatedAt: at,
+        };
+      } else {
+        target = {
+          id: randomUUID(),
+          mode: fill.mode,
+          symbol: fill.symbol,
+          direction,
+          status: 'hedging',
+          asterQty: deltaQty,
+          asterAvgPrice: decimal(fill.avgPrice, 'positive'),
+          asterClosedQty: '0',
+          asterCloseAvgPrice: null,
+          binanceQty: '0',
+          binanceAvgPrice: null,
+          binanceClosedQty: '0',
+          binanceCloseAvgPrice: null,
+          residualQty: '0',
+          entrySpreadBps: null,
+          exitSpreadBps: null,
+          realizedPnlUsd: null,
+          feesUsd: null,
+          netPnlUsd: null,
+          openedAt: at,
+          hedgedAt: null,
+          unwindingAt: null,
+          closedAt: null,
+          attentionReason: null,
+          updatedAt: at,
+        };
+      }
+      this.store.upsertPosition(target);
+      if (!ord.positionId) {
+        // Targeted column update avoids overwriting freshly claimed filled_qty/accounted_qty (Round-2 P2-1)
+        this.store.bindOrderPosition(fill.clientOrderId, target.id, at);
+      }
+      return target;
+    });
+
+    if (!claimed) return null; // Already durably accounted (duplicate WS/REST replay)
+
+    try { this.onFillOpened?.(fill.symbol, fill.side); } catch { /* ignore */ }
+
+    const needToHedge = sub(claimed.asterQty, claimed.binanceQty);
+    if (cmp(needToHedge, '0') <= 0) {
+      const done: WickPositionRecord = { ...claimed, status: 'hedged', hedgedAt: claimed.hedgedAt ?? at, updatedAt: at };
+      this.store.upsertPosition(done);
+      return done;
+    }
+
+    const binanceSide: 'buy' | 'sell' = direction === 'long_aster' ? 'sell' : 'buy';
+    const binancePositionSide: 'long' | 'short' = direction === 'long_aster' ? 'short' : 'long';
+
+    const outcome = await this.executeBinanceLeg({
+      positionId: claimed.id,
+      symbol: claimed.symbol,
+      mode: claimed.mode,
+      direction: claimed.direction,
+      asterAvgPrice: claimed.asterAvgPrice,
+      role: 'hedge',
+      side: binanceSide,
+      positionSide: binancePositionSide,
+      reduceOnly: false,
+      targetQty: needToHedge,
+      config,
+      fillTriggerAt: fill.tradeTime,
+      wsReceivedAt: fill.receivedAt,
+      signal,
+    });
+
+    const latest = this.store.getPosition(claimed.id) ?? claimed;
+    const nowAt = this.now();
+
+    if (!outcome.ok) {
+      return this.escalateAttention(latest.id, outcome.attentionReason ?? 'Binance 同步对冲未完成');
+    }
+
+    // Finalize hedged status using the already-accrued DB values
+    const updated = this.store.tx(() => {
+      const cur = this.store.getPosition(latest.id) ?? latest;
+      const residual = sub(cur.asterQty, cur.binanceQty);
+      const positiveResidual = cmp(residual, '0') > 0 ? residual : '0';
+      const entrySpreadBps = cur.binanceAvgPrice
+        ? Number((direction === 'long_aster'
+          ? diffBps(cur.binanceAvgPrice, cur.asterAvgPrice)
+          : diffBps(cur.asterAvgPrice, cur.binanceAvgPrice)).toFixed(2))
+        : cur.entrySpreadBps;
+
+      // P0-3: never leave a live position with zero Binance hedge permanently stuck in 'hedging'
+      if (isZero(cur.binanceQty)) {
+        const attn: WickPositionRecord = {
+          ...cur,
+          residualQty: positiveResidual,
+          status: 'attention',
+          attentionReason: `成交量 ${cur.asterQty} 低于 Binance 最小下单门槛，无法自动对冲，请人工平清 Aster 零碎仓位`,
+          updatedAt: nowAt,
+        };
+        this.store.upsertPosition(attn);
+        return attn;
+      }
+
+      const residualUsd = Number(positiveResidual) * Number(cur.asterAvgPrice);
+      const isDust = residualUsd < 25;
+      const nextPos: WickPositionRecord = {
+        ...cur,
+        residualQty: positiveResidual,
+        entrySpreadBps,
+        status: isDust ? 'hedged' : 'attention',
+        hedgedAt: isDust ? (cur.hedgedAt ?? nowAt) : cur.hedgedAt,
+        attentionReason: isDust ? cur.attentionReason : `对冲后仍剩余未对冲敞口 ${positiveResidual}（约 $${residualUsd.toFixed(1)}）`,
+        updatedAt: nowAt,
+      };
+      this.store.upsertPosition(nextPos);
+      return nextPos;
+    });
+
+    if (updated.status === 'attention') {
+      this.onHaltRequired(updated.attentionReason ?? '存在未对冲裸露仓位', updated.id);
+      this.onAlert('fault', `【Aster 接针异常转人工】仓位 ${updated.symbol}：${sanitizeErrorText(updated.attentionReason)}`);
+    } else if (updated.status === 'hedged') {
+      this.onAlert(
+        'progress',
+        `【Aster 接针已对冲】${updated.mode === 'shadow' ? '[影子] ' : ''}${updated.symbol} ${updated.direction === 'long_aster' ? '接多/空BN' : '接空/多BN'} 数量 ${updated.binanceQty}，入场毛价差 ${updated.entrySpreadBps ?? '-'} bps`,
+      );
+    }
+    return updated;
+  }
+
+  private async runBinanceUnwind(
+    positionId: string,
+    qty: string,
+    config: WickConfig,
+    signal: AbortSignal,
+    triggerAt: number,
+  ): Promise<HedgeLegOutcome> {
+    const pos = this.store.getPosition(positionId);
+    if (!pos) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: qty, attentionReason: '仓位不存在' };
+    const side: 'buy' | 'sell' = pos.direction === 'long_aster' ? 'buy' : 'sell';
+    const positionSide: 'long' | 'short' = pos.direction === 'long_aster' ? 'short' : 'long';
+
+    const outcome = await this.executeBinanceLeg({
+      positionId: pos.id,
+      symbol: pos.symbol,
+      mode: pos.mode,
+      direction: pos.direction,
+      asterAvgPrice: pos.asterAvgPrice,
+      role: 'unwind',
+      side,
+      positionSide,
+      reduceOnly: true,
+      targetQty: qty,
+      config,
+      fillTriggerAt: triggerAt,
+      wsReceivedAt: triggerAt,
+      signal,
+    });
+
+    if (!outcome.ok) {
+      this.escalateAttention(positionId, outcome.attentionReason ?? 'Binance 减仓平仓失败');
+    }
+    return outcome;
+  }
+
+  private async resolveStepRules(symbol: string, signal: AbortSignal): Promise<{ tickSize: string; qtyStep: string; minQty: string; maxQty: string; maxMarketQty: string; minNotional: string }> {
+    const cached = this.getRules(symbol);
+    if (cached) {
+      return {
+        tickSize: cached.binanceTickSize,
+        qtyStep: cached.binanceQtyStep,
+        minQty: cached.binanceMinQty,
+        maxQty: cached.binanceMaxQty,
+        maxMarketQty: cached.binanceMaxMarketQty,
+        minNotional: cached.binanceMinNotional,
+      };
+    }
+    const inst = await this.binance.instrument(symbol, { signal });
+    const maxMarketQty = inst.maxMarketQuantity ?? inst.maxQuantity;
+    return {
+      tickSize: inst.tickSize,
+      qtyStep: inst.quantityStep,
+      minQty: inst.minQuantity,
+      maxQty: inst.maxQuantity,
+      maxMarketQty: cmp(maxMarketQty, inst.maxQuantity) <= 0 ? maxMarketQty : inst.maxQuantity,
+      minNotional: inst.minNotional,
+    };
+  }
+
+  private async readFreshBinanceQuote(symbol: string, signal: AbortSignal): Promise<{ bid: string; ask: string; spreadBps: number }> {
+    const ws = this.feed.getBook(symbol, 3_000);
+    if (ws) return { bid: ws.bid, ask: ws.ask, spreadBps: ws.spreadBps };
+    const q = await this.binance.quote(symbol, { signal });
+    return { bid: q.bid, ask: q.ask, spreadBps: diffBps(q.ask, q.bid) };
+  }
+
+  /** Immediately accrue confirmed Binance leg fill into wick_positions inside one tx (P0-3). */
+  private accrueBinanceLegToPosition(positionId: string, role: WickHedgeRole, filledQty: string, avgPrice: string): void {
+    if (isZero(filledQty)) return;
+    this.store.tx(() => {
+      const cur = this.store.getPosition(positionId);
+      if (!cur) return;
+      const at = this.now();
+      if (role === 'hedge') {
+        const nextQty = add(cur.binanceQty, filledQty);
+        const nextAvg = weightedAvgPrice(cur.binanceQty, cur.binanceAvgPrice, filledQty, avgPrice);
+        const residual = sub(cur.asterQty, nextQty);
+        const entrySpreadBps = Number((cur.direction === 'long_aster'
+          ? diffBps(nextAvg, cur.asterAvgPrice)
+          : diffBps(cur.asterAvgPrice, nextAvg)).toFixed(2));
+        this.store.upsertPosition({
+          ...cur,
+          binanceQty: nextQty,
+          binanceAvgPrice: nextAvg,
+          residualQty: cmp(residual, '0') > 0 ? residual : '0',
+          entrySpreadBps,
+          updatedAt: at,
+        });
+      } else {
+        const nextClosed = add(cur.binanceClosedQty, filledQty);
+        const nextAvg = weightedAvgPrice(cur.binanceClosedQty, cur.binanceCloseAvgPrice, filledQty, avgPrice);
+        this.store.upsertPosition({
+          ...cur,
+          binanceClosedQty: nextClosed,
+          binanceCloseAvgPrice: nextAvg,
+          updatedAt: at,
+        });
+      }
+    });
+  }
+
+  private async executeBinanceLeg(params: {
+    positionId: string;
+    symbol: string;
+    mode: WickPositionRecord['mode'];
+    direction: WickPositionRecord['direction'];
+    asterAvgPrice: string;
+    role: WickHedgeRole;
+    side: 'buy' | 'sell';
+    positionSide: 'long' | 'short';
+    reduceOnly: boolean;
+    targetQty: string;
+    config: WickConfig;
+    fillTriggerAt: number;
+    wsReceivedAt: number;
+    signal: AbortSignal;
+  }): Promise<HedgeLegOutcome> {
+    const { positionId, symbol, mode, asterAvgPrice, role, side, positionSide, reduceOnly, targetQty, config, fillTriggerAt, wsReceivedAt, signal } = params;
+    const prepStart = this.now();
+
+    let rules: { tickSize: string; qtyStep: string; minQty: string; maxQty: string; maxMarketQty: string; minNotional: string };
+    try {
+      rules = await this.resolveStepRules(symbol, signal);
+    } catch (error) {
+      return {
+        ok: false,
+        filledQty: '0',
+        avgPrice: null,
+        remainingQty: targetQty,
+        attentionReason: `无法获取 Binance 合约规则：${sanitizeErrorText(error)}`,
+      };
+    }
+
+    let remaining = floorToStep(targetQty, rules.qtyStep);
+    if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) {
+      return { ok: true, filledQty: '0', avgPrice: null, remainingQty: targetQty, attentionReason: null };
+    }
+
+    // Shadow mode: instant zero-order simulated fill from live Binance book
+    if (mode === 'shadow') {
+      const book = await this.readFreshBinanceQuote(symbol, signal).catch(() => ({
+        bid: asterAvgPrice,
+        ask: asterAvgPrice,
+        spreadBps: 2,
+      }));
+      const baseRef = side === 'buy' ? book.ask : book.bid;
+      const simSlipBps = 2;
+      const simAvg = priceAtOffsetBps(baseRef, side === 'buy' ? simSlipBps : -simSlipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
+      const sentAt = this.now();
+      const notional = Number(mul(remaining, simAvg));
+      const feeUsd = (notional * BINANCE_TAKER_FEE_RATE).toFixed(4);
+      const rec: WickHedgeRecord = {
+        clientOrderId: makeHedgeOrderId(role, 1),
+        positionId,
+        mode: 'shadow',
+        role,
+        attempt: 1,
+        symbol,
+        side,
+        orderType: 'LIMIT_IOC',
+        limitPrice: simAvg,
+        qty: remaining,
+        filledQty: remaining,
+        avgPrice: simAvg,
+        feeUsd,
+        status: 'filled',
+        remoteId: `shadow-${sentAt}`,
+        sentAt,
+        ackAt: sentAt,
+        fillTriggerAt,
+        error: null,
+      };
+      this.store.insertHedge(rec);
+      this.accrueBinanceLegToPosition(positionId, role, remaining, simAvg);
+      this.store.insertTelemetry({
+        at: sentAt,
+        mode: 'shadow',
+        kind: 'hedge',
+        symbol,
+        wsDelayMs: Math.max(0, wsReceivedAt - fillTriggerAt),
+        prepMs: Math.max(0, sentAt - prepStart),
+        roundTripMs: 15,
+        expectedSlipBps: simSlipBps,
+        actualSlipBps: simSlipBps,
+        note: `影子模拟${role === 'hedge' ? '对冲' : '平仓'}`,
+      });
+      return { ok: true, filledQty: remaining, avgPrice: simAvg, remainingQty: sub(targetQty, remaining), attentionReason: null };
+    }
+
+    // Live mode: L084 risk-reducing 3-attempt graded IOC -> MARKET fallback
+    let totalFilled = '0';
+    let totalAvg: string | null = null;
+    let lastError: string | null = null;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) break;
+
+      let book: { bid: string; ask: string; spreadBps: number };
+      try {
+        book = await this.readFreshBinanceQuote(symbol, signal);
+      } catch (error) {
+        lastError = `读取 Binance 盘口失败：${sanitizeErrorText(error)}`;
+        continue;
+      }
+
+      const refPrice = side === 'buy' ? book.ask : book.bid;
+      const useMarket = attempt === 3;
+      const capQty = useMarket ? rules.maxMarketQty : rules.maxQty;
+      const sendQty = floorToStep(min(remaining, capQty), rules.qtyStep);
+      if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) break;
+
+      const estNotional = mul(sendQty, refPrice);
+      if (!reduceOnly && cmp(estNotional, rules.minNotional) < 0) {
+        break;
+      }
+
+      if (useMarket) {
+        if (!config.hedgeMarketFallback) {
+          lastError = '两轮 IOC 对冲未全部成交，且已关闭市价兜底';
+          break;
+        }
+        if (book.spreadBps >= config.hedgeMaxSpreadBps) {
+          lastError = `Binance 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${config.hedgeMaxSpreadBps} bps），拒绝市价兜底`;
+          break;
+        }
+      }
+
+      const slipBps = attempt === 1 ? config.hedgeSlip1Bps : config.hedgeSlip2Bps;
+      const limitPrice = useMarket
+        ? null
+        : priceAtOffsetBps(refPrice, side === 'buy' ? slipBps : -slipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
+      const clientOrderId = makeHedgeOrderId(role, attempt);
+
+      const orderReq: OrderRequest = {
+        clientOrderId,
+        symbol,
+        side,
+        positionSide,
+        reduceOnly,
+        type: useMarket ? 'market' : 'limit',
+        timeInForce: 'ioc',
+        quantity: sendQty,
+        limitPrice,
+      };
+
+      const sentAt = this.now();
+      const hedgeRec: WickHedgeRecord = {
+        clientOrderId,
+        positionId,
+        mode: 'live',
+        role,
+        attempt,
+        symbol,
+        side,
+        orderType: useMarket ? 'MARKET' : 'LIMIT_IOC',
+        limitPrice,
+        qty: sendQty,
+        filledQty: '0',
+        avgPrice: null,
+        feeUsd: null,
+        status: 'inflight',
+        remoteId: null,
+        sentAt,
+        ackAt: null,
+        fillTriggerAt,
+        error: null,
+      };
+
+      let persisted = false;
+      try {
+        // L095 / L212: persist `inflight` synchronously inside beforeSend BEFORE HTTP call leaves the process
+        const report: OrderReport = await this.binance.place(this.binanceBinding, orderReq, {
+          signal,
+          beforeSend: () => {
+            this.store.tx(() => {
+              this.store.insertHedge(hedgeRec);
+            });
+            persisted = true;
+          },
+        });
+
+        const ackAt = this.now();
+        const filled = report.filledQuantity;
+        const avg = report.averagePrice;
+        const notionalUsd = !isZero(filled) && avg ? Number(mul(filled, avg)) : 0;
+        const feeUsd = notionalUsd > 0 ? (notionalUsd * BINANCE_TAKER_FEE_RATE).toFixed(4) : null;
+        const status: WickHedgeRecord['status'] =
+          report.status === 'filled' ? 'filled'
+            : !isZero(filled) ? 'partial'
+              : report.status === 'rejected' ? 'rejected'
+                : 'canceled';
+
+        this.store.updateHedge({
+          ...hedgeRec,
+          filledQty: filled,
+          avgPrice: avg,
+          feeUsd,
+          status,
+          remoteId: report.remoteId,
+          ackAt,
+          error: null,
+        });
+
+        if (!isZero(filled) && avg) {
+          // Immediately persist to wick_positions so subsequent attempts/recovery see true live position (P0-3)
+          this.accrueBinanceLegToPosition(positionId, role, filled, avg);
+          totalAvg = weightedAvgPrice(totalFilled, totalAvg, filled, avg);
+          totalFilled = add(totalFilled, filled);
+          remaining = floorToStep(sub(remaining, filled), rules.qtyStep);
+          const actualSlipBps = side === 'buy' ? diffBps(avg, refPrice) : diffBps(refPrice, avg);
+          this.store.insertTelemetry({
+            at: ackAt,
+            mode: 'live',
+            kind: 'hedge',
+            symbol,
+            wsDelayMs: Math.max(0, wsReceivedAt - fillTriggerAt),
+            prepMs: Math.max(0, sentAt - prepStart),
+            roundTripMs: Math.max(0, ackAt - sentAt),
+            expectedSlipBps: useMarket ? config.hedgeMaxSpreadBps : slipBps,
+            actualSlipBps: Number(actualSlipBps.toFixed(2)),
+            note: `第 ${attempt} 轮 ${hedgeRec.orderType}`,
+          });
+        }
+      } catch (error) {
+        const errAt = this.now();
+        const msg = sanitizeErrorText(error);
+        lastError = msg;
+
+        if (!persisted) {
+          return {
+            ok: false,
+            filledQty: totalFilled,
+            avgPrice: totalAvg,
+            remainingQty: sub(targetQty, totalFilled),
+            attentionReason: `发单前中止（未发送到交易所）：${msg}`,
+          };
+        }
+
+        if (error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent')) {
+          this.store.updateHedge({ ...hedgeRec, status: 'rejected', ackAt: errAt, error: msg });
+          continue;
+        }
+
+        // Uncertain outcome: NEVER resend without strict L039/L091/L092/L093 verification
+        const unknownRec: WickHedgeRecord = { ...hedgeRec, status: 'unknown', ackAt: errAt, error: msg };
+        this.store.updateHedge(unknownRec);
+        const recov = await this.reconcileUnknownHedge(unknownRec, orderReq, positionId, signal, false);
+        if (!recov.settled) {
+          return {
+            ok: false,
+            filledQty: totalFilled,
+            avgPrice: totalAvg,
+            remainingQty: sub(targetQty, totalFilled),
+            attentionReason: recov.reason ?? `Binance 委托 ${clientOrderId} 结果未知且 30s 核验未结清`,
+          };
+        }
+        if (!isZero(recov.filledQty) && recov.avgPrice) {
+          this.accrueBinanceLegToPosition(positionId, role, recov.filledQty, recov.avgPrice);
+          totalAvg = weightedAvgPrice(totalFilled, totalAvg, recov.filledQty, recov.avgPrice);
+          totalFilled = add(totalFilled, recov.filledQty);
+          remaining = floorToStep(sub(remaining, recov.filledQty), rules.qtyStep);
+        }
+      }
+    }
+
+    const finalRemaining = sub(targetQty, totalFilled);
+    const remUsd = Number(finalRemaining) * Number(asterAvgPrice);
+    const ok = (cmp(finalRemaining, rules.minQty) < 0 || remUsd < 25) && !(role === 'hedge' && isZero(totalFilled));
+    return {
+      ok,
+      filledQty: totalFilled,
+      avgPrice: totalAvg,
+      remainingQty: cmp(finalRemaining, '0') > 0 ? finalRemaining : '0',
+      attentionReason: ok ? null : (lastError ?? `对冲 3 轮后仍剩余 ${finalRemaining} 未成交（约 $${remUsd.toFixed(1)}）`),
+    };
+  }
+
+  /**
+   * Bounded query backoff + post-query openOrders & positionRisk cross-check (L039/L091/L092/L093/P0-3).
+   * Never declares "not found = rejected" before requestValidityMs (10s) has elapsed, never if order was ever observed
+   * working, and resets consecutive not-found count on any transient query error.
+   */
+  private async reconcileUnknownHedge(
+    hedge: WickHedgeRecord,
+    orderReq: OrderRequest,
+    positionId: string,
+    signal: AbortSignal,
+    coldStart: boolean,
+  ): Promise<{ settled: boolean; filledQty: string; avgPrice: string | null; reason: string | null }> {
+    const startAt = this.now();
+    const validityMs = this.binance.capabilities.requestValidityMs ?? 10_000;
+    let consecutiveNotFound = 0;
+    let sawWorkingOrder = false;
+
+    for (let i = 0; i < UNKNOWN_BACKOFF_MS.length; i++) {
+      if (signal.aborted) return { settled: false, filledQty: '0', avgPrice: null, reason: '核验被中断' };
+      if (!coldStart || i > 0) {
+        await this.sleep(UNKNOWN_BACKOFF_MS[i]!, signal);
+      }
+      if (this.now() - startAt > UNKNOWN_MAX_ELAPSED_MS) break;
+
+      try {
+        const report = await this.binance.query(this.binanceBinding, orderReq, { signal, remoteId: hedge.remoteId });
+        if (report === null) {
+          // Only accumulate consecutive not-found reads once the signed request's validity window has expired
+          if (!sawWorkingOrder && this.now() - hedge.sentAt >= validityMs) {
+            consecutiveNotFound++;
+          } else {
+            consecutiveNotFound = 0;
+          }
+
+          if (!sawWorkingOrder && consecutiveNotFound >= 2) {
+            // Fresh post-query account read checking BOTH openOrders and positionRisk (L091/P0-3)
+            const snap = await this.binance.account(this.binanceBinding, [hedge.symbol], { signal }).catch(() => null);
+            if (!snap) {
+              consecutiveNotFound = 0;
+              continue;
+            }
+            const stillOpen = snap.openOrders.some(o => o.clientOrderId === hedge.clientOrderId);
+            if (stillOpen) {
+              sawWorkingOrder = true;
+              consecutiveNotFound = 0;
+              continue;
+            }
+            const curPos = this.store.getPosition(positionId);
+            if (!curPos) {
+              return { settled: false, filledQty: '0', avgPrice: null, reason: '关联仓位缺失' };
+            }
+            // Round-2 P1-5: Aggregate ALL active live positions on this symbol (and fail-closed if sibling unsettled hedges/attention exist)
+            const otherUnsettled = this.store.listUnsettledHedges().some(
+              h => h.symbol === hedge.symbol && h.clientOrderId !== hedge.clientOrderId,
+            );
+            const symbolLive = this.store.listActivePositions('live').filter(p => p.symbol === hedge.symbol);
+            const hasRiskySibling = symbolLive.some(p => p.id !== positionId && (p.status === 'attention' || p.status === 'hedging'));
+            if (otherUnsettled || hasRiskySibling) {
+              return {
+                settled: false,
+                filledQty: '0',
+                avgPrice: null,
+                reason: `同标的 ${hedge.symbol} 存在其他未结清对冲或异常仓位，无法安全按余额反推 ${hedge.clientOrderId} 未成交，须人工核对`,
+              };
+            }
+            const binSide = curPos.direction === 'long_aster' ? 'short' : 'long';
+            const isHedgeMode = snap.positionModes[hedge.symbol] === 'hedge';
+            let matched = false;
+            let liveDesc = '0';
+            let expectedDesc = '0';
+            if (isHedgeMode) {
+              const livePos = snap.positions.find(p => p.symbol === hedge.symbol && p.side === binSide);
+              const liveQty = livePos ? livePos.quantity : '0';
+              let expectedSide = '0';
+              for (const p of symbolLive) {
+                const pBinSide = p.direction === 'long_aster' ? 'short' : 'long';
+                if (pBinSide === binSide) expectedSide = add(expectedSide, sub(p.binanceQty, p.binanceClosedQty));
+              }
+              matched = cmp(liveQty, expectedSide) === 0;
+              liveDesc = liveQty;
+              expectedDesc = expectedSide;
+            } else {
+              // One-way mode: compare net signed Binance quantity (long positive, short negative) across all active positions
+              let liveNet = '0';
+              for (const lp of snap.positions) {
+                if (lp.symbol !== hedge.symbol) continue;
+                liveNet = lp.side === 'long' ? add(liveNet, lp.quantity) : sub(liveNet, lp.quantity);
+              }
+              let expectedNet = '0';
+              for (const p of symbolLive) {
+                const rem = sub(p.binanceQty, p.binanceClosedQty);
+                expectedNet = p.direction === 'short_aster' ? add(expectedNet, rem) : sub(expectedNet, rem);
+              }
+              matched = cmp(liveNet, expectedNet) === 0;
+              liveDesc = liveNet;
+              expectedDesc = expectedNet;
+            }
+            if (matched) {
+              this.store.updateHedge({ ...hedge, status: 'rejected', ackAt: this.now(), error: '超过有效期且连续查无并经最新持仓/挂单核验未成交' });
+              return { settled: true, filledQty: '0', avgPrice: null, reason: null };
+            }
+            return {
+              settled: false,
+              filledQty: '0',
+              avgPrice: null,
+              reason: `查无委托 ${hedge.clientOrderId} 但最新 Binance 持仓(${liveDesc})与账本(${expectedDesc})不一致，须人工核对`,
+            };
+          }
+          continue;
+        }
+
+        // Order exists on venue -> reset not-found counter and forbid empty-read rejection forever (L093)
+        consecutiveNotFound = 0;
+        sawWorkingOrder = true;
+
+        if (report.terminal) {
+          const filled = report.filledQuantity;
+          const avg = report.averagePrice;
+          const notionalUsd = !isZero(filled) && avg ? Number(mul(filled, avg)) : 0;
+          const feeUsd = notionalUsd > 0 ? (notionalUsd * BINANCE_TAKER_FEE_RATE).toFixed(4) : null;
+          const status: WickHedgeRecord['status'] =
+            report.status === 'filled' ? 'filled'
+              : !isZero(filled) ? 'partial'
+                : report.status === 'rejected' ? 'rejected'
+                  : 'canceled';
+          this.store.updateHedge({
+            ...hedge,
+            filledQty: filled,
+            avgPrice: avg,
+            feeUsd,
+            status,
+            remoteId: report.remoteId,
+            ackAt: this.now(),
+            error: null,
+          });
+          return { settled: true, filledQty: filled, avgPrice: avg, reason: null };
+        }
+      } catch {
+        // Any transient query failure resets consecutive not-found streak (L093)
+        consecutiveNotFound = 0;
+      }
+    }
+
+    return {
+      settled: false,
+      filledQty: '0',
+      avgPrice: null,
+      reason: `Binance 委托 ${hedge.clientOrderId} 超过 30 秒仍未确认终态`,
+    };
+  }
+
+  private reconstructOrderRequest(hedge: WickHedgeRecord, pos: WickPositionRecord): OrderRequest {
+    const positionSide: 'long' | 'short' = pos.direction === 'long_aster' ? 'short' : 'long';
+    return {
+      clientOrderId: hedge.clientOrderId,
+      symbol: hedge.symbol,
+      side: hedge.side,
+      positionSide,
+      reduceOnly: hedge.role === 'unwind',
+      type: hedge.orderType === 'MARKET' ? 'market' : 'limit',
+      timeInForce: 'ioc',
+      quantity: hedge.qty,
+      limitPrice: hedge.limitPrice,
+    };
+  }
+
+  private escalateAttention(positionId: string, reason: string): WickPositionRecord | null {
+    const at = this.now();
+    const safeReason = sanitizeErrorText(reason);
+    const updated = this.store.tx(() => {
+      const cur = this.store.getPosition(positionId);
+      if (!cur) return null;
+      const next: WickPositionRecord = {
+        ...cur,
+        status: 'attention',
+        attentionReason: safeReason,
+        updatedAt: at,
+      };
+      this.store.upsertPosition(next);
+      return next;
+    });
+    this.onHaltRequired(safeReason, positionId);
+    this.onAlert('fault', `【Aster 接针异常转人工】仓位 ${updated?.symbol ?? positionId}：${safeReason}；已冻结开新单并切换 halted，请立即在两所核对持仓`);
+    return updated;
+  }
+}

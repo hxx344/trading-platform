@@ -89,6 +89,7 @@ export function oilSwitchBlockers(
   executor: Pick<Executor, 'unfinished'>,
   db: Parameters<typeof heldAttentionJobs>[0],
   oilRules?: Pick<OilRulesRuntime, 'view'>,
+  extraBlockers?: () => string[],
 ): string[] {
   const reasons: string[] = [];
   const jobs = executor.unfinished().length;
@@ -105,6 +106,9 @@ export function oilSwitchBlockers(
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get()) {
     const native = (db.prepare('SELECT COUNT(*) AS count FROM native_spread_rules WHERE ended=0').get() as { count: number }).count;
     if (native) reasons.push(`有 ${native} 条原生跨所套利规则未结束（它们用这些执行账户下单）`);
+  }
+  if (extraBlockers) {
+    for (const reason of extraBlockers()) reasons.push(reason);
   }
   return reasons;
 }

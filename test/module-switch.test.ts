@@ -41,11 +41,11 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
 
 test('开关计划：有配置块的模块进出 disabledModules，默认开启的功能写 false 或删掉键；没变化不算改动', () => {
   const config = { ...base, monitor: { anthropic: {} }, asset: {}, varLighter: false };
-  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', crossex: 'absent', ondo: 'absent', news: 'on', varScreener: 'on' });
+  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', crossex: 'absent', ondo: 'absent', asterWick: 'absent', news: 'on', varScreener: 'on' });
   const off = planModuleSwitch(config, { asset: false, monitor: false, news: false });
   assert.deepEqual(off.config, { ...config, news: false, disabledModules: ['monitor', 'asset'] }, '按模块固定顺序写，其余键原样保留');
   assert.equal(changesText(off.changes), '关闭行情监控、资产账本、快讯与异动行情');
-  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', crossex: 'absent', ondo: 'absent', news: 'off', varScreener: 'on' });
+  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', crossex: 'absent', ondo: 'absent', asterWick: 'absent', news: 'off', varScreener: 'on' });
   assert.ok(parseServiceConfig(off.config), '写出的配置通过服务的解析');
   const back = planModuleSwitch(off.config, { monitor: true, asset: true, news: true, varScreener: false });
   assert.deepEqual(back.config, { ...config, varScreener: false });

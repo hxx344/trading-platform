@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { Venue } from '../../src/contracts.ts';
-import type { DepthLevel, NativeLegDetail, NativeSpreadDetails } from '../../src/native-spread/details.ts';
+import type { DepthLevel, NativeLegDetail, NativeSpreadDetails as NativeSpreadDetailsView } from '../../src/native-spread/details.ts';
 import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
@@ -180,7 +180,7 @@ function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
   </article>;
 }
 
-export function NativeSpreadDetails({
+export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   symbol,
   longVenue,
   shortVenue,
@@ -216,7 +216,7 @@ export function NativeSpreadDetails({
     ? `/api/native-spread/details?symbol=${encodeURIComponent(activeSym)}&longVenue=${encodeURIComponent(longVenue)}&shortVenue=${encodeURIComponent(shortVenue)}${debouncedQty ? `&quantity=${encodeURIComponent(debouncedQty)}` : ''}`
     : null;
 
-  const res = useLiveResource<NativeSpreadDetails>(queryUrl ?? '/api/native-spread/details', {
+  const res = useLiveResource<NativeSpreadDetailsView>(queryUrl ?? '/api/native-spread/details', {
     intervalMs: 5_000,
     timeoutMs: 18_000,
     enabled: queryUrl !== null,
@@ -295,4 +295,4 @@ export function NativeSpreadDetails({
       </div>
     </> : null}
   </section>;
-}
+});

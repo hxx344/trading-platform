@@ -30,6 +30,9 @@ import {
   APYX_READ_TIMEOUT_MS,
   APYX_REFRESH_PATH,
   APYX_SNAPSHOT_PATH,
+  apyxHistoryRetention,
+  apyxRetention,
+  apyxStaleAfterMs,
   fmtAge,
   fmtBps,
   fmtCompactAmount,
@@ -50,7 +53,7 @@ import {
 } from './apyx-form.ts';
 import { clock } from './labels.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 function CurvePoolCard({ pool }: { pool: CurvePoolMetrics }) {
   const quoteLow = pool.quoteSharePct !== null && pool.quoteSharePct < 15;
@@ -131,6 +134,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     intervalMs: APYX_POLL_MS,
     timeoutMs: APYX_READ_TIMEOUT_MS,
     parse: parseApyxSnapshot,
+    retain: apyxRetention,
     onExpired,
   });
 
@@ -139,6 +143,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     timeoutMs: APYX_READ_TIMEOUT_MS,
     enabled: tab === 'monitor',
     parse: parseApyxHistory,
+    retain: apyxHistoryRetention,
     onExpired,
   });
 
@@ -147,6 +152,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     timeoutMs: 10_000,
     onExpired,
   });
+  const now = useCoarseNow(10_000, live.receivedAt);
 
   const handleRefresh = useCallback(async () => {
     if (refreshing) return;
@@ -194,7 +200,10 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
 
   const snap = live.data;
   const execState = execLive.data;
-  const now = Date.now();
+  const localStale = snap !== null && live.receivedAt !== null && now - live.receivedAt > apyxStaleAfterMs(snap);
+  const isSnapshotStale = Boolean(snap?.stale || localStale);
+  const syncingCached = live.cached === true && live.status === 'loading' && !live.error;
+  const showCachedSyncBanner = syncingCached && (live.receivedAt === null || now - live.receivedAt > APYX_POLL_MS);
   const zone = zoneMeta(snap?.ratios.zone ?? 'unknown');
   const maxMorphoUtil = snap
     ? snap.morpho.markets.reduce<number | null>(
@@ -220,7 +229,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             </span>
           ) : null}
           {snap ? <>
-            <span className={`apyx-pill ${snap.sources.rpc.ok && !snap.stale ? 'ok' : 'err'}`}>
+            <span className={`apyx-pill ${!snap.sources.rpc.ok || isSnapshotStale || live.status === 'offline' || live.error ? 'err' : syncingCached ? 'warn' : 'ok'}`}>
               ETH RPC {snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}
             </span>
             <span className={`apyx-pill ${snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok'}`}>
@@ -288,8 +297,13 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     ) : snap ? <>
 
     {live.error ? <p className="panel-note err">页面轮询失败：{live.error.message}（停留在 {clock(live.receivedAt)}）</p> : null}
+    {!live.error && live.status === 'offline' ? (
+      <p className="panel-note err">网络离线（当前展示 {clock(live.receivedAt)} 缓存）</p>
+    ) : showCachedSyncBanner ? (
+      <p className="panel-note">正在后台同步最新链上快照（当前展示 {clock(live.receivedAt)} 缓存）…</p>
+    ) : null}
     {refreshNote ? <p className="panel-note">{refreshNote}</p> : null}
-    {snap.stale ? <p className="panel-note err">链上快照已过期（最近成功：{fmtAge(snap.sources.rpc.at, now)}），请核查 RPC 状态或稍后重试。</p> : null}
+    {isSnapshotStale ? <p className="panel-note err">链上快照已过期（最近成功：{fmtAge(snap.sources.rpc.at, now)}），请核查 RPC 状态或稍后重试。</p> : null}
     {snap.sources.rpc.error ? <p className="panel-note err">ETH RPC 异常：{snap.sources.rpc.error}</p> : null}
     {snap.sources.morpho.error ? <p className="panel-note">Morpho 提示：{snap.sources.morpho.error}</p> : null}
     {snap.sources.strc.error ? <p className="panel-note">STRC 对照提示：{snap.sources.strc.error}</p> : null}

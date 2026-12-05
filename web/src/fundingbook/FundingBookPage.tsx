@@ -3,12 +3,13 @@
 // 第一期不读账户、不下单。工作台没有对应页面，骨架与部件沿用 Var/Lighter 价差页（wb-heading、panel、callout、vl-*）。
 import '../varlighter/varlighter.css';
 import './fundingbook.css';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoaderCircle, Play, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { clock } from '../labels.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { fundingBookRetention, invalidateFundingBookDisplay, useLiveResource } from '../use-live-resource.ts';
 import { Badge, EquityChart, Metric, useWrite } from '../varlighter/parts.tsx';
 import type { RoundView, StateView } from '../../../src/fundingbook/views.ts';
 import {
@@ -18,12 +19,36 @@ import {
 
 const STATE_PATH = `${FUNDINGBOOK_BASE}/state`;
 type Write = ReturnType<typeof useWrite>;
-type Changed = () => Promise<void>;
+type ApplyWrite = (send: () => Promise<unknown>) => Promise<StateView>;
 
 export function FundingBookPage({ tab, onExpired }: { tab: FundingBookTab; onExpired: () => void }) {
-  const live = useLiveResource<StateView>(STATE_PATH, { intervalMs: 5_000, timeoutMs: 10_000, parse: parseState, onExpired });
+  const live = useLiveResource<StateView>(STATE_PATH, { intervalMs: 5_000, timeoutMs: 10_000, parse: parseState, retain: fundingBookRetention, onExpired });
   const { data, error, status, receivedAt } = live;
   const write = useWrite();
+  const mountedRef = useRef(true);
+  const pendingWritesRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pendingWritesRef.current > 0) invalidateFundingBookDisplay(null);
+    };
+  }, []);
+  const applyWrite = useCallback<ApplyWrite>(async send => {
+    pendingWritesRef.current += 1;
+    try {
+      const next = parseState(await send());
+      if (mountedRef.current) live.commit(next);
+      else invalidateFundingBookDisplay(null, true);
+      return next;
+    } catch (failure) {
+      if (mountedRef.current) void live.refresh();
+      else invalidateFundingBookDisplay(null, true);
+      throw failure;
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+    }
+  }, [live]);
   const hint = data ? notice(data) : null;
   return <div className="vl-page" data-fundingbook>
     <header className="wb-heading"><div><h1>资金费组合</h1>
@@ -33,14 +58,19 @@ export function FundingBookPage({ tab, onExpired }: { tab: FundingBookTab; onExp
       {FUNDINGBOOK_TABS.map(item => <a key={item.id} href={fundingBookHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
     </nav> : null}
     {error && data ? <p className="vl-note err" role="status">刷新失败：{error.message}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
+    {!error && data && status === 'offline' ? (
+      <p className="vl-note err" role="status">网络离线（当前展示 {clock(receivedAt)} 缓存）</p>
+    ) : !error && data && live.cached && status === 'loading' ? (
+      <p className="vl-note" role="status">正在后台同步最新状态（当前展示 {clock(receivedAt)} 缓存）…</p>
+    ) : null}
     {write.message ? <Callout tone={write.message.tone} action={{ label: '知道了', onClick: write.clear }}>{write.message.text}</Callout> : null}
     {hint && (tab !== 'settings' || data?.recovery.settings || data?.recovery.book) ? <Callout tone={hint.tone}>{hint.text}</Callout> : null}
     {!data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取资金费组合模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : tab === 'overview' ? <Overview view={data} />
-        : tab === 'plan' ? <PlanTab view={data} write={write} onChanged={live.refresh} onExpired={onExpired} />
-          : tab === 'paper' ? <PaperTab view={data} write={write} onChanged={live.refresh} />
-            : <SettingsTab view={data} write={write} onChanged={live.refresh} />}
+        : tab === 'plan' ? <PlanTab view={data} write={write} onWrite={applyWrite} onExpired={onExpired} />
+          : tab === 'paper' ? <PaperTab view={data} write={write} onWrite={applyWrite} />
+            : <SettingsTab view={data} write={write} onWrite={applyWrite} />}
   </div>;
 }
 
@@ -142,13 +172,13 @@ function Steps({ round }: { round: RoundView }) {
     </tr>)}</tbody></table></div>;
 }
 
-function PlanTab({ view, write, onChanged, onExpired }: { view: StateView; write: Write; onChanged: Changed; onExpired: () => void }) {
+function PlanTab({ view, write, onWrite, onExpired }: { view: StateView; write: Write; onWrite: ApplyWrite; onExpired: () => void }) {
   const [picked, setPicked] = useState<number | null>(null);
   const latest = view.round;
   const chosen = picked !== null && picked !== latest?.id ? picked : null;
   const detail = useLiveResource<RoundView>(`${FUNDINGBOOK_BASE}/round?id=${chosen ?? 0}`, { intervalMs: null, enabled: chosen !== null, onExpired });
   const shown = chosen === null ? latest : detail.data;
-  const plan = () => { void write.run('plan', () => api(`${FUNDINGBOOK_BASE}/plan`, { body: {} }), () => { setPicked(null); void onChanged(); return '已排入下一轮规划，这一遍采集结束后开始'; }); };
+  const plan = () => { void write.run('plan', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/plan`, { body: {} })), () => { setPicked(null); return '已排入下一轮规划，这一遍采集结束后开始'; }); };
   return <>
     <section className="panel" aria-label="路径规划">
       <div className="panel-heading"><h2>{chosen !== null ? '历史规划' : '路径规划'}{shown ? ` · 第 ${shown.id} 轮` : ''}</h2><span className="muted">{shown ? `${stamp(shown.at)} · ${shown.applied ? '已记入模拟盘' : '只出规划，模拟盘未动'}` : ''}</span></div>
@@ -184,7 +214,7 @@ function PlanTab({ view, write, onChanged, onExpired }: { view: StateView; write
   </>;
 }
 
-function PaperTab({ view, write, onChanged }: { view: StateView; write: Write; onChanged: Changed }) {
+function PaperTab({ view, write, onWrite }: { view: StateView; write: Write; onWrite: ApplyWrite }) {
   const dialog = useDialogGuard();
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -195,7 +225,7 @@ function PaperTab({ view, write, onChanged }: { view: StateView; write: Write; o
     if (writeBusyRef.current !== null) return;
     if (!await dialog.confirm(resetConfirmText(view), { title: '重置模拟盘', confirmLabel: '确认重置', tone: 'danger' })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null || viewRef.current.book?.startedAt !== book?.startedAt || viewRef.current.recovery.book !== view.recovery.book) return;
-    void write.run('reset', () => api(`${FUNDINGBOOK_BASE}/paper/reset`, { body: { confirm: true } }), () => { void onChanged(); return '模拟账本与规划记录已重置'; });
+    void write.run('reset', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/paper/reset`, { body: { confirm: true } })), () => '模拟账本与规划记录已重置');
   };
   const profit = book && book.equity !== null ? book.equity - book.initialCapital : null;
   const days = book ? (view.checkedAt - book.startedAt) / 86_400_000 : 0;
@@ -241,7 +271,7 @@ function PaperTab({ view, write, onChanged }: { view: StateView; write: Write; o
   </>;
 }
 
-function SettingsTab({ view, write, onChanged }: { view: StateView; write: Write; onChanged: Changed }) {
+function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; onWrite: ApplyWrite }) {
   const dialog = useDialogGuard();
   const [form, setForm] = useState<SettingsForm>(() => settingsForm(view.settings));
   const [touched, setTouched] = useState(false);
@@ -262,7 +292,7 @@ function SettingsTab({ view, write, onChanged }: { view: StateView; write: Write
     if (recovering && !await dialog.confirm('将用表单中的整份参数替换不可用的参数记录。模拟持仓、现金与规划历史保留。', { title: '恢复参数', confirmLabel: '确认保存', tone: 'danger' })) return;
     if (!dialog.isAlive()) return;
     const body = recovering ? { confirm: true, settings: request.body } : request.body;
-    void write.run('settings', () => api(`${FUNDINGBOOK_BASE}/settings`, { body }), () => { setForm(settingsForm(request.body)); setTouched(false); void onChanged(); return recovering ? '已保存恢复参数' : request.body.enabled ? '参数已保存，下一轮规划起生效' : '参数已保存；模块未启用'; });
+    void write.run('settings', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/settings`, { body })), () => { setForm(settingsForm(request.body)); setTouched(false); return recovering ? '已保存恢复参数' : request.body.enabled ? '参数已保存，下一轮规划起生效' : '参数已保存；模块未启用'; });
   };
   return <section className="panel" aria-label="参数">
     <div className="panel-heading"><h2>参数</h2><span className="muted">{view.recovery.settings ? '以下为恢复草稿，请逐项核对后保存' : '保存整份，下一轮规划起生效'}</span></div>

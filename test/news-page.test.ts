@@ -49,3 +49,16 @@ test('路由与侧栏：#/news 在「市场与机会」行情监控之后', () =
   const market = workspaceGroups(new Set(['monitor', 'news', 'pairs'])).find(group => group.id === 'market');
   assert.deepEqual(market?.entries, ['monitor', 'news']);
 });
+
+test('缓存快照时间锚定：Flash 与 Moves 保留快照的时间与异常文案不依赖瞬时时钟', () => {
+  const retainedFlash = parseFlash(flash({ state: 'retrying', closeCode: 1006 }, { at: T0, error: '补读超时' }));
+  assert.equal(connectionText(retainedFlash, T0 + 15_000).tone, 'warn');
+  assert.match(restProblem(retainedFlash) ?? '', /显示的是此前读到的内容/);
+
+  const retainedMoves = parseMoves({
+    channels: [{ key: 'oi', name: 'OI价格异动', at: T0, error: null }, { key: 'major', name: '大幅波动', at: null, error: '429' }],
+    loading: false,
+    items: [item({ channels: ['oi'] })],
+  });
+  assert.equal(movesProblem(retainedMoves), '大幅波动读取失败：429');
+});

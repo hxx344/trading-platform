@@ -1,13 +1,30 @@
 // Pure helpers for the Deribit IV monitor tab (#/options/iv), kept free of DOM imports for unit tests.
+import type { DisplayRetention } from './live-resource.ts';
 import type {
   IvAlertConfig, IvAlertHistoryRow, IvCandidate, IvCandidateBucket, IvCurrency,
-  IvHistoryPoint, IvRegime, IvTermPoint, IvTermShape, IvWindow,
+  IvHistoryPoint, IvMonitorView, IvRegime, IvTermPoint, IvTermShape, IvWindow,
 } from './options-iv-types.ts';
 
 export const IV_ALERTS_PATH = '/api/options/iv/alerts';
 export const IV_ALERTS_TEST_PATH = '/api/options/iv/alerts/test';
+export const IV_STALE_FALLBACK_MS = 180_000;
 export const ivPath = (currency: IvCurrency, window: IvWindow): string =>
   `/api/options/iv?currency=${encodeURIComponent(currency)}&window=${encodeURIComponent(window)}`;
+
+export const optionsIvRetention: DisplayRetention<IvMonitorView> = {
+  history: true,
+  fresh(view, now) {
+    const receivedAt = view.detail.receivedAt;
+    const staleMs = Number.isFinite(view.staleSeconds) && view.staleSeconds > 0
+      ? view.staleSeconds * 1000
+      : IV_STALE_FALLBACK_MS;
+    return !view.detail.stale
+      && view.detail.errors.length === 0
+      && receivedAt !== null
+      && receivedAt <= now
+      && now < receivedAt + staleMs;
+  },
+};
 
 export const IV_WINDOW_OPTIONS: readonly { value: IvWindow; label: string }[] = [
   { value: '7d', label: '7天' },

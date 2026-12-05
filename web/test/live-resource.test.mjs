@@ -1,8 +1,23 @@
 // The shared read layer's hidden-page rules (web/src/live-resource.ts): reads pause in a hidden tab unless a subscriber
 // asks for background reads, as the 系统更新 button does while it follows an update (docs/update.md).
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createResourceStore } from '../src/live-resource.ts';
+import {
+  FUNDINGBOOK_STALE_MS,
+  MOVES_STALE_MS,
+  attachCoarseClock,
+  fundingBookRetention,
+  isApyxKey,
+  isFundingBookKey,
+  isNewsKey,
+  isOptionsIvKey,
+  isVarScreenerKey,
+  movesRetention,
+  newsRetention,
+} from '../src/use-live-resource.ts';
 
 function fakeEnvironment() {
   let now = 0, hidden = false, online = true, nextId = 0;
@@ -263,4 +278,299 @@ test('例行轮询保留就绪状态，未完成的读取不延长上次快照�
   store.subscribe('/a', source, value => snapshots.push(value));
   assert.equal(last().status, 'loading');
   assert.equal(last().data, null);
+});
+
+test('失效谓词覆盖全部公开/纸面复用路径，且不误伤告警或写操作接口', () => {
+  assert.equal(isVarScreenerKey('/api/var-screener'), true);
+  assert.equal(isVarScreenerKey('/api/var-screener/funding-stats?window=24h'), true);
+  assert.equal(isVarScreenerKey('/api/var-screener-other'), false);
+
+  assert.equal(isApyxKey('/api/apyx'), true);
+  assert.equal(isApyxKey('/api/apyx/history'), true);
+  assert.equal(isApyxKey('/api/apyx/history?range=7d'), true);
+  assert.equal(isApyxKey('/api/apyx/refresh'), false);
+
+  assert.equal(isOptionsIvKey('/api/options/iv'), true);
+  assert.equal(isOptionsIvKey('/api/options/iv?currency=BTC&window=90d'), true);
+  assert.equal(isOptionsIvKey('/api/options/iv/alerts'), false, '告警配置不纳入 IV 展示缓存失效');
+
+  assert.equal(isNewsKey('/api/news'), true);
+  assert.equal(isNewsKey('/api/news/moves'), true);
+  assert.equal(isNewsKey('/api/monitor/state'), false);
+
+  assert.equal(isFundingBookKey('/api/fundingbook/state'), true);
+  assert.equal(isFundingBookKey('/api/fundingbook/round?id=2'), false);
+});
+
+test('5 处 retain 与失效守卫：有效期内秒开复用、超期后台刷新、停用/401/403/423 清除保留', async () => {
+  const fake = fakeEnvironment();
+  await fake.advance(10_000);
+  const store = createResourceStore(fake.env);
+  let ivCalls = 0, alertCalls = 0, newsCalls = 0, movesCalls = 0;
+
+  const ivSource = {
+    intervalMs: 30_000,
+    retain: { history: true, fresh: (v, now) => v.at <= now && now < v.at + 180_000 },
+    read: async () => ({ at: fake.env.now(), seq: ++ivCalls }),
+  };
+  const alertsSource = {
+    intervalMs: 60_000,
+    read: async () => ({ rev: ++alertCalls }),
+  };
+
+  let lastIv = null, lastAlert = null;
+  const leaveIv = store.subscribe('/api/options/iv?currency=BTC&window=90d', ivSource, s => { lastIv = s; });
+  const leaveAlerts = store.subscribe('/api/options/iv/alerts', alertsSource, s => { lastAlert = s; });
+  await fake.settle();
+  assert.equal(lastIv.status, 'ready');
+  assert.equal(lastAlert.status, 'ready');
+  leaveIv();
+  leaveAlerts();
+
+  // 10s 内切回 IV 秒开免重复请求；告警无 retain 必须重新请求。
+  await fake.advance(10_000);
+  const leaveIv2 = store.subscribe('/api/options/iv?currency=BTC&window=90d', ivSource, s => { lastIv = s; });
+  const leaveAlerts2 = store.subscribe('/api/options/iv/alerts', alertsSource, s => { lastAlert = s; });
+  assert.equal(ivCalls, 1);
+  assert.equal(lastIv.cached, true);
+  assert.equal(lastIv.status, 'ready');
+  assert.equal(lastAlert.data, null, '告警配置严禁跨切页缓存复用');
+  await fake.settle();
+  assert.equal(alertCalls, 2);
+  leaveIv2();
+  leaveAlerts2();
+
+  // 423 / 模块关闭仅作废 IV 展示缓存，不影响非 retain 或 /alerts 在留存上的独立性；
+  // 再验证 news / moves 保留与 404/403/401 失效。
+  store.invalidate(isOptionsIvKey, Object.assign(new Error('模块关闭'), { status: 404 }));
+  const leaveIv3 = store.subscribe('/api/options/iv?currency=BTC&window=90d', ivSource, s => { lastIv = s; });
+  assert.equal(lastIv.data, null, '停用失效后切回不展示旧 IV 快照');
+  await fake.settle();
+  leaveIv3();
+
+  const newsSource = {
+    intervalMs: 2_000,
+    retain: newsRetention,
+    read: async () => ({
+      connection: { state: 'open', since: fake.env.now() - 5_000, lastPushAt: fake.env.now(), closeCode: null, reconnects: 0 },
+      rest: { at: fake.env.now(), error: null },
+      items: [{ no: ++newsCalls }],
+    }),
+  };
+  const movesSource = {
+    intervalMs: 5_000,
+    retain: movesRetention,
+    read: async () => ({
+      channels: [{ key: 'oi', name: 'OI', at: fake.env.now(), error: null }],
+      loading: false,
+      items: [{ no: ++movesCalls }],
+    }),
+  };
+
+  let lastNews = null, lastMoves = null;
+  const lNews = store.subscribe('/api/news', newsSource, s => { lastNews = s; });
+  const lMoves = store.subscribe('/api/news/moves', movesSource, s => { lastMoves = s; });
+  await fake.settle();
+  lNews();
+  lMoves();
+
+  // 超过各自轮询间隔后切回：立即显示旧快照同时后台重读
+  await fake.advance(6_000);
+  const newsHistory = [], movesHistory = [];
+  const lNews2 = store.subscribe('/api/news', newsSource, s => newsHistory.push(s));
+  const lMoves2 = store.subscribe('/api/news/moves', movesSource, s => movesHistory.push(s));
+  assert.equal(newsHistory[0].cached, true);
+  assert.equal(newsHistory[0].status, 'loading');
+  assert.equal(newsHistory[0].data.items[0].no, 1);
+  assert.equal(movesHistory[0].cached, true);
+  assert.equal(movesHistory[0].status, 'loading');
+  assert.equal(movesHistory[0].data.items[0].no, 1);
+  await fake.settle();
+  assert.equal(newsHistory.at(-1).status, 'ready');
+  assert.equal(newsHistory.at(-1).data.items[0].no, 2);
+  assert.equal(movesHistory.at(-1).status, 'ready');
+  assert.equal(movesHistory.at(-1).data.items[0].no, 2);
+  lNews2();
+  lMoves2();
+
+  // 423 失效同时清空 /api/news 与 /api/news/moves 保留快照
+  store.invalidate(isNewsKey, Object.assign(new Error('已停用'), { status: 423 }));
+  let clearedNews = null, clearedMoves = null;
+  const lNews3 = store.subscribe('/api/news', newsSource, s => { clearedNews = s; });
+  const lMoves3 = store.subscribe('/api/news/moves', movesSource, s => { clearedMoves = s; });
+  assert.equal(clearedNews.data, null);
+  assert.equal(clearedMoves.data, null);
+  await fake.settle();
+  lNews3();
+  lMoves3();
+});
+
+test('FundingBook 写入后提交与写途中卸载失效：切回绝不回显写前旧规划', async () => {
+  const fake = fakeEnvironment();
+  await fake.advance(10_000);
+  const store = createResourceStore(fake.env);
+  let serverVersion = 1;
+  const makeState = (ver, extra = {}) => ({
+    running: true,
+    settings: { enabled: ver > 1 },
+    venues: [],
+    collect: { done: 0, total: 0, errors: [] },
+    roundError: null,
+    recovery: { settings: null, book: null },
+    solving: false,
+    lastRoundAt: null,
+    nextRoundAt: null,
+    legs: [],
+    risk: null,
+    round: ver === 1 ? { id: 1 } : { id: ver },
+    rounds: [],
+    book: null,
+    checkedAt: fake.env.now(),
+    ...extra,
+  });
+  const source = {
+    intervalMs: 5_000,
+    retain: fundingBookRetention,
+    read: async () => makeState(serverVersion),
+  };
+
+  let snap = null;
+  const leave1 = store.subscribe('/api/fundingbook/state', source, s => { snap = s; });
+  await fake.settle();
+  assert.equal(snap.data.round.id, 1);
+
+  // 1) 在途写入期间执行 commit：直接成为当前值且作废旧读；切走再回拿到新值
+  serverVersion = 2;
+  store.commit('/api/fundingbook/state', makeState(2));
+  assert.equal(snap.data.round.id, 2);
+  leave1();
+  await fake.advance(1_000);
+  const leave2 = store.subscribe('/api/fundingbook/state', source, s => { snap = s; });
+  assert.equal(snap.cached, true);
+  assert.equal(snap.data.round.id, 2, 'commit 后的新规划留在缓存中');
+
+  // 2) 写操作发起后用户立刻切走（先触发 leave1 记入旧快照，随后卸载清理调用 invalidate）
+  leave2();
+  store.invalidate(isFundingBookKey, null, true);
+  await fake.advance(1_000);
+  serverVersion = 3;
+  let revisited = null;
+  const leave3 = store.subscribe('/api/fundingbook/state', source, s => { revisited = s; });
+  assert.equal(revisited.data, null, '写途中卸载必须作废旧保留，不回闪写前快照');
+  await fake.settle();
+  assert.equal(revisited.data.round.id, 3);
+  leave3();
+
+  // 时钟保护与 solving 边界
+  const now = fake.env.now();
+  assert.equal(fundingBookRetention.fresh(makeState(3, { checkedAt: now }), now), true);
+  assert.equal(fundingBookRetention.fresh(makeState(3, { solving: true, checkedAt: now }), now), false);
+  assert.equal(fundingBookRetention.fresh(makeState(3, { checkedAt: now + 1 }), now), false);
+  assert.equal(fundingBookRetention.fresh(makeState(3, { checkedAt: now - FUNDINGBOOK_STALE_MS }), now), false);
+  assert.equal(MOVES_STALE_MS, 90_000);
+});
+
+test('newsRetention 与 movesRetention：WS 断开、REST 异常、频道加载与时钟保护边界', () => {
+  const T0 = 1_775_386_000_000;
+  const flash = (connection = {}, rest = { at: T0, error: null }) => ({
+    connection: { state: 'open', since: T0 - 5_000, lastPushAt: T0, closeCode: null, reconnects: 0, ...connection },
+    rest,
+    items: [],
+  });
+  assert.equal(newsRetention.history, true);
+  assert.equal(newsRetention.fresh(flash(), T0 + 1_000), true);
+  assert.equal(newsRetention.fresh(flash(), T0 - 1), false, '本机时钟落后于 REST 时间时过期');
+  assert.equal(newsRetention.fresh(flash({ state: 'retrying' }), T0 + 1_000), false);
+  assert.equal(newsRetention.fresh(flash({}, { at: null, error: null }), T0 + 1_000), false);
+  assert.equal(newsRetention.fresh(flash({}, { at: T0, error: '503' }), T0 + 1_000), false);
+  assert.equal(newsRetention.fresh(flash({ lastPushAt: T0 + 5_000 }), T0 + 1_000), false);
+
+  const moves = (extra = {}) => ({
+    channels: [{ key: 'oi', name: 'OI价格异动', at: T0, error: null }],
+    loading: false,
+    items: [],
+    ...extra,
+  });
+  assert.equal(movesRetention.history, true);
+  assert.equal(movesRetention.fresh(moves(), T0 + 10_000), true);
+  assert.equal(movesRetention.fresh(moves(), T0 + MOVES_STALE_MS), false);
+  assert.equal(movesRetention.fresh(moves(), T0 - 1), false);
+  assert.equal(movesRetention.fresh(moves({ loading: true }), T0 + 1_000), false);
+  assert.equal(movesRetention.fresh(moves({ channels: [] }), T0 + 1_000), false);
+  assert.equal(movesRetention.fresh(moves({ channels: [{ key: 'oi', name: 'OI', at: T0, error: 'timeout' }] }), T0 + 1_000), false);
+});
+
+test('attachCoarseClock：隐藏标签页停止定时器，切回前台立即同步并重装周期，卸载完整清理', () => {
+  let now = 1_000, hidden = false, nextId = 0, unlistenCount = 0;
+  const timers = new Map();
+  let onVis = () => {}, onPage = () => {};
+  const ticks = [];
+  const detach = attachCoarseClock(10_000, v => ticks.push(v), {
+    now: () => now,
+    hidden: () => hidden,
+    setTimer: (cb, ms) => { const id = ++nextId; timers.set(id, { cb, ms }); return id; },
+    clearTimer: id => { timers.delete(id); },
+    listen: (v, p) => { onVis = v; onPage = p; return () => { unlistenCount++; }; },
+  });
+
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 10_000);
+  now += 10_000;
+  [...timers.values()][0].cb();
+  assert.deepEqual(ticks, [11_000]);
+
+  // 切到后台标签页：必须立即清除定时器，不再后台空转
+  hidden = true;
+  onVis();
+  assert.equal(timers.size, 0, 'document.hidden=true 时必须清除 interval');
+
+  // 回到前台：立刻同步时钟并重新挂载 interval
+  now += 25_000;
+  hidden = false;
+  onVis();
+  assert.deepEqual(ticks, [11_000, 36_000]);
+  assert.equal(timers.size, 1);
+
+  // pageshow（非隐藏）也同步并重置间隔
+  now += 5_000;
+  onPage();
+  assert.deepEqual(ticks, [11_000, 36_000, 41_000]);
+  assert.equal(timers.size, 1);
+
+  // 卸载清理定时器与全部监听器
+  detach();
+  assert.equal(timers.size, 0);
+  assert.equal(unlistenCount, 1);
+});
+
+test('useLiveResource 返回值在快照未变时经 useMemo 保持稳定引用（源码契约）', () => {
+  const src = readFileSync(join(import.meta.dirname, '../src/use-live-resource.ts'), 'utf8');
+  assert.match(src, /const INITIAL_LOADING:/);
+  assert.match(src, /const INITIAL_PAUSED:/);
+  assert.match(src, /return useMemo\(\(\) => \(\{ \.\.\.snapshot, refresh, commit \}\), \[snapshot, refresh, commit\]\);/);
+});
+
+test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持仓/盘口严禁加 retain', () => {
+  const srcDir = join(import.meta.dirname, '../src');
+  const app = readFileSync(join(srcDir, 'App.tsx'), 'utf8');
+  for (const page of ['AssetPositions', 'ApyxPage', 'StatusPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage']) {
+    assert.match(app, new RegExp(`memo\\(m\\.${page}\\)`), `App.tsx 须用 memo 包裹 ${page}`);
+  }
+  for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'OndoPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
+    assert.doesNotMatch(app, new RegExp(`memo\\([^)]*${desk}`), `交易台/实时页 ${desk} 严禁裸加 memo`);
+  }
+  const ap = readFileSync(join(srcDir, 'AssetPositions.tsx'), 'utf8');
+  assert.equal(/\bretain\b/.test(ap), false, '实盘持仓页严禁启用 retain');
+  assert.equal(/\bDate\.now\(\)/.test(ap), false, 'AssetPositions 不得在渲染期调 Date.now()');
+  const rt = readFileSync(join(srcDir, 'ReadTokenSettings.tsx'), 'utf8');
+  assert.equal(/\bDate\.now\(\)/.test(rt), false, 'ReadTokenSettings 不得在渲染期调 Date.now()');
+  const nd = readFileSync(join(srcDir, 'NativeSpreadDetails.tsx'), 'utf8');
+  assert.equal(/\bretain\b/.test(nd), false, '双边盘口详情严禁启用 retain');
+  assert.match(nd, /export const NativeSpreadDetails = memo\(/);
+  const ondo = readFileSync(join(srcDir, 'ondo/OndoPage.tsx'), 'utf8');
+  assert.equal(/\bretain\b/.test(ondo), false, 'Ondo 挂单状态严禁启用 retain');
+  assert.match(ondo, /memo\(OndoRewards\)/);
+  const iv = readFileSync(join(srcDir, 'OptionsIv.tsx'), 'utf8');
+  assert.match(iv, /useLiveResource<IvAlertsView>\(IV_ALERTS_PATH,\s*\{[^}]*\}\)/);
+  assert.doesNotMatch(iv, /IV_ALERTS_PATH[^}]*retain/);
 });

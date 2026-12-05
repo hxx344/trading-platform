@@ -7,6 +7,7 @@ import type {
   ApyxSamplePoint,
   ApyxSnapshotView,
 } from '../../src/apyx/model.ts';
+import type { DisplayRetention } from './live-resource.ts';
 import { fixedAxis, niceAxis } from './svg-plot-geometry.ts';
 
 export const APYX_SNAPSHOT_PATH = '/api/apyx';
@@ -16,6 +17,34 @@ export const APYX_POLL_MS = 15_000;
 export const APYX_HISTORY_POLL_MS = 60_000;
 export const APYX_READ_TIMEOUT_MS = 12_000;
 export const APYX_SAMPLE_GAP_MS = 30 * 60_000;
+export const APYX_STALE_FALLBACK_MS = 180_000;
+export const APYX_HISTORY_STALE_MS = 180_000;
+
+export const apyxStaleAfterMs = (view: Pick<ApyxSnapshotView, 'staleAfterMs'>): number =>
+  Number.isFinite(view.staleAfterMs) && view.staleAfterMs > 0 ? view.staleAfterMs : APYX_STALE_FALLBACK_MS;
+
+export const apyxRetention: DisplayRetention<ApyxSnapshotView> = {
+  history: true,
+  fresh(view, now) {
+    const at = view.sources.rpc.at;
+    return !view.stale
+      && view.sources.rpc.ok
+      && !view.sources.rpc.error
+      && at !== null
+      && at <= now
+      && now < at + apyxStaleAfterMs(view);
+  },
+};
+
+export const apyxHistoryRetention: DisplayRetention<ApyxHistoryView> = {
+  history: true,
+  fresh(view, now) {
+    return !view.storage.degraded
+      && !view.storage.error
+      && view.generatedAt <= now
+      && now < view.generatedAt + APYX_HISTORY_STALE_MS;
+  },
+};
 
 export type ApyxChartTab = 'ratios' | 'prices' | 'morpho';
 

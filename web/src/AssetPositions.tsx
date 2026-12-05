@@ -9,7 +9,7 @@ import './positions.css';
 import { memo, useState } from 'react';
 import { ArrowUpRight, ChevronDown, CircleAlert, LoaderCircle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Callout, StatePanel } from './StateViews.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import { ApiError } from './api.ts';
 import { amount, beijingTime } from './positions-format.ts';
 import type { HubPositions, Position, PositionsAccount, PositionsScope, PositionsStatus } from '../../src/asset/positions-types.ts';
@@ -61,13 +61,13 @@ const ScopePositions = memo(function ScopePositions({ scope, stale, now, context
 export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   const live = useLiveResource<HubPositions>(POSITIONS_PATH, { intervalMs: POSITIONS_EVERY_MS, timeoutMs: POSITIONS_READ_TIMEOUT_MS, onExpired });
   const [filters, setFilters] = useState<Filters>({ exchange: '', account: '' });
+  const now = useCoarseNow(20_000, live.receivedAt);
   const { data, status } = live;
   if (live.error instanceof ApiError && live.error.status === 404) return <StatePanel kind="empty" title="本服务没有配置资产账本" detail="在「设置」页「从工作台导入」启用资产账本后，这里显示各交易所账户的持仓。" />;
   const offline = status === 'offline';
   const reading = status === 'loading';
   const error = offline ? '网络已断开，恢复连接后自动更新。' : live.error?.message;
   const changeFilter = (key: keyof Filters, value: string) => setFilters({ ...filters, [key]: value, ...(key === 'exchange' ? { account: '' } : {}) });
-  const now = Date.now();
   const stale = offline || status === 'paused' || !!error || !!data && oldTime(data.generatedAt, now);
   const exchanges = data?.exchanges ?? [];
   const exchangeOptions = exchanges.map(exchange => [exchange.id, exchange.name] as const);

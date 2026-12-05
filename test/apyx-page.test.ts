@@ -14,6 +14,10 @@ import { DEFAULT_APYX_EXEC_CONFIG, validateApyxExecConfig } from '../src/apyx/ex
 import { configToDraft, validateConfigDraft } from '../web/src/apyx-exec-form.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import {
+  APYX_HISTORY_STALE_MS,
+  apyxHistoryRetention,
+  apyxRetention,
+  apyxStaleAfterMs,
   buildMorphoPlotData,
   buildPricePlotData,
   buildRatioPlotData,
@@ -26,6 +30,7 @@ import {
   sampleGapThresholdMs,
   zoneMeta,
 } from '../web/src/apyx-form.ts';
+import { createResourceStore } from '../web/src/live-resource.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
@@ -290,4 +295,127 @@ test('Apyx 四页签路由解析与前后端配置表单校验一致性', () => 
   }
   const badDraft = { ...draft, tiers: [{ discountPct: '7.9', amountUsdc: '500', enabled: true }] };
   assert.equal(validateConfigDraft(badDraft).ok, false);
+});
+
+test('apyxRetention 与 apyxHistoryRetention：时钟保护、过期判定与切页/换代失效', async () => {
+  const T0 = 1_775_386_000_000;
+  const makeSnap = (overrides: Partial<ApyxSnapshotView> = {}): ApyxSnapshotView => ({
+    generatedAt: T0,
+    blockNumber: 1,
+    blockTimestamp: T0,
+    staleAfterMs: 180_000,
+    stale: false,
+    pollIntervalMs: 15_000,
+    activeViewer: true,
+    sources: {
+      rpc: { ok: true, at: T0, error: null, detail: null },
+      morpho: { ok: true, at: T0, error: null, detail: null },
+      strc: { ok: true, at: T0, error: null, detail: null },
+    },
+    storage: {
+      persisted: true, degraded: false, error: null, oracleRounds: 1, sampleCount: 1,
+      backfillState: 'done', oldestOracleAt: T0, latestOracleAt: T0, oldestSampleAt: T0, latestSampleAt: T0,
+    },
+    protocol: {} as ApyxSnapshotView['protocol'],
+    ratios: {} as ApyxSnapshotView['ratios'],
+    reference: APYX_REFERENCE,
+    curves: {} as ApyxSnapshotView['curves'],
+    morpho: { flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1, apyUsdValueUsd: 1 }, markets: [] },
+    strc: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] },
+    ...overrides,
+  });
+
+  const baseSnap = makeSnap();
+  assert.equal(apyxStaleAfterMs(baseSnap), 180_000);
+  assert.equal(apyxStaleAfterMs({ staleAfterMs: 0 }), 180_000);
+  assert.equal(apyxStaleAfterMs({ staleAfterMs: Number.NaN }), 180_000);
+  assert.equal(apyxRetention.history, true);
+  assert.equal(apyxRetention.fresh(baseSnap, T0 + 10_000), true);
+  assert.equal(apyxRetention.fresh(baseSnap, T0 + 180_000), false, '到达 staleAfterMs 即视为过期');
+  assert.equal(apyxRetention.fresh(baseSnap, T0 - 1), false, '本机时钟落后于 rpc.at 时不免检复用');
+  assert.equal(apyxRetention.fresh(makeSnap({ stale: true }), T0 + 1_000), false);
+  assert.equal(apyxRetention.fresh(makeSnap({
+    sources: { ...baseSnap.sources, rpc: { ok: false, at: T0, error: 'rpc down', detail: null } },
+  }), T0 + 1_000), false);
+  assert.equal(apyxRetention.fresh(makeSnap({
+    sources: { ...baseSnap.sources, rpc: { ok: true, at: null, error: null, detail: null } },
+  }), T0 + 1_000), false);
+
+  const hist = sampleHistory(T0);
+  assert.equal(apyxHistoryRetention.history, true);
+  assert.equal(apyxHistoryRetention.fresh(hist, T0 + 30_000), true);
+  assert.equal(apyxHistoryRetention.fresh(hist, T0 - 1), false, '本机时钟落后于 history.generatedAt 时过期');
+  assert.equal(apyxHistoryRetention.fresh(hist, T0 + APYX_HISTORY_STALE_MS), false);
+  assert.equal(apyxHistoryRetention.fresh({ ...hist, storage: { ...hist.storage, degraded: true } }, T0 + 1_000), false);
+  assert.equal(apyxHistoryRetention.fresh({ ...hist, storage: { ...hist.storage, error: 'sqlite err' } }, T0 + 1_000), false);
+
+  let now = T0;
+  let snapReads = 0, histReads = 0;
+  const store = createResourceStore({
+    now: () => now,
+    hidden: () => false,
+    online: () => true,
+    setTimer: cb => setTimeout(cb, 1_000_000),
+    clearTimer: id => clearTimeout(id as ReturnType<typeof setTimeout>),
+    listen: () => () => {},
+  });
+
+  const snapSource = {
+    intervalMs: 15_000,
+    retain: apyxRetention,
+    read: async () => makeSnap({ blockNumber: ++snapReads, sources: { ...baseSnap.sources, rpc: { ok: true, at: now, error: null, detail: null } } }),
+  };
+  const histSource7d = {
+    intervalMs: 60_000,
+    retain: apyxHistoryRetention,
+    read: async () => ({ ...sampleHistory(now), range: '7d' as const, generatedAt: now + (++histReads) * 0 }),
+  };
+
+  let sSnap: { data: ApyxSnapshotView | null; status: string; cached?: boolean } | null = null;
+  let hSnap: { data: ApyxHistoryView | null; status: string; cached?: boolean } | null = null;
+  const leaveS1 = store.subscribe('/api/apyx', snapSource, s => { sSnap = s; });
+  const leaveH1 = store.subscribe('/api/apyx/history?range=7d', histSource7d, s => { hSnap = s; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(snapReads, 1);
+  assert.equal(histReads, 1);
+  leaveS1();
+  leaveH1();
+
+  // 5s 内切回免重读，秒开复用
+  now += 5_000;
+  const leaveS2 = store.subscribe('/api/apyx', snapSource, s => { sSnap = s; });
+  const leaveH2 = store.subscribe('/api/apyx/history?range=7d', histSource7d, s => { hSnap = s; });
+  assert.equal(snapReads, 1);
+  assert.equal(histReads, 1);
+  assert.equal(sSnap!.cached, true);
+  assert.equal(hSnap!.cached, true);
+  leaveS2();
+  leaveH2();
+
+  // 20s 后切回：主快照（15s 周期）立即渲染旧值并后台重读，历史图（60s 周期）仍直接命中复用
+  now += 20_000;
+  const sUpdates: { status: string; cached?: boolean; block: number | null }[] = [];
+  const leaveS3 = store.subscribe('/api/apyx', snapSource, s => { sUpdates.push({ status: s.status, cached: s.cached, block: s.data?.blockNumber ?? null }); });
+  const leaveH3 = store.subscribe('/api/apyx/history?range=7d', histSource7d, s => { hSnap = s; });
+  assert.equal(sUpdates[0]?.cached, true);
+  assert.equal(sUpdates[0]?.status, 'loading');
+  assert.equal(sUpdates[0]?.block, 1);
+  assert.equal(histReads, 1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(snapReads, 2);
+  assert.equal(sUpdates.at(-1)?.block, 2);
+  leaveS3();
+  leaveH3();
+
+  // 停用模块（与 isApyxKey 同谓词）同时清除主快照与各区间历史缓存
+  const matchApyx = (k: string) => k === '/api/apyx' || k === '/api/apyx/history' || k.startsWith('/api/apyx/history?');
+  store.invalidate(matchApyx, new Error('本服务未启用 Apyx 监控模块'));
+  const leaveS4 = store.subscribe('/api/apyx', snapSource, s => { sSnap = s; });
+  const leaveH4 = store.subscribe('/api/apyx/history?range=7d', histSource7d, s => { hSnap = s; });
+  assert.equal(sSnap!.data, null);
+  assert.equal(hSnap!.data, null);
+  leaveS4();
+  leaveH4();
 });

@@ -11,7 +11,10 @@ import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
-import { invalidateMonitorDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource } from './use-live-resource.ts';
+import {
+  invalidateApyxDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
+  invalidateOptionsIvDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource,
+} from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
@@ -23,12 +26,11 @@ const READ_TIMEOUT_MS = 10_000;
 const SIDEBAR_KEY = 'tp:sidebar-collapsed:v1';
 
 // Keep the default pair workspace ready while its first state request is in flight.
-// The shell read below refreshes App every two seconds, and every page with it. Most
-// pages lean on that: a countdown, a task's elapsed time or a preview's expiry is computed while rendering and has no
-// timer of its own. Only the pages that show nothing of the kind are memoized (their props, onExpired, never change);
-// before memoizing another, give each of its time-dependent texts its own timer.
+// The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
+// rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
+// (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
 const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.AssetPage })));
-const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: m.AssetPositions })));
+const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
 const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
 const NewsPage = lazy(() => import('./NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
 const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
@@ -43,12 +45,12 @@ const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: mem
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
 const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
-const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: m.ApyxPage })));
+const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
-const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: m.StatusPage })));
+const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: memo(m.StatusPage) })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
-const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: m.FeishuAlertsPage })));
-const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: m.SettingsPage })));
+const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
+const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
 
 function isStale(read: ResourceSnapshot<unknown>) {
   const old = read.receivedAt !== null && Date.now() - read.receivedAt > 2 * REFRESH_MS + READ_TIMEOUT_MS;
@@ -59,6 +61,14 @@ function isStale(read: ResourceSnapshot<unknown>) {
 function readCollapsed(): boolean {
   try { return localStorage.getItem(SIDEBAR_KEY) === '1'; } catch { return false; }
 }
+
+const RETAINED_MODULES = [
+  { key: 'varScreener', disabledMessage: '本服务没有开启 Var 标的筛选', invalidate: invalidateVarScreenerDisplay },
+  { key: 'apyx', disabledMessage: '本服务未启用 Apyx 监控模块', invalidate: invalidateApyxDisplay },
+  { key: 'optionsIv', disabledMessage: '本服务没有启用期权 IV 监控', invalidate: invalidateOptionsIvDisplay },
+  { key: 'news', disabledMessage: '本服务没有开启 EQN 快讯', invalidate: invalidateNewsDisplay },
+  { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
+] as const;
 
 const ALWAYS: readonly NavEntry[] = ['pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
 const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
@@ -108,20 +118,22 @@ export function App() {
       if (observeMonitor(state.monitor, null)) void revalidateMonitorState();
     } else if (readAccessDenied(error)) observeMonitor(null, error);
   }, [state, status, error, observeMonitor]);
-  const lastVarScreener = useRef<{ enabled: boolean; generation: number } | undefined>(undefined);
+  const lastRetainedModules = useRef<Partial<Record<typeof RETAINED_MODULES[number]['key'], { enabled: boolean; generation: number }>>>({});
   useLayoutEffect(() => {
     if (status === 'ready' && state) {
-      const enabled = Boolean(state.modules.varScreener);
-      const prev = lastVarScreener.current;
-      if (!enabled) {
-        if (prev?.enabled !== false) invalidateVarScreenerDisplay(new ApiError('本服务没有开启 Var 标的筛选', 404));
-      } else if (prev !== undefined && prev.generation !== state.generation) {
-        invalidateVarScreenerDisplay(null, true);
+      for (const mod of RETAINED_MODULES) {
+        const enabled = Boolean(state.modules[mod.key]);
+        const prev = lastRetainedModules.current[mod.key];
+        if (!enabled) {
+          if (prev?.enabled !== false) mod.invalidate(new ApiError(mod.disabledMessage, 404));
+        } else if (prev !== undefined && prev.generation !== state.generation) {
+          mod.invalidate(null, true);
+        }
+        lastRetainedModules.current[mod.key] = { enabled, generation: state.generation };
       }
-      lastVarScreener.current = { enabled, generation: state.generation };
     } else if (readAccessDenied(error)) {
-      invalidateVarScreenerDisplay(error);
-      lastVarScreener.current = undefined;
+      for (const mod of RETAINED_MODULES) mod.invalidate(error);
+      lastRetainedModules.current = {};
     }
   }, [state, status, error]);
   const controlChanged = useCallback(async (market: string, control: MarketScope) => {

@@ -4,7 +4,7 @@
 // - 文案里的「工作台服务器」改为「本服务」；
 // - 页面末尾加「奖励市场盘口与收益模拟」（OndoRewards.tsx）。
 import './ondo.css';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Play, RefreshCw, Save, Square } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
@@ -21,6 +21,7 @@ import { OndoRewards } from './OndoRewards.tsx';
 import { ACCOUNT_WIDE_CONFIRMATION, exitSummary, isOndoStateSnapshot, quoteConfigRequest, quoteStartRequest, quoteStopRequest, type OndoStopRequest } from './quote-form.ts';
 
 const ROOT = '/api/ondo';
+const MemoOndoRewards = memo(OndoRewards);
 export const ONDO_STATE_PATH = `${ROOT}/state`;
 export const ONDO_READ_TIMEOUT_MS = 10_000;
 const HOLDS: Record<string, string> = {
@@ -222,6 +223,11 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
       : <><button className="button secondary" disabled={!dirty || !!busy || !!configError} title={configError || undefined} onClick={() => void save()}>{busy === 'save' ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}保存设置</button>
         {liveSaved ? <button className="button primary" disabled={!!busy || !!startBlock} title={startBlock || undefined} onClick={() => void startLive()}>{busy === 'start' ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}启动实盘挂单</button> : null}</>}
   </div></header>;
+  const mmConfigKey = snapshot?.config ? JSON.stringify(snapshot.config) : null;
+  const stableMmConfig = useMemo(
+    () => (mmConfigKey ? JSON.parse(mmConfigKey) as OndoMmConfig : null),
+    [mmConfigKey],
+  );
   const disabled = active || !!busy;
   return <div className="wb-page">
     <DomainTradeRecovery domain="ondo" onAcknowledged={() => { setActionError(''); void resource.refresh(); }} />
@@ -322,6 +328,6 @@ export function OndoPage({ onExpired }: { onExpired: () => void }) {
           <p className="muted om-form">本服务从密钥文件 secrets.json 的 ondo（keyId、secret）读取，不在页面填写或回显。从工作台迁移时在设置页「从工作台导入」勾选 Ondo 一并导入；自己修改时改密钥文件后重启服务。没有 Key 时只能观察。在 Ondo Perps 的 API 管理页创建，只需交易权限，建议绑定服务器 IP 白名单。</p></section>
       </div>
     </div></>}
-    <OndoRewards mmConfig={snapshot?.config ?? null} onExpired={onExpired} windowMin={rewardWindow} setWindowMin={setRewardWindow} resource={rewards} />
+    <MemoOndoRewards mmConfig={stableMmConfig} onExpired={onExpired} windowMin={rewardWindow} setWindowMin={setRewardWindow} resource={rewards} />
   </div>;
 }

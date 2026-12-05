@@ -3,7 +3,7 @@ import { NewsList } from './NewsList.tsx';
 import { StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import { MOVES_PATH, NEWS_READ_TIMEOUT_MS, channelName, inChannel, matchesQuery, movesProblem, parseMoves, type MovesView } from './news.ts';
-import { useLiveResource } from './use-live-resource.ts';
+import { movesRetention, useLiveResource } from './use-live-resource.ts';
 
 // 行情监控的「异动行情」页签（docs/news.md）：EQN 的价格异动、OI 价格异动、大幅波动、美股重大行情四个频道。
 // 这些频道不在推送里，服务端只在有页面读取时每 15 秒用 REST 轮询，页面每 5 秒读服务端内存。
@@ -12,7 +12,7 @@ import { useLiveResource } from './use-live-resource.ts';
 const REFRESH_MS = 5_000;
 
 export function MovesPanel({ onExpired }: { onExpired: () => void }) {
-  const live = useLiveResource<MovesView>(MOVES_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseMoves, onExpired });
+  const live = useLiveResource<MovesView>(MOVES_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseMoves, retain: movesRetention, onExpired });
   const [channel, setChannel] = useState('all');
   const [query, setQuery] = useState('');
   const deferred = useDeferredValue(query);
@@ -23,6 +23,11 @@ export function MovesPanel({ onExpired }: { onExpired: () => void }) {
   const now = receivedAt ?? Date.now();
   return <div className="moves-desk" data-moves>
     {error ? <p className="notice error" role="alert">刷新失败：{error.message}（停留在 {clock(receivedAt)}）</p> : null}
+    {!error && status === 'offline' ? (
+      <p className="notice error" role="alert">网络离线（当前展示 {clock(receivedAt)} 缓存）</p>
+    ) : !error && live.cached && status === 'loading' ? (
+      <p className="notice" role="status">正在后台同步最新异动行情（当前展示 {clock(receivedAt)} 缓存）…</p>
+    ) : null}
     {problem ? <p className="notice error" role="alert">{problem}</p> : null}
     <section className="table-panel">
       <div className="section-heading"><h1>异动行情</h1><span>EQN 监控频道 · 每 15 秒更新</span></div>

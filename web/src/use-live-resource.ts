@@ -1,8 +1,10 @@
 // 改编自 project-aggregation 工作台 src/use-live-resource.ts（提交 056e9c3）：请求层换成本服务的 api.ts；增加 background。
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { createResourceStore, monitorGenerationChanged, readAccessDenied, type DisplayRetention, type ResourceSnapshot, type Subscription } from './live-resource.ts';
+import type { FlashView, MovesView } from './news.ts';
 import { READ_SESSION_EXPIRED } from './read-cache-events.ts';
+import type { StateView } from '../../src/fundingbook/views.ts';
 
 // 工作台只读页面的共享读取入口，调度与失效规则见 live-resource.ts。
 const store = createResourceStore({
@@ -27,13 +29,59 @@ export function invalidateMonitorDisplay(market: string, error: Error | null, re
   store.invalidate(key => key.startsWith(prefix), error, reload);
 }
 
-export function invalidateVarScreenerDisplay(error: Error | null, reload = false) {
-  store.invalidate(
-    key => key === '/api/var-screener' || key.startsWith('/api/var-screener/') || key.startsWith('/api/var-screener?'),
-    error,
-    reload,
-  );
-}
+export const isVarScreenerKey = (key: string) =>
+  key === '/api/var-screener' || key.startsWith('/api/var-screener/') || key.startsWith('/api/var-screener?');
+export const isApyxKey = (key: string) =>
+  key === '/api/apyx' || key === '/api/apyx/history' || key.startsWith('/api/apyx/history?');
+export const isOptionsIvKey = (key: string) =>
+  key === '/api/options/iv' || key.startsWith('/api/options/iv?');
+export const isNewsKey = (key: string) =>
+  key === '/api/news' || key === '/api/news/moves';
+export const isFundingBookKey = (key: string) =>
+  key === '/api/fundingbook/state';
+
+const invalidator = (matches: (key: string) => boolean) => (error: Error | null, reload = false) => {
+  store.invalidate(matches, error, reload);
+};
+
+export const invalidateVarScreenerDisplay = invalidator(isVarScreenerKey);
+export const invalidateApyxDisplay = invalidator(isApyxKey);
+export const invalidateOptionsIvDisplay = invalidator(isOptionsIvKey);
+export const invalidateNewsDisplay = invalidator(isNewsKey);
+export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
+
+export const MOVES_STALE_MS = 90_000;
+export const FUNDINGBOOK_STALE_MS = 30_000;
+
+export const newsRetention: DisplayRetention<FlashView> = {
+  history: true,
+  fresh(view, now) {
+    return view.connection.state === 'open'
+      && !view.rest.error
+      && view.connection.since <= now
+      && (view.connection.lastPushAt === null || view.connection.lastPushAt <= now)
+      && view.rest.at !== null
+      && view.rest.at <= now;
+  },
+};
+
+export const movesRetention: DisplayRetention<MovesView> = {
+  history: true,
+  fresh(view, now) {
+    return !view.loading
+      && view.channels.length > 0
+      && view.channels.every(channel => !channel.error && channel.at !== null && channel.at <= now && now - channel.at < MOVES_STALE_MS);
+  },
+};
+
+export const fundingBookRetention: DisplayRetention<StateView> = {
+  history: true,
+  fresh(view, now) {
+    return !view.solving
+      && view.checkedAt <= now
+      && now < view.checkedAt + FUNDINGBOOK_STALE_MS;
+  },
+};
 
 /** Replace the in-flight read, keeping metadata for markets whose collector has not changed. */
 export const revalidateMonitorState = () => store.refresh('/api/monitor/state');
@@ -62,7 +110,77 @@ type Options<T> = {
   onExpired: () => void;
 };
 
-const initial = <T,>(enabled: boolean): ResourceSnapshot<T> => ({ data: null, error: null, status: enabled ? 'loading' : 'paused', receivedAt: null });
+const INITIAL_LOADING: ResourceSnapshot<unknown> = { data: null, error: null, status: 'loading', receivedAt: null };
+const INITIAL_PAUSED: ResourceSnapshot<unknown> = { data: null, error: null, status: 'paused', receivedAt: null };
+const initial = <T,>(enabled: boolean): ResourceSnapshot<T> => (enabled ? INITIAL_LOADING : INITIAL_PAUSED) as ResourceSnapshot<T>;
+
+export type CoarseClockEnv = {
+  now: () => number;
+  hidden: () => boolean;
+  setTimer: (callback: () => void, ms: number) => unknown;
+  clearTimer: (timer: unknown) => void;
+  listen: (onVisibility: () => void, onPageshow: () => void) => () => void;
+};
+
+export function attachCoarseClock(
+  intervalMs: number,
+  onTick: (now: number) => void,
+  env: CoarseClockEnv,
+): () => void {
+  let timer: unknown = null;
+  const stop = () => {
+    if (timer !== null) {
+      env.clearTimer(timer);
+      timer = null;
+    }
+  };
+  const arm = () => {
+    stop();
+    if (env.hidden()) return;
+    timer = env.setTimer(() => onTick(env.now()), intervalMs);
+  };
+  const onWake = () => {
+    if (env.hidden()) return;
+    onTick(env.now());
+    arm();
+  };
+  const onVisibility = () => {
+    if (env.hidden()) stop();
+    else onWake();
+  };
+  arm();
+  const unlisten = env.listen(onVisibility, onWake);
+  return () => {
+    stop();
+    unlisten();
+  };
+}
+
+/** Coarse local clock for memoized pages so time-based staleness updates without riding the 2s shell poll. */
+export function useCoarseNow(intervalMs: number, syncAt?: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  const prevSync = useRef(syncAt);
+  useEffect(() => {
+    if (prevSync.current === syncAt) return;
+    prevSync.current = syncAt;
+    if (syncAt !== undefined && syncAt !== null) setNow(Date.now());
+  }, [syncAt]);
+  useEffect(() => attachCoarseClock(intervalMs, setNow, {
+    now: () => Date.now(),
+    hidden: () => typeof document !== 'undefined' && document.hidden,
+    setTimer: (callback, ms) => setInterval(callback, ms),
+    clearTimer: id => clearInterval(id as ReturnType<typeof setInterval>),
+    listen: (onVisibility, onPageshow) => {
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('pageshow', onPageshow);
+      return () => {
+        document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('pageshow', onPageshow);
+      };
+    },
+  }), [intervalMs]);
+  return now;
+}
 
 // 同一 path 的订阅者共享请求与结果，读取函数、超时与校验以第一个订阅者为准，
 // 所以共享同一 path 的页面须使用相同的 timeoutMs 与 parse。
@@ -109,5 +227,6 @@ export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_00
   useEffect(() => { subscription.current?.setBackground(background); }, [background]);
   const refresh = useCallback(() => store.refresh(path), [path]);
   const commit = useCallback((data: T) => store.commit(path, data), [path]);
-  return { ...(enabled && state.path === path ? state.snapshot : initial<T>(enabled)), refresh, commit };
+  const snapshot = enabled && state.path === path ? state.snapshot : initial<T>(enabled);
+  return useMemo(() => ({ ...snapshot, refresh, commit }), [snapshot, refresh, commit]);
 }

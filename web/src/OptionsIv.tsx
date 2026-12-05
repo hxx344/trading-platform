@@ -4,12 +4,12 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { niceAxis } from './svg-plot-geometry.ts';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import {
   alertKindLabel, bucketLabel, coinText, configToDraft, DEFAULT_CANDIDATE_FILTER, deliveredLabel,
   draftDirty, draftToConfig, filterCandidates, historyPlotRows, historyTickFormat, IV_ALERTS_PATH,
-  IV_ALERTS_TEST_PATH, IV_WINDOW_OPTIONS, ivPath, ivPct, ivUtcTime, regimeTone, signedPt,
-  termPlotRows, termShapeText, usdText,
+  IV_ALERTS_TEST_PATH, IV_STALE_FALLBACK_MS, IV_WINDOW_OPTIONS, ivPath, ivPct, ivUtcTime, optionsIvRetention,
+  regimeTone, signedPt, termPlotRows, termShapeText, usdText,
   type CandidateFilter, type CandidateSortKey, type HistoryPlotRow, type IvAlertDraft, type TermPlotRow,
 } from './options-iv-form.ts';
 import type {
@@ -292,10 +292,17 @@ export function IvPane({ onExpired }: { onExpired: () => void }) {
   const [window, setWindow] = useState<IvWindow>('90d');
   const [filter, setFilter] = useState<CandidateFilter>(DEFAULT_CANDIDATE_FILTER);
   const read = useLiveResource<IvMonitorView>(ivPath(currency, window), {
-    intervalMs: IV_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired,
+    intervalMs: IV_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, retain: optionsIvRetention, onExpired,
   });
   const data = read.data;
   const detail = data?.detail ?? null;
+  const staleMs = data && Number.isFinite(data.staleSeconds) && data.staleSeconds > 0
+    ? data.staleSeconds * 1000
+    : IV_STALE_FALLBACK_MS;
+  const now = useCoarseNow(15_000, read.receivedAt);
+  const localStale = read.receivedAt !== null && now - read.receivedAt > staleMs;
+  const isStale = (detail?.stale ?? true) || localStale || read.status === 'offline' || read.error !== null;
+  const syncingCached = read.cached === true && read.status === 'loading' && !read.error;
   const filtered = useMemo(() => detail ? filterCandidates(detail.candidates, filter) : [], [detail, filter]);
 
   const front = detail?.termSummary.front ?? null;
@@ -309,13 +316,15 @@ export function IvPane({ onExpired }: { onExpired: () => void }) {
         <span className="source-tag">{data ? `Deribit · 每 ${data.pollSeconds} 秒采集` : '同步中'}</span>
         <div className="right">
           <span className="update-state">
-            <i data-stale={String(detail?.stale ?? true)} />
-            {detail?.receivedAt ? `更新 ${ivUtcTime(detail.receivedAt)} UTC${detail.stale ? ' · 已过期' : ''}` : '等待首次采集'}
+            <i data-stale={String(isStale)} />
+            {detail?.receivedAt ? `更新 ${ivUtcTime(detail.receivedAt)} UTC${isStale ? ' · 已过期' : syncingCached ? ' · 同步中' : ''}` : '等待首次采集'}
           </span>
           <button type="button" className="link-button" onClick={() => void read.refresh()}>立即刷新 ↗</button>
         </div>
       </div>
       {read.error ? <p className="panel-f loss" role="status">读取失败：{read.error.message}（保留上次快照）</p> : null}
+      {!read.error && data && read.status === 'offline' ? <p className="panel-f loss" role="status">网络离线（当前展示上次快照）</p> : null}
+      {!read.error && data && syncingCached ? <p className="panel-f" role="status">正在后台同步最新波动率快照（当前先展示缓存）…</p> : null}
       {detail?.errors.length ? <p className="panel-f loss" role="status">上游部分读取异常：{detail.errors.join('；')}</p> : null}
       <div className="iv-coin-switch" role="tablist" aria-label="切换监控币种">
         {(['BTC', 'ETH'] as const).map(coin => {

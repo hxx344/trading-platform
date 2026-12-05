@@ -1,18 +1,18 @@
 // 只读接口令牌 (docs/mcp.md 8.4): the list of tokens (name, scopes, dates, use), generating one with a name and scopes,
 // revoking each, and the alias lookup. The workbench has no such panel; it is put together from the settings page's own
 // parts (panel, section-head, settings form, data table, Callout).
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { stamp } from './labels.ts';
 import { Callout } from './StateViews.tsx';
 import { expiryNotice, generateBody, parseAlias, READ_SCOPE_TEXT, READ_SCOPES, scopeText, setupCommands, type ReadScope, type ReadTokenView } from './read-token-form.ts';
-import type { LiveResource } from './use-live-resource.ts';
+import { useCoarseNow, type LiveResource } from './use-live-resource.ts';
 
 type Message = { tone: 'ok' | 'err'; text: string } | null;
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-export function ReadTokenSettings({ resource }: { resource: LiveResource<ReadTokenView> }) {
+export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: { resource: LiveResource<ReadTokenView> }) {
   const dialog = useDialogGuard();
   const view = resource.data;
   const viewRef = useRef(view);
@@ -27,8 +27,8 @@ export function ReadTokenSettings({ resource }: { resource: LiveResource<ReadTok
   const [scopes, setScopes] = useState<ReadonlySet<ReadScope>>(new Set(READ_SCOPES));
   const [alias, setAlias] = useState('');
   const [found, setFound] = useState<Message>(null);
+  const now = useCoarseNow(60_000, resource.receivedAt);
   if (!view) return null;
-  const now = Date.now();
   const notice = expiryNotice(view, now);
   const full = view.tokens.length >= view.max;
   const generate = async () => {
@@ -134,4 +134,4 @@ export function ReadTokenSettings({ resource }: { resource: LiveResource<ReadTok
       </form>
     </div>
   </section>;
-}
+});

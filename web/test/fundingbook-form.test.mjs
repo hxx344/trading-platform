@@ -7,6 +7,7 @@ import {
   settingsChanged, settingsForm, settingsRequest, signedUsd, stepText, tone, usd, venueDefaults,
 } from '../src/fundingbook/fundingbook-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
+import { FUNDINGBOOK_STALE_MS, fundingBookRetention } from '../src/use-live-resource.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
 
 test('页签地址与路由互相对应，不认识的子地址不落在本页', () => {
@@ -100,4 +101,30 @@ test('应答校验：缺字段时按读取失败处理', () => {
 test('换场所带出该场所的默认费率、保证金率与杠杆', () => {
   assert.deepEqual(venueDefaults('lighter', VENUE_SPECS), { venue: 'lighter', mmrPct: '2', maxLeverage: '10', takerBps: '0' });
   assert.deepEqual(venueDefaults('nowhere', VENUE_SPECS), { venue: 'nowhere' });
+});
+
+test('fundingBookRetention：新鲜期、求解中与时钟保护边界', () => {
+  const T0 = 1_775_386_000_000;
+  const view = {
+    running: true,
+    settings: DEFAULT_SETTINGS,
+    venues: VENUE_SPECS,
+    collect: { done: 0, total: 0, errors: [] },
+    roundError: null,
+    recovery: { settings: null, book: null },
+    solving: false,
+    lastRoundAt: null,
+    nextRoundAt: null,
+    legs: [],
+    risk: null,
+    round: null,
+    rounds: [],
+    book: null,
+    checkedAt: T0,
+  };
+  assert.equal(fundingBookRetention.history, true);
+  assert.equal(fundingBookRetention.fresh(view, T0 + 5_000), true);
+  assert.equal(fundingBookRetention.fresh(view, T0 + FUNDINGBOOK_STALE_MS), false);
+  assert.equal(fundingBookRetention.fresh(view, T0 - 1), false);
+  assert.equal(fundingBookRetention.fresh({ ...view, solving: true }, T0 + 1_000), false);
 });

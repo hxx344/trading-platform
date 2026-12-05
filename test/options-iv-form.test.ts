@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseIvAlertConfig } from '../src/options/iv-store.ts';
+import { createResourceStore } from '../web/src/live-resource.ts';
 import {
   configToDraft, DEFAULT_CANDIDATE_FILTER, draftDirty, draftToConfig,
-  filterCandidates, historyPlotRows, ivPath, termPlotRows,
+  filterCandidates, historyPlotRows, ivPath, optionsIvRetention, termPlotRows,
 } from '../web/src/options-iv-form.ts';
-import type { IvAlertConfig, IvCandidate, IvTermPoint } from '../web/src/options-iv-types.ts';
+import type { IvAlertConfig, IvCandidate, IvCurrency, IvMonitorView, IvTermPoint, IvWindow } from '../web/src/options-iv-types.ts';
 
 test('ivPath 生成正确的查询参数，historyPlotRows 与 termPlotRows 正确映射图表行', () => {
   assert.equal(ivPath('BTC', '90d'), '/api/options/iv?currency=BTC&window=90d');
@@ -94,4 +95,110 @@ test('告警表单与服务端 parseIvAlertConfig 契约一致，拦截非法值
   assert.ok('error' in draftToConfig({ ...draft, cooldownMinutes: '2' }));
   assert.ok('error' in draftToConfig({ ...draft, backwardationSlopePts: '5' }));
   assert.ok('error' in draftToConfig({ ...draft, hysteresisPts: 'abc' }));
+});
+
+test('optionsIvRetention：币种与窗口独立保留、时钟保护、错误与超期边界', async () => {
+  const T0 = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const makeIvView = (currency: IvCurrency, window: IvWindow, overrides: Partial<IvMonitorView['detail']> = {}): IvMonitorView => ({
+    venue: 'Deribit',
+    pollSeconds: 30,
+    staleSeconds: 180,
+    selectedCurrency: currency,
+    window,
+    overview: {} as IvMonitorView['overview'],
+    detail: {
+      currency,
+      spot: currency === 'BTC' ? 96_000 : 3_200,
+      dvol: 44,
+      dvolChange24h: -1,
+      dvolChange7d: -2,
+      rv: 40,
+      ivMinusRv: 4,
+      ivRvRatio: 1.1,
+      stats: {} as IvMonitorView['detail']['stats'],
+      termSummary: {} as IvMonitorView['detail']['termSummary'],
+      termStructure: [],
+      straddles: [],
+      candidates: [],
+      regime: { regime: 'neutral', label: '中性', reasons: [] },
+      history: [],
+      sourceAt: T0,
+      receivedAt: T0,
+      stale: false,
+      errors: [],
+      dailyComplete: true,
+      ...overrides,
+    },
+    alertsSummary: { enabled: false, robotAvailable: false, robotName: null, recentCount: 0 },
+  });
+
+  const btc = makeIvView('BTC', '90d');
+  assert.equal(optionsIvRetention.history, true);
+  assert.equal(optionsIvRetention.fresh(btc, T0 + 10_000), true);
+  assert.equal(optionsIvRetention.fresh(btc, T0 + 180_000), false, '超过 staleSeconds 即过期');
+  assert.equal(optionsIvRetention.fresh(btc, T0 - 1), false, '本机时钟落后时不免检复用');
+  assert.equal(optionsIvRetention.fresh(makeIvView('BTC', '90d', { stale: true }), T0 + 1_000), false);
+  assert.equal(optionsIvRetention.fresh(makeIvView('BTC', '90d', { errors: ['deribit 503'] }), T0 + 1_000), false);
+  assert.equal(optionsIvRetention.fresh(makeIvView('BTC', '90d', { receivedAt: null }), T0 + 1_000), false);
+
+  let now = T0;
+  let reads = 0;
+  const store = createResourceStore({
+    now: () => now,
+    hidden: () => false,
+    online: () => true,
+    setTimer: cb => setTimeout(cb, 1_000_000),
+    clearTimer: id => clearTimeout(id as ReturnType<typeof setTimeout>),
+    listen: () => () => {},
+  });
+  const sourceOf = (currency: IvCurrency, window: IvWindow) => ({
+    intervalMs: 30_000,
+    retain: optionsIvRetention,
+    read: async () => { reads++; return makeIvView(currency, window, { receivedAt: now }); },
+  });
+
+  let snap: { data: IvMonitorView | null; status: string; cached?: boolean } | null = null;
+  const leaveBtc = store.subscribe(ivPath('BTC', '90d'), sourceOf('BTC', '90d'), s => { snap = s; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(reads, 1);
+  leaveBtc();
+
+  // 切 ETH 后再切回 BTC（30s 内）秒开免请求
+  now += 5_000;
+  const leaveEth = store.subscribe(ivPath('ETH', '90d'), sourceOf('ETH', '90d'), s => { snap = s; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(reads, 2);
+  assert.equal(snap!.data?.selectedCurrency, 'ETH');
+  leaveEth();
+
+  now += 2_000;
+  const leaveBtc2 = store.subscribe(ivPath('BTC', '90d'), sourceOf('BTC', '90d'), s => { snap = s; });
+  assert.equal(reads, 2, '30s 有效期内切回 BTC 不重读');
+  assert.equal(snap!.cached, true);
+  assert.equal(snap!.data?.selectedCurrency, 'BTC');
+  leaveBtc2();
+
+  // 过期后切回 ETH：立现缓存同时后台刷新
+  now += 40_000;
+  const ethUpdates: { status: string; cached?: boolean; receivedAt: number | null }[] = [];
+  const leaveEth2 = store.subscribe(ivPath('ETH', '90d'), sourceOf('ETH', '90d'), s => {
+    ethUpdates.push({ status: s.status, cached: s.cached, receivedAt: s.data?.detail.receivedAt ?? null });
+  });
+  assert.equal(ethUpdates[0]?.cached, true);
+  assert.equal(ethUpdates[0]?.status, 'loading');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(reads, 3);
+  assert.equal(ethUpdates.at(-1)?.status, 'ready');
+  assert.equal(ethUpdates.at(-1)?.receivedAt, now);
+  leaveEth2();
+
+  // 停用仅清理 /api/options/iv*（与 isOptionsIvKey 同谓词）
+  const matchOptionsIv = (k: string) => k === '/api/options/iv' || k.startsWith('/api/options/iv?');
+  store.invalidate(matchOptionsIv, new Error('已关闭'));
+  const leaveBtc3 = store.subscribe(ivPath('BTC', '90d'), sourceOf('BTC', '90d'), s => { snap = s; });
+  assert.equal(snap!.data, null);
+  leaveBtc3();
 });

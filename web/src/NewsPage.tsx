@@ -3,7 +3,7 @@ import { NewsList } from './NewsList.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import { NEWS_PATH, NEWS_READ_TIMEOUT_MS, connectionText, matchesQuery, parseFlash, restProblem, type FlashView } from './news.ts';
-import { useLiveResource } from './use-live-resource.ts';
+import { newsRetention, useLiveResource } from './use-live-resource.ts';
 
 // 快讯页（#/news，docs/news.md）：EQN 主频道快讯。服务端常驻推送连接，页面每 2 秒读一次服务端内存，推送到达后
 // 最迟 2 秒出现在页面上。工作台没有对应页面，按日志页的面板、筛选与提示拼。
@@ -11,7 +11,7 @@ import { useLiveResource } from './use-live-resource.ts';
 const REFRESH_MS = 2_000;
 
 export function NewsPage({ onExpired }: { onExpired: () => void }) {
-  const live = useLiveResource<FlashView>(NEWS_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseFlash, onExpired });
+  const live = useLiveResource<FlashView>(NEWS_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseFlash, retain: newsRetention, onExpired });
   const [query, setQuery] = useState('');
   const deferred = useDeferredValue(query);
   const { data, status, error, receivedAt } = live;
@@ -26,6 +26,11 @@ export function NewsPage({ onExpired }: { onExpired: () => void }) {
     </div>
     <p className="panel-note">eqn.news 方程式新闻主频道：上新、公告与要闻。内容由程序抓取和翻译，AI 摘要由 AI 生成，仅供参考，不构成投资建议。这里显示最近 100 条，服务重启后补回最新 50 条。</p>
     {error && data ? <p className="panel-note err">刷新失败：{error.message}（停留在 {clock(receivedAt)}）</p> : null}
+    {!error && data && status === 'offline' ? (
+      <p className="panel-note err">网络离线（当前展示 {clock(receivedAt)} 缓存）</p>
+    ) : !error && data && live.cached && status === 'loading' ? (
+      <p className="panel-note">正在后台同步最新快讯（当前展示 {clock(receivedAt)} 缓存）…</p>
+    ) : null}
     {problem ? <p className="panel-note err">{problem}</p> : null}
     {!data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取快讯失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />

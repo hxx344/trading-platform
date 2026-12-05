@@ -294,7 +294,7 @@ export interface BuildContextInput {
   nonce?: string;
 }
 
-/** Builds the complete read-only context and prompt fed via stdin to `agy -p`. */
+/** Builds the complete read-only context and prompt passed via `-p <prompt>` to headless `agy`. */
 export function buildAiPrompt(input: BuildContextInput): { context: AiPromptContext; prompt: string } {
   const index = input.snapshot.index ?? 0;
   const nonce = input.nonce ?? randomBytes(8).toString('hex');

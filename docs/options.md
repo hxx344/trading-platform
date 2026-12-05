@@ -278,7 +278,7 @@
 ### 用户可见行为
 
 - **入口与页签**：配置并启用 Bybit 期权后，`#/options` 新增懒加载子页签「AI 提案」（`#/options/ai`）；未配置 Bybit 期权（纯 Deribit IV 模式）时不显示。
-- **输入边界（仅观察 Bybit 期权持仓）**：每次分析由服务端聚合当前 Bybit BTC 多到期日期权链摘要（真实 USDC 买一/卖一、点差、IV、Delta、期限结构与 25Δ 偏度）、BTC 指数与近 60 日日线实际波动率（RV）、当前 Bybit 期权账户持仓/Greeks/跟踪策略/保证金健康度、本服务 EQN 快讯（若已启用，清洗并包裹在每次随机边界内；未启用优雅降级），以及独立库中的上次提案记忆（上次判断、止盈与失效条件、近 5 次提案摘要），经 `stdin` 传给无头 `agy -p --input-format text --output-format json --json-schema <schema> --mode plan --sandbox --disable-slash-commands --print-timeout <sec>s`。
+- **输入边界（仅观察 Bybit 期权持仓）**：每次分析由服务端聚合当前 Bybit BTC 多到期日期权链摘要（真实 USDC 买一/卖一、点差、IV、Delta、期限结构与 25Δ 偏度）、BTC 指数与近 60 日日线实际波动率（RV）、当前 Bybit 期权账户持仓/Greeks/跟踪策略/保证金健康度、本服务 EQN 快讯（若已启用，清洗并包裹在每次随机边界内；未启用优雅降级），以及独立库中的上次提案记忆（上次判断、止盈与失效条件、近 5 次提案摘要），经 `shell: false` 传给无头 `agy --output-format json --json-schema <schema> --mode plan --sandbox --settings '{"toolPermission":"strict"}' --print-timeout <sec>s -p <prompt>`。
 - **任意 1–4 腿与跨到期日组合（`ai_custom`）**：
   - 支持单腿买/卖、垂直价差、铁鹰、风险逆转、跨到期日日历/对角等 1–4 条不重复的 Bybit BTC 期权腿，各腿到期日须满足 `max(2h, orderTimeoutMs) <= expiry - now <= 150 天`（150 天上限为引擎 180 天平仓退役核对窗口保留 30 天余量）。
   - **风险与保证金硬校验**：

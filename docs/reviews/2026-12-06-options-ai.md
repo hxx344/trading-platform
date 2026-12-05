@@ -40,3 +40,9 @@
 - **未运行（交由 Linux CI 或实机核实）**：
   - Windows 跳过的 Linux-only 用例（`test/options-isolation.test.ts` 服务进程用例、`test/read-token.test.ts` `0o600` 文件权限、`test/any-signal.test.ts` POSIX 路径断言）及全套 `deploy/test-install.sh`，由推送后的 GitHub Actions Linux CI 覆盖；
   - 真实 Bybit 主网实盘下单与 Linux 生产机上真实 `agy -p` + `agy acp --login` 实机调用。
+
+## v0.192.1 实机参数修正补充（2026-12-06，R2）
+
+- **问题**：Ubuntu 实机验证发现真实 `agy` 将 `-p` 后的下一个参数解析为提示词（`--input-format text` 不读 `stdin`），且 `--disable-slash-commands` 会让 `--mode plan` 失效。
+- **修复**：`src/options/ai-runner.ts` 将 `-p <prompt>` 移至参数末尾、移除 `--input-format text` 与 `--disable-slash-commands`、增加 `--settings '{"toolPermission":"strict"}'` 并做 `<= 96 KiB` 提示词长度守卫与 `stdin.end()`；同步更新 `test/options-ai-runner.test.ts` 与 `docs/options.md`。
+- **验证与复核**：本机调用真实 `agy` 端到端通过 `createAgyCliRunner` + `AI_PROPOSAL_JSON_SCHEMA` + `parseAiModelOutput` 实测（返回 `status: SUCCESS`、零 stderr 警告）；独立只读审查 **APPROVE（P0/P1 = 0）**；回滚版本 `v0.192.0`。

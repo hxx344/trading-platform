@@ -65,7 +65,7 @@ test('parseAgyJsonEnvelope：支持 structured_output 与 response JSON，识别
   if (!cancelled.ok) assert.equal(cancelled.kind, 'cancelled');
 });
 
-test('createAgyCliRunner：正常调用传入隔离参数/stdin/schema 并清理临时 schema 文件，不泄露父进程密钥', async () => {
+test('createAgyCliRunner：正常调用传入隔离参数/-p/schema 并清理临时 schema 文件，不泄露父进程密钥', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ai-runner-ok-'));
   const workDir = join(dir, 'work');
   try {
@@ -75,14 +75,21 @@ test('createAgyCliRunner：正常调用传入隔离参数/stdin/schema 并清理
       const schemaIdx = args.indexOf('--json-schema');
       const schemaPath = schemaIdx >= 0 ? args[schemaIdx + 1] : '';
       const schemaText = schemaPath ? readFileSync(schemaPath, 'utf8') : '';
-      let stdin = '';
-      for await (const chunk of process.stdin) stdin += chunk;
+      const promptIdx = args.indexOf('-p');
+      const promptVal = promptIdx >= 0 ? args[promptIdx + 1] : '';
+      const settingsIdx = args.indexOf('--settings');
+      const settingsVal = settingsIdx >= 0 ? args[settingsIdx + 1] : '';
+      let stdinBytes = 0;
+      for await (const chunk of process.stdin) stdinBytes += chunk.length;
       process.stdout.write(JSON.stringify({
         status: 'SUCCESS',
         conversation_id: 'conv-test-1',
         structured_output: {
           echoArgs: args,
-          stdinLen: stdin.length,
+          promptIdx,
+          promptVal,
+          settingsVal,
+          stdinBytes,
           hasSchema: schemaText.includes('"action"'),
           leakedSecret: process.env.SECRET_SHOULD_NOT_EXIST ?? null,
         },
@@ -94,9 +101,10 @@ test('createAgyCliRunner：正常调用传入隔离参数/stdin/schema 并清理
       workDir,
       envSource: { ...process.env, SECRET_SHOULD_NOT_EXIST: 'top-secret' },
     });
+    const multilinePrompt = '你是期权助手\n包含 "双引号" 与 \'单引号\' 以及 --flag 文本';
     const res = await runner.run({
       runId: 'run001',
-      prompt: 'hello bybit options prompt',
+      prompt: multilinePrompt,
       schema: { type: 'object', properties: { action: { type: 'string' } } },
       timeoutMs: 10_000,
       model: 'gemini-2.5-pro',
@@ -105,17 +113,27 @@ test('createAgyCliRunner：正常调用传入隔离参数/stdin/schema 并清理
     });
     assert.equal(res.ok, true);
     if (res.ok) {
-      const out = res.output as { echoArgs: string[]; stdinLen: number; hasSchema: boolean; leakedSecret: string | null };
-      assert.ok(out.echoArgs.includes('-p'));
+      const out = res.output as { echoArgs: string[]; promptIdx: number; promptVal: string; settingsVal: string; stdinBytes: number; hasSchema: boolean; leakedSecret: string | null };
+      assert.equal(out.promptIdx, out.echoArgs.length - 2, '-p <prompt> 必须位于参数末尾避免吞掉后续选项');
+      assert.equal(out.promptVal, multilinePrompt);
+      assert.equal(out.settingsVal, '{"toolPermission":"strict"}');
+      assert.equal(out.stdinBytes, 0, 'stdin 应立即 EOF');
+      assert.ok(!out.echoArgs.includes('--input-format'));
+      assert.ok(!out.echoArgs.includes('--disable-slash-commands'));
       assert.ok(out.echoArgs.includes('--mode') && out.echoArgs.includes('plan'));
       assert.ok(out.echoArgs.includes('--sandbox'));
-      assert.ok(out.echoArgs.includes('--disable-slash-commands'));
       assert.ok(out.echoArgs.includes('--model') && out.echoArgs.includes('gemini-2.5-pro'));
       assert.ok(out.echoArgs.includes('--effort') && out.echoArgs.includes('medium'));
-      assert.equal(out.stdinLen, 'hello bybit options prompt'.length);
       assert.equal(out.hasSchema, true);
       assert.equal(out.leakedSecret, null, '父进程密钥不得传入子进程');
     }
+    // Empty or oversized (>96 KiB) prompts are refused before spawning or creating temp schema files
+    const emptyRes = await runner.run({ runId: 'run-empty', prompt: '   \n ', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(emptyRes.ok, false);
+    if (!emptyRes.ok) assert.equal(emptyRes.kind, 'exec_error');
+    const hugeRes = await runner.run({ runId: 'run-huge', prompt: '中'.repeat(40_000), schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(hugeRes.ok, false);
+    if (!hugeRes.ok) assert.equal(hugeRes.kind, 'exec_error');
     assert.equal(existsSync(join(workDir, 'schema-run001.json')), false, '临时 schema 文件须在结束后删除');
     assert.deepEqual(readdirSync(workDir), []);
   } finally {

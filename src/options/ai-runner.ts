@@ -1,6 +1,6 @@
 // Headless `agy -p` runner with pluggable AiRunner interface, strict environment allowlist (never inheriting trading
-// secrets), isolated workdir, stdin prompt transfer, bounded output capture, process-group cleanup, and anySignal
-// timeout composition (LESSONS L206 / L211).
+// secrets), isolated workdir, direct `-p <prompt>` transfer (shell: false), strict toolPermission, bounded output
+// capture, process-group cleanup, and anySignal timeout composition (LESSONS L206 / L211).
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -189,6 +189,9 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
       if (request.model && !MODEL_SLUG_RE.test(request.model)) {
         return { ok: false, kind: 'exec_error', message: '模型参数不合法', durationMs: 0 };
       }
+      if (!request.prompt.trim() || Buffer.byteLength(request.prompt, 'utf8') > 96 * 1024) {
+        return { ok: false, kind: 'exec_error', message: '提示词为空或超过命令行参数长度上限', durationMs: 0 };
+      }
 
       try { mkdirSync(options.workDir, { recursive: true, mode: 0o700 }); }
       catch (error) {
@@ -201,18 +204,19 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
         return { ok: false, kind: 'exec_error', message: `无法写入 Schema 临时文件：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
       }
 
+      // Real `agy` takes the prompt as `-p`'s string argument (stdin is only read in stream-json mode) and
+      // `--disable-slash-commands` disables `--mode plan`. Put `-p` last and lock tool permissions to strict.
       const args = [
         ...baseArgs,
-        '-p',
-        '--input-format', 'text',
         '--output-format', 'json',
         '--json-schema', schemaFile,
         '--mode', 'plan',
         '--sandbox',
-        '--disable-slash-commands',
+        '--settings', '{"toolPermission":"strict"}',
         '--print-timeout', `${timeoutSec}s`,
         ...(request.model ? ['--model', request.model] : []),
         ...(request.effort ? ['--effort', request.effort] : []),
+        '-p', request.prompt,
       ];
       const env = buildSafeChildEnv(envSource, options.homeDir);
 
@@ -287,8 +291,8 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
             }
             stderrChunks.push(chunk);
           });
-          child.stdin.on('error', () => { /* child may exit before stdin finishes */ });
-          child.stdin.end(request.prompt, 'utf8');
+          child.stdin.on('error', () => { /* child may exit before stdin closes */ });
+          child.stdin.end();
 
           child.on('error', error => {
             const code = (error as NodeJS.ErrnoException)?.code;

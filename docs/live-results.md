@@ -432,7 +432,7 @@
 
 只在单元测试上验证过，尚未在真实服务器上跑过。上线后经只读 MCP `varlighter(view="ticks")` 核对并回填本节：
 
-- 升级后 DEX 服务日志里没有「逐笔录制线程启动失败」，`sources.record` 的 `written` 继续增长、`dropped` 没有因升级多出来；`ticks.sqlite` 的 `ticks` 表多出 `src_ms` 列，升级前的行仍可读。
+- 升级后 DEX 服务日志里没有「逐笔录制线程出错」「逐笔录制线程退出（code 1），30 秒后重试」或「逐笔录制线程启动失败」（迁移失败表现为前两条），`sources.record` 的 `written` 继续增长、`dropped` 没有因升级多出来；`ticks.sqlite` 的 `ticks` 表多出 `src_ms` 列，升级前的行仍可读。
 - `binance:NVDAUSDT|entropy:NVDA` 的 `leg=b`（Entropy）与 `leg=binance` 新行是否带 `src`；`columns` 是否为 6 列。
 - Entropy 腿 `t − src` 的分布（p10 / p50 / p90 / 最大）：这就是区块时间到本机接收的毫秒数，含时钟差。2026-12-06 用实盘订单反推的回测等效延迟比名义多 100–150 毫秒，看实测是否落在这个量级；出现负值说明本机时钟慢于链上时间。
 - Binance 腿 `t − src` 与第 55 节 `rawMs` 是否一致。

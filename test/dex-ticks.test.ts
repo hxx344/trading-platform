@@ -1644,6 +1644,8 @@ test('交易所时间：6 列旧库原位加列，长期只读连接自动切换
   raw.exec(`
     CREATE TABLE legs (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
     CREATE TABLE ticks (leg INTEGER NOT NULL, k INTEGER NOT NULL, bid REAL, ask REAL, bid_qty REAL, ask_qty REAL, PRIMARY KEY (leg, k)) WITHOUT ROWID;
+    CREATE TABLE signals (id INTEGER PRIMARY KEY, t INTEGER NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
+      deviation REAL, baseline REAL, entry_bps REAL, a_bid REAL, a_ask REAL, b_bid REAL, b_ask REAL);
     INSERT INTO legs (id, key) VALUES (1, 'rh:BTC'), (2, 'lighter:BTC');
     INSERT INTO ticks (leg, k, bid, ask, bid_qty, ask_qty) VALUES (1, ${k(T0)}, 100, 100.02, NULL, NULL), (2, ${k(T0)}, 99.99, 100.01, 3, 4);
   `);
@@ -1778,4 +1780,46 @@ test('交易所时间：Hyperliquid 的 bbo 与 l2Book 推送的区块时间只�
     { k: k(T0), bid: null, ask: null, bidQty: null, askQty: null },
     { k: k(T0, 1), bid: 99, ask: 101, bidQty: null, askQty: null },
   ], '行情流没有来源时间的场所照旧');
+});
+
+test('交易所时间：真实 Hyperliquid 行情流经 onTop 到录制库，价变的推送带区块时间，同价盘口推送不产生新行', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite'), store = openVarLighterStore(':memory:');
+  closing(() => store.close());
+  const [market] = parseRhMarkets({ code: 200, order_book_details: [MARKET] });
+  const [pair] = comboPairs('rh|lighter', [lighterMarket('rh', market)], [lighterMarket('lighter', market)]);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: ['NVDA'] }, T0);
+  let clock = T0;
+  const sockets: FakeSocket[] = [];
+  // 与引擎的 onTop 相同：收到通知时另取一次本机时刻交给录制。
+  const stream: HyperliquidStream = new HyperliquidStream({ connect: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; }, now: () => clock,
+    onTop: id => recording.onTop('entropy', id, clock) });
+  t.after(() => stream.close());
+  const recording = createDexRecording({
+    store, sink: handlers => directTickSink(file, handlers, () => clock),
+    activeKeys: () => [], pairOf: () => undefined, pairs: () => [],
+    marketOf: (venue, symbol) => venue === 'entropy' && symbol === 'NVDA' ? { ...pair.a.market, id: 0 } : undefined,
+    streamOf: venue => venue === 'entropy' ? stream : null,
+    now: () => clock, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+  });
+  stream.setMarkets(new Map([[0, 'io:NVDA']]));
+  stream.setDepthMarkets(new Map([[0, 'io:NVDA']]));
+  stream.start();
+  sockets[0]!.open();
+  recording.syncLegs();
+  const book = (bid: string, ask: string, time: number) => ({ channel: 'l2Book', data: { coin: 'io:NVDA', time, levels: [[{ px: bid, sz: '10', n: 1 }], [{ px: ask, sz: '10', n: 1 }]] } });
+  sockets[0]!.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: T0 - 90, bbo: [{ px: '180.00', sz: '5', n: 1 }, { px: '180.10', sz: '5', n: 1 }] } });
+  clock = T0 + 200;
+  sockets[0]!.push(book('180.00', '180.10', T0 + 150)); // 同价：不记点、不通知
+  clock = T0 + 400;
+  sockets[0]!.push(book('180.05', '180.15', T0 + 330));
+  clock = T0 + 1_000;
+  recording.flush();
+  await recording.close();
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.deepEqual(reader.ticksAfter('entropy:NVDA', 0, 10), [
+    { k: k(T0), bid: null, ask: null, bidQty: null, askQty: null },
+    { k: k(T0, 1), bid: 180, ask: 180.1, bidQty: null, askQty: null, src: T0 - 90 },
+    { k: k(T0 + 400), bid: 180.05, ask: 180.15, bidQty: null, askQty: null, src: T0 + 330 },
+  ]);
 });

@@ -12,7 +12,7 @@ import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, sta
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
-  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_HOURS, SCALP_HOW_LABELS, SCALP_PRESETS, formatScalpFeeBps, formatScalpFeeInput, holdText, recommendedScalpPresetId, scalpBody, scalpForm, type ScalpForm,
+  SCALP_EXIT_OPTIONS, SCALP_FIELDS, SCALP_FILL_CLOCK_OPTIONS, SCALP_HOURS, SCALP_HOW_LABELS, SCALP_PRESETS, formatScalpFeeBps, formatScalpFeeInput, holdText, recommendedScalpPresetId, scalpBody, scalpForm, type ScalpForm,
 } from './varlighter-form.ts';
 import type { ScalpPreset } from '../../../src/varlighter/scalp.ts';
 
@@ -330,6 +330,9 @@ function ScalpPanel({ data }: { data: SymbolView }) {
       }}>
         {SCALP_EXIT_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select>
         <small>所有平仓方式都在最长持有到时吃单兜底</small></label>
+      <label className="vl-field">撮合取价<select value={form.fillClock} onChange={event => set({ fillClock: event.target.value as ScalpForm['fillClock'] })}>
+        {SCALP_FILL_CLOCK_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select>
+        <small>交易所时间：按 Entropy 区块时间取撮合时的盘口，下单延迟填发单到上链；旧口径按本机收到的时刻，行情晚到会高估成交</small></label>
     </div>
     <div className="vl-actions">
       <label className="vl-field">回测范围<select value={hours} onChange={event => setHours(Number(event.target.value))}>{SCALP_HOURS.map(value => <option key={value} value={value}>最近 {value} 小时</option>)}</select></label>
@@ -359,6 +362,9 @@ function ScalpResultView({ result }: { result: ScalpView }) {
     <p className="vl-note">前半段 {s.halves[0].trades} 笔 {signedUsd(s.halves[0].netUsd)}，后半段 {s.halves[1].trades} 笔 {signedUsd(s.halves[1].netUsd)}
       {s.bestBps !== null && s.worstBps !== null ? `；最好一笔 ${bps(s.bestBps)} 基点，最差 ${bps(s.worstBps)} 基点` : ''}。</p>
     <p className="vl-note">数据：领先腿 {coverage(result.lead)}；Entropy {coverage(result.entropy)}。{s.unknown ? `${s.unknown.toLocaleString()} 次因某条腿价格不知道（断线、录制缺口）没判断。` : ''}
+      {result.clock ? result.clock.used === 'exchange'
+        ? `撮合价按交易所时间取：Entropy ${percent(result.entropy.rows ? result.clock.srcRows / result.entropy.rows : null)} 的行带区块时间，其余按滞后中位 ${plain(result.clock.lagMs ?? 0, 0)} 毫秒估。`
+        : result.params.fillClock === 'exchange' ? `这段录制带区块时间的行不够（${result.clock.srcRows.toLocaleString()} 行），撮合价按本机接收时间取（旧口径，偏乐观）。` : '撮合价按本机接收时间取（旧口径，偏乐观）。' : ''}
       {s.unclosed ? '期末持仓找不到可用一档，没有计入。' : ''}{result.truncated ? `成交只列最近 ${result.trades.length} 笔，汇总按全部。` : ''}</p>
     {result.trades.length ? <div className="vl-table"><table>
       <thead><tr><th>平仓时间</th><th>方向</th><th className="num">开仓 / 平仓价</th><th className="num">持有</th><th>方式</th><th className="num">净</th></tr></thead>

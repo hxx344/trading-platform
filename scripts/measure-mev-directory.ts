@@ -1,18 +1,23 @@
-// 离线目录基线。每个规模用独立 Node 进程，内存 SQLite 和进程内 JSON-RPC 替身。
+// 离线目录基线。每个规模使用独立 Node 进程、临时 SQLite 和进程内 JSON-RPC 替身。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpus, release } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { cpus, release, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn, setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { BASE_CHAIN_ID, DEFAULT_MIDDLE_TOKENS, FACTORIES, START_TOKENS, USDC, WETH, type TokenInfo } from '../src/mev/chain.ts';
+import { DEFAULT_MIDDLE_TOKENS, FACTORIES, START_TOKENS, USDC, WETH, type TokenInfo } from '../src/mev/chain.ts';
 import { addressOf } from '../src/mev/codec.ts';
 import { enumerateCycles, MAX_CYCLES, rankCandidates } from '../src/mev/cycles.ts';
-import { createMevEngine, DIRECTORY_REFRESH_MS, MAX_HEAD_LAG_SEC, SEND_WINDOW_MS } from '../src/mev/engine.ts';
+import { DIRECTORY_REFRESH_MS, MAX_HEAD_LAG_SEC, SEND_WINDOW_MS, type MevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakePool } from '../src/mev/fake-chain.ts';
 import { readPoolStates } from '../src/mev/pools.ts';
 import { createRpc, type FetchLike } from '../src/mev/rpc.ts';
 import { bestSize } from '../src/mev/simulate.ts';
-import { openMevStore } from '../src/mev/store.ts';
+import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
+import { openMev } from '../src/service/mev.ts';
 
 const sizes = { small: [3, 6], medium: [12, 120], large: [32, 600] } as const;
 const blockMs = 2_000;
@@ -40,7 +45,7 @@ function fixture(count: number, poolCount: number) {
   throw new Error('夹具池数不足');
 }
 
-async function run(size: keyof typeof sizes, injectedDelay: number) {
+async function run(size: keyof typeof sizes, injectedDelay: number, lockStopJournal: boolean, dir: string) {
   const [tokenCount, poolCount] = sizes[size];
   const { tokens, pools } = fixture(tokenCount, poolCount);
   let offset = Date.UTC(2026, 11, 1) - performance.now();
@@ -63,12 +68,19 @@ async function run(size: keyof typeof sizes, injectedDelay: number) {
     bytes += Buffer.byteLength(body);
     return new Response(body, { headers: { 'content-type': 'application/json' } });
   };
-  const rpc = createRpc({ url: 'https://fixture.invalid', fetchImpl });
-  const store = openMevStore(':memory:');
+  const url = 'https://fixture.invalid';
+  const rpc = createRpc({ url, fetchImpl });
+  const database = join(dir, MEV_FILE);
+  const store = openMevStore(database);
   for (const token of tokens) store.putToken(token, now());
   store.writeState('seededTokens', DEFAULT_MIDDLE_TOKENS, now());
-  const engine = createMevEngine({ store, rpc, sendRpc: rpc, chainId: BASE_CHAIN_ID, executor, owner, privateKey, now,
-    sign() { signs++; throw new Error('离线基线意外进入签名'); } });
+  const service = openMev({ config: { executor, owner }, secrets: { privateKey, rpcUrl: url } }, dir, {
+    fetchImpl, now, sign() { signs++; throw new Error('离线基线意外进入签名'); },
+  }, { log() {}, notify() {} });
+  let engine: MevEngine;
+  let ended = false, resumeLoop!: () => void;
+  const parked = new Promise<void>(resolve => { resumeLoop = resolve; });
+  let loop: Promise<void> | undefined;
   const rows: Record<string, unknown>[] = [];
   const violations: string[] = [];
   let publishedAt = performance.now();
@@ -104,14 +116,24 @@ async function run(size: keyof typeof sizes, injectedDelay: number) {
         ...(budgetMs ? { budgetMs } : {}) });
     } finally { clearInterval(timer); }
   }
-  const tick = () => {
+  const advance = () => {
     fake.advance(Math.max(1, nodeHeight() - fake.state.block));
     publishedAt = performance.now();
-    return engine.tick();
   };
+  const tick = () => { advance(); return engine.tick(); };
   try {
-    await sample('cold', async () => { await engine.verify(); await tick(); }, MAX_HEAD_LAG_SEC * 1_000);
-    const directory = engine.views.state().directory;
+    await sample('cold', async () => {
+      advance();
+      // 服务完成首块后停在轮询间隔。随后每轮由夹具单步推进，编号命令仍经正式服务。
+      let firstBlock!: () => void;
+      const ready = new Promise<void>(resolve => { firstBlock = resolve; });
+      loop = service.loop({ stopped: () => ended, pause: () => { firstBlock(); return parked; } });
+      const running = service.engine();
+      assert.ok(running, '离线 MEV 服务未能打开引擎');
+      engine = running;
+      await ready;
+    }, MAX_HEAD_LAG_SEC * 1_000);
+    const directory = engine!.views.state().directory;
     assert.equal(directory.error, null);
     assert.equal(directory.pools, poolCount);
     offset += DIRECTORY_REFRESH_MS;
@@ -138,27 +160,43 @@ async function run(size: keyof typeof sizes, injectedDelay: number) {
       await sample('timeout-' + i, () => assert.rejects(tick(), /RPC 请求超过 4000 毫秒/));
     }
     await sample('recovered-block', tick, SEND_WINDOW_MS);
-    await engine.views.start({ confirm: operator });
+    const subject = 'offline-directory-benchmark';
+    await service.views.start({ confirm: operator, requestId: randomUUID() }, subject);
+    const liveSession = engine!.currentLiveSession();
+    assert.ok(liveSession);
+    const stopId = randomUUID();
     let stopMs = NaN;
     nextBatch = async () => {
-      const posted = performance.now();
-      const stop = nextTurn().then(() => {
-        engine.views.stop(engine.currentLiveSession()!);
-        stopMs = performance.now() - posted;
-      });
-      await Promise.all([stop, pause(100)]);
+      const blocker = lockStopJournal ? new DatabaseSync(database) : null;
+      try {
+        blocker?.exec('BEGIN IMMEDIATE');
+        const posted = performance.now();
+        const stop = nextTurn().then(async () => {
+          const reply = await service.views.stop({ requestId: stopId, liveSession }, subject);
+          stopMs = performance.now() - posted;
+          assert.deepEqual(reply, { mode: 'observe' });
+        });
+        await Promise.all([stop, pause(100)]);
+      } finally { blocker?.close(); }
     };
     await sample('stop-during-read', tick);
-    assert.equal(engine.isLive(), false); assert.equal(signs, 0);
+    assert.equal(engine!.isLive(), false); assert.equal(signs, 0);
+    // 用另一个 SQLite 连接按原编号复核。写锁负例走正式的无回执降级，停止仍须生效。
+    const receipt = store.requests.status('live-stop', stopId, subject);
+    assert.equal(receipt.state, lockStopJournal ? 'unknown' : 'accepted');
+    if (receipt.state === 'accepted') assert.deepEqual(receipt.receipt.reference, { kind: 'mev-live-session', id: liveSession });
     assert.ok(Number.isFinite(stopMs));
     // 停止应在当前区块的发送窗口内生效；单次页面写请求还有 15 秒超时。
     if (stopMs > SEND_WINDOW_MS) violations.push('stop-ack');
     console.log(JSON.stringify({ size, tokens: tokens.length, pools: poolCount, cycles: cycles.length,
       node: process.version, os: process.platform + ' ' + release(), cpu: cpus()[0].model,
       budgets: { directoryMs: MAX_HEAD_LAG_SEC * 1_000, blockMs: SEND_WINDOW_MS, stopMs: SEND_WINDOW_MS, loopP99Ms: SEND_WINDOW_MS / 2, rssMiB: 512 },
-      stopMs: round(stopMs), signCalls: signs, injectedDelay, violations, rows }));
+      stopMs: round(stopMs), stopReceipt: receipt.state, lockStopJournal, signCalls: signs, injectedDelay, violations, rows }));
     if (violations.length) process.exitCode = 2;
-  } finally { engine.close(); }
+  } finally {
+    ended = true; service.shutdown(); resumeLoop();
+    try { await loop; } finally { store.close(); }
+  }
 }
 
 const size = process.argv[2];
@@ -170,5 +208,8 @@ if (!size) {
   }
 } else {
   assert.ok(Object.hasOwn(sizes, size) && Number.isSafeInteger(delay) && delay >= 0);
-  await run(size as keyof typeof sizes, delay);
+  assert.ok(process.argv[4] === undefined || process.argv[4] === '--lock-stop-journal');
+  const dir = mkdtempSync(join(tmpdir(), 'mev-directory-budget-'));
+  try { await run(size as keyof typeof sizes, delay, process.argv[4] === '--lock-stop-journal', dir); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
 }

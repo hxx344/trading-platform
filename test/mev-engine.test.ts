@@ -784,6 +784,54 @@ for (const action of ['移出路径代币', '停止后重新开始'] as const) t
   }
 });
 
+for (const [stage, key, value] of [
+  ['报价', 'maxNotionalUsd', 100],
+  ['估费', 'maxNotionalUsd', 100],
+  ['估费', 'minDepthUsd', 100_000_000],
+  ['估费', 'maxNotionalUsd', DEFAULT_SETTINGS.maxNotionalUsd],
+] as const) test(`MEV 恢复矩阵：${stage}期间保存 ${key}=${value} 后按当前风控签发`, async t => {
+  const s = setup(t, { profit: call => call.amountIn / 50n });
+  const previous = { ...DEFAULT_SETTINGS, tipShare: 0 };
+  s.engine.views.settings({ settings: previous });
+  await s.ready(); await s.goLive();
+  const next = { ...previous, [key]: value };
+  let saved = false;
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (calls, timeout) => {
+    const results = await batch(calls, timeout);
+    if (!saved && calls.some(call => stage === '估费' ? call.method === 'eth_estimateGas'
+      : call.method === 'eth_call' && (call.params[0] as { to?: string }).to === EXECUTOR)) {
+      saved = true;
+      s.engine.views.settings({ settings: next });
+    }
+    return results;
+  };
+  await s.step();
+  assert.equal(saved, true);
+  if (previous[key] === value) {
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 }, '重复保存相同参数仍可发本块报价');
+    return;
+  }
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.openTxs(), []);
+
+  await s.step();
+  if (key === 'minDepthUsd') {
+    assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 }, '新深度门槛筛掉全部旧路径');
+    return;
+  }
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  const [tx] = s.store.openTxs();
+  const amount = new AbiReader('0x' + Transaction.from(tx!.raw).data.slice(10)).uint(32);
+  const price = s.engine.views.state().tokens.find(token => token.address === tx!.start)!.priceUsd!;
+  assert.ok(amount > 0n && amount <= BigInt(Math.floor(value / price * 10 ** decimalsOf(tx!.start))));
+  s.closeFirst();
+  const reopened = s.open();
+  assert.equal(reopened.engine.isLive(), false);
+  assert.equal(reopened.engine.views.state().settings.maxNotionalUsd, value);
+  assert.equal(reopened.store.openTxs()[0]?.hash, tx!.hash);
+});
+
 test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最高费用；nonce 落后时保留预留并拒发', async t => {
   const s = setup(t);
   await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });

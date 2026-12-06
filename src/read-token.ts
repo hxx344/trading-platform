@@ -389,7 +389,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/varlighter/scalp/profit', scope: 'portfolio', query: ['hours', 'symbol', 'points'] },
   { path: '/api/varlighter/arb', scope: 'portfolio', query: [] },
   { path: '/api/varlighter/arb/history', scope: 'portfolio', query: ['symbol', 'hours', 'points'] },
-  { path: '/api/varlighter/accounts', scope: 'portfolio', query: ['trades', 'funding', 'points', 'live'] },
+  { path: '/api/varlighter/accounts', scope: 'portfolio', query: ['venue', 'trades', 'funding', 'points', 'live'] },
   { path: '/api/varlighter/entropy-cost', scope: 'portfolio', query: ['from', 'to', 'limit', 'account'] },
   { path: '/api/varlighter/lead', scope: 'portfolio', query: ['compact'] },
   { path: '/api/varlighter/lead/analyze', scope: 'portfolio', query: ['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series'] },

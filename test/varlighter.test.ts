@@ -852,6 +852,56 @@ test('Entropy 与 XYZ 只收 pong 或未知市场时维持连接，单标的失�
   }
 });
 
+test('Hyperliquid 补盘口按市场订阅、连接和请求换代，单侧合成倒挂时等待有效行情', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  let now = T0;
+  const sockets: FakeSocket[] = [], changed: number[] = [], coin = 'io:TEST';
+  const stream = new HyperliquidStream({ now: () => now, connect: () => {
+    const socket = new FakeSocket(); sockets.push(socket); return socket;
+  }, onTop: id => changed.push(id) });
+  t.after(() => stream.close());
+  const markets = new Map([[1, coin]]);
+  const request = () => {
+    const socket = sockets.at(-1)!;
+    socket.sent.length = 0; socket.push({ channel: 'pong' }); stream.tick();
+    const posts = socket.sent.filter(msg => msg.method === 'post');
+    assert.equal(posts.length, 1);
+    return posts[0]!.id;
+  };
+  const response = (id: unknown) => ({ channel: 'post', data: { id, response: { type: 'info', payload: { type: 'l2Book',
+    data: { coin, levels: [[{ px: '100', sz: '1' }], [{ px: '101', sz: '2' }]] } } } } });
+  stream.setMarkets(markets); stream.start(); sockets[0]!.open();
+  const removed = request();
+  stream.setMarkets(new Map()); stream.setMarkets(markets);
+  const old = request();
+  sockets[0]!.push(response(removed));
+  now += 60_001;
+  const disconnected = request();
+  sockets[0]!.push(response(old));
+  const oldHandler = sockets[0]!.onmessage!;
+  sockets[0]!.onclose?.({}); now += 1_000; t.mock.timers.tick(1_000); sockets[1]!.open();
+  const current = request();
+  oldHandler({ data: JSON.stringify(response(current)) });
+  sockets[1]!.push(response(disconnected));
+  const bbo = (bid: number | null, ask: number | null) => sockets[1]!.push({ channel: 'bbo', data: { coin,
+    bbo: [bid === null ? null : { px: bid, sz: 5 }, ask === null ? null : { px: ask, sz: 7 }] } });
+  bbo(110, null); sockets[1]!.push(response(current)); // 应答本身有效，但 110 / 101 倒挂
+  assert.deepEqual([stream.topAt(1, now), stream.healthySince(), changed], [null, null, []]);
+  now += 60_001;
+  const superseded = request();
+  bbo(110, null); bbo(null, 115);
+  const pushed = now;
+  now += 50; sockets[1]!.push(response(superseded));
+  const top = stream.topAt(1, now)!;
+  assert.deepEqual([top.at, top.bid, top.ask, top.bidSz, top.askSz, changed], [pushed, 110, 115, 5, 7, [1]]);
+  now += 60_001;
+  const expired = request();
+  now += 90_000; sockets[1]!.push(response(expired));
+  assert.deepEqual([stream.topAt(1, now), changed], [null, [1]]);
+  sockets[1]!.push(response(request()));
+  assert.deepEqual([stream.topAt(1, now)?.bid, changed], [100, [1, 1]]);
+});
+
 test('下单预演：按场所精度向下取整，核对最小数量与金额，带 Var 腿的不就绪、两腿都是下单场所的可以就绪；Entropy 腿按 5 位有效数字限价', () => {
   const listing = { ticker: 'BTC', name: 'Bitcoin', mark: 100.3, fundingRate: null, fundingIntervalS: null, quote: null };
   const main = { symbol: 'BTC', marketId: 1, mark: 100, sizeDecimals: 2, priceDecimals: 2, minBase: 0.5, minQuote: 10, takerFeeBps: 0, makerFeeBps: 0 };

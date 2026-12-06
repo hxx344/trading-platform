@@ -941,6 +941,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       '/api/varlighter/arb',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
+      '/api/varlighter/accounts?venue=entropy&trades=1&funding=1',
       '/api/varlighter/entropy-cost?from=0&limit=10',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead/analyze?symbol=NVDA&hours=6&events=30&series=0',

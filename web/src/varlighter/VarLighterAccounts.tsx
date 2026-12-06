@@ -29,10 +29,11 @@ function parseAccounts(raw: unknown): AccountsView {
 }
 
 export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
-  const live = useLiveResource<AccountsView>(ACCOUNTS_PATH, { intervalMs: ACCOUNTS_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseAccounts, onExpired });
+  const [filter, setFilter] = useState<AccountVenueFilter>('all');
+  const path = filter === 'all' ? ACCOUNTS_PATH : `${ACCOUNTS_PATH}?venue=${filter}`;
+  const live = useLiveResource<AccountsView>(path, { intervalMs: ACCOUNTS_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseAccounts, onExpired });
   const data = live.data;
   const write = useWrite();
-  const [filter, setFilter] = useState<AccountVenueFilter>('all');
   const [recordsTab, setRecordsTab] = useState<RecordsTab>('trades');
   const [chartKind, setChartKind] = useState<ChartKind>('equity');
   const refresh = live.refresh;

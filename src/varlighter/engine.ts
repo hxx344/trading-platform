@@ -4110,7 +4110,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   };
 
   const readEquityCurves = createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
-  function accountsView(options?: { trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
+  function accountsView(options?: { venue?: unknown; trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
+    const historyVenue = options?.venue ?? 'all';
+    if (historyVenue !== 'all' && !ACCOUNT_VENUES.some(venue => venue === historyVenue)) return reject('invalid_params', '账户场所无效');
     const tradesLimit = boundedInt(options?.trades, 'trades', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
     const fundingLimit = boundedInt(options?.funding, 'funding', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
     const pointsLimit = boundedInt(options?.points, 'points', 0, ACCOUNT_CURVE_POINTS_MAX, ACCOUNT_CURVE_POINTS_MAX);
@@ -4230,7 +4232,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           });
         }
       }
-      if (histSnap && !duplicateScalpMain) {
+      if (histSnap && (historyVenue === 'all' ? !duplicateScalpMain : venue === historyVenue)) {
         tradesList.push(...histSnap.trades);
         fundingList.push(...histSnap.funding);
       }

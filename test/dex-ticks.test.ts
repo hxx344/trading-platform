@@ -14,7 +14,7 @@ import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type
 import { HyperliquidStream, MAX_DEPTH_MARKETS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
-import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
+import { comboPairs, lighterMarket, parseHyperliquidMarkets, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, TICK_SRC_MAX_SKEW_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -2090,3 +2090,61 @@ test('交易所时间：真实 Hyperliquid 行情流经 onTop 到录制库，价
     { k: k(T0 + 400), bid: 180.05, ask: 180.15, bidQty: null, askQty: null, src: T0 + 330 },
   ]);
 });
+
+for (const [venue, coin] of [['entropy', 'io:NVDA'], ['xyz', 'xyz:NVDA']] as const) {
+  test(`${venue} 录制：迟到的补盘口沿用期间独立推送的买卖档，完整推送后不产生旧价记录`, async t => {
+    const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+    const store = openVarLighterStore(':memory:');
+    closing(() => store.close());
+    store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: ['NVDA'] }, T0);
+    const [market] = parseHyperliquidMarkets([{ collateralToken: 0, universe: [{ name: coin, szDecimals: 2 }] }, [{}]], venue);
+    let now = T0;
+    const socket = new FakeSocket();
+    const stream: HyperliquidStream = new HyperliquidStream({ venue, now: () => now, connect: () => socket, onTop: id => recording.onTop(venue, id, now) });
+    const recording = createDexRecording({
+      store, sink: handlers => directTickSink(file, handlers, () => now),
+      activeKeys: () => [], pairOf: () => undefined, pairs: () => [],
+      marketOf: (v, symbol) => v === venue && symbol === market.symbol ? market : undefined, streamOf: v => v === venue ? stream : null,
+      now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+    });
+    const request = () => {
+      socket.sent.length = 0;
+      socket.push({ channel: 'pong' }); stream.tick();
+      const posts = socket.sent.filter(row => row.method === 'post');
+      assert.deepEqual(posts.map(row => row.request), [{ type: 'info', payload: { type: 'l2Book', coin } }]);
+      return posts[0]!.id;
+    };
+    const level = (px: number, sz: number) => ({ px: String(px), sz: String(sz) });
+    const reply = (id: unknown, bid: number, ask: number) => socket.push({ channel: 'post', data: { id, response: { type: 'info', payload: {
+      type: 'l2Book', data: { coin, time: now - 100, levels: [[level(bid, 1)], [level(ask, 2)]] },
+    } } } });
+    const quote = () => {
+      const top = stream.topAt(market.id, now)!;
+      return [top.at, top.bid, top.ask, top.bidSz, top.askSz, stream.topSource(market.id, top.at)];
+    };
+    try {
+      stream.setMarkets(new Map([[market.id, coin]])); stream.setDepthMarkets(new Map([[market.id, coin]]));
+      stream.start(); socket.open(); recording.syncLegs();
+      const old = request();
+      socket.push({ channel: 'bbo', data: { coin, time: T0 - 80, bbo: [level(110, 7), level(120, 8)] } }); // 请求和推送同毫秒
+      now += 30; reply(old, 100, 130);
+      assert.deepEqual(quote(), [T0, 110, 120, 7, 8, T0 - 80]);
+
+      now = T0 + 61_000;
+      const bidOnly = request();
+      socket.push({ channel: 'bbo', data: { coin, bbo: [level(115, 11), null] } });
+      now += 20; reply(bidOnly, 100, 122);
+      assert.deepEqual(quote(), [now, 115, 122, 11, 2, null]);
+
+      now = T0 + 122_000;
+      const askOnly = request();
+      socket.push({ channel: 'l2Book', data: { coin, levels: [[], [level(123, 9)]] } });
+      now += 20; reply(askOnly, 112, 130);
+      assert.deepEqual(quote(), [now, 112, 123, 1, 9, null]);
+    } finally { await recording.close(); stream.close(); }
+    const reader = openTickReader(file);
+    closing(() => reader.close());
+    assert.deepEqual(reader.ticksAfter(`${venue}:NVDA`, 0, 20).filter(row => row.bid !== null).map(row => [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.src ?? null]),
+      [[T0, 110, 120, T0 - 80], [T0 + 61_020, 115, 122, null], [T0 + 122_020, 112, 123, null]]);
+  });
+}

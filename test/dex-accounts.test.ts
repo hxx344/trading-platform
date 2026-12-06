@@ -425,6 +425,48 @@ test('账户视图只汇总完整来源：Entropy 成交或资金费分页截断
   }
 });
 
+test('账户明细在所选场所内取最近 200 条，独立的分页截断仍保留已读记录', async t => {
+  const scalpAddress = '0x' + '22'.repeat(20);
+  let truncateFills = true;
+  const engine = createVarLighterEngine({
+    store: openVarLighterStore(':memory:'), now: () => T0, connect: silent,
+    accounts: () => ({ accounts: { entropy: { address: ADDRESS }, entropy_scalp: { address: scalpAddress } }, problem: null }),
+    fetchImpl: async (_url, init) => {
+      const { user, type } = JSON.parse(String(init.body));
+      const busy = user === scalpAddress, times = busy ? Array.from({ length: 201 }, (_, i) => T0 - 1_000 + i) : [T0 - 60_000];
+      const coin = busy ? 'io:BUSY' : 'io:QUIET';
+      if (type === 'userFillsByTime') {
+        const rows = times.map((time, tid) => ({ time, tid, coin, px: '100', sz: '1', side: 'B', fee: '1', feeToken: 'USDC', closedPnl: '6' }));
+        return json(!busy && truncateFills ? Array(2000).fill(rows[0]) : rows);
+      }
+      assert.equal(type, 'userFunding');
+      return json(times.map(time => ({ time, hash: String(time), delta: { type: 'funding', coin, usdc: '-2' } })));
+    },
+  });
+  t.after(() => engine.close());
+  const views = varLighterViews({ engine, error: null });
+  const page = async (query: [string, string][]) => {
+    const response = await routePage(views, { method: 'GET', path: 'accounts', query }, () => {});
+    assert.equal(response.status, 200);
+    return response.body as ReturnType<typeof engine.views.accounts>;
+  };
+  for (const cut of [true, false]) {
+    truncateFills = cut;
+    await engine.refreshAccountHistory(() => new AbortController().signal);
+    const all = await page([]), quiet = await page([['venue', 'entropy']]);
+    assert.deepEqual([all.trades.length, all.funding.length], [200, 200]);
+    assert.ok([...all.trades, ...all.funding].every(row => row.venue === 'entropy_scalp'));
+    assert.deepEqual(quiet.trades.map(row => [row.venue, row.at, row.realizedPnlUsd]), [['entropy', T0 - 60_000, 6]]);
+    assert.deepEqual(quiet.funding.map(row => [row.venue, row.at, row.amountUsd]), [['entropy', T0 - 60_000, -2]]);
+    const venue = quiet.venues.find(row => row.venue === 'entropy')!;
+    assert.deepEqual([venue.tradesTruncated, venue.fundingTruncated, venue.summary.realizedPnlUsd, venue.summary.fundingUsd], [cut, false, cut ? null : 6, -2]);
+    assert.deepEqual(venue.pnlCurve.map(row => row.pnlUsd), cut ? [] : [3]);
+    assert.deepEqual(quiet.totals, all.totals);
+    const busy = await page([['venue', 'entropy_scalp'], ['trades', '1'], ['funding', '0']]);
+    assert.deepEqual([busy.trades.map(row => row.at), busy.funding], [[T0 - 800], []]);
+  }
+});
+
 test('SQLite 账户快照：写入、按 account_hash 隔离与 30 天清理', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-store-'));
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
@@ -513,6 +555,7 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
   // 只读令牌按 portfolio 范围放行账户资产只读查询，仍拒绝 refresh 与未知参数。
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts')), true);
   assert.equal(readTokenScope(new URL('http://localhost/api/varlighter/accounts?trades=50&funding=50&points=0&live=0')), 'portfolio');
+  assert.equal(readTokenScope(new URL('http://localhost/api/varlighter/accounts?venue=entropy&trades=1')), 'portfolio');
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts?extra=1')), false);
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/accounts/refresh')), false);
 
@@ -542,7 +585,7 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
   assert.equal(sliced1Body.liveTrades.length, 1);
   assert.ok(Number.isFinite(sliced1Body.equityCurve[0]!.equity));
 
-  for (const badQuery of [[['trades', '-1']], [['trades', '201']], [['funding', 'abc']], [['points', '301']], [['live', '2']], [['extra', '1']]] as [string, string][][]) {
+  for (const badQuery of [[['venue', 'unknown']], [['trades', '-1']], [['trades', '201']], [['funding', 'abc']], [['points', '301']], [['live', '2']], [['extra', '1']]] as [string, string][][]) {
     assert.equal((await routePage(views, { method: 'GET', path: 'accounts', query: badQuery }, () => {})).status, 400, JSON.stringify(badQuery));
   }
 
@@ -852,6 +895,9 @@ test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView �
   assert.equal(v1.positions.length, 1);
   assert.equal(v1.trades.length, 1);
   assert.equal(v1.funding.length, 1);
+  const scalp = eng1.views.accounts({ venue: 'entropy_scalp' });
+  assert.deepEqual([scalp.trades.map(row => row.venue), scalp.funding.map(row => row.venue)], [['entropy_scalp'], ['entropy_scalp']]);
+  assert.deepEqual(scalp.totals, v1.totals);
   assert.equal(v1.totals.equityUsd, 512.4);
   assert.equal(v1.totals.marginUsedUsd, 20);
   assert.equal(v1.totals.unrealizedPnlUsd, -2);

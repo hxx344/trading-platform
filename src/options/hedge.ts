@@ -101,6 +101,9 @@ export function venueOrderId(row: Row): string {
   return typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '';
 }
 
+/** A bound venue order id survives missing market columns. The link by itself also needs the contract and side. */
+export const quantityAttributed = (linked: boolean, bound: boolean, dimensions: boolean): boolean => bound || (linked && dimensions);
+
 export function reportedQuantity(value: unknown, sign: 'positive' | 'nonnegative'): string | null {
   try { return decimal(value, sign); } catch { return null; }
 }
@@ -114,14 +117,16 @@ export function perpOrderEvidence(order: Row, hedge: SentHedge): PerpOrderEviden
   }
   if ((order.symbol && order.symbol !== HEDGE_SYMBOL) || (order.side && order.side !== hedge.side)
     || (id && hedge.orderId && id !== hedge.orderId)) return { kind: 'conflict', orderId: '' };
-  const orderId = order.symbol === HEDGE_SYMBOL ? id : '';
+  const linked = order.orderLinkId === hedge.link, bound = !!id && id === hedge.orderId;
+  const dimensions = order.symbol === HEDGE_SYMBOL && order.side === hedge.side;
+  const orderId = bound || (linked && order.symbol === HEDGE_SYMBOL) ? id : '';
   const requested = reportedQuantity(order.qty, 'positive'), filledQty = reportedQuantity(order.cumExecQty, 'nonnegative');
   if (hedge.orderQty && ((requested && cmp(requested, hedge.orderQty) !== 0) || (filledQty && cmp(filledQty, hedge.orderQty) > 0))) return { kind: 'conflict', orderId };
   const reportsFill = ['Filled', 'PartiallyFilled', 'PartiallyFilledCanceled'].includes(String(order.orderStatus));
   if (order.symbol !== HEDGE_SYMBOL || order.side !== hedge.side || !requested || !hedge.orderQty || filledQty === null || (reportsFill && isZero(filledQty))) {
     const positive = filledQty !== null && !isZero(filledQty);
     return { kind: reportsFill || positive ? 'unquantified' : 'order', orderId,
-      ...(positive && order.symbol === HEDGE_SYMBOL && order.side === hedge.side && hedge.orderQty && { filledQty }) };
+      ...(positive && quantityAttributed(linked, bound || (!!orderId && linked), dimensions) && hedge.orderQty && { filledQty }) };
   }
   return { kind: 'order', orderId, filledQty };
 }

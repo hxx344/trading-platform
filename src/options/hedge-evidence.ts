@@ -1,7 +1,7 @@
 // Evidence read back for the one BTCUSDT IOC. The order cumulative and the individual fills can overlap.
 import { cmp, fromUnits, units } from '../decimal.ts';
 import type { Row } from './client.ts';
-import { HEDGE_SYMBOL, perpOrderEvidence, reportedQuantity, venueOrderId, type Hedge, type HedgeEvidence } from './hedge.ts';
+import { HEDGE_SYMBOL, perpOrderEvidence, quantityAttributed, reportedQuantity, venueOrderId, type Hedge, type HedgeEvidence } from './hedge.ts';
 
 interface ExecutionFact {
   id: string;
@@ -11,20 +11,26 @@ interface ExecutionFact {
   side?: string;
   kind?: 'trade' | 'funding';
   qty?: string;
+  disputed?: true;
+  otherOrderIds?: string[];
 }
 
-/** Without an execId, several rows on one order can overlap. Only the largest certain individual size is a floor. */
-interface AnonymousFill { orderId: string; linked: boolean; floor: string }
+/** A single trade proves at least its own size regardless of whether it has an execId. Never sum these maxima. */
+interface FillBound { orderId: string; linked: boolean; floor: string; needsBinding?: true; unidentified?: true }
 
 export interface HedgeReconciliation {
   coverage: 'unread' | 'incomplete' | 'complete';
   cursors?: string[];
+  /** Validated cursor edges in this unfinished scan. Refresh the head, then resume any old or newly discovered tail. */
+  pages?: [string, string][];
+  sawRows?: true;
   /** A crash during a guarded read can lose evidence if the database stopped accepting writes. */
   readGuard?: 'reading' | 'interrupted';
   /** The order reported a fill with missing columns. A corrected cumulative can agree with the identified fills. */
   unverifiedOrderFill?: true;
   executions: ExecutionFact[];
-  anonymous?: AnonymousFill[];
+  bounds?: FillBound[];
+  anonymous?: FillBound[]; // Older journals only recorded these maxima for anonymous fills.
   /** Identities explicitly attributed to another link, contract or direction by the link-scoped listings. */
   excluded?: { orderIds: string[]; execIds: string[] };
   /** A possible fill without a recoverable identity (including old aggregate-only journals). */
@@ -32,8 +38,12 @@ export interface HedgeReconciliation {
 }
 
 export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {
-  if (hedge.reconciliation) return hedge.reconciliation.readGuard === 'reading'
-    ? { ...hedge.reconciliation, readGuard: 'interrupted' } : hedge.reconciliation;
+  if (hedge.reconciliation) {
+    const { anonymous, ...journal } = hedge.reconciliation;
+    if (anonymous) journal.bounds = [...journal.bounds ?? [], ...anonymous.map(fill => ({ ...fill, unidentified: true as const }))];
+    if (journal.readGuard === 'reading') journal.readGuard = 'interrupted';
+    return journal;
+  }
   const unattributed = !!hedge.orderId || !!hedge.evidence
     || hedge.message === 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对';
   return { coverage: 'unread', executions: [], ...(unattributed ? { unattributedFill: true } : {}) };
@@ -41,6 +51,21 @@ export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {
 
 const higher = (a: string, b: string): string => cmp(a, b) >= 0 ? a : b;
 const execId = (row: Row): string => typeof row.execId === 'string' && row.execId.trim() ? row.execId : '';
+
+export function advanceHedgePage(journal: HedgeReconciliation, cursor: string, next: string): { journal: HedgeReconciliation; joined: boolean } {
+  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+  const joined = !!next && pages.has(next);
+  // A cursor visited in an earlier slice may close a cycle across restarts. It can never certify the end.
+  const path = new Set([cursor]);
+  for (let tail = next; tail; tail = pages.get(tail) ?? '') {
+    if (path.has(tail)) throw new Error('永续成交的分页游标跨轮重复');
+    path.add(tail);
+  }
+  if (cursor) pages.set(cursor, next);
+  pending.delete(cursor);
+  if (joined) pending.delete(next); else if (next) pending.add(next);
+  return { journal: { ...journal, pages: [...pages], cursors: [...pending] }, joined };
+}
 
 function otherIdentity(hedge: Hedge, row: Row): boolean {
   const differs = (value: unknown, expected: string) => typeof value === 'string' && !!value.trim() && value !== expected;
@@ -69,26 +94,29 @@ function summarize(hedge: Hedge, journal: HedgeReconciliation, orderId: string, 
   let total = 0n, incomplete = !!journal.unattributedFill;
   const excludedOrders = new Set(journal.excluded?.orderIds), excludedFills = new Set(journal.excluded?.execIds);
   if (excludedOrders.has(orderId)) conflict = true;
-  for (const fill of journal.anonymous ?? []) {
-    const owned = fill.linked || (!!orderId && orderId === fill.orderId);
+  for (const fill of journal.bounds ?? []) {
+    const bound = !!orderId && orderId === fill.orderId, owned = fill.linked || bound;
+    if (fill.linked && orderId && fill.orderId && !bound) conflict = true;
     if (!owned && fill.orderId && (excludedOrders.has(fill.orderId) || orderId)) continue;
-    incomplete = true;
+    incomplete ||= !!fill.unidentified;
     if (owned) {
-      floor = higher(floor, fill.floor);
+      if (quantityAttributed(fill.linked, bound, !fill.needsBinding)) floor = higher(floor, fill.floor);
       if (excludedOrders.has(fill.orderId)) conflict = true;
     }
   }
   for (const fill of journal.executions) {
-    const owned = fill.linked || (!!orderId && orderId === fill.orderId);
+    const bound = !!orderId && (orderId === fill.orderId || fill.otherOrderIds?.includes(orderId) === true);
+    const owned = !!fill.linked || bound;
+    if (fill.linked && orderId && fill.orderId && !bound) conflict = true;
+    if (!owned && fill.orderId && orderId) continue;
+    if (owned && fill.disputed) conflict = true;
     if (excludedFills.has(fill.id) || (fill.orderId && excludedOrders.has(fill.orderId))) {
       if (owned) conflict = true;
       continue;
     }
     if (fill.kind === 'funding') continue;
-    if (!fill.linked && fill.orderId && orderId && fill.orderId !== orderId) continue;
-    const matchesOrderId = !!orderId && orderId === fill.orderId;
     const dimensions = !!fill.symbol && !!fill.side;
-    if (owned && (dimensions || matchesOrderId) && fill.kind === 'trade' && fill.qty) total += units(fill.qty);
+    if (quantityAttributed(!!fill.linked, bound, dimensions) && fill.kind === 'trade' && fill.qty) total += units(fill.qty);
     if (!owned || !dimensions || fill.kind !== 'trade' || !fill.qty) incomplete = true;
   }
   const sent = hedge.orderQty === null ? 0n : units(hedge.orderQty);
@@ -124,21 +152,29 @@ function executionKind(value: unknown): ExecutionFact['kind'] {
   if (value === 'Funding') return 'funding';
 }
 
-function mergeExecution(prior: ExecutionFact | undefined, next: ExecutionFact): ExecutionFact | null {
+function mergeExecution(prior: ExecutionFact | undefined, next: ExecutionFact): ExecutionFact {
   if (!prior) return next;
   const keys = ['linked', 'orderId', 'symbol', 'side', 'kind', 'qty'] as const;
-  if (keys.some(key => prior[key] !== undefined && next[key] !== undefined && prior[key] !== next[key])) return null;
   if (keys.every(key => next[key] === undefined || prior[key] === next[key])) return prior;
-  return { ...prior, ...next };
+  const disputed = keys.some(key => prior[key] !== undefined && next[key] !== undefined && prior[key] !== next[key]);
+  // A disagreement belongs to this execution. Only an execution later attributed to the hedge can block its terminal.
+  const merged = { ...next, ...prior };
+  if (disputed) merged.disputed = true;
+  if (next.orderId && prior.orderId && next.orderId !== prior.orderId) merged.otherOrderIds = [...new Set([...prior.otherOrderIds ?? [], next.orderId])];
+  return merged;
 }
 
 /** Consume raw rows before the transport deduplicates them. A later copy can supply fields absent from the first. */
-export function observeHedgeExecutions(hedge: Hedge, rows: Row[]): Partial<Hedge> | null {
+export function observeHedgeExecutions(hedge: Hedge, rows: Row[], nextCursor?: string, unreadableRows = false): Partial<Hedge> | null {
   let journal = hedge.reconciliation!;
-  if (!rows.length || hedge.evidence === 'conflict') return null;
+  if (hedge.evidence === 'conflict') return null;
+  if (rows.length && !journal.sawRows) journal = { ...journal, sawRows: true };
+  if (nextCursor && !journal.cursors?.includes(nextCursor)) journal = { ...journal, cursors: [...journal.cursors ?? [], nextCursor] };
+  if (unreadableRows && !journal.unattributedFill) journal = { ...journal, unattributedFill: true };
+  if (!rows.length && journal === hedge.reconciliation) return null;
   journal = recordExclusions(journal, rows.filter(row => otherIdentity(hedge, row)));
   const fills = new Map(journal.executions.map(fill => [fill.id, fill]));
-  const anonymous = [...journal.anonymous ?? []];
+  const bounds = [...journal.bounds ?? []];
   let changed = false, seenOrder = false, conflict = false, orderId = hedge.orderId;
   for (const row of rows) {
     const id = execId(row), linked = row.orderLinkId === hedge.link, venueId = venueOrderId(row);
@@ -155,20 +191,25 @@ export function observeHedgeExecutions(hedge: Hedge, rows: Row[]): Partial<Hedge
       if (orderId && venueId !== orderId) conflict = true;
       else orderId = venueId;
     }
-    if (!id) {
-      if (kind === 'funding') continue;
-      const floor = symbol && side && kind === 'trade' && qty ? qty : '0';
-      const index = anonymous.findIndex(fill => fill.orderId === venueId && fill.linked === linked);
-      if (index === -1) { anonymous.push({ orderId: venueId, linked, floor }); changed = true; }
-      else if (cmp(floor, anonymous[index]!.floor) > 0) { anonymous[index] = { orderId: venueId, linked, floor }; changed = true; }
-      continue;
+    // Keep the raw single-fill lower bound before attempting identity-based deduplication or total attribution.
+    if ((kind === 'trade' && qty) || (!id && kind !== 'funding')) {
+      const floor = kind === 'trade' && qty ? qty : '0';
+      const needsBinding = !symbol || !side;
+      const index = bounds.findIndex(fill => fill.orderId === venueId && fill.linked === linked && !!fill.needsBinding === needsBinding);
+      const prior = bounds[index];
+      if (!prior || cmp(floor, prior.floor) > 0 || (!id && !prior.unidentified)) {
+        const sample: FillBound = { orderId: venueId, linked, floor: higher(prior?.floor ?? '0', floor),
+          ...(needsBinding && { needsBinding: true }), ...((!id || prior?.unidentified) && { unidentified: true }) };
+        if (prior) bounds[index] = sample; else bounds.push(sample);
+        changed = true;
+      }
     }
+    if (!id) continue;
     const prior = fills.get(id);
     const merged = mergeExecution(prior, { id, ...(linked && { linked }), ...(venueId && { orderId: venueId }),
       ...(symbol && { symbol }), ...(side && { side }), ...(kind && { kind }), ...(qty && { qty }) });
-    if (!merged) { conflict = true; continue; }
     if (merged !== prior) { fills.set(id, merged); changed = true; }
   }
-  if (changed) journal = { ...journal, executions: [...fills.values()], ...(anonymous.length && { anonymous }) };
+  if (changed) journal = { ...journal, executions: [...fills.values()], ...(bounds.length && { bounds }) };
   return summarize(hedge, journal, orderId, hedge.filledQty, seenOrder, conflict);
 }

@@ -34,6 +34,7 @@ export type OrderOutcome =
   | {
       kind: 'done'; filledQty: number; /** 成交均价；交易所没给时为 null（上层按限价估）。 */ avgPrice: number | null; note: string;
       /** IOC 到达时没有可成交的对手价（正常的没对上，不是拒单）。只有交易所的同步应答明确这样说时才为 true；拒单、没有受理与查单得到的零成交都不带。 */ iocMiss?: boolean;
+      /** 交易所同步明确拒绝或没有受理。查单确认的零成交、正常 IOC 未撮合和本地未发出都不带。 */ rejected?: true;
       ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource;
       prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
@@ -192,12 +193,12 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
   }
   type OutcomeMeta = { ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource; prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
   type UnknownMeta = { prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
+  const rejected = (note: string, meta: OutcomeMeta): OrderOutcome => ({ ...done(0, null, note, meta), rejected: true });
   function parseStatusItem(item: unknown, meta: OutcomeMeta): OrderOutcome | null {
     if (!isRecord(item)) return null;
     if (typeof item.error === 'string') {
-      const outcome = done(0, null, `未成交：${scrub(item.error)}`, meta);
-      // 单笔 error 里既有 IOC 没对上，也有保证金不足、最小金额、价格带等拒单；只把前者标出来，其余按拒单对待。
-      return IOC_MISS_TEXT.test(item.error) ? { ...outcome, iocMiss: true } : outcome;
+      const note = `未成交：${scrub(item.error)}`;
+      return IOC_MISS_TEXT.test(item.error) ? { ...done(0, null, note, meta), iocMiss: true } : rejected(note, meta);
     }
     if (isRecord(item.filled)) {
       const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);
@@ -211,7 +212,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(submitTransport ? { submitTransport } : {}) };
     if (body.status === 'err') {
       const note = `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
-      return Array.from({ length: count }, () => done(0, null, note, meta));
+      return Array.from({ length: count }, () => rejected(note, meta));
     }
     const response = isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
     const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
@@ -287,7 +288,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
           if (/^\s*(400|422|429)\b/.test(wsRes.message)) {
             const note = `交易所没有受理（WS ${scrub(wsRes.message)}）`;
             const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), submitTransport: 'ws' };
-            return orders.map(() => done(0, null, note, meta));
+            return orders.map(() => rejected(note, meta));
           }
           return orders.map(() => unknown(`WS 下单返回错误（${wsRes.message}）`, wsUnknownMeta));
         }
@@ -327,7 +328,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     if (answer.status === 400 || answer.status === 422 || answer.status === 429) {
       const note = `交易所没有受理（HTTP ${answer.status}）`;
       const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(includeTransport ? { submitTransport: 'http' } : {}) };
-      return orders.map(() => done(0, null, note, meta));
+      return orders.map(() => rejected(note, meta));
     }
     return orders.map(() => unknown(`应答读不懂（HTTP ${answer.status}）`, httpUnknownMeta));
   }

@@ -2053,6 +2053,14 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 - 一轮独立只读 R3 审查加一轮修复复核，记录见 [2026-12-04-dexspread-scalp-flip-retry.md](reviews/2026-12-04-dexspread-scalp-flip-retry.md)。
 - 真实账户上的反手成交率与发单次数变化待实测，登记在 [live-results.md](live-results.md)。
 
+### 52.5 持续拒单的暂停边界（R3，回滚版本 v0.194.0）
+
+Hyperliquid 将保证金不足与 IOC 未撮合列为不同的单笔错误。地址请求额度耗尽也可能返回整批 `status: err`，限额期间继续按一秒发送会重复消耗请求。公开资料能核对回执形状，本平台实际发生频率与额度余量仍待实测。[错误类型](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses)、[地址限额](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)、[脱敏回执](https://github.com/freqtrade/freqtrade/issues/10960)
+
+- 剥头皮将明确的交易所拒单计入 `maxConsecutiveErrors`，开仓或反手遇到意图写盘、构单或提交准备失败也计一次。达到阈值暂停该配对开仓及反手开新仓。再次尝试增仓至少等一秒，开仓原有的更长冷却照常生效。已有持仓继续按反向信号或最长持有时间走只减仓路径，平仓有独立次数上限，耗尽后转人工。
+- 同步 IOC 未撮合或有实际成交清除连续异常。提交结果未知时只按原编号核对，同一笔只计一次异常。事后查询得到零成交沿用一秒反手退避，保留原提交异常计数。
+- 暂停原因与未决委托随原有运行状态保存。排除拒单原因、核对持仓后可用已有恢复入口。回滚至 `v0.194.0` 无需迁移库或配置，旧版读取已有暂停标记和未决编号，恢复后重新使用旧版拒单策略。真实账户额度、实际成交率和全系统组合负载单独跟踪。
+
 ## 53. 剥头皮订单延时拆分、发单前后盘口记录与只读视图汇总（v0.167.0，R3，回滚版本 v0.166.2）
 
 起因：2026-12-04 排查剥头皮实盘的成交延迟时，`view=scalp` 的应答超过 100 KiB 被截断，订单的延时分布、成交率要把逐笔明细拉下来自己算；订单只记了发单到回报的往返时间，交易所撮合时刻要按自编号去费用明细里手工对；IOC 没对上时差了多少、早到多少毫秒能成交，没有数据。定为 R3 是因为实盘订单记录（`scalpLiveActive`、`scalpLiveHistory`）的落库内容多了字段，并新增一个状态键 `scalpLiveOpenMisses`；下单、平仓、反手的判断与发单路径不变。

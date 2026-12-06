@@ -210,14 +210,14 @@ test('#68 筛选 600 标的、原生详情往返与离页后 120 秒按需休眠
   await hash(page, '/settings');
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor();
   const left = Date.now(), from = requests.length, reads = publicReads;
-  const statusLive = () => sockets.some(item => item.role.endsWith('/market_status') && item.opened !== null && item.received && item.closed === null);
-  assert.ok(statusLive(), '离页时市场状态 WS 应在线');
+  const statusAtDeparture = sockets.find(item => item.role.endsWith('/market_status') && item.opened !== null && item.received && item.closed === null);
+  assert.ok(statusAtDeparture, '离页时市场状态 WS 应已收到行情');
   // Observe the real server idle timer; common REST and the market-status socket have independent lifetimes.
   await delay(121_500);
   const price = sockets.filter(item => item.role.includes('prices'));
   assert.ok(price.length > 0 && price.every(item => item.closed !== null), JSON.stringify(sockets));
   assert.ok(price.some(item => item.closed - left >= 115_000 && item.closed - left < 125_000));
-  assert.ok(statusLive(), '价格 WS 休眠后市场状态 WS 应在线');
+  assert.equal(statusAtDeparture.closed, null, '价格 WS 休眠时离页前的市场状态连接应保持在线');
   assert.ok(!requests.slice(from).some(path => path.startsWith('/api/var-screener') || path.startsWith('/api/native-spread')));
   assert.ok(publicReads > reads);
   assert.equal(observed, 600);

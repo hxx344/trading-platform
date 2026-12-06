@@ -57,3 +57,5 @@
 本批 `pnpm test:web-browser` 首轮 22 项通过，`pnpm measure:web-capacity` 两项通过。随后追加 M50 离页断言，四项 M50 与两项首屏测试通过。对 v0.195.0 合成构建单独复核，海力士三项浏览器及 21 项页面／服务测试全部通过，两项首屏测试也通过。给首页额外增加第二次 `/api/state?jobs=0` 读取时，预算能够报出重复路径；正常生产构建三次冷开和暖开通过。
 
 `pnpm build:web` 与前端类型检查通过。69 个底层测试涉及 `test/options-m50.test.ts`、`test/hynix-balance-page.test.ts`、`web/test/live-resource.test.mjs`、`web/test/api.test.mjs` 和 `web/test/order-confirm.test.mjs`。CI 入口已接入第一个测试分片，打印本机 Chrome 版本、各场景及结果，并在有报告时上传首屏 JSON。云端运行由协调会话核实。
+
+独立复核发现市场状态连接在离页后关闭又重连时，观察窗两端都能出现在线连接。容量用例现跟踪离页时已收到行情的那一条连接。Windows Chrome 158 的 600 标的复测在离页后观察 121,809 毫秒，原 `/market_status` 仍在线，价格连接已按期关闭。六个页签另以首次出现业务报价或已确认空态结束计时，快讯的会话与令牌读数分别验证了 204 和 304。[容量回归](../../web/browser/capacity.mjs)

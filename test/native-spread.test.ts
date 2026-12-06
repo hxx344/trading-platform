@@ -1984,7 +1984,11 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       qntRow.instrument = { underlying: 'QNT', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: invalid };
       await assert.rejects(varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
       positions.push({ underlying: 'QNT', instrumentType: 'perpetual_rwa_future', kind: invalid, qty: '5' });
-      assert.deepEqual((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions, []);
+      if (invalid === 'commodity') {
+        assert.deepEqual((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions, []);
+      } else {
+        await assert.rejects(varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal }), /持仓合约类别无效/);
+      }
       positions.pop();
     }
     for (const partial of [{ kind: 'crypto' }, { settlement_asset: 'USDT' }]) {

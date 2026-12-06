@@ -1860,6 +1860,41 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       });
     }
 
+    await t.test('Var 对冲腿仅返回 rfq_id，查单以无 filled_qty 且仅带 price 的 cleared 回报结案', async () => {
+      positions.splice(0); fakeBn.net.set('KAITOUSDT', 0); history = () => [];
+      const rfqId = 'hedge-cleared-price-rfq';
+      let sent = 0;
+      receipt = () => {
+        sent++;
+        positions.splice(0, positions.length, { underlying: 'KAITO', qty: '-10' });
+        return { rfq_id: rfqId };
+      };
+      history = q => {
+        if (q.get('rfq_id') !== rfqId) return { result: [], total: 0 };
+        return {
+          result: [{
+            rfq_id: rfqId,
+            instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
+            side: 'sell',
+            qty: '10',
+            price: '70.10',
+            status: 'cleared',
+            updated_at: new Date(now).toISOString(),
+          }],
+          total: 1,
+        };
+      };
+      const plan = await ex.nativePreview({ ...leadTicket, longVenue: 'binance', shortVenue: 'variational' }, SESSION);
+      const jobId = ex.confirm(confirm(plan.id), SESSION).job.id;
+      const job = await settle({ ex, advance } as Harness, jobId);
+      assert.equal(sent, 1);
+      assert.equal(job.status, 'completed');
+      assert.equal(job.locked, false);
+      assert.equal(job.legs[1].filledQuantity, '10');
+      assert.equal(job.legs[1].averagePrice, '70.1');
+      assert.equal(job.legs[1].operation?.note, null);
+    });
+
     for (const foreign of [false, true]) {
       await t.test(foreign ? '对冲账户截然不同的同名字段保留外部委托拦截' : 'Var 对冲首单已补出双编号，活动视图短时只回 RFQ 编号仍能补余量', async () => {
         // Start each independent venue scenario flat after the preceding matched exposure.

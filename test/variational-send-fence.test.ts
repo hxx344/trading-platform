@@ -150,6 +150,12 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
     { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
     { status: 'rejected', filled_qty: '1', execution_price: '100' },
+    { status: 'cleared' }, { status: 'cleared', price: '' }, { status: 'cleared', price: null },
+    { status: 'cleared', price: '0' }, { status: 'cleared', price: 0 }, { status: 'cleared', price: '-1' },
+    { status: 'cleared', price: 'bad' }, { status: 'cleared', qty: undefined, price: '100' },
+    { status: 'cleared', execution_price: '', price: '100' }, { status: 'cleared', execution_price: '0', price: '100' },
+    { status: 'cleared', execution_price: 'bad', price: '100' }, { status: 'cleared', avg_price: '', price: '100' },
+    { status: 'cleared', fill_price: 'bad', price: '100' },
   );
   for (const evidence of bad) {
     replies.receipt = replies.history = { ...base, ...evidence };
@@ -157,16 +163,22 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
     await assert.rejects(h.queryOrderId(base.order_id), { kind: 'read-failed' });
   }
-  for (const [row, filled, terminal] of [
-    [{ status: 'canceled', filled_qty: '0' }, '0', true],
-    [{ status: 'expired', filledQty: 0 }, '0', true],
-    [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', true],
-    [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', false],
-    [{ status: 'cleared', execution_price: '100' }, '2', true],
+  for (const [row, filled, avgPrice, terminal] of [
+    [{ status: 'canceled', filled_qty: '0' }, '0', null, true],
+    [{ status: 'canceled', filled_qty: '0', price: '100' }, '0', null, true],
+    [{ status: 'expired', filledQty: 0 }, '0', null, true],
+    [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', '100', true],
+    [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', '100', false],
+    [{ status: 'cleared', execution_price: '100' }, '2', '100', true],
+    [{ status: 'cleared', price: '100' }, '2', '100', true],
+    [{ status: 'filled', price: '100' }, '2', '100', true],
+    [{ status: 'settled', price: '100' }, '2', '100', true],
+    [{ status: 'cleared', execution_price: null, price: '100' }, '2', '100', true],
+    [{ status: 'cleared', execution_price: '101', price: '100' }, '2', '101', true],
   ] as const) {
     replies.receipt = replies.history = { ...base, ...row };
     for (const result of [await h.place(), await h.queryOrderId(base.order_id)]) {
-      assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.terminal], [base.order_id, filled, terminal]);
+      assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.averagePrice, result?.terminal], [base.order_id, filled, avgPrice, terminal]);
     }
   }
 });

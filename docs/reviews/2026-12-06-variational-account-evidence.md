@@ -112,3 +112,7 @@ Windows 命令 `node --test --test-concurrency=2 test/boundaries.test.ts test/ex
 在未修改的 `2c4f3eca` 业务源码上，精确第 2 页和标的路径回放都复现只记 3 就解锁，别名路径倒序回放复现先记 6 并提前追加对冲。修复后的三条执行器回放使用同一更新时间，关闭并重新打开 SQLite 后检查锁、实际对冲发送次数和数量。三者均只在证据收敛后追加一次 3，最终两腿各 6。全程一致的对照组正常完成。预算夹具在初次读取和 64 次追加读取后停止，已声明的后页读取失败也不能确认终态。
 
 本次五个入口 `test/boundaries.test.ts`、`test/executor.test.ts`、`test/native-spread.test.ts`、`test/native-spread-details.test.ts`、`test/variational-send-fence.test.ts` 使用 `node --test --test-concurrency=2` 通过 165 项。随后完善已声明后页、受损页和迟到回报的收尾守卫，最终用 `node --test --test-name-pattern="Variational 原生连接器|Variational 账户快照和原号|Variational 即时回执和原号|查单应答晚于接管" test/native-spread.test.ts test/variational-send-fence.test.ts test/executor.test.ts` 复测 29 项，全部通过。五入口及其依赖的定向 TypeScript 检查和差异检查通过。
+
+## 逃逸缺陷补记（2026-12-07）
+
+`6912066f` 将 `parseOrderRow` 中回退读取 `row.price` 的条件收紧为 `cumulative !== undefined ? row.price : undefined`，而单元测试仅用 `execution_price` 覆盖 `cleared` 场景。线上 `v0.199.1` 实盘任务 `11014421`（XRPUSDT 对冲腿 5000 XRP 空单）在 Variational 以 `0.774` 全额成交，`/api/orders/v2` 返回 `cleared` + `qty` + `price` 且不带 `filled_qty` 与 `execution_price`，被误判为「Variational 有成交但没有成交均价」，60 秒后转人工。修复与复核记录见 [2026-12-07-variational-cleared-price.md](2026-12-07-variational-cleared-price.md)。

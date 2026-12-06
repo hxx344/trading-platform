@@ -775,7 +775,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (status === 'rejected' && !isZero(filledQuantity)) throw new ShapeError('Variational 被拒委托同时回报已成交');
     const fillPrice = row.execution_price ?? row.avg_price ?? row.fill_price;
     if (isZero(filledQuantity) && fillPrice != null && fillPrice !== '' && !isZero(decimalFromUnknown(fillPrice, '成交均价', 'nonnegative'))) throw new ShapeError('Variational 零成交与成交均价矛盾');
-    const rawPrice = fillPrice ?? (cumulative !== undefined ? row.price : undefined);
+    // Real Omni /orders/v2 cleared market rows report qty + price without filled_qty or execution_price.
+    const rawPrice = fillPrice ?? row.price;
     const averagePrice = isZero(filledQuantity)
       ? null
       : (rawPrice !== undefined && rawPrice !== null && rawPrice !== '' ? optionalPrice(decimalFromUnknown(rawPrice, '成交均价', 'positive'), '成交均价') : null);

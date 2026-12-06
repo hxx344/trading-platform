@@ -12,7 +12,7 @@ import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
 import type { OptionsClient, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
-import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeExecutionPages, hedgeOpen, hedgePrice, hedgeSide, hedgeText, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type HedgeEvidence, type PerpInstrument, type PlanHedge } from './hedge.ts';
+import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeExecutionPages, hedgeOpen, hedgePrice, hedgeSide, hedgeText, parsePerpInstrument, perpHeld, perpOrderEvidence, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type HedgeEvidence, type PerpInstrument, type PlanHedge } from './hedge.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
@@ -288,7 +288,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   // A perpetual order that may have left is only read back; without a recorded send, the previous process could have sent until now.
   for (const task of Object.values(state.tasks)) if (task.hedge && hedgeOpen(task.hedge)) {
     // Before structured evidence, a nonempty execution lookup only left this message.
-    if (!task.hedge.evidence && task.hedge.message === 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对') task.hedge.evidence = 'execution';
+    if ((!task.hedge.evidence && task.hedge.message === 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对')
+      || (task.hedge.evidence === 'execution' && isZero(task.hedge.filledQty))) task.hedge.evidence = 'unquantified';
     Object.assign(task.hedge, { status: 'unknown', lastPossibleSendAt: task.hedge.lastPossibleSendAt ?? now() });
     restarted = true;
   }
@@ -1701,14 +1702,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const observe = (kind: HedgeEvidence, id: string, qty = '0') => {
       const orderId = hedge.orderId || id;
       const evidence = (id && id !== orderId) || kind === 'conflict' || hedge.evidence === 'conflict' ? 'conflict'
+        : kind === 'unquantified' || hedge.evidence === 'unquantified' ? 'unquantified'
         : kind === 'execution' || hedge.evidence === 'execution' ? 'execution' : 'order';
       const filledQty = evidence !== 'conflict' && cmp(qty, hedge.filledQty) > 0 ? qty : hedge.filledQty;
       if (hedge.evidence !== evidence || hedge.orderId !== orderId || hedge.filledQty !== filledQty) touchHedge(task, { evidence, orderId, filledQty });
     };
-    const seenOrder = (id: string, row: Row) => {
-      let qty: string | undefined;
-      try { qty = perpOutcome(row, hedge).filledQty; } catch { /* The matching link still proves existence. */ }
-      observe('order', id, qty);
+    const seenOrder = (_id: string, row: Row) => {
+      const report = perpOrderEvidence(row, hedge);
+      if (report) observe(report.kind, report.orderId, report.filledQty);
     };
     let missing = !hedge.evidence && hedge.orderId === '';
     for (let attempt = 0; attempt < RECONCILE_CHECKS; attempt++) {
@@ -1741,7 +1742,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         }
       } catch (error) { log(`BTC 永续订单 ${hedge.link} 成交核对失败：${describe(error)}`); }
     }
-    const note = hedge.evidence === 'conflict' ? 'BTC 永续订单号或成交数量存在冲突，请到交易所人工核对'
+    const note = hedge.evidence === 'conflict' ? 'BTC 永续委托身份或成交数量存在冲突，请到交易所人工核对'
+      : hedge.evidence === 'unquantified' ? 'BTC 永续单有成交记录，成交量尚未核实，请到交易所人工核对'
       : hedge.evidence === 'execution' ? 'BTC 永续单有成交记录，尚未取得一致的委托终态，须到交易所人工核对' : 'BTC 永续单状态未知，已禁止自动重试，对账循环会继续核对';
     if (hedge.message !== note) touchHedge(task, { message: note });
   }

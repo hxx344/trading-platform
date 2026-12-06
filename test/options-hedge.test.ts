@@ -57,6 +57,17 @@ async function open(s: Setup, hedgeRatioPct: number | undefined, engine = s.engi
   return { plan, task: engine.state().tasks[started.taskId]! };
 }
 
+async function lostPerp(s: Setup) {
+  s.fake.perpMode = 'lost';
+  s.fake.failExecutions = true;
+  const { task } = await open(s, 50);
+  s.fake.failExecutions = false;
+  const hedge = task.hedge!, order = s.fake.orders.get(hedge.link)!;
+  const fill = s.fake.executions.find(row => row.orderLinkId === hedge.link)!;
+  assert.deepEqual([task.status, hedge.status, hedge.orderQty], ['recovery_needed', 'unknown', '0.5']);
+  return { task, hedge, order, fill };
+}
+
 test('永续数量：按期权数量的百分比向下取到步长，只补同向持仓的差额，反向或已满足不下单', () => {
   assert.equal(hedgeSide('Call'), 'Buy');
   assert.equal(hedgeSide('Put'), 'Sell');
@@ -320,6 +331,90 @@ test('M50 永续保留已见委托或成交，跨重启后空读及较低累计�
         assert.deepEqual([hedge.status, hedge.filledQty, s.fake.perpCreates.length], ['unknown', '0.2', 1]);
         assert.match(hedge.message!, /冲突/);
       } else assert.deepEqual([hedge.status, hedge.filledQty, s.fake.perpCreates.length], ['filled', '0.5', 1]);
+    } finally { await engine.close(); s.dispose(); }
+  });
+});
+
+test('M50 永续重启后用已见的 0.3 BTC 核对撤单终态', async t => {
+  for (const source of ['Filled 累计不足委托量', '成交明细缺订单号'] as const) await t.test(source, async () => {
+    const s = await setup({ missingSettleMs: 0 });
+    let engine = s.engine;
+    try {
+      const { task, hedge, order, fill } = await lostPerp(s);
+      s.fake.perpSize = -0.3;
+      order.cumExecQty = '0.3';
+      fill.execQty = '0.3';
+      if (source === 'Filled 累计不足委托量') {
+        s.fake.perpVisible = true;
+      } else {
+        delete fill.orderId;
+        s.fake.executions.push({ ...fill },
+          { ...fill, symbol: 'ETHUSDT', orderId: 'other-symbol', execId: 'eth', execQty: '2' },
+          { ...fill, side: 'Buy', orderId: 'other-side', execId: 'buy', execQty: '1' });
+      }
+      await engine.reconcileOnce();
+      assert.equal(hedge.status, 'unknown');
+      assert.equal(hedge.orderId, s.fake.perpVisible ? order.orderId : '');
+      await engine.close();
+
+      engine = s.make();
+      s.fake.perpVisible = true;
+      s.fake.executions = s.fake.executions.filter(row => row.orderLinkId !== hedge.link);
+      order.status = 'Cancelled';
+      order.cumExecQty = source === 'Filled 累计不足委托量' ? '0' : '0.1';
+      await engine.reconcileOnce();
+      const recovered = engine.state().tasks[task.id]!;
+      assert.deepEqual([recovered.status, recovered.hedge!.status, recovered.hedge!.filledQty], ['recovery_needed', 'unknown', '0.3']);
+      await assert.rejects(engine.createPlan({ operation: 'close' }), refused('operation_active'));
+
+      order.cumExecQty = '0.30';
+      await engine.reconcileOnce();
+      assert.deepEqual([recovered.status, recovered.hedge!.status, recovered.hedge!.filledQty, recovered.hedge!.orderId],
+        ['completed', 'partial', '0.3', order.orderId]);
+      assert.equal(engine.stateView().busy, false);
+      assert.equal(s.fake.perpCreates.length, 1);
+    } finally { await engine.close(); s.dispose(); }
+  });
+});
+
+test('M50 永续区分可由足额终态核实的残缺成交和委托冲突', async t => {
+  for (const fault of ['缺成交编号', '明细缺方向', '委托缺下单量', '累计超出委托量', '同一关联号返回反向委托'] as const) await t.test(fault, async () => {
+    const s = await setup({ missingSettleMs: 0 });
+    let engine = s.engine;
+    try {
+      const { task, hedge, order, fill } = await lostPerp(s);
+      const conflict = fault === '累计超出委托量' || fault === '同一关联号返回反向委托';
+      if (fault === '缺成交编号' || fault === '明细缺方向') {
+        if (fault === '缺成交编号') delete fill.execId;
+        else delete fill.side;
+        fill.execQty = '0.3';
+      } else {
+        s.fake.perpVisible = true;
+        if (fault === '委托缺下单量') order.qty = '';
+        else if (fault === '累计超出委托量') order.cumExecQty = '0.6';
+        else order.side = 'Buy';
+      }
+      await engine.reconcileOnce();
+      assert.equal(hedge.evidence, conflict ? 'conflict' : 'unquantified');
+      assert.equal(hedge.filledQty, fault === '缺成交编号' ? '0.3' : '0');
+      if (fault === '同一关联号返回反向委托') assert.equal(hedge.orderId, '');
+      await engine.close();
+      engine = s.make();
+
+      s.fake.perpVisible = true;
+      order.qty = '0.5';
+      order.side = 'Sell';
+      order.status = 'Cancelled';
+      order.cumExecQty = '0.3';
+      await engine.reconcileOnce();
+      const recovered = engine.state().tasks[task.id]!;
+      assert.equal(recovered.status, 'recovery_needed');
+      order.status = 'Filled';
+      order.cumExecQty = '0.5';
+      await engine.reconcileOnce();
+      assert.deepEqual([recovered.status, recovered.hedge!.status, recovered.hedge!.filledQty], conflict
+        ? ['recovery_needed', 'unknown', '0'] : ['completed', 'filled', '0.5']);
+      assert.equal(s.fake.perpCreates.length, 1);
     } finally { await engine.close(); s.dispose(); }
   });
 });

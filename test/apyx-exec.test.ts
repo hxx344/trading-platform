@@ -3948,7 +3948,8 @@ test('minEthGas 为零时，调整档位遇链上撤单 Gas 不足，同一轮�
     assert.ok(alerts.some(message => message.includes('Vault 链上风控撤单失败')));
     assert.equal(engine.store.getCowOrder(original.orderUid)?.cancelRequestedAt, null);
     assert.equal(view.wallet.onchain?.ethWei, lowEth.toString());
-    assert.match(view.blockReason ?? '', /撤单因 Operator ETH/);
+    assert.match(view.blockReason ?? '', /invalidate_orders.*Operator ETH Gas 不足/);
+    assert.ok(view.liveBlockers.some(reason => reason.includes('撤单因 Operator ETH Gas 不足')));
     assert.equal(cow.postCalls, 1, '撤单失败后，同轮新启用的两个买档均不得 POST');
   } finally {
     await engine.drain();

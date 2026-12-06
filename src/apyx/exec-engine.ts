@@ -4989,6 +4989,11 @@ export class ApyxExecEngine {
     }
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
 
+    const maxTotalRaw = BigInt(Math.round(cfg.maxTotalUsdc * 1e6));
+    const fitsTotalBudget = (effectiveUsdc: number) => {
+      const heldRaw = this.store.listActivePositions(this.mode).reduce((sum, p) => sum + BigInt(p.entryUsdcRaw), 0n);
+      return heldRaw + BigInt(Math.round(effectiveUsdc * 1e6)) <= maxTotalRaw;
+    };
     const rolloverCancelTargets: ApyxCowOrderRecord[] = [];
     for (let idx = 0; idx < cfg.tiers.length; idx++) {
       if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) break;
@@ -4998,7 +5003,7 @@ export class ApyxExecEngine {
 
       const before = this.now();
       const planned = planBuyTier(this.store.listTrackingCowOrders(this.mode), cfg, scope, idx, Math.floor(before / 1000));
-      if (!planned) continue;
+      if (!planned || !fitsTotalBudget(planned.effectiveUsdc)) continue;
       // 每笔实盘金库订单使用签名前的同一次角色、护栏和代次快照。
       const tierState = isVaultLive ? await this.refreshWalletOnchainState(signal, true) : null;
       if (!this.isQuoteContextValid(tickEpoch, tickSessionId) || this.wallet !== signingWallet) break;
@@ -5008,10 +5013,9 @@ export class ApyxExecEngine {
       if (this.mode === 'live' && (this.blockReason !== null || hasUndeliveredBuyCancel(stepNowSec)
         || this.currentUnverifiedBuyFills().length > 0)) break;
       const plan = isVaultLive ? planBuyTier(this.store.listTrackingCowOrders(this.mode), cfg, scope, idx, stepNowSec) : planned;
-      if (!plan || plan.openRelayTail?.orderUid !== planned.openRelayTail?.orderUid) continue;
+      if (!plan || plan.openRelayTail?.orderUid !== planned.openRelayTail?.orderUid
+        || (isVaultLive && !fitsTotalBudget(plan.effectiveUsdc))) continue;
       const { openRelayTail } = plan;
-      const heldRaw = this.store.listActivePositions(this.mode).reduce((sum, p) => sum + BigInt(p.entryUsdcRaw), 0n);
-      if (heldRaw + BigInt(Math.round(plan.effectiveUsdc * 1e6)) > BigInt(Math.round(cfg.maxTotalUsdc * 1e6))) continue;
       const tierVault = tierState?.vault ?? null;
       const tierWallet = isVaultLive ? tierState?.onchain ?? null : this.onchainWallet;
       let hedgePrice = strcLivePrice;

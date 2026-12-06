@@ -1623,6 +1623,8 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 **#96 双实时腿到期刷新（R3，回滚版本 v0.195.0）**。50 个配对的 72 小时统计同时到期会延迟同一主线程的交易判断和私有回报处理。实时参数统计读取按原时间间隔选出的价格列，继续按原金额档计算及缺档回退。168 小时因果回放仍从独立只读线程取历史数据。如果实测入场、出场阈值或样本数出现差异，回退本次 `arbSnapshotFor` 的读取变更并重启 DEX 服务，按原路径重建内存快照。资金账户、持仓和录制库沿用既有数据格式。
 
+同机验证发现，仅改用普通推荐的价格投影仍可能超过 Lighter 私有回执等待时间。调整共享价格投影时，影响普通推荐与自适应两条路径；回滚同步恢复 `liveRecommendationSamples` 的原实现。验证须覆盖原抽稀时刻、各时段、两档深度及空值、含 Var 的旧表历史，以及首次查询、缓存命中和到期刷新。
+
 - **配置持久化**：状态键 `arbConfig` 存 `ArbConfig`（默认 `enabled: false`、`pairs: []`、`openMode: 'parallel_ioc'`、`clipUsd: 500`、`maxPairNotionalUsd: 2_000`、`maxClipsPerPair: 3`、`clipCooldownSec: 3`、`clipStepBps: 1.5`、`minIocSlippageBps: 10`、`maxIocSlippageBps: 35`、`minEntryBps: 6`、`maxEntryBps: 80`、`minExitBps: -6`、`maxExitBps: 1`、`fundingWeight: 0.5`、`maxFundingTiltBps: 2.5`、`requireGrowthMode: true`、`refreshSec: 300`，配对上限 `ARB_MAX_PAIRS = 50`）。
 - **公式与滞后平滑**：`computeAdaptiveParams` 按当前 `RegimeStats`（不足 `minSamples` 时回退全局 `allStats`）与实盘遥测（`summarizeArbTelemetry`）计算：成本底线 `costFloor = cost / 2 + feeRt + 4 * effSlip + minNetBps`；统计目标取 `max(0.6 * dev95 + 0.4 * dev90 - cost / 2, 1.8 * sigma)` 并叠加单腿率（`> 15%` 加 `3 bps`）与负净利惩罚（封顶 `6 bps`）；按估算持有时长 `expHoldH = clamp(halfLifeMin / 60 * 1.5, 0.25, 8)` 倾斜资金费方向，逆资金费达 `-0.5 bps/h` 时最大持仓缩至 `0.65×`；快回归（`halfLifeMin <= 45` 且日穿越 `>= 4`）使用负值过冲平仓；依据 `1k` 盘口冲击与单腿率向下缩量 `clipUsd`，低于 `Math.max(15, ceil(minQuote * 1.2))` 时拦截。同状态重算时通过 EMA 平滑滞后（入场 `2.5 bps`、出场 `1.0 bps`、滑点 `5.0 bps`）防抖动；`commitLiveSettings`、`rebuildPairs`、`updateSettings` 与 `updateArbConfig` 时清空 `arbSnapshots` 缓存。
 

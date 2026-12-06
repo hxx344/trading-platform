@@ -91,7 +91,10 @@ test('按间隔逐条定位着读与逐条全读的结果相同：基线预热�
   const thinned = all.filter(item => item.t - kept >= LIVE_BASELINE_GAP_MS && (kept = item.t, true));
   assert.deepEqual(store.samplesSpaced(LIVE_BTC, from, T0, LIVE_BASELINE_GAP_MS), thinned, '抽稀后的样本与逐条过滤的相同（基差算不出的也照留）');
   const prices = store.liveRecommendationSamples(LIVE_BTC, from, T0, LIVE_BASELINE_GAP_MS);
-  assert.deepEqual(prices.map(s => s.t), thinned.map(s => s.t), '不整齐的样本和缺口仍从上一条取用时刻计算间隔');
+  assert.deepEqual(prices, thinned.map(s => ({
+    ...pointOf(s), aBid1k: s.aBid1k, aAsk1k: s.aAsk1k, bBid1k: s.bBid1k, bAsk1k: s.bAsk1k,
+    aBid100k: s.aBid100k, aAsk100k: s.aAsk100k, bBid100k: s.bBid100k, bAsk100k: s.bAsk100k,
+  })), '自适应和推荐的固定列序逐行对应完整样本，保留缺档、时段和不整齐的取样时刻');
   for (const bucket of ['1k', '100k'] as const) {
     assert.deepEqual(symbolStats('equity', prices, 15, bucket), symbolStats('equity', thinned, 15, bucket), '各时段和全天的推荐输入一致');
   }

@@ -320,6 +320,7 @@ export function openVarLighterStore(file: string) {
       s.a_bid1k AS aBid1k, s.a_ask1k AS aAsk1k, s.b_bid1k AS bBid1k, s.b_ask1k AS bAsk1k,
       s.a_bid100k AS aBid100k, s.a_ask100k AS aAsk100k, s.b_bid100k AS bBid100k, s.b_ask100k AS bAsk100k
     FROM chosen CROSS JOIN leg_samples s WHERE s.symbol = :symbol AND s.t = chosen.t ORDER BY chosen.t`);
+  livePrices.setReturnArrays(true);
   const baselineRange = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   const oldBaselineRange = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   const seekSample = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
@@ -661,7 +662,13 @@ export function openVarLighterStore(file: string) {
       return [...sampleRange(symbol, from, to)];
     },
     liveRecommendationSamples(symbol: string, from: number, to: number, gapMs: number): PriceSample[] {
-      return livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) }) as unknown as PriceSample[];
+      // StatementSync 按列名逐行创建的对象会拖慢大批统计。只在这个固定投影按列序读，
+      // 再以普通对象交回同一份 PriceSample，保留两侧缺档的 null。
+      const rows = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) }) as unknown as
+        [number, Regime, number, number, number, number, number, ...Array<number | null>][];
+      return rows.map(([t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k]) => ({
+        t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k,
+      }));
     },
     /**
      * 按间隔抽稀的样本（至多 limit 条）：[from, to] 里的第一条，之后每次取「上一条的时刻 + gapMs」以后的第一条，走主键逐条定位、不读中间的。

@@ -2850,18 +2850,18 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
     assert.ok(sell && buy);
     const sellBook = ctx.fake.bookOrders.get(sell.clientOrderId)!;
     const canceledId = randomUUID();
-    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills');
+    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills_safe');
     store.tx(() => {
       task.status = 'completed';
       task.closedAt = task.updatedAt;
       task.sellLong.filledQty = task.buyShort.filledQty = '262';
       task.sellLong.filledNotional = add(mul('261', '44'), sell.price);
-      task.buyShort.filledNotional = mul('262', '41');
+      task.buyShort.filledNotional = mul('262', '44');
       delete task.sellLong.missingFillPrice;
       delete task.buyShort.missingFillPrice;
       store.updateTask(task);
       const rawSell = { ...sell, state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: null };
-      const rawBuy = { ...buy, state: 'canceled' as const, settled: true, filledQuantity: '262', averagePrice: '41' };
+      const rawBuy = { ...buy, state: 'canceled' as const, settled: true, filledQuantity: '262', averagePrice: '44' };
       store.updateOrder(rawSell);
       store.updateOrder(rawBuy);
       for (let i = 0; i < 261; i++) {
@@ -2888,10 +2888,19 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
     const cursor = store.getTask(task.id)!.fillRebuild;
     assert.ok(cursor);
     const buyBook = ctx.fake.bookOrders.get(buy.clientOrderId)!;
-    ctx.trading.push(buy.accountId, { e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, o: {
+    const pushOldBuy = (price: string, offset: number) => ctx.trading.push(buy.accountId, { e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow + offset, o: {
       c: buyBook.clientOrderId, i: buyBook.orderId, s: buyBook.symbol, S: buyBook.side, ps: buyBook.positionSide,
-      p: buyBook.price, q: buyBook.origQty, z: '262', ap: '43', X: 'CANCELED', T: ctx.fake.clockNow,
+      p: buyBook.price, q: buyBook.origQty, z: '262', ap: price, X: 'CANCELED', T: ctx.fake.clockNow + offset,
     } });
+    pushOldBuy('44', -ctx.fake.clockNow); // Missing exchange time is represented as zero by the WS parser.
+    pushOldBuy('39', 10);
+    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
+    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, undefined);
+    pushOldBuy('44.00', 30);
+    pushOldBuy('39', 20);
+    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
+    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, ctx.fake.clockNow + 30);
+    pushOldBuy('43', 40);
     assert.equal(historical().buyShort.avgPrice, '43');
     engine.close();
     store.db.exec(`CREATE TRIGGER fail_fill_rebuild BEFORE UPDATE ON unwind_tasks
@@ -2985,6 +2994,117 @@ test('拆单下单、撤单和查单在 WS 先结清后只接受原单的同量 
       } finally { engine.close(); store.close(); ctx.cleanup(); }
     });
   }
+});
+
+test('拆单旧库隔离损坏 JSON 与持续写失败的历史任务，健康任务和在途撤单仍推进', async () => {
+  const ctx = setupUnwind();
+  let engine = ctx.makeEngine();
+  const store = openUnwindStore(ctx.dir);
+  try {
+    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+    const { task: live } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+    await engine.tick();
+    engine.close();
+    const active = store.getTask(live.id)!;
+    const order = store.listTaskOrders(live.id)[0]!;
+    const damagedId = randomUUID(), goodId = randomUUID(), failures: string[] = [];
+    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills_safe');
+    store.tx(() => {
+      const history = structuredClone(active);
+      history.status = 'canceled';
+      history.closedAt = history.updatedAt;
+      delete history.sellLong.missingFillPrice;
+      delete history.buyShort.missingFillPrice;
+      const fill = { ...order, state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: '44' };
+      for (let i = 0; i < 14; i++) {
+        const id = randomUUID();
+        failures.push(id);
+        store.insertTask({ ...history, id, pairId: 'broken', createdAt: history.createdAt + 100 + i });
+        store.insertOrder({ ...fill, taskId: id, clientOrderId: `blocked-${i}` });
+      }
+      store.insertTask({ ...history, id: goodId });
+      store.insertOrder({ ...fill, taskId: goodId, clientOrderId: 'healthy-history' });
+      store.db.prepare(`INSERT INTO unwind_tasks(id,pair_id,symbol,status,final,created_at,updated_at,json)
+        VALUES(?,?,'XAGUSD1','canceled',1,?,?,'{incomplete')`).run(damagedId, live.pairId, active.createdAt, active.updatedAt);
+      store.insertOrder({ ...fill, taskId: damagedId, clientOrderId: 'damaged-history' });
+    });
+    store.db.exec(`CREATE TRIGGER reject_history_update BEFORE UPDATE ON unwind_tasks WHEN OLD.pair_id='broken'
+      BEGIN SELECT RAISE(ABORT, 'injected failure for isolated historical tasks'); END`);
+    const posts = ctx.fake.actionLog.filter(c => c.method === 'POST').length;
+    engine = ctx.makeEngine();
+    const state = () => engine.views.state('xau');
+    assert.equal(state().available, true);
+    assert.equal(state().activeTask!.status, 'pausing');
+    assert.equal(state().activeOrders.filter(o => !o.settled).length, 2);
+    assert.ok(state().error?.includes(damagedId));
+    const marked = () => Number(store.db.prepare('SELECT count(*) AS n FROM unwind_fill_rebuild_errors').get()!.n);
+    for (let i = 0; i < 3; i++) {
+      ctx.advance(60_000);
+      await engine.tick();
+    }
+    assert.equal(state().activeTask!.status, 'paused');
+    assert.equal(state().activeOrders.filter(o => !o.settled).length, 0);
+    assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, posts);
+    assert.equal(store.getTask(goodId)![order.leg].filledNotional, '44');
+    assert.equal(marked(), failures.length + 1);
+    const latestRetry = store.db.prepare('SELECT retry_at FROM unwind_fill_rebuild_errors WHERE task_id=?').get(failures.at(-1)!)!;
+    assert.ok(Number(latestRetry.retry_at) > active.createdAt + 60_000);
+    store.db.exec('DROP TRIGGER reject_history_update');
+    ctx.advance(60_000);
+    await engine.tick(); await engine.tick();
+    assert.equal(marked(), 1);
+    for (const id of failures) assert.equal(store.getTask(id)![order.leg].filledNotional, '44');
+    store.prune(ctx.fake.clockNow + 1);
+    assert.equal(store.db.prepare('SELECT json FROM unwind_tasks WHERE id=?').get(damagedId)!.json, '{incomplete');
+    assert.equal(store.getOrder('damaged-history')!.filledQuantity, '1');
+  } finally { engine.close(); store.close(); ctx.cleanup(); }
+});
+
+test('602 张原单的活动拆单重启先撤两张在途单，每轮历史读取均在 256 条以内', async t => {
+  const ctx = setupUnwind();
+  let engine = ctx.makeEngine();
+  const store = openUnwindStore(ctx.dir);
+  try {
+    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+    const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+    await engine.tick();
+    engine.close();
+    const active = store.getTask(task.id)!;
+    const order = store.listTaskOrders(task.id)[0]!;
+    store.tx(() => {
+      delete active.sellLong.missingFillPrice;
+      delete active.buyShort.missingFillPrice;
+      active[order.leg].filledQty = '600';
+      active[order.leg].filledNotional = '26400';
+      store.updateTask(active);
+      for (let i = 0; i < 600; i++) store.insertOrder({ ...order, clientOrderId: `capacity-history-${i}`,
+        state: 'canceled', settled: true, filledQuantity: '1', averagePrice: '44' });
+    });
+    const parse = JSON.parse;
+    let reads = 0;
+    t.mock.method(JSON, 'parse', (...args: Parameters<typeof JSON.parse>) => {
+      const value = parse(...args);
+      if (typeof value?.clientOrderId === 'string' && value.clientOrderId.startsWith('capacity-history-')) reads++;
+      return value;
+    });
+    engine = ctx.makeEngine();
+    assert.equal(store.getTask(task.id)!.status, 'pausing');
+    assert.ok(reads > 0 && reads <= 256, `startup read ${reads} historical orders`);
+    assert.equal(store.listOpenOrders(task.id).length, 2);
+    for (let i = 0; i < 2; i++) {
+      reads = 0;
+      await engine.tick();
+      assert.ok(reads > 0 && reads <= 256, `tick read ${reads} historical orders`);
+      assert.equal(store.getTask(task.id)!.status, 'paused');
+      assert.equal(store.listOpenOrders(task.id).length, 0);
+    }
+    const closed = store.getTask(task.id)!;
+    assert.equal(closed.fillRebuild, undefined);
+    assert.equal(closed[order.leg].missingFillPrice, false);
+    assert.equal(closed[order.leg].filledQty, '600');
+    assert.equal(closed[order.leg].filledNotional, '26400');
+    assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, 2);
+  } finally { engine.close(); store.close(); ctx.cleanup(); }
 });
 
 test('#125 双配对共用 signer：100/500 ms 行情、持仓滞后与 403/429 急撤整链请求基线', async t => {

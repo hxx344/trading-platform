@@ -12,8 +12,11 @@ const UNWIND_SCHEMA_VERSION = 1;
 const RETENTION_MS = 90 * 86_400_000;
 const FILL_REBUILD_TASK_LIMIT = 12;
 const FILL_REBUILD_ORDER_LIMIT = 256;
-const NEEDS_FILL_REBUILD = `json_extract(json, '$.sellLong.missingFillPrice') IS NULL
-  OR json_extract(json, '$.buyShort.missingFillPrice') IS NULL`;
+const NEEDS_FILL_REBUILD = `CASE WHEN json_valid(json) THEN
+  json_extract(json, '$.sellLong.missingFillPrice') IS NULL OR json_extract(json, '$.buyShort.missingFillPrice') IS NULL
+  ELSE 1 END`;
+
+export class UnwindTaskDataError extends Error {}
 
 interface LegFillTotals {
   filledQty: string;
@@ -130,10 +133,10 @@ export interface UnwindStore {
   getTask(id: string): UnwindTaskRecord | null;
   getActiveTaskForPair(pairId: string): UnwindTaskRecord | null;
   listActiveTasks(): UnwindTaskRecord[];
-  listTasksForPair(pairId: string, limit?: number): UnwindTaskRecord[];
+  listTasksForPair(pairId: string, limit?: number): { tasks: UnwindTaskRecord[]; errors: string[] };
   insertTask(task: UnwindTaskRecord): void;
   updateTask(task: UnwindTaskRecord): void;
-  rebuildLegacyFills(): void;
+  rebuildLegacyFills(at: number, log: (line: string) => void): void;
   getOrder(clientOrderId: string): UnwindOrderRecord | null;
   listOpenOrders(taskId: string): UnwindOrderRecord[];
   listTaskOrders(taskId: string, limit?: number): UnwindOrderRecord[];
@@ -198,7 +201,12 @@ export function openUnwindStore(dir: string): UnwindStore {
       request_id TEXT PRIMARY KEY REFERENCES unwind_commands(request_id) ON DELETE CASCADE,
       session_digest TEXT NOT NULL
     )`);
-    db.exec(`CREATE INDEX IF NOT EXISTS unwind_tasks_rebuild_fills ON unwind_tasks(created_at DESC) WHERE ${NEEDS_FILL_REBUILD}`);
+    db.exec(`CREATE INDEX IF NOT EXISTS unwind_tasks_rebuild_fills_safe ON unwind_tasks(created_at DESC) WHERE ${NEEDS_FILL_REBUILD};
+      DROP INDEX IF EXISTS unwind_tasks_rebuild_fills;
+      CREATE TABLE IF NOT EXISTS unwind_fill_rebuild_errors (
+        task_id TEXT PRIMARY KEY REFERENCES unwind_tasks(id) ON DELETE CASCADE, retry_at INTEGER NOT NULL, reason TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS unwind_fill_retry ON unwind_fill_rebuild_errors(retry_at)`);
   } catch (error) {
     db.close();
     throw error;
@@ -218,11 +226,24 @@ export function openUnwindStore(dir: string): UnwindStore {
   };
 
   const isFinal = (status: UnwindTaskStatus): number => (status === 'completed' || status === 'canceled' ? 1 : 0);
-  const parseTask = (row: { json: string } | undefined): UnwindTaskRecord | null => (row ? JSON.parse(row.json) as UnwindTaskRecord : null);
+  function parseTask(row: Record<string, unknown>): UnwindTaskRecord {
+    try {
+      const task = JSON.parse(String(row.json)) as UnwindTaskRecord;
+      if (task?.id === row.id && task.sellLong && task.buyShort && task.config) return task;
+    } catch { /* Keep the stored bytes and identify the affected task. */ }
+    throw new UnwindTaskDataError(`拆单任务 ${row.id} 的记录损坏，原记录已保留，请核对`);
+  }
+  const taskFrom = (row: Record<string, unknown> | undefined) => row ? parseTask(row) : null;
   const parseOrder = (row: { json: string } | undefined): UnwindOrderRecord | null => (row ? JSON.parse(row.json) as UnwindOrderRecord : null);
 
   // The existing (task_id, created_at DESC) index orders timestamp ties by rowid.
-  const rebuildTasks = db.prepare(`SELECT json FROM unwind_tasks WHERE ${NEEDS_FILL_REBUILD} ORDER BY created_at DESC LIMIT ?`);
+  const rebuildTasks = db.prepare(`SELECT id FROM unwind_tasks WHERE ${NEEDS_FILL_REBUILD}
+    AND NOT EXISTS (SELECT 1 FROM unwind_fill_rebuild_errors e WHERE e.task_id=unwind_tasks.id) ORDER BY created_at DESC LIMIT ?`);
+  const failedTasks = db.prepare('SELECT task_id AS id FROM unwind_fill_rebuild_errors WHERE retry_at<=? ORDER BY retry_at, rowid LIMIT ?');
+  const anyFailure = db.prepare('SELECT 1 FROM unwind_fill_rebuild_errors LIMIT 1');
+  const saveFailure = db.prepare(`INSERT INTO unwind_fill_rebuild_errors(task_id,retry_at,reason) VALUES(?,?,?)
+    ON CONFLICT(task_id) DO UPDATE SET retry_at=excluded.retry_at, reason=excluded.reason`);
+  const clearFailure = db.prepare('DELETE FROM unwind_fill_rebuild_errors WHERE task_id=?');
   const rebuildOrders = db.prepare(`SELECT rowid, created_at, json FROM unwind_orders
     WHERE task_id = :task AND created_at = :at AND rowid > :row
     UNION ALL SELECT rowid, created_at, json FROM unwind_orders WHERE task_id = :task AND created_at < :at
@@ -232,10 +253,30 @@ export function openUnwindStore(dir: string): UnwindStore {
   return {
     db,
     tx,
-    getTask: id => parseTask(db.prepare('SELECT json FROM unwind_tasks WHERE id = ?').get(id) as { json: string } | undefined),
-    getActiveTaskForPair: pairId => parseTask(db.prepare('SELECT json FROM unwind_tasks WHERE pair_id = ? AND final = 0').get(pairId) as { json: string } | undefined),
-    listActiveTasks: () => (db.prepare('SELECT json FROM unwind_tasks WHERE final = 0 ORDER BY created_at ASC').all() as { json: string }[]).map(row => JSON.parse(row.json) as UnwindTaskRecord),
-    listTasksForPair: (pairId, limit = 15) => (db.prepare('SELECT json FROM unwind_tasks WHERE pair_id = ? ORDER BY created_at DESC LIMIT ?').all(pairId, limit) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindTaskRecord),
+    getTask: id => taskFrom(db.prepare('SELECT id,json FROM unwind_tasks WHERE id = ?').get(id)),
+    getActiveTaskForPair: pairId => taskFrom(db.prepare('SELECT id,json FROM unwind_tasks WHERE pair_id = ? AND final = 0').get(pairId)),
+    listActiveTasks() {
+      const tasks: UnwindTaskRecord[] = [];
+      for (const row of db.prepare('SELECT id,json FROM unwind_tasks WHERE final=0 ORDER BY created_at ASC').all()) {
+        try { tasks.push(parseTask(row)); }
+        catch (error) { if (!(error instanceof UnwindTaskDataError)) throw error; }
+      }
+      return tasks;
+    },
+    listTasksForPair(pairId, limit = 15) {
+      const tasks: UnwindTaskRecord[] = [], errors: string[] = [];
+      for (const row of db.prepare(`SELECT t.id,t.json,e.reason FROM unwind_tasks t
+        LEFT JOIN unwind_fill_rebuild_errors e ON e.task_id=t.id WHERE t.pair_id=? ORDER BY t.created_at DESC LIMIT ?`).all(pairId, limit)) {
+        try { tasks.push(parseTask(row)); }
+        catch (error) {
+          if (!(error instanceof UnwindTaskDataError)) throw error;
+          errors.push(error.message);
+          continue;
+        }
+        if (row.reason) errors.push(String(row.reason));
+      }
+      return { tasks, errors };
+    },
     insertTask(task) {
       db.prepare('INSERT INTO unwind_tasks (id, pair_id, symbol, status, final, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(task.id, task.pairId, task.symbol, task.status, isFinal(task.status), task.createdAt, task.updatedAt, JSON.stringify(task));
@@ -244,40 +285,51 @@ export function openUnwindStore(dir: string): UnwindStore {
       db.prepare('UPDATE unwind_tasks SET status = ?, final = ?, updated_at = ?, json = ? WHERE id = ?')
         .run(task.status, isFinal(task.status), task.updatedAt, JSON.stringify(task), task.id);
     },
-    rebuildLegacyFills() {
+    rebuildLegacyFills(at, log) {
       if (fillsRebuilt) return;
-      if (!rebuildTasks.get(1)) {
-        fillsRebuilt = true;
-        return;
-      }
-      tx(() => {
-        let remaining = FILL_REBUILD_ORDER_LIMIT;
-        for (const row of rebuildTasks.all(FILL_REBUILD_TASK_LIMIT)) {
-          const task = JSON.parse(row.json as string) as UnwindTaskRecord;
-          const cursor = task.fillRebuild ?? {
-            createdAt: Number.MAX_SAFE_INTEGER, rowId: 0, sellLong: emptyFillTotals(), buyShort: emptyFillTotals(),
-          };
-          const rows = rebuildOrders.all({ task: task.id, at: cursor.createdAt, row: cursor.rowId, size: remaining });
-          for (const item of rows) {
-            const order = JSON.parse(item.json as string) as UnwindOrderRecord;
-            addOrderFill(cursor[order.leg], order);
-            cursor.createdAt = item.created_at as number;
-            cursor.rowId = item.rowid as number;
-          }
-          remaining -= rows.length;
-          if (remaining === 0) {
-            task.fillRebuild = cursor;
+      const candidates = rebuildTasks.all(FILL_REBUILD_TASK_LIMIT);
+      candidates.push(...failedTasks.all(at, FILL_REBUILD_TASK_LIMIT - candidates.length));
+      if (!candidates.length) fillsRebuilt = !anyFailure.get();
+      let remaining = FILL_REBUILD_ORDER_LIMIT;
+      for (const row of candidates) {
+        if (!remaining) break;
+        const id = String(row.id);
+        try {
+          tx(() => {
+            const task = this.getTask(id);
+            if (!task || (task.sellLong.missingFillPrice != null && task.buyShort.missingFillPrice != null)) {
+              clearFailure.run(id);
+              return;
+            }
+            const cursor = task.fillRebuild ?? {
+              createdAt: Number.MAX_SAFE_INTEGER, rowId: 0, sellLong: emptyFillTotals(), buyShort: emptyFillTotals(),
+            };
+            const rows = rebuildOrders.all({ task: task.id, at: cursor.createdAt, row: cursor.rowId, size: remaining });
+            remaining -= rows.length; // A failed write still consumed these reads.
+            for (const item of rows) {
+              const order = JSON.parse(item.json as string) as UnwindOrderRecord;
+              addOrderFill(cursor[order.leg], order);
+              cursor.createdAt = item.created_at as number;
+              cursor.rowId = item.rowid as number;
+            }
+            if (remaining === 0) {
+              task.fillRebuild = cursor;
+            } else {
+              // A live report may already have recomputed one leg between two batches.
+              for (const leg of ['sellLong', 'buyShort'] as const) {
+                if (task[leg].missingFillPrice == null) Object.assign(task[leg], cursor[leg]);
+              }
+              delete task.fillRebuild;
+            }
             this.updateTask(task);
-            break;
-          }
-          // A live report may already have recomputed one leg between two batches.
-          for (const leg of ['sellLong', 'buyShort'] as const) {
-            if (task[leg].missingFillPrice == null) Object.assign(task[leg], cursor[leg]);
-          }
-          delete task.fillRebuild;
-          this.updateTask(task);
+            clearFailure.run(id);
+          });
+        } catch (error) {
+          const reason = error instanceof UnwindTaskDataError ? error.message : `拆单任务 ${id} 的历史成交汇总失败，保留原记录稍后重试`;
+          saveFailure.run(id, at + 60_000, reason);
+          log(reason);
         }
-      });
+      }
     },
     getOrder: clientOrderId => parseOrder(db.prepare('SELECT json FROM unwind_orders WHERE client_order_id = ?').get(clientOrderId) as { json: string } | undefined),
     listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC').all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
@@ -307,8 +359,10 @@ export function openUnwindStore(dir: string): UnwindStore {
     },
     prune(cutoff = Date.now() - RETENTION_MS) {
       tx(() => {
-        db.prepare('DELETE FROM unwind_orders WHERE task_id IN (SELECT id FROM unwind_tasks WHERE final = 1 AND updated_at < ?)').run(cutoff);
-        db.prepare('DELETE FROM unwind_tasks WHERE final = 1 AND updated_at < ?').run(cutoff);
+        const eligible = `final=1 AND updated_at<? AND json_valid(json)
+          AND NOT EXISTS (SELECT 1 FROM unwind_fill_rebuild_errors e WHERE e.task_id=unwind_tasks.id)`;
+        db.prepare(`DELETE FROM unwind_orders WHERE task_id IN (SELECT id FROM unwind_tasks WHERE ${eligible})`).run(cutoff);
+        db.prepare(`DELETE FROM unwind_tasks WHERE ${eligible}`).run(cutoff);
         db.prepare(`DELETE FROM unwind_commands WHERE accepted_at < ?
         AND NOT EXISTS (SELECT 1 FROM unwind_command_sessions s WHERE s.request_id = unwind_commands.request_id)`).run(cutoff);
       });

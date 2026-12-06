@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { LighterPrivateStream } from '../src/varlighter/lighter-private.ts';
-import { createLighterTrader } from '../src/varlighter/orders.ts';
+import { cloidOf, createEntropyTrader, createLighterTrader } from '../src/varlighter/orders.ts';
+import { agentResponse } from '../test/fixtures/dex-agent.ts';
 import { Socket } from './dex-bench-market.ts';
 
 export async function privateOrders(now) {
@@ -77,4 +78,41 @@ export async function privateOrders(now) {
     },
     close: () => stream.close(),
   };
+}
+
+// 两条 HL 腿在同一主事件循环签名和处理 ACK，比较每次传输一笔与合成一份订单数组。
+export async function compareTransports(now) {
+  const address = '0x' + 'ab'.repeat(20), key = { address, privateKey: '0x' + '11'.repeat(32) };
+  const packets = [], rows = [], control = () => new AbortController().signal;
+  let seq = 30_000, nonce = now();
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url.endsWith('/exchange')) {
+      packets.push(body.action.orders);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => ({ filled: { totalSz: o.s, avgPx: '100' } })) } } });
+    }
+    if (body.type === 'perpDexs') return Response.json([null, { name: 'xyz' }, { name: 'io' }]);
+    return agentResponse(body.type, address) ?? Response.json({ role: 'missing' });
+  };
+  const opts = { key, nextNonce: () => ++nonce, fetchImpl, now };
+  const io = createEntropyTrader({ ...opts, dex: 'io' }), xyz = createEntropyTrader({ ...opts, dex: 'xyz' });
+  const market = (venue, dex) => ({ venue, symbol: 'NVDA', coin: dex + ':NVDA', id: 2, sizeDecimals: 2, priceDecimals: 2, minBase: .01, minQuote: 10 });
+  for (let i = 0; i < 4; i++) for (const mode of ['batch', 'parallel', 'sequential']) {
+    const a = { market: market('xyz', 'xyz'), dex: 'xyz', side: 'sell', qty: .5, limit: 100, reduceOnly: true, clientId: ++seq };
+    const b = { ...a, market: market('entropy', 'io'), dex: 'io', side: 'buy', clientId: ++seq };
+    const start = performance.now(), previous = packets.length;
+    let results;
+    if (mode === 'batch') results = await io.placeBatch([a, b], control);
+    else if (mode === 'parallel') results = await Promise.all([xyz.place(a, control), io.place(b, control)]);
+    else results = [await xyz.place(a, control), await io.place(b, control)];
+    const elapsed = performance.now() - start, frames = packets.slice(previous);
+    assert.equal(frames.length, mode === 'batch' ? 1 : 2);
+    assert.deepEqual(frames.flat().map(o => [o.c, o.a, o.r, Number(o.s)]).sort(), [
+      [cloidOf(a.clientId), 110002, true, .5], [cloidOf(b.clientId), 120002, true, .5],
+    ].sort());
+    assert.ok(results.every(r => r.kind === 'done' && r.filledQty === .5));
+    rows.push({ mode, ms: elapsed });
+  }
+  return rows;
 }

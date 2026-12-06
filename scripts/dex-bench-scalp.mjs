@@ -6,7 +6,7 @@ import { Socket } from './dex-bench-market.ts';
 import { scalpKey } from './dex-bench-workers.mjs';
 
 // 只在专项临时目录生成固定假账户，正式持仓恢复、三路去重、trail 平仓与遥测照常工作。
-export function heldScalp(dir, store, at, clock) {
+export function heldScalp(dir, store, at, clock, longerHold = false) {
   const keys = createLiveKeysStore(dir), address = '0x' + 'ab'.repeat(20);
   keys.set('entropy_scalp', { address, privateKey: '0x' + '11'.repeat(32) });
   const market = { venue: 'entropy', symbol: 'NVDA', coin: 'io:NVDA', id: 0, name: 'NVDA', sizeDecimals: 2, priceDecimals: 2,
@@ -54,14 +54,15 @@ export function heldScalp(dir, store, at, clock) {
       return Response.json({});
     },
     pulse(engine, i) {
-      const t = clock(), mid = i >= 29 && i < 33 ? 100.20 : 100;
+      const up = longerHold ? 73 : 29;
+      const t = clock(), mid = i >= up && i < up + 4 ? 100.20 : 100;
       for (const s of dex) if (s.readyState === 1) s.push(JSON.stringify({ channel: 'bbo', data: { coin: market.coin, time: t, bbo: [{ px: '99.99', sz: '10' }, { px: '100.01', sz: '10' }] } }));
       const event = JSON.stringify({ e: 'bookTicker', s: 'NVDAUSDT', u: 1000 + i, T: t - 12, E: t - 5, b: String(mid - .01), a: String(mid + .01), B: String(i % 2 ? 5 : 10), A: '5' });
       const open = feeds.filter(s => s.readyState === 1);
       for (const s of open) s.push(event);
       duplicates += Math.max(0, open.length - 1);
-      if (i === 30) peak = engine.scalp().active()[0]?.bestLeadMid;
-      if (i === 27) {
+      if (i === up + 1) peak = engine.scalp().active()[0]?.bestLeadMid;
+      if (i === (longerHold ? 3 : 27)) {
         assert.equal(open.length, 3);
         open[0].close(); open[0].onclose?.({}); disconnected = true;
       }
@@ -70,6 +71,7 @@ export function heldScalp(dir, store, at, clock) {
       await engine.scalp().idle();
       assert.deepEqual(engine.scalp().active(), []);
       assert.equal(sends.length, 1); assert.equal(peak, 100.2);
+      if (longerHold) assert.ok(feeds.length > 3, '原断开槽在持仓仍开放时重连');
       const view = engine.views.scalpTelemetry('168', '5');
       assert.equal(view.ordersTotal, 1);
       assert.equal(view.orders[0].clientId, sends[0]); assert.equal(view.orders[0].filledQty, 2);

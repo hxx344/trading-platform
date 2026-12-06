@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
+import { run as runTests } from 'node:test';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { AUTO_JITTER_MS, AUTO_REFRESH_MS, createVarLighterEngine, SETTINGS_KEY, TICKS_PAGE_MAX } from '../src/varlighter/engine.ts';
@@ -18,7 +19,7 @@ import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { TICK_SEQ } from '../src/varlighter/tick-store.ts';
 import { sampleAt, Socket } from './dex-bench-market.ts';
-import { privateOrders } from './dex-bench-private.mjs';
+import { compareTransports, privateOrders } from './dex-bench-private.mjs';
 import { heldScalp } from './dex-bench-scalp.mjs';
 import { day, denseRows, scalpKey, seedLead, seedRecording, startWire, symbols } from './dex-bench-workers.mjs';
 
@@ -26,11 +27,14 @@ const size = Number(process.argv[3] ?? 1), slowAckMs = Number(process.argv[4] ??
 const injectMs = Number(process.argv[5] ?? 0);
 const mode = process.argv[6] ?? 'adaptive';
 assert.ok(mode === 'adaptive' || (mode === 'split' && size > 1));
+const cadence = process.argv[7];
+assert.ok(!cadence || cadence === '1s' || cadence === '100ms');
 assert.ok([1, 20, 50].includes(size) && Number.isInteger(slowAckMs) && slowAckMs >= 0 && slowAckMs <= 5_000);
 assert.ok(Number.isInteger(injectMs) && injectMs >= 0 && injectMs <= 10_000);
 const base = Date.parse('2026-12-01T15:00:00Z'), minute = 60_000, budgetMs = DEFAULT_LIVE_EXEC.openSignalMaxLagMs;
 const aCount = Math.min(MAX_DEPTH_MARKETS, size), bCount = size / aCount;
 const name = id => symbols[id - 1] ?? ('A' + id);
+const recordSymbols = cadence ? Array.from({ length: 20 }, (_, i) => name(i + 1)) : symbols;
 const pairs = Array.from({ length: size }, (_, i) => ({ a: { venue: 'lighter', symbol: name(i % aCount + 1) },
   b: { venue: 'rh', symbol: 'B' + (1 + Math.floor(i / aCount)) }, ratio: 1, kind: 'crypto', note: '' }));
 const keys = pairs.map(p => pairKey(p.a, p.b));
@@ -94,6 +98,19 @@ async function exportHistory(views) {
   return { rows, pages, largestRowsBytes: largest };
 }
 
+async function executionGuards() {
+  // 守卫用例使用独立测试进程和同盘临时库。主事件循环同时处理实际连接器的订单与确认。
+  const files = ['dex-arb-adaptive', 'dex-live', 'dex-orders', 'dex-spread-hotpath'].map(n => path.resolve('test', n + '.test.ts'));
+  const results = [];
+  for await (const { type, data } of runTests({ files, isolation: 'process', concurrency: 1,
+    testNamePatterns: [/实时盘口深度缩量|Entropy 首腿等待授权期间|createEntropyTrader.placeBatch：混合|行情流推送判断持续出错/] })) {
+    if (type === 'test:fail') throw data.details.error;
+    if (type === 'test:pass' && !data.skip) results.push({ name: data.name, ms: round(data.details.duration_ms) });
+  }
+  assert.equal(results.length, 4);
+  return results;
+}
+
 async function recoverRecording(socket) {
   const rowsAfter = k => query(tickFile, "SELECT k,bid FROM ticks JOIN legs ON ticks.leg=legs.id WHERE key='lighter:NVDA' AND k>? ORDER BY k", k);
   const last = () => query(tickFile, "SELECT MAX(k) AS k FROM ticks JOIN legs ON ticks.leg=legs.id WHERE key='lighter:NVDA'")[0].k;
@@ -145,7 +162,7 @@ try {
     combos: [], confirmed: keys, auto: autoKeys, pairs }, base);
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: arbKeys }, base);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: keys }, base);
-  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols }, base);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: recordSymbols }, base);
   seedRecording(tickFile, base); seedLead(leadFile, base, base + expireAfter + 100);
   for (const method of ['samplesSpaced', 'liveRecommendationSamples']) {
     const read = store[method];
@@ -162,7 +179,12 @@ try {
     const t = performance.now(), info = checkpoint();
     checkpoints.push({ ...info, ms: round(performance.now() - t) }); return info;
   };
-  const sockets = new Map(), ackBegins = new Map(), trail = heldScalp(dir, store, base, () => now);
+  const sockets = new Map(), ackBegins = new Map(), trail = heldScalp(dir, store, base, () => now, Boolean(cadence));
+  const warmScans = [], baselineScan = store.baselineScan;
+  store.baselineScan = (...args) => {
+    const t = performance.now(), read = baselineScan(...args);
+    warmScans.push(performance.now() - t); return read;
+  };
   lead = startWire({ leadStoreFile: leadFile, initialMarkets: markets }, base);
   engine = createVarLighterEngine({ store, leadStoreFile: ':memory:', tickStoreFile: tickFile, tickBinance: true, tickArcus: true,
     liveKeys: trail.keys, now: () => now, monoNow: () => now - base + 1000, log,
@@ -194,7 +216,7 @@ try {
       const scalpResponse = trail.http(url, init);
       if (scalpResponse) return scalpResponse;
       if (url.includes('orderBookDetails')) {
-        const lighter = url.includes('mainnet'), n = lighter ? Math.max(3, aCount) : bCount;
+        const lighter = url.includes('mainnet'), n = lighter ? Math.max(recordSymbols.length, aCount) : bCount;
         return Response.json({ code: 200, order_book_details: Array.from({ length: n }, (_, i) => ({
           symbol: lighter ? name(i + 1) : 'B' + (i + 1), market_id: i + 1, market_type: 'perp', status: 'active',
           size_decimals: 4, price_decimals: 4, min_base_amount: '.001', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '100',
@@ -211,16 +233,16 @@ try {
     sockets.get(venue).open();
     await engine.refreshCatalog(new AbortController().signal, venue);
   }
-  const snap = id => JSON.stringify({ type: 'subscribed/order_book', channel: 'order_book:' + id, order_book: {
-    bids: Array.from({ length: BOOK_KEEP_LEVELS }, (_, i) => ({ price: (99.99 - i * .001).toFixed(3), size: '100' })),
-    asks: Array.from({ length: BOOK_KEEP_LEVELS }, (_, i) => ({ price: (100.01 + i * .001).toFixed(3), size: '100' })) } });
+  const snap = (id, mid = 100) => JSON.stringify({ type: 'subscribed/order_book', channel: 'order_book:' + id, order_book: {
+    bids: Array.from({ length: BOOK_KEEP_LEVELS }, (_, i) => ({ price: (mid - .01 - i * .001).toFixed(3), size: '100' })),
+    asks: Array.from({ length: BOOK_KEEP_LEVELS }, (_, i) => ({ price: (mid + .01 + i * .001).toFixed(3), size: '100' })) } });
   const frames = Array.from({ length: aCount }, (_, i) => snap(i + 1));
   const refreshBooks = () => {
     for (const [venue, n] of [['lighter', aCount], ['rh', bCount]]) {
       for (let i = 0; i < n; i++) sockets.get(venue).push(frames[i]);
     }
   };
-  const refreshStats = () => { for (const [venue, n] of [['lighter', aCount], ['rh', bCount]]) sockets.get(venue).push(JSON.stringify({
+  const refreshStats = () => { for (const [venue, n] of [['lighter', Math.max(aCount, recordSymbols.length)], ['rh', bCount]]) sockets.get(venue).push(JSON.stringify({
     type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: Object.fromEntries(Array.from({ length: n }, (_, i) => [i + 1, {
       market_id: i + 1, best_bid_price: '99.99', best_ask_price: '100.01', mark_price: '100' }])) })); };
   refreshStats();
@@ -252,6 +274,7 @@ try {
   const scalpJob = measured(engine.views.scalpBacktest({ mode: 'scalp', symbol: scalpKey, hours: 72, params: { feeBps: 0 } }), 'scalp');
   const exportJob = measured(exportHistory(views), 'export');
   const orderIds = [], orders = [], analyses = [];
+  let transport, guards;
   async function burst(index) {
     const start = performance.now(), queued = nextTurn().then(() => performance.now() - start);
     for (const msg of bursts[index % 2]) {
@@ -281,6 +304,8 @@ try {
     if (i % 10 === 0) wake();
     if (i === 20 || i === 50) ackWait = i === 20 ? slowAckMs : 0;
     if (i === 21 || i === 51) analyses.push(measured(lead.rpc('analyze', { symbol: symbols[Number(i === 51)], hours: 1 }), 'analyze'));
+    if (cadence && i === 21) transport = measured(compareTransports(() => now), 'HL');
+    if (cadence && i === 51) guards = measured(executionGuards(), '执行守卫');
     if (i % 10 === 1) {
       const id = 20_000 + orderIds.length; orderIds.push(id);
       orders.push(measured(privateStream.place(id), 'order'));
@@ -288,7 +313,8 @@ try {
     if (i % 10 === 5) {
       const t = performance.now(); engine.views.scalpTelemetry('168', '30'); telemetryMs.push(performance.now() - t);
     }
-    await burst(i);
+    if (cadence !== '1s') await burst(i);
+    else if (i % 10 === 0) await burst(i / 10);
     await Promise.all(pulses);
     if (i === 1) lead.worker.postMessage({ type: 'markets', markets });
     if (i % 5 === 0) {
@@ -306,7 +332,7 @@ try {
   now += minute; refreshStats(); wake(); await nextTurn();
   const trailResult = await trail.verify(engine);
   const after = engine.views.state().sources.push.checks;
-  assert.equal(after - beforeChecks, size * 101);
+  assert.equal(after - beforeChecks, size * (cadence === '1s' ? 11 : 101));
   assert.equal(unexpectedTradeCalls, 0);
   wake(); await nextTurn();
   const until = performance.now() + 5_000;
@@ -324,6 +350,10 @@ try {
   assert.deepEqual(query(tickFile, "SELECT bid FROM ticks JOIN legs ON legs.id=ticks.leg WHERE legs.key='edge'").map(r => r.bid), [100]);
   const ref = query(tickFile, "SELECT key,COUNT(*) AS n FROM ticks JOIN legs ON legs.id=ticks.leg WHERE k>=? AND bid IS NOT NULL GROUP BY key", base * TICK_SEQ);
   assert.ok(ref.some(r => r.key.startsWith('binance:') && r.n > 1) && ref.some(r => r.key.startsWith('arcus:') && r.n > 1), JSON.stringify(ref));
+  const qtyOnly = query(tickFile, `WITH observed AS (SELECT bid,ask,bid_qty,LAG(bid) OVER w AS b,LAG(ask) OVER w AS a,LAG(bid_qty) OVER w AS q
+    FROM ticks JOIN legs ON legs.id=ticks.leg WHERE key='binance:NVDAUSDT' AND k>=? WINDOW w AS (ORDER BY k))
+    SELECT count(*) AS n FROM observed WHERE bid=b AND ask=a AND bid_qty<>q`, base * TICK_SEQ)[0].n;
+  assert.ok(qtyOnly > 0);
   resources(); sampling.disable();
   const mainCpu = process.threadCpuUsage(threadCpu), totalCpu = process.cpuUsage(processCpu);
   const [leadEnd, tickEnd, leadWrites, tickWrites] = await Promise.all([lead.resources(), tick.resources(), lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
@@ -334,6 +364,25 @@ try {
   if (slowAckMs) assert.ok(ackMs.max >= slowAckMs - 1 && holdPeak > 0);
   const dbSizes = Object.fromEntries([file, leadFile, tickFile].map(f => [path.basename(f), statSync(f).size]));
   const recovery = await recoverRecording(socket);
+  let extra;
+  if (cadence) {
+    const tx = (await transport).value, successes = (await guards).value;
+    refreshStats(); refreshBooks();
+    sockets.get('rh').push(snap(1, 98));
+    wake(); await nextTurn();
+    await engine.views.recording({ enabled: false });
+    const found = engine.views.signals(keys[0], null, '100');
+    assert.ok(found.rows.some(r => r.outcome === 'blocked'), JSON.stringify(found.rows));
+    let cursor = 0;
+    for (const row of found.rows) {
+      const page = engine.views.signals(keys[0], String(cursor), '1');
+      assert.equal(page.next, row.id); assert.ok(row.id > cursor); cursor = page.next;
+    }
+    const mapped = recorder.symbols.flatMap(s => s.legs.filter(l => l.venue === 'lighter'));
+    assert.equal(mapped.length, recordSymbols.length); assert.equal(mapped.filter(l => l.mode === 'tick').length, MAX_DEPTH_MARKETS);
+    extra = { cadence, listed: mapped.length, depth: MAX_DEPTH_MARKETS, signals: found.rows.length,
+      transportMs: Object.fromEntries(['batch', 'parallel', 'sequential'].map(k => [k, dist(tx.filter(x => x.mode === k).map(x => x.ms))])), guards: successes };
+  }
   console.log(JSON.stringify({ sha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), node: process.version, host: [platform(), release(), cpus()[0].model, cpus().length],
     pairs: size, adaptivePairs: arbKeys.length, autoPairs: autoKeys.length, depthLegs: [aCount, bCount], levelsPerSide: BOOK_KEEP_LEVELS, samples, feedGridMs: 100, slowAckMs, injectMs, budgetMs, decisions: after - beforeChecks,
     expiredMs, dueScans: { n: dueScans.length, method: [...new Set(dueScans.map(s => s.method))], rows: dueScans.reduce((v, s) => v + s.rows, 0),
@@ -348,7 +397,7 @@ try {
     orders: { count: orderIds.length, totalFilled: confirmations.totalFilled, restLookups: confirmations.lookups, confirmMs: dist(confirmations.confirmed), scheduledFrameLagMs: dist(confirmations.waits),
       wsWaitMs: dist(confirmations.wsWaits), wsBudgetMs: confirmations.waitBudgetMs },
     ackMs, maxPending, slowWindowPending: holdPeak, dropped: recorder.dropped, written: recorder.written, walBytes: wal, dbBytes: dbSizes, checkpoints: walCheckpoints,
-    recovery, overBudget: Math.max(...burstMs) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs }));
+    recovery, qtyOnly, baselineWarmMs: dist(warmScans), extra, overBudget: Math.max(...burstMs) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs }));
   if (Math.max(...burstMs) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs) process.exitCode = 1;
 } finally {
   sampling.disable(); stopping = true; wake(); privateStream?.close();

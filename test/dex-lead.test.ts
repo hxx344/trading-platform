@@ -954,6 +954,24 @@ test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲
     assert.equal(analyzed.eventCount, 1, 'L054: lead/analyze 应在调用前刷盘，刚结算未满 1s 的事件立即可查');
     assert.equal(analyzed.leaderboard[0]!.leadSource, 'binance_equity');
 
+    // Source times are synthetic microseconds. The independent wall clock below controls receipt time.
+    const target = async () => ((await forward.page({ method: 'GET', path: 'lead', query: [] })).body as LeadView)
+      .watchers.find(w => w.symbol === 'NVDA')!.streams.find(s => s.source === 'lighter')!;
+    const sourceUs = wall * 1_000;
+    ltSock.push({ type: 'update/ticker', channel: 'ticker:110', ticker: { last_updated_at: sourceUs, b: { price: '180.11' }, a: { price: '180.13' } } });
+    const ahead = await target();
+    wall += 1_000;
+    ltSock.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 2, nonce: 3, last_updated_at: sourceUs - 500, bids: [], asks: [] } });
+    ltSock.push({ type: 'ping' });
+    assert.deepEqual([(await target()).bid, (await target()).lastTickAt], [180.11, ahead.lastTickAt]);
+    wall++;
+    ltSock.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 9, nonce: 10, last_updated_at: sourceUs + 200, bids: [], asks: [] } });
+    ltSock.push({ type: 'ping' });
+    assert.equal((await target()).lastTickAt, ahead.lastTickAt, '缺口后的旧盘口和 ping 都不能造出新价格');
+    ltSock.push({ type: 'subscribed/order_book', channel: 'order_book:110', order_book: { code: 0, nonce: 20, last_updated_at: sourceUs + 1000, bids: [{ price: '180.10', size: '5' }], asks: [{ price: '180.12', size: '5' }] } });
+    const recovered = await target();
+    assert.deepEqual([recovered.bid, recovered.ask, recovered.lastTickAt], [180.10, 180.12, wall]);
+
     // 再加第 2、第 3 个常驻标的并检验第 4 个超出上限 409
     assert.equal(LEAD_MAX_WATCHERS, 3);
     assert.equal((await forward.page({ method: 'POST', path: 'lead/watchers/add', query: [], body: { symbol: 'BTC', leads: { binance_perp: 'BTCUSDT' }, targets: { lighter: 'BTC' } } })).status, 200);

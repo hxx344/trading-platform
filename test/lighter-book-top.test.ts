@@ -277,6 +277,21 @@ test('market_stats 没报过的市场：盘口作废后没有一档可用，不�
   } finally { h.stream.close(); }
 });
 
+test('ticker 在两次定时检查之间过期又报同价，按实际回落与再变化时刻计算静默', () => {
+  const h = harness(), ticker = tickerOf(h);
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99', best_ask_price: '101' } });
+    h.book('subscribed', { nonce: 1, last_updated_at: 1_000, bids: [h.level('99')], asks: [h.level('101')] });
+    h.state.clock += 10;
+    ticker('99.5', '100.5', 2_000);
+    const until = h.state.clock + TICKER_AHEAD_MS;
+    h.state.clock = until + 5;
+    ticker('99.5', '100.5', 3_000);
+    assert.deepEqual([h.top(1, until + 1), h.stream.topChangedAt(1, until + 1)], [[99, 101], until + 1]);
+    assert.deepEqual([h.top(), h.stream.topChangedAt(1, h.state.clock)], [[99.5, 100.5], until + 5]);
+  } finally { h.stream.close(); }
+});
+
 test('同价盘口恢复以本次深度为一档确认；重放 stats 和标记价变化不能给盘口一档续期', () => {
   const h = harness(), stats = { 1: { best_bid_price: '99', best_ask_price: '101' } };
   const book = (bid: string, ask: string) => h.book('subscribed', { nonce: 1, bids: [h.level(bid)], asks: [h.level(ask)] });

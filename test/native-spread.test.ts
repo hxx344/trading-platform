@@ -1570,9 +1570,10 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
   let marketCalls = 0;
   let btcIntervalS = 28_800;
   let statsMode: 'ok' | '500' | 'malformed' = 'ok';
-  const positions: { underlying: string; instrumentType: 'perpetual_future' | 'perpetual_rwa_future'; kind?: 'equity' | 'etf'; qty: string }[] = [];
+  const positions: { underlying: string; instrumentType: 'perpetual_future' | 'perpetual_rwa_future'; kind?: unknown; qty: string }[] = [];
   const ordersById = new Map<string, Record<string, unknown>>();
   let spcxIndicativeRetries = 0;
+  let wrongAlternate = true;
 
   const varFetch = async (url: string, init: RequestInit = {}) => {
     const parsed = new URL(url);
@@ -1605,7 +1606,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       const step = ['INTC', 'QQQ', 'SPCX'].includes(underlying) ? '0.1' : '0.001';
       return new Response(JSON.stringify({
         quote_id: `q-iv-${seenInstruments.length}:${underlying}`,
-        instrument: body.instrument,
+        instrument: underlying === 'SPCX' && wrongAlternate ? { ...body.instrument, kind: 'commodity' } : body.instrument,
         qty: body.qty,
         bid,
         ask,
@@ -1761,11 +1762,13 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     assert.equal(intcInst.assetClass, 'equity');
     const qqqQuote = await varConn.quote('QQQUSDT', { signal: ac.signal });
     assert.equal(qqqQuote.bid, '520.1');
+    await assert.rejects(varConn.quote('SPCXUSDT', { signal: ac.signal }), /询价合约与请求不一致/);
+    wrongAlternate = false;
     const spcxQ1 = await varConn.quote('SPCXUSDT', { signal: ac.signal });
     const spcxQ2 = await varConn.quote('SPCXUSDT', { signal: ac.signal });
     assert.equal(spcxQ1.bid, '25.9');
     assert.equal(spcxQ2.bid, '25.9');
-    assert.equal(spcxIndicativeRetries, 1, 'SPCX 应只在首次 400 时按 equity 重试一次并缓存');
+    assert.equal(spcxIndicativeRetries, 2, '错类回报不能缓存备用合约，下一次核验通过后才缓存');
 
     const intcOpenPlan = await ex.nativePreview({ symbol: 'INTCUSDT', longVenue: 'variational', shortVenue: 'binance', action: 'open', quantity: '20', slippageBps: 20 }, SESSION);
     assert.equal(intcOpenPlan.legs[0]!.symbol, 'INTCUSDT');
@@ -1859,6 +1862,15 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'equity' },
     );
     assert.equal(coldIntcReduce.status, 'filled');
+    const rejectQntEquityExit = async (connector: typeof coldConn) => {
+      const calls = marketCalls, quotes = seenInstruments.length;
+      await assert.rejects(connector.place(varBinding,
+        { clientOrderId: 'wrong-class-exit', symbol: 'QNTUSDT', side: 'sell', positionSide: 'short', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+        { signal: ac.signal, beforeSend: () => assert.fail('错类减仓不应准备成交'), expectedAssetClass: 'equity' }), bn.kind('not-sent'));
+      assert.equal(marketCalls, calls);
+      assert.deepEqual(seenInstruments.slice(quotes).map(item => (item as { kind: string }).kind).sort(), ['equity', 'etf']);
+    };
+    await rejectQntEquityExit(coldConn);
     const qntCallsBefore = seenInstruments.length;
     const coldQntReduce = await coldConn.place(
       varBinding,
@@ -1904,6 +1916,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     now += 61_000;
     fakeBn.clock = now;
     statsMode = '500';
+    await rejectQntEquityExit(varConn);
     const afterMismatchIdx = seenInstruments.length;
     const r2IntcCachedReduce = await varConn.place(
       varBinding,
@@ -1965,6 +1978,26 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     for (let i = positions.length - 1; i >= 0; i--) {
       if (positions[i]!.underlying === 'QNT') positions.splice(i, 1);
     }
+    const qntRequest = { ...bn.order(), symbol: 'QNTUSDT', quantity: '0.1' };
+    const qntRow = ordersById.get('rfq-qnt-rwa')!;
+    for (const invalid of ['commodity', 7]) {
+      qntRow.instrument = { underlying: 'QNT', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: invalid };
+      await assert.rejects(varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
+      positions.push({ underlying: 'QNT', instrumentType: 'perpetual_rwa_future', kind: invalid, qty: '5' });
+      assert.deepEqual((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions, []);
+      positions.pop();
+    }
+    for (const partial of [{ kind: 'crypto' }, { settlement_asset: 'USDT' }]) {
+      qntRow.instrument = { underlying: 'QNT', ...partial };
+      await assert.rejects(varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
+    }
+    qntRow.instrument = { underlying: 'QNT' };
+    assert.equal((await varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }))?.status, 'filled');
+    qntRow.instrument = { underlying: 'QNT', instrument_type: 'perpetual_future', settlement_asset: 'USDC', kind: 'CRYPTO' };
+    assert.equal((await varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa' }))?.status, 'filled');
+    positions.push({ underlying: 'QNT', instrumentType: 'perpetual_future', kind: 'CRYPTO', qty: '4' });
+    assert.equal((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions[0]?.quantity, '4');
+    positions.pop();
     positions.push({ underlying: 'QNT', instrumentType: 'perpetual_rwa_future', kind: 'equity', qty: '5' });
     const expiredAcc = await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal });
     assert.equal(expiredAcc.positions.some(p => p.symbol === 'QNTUSDT' && p.quantity === '5'), true);

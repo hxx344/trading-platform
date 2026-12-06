@@ -73,9 +73,16 @@ const optionalDate = (value: unknown): string | undefined => {
   return value;
 };
 
+const pathProblems = new Map([
+  ['ELOOP', '保存的 Var 会话路径存在循环符号链接，请修复路径。'],
+  ['ENOTDIR', '保存的 Var 会话路径中有目录被替换为普通文件，请修复路径。'],
+]);
+
 /** Reads the saved token; a bad file gives an empty state and the reason (shown on the form, never its content). */
 export function readVariationalSessionFile(file: string, identity = variationalFileIdentity(file)): { state: Saved; problem: string; retry?: true } {
   const empty: Saved = { version: 1, revision: 0, token: '', updatedAt: null };
+  const pathProblem = pathProblems.get(identity);
+  if (pathProblem) return { state: empty, problem: pathProblem };
   const changed = { state: empty, problem: '保存的 Var token 文件正在变更，请稍后刷新。', retry: true as const };
   let descriptor: number | undefined;
   let content: string;
@@ -88,7 +95,9 @@ export function readVariationalSessionFile(file: string, identity = variationalF
     content = readFileSync(descriptor, 'utf8');
     if (variationalFileIdentity(file) !== identity) return changed;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return identity ? changed : { state: empty, problem: '' };
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (code === 'ENOENT') return identity ? changed : { state: empty, problem: '' };
+    if (pathProblems.has(code)) return changed; // The path changed after stat. Recheck its identity.
     return { state: empty, problem: '保存的 Var token 文件暂时无法读取，稍后会重试。', retry: true };
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
@@ -120,9 +129,13 @@ export function readVariationalSessionFile(file: string, identity = variationalF
 
 type BigStat = { dev: bigint; ino: bigint; mode: bigint; mtimeNs: bigint; size: bigint };
 const stamp = (stat: BigStat): string => `${stat.dev}:${stat.ino}:${stat.mode}:${stat.mtimeNs}:${stat.size}`;
-/** The file's identity: a rename over it (the import, a save) changes the inode; '' when it cannot be looked at. */
+/** A valid file stamp, a permanent path error, or '' for a missing/temporarily unreadable file. */
 export function variationalFileIdentity(file: string): string {
-  try { return stamp(statSync(file, { bigint: true })); } catch { return ''; }
+  try { return stamp(statSync(file, { bigint: true })); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    return pathProblems.has(code) ? code : '';
+  }
 }
 
 /**
@@ -349,7 +362,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const view = (): VariationalSessionView => {
     refresh();
     const current = status();
-    const error = problem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : '');
+    const error = pathProblems.get(seen) || problem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : '');
     const syncStatus = accountSync ? (accountSync.retryAt === null ? 'failed' : 'retrying') : undefined;
     const syncMessage = syncStatus === 'retrying' ? 'Variational 执行账户尚待同步，后台将重试。'
       : syncStatus === 'failed' ? 'Variational 执行账户同步失败，自动重试已结束。' : '';

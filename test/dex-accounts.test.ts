@@ -241,6 +241,47 @@ test('成交与资金费解析：Entropy 仅保留 io:、非 USDC 手续费置�
   assert.deepEqual(lPnl, [{ at: T0, pnlUsd: -1.2, equityUsd: null }, { at: T0 + 86_400_000, pnlUsd: 4.5, equityUsd: null }]);
 });
 
+test('合成账单经历史入口保留主网与 RH 未知金额，Entropy 净额只计完整成交', async () => {
+  const signalFor = () => new AbortController().signal;
+  for (const venue of ['lighter', 'rh'] as const) {
+    const accountIndex = venue === 'lighter' ? ACCOUNT : RH_ACCOUNT;
+    const trade = { size: '1', price: '100', market_id: 1, timestamp: T0, bid_account_id: accountIndex, ask_account_id: 1 };
+    const rows = [
+      { ...trade, trade_id: 'open', is_maker_ask: false, maker_fee: '0', bid_account_pnl: '0' },
+      { ...trade, trade_id: 'sell', bid_account_id: 1, ask_account_id: accountIndex, is_maker_ask: false, taker_fee: '5', ask_account_pnl: '-2', bid_account_pnl: '99' },
+      { ...trade, trade_id: 'buy', bid_account_pnl: '3', ask_account_pnl: '-88', taker_fee: '0', maker_fee: '5' },
+      { ...trade, trade_id: 'both-zero', maker_fee: '0', taker_fee: '0' },
+      { ...trade, trade_id: 'one-unknown', maker_fee: '0' },
+    ];
+    const history = await fetchAccountHistory({ venue, accounts: { [venue]: { accountIndex } }, now: T0, signalFor,
+      authToken: async () => 'fixture', fetchImpl: async url => {
+        switch (new URL(String(url)).pathname.split('/').at(-1)) {
+          case 'trades': return json({ code: 200, trades: rows });
+          case 'positionFunding': return json({ code: 200, position_fundings: [{ timestamp: T0, market_id: 1, change: '-0.25' }] });
+          case 'pnl': return json({ code: 200, pnl: [{ timestamp: T0, trade_pnl: '7' }] });
+          default: throw new Error('unexpected fixture route');
+        }
+      } });
+    assert.deepEqual(history.trades.map(tr => [tr.id, tr.side, tr.realizedPnlUsd, tr.feeUsd]), [
+      [venue + ':open', 'buy', 0, 0], [venue + ':sell', 'sell', -2, null], [venue + ':buy', 'buy', 3, null],
+      [venue + ':both-zero', 'buy', null, 0], [venue + ':one-unknown', 'buy', null, null],
+    ]);
+    assert.deepEqual(history.summary, { tradeCount: 5, volumeUsd: 500, realizedPnlUsd: null, feeUsd: null, fundingUsd: -0.25 });
+    assert.equal(history.pnlSeries[0]?.pnlUsd, 7, '场所独立提供的曲线仍可展示');
+  }
+  for (const [closedPnl, feeToken, expected] of [['3', 'USDC', 2.5], ['3', 'HYPE', null], ['3', undefined, null], [undefined, 'USDC', null]] as const) {
+    const history = await fetchAccountHistory({ venue: 'entropy', accounts: { entropy: { address: ADDRESS } }, now: T0, signalFor,
+      fetchImpl: async (_url, init) => json(JSON.parse(String(init?.body)).type === 'userFillsByTime'
+        ? [{ tid: 1, coin: 'io:TEST', px: '100', sz: '0.5', side: 'A', dir: 'Close Long', closedPnl, fee: '0.25', feeToken, time: T0 }]
+        : [{ time: T0, delta: { type: 'funding', coin: 'io:TEST', usdc: '-0.25' } }]) });
+    assert.deepEqual([history.trades.length, history.summary.volumeUsd, history.summary.fundingUsd], [1, 50, -0.25]);
+    assert.equal(history.summary.realizedPnlUsd, closedPnl === undefined ? null : 3);
+    assert.equal(history.summary.feeUsd, feeToken === 'USDC' ? 0.25 : null);
+    if (expected === null) { assert.match(history.pnlError!, /不完整/); assert.deepEqual(history.pnlSeries, []); }
+    else { assert.equal(history.pnlError, null); assert.equal(history.pnlSeries.at(-1)?.pnlUsd, expected); }
+  }
+});
+
 test('history 拉取：Entropy 满页翻页与不前进截断（L093）；Lighter 无鉴权不发请求、401 刷新重试', async () => {
   const signalFor = () => new AbortController().signal;
   // Entropy：第一页 2000 条（含主盘 BTC）且时间推进，第二页 1 条且 funding 失败（部分失败不丢成交，pnlSeries 置空）。

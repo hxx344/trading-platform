@@ -10,7 +10,7 @@ import { createHarness } from './harness.ts';
 
 import { KEY, json, binding, order, kind, signal, send, symbolInfo, FakeBinance, SECRET, NOW, type Call } from './live-fake-binance.ts';
 
-function setup(options: { timeoutMs?: number } = {}) {
+function setup(options: { timeoutMs?: number; nativeSpreads?: boolean } = {}) {
   const venue = new FakeBinance();
   const credentials: { value: { apiKey: string; apiSecret: string } | null } = { value: { apiKey: KEY, apiSecret: SECRET } };
   const connector = createBinanceConnector({
@@ -88,6 +88,41 @@ test('Binance 连接器：合约目录一次读取供全部可读合约共用，
   release(json({ symbols: venue.info }));
   assert.equal((await lead).symbol, 'CLUSDT');
   assert.equal(venue.count('GET /fapi/v1/exchangeInfo'), 9);
+});
+
+test('Binance 动态目录刷新忘记失效合约，保留专用名额，驱逐后显式读取可重新加入', async () => {
+  const { connector, venue } = setup({ nativeSpreads: true });
+  const read = (symbol: string) => connector.instrument(symbol, { signal: signal() });
+  const requests = () => venue.count('GET /fapi/v1/exchangeInfo');
+  const bases = Array.from({ length: 251 }, (_, i) => `AUD${i}`);
+  const rows = bases.map(base => symbolInfo({ symbol: base + 'USDT', baseAsset: base, contractType: 'PERPETUAL',
+    underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 }));
+  // Five dedicated contracts absent from this catalog still have reserved slots on future refreshes.
+  venue.info = [symbolInfo(), ...rows];
+  const instrument = (index: number) => read(bases[index] + 'USDT');
+  const shared = await Promise.all(bases.map((_, i) => instrument(i)));
+  assert.equal(shared.length, 251);
+  assert.equal(requests(), 1);
+  venue.clock += 60_000;
+  await read('CLUSDT');
+  await instrument(1);
+  await instrument(250);
+  assert.equal(requests(), 2, '刷新预热最近 250 个动态合约');
+  await instrument(0);
+  assert.equal(requests(), 3, '最早进入的标的需要重新读目录');
+  venue.clock += 60_000;
+  rows[250]!.status = 'SETTLING';
+  const [bad, pinned] = await Promise.allSettled([instrument(250), read('CLUSDT')]);
+  assert.ok(bad.status === 'rejected' && kind('read-failed')(bad.reason));
+  assert.equal(pinned.status, 'fulfilled');
+  assert.equal(requests(), 4);
+  rows[250]!.status = 'TRADING';
+  venue.clock += 60_000;
+  await read('CLUSDT');
+  assert.equal(requests(), 5);
+  assert.equal((await instrument(250)).symbol, bases[250] + 'USDT');
+  assert.equal(requests(), 6, '已被忘记的坏标的不随专用合约预热，显式读取后恢复');
+  assert.deepEqual((await connector.account(binding(), [bases[250] + 'USDT'], { signal: signal() })).positionModes, { [bases[250] + 'USDT']: 'one-way' });
 });
 
 test('Binance 连接器：盘口的接收时刻是本机收到应答的时刻，来源时间保留交易所时间', async () => {

@@ -26,6 +26,10 @@ import { createGateClient } from '../../src/vendor/crossex/live-client.mjs';
 const epoch = 1791430000000;
 const symbols = ['BINANCE_FUTURE_BTC_USDT', 'BYBIT_FUTURE_BTC_USDT'];
 const clone = value => JSON.parse(JSON.stringify(value));
+if (process.env.CROSSEX_LOAD_BASELINE === '1') {
+  const { runRetentionBaseline } = await import('./retention-load.mjs');
+  test('CrossEx 历史负载基线', t => runRetentionBaseline(t, fixture));
+}
 function fixture(t, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'crossex-live-'));
   const { managed = false, storeFactory = createStore, liveFactory = createLiveRuntime, ...runtimeOverrides } = options;

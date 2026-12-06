@@ -45,6 +45,8 @@ jobs:
         run: node scripts/test-native-rollback.ts --fetch
       - name: MEV 离线恢复矩阵
         run: node --test --test-reporter=spec --test-name-pattern='MEV 恢复矩阵|MEV 目录刷新期间移出代币|实盘中定期核对读到 operator|替换费用按 nonce' test/mev-engine.test.ts
+      - name: DEX 宿主询价并发、超时与换证
+        run: node --test --test-reporter=spec --test-name-pattern='DEX 宿主按场所与并发限额询价' test/varlighter.test.ts
 
   # Needs no Node, so it skips the setup the other jobs share.
   lint:

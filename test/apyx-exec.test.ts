@@ -1288,7 +1288,7 @@ test('Apyx 授权与 Vault 广播保留原哈希，已用 nonce 与可见原交�
   rpc.request = async () => signed.hash;
   assert.deepEqual(await broadcastSignedTransaction(rpc, signed), { outcome: 'sent', hash: signed.hash });
   assert.equal((await checkApproveReceipt(rpc, TEST_ADDR, signed.hash, 3)).state, 'pending');
-  assert.equal((await checkApproveReceipt(makeFakeRpc({ nonce: 4, txInMempool: false }), TEST_ADDR, signed.hash, 3)).state, 'replaced');
+  assert.equal((await checkApproveReceipt(makeFakeRpc({ nonce: 4, txInMempool: false }), TEST_ADDR, signed.hash, 3)).state, 'pending');
   assert.equal((await checkApproveReceipt(makeFakeRpc({ nonce: 4, receiptStatus: '0x1' }), TEST_ADDR, signed.hash, 3)).state, 'confirmed');
 });
 
@@ -1303,9 +1303,10 @@ test('R3 故障路径 D/E/F/G：停机禁盲卖、L205 空仓归零检测、stat
     async batch(calls) {
       return calls.map(c => {
         if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') return { ok: true as const, result: { number: '0x10', hash: '0x' + 'aa'.repeat(32), timestamp: '0x20' } };
         if (c.method === 'eth_getTransactionReceipt') return { ok: true as const, result: null };
         if (c.method === 'eth_getTransactionCount' && c.params[1] === 'latest') return { ok: true as const, result: '0x4' };
-        if (c.method === 'eth_getTransactionCount' && c.params[1] === 'finalized') return { ok: true as const, result: '0x3' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true as const, result: '0x3' };
         return { ok: true as const, result: null };
       });
     },
@@ -1677,6 +1678,7 @@ async function createVmVaultWorld(options: {
   const abiCoder = AbiCoder.defaultAbiCoder();
 
   let blockNumber = 26_600_000n;
+  let heldFinalizedHeight: bigint | null = null;
   let blockTimestamp = BigInt(options.nowSec);
   let deferReceipts = options.deferReceipts ?? false;
 
@@ -1784,6 +1786,7 @@ async function createVmVaultWorld(options: {
     blocks.set(bHex, {
       number: bHex,
       hash: bHash,
+      transactions: [{ from, nonce: toQty(tx.nonce), hash: txHash, blockHash: bHash, blockNumber: bHex }],
       timestamp: toQty(blockTimestamp),
       baseFeePerGas: '0x3b9aca00',
     });
@@ -1814,10 +1817,11 @@ async function createVmVaultWorld(options: {
       if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
       if (method === 'eth_getBlockByNumber') {
         const tag = String(params[0]);
-        if (tag === 'latest') {
+        if (tag === 'latest' || tag === 'finalized') {
+          const height = tag === 'finalized' ? heldFinalizedHeight ?? blockNumber : blockNumber;
           return {
-            number: toQty(blockNumber),
-            hash: `0x${blockNumber.toString(16).padStart(64, '0')}`,
+            number: toQty(height),
+            hash: `0x${height.toString(16).padStart(64, '0')}`,
             timestamp: toQty(blockTimestamp),
             baseFeePerGas: '0x3b9aca00',
           };
@@ -1834,6 +1838,14 @@ async function createVmVaultWorld(options: {
       if (method === 'eth_getTransactionCount') {
         const addr = String(params[0]).toLowerCase();
         const tag = String(params[1] ?? 'latest');
+        if (tag.startsWith('0x')) {
+          let count = 0;
+          for (const [height, block] of blocks) {
+            const [tx] = block.transactions as { from: string; nonce: string }[];
+            if (BigInt(height) <= BigInt(tag) && tx!.from === addr) count = Math.max(count, Number(tx!.nonce) + 1);
+          }
+          return toQty(count);
+        }
         return toQty(tag === 'finalized' ? (finalizedNonces.get(addr) ?? 0) : (nonces.get(addr) ?? 0));
       }
       if (method === 'eth_getCode') {
@@ -1916,6 +1928,7 @@ async function createVmVaultWorld(options: {
     operatorAddr: options.operatorAddr.toLowerCase(),
     broadcastVaultCalls,
     setDeferReceipts(v: boolean) { deferReceipts = v; },
+    holdFinality(hold: boolean) { heldFinalizedHeight = hold ? blockNumber : null; },
     async minePending() {
       const batch = pendingTxs.splice(0, pendingTxs.length);
       for (const item of batch) await executeSignedRawTx(item.rawHex);
@@ -2212,9 +2225,15 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     await engine.tick();
     assert.equal(world.broadcastVaultCalls.length, 1, 'pending/sent 期内绝不重复发链上作废');
 
-    // 7) 矿工打包 invalidateCowOrders 后：readOnchainCowFilledAmount == COW_INVALIDATED_FILLED_AMOUNT -> 立即转为 canceled 并按新锚重挂！
+    // 链尖已打包作废时仍跟踪旧 UID，直到最终区块包含原回执才释放档位。
+    world.holdFinality(true);
     await world.minePending();
     world.setDeferReceipts(false);
+    await engine.tick();
+    assert.equal(engine.stateView().wallet.pendingVaultTxs.length, 1);
+    assert.equal(engine.store.getCowOrder(tier0Order.orderUid)?.status, 'canceling');
+    assert.equal(cow.postCalls, 3);
+    world.holdFinality(false);
     now += 10_000;
     nowSec = Math.floor(now / 1000);
     await world.updateOracleCr(97_500_000n, nowSec);
@@ -2865,29 +2884,12 @@ test('Red Team R1 回归 B：并发卖出互斥防双卖、recoverOnBoot 全量�
   }
 });
 
-test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆盖撤单、Vault tx 互斥锁、setupWallet 预检、mempool 丢弃收敛、HTTP 校验与 1 wei 解锁防护', async () => {
+test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆盖撤单、Vault tx 互斥锁、setupWallet 预检、在途原哈希保留、HTTP 校验与 1 wei 解锁防护', async () => {
   const OWNER_PK = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const OP_PK = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
   const ownerAddr = new Wallet(OWNER_PK).address.toLowerCase();
   const opAddr = new Wallet(OP_PK).address.toLowerCase();
   const mismatchOwner = '0x3333333333333333333333333333333333333333';
-
-  // 1) [P1] checkApproveReceipt mempool 丢弃收敛（prepared >= 30s、sent >= 120s），且 latest > nonce 短重组窗口仍保 pending
-  {
-    let mockNow = 1_800_000_000_000;
-    const droppedRpc = makeFakeRpc({ nonce: 3, receiptStatus: 'pending', txInMempool: false });
-    const h = '0x' + 'dd'.repeat(32);
-
-    const prepEarly = await checkApproveReceipt(droppedRpc, TEST_ADDR, h, 3, { submittedAt: mockNow - 20_000, status: 'prepared', now: () => mockNow });
-    assert.equal(prepEarly.state, 'pending', 'prepared 未满 30s 不得判 replaced');
-    const prepDropped = await checkApproveReceipt(droppedRpc, TEST_ADDR, h, 3, { submittedAt: mockNow - 31_000, status: 'prepared', now: () => mockNow });
-    assert.equal(prepDropped.state, 'replaced', 'prepared 满 30s 且 mempool=null 须收敛为 replaced');
-
-    const sentEarly = await checkApproveReceipt(droppedRpc, TEST_ADDR, h, 3, { submittedAt: mockNow - 90_000, status: 'sent', now: () => mockNow });
-    assert.equal(sentEarly.state, 'pending', 'sent 未满 120s 不得判 replaced');
-    const sentDropped = await checkApproveReceipt(droppedRpc, TEST_ADDR, h, 3, { submittedAt: mockNow - 125_000, status: 'sent', now: () => mockNow });
-    assert.equal(sentDropped.state, 'replaced', 'sent 满 120s 且 mempool=null 须收敛为 replaced');
-  }
 
   let now = 1_800_000_000_000;
   const nowSec = Math.floor(now / 1000);
@@ -3158,7 +3160,7 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     assert.equal(afterLateFail.status, 'canceling', 'submitWork catch 不得覆盖已转入 canceling 的订单');
     assert.equal(afterLateFail.cancelRequestedAt, savedCancelAt, 'submitWork catch 不得清空 cancelRequestedAt');
 
-    // 先收敛掉该 in-flight vault tx 与订单以便测试后续并发锁与 mempool 丢弃
+    // 先结清这笔在途交易与订单，再测试并发锁。
     await world.minePending();
     await engine.tick();
     now += 1000;
@@ -3199,7 +3201,7 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     assert.equal(world.broadcastVaultCalls.length, callsBeforeLock + 1, '互斥锁保证仅发出 1 笔链上风控交易');
     assert.equal(engine.stateView().status, 'running', '并发冲突被拒后不得改写 status=halted');
 
-    // 清理：让这笔 in-flight vault tx 打包，停止会话并打包 stop 触发的全撤交易，再验证 mempool 丢弃收敛
+    // 结清当前在途交易与停止会话时的全撤交易。
     const pendingV = engine.store.listPendingVaultTxs()[0]!;
     assert.ok(pendingV);
     await world.minePending();
@@ -3208,37 +3210,8 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     await world.minePending();
     await engine.tick();
 
-    const ghostTxHash = '0x' + 'ee'.repeat(32);
-    engine.store.insertVaultTx({
-      txHash: ghostTxHash, vaultAddress: world.vaultAddress, operatorAddress: opAddr,
-      kind: 'invalidate_orders', orderUids: [], nonce: 99,
-      gasLimit: '100000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
-      status: 'prepared', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: 'ghost-prepared',
-    });
-    const ghostSentHash = '0x' + 'ed'.repeat(32);
-    engine.store.insertVaultTx({
-      txHash: ghostSentHash, vaultAddress: world.vaultAddress, operatorAddress: opAddr,
-      kind: 'bump_epoch', orderUids: [], nonce: 101,
-      gasLimit: '100000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
-      status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: 'ghost-sent',
-    });
-    const ghostApproveHash = '0x' + 'ef'.repeat(32);
-    engine.store.insertApproveTx({
-      txHash: ghostApproveHash, owner: opAddr, token: 'USDC', spender: COW_CONTRACTS.vaultRelayer.toLowerCase(),
-      amountRaw: '1000000', nonce: 100, gasLimit: '60000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '120000000000000',
-      status: 'prepared', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
-    });
-    now += 35_000;
-    await engine.tick();
-    assert.equal(engine.store.listPendingApproveTxs().length, 0, '超过 30s 且 mempool=null 的 prepared approve tx 须自动收敛 replaced');
-    const pendingAfter35s = engine.store.listPendingVaultTxs();
-    assert.equal(pendingAfter35s.length, 1, '35s 时 prepared ghost 须已收敛 replaced，仅剩 sent ghost 待满 120s');
-    assert.equal(pendingAfter35s[0]!.txHash, ghostSentHash);
-    now += 90_000;
-    await engine.tick();
-    assert.equal(engine.store.listPendingVaultTxs().length, 0, '超过 120s 且 mempool=null 的 sent Vault tx 须自动收敛 replaced');
-
     // 7) [P3] onchainWallet === null 时失败不得设阈值 '0' 让 1 wei 解锁，且 status='running' tick 即使不进时钟也须强刷钱包状态
+    now += 125_000;
     await engine.resetWallet({ confirm: world.vaultAddress });
     hideVaultBalance = true;
     await engine.setupWallet({ mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: world.vaultAddress });
@@ -3282,6 +3255,41 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     await world.setOperatorEthWei(5n * 10n ** 17n);
     await engine.tick();
     assert.equal(engine.stateView().wallet.onchain?.ethWei, (5n * 10n ** 17n).toString(), 'status=running 时 tick 须绕过 15s 缓存强刷链上余额');
+
+    // 交易池长时间查无、nonce 仍可使用时，保留原记录与人工核对入口。
+    await engine.stop({ requestId: 'r2-finish-before-receipts', expectedSessionId: engine.stateView().sessionId! }, 's1');
+    await world.minePending();
+    await engine.tick();
+    const ghostTxHash = '0x' + 'ee'.repeat(32);
+    engine.store.insertVaultTx({
+      txHash: ghostTxHash, vaultAddress: world.vaultAddress, operatorAddress: opAddr,
+      kind: 'invalidate_orders', orderUids: [], nonce: 99,
+      gasLimit: '100000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
+      status: 'prepared', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: 'ghost-prepared',
+    });
+    const ghostSentHash = '0x' + 'ed'.repeat(32);
+    engine.store.insertVaultTx({
+      txHash: ghostSentHash, vaultAddress: world.vaultAddress, operatorAddress: opAddr,
+      kind: 'bump_epoch', orderUids: [], nonce: 101,
+      gasLimit: '100000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
+      status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: 'ghost-sent',
+    });
+    const ghostApproveHash = '0x' + 'ef'.repeat(32);
+    engine.store.insertApproveTx({
+      txHash: ghostApproveHash, owner: opAddr, token: 'USDC', spender: COW_CONTRACTS.vaultRelayer.toLowerCase(),
+      amountRaw: '1000000', nonce: 100, gasLimit: '60000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '120000000000000',
+      status: 'prepared', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+    });
+    now += 125_000;
+    await engine.tick();
+    assert.deepEqual(engine.store.listPendingApproveTxs().map(tx => tx.txHash), [ghostApproveHash]);
+    assert.deepEqual(new Set(engine.store.listPendingVaultTxs().map(tx => tx.txHash)), new Set([ghostTxHash, ghostSentHash]));
+    assert.match(engine.store.listPendingApproveTxs()[0]!.error!, /原哈希/);
+    assert.match(engine.store.listPendingVaultTxs()[0]!.error!, /更换主网 RPC/);
+    await engine.updateWalletRpc({ rpcUrl: 'https://archive.example.invalid' });
+    await engine.tick();
+    assert.equal(engine.stateView().wallet.rpcHost, 'archive.example.invalid');
+    assert.equal(engine.store.listPendingApproveTxs()[0]!.txHash, ghostApproveHash);
   } finally {
     releasePostOrder();
     await engine.drain();

@@ -47,6 +47,7 @@ import {
   broadcastSignedTransaction,
   buildVaultOwnerCalldata,
   checkApproveReceipt,
+  type ApyxReceiptSearches,
   cleanApyxWalletTemps,
   createEthMainnetRpc,
   formatRawUnits,
@@ -312,6 +313,7 @@ export class ApyxExecEngine {
 
   // 钱包与主网状态
   private walletEpoch = 0;
+  private receiptSearches: ApyxReceiptSearches = new Map();
   private lastAttemptedRecoveryEpoch = -1;
   private wallet: ApyxWalletFile | null = null;
   private walletError: string | null = null;
@@ -945,6 +947,7 @@ export class ApyxExecEngine {
       writeApyxWallet(this.dataDir, updated);
       this.walletEpoch++;
       this.wallet = updated;
+      this.receiptSearches = new Map();
       this.onchainWallet = null;
       this.onchainVault = null;
       this.onchainWalletError = null;
@@ -1736,9 +1739,12 @@ export class ApyxExecEngine {
       try {
         const res = await checkApproveReceipt(rpc, tx.owner, tx.txHash, tx.nonce, {
           submittedAt: tx.createdAt,
-          status: tx.status === 'prepared' ? 'prepared' : 'sent',
+          searches: this.receiptSearches,
           now: this.now,
         });
+        if (res.state === 'pending' && res.detail && res.detail !== tx.error) {
+          this.store.notePendingTx('approve', tx.txHash, res.detail, this.now());
+        }
         if (res.state !== 'pending') {
           this.store.updateApproveTx({
             ...tx,
@@ -1746,7 +1752,7 @@ export class ApyxExecEngine {
             blockNumber: res.blockNumber,
             blockHash: res.blockHash,
             updatedAt: this.now(),
-            error: res.state === 'confirmed' ? null : (res.state === 'reverted' ? '授权交易链上回滚' : '同 nonce 已被其他交易替换'),
+            error: res.state === 'reverted' ? '授权交易链上回滚' : res.detail ?? null,
           });
           if (res.state === 'confirmed') {
             await this.refreshWalletOnchainState(signal, true).catch(() => undefined);
@@ -1768,10 +1774,13 @@ export class ApyxExecEngine {
       try {
         const res = await checkApproveReceipt(rpc, tx.operatorAddress, tx.txHash, tx.nonce, {
           submittedAt: tx.createdAt,
-          status: tx.status === 'prepared' ? 'prepared' : 'sent',
+          searches: this.receiptSearches,
           now: this.now,
         });
-        if (res.state === 'pending') continue;
+        if (res.state === 'pending') {
+          if (res.detail && res.detail !== tx.error) this.store.notePendingTx('vault', tx.txHash, res.detail, this.now());
+          continue;
+        }
         const nowMs = this.now();
         this.store.updateVaultTx({
           ...tx,
@@ -1779,7 +1788,7 @@ export class ApyxExecEngine {
           blockNumber: res.blockNumber,
           blockHash: res.blockHash,
           updatedAt: nowMs,
-          error: res.state === 'confirmed' ? null : (res.state === 'reverted' ? 'Vault 链上风控交易执行回滚' : '同 nonce 已被其他交易替换'),
+          error: res.state === 'reverted' ? 'Vault 链上风控交易执行回滚' : res.detail ?? null,
         });
 
         const uids = tx.orderUids.map(x => x.toLowerCase());

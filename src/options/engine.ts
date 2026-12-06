@@ -1744,7 +1744,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           const patch = observeHedgeExecutions(hedge, rows);
           if (patch) touchHedge(task, patch);
         };
-        const rows = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, { start, advanced });
+        const rows = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, { start, advanced, discovered: next => advanced('', next) });
         if (!sawPage) page(rows);
         return rows.length;
       });

@@ -187,10 +187,11 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     return bybitPages(async cursor => {
       const data = await signed('GET', path, { ...params, ...(cursor ? { cursor } : {}) }, signal);
       if ((requireEnd || (onPage && data.category !== undefined)) && data.category !== params.category) throw new VenueError('read-failed', 'Bybit 列表类别缺失或与请求不一致');
+      const next = data.nextPageCursor;
+      if (typeof next === 'string' && next.trim() && next.length <= 2000) progress?.discovered(next);
       if ((onPage || requireEnd) && Array.isArray(data.list)) {
         const rows = data.list.filter(isRecord); // Keep identifiable evidence even if another row fails bybitPages.
         onPage?.(rows);
-        const next = data.nextPageCursor;
         if (data.list.length > Number(params.limit) || ((requireEnd || data.list.length === Number(params.limit)) && typeof next !== 'string')
           || (typeof next === 'string' && next !== '' && !next.trim())) throw new VenueError('read-failed', 'Bybit 返回的页大小或分页标记无效');
       }

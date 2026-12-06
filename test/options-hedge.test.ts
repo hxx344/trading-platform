@@ -650,30 +650,35 @@ test('M50 逐笔证据：读完明细后重新核对委托，终态落盘失败�
   await check('partial', '0.3');
 }));
 
-test('M50 逐笔证据：从新的空首页继续上一次未读的旧游标', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
-  const original = s.fake.fetch;
-  let recovered = false, resumed = 0;
-  s.fake.fetch = async (input, init) => {
-    const url = new URL(input);
-    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
-    if (url.searchParams.get('cursor') === 'old-tail') {
-      if (!recovered) return fail(10016, 503);
-      resumed++;
-      return ok({ category: 'linear', list: [{ ...fill, execId: 'tail-B', execQty: '0.3' }], nextPageCursor: '' });
-    }
-    return ok({ category: 'linear', list: recovered ? [] : [{ ...fill, execQty: '0.2' }], nextPageCursor: recovered ? '' : 'old-tail' });
-  };
-  await check('unknown', '0.2');
-  await restart();
-  recovered = true;
-  s.fake.perpVisible = true;
-  order.status = 'Cancelled';
-  order.cumExecQty = '0.2';
-  await check('unknown', '0.5');
-  assert.equal(resumed, 1);
-  order.cumExecQty = '0.5';
-  await check('filled', '0.5');
-}));
+test('M50 逐笔证据：从新的空首页继续上一次未读的旧游标', async t => {
+  for (const brokenHead of [false, true]) await t.test(brokenHead ? '原首页夹有缺编号的外单' : '原尾页暂时不可用', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const original = s.fake.fetch;
+    let recovered = false, resumed = 0;
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      if (url.searchParams.get('cursor') === 'old-tail') {
+        if (!recovered) return fail(10016, 503);
+        resumed++;
+        return ok({ category: 'linear', list: [{ ...fill, execId: 'tail-B', execQty: '0.3' }], nextPageCursor: '' });
+      }
+      const first = { ...fill, execQty: '0.2' };
+      const foreign = { orderLinkId: 'other', orderId: 'external', symbol: 'ETHUSDT' };
+      const list = recovered ? [] : brokenHead ? [first, foreign] : [first];
+      return ok({ category: 'linear', list, nextPageCursor: recovered ? '' : 'old-tail' });
+    };
+    await check('unknown', '0.2');
+    await restart();
+    recovered = true;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.2';
+    await check('unknown', '0.5');
+    assert.equal(resumed, 1);
+    order.cumExecQty = '0.5';
+    await check('filled', '0.5');
+  }));
+});
 
 test('M50 逐笔证据：已见成交写库持续失败后冷启动，查空不能结清', () => replayRecovery(async ({ s, order, fill, hedge, restart, check }) => {
   fill.execQty = '0.3';

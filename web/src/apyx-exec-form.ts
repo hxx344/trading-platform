@@ -11,13 +11,14 @@ import {
 } from '../../src/apyx/exec-types.ts';
 export { insecurePage } from './page-transport.ts';
 
-export type ApyxTab = 'monitor' | 'trade' | 'wallet' | 'history';
+export type ApyxTab = 'monitor' | 'trade' | 'wallet' | 'history' | 'flash-loop';
 
 export const APYX_TABS: readonly { id: ApyxTab; label: string }[] = [
   { id: 'monitor', label: '行情监控' },
   { id: 'trade', label: 'CoW 执行与对冲' },
   { id: 'wallet', label: '热钱包与授权' },
   { id: 'history', label: '成交记录' },
+  { id: 'flash-loop', label: 'apyUSD 循环贷' },
 ];
 
 export const APYX_EXEC_BASE = '/api/apyx/exec';

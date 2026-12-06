@@ -514,7 +514,12 @@ function browserSessionStorage(): StorageLike | null {
   }
 }
 
-export function savePendingBrowserTx(record: PendingBrowserTxRecord): void {
+function pendingTxStorageKey(namespace?: string): string {
+  const clean = typeof namespace === 'string' ? namespace.trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  return clean ? `${PENDING_TX_STORAGE_KEY}:${clean}` : PENDING_TX_STORAGE_KEY;
+}
+
+export function savePendingBrowserTx(record: PendingBrowserTxRecord, namespace?: string): void {
   try {
     const store = browserSessionStorage();
     const normalized: PendingBrowserTxRecord = {
@@ -544,8 +549,11 @@ export function savePendingBrowserTx(record: PendingBrowserTxRecord): void {
         : {}),
     };
     const text = JSON.stringify(normalized);
-    if (record.kind === 'deploy' && normalized.operatorAddress) globalThis.localStorage?.setItem(pendingDeployKey(normalized.operatorAddress), text);
-    store?.setItem(PENDING_TX_STORAGE_KEY, text);
+    const key = pendingTxStorageKey(namespace);
+    if (!namespace && record.kind === 'deploy' && normalized.operatorAddress) {
+      globalThis.localStorage?.setItem(pendingDeployKey(normalized.operatorAddress), text);
+    }
+    store?.setItem(key, text);
   } catch { /* ignore */ }
 }
 
@@ -625,11 +633,12 @@ export function readReleasedBrowserDeployment(): PendingBrowserTxRecord | null {
   return saved?.txHash && !saved.setupId && !saved.operation ? saved : null;
 }
 
-export function readPendingBrowserTx(scope?: PendingBrowserTxScope): PendingBrowserTxRecord | null {
+export function readPendingBrowserTx(scope?: PendingBrowserTxScope, namespace?: string): PendingBrowserTxRecord | null {
   try {
     const store = browserSessionStorage();
-    let raw = store?.getItem(PENDING_TX_STORAGE_KEY);
-    if (scope?.kind === 'deploy' && scope.operatorAddress) {
+    const key = pendingTxStorageKey(namespace);
+    let raw = store?.getItem(key) ?? null;
+    if (!namespace && scope?.kind === 'deploy' && scope.operatorAddress) {
       try {
         const durable = globalThis.localStorage;
         if (durable) {
@@ -656,7 +665,7 @@ export function readPendingBrowserTx(scope?: PendingBrowserTxScope): PendingBrow
     ) {
       // 部署哈希须保留到 finalized 核验成功，等待时长可能超过普通交易的显示期限。
       if (parsed.kind === 'owner_action' && Date.now() - parsed.startedAt > 30 * 60_000) {
-        store?.removeItem(PENDING_TX_STORAGE_KEY);
+        store?.removeItem(key);
         return null;
       }
       const operatorAddress = typeof parsed.operatorAddress === 'string' && validEthAddress(parsed.operatorAddress)
@@ -705,9 +714,14 @@ export function readPendingBrowserTx(scope?: PendingBrowserTxScope): PendingBrow
   }
 }
 
-export function clearPendingBrowserTx(deployOperator?: string): void {
+export function clearPendingBrowserTx(deployOperatorOrNamespace?: string, namespace?: string): void {
   try {
-    browserSessionStorage()?.removeItem(PENDING_TX_STORAGE_KEY);
-    if (deployOperator) globalThis.localStorage?.removeItem(pendingDeployKey(deployOperator));
+    if (deployOperatorOrNamespace && validEthAddress(deployOperatorOrNamespace)) {
+      browserSessionStorage()?.removeItem(pendingTxStorageKey(namespace));
+      globalThis.localStorage?.removeItem(pendingDeployKey(deployOperatorOrNamespace));
+      return;
+    }
+    const ns = namespace ?? deployOperatorOrNamespace;
+    browserSessionStorage()?.removeItem(pendingTxStorageKey(ns));
   } catch { /* ignore */ }
 }

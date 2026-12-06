@@ -1240,3 +1240,12 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 冷钱包操作台从用户自己的部署或钱包记录取得金库、Owner 和 Operator 地址。本机仅保存公开地址和部署参数。用户更换浏览器或清除记录后，需要重新核对地址。Owner 与 Operator 自行部署时，页面按已确认的九项护栏与固定合约编译产物构造交易。交易确认框列出角色、护栏和收款目标，服务端返回的目标、value 和 calldata 均须与本机结果一致。
 
 直接签名和 Safe 导出共用本机交易。浏览器发现钱包节点时可独立读取其主网角色、运行代码、暂停状态及当前授权。非零调额展示旧额度和新额度。资金增加操作需要完整的当前金库身份，减险操作允许使用已识别的旧版金库。浏览器直接部署在钱包受理前记下出资人、nonce、预计金库地址和构造数据摘要，收到哈希后等待主网最终确认。刷新时若钱包已经受理但未返回哈希，可从钱包活动记录补录原交易。
+
+## Apyx apyUSD 单块循环贷页签（`#/apyx/flash-loop`，v0.198.0，R3，回滚版本 v0.197.1）
+
+- **改动范围与样式体系**：在既有 Apyx 四页签工作台新增第 5 页签「apyUSD 循环贷」（`web/src/ApyxFlashLoopTab.tsx` 懒加载、`web/src/apyx-flash-loop-form.ts` 无 DOM 纯校验、`web/src/ApyxPage.tsx`、`web/src/apyx-exec-form.ts`、`web/src/route-parse.ts`、`web/src/DomainTradeRecovery.tsx` 补齐 10 项 `fl-*` 中文回执、`web/src/eth-browser-wallet.ts` 扩展可选 `namespace` 隔离两套金库部署与回执跟踪、`web/src/styles.css` 末尾追加 `.aster-desk .apyx-fl-*` 令牌样式、`scripts/dev-apyx.ts` 接入离线替身模拟）。全部沿用 `tokens.css` 变量与 `.aster-desk .apyx-*` 体系，零内联 `style=`、零 `<script>`、零 `<img>`，浏览器包零字节码/Node 模块泄漏，原有四页签零回归。
+- **核心交互与安全边界**：
+  - **4 格实况 KPI + 连接胶囊**：展示 Morpho 抵押/负债/实时 LTV 与健康因子、官方/理论 CR 与周末钳制后真实安全 LTV 上限、WS `newHeads` 块监听状态、多 Builder 扇出与 Binance `STRCUSDT` L205 隔离状态；
+  - **未配置向导 & 冷钱包操作台**：支持一键部署 `ApyxFlashLoopVault`（WebCrypto 生成热私钥、EIP-6963 浏览器钱包直签部署、5 分钟同 Nonce 加价重发与 `stage/adopt` 恢复、复用 `insecurePage` 识别 Tailscale）与绑定已有金库；已配置态提供受控展开的冷钱包操作台（6 张高频直签+Safe JSON 卡覆盖转入 USDC、提取代币/ETH、ParaSwap/Pendle 路由开关、危机逃生 `ownerDeLoop`、`ownerStartUnlock` 3–20 天费率说明与 `ownerClaimUnlock` + 18 项折叠高级工具），其中 `ownerDeLoop` 明确标示 `0 = 零还债仅撤押` 并在有负债或未读到链上借债份额（`ps === null`）时 fail-closed 硬拦截，所有快捷卡改参即时清空过期 `exportedCall`；HTTP/WS RPC 局部更新仅提交变动项、清除需显式勾选才发 `null`；
+  - **三路比价与执行控制**：实时并行比价 ParaSwap V6.2 / Pendle V4 / Direct Curve（展示净产出与胜出路线）；全部写操作走 `submitDomainTrade('apyx', 'fl-*')` + `useDialogGuard` 确认后重拉 `/state` 防漂移复核与权威 `cur` 基线 `accepts`；`handleManualDeLoop` 与后端 `hasLiveToClose` 1:1 同步并在观察模式未读到链上仓位时 fail-closed、观察语义严格固定传 `confirmWallet: 'observe'`；配置表单移除 `wsRpcUrl` 仅保留纯净源站 `builderEndpoints`、L089 乐观锁防旧 GET 倒灌，并内置「重置连续回滚熔断」（`fl-reset-reverts`）与 `UnlockReceipt` 凭证追踪表。
+- **双视口浏览器验收与回滚**：无 DOM 单测见 `test/apyx-flash-loop-page.test.ts`；在本地离线替身 `scripts/dev-apyx.ts`（`4758` 已配置与 `4759 --unconfigured`）完成真实 Chromium `1280×800` 与 `390×844` 双视口实测，核验 5 页签切换、开仓 ParaSwap 胜出与平仓 Pendle 胜出、真实 `3/3 Builder 受理` 与 `2/3 Builder 受理（1 传输未知）` 徽标、`ownerDeLoop` 零还债提示与 Safe JSON 导出、`UnlockReceipt` `#42/#43` 追踪、既有监控/CoW 页签零回归及未配置生成私钥暂存进第 2 步待部署；两服务两视口均零整页横向溢出、零 `[style]`、零 `<img>`、零 console/pageerror/CSP 报错。**回滚版本**：**`v0.197.1`**（`dc2e2884`，`sudo bash install.sh --version v0.197.1`）。

@@ -8,6 +8,7 @@ import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
 import type { ApyxExecMode } from './exec-types.ts';
 import type { ApyxRefreshResult } from './feed.ts';
+import type { ApyxFlashLoopEngine } from './flash-loop-engine.ts';
 import { validHistoryRange, type ApyxHistoryRange, type ApyxHistoryView, type ApyxSnapshotView } from './model.ts';
 
 export interface ApyxViews {
@@ -19,11 +20,15 @@ export interface ApyxViews {
   testAlert?(): Promise<{ ok: true; robot: string; sentAt: number }>;
   exec?: ApyxExecEngine;
   execError?: string | null;
+  flashLoop?: ApyxFlashLoopEngine;
+  flashLoopError?: string | null;
 }
 
 const EXEC_BASE = '/api/apyx/exec';
 const UNWIND_RE = /^\/api\/apyx\/exec\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
 const DISMISS_RE = /^\/api\/apyx\/exec\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
+const FL_BASE = '/api/apyx/flash-loop';
+const FL_DISMISS_RE = /^\/api\/apyx\/flash-loop\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 
@@ -44,9 +49,17 @@ function parseModeFilter(raw: string | null): ApyxExecMode | 'all' {
   return 'all';
 }
 
-export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeRequestStatusReader {
+export function apyxTradeRequests(
+  exec: ApyxExecEngine | undefined,
+  flashLoop?: ApyxFlashLoopEngine | undefined,
+): TradeRequestStatusReader {
   return {
-    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve', 'vault-emergency-pause', 'vault-invalidate', 'vault-deploy'],
+    operations: [
+      'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
+      'vault-emergency-pause', 'vault-invalidate', 'vault-deploy',
+      'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-deloop', 'fl-dismiss',
+      'fl-vault-deploy', 'fl-emergency-pause', 'fl-reset-reverts',
+    ],
     writePaths: [
       `${EXEC_BASE}/config`,
       `${EXEC_BASE}/start`,
@@ -59,10 +72,21 @@ export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeReques
       `${EXEC_BASE}/vault/deploy`,
       UNWIND_RE,
       DISMISS_RE,
+      `${FL_BASE}/config`,
+      `${FL_BASE}/start`,
+      `${FL_BASE}/pause`,
+      `${FL_BASE}/stop`,
+      `${FL_BASE}/trigger`,
+      `${FL_BASE}/deloop`,
+      `${FL_BASE}/vault/deploy`,
+      `${FL_BASE}/vault/emergency-pause`,
+      `${FL_BASE}/reset-reverts`,
+      FL_DISMISS_RE,
     ],
     read({ operation, requestId }, { subject }) {
-      if (!exec) return { state: 'unavailable' };
-      const cmd = exec.command(requestId, subject);
+      const target = operation.startsWith('fl-') ? flashLoop : exec;
+      if (!target) return { state: 'unavailable' };
+      const cmd = target.command(requestId, subject);
       if (!cmd || cmd.operation !== operation) return { state: 'unknown' };
       if (cmd.state === 'rejected') {
         return { state: 'rejected', code: cmd.rejectionCode ?? 'precondition_failed' };
@@ -103,6 +127,28 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         };
       }
       return await handle(apyx.exec, request, sessionId);
+    },
+  });
+
+  const flRoute = (
+    method: ModuleRoute['method'],
+    path: ModuleRoute['path'],
+    handle: (fl: ApyxFlashLoopEngine, request: ModuleRequest, sessionId: string) => ModuleJsonReply | Promise<ModuleJsonReply>,
+    timeoutMs?: number,
+  ): ModuleRoute => ({
+    method,
+    path,
+    ...(timeoutMs ? { timeoutMs } : {}),
+    async handle(request) {
+      const sessionId = requireSession(request);
+      if (!apyx) return missing();
+      if (!apyx.flashLoop) {
+        return {
+          status: 503,
+          body: { code: 'flash_loop_unavailable', message: apyx.flashLoopError ?? 'Apyx apyUSD 循环贷执行引擎当前不可用（监控与 CoW 执行仍可正常查看）' },
+        };
+      }
+      return await handle(apyx.flashLoop, request, sessionId);
     },
   });
 
@@ -336,9 +382,173 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           orderUids: body.orderUids,
         }, sessionId));
       }, 45_000),
+
+      // ---- apyUSD 单块原子循环贷（仅网页登录会话） ----
+      flRoute('GET', `${FL_BASE}/state`, fl => ok(fl.stateView())),
+      flRoute('GET', `${FL_BASE}/history`, (fl, { url: { searchParams } }) => {
+        const page = parsePage(searchParams.get('before') || null, searchParams.get('limit') || null, 100, 30);
+        return ok(fl.historyView({
+          before: page.before,
+          limit: page.limit,
+          mode: parseModeFilter(searchParams.get('mode')),
+        }));
+      }),
+      flRoute('POST', `${FL_BASE}/quote`, async (fl, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['direction'],
+          ['equityUsdc', 'amountRaw', 'repayShares', 'withdrawApy', 'routerPreference'],
+        );
+        return ok(await fl.quotePreview(body, request.signal));
+      }, 20_000),
+      flRoute('POST', `${FL_BASE}/config`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
+        return ok(await fl.saveConfig({
+          requestId: requireRequestId(body.requestId),
+          expectedRevision: body.expectedRevision,
+          config: body.config,
+        }, sessionId));
+      }),
+      flRoute('POST', `${FL_BASE}/start`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'mode', 'expectedRevision'], ['confirmWallet', 'confirmBinanceAccount']);
+        return ok(await fl.start({
+          requestId: requireRequestId(body.requestId),
+          mode: body.mode,
+          expectedRevision: body.expectedRevision,
+          confirmWallet: typeof body.confirmWallet === 'string' ? body.confirmWallet : null,
+          confirmBinanceAccount: typeof body.confirmBinanceAccount === 'string' ? body.confirmBinanceAccount : null,
+        }, sessionId));
+      }, 30_000),
+      flRoute('POST', `${FL_BASE}/pause`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await fl.pause({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+        }, sessionId));
+      }),
+      flRoute('POST', `${FL_BASE}/stop`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId']);
+        return ok(await fl.stop({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+        }, sessionId));
+      }),
+      flRoute('POST', `${FL_BASE}/trigger`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId', 'confirmWallet'], ['routerPreference', 'equityUsdc']);
+        return ok(await fl.manualTrigger({
+          requestId: requireRequestId(body.requestId),
+          expectedSessionId: body.expectedSessionId,
+          confirmWallet: body.confirmWallet,
+          routerPreference: body.routerPreference,
+          equityUsdc: body.equityUsdc,
+        }, sessionId));
+      }, 45_000),
+      flRoute('POST', `${FL_BASE}/deloop`, async (fl, request, sessionId) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['requestId', 'confirmWallet'],
+          ['expectedSessionId', 'positionId', 'closeAll', 'repayShares', 'withdrawApy', 'routerPreference', 'forceCloseShortOnly'],
+        );
+        return ok(await fl.manualDeLoop({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+          expectedSessionId: body.expectedSessionId,
+          positionId: body.positionId,
+          closeAll: body.closeAll,
+          repayShares: body.repayShares,
+          withdrawApy: body.withdrawApy,
+          routerPreference: body.routerPreference,
+          forceCloseShortOnly: body.forceCloseShortOnly,
+        }, sessionId));
+      }, 45_000),
+      flRoute('POST', FL_DISMISS_RE, async (fl, request, sessionId) => {
+        const match = FL_DISMISS_RE.exec(request.url.pathname);
+        if (!match) return missing();
+        const body = exactKeys(await request.readJson(), ['requestId'], ['note']);
+        return ok(await fl.dismissPosition({
+          requestId: requireRequestId(body.requestId),
+          positionId: match[1]!,
+          note: body.note,
+        }, sessionId));
+      }),
+      flRoute('POST', `${FL_BASE}/vault/deploy`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmOperator']);
+        return ok(await fl.deployVault({
+          requestId: requireRequestId(body.requestId),
+          confirmOperator: body.confirmOperator,
+        }, sessionId));
+      }, 45_000),
+      flRoute('POST', `${FL_BASE}/vault/emergency-pause`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
+        return ok(await fl.vaultEmergencyPause({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+        }, sessionId));
+      }, 45_000),
+      flRoute('POST', `${FL_BASE}/reset-reverts`, async (fl, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
+        return ok(await fl.resetConsecutiveReverts({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+        }, sessionId));
+      }),
+      flRoute('POST', `${FL_BASE}/wallet/setup`, async (fl, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['operatorPrivateKey', 'vaultAddress'],
+          ['expectedOwner', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
+        );
+        return ok(await fl.setupWallet(body));
+      }, 25_000),
+      flRoute('POST', `${FL_BASE}/wallet/rpc`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'wsRpcUrl']);
+        return ok(await fl.updateWalletRpc(body));
+      }, 25_000),
+      flRoute('POST', `${FL_BASE}/wallet/reset`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), ['confirm']);
+        return ok(await fl.resetWallet(body));
+      }),
+      flRoute('POST', `${FL_BASE}/vault/stage`, async (fl, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['operatorPrivateKey', 'expectedOwner'],
+          ['guardConfig', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
+        );
+        return ok(await fl.stageVaultDeploy(body));
+      }, 25_000),
+      flRoute('POST', `${FL_BASE}/vault/stage/adopt`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), ['vaultAddress', 'confirmOperator']);
+        return ok(await fl.adoptStagedVault(body));
+      }, 25_000),
+      flRoute('POST', `${FL_BASE}/vault/stage/rpc`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'wsRpcUrl']);
+        return ok(await fl.updateSetupRpc(body));
+      }, 25_000),
+      flRoute('POST', `${FL_BASE}/vault/stage/reset`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), ['confirm']);
+        return ok(await fl.resetVaultSetup(body));
+      }),
+      flRoute('POST', `${FL_BASE}/vault/owner-calldata`, async (fl, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['action'],
+          [
+            'vaultAddress', 'owner', 'operator', 'guardConfig', 'amount', 'allowParaswap', 'allowPendle',
+            'newOperator', 'repayShares', 'withdrawCollateralApy', 'minUsdcOut', 'deadlineBlock',
+            'routerMode', 'routerData', 'assets', 'shares', 'to', 'amountRaw', 'apyShares',
+            'tokenId', 'receiver', 'tokenAddress', 'amountWei', 'amountEth', 'newOwner',
+          ],
+        );
+        return ok(fl.ownerCalldata(body));
+      }),
+      flRoute('POST', `${FL_BASE}/unlocks/track`, async (fl, request) => {
+        const body = exactKeys(await request.readJson(), ['tokenId'], ['apyShares', 'claimTxHash']);
+        return ok(await fl.trackUnlockReceipt(body, request.signal));
+      }, 20_000),
     ],
     fallbacks: [
       { prefix: `${EXEC_BASE}/`, handle: request => { requireSession(request); return missing(); } },
+      { prefix: `${FL_BASE}/`, handle: request => { requireSession(request); return missing(); } },
       { prefix: '/api/apyx/', handle: missing },
     ],
   };

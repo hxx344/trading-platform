@@ -382,3 +382,39 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 1. 保留本次发行包、钱包端原始与替换交易哈希及浏览器部署记录。用本版暂停实盘，等已发部署取得最终结果，核清未结订单和对冲。未发交易的向导可以直接确认取消。已部署的新库先按上段完成撤权、提资和解绑。
 2. 停止执行服务 `trading-platform.service` 后，私密归档数据目录中的 `apyx-wallet.json`、`apyx-vault-setup.json`、`apyx-vault-known.json` 及 `apyx-exec.sqlite` 和同名 `-wal`、`-shm` 文件（如存在）。钱包与暂存含热私钥，归档保留原属主和访问权限。旧程序恢复已核清的旧库环境或以空的 Apyx 钱包启动。
 3. 其他功能必须立即回退而 Apyx 仍有在途交易时，在服务停止后将整组 Apyx 执行数据移出活动目录并保留本版发行包，回退期间让旧版的 Apyx 保持无钱包、无实盘。恢复跟踪时先停止旧执行器，用保留的本版及整组原始数据启动唯一执行器，再按原哈希、地址及 nonce 续查。处理完在途和资金后再恢复旧版 Apyx。
+
+## 9 apyUSD 单块原子循环贷接针（ApyxFlashLoopVault，v0.198.0，R3，回滚版本 v0.197.1）
+
+在完整保留第 6、8 节既有 `apxUSD` CoW Swap 接针（EOA / `ApyxCowVault`、`apyx-exec.sqlite`、`apyx-wallet.json` 零破坏）的基础上，新增独立的 **`apyUSD` 单块原子循环贷接针**能力：基于以太坊主网冷热分权金库合约 `contracts/ApyxFlashLoopVault.sol`、**ParaSwap V6.2 + Pendle Router V4 + 合约内置 Curve/`apyUSD.deposit()` 零 API 兜底**三路比价路由、WebSocket `newHeads` 低延迟块 `N+1` 触发、多 Builder 私有 Bundle 扇出（Titan / Beaverbuild / Flashbots Relay）与复用的 `oil` Binance `STRCUSDT` 自动对冲。
+
+### 9.1 风险定级、范围与回滚边界
+
+- **风险定级**：**R3（高风险）** — 新增以太坊主网闪贷循环金库合约、独立热私钥与 `X-Flashbots-Signature` 身份私钥存储（`0o600`）、多 Builder 私有交易广播、Morpho Blue 杠杆借贷与零闪电贷平仓、共享 Binance `STRCUSDT` 对冲与 L205 双向防撞、独立 SQLite 状态库 `apyx-flash-loop.sqlite` 与 Apyx 第 5 页签 `#/apyx/flash-loop`。
+- **明确不改**：既有 `contracts/ApyxCowVault.sol`、`apyx-exec.sqlite`（v2）、`apyx-wallet.json`、`apyx.sqlite`、`config.json`、`secrets.json`、`executor-live.sqlite`、`deploy/install.sh`、systemd 单元、`package.json` 运行时零依赖；只读令牌白名单仍仅放行 `/api/apyx` 与 `/api/apyx/history`，全部 `/api/apyx/flash-loop/*` 严格返回 `403`。
+- **回滚基线**：**`v0.197.1`**（`dc2e2884`，`sudo bash install.sh --version v0.197.1`）。回滚前在 `#/apyx/flash-loop` 停机并结清 Morpho `apyUSD/USDC` 仓位与对应 Binance `STRCUSDT` 空单；回退后旧版自动忽略 `apyx-flash-loop.sqlite` 与 `apyx-flash-loop-{wallet,setup,known}.json`，既有只读监控与 CoW `apxUSD` 实盘零影响。
+- **本次不做**：不做公开 Mempool pending-tx 同块 `N` 抢跑、不把循环贷塞进高 Gas/FOK 易流单的 CoW `FlashLoanRouter`、不扩展 `PT-apyUSD` 杠杆仓位（仅 `apyUSD/USDC` 核心池）、未在真实主网资金或真实 Binance 实盘账户发单。
+
+### 9.2 `contracts/ApyxFlashLoopVault.sol` 主网常量与六道零信任护栏
+
+- **编译与字节码约束**：`scripts/apyx-flash-loop-compile.ts`（`solc 0.8.30 / optimizer 200 / cancun / metadata none`，`0` immutables，runtime `22,555 B < 24,576 B`）生成 `src/apyx/flash-loop-artifact.ts`，部署后可逐字节核对字节码与所有权。
+- **硬编码主网核心地址（块 `26572143` 实证，严禁动态 `setRouter(address)` 与 `delegatecall`）**：
+  - `USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`、`APX_USD = 0x98A878b1Cd98131B271883B390f68D2c90674665`、`APY_USD = 0x38EEb52F0771140d10c4E9A9a72349A329Fe8a6A`、`UNLOCK_RECEIPT = 0x9bf51f33955ec70f87c4b5c49441815589043237`；
+  - `CR_ORACLE = 0x2037a5Eb67aa9B2FBF50042B724D8c4dB80F23b4`、`MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb`、`MORPHO_ORACLE = 0xff1487BDa8049a536F912e41E27B82a8A3845862`、`MORPHO_IRM = 0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC`、`MORPHO_LLTV = 0.86e18`、`MORPHO_MARKET_ID = 0x9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291`（构造函数 `assert` 校验）；
+  - `CURVE_APX_USDC = 0x6F63deEDc9870D6c16FC644C6654748352cdc87c`、`CURVE_APY_APX = 0xe41be7B340f7c2EDA4DA1e99b42Ee1b228b526b7`；
+  - `PARASWAP_V62 = 0x6A000F20005980200259B80c5102003040001068`（不可升级 Augustus V6.2，直接 `transferFrom`）、`PENDLE_V4 = 0x888888888889758F76e7103c6CbF23ABbF58F946`（Diamond Proxy，直接 `transferFrom`，支持 `owner` 独立熔断开关 `setRouterEnabled`）。
+- **零信任聚合器护栏与冷热分权**：
+  - `Ownable2Step` 禁 `renounceOwnership`、`owner != operator != vault`、`receive()/fallback()` 拒收 ETH、全写入口 `nonReentrant`；单次回调锁 `_expectedCallback` 在 `onMorphoFlashLoan` / `onMorphoRepay` 首行即校验 `msg.sender == MORPHO` 并清零。
+  - **开仓 `executeFlashLoop`**：支持 `ROUTER_DIRECT_AUTO (0)`（链上自动比较 `apyUSD.previewDeposit` 与 Curve `apyUSD/apxUSD` 择优）、`ROUTER_PARASWAP (1)`、`ROUTER_PENDLE (2)`；每次调用白名单路由器前先归零旧授权 → 精确授权 `amountIn` → `call{value: 0}` → 立刻归零并断言残余授权 `0`；退出后基于 Morpho `SharesMathLib.toAssetsUp`（`+1 / +1e6` 虚拟偏移）做全量余额与仓位守恒校验、512 位防溢出交叉相乘买价上限（`Chainlink Capped CR × convertToAssets`）以及**边际 LTV + 全仓 LTV + `ownerMaxTotalDebtUsdc` 三重硬顶**，杜绝借用存量抵押 LTV 套刷 USDC。
+  - **零闪电贷平仓 `executeDeLoop` / `ownerDeLoop`**：采用 Morpho 原生 `onMorphoRepay` 回调，即便 Morpho 利用率 100%（可用 USDC 为 0）亦可单块平仓；`executeDeLoop` 强制跨边隔离 `effectiveMaxBuyApx < effectiveMinSellApx` 防高买低卖对敲洗空；`ownerDeLoop` 允许冷钱包绕过 `paused` 与预言机下限紧急逃生。
+  - **`UnlockReceipt` 托管**：`ownerStartUnlock` 置位 `_expectingUnlockReceipt` 调用 `apyUSD.redeemForReceipt`（`onERC721Received` 仅此时放行 `UNLOCK_RECEIPT` 的 `_safeMint`），到期（3 天硬锁，Day 3 `2.60%` 降至 Day 20 `0.10%`）后由 `ownerClaimUnlock(tokenId, receiver)` 领取 `apxUSD`。
+
+### 9.3 低延迟块 `N+1` 基础设施、执行引擎与安全隔离
+
+- **三路路由与多 Builder 扇出（`src/apyx/flash-loop-{types,router,builder,watcher,wallet}.ts`）**：
+  - `quoteBestFlashLoopRoute` 并行询价 ParaSwap V6.2、Pendle V4（`POST /core/v3/sdk/1/convert`）与 Direct Curve/Vault（`anySignal` 单路 4s 超时隔离），并结合 `ethPriceUsd` 比较扣 Gas 净产出；
+  - `submitFlashLoopTransaction` 使用独立 `flashbotsIdentityKey` 签发 `X-Flashbots-Signature` 并发扇出 Titan / Beaverbuild / Flashbots Relay 私有 `eth_sendBundle`（绝不滑落公开内存池），按保守白名单区分确定性拒收与传输不确定（`-32603`/超时/5xx/`already known` 保留 `inflight`）；
+  - `createBlockHeadWatcher` 用 Node 24 原生 `WebSocket` 订阅 `newHeads` 并支持断线指数退避重连与 HTTP 兜底；自定义 `wsRpcUrl` 与私有凭据严格隔离在 `0o600` 的 `apyx-flash-loop-{wallet,setup}.json`，`FlashLoopConfig` 仅接受纯净源站 `https://<host>` `builderEndpoints`，杜绝凭据进入 SQLite 或 HTTP 响应。
+- **执行状态机与 L205/L091/L095/L212/L213（`src/apyx/flash-loop-{store,engine}.ts`、`src/apyx/http.ts`、`src/service/{apyx,independent-trade-requests,main}.ts`）**：
+  - 独立库 `apyx-flash-loop.sqlite`（WAL + `SCHEMA_VERSION = 1` + 高版本拒启 + `fl_config`/`fl_positions`/`fl_txs`/`fl_hedges`/`fl_unlocks`/`fl_commands`/`fl_meta`），与 `apyx-exec.sqlite` 彻底隔离；`openApyx` 独立初始化并在故障时仅 fail-closed 降级循环贷子面，同时与 CoW `ApyxExecEngine`、`oil`、`native-spread`、`aster-wick`、`mev` 实现双向 `STRCUSDT` L205 与钱包地址互斥。
+  - 开仓先按 `computeRealAnchorLtvCapBps` 防周末陈旧 CR 爆仓、按 `planFlashLoopSizing` 随 Morpho 可用流动性动态缩量；发单前落 `inflight`、发单后经 `recordSubmitOutcome` 事务重查防 L089 并发覆写；确认后优先解析 Morpho `Borrow` 事件精确份额并校验 `blockNumber >= receipt.blockNumber`（L054）；`closeAll` 按纯 `BigInt` 比例守恒分摊多仓并无条件平清既有 Binance 空单；`manualDeLoop` 强制先刷最新链上仓位、对未知态 fail-closed 并在 `enqueueTxWork` 临界区内硬锁 `allowedMode` 绝不允许 `'observe'` 升级为实盘；提供按 `(wallet, operator)` 隔离的 `revert_reset_nonce` 与 `POST /api/apyx/flash-loop/reset-reverts` 解除连败熔断。
+- **前端工作台与四轮 R3 审查**：详见 [frontend.md](frontend.md)《Apyx apyUSD 单块循环贷页签》与 [2026-12-07-apyx-flash-loop.md](reviews/2026-12-07-apyx-flash-loop.md)。

@@ -63,6 +63,17 @@ export function isVaultRecoveryAction(intent: { action: string; amount?: unknown
   }
 }
 
+export {
+  DEFAULT_FLASH_LOOP_BUILDERS,
+  FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_DB_FILE,
+  FLASH_LOOP_KNOWN_FILE,
+  FLASH_LOOP_SETUP_FILE,
+  FLASH_LOOP_WALLET_FILE,
+  MORPHO_APY_USDC_LLTV_18,
+  MORPHO_APY_USDC_LLTV_BPS,
+} from './flash-loop-types.ts';
+
 export const APYX_DECIMALS = {
   apxUsd: 18,
   apyUsd: 18,

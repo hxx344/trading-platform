@@ -4,7 +4,7 @@
 // - 热钱包与授权（#/apyx/wallet）：专用主网热钱包、自定义 RPC 与 GPv2VaultRelayer 有界授权；
 // - 成交记录（#/apyx/history）：已平仓交易与 STRC 对冲明细复合分页。
 import { ChevronDown, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
@@ -16,6 +16,15 @@ import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
 import { ApyxTradeTab } from './ApyxTradeTab.tsx';
 import { ApyxWalletTab } from './ApyxWalletTab.tsx';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+import {
+  APYX_FLASH_LOOP_BASE,
+  FLASH_LOOP_BACKGROUND_POLL_MS,
+  FLASH_LOOP_POLL_MS,
+  FLASH_LOOP_STATUS_LABELS,
+  FLASH_LOOP_STATUS_TONES,
+  type FlashLoopStateView,
+} from './apyx-flash-loop-form.ts';
 import {
   APYX_EXEC_BASE,
   APYX_TABS,
@@ -55,6 +64,8 @@ import {
 import { clock } from './labels.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
+
+const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
 
 function CurvePoolCard({ pool }: { pool: CurvePoolMetrics }) {
   const quoteLow = pool.quoteSharePct !== null && pool.quoteSharePct < 15;
@@ -153,6 +164,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     timeoutMs: 10_000,
     onExpired,
   });
+  const flashLive = useLiveResource<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, {
+    intervalMs: tab === 'flash-loop' ? FLASH_LOOP_POLL_MS : FLASH_LOOP_BACKGROUND_POLL_MS,
+    timeoutMs: 10_000,
+    onExpired,
+  });
   const now = useCoarseNow(10_000, live.receivedAt);
 
   const handleRefresh = useCallback(async () => {
@@ -201,6 +217,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
 
   const snap = live.data;
   const execState = execLive.data;
+  const flashState = flashLive.data;
   const localStale = snap !== null && live.receivedAt !== null && now - live.receivedAt > apyxStaleAfterMs(snap);
   const isSnapshotStale = Boolean(snap?.stale || localStale);
   const syncingCached = live.cached === true && live.status === 'loading' && !live.error;
@@ -235,6 +252,18 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             ) : execState.wallet.vaultSetup ? (
               <span className={`apyx-pill ${execState.wallet.vaultSetup.stage === 'deploying' ? 'warn' : 'info'}`}>
                 {execState.wallet.vaultSetup.stage === 'deploying' ? 'Vault 部署中' : 'Vault 待部署'}
+              </span>
+            ) : null}
+          </> : null}
+          {flashState ? <>
+            <span className={`apyx-pill ${FLASH_LOOP_STATUS_TONES[flashState.status]}`}>
+              循环贷 {FLASH_LOOP_STATUS_LABELS[flashState.status]}（{flashState.mode === 'live' ? '实盘' : '观察'}）
+            </span>
+            {flashState.wallet.onchain?.vaultState?.paused ? (
+              <span className="apyx-pill err">循环贷金库已锁定</span>
+            ) : !flashState.wallet.configured && flashState.wallet.setup ? (
+              <span className={`apyx-pill ${flashState.wallet.setup.stage === 'deploying' ? 'warn' : 'info'}`}>
+                {flashState.wallet.setup.stage === 'deploying' ? '循环贷金库部署中' : '循环贷金库待部署'}
               </span>
             ) : null}
           </> : null}
@@ -289,9 +318,27 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ))}
     </nav>
 
-    <DomainTradeRecovery domain="apyx" onAcknowledged={() => { void execLive.refresh(); }} />
+    <DomainTradeRecovery domain="apyx" onAcknowledged={() => { void execLive.refresh(); void flashLive.refresh(); }} />
 
-    {tab === 'trade' ? (
+    {tab === 'flash-loop' ? (
+      flashState ? (
+        <LazyBoundary what="apyUSD 循环贷页签" className="panel-note err">
+          <Suspense fallback={<StatePanel kind="loading" title="正在加载 apyUSD 循环贷工作台…" />}>
+            <ApyxFlashLoopTab
+              state={flashState}
+              liveError={flashLive.error?.message ?? null}
+              onRefresh={async () => { await flashLive.refresh(); }}
+              onCommit={flashLive.commit}
+              onExpired={onExpired}
+            />
+          </Suspense>
+        </LazyBoundary>
+      ) : flashLive.status === 'error' || flashLive.status === 'offline' ? (
+        <StatePanel kind="error" title="无法读取 apyUSD 循环贷状态" detail={flashLive.error?.message ?? '循环贷引擎不可用或网络离线'}>
+          <button type="button" className="button secondary" onClick={() => void flashLive.refresh()}>重试</button>
+        </StatePanel>
+      ) : <StatePanel kind="loading" title="正在加载 apyUSD 循环贷状态…" />
+    ) : tab === 'trade' ? (
       execState ? (
         <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (

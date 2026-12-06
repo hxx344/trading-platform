@@ -696,8 +696,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     secrets: secrets.mev,
     others: () => [
       ...asterWallets,
-      ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
-      ...(apyxRef?.tradingAddress() ? [apyxRef.tradingAddress()!] : []),
+      ...(apyxRef?.walletAddresses() ?? []),
       ...(asterWick?.asterWalletAddresses() ?? []),
     ],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
@@ -769,8 +768,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     otherAddresses: () => [
       ...asterWallets,
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
-      ...(apyxRef?.walletAddress() ? [apyxRef.walletAddress()!] : []),
-      ...(apyxRef?.tradingAddress() ? [apyxRef.tradingAddress()!] : []),
+      ...(apyxRef?.walletAddresses() ?? []),
     ],
     // 只用于拒绝文案：指出撞上的是哪个已登记账户，方便分清主钱包与子账号（docs/aster-wick.md 第 10 节）。
     describeAddress: address => {
@@ -779,7 +777,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         if (account.signer.toLowerCase() === address) return ` ASTER 账户「${name}」的 API 钱包`;
       }
       if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
-      if (apyxRef?.walletAddress()?.toLowerCase() === address || apyxRef?.tradingAddress()?.toLowerCase() === address) return ' Apyx 钱包';
+      if (apyxRef?.walletAddresses().some(a => a.toLowerCase() === address)) return ' Apyx 钱包';
       return null;
     },
     peerBusySymbols: () => (apyx ? apyx.busySymbols() : new Set()),
@@ -944,7 +942,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
     tradeRequests: {
-      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, options: options?.views, crossex: crossex?.views,
+      ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, crossex: crossex?.views,
         ondo: ondo?.views, mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,

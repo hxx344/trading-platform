@@ -484,16 +484,17 @@ export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, ve
   return parseLighterAccount(await readJson(fetchImpl, `${LIGHTER_ENDPOINTS[venue].rest}/account?by=index&value=${account.accountIndex}`, signal, ACCOUNT_LIMIT, {}), account.accountIndex);
 }
 
-const cleanError = (error: unknown): string => scrub(error instanceof Error ? error.message : String(error));
+const cleanError = (error: unknown): string => scrub(error instanceof Error ? error.message : String(error)) || '账户历史读取失败';
 const emptySummary = (): AccountHistorySummary => ({ tradeCount: 0, volumeUsd: 0, feeUsd: 0, realizedPnlUsd: null, fundingUsd: 0 });
 
-function summarizeHistory(_venue: AccountVenue, trades: readonly AccountTrade[], funding: readonly AccountFunding[], tradesError: string | null, fundingError: string | null): AccountHistorySummary {
-  const tradeCount = tradesError ? 0 : trades.length;
-  const volumeUsd = tradesError ? 0 : trades.reduce((sum, item) => sum + item.notionalUsd, 0);
-  const feeUsd = tradesError ? null : sumOptional(trades.map(item => item.feeUsd));
-  const realizedPnlUsd = tradesError ? null : sumOptional(trades.map(item => item.realizedPnlUsd));
-  const fundingUsd = fundingError ? null : funding.reduce((sum, item) => sum + item.amountUsd, 0);
-  return { tradeCount, volumeUsd, feeUsd, realizedPnlUsd, fundingUsd };
+function summarizeHistory(trades: readonly AccountTrade[], funding: readonly AccountFunding[], tradesComplete: boolean, fundingComplete: boolean): AccountHistorySummary {
+  return {
+    tradeCount: trades.length,
+    volumeUsd: trades.reduce((sum, item) => sum + item.notionalUsd, 0),
+    feeUsd: tradesComplete ? sumOptional(trades.map(item => item.feeUsd)) : null,
+    realizedPnlUsd: tradesComplete ? sumOptional(trades.map(item => item.realizedPnlUsd)) : null,
+    fundingUsd: fundingComplete ? funding.reduce((sum, item) => sum + item.amountUsd, 0) : null,
+  };
 }
 
 function buildEntropyPnlSeries(trades: readonly AccountTrade[], funding: readonly AccountFunding[]): AccountPnlPoint[] | null {
@@ -595,20 +596,24 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
     const fundingError = fundingRes.status === 'rejected' ? cleanError(fundingRes.reason) : null;
     const allTrades = fillsRes.status === 'fulfilled' ? fillsRes.value.trades : [];
     const allFunding = fundingRes.status === 'fulfilled' ? fundingRes.value.funding : [];
-    const pnlSeries = tradesError || fundingError ? null : buildEntropyPnlSeries(allTrades, allFunding);
-    const pnlError = tradesError ?? fundingError ?? (pnlSeries === null ? '成交已实现盈亏或 USDC 手续费不完整，无法计算累计净盈亏' : null);
+    const tradesTruncated = fillsRes.status === 'fulfilled' && fillsRes.value.truncated;
+    const fundingTruncated = fundingRes.status === 'fulfilled' && fundingRes.value.truncated;
+    const truncatedSources = [tradesTruncated && '成交', fundingTruncated && '资金费'].filter(Boolean).join('、');
+    const sourceError = tradesError ?? fundingError ?? (truncatedSources ? `${truncatedSources}历史分页截断，无法计算全期累计净盈亏` : null);
+    const pnlSeries = sourceError === null ? buildEntropyPnlSeries(allTrades, allFunding) : null;
+    const pnlError = sourceError ?? (pnlSeries === null ? '成交已实现盈亏或 USDC 手续费不完整，无法计算累计净盈亏' : null);
     return {
       at: now,
       trades: allTrades.slice(0, ACCOUNT_HISTORY_LIMIT),
-      tradesTruncated: fillsRes.status === 'fulfilled' ? fillsRes.value.truncated : false,
+      tradesTruncated,
       tradesError,
       funding: allFunding.slice(0, ACCOUNT_HISTORY_LIMIT),
-      fundingTruncated: fundingRes.status === 'fulfilled' ? fundingRes.value.truncated : false,
+      fundingTruncated,
       fundingError,
       pnlSeries: pnlSeries ?? [],
       pnlError,
       authRequired: false,
-      summary: summarizeHistory(venue, allTrades, allFunding, tradesError, fundingError),
+      summary: summarizeHistory(allTrades, allFunding, fillsRes.status === 'fulfilled' && !tradesTruncated, fundingRes.status === 'fulfilled' && !fundingTruncated),
     };
   }
 
@@ -662,6 +667,6 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
     pnlSeries,
     pnlError,
     authRequired,
-    summary: summarizeHistory(venue, windowTrades, windowFunding, tradesError, fundingError),
+    summary: summarizeHistory(windowTrades, windowFunding, tradesError === null && !tradesTruncated, fundingError === null && !fundingTruncated),
   };
 }

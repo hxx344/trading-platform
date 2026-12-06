@@ -146,8 +146,11 @@ test('盘口快照先于 market_stats 快照到：区间开启时补记盘口的
     assert.equal(h.top(), null, '还没有 market_stats 快照，区间没开');
     assert.deepEqual(h.tops, []);
     h.state.clock += 300;
-    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    assert.equal(h.stream.healthySince(), null);
+    h.stats('subscribed', {});
     assert.deepEqual(h.top(), [99.95, 100.05], '区间一开就用已同步的盘口');
+    assert.equal(h.stream.healthySince(), h.state.clock, '空快照使本次连接已同步的盘口生效，从此时起计');
+    h.stats('update', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
     assert.equal(h.stream.topAt(1, h.state.clock)!.mark, 100);
     assert.equal(h.top(1, T0), null, '区间开启前的时刻没有一档');
 

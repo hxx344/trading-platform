@@ -22,7 +22,7 @@ export const signal = () => new AbortController().signal;
 export const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), beforeSend });
 
 export const instrumentRow = (overrides: Row = {}): Row => ({
-  symbol: 'CLUSDT', contractType: 'LinearPerpetual', status: 'Trading', baseCoin: 'CL', quoteCoin: 'USDT', settleCoin: 'USDT', unifiedMarginTrade: true,
+  symbol: 'CLUSDT', contractType: 'LinearPerpetual', status: 'Trading', baseCoin: String(overrides.symbol ?? 'CLUSDT').slice(0, -4), quoteCoin: 'USDT', settleCoin: 'USDT', unifiedMarginTrade: true,
   priceFilter: { minPrice: '0.01', maxPrice: '1999.98', tickSize: '0.01' },
   lotSizeFilter: { maxOrderQty: '10000', minOrderQty: '0.1', qtyStep: '0.1', maxMktOrderQty: '500', minNotionalValue: '5', postOnlyMaxOrderQty: '10000' },
   ...overrides,

@@ -218,11 +218,12 @@ export function createFundingBookEngine(options: EngineOptions) {
   async function collectOnce(market: MarketSource, context: LoopContext): Promise<boolean> {
     const started = now(), rev = revision;
     const list = targets(index(market), started);
+    const current = () => !context.stopped() && !closed && rev === revision && market.running();
     let pending = true;
-    while (pending && !context.stopped() && !closed && rev === revision && now() - started < budget) {
+    while (pending && current() && now() - started < budget) {
       pending = false;
       for (const target of list) {
-        if (context.stopped() || closed || rev !== revision || now() - started >= budget) break;
+        if (!current() || now() - started >= budget) break;
         const at = now(), coverage = store.coverage(target.key);
         if (coverage && coverage.retryAt > at) continue;
         const step = need(target, coverage, at);
@@ -232,16 +233,26 @@ export function createFundingBookEngine(options: EngineOptions) {
         inflight = controller;
         try {
           const done: Coverage = { from: step.next.from, to: step.next.to, error: null, retryAt: 0 };
-          if (target.kind === 'funding') store.addFunding(legKey(target.venue, target.symbol), await market.funding(target.venue, target.symbol, step.range, controller.signal), target.key, done);
-          else store.addPrices(target.base, await market.price(target.venue, target.symbol, step.range, controller.signal), target.key, done);
+          if (target.kind === 'funding') {
+            const rows = await market.funding(target.venue, target.symbol, step.range, controller.signal);
+            if (!current()) return false;
+            controller.signal.throwIfAborted();
+            store.addFunding(legKey(target.venue, target.symbol), rows, target.key, done);
+          } else {
+            const rows = await market.price(target.venue, target.symbol, step.range, controller.signal);
+            if (!current()) return false;
+            controller.signal.throwIfAborted();
+            store.addPrices(target.base, rows, target.key, done);
+          }
         } catch (error) {
           // 停服或参数刚改（在途的读取被主动中止）：不是这条序列的失败，不记退避。
-          if (closed || rev !== revision) break;
-          store.setCoverage(target.key, { from: coverage?.from ?? null, to: coverage?.to ?? null, error: errorText(error), retryAt: now() + RETRY_MS });
+          if (!current()) return false;
+          const cause = controller.signal.aborted ? controller.signal.reason : error;
+          store.setCoverage(target.key, { from: coverage?.from ?? null, to: coverage?.to ?? null, error: errorText(cause), retryAt: now() + RETRY_MS });
         } finally { clearTimeout(timer); if (inflight === controller) inflight = null; }
       }
     }
-    if (rev !== revision) return false;
+    if (!current()) return false;
     const at = now();
     let done = 0, waiting = 0;
     const errors: string[] = [];
@@ -486,6 +497,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       const at = now();
       store.resetPaper(!!recovery.settings, at);
       book = null; recovery.book = null; lastRound = null; rounds = []; revision += 1; nextRoundAt = 0; roundError = null;
+      inflight?.abort(new Error('模拟盘已重置'));
       markUpdated(at);
       return views.state();
     },

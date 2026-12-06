@@ -1,6 +1,7 @@
-// 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-price-reader.mjs（提交 c84ba27），只改导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）。
+// 源自工作台 perpetual-price-reader.mjs（c84ba27）。信号组合和同一主机的并发请求间隔复用本地实现。
 import { PRICE_HOUR_MS as HOUR } from './perpetual-price-history.ts';
 import { anySignal } from '../any-signal.mjs';
+import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 
 const SUPPORTED = new Set(['binance', 'aster', 'bybit', 'gate', 'okx', 'bitget', 'hyperliquid', 'entropy']);
 const MAX_CHUNK = 168 * HOUR;
@@ -73,25 +74,16 @@ export function normalizePerpetualPriceCandles(exchange, rows, market, range, no
  * Hyperliquid: hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot
  */
 export function createPerpetualPriceReader({ fetchImpl = fetch, clock = Date.now, requestSpacingMs = 350 } = {}) {
-  const lastRequest = new Map();
+  const waitForHost = createHistoryRequestSpacing(requestSpacingMs);
   return async (market, range, { signal } = {}) => {
     validateMarket(market);
     const now = timestamp(clock()), from = timestamp(range?.from), to = timestamp(range?.to);
     if (from >= to || from % HOUR || to % HOUR || to > now || to - from > 30 * 24 * HOUR) throw Error('成交价历史区间无效');
     const points = new Map();
     async function request(base, params, init = {}) {
-      signal?.throwIfAborted();
-      const host = new URL(base).host;
-      const wait = Math.max(0, (lastRequest.get(host) ?? 0) + requestSpacingMs - clock());
-      if (wait) await new Promise((resolve, reject) => {
-        const finish = () => { signal?.removeEventListener('abort', abort); resolve(); };
-        const timer = setTimeout(finish, wait);
-        const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(signal.reason); };
-        signal?.addEventListener('abort', abort, { once: true });
-        if (signal?.aborted) abort();
-      });
-      signal?.throwIfAborted(); lastRequest.set(host, clock());
+      await waitForHost(base, signal);
       const requestSignal = anySignal([signal], 10_000);
+      requestSignal.throwIfAborted();
       const response = await fetchImpl(params ? `${base}?${new URLSearchParams(params)}` : base, { ...init, signal: requestSignal, credentials: 'omit', redirect: 'error', cache: 'no-store' });
       requestSignal.throwIfAborted();
       if (!response.ok) throw Object.assign(Error(`成交价历史请求失败（HTTP ${response.status}）`), { status: response.status });

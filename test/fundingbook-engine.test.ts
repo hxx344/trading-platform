@@ -103,6 +103,35 @@ async function oneTick(engine: FundingBookEngine): Promise<void> {
   await engine.loop({ stopped: () => paused, pause: async () => { paused = true; } });
 }
 
+test('读取在保存参数或重置模拟盘后仍成功返回，旧数据和成功覆盖都不写入', async t => {
+  for (const kind of ['funding', 'price'] as const) {
+    const h = harness(t);
+    h.engine.views.settings(settingsFor());
+    let coverageKey = '', dataKey = '';
+    if (kind === 'funding') {
+      h.market.source.funding = async (venue, symbol, range, signal) => {
+        coverageKey = `funding:${venue}:${symbol}`; dataKey = `${venue}:${symbol}`;
+        h.engine.views.settings(settingsFor({ horizonDays: 60 }));
+        assert.ok(signal.aborted);
+        return [{ time: range.to, rate: 0.123 }];
+      };
+    } else {
+      h.market.source.price = async (venue, symbol, range, signal) => {
+        dataKey = symbol.startsWith('BTC') ? 'BTC' : 'ETH';
+        coverageKey = `price:${dataKey}:${venue}:${symbol}`;
+        h.engine.views.reset({ confirm: true });
+        assert.ok(signal.aborted);
+        return [{ time: range.to, close: 123 }];
+      };
+    }
+    await oneTick(h.engine);
+    assert.ok(coverageKey);
+    assert.equal(h.store.coverage(coverageKey), null);
+    assert.deepEqual(kind === 'funding' ? h.store.funding(dataKey, 0) : h.store.prices(dataKey, 0), []);
+    assert.deepEqual(h.engine.views.state().collect.errors, []);
+  }
+});
+
 test('未启用时不采集也不规划', async t => {
   const { engine, market } = harness(t);
   let turns = 0;

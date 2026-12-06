@@ -1,5 +1,6 @@
 // Copied from project_aggregation modules/asset/tests/hyperliquid.test.ts at 0014655; imports point at src/asset/sources, expectations unchanged; the connection-schema test (A-3 connection management) is left out.
 import test from 'node:test';
+import { liveSources } from '../src/asset/sync.ts';
 import assert from 'node:assert/strict';
 import { readHyperliquidPositions, syncHyperliquid, HYPERLIQUID_ERRORS, NOTE_COIN } from '../src/asset/sources/hyperliquid.ts';
 // The DOM lib is not loaded (tsconfig "types": ["node"]); these are the fetch argument types the copied fixtures use.
@@ -67,6 +68,25 @@ const types = (calls: Body[]) => calls.map(call => call.type + (call.dex !== und
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 const notes = (details: { coin: string; account: string }[]) => details.filter(row => row.coin === NOTE_COIN).map(row => row.account);
 const sync = (overrides: Overrides = {}, quote?: Quote) => syncHyperliquid({ walletAddress: ADDRESS }, fixture(overrides, quote).fetcher);
+
+test('资产服务的 Hyperliquid 与总行情共用 USDC 报价及来源时间，各次账户读取独立', async () => {
+  const at = Math.floor(Date.now() / 1000) - 60;
+  let publicReads = 0;
+  const venue = fixture({}, () => {
+    publicReads++;
+    return Response.json(Object.fromEntries(['virtual-protocol', 'tether', 'usd-coin'].map(id => [id, { usd: 1, last_updated_at: at }])));
+  });
+  const sources = liveSources(venue.fetcher);
+  const sync = () => sources.syncHyperliquid({ walletAddress: ADDRESS }, {});
+  const [rates, first, second] = await Promise.all([sources.quotes(), sync(), sync()]);
+  assert.equal(publicReads, 1);
+  assert.equal(types(venue.calls).filter(type => type === 'portfolio').length, 2);
+  assert.equal(rates.USDC.at, new Date(at * 1000).toISOString());
+  for (const result of [first, second]) {
+    assert.equal(result.total, 150.5);
+    assert.equal(result.updatedAt, rates.USDC.at);
+  }
+});
 
 test('HIP-3 positions keep the exact contract, direction and collateral; a mismatched scope is rejected', async () => {
   const leg = (coin: string, szi: string) => ({ type: 'oneWay', position: { coin, szi, entryPx: '19', positionValue: '26.25', unrealizedPnl: '-2.5' } });

@@ -1,8 +1,9 @@
-// 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-funding-reader.mjs（提交 c84ba27），除AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）外只改导入路径：CEX 分页读取
-// 指向 perpetual-funding-cex.ts，Lighter 解析取 exchange-funding-history.mjs 的同名函数（与工作台 exchange-funding-service.ts 逐字一致）。
+// 源自工作台 perpetual-funding-reader.mjs（c84ba27）。信号组合和同一主机的并发请求间隔复用本地实现。
+// CEX 分页读取见 perpetual-funding-cex.ts，Lighter 解析见 exchange-funding-history.mjs。
 import { createCexFundingHistoryReader, readBitgetFundingPage } from './perpetual-funding-cex.ts';
 import { parseLighterFundingHistory } from './exchange-funding-history.mjs';
 import { anySignal } from '../any-signal.mjs';
+import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 
 const HOUR = 3_600_000;
 const MAX_RANGE_MS = 4 * 24 * HOUR;
@@ -85,7 +86,7 @@ function retryAfter(response, now) {
  * decimal amounts at their actual settlement timestamps, in inclusive bounds.
  * The owning service controls market authorization, host budgets and caching. */
 export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.now, requestSpacingMs = 0 } = {}) {
-  const lastRequest = new Map();
+  const waitForHost = createHistoryRequestSpacing(requestSpacingMs);
   async function read(market, range, { signal, onProgress, page } = {}) {
     validateMarket(market);
     const now = milliseconds(clock());
@@ -95,16 +96,9 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     range = { from, to };
     signal?.throwIfAborted();
     async function request(url, init = {}) {
-      signal?.throwIfAborted();
-      const host = new URL(url).host, delay = Math.max(0, (lastRequest.get(host) ?? 0) + requestSpacingMs - clock());
-      if (delay) await new Promise((resolve, reject) => {
-        const finish = () => { signal?.removeEventListener('abort', abort); resolve(); };
-        const timer = setTimeout(finish, delay);
-        const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(signal.reason); };
-        signal?.addEventListener('abort', abort, { once: true });
-      });
-      signal?.throwIfAborted(); lastRequest.set(host, clock());
+      await waitForHost(url, signal);
       const requestSignal = anySignal([signal], 10_000);
+      requestSignal.throwIfAborted();
       const response = await fetchImpl(url, { ...init, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: requestSignal });
       requestSignal.throwIfAborted();
       if (!response.ok) {

@@ -31,6 +31,7 @@
 import { createPerpetualAlertService, type OpportunityNotifications } from '../vendor/perpetual-alert-service.mjs';
 import type { PerpetualAlertStore } from '../vendor/perpetual-alert-store.mjs';
 import { randomUUID } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
 import { isBaseBlocked } from '../vendor/asset-identity.mjs';
 import { createCrossExFilterService, type CrossExFilterOptions } from '../vendor/perpetual-crossex-service.mjs';
 import { createSpotTransferReader } from '../vendor/perpetual-spot-transfer.mjs';
@@ -209,6 +210,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
   }
   let running = false, sequence = 0, streamId = randomUUID();
+  let legReads: AbortController;
   // A new one per start: stop() aborts its controller for good (the workbench's service is never restarted).
   let execution: Pick<PerpetualExecutionService, 'fx' | 'depth' | 'exit' | 'stop'> | null = null;
   function resetFx() { fxGeneration++; fxSnapshot = null; fxRequest = null; }
@@ -270,6 +272,18 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   });
   const priceFetch = priceOptions?.fetchImpl ?? fetchImpl;
   const priceReader = remote?.price ?? createPerpetualPriceReader({ clock, requestSpacingMs: 350, ...(priceFetch ? { fetchImpl: priceFetch } : {}) });
+  type Range = { from: number; to: number };
+  function readLeg<T>(reader: (market: PerpetualMarket, range: Range, options: { signal: AbortSignal }) => Promise<T>, exchange: string, symbol: string, range: Range, signal: AbortSignal) {
+    const market = running ? getMarket(exchange, symbol) : undefined;
+    if (!market) throw new PerpetualInspectionError(503, '合约价差采集未运行，或目录里没有这个合约');
+    const life = anySignal([signal, legReads.signal]);
+    return reader(market, range, { signal: life }).then(result => {
+      life.throwIfAborted();
+      const current = getMarket(exchange, symbol);
+      if (!current || perpetualPriceIdentity(current) !== perpetualPriceIdentity(market)) throw new PerpetualInspectionError(503, '合约目录已变化');
+      return result;
+    });
+  }
   const priceHistory = createPerpetualPriceHistoryService({
     getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     store: cache, clock, reader: priceReader,
@@ -291,12 +305,18 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   });
   // Both book sides must still belong to current, connected subscriptions. Display quotes may remain after one
   // contract's socket was lost while the venue's other sockets are still online.
-  function liveBookQuote(key: string): PerpetualQuote | undefined {
-    const quote = running ? quotes.get(key) : undefined, times = bookTimes.get(key);
-    if (!quote || !times || quote.bid === null || quote.ask === null || times[0] <= booksAfter || times[1] > clock() + 1_000 || !venueLive(quote.exchange)) return;
+  function connectedBookTime(key: string, quote: PerpetualQuote, now: number): number | undefined {
+    const times = bookTimes.get(key);
+    if (!times || quote.bid === null || quote.ask === null || times[0] <= booksAfter || times[1] > now + 1_000) return;
     const market = getMarket(quote.exchange, quote.symbol);
     if (!market || !quote.historyIdentity || perpetualPriceIdentity(market) !== quote.historyIdentity) return;
-    return quote.bidAskAt === times[0] ? quote : { ...quote, bidAskAt: times[0] };
+    return times[0];
+  }
+  function liveBookQuote(key: string): PerpetualQuote | undefined {
+    const quote = running ? quotes.get(key) : undefined;
+    if (!quote || !venueLive(quote.exchange)) return;
+    const at = connectedBookTime(key, quote, clock());
+    if (at !== undefined) return quote.bidAskAt === at ? quote : { ...quote, bidAskAt: at };
   }
   const opportunityAlerts = createPerpetualAlertService({
     ...options.alerts, getQuote: liveBookQuote, isVenueLive: venueLive, clock,
@@ -419,6 +439,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** Starts discovery and the connections; idempotent. */
     start(): void {
       if (running) return;
+      legReads = new AbortController();
       running = true;
       const generation = ++feedRun;
       const subscribe = remote?.subscribe ?? feed!.subscribe;
@@ -456,7 +477,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
      */
     stop(): void {
       if (!running) return;
-      running = false; closeStreams();
+      running = false; legReads.abort(); closeStreams();
       clearInterval(fxTimer); resetFx(); sourceRevision++;
       execution?.stop(); execution = null;
       // A merge in progress is waited for, then the service it built is stopped (unless the collector was started again).
@@ -626,24 +647,24 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     liveQuotes(): PerpetualQuote[] {
       if (!running) return [];
       const now = clock(), fresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
-      return [...quotes.values()].filter(quote => venueLive(quote.exchange)).map(quote => {
-        const mark = fresh(quote.markAt), book = fresh(quote.bidAskAt);
-        return mark && book ? quote : { ...quote, ...(mark ? {} : { mark: null }), ...(book ? {} : { bid: null, ask: null }), last: null };
-      });
+      const online = new Set([...states.keys()].filter(venueLive)), live: PerpetualQuote[] = [];
+      for (const [key, quote] of quotes) {
+        if (!online.has(quote.exchange)) continue;
+        const at = connectedBookTime(key, quote, now), book = fresh(at), mark = fresh(quote.markAt);
+        if (mark && book) live.push(at === quote.bidAskAt ? quote : { ...quote, bidAskAt: at });
+        else live.push({ ...quote, mark: mark ? quote.mark : null, bid: book ? quote.bid : null, ask: book ? quote.ask : null, bidAskAt: at, last: null });
+      }
+      return live;
     },
     /**
      * 资金费组合：当前目录里一个合约的已结算资金费与小时收盘价，直接读场所、不进缓存，与历史服务共用同一个读取器的
      * 请求间隔。未运行或目录里没有这个合约时 503。
      */
     legFunding(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal) {
-      const market = running ? getMarket(exchange, symbol) : undefined;
-      if (!market) throw new PerpetualInspectionError(503, '合约价差采集未运行，或目录里没有这个合约');
-      return fundingReader(market, range, { signal });
+      return readLeg(fundingReader, exchange, symbol, range, signal);
     },
     legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal) {
-      const market = running ? getMarket(exchange, symbol) : undefined;
-      if (!market) throw new PerpetualInspectionError(503, '合约价差采集未运行，或目录里没有这个合约');
-      return priceReader(market, range, { signal });
+      return readLeg(priceReader, exchange, symbol, range, signal);
     },
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,

@@ -16,7 +16,7 @@ const request: OrderRequest = {
   quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
 };
 
-async function fixture(t: TestContext, replies?: { receipt: Record<string, unknown>; history: Record<string, unknown> }) {
+async function fixture(t: TestContext, replies?: { receipt?: Record<string, unknown>; history?: Record<string, unknown>; quantityStep?: string }) {
   const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
   let now = Date.UTC(2026, 11, 4);
   const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
@@ -39,13 +39,14 @@ async function fixture(t: TestContext, replies?: { receipt: Record<string, unkno
       const afterQuote = onQuote;
       onQuote = undefined;
       await afterQuote?.();
-      return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now });
+      const limits = replies?.quantityStep ? { bid: { min_qty_tick: replies.quantityStep }, ask: { min_qty_tick: replies.quantityStep } } : undefined;
+      return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now, qty_limits: limits });
     }
     if (path === '/api/orders/new/market') {
       orders.push({ cookie, wallet: headers.get('vr-connected-address'), body: JSON.parse(String(init.body)) });
       return Response.json(replies?.receipt ?? { rfq_id: 'venue-order' });
     }
-    if (path === '/api/orders/v2' && replies) return Response.json({ result: [replies.history], total: 1 });
+    if (path === '/api/orders/v2' && replies?.history) return Response.json({ result: [replies.history], total: 1 });
     throw new Error(`意外的替身接口 ${path}`);
   };
   const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
@@ -70,8 +71,8 @@ async function fixture(t: TestContext, replies?: { receipt: Record<string, unkno
       now += VARIATIONAL_SAVE_INTERVAL_MS;
       return session.update({ token: newToken, llToken, revision: session.tradingView().revision });
     },
-    place({ account = binding, beforeSend = () => {} }: { account?: AccountBinding; beforeSend?: () => void } = {}) {
-      return connector.place(account, request, { signal: new AbortController().signal, beforeSend });
+    place({ account = binding, beforeSend = () => {}, quantity = request.quantity }: { account?: AccountBinding; beforeSend?: () => void; quantity?: string } = {}) {
+      return connector.place(account, { ...request, quantity }, { signal: new AbortController().signal, beforeSend });
     },
     query(remoteId: string) {
       return connector.query(binding, request, { signal: new AbortController().signal, remoteId, expectedAssetClass: 'crypto' });
@@ -100,6 +101,18 @@ test('Variational 会话移除后，保留的账户绑定无法发送已询价�
   assert.equal(h.session.tradingCredentials(), null);
   assert.equal(h.quotes.length, 1);
   assert.equal(h.orders.length, 0);
+});
+
+test('Variational 的 RFQ 传输精度不能改变实际下单量', async t => {
+  const h = await fixture(t, { quantityStep: '0.000000001' });
+  for (const quantity of ['1.000000001', '1000000000000']) {
+    await assert.rejects(h.place({ quantity }), { kind: 'not-sent', message: /询价数量/ });
+  }
+  assert.deepEqual([h.quotes.length, h.orders.length], [0, 0]);
+  const accepted = await h.place({ quantity: '1.0000000100' });
+  assert.equal(h.quotes[0]?.quantity, '1.00000001');
+  assert.equal(accepted.remoteId, 'venue-order');
+  assert.equal(h.orders.length, 1);
 });
 
 test('Variational 保留仅有的受理编号，冲突的即时成交证据等待原号确认', async t => {

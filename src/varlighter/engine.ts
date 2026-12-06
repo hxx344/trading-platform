@@ -2058,7 +2058,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const bucket: SizeBucket = arbConfig.clipUsd <= 1_000 ? '1k' : '100k';
     const gap = bothLive(pair.key) ? LIVE_BASELINE_GAP_MS : 0;
     const from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
-    const samples = gap > 0 ? store.samplesSpaced(pair.key, from, time, gap) : store.samples(pair.key, from, time);
+    const samples = gap > 0 ? store.liveRecommendationSamples(pair.key, from, time, gap) : store.samples(pair.key, from, time);
     const refEntry = storedOf(pair.key).entryBps;
     let stats = symbolStats(pair.kind, samples, refEntry, bucket);
     if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, refEntry, '1k');

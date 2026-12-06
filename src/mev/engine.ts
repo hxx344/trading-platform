@@ -384,8 +384,14 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (!live || stopping || session !== liveSession) return record('observed', null);
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
     if (at - block.seenAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
-    // 成功且费用齐全的规范链回执可以继续到下一 nonce；最终确认前仍核对其哈希并保留全额预算。
-    const included = new Set(open.filter(tx => tx.receiptStatus === 'success' && tx.feeWei !== null && !tx.missingChecks && tx.nonce < account!.nonce).map(tx => tx.nonce));
+    // 单一成功回执可在最终确认前继续到下一 nonce。同号还有另一笔回执或待核对的占号时，整组保留预留并等待。
+    const seenNonces = new Set<number>(), included = new Set<number>();
+    for (const tx of open) {
+      if (!tx.receiptStatus && !tx.missingChecks) continue;
+      if (seenNonces.has(tx.nonce)) included.delete(tx.nonce);
+      else if (tx.receiptStatus === 'success' && tx.feeWei !== null && !tx.missingChecks && tx.nonce < account.nonce) included.add(tx.nonce);
+      seenNonces.add(tx.nonce);
+    }
     const outstanding = open.filter(tx => !included.has(tx.nonce));
     if (outstanding.some(tx => tx.status !== 'expired')) return record('blocked', '上一笔交易还没有结论');
     if (outstanding.some(tx => tx.nonce < account!.nonce)) return record('blocked', '有 nonce 对不上的未结清交易，等待核对');

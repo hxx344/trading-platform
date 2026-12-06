@@ -259,14 +259,17 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
   const known = occupant && store.knownOccupant(occupant.hash, due!.nonce);
   const archivedFinal = occupant && known && !known.current && known.finalReceipt && known.tx.feeWei !== null &&
     known.tx.block === occupant.block.number && known.tx.blockHash === occupant.block.hash;
-  const verifiedNonces = new Map<number, string>();
+  const verifiedNonces = new Map<number, { hash: string; feeWei: bigint | null }>();
   const unchangedLegacy = new Map<number, { hash: string; blockHash: string; at: number }>();
   checking.forEach(tx => {
     const r = receipts.get(tx.hash), block = r ? proven.get(r.block) : undefined;
-    if (!r || !block || block.hash !== r.blockHash || !listed(tx, r) || r.feeWei === null || tx.nonce >= finalNonce) return;
-    if (verifiedNonces.has(tx.nonce)) throw new TypeError('同一 nonce 的规范回执互相冲突');
+    if (!r || !block || block.hash !== r.blockHash || !listed(tx, r) || tx.nonce >= finalNonce) return;
+    const previous = verifiedNonces.get(tx.nonce);
+    if (previous && previous.hash !== tx.hash) throw new TypeError('同一 nonce 的规范回执互相冲突');
     if (occupant && due?.nonce === tx.nonce && occupant.hash !== tx.hash) throw new TypeError('最终回执与占号交易不一致');
-    verifiedNonces.set(tx.nonce, tx.hash);
+    // 最终区块可以先证明交易的身份。费用齐全后才允许结账、解除同 nonce 的预留。
+    verifiedNonces.set(tx.nonce, { hash: tx.hash, feeWei: r.feeWei });
+    if (r.feeWei === null) return;
     const at = block.timestamp * 1000;
     if (tx.status === r.status && tx.feeWei === r.feeWei && tx.profit === r.profit &&
         tx.block === r.block && tx.settledAt !== null && utcDayStart(tx.settledAt) === utcDayStart(at)) {
@@ -289,11 +292,11 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
       visible.add(tx.hash); minedNonces.set(tx.nonce, { block: receipts.get(confirmed.hash)!.block, blockHash: confirmed.blockHash });
     }
     let firstUnresolved = Infinity;
-    for (const { nonce } of open) if (!verifiedNonces.has(nonce) && !store.hasMinedNonce(nonce)) firstUnresolved = Math.min(firstUnresolved, nonce);
+    for (const { nonce } of open) if (verifiedNonces.get(nonce)?.feeWei == null && !store.hasMinedNonce(nonce)) firstUnresolved = Math.min(firstUnresolved, nonce);
     checking.forEach(tx => {
       if (visible.has(tx.hash)) return;
       const winner = verifiedNonces.get(tx.nonce);
-      if (winner && winner !== tx.hash) return;
+      if (winner && winner.hash !== tx.hash) return;
       const receipt = receipts.get(tx.hash);
       if (!receipt || !listed(tx, receipt)) {
         if (tx.block === null || !tx.blockHash) return;
@@ -305,7 +308,6 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
         }
         return;
       }
-      if (waitingNonces.has(tx.nonce) || minedNonces.has(tx.nonce)) throw new TypeError('同一 nonce 的规范回执互相冲突');
       visible.add(tx.hash);
       if (receipt.block <= final.number && finalNonce > tx.nonce && proven.get(receipt.block)?.hash !== receipt.blockHash) {
         const checks = Math.min(MISSING_LIMIT, tx.missingChecks + 1);

@@ -82,6 +82,30 @@ test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导�
   assert.equal(calls.apply, 1);
 });
 
+test('#62 读文件期间另一表单开始保存，提示重选并可恢复预览', async t => {
+  const { page, panel } = await ledgerPage(t);
+  const input = panel.getByLabel(/原表导入文件/);
+  const file = { name: 'slower.json', mimeType: 'application/json', buffer: Buffer.from('{"file":"slower.json"}') };
+  await page.evaluate(() => {
+    const read = File.prototype.text;
+    File.prototype.text = async function () {
+      File.prototype.text = read;
+      await new Promise(resolve => { window.releaseFileRead = resolve; });
+      return read.call(this);
+    };
+  });
+  await page.getByRole('button', { name: '人民币汇率详情与备用设置' }).click();
+  await input.setInputFiles(file);
+  const held = await nextRequest(page, '**/api/asset/fx');
+  await page.getByRole('button', { name: '临时使用此汇率' }).click();
+  const rate = await held.taken;
+  await page.evaluate(() => window.releaseFileRead());
+  await visibleText(panel.getByRole('alert'), /保存完成后重新选择文件/);
+  await json(rate, {});
+  await input.setInputFiles(file);
+  await visibleText(panel.locator('.import-summary strong'), /^slower\.json$/);
+});
+
 test('#62 导入分块丢失也能取消并恢复自动同步', async t => {
   const { page, calls } = await ledgerPage(t, true);
   const notice = page.getByRole('alert').filter({ hasText: '原表导入面板加载失败' });

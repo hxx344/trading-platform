@@ -144,9 +144,10 @@ function makeFakeRpc(state: {
   const handle = (method: string, params: readonly unknown[]): unknown => {
     if (method === 'eth_chainId') return `0x${(state.chainId ?? 1n).toString(16)}`;
     if (method === 'eth_getBlockByNumber') {
+      const height = params[0] === 'latest' || params[0] === 'finalized' ? 25_000_000 : Number(params[0]);
       return {
-        number: params[0] === 'latest' ? '0x17d7840' : params[0],
-        timestamp: '0x' + ((state.blockTime?.() ?? 1_800_000_000) - (params[0] === 'latest' ? 0 : 25_000_000 - Number(params[0])) * 12).toString(16),
+        number: '0x' + height.toString(16),
+        timestamp: '0x' + ((state.blockTime?.() ?? 1_800_000_000) - (25_000_000 - height) * 12).toString(16),
         baseFeePerGas: '0x3b9aca00', // 1 gwei
         hash: '0x' + 'aa'.repeat(32),
       };

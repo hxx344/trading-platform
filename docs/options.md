@@ -269,7 +269,11 @@
 - Deribit API 密钥接入、账户持仓读取或自动下单；
 - Deribit WebSocket 推送与 Bybit 期权链合并展示。
 
-## AI 提案与跨到期日组合（`agy -p`，手动确认）
+## AI 提案与跨到期日组合（agy 无头模式，手动确认）
+
+期权持仓、余额和策略记忆通过专用标准输入管道交给 agy。子进程参数只包含运行选项与结构定义文件的位置。每次分析发送一个用户事件，只接受这一轮的最终结果。CLI 不支持流模式或没有交回完整结果时，本轮分析失败，已有提案仍可查看。
+
+本次修复定级 R3，涉及分析进程输入和结果解析。回退到 `v0.194.0` 无需迁移数据。回退前先停用 AI 分析，旧版会把账户上下文放回命令行参数中。既有主机审计记录的可见范围取决于本机权限。
 
 2026-12-06 用户决定：在现有 Bybit 期权模块（`#/options`）内新增轻量 `agy -p` 无头模式驱动的「AI 提案 + 手动确认」能力，支持任意 1–4 腿合法 Bybit BTC 期权组合（含跨到期日日历/对角等）；AI 对自身持仓仅观察 Bybit 期权账户持仓（不含其他交易所或模块持仓），绝不自动下单。
 
@@ -278,7 +282,7 @@
 ### 用户可见行为
 
 - **入口与页签**：配置并启用 Bybit 期权后，`#/options` 新增懒加载子页签「AI 提案」（`#/options/ai`）；未配置 Bybit 期权（纯 Deribit IV 模式）时不显示。
-- **输入边界（仅观察 Bybit 期权持仓）**：每次分析由服务端聚合当前 Bybit BTC 多到期日期权链摘要（真实 USDC 买一/卖一、点差、IV、Delta、期限结构与 25Δ 偏度）、BTC 指数与近 60 日日线实际波动率（RV）、当前 Bybit 期权账户持仓/Greeks/跟踪策略/保证金健康度、本服务 EQN 快讯（若已启用，清洗并包裹在每次随机边界内；未启用优雅降级），以及独立库中的上次提案记忆（上次判断、止盈与失效条件、近 5 次提案摘要），经 `shell: false` 传给无头 `agy --output-format json --json-schema <schema> --mode plan --sandbox --settings '{"toolPermission":"strict"}' --print-timeout <sec>s -p <prompt>`。
+- **输入边界（仅观察 Bybit 期权持仓）**：每次分析由服务端聚合当前 Bybit BTC 多到期日期权链摘要（真实 USDC 买一/卖一、点差、IV、Delta、期限结构与 25Δ 偏度）、BTC 指数与近 60 日日线实际波动率（RV）、当前 Bybit 期权账户持仓/Greeks/跟踪策略/保证金健康度、本服务 EQN 快讯（若已启用，清洗并包裹在每次随机边界内；未启用优雅降级），以及独立库中的上次提案记忆（上次判断、止盈与失效条件、近 5 次提案摘要），经 `shell: false` 传给无头 `agy --input-format stream-json --output-format stream-json --json-schema <schema> --mode plan --sandbox --settings '{"toolPermission":"strict"}' --print-timeout <sec>s`。
 - **任意 1–4 腿与跨到期日组合（`ai_custom`）**：
   - 支持单腿买/卖、垂直价差、铁鹰、风险逆转、跨到期日日历/对角等 1–4 条不重复的 Bybit BTC 期权腿，各腿到期日须满足 `max(2h, orderTimeoutMs) <= expiry - now <= 150 天`（150 天上限为引擎 180 天平仓退役核对窗口保留 30 天余量）。
   - **风险与保证金硬校验**：

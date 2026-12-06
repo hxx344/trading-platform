@@ -141,7 +141,7 @@ export const emptyAiMemory = (): AiMemory => ({
 
 export const okAiAuth = (episode = 0): AiAuthStatus => ({ ok: true, since: null, message: null, episode });
 
-/** JSON Schema passed to `agy -p --json-schema <file>` to enforce structured proposal output. */
+/** JSON Schema supplied to agy for the final structured proposal. */
 export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
@@ -196,7 +196,7 @@ const cleanText = (value: unknown, name: string, maxLen: number, allowEmpty = fa
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
 };
 
-/** Strictly validates and normalizes the structured JSON output produced by `agy -p`. */
+/** Strictly validates and normalizes the structured JSON output produced by agy. */
 export function parseAiModelOutput(raw: unknown): AiModelOutput {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('AI 输出不是 JSON 对象');
   const item = raw as Record<string, unknown>;

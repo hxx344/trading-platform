@@ -1,5 +1,5 @@
-// Headless `agy -p` runner with pluggable AiRunner interface, strict environment allowlist (never inheriting trading
-// secrets), isolated workdir, direct `-p <prompt>` transfer (shell: false), strict toolPermission, bounded output
+// Headless agy runner with pluggable AiRunner interface, strict environment allowlist (never inheriting trading
+// secrets), isolated workdir, one prompt over stdin, strict toolPermission, bounded output
 // capture, process-group cleanup, and anySignal timeout composition (LESSONS L206 / L211).
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -95,32 +95,34 @@ export function isAuthExpiredMessage(text: string): boolean {
   return AUTH_EXPIRED_RE.test(text);
 }
 
-/** Extracts the structured schema object from an `agy -p --output-format json --json-schema` stdout envelope. */
-export function parseAgyJsonEnvelope(stdout: string, stderr: string): { ok: true; output: unknown; conversationId?: string; usage?: Record<string, number> } | { ok: false; kind: AiRunFailureKind; message: string } {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    const errText = stderr.trim();
-    if (errText && isAuthExpiredMessage(errText)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${errText.slice(0, 240)}` };
-    return { ok: false, kind: 'invalid_output', message: errText ? `agy 未返回 JSON 输出：${errText.slice(0, 240)}` : 'agy 未返回任何输出' };
+/** A single user event must produce one terminal result. Progress events may echo private inputs. */
+export function parseAgyStreamResult(stdout: string, stderr: string): { ok: true; output: unknown; conversationId?: string; usage?: Record<string, number> } | { ok: false; kind: AiRunFailureKind; message: string } {
+  let envelope: Record<string, unknown> | undefined;
+  for (const line of stdout.split('\n')) {
+    if (!line.trim()) continue;
+    let frame: unknown;
+    try { frame = JSON.parse(line); }
+    catch { return { ok: false, kind: 'invalid_output', message: 'agy 返回的事件不是有效 JSON' }; }
+    if (!frame || typeof frame !== 'object' || !('event' in frame) || typeof frame.event !== 'string' || envelope) {
+      return { ok: false, kind: 'invalid_output', message: 'agy 事件格式或顺序有误' };
+    }
+    if (frame.event !== 'result') continue;
+    if (!('result' in frame) || !frame.result || typeof frame.result !== 'object' || Array.isArray(frame.result)) {
+      return { ok: false, kind: 'invalid_output', message: 'agy 最终结果格式有误' };
+    }
+    envelope = frame.result as Record<string, unknown>;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    if (isAuthExpiredMessage(`${trimmed}\n${stderr}`)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${(stderr.trim() || trimmed).slice(0, 240)}` };
-    return { ok: false, kind: 'invalid_output', message: `agy 输出不是合法 JSON：${trimmed.slice(0, 200)}` };
+  if (!envelope) {
+    if (isAuthExpiredMessage(stderr)) return { ok: false, kind: 'auth_expired', message: 'agy 凭据已过期或未登录' };
+    return { ok: false, kind: 'invalid_output', message: 'agy 未返回最终结果' };
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { ok: false, kind: 'invalid_output', message: 'agy JSON 顶层不是对象' };
-  }
-  const envelope = parsed as Record<string, unknown>;
   const status = typeof envelope.status === 'string' ? envelope.status.toUpperCase() : '';
   const errorText = typeof envelope.error === 'string' ? envelope.error.trim() : '';
   if (status !== 'SUCCESS') {
     const detail = errorText || stderr.trim() || (status ? `状态 ${status}` : '未返回 SUCCESS');
-    if (isAuthExpiredMessage(detail)) return { ok: false, kind: 'auth_expired', message: `agy 凭据已过期或未登录：${detail.slice(0, 240)}` };
-    if (status === 'CANCELED' || status === 'INTERRUPTED') return { ok: false, kind: 'cancelled', message: `agy 运行被中断：${detail.slice(0, 200)}` };
-    return { ok: false, kind: 'exec_error', message: `agy 返回失败：${detail.slice(0, 240)}` };
+    if (isAuthExpiredMessage(detail)) return { ok: false, kind: 'auth_expired', message: 'agy 凭据已过期或未登录' };
+    if (status === 'CANCELED' || status === 'INTERRUPTED') return { ok: false, kind: 'cancelled', message: 'agy 运行被中断' };
+    return { ok: false, kind: 'exec_error', message: 'agy 分析未成功完成' };
   }
   let output: unknown = envelope.structured_output;
   if (output == null && typeof envelope.response === 'string' && envelope.response.trim()) {
@@ -169,7 +171,7 @@ export interface AgyCliRunnerOptions {
   timeoutGraceMs?: number;
 }
 
-/** Creates the production `agy -p` headless CLI runner (also testable with a stub binary via `bin` + `baseArgs`). */
+/** Creates the production headless CLI runner (also testable with a stub binary via `bin` + `baseArgs`). */
 export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
   const envSource = options.envSource ?? process.env;
   const bin = options.bin?.trim() || envSource.TP_OPTIONS_AI_BIN?.trim() || 'agy';
@@ -190,7 +192,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
         return { ok: false, kind: 'exec_error', message: '模型参数不合法', durationMs: 0 };
       }
       if (!request.prompt.trim() || Buffer.byteLength(request.prompt, 'utf8') > 96 * 1024) {
-        return { ok: false, kind: 'exec_error', message: '提示词为空或超过命令行参数长度上限', durationMs: 0 };
+        return { ok: false, kind: 'exec_error', message: '提示词为空或超过长度上限', durationMs: 0 };
       }
 
       try { mkdirSync(options.workDir, { recursive: true, mode: 0o700 }); }
@@ -204,11 +206,11 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
         return { ok: false, kind: 'exec_error', message: `无法写入 Schema 临时文件：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
       }
 
-      // Real `agy` takes the prompt as `-p`'s string argument (stdin is only read in stream-json mode) and
-      // `--disable-slash-commands` disables `--mode plan`. Put `-p` last and lock tool permissions to strict.
+      // agy requires stream-json for both directions when the prompt is sent over stdin.
       const args = [
         ...baseArgs,
-        '--output-format', 'json',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
         '--json-schema', schemaFile,
         '--mode', 'plan',
         '--sandbox',
@@ -216,7 +218,6 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
         '--print-timeout', `${timeoutSec}s`,
         ...(request.model ? ['--model', request.model] : []),
         ...(request.effort ? ['--effort', request.effort] : []),
-        '-p', request.prompt,
       ];
       const env = buildSafeChildEnv(envSource, options.homeDir);
 
@@ -292,7 +293,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
             stderrChunks.push(chunk);
           });
           child.stdin.on('error', () => { /* child may exit before stdin closes */ });
-          child.stdin.end();
+          child.stdin.end(JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n');
 
           child.on('error', error => {
             const code = (error as NodeJS.ErrnoException)?.code;
@@ -320,8 +321,12 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
             }
             const stdout = Buffer.concat(stdoutChunks).toString('utf8');
             const stderr = Buffer.concat(stderrChunks).toString('utf8');
-            const parsed = parseAgyJsonEnvelope(stdout, stderr);
+            const parsed = parseAgyStreamResult(stdout, stderr);
             if (parsed.ok) {
+              if (code !== 0) {
+                finish({ ok: false, kind: 'exec_error', message: 'agy 进程异常退出', durationMs });
+                return;
+              }
               finish({
                 ok: true,
                 output: parsed.output,

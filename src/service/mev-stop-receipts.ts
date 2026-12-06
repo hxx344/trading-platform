@@ -6,7 +6,7 @@ import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { domainRequestOwner, openDomainRequestJournal, type DomainRequest, type preflightRefusal } from './domain-request-journal.ts';
 
 type StoredMarker = { id: string; owner: string; session: string; at: number };
-type Marker = StoredMarker & { saved?: boolean };
+type Marker = StoredMarker & { saved?: boolean; accepted?: boolean };
 const reference = (session: string) => ({ kind: 'mev-live-session', id: session });
 const stopped = () => ({ mode: 'observe' });
 function busy(cause: unknown) {
@@ -54,28 +54,41 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
     if (!written.changes) throw new Error('停止补记未能保存');
     marker.saved = true;
   }
+  function advance(marker: Marker): boolean {
+    if (!marker.accepted) {
+      try {
+        primary().recoverAcceptance(marker.id, 'live-stop', marker.owner, [marker.session],
+          { reference: reference(marker.session), acceptedAt: marker.at }, stopped());
+        marker.accepted = true;
+      } catch (cause) {
+        if (!busy(cause)) report(cause);
+        if (!marker.saved) {
+          try { saveMarker(marker); }
+          catch (error) { if (!busy(error)) report(error); }
+        }
+        return false;
+      }
+    }
+    if (marker.saved) {
+      try { retryStore().prepare('DELETE FROM stops WHERE id=?').run(marker.id); }
+      catch (cause) {
+        if (!busy(cause)) report(cause);
+        return false;
+      }
+    }
+    return true;
+  }
   function schedule(delay: number) {
     timer ??= setTimeout(() => {
       timer = undefined;
-      try {
-        load();
-        // Each pass visits at most eight markers. A damaged row must not prevent later IDs from recovering.
-        let remaining = Math.min(8, pending.size);
-        for (const marker of pending.values()) {
-          try {
-            primary().recoverAcceptance(marker.id, 'live-stop', marker.owner, [marker.session],
-              { reference: reference(marker.session), acceptedAt: marker.at }, stopped());
-            if (marker.saved) retryStore().prepare('DELETE FROM stops WHERE id=?').run(marker.id);
-            pending.delete(marker.id);
-          } catch (cause) {
-            if (!marker.saved) { try { saveMarker(marker); } catch (error) { report(error); } }
-            if (busy(cause)) break;
-            report(cause);
-            pending.delete(marker.id); pending.set(marker.id, marker);
-          }
-          if (--remaining === 0) break;
-        }
-      } catch (cause) { if (!busy(cause)) report(cause); }
+      try { load(); } catch (cause) { if (!busy(cause)) report(cause); }
+      // Rotate even on a busy store so other IDs can use whichever database is already writable.
+      let remaining = Math.min(8, pending.size);
+      for (const marker of pending.values()) {
+        pending.delete(marker.id);
+        if (!advance(marker)) pending.set(marker.id, marker);
+        if (--remaining === 0) break;
+      }
       if (!loaded || pending.size) schedule(Math.min(delay * 2, 5_000));
     }, delay).unref();
   }
@@ -101,18 +114,27 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
     assertNotDeferredStop(request: DomainRequest): void { replay(request); },
     async stop(request: DomainRequest, session: string, authority: ReturnType<typeof openDomainRequestJournal>,
       apply: () => unknown, refusal: (cause: unknown) => ReturnType<typeof preflightRefusal>) {
-      let fast: ReturnType<typeof primary>;
-      let scopeChecked = false;
       try {
         if (replay(request, session)) return stopped();
-        scopeChecked = true;
-        fast = primary();
       } catch (cause) {
         if (cause instanceof ContractError) throw cause;
         report(cause);
         authority.assertScopeIfKnown(request, 'live-stop', [session]);
+        try {
+          const receipt = authority.status('live-stop', request.requestId, request.subject);
+          if (receipt.state === 'accepted' && receipt.receipt.reference.kind === 'mev-live-session'
+            && receipt.receipt.reference.id === session) return stopped();
+        } catch (error) { report(error); }
+        // An unread marker may bind this ID to another session. A retry can decide when it becomes readable.
+        throw new ContractError(503, 'trade_request_unavailable', '暂时无法核对原停止编号，请使用原编号重试');
+      }
+      let fast: ReturnType<typeof primary>;
+      try { fast = primary(); }
+      catch (cause) {
+        report(cause);
+        authority.assertScopeIfKnown(request, 'live-stop', [session]);
         const result = apply();
-        if (scopeChecked) remember(request, session, now());
+        remember(request, session, now());
         return result;
       }
       let storageFailed = false;

@@ -6,7 +6,7 @@ import { Socket } from './dex-bench-market.ts';
 import { scalpKey } from './dex-bench-workers.mjs';
 
 // 只在专项临时目录生成固定假账户，正式持仓恢复、三路去重、trail 平仓与遥测照常工作。
-export function heldScalp(dir, store, at, clock, longerHold = false) {
+export function heldScalp(dir, store, at, clock, { longerHold = false, settleAtReversal = false } = {}) {
   const keys = createLiveKeysStore(dir), address = '0x' + 'ab'.repeat(20);
   keys.set('entropy_scalp', { address, privateKey: '0x' + '11'.repeat(32) });
   const market = { venue: 'entropy', symbol: 'NVDA', coin: 'io:NVDA', id: 0, name: 'NVDA', sizeDecimals: 2, priceDecimals: 2,
@@ -20,7 +20,7 @@ export function heldScalp(dir, store, at, clock, longerHold = false) {
     pending: null, tries: 0, retryAt: 0, closeReason: null, closeSignalAt: null, note: '', orders: [],
   }], at);
   const feeds = [], dex = [], sends = [];
-  let duplicates = 0, peak, disconnected = false;
+  let duplicates = 0, binanceFrames = 0, dexFrames = 0, peak, disconnected = false;
   const place = async req => {
     assert.equal(req.reduceOnly, true); assert.equal(req.side, 'sell'); assert.equal(req.qty, 2);
     sends.push(req.clientId); assert.equal(sends.length, 1);
@@ -56,16 +56,25 @@ export function heldScalp(dir, store, at, clock, longerHold = false) {
     pulse(engine, i) {
       const up = longerHold ? 73 : 29;
       const t = clock(), mid = i >= up && i < up + 4 ? 100.20 : 100;
-      for (const s of dex) if (s.readyState === 1) s.push(JSON.stringify({ channel: 'bbo', data: { coin: market.coin, time: t, bbo: [{ px: '99.99', sz: '10' }, { px: '100.01', sz: '10' }] } }));
+      for (const s of dex) if (s.readyState === 1) {
+        s.push(JSON.stringify({ channel: 'bbo', data: { coin: market.coin, time: t, bbo: [{ px: '99.99', sz: '10' }, { px: '100.01', sz: '10' }] } }));
+        dexFrames++;
+      }
       const event = JSON.stringify({ e: 'bookTicker', s: 'NVDAUSDT', u: 1000 + i, T: t - 12, E: t - 5, b: String(mid - .01), a: String(mid + .01), B: String(i % 2 ? 5 : 10), A: '5' });
       const open = feeds.filter(s => s.readyState === 1);
       for (const s of open) s.push(event);
+      binanceFrames += open.length;
       duplicates += Math.max(0, open.length - 1);
       if (i === up + 1) peak = engine.scalp().active()[0]?.bestLeadMid;
       if (i === (longerHold ? 3 : 27)) {
         assert.equal(open.length, 3);
         open[0].close(); open[0].onclose?.({}); disconnected = true;
       }
+      // 成对测量让同一回撤网格等待真实状态机完成 110ms 的替身确认，固定退订前的行情帧数。
+      if (settleAtReversal && i === up + 4) return engine.scalp().idle().then(() => {
+        assert.equal(sends.length, 1);
+        assert.equal(engine.scalp().active().length, 0);
+      });
     },
     async verify(engine) {
       await engine.scalp().idle();
@@ -79,7 +88,7 @@ export function heldScalp(dir, store, at, clock, longerHold = false) {
       const hist = store.scalpLinkHistRange(60, at, clock()).filter(r => r.metric === 'feed_raw');
       assert.ok(hist.length && view.link.feedRawMs.n > 1);
       return { heldPeak: peak, quantity: 2, sends: sends.length, telemetryOrders: view.ordersTotal, duplicateFrames: duplicates, disconnected,
-        connections: feeds.length, storedFeedFrames: hist.reduce((n, row) => n + row.n, 0), liveFeedFrames: view.link.feedRawMs.n };
+        connections: feeds.length, binanceFrames, dexFrames, storedFeedFrames: hist.reduce((n, row) => n + row.n, 0), liveFeedFrames: view.link.feedRawMs.n };
     },
   };
 }

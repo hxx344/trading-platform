@@ -25,9 +25,9 @@ import { heldScalp } from './dex-bench-scalp.mjs';
 import { day, denseRows, scalpKey, seedLead, seedRecording, startWire, symbols } from './dex-bench-workers.mjs';
 
 const { values, positionals } = parseArgs({ args: process.argv.slice(3), allowPositionals: true,
-  options: { recording: { type: 'string', default: 'on' } } });
-assert.ok(positionals.length <= 5 && ['on', 'off'].includes(values.recording));
-const recordingOn = values.recording === 'on';
+  options: { recording: { type: 'string' } } });
+assert.ok(positionals.length <= 5 && ['on', 'off'].includes(values.recording ?? 'on'));
+const recordingOn = values.recording !== 'off';
 const size = Number(positionals[0] ?? 1), slowAckMs = Number(positionals[1] ?? 160);
 const injectMs = Number(positionals[2] ?? 0);
 const mode = positionals[3] ?? 'adaptive';
@@ -213,7 +213,8 @@ try {
       checkpoints.push({ ...info, ms: round(performance.now() - t) }); return info;
     };
   }
-  const sockets = new Map(), ackBegins = new Map(), trail = heldScalp(dir, store, base, () => now, Boolean(cadence));
+  const sockets = new Map(), ackBegins = new Map();
+  const trail = heldScalp(dir, store, base, () => now, { longerHold: Boolean(cadence), settleAtReversal: values.recording !== undefined });
   const warmScans = [], baselineScan = store.baselineScan;
   store.baselineScan = (...args) => {
     const t = performance.now(), read = baselineScan(...args);
@@ -345,11 +346,11 @@ try {
   assert.equal(new Set(dueScans.map(x => x.key)).size, size, '每个自适应配对均在推送轮到期');
   for (let i = 1; i <= 100; i++) {
     now += 100;
-    trail.pulse(engine, i);
+    const trailSettled = trail.pulse(engine, i);
     // 对侧也按秒推送相同盘口，保持正式深度时效。价格不变不会制造额外决定。
     if (i % 10 === 0) for (let id = 0; id < bCount; id++) sockets.get('rh').push(frames[id]);
     // 同一合成网格给已订阅的 Worker 注入帧。停录时没有逐笔 Worker，领先采集照常收包。
-    const pulses = [lead.pulse(now, i), tick?.pulse(now, i)];
+    const pulses = [lead.pulse(now, i), tick?.pulse(now, i), trailSettled];
     if (i % 10 === 0) wake();
     if (i === 20 || i === 50) ackWait = i === 20 ? slowAckMs : 0;
     if (i === 21 || i === 51) analyses.push(measured(lead.rpc('analyze', { symbol: symbols[Number(i === 51)], hours: 1 }), 'analyze'));

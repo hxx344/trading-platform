@@ -745,6 +745,10 @@ test('撤单连续失败达上限暂停告警后不再每轮重发 DELETE 或刷
 
 test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈不再超发、refreshScene 撕裂防护、对锁暂停与超量回报拦截', async () => {
   // 1. Report validation (L212): rejects overfill executedQty > origQty and mismatched FILLED qty.
+  const priced = { status: 'CANCELED', clientOrderId: 'unw-timestamp', symbol: 'XAGUSD1', orderId: '7', side: 'SELL',
+    positionSide: 'BOTH', price: '44', origQty: '10', executedQty: '1', avgPrice: '44', time: NOW };
+  assert.equal(limitOrderReport(priced).fillPriceAt, null);
+  assert.equal(limitOrderReport({ ...priced, updateTime: NOW + 100 }).fillPriceAt, NOW + 100);
   assert.throws(() => limitOrderReport({
     clientOrderId: 'unw-1', orderId: 1, symbol: 'XAGUSD1', side: 'BUY', positionSide: 'SHORT',
     price: '44', origQty: '10', executedQty: '12', avgPrice: '44', status: 'PARTIALLY_FILLED', updateTime: NOW,
@@ -2892,16 +2896,19 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
       c: buyBook.clientOrderId, i: buyBook.orderId, s: buyBook.symbol, S: buyBook.side, ps: buyBook.positionSide,
       p: buyBook.price, q: buyBook.origQty, z: '262', ap: price, X: 'CANCELED', T: ctx.fake.clockNow + offset,
     } });
+    pushOldBuy('44', -200);
+    pushOldBuy('39', -100);
+    assert.deepEqual([store.getOrder(buy.clientOrderId)!.averagePrice, store.getOrder(buy.clientOrderId)!.fillReportAt],
+      ['44', undefined], '早于旧原单的同价不能把后续乱序旧价授权为修订');
     pushOldBuy('44', -ctx.fake.clockNow); // Missing exchange time is represented as zero by the WS parser.
     pushOldBuy('39', 10);
     assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
     assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, undefined);
     pushOldBuy('44.00', 30);
     pushOldBuy('39', 20);
-    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
-    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, ctx.fake.clockNow + 30);
     pushOldBuy('43', 40);
-    assert.equal(historical().buyShort.avgPrice, '43');
+    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
+    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, undefined);
     engine.close();
     store.db.exec(`CREATE TRIGGER fail_fill_rebuild BEFORE UPDATE ON unwind_tasks
       BEGIN SELECT RAISE(ABORT, 'injected history write failure'); END`);
@@ -2914,7 +2921,7 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
     const repaired = store.getTask(task.id)!;
     assert.equal(repaired.fillRebuild, undefined);
     assert.deepEqual([repaired.sellLong.filledNotional, repaired.sellLong.missingFillPrice, historical().buyShort.avgPrice,
-      historical().sellLong.filledNotional, historical().realizedSpread], [mul('261', '44'), true, '43', null, null]);
+      historical().sellLong.filledNotional, historical().realizedSpread], [mul('261', '44'), true, '44', null, null]);
     assert.equal(engine.views.state('xau').recentTasks.find(t => t.id === canceledId)!.realizedPnlEstimate, '3');
     const at = ctx.fake.clockNow;
     const emit = (price: string, offset: number, account = sellBook.accountId, override: Record<string, unknown> = {}) =>
@@ -2927,6 +2934,12 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
     engine.close();
     engine = ctx.makeEngine();
     emit('45', 20);
+    emit('39', 55, sellBook.accountId, { T: at + 20 }); // Late envelope, older original order transaction.
+    ctx.trading.push(sellBook.accountId, { e: 'ORDER_TRADE_UPDATE', E: at + 56, o: {
+      c: sellBook.clientOrderId, i: sellBook.orderId, s: sellBook.symbol, S: sellBook.side, ps: sellBook.positionSide,
+      p: sellBook.price, q: sellBook.origQty, z: '1', ap: '39', X: 'CANCELED',
+    } }); // An envelope time alone cannot order a correction.
+
     emit('45', 30);
     emit('45', 40, buy.accountId);
     for (const wrong of [{ i: 111 }, { s: 'ETHUSDT' }, { S: 'BUY' }, { ps: 'BOTH' }, { q: '10' }, { z: '2' }, { X: 'EXPIRED' }]) {
@@ -2935,15 +2948,20 @@ test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已�
     emit('0', 50);
     assert.equal(store.getOrder(sell.clientOrderId)!.fillReportAt, at + 30);
     assert.deepEqual([historical().sellLong.filledQty, historical().sellLong.avgPrice, historical().sellLong.filledNotional,
-      historical().realizedPnlEstimate, historical().updatedAt], ['262', '44', mul('262', '44'), '262', task.updatedAt]);
-    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, '262');
+      historical().realizedPnlEstimate, historical().updatedAt], ['262', '44', mul('262', '44'), '0', task.updatedAt]);
+    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, '0');
     emit('45', 60);
     assert.equal(store.getTask(task.id)!.sellLong.filledNotional, add(mul('262', '44'), '1'));
     const snapshot = store.getTask(task.id);
+    assert.ok(snapshot);
+    assert.equal(snapshot.buyShort.filledNotional, mul('262', '44'));
+    assert.equal(sub(snapshot.sellLong.filledNotional, snapshot.buyShort.filledNotional), '1');
+    assert.equal(historical().realizedPnlEstimate, '1.000054'); // The view computes its estimate from six-decimal leg averages.
     await engine.tick();
     engine.close();
     engine = ctx.makeEngine();
     assert.deepEqual(store.getTask(task.id), snapshot);
+    assert.deepEqual([store.getOrder(buy.clientOrderId)!.averagePrice, historical().buyShort.avgPrice], ['44', '44']);
     assert.equal(ctx.fake.calls.length, calls);
   } finally { engine.close(); store.close(); ctx.cleanup(); }
 });
@@ -2994,6 +3012,37 @@ test('拆单下单、撤单和查单在 WS 先结清后只接受原单的同量 
       } finally { engine.close(); store.close(); ctx.cleanup(); }
     });
   }
+});
+
+test('同腿有两张缺价原单，补一张仍隐藏金额，旧布尔标记按批恢复缺价笔数', async t => {
+  for (const counted of [true, false]) await t.test(counted ? '已保存缺价笔数' : '旧库只有缺价标记', async () => {
+    const ctx = setupUnwind();
+    const engine = ctx.makeEngine(), store = openUnwindStore(ctx.dir);
+    try {
+      const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+      const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+      await engine.tick();
+      const history = store.getTask(task.id)!;
+      history.id = randomUUID(); history.status = 'completed'; history.closedAt = history.updatedAt;
+      Object.assign(history.sellLong, { filledQty: '2', filledNotional: '0', missingFillPrice: true, missingFillCount: counted ? 2 : undefined });
+      const original = store.listOpenOrders(task.id).find(o => o.leg === 'sellLong')!;
+      const orders = [1, 2].map(i => ({ ...original, taskId: history.id, clientOrderId: `unw-missing-${i}`, orderId: String(95_000 + i),
+        state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: i === 1 ? '0' : null }));
+      store.tx(() => { store.insertTask(history); for (const o of orders) store.insertOrder(o); });
+      const price = (index: number, value: string) => {
+        const o = orders[index]!;
+        ctx.trading.push(o.accountId, { e: 'ORDER_TRADE_UPDATE', o: { c: o.clientOrderId, i: o.orderId, s: o.symbol,
+          S: 'SELL', ps: o.positionSide, p: o.price, q: o.quantity, z: '1', ap: value, X: 'CANCELED', T: ctx.fake.clockNow } });
+      };
+      const view = () => engine.views.state('xau').recentTasks.find(r => r.id === history.id)!.sellLong;
+      price(0, '44');
+      assert.deepEqual([view().filledQty, view().filledNotional], ['2', null]);
+      await engine.tick(); // Old true could represent more than one order. Rebuild just this history within the batch.
+      assert.equal(store.getTask(history.id)!.sellLong.missingFillCount, 1);
+      price(1, '45'); price(0, '44');
+      assert.deepEqual([view().filledQty, view().filledNotional, store.getTask(history.id)!.sellLong.missingFillCount], ['2', '89', 0]);
+    } finally { engine.close(); store.close(); ctx.cleanup(); }
+  });
 });
 
 test('拆单旧库隔离损坏 JSON 与持续写失败的历史任务，健康任务和在途撤单仍推进', async () => {
@@ -3061,50 +3110,83 @@ test('拆单旧库隔离损坏 JSON 与持续写失败的历史任务，健康�
 });
 
 test('602 张原单的活动拆单重启先撤两张在途单，每轮历史读取均在 256 条以内', async t => {
-  const ctx = setupUnwind();
-  let engine = ctx.makeEngine();
-  const store = openUnwindStore(ctx.dir);
-  try {
-    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
-    const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
-    await engine.tick();
-    engine.close();
-    const active = store.getTask(task.id)!;
-    const order = store.listTaskOrders(task.id)[0]!;
-    store.tx(() => {
-      delete active.sellLong.missingFillPrice;
-      delete active.buyShort.missingFillPrice;
-      active[order.leg].filledQty = '600';
-      active[order.leg].filledNotional = '26400';
-      store.updateTask(active);
-      for (let i = 0; i < 600; i++) store.insertOrder({ ...order, clientOrderId: `capacity-history-${i}`,
-        state: 'canceled', settled: true, filledQuantity: '1', averagePrice: '44' });
-    });
-    const parse = JSON.parse;
-    let reads = 0;
-    t.mock.method(JSON, 'parse', (...args: Parameters<typeof JSON.parse>) => {
-      const value = parse(...args);
-      if (typeof value?.clientOrderId === 'string' && value.clientOrderId.startsWith('capacity-history-')) reads++;
-      return value;
-    });
-    engine = ctx.makeEngine();
-    assert.equal(store.getTask(task.id)!.status, 'pausing');
-    assert.ok(reads > 0 && reads <= 256, `startup read ${reads} historical orders`);
-    assert.equal(store.listOpenOrders(task.id).length, 2);
-    for (let i = 0; i < 2; i++) {
-      reads = 0;
+  const scenarios = [
+    { name: '停机期间没有新增成交', filled: false, visited: true },
+    { name: '成交原单已进入回算游标', filled: true, visited: true },
+    { name: '成交原单尚未扫描', filled: true, visited: false },
+  ];
+  for (const { name, filled, visited } of scenarios) await t.test(name, async t => {
+    const finalQty = filled ? '601' : '600';
+    const finalNotional = filled ? '26444' : '26400';
+    const ctx = setupUnwind();
+    let engine = ctx.makeEngine();
+    const store = openUnwindStore(ctx.dir);
+    try {
+      const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+      const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
       await engine.tick();
-      assert.ok(reads > 0 && reads <= 256, `tick read ${reads} historical orders`);
-      assert.equal(store.getTask(task.id)!.status, 'paused');
-      assert.equal(store.listOpenOrders(task.id).length, 0);
-    }
-    const closed = store.getTask(task.id)!;
-    assert.equal(closed.fillRebuild, undefined);
-    assert.equal(closed[order.leg].missingFillPrice, false);
-    assert.equal(closed[order.leg].filledQty, '600');
-    assert.equal(closed[order.leg].filledNotional, '26400');
-    assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, 2);
-  } finally { engine.close(); store.close(); ctx.cleanup(); }
+      engine.close();
+      const active = store.getTask(task.id)!;
+      const open = store.listOpenOrders(task.id);
+      const order = open[0]!;
+      store.tx(() => {
+        delete active.sellLong.missingFillPrice;
+        delete active.buyShort.missingFillPrice;
+        active[order.leg].filledQty = '600';
+        active[order.leg].filledNotional = '26400';
+        store.updateTask(active);
+        for (let i = 0; i < 600; i++) store.insertOrder({ ...order, clientOrderId: `capacity-history-${i}`,
+          createdAt: order.createdAt + (visited ? 0 : 1), state: 'canceled', settled: true, filledQuantity: '1', averagePrice: '44' });
+      });
+      if (filled) ctx.fake.fillRestingOrder(order.clientOrderId, '1', '44'); // Actual venue fill during downtime, without WS.
+      const parse = JSON.parse;
+      let reads = 0;
+      t.mock.method(JSON, 'parse', (...args: Parameters<typeof JSON.parse>) => {
+        const value = parse(...args);
+        if (typeof value?.clientOrderId === 'string' && value.clientOrderId.startsWith('capacity-history-')) reads++;
+        return value;
+      });
+      const readsBeforeCancel: number[] = [];
+      const qtyBeforeCancel: string[] = [];
+      const cancel = ctx.trading.cancelOrder.bind(ctx.trading);
+      t.mock.method(ctx.trading, 'cancelOrder', (account: string, symbol: string, id: string, opts: Parameters<typeof cancel>[3]) =>
+        cancel(account, symbol, id, { ...opts, beforeSend: () => {
+          opts.beforeSend();
+          readsBeforeCancel.push(reads);
+          qtyBeforeCancel.push(store.getTask(task.id)![order.leg].filledQty);
+        } }));
+      engine = ctx.makeEngine();
+      assert.equal(store.getTask(task.id)!.status, 'pausing');
+      const batches = [reads];
+      assert.ok(reads > 0 && reads <= 256, `startup read ${reads} historical orders`);
+      assert.equal(store.listOpenOrders(task.id).length, 2);
+      for (let i = 0; i < 2; i++) {
+        reads = 0;
+        await engine.tick();
+        if (i === 0) {
+          assert.deepEqual(readsBeforeCancel, [0, 0], `保护撤单前读取历史数量 ${readsBeforeCancel.join(',')}，整轮 ${reads}`);
+          assert.deepEqual(qtyBeforeCancel, ['600', finalQty]);
+          assert.equal(store.getTask(task.id)![order.leg].filledNotional, finalNotional);
+        }
+        batches.push(reads);
+        assert.ok(reads > 0 && reads <= 256, `tick read ${reads} historical orders`);
+        assert.equal(store.getTask(task.id)!.status, 'paused');
+        assert.equal(store.listOpenOrders(task.id).length, 0);
+      }
+      const closed = store.getTask(task.id)!;
+      assert.equal(closed.fillRebuild, undefined);
+      assert.equal(closed[order.leg].missingFillPrice, false);
+      assert.equal(closed[order.leg].filledQty, finalQty);
+      assert.equal(closed[order.leg].filledNotional, finalNotional);
+      assert.deepEqual(ctx.fake.actionLog.filter(c => c.method === 'DELETE').map(c => c.clientOrderId).sort(),
+        open.map(o => o.clientOrderId).sort());
+      assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, 2);
+      engine.close(); engine = ctx.makeEngine();
+      const reopened = store.getTask(task.id)![order.leg];
+      assert.deepEqual([reopened.filledQty, reopened.filledNotional], [finalQty, finalNotional]);
+      t.diagnostic(`撤单发包前历史读取 ${readsBeforeCancel.join('/')}，启动和两轮回算 ${batches.join('/')}，数量 ${finalQty}，金额 ${finalNotional}`);
+    } finally { engine.close(); store.close(); ctx.cleanup(); }
+  });
 });
 
 test('#125 双配对共用 signer：100/500 ms 行情、持仓滞后与 403/429 急撤整链请求基线', async t => {

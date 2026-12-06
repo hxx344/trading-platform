@@ -2,20 +2,25 @@
 // 使用 anySignal（L206）与有上限 JSON 读取，明确区分“明确被拒（4xx）”、“查无（404）”与“结果不确定（408/429/5xx/超时/断连）”。
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
-import { COW_API_BASE } from './contracts.ts';
-import type { CowCancellationsPayload, CowOrderCreationPayload } from './cow-eip712.ts';
-import { unpackCowOrderUid } from './cow-eip712.ts';
+import { APYX_CONTRACTS, COW_API_BASE, COW_CONTRACTS } from './contracts.ts';
+import {
+  computeAppDataHash, computeCowOrderDigest, hashCowOrderStruct, packCowOrderUid, unpackCowOrderUid,
+  type CowCancellationsPayload, type CowOrderCreationPayload, type CowSigningScheme,
+} from './cow-eip712.ts';
+import type { ApyxCowOrderRecord } from './exec-types.ts';
 import type { FetchImpl } from './rpc.ts';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_COW_BYTES = 2 * 1024 * 1024;
+const ORDER_NOT_FOUND = Symbol('CoW 404');
 
 export type CowRemoteStatus = 'open' | 'fulfilled' | 'cancelled' | 'expired' | 'presignaturePending';
 
 export interface CowRemoteOrder {
   uid: string;
   owner: string;
-  receiver: string;
+  onchainUser?: string;
+  receiver: string | null;
   sellToken: string;
   buyToken: string;
   sellAmount: string;
@@ -25,7 +30,14 @@ export interface CowRemoteOrder {
   executedSellAmountBeforeFees: string;
   executedFeeAmount: string;
   validTo: number;
-  kind: string;
+  kind: 'sell' | 'buy';
+  partiallyFillable: boolean;
+  feeAmount: string;
+  signingScheme: string;
+  sellTokenBalance: string;
+  buyTokenBalance: string;
+  settlementContract: string;
+  appDataHash: string;
   status: CowRemoteStatus;
   creationDate: string | null;
 }
@@ -60,24 +72,33 @@ export interface CowClientOptions {
 
 const VALID_STATUSES = new Set<CowRemoteStatus>(['open', 'fulfilled', 'cancelled', 'expired', 'presignaturePending']);
 
-function bigIntStr(value: unknown, fallback?: string): string | null {
-  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return value.trim();
+function bigIntStr(value: unknown): string | null {
+  if (typeof value === 'string' && /^\d{1,78}$/.test(value.trim())) {
+    const n = BigInt(value.trim());
+    return n < (1n << 256n) ? n.toString() : null;
+  }
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-  return fallback ?? null;
+  return null;
 }
 
 function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const uid = typeof rec.uid === 'string' ? rec.uid.trim().toLowerCase() : '';
-  try { unpackCowOrderUid(uid); } catch { return null; }
+  let parts;
+  try { parts = unpackCowOrderUid(uid); } catch { return null; }
   const status = typeof rec.status === 'string' ? rec.status as CowRemoteStatus : null;
   if (!status || !VALID_STATUSES.has(status)) return null;
   const sellToken = typeof rec.sellToken === 'string' ? rec.sellToken.trim().toLowerCase() : '';
   const buyToken = typeof rec.buyToken === 'string' ? rec.buyToken.trim().toLowerCase() : '';
   const owner = typeof rec.owner === 'string' ? rec.owner.trim().toLowerCase() : '';
-  const receiver = typeof rec.receiver === 'string' && rec.receiver.trim() ? rec.receiver.trim().toLowerCase() : owner;
-  if (!/^0x[0-9a-f]{40}$/.test(sellToken) || !/^0x[0-9a-f]{40}$/.test(buyToken) || !/^0x[0-9a-f]{40}$/.test(owner) || !/^0x[0-9a-f]{40}$/.test(receiver)) {
+  const onchainUser = typeof rec.onchainUser === 'string' ? rec.onchainUser.toLowerCase() : undefined;
+  const receiver = rec.receiver == null ? null : typeof rec.receiver === 'string' ? rec.receiver.toLowerCase() : '';
+  const settlementContract = typeof rec.settlementContract === 'string' ? rec.settlementContract.toLowerCase() : '';
+  const address = /^0x[0-9a-f]{40}$/;
+  if (!address.test(sellToken) || !address.test(buyToken) || owner !== parts.owner || rec.validTo !== parts.validTo
+      || (receiver !== null && !address.test(receiver)) || !address.test(settlementContract)
+      || (rec.onchainUser != null && (!onchainUser || !address.test(onchainUser)))) {
     return null;
   }
   const sellAmount = bigIntStr(rec.sellAmount);
@@ -85,15 +106,23 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
   // 禁止对已成交量静默回退为 '0'，防止 API 缺字段时将已成交单误判为零成交终态
   const executedSellAmount = bigIntStr(rec.executedSellAmount);
   const executedBuyAmount = bigIntStr(rec.executedBuyAmount);
-  const executedSellAmountBeforeFees = bigIntStr(rec.executedSellAmountBeforeFees, executedSellAmount ?? undefined);
-  const executedFeeAmount = bigIntStr(rec.executedFeeAmount, '0');
+  const executedSellAmountBeforeFees = bigIntStr(rec.executedSellAmountBeforeFees);
+  const executedFeeAmount = bigIntStr(rec.executedFeeAmount);
+  const feeAmount = bigIntStr(rec.feeAmount);
+  if (typeof rec.appData !== 'string' || !rec.appData) return null;
+  const appDataHash = /^0x[\da-f]{64}$/i.test(rec.appData) ? rec.appData.toLowerCase() : computeAppDataHash(rec.appData);
+  if (rec.appDataHash !== undefined && (typeof rec.appDataHash !== 'string' || rec.appDataHash.toLowerCase() !== appDataHash)) return null;
   const validTo = typeof rec.validTo === 'number' && Number.isSafeInteger(rec.validTo) && rec.validTo > 0 ? rec.validTo : null;
-  if (!sellAmount || !buyAmount || !executedSellAmount || !executedBuyAmount || !executedSellAmountBeforeFees || !executedFeeAmount || validTo === null) {
+  if (!sellAmount || !buyAmount || !executedSellAmount || !executedBuyAmount || !executedSellAmountBeforeFees || !executedFeeAmount || !feeAmount || validTo === null
+      || (rec.kind !== 'sell' && rec.kind !== 'buy') || typeof rec.partiallyFillable !== 'boolean' || typeof rec.signingScheme !== 'string'
+      || (rec.sellTokenBalance !== undefined && typeof rec.sellTokenBalance !== 'string')
+      || (rec.buyTokenBalance !== undefined && typeof rec.buyTokenBalance !== 'string')) {
     return null;
   }
   return {
     uid,
     owner,
+    onchainUser,
     receiver,
     sellToken,
     buyToken,
@@ -104,10 +133,65 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
     executedSellAmountBeforeFees,
     executedFeeAmount,
     validTo,
-    kind: typeof rec.kind === 'string' ? rec.kind : 'sell',
+    kind: rec.kind,
+    partiallyFillable: rec.partiallyFillable,
+    signingScheme: rec.signingScheme,
+    sellTokenBalance: rec.sellTokenBalance ?? 'erc20',
+    buyTokenBalance: rec.buyTokenBalance ?? 'erc20',
+    settlementContract,
+    appDataHash,
+    feeAmount,
     status,
     creationDate: typeof rec.creationDate === 'string' ? rec.creationDate : null,
   };
+}
+
+/** 历史核对不重新执行签单时的 TTL 检查；有效期和显式 receiver 均已签入 UID。 */
+export function verifyApyxCowOrder(
+  remote: CowRemoteOrder, owner: string, scheme: CowSigningScheme, local?: ApyxCowOrderRecord,
+): void {
+  const wallet = owner.toLowerCase();
+  const usdc = APYX_CONTRACTS.usdc.toLowerCase();
+  const apx = APYX_CONTRACTS.apxUsd.toLowerCase();
+  const buyApx = remote.sellToken === usdc && remote.buyToken === apx;
+  if ((!buyApx && !(remote.sellToken === apx && remote.buyToken === usdc))
+      || remote.owner !== wallet || remote.receiver !== wallet || remote.signingScheme !== scheme
+      || remote.settlementContract !== COW_CONTRACTS.settlement.toLowerCase()
+      || remote.kind !== 'sell' || remote.partiallyFillable !== false || BigInt(remote.feeAmount) !== 0n
+      || remote.sellTokenBalance !== 'erc20' || remote.buyTokenBalance !== 'erc20') {
+    throw new CowApiError('uncertain', 'CoW 回报的交易对、交易主体、收款地址或签名条款不一致');
+  }
+  const sellAmount = BigInt(remote.sellAmount);
+  const buyAmount = BigInt(remote.buyAmount);
+  if (sellAmount <= 0n || buyAmount <= 0n) throw new CowApiError('uncertain', 'CoW 签名数量无效');
+  const digest = computeCowOrderDigest(hashCowOrderStruct({ ...remote, receiver: wallet, sellAmount, buyAmount }));
+  if (remote.uid !== packCowOrderUid(digest, wallet, remote.validTo)) {
+    throw new CowApiError('uncertain', 'CoW 回报签名字段与订单 UID 摘要不一致');
+  }
+  if (local && (remote.uid !== local.orderUid || remote.validTo !== local.validTo || local.mode !== 'live'
+      || local.signingScheme !== scheme || (local.walletMode === 'vault' && local.vaultAddress?.toLowerCase() !== wallet)
+      || (local.walletMode === 'eoa' && (local.vaultAddress !== null || (local.operatorAddress !== null && local.operatorAddress.toLowerCase() !== wallet)))
+      || local.side !== (buyApx ? 'buy_apx' : 'sell_apx') || local.sellToken.toLowerCase() !== remote.sellToken
+      || local.buyToken.toLowerCase() !== remote.buyToken || sellAmount !== BigInt(local.sellAmountRaw) || buyAmount !== BigInt(local.buyAmountRaw))) {
+    throw new CowApiError('uncertain', 'CoW 回报的身份、有效期或签名数量与本地订单意图不一致');
+  }
+}
+
+/** GPv2 FOK sell 的 sellAmount 全额划出，executedBuyAmount 为实际到账。动态 executedFee 已反映在收付中。 */
+export function verifyApyxCowExecution(remote: CowRemoteOrder): void {
+  const sold = BigInt(remote.executedSellAmount);
+  const bought = BigInt(remote.executedBuyAmount);
+  // BeforeFees 只扣除旧式签名手续费。Apyx 签名 feeAmount=0，与现代动态执行费是两个独立字段。
+  if (BigInt(remote.executedFeeAmount) !== 0n || BigInt(remote.executedSellAmountBeforeFees) !== sold) {
+    throw new CowApiError('uncertain', 'CoW 累计卖量与签名手续费口径不一致');
+  }
+  if (remote.status === 'fulfilled') {
+    if (sold !== BigInt(remote.sellAmount) || bought < BigInt(remote.buyAmount)) {
+      throw new CowApiError('uncertain', 'CoW 已成交回报不满足 FOK 全额卖出或最低买入量');
+    }
+  } else if (sold !== 0n || bought !== 0n || remote.status === 'presignaturePending') {
+    throw new CowApiError('uncertain', 'CoW 状态与 FOK 成交量或签名方式不一致');
+  }
 }
 
 async function readErrorBody(response: Response, signal: AbortSignal): Promise<{ errorType: string | null; description: string | null }> {
@@ -157,7 +241,7 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
 
     if (allowNotFound && response.status === 404) {
       try { await response.body?.cancel(); } catch { /* ignore */ }
-      return null;
+      return ORDER_NOT_FOUND;
     }
 
     if (!response.ok) {
@@ -208,11 +292,15 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
       const normalized = orderUid.toLowerCase();
       unpackCowOrderUid(normalized);
       const raw = await requestJson('GET', `/api/v1/orders/${encodeURIComponent(normalized)}`, undefined, signal, true);
-      if (raw === null) return null;
+      if (raw === ORDER_NOT_FOUND) return null;
       const parsed = parseRemoteOrder(raw);
       if (!parsed || parsed.uid !== normalized) {
         throw new CowApiError('uncertain', 'CoW 查单返回结构异常或 orderUid 不匹配');
       }
+      const scheme = parsed.signingScheme;
+      if (scheme !== 'eip712' && scheme !== 'eip1271') throw new CowApiError('uncertain', 'CoW 查单签名方式不属于 Apyx');
+      verifyApyxCowOrder(parsed, parsed.owner, scheme);
+      verifyApyxCowExecution(parsed);
       return parsed;
     },
 
@@ -233,7 +321,9 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
       const orders: CowRemoteOrder[] = [];
       for (const item of raw) {
         const parsed = parseRemoteOrder(item);
-        if (!parsed) throw new CowApiError('uncertain', 'CoW 账户订单列表包含无法解析的订单记录');
+        if (!parsed || (parsed.owner !== normalized && parsed.onchainUser !== normalized)) {
+          throw new CowApiError('uncertain', 'CoW 账户订单列表包含结构或交易主体不一致的记录');
+        }
         orders.push(parsed);
       }
       return orders;

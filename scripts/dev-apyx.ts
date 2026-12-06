@@ -334,6 +334,9 @@ const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
   async postOrder(payload, expectedUid) {
     cowOrders.set(expectedUid, {
+      partiallyFillable: payload.partiallyFillable, feeAmount: payload.feeAmount, signingScheme: payload.signingScheme,
+      sellTokenBalance: payload.sellTokenBalance, buyTokenBalance: payload.buyTokenBalance,
+      appDataHash: payload.appDataHash, settlementContract: COW_CONTRACTS.settlement.toLowerCase(),
       uid: expectedUid, owner: payload.from, receiver: payload.receiver,
       sellToken: payload.sellToken, buyToken: payload.buyToken,
       sellAmount: payload.sellAmount, buyAmount: payload.buyAmount,
@@ -363,7 +366,7 @@ const devRpc = (): RpcClient => {
       const numHex = tag.startsWith('0x') ? tag : `0x${devBlockNum.toString(16)}`;
       return {
         number: numHex,
-        timestamp: `0x${blockSec.toString(16)}`,
+        timestamp: `0x${(blockSec - (devBlockNum - Number(numHex)) * 12).toString(16)}`,
         baseFeePerGas: '0x3b9aca00',
         hash: blockHashFor(numHex),
       };

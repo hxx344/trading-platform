@@ -18,6 +18,7 @@ import {
   type ApyxExecConfig,
   type ApyxHedgeRecord,
   type ApyxHedgeRole,
+  type ApyxPositionRecord,
 } from './exec-types.ts';
 
 const RULES_TTL_MS = 60_000;
@@ -248,8 +249,8 @@ export class ApyxStrcHedger {
   }
 
   /** 平清对应比例或全部的 STRCUSDT 空单（reduceOnly 买平，独立 5 轮减险通道 L084）。 */
-  unwindShort(positionId: string, targetCloseQty: string, config: ApyxExecConfig, signal: AbortSignal): Promise<ApyxHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal }));
+  unwindShort(positionId: string, targetCloseQty: string, config: ApyxExecConfig, signal: AbortSignal, manualClose = false): Promise<ApyxHedgeOutcome> {
+    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, manualClose }));
   }
 
   /** 冷启动或故障恢复：核查全部处于 inflight / unknown 的 Binance 委托（L039 / L091 / L092 / L093）。 */
@@ -306,11 +307,16 @@ export class ApyxStrcHedger {
     targetQtyOverride: string | null;
     config: ApyxExecConfig;
     signal: AbortSignal;
+    manualClose?: boolean;
   }): Promise<ApyxHedgeOutcome> {
     const { positionId, role, targetQtyOverride, config, signal } = params;
-    const pos = this.store.getPosition(positionId);
-    if (!pos) {
-      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: '持仓记录不存在' };
+    const canSend = (pos: ApyxPositionRecord | null): pos is ApyxPositionRecord =>
+      pos !== null && (role === 'hedge' ? pos.status === 'hedging'
+        : pos.status === 'hedged' || pos.status === 'unwinding' || (pos.status === 'attention' && params.manualClose === true));
+    const blocked = '持仓状态已变化，请核对成交与 STRC 对冲';
+    let pos = this.store.getPosition(positionId);
+    if (!canSend(pos)) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: blocked };
     }
 
     const side: 'buy' | 'sell' = role === 'hedge' ? 'sell' : 'buy';
@@ -393,6 +399,8 @@ export class ApyxStrcHedger {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
     }
 
+    pos = this.store.getPosition(positionId);
+    if (!canSend(pos)) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: blocked };
     let desiredQty: string;
     if (role === 'hedge') {
       const computed = computeStrcHedgeQty({
@@ -524,6 +532,7 @@ export class ApyxStrcHedger {
           signal,
           expectedAssetClass: 'equity',
           beforeSend: () => {
+            if (!canSend(this.store.getPosition(positionId))) throw new Error(blocked);
             rec.sentAt = this.now();
             this.store.tx(() => {
               this.store.upsertHedgeInflight(rec);
@@ -532,6 +541,9 @@ export class ApyxStrcHedger {
           },
         });
       } catch (error) {
+        if (!persisted && !canSend(this.store.getPosition(positionId))) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
+        }
         placeError = error;
       }
 

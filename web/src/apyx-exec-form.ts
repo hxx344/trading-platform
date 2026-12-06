@@ -80,6 +80,7 @@ export const COW_STATUS_LABELS: Record<string, string> = {
   expired: '已过期',
   rejected: '被拒收',
   unknown: '待核对',
+  attention: '待人工核对',
 };
 
 export const TX_STATUS_LABELS: Record<ApproveTxStatus, string> = {

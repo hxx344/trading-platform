@@ -703,19 +703,47 @@ export async function inspectOnchainVaultSignature(
   }
 }
 
-/** 链上只读查询 GPv2Settlement.filledAmount(orderUid)，CoW API 不可用时的权威兜底。 */
-export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string): Promise<bigint> {
-  const data = encodeCowFilledAmountCall(orderUid);
-  const replies = await rpc.batch([
+function cowFilledAmount(value: unknown): bigint {
+  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/i.test(value)) throw new Error('GPv2Settlement.filledAmount 不是 uint256');
+  return BigInt(value);
+}
+
+function cowBlockHeader(value: unknown) {
+  const block = value as { number?: unknown; timestamp?: unknown; hash?: unknown } | null;
+  if (!block || typeof block.hash !== 'string' || !HASH_RE.test(block.hash)) throw new Error('核验 CoW 到期订单缺少区块哈希');
+  return { height: parseHexQuantity(block.number, 'block.number'), time: parseHexQuantity(block.timestamp, 'block.timestamp'), hash: block.hash };
+}
+
+/** 到期核对读取最后一个仍可成交的规范区块。GPv2 允许在之后的区块清空 filledAmount。 */
+export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string, atExpiry = false): Promise<bigint> {
+  const call = { to: SETTLEMENT_LOWER, data: encodeCowFilledAmountCall(orderUid) };
+  const [chain, result] = unwrap(await rpc.batch([
     { method: 'eth_chainId', params: [] },
-    { method: 'eth_call', params: [{ to: SETTLEMENT_LOWER, data }, 'latest'] },
-  ]);
-  const results = unwrap(replies);
-  const chainId = parseHexQuantity(results[0], 'eth_chainId');
-  if (chainId !== ETH_MAINNET_CHAIN_ID) {
-    throw new Error(`RPC 链编号为 ${chainId.toString()}，非以太坊主网`);
+    atExpiry ? { method: 'eth_getBlockByNumber', params: ['latest', false] } : { method: 'eth_call', params: [call, 'latest'] },
+  ]));
+  const chainId = parseHexQuantity(chain, 'eth_chainId');
+  if (chainId !== ETH_MAINNET_CHAIN_ID) throw new Error(`RPC 链编号为 ${chainId}，非以太坊主网`);
+  if (!atExpiry) return cowFilledAmount(result);
+
+  const expiry = BigInt(unpackCowOrderUid(orderUid).validTo);
+  let high = cowBlockHeader(result);
+  if (high.time <= expiry) throw new Error('主网 RPC 还未越过 CoW 订单有效期');
+  let low: ReturnType<typeof cowBlockHeader> | null = null;
+  // 12 秒时隙仅用于估算初始范围，以相邻区块的实际时间为准。
+  for (let i = 0; i < 32; i++) {
+    if (low && high.height === low.height + 1n) {
+      return cowFilledAmount(await rpc.request('eth_call', [call, { blockHash: low.hash, requireCanonical: true }]));
+    }
+    const slots = (high.time - expiry + 11n) / 12n;
+    const height: bigint = low ? (low.height + high.height) / 2n : high.height > slots ? high.height - slots : 0n;
+    const probe = cowBlockHeader(await rpc.request('eth_getBlockByNumber', [toQuantity(height), false]));
+    if (probe.height !== height || probe.time >= high.time || (low && probe.time <= low.time)) {
+      throw new Error('CoW 到期核验的区块高度或时间不一致');
+    }
+    if (probe.time > expiry) high = probe;
+    else low = probe;
   }
-  return decodeUintHex(results[1], 'GPv2Settlement.filledAmount');
+  throw new Error('CoW 到期核验达到 32 次查块上限');
 }
 
 async function estimateEip1559Plan(

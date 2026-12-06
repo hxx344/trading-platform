@@ -9,6 +9,7 @@ import { scaleBigInt } from './abi.ts';
 import { APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
+  isTrackingCowStatus,
   validateApyxExecConfig,
   type ApyxApproveTxRecord,
   type ApyxCommandRecord,
@@ -19,6 +20,7 @@ import {
   type ApyxPositionRecord,
   type ApyxVaultTxRecord,
   type ApyxWalletMode,
+  type CowOrderSide,
   type CowOrderStatus,
 } from './exec-types.ts';
 
@@ -50,7 +52,6 @@ export interface ClaimCowFillResult {
   order: ApyxCowOrderRecord;
   deltaApxRaw: bigint;
   deltaUsdcRaw: bigint;
-  newlyFilled: boolean;
 }
 
 function weightedAvgDec(prevQty: string, prevAvg: string | null, addQty: string, addAvg: string): string {
@@ -520,21 +521,42 @@ export class ApyxExecStore {
     );
   }
 
+  /** 查单与撤单均可能在等待 I/O 时被成交认领赶超，迟到的状态不能改写终态或记账字段。 */
   updateCowOrder(rec: ApyxCowOrderRecord): void {
     this.db.prepare(`
-      UPDATE apyx_cow_orders
-      SET status = ?, executed_sell_raw = ?, executed_buy_raw = ?, accounted_apx_raw = ?,
-          position_id = ?, updated_at = ?, cancel_requested_at = ?, error = ?
-      WHERE order_uid = ?
-    `).run(
-      rec.status, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
-      rec.positionId, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderUid,
-    );
+      UPDATE apyx_cow_orders SET status = ?, updated_at = ?, cancel_requested_at = ?, error = ?
+      WHERE order_uid = ? AND status IN ('prepared', 'open', 'canceling', 'unknown')
+    `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderUid);
+  }
+
+  private saveCowAccounting(rec: ApyxCowOrderRecord): void {
+    this.db.prepare(`
+      UPDATE apyx_cow_orders SET status = ?, executed_sell_raw = ?, executed_buy_raw = ?, accounted_apx_raw = ?,
+          position_id = ?, updated_at = ?, error = ? WHERE order_uid = ?
+    `).run(rec.status, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
+      rec.positionId, rec.updatedAt, rec.error, rec.orderUid);
   }
 
   getCowOrder(orderUid: string): ApyxCowOrderRecord | null {
     const row = this.db.prepare('SELECT * FROM apyx_cow_orders WHERE order_uid = ?').get(orderUid.toLowerCase()) as Record<string, unknown> | undefined;
     return row ? this.mapCowOrder(row) : null;
+  }
+
+  /** 旧版可能已经按部分回报建仓。恢复在途对冲前先核对仍有关联的成交与账面数量。 */
+  conflictingCowFill(pos: ApyxPositionRecord): ApyxCowOrderRecord | null {
+    const rows = this.db.prepare("SELECT * FROM apyx_cow_orders WHERE position_id = ? AND status = 'filled'").all(pos.id);
+    for (const row of rows) {
+      const order = this.mapCowOrder(row);
+      const sold = BigInt(order.executedSellRaw);
+      const bought = BigInt(order.executedBuyRaw);
+      const isBuy = order.side === 'buy_apx';
+      if (sold <= 0n || sold !== BigInt(order.sellAmountRaw) || bought <= 0n || bought < BigInt(order.buyAmountRaw)
+          || BigInt(order.accountedApxRaw) !== (isBuy ? bought : sold) || order.mode !== pos.mode || order.walletMode !== pos.walletMode
+          || (pos.tradingAddress !== null && pos.tradingAddress.toLowerCase() !== order.owner.toLowerCase())
+          || (isBuy ? bought !== BigInt(pos.apxQtyRaw) || sold !== BigInt(pos.entryUsdcRaw)
+            : sold > BigInt(pos.apxSoldRaw) || bought > BigInt(pos.exitUsdcRaw))) return order;
+    }
+    return null;
   }
 
   listTrackingCowOrders(mode?: ApyxExecMode): ApyxCowOrderRecord[] {
@@ -553,106 +575,30 @@ export class ApyxExecStore {
     return rows.map(r => this.mapCowOrder(r));
   }
 
-  /**
-   * 事务级 CoW 成交增量原子认领（防重复记账 / 防乱序回退）：
-   * - buy_apx：按 executedBuyRaw（apxUSD）增量为准，同时单调推进 executedSellRaw（USDC）；
-   * - sell_apx：按 executedSellRaw（apxUSD）增量为准，同时单调推进 executedBuyRaw（USDC）。
-   */
-  claimCowFillDelta(params: {
-    orderUid: string;
-    executedSellRaw: string;
-    executedBuyRaw: string;
-    nextStatus: CowOrderStatus;
-    updatedAt: number;
-    error?: string | null;
-  }): ClaimCowFillResult | null {
-    return this.tx(() => {
-      const existing = this.getCowOrder(params.orderUid);
-      if (!existing) return null;
-      const prevSell = BigInt(existing.executedSellRaw);
-      const prevBuy = BigInt(existing.executedBuyRaw);
-      const prevAccounted = BigInt(existing.accountedApxRaw);
-      const repSell = BigInt(params.executedSellRaw);
-      const repBuy = BigInt(params.executedBuyRaw);
-      // 严禁成交量回退
-      const nextSell = repSell > prevSell ? repSell : prevSell;
-      const nextBuy = repBuy > prevBuy ? repBuy : prevBuy;
-
-      const totalApx = existing.side === 'buy_apx' ? nextBuy : nextSell;
-      const deltaApxRaw = totalApx > prevAccounted ? totalApx - prevAccounted : 0n;
-      const deltaUsdcRaw = existing.side === 'buy_apx'
-        ? (nextSell > prevSell ? nextSell - prevSell : 0n)
-        : (nextBuy > prevBuy ? nextBuy - prevBuy : 0n);
-
-      const nextAccounted = prevAccounted + deltaApxRaw;
-      const updated: ApyxCowOrderRecord = {
-        ...existing,
-        executedSellRaw: nextSell.toString(),
-        executedBuyRaw: nextBuy.toString(),
-        accountedApxRaw: nextAccounted.toString(),
-        status: params.nextStatus,
-        updatedAt: params.updatedAt,
-        error: params.error !== undefined ? params.error : existing.error,
-      };
-      this.updateCowOrder(updated);
-      return {
-        order: updated,
-        deltaApxRaw,
-        deltaUsdcRaw,
-        newlyFilled: deltaApxRaw > 0n,
-      };
-    });
+  /** 买卖两侧在同一事务中认领整笔 FOK 和写入仓位。重复或迟到的回报不能补写差额。 */
+  private claimCowFill(params: { orderUid: string; executedSellRaw: string; executedBuyRaw: string; updatedAt: number }, side: CowOrderSide): ClaimCowFillResult | null {
+    const order = this.getCowOrder(params.orderUid);
+    if (!order || !isTrackingCowStatus(order.status)) return null;
+    const sold = BigInt(params.executedSellRaw);
+    const bought = BigInt(params.executedBuyRaw);
+    if (order.side !== side || sold <= 0n || sold !== BigInt(order.sellAmountRaw) || bought <= 0n || bought < BigInt(order.buyAmountRaw)
+        || BigInt(order.accountedApxRaw) !== 0n || BigInt(order.executedSellRaw) !== 0n || BigInt(order.executedBuyRaw) !== 0n) {
+      throw new Error('CoW FOK 成交与本地数量或已记账记录冲突');
+    }
+    const deltaApxRaw = side === 'buy_apx' ? bought : sold;
+    const filled: ApyxCowOrderRecord = { ...order, status: 'filled', executedSellRaw: sold.toString(), executedBuyRaw: bought.toString(),
+      accountedApxRaw: deltaApxRaw.toString(), updatedAt: params.updatedAt, error: null };
+    this.saveCowAccounting(filled);
+    return { order: filled, deltaApxRaw, deltaUsdcRaw: side === 'buy_apx' ? sold : bought };
   }
 
-  /**
-   * 单事务原子认领买单成交并建仓（防 claimCowFillDelta 与 insertPosition 间崩溃导致实盘成交无仓位、永不对冲）。
-   */
   claimBuyFillAndOpenPosition(params: {
-    orderUid: string;
-    executedSellRaw: string;
-    executedBuyRaw: string;
-    nextStatus: CowOrderStatus;
-    updatedAt: number;
-    positionId: string;
-    hedgeRatio: number;
-    error?: string | null;
-  }): (ClaimCowFillResult & { position: ApyxPositionRecord | null }) | null {
+    orderUid: string; executedSellRaw: string; executedBuyRaw: string; updatedAt: number; positionId: string; hedgeRatio: number;
+  }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
     return this.tx(() => {
-      const claim = this.claimCowFillDelta({
-        orderUid: params.orderUid,
-        executedSellRaw: params.executedSellRaw,
-        executedBuyRaw: params.executedBuyRaw,
-        nextStatus: params.nextStatus,
-        updatedAt: params.updatedAt,
-        error: params.error,
-      });
+      const claim = this.claimCowFill(params, 'buy_apx');
       if (!claim) return null;
-      if (!claim.newlyFilled) {
-        const existingPos = claim.order.positionId ? this.getPosition(claim.order.positionId) : null;
-        return { ...claim, position: existingPos };
-      }
-
-      if (claim.order.positionId) {
-        const existingPos = this.getPosition(claim.order.positionId);
-        if (existingPos) {
-          const nextApx = BigInt(existingPos.apxQtyRaw) + claim.deltaApxRaw;
-          const nextUsdc = BigInt(existingPos.entryUsdcRaw) + claim.deltaUsdcRaw;
-          const apxNum = scaleBigInt(nextApx, APYX_DECIMALS.apxUsd, 6);
-          const usdcNum = scaleBigInt(nextUsdc, APYX_DECIMALS.usdc, 6);
-          const avgPrice = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : existingPos.entryAvgPriceUsd;
-          const updatedPos: ApyxPositionRecord = {
-            ...existingPos,
-            status: existingPos.status === 'closed' ? 'attention' : 'hedging',
-            apxQtyRaw: nextApx.toString(),
-            entryUsdcRaw: nextUsdc.toString(),
-            entryAvgPriceUsd: avgPrice,
-            updatedAt: params.updatedAt,
-          };
-          this.updatePosition(updatedPos);
-          return { ...claim, position: updatedPos };
-        }
-      }
-
+      if (claim.order.positionId) throw new Error('CoW 买单已关联持仓，须核对先前的记账');
       const apxNum = scaleBigInt(claim.deltaApxRaw, APYX_DECIMALS.apxUsd, 6);
       const usdcNum = scaleBigInt(claim.deltaUsdcRaw, APYX_DECIMALS.usdc, 6);
       const avgPrice = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : claim.order.limitPriceUsd;
@@ -685,7 +631,7 @@ export class ApyxExecStore {
       };
       this.insertPosition(pos);
       const linkedOrder: ApyxCowOrderRecord = { ...claim.order, positionId: pos.id, updatedAt: params.updatedAt };
-      this.updateCowOrder(linkedOrder);
+      this.saveCowAccounting(linkedOrder);
       return { ...claim, order: linkedOrder, position: pos };
     });
   }
@@ -697,26 +643,20 @@ export class ApyxExecStore {
     orderUid: string;
     executedSellRaw: string;
     executedBuyRaw: string;
-    nextStatus: CowOrderStatus;
     updatedAt: number;
-    error?: string | null;
-  }): (ClaimCowFillResult & { position: ApyxPositionRecord | null }) | null {
+  }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
     return this.tx(() => {
-      const claim = this.claimCowFillDelta({
-        orderUid: params.orderUid,
-        executedSellRaw: params.executedSellRaw,
-        executedBuyRaw: params.executedBuyRaw,
-        nextStatus: params.nextStatus,
-        updatedAt: params.updatedAt,
-        error: params.error,
-      });
+      const claim = this.claimCowFill(params, 'sell_apx');
       if (!claim) return null;
       const pos = claim.order.positionId ? this.getPosition(claim.order.positionId) : null;
-      if (!claim.newlyFilled || !pos || pos.status === 'closed') {
-        return { ...claim, position: pos };
+      if (!pos || (pos.status !== 'hedged' && pos.status !== 'unwinding')
+          || pos.mode !== claim.order.mode || pos.walletMode !== claim.order.walletMode
+          || (pos.tradingAddress !== null && pos.tradingAddress.toLowerCase() !== claim.order.owner.toLowerCase())) {
+        throw new Error('CoW 卖单缺少对应交易主体的可退出持仓');
       }
 
       const totalSoldApx = BigInt(pos.apxSoldRaw) + claim.deltaApxRaw;
+      if (totalSoldApx > BigInt(pos.apxQtyRaw)) throw new Error('CoW 卖出量超过本地剩余持仓');
       const totalExitUsdc = BigInt(pos.exitUsdcRaw) + claim.deltaUsdcRaw;
       const soldNum = scaleBigInt(totalSoldApx, APYX_DECIMALS.apxUsd, 6);
       const exitUsdcNum = scaleBigInt(totalExitUsdc, APYX_DECIMALS.usdc, 6);
@@ -733,155 +673,49 @@ export class ApyxExecStore {
     });
   }
 
-  /**
-   * 链上 GPv2Settlement.filledAmount 发现晚成交但 CoW API 未给明细时，单事务标订单 filled 并落盘/升级 attention 持仓，
-   * 保证人工核对归档前无法误重启实盘。
-   */
-  recordOnchainLateFillAttention(params: {
+  /** 保留原账并建立一次人工核对。仅在新建异常仓且有完整核实明细时记录实际收付。 */
+  recordCowFillAttention(params: {
     orderUid: string;
-    filledAmountRaw: bigint;
-    executedSellRaw?: bigint;
-    executedBuyRaw?: bigint;
+    previousStatus: CowOrderStatus;
+    fill?: { sold: bigint; bought: bigint };
     positionId: string;
     hedgeRatio: number;
     reason: string;
     now: number;
-  }): ApyxPositionRecord | null {
+  }): boolean {
     return this.tx(() => {
       const order = this.getCowOrder(params.orderUid);
-      if (!order) return null;
-
-      const sellTarget = BigInt(order.sellAmountRaw);
-      const buyTarget = BigInt(order.buyAmountRaw);
-      const prevSell = BigInt(order.executedSellRaw);
-      const prevBuy = BigInt(order.executedBuyRaw);
-      const candidateSell = params.executedSellRaw !== undefined && params.executedSellRaw > 0n
-        ? params.executedSellRaw
-        : (params.filledAmountRaw > 0n ? params.filledAmountRaw : sellTarget);
-      const effectiveSell = candidateSell > prevSell ? candidateSell : prevSell;
-
-      const inferredBuy = effectiveSell > 0n && sellTarget > 0n
-        ? (effectiveSell >= sellTarget ? buyTarget : (effectiveSell * buyTarget) / sellTarget)
-        : buyTarget;
-      const candidateBuy = params.executedBuyRaw !== undefined && params.executedBuyRaw > 0n
-        ? params.executedBuyRaw
-        : inferredBuy;
-      const effectiveBuy = candidateBuy > prevBuy ? candidateBuy : prevBuy;
-
-      const prevAccounted = BigInt(order.accountedApxRaw);
-      const nextApxAccounted = order.side === 'buy_apx' ? effectiveBuy : effectiveSell;
-      const effectiveAccountedApx = nextApxAccounted > prevAccounted ? nextApxAccounted : prevAccounted;
-
-      const nextExecFields = {
-        executedSellRaw: effectiveSell.toString(),
-        executedBuyRaw: effectiveBuy.toString(),
-        accountedApxRaw: effectiveAccountedApx.toString(),
-      };
-
-      let pos = order.positionId ? this.getPosition(order.positionId) : null;
-      if (pos) {
-        if (pos.status !== 'closed') {
-          pos = {
-            ...pos,
-            status: 'attention',
-            attentionReason: params.reason,
-            updatedAt: params.now,
-          };
-          this.updatePosition(pos);
+      if (!order || order.status === 'attention' || (order.status !== params.previousStatus && !isTrackingCowStatus(order.status))) return false;
+      const pos = order.positionId ? this.getPosition(order.positionId) : null;
+      const updated = { ...order, status: 'attention' as const, updatedAt: params.now, error: params.reason };
+      if (pos && pos.status !== 'closed') {
+        this.updatePosition({ ...pos, status: 'attention', attentionReason: params.reason, updatedAt: params.now });
+      } else {
+        // 已关闭仓位保留历史账。仅有 filledAmount 时，买币数量未知，留给人工核对。
+        const fill = !pos && BigInt(order.accountedApxRaw) === 0n ? params.fill : undefined;
+        const isBuy = order.side === 'buy_apx';
+        const apx = fill ? (isBuy ? fill.bought : fill.sold) : 0n;
+        const usdc = fill ? (isBuy ? fill.sold : fill.bought) : 0n;
+        const apxNum = scaleBigInt(apx, APYX_DECIMALS.apxUsd, 6);
+        const price = apxNum > 0 ? Math.round(scaleBigInt(usdc, APYX_DECIMALS.usdc, 6) / apxNum * 1e6) / 1e6 : 0;
+        this.insertPosition({
+          id: params.positionId, mode: order.mode, walletMode: order.walletMode, vaultAddress: order.vaultAddress,
+          tradingAddress: order.owner, status: 'attention', apxQtyRaw: apx.toString(), apxSoldRaw: isBuy ? '0' : apx.toString(),
+          entryUsdcRaw: isBuy ? usdc.toString() : '0', exitUsdcRaw: isBuy ? '0' : usdc.toString(),
+          entryAvgPriceUsd: isBuy ? price : 0, exitAvgPriceUsd: !isBuy && fill ? price : null,
+          anchorCrAtEntry: order.anchorCrAtCreate, hedgeRatio: params.hedgeRatio, targetStrcQty: '0',
+          hedgedStrcQty: '0', unwoundStrcQty: '0', hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsd: 0,
+          realizedPnlUsd: null, openedAt: params.now, closedAt: null, updatedAt: params.now, attentionReason: params.reason,
+        });
+        if (!pos) updated.positionId = params.positionId;
+        if (fill) {
+          updated.executedSellRaw = fill.sold.toString();
+          updated.executedBuyRaw = fill.bought.toString();
+          updated.accountedApxRaw = apx.toString();
         }
-        this.updateCowOrder({
-          ...order,
-          ...nextExecFields,
-          status: 'filled',
-          updatedAt: params.now,
-          error: params.reason,
-        });
-        return pos;
       }
-
-      if (order.side === 'buy_apx') {
-        const apxNum = scaleBigInt(effectiveBuy, APYX_DECIMALS.apxUsd, 6);
-        const usdcNum = scaleBigInt(effectiveSell, APYX_DECIMALS.usdc, 6);
-        const entryAvgPriceUsd = apxNum > 0 ? Math.round((usdcNum / apxNum) * 1e6) / 1e6 : order.limitPriceUsd;
-        pos = {
-          id: params.positionId,
-          mode: order.mode,
-          walletMode: order.walletMode,
-          vaultAddress: order.vaultAddress,
-          tradingAddress: order.owner,
-          status: 'attention',
-          apxQtyRaw: effectiveBuy.toString(),
-          apxSoldRaw: '0',
-          entryUsdcRaw: effectiveSell.toString(),
-          exitUsdcRaw: '0',
-          entryAvgPriceUsd,
-          exitAvgPriceUsd: null,
-          anchorCrAtEntry: order.anchorCrAtCreate,
-          hedgeRatio: params.hedgeRatio,
-          targetStrcQty: '0',
-          hedgedStrcQty: '0',
-          unwoundStrcQty: '0',
-          hedgeAvgPrice: null,
-          unwindAvgPrice: null,
-          hedgeFeeUsd: 0,
-          realizedPnlUsd: null,
-          openedAt: params.now,
-          closedAt: null,
-          updatedAt: params.now,
-          attentionReason: params.reason,
-        };
-        this.insertPosition(pos);
-        this.updateCowOrder({
-          ...order,
-          ...nextExecFields,
-          status: 'filled',
-          positionId: pos.id,
-          updatedAt: params.now,
-          error: params.reason,
-        });
-        return pos;
-      }
-
-      const soldNum = scaleBigInt(effectiveSell, APYX_DECIMALS.apxUsd, 6);
-      const exitUsdcNum = scaleBigInt(effectiveBuy, APYX_DECIMALS.usdc, 6);
-      const exitAvgPriceUsd = soldNum > 0 ? Math.round((exitUsdcNum / soldNum) * 1e6) / 1e6 : order.limitPriceUsd;
-      pos = {
-        id: params.positionId,
-        mode: order.mode,
-        walletMode: order.walletMode,
-        vaultAddress: order.vaultAddress,
-        tradingAddress: order.owner,
-        status: 'attention',
-        apxQtyRaw: effectiveSell.toString(),
-        apxSoldRaw: effectiveSell.toString(),
-        entryUsdcRaw: '0',
-        exitUsdcRaw: effectiveBuy.toString(),
-        entryAvgPriceUsd: order.limitPriceUsd,
-        exitAvgPriceUsd,
-        anchorCrAtEntry: order.anchorCrAtCreate,
-        hedgeRatio: params.hedgeRatio,
-        targetStrcQty: '0',
-        hedgedStrcQty: '0',
-        unwoundStrcQty: '0',
-        hedgeAvgPrice: null,
-        unwindAvgPrice: null,
-        hedgeFeeUsd: 0,
-        realizedPnlUsd: null,
-        openedAt: params.now,
-        closedAt: null,
-        updatedAt: params.now,
-        attentionReason: params.reason,
-      };
-      this.insertPosition(pos);
-      this.updateCowOrder({
-        ...order,
-        ...nextExecFields,
-        status: 'filled',
-        positionId: pos.id,
-        updatedAt: params.now,
-        error: params.reason,
-      });
-      return pos;
+      this.saveCowAccounting(updated);
+      return true;
     });
   }
 

@@ -16,7 +16,7 @@ R2 涉及行情的取消、目录生命周期、资金费组合的盘口时效�
 | [#61](https://github.com/hxx344/trading-platform/issues/61) | 可关闭 | `test/fixtures/oil-service-books.ts` 经 `startService → prepareOil → openMonitor` 覆盖未配置、监控打不开、本机和独立行情客户端。原油、海力士都验了推送、停采、过期、异常回退与来源时刻。两者预览及原油任务发送前独立复核，写请求数为零。单独把 getter 固化为启动时快照、移除原油参数、移除海力士参数，三次都让本机和 IPC 两个场景因错误使用 REST 而失败。 |
 | [#65](https://github.com/hxx344/trading-platform/issues/65) | 可关闭 | 2 MiB + 1 字节时取消流，两名调用者收到失败，下一次读取成功。Hyperliquid 账户来源和通用报价同轮只发一次公共 GET，账户 POST 各自发送，保留源观测时间。修复原油单读者迟迟不能取消、金油目录停服仍占用请求，以及带额外查询参数的 CoinGecko URL 进入公共合并。见 `test/{monitor-shared-reads,asset-shared-reads,asset-sources-hyperliquid}.test.ts`。 |
 | [#72](https://github.com/hxx344/trading-platform/issues/72) | 部分 | 六种场景、三档规模、参考结果、SQL 和延迟阈值已进入默认测试。预算的独立评审、目标 CI 运行待协调会话完成。 |
-| [#73](https://github.com/hxx344/trading-platform/issues/73) | 部分 | 整理了三所的离线接口矩阵，夹具经正式规格读取器验证。修复 Binance / Bybit 在专用商品基础资产不符时仍接受规格的缺陷。真实公开目录及时间戳仍缺，不能据此确认真实 XAU 单位或名义下限。见 [金油模块第 6 节](../goldoil.md)。 |
+| [#73](https://github.com/hxx344/trading-platform/issues/73) | 可关闭 | 在正式适配器覆盖异常规格后，协调会话另于 16:49:52（北京时间）取得三所公开 XAU 产品行，逐所核对数量单位、步长、状态、合约类型和上市时间，三项离线规格回归通过。OKX 目录没有独立的 USDT 名义下限字段。真实下单与账户权限未测。[金油模块第 6 节](../goldoil.md) |
 | [#74](https://github.com/hxx344/trading-platform/issues/74) | 需求待验证 | `src/service/oil.ts` 给账户合计和金油任务净持有，`src/goldoil/held.ts` 保留未知成交标记，`OilPage.tsx` 与 `OilPnl.tsx` 提示 CL/BZ 含金油油腿。缺少按策略追溯成交、手续费、资金费和未分配金额的视图。仍需共用及独立账户的脱敏样例，核对部分成交、跨任务平仓、手工成交、缺账单和未知成交。 |
 | [#103](https://github.com/hxx344/trading-platform/issues/103) | 可关闭 | `perpetualSource`、`createPerpetualMonitor`、实际历史读取器以及独立行情的本机 IPC 用例验证了结算费率、已收盘小时边界、重复行、前后时钟偏差和断线盘口。修复了停采仍读取、同主机同类并发请求间隔失效和迟到应答推进回补检查点。目录、单读者取消、停采与恢复、页面与组合共享限速均有回归。外部场所可提供的历史深度仍待实测。 |
 | [#105](https://github.com/hxx344/trading-platform/issues/105) | 需求待验证 | `src/asset/positions-service.ts` 可只读取得持仓，`src/service/fundingbook.ts` 只装配公开行情，`src/fundingbook/engine.ts` 从模拟账本规划。仍缺稳定账户别名、模式、权益、可用保证金、快照时效及合约规格到规划起点的绑定。需两场所脱敏快照与部分失败样例，逐项对平。 |
@@ -78,4 +78,4 @@ node --test --test-name-pattern='STRC 行情优先|STRC 缺 mark|行情监控的
 
 作者自查的 P1 包括专用商品在错误基础资产下仍接受规格、部分盘口连接已断但报价仍被组合采用、以及重置或改参数后迟到历史可能推进成功覆盖。对应修复分别位于 `src/live/{binance,bybit}.ts`、`src/monitor/perpetual.ts`、`src/fundingbook/engine.ts`。P2 包括原油读取取消延迟、金油目录生命周期、同主机并发历史请求挤在一起、公共报价查询的准入与上述回归缺口。独立审查和统一 CI 由协调会话收口。
 
-回退版本为 v0.194.0。数据库、配置与任务格式兼容，可直接按原版本恢复。回退会恢复较宽松的商品规格检查和此前的读取时序，已有历史中的未知成交须继续保留。真实场所、真实账户账单、Linux 实机、浏览器及部署未运行。
+回退版本为 v0.194.0。数据库、配置与任务格式兼容，可直接按原版本恢复。回退会恢复较宽松的商品规格检查和此前的读取时序，已有历史中的未知成交须继续保留。#73 后续核对了三所公开目录，账户交易与账单未实测。Linux 与浏览器按统一集成记录验收。

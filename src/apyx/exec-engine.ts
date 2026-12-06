@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { ContractError, type AccountBinding, type PageCursor } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
-import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
+import { add, cmp, isZero, sub } from '../decimal.ts';
 import { addressOf, lower, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
@@ -28,6 +28,8 @@ import {
   computeStrcHedgeQty,
   computeVaultEffectiveMaxBuy1e8,
   computeVaultEffectiveMinSell1e8,
+  hedgeAccountKey,
+  isPositionApxCleared,
   isTrackingCowStatus,
   sanitizeExecError,
   validateApyxExecConfig,
@@ -248,12 +250,6 @@ function rejectionCodeOf(error: ContractError): 'invalid_request' | 'preconditio
   return 'precondition_failed';
 }
 
-function isPositionApxCleared(pos: ApyxPositionRecord): boolean {
-  const totalApx = BigInt(pos.apxQtyRaw);
-  const soldApx = BigInt(pos.apxSoldRaw);
-  return totalApx <= soldApx || (totalApx > 0n && soldApx >= (totalApx * 995n) / 1000n);
-}
-
 function requireSessionIdToken(raw: unknown): string {
   if (typeof raw !== 'string' || !/^apx-s-[0-9-]+$/.test(raw) || raw.length > 64) {
     throw new ContractError(400, 'invalid_session_id', '缺少有效的 expectedSessionId');
@@ -336,6 +332,7 @@ export class ApyxExecEngine {
   // L205 缓存与 STRC 价格急跌跟踪
   private l205BlockedReason: string | null = null;
   private lastL205CheckAt = 0;
+  private lastL205HedgeVersion = -1;
   private readonly strcSamples: { at: number; price: number }[] = [];
   private lastSeenCrRoundId: string | null = null;
   private lastSeenCrValue: number | null = null;
@@ -353,7 +350,7 @@ export class ApyxExecEngine {
     this.dataDir = deps.dataDir;
     this.getMonitorSnapshot = deps.getMonitorSnapshot;
     this.binance = deps.binance;
-    this.binanceBinding = deps.binanceBinding;
+    this.binanceBinding = deps.binanceBinding && Object.freeze({ ...deps.binanceBinding });
     this.otherWallets = deps.otherWallets ?? (() => []);
     this.readLocalL205 = deps.readLocalL205;
     this.peerBusySymbols = deps.peerBusySymbols;
@@ -809,10 +806,16 @@ export class ApyxExecEngine {
       if (input.forceCloseShortOnly === true) {
         // 仅平清 Binance STRC 空单（例如用户已在链上自行卖出 apxUSD），与 tick 退出平仓按 positionId 串行互斥
         await this.enqueuePositionWork(pos.id, async () => {
-          const latestPos = this.store.getPosition(pos.id);
+          if (pos.mode === 'live' && this.store.listUnsettledHedges().some(h => h.positionId === pos.id)
+              && this.store.positionFillState(pos) === 'verified') {
+            const checked = await this.hedger.recoverUnsettledHedges(this.ioStopCtrl.signal, pos.id);
+            if (checked.settled !== checked.checked) throw new ContractError(409, 'position_hedge_pending', '原 Binance 委托尚待核清，已保留在途数量');
+          }
+          const latestPos = this.store.positionForExecution(pos.id);
           if (!latestPos) throw new ContractError(404, 'not_found', '持仓记录不存在');
           if (latestPos.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
           if (latestPos.status === 'hedging') throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
+          if (!await this.checkPositionForExecution(latestPos, true)) return;
           const netShort = sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty);
           if (cmp(netShort, '0') > 0) {
             if (latestPos.mode === 'live' && !this.hedger.configured()) {
@@ -820,7 +823,7 @@ export class ApyxExecEngine {
             }
             // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
             markDispatched();
-            await this.hedger.unwindShort(latestPos.id, netShort, this.configState.config, this.ioStopCtrl.signal, true);
+            await this.hedger.unwindShort(latestPos.id, this.configState.config, this.ioStopCtrl.signal, true);
           }
           this.tryFinalizePosition(latestPos.id, true);
         });
@@ -1452,6 +1455,7 @@ export class ApyxExecEngine {
     if (this.status !== 'running' || this.draining || this.loopStopCtrl.signal.aborted) return;
     const tickEpoch = this.controlEpoch;
     const tickSessionId = this.sessionId;
+    const hedgeVersion = this.hedger.executionVersion();
 
     // 7. 实盘风控检查与熔断
     if (await this.checkRiskAndMaybeHalt(snap, strcLive, cfg, signal)) {
@@ -1486,7 +1490,7 @@ export class ApyxExecEngine {
     }
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
     this.blockReason = null;
-    await this.syncBuyLadder(anchor.anchorCr, strcLive.price, snap, signal, tickEpoch, tickSessionId);
+    await this.syncBuyLadder(anchor.anchorCr, strcLive.price, snap, signal, tickEpoch, tickSessionId, hedgeVersion, cfg);
   }
 
   /** 冷启动核对（单飞互斥）：恢复未结 approve、Binance STRC 委托、中断中的 hedging/unwinding 持仓与远端孤儿 CoW 单。 */
@@ -1788,19 +1792,25 @@ export class ApyxExecEngine {
     }
   }
 
+  private async checkPositionForExecution(pos: ApyxPositionRecord, manual = false): Promise<boolean> {
+    const issue = this.hedger.positionExecutionIssue(pos);
+    if (!issue) return true;
+    if (issue.code !== 'position_fill_pending') {
+      this.store.updatePosition({ ...pos, status: 'attention', attentionReason: issue.reason, updatedAt: this.now() });
+      await this.triggerHalt(issue.reason);
+    }
+    if (manual) throw new ContractError(409, issue.code, issue.reason);
+    return false;
+  }
+
   private async recoverInterruptedPositions(signal: AbortSignal): Promise<void> {
     const activeLive = this.store.listActivePositions('live');
-    for (const pos of activeLive) {
+    for (const snapshot of activeLive) {
       if (signal.aborted) break;
-      if (this.store.hasUnverifiedPositionFill(pos.id)) continue;
+      const pos = this.store.positionForExecution(snapshot.id);
+      if (!pos || pos.status === 'attention' || pos.status === 'closed') continue;
+      if (!await this.checkPositionForExecution(pos)) continue;
       if (pos.status === 'hedging') {
-        if (!this.hedger.configured() || !this.store.hasFinalizedBuyFill(pos.id)) {
-          const missing = this.hedger.configured() ? '缺少已核对实际收付的 CoW 买单' : '未配置 Binance 执行账户';
-          const reason = `重启发现中断中的实盘对冲持仓 ${pos.id.slice(0, 8)}，${missing}，已转人工核对`;
-          this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
-          await this.triggerHalt(reason);
-          continue;
-        }
         const res = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
         const latest = this.store.getPosition(pos.id);
         if (res.ok && latest && latest.status === 'hedging') {
@@ -1810,21 +1820,8 @@ export class ApyxExecEngine {
             `【Apyx 重启续对冲完成】持仓 ${pos.id.slice(0, 8)} 已补齐 STRCUSDT 对冲（累计空单 ${latest.hedgedStrcQty}）`,
           );
         }
-      } else if (pos.status === 'unwinding') {
-        if (isPositionApxCleared(pos)) {
-          const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
-          if (cmp(netShort, '0') > 0) {
-            if (!this.hedger.configured()) {
-              const reason = `重启发现已卖出 apxUSD 但仍有未平 STRC 空单（${netShort}）的持仓 ${pos.id.slice(0, 8)}，缺少 Binance 账户，已转人工`;
-              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
-              await this.triggerHalt(reason);
-              continue;
-            }
-            await this.hedger.unwindShort(pos.id, netShort, this.configState.config, signal);
-          }
-          // 无论刚补平空单还是平空单已由 recoverUnsettledHedges 核清归零，均推进终结防止卡死在 unwinding
-          this.tryFinalizePosition(pos.id, true);
-        }
+      } else if ((pos.status === 'unwinding' || pos.status === 'hedged') && BigInt(pos.apxSoldRaw) > 0n) {
+        await this.unwindAfterSellFill(pos, signal);
       }
     }
   }
@@ -2116,9 +2113,9 @@ export class ApyxExecEngine {
     }
 
     // 2) 检查当日已实现亏损硬熔断
-    const todayPnl = this.store.sumTodayRealizedPnl(utcDayStart(t), this.mode);
-    if (todayPnl <= -cfg.maxDailyLossUsd) {
-      await this.triggerHalt(`当日已实现亏损 $${Math.abs(todayPnl).toFixed(2)} 达到上限 $${cfg.maxDailyLossUsd}`);
+    const lossReason = this.dailyLossReason(t, cfg);
+    if (lossReason) {
+      await this.triggerHalt(lossReason);
       return true;
     }
 
@@ -2224,14 +2221,21 @@ export class ApyxExecEngine {
     return false;
   }
 
+  private dailyLossReason(at: number, cfg: ApyxExecConfig): string | null {
+    const pnl = this.store.sumTodayRealizedPnl(utcDayStart(at), this.mode);
+    return pnl <= -cfg.maxDailyLossUsd ? `当日已实现亏损 $${Math.abs(pnl).toFixed(2)} 达到上限 $${cfg.maxDailyLossUsd}` : null;
+  }
+
   private async refreshL205Status(signal: AbortSignal, force: boolean): Promise<void> {
     if (!this.binance || !this.binanceBinding) {
       this.l205BlockedReason = '未配置 Binance 执行账户';
       return;
     }
     const t = this.now();
-    if (!force && t - this.lastL205CheckAt < L205_REFRESH_MS) return;
+    const hedgeVersion = this.hedger.executionVersion();
+    if (!force && this.hedger.activeInFlightCount() === 0 && this.lastL205HedgeVersion === hedgeVersion && t - this.lastL205CheckAt < L205_REFRESH_MS) return;
     this.lastL205CheckAt = t;
+    this.lastL205HedgeVersion = hedgeVersion;
 
     try {
       // 1) 同进程本地锁与原生跨所规则（fail-closed）
@@ -2248,38 +2252,22 @@ export class ApyxExecEngine {
         this.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`;
         return;
       }
-      // 3) 交易所外部持仓与挂单核对（允许本模块自己已登记的净空仓）
+      // 3) 先核对原绑定，再以该 UID 的 STRCUSDT 快照检查普通/条件挂单和实际净仓。
       const activeLive = this.store.listActivePositions('live');
-      let ownNetShort = '0';
-      for (const p of activeLive) {
-        const net = sub(p.hedgedStrcQty, p.unwoundStrcQty);
-        if (cmp(net, '0') > 0) ownNetShort = add(ownNetShort, net);
+      const issue = this.binanceExposureIssue(activeLive);
+      if (issue) {
+        this.l205BlockedReason = issue;
+        return;
       }
-      if (this.binance.nativePositions) {
-        const posSnap = await this.binance.nativePositions(this.binanceBinding, { symbols: [APYX_HEDGE_SYMBOL], signal });
-        let remoteShort = '0';
-        for (const row of posSnap.positions) {
-          if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
-          if (row.side === 'long' && !isZero(row.quantity)) {
-            this.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`;
-            return;
-          }
-          if (row.side === 'short') {
-            remoteShort = add(remoteShort, row.quantity);
-          }
-        }
-        // 无条件核对交易所空仓与本地账本净空仓一致（包含交易所空仓被 ADL/强平/外部平清归零的情况）
-        if (this.hedger.activeInFlightCount() === 0 && cmp(remoteShort, ownNetShort) !== 0) {
-          this.l205BlockedReason = `L205 冲突：Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）与本模块账本（${ownNetShort}）不一致`;
-          return;
-        }
+      const account = await this.hedger.readBoundAccount(signal);
+      const netIssue = this.hedger.netPositionIssue(account);
+      if (netIssue) {
+        this.l205BlockedReason = `L205 冲突：${netIssue}`;
+        return;
       }
-      if (this.binance.allOpenOrderSymbols && this.hedger.activeInFlightCount() === 0) {
-        const openSyms = await this.binance.allOpenOrderSymbols(this.binanceBinding, { signal });
-        if (openSyms.some(s => s.toUpperCase() === APYX_HEDGE_SYMBOL)) {
-          this.l205BlockedReason = `L205 冲突：Binance 账户存在未成交的 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
-          return;
-        }
+      if (account.openOrders.some(o => o.symbol === APYX_HEDGE_SYMBOL)) {
+        this.l205BlockedReason = `L205 冲突：Binance 账户存在未成交的 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
+        return;
       }
       this.l205BlockedReason = null;
     } catch (error) {
@@ -2378,7 +2366,7 @@ export class ApyxExecEngine {
     if (order.side === 'buy_apx') {
       await this.hedgeOpenedPosition(claim.order, claim.position, claim.deltaApxRaw, claim.deltaUsdcRaw, signal);
     } else {
-      await this.unwindAfterSellFill(claim.position, claim.deltaApxRaw, signal);
+      await this.unwindAfterSellFill(claim.position, signal);
     }
   }
 
@@ -2605,23 +2593,11 @@ export class ApyxExecEngine {
 
   private async unwindAfterSellFill(
     pos: ApyxPositionRecord,
-    deltaApxRaw: bigint,
     signal: AbortSignal,
   ): Promise<void> {
-    const totalApx = BigInt(pos.apxQtyRaw);
-    const netOpenShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
-    if (cmp(netOpenShort, '0') > 0 && totalApx > 0n) {
-      const fullySold = isPositionApxCleared(pos);
-      let targetClose = netOpenShort;
-      if (!fullySold) {
-        const ratio = Number((deltaApxRaw * 10_000n) / totalApx) / 10_000;
-        const step = this.hedger.lastRules()?.qtyStep ?? '0.01';
-        targetClose = floorToStep(mul(pos.hedgedStrcQty, ratio.toFixed(4)), step);
-      }
-      if (!isZero(targetClose)) {
-        const unwindRes = await this.hedger.unwindShort(pos.id, targetClose, this.configState.config, signal);
-        if (!unwindRes.ok) return;
-      }
+    if (cmp(pos.hedgedStrcQty, pos.unwoundStrcQty) > 0) {
+      const unwind = await this.hedger.unwindShort(pos.id, this.configState.config, signal);
+      if (!unwind.ok) return;
     }
     this.tryFinalizePosition(pos.id, false);
   }
@@ -2629,12 +2605,20 @@ export class ApyxExecEngine {
   private tryFinalizePosition(positionId: string, forceClose: boolean): void {
     const pos = this.store.getPosition(positionId);
     if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
+    if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
     const soldApx = BigInt(pos.apxSoldRaw);
     const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
     const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
     const shortCleared = isZero(netShort) || cmp(netShort, minStep) < 0;
     const apxCleared = forceClose || isPositionApxCleared(pos);
     if (!shortCleared || !apxCleared) return;
+    if (this.store.positionFillState(pos) !== 'verified') return;
+    if (!forceClose && pos.mode === 'live' && !this.store.hasConfirmedSellTotal(pos)) {
+      const reason = '累计已卖 apxUSD 与原钱包的已认领卖单不一致，须人工核对';
+      this.store.updatePosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+      this.scheduleHalt(reason);
+      return;
+    }
 
     const entryUsdc = scaleBigInt(BigInt(pos.entryUsdcRaw), APYX_DECIMALS.usdc, 6);
     const exitUsdc = scaleBigInt(BigInt(pos.exitUsdcRaw), APYX_DECIMALS.usdc, 6);
@@ -2684,9 +2668,9 @@ export class ApyxExecEngine {
           if (!latest || latest.status === 'closed' || latest.status === 'hedging' || !isPositionApxCleared(latest)) return;
           const netShort = sub(latest.hedgedStrcQty, latest.unwoundStrcQty);
           if (cmp(netShort, '0') > 0) {
-            await this.hedger.unwindShort(latest.id, netShort, cfg, signal);
+            await this.hedger.unwindShort(latest.id, cfg, signal);
           }
-          this.tryFinalizePosition(latest.id, true);
+          this.tryFinalizePosition(latest.id, false);
         });
         continue;
       }
@@ -2717,7 +2701,7 @@ export class ApyxExecEngine {
     markDispatched?: () => void,
   ): Promise<void> {
     return this.enqueuePositionWork(positionId, async () => {
-      const initialPos = this.store.getPosition(positionId);
+      const initialPos = this.store.positionForExecution(positionId);
       if (!initialPos || initialPos.status === 'closed') {
         if (markDispatched && initialPos?.status === 'closed') {
           throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
@@ -2729,14 +2713,15 @@ export class ApyxExecEngine {
         return;
       }
       const cfg = this.configState.config;
+      if (!await this.checkPositionForExecution(initialPos, Boolean(markDispatched))) return;
       const remainingApx = BigInt(initialPos.apxQtyRaw) - BigInt(initialPos.apxSoldRaw);
       if (isPositionApxCleared(initialPos) || remainingApx <= 0n) {
         const netShort = sub(initialPos.hedgedStrcQty, initialPos.unwoundStrcQty);
         if (cmp(netShort, '0') > 0) {
           markDispatched?.();
-          await this.hedger.unwindShort(initialPos.id, netShort, cfg, signal);
+          await this.hedger.unwindShort(initialPos.id, cfg, signal);
         }
-        this.tryFinalizePosition(initialPos.id, true);
+        this.tryFinalizePosition(initialPos.id, false);
         return;
       }
       const existingSell = this.store.listTrackingCowOrders(initialPos.mode)
@@ -2811,10 +2796,13 @@ export class ApyxExecEngine {
       if (!curMode || !opAddr || !tradeAddr || !this.wallet) {
         throw new ContractError(409, 'wallet_missing', '未配置热钱包，无法挂出退出卖单');
       }
-      if (initialPos.walletMode !== curMode || (initialPos.tradingAddress !== null && lower(initialPos.tradingAddress) !== tradeAddr)) {
+      if (initialPos.walletMode !== curMode || initialPos.tradingAddress?.toLowerCase() !== tradeAddr) {
         throw new ContractError(409, 'position_wallet_mismatch', '该持仓所属交易钱包与当前已配置钱包不一致，请切回原钱包或改用「仅平清 STRC 空单」');
       }
+      const walletEpoch = this.walletEpoch;
+      await this.hedger.readBoundAccount(signal);
       await this.refreshWalletOnchainState(signal, true);
+      if (walletEpoch !== this.walletEpoch) throw new ContractError(409, 'position_wallet_mismatch', '钱包配置已更新，请重新核对退出卖单');
 
       // 异步刷新链上状态后二次复核持仓与在途卖单状态，防止并发修改或已结清被覆写
       const pos = this.store.getPosition(positionId);
@@ -2826,6 +2814,8 @@ export class ApyxExecEngine {
         if (markDispatched) throw new ContractError(409, 'invalid_status', `持仓当前状态（${pos.status}）不可发退出卖单`);
         return;
       }
+      const issue = this.hedger.positionExecutionIssue(pos);
+      if (issue) throw new ContractError(409, issue.code, issue.reason);
       if (isPositionApxCleared(pos)) return;
       if (this.store.listTrackingCowOrders(pos.mode).some(o => o.side === 'sell_apx' && o.positionId === pos.id)) {
         return;
@@ -2944,6 +2934,7 @@ export class ApyxExecEngine {
         side: 'sell_apx',
         tierIndex: null,
         positionId: pos.id,
+        binanceAccountKey: pos.binanceAccountKey,
         owner: tradeAddr,
         sellToken: APX_LOWER,
         buyToken: USDC_LOWER,
@@ -3022,8 +3013,9 @@ export class ApyxExecEngine {
     signal: AbortSignal,
     tickEpoch: number,
     tickSessionId: string | null,
+    hedgeVersion: number,
+    cfg: ApyxExecConfig,
   ): Promise<void> {
-    const cfg = this.configState.config;
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
     const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
@@ -3187,6 +3179,12 @@ export class ApyxExecEngine {
 
       // 实盘：再次复核控制代次 -> 签名 -> L095/L212 先落库 prepared -> POST /api/v1/orders（登记至 inFlightOrderSubmits 供急停/撤单同步等待）
       if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) break;
+      const lossReason = this.dailyLossReason(this.now(), this.configState.config);
+      if (lossReason) {
+        await this.triggerHalt(lossReason);
+        break;
+      }
+      if (this.configState.config !== cfg || this.hedger.activeInFlightCount() > 0 || this.hedger.executionVersion() !== hedgeVersion) break;
       const opKey = walletOperatorPrivateKey(this.wallet!);
       const signed = isVaultLive
         ? signVaultCowOrder({
@@ -3218,6 +3216,7 @@ export class ApyxExecEngine {
         tierIndex: idx,
         positionId: null,
         owner: tradeAddr!,
+        binanceAccountKey: hedgeAccountKey(this.binanceBinding),
         sellToken: USDC_LOWER,
         buyToken: APX_LOWER,
         sellAmountRaw: sellAmountRaw.toString(),
@@ -3507,6 +3506,18 @@ export class ApyxExecEngine {
 
   // ---- 状态视图与历史查询 ----
 
+  private binanceExposureIssue(positions: ApyxPositionRecord[]): string | null {
+    const key = hedgeAccountKey(this.binanceBinding);
+    if (positions.some(pos => !key || pos.binanceAccountKey !== key)) return '未结持仓的原 Binance 账户缺失或与当前配置不符';
+    if (this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && (!key || o.binanceAccountKey !== key))) {
+      return '未结 CoW 买单的原 Binance 对冲账户缺失或与当前配置不符';
+    }
+    if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
+      return '仍有在途 STRC 委托，须按原 Binance 账户核清后再开新单';
+    }
+    return null;
+  }
+
   private computeLiveBlockers(): string[] {
     const blockers: string[] = [];
     if (!this.bootRecovered) blockers.push(this.bootRecoveryError ?? '冷启动恢复尚未完成');
@@ -3519,10 +3530,12 @@ export class ApyxExecEngine {
     if (this.l205BlockedReason) blockers.push(this.l205BlockedReason);
 
     const activeLivePos = this.store.listActivePositions('live');
+    const bindingIssue = this.binanceExposureIssue(activeLivePos);
+    if (bindingIssue && bindingIssue !== this.l205BlockedReason) blockers.push(bindingIssue);
     const attention = activeLivePos.filter(p => p.status === 'attention');
     if (attention.length > 0) blockers.push(`存在 ${attention.length} 笔待人工核对的异常持仓`);
     if (mode && tradeAddr) {
-      const foreignPos = activeLivePos.filter(p => p.walletMode !== mode || (p.tradingAddress !== null && lower(p.tradingAddress) !== tradeAddr));
+      const foreignPos = activeLivePos.filter(p => p.walletMode !== mode || p.tradingAddress?.toLowerCase() !== tradeAddr);
       if (foreignPos.length > 0) blockers.push(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓，请先结清或切回原钱包`);
       const foreignOrders = this.store.listTrackingCowOrders('live').filter(o => o.walletMode !== mode || lower(o.owner) !== tradeAddr);
       if (foreignOrders.length > 0) blockers.push(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单，请等其到期结清后再启动`);

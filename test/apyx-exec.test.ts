@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { AbiCoder, id, Interface, recoverAddress, Transaction, Wallet } from 'ethers';
 import { compile, VAULT_MOCKS_SOURCE, VAULT_SOURCE } from '../scripts/apyx-compile.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, COW_CONTRACTS } from '../src/apyx/contracts.ts';
@@ -14,7 +16,8 @@ import { createCowClient, CowApiError, type CowClient, type CowRemoteOrder } fro
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { cowProofKey } from '../src/apyx/exec-store.ts';
 import { restoreCowProof } from '../src/apyx/cow-finality.ts';
-import { DEFAULT_APYX_EXEC_CONFIG } from '../src/apyx/exec-types.ts';
+import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
@@ -50,6 +53,7 @@ const BINANCE_BINDING: AccountBinding = {
   accountMode: 'standard',
   credentialVersion: 1,
 };
+const TEST_BINANCE_KEY = hedgeAccountKey(BINANCE_BINDING)!;
 
 function makeSnapshot(overrides: {
   now?: number;
@@ -272,6 +276,7 @@ function seedLegacyBuy(engine: ApyxExecEngine, positionId: string, now: number) 
   const entry = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, BigInt(pos.entryUsdcRaw), BigInt(pos.apxQtyRaw) - 1n);
   fillCowReport(entry, pos.apxQtyRaw);
   engine.store.insertCowOrder({ orderUid: entry.uid, owner: TEST_ADDR, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId,
+    binanceAccountKey: pos.binanceAccountKey,
     sellToken: entry.sellToken, buyToken: entry.buyToken, sellAmountRaw: entry.sellAmount, buyAmountRaw: entry.buyAmount,
     executedSellRaw: entry.executedSellAmount, executedBuyRaw: entry.executedBuyAmount, accountedApxRaw: entry.executedBuyAmount,
     limitPriceUsd: pos.entryAvgPriceUsd, anchorCrAtCreate: pos.anchorCrAtEntry, discountPct: 8, validTo: entry.validTo,
@@ -283,6 +288,29 @@ function fillCowReport(remote: CowRemoteOrder, bought = remote.buyAmount): void 
   remote.status = 'fulfilled';
   remote.executedSellAmount = remote.executedSellAmountBeforeFees = remote.sellAmount;
   remote.executedBuyAmount = bought;
+}
+
+function recordClaimedOrder(engine: ApyxExecEngine, positionId: string, now: number, sellApx: boolean,
+  sold: bigint, bought: bigint, binanceAccountKey: string | null = TEST_BINANCE_KEY): string {
+  const validTo = Math.floor(now / 1000) + 180;
+  const pos = engine.store.getPosition(positionId)!;
+  const owner = pos.tradingAddress ?? TEST_ADDR;
+  const signed = historicalCowOrder(owner, validTo, sold, bought, sellApx);
+  assert.equal(engine.store.insertCowOrder({
+    orderUid: signed.uid, positionId, mode: 'live', side: sellApx ? 'sell_apx' : 'buy_apx', tierIndex: sellApx ? null : 0,
+    owner, walletMode: pos.walletMode, vaultAddress: pos.vaultAddress, binanceAccountKey,
+    sellToken: signed.sellToken, buyToken: signed.buyToken, validTo, status: 'filled',
+    sellAmountRaw: signed.sellAmount, buyAmountRaw: signed.buyAmount, executedSellRaw: sold.toString(), executedBuyRaw: bought.toString(),
+    accountedApxRaw: (sellApx ? sold : bought).toString(), limitPriceUsd: 0.9, anchorCrAtCreate: 0.99, discountPct: sellApx ? null : 8,
+    createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+  }), true);
+  engine.store.confirmCowArchive(engine.store.getCowOrder(signed.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+  return signed.uid;
+}
+
+function recordProvenBuy(engine: ApyxExecEngine, positionId: string, now: number): void {
+  const pos = engine.store.getPosition(positionId)!;
+  recordClaimedOrder(engine, positionId, now, false, BigInt(pos.entryUsdcRaw), BigInt(pos.apxQtyRaw), pos.binanceAccountKey);
 }
 
 test('CoW OrderBook 单查和历史契约核对签名、UID、FOK 及两种手续费', async () => {
@@ -589,7 +617,7 @@ function makeFakeBinance(state: {
         accountId: BINANCE_BINDING.accountId,
         positionModes,
         positions,
-        openOrders: [],
+        openOrders: (state.openOrders ?? []).map(symbol => ({ symbol, clientOrderId: null, remoteId: 'bn-open' })),
         receivedAt: state.now(),
       };
     },
@@ -875,7 +903,8 @@ test('实盘全链路：热钱包互斥、有界授权、CoW 买单盈余成交 
     snap = makeSnapshot({ now, cappedCr: 0.985, curveSell: 0.95, curveBuy: 0.952 });
     await engine.tick();
     assert.equal(openOrders.filter(o => o.tierIndex !== 0 && engine.store.getCowOrder(o.orderUid)?.status === 'canceling').length, 2);
-    assert.ok(alerts.some(a => a.cat === 'apyx-progress' && a.text.includes('接针成交并完成对冲')));
+    assert.ok(alerts.some(a => a.cat === 'apyx-progress' && a.text.includes('接针成交并完成对冲')
+      && a.text.includes('STRCUSDT 4.7（均价 $99.9）')));
 
     // 退出也是 CoW sell-kind。状态与收付冲突时维持空单；完整、含价格改善的账只平一次。
     rpcState.apxBal = BigInt(pos.apxQtyRaw);
@@ -1092,6 +1121,7 @@ test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进�
     await engine.setupWallet({ privateKey: TEST_PK });
     for (const r of [archived, filled]) {
       engine.store.insertCowOrder({ orderUid: r.uid, owner: r.owner, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: null,
+        binanceAccountKey: r === filled ? TEST_BINANCE_KEY : null,
         sellToken: r.sellToken, buyToken: r.buyToken, sellAmountRaw: r.sellAmount, buyAmountRaw: r.buyAmount, executedSellRaw: '0',
         executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.91, anchorCrAtCreate: 0.99, discountPct: 8, validTo: r.validTo,
         status: r === archived ? 'canceled' : 'open', createdAt: (r.validTo - 600) * 1000, updatedAt: now, cancelRequestedAt: null, error: null });
@@ -1206,6 +1236,622 @@ test('旧备份的零成交孤儿单及订单簿查无的旧归档，分批按�
   }
 });
 
+test('部分卖出入账后中断，冷重启按原生数量补平一次，同 UID 换密钥仍能恢复', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-partial-restart-'));
+  const now = 1_800_000_000_000;
+  const sold = 25_642n * 10n ** 16n;
+  const rpcState = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[], apxBal: sold, apxAllow: 500n * 10n ** 18n };
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+  const open = (version: number) => new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, curveSell: 0.95 }),
+    binance: bn.connector, binanceBinding: { ...BINANCE_BINDING, credentialVersion: version },
+    cowClient: cow.client, createRpcClient: () => makeFakeRpc(rpcState), now: () => now, sleep: async () => {}, log: () => {},
+  });
+  let engine = open(1);
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    await engine.saveConfig({ requestId: 'partial-cfg', expectedRevision: 1, config: { ...DEFAULT_APYX_EXEC_CONFIG,
+      tiers: [{ discountPct: 8, amountUsdc: 400, enabled: true }], maxTotalUsdc: 400 } }, 's1');
+    const started = await engine.start({ requestId: 'partial-start', mode: 'live', expectedRevision: 2,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+    await engine.tick();
+    const [buy] = engine.store.listTrackingCowOrders('live');
+    assert.equal(buy?.binanceAccountKey, TEST_BINANCE_KEY);
+    fillCowReport(cow.orders.get(buy!.orderUid)!, (500n * 10n ** 18n).toString());
+    rpcState.filledAmounts.set(buy!.orderUid, BigInt(buy!.sellAmountRaw));
+    rpcState.trades.push(tradeLog(cow.orders.get(buy!.orderUid)!, '0x17d7840', fakeBlockHash(25_000_000)));
+    await engine.tick();
+    const [pos] = engine.store.listActivePositions('live');
+    assert.equal(pos?.hedgedStrcQty, '3.9');
+    assert.equal(pos.binanceAccountKey, TEST_BINANCE_KEY);
+    assert.equal(engine.store.listHedgesByPosition(pos.id)[0]?.binanceAccountKey, TEST_BINANCE_KEY);
+    await engine.stop({ requestId: 'partial-stop', expectedSessionId: started.sessionId }, 's1');
+    await engine.unwindPosition({ requestId: 'partial-exit', positionId: pos.id }, 's1');
+    const sell = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx')!;
+    assert.equal(sell.sellAmountRaw, sold.toString());
+    fillCowReport(cow.orders.get(sell.orderUid)!);
+    rpcState.filledAmounts.set(sell.orderUid, sold);
+    rpcState.trades.push(tradeLog(cow.orders.get(sell.orderUid)!, '0x17d7840', fakeBlockHash(25_000_000)));
+    t.mock.method(engine.hedger, 'unwindShort', async () => { throw new Error('模拟卖单已入账、Binance 尚未受理时断电'); });
+    await engine.tick();
+    assert.equal(engine.store.getCowOrder(sell.orderUid)?.status, 'filled');
+    assert.equal(engine.store.getPosition(pos.id)?.apxSoldRaw, sold.toString());
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '0');
+    engine.close();
+
+    for (let restart = 0; restart < 2; restart++) {
+      if (restart === 1) t.mock.method(bn.connector, 'quote', async () => { throw new Error('已补平后盘口暂不可用'); });
+      engine = open(2);
+      await engine.recoverOnBoot(new AbortController().signal);
+      assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '2');
+      assert.equal(engine.store.getPosition(pos.id)?.status, 'unwinding');
+      assert.deepEqual(bn.placed.filter(o => o.reduceOnly).map(o => [o.side, o.quantity]), [['buy', '2']]);
+      engine.close();
+    }
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function heldApxPosition(id: string, now: number) {
+  return {
+    id, mode: 'live' as const, status: 'hedged' as const, tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
+    apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0', entryUsdcRaw: '450000000', exitUsdcRaw: '0',
+    entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null, anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '3.9',
+    hedgedStrcQty: '3.9', unwoundStrcQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsd: 0,
+    realizedPnlUsd: null, openedAt: now, updatedAt: now, closedAt: null, attentionReason: null,
+  };
+}
+
+test('原买单缺最终 Trade 时人工卖出与轮询平空都等待，补证后仅在原账户按累计量补一次', async t => {
+  for (const sameAccount of [true, false]) await t.test(sameAccount ? '原 UID' : '更换 UID', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-combined-evidence-'));
+    const now = 1_800_000_000_000;
+    const sold = 25_642n * 10n ** 16n;
+    const pos = heldApxPosition('legacy-fill', now);
+    const rpc = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[],
+      apxBal: BigInt(pos.apxQtyRaw) - sold, apxAllow: BigInt(pos.apxQtyRaw) };
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '3.9' });
+    let historyAvailable = false;
+    const open = (binding: AccountBinding) => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      binance: bn.connector, binanceBinding: binding, cowClient: { ...cow.client, async listAccountOrders(...args) {
+        if (!historyAvailable) throw new Error('账户历史暂不可达');
+        return cow.client.listAccountOrders(...args);
+      } },
+      createRpcClient: () => makeFakeRpc(rpc), now: () => now, sleep: async () => {}, log: () => {} });
+    const binding = sameAccount ? BINANCE_BINDING : { ...BINANCE_BINDING, accountId: '11335577' };
+    let engine = open(BINANCE_BINDING);
+    try {
+      await engine.setupWallet({ privateKey: TEST_PK });
+      engine.store.insertPosition(pos);
+      const buy = seedLegacyBuy(engine, pos.id, now);
+      const [buyUid, buyAmount] = [...buy.filledAmounts][0]!;
+      rpc.filledAmounts.set(buyUid, buyAmount);
+      const original = engine.store.getCowOrder(buyUid)!;
+      assert.equal(engine.store.insertCowOrder({ ...original, binanceAccountKey: 'foreign', status: 'open' }), false);
+      assert.deepEqual(engine.store.getCowOrder(buyUid), original);
+      engine.close();
+      engine = open(binding);
+      assert.equal(engine.stateView().bootRecovered, false);
+      await assert.rejects(engine.unwindPosition({ requestId: 'pending-sell', positionId: pos.id }, 's1'), { code: 'position_fill_pending' });
+      assert.equal(cow.postCalls, 0);
+      assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+
+      const sell = historicalCowOrder(TEST_ADDR, now / 1000 + 180, sold, 250_000_000n, true);
+      engine.store.insertCowOrder({ ...engine.store.getCowOrder(buyUid)!, orderUid: sell.uid, side: 'sell_apx', tierIndex: null,
+        sellToken: sell.sellToken, buyToken: sell.buyToken, sellAmountRaw: sell.sellAmount, buyAmountRaw: sell.buyAmount,
+        validTo: sell.validTo, status: 'open', executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0' });
+      fillCowReport(sell);
+      cow.orders.set(sell.uid, sell);
+      rpc.filledAmounts.set(sell.uid, sold);
+      rpc.trades.push(tradeLog(sell, '0x17d7840', fakeBlockHash(25_000_000)));
+      await engine.tick();
+      assert.equal(engine.stateView().bootRecovered, false);
+      assert.equal(engine.store.getCowOrder(sell.uid)?.status, 'filled');
+      assert.equal(engine.store.getPosition(pos.id)?.apxSoldRaw, sold.toString());
+      assert.equal(engine.store.getPosition(pos.id)?.status, 'unwinding');
+      assert.equal(bn.placed.length, 0);
+
+      rpc.trades.push(...buy.trades);
+      await engine.tick();
+      engine.close();
+      engine = open(binding);
+      await engine.tick();
+      assert.deepEqual(bn.placed.map(o => [o.reduceOnly, o.quantity]), sameAccount ? [[true, '2']] : []);
+      assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, sameAccount ? '2' : '0');
+      if (sameAccount) {
+        historyAvailable = true;
+        await engine.tick();
+        await engine.unwindPosition({ requestId: 'verified-sell', positionId: pos.id }, 's1');
+        assert.equal(cow.postCalls, 1);
+        assert.equal(engine.store.listTrackingCowOrders('live')[0]?.binanceAccountKey, TEST_BINANCE_KEY);
+      } else {
+        assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+        assert.equal(cow.postCalls, 0);
+      }
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('普通 tick 在原买入 Trade 核实前保留 hedging，证实原始两侧数量后首次开空一次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-combined-first-hedge-'));
+  const now = 1_800_000_000_000;
+  const pos = heldApxPosition('waiting-to-open', now);
+  const rpc = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[] };
+  const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+  const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc(rpc), now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = open();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    engine.store.insertPosition({ ...pos, status: 'hedging', hedgedStrcQty: '0', hedgeAvgPrice: null });
+    const buy = seedLegacyBuy(engine, pos.id, now);
+    rpc.filledAmounts = buy.filledAmounts;
+    engine.close();
+    engine = open();
+    await engine.tick();
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedging');
+    assert.equal(bn.placed.length, 0);
+    rpc.trades.push(...buy.trades);
+    await engine.tick();
+    engine.close();
+    engine = open();
+    await engine.tick();
+    assert.deepEqual(bn.placed.map(o => [o.side, o.quantity]), [['sell', '3.9']]);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'hedged');
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Binance 在途异常的 attention 仓仍能补核原买入，齐证后只响应手动减仓', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-combined-attention-'));
+  const now = 1_800_000_000_000;
+  const pos = heldApxPosition('attention-hedge', now);
+  const rpc = { filledAmounts: new Map<string, bigint>(), trades: [] as ReturnType<typeof tradeLog>[] };
+  let canceled = false;
+  const bn = makeFakeBinance({ now: () => now, shortQty: '3.9', queryHook: o => canceled ? {
+    clientOrderId: o.clientOrderId, remoteId: '123', symbol: o.symbol, side: o.side, quantity: o.quantity,
+    filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: now,
+  } : 'read-failed' });
+  const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc(rpc), now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = open();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    engine.store.insertPosition(pos);
+    const buy = seedLegacyBuy(engine, pos.id, now);
+    rpc.filledAmounts = buy.filledAmounts;
+    engine.store.insertHedge({ clientOrderId: 'pending-unwind', positionId: pos.id, binanceAccountKey: TEST_BINANCE_KEY,
+      mode: 'live', role: 'unwind', attempt: 1, symbol: 'STRCUSDT', side: 'buy', positionSide: 'short', reduceOnly: true,
+      orderType: 'LIMIT_IOC', limitPrice: '101', qty: '3.9', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown',
+      remoteId: '123', sentAt: now - 10_000, ackAt: null, error: null });
+    engine.close();
+    engine = open();
+    await engine.tick();
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    const closeShort = (id: string) => engine.unwindPosition({ requestId: id, positionId: pos.id, forceCloseShortOnly: true }, 's1');
+    await assert.rejects(closeShort('waiting'), { code: 'position_fill_pending' });
+    rpc.trades.push(...buy.trades);
+    await engine.tick();
+    assert.equal(engine.store.getHedge('pending-unwind')?.status, 'unknown');
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    await assert.rejects(closeShort('waiting-for-binance'), { code: 'position_hedge_pending' });
+    assert.equal(bn.placed.length, 0);
+    canceled = true;
+    await closeShort('manual-reduce');
+    assert.equal(engine.store.getHedge('pending-unwind')?.status, 'canceled');
+    assert.deepEqual(bn.placed.map(o => [o.reduceOnly, o.quantity]), [[true, '3.9']]);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('按累计已卖量扣除已平与在途未成交部分，并发续平只补缺口', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-unwind-reserved-'));
+  const now = 1_800_000_000_000;
+  const bnState = { now: () => now, shortQty: '3.5' };
+  const bn = makeFakeBinance(bnState);
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    const pos = heldApxPosition('reserved', now);
+    const sold = 25_642n * 10n ** 16n;
+    engine.store.insertPosition({ ...pos, status: 'unwinding', apxSoldRaw: sold.toString(), exitUsdcRaw: '250000000' });
+    recordClaimedOrder(engine, pos.id, now, true, sold, 250_000_000n);
+    recordProvenBuy(engine, pos.id, now);
+    engine.store.saveHedgeAndAccruePosition({
+      clientOrderId: 'prior-unwind', positionId: pos.id, binanceAccountKey: TEST_BINANCE_KEY, mode: 'live',
+      role: 'unwind', attempt: 1, symbol: 'STRCUSDT', side: 'buy', positionSide: 'short', reduceOnly: true,
+      orderType: 'LIMIT_IOC', limitPrice: '101', qty: '1.1', filledQty: '0.4', avgPrice: '100', feeUsd: 0,
+      status: 'unknown', remoteId: 'bn-prior', sentAt: now, ackAt: now, error: null,
+    }, now);
+    const unwind = () => engine.hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
+    await Promise.all([unwind(), unwind()]);
+    assert.deepEqual(bn.placed.map(o => [o.reduceOnly, o.quantity]), [[true, '0.9']]);
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '1.3');
+    assert.equal(engine.store.getHedge('prior-unwind')?.status, 'unknown');
+    engine.store.updatePosition({ ...engine.store.getPosition(pos.id)!, apxSoldRaw: (sold + 1n).toString() });
+    assert.equal((await unwind()).ok, false);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+    assert.equal(bn.placed.length, 1);
+    // 老步长产生的 0.05 已平也要先扣：3.9 × 263 / 500 − 0.05 = 2.0014，当前步长 0.1。
+    engine.store.updateHedge({ ...engine.store.getHedge('prior-unwind')!, status: 'partial' });
+    await engine.dismissPosition({ positionId: pos.id, requestId: 'old-resolved', note: '已核清旧仓与委托' }, 's1');
+    bnState.shortQty = '3.85';
+    const prior = heldApxPosition('old-step', now);
+    const oldSold = 263n * 10n ** 18n;
+    engine.store.insertPosition({ ...prior, status: 'unwinding', apxSoldRaw: oldSold.toString(),
+      exitUsdcRaw: '255000000', unwoundStrcQty: '0.05', unwindAvgPrice: '100' });
+    recordClaimedOrder(engine, prior.id, now, true, oldSold, 255_000_000n);
+    recordProvenBuy(engine, prior.id, now + 1000);
+    await engine.hedger.unwindShort(prior.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
+    assert.deepEqual(bn.placed.map(o => o.quantity), ['0.9', '2']);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('部分卖出已按比例平足，冷启动在规则与盘口均不可用时仍保持原仓', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-unwind-zero-'));
+  const now = 1_800_000_000_000;
+  const bn = makeFakeBinance({ now: () => now, shortQty: '2' });
+  const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = open();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    const pos = heldApxPosition('already-unwound', now);
+    const sold = 250n * 10n ** 18n;
+    engine.store.insertPosition({ ...pos, status: 'unwinding', apxSoldRaw: sold.toString(), exitUsdcRaw: '240000000',
+      targetStrcQty: '4', hedgedStrcQty: '4', unwoundStrcQty: '2', unwindAvgPrice: '100' });
+    recordClaimedOrder(engine, pos.id, now, false, BigInt(pos.entryUsdcRaw), BigInt(pos.apxQtyRaw));
+    recordClaimedOrder(engine, pos.id, now, true, sold, 240_000_000n);
+    engine.close();
+    const unavailable = async () => { throw new Error('Binance 暂不可用'); };
+    const rules = t.mock.method(bn.connector, 'instrument', unavailable);
+    const book = t.mock.method(bn.connector, 'quote', unavailable);
+    engine = open();
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'unwinding');
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '2');
+    assert.equal(rules.mock.callCount(), 0);
+    assert.equal(book.mock.callCount(), 0);
+    assert.equal(bn.placed.length, 0);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('冷重启时 Binance 换户、换模式、实返 UID 不符或原账缺证，均保留在途单', async t => {
+  const newUid = '11335577';
+  const cases = [
+    { name: '换 UID', binding: { ...BINANCE_BINDING, accountId: newUid } },
+    { name: '换模式', binding: { ...BINANCE_BINDING, accountMode: 'portfolio-margin' } },
+    { name: '配置相同但密钥属于另一 UID', binding: BINANCE_BINDING, returnedUid: newUid },
+    { name: '连续查无后验仓返回另一 UID', binding: BINANCE_BINDING, changedAtVerification: true },
+    { name: '旧委托无绑定', binding: BINANCE_BINDING, missingHedgeKey: true },
+    { name: '升级前的 v2 库', binding: BINANCE_BINDING, legacy: true },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-binance-binding-'));
+    const now = 1_800_000_000_000;
+    let queries = 0;
+    let accountReads = 0;
+    const bn = makeFakeBinance({ now: () => now, queryHook: () => { queries++; return null; } });
+    const connector: VenueConnector = { ...bn.connector, async account(...args) {
+      accountReads++;
+      const accountId = scenario.changedAtVerification && queries >= 2 ? newUid : scenario.returnedUid ?? args[0].accountId;
+      return { ...await bn.connector.account(...args), accountId };
+    } };
+    const cow = makeFakeCow();
+    const open = (binding: AccountBinding) => new ApyxExecEngine({ dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: cow.client, createRpcClient: () => makeFakeRpc({}),
+      binance: connector, binanceBinding: binding, now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = open(BINANCE_BINDING);
+    try {
+      await engine.setupWallet({ privateKey: TEST_PK });
+      const pos = heldApxPosition('orig', now);
+      engine.store.insertPosition({ ...pos, status: 'hedging', hedgedStrcQty: '0', hedgeAvgPrice: null });
+      engine.store.insertHedge({ clientOrderId: 'orig-id', positionId: pos.id,
+        binanceAccountKey: scenario.missingHedgeKey ? null : TEST_BINANCE_KEY,
+        mode: 'live', role: 'hedge', attempt: 1, symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '100', qty: '3.9', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown',
+        remoteId: null, sentAt: now - 60_000, ackAt: null, error: null });
+      if (scenario.legacy) {
+        engine.store.db.exec('ALTER TABLE apyx_positions DROP COLUMN binance_account_key');
+        engine.store.db.exec('ALTER TABLE apyx_hedges DROP COLUMN binance_account_key');
+        engine.store.db.exec('ALTER TABLE apyx_cow_orders DROP COLUMN binance_account_key');
+      }
+      engine.close();
+      engine = open(scenario.binding);
+      await engine.recoverOnBoot(new AbortController().signal);
+      assert.equal(engine.store.getHedge('orig-id')?.status, 'unknown');
+      assert.equal(engine.store.getPosition(pos.id)?.status, 'attention');
+      await assert.rejects(engine.start({ requestId: 'new-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: TEST_ADDR, confirmBinanceAccount: scenario.binding.accountId }, 's1'), /待人工核对/);
+      assert.equal(accountReads, scenario.changedAtVerification ? 2 : scenario.returnedUid ? 1 : 0);
+      assert.equal(queries, scenario.changedAtVerification ? 2 : 0);
+      assert.equal(bn.placed.length, 0);
+      assert.equal(cow.postCalls, 0);
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('停机期间 A 仓被平清，原 Binance UID 只余 B 仓时，恢复不得占用 B 仓平空', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-strc-adl-'));
+  const now = 1_800_000_000_000;
+  const bn = makeFakeBinance({ now: () => now, shortQty: '2' });
+  const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = open();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    const a = heldApxPosition('sold-A', now);
+    const b = heldApxPosition('held-B', now - 1000);
+    const sold = 25_642n * 10n ** 16n;
+    engine.store.insertPosition({ ...a, status: 'unwinding', apxSoldRaw: sold.toString(), exitUsdcRaw: '250000000' });
+    engine.store.insertPosition({ ...b, targetStrcQty: '2', hedgedStrcQty: '2' });
+    recordProvenBuy(engine, b.id, now - 1000);
+    recordClaimedOrder(engine, a.id, now, false, BigInt(a.entryUsdcRaw), BigInt(a.apxQtyRaw));
+    recordClaimedOrder(engine, a.id, now, true, sold, 250_000_000n);
+    engine.close();
+    engine = open();
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(engine.store.getPosition(a.id)?.status, 'attention');
+    assert.match(engine.store.getPosition(a.id)?.attentionReason ?? '', /空仓（2）与本模块账本（5.9）不一致/);
+    assert.equal(engine.store.getPosition(a.id)?.unwoundStrcQty, '0');
+    assert.equal(engine.store.getPosition(b.id)?.unwoundStrcQty, '0');
+    assert.equal(bn.placed.length, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('手动平空在取盘口时遇到外部多头，运行中的 tick 不签 CoW 买单', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-strc-quote-race-'));
+  let now = 1_800_000_000_000;
+  const state = { now: () => now, shortQty: '0', longQty: '0' };
+  const bn = makeFakeBinance(state);
+  const cow = makeFakeCow();
+  let pause = false;
+  let notifyRead!: () => void, release!: () => void;
+  const readStarted = new Promise<void>(resolve => { notifyRead = resolve; });
+  const proceed = new Promise<void>(resolve => { release = resolve; });
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, curveSell: 0.95 }),
+    binance: { ...bn.connector, async quote(...args) {
+      if (pause) { pause = false; notifyRead(); await proceed; }
+      return bn.connector.quote(...args);
+    } }, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => makeFakeRpc({}),
+    now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    await engine.start({ requestId: 'race-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+    await engine.tick();
+    const initialOrders = engine.store.listTrackingCowOrders('live');
+    assert.equal(initialOrders.length, 3);
+    engine.store.insertPosition(heldApxPosition('closing', now));
+    recordProvenBuy(engine, 'closing', now);
+    state.shortQty = '3.9';
+    pause = true;
+    const close = engine.unwindPosition({ requestId: 'race-close', positionId: 'closing', forceCloseShortOnly: true }, 's1');
+    await readStarted;
+    state.longQty = '1';
+    now += 60_000;
+    await engine.tick();
+    assert.equal(cow.postCalls, initialOrders.length);
+    assert.ok(initialOrders.every(o => engine.store.getCowOrder(o.orderUid)?.status === 'canceling'));
+    release();
+    await close;
+    assert.equal(bn.placed.length, 0);
+    assert.match(engine.store.getPosition('closing')?.attentionReason ?? '', /多头/);
+  } finally {
+    release();
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function checkLossDuringCowSubmit(lowerLimit: boolean): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-strc-risk-race-'));
+  const now = 1_800_000_000_000;
+  const state = { now: () => now, shortQty: '0', bid: '100', ask: '100.1' };
+  const bn = makeFakeBinance(state);
+  const cow = makeFakeCow();
+  let notifyPost!: () => void, release!: () => void;
+  const posted = new Promise<void>(resolve => { notifyPost = resolve; });
+  const proceed = new Promise<void>(resolve => { release = resolve; });
+  const engine = new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now, curveSell: 0.95 }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: { ...cow.client, async postOrder(...args) {
+      const result = await cow.client.postOrder(...args);
+      if (cow.postCalls === 1) { notifyPost(); await proceed; }
+      return result;
+    } }, createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    await engine.saveConfig({ requestId: 'loss-config', expectedRevision: 1, config: { ...DEFAULT_APYX_EXEC_CONFIG, maxDailyLossUsd: lowerLimit ? 100 : 50 } }, 's1');
+    await engine.start({ requestId: 'loss-start', mode: 'live', expectedRevision: 2,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+    if (lowerLimit) {
+      engine.store.insertPosition({ ...heldApxPosition('loss', now), status: 'closed', closedAt: now, realizedPnlUsd: -80 });
+    } else {
+      engine.store.insertPosition({ ...heldApxPosition('loss', now), hedgeAvgPrice: '80' });
+      recordProvenBuy(engine, 'loss', now);
+      state.shortQty = '3.9';
+    }
+    const tick = engine.tick();
+    await posted;
+    if (lowerLimit) {
+      await engine.saveConfig({ requestId: 'lower-loss', expectedRevision: 2, config: { ...DEFAULT_APYX_EXEC_CONFIG, maxDailyLossUsd: 50 } }, 's1');
+    } else {
+      await engine.unwindPosition({ requestId: 'loss-close', positionId: 'loss', forceCloseShortOnly: true }, 's1');
+    }
+    assert.ok(engine.store.getPosition('loss')!.realizedPnlUsd! < -50);
+    release();
+    await tick;
+    assert.equal(cow.postCalls, 1);
+    await engine.tick();
+    assert.match(engine.stateView().haltReason ?? '', /当日已实现亏损/);
+  } finally {
+    release();
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('首档 CoW 受理期间手动平空跨过日亏限额，后续档位不签发', () => checkLossDuringCowSubmit(false));
+test('首档 CoW 受理期间保存更低的日亏限额，后续档位按新设置停机', () => checkLossDuringCowSubmit(true));
+
+test('人工归档保留旧在途单及占用，凭原账户终态回执逐单结案后重启释放', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-strc-archive-'));
+  const now = Date.now() - 10_000;
+  const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+  const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: makeFakeCow().client,
+    createRpcClient: () => makeFakeRpc({}), now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = open();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    const pos = heldApxPosition('reviewed', now);
+    engine.store.insertPosition({ ...pos, status: 'attention', hedgedStrcQty: '2', hedgeAvgPrice: '105', hedgeFeeUsd: 0.099, binanceAccountKey: null });
+    engine.store.insertHedge({ clientOrderId: 'apx-reviewed', positionId: pos.id, binanceAccountKey: null,
+      mode: 'live', role: 'hedge', attempt: 1, symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false,
+      orderType: 'LIMIT_IOC', limitPrice: '100', qty: '3.9', filledQty: '2', avgPrice: '110', feeUsd: 0.099, status: 'unknown',
+      remoteId: '873462', sentAt: now - 10_000, ackAt: null, error: null });
+    engine.store.insertHedge({ ...engine.store.getHedge('apx-reviewed')!, clientOrderId: 'apx-sent', filledQty: '0',
+      avgPrice: null, feeUsd: null, remoteId: null });
+    engine.store.insertHedge({ ...engine.store.getHedge('apx-sent')!, clientOrderId: 'apx-market', role: 'unwind',
+      side: 'buy', reduceOnly: true, orderType: 'MARKET', limitPrice: null });
+    const order = { clientOrderId: 'apx-reviewed', orderId: '873462', symbol: 'STRCUSDT', side: 'SELL', positionSide: 'SHORT',
+      type: 'LIMIT', timeInForce: 'IOC', price: '100', origQty: '3.9', executedQty: '3', avgPrice: '110', cumQuote: '330',
+      status: 'CANCELED', time: now - 10_000, updateTime: now };
+    const payload = (data: { clientOrderId: string; [field: string]: unknown }, previous = data.clientOrderId === 'apx-reviewed'
+      ? { executedQty: '2', cumQuote: '220' } : null) => Buffer.from(JSON.stringify({
+      uid: BINANCE_BINDING.accountId, environment: 'mainnet', accountMode: 'standard', order: data,
+      ...(previous ? { previousFill: previous } : {}),
+    }));
+    assert.throws(() => settleArchivedHedge(engine.store, payload(order)), /已人工核实归档/);
+    await engine.dismissPosition({ requestId: 'archive', positionId: pos.id, note: '已凭双腿账户流水核清现场' }, 's1');
+    assert.equal(engine.busySymbols().has('STRCUSDT'), true);
+    await assert.rejects(engine.start({ requestId: 'still-blocked', mode: 'live', expectedRevision: 1, confirmWallet: TEST_ADDR,
+      confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1'), /在途 STRC/);
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...order, status: 'NEW' })));
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...order, orderId: '555' })));
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...order, time: now - 900_000 })));
+    assert.throws(() => settleArchivedHedge(engine.store, payload(order, null)));
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...order, cumQuote: '315', avgPrice: '105' })));
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...order, executedQty: '2', cumQuote: '202', avgPrice: '101' })));
+    const beforeAck = { ...order, clientOrderId: 'apx-sent', orderId: '873478', executedQty: '0', avgPrice: '0', cumQuote: '0' };
+    for (const mismatch of [{ type: 'MARKET' }, { timeInForce: 'GTC' }, { price: '101' }, { executedQty: '1', avgPrice: '90', cumQuote: '90' },
+      { avgPrice: '100' }, { cumQuote: '2' }, { updateTime: now * 1000 }]) {
+      assert.throws(() => settleArchivedHedge(engine.store, payload({ ...beforeAck, ...mismatch })));
+    }
+    assert.equal(engine.store.getHedge('apx-reviewed')?.status, 'unknown');
+    engine.close();
+    const receiptFile = join(dir, 'original-order.json');
+    writeFileSync(receiptFile, payload(order));
+    execFileSync(process.execPath, [fileURLToPath(new URL('../src/apyx/settle-archived-hedge.ts', import.meta.url)),
+      join(dir, 'apyx-exec.sqlite'), receiptFile], { stdio: 'pipe' });
+    engine = open();
+    settleArchivedHedge(engine.store, payload(order));
+    assert.equal(engine.store.getPosition(pos.id)?.hedgedStrcQty, '3');
+    assert.equal(engine.store.getPosition(pos.id)?.hedgeAvgPrice, '110');
+    assert.equal(engine.store.getPosition(pos.id)?.hedgeFeeUsd, 0.1485);
+    assert.equal(engine.store.getPosition(pos.id)?.status, 'closed');
+    assert.equal(engine.store.getHedge('apx-reviewed')?.status, 'partial');
+    assert.equal(engine.store.getHedge('apx-reviewed')?.binanceAccountKey, TEST_BINANCE_KEY);
+    assert.equal(JSON.parse(engine.store.getMeta('archived_strc_receipt:apx-reviewed')!).hedge.status, 'unknown');
+    assert.equal(engine.busySymbols().has('STRCUSDT'), true);
+    engine.store.saveHedgeAndAccruePosition({ ...engine.store.getHedge('apx-sent')!, filledQty: '1', avgPrice: '100' }, now);
+    assert.throws(() => settleArchivedHedge(engine.store, payload({ ...beforeAck, executedQty: '2', cumQuote: '200.5', avgPrice: '100.25' },
+      { executedQty: '1', cumQuote: '99.5' })));
+    settleArchivedHedge(engine.store, payload({ ...beforeAck, executedQty: '3', cumQuote: '301', avgPrice: '100.33333333' },
+      { executedQty: '1', cumQuote: '100' }));
+    assert.equal(engine.store.getPosition(pos.id)?.hedgeAvgPrice, '105.166666666666666667');
+    settleArchivedHedge(engine.store, payload({ ...order, clientOrderId: 'apx-market', orderId: '873490', side: 'BUY', type: 'MARKET',
+      timeInForce: 'GTC', price: '0', executedQty: '1', avgPrice: '99', cumQuote: '99' }));
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '1');
+    engine.store.saveHedgeAndAccruePosition({ ...engine.store.getHedge('apx-market')!, clientOrderId: 'apx-buy-ioc', status: 'unknown',
+      remoteId: '873491', orderType: 'LIMIT_IOC', limitPrice: '100', qty: '2', filledQty: '1', avgPrice: '100' }, now);
+    const buy = { ...order, clientOrderId: 'apx-buy-ioc', orderId: '873491', side: 'BUY', origQty: '2', executedQty: '2',
+      avgPrice: '99.75', cumQuote: '199.5', status: 'FILLED' };
+    assert.throws(() => settleArchivedHedge(engine.store, payload(buy, { executedQty: '1', cumQuote: '100.5' })));
+    settleArchivedHedge(engine.store, payload(buy, { executedQty: '1', cumQuote: '100' }));
+    assert.equal(engine.store.getPosition(pos.id)?.unwoundStrcQty, '3');
+    engine.close();
+    engine = open();
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(engine.busySymbols().has('STRCUSDT'), false);
+    await engine.start({ requestId: 'after-settlement', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId }, 's1');
+    assert.equal(bn.placed.length, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('旧仓位从唯一原买单恢复 owner，异 EOA、缺证或多笔候选均不能卖币', async t => {
+  for (const scenario of ['原钱包', '新钱包', '无买单', '两笔买单', '买单无对冲绑定']) await t.test(scenario, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-legacy-owner-'));
+    const now = 1_800_000_000_000;
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, shortQty: '3.9' });
+    const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      cowClient: cow.client, createRpcClient: () => makeFakeRpc({ apxBal: 500n * 10n ** 18n, apxAllow: 500n * 10n ** 18n }),
+      binance: bn.connector, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = open();
+    try {
+      await engine.setupWallet({ privateKey: scenario === '新钱包' ? OTHER_PK : TEST_PK });
+      const pos = heldApxPosition('legacy-owner', now);
+      engine.store.insertPosition({ ...pos, tradingAddress: null, binanceAccountKey: null });
+      if (scenario !== '无买单') recordClaimedOrder(engine, pos.id, now, false,
+        BigInt(pos.entryUsdcRaw), BigInt(pos.apxQtyRaw), scenario === '买单无对冲绑定' ? null : TEST_BINANCE_KEY);
+      if (scenario === '两笔买单') recordClaimedOrder(engine, pos.id, now + 1000, false, BigInt(pos.entryUsdcRaw), BigInt(pos.apxQtyRaw));
+      engine.close();
+      engine = open();
+      const exit = () => engine.unwindPosition({ requestId: 'legacy-exit', positionId: pos.id }, 's1');
+      if (scenario === '原钱包') {
+        await exit();
+        assert.equal(engine.store.listTrackingCowOrders('live')[0]?.owner, TEST_ADDR);
+        assert.equal(cow.postCalls, 1);
+      } else {
+        await assert.rejects(exit, /持仓所属交易钱包|唯一原买单|原 Binance 账户/);
+        assert.equal(cow.postCalls, 0);
+      }
+      const saved = engine.store.getPosition(pos.id)!;
+      const unique = scenario !== '两笔买单' && scenario !== '无买单';
+      assert.equal(saved.tradingAddress, unique ? TEST_ADDR : null);
+      assert.equal(saved.binanceAccountKey, unique && scenario !== '买单无对冲绑定' ? TEST_BINANCE_KEY : null);
+      if (!unique || scenario === '买单无对冲绑定') assert.equal(saved.status, 'attention');
+      assert.equal(bn.placed.length, 0);
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance 未知单 L039/L091 核验与 L205 隔离', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-exec-risk-'));
   let now = 1_800_000_000_000;
@@ -1276,11 +1922,11 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
     assert.match(engine.stateView().haltReason ?? '', /Capped CR 单轮骤降/);
 
     // 4) 未知对冲单在交易所账户发现实际空仓不符时，绝不判未创建，立即转 attention + halted（L039/L091）
-    bnState.placeHook = () => 'uncertain';
+    bnState.placeHook = () => { bnState.shortQty = '4.5'; return 'uncertain'; };
     bnState.queryHook = () => null;
-    bnState.shortQty = '4.5'; // 交易所实际上已成交但查单接口暂返 null
     const posId = '00000000-0000-4000-8000-000000000123';
     engine.store.insertPosition({
+      tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
       id: posId,
       mode: 'live',
       status: 'hedging',
@@ -1304,6 +1950,7 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
       updatedAt: now,
       attentionReason: null,
     });
+    recordProvenBuy(engine, posId, now);
     const hRes = await engine.hedger.hedgePosition(posId, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
     assert.equal(hRes.ok, false);
     assert.match(hRes.attentionReason ?? '', /不一致/);
@@ -1422,7 +2069,7 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
     now: () => now,
     bid: '100.00',
     ask: '100.10',
-    shortQty: '4.0',
+    shortQty: '5.9', // 已成交的开空 3.9，加另一仓尚待平的 2
     queryHook: undefined as ((o: OrderRequest) => OrderReport | null | 'read-failed') | undefined,
   };
   const fakeBn = makeFakeBinance(bnState);
@@ -1444,6 +2091,7 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
   // 1) 断点持仓 1：处于 hedging 且关联一笔已发往 Binance 的 inflight 对冲单（实际已成交 4.0）
   const pHedge = '00000000-0000-4000-8000-000000000201';
   prep.store.insertPosition({
+    tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
     id: pHedge, mode: 'live', status: 'hedging',
     apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
     entryUsdcRaw: '450000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -1452,6 +2100,7 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
     hedgeFeeUsd: 0, realizedPnlUsd: null, openedAt: now - 5_000, closedAt: null, updatedAt: now - 5_000, attentionReason: null,
   });
   prep.store.insertHedge({
+    binanceAccountKey: TEST_BINANCE_KEY,
     clientOrderId: 'apx-h1-boot000001', positionId: pHedge, mode: 'live', role: 'hedge', attempt: 1,
     symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC',
     limitPrice: '99.75', qty: '3.9', filledQty: '0', avgPrice: null, feeUsd: null, status: 'inflight',
@@ -1462,6 +2111,7 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
   const entryEvidence = seedLegacyBuy(prep, pHedge, now);
   const pUnwind = '00000000-0000-4000-8000-000000000202';
   prep.store.insertPosition({
+    tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
     id: pUnwind, mode: 'live', status: 'unwinding',
     apxQtyRaw: (250n * 10n ** 18n).toString(), apxSoldRaw: (250n * 10n ** 18n).toString(),
     entryUsdcRaw: '225000000', exitUsdcRaw: '245000000', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: 0.98,
@@ -1471,6 +2121,8 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
   });
 
   // 3) 远端孤儿 CoW open 买单
+  recordClaimedOrder(prep, pUnwind, now - 2_000, true, 250n * 10n ** 18n, 245_000_000n);
+  recordProvenBuy(prep, pUnwind, now);
   const orphan = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 180, 500_000_000n, 550n * 10n ** 18n);
   const orphanUid = orphan.uid;
   fakeCow.orders.set(orphan.uid, orphan);
@@ -1558,9 +2210,10 @@ test('R3 故障路径 B：Binance 非终态回执不双发、-1021 二次 before
     log: () => {},
   });
   try {
-    // 1) 非终态 NEW 回执 -> 不得归为 canceled 立刻重发，须经 query 核至终态仅发 1 单且账本准确
+    // 1) 首回执已有部分成交；查单数量随后两次增加，委托、仓位和通知均取同一笔累计均价。
     const p1 = '00000000-0000-4000-8000-000000000301';
     engine.store.insertPosition({
+      tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
       id: p1, mode: 'live', status: 'hedging',
       apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
       entryUsdcRaw: '450000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -1570,29 +2223,34 @@ test('R3 故障路径 B：Binance 非终态回执不双发、-1021 二次 before
     });
     bnState.placeHook = order => ({
       clientOrderId: order.clientOrderId, remoteId: 'bn-working-9', symbol: 'STRCUSDT', side: 'sell',
-      quantity: order.quantity, filledQuantity: '0', averagePrice: null, status: 'new', terminal: false, updatedAt: now,
+      quantity: order.quantity, filledQuantity: '1.5', averagePrice: '100.00', status: 'partially-filled', terminal: false, updatedAt: now,
     });
     bnState.queryHook = order => {
       queryCalls++;
       if (queryCalls === 1) {
         return {
           clientOrderId: order.clientOrderId, remoteId: 'bn-working-9', symbol: 'STRCUSDT', side: 'sell',
-          quantity: order.quantity, filledQuantity: '1.5', averagePrice: '100.00', status: 'partially-filled', terminal: false, updatedAt: now,
+          quantity: order.quantity, filledQuantity: '2', averagePrice: '105.00', status: 'partially-filled', terminal: false, updatedAt: now,
         };
       }
       return {
         clientOrderId: order.clientOrderId, remoteId: 'bn-working-9', symbol: 'STRCUSDT', side: 'sell',
-        quantity: order.quantity, filledQuantity: order.quantity, averagePrice: '100.00', status: 'filled', terminal: true, updatedAt: now,
+        quantity: order.quantity, filledQuantity: order.quantity, averagePrice: '110.00', status: 'filled', terminal: true, updatedAt: now,
       };
     };
+    recordProvenBuy(engine, p1, now);
     const r1 = await engine.hedger.hedgePosition(p1, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
     assert.equal(r1.ok, true);
+    assert.equal(r1.filledQty, '3.9');
+    assert.equal(r1.avgPrice, '110');
     assert.equal(fakeBn.placed.length, 1, '非终态回执严禁重复发新单造成双倍空仓');
     assert.equal(engine.store.getPosition(p1)?.hedgedStrcQty, '3.9');
+    assert.equal(engine.store.getPosition(p1)?.hedgeAvgPrice, '110');
 
     // 2) 折算量低于 minQty（0.1）且仓位完全未对冲（hedgedStrcQty=0）-> 严禁判 ok:true，须转 attention
     const pTiny = '00000000-0000-4000-8000-000000000302';
     engine.store.insertPosition({
+      tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
       id: pTiny, mode: 'live', status: 'hedging',
       apxQtyRaw: (5n * 10n ** 18n).toString(), apxSoldRaw: '0',
       entryUsdcRaw: '4500000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -1600,6 +2258,7 @@ test('R3 故障路径 B：Binance 非终态回执不双发、-1021 二次 before
       hedgedStrcQty: '0', unwoundStrcQty: '0', hedgeAvgPrice: null, unwindAvgPrice: null,
       hedgeFeeUsd: 0, realizedPnlUsd: null, openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
     });
+    recordProvenBuy(engine, pTiny, now);
     const rTiny = await engine.hedger.hedgePosition(pTiny, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
     assert.equal(rTiny.ok, false);
     assert.equal(engine.store.getPosition(pTiny)?.status, 'attention');
@@ -1607,6 +2266,7 @@ test('R3 故障路径 B：Binance 非终态回执不双发、-1021 二次 before
     // 3) unwindShort 5 轮通道：剩余 0.1 STRC（>= minQty 但 < $15）仍须转 attention，且 forceCloseShortOnly 不落 rejected
     const pUnwind = '00000000-0000-4000-8000-000000000303';
     engine.store.insertPosition({
+      tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
       id: pUnwind, mode: 'live', status: 'hedged',
       apxQtyRaw: (50n * 10n ** 18n).toString(), apxSoldRaw: '0',
       entryUsdcRaw: '45000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -1615,10 +2275,13 @@ test('R3 故障路径 B：Binance 非终态回执不双发、-1021 二次 before
       hedgeFeeUsd: 0, realizedPnlUsd: null, openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
     });
     let unwindCalls = 0;
+    recordProvenBuy(engine, pUnwind, now);
+    bnState.shortQty = '4.1'; // 前一仓 3.9，加本仓 0.2
     bnState.placeHook = order => {
       unwindCalls++;
       // 首轮只成 0.1，余下 4 轮均被拒（剩余 0.1 >= minQty 且约 $10 < $15）
       if (unwindCalls === 1) {
+        bnState.shortQty = '4.0';
         return {
           clientOrderId: order.clientOrderId, remoteId: 'bn-u1', symbol: 'STRCUSDT', side: 'buy',
           quantity: order.quantity, filledQuantity: '0.1', averagePrice: '100.10', status: 'canceled', terminal: true, updatedAt: now,
@@ -1864,6 +2527,7 @@ test('R3 故障路径 D/E/F/G：停机禁盲卖、L205 空仓归零检测、stat
     // 插入一笔已超时持仓，在 stopped 状态下 tick() 绝不能盲目挂退出卖单
     const pOld = '00000000-0000-4000-8000-000000000401';
     engine.store.insertPosition({
+      tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
       id: pOld, mode: 'live', status: 'hedged',
       apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
       entryUsdcRaw: '450000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -1871,6 +2535,7 @@ test('R3 故障路径 D/E/F/G：停机禁盲卖、L205 空仓归零检测、stat
       hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
       hedgeFeeUsd: 0, realizedPnlUsd: null, openedAt: now - 100 * 3_600_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
+    recordProvenBuy(engine, pOld, now);
     await engine.tick();
     assert.equal(fakeCow.postCalls, 0, 'stopped 状态且 feed 未就绪绝不自动发退出卖单');
 
@@ -1999,7 +2664,7 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
     now: () => now,
     bid: '100.00',
     ask: '100.10',
-    shortQty: '2.0',
+    shortQty: '0', // 已确认平空 2.0，原交易所空仓为零
     queryHook: (order: OrderRequest): OrderReport | null => order.clientOrderId === 'apx-u1-done000001' ? {
       clientOrderId: order.clientOrderId, remoteId: 'bn-u-done', symbol: 'STRCUSDT', side: 'buy',
       quantity: '2.0', filledQuantity: '2.0', averagePrice: '100.10', status: 'filled', terminal: true, updatedAt: now,
@@ -2021,6 +2686,7 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
 
   const pNaked = '00000000-0000-4000-8000-000000000501';
   prep.store.insertPosition({
+    tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
     id: pNaked, mode: 'live', status: 'hedging',
     apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
     entryUsdcRaw: '450000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null,
@@ -2033,6 +2699,7 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
   const entryEvidence = seedLegacyBuy(prep, pNaked, now);
   const pAlmostSold = '00000000-0000-4000-8000-000000000502';
   prep.store.insertPosition({
+    tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
     id: pAlmostSold, mode: 'live', status: 'unwinding',
     apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: (499n * 10n ** 18n).toString(),
     entryUsdcRaw: '450000000', exitUsdcRaw: '489000000', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: 0.98,
@@ -2041,11 +2708,14 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
     hedgeFeeUsd: 0.09, realizedPnlUsd: null, openedAt: now - 15_000, closedAt: null, updatedAt: now - 2_000, attentionReason: null,
   });
   prep.store.insertHedge({
+    binanceAccountKey: TEST_BINANCE_KEY,
     clientOrderId: 'apx-u1-done000001', positionId: pAlmostSold, mode: 'live', role: 'unwind', attempt: 1,
     symbol: 'STRCUSDT', side: 'buy', positionSide: 'short', reduceOnly: true, orderType: 'LIMIT_IOC',
     limitPrice: '100.25', qty: '2.0', filledQty: '0', avgPrice: null, feeUsd: null, status: 'inflight',
     remoteId: 'bn-u-done', sentAt: now - 1_500, ackAt: null, error: null,
   });
+  recordClaimedOrder(prep, pAlmostSold, now - 2_000, true, 499n * 10n ** 18n, 489_000_000n);
+  recordProvenBuy(prep, pAlmostSold, now);
   await prep.drain();
 
   const failingCow: CowClient = {
@@ -2592,7 +3262,8 @@ test('旧库的 FOK 部分回报保留原账，冷启动与已进入 Binance 队
     assert.equal(engine.store.getCowOrder(signed.uid)?.accountedApxRaw, recorded);
     assert.equal(bn.placed.length, 0);
     assert.match(engine.store.getPosition('legacy-no-buy-uid')?.attentionReason ?? '', /缺少.*CoW 买单/);
-    engine.store.insertPosition({ ...position, id: waitId });
+    engine.store.insertPosition({ ...position, id: waitId, tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY });
+    recordProvenBuy(engine, waitId, now);
     const result = await engine.hedger.hedgePosition(waitId, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
     assert.equal(result.ok, false);
     assert.equal(engine.store.getPosition(waitId)?.status, 'attention');
@@ -3021,7 +3692,7 @@ test('SQLite v1->v2 无损迁移、跨钱包订单/持仓隔离与 Vault HTTP/�
       hedge_fee_usd REAL NOT NULL, realized_pnl_usd REAL, opened_at INTEGER NOT NULL, closed_at INTEGER,
       updated_at INTEGER NOT NULL, attention_reason TEXT
     );
-    CREATE TABLE apyx_strc_hedges (
+    CREATE TABLE apyx_hedges (
       client_order_id TEXT PRIMARY KEY, position_id TEXT NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL,
       attempt INTEGER NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, position_side TEXT NOT NULL,
       reduce_only INTEGER NOT NULL, order_type TEXT NOT NULL, limit_price TEXT, qty TEXT NOT NULL,
@@ -3056,6 +3727,8 @@ test('SQLite v1->v2 无损迁移、跨钱包订单/持仓隔离与 Vault HTTP/�
       hedge_fee_usd, realized_pnl_usd, opened_at, closed_at, updated_at, attention_reason
     ) VALUES ('v1-pos-1', 'live', 'hedged', '1000000000000000000000', '0', '900000000', '0', 0.9, NULL, 0.99, 0.8, '8', '8', '0', '100', NULL, 1, NULL, ?, NULL, ?, NULL)
   `).run(now, now);
+  v1Db.prepare(`INSERT INTO apyx_hedges VALUES ('legacy-strc', 'v1-pos-1', 'live', 'hedge', 1, 'STRCUSDT', 'sell',
+    'short', 0, 'LIMIT_IOC', '100', '8', '0', NULL, NULL, 'inflight', NULL, ?, NULL, NULL)`).run(now);
   v1Db.close();
 
   const OP_PK = '0x3333333333333333333333333333333333333333333333333333333333333333';
@@ -3086,12 +3759,16 @@ test('SQLite v1->v2 无损迁移、跨钱包订单/持仓隔离与 Vault HTTP/�
   const migratedPos = engine.store.getPosition('v1-pos-1')!;
   assert.equal(migratedPos.walletMode, 'eoa');
   assert.equal(migratedPos.tradingAddress, null);
+  assert.equal(migratedPos.binanceAccountKey, null);
+  assert.equal(engine.store.getHedge('legacy-strc')?.binanceAccountKey, null);
 
   // 配置 Vault（模拟切换钱包）：禁止启动实盘且禁止用 Vault 卖出旧 EOA 持仓
   await engine.setupWallet({ mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: world.vaultAddress });
   await engine.recoverOnBoot(new AbortController().signal);
   assert.equal(engine.stateView().liveReady, false);
-  await assert.rejects(engine.unwindPosition({ requestId: 'cross-wallet-sell', positionId: 'v1-pos-1' }, 's1'), /所属交易钱包/);
+  assert.equal(engine.store.getHedge('legacy-strc')?.status, 'inflight');
+  assert.equal(bn.placed.length, 0);
+  await assert.rejects(engine.unwindPosition({ requestId: 'cross-wallet-sell', positionId: 'v1-pos-1' }, 's1'), /无法从唯一原买单确认持仓钱包/);
 
   // 3) HTTP + 只读令牌对新路由 /vault/owner-calldata、/vault/emergency-pause、/vault/invalidate-orders 鉴权与功能核验
   const harness = createHarness();
@@ -3371,12 +4048,14 @@ test('Red Team R1 回归 B：并发卖出互斥防双卖、recoverOnBoot 全量�
     }, 's1');
     const concPosId = 'conc-pos-vault-1';
     engine.store.insertPosition({
+      binanceAccountKey: TEST_BINANCE_KEY,
       id: concPosId, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
       status: 'hedged', apxQtyRaw: (1000n * 10n ** 18n).toString(), apxSoldRaw: '0', entryUsdcRaw: '900000000', exitUsdcRaw: '0',
       entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null, anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '8',
       hedgedStrcQty: '8', unwoundStrcQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsd: 1, realizedPnlUsd: null,
       openedAt: now - 10_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
+    recordProvenBuy(engine, concPosId, now);
     await world.mintApxToVault(1000n * 10n ** 18n);
     const sellCountBefore = [...cow.orders.values()].filter(o => o.sellToken === APYX_CONTRACTS.apxUsd.toLowerCase()).length;
     delayNextStateRead = true;
@@ -3394,12 +4073,14 @@ test('Red Team R1 回归 B：并发卖出互斥防双卖、recoverOnBoot 全量�
     // 微尘仓位（< 0.001 apxUSD）拦截卖出防除零失真
     const dustPosId = 'dust-pos-1';
     engine.store.insertPosition({
+      binanceAccountKey: TEST_BINANCE_KEY,
       id: dustPosId, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
       status: 'hedged', apxQtyRaw: '100000000000', apxSoldRaw: '0', entryUsdcRaw: '100', exitUsdcRaw: '0',
       entryAvgPriceUsd: 0.9, exitAvgPriceUsd: null, anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '0',
       hedgedStrcQty: '0', unwoundStrcQty: '0', hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsd: 0, realizedPnlUsd: null,
       openedAt: now - 5_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
+    recordProvenBuy(engine, dustPosId, now);
     await assert.rejects(engine.unwindPosition({ requestId: 'dust-sell-err', positionId: dustPosId }, 's1'), /微尘量/);
 
     // 3) 翻页测试：55 笔历史单中第 2 页（offset>=50）含已成交孤儿单 -> recoverOnBoot 必须发现建 attention 并停机
@@ -3953,6 +4634,7 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
     // 1) 在途 runRecoverOnBoot 挂起期间完成 setupWallet：旧恢复完成后 bootRecovered 仍须为 false，且 start('live') 必须重跑针对新钱包的 recoverOnBoot
     const closedPosId = 'epoch-closed-pos-1';
     engine.store.insertPosition({
+      binanceAccountKey: TEST_BINANCE_KEY,
       id: closedPosId, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
       status: 'closed', apxQtyRaw: (100n * 10n ** 18n).toString(), apxSoldRaw: (100n * 10n ** 18n).toString(),
       entryUsdcRaw: '90000000', exitUsdcRaw: '95000000', entryAvgPriceUsd: 0.9, exitAvgPriceUsd: 0.95,
@@ -3961,6 +4643,7 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
       openedAt: now - 10_000, closedAt: now - 5_000, updatedAt: now - 5_000, attentionReason: null,
     });
     engine.store.insertHedge({
+      binanceAccountKey: TEST_BINANCE_KEY,
       clientOrderId: 'hedge-stale-epoch-1', positionId: closedPosId, mode: 'live', role: 'hedge', attempt: 1,
       symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC', limitPrice: '100',
       qty: '0.8', filledQty: '0', avgPrice: null, feeUsd: null, status: 'inflight', remoteId: 'bn-stale-1',
@@ -4017,6 +4700,7 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
 
     // 2B) recoverOnBoot 等待方遇到 setupWallet 变更 walletEpoch 后应自动按新代次重跑收敛；随后 updateWalletRpc 后旧 RPC 晚到抛错绝不得污染 onchainError
     engine.store.insertHedge({
+      binanceAccountKey: TEST_BINANCE_KEY,
       clientOrderId: 'hedge-stale-epoch-2', positionId: closedPosId, mode: 'live', role: 'hedge', attempt: 1,
       symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC', limitPrice: '100',
       qty: '0.8', filledQty: '0', avgPrice: null, feeUsd: null, status: 'inflight', remoteId: 'bn-stale-2',

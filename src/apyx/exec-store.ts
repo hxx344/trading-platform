@@ -4,10 +4,11 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { PageCursor } from '../contracts.ts';
-import { add, cmp, isZero, mul, sub } from '../decimal.ts';
+import { cmp, fromUnits, sub, units } from '../decimal.ts';
 import { scaleBigInt } from './abi.ts';
-import { APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
 import type { ApyxReceiptSearch } from './wallet.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
+import { unpackCowOrderUid } from './cow-eip712.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
   isTrackingCowStatus,
@@ -120,13 +121,26 @@ export interface ClaimCowFillResult {
   deltaUsdcRaw: bigint;
 }
 
-function weightedAvgDec(prevQty: string, prevAvg: string | null, addQty: string, addAvg: string): string {
-  if (isZero(addQty)) return prevAvg ?? addAvg;
-  if (isZero(prevQty) || !prevAvg) return addAvg;
-  const total = add(prevQty, addQty);
-  const sum = add(mul(prevQty, prevAvg), mul(addQty, addAvg));
-  const val = Number(sum) / Number(total);
-  return Number.isFinite(val) ? val.toFixed(4) : addAvg;
+/** 核对本地已认领 FOK 的方向、原生数量与 UID 内的主体；成交最终性由 CoW 认领入口负责。 */
+function matchesClaimedFill(order: ApyxCowOrderRecord, pos: ApyxPositionRecord): boolean {
+  const buy = order.side === 'buy_apx';
+  try {
+    const uid = unpackCowOrderUid(order.orderUid);
+    const owner = order.owner.toLowerCase();
+    const sold = BigInt(order.executedSellRaw);
+    const bought = BigInt(order.executedBuyRaw);
+    return order.mode === 'live' && order.status === 'filled' && order.walletMode === pos.walletMode
+      && (!order.binanceAccountKey || !pos.binanceAccountKey || order.binanceAccountKey === pos.binanceAccountKey)
+      && uid.owner === owner && uid.validTo === order.validTo && (!pos.tradingAddress || pos.tradingAddress.toLowerCase() === owner)
+      && (pos.walletMode === 'vault' ? order.signingScheme === 'eip1271' && order.vaultAddress?.toLowerCase() === owner
+        && pos.vaultAddress?.toLowerCase() === owner : order.signingScheme === 'eip712' && order.vaultAddress === null)
+      && order.sellToken.toLowerCase() === (buy ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd).toLowerCase()
+      && order.buyToken.toLowerCase() === (buy ? APYX_CONTRACTS.apxUsd : APYX_CONTRACTS.usdc).toLowerCase()
+      && sold > 0n && sold === BigInt(order.sellAmountRaw) && BigInt(order.buyAmountRaw) > 0n && bought >= BigInt(order.buyAmountRaw)
+      && BigInt(order.accountedApxRaw) === (buy ? bought : sold);
+  } catch {
+    return false;
+  }
 }
 
 export class ApyxExecStore {
@@ -344,6 +358,9 @@ export class ApyxExecStore {
         CREATE INDEX IF NOT EXISTS idx_${kind}_proved_nonce ON ${table}(${sender}, nonce DESC)
         WHERE ${historicTerminal} AND receipt_recheck_at IS NULL`);
     }
+    this.ensureColumn('apyx_cow_orders', 'binance_account_key', 'TEXT');
+    this.ensureColumn('apyx_positions', 'binance_account_key', 'TEXT');
+    this.ensureColumn('apyx_hedges', 'binance_account_key', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
 
     if (version < APYX_EXEC_SCHEMA_VERSION) {
@@ -651,6 +668,7 @@ export class ApyxExecStore {
   private mapCowOrder(r: Record<string, unknown>): ApyxCowOrderRecord {
     return {
       orderUid: String(r.order_uid),
+      binanceAccountKey: r.binance_account_key as string | null,
       mode: r.mode as ApyxExecMode,
       walletMode: (r.wallet_mode === 'vault' ? 'vault' : 'eoa') as ApyxWalletMode,
       vaultAddress: r.vault_address === null || r.vault_address === undefined ? null : String(r.vault_address),
@@ -691,15 +709,15 @@ export class ApyxExecStore {
         order_uid, mode, wallet_mode, vault_address, signing_scheme, operator_address, vault_epoch,
         side, tier_index, position_id, owner, sell_token, buy_token,
         sell_amount_raw, buy_amount_raw, executed_sell_raw, executed_buy_raw, accounted_apx_raw,
-        limit_price_usd, anchor_cr_at_create, discount_pct, valid_to, status, created_at, updated_at, cancel_requested_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        limit_price_usd, anchor_cr_at_create, discount_pct, valid_to, status, created_at, updated_at, cancel_requested_at, error, binance_account_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(order_uid) DO NOTHING
     `).run(
       rec.orderUid, rec.mode, walletMode, vaultAddress, signingScheme, operatorAddress, vaultEpoch,
       rec.side, rec.tierIndex, rec.positionId, rec.owner, rec.sellToken, rec.buyToken,
       rec.sellAmountRaw, rec.buyAmountRaw, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
       rec.limitPriceUsd, rec.anchorCrAtCreate, rec.discountPct, rec.validTo, rec.status, rec.createdAt, rec.updatedAt,
-      rec.cancelRequestedAt, rec.error,
+      rec.cancelRequestedAt, rec.error, rec.binanceAccountKey ?? null,
     );
     return insert.changes === 1;
   }
@@ -719,7 +737,7 @@ export class ApyxExecStore {
       SELECT o.* FROM apyx_cow_orders o WHERE o.mode = 'live' AND o.finalized_anchor_hash IS NULL
         AND o.status IN ('canceled', 'expired', 'filled', 'rejected')
         AND (o.status <> 'rejected' OR o.archive_origin IS NOT NULL)
-        AND (o.status <> 'filled' OR EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = o.position_id AND p.status NOT IN ('closed', 'attention')))
+        AND (o.status <> 'filled' OR EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = o.position_id AND p.status <> 'closed'))
       ORDER BY o.updated_at, o.order_uid LIMIT ?
     `).all(limit);
     return rows.map(r => this.mapCowOrder(r));
@@ -739,12 +757,11 @@ export class ApyxExecStore {
     return !!this.db.prepare('SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND archive_origin IS NOT NULL').get(uid);
   }
 
-  hasFinalizedBuyFill(positionId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live' AND status = 'filled' AND finalized_anchor_hash IS NOT NULL LIMIT 1").get(positionId);
-  }
-
-  hasUnverifiedPositionFill(positionId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live' AND status = 'filled' AND finalized_anchor_hash IS NULL LIMIT 1").get(positionId);
+  positionFillState(pos: ApyxPositionRecord): 'verified' | 'pending' | 'missing' {
+    if (pos.mode !== 'live') return 'verified';
+    const pending = this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live' AND status = 'filled' AND finalized_anchor_hash IS NULL LIMIT 1").get(pos.id);
+    if (pending) return 'pending';
+    return this.originalBuyForPosition(pos, true) ? 'verified' : 'missing';
   }
 
   deferArchivedCowOrder(order: ApyxCowOrderRecord, now: number, reason: string): boolean {
@@ -844,6 +861,7 @@ export class ApyxExecStore {
         walletMode: claim.order.walletMode,
         vaultAddress: claim.order.vaultAddress,
         tradingAddress: claim.order.owner,
+        binanceAccountKey: claim.order.binanceAccountKey,
         status: 'hedging',
         apxQtyRaw: claim.deltaApxRaw.toString(),
         apxSoldRaw: '0',
@@ -879,10 +897,11 @@ export class ApyxExecStore {
     return this.tx(() => {
       const claim = this.claimCowFill(params, 'sell_apx');
       if (!claim) return null;
-      const pos = claim.order.positionId ? this.getPosition(claim.order.positionId) : null;
+      const pos = claim.order.positionId ? this.positionForExecution(claim.order.positionId) : null;
       if (!pos || (pos.status !== 'hedged' && pos.status !== 'unwinding')
           || pos.mode !== claim.order.mode || pos.walletMode !== claim.order.walletMode
-          || (pos.tradingAddress !== null && pos.tradingAddress.toLowerCase() !== claim.order.owner.toLowerCase())) {
+          || (pos.mode === 'live' && (pos.tradingAddress?.toLowerCase() !== claim.order.owner.toLowerCase()
+            || (claim.order.binanceAccountKey && claim.order.binanceAccountKey !== pos.binanceAccountKey)))) {
         throw new Error('CoW 卖单缺少对应交易主体的可退出持仓');
       }
 
@@ -894,6 +913,7 @@ export class ApyxExecStore {
       const exitAvg = soldNum > 0 ? Math.round((exitUsdcNum / soldNum) * 1e6) / 1e6 : claim.order.limitPriceUsd;
       const updatedPos: ApyxPositionRecord = {
         ...pos,
+        status: 'unwinding',
         apxSoldRaw: totalSoldApx.toString(),
         exitUsdcRaw: totalExitUsdc.toString(),
         exitAvgPriceUsd: exitAvg,
@@ -932,6 +952,7 @@ export class ApyxExecStore {
         this.insertPosition({
           id: params.positionId, mode: order.mode, walletMode: order.walletMode, vaultAddress: order.vaultAddress,
           tradingAddress: order.owner, status: 'attention', apxQtyRaw: apx.toString(), apxSoldRaw: isBuy ? '0' : apx.toString(),
+          binanceAccountKey: order.binanceAccountKey,
           entryUsdcRaw: isBuy ? usdc.toString() : '0', exitUsdcRaw: isBuy ? '0' : usdc.toString(),
           entryAvgPriceUsd: isBuy ? price : 0, exitAvgPriceUsd: !isBuy && fill ? price : null,
           anchorCrAtEntry: order.anchorCrAtCreate, hedgeRatio: params.hedgeRatio, targetStrcQty: '0',
@@ -955,6 +976,7 @@ export class ApyxExecStore {
   private mapPosition(r: Record<string, unknown>): ApyxPositionRecord {
     return {
       id: String(r.id),
+      binanceAccountKey: r.binance_account_key as string | null,
       mode: r.mode as ApyxExecMode,
       walletMode: (r.wallet_mode === 'vault' ? 'vault' : 'eoa') as ApyxWalletMode,
       vaultAddress: r.vault_address === null || r.vault_address === undefined ? null : String(r.vault_address),
@@ -991,13 +1013,13 @@ export class ApyxExecStore {
         id, mode, wallet_mode, vault_address, trading_address, status, apx_qty_raw, apx_sold_raw, entry_usdc_raw, exit_usdc_raw,
         entry_avg_price_usd, exit_avg_price_usd, anchor_cr_at_entry, hedge_ratio,
         target_strc_qty, hedged_strc_qty, unwound_strc_qty, hedge_avg_price, unwind_avg_price,
-        hedge_fee_usd, realized_pnl_usd, opened_at, closed_at, updated_at, attention_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hedge_fee_usd, realized_pnl_usd, opened_at, closed_at, updated_at, attention_reason, binance_account_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       pos.id, pos.mode, walletMode, vaultAddress, tradingAddress, pos.status, pos.apxQtyRaw, pos.apxSoldRaw, pos.entryUsdcRaw, pos.exitUsdcRaw,
       pos.entryAvgPriceUsd, pos.exitAvgPriceUsd, pos.anchorCrAtEntry, pos.hedgeRatio,
       pos.targetStrcQty, pos.hedgedStrcQty, pos.unwoundStrcQty, pos.hedgeAvgPrice, pos.unwindAvgPrice,
-      pos.hedgeFeeUsd, pos.realizedPnlUsd, pos.openedAt, pos.closedAt, pos.updatedAt, pos.attentionReason,
+      pos.hedgeFeeUsd, pos.realizedPnlUsd, pos.openedAt, pos.closedAt, pos.updatedAt, pos.attentionReason, pos.binanceAccountKey ?? null,
     );
   }
 
@@ -1020,6 +1042,43 @@ export class ApyxExecStore {
   getPosition(id: string): ApyxPositionRecord | null {
     const row = this.db.prepare('SELECT * FROM apyx_positions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return row ? this.mapPosition(row) : null;
+  }
+
+  private originalBuyForPosition(pos: ApyxPositionRecord, requireFinalized: boolean): ApyxCowOrderRecord | null {
+    const rows = this.db.prepare("SELECT * FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' LIMIT 2").all(pos.id);
+    if (rows.length !== 1 || (requireFinalized && (!rows[0]!.finalized_anchor_hash || !rows[0]!.finalized_block_hash))) return null;
+    const buy = this.mapCowOrder(rows[0]!);
+    if (buy.tierIndex === null || !matchesClaimedFill(buy, pos)
+        || BigInt(buy.executedBuyRaw) !== BigInt(pos.apxQtyRaw) || BigInt(buy.executedSellRaw) !== BigInt(pos.entryUsdcRaw)) return null;
+    return buy;
+  }
+
+  /** 签单时记录的账户归属可用于查证原单；发出新交易还须经 positionFillState 核实实际收付。 */
+  positionForExecution(id: string): ApyxPositionRecord | null {
+    const pos = this.getPosition(id);
+    if (!pos || pos.mode !== 'live' || (pos.tradingAddress && pos.binanceAccountKey)) return pos;
+    const buy = this.originalBuyForPosition(pos, false);
+    if (!buy) return pos;
+    const owner = pos.tradingAddress ?? buy.owner.toLowerCase();
+    const binding = pos.binanceAccountKey ?? buy.binanceAccountKey ?? null;
+    if (owner !== pos.tradingAddress || binding !== pos.binanceAccountKey) {
+      this.db.prepare('UPDATE apyx_positions SET trading_address = COALESCE(trading_address, ?), binance_account_key = COALESCE(binance_account_key, ?) WHERE id = ?')
+        .run(owner, binding, id);
+    }
+    return { ...pos, tradingAddress: owner, binanceAccountKey: binding };
+  }
+
+  hasConfirmedSellTotal(pos: ApyxPositionRecord): boolean {
+    const rows = this.db.prepare("SELECT * FROM apyx_cow_orders WHERE position_id = ? AND side = 'sell_apx' AND status = 'filled'").all(pos.id);
+    let sold = 0n, received = 0n;
+    for (const row of rows) {
+      const order = this.mapCowOrder(row);
+      if (!row.finalized_block_hash || !row.finalized_anchor_hash || !matchesClaimedFill(order, pos)) return false;
+      sold += BigInt(order.accountedApxRaw);
+      received += BigInt(order.executedBuyRaw);
+    }
+    const total = BigInt(pos.apxQtyRaw);
+    return total > 0n && sold === BigInt(pos.apxSoldRaw) && sold <= total && received === BigInt(pos.exitUsdcRaw);
   }
 
   listActivePositions(mode?: ApyxExecMode): ApyxPositionRecord[] {
@@ -1072,6 +1131,7 @@ export class ApyxExecStore {
   private mapHedge(r: Record<string, unknown>): ApyxHedgeRecord {
     return {
       clientOrderId: String(r.client_order_id),
+      binanceAccountKey: r.binance_account_key as string | null,
       positionId: String(r.position_id),
       mode: r.mode as ApyxExecMode,
       role: r.role as ApyxHedgeRecord['role'],
@@ -1098,30 +1158,32 @@ export class ApyxExecStore {
     this.db.prepare(`
       INSERT INTO apyx_hedges (
         client_order_id, position_id, mode, role, attempt, symbol, side, position_side, reduce_only,
-        order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error, binance_account_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,
       rec.positionSide, rec.reduceOnly ? 1 : 0, rec.orderType, rec.limitPrice, rec.qty, rec.filledQty,
-      rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error,
+      rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error, rec.binanceAccountKey ?? null,
     );
   }
 
   /** 发单前幂等落盘 inflight（兼容 Binance -1021 时钟校时后二次调用 beforeSend 刷新 sent_at）。 */
   upsertHedgeInflight(rec: ApyxHedgeRecord): void {
-    this.db.prepare(`
+    const saved = this.db.prepare(`
       INSERT INTO apyx_hedges (
         client_order_id, position_id, mode, role, attempt, symbol, side, position_side, reduce_only,
-        order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error, binance_account_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(client_order_id) DO UPDATE SET
         sent_at = excluded.sent_at
       WHERE apyx_hedges.status = 'inflight'
+        AND apyx_hedges.position_id = excluded.position_id AND apyx_hedges.binance_account_key IS excluded.binance_account_key
     `).run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,
       rec.positionSide, rec.reduceOnly ? 1 : 0, rec.orderType, rec.limitPrice, rec.qty, rec.filledQty,
-      rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error,
+      rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error, rec.binanceAccountKey ?? null,
     );
+    if (saved.changes !== 1) throw new Error('Binance 在途委托编号、状态或账户冲突，已阻止发送');
   }
 
   getHedge(clientOrderId: string): ApyxHedgeRecord | null {
@@ -1150,6 +1212,7 @@ export class ApyxExecStore {
       const saved: ApyxHedgeRecord = {
         ...rec,
         filledQty: nextFilled,
+        avgPrice: cmp(rec.filledQty, prevFilled) < 0 ? existing!.avgPrice : rec.avgPrice ?? existing?.avgPrice ?? null,
         feeUsd: nextFee,
       };
       if (existing) {
@@ -1163,27 +1226,19 @@ export class ApyxExecStore {
       if (cmp(deltaQty, '0') > 0 && saved.avgPrice) {
         const pos = this.getPosition(saved.positionId);
         if (pos) {
-          if (saved.role === 'hedge') {
-            const nextAvg = weightedAvgDec(pos.hedgedStrcQty, pos.hedgeAvgPrice, deltaQty, saved.avgPrice);
-            const nextHedged = add(pos.hedgedStrcQty, deltaQty);
-            this.updatePosition({
-              ...pos,
-              hedgedStrcQty: nextHedged,
-              hedgeAvgPrice: nextAvg,
-              hedgeFeeUsd: Math.round((pos.hedgeFeeUsd + deltaFee) * 10000) / 10000,
-              updatedAt: now,
-            });
-          } else {
-            const nextAvg = weightedAvgDec(pos.unwoundStrcQty, pos.unwindAvgPrice, deltaQty, saved.avgPrice);
-            const nextUnwound = add(pos.unwoundStrcQty, deltaQty);
-            this.updatePosition({
-              ...pos,
-              unwoundStrcQty: nextUnwound,
-              unwindAvgPrice: nextAvg,
-              hedgeFeeUsd: Math.round((pos.hedgeFeeUsd + deltaFee) * 10000) / 10000,
-              updatedAt: now,
-            });
+          const unwind = saved.role === 'unwind';
+          const prior = units(unwind ? pos.unwoundStrcQty : pos.hedgedStrcQty);
+          const priorAvg = unwind ? pos.unwindAvgPrice : pos.hedgeAvgPrice;
+          if ((prior > 0n && !priorAvg) || units(prevFilled) > prior || (units(prevFilled) > 0n && !existing?.avgPrice)) {
+            throw new Error('STRC 累计回报缺少先前成交账，须人工核对');
           }
+          const total = prior + units(deltaQty);
+          const orderValueDelta = units(nextFilled) * units(saved.avgPrice) - units(prevFilled) * units(existing?.avgPrice ?? '0');
+          if (orderValueDelta <= 0n) throw new Error('STRC 新增成交量与累计成交额冲突，须人工核对');
+          const average = fromUnits((prior * units(priorAvg ?? '0') + orderValueDelta + total / 2n) / total);
+          this.updatePosition({ ...pos, ...(unwind ? { unwoundStrcQty: fromUnits(total), unwindAvgPrice: average }
+            : { hedgedStrcQty: fromUnits(total), hedgeAvgPrice: average }),
+            hedgeFeeUsd: Math.round((pos.hedgeFeeUsd + deltaFee) * 10000) / 10000, updatedAt: now });
         }
       }
       return { hedge: saved, deltaQty };

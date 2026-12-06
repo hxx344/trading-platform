@@ -17,7 +17,7 @@ import { createOptionsAiService } from '../src/options/ai-service.ts';
 import { DEFAULT_AI_SETTINGS } from '../src/options/ai-schema.ts';
 import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../src/options/ai-store.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
-import { optionsViews } from '../src/service/options.ts';
+import { endedUnfilled, optionsViews } from '../src/service/options.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
@@ -47,6 +47,7 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
   const optStore = openOptionsStore(join(dir, 'options.sqlite'));
   const aiStore = openOptionsAiStore(join(dir, OPTIONS_AI_DATABASE), { defaultQty: '0.1' });
   let aiRef: ReturnType<typeof createOptionsAiService> | null = null;
+  const finishedWith: string[] = [];
   const engine = createOptionsEngine({
     client,
     market,
@@ -59,7 +60,7 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
       if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
       else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
     },
-    onTaskFinished: task => { if (task.status === 'failed' || task.status === 'stopped') aiRef?.reopenUnfilled(task.id); },
+    onTaskFinished: task => { finishedWith.push(task.status); if (endedUnfilled(task)) aiRef?.reopenUnfilled(task.id); },
     sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
     pollMs: 20,
     sampleMs: 40,
@@ -221,6 +222,9 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
     const matched = afterView.proposals.find(p => p.id === proposalId)!;
     assert.equal(matched.status, 'executed');
     assert.equal(matched.taskId, taskId);
+    // The end-of-task hook ran for both tasks; only an end state without any fill hands a proposal back.
+    assert.deepEqual(finishedWith, ['failed', 'completed']);
+    assert.deepEqual((['accepted', 'running', 'stopping', 'recovering', 'recovery_needed', 'completed', 'partial', 'stopped', 'failed'] as const).filter(status => endedUnfilled({ status })), ['stopped', 'failed']);
   } finally {
     await new Promise(resolve => server.close(resolve));
     await ai.close();

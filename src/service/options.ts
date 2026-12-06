@@ -109,7 +109,7 @@ export async function prepareOptions(config: OptionsConfig, credentials: LiveCre
 }
 
 /** failed and stopped are the engine's end states for a task none of whose orders filled (see finishTask). */
-const endedUnfilled = (task: Task): boolean => task.status === 'failed' || task.status === 'stopped';
+export const endedUnfilled = (task: Pick<Task, 'status'>): boolean => task.status === 'failed' || task.status === 'stopped';
 
 export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
   const { config } = runtime;

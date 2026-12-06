@@ -1381,7 +1381,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     checkStop(task);
   }
 
-  /** Reserves a leg's price against the confirmed net limit (fees included, worst price per leg, never relaxed). */
+  /** Reserves a leg's price against the confirmed net limit: worst price per leg, never relaxed; fees estimated at the confirmed index. */
   function reserveNet(task: Task, symbol: string, price: number | null): void {
     if (task.netBlocked) throw new Error('组合净价已超出确认的限制');
     if (price === null) return;

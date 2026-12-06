@@ -245,6 +245,21 @@ test('服务端风控拦截无效提案、wait/hold 不发飞书、乐观锁防�
       () => env.service.saveSettings({ expectedRevision: rev0, ...DEFAULT_AI_SETTINGS, intervalMinutes: 120 }),
       refused(409, 'config_changed'),
     );
+
+    // 4) A newer analysis that came out invalid never replaced the executed proposal: an unfilled task still reopens it
+    nextOutput = validCrossExpiryOutput();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const executedId = env.service.view().latest!.proposal.id;
+    assert.equal(env.service.view().latest!.proposal.status, 'active');
+    env.service.markExecuted(executedId, 'task-a');
+    nextOutput = validCrossExpiryOutput({ legs: [{ symbol: 'BTC-99DEC29-999000-C', side: 'Buy', qty: '0.1', rationale: '不存在合约' }] });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.deepEqual(env.service.view().proposals.slice(0, 2).map(p => p.status), ['invalid', 'executed']);
+    env.service.reopenUnfilled('task-a');
+    assert.equal(env.service.view().proposals.find(p => p.id === executedId)!.status, 'active');
+    assert.equal(env.service.view().latest!.proposal.id, executedId);
   } finally {
     await env.dispose();
   }

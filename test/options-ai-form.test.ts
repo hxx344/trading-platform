@@ -138,10 +138,16 @@ test('aiSettingsToDraft 与 parseAiSettingsDraft：校验范围、上限与非�
 });
 
 test('formatPlanLimit、负净收入 startBody（含 Unicode 负号）与同行权价跨式 payoffCurve', () => {
-  assert.equal(formatPlanLimit(-5e-7), '0');
-  assert.equal(formatPlanLimit(0), '0');
-  assert.equal(formatPlanLimit(-1500.25), '-1500.25');
-  assert.equal(formatPlanLimit(null), '');
+  assert.equal(formatPlanLimit(0, 'open'), '0');
+  assert.equal(formatPlanLimit(-1500.25, 'open'), '-1500.25');
+  assert.equal(formatPlanLimit(null, 'open'), '');
+  // The default never ends up stricter than the plan's own estimate: income rounds down, cost rounds up.
+  assert.equal(formatPlanLimit(-193.90084, 'open'), '-193.9009');
+  assert.equal(formatPlanLimit(98.12346, 'open'), '98.1234');
+  assert.equal(formatPlanLimit(-5e-7, 'open'), '-0.0001');
+  assert.equal(formatPlanLimit(40.00001, 'close'), '40.0001');
+  assert.equal(formatPlanLimit(-5.00009, 'close'), '-5');
+  assert.equal(formatPlanLimit(5e-7, 'close'), '0.0001');
 
   const aiPlan: Plan = {
     planId: 'a'.repeat(32),
@@ -165,9 +171,9 @@ test('formatPlanLimit、负净收入 startBody（含 Unicode 负号）与同行�
   const negOk = startBody(aiPlan, 'req-ai-0001', '−450.5');
   assert.ok('body' in negOk);
   if ('body' in negOk) assert.equal(negOk.body.minNetIncomeUsd, -450.5);
-  const tinyDefault = startBody({ ...aiPlan, minNetIncomeUsd: -5e-7 }, 'req-ai-0002', formatPlanLimit(-5e-7));
+  const tinyDefault = startBody({ ...aiPlan, minNetIncomeUsd: -5e-7 }, 'req-ai-0002', formatPlanLimit(-5e-7, 'open'));
   assert.ok('body' in tinyDefault);
-  if ('body' in tinyDefault) assert.equal(tinyDefault.body.minNetIncomeUsd, 0);
+  if ('body' in tinyDefault) assert.equal(tinyDefault.body.minNetIncomeUsd, -0.0001);
 
   // Same-strike straddle (2 legs at 100,000) must span ±8%+ and find 2 breakevens
   const straddle = payoffCurve({

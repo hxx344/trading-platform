@@ -318,7 +318,7 @@ function PlanDialog({ plan, error, sending, pending, fallback, onClose, onSubmit
   }, [plan]);
   useEffect(() => {
     if (!plan) { setConfirmedPlanId(null); return; }
-    setLimit(formatPlanLimit(planLimit(plan)));
+    setLimit(formatPlanLimit(planLimit(plan), plan.operation));
     setConfirmedPlanId(null);
     setDeadline(Date.now() + Math.max(0, plan.expiresAt - plan.createdAt));
     setNow(Date.now());

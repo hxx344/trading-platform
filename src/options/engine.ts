@@ -161,6 +161,8 @@ export interface EngineOptions {
   client: OptionsClient; market: OptionMarket; store: OptionsStore; uid: string; settings: EngineSettings;
   now?: () => number; log?: (line: string) => void; notify?: (text: string) => void;
   onTaskAccepted?: (task: Task) => void;
+  /** Called once a task reaches an end state (never while it still needs reconciling), after that state is saved. */
+  onTaskFinished?: (task: Task) => void;
   /** Re-validates an ai_custom proposal status and returns latest AI risk limits right before live admission (L091). */
   recheckCustomProposal?: (proposalId: string) => { customLimits?: CustomRiskLimits };
   sleep?: (ms: number) => Promise<void>; pollMs?: number; sampleMs?: number; newId?: () => string;
@@ -223,7 +225,7 @@ function restore(raw: unknown, uid: string): OptionsState {
   return value as OptionsState;
 }
 
-export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, recheckCustomProposal, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
+export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, onTaskFinished, recheckCustomProposal, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
   const state = restore(store.load(), uid);
   const plans = new Map<string, SavedPlan>();
   const workers = new Map<string, Promise<void>>();
@@ -1387,8 +1389,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const proposed = structuredClone(task.netLegs), leg = proposed[symbol]!;
     leg.priceBound = leg.side === 'Buy' ? Math.max(price, leg.priceBound) : Math.min(price, leg.priceBound);
     leg.feePriceCeiling = Math.max(price, leg.feePriceCeiling ?? leg.referencePrice);
+    // The fee stays estimated at the index the limit was confirmed at: the limit guards the prices sent, and an index
+    // that merely rose since the plan must not breach a limit those prices still meet. Rates only ever tighten.
     const current = feeContext();
-    const context: FeeContext = { index: Math.max(task.feeContext.index, current.index), feeRate: Math.max(task.feeContext.feeRate, current.feeRate), feeCapPct: Math.max(task.feeContext.feeCapPct, current.feeCapPct) };
+    const context: FeeContext = { index: task.feeContext.index, feeRate: Math.max(task.feeContext.feeRate, current.feeRate), feeCapPct: Math.max(task.feeContext.feeCapPct, current.feeCapPct) };
     const { gross, fee, net } = netEstimate(proposed, context);
     const breached = task.type === 'open' ? net < task.minNetIncomeUsd! - EPSILON : -net > task.maxNetCostUsd! + EPSILON;
     if (breached) { task.netBlocked = true; save(); throw new Error('组合价格（含估算手续费）超出确认的净价限制'); }
@@ -1884,6 +1888,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (error) task.error = error;
     save();
     announce(task);
+    if (!isActive(task.status)) try { onTaskFinished?.(task); } catch (failure) { log(`期权任务结束回调失败：${describe(failure)}`); }
   }
 
   /** One Feishu message per task and status: accepted, needs a human, and each end state. */

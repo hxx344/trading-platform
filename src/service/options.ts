@@ -108,10 +108,13 @@ export async function prepareOptions(config: OptionsConfig, credentials: LiveCre
   } catch (error) { locks.release(); throw error; }
 }
 
-export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
+/** failed and stopped are the engine's end states for a task none of whose orders filled (see finishTask). */
+const endedUnfilled = (task: Task): boolean => task.status === 'failed' || task.status === 'stopped';
+
+export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
   const { config } = runtime;
   return createOptionsEngine({
-    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}),
+    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(onTaskFinished ? { onTaskFinished } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}),
     settings: {
       maxRiskUsd: config.limits.maxRiskUsd, maxMarginUsd: config.limits.maxMarginUsd, legQty: config.legQty, strategyMode: config.strategyMode,
       orderTimeoutMs: config.orderTimeoutSeconds * 1000, estimates: { ...DEFAULT_ESTIMATES, feeRate: config.feeRate, marginBufferPct: config.marginBufferPct, marginMode: config.marginMode },
@@ -354,6 +357,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
                 if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
                 else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
               },
+              onTaskFinished: task => { if (endedUnfilled(task)) aiRef?.reopenUnfilled(task.id); },
               recheckCustomProposal: proposalId => {
                 if (!aiRef) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
                 return aiRef.resolveOpenProposal(proposalId);
@@ -376,6 +380,8 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
             log,
             ...(now ? { now } : {}),
           });
+          // A task that ended while the AI service was not up yet (a restart's reconciliation) is caught up here.
+          for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) aiRef.reopenUnfilled(task.id);
           views = optionsViews(engine, aiRef);
         } catch (error) {
           try { aiStore?.close(); } catch { /* best effort */ }

@@ -59,6 +59,7 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
       if (task.type === 'open' && task.aiProposalId) aiRef?.markExecuted(task.aiProposalId, task.id);
       else if (task.type === 'close') aiRef?.markCloseExecuted(task.id);
     },
+    onTaskFinished: task => { if (task.status === 'failed' || task.status === 'stopped') aiRef?.reopenUnfilled(task.id); },
     sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
     pollMs: 20,
     sampleMs: 40,
@@ -184,6 +185,20 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
       customLegs: [{ symbol: FAR_CALL, side: 'Sell', qty: '99' }],
     });
     assert.equal(forged.status, 400);
+
+    // 6b) A confirmed task that ends without a fill (net limit refused before any order) hands the proposal back:
+    // executed -> active again, so step 7 can bring the same proposal into a new plan.
+    const failedPlan = await (await post('/api/options/plans', { operation: 'open', mode: 'ai_custom', proposalId })).json() as { planId: string; estimatedNetUsd: number };
+    const failedRes = await post('/api/options/tasks', { planId: failedPlan.planId, requestId: 'http-ai-manual-00', confirmLive: true, minNetIncomeUsd: failedPlan.estimatedNetUsd + 1_000 });
+    assert.equal(failedRes.status, 200);
+    const failedTask = (await failedRes.json() as { taskId: string }).taskId;
+    await until(() => engine.state().tasks[failedTask]?.status === 'failed');
+    assert.equal(fake.calls.filter(c => c.path === '/v5/order/create').length, 0);
+    const reopened = await (await get('/api/options/ai')).json() as { latest: { proposal: { id: string; status: string; taskId: string | null }; live: { executable: boolean; blockers: string[] } } };
+    assert.equal(reopened.latest.proposal.id, proposalId);
+    assert.equal(reopened.latest.proposal.status, 'active');
+    assert.equal(reopened.latest.proposal.taskId, null);
+    assert.deepEqual(reopened.latest.live.blockers, []);
 
     // 7) Build server-verified plan from proposalId -> submit manual confirmation task -> executes buy-before-sell
     const planRes = await post('/api/options/plans', { operation: 'open', mode: 'ai_custom', proposalId });

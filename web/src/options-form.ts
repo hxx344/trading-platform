@@ -82,10 +82,14 @@ export function startBody(plan: Plan, requestId: string, limitText: string): { b
   return { body };
 }
 export const planLimit = (plan: Plan): number | null => plan.operation === 'open' ? plan.minNetIncomeUsd : plan.maxNetCostUsd;
-/** Formats a numeric net limit without scientific notation (e.g. -5e-7 -> "0") so startBody always accepts untouched defaults. */
-export function formatPlanLimit(value: number | null): string {
+/**
+ * Formats a numeric net limit to 4 decimals without scientific notation, so startBody always accepts untouched defaults.
+ * Rounds away from the plan's own estimate (an opening's lowest income down, a closing's highest cost up): a default
+ * rounded the other way is stricter than the plan it came from and the engine refuses the first order.
+ */
+export function formatPlanLimit(value: number | null, operation: Plan['operation']): string {
   if (value === null || !Number.isFinite(value)) return '';
-  const rounded = Math.abs(value) < 5e-5 ? 0 : value;
+  const rounded = (operation === 'open' ? Math.floor(value * 10_000) : Math.ceil(value * 10_000)) / 10_000;
   const fixed = rounded.toFixed(4).replace(/\.?0+$/, '');
   return fixed === '-0' ? '0' : fixed;
 }

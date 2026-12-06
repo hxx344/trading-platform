@@ -586,6 +586,21 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     updateMemoryWith(updated, `用户已手动确认执行（任务 ${taskId}）`);
   }
 
+  /**
+   * A task that ended without a single fill never used its proposal: the proposal becomes active again so the user can
+   * bring it into a new plan. Only the newest proposal is reopened (a later analysis replaces it), and its expiry and
+   * the live re-evaluation still apply. The caller vouches that the task ended failed or stopped with nothing filled.
+   */
+  function reopenUnfilled(taskId: string): void {
+    if (!store.available) return;
+    const record = store.listProposals(1)[0];
+    if (!record || record.status !== 'executed' || record.taskId !== taskId) return;
+    const updated: AiProposalRecord = { ...record, status: 'active', taskId: null, executedAt: null };
+    if (!safeStoreWrite('提案恢复可执行', () => store.saveProposal(updated))) return;
+    updateMemoryWith(updated, `任务 ${taskId} 未成交即结束，提案恢复为可重新带入下单`);
+    log(`期权 AI 提案 ${record.id}：任务 ${taskId} 未成交即结束，已恢复为可执行`);
+  }
+
   /** Marks an active close proposal as executed when the user confirms a manual close task. */
   function markCloseExecuted(taskId: string): void {
     if (!store.available) return;
@@ -679,6 +694,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     resolveOpenProposal,
     markExecuted,
     markCloseExecuted,
+    reopenUnfilled,
     tick,
     abort,
     close,

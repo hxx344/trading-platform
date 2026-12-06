@@ -830,6 +830,23 @@ test('期权：净价限制突破后不再下单、已挂单撤销，任务失�
   } finally { s.dispose(); }
 });
 
+test('期权：计划确认后指数上涨、盘口不变，默认净价限制不拦单（手续费按确认时的指数估算）', async () => {
+  const s = setup();
+  try {
+    const plan = await s.engine.createPlan({ operation: 'open' });
+    const quotes = plan.legs.map(leg => s.fake.quote(leg.symbol).bid1Price + '/' + s.fake.quote(leg.symbol).ask1Price);
+    s.fake.index += 4; // Raises feeRate x index on the short legs; too small to move any quote.
+    assert.deepEqual(plan.legs.map(leg => s.fake.quote(leg.symbol).bid1Price + '/' + s.fake.quote(leg.symbol).ask1Price), quotes);
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'req-net-0002', confirmLive: true });
+    await finished(s, started.taskId);
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed');
+    assert.equal(task.netBlocked, false);
+    assert.equal(task.feeContext.index, 100_000);
+    assert.ok(Math.abs(task.reserved!.netUsd - plan.estimatedNetUsd) < 1e-9);
+  } finally { s.dispose(); }
+});
+
 test('期权：风险超上限时拒绝计划；卖出宽跨保证金超上限同样拒绝', async () => {
   const condor = setup({ maxRiskUsd: 1_000 });
   try { await assert.rejects(condor.engine.createPlan({ operation: 'open' }), refused('risk_limit')); } finally { condor.dispose(); }

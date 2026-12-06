@@ -192,6 +192,21 @@ test('手动刷新单飞锁、冷却、L202 按 runId 精确中止，以及正�
     assert.equal(afterExec.status, 'executed');
     assert.equal(afterExec.taskId, 'task-999');
     assert.match(env.service.view().memory.recent[0]!.outcomeNote!, /task-999/);
+
+    // A task that ended unfilled reopens only the proposal it was marked with, and only while that is the newest one
+    env.service.reopenUnfilled('task-000');
+    assert.equal(env.service.view().proposals.find(p => p.id === activeId)!.status, 'executed');
+    env.service.reopenUnfilled('task-999');
+    const reopened = env.service.view().proposals.find(p => p.id === activeId)!;
+    assert.deepEqual([reopened.status, reopened.taskId, reopened.executedAt], ['active', null, null]);
+    assert.equal(env.service.resolveOpenProposal(activeId).proposalId, activeId);
+    env.service.markExecuted(activeId, 'task-1000');
+    env.advance(20_000);
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    env.service.reopenUnfilled('task-1000');
+    assert.equal(env.service.view().proposals.find(p => p.id === activeId)!.status, 'executed', '已有更新的提案时不恢复旧提案');
   } finally {
     await env.dispose();
   }

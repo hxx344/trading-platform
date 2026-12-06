@@ -401,6 +401,25 @@ test('只读令牌：生成与吊销只接受会话与请求标记；令牌文�
   } finally { await s.close(); }
 });
 
+test('打码：DEX 自编号在字段、待核对事件和服务日志使用同一别名，保留运行序号与金额', () => {
+  const seen = new Map<string, string>(), redact = createRedactor(Buffer.alloc(32, 7), (alias, original) => seen.set(alias, original));
+  const id = 2 ** 46 + 5, hex = '0X' + id.toString(16).toUpperCase().padStart(32, '0'), hash = 'ada0fa67cb648000';
+  const probe = redact({ clientId: id, cloid: hex, client_order_indexes: [id], seq: 5, marketId: 11, quantity: 1.25, accountHash: hash },
+    '/api/varlighter/order-bench') as { clientId: string; accountHash: string };
+  assert.match(probe.clientId, /^acct-[0-9a-f]{8}$/);
+  assert.equal(seen.get(probe.clientId), String(id));
+  assert.deepEqual(probe, { clientId: probe.clientId, cloid: probe.clientId, client_order_indexes: [probe.clientId], seq: 5, marketId: 11, quantity: 1.25, accountHash: probe.accountHash });
+  const diagnostic = `第 5 笔 seq=5 clientId=${id} ${hex}，遗留未决单 #${id}，订单 ${id}，原账户指纹 ${hash}`;
+  assert.deepEqual(redact({ text: diagnostic }, '/api/logs'),
+    { text: `第 5 笔 seq=5 clientId=${probe.clientId} ${probe.clientId}，遗留未决单 #${probe.clientId}，订单 ${probe.clientId}，原账户指纹 ${probe.accountHash}` });
+  assert.deepEqual(redact({ key: 'orderbench:pending:' + id, reasons: ['待核对起号 ' + id] }, '/api/varlighter/state'),
+    { key: 'orderbench:pending:' + probe.clientId, reasons: ['待核对起号 ' + probe.clientId] });
+  const direct = redact({ fills: [{ oid: id, cloid: null }] }, '/api/varlighter/entropy-cost');
+  assert.deepEqual(direct, { fills: [{ oid: probe.clientId, cloid: null }] });
+  const article = { link: 'https://news.invalid/item/' + hex + '?clientId=15', marketId: 23, seq: 15 };
+  assert.deepEqual(redact(article, '/api/news'), article);
+});
+
 test('打码：字段名不分大小写与下划线；地址类字段里的地址与别处同一别名；数组逐项处理，对象按普通对象处理', () => {
   const seen = new Map<string, string>();
   const redact = createRedactor(Buffer.alloc(32, 7), (alias, original) => seen.set(alias, original));

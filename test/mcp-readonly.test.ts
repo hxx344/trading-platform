@@ -1287,10 +1287,12 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     const telText = telRes.result!.content[0]!.text;
     assert.doesNotMatch(telText, /https?:\/\/|10\.0\.0\.9/);
     assert.ok(!telText.includes(ADDRESS));
-    const tel = JSON.parse(telText) as { hours: number; ordersTotal: number; orders: { clientId: number }[] };
+    const tel = JSON.parse(telText) as { hours: number; ordersTotal: number; orders: { clientId: string }[] };
     assert.equal(tel.hours, 24);
     assert.equal(tel.ordersTotal, 1);
-    assert.equal(tel.orders[0]?.clientId, 2 ** 45 + 99);
+    assert.ok(sessionText.includes(String(2 ** 45 + 99)));
+    assert.ok(!telText.includes(String(2 ** 45 + 99)));
+    assert.match(tel.orders[0]!.clientId, /^acct-[0-9a-f]{8}$/);
 
     const profitRes = await call(get, 'varlighter', { view: 'scalp_profit', hours: 168, points: 10 });
     assert.equal(profitRes.result?.isError, undefined, profitRes.result?.content[0]?.text);

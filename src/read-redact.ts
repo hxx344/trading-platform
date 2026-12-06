@@ -17,8 +17,8 @@ export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   // Exchange accounts: ids, uids (Gate `user_id`, CrossEx `accountUid`), the ***last4 forms (`account`, `mainAccountId`).
   // An object under one of these names (CrossEx `live.account`) is walked like any other.
   'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
-  // Hyperliquid accepts a 16-byte client order reference in fills and order probes.
-  'cloid',
+  // DEX fills and pending probes can contain a 16-byte client order reference and an account fingerprint.
+  'cloid', 'accounthash',
   // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, Ondo `hint`), monitor login, RPC host, URLs.
   'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'url',
 ]);
@@ -30,7 +30,11 @@ export const identifierField = (name: string): boolean => IDENTIFIER_FIELDS.has(
 // By value, anywhere in a string: 0x hex of 40+ digits (an address, a hash, a signature); a masked id `***1234`; and a
 // number of 5+ digits right after a word naming an account (the venues' preflight errors in the log name UIDs), unless
 // a unit follows it (`子账户 50000 USDT` is an amount).
-const HEX_RUN = /0x[0-9a-fA-F]{40,}/g;
+const HEX_RUN = /0x[0-9a-f]{40,}/gi;
+const CLOID_TEXT = /0x[0-9a-f]{32}(?![0-9a-f])/gi;
+const DEX_CLIENT_NUMBERS = new Set(['clientid', 'firstclientid', 'lastclientid', 'knownhighwater', 'clientorderindex', 'clientorderindexes']);
+// Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
+const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
 const MASKED_ID = /\*{3}[0-9A-Za-z]{1,8}\b/g;
 const NAMED_NUMBER = /(UID|uid|Uid|用户|账户|子账户|account|Account)(\s*[:：#=]?\s*)(\d{5,})(?!\d|[.,]\d)(?!\s*(?:(?:USDT|USDC|USD|BTC|ETH|U|ms)(?![A-Za-z0-9\u4e00-\u9fff-])|美元|元|%))/g;
 // A number in an identifier field is aliased only when the name says it is an id (`users: 3` is a count).
@@ -68,16 +72,30 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     seen(name, kind === 'acct' ? original : original.toLowerCase());
     return name;
   };
-  const text = (value: string): string => value
-    .replace(HEX_RUN, run => alias(run.length === 42 ? 'addr' : 'tx', run))
-    .replace(MASKED_ID, masked => alias('acct', masked))
-    .replace(NAMED_NUMBER, (_, word: string, gap: string, digits: string) => `${word}${gap}${alias('acct', digits)}`);
+  const cloidAlias = (value: string): string => {
+    // orders.ts encodes a uint48 as a zero-padded, 16-byte cloid. Keep external 128-bit references intact for lookup.
+    const canonical = /^0x0{20}[0-9a-f]{12}$/i.test(value) ? BigInt(value).toString() : value.toLowerCase();
+    return alias('acct', canonical);
+  };
+  const numberInText = (_: string, prefix: string, digits: string): string => prefix + alias('acct', digits);
+  const text = (value: string, includeOrders = false): string => {
+    const masked = value.replace(HEX_RUN, run => alias(run.length === 42 ? 'addr' : 'tx', run))
+      .replace(MASKED_ID, id => alias('acct', id))
+      .replace(NAMED_NUMBER, (_, word: string, gap: string, digits: string) => `${word}${gap}${alias('acct', digits)}`);
+    if (!includeOrders) return masked;
+    return masked.replace(CLOID_TEXT, cloidAlias)
+      .replace(CLIENT_NUMBER_TEXT, numberInText)
+      .replace(/(订单\s+)(\d+)(?=，原账户指纹)/g, numberInText)
+      .replace(/(原账户指纹\s+)([0-9a-f]{16})\b/gi, (_, prefix: string, hash: string) => prefix + alias('acct', hash));
+  };
   const whole = (value: unknown, name: string, path: string, numericId = NUMERIC_ID.test(fieldKey(name))): unknown => {
     if (typeof value === 'string') {
       if (value === '') return value;
-      if (fieldKey(name) === 'account' && SCALP_ACCOUNT_ENUMS.has(value)) return value;
+      const field = fieldKey(name);
+      if (field === 'account' && SCALP_ACCOUNT_ENUMS.has(value)) return value;
       // An address in an identifier field keeps its own kind, so it gets the same alias as the same address elsewhere.
-      if (/^0x[0-9a-fA-F]{40,}$/.test(value)) return text(value);
+      if (/^0x[0-9a-f]{40,}$/i.test(value)) return text(value);
+      if ((field === 'cloid' || DEX_CLIENT_NUMBERS.has(field)) && /^0x[0-9a-f]{32}$/i.test(value)) return cloidAlias(value);
       return alias('acct', value);
     }
     if (typeof value === 'number' || typeof value === 'bigint') return numericId ? alias('acct', String(value)) : value;
@@ -86,7 +104,8 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     return value;
   };
   const walk = (value: unknown, path = '', container = ''): unknown => {
-    if (typeof value === 'string') return text(value);
+    const dex = path.startsWith('/api/varlighter/');
+    if (typeof value === 'string') return text(value, dex || DIAGNOSTIC_FIELD.test(container) || DIAGNOSTIC_LIST_FIELD.test(container));
     if (Array.isArray(value)) return value.map(item => walk(item, path, container));
     if (value === null || typeof value !== 'object') return value;
     // toJSON (a Date) gives the value JSON.stringify would write.
@@ -94,6 +113,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     if (plain !== value) return walk(plain, path, container);
     const out: Record<string, unknown> = {};
     for (const [name, field] of Object.entries(value)) {
+      const key = text(name, dex);
       // Only diagnostics contain transport details. Structured data such as a news link retains its API contract.
       const isDiag = typeof field === 'string' && DIAGNOSTIC_FIELD.test(name);
       const isDiagList = Array.isArray(field) && DIAGNOSTIC_LIST_FIELD.test(name);
@@ -102,16 +122,21 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
         : isDiagList
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
-      if ((path === '/api/crossex/state' && crossexReference(name, container, value))
+      if (path === '/api/varlighter/entropy-cost' && container === 'fills' && name === 'oid'
+        && field != null && 'cloid' in value && typeof value.cloid === 'string' && value.cloid) {
+        // This fill explicitly links the venue order ID to its client order ID. The trade ID remains a distinct reference.
+        out.oid = whole(value.cloid, 'cloid', path);
+      } else if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
+        || (path === '/api/crossex/state' && crossexReference(name, container, value))
         || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))) {
-        out[text(name)] = whole(field, name, path, true);
+        out[key] = whole(field, name, path, true);
       } else if (path === '/api/varlighter/accounts' && (container === 'trades' || container === 'funding') && name === 'id' && typeof field === 'string') {
         // accounts.ts uses venue:<exchange id> or venue-f:<exchange id> when an upstream ID exists.
         // The fallback keys also contain time/price/symbol segments and already mask embedded hashes by value.
         const direct = /^((?:entropy|entropy_scalp|xyz|lighter|rh)(?:-f)?):([^:]+)$/.exec(field);
-        out.id = direct ? `${direct[1]}:${whole(direct[2], name, path)}` : text(field);
+        out.id = direct ? `${direct[1]}:${whole(direct[2], name, path)}` : text(field, true);
       } else {
-        out[text(name)] = identifierField(name) ? whole(cleaned, name, path) : walk(cleaned, path, name);
+        out[key] = identifierField(name) ? whole(cleaned, name, path) : walk(cleaned, path, name);
       }
     }
     return out;

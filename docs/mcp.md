@@ -107,6 +107,7 @@ v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控
 **#64 真实视图复核（R3）**。CrossEx 的 Gate 成交和资金流水会以不同字段引用同一笔交易所订单。Entropy 成本明细带有客户委托编号 `cloid`、交易所订单及成交编号 `oid`、`tid`。同一个成交编号还出现在账户的成交列表中，委托编号也出现在测速记录中。具备 `portfolio` 范围的令牌通过 HTTP 或 MCP 读取这些私有引用时，应得到一致别名，会话保留原始记录。平台生成的轮次、分页游标和遥测序号仍用于钻取。打码在生成 ETag、gzip 与大小检查之前完成。资金、配置与业务数据库无迁移。若回退到 `v0.195.0`，回退前应吊销能读相关账户资料的令牌，旧版本会再次返回这些引用。已发送的历史应答不能撤回。
 
 - **按值匹配**（所有字符串，包括对象的键和日志正文）：
+  - DEX 的数值客户单号与其 16 字节十六进制 `cloid` 使用同一别名。成本明细明确给出两者关系时，场所订单号 `oid` 也使用这个别名；只有场所订单号时按该号打码。成交号 `tid` 仍可独立核对。此规则涵盖测速、待核对单、旧编号区间、实盘遥测以及诊断和告警中的自编号。探针本地序号 `seq` 仍为数值。运维可用会话核对原始记录。回退到本地 `a78a7b40` 前也应先吊销相关 `portfolio` 令牌。
   - `0x` 加 40 位以上十六进制：恰好 40 位记作地址 `addr-`，更长的记作交易哈希或签名 `tx-`。十六进制先转小写再算别名，大小写不同的同一地址得到同一别名。
   - 已经打过星号的编号（`***` 加 1–8 位字母数字，如交易所返回的 `***1234`）：记作 `acct-`。
   - `UID`、`用户`、`账户`、`子账户`、`account` 后面跟着的 5 位以上数字：数字部分记作 `acct-`。
@@ -352,6 +353,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 - **用户可见行为**：
   - 带 `portfolio` 范围的只读令牌可调用 `GET /api/asset/positions`（可选查询参数 `schemaVersion=1`、`exchange`、`wait=0|1`），默认 `wait=1`（冷缓存或过期时最多等待 12 秒以首调返回实时持仓）。
   - 本机 MCP 服务端 `tools/mcp/readonly.ts` 新增 `asset_positions` 工具（`scope: 'portfolio'`），支持 `exchange`、`wait`、`includeUnconfigured`、`includeCycle`。
+  - 单所冷读会核验权限、读取持仓并按需查询合约资料。有适用的非空仓位时，默认后台任务还会读取该合约的成交及资金费历史，计算本轮净额并缓存。OKX 永续合约使用 `trade/fills-history` 与 `account/bills-archive` 的 GET；请求次数取决于分页和已有缓存。HTTP 可先返回 `cycle.status=loading`，随后热读可见完成的汇总。
   - 资产账本其余所有 GET/POST 接口（`state`、`ledger`、`history`、`daily-changes`、`withdrawals`、`cash-flows`、`period`、`fills`、`variational/session`、`sync`、`connections`、`import` 等）仍一律返回 `403 read_only`。
   - 网页会话调用 `GET /api/asset/positions` 默认仍为非阻塞（`wait=0`）并返回完整字段，行为零变化；设置页「只读接口令牌」面板文案同步更新。
 - **影响面**：

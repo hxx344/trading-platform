@@ -1,0 +1,50 @@
+# 行情、双腿与资金费组合核查
+
+2026-12-06，起点 `e9ab93b1`（v0.194.0），本地分支 `codex/audit-20261206-markets`。待协调会话独立审查。逐项读取 #14、#61、#65、#72、#73、#74、#103、#105、#106 的正文和评论。
+
+## 变更前的边界
+
+R3 涉及专用商品规格与资产来源共享读取的准入。基础资产与 XAU、CL、BZ 不符时拒绝该合约的规格，影响见 [金油模块](../goldoil.md)。资产层仅合并可识别的公共报价查询，带额外查询参数的请求按原地址、参数和调用方信号独立转交。未知查询仍由上游处理。回退至 v0.194.0 即恢复原准入条件，无库表或配置迁移。三所真实挂牌参数、历史账单归属和多账户规划起点另行核实。
+
+R2 涉及行情的取消、目录生命周期、资金费组合的盘口时效、历史读取间隔及回补检查点。停服或配置变化时丢弃在途读数，恢复后从最后成功的检查点续读。回退目标同为 v0.194.0。
+
+## 逐项结论
+
+| Issue | 状态 | 当前证据及未完成项 |
+| --- | --- | --- |
+| [#14](https://github.com/hxx344/trading-platform/issues/14) | 可关闭 | Anthropic 已有停止守卫。新增用例先完成 Binance 报价和 K 线、停服、再释放其余腿。检查内存、SQLite、错误日志，重新打开监控后先显示原快照、成功轮后恢复实时。原有单腿失败仍按腿降级。见 `test/monitor.test.ts`。 |
+| [#61](https://github.com/hxx344/trading-platform/issues/61) | 可关闭 | `test/fixtures/oil-service-books.ts` 经 `startService → prepareOil → openMonitor` 覆盖未配置、监控打不开、本机和独立行情客户端。原油、海力士都验了推送、停采、过期、异常回退与来源时刻。两者预览及原油任务发送前独立复核，写请求数为零。单独把 getter 固化为启动时快照、移除原油参数、移除海力士参数，三次都让本机和 IPC 两个场景因错误使用 REST 而失败。 |
+| [#65](https://github.com/hxx344/trading-platform/issues/65) | 可关闭 | 2 MiB + 1 字节时取消流，两名调用者收到失败，下一次读取成功。Hyperliquid 账户来源和通用报价同轮只发一次公共 GET，账户 POST 各自发送，保留源观测时间。修复原油单读者迟迟不能取消、金油目录停服仍占用请求，以及带额外查询参数的 CoinGecko URL 进入公共合并。见 `test/{monitor-shared-reads,asset-shared-reads,asset-sources-hyperliquid}.test.ts`。 |
+| [#72](https://github.com/hxx344/trading-platform/issues/72) | 部分 | 六种场景、三档规模、参考结果、SQL 和延迟阈值已进入默认测试。预算的独立评审、目标 CI 运行待协调会话完成。 |
+| [#73](https://github.com/hxx344/trading-platform/issues/73) | 部分 | 整理了三所的离线接口矩阵，夹具经正式规格读取器验证。修复 Binance / Bybit 在专用商品基础资产不符时仍接受规格的缺陷。真实公开目录及时间戳仍缺，不能据此确认真实 XAU 单位或名义下限。见 [金油模块第 6 节](../goldoil.md)。 |
+| [#74](https://github.com/hxx344/trading-platform/issues/74) | 需求待验证 | `src/service/oil.ts` 给账户合计和金油任务净持有，`src/goldoil/held.ts` 保留未知成交标记，`OilPage.tsx` 与 `OilPnl.tsx` 提示 CL/BZ 含金油油腿。缺少按策略追溯成交、手续费、资金费和未分配金额的视图。仍需共用及独立账户的脱敏样例，核对部分成交、跨任务平仓、手工成交、缺账单和未知成交。 |
+| [#103](https://github.com/hxx344/trading-platform/issues/103) | 可关闭 | `perpetualSource`、`createPerpetualMonitor`、实际历史读取器以及独立行情的本机 IPC 用例验证了结算费率、已收盘小时边界、重复行、前后时钟偏差和断线盘口。修复了停采仍读取、同主机同类并发请求间隔失效和迟到应答推进回补检查点。目录、单读者取消、停采与恢复、页面与组合共享限速均有回归。外部场所可提供的历史深度仍待实测。 |
+| [#105](https://github.com/hxx344/trading-platform/issues/105) | 需求待验证 | `src/asset/positions-service.ts` 可只读取得持仓，`src/service/fundingbook.ts` 只装配公开行情，`src/fundingbook/engine.ts` 从模拟账本规划。仍缺稳定账户别名、模式、权益、可用保证金、快照时效及合约规格到规划起点的绑定。需两场所脱敏快照与部分失败样例，逐项对平。 |
+| [#106](https://github.com/hxx344/trading-platform/issues/106) | 部分 | `openFundingBook → SQLite → 只读令牌 HTTP → MCP module_state` 已验空库、关闭/未配置、缺风险、权限拒绝、脱敏及写操作拒绝。51 轮中最近 50 个编号连续，能按编号读取第 1 轮，未知编号返回不可用。列表仍没有跨页接口，整段历史的分页验收待产品确认。 |
+
+## 审阅范围
+
+- 行情与监控覆盖 `market/monitor-data`、`service/monitor`、`monitor/{anthropic,goldoil,market-readers,perpetual,perpetual-feed,shared-reads}`、公共资金费和价格历史读取器。核对了本机与跨进程启动、目录身份、数据来源时间、两边盘口的时间和在线状态、分页、取消与重启。
+- 双腿覆盖 `service/{main,oil}` 的接线，`dual-leg/{pushed-books,market-reader}`、原油与海力士行情入口、关联规则、预览与提交前的盘口复核，及 `legs/{job-history,executor}`、`goldoil/held`、原油总盈亏、三所公开合约规格。Linux 账户锁、外部连接器和私有服务在专项服务用例中用替身隔离。
+- 资金费组合覆盖 `service/fundingbook`、`fundingbook/{engine,store,http}`、只读路由及 MCP。另核对 `news/{feed,eqn}` 的推送代际、REST 补读及停服，`market/funding-ranking-data` 和 `funding-ranking/{rank,checkpoint}` 的时效、排名与快照恢复，运行对应已有离线测试。
+
+## 金油归属查询的离线基线
+
+Windows 10.0.22631，Intel Core i5-14600KF，Node 24.22.1，SQLite 3.53.4。以真实模拟成交生成记录结构，每 100 条任务插入 1 条金油，其余为原油。每条金油有两条操作，金油任务每五条中一条平仓。非金油背景只生成任务行。仓位网络读取使用固定替身，调用与 `GET /api/goldoil/state` 共用的 `goldoilViews().state()`。每次读取都与独立累加器核对逐任务截零、未知成交、归属数量和最近 20 个编号。
+
+每个单元格为 p50 / p95，单位 ms，每个场景采样 20 次。冷读和重启重开执行器与 SQLite 连接，运行期间保持操作系统文件缓存。
+
+| 历史任务数 | 冷读 | 热读 | 新增任务 | 修改旧成交 | 旧成交转为未知及恢复 | 重启 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 21.73 / 28.62 | 11.83 / 18.39 | 11.85 / 16.75 | 4.21 / 6.78 | 3.57 / 6.39 | 11.62 / 17.70 |
+| 10,000 | 90.73 / 118.51 | 16.61 / 20.46 | 10.11 / 15.59 | 5.26 / 8.62 | 8.23 / 11.59 | 70.87 / 115.54 |
+| 100,000 | 902.54 / 1489.24 | 37.32 / 42.26 | 33.05 / 60.96 | 39.58 / 56.38 | 27.57 / 42.01 | 734.91 / 971.64 |
+
+10 万档冷读 / 热读 p95 的事件循环等待为 1489.31 / 43.57 ms，进程堆增量为 15.89 / 4.27 MiB，每次读取最多执行 2105 / 104 条 SQL。新增任务最多 107 条，旧成交或状态变化最多 106 条。事件循环指标测的是查询前排队到下一次 `setImmediate` 的间隔，SQL 计数覆盖同步 `get` 和 `all`。生产任务占比、操作数、历史成交与硬件差异都会影响延迟。
+
+默认 CI 每场景采样 5 次，冷读和重启 p95 预算为 5000 ms，热读及三种增量为 1000 ms。增量 SQL 上限为 160 条，冷读与重启的上限为 160 加每条金油任务 2 条。预算用于发现数量级或重复查询的回退，仍待协调会话独立审查。完整复现在本机 PowerShell 运行：
+
+```powershell
+$env:GOLDOIL_SCALE_FULL = '1'
+node --test test/goldoil-scale.test.ts
+```

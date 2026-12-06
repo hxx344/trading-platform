@@ -9,6 +9,25 @@ import { yuanQuote } from '../src/asset/sources/fx.ts';
 import { syncBybit } from '../src/asset/sources/exchanges.ts';
 
 const COINBASE_USD = 'https://api.coinbase.com/v2/exchange-rates?currency=USD';
+
+test('共享资产报价超过 2 MiB 时取消正文，两位读者都失败，下一次有效应答可以缓存', async () => {
+  let cancelled = 0, attempts = 0;
+  const { fetcher } = sharePublicReads(async () => {
+    if (++attempts > 1) return Response.json(gecko());
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(2 * 1024 * 1024));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() { cancelled++; },
+    });
+    return new Response(body);
+  });
+  await Promise.all([1, 2].map(() => assert.rejects(fetcher(COINGECKO_QUOTES), /2MB/)));
+  assert.deepEqual([attempts, cancelled], [1, 1]);
+  for (let i = 0; i < 2; i++) assert.ok((await (await fetcher(COINGECKO_QUOTES)).json() as { tether: unknown }).tether);
+  assert.equal(attempts, 2);
+});
 const gecko = () => { const at = Math.floor(Date.now() / 1000); return { 'virtual-protocol': { usd: 2, last_updated_at: at }, tether: { usd: 1, last_updated_at: at }, 'usd-coin': { usd: 0.999, last_updated_at: at } }; };
 function venue(answers: Record<string, () => Response | Promise<Response>>) {
   const calls: { url: string; init: RequestInit }[] = [];
@@ -144,6 +163,11 @@ test('资产账本：带请求体或其它请求头的请求、清单外的地�
   });
   const { fetcher } = sharePublicReads(outside.fetcher);
   await Promise.all([fetcher('https://api.hyperliquid.xyz/info', { method: 'POST', body: '{}' }), fetcher('https://api.hyperliquid.xyz/info', { method: 'POST', body: '{}' })]);
+  const extra = COINGECKO_QUOTES + '&signature=fixture';
+  const withQuery = venue({ [extra]: () => Response.json(gecko()) });
+  const plain = sharePublicReads(withQuery.fetcher).fetcher;
+  await Promise.all([plain(extra), plain(extra)]);
+  assert.equal(withQuery.count(extra), 2);
   await Promise.all([fetcher(COINBASE_USD, { headers: { 'X-Key': 'a' } }), fetcher(COINBASE_USD, { headers: { 'X-Key': 'a' } })]);
   assert.deepEqual([outside.count('https://api.hyperliquid.xyz/'), outside.count(COINBASE_USD)], [2, 2]);
   const impatient = new AbortController();

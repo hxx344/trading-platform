@@ -15,6 +15,10 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
+import { openFundingBook } from '../src/service/fundingbook.ts';
+import { FUNDINGBOOK_FILE, openFundingBookStore } from '../src/fundingbook/store.ts';
+import { DEFAULT_SETTINGS as FUNDING_SETTINGS } from '../src/fundingbook/model.ts';
+import { newBook } from '../src/fundingbook/paper.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -27,7 +31,7 @@ import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
 
-async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter'], asset?: ServiceViews['asset']) {
+async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter'], asset?: ServiceViews['asset'], fundingbook?: ServiceViews['fundingbook']) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-'));
   const h = createHarness();
   bindAccounts(h.ex);
@@ -35,6 +39,7 @@ async function platform(scopes: readonly string[] = ['public', 'system', 'portfo
     views: {
       varlighter,
       asset,
+      fundingbook,
       status: () => ({ wallet: ADDRESS }),
       logs: (filter, before, limit) => ({ items: [{ id: '9', at: 1, level: filter === 'problems' ? 'problem' : 'info', text: `签名者 ${ADDRESS} before=${before} limit=${limit}` }], next: null }),
       oil: { market: () => ({}), state: () => ({ accountId: '***1234' }), pnl: (range, page) => ({ range, page }) },
@@ -49,6 +54,64 @@ const call = async (get: Get, name: string, args: unknown = {}, scopes?: () => P
   const answer = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, get, scopes) as { result?: { content: { text: string }[]; isError?: boolean }; error?: { code: number } };
   return answer;
 };
+
+test('资金费组合通过真实模块、SQLite、令牌 HTTP 与 MCP 只读轮次，缺风险时保留历史', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-fundingbook-mcp-')), now = Date.UTC(2026, 11, 1);
+  let external = 0;
+  const noRead = async (): Promise<never> => { external++; throw new Error('offline'); };
+  const open = () => openFundingBook(dir, () => ({ running: () => false, quotes: () => [], funding: noRead, price: noRead }), { now: () => now }, { log: () => {} });
+  let module = open();
+  t.after(() => { module.close(); rmSync(dir, { recursive: true, force: true }); });
+  const empty = await platform(['portfolio'], undefined, undefined, module.views);
+  const missing = await platform(['portfolio']);
+  async function view(p: typeof empty, args: Record<string, unknown>) {
+    const get = platformGet({ base: new URL(p.base), token: p.token });
+    const result = (await call(get, 'module_state', { module: 'fundingbook', ...args })).result!;
+    assert.ok(!result.isError, result.content[0]?.text);
+    return JSON.parse(result.content[0]!.text);
+  }
+  try {
+    const state = await view(empty, { view: 'state' });
+    assert.deepEqual([state.settings.enabled, state.risk, state.round, state.rounds], [false, null, null, []]);
+    assert.match((await view(missing, { view: 'state' })).unavailable, /404/);
+  } finally { await missing.close(); await empty.close(); module.close(); }
+
+  const store = openFundingBookStore(join(dir, FUNDINGBOOK_FILE));
+  try {
+    const settings = { ...FUNDING_SETTINGS, enabled: true }, accounts = settings.accounts;
+    const book = newBook(accounts.map(account => account.id), settings.capital, now);
+    book.accounts[accounts[0]!.id]!.positions.BTC = { symbol: 'BTC', qty: 1, entry: 100, fundingAt: now };
+    store.saveSettings(settings, now);
+    for (let i = 1; i <= 51; i++) {
+      const summary = { capital: 10000, gross: 100, expectedApr: 0, optimisticApr: 0, stepCount: 0 };
+      store.commitRound(book, now + i, summary, { ...summary, at: now + i, accounts: accounts.map(({ id, venue }) => ({ id, venue })),
+        wallet: ADDRESS, apiKey: 'fixture-key-42', applied: false });
+    }
+  } finally { store.close(); }
+  module = open();
+  const p = await platform(['portfolio'], undefined, undefined, module.views);
+  const denied = await platform(['public'], undefined, undefined, module.views);
+  try {
+    const state = await view(p, { view: 'state' });
+    assert.match(state.roundError, /风险与所需资金未知/);
+    assert.deepEqual(state.rounds.map((row: { id: number }) => row.id), Array.from({ length: 50 }, (_, i) => 51 - i));
+    for (const id of [1, 2, 51]) {
+      const row = await view(p, { view: 'round', roundId: id });
+      assert.deepEqual([row.id, row.at, row.applied], [id, now + id, false]);
+      assert.match(row.wallet, /^addr-[0-9a-f]{8}$/);
+      assert.match(row.apiKey, /^acct-[0-9a-f]{8}$/);
+    }
+    assert.match((await view(p, { view: 'round', roundId: 52 })).unavailable, /404/);
+    for (const path of ['/api/fundingbook/state', '/api/fundingbook/round?id=1']) {
+      assert.equal((await fetch(denied.base + path, { headers: { authorization: 'Bearer ' + denied.token } })).status, 403);
+    }
+    for (const path of ['settings', 'plan', 'paper/reset']) {
+      assert.equal((await fetch(p.base + '/api/fundingbook/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + p.token, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' })).status, 403);
+    }
+    assert.deepEqual(await view(p, { view: 'state' }), state);
+    assert.equal(external, 0);
+  } finally { await p.close(); await denied.close(); }
+});
 
 test('MCP：各工具经令牌读取白名单接口，应答已打码；未配置的模块写明不可用而不报错', async () => {
   const p = await platform();

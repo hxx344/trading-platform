@@ -18,7 +18,7 @@ export const signal = () => new AbortController().signal;
 export const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), beforeSend });
 
 export const symbolInfo = (overrides: Row = {}): Row => ({
-  symbol: 'CLUSDT', status: 'TRADING', contractType: 'TRADIFI_PERPETUAL', quoteAsset: 'USDT', marginAsset: 'USDT',
+  symbol: 'CLUSDT', baseAsset: String(overrides.symbol ?? 'CLUSDT').slice(0, -4), status: 'TRADING', contractType: 'TRADIFI_PERPETUAL', quoteAsset: 'USDT', marginAsset: 'USDT',
   orderTypes: ['LIMIT', 'MARKET', 'STOP'], timeInForce: ['GTC', 'IOC', 'FOK', 'GTX'],
   filters: [
     { filterType: 'PRICE_FILTER', tickSize: '0.01', minPrice: '0.01', maxPrice: '1000' },

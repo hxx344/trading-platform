@@ -47,13 +47,14 @@ export function goldOilError(error: unknown): string {
 }
 const boundary = (value: unknown, fetched: number) => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) % GOLDOIL_CANDLE_MS === 0 && (value as number) <= fetched;
 
-export function createGoldOilMonitor({ store, gate, fetchImpl = fetch, now = Date.now, readers = createMarketReaders({ fetchImpl, now, gate }), log = line => process.stderr.write(`${line}\n`) }: {
+export function createGoldOilMonitor({ store, gate, fetchImpl = fetch, now = Date.now, readers: suppliedReaders, log = line => process.stderr.write(`${line}\n`) }: {
   store: MonitorStore;
   /** The Binance cooldown, shared with the Anthropic and oil monitors: all read Binance from the same address. */
   gate: BinanceGate; readers?: MarketReaders;
   fetchImpl?: OilFetcher; now?: () => number; log?: (line: string) => void;
 }) {
   const stopping = new AbortController();
+  const readers: MarketReaders = suppliedReaders ?? createMarketReaders({ fetchImpl, now, gate, lifetime: stopping.signal });
   let quoteEpoch: string | null = null;
   let quote: GoldOilQuote | null = null, quoteRestored = false, quoteAttemptAt: number | null = null, quoteError: string | null = null;
   let rows: GoldOilCandleRow[] = [], history: GoldOilHistory | null = null, candlesRestored = false, candleAttemptAt: number | null = null, candleError: string | null = null;

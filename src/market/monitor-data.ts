@@ -52,7 +52,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
   const stopped = new AbortController(), subscriptions = new Set<() => void>();
   // The cards, the comparison and the collector live in this process, so they share what they would each read (monitor/shared-reads.ts).
   const shared = createSharedMarketReads({ ...common, gate, quote: feed.quote, signal: stopped.signal });
-  const readers = createMarketReaders({ ...common, gate, shared });
+  const readers = createMarketReaders({ ...common, gate, shared, lifetime: stopped.signal });
   const exchanges = createExchangeReader({ ...common, log, gate, shared, oilQuote: () => null, hynixQuote: () => null, ...(WebSocketImpl ? { WebSocketImpl } : {}) });
   const source = (fetcher = fetchImpl) => ({ clock: now, ...(fetcher ? { fetchImpl: fetcher } : {}) });
   const metric = createPerpetualMetricsReader(source(options.metrics?.fetchImpl));

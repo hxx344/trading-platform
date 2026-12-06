@@ -15,7 +15,7 @@ import { openStore } from '../src/store.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { createOilPnl } from '../src/oil/pnl.ts';
 import { prepareOil } from '../src/service/oil.ts';
-import { CREDENTIALS, FakeOkx, INST, KEY, PASSPHRASE, SECRET, binding, fail, failWrite, json, order, type Row } from './live-fake-okx.ts';
+import { CREDENTIALS, FakeOkx, INST, KEY, PASSPHRASE, SECRET, binding, fail, failWrite, instrumentRow, json, order, type Row } from './live-fake-okx.ts';
 
 const signal = () => new AbortController().signal;
 const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), beforeSend });
@@ -27,6 +27,41 @@ function setup(configure: (venue: FakeOkx) => void = () => undefined) {
   return { venue, connector: createOkxConnector({ credentials: () => CREDENTIALS, fetchImpl: venue.fetch, now: () => venue.clock, billSpacingMs: 0 }) };
 }
 const NATIVE = 'pa10123456789abcdef012345670';
+
+test('OKX 动态未成交合约按原编号查询和撤销，张数与面值分开，发送门控拒绝时零写入', async () => {
+  const venue = new FakeOkx();
+  const instId = 'ARB-USDT-SWAP';
+  venue.instruments = [instrumentRow(instId, { ctVal: '0.25', instCategory: '1', ruleType: 'normal', expTime: '' })];
+  venue.fill = 'rest';
+  const opts = { fetchImpl: venue.fetch, now: () => venue.clock, credentials: () => CREDENTIALS };
+  const connector = createOkxConnector({ ...opts, nativeSpreads: true });
+  const off = createOkxConnector({ ...opts, nativeSpreads: false });
+  const req = order({ symbol: 'ARBUSDT', quantity: '8', timeInForce: 'gtc' });
+  assert.equal((await connector.instrument(req.symbol, { signal: signal() })).contractSize, '0.25');
+  await assert.rejects(off.place(binding(), req, send()), kind('not-sent'));
+  assert.equal(venue.count('POST /api/v5/trade/order'), 0);
+  const placed = await connector.place(binding(), req, send());
+  assert.equal(placed.status, 'new');
+  assert.equal(venue.last('POST /api/v5/trade/order').body?.sz, '8');
+  const remoteId = placed.remoteId!;
+  for (const byRemote of [true, false]) {
+    const report = await connector.query(binding(), req, { signal: signal(), ...(byRemote ? { remoteId } : {}) });
+    const params = venue.last('GET /api/v5/trade/order').params;
+    assert.deepEqual([params.get('instId'), params.get('ordId'), params.get('clOrdId')], [instId, byRemote ? remoteId : null, byRemote ? null : NATIVE]);
+    assert.deepEqual([report?.status, report?.quantity, report?.filledQuantity], ['new', '8', '0']);
+  }
+  await assert.rejects(off.cancel(binding(), req, send()), kind('not-sent'));
+  await assert.rejects(connector.cancel(binding(), req, { ...send(() => { throw new Error('gate closed'); }), remoteId }), /gate closed/);
+  assert.equal(venue.count('POST /api/v5/trade/cancel-order'), 0);
+  const final = await connector.cancel(binding(), req, { ...send(), remoteId });
+  assert.deepEqual(venue.last('POST /api/v5/trade/cancel-order').body, { instId, ordId: remoteId });
+  assert.deepEqual([final.status, final.quantity, final.filledQuantity, final.remoteId], ['canceled', '8', '0', remoteId]);
+  const byClient = { ...req, clientOrderId: req.clientOrderId + 'r1' };
+  const second = await connector.place(binding(), byClient, send());
+  const canceled = await connector.cancel(binding(), byClient, send());
+  assert.deepEqual(venue.last('POST /api/v5/trade/cancel-order').body, { instId, clOrdId: NATIVE + 'r1' });
+  assert.deepEqual([second.status, canceled.status, canceled.remoteId], ['new', 'canceled', second.remoteId]);
+});
 
 test('OKX 连接器：客户订单号去掉连字符作 clOrdId 并能还原；不符合执行器格式的不发送', async () => {
   assert.equal(toClOrdId('pa1-0123456789abcdef01234567-0'), NATIVE);

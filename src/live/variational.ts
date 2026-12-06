@@ -215,6 +215,12 @@ function cryptoInstrument(base: string): VarCryptoInstrument {
   };
 }
 
+/** Older responses may omit kind. A supplied non-string cannot attest to a tradable class. */
+function reportedKind(value: unknown): string | null {
+  if (value == null) return '';
+  return typeof value === 'string' ? value.toLowerCase() : null;
+}
+
 function rwaInstrument(base: string, kind: 'equity' | 'etf'): VarRwaInstrument {
   return {
     underlying: base,
@@ -497,8 +503,6 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       try {
         raw = await sendQuote(altSpec);
         usedSpec = altSpec;
-        setBounded(rwaKindCache, base, altKind);
-        setBounded(resolvedSpecs, base, { assetClass: 'equity', instrument: altSpec });
       } catch (retryError) {
         if (!allowCryptoFallback || !isRwaMismatch(retryError)) {
           return handleRequestError(retryError, creds, false, '询价');
@@ -507,7 +511,6 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         try {
           raw = await sendQuote(cryptoSpec);
           usedSpec = cryptoSpec;
-          setBounded(resolvedSpecs, base, { assetClass: 'crypto', instrument: cryptoSpec });
         } catch (cryptoRetryError) {
           return handleRequestError(cryptoRetryError, creds, false, '询价');
         }
@@ -519,7 +522,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (echoed.underlying !== base || echoed.instrument_type !== usedSpec.instrument_type || echoed.settlement_asset !== 'USDC') {
       throw new ShapeError('Variational 询价合约与请求不一致');
     }
-    if (usedSpec.instrument_type === 'perpetual_rwa_future' && echoed.kind !== undefined && echoed.kind !== usedSpec.kind) {
+    const echoedKind = reportedKind(echoed.kind);
+    if (echoedKind !== '' && echoedKind !== (usedSpec.instrument_type === 'perpetual_future' ? 'crypto' : usedSpec.kind)) {
       throw new ShapeError('Variational 询价合约与请求不一致');
     }
     const returnedQty = positiveAmountFromUnknown(value.qty ?? qty, '询价数量');
@@ -537,23 +541,22 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       ? value.quote_id
       : (() => { throw new ShapeError('Variational 缺少 quote_id'); })();
     const limits = parseQtyLimits(value);
+    if (usedSpec !== spec) {
+      if (usedSpec.instrument_type === 'perpetual_rwa_future') setBounded(rwaKindCache, base, usedSpec.kind);
+      setBounded(resolvedSpecs, base, { assetClass: usedSpec.instrument_type === 'perpetual_future' ? 'crypto' : 'equity', instrument: usedSpec });
+    }
     return { quoteId, bid, ask, markPrice, sourceTime, receivedAt, limits, instrument: usedSpec };
   }
 
   function matchesOrderInstrument(inst: Record<string, unknown>, expectedInstrumentType: ExpectedOrderInstrumentType): boolean {
-    if (inst.instrument_type === undefined) return true;
-    const instType = typeof inst.instrument_type === 'string' ? inst.instrument_type : '';
-    const kind = typeof inst.kind === 'string' ? inst.kind.toLowerCase() : undefined;
-    if (expectedInstrumentType === 'any-tradable') {
-      if (instType !== 'perpetual_future' && instType !== 'perpetual_rwa_future') return false;
-      if (instType === 'perpetual_future' && kind !== undefined && kind !== '' && kind !== 'crypto') return false;
-      if (instType === 'perpetual_rwa_future' && kind !== undefined && kind !== '' && kind !== 'equity' && kind !== 'etf') return false;
-      return true;
-    }
-    if (instType !== expectedInstrumentType) return false;
-    if (expectedInstrumentType === 'perpetual_future' && kind !== undefined && kind !== '' && kind !== 'crypto') return false;
-    if (expectedInstrumentType === 'perpetual_rwa_future' && kind !== undefined && kind !== '' && kind !== 'equity' && kind !== 'etf') return false;
-    return true;
+    const kind = reportedKind(inst.kind);
+    const supplied = inst.instrument_type;
+    if (inst.settlement_asset !== undefined && inst.settlement_asset !== 'USDC') return false;
+    if (supplied !== undefined && expectedInstrumentType !== 'any-tradable' && supplied !== expectedInstrumentType) return false;
+    const type = supplied === undefined ? expectedInstrumentType : supplied;
+    if (type === 'perpetual_future') return kind === '' || kind === 'crypto';
+    if (type === 'perpetual_rwa_future') return kind === '' || kind === 'equity' || kind === 'etf';
+    return supplied === undefined && (kind === '' || kind === 'crypto' || kind === 'equity' || kind === 'etf');
   }
 
   function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, expectedRemoteId: string | null, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future'): OrderReport {
@@ -799,14 +802,15 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         const identity = positionIdentity(inst, base => wantedBases.has(base));
         if (!identity) continue;
         const { base, instrumentType: instType } = identity, wanted = wantedBases.get(base)!;
-        const rawKind = typeof inst.kind === 'string' ? inst.kind.toLowerCase() : '';
+        const rawKind = reportedKind(inst.kind);
         if (wanted.expectedInstrumentType !== 'any-tradable' && instType !== wanted.expectedInstrumentType) continue;
+        if (rawKind === null) throw new ShapeError('Variational 持仓合约类别无效');
         if (instType === 'perpetual_future') {
-          if (rawKind && rawKind !== 'crypto') continue;
+          if (rawKind !== '' && rawKind !== 'crypto') continue;
           setBounded(resolvedSpecs, base, { assetClass: 'crypto', instrument: cryptoInstrument(base) });
         } else if (instType === 'perpetual_rwa_future') {
           if (knownEquityTickerOf(base) !== base) continue;
-          if (rawKind && rawKind !== 'equity' && rawKind !== 'etf') continue;
+          if (rawKind !== '' && rawKind !== 'equity' && rawKind !== 'etf') continue;
           if (rawKind === 'equity' || rawKind === 'etf') {
             setBounded(rwaKindCache, base, rawKind);
             setBounded(resolvedSpecs, base, { assetClass: 'equity', instrument: rwaInstrument(base, rawKind) });
@@ -909,14 +913,15 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         const identity = positionIdentity(inst, wantedSet ? base => wantedSet.has(`${base}USDT`) : undefined);
         if (!identity) continue;
         const { base: rawUnderlying, instrumentType: instType } = identity;
-        const rawKind = typeof inst.kind === 'string' ? inst.kind.toLowerCase() : '';
+        const rawKind = reportedKind(inst.kind);
+        if (rawKind === null) throw new ShapeError('Variational 持仓合约类别无效');
 
         if (wantedSet) {
           if (instType !== 'perpetual_future' && instType !== 'perpetual_rwa_future') continue;
           const symbol = `${rawUnderlying}USDT`;
           if (!variationalBase(symbol) || !wantedSet.has(symbol)) continue;
           if (instType === 'perpetual_future') {
-            if (rawKind && rawKind !== 'crypto') continue;
+            if (rawKind !== '' && rawKind !== 'crypto') continue;
             const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
             if (isZero(signedQty)) continue;
             const statsEntry = await resolveStats(rawUnderlying, true);
@@ -929,7 +934,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
               tradableNative: true,
             });
           } else {
-            if (rawKind && rawKind !== 'equity' && rawKind !== 'etf') continue;
+            if (rawKind !== '' && rawKind !== 'equity' && rawKind !== 'etf') continue;
             if (knownEquityTickerOf(rawUnderlying) !== rawUnderlying) continue;
             const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
             if (isZero(signedQty)) continue;

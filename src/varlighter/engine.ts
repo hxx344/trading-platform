@@ -2384,13 +2384,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const result = new Map<string, TokenQuote>();
     if (!quoter?.usable()) return result;
     const jobs: (() => Promise<void>)[] = [], phase = anySignal([signal], TOKEN_QUOTE_PHASE_MS), open = held();
+    const scheduled = new Map<VenueId, number>();
     for (const key of [...activeKeys()].sort()) {
       const pair = pairOf(key), varLeg = pair && [pair.a, pair.b].find(leg => leg.venue === 'var'), listing = varLeg && listings.get(varLeg.symbol);
       if (!pair || !varLeg || !listing) continue;
       if (!quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; continue; }
+      const venue = pair.a.venue === 'var' ? pair.b.venue : pair.a.venue;
+      const count = scheduled.get(venue) ?? 0;
+      if (count >= MAX_DEPTH_MARKETS) { stats.tokenSkipped++; continue; }
+      scheduled.set(venue, count + 1);
       jobs.push(async () => {
         // 到了阶段时限，或这一轮里前面的请求让 token 不可用了（被拒、被拦截）：剩下的不再发。
-        if (phase.aborted || !quoter.usable()) { stats.tokenSkipped++; return; }
+        if (phase.aborted || !quoter.usable() || !quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; return; }
         const position = open.get(key);
         const qty = varQuoteQty(position ? strategyOf(position) : paramsOf(key), pair.a.venue === 'var' ? 'a' : 'b', pair.ratio, listing.mark);
         if (!qty) { stats.tokenSkipped++; return; }
@@ -2773,6 +2778,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     varMarkets = new Map(fetched.map(listing => [listing.ticker, varMarket(listing)]));
     rebuildPairs();
     const asked = await tokenQuotes(signal, stats);
+    if (signal.aborted) return;
     const recorded = recording.varQuotes(asked, listings);
     const fresh: { pair: PairInfo; sample: Sample }[] = [];
     for (const pair of pairs) {

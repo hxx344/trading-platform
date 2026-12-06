@@ -446,9 +446,18 @@ test('到期边界和 Trade 只采信同一最终锚的祖先，同高度旧分�
     await assert.rejects(verify(), /尚未按最终祖先/);
     pinnedLogs = rangeLogs;
     assert.equal(await verify(), true);
-    rangeLogs = pinnedLogs = [tradeLog({ ...report, executedBuyAmount: (bought - 1n).toString() }, header(n).number, header(n).hash)];
+    const conflicting = tradeLog({ ...report, executedBuyAmount: (bought - 1n).toString() }, header(n).number, header(n).hash);
+    for (const rows of [[canonical, conflicting], [conflicting, canonical]]) {
+      pinnedLogs = rows;
+      await assert.rejects(verify(), /互斥收付/, '按哈希复读的两种实收均须参与核对');
+    }
+    rangeLogs = pinnedLogs = [canonical, { ...canonical }];
+    assert.equal(await verify(), true, '重复投递唯一规范成交可去重');
+    rangeLogs = pinnedLogs = [conflicting];
     assert.equal(await verify(), false, '同一 UID 的已证明收付与回报相差一个原始单位');
   }
+  rangeLogs = pinnedLogs = [tradeLog(report, header(99).number, header(99).hash), tradeLog(report, header(96).number, header(96).hash)];
+  await assert.rejects(verify(), /不同结算块/, '同一 FOK 不能在两个规范块分别结算');
   const other = historicalCowOrder(TEST_ADDR, expiry, sold, bought);
   for (const otherOrder of [{ ...report, owner: OTHER_ADDR }, other]) {
     rangeLogs = pinnedLogs = [tradeLog(otherOrder, header(99).number, header(99).hash)];
@@ -494,6 +503,85 @@ test('节点切换后同高度、相邻或更远的最终头替换旧锚，旧�
     const fill = await readOnchainCowFilledAmount(rpc, order.uid, progress);
     assert.equal(fill.anchorHash, hashAt(finalHeight));
     assert.deepEqual(pinned, [hashAt(50)]);
+  }
+});
+
+test('到期续证跨重启遇到第三个最终头，仅本轮最终头可授权零成交归档', async () => {
+  const expiry = 1_800_000_180, now = (expiry + 2_400) * 1_000;
+  const order = historicalCowOrder(TEST_ADDR, expiry, 500_000_000n, 550n * 10n ** 18n);
+  const hashAt = (n: number, branch: number) => numericBlockHash(n + 1_000 * branch);
+  for (const changed of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-current-final-'));
+    let head = 84, branch = 0, staleNumbers = true;
+    const stateReads: string[] = [];
+    const base = makeFakeRpc({});
+    const rpc: RpcClient = {
+      async batch(calls) { return Promise.all(calls.map(async c => ({ ok: true as const, result: await this.request(c.method, c.params) }))); },
+      async request(method, params) {
+        if (method === 'eth_getBlockByNumber') {
+          const tag = params[0], n = tag === 'finalized' || tag === 'latest' ? head : Number(tag);
+          const b = tag !== 'finalized' && tag !== 'latest' && n <= 116 && staleNumbers ? 0 : branch;
+          return { number: '0x' + n.toString(16), hash: hashAt(n, b), parentHash: hashAt(n - 1, b), baseFeePerGas: '0x1',
+            timestamp: '0x' + (expiry + (n - 50) * 12).toString(16) };
+        }
+        if (method === 'eth_call') {
+          const call = params[0] as { to: string; data: string };
+          const pin = params[1] as { blockHash: string; requireCanonical: boolean };
+          if (call.to.toLowerCase() === historyAddress) {
+            assert.equal(pin.requireCanonical, true);
+            return head === 144 && pin.blockHash === hashAt(head, branch) ? hashAt(Number(call.data), branch) : '0x';
+          }
+          if (call.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+            assert.equal(pin.requireCanonical, true);
+            stateReads.push(pin.blockHash);
+            return numericBlockHash(pin.blockHash === hashAt(50, 0) ? 0n : BigInt(order.sellAmount));
+          }
+        }
+        return base.request(method, params);
+      },
+    };
+    const connect = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+      cowClient: makeFakeCow().client, createRpcClient: () => rpc, now: () => now, sleep: async () => {}, log: () => {} });
+    let engine = connect();
+    const recover = () => engine.recoverOnBoot(new AbortController().signal);
+    try {
+      await engine.setupWallet({ privateKey: TEST_PK });
+      engine.store.insertCowOrder({ orderUid: order.uid, owner: TEST_ADDR, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: null,
+        sellToken: order.sellToken, buyToken: order.buyToken, sellAmountRaw: order.sellAmount, buyAmountRaw: order.buyAmount,
+        executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.91, anchorCrAtCreate: 0.99, discountPct: 8,
+        validTo: expiry, status: 'canceled', createdAt: (expiry - 180) * 1000, updatedAt: now, cancelRequestedAt: null, error: null });
+      const work = () => restoreCowProof(engine.store.getMeta(cowProofKey(order.uid, 'expiry'))).work;
+      await recover();
+      assert.equal(work()?.ancestry?.height, 68);
+      head = 116;
+      await recover();
+      await recover();
+      assert.equal(work()?.renewal?.ancestry?.height, 100);
+      assert.deepEqual(stateReads, []);
+      await engine.drain();
+      engine = connect();
+      head = 144;
+      branch = changed ? 1 : 0;
+      await recover();
+      if (changed) {
+        assert.deepEqual(stateReads, [], '旧视图仍按高度返回两个旧锚，第三个最终头的祖先证据不相符');
+        assert.equal(engine.store.unverifiedArchivedCowOrders(1)[0]?.orderUid, order.uid);
+        assert.equal(engine.stateView().bootRecovered, false);
+        staleNumbers = false;
+        await recover();
+        assert.match(engine.store.getCowOrder(order.uid)?.error ?? '', /filledAmount=500000000/);
+        assert.equal(engine.store.getCowOrder(order.uid)?.status, 'attention');
+        assert.deepEqual(stateReads, [hashAt(50, 1)]);
+      } else {
+        assert.equal(engine.store.getCowOrder(order.uid)?.status, 'expired');
+        assert.deepEqual(stateReads, [hashAt(50, 0)]);
+        const row = engine.store.db.prepare('SELECT finalized_anchor_hash FROM apyx_cow_orders WHERE order_uid = ?').get(order.uid);
+        assert.equal(row?.finalized_anchor_hash, hashAt(144, 0));
+      }
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1098,10 +1186,10 @@ test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进�
   const filled = cowReport(signed.payload, signed.orderUid);
   fillCowReport(filled, (560n * 10n ** 18n).toString());
   const archived = historicalCowOrder(TEST_ADDR, expiry - 60, 500_000_000n, 550n * 10n ** 18n);
-  const cutoff = tip - 100, traded = cutoff - 36;
+  const cutoff = tip - 100, traded = cutoff - 36, otherBranch = cutoff - 20;
   cow.orders.set(filled.uid, filled);
   const state = { filledAmounts: new Map([[filled.uid, BigInt(filled.sellAmount)]]),
-    trades: [tradeLog(filled, '0x' + traded.toString(16), fakeBlockHash(traded))], historySupported: false,
+    trades: [tradeLog({ ...filled, executedBuyAmount: filled.buyAmount }, '0x' + otherBranch.toString(16), '0x' + 'bb'.repeat(32))], historySupported: false,
     blockTime: () => nowSec, finalizedTime: () => nowSec - (tip - finalized) * 12 };
   const batches: number[] = [];
   const makeRpc = () => {
@@ -1126,8 +1214,9 @@ test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进�
         executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.91, anchorCrAtCreate: 0.99, discountPct: 8, validTo: r.validTo,
         status: r === archived ? 'canceled' : 'open', createdAt: (r.validTo - 600) * 1000, updatedAt: now, cancelRequestedAt: null, error: null });
     }
-    // 上一版已有规范状态块哈希，缺少该块属于最终锚的证明。
-    engine.store.db.prepare('UPDATE apyx_cow_orders SET finalized_block_hash = ? WHERE order_uid = ?').run(fakeBlockHash(cutoff - 5), archived.uid);
+    // 上一版保存了锚和状态块，但证明可能只接到更早一轮的最终头。
+    engine.store.db.prepare('UPDATE apyx_cow_orders SET finalized_block_hash = ?, finalized_anchor_hash = ? WHERE order_uid = ?')
+      .run(fakeBlockHash(cutoff - 5), fakeBlockHash(finalized), archived.uid);
     await recover();
     const first = progress(filled.uid, 'expiry')!.ancestry!;
     assert.equal(first.height, finalized - 16);
@@ -1141,18 +1230,37 @@ test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进�
     assert.deepEqual(progress(filled.uid, 'expiry')?.ancestry, first);
     finalized = tip;
     let sawRenewal = false;
-    for (let i = 0; i < 10 && !progress(filled.uid, 'trade')?.ancestry; i++) {
+    for (let i = 0; i < 12 && !engine.store.getCowOrder(filled.uid)?.error?.includes('区块哈希均不属于最终祖先'); i++) {
       await recover();
       sawRenewal ||= !!progress(filled.uid, 'expiry')?.renewal?.ancestry;
       assert.equal(bn.placed.length, 0);
     }
     assert.equal(sawRenewal, true);
-    const path = progress(filled.uid, 'trade')!.ancestry!;
+    assert.match(engine.store.getCowOrder(filled.uid)?.error ?? '', /区块哈希均不属于最终祖先/);
+    assert.equal(engine.store.listActivePositions('live').length, 0, '只有旧分支日志时不得记账或永久终结');
+    // 首页仍包含同一 UID 的旧日志。规范成交出现在第二页，两个高度均需跨轮走父块。
+    const canonical = tradeLog(filled, '0x' + traded.toString(16), fakeBlockHash(traded));
+    const otherAmount = tradeLog({ ...filled, executedBuyAmount: (BigInt(filled.executedBuyAmount) - 1n).toString() }, canonical.blockNumber, canonical.blockHash);
+    const old = state.trades[0]!, furtherOld = cutoff - 27;
+    state.trades.push(tradeLog(filled, '0x' + furtherOld.toString(16), '0x' + 'bc'.repeat(32)), canonical, otherAmount);
+    await recover();
+    const paths = progress(filled.uid, 'trade')!;
+    assert.equal(paths.tradeHashes?.[otherBranch], fakeBlockHash(otherBranch));
+    assert.equal(paths.tradePaths?.[furtherOld]?.height, cutoff - 16, '尚未证明的首页候选与第二页候选各自保留进度');
+    const path = paths.ancestry!;
     assert.deepEqual([path.rootHash, path.target, path.height], [fakeBlockHash(cutoff), traded, cutoff - 16]);
     await engine.drain();
     engine = connect();
-    assert.deepEqual(progress(filled.uid, 'trade')?.ancestry, path);
-    for (let i = 0; i < 5 && !bn.placed.length; i++) await recover();
+    assert.deepEqual(progress(filled.uid, 'trade'), paths);
+    for (let i = 0; i < 5 && !engine.store.getCowOrder(filled.uid)?.error?.includes('互斥收付'); i++) await recover();
+    assert.match(engine.store.getCowOrder(filled.uid)?.error ?? '', /互斥收付/);
+    state.trades.reverse();
+    await recover();
+    assert.match(engine.store.getCowOrder(filled.uid)?.error ?? '', /互斥收付/);
+    assert.equal(bn.placed.length, 0);
+    assert.equal(engine.store.listActivePositions('live').length, 0);
+    state.trades = [old, canonical, { ...canonical }];
+    await recover();
     await recover();
     assert.equal(engine.store.getCowOrder(filled.uid)?.status, 'filled');
     assert.equal(engine.store.getCowOrder(archived.uid)?.status, 'expired');
@@ -1166,6 +1274,114 @@ test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进�
     assert.equal(engine.store.listActivePositions('live')[0]?.apxQtyRaw, filled.executedBuyAmount);
     assert.equal(bn.placed.length, 1);
     assert.ok(batches.length > 0 && batches.every(size => size > 0 && size <= 16));
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('孤儿单的历史状态长期缺失时，后续 UID 独立核实，重启后保留原待核项', async () => {
+  const nowSec = 1_800_000_000, expiry = nowSec - 240, now = nowSec * 1000;
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-orphan-queue-'));
+  const cow = makeFakeCow();
+  const first = historicalCowOrder(TEST_ADDR, expiry, 500_000_000n, 550n * 10n ** 18n);
+  const second = historicalCowOrder(TEST_ADDR, expiry, 510_000_000n, 550n * 10n ** 18n);
+  first.status = 'expired';
+  fillCowReport(second, (560n * 10n ** 18n).toString());
+  cow.orders.set(first.uid, first);
+  cow.orders.set(second.uid, second);
+  const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+  const height = 25_000_000 - 21;
+  const rpc = makeFakeRpc({ filledAmounts: new Map([[second.uid, BigInt(second.sellAmount)]]),
+    blockTime: () => nowSec, trades: [tradeLog(second, '0x' + height.toString(16), fakeBlockHash(height))] });
+  let available = false, listed = true, listUnavailable = false, attempts = 0;
+  const walletRpc: RpcClient = { ...rpc, async request(method, params) {
+    if (method === 'eth_call' && (params[0] as { data: string }).data?.includes(first.uid.slice(2))) {
+      attempts++;
+      if (!available) throw new Error('该 UID 的历史截面暂不可读');
+    }
+    return rpc.request(method, params);
+  } };
+  const client: CowClient = { ...cow.client, async listAccountOrders(owner, opts, signal) {
+    if (listUnavailable) throw new Error('账户历史暂不可读');
+    const reports = await cow.client.listAccountOrders(owner, opts, signal);
+    return listed ? reports : reports.filter(r => r.uid !== first.uid);
+  } };
+  const connect = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: client,
+    binance: bn.connector, binanceBinding: BINANCE_BINDING, createRpcClient: () => walletRpc, now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = connect();
+  const recover = () => engine.recoverOnBoot(new AbortController().signal);
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    for (let i = 0; i < 4; i++) {
+      if (i === 2) { await engine.drain(); engine = connect(); listed = false; }
+      listUnavailable = i === 2;
+      await recover();
+      assert.equal(attempts, i + 1);
+      assert.equal(engine.stateView().bootRecovered, false);
+      assert.deepEqual(engine.store.pendingCowOrphans(TEST_ADDR, 'eoa', 5).map(r => [r.uid, r.error]), [[first.uid, '该 UID 的历史截面暂不可读']]);
+      assert.equal(engine.store.getCowOrder(first.uid), null);
+      const known = engine.store.getCowOrder(second.uid)!;
+      assert.equal(known.status, 'attention', '另一笔已证实的孤儿成交交人工核对既有敞口');
+      assert.equal(known.executedBuyRaw, second.executedBuyAmount);
+      assert.equal(known.accountedApxRaw, second.executedBuyAmount);
+      assert.equal(engine.store.getPosition(known.positionId!)?.status, 'attention');
+      assert.equal(engine.store.insertCowOrder({ ...known, orderUid: first.uid, status: 'prepared', positionId: null, tierIndex: 0,
+        sellAmountRaw: first.sellAmount, buyAmountRaw: first.buyAmount, accountedApxRaw: '0', executedSellRaw: '0', executedBuyRaw: '0' }), false,
+      '已发现的 UID 在恢复队列中保留，不能由新意图认领');
+      assert.equal(bn.placed.length, 0);
+    }
+    available = true;
+    await recover();
+    assert.equal(engine.stateView().bootRecovered, true);
+    assert.equal(engine.store.getCowOrder(first.uid)?.status, 'expired');
+    assert.deepEqual(engine.store.pendingCowOrphans(TEST_ADDR, 'eoa', 5), []);
+    assert.equal(engine.store.listActivePositions('live').length, 1);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('孤儿单批量达到上限时，重启先查尚未访问的 UID', async () => {
+  const now = 1_800_000_000_000, expiry = now / 1_000 - 240;
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-orphan-rotation-'));
+  const cow = makeFakeCow();
+  for (let i = 0; i < 65; i++) {
+    const r = historicalCowOrder(TEST_ADDR, expiry, 500_000_000n + BigInt(i), 550n * 10n ** 18n);
+    cow.orders.set(r.uid, { ...r, status: 'expired' });
+  }
+  const uids = [...cow.orders.keys()], last = uids[64]!;
+  const reads: string[] = [];
+  const base = makeFakeRpc({});
+  const rpc: RpcClient = { ...base, async request(method, params) {
+    if (method === 'eth_call') {
+      const call = params[0] as { to: string; data: string };
+      if (call.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+        const [uid] = AbiCoder.defaultAbiCoder().decode(['bytes'], '0x' + call.data.slice(10));
+        reads.push(uid);
+        if (uid !== last) throw new Error('历史状态暂不可用');
+      }
+    }
+    return base.request(method, params);
+  } };
+  const connect = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    cowClient: cow.client, createRpcClient: () => rpc, now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = connect();
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.deepEqual(reads, uids.slice(0, 64));
+    assert.equal(engine.store.pendingCowOrphans(TEST_ADDR, 'eoa', 1)[0].uid, last);
+    await engine.drain();
+    engine = connect();
+    reads.length = 0;
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(reads[0], last);
+    assert.equal(reads.length, 64);
+    assert.equal(engine.store.getCowOrder(last)?.status, 'expired');
+    assert.equal(engine.store.pendingCowOrphans(TEST_ADDR, 'eoa', 65).length, 64);
+    assert.equal(engine.stateView().bootRecovered, false);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -1330,6 +1546,9 @@ test('原买单缺最终 Trade 时人工卖出与轮询平空都等待，补证�
       const buy = seedLegacyBuy(engine, pos.id, now);
       const [buyUid, buyAmount] = [...buy.filledAmounts][0]!;
       rpc.filledAmounts.set(buyUid, buyAmount);
+      // 前一版已记最终头和成交块；缺少核清整段规范日志的新版证明时，发单仍须等待。
+      engine.store.db.prepare('UPDATE apyx_cow_orders SET finalized_block_hash = ?, finalized_anchor_hash = ? WHERE order_uid = ?')
+        .run(fakeBlockHash(25_000_000), fakeBlockHash(25_000_000), buyUid);
       const original = engine.store.getCowOrder(buyUid)!;
       assert.equal(engine.store.insertCowOrder({ ...original, binanceAccountKey: 'foreign', status: 'open' }), false);
       assert.deepEqual(engine.store.getCowOrder(buyUid), original);
@@ -2109,6 +2328,9 @@ test('R3 故障路径 A：冷启动断点恢复（inflight 对冲、hedging 续�
 
   // 2) 断点持仓 2：处于 unwinding，apxUSD 已全部卖出但平空中断残留净空单 2.0
   const entryEvidence = seedLegacyBuy(prep, pHedge, now);
+  prep.store.db.prepare('UPDATE apyx_cow_orders SET finalized_anchor_hash = ?, finalized_block_hash = ? WHERE position_id = ?')
+    .run(fakeBlockHash(25_000_000), fakeBlockHash(25_000_000), pHedge);
+  assert.equal(prep.store.positionFillState(prep.store.getPosition(pHedge)!), 'pending', '旧锚不能直接解锁活动仓位的续对冲');
   const pUnwind = '00000000-0000-4000-8000-000000000202';
   prep.store.insertPosition({
     tradingAddress: TEST_ADDR, binanceAccountKey: TEST_BINANCE_KEY,
@@ -4288,7 +4510,7 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     rpcWrapper.request = async (method, params, timeoutMs) => {
       if (method === 'eth_getLogs') {
         const block = await world.rpc.request('eth_getBlockByNumber', ['finalized', false]) as { number: string; hash: string };
-        return [tradeLog(orphanSell, block.number, block.hash)];
+        return logsForBlock([tradeLog(orphanSell, block.number, block.hash)], params[0] as Parameters<typeof logsForBlock>[1]);
       }
       return logRpc(method, params, timeoutMs);
     };

@@ -14,7 +14,7 @@ import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
   parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
 } from '../chain-finality.ts';
-import { cowSettlementBlock, cowTradeBlock, type CowProofProgress } from './cow-finality.ts';
+import { COW_TRADE_BLOCK_LOOKBACK, cowSettlementBlock, cowTradeBlockHash, type CowProofProgress } from './cow-finality.ts';
 import { abiEncode, addressOf, eventTopic, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
@@ -27,7 +27,7 @@ import {
   ETH_MAINNET_CHAIN_ID,
   validEthRpcUrl,
 } from './contracts.ts';
-import { COW_MAX_TTL_SEC, encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
+import { encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
 import type { ApyxApproveTxRecord, ApyxVaultTxKind, ApyxVaultTxRecord, ApyxWalletMode } from './exec-types.ts';
 import { VAULT_RUNTIME_CODE } from './vault-artifact.ts';
 import {
@@ -785,23 +785,53 @@ export async function matchesFinalizedCowTrade(
       return data === tradeData(decodeUint256(data, 2), decodeUint256(data, 3));
     });
   };
-  const first = Math.max(0, block.number - Math.ceil(COW_MAX_TTL_SEC / 12));
-  for (let to = block.number; to >= first;) {
+  const first = Math.max(0, block.number - COW_TRADE_BLOCK_LOOKBACK);
+  let pending: Error | undefined;
+  const defer = (reason: unknown) => { pending ??= reason instanceof Error ? reason : new Error('等待 GPv2 Trade 查询完成'); };
+  let sawOtherBranch = false;
+  const provenAmounts = new Set<string>();
+  const provenBlocks = new Set<string>();
+  for (let to = block.number; to >= first; to -= 32) {
     const from = Math.max(first, to - 31);
-    for (const log of await logsAt({ fromBlock: toQuantity(from), toBlock: toQuantity(to) })) {
-      const height = receiptBlockHeight(log.blockNumber);
-      if (height < from || height > to) throw new Error('GPv2 Trade 日志高度超出最终规范区间');
-      const ancestor = await cowTradeBlock(rpc, height, block, progress);
-      if (ancestor.hash !== log.blockHash?.toLowerCase()) throw new Error('GPv2 Trade 区块哈希与最终祖先不一致');
-      const pinned = await logsAt({ blockHash: ancestor.hash });
-      if (!pinned.some(row => row.blockHash?.toLowerCase() === ancestor.hash && receiptBlockHeight(row.blockNumber) === height
-          && row.data.toLowerCase() === log.data.toLowerCase())) {
-        throw new Error('尚未按最终祖先的区块哈希读到相同 GPv2 Trade');
-      }
-      return log.data.toLowerCase() === expected;
+    let logs;
+    try { logs = await logsAt({ fromBlock: toQuantity(from), toBlock: toQuantity(to) }); }
+    catch (error) { defer(error); continue; }
+    const heights = new Map<number, typeof logs>();
+    for (const log of logs) {
+      try {
+        const height = receiptBlockHeight(log.blockNumber);
+        if (height < from || height > to || typeof log.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(log.blockHash)) {
+          throw new Error('GPv2 Trade 日志缺少有效区块哈希或高度超出查询区间');
+        }
+        const rows = heights.get(height);
+        if (rows) rows.push(log);
+        else heights.set(height, [log]);
+      } catch (error) { defer(error); }
     }
-    to = from - 1;
+    for (const [height, rows] of heights) {
+      try {
+        const hash = await cowTradeBlockHash(rpc, height, block, progress);
+        const canonical = rows.filter(row => row.blockHash.toLowerCase() === hash);
+        if (!canonical.length) {
+          sawOtherBranch = true;
+          continue;
+        }
+        const pinned = await logsAt({ blockHash: hash });
+        const amounts = new Set<string>(pinned.filter(row => row.blockHash?.toLowerCase() === hash && receiptBlockHeight(row.blockNumber) === height)
+          .map(row => row.data.toLowerCase()));
+        for (const data of amounts) provenAmounts.add(data);
+        if (amounts.size) provenBlocks.add(hash);
+        for (const row of canonical) {
+          if (!amounts.has(row.data.toLowerCase())) throw new Error('尚未按最终祖先的区块哈希读到相同 GPv2 Trade');
+        }
+      } catch (error) { defer(error); }
+    }
   }
+  // FOK 只结算一次。重复投递可合并，规范块或实际收付互斥时保留待核。
+  if (provenAmounts.size > 1 || provenBlocks.size > 1) throw new Error('同一 UID 的最终 GPv2 Trade 出现互斥收付或不同结算块，等待一致证据');
+  if (pending) throw pending;
+  if (provenAmounts.size === 1) return provenAmounts.has(expected);
+  if (sawOtherBranch) throw new Error('GPv2 Trade 区块哈希均不属于最终祖先，等待规范成交日志');
   throw new Error('尚未定位到该 UID 的 GPv2 Trade，等待日志索引可读');
 }
 

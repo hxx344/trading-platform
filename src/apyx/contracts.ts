@@ -23,8 +23,45 @@ export const COW_API_BASE = 'https://api.cow.fi/mainnet';
 export const APYX_WALLET_FILE = 'apyx-wallet.json';
 export const APYX_VAULT_SETUP_FILE = 'apyx-vault-setup.json';
 export const APYX_VAULT_KNOWN_FILE = 'apyx-vault-known.json';
+// v0.196.0 金库运行时代码的 keccak256，供恢复旧金库时识别。
+export const VAULT_LEGACY_RUNTIME_HASH = '0x6d8d8d038c0d67aee8d53600d69e23c53f0214239c56bdce24cacc57e80c842c';
+
+/** 金库身份读取须覆盖已确认的创建区块，区块时间允许滞后 120 秒或领先本机 30 秒。 */
+export function vaultHeadIsCurrent(
+  blockNumber: number, blockTimestampMs: number, nowMs: number, creationHeight: number,
+): boolean {
+  const ageMs = nowMs - blockTimestampMs;
+  return Number.isSafeInteger(creationHeight) && creationHeight >= 0
+    && Number.isSafeInteger(blockNumber) && blockNumber >= creationHeight
+    && Number.isSafeInteger(blockTimestampMs) && blockTimestampMs > 0
+    && Number.isSafeInteger(nowMs) && nowMs > 0
+    && ageMs >= -30_000 && ageMs <= 120_000;
+}
 export const APYX_EXEC_DB_FILE = 'apyx-exec.sqlite';
 export const APYX_HEDGE_SYMBOL = 'STRCUSDT';
+
+/** 仅在 action 及其金额/目标都经过编码器校验后用于选择恢复通道。 */
+export function isVaultRecoveryAction(intent: { action: string; amount?: unknown; newOperator?: unknown }): boolean {
+  switch (intent.action) {
+    case 'withdrawToken':
+    case 'withdrawETH':
+    case 'rescueERC20':
+    case 'revokeRelayerApprovals':
+    case 'pause':
+    case 'emergencyPause':
+    case 'bumpOrderEpoch':
+    case 'invalidateCowOrders':
+    case 'cancelOwnershipTransfer':
+    case 'acceptOwnership':
+      return true;
+    case 'approveRelayer':
+      return typeof intent.amount === 'string' && /^0+(?:\.0+)?$/.test(intent.amount.trim());
+    case 'setOperator':
+      return typeof intent.newOperator === 'string' && /^0x0{40}$/i.test(intent.newOperator.trim());
+    default:
+      return false;
+  }
+}
 
 export const APYX_DECIMALS = {
   apxUsd: 18,

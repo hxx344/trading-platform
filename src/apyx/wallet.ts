@@ -8,8 +8,7 @@
 // 4) 任何返回值、报错、日志绝不带私钥或完整自定义 RPC URL。
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { keccak256 } from '../aster/eip712.ts';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
@@ -19,14 +18,11 @@ import { validTradeRequestId } from '../trade-request.ts';
 import {
   abiEncode,
   addressOf,
-  bytesOf,
   eventTopic,
-  hexOf,
   isAddress,
   lower,
-  minimalBytes,
   quantity,
-  rlpEncode,
+  selector,
   signTransaction,
   toQuantity,
   type Eip1559Transaction,
@@ -60,12 +56,16 @@ import {
 import { encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
 import type { ApyxApproveTxRecord, ApyxVaultTxKind, ApyxVaultTxRecord, ApyxWalletMode } from './exec-types.ts';
 import { VAULT_RUNTIME_CODE } from './vault-artifact.ts';
+import { rebuildLegacyVaultDeploymentData } from './legacy-vault-deploy.ts';
+import { computeCreateAddress } from './vault-proof.ts';
+export { computeCreateAddress } from './vault-proof.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
   VAULT_MAX_APX_APPROVAL,
   VAULT_MAX_INVALIDATE_BATCH,
   VAULT_MAX_USDC_APPROVAL,
   VAULT_REASON_LABELS,
+  classifyVaultRuntime,
   decodeVaultState,
   encodeAcceptOwnershipCall,
   encodeApproveRelayerCall,
@@ -86,6 +86,7 @@ import {
   encodeWithdrawEthCall,
   encodeWithdrawTokenCall,
   validateGuardConfig,
+  vaultDeploymentDigest,
   type VaultGuardConfig,
 } from './vault-deploy.ts';
 
@@ -138,10 +139,12 @@ export interface ApyxPendingVaultDeployTx {
 
 export interface ApyxPendingVaultDeploy extends ApyxPendingVaultDeployTx {
   previous?: ApyxPendingVaultDeployTx;
+  earlierHashes?: string[];
 }
 
 /** 未完成部署前的独立暂存文件（apyx-vault-setup.json，0o600）；转正后写标准 apyx-wallet.json 并删除本文件，保证无损回滚 v0.194.0。 */
 export interface ApyxVaultSetupFile {
+  setupId: string;
   operatorPrivateKey: string;
   expectedOwner: string;
   guardConfig: SerializedVaultGuardConfig;
@@ -150,12 +153,24 @@ export interface ApyxVaultSetupFile {
   createdAt: number;
 }
 
+type StoredVaultSetup = Omit<ApyxVaultSetupFile, 'setupId'> & { setupId?: string };
+const SETUP_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|legacy-[0-9a-f]{64})$/;
+
 /** 已知金库线索（apyx-vault-known.json，不含私钥）：同一 Operator + Owner 重录时直接沿用历史金库，避免重复花部署 Gas。 */
-export interface ApyxVaultKnownFile {
+interface VaultIdentity {
   operator: string;
   owner: string;
   vaultAddress: string;
+}
+
+interface VaultDeploymentHint extends VaultIdentity {
+  hashes: string[];
+}
+
+export interface ApyxVaultKnownFile extends VaultIdentity {
+  creationTxHash?: string;
   updatedAt: number;
+  pendingDeployments?: VaultDeploymentHint[];
 }
 
 export interface ApyxVaultSetupOnchainStatus {
@@ -199,6 +214,7 @@ export interface ApyxVaultWalletFile {
   operatorPrivateKey: string;
   vaultAddress: string;
   expectedOwner?: string;
+  creationTxHash?: string;
   rpcUrl?: string;
 }
 
@@ -207,6 +223,9 @@ export type ApyxWalletFile = ApyxEoaWalletFile | ApyxVaultWalletFile;
 export interface ApyxOnchainVaultState {
   vaultAddress: string;
   codeVerified: boolean;
+  creationVerified: boolean;
+  creationHeight: number | null;
+  legacy: boolean;
   codeHashMismatch: boolean;
   owner: string | null;
   pendingOwner: string | null;
@@ -350,7 +369,8 @@ function validWalletObject(value: unknown): value is ApyxWalletFile {
   }
 
   if (raw.mode === 'vault') {
-    if (keys.some(k => k !== 'mode' && k !== 'operatorPrivateKey' && k !== 'vaultAddress' && k !== 'expectedOwner' && k !== 'rpcUrl')) return false;
+    if (keys.some(k => !['mode', 'operatorPrivateKey', 'vaultAddress', 'expectedOwner', 'creationTxHash', 'rpcUrl'].includes(k))) return false;
+    if (raw.creationTxHash !== undefined && (typeof raw.creationTxHash !== 'string' || !HASH_RE.test(raw.creationTxHash))) return false;
     if (typeof raw.operatorPrivateKey !== 'string' || !PRIVATE_KEY_RE.test(raw.operatorPrivateKey)) return false;
     if (!isNonZeroAddress(raw.vaultAddress)) return false;
     let opAddr: string;
@@ -438,27 +458,34 @@ export function deserializeVaultGuardConfig(raw: SerializedVaultGuardConfig): Va
 /** 部署意图只取构造 calldata，允许同一部署按原 nonce 提高 Gas 费用。 */
 export function vaultDeployIntentHash(operator: string, expectedOwner: string, guardConfig: SerializedVaultGuardConfig): Hex {
   const data = encodeVaultDeploymentData(lower(expectedOwner), lower(operator), deserializeVaultGuardConfig(guardConfig));
-  return hexOf(keccak256(bytesOf(data)));
+  return vaultDeploymentDigest(data);
 }
 
 /** 只在本地核对既有部署哈希。原暂存早于 SQLite 记录时，仍能验证该私钥、Owner 和构造参数的归属。 */
-export function matchesStoredVaultDeployment(previous: ApyxPendingVaultDeployTx, operatorKey: string, owner: string, guard: VaultGuardConfig): boolean {
-  const operator = lower(addressOf(operatorKey));
+function matchesStoredVaultData(previous: ApyxPendingVaultDeployTx, operatorKey: string, operator: string, data: Hex): boolean {
   const gasLimit = BigInt(previous.gasLimit), maxFeePerGas = BigInt(previous.maxFeePerGas);
   const maxPriorityFeePerGas = BigInt(previous.maxPriorityFeePerGas);
   if (lower(previous.expectedVaultAddress) !== computeCreateAddress(operator, previous.nonce) || gasLimit <= 0n ||
       gasLimit > MAX_VAULT_DEPLOY_GAS_LIMIT || maxFeePerGas <= 0n || gasLimit * maxFeePerGas > MAX_VAULT_DEPLOY_FEE_WEI ||
       maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) return false;
   const original = { chainId: ETH_MAINNET_CHAIN_ID, to: null, value: 0n, nonce: BigInt(previous.nonce),
-    gasLimit, maxFeePerGas, maxPriorityFeePerGas, data: encodeVaultDeploymentData(owner, operator, guard) as Hex };
+    gasLimit, maxFeePerGas, maxPriorityFeePerGas, data };
   return signTransaction(original, operatorKey).hash === lower(previous.hash);
 }
 
-/** 推导以太坊 CREATE 合约地址：仅由部署者地址与 nonce 决定，同 nonce 替换交易合约地址不变。 */
-export function computeCreateAddress(sender: string, nonce: number): string {
-  if (!isAddress(sender)) throw new TypeError('无效的部署者以太坊地址');
-  if (!Number.isSafeInteger(nonce) || nonce < 0) throw new RangeError('nonce 须为非负安全整数');
-  return hexOf(keccak256(rlpEncode([bytesOf(lower(sender)), minimalBytes(BigInt(nonce))])).subarray(12));
+/** 加价须保持当前创建数据，不能将旧合约部署替换成新版。 */
+export function matchesStoredVaultDeployment(previous: ApyxPendingVaultDeployTx, operatorKey: string, owner: string, guard: VaultGuardConfig): boolean {
+  const operator = lower(addressOf(operatorKey));
+  return matchesStoredVaultData(previous, operatorKey, operator, encodeVaultDeploymentData(owner, operator, guard));
+}
+
+/** 恢复占号时保存实际签过的版本和参数的摘要，供后续与新签发意图逐字节区分。 */
+export function storedVaultDeploymentIntentHash(previous: ApyxPendingVaultDeployTx, operatorKey: string, owner: string, guard: VaultGuardConfig): Hex | null {
+  const operator = lower(addressOf(operatorKey));
+  const current = encodeVaultDeploymentData(owner, operator, guard);
+  if (matchesStoredVaultData(previous, operatorKey, operator, current)) return vaultDeploymentDigest(current);
+  const legacy = rebuildLegacyVaultDeploymentData(owner, operator, guard);
+  return matchesStoredVaultData(previous, operatorKey, operator, legacy) ? vaultDeploymentDigest(legacy) : null;
 }
 
 function validPendingDeployTx(value: unknown, operatorAddr: string): value is ApyxPendingVaultDeployTx {
@@ -476,6 +503,7 @@ function validPendingDeployTx(value: unknown, operatorAddr: string): value is Ap
     'subject',
     'payloadHash',
     'previous',
+    'earlierHashes',
   ]);
   if (Object.keys(tx).some(k => !allowedKeys.has(k))) return false;
   if (typeof tx.nonce !== 'number' || !Number.isSafeInteger(tx.nonce) || tx.nonce < 0) return false;
@@ -492,11 +520,12 @@ function validPendingDeployTx(value: unknown, operatorAddr: string): value is Ap
   return true;
 }
 
-function validVaultSetupObject(value: unknown): value is ApyxVaultSetupFile {
+function validVaultSetupObject(value: unknown): value is StoredVaultSetup {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const raw = value as Record<string, unknown>;
-  const allowedKeys = new Set(['operatorPrivateKey', 'expectedOwner', 'guardConfig', 'rpcUrl', 'deploy', 'createdAt']);
+  const allowedKeys = new Set(['setupId', 'operatorPrivateKey', 'expectedOwner', 'guardConfig', 'rpcUrl', 'deploy', 'createdAt']);
   if (Object.keys(raw).some(k => !allowedKeys.has(k))) return false;
+  if (raw.setupId !== undefined && (typeof raw.setupId !== 'string' || !SETUP_ID_RE.test(raw.setupId))) return false;
   if (typeof raw.operatorPrivateKey !== 'string' || !PRIVATE_KEY_RE.test(raw.operatorPrivateKey)) return false;
   let opAddr: string;
   try { opAddr = lower(addressOf(raw.operatorPrivateKey)); } catch { return false; }
@@ -507,6 +536,8 @@ function validVaultSetupObject(value: unknown): value is ApyxVaultSetupFile {
   try { parseGuardConfigInput(raw.guardConfig); } catch { return false; }
   if (raw.deploy !== undefined) {
     if (!validPendingDeployTx(raw.deploy, opAddr)) return false;
+    const earlier = (raw.deploy as ApyxPendingVaultDeploy).earlierHashes;
+    if (earlier !== undefined && (!Array.isArray(earlier) || !earlier.every(h => typeof h === 'string' && HASH_RE.test(h)))) return false;
     const prev = (raw.deploy as ApyxPendingVaultDeploy).previous;
     if (prev !== undefined) {
       if (!validPendingDeployTx(prev, opAddr)) return false;
@@ -555,6 +586,11 @@ export function readApyxVaultSetup(dir: string): ApyxVaultSetupFile | null {
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { throw new Error(`${APYX_VAULT_SETUP_FILE} 不是有效的 JSON`); }
   if (!validVaultSetupObject(parsed)) throw new Error(`${APYX_VAULT_SETUP_FILE} 格式无效`);
+  // 旧暂存没有代次。仅从不随 RPC 或广播变化的公开字段派生，重启和后续写盘沿用同一标识。
+  const setupId = parsed.setupId ?? 'legacy-' + createHash('sha256').update(JSON.stringify([
+    parsed.createdAt, lower(addressOf(parsed.operatorPrivateKey)), lower(parsed.expectedOwner),
+    serializeVaultGuardConfig(deserializeVaultGuardConfig(parsed.guardConfig)),
+  ])).digest('hex');
   const normalizedDeploy: ApyxPendingVaultDeploy | undefined = parsed.deploy
     ? {
       ...normalizePendingDeployTx(parsed.deploy),
@@ -563,13 +599,14 @@ export function readApyxVaultSetup(dir: string): ApyxVaultSetupFile | null {
     : undefined;
   return {
     ...parsed,
+    setupId,
     expectedOwner: lower(parsed.expectedOwner),
     ...(normalizedDeploy ? { deploy: normalizedDeploy } : {}),
   };
 }
 
 export function writeApyxVaultSetup(dir: string, setup: ApyxVaultSetupFile): void {
-  if (!validVaultSetupObject(setup)) throw new Error('无效的金库部署暂存数据');
+  if (!validVaultSetupObject(setup) || !setup.setupId) throw new Error('无效的金库部署暂存数据');
   const file = join(dir, APYX_VAULT_SETUP_FILE);
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
   try {
@@ -592,42 +629,73 @@ export function removeApyxVaultSetup(dir: string): void {
   cleanApyxVaultSetupTemps(dir);
 }
 
+function vaultIdentity(value: unknown): VaultIdentity {
+  const raw = value as Partial<VaultIdentity> | null;
+  if (!raw || !isNonZeroAddress(raw.operator) || !isNonZeroAddress(raw.owner) || !isNonZeroAddress(raw.vaultAddress)) {
+    throw new Error('金库线索的地址无效');
+  }
+  const operator = lower(raw.operator), owner = lower(raw.owner), vaultAddress = lower(raw.vaultAddress);
+  if (operator === owner || operator === vaultAddress || owner === vaultAddress) throw new Error('金库线索的角色重合');
+  return { operator, owner, vaultAddress };
+}
+
 export function readApyxVaultKnown(dir: string): ApyxVaultKnownFile | null {
-  let text: string;
-  try { text = readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8'); } catch { return null; }
   try {
-    const raw = JSON.parse(text) as Record<string, unknown>;
-    if (
-      isNonZeroAddress(raw.operator)
-      && isNonZeroAddress(raw.owner)
-      && isNonZeroAddress(raw.vaultAddress)
-      && typeof raw.updatedAt === 'number'
-      && Number.isFinite(raw.updatedAt)
-    ) {
-      const operator = lower(raw.operator);
-      const owner = lower(raw.owner);
-      const vaultAddress = lower(raw.vaultAddress);
-      if (operator === owner || operator === vaultAddress || owner === vaultAddress) return null;
-      return { operator, owner, vaultAddress, updatedAt: raw.updatedAt };
+    const raw = JSON.parse(readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8')) as Record<string, unknown>;
+    const identity = vaultIdentity(raw);
+    if (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)
+        || (raw.creationTxHash !== undefined && (typeof raw.creationTxHash !== 'string' || !HASH_RE.test(raw.creationTxHash)))
+        || (raw.pendingDeployments !== undefined && !Array.isArray(raw.pendingDeployments))) {
+      throw new Error('金库线索格式无效');
     }
-    return null;
-  } catch {
-    return null;
+    const pendingDeployments = (raw.pendingDeployments ?? []).map((entry: VaultDeploymentHint) => {
+      const ids = vaultIdentity(entry);
+      if (!Array.isArray(entry.hashes) || !entry.hashes.every(h => typeof h === 'string' && HASH_RE.test(h))) throw new Error('金库创建哈希无效');
+      return { ...ids, hashes: [...new Set(entry.hashes.map(lower))] };
+    });
+    return {
+      ...identity, updatedAt: raw.updatedAt,
+      ...(raw.creationTxHash ? { creationTxHash: lower(raw.creationTxHash) } : {}),
+      ...(pendingDeployments.length ? { pendingDeployments } : {}),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new ContractError(500, 'vault_history_unreadable', '无法读取已有金库线索，请核对线索文件后再试');
   }
 }
 
-export function writeApyxVaultKnown(dir: string, known: ApyxVaultKnownFile): void {
-  const operator = lower(known.operator);
-  const owner = lower(known.owner);
-  const vaultAddress = lower(known.vaultAddress);
-  if (!isNonZeroAddress(operator) || !isNonZeroAddress(owner) || !isNonZeroAddress(vaultAddress)) return;
-  if (operator === owner || operator === vaultAddress || owner === vaultAddress) return;
+export function pendingVaultHashes(deploy: ApyxPendingVaultDeploy): string[] {
+  return [...new Set([deploy.hash, ...(deploy.previous ? [deploy.previous.hash] : []), ...(deploy.earlierHashes ?? [])].map(lower))];
+}
+
+function deploymentHints(known: ApyxVaultKnownFile | null): VaultDeploymentHint[] {
+  if (!known) return [];
+  return [{ ...vaultIdentity(known), hashes: known.creationTxHash ? [known.creationTxHash] : [] }, ...(known.pendingDeployments ?? [])];
+}
+
+/** 旧版顶层字段保留最近的可信绑定。以后备线索记录其他地址及其全部替换哈希，核验后才提升为主绑定。 */
+export function writeApyxVaultKnown(dir: string, known: ApyxVaultKnownFile, pendingHashes?: readonly string[]): void {
+  let old: ApyxVaultKnownFile | null;
+  try { old = readApyxVaultKnown(dir); } catch (error) {
+    if (pendingHashes) throw error;
+    return; // 已绑定钱包也保存创建哈希。不可读的历史线索保持原样。
+  }
+  const incoming = { ...vaultIdentity(known), updatedAt: known.updatedAt, creationTxHash: known.creationTxHash && lower(known.creationTxHash) };
+  const primary = !incoming.creationTxHash && old?.creationTxHash ? old : incoming;
+  const hints = new Map<string, VaultDeploymentHint>();
+  for (const item of [...deploymentHints(old), { ...vaultIdentity(incoming), hashes: pendingHashes ?? (incoming.creationTxHash ? [incoming.creationTxHash] : []) }]) {
+    if (item.vaultAddress === primary.vaultAddress && (primary.creationTxHash || !item.hashes.length)) continue;
+    const key = [item.operator, item.owner, item.vaultAddress].join('/');
+    hints.set(key, { ...vaultIdentity(item), hashes: [...new Set([...(hints.get(key)?.hashes ?? []), ...item.hashes.map(lower)])] });
+  }
+  const saved = { ...vaultIdentity(primary), updatedAt: primary.updatedAt, creationTxHash: primary.creationTxHash,
+    ...(hints.size ? { pendingDeployments: [...hints.values()] } : {}) };
   const file = join(dir, APYX_VAULT_KNOWN_FILE);
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     const fd = openSync(temp, 'wx', 0o600);
     try {
-      writeSync(fd, `${JSON.stringify({ operator, owner, vaultAddress, updatedAt: known.updatedAt })}\n`);
+      writeSync(fd, `${JSON.stringify(saved)}\n`);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -635,6 +703,7 @@ export function writeApyxVaultKnown(dir: string, known: ApyxVaultKnownFile): voi
     renameSync(temp, file);
   } catch {
     rmSync(temp, { force: true });
+    if (pendingHashes) throw new ContractError(500, 'vault_history_write_failed', '无法原子保存金库部署线索，已保留向导和原记录');
   }
 }
 
@@ -718,7 +787,7 @@ export function parseApyxWalletSetup(body: unknown, otherWallets: readonly strin
   }
 
   for (const k of Object.keys(raw)) {
-    if (k !== 'mode' && k !== 'operatorPrivateKey' && k !== 'vaultAddress' && k !== 'expectedOwner' && k !== 'rpcUrl') {
+    if (!['mode', 'operatorPrivateKey', 'vaultAddress', 'expectedOwner', 'creationTxHash', 'rpcUrl'].includes(k)) {
       throw new ContractError(400, 'unknown_field', `Vault 配置包含不支持的字段：${k}`);
     }
   }
@@ -746,11 +815,17 @@ export function parseApyxWalletSetup(body: unknown, otherWallets: readonly strin
   if (otherWallets.some(addr => isAddress(addr) && lower(addr) === vaultAddress)) {
     throw new ContractError(409, 'wallet_shared', 'Vault 金库地址不能与本平台其他模块地址冲突');
   }
+  if (!expectedOwner) throw new ContractError(400, 'invalid_owner_address', '绑定金库必须填写预期冷钱包地址 expectedOwner');
+  const creationTxHash = typeof raw.creationTxHash === 'string' ? raw.creationTxHash.trim().toLowerCase() : undefined;
+  if (raw.creationTxHash !== undefined && (!creationTxHash || !HASH_RE.test(creationTxHash))) {
+    throw new ContractError(400, 'invalid_creation_hash', '请输入有效的金库创建交易哈希');
+  }
   const wallet: ApyxVaultWalletFile = {
     mode: 'vault',
     operatorPrivateKey,
     vaultAddress,
-    ...(expectedOwner ? { expectedOwner } : {}),
+    expectedOwner,
+    ...(creationTxHash ? { creationTxHash } : {}),
     ...(rpcUrl ? { rpcUrl } : {}),
   };
   return {
@@ -814,6 +889,7 @@ export function parseVaultStageSetup(
   return {
     operatorAddress,
     setup: {
+      setupId: randomUUID(),
       operatorPrivateKey,
       expectedOwner,
       guardConfig,
@@ -943,7 +1019,7 @@ export async function readOnchainWalletState(
   };
 }
 
-/** 单次 4 条 JSON-RPC batch（Multicall3.aggregate3 + eth_getCode）原子读取 Vault 与 Operator 主网状态。 */
+/** 四条 RPC：先由 Multicall3 返回同块余额、角色与高度，再在该高度核对代码和 Operator nonce。 */
 export async function readOnchainVaultWalletState(
   rpc: RpcClient,
   vaultAddress: string,
@@ -974,9 +1050,7 @@ export async function readOnchainVaultWalletState(
 
   const replies = await rpc.batch([
     { method: 'eth_chainId', params: [] },
-    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
     { method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: encodeAggregate3(mcCalls) }, 'latest'] },
-    { method: 'eth_getCode', params: [vault, 'latest'] },
   ]);
 
   const chainReply = replies[0]!;
@@ -985,10 +1059,16 @@ export async function readOnchainVaultWalletState(
   if (chainId !== ETH_MAINNET_CHAIN_ID) {
     throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
   }
-  const core = unwrap(replies.slice(1, 3));
-  const nonce = Number(parseHexQuantity(core[0], 'operator.eth_getTransactionCount'));
-  const mc = decodeMcReply(core[1], mcCalls.length);
+  const mc = decodeMcReply(unwrap(replies.slice(1))[0], mcCalls.length);
   const { blockNumber, blockTimestamp } = decodeMcBlockHeader(mc[0], mc[1]);
+  const blockTag = toQuantity(BigInt(blockNumber));
+  const [nonceReply, codeReply] = await rpc.batch([
+    { method: 'eth_getTransactionCount', params: [operator, blockTag] },
+    { method: 'eth_getCode', params: [vault, blockTag] },
+  ]);
+  if (!nonceReply?.ok) throw nonceReply?.error ?? new Error('主网节点未返回 Operator nonce');
+  if (!codeReply) throw new Error('主网节点未返回金库运行代码');
+  const nonce = Number(parseHexQuantity(nonceReply.result, 'operator.eth_getTransactionCount'));
   const ethWei = decodeMcUint(mc[2], 'operator.getEthBalance');
   const usdcBalanceRaw = decodeMcUint(mc[3], 'USDC.balanceOf(vault)');
   const apxBalanceRaw = decodeMcUint(mc[4], 'apxUSD.balanceOf(vault)');
@@ -996,12 +1076,12 @@ export async function readOnchainVaultWalletState(
   const apxAllowanceRaw = decodeMcUint(mc[6], 'apxUSD.allowance(vault)');
   const checkedAt = now();
 
-  const codeReply = replies[3]!;
   const stateMc = mc[7]!;
   const vaultEthMc = mc[8]!;
   const crMc = mc[9]!;
 
   let codeVerified = false;
+  let legacy = false;
   let codeHashMismatch = false;
   let vaultError: string | null = null;
   if (!codeReply.ok) {
@@ -1010,11 +1090,12 @@ export async function readOnchainVaultWalletState(
     vaultError = '读取金库合约代码失败：节点返回非法 eth_getCode 结果';
   } else if (codeReply.result.length <= 2) {
     vaultError = '金库地址尚未部署合约代码（eth_getCode 为空）';
-  } else if (lower(codeReply.result) !== lower(VAULT_RUNTIME_CODE)) {
-    codeHashMismatch = true;
-    vaultError = '金库地址合约字节码与当前 ApyxCowVault 编译产物不一致';
   } else {
-    codeVerified = true;
+    const version = classifyVaultRuntime(codeReply.result);
+    legacy = version === 'legacy';
+    codeVerified = version === 'current';
+    codeHashMismatch = version === 'unknown';
+    if (codeHashMismatch) vaultError = '金库地址合约字节码与当前 ApyxCowVault 编译产物不一致';
   }
 
   let decoded: ReturnType<typeof decodeVaultState> | null = null;
@@ -1087,6 +1168,9 @@ export async function readOnchainVaultWalletState(
     vault: {
       vaultAddress: vault,
       codeVerified,
+      legacy,
+      creationVerified: false,
+      creationHeight: null,
       codeHashMismatch,
       owner,
       pendingOwner,
@@ -1755,23 +1839,22 @@ export function signVaultDeployment(
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }
 
-/**
- * 扫描同一 Operator 为同一 Owner 已部署过的标准 ApyxCowVault（已知线索 + 最近 16 个 nonce CREATE 地址）。
- * 返回 string 表示命中可沿用；null 表示全部核对确认没有；undefined 表示 RPC 读不全或 nonce 漂移（fail-closed 不得新发部署）。
- */
-export async function findExistingVaultContract(
+export interface ExistingVaultCandidates { addresses: string[]; complete: boolean }
+
+/** 扫描本地线索与最近 16 个 nonce。候选仍须核验来源、当前角色和护栏；扫描不完整时不允许另建。 */
+export async function findExistingVaultContracts(
   rpc: RpcClient,
   dir: string,
   operatorAddress: string,
   expectedOwner: string,
   nonce: number,
-): Promise<string | null | undefined> {
+): Promise<ExistingVaultCandidates | null | undefined> {
   const op = lower(operatorAddress);
   const owner = lower(expectedOwner);
   const known = readApyxVaultKnown(dir);
   const scanCount = Math.min(Math.max(0, nonce), VAULT_ADOPT_SCAN);
   const candidates = [...new Set([
-    ...(known && known.operator === op && known.owner === owner ? [known.vaultAddress] : []),
+    ...deploymentHints(known).filter(hint => hint.operator === op && hint.owner === owner).map(hint => hint.vaultAddress),
     ...Array.from({ length: scanCount }, (_, i) => computeCreateAddress(op, nonce - 1 - i)),
   ])];
   if (candidates.length === 0) return null;
@@ -1779,6 +1862,7 @@ export async function findExistingVaultContract(
   const expectedCode = lower(VAULT_RUNTIME_CODE);
   const stateCall = encodeGetVaultStateCall();
   let complete = true;
+  const matches: string[] = [];
 
   for (let start = 0; start < candidates.length; start += VAULT_ADOPT_BATCH) {
     const part = candidates.slice(start, start + VAULT_ADOPT_BATCH);
@@ -1820,14 +1904,41 @@ export async function findExistingVaultContract(
         const separationOk = onOwner !== op && onOwner !== target
           && (!onPending || ZERO_ADDR_RE.test(onPending) || (onPending !== op && onPending !== target));
         if (onOwner === owner && onOp === op && separationOk) {
-          return target;
+          matches.push(target);
         }
       } catch {
         complete = false;
       }
     }
   }
-  return complete ? null : undefined;
+  return matches.length ? { addresses: matches, complete } : complete ? null : undefined;
+}
+
+export async function findExistingVaultContract(...args: Parameters<typeof findExistingVaultContracts>): Promise<string | null | undefined> {
+  const matches = await findExistingVaultContracts(...args);
+  return matches ? matches.addresses[0] : matches;
+}
+
+export function historicalVaultHashes(known: ApyxVaultKnownFile | null, address: string): string[] {
+  return [...new Set(deploymentHints(known).filter(hint => hint.vaultAddress === lower(address)).flatMap(hint => hint.hashes))];
+}
+
+/** 只有同一最终区块已经消耗 nonce 且目标地址确实无代码，才允许清掉在途部署。 */
+export async function finalizedVaultAbsent(rpc: RpcClient, sender: string, nonce: number | bigint, target: string): Promise<boolean> {
+  const head = await rpc.request('eth_getBlockByNumber', ['finalized', false]) as { number?: unknown; hash?: unknown } | null;
+  if (!head || typeof head.hash !== 'string' || !HASH_RE.test(head.hash)) return false;
+  const height = toQuantity(quantity(head.number));
+  const readAt = (block: unknown) => rpc.batch([
+    { method: 'eth_getTransactionCount', params: [sender, block] }, { method: 'eth_getCode', params: [target, block] },
+  ]);
+  let result = await readAt({ blockHash: head.hash, requireCanonical: true });
+  if (result.some(item => !item.ok && (item.error.code === -32602 || /unsupported|invalid argument|cannot unmarshal/i.test(item.error.message)))) {
+    result = await readAt(height);
+  }
+  const [count, code] = unwrap(result);
+  if (quantity(count) <= BigInt(nonce) || code !== '0x') return false;
+  const canonical = await rpc.request('eth_getBlockByNumber', [height, false]) as { number?: unknown; hash?: unknown } | null;
+  return !!canonical && quantity(canonical.number) === quantity(head.number) && typeof canonical.hash === 'string' && lower(canonical.hash) === lower(head.hash);
 }
 
 /** 仅按存档和同一把钱包密钥复原原始字节，签名须通过同一白名单且逐字匹配已有交易哈希。 */
@@ -1932,7 +2043,7 @@ function parseGuardConfigInput(rawCfg: unknown): VaultGuardConfig {
 /** 纯只读构造供冷钱包 Owner / Safe 多签执行的 ApyxCowVault 部署或管理 calldata（绝不碰私钥或广播）。 */
 export function buildVaultOwnerCalldata(
   body: unknown,
-  context: { vaultAddress?: string | null; operatorAddress?: string | null } = {},
+  context: { vaultAddress?: string | null; operatorAddress?: string | null; legacy?: boolean } = {},
 ): VaultOwnerCalldataReply {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
@@ -2003,12 +2114,20 @@ export function buildVaultOwnerCalldata(
     if (amountRaw > cap) {
       throw new ContractError(400, 'invalid_approve_amount', `${token} 授权额度超过合约硬上限`);
     }
+    if (context.legacy && amountRaw !== 0n) throw new ContractError(409, 'legacy_vault', '旧版金库仅支持撤销授权');
+    if (amountRaw > 0n && (typeof raw.expectedAllowanceRaw !== 'string' || !/^\d{1,78}$/.test(raw.expectedAllowanceRaw))) {
+      throw new ContractError(400, 'expected_allowance_required', '更新授权须提供确认时的剩余额度 expectedAllowanceRaw');
+    }
+    const expectedAllowance = amountRaw === 0n ? 0n : BigInt(raw.expectedAllowanceRaw as string);
+    if (expectedAllowance > cap) throw new ContractError(400, 'invalid_allowance', '预期剩余额度超过合约上限');
     return {
       action,
       to: vault,
       value: '0',
-      data: encodeApproveRelayerCall(token, amountRaw),
-      method: 'approveRelayer(address,uint256)',
+      data: context.legacy
+        ? encodeCall(selector('approveRelayer(address,uint256)'), [encodeAddress(meta.address), encodeUint256(0n)]) as Hex
+        : encodeApproveRelayerCall(token, expectedAllowance, amountRaw),
+      method: context.legacy ? 'approveRelayer(address,uint256)' : 'approveRelayer(address,uint256,uint256)',
       description: amountRaw === 0n
         ? `撤销金库对 GPv2VaultRelayer 的 ${token} 授权（归零）`
         : `授权金库 ${raw.amount.trim()} ${token} 给官方 GPv2VaultRelayer (${COW_CONTRACTS.vaultRelayer})`,

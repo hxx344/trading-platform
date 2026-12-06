@@ -23,6 +23,7 @@ import {
   encodeInvalidateCowOrderCall,
   encodeInvalidateCowOrdersCall,
   encodeIsValidSignatureCall,
+  encodeVaultDeploymentData,
 } from '../src/apyx/vault-deploy.ts';
 import type { AccountBinding, Instrument, Quote } from '../src/contracts.ts';
 import type { OrderReport, VenueConnector } from '../src/connector.ts';
@@ -298,12 +299,13 @@ const feed = createApyxFeed({
 await feed.pollOnce();
 
 // 离线替身 ERC-1271 Vault 合约状态 / CoW / 主网 RPC / Binance 连接器
-const DEV_VAULT_ADDR = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const DEV_OWNER_ADDR = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const DEV_ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 // 离线演示专用固定占位私钥，严禁用于真实链上资产
 const DEV_OPERATOR_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
 const DEV_OPERATOR_ADDR = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+const DEV_VAULT_ADDR = getCreateAddress({ from: DEV_OPERATOR_ADDR, nonce: 0 }).toLowerCase();
+const DEV_CREATION_HASH = keccak256(Buffer.from('offline-apyx-vault-creation'));
 
 const SEL_GET_VAULT_STATE = encodeGetVaultStateCall();
 const SEL_EMERGENCY_PAUSE = encodeEmergencyPauseCall();
@@ -325,11 +327,21 @@ const devVaultState = {
     ownerMaxBuyPrice: 80_000_000n,
   },
 };
-const devVaults = new Map<string, typeof devVaultState>([[DEV_VAULT_ADDR, devVaultState]]);
+const devVaults = new Map<string, typeof devVaultState>();
 const invalidatedUids = new Set<string>();
-const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null }>();
-const accountNonces = new Map<string, number>([[DEV_OPERATOR_ADDR, 2]]);
+const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null; to: string | null; nonce: number; input: string }>();
+const accountNonces = new Map<string, number>();
 let devBlockNum = 25_000_000;
+const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-block-${numHex}`, 'utf8'));
+if (!values.unconfigured) {
+  devVaults.set(DEV_VAULT_ADDR, devVaultState);
+  accountNonces.set(DEV_OPERATOR_ADDR, 2);
+  const height = `0x${devBlockNum.toString(16)}`;
+  txReceipts.set(DEV_CREATION_HASH, {
+    blockNumber: height, blockHash: blockHashFor(height), from: DEV_OPERATOR_ADDR, contractAddress: DEV_VAULT_ADDR, to: null, nonce: 0,
+    input: encodeVaultDeploymentData(DEV_OWNER_ADDR, DEV_OPERATOR_ADDR, devVaultState.guard),
+  });
+}
 
 const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
@@ -358,7 +370,6 @@ const devCow: CowClient = {
 
 const coder = AbiCoder.defaultAbiCoder();
 const devRpc = (): RpcClient => {
-  const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-block-${numHex}`, 'utf8'));
   const handle = (method: string, params: readonly unknown[]): unknown => {
     const blockSec = Math.floor(Date.now() / 1000);
     if (method === 'eth_chainId') return '0x1';
@@ -371,6 +382,7 @@ const devRpc = (): RpcClient => {
         baseFeePerGas: '0x3b9aca00',
         hash: blockHashFor(numHex),
         parentHash: blockHashFor(`0x${(Number(numHex) - 1).toString(16)}`),
+        transactions: [...txReceipts].filter(([, tx]) => tx.blockNumber === numHex).map(([hash]) => hash),
       };
     }
     if (method === 'eth_getLogs') return [];
@@ -430,7 +442,10 @@ const devRpc = (): RpcClient => {
         const targetVault = devVaults.get((parsed.to ?? '').toLowerCase()) ?? devVaultState;
         const sel = dataHex.slice(0, 10);
         if (sel === SEL_EMERGENCY_PAUSE) {
-          targetVault.paused = true;
+          if (!targetVault.paused) {
+            targetVault.paused = true;
+            targetVault.orderEpoch += 1n;
+          }
         } else if (sel === SEL_BUMP_EPOCH) {
           targetVault.orderEpoch += 1n;
         } else if (sel === SEL_INVALIDATE_MANY) {
@@ -449,15 +464,21 @@ const devRpc = (): RpcClient => {
         blockHash: blockHashFor(bHex),
         from: fromAddr,
         contractAddress,
+        to: parsed.to, nonce: parsed.nonce, input: dataHex,
       });
       return txHash;
     }
-    if (method === 'eth_getTransactionReceipt') {
+    if (method === 'eth_getTransactionReceipt' || method === 'eth_getTransactionByHash') {
       const hash = String(params[0] ?? '').toLowerCase();
       const rec = txReceipts.get(hash);
       if (!rec) return null;
+      if (method === 'eth_getTransactionByHash') return {
+        hash, from: rec.from, to: rec.to, chainId: '0x1', value: '0x0', nonce: `0x${rec.nonce.toString(16)}`,
+        input: rec.input, blockNumber: rec.blockNumber, blockHash: rec.blockHash, transactionIndex: '0x0',
+      };
       return {
         transactionHash: hash,
+        to: rec.to, transactionIndex: '0x0',
         from: rec.from,
         status: '0x1',
         blockNumber: rec.blockNumber,
@@ -471,6 +492,30 @@ const devRpc = (): RpcClient => {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+        const tag = String(params[1] ?? 'latest');
+        const height = tag.startsWith('0x') ? Number(tag) : devBlockNum;
+        if (sel === ABI_SELECTORS.getBlockNumber) return coder.encode(['uint256'], [height]);
+        if (sel === ABI_SELECTORS.getCurrentBlockTimestamp) return coder.encode(['uint256'], [blockSec - (devBlockNum - height) * 12]);
+        if (sel === ABI_SELECTORS.getEthBalance) {
+          const [account] = coder.decode(['address'], `0x${callObj.data.slice(10)}`);
+          return coder.encode(['uint256'], [handle('eth_getBalance', [account, tag])]);
+        }
+        if (sel === ABI_SELECTORS.aggregate3) {
+          const [calls] = coder.decode(['tuple(address target,bool allowFailure,bytes callData)[]'], `0x${callObj.data.slice(10)}`);
+          const results = Array.from(calls as readonly { target: string; allowFailure: boolean; callData: string }[], call => {
+            try {
+              const result = handle('eth_call', [{ to: call.target, data: call.callData }, tag]);
+              if (typeof result !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(result)) throw new Error('离线子调用返回格式无效');
+              return [true, result];
+            } catch (error) {
+              if (!call.allowFailure) throw error;
+              return [false, '0x'];
+            }
+          });
+          return coder.encode(['tuple(bool success,bytes returnData)[]'], [results]);
+        }
+      }
       if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') return blockHashFor(`0x${BigInt(callObj.data).toString(16)}`);
       if (to === '0x0000000000000000000000000000000000000001') {
         const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
@@ -683,6 +728,7 @@ if (!values.unconfigured) {
     vaultAddress: DEV_VAULT_ADDR,
     operatorPrivateKey: DEV_OPERATOR_PK,
     expectedOwner: DEV_OWNER_ADDR,
+    creationTxHash: DEV_CREATION_HASH,
   });
   await apyxExec.recoverOnBoot(new AbortController().signal);
 }

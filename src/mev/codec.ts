@@ -2,6 +2,7 @@
 // 不带运行时依赖；test/mev-codec.test.ts 把每个函数与 ethers 逐字节对照。签名用 src/aster/eip712.ts 里已核对过的 secp256k1。
 import { createECDH } from 'node:crypto';
 import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
+export { quantity, toQuantity } from '../eth-quantity.ts';
 
 export type Hex = string;
 
@@ -16,17 +17,6 @@ export function bytesOf(hex: Hex): Uint8Array {
 export const hexOf = (bytes: Uint8Array): Hex => '0x' + Buffer.from(bytes).toString('hex');
 export const concatBytes = (...parts: Uint8Array[]): Uint8Array => Uint8Array.from(Buffer.concat(parts));
 const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
-
-/** JSON-RPC 的数量（`0x` 加不带前导零的十六进制）；不是这种写法就抛出。 */
-export function quantity(value: unknown): bigint {
-  if (typeof value !== 'string' || !/^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(value)) throw new TypeError('不是 JSON-RPC 数量');
-  return BigInt(value);
-}
-export const toQuantity = (value: bigint | number): string => {
-  const big = BigInt(value);
-  if (big < 0n) throw new RangeError('数量不能为负');
-  return '0x' + big.toString(16);
-};
 
 /** 无符号整数的最短大端字节（零为空串），RLP 里的整数写法。 */
 export function minimalBytes(value: bigint): Uint8Array {

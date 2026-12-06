@@ -17,11 +17,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView, ApyxVaultSetupView } from '../../src/apyx/exec-engine.ts';
-import type { VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { confirmedDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { deploymentMatches, mayBindInspectedVault, readDeploymentIntent, sameAddress, saveDeploymentIntent, type VaultBinding, type VaultDeploymentIntent } from './apyx-vault-binding.ts';
+import { acknowledgeTradeRequest, confirmedDomainTrade, parsePendingTradeRequests, pendingTradeRequests, readTradeRequest, submitDomainTrade, watchPendingTradeRequests } from './domain-trade-requests.ts';
+import { newRequestId } from './request-ids.ts';
 import {
   APYX_EXEC_BASE,
   DEFAULT_VAULT_GUARD_DRAFT,
@@ -29,9 +30,12 @@ import {
   etherscanTxUrl,
   formatRawToken,
   generateRandomEthPrivateKey,
+  guardDraftFromSerialized,
   insecurePage,
+  isNonZeroEthAddress,
   shortHex,
   validateVaultStageDraft,
+  validateVaultGuardDraft,
   VAULT_DEPLOY_REDEPLOY_AFTER_MS,
   vaultDeployBlocker,
   vaultDeployConfirmText,
@@ -39,20 +43,28 @@ import {
   type VaultGuardDraft,
 } from './apyx-exec-form.ts';
 import {
-  clearPendingBrowserTx,
+  canDiscardBrowserDeployment,
   connectBrowserWallet,
   discoverBrowserWallets,
-  fetchBrowserTxReceiptOnce,
+  replacePendingDeployment,
+  readArchivedDeployments,
+  readReleasedBrowserDeployment,
+  recordWalletDeploymentHash,
+  sameBrowserDeployment,
+  trackedDeploymentHash,
   formatBrowserWalletError,
   readPendingBrowserTx,
-  savePendingBrowserTx,
   sendBrowserTx,
   switchToEthereumMainnet,
-  waitForBrowserTxReceipt,
   type DiscoveredBrowserWallet,
   type PendingBrowserTxRecord,
+  type InspectedVaultSource,
 } from './eth-browser-wallet.ts';
 import { Callout } from './StateViews.tsx';
+
+const DEPLOY_RECHECK_MS = 60_000;
+const sessionOperatorId = () => parsePendingTradeRequests(pendingTradeRequests('apyx'))
+  .find(item => item.operation === 'vault-deploy' && !item.retained)?.requestId ?? null;
 
 export interface ApyxVaultDeployWizardProps {
   state: ApyxExecStateView;
@@ -60,10 +72,28 @@ export interface ApyxVaultDeployWizardProps {
   onRefresh: () => Promise<void>;
   onExpired: () => void;
   onCopy: (text: string) => Promise<boolean>;
+  onBound: (binding: VaultBinding) => void;
+  onManualBinding: (record: PendingBrowserTxRecord, source: InspectedVaultSource) => void;
   onNotice?: (notice: { tone: 'info' | 'warning' | 'error'; text: string }) => void;
 }
 
-export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, onCopy, onNotice }: ApyxVaultDeployWizardProps) {
+// HTTP 等没有 Web Locks 的浏览器用同源 IndexedDB 写事务保护发起部署前的本地预留。
+export function databaseDeployLock(key: string, reserve: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('tp-apyx-deploy-reservations', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('operators');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction('operators', 'readwrite');
+      const turn = tx.objectStore('operators').get(key);
+      turn.onsuccess = () => { try { reserve(); } catch (error) { reject(error); tx.abort(); } };
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('无法预留部署')); };
+    };
+  });
+}
+
+export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, onCopy, onBound, onNotice, onManualBinding }: ApyxVaultDeployWizardProps) {
   const dialog = useDialogGuard();
   const setup = state.wallet.vaultSetup ?? null;
   const setupRef = useRef<ApyxVaultSetupView | null>(setup);
@@ -78,13 +108,43 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
   const [showGeneratedKey, setShowGeneratedKey] = useState(false);
   const [rpcUrl, setRpcUrl] = useState('');
   const [guard, setGuard] = useState<VaultGuardDraft>(() => ({ ...DEFAULT_VAULT_GUARD_DRAFT }));
+  const [deployment, setDeployment] = useState(readDeploymentIntent);
+  const [operatorInput, setOperatorInput] = useState('');
+  const [existingAddress, setExistingAddress] = useState('');
+  const [existingHash, setExistingHash] = useState('');
+  const [freshConsent, setFreshConsent] = useState(false);
+  const rememberDeployment = (intent: VaultDeploymentIntent) => {
+    saveDeploymentIntent(intent);
+    setDeployment(intent);
+  };
+  const stagedMatches = Boolean(setup && deploymentMatches(deployment, setup));
 
   // 第 2/3 步节点更换与浏览器钱包状态
   const [newRpcUrl, setNewRpcUrl] = useState('');
   const [wallets, setWallets] = useState<DiscoveredBrowserWallet[]>([]);
   const [selectedWalletId, setSelectedWalletId] = useState<string>('');
   const [pendingBrowserDeploy, setPendingBrowserDeploy] = useState<PendingBrowserTxRecord | null>(null);
-  const [browserDeployStatus, setBrowserDeployStatus] = useState<{ txHash: string; text: string } | null>(null);
+  const canDiscardPending = canDiscardBrowserDeployment(pendingBrowserDeploy);
+  const [sessionRequest, setSessionRequest] = useState(sessionOperatorId);
+  const [archives, setArchives] = useState(readArchivedDeployments);
+  const [oldSession, setOldSession] = useState(readReleasedBrowserDeployment);
+  const [lookupHashes, setLookupHashes] = useState<Record<string, string>>({});
+  const [examined, setExamined] = useState<{ original: string; source: InspectedVaultSource; reverted: boolean } | null>(null);
+  useEffect(() => {
+    const sync = (e: StorageEvent) => {
+      if (e.key?.startsWith('tp:apyx:released:') || e.key?.startsWith('tp:apyx:deploy:')) {
+        const old = readReleasedBrowserDeployment();
+        setArchives(readArchivedDeployments()); setOldSession(old);
+        if (!setupRef.current) setPendingBrowserDeploy(old);
+      }
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+  useEffect(() => watchPendingTradeRequests('apyx', () => setSessionRequest(sessionOperatorId())), []);
+  const detachedId = sessionRequest && (pendingBrowserDeploy?.requestId !== sessionRequest || !pendingBrowserDeploy.setupId) ? sessionRequest : null;
+  const [browserDeployStatus, setBrowserDeployStatus] = useState<{ txHash: string | null; text: string } | null>(null);
+  const [walletHashInput, setWalletHashInput] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -118,72 +178,64 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
 
   // 恢复属于当前 Operator 暂存态的浏览器钱包部署跟踪记录，并提供主动恢复/绑定入口
   useEffect(() => {
-    if (!setup || setup.deploy) {
-      setPendingBrowserDeploy(null);
+    if (!setup) {
+      setPendingBrowserDeploy(readReleasedBrowserDeployment());
       setBrowserDeployStatus(null);
       return;
     }
-    const saved = readPendingBrowserTx({ kind: 'deploy', operatorAddress: setup.operatorAddress });
-    setPendingBrowserDeploy(saved);
-    if (saved) {
-      setBrowserDeployStatus({
-        txHash: saved.txHash,
-        text: saved.contractAddress
-          ? `检测到浏览器钱包已部署合约 ${shortHex(saved.contractAddress, 8, 6)}，尚未完成服务端绑定，请点「核验并接入合约」`
-          : '检测到此前由浏览器钱包发出的部署交易，请先点「重查回执并接入」确认上链结果，切勿重复部署',
-      });
-    } else {
-      setBrowserDeployStatus(null);
-    }
+    const sync = () => {
+      const saved = readPendingBrowserTx({ kind: 'deploy', operatorAddress: setup.operatorAddress });
+      setPendingBrowserDeploy(saved);
+      setBrowserDeployStatus(saved ? {
+        txHash: trackedDeploymentHash(saved),
+        text: saved.conflict ?? (saved.operation === 'operator' ? '正在核对原 Operator 部署请求。' : saved.operation === 'reset' ? '正在核对原重置请求。'
+          : !trackedDeploymentHash(saved) ? '钱包尚未返回交易哈希，可核对原 nonce 后重试或从钱包活动记录补录。'
+          : saved.contractAddress ? '金库创建交易等待主网最终确认，页面将自动复查后接入。'
+          : '已恢复部署交易，页面将核对原始创建交易及主网最终确认。'),
+      } : null);
+    };
+    sync();
+    const changed = (event: StorageEvent) => {
+      if (event.key !== `tp:apyx:deploy:${setup.operatorAddress.toLowerCase()}:v1`) return;
+      if (event.newValue === null && event.oldValue) {
+        try {
+          const old = JSON.parse(event.oldValue) as PendingBrowserTxRecord;
+          if (old.operation && old.requestId) acknowledgeTradeRequest('apyx', old.requestId);
+        } catch { /* 兼容旧会话记录。 */ }
+      }
+      sync();
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
   }, [setup?.operatorAddress, setup?.deploy]);
 
   const activeBrowserWallet = wallets.find(w => w.id === selectedWalletId) ?? wallets[0] ?? null;
 
-  const sleepAbortable = (ms: number, signal?: AbortSignal): Promise<void> =>
-    new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new Error('已取消重试'));
-        return;
-      }
-      const onAbort = () => {
-        globalThis.clearTimeout(timer);
-        reject(new Error('已取消重试'));
-      };
-      const timer = globalThis.setTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
-
-  /** 对 /vault/stage/adopt 做有界退避重试（应对浏览器钱包节点与服务端默认 RPC 间 1–2 块同步差导致的瞬时 409/502）。 */
-  const adoptContractWithRetry = async (
-    contractAddress: string,
-    operatorAddress: string,
-    signal: AbortSignal,
-  ): Promise<void> => {
-    const maxAttempts = 5;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (signal.aborted) throw new Error('已取消核验绑定');
-      try {
-        await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/vault/stage/adopt`, {
-          body: { vaultAddress: contractAddress, confirmOperator: operatorAddress },
-          timeoutMs: 25_000,
-        });
-        return;
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) throw error;
-        const retryable = error instanceof ApiError
-          && ((error.status === 409 && error.code === 'vault_code_mismatch') || error.status === 502);
-        if (!retryable || attempt >= maxAttempts) throw error;
-        setBrowserDeployStatus(prev => prev ? {
-          ...prev,
-          text: `已上链（合约 ${shortHex(contractAddress, 8, 6)}），服务端节点同步中（第 ${attempt}/${maxAttempts} 次自动核验）…`,
-        } : prev);
-        await sleepAbortable(3_000, signal);
-      }
+  const rememberPending = async (expected: PendingBrowserTxRecord | null, record: PendingBrowserTxRecord, text: string) => {
+    const next = { ...record, revision: newRequestId() };
+    if (!await replacePendingDeployment(record.operatorAddress!, expected, next, databaseDeployLock)) throw new Error('同一 Operator 的操作已在另一标签页更新，请核对当前记录');
+    if (!record.setupId && record.txHash) setOldSession(next);
+    if (!setupRef.current || sameAddress(setupRef.current.operatorAddress, next.operatorAddress)) {
+      setPendingBrowserDeploy(next);
+      setBrowserDeployStatus({ txHash: trackedDeploymentHash(next), text });
     }
+    return next;
   };
+  const finishPending = async (record: PendingBrowserTxRecord) => {
+    if (!await replacePendingDeployment(record.operatorAddress!, record, null, databaseDeployLock)) return false;
+    setPendingBrowserDeploy(null);
+    setBrowserDeployStatus(null);
+    return true;
+  };
+  const readCurrentStage = async (record: PendingBrowserTxRecord) => {
+    const fresh = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state?vaultIntent=${encodeURIComponent(record.revision!)}`);
+    const stage = fresh.wallet.vaultSetup;
+    if (fresh.wallet.configured || !stage || (record.setupId && stage.setupId !== record.setupId) || !deployment || !deploymentMatches(deployment, stage)
+      || stage.reuseConflict !== setupRef.current?.reuseConflict) throw new Error('金库暂存状态已变化，请刷新后重新核对');
+    return stage;
+  };
+  const hasPending = (operator: string) => pendingBrowserDeploy !== null
+    || readPendingBrowserTx({ kind: 'deploy', operatorAddress: operator }) !== null;
 
   const handleCopyClick = async (tag: string, text: string) => {
     const ok = await onCopy(text);
@@ -244,10 +296,14 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
     setBusySync('stage');
     setNotice(null);
     try {
+      const { operatorAddressFromKey } = await import('./apyx-vault-intent.ts');
+      const intent = { owner: checked.payload.expectedOwner, operator: operatorAddressFromKey(checked.payload.operatorPrivateKey), guardConfig: checked.payload.guardConfig };
+      if (sameAddress(intent.owner, intent.operator)) throw new Error('Owner 与 Operator 不能是同一地址');
       const next = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/vault/stage`, {
         body: checked.payload,
         timeoutMs: 25_000,
       });
+      rememberDeployment(intent);
       setOpPrivateKey('');
       setGeneratedKeyFlag(false);
       setShowGeneratedKey(false);
@@ -257,7 +313,7 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
         tone: 'info' as const,
         text: next.wallet.configured
           ? '检测到该热钱包已为你的冷钱包部署过标准 ApyxCowVault，已自动沿用并完成接入（零部署 Gas）'
-          : '配置已暂存（0o600）。下一步：向 Operator 转入少量 ETH 后点「一键部署」，或直接用浏览器钱包部署。',
+          : '配置已暂存（0o600）。核对暂存地址后可选择 Operator 或浏览器钱包支付部署 Gas。',
       };
       if (onNotice) onNotice(msg); else setNotice(msg);
       await onRefresh();
@@ -268,19 +324,61 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
     }
   };
 
-  const handleOperatorDeploy = async () => {
+  const confirmStagedIntent = async () => {
+    const staged = setupRef.current;
+    if (!staged || !sameAddress(ownerInput, staged.expectedOwner) || !sameAddress(operatorInput, staged.operatorAddress)) {
+      setNotice({ tone: 'error', text: '请从自己的记录输入暂存时选用的冷钱包 Owner 与 Operator 地址' });
+      return;
+    }
+    const guard = validateVaultGuardDraft(guardDraftFromSerialized(staged.guardConfig));
+    if (!guard.ok) { setNotice({ tone: 'error', text: guard.error }); return; }
+    const intent = { owner: ownerInput.trim(), operator: operatorInput.trim(), guardConfig: guard.guardConfig };
+    const { guardIntentSummary } = await import('./apyx-vault-intent.ts');
+    const ok = await dialog.confirm(`Owner ${intent.owner}\nOperator ${intent.operator}\n${guardIntentSummary(intent.guardConfig)}\n请逐项核对原部署参数。`, {
+      title: '核对原部署参数', confirmLabel: '与我的部署记录一致', cancelLabel: '取消',
+    });
+    if (!ok || !dialog.isAlive()) return;
+    if (!setupRef.current || !deploymentMatches(intent, setupRef.current)) {
+      setNotice({ tone: 'warning', text: '暂存部署参数已变化，请重新核对' });
+      return;
+    }
+    rememberDeployment(intent);
+    setNotice(null);
+  };
+
+  const adoptExisting = async () => {
+    const staged = setupRef.current;
+    if (busyRef.current || !staged?.reuseConflict || !deployment || !deploymentMatches(deployment, staged)) return;
+    const address = existingAddress.trim();
+    const hash = existingHash.trim();
+    if (!isNonZeroEthAddress(address) || !/^0x[0-9a-f]{64}$/i.test(hash)) {
+      setNotice({ tone: 'error', text: '请填写已有金库的主网地址与创建交易哈希' });
+      return;
+    }
+    if (hasPending(staged.operatorAddress)) return;
+    setBusySync('adopt');
+    try {
+      const { deploymentDigest } = await import('./apyx-vault-intent.ts');
+      await rememberPending(null, {
+        kind: 'deploy', txHash: hash, label: '核验已有金库', startedAt: Date.now(), from: null,
+        historical: true, setupId: staged.setupId, contractAddress: address, operatorAddress: deployment.operator, deploymentDigest: deploymentDigest(deployment),
+      }, '正在核验已有金库的创建交易');
+    } catch (error) { handleApiError(error, '核对已有金库失败'); } finally { setBusySync(null); }
+  };
+
+  const handleOperatorDeploy = async (retry?: PendingBrowserTxRecord) => {
     const snap = setupRef.current;
-    if (!snap || busyRef.current) return;
+    if (!snap || !deployment || (!retry && hasPending(snap.operatorAddress)) || busyRef.current || !deploymentMatches(deployment, snap) || (snap.reuseConflict && !freshConsent)) return;
+    if (!retry && sessionOperatorId()) return;
+    if (retry && (retry.operation !== 'operator' || !retry.requestId || !retry.setupId || retry.setupId !== snap.setupId)) return;
     const blocker = vaultDeployBlocker(snap, Date.now(), liveErrorRef.current);
     if (blocker) {
       setNotice({ tone: 'warning', text: blocker });
       return;
     }
-    const extraWarn = pendingBrowserDeploy
-      ? `\n\n注意：检测到此前曾通过浏览器钱包发出过部署交易 ${shortHex(pendingBrowserDeploy.txHash, 10, 6)}。如该交易已打包成功，继续部署将额外产生一份重复合约与约 3.5M Gas 消耗；请优先点击上方「重查回执并接入 / 核验并接入合约」。`
-      : '';
     const snapGuardJson = JSON.stringify(snap.guardConfig);
-    const ok = await dialog.confirm(`${vaultDeployConfirmText(snap)}${extraWarn}`, {
+    const { guardIntentSummary } = await import('./apyx-vault-intent.ts');
+    const ok = await dialog.confirm(`${vaultDeployConfirmText(snap, guardIntentSummary(deployment.guardConfig))}${snap.reuseConflict ? '\n已选择另外创建新金库，原有金库须单独管理。' : ''}`, {
       title: snap.deploy ? '同 Nonce 加价重发部署' : '一键部署 ApyxCowVault 金库',
       confirmLabel: snap.deploy ? '确认加价重发' : '确认一键部署',
       cancelLabel: '取消',
@@ -290,8 +388,11 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
     const latest = setupRef.current;
     if (
       !latest
-      || latest.operatorAddress !== snap.operatorAddress
-      || latest.expectedOwner !== snap.expectedOwner
+      || latest.setupId !== snap.setupId
+      || (!retry && hasPending(snap.operatorAddress))
+      || !sameAddress(latest.operatorAddress, snap.operatorAddress)
+      || !sameAddress(latest.expectedOwner, snap.expectedOwner)
+      || latest.reuseConflict !== snap.reuseConflict
       || latest.rpcHost !== snap.rpcHost
       || JSON.stringify(latest.guardConfig) !== snapGuardJson
       || (latest.deploy?.hash ?? null) !== (snap.deploy?.hash ?? null)
@@ -303,21 +404,47 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
 
     setBusySync('deploy');
     setNotice(null);
+    let claim: PendingBrowserTxRecord | null = null;
     try {
+      const { deploymentDigest } = await import('./apyx-vault-intent.ts');
+      const digest = deploymentDigest(deployment);
       const prevHash = latest.deploy?.hash ?? null;
+      if (retry && (retry.deploymentDigest !== digest || (retry.previousHash ?? null) !== prevHash)) throw new Error('原 Operator 请求的部署参数或交易已变化，请先核对原编号');
+      claim = await rememberPending(retry ?? null, retry ?? { kind: 'deploy', operation: 'operator', label: 'Operator 部署', from: deployment.operator,
+        operatorAddress: deployment.operator, startedAt: Date.now(), txHash: null, setupId: snap.setupId, deploymentDigest: digest, previousHash: prevHash ?? undefined,
+        retryAt: Date.now() + DEPLOY_RECHECK_MS }, '正在核对暂存配置与 Operator 部署请求。');
+      const fresh = await readCurrentStage(claim);
+      if ((fresh.deploy?.hash ?? null) !== prevHash || fresh.rpcHost !== latest.rpcHost || vaultDeployBlocker(fresh, Date.now(), liveErrorRef.current)) throw new Error('Operator 部署状态已变化，请重新核对');
+      const send = (requestId: string) => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/vault/deploy`), {
+        body: { requestId, setupId: claim!.setupId, expectedDeploymentHash: claim!.previousHash ?? null,
+          deploymentDigest: digest, confirmOperator: deployment.operator, ...(latest.reuseConflict && freshConsent ? { freshDeployment: true } : {}) },
+        timeoutMs: 45_000,
+      });
+      if (retry?.requestId) {
+        const result = await readTradeRequest('apyx', 'vault-deploy', retry.requestId);
+        if (result.state === 'unavailable') throw new Error('原请求编号暂不可核对');
+        if (result.state === 'unknown') {
+          const reply = await send(retry.requestId);
+          if (!reply.wallet.configured && (!reply.wallet.vaultSetup?.deploy || reply.wallet.vaultSetup.deploy.hash === prevHash)) throw new Error('未收到可核对的广播结果');
+        }
+        await finishPending(claim);
+        await onRefresh();
+        return;
+      }
+      if (sessionOperatorId()) throw new Error('当前浏览器仍有原请求编号，请先核对该本地编号');
       const res = await submitDomainTrade<ApyxExecStateView>(
         'apyx',
         'vault-deploy',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/vault/deploy`), {
-          body: { requestId, confirmOperator: latest.operatorAddress },
-          timeoutMs: 45_000,
-        }),
+        async requestId => {
+          claim = await rememberPending(claim, { ...claim!, requestId }, '已记录 Operator 请求编号，正在核对广播结果。');
+          return send(requestId);
+        },
         {
           accepts: reply =>
             reply.wallet.configured
             || Boolean(
-              reply.wallet.vaultSetup?.operatorAddress === latest.operatorAddress
-              && reply.wallet.vaultSetup.deploy
+              sameAddress(reply.wallet.vaultSetup?.operatorAddress, latest.operatorAddress)
+              && reply.wallet.vaultSetup?.deploy
               && reply.wallet.vaultSetup.deploy.hash !== prevHash,
             ),
         },
@@ -327,62 +454,61 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
       } else {
         setNotice({ tone: 'info', text: 'ApyxCowVault 主网部署交易已发出，上链核验字节码通过后本页将自动进入金库就绪态' });
       }
+      await finishPending(claim);
       await onRefresh();
     } catch (error) {
+      if (claim && !claim.requestId) await finishPending(claim);
       handleApiError(error, '发起一键部署交易失败');
     } finally {
       setBusySync(null);
     }
   };
 
-  const handleBrowserWalletDeploy = async () => {
+  const handleBrowserWalletDeploy = async (retry?: PendingBrowserTxRecord) => {
     const snap = setupRef.current;
-    if (!snap || snap.deploy || !activeBrowserWallet || busyRef.current) return;
+    if (!snap || snap.deploy || (!retry && hasPending(snap.operatorAddress)) || !activeBrowserWallet || busyRef.current || liveErrorRef.current
+      || !deployment || !deploymentMatches(deployment, snap) || (!retry && snap.reuseConflict && !freshConsent)) return;
+    if (retry && (retry.operation || retry.releasedLegacy || retry.finalizedRevert || (retry.setupId && retry.setupId !== snap.setupId) || !retry.expectedNonce || !retry.contractAddress)) return;
     setBusySync('browser-deploy');
     setNotice(null);
+    let reservation: PendingBrowserTxRecord | null = null;
+    let requested = false;
     try {
       let conn = await connectBrowserWallet(activeBrowserWallet.provider);
       if (!conn.isMainnet) {
         await switchToEthereumMainnet(activeBrowserWallet.provider);
         conn = await connectBrowserWallet(activeBrowserWallet.provider);
       }
-      if (conn.address === snap.operatorAddress) {
+      if (sameAddress(conn.address, deployment.operator)) {
         throw new Error('当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至你的冷钱包或独立钱包');
       }
-      const reply = await api<VaultOwnerCalldataReply>(`${APYX_EXEC_BASE}/vault/owner-calldata`, {
-        body: {
-          action: 'deploy',
-          owner: snap.expectedOwner,
-          operator: snap.operatorAddress,
-          guardConfig: {
-            minOracleCr: snap.guardConfig.minOracleCr,
-            maxOracleCr: snap.guardConfig.maxOracleCr,
-            maxOracleStaleSec: snap.guardConfig.maxOracleStaleSec,
-            ownerMaxBuyPrice: snap.guardConfig.ownerMaxBuyPrice,
-            minBuyDiscountBps: snap.guardConfig.minBuyDiscountBps,
-            maxOrderDuration: snap.guardConfig.maxOrderDuration,
-            allowSellOrders: snap.guardConfig.allowSellOrders,
-            ownerMinSellPrice: snap.guardConfig.ownerMinSellPrice,
-            minSellCrRatioBps: snap.guardConfig.minSellCrRatioBps,
-          },
-        },
-        timeoutMs: 15_000,
-      });
+      const { encodeVaultIntent, verifyVaultIntent, deploymentDigest, browserDeploymentNonce } = await import('./apyx-vault-intent.ts');
+      const body = { action: 'deploy' as const, owner: deployment.owner, operator: deployment.operator, guardConfig: deployment.guardConfig };
+      const local = encodeVaultIntent(body);
+      const ctrl = new AbortController();
+      pollAbortRef.current = ctrl;
+      const [remote, target] = await Promise.all([
+        api<unknown>(`${APYX_EXEC_BASE}/vault/owner-calldata`, { body, timeoutMs: 15_000, signal: ctrl.signal }),
+        browserDeploymentNonce(activeBrowserWallet.provider, conn.address, ctrl.signal),
+      ]);
+      if (ctrl.signal.aborted || !dialog.isAlive()) return;
+      const tx = verifyVaultIntent(local, remote);
+      const marker: PendingBrowserTxRecord = { ...retry, kind: 'deploy', txHash: retry?.txHash ?? null, label: '部署 ApyxCowVault 金库', from: conn.address,
+        startedAt: retry?.startedAt ?? Date.now(), operatorAddress: deployment.operator, setupId: retry ? retry.setupId : snap.setupId,
+        deploymentDigest: deploymentDigest(deployment), walletRequestId: newRequestId(), retryAt: retry && trackedDeploymentHash(retry) ? Date.now() + DEPLOY_RECHECK_MS : undefined, ...target };
+      if (retry && !sameBrowserDeployment(retry, marker)) throw new Error('发件人、待用 nonce、预计金库地址或构造参数已变化，保留原部署记录');
 
       const snapGuardJson = JSON.stringify(snap.guardConfig);
-      const pendingWarn = pendingBrowserDeploy
-        ? `警告：当前已有未结清的浏览器部署交易（${shortHex(pendingBrowserDeploy.txHash, 10, 6)}），请先确认该笔交易已失败再继续，以免重复部署浪费主网 Gas！`
-        : null;
       const ok = await dialog.confirm(
         [
-          `确认使用浏览器钱包（${activeBrowserWallet.name} · ${conn.address}）直接在以太坊主网部署 ApyxCowVault？`,
-          `冷钱包 Owner：${snap.expectedOwner}`,
-          `代理 Operator：${snap.operatorAddress}`,
-          `链上护栏：${vaultSetupGuardSummary(snap.guardConfig)}`,
-          ...(pendingWarn ? [pendingWarn] : []),
+          retry ? `重新请求同一笔部署。仅使用原出资地址 ${conn.address} 与原 nonce。` : `确认使用浏览器钱包（${activeBrowserWallet.name} · ${conn.address}）直接在以太坊主网部署 ApyxCowVault？`,
+          tx.description,
+          `部署 nonce ${target.expectedNonce}，预计金库 ${target.contractAddress}`,
+          '附带 ETH：0',
+          ...(snap.reuseConflict ? ['已经选择另外创建新金库，原有金库须单独管理。'] : []),
           '部署 Gas 将由当前浏览器钱包支付，上链后页面将自动核验并绑定金库。',
         ].join('\n'),
-        { title: '用浏览器钱包部署金库', confirmLabel: '唤起钱包签名部署', cancelLabel: '取消', tone: 'danger' },
+        { title: retry ? '确认重试原钱包部署' : '用浏览器钱包部署金库', confirmLabel: retry ? '确认重试原 nonce' : '唤起钱包签名部署', cancelLabel: '取消', tone: 'danger' },
       );
       if (!ok || !dialog.isAlive()) {
         setBusySync(null);
@@ -391,9 +517,10 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
       const latest = setupRef.current;
       if (
         !latest
-        || latest.operatorAddress !== snap.operatorAddress
-        || latest.expectedOwner !== snap.expectedOwner
-        || latest.deploy
+        || latest.setupId !== snap.setupId
+        || !sameAddress(latest.operatorAddress, snap.operatorAddress)
+        || !sameAddress(latest.expectedOwner, snap.expectedOwner)
+        || (!retry && hasPending(snap.operatorAddress)) || latest.deploy || liveErrorRef.current || latest.reuseConflict !== snap.reuseConflict
         || JSON.stringify(latest.guardConfig) !== snapGuardJson
       ) {
         setNotice({ tone: 'warning', text: '确认期间部署向导配置或护栏参数已变更，已中止签名，请重新核对' });
@@ -401,123 +528,186 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
         return;
       }
 
-      const sent = await sendBrowserTx(activeBrowserWallet.provider, {
-        expectedFrom: conn.address,
-        rejectFrom: latest.operatorAddress,
-        to: null,
-        data: reply.data,
-      });
-      const rec: PendingBrowserTxRecord = {
-        txHash: sent.txHash,
-        kind: 'deploy',
-        label: '部署 ApyxCowVault 金库',
-        from: sent.from,
-        startedAt: Date.now(),
-        operatorAddress: latest.operatorAddress,
-      };
-      savePendingBrowserTx(rec);
-      setPendingBrowserDeploy(rec);
-      setBrowserDeployStatus({ txHash: sent.txHash, text: '部署交易已广播，正在等待主网打包并自动核验绑定…' });
-
-      pollAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      pollAbortRef.current = ctrl;
-      const receipt = await waitForBrowserTxReceipt(activeBrowserWallet.provider, sent.txHash, { signal: ctrl.signal });
-      if (ctrl.signal.aborted) return;
-      if (receipt.status === 'reverted' || !receipt.contractAddress) {
-        clearPendingBrowserTx();
-        setPendingBrowserDeploy(null);
-        setBrowserDeployStatus(null);
-        setNotice({ tone: 'error', text: '部署交易在链上回滚或未返回新合约地址，请在 Etherscan 查看详情' });
-        return;
+      reservation = await rememberPending(retry ?? null, marker, '已保存部署意图，等待钱包返回交易哈希。');
+      if (reservation.setupId) {
+        const fresh = await readCurrentStage(reservation);
+        if (fresh.deploy || fresh.rpcHost !== snap.rpcHost) throw new Error('暂存配置或 Operator 部署已变化');
       }
-
-      const confirmedRec: PendingBrowserTxRecord = { ...rec, contractAddress: receipt.contractAddress };
-      savePendingBrowserTx(confirmedRec);
-      setPendingBrowserDeploy(confirmedRec);
-      setBrowserDeployStatus({ txHash: sent.txHash, text: `已上链（合约 ${shortHex(receipt.contractAddress, 8, 6)}），正在服务端核验字节码并自动接入…` });
-
-      await adoptContractWithRetry(receipt.contractAddress, latest.operatorAddress, ctrl.signal);
-      clearPendingBrowserTx();
-      setPendingBrowserDeploy(null);
-      setBrowserDeployStatus(null);
-      const okMsg = { tone: 'info' as const, text: `ApyxCowVault（${receipt.contractAddress}）已部署并自动完成链上核验与接入！` };
-      if (onNotice) onNotice(okMsg); else setNotice(okMsg);
-      await onRefresh();
+      if (!dialog.isAlive() || !setupRef.current || !deploymentMatches(deployment, setupRef.current)) throw new Error('部署页面或参数已变更');
+      const sent = await sendBrowserTx(activeBrowserWallet.provider, {
+        expectedFrom: conn.address, rejectFrom: deployment.operator, to: tx.to, data: tx.data, expectedNonce: target.expectedNonce,
+        onWalletRequest: () => {
+          const current = readPendingBrowserTx({ kind: 'deploy', operatorAddress: deployment.operator });
+          if (!dialog.isAlive() || current?.walletRequestId !== marker.walletRequestId || current?.finalizedRevert || !sameBrowserDeployment(current, marker)) throw new Error('部署页面或原请求已更新');
+          requested = true;
+        },
+      });
+      const current = await recordWalletDeploymentHash(marker, sent.txHash, newRequestId(), databaseDeployLock, retry ? marker.walletRequestId : undefined);
+      if (current) {
+        setPendingBrowserDeploy(current);
+        setBrowserDeployStatus({ txHash: trackedDeploymentHash(current), text: current.conflict ?? (current.candidateHash
+          ? '已记下钱包最初返回的哈希，继续核验已补录的候选。' : '部署交易已广播，页面将跟踪主网回执与最终确认。') });
+      }
     } catch (error) {
+      if (reservation) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (!retry && (!requested || code === 4001)) {
+          await finishPending(reservation);
+        } else {
+          const current = readPendingBrowserTx({ kind: 'deploy', operatorAddress: deployment.operator });
+          if (current && sameBrowserDeployment(current, reservation)) {
+            setBrowserDeployStatus({ txHash: trackedDeploymentHash(current), text: trackedDeploymentHash(current)
+              ? '保留已记录的原交易和候选，页面将继续核验。' : '钱包的受理结果未知，请从钱包活动记录补录交易哈希。' });
+          }
+        }
+      }
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }
-      setBrowserDeployStatus(prev => prev ? { ...prev, text: '主网等待或服务端核验暂未完成，请稍候点击下方「核验并接入合约 / 重查回执并接入」重试' } : prev);
       setNotice({ tone: 'error', text: formatBrowserWalletError(error, '浏览器钱包部署失败') });
     } finally {
       setBusySync(null);
     }
   };
 
-  /** 恢复并重试浏览器钱包部署的回执核验与服务端绑定（应对切页恢复或主网 RPC 延迟）。 */
-  const handleRecoverBrowserDeploy = async () => {
-    const snap = setupRef.current;
+  const attachWalletHash = async () => {
     const rec = pendingBrowserDeploy;
-    if (!snap || !rec || busyRef.current) return;
-    setBusySync('recover-browser-deploy');
-    setNotice(null);
-    pollAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    pollAbortRef.current = ctrl;
+    if (!rec || rec.operation || rec.historical || !rec.expectedNonce || !rec.contractAddress || busyRef.current) return;
+    const hash = walletHashInput.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(hash)) {
+      setNotice({ tone: 'error', text: '请输入钱包活动记录中的完整交易哈希' });
+      return;
+    }
     try {
-      let contractAddress = rec.contractAddress ?? null;
-      if (!contractAddress) {
-        if (!activeBrowserWallet) {
-          throw new Error('未检测到浏览器钱包插件，请在 Etherscan 查看该交易生成的新合约地址，或取消向导后走「绑定已有金库」');
-        }
-        setBrowserDeployStatus({ txHash: rec.txHash, text: '正在通过浏览器钱包查询主网上链回执…' });
-        const receipt = await fetchBrowserTxReceiptOnce(activeBrowserWallet.provider, rec.txHash, { timeoutMs: 15_000, signal: ctrl.signal });
-        if (!receipt) {
-          setBrowserDeployStatus({ txHash: rec.txHash, text: '交易仍在主网等待打包确认，请稍后再次点击「重查回执并接入」' });
-          setNotice({ tone: 'info', text: '该部署交易尚未打包出块，请稍候片刻再核验' });
-          return;
-        }
-        if (receipt.status === 'reverted' || !receipt.contractAddress) {
-          clearPendingBrowserTx();
-          setPendingBrowserDeploy(null);
-          setBrowserDeployStatus(null);
-          setNotice({ tone: 'error', text: '该部署交易在链上已回滚（reverted），已清除跟踪，核对原因后可重新部署' });
-          return;
-        }
-        contractAddress = receipt.contractAddress;
-        const updatedRec: PendingBrowserTxRecord = { ...rec, contractAddress };
-        savePendingBrowserTx(updatedRec);
-        setPendingBrowserDeploy(updatedRec);
-      }
+      await rememberPending(rec, { ...rec, walletRequestId: undefined, candidateHash: hash === rec.txHash ? undefined : hash, retryAt: undefined, conflict: undefined, finalizedRevert: undefined }, '正在核对钱包记录中的创建交易。');
+      setWalletHashInput('');
+    } catch (error) { handleApiError(error, '补录哈希失败'); }
+  };
 
-      setBrowserDeployStatus({ txHash: rec.txHash, text: `正在服务端核验合约 ${shortHex(contractAddress, 8, 6)} 并自动接入…` });
-      await adoptContractWithRetry(contractAddress, snap.operatorAddress, ctrl.signal);
-      clearPendingBrowserTx();
-      setPendingBrowserDeploy(null);
-      setBrowserDeployStatus(null);
-      const okMsg = { tone: 'info' as const, text: `ApyxCowVault（${contractAddress}）核验通过并已完成接入！` };
-      if (onNotice) onNotice(okMsg); else setNotice(okMsg);
-      await onRefresh();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
-        onExpired();
+  // 交易哈希、构造意图与下次复查时刻先保存。刷新页面不会重新广播，也不提前消耗 RPC 配额。
+  const recoverDeployment = async () => {
+    const snap = setupRef.current, rec = pendingBrowserDeploy;
+    if (!snap || !rec || !deployment || (!rec.operation && !deploymentMatches(deployment, snap)) || busyRef.current) return;
+    const hash = trackedDeploymentHash(rec);
+    if (!rec.operation && (!hash || !rec.setupId || rec.setupId !== snap.setupId || (!rec.contractAddress && !activeBrowserWallet))) return;
+    setBusySync('recover-browser-deploy');
+    const ctrl = new AbortController();
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = ctrl;
+    let claim: PendingBrowserTxRecord | null = null;
+    try {
+      const { browserDeploymentTarget, deploymentDigest } = await import('./apyx-vault-intent.ts');
+      if (ctrl.signal.aborted) return;
+      if (rec.operation && rec.setupId && rec.setupId !== snap.setupId) {
+        const fresh = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state?vaultIntent=${newRequestId()}`, { signal: ctrl.signal });
+        if (fresh.wallet.vaultSetup?.setupId !== rec.setupId && await finishPending(rec) && rec.requestId) acknowledgeTradeRequest('apyx', rec.requestId);
         return;
       }
-      setBrowserDeployStatus(prev => prev ? { ...prev, text: '服务端核验暂未通过，请稍候再次点击「核验并接入合约 / 重查回执并接入」重试' } : prev);
-      setNotice({ tone: 'error', text: formatBrowserWalletError(error, '核验并接入浏览器部署合约失败，请稍后重试') });
-    } finally {
-      setBusySync(null);
-    }
+      const digest = deploymentDigest(deployment);
+      if (rec.deploymentDigest && rec.deploymentDigest !== digest) {
+        const conflict = '当前确认的构造参数与已保存的本机记录不一致';
+        await rememberPending(rec, { ...rec, conflict }, conflict);
+        return;
+      }
+      claim = await rememberPending(rec, { ...rec, conflict: undefined, retryAt: Date.now() + DEPLOY_RECHECK_MS,
+        deploymentDigest: digest }, '正在核验原部署记录…');
+      if (rec.operation) {
+        if (rec.operation === 'operator' && rec.requestId) {
+          const result = await readTradeRequest('apyx', 'vault-deploy', rec.requestId, ctrl.signal);
+          if (result.state !== 'accepted' && result.state !== 'rejected') {
+            const latest = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state?vaultIntent=${claim.revision}`, { signal: ctrl.signal });
+            const stage = latest.wallet.vaultSetup;
+            if (!rec.setupId || (stage?.setupId === rec.setupId && (stage.deploy?.hash ?? null) === (rec.previousHash ?? null))) {
+              setBrowserDeployStatus({ txHash: null, text: '尚未读到原请求的派发结果，页面将在一分钟后复查，也可明确终止原暂存。' });
+              return;
+            }
+          }
+        } else if (rec.operation === 'reset') {
+          const latest = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state?vaultIntent=${claim.revision}`, { signal: ctrl.signal });
+          if (latest.wallet.vaultSetup?.setupId === rec.setupId && (latest.wallet.vaultSetup?.deploy?.hash ?? null) === (rec.previousHash ?? null)) {
+            setBrowserDeployStatus({ txHash: null, text: '原暂存配置仍可见，可继续确认原重置。' });
+            return;
+          }
+        }
+        if (await finishPending(claim)) {
+          if (rec.requestId) acknowledgeTradeRequest('apyx', rec.requestId);
+          await onRefresh();
+        }
+        return;
+      }
+      if (!claim.contractAddress) {
+        const target = await browserDeploymentTarget(activeBrowserWallet!.provider, hash!, claim.from, digest, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        if (!target) {
+          setBrowserDeployStatus({ txHash: hash, text: '钱包节点尚未返回与原发送人和部署意图一致的创建交易，页面将在一分钟后复查。' });
+          return;
+        }
+        claim = await rememberPending(claim, { ...claim, contractAddress: target }, '已从原交易推导金库地址，正在核验主网最终确认。');
+      }
+      const address = claim.contractAddress!;
+      await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/vault/stage/adopt`, {
+        body: { setupId: claim.setupId, vaultAddress: address, confirmOperator: deployment.operator, creationTxHash: hash,
+          ...(claim.historical ? { historical: true } : { creationSender: claim.from }) },
+        timeoutMs: 25_000, signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted || !await finishPending(claim)) return;
+      onBound({ vaultAddress: address, owner: deployment.owner, operator: deployment.operator });
+      const msg = { tone: 'info' as const, text: `金库 ${address} 已通过最终确认并接入。` };
+      if (onNotice) onNotice(msg); else setNotice(msg);
+      void onRefresh().catch(error => handleApiError(error, '刷新金库状态失败'));
+    } catch (error) {
+      if (ctrl.signal.aborted || !claim) return;
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
+      const pending = error instanceof ApiError && error.code === 'vault_creation_pending';
+      const conflict = !rec.operation && error instanceof ApiError && error.status >= 400 && error.status < 500
+        && !pending && error.status !== 408 && error.status !== 429;
+      const reverted = conflict && error.code === 'vault_creation_reverted';
+      const text = conflict ? formatBrowserWalletError(error, '金库创建记录冲突')
+        : pending ? '创建交易等待以太坊主网最终确认，页面将在一分钟后自动复查。'
+        : '暂未读到完整主网证据，页面将在一分钟后自动复查。';
+      if (conflict) {
+        const current = rec.candidateHash && !reverted
+          ? { ...claim, candidateHash: undefined }
+          : { ...claim, conflict: text, finalizedRevert: reverted ? true as const : undefined };
+        try { await rememberPending(claim, current, text); } catch { /* 另一标签页的更新优先。 */ }
+      } else if (readPendingBrowserTx({ kind: 'deploy', operatorAddress: deployment.operator })?.revision === claim.revision) {
+        setBrowserDeployStatus({ txHash: hash, text });
+      }
+    } finally { if (!ctrl.signal.aborted) setBusySync(null); }
+  };
+
+  useEffect(() => {
+    const rec = pendingBrowserDeploy;
+    if (!rec || rec.conflict || busy || (!rec.operation && (!rec.setupId || rec.setupId !== setup?.setupId || !stagedMatches || !trackedDeploymentHash(rec) || (!rec.contractAddress && !activeBrowserWallet)))) return;
+    const timer = window.setTimeout(() => void recoverDeployment(), Math.max(0, Math.min(DEPLOY_RECHECK_MS, (rec.retryAt ?? 0) - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [pendingBrowserDeploy, stagedMatches, busy, activeBrowserWallet]);
+
+  const verifyDeploymentAbsent = async () => {
+    const rec = pendingBrowserDeploy;
+    if (!rec?.expectedNonce || !rec.from || !rec.contractAddress || !deployment || busyRef.current) return;
+    setBusySync('verify-absence');
+    try {
+      const { deploymentDigest } = await import('./apyx-vault-intent.ts');
+      const digest = deploymentDigest(deployment);
+      if (rec.deploymentDigest !== digest) throw new Error('原部署参数与当前本机记录不一致');
+      const answer = await api<{ absent: boolean }>(`${APYX_EXEC_BASE}/vault/stage/absent`, { body: {
+        confirmOperator: deployment.operator, deploymentDigest: digest, sender: rec.from, nonce: rec.expectedNonce, vaultAddress: rec.contractAddress,
+      }, timeoutMs: 25_000 });
+      if (answer?.absent !== true) { setNotice({ tone: 'info', text: '尚未获证该 nonce 已最终消耗且预计地址无代码，继续保留原记录。' }); return; }
+      if (await finishPending(rec)) setNotice({ tone: 'info', text: '同一主网最终区块已证明原 nonce 被消耗且预计金库无代码，已解除该部署记录。' });
+    } catch (error) { handleApiError(error, '核验原 nonce 失败'); }
+    finally { setBusySync(null); }
   };
 
   const handleUpdateStageRpc = async () => {
     if (!setupRef.current || busyRef.current) return;
+    const setupId = setupRef.current.setupId;
     setBusySync('rpc');
     setNotice(null);
     try {
-      await api(`${APYX_EXEC_BASE}/vault/stage/rpc`, { body: { rpcUrl: newRpcUrl.trim() || null }, timeoutMs: 25_000 });
+      await api(`${APYX_EXEC_BASE}/vault/stage/rpc`, { body: { setupId, rpcUrl: newRpcUrl.trim() || null }, timeoutMs: 25_000 });
       setNewRpcUrl('');
       setNotice({ tone: 'info', text: '主网 RPC 节点已更新' });
       await onRefresh();
@@ -530,27 +720,47 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
 
   const handleResetStage = async () => {
     const snap = setupRef.current;
-    if (!snap || busyRef.current) return;
+    if (!snap || !deployment || !deploymentMatches(deployment, snap) || busyRef.current) return;
+    const expected = readPendingBrowserTx({ kind: 'deploy', operatorAddress: snap.operatorAddress });
+    const originalOperator = expected?.operation === 'operator' && !!expected.requestId && !!expected.setupId;
+    if (expected && expected.operation !== 'reset' && !originalOperator && !canDiscardBrowserDeployment(expected)) return;
+    const setupId = expected?.operation ? expected.setupId : snap.setupId;
+    const expectedHash = expected?.operation ? expected.previousHash ?? null : snap.deploy?.hash ?? null;
+    if (!setupId || setupId !== snap.setupId || expectedHash !== (snap.deploy?.hash ?? null)) {
+      setNotice({ tone: 'warning', text: '原暂存代次或已登记交易已变化，请先核对原请求。' }); return;
+    }
     const ok = await dialog.confirm(
-      snap.deploy
-        ? `当前部署交易 ${shortHex(snap.deploy.hash, 10, 6)} 仍在链上等待确认。确认取消向导并删除暂存的 Operator 私钥？\n（若该交易稍后上链，用同一 Operator + Owner 重新填写时会自动沿用已部署合约）`
+      originalOperator ? `终止原暂存代次 ${setupId} 并删除暂存的 Operator 密钥？仅当原交易哈希仍为 ${expectedHash ?? '未登记'} 时生效；若已经广播，将保留暂存并继续核验。` : snap.deploy
+        ? `当前部署交易 ${shortHex(snap.deploy.hash, 10, 6)} 仍在链上等待确认。确认取消向导并删除暂存的 Operator 私钥？\n（若稍后上链，可凭创建交易哈希核验并接入已有合约）`
         : `确认取消一键部署向导并删除暂存的 Operator 热私钥（${snap.operatorAddress}）？`,
       { title: '取消部署向导', confirmLabel: '确认取消', cancelLabel: '继续部署', tone: 'danger' },
     );
     if (!ok || !dialog.isAlive() || busyRef.current) return;
     const latest = setupRef.current;
-    if (!latest || latest.operatorAddress !== snap.operatorAddress) return;
+    if (!latest || latest.setupId !== setupId || !sameAddress(latest.operatorAddress, snap.operatorAddress) || (latest.deploy?.hash ?? null) !== expectedHash) return;
     setBusySync('reset');
     setNotice(null);
+    let claim: PendingBrowserTxRecord | null = null;
+    let sent = false;
     try {
-      await api(`${APYX_EXEC_BASE}/vault/stage/reset`, { body: { confirm: latest.operatorAddress }, timeoutMs: 15_000 });
-      clearPendingBrowserTx();
-      setPendingBrowserDeploy(null);
-      setBrowserDeployStatus(null);
+      const { deploymentDigest } = await import('./apyx-vault-intent.ts');
+      claim = await rememberPending(expected, { kind: 'deploy', txHash: null, operation: 'reset', from: deployment.operator,
+        operatorAddress: deployment.operator, setupId, previousHash: expectedHash ?? undefined, requestId: expected?.requestId,
+        deploymentDigest: deploymentDigest(deployment), startedAt: expected?.startedAt ?? Date.now(),
+        label: '重置金库暂存', retryAt: Date.now() + DEPLOY_RECHECK_MS }, '正在核对原重置请求。');
+      const fresh = await readCurrentStage(claim);
+      if ((fresh.deploy?.hash ?? null) !== (snap.deploy?.hash ?? null)) throw new Error('部署状态已变化，请重新核对');
+      sent = true;
+      await api(`${APYX_EXEC_BASE}/vault/stage/reset`, { body: { confirm: latest.operatorAddress, setupId, expectedDeploymentHash: expectedHash }, timeoutMs: 15_000 });
+      await finishPending(claim);
+      if (claim.requestId) acknowledgeTradeRequest('apyx', claim.requestId);
       const resetMsg = { tone: 'info' as const, text: '已取消部署向导并清除暂存热私钥' };
       if (onNotice) onNotice(resetMsg); else setNotice(resetMsg);
       await onRefresh();
     } catch (error) {
+      if (!sent && claim && expected?.operation === 'operator') {
+        try { await rememberPending(claim, expected, '原 Operator 请求仍待核对。'); } catch { /* 其他标签页已经更新。 */ }
+      } else if (!sent && claim && expected?.operation !== 'reset') await finishPending(claim);
       handleApiError(error, '取消部署向导失败');
     } finally {
       setBusySync(null);
@@ -558,6 +768,83 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
   };
 
   const updateGuard = (patch: Partial<VaultGuardDraft>) => setGuard(prev => ({ ...prev, ...patch }));
+
+  const inspectOriginal = async (rec: PendingBrowserTxRecord, selectedHash: string) => {
+    if (busyRef.current || !activeBrowserWallet || !rec.txHash || !rec.from || rec.setupId) return;
+    const hash = selectedHash.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(hash)) { setNotice({ tone: 'error', text: '请填写完整主网交易哈希' }); return; }
+    setExamined(null);
+    setBusySync('inspect-original');
+    const ctrl = new AbortController();
+    pollAbortRef.current = ctrl;
+    try {
+      const { inspectUnscopedDeployment } = await import('./apyx-vault-intent.ts');
+      const evidence = await inspectUnscopedDeployment(activeBrowserWallet.provider, hash, rec.from, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      if (!sameAddress(evidence.operator, rec.operatorAddress) || (hash === rec.txHash && rec.contractAddress && !sameAddress(rec.contractAddress, evidence.contractAddress))) {
+        throw new Error('原创建交易推导的金库地址或 Operator 与原钱包记录不符');
+      }
+      if (hash !== rec.txHash && !evidence.legacy) throw new Error('单独核验其他哈希仅用于已最终确认的旧金库');
+      const source = { hash, contractAddress: evidence.contractAddress, owner: evidence.owner, operator: evidence.operator, legacy: evidence.legacy };
+      if (!evidence.reverted && !rec.archived && hash === rec.txHash) {
+        await rememberPending(rec, { ...rec, expectedNonce: evidence.expectedNonce, contractAddress: evidence.contractAddress,
+          deploymentDigest: evidence.deploymentDigest, releasedLegacy: evidence.legacy ? true : undefined, creationOwner: evidence.owner },
+        evidence.legacy ? '已核实原主网交易、最终区块与旧版运行代码，可进入受限接入。' : '已核实原创建交易的发送者、nonce、地址与完整构造摘要。');
+      }
+      setExamined({ original: rec.txHash, source, reverted: evidence.reverted });
+    } catch (error) { if (!ctrl.signal.aborted) handleApiError(error, '核验原部署失败'); }
+    finally { if (!ctrl.signal.aborted) setBusySync(null); }
+  };
+  const oldBrowser = pendingBrowserDeploy && !pendingBrowserDeploy.operation && !pendingBrowserDeploy.setupId && pendingBrowserDeploy.txHash
+    ? pendingBrowserDeploy : oldSession;
+  const archiveOriginal = async (old: PendingBrowserTxRecord) => {
+    if (busyRef.current || old.archived || !await dialog.confirm(`把原交易 ${old.txHash} 移到本机只读历史？之后仍可凭该哈希核验，当前部署向导可继续。`,
+      { title: '归档旧浏览器记录', confirmLabel: '保留原哈希并归档', cancelLabel: '返回' }) || !dialog.isAlive()) return;
+    if (await replacePendingDeployment(old.operatorAddress!, old, null, databaseDeployLock, true)) {
+      setOldSession(null);
+      if (!setupRef.current || sameAddress(setupRef.current.operatorAddress, old.operatorAddress)) { setPendingBrowserDeploy(null); setBrowserDeployStatus(null); }
+      setArchives(readArchivedDeployments());
+    }
+  };
+  const unscopedNotice = [...(oldBrowser ? [oldBrowser] : []), ...archives.filter(r => r.txHash !== oldBrowser?.txHash)].map(old => {
+    const hash = old.txHash!;
+    const selected = examined?.original === hash ? examined : null;
+    const source = selected ? (selected.reverted ? null : selected.source) : old.creationOwner && old.contractAddress
+      ? { hash, contractAddress: old.contractAddress, owner: old.creationOwner, operator: old.operatorAddress!, legacy: !!old.releasedLegacy } : null;
+    return <Callout key={hash} tone="info">
+      <div>{old.archived ? '本机只读历史' : '旧浏览器记录'}的原交易 {hash}。</div>
+      <button type="button" className="apyx-seg-btn" disabled={busy !== null || !activeBrowserWallet} onClick={() => void inspectOriginal(old, hash)}>通过钱包节点核对原部署</button>
+      {!old.archived ? <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void archiveOriginal(old)}>归档原哈希</button> : null}
+      <label>从此钱包单独核验另一个旧金库交易哈希<input value={lookupHashes[hash] ?? ''} onChange={e => setLookupHashes(prev => ({ ...prev, [hash]: e.target.value }))} placeholder="0x…" /></label>
+      <button type="button" className="apyx-seg-btn" disabled={busy !== null || !activeBrowserWallet} onClick={() => void inspectOriginal(old, lookupHashes[hash] ?? '')}>核对单独选择的旧交易</button>
+      {selected?.reverted ? <div>交易 {selected.source.hash} 已在主网最终区块回滚。</div> : null}
+      {source ? <><div>已核实交易 {source.hash}，金库 {source.contractAddress}，创建时 Owner {source.owner}。</div>
+        {!mayBindInspectedVault(setup) ? <div>请先从当前部署向导正常取消暂存，再接入此金库。旧交易可归档并继续核对。</div> : null}
+        <button type="button" className="apyx-seg-btn" disabled={busy !== null || !mayBindInspectedVault(setup)} onClick={() => onManualBinding(old, source)}>{source.legacy ? '进入旧金库受限接入' : '手工接入此金库'}</button></> : null}
+    </Callout>;
+  });
+
+  const handleDetachedRequest = async (id: string, forget: boolean) => {
+    if (busyRef.current || sessionOperatorId() !== id) return;
+    if (forget && !await dialog.confirm(`仅移除此标签页保存的旧 Operator 请求编号 ${id}？可以保留编号以便稍后核对。`,
+      { title: '移除本地旧编号', confirmLabel: '仅移除本地编号', cancelLabel: '保留' })) return;
+    if (!dialog.isAlive() || sessionOperatorId() !== id) return;
+    setBusySync('lookup-old-operator');
+    try {
+      if (forget) { acknowledgeTradeRequest('apyx', id); return; }
+      const result = await readTradeRequest('apyx', 'vault-deploy', id);
+      if (result.state === 'accepted' || result.state === 'rejected') {
+        acknowledgeTradeRequest('apyx', id);
+        setNotice({ tone: 'info', text: result.state === 'accepted' ? confirmedDomainTrade(id) : `旧编号 ${id} 已被拒绝。` });
+      } else setNotice({ tone: 'info', text: '当前登录尚不能核实这个旧编号。可保留或仅从本标签页移除。' });
+    } catch (error) { handleApiError(error, '查询旧编号失败'); }
+    finally { setBusySync(null); }
+  };
+  const detachedNotice = detachedId ? <Callout tone="info">
+    <div>本标签页的旧 Operator 编号 {detachedId} 缺少原暂存代次。</div>
+    <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void handleDetachedRequest(detachedId, false)}>查询旧编号</button>
+    <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void handleDetachedRequest(detachedId, true)}>移除本地旧编号</button>
+  </Callout> : null;
 
   // ---- 第 2 / 3 步：已暂存，等待注资 Gas 与一键部署 / 上链核验 ----
   if (setup) {
@@ -569,6 +856,8 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
       : '估算中…';
 
     return <section className="apyx-card" aria-label="ApyxCowVault 一键部署向导">
+      {detachedNotice}
+      {unscopedNotice}
       <div className="apyx-card-head">
         <h3><Rocket size={15} aria-hidden="true" /> {isDeploying ? '第 3 步：等待金库部署上链并自动核验' : '第 2 步：转入少量 Gas 并一键部署金库'}</h3>
         <span className={`apyx-pill ${isDeploying ? 'warn' : 'info'}`}>
@@ -585,35 +874,57 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
       {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
       {setup.deployError ? <Callout tone="warning">{setup.deployError}</Callout> : null}
       {setup.rpcError ? <Callout tone="warning">主网节点读取失败：{setup.rpcError}（可在下方更换自定义 RPC 节点）</Callout> : null}
+      {!stagedMatches ? <div className="apyx-subcard">
+        <h3>核对暂存的部署参数</h3>
+        <p className="apyx-ref-foot">从自己的部署记录输入两个地址，然后核对完整的链上护栏。</p>
+        <div className="apyx-form-grid">
+          <div className="apyx-field"><label htmlFor="apyx-staged-owner">原冷钱包 Owner</label><input id="apyx-staged-owner" value={ownerInput} onChange={e => setOwnerInput(e.target.value)} placeholder="0x…" /></div>
+          <div className="apyx-field"><label htmlFor="apyx-staged-operator">原 Operator 地址</label><input id="apyx-staged-operator" value={operatorInput} onChange={e => setOperatorInput(e.target.value)} placeholder="0x…" /></div>
+        </div>
+        <button type="button" className="button secondary" onClick={() => void confirmStagedIntent()}>核对地址与护栏</button>
+      </div> : null}
+      {setup.reuseConflict && !isDeploying ? <div className="apyx-subcard">
+        <h3>核对已有金库的创建记录</h3>
+        <div className="apyx-form-grid">
+          <div className="apyx-field"><label htmlFor="apyx-existing-vault">原金库主网地址</label><input id="apyx-existing-vault" value={existingAddress} onChange={e => setExistingAddress(e.target.value)} placeholder="0x…" /></div>
+          <div className="apyx-field"><label htmlFor="apyx-existing-tx">原金库创建交易哈希</label><input id="apyx-existing-tx" value={existingHash} onChange={e => setExistingHash(e.target.value)} placeholder="0x…" /></div>
+        </div>
+        <button type="button" className="button secondary" disabled={busy !== null || !stagedMatches || !!pendingBrowserDeploy} onClick={() => void adoptExisting()}>核验创建交易并接入</button>
+        <label className="apyx-check"><input type="checkbox" checked={freshConsent} onChange={e => setFreshConsent(e.target.checked)} />另外创建新金库，我将单独管理原有金库</label>
+      </div> : null}
       {browserDeployStatus ? (
         <Callout tone="info">
           <div>
             {browserDeployStatus.text}{' '}
-            <a href={etherscanTxUrl(browserDeployStatus.txHash)} target="_blank" rel="noreferrer noopener" className="apyx-link">
+            {browserDeployStatus.txHash ? <a href={etherscanTxUrl(browserDeployStatus.txHash)} target="_blank" rel="noreferrer noopener" className="apyx-link">
               查看交易 {shortHex(browserDeployStatus.txHash, 10, 6)} <ExternalLink size={12} aria-hidden="true" />
-            </a>
+            </a> : null}
           </div>
-          {pendingBrowserDeploy ? (
+          {pendingBrowserDeploy?.operation === 'operator' && pendingBrowserDeploy.requestId && pendingBrowserDeploy.setupId === setup.setupId ? <div className="apyx-field">
+            <span>原请求 {pendingBrowserDeploy.requestId}</span>
+            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleOperatorDeploy(pendingBrowserDeploy)}>核对并继续原 Operator 请求</button>
+            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleResetStage()}>终止原暂存</button>
+          </div> : null}
+          {pendingBrowserDeploy?.expectedNonce && !pendingBrowserDeploy.operation && !pendingBrowserDeploy.releasedLegacy ? <div className="apyx-field">
+            <span>原出资地址 {pendingBrowserDeploy.from} · nonce {pendingBrowserDeploy.expectedNonce} · 预计金库 {pendingBrowserDeploy.contractAddress}</span>
+            {pendingBrowserDeploy.txHash && pendingBrowserDeploy.candidateHash ? <span>钱包最初返回的哈希 {pendingBrowserDeploy.txHash}</span> : null}
+            <label htmlFor="apyx-wallet-deploy-hash">钱包活动记录中的部署交易哈希</label>
+            <input id="apyx-wallet-deploy-hash" value={walletHashInput} onChange={e => setWalletHashInput(e.target.value)} placeholder="原交易或加速后的交易哈希 0x…" />
+            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void attachWalletHash()}>补录哈希并核验</button>
+            {!pendingBrowserDeploy.finalizedRevert && activeBrowserWallet ? <button type="button" className="button secondary" disabled={busy !== null || !stagedMatches}
+              onClick={() => void handleBrowserWalletDeploy(pendingBrowserDeploy)}>按原 nonce 重试钱包请求</button> : null}
+            {pendingBrowserDeploy.setupId === setup.setupId ? <button type="button" className="button secondary" disabled={busy !== null || !stagedMatches} onClick={() => void verifyDeploymentAbsent()}>核验原 nonce 是否已取消</button> : null}
+          </div> : null}
+          {pendingBrowserDeploy?.conflict ? (
             <div className="apyx-btn-row">
+              <button type="button" className="apyx-seg-btn" disabled={busy !== null || !stagedMatches} onClick={() => void recoverDeployment()}>重新核验冲突</button>
               <button
                 type="button"
                 className="apyx-seg-btn"
-                disabled={busy !== null}
-                onClick={() => void handleRecoverBrowserDeploy()}
+                disabled={busy !== null || !canDiscardPending}
+                onClick={() => { if (canDiscardBrowserDeployment(pendingBrowserDeploy)) void finishPending(pendingBrowserDeploy).catch(e => handleApiError(e, '清除原记录失败')); }}
               >
-                {busy === 'recover-browser-deploy' ? '核验中…' : (pendingBrowserDeploy.contractAddress ? '核验并接入合约' : '重查回执并接入')}
-              </button>
-              <button
-                type="button"
-                className="apyx-seg-btn"
-                disabled={busy !== null}
-                onClick={() => {
-                  clearPendingBrowserTx();
-                  setPendingBrowserDeploy(null);
-                  setBrowserDeployStatus(null);
-                }}
-              >
-                清除跟踪
+                已核对，清除冲突记录
               </button>
             </div>
           ) : null}
@@ -625,9 +936,9 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
           <dt>Operator 热钱包地址（仅付 Gas / 零提币权）</dt>
           <dd className="apyx-mono apyx-inline-dd">
             <span>{setup.operatorAddress}</span>
-            <button type="button" className="apyx-seg-btn" onClick={() => void handleCopyClick('op', setup.operatorAddress)}>
+            {stagedMatches && deployment ? <button type="button" className="apyx-seg-btn" onClick={() => void handleCopyClick('op', deployment.operator)}>
               <Copy size={12} aria-hidden="true" /> {copiedKey === 'op' ? '已复制' : '复制'}
-            </button>
+            </button> : null}
             <a href={etherscanAddressUrl(setup.operatorAddress)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看 Operator">
               <ExternalLink size={12} aria-hidden="true" />
             </a>
@@ -669,31 +980,28 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
             <dt>预计金库合约地址（CREATE）</dt>
             <dd className="apyx-mono apyx-inline-dd">
               <span>{setup.deploy.expectedVaultAddress}</span>
-              <button type="button" className="apyx-seg-btn" onClick={() => void handleCopyClick('vault', setup.deploy!.expectedVaultAddress)}>
-                <Copy size={12} aria-hidden="true" /> {copiedKey === 'vault' ? '已复制' : '复制'}
-              </button>
             </dd>
           </div>
         </> : null}
       </dl>
 
-      {!isDeploying ? (
+      {!isDeploying && stagedMatches ? (
         <p className="apyx-ref-foot">
           <strong>两种部署方式任选其一：</strong>① 向左侧 Operator 地址转入少量以太坊主网 ETH（覆盖预估费并建议多留 0.005 ETH 备用撤单 Gas），点「一键部署 ApyxCowVault」由服务器自动广播并核验；② 或点右侧「用浏览器钱包直接部署」，无需给 Operator 转部署 Gas。两种方式部署出的合约 Owner 均严格为你的冷钱包，部署者零特权。
         </p>
-      ) : (
+      ) : isDeploying ? (
         <p className="apyx-ref-foot">
           部署交易已在以太坊主网广播，后台每 5 秒自动核验合约字节码与所有权，确认后页面将自动切换至金库就绪态。
           {canRetry ? '（已超过 5 分钟仍未确认，可点击下方按钮在原 Nonce 上加价 25% 重发，合约地址不变）' : ''}
         </p>
-      )}
+      ) : null}
 
       <div className="apyx-btn-row">
         {(!isDeploying || canRetry) ? (
           <button
             type="button"
             className="button primary"
-            disabled={busy !== null || blocker !== null}
+            disabled={!!pendingBrowserDeploy || !!detachedId || busy !== null || blocker !== null || !stagedMatches || (setup.reuseConflict && !freshConsent)}
             title={blocker ?? undefined}
             onClick={() => void handleOperatorDeploy()}
           >
@@ -721,7 +1029,7 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
           <button
             type="button"
             className="button secondary"
-            disabled={busy !== null}
+            disabled={!!pendingBrowserDeploy || busy !== null || !stagedMatches || !!liveError || (setup.reuseConflict && !freshConsent)}
             onClick={() => void handleBrowserWalletDeploy()}
           >
             {busy === 'browser-deploy' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Wallet size={14} aria-hidden="true" />}
@@ -733,7 +1041,7 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
           刷新余额与状态
         </button>
 
-        <button type="button" className="button danger" disabled={busy !== null} onClick={() => void handleResetStage()}>
+        <button type="button" className="button danger" disabled={busy !== null || (!!pendingBrowserDeploy && pendingBrowserDeploy.operation !== 'reset' && !canDiscardPending)} onClick={() => void handleResetStage()}>
           <Trash2 size={14} aria-hidden="true" /> 取消并重新填写
         </button>
       </div>
@@ -765,6 +1073,8 @@ export function ApyxVaultDeployWizard({ state, liveError, onRefresh, onExpired, 
 
   // ---- 第 1 步：未配置时的极简 2 项一键部署表单 ----
   return <div className="apyx-stack">
+    {detachedNotice}
+    {unscopedNotice}
     <ol className="apyx-stepper" aria-label="一键部署步骤">
       <li className="active">1. 填冷钱包地址与代理热私钥</li>
       <li>2. 一键部署 ApyxCowVault 合约</li>

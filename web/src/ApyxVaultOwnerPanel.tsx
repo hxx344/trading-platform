@@ -26,6 +26,7 @@ import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
+import { vaultIntentBlocker, type VaultBinding } from './apyx-vault-binding.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
   APYX_EXEC_BASE,
@@ -47,6 +48,7 @@ import {
   type VaultGuardDraft,
   type VaultOwnerActionId,
   type VaultOwnerCalldataDraft,
+  type VaultIntent,
 } from './apyx-exec-form.ts';
 import {
   chainIdLabel,
@@ -62,15 +64,25 @@ import {
   switchToEthereumMainnet,
   waitForBrowserTxReceipt,
   type BrowserWalletConnection,
+  type Eip1193Provider,
   type DiscoveredBrowserWallet,
 } from './eth-browser-wallet.ts';
 import { Callout } from './StateViews.tsx';
 
 export interface ApyxVaultOwnerPanelProps {
   state: ApyxExecStateView;
+  binding: VaultBinding | null;
+  liveError: string | null;
   onRefresh: () => Promise<void>;
   onExpired: () => void;
   onCopy: (text: string) => Promise<boolean>;
+}
+
+interface VaultPreview {
+  intent: VaultIntent;
+  call: VaultOwnerCalldataReply;
+  legacy: boolean;
+  provider: Eip1193Provider | null;
 }
 
 function downloadJsonFile(filename: string, content: string): boolean {
@@ -91,7 +103,7 @@ function downloadJsonFile(filename: string, content: string): boolean {
   }
 }
 
-export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: ApyxVaultOwnerPanelProps) {
+export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onExpired, onCopy }: ApyxVaultOwnerPanelProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -99,8 +111,15 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
   const w = state.wallet;
   const v = w.vault;
   const oc = w.onchain;
-  const vaultAddr = w.vaultAddress ?? '';
-  const ownerAddr = v?.owner ?? '';
+  const vaultAddr = binding?.vaultAddress ?? '';
+  const ownerAddr = binding?.owner ?? '';
+  const liveErrorRef = useRef(liveError);
+  liveErrorRef.current = liveError;
+  const blockerFor = (body: VaultIntent) => vaultIntentBlocker(stateRef.current.wallet, binding, body, liveErrorRef.current);
+  const fundingError = blockerFor({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '1' });
+  const recoveryError = blockerFor({ action: 'pause', vaultAddress: vaultAddr });
+  const unpauseError = blockerFor({ action: 'unpause', vaultAddress: vaultAddr });
+  const allowance = (token: 'USDC' | 'apxUSD') => (token === 'USDC' ? oc?.usdcAllowanceRaw : oc?.apxAllowanceRaw) ?? null;
 
   // 浏览器钱包连接与跟踪态
   const [wallets, setWallets] = useState<DiscoveredBrowserWallet[]>([]);
@@ -110,23 +129,28 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
   const pollAbortRef = useRef<AbortController | null>(null);
 
   // 高频 3 张快捷操作卡状态
-  const [approveToken, setApproveToken] = useState<'USDC' | 'apxUSD'>('USDC');
-  const [approveAmount, setApproveAmount] = useState(() => String(state.config.maxTotalUsdc));
-  const [depositAmount, setDepositAmount] = useState(() => String(state.config.maxTotalUsdc));
-  const [withdrawAsset, setWithdrawAsset] = useState<QuickWithdrawAsset>('USDC');
-  const [withdrawAll, setWithdrawAll] = useState(true);
-  const [withdrawAmount, setWithdrawAmount] = useState('');
-  const [withdrawTo, setWithdrawTo] = useState(() => ownerAddr);
+  const [quick, setQuick] = useState(() => ({
+    approveToken: 'USDC' as 'USDC' | 'apxUSD', approveAmount: String(state.config.maxTotalUsdc),
+    depositAmount: String(state.config.maxTotalUsdc), withdrawAsset: 'USDC' as QuickWithdrawAsset,
+    withdrawAll: true, withdrawAmount: '', withdrawTo: ownerAddr,
+  }));
+  const { approveToken, approveAmount, depositAmount, withdrawAsset, withdrawAll, withdrawAmount, withdrawTo } = quick;
+  const quickDraftSeq = useRef(0);
+  const updateQuick = (patch: Partial<typeof quick>) => {
+    quickDraftSeq.current++;
+    setExportedPreview(null);
+    setQuick(prev => ({ ...prev, ...patch }));
+  };
 
   // 导出 Safe / Calldata 抽屉态
-  const [exportedCall, setExportedCall] = useState<VaultOwnerCalldataReply | null>(null);
+  const [exportedPreview, setExportedPreview] = useState<VaultPreview | null>(null);
 
   // 折叠的高级 14 项原始 Calldata 工具状态
   const [advDraft, setAdvDraft] = useState<VaultOwnerCalldataDraft>(() => ({
     action: 'setGuardConfig',
     vaultAddress: vaultAddr,
     owner: ownerAddr,
-    operator: w.operatorAddress ?? '',
+    operator: binding?.operator ?? '',
     newOperator: '',
     newOwner: '',
     token: 'USDC',
@@ -135,30 +159,30 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     to: ownerAddr,
     amountRaw: '100000000',
     amountWei: '100000000000000000',
-    guard: guardDraftFromVaultState(v),
+    guard: { ...DEFAULT_VAULT_GUARD_DRAFT },
   }));
-  const [advReply, setAdvReply] = useState<VaultOwnerCalldataReply | null>(null);
+  const [advPreview, setAdvPreview] = useState<VaultPreview | null>(null);
   const [advError, setAdvError] = useState<string | null>(null);
+  const [guardSelected, setGuardSelected] = useState(false);
   const advDraftSeqRef = useRef(0);
-  const advGuardDirtyRef = useRef(false);
   const checkAbortRef = useRef<AbortController | null>(null);
-  const hasOnchainGuard = Boolean(v && v.ownerMaxBuyPriceRaw !== null && v.minOracleCrRaw !== null);
-  const lastSyncedRef = useRef({
-    vaultAddr,
-    ownerAddr,
-    opAddr: w.operatorAddress ?? '',
-    guardSynced: hasOnchainGuard,
-  });
+  const activeWallet = wallets.find(item => item.id === selectedWalletId) ?? wallets[0] ?? null;
+  const providerRef = useRef(activeWallet?.provider);
+  providerRef.current = activeWallet?.provider;
+  const visibleCall = (preview: VaultPreview | null) =>
+    preview && preview.provider === (activeWallet?.provider ?? null) && preview.legacy === (v?.legacy === true) && !blockerFor(preview.intent) ? preview.call : null;
+  const advReply = visibleCall(advPreview);
+  const exportedCall = visibleCall(exportedPreview);
 
   // 统一更新高级 14 项草稿：任何字段或预设变动一律递增草稿代次并清空已生成的陈旧载荷，防止在途旧响应或导出与当前输入错配
   const updateAdvDraft = (patch: Partial<VaultOwnerCalldataDraft> | ((prev: VaultOwnerCalldataDraft) => VaultOwnerCalldataDraft)) => {
     advDraftSeqRef.current += 1;
     setAdvDraft(prev => (typeof patch === 'function' ? patch(prev) : { ...prev, ...patch }));
-    setAdvReply(null);
+    setAdvPreview(null);
     setAdvError(null);
   };
   const updateAdvGuard = (patch: Partial<VaultGuardDraft>) => {
-    advGuardDirtyRef.current = true;
+    setGuardSelected(true);
     updateAdvDraft(prev => ({ ...prev, guard: { ...prev.guard, ...patch } }));
   };
 
@@ -178,8 +202,6 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     });
   }, []);
 
-  const activeWallet = wallets.find(item => item.id === selectedWalletId) ?? wallets[0] ?? null;
-
   // 被动同步浏览器钱包连接状态并监听切号/切链；切换插件时立即清空旧钱包连接态防误显示
   useEffect(() => {
     setWalletConn(null);
@@ -192,6 +214,10 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     });
 
     const onChanged = () => {
+      quickDraftSeq.current++;
+      advDraftSeqRef.current++;
+      setExportedPreview(null);
+      setAdvPreview(null);
       void readBrowserWalletState(activeWallet.provider).then(conn => {
         if (alive) setWalletConn(conn);
       }).catch(() => {
@@ -207,48 +233,10 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     };
   }, [activeWallet]);
 
-  // 链上 Owner / Vault / Operator 首次就绪或变更时同步默认地址并清理陈旧载荷（保留用户手工修改）
-  useEffect(() => {
-    const prevSync = lastSyncedRef.current;
-    const opAddr = w.operatorAddress ?? '';
-    const vaultChanged = vaultAddr !== prevSync.vaultAddr;
-    const identityChanged = vaultChanged || ownerAddr !== prevSync.ownerAddr || opAddr !== prevSync.opAddr;
-
-    if (vaultChanged) {
-      advGuardDirtyRef.current = false;
-    }
-    if (identityChanged) {
-      advDraftSeqRef.current += 1;
-      setExportedCall(null);
-      setAdvReply(null);
-      setAdvError(null);
-    }
-    if (ownerAddr) {
-      setWithdrawTo(prev => (!prev || prev === prevSync.ownerAddr ? ownerAddr : prev));
-    }
-    const prevGuardSynced = vaultChanged ? false : prevSync.guardSynced;
-    const needGuardInit = !prevGuardSynced && hasOnchainGuard && Boolean(v) && !advGuardDirtyRef.current;
-    setAdvDraft(prev => ({
-      ...prev,
-      vaultAddress: !prev.vaultAddress || prev.vaultAddress === prevSync.vaultAddr ? vaultAddr : prev.vaultAddress,
-      owner: !prev.owner || prev.owner === prevSync.ownerAddr ? ownerAddr : prev.owner,
-      operator: !prev.operator || prev.operator === prevSync.opAddr ? opAddr : prev.operator,
-      to: !prev.to || prev.to === prevSync.ownerAddr ? ownerAddr : prev.to,
-      ...(needGuardInit && v ? { guard: guardDraftFromVaultState(v) } : {}),
-    }));
-
-    lastSyncedRef.current = {
-      vaultAddr,
-      ownerAddr,
-      opAddr,
-      guardSynced: prevGuardSynced || hasOnchainGuard,
-    };
-  }, [vaultAddr, ownerAddr, w.operatorAddress, v, hasOnchainGuard]);
-
   // 恢复属于当前金库的未完成浏览器交易，并在卸载或切换金库时中止全部回执查询
   useEffect(() => {
     const saved = vaultAddr ? readPendingBrowserTx({ kind: 'owner_action', vaultAddress: vaultAddr }) : null;
-    setPendingTx(saved ? { txHash: saved.txHash, label: saved.label, status: 'pending' } : null);
+    setPendingTx(saved?.txHash ? { txHash: saved.txHash, label: saved.label, status: 'pending' } : null);
     return () => {
       pollAbortRef.current?.abort();
       checkAbortRef.current?.abort();
@@ -334,12 +322,21 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     }
   };
 
-  const fetchCalldata = async (body: Record<string, unknown>): Promise<VaultOwnerCalldataReply | null> => {
+  const fetchCalldata = async (body: VaultIntent, previewOnly = false): Promise<VaultPreview | null> => {
+    const legacy = stateRef.current.wallet.vault?.legacy === true;
+    const blocker = blockerFor(body);
+    if (blocker) throw new Error(blocker);
     try {
-      return await api<VaultOwnerCalldataReply>(`${APYX_EXEC_BASE}/vault/owner-calldata`, {
-        body,
-        timeoutMs: 15_000,
-      });
+      const { encodeVaultIntent, verifyVaultIntent, verifyWalletVault } = await import('./apyx-vault-intent.ts');
+      const local = encodeVaultIntent(body, legacy);
+      const [remote] = await Promise.all([
+        api<unknown>(`${APYX_EXEC_BASE}/vault/owner-calldata`, { body, timeoutMs: 15_000 }),
+        previewOnly && activeWallet ? verifyWalletVault(activeWallet.provider, binding, body, legacy, v?.pendingOwner ?? null, v?.creationHeight ?? null) : null,
+      ]);
+      const currentBlocker = blockerFor(body);
+      if (currentBlocker || legacy !== (stateRef.current.wallet.vault?.legacy === true)) throw new Error(currentBlocker ?? '金库版本已变化，请重新核对');
+      if (providerRef.current !== activeWallet?.provider) throw new Error('浏览器钱包已切换，请重新核验');
+      return { intent: body, legacy, provider: activeWallet?.provider ?? null, call: verifyVaultIntent(local, remote) };
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
@@ -349,10 +346,36 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     }
   };
 
+  const exportPreview = async (preview: VaultPreview | null, sequence: { current: number }, write: () => void | Promise<void>) => {
+    if (busyRef.current || !preview) return;
+    const seq = sequence.current;
+    setBusySync('export');
+    try {
+      const checked = await fetchCalldata(preview.intent, true);
+      if (checked && seq === sequence.current && checked.call.data === preview.call.data && dialog.isAlive()) await write();
+    } catch (error) { setNotice({ tone: 'error', text: formatBrowserWalletError(error, '导出前核验失败') }); }
+    finally { setBusySync(null); }
+  };
+
+  const copyFundingAddress = async () => {
+    if (busyRef.current) return;
+    const seq = quickDraftSeq.current;
+    const provider = providerRef.current;
+    setBusySync('copy-address');
+    try {
+      // 借用入金网关重新读取链上证据，只复制收款地址。
+      const preview = await fetchCalldata({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '0.000001' }, true);
+      if (preview && seq === quickDraftSeq.current && provider === providerRef.current && dialog.isAlive() && !blockerFor(preview.intent)) {
+        await handleCopyTag('vault-addr', vaultAddr);
+      }
+    } catch (error) { setNotice({ tone: 'error', text: formatBrowserWalletError(error, '入金地址核验失败') }); }
+    finally { setBusySync(null); }
+  };
+
   /** 根据模式执行快捷或高级 Owner 操作：mode='wallet' 唤起浏览器钱包直签；mode='safe' 展开 Safe JSON / Calldata 导出卡片。 */
   const executeOwnerAction = async (
     key: string,
-    body: Record<string, unknown>,
+    body: VaultIntent,
     mode: 'wallet' | 'safe',
     opts: {
       allowAnySender?: boolean;
@@ -366,6 +389,8 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     setBusySync(key);
     setNotice(null);
     // 在入口最前端即锁定发起操作时的金库与所有权快照，防止在 fetchCalldata 或钱包连接弹窗等待期间金库漂移被漏判
+    const draftSeq = key === 'adv-send' ? advDraftSeqRef : quickDraftSeq;
+    const seq = draftSeq.current;
     const initialW = stateRef.current.wallet;
     const initialV = initialW.vault;
     const initialPendingOwner = initialV?.pendingOwner && !isZeroEthAddress(initialV.pendingOwner) ? initialV.pendingOwner : null;
@@ -380,22 +405,23 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
       const curW = stateRef.current.wallet;
       const curV = curW.vault;
       const curPending = curV?.pendingOwner && !isZeroEthAddress(curV.pendingOwner) ? curV.pendingOwner : null;
-      return curW.configured
+      return seq === draftSeq.current && curW.configured
         && curW.mode === snapIdentity.mode
         && (curW.vaultAddress ?? null) === snapIdentity.vaultAddress
         && (curV?.owner ?? null) === snapIdentity.owner
         && curPending === snapIdentity.pendingOwner;
     };
     try {
-      const reply = await fetchCalldata(body);
-      if (!reply || !dialog.isAlive()) return;
+      const preview = await fetchCalldata(body, mode === 'safe' || !activeWallet);
+      if (!preview || !dialog.isAlive() || seq !== draftSeq.current) return;
+      const reply = preview.call;
 
       if (mode === 'safe') {
         if (!isIdentityStillMatch()) {
           setNotice({ tone: 'warning', text: '生成载荷期间金库绑定或链上所有权状态已变更，请核对后重新导出' });
           return;
         }
-        setExportedCall(reply);
+        setExportedPreview(preview);
         setNotice({ tone: 'info', text: `已生成「${opts.title}」离线载荷，可直接下载 Safe JSON 导入多签或复制 Calldata` });
         return;
       }
@@ -405,7 +431,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
           setNotice({ tone: 'warning', text: '生成载荷期间金库绑定或链上所有权状态已变更，请核对后重新导出' });
           return;
         }
-        setExportedCall(reply);
+        setExportedPreview(preview);
         setNotice({ tone: 'warning', text: '未检测到浏览器钱包插件，已为你生成离线 Safe JSON / Calldata 载荷' });
         return;
       }
@@ -433,7 +459,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
         }
         requiredFrom = snapIdentity.pendingOwner;
       } else {
-        const candidate = opts.requiredSender !== undefined ? opts.requiredSender : snapIdentity.owner;
+        const candidate = opts.requiredSender !== undefined ? opts.requiredSender : binding?.owner;
         if (!candidate || isZeroEthAddress(candidate)) {
           throw new Error('尚未读到链上金库 Owner，已按失败默认拒绝中止签名，请先刷新金库状态');
         }
@@ -461,14 +487,17 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
           `发送钱包：${conn.address}`,
           `目标合约：${reply.to ?? '新合约部署 (to = null)'}`,
           `方法：${reply.method}`,
+          '附带 ETH：0',
           ...(reply.warnings.length > 0 ? [`注意：${reply.warnings.join('；')}`] : []),
         ].join('\n'),
         { title: opts.title, confirmLabel: '唤起钱包签名', cancelLabel: '取消', tone: 'danger' },
       );
       if (!ok || !dialog.isAlive()) return;
 
+      const { verifyWalletVault } = await import('./apyx-vault-intent.ts');
+      await verifyWalletVault(activeWallet.provider, binding, body, preview.legacy, snapIdentity.pendingOwner, stateRef.current.wallet.vault?.creationHeight ?? null);
       // 弹窗确认返回后防漂移复核（L091）：若金库绑定或 Owner / pendingOwner 在弹窗期间发生变化，中止广播
-      if (!isIdentityStillMatch()) {
+      if (!dialog.isAlive() || !isIdentityStillMatch() || blockerFor(body) || preview.legacy !== (stateRef.current.wallet.vault?.legacy === true)) {
         setNotice({ tone: 'warning', text: '确认期间金库绑定或链上所有权状态已变更，已中止签名，请核对后重试' });
         return;
       }
@@ -519,7 +548,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
   };
 
   const handleQuickApprove = (mode: 'wallet' | 'safe') => {
-    const req = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount);
+    const req = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken));
     if (!req.ok) {
       setNotice({ tone: 'error', text: req.error });
       return;
@@ -573,19 +602,14 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
   };
 
   const handleGenerateAdvanced = async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || advBlocker || !advRequest.ok) return;
     setAdvError(null);
-    const req = buildOwnerCalldataRequest(advDraft);
-    if (!req.ok) {
-      setAdvError(req.error);
-      return;
-    }
     const seq = advDraftSeqRef.current;
     setBusySync('adv-gen');
     try {
-      const reply = await fetchCalldata(req.body);
-      if (reply && seq === advDraftSeqRef.current && dialog.isAlive()) {
-        setAdvReply(reply);
+      const preview = await fetchCalldata(advRequest.body, true);
+      if (preview && seq === advDraftSeqRef.current && dialog.isAlive()) {
+        setAdvPreview(preview);
       }
     } catch (error) {
       if (seq === advDraftSeqRef.current && dialog.isAlive()) {
@@ -597,13 +621,8 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
   };
 
   const handleSendAdvancedViaWallet = () => {
-    if (!advReply) return;
-    const req = buildOwnerCalldataRequest(advDraft);
-    if (!req.ok) {
-      setAdvError(req.error);
-      return;
-    }
-    void executeOwnerAction('adv-send', req.body, 'wallet', {
+    if (!advReply || !advPreview) return;
+    void executeOwnerAction('adv-send', advPreview.intent, 'wallet', {
       allowAnySender: advDraft.action === 'deploy',
       requirePendingOwner: advDraft.action === 'acceptOwnership',
       rejectAddresses: advDraft.action === 'deploy' ? [advDraft.operator.trim(), w.operatorAddress] : undefined,
@@ -611,12 +630,18 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
     });
   };
 
-  const checklist = vaultReadyChecklist(state);
+  const checklist = vaultReadyChecklist(state, fundingError);
   const pendingOwnerAddr = v?.pendingOwner && !isZeroEthAddress(v.pendingOwner) ? v.pendingOwner : '';
   const ownerMatchesConnected = Boolean(walletConn && ownerAddr && walletConn.address === ownerAddr.toLowerCase());
+  const quickApprove = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken));
+  const approveBlocked = !quickApprove.ok || Boolean(blockerFor(quickApprove.body));
+  const advRequest = buildOwnerCalldataRequest(advDraft, allowance(advDraft.token));
+  const advBlocker = advDraft.action === 'setGuardConfig' && !guardSelected
+    ? '请先载入当前链上护栏、选择默认护栏或编辑参数'
+    : advRequest.ok ? blockerFor(advRequest.body) : advRequest.error;
   const pendingOwnerMatchesConnected = Boolean(walletConn && pendingOwnerAddr && walletConn.address === pendingOwnerAddr.toLowerCase());
   // 严格失败默认拒绝：未读到链上 Owner 时绝不放行任何 Owner 签名按钮
-  const canSignOwnerTx = Boolean(activeWallet && walletConn && walletConn.isMainnet && ownerAddr && ownerMatchesConnected);
+  const canSignOwnerTx = Boolean(!recoveryError && activeWallet && walletConn && walletConn.isMainnet && ownerAddr && ownerMatchesConnected);
   const canSignDepositTx = Boolean(activeWallet && walletConn && walletConn.isMainnet);
   const canSignAcceptOwnership = Boolean(activeWallet && walletConn && walletConn.isMainnet && pendingOwnerAddr && pendingOwnerMatchesConnected);
   const deployConnectedConflictsOperator = Boolean(
@@ -673,7 +698,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
 
   return <div className="apyx-stack">
     {/* 1. 开跑前 3 步检查清单 */}
-    {checklist.allDone ? (
+    {checklist.allDone && !fundingError ? (
       <section className="apyx-card apyx-ready-banner" aria-label="金库已就绪">
         <div className="apyx-card-head">
           <div className="apyx-ready-title">
@@ -713,19 +738,19 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
           <h3><ShieldAlert size={15} className="apyx-num-err" aria-hidden="true" /> 金库已链上锁定（paused = true）</h3>
           <span className="apyx-pill err">所有 CoW 签名已被合约拒绝</span>
         </div>
-        <p className="apyx-ref-foot">核对风险已解除后，需由冷钱包 Owner 在链上执行 <code>unpause()</code> 恢复交易能力。</p>
+        <p className="apyx-ref-foot">{unpauseError ?? '核对风险已解除后，可由冷钱包 Owner 在链上执行 unpause() 恢复交易。'}</p>
         <div className="apyx-btn-row">
           <button
             type="button"
             className="button primary"
-            disabled={busy !== null || !canSignOwnerTx}
-            title={ownerBtnTip}
+            disabled={busy !== null || !canSignOwnerTx || !!unpauseError}
+            title={unpauseError ?? ownerBtnTip}
             onClick={() => handleQuickUnpause('wallet')}
           >
             {busy === 'unpause-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Unlock size={14} aria-hidden="true" />}
             钱包一键解除锁定 (unpause)
           </button>
-          <button type="button" className="button secondary" disabled={busy !== null} onClick={() => handleQuickUnpause('safe')}>
+          <button type="button" className="button secondary" disabled={busy !== null || !!unpauseError} onClick={() => handleQuickUnpause('safe')}>
             <Download size={14} aria-hidden="true" /> 导出 Safe JSON
           </button>
         </div>
@@ -775,7 +800,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             ) : null}
           </>}
         </> : (
-          <span className="apyx-pill muted">未检测到 MetaMask / Rabby 等浏览器钱包插件 · 下面每项操作均可直接导出 Safe JSON 或复制 Calldata</span>
+          <span className="apyx-pill muted">未检测到浏览器钱包插件 · 可使用已启用的 Safe / Calldata 操作离线签名</span>
         )}
       </div>
 
@@ -819,27 +844,25 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
           <div className="apyx-subcard-head">
             <h3><ShieldCheck size={14} aria-hidden="true" /> 1. 授权交易额度给 CoW</h3>
             <div className="apyx-tabs" role="tablist" aria-label="授权币种">
-              <button type="button" role="tab" aria-selected={approveToken === 'USDC'} className={`apyx-seg-btn${approveToken === 'USDC' ? ' active' : ''}`} onClick={() => setApproveToken('USDC')}>USDC</button>
-              <button type="button" role="tab" aria-selected={approveToken === 'apxUSD'} className={`apyx-seg-btn${approveToken === 'apxUSD' ? ' active' : ''}`} onClick={() => setApproveToken('apxUSD')}>apxUSD</button>
+              <button type="button" role="tab" aria-selected={approveToken === 'USDC'} className={`apyx-seg-btn${approveToken === 'USDC' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'USDC' })}>USDC</button>
+              <button type="button" role="tab" aria-selected={approveToken === 'apxUSD'} className={`apyx-seg-btn${approveToken === 'apxUSD' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'apxUSD' })}>apxUSD</button>
             </div>
           </div>
           <p className="apyx-ref-foot">
-            当前已授权：<strong>{oc ? (approveToken === 'USDC' ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC` : `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, 2)} apxUSD`) : '—'}</strong>（按风险预算设置，不要无限授权）。
+            当前已授权：<strong>{oc ? (approveToken === 'USDC' ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)} USDC` : `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd)} apxUSD`) : '—'}</strong>（按风险预算设置，不要无限授权）。
           </p>
           <div className="apyx-field">
             <label htmlFor="apyx-q-app-amt">授权数量（{approveToken}，填 0 表示撤销该币种）</label>
-            <input id="apyx-q-app-amt" type="text" value={approveAmount} onChange={e => setApproveAmount(e.target.value)} placeholder="3000" />
+            <input id="apyx-q-app-amt" type="text" value={approveAmount} onChange={e => updateQuick({ approveAmount: e.target.value })} placeholder="3000" />
             <div className="apyx-preset-row">
-              <button type="button" className="apyx-seg-btn" onClick={() => setApproveAmount(String(state.config.maxTotalUsdc))}>总上限 ${state.config.maxTotalUsdc}</button>
+              <button type="button" className="apyx-seg-btn" onClick={() => updateQuick({ approveAmount: String(state.config.maxTotalUsdc) })}>总上限 ${state.config.maxTotalUsdc}</button>
               {oc ? (
                 <button
                   type="button"
                   className="apyx-seg-btn"
-                  onClick={() => setApproveAmount(
-                    approveToken === 'USDC'
+                  onClick={() => updateQuick({ approveAmount: approveToken === 'USDC'
                       ? formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)
-                      : formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd),
-                  )}
+                      : formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd) })}
                 >
                   金库余额
                 </button>
@@ -847,11 +870,11 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             </div>
           </div>
           <div className="apyx-btn-row">
-            <button type="button" className="button primary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickApprove('wallet')}>
+            <button type="button" className="button primary" disabled={busy !== null || !canSignOwnerTx || approveBlocked} title={ownerBtnTip} onClick={() => handleQuickApprove('wallet')}>
               {busy === 'approve-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
               钱包一键授权
             </button>
-            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => handleQuickApprove('safe')}>
+            <button type="button" className="button secondary" disabled={busy !== null || approveBlocked} onClick={() => handleQuickApprove('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
             </button>
           </div>
@@ -859,7 +882,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             <button type="button" className="button secondary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet')}>
               一键撤销全部授权
             </button>
-            <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => handleQuickRevokeAll('safe')}>
+            <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe')}>
               导出撤销 Safe JSON
             </button>
           </div>
@@ -869,27 +892,27 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
         <div className="apyx-subcard" aria-label="快捷向金库转入 USDC">
           <div className="apyx-subcard-head">
             <h3><ArrowDownToLine size={14} aria-hidden="true" /> 2. 向金库转入 USDC</h3>
-            <button type="button" className="apyx-seg-btn" onClick={() => void handleCopyTag('vault-addr', vaultAddr)}>
+            {!fundingError ? <button type="button" disabled={busy !== null} className="apyx-seg-btn" onClick={() => void copyFundingAddress()}>
               <Copy size={12} aria-hidden="true" /> {copiedTag === 'vault-addr' ? '已复制金库地址' : '复制金库地址'}
-            </button>
+            </button> : null}
           </div>
           <p className="apyx-ref-foot">
-            当前金库余额：<strong>{vaultUsdcText} USDC</strong>。可直接用已连钱包转入，或复制金库地址从冷钱包/交易所转账。
+            当前金库余额：<strong>{vaultUsdcText} USDC</strong>。{fundingError ?? '可用已连钱包转入，或复制已核实的金库地址从冷钱包转账。'}
           </p>
           <div className="apyx-field">
             <label htmlFor="apyx-q-dep-amt">转入数量（USDC）</label>
-            <input id="apyx-q-dep-amt" type="text" value={depositAmount} onChange={e => setDepositAmount(e.target.value)} placeholder="3000" />
+            <input id="apyx-q-dep-amt" type="text" value={depositAmount} onChange={e => updateQuick({ depositAmount: e.target.value })} placeholder="3000" />
             <div className="apyx-preset-row">
-              <button type="button" className="apyx-seg-btn" onClick={() => setDepositAmount('1000')}>$1,000</button>
-              <button type="button" className="apyx-seg-btn" onClick={() => setDepositAmount(String(state.config.maxTotalUsdc))}>总上限 ${state.config.maxTotalUsdc}</button>
+              <button type="button" className="apyx-seg-btn" onClick={() => updateQuick({ depositAmount: '1000' })}>$1,000</button>
+              <button type="button" className="apyx-seg-btn" onClick={() => updateQuick({ depositAmount: String(state.config.maxTotalUsdc) })}>总上限 ${state.config.maxTotalUsdc}</button>
             </div>
           </div>
           <div className="apyx-btn-row">
-            <button type="button" className="button primary" disabled={busy !== null || !canSignDepositTx} title={depositBtnTip} onClick={() => handleQuickDeposit('wallet')}>
+            <button type="button" className="button primary" disabled={busy !== null || !canSignDepositTx || !!fundingError} title={fundingError ?? depositBtnTip} onClick={() => handleQuickDeposit('wallet')}>
               {busy === 'deposit-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
               钱包一键转入
             </button>
-            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => handleQuickDeposit('safe')}>
+            <button type="button" className="button secondary" disabled={busy !== null || !!fundingError} onClick={() => handleQuickDeposit('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
             </button>
           </div>
@@ -907,7 +930,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
                   role="tab"
                   aria-selected={withdrawAsset === asset}
                   className={`apyx-seg-btn${withdrawAsset === asset ? ' active' : ''}`}
-                  onClick={() => setWithdrawAsset(asset)}
+                  onClick={() => updateQuick({ withdrawAsset: asset })}
                 >
                   {asset === 'ETH' ? '滞留 ETH' : asset}
                 </button>
@@ -918,25 +941,25 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             金库当前可提：<strong>{withdrawAsset === 'USDC' ? `${vaultUsdcText} USDC` : withdrawAsset === 'apxUSD' ? `${vaultApxText} apxUSD` : `${vaultEthText} ETH`}</strong>（自动换算精度，无需手算最小单位）。
           </p>
           <label className="apyx-check">
-            <input type="checkbox" checked={withdrawAll} onChange={e => setWithdrawAll(e.target.checked)} />
+            <input type="checkbox" checked={withdrawAll} onChange={e => updateQuick({ withdrawAll: e.target.checked })} />
             <span>一键提取全部 {withdrawAsset} 余额</span>
           </label>
           {!withdrawAll ? (
             <div className="apyx-field">
               <label htmlFor="apyx-q-wd-amt">提取数量（{withdrawAsset}）</label>
-              <input id="apyx-q-wd-amt" type="text" value={withdrawAmount} onChange={e => setWithdrawAmount(e.target.value)} placeholder={withdrawAsset === 'ETH' ? '0.05' : '500'} />
+              <input id="apyx-q-wd-amt" type="text" value={withdrawAmount} onChange={e => updateQuick({ withdrawAmount: e.target.value })} placeholder={withdrawAsset === 'ETH' ? '0.05' : '500'} />
             </div>
           ) : null}
           <div className="apyx-field">
             <label htmlFor="apyx-q-wd-to">接收地址（默认冷钱包 Owner）</label>
-            <input id="apyx-q-wd-to" type="text" value={withdrawTo} onChange={e => setWithdrawTo(e.target.value)} placeholder="0x…" />
+            <input id="apyx-q-wd-to" type="text" value={withdrawTo} onChange={e => updateQuick({ withdrawTo: e.target.value })} placeholder="0x…" />
           </div>
           <div className="apyx-btn-row">
             <button type="button" className="button primary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickWithdraw('wallet')}>
               {busy === 'withdraw-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
               钱包一键提取
             </button>
-            <button type="button" className="button secondary" disabled={busy !== null} onClick={() => handleQuickWithdraw('safe')}>
+            <button type="button" className="button secondary" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickWithdraw('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
             </button>
           </div>
@@ -950,7 +973,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             <h3>{exportedCall.description}</h3>
             <div className="apyx-btn-row">
               <span className="apyx-pill ok">chainId = 1</span>
-              <button type="button" className="apyx-seg-btn" onClick={() => setExportedCall(null)}>关闭</button>
+              <button type="button" className="apyx-seg-btn" onClick={() => setExportedPreview(null)}>关闭</button>
             </div>
           </div>
           <dl className="apyx-kv-grid">
@@ -962,18 +985,18 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
               <button
                 type="button"
                 className="button primary"
-                onClick={() => {
+                onClick={() => void exportPreview(exportedPreview, quickDraftSeq, () => {
                   const ok = downloadJsonFile(exportedSafe.filename, exportedSafe.json);
                   setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${exportedSafe.filename}，可直接拖入 Safe Transaction Builder 签署` : '浏览器拦截下载，请点右侧复制 Safe JSON' });
-                }}
+                })}
               >
                 <Download size={14} aria-hidden="true" /> 下载 Safe JSON（拖入 Safe App）
               </button>
-              <button type="button" className="button secondary" onClick={() => void handleCopyTag('safe-json', exportedSafe.json)}>
+              <button type="button" className="button secondary" onClick={() => void exportPreview(exportedPreview, quickDraftSeq, () => handleCopyTag('safe-json', exportedSafe.json))}>
                 <Copy size={14} aria-hidden="true" /> {copiedTag === 'safe-json' ? '已复制 Safe JSON' : '复制 Safe JSON'}
               </button>
             </> : null}
-            <button type="button" className="button secondary" onClick={() => void handleCopyTag('raw-data', exportedCall.data)}>
+            <button type="button" className="button secondary" onClick={() => void exportPreview(exportedPreview, quickDraftSeq, () => handleCopyTag('raw-data', exportedCall.data))}>
               <Copy size={14} aria-hidden="true" /> {copiedTag === 'raw-data' ? '已复制 data' : '复制原始 data'}
             </button>
           </div>
@@ -1002,12 +1025,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
               value={advDraft.action}
               onChange={e => {
                 const next = e.target.value as VaultOwnerActionId;
-                if (next === 'setGuardConfig' && v) advGuardDirtyRef.current = false;
-                updateAdvDraft(prev => ({
-                  ...prev,
-                  action: next,
-                  ...(next === 'setGuardConfig' && v ? { guard: guardDraftFromVaultState(v) } : {}),
-                }));
+                updateAdvDraft({ action: next });
               }}
             >
               {VAULT_OWNER_ACTIONS.map(item => (
@@ -1036,7 +1054,7 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
                 <option value="apxUSD">apxUSD</option>
               </select>
             </div>
-            <div className="apyx-field"><label htmlFor="apyx-adv-amt">授权数量</label><input id="apyx-adv-amt" type="text" value={advDraft.approveAmount} onChange={e => updateAdvDraft({ approveAmount: e.target.value })} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-adv-amt">授权数量（当前额度 {formatRawToken(allowance(advDraft.token), advDraft.token === 'USDC' ? 6 : 18, 18)} {advDraft.token}）</label><input id="apyx-adv-amt" type="text" value={advDraft.approveAmount} onChange={e => updateAdvDraft({ approveAmount: e.target.value })} /></div>
           </> : null}
 
           {advDraft.action === 'setOperator' ? (
@@ -1079,8 +1097,8 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
             <div className="apyx-subcard-head">
               <h3>链上护栏参数 GuardConfig</h3>
               <div className="apyx-btn-row">
-                {v ? <button type="button" className="button secondary" onClick={() => { advGuardDirtyRef.current = false; updateAdvDraft({ guard: guardDraftFromVaultState(v) }); }}>载入当前链上护栏</button> : null}
-                <button type="button" className="button secondary" onClick={() => { advGuardDirtyRef.current = true; updateAdvDraft({ guard: { ...DEFAULT_VAULT_GUARD_DRAFT } }); }}>恢复默认护栏</button>
+                {v?.ownerMaxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => updateAdvGuard(guardDraftFromVaultState(v))}>载入当前链上护栏</button> : null}
+                <button type="button" className="button secondary" onClick={() => updateAdvGuard(DEFAULT_VAULT_GUARD_DRAFT)}>使用默认护栏</button>
               </div>
             </div>
             <div className="apyx-form-grid">
@@ -1103,10 +1121,10 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
           </div>
         ) : null}
 
-        {advError ? <Callout tone="error">{advError}</Callout> : null}
+        {advError || advBlocker ? <Callout tone={advError ? 'error' : 'info'}>{advError ?? advBlocker}</Callout> : null}
 
         <div className="apyx-btn-row">
-          <button type="button" className="button primary" disabled={busy !== null} onClick={() => void handleGenerateAdvanced()}>
+          <button type="button" className="button primary" disabled={busy !== null || !!advBlocker} title={advBlocker ?? undefined} onClick={() => void handleGenerateAdvanced()}>
             {busy === 'adv-gen' ? '生成中…' : '生成载荷'}
           </button>
           {advReply ? <>
@@ -1125,18 +1143,18 @@ export function ApyxVaultOwnerPanel({ state, onRefresh, onExpired, onCopy }: Apy
               <button
                 type="button"
                 className="button secondary"
-                onClick={() => {
+                onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => {
                   const ok = downloadJsonFile(advSafe.filename, advSafe.json);
                   setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${advSafe.filename}，可直接拖入 Safe Transaction Builder 签署` : '浏览器拦截下载，请点右侧复制 JSON 或 data' });
-                }}
+                })}
               >
                 <Download size={14} aria-hidden="true" /> 下载 Safe JSON
               </button>
             ) : null}
-            <button type="button" className="button secondary" onClick={() => void handleCopyTag('adv-data', advReply.data)}>
+            <button type="button" className="button secondary" onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => handleCopyTag('adv-data', advReply.data))}>
               <Copy size={14} aria-hidden="true" /> {copiedTag === 'adv-data' ? '已复制 data' : '复制 data'}
             </button>
-            <button type="button" className="button secondary" onClick={() => void handleCopyTag('adv-json', formatOwnerCalldataPayloadJson(advReply))}>
+            <button type="button" className="button secondary" onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => handleCopyTag('adv-json', formatOwnerCalldataPayloadJson(advReply)))}>
               <Copy size={14} aria-hidden="true" /> {copiedTag === 'adv-json' ? '已复制载荷' : '复制 JSON'}
             </button>
           </> : null}

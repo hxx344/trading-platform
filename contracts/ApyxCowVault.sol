@@ -196,6 +196,7 @@ contract ApyxCowVault {
     error EthTransferFailed();
     error UnsupportedToken();
     error ApprovalCapExceeded(uint256 requested, uint256 cap);
+    error AllowanceChanged(uint256 expected, uint256 actual);
     error TokenCallFailed();
     error ZeroAmount();
     error InsufficientBalance();
@@ -301,19 +302,20 @@ contract ApyxCowVault {
             newOperator == address(this)
         ) revert InvalidAddress();
         address prev = operator;
+        if (prev == newOperator) return;
         operator = newOperator;
+        _bumpOrderEpoch();
         emit OperatorChanged(prev, newOperator);
     }
 
     function pause() external onlyOwner {
-        if (!paused) {
-            paused = true;
-            emit Paused(msg.sender);
-        }
+        _pause();
     }
 
     function unpause() external onlyOwner {
         if (paused) {
+            // 暂停期间按当时代次签出的订单也必须保持失效。
+            _bumpOrderEpoch();
             paused = false;
             emit Unpaused(msg.sender);
         }
@@ -326,14 +328,23 @@ contract ApyxCowVault {
     // ---- 紧急熔断与订单作废（owner / operator 共用，operator 无权 unpause） ----
 
     function emergencyPause() external onlyOwnerOrOperator {
+        _pause();
+    }
+
+    function _pause() private {
         if (!paused) {
             paused = true;
+            _bumpOrderEpoch();
             emit Paused(msg.sender);
         }
     }
 
     /// O(1) 递增订单代次，立即使旧 epoch 内全部已签名但未结算的 CoW 订单在 isValidSignature 失效。
     function bumpOrderEpoch() external onlyOwnerOrOperator returns (uint256 newEpoch) {
+        return _bumpOrderEpoch();
+    }
+
+    function _bumpOrderEpoch() private returns (uint256 newEpoch) {
         uint256 prev = orderEpoch;
         newEpoch = prev + 1;
         orderEpoch = newEpoch;
@@ -355,14 +366,14 @@ contract ApyxCowVault {
 
     // ---- 资金与 GPv2VaultRelayer 授权管理（仅 owner，严禁热钱包触碰） ----
 
-    /// 为 GPv2VaultRelayer 设置有界授权，仅限 USDC 与 apxUSD；兼容零返回与 USDT 式非零先归零约束。
-    function approveRelayer(address token, uint256 amount) external onlyOwner nonReentrant {
-        _boundedApproveRelayer(token, amount);
+    /// 非零授权须匹配 owner 确认时的剩余额度；撤销忽略 expectedAllowance。
+    function approveRelayer(address token, uint256 expectedAllowance, uint256 amount) external onlyOwner nonReentrant {
+        _boundedApproveRelayer(token, expectedAllowance, amount);
     }
 
     function revokeRelayerApprovals() external onlyOwner nonReentrant {
-        _boundedApproveRelayer(USDC, 0);
-        _boundedApproveRelayer(APX_USD, 0);
+        _boundedApproveRelayer(USDC, 0, 0);
+        _boundedApproveRelayer(APX_USD, 0, 0);
     }
 
     function withdrawToken(address token, address to, uint256 amount) external onlyOwner nonReentrant {
@@ -692,14 +703,16 @@ contract ApyxCowVault {
         }
     }
 
-    function _boundedApproveRelayer(address token, uint256 amount) private {
+    function _boundedApproveRelayer(address token, uint256 expectedAllowance, uint256 amount) private {
         if (token != USDC && token != APX_USD) revert UnsupportedToken();
         uint256 cap = token == USDC ? MAX_USDC_APPROVAL : MAX_APX_APPROVAL;
         if (amount > cap) revert ApprovalCapExceeded(amount, cap);
         if (token.code.length == 0) revert TokenCallFailed();
 
-        if (amount > 0 && IERC20Minimal(token).allowance(address(this), VAULT_RELAYER) != 0) {
-            _callApprove(token, VAULT_RELAYER, 0);
+        if (amount != 0) {
+            uint256 current = IERC20Minimal(token).allowance(address(this), VAULT_RELAYER);
+            if (current != expectedAllowance) revert AllowanceChanged(expectedAllowance, current);
+            if (current != 0) _callApprove(token, VAULT_RELAYER, 0);
         }
         _callApprove(token, VAULT_RELAYER, amount);
         if (IERC20Minimal(token).allowance(address(this), VAULT_RELAYER) != amount) revert TokenCallFailed();

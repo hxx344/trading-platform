@@ -2,7 +2,7 @@
 // envelopes. Written without dependencies so the service runs from a bare checkout; `test/contract.test.ts` and
 // `test/dex-hyperliquid.test.ts` check every function against ethers and the Hyperliquid SDK. The arithmetic is not
 // constant-time; the service signs only on its own host.
-import { createHmac } from 'node:crypto';
+import { createHmac, ECDH } from 'node:crypto';
 
 // 24 个 Keccak-f[1600] 轮常数的低/高 32 位拆分，消除 BigInt 循环分配。
 const ROUND_CONSTANTS = [
@@ -236,6 +236,29 @@ function privateScalar(privateKey: string): bigint {
 export function addressOf(privateKey: string): string {
   const [x, y] = multiplyG(privateScalar(privateKey));
   return hex(keccak256(concat(toBytes(x), toBytes(y))).subarray(12));
+}
+
+/** 从以太坊交易的低 s 签名恢复实际发送者，所有输入均为公开数据。 */
+export function recoverDigestAddress(digest: Uint8Array, yParity: bigint, r: bigint, s: bigint): string {
+  if (digest.length !== 32 || (yParity !== 0n && yParity !== 1n) || r <= 0n || r >= N || s <= 0n || s > N / 2n) {
+    throw new RangeError('交易签名或摘要无效');
+  }
+  const compressed = (yParity === 0n ? '02' : '03') + r.toString(16).padStart(64, '0');
+  const uncompressed = ECDH.convertKey(compressed, 'secp256k1', 'hex', 'hex', 'uncompressed').toString();
+  const ry = BigInt('0x' + uncompressed.slice(66));
+  // Q = (s/r)·R + (-digest/r)·G，R 的 x 为 r，y 的奇偶由交易签名给出。
+  const inverseR = inverse(r, N);
+  const scaleR = mod(s * inverseR, N);
+  const scaleG = mod(-toBigInt(digest) * inverseR, N);
+  let point: JPoint = [0n, 1n, 0n];
+  for (let bit = 1n << 255n; bit > 0n; bit >>= 1n) {
+    point = doubleJ(...point);
+    if (scaleR & bit) point = addMixed(...point, r, ry);
+    if (scaleG & bit) point = addMixed(...point, Gx, Gy);
+  }
+  const key = toAffine(...point);
+  if (!key) throw new RangeError('交易签名未恢复出有效公钥');
+  return hex(keccak256(concat(toBytes(key[0]), toBytes(key[1]))).subarray(12));
 }
 
 /** RFC 6979 deterministic nonce for a 32-byte digest, HMAC-SHA256. */

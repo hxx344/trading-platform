@@ -4,12 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { Transaction } from 'ethers';
+import { Transaction, keccak256 } from 'ethers';
 import { ApyxExecStore, type ApyxDeployNonceRecord } from '../src/apyx/exec-store.ts';
 import type { ApyxApproveTxRecord, ApyxCommandRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
 import { readLegacyDeployIdentity } from '../src/apyx/legacy-deploy.ts';
+import { rebuildLegacyVaultDeploymentData } from '../src/apyx/legacy-vault-deploy.ts';
 import { DEFAULT_VAULT_GUARD_CONFIG, encodeVaultDeploymentData } from '../src/apyx/vault-deploy.ts';
-import { checkLegacyNonceBeforeSigning, computeCreateAddress, matchesStoredVaultDeployment, serializeVaultGuardConfig,
+import { checkLegacyNonceBeforeSigning, computeCreateAddress, matchesStoredVaultDeployment, serializeVaultGuardConfig, storedVaultDeploymentIntentHash,
   VAULT_DEPLOY_REDEPLOY_AFTER_MS, vaultDeployIntentHash } from '../src/apyx/wallet.ts';
 import { addressOf, signTransaction, toQuantity } from '../src/mev/codec.ts';
 
@@ -171,15 +172,17 @@ test('暂存已删的 v0.196.0 命令按原时间恢复占号，同 nonce 各个
   assert.ok(!JSON.stringify(rows).includes('private-fixture-marker'));
 });
 
-test('旧快照更换 Owner 或护栏后只占 nonce，复算出原签名才可对同一哈希加价', t => {
+test('旧产物和快照按真实签名恢复占号，换 Owner、护栏或产物时不能按原意图加价', t => {
   const testKey = '0x' + '55'.repeat(32);
   const operator = addressOf(testKey).toLowerCase(), nonce = 3, at = 100;
   const tx = { chainId: 1n, nonce: BigInt(nonce), gasLimit: 4_200_000n, maxFeePerGas: 5_000_000_000n,
-    maxPriorityFeePerGas: 1_500_000_000n, to: null, value: 0n, data: encodeVaultDeploymentData(owner, operator, DEFAULT_VAULT_GUARD_CONFIG) };
+    maxPriorityFeePerGas: 1_500_000_000n, to: null, value: 0n, data: rebuildLegacyVaultDeploymentData(owner, operator, DEFAULT_VAULT_GUARD_CONFIG) };
   const original = signTransaction(tx, testKey);
   const pending = { hash: original.hash, nonce, at, expectedVaultAddress: computeCreateAddress(operator, nonce),
     gasLimit: tx.gasLimit.toString(), maxFeePerGas: tx.maxFeePerGas.toString(), maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString() };
-  const record = { sender: operator, nonce, at, txHash: original.hash, intentHash: vaultDeployIntentHash(operator, owner, guard) };
+  const record = { sender: operator, nonce, at, txHash: original.hash, intentHash: keccak256(tx.data) };
+  const currentIntentHash = vaultDeployIntentHash(operator, owner, guard);
+  assert.notEqual(record.intentHash, currentIntentHash);
   const bumped = signTransaction({ ...tx, maxFeePerGas: 7_000_000_000n, maxPriorityFeePerGas: 2_000_000_000n }, testKey);
   const next = { ...record, at: at + VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1, txHash: bumped.hash };
   for (const changed of [
@@ -200,14 +203,17 @@ test('旧快照更换 Owner 或护栏后只占 nonce，复算出原签名才可�
     f.store.db.exec("CREATE TRIGGER already_located BEFORE INSERT ON apyx_deploy_nonces BEGIN SELECT RAISE(ABORT, 'repeat migration'); END");
     f.reopen();
     f.store.db.exec('DROP TRIGGER already_located');
-    assert.equal(matchesStoredVaultDeployment(pending, testKey, changed.expectedOwner, changed.guardConfig), false);
-    assert.equal(matchesStoredVaultDeployment(pending, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), true);
+    assert.equal(storedVaultDeploymentIntentHash(pending, testKey, changed.expectedOwner, changed.guardConfig), null);
+    assert.equal(storedVaultDeploymentIntentHash(pending, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), record.intentHash);
+    assert.equal(matchesStoredVaultDeployment(pending, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), false);
     f.store.importDeployNonce(record);
     f.reopen();
     assert.equal(f.store.hasDeployNonce(record), true);
     assert.equal(f.store.hasDeployNonce(wrong), false);
     assert.equal(f.store.highestUnverifiedNonce(operator, replace(record)), null);
+    assert.equal(f.store.highestUnverifiedNonce(operator, { ...replace(record), intentHash: currentIntentHash }), nonce);
     assert.throws(() => f.store.reserveDeployNonce({ ...next, intentHash: wrong.intentHash }, original.hash), conflict);
+    assert.throws(() => f.store.reserveDeployNonce({ ...next, intentHash: currentIntentHash }, original.hash), conflict);
     f.store.reserveDeployNonce(next, original.hash);
     assert.equal(f.store.hasDeployNonce(next), true);
     assert.equal(f.store.highestUnverifiedNonce(operator, replace(record)), nonce);
@@ -258,11 +264,12 @@ test('三次旧 CREATE 须逐笔核实，首笔按公开费用复算，第二笔
     { txHash: last.record.txHash, at: last.record.at, staged: last.staged },
   ]);
   assert.ok(earlier.every(row => !f.store.hasDeployNonce({ ...first.record, txHash: row.txHash })));
+  assert.equal(storedVaultDeploymentIntentHash(last.staged, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), intentHash);
   assert.ok(matchesStoredVaultDeployment(last.staged, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG));
   f.store.importDeployNonce(last.record);
   assert.throws(() => f.store.reserveDeployNonce(next.record, last.record.txHash), conflict);
-  assert.equal(matchesStoredVaultDeployment(earlier[0]!.staged!, testKey, other, DEFAULT_VAULT_GUARD_CONFIG), false);
-  assert.ok(matchesStoredVaultDeployment(earlier[0]!.staged!, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG));
+  assert.equal(storedVaultDeploymentIntentHash(earlier[0]!.staged!, testKey, other, DEFAULT_VAULT_GUARD_CONFIG), null);
+  assert.equal(storedVaultDeploymentIntentHash(earlier[0]!.staged!, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), intentHash);
   f.store.importDeployNonce(first.record);
   f.store.db.prepare('DELETE FROM apyx_commands WHERE reference_id = ?').run(second.record.txHash);
   f.reopen();

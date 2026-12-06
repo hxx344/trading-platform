@@ -6,16 +6,19 @@
 // - 暂停/停机/熔断期间持续跟踪未到期 CoW 挂单，杜绝晚成交漏对冲；
 // - 全部编号写操作串行队列执行、并发去重并持久保存 accepted / rejected 回执（L204）。
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
+import type { CurrentFinalityCursor } from '../chain-finality.ts';
 import { ContractError, type AccountBinding, type PageCursor } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, sub } from '../decimal.ts';
-import { addressOf, isAddress, lower, type Hex } from '../mev/codec.ts';
+import { addressOf, isAddress, lower, quantity, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS } from './contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, APYX_VAULT_SETUP_FILE, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { apyxCowApproval, createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
 import {
   computeCowOrderDigest, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC,
@@ -65,21 +68,25 @@ import {
   cleanApyxWalletTemps,
   createEthMainnetRpc,
   deserializeVaultGuardConfig,
-  findExistingVaultContract,
+  findExistingVaultContracts,
+  finalizedVaultAbsent,
   formatRawUnits,
   hasApyxVaultSetupFile,
   hasApyxWalletFile,
+  historicalVaultHashes,
   inspectOnchainVaultSignature,
   matchesFinalizedCowTrade,
-  matchesStoredVaultDeployment,
+  storedVaultDeploymentIntentHash,
   parseApyxWalletRpc,
   parseApyxWalletSetup,
   parseDecimalToRaw,
   parseVaultStageSetup,
+  pendingVaultHashes,
   planApproveTransaction,
   planVaultDeployment,
   planVaultOperatorTx,
   readApyxVaultSetup,
+  readApyxVaultKnown,
   readApyxWallet,
   readOnchainCowFilledAmount,
   readOnchainVaultWalletState,
@@ -109,15 +116,71 @@ import {
   type ApyxPendingVaultDeploy,
   type ApyxPendingVaultDeployTx,
   type ApyxVaultSetupFile,
+  type ApyxVaultWalletFile,
   type ApyxVaultSetupOnchainStatus,
   type ApyxWalletFile,
+  type ExistingVaultCandidates,
   type SerializedVaultGuardConfig,
   type CowFinalizedFill,
   type VaultOperatorTxAction,
   type VaultOwnerCalldataReply,
   vaultDeployIntentHash,
 } from './wallet.ts';
-import { VAULT_MAX_INVALIDATE_BATCH } from './vault-deploy.ts';
+import { encodeVaultDeploymentData, VAULT_MAX_INVALIDATE_BATCH, vaultDeploymentDigest } from './vault-deploy.ts';
+import { computeCreateAddress, verifyVaultCreation, type VaultCreationRequest } from './vault-proof.ts';
+
+const EMPTY_OWNER = '0x' + '0'.repeat(40);
+
+function confirmedVaultDeployment(setup: ApyxVaultSetupFile, confirmOperator: unknown, deploymentDigest: unknown) {
+  const stagedOp = lower(addressOf(setup.operatorPrivateKey));
+  if (typeof confirmOperator !== 'string' || lower(confirmOperator.trim()) !== stagedOp) {
+    throw new ContractError(409, 'wallet_mismatch', '确认的 Operator 地址与当前待部署配置不一致');
+  }
+  const guard = deserializeVaultGuardConfig(setup.guardConfig);
+  const digest = vaultDeploymentDigest(encodeVaultDeploymentData(setup.expectedOwner, stagedOp, guard));
+  if (typeof deploymentDigest !== 'string' || lower(deploymentDigest) !== digest) {
+    throw new ContractError(409, 'deployment_intent_mismatch', '金库部署参数已变更，请重新核对 Owner、Operator 与全部护栏');
+  }
+  return { stagedOp, guard, digest };
+}
+
+function vaultIdentityError(v: ApyxOnchainVaultState, owner: string | null, allowLegacy = false): ContractError | null {
+  if (v.owner === null || v.pendingOwner === null || v.operator === null) {
+    return new ContractError(502, 'rpc_incomplete', v.error ?? 'RPC 未返回完整的金库角色');
+  }
+  if (!v.codeVerified && !(allowLegacy && v.legacy)) {
+    return new ContractError(409, 'vault_code_mismatch', v.legacy ? '旧版金库仅支持撤权与迁移' : (v.error ?? '金库字节码未通过核验'));
+  }
+  if (!owner || v.owner !== owner) return new ContractError(409, 'owner_mismatch', '链上 Vault Owner 与预期冷钱包 expectedOwner 不一致');
+  if (!v.operatorMatches) return new ContractError(409, 'operator_mismatch', '链上金库 Operator 与当前热钱包不一致');
+  if (!v.ownerSeparationOk) return new ContractError(409, 'wallet_confusion', '金库冷热角色冲突');
+  if (v.pendingOwner !== EMPTY_OWNER) return new ContractError(409, 'pending_owner', '金库待接管地址须经链上确认已清零');
+  if (!v.creationVerified && !(allowLegacy && v.legacy)) return new ContractError(409, 'creation_unverified', v.error ?? '金库创建交易来源尚未核验');
+  return null;
+}
+
+function vaultSigningError(vault: ApyxOnchainVaultState, owner: string | null, wallet: ApyxOnchainWalletState, now: number): ContractError | null {
+  const issue = vaultIdentityError(vault, owner);
+  if (issue) return issue;
+  if (vault.creationHeight === null || !vaultHeadIsCurrent(wallet.blockNumber, wallet.blockTimestamp, now, vault.creationHeight)) {
+    return new ContractError(409, 'creation_unverified', '签名前的主网区块已失效，请重新核对');
+  }
+  if (vault.paused) return new ContractError(409, 'vault_paused', 'ApyxCowVault 当前处于链上暂停状态，无法签发订单');
+  return null;
+}
+
+function checkStagedGuards(v: ApyxOnchainVaultState, guard: SerializedVaultGuardConfig): void {
+  const actual: Record<keyof SerializedVaultGuardConfig, string | number | boolean | null> = {
+    minOracleCr: v.minOracleCrRaw, maxOracleCr: v.maxOracleCrRaw, maxOracleStaleSec: v.maxOracleStaleSec,
+    ownerMaxBuyPrice: v.ownerMaxBuyPriceRaw, minBuyDiscountBps: v.minBuyDiscountBps,
+    maxOrderDuration: v.maxOrderDuration, allowSellOrders: v.allowSellOrders,
+    ownerMinSellPrice: v.ownerMinSellPriceRaw, minSellCrRatioBps: v.minSellCrRatioBps,
+  };
+  const differences = (Object.keys(actual) as (keyof SerializedVaultGuardConfig)[])
+    .filter(key => actual[key] !== guard[key])
+    .map(key => `${key}（链上 ${actual[key]}，本次 ${guard[key]}）`);
+  if (differences.length) throw new ContractError(409, 'vault_guard_mismatch', `金库交易护栏不一致：${differences.join('、')}`);
+}
 
 const ACTIVE_TICK_MS = 5_000;
 const IDLE_TICK_MS = 15_000;
@@ -197,6 +260,7 @@ export interface ApyxTierPreview {
 }
 
 export interface ApyxVaultSetupView {
+  setupId: string;
   stage: 'staged' | 'deploying';
   operatorAddress: string;
   expectedOwner: string;
@@ -218,6 +282,7 @@ export interface ApyxVaultSetupView {
     at: number;
   } | null;
   deployError: string | null;
+  reuseConflict: boolean;
   rpcError: string | null;
   checkedAt: number | null;
 }
@@ -251,6 +316,7 @@ export interface ApyxExecStateView {
     tradingAddress: string | null;
     operatorAddress: string | null;
     vaultAddress: string | null;
+    expectedOwner: string | null;
     approveSupported: boolean;
     rpcHost: string;
     customRpc: boolean;
@@ -369,6 +435,7 @@ interface PostFillWalletGuard {
   conservativeUsdcBalRaw: bigint | null;
   conservativeUsdcAllowRaw: bigint | null;
   blockNewPlacements: boolean;
+  budgetOnlyWallet?: ApyxOnchainWalletState;
 }
 
 const EMPTY_POST_FILL_GUARD: PostFillWalletGuard = {
@@ -389,7 +456,7 @@ function isOrderInBuyScope(order: ApyxCowOrderRecord, scope: BuyLadderScope): bo
 }
 
 function orderNotionalUsdc(order: ApyxCowOrderRecord): number {
-  return scaleBigInt(BigInt(order.sellAmountRaw), APYX_DECIMALS.usdc, 4);
+  return scaleBigInt(BigInt(order.sellAmountRaw), APYX_DECIMALS.usdc, APYX_DECIMALS.usdc);
 }
 
 /** 处于临期接力窗内、且尚未发起撤单的正常 open 买单。 */
@@ -554,6 +621,23 @@ export function computeBuyLadderBudget(
   return { effectiveUsdc, grossUsdc, rolloverOrderCount, buckets };
 }
 
+function planBuyTier(orders: ApyxCowOrderRecord[], cfg: ApyxExecConfig, scope: BuyLadderScope, idx: number, nowSec: number) {
+  const budget = computeBuyLadderBudget(orders, cfg, nowSec, scope);
+  const bucket = budget.buckets.get(idx);
+  const live = bucket?.live ?? [];
+  const finalizing = bucket?.finalizing ?? [];
+  if (finalizing.length >= MAX_FINALIZING_TAILS_PER_TIER
+    || finalizing.some(t => nowSec - t.validTo > MAX_FINALIZING_TAIL_AGE_SEC)) return null;
+  const openRelayTail = live[0] ?? null;
+  if (live.length > 1 || (openRelayTail && (openRelayTail.validTo <= nowSec || !isNearExpiryOpenTail(openRelayTail, cfg, nowSec)))) return null;
+  const slotUsdc = Math.max(0, ...(bucket?.all ?? []).map(orderNotionalUsdc));
+  return {
+    openRelayTail,
+    maxExistingValidTo: Math.max(0, ...(bucket?.all ?? []).map(o => o.validTo)),
+    effectiveUsdc: budget.effectiveUsdc + Math.max(0, cfg.tiers[idx]!.amountUsdc - slotUsdc),
+  };
+}
+
 export class ApyxExecEngine {
   readonly store: ApyxExecStore;
   readonly hedger: ApyxStrcHedger;
@@ -633,6 +717,10 @@ export class ApyxExecEngine {
   private lastVaultSetupPollAt = 0;
   private vaultSetupPollSeq = 0;
   private vaultSetupPollInflight: { epoch: number; promise: Promise<void> } | null = null;
+  private vaultSetupReuseConflict = false;
+  private readonly provenWallets = new WeakMap<ApyxVaultWalletFile, number>();
+  private readonly vaultReadHistory = new WeakMap<ApyxVaultWalletFile, { height: number; budget: ApyxOnchainWalletState | null }>();
+  private readonly vaultCreationCursors = new Map<string, CurrentFinalityCursor>();
 
   // L205 缓存与 STRC 价格急跌跟踪
   private l205BlockedReason: string | null = null;
@@ -712,6 +800,7 @@ export class ApyxExecEngine {
   }
 
   private clearVaultSetupMemory(): void {
+    this.vaultSetupReuseConflict = false;
     this.vaultSetup = null;
     this.vaultSetupStatus = null;
     this.vaultSetupRpcError = null;
@@ -750,7 +839,7 @@ export class ApyxExecEngine {
     return verified === records.length;
   }
 
-  private async verifyPriorDeployIntents(rpc: RpcClient, sender: string, setup: ApyxVaultSetupFile, intentHash: string): Promise<void> {
+  private async verifyPriorDeployIntents(rpc: RpcClient, sender: string, setup: ApyxVaultSetupFile): Promise<void> {
     if (!setup.deploy) return;
     // 通常只需一批。长期挂起并多次加价的旧部署可继续取下一批，每次请求保留已核实的进度。
     const deadline = performance.now() + 5_000;
@@ -762,8 +851,9 @@ export class ApyxExecEngine {
       const guard = deserializeVaultGuardConfig(setup.guardConfig);
       const missing = [];
       for (const row of earlier) {
-        if (row.staged && matchesStoredVaultDeployment(row.staged, setup.operatorPrivateKey, setup.expectedOwner, guard)) {
-          this.store.importDeployNonce({ sender, nonce: setup.deploy.nonce, txHash: row.txHash, intentHash, at: row.at });
+        const originalIntent = row.staged && storedVaultDeploymentIntentHash(row.staged, setup.operatorPrivateKey, setup.expectedOwner, guard);
+        if (originalIntent) {
+          this.store.importDeployNonce({ sender, nonce: setup.deploy.nonce, txHash: row.txHash, intentHash: originalIntent, at: row.at });
         } else {
           missing.push(row);
         }
@@ -808,10 +898,13 @@ export class ApyxExecEngine {
       if (!verified) {
         let disk: ApyxVaultSetupFile | null = null;
         try { disk = readApyxVaultSetup(this.dataDir); } catch { /* 损坏的暂存不能证明旧交易身份。 */ }
-        if (disk && isDeepStrictEqual(disk, setup) &&
-            matchesStoredVaultDeployment(tx, disk.operatorPrivateKey, disk.expectedOwner, deserializeVaultGuardConfig(disk.guardConfig))) {
-          this.store.importDeployNonce(record);
-          verified = true;
+        if (disk && isDeepStrictEqual(disk, setup)) {
+          const originalIntent = storedVaultDeploymentIntentHash(tx, disk.operatorPrivateKey, disk.expectedOwner, deserializeVaultGuardConfig(disk.guardConfig));
+          if (originalIntent) {
+            const original = { ...record, intentHash: originalIntent };
+            this.store.importDeployNonce(original);
+            verified = this.store.hasDeployNonce(original);
+          }
         }
       }
       if (!tx.requestId || !tx.subject || !tx.payloadHash) continue;
@@ -848,6 +941,7 @@ export class ApyxExecEngine {
     }
     if (
       !disk
+      || disk.setupId !== expected.setupId
       || disk.operatorPrivateKey !== expected.operatorPrivateKey
       || lower(disk.expectedOwner) !== lower(expected.expectedOwner)
       || disk.createdAt !== expected.createdAt || disk.rpcUrl !== expected.rpcUrl
@@ -859,6 +953,28 @@ export class ApyxExecEngine {
       return null;
     }
     return disk;
+  }
+
+  private requireStagedSetupId(setup: ApyxVaultSetupFile, setupId: unknown): void {
+    if (typeof setupId !== 'string' || !setupId) throw new ContractError(400, 'missing_field', '须提供本次确认的 setupId');
+    if (this.vaultSetup !== setup || setupId !== setup.setupId) {
+      throw new ContractError(409, 'vault_setup_changed', '暂存代次已变更，请重新核对向导');
+    }
+    if (!this.ensureStagedSetupOnDisk(setup)) {
+      if (hasApyxVaultSetupFile(this.dataDir)) throw new ContractError(409, 'vault_setup_changed', '磁盘上的金库暂存已更换，请重新核对向导');
+      throw new ContractError(409, 'vault_setup_missing', '磁盘上的 apyx-vault-setup.json 已被移除，暂存部署已吊销');
+    }
+  }
+
+  private requireStagedDeploymentVersion(setup: ApyxVaultSetupFile, setupId: unknown, expectedHash: unknown): void {
+    if (expectedHash === undefined) throw new ContractError(400, 'missing_field', '须提供本次确认的 expectedDeploymentHash');
+    if (expectedHash !== null && (typeof expectedHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(expectedHash))) {
+      throw new ContractError(400, 'invalid_deployment_hash', 'expectedDeploymentHash 须为已登记的交易哈希或 null');
+    }
+    if ((expectedHash === null ? null : lower(expectedHash)) !== (setup.deploy?.hash ?? null)) {
+      throw new ContractError(409, 'vault_setup_changed', '已登记的部署交易已变更，请重新核对向导');
+    }
+    this.requireStagedSetupId(setup, setupId);
   }
 
   private reloadWalletFromDisk(): void {
@@ -1412,6 +1528,26 @@ export class ApyxExecEngine {
 
   // ---- 热钱包与有界链上授权接口 ----
 
+  /** 手工录入可以接替已确认的暂存。旧版损坏文件只在链上核验前后内容相同时清理。 */
+  private checkManualWalletStage(expectedId: string | null): string | null {
+    let stage = this.vaultSetup && this.ensureStagedSetupOnDisk(this.vaultSetup);
+    let invalidFileHash: string | null = null;
+    if (!stage && hasApyxVaultSetupFile(this.dataDir)) {
+      try {
+        stage = readApyxVaultSetup(this.dataDir);
+      } catch {
+        try {
+          invalidFileHash = createHash('sha256').update(readFileSync(join(this.dataDir, APYX_VAULT_SETUP_FILE))).digest('hex');
+        } catch {
+          throw new ContractError(409, 'vault_setup_changed', '无法核对磁盘上的暂存配置，请重新载入');
+        }
+      }
+    }
+    if (stage?.deploy) throw new ContractError(409, 'vault_deploy_pending', '当前有在途金库部署交易等待确认，请等待上链或先取消部署向导后再手动录入');
+    if ((stage?.setupId ?? null) !== expectedId) throw new ContractError(409, 'vault_setup_changed', '待接替的暂存配置已变更，请重新核对向导');
+    return invalidFileHash;
+  }
+
   async setupWallet(body: unknown): Promise<ApyxExecStateView> {
     return this.enqueueLifecycle(async () => {
       if (this.mode === 'live' && this.status === 'running') {
@@ -1420,11 +1556,13 @@ export class ApyxExecEngine {
       if (this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
       }
-      if (this.vaultSetup) this.ensureStagedSetupOnDisk(this.vaultSetup);
-      if (this.vaultSetup?.deploy) {
-        throw new ContractError(409, 'vault_deploy_pending', '当前有在途金库部署交易等待确认，请等待上链或先取消部署向导后再手动录入');
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+      const { expectedSetupId = null, ...walletFields } = body as Record<string, unknown>;
+      if (expectedSetupId !== null && (typeof expectedSetupId !== 'string' || !expectedSetupId)) {
+        throw new ContractError(400, 'invalid_setup_id', 'expectedSetupId 须为当前暂存代次或 null');
       }
-      const parsed = parseApyxWalletSetup(body, this.otherWallets());
+      const invalidFileHash = this.checkManualWalletStage(expectedSetupId);
+      const parsed = parseApyxWalletSetup(walletFields, this.otherWallets());
 
       // 先在内存中做主网链上核对（expectedOwner 与 ownerSeparationOk），核验通过后再落盘与切换引擎状态，防竞态与半落盘污染 bootRecovered
       const rpc = this.makeRpc(resolveWalletRpcUrl(parsed.wallet), this.ioStopCtrl.signal);
@@ -1432,8 +1570,8 @@ export class ApyxExecEngine {
       let preOnchainVault: ApyxOnchainVaultState | null = null;
       let preOnchainError: string | null = null;
       try {
-        if (parsed.mode === 'vault') {
-          const res = await readOnchainVaultWalletState(rpc, parsed.tradingAddress, parsed.operatorAddress, this.now);
+        if (parsed.wallet.mode === 'vault') {
+          const res = await this.readBoundVault(rpc, parsed.wallet);
           preOnchainWallet = res.onchain;
           preOnchainVault = res.vault;
         } else {
@@ -1444,20 +1582,9 @@ export class ApyxExecEngine {
       }
 
       if (parsed.mode === 'vault') {
-        if (parsed.expectedOwner) {
-          if (!preOnchainVault) {
-            throw new ContractError(502, 'rpc_unavailable', `指定 expectedOwner 时必须成功核对链上 Vault Owner：${preOnchainError ?? 'RPC 读取金库链上状态失败'}`);
-          }
-          if (!preOnchainVault.codeVerified) {
-            throw new ContractError(409, 'vault_code_mismatch', preOnchainVault.error ?? 'Vault 地址尚未部署标准 ApyxCowVault 代码，无法验证 expectedOwner');
-          }
-          if (!preOnchainVault.owner || preOnchainVault.owner !== parsed.expectedOwner) {
-            throw new ContractError(409, 'owner_mismatch', `链上 Vault Owner（${preOnchainVault.owner ?? '未知'}）与期望冷钱包地址（${parsed.expectedOwner}）不一致，已拒绝录入`);
-          }
-        }
-        if (preOnchainVault && preOnchainVault.codeVerified && !preOnchainVault.ownerSeparationOk) {
-          throw new ContractError(409, 'wallet_confusion', '冷热分权拦截：链上 Vault Owner 与 Operator 热钱包或 Vault 地址重合，已拒绝录入');
-        }
+        if (!preOnchainVault) throw new ContractError(502, 'rpc_unavailable', `无法经 RPC 核验金库：${preOnchainError ?? '链上状态缺失'}`);
+        const issue = vaultIdentityError(preOnchainVault, parsed.expectedOwner, true);
+        if (issue) throw issue;
       }
 
       if (this.closed || (this.mode === 'live' && this.status === 'running')) {
@@ -1466,9 +1593,8 @@ export class ApyxExecEngine {
       if (this.wallet) {
         throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
       }
-      if (this.vaultSetup) this.ensureStagedSetupOnDisk(this.vaultSetup);
-      if (this.vaultSetup?.deploy) {
-        throw new ContractError(409, 'vault_deploy_pending', '当前有在途金库部署交易等待确认，请等待上链或先取消部署向导后再手动录入');
+      if (this.checkManualWalletStage(expectedSetupId) !== invalidFileHash) {
+        throw new ContractError(409, 'vault_setup_changed', '核验期间磁盘暂存已更换，请重新核对向导');
       }
 
       writeApyxWallet(this.dataDir, parsed.wallet);
@@ -1504,7 +1630,8 @@ export class ApyxExecEngine {
     const disk = readApyxWallet(this.dataDir);
     if (!disk || !this.wallet || walletOperatorPrivateKey(disk) !== walletOperatorPrivateKey(this.wallet)
       || walletModeOf(disk) !== walletModeOf(this.wallet) || walletVaultAddress(disk) !== walletVaultAddress(this.wallet)
-      || walletExpectedOwner(disk) !== walletExpectedOwner(this.wallet) || disk.rpcUrl !== this.wallet.rpcUrl) {
+      || walletExpectedOwner(disk) !== walletExpectedOwner(this.wallet) || disk.rpcUrl !== this.wallet.rpcUrl
+      || (disk.mode === 'vault' && this.wallet.mode === 'vault' && disk.creationTxHash?.toLowerCase() !== this.wallet.creationTxHash?.toLowerCase())) {
       throw new ContractError(409, 'wallet_changed', '磁盘上的钱包已移除或更换，请重新核对原钱包');
     }
     return disk;
@@ -1562,12 +1689,13 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'vault_tx_pending', '仍有在途 Vault 链上风控交易等待确认，请等其终态后再移除热钱包');
       }
       if (this.wallet.mode === 'vault') {
-        const knownOwner = this.onchainVault?.owner ?? walletExpectedOwner(this.wallet);
+        const knownOwner = walletExpectedOwner(this.wallet);
         if (knownOwner) {
           writeApyxVaultKnown(this.dataDir, {
             operator: walletOperatorAddress(this.wallet),
             owner: knownOwner,
             vaultAddress: lower(this.wallet.vaultAddress),
+            creationTxHash: this.wallet.creationTxHash,
             updatedAt: this.now(),
           });
         }
@@ -1684,18 +1812,142 @@ export class ApyxExecEngine {
     });
   }
 
-  ownerCalldata(body: unknown): VaultOwnerCalldataReply {
-    return buildVaultOwnerCalldata(body, {
-      vaultAddress: this.vaultAddress(),
-      operatorAddress: this.operatorAddress() ?? this.stagedOperatorAddress(),
-    });
+  private async verifyCreationOnRpc(rpc: RpcClient, url: string, request: VaultCreationRequest) {
+    // 同一个节点的 client 会随轮询重建。并发读取各自推进，迟到响应不能覆盖另一轮已经保存的进度。
+    const key = url + '\n' + lower(request.hash);
+    const previous = this.vaultCreationCursors.get(key);
+    const cursor: CurrentFinalityCursor = structuredClone(previous ?? {});
+    try {
+      const proof = await verifyVaultCreation(rpc, request, { cursor });
+      delete cursor.work;
+      return proof;
+    } finally {
+      if (this.vaultCreationCursors.get(key) === previous) {
+        this.vaultCreationCursors.delete(key);
+        if (cursor.work) {
+          this.vaultCreationCursors.set(key, cursor);
+          if (this.vaultCreationCursors.size > 64) this.vaultCreationCursors.delete(this.vaultCreationCursors.keys().next().value!);
+        }
+      }
+    }
   }
 
-  /** 将已核验链上字节码与所有权的 ApyxCowVault 转正为标准 v0.194.0 兼容的 apyx-wallet.json，并清理暂存文件。 */
+  private async readBoundVault(rpc: RpcClient, wallet: ApyxVaultWalletFile) {
+    let proofError: string | null = null;
+    if (wallet.creationTxHash && !this.provenWallets.has(wallet)) {
+      try {
+        const proof = await this.verifyCreationOnRpc(rpc, resolveWalletRpcUrl(wallet), { hash: wallet.creationTxHash, vaultAddress: wallet.vaultAddress });
+        this.provenWallets.set(wallet, proof.blockNumber);
+      } catch (err) {
+        proofError = `金库创建交易未核实：${sanitizeExecError(err)}`;
+      }
+    }
+    // 来源证明可能跨越多个新区块，当前身份必须在核验它之后读取。
+    const state = await readOnchainVaultWalletState(rpc, wallet.vaultAddress, walletOperatorAddress(wallet), this.now);
+    const height = this.provenWallets.get(wallet);
+    const seenHeight = this.vaultReadHistory.get(wallet)?.height ?? 0;
+    const currentHead = height !== undefined && vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, this.now(), Math.max(height, seenHeight));
+    if (state.vault.codeVerified) {
+      state.vault.creationHeight = height ?? null;
+      state.vault.creationVerified = currentHead;
+      if (height !== undefined && !state.vault.creationVerified) state.vault.error = '节点最新区块滞后、超前或低于已核实的金库区块';
+      if (proofError) state.vault.error = proofError;
+    }
+    if (currentHead) {
+      const usable = !state.vault.error && !state.vault.paused && !vaultIdentityError(state.vault, walletExpectedOwner(wallet));
+      this.vaultReadHistory.set(wallet, { height: state.onchain.blockNumber, budget: usable ? state.onchain : null });
+    }
+    return state;
+  }
+
+  async ownerCalldata(body: unknown): Promise<VaultOwnerCalldataReply> {
+    const raw = body as Record<string, unknown> | null;
+    if (raw?.action === 'deploy') return buildVaultOwnerCalldata(body, { operatorAddress: this.operatorAddress() ?? this.stagedOperatorAddress() });
+    const wallet = this.wallet;
+    if (wallet?.mode !== 'vault') throw new ContractError(409, 'vault_mode_required', '请先绑定金库');
+    if (raw?.vaultAddress !== undefined && (typeof raw.vaultAddress !== 'string' || lower(raw.vaultAddress.trim()) !== lower(wallet.vaultAddress))) {
+      throw new ContractError(409, 'vault_mismatch', '交易目标与当前绑定金库不一致');
+    }
+    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), this.ioStopCtrl.signal);
+    const { vault } = await this.readBoundVault(rpc, wallet);
+    if (this.closed || this.wallet !== wallet) throw new ContractError(409, 'wallet_changed', '核验期间钱包已更换');
+    if (!vault.codeVerified && !vault.legacy) throw new ContractError(409, 'vault_code_mismatch', vault.error ?? '无法核实金库字节码');
+    const reply = buildVaultOwnerCalldata(body, { vaultAddress: wallet.vaultAddress, operatorAddress: walletOperatorAddress(wallet), legacy: vault.legacy });
+    const recovery = isVaultRecoveryAction({ action: reply.action, amount: raw?.amount, newOperator: raw?.newOperator });
+    if (!vault.owner || vault.owner === EMPTY_OWNER || vault.owner === walletOperatorAddress(wallet) || vault.owner === lower(wallet.vaultAddress)) {
+      throw new ContractError(409, 'wallet_confusion', '金库冷钱包所有权尚未核实');
+    }
+    if (!recovery) {
+      const issue = vaultIdentityError(vault, walletExpectedOwner(wallet));
+      if (issue) throw issue;
+      if (vault.paused && (reply.action === 'depositUsdc' || reply.action === 'approveRelayer')) throw new ContractError(409, 'vault_paused', '暂停期间停止入金和新增授权');
+    }
+    return reply;
+  }
+
+  private async verifyStagedVault(
+    rpc: RpcClient, setup: ApyxVaultSetupFile, address: string, hashes: readonly string[],
+    creation?: { sender?: string; nonce?: number },
+  ) {
+    const operator = lower(addressOf(setup.operatorPrivateKey));
+    let verifiedCreation: Awaited<ReturnType<typeof verifyVaultCreation>> | undefined;
+    let lastError: unknown;
+    for (const hash of new Set(hashes)) {
+      try {
+        const proof = await this.verifyCreationOnRpc(rpc, resolveWalletRpcUrl(setup), {
+          hash, vaultAddress: address, ...creation,
+          expected: creation && { owner: setup.expectedOwner, operator, guardConfig: deserializeVaultGuardConfig(setup.guardConfig) },
+        });
+        verifiedCreation = proof;
+        break;
+      } catch (error) {
+        if (lastError === undefined || (lastError instanceof ContractError && lastError.code === 'vault_creation_mismatch')) lastError = error;
+      }
+    }
+    if (!verifiedCreation) {
+      if (lastError) throw lastError;
+      throw new ContractError(409, 'creation_hash_required', '找到历史金库，但缺少可核验的创建交易哈希');
+    }
+    const state = await readOnchainVaultWalletState(rpc, address, operator, this.now);
+    if (!vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, this.now(), verifiedCreation.blockNumber)) {
+      throw new ContractError(502, 'rpc_incomplete', '节点最新区块滞后、超前或早于金库创建区块');
+    }
+    state.vault.creationVerified = true;
+    state.vault.creationHeight = verifiedCreation.blockNumber;
+    const issue = vaultIdentityError(state.vault, setup.expectedOwner);
+    if (issue) throw issue;
+    checkStagedGuards(state.vault, setup.guardConfig);
+    if (this.otherWallets().some(other => lower(other) === lower(address))) throw new ContractError(409, 'wallet_conflict', '金库地址已由其他模块使用');
+    return { ...state, creationTxHash: verifiedCreation.hash, creationHeight: verifiedCreation.blockNumber };
+  }
+
+  private async verifyHistoricalVault(rpc: RpcClient, setup: ApyxVaultSetupFile, candidates: ExistingVaultCandidates) {
+    const known = readApyxVaultKnown(this.dataDir);
+    let firstError: unknown;
+    let unresolved: unknown;
+    for (const address of candidates.addresses) {
+      try {
+        return await this.verifyStagedVault(rpc, setup, address, historicalVaultHashes(known, address));
+      } catch (error) {
+        firstError ??= error;
+        if (!(error instanceof ContractError) || error.status >= 500 || error.code === 'vault_creation_pending') unresolved ??= error;
+      }
+    }
+    if (!candidates.complete) throw new ContractError(502, 'rpc_incomplete', '历史金库候选未全部读完，请等节点恢复后重试');
+    throw unresolved ?? firstError;
+  }
+
+  private noteReuseConflict(error: unknown): void {
+    this.vaultSetupReuseConflict = error instanceof ContractError
+      && ['creation_hash_required', 'vault_guard_mismatch', 'pending_owner', 'owner_mismatch', 'operator_mismatch', 'vault_creation_mismatch'].includes(error.code);
+    this.vaultSetupDeployError = sanitizeExecError(error);
+  }
+
+  /** 保留已最终确认的创建交易，使重启及历史沿用能够重新核验来源。 */
   private adoptDeployedVault(
     setup: ApyxVaultSetupFile,
     vaultAddress: string,
-    preState: { onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState },
+    preState: { onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState; creationTxHash: string; creationHeight: number },
     how: string,
   ): void {
     const opAddr = lower(addressOf(setup.operatorPrivateKey));
@@ -1705,6 +1957,7 @@ export class ApyxExecEngine {
       operatorPrivateKey: setup.operatorPrivateKey,
       vaultAddress: vaultLower,
       expectedOwner: lower(setup.expectedOwner),
+      creationTxHash: preState.creationTxHash,
       ...(setup.rpcUrl ? { rpcUrl: setup.rpcUrl } : {}),
     };
     // 严格落盘顺序（L095）：先补录在途部署编号、原子写标准钱包文件与历史线索，再删暂存文件，确保崩溃可无损恢复
@@ -1714,12 +1967,14 @@ export class ApyxExecEngine {
       operator: opAddr,
       owner: lower(setup.expectedOwner),
       vaultAddress: vaultLower,
+      creationTxHash: preState.creationTxHash,
       updatedAt: this.now(),
     });
     removeApyxVaultSetup(this.dataDir);
     this.clearVaultSetupMemory();
     this.walletEpoch++;
     this.wallet = nextWallet;
+    this.provenWallets.set(nextWallet, preState.creationHeight);
     this.walletError = null;
     this.onchainWallet = preState.onchain;
     this.onchainVault = preState.vault;
@@ -1764,7 +2019,7 @@ export class ApyxExecEngine {
         this.vaultSetupStatus = status;
         this.vaultSetupRpcError = null;
         this.lastVaultSetupPollAt = this.now();
-        const found = await findExistingVaultContract(
+        const found = await findExistingVaultContracts(
           rpc,
           this.dataDir,
           parsed.operatorAddress,
@@ -1774,25 +2029,19 @@ export class ApyxExecEngine {
         if (this.closed || this.draining || !this.ensureStagedSetupOnDisk(parsed.setup)) {
           return this.stateView();
         }
-        if (typeof found === 'string') {
-          const verified = await readOnchainVaultWalletState(rpc, found, parsed.operatorAddress, this.now);
+        if (found) {
+          const verified = await this.verifyHistoricalVault(rpc, parsed.setup, found);
           if (this.closed || this.draining || !this.ensureStagedSetupOnDisk(parsed.setup)) {
             return this.stateView();
           }
-          if (
-            verified.vault.codeVerified
-            && verified.vault.owner === parsed.setup.expectedOwner
-            && verified.vault.operatorMatches
-            && verified.vault.ownerSeparationOk
-          ) {
-            this.adoptDeployedVault(parsed.setup, found, verified, '已自动沿用历史合约');
-          }
+          this.adoptDeployedVault(parsed.setup, verified.vault.vaultAddress, verified, '已自动沿用历史合约');
         } else if (found === null) {
           this.vaultSetupScannedNonce = status.nonce;
         }
       } catch (error) {
         if (!this.closed && this.vaultSetup === parsed.setup) {
           this.vaultSetupRpcError = sanitizeExecError(error);
+          this.noteReuseConflict(error);
         }
       }
       this.onWakeFeed?.();
@@ -1801,7 +2050,7 @@ export class ApyxExecEngine {
   }
 
   /** 一键部署向导第 2 步：由服务器 Operator 热钱包代发以太坊主网 ApyxCowVault 部署交易（支持历史沿用与 5 分钟同 Nonce 加价重发）。 */
-  deployVault(input: { requestId: string; confirmOperator: unknown }, subject: string): Promise<ApyxExecStateView> {
+  deployVault(input: { requestId: string; confirmOperator: unknown; deploymentDigest?: unknown; setupId?: unknown; expectedDeploymentHash?: unknown; freshDeployment?: boolean }, subject: string): Promise<ApyxExecStateView> {
     if (!this.closed && this.vaultSetup?.deploy) this.syncStagedDeployCommands(this.vaultSetup);
     const payloadHash = hashPayload('vault-deploy', input);
     return this.runIdempotent('vault-deploy', input.requestId, subject, input, 'apyx-vault-deploy', async markDispatched => {
@@ -1809,13 +2058,8 @@ export class ApyxExecEngine {
       if (this.wallet) throw new ContractError(409, 'wallet_exists', '金库或热钱包已完成配置，无需重复部署');
       const setup = this.vaultSetup;
       if (!setup) throw new ContractError(409, 'vault_setup_missing', '请先完成第 1 步录入冷钱包 Owner 地址与 Operator 热私钥');
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        throw new ContractError(409, 'vault_setup_missing', '磁盘上的 apyx-vault-setup.json 已被移除或变更，暂存部署已吊销，请重新开始向导');
-      }
-      const stagedOp = lower(addressOf(setup.operatorPrivateKey));
-      if (typeof input.confirmOperator !== 'string' || lower(input.confirmOperator.trim()) !== stagedOp) {
-        throw new ContractError(409, 'wallet_mismatch', '确认的 Operator 地址与当前待部署配置不一致');
-      }
+      this.requireStagedDeploymentVersion(setup, input.setupId, input.expectedDeploymentHash);
+      const { stagedOp, guard, digest } = confirmedVaultDeployment(setup, input.confirmOperator, input.deploymentDigest);
       if (setup.deploy && this.now() - setup.deploy.at < VAULT_DEPLOY_REDEPLOY_AFTER_MS) {
         throw new ContractError(409, 'deploy_pending', '部署交易已发出，正在等待以太坊主网确认（超过 5 分钟未上链后可同 Nonce 加价重发）');
       }
@@ -1831,54 +2075,44 @@ export class ApyxExecEngine {
 
       // 首次部署前 fail-closed 扫描历史合约：读不全或二次核验失败绝不滑落发新部署，命中则零 Gas 直接沿用
       if (!setup.deploy) {
-        let existing: string | null | undefined;
+        let existing: ExistingVaultCandidates | null | undefined;
         try {
-          existing = await findExistingVaultContract(rpc, this.dataDir, stagedOp, setup.expectedOwner, plan.nonce);
+          existing = await findExistingVaultContracts(rpc, this.dataDir, stagedOp, setup.expectedOwner, plan.nonce);
         } catch (error) {
           throw new ContractError(502, 'rpc_incomplete', `部署前扫描已有金库失败：${sanitizeExecError(error)}`);
         }
         if (existing === undefined) {
           throw new ContractError(502, 'rpc_incomplete', '核查该热钱包是否已部署过金库时节点读取不完整，为防重复花 Gas 已中止，请稍后重试');
         }
-        if (typeof existing === 'string') {
-          let verified;
+        if (existing) {
+          let verified: Awaited<ReturnType<ApyxExecEngine['verifyStagedVault']>> | undefined;
           try {
-            verified = await readOnchainVaultWalletState(rpc, existing, stagedOp, this.now);
+            verified = await this.verifyHistoricalVault(rpc, setup, existing);
           } catch (error) {
-            throw new ContractError(502, 'rpc_failed', `核验已存在的金库合约失败：${sanitizeExecError(error)}`);
+            this.noteReuseConflict(error);
+            if (!input.freshDeployment || !this.vaultSetupReuseConflict) throw error;
           }
-          if (
-            !verified.vault.codeVerified
-            || verified.vault.owner !== setup.expectedOwner
-            || !verified.vault.operatorMatches
-            || !verified.vault.ownerSeparationOk
-          ) {
-            throw new ContractError(
-              502,
-              'rpc_incomplete',
-              `已扫描到历史金库 ${existing} 但二次链上核验未通过（${verified.vault.error ?? '节点状态不一致'}），为防重复花 Gas 已中止，请稍后重试`,
-            );
+          if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止，无法部署金库');
+          this.requireStagedDeploymentVersion(setup, input.setupId, input.expectedDeploymentHash);
+          if (verified) {
+            this.adoptDeployedVault(setup, verified.vault.vaultAddress, verified, '已自动沿用历史合约');
+            return { referenceId: verified.vault.vaultAddress, value: this.stateView() };
           }
-          if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止，无法自动接入金库');
-          if (!this.ensureStagedSetupOnDisk(setup)) {
-            throw new ContractError(409, 'vault_setup_missing', '核验期间磁盘 apyx-vault-setup.json 已被移除，已中止自动接入');
-          }
-          this.adoptDeployedVault(setup, existing, verified, '已自动沿用历史合约');
-          return { referenceId: existing, value: this.stateView() };
         }
       }
 
       const intentHash = vaultDeployIntentHash(stagedOp, setup.expectedOwner, setup.guardConfig);
       const replacement = setup.deploy ? { nonce: plan.nonce, previousHash: setup.deploy.hash, intentHash } : undefined;
-      if (replacement) await this.verifyPriorDeployIntents(rpc, stagedOp, setup, intentHash);
+      if (replacement) await this.verifyPriorDeployIntents(rpc, stagedOp, setup);
       await this.checkWalletNonceBeforeSigning(rpc, stagedOp, plan.nonce, replacement, input.confirmOperator);
       // nonce 核实之后再检查停机和磁盘凭据，首次部署与五分钟加价共用此边界。
       if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止，无法部署金库');
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        throw new ContractError(409, 'vault_setup_missing', '部署规划期间磁盘 apyx-vault-setup.json 已被移除，已中止签名与广播');
-      }
+      this.requireStagedDeploymentVersion(setup, input.setupId, input.expectedDeploymentHash);
 
-      const signed = signVaultDeployment(plan, setup.operatorPrivateKey, setup.expectedOwner, deserializeVaultGuardConfig(setup.guardConfig), setup.deploy);
+      if (vaultDeploymentDigest(plan.tx.data) !== digest) {
+        throw new ContractError(409, 'deployment_intent_mismatch', '待签名创建数据与本次确认不一致');
+      }
+      const signed = signVaultDeployment(plan, setup.operatorPrivateKey, setup.expectedOwner, guard, setup.deploy);
       const prevTx: ApyxPendingVaultDeployTx | undefined = setup.deploy
         ? {
           nonce: setup.deploy.nonce,
@@ -1905,6 +2139,7 @@ export class ApyxExecEngine {
         subject,
         payloadHash,
         ...(prevTx ? { previous: prevTx } : {}),
+        ...(setup.deploy?.previous ? { earlierHashes: [...new Set([...(setup.deploy.earlierHashes ?? []), setup.deploy.previous.hash])] } : {}),
       };
       const nextSetup: ApyxVaultSetupFile = { ...setup, deploy: nextDeploy };
       // 暂存文件可被用户删除。先持久化不含密钥的 nonce 占用和当前部署，再向节点广播。
@@ -1953,6 +2188,50 @@ export class ApyxExecEngine {
     });
   }
 
+  /** 浏览器没有得到交易哈希时，以最终区块核实该次 CREATE 是否已确定落空。 */
+  async stagedVaultAbsent(input: Record<string, unknown>): Promise<{ absent: boolean }> {
+    const setup = this.vaultSetup;
+    if (!setup) throw new ContractError(409, 'vault_setup_missing', '当前无待部署的金库暂存配置');
+    const epoch = this.walletEpoch;
+    const requireCurrentSetup = () => {
+      if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止');
+      if (this.wallet || hasApyxWalletFile(this.dataDir)) throw new ContractError(409, 'wallet_exists', '金库或热钱包已完成配置');
+      let disk: ApyxVaultSetupFile | null;
+      try { disk = readApyxVaultSetup(this.dataDir); } catch { disk = null; }
+      if (this.vaultSetup !== setup || this.walletEpoch !== epoch || !isDeepStrictEqual(disk, setup)) {
+        throw new ContractError(409, 'vault_setup_missing', '部署暂存已移除或更换，请重新核对向导');
+      }
+      if (setup.deploy) throw new ContractError(409, 'deploy_pending', '服务器已发出部署交易，请等待该交易确认');
+    };
+    requireCurrentSetup();
+    confirmedVaultDeployment(setup, input.confirmOperator, input.deploymentDigest);
+    if (!isAddress(input.sender) || lower(input.sender) === EMPTY_OWNER) {
+      throw new ContractError(400, 'invalid_sender', '浏览器部署者须为有效的非零以太坊地址');
+    }
+    if (typeof input.nonce !== 'string' || !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,15})$/.test(input.nonce)) {
+      throw new ContractError(400, 'invalid_nonce', '部署 nonce 须为不带前导零的 uint64 十六进制数量');
+    }
+    const sender = lower(input.sender);
+    const nonce = BigInt(input.nonce);
+    const target = computeCreateAddress(sender, nonce);
+    if (!isAddress(input.vaultAddress) || lower(input.vaultAddress) !== target) {
+      throw new ContractError(400, 'invalid_vault_address', '金库地址与浏览器部署者及 nonce 推导的 CREATE 地址不符');
+    }
+    const rpc = this.makeRpc(resolveWalletRpcUrl(setup), this.ioStopCtrl.signal);
+    let absent: boolean;
+    try {
+      if (quantity(await rpc.request('eth_chainId', [])) !== ETH_MAINNET_CHAIN_ID) {
+        throw new ContractError(409, 'wrong_chain', '核对浏览器部署结果须使用以太坊主网节点');
+      }
+      absent = await finalizedVaultAbsent(rpc, sender, nonce, target);
+    } catch (error) {
+      if (error instanceof ContractError) throw error;
+      throw new ContractError(502, 'rpc_incomplete', `无法核实浏览器部署的最终区块状态：${sanitizeExecError(error)}`);
+    }
+    requireCurrentSetup();
+    return { absent };
+  }
+
   /** 第 2 步备选通道：用户使用浏览器钱包直接部署 ApyxCowVault 后，提交新合约地址由服务端链上强核验并转正（无需重填私钥）。 */
   async adoptStagedVault(body: unknown): Promise<ApyxExecStateView> {
     return this.enqueueLifecycle(async () => {
@@ -1960,11 +2239,9 @@ export class ApyxExecEngine {
       if (this.wallet) throw new ContractError(409, 'wallet_exists', '金库或热钱包已完成配置');
       const setup = this.vaultSetup;
       if (!setup) throw new ContractError(409, 'vault_setup_missing', '当前无待部署的金库暂存配置');
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        throw new ContractError(409, 'vault_setup_missing', '磁盘上的 apyx-vault-setup.json 已被移除或变更，请重新开始向导');
-      }
-      if (setup.deploy) throw new ContractError(409, 'deploy_pending', '服务器已发出部署交易，请等待该交易确认或先取消向导');
       const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+      this.requireStagedSetupId(setup, raw.setupId);
+      if (setup.deploy) throw new ContractError(409, 'deploy_pending', '服务器已发出部署交易，请等待该交易确认或先取消向导');
       const stagedOp = lower(addressOf(setup.operatorPrivateKey));
       if (typeof raw.confirmOperator !== 'string' || lower(raw.confirmOperator.trim()) !== stagedOp) {
         throw new ContractError(409, 'wallet_mismatch', '确认的 Operator 地址与当前暂存配置不一致');
@@ -1982,30 +2259,18 @@ export class ApyxExecEngine {
       }
 
       const rpc = this.makeRpc(resolveWalletRpcUrl(setup), this.ioStopCtrl.signal);
-      let verified;
-      try {
-        verified = await readOnchainVaultWalletState(rpc, vaultAddr, stagedOp, this.now);
-      } catch (error) {
-        throw new ContractError(502, 'rpc_failed', `链上核验金库合约失败：${sanitizeExecError(error)}`);
+      if (typeof raw.creationTxHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(raw.creationTxHash)) {
+        throw new ContractError(400, 'creation_hash_required', '接入金库必须提供创建交易哈希');
       }
-      if (!verified.vault.codeVerified) {
-        throw new ContractError(409, 'vault_code_mismatch', verified.vault.error ?? '目标地址尚未检测到标准 ApyxCowVault 字节码（交易可能仍在确认中，请稍候重试）');
+      if (raw.creationSender !== undefined && !isAddress(raw.creationSender)) {
+        throw new ContractError(400, 'invalid_creation_sender', '部署钱包地址无效');
       }
-      if (!verified.vault.owner || verified.vault.owner !== setup.expectedOwner) {
-        throw new ContractError(409, 'owner_mismatch', `链上金库 Owner（${verified.vault.owner ?? '未知'}）与预设冷钱包地址（${setup.expectedOwner}）不一致，已拒绝绑定`);
-      }
-      if (!verified.vault.operatorMatches) {
-        throw new ContractError(409, 'operator_mismatch', '链上金库 Operator 与当前暂存的热钱包地址不一致，已拒绝绑定');
-      }
-      if (!verified.vault.ownerSeparationOk) {
-        throw new ContractError(409, 'wallet_confusion', '冷热分权校验未通过，已拒绝绑定');
-      }
+      const verified = await this.verifyStagedVault(rpc, setup, vaultAddr, [raw.creationTxHash], raw.historical === true
+        ? undefined : { sender: typeof raw.creationSender === 'string' ? raw.creationSender : undefined });
       if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止');
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        throw new ContractError(409, 'vault_setup_missing', '核验期间磁盘 apyx-vault-setup.json 已被移除，已中止绑定');
-      }
+      this.requireStagedDeploymentVersion(setup, raw.setupId, null);
 
-      this.adoptDeployedVault(setup, vaultAddr, verified, '已通过浏览器钱包部署并核验');
+      this.adoptDeployedVault(setup, vaultAddr, verified, '已核实创建交易并接入');
       return this.stateView();
     });
   }
@@ -2016,11 +2281,11 @@ export class ApyxExecEngine {
       if (this.wallet) throw new ContractError(409, 'wallet_exists', '金库已配置完成，请改用更换钱包节点接口');
       const setup = this.vaultSetup;
       if (!setup) throw new ContractError(409, 'vault_setup_missing', '当前无待部署的金库暂存配置');
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        throw new ContractError(409, 'vault_setup_missing', '磁盘上的 apyx-vault-setup.json 已被移除或变更，请重新开始向导');
-      }
-      const nextRpc = parseApyxWalletRpc(body);
+      const { setupId, ...rpcFields } = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+      this.requireStagedSetupId(setup, setupId);
+      const nextRpc = parseApyxWalletRpc(rpcFields);
       const updated: ApyxVaultSetupFile = {
+        setupId: setup.setupId,
         operatorPrivateKey: setup.operatorPrivateKey,
         expectedOwner: setup.expectedOwner,
         guardConfig: setup.guardConfig,
@@ -2057,17 +2322,15 @@ export class ApyxExecEngine {
       if (typeof raw.confirm !== 'string' || lower(raw.confirm.trim()) !== stagedOp) {
         throw new ContractError(400, 'confirm_mismatch', '确认地址与当前待部署 Operator 地址不一致');
       }
+      this.requireStagedDeploymentVersion(setup, raw.setupId, raw.expectedDeploymentHash);
       this.syncStagedDeployCommands(setup);
-      if (!this.ensureStagedSetupOnDisk(setup)) {
-        return this.stateView();
-      }
       if (setup.deploy) {
         writeApyxVaultKnown(this.dataDir, {
           operator: stagedOp,
           owner: setup.expectedOwner,
           vaultAddress: setup.deploy.expectedVaultAddress,
           updatedAt: this.now(),
-        });
+        }, pendingVaultHashes(setup.deploy));
       }
       removeApyxVaultSetup(this.dataDir);
       this.walletEpoch++;
@@ -2417,7 +2680,8 @@ export class ApyxExecEngine {
       const refreshed = await this.refreshWalletOnchainState(signal, true);
       postFillRefreshFailed = refreshed === null || this.onchainWalletError !== null;
       if (postFillRefreshFailed) {
-        this.pruneVerifiedLiveBuyFills(epochNow, this.onchainWallet, false);
+        const previous = this.wallet?.mode === 'vault' ? this.vaultReadHistory.get(this.wallet)?.budget : null;
+        this.pruneVerifiedLiveBuyFills(epochNow, this.onchainWallet ?? previous ?? null, false);
       }
     }
     if (this.mode === 'live' && !this.bootRecovered) return;
@@ -2437,7 +2701,9 @@ export class ApyxExecEngine {
       blockNewPlacements: false,
     };
     if (unverifiedUsdcRaw > 0n || (needsPostFillRefresh && (postFillRefreshFailed || this.onchainWalletError !== null))) {
-      const latestOnchain = this.onchainWallet;
+      const previous = postFillRefreshFailed && epochNow === this.walletEpoch && this.wallet?.mode === 'vault'
+        ? this.vaultReadHistory.get(this.wallet)?.budget : null;
+      const latestOnchain = this.onchainWallet ?? previous;
       const baseBalRaw = latestOnchain ? BigInt(latestOnchain.usdcBalanceRaw) : 0n;
       const baseAllowRaw = latestOnchain ? BigInt(latestOnchain.usdcAllowanceRaw) : 0n;
       const conservativeUsdcBalRaw = unverifiedUsdcRaw > 0n
@@ -2453,6 +2719,7 @@ export class ApyxExecEngine {
         conservativeUsdcBalRaw,
         conservativeUsdcAllowRaw,
         blockNewPlacements: true,
+        budgetOnlyWallet: previous ?? undefined,
       };
     }
 
@@ -2468,7 +2735,7 @@ export class ApyxExecEngine {
     const hedgeVersion = this.hedger.executionVersion();
 
     // 7. 实盘风控检查与熔断
-    if (await this.checkRiskAndMaybeHalt(snap, strcLive, cfg, signal)) {
+    if (await this.checkRiskAndMaybeHalt(snap, strcLive, cfg, signal, postFill.budgetOnlyWallet)) {
       await this.cancelAllActiveBuyOrders(this.blockReason ?? this.haltReason ?? '风控拦截', signal);
       return;
     }
@@ -2500,7 +2767,7 @@ export class ApyxExecEngine {
     }
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
     this.blockReason = null;
-    await this.syncBuyLadder(anchor.anchorCr, strcLive.price, snap, signal, tickEpoch, tickSessionId, hedgeVersion, cfg, postFill);
+    await this.syncBuyLadder(anchor.anchorCr, strcLive.price, signal, tickEpoch, tickSessionId, hedgeVersion, cfg, postFill);
   }
 
   /** 冷启动核对（单飞互斥）：恢复未结 approve、Binance STRC 委托、中断中的 hedging/unwinding 持仓与远端孤儿 CoW 单。 */
@@ -3104,11 +3371,8 @@ export class ApyxExecEngine {
   private async refreshWalletOnchainState(signal: AbortSignal, force: boolean): Promise<{ onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState | null } | null> {
     const epoch = this.walletEpoch;
     const walletSnap = this.wallet;
-    const mode = walletSnap ? walletModeOf(walletSnap) : null;
-    const opAddr = walletSnap ? walletOperatorAddress(walletSnap) : null;
-    const tradeAddr = walletSnap ? walletTradingAddress(walletSnap) : null;
-    const vaultAddr = walletSnap ? walletVaultAddress(walletSnap) : null;
-    if (!walletSnap || !mode || !opAddr || !tradeAddr) return null;
+    if (!walletSnap) return null;
+    const opAddr = walletOperatorAddress(walletSnap);
     const startedAt = this.now();
     if (!force && this.lastWalletPollAt > 0 && startedAt - this.lastWalletPollAt < this.walletPollIntervalMs(startedAt)) {
       return null;
@@ -3118,11 +3382,14 @@ export class ApyxExecEngine {
     this.lastWalletPollAt = startedAt;
     const rpc = this.makeRpc(resolveWalletRpcUrl(walletSnap), signal);
     try {
-      const state = mode === 'vault' && vaultAddr
-        ? await readOnchainVaultWalletState(rpc, vaultAddr, opAddr, this.now)
+      const state = walletSnap.mode === 'vault'
+        ? await this.readBoundVault(rpc, walletSnap)
         : { onchain: await readOnchainWalletState(rpc, opAddr, this.now), vault: null };
-      if (epoch !== this.walletEpoch || seq <= this.walletPollAppliedSeq || this.closed || signal.aborted) {
+      if (epoch !== this.walletEpoch || seq <= this.walletPollAppliedSeq || this.closed || this.ioStopCtrl.signal.aborted || signal.aborted) {
         return null;
+      }
+      if (walletSnap.mode === 'vault' && state.onchain.blockNumber < (this.vaultReadHistory.get(walletSnap)?.height ?? 0)) {
+        throw new ContractError(502, 'rpc_stale', '本次金库状态低于已核实的区块高度');
       }
       this.walletPollAppliedSeq = seq;
       this.onchainWallet = state.onchain;
@@ -3132,13 +3399,17 @@ export class ApyxExecEngine {
         this.lastVaultCancelFailAt = 0;
       }
       this.onchainWalletError = null;
-      this.pruneVerifiedLiveBuyFills(epoch, state.onchain, true);
+      if (walletSnap.mode !== 'vault' || state.vault?.creationVerified) this.pruneVerifiedLiveBuyFills(epoch, state.onchain, true);
       return state;
     } catch (error) {
       if (signal.aborted || this.ioStopCtrl.signal.aborted || this.closed) return null;
       if (epoch !== this.walletEpoch || seq <= this.walletPollAppliedSeq) return null;
       this.walletPollAppliedSeq = seq;
       this.onchainWalletError = sanitizeExecError(error);
+      if (walletSnap.mode === 'vault') {
+        this.onchainVault = null;
+        this.onchainWallet = null;
+      }
       return null;
     }
   }
@@ -3183,6 +3454,7 @@ export class ApyxExecEngine {
         && this.vaultSetup === setup
         && !this.wallet
         && !this.closed
+        && !this.ioStopCtrl.signal.aborted
       );
 
       if (setup.deploy) {
@@ -3215,51 +3487,51 @@ export class ApyxExecEngine {
         const codeReadOk = checked.vault.codeVerified || !checked.vault.error?.startsWith('读取金库合约代码失败');
         this.vaultSetupRpcError = codeReadOk ? null : (checked.vault.error ?? '读取金库合约代码失败');
 
-        if (
-          checked.vault.codeVerified
-          && checked.vault.owner === setup.expectedOwner
-          && checked.vault.operatorMatches
-          && checked.vault.ownerSeparationOk
-        ) {
-          const verifiedState = checked;
-          await this.enqueueLifecycle(async () => {
-            if (!isCurrent()) return;
-            if (!this.ensureStagedSetupOnDisk(setup)) return;
-            this.adoptDeployedVault(setup, targetAddr, verifiedState, '已部署并核验');
-          });
-          return;
-        }
-
-        // L093：已读到标准合约字节码但 getVaultState() 瞬时读不到（owner === null）属于不完整读取，严禁累加缺码计数
-        if (checked.vault.codeVerified && checked.vault.owner === null) {
+        if (checked.vault.codeVerified) {
           this.vaultSetupMissingCount = 0;
-          return;
-        }
-
-        // 仅在定时 12s 轮询（非手动 force）且同批确认 nonce 已前进、明确读出无标准代码或参数不匹配时才累加缺码收敛
-        if (codeReadOk && checked.onchain.nonce > setup.deploy.nonce) {
-          if (allowMissingCount) {
-            this.vaultSetupMissingCount += 1;
-            if (this.vaultSetupMissingCount >= VAULT_DEPLOY_MISSING_LIMIT) {
-              const failedNonce = setup.deploy.nonce;
-              await this.enqueueLifecycle(async () => {
-                if (!isCurrent()) return;
-                if (!this.ensureStagedSetupOnDisk(setup)) return;
-                this.syncStagedDeployCommands(setup);
-                const { deploy: _dropped, ...rest } = setup;
-                writeApyxVaultSetup(this.dataDir, rest);
-                this.vaultSetup = rest;
-                this.vaultSetupMissingCount = 0;
-                this.vaultSetupScannedNonce = null;
-                this.invalidateVaultSetupPollState();
-                this.vaultSetupDeployError = `部署交易未成功：Nonce #${failedNonce} 已被消耗，但预计地址上未检测到标准 ApyxCowVault 代码（可能已回滚或热钱包另发了交易），核对余额后可重新部署`;
-                this.log(`Vault 部署未成功（Nonce #${failedNonce} 已消耗但目标地址无预期字节码）`);
-              });
-            }
+          if (checked.vault.owner === null || checked.vault.operator === null || checked.vault.pendingOwner === null) return;
+          const pending = setup.deploy;
+          try {
+            const hashes = [...pendingVaultHashes(pending), ...historicalVaultHashes(readApyxVaultKnown(this.dataDir), targetAddr)];
+            const verified = await this.verifyStagedVault(rpc, setup, targetAddr, hashes, { sender: stagedOp, nonce: pending.nonce });
+            await this.enqueueLifecycle(async () => {
+              if (!isCurrent() || !this.ensureStagedSetupOnDisk(setup)) return;
+              this.adoptDeployedVault(setup, targetAddr, verified, '已核验主网创建交易并部署');
+            });
+          } catch (error) {
+            if (isCurrent()) this.vaultSetupDeployError = sanitizeExecError(error);
           }
-        } else {
-          this.vaultSetupMissingCount = 0;
+          return;
         }
+
+        if (checked.vault.legacy || checked.vault.codeHashMismatch) {
+          this.vaultSetupDeployError = '预计地址存在旧版或未知合约，无法作为本次新金库接入，请核实创建交易并处理暂存部署';
+          this.vaultSetupMissingCount = 0;
+          return;
+        }
+
+        if (!codeReadOk || checked.onchain.nonce <= setup.deploy.nonce) {
+          this.vaultSetupMissingCount = 0;
+          return;
+        }
+        if (!allowMissingCount) return;
+        const failedNonce = setup.deploy.nonce;
+        const absent = await finalizedVaultAbsent(rpc, stagedOp, failedNonce, targetAddr).catch(() => false);
+        if (!isCurrent()) return;
+        this.vaultSetupMissingCount = absent ? this.vaultSetupMissingCount + 1 : 0;
+        if (this.vaultSetupMissingCount < VAULT_DEPLOY_MISSING_LIMIT) return;
+        await this.enqueueLifecycle(async () => {
+          if (!isCurrent() || !this.ensureStagedSetupOnDisk(setup)) return;
+          this.syncStagedDeployCommands(setup);
+          const { deploy: _dropped, ...rest } = setup;
+          writeApyxVaultSetup(this.dataDir, rest);
+          this.vaultSetup = rest;
+          this.vaultSetupMissingCount = 0;
+          this.vaultSetupScannedNonce = null;
+          this.invalidateVaultSetupPollState();
+          this.vaultSetupDeployError = `部署交易未成功：Nonce #${failedNonce} 已被消耗，但预计地址上未检测到标准 ApyxCowVault 代码（可能已回滚或热钱包另发了交易），核对余额后可重新部署`;
+          this.log(`Vault 部署未成功（Nonce #${failedNonce} 已消耗但目标地址无预期字节码）`);
+        });
         return;
       }
 
@@ -3278,32 +3550,24 @@ export class ApyxExecEngine {
       this.vaultSetupStatus = status;
       this.vaultSetupRpcError = null;
 
-      // 尚未发出部署交易时，随 Nonce 变化自动扫描是否已为同一 Owner 部署过标准合约
       if (this.vaultSetupScannedNonce !== status.nonce) {
-        let found: string | null | undefined;
+        let found: ExistingVaultCandidates | null | undefined;
         try {
-          found = await findExistingVaultContract(rpc, this.dataDir, stagedOp, setup.expectedOwner, status.nonce);
+          found = await findExistingVaultContracts(rpc, this.dataDir, stagedOp, setup.expectedOwner, status.nonce);
         } catch {
           found = undefined;
         }
         if (!isCurrent()) return;
-        if (typeof found === 'string') {
+        if (found) {
           try {
-            const verified = await readOnchainVaultWalletState(rpc, found, stagedOp, this.now);
-            if (!isCurrent()) return;
-            if (
-              verified.vault.codeVerified
-              && verified.vault.owner === setup.expectedOwner
-              && verified.vault.operatorMatches
-              && verified.vault.ownerSeparationOk
-            ) {
-              await this.enqueueLifecycle(async () => {
-                if (!isCurrent()) return;
-                if (!this.ensureStagedSetupOnDisk(setup)) return;
-                this.adoptDeployedVault(setup, found, verified, '已自动沿用历史合约');
-              });
-            }
-          } catch { /* retry next poll */ }
+            const verified = await this.verifyHistoricalVault(rpc, setup, found);
+            await this.enqueueLifecycle(async () => {
+              if (!isCurrent() || !this.ensureStagedSetupOnDisk(setup)) return;
+              this.adoptDeployedVault(setup, verified.vault.vaultAddress, verified, '已自动沿用历史合约');
+            });
+          } catch (error) {
+            if (isCurrent()) this.noteReuseConflict(error);
+          }
         } else if (found === null) {
           this.vaultSetupScannedNonce = status.nonce;
         }
@@ -3458,6 +3722,7 @@ export class ApyxExecEngine {
     strcLive: { price: number | null; fresh: boolean; ageMs: number | null },
     cfg: ApyxExecConfig,
     _signal: AbortSignal,
+    budgetOnlyWallet?: ApyxOnchainWalletState,
   ): Promise<boolean> {
     const t = this.now();
 
@@ -3536,23 +3801,22 @@ export class ApyxExecEngine {
       return true;
     }
     const walletStaleLimitMs = Math.max(cfg.maxRpcStaleSec * 1000, WALLET_POLL_RUNNING_MS * 3);
-    if (this.mode === 'live' && this.onchainWallet) {
-      const walletAgeMs = Math.max(0, t - this.onchainWallet.checkedAt);
+    const riskWallet = this.onchainWallet ?? budgetOnlyWallet;
+    if (this.mode === 'live' && riskWallet) {
+      const walletAgeMs = Math.max(0, t - riskWallet.checkedAt);
       if (walletAgeMs > walletStaleLimitMs) {
         this.blockReason = `执行钱包主网 RPC 快照已过期（${Math.round(walletAgeMs / 1000)}s${this.onchainWalletError ? `：${this.onchainWalletError}` : ''}），暂停挂新买单`;
         return true;
       }
       const mode = this.walletMode();
-      const ethNum = scaleBigInt(BigInt(this.onchainWallet.ethWei), 18, 6);
-      if (ethNum < cfg.minEthGas) {
-        this.blockReason = `${mode === 'vault' ? 'Vault Operator' : '热钱包'} ETH 余额（${ethNum.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH`;
+      const gasBlocker = this.buyGasBlockers(riskWallet, mode, cfg.minEthGas)[0];
+      if (gasBlocker) {
+        this.blockReason = gasBlocker;
         return true;
       }
+      // 成交后的二次读取失败时，只用已核实金额判断哪些旧单应回撤；本拍新单由 postFill 强制阻断。
+      if (mode === 'vault' && !this.onchainWallet && budgetOnlyWallet) return false;
       if (mode === 'vault') {
-        if (this.lastVaultCancelFailEthWei !== null && BigInt(this.onchainWallet.ethWei) <= BigInt(this.lastVaultCancelFailEthWei)) {
-          this.blockReason = 'Vault 上次链上撤单因 Operator ETH Gas 不足或费用超限失败，已 fail-closed 冻结新买单直至补充 ETH';
-          return true;
-        }
         const v = this.onchainVault;
         if (!v) {
           this.blockReason = this.onchainWalletError ?? '尚未读到 ApyxCowVault 链上状态，暂停挂新买单';
@@ -3562,21 +3826,9 @@ export class ApyxExecEngine {
           this.blockReason = `读取 ApyxCowVault 状态失败：${v.error}`;
           return true;
         }
-        if (!v.codeVerified) {
-          await this.triggerHalt(v.codeHashMismatch ? 'Vault 地址合约字节码与 ApyxCowVault 标准产物不一致' : 'Vault 地址未检测到 ApyxCowVault 合约代码');
-          return true;
-        }
-        if (!v.operatorMatches) {
-          await this.triggerHalt('ApyxCowVault 链上 operator 已变更，不再匹配当前服务器热钱包');
-          return true;
-        }
-        if (!v.ownerSeparationOk) {
-          await this.triggerHalt('ApyxCowVault 链上 owner 与 operator/vault 重合，违反冷热分权安全规则');
-          return true;
-        }
-        const expectedOwner = this.wallet ? walletExpectedOwner(this.wallet) : null;
-        if (expectedOwner && v.owner !== expectedOwner) {
-          await this.triggerHalt(`ApyxCowVault 链上 Owner（${v.owner ?? '未知'}）与已配置的期望冷钱包（${expectedOwner}）不一致`);
+        const identityError = vaultIdentityError(v, this.wallet ? walletExpectedOwner(this.wallet) : null);
+        if (identityError) {
+          await this.triggerHalt(identityError.message);
           return true;
         }
         if (v.paused) {
@@ -3588,8 +3840,8 @@ export class ApyxExecEngine {
           return true;
         }
         if (v.oracleUpdatedAtSec !== null && v.maxOracleStaleSec !== null) {
-          const blockSec = Math.floor(this.onchainWallet.blockTimestamp / 1000);
-          const checkedSec = Math.floor(this.onchainWallet.checkedAt / 1000);
+          const blockSec = Math.floor(riskWallet.blockTimestamp / 1000);
+          const checkedSec = Math.floor(riskWallet.checkedAt / 1000);
           const estBlockSec = blockSec + Math.max(0, Math.floor(t / 1000) - checkedSec);
           if (estBlockSec - v.oracleUpdatedAtSec > v.maxOracleStaleSec) {
             this.blockReason = 'Chainlink CR 预言机在 Vault 视角下已超过 maxOracleStaleSec，暂停挂新买单';
@@ -4368,16 +4620,9 @@ export class ApyxExecEngine {
 
       if (curMode === 'vault') {
         const v = walletState.vault;
-        if (!v || v.error || !v.codeVerified || !v.operatorMatches || !v.ownerSeparationOk) {
-          throw new ContractError(409, 'vault_not_ready', `Vault 链上状态未就绪：${v?.error ?? '合约或分权校验未通过'}`);
-        }
-        const expOwner = walletExpectedOwner(this.wallet);
-        if (expOwner && v.owner !== expOwner) {
-          throw new ContractError(409, 'owner_mismatch', `Vault 链上 Owner（${v.owner ?? '未知'}）与期望冷钱包（${expOwner}）不一致`);
-        }
-        if (v.paused) {
-          throw new ContractError(409, 'vault_paused', 'ApyxCowVault 当前处于链上暂停状态，无法签发退出卖单');
-        }
+        if (!v || v.error) throw new ContractError(409, 'vault_not_ready', v?.error ?? 'Vault 链上状态未就绪');
+        const issue = vaultSigningError(v, walletExpectedOwner(this.wallet), walletState.onchain, this.now());
+        if (issue) throw issue;
         if (!v.allowSellOrders) {
           throw new ContractError(409, 'vault_sell_disabled', 'Vault GuardConfig 当前禁止平仓卖出 apxUSD（allowSellOrders=false），请改用「仅平清 STRC 空单」或由冷钱包 Owner 开启允许卖出');
         }
@@ -4594,7 +4839,6 @@ export class ApyxExecEngine {
   private async syncBuyLadder(
     anchorCr: number,
     strcLivePrice: number | null,
-    snap: ApyxSnapshotView,
     signal: AbortSignal,
     tickEpoch: number,
     tickSessionId: string | null,
@@ -4607,10 +4851,13 @@ export class ApyxExecEngine {
     const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
 
     // 1) 判断哪些现有买单因锚价偏移或改档需要撤销（常规临期改走下方重叠接力实现 0 空档；锚价偏移/改档仍严守原撤单最终链核验）
+    const signingWallet = this.wallet;
     const curMode = this.walletMode();
-    const curTradingAddr = this.tradingAddress();
+    const tradeAddr = this.tradingAddress();
+    const opAddr = this.operatorAddress();
+    const vaultAddr = this.vaultAddress();
     const isVaultLive = this.mode === 'live' && curMode === 'vault';
-    const scope: BuyLadderScope = { mode: this.mode, walletMode: curMode, tradingAddress: curTradingAddr };
+    const scope: BuyLadderScope = { mode: this.mode, walletMode: curMode, tradingAddress: tradeAddr };
     const toCancel: ApyxCowOrderRecord[] = [];
     for (const order of trackingBuys) {
       if (order.status !== 'open') continue;
@@ -4641,8 +4888,9 @@ export class ApyxExecEngine {
     const repriceCancelCount = toCancel.length;
     const activePositions = this.store.listActivePositions(this.mode);
     const heldUsdc = activePositions.reduce((sum, p) => sum + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
-    const rawWalletUsdcBal = this.onchainWallet ? scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 4) : 0;
-    const rawWalletUsdcAllow = this.onchainWallet ? scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 4) : 0;
+    const trimWallet = this.onchainWallet ?? postFill.budgetOnlyWallet;
+    const rawWalletUsdcBal = trimWallet ? scaleBigInt(BigInt(trimWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 4) : 0;
+    const rawWalletUsdcAllow = trimWallet ? scaleBigInt(BigInt(trimWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 4) : 0;
     const walletUsdcBal = postFill.conservativeUsdcBalRaw !== null
       ? Math.min(rawWalletUsdcBal, scaleBigInt(postFill.conservativeUsdcBalRaw, APYX_DECIMALS.usdc, 4))
       : rawWalletUsdcBal;
@@ -4657,7 +4905,7 @@ export class ApyxExecEngine {
     );
     const allowedOpenUsdc = Math.min(
       Math.max(0, cfg.maxTotalUsdc - heldUsdc),
-      this.mode === 'live' && (this.onchainWallet || postFill.conservativeUsdcBalRaw !== null)
+      this.mode === 'live' && (trimWallet || postFill.conservativeUsdcBalRaw !== null)
         ? Math.min(walletUsdcBal, walletUsdcAllow)
         : Infinity,
     );
@@ -4714,15 +4962,10 @@ export class ApyxExecEngine {
     ) {
       return;
     }
-    if (this.mode === 'live') {
-      const checkMode = this.walletMode();
-      const checkAddr = this.tradingAddress();
+    const hasUndeliveredBuyCancel = (checkNowSec: number) => {
       const isUndeliveredLiveCancel = (cur: ApyxCowOrderRecord): boolean => (
         isTrackingCowStatus(cur.status)
-        && checkMode !== null
-        && checkAddr !== null
-        && cur.walletMode === checkMode
-        && lower(cur.owner) === checkAddr
+        && isOrderInBuyScope(cur, scope)
         && cur.cancelRequestedAt === null
         && !(cur.walletMode === 'vault' && this.hasPendingVaultCancelFor(cur))
       );
@@ -4730,41 +4973,21 @@ export class ApyxExecEngine {
         const cur = this.store.getCowOrder(orig.orderUid);
         return cur ? isUndeliveredLiveCancel(cur) : false;
       });
-      const checkNowSec = Math.floor(this.now() / 1000);
       const hasPriorUndelivered = this.store.listTrackingCowOrders('live').some(
         cur => cur.side === 'buy_apx' && cur.status === 'canceling' && checkNowSec < cur.validTo && isUndeliveredLiveCancel(cur),
       );
-      if (hasCurrentBatchUndelivered || hasPriorUndelivered) return;
-      if (postFill.blockNewPlacements || this.onchainWalletError !== null) return;
-    }
+      return hasCurrentBatchUndelivered || hasPriorUndelivered;
+    };
+    if (this.mode === 'live' && (postFill.blockNewPlacements || this.onchainWalletError !== null
+      || hasUndeliveredBuyCancel(Math.floor(this.now() / 1000)))) return;
 
     // 3) 计算当前槽位有效占用（含活跃仓位成本 + 全部未终态买单，仅合法接力对与待最终化常规尾巴按槽位 max 核算）
-    const workingBuys: ApyxCowOrderRecord[] = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
-
     // 实盘加载 Binance 规则用于每档最小对冲量硬预检
     let strcRules: ApyxStrcRulesView | null = this.hedger.lastRules();
     if (this.mode === 'live' && !strcRules) {
       try { strcRules = await this.hedger.readRules(signal); } catch { strcRules = null; }
     }
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
-
-    const opAddr = this.operatorAddress();
-    const tradeAddr = this.tradingAddress();
-    const vaultAddr = this.vaultAddress();
-
-    let effectiveMaxBuy1e8: bigint | null = null;
-    if (isVaultLive) {
-      const v = this.onchainVault;
-      if (!v || !v.codeVerified || !v.operatorMatches || !v.ownerSeparationOk || v.paused || !v.oracleValid || v.orderEpoch === null || v.oracleCrRaw === null || v.minBuyDiscountBps === null || v.ownerMaxBuyPriceRaw === null) {
-        return;
-      }
-      effectiveMaxBuy1e8 = computeVaultEffectiveMaxBuy1e8(
-        BigInt(v.oracleCrRaw),
-        v.minBuyDiscountBps,
-        BigInt(v.ownerMaxBuyPriceRaw),
-      );
-      if (effectiveMaxBuy1e8 <= 0n) return;
-    }
 
     const rolloverCancelTargets: ApyxCowOrderRecord[] = [];
     for (let idx = 0; idx < cfg.tiers.length; idx++) {
@@ -4773,40 +4996,52 @@ export class ApyxExecEngine {
       if (!tier.enabled) continue;
       if (this.mode === 'live' && postFill.erroredBuyTiers.has(idx)) continue;
 
+      const before = this.now();
+      const planned = planBuyTier(this.store.listTrackingCowOrders(this.mode), cfg, scope, idx, Math.floor(before / 1000));
+      if (!planned) continue;
+      // 每笔实盘金库订单使用签名前的同一次角色、护栏和代次快照。
+      const tierState = isVaultLive ? await this.refreshWalletOnchainState(signal, true) : null;
+      if (!this.isQuoteContextValid(tickEpoch, tickSessionId) || this.wallet !== signingWallet) break;
+      if (isVaultLive && (!tierState || this.onchainWallet !== tierState.onchain)) break;
       const stepNowMs = this.now();
       const stepNowSec = Math.floor(stepNowMs / 1000);
-      const curBudget = computeBuyLadderBudget(workingBuys, cfg, stepNowSec, scope);
-      const bucket = curBudget.buckets.get(idx);
-      const live = bucket?.live ?? [];
-      const finalizing = bucket?.finalizing ?? [];
-
-      // 硬护栏 1：待最终化队列数量与停留时长双硬顶（防主网 finalized 或 RPC 长期停滞造成无界堆积）
-      if (
-        finalizing.length >= MAX_FINALIZING_TAILS_PER_TIER
-        || finalizing.some(t => stepNowSec - t.validTo > MAX_FINALIZING_TAIL_AGE_SEC)
-      ) {
-        continue;
-      }
-
-      // 硬护栏 2：未过期/非尾巴订单硬上限 <= 1（仅允许单张临期 open 买单触发接力；非临期 open、风控/改价 canceling、prepared、发单未知 unknown 全部阻断）
-      let openRelayTail: ApyxCowOrderRecord | null = null;
-      if (live.length === 1) {
-        const only = live[0]!;
-        if (isNearExpiryOpenTail(only, cfg, stepNowSec)) {
-          openRelayTail = only;
-        } else {
-          continue;
+      if (this.mode === 'live' && (this.blockReason !== null || hasUndeliveredBuyCancel(stepNowSec)
+        || this.currentUnverifiedBuyFills().length > 0)) break;
+      const plan = isVaultLive ? planBuyTier(this.store.listTrackingCowOrders(this.mode), cfg, scope, idx, stepNowSec) : planned;
+      if (!plan || plan.openRelayTail?.orderUid !== planned.openRelayTail?.orderUid) continue;
+      const { openRelayTail } = plan;
+      const heldRaw = this.store.listActivePositions(this.mode).reduce((sum, p) => sum + BigInt(p.entryUsdcRaw), 0n);
+      if (heldRaw + BigInt(Math.round(plan.effectiveUsdc * 1e6)) > BigInt(Math.round(cfg.maxTotalUsdc * 1e6))) continue;
+      const tierVault = tierState?.vault ?? null;
+      const tierWallet = isVaultLive ? tierState?.onchain ?? null : this.onchainWallet;
+      let hedgePrice = strcLivePrice;
+      let effectiveMaxBuy1e8: bigint | null = null;
+      if (isVaultLive) {
+        const v = tierVault;
+        if (!v || v.error || !signingWallet || !tierWallet || vaultSigningError(v, walletExpectedOwner(signingWallet), tierWallet, stepNowMs) || !v.oracleValid || v.orderEpoch === null || v.oracleCrRaw === null || v.minBuyDiscountBps === null || v.ownerMaxBuyPriceRaw === null) {
+          break;
         }
-      } else if (live.length >= 2) {
-        continue;
+        const gasBlocker = this.buyGasBlockers(tierWallet, 'vault', cfg.minEthGas)[0];
+        if (gasBlocker) {
+          this.blockReason = gasBlocker;
+          break;
+        }
+        if (v.maxOrderDuration === null || v.maxOrderDuration < COW_MIN_TTL_SEC || cfg.orderTtlSec > v.maxOrderDuration) break;
+        effectiveMaxBuy1e8 = computeVaultEffectiveMaxBuy1e8(
+          BigInt(v.oracleCrRaw),
+          v.minBuyDiscountBps,
+          BigInt(v.ownerMaxBuyPriceRaw),
+        );
+        if (effectiveMaxBuy1e8 <= 0n) break;
+        const market = this.getMonitorSnapshot();
+        if (!market.sources.rpc.ok || market.sources.rpc.at === null
+          || stepNowMs - market.sources.rpc.at > cfg.maxRpcStaleSec * 1000) break;
+        hedgePrice = this.resolveFreshStrcPrice('live', market, this.hedger.lastBook(), stepNowMs, cfg.maxStrcStaleSec * 1000).price;
+        if (hedgePrice === null || computeConservativeAnchor({
+          cappedCr: market.protocol.cappedCr, cappedCrOffHours: market.protocol.cappedCrOffHours,
+          strcOracleUsd: market.protocol.strcOracleUsd, strcLiveUsd: hedgePrice, minCappedCr: cfg.minCappedCr,
+        }).anchorCr !== anchorCr) break;
       }
-
-      const maxFinalizingUsdc = finalizing.length > 0 ? Math.max(...finalizing.map(orderNotionalUsdc)) : 0;
-      const slotExistingUsdc = openRelayTail
-        ? Math.max(orderNotionalUsdc(openRelayTail), maxFinalizingUsdc)
-        : maxFinalizingUsdc;
-      const deltaUsdc = Math.max(0, tier.amountUsdc - slotExistingUsdc);
-      if (heldUsdc + curBudget.effectiveUsdc + deltaUsdc > cfg.maxTotalUsdc + 1e-6) continue;
 
       const rawLimit = anchorCr * (1 - tier.discountPct / 100);
       const limitPriceUsd = isVaultLive
@@ -4816,15 +5051,17 @@ export class ApyxExecEngine {
 
       if (this.mode === 'live') {
         if (!tradeAddr || !opAddr || !this.wallet) break;
-        if (curBudget.effectiveUsdc + deltaUsdc > walletUsdcBal + 1e-6 || tier.amountUsdc > walletUsdcBal + 1e-6) continue;
-        if (curBudget.effectiveUsdc + deltaUsdc > walletUsdcAllow + 1e-6 || tier.amountUsdc > walletUsdcAllow + 1e-6) continue;
-        if (!strcRules || strcLivePrice === null) continue;
+        const requiredRaw = BigInt(Math.round(Math.max(plan.effectiveUsdc, tier.amountUsdc) * 1e6));
+        if (!tierWallet || BigInt(tierWallet.usdcBalanceRaw) < requiredRaw || BigInt(tierWallet.usdcAllowanceRaw) < requiredRaw
+          || (postFill.conservativeUsdcBalRaw !== null && postFill.conservativeUsdcBalRaw < requiredRaw)
+          || (postFill.conservativeUsdcAllowRaw !== null && postFill.conservativeUsdcAllowRaw < requiredRaw)) continue;
+        if (!strcRules || hedgePrice === null) continue;
         const hedgeCheck = this.hedger.checkTierHedgeable({
           amountUsdc: tier.amountUsdc,
           limitPriceUsd,
           anchorCr,
           hedgeRatio: cfg.hedgeRatio,
-          strcRefPrice: strcLivePrice.toFixed(4),
+          strcRefPrice: hedgePrice.toFixed(4),
           rules: strcRules,
         });
         if (!hedgeCheck.ok) continue;
@@ -4848,17 +5085,14 @@ export class ApyxExecEngine {
       const validTo = this.computeValidToSec(
         stepNowSec,
         cfg,
-        isVaultLive ? this.onchainVault : null,
-        this.onchainWallet,
+        tierVault,
+        tierWallet,
       );
       // 硬护栏 3：严防 blockTimestamp 钳制导致新单 TTL < 60s、出生即临期或与既有单同 validTo/orderUid
       if (validTo - stepNowSec < COW_MIN_TTL_SEC || validTo - stepNowSec <= cfg.refreshLeadSec) continue;
-      if (bucket && bucket.all.length > 0) {
-        const maxExistingValidTo = Math.max(...bucket.all.map(o => o.validTo));
-        if (validTo <= maxExistingValidTo) {
-          continue;
-        }
-      }
+      if (validTo <= plan.maxExistingValidTo) continue;
+      if (tierVault?.maxOrderDuration != null && tierWallet
+        && validTo > Math.floor(tierWallet.blockTimestamp / 1000) + tierVault.maxOrderDuration) continue;
 
       if (this.mode === 'observe') {
         if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) break;
@@ -4893,10 +5127,7 @@ export class ApyxExecEngine {
           operatorAddress: null,
           vaultEpoch: null,
         };
-        if (this.store.insertCowOrder(obsRec)) {
-          workingBuys.push(obsRec);
-          if (openRelayTail) rolloverCancelTargets.push(openRelayTail);
-        }
+        if (this.store.insertCowOrder(obsRec) && openRelayTail) rolloverCancelTargets.push(openRelayTail);
         continue;
       }
 
@@ -4908,9 +5139,7 @@ export class ApyxExecEngine {
         break;
       }
       if (this.configState.config !== cfg || this.hedger.activeInFlightCount() > 0 || this.hedger.executionVersion() !== hedgeVersion) break;
-      const curVaultEpoch = this.onchainVault?.orderEpoch ?? null;
-      if (isVaultLive && !curVaultEpoch) break;
-      const opKey = walletOperatorPrivateKey(this.wallet!);
+      const opKey = walletOperatorPrivateKey(this.requireActiveWalletOnDisk());
       const signed = isVaultLive
         ? signVaultCowOrder({
           sellToken: APYX_CONTRACTS.usdc,
@@ -4922,7 +5151,7 @@ export class ApyxExecEngine {
         }, {
           vaultAddress: vaultAddr!,
           operatorPrivateKey: opKey,
-          orderEpoch: BigInt(curVaultEpoch!),
+          orderEpoch: BigInt(tierVault!.orderEpoch!),
           nowSec: stepNowSec,
         })
         : signCowOrder({
@@ -4967,7 +5196,6 @@ export class ApyxExecEngine {
       };
       // UID 取决于完整签名条款及秒级 validTo，重启或同秒重挂可能再次得到相同 UID。
       if (!this.store.insertCowOrder(rec)) continue;
-      workingBuys.push(rec);
 
       let haltReason: string | null = null;
       let vaultRejected = false;
@@ -4981,7 +5209,6 @@ export class ApyxExecEngine {
           const current = this.store.getCowOrder(rec.orderUid);
           if (current && current.status === 'prepared') {
             this.store.updateCowOrder({ ...current, status: 'open', updatedAt: this.now() });
-            rec.status = 'open';
             postedOpen = true;
           }
         } catch (error) {
@@ -5000,15 +5227,12 @@ export class ApyxExecEngine {
             const current = this.store.getCowOrder(rec.orderUid);
             if (current && current.status === 'prepared') {
               this.store.updateCowOrder({ ...current, status: 'rejected', updatedAt: this.now(), error: msg });
-              const posIdx = workingBuys.indexOf(rec);
-              if (posIdx >= 0) workingBuys.splice(posIdx, 1);
             }
           } else {
             this.consecutiveCowErrors++;
             const current = this.store.getCowOrder(rec.orderUid);
             if (current && current.status === 'prepared') {
               this.store.updateCowOrder({ ...current, status: 'unknown', updatedAt: this.now(), error: msg });
-              rec.status = 'unknown';
             }
             if (this.consecutiveCowErrors >= MAX_CONSECUTIVE_COW_ERRORS) {
               // 严禁在 submitWork 内部 await triggerHalt，否则 cancelAllActiveBuyOrders 等待 inFlightOrderSubmits 会造成自等待死锁
@@ -5039,7 +5263,6 @@ export class ApyxExecEngine {
     if (rolloverCancelTargets.length > 0 && !isVaultLive && this.isQuoteContextValid(tickEpoch, tickSessionId)) {
       await this.cancelOrderBatch(rolloverCancelTargets, COW_ROLLOVER_CANCEL_REASON, signal, { rolloverCancel: true });
     }
-    void snap;
   }
 
   private async cancelAllActiveBuyOrders(reason: string, signal: AbortSignal, waitInFlightMs = 2_000): Promise<void> {
@@ -5283,6 +5506,19 @@ export class ApyxExecEngine {
     return null;
   }
 
+  private buyGasBlockers(wallet: ApyxOnchainWalletState, mode: ApyxWalletMode | null, minEthGas: number): string[] {
+    const wei = BigInt(wallet.ethWei);
+    const eth = scaleBigInt(wei, 18, 6);
+    const blockers: string[] = [];
+    if (eth < minEthGas) {
+      blockers.push(`${mode === 'vault' ? 'Vault Operator' : '热钱包'} ETH 余额（${eth.toFixed(4)}）低于警戒线 ${minEthGas} ETH`);
+    }
+    if (mode === 'vault' && this.lastVaultCancelFailEthWei !== null && wei <= BigInt(this.lastVaultCancelFailEthWei)) {
+      blockers.push('Vault 上次链上撤单因 Operator ETH Gas 不足或费用超限失败，已冻结新买单直至补充 ETH');
+    }
+    return blockers;
+  }
+
   private computeLiveBlockers(): string[] {
     const blockers: string[] = [];
     if (!this.bootRecovered) blockers.push(this.bootRecoveryError ?? '冷启动恢复尚未完成');
@@ -5307,20 +5543,15 @@ export class ApyxExecEngine {
     }
 
     const cfg = this.configState.config;
+    if ((this.onchainWallet || opAddr) && this.onchainWalletError) {
+      blockers.push(`执行钱包主网 RPC 读取失败：${this.onchainWalletError}`);
+    }
     if (this.onchainWallet) {
-      if (this.onchainWalletError) {
-        blockers.push(`执行钱包主网 RPC 读取失败：${this.onchainWalletError}`);
-      }
-      const eth = scaleBigInt(BigInt(this.onchainWallet.ethWei), 18, 6);
       const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
       const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
       const minTierUsdc = Math.min(...cfg.tiers.filter(t => t.enabled).map(t => t.amountUsdc));
-      const gasPrefix = mode === 'vault' ? 'Vault Operator' : '热钱包';
       const fundPrefix = mode === 'vault' ? 'Vault 金库' : '热钱包';
-      if (eth < cfg.minEthGas) blockers.push(`${gasPrefix} ETH 余额（${eth.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH`);
-      if (mode === 'vault' && this.lastVaultCancelFailEthWei !== null && BigInt(this.onchainWallet.ethWei) <= BigInt(this.lastVaultCancelFailEthWei)) {
-        blockers.push('Vault 上次链上撤单因 Operator ETH Gas 不足或费用超限失败，请补充 ETH 后恢复');
-      }
+      blockers.push(...this.buyGasBlockers(this.onchainWallet, mode, cfg.minEthGas));
       if (usdc < minTierUsdc) blockers.push(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
       if (allowUsdc < minTierUsdc) {
         blockers.push(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}${mode === 'vault' ? '（请由冷钱包 Owner 在链上授权）' : ''}`);
@@ -5331,15 +5562,8 @@ export class ApyxExecEngine {
           blockers.push('尚未读到 ApyxCowVault 合约链上状态');
         } else {
           if (v.error) blockers.push(`读取 ApyxCowVault 状态失败：${v.error}`);
-          if (!v.codeVerified) {
-            blockers.push(v.codeHashMismatch ? 'Vault 地址合约字节码与 ApyxCowVault 标准产物不一致' : 'Vault 地址未检测到 ApyxCowVault 合约代码');
-          }
-          if (!v.operatorMatches) blockers.push('ApyxCowVault 链上 operator 与当前 Operator 热钱包不一致');
-          if (!v.ownerSeparationOk) blockers.push('ApyxCowVault 链上 owner 与 operator/vault 地址重合（违反冷热分权）');
-          const expectedOwner = this.wallet ? walletExpectedOwner(this.wallet) : null;
-          if (expectedOwner && v.owner !== expectedOwner) {
-            blockers.push(`ApyxCowVault 链上 Owner（${v.owner ?? '未知'}）与已配置的期望冷钱包（${expectedOwner}）不一致`);
-          }
+          const issue = vaultIdentityError(v, this.wallet ? walletExpectedOwner(this.wallet) : null);
+          if (issue) blockers.push(issue.message);
           if (v.paused) blockers.push('ApyxCowVault 当前处于链上暂停状态（paused=true），需冷钱包 Owner 执行 unpause');
           if (v.oracleValid !== true) blockers.push('Chainlink CR 预言机当前无效、越界或超期，Vault 合约将拒签 CoW 订单');
           if (v.maxOrderDuration !== null && v.maxOrderDuration < 60) {
@@ -5350,8 +5574,8 @@ export class ApyxExecEngine {
           }
         }
       }
-    } else if (opAddr) {
-      blockers.push(this.onchainWalletError ?? '尚未读到热钱包主网链上状态');
+    } else if (opAddr && !this.onchainWalletError) {
+      blockers.push('尚未读到热钱包主网链上状态');
     }
     return blockers;
   }
@@ -5446,7 +5670,7 @@ export class ApyxExecEngine {
         if (!v) {
           vaultAllowed = false;
           vaultBlockReason = '尚未读到 Vault 链上状态';
-        } else if (!v.codeVerified || !v.operatorMatches || !v.ownerSeparationOk) {
+        } else if (vaultIdentityError(v, this.wallet ? walletExpectedOwner(this.wallet) : null)) {
           vaultAllowed = false;
           vaultBlockReason = 'Vault 合约或冷热分权校验未通过';
         } else if (v.paused) {
@@ -5547,6 +5771,7 @@ export class ApyxExecEngine {
         tradingAddress: tradeAddr,
         operatorAddress: opAddr,
         vaultAddress: vaultAddr,
+        expectedOwner: this.wallet ? walletExpectedOwner(this.wallet) : null,
         approveSupported: walletMode === 'eoa',
         rpcHost: walletRpcHost(this.wallet?.rpcUrl),
         customRpc: Boolean(this.wallet?.rpcUrl),
@@ -5560,6 +5785,7 @@ export class ApyxExecEngine {
         recentVaultTxs: this.store.listRecentVaultTxs(10, vaultAddr ?? undefined),
         vaultSetup: !this.wallet && this.vaultSetup
           ? {
+            setupId: this.vaultSetup.setupId,
             stage: this.vaultSetup.deploy ? 'deploying' : 'staged',
             operatorAddress: lower(addressOf(this.vaultSetup.operatorPrivateKey)),
             expectedOwner: this.vaultSetup.expectedOwner,
@@ -5583,6 +5809,7 @@ export class ApyxExecEngine {
               }
               : null,
             deployError: this.vaultSetupDeployError,
+            reuseConflict: this.vaultSetupReuseConflict,
             rpcError: this.vaultSetupRpcError,
             checkedAt: this.vaultSetupStatus?.checkedAt ?? null,
           }

@@ -1437,6 +1437,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
             status: 'live',
             quotes: [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }],
             signals: [{ id: 's1', base: 'BTC' }, { id: 's2', base: 'ETH' }],
+            crossexFilter: { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 },
           }),
         }),
       },
@@ -1459,6 +1460,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.equal(oppBody.quoteCount, 2);
     assert.deepEqual(oppBody.signals.map(sig => sig.id), ['s1']);
     assert.equal(oppBody.totalSignals, 2);
+    assert.equal(Object.hasOwn(oppBody, 'crossexFilter'), false);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=2')).status, 400);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?limit=999')).status, 400);
 
@@ -1468,6 +1470,10 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: unknown[] };
     assert.equal(fullOppBody.quotes.length, 2);
     assert.equal(fullOppBody.signals.length, 2);
+    assert.equal(Object.hasOwn(fullOppBody, 'crossexFilter'), false);
+    const page = await fetch(s.base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie: s.cookie } });
+    assert.deepEqual((await page.json() as { crossexFilter: unknown }).crossexFilter,
+      { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });
   } finally { await s.close(); }
 });
 

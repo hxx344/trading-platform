@@ -401,7 +401,9 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
   - `/api/var-screener/screen`（执行面基于全量 600 标的 × 11 所外所与历史统计跑共享 `filterAndRankVarScreener`，支持全套筛选排序分页与 `limit=0` 摘要，彻底消除 413 与 `compact=1` 丢外所）；
   - `/api/var-screener/funding-stats`（新增 `symbol`/`grade`/`limit`/`offset`）；
   - `/api/monitor/{oil,hynix}/funding`、`/api/monitor/{oil,goldoil,hynix,anthropic}/candles`（`days`）；
-  - `/api/monitor/perpetual/summary`、`/api/monitor/perpetual/funding-ranking`、`/api/monitor/perpetual/quote`（新增服务端 `?base=` 过滤）、`/api/monitor/perpetual/opportunities-v2`（新增服务端 `?quotes=0&limit=`）。
+  - `/api/monitor/perpetual/summary`、`/api/monitor/perpetual/funding-ranking`、`/api/monitor/perpetual/quote`（支持 `?base=`）、`/api/monitor/perpetual/opportunities-v2`（支持 `?quotes=0&limit=`）。令牌的机会视图返回已筛选的市场机会和报价。操作者保存的屏蔽列表、划转要求和配置修订号须通过 `portfolio` 范围的 `crossex-settings` 读取。
+
+  此项修复定级 R3，涉及 `public` 令牌的读取权限，覆盖完整和裁剪的机会响应。只读投影缺少字段时省略该字段。回退到 `v0.194.0` 前可吊销不应读取 CrossEx 设置的公开行情令牌，该版本的机会响应含完整筛选设置。已发给令牌持有人的历史数据无法从服务端收回。
 - **`portfolio` 范围新增/扩展**：
   - `/api/state`（新增 `jobs=0`）、`/api/jobs/<uuid>`、`/api/transfer-pairs/<id>/balances`（`range`，实为本地 `samples.sqlite` 读，修正旧文档误记）、`/api/aster/unwind/state`（`pairId`）；
   - `/api/{oil,hynix,goldoil}/market`（纯内存执行盘口）；

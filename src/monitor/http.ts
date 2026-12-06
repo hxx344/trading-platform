@@ -184,9 +184,18 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
             limit = Number(rawLimit);
           }
           const view = collector.opportunities!(2);
-          if (rawQuotes === null && limit === undefined) return view;
-          if (!view || typeof view !== 'object') return view;
-          const obj = view as Record<string, unknown>;
+          if (!view || typeof view !== 'object' || Array.isArray(view)) throw new Error('合约价差机会视图无效');
+          const snapshot = view as Record<string, unknown>;
+          // CrossEx also consumes this snapshot. Only its market data belongs in a public-scope response.
+          const obj = request.access === 'read-token'
+            ? {
+              schemaVersion: snapshot.schemaVersion, mode: snapshot.mode, source: snapshot.source, monitorId: snapshot.monitorId,
+              generatedAt: snapshot.generatedAt, status: snapshot.status, staleAfterMs: snapshot.staleAfterMs,
+              exchanges: snapshot.exchanges, fx: snapshot.fx, quotes: snapshot.quotes, signals: snapshot.signals,
+              errorCode: snapshot.errorCode, error: snapshot.error,
+            }
+            : snapshot;
+          if (rawQuotes === null && limit === undefined) return obj;
           const allQuotes = Array.isArray(obj.quotes) ? obj.quotes : [];
           const allSignals = Array.isArray(obj.signals) ? obj.signals : [];
           return {

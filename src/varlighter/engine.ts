@@ -1849,7 +1849,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!cached || time - cached.at >= AUTO_REFRESH_MS + autoJitter(key) || cached.bucket !== bucket || cached.kind !== pair.kind) {
       // 两腿都是行情流的配对几秒一个样本：与基线一样约每分钟取一个（逐条定位着读，不读中间的），样本数门槛、半衰期与含 Var 的配对同口径。
       const gap = bothLive(key) ? LIVE_BASELINE_GAP_MS : 0, from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
-      const samples = gap > 0 ? store.samplesSpaced(key, from, time, gap) : store.samples(key, from, time);
+      const samples = gap > 0 ? store.liveRecommendationSamples(key, from, time, gap) : store.samples(key, from, time);
       let stats = symbolStats(pair.kind, samples, stored.entryBps, bucket);
       // 100k 档要完整盘口，启用前的样本没有：整个窗口都没有时先按 1k 档的成本算，开仓时的预期净利门槛仍按当时的 100k 档。
       if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, stored.entryBps, '1k');

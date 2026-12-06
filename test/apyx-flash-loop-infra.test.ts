@@ -517,6 +517,17 @@ test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优）
   });
   assert.equal(badVal.ok, false);
   assert.match(badVal.error ?? '', /非零 tx\.value/);
+
+  // 诊断透传：HTTP 400 JSON message 应经脱敏后附带在错误说明中
+  const badReq = await quotePendleV4Route({
+    direction: 'open',
+    amountInRaw: 5_000_000_000n,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    fetchImpl: async () => jsonResponse({ message: 'Invalid receiver address', statusCode: 400 }, 400),
+  });
+  assert.equal(badReq.ok, false);
+  assert.match(badReq.error ?? '', /HTTP 400：Invalid receiver address/);
 });
 
 test('quoteDirectCurveVaultRoute：链上 Multicall3 自动比较 previewDeposit 与 Curve apyUSD/apxUSD 择优', async () => {

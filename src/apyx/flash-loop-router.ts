@@ -29,6 +29,21 @@ export const PARASWAP_V62_ROUTER = lower(FLASH_LOOP_CONTRACTS.paraswapV62);
 export const PENDLE_V4_ROUTER = lower(FLASH_LOOP_CONTRACTS.pendleV4);
 export const ROUTER_QUOTE_TIMEOUT_MS = 4_000;
 const MAX_ROUTER_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ROUTER_ERROR_BYTES = 4 * 1024;
+
+async function readRouterErrorDetail(res: Response, signal: AbortSignal): Promise<string> {
+  try {
+    const body = await readJsonResponse(res, { maxBytes: MAX_ROUTER_ERROR_BYTES, signal }) as Record<string, unknown>;
+    const rawMsg = typeof body?.message === 'string'
+      ? body.message
+      : (typeof body?.error === 'string' ? body.error : '');
+    const clean = sanitizeFlashLoopError(rawMsg).trim();
+    return clean ? `：${clean.slice(0, 120)}` : '';
+  } catch {
+    await res.body?.cancel().catch(() => undefined);
+    return '';
+  }
+}
 
 const PREVIEW_DEPOSIT_SELECTOR = selector('previewDeposit(uint256)'); // 0xef8b30f7
 const DEFAULT_DIRECT_GAS_ESTIMATE = 520_000n;
@@ -304,8 +319,8 @@ export async function quoteParaswapV62Route(params: {
       redirect: 'error',
     });
     if (!priceRes.ok) {
-      await priceRes.body?.cancel().catch(() => undefined);
-      throw new Error(`ParaSwap /prices 返回 HTTP ${priceRes.status}`);
+      const detail = await readRouterErrorDetail(priceRes, signal);
+      throw new Error(`ParaSwap /prices 返回 HTTP ${priceRes.status}${detail}`);
     }
     const priceBody = await readJsonResponse(priceRes, { maxBytes: MAX_ROUTER_RESPONSE_BYTES, signal }) as Record<string, unknown>;
     const priceRoute = priceBody?.priceRoute;
@@ -343,8 +358,8 @@ export async function quoteParaswapV62Route(params: {
       redirect: 'error',
     });
     if (!txRes.ok) {
-      await txRes.body?.cancel().catch(() => undefined);
-      throw new Error(`ParaSwap /transactions/1 返回 HTTP ${txRes.status}`);
+      const detail = await readRouterErrorDetail(txRes, signal);
+      throw new Error(`ParaSwap /transactions/1 返回 HTTP ${txRes.status}${detail}`);
     }
     const txBody = await readJsonResponse(txRes, { maxBytes: MAX_ROUTER_RESPONSE_BYTES, signal }) as Record<string, unknown>;
     if (typeof txBody?.to !== 'string' || lower(txBody.to) !== PARASWAP_V62_ROUTER) {
@@ -519,8 +534,8 @@ export async function quotePendleV4Route(params: {
       redirect: 'error',
     });
     if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new Error(`Pendle /convert 返回 HTTP ${res.status}`);
+      const detail = await readRouterErrorDetail(res, signal);
+      throw new Error(`Pendle /convert 返回 HTTP ${res.status}${detail}`);
     }
     const body = await readJsonResponse(res, { maxBytes: MAX_ROUTER_RESPONSE_BYTES, signal }) as Record<string, unknown>;
     const actionLabel = typeof body?.action === 'string' ? body.action : null;

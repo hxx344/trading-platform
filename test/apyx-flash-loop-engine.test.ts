@@ -3481,3 +3481,111 @@ test('R3 Round-3 [P0 L091/D4 / P2 / P3]: manualDeLoop confirmWallet=observe reje
     rmSync(dir3, { recursive: true, force: true });
   }
 });
+
+test('quotePreview 未配置热钱包预览：使用非预编译占位地址且自动回退公开只读 RPC，三路同时可用', async () => {
+  const dir = tempDir('apyx-fl-unconfigured-quote-');
+  const nowMs = Date.UTC(2026, 11, 7, 3, 20, 0);
+  const snap = makeSnapshot({ now: nowMs, blockNumber: 26_573_000, apxBuy: 0.992, apxSell: 0.990, vaultRate: 1.28, cappedCr: 1.0 });
+
+  const rpcCalls: string[] = [];
+  const pendleReceivers: string[] = [];
+  const directRpc: RpcClient = {
+    async request(method: string, params?: readonly unknown[]) {
+      rpcCalls.push(method);
+      if (method !== 'eth_call') throw new Error(`unexpected rpc ${method}`);
+      const callObj = (params?.[0] ?? {}) as { to?: string };
+      const to = (callObj.to ?? '').toLowerCase();
+      if (to === APYX_CONTRACTS.curveApxUsdc.toLowerCase()) {
+        return coder.encode(['uint256'], [5_900n * 10n ** 18n]);
+      }
+      if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+        return coder.encode(
+          ['tuple(bool success, bytes returnData)[]'],
+          [[
+            { success: true, returnData: coder.encode(['uint256'], [4_590n * 10n ** 18n]) },
+            { success: true, returnData: coder.encode(['uint256'], [4_596n * 10n ** 18n]) },
+          ]],
+        );
+      }
+      throw new Error(`unexpected eth_call to ${to}`);
+    },
+    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+      return calls.map(() => ({ ok: false, error: new RpcError(-32000, 'unused', undefined) }));
+    },
+  };
+
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+    if (url.includes('/prices?')) {
+      return new Response(JSON.stringify({
+        priceRoute: {
+          destAmount: (4_599n * 10n ** 18n).toString(),
+          contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+          tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
+          gasCost: '716000',
+          bestRoute: [{ swaps: [{ swapExchanges: [{ exchange: 'CurveV1StableNg' }] }] }],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.includes('/transactions/1')) {
+      return new Response(JSON.stringify({
+        to: FLASH_LOOP_CONTRACTS.paraswapV62,
+        value: '0',
+        data: '0x1234567800000000000000000000000000000000000000000000000000000001',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.includes('/core/v3/sdk/1/convert')) {
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { receiver?: string };
+      pendleReceivers.push(reqBody.receiver ?? '');
+      if (reqBody.receiver === '0x0000000000000000000000000000000000000001') {
+        return new Response(JSON.stringify({ message: 'Invalid receiver address', statusCode: 400 }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        action: 'pendle-swap',
+        routes: [{
+          tx: {
+            to: FLASH_LOOP_CONTRACTS.pendleV4,
+            value: '0',
+            data: '0xabcdef0100000000000000000000000000000000000000000000000000000002',
+          },
+          outputs: [{ token: APYX_CONTRACTS.apyUsd, amount: (4_597n * 10n ** 18n).toString() }],
+          contractParamInfo: { method: 'swapTokensToTokens' },
+        }],
+      }), { status: 201, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    createRpcClient: () => directRpc,
+    fetchImpl,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    assert.equal(eng.stateView().wallet.configured, false);
+    const quote = await eng.quotePreview({ direction: 'open', equityUsdc: 2000, routerPreference: 'auto' });
+    assert.equal(quote.ok, true);
+    assert.equal(quote.selected?.routerMode, 'paraswap');
+    assert.equal(quote.candidates.length, 3);
+    assert.deepEqual(
+      quote.candidates.map(c => ({ mode: c.routerMode, ok: c.ok })),
+      [
+        { mode: 'paraswap', ok: true },
+        { mode: 'pendle', ok: true },
+        { mode: 'direct', ok: true },
+      ],
+    );
+    assert.equal(pendleReceivers[0], '0x1111111111111111111111111111111111111111');
+    assert.ok(rpcCalls.length >= 2, '未配置钱包时 Direct 仍应经公开只读 RPC 查询链上池子');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

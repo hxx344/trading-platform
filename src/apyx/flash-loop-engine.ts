@@ -124,8 +124,8 @@ const MAX_UNWIND_ATTEMPTS = 5;
 const DRAIN_WAIT_MS = 4_000;
 const DEFAULT_MIN_CAPPED_CR = 0.7;
 const DEFAULT_ETH_PRICE_USD = 2_500;
-const PREVIEW_DUMMY_VAULT = '0x0000000000000000000000000000000000000001';
-const PREVIEW_DUMMY_OPERATOR = '0x0000000000000000000000000000000000000002';
+const PREVIEW_DUMMY_VAULT = '0x1111111111111111111111111111111111111111';
+const PREVIEW_DUMMY_OPERATOR = '0x2222222222222222222222222222222222222222';
 
 const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
 const FLASH_LOOP_EXECUTED_TOPIC = hexOf(
@@ -2627,7 +2627,7 @@ export class ApyxFlashLoopEngine {
 
       const vaultAddr = this.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
       const opAddr = this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR;
-      const rpc = this.wallet ? this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), signal) : undefined;
+      const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet ?? this.vaultSetup), signal);
       const gasPriceWei = this.onchainStatus ? BigInt(this.onchainStatus.baseFeePerGasWei) : undefined;
 
       const route = await quoteBestFlashLoopRoute({
@@ -3022,7 +3022,7 @@ export class ApyxFlashLoopEngine {
 
         const vaultAddr = this.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
         const opAddr = this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR;
-        const rpc = this.wallet ? this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), params.signal) : undefined;
+        const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet ?? this.vaultSetup), params.signal);
         const gasPriceWei = this.onchainStatus ? BigInt(this.onchainStatus.baseFeePerGasWei) : undefined;
 
         const route = await quoteBestFlashLoopRoute({
@@ -4573,7 +4573,7 @@ export class ApyxFlashLoopEngine {
     }
 
     const reqSignal = anySignal([signal, this.ioStopCtrl.signal], 15_000);
-    const rpc = this.wallet ? this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), reqSignal) : undefined;
+    const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet ?? this.vaultSetup), reqSignal);
     const route = await quoteBestFlashLoopRoute({
       direction,
       amountInRaw: inputAmountRaw,
@@ -4591,6 +4591,7 @@ export class ApyxFlashLoopEngine {
       fetchImpl: this.fetchImpl,
       paraswapBaseUrl: this.paraswapBaseUrl,
       pendleBaseUrl: this.pendleBaseUrl,
+      timeoutMs: 6_000,
       signal: reqSignal,
       now: this.now,
     });

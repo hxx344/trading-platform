@@ -11,7 +11,7 @@ import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
-import { isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
+import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
 import { UniverseScanner, type L205ExclusionResult } from './scanner.ts';
 import { openWickStore, wickCommandDigest, type WickStore, type WickTelemetrySummary } from './store.ts';
 import {
@@ -481,7 +481,8 @@ export class WickEngine {
           if (ord.closedAt !== null) continue;
         }
         let queried = await this.aster.queryOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, { signal });
-        if (queried && queried.clientOrderId === ord.clientOrderId && queried.symbol === ord.symbol && cmp(queried.filledQuantity, ord.filledQty) >= 0) {
+        if (queried) assertWickReport(queried, ord, ord.role, 'live');
+        if (queried && cmp(queried.filledQuantity, ord.filledQty) >= 0) {
           if (!isZero(queried.filledQuantity)) {
             orphanFillsDetected++;
             await this.ingestColdStartOrderFill(queried, signal);
@@ -497,8 +498,8 @@ export class WickEngine {
               } else {
                 queried = cancelRes;
               }
-              if (queried && (queried.clientOrderId !== ord.clientOrderId || queried.symbol !== ord.symbol ||
-                  cmp(queried.filledQuantity, this.store.getOrder(ord.clientOrderId)?.filledQty ?? ord.filledQty) < 0)) queried = null;
+              if (queried) assertWickReport(queried, this.store.getOrder(ord.clientOrderId) ?? ord, ord.role, 'live');
+              if (queried && cmp(queried.filledQuantity, this.store.getOrder(ord.clientOrderId)?.filledQty ?? ord.filledQty) < 0) queried = null;
               if (queried && !isZero(queried.filledQuantity)) {
                 orphanFillsDetected++;
                 await this.ingestColdStartOrderFill(queried, signal);
@@ -979,6 +980,8 @@ export class WickEngine {
         try {
           // Persist the observed identity before DELETE. A timeout or contradictory reply must leave it recoverable.
           const existing = this.store.getOrder(orphan.clientOrderId);
+          const role = orphan.clientOrderId.startsWith('wk-u') ? 'unwind' : 'catch';
+          assertWickReport(orphan, existing, role, 'live');
           this.store.upsertOrder(mergeOrderMonotonic(existing, {
             clientOrderId: orphan.clientOrderId, exchangeOrderId: orphan.orderId, mode: 'live',
             role: orphan.clientOrderId.startsWith('wk-u') ? 'unwind' : 'catch', symbol: orphan.symbol, side: orphan.side,
@@ -996,7 +999,8 @@ export class WickEngine {
           } else {
             finalRep = cancelRes;
           }
-          if (finalRep && finalRep.clientOrderId === orphan.clientOrderId && finalRep.symbol === orphan.symbol &&
+          if (finalRep) assertWickReport(finalRep, this.store.getOrder(orphan.clientOrderId), role, 'live');
+          if (finalRep &&
               cmp(finalRep.filledQuantity, this.store.getOrder(orphan.clientOrderId)?.filledQty ?? orphan.filledQuantity) >= 0) {
             if (!isZero(finalRep.filledQuantity)) {
               orphanFillsDetected++;
@@ -1245,7 +1249,9 @@ export class WickEngine {
 
   private async ingestColdStartOrderFill(report: LimitOrderReport, signal: AbortSignal): Promise<void> {
     const at = this.now();
-    if (report.clientOrderId.startsWith(`${WICK_ORDER_PREFIX}u`)) {
+    const unwind = report.clientOrderId.startsWith(`${WICK_ORDER_PREFIX}u`);
+    assertWickReport(report, this.store.getOrder(report.clientOrderId), unwind ? 'unwind' : 'catch', 'live');
+    if (unwind) {
       await this.unwinder.handleAsterUnwindUpdate(report, this.config, signal);
       const order = this.store.getOrder(report.clientOrderId);
       if (!order || cmp(order.accountedQty, report.filledQuantity) < 0) throw new Error('平仓原单成交待核对');
@@ -1255,7 +1261,7 @@ export class WickEngine {
         exchangeOrderId: report.orderId || null,
         symbol: report.symbol,
         side: report.side,
-        filledQty: report.filledQuantity,
+        filledQty: report.filledQuantity, quantity: report.quantity,
         avgPrice: report.averagePrice,
         reportAt: report.updateTime,
         status: report.status,
@@ -1791,17 +1797,7 @@ export class WickEngine {
         this.quoter.cancelAll(this.mode, this.stopCtrl.signal),
         this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal, this.config),
       ]);
-      // Always sweep live exchange `wk-*` open orders (not gated by UI `this.mode`, P0-4)
-      try {
-        const all = await this.aster.allOpenOrdersDetailed(this.asterAccountId, { signal: this.stopCtrl.signal });
-        for (const o of all) {
-          if (!o.clientOrderId.startsWith(WICK_ORDER_PREFIX)) continue;
-          await this.aster.cancelOrder(this.asterAccountId, o.symbol, o.clientOrderId, {
-            signal: this.stopCtrl.signal,
-            beforeSend: () => undefined,
-          }).catch(() => undefined);
-        }
-      } catch { /* best effort */ }
+      await this.reconcileVenueOpenOrders(this.stopCtrl.signal, this.stopCtrl.signal);
       this.status = 'halted';
       this.haltReason = safeReason;
       this.persistRuntimeState('halted');
@@ -2112,9 +2108,17 @@ export class WickEngine {
       for (const local of dbOpen) {
         if (signal.aborted || this.dbClosed) return;
         const v = venueMap.get(local.clientOrderId);
-        if (v && cmp(v.filledQuantity, local.accountedQty) === 0) continue;
+        if (v) {
+          try { assertWickReport(v, local, local.role, 'live'); }
+          catch { this.enterHalted(`Aster 原单 ${local.clientOrderId} 的活动单身份不符`); continue; }
+          if (cmp(v.filledQuantity, local.accountedQty) === 0) continue;
+        }
         const rep = await this.aster.queryOrder(this.asterAccountId, local.symbol, local.clientOrderId, { signal }).catch(() => null);
-        if (rep?.clientOrderId !== local.clientOrderId) continue;
+        if (!rep) continue;
+        if (rep.clientOrderId !== local.clientOrderId) {
+          this.enterHalted(`Aster 原单 ${local.clientOrderId} 的查单回报身份不符`);
+          continue;
+        }
         if (local.role === 'unwind') await this.unwinder.handleAsterUnwindUpdate(rep, this.config, signal);
         else this.quoter.handleOrderUpdate(rep, 'live', this.now());
       }

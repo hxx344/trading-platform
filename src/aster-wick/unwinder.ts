@@ -13,7 +13,7 @@ import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
 import type { WickHedger } from './hedger.ts';
 import { pnlForPosition } from './pnl.ts';
-import { isTerminalOrderStatus, mergeOrderMonotonic } from './quoter.ts';
+import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic } from './quoter.ts';
 import type { WickStore } from './store.ts';
 import {
   accrueFill,
@@ -159,9 +159,16 @@ export class WickUnwinder {
    * Atomically claims `accounted_qty` delta in SQLite and dispatches ONLY the remaining Binance gap (P0-1/P0-2).
    */
   handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal): Promise<string> {
-    const positionId = this.orderToPos.get(report.clientOrderId) ?? this.store.getOrder(report.clientOrderId)?.positionId;
+    const prior = this.store.getOrder(report.clientOrderId);
+    const positionId = this.orderToPos.get(report.clientOrderId) ?? prior?.positionId;
+    try { assertWickReport(report, prior, 'unwind', 'live'); }
+    catch {
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 回报身份不符，请核对`;
+      if (positionId) this.escalateAttention(positionId, reason);
+      else this.onHaltRequired(reason, report.clientOrderId);
+      return Promise.resolve('0');
+    }
     if (!positionId) {
-      const prior = this.store.getOrder(report.clientOrderId);
       this.store.upsertOrder(mergeOrderMonotonic(prior, {
         clientOrderId: report.clientOrderId, exchangeOrderId: report.orderId, mode: 'live', role: 'unwind',
         symbol: report.symbol, side: report.side, tier: 0, price: report.price ?? '0', qty: report.quantity,
@@ -234,6 +241,10 @@ export class WickUnwinder {
     const at = this.now();
     const existing = this.store.getOrder(report.clientOrderId);
     if (!existing || existing.role !== 'unwind' || existing.positionId !== positionId) return '0';
+    // A preceding queued report may have pinned the venue id since this frame was received.
+    try { assertWickReport(report, existing, 'unwind', 'live'); }
+    catch { this.escalateAttention(positionId, `Aster 平仓原单 ${report.clientOrderId} 回报身份不符`); return '0'; }
+    if (cmp(report.filledQuantity, existing.filledQty) < 0) return '0';
     const merged = mergeOrderMonotonic(existing, {
       ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId, filledQty: report.filledQuantity,
       avgPrice: report.averagePrice, reportAt: report.updateTime, status: report.status,
@@ -322,7 +333,11 @@ export class WickUnwinder {
         for (const original of this.store.listOrdersForPosition(pos.id)) {
           if (original.role !== 'unwind' || original.clientOrderId === tracked || this.hasAccountedTerminal(original.clientOrderId)) continue;
           const report = await this.aster.queryOrder(this.asterAccountId, original.symbol, original.clientOrderId, { signal }).catch(() => null);
-          if (report?.clientOrderId === original.clientOrderId) await this.handleAsterUnwindUpdate(report, config, signal);
+          if (report) {
+            try { assertWickReport(report, original, 'unwind', 'live'); }
+            catch { this.escalateAttention(pos.id, `平仓原单 ${original.clientOrderId} 查询回报身份不符`); return; }
+            await this.handleAsterUnwindUpdate(report, config, signal);
+          }
           if (!this.hasAccountedTerminal(original.clientOrderId)) {
             if (report && !isTerminalOrderStatus(report.status)) {
               if (!await this.cancelMakerOrder(original, config, signal)) return;
@@ -465,7 +480,8 @@ export class WickUnwinder {
       await this.sleep(delay, signal);
       try {
         const rep = await this.aster.queryOrder(this.asterAccountId, symbol, clientOrderId, { signal });
-        if (rep?.clientOrderId === clientOrderId && rep.symbol === symbol) {
+        if (rep) {
+          assertWickReport(rep, this.store.getOrder(clientOrderId), 'unwind', 'live');
           await this.handleAsterUnwindUpdate(rep, config, signal);
           if (isTerminalOrderStatus(rep.status)) {
             if (this.hasAccountedTerminal(clientOrderId)) return { settled: true, report: rep };
@@ -593,7 +609,7 @@ export class WickUnwinder {
           },
         },
       );
-      if (rep.clientOrderId !== clientOrderId || rep.symbol !== curPos.symbol) throw new Error('Aster 平仓回报与原委托不符');
+      assertWickReport(rep, this.store.getOrder(clientOrderId) ?? rec, 'unwind', 'live');
       await this.handleAsterUnwindUpdate(rep, config, signal);
     } catch (error) {
       if (error instanceof AsterOrderError && error.kind === 'rejected' && !this.store.getOrder(clientOrderId)?.exchangeOrderId) {
@@ -697,7 +713,7 @@ export class WickUnwinder {
               },
             });
 
-        if (rep.clientOrderId !== clientOrderId || rep.symbol !== latest.symbol) throw new Error('Aster 平仓回报与原委托不符');
+        assertWickReport(rep, this.store.getOrder(clientOrderId) ?? rec, 'unwind', 'live');
         // Unified transactional accounting + exact gap Binance follow (NO double accounting or double Binance unwind! P0-2)
         await this.handleAsterUnwindUpdate(rep, config, signal);
         if (!this.hasAccountedTerminal(clientOrderId)) {

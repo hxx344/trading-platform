@@ -211,11 +211,16 @@ export class WickHedger {
     // Preserve the observation even if accounting lacks evidence. Cold start can recover a terminal
     // catch order whose WS callback had only reached this point before the process stopped.
     const prior = this.store.getOrder(fill.clientOrderId);
+    if (prior && (prior.symbol !== fill.symbol || prior.side !== fill.side || prior.mode !== fill.mode || prior.role !== 'catch' ||
+        (fill.quantity !== undefined && cmp(prior.qty, fill.quantity) !== 0) ||
+        (prior.exchangeOrderId !== null && fill.exchangeOrderId !== null && prior.exchangeOrderId !== fill.exchangeOrderId))) {
+      throw new Error('接针成交与持久化原单身份不一致');
+    }
     const reportAt = fill.reportAt ?? fill.tradeTime;
     const observed = mergeOrderMonotonic(prior, {
       clientOrderId: fill.clientOrderId, exchangeOrderId: fill.exchangeOrderId, mode: fill.mode,
       symbol: fill.symbol, role: 'catch', tier: prior?.tier ?? 1, side: fill.side,
-      price: prior?.price ?? fill.avgPrice ?? '0', qty: prior?.qty ?? fill.filledQty,
+      price: prior?.price ?? fill.avgPrice ?? '0', qty: prior?.qty ?? fill.quantity ?? fill.filledQty,
       filledQty: fill.filledQty, avgPrice: fill.avgPrice, reportAt, orderType: 'GTX',
       anchorPrice: prior?.anchorPrice ?? fill.avgPrice ?? '0', targetBps: prior?.targetBps ?? 0,
       status: fill.status, positionId: prior?.positionId ?? null, createdAt: prior?.createdAt ?? at, updatedAt: at,

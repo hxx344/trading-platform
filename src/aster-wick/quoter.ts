@@ -32,6 +32,19 @@ export function isTerminalOrderStatus(status: WickOrderRecord['status']): boolea
   return TERMINAL_ORDER_STATES.has(status);
 }
 
+// All wick orders are sent in one-way (BOTH) mode. The first verified report pins the venue order id.
+export function assertWickReport(report: OpenOrderSummary | LimitOrderReport, original: WickOrderRecord | null, role: WickOrderRecord['role'], mode: WickMode): void {
+  if (!report.clientOrderId || !report.orderId || !report.symbol || report.positionSide !== 'BOTH' ||
+      cmp(report.quantity, '0') <= 0 || cmp(report.filledQuantity, '0') < 0 || cmp(report.filledQuantity, report.quantity) > 0 ||
+      (report.status === 'filled' && cmp(report.filledQuantity, report.quantity) !== 0) ||
+      ((report.status === 'new' || report.status === 'rejected') && !isZero(report.filledQuantity)) ||
+      (original && (original.clientOrderId !== report.clientOrderId || original.role !== role || original.mode !== mode ||
+        original.symbol !== report.symbol || original.side !== report.side || cmp(original.qty, report.quantity) !== 0 ||
+        (original.exchangeOrderId !== null && original.exchangeOrderId !== report.orderId)))) {
+    throw new Error('Aster 回报与原委托身份或累计数量不符');
+  }
+}
+
 /** Monotonic merge of an order record so out-of-order HTTP/WS frames never regress terminal state or filledQty (P0-5). */
 export function mergeOrderMonotonic(
   existing: WickOrderRecord | null,
@@ -79,6 +92,7 @@ export interface QuoterFillEvent {
   symbol: string;
   side: 'buy' | 'sell';
   filledQty: string;
+  quantity?: string;
   avgPrice: string | null;
   reportAt?: number;
   status: LimitOrderReport['status'];
@@ -380,13 +394,18 @@ export class WickQuoter {
       if (signal.aborted) return;
       const ord = slot.order;
       if (!ord || slot.inFlight || !slot.awaitingCancelTerminal || ord.mode !== 'live') continue;
-      if (venueOpenMap.has(ord.clientOrderId)) {
+      const open = venueOpenMap.get(ord.clientOrderId);
+      if (open) {
+        if (!this.matchesCatch(open, ord, 'live')) continue;
         await this.cancelSlot(slot.key, 'live', signal, true);
         continue;
       }
       try {
         const queried = await this.aster.queryOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, { signal });
-        if (queried?.clientOrderId === ord.clientOrderId) this.handleOrderUpdate(queried, 'live');
+        if (queried) {
+          if (!this.matchesCatch(queried, ord, 'live')) continue;
+          this.handleOrderUpdate(queried, 'live');
+        }
         if (queried && slot.order?.clientOrderId === ord.clientOrderId) {
           await this.cancelSlot(slot.key, 'live', signal, true);
         } else if (!queried) {
@@ -405,35 +424,47 @@ export class WickQuoter {
     return false;
   }
 
+  private matchesCatch(report: OpenOrderSummary | LimitOrderReport, local: WickOrderRecord | null, mode: WickMode): boolean {
+    try { assertWickReport(report, local, 'catch', mode); return true; }
+    catch { this.onHaltRequired?.(`Aster 接针原单 ${local?.clientOrderId ?? report.clientOrderId} 回报身份不符，请核对`); return false; }
+  }
+
   /** Handle an incoming Aster ORDER_TRADE_UPDATE or REST order report for `wk-*` catch orders (monotonic merge, P0-5). */
   handleOrderUpdate(report: LimitOrderReport, mode: WickMode, receivedAt = this.now()): void {
     const slotKey = this.orderToSlot.get(report.clientOrderId);
     const existing = this.store.getOrder(report.clientOrderId);
-    if (existing && existing.role === 'catch') {
-      const terminal = isTerminalOrderStatus(report.status);
-      const merged = mergeOrderMonotonic(existing, {
-        ...existing,
-        exchangeOrderId: report.orderId || existing.exchangeOrderId,
-        filledQty: report.filledQuantity,
-        avgPrice: report.averagePrice,
-        reportAt: report.updateTime,
-        status: report.status,
-        updatedAt: receivedAt,
-        closedAt: terminal ? receivedAt : null,
-      });
-      this.store.upsertOrder(merged);
-      if (slotKey) {
-        const slot = this.slots.get(slotKey);
-        if (slot && slot.order?.clientOrderId === report.clientOrderId) {
-          if (isTerminalOrderStatus(merged.status)) {
-            slot.order = null;
-            slot.awaitingCancelTerminal = false;
-            slot.cancelChecks = 0;
-            // NOTE: Never reset slot.inFlight here — only placeSlot/cancelSlot's own finally block owns inFlight (P0-5)
-            this.orderToSlot.delete(report.clientOrderId);
-          } else {
-            slot.order = merged;
-          }
+    if (!this.matchesCatch(report, existing, mode)) return;
+    // An authenticated orphan WS frame can arrive before REST discovery. Pin its full identity
+    // even when it has no fill yet, so a later conflicting frame cannot become its first receipt.
+    const original: WickOrderRecord = existing ?? {
+      clientOrderId: report.clientOrderId, exchangeOrderId: report.orderId, symbol: report.symbol, mode,
+      role: 'catch', tier: 1, side: report.side, price: report.price ?? '0', qty: report.quantity, filledQty: '0',
+      accountedQty: '0', avgPrice: null, anchorPrice: report.price ?? '0', targetBps: 0, status: 'new', orderType: 'GTX',
+      positionId: null, createdAt: receivedAt, updatedAt: receivedAt, closedAt: null,
+    };
+    const terminal = isTerminalOrderStatus(report.status);
+    const merged = mergeOrderMonotonic(existing, {
+      ...original,
+      exchangeOrderId: report.orderId,
+      filledQty: report.filledQuantity,
+      avgPrice: report.averagePrice,
+      reportAt: report.updateTime,
+      status: report.status,
+      updatedAt: receivedAt,
+      closedAt: terminal ? receivedAt : null,
+    });
+    this.store.upsertOrder(merged);
+    if (slotKey) {
+      const slot = this.slots.get(slotKey);
+      if (slot && slot.order?.clientOrderId === report.clientOrderId) {
+        if (isTerminalOrderStatus(merged.status)) {
+          slot.order = null;
+          slot.awaitingCancelTerminal = false;
+          slot.cancelChecks = 0;
+          // NOTE: Never reset slot.inFlight here — only placeSlot/cancelSlot's own finally block owns inFlight (P0-5)
+          this.orderToSlot.delete(report.clientOrderId);
+        } else {
+          slot.order = merged;
         }
       }
     }
@@ -444,7 +475,7 @@ export class WickQuoter {
         exchangeOrderId: report.orderId || null,
         symbol: report.symbol,
         side: report.side,
-        filledQty: report.filledQuantity,
+        filledQty: report.filledQuantity, quantity: report.quantity,
         avgPrice: report.averagePrice,
         reportAt: report.updateTime,
         status: report.status,
@@ -712,8 +743,8 @@ export class WickQuoter {
 
       const doneAt = this.now();
       // Monotonic merge against latest DB row so an earlier WS `filled` frame is NEVER overwritten by a stale HTTP `new` response (P0-5)
-      if (report.clientOrderId !== clientOrderId || report.symbol !== record.symbol) throw new Error('Aster 接针回报与原委托不符');
       const currentDb = this.store.getOrder(clientOrderId);
+      if (!this.matchesCatch(report, currentDb ?? record, mode)) throw new Error('Aster 接针回报与原委托不符');
       const merged = mergeOrderMonotonic(currentDb, {
         ...record,
         exchangeOrderId: report.orderId,
@@ -852,7 +883,7 @@ export class WickQuoter {
       const report = 'missing' in res
         ? await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal })
         : res;
-      if (report?.clientOrderId === order.clientOrderId) this.handleOrderUpdate(report, 'live', doneAt);
+      if (report && this.matchesCatch(report, this.store.getOrder(order.clientOrderId) ?? order, 'live')) this.handleOrderUpdate(report, 'live', doneAt);
       // A terminal WS event may have arrived during DELETE/query. Absence is never a receipt.
       if (slot.order?.clientOrderId === order.clientOrderId) return this.unconfirmedCancel(slot, order);
       this.store.insertTelemetry({

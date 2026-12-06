@@ -14,7 +14,7 @@ import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
   parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
 } from '../chain-finality.ts';
-import { addressOf, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
+import { abiEncode, addressOf, eventTopic, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
 import {
@@ -26,7 +26,7 @@ import {
   ETH_MAINNET_CHAIN_ID,
   validEthRpcUrl,
 } from './contracts.ts';
-import { encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
+import { COW_MAX_TTL_SEC, encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
 import type { ApyxApproveTxRecord, ApyxVaultTxKind, ApyxVaultTxRecord, ApyxWalletMode } from './exec-types.ts';
 import { VAULT_RUNTIME_CODE } from './vault-artifact.ts';
 import {
@@ -715,29 +715,38 @@ function cowFilledAmount(value: unknown): bigint {
 
 function cowBlockHeader(value: unknown) {
   const block = value as { number?: unknown; timestamp?: unknown; hash?: unknown } | null;
-  if (!block || typeof block.hash !== 'string' || !HASH_RE.test(block.hash)) throw new Error('核验 CoW 到期订单缺少区块哈希');
+  if (!block || typeof block.hash !== 'string' || !HASH_RE.test(block.hash)) throw new Error('核验 CoW 订单缺少规范区块哈希');
   return { height: parseHexQuantity(block.number, 'block.number'), time: parseHexQuantity(block.timestamp, 'block.timestamp'), hash: block.hash };
 }
 
-/** 到期核对读取最后一个仍可成交的规范区块。GPv2 允许在之后的区块清空 filledAmount。 */
-export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string, atExpiry = false): Promise<bigint> {
+export interface CowFinalizedFill {
+  amount: bigint;
+  coversExpiry: boolean;
+  height: bigint;
+  hash: string;
+}
+
+/** 最终头越过 validTo 后，读最后一个仍可成交的区块。GPv2 允许随后清空 filledAmount。 */
+export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string): Promise<CowFinalizedFill> {
   const call = { to: SETTLEMENT_LOWER, data: encodeCowFilledAmountCall(orderUid) };
   const [chain, result] = unwrap(await rpc.batch([
     { method: 'eth_chainId', params: [] },
-    atExpiry ? { method: 'eth_getBlockByNumber', params: ['latest', false] } : { method: 'eth_call', params: [call, 'latest'] },
+    { method: 'eth_getBlockByNumber', params: ['finalized', false] },
   ]));
   const chainId = parseHexQuantity(chain, 'eth_chainId');
   if (chainId !== ETH_MAINNET_CHAIN_ID) throw new Error(`RPC 链编号为 ${chainId}，非以太坊主网`);
-  if (!atExpiry) return cowFilledAmount(result);
-
   const expiry = BigInt(unpackCowOrderUid(orderUid).validTo);
   let high = cowBlockHeader(result);
-  if (high.time <= expiry) throw new Error('主网 RPC 还未越过 CoW 订单有效期');
+  const readAt = async (block: typeof high, coversExpiry: boolean): Promise<CowFinalizedFill> => ({
+    amount: cowFilledAmount(await rpc.request('eth_call', [call, { blockHash: block.hash, requireCanonical: true }])),
+    coversExpiry, height: block.height, hash: block.hash,
+  });
+  if (high.time <= expiry) return readAt(high, false);
   let low: ReturnType<typeof cowBlockHeader> | null = null;
   // 12 秒时隙仅用于估算初始范围，以相邻区块的实际时间为准。
   for (let i = 0; i < 32; i++) {
     if (low && high.height === low.height + 1n) {
-      return cowFilledAmount(await rpc.request('eth_call', [call, { blockHash: low.hash, requireCanonical: true }]));
+      return readAt(low, true);
     }
     const slots = (high.time - expiry + 11n) / 12n;
     const height: bigint = low ? (low.height + high.height) / 2n : high.height > slots ? high.height - slots : 0n;
@@ -749,6 +758,66 @@ export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: strin
     else low = probe;
   }
   throw new Error('CoW 到期核验达到 32 次查块上限');
+}
+
+/** 恢复孤儿单只在同一规范区块验公钥与 Vault 代次，使用主网 ecrecover 预编译。 */
+export async function verifyCowOrphanApproval(
+  rpc: RpcClient, hash: string, approval: { digest: string; sig: string; epoch: bigint | null }, owner: string, operator: string,
+): Promise<{ recognized: boolean; current: boolean }> {
+  const { digest, sig, epoch } = approval;
+  const v = BigInt('0x' + sig.slice(-2));
+  const s = BigInt('0x' + sig.slice(66, 130));
+  if ((v !== 27n && v !== 28n) || s === 0n || s > 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n) return { recognized: false, current: false };
+  const data = digest + encodeUint256(v) + sig.slice(2, 130);
+  const block = { blockHash: hash, requireCanonical: true };
+  const calls = [{ method: 'eth_call', params: [{ to: '0x0000000000000000000000000000000000000001', data }, block] }];
+  if (epoch !== null) calls.push({ method: 'eth_call', params: [{ to: owner, data: encodeGetVaultStateCall() }, block] });
+  const [address, rawVault] = unwrap(await rpc.batch(calls));
+  if (typeof address !== 'string' || !/^0x0{24}[0-9a-f]{40}$/i.test(address)) return { recognized: false, current: false };
+  const signer = '0x' + address.slice(-40).toLowerCase();
+  if (epoch === null) return { recognized: signer === owner, current: signer === owner };
+  const vault = decodeVaultState(String(rawVault));
+  return { recognized: epoch <= vault.orderEpoch && (signer === vault.operator || signer === operator),
+    current: epoch === vault.orderEpoch && signer === vault.operator && signer === operator };
+}
+
+const COW_TRADE_TOPIC = eventTopic('Trade(address,address,address,uint256,uint256,uint256,bytes)');
+
+/** FOK 在有效期内最多一个 Trade。由最终头或最后有效块反查，单次 getLogs 至多 32 块。 */
+export async function matchesFinalizedCowTrade(
+  rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string },
+  sold: bigint, bought: bigint,
+): Promise<boolean> {
+  const [chain, anchor] = unwrap(await rpc.batch([
+    { method: 'eth_chainId', params: [] }, { method: 'eth_getBlockByNumber', params: [toQuantity(block.height), false] },
+  ]));
+  const canonical = cowBlockHeader(anchor);
+  if (parseHexQuantity(chain, 'eth_chainId') !== ETH_MAINNET_CHAIN_ID || canonical.height !== block.height
+      || canonical.hash.toLowerCase() !== block.hash.toLowerCase()) throw new Error('GPv2 Trade 查询与已核验的主网最终区块不一致');
+  const ownerTopic = abiEncode(['address'], [order.owner]);
+  const data = abiEncode(['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
+    [order.sellToken, order.buyToken, sold, bought, 0n, order.orderUid]);
+  // 主网 PoS 时隙 12 秒，按签名层最长 TTL（600 秒）覆盖整个订单生命周期，包含两端。
+  const span = BigInt(Math.ceil(COW_MAX_TTL_SEC / 12));
+  const first = block.height > span ? block.height - span : 0n;
+  for (let to = block.height; to >= first;) {
+    const from = to - first >= 32n ? to - 31n : first;
+    const logs = await rpc.request('eth_getLogs', [{ address: SETTLEMENT_LOWER, topics: [COW_TRADE_TOPIC, ownerTopic],
+      fromBlock: toQuantity(from), toBlock: toQuantity(to) }]);
+    if (!Array.isArray(logs) || logs.length > 4096) throw new Error('GPv2 Trade 日志响应异常');
+    for (const log of logs) {
+      if (log?.removed !== false || log.address?.toLowerCase() !== SETTLEMENT_LOWER || log.topics?.length !== 2
+          || log.topics[0]?.toLowerCase() !== COW_TRADE_TOPIC || log.topics[1]?.toLowerCase() !== ownerTopic
+          || log.data?.toLowerCase() !== data) continue;
+      const height = parseHexQuantity(log.blockNumber, 'Trade.blockNumber');
+      if (height < from || height > to) throw new Error('GPv2 Trade 日志高度超出最终规范区间');
+      const header = height === block.height ? block : cowBlockHeader(await rpc.request('eth_getBlockByNumber', [toQuantity(height), false]));
+      if (header.height !== height || header.hash.toLowerCase() !== log.blockHash?.toLowerCase()) throw new Error('GPv2 Trade 区块哈希与最终规范链不一致');
+      return true;
+    }
+    to = from - 1n;
+  }
+  return false;
 }
 
 async function estimateEip1559Plan(

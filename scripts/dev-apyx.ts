@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AbiCoder, keccak256, Transaction } from 'ethers';
+import { AbiCoder, keccak256, recoverAddress, Transaction } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
@@ -337,7 +337,7 @@ const devCow: CowClient = {
       partiallyFillable: payload.partiallyFillable, feeAmount: payload.feeAmount, signingScheme: payload.signingScheme,
       sellTokenBalance: payload.sellTokenBalance, buyTokenBalance: payload.buyTokenBalance,
       appDataHash: payload.appDataHash, settlementContract: COW_CONTRACTS.settlement.toLowerCase(),
-      uid: expectedUid, owner: payload.from, receiver: payload.receiver,
+      uid: expectedUid, owner: payload.from, receiver: payload.receiver, signature: payload.signature,
       sellToken: payload.sellToken, buyToken: payload.buyToken,
       sellAmount: payload.sellAmount, buyAmount: payload.buyAmount,
       executedSellAmount: '0', executedBuyAmount: '0', executedSellAmountBeforeFees: '0', executedFeeAmount: '0',
@@ -429,6 +429,10 @@ const devRpc = (): RpcClient => {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === '0x0000000000000000000000000000000000000001') {
+        const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
+        return coder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]);
+      }
       if (to === DEV_VAULT_ADDR) {
         if (sel === SEL_GET_VAULT_STATE) {
           const g = devVaultState.guard;

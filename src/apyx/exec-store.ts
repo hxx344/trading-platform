@@ -89,6 +89,14 @@ export interface ApyxExecConfigState {
   updatedAt: number;
 }
 
+interface CowFillClaim {
+  orderUid: string;
+  executedSellRaw: string;
+  executedBuyRaw: string;
+  updatedAt: number;
+  finalizedBlockHash?: string;
+}
+
 export interface ClaimCowFillResult {
   order: ApyxCowOrderRecord;
   deltaApxRaw: bigint;
@@ -296,6 +304,11 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_cow_orders', 'signing_scheme', "TEXT NOT NULL DEFAULT 'eip712'");
     this.ensureColumn('apyx_cow_orders', 'operator_address', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'vault_epoch', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'finalized_block_hash', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'archive_origin', 'TEXT');
+    // 老版本曾把 OrderBook 的 DuplicatedOrder 写成 rejected，该 UID 可能已经在簿上。
+    this.db.exec("UPDATE apyx_cow_orders SET archive_origin = 'rejected' WHERE mode = 'live' AND status = 'rejected' AND archive_origin IS NULL AND error LIKE '%DuplicatedOrder%'");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_apyx_cow_unverified ON apyx_cow_orders (updated_at, order_uid) WHERE mode = 'live' AND finalized_block_hash IS NULL AND status IN ('canceled', 'expired', 'filled', 'rejected')");
     this.ensureColumn('apyx_positions', 'wallet_mode', "TEXT NOT NULL DEFAULT 'eoa'");
     this.ensureColumn('apyx_positions', 'vault_address', 'TEXT');
     this.ensureColumn('apyx_positions', 'trading_address', 'TEXT');
@@ -649,19 +662,20 @@ export class ApyxExecStore {
     };
   }
 
-  insertCowOrder(rec: ApyxCowOrderInsert): void {
+  insertCowOrder(rec: ApyxCowOrderInsert): boolean {
     const walletMode: ApyxWalletMode = rec.walletMode ?? 'eoa';
     const vaultAddress = rec.vaultAddress ?? null;
     const signingScheme = rec.signingScheme ?? (walletMode === 'vault' ? 'eip1271' : 'eip712');
     const operatorAddress = rec.operatorAddress ?? null;
     const vaultEpoch = rec.vaultEpoch ?? null;
-    this.db.prepare(`
+    const insert = this.db.prepare(`
       INSERT INTO apyx_cow_orders (
         order_uid, mode, wallet_mode, vault_address, signing_scheme, operator_address, vault_epoch,
         side, tier_index, position_id, owner, sell_token, buy_token,
         sell_amount_raw, buy_amount_raw, executed_sell_raw, executed_buy_raw, accounted_apx_raw,
         limit_price_usd, anchor_cr_at_create, discount_pct, valid_to, status, created_at, updated_at, cancel_requested_at, error
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(order_uid) DO NOTHING
     `).run(
       rec.orderUid, rec.mode, walletMode, vaultAddress, signingScheme, operatorAddress, vaultEpoch,
       rec.side, rec.tierIndex, rec.positionId, rec.owner, rec.sellToken, rec.buyToken,
@@ -669,6 +683,7 @@ export class ApyxExecStore {
       rec.limitPriceUsd, rec.anchorCrAtCreate, rec.discountPct, rec.validTo, rec.status, rec.createdAt, rec.updatedAt,
       rec.cancelRequestedAt, rec.error,
     );
+    return insert.changes === 1;
   }
 
   /** 查单与撤单均可能在等待 I/O 时被成交认领赶超，迟到的状态不能改写终态或记账字段。 */
@@ -676,15 +691,61 @@ export class ApyxExecStore {
     this.db.prepare(`
       UPDATE apyx_cow_orders SET status = ?, updated_at = ?, cancel_requested_at = ?, error = ?
       WHERE order_uid = ? AND status IN ('prepared', 'open', 'canceling', 'unknown')
-    `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderUid);
+        AND NOT (status = 'canceling' AND ? IN ('open', 'unknown'))
+    `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderUid, rec.status);
   }
 
-  private saveCowAccounting(rec: ApyxCowOrderRecord): void {
+  /** 每轮只取一批旧归档。已核清的区块哈希与终态一同落盘，重启后从余项继续。 */
+  unverifiedArchivedCowOrders(limit: number): ApyxCowOrderRecord[] {
+    const rows = this.db.prepare(`
+      SELECT o.* FROM apyx_cow_orders o WHERE o.mode = 'live' AND o.finalized_block_hash IS NULL
+        AND o.status IN ('canceled', 'expired', 'filled', 'rejected')
+        AND (o.status <> 'rejected' OR o.archive_origin IS NOT NULL)
+        AND (o.status <> 'filled' OR EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = o.position_id AND p.status NOT IN ('closed', 'attention')))
+      ORDER BY o.updated_at, o.order_uid LIMIT ?
+    `).all(limit);
+    return rows.map(r => this.mapCowOrder(r));
+  }
+
+  flagReportedRejectedCowOrder(uid: string): void {
+    this.db.prepare("UPDATE apyx_cow_orders SET archive_origin = 'rejected' WHERE order_uid = ? AND status = 'rejected' AND archive_origin IS NULL AND finalized_block_hash IS NULL").run(uid);
+  }
+
+  resumeArchivedCowOrder(order: ApyxCowOrderRecord, now: number): void {
+    this.db.prepare(`UPDATE apyx_cow_orders SET archive_origin = status, status = 'canceling', cancel_requested_at = NULL,
+      updated_at = ?, error = '旧归档缺少最终链证明，恢复跟踪并核实撤单' WHERE order_uid = ? AND status = ?
+      AND finalized_block_hash IS NULL`).run(now, order.orderUid, order.status);
+  }
+
+  wasArchivedCowOrder(uid: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM apyx_cow_orders WHERE order_uid = ? AND archive_origin IS NOT NULL').get(uid);
+  }
+
+  hasFinalizedBuyFill(positionId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live' AND status = 'filled' AND finalized_block_hash IS NOT NULL LIMIT 1").get(positionId);
+  }
+
+  hasUnverifiedPositionFill(positionId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live' AND status = 'filled' AND finalized_block_hash IS NULL LIMIT 1").get(positionId);
+  }
+
+  deferArchivedCowOrder(order: ApyxCowOrderRecord, now: number, reason: string): boolean {
+    const result = this.db.prepare(`UPDATE apyx_cow_orders SET updated_at = ?, error = ? WHERE order_uid = ?
+      AND status = ? AND finalized_block_hash IS NULL`).run(now, reason, order.orderUid, order.status);
+    return result.changes > 0;
+  }
+
+  confirmCowArchive(order: ApyxCowOrderRecord, status: 'canceled' | 'expired' | 'filled', hash: string, now: number): void {
+    this.db.prepare(`UPDATE apyx_cow_orders SET status = ?, finalized_block_hash = ?, updated_at = ?, error = NULL
+      WHERE order_uid = ? AND status = ?`).run(status, hash, now, order.orderUid, order.status);
+  }
+
+  private saveCowAccounting(rec: ApyxCowOrderRecord, finalizedBlockHash?: string): void {
     this.db.prepare(`
       UPDATE apyx_cow_orders SET status = ?, executed_sell_raw = ?, executed_buy_raw = ?, accounted_apx_raw = ?,
-          position_id = ?, updated_at = ?, error = ? WHERE order_uid = ?
+          position_id = ?, updated_at = ?, error = ?, finalized_block_hash = COALESCE(?, finalized_block_hash) WHERE order_uid = ?
     `).run(rec.status, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
-      rec.positionId, rec.updatedAt, rec.error, rec.orderUid);
+      rec.positionId, rec.updatedAt, rec.error, finalizedBlockHash ?? null, rec.orderUid);
   }
 
   getCowOrder(orderUid: string): ApyxCowOrderRecord | null {
@@ -726,7 +787,7 @@ export class ApyxExecStore {
   }
 
   /** 买卖两侧在同一事务中认领整笔 FOK 和写入仓位。重复或迟到的回报不能补写差额。 */
-  private claimCowFill(params: { orderUid: string; executedSellRaw: string; executedBuyRaw: string; updatedAt: number }, side: CowOrderSide): ClaimCowFillResult | null {
+  private claimCowFill(params: CowFillClaim, side: CowOrderSide): ClaimCowFillResult | null {
     const order = this.getCowOrder(params.orderUid);
     if (!order || !isTrackingCowStatus(order.status)) return null;
     const sold = BigInt(params.executedSellRaw);
@@ -738,13 +799,11 @@ export class ApyxExecStore {
     const deltaApxRaw = side === 'buy_apx' ? bought : sold;
     const filled: ApyxCowOrderRecord = { ...order, status: 'filled', executedSellRaw: sold.toString(), executedBuyRaw: bought.toString(),
       accountedApxRaw: deltaApxRaw.toString(), updatedAt: params.updatedAt, error: null };
-    this.saveCowAccounting(filled);
+    this.saveCowAccounting(filled, params.finalizedBlockHash);
     return { order: filled, deltaApxRaw, deltaUsdcRaw: side === 'buy_apx' ? sold : bought };
   }
 
-  claimBuyFillAndOpenPosition(params: {
-    orderUid: string; executedSellRaw: string; executedBuyRaw: string; updatedAt: number; positionId: string; hedgeRatio: number;
-  }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
+  claimBuyFillAndOpenPosition(params: CowFillClaim & { positionId: string; hedgeRatio: number }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
     return this.tx(() => {
       const claim = this.claimCowFill(params, 'buy_apx');
       if (!claim) return null;
@@ -789,12 +848,7 @@ export class ApyxExecStore {
   /**
    * 单事务原子认领卖单成交并累计持仓已卖量与回笼 USDC。
    */
-  claimSellFillAndRecordExit(params: {
-    orderUid: string;
-    executedSellRaw: string;
-    executedBuyRaw: string;
-    updatedAt: number;
-  }): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
+  claimSellFillAndRecordExit(params: CowFillClaim): (ClaimCowFillResult & { position: ApyxPositionRecord }) | null {
     return this.tx(() => {
       const claim = this.claimCowFill(params, 'sell_apx');
       if (!claim) return null;

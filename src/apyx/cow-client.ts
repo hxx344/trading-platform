@@ -9,6 +9,8 @@ import {
 } from './cow-eip712.ts';
 import type { ApyxCowOrderRecord } from './exec-types.ts';
 import type { FetchImpl } from './rpc.ts';
+import { hexOf } from '../mev/codec.ts';
+import { computeVaultOrderApprovalDigest, encodeVaultEip1271Signature } from './vault-deploy.ts';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_COW_BYTES = 2 * 1024 * 1024;
@@ -34,6 +36,7 @@ export interface CowRemoteOrder {
   partiallyFillable: boolean;
   feeAmount: string;
   signingScheme: string;
+  signature?: string;
   sellTokenBalance: string;
   buyTokenBalance: string;
   settlementContract: string;
@@ -136,6 +139,7 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
     kind: rec.kind,
     partiallyFillable: rec.partiallyFillable,
     signingScheme: rec.signingScheme,
+    signature: typeof rec.signature === 'string' ? rec.signature.toLowerCase() : undefined,
     sellTokenBalance: rec.sellTokenBalance ?? 'erc20',
     buyTokenBalance: rec.buyTokenBalance ?? 'erc20',
     settlementContract,
@@ -144,6 +148,21 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
     status,
     creationDate: typeof rec.creationDate === 'string' ? rec.creationDate : null,
   };
+}
+
+/** 提取 EOA 签名或核对完整的 Vault 证书编码，返回其签署的域摘要及代次。 */
+export function apyxCowApproval(remote: CowRemoteOrder) {
+  const digest = unpackCowOrderUid(remote.uid).orderDigest;
+  const sig = remote.signature?.toLowerCase() ?? '';
+  if (remote.signingScheme === 'eip712' && /^0x[0-9a-f]{130}$/.test(sig)) return { digest, sig, epoch: null };
+  if (remote.signingScheme === 'eip1271' && /^0x[0-9a-f]{1152}$/.test(sig)) {
+    const epoch = BigInt('0x' + sig.slice(2 + 12 * 64, 2 + 13 * 64));
+    const operatorSig = '0x' + sig.slice(2 + 15 * 64, 2 + 15 * 64 + 130);
+    const expected = encodeVaultEip1271Signature({ sellToken: remote.sellToken, buyToken: remote.buyToken, receiver: remote.owner,
+      sellAmount: BigInt(remote.sellAmount), buyAmount: BigInt(remote.buyAmount), validTo: remote.validTo, appData: remote.appDataHash }, epoch, operatorSig);
+    if (epoch > 0n && sig === expected) return { digest: hexOf(computeVaultOrderApprovalDigest(remote.owner, digest, epoch)), sig: operatorSig, epoch };
+  }
+  throw new CowApiError('uncertain', 'CoW 签名字节、Vault 证书条款或 epoch 无法核实');
 }
 
 /** 历史核对不重新执行签单时的 TTL 检查；有效期和显式 receiver 均已签入 UID。 */
@@ -167,6 +186,9 @@ export function verifyApyxCowOrder(
   const digest = computeCowOrderDigest(hashCowOrderStruct({ ...remote, receiver: wallet, sellAmount, buyAmount }));
   if (remote.uid !== packCowOrderUid(digest, wallet, remote.validTo)) {
     throw new CowApiError('uncertain', 'CoW 回报签名字段与订单 UID 摘要不一致');
+  }
+  if (local?.walletMode === 'vault' && local.vaultEpoch !== null && apyxCowApproval(remote).epoch?.toString() !== local.vaultEpoch) {
+    throw new CowApiError('uncertain', 'CoW 回报 Vault 签名 epoch 与本地下单意图不一致');
   }
   if (local && (remote.uid !== local.orderUid || remote.validTo !== local.validTo || local.mode !== 'live'
       || local.signingScheme !== scheme || (local.walletMode === 'vault' && local.vaultAddress?.toLowerCase() !== wallet)
@@ -247,6 +269,9 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
     if (!response.ok) {
       const errInfo = await readErrorBody(response, reqSignal);
       const suffix = [errInfo.errorType, errInfo.description].filter(Boolean).join(': ');
+      if (method === 'POST' && errInfo.errorType === 'DuplicatedOrder') {
+        throw new CowApiError('uncertain', 'CoW 相同 UID 的订单已经存在，等待核单（DuplicatedOrder）', { httpStatus: response.status, errorType: errInfo.errorType });
+      }
       if (response.status === 429) {
         throw new CowApiError('rate_limited', `CoW API 限流（HTTP 429）${suffix ? ` ${suffix}` : ''}`, { httpStatus: 429, errorType: errInfo.errorType });
       }

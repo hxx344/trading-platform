@@ -201,6 +201,20 @@ jobs:
       - run: npm test
         env:
           TEST_SHARD: ${{ matrix.shard }}/8
+      - name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
+        if: matrix.shard == 1
+        env:
+          TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
+        run: |
+          export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
+          "$CHROME_PATH" --version
+          npm run test:web-browser
+      - uses: actions/upload-artifact@v4
+        if: matrix.shard == 1 && !cancelled()
+        with:
+          name: web-loading-baseline
+          path: ${{ runner.temp }}/web-loading-baseline.json
+          if-no-files-found: ignore
 
   # The second server's watchdog (docs/watch.md) installed on a real systemd: units, sandbox, alert round, upgrade, uninstall.
   watch:

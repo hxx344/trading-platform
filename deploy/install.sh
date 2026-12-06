@@ -267,13 +267,15 @@ stop_unrestored_dex() {
 restore_import() {
   ((restore_failed == 0)) || return 1
   [[ -n "$import_backup" || "$dex_keys_applied" == 1 ]] || return 0
-  local name index manifest failed=()
+  local name index manifest metadata failed=()
   if [[ -n "$import_backup" ]]; then
     manifest="$import_backup/.files"
-    if ((${#config_backup_names[@]} == 0)) || [[ ! -f "$manifest" || -L "$manifest" ||
-        "$(stat -c '%u:%a:%h' -- "$manifest")" != "$(id -u):600:1" ]] ||
-        ! cmp -s -- "$manifest" <(printf '%s\n' "${config_backup_names[@]}"); then
-      failed+=('备份清单缺失、读取失败或与本次原件不一致')
+    if ((${#config_backup_names[@]} == 0)) || [[ ! -f "$manifest" || -L "$manifest" ]]; then
+      failed+=('备份清单缺失、类型错误或本次原件列表为空')
+    elif ! metadata=$(stat -c '%u:%a:%h' -- "$manifest") || [[ $metadata != "$(id -u):600:1" ]]; then
+      failed+=("备份清单的属主、权限或链接数异常（${metadata:-无法读取}）")
+    elif ! cmp -s -- "$manifest" <(printf '%s\n' "${config_backup_names[@]}"); then
+      failed+=('备份清单读取失败或与本次原件不一致')
     fi
     for index in "${!config_backup_names[@]}"; do
       name=${config_backup_names[index]}
@@ -903,7 +905,8 @@ select_managed_secret
 ensure_backup_dir() {
   if [[ -z "$backup_dir" ]]; then
     backup_dir=$(mktemp -d "$APP_DIR/.config-recovery.XXXXXXXX") || fail '无法创建私有配置恢复目录'
-    (umask 077; : >"$backup_dir/.files") || fail '无法建立私有配置备份清单'
+    # A default ACL replaces the process umask when the shell creates a file; request the mode explicitly.
+    install -m 600 /dev/null "$backup_dir/.files" || fail '无法建立私有配置备份清单'
   fi
 }
 backup_names() {
@@ -1136,7 +1139,8 @@ if [[ -f "$CONF_DIR/config.json" ]]; then
     password_stage=$(mktemp -d "$CONF_DIR/.password-check.XXXXXXXX") || fail '无法准备密码检查目录'
     as_root_dir "$password_stage" 750 root "$SERVICE_USER"
     ln -s -- ../config.json "$password_stage/config.json"
-    (umask 077; printf '%s\n' "$password_hash" >"$password_stage/login-password") || fail '无法写入候选登录密码'
+    install -m 600 /dev/null "$password_stage/login-password" || fail '无法建立私有候选密码文件'
+    printf '%s\n' "$password_hash" >"$password_stage/login-password" || fail '无法写入候选登录密码'
     [[ "$TEST_MODE" == 1 ]] || chown "$SERVICE_USER:$SERVICE_USER" "$password_stage/login-password"
     changes+=('登录密码（已打开的页面须重新登录，只读接口令牌已全部吊销）')
   fi

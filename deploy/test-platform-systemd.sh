@@ -1015,6 +1015,10 @@ UNIT
   [[ $(readonly_status after) == 200 && $(readonly_status before) == 401 ]]
 
   # Clear every ExecStartPre as an old override can do. The real ExecStart guard must block both candidate and fallback.
+  # A default ACL on the deployment and configuration directories must still permit restoring a private 0600 manifest.
+  getfacl --absolute-names "$app" "$conf" >"$fixture/password-dirs.acl"
+  setfacl -m d:u::rwx,d:g::r-x,d:o::--- "$app" "$conf"
+  saved_password=$(sha256sum -- "$conf/login-password")
   cat >"$unitdir/$service.service.d/99-ci-password-missing.conf" <<UNIT
 [Service]
 Restart=no
@@ -1024,9 +1028,12 @@ ExecStopPost=/bin/sh -ec 'echo fixture > "$data/read-token.json"'
 UNIT
   systemctl daemon-reload
   if printf 'fixture-password-second\n' | bash "$root/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1; then exit 1; fi
+  grep -Fq '已恢复设置密码前的配置文件' "$fixture/out"
+  [[ $(sha256sum -- "$conf/login-password") == "$saved_password" && $(stat -c %a "$conf/login-password") == 600 ]]
   [[ $(wc -l <"$data/ci-password-starts") == 2 && -f $app/.revoking-read-tokens && -f $data/.read-token-start-pending ]]
   [[ $(systemctl show -p MainPID --value "$service") == 0 && $(systemctl show -p ActiveState --value "$service") == inactive ]]
   [[ $(readonly_status after || true) != 200 ]]
+  setfacl --restore="$fixture/password-dirs.acl"
   rm -- "$unitdir/$service.service.d/99-ci-password-missing.conf"
   systemctl daemon-reload
   bash "$root/deploy/install.sh" >"$fixture/out" 2>&1

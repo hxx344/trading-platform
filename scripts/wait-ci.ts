@@ -108,7 +108,7 @@ export function githubReads(request: typeof fetch, api: string, repo: string, sh
 export type WaitOptions = {
   read: () => Promise<Run[]>;
   signalJobs: (run: Run) => Promise<Map<string, boolean>>;
-  releasePins: () => string[];
+  releasePins: () => Promise<string[]>;
   tag: string;
   releaseCreatedAt: () => Promise<number>;
   sleep: (ms: number) => Promise<void>;
@@ -158,8 +158,8 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       }
       if (state === 'passed' && replacement) {
         let pins: string[];
-        try { pins = options.releasePins(); }
-        catch { log('无法从发布提交的历史核实固定 Node 版本'); return { ok: false, reason: 'unreadable', runs }; }
+        try { pins = await options.releasePins(); }
+        catch (error) { log(`无法核实正式发布的固定 Node 版本：${(error as Error).message}`); return { ok: false, reason: 'unreadable', runs }; }
         const [required, checked] = await Promise.all([main ? options.signalJobs(main) : new Map<string, boolean>(), options.signalJobs(replacement)]);
         const versions = new Set([...pins, ...required.keys()]);
         if (!versions.size || [...checked.values()].some(passed => !passed) || [...versions].some(version => !checked.get(version))) {
@@ -191,7 +191,7 @@ if (import.meta.main) {
     process.stderr.write('需要 GITHUB_REPOSITORY（owner/name）、GITHUB_SHA（40 位）与 GITHUB_TOKEN\n');
     process.exit(2);
   }
-  const result = await waitForCi({ ...githubReads(fetch, api, repo, sha, token, ref, process.env.GITHUB_RUN_ID ?? ''), tag: ref, releasePins: () => releaseNodePins(sha),
+  const result = await waitForCi({ ...githubReads(fetch, api, repo, sha, token, ref, process.env.GITHUB_RUN_ID ?? ''), tag: ref, releasePins: () => releaseNodePins(sha, { api, repo, token }),
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), now: () => performance.now(), log: line => process.stdout.write(`${line}\n`) });
   const list = result.runs.map(run => `${run.id}/${run.attempt} ${run.event} ${run.branch} ${run.status} ${run.conclusion ?? '-'}`).join('；') || '无';
   const retry = '之后重跑本次发布运行里失败的任务。';

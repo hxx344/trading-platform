@@ -32,7 +32,7 @@ function scripted(polls: Array<Run[] | Error>, releaseTime = epoch + 10) {
     options: {
       read: async () => { const poll = polls[Math.min(reads++, polls.length - 1)]; if (poll instanceof Error) throw poll; return poll; },
       signalJobs: async (_run: Run) => new Map([['24.15.0', true], ['24.22.1', true]]),
-      releasePins: () => ['24.15.0', '24.22.1'],
+      releasePins: async () => ['24.15.0', '24.22.1'],
       tag, releaseCreatedAt: async () => releaseTime,
       sleep: async (ms: number) => { clock += ms; },
       now: () => clock,
@@ -187,7 +187,7 @@ test('发布门禁：标签手动补验须实际跑完同一提交主线矩阵�
   assert.equal((await waitForCi(options)).ok, false);
 });
 
-test('标签无主线矩阵时从上一正式版本取固定版，缺老版或缺版本证据均拒绝', async t => {
+test('标签无主线矩阵且上个标签发布失败时，须覆盖已公开版本和候选版，无法核实则拒绝', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'signal-pins-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
@@ -199,17 +199,37 @@ test('标签无主线矩阵时从上一正式版本取固定版，缺老版或�
     git('add', 'deploy/install.sh'); git('commit', '-qm', 'pin');
   };
   commit('24.15.0'); git('tag', 'v1.0.0');
-  commit('24.22.1'); git('commit', '--allow-empty', '-qm', 'release'); git('tag', 'v1.1.0');
+  commit('24.22.1'); git('tag', 'v1.0.1'); // The upgrade was tagged but its release workflow failed.
+  git('commit', '--allow-empty', '-qm', 'release'); git('tag', 'v1.1.0');
   const head = git('rev-parse', 'HEAD');
-  assert.deepEqual(releaseNodePins(head, dir), ['24.15.0', '24.22.1']);
-  const manual = run('workflow_dispatch', 'completed', 'success', 12, { branch: tag });
+  const released = { id: 1, tag_name: 'v1.0.0', draft: false, prerelease: false, published_at: new Date(epoch).toISOString() };
+  const records = new Map<string, () => Response>([['v1.0.0', () => Response.json(released)]]);
+  const seen: string[] = [];
+  const fetcher: typeof fetch = async url => {
+    const match = /^https:\/\/api\.example\/repos\/fixture\/repo\/releases\/tags\/(v[\d.]+)$/.exec(String(url));
+    assert.ok(match); seen.push(match[1]!);
+    return records.get(match[1]!)?.() ?? new Response(null, { status: 404 });
+  };
+  const pins = () => releaseNodePins(head, { cwd: dir, repo: 'fixture/repo', api: 'https://api.example', token: 'fixture', fetcher });
+  assert.deepEqual(await pins(), ['24.15.0', '24.22.1']);
+  assert.deepEqual(seen, ['v1.0.1', 'v1.0.0']);
+  const manual = run('workflow_dispatch', 'completed', 'success', 12, { branch: 'v1.1.0' });
   const { options } = scripted([[manual]], epoch - 100);
-  options.releasePins = () => releaseNodePins(head, dir);
+  options.tag = 'v1.1.0'; options.releasePins = pins;
   options.signalJobs = async () => new Map([['24.22.1', true]]);
   assert.equal((await waitForCi(options)).reason, 'failed');
   options.signalJobs = async () => new Map([['24.15.0', true], ['24.22.1', true]]);
   assert.equal((await waitForCi(options)).reason, 'passed');
-  git('tag', '-d', 'v1.0.0');
+  for (const flags of [{ draft: true, published_at: null }, { prerelease: true }]) {
+    records.set('v1.0.1', () => Response.json({ ...released, tag_name: 'v1.0.1', ...flags }));
+    assert.deepEqual(await pins(), ['24.15.0', '24.22.1']);
+  }
+  for (const reply of [() => new Response(null, { status: 503 }), () => Response.json(released),
+    () => Response.json({ ...released, tag_name: 'v1.0.1', published_at: null })]) {
+    records.set('v1.0.1', reply);
+    assert.equal((await waitForCi(options)).reason, 'unreadable');
+  }
+  records.clear();
   assert.equal((await waitForCi(options)).reason, 'unreadable');
 });
 

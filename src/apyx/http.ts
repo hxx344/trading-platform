@@ -188,7 +188,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       },
 
       // ---- CoW 执行与对冲（仅网页登录会话） ----
-      execRoute('GET', `${EXEC_BASE}/state`, exec => ok(exec.stateView())),
+      execRoute('GET', `${EXEC_BASE}/state`, exec => ok(exec.stateView({ touch: true }))),
       execRoute('GET', `${EXEC_BASE}/history`, (exec, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
         return ok(exec.historyView({

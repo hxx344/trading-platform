@@ -37,6 +37,7 @@ test('ABI_SELECTORS 与 ethers.id 逐字节一致', () => {
     aggregate3: 'aggregate3((address,bool,bytes)[])',
     getBlockNumber: 'getBlockNumber()',
     getCurrentBlockTimestamp: 'getCurrentBlockTimestamp()',
+    getEthBalance: 'getEthBalance(address)',
   };
   for (const [key, sig] of Object.entries(expected)) {
     const actual = ABI_SELECTORS[key as keyof typeof ABI_SELECTORS];

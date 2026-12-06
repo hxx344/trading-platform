@@ -18,6 +18,7 @@ export const ABI_SELECTORS = {
   aggregate3: '0x82ad56cb',
   getBlockNumber: '0x42cbb15c',
   getCurrentBlockTimestamp: '0x0f28c97d',
+  getEthBalance: '0x4d2301cc',
 } as const;
 
 const MASK_256 = (1n << 256n) - 1n;

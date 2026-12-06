@@ -335,3 +335,16 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 保留原部署暂存时，满五分钟可用新请求编号按同一 nonce 加价至少 25%。执行器用原费用核对部署哈希，并核实 Owner、Operator 和护栏。原请求编号只查询已有回执。节点明确拒绝加价时，原候选继续有效。广播结果不明时，以本地签名哈希跟踪。
 
 升级从 v0.196.0 的暂存和旧部署回执恢复占号。完整旧快照可恢复 Operator 和 nonce，原部署参数须与签名哈希吻合后才能用于加价。若广播期间删掉暂存，旧回执可能只剩原哈希。每次签名前会按原哈希查询，核对签名交易、主网部署参数、Operator 和 nonce。原请求摘要能确认账户归属时，仅该 Operator 需要等待。发送者仍未知时，相关签发继续暂停；切换到可读取原交易的节点并重试后会自动核对。[合入与回滚记录](reviews/2026-12-06-apyx-vault-audit-integration.md)
+
+### 8.9 以太坊主网 RPC 降耗优化（Multicall3 合并与状态感知轮询，R3，回滚版本 `v0.196.2`）
+
+- **风险定级与回滚**：**R3（高风险）** — 调整实盘执行前的链上钱包/金库状态读取封装、轮询节奏与 Vault `validTo` 块时间外推；不改任何数据库结构、配置文件、钱包文件格式、合约字节码、`web/` 页面或安装脚本，仅归属 `executor` 组件。**回滚版本**：**`v0.196.2`**（`sudo bash install.sh --version v0.196.2`，零迁移无损回退）。
+- **用户可见变化**：不改变页面交互与发单/撤单/对冲速度（CoW 查单与挂单同步仍保持 5 秒活跃节拍，退出卖单前仍即时强刷），将 24×7 实盘 Vault 模式的 Alchemy 主网 RPC 月消耗从约 132.7M CU 降至约 8.6M CU（降幅 >93%），停机待机与观察模式降至约 0.57M CU/月，适配 44.4M CU/月等中小额度节点。
+- **核心做法**：
+  - **Multicall3 同块原子合并（`src/apyx/abi.ts`、`src/apyx/wallet.ts`）**：新增 `ABI_SELECTORS.getEthBalance`（`0x4d2301cc`）；`readOnchainWalletState` 合并为 3 条 JSON-RPC batch（`eth_chainId`、`eth_getTransactionCount`、Multicall3 `aggregate3` 7 项核心读取，46 CU）；`readOnchainVaultWalletState` 合并为 4 条 JSON-RPC batch（上述 3 条 + 保留每次 `eth_getCode` 字节码强校验，66 CU），其中 `getVaultState`、`vault.getEthBalance`、`CR_ORACLE.latestRoundData` 设 `allowFailure: true` 隔离容错，且先核验 `chainId === 1` 再解包 Multicall 结果。
+  - **状态感知轮询与事件驱动强刷（`src/apyx/exec-engine.ts`、`src/apyx/http.ts`、`src/service/apyx.ts`）**：
+    - 钱包/金库轮询间隔：首帧未就绪 / 缺 Gas 冻结恢复 / 在途链上交易 **15 秒**；实盘运行或存在实盘未结单/持仓 **20 秒**；页面查看活跃（`GET /api/apyx/exec/state` 传 `{ touch: true }`，120 秒 TTL）**30 秒**；无人看页待机与观察模式 **5 分钟**。
+    - 暂存未部署金库：`isHighFreqNeeded()` 仅在 `setup.deploy` 已广播时返回 `true`；`staged` 按 30 秒/5 分钟节流，`deploying` 跳过 `eth_estimateGas` 仅调用单次 `readOnchainVaultWalletState` 按 12 秒核验并同步更新 `vaultSetupStatus`；`ensureStagedSetupOnDisk`（L207）保留在节流门控前每拍执行；仅 `codeReadOk` 为真时清空 `vaultSetupRpcError`。
+    - 强刷事件与单飞隔离：保留启动/录入/切 RPC/交易确认/退出卖单前强刷；实盘启动（`start('live')`）强制校验最新链上读取成功无报错（fail-closed）；退出卖单继续按 `refreshWalletOnchainState` 返回的本次链上快照签发并在账户复核后校验 `onchainWallet` 未被更新快照替换；`reconcileTrackingCowOrders` 与 `runRecoverOnBoot` 在整轮对冲/平空循环结束后统一尾随 1 次强刷（不阻塞多档并发成交的 Binance 紧急对冲）；Vault CoW 拒单且 `inspectOrder` 判无效后（5 秒冷却）立即强刷并中断本轮后续档位循环（防绕过 `checkRiskAndMaybeHalt` 与 `BigInt(null)`）；`exec.refreshOnchainNow` 内置按 `walletEpoch` 隔离的 10 秒冷却、单飞复用（底层仅绑定 `ioStopCtrl.signal`，对 HTTP 调用方按 `untilAborted` 脱钩取消）并与 `POST /api/apyx/refresh` 联动；钱包与暂存金库轮询分别维护已落地高水位 `walletPollAppliedSeq` 与单调 `vaultSetupPollSeq`（部署广播与拒收退回时主动失效旧单飞）丢弃迟到旧响应且不误弃先发先回的最新响应（L049/L089），手动强制刷新不重复累计 `vaultSetupMissingCount`（L093）。
+  - **块时间外推与陈旧钱包门禁**：`computeValidToSec` 按采样偏差 `checkedSec - blockSec` 与有界 `elapsedSec <= 120s` 外推当前链上块时间并守住 `COW_MIN_TTL_SEC`（60 秒）底线；`checkRiskAndMaybeHalt` 新增轮询间隙 `maxOracleStaleSec` 内存实时复核与自定义执行 RPC 持续失败+缓存超期（`max(maxRpcStaleSec, 60s)`）fail-closed 拦单。
+- **本次不做**：不缓存跳过 `eth_getCode`（优先保障每次读取的字节码强校验）、不改动 `ApyxFeed` 行情快照与 `eth_getLogs` 砸盘扫描节奏、不改前端页面与 SQLite 结构。

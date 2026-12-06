@@ -10,6 +10,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AbiCoder, getCreateAddress, id, Interface, recoverAddress, toQuantity, Transaction, Wallet } from 'ethers';
 import { compile, VAULT_MOCKS_SOURCE, VAULT_SOURCE } from '../scripts/apyx-compile.ts';
+import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import {
   APYX_CONTRACTS,
   APYX_REFERENCE,
@@ -50,6 +51,7 @@ import {
   readApyxVaultSetup,
   readOnchainCowFilledAmount,
   readOnchainVaultWalletState,
+  readOnchainWalletState,
   signVaultDeployment,
   VAULT_DEPLOY_REDEPLOY_AFTER_MS,
   writeApyxVaultSetup,
@@ -173,6 +175,56 @@ function logsForBlock(logs: ReturnType<typeof tradeLog>[], filter: { fromBlock?:
     : Number(log.blockNumber) >= Number(filter.fromBlock) && Number(log.blockNumber) <= Number(filter.toBlock));
 }
 
+const MULTICALL3_IFACE = new Interface([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[])',
+  'function getBlockNumber() view returns (uint256)',
+  'function getCurrentBlockTimestamp() view returns (uint256)',
+  'function getEthBalance(address addr) view returns (uint256)',
+]);
+
+function executeMockAggregate3(
+  data: string,
+  opts: {
+    blockNumber: bigint;
+    blockTimestamp: bigint;
+    getEthBalance: (addr: string) => bigint;
+    callSub: (target: string, callData: string) => { ok: boolean; result: string };
+  },
+): string {
+  const [calls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', data) as unknown as [
+    Array<{ target: string; allowFailure: boolean; callData: string }>,
+  ];
+  const coder = AbiCoder.defaultAbiCoder();
+  const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+  const results: Array<{ success: boolean; returnData: string }> = [];
+  for (const c of calls) {
+    const target = c.target.toLowerCase();
+    const subData = c.callData.toLowerCase();
+    if (target === mcAddr) {
+      const sel = subData.slice(0, 10);
+      if (sel === ABI_SELECTORS.getBlockNumber) {
+        results.push({ success: true, returnData: coder.encode(['uint256'], [opts.blockNumber]) });
+        continue;
+      }
+      if (sel === ABI_SELECTORS.getCurrentBlockTimestamp) {
+        results.push({ success: true, returnData: coder.encode(['uint256'], [opts.blockTimestamp]) });
+        continue;
+      }
+      if (sel === ABI_SELECTORS.getEthBalance) {
+        const [addr] = MULTICALL3_IFACE.decodeFunctionData('getEthBalance', subData) as unknown as [string];
+        results.push({ success: true, returnData: coder.encode(['uint256'], [opts.getEthBalance(addr.toLowerCase())]) });
+        continue;
+      }
+    }
+    const r = opts.callSub(target, subData);
+    if (!r.ok && !c.allowFailure) {
+      throw new RpcError(-32000, 'Multicall3: call failed', undefined);
+    }
+    results.push({ success: r.ok, returnData: r.ok ? r.result : '0x' });
+  }
+  return MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [results]);
+}
+
 function makeFakeRpc(state: {
   chainId?: bigint;
   ethWei?: bigint;
@@ -237,6 +289,17 @@ function makeFakeRpc(state: {
     if (method === 'eth_call') {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
+      if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+        return executeMockAggregate3(callObj.data, {
+          blockNumber: 0x17d7840n,
+          blockTimestamp: BigInt(state.blockTime?.() ?? 1_800_000_000),
+          getEthBalance: () => state.ethWei ?? 100_000_000_000_000_000n,
+          callSub: (subTo, subData) => ({
+            ok: true,
+            result: String(handle('eth_call', [{ to: subTo, data: subData }, 'latest'])),
+          }),
+        });
+      }
       const sel = callObj.data.slice(0, 10).toLowerCase();
       if (to === historyAddress) return state.historySupported === false ? '0x' : fakeBlockHash(Number(callObj.data));
       if (to === '0x0000000000000000000000000000000000000001') {
@@ -3106,6 +3169,7 @@ async function createVmVaultWorld(options: {
   await putCodeAt(APYX_CONTRACTS.crOracle, 'MockChainlinkCrOracle');
   await putCodeAt(COW_CONTRACTS.vaultRelayer, 'MockVaultRelayer');
   await putCodeAt(COW_CONTRACTS.settlement, 'MockGPv2Settlement');
+  await putCodeAt(APYX_CONTRACTS.multicall3, 'MockMulticall3');
 
   const setEthBalance = async (addr: string, wei: bigint) => {
     const a = execVmUtil.createAddressFromString(addr);
@@ -3374,6 +3438,14 @@ async function createVmVaultWorld(options: {
     },
     async setVaultOperator(op: string) {
       await callVm(options.ownerAddr, vaultAddress, encodeSetOperatorCall(op));
+    },
+    async bumpOrderEpoch() {
+      const res = await callVm(options.ownerAddr, vaultAddress, vaultIface.encodeFunctionData('bumpOrderEpoch'));
+      assert.ok(res.ok, 'owner bumpOrderEpoch');
+    },
+    async pauseVault() {
+      const res = await callVm(options.ownerAddr, vaultAddress, vaultIface.encodeFunctionData('pause'));
+      assert.ok(res.ok, 'owner pause');
     },
     async verifyOrderOnVault(order: {
       sellToken: string; buyToken: string; receiver: string; sellAmount: bigint; buyAmount: bigint; validTo: number; signature: string;
@@ -4206,6 +4278,8 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     assert.equal(engine.stateView().liveReady, false);
     assert.equal(cow.postCalls, 3, '预言机超合约陈旧上限时绝不挂新单');
 
+    now += 20_000;
+    nowSec = Math.floor(now / 1000);
     await world.updateOracleCr(102_000_000n, nowSec); // > maxOracleCr (100_000_000)
     await engine.tick();
     assert.equal(engine.stateView().wallet.vault?.oracleValid, false);
@@ -4432,7 +4506,8 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
       return world.rpc.request(method, params, timeoutMs);
     },
     async batch(calls, timeoutMs) {
-      if (hideVaultBalance && calls.some(c => c.method === 'eth_getBalance')) {
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      if (hideVaultBalance && calls.some(c => c.method === 'eth_getBalance' || (c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr))) {
         throw new Error('temporary rpc outage');
       }
       const mapped = new Array<RpcOutcome>(calls.length);
@@ -4720,22 +4795,28 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
     // 先仅打 1 wei（<< minEthGas），绝不可解除冻结
     hideVaultBalance = false;
     await world.setOperatorEthWei(1n);
-    await engine.tick(); // 同一时钟 now 未推进 >= 15s，且强制刷新应读到 ethWei=1 并继续保持 blocker
+    now += 15_000;
+    await engine.tick(); // 缺 Gas 失败态按 15s 快速窗口刷新，读到 ethWei=1 仍继续保持 blocker
     assert.ok(engine.stateView().liveBlockers.some(b => b.includes('撤单因 Operator ETH')), '1 wei 尘埃绝不得解除 Vault ETH 失败冻结');
-    // 补足 1 ETH 后同时间戳跑一拍即可强刷并解除该失败冻结
+    // 补足 1 ETH 后满 15s 快速恢复窗口即可刷新并解除该失败冻结
     await world.setOperatorEthWei(10n ** 18n);
+    now += 15_000;
     await engine.tick();
-    assert.equal(engine.stateView().liveBlockers.some(b => b.includes('撤单因 Operator ETH')), false, '补充足额 ETH 后 fail-state tick 不等 15s 应立即强刷并解除冻结');
+    assert.equal(engine.stateView().liveBlockers.some(b => b.includes('撤单因 Operator ETH')), false, '补充足额 ETH 后满 15s 快速恢复窗口应刷新并解除冻结');
 
-    // 验证 status='running' 时即使不推进时钟 (< WALLET_STATE_POLL_MS) 也强制刷新钱包链上余额
+    // 验证 status='running' 时 20s 内复用缓存省 RPC，满 20s 自动刷新链上余额
     engine.store.updateCowOrder({ ...engine.store.getCowOrder(fakeNoBalOrderUid)!, status: 'canceled', updatedAt: now });
     await engine.start({
       requestId: 'r2-live-poll', mode: 'live', expectedRevision: 1,
       confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 's1');
     await world.setOperatorEthWei(5n * 10n ** 17n);
+    now += 5_000;
     await engine.tick();
-    assert.equal(engine.stateView().wallet.onchain?.ethWei, (5n * 10n ** 17n).toString(), 'status=running 时 tick 须绕过 15s 缓存强刷链上余额');
+    assert.equal(engine.stateView().wallet.onchain?.ethWei, (10n ** 18n).toString(), 'status=running 时未满 20s 节流间隔应复用缓存不重打钱包 RPC');
+    now += 15_000;
+    await engine.tick();
+    assert.equal(engine.stateView().wallet.onchain?.ethWei, (5n * 10n ** 17n).toString(), 'status=running 时满 20s 须自动刷新链上余额');
 
     // 交易池长时间查无、nonce 仍可使用时，保留原记录与人工核对入口。
     await engine.stop({ requestId: 'r2-finish-before-receipts', expectedSessionId: engine.stateView().sessionId! }, 's1');
@@ -4838,7 +4919,8 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
       return world.rpc.request(method, params, timeoutMs);
     },
     async batch(calls, timeoutMs) {
-      if (holdNextBalance && calls.some(c => c.method === 'eth_getBalance')) {
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      if (holdNextBalance && calls.some(c => c.method === 'eth_getBalance' || (c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr))) {
         holdNextBalance = false;
         deferRpcOutcome = await new Promise<{ ok: boolean; err?: Error }>(resolve => { resolveHeldBalance = resolve; });
         if (!deferRpcOutcome.ok) throw deferRpcOutcome.err ?? new Error('stale rpc error');
@@ -5303,6 +5385,17 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
       if (method === 'eth_call') {
         const callObj = params[0] as { to: string; data: string };
         const to = callObj.to.toLowerCase();
+        if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+          return executeMockAggregate3(callObj.data, {
+            blockNumber: BigInt(blockNum),
+            blockTimestamp: BigInt(blockSec),
+            getEthBalance: addr => (addr === opAddr ? opBalanceWei : 0n),
+            callSub: (subTo, subData) => ({
+              ok: true,
+              result: String(handle('eth_call', [{ to: subTo, data: subData }, 'latest'])),
+            }),
+          });
+        }
         const st = deployedContracts.get(to);
         if (st) {
           const g = DEFAULT_VAULT_GUARD_CONFIG;
@@ -5783,8 +5876,10 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
     opNonce = 3;
     await engine.tick();
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '第 1 轮缺码须容忍节点延迟');
+    now += 12_000;
     await engine.tick();
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '第 2 轮缺码须继续容忍');
+    now += 12_000;
     await engine.tick();
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'staged', '连续 3 轮缺码且 Nonce 已前进须收敛失败允许重发');
     assert.ok(engine.stateView().wallet.vaultSetup?.deployError?.includes('Nonce #2'));
@@ -5963,6 +6058,20 @@ test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 
           if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
           if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x1' };
           if (c.method === 'eth_getCode') return { ok: true, result: null };
+          if (c.method === 'eth_call') {
+            const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
+            if ((p.to ?? '').toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+              return {
+                ok: true,
+                result: executeMockAggregate3(String(p.data ?? ''), {
+                  blockNumber: 0x100n,
+                  blockTimestamp: 0x69000000n,
+                  getEthBalance: () => 0xde0b6b3a7640000n,
+                  callSub: () => ({ ok: true, result: '0x' + '0'.repeat(64) }),
+                }),
+              };
+            }
+          }
           return { ok: true, result: '0x' + '0'.repeat(64) };
         });
       },
@@ -6047,8 +6156,21 @@ test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 
       if (isHistoryScan && throwOnHistoryScan) {
         throw new Error('ECONNRESET history scan transport');
       }
-      const isWalletStateRead = calls.length === 12 && calls[8]?.method === 'eth_getCode' && calls[9]?.method === 'eth_call';
-      return calls.map((c, idx) => {
+      const isWalletStateRead = calls.length === 4 && calls[2]?.method === 'eth_call' && calls[3]?.method === 'eth_getCode';
+      const dispatchCall = (to: string, data: string): { ok: boolean; result: string } => {
+        if (data.startsWith('0xfeaf968c')) {
+          return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
+        }
+        if (deployed.has(to)) {
+          if (alwaysFailVaultState || (isWalletStateRead && failSecondVaultStateRead)) {
+            return { ok: false, result: '0x' };
+          }
+          const info = deployed.get(to)!;
+          return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
+        }
+        return { ok: true, result: '0x' + '0'.repeat(64) };
+      };
+      return calls.map(c => {
         if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
         if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
         if (c.method === 'eth_getTransactionCount') {
@@ -6066,17 +6188,20 @@ test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 
           const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
           const to = (p.to ?? '').toLowerCase();
           const data = (p.data ?? '').toLowerCase();
-          if (data.startsWith('0xfeaf968c')) {
-            return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
+          if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return {
+              ok: true,
+              result: executeMockAggregate3(data, {
+                blockNumber: 0x17d7840n,
+                blockTimestamp: BigInt(Math.floor(now / 1000)),
+                getEthBalance: () => 0xde0b6b3a7640000n,
+                callSub: dispatchCall,
+              }),
+            };
           }
-          if (deployed.has(to)) {
-            if (alwaysFailVaultState || (isWalletStateRead && idx === 9 && failSecondVaultStateRead)) {
-              return { ok: false, error: new RpcError(-32000, 'transient state pruned', undefined) };
-            }
-            const info = deployed.get(to)!;
-            return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
-          }
-          return { ok: true, result: '0x' + '0'.repeat(64) };
+          const sub = dispatchCall(to, data);
+          if (!sub.ok) return { ok: false, error: new RpcError(-32000, 'transient state pruned', undefined) };
+          return { ok: true, result: sub.result };
         }
         if (c.method === 'eth_sendRawTransaction') {
           if (broadcastReject) return { ok: false, error: new RpcError(-32000, 'insufficient funds for gas * price + value', undefined) };
@@ -6187,10 +6312,10 @@ test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 
     // P1 #3a：同批次 nonce 滞后（status.nonce 已前进但 readOnchainVaultWalletState.nonce <= deploy.nonce）不得累计缺码
     opNonce = 2;
     walletStateNonceOverride = 1;
-    await engine.tick();
-    await engine.tick();
-    await engine.tick();
-    await engine.tick();
+    for (let i = 0; i < 4; i++) {
+      now += 12_000;
+      await engine.tick();
+    }
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '同批次 nonce 未前进严禁清除 deploy');
     walletStateNonceOverride = null;
 
@@ -6198,7 +6323,10 @@ test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 
     const targetAddr = computeCreateAddress(opAddr, 1);
     deployed.set(targetAddr, { owner: ownerAddr, operator: opAddr });
     alwaysFailVaultState = true;
-    for (let i = 0; i < 4; i++) await engine.tick();
+    for (let i = 0; i < 4; i++) {
+      now += 12_000;
+      await engine.tick();
+    }
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', 'codeVerified=true 但状态读失败严禁清 deploy');
     alwaysFailVaultState = false;
     deployed.clear();
@@ -6388,14 +6516,28 @@ test('Vault 一键部署 R3 二轮复核回归：并发在途不抢写 accepted�
           const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
           const to = (p.to ?? '').toLowerCase();
           const data = (p.data ?? '').toLowerCase();
-          if (data.startsWith('0xfeaf968c')) {
-            return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
+          const dispatchSub = (subTo: string, subData: string): { ok: boolean; result: string } => {
+            if (subData.startsWith('0xfeaf968c')) {
+              return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
+            }
+            if (deployed.has(subTo)) {
+              const info = deployed.get(subTo)!;
+              return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
+            }
+            return { ok: true, result: '0x' + '0'.repeat(64) };
+          };
+          if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return {
+              ok: true,
+              result: executeMockAggregate3(data, {
+                blockNumber: 0x17d7840n,
+                blockTimestamp: BigInt(Math.floor(now / 1000)),
+                getEthBalance: () => 0xde0b6b3a7640000n,
+                callSub: dispatchSub,
+              }),
+            };
           }
-          if (deployed.has(to)) {
-            const info = deployed.get(to)!;
-            return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
-          }
-          return { ok: true, result: '0x' + '0'.repeat(64) };
+          return { ok: true, result: dispatchSub(to, data).result };
         }
         return { ok: true, result: '0x0' };
       });
@@ -6461,11 +6603,15 @@ test('Vault 一键部署 R3 二轮复核回归：并发在途不抢写 accepted�
     // 3) R2 P2 #1（L093）：2 次空读 + 1 次整批 RPC 抛错 + 2 次空读须归零计数，不得清除 deploy
     opNonce = 2;
     await engine.tick();
+    now += 12_000;
     await engine.tick();
     throwOnBatch = true;
+    now += 12_000;
     await engine.tick();
     throwOnBatch = false;
+    now += 12_000;
     await engine.tick();
+    now += 12_000;
     await engine.tick();
     assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '中间 RPC 异常须归零缺码计数');
 
@@ -7115,7 +7261,8 @@ test('自动退出卖单仅使用本轮钱包余额和原 Binance UID，等待�
     } },
     createRpcClient: () => ({ ...baseRpc, async batch(calls) {
       const replies = await baseRpc.batch(calls);
-      if (calls.some(c => c.method === 'eth_getBalance')) onWalletRead?.();
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      if (calls.some(c => c.method === 'eth_getBalance' || (c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr))) onWalletRead?.();
       return replies;
     } }),
     now: () => now, log: () => {},
@@ -7204,7 +7351,8 @@ test('退出卖单强刷读到 125 apxUSD，核对 Binance UID 期间迟到的 5
     } },
     createRpcClient: () => ({ ...rpc, async batch(calls) {
       const replies = await rpc.batch(calls);
-      if (holdPoll && calls.some(c => c.method === 'eth_getBalance')) {
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      if (holdPoll && calls.some(c => c.method === 'eth_getBalance' || (c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr))) {
         holdPoll = false;
         entered();
         await held;
@@ -7492,5 +7640,1162 @@ test('R3 复核回归（P1 & P2）：盘中 cappedCrOffHours=false 实盘 Binanc
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒收、截断与 Vault 子调用失败隔离', async () => {
+  const abiCoder = AbiCoder.defaultAbiCoder();
+  const ownerAddr = '0x' + 'aa'.repeat(20);
+  const opAddr = '0x' + 'bb'.repeat(20);
+  const vaultAddr = '0x' + 'cc'.repeat(20);
+  const zeroAddr = '0x' + '00'.repeat(20);
+  const blockTs = 1_800_000_000n;
+  const encodeVaultStateReply = (): string => {
+    const g = DEFAULT_VAULT_GUARD_CONFIG;
+    return abiCoder.encode(
+      ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
+      [ownerAddr, zeroAddr, opAddr, false, 7n, g.minOracleCr, g.maxOracleCr, g.maxOracleStaleSec, g.ownerMaxBuyPrice, g.minBuyDiscountBps, g.maxOrderDuration, g.allowSellOrders, g.ownerMinSellPrice, g.minSellCrRatioBps],
+    );
+  };
+
+  // 1) EOA 严格仅发 3 条 batch（eth_chainId + eth_getTransactionCount + Multicall3.aggregate3）
+  let lastBatchMethods: string[] = [];
+  const eoaRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      lastBatchMethods = calls.map(c => c.method);
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x9' };
+        if (c.method === 'eth_call') {
+          const p = c.params[0] as { to: string; data: string };
+          assert.equal(p.to.toLowerCase(), APYX_CONTRACTS.multicall3.toLowerCase());
+          return {
+            ok: true,
+            result: executeMockAggregate3(p.data, {
+              blockNumber: 25_000_000n,
+              blockTimestamp: blockTs,
+              getEthBalance: () => 500_000_000_000_000_000n,
+              callSub: (_to, subData) => {
+                if (subData.startsWith(ABI_SELECTORS.balanceOf)) return { ok: true, result: abiCoder.encode(['uint256'], [1_234_000_000n]) };
+                return { ok: true, result: abiCoder.encode(['uint256'], [5_000_000_000n]) };
+              },
+            }),
+          };
+        }
+        return { ok: false, error: new RpcError(-32601, 'unexpected', undefined) };
+      });
+    },
+  };
+  const eoaState = await readOnchainWalletState(eoaRpc, opAddr, () => 1_800_000_010_000);
+  assert.deepEqual(lastBatchMethods, ['eth_chainId', 'eth_getTransactionCount', 'eth_call']);
+  assert.equal(eoaState.nonce, 9);
+  assert.equal(eoaState.blockNumber, 25_000_000);
+  assert.equal(eoaState.blockTimestamp, Number(blockTs) * 1000);
+  assert.equal(eoaState.ethWei, '500000000000000000');
+  assert.equal(eoaState.usdcBalanceRaw, '1234000000');
+
+  // 2) 非主网 chainId 必须优先于 Multicall3 失败被识别并拒收
+  const wrongChainRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x2105' };
+        return { ok: false, error: new RpcError(-32000, 'multicall missing on L2', undefined) };
+      });
+    },
+  };
+  await assert.rejects(() => readOnchainWalletState(wrongChainRpc, opAddr), /并非以太坊主网（1）/);
+  await assert.rejects(() => readOnchainVaultWalletState(wrongChainRpc, vaultAddr, opAddr), /并非以太坊主网（1）/);
+
+  // 3) Multicall3 返回截断 / 条数不匹配 / 核心子调用返回空 '0x' 须明确抛错（防静默读成 0）
+  const shortCountRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x1' };
+        return { ok: true, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [[{ success: true, returnData: '0x' + '0'.repeat(64) }]]) };
+      });
+    },
+  };
+  await assert.rejects(() => readOnchainWalletState(shortCountRpc, opAddr), /条数不匹配/);
+
+  const emptyCoreReturnRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x1' };
+        const p = c.params[0] as { data: string };
+        return {
+          ok: true,
+          result: executeMockAggregate3(p.data, {
+            blockNumber: 25_000_000n,
+            blockTimestamp: blockTs,
+            getEthBalance: () => 1n,
+            callSub: () => ({ ok: true, result: '0x' }), // 模拟空地址返回 0x
+          }),
+        };
+      });
+    },
+  };
+  await assert.rejects(() => readOnchainWalletState(emptyCoreReturnRpc, opAddr), /返回 ABI 数据无效/);
+
+  // 4) Vault 严格仅发 4 条 batch，且 getVaultState / vaultEth / CR Oracle 失败互不拖垮
+  let vaultCode: string = VAULT_RUNTIME_CODE;
+  let stateMode: 'ok' | 'revert' | 'empty' = 'ok';
+  let oracleMode: 'ok' | 'revert' | 'truncated' = 'ok';
+  let failVaultEth = false;
+  const vaultRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      lastBatchMethods = calls.map(c => c.method);
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x3' };
+        if (c.method === 'eth_getCode') return { ok: true, result: vaultCode };
+        if (c.method === 'eth_call') {
+          const p = c.params[0] as { data: string };
+          const [subCalls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', p.data) as unknown as [
+            Array<{ target: string; allowFailure: boolean; callData: string }>,
+          ];
+          assert.equal(subCalls.length, 10);
+          assert.equal(subCalls[7]!.allowFailure, true, 'getVaultState 须允许失败隔离');
+          assert.equal(subCalls[8]!.allowFailure, true, 'vault.getEthBalance 须允许失败隔离');
+          assert.equal(subCalls[9]!.allowFailure, true, 'CR Oracle 须允许失败隔离');
+          const resList = subCalls.map((sc, idx) => {
+            if (idx === 0) return { success: true, returnData: abiCoder.encode(['uint256'], [25_000_123n]) };
+            if (idx === 1) return { success: true, returnData: abiCoder.encode(['uint256'], [blockTs]) };
+            if (idx === 2) return { success: true, returnData: abiCoder.encode(['uint256'], [200_000_000_000_000_000n]) };
+            if (idx <= 6) return { success: true, returnData: abiCoder.encode(['uint256'], [5_000_000_000n]) };
+            if (idx === 7) {
+              if (stateMode === 'revert') return { success: false, returnData: '0x' };
+              if (stateMode === 'empty') return { success: true, returnData: '0x' };
+              return { success: true, returnData: encodeVaultStateReply() };
+            }
+            if (idx === 8) {
+              return failVaultEth
+                ? { success: false, returnData: '0x' }
+                : { success: true, returnData: abiCoder.encode(['uint256'], [12345n]) };
+            }
+            if (oracleMode === 'revert') return { success: false, returnData: '0x' };
+            if (oracleMode === 'truncated') return { success: true, returnData: '0x' + '0'.repeat(64) };
+            return { success: true, returnData: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 99_000_000n, blockTs - 30n, blockTs - 20n, 1n]) };
+          });
+          return { ok: true, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [resList]) };
+        }
+        return { ok: false, error: new RpcError(-32601, 'unexpected', undefined) };
+      });
+    },
+  };
+
+  const okRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  assert.deepEqual(lastBatchMethods, ['eth_chainId', 'eth_getTransactionCount', 'eth_call', 'eth_getCode']);
+  assert.equal(okRes.vault.codeVerified, true);
+  assert.equal(okRes.vault.oracleValid, true);
+  assert.equal(okRes.vault.vaultEthWei, '12345');
+
+  // getVaultState revert 时不拖垮余额与 codeVerified（保护 L093）
+  stateMode = 'revert';
+  const revertStateRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  assert.equal(revertStateRes.vault.codeVerified, true);
+  assert.equal(revertStateRes.vault.owner, null);
+  assert.ok(revertStateRes.vault.error?.includes('读取金库状态失败'));
+  assert.equal(revertStateRes.onchain.usdcBalanceRaw, '5000000000');
+  stateMode = 'ok';
+
+  // 未部署合约（eth_getCode='0x' + getVaultState 返回空 '0x'）
+  vaultCode = '0x';
+  stateMode = 'empty';
+  const undeployedRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  assert.equal(undeployedRes.vault.codeVerified, false);
+  assert.ok(undeployedRes.vault.error?.includes('尚未部署'));
+  vaultCode = VAULT_RUNTIME_CODE;
+  stateMode = 'ok';
+
+  // Oracle revert/截断 + vault ETH 失败不阻断其余状态读取，且 oracleValid=false（fail-closed）
+  oracleMode = 'revert';
+  failVaultEth = true;
+  const badOracleRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  assert.equal(badOracleRes.vault.codeVerified, true);
+  assert.equal(badOracleRes.vault.oracleValid, false);
+  assert.equal(badOracleRes.vault.vaultEthWei, null);
+  assert.equal(badOracleRes.vault.owner, ownerAddr);
+  oracleMode = 'truncated';
+  const truncOracleRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  assert.equal(truncOracleRes.vault.oracleValid, false);
+});
+
+test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推防 validTo 越界、成交/拒单强刷、待机/看页/观察模式与手动刷新联动', async () => {
+  const OWNER_PK = '0x6666666666666666666666666666666666666666666666666666666666666666';
+  const OP_PK = '0x3333333333333333333333333333333333333333333333333333333333333333';
+  const OWNER_ADDR = new Wallet(OWNER_PK).address.toLowerCase();
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  let nowSec = 1_800_000_000;
+  let now = nowSec * 1000;
+  const world = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR,
+    operatorAddr: OP_ADDR,
+    nowSec: nowSec - 8, // 模拟链上出块比本地时间慢 8 秒
+    guardConfig: {
+      ...DEFAULT_VAULT_GUARD_CONFIG,
+      maxOrderDuration: 120,
+      maxOracleStaleSec: 3600,
+      allowSellOrders: true,
+      ownerMinSellPrice: 94_000_000n,
+      minSellCrRatioBps: 9400,
+    },
+  });
+  let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' });
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rpc-opt-'));
+
+  let walletBatchCount = 0;
+  let rejectNextPostAsInvalid = false;
+  const countedRpc: RpcClient = {
+    request: (m, p, t) => world.rpc.request(m, p, t),
+    async batch(calls, t) {
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      if (calls.some(c => c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr)) {
+        walletBatchCount++;
+      }
+      return world.rpc.batch(calls, t);
+    },
+  };
+  const cowWrapped: CowClient = {
+    async postOrder(payload, uid, signal) {
+      if (rejectNextPostAsInvalid) {
+        rejectNextPostAsInvalid = false;
+        const { CowApiError } = await import('../src/apyx/cow-client.ts');
+        throw new CowApiError('rejected', 'InvalidSignature', { httpStatus: 400 });
+      }
+      return cow.client.postOrder(payload, uid, signal);
+    },
+    getOrder: (uid, signal) => cow.client.getOrder(uid, signal),
+    listAccountOrders: (addr, opts, signal) => cow.client.listAccountOrders(addr, opts, signal),
+    cancelOrders: (payload, signal) => cow.client.cancelOrders(payload, signal),
+  };
+
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cowWrapped,
+    createRpcClient: () => countedRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  try {
+    await engine.setupWallet({
+      mode: 'vault',
+      operatorPrivateKey: OP_PK,
+      vaultAddress: world.vaultAddress,
+      expectedOwner: OWNER_ADDR,
+    });
+    // 配置严苛边界：orderTtlSec = 120 === vault.maxOrderDuration
+    await engine.saveConfig({
+      requestId: 'opt-cfg-1',
+      expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120, refreshLeadSec: 30 },
+    }, 's1');
+    await engine.recoverOnBoot(new AbortController().signal);
+    await engine.start({
+      requestId: 'opt-start-1',
+      mode: 'live',
+      expectedRevision: 2,
+      confirmWallet: world.vaultAddress,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    // 1) 实盘运行态：连续 3 次 5s tick（t+5s, t+10s, t+15s）不重打钱包 RPC，但发单照常执行且 validTo 满足 >= nowSec+60 与链上验签
+    walletBatchCount = 0;
+    now += 15_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 0, '实盘运行态 15s（<20s）内不得重打钱包 RPC');
+    assert.equal(cow.postCalls, 3, '20s 钱包节流不得阻慢 5s 买单挂单');
+    const postedOrders = engine.stateView().activeOrders;
+    assert.equal(postedOrders.length, 3);
+    for (const ord of postedOrders) {
+      assert.ok(ord.validTo >= nowSec + 60, `外推后的 validTo(${ord.validTo}) 必须 >= nowSec+60(${nowSec + 60})`);
+      assert.ok(ord.validTo <= nowSec - 5 + 120, `外推后的 validTo(${ord.validTo}) 不得超链上 block.timestamp+maxOrderDuration`);
+    }
+
+    // 满 20s 触发 1 次钱包刷新
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, '满 20s 后应刷新 1 次钱包状态');
+
+    // 2) 实盘买单成交对冲后自动尾随强刷钱包状态（L054 及时对齐余额，且不阻塞对冲）
+    walletBatchCount = 0;
+    const firstOrder = postedOrders[0]!;
+    const remoteFirst = cow.orders.get(firstOrder.orderUid)!;
+    await world.settle(remoteFirst);
+    now += 5_000; // 未满 20s
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, '实盘买单成交完成 STRC 对冲后须尾随强刷 1 次钱包状态');
+
+    // 2b) 实盘卖单成交平空后自动尾随强刷钱包状态（L054 及时对齐余额）
+    const activePos = engine.store.listActivePositions('live')[0]!;
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.unwindPosition({ requestId: 'opt-unwind-1', positionId: activePos.id, expectedSessionId: engine.stateView().sessionId! }, 's1');
+    const sellOrder = engine.stateView().activeOrders.find(o => o.side === 'sell_apx')!;
+    const remoteSell = cow.orders.get(sellOrder.orderUid)!;
+    await world.settle(remoteSell);
+    walletBatchCount = 0;
+    now += 5_000; // 未满 20s
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, '实盘卖单成交完成 STRC 平空后须尾随强刷 1 次钱包状态');
+
+    // 3) 链上 Owner 变更 orderEpoch 导致 Vault 挂单被 CoW 拒收 → 链上 inspectOrder 判无效后立即强刷对齐新 epoch
+    await world.bumpOrderEpoch();
+    // 清理同档位旧单以便尝试挂新单，触发 CoW rejected + inspectOrder -> 自动强刷对齐新 epoch
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+    walletBatchCount = 0;
+    rejectNextPostAsInvalid = true;
+    now += 5_000; // 未满 20s
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, 'Vault 挂单被 CoW 拒收且 inspectOrder 判无效后须立即强刷金库状态');
+    assert.equal(engine.stateView().wallet.vault?.orderEpoch, '2', '强刷后应立刻对齐新 orderEpoch');
+
+    // 4) 预言机在 20s 轮询间隙跨过 maxOracleStaleSec：内存二次检查立即拦单
+    now += 20_000;
+    nowSec = Math.floor(now / 1000);
+    await world.updateOracleCr(99_000_000n, nowSec - 3_585); // updatedAt = nowSec - 3590，距 blockSec(nowSec-5) 为 3585s <= 3600s
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(engine.stateView().wallet.vault?.oracleValid, true, '初始尚未过期应为 valid');
+    // 清除活动单并将时间推进 18s（仍未满下次 20s 钱包刷新），此时 estBlockSec - oracleUpdatedAtSec = 3603 > 3600
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+    const postsBeforeStale = cow.postCalls;
+    walletBatchCount = 0;
+    now += 18_000;
+    nowSec = Math.floor(now / 1000);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 0, '未满 20s 未重打钱包 RPC');
+    assert.equal(cow.postCalls, postsBeforeStale, '20s 轮询间隙预言机跨过 maxOracleStaleSec 须内存实时拦单');
+    assert.ok(engine.stateView().blockReason?.includes('maxOracleStaleSec'));
+
+    // 5) 停机待机：无人看页 300s 节流；stateView({ touch: true }) 切到 30s；观察模式运行同样不走 20s 实盘高频
+    for (const p of engine.store.listActivePositions('live')) {
+      engine.store.updatePosition({ ...p, status: 'closed', closedAt: now, updatedAt: now });
+    }
+    const stopSid = engine.stateView().sessionId!;
+    await engine.stop({ requestId: 'opt-stop-1', expectedSessionId: stopSid }, 's1');
+    // 停机后重置时间戳模拟无人看页 240s（< 300s）
+    walletBatchCount = 0;
+    now += 240_000;
+    await engine.tick();
+    assert.equal(walletBatchCount, 0, '停机且无人看页 240s（<300s）不得刷钱包 RPC');
+    // 满 300s 刷新 1 次
+    now += 60_000;
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, '停机待机满 300s 应刷新 1 次');
+
+    // 页面活跃查看（touch: true）：30s 刷新，超 120s TTL 后恢复 300s
+    walletBatchCount = 0;
+    engine.stateView({ touch: true });
+    now += 29_000;
+    await engine.tick();
+    assert.equal(walletBatchCount, 0, '页面活跃态未满 30s 不重刷');
+    now += 1_000;
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, '页面活跃态满 30s 刷新 1 次');
+
+    // 观察模式运行（已配钱包、无人看页）：绝不走 20s 实盘高频
+    now += 130_000; // 超过 120s 页面活跃 TTL
+    await engine.start({ requestId: 'opt-obs-1', mode: 'observe', expectedRevision: 2 }, 's1');
+    walletBatchCount = 0;
+    now += 60_000; // 远超 20s 但远小于 300s
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.tick();
+    assert.equal(walletBatchCount, 0, '观察模式运行且无人看页不得走 20s 实盘高频刷新主网 RPC');
+
+    // 6) refreshOnchainNow() 手动刷新即时强刷
+    await engine.refreshOnchainNow();
+    assert.equal(walletBatchCount, 1, '手动 refreshOnchainNow 须即时强刷钱包状态');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RPC 降耗回归 C：暂存金库 staged 降频 + L207 删密即时生效、deploying 跳过 eth_estimateGas 与 12s 节流、openApyx 手动刷新联动', async () => {
+  const opPk = '0x' + '44'.repeat(32);
+  const opAddr = new Wallet(opPk).address.toLowerCase();
+  const ownerAddr = '0x' + '88'.repeat(20);
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-setup-throttle-'));
+  let now = 1_800_000_000_000;
+  let estimateGasCount = 0;
+  let walletBatchCount = 0;
+  const abiCoder = AbiCoder.defaultAbiCoder();
+
+  const mockRpc: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_sendRawTransaction') {
+        return Transaction.from(String(params[0])).hash!;
+      }
+      const res = await this.batch([{ method, params }]);
+      if (!res[0]!.ok) throw res[0]!.error;
+      return res[0]!.result;
+    },
+    async batch(calls) {
+      if (calls.some(c => c.method === 'eth_estimateGas')) estimateGasCount++;
+      if (calls.some(c => c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase())) {
+        walletBatchCount++;
+      }
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', timestamp: `0x${Math.floor(now / 1000).toString(16)}`, baseFeePerGas: '0x3b9aca00' } };
+        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x0' };
+        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
+        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
+        if (c.method === 'eth_getCode') return { ok: true, result: '0x' };
+        if (c.method === 'eth_call') {
+          const p = c.params[0] as { to: string; data: string };
+          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return {
+              ok: true,
+              result: executeMockAggregate3(p.data, {
+                blockNumber: 0x100n,
+                blockTimestamp: BigInt(Math.floor(now / 1000)),
+                getEthBalance: () => 0xde0b6b3a7640000n,
+                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
+              }),
+            };
+          }
+          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
+        }
+        return { ok: true, result: '0x0' };
+      });
+    },
+  };
+
+  const mgr = openApyx(dir, {
+    now: () => now,
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock',
+          blockNumber: 256,
+          blockTimestamp: now,
+          apxTotalSupply: 1_000_000,
+          apyTotalSupply: 500_000,
+          apyTotalAssetsInApx: 520_000,
+          apyVaultRate: 1.04,
+          stakedSharePct: 52,
+          cappedCr: 0.99,
+          cappedCrRoundId: '1',
+          cappedCrUpdatedAt: now - 10_000,
+          strcOracleUsd: 100,
+          strcOracleUpdatedAt: now - 10_000,
+          flashLoanCaps: { apyUsd: 100_000, apxUsd: 100_000, usdc: 100_000 },
+          curves: makeSnapshot({ now }).curves,
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: { async fetchComparison() { return { ok: true, comparison: makeSnapshot({ now }).strc, error: null, detail: 'mock' }; } },
+    execOverrides: {
+      cowClient: {
+        async postOrder() { return '0x00'; },
+        async getOrder() { return null; },
+        async listAccountOrders() { return []; },
+        async cancelOrders() {},
+      },
+      createRpcClient: () => mockRpc,
+      sleep: async () => {},
+    },
+  }, { log: () => {} });
+
+  try {
+    const engine = mgr.exec!;
+    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
+    assert.equal(engine.isHighFreqNeeded(), false, '未发部署交易的 staged 态不得拉起高频轮询');
+
+    // 1) staged 态无人看页 240s 不刷新；满 300s 刷新 1 次；openApyx views.refresh 联动强刷且 10s 冷却保护
+    estimateGasCount = 0;
+    now += 240_000;
+    await engine.tick();
+    assert.equal(estimateGasCount, 0, 'staged 无人看页未满 300s 不得调用 eth_estimateGas');
+    now += 60_000;
+    await engine.tick();
+    assert.equal(estimateGasCount, 1, 'staged 无人看页满 300s 刷新 1 次');
+
+    const r1 = await mgr.views.refresh();
+    assert.equal(r1.refreshed, true);
+    assert.equal(estimateGasCount, 2, '手动 refresh 须联动强刷暂存金库状态');
+    const r2 = await mgr.views.refresh();
+    assert.equal(r2.refreshed, false);
+    assert.equal(estimateGasCount, 2, '10s 手动刷新冷却期内不得重刷');
+
+    // 2) deploying 态：isHighFreqNeeded=true、0 次 eth_estimateGas、按 12s 节流
+    await engine.deployVault({ requestId: 'st-dep-1', confirmOperator: opAddr }, 's1');
+    assert.equal(engine.isHighFreqNeeded(), true, 'deploying 等待上链期须保持高频轮询');
+    estimateGasCount = 0;
+    walletBatchCount = 0;
+    await engine.tick(); // 广播后首拍立即核验
+    assert.equal(estimateGasCount, 0, 'deploying 轮询必须跳过 eth_estimateGas');
+    assert.equal(walletBatchCount, 1);
+    now += 5_000;
+    await engine.tick();
+    assert.equal(walletBatchCount, 1, 'deploying 未满 12s 节流不重刷');
+    now += 7_000;
+    await engine.tick();
+    assert.equal(estimateGasCount, 0, 'deploying 续拍仍 0 次 eth_estimateGas');
+    assert.equal(walletBatchCount, 2, 'deploying 满 12s 刷新 1 次');
+
+    // 3) L207：未满 12s 节流间隔时人工删除磁盘 apyx-vault-setup.json，下一次 tick 仍立即清空内存暂存私钥
+    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
+    now += 1_000;
+    await engine.tick();
+    assert.equal(engine.stateView().wallet.vaultSetup, null, 'L207 删密吊销必须在节流门控前立即清空内存');
+    assert.equal(walletBatchCount, 2, '删密吊销后不得再发 RPC');
+  } finally {
+    await mgr.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续档位、多档成交零阻塞对冲、并发刷新与中止脱钩、陈旧钱包 fail-closed 与边界单测', async () => {
+  const OWNER_PK = '0x6666666666666666666666666666666666666666666666666666666666666666';
+  const OP_PK = '0x3333333333333333333333333333333333333333333333333333333333333333';
+  const OWNER_ADDR = new Wallet(OWNER_PK).address.toLowerCase();
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  let nowSec = 1_800_000_000;
+  let now = nowSec * 1000;
+  const world = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR,
+    operatorAddr: OP_ADDR,
+    nowSec: nowSec - 5,
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, ownerMinSellPrice: 94_000_000n, minSellCrRatioBps: 9400 },
+  });
+  let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+  const cow = makeFakeCow();
+  const timeline: string[] = [];
+  const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' };
+  const baseBn = makeFakeBinance(bnState);
+  let failAllUnwindOrders = false;
+  const wrappedBn: VenueConnector = {
+    ...baseBn.connector,
+    async place(binding, req, opts) {
+      if (req.reduceOnly && failAllUnwindOrders) {
+        throw new VenueError('rejected', 'binance unwind temporary error');
+      }
+      timeline.push(req.reduceOnly ? 'unwind' : 'hedge');
+      return baseBn.connector.place(binding, req, opts);
+    },
+  };
+
+  let failWalletRpc = false;
+  let corruptVaultStateOnce = false;
+  let walletRefreshCount = 0;
+  let holdFirstWalletBatch = false;
+  let releaseFirstWalletBatch: (() => void) | null = null;
+  let firstWalletBatchEntered: (() => void) | null = null;
+  let holdSecondWalletBatch = false;
+  let releaseSecondWalletBatch: (() => void) | null = null;
+  let secondWalletBatchEntered: (() => void) | null = null;
+  const abiCoder = AbiCoder.defaultAbiCoder();
+  const countedRpc: RpcClient = {
+    request: (m, p, t) => world.rpc.request(m, p, t),
+    async batch(calls, t) {
+      const mcAddr = APYX_CONTRACTS.multicall3.toLowerCase();
+      const isWalletBatch = calls.some(c => c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === mcAddr);
+      if (isWalletBatch) {
+        walletRefreshCount++;
+        timeline.push('wallet-refresh');
+        if (holdFirstWalletBatch) {
+          holdFirstWalletBatch = false;
+          firstWalletBatchEntered?.();
+          await new Promise<void>(resolve => { releaseFirstWalletBatch = resolve; });
+        } else if (holdSecondWalletBatch) {
+          holdSecondWalletBatch = false;
+          secondWalletBatchEntered?.();
+          await new Promise<void>(resolve => { releaseSecondWalletBatch = resolve; });
+        }
+        if (failWalletRpc) throw new Error('alchemy 429 quota exceeded');
+        if (corruptVaultStateOnce) {
+          corruptVaultStateOnce = false;
+          const real = await world.rpc.batch(calls, t);
+          return real.map((entry, idx) => {
+            if (idx !== 2 || !entry.ok) return entry;
+            const [decoded] = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', String(entry.result)) as unknown as [
+              Array<{ success: boolean; returnData: string }>,
+            ];
+            const patched = decoded.map((r, j) => (j === 7 ? { success: false, returnData: '0x' } : { success: r.success, returnData: r.returnData }));
+            return { ok: true as const, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [patched]) };
+          });
+        }
+      }
+      return world.rpc.batch(calls, t);
+    },
+  };
+
+  let rejectPostsCount = 0;
+  let postAttemptCount = 0;
+  const cowWrapped: CowClient = {
+    async postOrder(payload, uid, signal) {
+      postAttemptCount++;
+      if (rejectPostsCount > 0) {
+        rejectPostsCount--;
+        const { CowApiError } = await import('../src/apyx/cow-client.ts');
+        throw new CowApiError('rejected', 'InvalidSignature', { httpStatus: 400 });
+      }
+      return cow.client.postOrder(payload, uid, signal);
+    },
+    getOrder: (uid, signal) => cow.client.getOrder(uid, signal),
+    listAccountOrders: (addr, opts, signal) => cow.client.listAccountOrders(addr, opts, signal),
+    cancelOrders: (payload, signal) => cow.client.cancelOrders(payload, signal),
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-d-'));
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: wrappedBn,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cowWrapped,
+    createRpcClient: () => countedRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  try {
+    await engine.setupWallet({
+      mode: 'vault',
+      operatorPrivateKey: OP_PK,
+      vaultAddress: world.vaultAddress,
+      expectedOwner: OWNER_ADDR,
+    });
+    await engine.recoverOnBoot(new AbortController().signal);
+
+    // 1) P1 #3a：已有旧钱包缓存时若 start('live') 强制刷新失败，必须 502 fail-closed 拒启且 computeLiveBlockers 暴露失败
+    failWalletRpc = true;
+    now += 240_000;
+    nowSec = Math.floor(now / 1000);
+    await assert.rejects(
+      engine.start({
+        requestId: 'd-start-fail', mode: 'live', expectedRevision: 1,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1'),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 502 && (err as { code?: string }).code === 'rpc_unavailable',
+    );
+    assert.ok(engine.stateView().liveBlockers.some(b => b.includes('执行钱包主网 RPC 读取失败')));
+    failWalletRpc = false;
+
+    // 2) L089 双向乱序验证：
+    // 2a) 后发先回：慢旧 seq 1 迟于快新 seq 2 返回时，不得覆盖最新余额
+    await world.setOperatorEthWei(2n * 10n ** 18n);
+    const enteredFirst = new Promise<void>(resolve => { firstWalletBatchEntered = resolve; });
+    holdFirstWalletBatch = true;
+    const slowPoll = (engine as unknown as { refreshWalletOnchainState: (s: AbortSignal, f: boolean) => Promise<void> })
+      .refreshWalletOnchainState(new AbortController().signal, true);
+    await enteredFirst;
+    await world.setOperatorEthWei(3n * 10n ** 18n);
+    await (engine as unknown as { refreshWalletOnchainState: (s: AbortSignal, f: boolean) => Promise<void> })
+      .refreshWalletOnchainState(new AbortController().signal, true);
+    assert.equal(engine.stateView().wallet.onchain?.ethWei, (3n * 10n ** 18n).toString());
+    releaseFirstWalletBatch!();
+    await slowPoll;
+    assert.equal(engine.stateView().wallet.onchain?.ethWei, (3n * 10n ** 18n).toString(), '迟到的旧 seq 响应绝不得覆写更新的链上余额');
+
+    // 2b) 交换完成顺序（R2 P1）：start('live') 强刷 seq N 与并发 refreshOnchainNow seq N+1 交错，seq N 抛错且先于 seq N+1 返回时绝不得被静默丢弃放行旧缓存
+    const enteredSeq1 = new Promise<void>(resolve => { firstWalletBatchEntered = resolve; });
+    const enteredSeq2 = new Promise<void>(resolve => { secondWalletBatchEntered = resolve; });
+    holdFirstWalletBatch = true;
+    holdSecondWalletBatch = true;
+    now += 15_000;
+    nowSec = Math.floor(now / 1000);
+    const startConcurrent = engine.start({
+      requestId: 'd-start-race-fail', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await enteredSeq1;
+    const bgManual = engine.refreshOnchainNow();
+    await enteredSeq2;
+    failWalletRpc = true;
+    releaseFirstWalletBatch!(); // seq N 先返回 RPC 错误，此时 seq N+1 仍在途
+    await assert.rejects(
+      startConcurrent,
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 502 && (err as { code?: string }).code === 'rpc_unavailable',
+      '并发 refreshOnchainNow 在途时，先返回报错的 start(live) 强刷不得被 seq 门禁静默丢弃',
+    );
+    failWalletRpc = false;
+    releaseSecondWalletBatch!();
+    await bgManual;
+    assert.equal(engine.stateView().wallet.onchainError, null, '随后返回的更新 seq N+1 成功响应应正常覆盖恢复状态');
+
+    // 3) computeValidToSec 边界单测：负 skewSec、clamped < nowSec+60、elapsedSec > 120
+    const computeValidTo = (
+      ns: number,
+      ttl: number,
+      maxDur: number,
+      blockSec: number,
+      checkedSec: number,
+    ): number => (engine as unknown as {
+      computeValidToSec: (n: number, c: typeof DEFAULT_APYX_EXEC_CONFIG, v: { maxOrderDuration: number }, w: { blockTimestamp: number; checkedAt: number }) => number;
+    }).computeValidToSec(
+      ns,
+      { ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: ttl },
+      { maxOrderDuration: maxDur },
+      { blockTimestamp: blockSec * 1000, checkedAt: checkedSec * 1000 },
+    );
+    // 负 skew（块时间快于墙钟 10s）：estBlockSec = ns+10，clamped = ns+120，不超 orderTtlSec
+    assert.equal(computeValidTo(nowSec, 120, 120, nowSec + 10, nowSec), nowSec + 120);
+    // clamped < nowSec + 60（maxOrderDuration=65, 滞后 8s -> clamped=nowSec+47）：守住 nowSec+60 底线
+    assert.equal(computeValidTo(nowSec, 120, 65, nowSec - 8, nowSec), nowSec + 60);
+    // elapsedSec > 120（缓存超过 200s）：不再盲目外推，回退 nowSec + orderTtlSec
+    assert.equal(computeValidTo(nowSec + 200, 120, 120, nowSec - 8, nowSec), nowSec + 200 + 120);
+
+    // 4) P1 #4：多档实盘买单同拍成交，全部 Binance 对冲先完成，之后才统一强刷 1 次钱包 RPC（绝不插队阻塞）
+    world.setTimestamp(nowSec - 5);
+    await world.updateOracleCr(99_000_000n, nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.start({
+      requestId: 'd-start-ok', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    const liveOrders = engine.stateView().activeOrders;
+    assert.equal(liveOrders.length, 3);
+    // 同拍成交前两档
+    for (const ord of liveOrders.slice(0, 2)) {
+      await world.settle(cow.orders.get(ord.orderUid)!);
+    }
+    timeline.length = 0;
+    walletRefreshCount = 0;
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.deepEqual(timeline, ['hedge', 'hedge', 'wallet-refresh'], '多档同拍成交须先完成全部 Binance 对冲再统一强刷 1 次钱包');
+    assert.equal(walletRefreshCount, 1);
+
+    // 卖单成交但 Binance 平空失败时，仍须在循环结束后强刷 1 次钱包余额
+    const pos0 = engine.store.listActivePositions('live')[0]!;
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
+    await engine.unwindPosition({ requestId: 'd-unwind-fail-short', positionId: pos0.id, expectedSessionId: engine.stateView().sessionId! }, 's1');
+    const sellOrd = engine.stateView().activeOrders.find(o => o.side === 'sell_apx')!;
+    await world.settle(cow.orders.get(sellOrd.orderUid)!);
+    failAllUnwindOrders = true;
+    walletRefreshCount = 0;
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(walletRefreshCount, 1, '卖单成交即使 Binance 平空失败仍须强刷 1 次钱包余额');
+    failAllUnwindOrders = false;
+    // 清理残余持仓并重启实盘以便测试后续实盘运行态场景
+    for (const p of engine.store.listActivePositions('live')) {
+      engine.store.updatePosition({ ...p, status: 'closed', closedAt: now, updatedAt: now });
+    }
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+    bnState.shortQty = '0';
+    if (engine.stateView().status !== 'running') {
+      await engine.start({
+        requestId: 'd-restart-live', mode: 'live', expectedRevision: 1,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+    }
+
+    // 5) P1 #3b：实盘运行期自定义执行 RPC 连续失败超 60s（监控公网 snap 仍新鲜）→ fail-closed 拦单
+    failWalletRpc = true;
+    now += 65_000;
+    nowSec = Math.floor(now / 1000);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    postAttemptCount = 0;
+    await engine.tick();
+    assert.equal(postAttemptCount, 0, '执行钱包 RPC 持续超期必须 fail-closed 禁止挂新买单');
+    assert.ok(engine.stateView().blockReason?.includes('执行钱包主网 RPC 快照已过期'));
+    failWalletRpc = false;
+
+    // 恢复正常刷新
+    now += 20_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    await world.updateOracleCr(99_000_000n, nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+
+    // 6) P0 场景 B + 5s 冷却：Tier 0 拒单刷新遇 getVaultState() revert（orderEpoch=null）→ 干净 break 零 BigInt(null) 崩溃；5s 内再拒单不重刷
+    await world.bumpOrderEpoch();
+    corruptVaultStateOnce = true;
+    rejectPostsCount = 3;
+    postAttemptCount = 0;
+    walletRefreshCount = 0;
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(postAttemptCount, 1, 'Tier 0 拒单并刷新到 orderEpoch=null 后必须立刻 break，不得继续签发后续档位或抛 BigInt(null)');
+    assert.equal(walletRefreshCount, 1);
+    assert.equal(engine.stateView().wallet.vault?.orderEpoch, null);
+
+    // 恢复有效快照后验证 maybeRefreshAfterVaultReject 5 秒冷却
+    now += 20_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+    await world.bumpOrderEpoch();
+    rejectPostsCount = 1;
+    walletRefreshCount = 0;
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(walletRefreshCount, 1);
+    // 2 秒后（< 5s 冷却）再次拒单不得重打强刷
+    await world.bumpOrderEpoch();
+    rejectPostsCount = 1;
+    walletRefreshCount = 0;
+    now += 2_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(walletRefreshCount, 0, 'maybeRefreshAfterVaultReject 5s 冷却期内不得重打钱包强刷');
+
+    // 先恢复有效金库快照再测 P0 场景 A：bumpOrderEpoch + pause() 同时发生 → Tier 0 拒单刷新到 paused=true 后立刻 break，绝不绕过风控继续挂 Tier 1/2
+    now += 20_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    for (const o of engine.stateView().activeOrders) {
+      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
+    }
+    await world.bumpOrderEpoch();
+    await world.pauseVault();
+    rejectPostsCount = 1; // 仅拒 Tier 0；若未 break，Tier 1/2 会用新 epoch 绕过 paused 检查并挂单成功！
+    postAttemptCount = 0;
+    walletRefreshCount = 0;
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec - 5);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(postAttemptCount, 1, 'P0：链上 bump+pause 后 Tier 0 拒单刷新须立即 break，严禁后续档位用新 epoch 绕过 paused 检查发单');
+    assert.equal(walletRefreshCount, 1);
+    assert.equal(engine.stateView().wallet.vault?.paused, true);
+    // 下一拍进入 checkRiskAndMaybeHalt 立即触发 halted
+    now += 5_000;
+    nowSec = Math.floor(now / 1000);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 7) P1 #1/#2 & P2 #1：并发 POST /api/apyx/refresh 重叠 feed.inflightPoll、HTTP signal 中止脱钩、deploying 冷启与 eth_getCode 报错保留
+  const dir2 = mkdtempSync(join(tmpdir(), 'apyx-r3-d2-'));
+  let now2 = 1_800_000_000_000;
+  let releaseFeedPoll: (() => void) | null = null;
+  let feedPollEntered: (() => void) | null = null;
+  let holdDeployPoll = false;
+  let releaseDeployPoll: (() => void) | null = null;
+  let deployPollEntered: (() => void) | null = null;
+  let deployBatchCalls = 0;
+  let badCodeMode = false;
+  let opNonce2 = 0;
+
+  const mockRpc2: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_sendRawTransaction') return Transaction.from(String(params[0])).hash!;
+      const res = await this.batch([{ method, params }]);
+      if (!res[0]!.ok) throw res[0]!.error;
+      return res[0]!.result;
+    },
+    async batch(calls) {
+      const isVaultStateBatch = calls.length === 4 && calls[3]?.method === 'eth_getCode';
+      if (isVaultStateBatch) {
+        deployBatchCalls++;
+        if (holdDeployPoll) {
+          holdDeployPoll = false;
+          deployPollEntered?.();
+          await new Promise<void>(resolve => { releaseDeployPoll = resolve; });
+        }
+      }
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', timestamp: `0x${Math.floor(now2 / 1000).toString(16)}`, baseFeePerGas: '0x3b9aca00' } };
+        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${opNonce2.toString(16)}` };
+        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
+        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
+        if (c.method === 'eth_getCode') return { ok: true, result: badCodeMode ? null : '0x' };
+        if (c.method === 'eth_call') {
+          const p = c.params[0] as { to: string; data: string };
+          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return {
+              ok: true,
+              result: executeMockAggregate3(p.data, {
+                blockNumber: 0x100n,
+                blockTimestamp: BigInt(Math.floor(now2 / 1000)),
+                getEthBalance: () => 0xde0b6b3a7640000n,
+                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
+              }),
+            };
+          }
+          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
+        }
+        return { ok: true, result: '0x0' };
+      });
+    },
+  };
+
+  const makeMgr = () => openApyx(dir2, {
+    now: () => now2,
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        if (feedPollEntered) {
+          const fn = feedPollEntered;
+          feedPollEntered = null;
+          fn();
+          await new Promise<void>(resolve => { releaseFeedPoll = resolve; });
+        }
+        return {
+          endpointLabel: 'mock',
+          blockNumber: 256,
+          blockTimestamp: now2,
+          apxTotalSupply: 1_000_000,
+          apyTotalSupply: 500_000,
+          apyTotalAssetsInApx: 520_000,
+          apyVaultRate: 1.04,
+          stakedSharePct: 52,
+          cappedCr: 0.99,
+          cappedCrRoundId: '1',
+          cappedCrUpdatedAt: now2 - 10_000,
+          strcOracleUsd: 100,
+          strcOracleUpdatedAt: now2 - 10_000,
+          flashLoanCaps: { apyUsd: 100_000, apxUsd: 100_000, usdc: 100_000 },
+          curves: makeSnapshot({ now: now2 }).curves,
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: { async fetchComparison() { return { ok: true, comparison: makeSnapshot({ now: now2 }).strc, error: null, detail: 'mock' }; } },
+    execOverrides: {
+      cowClient: { async postOrder() { return '0x00'; }, async getOrder() { return null; }, async listAccountOrders() { return []; }, async cancelOrders() {} },
+      createRpcClient: () => mockRpc2,
+      sleep: async () => {},
+    },
+  }, { log: () => {} });
+
+  const mgr1 = makeMgr();
+  try {
+    await mgr1.exec!.stageVaultDeploy({ operatorPrivateKey: OP_PK, expectedOwner: OWNER_ADDR });
+    await mgr1.exec!.deployVault({ requestId: 'd2-dep', confirmOperator: OP_ADDR }, 's1');
+  } finally {
+    await mgr1.drain();
+  }
+
+  // 冷启重启：此时 vaultSetupStatus 初始为 null，nonce 已前进且无码
+  opNonce2 = 1;
+  const mgr2 = makeMgr();
+  try {
+    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.ethWei, null, '冷启初始无 vaultSetupStatus');
+
+    // 3 个并发 views.refresh() 重叠一个进行中的 feed.inflightPoll → 单飞 + 独立 10s 冷却仅发 1 次 RPC，且绝不击穿 L093 清除 deploy
+    deployBatchCalls = 0;
+    const feedWait = new Promise<void>(resolve => { feedPollEntered = resolve; });
+    const bgFeed = mgr2.views.refresh();
+    await feedWait;
+    const c1 = mgr2.views.refresh();
+    const c2 = mgr2.views.refresh();
+    const c3 = mgr2.views.refresh();
+    releaseFeedPoll!();
+    await Promise.all([bgFeed, c1, c2, c3]);
+    assert.equal(deployBatchCalls, 1, '并发 refresh 重叠 feed.inflightPoll 时 exec.refreshOnchainNow 单飞+冷却仅发 1 次 RPC');
+    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.stage, 'deploying', '手动强制刷新绝不可击穿 L093 清除 deploy');
+    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.ethWei, (10n ** 18n).toString(), '冷启 deploying 首拍须从 checked.onchain 填充 vaultSetupStatus');
+    assert.ok(mgr2.exec!.stateView().wallet.vaultSetup?.estDeployGas, '冷启 deploying 须回退填充 estDeployGas');
+
+    // HTTP 调用方中途 abort refreshOnchainNow：底层刷新照常落定，绝不污染 vaultSetupRpcError
+    now2 += 12_000;
+    const pollWait = new Promise<void>(resolve => { deployPollEntered = resolve; });
+    holdDeployPoll = true;
+    const callerCtrl = new AbortController();
+    const abortedCall = mgr2.exec!.refreshOnchainNow(callerCtrl.signal);
+    await pollWait;
+    callerCtrl.abort(new DOMException('client disconnected', 'AbortError'));
+    await assert.rejects(abortedCall, /client disconnected|AbortError/);
+    releaseDeployPoll!();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.rpcError, null, 'HTTP 客户端取消不得将持久 vaultSetupRpcError 污染为 RPC 请求已取消');
+
+    // P2 #1：deploying 分支 eth_getCode 单项非法 null 时，必须保留 vaultSetupRpcError 而非静默清空
+    badCodeMode = true;
+    now2 += 12_000;
+    await mgr2.exec!.tick();
+    assert.ok(
+      mgr2.exec!.stateView().wallet.vaultSetup?.rpcError?.startsWith('读取金库合约代码失败'),
+      'eth_getCode 单项失败时须暴露 vaultSetupRpcError 给前端',
+    );
+    badCodeMode = false;
+  } finally {
+    await mgr2.drain();
+    rmSync(dir2, { recursive: true, force: true });
+  }
+
+  // 8) R2 P2：空钱包不空耗刷新冷却、walletEpoch 切换自动解冻冷却、deployVault 切态主动失效在途 staged 单飞
+  const dir3 = mkdtempSync(join(tmpdir(), 'apyx-r3-d3-'));
+  let now3 = 1_800_000_000_000;
+  let holdStagedStatus = false;
+  let stagedStatusEntered: (() => void) | null = null;
+  let releaseStagedStatus: (() => void) | null = null;
+  let deployingReadCalls = 0;
+  let stagedEstimateCalls = 0;
+  let opNonce3 = 0;
+  const mockRpc3: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_sendRawTransaction') return Transaction.from(String(params[0])).hash!;
+      const res = await this.batch([{ method, params }]);
+      if (!res[0]!.ok) throw res[0]!.error;
+      return res[0]!.result;
+    },
+    async batch(calls) {
+      const isSetupStatus = calls.some(c => c.method === 'eth_estimateGas');
+      const isDeployingCheck = calls.length === 4 && calls[3]?.method === 'eth_getCode';
+      if (isSetupStatus) {
+        stagedEstimateCalls++;
+        if (holdStagedStatus) {
+          holdStagedStatus = false;
+          stagedStatusEntered?.();
+          await new Promise<void>(resolve => { releaseStagedStatus = resolve; });
+        }
+      }
+      if (isDeployingCheck) deployingReadCalls++;
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', timestamp: `0x${Math.floor(now3 / 1000).toString(16)}`, baseFeePerGas: '0x3b9aca00' } };
+        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${opNonce3.toString(16)}` };
+        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
+        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
+        if (c.method === 'eth_getCode') return { ok: true, result: '0x' };
+        if (c.method === 'eth_call') {
+          const p = c.params[0] as { to: string; data: string };
+          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            return {
+              ok: true,
+              result: executeMockAggregate3(p.data, {
+                blockNumber: 0x100n,
+                blockTimestamp: BigInt(Math.floor(now3 / 1000)),
+                getEthBalance: () => 0xde0b6b3a7640000n,
+                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
+              }),
+            };
+          }
+          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
+        }
+        return { ok: true, result: '0x0' };
+      });
+    },
+  };
+  const eng3 = new ApyxExecEngine({
+    dataDir: dir3,
+    getMonitorSnapshot: () => makeSnapshot({ now: now3 }),
+    cowClient: { async postOrder() { return '0x00'; }, async getOrder() { return null; }, async listAccountOrders() { return []; }, async cancelOrders() {} },
+    createRpcClient: () => mockRpc3,
+    now: () => now3,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    // 8a) 无钱包无暂存时 refreshOnchainNow 返回 refreshed:false 且不消耗冷却
+    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: false });
+    await eng3.stageVaultDeploy({ operatorPrivateKey: OP_PK, expectedOwner: OWNER_ADDR });
+    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, '新代次 stageVaultDeploy 后立即允许手动刷新');
+    // 8b) 切换 RPC 递增 walletEpoch，2s 内（<10s）仍允许新代次手动刷新
+    now3 += 2_000;
+    await eng3.updateVaultSetupRpc({ rpcUrl: 'https://eth.llamarpc.com' });
+    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, 'walletEpoch 切换后不应被旧代次 10s 冷却拦截');
+
+    // 8c) 慢 staged 轮询在途期间发起 deployVault，须失效旧 staged 单飞与手动刷新冷却，让部署后立刻手动 refreshOnchainNow 直接执行 deploying 核验
+    now3 += 30_000;
+    const waitStaged = new Promise<void>(resolve => { stagedStatusEntered = resolve; });
+    holdStagedStatus = true;
+    const slowStagedRefresh = eng3.refreshOnchainNow();
+    await waitStaged;
+    await eng3.deployVault({ requestId: 'd3-dep', confirmOperator: OP_ADDR }, 's1');
+    deployingReadCalls = 0;
+    assert.deepEqual(
+      await eng3.refreshOnchainNow(),
+      { refreshed: true },
+      'deployVault 切态后须立即失效旧 manualOnchainRefreshInflight 与 10s 冷却，让手动刷新直接执行 deploying 核验',
+    );
+    assert.equal(deployingReadCalls, 1);
+    releaseStagedStatus!();
+    await slowStagedRefresh;
+
+    // 8d) deploying 经 3 轮缺码收敛退回 staged 后，10s 内立即调用 refreshOnchainNow 须放行并重走 staged 估算
+    opNonce3 = 1;
+    now3 += 12_000;
+    await eng3.tick();
+    now3 += 12_000;
+    await eng3.tick();
+    now3 += 12_000;
+    await eng3.tick();
+    assert.equal(eng3.stateView().wallet.vaultSetup?.stage, 'staged', '连续 3 轮缺码须退回 staged');
+    stagedEstimateCalls = 0;
+    now3 += 1_000;
+    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, '缺码退回 staged 后 10s 内手动刷新不得被旧冷却阻塞');
+    assert.equal(stagedEstimateCalls, 1);
+  } finally {
+    await eng3.drain();
+    rmSync(dir3, { recursive: true, force: true });
   }
 });

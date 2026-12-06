@@ -343,3 +343,40 @@ contract MockEthReentrancyAttacker {
         }
     }
 }
+
+contract MockMulticall3 {
+    struct Call3 {
+        address target;
+        bool allowFailure;
+        bytes callData;
+    }
+
+    struct Result {
+        bool success;
+        bytes returnData;
+    }
+
+    function getBlockNumber() external view returns (uint256) {
+        return block.number;
+    }
+
+    function getCurrentBlockTimestamp() external view returns (uint256) {
+        return block.timestamp;
+    }
+
+    function getEthBalance(address addr) external view returns (uint256) {
+        return addr.balance;
+    }
+
+    function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData) {
+        uint256 length = calls.length;
+        returnData = new Result[](length);
+        for (uint256 i = 0; i < length; i++) {
+            (bool ok, bytes memory ret) = calls[i].target.call(calls[i].callData);
+            if (!calls[i].allowFailure) {
+                require(ok, "Multicall3: call failed");
+            }
+            returnData[i] = Result(ok, ret);
+        }
+    }
+}

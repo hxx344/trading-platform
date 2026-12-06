@@ -101,7 +101,13 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     views: {
       view: opts => feed.view(opts),
       history: range => feed.history(range),
-      refresh: signal => feed.refreshNow(signal),
+      refresh: async signal => {
+        const res = await feed.refreshNow(signal);
+        if (res.refreshed && exec) {
+          await exec.refreshOnchainNow(signal).catch(() => undefined);
+        }
+        return res;
+      },
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),

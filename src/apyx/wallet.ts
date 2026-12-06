@@ -34,7 +34,18 @@ import {
 } from '../mev/codec.ts';
 import { COW_TRADE_BLOCK_LOOKBACK, cowSettlementBlock, cowTradeBlockHash, type CowProofProgress } from './cow-finality.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
-import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
+import {
+  ABI_SELECTORS,
+  decodeAggregate3,
+  decodeRoundData,
+  decodeUint256,
+  encodeAddress,
+  encodeAggregate3,
+  encodeCall,
+  encodeUint256,
+  type Multicall3Call,
+  type Multicall3Result,
+} from './abi.ts';
 import {
   APYX_CONTRACTS,
   APYX_DECIMALS,
@@ -295,6 +306,7 @@ const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
 const RELAYER_LOWER = lower(COW_CONTRACTS.vaultRelayer);
 const SETTLEMENT_LOWER = lower(COW_CONTRACTS.settlement);
 const CR_ORACLE_LOWER = lower(APYX_CONTRACTS.crOracle);
+const MULTICALL3_LOWER = lower(APYX_CONTRACTS.multicall3);
 
 export function walletModeOf(wallet: ApyxWalletFile): ApyxWalletMode {
   return wallet.mode === 'vault' ? 'vault' : 'eoa';
@@ -844,40 +856,78 @@ function decodeUintHex(value: unknown, label: string): bigint {
   return decodeUint256(value, 0);
 }
 
-/** 读取 EOA 热钱包以太坊主网链上状态（强制校验 chainId === 1），单次 JSON-RPC batch 完成。 */
+function decodeMcReply(value: unknown, expectedCount: number): Multicall3Result[] {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) {
+    throw new Error('Multicall3 返回结果格式无效');
+  }
+  const results = decodeAggregate3(value);
+  if (results.length !== expectedCount) {
+    throw new Error(`Multicall3 返回条数不匹配（期望 ${expectedCount}，实际 ${results.length}）`);
+  }
+  return results;
+}
+
+function decodeMcUint(res: Multicall3Result | undefined, label: string): bigint {
+  if (!res || !res.success) {
+    throw new Error(`${label} Multicall 子调用失败`);
+  }
+  return decodeUintHex(res.returnData, label);
+}
+
+function decodeMcBlockHeader(
+  blockRes: Multicall3Result | undefined,
+  tsRes: Multicall3Result | undefined,
+): { blockNumber: number; blockTimestamp: number } {
+  const blockNumber = Number(decodeMcUint(blockRes, 'Multicall3.getBlockNumber'));
+  const blockTsSec = Number(decodeMcUint(tsRes, 'Multicall3.getCurrentBlockTimestamp'));
+  if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
+    throw new Error('区块号超出安全整数范围');
+  }
+  if (!Number.isSafeInteger(blockTsSec) || blockTsSec <= 0 || !Number.isSafeInteger(blockTsSec * 1000)) {
+    throw new Error('区块时间戳超出安全整数范围');
+  }
+  return { blockNumber, blockTimestamp: blockTsSec * 1000 };
+}
+
+/** 读取 EOA 热钱包以太坊主网链上状态（强制校验 chainId === 1），用 Multicall3.aggregate3 同块原子合并为 3 条 JSON-RPC batch。 */
 export async function readOnchainWalletState(
   rpc: RpcClient,
   address: string,
   now = Date.now,
 ): Promise<ApyxOnchainWalletState> {
   const owner = lower(address);
-  const balCall = encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(owner)]);
-  const allowCall = encodeCall(ABI_SELECTORS.allowance, [encodeAddress(owner), encodeAddress(RELAYER_LOWER)]);
+  const ownerWord = encodeAddress(owner);
+  const balCall = encodeCall(ABI_SELECTORS.balanceOf, [ownerWord]);
+  const allowCall = encodeCall(ABI_SELECTORS.allowance, [ownerWord, encodeAddress(RELAYER_LOWER)]);
+  const mcCalls: Multicall3Call[] = [
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getBlockNumber) },
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getCurrentBlockTimestamp) },
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getEthBalance, [ownerWord]) },
+    { target: USDC_LOWER, allowFailure: false, callData: balCall },
+    { target: APX_LOWER, allowFailure: false, callData: balCall },
+    { target: USDC_LOWER, allowFailure: false, callData: allowCall },
+    { target: APX_LOWER, allowFailure: false, callData: allowCall },
+  ];
   const replies = await rpc.batch([
     { method: 'eth_chainId', params: [] },
-    { method: 'eth_getBlockByNumber', params: ['latest', false] },
-    { method: 'eth_getBalance', params: [owner, 'latest'] },
     { method: 'eth_getTransactionCount', params: [owner, 'latest'] },
-    { method: 'eth_call', params: [{ to: USDC_LOWER, data: balCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: APX_LOWER, data: balCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: USDC_LOWER, data: allowCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: APX_LOWER, data: allowCall }, 'latest'] },
+    { method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: encodeAggregate3(mcCalls) }, 'latest'] },
   ]);
-  const results = unwrap(replies);
-  const chainId = parseHexQuantity(results[0], 'eth_chainId');
+  const chainReply = replies[0]!;
+  if (!chainReply.ok) throw chainReply.error;
+  const chainId = parseHexQuantity(chainReply.result, 'eth_chainId');
   if (chainId !== ETH_MAINNET_CHAIN_ID) {
     throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
   }
-  const block = results[1] as { number?: unknown; timestamp?: unknown } | null;
-  if (!block || typeof block !== 'object') throw new Error('eth_getBlockByNumber 返回空区块');
-  const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
-  const blockTimestamp = Number(parseHexQuantity(block.timestamp, 'block.timestamp')) * 1000;
-  const ethWei = parseHexQuantity(results[2], 'eth_getBalance');
-  const nonce = Number(parseHexQuantity(results[3], 'eth_getTransactionCount'));
-  const usdcBalanceRaw = decodeUintHex(results[4], 'USDC.balanceOf');
-  const apxBalanceRaw = decodeUintHex(results[5], 'apxUSD.balanceOf');
-  const usdcAllowanceRaw = decodeUintHex(results[6], 'USDC.allowance');
-  const apxAllowanceRaw = decodeUintHex(results[7], 'apxUSD.allowance');
+  const core = unwrap(replies.slice(1, 3));
+  const nonce = Number(parseHexQuantity(core[0], 'eth_getTransactionCount'));
+  const mc = decodeMcReply(core[1], mcCalls.length);
+  const { blockNumber, blockTimestamp } = decodeMcBlockHeader(mc[0], mc[1]);
+  const ethWei = decodeMcUint(mc[2], 'Multicall3.getEthBalance');
+  const usdcBalanceRaw = decodeMcUint(mc[3], 'USDC.balanceOf');
+  const apxBalanceRaw = decodeMcUint(mc[4], 'apxUSD.balanceOf');
+  const usdcAllowanceRaw = decodeMcUint(mc[5], 'USDC.allowance');
+  const apxAllowanceRaw = decodeMcUint(mc[6], 'apxUSD.allowance');
   return {
     address: owner,
     chainId: Number(chainId),
@@ -893,7 +943,7 @@ export async function readOnchainWalletState(
   };
 }
 
-/** 单次 JSON-RPC batch 读取 Vault（余额/授权/合约字节码/VaultState/Chainlink CR）与 Operator（ETH Gas/Nonce）状态。 */
+/** 单次 4 条 JSON-RPC batch（Multicall3.aggregate3 + eth_getCode）原子读取 Vault 与 Operator 主网状态。 */
 export async function readOnchainVaultWalletState(
   rpc: RpcClient,
   vaultAddress: string,
@@ -902,47 +952,54 @@ export async function readOnchainVaultWalletState(
 ): Promise<{ onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState }> {
   const vault = lower(vaultAddress);
   const operator = lower(operatorAddress);
-  const balCall = encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(vault)]);
-  const allowCall = encodeCall(ABI_SELECTORS.allowance, [encodeAddress(vault), encodeAddress(RELAYER_LOWER)]);
+  const vaultWord = encodeAddress(vault);
+  const operatorWord = encodeAddress(operator);
+  const balCall = encodeCall(ABI_SELECTORS.balanceOf, [vaultWord]);
+  const allowCall = encodeCall(ABI_SELECTORS.allowance, [vaultWord, encodeAddress(RELAYER_LOWER)]);
   const vaultStateCall = encodeGetVaultStateCall();
   const crCall = encodeCall(ABI_SELECTORS.latestRoundData);
 
+  const mcCalls: Multicall3Call[] = [
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getBlockNumber) },
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getCurrentBlockTimestamp) },
+    { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getEthBalance, [operatorWord]) },
+    { target: USDC_LOWER, allowFailure: false, callData: balCall },
+    { target: APX_LOWER, allowFailure: false, callData: balCall },
+    { target: USDC_LOWER, allowFailure: false, callData: allowCall },
+    { target: APX_LOWER, allowFailure: false, callData: allowCall },
+    { target: vault, allowFailure: true, callData: vaultStateCall },
+    { target: MULTICALL3_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.getEthBalance, [vaultWord]) },
+    { target: CR_ORACLE_LOWER, allowFailure: true, callData: crCall },
+  ];
+
   const replies = await rpc.batch([
     { method: 'eth_chainId', params: [] },
-    { method: 'eth_getBlockByNumber', params: ['latest', false] },
-    { method: 'eth_getBalance', params: [operator, 'latest'] },
     { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
-    { method: 'eth_call', params: [{ to: USDC_LOWER, data: balCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: APX_LOWER, data: balCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: USDC_LOWER, data: allowCall }, 'latest'] },
-    { method: 'eth_call', params: [{ to: APX_LOWER, data: allowCall }, 'latest'] },
+    { method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: encodeAggregate3(mcCalls) }, 'latest'] },
     { method: 'eth_getCode', params: [vault, 'latest'] },
-    { method: 'eth_call', params: [{ to: vault, data: vaultStateCall }, 'latest'] },
-    { method: 'eth_getBalance', params: [vault, 'latest'] },
-    { method: 'eth_call', params: [{ to: CR_ORACLE_LOWER, data: crCall }, 'latest'] },
   ]);
 
-  const core = unwrap(replies.slice(0, 8));
-  const chainId = parseHexQuantity(core[0], 'eth_chainId');
+  const chainReply = replies[0]!;
+  if (!chainReply.ok) throw chainReply.error;
+  const chainId = parseHexQuantity(chainReply.result, 'eth_chainId');
   if (chainId !== ETH_MAINNET_CHAIN_ID) {
     throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
   }
-  const block = core[1] as { number?: unknown; timestamp?: unknown } | null;
-  if (!block || typeof block !== 'object') throw new Error('eth_getBlockByNumber 返回空区块');
-  const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
-  const blockTimestamp = Number(parseHexQuantity(block.timestamp, 'block.timestamp')) * 1000;
-  const ethWei = parseHexQuantity(core[2], 'operator.eth_getBalance');
-  const nonce = Number(parseHexQuantity(core[3], 'operator.eth_getTransactionCount'));
-  const usdcBalanceRaw = decodeUintHex(core[4], 'USDC.balanceOf(vault)');
-  const apxBalanceRaw = decodeUintHex(core[5], 'apxUSD.balanceOf(vault)');
-  const usdcAllowanceRaw = decodeUintHex(core[6], 'USDC.allowance(vault)');
-  const apxAllowanceRaw = decodeUintHex(core[7], 'apxUSD.allowance(vault)');
+  const core = unwrap(replies.slice(1, 3));
+  const nonce = Number(parseHexQuantity(core[0], 'operator.eth_getTransactionCount'));
+  const mc = decodeMcReply(core[1], mcCalls.length);
+  const { blockNumber, blockTimestamp } = decodeMcBlockHeader(mc[0], mc[1]);
+  const ethWei = decodeMcUint(mc[2], 'operator.getEthBalance');
+  const usdcBalanceRaw = decodeMcUint(mc[3], 'USDC.balanceOf(vault)');
+  const apxBalanceRaw = decodeMcUint(mc[4], 'apxUSD.balanceOf(vault)');
+  const usdcAllowanceRaw = decodeMcUint(mc[5], 'USDC.allowance(vault)');
+  const apxAllowanceRaw = decodeMcUint(mc[6], 'apxUSD.allowance(vault)');
   const checkedAt = now();
 
-  const codeReply = replies[8]!;
-  const stateReply = replies[9]!;
-  const vaultEthReply = replies[10]!;
-  const crReply = replies[11]!;
+  const codeReply = replies[3]!;
+  const stateMc = mc[7]!;
+  const vaultEthMc = mc[8]!;
+  const crMc = mc[9]!;
 
   let codeVerified = false;
   let codeHashMismatch = false;
@@ -961,27 +1018,27 @@ export async function readOnchainVaultWalletState(
   }
 
   let decoded: ReturnType<typeof decodeVaultState> | null = null;
-  if (stateReply.ok && typeof stateReply.result === 'string' && /^0x[0-9a-fA-F]+$/.test(stateReply.result) && stateReply.result.length > 2) {
+  if (stateMc.success && /^0x[0-9a-fA-F]+$/.test(stateMc.returnData) && stateMc.returnData.length > 2) {
     try {
-      decoded = decodeVaultState(stateReply.result);
+      decoded = decodeVaultState(stateMc.returnData);
     } catch (err) {
       if (!vaultError) vaultError = `解码金库状态失败：${err instanceof Error ? err.message : '未知格式'}`;
     }
   } else if (!vaultError) {
-    vaultError = stateReply.ok ? '金库 getVaultState() 返回为空' : `读取金库状态失败：${stateReply.error.message}`;
+    vaultError = stateMc.success ? '金库 getVaultState() 返回为空' : '读取金库状态失败：合约调用回滚';
   }
 
   let vaultEthWei: string | null = null;
-  if (vaultEthReply.ok) {
-    try { vaultEthWei = parseHexQuantity(vaultEthReply.result, 'vault.eth_getBalance').toString(); } catch { vaultEthWei = null; }
+  if (vaultEthMc.success && /^0x[0-9a-fA-F]{64,}$/.test(vaultEthMc.returnData)) {
+    try { vaultEthWei = decodeUint256(vaultEthMc.returnData, 0).toString(); } catch { vaultEthWei = null; }
   }
 
   let oracleCrRaw: string | null = null;
   let oracleUpdatedAtSec: number | null = null;
   let oracleValid = false;
-  if (crReply.ok && typeof crReply.result === 'string' && /^0x[0-9a-fA-F]{320,}$/.test(crReply.result)) {
+  if (crMc.success && /^0x[0-9a-fA-F]{320,}$/.test(crMc.returnData)) {
     try {
-      const rd = decodeRoundData(crReply.result);
+      const rd = decodeRoundData(crMc.returnData);
       const blockSec = Math.floor(blockTimestamp / 1000);
       oracleCrRaw = rd.answer > 0n ? rd.answer.toString() : null;
       oracleUpdatedAtSec = rd.updatedAt > 0n ? Number(rd.updatedAt) : null;

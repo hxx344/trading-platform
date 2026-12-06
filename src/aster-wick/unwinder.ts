@@ -5,6 +5,7 @@
 // - Bounded query verification on Aster `uncertain` unwind orders before retrying (P0-2)
 // - Dynamic contract rule fallback via aster.limitRule + binance.instrument when symbol left universe (P1-5)
 // - Freshness-checked book reads and guaranteed maker cancel before finalizing close (P1-5)
+import { ContractError } from '../contracts.ts';
 import { randomBytes } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { AsterOrderError, type AsterDepth, type LimitMarketRule, type LimitOrderReport, type LimitOrderRequest, type MarketOrderRequest } from '../aster/trading.ts';
@@ -129,8 +130,13 @@ export class WickUnwinder {
     if (pos.status === 'closed') return pos;
     if (pos.status === 'attention') throw new Error('待人工核对仓位不能直接强平，请先确认或使用人工归档');
     if (pos.status === 'hedging') throw new Error('对冲腿仍在执行中，暂不能强平，请等待对冲完成后再试');
+    if (this.inFlightPositions.has(positionId)) throw new ContractError(409, 'unwind_busy', '原仓位正在评估，本次强平尚未受理，可用同一请求编号重试');
     await this.evaluatePosition(pos, config, signal, true);
-    return this.store.getPosition(positionId) ?? pos;
+    const updated = this.store.getPosition(positionId);
+    if (!updated || updated.status === 'hedged' || updated.status === 'hedging') {
+      throw new ContractError(409, 'unwind_busy', '仓位状态已变化，本次强平尚未受理，可用同一请求编号重试');
+    }
+    return updated;
   }
 
   /** Operator manual dismissal of an `attention` position after reconciling on exchanges. */
@@ -158,13 +164,13 @@ export class WickUnwinder {
    * Single unified idempotent entry for ALL `wk-u*` reports (Aster WS push, Scheme A HTTP reply, Scheme B HTTP reply).
    * Atomically claims `accounted_qty` delta in SQLite and dispatches ONLY the remaining Binance gap (P0-1/P0-2).
    */
-  handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal): Promise<string> {
+  async handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal): Promise<string> {
     const prior = this.store.getOrder(report.clientOrderId);
     const positionId = this.orderToPos.get(report.clientOrderId) ?? prior?.positionId;
     try { assertWickReport(report, prior, 'unwind', 'live'); }
     catch {
       const reason = `Aster 平仓原单 ${report.clientOrderId} 回报身份不符，请核对`;
-      if (positionId) this.escalateAttention(positionId, reason);
+      if (positionId && this.store.getPosition(positionId)?.status !== 'closed') this.escalateAttention(positionId, reason);
       else this.onHaltRequired(reason, report.clientOrderId);
       return Promise.resolve('0');
     }
@@ -243,21 +249,26 @@ export class WickUnwinder {
     if (!existing || existing.role !== 'unwind' || existing.positionId !== positionId) return '0';
     // A preceding queued report may have pinned the venue id since this frame was received.
     try { assertWickReport(report, existing, 'unwind', 'live'); }
-    catch { this.escalateAttention(positionId, `Aster 平仓原单 ${report.clientOrderId} 回报身份不符`); return '0'; }
+    catch {
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 回报身份不符`;
+      if (this.store.getPosition(positionId)?.status === 'closed') this.onHaltRequired(reason, positionId);
+      else this.escalateAttention(positionId, reason);
+      return '0';
+    }
     if (cmp(report.filledQuantity, existing.filledQty) < 0) return '0';
     const merged = mergeOrderMonotonic(existing, {
       ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId, filledQty: report.filledQuantity,
-      avgPrice: report.averagePrice, reportAt: report.updateTime, status: report.status,
+      avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
       updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
     });
     let delta;
     try {
       // Retain the maximum observed quantity if accounting fails or the process stops before COMMIT.
       // Leave a new terminal open for reconciliation until its fill checkpoint and position commit.
-      this.store.upsertOrder({ ...merged, closedAt: existing.closedAt });
+      this.store.upsertOrder({ ...merged, closedAt: isTerminalOrderStatus(merged.status) ? existing.closedAt : null });
       delta = this.store.tx(() => {
         this.store.upsertOrder(merged);
-        const change = this.store.claimOrderFill(existing, report.filledQuantity, report.averagePrice, report.updateTime);
+        const change = this.store.claimOrderFill(existing, merged.filledQty, merged.avgPrice, merged.reportAt ?? report.updateTime);
         if (!change) return null;
         const cur = this.store.getPosition(positionId);
         if (!cur) throw new Error('平仓委托的关联仓位缺失');
@@ -274,7 +285,12 @@ export class WickUnwinder {
       });
     } catch (error) {
       // Keep the original actionable. The position and accounting checkpoint did not advance.
-      this.escalateAttention(positionId, `Aster 平仓原单 ${report.clientOrderId} 待核对：${sanitizeErrorText(error)}`);
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 待核对：${sanitizeErrorText(error)}`;
+      if (this.store.getPosition(positionId)?.status === 'closed' && cmp(existing.accountedQty, report.filledQuantity) === 0) {
+        this.onHaltRequired(reason, positionId); // The durable raw correction will be replayed into its original reporting day.
+      } else {
+        this.escalateAttention(positionId, reason);
+      }
       return '0';
     }
 

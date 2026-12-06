@@ -1,17 +1,18 @@
 // Lifecycle orchestrator for aster-wick: serialized command queue, durable rejection receipts,
 // cold-start orphan fill recovery, non-blocking budget-safe schedulers, L205 real-time guards, and idempotent drain.
+import { readLastAccount } from './setup.ts';
 import { createHash } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import type { AsterAccountBalance, AsterContractSummary, AsterDepth, AsterPremiumIndex, AsterTicker24h, LimitMarketRule, LimitOrderReport, LimitOrderRequest, MarketOrderRequest, OpenOrderSummary } from '../aster/trading.ts';
 import { VenueError, type VenueConnector } from '../connector.ts';
 import { ContractError, pageCursor, type AccountBinding, type PageCursor } from '../contracts.ts';
-import { cmp, isZero, sub } from '../decimal.ts';
+import { cmp, isZero, mul, sub } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
 import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
-import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
+import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic, recordWickOpenSnapshot, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
 import { UniverseScanner, type L205ExclusionResult } from './scanner.ts';
 import { openWickStore, wickCommandDigest, type WickStore, type WickTelemetrySummary } from './store.ts';
 import {
@@ -240,7 +241,7 @@ export class WickEngine {
 
   private stopCtrl = new AbortController();
   private unsubAsterOrders: (() => void) | null = null;
-  private initialized = false;
+  private initialization: Promise<void> | null = null;
   private coldStartPhase = false;
   private coldStartWsFills = 0;
   private stopping = false;
@@ -283,7 +284,9 @@ export class WickEngine {
     this.asterStreamWarmupMs = deps.asterStreamWarmupMs ?? ASTER_STREAM_WARMUP_MS;
     this.allowAutoResume = deps.allowAutoResume ?? true;
 
-    this.store = openWickStore(deps.dataDir, this.now);
+    this.store = openWickStore(deps.dataDir, this.now, {
+      asterUser: this.asterAccountId, binanceSource: this.binanceSource, binanceAccountId: this.binanceBinding.accountId,
+    }, readLastAccount(deps.dataDir));
     const loaded = this.store.getConfig();
     this.config = loaded.config;
     this.configRevision = loaded.revision;
@@ -361,15 +364,12 @@ export class WickEngine {
    *    L207 credentials, reconciliation, risk limits, and live preflight all pass; fail closed on any anomaly.
    */
   async initialize(signal: AbortSignal): Promise<void> {
-    if (this.initialized) return;
-    this.initialized = true;
-    this.coldStartPhase = true;
-    this.coldStartWsFills = 0;
-    try {
-      await this.initializeInner(signal);
-    } finally {
-      this.coldStartPhase = false;
+    if (!this.initialization) {
+      this.coldStartPhase = true;
+      this.coldStartWsFills = 0;
+      this.initialization = this.initializeInner(signal).finally(() => { this.coldStartPhase = false; });
     }
+    return this.initialization;
   }
 
   private async initializeInner(signal: AbortSignal): Promise<void> {
@@ -387,7 +387,7 @@ export class WickEngine {
     // L207: verify disk credentials BEFORE issuing any signed external calls (hedger/openOrders/preflight)
     if (this.isCredentialsValid && !this.isCredentialsValid()) {
       const preLivePositions = this.store.listActivePositions('live');
-      const preLiveOrders = this.store.listActiveOrders('live');
+      const preLiveOrders = [...this.store.listActiveOrders('live'), ...this.store.listUnaccountedOrders(), ...this.store.listUnsettledHedges().filter(h => h.mode === 'live')];
       const hadNonStoppedIntent = effectiveSaved !== null && effectiveSaved.desiredStatus !== 'stopped';
       if (hadNonStoppedIntent || preLivePositions.length > 0 || preLiveOrders.length > 0) {
         this.status = 'halted';
@@ -414,6 +414,12 @@ export class WickEngine {
       return;
     }
 
+    // Verify the signed Binance identity before WS callbacks, old-order recovery or any new hedge.
+    const outstanding = this.store.listUnaccountedOrders()[0] ?? this.store.listActiveOrders('live')[0] ??
+      this.store.listActivePositions('live')[0] ?? this.store.listUnsettledHedges().find(h => h.mode === 'live');
+    if (outstanding) await this.hedger.verifyBinanceAccount(outstanding.symbol, signal);
+    if (signal.aborted || this.stopping) return;
+
     // P0-4: Real Aster user-stream events are ALWAYS hardcoded to mode='live' (never this.mode!)
     this.unsubAsterOrders = this.aster.subscribePrefixedOrders(WICK_ORDER_PREFIX, (accountId, report) => {
       if (this.dbClosed || accountId.toLowerCase() !== this.asterAccountId.toLowerCase()) return;
@@ -425,7 +431,8 @@ export class WickEngine {
           if (!this.dbClosed) this.enterHalted(`平仓单 ${report.clientOrderId} 待核对：${sanitizeErrorText(err)}`);
         });
       } else {
-        this.quoter.handleOrderUpdate(report, 'live', this.now());
+        try { this.quoter.handleOrderUpdate(report, 'live', this.now()); }
+        catch (err) { this.enterHalted(`接针单 ${report.clientOrderId} 待核对：${sanitizeErrorText(err)}`); }
       }
     });
 
@@ -459,8 +466,8 @@ export class WickEngine {
     const { venueOpenIds, venueOpenReadOk } = venueCheck;
 
     // 3. Reconcile DB open live orders that were NOT in venue openOrders (they may have filled while process was down!)
-    const pendingCatches = this.store.listUnaccountedCatchOrders();
-    const dbActive = [...this.store.listActiveOrders(), ...pendingCatches];
+    const pendingClosed = this.store.listUnaccountedOrders();
+    const dbActive = [...this.store.listActiveOrders(), ...pendingClosed];
     for (const ord of dbActive) {
       if (ord.mode === 'shadow') {
         this.markOrderClosedSafe(ord.clientOrderId, 'canceled');
@@ -476,7 +483,8 @@ export class WickEngine {
         break;
       }
       try {
-        if (await this.recoverStoredCatch(ord, signal)) {
+        this.store.getOrder(ord.clientOrderId); // Check the stored owner before any signed lookup or cancel.
+        if (await this.recoverStoredOrder(ord, signal)) {
           orphanFillsDetected++;
           if (ord.closedAt !== null) continue;
         }
@@ -515,7 +523,7 @@ export class WickEngine {
               exchangeOrderId: queried.orderId || ord.exchangeOrderId,
               filledQty: queried.filledQuantity,
               avgPrice: queried.averagePrice,
-              reportAt: queried.updateTime,
+              reportAt: queried.updateTime, statusAt: queried.updateTime,
               status: queried.status,
               updatedAt: this.now(),
               closedAt: this.now(),
@@ -535,7 +543,7 @@ export class WickEngine {
 
     const at = this.now();
     const activeLivePositions = this.store.listActivePositions('live');
-    const activeLiveOrders = this.store.listActiveOrders('live');
+    const activeLiveOrders = [...this.store.listActiveOrders('live'), ...this.store.listUnaccountedOrders()];
     const allActivePositions = this.store.listActivePositions();
     const attnCount = Math.max(recovery.attentionCount, this.store.listAttentionPositions().length);
     const unsettledHedgesCount = this.store.listUnsettledHedges().length;
@@ -987,7 +995,7 @@ export class WickEngine {
             role: orphan.clientOrderId.startsWith('wk-u') ? 'unwind' : 'catch', symbol: orphan.symbol, side: orphan.side,
             tier: existing?.tier ?? 0, price: orphan.price ?? '0', qty: orphan.quantity, filledQty: orphan.filledQuantity, avgPrice: null,
             anchorPrice: existing?.anchorPrice ?? orphan.price ?? '0', targetBps: existing?.targetBps ?? 0,
-            status: 'canceling', positionId: existing?.positionId ?? null, createdAt: existing?.createdAt ?? this.now(), updatedAt: this.now(), closedAt: null,
+            statusAt: orphan.updateTime, status: 'canceling', positionId: existing?.positionId ?? null, createdAt: existing?.createdAt ?? this.now(), updatedAt: this.now(), closedAt: null,
           }));
           const cancelRes = await this.aster.cancelOrder(this.asterAccountId, orphan.symbol, orphan.clientOrderId, {
             signal, beforeSend: () => undefined,
@@ -1007,7 +1015,11 @@ export class WickEngine {
               await this.ingestColdStartOrderFill(finalRep, signal);
             }
             if (isTerminalOrderStatus(finalRep.status)) {
-              this.markOrderClosedSafe(finalRep.clientOrderId, finalRep.status);
+              const prior = this.store.getOrder(orphan.clientOrderId)!;
+              const merged = mergeOrderMonotonic(prior, { ...prior, filledQty: finalRep.filledQuantity, avgPrice: finalRep.averagePrice,
+                reportAt: finalRep.updateTime, statusAt: finalRep.updateTime, status: finalRep.status, updatedAt: this.now(), closedAt: this.now() });
+              this.store.upsertOrder(merged);
+              if (!isTerminalOrderStatus(merged.status)) unresolvedCount++;
             } else {
               unresolvedCount++;
             }
@@ -1081,6 +1093,8 @@ export class WickEngine {
       await this.binance.preflight(this.binanceBinding, { signal });
       afterAwait?.();
     }
+    await this.hedger.verifyBinanceAccount('BTCUSDT', signal);
+    afterAwait?.();
     return bal;
   }
 
@@ -1236,14 +1250,30 @@ export class WickEngine {
     this.notifyAlert('aster-wick-fault', `【Aster 接针重启恢复已拦截】${this.pauseReason}`);
   }
 
-  private async recoverStoredCatch(order: WickOrderRecord, signal: AbortSignal): Promise<boolean> {
-    if (order.role !== 'catch' || !order.avgPrice || isZero(order.filledQty) ||
-        (cmp(order.filledQty, order.accountedQty) === 0 && order.closedAt === null)) return false;
-    await this.hedger.handleAsterFill({
-      clientOrderId: order.clientOrderId, exchangeOrderId: order.exchangeOrderId, symbol: order.symbol, side: order.side,
-      filledQty: order.filledQty, avgPrice: order.avgPrice, status: order.status === 'canceling' || order.status === 'unknown' ? 'partially-filled' : order.status,
-      tradeTime: order.reportAt ?? order.updatedAt, receivedAt: this.now(), mode: 'live',
-    }, this.config, signal);
+  private async recoverStoredOrder(order: WickOrderRecord, signal: AbortSignal): Promise<boolean> {
+    if (!order.avgPrice || isZero(order.filledQty)) return false;
+    if (cmp(order.accountedQty, order.filledQty) > 0) throw new Error('原单已记账数量大于已观察数量');
+    const amount = mul(order.filledQty, order.avgPrice);
+    if (cmp(order.accountedQty, order.filledQty) === 0 && order.accountedNotional != null && cmp(order.accountedNotional, amount) === 0) return false;
+    const status = order.status === 'canceling' || order.status === 'unknown' ? 'partially-filled' : order.status;
+    const reportAt = order.reportAt ?? order.updatedAt;
+    if (order.role === 'catch') {
+      await this.hedger.handleAsterFill({
+        clientOrderId: order.clientOrderId, exchangeOrderId: order.exchangeOrderId, symbol: order.symbol, side: order.side,
+        filledQty: order.filledQty, quantity: order.qty, avgPrice: order.avgPrice, status, reportAt, tradeTime: reportAt,
+        receivedAt: this.now(), mode: 'live',
+      }, this.config, signal);
+    } else {
+      if (!order.exchangeOrderId || !order.positionId) throw new Error('平仓原单缺少交易所编号或关联仓位');
+      await this.unwinder.handleAsterUnwindUpdate({
+        clientOrderId: order.clientOrderId, orderId: order.exchangeOrderId, symbol: order.symbol, side: order.side,
+        quantity: order.qty, positionSide: 'BOTH', price: order.price, averagePrice: order.avgPrice,
+        filledQuantity: order.filledQty, status, updateTime: reportAt,
+      }, this.config, signal);
+    }
+    const settled = this.store.getOrder(order.clientOrderId);
+    if (!settled || cmp(settled.accountedQty, order.filledQty) !== 0 || settled.accountedNotional == null ||
+        cmp(settled.accountedNotional, amount) !== 0) throw new Error('原单数量或金额尚未记账');
     return true;
   }
 
@@ -1364,6 +1394,8 @@ export class WickEngine {
     if (attn.length > 0) reasons.push(`Aster 接针有 ${attn.length} 笔待人工核对仓位`);
     const liveOrders = this.store.listActiveOrders('live');
     if (liveOrders.length > 0) reasons.push(`Aster 接针有 ${liveOrders.length} 笔未终结实盘挂单`);
+    const pending = this.store.listUnaccountedOrders();
+    if (pending.length) reasons.push(`Aster 接针有 ${pending.length} 笔已终态但成交待记账的原单`);
     const unsettledHedges = this.store.listUnsettledHedges();
     if (unsettledHedges.length > 0) reasons.push(`Aster 接针有 ${unsettledHedges.length} 笔未结清 Binance 对冲单`);
     if (this.mode === 'live' && this.quoter.activeOrderCount() > 0 && liveOrders.length === 0) {
@@ -1415,6 +1447,7 @@ export class WickEngine {
     if (!this.dbClosed) {
       for (const pos of this.store.listActivePositions('live')) set.add(pos.symbol);
       for (const pos of this.store.listAttentionPositions()) set.add(pos.symbol);
+      for (const order of this.store.listUnaccountedOrders()) set.add(order.symbol);
     }
     return set;
   }
@@ -1519,7 +1552,7 @@ export class WickEngine {
         return value;
       } catch (error) {
         // Persist deterministic 4xx refusal receipts so DomainTradeRecovery unblocks cleanly (Frontend P0-1)
-        if (!this.dbClosed && error instanceof ContractError && error.status >= 400 && error.status < 500 && error.code !== 'request_reused') {
+        if (!this.dbClosed && error instanceof ContractError && error.status >= 400 && error.status < 500 && error.code !== 'request_reused' && error.code !== 'unwind_busy') {
           try {
             this.store.saveCommand({
               requestId,
@@ -1644,7 +1677,7 @@ export class WickEngine {
           throw new ContractError(409, 'live_active', '存在实盘运行态、未平实盘持仓或未撤清挂单，无法切换影子模式');
         }
       }
-      if (this.store.listActiveOrders('live').length || this.store.listUnsettledHedges().length || this.store.listUnaccountedCatchOrders().length) {
+      if (this.store.listActiveOrders('live').length || this.store.listUnsettledHedges().length || this.store.listUnaccountedOrders().length) {
         throw new ContractError(409, 'orders_pending', '实盘原委托仍有未确认的终态或成交，请先核对');
       }
 
@@ -1813,9 +1846,13 @@ export class WickEngine {
       this.assertSessionMatch(input.expectedSessionId);
       this.readGeneration++;
       try {
+        const pos = this.store.getPosition(input.positionId);
+        if (pos?.mode === 'live') await this.hedger.verifyBinanceAccount(pos.symbol, this.stopCtrl.signal);
+        this.beforeStartCheck?.();
         const updated = await this.unwinder.forceUnwind(input.positionId, this.config, this.stopCtrl.signal);
         return { referenceId: updated.id, value: updated };
       } catch (error) {
+        if (error instanceof ContractError) throw error;
         throw new ContractError(409, 'unwind_failed', sanitizeErrorText(error));
       }
     });
@@ -2089,15 +2126,14 @@ export class WickEngine {
     this.reconcileInFlight = true;
     this.lastReconcileAt = this.now();
     try {
-      const pending = this.store.listUnaccountedCatchOrders();
+      const pending = this.store.listUnaccountedOrders();
+      const dbOpen = this.store.listActiveOrders('live');
       for (const order of pending) {
         if (signal.aborted || this.dbClosed) return;
-        if (order.avgPrice) {
-          try { await this.recoverStoredCatch(order, signal); }
-          catch (err) { this.enterHalted(`接针单 ${order.clientOrderId} 待核对：${sanitizeErrorText(err)}`); }
-        }
+        try { if (await this.recoverStoredOrder(order, signal)) continue; }
+        catch (err) { this.enterHalted(`原单 ${order.clientOrderId} 待核对：${sanitizeErrorText(err)}`); }
+        dbOpen.push(order);
       }
-      const dbOpen = [...this.store.listActiveOrders('live'), ...pending.filter(o => !o.avgPrice)];
       if (dbOpen.length === 0) return;
       const venueOpen = await this.aster.allOpenOrdersDetailed(this.asterAccountId, { signal });
       const venueMap = new Map(venueOpen.map(o => [o.clientOrderId, o]));
@@ -2109,7 +2145,7 @@ export class WickEngine {
         if (signal.aborted || this.dbClosed) return;
         const v = venueMap.get(local.clientOrderId);
         if (v) {
-          try { assertWickReport(v, local, local.role, 'live'); }
+          try { recordWickOpenSnapshot(this.store, v, local, this.now()); }
           catch { this.enterHalted(`Aster 原单 ${local.clientOrderId} 的活动单身份不符`); continue; }
           if (cmp(v.filledQuantity, local.accountedQty) === 0) continue;
         }

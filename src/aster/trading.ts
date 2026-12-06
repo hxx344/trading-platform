@@ -158,6 +158,7 @@ export interface OpenOrderSummary {
   quantity: string;
   filledQuantity: string;
   status: LimitOrderStatus;
+  updateTime?: number;
 }
 
 /** One limit order answer in the bilateral unwind's report shape (kept separate from ADL orderReport). */
@@ -417,6 +418,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
         quantity: num(item.origQty, '委托数量', 'positive'),
         filledQuantity: num(item.executedQty ?? '0', '成交数量'),
         status,
+        ...(item.updateTime != null ? { updateTime: time(item.updateTime, '委托更新时间') } : {}),
       };
     }), false);
   }
@@ -709,6 +711,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
         quantity: num(item.origQty, '委托数量', 'positive'),
         filledQuantity: num(item.executedQty ?? '0', '成交数量'),
         status,
+        ...(item.updateTime != null ? { updateTime: time(item.updateTime, '委托更新时间') } : {}),
       };
     }), false);
   }

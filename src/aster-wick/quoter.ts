@@ -50,33 +50,46 @@ export function mergeOrderMonotonic(
   existing: WickOrderRecord | null,
   incoming: Omit<WickOrderRecord, 'accountedQty'> & { accountedQty?: string },
 ): WickOrderRecord {
-  if (!existing) {
-    return { ...incoming, accountedQty: incoming.accountedQty ?? '0' };
-  }
+  const eventAt = incoming.statusAt ?? incoming.reportAt ?? null;
+  if (!existing) return { ...incoming, accountedQty: incoming.accountedQty ?? '0', statusAt: eventAt };
   const growth = cmp(incoming.filledQty, existing.filledQty);
-  const newerPrice = growth > 0 || (growth === 0 && (incoming.reportAt ?? 0) >= (existing.reportAt ?? 0));
-  const existingTerminal = isTerminalOrderStatus(existing.status);
-  const incomingTerminal = isTerminalOrderStatus(incoming.status);
-  let status: WickOrderRecord['status'] = incoming.status;
-  if (growth < 0 || (existingTerminal && !incomingTerminal)) {
-    status = existing.status;
-  } else if (existing.status === 'filled' && incoming.status !== 'filled') {
-    status = 'filled';
+  const lastStatusAt = existing.statusAt ?? existing.reportAt ?? null;
+  const credibleState = growth >= 0 && (eventAt === null || lastStatusAt === null || eventAt >= lastStatusAt);
+  const priorTerminal = isTerminalOrderStatus(existing.status);
+  let status = existing.status;
+  if (credibleState && (!priorTerminal || isTerminalOrderStatus(incoming.status))) {
+    status = existing.status === 'filled' ? 'filled' : incoming.status;
   }
-  const filledQty = growth >= 0 ? incoming.filledQty : existing.filledQty;
-  const closedAt = existing.closedAt ?? (isTerminalOrderStatus(status) ? (incoming.closedAt ?? incoming.updatedAt) : null);
+  // A terminal at a lower quantity cannot cover a later observed increase. Keep the remaining order actionable.
+  if (growth > 0 && priorTerminal && (!credibleState || !isTerminalOrderStatus(incoming.status))) status = 'unknown';
+  const priced = incoming.avgPrice !== null;
+  const usePrice = growth > 0 || (growth === 0 && priced &&
+    (existing.avgPrice === null || (incoming.reportAt ?? 0) >= (existing.reportAt ?? 0)));
   return {
     ...existing,
     exchangeOrderId: incoming.exchangeOrderId || existing.exchangeOrderId,
-    filledQty,
-    accountedQty: existing.accountedQty, // Only mutated by the position accounting transaction
-    avgPrice: newerPrice ? (incoming.avgPrice ?? (growth === 0 ? existing.avgPrice : null)) : existing.avgPrice,
-    reportAt: newerPrice ? incoming.reportAt ?? existing.reportAt : existing.reportAt,
+    filledQty: growth > 0 ? incoming.filledQty : existing.filledQty,
+    avgPrice: usePrice ? incoming.avgPrice : existing.avgPrice,
+    reportAt: usePrice ? (priced ? incoming.reportAt ?? null : null) : existing.reportAt,
+    statusAt: credibleState && eventAt !== null ? eventAt : lastStatusAt,
     status,
     positionId: incoming.positionId ?? existing.positionId,
     updatedAt: Math.max(existing.updatedAt, incoming.updatedAt),
-    closedAt,
+    closedAt: isTerminalOrderStatus(status) ? existing.closedAt ?? incoming.closedAt ?? incoming.updatedAt : null,
   };
+}
+
+// An open-order snapshot carries state and cumulative quantity even when it contains no execution price.
+export function recordWickOpenSnapshot(store: WickStore, open: OpenOrderSummary, original: WickOrderRecord, at: number): WickOrderRecord {
+  const current = store.getOrder(original.clientOrderId) ?? original;
+  assertWickReport(open, current, original.role, 'live');
+  const merged = mergeOrderMonotonic(current, {
+    ...current, exchangeOrderId: open.orderId, filledQty: open.filledQuantity, avgPrice: null, reportAt: null,
+    statusAt: open.updateTime ?? null, status: open.status, updatedAt: at, closedAt: null,
+  });
+  if (current.status !== merged.status || current.statusAt !== merged.statusAt || current.exchangeOrderId !== merged.exchangeOrderId ||
+      cmp(current.filledQty, merged.filledQty) !== 0) store.upsertOrder(merged);
+  return merged;
 }
 
 export interface QuoterAsterApi {
@@ -397,6 +410,7 @@ export class WickQuoter {
       const open = venueOpenMap.get(ord.clientOrderId);
       if (open) {
         if (!this.matchesCatch(open, ord, 'live')) continue;
+        slot.order = recordWickOpenSnapshot(this.store, open, ord, this.now());
         await this.cancelSlot(slot.key, 'live', signal, true);
         continue;
       }
@@ -448,7 +462,7 @@ export class WickQuoter {
       exchangeOrderId: report.orderId,
       filledQty: report.filledQuantity,
       avgPrice: report.averagePrice,
-      reportAt: report.updateTime,
+      reportAt: report.updateTime, statusAt: report.updateTime,
       status: report.status,
       updatedAt: receivedAt,
       closedAt: terminal ? receivedAt : null,

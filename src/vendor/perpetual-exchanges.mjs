@@ -11,7 +11,7 @@
 import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAdditionalMessage, getAdditionalControlResponse } from './perpetual-additional-exchanges.mjs';
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
 import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS, MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
-import { readJsonResponse } from './response.mjs';
+import { ExchangeResponseError, readJsonResponse } from './response.mjs';
 import { canonicalBase } from './asset-identity.mjs';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
@@ -279,6 +279,9 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : {}) })).filter(item => item.identity)
         .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
+    // Publishing the other product alone would retire contracts from the last complete catalog.
+    const limited = results.find(result => result.status === 'rejected' && result.reason instanceof ExchangeResponseError && result.reason.code === 'response_limit');
+    if (limited) throw limited.reason;
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;
     rows = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
   } else if (exchangeId === 'gate') {

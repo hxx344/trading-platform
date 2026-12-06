@@ -1404,7 +1404,7 @@ test('默认代币：v0.116.0 之前初始化的库补入新加的默认代币�
   assert.ok(!again.store.tokens().some(token => token.address === EURC));
 });
 
-test('新池型与目录筛选：Uniswap v2 类池子按登记费率入目录并显示场所名；过浅的池子不进目录，调低深度门槛后下次刷新收进来', async t => {
+test('新池型与目录筛选：v2 登记费率与场所正确，降低深度后在下个新区块发现浅池', async t => {
   const v2 = FACTORIES.find(factory => factory.label === 'Uniswap v2')!;
   const pools = makePools();
   const pool = (factory: FactoryInfo, tier: bigint | undefined, fee: bigint, depthUsd: number, serial: number): FakePool => {
@@ -1423,9 +1423,50 @@ test('新池型与目录筛选：Uniswap v2 类池子按登记费率入目录并
   assert.ok(!view.pools.some(entry => entry.address === shallow.address));
   assert.ok(view.pools.some(entry => entry.kind === 'Aerodrome Slipstream'));
   s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
-  s.advanceClock(11 * 60_000);
+  assert.ok(!s.engine.views.state().pools.some(entry => entry.address === shallow.address));
   await s.step();
-  assert.ok(s.engine.views.state().pools.some(entry => entry.address === shallow.address), '门槛调低后下次刷新收进目录');
+  assert.ok(s.store.pools().some(entry => entry.address === shallow.address), '首个新区块重查并持久化，省去十分钟等待');
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, false, '目录快照不能替代出价区块的深度');
+  const refreshed = s.engine.views.state().directory.at;
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, refreshed, '目录发现后下一块按新池子读状态');
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, true);
+  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, false);
+  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, refreshed, '提高或重复保存门槛均不额外发现目录');
+});
+
+test('目录发现途中降低深度：丢弃旧代结果，下块发现失败保留完整目录，30 秒后自愈', async t => {
+  const s = setup(t);
+  await s.ready();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 100_000_000 } });
+  s.advanceClock(10 * 60_000); await s.step();
+  assert.deepEqual(s.store.pools(), []);
+  let lowered = false;
+  s.chain.state.poolReply = (_address, method) => {
+    if (!lowered && method === selector('getReserves()')) {
+      lowered = true;
+      s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
+    }
+    return undefined;
+  };
+  s.advanceClock(10 * 60_000); await s.step();
+  assert.ok(lowered);
+  assert.deepEqual(s.store.pools(), []);
+  s.chain.state.poolReply = (_address, method) => method === selector('getReserves()') ? null : undefined;
+  await s.step();
+  const failed = s.engine.views.state().directory;
+  assert.match(failed.error ?? '', /状态读取不完整/);
+  assert.deepEqual(s.store.pools(), []);
+  s.chain.state.poolReply = null;
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, failed.at);
+  s.advanceClock(30_000); await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.equal(s.store.pools().length, 3);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
 });
 
 test('合约登记的 v2 类费率与本版本不一致时核对不过', async t => {

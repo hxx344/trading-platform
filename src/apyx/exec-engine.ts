@@ -483,6 +483,7 @@ export class ApyxExecEngine {
       const spellings = new Set([sender]);
       if (typeof confirmation === 'string' && lower(confirmation.trim()) === sender) spellings.add(confirmation);
       const replies = await rpc.batch(unlocated.map(prior => ({ method: 'eth_getTransactionByHash', params: [prior.txHash] }))).catch(() => []);
+      if (this.closed) throw new ContractError(503, 'stopping', '钱包交易核对期间服务已停止');
       for (const [index, prior] of unlocated.entries()) {
         // 旧 HTTP 按原确认文本生成摘要。只有命中才能确认归属。
         if (!prior.sender && [...spellings].some(confirmOperator =>
@@ -498,6 +499,7 @@ export class ApyxExecEngine {
     }
     const highest = this.store.highestUnverifiedNonce(sender, replacement);
     const consumed = await checkLegacyNonceBeforeSigning(rpc, sender, highest, planned);
+    if (this.closed) throw new ContractError(503, 'stopping', '钱包交易核对期间服务已停止');
     if (consumed !== null) this.store.consumeDeployNoncesThrough(sender, consumed);
   }
 
@@ -760,7 +762,7 @@ export class ApyxExecEngine {
         const isPreflightDefinitive = !dispatched
           && error instanceof ContractError
           && ((error.status >= 400 && error.status < 500) || error.status === 502 || error.status === 503);
-        if (isPreflightDefinitive) {
+        if (isPreflightDefinitive && !this.closed) {
           this.store.saveCommand({
             requestId,
             subject,
@@ -1274,6 +1276,7 @@ export class ApyxExecEngine {
         throw new ContractError(502, 'rpc_failed', `估算主网授权交易失败：${sanitizeExecError(error)}`);
       }
       await this.checkWalletNonceBeforeSigning(rpc, opAddr, plan.nonce, undefined, input.confirmWallet);
+      if (this.draining || this.closed) throw new ContractError(503, 'stopping', '服务正在停止，已中止新的钱包授权');
       if (!this.wallet || this.walletMode() !== 'eoa' || this.operatorAddress() !== opAddr || this.ioStopCtrl.signal.aborted) {
         throw new ContractError(409, 'wallet_changed', '原授权钱包已更换或服务已停止');
       }

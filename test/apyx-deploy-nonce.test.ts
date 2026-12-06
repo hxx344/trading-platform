@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ApyxExecStore, type ApyxDeployNonceRecord } from '../src/apyx/exec-store.ts';
 import type { ApyxApproveTxRecord, ApyxCommandRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
-import { DEFAULT_VAULT_GUARD_CONFIG } from '../src/apyx/vault-deploy.ts';
-import { checkLegacyNonceBeforeSigning, computeCreateAddress, serializeVaultGuardConfig, vaultDeployIntentHash } from '../src/apyx/wallet.ts';
+import { DEFAULT_VAULT_GUARD_CONFIG, encodeVaultDeploymentData } from '../src/apyx/vault-deploy.ts';
+import { checkLegacyNonceBeforeSigning, computeCreateAddress, matchesStoredVaultDeployment, serializeVaultGuardConfig,
+  VAULT_DEPLOY_REDEPLOY_AFTER_MS, vaultDeployIntentHash } from '../src/apyx/wallet.ts';
+import { addressOf, signTransaction } from '../src/mev/codec.ts';
 
 const sender = '0x' + 'ab'.repeat(20), other = '0x' + 'cd'.repeat(20), owner = '0x' + 'ef'.repeat(20);
 const hash = (n: number) => '0x' + n.toString(16).padStart(64, '0');
@@ -126,7 +128,7 @@ test('最终账户计数大于旧在途 nonce 后，重启切到滞后节点也�
   f.store.insertApproveTx({ ...approval, txHash: hash(31), owner: other, nonce: 8 }, true);
 });
 
-test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址、意图和引用逐笔核对', t => {
+test('暂存已删的 v0.196.0 命令按原时间恢复占号，同 nonce 各个候选的意图都经原签名核实后才允许加价', t => {
   const f = fixture(t);
   function save(id: string, referenceId: string, setup: unknown, acceptedAt: number, operation = 'vault-deploy', kind = 'apyx-vault-deploy') {
     f.store.saveCommand({ requestId: id, subject: 'test', operation, state: 'accepted', rejectionCode: null, referenceKind: kind,
@@ -147,13 +149,17 @@ test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址
   f.reopen();
   assert.equal(f.store.highestUnverifiedNonce(sender), 3);
   assert.equal(f.store.highestUnverifiedNonce(sender, replace(a)), 3);
-  assert.equal(f.store.highestUnverifiedNonce(sender, replace(b)), null);
+  assert.equal(f.store.highestUnverifiedNonce(sender, replace(b)), 3);
+  assert.equal(f.store.hasDeployNonce(a), false);
+  assert.equal(f.store.hasDeployNonce(b), false);
   assert.equal(f.store.highestUnverifiedNonce(other, replace(incomplete)), 4);
   assert.equal(f.store.hasDeployNonce(incomplete), false);
   assert.equal(f.store.getCommandAnySubject('no-snapshot')?.referenceId, hash(5));
   const older = candidate(7, 10);
   f.store.importDeployNonce(older);
   f.store.importDeployNonce(b);
+  assert.equal(f.store.highestUnverifiedNonce(sender, replace(b)), 3);
+  f.store.importDeployNonce(a);
   assert.equal(f.store.highestUnverifiedNonce(sender, replace(b)), null);
   f.store.rejectDeployNonce(sender, 3, b.txHash);
   f.reopen();
@@ -161,6 +167,49 @@ test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址
   const rows = f.store.db.prepare('SELECT * FROM apyx_deploy_nonces').all();
   assert.equal(rows.length, 4);
   assert.ok(!JSON.stringify(rows).includes('private-fixture-marker'));
+});
+
+test('旧快照更换 Owner 或护栏后只占 nonce，复算出原签名才可对同一哈希加价', t => {
+  const testKey = '0x' + '55'.repeat(32);
+  const operator = addressOf(testKey).toLowerCase(), nonce = 3, at = 100;
+  const tx = { chainId: 1n, nonce: BigInt(nonce), gasLimit: 4_200_000n, maxFeePerGas: 5_000_000_000n,
+    maxPriorityFeePerGas: 1_500_000_000n, to: null, value: 0n, data: encodeVaultDeploymentData(owner, operator, DEFAULT_VAULT_GUARD_CONFIG) };
+  const original = signTransaction(tx, testKey);
+  const pending = { hash: original.hash, nonce, at, expectedVaultAddress: computeCreateAddress(operator, nonce),
+    gasLimit: tx.gasLimit.toString(), maxFeePerGas: tx.maxFeePerGas.toString(), maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString() };
+  const record = { sender: operator, nonce, at, txHash: original.hash, intentHash: vaultDeployIntentHash(operator, owner, guard) };
+  const bumped = signTransaction({ ...tx, maxFeePerGas: 7_000_000_000n, maxPriorityFeePerGas: 2_000_000_000n }, testKey);
+  const next = { ...record, at: at + VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1, txHash: bumped.hash };
+  for (const changed of [
+    { expectedOwner: other, guardConfig: DEFAULT_VAULT_GUARD_CONFIG },
+    { expectedOwner: owner, guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true } },
+  ]) {
+    const f = fixture(t);
+    const changedGuard = serializeVaultGuardConfig(changed.guardConfig);
+    const wrong = { ...record, intentHash: vaultDeployIntentHash(operator, changed.expectedOwner, changedGuard) };
+    const oldSetup = { stage: 'deploying', operatorAddress: operator, expectedOwner: changed.expectedOwner, guardConfig: changedGuard, deploy: pending };
+    f.store.saveCommand(receipt(33, { referenceId: original.hash, responseJson: JSON.stringify({ wallet: { ...emptyWallet, vaultSetup: oldSetup } }) }));
+    f.reopen();
+    const stored = f.store.db.prepare('SELECT sender, nonce, intent_hash, observed_at FROM apyx_deploy_nonces WHERE tx_hash = ?').get(original.hash);
+    assert.deepEqual({ ...stored }, { sender: operator, nonce, intent_hash: null, observed_at: at });
+    assert.equal(f.store.highestUnverifiedNonce(operator, replace(wrong)), nonce);
+    assert.equal(f.store.highestUnverifiedNonce(operator, replace(record)), nonce);
+    assert.throws(() => f.store.reserveDeployNonce({ ...next, intentHash: wrong.intentHash }, original.hash), conflict);
+    f.store.db.exec("CREATE TRIGGER already_located BEFORE INSERT ON apyx_deploy_nonces BEGIN SELECT RAISE(ABORT, 'repeat migration'); END");
+    f.reopen();
+    f.store.db.exec('DROP TRIGGER already_located');
+    assert.equal(matchesStoredVaultDeployment(pending, testKey, changed.expectedOwner, changed.guardConfig), false);
+    assert.equal(matchesStoredVaultDeployment(pending, testKey, owner, DEFAULT_VAULT_GUARD_CONFIG), true);
+    f.store.importDeployNonce(record);
+    f.reopen();
+    assert.equal(f.store.hasDeployNonce(record), true);
+    assert.equal(f.store.hasDeployNonce(wrong), false);
+    assert.equal(f.store.highestUnverifiedNonce(operator, replace(record)), null);
+    assert.throws(() => f.store.reserveDeployNonce({ ...next, intentHash: wrong.intentHash }, original.hash), conflict);
+    f.store.reserveDeployNonce(next, original.hash);
+    assert.equal(f.store.hasDeployNonce(next), true);
+    assert.equal(f.store.highestUnverifiedNonce(operator, replace(record)), nonce);
+  }
 });
 
 test('旧库只收已受理且引用非零交易哈希的部署，残缺投影保留待核，重复回执不覆盖已知交易', t => {
@@ -192,6 +241,10 @@ test('旧库只收已受理且引用非零交易哈希的部署，残缺投影�
   assert.deepEqual(first[3], { txHash: hash(13), requestId: '', payloadHash: '', at: 13, sender: null });
   assert.deepEqual(f.store.unlocatedDeploys(other), first);
   assert.deepEqual(f.store.unlocatedDeploys(sender, 0), []);
+  assert.equal(f.store.hasDeployNonce(known), false);
+  assert.equal(f.store.highestUnverifiedNonce(sender, replace(known)), known.nonce);
+  assert.throws(() => f.store.importDeployNonce({ ...known, sender: other }), conflict);
+  f.store.importDeployNonce(known);
   assert.equal(f.store.hasDeployNonce(known), true);
   assert.equal(f.store.hasDeployNonce({ ...known, sender: other }), false);
   assert.equal(f.store.hasDeployNonce({ ...known, nonce: known.nonce + 1 }), false);

@@ -5352,12 +5352,15 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
     async cancelOrders() {},
   };
 
-  const openEngine = (dataDir: string) => new ApyxExecEngine({
+  const openEngine = (
+    dataDir: string,
+    createRpcClient: (url: string, signal: AbortSignal) => RpcClient = makeMockRpc,
+  ) => new ApyxExecEngine({
     dataDir,
     getMonitorSnapshot: () => makeSnapshot({ now }),
     otherWallets: () => [externalOtherAddr],
     cowClient: mockCow,
-    createRpcClient: () => makeMockRpc(),
+    createRpcClient,
     now: () => now,
     log: () => {},
   });
@@ -5469,6 +5472,45 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
         assert.equal(broadcastAttempts.length, before + 1);
         assert.equal(broadcastAttempts[before]!.nonce, occupied + 1);
         assert.equal(readApyxVaultSetup(fixture.dataDir)!.deploy?.hash, broadcastAttempts[before]!.hash);
+      });
+    }
+
+    for (const action of ['drain', 'close'] as const) {
+      await t.test(`EOA 授权等待旧交易最终 nonce 时进入 ${action}，返回 503 stopping 且零广播`, async sub => {
+        const dataDir = mkdtempSync(join(dir, `approve-${action}-`));
+        let entered!: (signal: AbortSignal) => void;
+        let release!: () => void;
+        const reading = new Promise<AbortSignal>(resolve => { entered = resolve; });
+        const held = new Promise<void>(resolve => { release = resolve; });
+        const base = makeMockRpc();
+        const stopping = openEngine(dataDir, (_url, signal) => ({
+          ...base,
+          async request(method, params, timeout) {
+            if (method === 'eth_getTransactionCount' && typeof params[1] === 'object') {
+              entered(signal);
+              await held;
+            }
+            return base.request(method, params, timeout);
+          },
+        }));
+        sub.after(async () => { release(); await stopping.drain(); });
+        await stopping.setupWallet({ privateKey: opPk });
+        insertWalletHistory(stopping, 'vault', opAddr, opNonce - 1);
+        const before = broadcastAttempts.length;
+        const pending = stopping.approveToken({
+          requestId: 'stopping-approve', token: 'USDC', amount: '1', confirmWallet: opAddr,
+        }, 's1');
+        const io = await Promise.race([reading, pending.then(() => assert.fail('授权未等候最终 nonce 查询'))]);
+        const stopped = stopping[action]();
+        assert.equal(io.aborted, action === 'close');
+        release();
+        await assert.rejects(pending, { status: 503, code: 'stopping' });
+        await stopped;
+        assert.equal(broadcastAttempts.length, before);
+        const reopened = openEngine(dataDir);
+        sub.after(() => reopened.close());
+        if (action === 'drain') assert.equal(reopened.command('stopping-approve', 's1')?.state, 'rejected');
+        assert.equal(reopened.store.listRecentApproveTxs().length, 0);
       });
     }
 

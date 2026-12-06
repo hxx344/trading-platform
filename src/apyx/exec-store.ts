@@ -8,8 +8,7 @@ import { cmp, fromUnits, sub, units } from '../decimal.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { scaleBigInt } from './abi.ts';
 import { isAddress } from '../mev/codec.ts';
-import { DEFAULT_VAULT_GUARD_CONFIG } from './vault-deploy.ts';
-import { computeCreateAddress, vaultDeployIntentHash, type ApyxReceiptSearch } from './wallet.ts';
+import { computeCreateAddress, type ApyxReceiptSearch } from './wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
 import { unpackCowOrderUid } from './cow-eip712.ts';
 import {
@@ -458,7 +457,7 @@ export class ApyxExecStore {
       FROM apyx_commands AS c
       WHERE c.operation = 'vault-deploy' AND c.state = 'accepted' AND c.reference_kind = 'apyx-vault-deploy'
       AND c.rejection_code IS NULL AND length(c.reference_id) = 66 AND NOT EXISTS (
-        SELECT 1 FROM apyx_deploy_nonces d WHERE d.tx_hash = lower(c.reference_id) AND d.intent_hash IS NOT NULL)
+        SELECT 1 FROM apyx_deploy_nonces d WHERE d.tx_hash = lower(c.reference_id))
       ORDER BY c.accepted_at, c.rowid`).all() as {
         reference_id: string; request_id: string; payload_hash: string; setup_json: string | null; accepted_at: number;
       }[];
@@ -476,15 +475,9 @@ export class ApyxExecStore {
         if (!isAddress(sender) || typeof tx?.hash !== 'string' || tx.hash.toLowerCase() !== hash ||
             !Number.isSafeInteger(tx.nonce) || tx.nonce < 0 || !isAddress(tx.expectedVaultAddress) ||
             tx.expectedVaultAddress.toLowerCase() !== computeCreateAddress(sender, tx.nonce)) continue;
-        let intent: string | null = null;
-        const guard = setup.guardConfig;
-        if (isAddress(setup.expectedOwner) && sender.toLowerCase() !== setup.expectedOwner.toLowerCase() &&
-            guard && typeof guard === 'object' && Object.keys(DEFAULT_VAULT_GUARD_CONFIG).every(k => Object.hasOwn(guard, k))) {
-          try { intent = vaultDeployIntentHash(sender, setup.expectedOwner, guard); }
-          catch { /* 占号已知；参数不完整或无效时不能授权加价。 */ }
-        }
+        // 启动补录可能投影后来变更的 Owner 或护栏，只有原签名证据能确认部署参数。
         const at = Number.isSafeInteger(tx.at) && tx.at >= 0 ? tx.at : receipt.accepted_at;
-        this.writeDeployEvidence(sender.toLowerCase(), tx.nonce, hash, intent, at);
+        this.writeDeployEvidence(sender.toLowerCase(), tx.nonce, hash, null, at);
       }
     });
   }

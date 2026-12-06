@@ -57,14 +57,28 @@ function restoreReceiptSearch(raw: unknown): ApyxReceiptSearch {
   const result: ApyxReceiptSearch = {};
   try {
     const stored = JSON.parse(String(raw));
-    const range = stored?.range, path = stored?.ancestry;
+    const range = stored?.range;
     const validHeight = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
     const validHash = (s: unknown): s is string => typeof s === 'string' && /^0x[0-9a-f]{64}$/.test(s);
     if (validHeight(range?.low) && validHeight(range?.high) && range.high >= range.low) result.range = range;
-    if (validHeight(path?.target) && validHeight(path?.height) && validHeight(path?.root) && path.target < path.height && path.height <= path.root &&
-        validHash(path.hash) && validHash(path.rootHash) && (path.parentHash === null || validHash(path.parentHash))) result.ancestry = path;
+    // 旧版仅存一个 ancestry；已校验的祖先路径按目标高度续用。
+    type Path = NonNullable<ApyxReceiptSearch['paths']>[number];
+    const paths: unknown[] = Array.isArray(stored?.paths) ? stored.paths.slice(-3) : [stored?.ancestry];
+    result.paths = paths.filter((value): value is Path => {
+      if (!value || typeof value !== 'object') return false;
+      const path = value as Partial<Path>;
+      return validHeight(path.target) && validHeight(path.height) && validHeight(path.root) &&
+        path.target < path.height && path.height <= path.root && validHash(path.hash) && validHash(path.rootHash) &&
+        (path.parentHash === null || validHash(path.parentHash));
+    });
+    if (['indexed', 'recorded', 'nonce'].includes(stored?.nextProof)) result.nextProof = stored.nextProof;
   } catch { /* 缺失或损坏的游标从原证据重建。 */ }
   return result;
+}
+
+function receiptSearchJson(search?: ApyxReceiptSearch): string | null {
+  if (!search || (!search.range && !search.paths?.length && !search.nextProof)) return null;
+  return JSON.stringify({ range: search.range, paths: search.paths, nextProof: search.nextProof });
 }
 
 export type ApyxCowOrderInsert = Omit<
@@ -480,7 +494,7 @@ export class ApyxExecStore {
   }
 
   savePendingReceiptSearch(kind: WalletTxKind, hash: string, search?: ApyxReceiptSearch): void {
-    const content = search?.range || search?.ancestry ? JSON.stringify({ range: search.range, ancestry: search.ancestry }) : null;
+    const content = receiptSearchJson(search);
     this.db.prepare(`UPDATE ${receiptTables[kind]} SET receipt_search_json = ?
       WHERE tx_hash = ? AND status IN ('prepared','sent') AND receipt_search_json IS NOT ?`).run(content, hash, content);
   }
@@ -524,9 +538,9 @@ export class ApyxExecStore {
     const guard = 'WHERE tx_hash = ? AND status = ? AND receipt_recheck_at = ?';
     if (evidence.state === 'pending') {
       // 已取得的定位进度在下一轮继续；能力不足的旧行延后重试，仍可换节点重新核实。
-      const progress = search?.range || search?.ancestry;
+      const progress = search?.range || search?.paths?.length;
       this.db.prepare(`UPDATE ${table} SET receipt_recheck_at = ?, receipt_search_json = ?, error = ? ${guard}`)
-        .run(now + (progress ? 5000 : 60_000), progress ? JSON.stringify(search) : null,
+        .run(now + (progress ? 5000 : 60_000), receiptSearchJson(search),
           evidence.detail ?? '历史原交易仍待最终链证据，可更换支持历史读取的以太坊主网 RPC', row.hash, row.status, row.nextAt);
     } else {
       this.db.prepare(`UPDATE ${table} SET status = ?, block_number = ?, block_hash = ?, error = ?,

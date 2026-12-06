@@ -1079,7 +1079,8 @@ export function signVaultOperatorTx(plan: PlannedVaultOperatorTx, operatorPrivat
 
 /** 仅按存档和同一把钱包密钥复原原始字节，签名须通过同一白名单且逐字匹配已有交易哈希。 */
 export function recoverOriginalWalletTx(row: ApyxApproveTxRecord | ApyxVaultTxRecord, wallet: ApyxWalletFile, now = Date.now()): Hex {
-  if (!['prepared', 'sent', 'unverified'].includes(row.status) || !HASH_RE.test(row.txHash) || !Number.isSafeInteger(row.nonce) || row.nonce < 0) {
+  if (row.status === 'prepared') throw new Error('准备中的交易仍可能因未广播或节点明确拒收而释放 nonce，仅可查询公开字段');
+  if (!['sent', 'unverified'].includes(row.status) || !HASH_RE.test(row.txHash) || !Number.isSafeInteger(row.nonce) || row.nonce < 0) {
     throw new Error('仅能恢复身份完整的在途或旧版待核交易');
   }
   const sender = walletOperatorAddress(wallet), key = walletOperatorPrivateKey(wallet);
@@ -1330,8 +1331,11 @@ export function buildVaultOwnerCalldata(
 
 const UINT256_MAX = (1n << 256n) - 1n;
 type NonceRange = { low: number; high: number };
-export interface ApyxReceiptSearch extends FinalityCursor {
+type ReceiptProofSource = 'indexed' | 'recorded' | 'nonce';
+export interface ApyxReceiptSearch {
   range?: NonceRange;
+  paths?: NonNullable<FinalityCursor['ancestry']>[];
+  nextProof?: ReceiptProofSource;
   retryAt?: number;
 }
 export type ApyxReceiptSearches = Map<string, ApyxReceiptSearch>;
@@ -1359,8 +1363,30 @@ function pendingReceipt(detail?: string): ApproveReceiptStatus {
 
 const ETH_HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
 
-function canonicalReceiptBlock(rpc: RpcClient, height: number, final: ReceiptBlock, search: ApyxReceiptSearch) {
-  return resolveFinalizedAncestor(rpc, height, final, search, ETH_HISTORY_STORAGE);
+/** 索引回执、旧块线索和 nonce 最多提出三个高度。每轮推进一个深度证明，同高度共用结果。 */
+function receiptBlockProof(rpc: RpcClient, final: ReceiptBlock, search: ApyxReceiptSearch, targets: Record<ReceiptProofSource, number | undefined>) {
+  const sources: ReceiptProofSource[] = ['indexed', 'recorded', 'nonce'];
+  const start = sources.indexOf(search.nextProof ?? 'indexed');
+  const order = [...sources.slice(start), ...sources.slice(0, start)];
+  const source = order.find(key => targets[key] !== undefined && targets[key]! < final.number);
+  let selected = source && targets[source];
+  let proof: Promise<ReceiptBlock> | undefined;
+  return (height: number) => {
+    if (height === final.number) return Promise.resolve(final);
+    // nonce 区间可能在本轮才定位到唯一高度。
+    selected ??= height;
+    if (selected !== height) return undefined;
+    if (!proof) {
+      search.nextProof = sources[(sources.indexOf(source ?? 'nonce') + 1) % sources.length];
+      const cursor: FinalityCursor = { ancestry: search.paths?.find(path => path.target === height) };
+      proof = resolveFinalizedAncestor(rpc, height, final, cursor, ETH_HISTORY_STORAGE).finally(() => {
+        const paths = (search.paths ?? []).filter(path => path.target !== height);
+        if (cursor.ancestry) paths.push(cursor.ancestry);
+        search.paths = paths.slice(-3);
+      });
+    }
+    return proof;
+  };
 }
 
 function originalReceipt(raw: unknown, hash: string, sender: string) {
@@ -1395,8 +1421,8 @@ async function narrowNonceRange(rpc: RpcClient, sender: string, nonce: bigint, r
   }
 }
 
-async function finalizedNonceTransaction(rpc: RpcClient, height: number, final: ReceiptBlock, sender: string, nonce: bigint, search: ApyxReceiptSearch) {
-  const canonical = await canonicalReceiptBlock(rpc, height, final, search);
+async function finalizedNonceTransaction(rpc: RpcClient, canonical: ReceiptBlock, sender: string, nonce: bigint) {
+  const height = canonical.number;
   const raw = await rpc.request('eth_getBlockByNumber', [toQuantity(height), true]) as { transactions?: unknown } | null;
   const block = parseApyxBlockHeader(raw);
   if (block.number !== height || block.hash !== canonical.hash || !Array.isArray(raw?.transactions)) throw new Error('缺少规范区块的完整交易');
@@ -1439,42 +1465,42 @@ export async function checkApproveReceipt(
 
   const search = options.searches?.get(hash) ?? {};
   options.searches?.set(hash, search);
-  let waitingForFinality = false;
-  const nonceProofHeight = search.range && search.range.low === search.range.high && search.ancestry?.target === search.range.low
-    ? search.range.low : null;
-  if (receipt?.ok && receipt.result != null) {
+  let indexed: ReturnType<typeof originalReceipt> = null;
+  try {
+    if (receipt?.ok && receipt.result != null) indexed = originalReceipt(receipt.result, hash, owner);
+  } catch { /* 解析失败仍可使用最终块中的原回执或同 nonce 的完整交易。 */ }
+  const known = options.knownBlock;
+  const knownHeight = known && Number.isSafeInteger(known.number) && known.number >= 0 &&
+    known.number <= final.number && HASH_RE.test(known.hash) ? known.number : undefined;
+  const nonceHeight = search.range?.low === search.range?.high ? search.range?.low : undefined;
+  const proveBlock = receiptBlockProof(rpc, final, search, { indexed: indexed?.blockNumber, recorded: knownHeight, nonce: nonceHeight });
+  let pendingProof: string | undefined;
+  if (indexed && indexed.blockNumber <= final.number) {
     try {
-      const result = originalReceipt(receipt.result, hash, owner);
-      if (result && result.blockNumber <= final.number && (nonceProofHeight === null || result.blockNumber === nonceProofHeight || result.blockNumber === final.number)) {
-        const canonical = await canonicalReceiptBlock(rpc, result.blockNumber, final, search);
-        if (canonical.hash === result.blockHash) {
-          options.searches?.delete(hash);
-          return result;
-        }
+      const canonical = await proveBlock(indexed.blockNumber);
+      if (canonical?.hash === indexed.blockHash) {
+        options.searches?.delete(hash);
+        return indexed;
       }
-      waitingForFinality = !!result && result.blockNumber > final.number;
     } catch (error) {
-      if (error instanceof ReceiptAncestryPending) return pendingReceipt(error.message);
+      if (error instanceof ReceiptAncestryPending) pendingProof = error.message;
     }
   }
 
-  const known = options.knownBlock;
-  if (known && (nonceProofHeight === null || nonceProofHeight === known.number) &&
-      Number.isSafeInteger(known.number) && known.number >= 0 && known.number <= final.number && HASH_RE.test(known.hash)) {
+  if (known && knownHeight !== undefined) {
     try {
-      const block = await canonicalReceiptBlock(rpc, known.number, final, search);
-      if (block.hash === lower(known.hash)) {
+      const block = await proveBlock(knownHeight);
+      if (block?.hash === lower(known.hash)) {
         const result = await originalReceiptInBlock(rpc, block, hash, owner);
         if (result) { options.searches?.delete(hash); return result; }
       }
     } catch (error) {
-      if (error instanceof ReceiptAncestryPending) return pendingReceipt(error.message);
+      if (error instanceof ReceiptAncestryPending) pendingProof = error.message;
     }
   }
 
   const now = (options.now ?? Date.now)();
-  if (search.retryAt && now < search.retryAt) return pendingReceipt();
-  options.searches?.set(hash, search);
+  if (search.retryAt && now < search.retryAt) return pendingReceipt(pendingProof);
   try {
     if (!search.range || search.range.high > final.number) {
       const recent = Math.max(0, final.number - 32);
@@ -1483,8 +1509,9 @@ export async function checkApproveReceipt(
       if (!last?.ok) throw new Error('缺少最终账户 nonce');
       const lastCount = quantity(last.result);
       if (lastCount <= target) {
-        options.searches?.delete(hash);
-        if (waitingForFinality) return pendingReceipt('已收到链尖回执，等待最终区块确认');
+        delete search.range;
+        if (pendingProof) return pendingReceipt(pendingProof);
+        if (indexed && indexed.blockNumber > final.number) return pendingReceipt('已收到链尖回执，等待最终区块确认');
         const delayed = options.submittedAt !== undefined && now - options.submittedAt >= 120_000;
         return pendingReceipt(delayed ? '最终区块尚未使用该 nonce，继续按原哈希核对。可暂停实盘后更换主网 RPC 核验' : undefined);
       }
@@ -1498,7 +1525,9 @@ export async function checkApproveReceipt(
     }
     await narrowNonceRange(rpc, owner, target, search.range);
     if (search.range.low !== search.range.high) return pendingReceipt('最终 nonce 已被使用，正在定位实际入块的交易');
-    const tx = await finalizedNonceTransaction(rpc, search.range.low, final, owner, target, search);
+    const block = await proveBlock(search.range.low);
+    if (!block) return pendingReceipt(pendingProof ?? '正在分批核实同 nonce 交易的最终规范块');
+    const tx = await finalizedNonceTransaction(rpc, block, owner, target);
     if (tx.hash !== hash) {
       options.searches?.delete(hash);
       return { state: 'replaced', blockNumber: tx.block.number, blockHash: tx.block.hash,
@@ -1515,7 +1544,7 @@ export async function checkApproveReceipt(
   }
   delete search.range;
   search.retryAt = now + 60_000;
-  return pendingReceipt('缺少可核实的最终交易或回执。请暂停实盘，在钱包设置切换支持历史账户 nonce、区块完整交易和回执的以太坊主网 RPC，系统将继续核对');
+  return pendingReceipt(pendingProof ?? '缺少可核实的最终交易或回执。请暂停实盘，在钱包设置切换支持历史账户 nonce、区块完整交易和回执的以太坊主网 RPC，系统将继续核对');
 }
 
 async function originalReceiptInBlock(rpc: RpcClient, block: ReceiptBlock, hash: string, owner: string) {

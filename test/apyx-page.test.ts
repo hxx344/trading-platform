@@ -16,21 +16,41 @@ import type { ApyxExecStateView } from '../src/apyx/exec-engine.ts';
 import { buildVaultOwnerCalldata } from '../src/apyx/wallet.ts';
 import {
   buildOwnerCalldataRequest,
+  buildQuickApproveRequest,
+  buildQuickDepositRequest,
+  buildQuickWithdrawRequest,
+  buildSafeTxBuilderJson,
   configToDraft,
   DEFAULT_VAULT_GUARD_DRAFT,
   filterActiveVaultOrders,
   formatOwnerCalldataPayloadJson,
+  generateRandomEthPrivateKey,
   guardDraftFromVaultState,
   insecurePage,
   liveStartBlocker,
   liveStartConfirmText,
   validateConfigDraft,
   validateVaultGuardDraft,
+  validateVaultStageDraft,
   validateWalletSetupDraft,
+  VAULT_DEPLOY_REDEPLOY_AFTER_MS,
+  vaultDeployBlocker,
+  vaultDeployConfirmText,
+  vaultReadyChecklist,
+  vaultSetupGuardSummary,
   ZERO_ETH_ADDRESS,
   type VaultOwnerCalldataDraft,
 } from '../web/src/apyx-exec-form.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
+import {
+  clearPendingBrowserTx,
+  fetchBrowserTxReceiptOnce,
+  readPendingBrowserTx,
+  savePendingBrowserTx,
+  sendBrowserTx,
+  waitForBrowserTxReceipt,
+  type Eip1193Provider,
+} from '../web/src/eth-browser-wallet.ts';
 import {
   APYX_HISTORY_STALE_MS,
   apyxHistoryRetention,
@@ -861,4 +881,314 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   clock += 5_000;
   const r4 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v3 } });
   assert.equal(r4.status, 204);
+});
+
+test('Apyx 一键部署向导与极简 Owner 表单纯函数：随机私钥、暂存校验、部署阻断器、快捷操作对齐后端与 Safe JSON', () => {
+  // 1) 随机私钥生成：跳过全 0 与 >= secp256k1.n 的非法值，返回有效 64 位 0x 私钥
+  let calls = 0;
+  const pk = generateRandomEthPrivateKey(arr => {
+    calls++;
+    if (calls === 1) { arr.fill(0); return arr; }
+    if (calls === 2) { arr.fill(0xff); return arr; }
+    arr.fill(0x2a);
+    return arr;
+  });
+  assert.equal(calls, 3);
+  assert.equal(pk, `0x${'2a'.repeat(32)}`);
+
+  // 2) 第 1 步一键部署暂存校验
+  const ownerAddr = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const vaultAddr = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const opAddr = '0xcccccccccccccccccccccccccccccccccccccccc';
+  assert.equal(validateVaultStageDraft({
+    expectedOwner: ZERO_ETH_ADDRESS,
+    operatorPrivateKey: pk,
+    rpcUrl: '',
+    guard: DEFAULT_VAULT_GUARD_DRAFT,
+  }).ok, false);
+  const validStage = validateVaultStageDraft({
+    expectedOwner: ownerAddr,
+    operatorPrivateKey: pk.slice(2),
+    rpcUrl: 'https://eth.example.com',
+    guard: DEFAULT_VAULT_GUARD_DRAFT,
+  });
+  assert.equal(validStage.ok, true);
+  if (validStage.ok) {
+    assert.equal(validStage.payload.operatorPrivateKey, pk);
+    assert.equal(validStage.payload.rpcUrl, 'https://eth.example.com');
+  }
+
+  // 3) 第 2/3 步部署阻断器与确认文案
+  const baseSetup = {
+    stage: 'staged' as const,
+    operatorAddress: opAddr,
+    expectedOwner: ownerAddr,
+    guardConfig: {
+      minOracleCr: '80000000', maxOracleCr: '100000000', maxOracleStaleSec: 604800,
+      ownerMaxBuyPrice: '92000000', minBuyDiscountBps: 800, maxOrderDuration: 600,
+      allowSellOrders: false, ownerMinSellPrice: '94000000', minSellCrRatioBps: 9500,
+    },
+    rpcHost: 'eth.example.com',
+    customRpc: true,
+    ethWei: '0',
+    nonce: 0,
+    estDeployGas: '4200000',
+    estDeployFeeWei: '10000000000000000',
+    gasEstimated: true,
+    deploy: null,
+    deployError: null,
+    rpcError: null,
+    checkedAt: 1_000_000,
+  };
+  assert.ok(vaultDeployBlocker(baseSetup, 1_000_000, null)?.includes('0 ETH'));
+  assert.equal(vaultDeployBlocker({ ...baseSetup, ethWei: '20000000000000000' }, 1_000_000, null), null);
+  assert.ok(vaultDeployConfirmText({ ...baseSetup, ethWei: '20000000000000000' }).includes(ownerAddr));
+  assert.ok(vaultSetupGuardSummary(baseSetup.guardConfig).includes('$0.92'));
+
+  const deployingSetup = {
+    ...baseSetup,
+    stage: 'deploying' as const,
+    ethWei: '20000000000000000',
+    deploy: {
+      hash: `0x${'ab'.repeat(32)}`,
+      nonce: 0,
+      expectedVaultAddress: vaultAddr,
+      gasLimit: '4200000',
+      maxFeePerGas: '3000000000',
+      maxPriorityFeePerGas: '1000000000',
+      at: 1_000_000,
+    },
+  };
+  assert.ok(vaultDeployBlocker(deployingSetup, 1_060_000, null)?.includes('等待主网确认'));
+  assert.equal(vaultDeployBlocker(deployingSetup, 1_000_000 + VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1, null), null);
+  assert.ok(vaultDeployConfirmText(deployingSetup).includes('加价 25%'));
+
+  // 4) 快捷 Owner 表单输出须与后端 buildVaultOwnerCalldata 100% 对齐，并校验 Safe Transaction Builder JSON
+  const depReq = buildQuickDepositRequest(vaultAddr, '3000');
+  assert.equal(depReq.ok, true);
+  if (depReq.ok) {
+    const depReply = buildVaultOwnerCalldata(depReq.body);
+    assert.equal(depReply.to, APYX_CONTRACTS.usdc.toLowerCase());
+    const safeJson = buildSafeTxBuilderJson(depReply, { createdAt: 1_800_000_000_000 });
+    assert.equal(safeJson.ok, true);
+    if (safeJson.ok) {
+      const parsed = JSON.parse(safeJson.json) as { chainId: string; transactions: { to: string; data: string }[] };
+      assert.equal(parsed.chainId, '1');
+      assert.equal(parsed.transactions[0]!.to, depReply.to);
+      assert.equal(parsed.transactions[0]!.data, depReply.data);
+    }
+  }
+  const appReq = buildQuickApproveRequest(vaultAddr, 'USDC', '3000');
+  assert.equal(appReq.ok, true);
+  if (appReq.ok) {
+    const appReply = buildVaultOwnerCalldata(appReq.body);
+    assert.equal(appReply.to, vaultAddr);
+  }
+  const wAllReq = buildQuickWithdrawRequest({ vaultAddress: vaultAddr, asset: 'USDC', withdrawAll: true, amount: '', to: ownerAddr });
+  assert.equal(wAllReq.ok, true);
+  if (wAllReq.ok) {
+    assert.equal(wAllReq.body.action, 'rescueERC20');
+    assert.equal(buildVaultOwnerCalldata(wAllReq.body).method, 'rescueERC20(address,address)');
+  }
+  const wPartReq = buildQuickWithdrawRequest({ vaultAddress: vaultAddr, asset: 'apxUSD', withdrawAll: false, amount: '12.5', to: ownerAddr });
+  assert.equal(wPartReq.ok, true);
+  if (wPartReq.ok) {
+    assert.equal(buildVaultOwnerCalldata(wPartReq.body).method, 'withdrawToken(address,address,uint256)');
+  }
+  const wEthReq = buildQuickWithdrawRequest({ vaultAddress: vaultAddr, asset: 'ETH', withdrawAll: false, amount: '0.05', to: ownerAddr });
+  assert.equal(wEthReq.ok, true);
+  if (wEthReq.ok) {
+    assert.equal(buildVaultOwnerCalldata(wEthReq.body).method, 'withdrawETH(address,uint256)');
+  }
+  // Safe Transaction Builder 禁止导入 to === null 的部署交易
+  const deployCall = buildVaultOwnerCalldata({ action: 'deploy', owner: ownerAddr, operator: opAddr });
+  assert.equal(buildSafeTxBuilderJson(deployCall).ok, false);
+
+  // 5) 3 步开跑前检查清单
+  const checklistPartial = vaultReadyChecklist({
+    available: true, mode: 'observe', status: 'stopped', sessionId: null, bootRecovered: true, bootRecoveryError: null,
+    haltReason: null, cooldownUntil: null, cooldownReason: null, blockReason: null,
+    config: DEFAULT_APYX_EXEC_CONFIG, configRevision: 1, configUpdatedAt: 1,
+    anchor: { ok: true, anchorCr: 0.9, cappedCr: 0.9, liveEstimatedCr: 0.9, strcAdjusted: false, reason: null, strcRefPrice: 90, strcSource: 'monitor', strcDrop1mPct: 0, strcDrop5mPct: 0, curveApxSpotSell: 0.88 },
+    tierPreviews: [],
+    wallet: {
+      configured: true, mode: 'vault', address: vaultAddr, tradingAddress: vaultAddr, operatorAddress: opAddr, vaultAddress: vaultAddr,
+      approveSupported: false, rpcHost: 'eth.example.com', customRpc: true, error: null,
+      onchain: { address: vaultAddr, chainId: 1, blockNumber: 1, blockTimestamp: 1, nonce: 1, ethWei: '10000000000000000', usdcBalanceRaw: '1000000000', apxBalanceRaw: '0', usdcAllowanceRaw: '0', apxAllowanceRaw: '0', checkedAt: 1 },
+      vault: {
+        vaultAddress: vaultAddr, codeVerified: true, codeHashMismatch: false, owner: ownerAddr, pendingOwner: ZERO_ETH_ADDRESS, operator: opAddr,
+        operatorMatches: true, ownerSeparationOk: true, paused: false, orderEpoch: '1',
+        minOracleCrRaw: '80000000', maxOracleCrRaw: '100000000', maxOracleStaleSec: 604800,
+        ownerMaxBuyPriceRaw: '92000000', minBuyDiscountBps: 800, maxOrderDuration: 600,
+        allowSellOrders: false, ownerMinSellPriceRaw: '94000000', minSellCrRatioBps: 9500,
+        oracleCrRaw: '90000000', oracleUpdatedAtSec: 1, oracleValid: true, vaultEthWei: '0', checkedAt: 1, error: null,
+      },
+      onchainError: null, pendingApproves: [], recentApproves: [], pendingVaultTxs: [], recentVaultTxs: [], vaultSetup: null,
+    },
+    binance: { configured: true, accountId: '1', accountMode: 'standard', symbol: 'STRCUSDT', rules: null, book: null, l205BlockedReason: null },
+    summary: { activeOrderCount: 0, activeBuyNotionalUsdc: 0, openPositionCount: 0, attentionPositionCount: 0, heldApxUsd: 0, heldCostUsdc: 0, netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000 },
+    liveReady: false, liveBlockers: [], activeOrders: [], recentOrders: [], activePositions: [], recentHedges: [], updatedAt: 1,
+  });
+  assert.equal(checklistPartial.allDone, false);
+  assert.equal(checklistPartial.steps[0]!.done, true);
+  assert.equal(checklistPartial.steps[1]!.done, true);
+  assert.equal(checklistPartial.steps[2]!.done, false);
+});
+
+test('eth-browser-wallet：主网/发件人/冷热冲突/calldata 拦截、回执单次超时中止与作用域 pending 存储', async () => {
+  const ownerAddr = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const opAddr = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+  const vaultAddr = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const zeroAddr = '0x0000000000000000000000000000000000000000';
+  const txHash = `0x${'cd'.repeat(32)}`;
+
+  let chainHex = '0x2105';
+  let activeAccount = ownerAddr;
+  const sentTxs: Record<string, string>[] = [];
+  let receiptCalls = 0;
+  let receiptBehavior: 'confirmed' | 'reverted' | 'pending' | 'hang' = 'confirmed';
+  const provider: Eip1193Provider = {
+    async request({ method, params }) {
+      if (method === 'eth_chainId') return chainHex;
+      if (method === 'eth_accounts') return [activeAccount];
+      if (method === 'eth_sendTransaction') {
+        const txObj = params?.[0] as Record<string, string> | undefined;
+        if (txObj) sentTxs.push(txObj);
+        return txHash;
+      }
+      if (method === 'eth_getTransactionReceipt') {
+        receiptCalls += 1;
+        if (receiptBehavior === 'hang') return new Promise(() => {});
+        if (receiptBehavior === 'pending') return null;
+        return {
+          status: receiptBehavior === 'confirmed' ? '0x1' : '0x0',
+          blockNumber: '0x1234',
+          contractAddress: vaultAddr,
+        };
+      }
+      return null;
+    },
+  };
+
+  // 1) 非主网拒签
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: ownerAddr, to: vaultAddr, data: '0x12345678' }),
+    /以太坊主网/,
+  );
+
+  // 2) expectedFrom 不匹配拒签
+  chainHex = '0x1';
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: vaultAddr, to: vaultAddr, data: '0x12345678' }),
+    /不一致/,
+  );
+
+  // 3) rejectFrom 拦截冷热地址重合（支持单字符串、数组及首尾空格）
+  activeAccount = opAddr;
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: opAddr, rejectFrom: opAddr, to: null, data: '0x60806040' }),
+    /冷热分权拦截/,
+  );
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: opAddr, rejectFrom: [vaultAddr, `  ${opAddr}  `], to: null, data: '0x60806040' }),
+    /冷热分权拦截/,
+  );
+
+  // 4) 零地址目标与奇数长度 calldata 拒绝
+  activeAccount = ownerAddr;
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: ownerAddr, to: zeroAddr, data: '0x12345678' }),
+    /目标合约地址/,
+  );
+  await assert.rejects(
+    sendBrowserTx(provider, { expectedFrom: ownerAddr, to: vaultAddr, data: '0x123' }),
+    /calldata/,
+  );
+
+  // 5) 合法部署（to = null）与合法调用通过
+  const deploySent = await sendBrowserTx(provider, { expectedFrom: ownerAddr, rejectFrom: opAddr, to: null, data: '0x60806040' });
+  assert.equal(deploySent.txHash, txHash);
+  const lastSentTx = sentTxs.at(-1);
+  assert.equal(lastSentTx?.from, ownerAddr);
+  assert.equal('to' in (lastSentTx ?? {}), false);
+
+  // 6) 回执确认、回滚、单次挂起超时、中止与总超时
+  receiptBehavior = 'confirmed';
+  const okRec = await waitForBrowserTxReceipt(provider, txHash, { timeoutMs: 500, intervalMs: 20 });
+  assert.equal(okRec.status, 'confirmed');
+  assert.equal(okRec.blockNumber, 0x1234);
+  assert.equal(okRec.contractAddress, vaultAddr);
+
+  receiptBehavior = 'reverted';
+  const revRec = await waitForBrowserTxReceipt(provider, txHash, { timeoutMs: 500, intervalMs: 20 });
+  assert.equal(revRec.status, 'reverted');
+
+  receiptBehavior = 'hang';
+  await assert.rejects(
+    fetchBrowserTxReceiptOnce(provider, txHash, { timeoutMs: 60 }),
+    /超时/,
+  );
+  await assert.rejects(
+    waitForBrowserTxReceipt(provider, txHash, { timeoutMs: 120, intervalMs: 20, requestTimeoutMs: 50 }),
+    /超时/,
+  );
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort(), 30);
+  await assert.rejects(
+    waitForBrowserTxReceipt(provider, txHash, { timeoutMs: 5_000, intervalMs: 20, requestTimeoutMs: 2_000, signal: ctrl.signal }),
+    /已取消/,
+  );
+  // 预中止 signal 早退不触发 provider.request；非主网查回执显式提示切链
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const callsBefore = receiptCalls;
+  await assert.rejects(fetchBrowserTxReceiptOnce(provider, txHash, { signal: preAborted.signal }), /已取消/);
+  assert.equal(receiptCalls, callsBefore, '已中止信号不得继续发 RPC 请求');
+  chainHex = '0x2105';
+  await assert.rejects(fetchBrowserTxReceiptOnce(provider, txHash), /切换至以太坊主网/);
+  chainHex = '0x1';
+
+  // 7) pendingBrowserTx 作用域隔离（按 operatorAddress / vaultAddress）与 30 分钟过期
+  const mem = new Map<string, string>();
+  const origStorage = (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v); },
+      removeItem: (k: string) => { mem.delete(k); },
+    },
+  });
+  try {
+    savePendingBrowserTx({
+      txHash,
+      kind: 'deploy',
+      label: '部署金库',
+      from: ownerAddr,
+      startedAt: Date.now(),
+      operatorAddress: opAddr,
+      contractAddress: vaultAddr,
+    });
+    const matched = readPendingBrowserTx({ kind: 'deploy', operatorAddress: opAddr });
+    assert.equal(matched?.contractAddress, vaultAddr);
+    assert.equal(readPendingBrowserTx({ kind: 'deploy', operatorAddress: ownerAddr }), null, '不同 Operator 不得串显示');
+    assert.equal(readPendingBrowserTx({ kind: 'owner_action', vaultAddress: vaultAddr }), null, '不同类型不得串显示');
+
+    savePendingBrowserTx({
+      txHash,
+      kind: 'owner_action',
+      label: '授权 USDC',
+      from: ownerAddr,
+      startedAt: Date.now() - 31 * 60_000,
+      vaultAddress: vaultAddr,
+    });
+    assert.equal(readPendingBrowserTx({ kind: 'owner_action', vaultAddress: vaultAddr }), null, '超过 30 分钟须自动失效');
+    clearPendingBrowserTx();
+  } finally {
+    if (origStorage === undefined) {
+      delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+    } else {
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: origStorage });
+    }
+  }
 });

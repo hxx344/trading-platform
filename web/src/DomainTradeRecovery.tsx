@@ -13,7 +13,7 @@ const operations: Record<string, string> = {
   stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',
   'live-start': '开始实盘', 'live-stop': '停止实盘', deploy: '部署合约',
   config: '保存参数', 'emergency-cancel': '急停全撤', unwind: '强平仓位', dismiss: '核实归档', approve: '链上授权',
-  'vault-emergency-pause': '金库链上锁定', 'vault-invalidate': '金库链上作废',
+  'vault-emergency-pause': '金库链上锁定', 'vault-invalidate': '金库链上作废', 'vault-deploy': '一键部署金库',
 };
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };

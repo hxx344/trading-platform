@@ -1212,3 +1212,16 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **统一判定（`web/src/page-transport.ts`）**：把 `ApyxWalletTab.tsx`、`mev-form.ts` 与 `aster-wick-form.ts` 各自维护的明文 HTTP 提醒判定合并到无 DOM 纯函数 `insecurePage`（由 `apyx-exec-form.ts`、`mev-form.ts`、`aster-wick-form.ts` 复用重导出）。除 `https:` 与本机回环（`localhost`、`127.0.0.0/8`、`[::1]`）外，同步识别 Tailscale WireGuard 加密地址（IPv4 `100.64.0.0/10`、IPv6 `fd7a:115c:a1e0::/48`、MagicDNS `*.ts.net`），不再在通过 Tailscale 打开页面时误弹明文 HTTP 警告；普通局域网明文地址（如 `10.0.0.5`、`192.168.x.x`）、网段外公网 IP 与畸形/伪造主机名继续保留提醒。本次范围聚焦收敛此前已有动态明文警告的 3 处页面（Apyx 钱包录入、MEV 启用/换节点、Aster 接针凭据录入）；其余原无动态明文告警的凭据表单（`VarLighterLive.tsx`、`AssetConnections.tsx`、`MonitorVariationalSession.tsx` 及 Apyx 更换主网 RPC 框）保持原样，不纳入本批变更。
 - **验证与回滚**：单元测试见 `web/test/page-transport.test.mjs`、`web/test/mev-form.test.mjs`、`test/apyx-page.test.ts`、`test/aster-wick-setup.test.ts`；本地替身 `scripts/dev-apyx.ts --port 4749 --unconfigured` 已在 1280×800 与 390×844 双视口核验；仅改前端判定，不改后端、配置与数据格式，回滚版本 `v0.194.0`。
+
+## Apyx 代理金库一键部署向导与极简冷钱包操作台（`#/apyx/wallet`，v0.196.0，R3，回滚版本 v0.195.0）
+
+- **改动范围与设计目标**：针对原有 `#/apyx/wallet` 14 项原始 Calldata 下拉框与 9 项底层护栏输入门槛过高的问题，拆分为 `web/src/ApyxVaultDeployWizard.tsx`（3 步极简一键部署向导）、`web/src/ApyxVaultOwnerPanel.tsx`（极简冷钱包 Owner 操作台）与零依赖浏览器钱包适配器 `web/src/eth-browser-wallet.ts`，同步精简重构 `web/src/ApyxWalletTab.tsx`，更新 `web/src/apyx-exec-form.ts`、`web/src/ApyxPage.tsx`（页头 `Vault 待部署 / 部署中` 胶囊）、`web/src/DomainTradeRecovery.tsx`（`'vault-deploy': '一键部署金库'`）、`web/src/styles.css` 与 `scripts/dev-apyx.ts`（支持动态 `CREATE` 部署模拟）。全部复用 `tokens.css` 与 `.aster-desk .apyx-*` 令牌，零内联 `style=`、零 `<script>`、零 `<img>`（严守站内 `img-src 'self'` CSP，不渲染 EIP-6963 `info.icon`），同步复用 `insecurePage` 识别 Tailscale 加密链路。
+- **3 步极简一键部署向导（`ApyxVaultDeployWizard.tsx`）**：
+  - 未配置默认进入「一键部署新金库（推荐）」（保留「绑定已有金库」与「传统 EOA 热钱包」页签兼容）：第 1 步仅填冷钱包 Owner 地址（支持从已连浏览器钱包一键读取）与 Operator 代理热私钥（支持 WebCrypto `getRandomValues` + `secp256k1` 域校验一键本地生成并在提交后清空），9 项安全默认护栏与自定义 RPC 折叠进高级区；
+  - 第 2/3 步展示 Operator 地址复制、ETH 余额与预估部署上限、护栏摘要及 5 秒自动核验进度：支持「一键部署 ApyxCowVault」（`submitDomainTrade('apyx', 'vault-deploy')` + `useDialogGuard` 全字段防漂移复核 + 5 分钟同 Nonce 加价 25% 重发）与备选「用浏览器钱包直接部署」（`to: null` 广播 → 持久化 `contractAddress` → 5×3s 退避重试 `/vault/stage/adopt`，切页后可一键「核验并接入合约 / 重查回执并接入」），多钱包自动展示 `.apyx-wallet-select` 下拉选择器。
+- **极简冷钱包 Owner 操作台（`ApyxVaultOwnerPanel.tsx` / `eth-browser-wallet.ts`）**：
+  - 顶部展示「开跑前 3 步检查清单」（合约就绪 → 转入 USDC → 授权 CoW，全部完成后收拢为「前往执行台开跑」绿条）；若合约处于 `paused = true` 态则在顶部弹出醒目一键 `unpause` 解锁卡片；
+  - 集成 EIP-6963 + `window.ethereum` 浏览器钱包连接条（自动校验以太坊主网 `0x1` 与 Owner 匹配，一键切主网）与 **Safe Transaction Builder v1.0 JSON** 一键下载/复制双通道；
+  - 高频操作提炼为 3 张人类可读卡片（授权 CoW Relayer 支持 USDC / apxUSD 完整精度余额预设与一键撤销全部、向金库转入 USDC、提取金库 USDC / apxUSD / 滞留 ETH 支持一键提取全部或人类可读小数）；
+  - 原有完整 14 项底层管理与 Calldata 生成器收进底部 `<details>` 折叠区，按 `advDraftSeqRef` 严控改参清空旧载荷与防异步旧响应覆写，并在未读到 Owner、空 `pendingOwner` 接管或高级部署冷热地址冲突时按失败默认拒绝禁用直签；回执跟踪条按 `vaultAddress` 作用域隔离且支持「立即查回执」与即时中止轮询的「关闭跟踪」。
+- **验收与回滚**：无 DOM 表单与 `eth-browser-wallet.ts` 单元测试见 `test/apyx-page.test.ts`；在本地离线替身 `scripts/dev-apyx.ts`（`4749 --unconfigured` 与 `4748`）完成 `1280×800` 与 `390×844` 双视口真实 Chromium 验收（涵盖生成私钥 → 暂存 → 一键部署 → 自动转正、EIP-6963 切主网 + 3 笔直签 + Safe JSON + P0 改参清载荷 + P1 `acceptOwnership` 保护 + `emergencyPause` 后醒目 `unpause` 解锁条），零报错、零 CSP 违规、零内联样式、零横向溢出；回滚版本 **`v0.195.0`**（`d109ffd9`，`sudo bash install.sh --version v0.195.0`）。

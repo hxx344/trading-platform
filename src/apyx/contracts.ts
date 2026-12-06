@@ -21,6 +21,8 @@ export const COW_CONTRACTS = {
 } as const;
 export const COW_API_BASE = 'https://api.cow.fi/mainnet';
 export const APYX_WALLET_FILE = 'apyx-wallet.json';
+export const APYX_VAULT_SETUP_FILE = 'apyx-vault-setup.json';
+export const APYX_VAULT_KNOWN_FILE = 'apyx-vault-known.json';
 export const APYX_EXEC_DB_FILE = 'apyx-exec.sqlite';
 export const APYX_HEDGE_SYMBOL = 'STRCUSDT';
 

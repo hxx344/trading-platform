@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AbiCoder, keccak256, Transaction } from 'ethers';
+import { AbiCoder, getCreateAddress, keccak256, Transaction } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
@@ -14,7 +14,7 @@ import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
 import { createApyxStore } from '../src/apyx/store.ts';
-import { VAULT_RUNTIME_CODE } from '../src/apyx/vault-artifact.ts';
+import { VAULT_CREATION_CODE, VAULT_RUNTIME_CODE } from '../src/apyx/vault-artifact.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
   encodeBumpOrderEpochCall,
@@ -325,10 +325,11 @@ const devVaultState = {
     ownerMaxBuyPrice: 80_000_000n,
   },
 };
+const devVaults = new Map<string, typeof devVaultState>([[DEV_VAULT_ADDR, devVaultState]]);
 const invalidatedUids = new Set<string>();
-const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string }>();
+const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null }>();
+const accountNonces = new Map<string, number>([[DEV_OPERATOR_ADDR, 2]]);
 let devBlockNum = 25_000_000;
-let devOpNonce = 2;
 
 const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
@@ -370,41 +371,79 @@ const devRpc = (): RpcClient => {
     }
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
-      return addr === DEV_VAULT_ADDR ? VAULT_RUNTIME_CODE : '0x';
+      return devVaults.has(addr) ? VAULT_RUNTIME_CODE : '0x';
     }
     if (method === 'eth_getBalance') {
       const addr = String(params[0] ?? '').toLowerCase();
-      return addr === DEV_VAULT_ADDR ? '0x0' : `0x${(150_000_000_000_000_000n).toString(16)}`;
+      return devVaults.has(addr) ? '0x0' : `0x${(150_000_000_000_000_000n).toString(16)}`;
     }
     if (method === 'eth_getTransactionCount') {
-      return `0x${devOpNonce.toString(16)}`;
+      const addr = String(params[0] ?? '').toLowerCase();
+      return `0x${(accountNonces.get(addr) ?? 0).toString(16)}`;
     }
     if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
-    if (method === 'eth_estimateGas') return '0x15f90';
+    if (method === 'eth_estimateGas') {
+      const txObj = params[0] as { to?: string | null; data?: string } | undefined;
+      if (txObj && !txObj.to && typeof txObj.data === 'string' && txObj.data.toLowerCase().startsWith(VAULT_CREATION_CODE.toLowerCase())) {
+        return '0x34a200';
+      }
+      return '0x15f90';
+    }
     if (method === 'eth_sendRawTransaction') {
       const rawTx = String(params[0] ?? '');
       const parsed = Transaction.from(rawTx);
       const txHash = (parsed.hash ?? keccak256(rawTx)).toLowerCase();
+      const fromAddr = (parsed.from ?? DEV_OPERATOR_ADDR).toLowerCase();
       const dataHex = (parsed.data ?? '0x').toLowerCase();
-      const sel = dataHex.slice(0, 10);
-      if (sel === SEL_EMERGENCY_PAUSE) {
-        devVaultState.paused = true;
-      } else if (sel === SEL_BUMP_EPOCH) {
-        devVaultState.orderEpoch += 1n;
-      } else if (sel === SEL_INVALIDATE_MANY) {
-        const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
-        for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
-      } else if (sel === SEL_INVALIDATE_ONE) {
-        const uid = String(coder.decode(['bytes'], `0x${dataHex.slice(10)}`)[0]);
-        invalidatedUids.add(uid.toLowerCase());
+      let contractAddress: string | null = null;
+      if (!parsed.to && dataHex.startsWith(VAULT_CREATION_CODE.toLowerCase())) {
+        const argHex = `0x${dataHex.slice(VAULT_CREATION_CODE.length)}`;
+        const [ownerRaw, operatorRaw, guardRaw] = coder.decode(
+          ['address', 'address', 'tuple(uint256,uint256,uint256,uint256,uint16,uint16,bool,uint256,uint16)'],
+          argHex,
+        );
+        contractAddress = getCreateAddress({ from: fromAddr, nonce: parsed.nonce }).toLowerCase();
+        devVaults.set(contractAddress, {
+          owner: String(ownerRaw).toLowerCase(),
+          pendingOwner: DEV_ZERO_ADDR,
+          operator: String(operatorRaw).toLowerCase(),
+          paused: false,
+          orderEpoch: 1n,
+          guard: {
+            minOracleCr: BigInt(guardRaw[0]),
+            maxOracleCr: BigInt(guardRaw[1]),
+            maxOracleStaleSec: Number(guardRaw[2]),
+            ownerMaxBuyPrice: BigInt(guardRaw[3]),
+            minBuyDiscountBps: Number(guardRaw[4]),
+            maxOrderDuration: Number(guardRaw[5]),
+            allowSellOrders: Boolean(guardRaw[6]),
+            ownerMinSellPrice: BigInt(guardRaw[7]),
+            minSellCrRatioBps: Number(guardRaw[8]),
+          },
+        });
+      } else {
+        const targetVault = devVaults.get((parsed.to ?? '').toLowerCase()) ?? devVaultState;
+        const sel = dataHex.slice(0, 10);
+        if (sel === SEL_EMERGENCY_PAUSE) {
+          targetVault.paused = true;
+        } else if (sel === SEL_BUMP_EPOCH) {
+          targetVault.orderEpoch += 1n;
+        } else if (sel === SEL_INVALIDATE_MANY) {
+          const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
+          for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
+        } else if (sel === SEL_INVALIDATE_ONE) {
+          const uid = String(coder.decode(['bytes'], `0x${dataHex.slice(10)}`)[0]);
+          invalidatedUids.add(uid.toLowerCase());
+        }
       }
       devBlockNum += 1;
-      devOpNonce += 1;
+      accountNonces.set(fromAddr, Math.max(accountNonces.get(fromAddr) ?? 0, parsed.nonce + 1));
       const bHex = `0x${devBlockNum.toString(16)}`;
       txReceipts.set(txHash, {
         blockNumber: bHex,
         blockHash: blockHashFor(bHex),
-        from: (parsed.from ?? DEV_OPERATOR_ADDR).toLowerCase(),
+        from: fromAddr,
+        contractAddress,
       });
       return txHash;
     }
@@ -418,6 +457,7 @@ const devRpc = (): RpcClient => {
         status: '0x1',
         blockNumber: rec.blockNumber,
         blockHash: rec.blockHash,
+        contractAddress: rec.contractAddress,
         gasUsed: '0xc350',
         effectiveGasPrice: '0x59682f00',
       };
@@ -426,17 +466,18 @@ const devRpc = (): RpcClient => {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
-      if (to === DEV_VAULT_ADDR) {
+      const matchedVault = devVaults.get(to);
+      if (matchedVault) {
         if (sel === SEL_GET_VAULT_STATE) {
-          const g = devVaultState.guard;
+          const g = matchedVault.guard;
           return coder.encode(
             ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
             [
-              devVaultState.owner,
-              devVaultState.pendingOwner,
-              devVaultState.operator,
-              devVaultState.paused,
-              devVaultState.orderEpoch,
+              matchedVault.owner,
+              matchedVault.pendingOwner,
+              matchedVault.operator,
+              matchedVault.paused,
+              matchedVault.orderEpoch,
               g.minOracleCr,
               g.maxOracleCr,
               g.maxOracleStaleSec,

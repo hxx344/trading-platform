@@ -46,7 +46,7 @@ function parseModeFilter(raw: string | null): ApyxExecMode | 'all' {
 
 export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeRequestStatusReader {
   return {
-    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve', 'vault-emergency-pause', 'vault-invalidate'],
+    operations: ['config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve', 'vault-emergency-pause', 'vault-invalidate', 'vault-deploy'],
     writePaths: [
       `${EXEC_BASE}/config`,
       `${EXEC_BASE}/start`,
@@ -56,6 +56,7 @@ export function apyxTradeRequests(exec: ApyxExecEngine | undefined): TradeReques
       `${EXEC_BASE}/wallet/approve`,
       `${EXEC_BASE}/vault/emergency-pause`,
       `${EXEC_BASE}/vault/invalidate-orders`,
+      `${EXEC_BASE}/vault/deploy`,
       UNWIND_RE,
       DISMISS_RE,
     ],
@@ -281,9 +282,32 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['action'],
-          ['vaultAddress', 'owner', 'operator', 'guardConfig', 'token', 'amount', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei'],
+          ['vaultAddress', 'owner', 'operator', 'guardConfig', 'token', 'amount', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei', 'amountEth'],
         );
         return ok(exec.ownerCalldata(body));
+      }),
+      execRoute('POST', `${EXEC_BASE}/vault/stage`, async (exec, request) => {
+        const body = exactKeys(await request.readJson(), ['operatorPrivateKey', 'expectedOwner'], ['guardConfig', 'rpcUrl']);
+        return ok(await exec.stageVaultDeploy(body));
+      }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/vault/deploy`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmOperator']);
+        return ok(await exec.deployVault({
+          requestId: requireRequestId(body.requestId),
+          confirmOperator: body.confirmOperator,
+        }, sessionId));
+      }, 45_000),
+      execRoute('POST', `${EXEC_BASE}/vault/stage/adopt`, async (exec, request) => {
+        const body = exactKeys(await request.readJson(), ['vaultAddress', 'confirmOperator']);
+        return ok(await exec.adoptStagedVault(body));
+      }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/vault/stage/rpc`, async (exec, request) => {
+        const body = exactKeys(await request.readJson(), [], ['rpcUrl']);
+        return ok(await exec.updateVaultSetupRpc(body));
+      }, 25_000),
+      execRoute('POST', `${EXEC_BASE}/vault/stage/reset`, async (exec, request) => {
+        const body = exactKeys(await request.readJson(), ['confirm']);
+        return ok(await exec.resetVaultSetup(body));
       }),
       execRoute('POST', `${EXEC_BASE}/vault/emergency-pause`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);

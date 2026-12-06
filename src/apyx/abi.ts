@@ -7,6 +7,7 @@ export const ABI_SELECTORS = {
   balanceOf: '0x70a08231',
   allowance: '0xdd62ed3e',
   approve: '0x095ea7b3',
+  transfer: '0xa9059cbb',
   convertToAssets: '0x07a2d13a',
   latestRoundData: '0xfeaf968c',
   getRoundData: '0x9a6fc8f5',

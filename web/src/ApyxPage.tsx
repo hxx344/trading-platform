@@ -232,6 +232,10 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               <span className={`apyx-pill ${execState.wallet.vault?.paused ? 'err' : 'info'}`}>
                 {execState.wallet.vault?.paused ? 'Vault 已锁定' : 'Vault 冷热分权'}
               </span>
+            ) : execState.wallet.vaultSetup ? (
+              <span className={`apyx-pill ${execState.wallet.vaultSetup.stage === 'deploying' ? 'warn' : 'info'}`}>
+                {execState.wallet.vaultSetup.stage === 'deploying' ? 'Vault 部署中' : 'Vault 待部署'}
+              </span>
             ) : null}
           </> : null}
           {snap ? <>
@@ -297,7 +301,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 Apyx CoW 执行状态…" />
     ) : tab === 'wallet' ? (
       execState ? (
-        <ApyxWalletTab state={execState} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
+        <ApyxWalletTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
         <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
           <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>

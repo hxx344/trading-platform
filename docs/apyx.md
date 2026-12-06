@@ -209,3 +209,17 @@
   - `node --test test/apyx-vault-contract.test.ts`：**10/10 通过**（0 失败 0 跳过，覆盖编译产物一致性、Ownable2Step 冷热分权、USDT/无返回值有界授权、ETH 拒收与重入防护、`MockGPv2Settlement` 端到端买卖结算、同块成交竞态、跨边隔离 PoC、500 轮 Fuzz 与 `effMax < effMin` 不变量、状态机守恒及 `deploy-apyx-vault.ts` 预言机校验）；
   - `node --test test/apyx-abi.test.ts test/apyx-cow-eip712.test.ts test/apyx-exec.test.ts test/apyx.test.ts test/apyx-vault-contract.test.ts test/apyx-page.test.ts`：**57/57 通过**（0 失败 0 跳过）；
   - `node --test --test-isolation=none test/executor-modules.test.ts`：**21/21 通过**（0 失败 0 跳过）。
+
+### 8.6 一键部署 `ApyxCowVault` 状态机与极简冷钱包操作台（v0.196.0，R3，回滚版本 v0.195.0）
+
+- **冷热分权零特权部署原理**：`contracts/ApyxCowVault.sol` 构造函数 `(owner_, operator_, config_)` 不引用 `msg.sender`，由服务器 Operator 热钱包代付主网 Gas 发起 `CREATE` 部署零合约特权，资金提取、Relayer 授权、改护栏与 `unpause()` 严格锁死在用户冷钱包 `expectedOwner`。
+- **暂存文件隔离与无损回滚边界（`src/apyx/contracts.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`）**：
+  - 未完成部署前单独落盘 `apyx-vault-setup.json`（`0o600` 原子替换），绝不修改既有 `apyx-wallet.json` 白名单键集合与 `apyx-exec.sqlite` v2 表结构；同步维护零私钥线索文件 `apyx-vault-known.json`（记录 `(operator, owner, vaultAddress)`）供重录时零 Gas 自动沿用历史金库。
+  - `ApyxExecEngine.walletAddress()` 返回 `operatorAddress() ?? stagedOperatorAddress()`，暂存态即刻纳入 `src/service/main.ts` 跨模块钱包互斥，而 `configured` 保持 `false`。
+  - 部署前执行 fail-closed 历史合约扫描（`findExistingVaultContract`，覆盖已知线索与最近 16 个 CREATE Nonce；读不全、非十六进制 `eth_getCode` 或二次核验失败一律抛 `502 rpc_incomplete` 中止，绝不滑落发新部署）；`signVaultDeployment` 独立反序列化 `setup.guardConfig` 做二次白名单硬锁（`chainId=1`、`to=null`、`value=0`、`gasLimit <= 5_500_000n`、`0 <= maxPriorityFeePerGas <= maxFeePerGas`、最坏费用 `<= 0.25 ETH`）。
+  - L095/L204/L093/L207 全闭环：广播前原子落盘含 `requestId/subject/payloadHash` 的部署记录并在重启/转正/清理前经 `syncStagedDeployCommands`（跳过在途 `inFlightCommands`）补录 `apyx_commands` 保证幂等；满 5 分钟未确认支持同 Nonce 加价 `>=25%` 替换重发；后台每 5 秒轮询核对字节码与所有权通过后原子转正为标准 `apyx-wallet.json` 并删除暂存文件，同批 Nonce 前进且连续 3 轮明确缺码（排除不完整读取及整批 RPC 异常重置计数）才收敛允许重发；各读写与异步写盘出口均先执行 `ensureStagedSetupOnDisk` 核验磁盘删密吊销。
+- **新增接口与人类可读 Owner Calldata（`src/apyx/http.ts`、`src/apyx/abi.ts`、`src/apyx/wallet.ts`）**：
+  - 新增 5 个仅登录会话路由（只读令牌返回 `403`，严格 `exactKeys`）：`POST /api/apyx/exec/vault/stage`、`POST /api/apyx/exec/vault/deploy`（纳入 `apyxTradeRequests` 编号写恢复）、`POST /api/apyx/exec/vault/stage/adopt`（浏览器钱包直采强核验转正）、`POST /api/apyx/exec/vault/stage/rpc`、`POST /api/apyx/exec/vault/stage/reset`。
+  - `buildVaultOwnerCalldata` 扩展 `depositUsdc`（`USDC.transfer(vault, amountRaw)`，`ABI_SELECTORS.transfer = 0xa9059cbb`）、`withdrawToken(amount)`（支持 USDC 6 位 / apxUSD 18 位纯整数换算）与 `withdrawETH(amountEth)`（18 位纯整数换算），对未知 `guardConfig` 键与非字符串互斥金额字段严格 400 拦截。
+- **前端向导、浏览器钱包直签与 Safe JSON 导出**：详见 [frontend.md](frontend.md)《Apyx 代理金库一键部署向导与极简冷钱包操作台》及三轮独立审查记录 [2026-12-06-apyx-vault-one-click-deploy.md](reviews/2026-12-06-apyx-vault-one-click-deploy.md)。
+- **回滚**：`sudo bash install.sh --version v0.195.0`（零数据库/配置迁移，既有 `apyx-wallet.json` 完全兼容，`apyx-vault-setup.json` 与 `apyx-vault-known.json` 会被旧版安全忽略）。

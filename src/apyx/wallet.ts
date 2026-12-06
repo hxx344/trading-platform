@@ -6,16 +6,33 @@
 //    - EOA 模式仅允许 chainId=1、value=0、to∈{USDC, apxUSD}、data=approve(GPv2VaultRelayer, boundedAmount)；
 //    - Vault 模式严禁服务器签发 ERC-20 approve/提币/改参，仅允许 operator 调用 vaultAddress 的 invalidateCowOrders / bumpOrderEpoch / emergencyPause；
 // 4) 任何返回值、报错、日志绝不带私钥或完整自定义 RPC URL。
-import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { keccak256 } from '../aster/eip712.ts';
 import { ContractError } from '../contracts.ts';
-import { addressOf, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
+import { validTradeRequestId } from '../trade-request.ts';
+import {
+  addressOf,
+  bytesOf,
+  hexOf,
+  isAddress,
+  lower,
+  minimalBytes,
+  quantity,
+  rlpEncode,
+  signTransaction,
+  toQuantity,
+  type Eip1559Transaction,
+  type Hex,
+} from '../mev/codec.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
 import {
   APYX_CONTRACTS,
   APYX_DECIMALS,
+  APYX_VAULT_KNOWN_FILE,
+  APYX_VAULT_SETUP_FILE,
   APYX_WALLET_FILE,
   COW_CONTRACTS,
   DEFAULT_ETH_RPC_URLS,
@@ -67,6 +84,91 @@ export const MAX_VAULT_INVALIDATE_BASE_GAS = 120_000n;
 export const MAX_VAULT_INVALIDATE_PER_ORDER_GAS = 65_000n;
 export const MAX_VAULT_OP_FEE_WEI = 50_000_000_000_000_000n;
 export const DEFAULT_APPROVE_PRIORITY_FEE_WEI = 1_500_000_000n; // 1.5 gwei
+/** ApyxCowVault 主网合约部署硬上限（运行字节码 ~15.1KB，实测消耗 ~3.5M Gas；最坏费用硬顶 0.25 ETH）。 */
+export const MAX_VAULT_DEPLOY_GAS_LIMIT = 5_500_000n;
+export const MAX_VAULT_DEPLOY_FEE_WEI = 250_000_000_000_000_000n;
+export const EST_VAULT_DEPLOY_GAS_FALLBACK = 3_600_000n;
+export const VAULT_DEPLOY_REDEPLOY_AFTER_MS = 5 * 60_000;
+export const VAULT_DEPLOY_MISSING_LIMIT = 3;
+export const VAULT_ADOPT_SCAN = 16;
+export const VAULT_ADOPT_BATCH = 4;
+
+export interface SerializedVaultGuardConfig {
+  minOracleCr: string;
+  maxOracleCr: string;
+  maxOracleStaleSec: number;
+  ownerMaxBuyPrice: string;
+  minBuyDiscountBps: number;
+  maxOrderDuration: number;
+  allowSellOrders: boolean;
+  ownerMinSellPrice: string;
+  minSellCrRatioBps: number;
+}
+
+export interface ApyxPendingVaultDeployTx {
+  nonce: number;
+  hash: string;
+  expectedVaultAddress: string;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  at: number;
+  requestId?: string;
+  subject?: string;
+  payloadHash?: string;
+}
+
+export interface ApyxPendingVaultDeploy extends ApyxPendingVaultDeployTx {
+  previous?: ApyxPendingVaultDeployTx;
+}
+
+/** 未完成部署前的独立暂存文件（apyx-vault-setup.json，0o600）；转正后写标准 apyx-wallet.json 并删除本文件，保证无损回滚 v0.194.0。 */
+export interface ApyxVaultSetupFile {
+  operatorPrivateKey: string;
+  expectedOwner: string;
+  guardConfig: SerializedVaultGuardConfig;
+  rpcUrl?: string;
+  deploy?: ApyxPendingVaultDeploy;
+  createdAt: number;
+}
+
+/** 已知金库线索（apyx-vault-known.json，不含私钥）：同一 Operator + Owner 重录时直接沿用历史金库，避免重复花部署 Gas。 */
+export interface ApyxVaultKnownFile {
+  operator: string;
+  owner: string;
+  vaultAddress: string;
+  updatedAt: number;
+}
+
+export interface ApyxVaultSetupOnchainStatus {
+  chainId: number;
+  blockNumber: number;
+  ethWei: string;
+  nonce: number;
+  estDeployGas: string;
+  estDeployFeeWei: string;
+  gasEstimated: boolean;
+  checkedAt: number;
+}
+
+export interface PlannedVaultDeployTx {
+  operatorAddress: string;
+  expectedOwner: string;
+  expectedVaultAddress: string;
+  guardConfig: VaultGuardConfig;
+  nonce: number;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  worstFeeWei: string;
+  balanceWei: string;
+  tx: Eip1559Transaction;
+}
+
+export interface SignedVaultDeployTx extends PlannedVaultDeployTx {
+  hash: Hex;
+  raw: Hex;
+}
 
 export interface ApyxEoaWalletFile {
   mode?: 'eoa';
@@ -294,13 +396,216 @@ export function removeApyxWallet(dir: string): void {
   cleanApyxWalletTemps(dir);
 }
 
+export function serializeVaultGuardConfig(cfg: VaultGuardConfig): SerializedVaultGuardConfig {
+  const valid = validateGuardConfig(cfg);
+  return {
+    minOracleCr: valid.minOracleCr.toString(),
+    maxOracleCr: valid.maxOracleCr.toString(),
+    maxOracleStaleSec: valid.maxOracleStaleSec,
+    ownerMaxBuyPrice: valid.ownerMaxBuyPrice.toString(),
+    minBuyDiscountBps: valid.minBuyDiscountBps,
+    maxOrderDuration: valid.maxOrderDuration,
+    allowSellOrders: valid.allowSellOrders,
+    ownerMinSellPrice: valid.ownerMinSellPrice.toString(),
+    minSellCrRatioBps: valid.minSellCrRatioBps,
+  };
+}
+
+export function deserializeVaultGuardConfig(raw: SerializedVaultGuardConfig): VaultGuardConfig {
+  return parseGuardConfigInput(raw);
+}
+
+/** 推导以太坊 CREATE 合约地址：仅由部署者地址与 nonce 决定，同 nonce 替换交易合约地址不变。 */
+export function computeCreateAddress(sender: string, nonce: number): string {
+  if (!isAddress(sender)) throw new TypeError('无效的部署者以太坊地址');
+  if (!Number.isSafeInteger(nonce) || nonce < 0) throw new RangeError('nonce 须为非负安全整数');
+  return hexOf(keccak256(rlpEncode([bytesOf(lower(sender)), minimalBytes(BigInt(nonce))])).subarray(12));
+}
+
+function validPendingDeployTx(value: unknown, operatorAddr: string): value is ApyxPendingVaultDeployTx {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const tx = value as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'nonce',
+    'hash',
+    'expectedVaultAddress',
+    'gasLimit',
+    'maxFeePerGas',
+    'maxPriorityFeePerGas',
+    'at',
+    'requestId',
+    'subject',
+    'payloadHash',
+    'previous',
+  ]);
+  if (Object.keys(tx).some(k => !allowedKeys.has(k))) return false;
+  if (typeof tx.nonce !== 'number' || !Number.isSafeInteger(tx.nonce) || tx.nonce < 0) return false;
+  if (typeof tx.hash !== 'string' || !HASH_RE.test(tx.hash)) return false;
+  if (!isNonZeroAddress(tx.expectedVaultAddress)) return false;
+  if (lower(tx.expectedVaultAddress) !== computeCreateAddress(operatorAddr, tx.nonce)) return false;
+  if (typeof tx.gasLimit !== 'string' || !/^\d+$/.test(tx.gasLimit) || BigInt(tx.gasLimit) <= 0n) return false;
+  if (typeof tx.maxFeePerGas !== 'string' || !/^\d+$/.test(tx.maxFeePerGas) || BigInt(tx.maxFeePerGas) <= 0n) return false;
+  if (typeof tx.maxPriorityFeePerGas !== 'string' || !/^\d+$/.test(tx.maxPriorityFeePerGas) || BigInt(tx.maxPriorityFeePerGas) < 0n) return false;
+  if (typeof tx.at !== 'number' || !Number.isFinite(tx.at) || tx.at <= 0) return false;
+  if (tx.requestId !== undefined && (typeof tx.requestId !== 'string' || !validTradeRequestId(tx.requestId))) return false;
+  if (tx.subject !== undefined && (typeof tx.subject !== 'string' || tx.subject.length === 0 || tx.subject.length > 128)) return false;
+  if (tx.payloadHash !== undefined && (typeof tx.payloadHash !== 'string' || !/^[0-9a-f]{64}$/.test(tx.payloadHash))) return false;
+  return true;
+}
+
+function validVaultSetupObject(value: unknown): value is ApyxVaultSetupFile {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  const allowedKeys = new Set(['operatorPrivateKey', 'expectedOwner', 'guardConfig', 'rpcUrl', 'deploy', 'createdAt']);
+  if (Object.keys(raw).some(k => !allowedKeys.has(k))) return false;
+  if (typeof raw.operatorPrivateKey !== 'string' || !PRIVATE_KEY_RE.test(raw.operatorPrivateKey)) return false;
+  let opAddr: string;
+  try { opAddr = lower(addressOf(raw.operatorPrivateKey)); } catch { return false; }
+  if (!isNonZeroAddress(raw.expectedOwner)) return false;
+  if (lower(raw.expectedOwner) === opAddr) return false;
+  if (raw.rpcUrl !== undefined && !validEthRpcUrl(raw.rpcUrl)) return false;
+  if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || raw.createdAt <= 0) return false;
+  try { parseGuardConfigInput(raw.guardConfig); } catch { return false; }
+  if (raw.deploy !== undefined) {
+    if (!validPendingDeployTx(raw.deploy, opAddr)) return false;
+    const prev = (raw.deploy as ApyxPendingVaultDeploy).previous;
+    if (prev !== undefined) {
+      if (!validPendingDeployTx(prev, opAddr)) return false;
+      if (prev.nonce !== (raw.deploy as ApyxPendingVaultDeploy).nonce) return false;
+      if ('previous' in prev && (prev as Record<string, unknown>).previous !== undefined) return false;
+    }
+  }
+  return true;
+}
+
+export function hasApyxWalletFile(dir: string): boolean {
+  return existsSync(join(dir, APYX_WALLET_FILE));
+}
+
+export function hasApyxVaultSetupFile(dir: string): boolean {
+  return existsSync(join(dir, APYX_VAULT_SETUP_FILE));
+}
+
+export function cleanApyxVaultSetupTemps(dir: string): void {
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (
+      (name.startsWith(`${APYX_VAULT_SETUP_FILE}.`) || name.startsWith(`${APYX_VAULT_KNOWN_FILE}.`))
+      && name.endsWith('.tmp')
+    ) {
+      rmSync(join(dir, name), { force: true });
+    }
+  }
+}
+
+function normalizePendingDeployTx(tx: ApyxPendingVaultDeployTx): ApyxPendingVaultDeployTx {
+  return {
+    ...tx,
+    hash: tx.hash.toLowerCase(),
+    expectedVaultAddress: lower(tx.expectedVaultAddress),
+  };
+}
+
+export function readApyxVaultSetup(dir: string): ApyxVaultSetupFile | null {
+  let text: string;
+  try { text = readFileSync(join(dir, APYX_VAULT_SETUP_FILE), 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error(`无法读取 ${APYX_VAULT_SETUP_FILE}`);
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new Error(`${APYX_VAULT_SETUP_FILE} 不是有效的 JSON`); }
+  if (!validVaultSetupObject(parsed)) throw new Error(`${APYX_VAULT_SETUP_FILE} 格式无效`);
+  const normalizedDeploy: ApyxPendingVaultDeploy | undefined = parsed.deploy
+    ? {
+      ...normalizePendingDeployTx(parsed.deploy),
+      ...(parsed.deploy.previous ? { previous: normalizePendingDeployTx(parsed.deploy.previous) } : {}),
+    }
+    : undefined;
+  return {
+    ...parsed,
+    expectedOwner: lower(parsed.expectedOwner),
+    ...(normalizedDeploy ? { deploy: normalizedDeploy } : {}),
+  };
+}
+
+export function writeApyxVaultSetup(dir: string, setup: ApyxVaultSetupFile): void {
+  if (!validVaultSetupObject(setup)) throw new Error('无效的金库部署暂存数据');
+  const file = join(dir, APYX_VAULT_SETUP_FILE);
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      writeSync(fd, `${JSON.stringify(setup)}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw new Error(`无法写入 ${APYX_VAULT_SETUP_FILE}：${(error as NodeJS.ErrnoException).code ?? '未知错误'}`);
+  }
+}
+
+export function removeApyxVaultSetup(dir: string): void {
+  rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
+  cleanApyxVaultSetupTemps(dir);
+}
+
+export function readApyxVaultKnown(dir: string): ApyxVaultKnownFile | null {
+  let text: string;
+  try { text = readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8'); } catch { return null; }
+  try {
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    if (
+      isNonZeroAddress(raw.operator)
+      && isNonZeroAddress(raw.owner)
+      && isNonZeroAddress(raw.vaultAddress)
+      && typeof raw.updatedAt === 'number'
+      && Number.isFinite(raw.updatedAt)
+    ) {
+      const operator = lower(raw.operator);
+      const owner = lower(raw.owner);
+      const vaultAddress = lower(raw.vaultAddress);
+      if (operator === owner || operator === vaultAddress || owner === vaultAddress) return null;
+      return { operator, owner, vaultAddress, updatedAt: raw.updatedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeApyxVaultKnown(dir: string, known: ApyxVaultKnownFile): void {
+  const operator = lower(known.operator);
+  const owner = lower(known.owner);
+  const vaultAddress = lower(known.vaultAddress);
+  if (!isNonZeroAddress(operator) || !isNonZeroAddress(owner) || !isNonZeroAddress(vaultAddress)) return;
+  if (operator === owner || operator === vaultAddress || owner === vaultAddress) return;
+  const file = join(dir, APYX_VAULT_KNOWN_FILE);
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      writeSync(fd, `${JSON.stringify({ operator, owner, vaultAddress, updatedAt: known.updatedAt })}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch {
+    rmSync(temp, { force: true });
+  }
+}
+
 /** 仅返回脱敏后的 RPC 主机名（绝不泄露服务商路径密钥）。 */
 export function walletRpcHost(rpcUrl: string | undefined): string {
   if (!rpcUrl) return '默认公共以太坊节点';
   try { return new URL(rpcUrl).hostname; } catch { return '自定义以太坊节点'; }
 }
 
-export function resolveWalletRpcUrl(wallet: ApyxWalletFile | null): string {
+export function resolveWalletRpcUrl(wallet: { rpcUrl?: string } | null): string {
   if (wallet?.rpcUrl && validEthRpcUrl(wallet.rpcUrl)) return wallet.rpcUrl;
   const envUrl = process.env.APYX_ETH_RPC_URL?.trim();
   if (envUrl && validEthRpcUrl(envUrl)) return envUrl;
@@ -433,6 +738,50 @@ export function parseApyxWalletRpc(body: unknown): string | undefined {
     throw new ContractError(400, 'invalid_rpc', '以太坊主网 RPC 地址须为 https://（本机或内网自建节点允许 http://），且不可含账号密码');
   }
   return raw.rpcUrl.trim();
+}
+
+/** 校验「一键部署新金库」第 1 步表单：冷钱包 Owner 地址 + 专用 Operator 代理热私钥 + 可选护栏与自定义主网 RPC。 */
+export function parseVaultStageSetup(
+  body: unknown,
+  otherWallets: readonly string[],
+  now: () => number = Date.now,
+): { setup: ApyxVaultSetupFile; operatorAddress: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+  }
+  const raw = body as Record<string, unknown>;
+  for (const k of Object.keys(raw)) {
+    if (k !== 'operatorPrivateKey' && k !== 'expectedOwner' && k !== 'guardConfig' && k !== 'rpcUrl') {
+      throw new ContractError(400, 'invalid_body', `一键部署暂存包含未知字段：${k}`);
+    }
+  }
+  const { privateKey: operatorPrivateKey, address: operatorAddress } = normalizePrivateKeyInput(
+    raw.operatorPrivateKey,
+    'Operator 代理热私钥',
+  );
+  const ownerInput = typeof raw.expectedOwner === 'string' ? raw.expectedOwner.trim() : '';
+  if (!isNonZeroAddress(ownerInput)) {
+    throw new ContractError(400, 'invalid_owner', '冷钱包 Owner 地址须为有效的非零以太坊地址');
+  }
+  const expectedOwner = lower(ownerInput);
+  if (expectedOwner === operatorAddress) {
+    throw new ContractError(400, 'wallet_confusion', '冷热分权拦截：冷钱包 Owner 不能与 Operator 热钱包为同一地址');
+  }
+  if (otherWallets.some(addr => isAddress(addr) && lower(addr) === operatorAddress)) {
+    throw new ContractError(409, 'shared_wallet', '该 Operator 私钥已在本平台 ASTER / MEV / Aster 接针中使用，请使用专用热钱包');
+  }
+  const guardConfig = serializeVaultGuardConfig(parseGuardConfigInput(raw.guardConfig));
+  const rpcUrl = parseOptionalRpcUrlField(raw.rpcUrl);
+  return {
+    operatorAddress,
+    setup: {
+      operatorPrivateKey,
+      expectedOwner,
+      guardConfig,
+      ...(rpcUrl ? { rpcUrl } : {}),
+      createdAt: now(),
+    },
+  };
 }
 
 export function tokenContractFor(token: ApyxApproveToken): { address: string; decimals: number; maxApproveRaw: bigint } {
@@ -573,7 +922,9 @@ export async function readOnchainVaultWalletState(
   let vaultError: string | null = null;
   if (!codeReply.ok) {
     vaultError = `读取金库合约代码失败：${codeReply.error.message}`;
-  } else if (typeof codeReply.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(codeReply.result) || codeReply.result.length <= 2) {
+  } else if (typeof codeReply.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(codeReply.result)) {
+    vaultError = '读取金库合约代码失败：节点返回非法 eth_getCode 结果';
+  } else if (codeReply.result.length <= 2) {
     vaultError = '金库地址尚未部署合约代码（eth_getCode 为空）';
   } else if (lower(codeReply.result) !== lower(VAULT_RUNTIME_CODE)) {
     codeHashMismatch = true;
@@ -975,6 +1326,311 @@ export function signVaultOperatorTx(plan: PlannedVaultOperatorTx, operatorPrivat
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }
 
+/** 读取暂存 Operator 的主网余额、Nonce 与预估部署 Gas（余额为 0 估算失败时用保守经验值展示，标 gasEstimated=false）。 */
+export async function readVaultSetupOnchainStatus(
+  rpc: RpcClient,
+  setup: ApyxVaultSetupFile,
+  now = Date.now,
+): Promise<ApyxVaultSetupOnchainStatus> {
+  const operator = lower(addressOf(setup.operatorPrivateKey));
+  const guardCfg = deserializeVaultGuardConfig(setup.guardConfig);
+  const deployData = encodeVaultDeploymentData(setup.expectedOwner, operator, guardCfg);
+  const replies = await rpc.batch([
+    { method: 'eth_chainId', params: [] },
+    { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    { method: 'eth_getBalance', params: [operator, 'latest'] },
+    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
+    { method: 'eth_maxPriorityFeePerGas', params: [] },
+    { method: 'eth_estimateGas', params: [{ from: operator, data: deployData }] },
+  ]);
+  const r0 = replies[0]!, r1 = replies[1]!, r2 = replies[2]!, r3 = replies[3]!, r4 = replies[4]!, r5 = replies[5]!;
+  if (!r0.ok) throw r0.error;
+  if (!r1.ok) throw r1.error;
+  if (!r2.ok) throw r2.error;
+  if (!r3.ok) throw r3.error;
+  const chainId = parseHexQuantity(r0.result, 'eth_chainId');
+  if (chainId !== ETH_MAINNET_CHAIN_ID) {
+    throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝采信`);
+  }
+  const block = r1.result as { number?: unknown; baseFeePerGas?: unknown } | null;
+  if (!block || typeof block !== 'object') throw new Error('eth_getBlockByNumber 返回空区块');
+  const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
+  const baseFee = parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas');
+  const ethWei = parseHexQuantity(r2.result, 'operator.eth_getBalance');
+  const nonce = Number(parseHexQuantity(r3.result, 'operator.eth_getTransactionCount'));
+  let priorityFee = DEFAULT_APPROVE_PRIORITY_FEE_WEI;
+  if (r4.ok) {
+    try {
+      const tip = parseHexQuantity(r4.result, 'maxPriorityFeePerGas');
+      if (tip > 0n) priorityFee = tip;
+    } catch { /* fallback */ }
+  }
+  if (priorityFee > 10_000_000_000n) priorityFee = 10_000_000_000n;
+
+  let estGas = EST_VAULT_DEPLOY_GAS_FALLBACK;
+  let gasEstimated = false;
+  if (r5.ok) {
+    try {
+      const rawEst = parseHexQuantity(r5.result, 'eth_estimateGas');
+      if (rawEst > 0n) {
+        estGas = (rawEst * 125n + 99n) / 100n;
+        gasEstimated = true;
+      }
+    } catch { /* fallback */ }
+  }
+  const maxFeePerGas = baseFee * 2n + priorityFee;
+  const estDeployFeeWei = estGas * maxFeePerGas;
+  return {
+    chainId: Number(chainId),
+    blockNumber,
+    ethWei: ethWei.toString(),
+    nonce,
+    estDeployGas: estGas.toString(),
+    estDeployFeeWei: estDeployFeeWei.toString(),
+    gasEstimated,
+    checkedAt: now(),
+  };
+}
+
+/** 规划受白名单锁死的 ApyxCowVault 主网部署交易（支持 5 分钟后同 Nonce 加价 >= 25% 替换重发）。 */
+export async function planVaultDeployment(
+  rpc: RpcClient,
+  setup: ApyxVaultSetupFile,
+  floor?: ApyxPendingVaultDeploy,
+): Promise<PlannedVaultDeployTx> {
+  const operator = lower(addressOf(setup.operatorPrivateKey));
+  const expectedOwner = lower(setup.expectedOwner);
+  if (operator === expectedOwner) {
+    throw new ContractError(400, 'wallet_confusion', '冷热分权拦截：Operator 与冷钱包 Owner 不能相同');
+  }
+  const guardConfig = deserializeVaultGuardConfig(setup.guardConfig);
+  const deployData = encodeVaultDeploymentData(expectedOwner, operator, guardConfig) as Hex;
+
+  const replies = await rpc.batch([
+    { method: 'eth_chainId', params: [] },
+    { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
+    { method: 'eth_getBalance', params: [operator, 'latest'] },
+    { method: 'eth_maxPriorityFeePerGas', params: [] },
+    { method: 'eth_estimateGas', params: [{ from: operator, data: deployData }] },
+  ]);
+  const r0 = replies[0]!, r1 = replies[1]!, r2 = replies[2]!, r3 = replies[3]!, r4 = replies[4]!, r5 = replies[5]!;
+  if (!r0.ok) throw r0.error;
+  if (!r1.ok) throw r1.error;
+  if (!r2.ok) throw r2.error;
+  if (!r3.ok) throw r3.error;
+
+  const chainId = parseHexQuantity(r0.result, 'eth_chainId');
+  if (chainId !== ETH_MAINNET_CHAIN_ID) {
+    throw new ContractError(409, 'wrong_chain', `节点链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝部署`);
+  }
+  const block = r1.result as { baseFeePerGas?: unknown } | null;
+  if (!block || typeof block !== 'object') throw new ContractError(502, 'rpc_failed', '节点未返回最新区块');
+  const baseFee = parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas');
+  const nonce = Number(parseHexQuantity(r2.result, 'nonce'));
+  const balanceWei = parseHexQuantity(r3.result, 'balance');
+
+  if (floor) {
+    if (nonce > floor.nonce) {
+      throw new ContractError(409, 'deploy_nonce_advanced', '原部署 Nonce 已被消耗，系统正在核对链上部署结果，请稍候');
+    }
+    if (nonce < floor.nonce) {
+      throw new ContractError(409, 'node_behind', '节点返回的 Nonce 落后于原部署交易，请稍后重试或更换 RPC 节点');
+    }
+  }
+
+  let priorityFee = DEFAULT_APPROVE_PRIORITY_FEE_WEI;
+  if (r4.ok) {
+    try {
+      const tip = parseHexQuantity(r4.result, 'maxPriorityFeePerGas');
+      if (tip > 0n) priorityFee = tip;
+    } catch { /* fallback */ }
+  }
+  if (priorityFee > 10_000_000_000n) priorityFee = 10_000_000_000n;
+
+  if (!r5.ok) {
+    const roughFloor = EST_VAULT_DEPLOY_GAS_FALLBACK * (baseFee * 2n + priorityFee);
+    if (balanceWei === 0n || balanceWei < roughFloor || /insufficient funds/i.test(r5.error.message)) {
+      throw new ContractError(409, 'low_eth_gas', 'Operator 热钱包 ETH 余额不足以估算并支付主网部署 Gas，请先转入少量 ETH');
+    }
+    throw r5.error;
+  }
+
+  const estGas = parseHexQuantity(r5.result, 'eth_estimateGas');
+  if (estGas <= 0n) throw new ContractError(502, 'rpc_failed', '节点估算部署 Gas 返回 0');
+  const gasLimit = (estGas * 125n + 99n) / 100n;
+  if (gasLimit > MAX_VAULT_DEPLOY_GAS_LIMIT) {
+    throw new ContractError(409, 'gas_too_high', `金库部署估算 Gas（${gasLimit.toString()}）超出安全上限 ${MAX_VAULT_DEPLOY_GAS_LIMIT.toString()}`);
+  }
+
+  let maxFeePerGas = baseFee * 2n + priorityFee;
+  if (floor && floor.nonce === nonce) {
+    const bump = (rawWei: string): bigint => (BigInt(rawWei) * 5n) / 4n + 1n;
+    const minTip = bump(floor.maxPriorityFeePerGas);
+    const minFee = bump(floor.maxFeePerGas);
+    if (priorityFee < minTip) priorityFee = minTip;
+    if (maxFeePerGas < baseFee * 2n + priorityFee) maxFeePerGas = baseFee * 2n + priorityFee;
+    if (maxFeePerGas < minFee) maxFeePerGas = minFee;
+    if (maxFeePerGas < priorityFee) maxFeePerGas = priorityFee;
+  }
+
+  const worstFeeWei = gasLimit * maxFeePerGas;
+  if (worstFeeWei > MAX_VAULT_DEPLOY_FEE_WEI) {
+    throw new ContractError(409, 'fee_too_high', '主网当前最坏部署 Gas 费超过 0.25 ETH 硬上限，请待主网 Gas 回落后再部署');
+  }
+  if (balanceWei < worstFeeWei) {
+    throw new ContractError(
+      409,
+      'low_eth_gas',
+      `Operator 热钱包 ETH 余额不足：当前 ${formatRawUnits(balanceWei, 18, 5)} ETH，最坏需约 ${formatRawUnits(worstFeeWei, 18, 5)} ETH`,
+    );
+  }
+
+  const expectedVaultAddress = computeCreateAddress(operator, nonce);
+  return {
+    operatorAddress: operator,
+    expectedOwner,
+    expectedVaultAddress,
+    guardConfig,
+    nonce,
+    gasLimit: gasLimit.toString(),
+    maxFeePerGas: maxFeePerGas.toString(),
+    maxPriorityFeePerGas: priorityFee.toString(),
+    worstFeeWei: worstFeeWei.toString(),
+    balanceWei: balanceWei.toString(),
+    tx: {
+      chainId: ETH_MAINNET_CHAIN_ID,
+      nonce: BigInt(nonce),
+      maxPriorityFeePerGas: priorityFee,
+      maxFeePerGas,
+      gasLimit,
+      to: null,
+      value: 0n,
+      data: deployData,
+    },
+  };
+}
+
+/** 二次白名单硬断言并签名 ApyxCowVault 部署交易（严禁任何非 ApyxCowVault 构造字节码或带 ETH 交易）。 */
+export function signVaultDeployment(
+  plan: PlannedVaultDeployTx,
+  operatorPrivateKey: string,
+  expectedOwner: string,
+  guardConfig: VaultGuardConfig,
+): SignedVaultDeployTx {
+  const signerAddr = lower(addressOf(operatorPrivateKey));
+  const ownerLower = lower(expectedOwner);
+  if (!isNonZeroAddress(ownerLower)) throw new Error('白名单拦截：冷钱包 Owner 不能为零地址');
+  if (signerAddr !== lower(plan.operatorAddress)) throw new Error('白名单拦截：签名私钥与计划 Operator 地址不一致');
+  if (ownerLower !== lower(plan.expectedOwner)) throw new Error('白名单拦截：部署计划 Owner 与配置不一致');
+  if (signerAddr === ownerLower) throw new Error('白名单拦截：Operator 与 Owner 不能为同一地址');
+  const expectedData = encodeVaultDeploymentData(ownerLower, signerAddr, guardConfig);
+  const expectedAddr = computeCreateAddress(signerAddr, plan.nonce);
+  if (expectedAddr !== lower(plan.expectedVaultAddress)) {
+    throw new Error('白名单拦截：预计部署地址与 CREATE(operator, nonce) 不一致');
+  }
+  if (plan.tx.chainId !== ETH_MAINNET_CHAIN_ID) throw new Error('白名单拦截：仅允许在以太坊主网（1）部署金库');
+  if (plan.tx.to !== null) throw new Error('白名单拦截：金库部署交易 to 必须为 null');
+  if (plan.tx.value !== 0n) throw new Error('白名单拦截：金库部署交易 value 必须为 0');
+  if (plan.tx.nonce !== BigInt(plan.nonce)) throw new Error('白名单拦截：部署交易 Nonce 不一致');
+  if (plan.tx.data.toLowerCase() !== expectedData.toLowerCase()) {
+    throw new Error('白名单拦截：部署数据与当前 ApyxCowVault 字节码及参数不一致');
+  }
+  if (
+    plan.tx.gasLimit !== BigInt(plan.gasLimit)
+    || plan.tx.maxFeePerGas !== BigInt(plan.maxFeePerGas)
+    || plan.tx.maxPriorityFeePerGas !== BigInt(plan.maxPriorityFeePerGas)
+  ) {
+    throw new Error('白名单拦截：部署计划费用字段与交易字段不一致');
+  }
+  if (plan.tx.gasLimit <= 0n || plan.tx.gasLimit > MAX_VAULT_DEPLOY_GAS_LIMIT) {
+    throw new Error('白名单拦截：金库部署 Gas 上限超界');
+  }
+  if (plan.tx.maxPriorityFeePerGas < 0n || plan.tx.maxPriorityFeePerGas > plan.tx.maxFeePerGas) {
+    throw new Error('白名单拦截：金库部署优先费超出 maxFeePerGas 范围');
+  }
+  if (plan.tx.maxFeePerGas <= 0n || plan.tx.gasLimit * plan.tx.maxFeePerGas > MAX_VAULT_DEPLOY_FEE_WEI) {
+    throw new Error('白名单拦截：金库部署最坏费用超过 0.25 ETH 安全上限');
+  }
+  const signed = signTransaction(plan.tx, operatorPrivateKey);
+  return { ...plan, hash: signed.hash, raw: signed.raw };
+}
+
+/**
+ * 扫描同一 Operator 为同一 Owner 已部署过的标准 ApyxCowVault（已知线索 + 最近 16 个 nonce CREATE 地址）。
+ * 返回 string 表示命中可沿用；null 表示全部核对确认没有；undefined 表示 RPC 读不全或 nonce 漂移（fail-closed 不得新发部署）。
+ */
+export async function findExistingVaultContract(
+  rpc: RpcClient,
+  dir: string,
+  operatorAddress: string,
+  expectedOwner: string,
+  nonce: number,
+): Promise<string | null | undefined> {
+  const op = lower(operatorAddress);
+  const owner = lower(expectedOwner);
+  const known = readApyxVaultKnown(dir);
+  const scanCount = Math.min(Math.max(0, nonce), VAULT_ADOPT_SCAN);
+  const candidates = [...new Set([
+    ...(known && known.operator === op && known.owner === owner ? [known.vaultAddress] : []),
+    ...Array.from({ length: scanCount }, (_, i) => computeCreateAddress(op, nonce - 1 - i)),
+  ])];
+  if (candidates.length === 0) return null;
+
+  const expectedCode = lower(VAULT_RUNTIME_CODE);
+  const stateCall = encodeGetVaultStateCall();
+  let complete = true;
+
+  for (let start = 0; start < candidates.length; start += VAULT_ADOPT_BATCH) {
+    const part = candidates.slice(start, start + VAULT_ADOPT_BATCH);
+    const replies = await rpc.batch([
+      ...part.flatMap(target => [
+        { method: 'eth_getCode', params: [target, 'latest'] },
+        { method: 'eth_call', params: [{ to: target, data: stateCall }, 'latest'] },
+      ]),
+      { method: 'eth_getTransactionCount', params: [op, 'latest'] },
+    ]);
+    const nonceReply = replies[part.length * 2]!;
+    if (!nonceReply.ok) return undefined;
+    try {
+      if (Number(parseHexQuantity(nonceReply.result, 'nonce')) !== nonce) return undefined;
+    } catch {
+      return undefined;
+    }
+
+    for (let i = 0; i < part.length; i++) {
+      const target = part[i]!;
+      const codeReply = replies[i * 2]!;
+      const stateReply = replies[i * 2 + 1]!;
+      if (!codeReply.ok || typeof codeReply.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(codeReply.result)) {
+        complete = false;
+        continue;
+      }
+      if (lower(codeReply.result) !== expectedCode) {
+        continue;
+      }
+      if (!stateReply.ok || typeof stateReply.result !== 'string' || stateReply.result.length <= 2) {
+        complete = false;
+        continue;
+      }
+      try {
+        const decoded = decodeVaultState(stateReply.result);
+        const onOwner = lower(decoded.owner);
+        const onOp = lower(decoded.operator);
+        const onPending = lower(decoded.pendingOwner);
+        const separationOk = onOwner !== op && onOwner !== target
+          && (!onPending || ZERO_ADDR_RE.test(onPending) || (onPending !== op && onPending !== target));
+        if (onOwner === owner && onOp === op && separationOk) {
+          return target;
+        }
+      } catch {
+        complete = false;
+      }
+    }
+  }
+  return complete ? null : undefined;
+}
+
 export interface VaultOwnerCalldataReply {
   action: string;
   to: string | null;
@@ -985,12 +1641,33 @@ export interface VaultOwnerCalldataReply {
   warnings: string[];
 }
 
+const GUARD_CONFIG_ALLOWED_KEYS = new Set([
+  'minOracleCr',
+  'minOracleCrRaw',
+  'maxOracleCr',
+  'maxOracleCrRaw',
+  'maxOracleStaleSec',
+  'ownerMaxBuyPrice',
+  'ownerMaxBuyPriceRaw',
+  'minBuyDiscountBps',
+  'maxOrderDuration',
+  'allowSellOrders',
+  'ownerMinSellPrice',
+  'ownerMinSellPriceRaw',
+  'minSellCrRatioBps',
+]);
+
 function parseGuardConfigInput(rawCfg: unknown): VaultGuardConfig {
   if (rawCfg === undefined || rawCfg === null) return { ...DEFAULT_VAULT_GUARD_CONFIG };
   if (typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
     throw new ContractError(400, 'invalid_guard_config', 'guardConfig 须为 JSON 对象');
   }
   const obj = rawCfg as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!GUARD_CONFIG_ALLOWED_KEYS.has(key)) {
+      throw new ContractError(400, 'invalid_guard_config', `guardConfig 包含未支持字段：${key}`);
+    }
+  }
   const uBig = (v: unknown, def: bigint, label: string): bigint => {
     if (v === undefined) return def;
     if (typeof v === 'string' && /^\d+$/.test(v.trim())) return BigInt(v.trim());
@@ -1172,13 +1849,68 @@ export function buildVaultOwnerCalldata(
   if (action === 'acceptOwnership') {
     return { action, to: vault, value: '0', data: encodeAcceptOwnershipCall(), method: 'acceptOwnership()', description: '新 Owner 接受金库所有权', warnings };
   }
+  if (action === 'depositUsdc') {
+    if (typeof raw.amount !== 'string' || !raw.amount.trim()) {
+      throw new ContractError(400, 'invalid_amount', 'amount 须为正的 USDC 十进制数量');
+    }
+    const amtText = raw.amount.trim();
+    const amountRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.usdc);
+    if (amountRaw <= 0n || amountRaw > VAULT_MAX_USDC_APPROVAL) {
+      throw new ContractError(400, 'invalid_amount', 'USDC 转入数量须大于 0 且不超过单次上限');
+    }
+    return {
+      action,
+      to: USDC_LOWER,
+      value: '0',
+      data: encodeCall(ABI_SELECTORS.transfer, [encodeAddress(vault), encodeUint256(amountRaw)]) as Hex,
+      method: 'USDC.transfer(address,uint256)',
+      description: `向金库合约 ${vault} 转入 ${amtText} USDC`,
+      warnings,
+    };
+  }
   if (action === 'withdrawToken') {
     const tokenAddress = requireAddr(raw.tokenAddress, 'tokenAddress');
     const to = requireAddr(raw.to, 'to');
-    const rawStr = typeof raw.amountRaw === 'string' ? raw.amountRaw.trim() : '';
-    const amtRaw = /^\d{1,128}$/.test(rawStr) ? BigInt(rawStr) : 0n;
-    if (amtRaw <= 0n || amtRaw > UINT256_MAX) throw new ContractError(400, 'invalid_amount', 'amountRaw 须为不超过 uint256 上限的正整数最小单位');
-    return { action, to: vault, value: '0', data: encodeWithdrawTokenCall(tokenAddress, to, amtRaw), method: 'withdrawToken(address,address,uint256)', description: `从金库提取代币 ${tokenAddress}（最小单位 ${amtRaw.toString()}）至 ${to}`, warnings };
+    if (raw.amountRaw !== undefined && raw.amountRaw !== null && typeof raw.amountRaw !== 'string') {
+      throw new ContractError(400, 'invalid_amount', 'amountRaw 须为字符串');
+    }
+    if (raw.amount !== undefined && raw.amount !== null && typeof raw.amount !== 'string') {
+      throw new ContractError(400, 'invalid_amount', 'amount 须为字符串');
+    }
+    const hasRaw = typeof raw.amountRaw === 'string' && raw.amountRaw.trim().length > 0;
+    const hasHuman = typeof raw.amount === 'string' && raw.amount.trim().length > 0;
+    if (hasRaw && hasHuman) {
+      throw new ContractError(400, 'invalid_amount', 'amount 与 amountRaw 不能同时传入');
+    }
+    let amtRaw = 0n;
+    let humanLabel: string | null = null;
+    if (hasHuman) {
+      const amtText = (raw.amount as string).trim();
+      if (tokenAddress === USDC_LOWER) {
+        amtRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.usdc);
+        humanLabel = `${amtText} USDC`;
+      } else if (tokenAddress === APX_LOWER) {
+        amtRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.apxUsd);
+        humanLabel = `${amtText} apxUSD`;
+      } else {
+        throw new ContractError(400, 'invalid_amount', '非 USDC / apxUSD 代币请传入最小单位整数 amountRaw');
+      }
+    } else if (hasRaw) {
+      const rawStr = (raw.amountRaw as string).trim();
+      amtRaw = /^\d{1,128}$/.test(rawStr) ? BigInt(rawStr) : 0n;
+    }
+    if (amtRaw <= 0n || amtRaw > UINT256_MAX) throw new ContractError(400, 'invalid_amount', '提取数量须为大于 0 且不超过 uint256 上限的有效数额');
+    return {
+      action,
+      to: vault,
+      value: '0',
+      data: encodeWithdrawTokenCall(tokenAddress, to, amtRaw),
+      method: 'withdrawToken(address,address,uint256)',
+      description: humanLabel
+        ? `从金库提取 ${humanLabel} 至 ${to}`
+        : `从金库提取代币 ${tokenAddress}（最小单位 ${amtRaw.toString()}）至 ${to}`,
+      warnings,
+    };
   }
   if (action === 'rescueERC20') {
     const tokenAddress = requireAddr(raw.tokenAddress, 'tokenAddress');
@@ -1187,10 +1919,39 @@ export function buildVaultOwnerCalldata(
   }
   if (action === 'withdrawETH') {
     const to = requireAddr(raw.to, 'to');
-    const rawStr = typeof raw.amountWei === 'string' ? raw.amountWei.trim() : '';
-    const amtWei = /^\d{1,128}$/.test(rawStr) ? BigInt(rawStr) : 0n;
-    if (amtWei <= 0n || amtWei > UINT256_MAX) throw new ContractError(400, 'invalid_amount', 'amountWei 须为不超过 uint256 上限的正整数 Wei');
-    return { action, to: vault, value: '0', data: encodeWithdrawEthCall(to, amtWei), method: 'withdrawETH(address,uint256)', description: `提取金库意外滞留 ETH（${amtWei.toString()} wei）至 ${to}`, warnings };
+    if (raw.amountWei !== undefined && raw.amountWei !== null && typeof raw.amountWei !== 'string') {
+      throw new ContractError(400, 'invalid_amount', 'amountWei 须为字符串');
+    }
+    if (raw.amountEth !== undefined && raw.amountEth !== null && typeof raw.amountEth !== 'string') {
+      throw new ContractError(400, 'invalid_amount', 'amountEth 须为字符串');
+    }
+    const hasWei = typeof raw.amountWei === 'string' && raw.amountWei.trim().length > 0;
+    const hasEth = typeof raw.amountEth === 'string' && raw.amountEth.trim().length > 0;
+    if (hasWei && hasEth) {
+      throw new ContractError(400, 'invalid_amount', 'amountEth 与 amountWei 不能同时传入');
+    }
+    let amtWei = 0n;
+    let ethLabel: string | null = null;
+    if (hasEth) {
+      const ethText = (raw.amountEth as string).trim();
+      amtWei = parseDecimalToRaw(ethText, 18);
+      ethLabel = `${ethText} ETH`;
+    } else if (hasWei) {
+      const rawStr = (raw.amountWei as string).trim();
+      amtWei = /^\d{1,128}$/.test(rawStr) ? BigInt(rawStr) : 0n;
+    }
+    if (amtWei <= 0n || amtWei > UINT256_MAX) throw new ContractError(400, 'invalid_amount', '提取 ETH 数量须大于 0 且不超过 uint256 上限');
+    return {
+      action,
+      to: vault,
+      value: '0',
+      data: encodeWithdrawEthCall(to, amtWei),
+      method: 'withdrawETH(address,uint256)',
+      description: ethLabel
+        ? `提取金库滞留的 ${ethLabel} 至 ${to}`
+        : `提取金库意外滞留 ETH（${amtWei.toString()} wei）至 ${to}`,
+      warnings,
+    };
   }
 
   throw new ContractError(400, 'unsupported_action', `不支持的 Owner 操作：${action}`);

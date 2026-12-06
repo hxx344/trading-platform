@@ -211,8 +211,8 @@ contract MockGPv2Settlement {
     event PreSignature(address indexed owner, bytes orderUid, bool signed);
     event Trade(
         address indexed owner,
-        address indexed sellToken,
-        address indexed buyToken,
+        address sellToken,
+        address buyToken,
         uint256 sellAmount,
         uint256 buyAmount,
         uint256 feeAmount,

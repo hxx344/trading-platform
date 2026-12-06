@@ -130,7 +130,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
   - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单并撤销活动开仓单。
 - **三档梯度买单与短有效期滚动重挂**：
   - 默认三档脱锚折价：**`-8.0%` / `-10.0%` / `-12.0%`**（所有买单折价下限硬约束 `>= 8.0%` 相对实时锚），默认单档保守起步 **`500 / 1,000 / 1,500 USDC`**、总在途+持仓硬上限 **`3,000 USDC`**（均可在页面调大或调整档位）。
-  - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver = operator`，`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 45 秒或实时锚偏移超过 `repriceThresholdBps`（默认 35 bps）时链下零 Gas 撤单并经 30 秒结算保护窗核清后重挂，防止批拍卖竞态双成交。
+  - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver` 为交易主体（EOA 热钱包或 Vault），`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 45 秒或实时锚偏移超过 `repriceThresholdBps`（默认 35 bps）时 EOA 发起链下撤单。旧档继续占用预算，直到最终链证实作废、成交或到期零成交；Vault 作废策略见第 8 节。
   - `BigInt` 精确计算（L208）：买单 `sellAmount` 为整数 USDC（6 位精度），`buyAmount` 按 `(sellAmount × 10^12) / limitPrice` **向上取整**，保证实际成交均价严格不高于目标限价；卖单 `buyAmount` 同理向上取整。
 
 ### 6.3 钱包安全硬约束与 Binance L205 四道隔离
@@ -150,11 +150,17 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
 
 EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查单、冷启动账户历史、Vault 作废回执按同一套条件核对 UID、签名方式、有效期、代币、卖量与最低买量。两种交易方向均使用 CoW 的 `sell` 型 FOK。只有状态为 `fulfilled`、卖量等于签名全量、实收买量达到签名下限且结算合约的 `filledAmount(uid)` 与卖量相符，才在同一笔 SQLite 事务中认领订单和仓位，再按实际敞口开空或平空 STRC。重复回报和迟到的撤单应答保留首次认领结果。
 
-签名字段 `feeAmount` 与累计签名手续费 `executedFeeAmount` 均为零，所以 `executedSellAmountBeforeFees` 等于 `executedSellAmount`。协议另外报告的动态 `executedFee` 可为正，实际收付已经反映这笔费用。买入数量取订单簿的 `executedBuyAmount`，包含价格改善。`filledAmount` 只证明卖量；本模块对买量校验签名下限，实际入账仍依赖订单簿，未逐笔核对 `Trade` 日志。[CoW OrderBook 字段](https://github.com/cowprotocol/services/blob/main/crates/orderbook/openapi.yml) · [GPv2 结算合约](https://github.com/cowprotocol/contracts/blob/main/src/contracts/GPv2Settlement.sol)
+签名字段 `feeAmount` 与累计签名手续费 `executedFeeAmount` 均为零，所以 `executedSellAmountBeforeFees` 等于 `executedSellAmount`。协议另外报告的动态 `executedFee` 可为正，实际收付已经反映这笔费用。买入数量取订单簿的 `executedBuyAmount`，包含价格改善。按签名层最长有效期 600 秒回溯至多 51 个主网时隙的区块，每次最多查 32 块。自动记账要求在最终链上找到与 UID、所有者、两种代币、实际收付和签名手续费相符的 GPv2 `Trade` 日志。[CoW OrderBook 字段](https://github.com/cowprotocol/services/blob/main/crates/orderbook/openapi.yml) · [GPv2 结算合约](https://github.com/cowprotocol/contracts/blob/main/src/contracts/GPv2Settlement.sol)
 
-**失败恢复。** 有效期内回报有冲突，订单保留原因并占用档位，一致的后续回报可以继续结算。超过 `validTo + 60s` 后，按 UID 中的时间定位最后一个有效区块，以规范区块哈希读结算状态（查块最多 32 轮）。GPv2 允许清理过期订单的存储。历史块的零成交或作废可核清缺明细订单；若有成交而回报仍矛盾、完整成交回报与链上冲突，或 RPC 到 `validTo + 120s` 仍无法提供所需历史状态，订单与持仓转「待人工核对」并熔断。缺少实际买量时保留原账，核对原因中记下已取得的链上证据。已核实成交的孤儿单只转人工。重启前检查现存活动仓位关联的历史成交；旧库中与 FOK 矛盾的账面数量留存，停止自动续对冲。人工应按 UID 核对成交、钱包收付与 Binance 净空仓，处置敞口后从持仓页归档。
+**最终性与失败恢复。** 实盘按以太坊主网 `finalized` 头读取 `filledAmount(uid)`，每次 `eth_call` 都使用规范区块哈希和 `requireCanonical: true`。最终头时间尚在有效期内时，零值只表示截至该块尚未成交。最终头时间严格越过 `validTo` 后，在其高度以内定位最后一个仍可成交的区块（最多 32 次查块），以免读到 GPv2 清理后的零值。本地超过 `validTo + 60s` 且最终链证实到期零成交后才能释放档位。EOA 的链下撤单应答和 Vault 作废交易回执均需经过订单核验。[按规范区块哈希读取状态（EIP-1898）](https://eips.ethereum.org/EIPS/eip-1898)
 
-**回滚。** 基线为 `v0.194.0`（`e9ab93b1`），数据库仍为 v2。先停用实盘，核清在途与人工待核订单，结清对应的 apxUSD 和 STRC 敞口。停服备份执行库及钱包配置。如果需要退回旧版，停服期间将 `apyx-wallet.json` 安全移出数据目录，再按 `sudo bash install.sh --version v0.194.0` 回退并保持实盘关闭，避免旧版按原规则重新处理同一批历史回报。
+最终头滞后、节点不支持最终头或暂缺历史状态时，订单保留原因并继续占用档位，重启后继续核对。可暂停实盘、更换支持最终头、规范哈希查询及历史状态的主网 RPC。切换后重新恢复，旧节点在途结果失效。Vault 合约只把零成交订单写为作废；EOA 若自行在链上作废，须人工排查先成交后作废。已最终确认的卖量、实际收付日志与一致的订单簿明细到齐后，每笔订单只记账和对冲一次。过了上述宽限且最终链已覆盖到期，仍只有卖量、缺实际买量或证据互相冲突时，保留原账并转「待人工核对」。已核实成交的孤儿单也转人工。人工按 UID 核对成交、钱包收付与 Binance 净空仓，处置敞口后从持仓页归档。
+
+还原旧备份时，先按模块 appData、签名条款和 UID 划定范围。未落盘的孤儿单在撤销前须通过规范块上的 EOA 签名恢复，Vault 另核对证书中的订单、签名 Operator 和 epoch。历史状态和累计数为零的孤儿单只有在最终链证实到期零成交后才结束恢复。EOA 撤单尚未送达时保留恢复阻断。Vault 自动撤单按明确的 UID 每批最多 50 笔，其余单继续跟踪。相同条款和同秒有效期会产生同一 UID；买单留到下一拍，手动退出返回可重试的 `order_uid_exists`。订单簿报告 `DuplicatedOrder` 时跟踪原 UID。
+
+本地每轮复核最多 8 笔旧归档，覆盖实盘 `canceled`、`expired`、旧版按 `DuplicatedOrder` 拒绝或与账户记录冲突的订单，以及活动仓位关联的成交。仍在有效期或宽限内的旧撤单恢复跟踪，保留原档与归档来源；若后来证实成交，交由人工核对既有对冲。已过期的旧单可直接按 UID 查最终有效块，即使订单簿查无也能核清。已核清的归档保存规范区块哈希。旧买入仓只有在原 UID、仓位、FOK 全额卖量和 `Trade` 实际买量均吻合后才自动续开 STRC 对冲，缺少原单或账面冲突时保留人工记录。备份和账户历史均缺少 UID 的订单只能按钱包收付人工追溯。
+
+**回滚。** 基线为 `v0.194.0`（`e9ab93b1`），执行库 v2 增加两列，记录规范区块哈希和旧归档来源；旧版可忽略这两列。先停用实盘，核清在途与人工待核订单，结清对应的 apxUSD 和 STRC 敞口。停服备份执行库及钱包配置。如果需要退回旧版，停服期间将 `apyx-wallet.json` 安全移出数据目录，再按 `sudo bash install.sh --version v0.194.0` 回退并保持实盘关闭，避免旧版按原规则重新处理同一批历史回报。
 
 ## 7 Apyx 飞书行情与砸盘监控（v0.188.0，R2）
 

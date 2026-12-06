@@ -119,13 +119,16 @@ export function perpOrderEvidence(order: Row, hedge: SentHedge): PerpOrderEviden
   if (hedge.orderQty && ((requested && cmp(requested, hedge.orderQty) !== 0) || (filledQty && cmp(filledQty, hedge.orderQty) > 0))) return { kind: 'conflict', orderId };
   const reportsFill = ['Filled', 'PartiallyFilled', 'PartiallyFilledCanceled'].includes(String(order.orderStatus));
   if (order.symbol !== HEDGE_SYMBOL || order.side !== hedge.side || !requested || !hedge.orderQty || filledQty === null || (reportsFill && isZero(filledQty))) {
-    return { kind: reportsFill || (filledQty !== null && !isZero(filledQty)) ? 'unquantified' : 'order', orderId };
+    const positive = filledQty !== null && !isZero(filledQty);
+    return { kind: reportsFill || positive ? 'unquantified' : 'order', orderId,
+      ...(positive && order.symbol === HEDGE_SYMBOL && order.side === hedge.side && hedge.orderQty && { filledQty }) };
   }
   return { kind: 'order', orderId, filledQty };
 }
 
 /** The order read back, checked against what was sent. */
-export function perpOutcome(order: Row, hedge: SentHedge & Pick<Hedge, 'filledQty' | 'evidence'>): { terminal: boolean; status: HedgeStatus; filledQty: string; orderId: string; avgPrice: string | null } {
+export function perpOutcome(order: Row, hedge: SentHedge & Pick<Hedge, 'filledQty' | 'evidence' | 'reconciliation'>): { terminal: boolean; status: HedgeStatus; filledQty: string; orderId: string; avgPrice: string | null } {
+  if (hedge.reconciliation?.readGuard === 'interrupted') throw new Error('上次永续核对中断，无法确认已读证据全部落盘');
   const report = perpOrderEvidence(order, hedge);
   if (order.orderLinkId !== hedge.link || report?.kind !== 'order' || !report.orderId || report.filledQty === undefined || hedge.orderQty === null) throw new Error('永续订单核对返回的编号、数量或方向与下单不一致');
   const { orderId, filledQty: filled } = report;

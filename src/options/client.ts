@@ -6,7 +6,7 @@ import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { VenueError } from '../connector.ts';
 import type { MarketClient } from '../market/ipc.ts';
 import type { OptionRead, OptionReply } from '../market/options-data.ts';
-import { bybitPages, MAX_PAGES } from './listing.ts';
+import { bybitPages, MAX_PAGES, type PageProgress } from './listing.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from '../live/http.ts';
 import { describe, validCredentials, type LiveCredentials } from '../live/values.ts';
 
@@ -103,7 +103,7 @@ export interface OptionsClient {
   perpCreate(order: { side: 'Buy' | 'Sell'; qty: string; price: string; link: string }, signal: AbortSignal, beforeSend: () => void): Promise<Row>;
   /** As order(), for the perpetual: null only when the open list and the history were both read to the end and lack it. */
   perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void): Promise<Row | null>;
-  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[]) => void): Promise<Row[]>;
+  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[]) => void, progress?: PageProgress): Promise<Row[]>;
 }
 
 export interface OptionsClientOptions { marketClient?: MarketClient; credentials: LiveCredentials; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string }
@@ -183,7 +183,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
   }
 
   /** Every page of a listing; a repeated or malformed cursor, a missing identity or too many pages fails the read. */
-  function pages(path: string, params: Record<string, string>, identity: readonly string[], signal: AbortSignal, onPage?: (rows: Row[]) => void, requireEnd = false): Promise<Row[]> {
+  function pages(path: string, params: Record<string, string>, identity: readonly string[], signal: AbortSignal, onPage?: (rows: Row[]) => void, requireEnd = false, progress?: PageProgress): Promise<Row[]> {
     return bybitPages(async cursor => {
       const data = await signed('GET', path, { ...params, ...(cursor ? { cursor } : {}) }, signal);
       if ((requireEnd || (onPage && data.category !== undefined)) && data.category !== params.category) throw new VenueError('read-failed', 'Bybit 列表类别缺失或与请求不一致');
@@ -195,7 +195,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
           || (typeof next === 'string' && next !== '' && !next.trim())) throw new VenueError('read-failed', 'Bybit 返回的页大小或分页标记无效');
       }
       return data;
-    }, identity);
+    }, identity, progress);
   }
 
   const listOf = (data: Row, name: string): Row[] => {
@@ -284,6 +284,6 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     perpPositions: signal => pages('/v5/position/list', { category: 'linear', symbol: PERP_SYMBOL, limit: '200' }, ['symbol', 'side'], signal, undefined, true),
     perpCreate: ({ side, qty, price, link }, signal, guard) => signed('POST', '/v5/order/create', { category: 'linear', symbol: PERP_SYMBOL, side, orderType: 'Limit', qty, price, timeInForce: 'IOC', orderLinkId: link, positionIdx: 0, reduceOnly: false }, signal, guard),
     perpOrder: (link, signal, seen) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true),
-    perpExecutions: (link, signal, onPage) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true),
+    perpExecutions: (link, signal, onPage, progress) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true, progress),
   };
 }

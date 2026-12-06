@@ -357,7 +357,7 @@ test('history 拉取：Entropy 满页翻页与不前进截断（L093）；Lighte
     const auth = (init.headers as Record<string, string>).authorization;
     tokensSeen.push(auth);
     if (auth === 'token-v1') return json({}, 401);
-    if (url.includes('/trades')) return json({ code: 200, trades: [{ trade_id: 1, market_id: 0, size: '0.5', price: '100', usd_amount: '50', bid_account_id: ACCOUNT, ask_account_id: 1, is_maker_ask: false, taker_fee: '0', maker_fee: '0', timestamp: T0 }] });
+    if (url.includes('/trades')) return json({ code: 200, next_cursor: 'more', trades: [{ trade_id: 1, market_id: 0, size: '0.5', price: '100', usd_amount: '50', bid_account_id: ACCOUNT, ask_account_id: 1, bid_account_pnl: '3', is_maker_ask: false, taker_fee: '0', maker_fee: '0', timestamp: T0 }] });
     if (url.includes('/positionFunding')) return new Response('denied account ' + ACCOUNT, { status: 500 });
     return json({ code: 200, pnl: [{ timestamp: Math.floor(T0 / 1000), trade_pnl: '3.5' }] });
   }) as unknown as typeof fetch;
@@ -369,8 +369,60 @@ test('history 拉取：Entropy 满页翻页与不前进截断（L093）；Lighte
   assert.ok(tokensSeen.includes('token-v1') && tokensSeen.includes('token-v2'));
   assert.equal(res.trades.length, 1);
   assert.equal(res.trades[0]!.symbol, 'ETH');
+  assert.equal(res.tradesTruncated, true);
+  assert.deepEqual([res.trades[0]!.realizedPnlUsd, res.summary.feeUsd, res.summary.realizedPnlUsd], [3, null, null]);
   assert.equal(res.pnlSeries.length, 1);
   assert.ok(res.fundingError && !res.fundingError.includes(String(ACCOUNT)));
+});
+
+test('账户视图只汇总完整来源：Entropy 成交或资金费分页截断，保留原始样本；完整乱序回包恢复累计净额', async t => {
+  let fillsCut = false, fundingCut = false;
+  const early = T0 - 60_000, late = T0 - 1_000;
+  const trade = { coin: 'io:TEST', px: '100', sz: '1', side: 'A', fee: '1', feeToken: 'USDC', closedPnl: '6' };
+  const funding = { delta: { type: 'funding', coin: 'io:TEST', usdc: '-2' } };
+  const engine = createVarLighterEngine({
+    store: openVarLighterStore(':memory:'), now: () => T0, connect: silent,
+    accounts: () => ({ accounts: { entropy: { address: ADDRESS } }, problem: null }),
+    fetchImpl: async (_url, init) => {
+      const { type } = JSON.parse(String(init.body));
+      if (type === 'userFillsByTime') {
+        const first = { ...trade, tid: 1, time: early };
+        if (fillsCut) return json(Array(2000).fill(first)); // 翻页重复同一条，游标停止前进
+        return json([{ ...trade, tid: 2, time: late }, first, first]);
+      }
+      assert.equal(type, 'userFunding');
+      const first = { ...funding, hash: 'first', time: early };
+      if (fundingCut) return json(Array(500).fill(first));
+      return json([{ ...funding, hash: 'last', time: late }, first, first]);
+    },
+  });
+  t.after(() => engine.close());
+  const views = varLighterViews({ engine, error: null });
+  for (const [truncateFills, truncateFunding] of [[true, false], [false, true], [true, true], [false, false]]) {
+    fillsCut = truncateFills; fundingCut = truncateFunding;
+    await engine.refreshAccountHistory(() => new AbortController().signal);
+    const response = await routePage(views, { method: 'GET', path: 'accounts', query: [] }, () => {});
+    assert.equal(response.status, 200);
+    const view = response.body as ReturnType<typeof engine.views.accounts>;
+    const venue = view.venues.find(row => row.venue === 'entropy')!;
+    assert.deepEqual([venue.tradesTruncated, venue.fundingTruncated], [fillsCut, fundingCut]);
+    assert.deepEqual(view.trades.map(row => [row.at, row.realizedPnlUsd, row.feeUsd]), (fillsCut ? [early] : [late, early]).map(at => [at, 6, 1]));
+    assert.deepEqual(view.funding.map(row => [row.at, row.amountUsd]), (fundingCut ? [early] : [late, early]).map(at => [at, -2]));
+    assert.deepEqual(venue.summary, { tradeCount: fillsCut ? 1 : 2, volumeUsd: fillsCut ? 100 : 200,
+      feeUsd: fillsCut ? null : 2, realizedPnlUsd: fillsCut ? null : 12, fundingUsd: fundingCut ? null : -4 });
+    assert.deepEqual([view.totals.feeUsd30d, view.totals.realizedPnlUsd30d, view.totals.fundingUsd30d],
+      [venue.summary.feeUsd, venue.summary.realizedPnlUsd, venue.summary.fundingUsd]);
+    assert.deepEqual(view.totals.realizedVenues, fillsCut ? [] : ['entropy']);
+    assert.deepEqual(view.totals.fundingVenues, fundingCut ? [] : ['entropy']);
+    if (fillsCut || fundingCut) {
+      const sources = [fillsCut && '成交', fundingCut && '资金费'].filter(Boolean).join('、');
+      assert.ok(venue.pnlError?.includes(sources));
+      assert.deepEqual(venue.pnlCurve, []);
+    } else {
+      assert.equal(venue.pnlError, null);
+      assert.deepEqual(venue.pnlCurve.map(row => [row.at, row.pnlUsd]), [[early, 3], [late, 6]]);
+    }
+  }
 });
 
 test('SQLite 账户快照：写入、按 account_hash 隔离与 30 天清理', t => {

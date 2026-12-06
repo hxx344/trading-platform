@@ -2,6 +2,7 @@
 // (vr-token + vr-ll-token via scripts/variational-request.py). Execution strictly uses authenticated
 // /api/quotes/indicative and POST /api/orders/new/market (never public 30-60s metadata/stats).
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { anySignal } from '../any-signal.mjs';
 import {
   VenueError, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport,
@@ -49,7 +50,9 @@ const HEDGE_SLIPPAGE = 0.01;
 const MIN_LEAD_SLIPPAGE = 0.0001;
 const MAX_LEAD_SLIPPAGE = 0.01;
 const MAX_BOUNDED_CACHE = 256;
-const ORDER_PAGE_SIZE = 50;
+const ORDER_PAGE_SIZE = 100;
+const HISTORY_PAGE_CONCURRENCY = 4;
+const HISTORY_TIMEOUT_MS = 120_000;
 const MAX_ACTIVE_ORDERS = 5_000;
 
 type VarCryptoInstrument = {
@@ -100,27 +103,41 @@ const WORKING_STATUS: Record<string, OrderStatus> = {
 };
 
 function positionRows(payload: unknown): unknown[] {
-  return Array.isArray(payload) ? payload : list(record(payload, 'Variational 持仓').positions, 'Variational 持仓');
+  if (Array.isArray(payload)) return payload;
+  const envelope = record(payload, 'Variational 持仓');
+  const rows = list(envelope.positions, 'Variational 持仓');
+  for (const page of [envelope, ...(envelope.pagination == null ? [] : [record(envelope.pagination, 'Variational 持仓分页')])]) {
+    if ((Object.hasOwn(page, 'total') && page.total !== rows.length) || (Object.hasOwn(page, 'offset') && page.offset !== 0)
+      || (Object.hasOwn(page, 'has_more') && page.has_more !== false) || page.next_offset != null || page.next_cursor != null || page.next_page != null || page.next != null
+      || (Object.hasOwn(page, 'total_pages') && page.total_pages !== 1 && !(rows.length === 0 && page.total_pages === 0))) {
+      throw new ShapeError('Variational 持仓列表尚有后页或分页信息不一致');
+    }
+  }
+  return rows;
 }
 
 function orderRows(payload: unknown): unknown[] {
   if (Array.isArray(payload)) return payload;
   const envelope = record(payload, 'Variational 委托列表');
-  if (envelope.result != null && envelope.orders != null && JSON.stringify(envelope.result) !== JSON.stringify(envelope.orders)) {
+  if (envelope.result != null && envelope.orders != null && !isDeepStrictEqual(envelope.result, envelope.orders)) {
     throw new ShapeError('Variational 委托列表字段不一致');
   }
   return list(envelope.result ?? envelope.orders, 'Variational 委托列表');
 }
 
-const rowOrderId = (row: Record<string, unknown>) => checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
+function orderIds(row: Record<string, unknown>): string[] {
+  return [row.rfq_id, row.order_id, row.id].filter(id => id != null && id !== '').map(id => checkedOrderId(id));
+}
+
+function rowOrderId(row: Record<string, unknown>): string {
+  const [id] = orderIds(row);
+  if (!id) throw new ShapeError('Variational 委托记录缺少编号');
+  return id;
+}
 
 /** Both locations describe the same filtered list. Their counts, end flags and offsets must agree. */
 function orderPage(payload: unknown, offset: number, limit: number) {
-  const rows = orderRows(payload).map(item => {
-    const row = record(item, 'Variational 委托记录');
-    rowOrderId(row);
-    return row;
-  });
+  const rows = orderRows(payload).map(item => record(item, 'Variational 委托记录'));
   if (rows.length > limit) throw new ShapeError('Variational 委托列表超过请求页大小');
   const end = offset + rows.length;
   let total: number | undefined, more: boolean | undefined;
@@ -148,14 +165,16 @@ function orderPage(payload: unknown, offset: number, limit: number) {
         expectMore(page.next_offset !== null);
       }
       if (Object.hasOwn(page, 'offset') && page.offset !== offset) return invalid();
+      if (page.next_cursor != null || page.next_page != null || page.next != null) return invalid();
     }
   }
   if (more === true && !rows.length) return invalid();
-  return { rows, complete: more === false || !rows.length, expectedCount: total ?? (more ? end + 1 : end) };
+  return { rows, total, complete: more === false || !rows.length, expectedCount: total ?? (more ? end + 1 : end) };
 }
 
 function positionIdentity(inst: Record<string, unknown>, wanted?: (base: string) => boolean) {
   const base = typeof inst.underlying === 'string' ? inst.underlying.trim().toUpperCase() : '';
+  if (!wanted && (base === 'USDT' || isDedicatedCommodityBase(base))) return null;
   const types = wanted ? ['perpetual_future', 'perpetual_rwa_future'] : ['perpetual_future', 'perpetual_rwa_future', 'perpetual_cfd', 'swap'];
   if (typeof inst.instrument_type === 'string' && inst.instrument_type.trim() && !types.includes(inst.instrument_type)) return null;
   if (typeof inst.settlement_asset === 'string' && inst.settlement_asset.trim() && inst.settlement_asset !== 'USDC') return null;
@@ -215,10 +234,10 @@ function cryptoInstrument(base: string): VarCryptoInstrument {
   };
 }
 
-/** Older responses may omit kind. A supplied non-string cannot attest to a tradable class. */
+/** Only absence has the legacy meaning. Explicit null, blank and malformed kinds cannot attest to a class. */
 function reportedKind(value: unknown): string | null {
-  if (value == null) return '';
-  return typeof value === 'string' ? value.toLowerCase() : null;
+  if (value === undefined) return '';
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]*$/i.test(value) ? value.toLowerCase() : null;
 }
 
 function rwaInstrument(base: string, kind: 'equity' | 'etf'): VarRwaInstrument {
@@ -320,6 +339,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
   const rules = new Map<string, { instrument: Instrument; expiresAt: number }>();
   const rwaKindCache = new Map<string, 'equity' | 'etf'>();
   const resolvedSpecs = new Map<string, { assetClass: 'crypto' | 'equity'; instrument: VarIndicativeInstrument }>();
+  const accountReads = new Map<string, { pending: number; completed: number }>();
+  let accountSequence = 0;
   let statsCache: { entries: Map<string, VariationalStatsEntry>; expiresAt: number } | null = null;
   let statsFlight: { read: Promise<Map<string, VariationalStatsEntry>>; owner: AbortSignal } | null = null;
 
@@ -526,7 +547,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (echoedKind !== '' && echoedKind !== (usedSpec.instrument_type === 'perpetual_future' ? 'crypto' : usedSpec.kind)) {
       throw new ShapeError('Variational 询价合约与请求不一致');
     }
-    const returnedQty = positiveAmountFromUnknown(value.qty ?? qty, '询价数量');
+    const returnedQty = positiveAmountFromUnknown(value.qty, '询价数量');
     if (cmp(returnedQty, qty) !== 0) throw new ShapeError('Variational 询价数量与请求不一致');
     const bid = positiveAmountFromUnknown(value.bid, 'Variational 买一价');
     const ask = positiveAmountFromUnknown(value.ask, 'Variational 卖一价');
@@ -559,16 +580,36 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     return supplied === undefined && (kind === '' || kind === 'crypto' || kind === 'equity' || kind === 'etf');
   }
 
-  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, expectedRemoteId: string | null, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future'): OrderReport {
+  function matchesActiveOrder(inst: Record<string, unknown>, expected: ExpectedOrderInstrumentType): boolean {
+    const type = inst.instrument_type, currency = inst.settlement_asset, kind = reportedKind(inst.kind);
+    if (typeof currency === 'string' && /^[A-Z0-9]+$/.test(currency) && currency !== 'USDC') return false;
+    if (type === 'swap' || type === 'perpetual_cfd') return false;
+    if ((type === 'perpetual_future' || type === 'perpetual_rwa_future') && expected !== 'any-tradable' && type !== expected) return false;
+    if (kind === 'commodity' || kind === 'index') return false;
+    if (!matchesOrderInstrument(inst, expected)) throw new ShapeError('Variational 相关活动委托的合约类别或结算币无法核对');
+    return true;
+  }
+
+  function orderInstrument(row: Record<string, unknown>): Record<string, unknown> {
+    const nested = row.instrument == null ? {} : record(row.instrument, 'Variational 委托合约');
+    const fields: Record<string, unknown> = {};
+    for (const key of ['underlying', 'settlement_asset', 'instrument_type', 'kind']) {
+      const top = row[key], inner = nested[key];
+      const same = key === 'kind' ? reportedKind(top) === reportedKind(inner) : top === inner;
+      if (top !== undefined && inner !== undefined && !same) throw new ShapeError('Variational 委托回报合约类型与请求不一致（两层身份冲突）');
+      fields[key] = top !== undefined ? top : inner;
+    }
+    return fields;
+  }
+
+  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, remoteId: string, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future'): OrderReport {
     const row = record(rawRow, 'Variational 委托回报');
-    const inst = row.instrument && typeof row.instrument === 'object' ? record(row.instrument, '合约') : null;
-    const underlying = typeof row.underlying === 'string' ? row.underlying : typeof inst?.underlying === 'string' ? inst.underlying : null;
-    if (underlying !== null && underlying !== base) throw new ShapeError('Variational 委托回报合约与请求不一致');
-    if (inst && !matchesOrderInstrument(inst, expectedInstrumentType)) {
+    const inst = orderInstrument(row);
+    if (inst.underlying !== undefined && inst.underlying !== base) throw new ShapeError('Variational 委托回报合约与请求不一致');
+    if (!matchesOrderInstrument(inst, expectedInstrumentType)) {
       throw new ShapeError('Variational 委托回报合约类型与请求不一致');
     }
-    const rawId = row.rfq_id ?? row.order_id ?? row.id;
-    const remoteId = checkedOrderId(rawId, expectedRemoteId);
+    if (!orderIds(row).includes(remoteId)) throw new ShapeError('回报与原交易所委托编号不一致');
     const side = row.side ?? expectedSide;
     if (side !== 'buy' && side !== 'sell') throw new ShapeError('Variational 委托方向无效');
     if (expectedSide !== undefined && side !== expectedSide) throw new ShapeError('Variational 委托回报方向与请求不一致');
@@ -579,7 +620,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       throw new ShapeError('Variational 委托回报数量与请求不一致');
     }
     const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : null;
-    const status = statusRaw ? (TERMINAL_STATUS[statusRaw] ?? WORKING_STATUS[statusRaw]) : undefined;
+    const status = statusRaw && Object.hasOwn(TERMINAL_STATUS, statusRaw) ? TERMINAL_STATUS[statusRaw]
+      : statusRaw && Object.hasOwn(WORKING_STATUS, statusRaw) ? WORKING_STATUS[statusRaw] : undefined;
     if (!status) throw new ShapeError(`Variational 委托状态 ${String(row.status).slice(0, 32)} 无法识别`);
     const terminal = statusRaw ? Object.hasOwn(TERMINAL_STATUS, statusRaw) : false;
     const rawFilled = row.filled_qty ?? row.executed_qty ?? row.filledQty;
@@ -606,6 +648,26 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
   }
 
+  /** A slower overlapping account read cannot authorize a trade after a newer read of the same symbol completed. */
+  async function currentAccount(binding: AccountBinding, symbols: readonly string[], read: (accept: () => void) => Promise<AccountSnapshot>) {
+    const sequence = ++accountSequence;
+    const keys = [...new Set(symbols)].map(symbol => JSON.stringify([binding.accountId, binding.credentialVersion, symbol]));
+    const groups = keys.map(key => {
+      const group = accountReads.get(key) ?? { pending: 0, completed: 0 };
+      group.pending++;
+      accountReads.set(key, group);
+      return group;
+    });
+    try {
+      return await read(() => {
+        if (groups.some(group => group.completed > sequence)) throw new ShapeError('Variational 已有更新的账户核对结果，请重新读取');
+        for (const group of groups) group.completed = sequence;
+      });
+    } finally {
+      groups.forEach((group, i) => { if (--group.pending === 0) accountReads.delete(keys[i]!); });
+    }
+  }
+
   async function readOrders(creds: VariationalTradingCredentials, query: URLSearchParams, signal: AbortSignal): Promise<unknown> {
     try {
       return await requestVariational(`/orders/v2?${query}`, creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
@@ -614,75 +676,72 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
   }
 
-  type HistoryProgress = { offset: number; firstId: string; lastId: string; expectedCount: number; active: Map<number, string> };
-  const accountProgress = new Map<string, HistoryProgress>();
-  const orderProgress = new Map<string, HistoryProgress>();
-
-  function readHistoryPage(creds: VariationalTradingCredentials, base: string, offset: number, limit: number, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const query = new URLSearchParams({ underlying: base, order_by: 'created_at', order: 'asc', limit: String(limit), offset: String(offset) });
+  function readHistoryPage(creds: VariationalTradingCredentials, filter: Record<string, string>, offset: number, limit: number, signal: AbortSignal) {
+    if (signal.aborted) throw new VenueError('read-failed', 'Variational 委托分页已取消或超时');
+    const query = new URLSearchParams({ ...filter, limit: String(limit), offset: String(offset) });
     return readOrders(creds, query, signal).then(payload => orderPage(payload, offset, limit));
   }
 
-  /** Reuse the oldest-first prefix only while its endpoints and all previously working orders are still at their original offsets. */
-  async function* orderHistoryPages(creds: VariationalTradingCredentials, base: string, parentSignal: AbortSignal, lookupId?: string): AsyncGenerator<Record<string, unknown>[]> {
-    const signal = anySignal([parentSignal], timeoutMs);
-    const cache = lookupId === undefined ? accountProgress : orderProgress;
-    const key = JSON.stringify([creds.address, creds.credentialVersion, base, lookupId]);
-    const prior = cache.get(key);
-    const seen = new Set<string>();
-    const active = new Map<number, string>();
-    let expectedCount = 0, offset = 0, firstId = '';
-    if (prior) {
-      const anchors = new Map(prior.active);
-      anchors.set(0, prior.firstId);
-      anchors.set(prior.offset - 1, prior.lastId);
-      const observed: Record<string, unknown>[] = [];
-      let valid = true;
-      for (const [at, id] of anchors) {
-        const page = await readHistoryPage(creds, base, at, 1, signal);
-        const row = page.rows[0];
-        if (!row || rowOrderId(row) !== id) { valid = false; break; }
-        if (prior.active.has(at) && !Object.hasOwn(TERMINAL_STATUS, String(row.status).toLowerCase())) {
-          active.set(at, id);
-          observed.push(row);
+  async function* scanHistory(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, parallel: boolean) {
+    let offset = 0, limit = ORDER_PAGE_SIZE, expectedEnd = 0;
+    let total: number | undefined;
+    for (;;) {
+      // Without a total the next offset is only known after receiving the actual rows. Exact lookup also
+      // stays sequential so a later unavailable page cannot hide a match already returned by the venue.
+      const count = parallel && total !== undefined ? Math.min(HISTORY_PAGE_CONCURRENCY, Math.ceil((total - offset) / limit)) : 1;
+      const step = limit;
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => readHistoryPage(creds, filter, offset + i * step, step, signal)));
+      for (const [index, page] of pages.entries()) {
+        if (signal.aborted) throw new VenueError('read-failed', 'Variational 委托分页已取消或超时');
+        if (page.total !== undefined) {
+          if (total !== undefined && page.total !== total) throw new ShapeError('Variational 委托分页期间总数变化');
+          total = page.total;
         }
-        seen.add(id);
-        expectedCount = Math.max(expectedCount, page.expectedCount);
-      }
-      if (valid) {
-        offset = prior.offset;
-        firstId = prior.firstId;
-        expectedCount = Math.max(expectedCount, prior.expectedCount);
-        if (observed.length) yield observed;
-      } else {
-        if (cache.get(key) === prior) cache.delete(key);
-        active.clear(); seen.clear(); expectedCount = 0;
+        const end = offset + page.rows.length;
+        expectedEnd = Math.max(expectedEnd, page.expectedCount);
+        if ((page.complete && end < expectedEnd) || (total !== undefined && (end > total || expectedEnd > total))
+          || (index < pages.length - 1 && page.rows.length !== step)) {
+          throw new ShapeError('Variational 委托列表尚有后续记录却提前结束或偏移不一致');
+        }
+        yield page.rows;
+        if (page.complete || end === total) return;
+        offset = end;
+        if (total !== undefined) limit = Math.min(step, page.rows.length);
       }
     }
+  }
+
+  /** Scan afresh. Multiple data pages need two complete observations of the same membership and status;
+   * equal creation times may change order, so compare by venue ID rather than by position. */
+  async function* orderHistoryPages(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, lookup: boolean): AsyncGenerator<Record<string, unknown>[]> {
+    let previous: Map<string, string> | undefined;
     for (;;) {
-      const pageData = await readHistoryPage(creds, base, offset, ORDER_PAGE_SIZE, signal);
-      expectedCount = Math.max(expectedCount, pageData.expectedCount);
-      for (const [index, row] of pageData.rows.entries()) {
-        const id = rowOrderId(row);
-        if (seen.has(id)) throw new ShapeError('Variational 委托分页重复，无法确认列表完整');
-        seen.add(id);
-        if (lookupId === undefined && !Object.hasOwn(TERMINAL_STATUS, String(row.status).toLowerCase())) active.set(offset + index, id);
+      const observed = new Map<string, string>(), working: Record<string, unknown>[] = [];
+      let pages = 0, changed = false;
+      for await (const rows of scanHistory(creds, filter, signal, !lookup)) {
+        pages++;
+        if (lookup) yield rows;
+        for (const row of rows) {
+          const id = rowOrderId(row), status = String(row.status ?? '').toLowerCase();
+          if (observed.has(id)) throw new ShapeError('Variational 委托分页重复，无法确认列表完整');
+          let evidence = status;
+          if (!Object.hasOwn(TERMINAL_STATUS, status) && !lookup) {
+            evidence = JSON.stringify([status, orderInstrument(row)]);
+            working.push(row);
+            if (working.length > MAX_ACTIVE_ORDERS) throw new ShapeError('Variational 活动委托数量超过核对上限');
+          }
+          observed.set(id, evidence);
+          if (previous && previous.get(id) !== evidence) changed = true;
+        }
       }
-      if (active.size > MAX_ACTIVE_ORDERS) throw new ShapeError('Variational 活动委托数量超过核对上限');
-      if (!firstId && pageData.rows.length) firstId = rowOrderId(pageData.rows[0]);
-      offset += pageData.rows.length;
-      if (pageData.rows.length) yield pageData.rows;
-      if (pageData.complete && offset < expectedCount) {
-        cache.delete(key);
-        throw new ShapeError('Variational 委托列表尚有后续记录却提前结束');
+      if (previous && (previous.size !== observed.size || changed)) {
+        throw new ShapeError('Variational 委托分页复核时编号、活动状态或合约发生变化');
       }
-      // A lookup returning from the yield has found its order. Only cache pages the consumer finished checking.
-      if (offset >= ORDER_PAGE_SIZE * 2 && pageData.rows.length) {
-        const lastId = rowOrderId(pageData.rows[pageData.rows.length - 1]);
-        setBounded(cache, key, { offset, firstId, lastId, expectedCount, active: new Map(active) });
+      if (previous || pages <= 1) {
+        if (working.length) yield working;
+        return;
       }
-      if (pageData.complete) return;
+      previous = observed;
     }
   }
 
@@ -747,7 +806,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       };
     }),
 
-    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(() => currentAccount(binding, symbols, async accept => {
       if (symbols.length === 0) throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
       const time = now();
       const liveStatsEntries = statsCache && time < statsCache.expiresAt && time >= statsCache.expiresAt - STATS_CACHE_TTL_MS
@@ -765,20 +824,20 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       }
       const creds = await requireCreds(false, binding, signal);
       // Include every status because each supported spelling can identify a working order.
+      const historySignal = anySignal([signal], HISTORY_TIMEOUT_MS);
       const ordersByBase = await Promise.all([...wantedBases.entries()].map(async ([base, wanted]) => {
         const active: OpenOrder[] = [];
-        for await (const page of orderHistoryPages(creds, base, signal)) {
+        for await (const page of orderHistoryPages(creds, { underlying: base, order_by: 'created_at', order: 'asc' }, historySignal, false)) {
           for (const row of page) {
             const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : '';
             if (Object.hasOwn(TERMINAL_STATUS, statusRaw)) continue;
-            const inst = row.instrument && typeof row.instrument === 'object' ? record(row.instrument, '委托合约') : null;
-            const underlying = typeof row.underlying === 'string' ? row.underlying : typeof inst?.underlying === 'string' ? inst.underlying : null;
-            if (!underlying) throw new ShapeError('Variational 活动委托缺少标的');
+            const inst = orderInstrument(row), underlying = inst.underlying;
+            if (typeof underlying !== 'string' || !underlying) throw new ShapeError('Variational 活动委托缺少标的');
             if (underlying !== base) continue;
-            if (inst?.instrument_type === 'perpetual_rwa_future' && knownEquityTickerOf(underlying) !== underlying) continue;
-            if (inst && !matchesOrderInstrument(inst, wanted.expectedInstrumentType)) continue;
+            if (inst.instrument_type === 'perpetual_rwa_future' && knownEquityTickerOf(underlying) !== underlying) continue;
+            if (!matchesActiveOrder(inst, wanted.expectedInstrumentType)) continue;
             if (!Object.hasOwn(WORKING_STATUS, statusRaw)) throw new ShapeError(`Variational 活动委托状态 ${statusRaw.slice(0, 24)} 无法识别`);
-            const remoteId = checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
+            const remoteId = rowOrderId(row);
             active.push({ symbol: wanted.symbol, clientOrderId: null, remoteId });
           }
         }
@@ -791,9 +850,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       } catch (error) {
         return handleRequestError(error, creds, false, '账户读取');
       }
-      session.report(creds.revision, 'ready');
       const posList = positionRows(rawPositions);
       const positions: Position[] = [];
+      const positionSpecs: VarIndicativeInstrument[] = [];
+      const reportedRwaKinds = new Map<string, 'equity' | 'etf'>();
       const seenPositions = new Set<string>();
       for (const item of posList) {
         const outer = record(item, '持仓记录');
@@ -807,16 +867,12 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         if (rawKind === null) throw new ShapeError('Variational 持仓合约类别无效');
         if (instType === 'perpetual_future') {
           if (rawKind !== '' && rawKind !== 'crypto') continue;
-          setBounded(resolvedSpecs, base, { assetClass: 'crypto', instrument: cryptoInstrument(base) });
+          positionSpecs.push(cryptoInstrument(base));
         } else if (instType === 'perpetual_rwa_future') {
           if (knownEquityTickerOf(base) !== base) continue;
           if (rawKind !== '' && rawKind !== 'equity' && rawKind !== 'etf') continue;
-          if (rawKind === 'equity' || rawKind === 'etf') {
-            setBounded(rwaKindCache, base, rawKind);
-            setBounded(resolvedSpecs, base, { assetClass: 'equity', instrument: rwaInstrument(base, rawKind) });
-          } else {
-            setBounded(resolvedSpecs, base, { assetClass: 'equity', instrument: rwaInstrument(base, rwaKindCache.get(base) ?? 'equity') });
-          }
+          if (rawKind === 'equity' || rawKind === 'etf') reportedRwaKinds.set(base, rawKind);
+          positionSpecs.push(rwaInstrument(base, rawKind || rwaKindCache.get(base) || 'equity'));
         } else {
           continue;
         }
@@ -829,8 +885,15 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       }
       const positionModes: Record<string, 'one-way' | 'hedge'> = {};
       for (const symbol of symbols) positionModes[symbol] = 'one-way';
+      accept();
+      session.report(creds.revision, 'ready');
+      for (const [base, kind] of reportedRwaKinds) setBounded(rwaKindCache, base, kind);
+      for (const instrument of positionSpecs) {
+        const assetClass = instrument.instrument_type === 'perpetual_future' ? 'crypto' : 'equity';
+        setBounded(resolvedSpecs, instrument.underlying, { assetClass, instrument });
+      }
       return { venue: 'variational', accountId: creds.address, positionModes, positions, openOrders: ordersByBase.flat(), receivedAt: now() };
-    }),
+    })),
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       const restricted = symbols !== undefined;
@@ -952,8 +1015,6 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
           continue;
         }
 
-        if (!['perpetual_future', 'perpetual_rwa_future', 'perpetual_cfd', 'swap'].includes(instType)) continue;
-        if (!rawUnderlying || rawUnderlying === 'USDT' || isDedicatedCommodityBase(rawUnderlying)) continue;
         const signedQty = decimalFromUnknown(info.qty, '持仓数量', 'any');
         if (isZero(signedQty)) continue;
         const statsEntry = await resolveStats(rawUnderlying, false);
@@ -1152,7 +1213,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       }
       try {
         const row = record(answer, 'Variational 下单回执');
-        const remoteId = checkedOrderId(row.rfq_id ?? row.order_id ?? row.id);
+        const remoteId = rowOrderId(row);
         if (typeof row.status === 'string') {
           try {
             return parseOrderRow(row, request.symbol, base!, request.clientOrderId, remoteId, request.side, request.quantity, quoted.instrument.instrument_type);
@@ -1193,25 +1254,38 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         }
       }
       const creds = await requireCreds(false, binding, signal);
-      const reportOnPage = (items: unknown[]): OrderReport | null => {
-        const matches = items.filter(item => {
-          const row = record(item, 'Variational 委托记录');
-          return [row.rfq_id, row.order_id, row.id].some(id => id != null && checkedOrderId(id) === remoteId);
-        });
+      const reportOnPage = (items: Record<string, unknown>[]): OrderReport | null => {
+        const matches = items.filter(row => orderIds(row).includes(remoteId));
         if (matches.length > 1) throw new ShapeError(`Variational 同一委托编号 ${remoteId} 返回多条记录`);
         return matches.length ? parseOrderRow(matches[0], request.symbol, base, request.clientOrderId, remoteId, request.side, request.quantity, expectedInstrumentType) : null;
       };
-      const raw = await readOrders(creds, new URLSearchParams({ rfq_id: remoteId }), signal);
-      session.report(creds.revision, 'ready');
       return reading(async () => {
-        const exact = orderPage(raw, 0, ORDER_PAGE_SIZE);
-        const direct = reportOnPage(exact.rows);
-        if (direct) return direct;
-        for await (const page of orderHistoryPages(creds, base, signal, remoteId)) {
-          const found = reportOnPage(page);
-          if (found) return found;
+        const historySignal = anySignal([signal], HISTORY_TIMEOUT_MS);
+        const exact = orderHistoryPages(creds, { rfq_id: remoteId }, historySignal, true);
+        const history = orderHistoryPages(creds, { underlying: base, order_by: 'created_at', order: 'asc' }, historySignal, true);
+        let incomplete: unknown;
+        // A later broken page from the exact filter cannot invalidate a positive match from symbol history.
+        // Invalid evidence on the matched row itself still propagates from reportOnPage.
+        async function* exactPages() {
+          let readFirst = false;
+          try {
+            for await (const rows of exact) { readFirst = true; yield rows; }
+          } catch (error) {
+            if (!readFirst || historySignal.aborted || session.tradingCredentials()?.token !== creds.token) throw error;
+            incomplete = error;
+          }
         }
-        if (exact.expectedCount > exact.rows.length) throw new ShapeError('Variational 原编号查询仍有后续记录');
+        for (const source of [exactPages(), history]) {
+          for await (const page of source) {
+            const found = reportOnPage(page);
+            if (found) {
+              session.report(creds.revision, 'ready');
+              return found;
+            }
+          }
+        }
+        if (incomplete) throw incomplete;
+        session.report(creds.revision, 'ready');
         return null;
       });
     },

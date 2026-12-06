@@ -16,7 +16,7 @@ const request: OrderRequest = {
   quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
 };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, replies?: { receipt: Record<string, unknown>; history: Record<string, unknown> }) {
   const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
   let now = Date.UTC(2026, 11, 4);
   const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
@@ -43,8 +43,9 @@ async function fixture(t: TestContext) {
     }
     if (path === '/api/orders/new/market') {
       orders.push({ cookie, wallet: headers.get('vr-connected-address'), body: JSON.parse(String(init.body)) });
-      return Response.json({ rfq_id: 'venue-order' });
+      return Response.json(replies?.receipt ?? { rfq_id: 'venue-order' });
     }
+    if (path === '/api/orders/v2' && replies) return Response.json({ result: [replies.history], total: 1 });
     throw new Error(`意外的替身接口 ${path}`);
   };
   const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
@@ -72,6 +73,9 @@ async function fixture(t: TestContext) {
     place({ account = binding, beforeSend = () => {} }: { account?: AccountBinding; beforeSend?: () => void } = {}) {
       return connector.place(account, request, { signal: new AbortController().signal, beforeSend });
     },
+    query(remoteId: string) {
+      return connector.query(binding, request, { signal: new AbortController().signal, remoteId, expectedAssetClass: 'crypto' });
+    },
   };
 }
 
@@ -96,6 +100,19 @@ test('Variational 会话移除后，保留的账户绑定无法发送已询价�
   assert.equal(h.session.tradingCredentials(), null);
   assert.equal(h.quotes.length, 1);
   assert.equal(h.orders.length, 0);
+});
+
+test('Variational 保留仅有的受理编号，冲突的即时成交证据等待原号确认', async t => {
+  const valid = { order_id: 'original-order', underlying: 'BTC', settlement_asset: 'USDC',
+    side: 'buy', qty: '2', filled_qty: '2', execution_price: '100', status: 'filled' };
+  for (const receipt of [{ order_id: 'original-order' }, { ...valid, settlement_asset: 'USDT', instrument: { settlement_asset: 'USDC' } }]) {
+    const h = await fixture(t, { receipt, history: { ...valid, rfq_id: 'separate-rfq' } });
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], ['original-order', 'acknowledged', false, '0']);
+    const result = await h.query(ack.remoteId!);
+    assert.deepEqual([result?.remoteId, result?.status, result?.filledQuantity], ['original-order', 'filled', '2']);
+    assert.equal(h.orders.length, 1);
+  }
 });
 
 test('Variational 账户绑定版本不一致时拒绝发送', async t => {

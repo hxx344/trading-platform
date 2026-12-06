@@ -3,7 +3,8 @@ import { isRecord } from '../live/http.ts';
 import type { Row } from './client.ts';
 
 export const MAX_PAGES = 100;
-export interface PageProgress { start: string; advanced(cursor: string, next: string): void }
+/** The transport reports the next cursor on the raw envelope; only a validated page can retire the current cursor. */
+export interface PageProgress { start: string; discovered(next: string): void; advanced(cursor: string, next: string): void }
 /** A shared pagination contract for the Bybit signed listings and the public instrument catalogue. */
 export async function bybitPages(read: (cursor: string) => Promise<Row>, identity: readonly string[], progress?: PageProgress): Promise<Row[]> {
   const rows: Row[] = [], seenRows = new Set<string>(), seenCursors = new Set<string>();
@@ -11,6 +12,7 @@ export async function bybitPages(read: (cursor: string) => Promise<Row>, identit
   if (cursor) seenCursors.add(cursor);
   for (let page = 0; page < MAX_PAGES; page++) {
     const data = await read(cursor);
+    const next = data.nextPageCursor;
     if (!Array.isArray(data.list) || data.list.some(item => !isRecord(item))) throw new VenueError('read-failed', 'Bybit 列表格式无效');
     for (const row of data.list as Row[]) {
       const fields = identity.map(field => row[field]);
@@ -18,7 +20,6 @@ export async function bybitPages(read: (cursor: string) => Promise<Row>, identit
       const key = JSON.stringify(fields);
       if (!seenRows.has(key)) { seenRows.add(key); rows.push(row); }
     }
-    const next = data.nextPageCursor;
     if (next === undefined || next === null || next === '') { progress?.advanced(cursor, ''); return rows; }
     if (typeof next !== 'string' || next.length > 2000 || seenCursors.has(next)) throw new VenueError('read-failed', 'Bybit 分页游标无效或重复');
     progress?.advanced(cursor, next);

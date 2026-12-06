@@ -85,6 +85,7 @@ export const COW_STATUS_LABELS: Record<string, string> = {
 
 export const TX_STATUS_LABELS: Record<ApproveTxStatus, string> = {
   prepared: '已签待发',
+  unverified: '历史结果待核实',
   sent: '广播待核实',
   confirmed: '已上链确认',
   reverted: '链上回滚',
@@ -94,6 +95,7 @@ export const TX_STATUS_LABELS: Record<ApproveTxStatus, string> = {
 
 export const TX_STATUS_TONES: Record<ApproveTxStatus, 'muted' | 'warn' | 'ok' | 'err'> = {
   prepared: 'warn',
+  unverified: 'warn',
   sent: 'warn',
   confirmed: 'ok',
   reverted: 'err',

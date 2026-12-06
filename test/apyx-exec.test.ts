@@ -1787,6 +1787,7 @@ async function createVmVaultWorld(options: {
     blocks.set(bHex, {
       number: bHex,
       hash: bHash,
+      parentHash: `0x${(blockNumber - 1n).toString(16).padStart(64, '0')}`,
       transactions: [{ from, nonce: toQty(tx.nonce), hash: txHash, blockHash: bHash, blockNumber: bHex }],
       timestamp: toQty(blockTimestamp),
       baseFeePerGas: '0x3b9aca00',
@@ -1823,6 +1824,7 @@ async function createVmVaultWorld(options: {
           return {
             number: toQty(height),
             hash: `0x${height.toString(16).padStart(64, '0')}`,
+            parentHash: `0x${(height - 1n).toString(16).padStart(64, '0')}`,
             timestamp: toQty(blockTimestamp),
             baseFeePerGas: '0x3b9aca00',
           };
@@ -2245,6 +2247,16 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     const oldOrderAfterInv = engine.store.getCowOrder(tier0Order.orderUid)!;
     assert.equal(oldOrderAfterInv.status, 'canceled', '链上 invalidateCowOrders 确认且 filledAmount=max 后立即释放并结清');
     assert.equal(cow.postCalls, 6, '撤清后按新锚挂出新一轮三档买单');
+    const historic = engine.stateView().wallet.recentVaultTxs[0]!;
+    engine.store.db.prepare("UPDATE apyx_vault_txs SET status='replaced', receipt_recheck_at=0 WHERE tx_hash=?").run(historic.txHash);
+    const previousCalls = world.broadcastVaultCalls.length;
+    await engine.tick();
+    await (engine as unknown as { legacyReceiptWork: Promise<void> | null }).legacyReceiptWork;
+    const corrected = engine.stateView().wallet.recentVaultTxs.find(tx => tx.txHash === historic.txHash)!;
+    assert.equal(corrected.status, 'confirmed');
+    assert.deepEqual(corrected.orderUids, historic.orderUids);
+    assert.equal(world.broadcastVaultCalls.length, previousCalls);
+    assert.equal(cow.postCalls, 6);
 
     // 8) 买单成交 -> 开仓并 STRC 对冲；allowSellOrders=false 拦截平仓卖单，仅平空仍允许
     const liveBuy = engine.stateView().activeOrders.find(o => o.tierIndex === 0)!;

@@ -10,6 +10,10 @@ import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, 
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
+import {
+  checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
+  parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
+} from '../chain-finality.ts';
 import { addressOf, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
@@ -23,7 +27,7 @@ import {
   validEthRpcUrl,
 } from './contracts.ts';
 import { encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
-import type { ApyxVaultTxKind, ApyxWalletMode } from './exec-types.ts';
+import type { ApyxApproveTxRecord, ApyxVaultTxKind, ApyxVaultTxRecord, ApyxWalletMode } from './exec-types.ts';
 import { VAULT_RUNTIME_CODE } from './vault-artifact.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
@@ -1004,6 +1008,36 @@ export function signVaultOperatorTx(plan: PlannedVaultOperatorTx, operatorPrivat
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }
 
+/** 仅按存档和同一把钱包密钥复原原始字节，签名须通过同一白名单且逐字匹配已有交易哈希。 */
+export function recoverOriginalWalletTx(row: ApyxApproveTxRecord | ApyxVaultTxRecord, wallet: ApyxWalletFile, now = Date.now()): Hex {
+  if (!['prepared', 'sent', 'unverified'].includes(row.status) || !HASH_RE.test(row.txHash) || !Number.isSafeInteger(row.nonce) || row.nonce < 0) {
+    throw new Error('仅能恢复身份完整的在途或旧版待核交易');
+  }
+  const sender = walletOperatorAddress(wallet), key = walletOperatorPrivateKey(wallet);
+  const tx: Eip1559Transaction = { chainId: ETH_MAINNET_CHAIN_ID, nonce: BigInt(row.nonce), value: 0n, data: '0x', to: null,
+    gasLimit: BigInt(row.gasLimit), maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) };
+  if (tx.maxPriorityFeePerGas < 0n || tx.maxPriorityFeePerGas > tx.maxFeePerGas) throw new Error('原交易费用不完整');
+  let signed: { raw: Hex; hash: Hex };
+  if ('token' in row) {
+    if (walletModeOf(wallet) !== 'eoa' || lower(row.owner) !== sender || lower(row.spender) !== RELAYER_LOWER) throw new Error('原授权交易与当前 EOA 或授权地址不符');
+    const token = tokenContractFor(row.token);
+    tx.to = token.address;
+    tx.data = encodeCall(ABI_SELECTORS.approve, [encodeAddress(RELAYER_LOWER), encodeUint256(BigInt(row.amountRaw))]) as Hex;
+    signed = signApproveTransaction({ ...row, tokenAddress: token.address, tx }, key);
+  } else {
+    if (walletVaultAddress(wallet) !== lower(row.vaultAddress) || lower(row.operatorAddress) !== sender) throw new Error('原交易所属 Vault 或 Operator 不符');
+    if (!['invalidate_orders', 'bump_epoch', 'emergency_pause'].includes(row.kind)) throw new Error('未识别的原 Vault 操作');
+    const action: VaultOperatorTxAction = row.kind === 'invalidate_orders' ? { kind: row.kind, orderUids: row.orderUids } : { kind: row.kind };
+    const built = buildVaultOperatorCalldata(row.vaultAddress, action);
+    if (row.orderUids.some(uid => unpackCowOrderUid(uid).validTo * 1000 <= now)) throw new Error('原作废操作包含已过期 UID，请核对最终结算与当前风险');
+    tx.to = lower(row.vaultAddress);
+    tx.data = built.data;
+    signed = signVaultOperatorTx({ ...row, maxFeeWeiCap: built.maxFeeWei.toString(), maxGasLimitCap: built.maxGasLimit.toString(), tx }, key);
+  }
+  if (signed.hash !== lower(row.txHash)) throw new Error('重建结果与原交易哈希不符，无法导出；请按链上发送者、nonce 和最终交易核实');
+  return signed.raw;
+}
+
 export interface VaultOwnerCalldataReply {
   action: string;
   to: string | null;
@@ -1227,33 +1261,37 @@ export function buildVaultOwnerCalldata(
 
 const UINT256_MAX = (1n << 256n) - 1n;
 type NonceRange = { low: number; high: number };
-export type ApyxReceiptSearches = Map<string, { range?: NonceRange; retryAt?: number }>;
-
-function receiptBlockHeight(value: unknown): number {
-  const number = Number(quantity(value));
-  if (!Number.isSafeInteger(number)) throw new Error('以太坊区块高度或时间超出可核对范围');
-  return number;
+export interface ApyxReceiptSearch extends FinalityCursor {
+  range?: NonceRange;
+  retryAt?: number;
 }
+export type ApyxReceiptSearches = Map<string, ApyxReceiptSearch>;
 
-/** number 为区块高度，timestamp 为链上 Unix 秒。用于解析 finalized 或按高度读取的规范块头。 */
-export function parseApyxBlockHeader(raw: unknown) {
-  const block = raw as { number?: unknown; hash?: unknown; timestamp?: unknown } | null;
-  if (typeof block?.hash !== 'string' || !HASH_RE.test(block.hash)) throw new Error('节点缺少规范区块哈希');
-  return { number: receiptBlockHeight(block.number), hash: lower(block.hash), timestamp: receiptBlockHeight(block.timestamp) };
+export { parseApyxBlockHeader };
+
+export async function checkLegacyNonceBeforeSigning(rpc: RpcClient, sender: string, highest: number | null, planned: number) {
+  if (highest === null) return;
+  if (highest < planned) {
+    try {
+      const [chain, raw] = unwrap(await rpc.batch([
+        { method: 'eth_chainId', params: [] }, { method: 'eth_getBlockByNumber', params: ['finalized', false] },
+      ]));
+      const final = parseApyxBlockHeader(raw);
+      if (quantity(chain) === ETH_MAINNET_CHAIN_ID &&
+          quantity(await rpc.request('eth_getTransactionCount', [sender, { blockHash: final.hash, requireCanonical: true }])) > BigInt(highest)) return;
+    } catch { /* 缺最终账户证据时保持签名阻断。 */ }
+  }
+  throw new ContractError(409, 'wallet_tx_unverified', `此发送者存在尚可能生效的历史交易（nonce ${highest}），请先核实原哈希。Vault 可用冷 Owner 的独立账户执行链上 pause`);
 }
-
-type ReceiptBlock = ReturnType<typeof parseApyxBlockHeader>;
 
 function pendingReceipt(detail?: string): ApproveReceiptStatus {
   return { state: 'pending', blockNumber: null, blockHash: null, gasUsed: null, effectiveGasPrice: null, detail };
 }
 
-async function canonicalReceiptBlock(rpc: RpcClient, height: number, final: ReceiptBlock) {
-  if (height > final.number) throw new Error('区块尚未最终确认');
-  if (height === final.number) return final;
-  const block = parseApyxBlockHeader(await rpc.request('eth_getBlockByNumber', [toQuantity(height), false]));
-  if (block.number !== height) throw new Error('RPC 返回了其他高度的区块');
-  return block;
+const ETH_HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
+
+function canonicalReceiptBlock(rpc: RpcClient, height: number, final: ReceiptBlock, search: ApyxReceiptSearch) {
+  return resolveFinalizedAncestor(rpc, height, final, search, ETH_HISTORY_STORAGE);
 }
 
 function originalReceipt(raw: unknown, hash: string, sender: string) {
@@ -1288,8 +1326,8 @@ async function narrowNonceRange(rpc: RpcClient, sender: string, nonce: bigint, r
   }
 }
 
-async function finalizedNonceTransaction(rpc: RpcClient, height: number, final: ReceiptBlock, sender: string, nonce: bigint) {
-  const canonical = await canonicalReceiptBlock(rpc, height, final);
+async function finalizedNonceTransaction(rpc: RpcClient, height: number, final: ReceiptBlock, sender: string, nonce: bigint, search: ApyxReceiptSearch) {
+  const canonical = await canonicalReceiptBlock(rpc, height, final, search);
   const raw = await rpc.request('eth_getBlockByNumber', [toQuantity(height), true]) as { transactions?: unknown } | null;
   const block = parseApyxBlockHeader(raw);
   if (block.number !== height || block.hash !== canonical.hash || !Array.isArray(raw?.transactions)) throw new Error('缺少规范区块的完整交易');
@@ -1308,7 +1346,7 @@ async function finalizedNonceTransaction(rpc: RpcClient, height: number, final: 
 /** 原始交易须有最终规范回执。另一笔交易须在最终规范块正文中证明发送者、nonce 和交易哈希。 */
 export async function checkApproveReceipt(
   rpc: RpcClient, ownerAddress: string, txHash: string, nonce: number,
-  options: { submittedAt?: number; now?: () => number; searches?: ApyxReceiptSearches } = {},
+  options: { submittedAt?: number; now?: () => number; searches?: ApyxReceiptSearches; knownBlock?: { number: number; hash: string } } = {},
 ): Promise<ApproveReceiptStatus> {
   if (!isAddress(ownerAddress) || !HASH_RE.test(txHash) || !Number.isSafeInteger(nonce) || nonce < 0) throw new Error('无法核对本地交易身份');
   const owner = lower(ownerAddress), hash = lower(txHash), target = BigInt(nonce);
@@ -1330,23 +1368,42 @@ export async function checkApproveReceipt(
     return pendingReceipt('无法核实最终区块。请暂停实盘，在钱包设置切换支持 finalized 的以太坊主网 RPC，系统将继续核对原哈希');
   }
 
+  const search = options.searches?.get(hash) ?? {};
+  options.searches?.set(hash, search);
   let waitingForFinality = false;
+  const nonceProofHeight = search.range && search.range.low === search.range.high && search.ancestry?.target === search.range.low
+    ? search.range.low : null;
   if (receipt?.ok && receipt.result != null) {
     try {
       const result = originalReceipt(receipt.result, hash, owner);
-      if (result && result.blockNumber <= final.number) {
-        const canonical = await canonicalReceiptBlock(rpc, result.blockNumber, final);
+      if (result && result.blockNumber <= final.number && (nonceProofHeight === null || result.blockNumber === nonceProofHeight || result.blockNumber === final.number)) {
+        const canonical = await canonicalReceiptBlock(rpc, result.blockNumber, final, search);
         if (canonical.hash === result.blockHash) {
           options.searches?.delete(hash);
           return result;
         }
       }
       waitingForFinality = !!result && result.blockNumber > final.number;
-    } catch { /* 索引缺项或分叉视图时，继续用最终区块正文核对。 */ }
+    } catch (error) {
+      if (error instanceof ReceiptAncestryPending) return pendingReceipt(error.message);
+    }
+  }
+
+  const known = options.knownBlock;
+  if (known && (nonceProofHeight === null || nonceProofHeight === known.number) &&
+      Number.isSafeInteger(known.number) && known.number >= 0 && known.number <= final.number && HASH_RE.test(known.hash)) {
+    try {
+      const block = await canonicalReceiptBlock(rpc, known.number, final, search);
+      if (block.hash === lower(known.hash)) {
+        const result = await originalReceiptInBlock(rpc, block, hash, owner);
+        if (result) { options.searches?.delete(hash); return result; }
+      }
+    } catch (error) {
+      if (error instanceof ReceiptAncestryPending) return pendingReceipt(error.message);
+    }
   }
 
   const now = (options.now ?? Date.now)();
-  const search = options.searches?.get(hash) ?? {};
   if (search.retryAt && now < search.retryAt) return pendingReceipt();
   options.searches?.set(hash, search);
   try {
@@ -1372,26 +1429,32 @@ export async function checkApproveReceipt(
     }
     await narrowNonceRange(rpc, owner, target, search.range);
     if (search.range.low !== search.range.high) return pendingReceipt('最终 nonce 已被使用，正在定位实际入块的交易');
-    const tx = await finalizedNonceTransaction(rpc, search.range.low, final, owner, target);
+    const tx = await finalizedNonceTransaction(rpc, search.range.low, final, owner, target, search);
     if (tx.hash !== hash) {
       options.searches?.delete(hash);
       return { state: 'replaced', blockNumber: tx.block.number, blockHash: tx.block.hash,
         gasUsed: null, effectiveGasPrice: null, detail: `同 nonce 的最终交易为 ${tx.hash}` };
     }
     // 原号已最终入块，即使单笔哈希索引失效，也只能用该原号、区块和发送者吻合的回执判定成功或回滚。
-    const receipts = await rpc.request('eth_getBlockReceipts', [toQuantity(tx.block.number)]);
-    if (Array.isArray(receipts)) {
-      const matches = receipts.filter(r => typeof r?.transactionHash === 'string' && lower(r.transactionHash) === hash);
-      const result = matches.length === 1 ? originalReceipt(matches[0], hash, owner) : null;
-      if (result?.blockNumber === tx.block.number && result.blockHash === tx.block.hash) {
-        options.searches?.delete(hash);
-        return result;
-      }
+    const result = await originalReceiptInBlock(rpc, tx.block, hash, owner);
+    if (result) {
+      options.searches?.delete(hash);
+      return result;
     }
-  } catch { /* 查不到、节点不支持历史状态或区块与交易互相矛盾，均保留原记录。 */ }
+  } catch (error) {
+    if (error instanceof ReceiptAncestryPending) return pendingReceipt(error.message);
+  }
   delete search.range;
   search.retryAt = now + 60_000;
   return pendingReceipt('缺少可核实的最终交易或回执。请暂停实盘，在钱包设置切换支持历史账户 nonce、区块完整交易和回执的以太坊主网 RPC，系统将继续核对');
+}
+
+async function originalReceiptInBlock(rpc: RpcClient, block: ReceiptBlock, hash: string, owner: string) {
+  const receipts = await rpc.request('eth_getBlockReceipts', [toQuantity(block.number)]);
+  if (!Array.isArray(receipts)) return null;
+  const matches = receipts.filter(r => typeof r?.transactionHash === 'string' && lower(r.transactionHash) === hash);
+  const result = matches.length === 1 ? originalReceipt(matches[0], hash, owner) : null;
+  return result?.blockNumber === block.number && result.blockHash === block.hash ? result : null;
 }
 
 /** 广播已签名交易，区分节点明确拒收与网络不确定错误。 */

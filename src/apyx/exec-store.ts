@@ -7,6 +7,7 @@ import type { PageCursor } from '../contracts.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { scaleBigInt } from './abi.ts';
 import { APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
+import type { ApyxReceiptSearch } from './wallet.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
   isTrackingCowStatus,
@@ -25,6 +26,46 @@ import {
 } from './exec-types.ts';
 
 export const APYX_EXEC_SCHEMA_VERSION = 2;
+
+const receiptTables = { approve: 'apyx_approve_txs', vault: 'apyx_vault_txs' } as const;
+type WalletTxKind = keyof typeof receiptTables;
+const historicTerminal = "status IN ('confirmed','reverted','replaced')";
+export interface LegacyWalletReceipt {
+  kind: WalletTxKind;
+  hash: string;
+  sender: string;
+  nonce: number;
+  status: string;
+  blockNumber: number | null;
+  blockHash: string | null;
+  createdAt: number;
+  search: ApyxReceiptSearch;
+  nextAt: number;
+}
+
+function publicTxStatus(row: Record<string, unknown>): ApyxApproveTxRecord['status'] {
+  const status = row.status as ApyxApproveTxRecord['status'];
+  return row.receipt_recheck_at !== null && ['confirmed', 'replaced', 'reverted'].includes(status) ? 'unverified' : status;
+}
+
+function publicTxError(row: Record<string, unknown>): string | null {
+  if (publicTxStatus(row) === 'unverified' && !row.receipt_recheck_at) return `旧版记录为 ${row.status}，等待原哈希与最终规范区块核对`;
+  return row.error == null ? null : String(row.error);
+}
+
+function restoreReceiptSearch(raw: unknown): ApyxReceiptSearch {
+  const result: ApyxReceiptSearch = {};
+  try {
+    const stored = JSON.parse(String(raw));
+    const range = stored?.range, path = stored?.ancestry;
+    const validHeight = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+    const validHash = (s: unknown): s is string => typeof s === 'string' && /^0x[0-9a-f]{64}$/.test(s);
+    if (validHeight(range?.low) && validHeight(range?.high) && range.high >= range.low) result.range = range;
+    if (validHeight(path?.target) && validHeight(path?.height) && validHeight(path?.root) && path.target < path.height && path.height <= path.root &&
+        validHash(path.hash) && validHash(path.rootHash) && (path.parentHash === null || validHash(path.parentHash))) result.ancestry = path;
+  } catch { /* 缺失或损坏的游标从原证据重建。 */ }
+  return result;
+}
 
 export type ApyxCowOrderInsert = Omit<
   ApyxCowOrderRecord,
@@ -258,6 +299,20 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_positions', 'wallet_mode', "TEXT NOT NULL DEFAULT 'eoa'");
     this.ensureColumn('apyx_positions', 'vault_address', 'TEXT');
     this.ensureColumn('apyx_positions', 'trading_address', 'TEXT');
+    for (const [kind, table] of Object.entries(receiptTables)) {
+      // NULL = 新代码核实的最终性，0 = 未复核旧终态，正数 = 下次复核时间。旧程序按原列名读写。
+      this.ensureColumn(table, 'receipt_recheck_at', 'INTEGER DEFAULT 0');
+      this.ensureColumn(table, 'receipt_search_json', 'TEXT');
+      this.ensureColumn(table, 'broadcast_started', 'INTEGER');
+      const sender = kind === 'approve' ? 'owner' : 'operator_address';
+      const account = kind === 'approve' ? 'owner' : 'operator_address, vault_address';
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${kind}_receipt_queue ON ${table}(${account}, receipt_recheck_at, created_at DESC, tx_hash)
+        WHERE ${historicTerminal} AND receipt_recheck_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_${kind}_receipt_nonce ON ${table}(${sender}, nonce DESC)
+        WHERE ${historicTerminal} AND receipt_recheck_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_${kind}_proved_nonce ON ${table}(${sender}, nonce DESC)
+        WHERE ${historicTerminal} AND receipt_recheck_at IS NULL`);
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
 
     if (version < APYX_EXEC_SCHEMA_VERSION) {
@@ -344,7 +399,7 @@ export class ApyxExecStore {
 
   // ---- Approve Txs ----
 
-  private mapApprove(r: Record<string, unknown>): ApyxApproveTxRecord {
+  private static mapApprove(r: Record<string, unknown>): ApyxApproveTxRecord {
     return {
       txHash: String(r.tx_hash),
       owner: String(r.owner),
@@ -356,34 +411,37 @@ export class ApyxExecStore {
       maxFeePerGas: String(r.max_fee_per_gas),
       maxPriorityFeePerGas: String(r.max_priority_fee_per_gas),
       worstFeeWei: String(r.worst_fee_wei),
-      status: r.status as ApyxApproveTxRecord['status'],
+      status: publicTxStatus(r),
       blockNumber: r.block_number === null ? null : Number(r.block_number),
       blockHash: r.block_hash === null ? null : String(r.block_hash),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
-      error: r.error === null ? null : String(r.error),
+      error: publicTxError(r),
     };
   }
 
-  insertApproveTx(rec: ApyxApproveTxRecord): void {
-    this.db.prepare(`
+  insertApproveTx(rec: ApyxApproveTxRecord, locallyPrepared = false): void {
+    const result = this.db.prepare(`
       INSERT INTO apyx_approve_txs (
         tx_hash, owner, token, spender, amount_raw, nonce, gas_limit, max_fee_per_gas, max_priority_fee_per_gas,
-        worst_fee_wei, status, block_number, block_hash, created_at, updated_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        worst_fee_wei, status, block_number, block_hash, created_at, updated_at, error, broadcast_started
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tx_hash) DO UPDATE SET status = 'prepared', updated_at = excluded.updated_at, error = NULL
+      WHERE excluded.broadcast_started = 0 AND apyx_approve_txs.broadcast_started = 0 AND apyx_approve_txs.status = 'rejected'
     `).run(
       rec.txHash, rec.owner, rec.token, rec.spender, rec.amountRaw, rec.nonce, rec.gasLimit,
       rec.maxFeePerGas, rec.maxPriorityFeePerGas, rec.worstFeeWei, rec.status, rec.blockNumber,
-      rec.blockHash, rec.createdAt, rec.updatedAt, rec.error,
+      rec.blockHash, rec.createdAt, rec.updatedAt, rec.error, locallyPrepared ? 0 : null,
     );
+    if (!result.changes) throw new Error('原授权交易已存在');
   }
 
-  updateApproveTx(rec: ApyxApproveTxRecord): void {
-    this.db.prepare(`
+  updateApproveTx(rec: ApyxApproveTxRecord, finalized = false): boolean {
+    return Boolean(this.db.prepare(`
       UPDATE apyx_approve_txs
-      SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?
-      WHERE tx_hash = ?
-    `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, rec.txHash);
+      SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?, receipt_recheck_at = ?
+      WHERE tx_hash = ? AND status IN ('prepared','sent')
+    `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, finalized ? null : 0, rec.txHash).changes);
   }
 
   notePendingTx(kind: 'approve' | 'vault', hash: string, detail: string, now: number): void {
@@ -392,22 +450,94 @@ export class ApyxExecStore {
       WHERE tx_hash = ? AND status IN ('prepared', 'sent') AND error IS NOT ?`).run(detail, now, hash, detail);
   }
 
+  beginWalletBroadcast(kind: WalletTxKind, hash: string): void {
+    const row = this.db.prepare(`UPDATE ${receiptTables[kind]} SET broadcast_started = 1
+      WHERE tx_hash = ? AND status = 'prepared' AND broadcast_started = 0`).run(hash);
+    if (!row.changes) throw new Error('原交易的准备记录已经变化，请重新核实');
+  }
+
+  closeNeverBroadcast(kind: WalletTxKind, hash: string, now: number): boolean {
+    return Boolean(this.db.prepare(`UPDATE ${receiptTables[kind]} SET status = 'rejected', updated_at = ?,
+      error = '服务在开始广播前中断，原交易未提交'
+      WHERE tx_hash = ? AND status = 'prepared' AND broadcast_started = 0`).run(now, hash).changes);
+  }
+
+  loadPendingReceiptSearch(kind: WalletTxKind, hash: string): ApyxReceiptSearch {
+    return restoreReceiptSearch(this.db.prepare(`SELECT receipt_search_json FROM ${receiptTables[kind]} WHERE tx_hash = ?`).get(hash)?.receipt_search_json);
+  }
+
+  savePendingReceiptSearch(kind: WalletTxKind, hash: string, search?: ApyxReceiptSearch): void {
+    const content = search?.range || search?.ancestry ? JSON.stringify({ range: search.range, ancestry: search.ancestry }) : null;
+    this.db.prepare(`UPDATE ${receiptTables[kind]} SET receipt_search_json = ?
+      WHERE tx_hash = ? AND status IN ('prepared','sent') AND receipt_search_json IS NOT ?`).run(content, hash, content);
+  }
+
+  highestUnverifiedNonce(sender: string): number | null {
+    const highest = (condition: 'IS NULL' | 'IS NOT NULL') => {
+      const row = this.db.prepare(`SELECT max(n) AS n FROM (
+        SELECT max(nonce) AS n FROM apyx_approve_txs WHERE owner = ? AND ${historicTerminal} AND receipt_recheck_at ${condition}
+        UNION ALL SELECT max(nonce) FROM apyx_vault_txs WHERE operator_address = ? AND ${historicTerminal} AND receipt_recheck_at ${condition}
+      )`).get(sender, sender) as { n: number | null };
+      return row.n;
+    };
+    const outstanding = highest('IS NOT NULL');
+    // 已核实同一发送者的最终交易证明该 nonce 及之前的 nonce 均已消耗，包括其余旧钱包模式。
+    return outstanding !== null && outstanding > (highest('IS NULL') ?? -1) ? outstanding : null;
+  }
+
+  legacyReceipts(sender: string, vault: string | null, now: number): LegacyWalletReceipt[] {
+    const kind = vault === null ? 'approve' : 'vault';
+    const account = vault === null ? 'owner = ?' : 'operator_address = ? AND vault_address = ?';
+    const parameters = vault === null ? [sender] : [sender, vault];
+    const result: LegacyWalletReceipt[] = [];
+    // 每轮分别取一条新记录和一条到期重试，两组都不让对方饥饿。
+    for (const condition of ['receipt_recheck_at = 0', 'receipt_recheck_at > 0 AND receipt_recheck_at <= ?']) {
+      const args = condition.includes('<=') ? [...parameters, now] : parameters;
+      const row = this.db.prepare(`SELECT tx_hash, nonce, status, block_number, block_hash, created_at, receipt_search_json, receipt_recheck_at
+        FROM ${receiptTables[kind]} WHERE ${account} AND ${historicTerminal} AND ${condition}
+        ORDER BY receipt_recheck_at, created_at DESC, tx_hash LIMIT 1`).get(...args);
+      if (!row) continue;
+      result.push({ kind, hash: String(row.tx_hash), sender, nonce: Number(row.nonce), status: String(row.status),
+        blockNumber: row.block_number === null ? null : Number(row.block_number), blockHash: row.block_hash === null ? null : String(row.block_hash),
+        createdAt: Number(row.created_at), search: restoreReceiptSearch(row.receipt_search_json), nextAt: Number(row.receipt_recheck_at) });
+    }
+    return result;
+  }
+
+  updateLegacyReceipt(row: LegacyWalletReceipt, evidence: {
+    state: 'pending' | 'confirmed' | 'reverted' | 'replaced'; blockNumber: number | null; blockHash: string | null; detail?: string;
+  }, search: ApyxReceiptSearch | undefined, now: number): void {
+    const table = receiptTables[row.kind];
+    const guard = 'WHERE tx_hash = ? AND status = ? AND receipt_recheck_at = ?';
+    if (evidence.state === 'pending') {
+      // 已取得的定位进度在下一轮继续；能力不足的旧行延后重试，仍可换节点重新核实。
+      const progress = search?.range || search?.ancestry;
+      this.db.prepare(`UPDATE ${table} SET receipt_recheck_at = ?, receipt_search_json = ?, error = ? ${guard}`)
+        .run(now + (progress ? 5000 : 60_000), progress ? JSON.stringify(search) : null,
+          evidence.detail ?? '历史原交易仍待最终链证据，可更换支持历史读取的以太坊主网 RPC', row.hash, row.status, row.nextAt);
+    } else {
+      this.db.prepare(`UPDATE ${table} SET status = ?, block_number = ?, block_hash = ?, error = ?,
+        updated_at = ?, receipt_recheck_at = NULL, receipt_search_json = NULL ${guard}`)
+        .run(evidence.state, evidence.blockNumber, evidence.blockHash, evidence.detail ?? null, now, row.hash, row.status, row.nextAt);
+    }
+  }
+
   listPendingApproveTxs(owner?: string): ApyxApproveTxRecord[] {
     const sql = owner
       ? `SELECT * FROM apyx_approve_txs WHERE owner = ? AND status IN ('prepared', 'sent') ORDER BY created_at ASC`
       : `SELECT * FROM apyx_approve_txs WHERE status IN ('prepared', 'sent') ORDER BY created_at ASC`;
     const rows = (owner ? this.db.prepare(sql).all(owner.toLowerCase()) : this.db.prepare(sql).all()) as Record<string, unknown>[];
-    return rows.map(r => this.mapApprove(r));
+    return rows.map(ApyxExecStore.mapApprove);
   }
 
   listRecentApproveTxs(limit = 15): ApyxApproveTxRecord[] {
     const rows = this.db.prepare('SELECT * FROM apyx_approve_txs ORDER BY created_at DESC LIMIT ?').all(limit) as Record<string, unknown>[];
-    return rows.map(r => this.mapApprove(r));
+    return rows.map(ApyxExecStore.mapApprove);
   }
 
   // ---- Vault Operator Txs ----
 
-  private mapVaultTx(r: Record<string, unknown>): ApyxVaultTxRecord {
+  private static mapVaultTx(r: Record<string, unknown>): ApyxVaultTxRecord {
     let orderUids: string[] = [];
     try {
       const parsed = JSON.parse(String(r.order_uids_json ?? '[]'));
@@ -424,35 +554,38 @@ export class ApyxExecStore {
       maxFeePerGas: String(r.max_fee_per_gas),
       maxPriorityFeePerGas: String(r.max_priority_fee_per_gas),
       worstFeeWei: String(r.worst_fee_wei),
-      status: r.status as ApyxVaultTxRecord['status'],
+      status: publicTxStatus(r),
       blockNumber: r.block_number === null ? null : Number(r.block_number),
       blockHash: r.block_hash === null ? null : String(r.block_hash),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
-      error: r.error === null ? null : String(r.error),
+      error: publicTxError(r),
     };
   }
 
-  insertVaultTx(rec: ApyxVaultTxRecord): void {
-    this.db.prepare(`
+  insertVaultTx(rec: ApyxVaultTxRecord, locallyPrepared = false): void {
+    const result = this.db.prepare(`
       INSERT INTO apyx_vault_txs (
         tx_hash, vault_address, operator_address, kind, order_uids_json, nonce, gas_limit,
         max_fee_per_gas, max_priority_fee_per_gas, worst_fee_wei, status, block_number, block_hash,
-        created_at, updated_at, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        created_at, updated_at, error, broadcast_started
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tx_hash) DO UPDATE SET status = 'prepared', updated_at = excluded.updated_at, error = NULL
+      WHERE excluded.broadcast_started = 0 AND apyx_vault_txs.broadcast_started = 0 AND apyx_vault_txs.status = 'rejected'
     `).run(
       rec.txHash, rec.vaultAddress, rec.operatorAddress, rec.kind, JSON.stringify(rec.orderUids),
       rec.nonce, rec.gasLimit, rec.maxFeePerGas, rec.maxPriorityFeePerGas, rec.worstFeeWei,
-      rec.status, rec.blockNumber, rec.blockHash, rec.createdAt, rec.updatedAt, rec.error,
+      rec.status, rec.blockNumber, rec.blockHash, rec.createdAt, rec.updatedAt, rec.error, locallyPrepared ? 0 : null,
     );
+    if (!result.changes) throw new Error('原 Vault 交易已存在');
   }
 
-  updateVaultTx(rec: ApyxVaultTxRecord): void {
-    this.db.prepare(`
+  updateVaultTx(rec: ApyxVaultTxRecord, finalized = false): boolean {
+    return Boolean(this.db.prepare(`
       UPDATE apyx_vault_txs
-      SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?
-      WHERE tx_hash = ?
-    `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, rec.txHash);
+      SET status = ?, block_number = ?, block_hash = ?, updated_at = ?, error = ?, receipt_recheck_at = ?
+      WHERE tx_hash = ? AND status IN ('prepared','sent')
+    `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, finalized ? null : 0, rec.txHash).changes);
   }
 
   listPendingVaultTxs(vaultAddress?: string): ApyxVaultTxRecord[] {
@@ -460,7 +593,7 @@ export class ApyxExecStore {
       ? `SELECT * FROM apyx_vault_txs WHERE vault_address = ? AND status IN ('prepared', 'sent') ORDER BY created_at ASC`
       : `SELECT * FROM apyx_vault_txs WHERE status IN ('prepared', 'sent') ORDER BY created_at ASC`;
     const rows = (vaultAddress ? this.db.prepare(sql).all(vaultAddress.toLowerCase()) : this.db.prepare(sql).all()) as Record<string, unknown>[];
-    return rows.map(r => this.mapVaultTx(r));
+    return rows.map(ApyxExecStore.mapVaultTx);
   }
 
   listRecentVaultTxs(limit = 15, vaultAddress?: string): ApyxVaultTxRecord[] {
@@ -468,7 +601,18 @@ export class ApyxExecStore {
       ? 'SELECT * FROM apyx_vault_txs WHERE vault_address = ? ORDER BY created_at DESC LIMIT ?'
       : 'SELECT * FROM apyx_vault_txs ORDER BY created_at DESC LIMIT ?';
     const rows = (vaultAddress ? this.db.prepare(sql).all(vaultAddress.toLowerCase(), limit) : this.db.prepare(sql).all(limit)) as Record<string, unknown>[];
-    return rows.map(r => this.mapVaultTx(r));
+    return rows.map(ApyxExecStore.mapVaultTx);
+  }
+
+  /** 本机只读恢复工具可查未升级库，不能在正在运行的交易库上执行迁移。 */
+  static walletTxByHash(db: DatabaseSync, hash: string): ApyxApproveTxRecord | ApyxVaultTxRecord {
+    const approve = db.prepare('SELECT * FROM apyx_approve_txs WHERE tx_hash = ?').get(hash);
+    const hasVault = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'apyx_vault_txs'").get();
+    const vault = hasVault && db.prepare('SELECT * FROM apyx_vault_txs WHERE tx_hash = ?').get(hash);
+    if (approve && vault) throw new Error('同一哈希关联了两类钱包记录，请按链上交易人工核实');
+    if (approve) return ApyxExecStore.mapApprove(approve);
+    if (vault) return ApyxExecStore.mapVaultTx(vault);
+    throw new Error('本地交易库没有该原哈希');
   }
 
   // ---- CoW Orders ----

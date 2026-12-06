@@ -13,6 +13,7 @@ import { add, cmp, decimal, floorToStep, isZero, min, mul, sub } from '../decima
 import type { BinanceBookFeed } from './binance-feed.ts';
 import { mergeOrderMonotonic, type QuoterFillEvent } from './quoter.ts';
 import type { WickStore } from './store.ts';
+import { pnlForPosition } from './pnl.ts';
 import {
   accrueFill,
   diffBps,
@@ -37,6 +38,7 @@ export interface HedgerDeps {
   feed: BinanceBookFeed;
   store: WickStore;
   getRules: (symbol: string) => SymbolContractRules | undefined;
+  onPositionRepriced?: (pos: WickPositionRecord) => void;
   onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
   onHaltRequired: (reason: string, positionId: string) => void;
   onAlert: (category: 'fault' | 'progress', text: string) => void;
@@ -77,6 +79,7 @@ export class WickHedger {
   private readonly feed: BinanceBookFeed;
   private readonly store: WickStore;
   private readonly getRules: (symbol: string) => SymbolContractRules | undefined;
+  private readonly onPositionRepriced?: (pos: WickPositionRecord) => void;
   private readonly onFillOpened?: (symbol: string, side: 'buy' | 'sell') => void;
   private readonly onHaltRequired: (reason: string, positionId: string) => void;
   private readonly onAlert: (category: 'fault' | 'progress', text: string) => void;
@@ -94,6 +97,7 @@ export class WickHedger {
     this.store = deps.store;
     this.getRules = deps.getRules;
     this.onFillOpened = deps.onFillOpened;
+    this.onPositionRepriced = deps.onPositionRepriced;
     this.onHaltRequired = deps.onHaltRequired;
     this.onAlert = deps.onAlert;
     this.now = deps.now ?? Date.now;
@@ -227,12 +231,13 @@ export class WickHedger {
       const amount = accrueFill(existing?.asterQty ?? '0', existing?.asterAvgPrice ?? null, existing?.asterNotional, delta.qty, delta.notional);
       let target: WickPositionRecord;
       if (existing) {
+        const repriced = isZero(delta.qty);
         const managed = existing.status === 'hedging' || existing.status === 'hedged';
         target = {
           ...existing,
-          status: managed ? (isZero(delta.qty) ? existing.status : 'hedging') : 'attention',
-          attentionReason: managed ? existing.attentionReason : '原接针单在仓位平仓或待核对后收到成交变更，请核对双腿',
-          netPnlUsd: null,
+          status: repriced ? existing.status : managed ? 'hedging' : 'attention',
+          attentionReason: repriced || managed ? existing.attentionReason : '原接针单在仓位平仓或待核对后收到成交变更，请核对双腿',
+          netPnlUsd: repriced ? existing.netPnlUsd : null,
           asterQty: amount.qty,
           asterNotional: amount.notional,
           asterAvgPrice: amount.avg,
@@ -241,6 +246,9 @@ export class WickHedger {
             ? diffBps(existing.binanceAvgPrice, amount.avg) : diffBps(amount.avg, existing.binanceAvgPrice)).toFixed(2)),
           updatedAt: at,
         };
+        if (repriced && existing.status === 'closed' && existing.netPnlUsd !== null) {
+          Object.assign(target, pnlForPosition(this.store, target));
+        }
       } else {
         target = {
           id: randomUUID(),
@@ -282,8 +290,11 @@ export class WickHedger {
     if (!claimed) return null; // Already durably accounted (duplicate WS/REST replay)
 
     const { target } = claimed;
+    if (isZero(claimed.deltaQty)) {
+      if (target.status === 'closed' && target.netPnlUsd !== null) this.onPositionRepriced?.(target);
+      return target;
+    }
     if (target.status === 'attention') return this.escalateAttention(target.id, target.attentionReason!);
-    if (isZero(claimed.deltaQty)) return target;
     if (this.store.listUnsettledHedges().some(h => h.positionId === target.id)) {
       return this.escalateAttention(target.id, '原 Binance 对冲单仍未结清，请核对原单');
     }

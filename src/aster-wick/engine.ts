@@ -312,6 +312,7 @@ export class WickEngine {
       feed: this.feed,
       store: this.store,
       getRules: symbol => this.universeBySymbol.get(symbol)?.rules,
+      onPositionRepriced: pos => this.handlePositionClosed(pos),
       onFillOpened: (symbol, side) => {
         void this.quoter.cancelSymbol(symbol, this.mode, this.stopCtrl.signal, side).catch(err => {
           if (!this.dbClosed) this.log(`成交后撤同侧挂单异常：${sanitizeErrorText(err)}`);

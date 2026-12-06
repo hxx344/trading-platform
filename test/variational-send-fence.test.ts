@@ -74,8 +74,8 @@ async function fixture(t: TestContext, replies?: { receipt?: Record<string, unkn
     place({ account = binding, beforeSend = () => {}, quantity = request.quantity }: { account?: AccountBinding; beforeSend?: () => void; quantity?: string } = {}) {
       return connector.place(account, { ...request, quantity }, { signal: new AbortController().signal, beforeSend });
     },
-    query(remoteId: string) {
-      return connector.query(binding, request, { signal: new AbortController().signal, remoteId, expectedAssetClass: 'crypto' });
+    queryOrderId(remoteId: string) {
+      return connector.query(binding, request, { signal: new AbortController().signal, remoteId, varOrderIdentity: { source: 'order_id', order_id: remoteId }, expectedAssetClass: 'crypto' });
     },
   };
 }
@@ -122,7 +122,7 @@ test('Variational 保留仅有的受理编号，冲突的即时成交证据等�
     const h = await fixture(t, { receipt, history: { ...valid, rfq_id: 'separate-rfq' } });
     const ack = await h.place();
     assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], ['original-order', 'acknowledged', false, '0']);
-    const result = await h.query(ack.remoteId!);
+    const result = await h.queryOrderId(ack.remoteId);
     assert.deepEqual([result?.remoteId, result?.status, result?.filledQuantity], ['original-order', 'filled', '2']);
     assert.equal(h.orders.length, 1);
   }
@@ -142,7 +142,7 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
   const h = await fixture(t, replies);
   const bad: Record<string, unknown>[] = [];
   for (const status of ['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed']) {
-    for (const fields of [{}, { filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }]) bad.push({ status, ...fields });
+    for (const fields of [{}, { filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }, { filled_qty: -1 }]) bad.push({ status, ...fields });
   }
   bad.push(
     { status: 'partially-filled', filled_qty: '0' }, { status: 'partially_filled', filled_qty: '2', execution_price: '100' },
@@ -155,7 +155,7 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     replies.receipt = replies.history = { ...base, ...evidence };
     const ack = await h.place();
     assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
-    await assert.rejects(h.query(base.order_id), { kind: 'read-failed' });
+    await assert.rejects(h.queryOrderId(base.order_id), { kind: 'read-failed' });
   }
   for (const [row, filled, terminal] of [
     [{ status: 'canceled', filled_qty: '0' }, '0', true],
@@ -165,7 +165,7 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     [{ status: 'cleared', execution_price: '100' }, '2', true],
   ] as const) {
     replies.receipt = replies.history = { ...base, ...row };
-    for (const result of [await h.place(), await h.query(base.order_id)]) {
+    for (const result of [await h.place(), await h.queryOrderId(base.order_id)]) {
       assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.terminal], [base.order_id, filled, terminal]);
     }
   }

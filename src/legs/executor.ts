@@ -1651,6 +1651,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     // Cumulative fills never go backwards; a lower count is a stale or foreign answer.
     if ((!reviewingQuantities || boundedFill(op) !== null) && cmp(report.filledQuantity, op.filledQuantity) < 0) reject('report_regressed', '委托回报的成交数量回退，保留原状态', 409);
+    if (op.venueStatus === 'fill-observed' && cmp(report.filledQuantity, op.filledQuantity) === 0 && report.averagePrice !== op.averagePrice) {
+      reject('report_regressed', 'Variational 同一累计成交量的均价与已核对回报冲突', 409);
+    }
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
     if (working) op.verifiedWorking = true;
@@ -1662,6 +1665,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   // ---- reconciliation ----------------------------------------------------------
   const orderEvidence = createOrderEvidenceReader({ callVenue, connectorFor, chaseConnector, hasClientOrderId });
+  function legacyVarCreateWindow(op: Operation) {
+    if (op.venue !== 'variational' || op.varOrderIdentity || !op.remoteId || op.sentAt == null || !Number.isSafeInteger(op.sentAt)
+      || !Number.isSafeInteger(op.preparedAt) || op.preparedAt <= 0 || op.sentAt < op.preparedAt) return;
+    // Ordinary-order receipts and this event were committed together even before typed IDs were stored.
+    const rows = db.prepare(`SELECT at, json_extract(json,'$.state') IN ('open','filled','canceled','rejected') AS accepted
+      FROM events WHERE job_id=? AND type='operation-sent' AND json_extract(json,'$.op')=? LIMIT 2`).all(op.jobId, op.id);
+    const at = rows[0]?.at;
+    if (rows.length !== 1 || rows[0].accepted !== 1 || typeof at !== 'number' || !Number.isSafeInteger(at) || at < op.sentAt) return;
+    return { from: op.sentAt - budgets.adoptSkewMs, to: at + budgets.adoptSkewMs };
+  }
   const createSettledAt = (op: Operation): number => (op.sentAt ?? op.preparedAt) + Math.max(budgets.createObserveMs, budgets.callTimeoutMs + budgets.createArrivalMarginMs, connectorFor(op.venue).capabilities.requestValidityMs + budgets.createArrivalMarginMs);
 
   /**
@@ -1692,7 +1705,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
-    const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding);
+    const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding, legacyVarCreateWindow(op));
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
       const { error } = evidence;

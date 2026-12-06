@@ -200,6 +200,8 @@ export function createTradeRequestTracker({
       allowUnstoredStop?: boolean;
       /** Recovery opened without a new-request confirmation. A replacement still needs explicit approval. */
       recoverOnly?: boolean;
+      /** Recheck the preview after any asynchronous recovery and before recording a fresh request number. */
+      beforeNewRequest?: () => void;
     } = {},
   ): Promise<TrackedAnswer<T>> {
     let current = records();
@@ -236,6 +238,7 @@ export function createTradeRequestTracker({
       if (!current.readable && !opts.allowUnstoredStop) throw unreadable();
     }
 
+    opts.beforeNewRequest?.();
     const record = { ...scope, requestId: tradeRequestIdForDomain(scope.domain, makeId()) };
     const retain = (item: PendingTradeRequest): PendingTradeRequest =>
       prior?.requestId === item.requestId ? { ...item, retained: true } : item;

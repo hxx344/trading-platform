@@ -101,8 +101,7 @@ function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance
       if (sameSettings(draftRef.current, sent)) {
         setDirty(false);
         setDraft({ rebalancePercent: saved.rebalancePercent, hardPercent: saved.hardPercent, minGapUsdt: saved.minGapUsdt });
-        const enabledAfter = saved.alertEnabled ?? alertEnabled;
-        setMessage({ tone: 'ok', text: enabledAfter ? '已保存，状态按新阈值判断' : '已保存，页面状态按新阈值判断（失衡告警当前已关闭）' });
+        setMessage({ tone: 'ok', text: '阈值已保存，页面状态按新阈值判断' });
       } else {
         setMessage({ tone: 'ok', text: '先前提交的阈值已保存，当前修改尚未保存' });
       }
@@ -200,16 +199,16 @@ export function BalancePanel({ balance, accounts, stale, receivedAt, onSaved, on
   const reviewRef = useRef<HTMLDivElement>(null);
   // Bumped when a preview is dropped: one answered after the cancel is not shown.
   const version = useRef(0);
-  const selected = useRef<{ venue: string; method: RebalanceMethod; scope: string } | null>(null);
+  const selected = useRef<{ venue: string; method: RebalanceMethod; scope: string; sent: boolean } | null>(null);
   useLayoutEffect(() => {
     const target = selected.current;
     // Once sent, the original request remains available for reconciliation even if the position has moved.
-    if (!target || busy || unanswered || rebalanceScope(balance, accounts, target.venue, target.method) === target.scope) return;
+    if (!target || target.sent || rebalanceScope(balance, accounts, target.venue, target.method) === target.scope) return;
     version.current++;
     selected.current = null;
     previewRef.current = null;
-    setPreview(null); setPending(null); setMessage({ tone: 'err', text: '持仓或调平建议已变化，请重新预览。' });
-  }, [balance, accounts, busy, unanswered]);
+    setPreview(null); setPending(null); setUnanswered(null); setMessage({ tone: 'err', text: '持仓或调平建议已变化，请重新预览。' });
+  }, [balance, accounts]);
   useEffect(() => () => { version.current++; }, []);
   useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
   useEffect(() => {
@@ -247,7 +246,7 @@ export function BalancePanel({ balance, accounts, stale, receivedAt, onSaved, on
   async function runPreview(venue: string, method: RebalanceMethod): Promise<void> {
     const scope = rebalanceScope(balance, accounts, venue, method);
     if (scope === null) return;
-    selected.current = { venue, method, scope };
+    selected.current = { venue, method, scope, sent: false };
     const asked = ++version.current;
     setPending(`${venue}:${method}`); setPreview(null); setMessage({ tone: 'muted', text: `${venueLabel(venue)} ${METHOD_LABEL[method]}预览中…` });
     try {
@@ -271,11 +270,14 @@ export function BalancePanel({ balance, accounts, stale, receivedAt, onSaved, on
       confirmText: rebalanceConfirmText(current),
       confirmTitle: '确认名义平衡下单',
       dialog, slot: 'hynix-balance-confirm', label: '海力士名义平衡确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true }),
+      send: requestId => {
+        if (selected.current) selected.current.sent = true;
+        return writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true });
+      },
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? ''), '下方'),
       onAccepted: result => onAccepted(result.job),
       clearPreview: () => { version.current++; selected.current = null; setPreview(null); },
-      setUnanswered, setMessage,
+      setUnanswered: id => setUnanswered(selected.current?.sent ? id : null), setMessage,
     });
   }
 

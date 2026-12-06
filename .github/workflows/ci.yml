@@ -15,9 +15,10 @@ on:
         type: boolean
         default: false
       signal_runtime_candidate:
-        description: 与安装器默认 Node 对照验收的确切候选版本（如 24.22.1）
+        description: 与安装器固定 Node 对照验收的确切候选版本
         type: string
         required: false
+        default: '24.22.1'
 permissions:
   contents: read
 # A new push to a PR supersedes its running checks. Each run on main gets its own group, so none is queued or cancelled.
@@ -110,8 +111,9 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           CANDIDATE: ${{ inputs.signal_runtime_candidate }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          pin() { sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'; }
+          pin() { sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p'; }
           current=$(pin <deploy/install.sh)
           [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           previous=$current
@@ -122,11 +124,23 @@ jobs:
           fi
           if [[ -n "$CANDIDATE" ]]; then
             [[ $CANDIDATE =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '候选 Node 需为精确版本'; exit 1; }
-          elif [[ $previous == "$current" ]] && { [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] ||
-              git diff --quiet "$BASE" HEAD -- src/any-signal.mjs test/any-signal.test.ts scripts/check-signal-runtime.mjs; }; then
+          elif [[ $previous == "$current" && -n "$BASE" && ! "$BASE" =~ ^0+$ ]] &&
+              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup/action.yml src/any-signal.mjs \
+                src/legs/executor.ts test/any-signal.test.ts scripts/check-signal-runtime.mjs; then
             echo 'nodes=[]' >>"$GITHUB_OUTPUT"; exit 0
           fi
-          nodes=$(printf '%s\n' "$previous" "$current" "${CANDIDATE:-$current}" | sort -u | jq -R . | jq -sc .)
+          versions=("$previous" "$current" "${CANDIDATE:-24.22.1}")
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            # A tag recheck has no event.before. Include every version that main scheduled on this exact commit.
+            main_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+            if [[ -n $main_run ]]; then
+              jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$main_run/jobs?filter=all&per_page=100" --jq '.jobs[].name')
+              while IFS= read -r job; do
+                if [[ $job =~ ^signal-runtime\ \(([0-9]+\.[0-9]+\.[0-9]+)\)$ ]]; then versions+=("${BASH_REMATCH[1]}"); fi
+              done <<<"$jobs"
+            fi
+          fi
+          nodes=$(node -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))].sort()))' "${versions[@]}")
           echo "nodes=$nodes" >>"$GITHUB_OUTPUT"
       - name: 核对已有的 Ubuntu 验收
         id: plan
@@ -139,6 +153,7 @@ jobs:
           SYSTEMD_VERSION="$(dpkg-query -W -f='${Version}' systemd || true)" node scripts/ci-systemd.mjs
 
   signal-runtime:
+    name: signal-runtime (${{ matrix.node }})
     needs: platform-plan
     if: needs.platform-plan.outputs.signal_nodes != '[]'
     runs-on: ubuntu-24.04
@@ -152,13 +167,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: node --test test/any-signal.test.ts
-      - if: ${{ !cancelled() }}
+      - name: Forced GC guards
+        run: node --expose-gc --test test/any-signal.test.ts
+      - name: Mixed signal load
+        if: ${{ !cancelled() }}
         run: node --expose-gc scripts/check-signal-runtime.mjs signal-runtime.json
-      - uses: actions/upload-artifact@v4
+      - name: Upload runtime report
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: signal-runtime-${{ matrix.node }}-${{ github.sha }}
+          name: signal-runtime-${{ matrix.node }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: signal-runtime.json
           if-no-files-found: error
 

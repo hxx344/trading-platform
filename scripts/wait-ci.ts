@@ -64,6 +64,35 @@ export function githubReads(request: typeof fetch, api: string, repo: string, sh
   }
   return {
     read: async () => parseRuns(await get(`actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`), sha),
+    signalJobs: async (run: Run) => {
+      const versions = new Map<string, { attempt: number; passed: boolean }>();
+      const seenJobs = new Set<number>();
+      let total: number | undefined;
+      for (let page = 1; ; page++) {
+        const body = await get(`actions/runs/${run.id}/jobs?filter=all&per_page=100&page=${page}`) as {
+          total_count: number; jobs: Array<{ id: number; name: string; run_id: number; head_sha: string; run_attempt: number;
+            status: string; conclusion: string | null; steps?: Array<{ name: string; conclusion: string | null }> }>;
+        };
+        if (!positive(body?.total_count) || !Array.isArray(body.jobs) || !body.jobs.length ||
+            (total !== undefined && body.total_count !== total)) throw new Error('ci 任务清单不完整');
+        total = body.total_count;
+        for (const job of body.jobs) {
+          if (job?.run_id !== run.id || job.head_sha !== sha || !positive(job.run_attempt) || job.run_attempt > run.attempt ||
+              typeof job.name !== 'string') throw new Error('ci 任务与提交或重跑次数不匹配');
+          if (!positive(job.id) || seenJobs.has(job.id)) throw new Error('ci 任务编号缺失或分页重复');
+          seenJobs.add(job.id);
+          const version = /^signal-runtime \(([0-9]+\.[0-9]+\.[0-9]+)\)$/.exec(job.name)?.[1];
+          if (!version || (versions.get(version)?.attempt ?? 0) > job.run_attempt) continue;
+          const passed = job.status === 'completed' && job.conclusion === 'success' &&
+            ['Forced GC guards', 'Mixed signal load', 'Upload runtime report'].every(name =>
+              job.steps?.some(step => step.name === name && step.conclusion === 'success'));
+          versions.set(version, { attempt: job.run_attempt, passed });
+        }
+        if (seenJobs.size === total) break;
+        if (body.jobs.length !== 100 || seenJobs.size > total) throw new Error('ci 任务分页不完整');
+      }
+      return new Map([...versions].map(([version, result]) => [version, result.passed]));
+    },
     releaseCreatedAt: async () => {
       if (!/^\d+$/.test(releaseId) || !tag) throw new Error('无法识别本次标签发布运行');
       const run = await get(`actions/runs/${releaseId}`) as Record<string, unknown> | null;
@@ -77,6 +106,7 @@ export function githubReads(request: typeof fetch, api: string, repo: string, sh
 
 export type WaitOptions = {
   read: () => Promise<Run[]>;
+  signalJobs: (run: Run) => Promise<Map<string, boolean>>;
   tag: string;
   releaseCreatedAt: () => Promise<number>;
   sleep: (ms: number) => Promise<void>;
@@ -100,6 +130,7 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
   for (;;) {
     let runs: Run[] = [];
     let state: Verdict | 'unreadable';
+    let replacement: Run | undefined;
     try {
       runs = await read();
       // run_number orders distinct invocations of this workflow; a rerun keeps its number and increments run_attempt.
@@ -113,7 +144,7 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       else if (state === 'missing' || state === 'failed') throw new Error('先前已见的手动运行或重跑缺失');
       if (main) {
         // Compare creation with the end of the main attempt. Rerunning an old manual preflight keeps its creation time.
-        if (state === 'failed' && manual && manual.createdAt > main.updatedAt) state = verdict(manual);
+        if (state === 'failed' && manual && manual.createdAt > main.updatedAt) { state = verdict(manual); replacement = manual; }
       } else if (manual) {
         if (releaseTime === undefined) {
           releaseTime = await options.releaseCreatedAt();
@@ -121,7 +152,14 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
         }
         const registrationWindowOver = wallNow() - releaseTime >= appearMs || now() - started >= appearMs;
         // A later branch tip cannot rule out a delayed push run. Only an explicit recheck on this tag can stand alone.
-        if (registrationWindowOver && manual.createdAt > releaseTime) state = verdict(manual);
+        if (registrationWindowOver && manual.createdAt > releaseTime) { state = verdict(manual); replacement = manual; }
+      }
+      if (state === 'passed' && replacement) {
+        const [required, checked] = await Promise.all([main ? options.signalJobs(main) : new Map<string, boolean>(), options.signalJobs(replacement)]);
+        if (!checked.size || [...checked.values()].some(passed => !passed) || [...required.keys()].some(version => !checked.get(version))) {
+          log(`手动补验的 Node 版本或运行报告不完整，主线要求 ${[...required.keys()].join('、') || '标签运行时验收'}，实际通过 ${[...checked].filter(([, passed]) => passed).map(([v]) => v).join('、') || '无'}`);
+          state = 'failed';
+        }
       }
     } catch (error) {
       state = 'unreadable';

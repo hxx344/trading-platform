@@ -984,4 +984,35 @@ JS
   cmp -s "$expected_var" "$market_state/$cooldown"
 fi
 
+if runs port; then
+  echo 'A password change empties the token store between execution generations'
+  login
+  issue_fixture_token() {
+    (umask 077; : >"$fixture/$1.header")
+    curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" -H 'x-pa-executor: 1' -H 'Content-Type: application/json' \
+      -d '{"name":"systemd-fixture","scopes":["system"]}' "$(url /api/read-token/generate)" |
+      node --input-type=module -e 'let s=""; for await (const c of process.stdin) s+=c; const t=JSON.parse(s).token; if (!/^tpr_[\w-]{43}$/.test(t)) process.exit(1); console.log("Authorization: Bearer "+t)' >"$fixture/$1.header"
+  }
+  readonly_status() { curl --noproxy '*' -sS --max-time 3 --header "@$fixture/$1.header" -o /dev/null -w '%{http_code}' "$(url /api/read-token/self)"; }
+  issue_fixture_token before
+  [[ $(readonly_status before) == 200 ]]
+  mkdir -p "$unitdir/$service.service.d"
+  cat >"$unitdir/$service.service.d/90-ci-password.conf" <<UNIT
+[Service]
+ExecStopPost=/bin/sh -ec 'echo fixture > "$data/read-token.json"'
+ExecStartPre=/usr/bin/test ! -e $data/read-token.json
+UNIT
+  systemctl daemon-reload
+  printf 'fixture-password-only\n' | bash "$root/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1
+  [[ $(readonly_status before) == 401 && ! -e $data/read-token.json && ! -e $app/.revoking-read-tokens ]]
+  rm -- "$unitdir/$service.service.d/90-ci-password.conf"
+  systemctl daemon-reload
+  curl --noproxy '*' -fsS --max-time 3 -c "$fixture/cookie" -o /dev/null -d 'password=fixture-password-only' "$(url /login)"
+  issue_fixture_token after
+  [[ $(readonly_status after) == 200 ]]
+  systemctl restart "$service"
+  for _ in {1..60}; do if [[ $(readonly_status after) == 200 ]]; then break; fi; sleep 0.5; done
+  [[ $(readonly_status after) == 200 && $(readonly_status before) == 401 ]]
+fi
+
 printf 'Real systemd acceptance passed (%s).\n' "$scenario"

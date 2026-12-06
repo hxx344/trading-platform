@@ -132,10 +132,47 @@ dex_keys_applied=0
 backup_what=''
 interrupted=0
 token_revocation_pending=0
+revocation_marker="$APP_DIR/.revoking-read-tokens"
+revocation_witness="$DATA_DIR/.read-token-start-pending"
+password_stage=''
+resume_password_writer=0
+# systemd runs this as the executor account, after the old writer exits and before any release opens its token store.
+# shellcheck disable=SC2016 # The child /bin/sh receives the marker and data directory as its own arguments.
+revocation_prestart='if [ -f "$1" ]; then /usr/bin/rm -f -- "$2/http-session" "$2/read-token.json" && /usr/bin/rm -f -- "$2/.read-token-start-pending"; fi'
 finish_password_revocation() {
   ((token_revocation_pending)) || return 0
+  [[ ! -e $revocation_witness && ! -L $revocation_witness ]] || fail '未确认执行服务启动前已清理旧凭据'
   rm -f -- "$DATA_DIR/read-token.json" || fail '重启后清理旧只读令牌文件失败'
+  if ! sync "$DATA_DIR" || ! rm -f -- "$revocation_marker" || ! sync "$APP_DIR"; then fail '未能保存只读令牌吊销完成状态'; fi
   token_revocation_pending=0
+}
+put_file() { # atomically replace a file in a root-owned directory
+  [[ ! -L "$2" ]] && cmp -s "$1" "$2" && [[ $(stat -c '%u %a %h' "$2") == "$(id -u) $3 1" ]] && return 0
+  install -m "$3" "$1" "$2.next" && mv -Tf "$2.next" "$2"
+}
+arm_password_revocation() {
+  local dir="$UNIT_FILE.d" args
+  if [[ ! -e $dir && ! -L $dir ]]; then mkdir -m 755 -- "$dir" || return 1; fi
+  [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == "$(id -u)" ]] && mode_denies_other_writers "$dir" || return 1
+  # ':' disables systemd's variable expansion; quote arguments and escape its percent specifiers.
+  args=$("$NODE_BIN" -e 'console.log(process.argv.slice(1).map(p => JSON.stringify(p.replaceAll("%", "%%"))).join(" "))' "$revocation_marker" "$DATA_DIR") || return 1
+  printf "[Service]\nExecStartPre=:/bin/sh -ec '%s' sh %s\n" "$revocation_prestart" "$args" >"$work_dir/password-guard.conf" || return 1
+  put_file "$work_dir/password-guard.conf" "$dir/70-trading-platform-password.conf" 644 &&
+    sync "$dir/70-trading-platform-password.conf" "$dir" "$UNIT_DIR" || return 1
+  [[ $TEST_MODE == 1 ]] || steady systemctl daemon-reload || return 1
+  : >"$revocation_marker" || return 1
+  token_revocation_pending=1
+  sync "$revocation_marker" "$APP_DIR"
+}
+stop_password_writer() {
+  [[ $TEST_MODE != 1 ]] || return 0
+  local loaded state pid
+  loaded=$(systemctl show -p LoadState --value "$SERVICE") || [[ $loaded == not-found ]] || return 1
+  if [[ $loaded == not-found && ! -e $UNIT_FILE ]]; then return 0; fi
+  if systemctl is-active --quiet "$SERVICE"; then resume_password_writer=1; fi
+  steady systemctl stop "$SERVICE" || return 1
+  state=$(systemctl show -p ActiveState --value "$SERVICE") && pid=$(systemctl show -p MainPID --value "$SERVICE") &&
+    [[ $state == inactive && $pid == 0 ]]
 }
 replace_saved_file() { # private source (absent means remove), destination in a trusted directory
   local source=$1 dest=$2 temporary
@@ -429,6 +466,7 @@ done
 as_root_dir "$APP_DIR" 755
 exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个安装进程正在运行。'
+[[ ! -e $revocation_marker ]] || token_revocation_pending=1
 in_legacy_update_unit() {
   # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
   local unit="$SERVICE-update.service" controllers group expected
@@ -457,9 +495,12 @@ work_dir=$(mktemp -d)
 cleanup_install() {
   trap '' INT TERM HUP
   if ((token_revocation_pending)); then
-    printf '只读接口令牌吊销尚未确认。请检查服务与数据目录后重新执行设置密码。\n' >&2
+    printf '只读接口令牌吊销尚未确认。请检查服务与数据目录后重跑安装器，再生成新令牌。\n' >&2 || true
   fi
-  restore_import || true
+  if restore_import && ((resume_password_writer)); then
+    steady systemctl start "$SERVICE" || log '原执行服务未能恢复启动，请检查服务并重跑安装器。'
+  fi
+  if [[ -n $password_stage ]]; then rm -rf -- "$password_stage"; fi
   if [[ -n "$backup_dir" && "$restore_failed" == 0 ]]; then rm -rf -- "$backup_dir"; fi
   rm -rf -- "$work_dir"
   flock -u 9
@@ -478,7 +519,7 @@ fi
 installed_sha=$(cat "$installed_root/.package-sha256" 2>/dev/null || true)
 keep_installed=0
 if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
-  if ((set_password)) || { ((watch_change)) && [[ -f "$APP_DIR/current/src/service/watch-config.ts" ]]; } ||
+  if ((set_password || token_revocation_pending)) || { ((watch_change)) && [[ -f "$APP_DIR/current/src/service/watch-config.ts" ]]; } ||
      { ((mev_change)) && [[ -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; }; then keep_installed=1; fi
   # Turning the module on needs a release that has it: an installed one from before it existed takes the latest.
   if ((set_mev)) && [[ ! -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; then keep_installed=0; fi
@@ -1031,10 +1072,11 @@ if [[ -f "$CONF_DIR/config.json" ]]; then
     [[ "$password_hash" == scrypt:* ]] || fail '密码摘要格式不对'
     # Undone like an import until the service runs on it: a failed check or start puts the old password back.
     backup_names 设置密码 login-password
-    password_tmp=$(mktemp "$CONF_DIR/.login-password.XXXXXXXX") || fail '无法准备登录密码文件'
-    printf '%s\n' "$password_hash" >"$password_tmp" || { rm -f -- "$password_tmp"; fail '无法写入登录密码'; }
-    [[ "$TEST_MODE" == 1 ]] || chown "$SERVICE_USER:$SERVICE_USER" "$password_tmp"
-    mv -Tf -- "$password_tmp" "$CONF_DIR/login-password"
+    password_stage=$(mktemp -d "$CONF_DIR/.password-check.XXXXXXXX") || fail '无法准备密码检查目录'
+    as_root_dir "$password_stage" 750 root "$SERVICE_USER"
+    ln -s -- ../config.json "$password_stage/config.json"
+    (umask 077; printf '%s\n' "$password_hash" >"$password_stage/login-password") || fail '无法写入候选登录密码'
+    [[ "$TEST_MODE" == 1 ]] || chown "$SERVICE_USER:$SERVICE_USER" "$password_stage/login-password"
     changes+=('登录密码（已打开的页面须重新登录，只读接口令牌已全部吊销）')
   fi
   for file in "$CONF_DIR/config.json" ${secrets_file:+"$secrets_file"} "$CONF_DIR/login-password"; do
@@ -1049,6 +1091,7 @@ if [[ -f "$CONF_DIR/config.json" ]]; then
 fi
 
 ((configured || !set_password)) || fail "尚无 $CONF_DIR/config.json，无法设置登录密码"
+((configured || !token_revocation_pending)) || fail '待完成的令牌吊销需要有效的服务配置'
 
 # ---- 4. 校验配置 ----------------------------------------------------------------------
 STATE="$APP_DIR/.deployment"
@@ -1112,11 +1155,11 @@ previous_dex=$(read_value "$STATE/dex")
 config_hash() {
   as_service "$NODE_BIN" -e 'const fs = require("fs"), path = require("path"), hash = require("crypto").createHash("sha256");
     const config = process.argv[1];
-    function include(file) {
+    function include(file, source = file) {
       if (typeof file !== "string") { hash.update("no-path\n"); return; }
       let fd;
       try {
-        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
         const s = fs.fstatSync(fd);
         hash.update(JSON.stringify([file, s.mode, s.uid, s.gid, s.size]) + "\n");
         if (!s.isFile() || s.size > 65536) return;
@@ -1128,29 +1171,36 @@ config_hash() {
       finally { if (fd !== undefined) fs.closeSync(fd); }
     }
     let secrets; try { secrets = JSON.parse(include(config)).secretsFile; } catch {}
-    include(secrets); include(path.join(path.dirname(config), "login-password"));
-    process.stdout.write(hash.digest("hex"));' "$CONF_DIR/config.json"
+    include(secrets); include(path.join(path.dirname(config), "login-password"), process.argv[2]);
+    process.stdout.write(hash.digest("hex"));' "$CONF_DIR/config.json" "${1:-$CONF_DIR/login-password}"
 }
 node_identity="$NODE_BIN $(stat -Lc '%d:%i:%s:%Y:%Z' "$NODE_BIN")"
 applied=''
 if ((configured)); then
-  applied=$(config_hash)
+  # The staged path references the real config and secrets but has the candidate password beside it.
+  check_dir=${password_stage:-$CONF_DIR}
+  applied=$(config_hash "$check_dir/login-password")
   printf '%s\n' "$expected" "$applied" "$node_identity" >"$candidate/check-key"
   if cmp -s "$candidate/check-key" "$STATE/check-key" && [[ -f "$STATE/check-output" ]]; then
     cp "$STATE/check-output" "$candidate/check-output"
     skipped+=('配置检查（已验证）')
-  elif check=$(as_service "$NODE_BIN" "$release_dir/src/service/main.ts" --config "$CONF_DIR/config.json" --check-config 2>&1); then
+  elif check=$(as_service "$NODE_BIN" "$release_dir/src/service/main.ts" --config "$check_dir/config.json" --check-config 2>&1); then
     printf '%s\n' "$check" >"$candidate/check-output"
   else
     fail "配置检查未通过，服务保持原版本：$check"
   fi
   check=$(cat "$candidate/check-output")
   log "$check"
-  # A new password ends the sessions and revokes every read-only token (docs/mcp.md 8.4); the service refuses them as
-  # soon as the file is gone and never writes it back.
-  if ((set_password)); then
-    token_revocation_pending=1
+  if ((set_password || token_revocation_pending)); then
+    [[ $(config_hash "$check_dir/login-password") == "$applied" ]] || fail '配置在密码校验期间变化，请重新执行'
+    arm_password_revocation || fail '未能准备执行服务启动前的凭据清理'
     rm -f -- "$DATA_DIR/http-session" "$DATA_DIR/read-token.json" || fail '配置检查后清理旧会话与只读令牌文件失败'
+    stop_password_writer || fail '切换登录密码前未能确认旧执行服务已经退出'
+    if ((set_password)); then
+      if ! sync "$password_stage/login-password" || ! mv -Tf -- "$password_stage/login-password" "$CONF_DIR/login-password" ||
+          ! sync "$CONF_DIR"; then fail '未能启用候选登录密码'; fi
+    fi
+    [[ $(config_hash) == "$applied" ]] || fail '启用的服务配置与密码校验结果不一致，请重新执行'
   fi
 elif ((keep_unconfigured)) || [[ -n "$previous_dir" || -L "$APP_DIR/current" ]]; then
   log '尚无 config.json，已保留当前程序、服务及数据。'
@@ -1269,10 +1319,6 @@ ensure_import_path() {
   if [[ -f "$active/src/service/update-helper.ts" ]] && arm_path "$SERVICE-update.path" 页面在线更新; then
     [[ -f "$UPDATE_READY" ]] || { printf '%s\n' "$(head -n1 "$active/VERSION")" >"$UPDATE_READY" && chmod 644 "$UPDATE_READY"; } || log "无法写入 $UPDATE_READY，页面在线更新暂不可用"
   else rm -f "$UPDATE_READY"; fi
-}
-put_file() { # atomically replace a file in a root-owned directory
-  [[ ! -L "$2" ]] && cmp -s "$1" "$2" && [[ $(stat -c '%u %a %h' "$2") == "$(id -u) $3 1" ]] && return 0
-  install -m "$3" "$1" "$2.next" && mv -Tf "$2.next" "$2"
 }
 running_from() { # WorkingDirectory pins the real package of the running process, even after an interrupted update.
   local pid
@@ -1498,6 +1544,12 @@ activate() {
   live=$(readlink "$APP_DIR/current" 2>/dev/null || true)
   [[ "$live" == "$target" ]] || moving=1
   cmp -s "$to/executor-key" "$from/executor-key" || change_ex=1
+  if ((token_revocation_pending)); then
+    change_ex=1
+    # Fresh proof for each activation, including the fallback. Never create files as root in the service's directory.
+    # shellcheck disable=SC2016 # The service-account shell opens its own argument with noclobber.
+    as_service /bin/sh -ec 'rm -f -- "$1"; umask 077; set -C; : >"$1"' sh "$revocation_witness" || return 1
+  fi
   [[ ! -e "$APP_DIR/.restarting-executor" ]] || change_ex=1
   if ! cmp -s "$to/executor.service" "$UNIT_FILE"; then changes_unit=1; change_ex=1; fi
   # Transfer before replacing links or units. An old market can immediately wake the still-running executor's fallback.
@@ -1580,7 +1632,10 @@ activate() {
   switch_link "$target" "$APP_DIR/current" || return 1
   if ((moving)); then changes+=("程序 $(head -n1 "$target/VERSION")"); fi
   if ((changes_unit)); then changes+=('systemd 单元'); else skipped+=('systemd 单元（未变化）'); fi
-  if [[ "$TEST_MODE" == 1 ]]; then skipped+=('systemctl（测试模式）'); return 0; fi
+  if [[ "$TEST_MODE" == 1 ]]; then
+    if ((token_revocation_pending)); then as_service /bin/sh -ec "$revocation_prestart" sh "$revocation_marker" "$DATA_DIR" || return 1; fi
+    skipped+=('systemctl（测试模式）'); return 0
+  fi
   if ((!changes_unit && !helper_changed)); then
     for unit in "$SERVICE" "$CONTROL" "$MARKET" "$DEX" "${HELPER_UNITS[@]}"; do
       [[ $(systemctl show -p NeedDaemonReload --value "$unit" 2>/dev/null) != yes ]] || { changes_unit=1; break; }
@@ -1756,6 +1811,7 @@ if ((keep_unconfigured)); then
   fail 'DEX 场所账户变更失败，已保留原部署并恢复原账户状态'
 fi
 activate_candidate() {
+  resume_password_writer=0 # activate and its fallback now own recovery
   apply_dex_keys && activate "$candidate" "$STATE" || return 1
   if [[ ! -d "$STATE" ]] || ! diff -qr "$candidate" "$STATE/" >/dev/null; then
     save_record "$candidate" || { log '无法保存候选部署状态，将恢复上一部署。'; return 1; }
@@ -1768,8 +1824,7 @@ if activate_candidate; then
   elif ((unset_dex_keys)); then
     if ((dex_keys_changed)); then changes+=('DEX 价差场所账户已去掉'); else skipped+=('DEX 价差场所账户（本来就没有）'); fi
   fi
-  # Once more after the restart: the old process could have written the tokens back between its check that the file
-  # is there and its rename (docs/mcp.md 8.4); the new process notices the file gone at its next request.
+  # ExecStartPre cleaned any late write before this generation could load it. Confirm the witness before disarming.
   finish_password_revocation
   # Compatibility with a subsequent older installer.
   if ((configured)); then printf '%s\n' "$applied" >"$work_dir/applied"; put_file "$work_dir/applied" "$APP_DIR/.applied-config" 600; fi

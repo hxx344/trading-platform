@@ -148,6 +148,7 @@ test('anySignal：不带超时的结果只交给在途的 fetch、http.request �
 test('服务端代码不直接调用 AbortSignal.any（改用 src/any-signal.mjs）', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const offenders = globSync('src/**/*.{ts,mts,mjs,js}', { cwd: root })
+    .map(file => file.replaceAll('\\', '/'))
     .filter(file => !['src/any-signal.mjs', 'src/any-signal.d.mts'].includes(file) && /AbortSignal\.any\s*\(/.test(readFileSync(`${root}/${file}`, 'utf8')));
   assert.deepEqual(offenders, []);
 });

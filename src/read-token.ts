@@ -2,8 +2,8 @@
 // may read, made and revoked only from the logged-in page. <data dir>/read-token.json (version 2) keeps each token's
 // digest (never the token), dates, request counts and sent reminders, plus one masking key and one alias table shared by
 // all tokens, so every token reads the same aliases. A version 1 file (one token, before v0.85.0) is read as one token
-// named MCP with every scope and rewritten as version 2 on the next write. Deleting the file revokes every token: the
-// statistics flush never recreates it, and a restart reads none.
+// named MCP with every scope and rewritten as version 2 on the next write. A manager that observes deletion forgets
+// the tokens. install.sh also clears credentials between writer generations, before any new manager opens the file.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -169,8 +169,8 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   };
   const forget = () => { stored = null; redact = null; dirty = false; aliases.clear(); limits.clear(); };
   /**
-   * Deleted from outside (install.sh --set-password, or by hand) revokes every token: each entry point that reads or
-   * writes the tokens checks this first, so none of them shows, reminds about or writes back a revoked token.
+   * Forget externally deleted credentials before using the cached records. A stats rename that already passed this
+   * check can still finish, so the installer also clears the file after writer exit and before the next writer starts.
    */
   const vanished = () => {
     if (stored && !existsSync(file)) { log('只读接口令牌文件已被删除，全部令牌已吊销'); forget(); }

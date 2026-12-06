@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { run as runTests } from 'node:test';
+import { parseArgs } from 'node:util';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
 import { AUTO_JITTER_MS, AUTO_REFRESH_MS, createVarLighterEngine, SETTINGS_KEY, TICKS_PAGE_MAX } from '../src/varlighter/engine.ts';
@@ -23,11 +24,15 @@ import { compareTransports, privateOrders } from './dex-bench-private.mjs';
 import { heldScalp } from './dex-bench-scalp.mjs';
 import { day, denseRows, scalpKey, seedLead, seedRecording, startWire, symbols } from './dex-bench-workers.mjs';
 
-const size = Number(process.argv[3] ?? 1), slowAckMs = Number(process.argv[4] ?? 160);
-const injectMs = Number(process.argv[5] ?? 0);
-const mode = process.argv[6] ?? 'adaptive';
+const { values, positionals } = parseArgs({ args: process.argv.slice(3), allowPositionals: true,
+  options: { recording: { type: 'string', default: 'on' } } });
+assert.ok(positionals.length <= 5 && ['on', 'off'].includes(values.recording));
+const recordingOn = values.recording === 'on';
+const size = Number(positionals[0] ?? 1), slowAckMs = Number(positionals[1] ?? 160);
+const injectMs = Number(positionals[2] ?? 0);
+const mode = positionals[3] ?? 'adaptive';
 assert.ok(mode === 'adaptive' || (mode === 'split' && size > 1));
-const cadence = process.argv[7];
+const cadence = positionals[4];
 assert.ok(!cadence || cadence === '1s' || cadence === '100ms');
 assert.ok([1, 20, 50].includes(size) && Number.isInteger(slowAckMs) && slowAckMs >= 0 && slowAckMs <= 5_000);
 assert.ok(Number.isInteger(injectMs) && injectMs >= 0 && injectMs <= 10_000);
@@ -67,9 +72,12 @@ function observeBlocking(name, start) {
 }
 const resources = () => {
   peakRss = Math.max(peakRss, process.memoryUsage.rss());
+  const sizes = {};
   for (const [key, db] of Object.entries({ main: file, lead: leadFile, ticks: tickFile })) {
-    wal[key] = Math.max(wal[key], statSync(db + '-wal', { throwIfNoEntry: false })?.size ?? 0);
+    sizes[key] = statSync(db + '-wal', { throwIfNoEntry: false })?.size ?? 0;
+    wal[key] = Math.max(wal[key], sizes[key]);
   }
+  return sizes;
 };
 function recordStat() {
   const at = performance.now();
@@ -171,8 +179,11 @@ try {
     combos: [], confirmed: keys, auto: autoKeys, pairs }, base);
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: arbKeys }, base);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: keys }, base);
-  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: recordSymbols }, base);
+  store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, enabled: recordingOn, symbols: recordSymbols }, base);
   seedRecording(tickFile, base); seedLead(leadFile, base, base + expireAfter + 100);
+  const tickCount = () => query(tickFile, 'SELECT count(*) AS n FROM ticks')[0].n;
+  const seededTicks = tickCount();
+  assert.equal(seededTicks, 2 * denseRows + 2);
   for (const method of ['samplesSpaced', 'liveRecommendationSamples']) {
     const read = store[method];
     store[method] = (...args) => {
@@ -271,19 +282,25 @@ try {
   refreshStats();
   refreshBooks();
   loop = engine.loop({ stopped: () => stopping, pause: () => new Promise(resolve => waiting.add(resolve)) });
-  await Promise.all([lead.ready, tick.ready]);
+  assert.equal(Boolean(tick), recordingOn, '逐笔 Worker 的生命周期与总开关一致');
+  await Promise.all([lead.ready, tick?.ready]);
   trail.pulse(engine, -1);
   lead.worker.postMessage({ type: 'markets', markets });
-  await Promise.all([lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
-  const views = varLighterViews({ engine }), leadBefore = await lead.resources(), tickBefore = await tick.resources();
+  const views = varLighterViews({ engine });
   const privateEpoch = performance.now();
   privateStream = await privateOrders(() => base + Math.trunc(performance.now() - privateEpoch));
   await nextTurn();
   // 暖好全部同步缓存；CPU、ELU、WAL 和门槛从此处计。只在这一个到期点测列读取。
-  const beforeChecks = engine.views.state().sources.push.checks;
+  const before = engine.views.state().sources, beforeChecks = before.push.checks;
+  assert.equal(before.record.on, recordingOn);
+  maxPending = before.record.pending;
+  const ticksAtStart = tickCount();
+  const [leadBefore, tickBefore] = await Promise.all([lead.resources(), tick?.resources(), lead.call({ type: 'metrics' }), tick?.call({ type: 'metrics' })]);
+  const startedAt = performance.now();
   const threadCpu = process.threadCpuUsage(), processCpu = process.cpuUsage(), elu = performance.eventLoopUtilization();
   let holdPeak = 0;
-  sampling.enable(); resources();
+  sampling.enable();
+  const walAtStart = resources();
   previousBeat = performance.now();
   heartbeat = setInterval(() => {
     const t = performance.now(), elapsed = t - previousBeat;
@@ -331,8 +348,8 @@ try {
     trail.pulse(engine, i);
     // 对侧也按秒推送相同盘口，保持正式深度时效。价格不变不会制造额外决定。
     if (i % 10 === 0) for (let id = 0; id < bCount; id++) sockets.get('rh').push(frames[id]);
-    // 同一合成 100ms 网格驱动两条独立线程；传输定时器和收包/判断耗时均用物理时钟。
-    const pulses = [lead.pulse(now, i), tick.pulse(now, i)];
+    // 同一合成网格给已订阅的 Worker 注入帧。停录时没有逐笔 Worker，领先采集照常收包。
+    const pulses = [lead.pulse(now, i), tick?.pulse(now, i)];
     if (i % 10 === 0) wake();
     if (i === 20 || i === 50) ackWait = i === 20 ? slowAckMs : 0;
     if (i === 21 || i === 51) analyses.push(measured(lead.rpc('analyze', { symbol: symbols[Number(i === 51)], hours: 1 }), 'analyze'));
@@ -350,7 +367,8 @@ try {
     await Promise.all(pulses);
     if (i === 1) lead.worker.postMessage({ type: 'markets', markets });
     if (i % 5 === 0) {
-      const r = recordStat(); if (ackWait) holdPeak = Math.max(holdPeak, r.pending);
+      const r = recordStat(); assert.equal(r.on, recordingOn);
+      if (ackWait) holdPeak = Math.max(holdPeak, r.pending);
       resources();
     }
     await delay(20);
@@ -370,7 +388,10 @@ try {
   const until = performance.now() + 5_000;
   while (recordStat().pending && performance.now() < until) { wake(); await delay(20); }
   const recorder = recordStat();
-  assert.equal(recorder.pending, 0); assert.equal(recorder.dropped, 0); assert.ok(recorder.written > 0);
+  assert.equal(recorder.on, recordingOn); assert.equal(recorder.pending, 0); assert.equal(recorder.dropped, 0);
+  const writtenInWindow = recorder.written - before.record.written;
+  if (recordingOn) assert.ok(writtenInWindow > 0);
+  else assert.deepEqual([recorder.written, maxPending, ackLatency.length], [0, 0, 0]);
   await pendingCheckpoint;
   assert.ok(checkpoints.length && checkpoints.every(c => c.busy === 0));
   lead.worker.postMessage({ type: 'markets', markets });
@@ -380,24 +401,31 @@ try {
   const events = query(leadFile, 'SELECT symbol,lead_source,COUNT(*) AS n FROM lead_events GROUP BY symbol,lead_source');
   assert.equal(events.length, 3 * 7);
   assert.deepEqual(query(leadFile, "SELECT mid FROM lead_grid WHERE symbol='EDGE'").map(r => r.mid), [101]);
-  assert.deepEqual(query(tickFile, "SELECT bid FROM ticks JOIN legs ON legs.id=ticks.leg WHERE legs.key='edge'").map(r => r.bid), [100]);
+  assert.deepEqual(query(tickFile, "SELECT bid FROM ticks JOIN legs ON legs.id=ticks.leg WHERE legs.key='edge' ORDER BY k").map(r => r.bid), recordingOn ? [100] : [90, 100]);
   const ref = query(tickFile, "SELECT key,COUNT(*) AS n FROM ticks JOIN legs ON legs.id=ticks.leg WHERE k>=? AND bid IS NOT NULL GROUP BY key", base * TICK_SEQ);
-  assert.ok(ref.some(r => r.key.startsWith('binance:') && r.n > 1) && ref.some(r => r.key.startsWith('arcus:') && r.n > 1), JSON.stringify(ref));
+  if (recordingOn) assert.ok(ref.some(r => r.key.startsWith('binance:') && r.n > 1) && ref.some(r => r.key.startsWith('arcus:') && r.n > 1), JSON.stringify(ref));
+  else assert.deepEqual(ref, []);
   const qtyOnly = query(tickFile, `WITH observed AS (SELECT bid,ask,bid_qty,LAG(bid) OVER w AS b,LAG(ask) OVER w AS a,LAG(bid_qty) OVER w AS q
     FROM ticks JOIN legs ON legs.id=ticks.leg WHERE key='binance:NVDAUSDT' AND k>=? WINDOW w AS (ORDER BY k))
     SELECT count(*) AS n FROM observed WHERE bid=b AND ask=a AND bid_qty<>q`, base * TICK_SEQ)[0].n;
-  assert.ok(qtyOnly > 0);
+  assert.equal(qtyOnly > 0, recordingOn);
   await delay(12);
-  resources(); sampling.disable(); clearInterval(heartbeat);
+  const walAtEnd = resources(), elapsedMs = round(performance.now() - startedAt);
+  sampling.disable(); clearInterval(heartbeat);
   const mainCpu = process.threadCpuUsage(threadCpu), totalCpu = process.cpuUsage(processCpu);
-  const [leadEnd, tickEnd, leadWrites, tickWrites] = await Promise.all([lead.resources(), tick.resources(), lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
+  const mainActiveMs = round(performance.eventLoopUtilization(elu).active);
+  const [leadEnd, tickEnd, leadWrites, tickWrites] = await Promise.all([lead.resources(), tick?.resources(), lead.call({ type: 'metrics' }), tick?.call({ type: 'metrics' })]);
   const forWorker = (before, end, writes) => ({ cpuMs: round(end.cpuMs - before.cpuMs), activeMs: round(end.loop.active - before.loop.active),
     heapMiB: round(end.heapMiB), transactionMs: dist(writes) });
-  const mainActiveMs = round(performance.eventLoopUtilization(elu).active);
+  const ticksAtEnd = tickCount();
+  const recordingWindow = { enabled: recordingOn, elapsedMs, seededTicks, ticksAtStart, ticksAtEnd,
+    written: writtenInWindow, dropped: recorder.dropped - before.record.dropped, pendingAtStart: before.record.pending,
+    maxPending, pendingAtEnd: recorder.pending, walAtStart, walAtEnd };
+  if (!recordingOn) assert.deepEqual([ticksAtStart, ticksAtEnd], [seededTicks, seededTicks]);
   const ackMs = dist(ackLatency), walCheckpoints = [...checkpoints];
-  if (slowAckMs) assert.ok(ackMs.max >= slowAckMs - 1 && holdPeak > 0);
+  if (recordingOn && slowAckMs) assert.ok(ackMs.max >= slowAckMs - 1 && holdPeak > 0);
   const dbSizes = Object.fromEntries([file, leadFile, tickFile].map(f => [path.basename(f), statSync(f).size]));
-  const recovery = await recoverRecording(socket, refreshStats);
+  const recovery = recordingOn ? await recoverRecording(socket, refreshStats) : null;
   let extra;
   if (cadence) {
     const tx = (await transport).value, successes = (await guards).value;
@@ -406,15 +434,18 @@ try {
     wake(); await nextTurn();
     await engine.views.recording({ enabled: false });
     const found = engine.views.signals(keys[0], null, '100');
-    assert.ok(found.rows.some(r => r.outcome === 'blocked'), JSON.stringify(found.rows));
+    if (recordingOn) assert.ok(found.rows.some(r => r.outcome === 'blocked'), JSON.stringify(found.rows));
+    else assert.equal(found.rows.length, 0);
     let cursor = 0;
     for (const row of found.rows) {
       const page = engine.views.signals(keys[0], String(cursor), '1');
       assert.equal(page.next, row.id); assert.ok(row.id > cursor); cursor = page.next;
     }
     const mapped = recorder.symbols.flatMap(s => s.legs.filter(l => l.venue === 'lighter'));
-    assert.equal(mapped.length, recordSymbols.length); assert.equal(mapped.filter(l => l.mode === 'tick').length, MAX_DEPTH_MARKETS);
-    extra = { cadence, listed: mapped.length, depth: MAX_DEPTH_MARKETS, signals: found.rows.length,
+    assert.equal(mapped.length, recordSymbols.length);
+    const depth = recorder.on ? mapped.filter(l => l.mode === 'tick').length : 0;
+    if (recordingOn) assert.equal(depth, MAX_DEPTH_MARKETS);
+    extra = { cadence, listed: mapped.length, depth, signals: found.rows.length,
       transportMs: Object.fromEntries(['batch', 'parallel', 'sequential'].map(k => [k, dist(tx.filter(x => x.mode === k).map(x => x.ms))])), guards: successes };
   }
   console.log(JSON.stringify({ sha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), node: process.version, host: [platform(), release(), cpus()[0].model, cpus().length],
@@ -424,7 +455,7 @@ try {
     loopDelayMs: { n: sampling.count, p95: round(sampling.percentile(95) / 1e6), p99: round(sampling.percentile(99) / 1e6), max: round(sampling.max / 1e6) },
     main: { cpuMs: round((mainCpu.user + mainCpu.system) / 1e3), activeMs: mainActiveMs },
     processCpuMs: round((totalCpu.user + totalCpu.system) / 1e3), peakRssMiB: round(peakRss / 2 ** 20),
-    lead: forWorker(leadBefore, leadEnd, leadWrites), recorderWorker: forWorker(tickBefore, tickEnd, tickWrites),
+    recordingWindow, lead: forWorker(leadBefore, leadEnd, leadWrites), recorderWorker: tickEnd ? forWorker(tickBefore, tickEnd, tickWrites) : null,
     arb: { ms: arb.ms, rows: arb.value.sampleCount, points: arb.value.points.length }, scalp: { ms: scalp.ms, rows: [scalp.value.lead.rows, scalp.value.entropy.rows] },
     leadEvents: checkedLead.map(a => a.value.eventCount), storedEventSources: events.length, analyzeMs: dist(checkedLead.map(a => a.ms)), grids, references: ref,
     export: { ...exp.value, totalMs: exp.ms, pageMs: dist(exportsMs) }, trail: trailResult, telemetryReadMs: dist(telemetryMs),

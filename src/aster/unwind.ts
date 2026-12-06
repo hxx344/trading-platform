@@ -102,7 +102,7 @@ export interface UnwindLegView {
   filledQty: string;
   remainingQty: string;
   avgPrice: string | null;
-  filledNotional: string;
+  filledNotional: string | null;
   pauseReason: string | null;
 }
 
@@ -267,8 +267,8 @@ function projectLeg(leg: UnwindLegRecord, step: string, fallbackSide: 'long' | '
     actualQty: leg.actualQty,
     filledQty: leg.filledQty,
     remainingQty: legRemaining(leg, step),
-    avgPrice: isZero(leg.filledQty) ? null : divFixed(leg.filledNotional, leg.filledQty, 6),
-    filledNotional: leg.filledNotional,
+    avgPrice: leg.missingFillPrice || isZero(leg.filledQty) ? null : divFixed(leg.filledNotional, leg.filledQty, 6),
+    filledNotional: leg.missingFillPrice ? null : leg.filledNotional,
     pauseReason: leg.pauseReason,
   };
 }
@@ -475,15 +475,17 @@ export function createAsterUnwind({
     const orders = s.db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND leg = ?').all(task.id, leg) as { json: string }[];
     let totalQty = '0';
     let totalNotional = '0';
+    let missingPrice = false;
     for (const row of orders) {
       const order = JSON.parse(row.json) as UnwindOrderRecord;
       if (isZero(order.filledQuantity)) continue;
       totalQty = add(totalQty, order.filledQuantity);
-      const px = order.averagePrice ?? order.price;
-      totalNotional = add(totalNotional, mul(order.filledQuantity, px));
+      if (order.averagePrice === null) missingPrice = true;
+      else totalNotional = add(totalNotional, mul(order.filledQuantity, order.averagePrice));
     }
     task[leg].filledQty = totalQty;
     task[leg].filledNotional = totalNotional;
+    task[leg].missingFillPrice = missingPrice;
   }
 
   function applyReportToOrder(order: UnwindOrderRecord, report: LimitOrderReport, at: number): { order: UnwindOrderRecord; filledIncreased: boolean } {
@@ -519,6 +521,7 @@ export function createAsterUnwind({
       throw new Error(`委托 ${order.clientOrderId} 已结清后状态发生变化`);
     }
     const filledIncreased = cmp(report.filledQuantity, order.filledQuantity) > 0;
+    const hasNewPrice = filledIncreased || (report.averagePrice !== null && report.updateTime >= (order.fillReportAt ?? 0));
     const settled = TERMINAL_UNWIND_ORDERS.has(nextState);
     const mergedState: UnwindOrderState = !settled && order.state === 'canceling' ? 'canceling' : nextState;
     return {
@@ -527,7 +530,8 @@ export function createAsterUnwind({
         ...order,
         orderId: report.orderId,
         filledQuantity: report.filledQuantity,
-        averagePrice: report.averagePrice,
+        averagePrice: hasNewPrice ? report.averagePrice : order.averagePrice,
+        fillReportAt: hasNewPrice ? report.updateTime : order.fillReportAt,
         state: mergedState,
         settled,
         exhausted: settled ? false : order.exhausted,
@@ -578,7 +582,18 @@ export function createAsterUnwind({
     try {
       s.tx(() => {
         const order = s.getOrder(report.clientOrderId);
-        if (!order || order.accountId !== accountId || order.settled) return;
+        if (!order || order.accountId !== accountId) return;
+        // A late price correction changes no order lifecycle, quantity or retry budget.
+        if (order.settled) {
+          if (cmp(report.filledQuantity, order.filledQuantity) !== 0 || !report.averagePrice ||
+              report.averagePrice === order.averagePrice || report.updateTime < (order.fillReportAt ?? 0)) return;
+          const applied = applyReportToOrder(order, report, now());
+          if (applied.order.averagePrice === order.averagePrice) return;
+          s.updateOrder(applied.order);
+          const task = s.getTask(order.taskId);
+          if (task) { recomputeLegTotals(s, task, order.leg); s.updateTask(task); }
+          return;
+        }
         const applied = applyReportToOrder(order, report, now());
         s.updateOrder(applied.order);
         const task = s.getTask(order.taskId);
@@ -595,11 +610,11 @@ export function createAsterUnwind({
         } else if (applied.order.state === 'open' || applied.order.state === 'filled') {
           task.consecutiveGtxMisses = 0;
         }
-        if (applied.filledIncreased) {
+        if (applied.filledIncreased || applied.order.averagePrice !== order.averagePrice) {
           recomputeLegTotals(s, task, order.leg);
           task.updatedAt = now();
           s.updateTask(task);
-          markFillActivity(task.id);
+          if (applied.filledIncreased) markFillActivity(task.id);
           updated = true;
         } else if (applied.order.settled) {
           task.updatedAt = now();
@@ -891,7 +906,7 @@ export function createAsterUnwind({
       const expectedQty = cmp(legRec.actualQty, filledSinceScene) > 0
         ? sub(legRec.actualQty, filledSinceScene)
         : '0';
-      if (cmp(actualQty, expectedQty) >= 0) {
+      if (cmp(actualQty, expectedQty) === 0) {
         const finalState: UnwindOrderState = isUnknown && order.orderId === null ? 'not-created' : 'canceled';
         s.tx(() => {
           const cur = s.getOrder(order.clientOrderId);
@@ -920,7 +935,7 @@ export function createAsterUnwind({
             settled: true,
             exhausted: false,
             unknownMissingReads: isUnknown ? reads : cur.unknownMissingReads,
-            note: `结束任务确认挂单已不在盘口（持仓 ${actualQty}，原预期 ${expectedQty}），已结清`,
+            note: `人工结束任务时挂单已不在盘口（持仓 ${actualQty}，原预期 ${expectedQty}），最终成交量待核对`,
             updatedAt: checkAt,
           });
         });
@@ -941,13 +956,13 @@ export function createAsterUnwind({
             exhausted: true,
             exhaustedAt: checkAt,
             unknownMissingReads: isUnknown ? reads : cur.unknownMissingReads,
-            note: `查无但持仓降至 ${actualQty}（预期 ${expectedQty}），请人工核对`,
+            note: `查无但实际持仓 ${actualQty} 与预期 ${expectedQty} 不同，请人工核对`,
             updatedAt: checkAt,
           });
           shouldHalt = true;
         });
         if (shouldHalt) {
-          haltTask(s, task.id, `委托 ${order.clientOrderId} 查无但持仓从 ${expectedQty} 降至 ${actualQty}，请人工核对`);
+          haltTask(s, task.id, `委托 ${order.clientOrderId} 查无但持仓为 ${actualQty}（预期 ${expectedQty}），请人工核对`);
           return { settledNow: false, filledIncreased: false };
         }
         return { settledNow: true, filledIncreased: alreadySettledFilled };

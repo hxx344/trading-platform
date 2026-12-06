@@ -41,7 +41,7 @@ export interface UnwindLegView {
   filledQty: string;
   remainingQty: string;
   avgPrice: string | null;
-  filledNotional: string;
+  filledNotional: string | null;
   pauseReason: string | null;
 }
 

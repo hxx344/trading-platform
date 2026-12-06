@@ -1012,7 +1012,7 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
                   <th>数量</th>
                   <th>入场 / 出场价差</th>
                   <th>毛利</th>
-                  <th>手续费</th>
+                  <th title="按原委托类型估算：Aster GTX 免手续费，IOC 和市价单按 0.04%，Binance 双腿按 0.04%">估算手续费</th>
                   <th>净盈亏</th>
                   <th>持仓时长</th>
                 </tr>
@@ -1028,7 +1028,11 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
                     <td className="aw-mono">{row.asterQty}</td>
                     <td className="aw-mono">{formatBps(row.entrySpreadBps)} → {formatBps(row.exitSpreadBps)}</td>
                     <td className="aw-mono">{formatSignedUsd(row.realizedPnlUsd)}</td>
-                    <td className="aw-mono">{formatUsd(row.feesUsd)}</td>
+                    <td className="aw-mono">
+                      {row.feesUsd === null ? '待核对' : row.asterCloseNotional == null
+                        ? <span title="旧账本保留的估算金额，逐单费率来源缺证">{formatUsd(row.feesUsd)}（旧估算）</span>
+                        : formatUsd(row.feesUsd)}
+                    </td>
                     <td className={`aw-mono ${net > 0 ? 'aw-pos' : net < 0 ? 'aw-neg' : ''}`}>{formatSignedUsd(row.netPnlUsd)}</td>
                     <td>{row.closedAt ? formatDuration(row.closedAt - row.openedAt) : '—'}</td>
                   </tr>;

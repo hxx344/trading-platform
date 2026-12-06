@@ -26,6 +26,7 @@ function scripted(polls: Array<Run[] | Error>, releaseTime = epoch + 10) {
     elapsed: () => clock,
     options: {
       read: async () => { const poll = polls[Math.min(reads++, polls.length - 1)]; if (poll instanceof Error) throw poll; return poll; },
+      signalJobs: async (_run: Run) => new Map([['24.15.0', true], ['24.22.1', true]]),
       tag, releaseCreatedAt: async () => releaseTime,
       sleep: async (ms: number) => { clock += ms; },
       now: () => clock,
@@ -162,6 +163,39 @@ test('发布门禁：按提交查询 ci 工作流，校验发布事件，拒绝�
   for (const mutation of [{ id: 3 }, { head_sha: 'b'.repeat(40) }, { event: 'workflow_dispatch' }, { head_branch: 'main' }]) {
     await assert.rejects(reads(200, { ...release, ...mutation }).releaseCreatedAt(), /不匹配/);
   }
+});
+
+test('发布门禁：标签手动补验须实际跑完同一提交主线矩阵，缺版本或跳过步骤时拒绝', async () => {
+  const main = run('push', 'completed', 'failure', 1);
+  const manual = run('workflow_dispatch', 'completed', 'success', 12, { branch: tag });
+  for (const [checked, expected] of [
+    [[], false], [[['24.22.1', true]], false], [[['24.15.0', true], ['24.22.1', false]], false],
+    [[['24.15.0', true], ['24.22.1', true]], true],
+  ] as const) {
+    const { options } = scripted([[main, manual]]);
+    options.signalJobs = async run => run === main ? new Map([['24.15.0', false], ['24.22.1', true]]) : new Map(checked);
+    assert.equal((await waitForCi(options)).ok, expected);
+  }
+  const { options } = scripted([[manual]], epoch - 100);
+  options.signalJobs = async () => new Map();
+  assert.equal((await waitForCi(options)).ok, false);
+});
+
+test('发布门禁：以运行、提交、重跑及具体步骤核验运行时报告', async () => {
+  const main = run('push', 'completed', 'failure', 7, { attempt: 2 });
+  const job = { id: 70, run_id: 7, head_sha: sha, run_attempt: 1, name: 'signal-runtime (24.15.0)', status: 'completed', conclusion: 'success',
+    steps: ['Forced GC guards', 'Mixed signal load', 'Upload runtime report'].map(name => ({ name, conclusion: 'success' })) };
+  const read = (jobs: unknown[], total = jobs.length) => githubReads(async url => {
+    assert.match(String(url), /actions\/runs\/7\/jobs\?filter=all&per_page=100&page=1$/);
+    return Response.json({ total_count: total, jobs });
+  }, 'https://api.example', 'fixture/repo', sha, 'fixture', tag, '99').signalJobs(main);
+  const skipped = { ...job, id: 71, run_attempt: 2, steps: [job.steps[0], job.steps[2]] };
+  assert.deepEqual([...await read([skipped, job])], [['24.15.0', false]]);
+  assert.deepEqual([...await read([job])], [['24.15.0', true]]);
+  await assert.rejects(read([{ ...job, head_sha: 'b'.repeat(40) }]), /不匹配/);
+  await assert.rejects(read([{ ...job, run_attempt: 3 }]), /不匹配/);
+  await assert.rejects(read([job], 2), /分页不完整/);
+  await assert.rejects(read([job, job]), /分页重复/);
 });
 
 test('发布门禁：应答不完整或混入别的提交时算读取失败', () => {

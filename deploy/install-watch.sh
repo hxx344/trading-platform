@@ -175,18 +175,51 @@ for name in "${units[@]:1}"; do
 done
 targets=("$root/main_watch.py" "${units[@]/#/$systemd_dir/}" "$command_path" "$config")
 config_index=$((${#targets[@]} - 1)) command_index=$((${#targets[@]} - 2))
+heartbeat_address() {
+  "$python_bin" -I -B - "$(dirname -- "$program")" "$1" 9>&- <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import main_watch
+with open(sys.argv[2], encoding='utf-8') as handle:
+    cfg = main_watch.validate(main_watch.parse_config(handle.read()))
+print(' '.join([cfg['listen'], *map(str, main_watch.local_address(cfg['listen']))]) if cfg['heartbeat'] else 'off')
+PY
+}
+receiver_up() {
+  # GET /heartbeat identifies the receiver without writing a beat or reading its token.
+  "$python_bin" -I - "$1" "$2" 9>&- <<'PY'
+import sys, urllib.error, urllib.request
+host = f'[{sys.argv[1]}]' if ':' in sys.argv[1] else sys.argv[1]
+try:
+    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://{host}:{sys.argv[2]}/heartbeat', timeout=2)
+except urllib.error.HTTPError as error:
+    sys.exit(0 if error.code == 404 and (error.headers.get('Server') or '').split()[:1] == ['main-watch'] else 1)
+except Exception:
+    pass
+sys.exit(1)
+PY
+}
+wait_receiver() {
+  local _
+  for _ in {1..40}; do
+    if systemctl is-active --quiet main-watch-heartbeat.service && receiver_up "$1" "$2"; then return 0; fi
+    sleep 0.25
+  done
+  return 1
+}
 restore() {
-  local index target name failed=0
+  local index target name old_address failed=0 files_failed=0
+  local -a restored=()
   # 先在单元文件还在时停用，避免删掉文件后留下悬空的启用链接。
   for name in "${units[@]:1}"; do
     [[ ! -f $systemd_dir/$name ]] || systemctl disable --now "$name" >/dev/null 2>&1 || failed=1
   done
   for index in "${!targets[@]}"; do
     target=${targets[$index]}
-    if [[ -f $backup/$index ]]; then cp -p -- "$backup/$index" "$target" || failed=1
-    else rm -f -- "$target" || failed=1; fi
+    if [[ -f $backup/$index ]]; then cp -p -- "$backup/$index" "$target" || files_failed=1
+    else rm -f -- "$target" || files_failed=1; fi
   done
-  ((failed == 0)) && systemctl daemon-reload || return 1
+  ((files_failed == 0)) && systemctl daemon-reload || return 1
   for name in "${units[@]:1}"; do
     if [[ -n ${was_enabled[$name]:-} ]]; then
       systemctl enable "$name" >/dev/null && systemctl is-enabled --quiet "$name" || failed=1
@@ -196,6 +229,11 @@ restore() {
       systemctl restart "$name" && systemctl is-active --quiet "$name" || failed=1
     fi
   done
+  if [[ -n ${was_active[main-watch-heartbeat.service]:-} ]]; then
+    old_address=$(heartbeat_address "$config") && read -r -a restored <<<"$old_address" &&
+      [[ ${#restored[@]} == 3 ]] && wait_receiver "${restored[1]}" "${restored[2]}" || failed=1
+  fi
+  if [[ -n ${was_active[main-watch.timer]:-} ]]; then systemctl is-active --quiet main-watch.timer || failed=1; fi
   ((failed == 0))
 }
 cleanup() {
@@ -311,15 +349,7 @@ fi
 "$python_bin" -I "$program" --config "$scratch/config" --check 9>&- >/dev/null || die '配置无效，未做任何改动。'
 # 开启心跳时取出：监听地址、本机可连地址与端口（不取令牌）。
 heartbeat=()
-heartbeat_line=$("$python_bin" -I -B - "$(dirname -- "$program")" "$scratch/config" 9>&- <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-import main_watch
-with open(sys.argv[2], encoding='utf-8') as handle:
-    config = main_watch.validate(main_watch.parse_config(handle.read()))
-print(' '.join([config['listen'], *map(str, main_watch.local_address(config['listen']))]) if config['heartbeat'] else 'off')
-PY
-) || die '读取心跳配置失败，未做任何改动。'
+heartbeat_line=$(heartbeat_address "$scratch/config") || die '读取心跳配置失败，未做任何改动。'
 [[ $heartbeat_line == off ]] || read -r -a heartbeat <<< "$heartbeat_line"
 
 hardening='UMask=0077
@@ -425,7 +455,8 @@ done
 started_at() { local value; value=$(TZ=UTC systemctl show --property=ActiveEnterTimestamp --value "$1"); [[ -n $value ]] && TZ=UTC date -d "$value" +%s || echo 0; }
 if ((${#heartbeat[@]})); then
   if ! systemctl is-enabled --quiet main-watch-heartbeat.service || ! systemctl is-active --quiet main-watch-heartbeat.service ||
-      (( $(started_at main-watch-heartbeat.service) < $(stat -c %Y "$config" "$root/main_watch.py" | sort -n | tail -n 1) )); then healthy=0; fi
+      (( $(started_at main-watch-heartbeat.service) < $(stat -c %Y "$config" "$root/main_watch.py" | sort -n | tail -n 1) )) ||
+      ! receiver_up "${heartbeat[1]}" "${heartbeat[2]}"; then healthy=0; fi
 elif systemctl is-active --quiet main-watch-heartbeat.service; then healthy=0; fi
 if ((${#changed[@]} == 0 && healthy)); then
   say "版本 $revision_label：程序、配置与服务均未变化，跳过部署。"
@@ -455,26 +486,10 @@ if ((send_test || config_changed)); then
   say '发送飞书测试消息，确认告警通道可用。'
   "$command_path" test 9>&- || die '飞书测试消息发送失败，请检查 Webhook 与签名密钥。'
 fi
-receiver_up() {
-  # 只认本服务的应答（GET 返回 404 且 Server 为 main-watch），端口被其他程序占用不算启动成功。
-  "$python_bin" -I - "$1" "$2" 9>&- <<'PY'
-import sys, urllib.error, urllib.request
-host = f'[{sys.argv[1]}]' if ':' in sys.argv[1] else sys.argv[1]
-try:
-    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://{host}:{sys.argv[2]}/heartbeat', timeout=2)
-except urllib.error.HTTPError as error:
-    sys.exit(0 if error.code == 404 and (error.headers.get('Server') or '').startswith('main-watch') else 1)
-except Exception:
-    pass
-sys.exit(1)
-PY
-}
 if ((${#heartbeat[@]})); then
   systemctl enable main-watch-heartbeat.service >/dev/null 2>&1
   systemctl restart main-watch-heartbeat.service
-  up=0
-  for _ in {1..40}; do if receiver_up "${heartbeat[1]}" "${heartbeat[2]}"; then up=1; break; fi; sleep 0.25; done
-  ((up)) || { journalctl -u main-watch-heartbeat.service -n 20 --no-pager >&2 || true; die "心跳接收服务未能监听 ${heartbeat[0]}，端口可能已被占用。"; }
+  wait_receiver "${heartbeat[1]}" "${heartbeat[2]}" || { journalctl -u main-watch-heartbeat.service -n 20 --no-pager >&2 || true; die "心跳接收服务未能监听 ${heartbeat[0]}，端口可能已被占用。"; }
 else
   systemctl disable --now main-watch-heartbeat.service >/dev/null 2>&1 || true
 fi

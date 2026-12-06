@@ -45,3 +45,9 @@ Linux 顶栏内存使用率采用同次读取的 `/proc/meminfo` 中的 `MemAvai
 ## 4 读索引（`src/store.ts` 的 `READ_INDEXES`）
 
 `operations` 未结算部分、`jobs.created_at`、`transfers.created_at` 三个索引用 `CREATE INDEX IF NOT EXISTS` 在迁移之后建立，不改结构版本号，回退旧版不会因“数据库版本更新”拒绝启动。README《回滚》里的退回语句不删这几个索引，留着对旧版无影响（要删可执行 `DROP INDEX IF EXISTS read_jobs_created` 等）。启用原生跨所执行时，执行器还会为原生任务的创建时间建立部分索引，供页面按最近成交读取。累计开仓名义金额在事务外按 `total_changes()` 与 `PRAGMA data_version` 缓存，任何已提交的写入（本连接或别的连接）都会让它重算；确认任务的事务内始终重算。
+
+## 5 Node 升级验收
+
+CI 从 `deploy/install.sh` 读取固定 Node。中止信号、运行时验收或固定版本有相关变化时，运行 9 项 GC 守卫，再用回环 HTTP 做 2 轮预热和 6 轮测量，每轮 30 秒。默认候选为 `24.22.1`，手动运行 `ci.yml` 可通过 `signal_runtime_candidate` 指定精确版本。运行报告记录提交、源码摘要、Node/undici、成功与中止数、堆增长、事件循环延迟和续租余量。
+
+标签补验会从同一 SHA 的主线任务找回已经安排的 Node 版本。手动补验替代失败主线时，发布门禁逐版本核对 GC、混合负载和报告上传步骤。任一步骤缺少成功记录时阻止发布。

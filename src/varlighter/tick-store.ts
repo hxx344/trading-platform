@@ -284,7 +284,7 @@ export type TickReader = ReturnType<typeof openTickReader>;
 
 export interface TickBatch {
   seq: number; ticks: TickRow[]; signals: SignalRow[];
-  /** 录制器新观察到的报价按接收顺序续写；重放已有逐笔行时保留原游标去重。 */
+  /** 新的接收时间行携带暂编号，写入端按已提交的尾行续编。Var 来源时间行与历史重放保留原游标。 */
   freshTicks?: true;
 }
 /** 一批的写入结果：rows 是交来的逐笔行数，written 是实际写入的；bytes 是最近一次清理时量的在用字节数。 */

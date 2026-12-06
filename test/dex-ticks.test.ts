@@ -289,6 +289,105 @@ test('迟到应答需在已排满一个毫秒的报价前补断点，尾价丢�
   assert.deepEqual([recorder.status().dropped, recorder.status().written], [3, rows.length]);
 });
 
+function diskLimitedRecording(t: test.TestContext, leg: string) {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  let free = 2_000;
+  const writer = createTickWriter(db, () => {}, 2 ** 30, 7 * DAY, () => free, 1_000);
+  const write = writer.recordingStream(), sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  recorder.setLegs(new Map([[leg, null]]));
+  return { file, db, reader, recorder, write, sink, setFreeBytes(bytes: number) { free = bytes; return writer.maintain(T0).full; } };
+}
+
+test('磁盘拒写同毫秒 997 行后从持久游标续录，迟到 ACK 保留首价、数量和来源时间，重启后仍可续拉', async t => {
+  const leg = 'rh:A';
+  const { file, db, reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  recorder.tick(leg, 10, 11, T0);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[0]!));
+  const old = reader.ticksAfter(leg, 0, 10);
+  const cursor = old.at(-1)!.k;
+  assert.equal(cursor, k(T0, 1));
+
+  assert.equal(setFreeBytes(0), true);
+  for (let i = 0; i < 997; i++) recorder.tick(leg, 100 + i, 101 + i, T0);
+  recorder.flush(T0);
+  const refused = write(sink.state.batches[1]!);
+  assert.deepEqual([refused.rows, refused.written, refused.full], [997, 0, true]);
+  recorder.tick(leg, 2000, 2001, T0, 4, 5, T0 - 2);
+  recorder.tick(leg, 2002, 2003, T0, 6, 7, T0 - 1);
+  sink.state.handlers!.ack(refused);
+  sink.state.handlers!.ack(refused);
+  assert.equal(setFreeBytes(2_000), false);
+  recorder.tick(leg, 2004, 2005, T0, 8, 9, T0);
+  recorder.flush(T0);
+  const next = sink.state.batches[2];
+  assert.ok(next, '未写入库的 997 个序号不能挡住同毫秒的恢复报价');
+  sink.state.handlers!.ack(write(next));
+  const restored = reader.ticksAfter(leg, cursor, 10);
+  assert.deepEqual(restored.map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [cursor + 1, null, null, null, null, undefined],
+    [cursor + 2, 2000, 2001, 4, 5, T0 - 2], [cursor + 3, 2002, 2003, 6, 7, T0 - 1], [cursor + 4, 2004, 2005, 8, 9, T0],
+  ]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped, recorder.status().pending], [6, 997, 0]);
+  await recorder.close(T0);
+  db.close();
+
+  const restarted = createTickRecorder({ sink: handlers => directTickSink(file, handlers, () => T0) });
+  restarted.setLegs(new Map([[leg, null]]));
+  restarted.tick(leg, 3000, 3001, T0 - 1, 10, 11, T0 - 2);
+  await restarted.close(T0);
+  assert.deepEqual(reader.ticksAfter(leg, 0, 6), [...old, ...restored]);
+  assert.deepEqual(reader.ticksAfter(leg, restored.at(-1)!.k, 10).map(r => [r.k, r.bid, r.bidQty, r.src]), [
+    [cursor + 5, null, null, undefined], [cursor + 6, 3000, 10, T0 - 2],
+  ]);
+});
+
+test('拒写应答先于新价时释放该毫秒所有未写序号，已写但迟到的下一批仍占真实位置', t => {
+  const leg = 'binance:A';
+  const { reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  setFreeBytes(0);
+  for (let i = 1; i < TICK_SEQ; i++) recorder.tick(leg, i, i + 1, T0);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[0]!));
+  setFreeBytes(2_000);
+  assert.equal(recorder.tick(leg, 2000, 2001, T0, 2, 3, T0 - 1), true);
+  recorder.flush(T0);
+  const delayed = write(sink.state.batches[1]!);
+  const old = reader.ticksAfter(leg, 0, 10);
+  assert.deepEqual(old.map(r => [r.k, r.bid, r.src]), [[k(T0), null, undefined], [k(T0, 1), 2000, T0 - 1]]);
+  recorder.tick(leg, 3000, 3001, T0, 4, 5, T0);
+  sink.state.handlers!.ack(delayed);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[2]!));
+  assert.deepEqual(reader.ticksAfter(leg, k(T0, 1), 10).map(r => [r.k, r.bid, r.bidQty, r.src]), [[k(T0, 2), 3000, 4, T0]]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [3, TICK_SEQ]);
+});
+
+test('同毫秒只剩两个持久位置时保留断点和首价，只丢超出的实价，下一毫秒另起断点', t => {
+  const leg = 'arcus:A';
+  const { db, reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  const last = k(T0, 997);
+  db.appendTicks([[leg, last, 10, 11]]);
+  setFreeBytes(0);
+  recorder.tick(leg, 11, 12, T0);
+  recorder.flush(T0);
+  const refused = write(sink.state.batches[0]!);
+  recorder.tick(leg, 12, 13, T0, 8, 9, T0 - 1);
+  recorder.tick(leg, 13, 14, T0);
+  recorder.tick(leg, 14, 15, T0 + 1, 10, 11, T0);
+  sink.state.handlers!.ack(refused);
+  setFreeBytes(2_000);
+  recorder.flush(T0 + 1);
+  sink.state.handlers!.ack(write(sink.state.batches[1]!));
+  assert.deepEqual(reader.ticksAfter(leg, last, 10).map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [last + 1, null, null, null, null, undefined], [last + 2, 12, 13, 8, 9, T0 - 1],
+    [k(T0 + 1), null, null, null, null, undefined], [k(T0 + 1, 1), 14, 15, 10, 11, T0],
+  ]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [4, 3]);
+});
+
 test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   const store = openTickStore(':memory:');

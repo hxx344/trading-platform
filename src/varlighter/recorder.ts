@@ -312,6 +312,8 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
 
 interface LegState {
   read: (() => TopQuote | null) | null; ms: number; n: number; bid: number | null; ask: number | null; bidQty: number | null; askQty: number | null; at: number; seen: boolean;
+  /** 最后入缓冲的行所属的批号，用来识别尚未确认的同毫秒序号。 */
+  batch: number;
   /** 下一行之前要先记一条断点：这条腿刚开始录（进程启动、重新启用），或它前面有行没写进库。 */ gap: boolean;
 }
 
@@ -326,6 +328,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
   let ticks: TickRow[] = [], signals: SignalRow[] = [];
   // 下一批留在可补断点的缓冲中，直到写入端确认这一批。交易和行情入口从不等待 ACK。
   let inFlight: TickBatch | null = null;
+  let nextSeq = 1;
   let closing: Promise<void> | null = null, onSettled: (() => void) | undefined;
   /** 最近一次记下的「被挡」信号：配对 → 方向与原因、时刻。 */
   const lastBlocked = new Map<string, { key: string; t: number }>();
@@ -334,7 +337,10 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
     const needGap = new Set(knownLegs ?? missing.map(row => row[0]));
     if (!needGap.size) return;
     const cursors = new Map<string, number>();
-    for (const row of missing) if (needGap.has(row[0])) cursors.set(row[0], row[1]);
+    // 失败批次里的接收序号不能当作库尾。Var 保留原来源游标，由旧键去重。
+    for (const [key, k] of missing) {
+      if (needGap.has(key)) cursors.set(key, key.startsWith('var:') ? k : -1);
+    }
     const repaired: TickRow[] = [];
     for (const row of ticks) {
       const [key, k, bid] = row, previous = cursors.get(key);
@@ -360,10 +366,13 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
     ticks = repaired;
     for (const key of needGap) {
       const state = legs.get(key);
-      if (state) state.gap = true;
+      if (state) {
+        state.gap = true;
+        if (state.batch !== nextSeq && !key.startsWith('var:')) state.n = -1;
+      }
     }
   };
-  let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '', arcusRefsSent = '';
+  let logAt = -Infinity, clock = 0, closed = false, refsSent = '', arcusRefsSent = '';
   let workerError: string | null = null;
   let desiredEnabled = makeSink !== null && initialEnabled;
   let enabled = desiredEnabled;
@@ -431,9 +440,15 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
     typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && Math.abs(t - value) <= TICK_SRC_MAX_SKEW_MS ? value : null;
   function emit(key: string, state: LegState, t: number, bid: number | null, ask: number | null, bidQty: number | null = null, askQty: number | null = null, src: number | null = null): boolean {
     // 同一毫秒内按序号区分；时钟回拨时沿用上一条的毫秒，保证同一条腿的 k 单调递增。
-    if (state.seen && t <= state.ms) state.n++; else { state.ms = t; state.n = 0; }
+    const sameMs = state.seen && t <= state.ms;
+    // 在途的接收时间序号可能整批未落库。新缓冲先独立排位，写入端再接上真实库尾。
+    const pendingSequence = inFlight?.seq === state.batch;
+    const n = sameMs && (!pendingSequence || key.startsWith('var:')) ? state.n + 1 : 0;
+    if (n >= TICK_SEQ || ticks.length + (inFlight?.ticks.length ?? 0) >= maxPending) { stats.dropped++; state.gap = true; return false; }
+    if (!sameMs) state.ms = t;
+    state.n = n;
+    state.batch = nextSeq;
     state.seen = true;
-    if (state.n >= TICK_SEQ || ticks.length + (inFlight?.ticks.length ?? 0) >= maxPending) { stats.dropped++; state.gap = true; return false; }
     const bq = bid === null || ask === null ? null : qtyOrNull(bidQty);
     const aq = bid === null || ask === null ? null : qtyOrNull(askQty);
     // 交易所时间与调用方给的本机时刻 t 比较（不是回拨后沿用的 state.ms），断点行不带。
@@ -457,7 +472,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
 
   function postBuffered(): void {
     if (!sink || inFlight || (!ticks.length && !signals.length)) return;
-    const batch: TickBatch = { seq: ++seq, ticks, signals, freshTicks: true };
+    const batch: TickBatch = { seq: nextSeq++, ticks, signals, freshTicks: true };
     ticks = []; signals = []; inFlight = batch;
     let posted = false;
     try { posted = sink.post(batch); } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }
@@ -542,7 +557,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
         for (const key of [...legs.keys()]) if (!next.has(key)) legs.delete(key);
         for (const [key, read] of next) {
           const state = legs.get(key);
-          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, bid: null, ask: null, bidQty: null, askQty: null, at: -Infinity, seen: false, gap: true });
+          if (state) state.read = read; else legs.set(key, { read, ms: 0, n: 0, batch: nextSeq, bid: null, ask: null, bidQty: null, askQty: null, at: -Infinity, seen: false, gap: true });
         }
         stats.legs = legs.size;
       } catch { /* 录制不影响调用方 */ }

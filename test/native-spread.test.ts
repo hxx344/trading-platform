@@ -175,7 +175,9 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
   const lookup = (remoteId = 'external', source: 'rfq_id' | 'order_id' = 'rfq_id') => connector.query(binding, request, {
     ...options, expectedAssetClass: 'crypto', remoteId, varOrderIdentity: { source, [source]: remoteId },
   });
-  const legacy = (remoteId = 'external') => connector.query(binding, request, { ...options, expectedAssetClass: 'crypto', remoteId });
+  const legacy = (remoteId = 'external') => connector.query(binding, request, {
+    ...options, expectedAssetClass: 'crypto', remoteId, varCreateWindow: { from: h.clock.now - 5_000, to: h.clock.now + 5_000 },
+  });
   await assert.rejects(lookup(), readFailed);
   orders = q => q.has('rfq_id') ? { result: [] } : { error: 'incomplete' };
   await assert.rejects(lookup(), readFailed);
@@ -222,7 +224,8 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
   });
 
   await t.test('原号过滤的第二页、可选空编号与显式双编号均可结算，同页歧义拒绝', async () => {
-    const filled = { ...external, rfq_id: 'other-rfq', order_id: 'external', status: 'filled', filled_qty: '0.01', execution_price: '99000' };
+    const filled = { ...external, rfq_id: 'other-rfq', order_id: 'external', status: 'filled', filled_qty: '0.01', execution_price: '99000',
+      instrument_type: 'perpetual_future', settlement_asset: 'USDC', created_at: h.clock.now };
     for (const wrapped of [true, false]) {
       const offsets: number[] = [];
       orders = q => {
@@ -255,7 +258,27 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     orders = q => q.has('rfq_id') || q.has('order_id') ? [] : (q.get('offset') === '0' ? { result: [filled], total: 2 } : { result: [foreign], total: 2 });
     await assert.rejects(legacy(), readFailed);
     orders = q => q.has('rfq_id') ? [] : { orders: [filled], total: 1 };
+    await assert.rejects(legacy(), /编号字段仍有归属待核对/);
+    const archived = { ...foreign, id: 'external', created_at: new Date(h.clock.now - 86_400_000).toISOString() };
+    orders = q => {
+      const rows = q.has('rfq_id') ? [archived] : q.has('order_id') ? [filled] : [archived, filled];
+      return { orders: rows, total: rows.length };
+    };
     assert.deepEqual((await legacy())?.varOrderIdentity, { source: 'order_id', order_id: 'external', rfq_id: 'other-rfq' });
+    for (const invalidTime of [Math.floor(h.clock.now / 1_000), h.clock.now * 1_000, '4Z', '2026-02-30T00:00:00Z']) {
+      orders = () => ({ orders: [{ ...archived, created_at: invalidTime }, filled], total: 2 });
+      await assert.rejects(legacy(), /创建时间或单位无法核对/);
+    }
+    const allFields = { ...filled, rfq_id: 'external', id: 'external' };
+    orders = () => ({ orders: [allFields], total: 1 });
+    assert.deepEqual((await legacy())?.varOrderIdentity, { source: 'rfq_id', order_id: 'external', rfq_id: 'external', id: 'external' });
+    for (const partial of [{ created_at: undefined, updated_at: h.clock.now }, { created_at: Math.floor(h.clock.now / 1_000) },
+      { created_at: h.clock.now * 1_000 }, { side: undefined }, { qty: undefined }, { settlement_asset: undefined }]) {
+      orders = () => ({ orders: [{ ...allFields, ...partial }], total: 1 });
+      await assert.rejects(legacy(), readFailed);
+    }
+    orders = () => ({ orders: [allFields], total: 1 });
+    await assert.rejects(connector.query(binding, request, { ...options, remoteId: 'external', expectedAssetClass: 'crypto' }), /原操作的发送与受理时间/);
     const linked = { source: 'order_id' as const, order_id: 'external', rfq_id: 'other-rfq' };
     const byLink = () => connector.query(binding, request, { ...options, remoteId: 'external', varOrderIdentity: linked, expectedAssetClass: 'crypto' });
     orders = q => q.has('order_id') ? [] : q.has('rfq_id') ? [{ ...filled, order_id: undefined }] : {};
@@ -264,6 +287,31 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     await assert.rejects(byLink(), readFailed);
     orders = () => ({ orders: [{ ...external, order_id: 'shared' }, { ...external, rfq_id: 'another-rfq', order_id: 'shared' }], total: 2 });
     await assert.rejects(connector.account(binding, [symbol], options), readFailed);
+  });
+
+  await t.test('同页无关的坏编号不抹去已归属的成交，标的历史可以确认或增加累计量', async () => {
+    const observed = { ...external, rfq_id: undefined, order_id: 'external', status: 'canceled', filled_qty: '0.003', execution_price: '99000' };
+    const unrelated = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cleared' };
+    for (const exact of [[observed, unrelated], [unrelated, observed]]) {
+      for (const [fallback, status, quantity] of [
+        [[], 'fill-observed', '0.003'],
+        [[{ ...observed, filled_qty: -1 }], 'fill-observed', '0.003'],
+        [[{ ...observed, filled_qty: '0', execution_price: undefined }], 'fill-observed', '0.003'],
+        [[{ ...observed, execution_price: '98500' }], 'fill-observed', '0.003'],
+        [[observed], 'canceled', '0.003'],
+        [[{ ...observed, filled_qty: '0.006' }], 'canceled', '0.006'],
+      ] as const) {
+        orders = q => q.has('order_id') ? { orders: exact, total: 2 } : { orders: fallback, total: fallback.length };
+        reads.length = 0;
+        const found = await lookup('external', 'order_id');
+        assert.deepEqual([found?.status, found?.terminal, found?.filledQuantity, found?.averagePrice], [status, status === 'canceled', quantity, '99000']);
+        assert.deepEqual(reads, ['external', '0']);
+      }
+    }
+    orders = () => [observed, { ...observed, id: Number.MAX_SAFE_INTEGER + 1 }];
+    await assert.rejects(lookup('external', 'order_id'), readFailed);
+    orders = q => q.has('order_id') ? [unrelated] : [];
+    await assert.rejects(lookup('external', 'order_id'), readFailed);
   });
 
   await t.test('两份委托列表的 JSON 键顺序无关，行或值矛盾拒绝', async () => {
@@ -1622,21 +1670,31 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
     await ex.acknowledge(uId, randomUUID(), SESSION);
 
     forceUncertain = false;
-    await t.test('旧 unknown 首腿重启后经两次查空及缺量取消，按原号补证 3，只对冲 3', async () => {
-      const id = 'legacy-order', before = marketCalls, hedgeBefore = fakeBn.orders.size;
-      const original = { order_id: id, underlying: 'KAITO', side: 'buy', qty: '10', status: 'cancelled' };
-      receipt = () => original;
+    function reopenExecutor(afterMs: number) {
+      ex.close(); store.close();
+      now += afterMs; fakeBn.clock = now;
+      store = openStore(join(dir, 'executor.sqlite')); varConn = connect(); ex = start();
+      assert.equal(ex.acquire(), true);
+    }
+    async function acceptedLead(id: string, answer: Record<string, unknown>, legacy: boolean) {
+      positions.splice(0); fakeBn.net.set('KAITOUSDT', 0); history = () => [];
+      receipt = () => answer;
       const plan = await ex.nativePreview(leadTicket, SESSION);
       const jobId = ex.confirm(confirm(plan.id), SESSION).job.id;
       await ex.tickJobs();
-      assert.equal(ex.jobView(jobId).legs[0].operation?.remoteId, id);
-      assert.equal(ex.jobView(jobId).legs[0].operation?.state, 'open');
-      // The previous format had the accepted raw ID but no field provenance. Reopen the actual SQLite file.
-      store.db.prepare("UPDATE operations SET state='unknown', settled=0, json=json_remove(json_set(json,'$.state','unknown'),'$.varOrderIdentity') WHERE job_id=? AND leg=0").run(jobId);
-      ex.close(); store.close();
-      now += 121_000; fakeBn.clock = now;
-      store = openStore(join(dir, 'executor.sqlite')); varConn = connect(); ex = start();
-      assert.equal(ex.acquire(), true);
+      const op = ex.jobView(jobId).legs[0].operation;
+      assert.deepEqual([op?.remoteId, op?.venueStatus, op?.filledQuantity], [id, 'acknowledged', '0']);
+      if (legacy) {
+        store.db.prepare("UPDATE operations SET state='unknown', settled=0, json=json_remove(json_set(json,'$.state','unknown'),'$.varOrderIdentity') WHERE job_id=? AND leg=0").run(jobId);
+      }
+      reopenExecutor(121_000);
+      return jobId;
+    }
+    await t.test('旧 unknown 首腿重启后经两次查空及缺量取消，按原号补证 3，只对冲 3', async () => {
+      const id = 'legacy-order', before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      const original = { order_id: id, underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC',
+        created_at: now, side: 'buy', qty: '10', status: 'cancelled' };
+      const jobId = await acceptedLead(id, original, true);
       for (const response of [[], [], [original]]) {
         history = () => ({ orders: response, total: response.length });
         advance(6_000);
@@ -1647,10 +1705,74 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       }
       positions.splice(0, positions.length, { underlying: 'KAITO', qty: '3' });
       const resolved = { ...original, rfq_id: 'legacy-rfq', filled_qty: '3', execution_price: '70.12' };
-      history = q => q.has('rfq_id') ? [] : { orders: [resolved], total: 1 };
+      const archived = { ...original, order_id: 'older-order', rfq_id: id, id, created_at: original.created_at - 86_400_000, filled_qty: '0' };
+      history = q => {
+        const rows = q.has('rfq_id') ? [archived] : q.has('order_id') ? [resolved] : [archived, resolved];
+        return { orders: rows, total: rows.length };
+      };
       const job = await settle({ ex, advance } as Harness, jobId);
       assert.deepEqual([job.legs[0].operation?.remoteId, job.legs[0].filledQuantity, job.legs[1].filledQuantity], [id, '3', '3']);
       assert.deepEqual([marketCalls, fakeBn.orders.size, [...fakeBn.orders.values()].at(-1)?.origQty], [before + 1, hedgeBefore + 1, '3.000']);
+    });
+
+    await t.test('旧裸号不认领昨日或同窗的同名 RFQ，原订单证实取消零后解锁且零对冲', async () => {
+      const id = 'legacy-collision', at = now, before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      const jobId = await acceptedLead(id, { order_id: id }, true);
+      const common = { underlying: 'KAITO', settlement_asset: 'USDC', instrument_type: 'perpetual_future', side: 'buy', qty: '10' };
+      const foreign = { ...common, rfq_id: id, status: 'cleared', filled_qty: '10', execution_price: '70.12', created_at: at - 86_400_000, updated_at: at };
+      for (const created_at of [foreign.created_at, at]) {
+        history = q => q.has('order_id') ? [] : { orders: [{ ...foreign, created_at }], total: 1 };
+        await ex.tickJobs();
+        const job = ex.jobView(jobId);
+        assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity, fakeBn.orders.size],
+          [true, 'unknown', '0', '0', hedgeBefore]);
+      }
+      const original = { ...common, order_id: id, id, status: 'cancelled', filled_qty: '0', created_at: at };
+      history = q => {
+        const rows = q.has('rfq_id') ? [foreign] : q.has('order_id') ? [original] : [foreign, original];
+        return { orders: rows, total: rows.length };
+      };
+      const send = store.db.prepare("SELECT seq FROM events WHERE job_id=? AND type='operation-sent'").get(jobId)!;
+      store.db.prepare("UPDATE events SET type='old-event-without-receipt' WHERE seq=?").run(send.seq);
+      await ex.tickJobs();
+      assert.equal(ex.jobView(jobId).legs[0].operation?.state, 'unknown');
+      assert.equal(ex.jobView(jobId).locked, true);
+      store.db.prepare("UPDATE events SET type='operation-sent' WHERE seq=?").run(send.seq);
+      const job = await settle({ ex, advance } as Harness, jobId);
+      assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity, marketCalls, fakeBn.orders.size],
+        [false, 'canceled', '0', '0', before + 1, hedgeBefore]);
+    });
+
+    await t.test('数字负量的即时过期保号，坏页已知 3 落库后重启，干净标的历史结案且仅对冲一次', async () => {
+      const id = 'negative-receipt', before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      const original = { order_id: id, underlying: 'KAITO', side: 'buy', qty: '10', status: 'expired' };
+      const jobId = await acceptedLead(id, { ...original, filled_qty: -1 }, false);
+      const settledRow = { ...original, filled_qty: '3', execution_price: '70.12' };
+      const badRow = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cancelled' };
+      let fallbackReads = 0, fallback: Record<string, unknown>[] = [], exact: Record<string, unknown>[] = [settledRow, badRow];
+      history = q => {
+        if (q.has('order_id')) return { orders: exact, total: exact.length };
+        fallbackReads++;
+        return { orders: fallback, total: fallback.length };
+      };
+      positions.push({ underlying: 'KAITO', qty: '3' });
+      await ex.tickJobs();
+      const open = ex.jobView(jobId);
+      assert.deepEqual([open.locked, open.legs[0].operation?.remoteId, open.legs[0].operation?.venueStatus,
+        open.legs[0].operation?.verifiedWorking, open.legs[0].filledQuantity, fallbackReads], [true, id, 'fill-observed', false, '3', 0]);
+      assert.equal(fakeBn.orders.size, hedgeBefore + 1);
+      reopenExecutor(1_000);
+      // A stale zero after a restart cannot undo or finalize the confirmed three.
+      fallback = [{ ...original, filled_qty: '0' }];
+      await ex.tickJobs();
+      assert.equal(ex.jobView(jobId).legs[0].filledQuantity, '3');
+      assert.equal(ex.jobView(jobId).locked, true);
+      assert.ok(fallbackReads > 0);
+      exact = [{ ...settledRow, execution_price: '69.00' }];
+      fallback = [settledRow];
+      const job = await settle({ ex, advance } as Harness, jobId);
+      assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity,
+        marketCalls, fakeBn.orders.size, [...fakeBn.orders.values()].at(-1)?.origQty], [false, 'canceled', '3', '3', before + 1, hedgeBefore + 1, '3.000']);
     });
 
     for (const foreign of [false, true]) {
@@ -2185,10 +2307,11 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       { signal: ac.signal, beforeSend() {}, positionMode: 'one-way' },
     );
     assert.equal(coldQntAutoReduce.status, 'filled');
+    const receivedRfq = (remoteId: string) => ({ signal: ac.signal, remoteId, varOrderIdentity: { source: 'rfq_id' as const, rfq_id: remoteId } });
     const coldQueried = await coldConn.query(
       varBinding,
       { clientOrderId: 'pa1-intc-open-query-0', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false },
-      { signal: ac.signal, remoteId: [...ordersById.entries()].find(([, row]) => (row.instrument as { underlying?: string })?.underlying === 'INTC')?.[0] ?? 'rfq-iv-3', expectedAssetClass: 'equity' },
+      { ...receivedRfq([...ordersById.entries()].find(([, row]) => (row.instrument as { underlying?: string })?.underlying === 'INTC')?.[0] ?? 'rfq-iv-3'), expectedAssetClass: 'equity' },
     );
     assert.equal(coldQueried?.status, 'filled');
     statsMode = 'ok';
@@ -2236,7 +2359,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       status: 'cleared',
       updated_at: new Date(now).toISOString(),
     });
-    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-upper', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-upper-eq', expectedAssetClass: 'equity' }))?.status, 'filled');
+    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-upper', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { ...receivedRfq('rfq-upper-eq'), expectedAssetClass: 'equity' }))?.status, 'filled');
     ordersById.set('rfq-bad-crypto-kind', {
       rfq_id: 'rfq-bad-crypto-kind',
       instrument: { underlying: 'BTC', instrument_type: 'perpetual_future', settlement_asset: 'USDC', kind: 'equity' },
@@ -2248,7 +2371,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       updated_at: new Date(now).toISOString(),
     });
     await assert.rejects(
-      varConn.query(varBinding, { clientOrderId: 'r2-q-bad-crypto', symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-bad-crypto-kind', expectedAssetClass: 'crypto' }),
+      varConn.query(varBinding, { clientOrderId: 'r2-q-bad-crypto', symbol: 'BTCUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { ...receivedRfq('rfq-bad-crypto-kind'), expectedAssetClass: 'crypto' }),
       (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'read-failed' && /合约类型与请求不一致/.test(err.message),
     );
     ordersById.set('rfq-qnt-rwa', {
@@ -2262,10 +2385,10 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       updated_at: new Date(now).toISOString(),
     });
     await assert.rejects(
-      varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-cached', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-qnt-rwa' }),
+      varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-cached', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, receivedRfq('rfq-qnt-rwa')),
       (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'read-failed' && /合约类型与请求不一致/.test(err.message),
     );
-    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-override', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }))?.status, 'filled');
+    assert.equal((await varConn.query(varBinding, { clientOrderId: 'r2-q-qnt-override', symbol: 'QNTUSDT', side: 'buy', positionSide: 'long', quantity: '0.1', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { ...receivedRfq('rfq-qnt-rwa'), expectedAssetClass: 'equity' }))?.status, 'filled');
 
     const delistConn = createVariationalConnector({
       session,
@@ -2273,7 +2396,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       statsFetch: async () => new Response(JSON.stringify({ listings: [] }), { status: 200, headers: { 'content-type': 'application/json' } }),
       now: () => now,
     });
-    assert.equal((await delistConn.query(varBinding, { clientOrderId: 'r2-q-delist', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, { signal: ac.signal, remoteId: 'rfq-upper-eq' }))?.status, 'filled');
+    assert.equal((await delistConn.query(varBinding, { clientOrderId: 'r2-q-delist', symbol: 'INTCUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false }, receivedRfq('rfq-upper-eq')))?.status, 'filled');
 
     for (let i = positions.length - 1; i >= 0; i--) {
       if (positions[i]!.underlying === 'QNT') positions.splice(i, 1);
@@ -2282,7 +2405,7 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     const qntRow = ordersById.get('rfq-qnt-rwa')!;
     for (const invalid of ['commodity', 7, null, '', 'unexpected']) {
       qntRow.instrument = { underlying: 'QNT', instrument_type: 'perpetual_rwa_future', settlement_asset: 'USDC', kind: invalid };
-      await assert.rejects(varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
+      await assert.rejects(varConn.query(varBinding, qntRequest, { ...receivedRfq('rfq-qnt-rwa'), expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
       positions.push({ underlying: 'QNT', instrumentType: 'perpetual_rwa_future', kind: invalid, qty: '5' });
       if (invalid === 'commodity') {
         assert.deepEqual((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions, []);
@@ -2293,12 +2416,12 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     }
     for (const partial of [{ kind: 'crypto' }, { settlement_asset: 'USDT' }]) {
       qntRow.instrument = { underlying: 'QNT', ...partial };
-      await assert.rejects(varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
+      await assert.rejects(varConn.query(varBinding, qntRequest, { ...receivedRfq('rfq-qnt-rwa'), expectedAssetClass: 'equity' }), /合约类型与请求不一致/);
     }
     qntRow.instrument = { underlying: 'QNT' };
-    assert.equal((await varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa', expectedAssetClass: 'equity' }))?.status, 'filled');
+    assert.equal((await varConn.query(varBinding, qntRequest, { ...receivedRfq('rfq-qnt-rwa'), expectedAssetClass: 'equity' }))?.status, 'filled');
     qntRow.instrument = { underlying: 'QNT', instrument_type: 'perpetual_future', settlement_asset: 'USDC', kind: 'CRYPTO' };
-    assert.equal((await varConn.query(varBinding, qntRequest, { signal: ac.signal, remoteId: 'rfq-qnt-rwa' }))?.status, 'filled');
+    assert.equal((await varConn.query(varBinding, qntRequest, receivedRfq('rfq-qnt-rwa')))?.status, 'filled');
     positions.push({ underlying: 'QNT', instrumentType: 'perpetual_future', kind: 'CRYPTO', qty: '4' });
     assert.equal((await varConn.account(varBinding, ['QNTUSDT'], { signal: ac.signal })).positions[0]?.quantity, '4');
     positions.pop();

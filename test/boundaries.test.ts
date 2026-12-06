@@ -32,6 +32,12 @@ test('委托回报：身份、超额成交、终态与均价不一致都不能�
   assert.throws(() => parseOrderReport({ ...report, filledQuantity: '1.5' }, request), contractCode('report_overfill'));
   assert.throws(() => parseOrderReport({ ...report, terminal: false }, request), contractCode('report_terminal'));
   assert.throws(() => parseOrderReport({ ...report, status: 'acknowledged', terminal: false }, request), contractCode('report_fill'));
+  const observed = { ...report, status: 'fill-observed', terminal: false, varOrderIdentity: { source: 'order_id', order_id: report.remoteId } };
+  assert.equal(parseOrderReport(observed, request, report.remoteId).filledQuantity, report.filledQuantity);
+  assert.throws(() => parseOrderReport(observed, request), contractCode('report_fill'));
+  assert.throws(() => parseOrderReport({ ...observed, varOrderIdentity: undefined }, request, report.remoteId), contractCode('report_fill'));
+  assert.throws(() => parseOrderReport({ ...observed, filledQuantity: '0', averagePrice: null }, request, report.remoteId), contractCode('report_fill'));
+  assert.throws(() => parseOrderReport({ ...observed, terminal: true }, request, report.remoteId), contractCode('report_terminal'));
   assert.throws(() => parseOrderReport({ ...report, averagePrice: null }, request), contractCode('report_price'));
   assert.throws(() => parseOrderReport({ ...report, extra: 1 }, request), contractCode('unknown_field'));
 });

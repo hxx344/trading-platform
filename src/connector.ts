@@ -70,8 +70,8 @@ export interface OrderRequest {
   reduceOnly: boolean;
 }
 
-/** acknowledged means the venue assigned an ID; the working state and any fills still need an order report. */
-export type OrderStatus = 'acknowledged' | 'new' | 'partially-filled' | 'filled' | 'canceled' | 'rejected' | 'expired';
+/** acknowledged proves acceptance. fill-observed proves cumulative fills while the order state still needs reconciliation. */
+export type OrderStatus = 'acknowledged' | 'fill-observed' | 'new' | 'partially-filled' | 'filled' | 'canceled' | 'rejected' | 'expired';
 export interface OrderReport {
   clientOrderId: string;
   remoteId: string;
@@ -96,7 +96,7 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
     quantity: decimalField(raw.quantity, '委托数量'),
     filledQuantity: decimalField(raw.filledQuantity, '成交数量', 'nonnegative'),
     averagePrice: raw.averagePrice === null ? null : decimalField(raw.averagePrice, '成交均价'),
-    status: oneOf(raw.status, ['acknowledged', 'new', 'partially-filled', 'filled', 'canceled', 'rejected', 'expired'] as const, '委托状态'),
+    status: oneOf(raw.status, ['acknowledged', 'fill-observed', 'new', 'partially-filled', 'filled', 'canceled', 'rejected', 'expired'] as const, '委托状态'),
     terminal: typeof raw.terminal === 'boolean' ? raw.terminal : reject('report_shape', '委托终态标记无效', 502),
     updatedAt: integer(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, '委托更新时间'),
   };
@@ -108,6 +108,7 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   if ((matchClientOrderId && report.clientOrderId !== request.clientOrderId) || report.side !== request.side || cmp(report.quantity, request.quantity) !== 0) reject('report_identity', '委托回报的身份或数量与本操作不一致', 409);
   if (cmp(report.filledQuantity, report.quantity) > 0) reject('report_overfill', '委托回报成交数量超过委托数量', 409);
   if (report.status === 'acknowledged' && cmp(report.filledQuantity, '0') !== 0) reject('report_fill', '仅有订单受理编号的回报不能确认成交', 502);
+  if (report.status === 'fill-observed' && (expectedRemoteId === null || !report.varOrderIdentity || report.filledQuantity === '0')) reject('report_fill', '待核对的成交下限需要已归属的原号和正成交量', 502);
   if (report.terminal !== ['filled', 'canceled', 'rejected', 'expired'].includes(report.status)) reject('report_terminal', '委托终态与状态不一致', 502);
   if ((report.averagePrice === null) !== (cmp(report.filledQuantity, '0') === 0)) reject('report_price', '成交均价与成交数量不一致', 502);
   return report;
@@ -197,6 +198,10 @@ export interface OrderLookupOptions extends CallOptions {
   /** A known venue ID is the lookup/cancel target. The returned order must still match the original client ID. */
   remoteId?: string | null;
   varOrderIdentity?: VarOrderIdentity;
+  /** Original local send-to-receipt interval with clock tolerance, for older Variational rows without a typed ID. */
+  varCreateWindow?: { from: number; to: number };
+  /** A newly observed fill on an incomplete page must reach the ledger before another network read. */
+  varPersistedFill?: Pick<OrderReport, 'filledQuantity' | 'averagePrice'>;
   expectedAssetClass?: 'crypto' | 'equity';
 }
 

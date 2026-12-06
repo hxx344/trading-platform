@@ -495,6 +495,50 @@ test('A-5 之前导入的库没有 fill_cache：服务打开时补表，成交�
 
 const TOKEN = 'asset-access-token-0005';
 const SESSION = 'asset-session-value-0005';
+test('持仓 HTTP 在 Binance 冷读期间从共享刷新返回 OKX，待完成的期权保留采样状态', async t => {
+  const hold = deferred(), reads: string[] = [];
+  const w = world(t, { sources: okxSources, positions: { waitMs: 100, cycle: null, read: async (account, id) => {
+    reads.push(account.exchange + '/' + id);
+    if (['um', 'pm-um', 'options'].includes(id)) await hold.promise;
+    return id === 'options' || id === 'SWAP' ? held('2') : [];
+  } } });
+  await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
+  await w.store.connect(okx);
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, views: { asset: w.store } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const login = await fetch(base + '/login?token=' + TOKEN, { redirect: 'manual' });
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const get = async (query: string) => {
+      const reply = await fetch(base + '/api/asset/positions?' + query, { headers: { cookie } });
+      assert.equal(reply.status, 200);
+      return await reply.json() as HubPositions;
+    };
+    await get('exchange=binance&wait=0');
+    const [all, filtered] = await Promise.all([get('wait=1'), get('exchange=okx&wait=1')]);
+    assert.deepEqual(filtered.exchanges.map(item => item.id), ['okx']);
+    for (const report of [all, filtered]) {
+      const swap = scopeOf(report, 'okx', 'SWAP');
+      assert.deepEqual([swap.status, swap.positions[0]?.quantity, swap.fetchedAt], ['live', '2', new Date(NOW).toISOString()]);
+    }
+    const pending = scopeOf(all, 'binance', 'options');
+    assert.deepEqual([pending.status, pending.refreshing, pending.fetchedAt], ['loading', true, null]);
+    hold.resolve();
+    const late = scopeOf(await get('exchange=binance&wait=1'), 'binance', 'options');
+    assert.deepEqual([late.status, late.positions[0]?.quantity], ['live', '2']);
+    assert.equal(reads.length, 7);
+    assert.equal(new Set(reads).size, 7);
+  } finally {
+    hold.resolve();
+    await w.store.positions({ wait: true });
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    h.dispose();
+  }
+});
+
 test('接口：GET /api/asset/positions 与 /api/asset/fills 的参数校验、404、503，回应不含凭据', async t => {
   const w = world(t, { positions: { read: async () => held() }, fills: { read: async () => [], fills: async () => [] } });
   await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });

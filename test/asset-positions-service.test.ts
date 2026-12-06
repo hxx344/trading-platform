@@ -507,6 +507,67 @@ test('peek keeps a cycle summary only while it matches the held size and entry, 
   assert.notEqual((await um()).generation, first.generation, 'a replaced credential changes the generation');
 });
 
+test('冷启动的慢币安期权不会把其他交易所的持仓挤出十二秒快照窗口', async t => {
+  for (const eapiMs of [0, 10_000]) await t.test(`EAPI ${eapiMs} ms`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at });
+    const f = fixture();
+    await f.save();
+    await f.save('owner', 'okx', { exchange: 'okx', apiKey: 'fixture', apiSecret: 'fixture', passphrase: 'fixture' });
+    const elapsed = () => Date.now() - at;
+    const times = new Map<string, { start: number; end?: number }>();
+    let active = 0, peak = 0, calls = 0;
+    const service = createPositionsService({ ttl: 60_000, read: async (account, id, signal) => {
+      const key = account.exchange + '/' + id;
+      calls++;
+      const timing: { start: number; end?: number } = { start: elapsed() };
+      times.set(key, timing);
+      peak = Math.max(peak, ++active);
+      const delay = id === 'um' || id === 'pm-um' ? 10_000 : id === 'options' ? eapiMs : id === 'SWAP' ? 3_000 : 0;
+      if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay));
+      active--; timing.end = elapsed();
+      signal.throwIfAborted();
+      return id === 'SWAP' || id === 'options' ? sample : [];
+    } });
+    const db = () => f.database;
+    try {
+      const daily = service.refreshForSnapshot(db, f.unseal).then(() => ({ at: elapsed(), scopes: service.peek(f.database) }));
+      const all = service.read(db, f.unseal, { wait: true });
+      const filtered = service.read(db, f.unseal, { exchange: 'okx', wait: true });
+      const ac = new AbortController();
+      const leaving = service.read(db, f.unseal, { wait: true, signal: ac.signal });
+      await flush(); ac.abort(); await leaving;
+      for (let second = 1; second <= 13; second++) { t.mock.timers.tick(1_000); await flush(); }
+      const [capture, full, okx] = await Promise.all([daily, all, filtered]);
+      t.diagnostic('入队 0 ms，截止 12000 ms，各范围的开始/结束与实际返回 ' + JSON.stringify({
+        reads: Object.fromEntries(times), daily: capture.at, all: Date.parse(full.generatedAt) - at, okx: Date.parse(okx.generatedAt) - at,
+      }));
+      assert.equal(peak, 3);
+      assert.equal(calls, 7, '每日采样、全部与单所等待者共用每个范围的首次读取');
+      assert.equal(times.size, 7);
+      assert.ok(capture.at <= 12_000 && Date.parse(full.generatedAt) - at <= 12_000);
+      const fast = times.get('okx/SWAP')!;
+      assert.ok(fast.end! <= 12_000, 'OKX 读取在共同截止前完成，实际 ' + fast.end);
+      const fetchedAt = new Date(at + fast.end!).toISOString();
+      const saved = capture.scopes.find(item => item.exchange === 'okx' && item.scope === 'SWAP')!;
+      assert.deepEqual([saved.status, saved.fetchedAt, saved.positions[0]?.quantity], ['live', fetchedAt, sample[0]!.quantity]);
+      for (const report of [full, okx]) {
+        const swap = scope(report, 'okx', 'default', 'SWAP');
+        assert.deepEqual([swap.status, swap.fetchedAt, swap.positions[0]?.quantity], ['live', fetchedAt, sample[0]!.quantity]);
+      }
+      if (times.get('binance/options')!.end! > capture.at) {
+        const absent = capture.scopes.find(item => item.scope === 'options')!;
+        assert.deepEqual([absent.status, absent.fetchedAt, absent.positions], ['stale', '', []]);
+        const loading = scope(full, 'binance', 'default', 'options');
+        assert.deepEqual([loading.status, loading.fetchedAt, loading.refreshing], ['loading', null, true]);
+        assert.equal(capture.at, 12_000);
+        assert.equal(Date.parse(full.generatedAt) - at, 12_000);
+      }
+      const late = await service.read(db, f.unseal, { exchange: 'binance', wait: true });
+      assert.deepEqual(scope(late, 'binance', 'default', 'options').positions[0]?.quantity, sample[0]!.quantity);
+    } finally { service.close(); f.database.close(); }
+  });
+});
+
 test('单交易所过滤不触发也不驱逐其他已配置交易所缓存，wait=true 冷启动一次拿到最新持仓且不因超 TTL 重刷', async t => {
   const f = fixture(); t.after(() => f.database.close());
   await f.save('owner', 'binance', credential);

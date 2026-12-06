@@ -89,6 +89,7 @@ export class WickHedger {
   /** Per-symbol single-flight queue to serialize partial fills, hedges & unwind legs. */
   private readonly queues = new Map<string, Promise<void>>();
   private inFlightCount = 0;
+  private verifiedAccount: Promise<void> | null = null;
 
   constructor(deps: HedgerDeps) {
     this.binance = deps.binance;
@@ -106,6 +107,21 @@ export class WickHedger {
 
   activeInFlightCount(): number {
     return this.inFlightCount;
+  }
+
+  // Each service generation has its own connector and immutable credentials. Failed reads may be retried.
+  verifyBinanceAccount(symbol: string, signal: AbortSignal): Promise<void> {
+    if (!this.verifiedAccount) {
+      const snapshot = this.binance.accountBalance
+        ? this.binance.accountBalance(this.binanceBinding, { signal })
+        : this.binance.account(this.binanceBinding, [symbol], { signal });
+      this.verifiedAccount = snapshot.then(row => {
+        if (row.venue !== 'binance' || row.accountId !== this.binanceBinding.accountId) {
+          throw new Error('Binance 签名读取的账户与接针账本绑定不一致');
+        }
+      }).catch(error => { this.verifiedAccount = null; throw error; });
+    }
+    return this.verifiedAccount;
   }
 
   /** Enqueue one Aster catch fill event onto the symbol's single-flight hedge queue. */
@@ -147,6 +163,7 @@ export class WickHedger {
         continue;
       }
 
+      await this.verifyBinanceAccount(hedge.symbol, signal);
       const orderReq = this.reconstructOrderRequest(hedge, pos);
       const outcome = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true);
       if (outcome.settled) {
@@ -227,8 +244,9 @@ export class WickHedger {
       closedAt: ['filled', 'canceled', 'expired', 'rejected'].includes(fill.status) ? at : null,
     });
     this.store.upsertOrder(observed);
+    if (fill.mode === 'live') await this.verifyBinanceAccount(fill.symbol, signal);
     const claimed = this.store.tx(() => {
-      const delta = this.store.claimOrderFill(observed, fill.filledQty, fill.avgPrice, reportAt);
+      const delta = this.store.claimOrderFill(observed, observed.filledQty, observed.avgPrice, observed.reportAt ?? reportAt);
       if (!delta) return null;
       const existing = observed.positionId ? this.store.getPosition(observed.positionId) :
         this.store.listActivePositions(fill.mode).find(p => p.symbol === fill.symbol && p.direction === direction && (p.status === 'hedging' || p.status === 'hedged'));
@@ -528,6 +546,7 @@ export class WickHedger {
 
     let rules: { tickSize: string; qtyStep: string; minQty: string; maxQty: string; maxMarketQty: string; minNotional: string };
     try {
+      if (mode === 'live') await this.verifyBinanceAccount(symbol, signal);
       rules = await this.resolveStepRules(symbol, signal);
     } catch (error) {
       return {
@@ -535,7 +554,7 @@ export class WickHedger {
         filledQty: '0',
         avgPrice: null,
         remainingQty: targetQty,
-        attentionReason: `无法获取 Binance 合约规则：${sanitizeErrorText(error)}`,
+        attentionReason: `无法核实 Binance 账户或合约规则：${sanitizeErrorText(error)}`,
       };
     }
 

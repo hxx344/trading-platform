@@ -192,6 +192,8 @@ export interface WickOrderRecord {
   accountedNotional?: string | null;
   accountedAt?: number | null;
   reportAt?: number | null;
+  /** Exchange time of the latest credible order state, including reports without a fill price. */
+  statusAt?: number | null;
   orderType?: 'GTX' | 'IOC' | 'MARKET' | null;
   avgPrice: string | null;
   anchorPrice: string;

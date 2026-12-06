@@ -4875,7 +4875,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (time >= nextCheckpoint) {
             nextCheckpoint = time + WAL_CHECKPOINT_MS;
             if (!liveTrader?.isBusy() && !scalpTrader?.isBusy()) {
-              try { store.checkpointPassive(); } catch (error) { log(`varlighter: WAL 检查点失败：${message(error)}`); }
+              background('WAL 检查点', async () => { await store.checkpointInBackground(); });
             }
           }
           if (time >= nextTelemetryFlush && !scalpTrader?.isBusy()) {

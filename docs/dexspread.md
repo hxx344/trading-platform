@@ -1625,6 +1625,8 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 
 同机验证发现，仅改用普通推荐的价格投影仍可能超过 Lighter 私有回执等待时间。调整共享价格投影时，影响普通推荐与自适应两条路径；回滚同步恢复 `liveRecommendationSamples` 的原实现。验证须覆盖原抽稀时刻、各时段、两档深度及空值、含 Var 的旧表历史，以及首次查询、缓存命中和到期刷新。
 
+**同盘 WAL 检查点（R3，回滚版本 v0.195.0）**。55,000 余页积压时，空闲调度中的同步 `PASSIVE` 会延后接下来的公有行情和私有成交回执。文件库的检查点沿用 30 秒、实盘与剥头皮均空闲的启动条件，由后台线程单次执行，最多一个在途。线程只打开既有文件并启用 SQLite `query_only`，业务表写入仍由原引擎负责。锁争用或线程退出后，保留 WAL 的已提交帧，后续空闲周期再尝试；正常停服等待在途任务收尾。回滚时恢复原同步检查点并重启 DEX，继续使用原 SQLite 文件与 WAL。
+
 - **配置持久化**：状态键 `arbConfig` 存 `ArbConfig`（默认 `enabled: false`、`pairs: []`、`openMode: 'parallel_ioc'`、`clipUsd: 500`、`maxPairNotionalUsd: 2_000`、`maxClipsPerPair: 3`、`clipCooldownSec: 3`、`clipStepBps: 1.5`、`minIocSlippageBps: 10`、`maxIocSlippageBps: 35`、`minEntryBps: 6`、`maxEntryBps: 80`、`minExitBps: -6`、`maxExitBps: 1`、`fundingWeight: 0.5`、`maxFundingTiltBps: 2.5`、`requireGrowthMode: true`、`refreshSec: 300`，配对上限 `ARB_MAX_PAIRS = 50`）。
 - **公式与滞后平滑**：`computeAdaptiveParams` 按当前 `RegimeStats`（不足 `minSamples` 时回退全局 `allStats`）与实盘遥测（`summarizeArbTelemetry`）计算：成本底线 `costFloor = cost / 2 + feeRt + 4 * effSlip + minNetBps`；统计目标取 `max(0.6 * dev95 + 0.4 * dev90 - cost / 2, 1.8 * sigma)` 并叠加单腿率（`> 15%` 加 `3 bps`）与负净利惩罚（封顶 `6 bps`）；按估算持有时长 `expHoldH = clamp(halfLifeMin / 60 * 1.5, 0.25, 8)` 倾斜资金费方向，逆资金费达 `-0.5 bps/h` 时最大持仓缩至 `0.65×`；快回归（`halfLifeMin <= 45` 且日穿越 `>= 4`）使用负值过冲平仓；依据 `1k` 盘口冲击与单腿率向下缩量 `clipUsd`，低于 `Math.max(15, ceil(minQuote * 1.2))` 时拦截。同状态重算时通过 EMA 平滑滞后（入场 `2.5 bps`、出场 `1.0 bps`、滑点 `5.0 bps`）防抖动；`commitLiveSettings`、`rebuildPairs`、`updateSettings` 与 `updateArbConfig` 时清空 `arbSnapshots` 缓存。
 

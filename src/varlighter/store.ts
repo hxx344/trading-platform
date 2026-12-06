@@ -4,6 +4,7 @@
 // 不再写也不改：旧样本按配对键映射后与新表合并读出，旧持仓与成交在首次启动时一次性复制到新表（同一事务，带完成标记）。
 // 回退到 v0.87.0 时旧版本照常读写旧表，升级后新开的模拟盘记录在回退版本里看不到（docs/dexspread.md 第 9 节）。
 import { DatabaseSync } from 'node:sqlite';
+import { checkpointFile, passiveCheckpoint } from './checkpoint-worker.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { SAMPLE_FIELDS, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type PriceSample, type Regime, type Sample } from './model.ts';
 import { upgradePosition, type ClosedTrade, type LegFees, type Position } from './strategy.ts';
@@ -1060,8 +1061,13 @@ export function openVarLighterStore(file: string) {
       });
     },
     checkpointPassive(): { busy: number; log: number; checkpointed: number } {
-      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy: number; log: number; checkpointed: number } | undefined;
-      return { busy: row?.busy ?? 0, log: row?.log ?? 0, checkpointed: row?.checkpointed ?? 0 };
+      return passiveCheckpoint(db);
+    },
+    async checkpointInBackground() {
+      const location = db.location();
+      if (location) return checkpointFile(location);
+      const start = performance.now(), result = passiveCheckpoint(db);
+      return { ...result, sqliteMs: performance.now() - start };
     },
     close(): void { db.close(); },
   };

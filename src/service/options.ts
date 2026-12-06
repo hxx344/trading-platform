@@ -201,13 +201,15 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
       return engine.createPlan({ operation: value.operation as 'open' | 'close', ...(qty ? { quantity: qty } : {}), ...(strategy ? { mode: strategy } : {}), ...(value.hedgeRatioPct === undefined ? {} : { hedgeRatioPct: value.hedgeRatioPct as number }) });
     },
     start: async (body: unknown, subject?: string) => {
-      const value = exactKeys(body, ['planId', 'requestId', 'confirmLive'], ['minNetIncomeUsd', 'maxNetCostUsd']);
+      const value = exactKeys(body, ['planId', 'requestId', 'confirmLive'], ['minNetIncomeUsd', 'maxNetCostUsd', 'execution']);
       if (typeof value.planId !== 'string' || !/^[0-9a-f]{32}$/.test(value.planId)) reject('invalid_value', 'planId 无效');
       if (typeof value.requestId !== 'string' || !/^[\w-]{8,80}$/.test(value.requestId)) reject('invalid_value', 'requestId 无效');
       if (typeof value.confirmLive !== 'boolean') reject('invalid_value', 'confirmLive 须为 true / false');
+      if (value.execution !== undefined && value.execution !== 'taker') reject('invalid_value', 'execution 只能是 taker');
       const min = usd(value.minNetIncomeUsd, '最低净收入'), max = usd(value.maxNetCostUsd, '最高净支出');
-      const input = { planId: value.planId as string, requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(min === undefined ? {} : { minNetIncomeUsd: min }), ...(max === undefined ? {} : { maxNetCostUsd: max }) };
-      return run('task-start', input.requestId, subject, [input.planId, input.confirmLive, min, max],
+      const input = { planId: value.planId as string, requestId: value.requestId as string, confirmLive: value.confirmLive as boolean, ...(min === undefined ? {} : { minNetIncomeUsd: min }), ...(max === undefined ? {} : { maxNetCostUsd: max }), ...(value.execution === 'taker' ? { execution: 'taker' as const } : {}) };
+      // The execution joins the intent only when asked for, so requests recorded before the field existed still match.
+      return run('task-start', input.requestId, subject, [input.planId, input.confirmLive, min, max, ...(input.execution ? [input.execution] : [])],
         editor => editor ? engine.startTask(input, { editor }) : engine.startTask(input));
     },
     stop: (taskId: string, body: unknown, subject?: string) => {

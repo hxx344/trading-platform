@@ -555,6 +555,124 @@ test('期权 IOC 兜底：兜底等待期间停止不发 IOC；兜底前读不�
 });
 
 /** Friday 2026-11-13 21:00 UTC (the default opening time), plus offsetMs. */
+const farSide = (s: Setup, leg: { symbol: string; side: 'Buy' | 'Sell' }): number => {
+  const quote = s.fake.quote(leg.symbol);
+  return leg.side === 'Buy' ? Math.floor(Number(quote.ask1Price) / 5) * 5 : Math.ceil(Number(quote.bid1Price) / 5) * 5;
+};
+
+test('期权对手价立即成交：计划带对手价估算，确认后每腿只发一张 IOC（先买后卖），默认限制取对手价估算，请求编号幂等', async () => {
+  const s = setup();
+  try {
+    const plan = await s.engine.createPlan({ operation: 'open' });
+    const taker = plan.taker!;
+    assert.deepEqual(taker.prices, Object.fromEntries(plan.legs.map(leg => [leg.symbol, farSide(s, leg)])));
+    assert.deepEqual(taker.thin, []);
+    assert.ok(taker.estimatedGrossUsd < plan.estimatedGrossUsd && taker.estimatedNetUsd < plan.estimatedNetUsd);
+    assert.equal(taker.minNetIncomeUsd, taker.estimatedNetUsd);
+    assert.equal(Math.abs(taker.estimatedGrossUsd - plan.legs.reduce((sum, leg) => sum + (leg.side === 'Sell' ? 1 : -1) * taker.prices[leg.symbol]! * Number(leg.qty), 0)) < 1e-6, true);
+    const request = { planId: plan.planId, requestId: 'req-taker-0001', confirmLive: true, execution: 'taker' as const };
+    const started = await s.engine.startTask(request);
+    await finished(s, started.taskId);
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    assert.equal(task.execution, 'taker');
+    assert.equal(task.minNetIncomeUsd, taker.minNetIncomeUsd);
+    // One create per leg, on the task's own links, each at the far side of the book; nothing followed or re-sent.
+    const orders = [...s.fake.orders.values()];
+    assert.equal(s.fake.creates, plan.legs.length);
+    assert.deepEqual(orders.map(order => order.link).sort(), [...task.links].sort());
+    assert.ok(orders.every(order => order.status === 'Filled' && order.price === String(taker.prices[order.symbol])));
+    assert.ok(s.fake.calls.filter(call => call.path === '/v5/order/create').every(call => call.body?.timeInForce === 'IOC'));
+    const sides = s.fake.calls.filter(call => call.path === '/v5/order/create').map(call => call.body?.side);
+    assert.ok(sides.lastIndexOf('Buy') < sides.indexOf('Sell'), '买入腿先于卖出腿');
+    assert.ok(task.links.every(link => s.engine.state().journal[link]?.kind === 'ioc' && s.engine.state().journal[link]?.terminal));
+    for (const leg of plan.legs) assert.equal(s.engine.state().tracked.sizes[`${leg.symbol}|${leg.side}`], leg.qty);
+    // The same request answers with the same task; the same id without the execution is a different request.
+    assert.equal((await s.engine.startTask(request)).taskId, started.taskId);
+    await assert.rejects(s.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0001', confirmLive: true }), refused('request_reused'));
+    assert.equal(s.fake.creates, plan.legs.length);
+  } finally { s.dispose(); }
+});
+
+test('期权对手价立即成交：不勾选时任务不带标记、仍按被动价；平仓计划没有对手价估算、带 execution 被拒；执行方式非法被拒', async () => {
+  const s = setup();
+  try {
+    const { plan, started } = await open(s);
+    await finished(s, started.taskId);
+    const opened = s.engine.state().tasks[started.taskId]!;
+    assert.equal(opened.status, 'completed', opened.error ?? '');
+    assert.equal(opened.execution, undefined);
+    assert.equal(opened.minNetIncomeUsd, plan.minNetIncomeUsd);
+    assert.ok(opened.links.every(link => s.engine.state().journal[link]?.kind === undefined));
+    const closing = await s.engine.createPlan({ operation: 'close' });
+    assert.equal(closing.taker, undefined);
+    const creates = s.fake.creates;
+    await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-0002', confirmLive: true, execution: 'taker' }), refused('execution'));
+    await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-0003', confirmLive: true, execution: 'market' as 'taker' }), refused('execution'));
+    assert.equal(s.fake.creates, creates);
+    assert.equal(Object.keys(s.engine.state().tasks).length, 1);
+  } finally { s.dispose(); }
+});
+
+test('期权对手价立即成交：IOC 只成交一半时任务部分成交、卖腿不下、不补单；IOC 完全没成交时任务失败', async () => {
+  const half = setup();
+  half.fake.iocMode = 'partial';
+  try {
+    const plan = await half.engine.createPlan({ operation: 'open' });
+    const started = await half.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0004', confirmLive: true, execution: 'taker' });
+    await finished(half, started.taskId);
+    const task = half.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'partial');
+    assert.match(task.error ?? '', /对手价 IOC 只成交 0\.5 \/ 1，其余已撤销、不补单/);
+    assert.match(task.error ?? '', /买入腿未全部成交，卖出腿未下单/);
+    const buys = plan.legs.filter(leg => leg.side === 'Buy');
+    assert.equal(half.fake.creates, buys.length);
+    assert.ok([...half.fake.orders.values()].every(order => order.side === 'Buy' && order.status === 'PartiallyFilledCanceled'));
+    for (const leg of buys) assert.equal(half.engine.state().tracked.sizes[`${leg.symbol}|Buy`], '0.5');
+  } finally { half.dispose(); }
+
+  const none = setup();
+  none.fake.iocMode = 'rest';
+  try {
+    const plan = await none.engine.createPlan({ operation: 'open' });
+    const started = await none.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0005', confirmLive: true, execution: 'taker' });
+    await finished(none, started.taskId);
+    const task = none.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'failed');
+    assert.match(task.error ?? '', /对手价 IOC 只成交 0 \/ 1/);
+    assert.equal(none.fake.creates, plan.legs.filter(leg => leg.side === 'Buy').length);
+    assert.deepEqual(none.engine.state().tracked.sizes, {});
+  } finally { none.dispose(); }
+});
+
+test('期权对手价立即成交：受理前按当前对手价核对净价限制，超出时不受理、不下单，计划仍可用更宽的限制提交；第一档数量不足时标出', async () => {
+  const s = setup();
+  try {
+    const plan = await s.engine.createPlan({ operation: 'open' });
+    // The passive estimate as the limit: the far side of the book cannot meet it.
+    await assert.rejects(s.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0006', confirmLive: true, execution: 'taker', minNetIncomeUsd: plan.estimatedNetUsd }), refused('taker_limit'));
+    // The book moved against the plan after it was made: the default (far-side) limit no longer holds either.
+    const sell = plan.legs.find(leg => leg.side === 'Sell')!;
+    s.fake.shifts.set(sell.symbol, -60);
+    await assert.rejects(s.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0007', confirmLive: true, execution: 'taker' }), refused('taker_limit'));
+    assert.equal(s.fake.creates, 0);
+    assert.deepEqual(s.engine.state().tasks, {});
+    assert.deepEqual(s.engine.state().journal, {});
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0008', confirmLive: true, execution: 'taker', minNetIncomeUsd: plan.taker!.estimatedNetUsd - 500 });
+    await finished(s, started.taskId);
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    assert.equal([...s.fake.orders.values()].find(order => order.symbol === sell.symbol)!.price, String(farSide(s, sell)));
+  } finally { s.dispose(); }
+
+  // The fake's first level holds 5 BTC: a 6 BTC leg is marked thin on every leg.
+  const thin = setup({ maxRiskUsd: 5_000_000, maxMarginUsd: 5_000_000 });
+  try {
+    const plan = await thin.engine.createPlan({ operation: 'open', quantity: '6' });
+    assert.deepEqual([...plan.taker!.thin].sort(), plan.legs.map(leg => leg.symbol).sort());
+  } finally { thin.dispose(); }
+});
+
 const OPENING = (offsetMs = 0) => Date.UTC(2026, 10, 13, 21) + offsetMs;
 const AUTO = (enabled: boolean, windowSeconds = 60): AutoOpenSettings => ({ enabled, hourUtc: 21, minuteUtc: 0, windowSeconds });
 
@@ -1347,6 +1465,7 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
     assert.equal((await post(wired!, '/api/options/plans', { operation: 'open', extra: 1 })).status, 400);
     assert.equal((await post(wired!, '/api/options/plans', { operation: 'close', quantity: '1' })).status, 400);
     assert.equal((await post(wired!, '/api/options/tasks', { planId: 'x', requestId: 'req-http-0001', confirmLive: true })).status, 400);
+    assert.equal((await post(wired!, '/api/options/tasks', { planId: 'a'.repeat(32), requestId: 'req-http-0002', confirmLive: true, execution: 'market' })).status, 400);
     assert.equal((await post(wired!, '/api/options/tasks/0123456789abcdef/stop', {})).status, 409);
     assert.equal((await get(wired!, '/api/options/unknown')).status, 404);
     assert.equal((await post(wired!, '/api/options/auto-open', { enabled: 'yes' })).status, 400);

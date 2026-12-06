@@ -20,6 +20,12 @@
       "port": 4746
     },
     {
+      "name": "options-ai-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-options-ai.ts", "--port", "4743"],
+      "port": 4743
+    },
+    {
       "name": "aster-wick-setup-preview",
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-aster-wick.ts", "--port", "4740", "--setup"],

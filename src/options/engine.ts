@@ -15,7 +15,7 @@ import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type O
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type PerpInstrument, type PlanHedge } from './hedge.ts';
 import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
-import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, type OrderOutcome, type OrderStatus } from './orders.ts';
+import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
@@ -74,10 +74,18 @@ export interface PlanLeg { symbol: string; side: Side; qty: string; expiry: numb
 interface NetLeg extends PlanLeg { priceBound: number; feePriceCeiling?: number }
 export interface FeeContext { index: number; feeRate: number; feeCapPct: number }
 export interface CustomRiskLimits { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean }
+/** The same legs taken at the far side of the book (ask 1 for a buy, bid 1 for a sell, rounded like an IOC). */
+export interface PlanTaker {
+  prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; minNetIncomeUsd: number;
+  /** Legs whose first level holds less than the leg's quantity: the IOC would fill only in part. */
+  thin: string[];
+}
 export interface Plan {
   planId: string; operation: Operation; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
+  /** A manual opening only: the estimate when every leg is sent once as an IOC at the far side of the book. */
+  taker?: PlanTaker;
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full (hedge.ts). */
   hedge?: PlanHedge;
   /** AI proposal opening (ai_custom): source proposal id and conservative risk metadata. */
@@ -108,6 +116,8 @@ export interface Task {
   hedge?: Hedge;
   /** Source AI proposal id when opened from the AI 提案 tab; absent in older documents. */
   aiProposalId?: string;
+  /** Confirmed as「对手价立即成交」: each leg is one IOC at the far side of the book, never followed or re-sent. */
+  execution?: 'taker';
 }
 export interface JournalEntry {
   taskId: string; symbol: string; side: Side; qty: string; reduceOnly: boolean; tick: string;
@@ -178,7 +188,7 @@ export interface PlanRequest {
   customLegs?: readonly CustomLegInput[];
   customLimits?: CustomRiskLimits;
 }
-export interface TaskRequest { planId: string; requestId: string; confirmLive: boolean; minNetIncomeUsd?: number; maxNetCostUsd?: number }
+export interface TaskRequest { planId: string; requestId: string; confirmLive: boolean; minNetIncomeUsd?: number; maxNetCostUsd?: number; execution?: 'taker' }
 
 const conflict = (code: string, message: string): never => { throw new ContractError(409, code, message); };
 const invalid = (code: string, message: string): never => { throw new ContractError(400, code, message); };
@@ -353,6 +363,27 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const price = roundToTick(side === 'Buy' ? row.bid : row.ask, row.tick);
     if (price === null) return conflict('no_book', `${symbol} 盘口价低于最小价格步长`);
     return { symbol, side, qty: decimal(qty), expiry: row.expiry, strike: row.strike, optionType: row.optionType, referencePrice: Number(price) };
+  }
+
+  /** The price an IOC for this leg would carry now (orders.ts iocOrder), and whether the first level covers the quantity. */
+  function takerQuote(leg: PlanLeg): { price: number; thin: boolean } | null {
+    const row = rowOf(leg.symbol);
+    if (!row) return null;
+    const price = toTick(leg.side === 'Buy' ? row.ask : row.bid, row.tick, leg.side === 'Buy' ? 'down' : 'up');
+    if (price === null) return null;
+    const size = leg.side === 'Buy' ? row.askSize : row.bidSize;
+    return { price: Number(price), thin: !(size >= Number(leg.qty)) };
+  }
+  function takerEstimate(legs: readonly PlanLeg[], context: FeeContext): PlanTaker | undefined {
+    const prices: Record<string, number> = {}, thin: string[] = [];
+    for (const leg of legs) {
+      const quote = takerQuote(leg);
+      if (!quote) return undefined;
+      prices[leg.symbol] = quote.price;
+      if (quote.thin) thin.push(leg.symbol);
+    }
+    const { gross, fee, net } = netEstimate(Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, referencePrice: prices[leg.symbol]!, priceBound: prices[leg.symbol]! }])), context);
+    return { prices, estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, minNetIncomeUsd: net, thin };
   }
 
   function instrumentFingerprint(legs: readonly PlanLeg[]): string {
@@ -803,12 +834,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const context = feeContext();
       const bounds = Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }]));
       const { gross, fee, net } = netEstimate(bounds, context);
+      const taker = request.operation === 'open' ? takerEstimate(legs, context) : undefined;
       const created = now();
       if (signalDay && signalDay !== m50SignalDay(created)) conflict('signal_changed', 'M50 信号日已变化，请重新核对当天方案。');
       const plan: Plan = {
         planId: newId(), operation: request.operation, mode, createdAt: created, expiresAt: created + PLAN_TTL_MS, legs,
         estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, estimatedMarginUsd: margin, unboundedLoss: unbounded,
         minNetIncomeUsd: request.operation === 'open' ? net : null, maxNetCostUsd: request.operation === 'close' ? -net : null,
+        ...(taker ? { taker } : {}),
         ...(hedge ? { hedge } : {}),
         ...(proposalId ? { proposalId } : {}),
         ...(riskType ? { riskType } : {}),
@@ -821,10 +854,33 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     });
   }
 
+  /**
+   * Before a taker task is admitted: every leg at the far side of the book as it stands now must meet the net limit and
+   * the risk and margin limits together. Each IOC is still reserved one by one when sent; this refuses up front the
+   * case where the buys would fill and the sells then be held back. Nothing is saved or sent on a refusal.
+   */
+  function takerPreflight(task: Task): void {
+    const prices: Record<string, number> = {}, proposed = structuredClone(task.netLegs);
+    for (const leg of Object.values(task.legs)) {
+      const quote = takerQuote(leg);
+      if (!quote) return conflict('taker_limit', `${leg.symbol} 没有可用的对手价，请重新生成计划`);
+      prices[leg.symbol] = quote.price;
+      const bound = proposed[leg.symbol]!;
+      bound.priceBound = leg.side === 'Buy' ? Math.max(quote.price, bound.priceBound) : Math.min(quote.price, bound.priceBound);
+      bound.feePriceCeiling = Math.max(quote.price, bound.referencePrice);
+    }
+    const { net } = netEstimate(proposed, task.feeContext);
+    if (net < task.minNetIncomeUsd! - EPSILON) conflict('taker_limit', `按当前对手价估算净收入 ${net.toFixed(4)} USD，低于最低净收入 ${task.minNetIncomeUsd}，未下单；请重新生成计划或调低限制`);
+    let refusal: string | null = null;
+    try { proposedRisk(task, prices); } catch (error) { refusal = describe(error); }
+    if (refusal !== null) conflict('taker_limit', `按当前对手价：${refusal}，未下单`);
+  }
+
   const taskResponse = (task: Task) => ({ taskId: task.id, status: task.status, operation: task.type, planId: task.planId });
 
   async function startTask(request: TaskRequest, { scheduled = false, revision = scheduleRevision, editor }: { scheduled?: boolean; revision?: number; editor?: DomainRequestEditor } = {}) {
-    const fingerprint = sortedJson([request.planId, request.requestId, request.confirmLive, request.minNetIncomeUsd ?? null, request.maxNetCostUsd ?? null]);
+    // The execution is appended only when asked for: a retry of a request accepted before this field existed still matches.
+    const fingerprint = sortedJson([request.planId, request.requestId, request.confirmLive, request.minNetIncomeUsd ?? null, request.maxNetCostUsd ?? null, ...(request.execution ? [request.execution] : [])]);
     for (const task of Object.values(state.tasks)) {
       if (task.requestId !== request.requestId) continue;
       if (task.fingerprint !== fingerprint) conflict('request_reused', '这个请求编号已用于不同的参数');
@@ -832,12 +888,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
     if (Object.values(state.tasks).some(task => task.planId === request.planId)) conflict('plan_used', '这个计划已经执行过，请用原请求编号重试');
     if (request.confirmLive !== true) invalid('confirm_required', '下实盘订单需要明确确认');
+    if (request.execution !== undefined && request.execution !== 'taker') invalid('execution', '执行方式无效');
+    if (request.execution && scheduled) invalid('execution', '定时开仓不支持对手价立即成交');
     return admitted(async () => {
       const saved = plans.get(request.planId);
       if (!saved) return conflict('plan_missing', '交易计划不存在或已过期，请重新生成');
       validatePlan(saved);
       const plan = saved.plan;
       if ((plan.operation === 'open' && request.maxNetCostUsd !== undefined) || (plan.operation === 'close' && request.minNetIncomeUsd !== undefined)) invalid('net_limit_mismatch', '净价限制与计划方向不符');
+      const taker = request.execution === 'taker' ? plan.taker : undefined;
+      if (request.execution === 'taker' && (plan.operation !== 'open' || !taker)) invalid('execution', '这个计划不支持对手价立即成交');
       let risk: Task['risk'] = null;
       let openingBaseline: PmBaseline | null = null;
       if (plan.operation === 'open') {
@@ -904,20 +964,23 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         legs: Object.fromEntries(plan.legs.map(leg => [leg.symbol, { ...leg, chainPrice: leg.referencePrice }])),
         // Not the workbench's ic- prefix: its recovery after a roll-back must not take these fills for its own.
         links: plan.legs.map((_, index) => `tpo-${plan.operation === 'close' ? 'close-' : ''}${id}-${index}`),
-        netLegs: Object.fromEntries(plan.legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }])), feeContext: saved.feeContext,
-        minNetIncomeUsd: plan.operation === 'open' ? request.minNetIncomeUsd ?? plan.minNetIncomeUsd : null,
+        // Taker: the limit starts from the far-side prices the confirmation showed, not the passive ones.
+        netLegs: Object.fromEntries(plan.legs.map(leg => [leg.symbol, taker ? { ...leg, referencePrice: taker.prices[leg.symbol]!, priceBound: taker.prices[leg.symbol]! } : { ...leg, priceBound: leg.referencePrice }])), feeContext: saved.feeContext,
+        minNetIncomeUsd: plan.operation === 'open' ? request.minNetIncomeUsd ?? (taker ?? plan).minNetIncomeUsd : null,
         maxNetCostUsd: plan.operation === 'close' ? request.maxNetCostUsd ?? plan.maxNetCostUsd : null,
         netBlocked: false, reserved: null, risk, riskBlocked: false,
         openingGroup: plan.operation === 'close' ? state.tracked.groupId : null, strategyStatus: plan.operation === 'open' ? 'open' : null,
         closedAt: null, closeReason: null, closureEvidence: {}, error: null, notified: [],
         ...(scheduled ? { scheduled: true } : {}),
         ...(plan.proposalId ? { aiProposalId: plan.proposalId } : {}),
+        ...(taker ? { execution: 'taker' as const } : {}),
         ...(plan.hedge ? { hedge: {
           ratioPct: plan.hedge.ratioPct, symbol: HEDGE_SYMBOL, side: plan.hedge.side, link: `tph-${id}`, status: 'pending' as const,
           optionQty: null, targetQty: null, heldQty: null, orderQty: null, price: null, orderId: '', filledQty: '0', avgPrice: null,
           message: null, createdAt: null, lastPossibleSendAt: null, updatedAt: accepted,
         } } : {}),
       };
+      if (taker) takerPreflight(task);
       state.tasks[id] = task;
       if (plan.operation === 'open') state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
@@ -1580,6 +1643,27 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }).finally(() => awaitingFirstSend.delete(link));
   }
 
+  /** 「对手价立即成交」: the leg is one IOC at the far side of the book on its own link, reserved like every price; never followed or re-sent. */
+  async function takerLeg(task: Task, leg: PlanLeg, link: string): Promise<OrderOutcome> {
+    checkStop(task);
+    const row = rowOf(leg.symbol);
+    if (!row) throw new Error(`合约 ${leg.symbol} 已不在最新行情里`);
+    if (state.journal[link]) throw new Error('订单编号已用过，只能核对不能重发');
+    const created = now();
+    state.journal[link] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: leg.qty, reduceOnly: false, tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created, kind: 'ioc' };
+    save(); // The intent is durable before the order can exist.
+    awaitingFirstSend.add(link);
+    const outcome = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly: false, tick: row.tick }, {
+      checkStop: () => checkStop(task),
+      checkPrice: price => reservePrice(task, link, leg.symbol, price),
+      transmitted: () => transmitted(link), seen: id => orderSeen(link, id),
+      record: item => recordOrder(link, item),
+      sleep, log, label: '对手价 IOC',
+    }).finally(() => awaitingFirstSend.delete(link));
+    if (outcome.status === 'filled' || outcome.message) return outcome;
+    return { ...outcome, message: outcome.terminal ? `${leg.symbol} 对手价 IOC 只成交 ${outcome.filledQty} / ${leg.qty}，其余已撤销、不补单` : `${leg.symbol} 对手价 IOC 的结果未确认` };
+  }
+
   /**
    * The workbench's _market_fallback for an opening leg whose order ended partly filled or unfilled: after a short delay
    * the original is read again without cancelling (a late fill counts first), and only a terminal one's remainder, if it
@@ -1845,7 +1929,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         // selling the wings, so a stop, a limit or a timeout can never leave a short leg without its wing. A sell goes
         // out only when every buy filled in full; a short strangle (sells only) or its closing (buys only) is one round.
         const indexed = legs.map((leg, index) => ({ leg, link: task.links[index]!, index }));
-        const round = (side: 'Buy' | 'Sell') => Promise.allSettled(indexed.filter(item => item.leg.side === side).map(item => legWithFallback(task, item.leg, item.link, item.index)));
+        const round = (side: 'Buy' | 'Sell') => Promise.allSettled(indexed.filter(item => item.leg.side === side).map(item => task.execution === 'taker' ? takerLeg(task, item.leg, item.link) : legWithFallback(task, item.leg, item.link, item.index)));
         const results = await round('Buy');
         const errors: string[] = [];
         if (results.every(result => result.status === 'fulfilled' && result.value.status === 'filled')) results.push(...await round('Sell'));

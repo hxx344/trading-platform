@@ -1418,6 +1418,11 @@ test('只读令牌：MEV 的 rpcHost/executor/owner/operator/fault/hash 全部�
 
 test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quotes=0&limit= 服务端裁剪与 400 校验', async () => {
   clock.now = Date.UTC(2026, 10, 19);
+  const publicSignal = {
+    id: 's1', pairKey: 'BTC-binance-bybit', base: 'BTC', quoteCurrency: 'USDT',
+    long: { exchange: 'binance', symbol: 'BTCUSDT' }, short: { exchange: 'bybit', symbol: 'BTCUSDT' },
+    grossSpreadPercent: 1, referenceBuyPrice: 100, referenceSellPrice: 101, observedAt: clock.now, expiresAt: clock.now + 10_000,
+  };
   const s = await start({
     extra: {
       monitor: {
@@ -1436,7 +1441,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
           opportunities: () => ({
             status: 'live',
             quotes: [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }],
-            signals: [{ id: 's1', base: 'BTC', spotTransfer: { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 } }, { id: 's2', base: 'ETH' }],
+            signals: [{ ...publicSignal, spotTransfer: { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 } }, { id: 's2', base: 'ETH' }],
             crossexFilter: { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 },
           }),
         }),
@@ -1461,7 +1466,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.deepEqual(oppBody.signals.map(sig => sig.id), ['s1']);
     assert.equal(oppBody.totalSignals, 2);
     assert.equal(Object.hasOwn(oppBody, 'crossexFilter'), false);
-    assert.equal(Object.hasOwn(oppBody.signals[0]!, 'spotTransfer'), false);
+    assert.deepEqual(oppBody.signals[0], publicSignal);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=2')).status, 400);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?limit=999')).status, 400);
 
@@ -1472,7 +1477,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.equal(fullOppBody.quotes.length, 2);
     assert.equal(fullOppBody.signals.length, 2);
     assert.equal(Object.hasOwn(fullOppBody, 'crossexFilter'), false);
-    assert.equal(Object.hasOwn(fullOppBody.signals[0]!, 'spotTransfer'), false);
+    assert.deepEqual(fullOppBody.signals[0], publicSignal);
     const page = await fetch(s.base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie: s.cookie } });
     const pageBody = await page.json() as { crossexFilter: unknown; signals: { spotTransfer?: unknown }[] };
     assert.deepEqual(pageBody.crossexFilter, { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });

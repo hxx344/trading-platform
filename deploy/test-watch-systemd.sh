@@ -12,7 +12,8 @@ repository=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 service=main-watch
 units=(main-watch.service main-watch.timer main-watch-heartbeat.service)
 override=/run/systemd/system/main-watch-heartbeat.service.d/ci-listen.conf
-[[ ! -e $override && ! -L $override ]] || exit 1
+timer_override=/run/systemd/system/main-watch.timer.d/ci-repair.conf
+for path in "$override" "$timer_override"; do [[ ! -e $path && ! -L $path ]] || exit 1; done
 for target in /opt/main-watch /etc/main-watch /var/lib/main-watch "${units[@]/#//etc/systemd/system/}" /usr/local/bin/main-watch; do
   [[ ! -e $target && ! -L $target ]] || { echo "Refusing to replace an existing fixture target: $target" >&2; exit 1; }
 done
@@ -26,7 +27,7 @@ cleanup() {
   if ((result)); then journalctl -u main-watch.service -u main-watch-heartbeat.service -u main-watch.timer --no-pager -n 60 || true; fi
   [[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null || true
   [[ -z $release_pid ]] || kill "$release_pid" 2>/dev/null || true
-  rm -f -- "$override"
+  rm -f -- "$override" "$timer_override"
   systemctl disable --now main-watch.timer main-watch-heartbeat.service >/dev/null 2>&1 || true
   rm -f "${units[@]/#//etc/systemd/system/}" /usr/local/bin/main-watch
   rm -rf /opt/main-watch /etc/main-watch /var/lib/main-watch /var/lib/private/main-watch
@@ -228,14 +229,25 @@ fi
 
 echo '== a broken deployment is repaired instead of skipped'
 # Only the last systemd round is unhealthy: files and permissions match again before the rerun.
+# Keep the timer active as on a healthy install, but do not let a scheduled start overwrite the injected failure.
+systemctl stop main-watch.timer main-watch.service
+mkdir -p -- "${timer_override%/*}"
+printf '[Timer]\nOnBootSec=\nOnUnitActiveSec=\nOnActiveSec=1d\n' > "$timer_override"
+systemctl daemon-reload
+systemctl start main-watch.timer
+systemctl is-enabled --quiet main-watch.timer
+systemctl is-active --quiet main-watch.timer
 chmod 700 /etc/main-watch
-systemctl start main-watch.service || true
-[[ $(systemctl show --property=Result --value main-watch.service) != success ]]
+if systemctl start main-watch.service; then echo 'Unreadable configuration unexpectedly passed' >&2; exit 1; fi
+[[ $(systemctl show --property=Result --value main-watch.service) == exit-code ]]
+[[ $(systemctl show --property=ExecMainStatus --value main-watch.service) == 2 ]]
 chmod 750 /etc/main-watch
 bash "${installer[@]}" | tee "$fixture/repair.log"
 if grep -q '跳过部署' "$fixture/repair.log"; then echo 'Broken deployment was skipped' >&2; exit 1; fi
 [[ $(stat -c '%U:%G %a' /etc/main-watch) == "root:$service 750" ]]
 [[ $(systemctl show --property=Result --value main-watch.service) == success ]]
+rm -- "$timer_override"
+systemctl daemon-reload
 
 echo '== management command and uninstall'
 /usr/local/bin/main-watch check

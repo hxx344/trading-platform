@@ -17,7 +17,7 @@ import { ContractError } from '../src/contracts.ts';
 import { calculateExchangeSpread, validateExchangeQuote } from '../src/vendor/exchange-comparison.mjs';
 import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import {
-  buildVariationalRefreshCookie, extractVariationalAddress, parseVariationalFunding, parseVariationalMark,
+  buildVariationalRefreshCookie, extractVariationalAddress, isVariationalPath, parseVariationalFunding, parseVariationalMark,
   parseVariationalOilQuote, parseVariationalSetCookies, readVariationalAuthenticatedMarks, refreshVariationalToken,
   requestVariational, validateVariationalLlToken, variationalTokenExpiry,
 } from '../src/vendor/variational-market.mjs';
@@ -332,6 +332,39 @@ test('传输：白名单外的地址、请求头与请求体不启动子进程�
 });
 
 const testPython = process.platform === 'win32' ? 'python' : 'python3';
+test('Variational 委托分页的大偏移在 JS、传输和 Python 三层都只接受安全十进制整数', {
+  skip: spawnSync(testPython, ['--version']).status !== 0 && '本机没有 Python 3',
+}, async () => {
+  const cases = [['100000', true], ['999999999999999', true], ['1000000000000000', false], ['-1', false], ['1e6', false], ['01', false]] as const;
+  const origin = 'https://omni.variational.io/api';
+  const spawn = fakeSpawn(child => { child.stdout.end(JSON.stringify({ status: 200, headers: {}, body: '' })); child.emit('close', 0); });
+  const fetcher = createVariationalFetch({ spawnImpl: spawn.spawnImpl });
+  const headers = { Accept: 'application/json', Cookie: `vr-token=${fakeVariationalToken(T0 + DAY)}` };
+  const urls: string[] = [];
+  for (const [offset, allowed] of cases) {
+    const path = `/orders/v2?underlying=BTC&order_by=created_at&order=asc&limit=50&offset=${offset}`;
+    assert.equal(isVariationalPath(path), allowed);
+    urls.push(origin + path);
+    const response = fetcher(origin + path, { method: 'GET', headers, redirect: 'error' });
+    if (allowed) assert.equal((await response).status, 200);
+    else await assert.rejects(response, /不支持的 Variational 数据请求/);
+  }
+  const script = `
+import json, runpy, sys
+check = runpy.run_path(sys.argv[1], run_name="helper")["resolve_allowed_url"]
+valid = []
+for url in json.load(sys.stdin):
+    try:
+        valid.append(check(url) == ("GET", False))
+    except ValueError:
+        valid.append(False)
+print(json.dumps(valid))
+`;
+  const run = spawnSync(testPython, ['-I', '-B', '-c', script, VARIATIONAL_HELPER], { input: JSON.stringify(urls), encoding: 'utf8', timeout: 10_000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), cases.map(([, allowed]) => allowed));
+});
+
 test('传输脚本：真实子进程把直接和 urllib 包装的套接字超时映射为专用退出码，普通故障仍保留原分类', {
   skip: spawnSync(testPython, ['--version']).status !== 0 && '本机没有 Python 3',
 }, async () => {

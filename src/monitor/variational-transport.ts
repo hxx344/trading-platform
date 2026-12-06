@@ -48,7 +48,7 @@ function resolveAllowedPath(pathWithQuery: string): { method: 'GET' | 'POST'; pa
       else if (k === 'status' || k === 'order_by') { if (!STATUS_WORD.test(v)) return null; }
       else if (k === 'order') { if (v !== 'asc' && v !== 'desc') return null; }
       else if (k === 'limit') { if (!/^(?:[1-9]\d?|100)$/.test(v)) return null; }
-      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,4})$/.test(v)) return null; }
+      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,14})$/.test(v)) return null; }
       else return null;
     }
     return { method: 'GET', path: pathWithQuery, isPublicFunding: false };

@@ -5,6 +5,7 @@
 import { bandEdge, cmp, decimal, floorToStep, fromUnits, isZero, units } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
 import type { Row } from './client.ts';
+import type { HedgeReconciliation } from './hedge-evidence.ts';
 import type { OptionType } from './market.ts';
 import type { Side } from './strategy.ts';
 
@@ -28,6 +29,7 @@ export interface Hedge {
   optionQty: string | null; targetQty: string | null; heldQty: string | null;
   orderQty: string | null; price: string | null; orderId: string; filledQty: string; avgPrice: string | null;
   evidence?: HedgeEvidence;
+  reconciliation?: HedgeReconciliation;
   message: string | null;
   /** The sizing remark (只补差额), kept apart so it survives the wording shown while the order is unconfirmed. */
   note?: string | null;
@@ -91,95 +93,49 @@ export function hedgePrice(ticker: Row, side: Side, tick: string): string | null
 }
 
 const TERMINAL = new Set(['Filled', 'Cancelled', 'Rejected', 'PartiallyFilledCanceled', 'Deactivated']);
+export const isHedgeTerminal = (order: Row): boolean => TERMINAL.has(String(order.orderStatus));
 type SentHedge = Pick<Hedge, 'link' | 'side' | 'orderQty' | 'orderId'>;
 interface PerpOrderEvidence { kind: 'order' | 'unquantified' | 'conflict'; orderId: string; filledQty?: string }
 
-/** Empty when omitted, null when present in an unusable format. */
-function venueOrderId(row: Row): string | null {
-  if (row.orderId == null) return '';
-  if (typeof row.orderId !== 'string') return null;
-  return row.orderId.trim() ? row.orderId : '';
+export function venueOrderId(row: Row): string {
+  return typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '';
 }
 
-/** A linked order can prove a cumulative lower bound before its status or the rest of the page can be trusted. */
+export function reportedQuantity(value: unknown, sign: 'positive' | 'nonnegative'): string | null {
+  try { return decimal(value, sign); } catch { return null; }
+}
+
+/** Check positive contradictions against the durable intent even when another column is missing or malformed. */
 export function perpOrderEvidence(order: Row, hedge: SentHedge): PerpOrderEvidence | null {
-  if (order.orderLinkId !== hedge.link) return null;
-  const conflict: PerpOrderEvidence = { kind: 'conflict', orderId: '' };
-  if ((order.symbol && order.symbol !== HEDGE_SYMBOL) || (order.side && order.side !== hedge.side)) return conflict;
-  const reportedId = venueOrderId(order);
-  if (reportedId === null || (reportedId && hedge.orderId && reportedId !== hedge.orderId)) return conflict;
-  const orderId = order.symbol === HEDGE_SYMBOL ? reportedId : '';
-  try {
-    const requested = order.qty == null || order.qty === '' ? null : decimal(order.qty, 'positive');
-    const filledQty = order.cumExecQty == null || order.cumExecQty === '' ? null : decimal(order.cumExecQty, 'nonnegative');
-    if (requested && hedge.orderQty && cmp(requested, hedge.orderQty) !== 0) return conflict;
-    const reportsFill = order.orderStatus === 'Filled' || order.orderStatus === 'PartiallyFilled' || order.orderStatus === 'PartiallyFilledCanceled';
-    if (order.symbol !== HEDGE_SYMBOL || order.side !== hedge.side || !requested || !hedge.orderQty || filledQty === null) {
-      return { kind: reportsFill || (filledQty !== null && !isZero(filledQty)) ? 'unquantified' : 'order', orderId };
-    }
-    if (cmp(filledQty, requested) > 0) return { kind: 'conflict', orderId };
-    if (reportsFill && isZero(filledQty)) return { kind: 'unquantified', orderId };
-    return { kind: 'order', orderId, filledQty };
-  } catch { return conflict; }
+  const id = venueOrderId(order);
+  if (order.orderLinkId !== hedge.link) {
+    if (!id || id !== hedge.orderId) return null;
+    if (typeof order.orderLinkId === 'string' && order.orderLinkId.trim()) return { kind: 'conflict', orderId: '' };
+  }
+  if ((order.symbol && order.symbol !== HEDGE_SYMBOL) || (order.side && order.side !== hedge.side)
+    || (id && hedge.orderId && id !== hedge.orderId)) return { kind: 'conflict', orderId: '' };
+  const orderId = order.symbol === HEDGE_SYMBOL ? id : '';
+  const requested = reportedQuantity(order.qty, 'positive'), filledQty = reportedQuantity(order.cumExecQty, 'nonnegative');
+  if (hedge.orderQty && ((requested && cmp(requested, hedge.orderQty) !== 0) || (filledQty && cmp(filledQty, hedge.orderQty) > 0))) return { kind: 'conflict', orderId };
+  const reportsFill = ['Filled', 'PartiallyFilled', 'PartiallyFilledCanceled'].includes(String(order.orderStatus));
+  if (order.symbol !== HEDGE_SYMBOL || order.side !== hedge.side || !requested || !hedge.orderQty || filledQty === null || (reportsFill && isZero(filledQty))) {
+    return { kind: reportsFill || (filledQty !== null && !isZero(filledQty)) ? 'unquantified' : 'order', orderId };
+  }
+  return { kind: 'order', orderId, filledQty };
 }
 
 /** The order read back, checked against what was sent. */
 export function perpOutcome(order: Row, hedge: SentHedge & Pick<Hedge, 'filledQty' | 'evidence'>): { terminal: boolean; status: HedgeStatus; filledQty: string; orderId: string; avgPrice: string | null } {
   const report = perpOrderEvidence(order, hedge);
-  if (report?.kind !== 'order' || !report.orderId || report.filledQty === undefined || hedge.orderQty === null) throw new Error('永续订单核对返回的编号、数量或方向与下单不一致');
+  if (order.orderLinkId !== hedge.link || report?.kind !== 'order' || !report.orderId || report.filledQty === undefined || hedge.orderQty === null) throw new Error('永续订单核对返回的编号、数量或方向与下单不一致');
   const { orderId, filledQty: filled } = report;
-  const terminal = TERMINAL.has(String(order.orderStatus)), full = cmp(filled, hedge.orderQty) === 0;
+  const terminal = isHedgeTerminal(order), full = cmp(filled, hedge.orderQty) === 0;
   const unquantified = hedge.evidence === 'unquantified' || (hedge.evidence === 'execution' && isZero(hedge.filledQty));
   if (hedge.evidence === 'conflict' || cmp(filled, hedge.filledQty) < 0 || (unquantified && !full)) throw new Error('永续订单与已见委托或成交证据冲突');
   if (order.orderStatus === 'Filled' && !full) throw new Error('已成交永续订单的累计成交数量不完整');
   let avgPrice: string | null = null;
   try { avgPrice = isZero(filled) ? null : decimal(order.avgPrice, 'positive'); } catch { avgPrice = null; }
   return { terminal, status: !terminal ? 'unknown' : full ? 'filled' : isZero(filled) ? 'unfilled' : 'partial', filledQty: filled, orderId, avgPrice };
-}
-
-/** Each completed page supplies a lower bound before fetching the next cursor. Overlapping pages count a fill once. */
-export function hedgeExecutionPages(hedge: Hedge, observe: (kind: HedgeEvidence, id: string, filled: string) => void) {
-  const quantities = new Map<string, bigint>();
-  const requested = hedge.orderQty === null ? 0n : units(hedge.orderQty);
-  let total = 0n, largestWithoutId = 0n;
-  return (rows: Row[]) => {
-    let kind: HedgeEvidence | undefined, id = hedge.orderId;
-    for (const row of rows) {
-      if (row.orderLinkId !== hedge.link) continue;
-      kind ??= 'order';
-      if ((row.symbol && row.symbol !== HEDGE_SYMBOL) || (row.side && row.side !== hedge.side)) continue;
-      const trade = row.execType === 'Trade' || row.execType === 'BlockTrade';
-      if (row.symbol !== HEDGE_SYMBOL || row.side !== hedge.side) {
-        if (trade && kind !== 'conflict') kind = 'unquantified';
-        continue;
-      }
-      const orderId = venueOrderId(row);
-      if (orderId === null || (id && orderId && id !== orderId)) { kind = 'conflict'; continue; }
-      id ||= orderId;
-      if (!trade) continue;
-      if (kind === 'order') kind = 'execution';
-      // The link, contract, side and execution id identify this fill even if the venue omits its order id.
-      let qty: bigint;
-      try { qty = units(decimal(row.execQty, 'positive')); } catch {
-        if (kind !== 'conflict') kind = 'unquantified';
-        continue;
-      }
-      if (qty > requested) { kind = 'conflict'; continue; }
-      if (typeof row.execId !== 'string' || !row.execId.trim()) {
-        // This fill may overlap the identified ones. Its own size is a floor, but adding it could count it twice.
-        if (qty > largestWithoutId) largestWithoutId = qty;
-        if (kind !== 'conflict') kind = 'unquantified';
-        continue;
-      }
-      const prior = quantities.get(row.execId);
-      if (prior === undefined) { quantities.set(row.execId, qty); total += qty; }
-      else if (qty !== prior) kind = 'conflict';
-    }
-    if (kind) {
-      if (total > requested) observe('conflict', id, hedge.filledQty);
-      else observe(kind, id, fromUnits(total > largestWithoutId ? total : largestWithoutId));
-    }
-  };
 }
 
 const SIDE_WORD: Record<Side, string> = { Buy: '买入开多', Sell: '卖出开空' };

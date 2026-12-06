@@ -45,24 +45,37 @@ export function assertWickReport(report: OpenOrderSummary | LimitOrderReport, or
   }
 }
 
-/** Monotonic merge of an order record so out-of-order HTTP/WS frames never regress terminal state or filledQty (P0-5). */
+/** Cumulative fills only grow. Status and its exchange time are selected together, independently of fill pricing. */
 export function mergeOrderMonotonic(
   existing: WickOrderRecord | null,
   incoming: Omit<WickOrderRecord, 'accountedQty'> & { accountedQty?: string },
 ): WickOrderRecord {
-  const eventAt = incoming.statusAt ?? incoming.reportAt ?? null;
+  const eventAt = incoming.statusAt === undefined ? incoming.reportAt ?? null : incoming.statusAt;
   if (!existing) return { ...incoming, accountedQty: incoming.accountedQty ?? '0', statusAt: eventAt };
   const growth = cmp(incoming.filledQty, existing.filledQty);
-  const lastStatusAt = existing.statusAt ?? existing.reportAt ?? null;
-  const credibleState = growth >= 0 && (eventAt === null || lastStatusAt === null || eventAt >= lastStatusAt);
+  const lastStatusAt = existing.statusAt === undefined ? existing.reportAt ?? null : existing.statusAt;
   const priorTerminal = isTerminalOrderStatus(existing.status);
-  let status = existing.status;
-  if (credibleState && (!priorTerminal || isTerminalOrderStatus(incoming.status))) {
-    status = existing.status === 'filled' ? 'filled' : incoming.status;
+  const terminal = isTerminalOrderStatus(incoming.status);
+  let status = existing.status, statusAt = lastStatusAt;
+  if (eventAt !== null && (lastStatusAt === null || eventAt > lastStatusAt)) {
+    // A newer report below the known fill cannot settle this order, but an older terminal cannot clear its contradiction.
+    status = growth < 0 ? 'unknown' : incoming.status;
+    statusAt = eventAt;
+  } else if (eventAt === lastStatusAt && growth >= 0) {
+    if (growth > 0 || existing.exchangeOrderId === null || existing.mode === 'shadow' || !terminal || status === incoming.status) {
+      status = incoming.status;
+    } else if (priorTerminal) {
+      status = 'unknown'; // Two different terminal dispositions at the same exchange time.
+    }
+    // At equal quantity/time an active observation blocks a contradictory terminal, in either arrival order.
+  } else if (growth > 0 && (priorTerminal || status === 'new')) {
+    status = 'unknown'; // An older report can raise the fill floor beyond a newer status's quantity.
+  } else if (eventAt === null && incoming.exchangeOrderId && priorTerminal && !terminal && growth >= 0) {
+    status = 'unknown'; // An undated open-order snapshot cannot certify which of the two states came last.
   }
-  // A terminal at a lower quantity cannot cover a later observed increase. Keep the remaining order actionable.
-  if (growth > 0 && priorTerminal && (!credibleState || !isTerminalOrderStatus(incoming.status))) status = 'unknown';
   const priced = incoming.avgPrice !== null;
+  const needsStatusCheck = !!existing.needsStatusCheck && !(eventAt !== null && (lastStatusAt === null || eventAt >= lastStatusAt)
+    && growth >= 0 && incoming.exchangeOrderId && incoming.status === status);
   const usePrice = growth > 0 || (growth === 0 && priced &&
     (existing.avgPrice === null || (incoming.reportAt ?? 0) >= (existing.reportAt ?? 0)));
   return {
@@ -71,11 +84,12 @@ export function mergeOrderMonotonic(
     filledQty: growth > 0 ? incoming.filledQty : existing.filledQty,
     avgPrice: usePrice ? incoming.avgPrice : existing.avgPrice,
     reportAt: usePrice ? (priced ? incoming.reportAt ?? null : null) : existing.reportAt,
-    statusAt: credibleState && eventAt !== null ? eventAt : lastStatusAt,
+    statusAt,
+    needsStatusCheck,
     status,
     positionId: incoming.positionId ?? existing.positionId,
     updatedAt: Math.max(existing.updatedAt, incoming.updatedAt),
-    closedAt: isTerminalOrderStatus(status) ? existing.closedAt ?? incoming.closedAt ?? incoming.updatedAt : null,
+    closedAt: !needsStatusCheck && isTerminalOrderStatus(status) ? existing.closedAt ?? incoming.closedAt ?? incoming.updatedAt : null,
   };
 }
 
@@ -87,7 +101,8 @@ export function recordWickOpenSnapshot(store: WickStore, open: OpenOrderSummary,
     ...current, exchangeOrderId: open.orderId, filledQty: open.filledQuantity, avgPrice: null, reportAt: null,
     statusAt: open.updateTime ?? null, status: open.status, updatedAt: at, closedAt: null,
   });
-  if (current.status !== merged.status || current.statusAt !== merged.statusAt || current.exchangeOrderId !== merged.exchangeOrderId ||
+  if (current.status !== merged.status || current.statusAt !== merged.statusAt || current.closedAt !== merged.closedAt ||
+      current.needsStatusCheck !== merged.needsStatusCheck || current.exchangeOrderId !== merged.exchangeOrderId ||
       cmp(current.filledQty, merged.filledQty) !== 0) store.upsertOrder(merged);
   return merged;
 }
@@ -108,7 +123,8 @@ export interface QuoterFillEvent {
   quantity?: string;
   avgPrice: string | null;
   reportAt?: number;
-  status: LimitOrderReport['status'];
+  statusAt?: number | null;
+  status: WickOrderRecord['status'];
   tradeTime: number;
   receivedAt: number;
   mode: WickMode;
@@ -410,7 +426,7 @@ export class WickQuoter {
       const open = venueOpenMap.get(ord.clientOrderId);
       if (open) {
         if (!this.matchesCatch(open, ord, 'live')) continue;
-        slot.order = recordWickOpenSnapshot(this.store, open, ord, this.now());
+        slot.order = this.observeOpenOrder(open, ord);
         await this.cancelSlot(slot.key, 'live', signal, true);
         continue;
       }
@@ -443,11 +459,31 @@ export class WickQuoter {
     catch { this.onHaltRequired?.(`Aster 接针原单 ${local?.clientOrderId ?? report.clientOrderId} 回报身份不符，请核对`); return false; }
   }
 
-  /** Handle an incoming Aster ORDER_TRADE_UPDATE or REST order report for `wk-*` catch orders (monotonic merge, P0-5). */
-  handleOrderUpdate(report: LimitOrderReport, mode: WickMode, receivedAt = this.now()): void {
+  observeOpenOrder(open: OpenOrderSummary, original: WickOrderRecord): WickOrderRecord {
+    const current = this.store.getOrder(original.clientOrderId) ?? original;
+    const merged = recordWickOpenSnapshot(this.store, open, current, this.now());
+    this.restoreCatchSlot(current, merged);
+    return merged;
+  }
+
+  private restoreCatchSlot(prior: WickOrderRecord | null, merged: WickOrderRecord): void {
+    if (!prior || prior.role !== 'catch' || !isTerminalOrderStatus(prior.status) || isTerminalOrderStatus(merged.status)) return;
+    if (prior.tier !== 1 && prior.tier !== 2 && prior.tier !== 3) return;
+    const key = this.slotKey(prior.symbol, prior.side, prior.tier), slot = this.ensureSlot(key, prior.symbol, prior.side, prior.tier);
+    if (slot.order && slot.order.clientOrderId !== prior.clientOrderId) {
+      this.onHaltRequired?.(`接针档位已有另一笔委托，须核对原单 ${prior.clientOrderId}`);
+      return;
+    }
+    this.orderToSlot.set(prior.clientOrderId, key);
+    slot.order = merged;
+    slot.awaitingCancelTerminal = true;
+  }
+
+  /** Persist the exchange evidence and reserve or release its original quote slot. */
+  observeCatchReport(report: LimitOrderReport, mode: WickMode, receivedAt: number): boolean {
     const slotKey = this.orderToSlot.get(report.clientOrderId);
     const existing = this.store.getOrder(report.clientOrderId);
-    if (!this.matchesCatch(report, existing, mode)) return;
+    if (!this.matchesCatch(report, existing, mode)) return false;
     // An authenticated orphan WS frame can arrive before REST discovery. Pin its full identity
     // even when it has no fill yet, so a later conflicting frame cannot become its first receipt.
     const original: WickOrderRecord = existing ?? {
@@ -468,6 +504,7 @@ export class WickQuoter {
       closedAt: terminal ? receivedAt : null,
     });
     this.store.upsertOrder(merged);
+    this.restoreCatchSlot(existing, merged);
     if (slotKey) {
       const slot = this.slots.get(slotKey);
       if (slot && slot.order?.clientOrderId === report.clientOrderId) {
@@ -483,7 +520,11 @@ export class WickQuoter {
       }
     }
 
-    if (!isZero(report.filledQuantity)) {
+    return true;
+  }
+
+  handleOrderUpdate(report: LimitOrderReport, mode: WickMode, receivedAt = this.now()): void {
+    if (this.observeCatchReport(report, mode, receivedAt) && !isZero(report.filledQuantity)) {
       this.onFill({
         clientOrderId: report.clientOrderId,
         exchangeOrderId: report.orderId || null,
@@ -745,7 +786,7 @@ export class WickQuoter {
         {
           signal,
           beforeSend: () => {
-            if (signal.aborted || slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) throw new Error('接针挂单在发送前已停止');
+            if (signal.aborted || slot.order || slot.awaitingCancelTerminal || slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) throw new Error('接针挂单在发送前已停止或原单待核对');
             if (!this.feed.getBook(slot.symbol, bookFreshnessMs)) throw new Error('发送前 Binance 盘口已过期');
             this.store.upsertOrder(record);
             this.orderToSlot.set(clientOrderId, slot.key);
@@ -756,34 +797,10 @@ export class WickQuoter {
       );
 
       const doneAt = this.now();
-      // Monotonic merge against latest DB row so an earlier WS `filled` frame is NEVER overwritten by a stale HTTP `new` response (P0-5)
       const currentDb = this.store.getOrder(clientOrderId);
       if (!this.matchesCatch(report, currentDb ?? record, mode)) throw new Error('Aster 接针回报与原委托不符');
-      const merged = mergeOrderMonotonic(currentDb, {
-        ...record,
-        exchangeOrderId: report.orderId,
-        filledQty: report.filledQuantity,
-        avgPrice: report.averagePrice,
-        reportAt: report.updateTime,
-        status: report.status,
-        updatedAt: doneAt,
-        closedAt: isTerminalOrderStatus(report.status) ? doneAt : null,
-      });
-      this.store.upsertOrder(merged);
+      this.handleOrderUpdate(report, mode, doneAt);
       slot.lastActionAt = doneAt;
-
-      if (slot.opToken === token) {
-        if (isTerminalOrderStatus(merged.status)) {
-          slot.order = null;
-          slot.awaitingCancelTerminal = false;
-          this.orderToSlot.delete(clientOrderId);
-        } else {
-          slot.order = merged;
-        }
-      }
-      if (!isZero(report.filledQuantity)) {
-        this.handleOrderUpdate(report, 'live', doneAt);
-      }
     } catch (error) {
       const errAt = this.now();
       const observed = persisted ? this.store.getOrder(clientOrderId) : null;
@@ -887,8 +904,8 @@ export class WickQuoter {
           beforeSend: () => {
             const cur = this.store.getOrder(order.clientOrderId) ?? order;
             // Preserve `unknown` status in DB so 10s request validity protection is NEVER bypassed (Round-3 P1-1)
-            if (!isTerminalOrderStatus(cur.status) && cur.status !== 'unknown') {
-              this.store.upsertOrder({ ...cur, status: 'canceling', updatedAt: this.now() });
+            if (cur.statusAt == null && !isTerminalOrderStatus(cur.status) && cur.status !== 'unknown') {
+              this.store.upsertOrder({ ...cur, status: 'canceling', statusAt: null, updatedAt: this.now() });
             }
           },
         },

@@ -278,6 +278,14 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
         UPDATE wick_orders SET status_at = report_at WHERE report_at IS NOT NULL;
         COMMIT;`);
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('wick_orders') WHERE name = 'needs_status_check'").get()) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE wick_orders ADD COLUMN needs_status_check INTEGER NOT NULL DEFAULT 0;
+        UPDATE wick_orders SET needs_status_check = 1, closed_at = NULL
+          WHERE mode = 'live' AND role = 'unwind' AND closed_at IS NOT NULL AND status IN ('canceled','expired','rejected')
+          AND position_id IN (SELECT id FROM wick_positions WHERE mode = 'live' AND status != 'closed');
+        COMMIT;`);
+    }
     if (account) scope = bindWickLedger(db, account, last);
     const existingCfg = db.prepare('SELECT id FROM wick_config WHERE id = 1').get();
     if (!existingCfg) {
@@ -363,8 +371,8 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
   const stmtUpsertOrder = db.prepare(`
     INSERT INTO wick_orders (
       client_order_id, exchange_order_id, mode, symbol, role, tier, side, price, qty, filled_qty, accounted_qty, avg_price,
-      anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at, accounted_notional, accounted_at, report_at, order_type, reported_notional, account_scope, status_at
-    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at, accounted_notional, accounted_at, report_at, order_type, reported_notional, account_scope, status_at, needs_status_check
+    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       WHERE ? IS NULL OR ? = (SELECT scope FROM wick_ledger_account WHERE id = 1)
     ON CONFLICT(client_order_id) DO UPDATE SET
       exchange_order_id = COALESCE(excluded.exchange_order_id, wick_orders.exchange_order_id),
@@ -372,6 +380,7 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
       avg_price = excluded.avg_price,
       report_at = excluded.report_at,
       status_at = excluded.status_at,
+      needs_status_check = excluded.needs_status_check,
       reported_notional = excluded.reported_notional,
       status = excluded.status,
       position_id = COALESCE(excluded.position_id, wick_orders.position_id),
@@ -484,6 +493,7 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
     accountedAt: row.accounted_at as number | null,
     reportAt: row.report_at as number | null,
     statusAt: row.status_at as number | null,
+    needsStatusCheck: row.needs_status_check === 1,
     orderType: row.order_type as WickOrderRecord['orderType'],
     avgPrice: row.avg_price === null ? null : String(row.avg_price),
     anchorPrice: String(row.anchor_price),
@@ -638,7 +648,8 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
         order.price, order.qty, order.filledQty, order.accountedQty, order.avgPrice, order.anchorPrice, order.targetBps, order.status,
         order.positionId, order.createdAt, order.updatedAt, order.closedAt,
         order.accountedNotional ?? (isZero(order.accountedQty) ? '0' : null), order.accountedAt ?? null, order.reportAt ?? null, order.orderType ?? null,
-        order.avgPrice ? mul(order.filledQty, order.avgPrice) : null, order.mode === 'live' ? scope : null, order.statusAt ?? order.reportAt ?? null, scope, scope,
+        order.avgPrice ? mul(order.filledQty, order.avgPrice) : null, order.mode === 'live' ? scope : null, order.statusAt === undefined ? order.reportAt ?? null : order.statusAt,
+        order.needsStatusCheck ? 1 : 0, scope, scope,
       );
       if (!result.changes) throw new Error('Aster 原单的账户归属与当前配置不一致');
     },

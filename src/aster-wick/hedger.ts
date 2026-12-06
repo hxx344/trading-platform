@@ -238,7 +238,7 @@ export class WickHedger {
       clientOrderId: fill.clientOrderId, exchangeOrderId: fill.exchangeOrderId, mode: fill.mode,
       symbol: fill.symbol, role: 'catch', tier: prior?.tier ?? 1, side: fill.side,
       price: prior?.price ?? fill.avgPrice ?? '0', qty: prior?.qty ?? fill.quantity ?? fill.filledQty,
-      filledQty: fill.filledQty, avgPrice: fill.avgPrice, reportAt, orderType: 'GTX',
+      filledQty: fill.filledQty, avgPrice: fill.avgPrice, reportAt, statusAt: fill.statusAt === undefined ? reportAt : fill.statusAt, orderType: 'GTX',
       anchorPrice: prior?.anchorPrice ?? fill.avgPrice ?? '0', targetBps: prior?.targetBps ?? 0,
       status: fill.status, positionId: prior?.positionId ?? null, createdAt: prior?.createdAt ?? at, updatedAt: at,
       closedAt: ['filled', 'canceled', 'expired', 'rejected'].includes(fill.status) ? at : null,

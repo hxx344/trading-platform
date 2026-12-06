@@ -164,7 +164,7 @@ export class WickUnwinder {
    * Single unified idempotent entry for ALL `wk-u*` reports (Aster WS push, Scheme A HTTP reply, Scheme B HTTP reply).
    * Atomically claims `accounted_qty` delta in SQLite and dispatches ONLY the remaining Binance gap (P0-1/P0-2).
    */
-  async handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal): Promise<string> {
+  async handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal, storedFill = false): Promise<string> {
     const prior = this.store.getOrder(report.clientOrderId);
     const positionId = this.orderToPos.get(report.clientOrderId) ?? prior?.positionId;
     try { assertWickReport(report, prior, 'unwind', 'live'); }
@@ -186,7 +186,7 @@ export class WickUnwinder {
       if (!isZero(report.filledQuantity)) this.onHaltRequired(`Aster 平仓成交 ${report.clientOrderId} 找不到关联仓位`, report.clientOrderId);
       return Promise.resolve('0');
     }
-    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal));
+    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal, storedFill));
   }
 
   /** Cancel any resting `wk-u*` unwind maker orders (called on stop/drain). */
@@ -204,12 +204,25 @@ export class WickUnwinder {
         cmp(order.accountedNotional, mul(order.filledQty, order.avgPrice)) === 0));
   }
 
+  private persistBeforeSend(order: WickOrderRecord, positionId: string): void {
+    const position = this.store.getPosition(positionId);
+    if (this.reportQueues.has(positionId) || !position || (position.status !== 'unwinding' && position.status !== 'hedged') ||
+        cmp(sub(position.asterQty, position.asterClosedQty), order.qty) < 0 ||
+        this.store.listOrdersForPosition(positionId).some(original => original.role === 'unwind' && !this.hasAccountedTerminal(original.clientOrderId))) {
+      throw new Error('平仓原单状态或剩余数量已变化，须先核对原单');
+    }
+    this.store.upsertOrder(order);
+    this.orderToPos.set(order.clientOrderId, positionId);
+  }
+
   private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal): Promise<boolean> {
     try {
       const result = await this.aster.cancelOrder(this.asterAccountId, order.symbol, order.clientOrderId, {
         signal, beforeSend: () => {
           const current = this.store.getOrder(order.clientOrderId)!;
-          if (!isTerminalOrderStatus(current.status)) this.store.upsertOrder({ ...current, status: 'canceling', updatedAt: this.now() });
+          if (current.statusAt == null && !isTerminalOrderStatus(current.status) && current.status !== 'unknown') {
+            this.store.upsertOrder({ ...current, status: 'canceling', statusAt: null, updatedAt: this.now() });
+          }
         },
       });
       const report = 'missing' in result
@@ -233,7 +246,7 @@ export class WickUnwinder {
       try { return await work(); }
       finally {
         release();
-        void tail.then(() => { if (this.reportQueues.get(positionId) === tail) this.reportQueues.delete(positionId); });
+        if (this.reportQueues.get(positionId) === tail) this.reportQueues.delete(positionId);
       }
     })();
   }
@@ -243,6 +256,7 @@ export class WickUnwinder {
     report: LimitOrderReport,
     config: WickConfig,
     signal: AbortSignal,
+    storedFill: boolean,
   ): Promise<string> {
     const at = this.now();
     const existing = this.store.getOrder(report.clientOrderId);
@@ -255,8 +269,8 @@ export class WickUnwinder {
       else this.escalateAttention(positionId, reason);
       return '0';
     }
-    if (cmp(report.filledQuantity, existing.filledQty) < 0) return '0';
-    const merged = mergeOrderMonotonic(existing, {
+    // Replaying a price/quantity checkpoint supplies no new venue status or clock.
+    const merged = storedFill ? { ...existing, closedAt: isTerminalOrderStatus(existing.status) ? existing.closedAt ?? at : null } : mergeOrderMonotonic(existing, {
       ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId, filledQty: report.filledQuantity,
       avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
       updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
@@ -617,8 +631,7 @@ export class WickUnwinder {
         {
           signal,
           beforeSend: () => {
-            this.store.upsertOrder(rec);
-            this.orderToPos.set(clientOrderId, curPos.id);
+            this.persistBeforeSend(rec, curPos.id);
             state.makerOrder = rec;
             state.lastRepriceAt = at;
             persisted = true;
@@ -713,8 +726,7 @@ export class WickUnwinder {
             }, {
               signal,
               beforeSend: () => {
-                this.store.upsertOrder(rec);
-                this.orderToPos.set(clientOrderId, latest.id);
+                this.persistBeforeSend(rec, latest.id);
                 persisted = true;
               },
             })
@@ -723,8 +735,7 @@ export class WickUnwinder {
             }, {
               signal,
               beforeSend: () => {
-                this.store.upsertOrder(rec);
-                this.orderToPos.set(clientOrderId, latest.id);
+                this.persistBeforeSend(rec, latest.id);
                 persisted = true;
               },
             });

@@ -386,6 +386,12 @@ export class ApyxExecStore {
     `).run(rec.status, rec.blockNumber, rec.blockHash, rec.updatedAt, rec.error, rec.txHash);
   }
 
+  notePendingTx(kind: 'approve' | 'vault', hash: string, detail: string, now: number): void {
+    const table = kind === 'approve' ? 'apyx_approve_txs' : 'apyx_vault_txs';
+    this.db.prepare(`UPDATE ${table} SET error = ?, updated_at = ?
+      WHERE tx_hash = ? AND status IN ('prepared', 'sent') AND error IS NOT ?`).run(detail, now, hash, detail);
+  }
+
   listPendingApproveTxs(owner?: string): ApyxApproveTxRecord[] {
     const sql = owner
       ? `SELECT * FROM apyx_approve_txs WHERE owner = ? AND status IN ('prepared', 'sent') ORDER BY created_at ASC`

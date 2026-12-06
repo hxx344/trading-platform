@@ -1436,7 +1436,7 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
           opportunities: () => ({
             status: 'live',
             quotes: [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }],
-            signals: [{ id: 's1', base: 'BTC' }, { id: 's2', base: 'ETH' }],
+            signals: [{ id: 's1', base: 'BTC', spotTransfer: { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 } }, { id: 's2', base: 'ETH' }],
             crossexFilter: { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 },
           }),
         }),
@@ -1461,19 +1461,22 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.deepEqual(oppBody.signals.map(sig => sig.id), ['s1']);
     assert.equal(oppBody.totalSignals, 2);
     assert.equal(Object.hasOwn(oppBody, 'crossexFilter'), false);
+    assert.equal(Object.hasOwn(oppBody.signals[0]!, 'spotTransfer'), false);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=2')).status, 400);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?limit=999')).status, 400);
 
     // 不带参数时保持原样返回
     const fullOpp = await s.read(pub, '/api/monitor/perpetual/opportunities-v2');
     assert.equal(fullOpp.status, 200);
-    const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: unknown[] };
+    const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: object[] };
     assert.equal(fullOppBody.quotes.length, 2);
     assert.equal(fullOppBody.signals.length, 2);
     assert.equal(Object.hasOwn(fullOppBody, 'crossexFilter'), false);
+    assert.equal(Object.hasOwn(fullOppBody.signals[0]!, 'spotTransfer'), false);
     const page = await fetch(s.base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie: s.cookie } });
-    assert.deepEqual((await page.json() as { crossexFilter: unknown }).crossexFilter,
-      { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });
+    const pageBody = await page.json() as { crossexFilter: unknown; signals: { spotTransfer?: unknown }[] };
+    assert.deepEqual(pageBody.crossexFilter, { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });
+    assert.deepEqual(pageBody.signals[0]!.spotTransfer, { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 });
   } finally { await s.close(); }
 });
 

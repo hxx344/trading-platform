@@ -1,5 +1,6 @@
 import './options.css';
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { m50SignalDay } from '../../src/options/m50-day.ts';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -31,6 +32,7 @@ const ACTIVE_MS = 1_000;
 const IDLE_MS = 5_000;
 const MARKET_MS = 10_000;
 const WRITE_TIMEOUT_MS = 30_000;
+const previewConflict = (error: unknown) => error instanceof ApiError && error.status === 409;
 export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai';
 const TABS: { tab: OptionsTab; href: string; text: string }[] = [
   { tab: 'desk', href: '#/options', text: '执行台' }, { tab: 'positions', href: '#/options/positions', text: '持仓' }, { tab: 'orders', href: '#/options/orders', text: '组合执行' },
@@ -394,10 +396,10 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const strategyKey = `${strategy}|${m50Key}`;
   const [lastRecommended, setLastRecommended] = useState<{ key: string; expiry: number } | null>(null);
   const previewPath = `/api/options/preview?quantity=${encodeURIComponent(quantity ?? '1')}&mode=${strategy}${m50Key ? `&signal=${encodeURIComponent(m50Key)}` : ''}`;
-  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && quantity !== null });
+  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && quantity !== null, clearOnError: strategy === 'trend_m50' ? previewConflict : undefined });
   // An M50 read refused by the service (409: no signal yet, side changed) must not leave the last day's leg on the desk;
   // a passing timeout keeps the last preview as other reads do.
-  const m50Stale = strategy === 'trend_m50' && (previewRead.error as { status?: number } | null)?.status === 409;
+  const m50Stale = strategy === 'trend_m50' && previewConflict(previewRead.error);
   const preview = quantity !== null && !m50Stale ? previewRead.data?.preview ?? null : null;
   const riskProblem = quantity === null ? '每腿数量须为正数（最多 8 位小数）' : m50Stale ? previewRead.error!.message : previewRead.data?.riskProblem ?? (previewRead.error && !previewRead.data ? previewRead.error.message : null);
   useEffect(() => {
@@ -434,21 +436,36 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   // A change of strategy or quantity invalidates the risk check, as the workbench does.
   const hedgeWanted = strategy === 'trend_m50' && hedgePreset !== 'off';
   const hedgeRatio = hedgeWanted ? parseHedgeRatio(hedgePreset === 'custom' ? hedgeCustom : hedgePreset) : null;
-  useEffect(() => { setRiskChecked(false); }, [strategy, quantity, m50Key, hedgeWanted, hedgeRatio]);
+  const openingRevision = useRef(0);
+  useLayoutEffect(() => {
+    openingRevision.current++;
+    setRiskChecked(false);
+    if (planRef.current?.operation === 'open' && planRef.current.mode === 'trend_m50' && !sendingRef.current && unanswered !== planRef.current.planId) {
+      setPlan(null); setPlanError(null);
+    }
+  }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale]);
   const refresh = useCallback(() => { void state.refresh(); void market.refresh(); void previewRead.refresh(); }, [state, market, previewRead]);
 
   async function prepare(operation: 'open' | 'close') {
+    const revision = openingRevision.current;
     setPreparing(operation);
     setNotice(null);
     try {
       const created = await api<Plan>('/api/options/plans', { body: planBody(operation, quantity ?? '1', strategy, hedgeRatio), timeoutMs: WRITE_TIMEOUT_MS });
+      if (!dialog.isAlive()) return;
+      if (operation === 'open' && strategy === 'trend_m50' && (revision !== openingRevision.current ||
+          m50SignalDay(created.createdAt) !== data?.m50?.signal?.day || created.legs[0]?.optionType !== data?.m50?.signal?.side)) {
+        setNotice({ tone: 'info', text: '开仓条件已变化，请重新核对当前方案。' });
+        return;
+      }
       setPlanError(null);
       setPlan(created);
     } catch (error) { setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
-    finally { setPreparing(null); }
+    finally { if (dialog.isAlive()) setPreparing(null); }
   }
   async function submit(limit: string) {
     if (!plan) return;
+    const revision = openingRevision.current;
     const built = startBody(plan, '', limit);
     if ('error' in built) { setPlanError(built.error); return; }
     setSending(true);
@@ -466,6 +483,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       void state.refresh();
     } catch (error) {
       const pending = hasPendingDomainTrade('options', 'task-start');
+      if (!pending && plan.operation === 'open' && plan.mode === 'trend_m50' && revision !== openingRevision.current) setPlan(null);
       setUnanswered(pending ? plan.planId : null);
       setPlanError(pending ? `${UNKNOWN_START}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();

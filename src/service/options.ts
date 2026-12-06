@@ -177,7 +177,7 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
   return {
     tradeRequestStatus: (operation: string, requestId: string, subject: string) => engine.tradeRequestStatus(operation, requestId, subject),
     market: (expiry: string | null) => engine.marketView(expiry !== null && /^\d{13}$/.test(expiry) ? Number(expiry) : null),
-    preview: (qty: string | null, strategy: string | null) => engine.previewView(quantity(qty ?? undefined) ?? null, mode(strategy ?? undefined) ?? null),
+    preview: (qty: string | null, strategy: string | null, signal?: string | null) => engine.previewView(quantity(qty ?? undefined) ?? null, mode(strategy ?? undefined) ?? null, signal),
     state: () => engine.stateView(),
     performance: () => engine.performanceView(),
     plan: async (body: unknown) => {
@@ -403,7 +403,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
     problem: () => problem,
     views: {
       market: expiry => current().market(expiry),
-      preview: (qty, strategy) => current().preview(qty, strategy),
+      preview: (qty, strategy, signal) => current().preview(qty, strategy, signal),
       state: () => current().state(),
       performance: () => current().performance(),
       plan: async body => current().plan(body),

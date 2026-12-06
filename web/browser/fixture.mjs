@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { chromium } from 'playwright-core';
+import { createExecutorServer } from '../../test/executor-http-fixture.ts';
+import { createHarness } from '../../test/harness.ts';
+import { loadWebApp } from '../../src/web-assets.ts';
+
+export const viewport = { width: 1280, height: 800 };
+export const mobile = { width: 390, height: 844 };
+
+export const launchBrowser = () => chromium.launch(process.env.CHROME_PATH
+  ? { executablePath: process.env.CHROME_PATH }
+  : { channel: 'chrome' });
+
+/** The packaged page, real login and HTTP router, bound to loopback on a free port. */
+export async function serve(t, options = () => ({}), harnessOptions) {
+  const harness = createHarness(harnessOptions);
+  const token = randomUUID();
+  const server = createExecutorServer({
+    executor: harness.ex, accessToken: token, app: loadWebApp(process.env.TP_WEB_TEST_DIST), log() {}, ...await options(harness),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    harness.dispose();
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  async function login(context) {
+    const response = await context.request.get(origin + '/login?token=' + token, { maxRedirects: 0 });
+    assert.ok([302, 303].includes(response.status()), 'temporary fixture session');
+    await response.dispose();
+  }
+  return { origin, login, server };
+}
+
+export async function openPage(t, browser, site, size = viewport) {
+  const context = await browser.newContext({ viewport: size, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.exposeFunction('reportFixtureCsp', directive => errors.push('CSP ' + directive));
+  await page.addInitScript(() => {
+    window.addEventListener('securitypolicyviolation', event => { void window.reportFixtureCsp(event.effectiveDirective); });
+  });
+  page.setDefaultTimeout(6_000);
+  t.after(async () => {
+    try {
+      assert.deepEqual(errors, [], 'unhandled page exception');
+    } finally { await context.close(); }
+  });
+  if (site) await site.login(context);
+  return page;
+}
+
+export async function freeze(page, iso = '2026-11-13T08:14:59Z') {
+  await page.clock.install({ time: new Date(iso) });
+}
+
+export async function visibleText(locator, pattern) {
+  await locator.filter({ hasText: pattern }).first().waitFor();
+}
+
+export async function hidden(page, value) {
+  await page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, value);
+}
+
+/** Holds the next matching real browser request until the test chooses its response. */
+export async function nextRequest(page, pattern) {
+  const { promise, resolve } = Promise.withResolvers();
+  await page.route(pattern, route => resolve(route), { times: 1 });
+  return { taken: promise };
+}
+
+export const json = (route, body, status = 200) => route.fulfill({ json: body, status });
+
+// Chromium can finish cancelling an intercepted request before its simulated late response is released.
+export async function lateReply(route, body) {
+  try { await json(route, body); } catch (error) {
+    if (!route.request().failure()?.errorText.includes('ABORTED')) throw error;
+  }
+}
+
+export async function hash(page, path) {
+  await page.evaluate(path => { location.hash = path; }, path);
+}

@@ -419,7 +419,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!redact) { release(); return sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' }); }
     const rawIfNoneMatch = request.headers['if-none-match'];
     tokenAnswers.set(response, {
-      redact,
+      redact: body => redact(body, url.pathname),
       bytes: 0,
       scopes: checked.scopes,
       gzip: acceptsGzip(request.headers['accept-encoding']),

@@ -13,7 +13,8 @@ import { initialCrossExSettings } from '../../src/vendor/perpetual-crossex-confi
 import { createCrossExFilterService } from '../../src/vendor/perpetual-crossex-service.mjs';
 import { filterCrossExRanking } from '../../src/vendor/perpetual-crossex-eligibility.ts';
 import { visiblePerpetualSnapshot } from '../../src/vendor/perpetual-spreads.ts';
-import { closeMonitor, openMonitor, settleMonitor, stopMonitor } from '../../src/service/monitor.ts';
+import { closeMonitor, monitorViews, openMonitor, settleMonitor, stopMonitor } from '../../src/service/monitor.ts';
+import { moduleReader } from '../module-read-fixture.ts';
 import { fakePerpetualVenues } from '../perpetual-fake.ts';
 
 const quiet = () => {};
@@ -55,12 +56,14 @@ test('待导入设置可在运行中或中断后载入；并发的旧页面、�
   assert.equal(existsSync(file), false);
 });
 
-test('行情 IPC 为 v2 后台采集公开汇率及现货充提资料，设置立即过滤两代信号', async () => {
+test('行情 IPC 为 v2 后台采集公开汇率及现货充提资料，设置立即过滤两代信号', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-opportunity-ipc-'));
   const socket = process.platform === 'win32' ? '\\\\.\\pipe\\tp-opportunity-' + randomUUID() : join(dir, 'market.sock');
   const venue = fakePerpetualVenues(), transfers = [];
+  let discoveries = 0;
   const options = { ...venue, now: Date.now, observationIntervalMs: 0,
     async discover(exchange, opts) {
+      discoveries++;
       const rows = await venue.discover(exchange, opts);
       return rows.map(q => ({ ...q, multiplier: 1, collateralCurrency: q.quoteCurrency, crossexVerified: true, delisting: !!q.delisting, delistingAt: q.delistingAt ?? null }));
     },
@@ -89,6 +92,20 @@ test('行情 IPC 为 v2 后台采集公开汇率及现货充提资料，设置�
     assert.ok(perp.snapshot().quotes.some(q => q.exchange === 'lighter' && q.bidAskAt), '页面可展示本地收包时间');
     assert.ok(perp.opportunities(2).quotes.filter(q => q.exchange === 'lighter').every(q => q.bidAskAt === undefined));
     assert.ok(perp.opportunities(2).signals.every(s => s.long.exchange !== 'lighter' && s.short.exchange !== 'lighter'));
+    const reader = await moduleReader(t, { monitor: monitorViews(runtime) }, ['public']);
+    const path = '/api/monitor/perpetual/opportunities-v2';
+    const beforeReads = discoveries;
+    const page = await (await reader.page(path)).json();
+    assert.equal(page.crossexFilter.revision, 0);
+    const compact = await (await reader.read(path + '?quotes=0&limit=1')).json();
+    assert.deepEqual(compact.quotes, []);
+    assert.ok(compact.quoteCount > 0 && compact.totalSignals > 0);
+    assert.equal(compact.signals.length, 1);
+    assert.ok(compact.signals[0].referenceSellPrice > compact.signals[0].referenceBuyPrice);
+    assert.ok(page.signals.some(signal => signal.base === compact.signals[0].base));
+    assert.equal(Object.hasOwn(compact, 'crossexFilter'), false);
+    assert.equal(Object.hasOwn(compact.signals[0], 'spotTransfer'), false);
+    assert.equal(discoveries, beforeReads);
     assert.deepEqual(transfers, []);
     await perp.updateCrossExSettings({ revision: 0, config: { requireSpotTransfer: true, blockedBases: [] } });
     await until(() => perp.crossExSettings().spotTransferPairs.length);

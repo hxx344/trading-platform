@@ -22,6 +22,7 @@ import { executorSessionId, openSessionStore } from '../src/sessions.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
 
 const CREDENTIALS = { apiKey: 'options-test-key', apiSecret: 'options-test-secret' };
@@ -66,6 +67,30 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
   return { plan, started };
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+
+test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
+  const s = setup(), host = 'fixture.bybit.example.invalid';
+  t.after(() => s.dispose());
+  const saved = structuredClone(s.engine.state());
+  saved.schedule.attemptWeek = isoWeek(s.now());
+  saved.schedule.lastAttemptAt = s.now();
+  saved.schedule.lastError = '账户核对失败 https://' + host + '/account 192.0.2.72';
+  s.store.save(saved);
+  const engine = s.make(s.store);
+  await s.market.refresh();
+  const r = await moduleReader(t, { options: optionsViews(engine) }, ['portfolio']);
+  const before = s.fake.calls.length, persisted = s.store.load();
+  assert.ok(before > 0);
+  const page = await (await r.page('/api/options/state')).json();
+  const state = await r.tool<ReturnType<typeof engine.stateView>>('module_state', { module: 'options' });
+  assertMasked(page, state, ['***' + UID.slice(-4), host, '192.0.2.72']);
+  assert.equal(state.settings.maxRiskUsd, 50_000);
+  const chain = await r.tool<ReturnType<typeof engine.marketView>>('module_state', { module: 'options', view: 'market' });
+  assert.ok(chain.rows.some(row => row.strike > 0));
+  for (const view of ['performance', 'rfq']) assert.equal((await r.read('/api/options/' + view)).status, 200);
+  assert.equal(s.fake.calls.length, before);
+  assert.deepEqual(s.store.load(), persisted);
+});
 
 function optionReceiptRoutes(options: ReturnType<typeof optionsViews>) {
   const tradeRequests = { options: optionsTradeRequests(options) };

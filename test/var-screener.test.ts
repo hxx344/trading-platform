@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
+import { READ_TOKEN_TTL_MS } from '../src/read-token.ts';
 import {
   VAR_WS_MARKET_STATUS_URL,
   VAR_WS_PRICES_URL,
@@ -63,6 +64,7 @@ import {
 import { fakeExternalRestFetch, fakeVarScreener } from './var-screener-fake.ts';
 import { createVarScreenerModule, varScreenerHttp, type VarScreenerViews } from '../src/service/var-screener.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 
 const T0 = Date.parse('2026-12-02T07:00:00Z');
@@ -792,6 +794,77 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     eh.dispose();
     rmSync(tokenDir, { recursive: true, force: true });
   }
+});
+
+test('Var 筛选的真实 HTTP 令牌在无人查看时不唤醒 prices WS 或外所 REST，会话重新进入可以唤醒', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const host = 'screener-fixture.example.invalid', sockets: FakeSocket[] = [], external: string[] = [];
+  let failStats = false, catalogSize = 1;
+  const fallback = fakeExternalRestFetch(() => Date.now());
+  const module = createVarScreenerModule({
+    fetchImpl: async () => {
+      if (failStats) throw new Error('统计读取失败 https://' + host + '/stats');
+      return Response.json({ listings: Array.from({ length: catalogSize }, (_, i) =>
+        makeListing(i ? 'M' + i + '-PERP' : 'BTC-PERP', { name: i ? 'Market ' + i : 'Bitcoin', mark: '90500' })) });
+    },
+    connect: url => { const socket = new FakeSocket(url); sockets.push(socket); return socket; },
+    externalFundingFallback: true, externalFetchImpl: async url => { external.push(url); return fallback(url); }, log() {},
+  });
+  const stop = startModule(module);
+  t.after(async () => { await stop(); mock.timers.reset(); });
+  await settle();
+  const r = await moduleReader(t, { moduleHttp: registerModuleHttp([varScreenerHttp(() => module.views)]) }, ['public']);
+  const path = '/api/var-screener', priceOpens = () => sockets.filter(socket => socket.url === VAR_WS_PRICES_URL).length;
+  type View = { items: { symbol: string }[]; pricesWs: { active: boolean }; rest: { error: string | null } };
+  const read = async () => (await (await r.read(path)).json()) as View;
+  assert.equal((await read()).items[0]?.symbol, 'BTC');
+  assert.equal(priceOpens(), 0);
+  assert.equal(external.length, 0);
+  const page = await (await r.page(path)).json() as View;
+  await settle();
+  assert.equal(page.pricesWs.active, true);
+  assert.ok(external.length > 0);
+  failStats = true;
+  await advance(STATS_POLL_MS + 1);
+  const full = await (await r.page(path)).json() as View;
+  const masked = await read();
+  assertMasked(full, masked, [host]);
+  await advance(PRICES_IDLE_MS - 1000);
+  await read();
+  await advance(1600);
+  const sleeping = await read();
+  assert.equal(sleeping.pricesWs.active, false);
+  const extAtRest = external.length, wsAtRest = priceOpens();
+  await advance(EXTERNAL_POLL_MS + 1);
+  assert.equal((await read()).pricesWs.active, false);
+  assert.equal((await r.read(path, r.issue(['system']))).status, 403);
+  r.revoke();
+  assert.equal((await r.read(path)).status, 401);
+  assert.equal(priceOpens(), wsAtRest);
+  assert.equal(external.length, extAtRest);
+  assert.equal(((await (await r.page(path)).json()) as View).pricesWs.active, true);
+  await settle();
+  assert.ok(priceOpens() > wsAtRest && external.length > extAtRest);
+  await advance(PRICES_IDLE_MS + 501);
+  assert.equal(module.views.view({ touch: false })?.pricesWs.active, false);
+  failStats = false;
+  catalogSize = 1200;
+  await advance(RETRY_MAX_MS + STATS_POLL_MS);
+  const fresh = r.issue(['public']), afterSleep = [priceOpens(), external.length];
+  const large = await r.read(path, fresh, { 'accept-encoding': 'gzip' });
+  assert.equal(large.status, 413);
+  assert.equal((await large.json() as { code: string }).code, 'too_large');
+  const one = await r.read(path + '?symbol=BTC', fresh);
+  assert.equal(one.status, 200);
+  // Pick a real full response between the compression threshold and the server's byte limit.
+  catalogSize = 32;
+  await advance(STATS_POLL_MS + 1);
+  const compressed = await r.read(path, fresh, { 'accept-encoding': 'gzip' });
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.equal((await compressed.json() as View).items.length, catalogSize);
+  mock.timers.setTime(Date.now() + READ_TOKEN_TTL_MS + 1);
+  assert.equal((await r.read(path, fresh)).status, 401);
+  assert.deepEqual([priceOpens(), external.length], afterSleep);
 });
 
 test('外所资金费：年化换算、越界保护、命名空间隔离、monitor 过滤与计价币去重', () => {

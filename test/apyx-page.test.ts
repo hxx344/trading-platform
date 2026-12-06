@@ -7,6 +7,7 @@ import test from 'node:test';
 import { APYX_CONTRACTS, APYX_REFERENCE } from '../src/apyx/contracts.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
+import { APYX_MAX_HISTORY_POINTS, APYX_SAMPLE_STEP_MS, createApyxStore } from '../src/apyx/store.ts';
 import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -800,18 +801,29 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   const harness = createHarness();
   const readTokens = createReadTokens({ dir: harness.dir, log() {} });
   const { token } = readTokens.generate({ name: 'fixture-apyx', scopes: ['public'] });
+  const samples = createApyxStore({ dir: harness.dir, now: () => clock });
+  try {
+    for (let i = 800; i > 0; i--) {
+      const price = 0.85 + Math.sin(i) / 100;
+      samples.recordSample({ cappedCr: 0.9, apxUsd: price, apyInApx: 1.47, apyVaultRate: 1.47, apyImpliedUsd: price * 1.47,
+        strcUsd: null, apxToCr: price / 0.9, apyToVault: 1, apyToNav: null, curveUsdcBal: 1,
+        morphoUsdcUtil: null, morphoUsdcBorrowApy: null, morphoApxUtil: null, morphoApxBorrowApy: null }, clock - i * APYX_SAMPLE_STEP_MS);
+    }
+  } finally { samples.close(); }
   const calls = { rpc: 0, rounds: 0, morpho: 0, strc: 0 };
   const feed = createApyxFeed({
+    dir: harness.dir,
     now: () => clock,
     log: () => {},
-    enableBackfill: false,
+    enableBackfill: true,
+    maxBackfillBatches: 1, backfillPauseMs: 0,
     rpc: {
       async fetchOnchainSnapshot() {
         calls.rpc++;
         return {
           endpointLabel: 'mock', blockNumber: 100, blockTimestamp: clock,
           apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: 1.47, stakedSharePct: null,
-          cappedCr: 0.9, cappedCrRoundId: ((1n << 64n) | 1n).toString(), cappedCrUpdatedAt: clock,
+          cappedCr: 0.9, cappedCrRoundId: ((1n << 64n) | 3n).toString(), cappedCrUpdatedAt: clock,
           strcOracleUsd: null, strcOracleUpdatedAt: null,
           flashLoanCaps: { apyUsd: null, apxUsd: null, usdc: null },
           curves: {
@@ -837,7 +849,10 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
     })]),
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  let loop: Promise<void> | undefined;
   t.after(async () => {
+    feed.shutdown();
+    await loop;
     feed.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
     harness.dispose();
@@ -866,6 +881,11 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   clock += 5_000;
   const r4 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v3 } });
   assert.equal(r4.status, 204);
+  // Let the owner observe missing earlier rounds, then compare the cached views while it sleeps.
+  loop = feed.loop({ stopped: () => false, pause: async () => {} });
+  const until = Date.now() + 3_000;
+  while (feed.history('7d').storage.backfillState !== 'partial' && Date.now() < until) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(calls.rounds > 0);
   const before = { ...calls };
   const headers = { authorization: `Bearer ${token}` };
   const raw = await (await fetch(`${base}/api/apyx`, { headers: { cookie } })).json() as ApyxSnapshotView;
@@ -878,8 +898,16 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   assert.equal(projected.curves.apxUsdc.spotMidPrice, 0.84);
   assert.equal(projected.sources.strc.ok, false);
   assert.equal(projected.sources.rpc.ok, true);
-  const history = await (await fetch(`${base}/api/apyx/history?range=7d`, { headers })).json() as ApyxHistoryView;
+  const exportRes = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { ...headers, 'accept-encoding': 'gzip' } });
+  assert.equal(exportRes.status, 200);
+  assert.equal(exportRes.headers.get('content-encoding'), 'gzip');
+  const exported = await exportRes.text();
+  assert.ok(Buffer.byteLength(exported) > 100 * 1024 && Buffer.byteLength(exported) <= 512 * 1024);
+  const history = JSON.parse(exported) as ApyxHistoryView;
+  assert.equal(history.storage.persisted, true);
+  assert.ok(history.storage.sampleCount >= 800 && history.samples.length <= APYX_MAX_HISTORY_POINTS);
   assert.ok(history.samples.some(sample => sample.apxUsd === 0.84));
   assert.equal(history.storage.backfillState, raw.storage.backfillState);
+  assert.equal(history.storage.backfillState, 'partial');
   assert.deepEqual(calls, before);
 });

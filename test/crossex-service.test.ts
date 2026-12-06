@@ -21,6 +21,11 @@ import { submitImportRequest } from '../src/service/import-channel.ts';
 import { parseImportBody, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
 import { bindAccounts, createHarness } from './harness.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
+import { createMarket } from '../src/vendor/crossex/market.mjs';
+import { createLiveRuntime } from '../src/vendor/crossex/live-runtime.mjs';
+import { createGateClient } from '../src/vendor/crossex/live-client.mjs';
+import { createTerminalMarket } from '../src/vendor/crossex/terminal-market.mjs';
 
 const KEY = 'gate-crossex-test-key-0001aaaa';
 const SECRET = 'gate-crossex-test-secret-0001bbbbbbbbbbbb';
@@ -147,6 +152,66 @@ test('启动：连上配置的 UID，库里只留标记；UID 不符不启动并
 });
 
 const TOKEN = 'crossex-access-token-0001';
+test('CrossEx 持久成交、流水与诊断经过只读 HTTP 和 MCP；history=0 跳过历史且不启动读取', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-read-')), uid = nextUid(), calls: string[] = [];
+  const marketReader = async () => { calls.push('market'); throw new Error('offline'); };
+  const secret = { apiKey: KEY, apiSecret: SECRET }, store = openCrossexStore(dir, { secret, limits: LIMITS });
+  const market = createMarket(store, {
+    catalogReader: marketReader, feedReader: marketReader, depthReader: marketReader, fxReader: marketReader,
+    identityReader: marketReader, currentFundingReader: marketReader,
+  });
+  const live = createLiveRuntime(store, { market, clientFactory: options => createGateClient({ ...options, fetcher: fakeGate(uid, calls) }) });
+  const terminal = createTerminalMarket({ store, market, depthReader: marketReader, candleReader: marketReader });
+  const runtime = { store, market, live, terminal, config: { accountUid: uid, limits: LIMITS }, locks: { release() {} } };
+  t.after(async () => { await closeCrossex(runtime); rmSync(dir, { recursive: true, force: true }); });
+  await live.connection(secret);
+  await live.refreshDetails();
+  const db = runtime.store.db, version = JSON.parse(String(db.prepare('SELECT json FROM live_connection').get()!.json)).version as number;
+  const order = '7068453219903', hash = '0x' + '98'.repeat(32), host = 'cross-reader.example.invalid';
+  const trade = { user_id: uid, transaction_id: hash, order_id: order, symbol: 'BINANCE_FUTURE_BTC_USDT', side: 'BUY', qty: '0.012', price: '61000', create_time: '1000' };
+  const book = { user_id: uid, id: 'ledger-fixture-4', business_id: order, statement_type: 'FUNDING_FEE', coin: 'USDT', change: '-1.25', balance: '98.75', create_time: '1000' };
+  const cache = JSON.parse(String(db.prepare('SELECT json FROM live_cache').get()!.json));
+  const clientText = 'cx-fixture-client-reference';
+  cache.openOrders = [{ symbol: trade.symbol, order_id: order, user_id: uid, text: clientText, side: 'BUY', state: 'OPEN', qty: trade.qty, executed_qty: '0', price: trade.price }];
+  db.prepare('UPDATE live_cache SET json=?').run(JSON.stringify(cache));
+  db.prepare('INSERT INTO live_trades VALUES (?, ?, ?, ?)').run(version, hash, 1000, JSON.stringify(trade));
+  db.prepare('INSERT INTO live_account_book VALUES (?, ?, ?, ?)').run(version, book.id, 1000, JSON.stringify(book));
+  db.prepare('INSERT OR REPLACE INTO live_supplemental VALUES (?, ?)').run(version, JSON.stringify({ recentTradesError: 'GET https://' + host + '/history' }));
+  const p = await moduleReader(t, { crossex: crossexViews(runtime) }, ['portfolio']);
+  const path = '/api/crossex/state', before = [...calls];
+  const changes = () => db.prepare('SELECT total_changes() AS n').get()!.n;
+  const writes = changes();
+  type State = { live: { recentTrades: (typeof trade)[]; accountBook: (typeof book)[]; orders: { id: string }[] } };
+  const page = await (await p.page(path)).json() as State;
+  assert.equal(page.live.recentTrades.length, 1);
+  assert.equal(page.live.accountBook.length, 1);
+  const view = await p.tool<typeof page>('module_state', { module: 'crossex' });
+  assertMasked(page, view, [uid, KEY.slice(-4), hash, order, book.id, clientText, host]);
+  assert.match(view.live.recentTrades[0].order_id, /^acct-[a-f0-9]{8}$/);
+  assert.equal(view.live.recentTrades[0].order_id, view.live.accountBook[0].business_id);
+  assert.equal(view.live.orders[0].id, view.live.recentTrades[0].order_id);
+  assert.equal(view.live.recentTrades[0].qty, trade.qty);
+  assert.equal(view.live.recentTrades[0].price, trade.price);
+  assert.equal(view.live.accountBook[0].change, book.change);
+  assert.equal(view.live.accountBook[0].balance, book.balance);
+  const summary = await (await p.read(path + '?history=0')).json() as { live: object };
+  assert.equal(Object.hasOwn(summary.live, 'recentTrades'), false);
+  assert.equal(Object.hasOwn(summary.live, 'accountBook'), false);
+  assert.equal((await p.read(path, p.issue(['public']))).status, 403);
+  assert.equal((await p.read(path + '?funding=1')).status, 403);
+  assert.deepEqual(calls, before);
+  assert.equal(changes(), writes);
+  const replace = db.prepare('UPDATE live_trades SET json=? WHERE version=? AND transaction_id=?');
+  replace.run('{', version, hash);
+  assert.equal((await p.read(path + '?history=0')).status, 200);
+  const failure = await p.read(path);
+  assert.equal(failure.status, 500);
+  assert.equal((await failure.json() as { message: string }).message, '操作未完成，请检查服务状态');
+  replace.run(JSON.stringify(trade), version, hash);
+  assert.equal((await p.read(path)).status, 200);
+  assert.deepEqual(calls, before);
+});
+
 const SESSION = 'crossex-session-value-0001';
 async function withServer(views: ServiceViews | undefined, run: (call: (method: string, path: string, body?: unknown, extra?: { cookie?: boolean; marker?: boolean }) => Promise<Response>) => Promise<void>) {
   const h = createHarness();

@@ -33,7 +33,7 @@ export interface VarLighterViews {
   signals(symbol: string | null, after: string | null, limit: string | null): unknown;
   backtest(body: unknown): unknown;
   readiness(): unknown;
-  accounts(options?: { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null }): unknown;
+  accounts(options?: Partial<ReturnType<typeof parseAccountsQuery>>): unknown;
   accountsRefresh(): unknown;
   settings(body: unknown, command?: DexCommandWrite): unknown;
   pairMode(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
@@ -178,12 +178,12 @@ function parseLeadCompact(query: URLSearchParams): boolean {
   throw new LeadError(400, 'invalid_param', 'compact 仅支持 0 或 1');
 }
 
-function parseAccountsQuery(query: URLSearchParams): { trades?: string | null; funding?: string | null; points?: string | null; live?: string | null } {
-  const allowed = new Set(['trades', 'funding', 'points', 'live']);
+function parseAccountsQuery(query: URLSearchParams) {
+  const allowed = new Set(['venue', 'trades', 'funding', 'points', 'live']);
   for (const key of query.keys()) {
     if (!allowed.has(key)) throw new VarLighterError(400, 'invalid_params', `账户查询包含未知参数 ${key.slice(0, 40)}`);
   }
-  return { trades: query.get('trades'), funding: query.get('funding'), points: query.get('points'), live: query.get('live') };
+  return { venue: query.get('venue'), trades: query.get('trades'), funding: query.get('funding'), points: query.get('points'), live: query.get('live') };
 }
 
 function parseArbHistoryQuery(query: URLSearchParams): { symbol: string | null; hours: string | null; points: string | null } {

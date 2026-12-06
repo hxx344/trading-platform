@@ -225,7 +225,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
   | `/api/varlighter/scalp/profit`（`hours`、`symbol`、`points`） | 剥头皮按时间范围（`hours` `0` 表示全部保留期或 `1–2160` 默认 `168`、`points` `0–1000` 默认 `300`、可选剥头皮配对键 `symbol`）查询的 90 天持久化盈利曲线、含返佣/返佣前双口径最大回撤与绩效汇总（窗口起点归零，含覆盖起点 `tradesSince` 与可筛选配对列表 `availablePairs`，[dexspread.md](dexspread.md) 第 61 节） | 只读本地库与内存待写队列，不触发外网请求；不含地址、哈希或凭据 |
   | `/api/varlighter/arb` | 自适应套利全局配置、汇总、各双实时流候选配对的自适应参数快照与 24h 遥测（[dexspread.md](dexspread.md) 第 37 节） | 只读本地库与内存态；地址经 `read-redact` 脱敏 |
   | `/api/varlighter/arb/history`（`symbol`、`hours`、`points`） | 单个双实时流配对的自适应参数因果演化历史与构成拆解（`hours` `1–168`、`points` `0–360`，[dexspread.md](dexspread.md) 第 39 节） | 只读本地库与内存态 |
-  | `/api/varlighter/accounts`（`trades`、`funding`、`points`、`live`） | 场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（v0.124.0 放行；v0.162.0 纳入 `entropy_scalp`「Entropy 剥头皮」及同地址去重；支持按参数裁剪明细与曲线，汇总仍算全量） | 只读内存缓存与本地快照库；不含私钥/账户编号，诊断字段经 `read-redact` 脱敏 |
+  | `/api/varlighter/accounts`（`venue`、`trades`、`funding`、`points`、`live`） | 场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（v0.124.0 放行；v0.162.0 纳入 `entropy_scalp`「Entropy 剥头皮」及同地址去重；`venue` 限定成交与资金费的取数场所，可按参数裁剪明细与曲线，汇总仍算全量） | 只读内存缓存与本地快照库；不含私钥/账户编号，诊断字段经 `read-redact` 脱敏 |
   | `/api/varlighter/entropy-cost`（`from`、`to`、`limit`、`account`） | Entropy 实际扣费与返佣明细；v0.162.0 新增可选 `account`（`all \| entropy \| entropy_scalp`，默认 `all`）与分账户汇总 `accounts`/`byAccount`；v0.175.0 新增预期返佣与净费率汇总字段，v0.176.0 升级为 T3 自返 80% + 推荐人 T4 全返 50% = 130% 并补充 `selfRebateRate`/`referrerRebateRate`/`summary.expectedSelfRebateUsd`/`expectedReferrerRebateUsd` | 只读本地库，不含钱包地址原文 |
   | `/api/varlighter/readiness` | 实盘前核对清单（v0.112.0 去掉模拟盘，`/api/varlighter/paper` 不再提供） | 只读本地库 |
   | `/api/varlighter/samples`（`symbol`、`after`、`limit`） | 原始样本，见上 | 只读本地库 |

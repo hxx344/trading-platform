@@ -863,6 +863,8 @@ const ENTROPY_BOOK_TOP_MS = 10_000;
 /** 市场状态（标记价、预言机价、资金费）的一条。 */
 interface CtxPoint { at: number; mark: number | null; index: number | null; funding: number | null }
 type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book';
+type PushedLevel = [price: number, size: number | null];
+interface BookConfirmation { id: number; coin: string; at: number; bid?: PushedLevel; ask?: PushedLevel }
 
 /**
  * Entropy 的只读行情流：配对用到的每个 `io:` 市场订阅 bbo（最优买卖价）与 activeAssetCtx（标记价、预言机价、每小时资金费），
@@ -894,11 +896,11 @@ export class HyperliquidStream implements LiveStream {
   private readonly books = new Map<string, { snapshot: DepthSnapshot | null; error: string | null; askedAt: number }>();
   /** 已发出的订阅：`类型|代码`。 */
   private readonly subscribed = new Set<string>();
-  private readonly confirmAt = new Map<number, number>();
+  /** 每个市场最近的确认请求，同时用于限频和识别请求期间独立到达的买卖档。 */
+  private readonly confirmations = new Map<string, BookConfirmation>();
   private confirms: number[] = [];
   private postId = 0;
-  /** 在途的 l2Book 确认：postId → 发出时的完整代码（应答按代码找编号，编号换了币种也不会记错）。 */
-  private readonly posts = new Map<number, string>();
+  private readonly posts = new Map<number, BookConfirmation>();
   private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
   constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
   private now(): number { return (this.options.now ?? Date.now)(); }
@@ -909,10 +911,14 @@ export class HyperliquidStream implements LiveStream {
   /** 更新要订阅一档与市场状态的市场；新加的立即订阅，去掉的退订。去掉或换了币种的编号立即清空一档与市场状态的历史。 */
   setMarkets(markets: ReadonlyMap<number, string>): void {
     // Entropy 的市场编号是目录里的序号：目录变动后同一编号可能换了币种，旧币种的价格不能算到新币种上。
-    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); this.liveTopSizes.delete(id); this.topSources.delete(id); }
+    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.liveTopSizes.delete(id); this.topSources.delete(id); }
     this.coins = new Map(markets);
     this.byCoin.clear();
     for (const [id, coin] of markets) this.byCoin.set(coin, id);
+    for (const [coin, request] of this.confirmations) if (!this.byCoin.has(coin)) {
+      this.posts.delete(request.id);
+      this.confirmations.delete(coin);
+    }
     this.syncSubscriptions();
   }
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
@@ -1049,14 +1055,15 @@ export class HyperliquidStream implements LiveStream {
     const segmentStart = this.segments.at(-1)?.end === null ? this.segments.at(-1)!.start : Infinity;
     for (const [id, coin] of this.coins) {
       if (this.confirms.length >= ENTROPY_CONFIRM_PER_MIN) break;
-      const last = this.top.get(id)?.at(-1)?.at ?? -Infinity, asked = this.confirmAt.get(id) ?? -Infinity;
-      if ((last >= segmentStart && now - last < ENTROPY_CONFIRM_MS) || now - asked < 60_000) continue;
-      this.confirmAt.set(id, now); this.confirms.push(now);
-      const postId = ++this.postId;
-      this.posts.set(postId, coin);
-      this.send({ method: 'post', id: postId, request: { type: 'info', payload: { type: 'l2Book', coin } } });
+      const last = this.top.get(id)?.at(-1)?.at ?? -Infinity, previous = this.confirmations.get(coin);
+      if ((last >= segmentStart && now - last < ENTROPY_CONFIRM_MS) || (previous && now - previous.at < 60_000)) continue;
+      if (previous) this.posts.delete(previous.id);
+      const request: BookConfirmation = { id: ++this.postId, coin, at: now };
+      this.confirmations.set(coin, request);
+      this.posts.set(request.id, request);
+      this.confirms.push(now);
+      this.send({ method: 'post', id: request.id, request: { type: 'info', payload: { type: 'l2Book', coin } } });
     }
-    if (this.posts.size > 500) this.posts.clear();
     const cutoff = now - HISTORY_MS;
     for (const points of this.top.values()) prune(points, cutoff);
     for (const points of this.topChanges.values()) prune(points, cutoff);
@@ -1081,7 +1088,10 @@ export class HyperliquidStream implements LiveStream {
     if (channel === 'bbo' && payload) {
       const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined, bbo = payload.bbo;
       if (id === undefined || !Array.isArray(bbo)) return;
-      this.record(id, now, decimal(object(bbo[0])?.px), decimal(object(bbo[1])?.px), positiveDecimal(object(bbo[0])?.sz), positiveDecimal(object(bbo[1])?.sz), payload.time);
+      const bid = positiveDecimal(object(bbo[0])?.px), ask = positiveDecimal(object(bbo[1])?.px);
+      if ((bbo[0] != null && bid === null) || (bbo[1] != null && ask === null)) return;
+      const bidSz = positiveDecimal(object(bbo[0])?.sz), askSz = positiveDecimal(object(bbo[1])?.sz);
+      this.pushedTop(id, now, bid, ask, bidSz, askSz, payload.time);
       return;
     }
     if (channel === 'activeAssetCtx' && payload) {
@@ -1101,27 +1111,27 @@ export class HyperliquidStream implements LiveStream {
     if (channel === 'l2Book' && payload) {
       const coin = typeof payload.coin === 'string' ? payload.coin : '';
       const book = this.books.get(coin), topId = this.byCoin.get(coin);
-      let levels: { bids: [number, number][]; asks: [number, number][] };
+      let levels: ReturnType<typeof parseL2Levels> | undefined;
       try {
         levels = parseL2Levels(payload);
         if (book) { book.snapshot = depthSnapshot(levels, now); book.error = null; }
       } catch (error) {
         if (book) { book.snapshot = null; book.error = errorText(error); }
-        return;
+        // 单边仍可更新在途确认；先让读取深度的调用方看到快照已失效。
+        if (!levels || (levels.bids.length && levels.asks.length)) return;
       }
-      // 盘口推送也确认一档：价变了就记，没变的每 ENTROPY_BOOK_TOP_MS 记一次。
       if (topId !== undefined) {
-        const bid = levels.bids[0]?.[0] ?? null, ask = levels.asks[0]?.[0] ?? null, previous = this.top.get(topId)?.at(-1);
-        const bidSz = positiveDecimal(levels.bids[0]?.[1]), askSz = positiveDecimal(levels.asks[0]?.[1]);
-        if (bid !== null && ask !== null && bid > 0 && ask >= bid) this.liveTopSizes.set(topId, { bid, ask, bidSz, askSz, at: now });
-        if (!previous || previous.bid !== bid || previous.ask !== ask || now - previous.at >= ENTROPY_BOOK_TOP_MS) this.record(topId, now, bid, ask, bidSz, askSz, payload.time);
+        const bid = levels.bids[0], ask = levels.asks[0];
+        this.pushedTop(topId, now, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null, payload.time, true);
       }
       return;
     }
     if (channel === 'post' && payload) {
-      const coin = typeof payload.id === 'number' ? this.posts.get(payload.id) : undefined;
-      if (coin === undefined) return;
-      this.posts.delete(payload.id as number);
+      const request = typeof payload.id === 'number' ? this.posts.get(payload.id) : undefined;
+      if (!request) return;
+      this.posts.delete(request.id);
+      if (now < request.at || now - request.at > TOP_MAX_AGE_MS) return;
+      const { coin } = request;
       const id = this.byCoin.get(coin);
       if (id === undefined) return;
       const response = object(payload.response);
@@ -1132,9 +1142,33 @@ export class HyperliquidStream implements LiveStream {
         const { bids, asks } = parseL2Levels(book);
         const bid = bids[0], ask = asks[0];
         if (!bid || !ask || bid[0] >= ask[0]) return;
-        this.record(id, now, bid[0], ask[0], bid[1], ask[1], book.time);
+        const [bidPrice, bidSize] = request.bid ?? bid, [askPrice, askSize] = request.ask ?? ask;
+        if (bidPrice >= askPrice) return;
+        this.record(id, now, bidPrice, askPrice, bidSize, askSize, request.bid || request.ask ? undefined : book.time);
       } catch { /* 格式不对的回应跳过 */ }
     }
+  }
+  private pushedTop(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null, time?: unknown, depth = false): void {
+    if (bid !== null && ask !== null && bid > ask) return;
+    const request = this.confirmations.get(this.coins.get(id)!);
+    if (bid === null || ask === null) {
+      if (!request || !this.posts.has(request.id) || now - request.at > TOP_MAX_AGE_MS) return;
+      if (bid !== null) request.bid = [bid, bidSz];
+      if (ask !== null) request.ask = [ask, askSz];
+      if (!request.bid || !request.ask || request.bid[0] >= request.ask[0]) return;
+      this.posts.delete(request.id);
+      this.record(id, now, request.bid[0], request.ask[0], request.bid[1], request.ask[1]);
+      return;
+    }
+    if (request) this.posts.delete(request.id);
+    if (depth) {
+      const previous = this.top.get(id)?.at(-1);
+      if (previous?.bid === bid && previous.ask === ask && previous.at >= this.segments.at(-1)!.start && now - previous.at < ENTROPY_BOOK_TOP_MS) {
+        this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
+        return;
+      }
+    }
+    this.record(id, now, bid, ask, bidSz, askSz, time);
   }
   /** time 是推送自带的区块毫秒时间，原样传入；不是正整数的不记。 */
   private record(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null = null, askSz: number | null = null, time?: unknown): void {
@@ -1165,7 +1199,7 @@ export class HyperliquidStream implements LiveStream {
     }
     this.state.connected = false;
     this.marketHealth.disconnect();
-    this.subscribed.clear(); this.posts.clear(); this.confirmAt.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
+    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();

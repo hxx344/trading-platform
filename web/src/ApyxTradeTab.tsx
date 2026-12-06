@@ -8,6 +8,7 @@ import { APYX_MAX_TIERS, type ApyxExecMode } from '../../src/apyx/exec-types.ts'
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { boundVaultFundingBlocker, readVaultBinding } from './apyx-vault-binding.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { fmtDateTime, fmtRatio, fmtSignedPct, fmtUsdPrice } from './apyx-form.ts';
 import {
@@ -36,6 +37,11 @@ export interface ApyxTradeTabProps {
   liveError: string | null;
   onRefresh: () => Promise<void>;
   onExpired: () => void;
+}
+
+function browserStartBlocker(state: ApyxExecStateView, liveError: string | null): string | null {
+  return liveStartBlocker(state, liveError)
+    ?? (state.wallet.mode === 'vault' ? boundVaultFundingBlocker(state.wallet, readVaultBinding()) : null);
 }
 
 export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTradeTabProps) {
@@ -84,7 +90,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
     if (busyRef.current) return;
     if (mode === 'live') {
       const snap = stateRef.current;
-      const blocker = liveStartBlocker(snap, liveErrorRef.current);
+      const blocker = browserStartBlocker(snap, liveErrorRef.current);
       if (blocker) {
         setNotice({ tone: 'warning', text: blocker });
         return;
@@ -111,7 +117,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
       });
       if (!ok || !dialog.isAlive() || busyRef.current) return;
       const cur = stateRef.current;
-      const afterBlocker = liveStartBlocker(cur, liveErrorRef.current);
+      const afterBlocker = browserStartBlocker(cur, liveErrorRef.current);
       if (afterBlocker) {
         setNotice({ tone: 'warning', text: `确认期间实盘条件已变化：${afterBlocker}` });
         return;
@@ -597,7 +603,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
-  const clientBlocker = liveStartBlocker(state, liveError);
+  const clientBlocker = browserStartBlocker(state, liveError);
   const effectiveBlockers = state.liveBlockers.length > 0
     ? state.liveBlockers
     : (clientBlocker && !liveError ? [clientBlocker] : []);

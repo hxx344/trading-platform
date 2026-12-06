@@ -2,6 +2,7 @@
 import type { ApyxExecStateView, ApyxVaultSetupView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxOnchainVaultState, SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
+import { normalizedApyxAddress } from './apyx-address.ts';
 import type { ApyxCowOrderRecord, ApyxExecConfig, ApyxExecMode, ApyxExecStatus, ApyxPositionStatus, ApyxVaultTxKind, ApproveTxStatus } from '../../src/apyx/exec-types.ts';
 import {
   APYX_MAX_DISCOUNT_PCT,
@@ -299,7 +300,7 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
 }
 
 export function isEthAddress(raw: string): boolean {
-  return /^0x[0-9a-fA-F]{40}$/.test(raw.trim());
+  return normalizedApyxAddress(raw) !== null;
 }
 
 export function isZeroEthAddress(addr: string | null | undefined): boolean {
@@ -347,12 +348,14 @@ export interface WalletSetupDraft {
   vaultAddress: string;
   operatorPrivateKey: string;
   expectedOwner: string;
+  creationTxHash?: string;
+  legacyRecovery?: boolean;
   privateKey: string;
   rpcUrl: string;
 }
 
 export type WalletSetupPayload =
-  | { mode: 'vault'; vaultAddress: string; operatorPrivateKey: string; expectedOwner?: string; rpcUrl?: string }
+  | { mode: 'vault'; vaultAddress: string; operatorPrivateKey: string; expectedOwner: string; creationTxHash?: string; rpcUrl?: string }
   | { mode: 'eoa'; privateKey: string; rpcUrl?: string };
 
 export function validateWalletSetupDraft(
@@ -388,13 +391,15 @@ export function validateWalletSetupDraft(
     return { ok: false, error: 'Operator 代理热私钥须为 64 位十六进制字符串（可带 0x）' };
   }
   const expectedOwner = draft.expectedOwner.trim();
-  if (expectedOwner) {
-    if (!isNonZeroEthAddress(expectedOwner)) {
-      return { ok: false, error: '预期冷钱包 Owner 地址格式无效或为零地址' };
-    }
-    if (expectedOwner.toLowerCase() === vaultAddress.toLowerCase()) {
-      return { ok: false, error: '冷钱包 Owner 地址不能与 Vault 合约地址相同' };
-    }
+  if (!isNonZeroEthAddress(expectedOwner)) {
+    return { ok: false, error: '请填写有效的预期冷钱包 Owner 地址' };
+  }
+  if (expectedOwner.toLowerCase() === vaultAddress.toLowerCase()) {
+    return { ok: false, error: '冷钱包 Owner 地址不能与 Vault 合约地址相同' };
+  }
+  const creationTxHash = draft.creationTxHash?.trim() ?? '';
+  if ((!creationTxHash && !draft.legacyRecovery) || (creationTxHash && !/^0x[0-9a-f]{64}$/i.test(creationTxHash))) {
+    return { ok: false, error: '请填写主网上创建该金库的交易哈希（0x 加 64 位十六进制）' };
   }
   return {
     ok: true,
@@ -402,7 +407,8 @@ export function validateWalletSetupDraft(
       mode: 'vault',
       vaultAddress,
       operatorPrivateKey: opPk.startsWith('0x') || opPk.startsWith('0X') ? `0x${opPk.slice(2)}` : `0x${opPk}`,
-      ...(expectedOwner ? { expectedOwner } : {}),
+      expectedOwner,
+      ...(creationTxHash ? { creationTxHash } : {}),
       ...(rpc ? { rpcUrl: rpc } : {}),
     },
   };
@@ -447,7 +453,7 @@ export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | null | u
   };
 }
 
-export function validateVaultGuardDraft(draft: VaultGuardDraft): { ok: true; guardConfig: Record<string, unknown> } | { ok: false; error: string } {
+export function validateVaultGuardDraft(draft: VaultGuardDraft): { ok: true; guardConfig: SerializedVaultGuardConfig } | { ok: false; error: string } {
   const minOracleCr = parseDecimalToScaledString(draft.minOracleCr, 8, 'CR 预言机下限', {
     minRaw: 10_000_000n,
     maxRaw: 105_000_000n,
@@ -554,9 +560,24 @@ export interface VaultOwnerCalldataDraft {
   guard: VaultGuardDraft;
 }
 
+export type VaultIntent =
+  | { action: 'deploy'; owner: string; operator: string; guardConfig: SerializedVaultGuardConfig }
+  | { action: 'setGuardConfig'; vaultAddress: string; guardConfig: SerializedVaultGuardConfig }
+  | { action: 'approveRelayer'; vaultAddress: string; token: 'USDC' | 'apxUSD'; amount: string; expectedAllowanceRaw: string }
+  | { action: 'depositUsdc'; vaultAddress: string; amount: string }
+  | { action: 'setOperator'; vaultAddress: string; newOperator: string }
+  | { action: 'transferOwnership'; vaultAddress: string; newOwner: string }
+  | { action: 'withdrawToken'; vaultAddress: string; tokenAddress: string; to: string; amountRaw: string }
+  | { action: 'withdrawETH'; vaultAddress: string; to: string; amountWei: string }
+  | { action: 'rescueERC20'; vaultAddress: string; tokenAddress: string; to: string }
+  | { action: 'revokeRelayerApprovals' | 'pause' | 'unpause' | 'bumpOrderEpoch' | 'acceptOwnership' | 'cancelOwnershipTransfer'; vaultAddress: string };
+
+type VaultRequestResult = { ok: true; body: VaultIntent } | { ok: false; error: string };
+
 export function buildOwnerCalldataRequest(
   draft: VaultOwnerCalldataDraft,
-): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+  expectedAllowanceRaw: string | null = null,
+): VaultRequestResult {
   const action = draft.action;
   if (action === 'deploy') {
     if (!isNonZeroEthAddress(draft.owner)) {
@@ -587,19 +608,8 @@ export function buildOwnerCalldataRequest(
   }
 
   switch (action) {
-    case 'approveRelayer': {
-      const decimals = draft.token === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
-      const maxRaw = BigInt(VAULT_BOUNDS.maxRelayerApproveTokens) * (10n ** BigInt(decimals));
-      const amt = parseDecimalToScaledString(draft.approveAmount, decimals, `${draft.token} 授权额度`, {
-        minRaw: 0n,
-        maxRaw,
-      });
-      if (!amt.ok) return amt;
-      return {
-        ok: true,
-        body: { action, vaultAddress, token: draft.token, amount: draft.approveAmount.trim() },
-      };
-    }
+    case 'approveRelayer':
+      return buildQuickApproveRequest(vaultAddress, draft.token, draft.approveAmount, expectedAllowanceRaw);
     case 'revokeRelayerApprovals':
     case 'pause':
     case 'unpause':
@@ -712,6 +722,29 @@ export function filterActiveVaultOrders(state: ApyxExecStateView): ApyxCowOrderR
   );
 }
 
+/** 入金、扩大授权与实盘共享同一组来源及当前权限证据。空 pendingOwner 表示未读到。 */
+export function vaultFundingBlocker(w: ApyxExecStateView['wallet']): string | null {
+  const v = w.vault;
+  if (!w.configured || w.mode !== 'vault' || !v || !w.onchain || w.error || w.onchainError) {
+    return '尚未核实金库主网状态';
+  }
+  if (v.legacy !== false || v.creationVerified !== true) return '金库缺少新版创建证明，仅可进行撤权、暂停或提取等恢复操作';
+  if (v.creationHeight === null || !Number.isSafeInteger(v.creationHeight) || v.creationHeight < 0 || w.onchain.blockNumber < v.creationHeight) return '金库状态尚未覆盖已确认的创建区块';
+  if (v.codeVerified !== true || v.codeHashMismatch !== false || v.error) return '金库合约字节码未通过核验';
+  const vaultAddress = w.vaultAddress?.toLowerCase();
+  if (!vaultAddress || !isNonZeroEthAddress(vaultAddress) || v.vaultAddress.toLowerCase() !== vaultAddress
+    || w.tradingAddress?.toLowerCase() !== vaultAddress || w.onchain.address.toLowerCase() !== vaultAddress || w.onchain.chainId !== 1) {
+    return '资金地址与当前主网金库不一致';
+  }
+  const owner = w.expectedOwner?.toLowerCase();
+  const operator = w.operatorAddress?.toLowerCase();
+  if (!owner || !isNonZeroEthAddress(owner) || owner !== v.owner?.toLowerCase()) return '链上 Owner 与预期冷钱包不一致';
+  if (!operator || !isNonZeroEthAddress(operator) || operator !== v.operator?.toLowerCase() || !v.operatorMatches) return '链上 Operator 与本地热钱包不一致';
+  if (!v.ownerSeparationOk || new Set([vaultAddress, owner, operator]).size !== 3) return 'Owner、Operator 与金库地址必须相互独立';
+  if (!isZeroEthAddress(v.pendingOwner)) return '尚未核实所有权移交已清除（pendingOwner 必须为零地址）';
+  return null;
+}
+
 export function liveStartBlocker(state: ApyxExecStateView, liveError: string | null): string | null {
   if (liveError) return `状态刷新失败（${liveError}），请恢复连接后再启动实盘`;
   if (state.liveBlockers.length > 0) return state.liveBlockers[0]!;
@@ -739,6 +772,8 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
     }
     if (!v.operatorMatches) return 'ApyxCowVault 链上 operator 与当前 Operator 热钱包不一致';
     if (!v.ownerSeparationOk) return 'ApyxCowVault 链上 owner 与 operator/vault 地址重合（违反冷热分权）';
+    const fundingError = vaultFundingBlocker(w);
+    if (fundingError) return fundingError;
     if (v.paused !== false) return 'ApyxCowVault 当前处于链上锁定状态（paused=true），需冷钱包 Owner 执行 unpause';
     if (v.oracleValid !== true) return '金库预言机状态未核实或已超合约陈旧/界限，Vault 合约将拒签 CoW 订单';
     if (!w.onchain) return w.onchainError ?? '尚未读到 Vault 与 Operator 主网链上状态';
@@ -860,7 +895,7 @@ export interface VaultStageDraft {
 
 export function validateVaultStageDraft(
   draft: VaultStageDraft,
-): { ok: true; payload: { expectedOwner: string; operatorPrivateKey: string; guardConfig: Record<string, unknown>; rpcUrl?: string } } | { ok: false; error: string } {
+): { ok: true; payload: { expectedOwner: string; operatorPrivateKey: string; guardConfig: SerializedVaultGuardConfig; rpcUrl?: string } } | { ok: false; error: string } {
   const owner = draft.expectedOwner.trim();
   if (!isNonZeroEthAddress(owner)) {
     return { ok: false, error: '请填写有效的冷钱包 Owner 地址（硬件钱包或 Safe 多签地址，不可为零地址）' };
@@ -937,7 +972,7 @@ export function vaultDeployBlocker(
   return null;
 }
 
-export function vaultDeployConfirmText(setup: ApyxVaultSetupView): string {
+export function vaultDeployConfirmText(setup: ApyxVaultSetupView, guardSummary = vaultSetupGuardSummary(setup.guardConfig)): string {
   const isRetry = Boolean(setup.deploy);
   const feeText = setup.estDeployFeeWei ? `约 ${formatRawToken(setup.estDeployFeeWei, 18, 5)} ETH（最坏上限，实际按链上 Gas 结算）` : '按主网实时 Gas 结算';
   return [
@@ -946,7 +981,7 @@ export function vaultDeployConfirmText(setup: ApyxVaultSetupView): string {
       : '确认由 Operator 热钱包在以太坊主网一键部署 ApyxCowVault 代理金库合约？',
     `冷钱包 Owner（资产与授权独占）：${setup.expectedOwner}`,
     `代理 Operator（仅付 Gas / 签单，零提币权限）：${setup.operatorAddress}`,
-    `链上护栏：${vaultSetupGuardSummary(setup.guardConfig)}`,
+    `链上护栏：${guardSummary}`,
     `预估部署费用：${feeText}（当前余额 ${formatRawToken(setup.ethWei, 18, 5)} ETH）`,
     `主网节点：${setup.rpcHost}`,
     '部署者地址在合约内不具备任何管理特权，部署完成后请由冷钱包向金库转入 USDC 并授权 GPv2VaultRelayer。',
@@ -956,7 +991,7 @@ export function vaultDeployConfirmText(setup: ApyxVaultSetupView): string {
 export function buildQuickDepositRequest(
   vaultAddress: string,
   amount: string,
-): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+): VaultRequestResult {
   if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
   const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.usdc, '转入 USDC 数量', {
     minRaw: 1n,
@@ -973,15 +1008,20 @@ export function buildQuickApproveRequest(
   vaultAddress: string,
   token: 'USDC' | 'apxUSD',
   amount: string,
-): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+  expectedAllowanceRaw: string | null,
+): VaultRequestResult {
   if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
   const decimals = token === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
   const maxRaw = BigInt(VAULT_BOUNDS.maxRelayerApproveTokens) * 10n ** BigInt(decimals);
   const amt = parseDecimalToScaledString(amount, decimals, `${token} 授权额度`, { minRaw: 0n, maxRaw });
   if (!amt.ok) return amt;
+  const previous = amt.value === '0' ? '0' : expectedAllowanceRaw;
+  if (!previous || !/^\d{1,78}$/.test(previous) || BigInt(previous) >= 2n ** 256n) {
+    return { ok: false, error: '尚未核实当前链上授权额度，请刷新后重试' };
+  }
   return {
     ok: true,
-    body: { action: 'approveRelayer', vaultAddress: vaultAddress.trim(), token, amount: amount.trim() },
+    body: { action: 'approveRelayer', vaultAddress: vaultAddress.trim(), token, amount: amount.trim(), expectedAllowanceRaw: previous },
   };
 }
 
@@ -994,7 +1034,7 @@ export function buildQuickWithdrawRequest(input: {
   amount: string;
   to: string;
   vaultEthWei?: string | null;
-}): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+}): VaultRequestResult {
   if (!isNonZeroEthAddress(input.vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
   if (!isNonZeroEthAddress(input.to)) return { ok: false, error: '接收地址须为有效的非零以太坊地址' };
   const vaultAddress = input.vaultAddress.trim();
@@ -1008,7 +1048,7 @@ export function buildQuickWithdrawRequest(input: {
     }
     const amt = parseDecimalToScaledString(input.amount, 18, '提取 ETH 数量', { minRaw: 1n });
     if (!amt.ok) return amt;
-    return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountEth: input.amount.trim() } };
+    return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: amt.value } };
   }
 
   const tokenAddress = input.asset === 'USDC' ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd;
@@ -1020,7 +1060,7 @@ export function buildQuickWithdrawRequest(input: {
   if (!amt.ok) return amt;
   return {
     ok: true,
-    body: { action: 'withdrawToken', vaultAddress, tokenAddress, to, amount: input.amount.trim() },
+    body: { action: 'withdrawToken', vaultAddress, tokenAddress, to, amountRaw: amt.value },
   };
 }
 
@@ -1075,25 +1115,16 @@ export interface VaultReadyChecklist {
   steps: readonly VaultChecklistStep[];
 }
 
-export function vaultReadyChecklist(state: ApyxExecStateView): VaultReadyChecklist {
+export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: string | null = null): VaultReadyChecklist {
   const enabledTiers = state.config.tiers.filter(t => t.enabled);
   const minTierUsdc = enabledTiers.length > 0 ? Math.min(...enabledTiers.map(t => t.amountUsdc)) : 500;
   const minTierRaw = BigInt(Math.round(minTierUsdc * 1e6));
   const v = state.wallet.vault;
   const oc = state.wallet.onchain;
 
-  const contractOk = Boolean(v?.codeVerified && v.operatorMatches && v.ownerSeparationOk && v.paused === false);
-  const contractDetail = !v
-    ? '正在读取合约链上状态…'
-    : !v.codeVerified
-      ? '合约字节码未通过核验'
-      : !v.ownerSeparationOk
-        ? '冷热分权异常，请检查 Owner/Operator 地址'
-        : !v.operatorMatches
-          ? '链上 Operator 与本地热钱包不一致'
-          : v.paused
-            ? '金库当前已链上锁定（paused = true），须由冷钱包 Owner 解锁'
-            : '字节码、冷热分权与 Operator 均已核验';
+  const fundingError = localBlocker ?? vaultFundingBlocker(state.wallet);
+  const contractOk = !fundingError && v?.paused === false;
+  const contractDetail = fundingError ?? (contractOk ? '创建来源、固定字节码与当前角色均已核验' : '金库已锁定或尚未读到暂停状态');
 
   const usdcBalRaw = oc ? BigInt(oc.usdcBalanceRaw) : 0n;
   const depositOk = Boolean(oc && usdcBalRaw >= minTierRaw);
@@ -1101,7 +1132,7 @@ export function vaultReadyChecklist(state: ApyxExecStateView): VaultReadyCheckli
     ? '正在读取金库 USDC 余额…'
     : depositOk
       ? `当前余额 ${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC（满足最小单档 $${minTierUsdc}）`
-      : `当前余额 ${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请向金库转入至少 $${minTierUsdc} USDC`;
+      : fundingError ? '入金已关闭' : `当前余额 ${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请向金库转入至少 $${minTierUsdc} USDC`;
 
   const usdcAllowRaw = oc ? BigInt(oc.usdcAllowanceRaw) : 0n;
   const approveOk = Boolean(oc && usdcAllowRaw >= minTierRaw);
@@ -1109,7 +1140,7 @@ export function vaultReadyChecklist(state: ApyxExecStateView): VaultReadyCheckli
     ? '正在读取 CoW Relayer 授权额度…'
     : approveOk
       ? `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC 给 GPv2VaultRelayer`
-      : `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请由冷钱包授权至少 $${minTierUsdc} USDC`;
+      : fundingError ? '新增授权已关闭' : `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请由冷钱包授权至少 $${minTierUsdc} USDC`;
 
   return {
     allDone: contractOk && depositOk && approveOk,

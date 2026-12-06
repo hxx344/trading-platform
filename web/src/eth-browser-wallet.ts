@@ -1,8 +1,10 @@
-// 零外部依赖的以太坊浏览器钱包适配器（EIP-6963 多钱包发现 + window.ethereum 回退）。
+// 以太坊浏览器钱包适配器（EIP-6963 多钱包发现 + window.ethereum 回退）。
 // 安全与 CSP 约束：
 // 1) 严禁将 EIP-6963 的 info.icon（data:/外链）渲染为 <img>（站内 CSP 锁死 img-src 'self'），仅展示纯文本名称与本地图标；
 // 2) 每次发起 eth_sendTransaction 前实时重读 eth_chainId（须为以太坊主网 0x1）与 eth_accounts（校验地址匹配/防切号防切链）；
 // 3) 仅经由浏览器插件标准接口发交易，前端与服务端均永不接触用户冷钱包私钥。
+
+import { normalizedApyxAddress, sameApyxAddress } from './apyx-address.ts';
 
 export interface Eip1193Provider {
   request(args: { method: string; params?: readonly unknown[] }): Promise<unknown>;
@@ -36,14 +38,30 @@ export interface BrowserTxReceipt {
 }
 
 export interface PendingBrowserTxRecord {
-  txHash: string;
+  txHash: string | null;
   kind: 'deploy' | 'owner_action';
   label: string;
-  from: string;
+  from: string | null;
   startedAt: number;
   operatorAddress?: string;
   vaultAddress?: string;
   contractAddress?: string;
+  expectedNonce?: string;
+  setupId?: string;
+  releasedLegacy?: true;
+  creationOwner?: string;
+  historical?: true;
+  deploymentDigest?: string;
+  retryAt?: number;
+  conflict?: string;
+  candidateHash?: string;
+  operation?: 'operator' | 'reset';
+  requestId?: string;
+  previousHash?: string;
+  revision?: string;
+  walletRequestId?: string;
+  archived?: true;
+  finalizedRevert?: true;
 }
 
 export interface PendingBrowserTxScope {
@@ -52,11 +70,36 @@ export interface PendingBrowserTxScope {
   vaultAddress?: string;
 }
 
-const ETH_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+export interface InspectedVaultSource {
+  hash: string;
+  contractAddress: string;
+  owner: string;
+  operator: string;
+  legacy: boolean;
+}
+
+export function canDiscardBrowserDeployment(record: PendingBrowserTxRecord | null): boolean {
+  return Boolean(record?.conflict && (record.historical || record.finalizedRevert));
+}
+
+export function trackedDeploymentHash(record: PendingBrowserTxRecord | null) {
+  return record?.candidateHash ?? record?.txHash ?? null;
+}
+
+/** 钱包替换交易只能沿用此次确认的发送人、nonce、CREATE 地址和完整构造意图。 */
+export function sameBrowserDeployment(a: PendingBrowserTxRecord | null, b: PendingBrowserTxRecord): boolean {
+  return !!a && !!a.expectedNonce && !!a.contractAddress && !!a.deploymentDigest && a.kind === 'deploy' && b.kind === 'deploy'
+    && sameApyxAddress(a.operatorAddress, b.operatorAddress) && sameApyxAddress(a.from, b.from) && a.startedAt === b.startedAt
+    && a.setupId === b.setupId && a.expectedNonce === b.expectedNonce && sameApyxAddress(a.contractAddress, b.contractAddress) && a.deploymentDigest === b.deploymentDigest;
+}
+
+const validEthAddress = (input: unknown) => normalizedApyxAddress(input) !== null;
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const RPC_NONCE_RE = /^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i;
 export const ETH_MAINNET_CHAIN_HEX = '0x1';
 const PENDING_TX_STORAGE_KEY = 'tp:apyx:pending-browser-tx:v1';
+const pendingDeployKey = (operator: string) => `tp:apyx:deploy:${operator.toLowerCase()}:v1`;
 
 interface Eip6963AnnounceDetail {
   info?: { uuid?: unknown; name?: unknown; rdns?: unknown };
@@ -196,6 +239,7 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
     });
   };
 
+  scanLegacy();
   const timer = globalThis.setTimeout(scanLegacy, 60);
   emit();
 
@@ -212,7 +256,7 @@ export async function readBrowserWalletState(provider: Eip1193Provider): Promise
     provider.request({ method: 'eth_chainId' }),
   ]);
   const first = Array.isArray(accountsRaw) ? accountsRaw[0] : null;
-  if (typeof first !== 'string' || !ETH_ADDR_RE.test(first)) return null;
+  if (typeof first !== 'string' || !validEthAddress(first)) return null;
   const chainIdHex = normalizeChainIdHex(chainRaw);
   return {
     address: first.toLowerCase(),
@@ -225,7 +269,7 @@ export async function readBrowserWalletState(provider: Eip1193Provider): Promise
 export async function connectBrowserWallet(provider: Eip1193Provider): Promise<BrowserWalletConnection> {
   const accountsRaw = await provider.request({ method: 'eth_requestAccounts' });
   const first = Array.isArray(accountsRaw) ? accountsRaw[0] : null;
-  if (typeof first !== 'string' || !ETH_ADDR_RE.test(first)) {
+  if (typeof first !== 'string' || !validEthAddress(first)) {
     throw new Error('浏览器钱包未返回有效的以太坊地址');
   }
   const chainRaw = await provider.request({ method: 'eth_chainId' });
@@ -263,22 +307,25 @@ export async function sendBrowserTx(
     to: string | null;
     data: string;
     valueHex?: string;
+    expectedNonce?: string;
+    onWalletRequest?: () => void;
   },
 ): Promise<{ txHash: string; from: string }> {
-  const [chainRaw, accountsRaw] = await Promise.all([
+  const [chainRaw, accountsRaw, nonceRaw] = await Promise.all([
     provider.request({ method: 'eth_chainId' }),
     provider.request({ method: 'eth_accounts' }),
+    params.expectedNonce === undefined ? undefined : provider.request({ method: 'eth_getTransactionCount', params: [params.expectedFrom, 'pending'] }),
   ]);
   const chainIdHex = normalizeChainIdHex(chainRaw);
   if (chainIdHex !== ETH_MAINNET_CHAIN_HEX) {
     throw new Error(`当前钱包网络为 ${chainIdLabel(chainIdHex)}，请先切换至以太坊主网（chainId = 1）`);
   }
   const active = Array.isArray(accountsRaw) ? accountsRaw[0] : null;
-  if (typeof active !== 'string' || !ETH_ADDR_RE.test(active)) {
+  if (typeof active !== 'string' || !validEthAddress(active)) {
     throw new Error('浏览器钱包连接已断开，请重新点击「连接钱包」');
   }
   const activeLower = active.toLowerCase();
-  if (params.expectedFrom && activeLower !== params.expectedFrom.toLowerCase()) {
+  if (params.expectedFrom && !sameApyxAddress(activeLower, params.expectedFrom)) {
     throw new Error(`当前钱包账号（${activeLower}）与要求地址（${params.expectedFrom.toLowerCase()}）不一致，请在钱包内切换账号后重试`);
   }
   const rejectedList = Array.isArray(params.rejectFrom)
@@ -286,11 +333,11 @@ export async function sendBrowserTx(
     : (params.rejectFrom ? [params.rejectFrom] : []);
   if (rejectedList.some(addr => {
     const trimmed = typeof addr === 'string' ? addr.trim() : '';
-    return Boolean(trimmed && ETH_ADDR_RE.test(trimmed) && activeLower === trimmed.toLowerCase());
+    return Boolean(trimmed && validEthAddress(trimmed) && activeLower === trimmed.toLowerCase());
   })) {
     throw new Error('冷热分权拦截：当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包或独立部署钱包');
   }
-  if (params.to !== null && (!ETH_ADDR_RE.test(params.to) || params.to.toLowerCase() === ZERO_ADDR)) {
+  if (params.to !== null && (!validEthAddress(params.to) || params.to.toLowerCase() === ZERO_ADDR)) {
     throw new Error('目标合约地址格式无效');
   }
   if (!/^0x[0-9a-fA-F]+$/.test(params.data) || params.data.length % 2 !== 0) {
@@ -305,7 +352,14 @@ export async function sendBrowserTx(
   if (params.to !== null) {
     txObject.to = params.to.toLowerCase();
   }
+  if (params.expectedNonce !== undefined) {
+    if (params.to !== null || !RPC_NONCE_RE.test(params.expectedNonce) || typeof nonceRaw !== 'string'
+      || nonceRaw.toLowerCase() !== params.expectedNonce.toLowerCase()) throw new Error('钱包部署 nonce 已变更，请重新核对收款金库地址');
+    txObject.nonce = params.expectedNonce;
+    txObject.chainId = ETH_MAINNET_CHAIN_HEX;
+  }
 
+  params.onWalletRequest?.();
   const txHashRaw = await provider.request({
     method: 'eth_sendTransaction',
     params: [txObject],
@@ -327,14 +381,14 @@ function parseRawReceipt(txHash: string, raw: unknown): BrowserTxReceipt | null 
   if (typeof receipt.blockNumber === 'string' && /^0x[0-9a-f]+$/i.test(receipt.blockNumber)) {
     blockNumber = Number(BigInt(receipt.blockNumber));
   }
-  const rawContract = typeof receipt.contractAddress === 'string' ? receipt.contractAddress.toLowerCase() : null;
-  const contractAddress = rawContract && ETH_ADDR_RE.test(rawContract) && rawContract !== ZERO_ADDR
+  const rawContract = normalizedApyxAddress(receipt.contractAddress);
+  const contractAddress = rawContract && rawContract !== ZERO_ADDR
     ? rawContract
     : null;
   return { txHash: txHash.toLowerCase(), status, blockNumber, contractAddress };
 }
 
-function raceWithTimeoutAndSignal<T>(
+export function raceWithTimeoutAndSignal<T>(
   promise: Promise<T>,
   timeoutMs: number,
   signal?: AbortSignal,
@@ -463,62 +517,183 @@ function browserSessionStorage(): StorageLike | null {
 export function savePendingBrowserTx(record: PendingBrowserTxRecord): void {
   try {
     const store = browserSessionStorage();
-    if (!store) return;
     const normalized: PendingBrowserTxRecord = {
-      txHash: record.txHash.toLowerCase(),
+      txHash: record.txHash?.toLowerCase() ?? null,
       kind: record.kind,
       label: record.label,
-      from: record.from.toLowerCase(),
+      from: record.from?.toLowerCase() ?? null,
       startedAt: record.startedAt,
-      ...(record.operatorAddress && ETH_ADDR_RE.test(record.operatorAddress) ? { operatorAddress: record.operatorAddress.toLowerCase() } : {}),
-      ...(record.vaultAddress && ETH_ADDR_RE.test(record.vaultAddress) ? { vaultAddress: record.vaultAddress.toLowerCase() } : {}),
-      ...(record.contractAddress && ETH_ADDR_RE.test(record.contractAddress) && record.contractAddress.toLowerCase() !== ZERO_ADDR
+      ...(record.historical ? { historical: true } : {}),
+      ...(record.deploymentDigest ? { deploymentDigest: record.deploymentDigest } : {}),
+      ...(record.expectedNonce && RPC_NONCE_RE.test(record.expectedNonce) ? { expectedNonce: record.expectedNonce } : {}),
+      ...(record.setupId ? { setupId: record.setupId } : {}),
+      ...(record.releasedLegacy ? { releasedLegacy: true } : {}),
+      ...(record.creationOwner ? { creationOwner: record.creationOwner } : {}),
+      ...(record.retryAt !== undefined ? { retryAt: record.retryAt } : {}),
+      ...(record.conflict ? { conflict: record.conflict } : {}),
+      ...(record.candidateHash && TX_HASH_RE.test(record.candidateHash) ? { candidateHash: record.candidateHash.toLowerCase() } : {}),
+      ...(record.operation ? { operation: record.operation } : {}),
+      ...(record.requestId ? { requestId: record.requestId } : {}),
+      ...(record.previousHash ? { previousHash: record.previousHash } : {}),
+      ...(record.revision ? { revision: record.revision } : {}),
+      ...(record.finalizedRevert ? { finalizedRevert: true } : {}),
+      ...(record.operatorAddress && validEthAddress(record.operatorAddress) ? { operatorAddress: record.operatorAddress.toLowerCase() } : {}),
+      ...(record.vaultAddress && validEthAddress(record.vaultAddress) ? { vaultAddress: record.vaultAddress.toLowerCase() } : {}),
+      ...(record.contractAddress && validEthAddress(record.contractAddress) && record.contractAddress.toLowerCase() !== ZERO_ADDR
         ? { contractAddress: record.contractAddress.toLowerCase() }
         : {}),
     };
-    store.setItem(PENDING_TX_STORAGE_KEY, JSON.stringify(normalized));
+    const text = JSON.stringify(normalized);
+    if (record.kind === 'deploy' && normalized.operatorAddress) globalThis.localStorage?.setItem(pendingDeployKey(normalized.operatorAddress), text);
+    store?.setItem(PENDING_TX_STORAGE_KEY, text);
   } catch { /* ignore */ }
+}
+
+export type DeploymentLock = (key: string, write: () => void) => Promise<void>;
+const deploymentLock = (key: string, write: () => void, fallback: DeploymentLock) =>
+  globalThis.navigator?.locks ? navigator.locks.request(key, write) : fallback(key, write);
+
+/** 初次回调只补原哈希。后续钱包请求用独立请求标识，常规链上复查不会使慢签失效。 */
+export async function recordWalletDeploymentHash(intent: PendingBrowserTxRecord, hash: string, revision: string, databaseLock: DeploymentLock, retryRequestId?: string): Promise<PendingBrowserTxRecord | null> {
+  const operator = intent.operatorAddress!, key = pendingDeployKey(operator);
+  let next: PendingBrowserTxRecord | null = null;
+  await deploymentLock(key, () => {
+    const current = readPendingBrowserTx({ kind: 'deploy', operatorAddress: operator });
+    if (!current || current.finalizedRevert || !TX_HASH_RE.test(hash) || !sameBrowserDeployment(current, intent)) return;
+    const observed = hash.toLowerCase();
+    if (retryRequestId !== undefined) {
+      if (current.walletRequestId !== retryRequestId || current.txHash === observed || current.candidateHash === observed) return;
+      next = { ...current, candidateHash: observed, conflict: undefined, retryAt: undefined, revision };
+    } else {
+      if (current.txHash) return;
+      next = { ...current, txHash: observed, revision };
+    }
+    globalThis.localStorage.setItem(key, JSON.stringify(next));
+  }, databaseLock);
+  return next;
+}
+
+/** 同源所有部署入口共用一个 Operator 记录。异步返回只可更新当时读到的版本。 */
+export async function replacePendingDeployment(operator: string, expected: PendingBrowserTxRecord | null, next: PendingBrowserTxRecord | null, databaseLock: DeploymentLock, archive = false): Promise<boolean> {
+  const key = pendingDeployKey(operator);
+  let changed = false;
+  const write = () => {
+    const saved = readPendingBrowserTx({ kind: 'deploy', operatorAddress: operator });
+    if (!expected && (saved || globalThis.localStorage.getItem(key) !== null)) return;
+    if (expected && (!saved || (saved.revision || expected.revision ? saved.revision !== expected.revision
+      : saved.startedAt !== expected.startedAt || trackedDeploymentHash(saved) !== trackedDeploymentHash(expected) || saved.contractAddress !== expected.contractAddress))) return;
+    if (next) {
+      if (next.kind !== 'deploy' || !sameApyxAddress(next.operatorAddress, operator) || !next.revision) throw new Error('部署预留缺少身份或版本');
+      globalThis.localStorage.setItem(key, JSON.stringify(next));
+    } else {
+      if (archive) {
+        if (!saved?.txHash || saved.setupId || saved.operation || saved.historical) return;
+        const historyKey = `tp:apyx:released:${saved.txHash}`, entry = JSON.stringify({ ...saved, archived: true });
+        globalThis.localStorage.setItem(historyKey, entry);
+        if (globalThis.localStorage.getItem(historyKey) !== entry) throw new Error('本机未能保存旧交易历史');
+      }
+      globalThis.localStorage.removeItem(key);
+      const session = browserSessionStorage();
+      const old = session?.getItem(PENDING_TX_STORAGE_KEY);
+      if (old) {
+        try { if (JSON.parse(old).operatorAddress?.toLowerCase() === operator.toLowerCase()) session?.removeItem(PENDING_TX_STORAGE_KEY); } catch { /* 旧的无效会话不影响共享记录。 */ }
+      }
+    }
+    changed = true;
+  };
+  await deploymentLock(key, write, databaseLock);
+  return changed;
+}
+
+export function readArchivedDeployments(): PendingBrowserTxRecord[] {
+  try {
+    const entries: PendingBrowserTxRecord[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith('tp:apyx:released:')) continue;
+      const old = JSON.parse(localStorage.getItem(key)!) as PendingBrowserTxRecord;
+      if (old.archived && old.kind === 'deploy' && !old.setupId && !old.operation && old.txHash && TX_HASH_RE.test(old.txHash)
+        && key === `tp:apyx:released:${old.txHash}` && validEthAddress(old.from) && validEthAddress(old.operatorAddress)) entries.push(old);
+    }
+    return entries;
+  } catch { return []; }
+}
+
+export function readReleasedBrowserDeployment(): PendingBrowserTxRecord | null {
+  const session = readPendingBrowserTx({ kind: 'deploy' });
+  const saved = session?.operatorAddress ? readPendingBrowserTx({ kind: 'deploy', operatorAddress: session.operatorAddress }) : null;
+  return saved?.txHash && !saved.setupId && !saved.operation ? saved : null;
 }
 
 export function readPendingBrowserTx(scope?: PendingBrowserTxScope): PendingBrowserTxRecord | null {
   try {
     const store = browserSessionStorage();
-    if (!store) return null;
-    const raw = store.getItem(PENDING_TX_STORAGE_KEY);
+    let raw = store?.getItem(PENDING_TX_STORAGE_KEY);
+    if (scope?.kind === 'deploy' && scope.operatorAddress) {
+      try {
+        const durable = globalThis.localStorage;
+        if (durable) {
+          const shared = durable.getItem(pendingDeployKey(scope.operatorAddress));
+          // 其他标签页已处理的共享记录不能被本标签页的会话副本恢复。兼容旧版只放入会话的哈希。
+          if (shared === null && raw) {
+            const session = JSON.parse(raw) as Partial<PendingBrowserTxRecord>;
+            if (session.deploymentDigest || (session.txHash && TX_HASH_RE.test(session.txHash)
+              && durable.getItem(`tp:apyx:released:${session.txHash.toLowerCase()}`))) return null;
+          }
+          raw = shared ?? raw;
+        }
+      } catch { /* 保留会话中的旧记录。 */ }
+    }
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (
-      typeof parsed.txHash === 'string' && TX_HASH_RE.test(parsed.txHash)
+      ((typeof parsed.txHash === 'string' && TX_HASH_RE.test(parsed.txHash)) || (parsed.txHash === null && parsed.kind === 'deploy'
+        && typeof parsed.deploymentDigest === 'string' && TX_HASH_RE.test(parsed.deploymentDigest)))
       && (parsed.kind === 'deploy' || parsed.kind === 'owner_action')
       && typeof parsed.label === 'string'
-      && typeof parsed.from === 'string' && ETH_ADDR_RE.test(parsed.from)
+      && ((typeof parsed.from === 'string' && validEthAddress(parsed.from)) || (parsed.historical === true && parsed.kind === 'deploy' && parsed.from === null))
       && typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
     ) {
-      // 超过 30 分钟的旧记录自动失效，避免页面长期残留陈旧跟踪条
-      if (Date.now() - parsed.startedAt > 30 * 60_000) {
-        store.removeItem(PENDING_TX_STORAGE_KEY);
+      // 部署哈希须保留到 finalized 核验成功，等待时长可能超过普通交易的显示期限。
+      if (parsed.kind === 'owner_action' && Date.now() - parsed.startedAt > 30 * 60_000) {
+        store?.removeItem(PENDING_TX_STORAGE_KEY);
         return null;
       }
-      const operatorAddress = typeof parsed.operatorAddress === 'string' && ETH_ADDR_RE.test(parsed.operatorAddress)
+      const operatorAddress = typeof parsed.operatorAddress === 'string' && validEthAddress(parsed.operatorAddress)
         ? parsed.operatorAddress.toLowerCase()
         : undefined;
-      const vaultAddress = typeof parsed.vaultAddress === 'string' && ETH_ADDR_RE.test(parsed.vaultAddress)
+      const vaultAddress = typeof parsed.vaultAddress === 'string' && validEthAddress(parsed.vaultAddress)
         ? parsed.vaultAddress.toLowerCase()
         : undefined;
       const contractAddress = typeof parsed.contractAddress === 'string'
-        && ETH_ADDR_RE.test(parsed.contractAddress)
+        && validEthAddress(parsed.contractAddress)
         && parsed.contractAddress.toLowerCase() !== ZERO_ADDR
         ? parsed.contractAddress.toLowerCase()
         : undefined;
       if (scope?.kind && parsed.kind !== scope.kind) return null;
-      if (scope?.operatorAddress && (!operatorAddress || operatorAddress !== scope.operatorAddress.toLowerCase())) return null;
-      if (scope?.vaultAddress && (!vaultAddress || vaultAddress !== scope.vaultAddress.toLowerCase())) return null;
+      if (scope?.operatorAddress && !sameApyxAddress(operatorAddress, scope.operatorAddress)) return null;
+      if (scope?.vaultAddress && !sameApyxAddress(vaultAddress, scope.vaultAddress)) return null;
       return {
-        txHash: parsed.txHash.toLowerCase(),
+        txHash: typeof parsed.txHash === 'string' ? parsed.txHash.toLowerCase() : null,
         kind: parsed.kind,
         label: parsed.label,
-        from: parsed.from.toLowerCase(),
+        from: typeof parsed.from === 'string' ? parsed.from.toLowerCase() : null,
         startedAt: parsed.startedAt,
+        ...(parsed.historical === true ? { historical: true as const } : {}),
+        ...(typeof parsed.deploymentDigest === 'string' && TX_HASH_RE.test(parsed.deploymentDigest) ? { deploymentDigest: parsed.deploymentDigest } : {}),
+        ...(typeof parsed.expectedNonce === 'string' && RPC_NONCE_RE.test(parsed.expectedNonce) ? { expectedNonce: parsed.expectedNonce } : {}),
+        ...(typeof parsed.setupId === 'string' && parsed.setupId ? { setupId: parsed.setupId } : {}),
+        ...(parsed.releasedLegacy === true ? { releasedLegacy: true as const } : {}),
+        ...(typeof parsed.creationOwner === 'string' && validEthAddress(parsed.creationOwner) ? { creationOwner: parsed.creationOwner } : {}),
+        ...(typeof parsed.retryAt === 'number' && Number.isSafeInteger(parsed.retryAt) ? { retryAt: parsed.retryAt } : {}),
+        ...(typeof parsed.conflict === 'string' && parsed.conflict ? { conflict: parsed.conflict } : {}),
+        ...(typeof parsed.candidateHash === 'string' && TX_HASH_RE.test(parsed.candidateHash) ? { candidateHash: parsed.candidateHash.toLowerCase() } : {}),
+        ...(parsed.operation === 'operator' || parsed.operation === 'reset' ? { operation: parsed.operation } : {}),
+        ...(typeof parsed.requestId === 'string' && parsed.requestId ? { requestId: parsed.requestId } : {}),
+        ...(typeof parsed.previousHash === 'string' && TX_HASH_RE.test(parsed.previousHash) ? { previousHash: parsed.previousHash } : {}),
+        ...(typeof parsed.revision === 'string' && parsed.revision ? { revision: parsed.revision } : {}),
+        ...(typeof parsed.walletRequestId === 'string' && parsed.walletRequestId ? { walletRequestId: parsed.walletRequestId } : {}),
+        ...(parsed.finalizedRevert === true ? { finalizedRevert: true as const } : {}),
         ...(operatorAddress ? { operatorAddress } : {}),
         ...(vaultAddress ? { vaultAddress } : {}),
         ...(contractAddress ? { contractAddress } : {}),
@@ -530,8 +705,9 @@ export function readPendingBrowserTx(scope?: PendingBrowserTxScope): PendingBrow
   }
 }
 
-export function clearPendingBrowserTx(): void {
+export function clearPendingBrowserTx(deployOperator?: string): void {
   try {
     browserSessionStorage()?.removeItem(PENDING_TX_STORAGE_KEY);
+    if (deployOperator) globalThis.localStorage?.removeItem(pendingDeployKey(deployOperator));
   } catch { /* ignore */ }
 }

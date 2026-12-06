@@ -1,5 +1,6 @@
 // ApyxCowVault 合约与编译产物验证 + @ethereumjs/vm 全量攻防 / 结算模拟 / 确定性 Fuzz / 状态机 Invariant 测试（docs/apyx.md）。
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { AbiCoder, Interface, TypedDataEncoder, Wallet, id } from 'ethers';
@@ -17,7 +18,7 @@ import {
   runCli as runVaultCli,
 } from '../scripts/deploy-apyx-vault.ts';
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
-import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, vaultHeadIsCurrent } from '../src/apyx/contracts.ts';
 import {
   COW_DEFAULT_APP_DATA_HASH,
   COW_DOMAIN_NAME,
@@ -41,6 +42,7 @@ import {
   VAULT_KIND_SELL,
   VAULT_MAX_APX_APPROVAL,
   VAULT_MAX_USDC_APPROVAL,
+  classifyVaultRuntime,
   computeVaultDomainSeparator,
   computeVaultOrderApprovalDigest,
   decodeVaultState,
@@ -347,6 +349,7 @@ async function createTestWorld(options: {
     return made.created!;
   };
 
+  const creationNonce: bigint = (await vm.stateManager.getAccount(util.createAddressFromString(DEPLOYER))).nonce;
   const vault = await deployVault();
 
   const deployContract = async (name: string, argsData = '0x'): Promise<string> => {
@@ -404,6 +407,7 @@ async function createTestWorld(options: {
   return {
     vm,
     vault,
+    creationNonce,
     call,
     deployVault,
     deployContract,
@@ -484,6 +488,12 @@ test('入库编译产物与源码一致，部署字节码与 ABI/EIP-712 编码�
 
   const w = await createTestWorld();
   assert.equal(await w.codeOf(w.vault), VAULT_RUNTIME_CODE);
+  assert.equal(classifyVaultRuntime(await w.codeOf(w.vault)), 'current');
+  assert.equal(classifyVaultRuntime('0x'), 'unknown');
+  const legacyCode = readFileSync(new URL('./fixtures/apyx-vault-v0.196.0-runtime.hex', import.meta.url), 'utf8').trim();
+  assert.equal(classifyVaultRuntime(legacyCode), 'legacy');
+  assert.equal(classifyVaultRuntime(legacyCode.slice(0, -2) + (legacyCode.endsWith('00') ? '01' : '00')), 'unknown');
+  assert.equal(vaultIface.hasFunction('approveRelayer(address,uint256)'), false);
 
   // 校验 vault-deploy.ts 与 ethers Interface / TypedDataEncoder 逐字节一致
   const cfgTuple = [
@@ -542,7 +552,7 @@ test('入库编译产物与源码一致，部署字节码与 ABI/EIP-712 编码�
 
   // 校验所有编码器与 ethers Interface 逐字节一致
   const fakeUid = '0x' + 'ab'.repeat(32) + w.vault.slice(2) + '6b4a0000';
-  assert.equal(encodeApproveRelayerCall('USDC', 500_000_000n), vaultIface.encodeFunctionData('approveRelayer', [USDC, 500_000_000n]).toLowerCase());
+  assert.equal(encodeApproveRelayerCall('USDC', 0n, 500_000_000n), vaultIface.encodeFunctionData('approveRelayer', [USDC, 0n, 500_000_000n]).toLowerCase());
   assert.equal(encodeRevokeRelayerApprovalsCall(), vaultIface.encodeFunctionData('revokeRelayerApprovals').toLowerCase());
   assert.equal(encodeSetOperatorCall(OPERATOR2), vaultIface.encodeFunctionData('setOperator', [OPERATOR2]).toLowerCase());
   assert.equal(encodeSetGuardConfigCall(DEFAULT_VAULT_GUARD_CONFIG), vaultIface.encodeFunctionData('setGuardConfig', [cfgTuple]).toLowerCase());
@@ -569,6 +579,13 @@ test('入库编译产物与源码一致，部署字节码与 ABI/EIP-712 编码�
   assert.equal(decodedState.paused, false);
   assert.equal(decodedState.orderEpoch, 1n);
   assert.equal(decodedState.minBuyDiscountBps, 800);
+  const withStateWord = (index: number, word: bigint) => {
+    const offset = 2 + 64 * index;
+    return stateRes.data.slice(0, offset) + word.toString(16).padStart(64, '0') + stateRes.data.slice(offset + 64);
+  };
+  assert.throws(() => decodeVaultState(stateRes.data + '00'), /14 个 ABI 字/);
+  assert.throws(() => decodeVaultState(withStateWord(0, (1n << 160n) + BigInt(OWNER))), /地址/);
+  assert.throws(() => decodeVaultState(withStateWord(11, 2n)), /布尔值/);
 
   // ERC-165 支持校验
   const sup1271 = await w.call(DEPLOYER, w.vault, vaultIface.encodeFunctionData('supportsInterface', [ERC1271_MAGIC]), { isStatic: true });
@@ -600,7 +617,7 @@ test('冷热分权与 Ownable2Step：禁用 renounceOwnership、operator 链上�
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeWithdrawTokenCall(USDC, caller, 1n))), selector('NotOwner()'));
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeRescueErc20Call(APX_USD, caller))), selector('NotOwner()'));
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeWithdrawEthCall(caller, 1n))), selector('NotOwner()'));
-    assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeApproveRelayerCall('USDC', 100n))), selector('NotOwner()'));
+    assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeApproveRelayerCall('USDC', 0n, 100n))), selector('NotOwner()'));
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeRevokeRelayerApprovalsCall())), selector('NotOwner()'));
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeSetOperatorCall(STRANGER))), selector('NotOwner()'));
     assert.equal(errorSelectorOf(await w.call(caller, w.vault, encodeSetGuardConfigCall(DEFAULT_VAULT_GUARD_CONFIG))), selector('NotOwner()'));
@@ -649,17 +666,17 @@ test('有界授权（含 USDT 式非零先归零与无返回值代币）、ETH �
 
   // 非白名单代币与超上限授权均拒绝
   const randomToken = await w.deployContract('MockApyxERC20');
-  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [randomToken, 100n]))), selector('UnsupportedToken()'));
-  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [USDC, VAULT_MAX_USDC_APPROVAL + 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
-  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [APX_USD, VAULT_MAX_APX_APPROVAL + 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
-  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [USDC, (1n << 256n) - 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
+  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [randomToken, 0n, 100n]))), selector('UnsupportedToken()'));
+  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [USDC, 0n, VAULT_MAX_USDC_APPROVAL + 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
+  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [APX_USD, 0n, VAULT_MAX_APX_APPROVAL + 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
+  assert.equal(errorSelectorOf(await w.call(OWNER, w.vault, vaultIface.encodeFunctionData('approveRelayer', [USDC, 0n, (1n << 256n) - 1n]))), selector('ApprovalCapExceeded(uint256,uint256)'));
 
   // USDC 为 silent=true 且 requireZeroReset=true：非零覆盖必须先归零再设为目标值，且无返回值也成功
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 500_000_000n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 0n, 500_000_000n))).ok);
   assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 500_000_000n);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 1_200_000_000n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 500_000_000n, 1_200_000_000n))).ok);
   assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 1_200_000_000n);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 300n * 10n ** 18n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 0n, 300n * 10n ** 18n))).ok);
   assert.equal(await w.allowanceOf(APX_USD, w.vault, RELAYER), 300n * 10n ** 18n);
   assert.ok((await w.call(OWNER, w.vault, encodeRevokeRelayerApprovalsCall())).ok);
   assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 0n);
@@ -687,8 +704,8 @@ test('有界授权（含 USDT 式非零先归零与无返回值代币）、ETH �
   const reenterOk1 = await w.call(DEPLOYER, USDC, mockErc20Iface.encodeFunctionData('reenterSucceeded'), { isStatic: true });
   assert.equal(new AbiReader(reenterOk1.data).uint(0), 0n, 'ERC-20 transfer 重入 withdrawToken 必须失败');
 
-  await w.sendMock(USDC, mockErc20Iface, 'setReenterHook', [w.vault, encodeApproveRelayerCall('USDC', 999n)]);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 500_000_000n))).ok);
+  await w.sendMock(USDC, mockErc20Iface, 'setReenterHook', [w.vault, encodeApproveRelayerCall('USDC', 0n, 999n)]);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 0n, 500_000_000n))).ok);
   assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 500_000_000n);
   const reenterOk2 = await w.call(DEPLOYER, USDC, mockErc20Iface.encodeFunctionData('reenterSucceeded'), { isStatic: true });
   assert.equal(new AbiReader(reenterOk2.data).uint(0), 0n, 'ERC-20 approve 重入 approveRelayer 必须失败');
@@ -708,7 +725,7 @@ test('MockGPv2Settlement + MockVaultRelayer 端到端真实结算（买单 + 正
   await w.mint(USDC, w.vault, 5_000_000_000n);
   await w.mint(APX_USD, SETTLEMENT, 20_000n * 10n ** 18n);
   await w.mint(USDC, SETTLEMENT, 20_000_000_000n);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 2_000_000_000n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 0n, 2_000_000_000n))).ok);
 
   const nowSec = Number(w.getTimestamp());
   // 1000 USDC 买 1100 apxUSD（限价 ~0.90909091 <= 0.910432）
@@ -758,6 +775,14 @@ test('MockGPv2Settlement + MockVaultRelayer 端到端真实结算（买单 + 正
   assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 1_000_000_000n);
   assert.equal(await w.filledAmountOf(signedHoliday.orderUid), 1_000_000_000n);
 
+  // 结算先行消耗了额度，冷钱包按结算前余额确认的非零更新必须整笔回滚。
+  const staleApproval = await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 2_000_000_000n, 3_000_000_000n));
+  assert.equal(staleApproval.ok, false);
+  assert.equal(staleApproval.data, vaultIface.encodeErrorResult('AllowanceChanged', [2_000_000_000n, 1_000_000_000n]));
+  assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 1_000_000_000n);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 2_000_000_000n, 0n))).ok);
+  assert.equal(await w.allowanceOf(USDC, w.vault, RELAYER), 0n);
+
   // 重放同一订单必须被 Settlement 拒绝
   assert.equal((await w.call(
     STRANGER,
@@ -786,7 +811,7 @@ test('MockGPv2Settlement + MockVaultRelayer 端到端真实结算（买单 + 正
     ...DEFAULT_VAULT_GUARD_CONFIG,
     allowSellOrders: true,
   }))).ok);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 2_000n * 10n ** 18n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 0n, 2_000n * 10n ** 18n))).ok);
   assert.equal((await w.isValidSig(w.vault, signedSell.orderDigest, signedSell.signature)).data.slice(0, 10), ERC1271_MAGIC);
 
   const settleSell = await w.call(
@@ -804,11 +829,58 @@ test('MockGPv2Settlement + MockVaultRelayer 端到端真实结算（买单 + 正
   assert.equal(await w.balanceOf(USDC, w.vault), 4_960_000_000n);
 });
 
+test('暂停、解停和更换 operator 后旧代次订单持续失效，冷钱包仍可撤权取回资产', async () => {
+  const w = await createTestWorld();
+  const order = makeOrder(w.vault, {});
+  const sign = (epoch: bigint, key = OPERATOR_WALLET.privateKey) => buildSignedVaultOrder(w.vault, order, epoch, key);
+  const check = async (signed: ReturnType<typeof sign>) =>
+    (await w.inspectOrder(w.vault, signed.orderDigest, signed.signature)).reasonCode;
+
+  for (const [caller, pauseCall] of [[OWNER, encodePauseCall()], [OPERATOR, encodeEmergencyPauseCall()]] as const) {
+    const epoch = await w.readEpoch();
+    const active = sign(epoch);
+    assert.equal(await check(active), REASON.OK);
+    assert.ok((await w.call(caller, w.vault, pauseCall)).ok);
+    assert.equal(await w.readEpoch(), epoch + 1n);
+    assert.equal(await check(active), REASON.PAUSED);
+    const duringPause = sign(await w.readEpoch());
+    assert.ok((await w.call(caller, w.vault, pauseCall)).ok);
+    assert.equal(await w.readEpoch(), epoch + 1n);
+    assert.ok((await w.call(OWNER, w.vault, encodeUnpauseCall())).ok);
+    assert.ok((await w.call(OWNER, w.vault, encodeUnpauseCall())).ok);
+    assert.equal(await w.readEpoch(), epoch + 2n);
+    assert.equal(await check(active), REASON.EPOCH_MISMATCH);
+    assert.equal(await check(duringPause), REASON.EPOCH_MISMATCH);
+  }
+
+  const epoch = await w.readEpoch();
+  const beforeRotation = sign(epoch);
+  assert.ok((await w.call(OWNER, w.vault, encodeSetOperatorCall(OPERATOR))).ok);
+  assert.equal(await w.readEpoch(), epoch);
+  assert.equal(await check(beforeRotation), REASON.OK);
+  assert.ok((await w.call(OWNER, w.vault, encodeSetOperatorCall(OPERATOR2))).ok);
+  assert.equal(await w.readEpoch(), epoch + 1n);
+  assert.equal(await check(sign(epoch + 1n, OPERATOR2_WALLET.privateKey)), REASON.OK);
+  assert.ok((await w.call(OWNER, w.vault, encodeSetOperatorCall(OPERATOR))).ok);
+  assert.equal(await w.readEpoch(), epoch + 2n);
+  assert.equal(await check(beforeRotation), REASON.EPOCH_MISMATCH);
+  assert.equal(await check(sign(epoch + 2n)), REASON.OK);
+
+  await w.mint(APX_USD, w.vault, 100n);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 0n, 100n))).ok);
+  await w.sendMock(USDC, mockErc20Iface, 'setPaused', [true]);
+  assert.ok((await w.call(OPERATOR, w.vault, encodeEmergencyPauseCall())).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('apxUSD', 0n, 0n))).ok);
+  assert.equal(await w.allowanceOf(APX_USD, w.vault, RELAYER), 0n);
+  assert.ok((await w.call(OWNER, w.vault, encodeRescueErc20Call(APX_USD, OWNER))).ok);
+  assert.equal(await w.balanceOf(APX_USD, OWNER), 100n);
+});
+
 test('bumpOrderEpoch O(1) 全局作废与 invalidateCowOrders 同块成交竞态保护（#9/#10）', async () => {
   const w = await createTestWorld();
   await w.mint(USDC, w.vault, 5_000_000_000n);
   await w.mint(APX_USD, SETTLEMENT, 10_000n * 10n ** 18n);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 5_000_000_000n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 0n, 5_000_000_000n))).ok);
 
   const nowSec = Number(w.getTimestamp());
   const o1 = makeOrder(w.vault, { nowSec, sellAmount: 500_000_000n, buyAmount: 560n * 10n ** 18n });
@@ -1353,7 +1425,7 @@ test('状态机 Invariant 测试：多步交错操作后守恒与冷热隔离不
   await checkInvariants('init');
 
   // Step 1: owner 授权 Relayer + 完成一笔买单结算
-  assert.ok((await w.call(currentOwner, w.vault, encodeApproveRelayerCall('USDC', 3_000_000_000n))).ok);
+  assert.ok((await w.call(currentOwner, w.vault, encodeApproveRelayerCall('USDC', 0n, 3_000_000_000n))).ok);
   let nowSec = Number(w.getTimestamp());
   const o1 = makeOrder(w.vault, { nowSec, sellAmount: 1_000_000_000n, buyAmount: 1_200n * 10n ** 18n });
   const s1 = buildSignedVaultOrder(w.vault, o1, epoch, currentOpKey.privateKey);
@@ -1364,6 +1436,7 @@ test('状态机 Invariant 测试：多步交错操作后守恒与冷热隔离不
 
   // Step 2: operator 触发 emergencyPause，暂停态所有签名拒签
   assert.ok((await w.call(currentOp, w.vault, encodeEmergencyPauseCall())).ok);
+  epoch += 1n;
   isPaused = true;
   const o2 = makeOrder(w.vault, { nowSec, sellAmount: 1_000_000_000n, buyAmount: 1_200n * 10n ** 18n });
   const s2 = buildSignedVaultOrder(w.vault, o2, epoch, currentOpKey.privateKey);
@@ -1372,8 +1445,10 @@ test('状态机 Invariant 测试：多步交错操作后守恒与冷热隔离不
 
   // Step 3: owner unpause + 更换 operator + bumpOrderEpoch
   assert.ok((await w.call(currentOwner, w.vault, encodeUnpauseCall())).ok);
+  epoch += 1n;
   isPaused = false;
   assert.ok((await w.call(currentOwner, w.vault, encodeSetOperatorCall(OPERATOR2))).ok);
+  epoch += 1n;
   currentOp = OPERATOR2;
   currentOpKey = OPERATOR2_WALLET;
   assert.ok((await w.call(currentOp, w.vault, encodeBumpOrderEpochCall())).ok);
@@ -1385,7 +1460,7 @@ test('状态机 Invariant 测试：多步交错操作后守恒与冷热隔离不
     ...DEFAULT_VAULT_GUARD_CONFIG,
     allowSellOrders: true,
   }))).ok);
-  assert.ok((await w.call(currentOwner, w.vault, encodeApproveRelayerCall('apxUSD', 1_000n * 10n ** 18n))).ok);
+  assert.ok((await w.call(currentOwner, w.vault, encodeApproveRelayerCall('apxUSD', 0n, 1_000n * 10n ** 18n))).ok);
   const o3 = makeOrder(w.vault, {
     nowSec,
     sellToken: APX_USD,
@@ -1414,7 +1489,17 @@ test('状态机 Invariant 测试：多步交错操作后守恒与冷热隔离不
   await checkInvariants('final after ownership transfer & withdrawals');
 });
 
-test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线载荷与只读核验，绝不碰私钥', async () => {
+test('金库当前区块的高度与可信时钟边界', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(vaultHeadIsCurrent(10, now - 120_000, now, 10), true);
+  assert.equal(vaultHeadIsCurrent(11, now + 30_000, now, 10), true);
+  assert.equal(vaultHeadIsCurrent(10, now - 120_001, now, 10), false);
+  assert.equal(vaultHeadIsCurrent(10, now + 30_001, now, 10), false);
+  assert.equal(vaultHeadIsCurrent(9, now, now, 10), false);
+  assert.equal(vaultHeadIsCurrent(Number.NaN, now, now, 10), false);
+});
+
+test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线载荷与只读核验，绝不碰私钥', async t => {
   const helpOut = await runVaultCli(['--help']);
   assert.ok(helpOut.includes(OFFLINE_ONLY_NOTICE));
 
@@ -1446,20 +1531,13 @@ test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线�
   const w = await createTestWorld({ crAnswer: 98_960_000n });
   await w.mint(USDC, w.vault, 2_500_000_000n);
   await w.mint(APX_USD, w.vault, 120n * 10n ** 18n);
-  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 1_500_000_000n))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeApproveRelayerCall('USDC', 0n, 1_500_000_000n))).ok);
 
-  const ownerCallJson = JSON.parse(await runVaultCli([
-    '--encode-owner-call',
-    '--action', 'approveRelayer',
-    '--vault', w.vault,
-    '--token', 'USDC',
-    '--amount', '1500',
-  ]));
-  assert.equal(ownerCallJson.notice, OFFLINE_ONLY_NOTICE);
-  assert.equal(ownerCallJson.chainId, 1);
-  assert.equal(ownerCallJson.to, w.vault);
-  assert.equal(ownerCallJson.value, '0');
-  assert.equal(ownerCallJson.data, encodeApproveRelayerCall('USDC', 1_500_000_000n));
+  const legacyRevoke = ['--encode-owner-call', '--action', 'approveRelayer', '--vault', w.vault, '--token', 'USDC', '--legacy'];
+  const legacyZero = JSON.parse(await runVaultCli([...legacyRevoke, '--amount', '0']));
+  assert.equal(legacyZero.data, new Interface(['function approveRelayer(address,uint256)'])
+    .encodeFunctionData('approveRelayer', [USDC, 0n]));
+  await assert.rejects(runVaultCli([...legacyRevoke, '--amount', '1', '--expected-allowance-raw', '0']), /仅支持撤销/);
 
   // 拒绝未知私钥参数与不安全 RPC URL
   await assert.rejects(() => runVaultCli(['--encode-deploy', '--owner', OWNER, '--operator', OPERATOR, '--private-key', '0x11']));
@@ -1467,10 +1545,28 @@ test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线�
   await assert.rejects(() => runVaultCli(['--encode-deploy', '--owner', OWNER, '--operator', OWNER]), /冷热分权/);
 
   // --inspect 逻辑（inspectVaultOnchain 直连进程内 EVM 状态核验）
+  const creationHash = '0x' + '43'.repeat(32);
+  const inclusion = { blockNumber: '0x1955e78', blockHash: '0x' + '64'.repeat(32), transactionIndex: '0x0' };
+  const trustedTime = w.getTimestamp();
+  t.mock.method(Date, 'now', () => Number(trustedTime) * 1000);
+  const validHead = { number: inclusion.blockNumber, timestamp: '0x' + trustedTime.toString(16) };
+  let latestHead: { number: string; timestamp: string } | null = validHead;
+  let stateBlockTag: unknown;
   const handleRpcCall = async (callReq: RpcCall): Promise<unknown> => {
     if (callReq.method === 'eth_chainId') return '0x1';
+    if (callReq.method === 'eth_getTransactionByHash') {
+      if (callReq.params[0] !== creationHash) return null;
+      return { ...inclusion, from: DEPLOYER, to: null, value: '0x0', nonce: '0x' + w.creationNonce.toString(16),
+        hash: creationHash, input: encodeVaultDeploymentData(OWNER, OPERATOR) };
+    }
+    if (callReq.method === 'eth_getTransactionReceipt') {
+      if (callReq.params[0] !== creationHash) return null;
+      return { ...inclusion, from: DEPLOYER, to: null, status: '0x1', transactionHash: creationHash, contractAddress: w.vault };
+    }
     if (callReq.method === 'eth_getBlockByNumber') {
-      return { number: '0x1955e78', timestamp: '0x' + w.getTimestamp().toString(16) };
+      if (callReq.params[0] === 'latest') return latestHead;
+      return { number: inclusion.blockNumber, hash: inclusion.blockHash, transactions: [creationHash],
+        timestamp: '0x' + w.getTimestamp().toString(16) };
     }
     if (callReq.method === 'eth_getCode') {
       return await w.codeOf(String(callReq.params[0]));
@@ -1480,6 +1576,7 @@ test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线�
     }
     if (callReq.method === 'eth_call') {
       const tx = callReq.params[0] as { to: string; data: string };
+      if (tx.to === w.vault && tx.data === encodeGetVaultStateCall()) stateBlockTag = callReq.params[1];
       const res = await w.call(DEPLOYER, tx.to, tx.data, { isStatic: true });
       if (!res.ok) throw new Error('eth_call reverted');
       return res.data;
@@ -1507,7 +1604,9 @@ test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线�
   assert.equal(report.notice, OFFLINE_ONLY_NOTICE);
   assert.equal(report.chainId, 1);
   assert.equal(report.vaultAddress, w.vault);
-  assert.equal(report.codeVerified, true);
+  assert.equal(report.codeVerified, false);
+  assert.equal(report.runtimeVersion, 'current');
+  assert.equal(report.creationProof, null);
   assert.equal(report.codeHashMismatch, false);
   assert.equal(report.state?.owner, OWNER);
   assert.equal(report.state?.operator, OPERATOR);
@@ -1517,7 +1616,104 @@ test('离线部署/运维脚本 scripts/deploy-apyx-vault.ts：仅生成离线�
   assert.equal(report.relayerAllowances.usdc, '1500');
   assert.equal(report.oracle.crRaw, '98960000');
   assert.equal(report.oracle.valid, true);
-  assert.equal(report.warnings.length, 0);
+  assert.ok(report.warnings.some(msg => msg.includes('创建来源待核验')));
+
+  const rpcArgs = ['--vault', w.vault, '--rpc', 'http://127.0.0.1:8545'];
+  const identityArgs = ['--owner', OWNER, '--operator', OPERATOR, '--creation-tx-hash', creationHash];
+  const approveArgs = [
+    '--encode-owner-call',
+    '--action', 'approveRelayer',
+    ...rpcArgs,
+    '--token', 'USDC',
+    '--amount', '1500',
+    '--expected-allowance-raw', '1500000000',
+  ];
+  await assert.rejects(runVaultCli(approveArgs), /creation-tx-hash/);
+  const ownerCallJson = JSON.parse(await runVaultCli([...approveArgs, ...identityArgs], () => vmRpc));
+  assert.equal(ownerCallJson.notice, OFFLINE_ONLY_NOTICE);
+  assert.equal(ownerCallJson.chainId, 1);
+  assert.equal(ownerCallJson.to, w.vault);
+  assert.equal(ownerCallJson.value, '0');
+  assert.equal(ownerCallJson.data, encodeApproveRelayerCall('USDC', 1_500_000_000n, 1_500_000_000n));
+  const proven = JSON.parse(await runVaultCli(['--inspect', ...rpcArgs, ...identityArgs, '--guard-config', '{}'], () => vmRpc));
+  assert.equal(proven.codeVerified, true);
+  assert.equal(proven.headCurrent, true);
+  assert.equal(stateBlockTag, validHead.number);
+  assert.equal(proven.currentRolesMatch, true);
+  assert.equal(proven.currentGuardsMatch, true);
+  assert.equal(proven.creationProof.hash, creationHash);
+  assert.equal(proven.warnings.length, 0);
+
+  const depositArgs = ['--encode-owner-call', '--action', 'depositUsdc', '--amount', '1.25', ...rpcArgs];
+  await assert.rejects(runVaultCli(depositArgs, () => vmRpc), /creation-tx-hash/);
+  const deposit = JSON.parse(await runVaultCli([...depositArgs, ...identityArgs], () => vmRpc));
+  assert.equal(deposit.to, USDC);
+  assert.equal(deposit.value, '0');
+  assert.equal(deposit.data, mockErc20Iface.encodeFunctionData('transfer', [w.vault, 1_250_000n]));
+  await assert.rejects(runVaultCli([...depositArgs, '--owner', NEW_OWNER, '--operator', OPERATOR,
+    '--creation-tx-hash', creationHash], () => vmRpc), /核验/);
+  await assert.rejects(runVaultCli([...depositArgs, ...identityArgs, '--max-order-duration', '360'], () => vmRpc), /核验/);
+  assert.ok((await w.call(OWNER, w.vault, encodeTransferOwnershipCall(NEW_OWNER))).ok);
+  await assert.rejects(runVaultCli([...depositArgs, ...identityArgs], () => vmRpc), /核验/);
+  assert.ok((await w.call(OWNER, w.vault, encodeCancelOwnershipTransferCall())).ok);
+
+  const unpauseArgs = ['--encode-owner-call', '--action', 'unpause', ...rpcArgs];
+  await assert.rejects(runVaultCli(unpauseArgs), /creation-tx-hash/);
+  assert.ok((await w.call(OWNER, w.vault, encodePauseCall())).ok);
+  await assert.rejects(runVaultCli([...depositArgs, ...identityArgs], () => vmRpc), /暂停/);
+  await assert.rejects(runVaultCli([...approveArgs, ...identityArgs], () => vmRpc), /暂停/);
+  const unlock = JSON.parse(await runVaultCli([...unpauseArgs, ...identityArgs], () => vmRpc));
+  assert.equal(unlock.data, encodeUnpauseCall());
+  const guardArgs = ['--encode-owner-call', '--action', 'setGuardConfig', ...rpcArgs, '--max-order-duration', '360'];
+  assert.ok((await w.call(OWNER, w.vault, encodeSetGuardConfigCall({ ...DEFAULT_VAULT_GUARD_CONFIG, minBuyDiscountBps: 901 }))).ok);
+  const guardChange = JSON.parse(await runVaultCli([...guardArgs, ...identityArgs], () => vmRpc));
+  assert.equal(guardChange.guardConfig.minBuyDiscountBps, DEFAULT_VAULT_GUARD_CONFIG.minBuyDiscountBps);
+  assert.equal(Object.keys(guardChange.guardConfig).length, 9);
+  assert.equal(guardChange.data, encodeSetGuardConfigCall({ ...DEFAULT_VAULT_GUARD_CONFIG, maxOrderDuration: 360 }));
+  assert.ok((await w.call(OWNER, w.vault, encodeSetGuardConfigCall(DEFAULT_VAULT_GUARD_CONFIG))).ok);
+  assert.ok((await w.call(OWNER, w.vault, encodeUnpauseCall())).ok);
+
+  for (const head of [
+    { ...validHead, timestamp: '0x' + (trustedTime - 121n).toString(16) },
+    { ...validHead, timestamp: '0x' + (trustedTime + 31n).toString(16) },
+    { ...validHead, number: '0x' + (BigInt(inclusion.blockNumber) - 1n).toString(16) },
+    null,
+  ]) {
+    latestHead = head;
+    const stale = JSON.parse(await runVaultCli(['--inspect', ...rpcArgs, ...identityArgs], () => vmRpc));
+    assert.equal(stale.creationProof.hash, creationHash);
+    assert.equal(stale.runtimeVersion, 'current');
+    assert.equal(stale.headCurrent, false);
+    assert.equal(stale.codeVerified, false);
+    assert.equal(stale.oracle.valid, false);
+    assert.equal(stale.currentRolesMatch, null);
+    assert.ok(stale.warnings.some((message: string) => message.includes('最新区块')));
+    for (const args of [depositArgs, approveArgs, unpauseArgs, guardArgs]) {
+      await assert.rejects(runVaultCli([...args, ...identityArgs], () => vmRpc), /最新区块/);
+    }
+    const recovery = JSON.parse(await runVaultCli(['--encode-owner-call', '--action', 'revokeRelayerApprovals',
+      ...rpcArgs], () => assert.fail('撤权应支持离线编码')));
+    assert.equal(recovery.data, encodeRevokeRelayerApprovalsCall());
+  }
+  latestHead = validHead;
+
+  const zeroOperator = '0x' + '00'.repeat(20);
+  const emptyRole = ['--owner', OWNER, '--operator', zeroOperator, '--creation-tx-hash', creationHash];
+  const appoint = ['--encode-owner-call', '--action', 'setOperator', ...rpcArgs, ...emptyRole, '--new-operator'];
+  await assert.rejects(runVaultCli([...appoint, OPERATOR2], () => vmRpc), /核验/);
+  assert.ok((await w.call(OWNER, w.vault, encodeSetOperatorCall(zeroOperator))).ok);
+  await assert.rejects(runVaultCli([...depositArgs, ...emptyRole], () => vmRpc), /只有任命新 Operator/);
+  await assert.rejects(runVaultCli([...appoint, OWNER], () => vmRpc), /独立于.*Owner/);
+  assert.ok((await w.call(OWNER, w.vault, encodeTransferOwnershipCall(NEW_OWNER))).ok);
+  await assert.rejects(runVaultCli([...appoint, OPERATOR2], () => vmRpc), /核验/);
+  assert.ok((await w.call(OWNER, w.vault, encodeCancelOwnershipTransferCall())).ok);
+  latestHead = { ...validHead, timestamp: '0x' + (trustedTime - 121n).toString(16) };
+  await assert.rejects(runVaultCli([...appoint, OPERATOR2], () => vmRpc), /最新区块/);
+  latestHead = validHead;
+  const restored = JSON.parse(await runVaultCli([...appoint, OPERATOR2], () => vmRpc));
+  assert.equal(restored.to, w.vault);
+  assert.equal(restored.data, encodeSetOperatorCall(OPERATOR2));
+  assert.ok((await w.call(OWNER, w.vault, restored.data)).ok);
 
   // [P1] inspectVaultOnchain 预言机失效/陈旧/越界/故障对齐合约校验，必须显式返回 boolean false + 告警
   const nowTs = w.getTimestamp();

@@ -1,14 +1,27 @@
 // ApyxCowVault 部署编码、Owner/Operator 调用 calldata 构造、EIP-712 金库鉴权签名与状态解码（docs/apyx.md）。
 // 全程纯编码与本地签名计算，不联网、不落盘，运行时零外部依赖；test/apyx-vault-contract.test.ts 对照 ethers 与真实 EVM 字节码逐字节验证。
 import { keccak256, signDigest } from '../aster/eip712.ts';
-import { bytesOf, concatBytes, hexOf, isAddress, isHex, lower, selector, type Hex } from '../mev/codec.ts';
-import { APYX_CONTRACTS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
-import { VAULT_CREATION_CODE, VAULT_SOURCE_SHA256 } from './vault-artifact.ts';
+import { AbiReader, bytesOf, concatBytes, hexOf, isAddress, isHex, lower, selector, type Hex } from '../mev/codec.ts';
+import { APYX_CONTRACTS, ETH_MAINNET_CHAIN_ID, VAULT_LEGACY_RUNTIME_HASH } from './contracts.ts';
+import { VAULT_CREATION_CODE, VAULT_RUNTIME_CODE, VAULT_SOURCE_SHA256 } from './vault-artifact.ts';
 
 const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
 
 export const VAULT_EIP712_NAME = 'ApyxCowVault';
 export const VAULT_EIP712_VERSION = '1';
+
+const VAULT_LEGACY_RUNTIME_BYTES = 15_133;
+
+export function vaultDeploymentDigest(data: string): Hex {
+  return hexOf(keccak256(bytesOf(data)));
+}
+
+export function classifyVaultRuntime(code: string): 'current' | 'legacy' | 'unknown' {
+  if (code.length === VAULT_RUNTIME_CODE.length && lower(code) === VAULT_RUNTIME_CODE) return 'current';
+  if (code.length === 2 + 2 * VAULT_LEGACY_RUNTIME_BYTES && isHex(code)
+    && hexOf(keccak256(bytesOf(code))) === VAULT_LEGACY_RUNTIME_HASH) return 'legacy';
+  return 'unknown';
+}
 
 export const VAULT_MAX_USDC_APPROVAL = 10_000_000n * 1_000_000n;
 export const VAULT_MAX_APX_APPROVAL = 10_000_000n * 10n ** 18n;
@@ -245,11 +258,11 @@ export function validateGuardConfig(cfg: VaultGuardConfig): VaultGuardConfig {
   return cfg;
 }
 
-/** 构造 ApyxCowVault 部署交易 data（冷钱包发 to=null, value=0）。operator 允许传入零地址（暂不启用热钱包）。 */
-export function encodeVaultDeploymentData(
+/** 新旧金库使用相同的静态构造参数。operator 为零地址时暂不启用热钱包。 */
+export function encodeVaultConstructorArgs(
   owner: string,
   operator: string,
-  config: VaultGuardConfig = DEFAULT_VAULT_GUARD_CONFIG,
+  config: VaultGuardConfig,
 ): Hex {
   const cleanOwner = requireZeroAddressFree(owner, 'owner');
   if (!isAddress(operator)) throw new TypeError('operator 地址格式无效');
@@ -263,7 +276,16 @@ export function encodeVaultDeploymentData(
     wordAddress(cleanOp),
     encodeGuardConfigTuple(checkedCfg),
   );
-  return (VAULT_CREATION_CODE + hexOf(args).slice(2)).toLowerCase();
+  return hexOf(args);
+}
+
+/** 构造本版 ApyxCowVault 的部署交易 data（to=null, value=0）。 */
+export function encodeVaultDeploymentData(
+  owner: string,
+  operator: string,
+  config: VaultGuardConfig = DEFAULT_VAULT_GUARD_CONFIG,
+): Hex {
+  return VAULT_CREATION_CODE + encodeVaultConstructorArgs(owner, operator, config).slice(2);
 }
 
 /** 计算指定金库地址与链号的 EIP-712 Domain Separator（32 字节）。 */
@@ -345,14 +367,16 @@ export function encodeVaultEip1271Signature(
 
 // ---- Owner / Operator 交易 Calldata 编码器 ----
 
-export function encodeApproveRelayerCall(token: 'USDC' | 'apxUSD', amountRaw: bigint): Hex {
+export function encodeApproveRelayerCall(token: 'USDC' | 'apxUSD', expectedAllowance: bigint, amountRaw: bigint): Hex {
+  if (token !== 'USDC' && token !== 'apxUSD') throw new TypeError('授权代币须为 USDC 或 apxUSD');
   const tokenAddress = token === 'USDC' ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd;
   const cap = token === 'USDC' ? VAULT_MAX_USDC_APPROVAL : VAULT_MAX_APX_APPROVAL;
   if (amountRaw < 0n || amountRaw > cap) {
     throw new RangeError(`${token} 授权额度须介于 0 与 ${cap.toString()} 之间`);
   }
-  return (selector('approveRelayer(address,uint256)') + hexOf(concatBytes(
+  return (selector('approveRelayer(address,uint256,uint256)') + hexOf(concatBytes(
     wordAddress(tokenAddress),
+    wordUint(expectedAllowance),
     wordUint(amountRaw),
   )).slice(2)).toLowerCase();
 }
@@ -486,34 +510,35 @@ export function encodeGetGuardConfigCall(): Hex {
 
 export function decodeVaultState(returnHex: string): VaultOnchainState {
   if (!isHex(returnHex)) throw new Error('getVaultState 返回非十六进制');
-  const bytes = bytesOf(returnHex.toLowerCase());
-  if (bytes.length < 14 * 32) {
-    throw new Error(`getVaultState 返回长度不足（${bytes.length} 字节）`);
+  const reader = new AbiReader(returnHex);
+  if (reader.length !== 14 * 32) {
+    throw new Error(`getVaultState 应返回 14 个 ABI 字，实际为 ${reader.length} 字节`);
   }
-  const wordAt = (idx: number): bigint => {
-    const start = idx * 32;
-    return BigInt('0x' + Buffer.from(bytes.subarray(start, start + 32)).toString('hex'));
+  const wordAt = (idx: number) => reader.uint(idx * 32);
+  const boolAt = (idx: number) => {
+    const word = wordAt(idx);
+    if (word > 1n) throw new Error('getVaultState 返回无效的 ABI 布尔值');
+    return word === 1n;
   };
-  const addrAt = (idx: number): string => {
-    const start = idx * 32;
-    return '0x' + Buffer.from(bytes.subarray(start + 12, start + 32)).toString('hex');
-  };
-  return {
-    owner: addrAt(0),
-    pendingOwner: addrAt(1),
-    operator: addrAt(2),
-    paused: wordAt(3) !== 0n,
-    orderEpoch: wordAt(4),
+  const guards = validateGuardConfig({
     minOracleCr: wordAt(5),
     maxOracleCr: wordAt(6),
     maxOracleStaleSec: Number(wordAt(7)),
     ownerMaxBuyPrice: wordAt(8),
     minBuyDiscountBps: Number(wordAt(9)),
     maxOrderDuration: Number(wordAt(10)),
-    allowSellOrders: wordAt(11) !== 0n,
+    allowSellOrders: boolAt(11),
     ownerMinSellPrice: wordAt(12),
     minSellCrRatioBps: Number(wordAt(13)),
+  });
+  return {
+    owner: reader.address(0),
+    pendingOwner: reader.address(32),
+    operator: reader.address(64),
+    paused: boolAt(3),
+    orderEpoch: wordAt(4),
+    ...guards,
   };
 }
 
-export { VAULT_SOURCE_SHA256 };
+export { VAULT_LEGACY_RUNTIME_HASH, VAULT_SOURCE_SHA256 };

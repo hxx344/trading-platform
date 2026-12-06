@@ -50,3 +50,7 @@
 - **未运行**：
   - 本机全量 `pnpm test` 中依赖 Linux POSIX 权限/符号链接行为的套件（Windows 不具备 POSIX `0o600` 校验语义，如 `test/read-token.test.ts:335`，及 `deploy/test-install.sh` / `deploy/test-platform-systemd.sh` 交由主线 Ubuntu CI 验证）
   - 真实以太坊主网合约部署与交易广播、真实 CoW Protocol Mainnet `POST /api/v1/orders` (`eip1271`) 与 `GPv2Settlement` 结算、真实 Binance `STRCUSDT` 实盘对冲（待上线后按 [live-results.md](../live-results.md) 实测回填）
+
+### 后续发现的逃逸缺陷
+
+后续核实，暂停和恢复、Operator 轮换及非零授权更新缺少代次或当前额度约束。原有测试也未覆盖手工绑定后的资金入口。修复、针对性回归及独立复核见[金库安全修复审查](2026-12-06-apyx-vault-security.md)。

@@ -47,3 +47,7 @@
 - **未运行**：
   - 本机为 Windows，依赖 Linux POSIX 权限/符号链接的测试套件与 `deploy/test-install.sh` / `deploy/test-platform-systemd.sh`（交由主线 Ubuntu CI 验证）
   - 真实以太坊主网合约一键部署广播、真实浏览器硬件钱包插件（MetaMask / Rabby / Ledger / Safe App）主网实测
+
+### 后续发现的逃逸缺陷
+
+后续核实，接入未验证实际创建交易及当前九项护栏，冷钱包与 Safe 直接采用服务端返回的调用数据。修复、针对性回归及独立复核见[金库安全修复审查](2026-12-06-apyx-vault-security.md)。

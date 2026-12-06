@@ -1,16 +1,18 @@
 // Apyx「热钱包与授权」页签（#/apyx/wallet，docs/apyx.md 第 6 & 8 节）。
 // 未配置默认进入「一键部署新金库」极简向导（支持 Operator 代付 Gas 一键部署或浏览器钱包直接部署），
 // 同时保留「绑定已有金库」与「传统 EOA 兼容模式」；已就绪 Vault 展示 3 步检查清单与极简冷钱包 Owner 操作台。
-import { ChevronDown, Copy, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { ApyxVaultDeployWizard } from './ApyxVaultDeployWizard.tsx';
+import { ApyxVaultDeployWizard, databaseDeployLock } from './ApyxVaultDeployWizard.tsx';
 import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
-import { confirmedDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { mayBindInspectedVault, readDeploymentIntent, readVaultBinding, sameAddress, saveVaultBinding, type VaultBinding } from './apyx-vault-binding.ts';
+import { readPendingBrowserTx, replacePendingDeployment, trackedDeploymentHash, type PendingBrowserTxRecord, type InspectedVaultSource } from './eth-browser-wallet.ts';
+import { acknowledgeTradeRequest, confirmedDomainTrade, readTradeRequest, submitDomainTrade } from './domain-trade-requests.ts';
 import { fmtDateTime } from './apyx-form.ts';
 import {
   APYX_EXEC_BASE,
@@ -18,6 +20,7 @@ import {
   format1e8,
   formatRawToken,
   insecurePage,
+  isNonZeroEthAddress,
   isZeroEthAddress,
   shortHex,
   TX_STATUS_LABELS,
@@ -67,6 +70,26 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   const [vaultAddressInput, setVaultAddressInput] = useState('');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
   const [expectedOwnerInput, setExpectedOwnerInput] = useState('');
+  const [creationTxHash, setCreationTxHash] = useState('');
+  const [legacyRecovery, setLegacyRecovery] = useState(false);
+  const [manualRecovery, setManualRecovery] = useState<{ record: PendingBrowserTxRecord; source: InspectedVaultSource } | null>(null);
+  const openOriginalBinding = (record: PendingBrowserTxRecord, source: InspectedVaultSource) => {
+    if (!record.txHash || record.setupId || !mayBindInspectedVault(stateRef.current.wallet.vaultSetup)) return;
+    setManualRecovery({ record, source });
+    setVaultAddressInput(source.contractAddress);
+    setExpectedOwnerInput('');
+    setOperatorPrivateKey('');
+    setLegacyRecovery(source.legacy);
+    setCreationTxHash(source.legacy ? '' : source.hash);
+    setEntryTab('bind');
+    setNotice(null);
+  };
+  const [pinOperator, setPinOperator] = useState('');
+  const [binding, setBinding] = useState(readVaultBinding);
+  const rememberBinding = (pin: VaultBinding) => {
+    saveVaultBinding(pin);
+    setBinding(pin);
+  };
   const [privateKey, setPrivateKey] = useState('');
   const [rpcUrl, setRpcUrl] = useState('');
   const [newRpcUrl, setNewRpcUrl] = useState('');
@@ -82,14 +105,6 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     setBusy(next);
   };
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const handleCopy = async (tag: string, text: string) => {
-    const ok = await copyTextSafe(text);
-    setCopiedKey(ok ? tag : `${tag}-fail`);
-    window.setTimeout(() => setCopiedKey(cur => (cur === tag || cur === `${tag}-fail` ? null : cur)), 2_500);
-  };
-
   const handleError = (error: unknown, fallback: string) => {
     if (error instanceof ApiError && error.status === 401) {
       onExpired();
@@ -105,6 +120,8 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       vaultAddress: vaultAddressInput,
       operatorPrivateKey,
       expectedOwner: expectedOwnerInput,
+      creationTxHash,
+      legacyRecovery,
       privateKey,
       rpcUrl,
     });
@@ -115,10 +132,33 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     setBusySync(true);
     setNotice(null);
     try {
+      const payload = checked.payload;
+      const pin = payload.mode === 'vault' ? {
+        vaultAddress: payload.vaultAddress, owner: payload.expectedOwner,
+        operator: (await import('./apyx-vault-intent.ts')).operatorAddressFromKey(payload.operatorPrivateKey),
+      } : null;
+      if (manualRecovery) {
+        const { record: old, source } = manualRecovery;
+        if (!pin || !sameAddress(source.contractAddress, pin.vaultAddress) || !sameAddress(source.operator, pin.operator)) throw new Error('手工接入须使用核实过的金库地址与 Operator');
+        const canBind = () => mayBindInspectedVault(stateRef.current.wallet.vaultSetup);
+        if (!canBind()) throw new Error('请先从当前部署向导正常取消暂存');
+        const ok = await dialog.confirm(`确认接入金库 ${pin.vaultAddress}？预期冷钱包 ${pin.owner}，Operator ${pin.operator}。已核实创建交易 ${source.hash}。`,
+          { title: source.legacy ? '确认旧金库受限接入' : '确认手工接入', confirmLabel: '确认接入此金库', cancelLabel: '返回核对' });
+        if (!ok || !dialog.isAlive()) return;
+        if (!canBind()) throw new Error('确认期间出现新的暂存，请返回向导核对');
+        if (!old.archived) {
+          const current = readPendingBrowserTx({ kind: 'deploy', operatorAddress: pin.operator });
+          if (!current || current.revision !== old.revision || current.txHash !== old.txHash) throw new Error('其他标签已更新原记录，请返回向导核对');
+        }
+      }
       await api(`${APYX_EXEC_BASE}/wallet/setup`, {
-        body: checked.payload,
+        body: { ...checked.payload, expectedSetupId: null },
         timeoutMs: 25_000,
       });
+      if (pin) rememberBinding(pin);
+      if (manualRecovery && !manualRecovery.record.archived && pin) await replacePendingDeployment(pin.operator, manualRecovery.record, null, databaseDeployLock, true);
+      setManualRecovery(null);
+      setCreationTxHash('');
       setOperatorPrivateKey('');
       setPrivateKey('');
       setExpectedOwnerInput('');
@@ -161,7 +201,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     const isVaultMode = stateRef.current.wallet.mode === 'vault';
     const ok = await dialog.confirm(
       isVaultMode
-        ? `确认从服务器磁盘移除 Vault 代理金库配置（金库 ${tradeAddr}）并删除本地 Operator 热私钥？\n（Vault 合约与链上 USDC/apxUSD 资产不受影响；若之后用同一 Operator 与 Owner 重新接入会自动沿用此金库）`
+        ? `确认从服务器磁盘移除 Vault 代理金库配置（金库 ${tradeAddr}）并删除本地 Operator 热私钥？\n（Vault 合约与链上 USDC/apxUSD 资产不受影响；之后可凭创建交易哈希及预期 Owner 重新接入）`
         : `确认从服务器磁盘彻底删除热钱包 ${tradeAddr}？\n（删除后私钥不可恢复，请确保已自行备份；链上资产与已有授权不会自动撤销）`,
       { title: isVaultMode ? '移除金库配置' : '移除热钱包', confirmLabel: '确认移除', cancelLabel: '取消', tone: 'danger' },
     );
@@ -261,6 +301,45 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   const isVault = w.configured && w.mode === 'vault';
   const hasVaultSetup = !w.configured && Boolean(w.vaultSetup);
   const pendingOwnerVisible = Boolean(v?.pendingOwner && !isZeroEthAddress(v.pendingOwner));
+  // 上次接入可能在切页或应答中断后才完成。仅按本机已记录的收款合约、角色和构造意图收敛。
+  useEffect(() => {
+    const intent = readDeploymentIntent();
+    if (!intent) return;
+    const pending = readPendingBrowserTx({ kind: 'deploy', operatorAddress: intent.operator });
+    if (!pending || w.vaultSetup) return;
+    let current = true;
+    void import('./apyx-vault-intent.ts').then(async ({ deploymentDigest }) => {
+      if (!current || (pending.deploymentDigest && pending.deploymentDigest !== deploymentDigest(intent))) return;
+      if (pending.operation === 'reset' && !w.configured) {
+        const fresh = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state?vaultIntent=${encodeURIComponent(pending.revision!)}`);
+        if (current && !fresh.wallet.configured && !fresh.wallet.vaultSetup && await replacePendingDeployment(intent.operator, pending, null, databaseDeployLock)
+          && pending.requestId) acknowledgeTradeRequest('apyx', pending.requestId);
+        return;
+      }
+      if (!isVault || !v?.creationVerified || !v.codeVerified || !sameAddress(intent.operator, w.operatorAddress)
+        || !sameAddress(intent.owner, v.owner) || !sameAddress(intent.owner, w.expectedOwner)) return;
+      if (pending.operation === 'operator' && pending.requestId) {
+        const result = await readTradeRequest('apyx', 'vault-deploy', pending.requestId);
+        if (current && (result.state === 'accepted' || result.state === 'rejected' || pending.setupId)
+          && await replacePendingDeployment(intent.operator, pending, null, databaseDeployLock)) acknowledgeTradeRequest('apyx', pending.requestId);
+      } else if (trackedDeploymentHash(pending) && pending.contractAddress && sameAddress(pending.contractAddress, w.vaultAddress)
+        && await replacePendingDeployment(intent.operator, pending, null, databaseDeployLock) && current) {
+        rememberBinding({ vaultAddress: pending.contractAddress, owner: intent.owner, operator: intent.operator });
+      }
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [isVault, w.configured, w.vaultSetup, w.vaultAddress, w.expectedOwner, w.operatorAddress, v?.creationVerified, v?.codeVerified, v?.owner]);
+  const bindingMatches = sameAddress(binding?.vaultAddress, w.vaultAddress)
+    && sameAddress(binding?.owner, v?.owner) && sameAddress(binding?.operator, w.operatorAddress);
+  const confirmBinding = () => {
+    if (!sameAddress(vaultAddressInput, w.vaultAddress) || !sameAddress(expectedOwnerInput, v?.owner)
+      || (pinOperator.trim() && (!isNonZeroEthAddress(pinOperator) || !sameAddress(pinOperator, w.operatorAddress)))) {
+      setNotice({ tone: 'error', text: '输入的金库、冷钱包或 Operator 地址与当前金库记录不一致' });
+      return;
+    }
+    rememberBinding({ vaultAddress: vaultAddressInput.trim(), owner: expectedOwnerInput.trim(), operator: pinOperator.trim() });
+    setNotice({ tone: 'info', text: '已在本机保存核对过的公开地址' });
+  };
 
   const renderBinanceCard = () => (
     <section className="apyx-card" aria-label="Binance STRCUSDT 对冲账户状态">
@@ -292,13 +371,15 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     ) : null}
 
     {/* 态 B：暂存待部署 / 部署确认中 → 全宽一键部署向导 */}
-    {hasVaultSetup ? <>
+    {hasVaultSetup && !manualRecovery ? <>
       <ApyxVaultDeployWizard
         state={state}
         liveError={liveError}
         onRefresh={onRefresh}
         onExpired={onExpired}
         onCopy={copyTextSafe}
+        onBound={rememberBinding}
+        onManualBinding={openOriginalBinding}
         onNotice={setNotice}
       />
       {renderBinanceCard()}
@@ -311,7 +392,10 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             <span className="apyx-pill warn">尚未接入</span>
           </div>
 
-          <div className="apyx-tabs" role="tablist" aria-label="钱包接入方式选择">
+          {manualRecovery ? <Callout tone="info">
+            已核实交易 {manualRecovery.source.hash}，创建时 Owner {manualRecovery.source.owner}。请从自己的记录填写现在的冷钱包 Owner 与 Operator 密钥。
+            <button type="button" className="apyx-seg-btn" onClick={() => { setManualRecovery(null); setEntryTab('deploy'); setOperatorPrivateKey(''); }}>返回原向导</button>
+          </Callout> : <div className="apyx-tabs" role="tablist" aria-label="钱包接入方式选择">
             <button
               type="button"
               role="tab"
@@ -339,7 +423,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             >
               传统 EOA 热钱包（兼容）
             </button>
-          </div>
+          </div>}
 
           {entryTab === 'deploy' ? (
             <ApyxVaultDeployWizard
@@ -348,6 +432,8 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
               onRefresh={onRefresh}
               onExpired={onExpired}
               onCopy={copyTextSafe}
+              onBound={rememberBinding}
+              onManualBinding={openOriginalBinding}
               onNotice={setNotice}
             />
           ) : entryTab === 'bind' ? (
@@ -356,7 +442,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                 <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
               ) : null}
               <Callout tone="info">
-                如果你已在以太坊主网部署好 <code>ApyxCowVault</code> 合约，在此直接填入合约地址与对应的代理 Operator 热私钥即可接入。
+                从自己的主网部署记录填写金库地址、创建交易哈希与冷钱包 Owner。旧版金库可接入以撤销授权和提取资金。
               </Callout>
               <div className="apyx-form-grid">
                 <div className="apyx-field apyx-field-span-2">
@@ -364,8 +450,13 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                   <input id="apyx-vault-addr" type="text" value={vaultAddressInput} onChange={e => setVaultAddressInput(e.target.value)} placeholder="0x…" />
                 </div>
                 <div className="apyx-field">
-                  <label htmlFor="apyx-expected-owner">预期冷钱包 Owner 地址（可选，录入时链上核验）</label>
-                  <input id="apyx-expected-owner" type="text" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…（留空跳过预设比对）" />
+                  <label htmlFor="apyx-expected-owner">预期冷钱包 Owner 地址（必填）</label>
+                  <input id="apyx-expected-owner" type="text" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…" />
+                </div>
+                <div className="apyx-field">
+                  <label htmlFor="apyx-creation-hash">创建金库的主网交易哈希</label>
+                  <input id="apyx-creation-hash" type="text" value={creationTxHash} onChange={e => setCreationTxHash(e.target.value)} placeholder="0x…" />
+                  <label className="apyx-check"><input type="checkbox" checked={legacyRecovery} onChange={e => setLegacyRecovery(e.target.checked)} />旧版金库仅用于恢复，可省略创建哈希</label>
                 </div>
                 <div className="apyx-field apyx-field-span-2">
                   <label htmlFor="apyx-op-pk">Operator 代理热私钥（64 位 hex，绝不回显或入日志）</label>
@@ -413,7 +504,20 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     ) : isVault ? (
       /* 态 C：ERC-1271 代理金库已就绪 → 顶部极简 Owner 操作台 + 下方资产/护栏/节点/Binance/风控回执 */
       <>
+        {!bindingMatches ? <section className="apyx-card" aria-label="核对本机金库地址">
+          <div className="apyx-card-head"><h3>核对本机金库地址</h3></div>
+          <p className="apyx-ref-foot">从自己的部署或钱包记录填写地址。本机核对后才能签名或导出交易。只撤权、暂停或提取时可留空 Operator。</p>
+          <div className="apyx-form-grid">
+            <div className="apyx-field"><label htmlFor="apyx-pin-vault">已知金库地址</label><input id="apyx-pin-vault" value={vaultAddressInput} onChange={e => setVaultAddressInput(e.target.value)} placeholder="0x…" /></div>
+            <div className="apyx-field"><label htmlFor="apyx-pin-owner">自己的冷钱包 Owner</label><input id="apyx-pin-owner" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…" /></div>
+            <div className="apyx-field"><label htmlFor="apyx-pin-op">已知 Operator 地址</label><input id="apyx-pin-op" value={pinOperator} onChange={e => setPinOperator(e.target.value)} placeholder="0x…" /></div>
+          </div>
+          <button type="button" className="button secondary" onClick={confirmBinding}>核对并保存本机地址</button>
+        </section> : null}
         <ApyxVaultOwnerPanel
+          key={JSON.stringify(binding)}
+          binding={binding}
+          liveError={liveError}
           state={state}
           onRefresh={onRefresh}
           onExpired={onExpired}
@@ -441,9 +545,6 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                 <dd className="apyx-mono apyx-inline-dd">
                   <span>{shortHex(w.vaultAddress, 10, 8)}</span>
                   {w.vaultAddress ? <>
-                    <button type="button" className="apyx-seg-btn" onClick={() => void handleCopy('v-addr', w.vaultAddress!)}>
-                      <Copy size={12} aria-hidden="true" /> {copiedKey === 'v-addr' ? '已复制' : '复制'}
-                    </button>
                     <a href={etherscanAddressUrl(w.vaultAddress)} target="_blank" rel="noreferrer noopener" className="apyx-link" aria-label="在 Etherscan 查看金库">
                       <ExternalLink size={12} aria-hidden="true" />
                     </a>

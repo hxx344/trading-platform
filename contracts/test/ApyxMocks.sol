@@ -14,7 +14,7 @@ interface IERC1271Vault {
 interface IVaultTargets {
     function withdrawToken(address token, address to, uint256 amount) external;
     function withdrawETH(address to, uint256 amount) external;
-    function approveRelayer(address token, uint256 amount) external;
+    function approveRelayer(address token, uint256 expectedAllowance, uint256 amount) external;
 }
 
 contract MockApyxERC20 {

@@ -581,13 +581,19 @@ test('Vault 钱包校验、Guard 护栏算术、minEthGas=0、Owner calldata、O
     vaultAddress: VAULT_ADDR,
     token: 'USDC',
     amount: '500000',
+    expectedAllowanceRaw: '15',
   });
   assert.equal(approveCall.to, VAULT_ADDR);
+  assert.equal(approveCall.method, 'approveRelayer(address,uint256,uint256)');
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'approveRelayer', vaultAddress: VAULT_ADDR, token: 'USDC', amount: '1',
+  }), /expectedAllowanceRaw/);
   assert.throws(() => buildVaultOwnerCalldata({
     action: 'approveRelayer',
     vaultAddress: VAULT_ADDR,
     token: 'USDC',
     amount: (VAULT_MAX_USDC_APPROVAL / 1_000_000n + 1n).toString(),
+    expectedAllowanceRaw: '0',
   }), /上限/);
   assert.throws(() => buildVaultOwnerCalldata({
     action: 'setOperator',

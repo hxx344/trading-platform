@@ -22,6 +22,7 @@ import {
 } from './cow-eip712.ts';
 import { ApyxExecStore, cowProofKey, type CowBlockProof, type DeployReplacement } from './exec-store.ts';
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
+import { readLegacyDeployIdentity } from './legacy-deploy.ts';
 import {
   computeBuyOrderAmounts,
   computeConservativeAnchor,
@@ -68,6 +69,7 @@ import {
   hasApyxWalletFile,
   inspectOnchainVaultSignature,
   matchesFinalizedCowTrade,
+  matchesStoredVaultDeployment,
   parseApyxWalletRpc,
   parseApyxWalletSetup,
   parseDecimalToRaw,
@@ -475,7 +477,25 @@ export class ApyxExecEngine {
     return this.vaultSetup ? lower(addressOf(this.vaultSetup.operatorPrivateKey)) : null;
   }
 
-  private async checkWalletNonceBeforeSigning(rpc: RpcClient, sender: string, planned: number, replacement?: DeployReplacement): Promise<void> {
+  private async checkWalletNonceBeforeSigning(rpc: RpcClient, sender: string, planned: number, replacement?: DeployReplacement, confirmation?: unknown): Promise<void> {
+    const unlocated = this.store.takeUnlocatedDeploys(sender);
+    if (unlocated.length) {
+      const spellings = new Set([sender]);
+      if (typeof confirmation === 'string' && lower(confirmation.trim()) === sender) spellings.add(confirmation);
+      const replies = await rpc.batch(unlocated.map(prior => ({ method: 'eth_getTransactionByHash', params: [prior.txHash] }))).catch(() => []);
+      for (const [index, prior] of unlocated.entries()) {
+        // 旧 HTTP 按原确认文本生成摘要。只有命中才能确认归属。
+        if (!prior.sender && [...spellings].some(confirmOperator =>
+          hashPayload('vault-deploy', { requestId: prior.requestId, confirmOperator }) === prior.payloadHash)) {
+          this.store.bindUnlocatedDeploySender(prior.txHash, sender);
+        }
+        const reply = replies[index];
+        const identity = reply?.ok && readLegacyDeployIdentity(reply.result, prior.txHash);
+        if (identity) this.store.importDeployNonce({ ...identity, txHash: prior.txHash, at: prior.at });
+      }
+      const pending = this.store.unlocatedDeploys(sender, 1)[0];
+      if (pending) throw new ContractError(409, 'wallet_tx_unverified', `旧金库部署 ${pending.txHash} 的原发送者或 nonce 尚待核实，请更换可读取原交易的主网 RPC 后重试`);
+    }
     const highest = this.store.highestUnverifiedNonce(sender, replacement);
     const consumed = await checkLegacyNonceBeforeSigning(rpc, sender, highest, planned);
     if (consumed !== null) this.store.consumeDeployNoncesThrough(sender, consumed);
@@ -490,13 +510,23 @@ export class ApyxExecEngine {
     const sender = lower(addressOf(setup.operatorPrivateKey));
     const intentHash = vaultDeployIntentHash(sender, setup.expectedOwner, setup.guardConfig);
     for (const tx of entries) {
-      this.store.importDeployNonce({ sender, nonce: tx.nonce, txHash: tx.hash, intentHash, at: tx.at });
+      const record = { sender, nonce: tx.nonce, txHash: tx.hash, intentHash, at: tx.at };
+      let verified = this.store.hasDeployNonce(record);
+      if (!verified) {
+        let disk: ApyxVaultSetupFile | null = null;
+        try { disk = readApyxVaultSetup(this.dataDir); } catch { /* 损坏的暂存不能证明旧交易身份。 */ }
+        if (disk && isDeepStrictEqual(disk, setup) &&
+            matchesStoredVaultDeployment(tx, disk.operatorPrivateKey, disk.expectedOwner, deserializeVaultGuardConfig(disk.guardConfig))) {
+          this.store.importDeployNonce(record);
+          verified = true;
+        }
+      }
       if (!tx.requestId || !tx.subject || !tx.payloadHash) continue;
       if (this.inFlightCommands.has(tx.requestId)) continue;
       if (this.store.getCommandAnySubject(tx.requestId)) continue;
       let responseJson: string;
       try {
-        responseJson = JSON.stringify(this.stateView());
+        responseJson = JSON.stringify(verified ? this.stateView() : { recovered: true, referenceId: tx.hash });
       } catch {
         responseJson = JSON.stringify({ recovered: true, referenceId: tx.hash });
       }
@@ -1109,6 +1139,16 @@ export class ApyxExecEngine {
     });
   }
 
+  private requireActiveWalletOnDisk(): ApyxWalletFile {
+    const disk = readApyxWallet(this.dataDir);
+    if (!disk || !this.wallet || walletOperatorPrivateKey(disk) !== walletOperatorPrivateKey(this.wallet)
+      || walletModeOf(disk) !== walletModeOf(this.wallet) || walletVaultAddress(disk) !== walletVaultAddress(this.wallet)
+      || walletExpectedOwner(disk) !== walletExpectedOwner(this.wallet) || disk.rpcUrl !== this.wallet.rpcUrl) {
+      throw new ContractError(409, 'wallet_changed', '磁盘上的钱包已移除或更换，请重新核对原钱包');
+    }
+    return disk;
+  }
+
   async updateWalletRpc(body: unknown): Promise<ApyxExecStateView> {
     return this.enqueueLifecycle(async () => {
       if (this.mode === 'live' && this.status === 'running') {
@@ -1116,12 +1156,7 @@ export class ApyxExecEngine {
       }
       if (!this.wallet) throw new ContractError(409, 'wallet_missing', '请先录入热钱包');
       const nextRpc = parseApyxWalletRpc(body);
-      const disk = readApyxWallet(this.dataDir);
-      if (!disk || walletOperatorPrivateKey(disk) !== walletOperatorPrivateKey(this.wallet)
-        || walletModeOf(disk) !== walletModeOf(this.wallet) || walletVaultAddress(disk) !== walletVaultAddress(this.wallet)
-        || walletExpectedOwner(disk) !== walletExpectedOwner(this.wallet)) {
-        throw new ContractError(409, 'wallet_changed', '磁盘上的钱包已移除或更换，无法更新原钱包的节点');
-      }
+      const disk = this.requireActiveWalletOnDisk();
       const { rpcUrl: _previousRpc, ...identity } = disk;
       const updated: ApyxWalletFile = { ...identity, ...(nextRpc ? { rpcUrl: nextRpc } : {}) };
       writeApyxWallet(this.dataDir, updated);
@@ -1238,11 +1273,11 @@ export class ApyxExecEngine {
         if (error instanceof ContractError) throw error;
         throw new ContractError(502, 'rpc_failed', `估算主网授权交易失败：${sanitizeExecError(error)}`);
       }
-      await this.checkWalletNonceBeforeSigning(rpc, opAddr, plan.nonce);
+      await this.checkWalletNonceBeforeSigning(rpc, opAddr, plan.nonce, undefined, input.confirmWallet);
       if (!this.wallet || this.walletMode() !== 'eoa' || this.operatorAddress() !== opAddr || this.ioStopCtrl.signal.aborted) {
         throw new ContractError(409, 'wallet_changed', '原授权钱包已更换或服务已停止');
       }
-      const signed = signApproveTransaction(plan, walletOperatorPrivateKey(this.wallet));
+      const signed = signApproveTransaction(plan, walletOperatorPrivateKey(this.requireActiveWalletOnDisk()));
       const t = this.now();
       const rec: ApyxApproveTxRecord = {
         txHash: signed.hash,
@@ -1472,7 +1507,7 @@ export class ApyxExecEngine {
 
       const intentHash = vaultDeployIntentHash(stagedOp, setup.expectedOwner, setup.guardConfig);
       const replacement = setup.deploy ? { nonce: plan.nonce, previousHash: setup.deploy.hash, intentHash } : undefined;
-      await this.checkWalletNonceBeforeSigning(rpc, stagedOp, plan.nonce, replacement);
+      await this.checkWalletNonceBeforeSigning(rpc, stagedOp, plan.nonce, replacement, input.confirmOperator);
       // nonce 核实之后再检查停机和磁盘凭据，首次部署与五分钟加价共用此边界。
       if (this.closed || this.draining) throw new ContractError(503, 'stopping', '服务正在停止，无法部署金库');
       if (!this.ensureStagedSetupOnDisk(setup)) {
@@ -1861,7 +1896,6 @@ export class ApyxExecEngine {
       }
       const vaultAddr = this.vaultAddress()!;
       const opAddr = this.operatorAddress()!;
-      const opKey = walletOperatorPrivateKey(this.wallet);
       if (this.store.listPendingVaultTxs(vaultAddr).length > 0) {
         const err = new ContractError(409, 'vault_tx_pending', '已有在途 Vault 链上交易等待确认');
         if (options.throwOnError) throw err;
@@ -1885,7 +1919,7 @@ export class ApyxExecEngine {
       if (this.vaultAddress() !== vaultAddr || this.operatorAddress() !== opAddr || options.signal.aborted) {
         throw new ContractError(409, 'wallet_changed', '原 Vault、Operator 或运行状态已变化');
       }
-      const signed = signVaultOperatorTx(plan, opKey);
+      const signed = signVaultOperatorTx(plan, walletOperatorPrivateKey(this.requireActiveWalletOnDisk()));
       const t = this.now();
       const rec: ApyxVaultTxRecord = {
         txHash: signed.hash,

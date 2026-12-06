@@ -306,3 +306,11 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
   - `buildVaultOwnerCalldata` 扩展 `depositUsdc`（`USDC.transfer(vault, amountRaw)`，`ABI_SELECTORS.transfer = 0xa9059cbb`）、`withdrawToken(amount)`（支持 USDC 6 位 / apxUSD 18 位纯整数换算）与 `withdrawETH(amountEth)`（18 位纯整数换算），对未知 `guardConfig` 键与非字符串互斥金额字段严格 400 拦截。
 - **前端向导、浏览器钱包直签与 Safe JSON 导出**：详见 [frontend.md](frontend.md)《Apyx 代理金库一键部署向导与极简冷钱包操作台》及三轮独立审查记录 [2026-12-06-apyx-vault-one-click-deploy.md](reviews/2026-12-06-apyx-vault-one-click-deploy.md)。
 - **回滚**：`sudo bash install.sh --version v0.195.0`（零数据库/配置迁移，既有 `apyx-wallet.json` 完全兼容，`apyx-vault-setup.json` 与 `apyx-vault-known.json` 会被旧版安全忽略）。
+
+### 8.7 向导取消、加价与同一 Operator 的交易恢复（v0.196.1）
+
+服务器在广播前将 Operator、nonce、本地交易哈希、部署参数指纹和签发时间写入执行库。取消向导或删除暂存文件会移除暂存私钥，未结交易继续占用该账户的 nonce。重新录入、切换冷 Owner、改用 EOA 授权或操作另一个金库时，执行器会查同一发送者的记录。最终规范区块的账户 nonce 前进后可继续签发，切换到滞后节点也会保留已核实的进度。
+
+保留原部署暂存时，满五分钟可用新请求编号按同一 nonce 加价至少 25%。执行器用原费用核对部署哈希，并核实 Owner、Operator 和护栏。原请求编号只查询已有回执。节点明确拒绝加价时，原候选继续有效。广播结果不明时，以本地签名哈希跟踪。
+
+升级从 v0.196.0 的暂存和旧部署回执恢复占号。若广播期间删掉暂存，旧回执可能只剩原哈希。每次签名前会按原哈希查询，核对签名交易、主网部署参数、Operator 和 nonce。原请求摘要能确认账户归属时，仅该 Operator 需要等待。发送者仍未知时，相关签发继续暂停；切换到可读取原交易的节点并重试后会自动核对。[合入与回滚记录](reviews/2026-12-06-apyx-vault-audit-integration.md)

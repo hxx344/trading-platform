@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AbiCoder, getCreateAddress, id, Interface, recoverAddress, Transaction, Wallet } from 'ethers';
+import { AbiCoder, getCreateAddress, id, Interface, recoverAddress, toQuantity, Transaction, Wallet } from 'ethers';
 import { compile, VAULT_MOCKS_SOURCE, VAULT_SOURCE } from '../scripts/apyx-compile.ts';
 import {
   APYX_CONTRACTS,
@@ -5263,6 +5263,8 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
   let broadcastMode: 'ok' | 'reject' | 'timeout' | 'wrong-hash' | 'nonce-too-low' = 'ok';
   let readFinalizedNonce = () => opNonce;
   const broadcastAttempts: Transaction[] = [];
+  const transactionsByHash = new Map<string, unknown>();
+  const transactionLookups: string[] = [];
   const deployedContracts = new Map<string, { owner: string; operator: string; paused: boolean }>();
 
   const makeMockRpc = (): RpcClient => {
@@ -5272,7 +5274,12 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
       if (method === 'eth_getBlockByNumber') return wizardBlockHeader(params[0], blockNum, now);
       if (method === 'eth_getBalance') {
         const addr = String(params[0] ?? '').toLowerCase();
-        return addr === opAddr ? `0x${opBalanceWei.toString(16)}` : '0x0';
+        return addr === opAddr || addr === OTHER_ADDR ? `0x${opBalanceWei.toString(16)}` : '0x0';
+      }
+      if (method === 'eth_getTransactionByHash') {
+        const hash = String(params[0]).toLowerCase();
+        transactionLookups.push(hash);
+        return transactionsByHash.get(hash) ?? null;
       }
       if (method === 'eth_getTransactionCount') {
         if (typeof params[1] === 'object') {
@@ -5284,7 +5291,8 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
       if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
       if (method === 'eth_estimateGas') {
         if (opBalanceWei < 5_000_000_000_000_000n) throw new RpcError(-32000, 'insufficient funds for gas', undefined);
-        if ((params[0] as { to?: string }).to?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase()) return '0xc350';
+        const to = (params[0] as { to?: string }).to?.toLowerCase();
+        if (to && (to === APYX_CONTRACTS.usdc.toLowerCase() || deployedContracts.has(to))) return '0xc350';
         return `0x${(3_400_000n).toString(16)}`;
       }
       if (method === 'eth_getCode') {
@@ -5603,6 +5611,97 @@ test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5�
     // 重启并超过冷却后，原编号仍幂等；新编号才能对原部署同 nonce 加价。
     now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
     broadcastMode = 'ok';
+    function legacyHashOnly(sub: TestContext) {
+      const fresh = isolatedWizard(sub);
+      const view = fresh.engine.stateView();
+      assert.equal(view.wallet.vaultSetup, null);
+      // 旧版在广播返回前删暂存并 tick，accepted 仍保有原请求摘要与原哈希，响应里已没有部署快照。
+      const command = engine.command('d-timeout', 's1')!;
+      fresh.engine.store.saveCommand({ ...command, responseJson: JSON.stringify(view) });
+      return fresh;
+    }
+
+    const approve = (target: ApyxExecEngine, sender: string, requestId: string) =>
+      target.approveToken({ requestId, token: 'USDC', amount: '1', confirmWallet: sender }, 's1');
+
+    await t.test('旧受理回执只余原哈希，查无原单时阻止改 Owner 部署、EOA 授权及金库风控，另一 Operator 可用同号', async sub => {
+      const fresh = legacyHashOnly(sub);
+      const reopened = fresh.restart();
+      const before = broadcastAttempts.length;
+      const reads = transactionLookups.length;
+      await reopened.stageVaultDeploy({ ...stage, expectedOwner: OTHER_ADDR });
+      await assert.rejects(deploy(reopened, 'missing-create-new-owner'), { status: 409, code: 'wallet_tx_unverified' });
+      assert.equal(readApyxVaultSetup(fresh.dataDir)!.deploy, undefined);
+      await reopened.resetVaultSetup({ confirm: opAddr });
+      await reopened.setupWallet({ privateKey: opPk });
+      await assert.rejects(approve(reopened, opAddr, 'missing-create-approve'), { status: 409, code: 'wallet_tx_unverified' });
+      assert.equal(reopened.store.listPendingApproveTxs(opAddr).length, 0);
+      await reopened.resetWallet({ confirm: opAddr });
+      const vault = computeCreateAddress(opAddr, 0);
+      deployedContracts.set(vault, { owner: ownerAddr, operator: opAddr, paused: false });
+      sub.after(() => { deployedContracts.delete(vault); });
+      await reopened.setupWallet({ mode: 'vault', operatorPrivateKey: opPk, vaultAddress: vault, expectedOwner: ownerAddr });
+      await assert.rejects(reopened.vaultEmergencyPause({ requestId: 'missing-create-pause', confirmWallet: vault }, 's1'),
+        { status: 409, code: 'wallet_tx_unverified' });
+      assert.equal(reopened.store.listPendingVaultTxs(vault).length, 0);
+      assert.ok(transactionLookups.slice(reads).includes(firstDeploy.hash));
+      assert.equal(broadcastAttempts.length, before);
+
+      await reopened.resetWallet({ confirm: vault });
+      const rotated = fresh.restart();
+      await rotated.setupWallet({ privateKey: OTHER_PK });
+      await approve(rotated, OTHER_ADDR, 'independent-operator');
+      assert.equal(broadcastAttempts.length, before + 1);
+      const independent = broadcastAttempts[before]!;
+      assert.equal(independent.from?.toLowerCase(), OTHER_ADDR);
+      assert.equal(independent.nonce, firstDeploy.nonce);
+      assert.equal(rotated.command('independent-operator', 's1')?.referenceId, independent.hash);
+      assert.equal(rotated.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
+    });
+
+    await t.test('旧受理回执找回完整签名 CREATE 后固化原 nonce，重启等待最终消耗后授权', async sub => {
+      const fresh = legacyHashOnly(sub);
+      const reopened = fresh.restart();
+      await reopened.setupWallet({ privateKey: opPk });
+      const before = broadcastAttempts.length;
+      const tx = broadcastAttempts[beforeReject + 1]!;
+      assert.equal(tx.hash, firstDeploy.hash);
+      assert.equal(tx.to, null);
+      const partial = { hash: firstDeploy.hash, from: opAddr, to: null, nonce: toQuantity(tx.nonce) };
+      transactionsByHash.set(firstDeploy.hash, partial);
+      sub.after(() => { transactionsByHash.delete(firstDeploy.hash); });
+      opNonce = tx.nonce + 1;
+      readFinalizedNonce = () => opNonce;
+      await assert.rejects(approve(reopened, opAddr, 'unsigned-create'), { status: 409, code: 'wallet_tx_unverified' });
+
+      const signature = tx.signature!;
+      const signedReply = {
+        ...partial, type: '0x2', chainId: toQuantity(tx.chainId), input: tx.data, value: toQuantity(tx.value),
+        gas: toQuantity(tx.gasLimit), maxFeePerGas: toQuantity(tx.maxFeePerGas!), maxPriorityFeePerGas: toQuantity(tx.maxPriorityFeePerGas!),
+        accessList: tx.accessList, v: toQuantity(signature.yParity), yParity: toQuantity(signature.yParity), r: signature.r, s: signature.s,
+        blockHash: null, blockNumber: null, transactionIndex: null,
+      };
+      transactionsByHash.set(firstDeploy.hash, { ...signedReply, nonce: toQuantity(tx.nonce - 1) });
+      await assert.rejects(approve(reopened, opAddr, 'inconsistent-create-nonce'), { status: 409, code: 'wallet_tx_unverified' });
+      transactionsByHash.set(firstDeploy.hash, signedReply);
+      readFinalizedNonce = () => tx.nonce;
+      await assert.rejects(approve(reopened, opAddr, 'signed-create-before-final'), { status: 409, code: 'wallet_tx_unverified' });
+      assert.equal(reopened.store.highestUnverifiedNonce(opAddr), tx.nonce);
+      assert.equal(broadcastAttempts.length, before);
+
+      transactionsByHash.delete(firstDeploy.hash);
+      const recovered = fresh.restart();
+      assert.equal(recovered.store.highestUnverifiedNonce(opAddr), tx.nonce);
+      readFinalizedNonce = () => opNonce;
+      await approve(recovered, opAddr, 'signed-create-after-final');
+      assert.equal(broadcastAttempts.length, before + 1);
+      const sent = broadcastAttempts[before]!;
+      assert.equal(sent.from?.toLowerCase(), opAddr);
+      assert.equal(sent.nonce, tx.nonce + 1);
+      assert.equal(recovered.command('signed-create-after-final', 's1')?.referenceId, sent.hash);
+      assert.equal(recovered.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
+    });
+
     const beforeBump = broadcastAttempts.length;
     await t.test('仅有 v0.196.0 暂存时，改冷 Owner 或护栏不能沿原 CREATE 加价', async sub => {
       const legacy = readApyxVaultSetup(dir)!;

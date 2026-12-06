@@ -429,6 +429,19 @@ export function vaultDeployIntentHash(operator: string, expectedOwner: string, g
   return hexOf(keccak256(bytesOf(data)));
 }
 
+/** 只在本地核对既有部署哈希。原暂存早于 SQLite 记录时，仍能验证该私钥、Owner 和构造参数的归属。 */
+export function matchesStoredVaultDeployment(previous: ApyxPendingVaultDeployTx, operatorKey: string, owner: string, guard: VaultGuardConfig): boolean {
+  const operator = lower(addressOf(operatorKey));
+  const gasLimit = BigInt(previous.gasLimit), maxFeePerGas = BigInt(previous.maxFeePerGas);
+  const maxPriorityFeePerGas = BigInt(previous.maxPriorityFeePerGas);
+  if (lower(previous.expectedVaultAddress) !== computeCreateAddress(operator, previous.nonce) || gasLimit <= 0n ||
+      gasLimit > MAX_VAULT_DEPLOY_GAS_LIMIT || maxFeePerGas <= 0n || gasLimit * maxFeePerGas > MAX_VAULT_DEPLOY_FEE_WEI ||
+      maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) return false;
+  const original = { chainId: ETH_MAINNET_CHAIN_ID, to: null, value: 0n, nonce: BigInt(previous.nonce),
+    gasLimit, maxFeePerGas, maxPriorityFeePerGas, data: encodeVaultDeploymentData(owner, operator, guard) as Hex };
+  return signTransaction(original, operatorKey).hash === lower(previous.hash);
+}
+
 /** 推导以太坊 CREATE 合约地址：仅由部署者地址与 nonce 决定，同 nonce 替换交易合约地址不变。 */
 export function computeCreateAddress(sender: string, nonce: number): string {
   if (!isAddress(sender)) throw new TypeError('无效的部署者以太坊地址');
@@ -1678,14 +1691,8 @@ export function signVaultDeployment(
   if (plan.tx.maxFeePerGas <= 0n || plan.tx.gasLimit * plan.tx.maxFeePerGas > MAX_VAULT_DEPLOY_FEE_WEI) {
     throw new Error('白名单拦截：金库部署最坏费用超过 0.25 ETH 安全上限');
   }
-  if (previous) {
-    // v0.196.0 暂存可能早于 SQLite 回执。用原费用还原本地交易哈希，确认加价只改变费用。
-    const original = { ...plan.tx, gasLimit: BigInt(previous.gasLimit), maxFeePerGas: BigInt(previous.maxFeePerGas),
-      maxPriorityFeePerGas: BigInt(previous.maxPriorityFeePerGas) };
-    if (previous.nonce !== plan.nonce || lower(previous.expectedVaultAddress) !== expectedAddr ||
-        signTransaction(original, operatorPrivateKey).hash !== lower(previous.hash)) {
-      throw new ContractError(409, 'wallet_tx_unverified', '原部署哈希与当前 Owner、Operator 或护栏不一致，无法加价重发');
-    }
+  if (previous && (previous.nonce !== plan.nonce || !matchesStoredVaultDeployment(previous, operatorPrivateKey, expectedOwner, guardConfig))) {
+    throw new ContractError(409, 'wallet_tx_unverified', '原部署哈希与当前 Owner、Operator 或护栏不一致，无法加价重发');
   }
   const signed = signTransaction(plan.tx, operatorPrivateKey);
   return { ...plan, hash: signed.hash, raw: signed.raw };

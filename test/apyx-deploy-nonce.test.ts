@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ApyxExecStore, type ApyxDeployNonceRecord } from '../src/apyx/exec-store.ts';
-import type { ApyxApproveTxRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
+import type { ApyxApproveTxRecord, ApyxCommandRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
 import { DEFAULT_VAULT_GUARD_CONFIG } from '../src/apyx/vault-deploy.ts';
 import { checkLegacyNonceBeforeSigning, computeCreateAddress, serializeVaultGuardConfig, vaultDeployIntentHash } from '../src/apyx/wallet.ts';
 
@@ -19,12 +20,21 @@ const base = { nonce: 3, status: 'prepared' as const, gasLimit: '80000', maxFeeP
   maxPriorityFeePerGas: '10', worstFeeWei: '8000000', blockNumber: null, blockHash: null, createdAt: 1, updatedAt: 1, error: null };
 const approval: ApyxApproveTxRecord = { ...base, txHash: hash(4), owner: sender, token: 'USDC', spender: owner, amountRaw: '1000' };
 const vault: ApyxVaultTxRecord = { ...base, txHash: hash(5), operatorAddress: sender, vaultAddress: owner, kind: 'bump_epoch', orderUids: [] };
+const snapshot = (row: ApyxDeployNonceRecord) => ({ operatorAddress: row.sender, expectedOwner: owner, guardConfig: guard,
+  deploy: { hash: row.txHash, nonce: row.nonce, expectedVaultAddress: computeCreateAddress(row.sender, row.nonce), at: row.at } });
+const emptyWallet = { configured: false, vaultSetup: null, error: null, operatorAddress: null };
+function receipt(n: number, overrides: Partial<ApyxCommandRecord> = {}): ApyxCommandRecord {
+  const requestId = overrides.requestId ?? 'old-deploy-' + n;
+  const payloadHash = createHash('sha256').update('vault-deploy:' + JSON.stringify({ requestId, confirmOperator: sender })).digest('hex');
+  return { requestId, subject: 'same-controller', operation: 'vault-deploy', state: 'accepted', rejectionCode: null,
+    referenceKind: 'apyx-vault-deploy', referenceId: hash(n), payloadHash, responseJson: JSON.stringify({ wallet: emptyWallet }), acceptedAt: n, ...overrides };
+}
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-deploy-nonce-'));
   let store = ApyxExecStore.openInDir(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { get store() { return store; }, reopen() { store.close(); store = ApyxExecStore.openInDir(dir); } };
+  return { dir, get store() { return store; }, reopen() { store.close(); store = ApyxExecStore.openInDir(dir); } };
 }
 
 test('CREATE 原号与部署意图跨重启占号，明确拒收只撤本次候选', t => {
@@ -118,11 +128,9 @@ test('最终账户计数大于旧在途 nonce 后，重启切到滞后节点也�
 
 test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址、意图和引用逐笔核对', t => {
   const f = fixture(t);
-  const snapshot = (row: ApyxDeployNonceRecord) => ({ operatorAddress: row.sender, expectedOwner: owner, guardConfig: guard,
-    deploy: { hash: row.txHash, nonce: row.nonce, expectedVaultAddress: computeCreateAddress(row.sender, row.nonce), at: row.at } });
   function save(id: string, referenceId: string, setup: unknown, acceptedAt: number, operation = 'vault-deploy', kind = 'apyx-vault-deploy') {
     f.store.saveCommand({ requestId: id, subject: 'test', operation, state: 'accepted', rejectionCode: null, referenceKind: kind,
-      referenceId, payloadHash: hash(91), responseJson: JSON.stringify({ wallet: { vaultSetup: setup }, unrelated: 'private-fixture-marker' }), acceptedAt });
+      referenceId, payloadHash: hash(91), responseJson: JSON.stringify({ wallet: { ...emptyWallet, vaultSetup: setup }, unrelated: 'private-fixture-marker' }), acceptedAt });
   }
   const a = candidate(1, 100), b = candidate(2, 200);
   save('later', b.txHash, snapshot(b), 200);
@@ -141,6 +149,7 @@ test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址
   assert.equal(f.store.highestUnverifiedNonce(sender, replace(a)), 3);
   assert.equal(f.store.highestUnverifiedNonce(sender, replace(b)), null);
   assert.equal(f.store.highestUnverifiedNonce(other, replace(incomplete)), 4);
+  assert.equal(f.store.hasDeployNonce(incomplete), false);
   assert.equal(f.store.getCommandAnySubject('no-snapshot')?.referenceId, hash(5));
   const older = candidate(7, 10);
   f.store.importDeployNonce(older);
@@ -152,4 +161,157 @@ test('暂存已删的 v0.196.0 命令按原时间恢复，户主、CREATE 地址
   const rows = f.store.db.prepare('SELECT * FROM apyx_deploy_nonces').all();
   assert.equal(rows.length, 4);
   assert.ok(!JSON.stringify(rows).includes('private-fixture-marker'));
+});
+
+test('旧库只收已受理且引用非零交易哈希的部署，残缺投影保留待核，重复回执不覆盖已知交易', t => {
+  const f = fixture(t);
+  const setupResponse = (setup: unknown) => JSON.stringify({ wallet: { ...emptyWallet, vaultSetup: setup } });
+  const inconsistent = snapshot(candidate(11));
+  for (const rec of [
+    receipt(16, { responseJson: JSON.stringify({ recovered: true, referenceId: hash(16), wallet: { ...emptyWallet, vaultSetup: snapshot(candidate(16)) } }) }),
+    receipt(15, { responseJson: JSON.stringify({ recovered: true, referenceId: hash(15) }) }),
+    receipt(14, { responseJson: '{' }), receipt(13, { payloadHash: 'invalid-private-marker' }),
+    receipt(12), receipt(11, { responseJson: setupResponse({ ...inconsistent, deploy: { ...inconsistent.deploy, expectedVaultAddress: owner } }) }),
+    receipt(10, { responseJson: setupResponse(inconsistent) }),
+    receipt(20, { state: 'rejected' }), receipt(21, { rejectionCode: 'precondition_failed' }),
+    receipt(22, { operation: 'vault-cancel' }), receipt(23, { referenceKind: 'apyx-vault-tx' }),
+    receipt(24, { referenceId: sender }), receipt(25, { referenceId: hash(0) }),
+    receipt(26, { referenceId: '0x' + 'z'.repeat(64) }),
+  ]) f.store.saveCommand(rec);
+  const known = candidate(30);
+  f.store.saveCommand(receipt(30, { responseJson: setupResponse(snapshot(known)) }));
+  f.store.saveCommand(receipt(31, { referenceId: known.txHash, responseJson: setupResponse(snapshot({ ...known, sender: other })) }));
+  f.store.saveCommand(receipt(32, { referenceId: known.txHash }));
+  // v0.196.0 已保存命令，尚未建立待定位队列。
+  f.store.db.exec('DROP TABLE apyx_unlocated_deploys');
+  f.reopen();
+  const first = f.store.unlocatedDeploys(sender, 99);
+  assert.deepEqual(first.map(r => r.txHash), [10, 11, 12, 13].map(hash));
+  assert.deepEqual(first[0], { txHash: hash(10), requestId: '', payloadHash: '', at: 10, sender: null });
+  assert.deepEqual(first[2], { txHash: hash(12), requestId: receipt(12).requestId, payloadHash: receipt(12).payloadHash, at: 12, sender: null });
+  assert.deepEqual(first[3], { txHash: hash(13), requestId: '', payloadHash: '', at: 13, sender: null });
+  assert.deepEqual(f.store.unlocatedDeploys(other), first);
+  assert.deepEqual(f.store.unlocatedDeploys(sender, 0), []);
+  assert.equal(f.store.hasDeployNonce(known), true);
+  assert.equal(f.store.hasDeployNonce({ ...known, sender: other }), false);
+  assert.equal(f.store.hasDeployNonce({ ...known, nonce: known.nonce + 1 }), false);
+  assert.equal(f.store.hasDeployNonce({ ...known, intentHash: hash(99) }), false);
+  assert.equal(f.store.hasDeployNonce(candidate(10)), false);
+  const rows = f.store.db.prepare('SELECT tx_hash FROM apyx_unlocated_deploys ORDER BY accepted_at').all();
+  assert.deepEqual(rows.map(r => r.tx_hash), [10, 11, 12, 13, 14, 15, 16].map(hash));
+  for (const r of first) f.store.importDeployNonce(candidate(Number(BigInt(r.txHash))));
+  f.reopen();
+  assert.deepEqual(f.store.unlocatedDeploys(other), [14, 15, 16].map(n => ({
+    txHash: hash(n), requestId: '', payloadHash: '', at: n, sender: null,
+  })));
+  assert.equal(f.store.hasDeployNonce(candidate(16)), false);
+});
+
+test('另一连接即时补记的未知 nonce 约束三个签名入口，按原发送者绑定、导入与出队原子且重启不复活', t => {
+  const f = fixture(t), original = candidate(40), rec = receipt(40);
+  const peer = ApyxExecStore.openInDir(f.dir);
+  try {
+    assert.deepEqual(f.store.unlocatedDeploys(other), []);
+    peer.saveCommand(rec);
+    peer.saveCommand({ ...rec, referenceId: hash(41) }); // 重放同一编号，不能凭失败插入创建另一条待核。
+    peer.saveCommand(receipt(42, { referenceId: rec.referenceId })); // 同哈希的另一编号不能替换原元数据。
+    const expected = { txHash: rec.referenceId, requestId: rec.requestId, payloadHash: rec.payloadHash, at: rec.acceptedAt, sender: null };
+    assert.deepEqual(f.store.unlocatedDeploys(other), [expected]);
+    assert.throws(() => f.store.insertApproveTx(approval, true), conflict);
+    assert.throws(() => f.store.insertVaultTx(vault, true), conflict);
+    assert.throws(() => f.store.reserveDeployNonce(candidate(45)), conflict);
+    assert.equal(f.store.bindUnlocatedDeploySender(rec.referenceId, sender), true);
+    assert.equal(peer.bindUnlocatedDeploySender(rec.referenceId, sender), true);
+    assert.equal(peer.bindUnlocatedDeploySender(rec.referenceId, other), false);
+    assert.throws(() => peer.importDeployNonce({ ...original, sender: other }), conflict);
+    assert.equal(peer.hasDeployNonce({ ...original, sender: other }), false);
+    const wrong = { ...original, sender: other };
+    peer.saveCommand(receipt(43, { referenceId: rec.referenceId, responseJson: JSON.stringify({ wallet: { ...emptyWallet, vaultSetup: snapshot(wrong) } }) }));
+    f.reopen();
+    assert.deepEqual(f.store.unlocatedDeploys(sender), [{ ...expected, sender }]);
+    assert.deepEqual(f.store.unlocatedDeploys(other), []);
+    f.store.insertApproveTx({ ...approval, owner: other }, true);
+    f.store.insertVaultTx({ ...vault, operatorAddress: other, nonce: 4 }, true);
+    f.store.reserveDeployNonce({ ...candidate(44), sender: other, nonce: 5 });
+    assert.throws(() => f.store.insertVaultTx(vault, true), conflict);
+    // 导入的任一步 SQLite 写失败，原队列和占号记录必须一起回滚。
+    f.store.db.exec("CREATE TEMP TRIGGER fail_unqueue BEFORE DELETE ON apyx_unlocated_deploys BEGIN SELECT RAISE(ABORT, 'disk error'); END");
+    assert.throws(() => f.store.importDeployNonce(original), /disk error/);
+    assert.equal(peer.hasDeployNonce(original), false);
+    assert.deepEqual(peer.unlocatedDeploys(sender), [{ ...expected, sender }]);
+    f.store.db.exec('DROP TRIGGER fail_unqueue');
+    f.store.importDeployNonce(original);
+    assert.equal(peer.hasDeployNonce(original), true);
+    assert.deepEqual(peer.unlocatedDeploys(sender), []);
+    assert.equal(peer.bindUnlocatedDeploySender(rec.referenceId, other), false);
+    peer.saveCommand(receipt(46, { referenceId: rec.referenceId }));
+    f.reopen();
+    assert.deepEqual(f.store.unlocatedDeploys(sender), []);
+    assert.equal(f.store.highestUnverifiedNonce(sender), original.nonce);
+    assert.equal(f.store.highestUnverifiedNonce(other), 5);
+    const minimal = receipt(47, { responseJson: JSON.stringify({ recovered: true, referenceId: hash(47) }) });
+    peer.saveCommand(minimal);
+    assert.deepEqual(f.store.unlocatedDeploys(sender), [{ txHash: minimal.referenceId, requestId: '', payloadHash: '', at: 47, sender: null }]);
+  } finally {
+    peer.close();
+  }
+});
+
+test('旧部署在暂存、已配置、错误或字段残缺的状态下补记，只按原哈希约束各账户的三个签名入口', t => {
+  const f = fixture(t);
+  const wallets = [
+    { ...emptyWallet, vaultSetup: { stage: 'staged', operatorAddress: other, deploy: null } },
+    { ...emptyWallet, configured: true },
+    { ...emptyWallet, error: '旧部署文件读取失败' },
+    { ...emptyWallet, operatorAddress: other },
+    { ...emptyWallet, configured: 0 },
+    { ...emptyWallet, configured: undefined },
+    { ...emptyWallet, vaultSetup: undefined },
+    { ...emptyWallet, error: undefined },
+    { ...emptyWallet, operatorAddress: undefined },
+  ];
+  const records = wallets.map((wallet, i) => receipt(50 + i, { responseJson: JSON.stringify({ wallet }) }));
+  for (const rec of records) f.store.saveCommand(rec);
+  const verify = () => {
+    const rows = f.store.db.prepare('SELECT tx_hash, request_id, payload_hash, sender FROM apyx_unlocated_deploys ORDER BY accepted_at').all();
+    assert.deepEqual(rows.map(r => [r.tx_hash, r.request_id, r.payload_hash, r.sender]), records.map(r => [r.referenceId, '', '', null]));
+    for (const rec of records) assert.equal(f.store.bindUnlocatedDeploySender(rec.referenceId, sender), false);
+    for (const address of [sender, other]) {
+      assert.throws(() => f.store.reserveDeployNonce({ ...candidate(70), sender: address }), conflict);
+      assert.throws(() => f.store.insertApproveTx({ ...approval, owner: address }, true), conflict);
+      assert.throws(() => f.store.insertVaultTx({ ...vault, operatorAddress: address }, true), conflict);
+    }
+  };
+  verify();
+  f.store.db.exec('DROP TABLE apyx_unlocated_deploys');
+  f.reopen();
+  verify();
+});
+
+test('前四笔原哈希长期查无，第五、第六笔在另一个连接和重启后继续轮询，签名守卫及受理时间不随轮次变化', t => {
+  const f = fixture(t);
+  assert.deepEqual(f.store.takeUnlocatedDeploys(other), []);
+  f.store.saveCommand(receipt(80));
+  assert.equal(f.store.bindUnlocatedDeploySender(hash(80), sender), true);
+  for (let n = 81; n <= 86; n++) {
+    f.store.saveCommand(receipt(n, { responseJson: JSON.stringify({ recovered: true, referenceId: hash(n) }) }));
+  }
+  const first = f.store.takeUnlocatedDeploys(other);
+  assert.deepEqual(first.map(r => r.txHash), [81, 82, 83, 84].map(hash));
+  assert.deepEqual(f.store.unlocatedDeploys(other), first);
+  const peer = ApyxExecStore.openInDir(f.dir);
+  try {
+    const later = peer.takeUnlocatedDeploys(other);
+    assert.deepEqual(later.map(r => [r.txHash, r.at]), [85, 86, 81, 82].map(n => [hash(n), n]));
+    assert.deepEqual(f.store.unlocatedDeploys(other, 1), [first[0]]);
+    assert.equal(f.store.unlocatedDeploys(sender, 1)[0]?.txHash, hash(80));
+  } finally {
+    peer.close();
+  }
+  f.reopen();
+  assert.deepEqual(f.store.takeUnlocatedDeploys(other).slice(0, 2).map(r => r.txHash), [83, 84].map(hash));
+  assert.deepEqual(f.store.unlocatedDeploys(other), first);
+  for (const n of [85, 86]) f.store.importDeployNonce(candidate(n));
+  assert.deepEqual(f.store.unlocatedDeploys(other), first);
+  assert.throws(() => f.store.reserveDeployNonce({ ...candidate(90), sender: other }), conflict);
 });

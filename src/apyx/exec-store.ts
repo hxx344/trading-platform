@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, type PageCursor } from '../contracts.ts';
 import { cmp, fromUnits, sub, units } from '../decimal.ts';
+import { validTradeRequestId } from '../trade-request.ts';
 import { scaleBigInt } from './abi.ts';
 import { isAddress } from '../mev/codec.ts';
 import { DEFAULT_VAULT_GUARD_CONFIG } from './vault-deploy.ts';
@@ -34,6 +35,20 @@ const receiptTables = { approve: 'apyx_approve_txs', vault: 'apyx_vault_txs' } a
 type WalletTxKind = keyof typeof receiptTables;
 const historicTerminal = "status IN ('confirmed','reverted','replaced')";
 const txHashPattern = /^0x[0-9a-f]{64}$/i;
+const nonzeroDeployHash = (hash: unknown): hash is string =>
+  typeof hash === 'string' && txHashPattern.test(hash) && !/^0x0{64}$/i.test(hash);
+const emptyWalletDeployReceipt = `CASE WHEN json_valid(response_json) THEN
+  json_type(response_json, '$.wallet.configured') = 'false' AND json_type(response_json, '$.wallet.vaultSetup') = 'null'
+  AND json_type(response_json, '$.wallet.error') = 'null' AND json_type(response_json, '$.wallet.operatorAddress') = 'null'
+  AND json_type(response_json, '$.recovered') IS NULL ELSE 0 END`;
+
+interface UnlocatedDeploy {
+  txHash: string;
+  requestId: string;
+  payloadHash: string;
+  at: number;
+  sender: string | null;
+}
 
 export interface ApyxDeployNonceRecord {
   sender: string;
@@ -329,6 +344,15 @@ export class ApyxExecStore {
         state TEXT NOT NULL CHECK (state IN ('pending','rejected','consumed'))
       );
       CREATE INDEX IF NOT EXISTS idx_apyx_deploy_nonce ON apyx_deploy_nonces(sender, state, nonce, observed_at);
+      CREATE TABLE IF NOT EXISTS apyx_unlocated_deploys (
+        tx_hash TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        accepted_at INTEGER NOT NULL,
+        sender TEXT,
+        lookup_round INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_apyx_unlocated_sender ON apyx_unlocated_deploys(sender, accepted_at, tx_hash);
       CREATE TABLE IF NOT EXISTS apyx_consumed_wallet_nonces (
         sender TEXT PRIMARY KEY,
         nonce INTEGER NOT NULL CHECK (nonce >= 0)
@@ -409,6 +433,8 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_positions', 'binance_account_key', 'TEXT');
     this.ensureColumn('apyx_hedges', 'binance_account_key', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
+    this.ensureColumn('apyx_unlocated_deploys', 'lookup_round', 'INTEGER NOT NULL DEFAULT 0');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_unlocated_round ON apyx_unlocated_deploys(lookup_round, accepted_at, tx_hash)');
     this.importLegacyDeployCommands();
 
     if (version < APYX_EXEC_SCHEMA_VERSION) {
@@ -424,23 +450,30 @@ export class ApyxExecStore {
   }
 
   private importLegacyDeployCommands(): void {
-    // v0.196.0 的暂存可能已被删除，accepted 回执的公开投影仍可证明原发送者和预计 CREATE 地址。
-    const receipts = this.db.prepare(`SELECT reference_id, accepted_at,
-      CASE WHEN json_valid(response_json) THEN json_extract(response_json, '$.wallet.vaultSetup') END AS setup_json
+    // v0.196.0 的暂存可能已删，HTTP 可能只留下 accepted 回执和原交易哈希。
+    const receipts = this.db.prepare(`SELECT reference_id, request_id, payload_hash, accepted_at,
+      CASE WHEN json_valid(response_json) THEN
+        CASE WHEN json_type(response_json, '$.recovered') IS NULL AND json_type(response_json, '$.wallet.vaultSetup') = 'object'
+          THEN json_extract(response_json, '$.wallet.vaultSetup') END END AS setup_json
       FROM apyx_commands AS c
       WHERE c.operation = 'vault-deploy' AND c.state = 'accepted' AND c.reference_kind = 'apyx-vault-deploy'
       AND c.rejection_code IS NULL AND length(c.reference_id) = 66 AND NOT EXISTS (
         SELECT 1 FROM apyx_deploy_nonces d WHERE d.tx_hash = lower(c.reference_id) AND d.intent_hash IS NOT NULL)
-      ORDER BY c.accepted_at, c.rowid`).all() as { reference_id: string; setup_json: string | null; accepted_at: number }[];
+      ORDER BY c.accepted_at, c.rowid`).all() as {
+        reference_id: string; request_id: string; payload_hash: string; setup_json: string | null; accepted_at: number;
+      }[];
     if (!receipts.length) return;
     this.tx(() => {
       for (const receipt of receipts) {
+        if (!nonzeroDeployHash(receipt.reference_id)) continue;
+        const hash = receipt.reference_id.toLowerCase();
+        this.enqueueUnlocatedDeploy(hash, receipt.request_id, receipt.payload_hash, receipt.accepted_at);
         if (!receipt.setup_json) continue;
         let setup;
         try { setup = JSON.parse(receipt.setup_json); }
         catch { continue; }
-        const tx = setup?.deploy, sender = setup?.operatorAddress, hash = receipt.reference_id.toLowerCase();
-        if (!txHashPattern.test(hash) || !isAddress(sender) || typeof tx?.hash !== 'string' || tx.hash.toLowerCase() !== hash ||
+        const tx = setup?.deploy, sender = setup?.operatorAddress;
+        if (!isAddress(sender) || typeof tx?.hash !== 'string' || tx.hash.toLowerCase() !== hash ||
             !Number.isSafeInteger(tx.nonce) || tx.nonce < 0 || !isAddress(tx.expectedVaultAddress) ||
             tx.expectedVaultAddress.toLowerCase() !== computeCreateAddress(sender, tx.nonce)) continue;
         let intent: string | null = null;
@@ -454,6 +487,52 @@ export class ApyxExecStore {
         this.writeDeployEvidence(sender.toLowerCase(), tx.nonce, hash, intent, at);
       }
     });
+  }
+
+  private enqueueUnlocatedDeploy(hash: string, requestId: string, payloadHash: string, at: number): void {
+    // 旧版启动补记可返回暂存、正式钱包或错误状态；这些回执里的请求摘要不能证明原哈希归属。
+    const validMetadata = validTradeRequestId(requestId) && typeof payloadHash === 'string' && /^[0-9a-f]{64}$/.test(payloadHash) &&
+      Boolean(this.db.prepare(`SELECT 1 FROM apyx_commands WHERE request_id = ? AND ${emptyWalletDeployReceipt}`).get(requestId));
+    this.db.prepare(`INSERT INTO apyx_unlocated_deploys(tx_hash, request_id, payload_hash, accepted_at)
+      SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM apyx_deploy_nonces WHERE tx_hash = ?)
+      ON CONFLICT(tx_hash) DO UPDATE SET request_id = excluded.request_id, payload_hash = excluded.payload_hash
+      WHERE apyx_unlocated_deploys.sender IS NULL AND apyx_unlocated_deploys.payload_hash = '' AND excluded.payload_hash != ''`)
+      .run(hash, validMetadata ? requestId : '', validMetadata ? payloadHash : '', Number.isSafeInteger(at) && at >= 0 ? at : 0, hash);
+  }
+
+  unlocatedDeploys(sender: string, limit = 4): UnlocatedDeploy[] {
+    if (!isAddress(sender)) throw new Error('金库部署发送者地址无效');
+    const take = Number.isFinite(limit) ? Math.min(4, Math.max(0, Math.floor(limit))) : 4;
+    return this.readUnlocatedDeploys(sender.toLowerCase(), take, false);
+  }
+
+  takeUnlocatedDeploys(sender: string): UnlocatedDeploy[] {
+    if (!this.unlocatedDeploys(sender, 1).length) return [];
+    return this.tx(() => {
+      const rows = this.readUnlocatedDeploys(sender.toLowerCase(), 4, true);
+      if (rows.length) {
+        const next = this.db.prepare('SELECT max(lookup_round) + 1 AS round FROM apyx_unlocated_deploys').get()!;
+        const mark = this.db.prepare('UPDATE apyx_unlocated_deploys SET lookup_round = ? WHERE tx_hash = ?');
+        for (const row of rows) mark.run(next.round, row.txHash);
+      }
+      return rows;
+    });
+  }
+
+  private readUnlocatedDeploys(sender: string, limit: number, byRound: boolean): UnlocatedDeploy[] {
+    return this.db.prepare(`SELECT tx_hash, request_id, payload_hash, accepted_at, sender
+      FROM apyx_unlocated_deploys WHERE sender IS NULL OR sender = ?
+      ORDER BY ${byRound ? 'lookup_round,' : ''} accepted_at, tx_hash LIMIT ?`).all(sender, limit).map(row => ({
+        txHash: String(row.tx_hash), requestId: String(row.request_id), payloadHash: String(row.payload_hash),
+        at: Number(row.accepted_at), sender: row.sender === null ? null : String(row.sender),
+      }));
+  }
+
+  bindUnlocatedDeploySender(txHash: string, sender: string): boolean {
+    if (!nonzeroDeployHash(txHash) || !isAddress(sender)) return false;
+    const owner = sender.toLowerCase();
+    return Boolean(this.db.prepare(`UPDATE apyx_unlocated_deploys SET sender = ?
+      WHERE tx_hash = ? AND payload_hash != '' AND (sender IS NULL OR sender = ?)`).run(owner, txHash.toLowerCase(), owner).changes);
   }
 
   tx<T>(fn: () => T): T {
@@ -613,6 +692,7 @@ export class ApyxExecStore {
     if (!locallyPrepared) return insert();
     const owner = sender.toLowerCase();
     this.tx(() => {
+      if (this.unlocatedDeploys(owner, 1).length) throw deployNonceConflict();
       const consumed = this.highestFinalizedNonce(owner);
       if (nonce <= consumed) throw deployNonceConflict();
       const pending = this.db.prepare(`SELECT max(nonce) AS n FROM apyx_deploy_nonces
@@ -654,20 +734,32 @@ export class ApyxExecStore {
     return outstanding > this.highestFinalizedNonce(owner) ? outstanding : null;
   }
 
-  private writeDeployEvidence(sender: string, nonce: number, hash: string, intent: string | null, at: number): void {
+  private writeDeployEvidence(sender: string, nonce: number, hash: string, intent: string | null, at: number): boolean {
+    const queued = this.db.prepare('SELECT sender FROM apyx_unlocated_deploys WHERE tx_hash = ?').get(hash);
+    if (queued?.sender && queued.sender !== sender) return false;
     const prior = this.db.prepare('SELECT sender, nonce, intent_hash FROM apyx_deploy_nonces WHERE tx_hash = ?').get(hash);
     if (prior && (prior.sender !== sender || prior.nonce !== nonce || (intent && prior.intent_hash && prior.intent_hash !== intent))) {
-      throw deployNonceConflict();
+      return false;
     }
     const state = nonce <= this.highestFinalizedNonce(sender) ? 'consumed' : 'pending';
     this.db.prepare(`INSERT INTO apyx_deploy_nonces(tx_hash, sender, nonce, intent_hash, observed_at, state)
       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(tx_hash) DO UPDATE SET intent_hash = excluded.intent_hash
       WHERE apyx_deploy_nonces.intent_hash IS NULL AND excluded.intent_hash IS NOT NULL`).run(hash, sender, nonce, intent, at, state);
+    this.db.prepare('DELETE FROM apyx_unlocated_deploys WHERE tx_hash = ?').run(hash);
+    return true;
+  }
+
+  hasDeployNonce(record: ApyxDeployNonceRecord): boolean {
+    if (!nonzeroDeployHash(record.txHash) || !isAddress(record.sender) ||
+        !Number.isSafeInteger(record.nonce) || typeof record.intentHash !== 'string') return false;
+    return Boolean(this.db.prepare(`SELECT 1 FROM apyx_deploy_nonces
+      WHERE tx_hash = ? AND sender = ? AND nonce = ? AND intent_hash = ?`)
+      .get(record.txHash.toLowerCase(), record.sender.toLowerCase(), record.nonce, record.intentHash.toLowerCase()));
   }
 
   private checkDeployRecord(record: ApyxDeployNonceRecord): void {
     if (!isAddress(record.sender) || !Number.isSafeInteger(record.nonce) || record.nonce < 0 ||
-        !txHashPattern.test(record.txHash) || !txHashPattern.test(record.intentHash) ||
+        !nonzeroDeployHash(record.txHash) || !txHashPattern.test(record.intentHash) ||
         (record.at !== undefined && (!Number.isSafeInteger(record.at) || record.at < 0))) {
       throw new Error('金库部署缺少可核实的发送者、nonce、交易哈希或部署数据指纹');
     }
@@ -675,14 +767,17 @@ export class ApyxExecStore {
 
   importDeployNonce(record: ApyxDeployNonceRecord): void {
     this.checkDeployRecord(record);
-    this.tx(() => this.writeDeployEvidence(record.sender.toLowerCase(), record.nonce, record.txHash.toLowerCase(),
-      record.intentHash.toLowerCase(), record.at ?? Date.now()));
+    this.tx(() => {
+      if (!this.writeDeployEvidence(record.sender.toLowerCase(), record.nonce, record.txHash.toLowerCase(),
+        record.intentHash.toLowerCase(), record.at ?? Date.now())) throw deployNonceConflict();
+    });
   }
 
   reserveDeployNonce(record: ApyxDeployNonceRecord, previousHash?: string): void {
     this.checkDeployRecord(record);
     const sender = record.sender.toLowerCase(), hash = record.txHash.toLowerCase(), intent = record.intentHash.toLowerCase();
     this.tx(() => {
+      if (this.unlocatedDeploys(sender, 1).length) throw deployNonceConflict();
       const current = this.latestDeploy(sender, record.nonce);
       const replacement = previousHash ? { nonce: record.nonce, previousHash, intentHash: intent } : undefined;
       if ((replacement && !this.canReplaceDeploy(sender, replacement)) || (!replacement && current) ||
@@ -692,7 +787,7 @@ export class ApyxExecStore {
       const at = Math.max(record.at ?? Date.now(), (current?.observed_at ?? -1) + 1);
       const old = this.db.prepare('SELECT state FROM apyx_deploy_nonces WHERE tx_hash = ?').get(hash);
       if (old && old.state !== 'rejected') throw deployNonceConflict();
-      this.writeDeployEvidence(sender, record.nonce, hash, intent, at);
+      if (!this.writeDeployEvidence(sender, record.nonce, hash, intent, at)) throw deployNonceConflict();
       if (old) this.db.prepare("UPDATE apyx_deploy_nonces SET state = 'pending', observed_at = ? WHERE tx_hash = ?").run(at, hash);
     });
   }
@@ -1517,14 +1612,21 @@ export class ApyxExecStore {
   }
 
   saveCommand(rec: ApyxCommandRecord): void {
-    this.db.prepare(`
+    const keepDeployHash = rec.operation === 'vault-deploy' && rec.state === 'accepted' && rec.rejectionCode === null &&
+      rec.referenceKind === 'apyx-vault-deploy' && nonzeroDeployHash(rec.referenceId);
+    const insert = this.db.prepare(`
       INSERT INTO apyx_commands (
         request_id, subject, operation, state, rejection_code, reference_kind, reference_id, payload_hash, response_json, accepted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(request_id) DO NOTHING
-    `).run(
+    `);
+    const save = () => insert.run(
       rec.requestId, rec.subject, rec.operation, rec.state, rec.rejectionCode,
       rec.referenceKind, rec.referenceId, rec.payloadHash, rec.responseJson, rec.acceptedAt,
     );
+    if (!keepDeployHash) { save(); return; }
+    this.tx(() => {
+      if (save().changes) this.enqueueUnlocatedDeploy(rec.referenceId.toLowerCase(), rec.requestId, rec.payloadHash, rec.acceptedAt);
+    });
   }
 }

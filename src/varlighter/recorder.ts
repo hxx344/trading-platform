@@ -329,25 +329,38 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
   let closing: Promise<void> | null = null, onSettled: (() => void) | undefined;
   /** 最近一次记下的「被挡」信号：配对 → 方向与原因、时刻。 */
   const lastBlocked = new Map<string, { key: string; t: number }>();
-  /**
-   * 有逐笔行没写进库：之后的第一行之前要有断点。工作线程的应答是异步的，丢失的那一批交出之后缓冲里可能已经有新行，
-   * 所以把缓冲里每条腿的第一行改成断点（那一行的价由下一秒的核对补回）；缓冲里没有行的腿等下一行之前再记。
-   */
+  /** 失败批次释放的每腿至少一个缓冲名额，用来在已排队的首价之前补断点。 */
   const markGaps = (missing: readonly TickRow[], knownLegs?: readonly string[]): void => {
-    const affected = new Set(knownLegs ?? missing.map(row => row[0]));
-    if (!affected.size) return;
-    const counts = new Map<string, number>();
-    for (let index = 0; index < ticks.length; index++) {
-      const row = ticks[index]!, count = counts.get(row[0]) ?? 0;
-      if (!affected.has(row[0])) continue;
-      if (count === 0) ticks[index] = [row[0], row[1], null, null];
-      counts.set(row[0], count + 1);
+    const needGap = new Set(knownLegs ?? missing.map(row => row[0]));
+    if (!needGap.size) return;
+    const cursors = new Map<string, number>();
+    for (const row of missing) if (needGap.has(row[0])) cursors.set(row[0], row[1]);
+    const repaired: TickRow[] = [];
+    for (const row of ticks) {
+      const [key, k, bid] = row, previous = cursors.get(key);
+      if (previous === undefined) { repaired.push(row); continue; }
+      const start = k - k % TICK_SEQ;
+      // 沿用原毫秒及原行顺序。时间较早的区间仍交给写入端按各场所的游标规则核实。
+      const firstFree = previous >= start && previous < start + TICK_SEQ ? previous + 1 : start;
+      const addGap = needGap.has(key) && bid !== null;
+      const cursor = Math.max(k, firstFree + Number(addGap));
+      if (cursor >= start + TICK_SEQ) {
+        stats.dropped++;
+        needGap.add(key);
+        continue;
+      }
+      if (addGap) repaired.push([key, firstFree, null, null]);
+      row[1] = cursor;
+      repaired.push(row);
+      cursors.set(key, cursor);
+      needGap.delete(key);
+      const state = legs.get(key);
+      if (state && state.ms === Math.floor(cursor / TICK_SEQ)) state.n = Math.max(state.n, cursor % TICK_SEQ);
     }
-    for (const [key, state] of legs) {
-      if (!affected.has(key)) continue;
-      const count = counts.get(key);
-      if (count === undefined) state.gap = true;
-      else if (count === 1) { state.bid = null; state.ask = null; state.bidQty = null; state.askQty = null; state.gap = false; }
+    ticks = repaired;
+    for (const key of needGap) {
+      const state = legs.get(key);
+      if (state) state.gap = true;
     }
   };
   let seq = 0, logAt = -Infinity, clock = 0, closed = false, refsSent = '', arcusRefsSent = '';

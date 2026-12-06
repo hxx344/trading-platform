@@ -220,13 +220,13 @@ test('新录制批次接旧游标、重复批号不重复写信号；序号耗�
   assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
 });
 
-test('录制器在耗尽序号的腿上按新的毫秒续写断点和报价，迟到的应答保留健康腿的缓冲报价', t => {
+test('录制器在耗尽序号的腿上续写断点和首价，迟到应答时满缓冲仍保留其他腿的顺序', t => {
   const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
   const db = openTickStore(file), reader = openTickReader(file);
   closing(() => db.close()); closing(() => reader.close());
   const a = 'rh:A', b = 'lighter:B', healthy = 'entropy:C', last = k(T0, TICK_SEQ - 1);
   db.appendTicks([[a, last, 10, 11], [b, last, 20, 21]]);
-  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make, maxPending: 12 });
   const write = createTickWriter(db, () => {}).recordingStream();
   const rows = (leg: string, after: number) => reader.ticksAfter(leg, after, 20).map(row => [row.k, row.bid, row.src]);
   recorder.setLegs(new Map([[a, null], [b, null], [healthy, null]]));
@@ -237,17 +237,56 @@ test('录制器在耗尽序号的腿上按新的毫秒续写断点和报价，�
   recorder.tick(a, 12.5, 13.5, T0 + 1);
   recorder.flush(T0 + 1);
   const first = write(sink.state.batches[0]!);
-  // 另一腿的报价可以在 ACK 送达主线程前进缓冲，已在同批恢复的 A 也不应再断一次。
+  // 写库已完成，ACK 尚未送达。已在上一批恢复的 A、需要在下一批恢复的 B 与健康腿交错入队。
   recorder.tick(healthy, 31, 32, T0 + 2);
+  recorder.tick(b, 22, 23, T0 + 3, 40, 50, T0 + 1);
   recorder.tick(a, 13, 14, T0 + 2);
+  recorder.tick(b, 23, 24, T0 + 3);
+  assert.equal(recorder.status().pending, 12);
+  assert.equal(recorder.tick(healthy, 32, 33, T0 + 4), false);
+  recorder.flush(T0 + 4);
+  assert.equal(sink.state.batches.length, 1);
   sink.state.handlers!.ack(first);
-  recorder.tick(b, 22, 23, T0 + 3);
+  sink.state.handlers!.ack(first); // 重复应答不再补断点或归还名额。
+  assert.equal(recorder.status().pending, 5);
+  recorder.tick(b, 24, 25, T0 + 3);
+  recorder.flush(T0 + 5);
+  const second = sink.state.batches[1]!;
+  assert.deepEqual(second.ticks.map(row => [row[0], row[2]]), [[healthy, 31], [b, null], [b, 22], [a, 13], [b, 23], [b, 24]]);
+  sink.state.handlers!.ack(write(second));
+  assert.deepEqual(rows(a, last), [[k(T0 + 1), null, undefined], [k(T0 + 1, 1), 12, T0], [k(T0 + 1, 2), 12.5, undefined], [k(T0 + 2), 13, undefined]]);
+  assert.deepEqual(reader.ticksAfter(b, last, 10).map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [k(T0 + 3), null, null, null, null, undefined], [k(T0 + 3, 1), 22, 23, 40, 50, T0 + 1],
+    [k(T0 + 3, 2), 23, 24, null, null, undefined], [k(T0 + 3, 3), 24, 25, null, null, undefined],
+  ]);
+  assert.deepEqual(rows(healthy, 0), [[k(T0), null, undefined], [k(T0, 1), 30, undefined], [k(T0 + 2), 31, undefined]]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [11, 5]);
+});
+
+test('迟到应答需在已排满一个毫秒的报价前补断点，尾价丢弃一次，下一毫秒重新补齐', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const leg = 'rh:A', last = k(T0, TICK_SEQ - 1);
+  db.appendTicks([[leg, last, 10, 11]]);
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const write = createTickWriter(db, () => {}).recordingStream();
+  recorder.setLegs(new Map([[leg, null]]));
+  recorder.tick(leg, 11, 12, T0);
+  recorder.flush(T0);
+  const first = write(sink.state.batches[0]!);
+  for (let i = 0; i < TICK_SEQ; i++) recorder.tick(leg, 100 + i, 101 + i, T0 + 1);
+  recorder.tick(leg, 20, 21, T0 + 2, 4, 5, T0 + 1);
+  sink.state.handlers!.ack(first);
   recorder.flush(T0 + 3);
   sink.state.handlers!.ack(write(sink.state.batches[1]!));
-  assert.deepEqual(rows(a, last), [[k(T0 + 1), null, undefined], [k(T0 + 1, 1), 12, T0], [k(T0 + 1, 2), 12.5, undefined], [k(T0 + 2), 13, undefined]]);
-  assert.deepEqual(rows(b, last), [[k(T0 + 3), null, undefined], [k(T0 + 3, 1), 22, undefined]]);
-  assert.deepEqual(rows(healthy, 0), [[k(T0), null, undefined], [k(T0, 1), 30, undefined], [k(T0 + 2), 31, undefined]]);
-  assert.deepEqual([recorder.status().written, recorder.status().dropped], [9, 4]);
+  const rows = reader.ticksAfter(leg, last, TICK_SEQ + 5);
+  assert.equal(rows.length, TICK_SEQ + 2);
+  assert.deepEqual(rows.slice(0, 2).map(r => [r.k, r.bid]), [[k(T0 + 1), null], [k(T0 + 1, 1), 100]]);
+  assert.deepEqual(rows.slice(-3).map(r => [r.k, r.bid, r.src]), [
+    [k(T0 + 1, TICK_SEQ - 1), 100 + TICK_SEQ - 2, undefined], [k(T0 + 2), null, undefined], [k(T0 + 2, 1), 20, T0 + 1],
+  ]);
+  assert.deepEqual([recorder.status().dropped, recorder.status().written], [3, rows.length]);
 });
 
 test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
@@ -439,7 +478,7 @@ test('主线程缓冲：在途行数到上限后丢弃并计数；批次交不�
   assert.deepEqual([off.status().on, off.status().pending], [false, 0]);
 });
 
-test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一行改成断点；带数字的被挡原因与提交前没放行的信号同样限频', () => {
+test('主线程缓冲：失败应答晚到时在首价前补断点；带数字的被挡原因与提交前没放行的信号同样限频', () => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   let top: TopQuote = { bid: 10, ask: 11 };
   recorder.setLegs(new Map([['rh:BTC', () => top], ['lighter:BTC', () => ({ bid: 20, ask: 21 })]]));
@@ -449,21 +488,21 @@ test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一�
   recorder.tick('rh:BTC', 12, 13, T0 + 100); top = { bid: 12, ask: 13 };
   recorder.flush(T0 + 1_000);
   assert.deepEqual(sink.state.batches[1]!.ticks, [['rh:BTC', k(T0 + 100), 12, 13]]);
-  // 这一批还没应答，又来了两条；应答说没写进去：缓冲里的第一条改成断点，第二条照旧。
+  // 失败应答到达时两条新价已进缓冲。
   recorder.tick('rh:BTC', 14, 15, T0 + 1_100); recorder.tick('rh:BTC', 16, 17, T0 + 1_200); top = { bid: 16, ask: 17 };
   sink.ack(sink.state.batches[1]!, { written: 0, error: 'disk I/O error' });
   recorder.flush(T0 + 2_000);
-  assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 1_100), null, null], ['rh:BTC', k(T0 + 1_200), 16, 17]], '缓冲里没有行的腿等它的下一行之前再记断点');
-  // 缓冲里只有一条：改成断点后这条腿没有价了，下一秒的核对补回来。
+  assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 1_100), null, null], ['rh:BTC', k(T0 + 1_100, 1), 14, 15], ['rh:BTC', k(T0 + 1_200), 16, 17]]);
+  // 只有一条缓冲报价时也保留原接收时刻，下一秒无需重采这条价。
   recorder.tick('rh:BTC', 18, 19, T0 + 2_100); top = { bid: 18, ask: 19 };
-  sink.ack(sink.state.batches[2]!, { written: 1 });
+  sink.ack(sink.state.batches[2]!, { written: 2 });
   recorder.flush(T0 + 3_000);
-  assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 3_000), 18, 19]]);
+  assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 2_100, 1), 18, 19]]);
   sink.ack(sink.state.batches[3]!);
   // 另一条腿的报价未出现在失败批次中，关键帧保持连续。
   recorder.flush(T0 + TICK_KEYFRAME_MS);
   assert.deepEqual(sink.state.batches[4]!.ticks.filter(row => row[0] === 'lighter:BTC'), [['lighter:BTC', k(T0 + TICK_KEYFRAME_MS), 20, 21]]);
-  assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 1 + 2]);
+  assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 2 + 2]);
   sink.ack(sink.state.batches[4]!);
   // 只丢信号、逐笔行都写进去时不标缺口。
   recorder.signal(signal(T0 + 70_000, { reason: '实时价差偏离 12.3 基点低于入场阈值' }));
@@ -510,7 +549,7 @@ test('前批应答晚过两轮或连续失败：后批留在缓冲，恢复后�
   recorder.flush(T0 + 5_001);
   sink.state.handlers!.ack(writer.write(sink.state.batches[3]!));
   for (const leg of legs) assert.deepEqual(reader.ticksAfter(leg, 0, 20).map(row => [row.k, row.bid]), [
-    [k(T0), null], [k(T0, 1), 10], [k(T0 + 4_000), null], [k(T0 + 5_000), 15],
+    [k(T0), null], [k(T0, 1), 10], [k(T0 + 4_000), null], [k(T0 + 4_000, 1), 14], [k(T0 + 5_000), 15],
   ]);
   assert.equal(recorder.status().pending, 0);
 });

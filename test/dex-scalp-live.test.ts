@@ -270,7 +270,7 @@ function scalpExchange(t: test.TestContext, transport: 'http' | 'ws') {
       throw new Error(`意外的请求 ${body.type}`);
     },
   });
-  const build = () => h.build(h.store, () => exchange);
+  const build = (store = h.store) => h.build(store, () => exchange);
   const trader = build(), key = SNDK_BIN.pairKey;
   trader.updateConfig({ on: true, limits: { maxConsecutiveErrors: 3 }, pairs: { [key]: { enabled: true,
     triggerBps: 8, exitBps: 8, followShare: 0.5, windowMs: 1000, exit: 'flip', maxHoldSec: 60, notionalUsd: 500, cooldownSec: 0 } } }, () => SNDK_BIN);
@@ -378,6 +378,47 @@ test('停服中断开仓授权只撤回意图，重启可按新信号发单', as
   await h.signal(T0 + 1_000, 'up', cold);
   assert.equal(h.sent.length, 1);
 });
+
+for (const purpose of ['close', 'flip'] as const) {
+  test(`已有仓位准备 ${purpose} 时停服，冷恢复保留原仓和重试次数`, async t => {
+    const h = scalpExchange(t, 'http');
+    await h.signal(T0, 'up');
+    const original = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)![0]!;
+    assert.equal(h.sent.length, 1);
+    let entered!: () => void, release!: () => void;
+    const authorizing = new Promise<void>(resolve => { entered = resolve; });
+    h.peer.authorize = () => new Promise<void>(resolve => { release = resolve; entered(); });
+    if (purpose === 'close') h.trader.manualClose({ id: original.id });
+    const work = purpose === 'close' ? h.trader.idle() : h.signal(T0 + 1_000, 'down');
+    await authorizing;
+    const prepared = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)![0]!;
+    assert.equal(prepared.pending?.purpose, purpose);
+    if (purpose === 'close') assert.equal(prepared.tries, original.tries + 1);
+    h.state.stopped = true;
+    release();
+    await work;
+
+    h.state.stopped = false;
+    const reopened = openVarLighterStore(path.join(h.dir, 'varlighter.sqlite'));
+    try {
+      const cold = h.build(reopened);
+      if (purpose === 'flip') await cold.drive();
+      const positions = cold.active();
+      assert.equal(positions.length, 1);
+      const [restored] = positions;
+      assert.ok(restored);
+      assert.deepEqual([restored.id, restored.accountHash, restored.side, restored.qty, restored.exitQty, restored.feesUsd],
+        [original.id, original.accountHash, original.side, original.qty, original.exitQty, original.feesUsd]);
+      assert.deepEqual([restored.pending, restored.tries, restored.closeNotSentTries ?? 0, restored.retryAt],
+        [null, original.tries, original.closeNotSentTries ?? 0, original.retryAt]);
+      assert.equal(restored.state, purpose === 'close' ? 'closing' : 'open');
+      assert.deepEqual(cold.view().errors, {});
+      assert.deepEqual(cold.view().paused, {});
+      assert.equal(h.sent.length, 1, '只有已经成交的原始开仓单');
+      assert.deepEqual(h.resolved, [], '冷恢复无需查询尚未发送的单号');
+    } finally { reopened.close(); }
+  });
+}
 
 for (const purpose of ['open', 'flip'] as const) {
   test(`准备失败时撤回 ${purpose} 意图的事务已记录暂停和退避`, async t => {

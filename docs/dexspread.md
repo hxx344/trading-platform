@@ -1908,6 +1908,7 @@ DEX 引擎将活跃配对、行情流一档、每分钟的 Var 询价结果和�
 
 ### 48.2 多参考源映射表、写入端、接口与页面
 
+- Binance 和 Arcus 在连接中断时标记缺口，即使下一次维护前已重连，同价首条前也有断点。接收时间腿的每批数据在写入线程按库内尾行续编，同毫秒停录、重启或时钟回拨后仍可从旧游标继续分页。每个来源独立核对批号；同毫秒的序号耗尽时计丢弃并留断点。回滚至 `v0.194.0` 可沿用现有库。
 - **向后兼容存储与回滚（[tick-store.ts](../src/varlighter/tick-store.ts)）**：为保证直接回滚至 `v0.160.2` 时旧版 `leg=binance` 不会误读到 `arcus:*` 腿键，**保留 `pair_refs` 仅存 Binance**，`ticks.sqlite` 新增 `pair_ref_sources(pair, source, leg, at)`（`PRIMARY KEY (pair, source) WITHOUT ROWID`）保存 Arcus 映射（`saveSourceRefs` 与 `prune` 同步维护；只读端 `refOf(pair, 'arcus')` 在无此表的旧库上返回 `null`）。回滚到 `v0.160.2` 后，旧版忽略 `pair_ref_sources` 并静默忽略 `tickRecording.venues.arcus`，`ticks` 表里的 `arcus:` 行随 `legs` 7 天保留期自动清理。
 - **录制开关、工作线程与只读导出（[recorder.ts](../src/varlighter/recorder.ts) / [recording.ts](../src/varlighter/recording.ts) / [tick-worker.ts](../src/varlighter/tick-worker.ts) / [engine.ts](../src/varlighter/engine.ts)）**：
   - `RECORD_VENUES` 新增 `'arcus'`（升级默认 `true`）；`workerTickSink` 与 `directTickSink`（支持 `tickArcus` 开关与 `retryRefs()` 推进）分别维护 `binance` 与 `arcus` 两条独立通道，`retryRefs()` 在线程退出且仅开启任意一条参考腿时满 30 秒退避自动重拉起恢复订阅。

@@ -153,6 +153,7 @@ const text = (error: unknown) => (error instanceof Error ? error.message : Strin
 /** 进程内写入（测试/本地预览用）：同步写、同步应答。给了连接与请求依赖时按配置起 Binance / Arcus 参考腿，每次交批或 flush 时推进。 */
 export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number, refs?: DirectTickRefs): TickSink {
   const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
+  const writeMain = writer.recordingStream();
   const enableBinance = refs !== undefined && refs.binance !== false;
   const enableArcus = refs?.arcus === true;
   let closed = false, maintainedAt = -Infinity, feed: BinanceTickFeed | null = null, arcusFeed: ArcusTickFeed | null = null;
@@ -167,17 +168,17 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
       const t = now();
       if (t - maintainedAt >= TICK_MAINTENANCE_MS) { maintainedAt = t; const report = writer.maintain(t); handlers.storage?.(report); }
       tickFeeds(t);
-      handlers.ack(writer.write(batch));
+      handlers.ack(writeMain(batch));
       return true;
     },
     refs(pairs) {
       if (closed || !enableBinance || !refs) return;
-      if (!feed && pairs.length) feed = hostBinanceFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+      if (!feed && pairs.length) feed = hostBinanceFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, writer.recordingStream(), (rows, t) => store.saveRefs(rows, t));
       feed?.setPairs(pairs);
     },
     arcusRefs(pairs) {
       if (closed || !enableArcus || !refs) return;
-      if (!arcusFeed && pairs.length) arcusFeed = hostArcusFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, batch => writer.write(batch), (rows, t) => store.saveSourceRefs('arcus', rows, t));
+      if (!arcusFeed && pairs.length) arcusFeed = hostArcusFeed({ connect: refs.connect, fetchImpl: refs.fetchImpl, now, monoNow: now, log: handlers.log }, writer.recordingStream(), (rows, t) => store.saveSourceRefs('arcus', rows, t));
       arcusFeed?.setPairs(pairs);
     },
     retryRefs() {
@@ -443,7 +444,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
 
   function postBuffered(): void {
     if (!sink || inFlight || (!ticks.length && !signals.length)) return;
-    const batch: TickBatch = { seq: ++seq, ticks, signals };
+    const batch: TickBatch = { seq: ++seq, ticks, signals, freshTicks: true };
     ticks = []; signals = []; inFlight = batch;
     let posted = false;
     try { posted = sink.post(batch); } catch (error) { note(`varlighter: 逐笔录制交批失败：${text(error)}`, text(error)); }

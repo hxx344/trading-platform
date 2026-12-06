@@ -90,6 +90,7 @@ export function openTickStore(file: string) {
   const addLeg = db.prepare('INSERT OR IGNORE INTO legs (key) VALUES (?)'), legId = db.prepare('SELECT id FROM legs WHERE key = ?');
   const allLegs = db.prepare('SELECT id FROM legs');
   const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty, src_ms) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const tail = db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?');
   const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
   const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
@@ -120,16 +121,30 @@ export function openTickStore(file: string) {
       return cursors;
     },
     /** 一批一个事务；返回实际写入的行数（主键重复的被忽略）。 */
-    appendTicks(rows: readonly TickRow[]): number {
+    appendTicks(rows: readonly TickRow[], continueReceiveOrder = false): number {
       if (!rows.length) return 0;
       return transaction(() => {
         let written = 0;
+        // 新录制按接收顺序续写。每批每腿只查一次主键尾行；旧格式导入和 Var 来源时间仍使用原游标去重。
+        const cursors = new Map<string, number>(), exhausted = new Set<string>();
         for (const [leg, k, bid, ask, bidQty, askQty, src] of rows) {
           if (typeof leg !== 'string' || !Number.isSafeInteger(k) || k < 0) continue;
+          const id = idOf(leg);
+          let cursor = k;
+          if (continueReceiveOrder && !leg.startsWith('var:')) {
+            if (exhausted.has(leg)) continue;
+            const last = cursors.get(leg) ?? (tail.get(id) as { k: number | null }).k ?? -1;
+            if (cursor <= last) {
+              // 单毫秒序号已用完，按丢弃回报给录制器，由下一批补断点；不伪造下一个毫秒。
+              if (last >= Number.MAX_SAFE_INTEGER || (last + 1) % TICK_SEQ === 0) { exhausted.add(leg); continue; }
+              cursor = last + 1;
+            }
+            cursors.set(leg, cursor);
+          }
           const b = num(bid), a = num(ask);
           const bq = b === null || a === null ? null : qtyNum(bidQty);
           const aq = b === null || a === null ? null : qtyNum(askQty);
-          written += Number(addTick.run(idOf(leg), k, b, a, bq, aq, b === null || a === null ? null : srcNum(src)).changes);
+          written += Number(addTick.run(id, cursor, b, a, bq, aq, b === null || a === null ? null : srcNum(src)).changes);
         }
         return written;
       });
@@ -255,7 +270,11 @@ export function openTickReader(file: string) {
 }
 export type TickReader = ReturnType<typeof openTickReader>;
 
-export interface TickBatch { seq: number; ticks: TickRow[]; signals: SignalRow[] }
+export interface TickBatch {
+  seq: number; ticks: TickRow[]; signals: SignalRow[];
+  /** 录制器新观察到的报价按接收顺序续写；重放已有逐笔行时保留原游标去重。 */
+  freshTicks?: true;
+}
 /** 一批的写入结果：rows 是交来的逐笔行数，written 是实际写入的；bytes 是最近一次清理时量的在用字节数。 */
 export interface TickAck { seq: number; rows: number; written: number; signals: number; bytes: number | null; full: boolean; error: string | null }
 /** 本线程最近一次成功维护的读数。维护失败仍保留原时刻与读数，error 对应本次尝试。 */
@@ -268,15 +287,26 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
   /** 库所在磁盘的剩余字节数；读不到返回 null（这时只按库的大小判断）。 */ freeBytes: () => number | null = () => null, minFreeBytes = TICK_MIN_FREE_BYTES) {
   let full = false, tooBig = false, diskLow = false, bytes: number | null = null, fullLogAt = -Infinity;
   let checkedAt: number | null = null, lastFree: number | null = null;
+  function write(batch: TickBatch, continueReceiveOrder = false): TickAck {
+    let written = 0, signals = 0, error: string | null = null;
+    // 停写时逐笔一档与信号都不写：磁盘留给同目录的交易状态。
+    if (!full) {
+      try { written = store.appendTicks(batch.ticks, continueReceiveOrder); } catch (failure) { error = errorText(failure); }
+      try { signals = store.appendSignals(batch.signals); } catch (failure) { error ??= errorText(failure); }
+    }
+    return { seq: batch.seq, rows: batch.ticks.length, written, signals, bytes, full, error };
+  }
   return {
-    write(batch: TickBatch): TickAck {
-      let written = 0, signals = 0, error: string | null = null;
-      // 停写时逐笔一档与信号都不写：磁盘留给同目录的交易状态。
-      if (!full) {
-        try { written = store.appendTicks(batch.ticks); } catch (failure) { error = errorText(failure); }
-        try { signals = store.appendSignals(batch.signals); } catch (failure) { error ??= errorText(failure); }
-      }
-      return { seq: batch.seq, rows: batch.ticks.length, written, signals, bytes, full, error };
+    write,
+    /** 每个生产者有独立的批号。重复交批复用应答，线程丢失未确认批次后由录制器标断点。 */
+    recordingStream(): (batch: TickBatch) => TickAck {
+      let last: TickAck | null = null;
+      return batch => {
+        if (!batch.freshTicks) return write(batch);
+        if (last && batch.seq === last.seq) return last;
+        if (last && batch.seq < last.seq) return { ...last, seq: batch.seq, rows: batch.ticks.length, written: 0, signals: 0, error: '过期的录制批号' };
+        return last = write(batch, true);
+      };
     },
     maintain(t: number): TickStorageStatus {
       let error: string | null = null;

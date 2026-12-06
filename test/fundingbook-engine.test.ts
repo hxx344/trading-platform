@@ -9,6 +9,9 @@ import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/fundingbo
 import { DAY, HOUR } from '../src/fundingbook/stats.ts';
 import { openFundingBookStore, type FundingBookStore } from '../src/fundingbook/store.ts';
 import type { PaperBook } from '../src/fundingbook/paper.ts';
+import type { RoundView, StateView } from '../src/fundingbook/views.ts';
+import { openFundingBook } from '../src/service/fundingbook.ts';
+import { moduleReader } from './module-read-fixture.ts';
 
 const START = Date.UTC(2026, 0, 15, 12, 30);
 // 每条腿的年化资金费（多头付为正）：Lighter 的 BTC 明显高，其余接近；ETH 各所几乎一样（没有息差）。
@@ -145,6 +148,40 @@ test('回补完成后规划一轮并记入模拟盘：在 Lighter 做空 BTC，�
   assert.ok(book.fees > 0 && book.accounts.find(account => account.id === 'lighter-1')!.positions[0]!.qty < 0);
   assert.equal(state.rounds.length, 1);
   assert.deepEqual(engine.views.round(round.id), round);
+});
+
+test('资金费组合的真实规划经只读 HTTP 与 MCP 保留轮次、金额和可钻取的历史', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-read-fundingbook-')), now = () => START;
+  const market = fakeMarket(now);
+  const manager = openFundingBook(dir, () => market.source, { now }, { log() {} });
+  t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
+  const p = await moduleReader(t, { fundingbook: manager.views }, ['portfolio']);
+  const initial = await (await p.read('/api/fundingbook/state')).json() as StateView;
+  assert.equal(initial.settings.enabled, false);
+  manager.views.settings(settingsFor());
+  let turns = 0, verified = false;
+  await manager.loop({
+    stopped: () => verified,
+    async pause() {
+      assert.ok(++turns <= 40, '测试行情应在 40 个采集周期内生成轮次');
+      if ((manager.views.state() as StateView).round === null) return;
+      const before = { ...market.calls };
+      const response = await p.page('/api/fundingbook/state');
+      assert.equal(response.status, 200);
+      const page = await response.json() as StateView;
+      const { id, capital } = page.rounds[0]!;
+      assert.ok(id > 0 && capital > 0);
+      const state = await p.tool<StateView>('module_state', { module: 'fundingbook', view: 'state' });
+      assert.equal(state.rounds[0]!.id, id);
+      const round = await p.tool<RoundView>('module_state', { module: 'fundingbook', view: 'round', roundId: id });
+      assert.equal(round.id, id);
+      assert.equal(round.capital, capital);
+      assert.ok(round.steps.length > 0);
+      assert.equal((await p.read('/api/fundingbook/round?id=0')).status, 404);
+      assert.deepEqual(market.calls, before);
+      verified = true;
+    },
+  });
 });
 
 test('下一轮计入新结算的资金费，目标不变时不再出订单', async t => {

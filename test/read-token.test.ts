@@ -2,7 +2,7 @@
 // limits, expiry and its reminders, and the page-only management.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -47,8 +47,8 @@ function views(overrides: Partial<ServiceViews> = {}): ServiceViews {
   };
 }
 
-async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews>, readTokens = true } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews>, readTokens = true, dataDir = undefined as string | undefined } = {}) {
+  const dir = dataDir ?? mkdtempSync(join(tmpdir(), 'tp-read-token-'));
   const h = createHarness();
   bindAccounts(h.ex);
   const lines: string[] = [];
@@ -68,7 +68,7 @@ async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews
   const read = (token: string, path: string, init: RequestInit = {}) => fetch(base + path, { ...init, headers: { authorization: `Bearer ${token}`, ...init.headers as Record<string, string> } });
   return {
     dir, base, cookie, lines, tokens, sessionPost, generate, read,
-    async close() { await new Promise(resolve => server.close(resolve)); h.dispose(); rmSync(dir, { recursive: true, force: true }); },
+    async close() { await new Promise(resolve => server.close(resolve)); h.dispose(); if (!dataDir) rmSync(dir, { recursive: true, force: true }); },
   };
 }
 const clock = { now: Date.UTC(2026, 10, 19) };
@@ -602,6 +602,32 @@ test('只读令牌：全部吊销后别名与密钥一起换掉；令牌文件�
   } finally { await s.close(); }
 });
 
+test('密码更新清理后重启，旧只读令牌持续返回 401，统计刷新保留空状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-revocation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, READ_TOKEN_FILE);
+  const old = await start({ dataDir: dir });
+  let token: string;
+  try {
+    token = await old.generate(['system']);
+    const response = await old.read(token, '/api/status');
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+    old.tokens!.flush();
+  } finally { await old.close(); }
+  // After the installer confirms activation it removes the file. The new writer may already have loaded it.
+  const restarted = await start({ dataDir: dir });
+  try {
+    rmSync(file);
+    const response = await restarted.read(token, '/api/status');
+    assert.equal(response.status, 401);
+    assert.equal((await response.json() as { code: string }).code, 'token');
+    restarted.tokens!.flush();
+    assert.deepEqual(restarted.tokens!.view().tokens, []);
+    assert.equal(existsSync(file), false);
+  } finally { await restarted.close(); }
+});
+
 test('只读令牌：到期提醒按令牌分别发，文字写明名称与编号', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
   const start0 = Date.UTC(2026, 10, 19);
@@ -1033,6 +1059,106 @@ test('只读令牌：样本、逐笔、信号的分页导出另计每分钟 120 
   assert.ok(bSlots.every(Boolean));
   assert.equal(tokens.admit('b', true), null, '并发上限对导出同样有效');
   for (const rel of bSlots) rel!();
+});
+
+const bulkPages = ['samples', 'ticks', 'signals'].map(path =>
+  `/api/varlighter/${path}?symbol=rh%3ABTC%7Clighter%3ABTC&limit=1${path === 'ticks' ? '&leg=a' : ''}`);
+const plainPage = '/api/varlighter/state';
+
+test('只读 HTTP：三个导出入口共享 120 次，普通读取另计 120 次，两令牌分开滚动恢复', async () => {
+  let at = Date.UTC(2026, 11, 6);
+  const seen = new Set<string>();
+  const s = await start({ now: () => at, extra: { varlighter: { page: async request => {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.noFetch, true);
+    seen.add(request.path);
+    return { status: 200, body: { items: [{ price: 37, wallet: ADDRESS }], next: null } };
+  } } } });
+  try {
+    const a = await s.generate(['portfolio'], 'A'), b = await s.generate(['portfolio'], 'B');
+    const check = async (token: string, path: string, expected: number) => {
+      const res = await s.read(token, path);
+      assert.equal(res.status, expected, path);
+      if (expected === 429) {
+        assert.equal((await res.json() as { code: string }).code, 'token_rate');
+      } else {
+        const value = await res.json() as { items: { price: number; wallet: string }[] };
+        assert.equal(value.items[0]?.price, 37);
+        assert.notEqual(value.items[0]?.wallet, ADDRESS);
+      }
+    };
+    const fill = async (bulk: string, plain: string) => {
+      for (let i = 0; i < 120; i++) {
+        await check(bulk, bulkPages[i % 3]!, 200);
+        await check(plain, plainPage, 200);
+      }
+      for (const path of bulkPages) await check(bulk, path, 429);
+      await check(plain, plainPage, 429);
+    };
+    await fill(a, b);
+    at += 30_000;
+    await fill(b, a);
+    at += 30_001;
+    await check(a, bulkPages[0]!, 200); await check(a, plainPage, 429);
+    await check(b, plainPage, 200); await check(b, bulkPages[2]!, 429);
+    at += 30_000;
+    await check(a, plainPage, 200); await check(b, bulkPages[1]!, 200);
+    assert.deepEqual(seen, new Set(['samples', 'ticks', 'signals', 'state']));
+  } finally { await s.close(); }
+});
+
+test('只读 HTTP：普通与批量共用每令牌 4 个及全局 8 个槽，完成、中断和 413 逐一释放', { timeout: 15_000 }, async () => {
+  type Reply = { status: number; body: unknown };
+  let onEnter: ((finish: (value: Reply) => void) => void) | undefined;
+  const ok = { status: 200, body: { items: [1] } };
+  const held: ((value: Reply) => void)[] = [];
+  const s = await start({ extra: { varlighter: { page: async () => {
+    const enter = onEnter; onEnter = undefined;
+    if (!enter) return ok;
+    return new Promise<Reply>(finish => { held.push(finish); enter(finish); });
+  } } } });
+  try {
+    const a = await s.generate(['portfolio'], 'A'), b = await s.generate(['portfolio'], 'B'), c = await s.generate(['portfolio'], 'C');
+    const hold = async (token: string, path: string) => {
+      const entered = new Promise<(value: Reply) => void>(resolve => { onEnter = resolve; });
+      const client = new AbortController();
+      const result = s.read(token, path, { signal: client.signal }).then(async res => ({ status: res.status, body: await res.json() }));
+      const finish = await Promise.race([entered, result.then(res => assert.fail(`应进入视图，收到 ${res.status}`))]);
+      return { client, result, finish };
+    };
+    const check = async (token: string, path: string, status: number) => {
+      const res = await s.read(token, path);
+      assert.equal(res.status, status);
+      if (status === 429) assert.equal((await res.json() as { code: string }).code, 'token_rate');
+      else await res.arrayBuffer();
+    };
+    const slots = [];
+    for (const token of [a, b]) {
+      for (const path of [plainPage, ...bulkPages]) slots.push(await hold(token, path));
+      await check(token, plainPage, 429);
+    }
+    await check(c, bulkPages[0]!, 429);
+    slots[0]!.finish(ok);
+    assert.equal((await slots[0]!.result).status, 200);
+    slots[0] = await hold(c, bulkPages[0]!);
+    await check(a, plainPage, 429);
+    slots[1]!.finish({ status: 200, body: { payload: 'x'.repeat(513 * 1024) } });
+    const oversized = await slots[1]!.result;
+    assert.equal((oversized.body as { code: string }).code, 'too_large');
+    assert.equal(oversized.status, 413);
+    slots[1] = await hold(a, plainPage);
+    await check(c, plainPage, 429);
+    slots[2]!.client.abort();
+    await assert.rejects(slots[2]!.result, { name: 'AbortError' });
+    const deadline = performance.now() + 2_000;
+    while (!s.lines.some(line => line.includes('连接中断')) && performance.now() < deadline) await new Promise(r => setTimeout(r, 5));
+    assert.ok(s.lines.some(line => line.includes('连接中断')));
+    await check(b, plainPage, 429); // B still has all four of its own requests in flight.
+    await check(a, plainPage, 200);
+  } finally {
+    for (const finish of held) finish(ok);
+    await s.close();
+  }
 });
 
 test('只读令牌：接受 gzip 且应答不小于 4 KiB 时压缩发出，413 仍按压缩前字节；小应答、不接受 gzip 时原样', async () => {

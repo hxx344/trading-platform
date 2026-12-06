@@ -131,6 +131,12 @@ dex_keys_applied=0
 # What the backup undoes, for the messages: 导入, 设置密码 or both.
 backup_what=''
 interrupted=0
+token_revocation_pending=0
+finish_password_revocation() {
+  ((token_revocation_pending)) || return 0
+  rm -f -- "$DATA_DIR/read-token.json" || fail '重启后清理旧只读令牌文件失败'
+  token_revocation_pending=0
+}
 replace_saved_file() { # private source (absent means remove), destination in a trusted directory
   local source=$1 dest=$2 temporary
   if [[ ! -f "$source" ]]; then rm -f -- "$dest"; return; fi
@@ -448,7 +454,17 @@ fi
 work_dir=$(mktemp -d)
 # An exit that bypasses fail (set -e, a signal) still puts imported files back before the backup goes with work_dir;
 # the backup is cleared only once the service runs on them. A signal becomes an exit, so the EXIT trap runs.
-trap 'trap "" INT TERM HUP; restore_import || true; if [[ -n "$backup_dir" && "$restore_failed" == 0 ]]; then rm -rf -- "$backup_dir"; fi; rm -rf -- "$work_dir"; flock -u 9' EXIT
+cleanup_install() {
+  trap '' INT TERM HUP
+  if ((token_revocation_pending)); then
+    printf '只读接口令牌吊销尚未确认。请检查服务与数据目录后重新执行设置密码。\n' >&2
+  fi
+  restore_import || true
+  if [[ -n "$backup_dir" && "$restore_failed" == 0 ]]; then rm -rf -- "$backup_dir"; fi
+  rm -rf -- "$work_dir"
+  flock -u 9
+}
+trap cleanup_install EXIT
 trap 'exit 130' INT TERM HUP
 
 # ---- 1. 校验清单与程序包 ----------------------------------------------------------
@@ -1132,7 +1148,10 @@ if ((configured)); then
   log "$check"
   # A new password ends the sessions and revokes every read-only token (docs/mcp.md 8.4); the service refuses them as
   # soon as the file is gone and never writes it back.
-  if ((set_password)); then rm -f "$DATA_DIR/http-session" "$DATA_DIR/read-token.json"; fi
+  if ((set_password)); then
+    token_revocation_pending=1
+    rm -f -- "$DATA_DIR/http-session" "$DATA_DIR/read-token.json" || fail '配置检查后清理旧会话与只读令牌文件失败'
+  fi
 elif ((keep_unconfigured)) || [[ -n "$previous_dir" || -L "$APP_DIR/current" ]]; then
   log '尚无 config.json，已保留当前程序、服务及数据。'
   ((dex_keys_change)) || exit 0
@@ -1751,7 +1770,7 @@ if activate_candidate; then
   fi
   # Once more after the restart: the old process could have written the tokens back between its check that the file
   # is there and its rename (docs/mcp.md 8.4); the new process notices the file gone at its next request.
-  if ((set_password)); then rm -f "$DATA_DIR/read-token.json"; fi
+  finish_password_revocation
   # Compatibility with a subsequent older installer.
   if ((configured)); then printf '%s\n' "$applied" >"$work_dir/applied"; put_file "$work_dir/applied" "$APP_DIR/.applied-config" 600; fi
 else
@@ -1767,8 +1786,8 @@ else
     ensure_market_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的行情账户未通过核验，无法重新启用。"
     ensure_dex_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的 DEX 价差账户未通过核验，无法重新启用。"
     if prepare_record "$previous_dir" "$STATE" "$fallback" "$DEX_KEYS_FILE" && activate "$fallback" "$candidate"; then
+      finish_password_revocation
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
-      if ((set_password)); then rm -f "$DATA_DIR/read-token.json"; fi
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi
       fail "新版本 $new_version 启动失败，已回退到 $previous_version 并确认运行正常；请按上面的日志处理"
     fi

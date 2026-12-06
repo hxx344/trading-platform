@@ -176,25 +176,38 @@ done
 targets=("$root/main_watch.py" "${units[@]/#/$systemd_dir/}" "$command_path" "$config")
 config_index=$((${#targets[@]} - 1)) command_index=$((${#targets[@]} - 2))
 restore() {
-  local index target name
+  local index target name failed=0
   # 先在单元文件还在时停用，避免删掉文件后留下悬空的启用链接。
-  systemctl disable --now "${units[@]:1}" >/dev/null 2>&1 || true
+  for name in "${units[@]:1}"; do
+    [[ ! -f $systemd_dir/$name ]] || systemctl disable --now "$name" >/dev/null 2>&1 || failed=1
+  done
   for index in "${!targets[@]}"; do
     target=${targets[$index]}
-    if [[ -f $backup/$index ]]; then cp -p -- "$backup/$index" "$target"; else rm -f -- "$target"; fi
+    if [[ -f $backup/$index ]]; then cp -p -- "$backup/$index" "$target" || failed=1
+    else rm -f -- "$target" || failed=1; fi
   done
-  systemctl daemon-reload || true
+  ((failed == 0)) && systemctl daemon-reload || return 1
   for name in "${units[@]:1}"; do
-    if [[ -n ${was_enabled[$name]:-} ]]; then systemctl enable "$name" >/dev/null 2>&1 || true; else systemctl disable "$name" >/dev/null 2>&1 || true; fi
-    if [[ -n ${was_active[$name]:-} ]]; then systemctl reset-failed "$name" >/dev/null 2>&1 || true; systemctl restart "$name" || true; else systemctl stop "$name" >/dev/null 2>&1 || true; fi
+    if [[ -n ${was_enabled[$name]:-} ]]; then
+      systemctl enable "$name" >/dev/null && systemctl is-enabled --quiet "$name" || failed=1
+    fi
+    if [[ -n ${was_active[$name]:-} ]]; then
+      systemctl reset-failed "$name" >/dev/null 2>&1 || true
+      systemctl restart "$name" && systemctl is-active --quiet "$name" || failed=1
+    fi
   done
+  ((failed == 0))
 }
 cleanup() {
   local result=$?
   trap - EXIT HUP INT TERM
   if ((result != 0 && switched)); then
-    printf '[main-watch] 部署失败，已恢复原有文件与定时器状态。\n' >&2
-    restore
+    if restore; then
+      printf '[main-watch] 部署失败，已恢复原有文件与定时器状态。\n' >&2
+    else
+      printf '[main-watch] 部署失败，未能完整恢复巡检服务；原文件备份保留在 %s。\n' "$backup" >&2
+      exit "$result"
+    fi
   fi
   [[ $scratch == "$root"/.install-* ]] && rm -rf -- "$scratch"
   exit "$result"

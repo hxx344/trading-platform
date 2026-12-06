@@ -14,6 +14,10 @@ on:
         description: 用不带参数的完整顺序验收安装，并运行真实 systemd 部署
         type: boolean
         default: false
+      signal_runtime_candidate:
+        description: 与安装器默认 Node 对照验收的确切候选版本（如 24.22.1）
+        type: string
+        required: false
 permissions:
   contents: read
 # A new push to a PR supersedes its running checks. Each run on main gets its own group, so none is queued or cancelled.
@@ -77,6 +81,7 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       scenarios: ${{ steps.plan.outputs.scenarios }}
+      signal_nodes: ${{ steps.runtime.outputs.nodes }}
     steps:
       - uses: actions/checkout@v4
       - name: 检查安装、单元及进程边界是否变化
@@ -100,6 +105,29 @@ jobs:
           else
             echo "run=true" >>"$GITHUB_OUTPUT"
           fi
+      - name: 选择中止信号回归的 Node 版本
+        id: runtime
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CANDIDATE: ${{ inputs.signal_runtime_candidate }}
+        run: |
+          pin() { sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'; }
+          current=$(pin <deploy/install.sh)
+          [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          previous=$current
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"
+            previous=$(git show "$BASE:deploy/install.sh" | pin)
+            [[ $previous =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+          if [[ -n "$CANDIDATE" ]]; then
+            [[ $CANDIDATE =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '候选 Node 需为精确版本'; exit 1; }
+          elif [[ $previous == "$current" ]] && { [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] ||
+              git diff --quiet "$BASE" HEAD -- src/any-signal.mjs test/any-signal.test.ts scripts/check-signal-runtime.mjs; }; then
+            echo 'nodes=[]' >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          nodes=$(printf '%s\n' "$previous" "$current" "${CANDIDATE:-$current}" | sort -u | jq -R . | jq -sc .)
+          echo "nodes=$nodes" >>"$GITHUB_OUTPUT"
       - name: 核对已有的 Ubuntu 验收
         id: plan
         env:
@@ -109,6 +137,30 @@ jobs:
           # The plan also accepts a manual run on a recent ancestor that differs from this commit by the version only.
           if [[ "$GITHUB_EVENT_NAME" == push && "$AFFECTED" == true ]]; then git fetch --no-tags --depth=6 origin "$GITHUB_SHA" || true; fi
           SYSTEMD_VERSION="$(dpkg-query -W -f='${Version}' systemd || true)" node scripts/ci-systemd.mjs
+
+  signal-runtime:
+    needs: platform-plan
+    if: needs.platform-plan.outputs.signal_nodes != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.platform-plan.outputs.signal_nodes) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --test test/any-signal.test.ts
+      - if: ${{ !cancelled() }}
+        run: node --expose-gc scripts/check-signal-runtime.mjs signal-runtime.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: signal-runtime-${{ matrix.node }}-${{ github.sha }}
+          path: signal-runtime.json
+          if-no-files-found: error
 
   platform-systemd:
     name: platform-systemd (${{ matrix.scenario }})
@@ -156,6 +208,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: 取工作台旧巡检接收端夹具
+        uses: actions/checkout@v4
+        with:
+          repository: hxx344/project-aggregation
+          ref: 7745181e4a8faf6e9e40e4cbc4e88a43392ae15f
+          path: .watch-legacy
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /deploy/install-main-watch.sh
+            /tools/main-watch/main_watch.py
       - name: 一次性 runner 上把安装路径整理为只有 root 可写
         run: |
           for path in /opt /usr/local /usr/local/bin; do

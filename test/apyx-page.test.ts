@@ -798,12 +798,16 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   let clock = 1_775_386_000_000;
   let spotMid = 0.85;
   const harness = createHarness();
+  const readTokens = createReadTokens({ dir: harness.dir, log() {} });
+  const { token } = readTokens.generate({ name: 'fixture-apyx', scopes: ['public'] });
+  const calls = { rpc: 0, rounds: 0, morpho: 0, strc: 0 };
   const feed = createApyxFeed({
     now: () => clock,
     log: () => {},
     enableBackfill: false,
     rpc: {
       async fetchOnchainSnapshot() {
+        calls.rpc++;
         return {
           endpointLabel: 'mock', blockNumber: 100, blockTimestamp: clock,
           apxTotalSupply: null, apyTotalSupply: null, apyTotalAssetsInApx: null, apyVaultRate: 1.47, stakedSharePct: null,
@@ -817,14 +821,15 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
           morphoCoreMarkets: new Map(),
         };
       },
-      async fetchOracleRoundsBatch() { return []; },
+      async fetchOracleRoundsBatch() { calls.rounds++; return []; },
     },
-    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
-    strc: { async fetchComparison() { return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: null, detail: 'none' }; } },
+    morpho: { async fetchMarkets() { calls.morpho++; return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison() { calls.strc++; return { ok: false, comparison: { source: 'none', primaryVenue: null, markPrice: null, fundingAnnualized: null, oraclePrice: null, perpVsOraclePct: null, venues: [] }, error: 'STRC unavailable', detail: 'none' }; } },
   });
   const server = createExecutorServer({
     executor: harness.ex,
     accessToken: 'apyx-feed-http-token',
+    readTokens,
     moduleHttp: registerModuleHttp([apyxHttp({
       view: opts => feed.view(opts),
       history: range => feed.history(range),
@@ -861,4 +866,20 @@ test('真实 HTTP 集成 ApyxFeed：GET /api/apyx/history 在轮询间隙稳定�
   clock += 5_000;
   const r4 = await fetch(`${base}/api/apyx/history?range=7d`, { headers: { cookie, [READ_CACHE]: v3 } });
   assert.equal(r4.status, 204);
+  const before = { ...calls };
+  const headers = { authorization: `Bearer ${token}` };
+  const raw = await (await fetch(`${base}/api/apyx`, { headers: { cookie } })).json() as ApyxSnapshotView;
+  assert.equal(raw.curves.apxUsdc.address, APYX_CONTRACTS.curveApxUsdc);
+  const snapshot = await fetch(`${base}/api/apyx`, { headers });
+  const text = await snapshot.text();
+  assert.equal(snapshot.status, 200);
+  assert.ok(!text.toLowerCase().includes(raw.curves.apxUsdc.address.toLowerCase()));
+  const projected = JSON.parse(text) as ApyxSnapshotView;
+  assert.equal(projected.curves.apxUsdc.spotMidPrice, 0.84);
+  assert.equal(projected.sources.strc.ok, false);
+  assert.equal(projected.sources.rpc.ok, true);
+  const history = await (await fetch(`${base}/api/apyx/history?range=7d`, { headers })).json() as ApyxHistoryView;
+  assert.ok(history.samples.some(sample => sample.apxUsd === 0.84));
+  assert.equal(history.storage.backfillState, raw.storage.backfillState);
+  assert.deepEqual(calls, before);
 });

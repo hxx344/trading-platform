@@ -499,7 +499,8 @@ test('资金费组合在途历史读跨过同名合约换代时拒绝旧结果�
   collector.start();
   await until(() => !!venue.active('book'));
   const source = perpetualSource(() => collector)()!, signal = new AbortController().signal, initial = venue.active('book');
-  const rejected = Promise.allSettled([source.funding('binance', 'BZUSDT', range, signal), source.price('binance', 'BZUSDT', range, signal)]);
+  const oldIdentity = source.contract!('binance', 'BZUSDT')!.identity;
+  const rejected = Promise.allSettled([source.funding('binance', 'BZUSDT', range, signal, oldIdentity), source.price('binance', 'BZUSDT', range, signal, oldIdentity)]);
   await until(() => requests === 2);
   venue.markets[0] = { ...venue.markets[0]!, multiplier: 10 };
   await until(() => !!venue.active('book') && venue.active('book') !== initial);
@@ -508,7 +509,12 @@ test('资金费组合在途历史读跨过同名合约换代时拒绝旧结果�
     assert.equal(reply.status, 'rejected');
     assert.match(String(reply.reason), /合约目录已变化/);
   }
-  assert.deepEqual(await source.funding('binance', 'BZUSDT', range, signal), [{ time: range.from + 1, rate: -0.0001 }]);
+  const newIdentity = source.contract!('binance', 'BZUSDT')!.identity;
+  assert.notEqual(oldIdentity, newIdentity);
+  for (const kind of ['price', 'funding'] as const) assert.throws(() => source[kind]('binance', 'BZUSDT', range, signal, oldIdentity), /合约目录已变化/);
+  assert.equal(requests, 2, '排队前已换代的读取不能送出');
+  assert.deepEqual(await source.funding('binance', 'BZUSDT', range, signal, newIdentity), [{ time: range.from + 1, rate: -0.0001 }]);
+  assert.deepEqual(await source.price('binance', 'BZUSDT', range, signal, newIdentity), [{ time: range.to, close: 74.1 / 10 }]);
 });
 
 test('合约详情只向行情服务传合约身份；资金、成交和市场指标经原页面入口落入原缓存', async () => {

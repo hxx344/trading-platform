@@ -273,14 +273,16 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const priceFetch = priceOptions?.fetchImpl ?? fetchImpl;
   const priceReader = remote?.price ?? createPerpetualPriceReader({ clock, requestSpacingMs: 350, ...(priceFetch ? { fetchImpl: priceFetch } : {}) });
   type Range = { from: number; to: number };
-  function readLeg<T>(reader: (market: PerpetualMarket, range: Range, options: { signal: AbortSignal }) => Promise<T>, exchange: string, symbol: string, range: Range, signal: AbortSignal) {
+  function readLeg<T>(reader: (market: PerpetualMarket, range: Range, options: { signal: AbortSignal }) => Promise<T>, exchange: string, symbol: string, range: Range, signal: AbortSignal, expected?: string) {
     const market = running ? getMarket(exchange, symbol) : undefined;
     if (!market) throw new PerpetualInspectionError(503, '合约价差采集未运行，或目录里没有这个合约');
+    const identity = perpetualPriceIdentity(market);
+    if (expected !== undefined && expected !== identity) throw new PerpetualInspectionError(503, '合约目录已变化');
     const life = anySignal([signal, legReads.signal]);
     return reader(market, range, { signal: life }).then(result => {
       life.throwIfAborted();
       const current = getMarket(exchange, symbol);
-      if (!current || perpetualPriceIdentity(current) !== perpetualPriceIdentity(market)) throw new PerpetualInspectionError(503, '合约目录已变化');
+      if (!current || perpetualPriceIdentity(current) !== identity) throw new PerpetualInspectionError(503, '合约目录已变化');
       return result;
     });
   }
@@ -660,11 +662,19 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
      * 资金费组合：当前目录里一个合约的已结算资金费与小时收盘价，直接读场所、不进缓存，与历史服务共用同一个读取器的
      * 请求间隔。未运行或目录里没有这个合约时 503。
      */
-    legFunding(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal) {
-      return readLeg(fundingReader, exchange, symbol, range, signal);
+    legContract(exchange: string, symbol: string) {
+      const market = running ? getMarket(exchange, symbol) : undefined;
+      if (!market || market.comparable === false) return null;
+      const listedAt = market.listedAt;
+      return { identity: perpetualPriceIdentity(market), base: market.base, fundingIntervalHours: market.fundingIntervalHours ?? null,
+        listedAt: typeof listedAt === 'number' && Number.isSafeInteger(listedAt)
+        && listedAt >= Date.UTC(2000, 0, 1) && listedAt <= clock() ? listedAt : null };
     },
-    legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal) {
-      return readLeg(priceReader, exchange, symbol, range, signal);
+    legFunding(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string) {
+      return readLeg(fundingReader, exchange, symbol, range, signal, expected);
+    },
+    legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string) {
+      return readLeg(priceReader, exchange, symbol, range, signal, expected);
     },
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,

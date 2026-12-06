@@ -19,7 +19,11 @@ import {
 import { signVaultCowOrder } from '../src/apyx/cow-eip712.ts';
 import { createCowClient, type CowClient, type CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
-import { DEFAULT_APYX_EXEC_CONFIG } from '../src/apyx/exec-types.ts';
+import {
+  computeConservativeAnchor,
+  computeExitSellPricing,
+  DEFAULT_APYX_EXEC_CONFIG,
+} from '../src/apyx/exec-types.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
@@ -4475,6 +4479,824 @@ test('Vault 一键部署 R3 二轮复核回归：并发在途不抢写 accepted�
     assert.equal(stageAfterDel.wallet.configured, false, '暂存 RPC 期间删密严禁自动转正写入 apyx-wallet.json');
     assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
     assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正常同口径、降级 fail-closed、盘外上涨封顶与紧急强平', () => {
+  // 边界 A：美股休市/预言机滞后且 STRC 下跌 6.25% -> anchorCr = 0.99 * (1 - 0.8 * 0.0625) = 0.9405
+  const anchorDown = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: true,
+    strcOracleUsd: 100,
+    strcLiveUsd: 93.75,
+    minCappedCr: 0.85,
+  });
+  assert.equal(anchorDown.ok, true);
+  assert.equal(anchorDown.anchorCr, 0.9405);
+
+  // 触达回归目标（0.922 / 0.9405 = 0.9803 >= 0.975）：按保守锚底线 0.915612 计算，卖价 0.920617 可直接成交
+  const pReached = computeExitSellPricing({
+    curveSellPrice: 0.922,
+    urgent: false,
+    exitTargetRatio: 0.975,
+    exitDiscountBps: 15,
+    anchor: anchorDown,
+    fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pReached.ok, true);
+  if (pReached.ok) {
+    assert.equal(pReached.anchorCrAtCreate, 0.9405);
+    assert.equal(pReached.sellLimitPrice, 0.920617);
+    assert.ok(pReached.floorTarget !== null && Math.abs(pReached.floorTarget - 0.9405 * 0.975 * 0.9985) < 1e-12);
+    assert.ok(pReached.sellLimitPrice < 0.96, '绝不得误按原始链上 cappedCr=0.99 抬高底线至 0.9638');
+  }
+
+  // unwinding 期间盘口短暂回落至 0.910：按保守锚底线 0.915612 托底（既不贱卖至 0.9086，也不抬高至 0.9638）
+  const pFloorHold = computeExitSellPricing({
+    curveSellPrice: 0.91,
+    urgent: false,
+    exitTargetRatio: 0.975,
+    exitDiscountBps: 15,
+    anchor: anchorDown,
+    fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pFloorHold.ok, true);
+  if (pFloorHold.ok) {
+    assert.equal(pFloorHold.sellLimitPrice, 0.915612);
+    assert.equal(pFloorHold.anchorCrAtCreate, 0.9405);
+  }
+
+  // 边界 B：非紧急路径各类锚失效均须 fail-closed 拒挂
+  const anchorOffHoursNoStrc = computeConservativeAnchor({
+    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: null, minCappedCr: 0.85,
+  });
+  const pB1 = computeExitSellPricing({
+    curveSellPrice: 0.97, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorOffHoursNoStrc, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pB1.ok, false);
+  if (!pB1.ok) assert.equal(pB1.code, 'anchor_unavailable');
+
+  const anchorNullCr = computeConservativeAnchor({
+    cappedCr: null, cappedCrOffHours: false, strcOracleUsd: 100, strcLiveUsd: 100, minCappedCr: 0.85,
+  });
+  const pB2 = computeExitSellPricing({
+    curveSellPrice: 0.97, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorNullCr, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pB2.ok, false);
+  if (!pB2.ok) assert.equal(pB2.code, 'anchor_unavailable');
+
+  const anchorBelowMin = computeConservativeAnchor({
+    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: 80, minCappedCr: 0.85,
+  });
+  assert.equal(anchorBelowMin.ok, false);
+  assert.equal(anchorBelowMin.liveEstimatedCr, 0.8316);
+  const pB3 = computeExitSellPricing({
+    curveSellPrice: 0.82, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorBelowMin, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pB3.ok, false);
+  if (!pB3.ok) assert.equal(pB3.code, 'anchor_unavailable');
+
+  const pNoSpot = computeExitSellPricing({
+    curveSellPrice: null, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorDown, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pNoSpot.ok, false);
+  if (!pNoSpot.ok) assert.equal(pNoSpot.code, 'spot_unavailable');
+
+  // 边界 C：STRC 盘外上涨（liveEstimatedCr > cappedCr）-> 保守锚封顶 cappedCr = 0.99
+  const anchorUp = computeConservativeAnchor({
+    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: 106, minCappedCr: 0.85,
+  });
+  assert.equal(anchorUp.ok, true);
+  assert.equal(anchorUp.anchorCr, 0.99);
+  const pUp = computeExitSellPricing({
+    curveSellPrice: 0.96, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorUp, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pUp.ok, true);
+  if (pUp.ok) {
+    assert.equal(pUp.anchorCrAtCreate, 0.99);
+    assert.equal(pUp.sellLimitPrice, 0.963802);
+  }
+
+  // 边界 D：urgent=true 跳过目标底线、保持 Math.max(exitDiscountBps, 60) 且锚失效时仍可执行并合理记录 anchorCrAtCreate
+  const pUrgent15 = computeExitSellPricing({
+    curveSellPrice: 0.9, urgent: true, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorDown, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pUrgent15.ok, true);
+  if (pUrgent15.ok) {
+    assert.equal(pUrgent15.floorTarget, null);
+    assert.equal(pUrgent15.sellLimitPrice, 0.8946);
+    assert.equal(pUrgent15.anchorCrAtCreate, 0.9405);
+  }
+
+  const pUrgent80 = computeExitSellPricing({
+    curveSellPrice: 0.9, urgent: true, exitTargetRatio: 0.975, exitDiscountBps: 80,
+    anchor: anchorOffHoursNoStrc, fallbackAnchorCr: 0.95,
+  });
+  assert.equal(pUrgent80.ok, true);
+  if (pUrgent80.ok) {
+    assert.equal(pUrgent80.floorTarget, null);
+    assert.equal(pUrgent80.sellLimitPrice, 0.8928);
+    assert.equal(pUrgent80.anchorCrAtCreate, 0.99);
+  }
+
+  const pUrgentLowEst = computeExitSellPricing({
+    curveSellPrice: 0.82, urgent: true, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorBelowMin, fallbackAnchorCr: 0.99,
+  });
+  assert.equal(pUrgentLowEst.ok, true);
+  if (pUrgentLowEst.ok) {
+    assert.equal(pUrgentLowEst.anchorCrAtCreate, 0.8316);
+  }
+
+  const pUrgentNullCr = computeExitSellPricing({
+    curveSellPrice: 0.9, urgent: true, exitTargetRatio: 0.975, exitDiscountBps: 15,
+    anchor: anchorNullCr, fallbackAnchorCr: 0.96,
+  });
+  assert.equal(pUrgentNullCr.ok, true);
+  if (pUrgentNullCr.ok) {
+    assert.equal(pUrgentNullCr.anchorCrAtCreate, 0.96);
+  }
+});
+
+test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后 STRC 下跌可成交、盘外上涨封顶、缺 STRC fail-closed、在途竞态与紧急强平', async () => {
+  // ---- 1) 观察模式：边界 A（休市 STRC 下跌可挂单可成交 + unwinding 底线托底）与边界 B（休市缺 STRC / 缺 cappedCr fail-closed） ----
+  const obsDir = mkdtempSync(join(tmpdir(), 'apyx-exit-anchor-obs-'));
+  let now = 1_800_000_000_000;
+  let snap = makeSnapshot({
+    now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+  });
+  const obsEngine = new ApyxExecEngine({
+    dataDir: obsDir,
+    getMonitorSnapshot: () => snap,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await obsEngine.start({ requestId: 'obs-anchor-start', mode: 'observe', expectedRevision: 1 }, 's1');
+    const obsPosA = 'obs-pos-anchor-a';
+    obsEngine.store.insertPosition({
+      id: obsPosA, mode: 'observe', walletMode: 'eoa', vaultAddress: null, tradingAddress: null,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+
+    // 触发自动退出：anchorCr = 0.9405，curveSell = 0.922 -> 0.922 / 0.9405 = 0.9803 >= 0.975
+    await obsEngine.tick();
+    const obsSellA = obsEngine.store.listTrackingCowOrders('observe').find(o => o.side === 'sell_apx' && o.positionId === obsPosA);
+    assert.ok(obsSellA, '休市 STRC 下跌触达保守锚回归目标时应自动挂出观察卖单');
+    assert.equal(obsSellA.anchorCrAtCreate, 0.9405, '观察模式退出卖单须记录实际生效保守锚 0.9405');
+    assert.ok(Math.abs(obsSellA.limitPriceUsd - 0.920617) < 1e-4, `卖价应按保守锚口径挂在 0.920617 而非 0.9638，实际 ${obsSellA.limitPriceUsd}`);
+
+    // 下一拍 curveBuy=0.924 >= 0.920617，直接成交并平清仓位（不再陷入 180s 重挂死循环）
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    await obsEngine.tick();
+    assert.equal(obsEngine.store.getPosition(obsPosA)?.status, 'closed', '按保守锚挂出的退出卖单应在下一拍正常成交并结清');
+
+    // 观察模式 unwinding 持仓：休市缺 STRC 时 fail-closed 不挂单；缺 cappedCr 时也不得无底线挂单；恢复后按保守锚底线 0.915612 托底
+    const obsPosB = 'obs-pos-anchor-b';
+    obsEngine.store.insertPosition({
+      id: obsPosB, mode: 'observe', walletMode: 'eoa', vaultAddress: null, tradingAddress: null,
+      status: 'unwinding', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: null, curveSell: 0.91, curveBuy: 0.912,
+    });
+    await obsEngine.tick();
+    assert.equal(
+      obsEngine.store.listTrackingCowOrders('observe').filter(o => o.side === 'sell_apx' && o.positionId === obsPosB).length,
+      0,
+      '休市缺 STRC 时 unwinding 非紧急续挂必须 fail-closed 拒挂',
+    );
+
+    now += 5_000;
+    const baseNullSnap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 100, curveSell: 0.91, curveBuy: 0.912,
+    });
+    snap = { ...baseNullSnap, protocol: { ...baseNullSnap.protocol, cappedCr: null, estimatedLiveCr: null } };
+    await obsEngine.tick();
+    assert.equal(
+      obsEngine.store.listTrackingCowOrders('observe').filter(o => o.side === 'sell_apx' && o.positionId === obsPosB).length,
+      0,
+      '链上 cappedCr 缺失时 unwinding 非紧急续挂必须 fail-closed，绝不跳过底线贱卖',
+    );
+
+    // STRC 恢复后，curveSell=0.910 低于 0.9405*0.975 -> 应按保守锚底线 0.915612 托底挂单
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.91, curveBuy: 0.912,
+    });
+    await obsEngine.tick();
+    const obsSellB = obsEngine.store.listTrackingCowOrders('observe').find(o => o.side === 'sell_apx' && o.positionId === obsPosB);
+    assert.ok(obsSellB, 'STRC 恢复后 unwinding 持仓应自动续挂卖单');
+    assert.equal(obsSellB.anchorCrAtCreate, 0.9405);
+    assert.ok(Math.abs(obsSellB.limitPriceUsd - 0.915612) < 1e-4, `unwinding 盘口回落应按保守锚底线 0.915612 托底，实际 ${obsSellB.limitPriceUsd}`);
+  } finally {
+    await obsEngine.drain();
+    rmSync(obsDir, { recursive: true, force: true });
+  }
+
+  // ---- 2) 实盘 EOA 模式：边界 A / B（含 Hyperliquid 隔离与异步在途竞态）/ C / D ----
+  const liveDir = mkdtempSync(join(tmpdir(), 'apyx-exit-anchor-live-'));
+  now = 1_800_000_000_000;
+  snap = makeSnapshot({
+    now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+  });
+  const cow = makeFakeCow();
+  const bnState = { now: () => now, bid: '93.70', ask: '93.80', shortQty: '4.0' };
+  const fakeBn = makeFakeBinance(bnState);
+  let quoteMode: 'normal' | 'throw' | 'stale' = 'normal';
+  let onQuoteAfterFirstInTick: (() => void) | null = null;
+  const origQuote = fakeBn.connector.quote.bind(fakeBn.connector);
+  fakeBn.connector.quote = async (symbol, opts) => {
+    if (quoteMode === 'throw') throw new VenueError('read-failed', 'binance quote down');
+    const q = await origQuote(symbol, opts);
+    if (quoteMode === 'stale') {
+      return { ...q, sourceTime: now - 60_000, receivedAt: now - 60_000 };
+    }
+    if (onQuoteAfterFirstInTick) {
+      const hook = onQuoteAfterFirstInTick;
+      onQuoteAfterFirstInTick = null;
+      hook();
+    }
+    return q;
+  };
+
+  const liveRpc = makeFakeRpc({
+    usdcBal: 10_000_000_000n,
+    usdcAllow: 10_000_000_000n,
+    apxBal: 2000n * 10n ** 18n,
+    apxAllow: 10_000n * 10n ** 18n,
+  });
+
+  const liveLogs: string[] = [];
+  const liveEngine = new ApyxExecEngine({
+    dataDir: liveDir,
+    getMonitorSnapshot: () => snap,
+    binance: fakeBn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => liveRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: line => { liveLogs.push(line); },
+  });
+
+  try {
+    await liveEngine.setupWallet({ mode: 'eoa', privateKey: TEST_PK });
+    const posA = 'live-pos-anchor-a';
+    liveEngine.store.insertPosition({
+      id: posA, mode: 'live', walletMode: 'eoa', vaultAddress: null, tradingAddress: TEST_ADDR,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    await liveEngine.start({
+      requestId: 'live-anchor-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    // 边界 A（实盘）：休市且 Binance STRC=93.75 -> anchorCr=0.9405，curveSell=0.922 触发并挂出 0.920617 卖单
+    await liveEngine.tick();
+    const liveSellA = liveEngine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posA);
+    assert.ok(liveSellA, '实盘休市 STRC 下跌触达回归目标时应挂出 CoW 退出卖单');
+    assert.equal(liveSellA.anchorCrAtCreate, 0.9405, '实盘退出卖单必须记录保守锚 0.9405');
+    assert.ok(Math.abs(liveSellA.limitPriceUsd - 0.920617) < 1e-4, `实盘卖价应为 0.920617 而非 0.9638，实际 ${liveSellA.limitPriceUsd}`);
+
+    // 标记 posA 已关闭，测试边界 B（实盘休市 Binance 故障、监控 Hyperliquid 新鲜仍必须 fail-closed）
+    liveEngine.store.updateCowOrder({ ...liveSellA, status: 'canceled', updatedAt: now });
+    liveEngine.store.updatePosition({ ...liveEngine.store.getPosition(posA)!, status: 'closed', closedAt: now });
+    const posB = 'live-pos-anchor-b';
+    liveEngine.store.insertPosition({
+      id: posB, mode: 'live', walletMode: 'eoa', vaultAddress: null, tradingAddress: TEST_ADDR,
+      status: 'unwinding', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    quoteMode = 'throw';
+    now += 5_000;
+    // 监控快照带有看似新鲜的公开/Hyperliquid STRC=93.75，但实盘严禁采信
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    await liveEngine.tick();
+    assert.equal(
+      liveEngine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posB).length,
+      0,
+      '实盘休市 Binance 盘口不可用时严禁回落监控公开报价，unwinding 非紧急卖单必须 fail-closed',
+    );
+
+    // 边界 B（liveEstimatedCr 跌破 minCappedCr=0.85）：STRC=80 -> liveEstimatedCr=0.8316 < 0.85 -> fail-closed
+    quoteMode = 'normal';
+    bnState.bid = '79.95';
+    bnState.ask = '80.05';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 80, curveSell: 0.82, curveBuy: 0.822,
+    });
+    await liveEngine.tick();
+    assert.equal(
+      liveEngine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posB).length,
+      0,
+      '保守实时锚跌破 minCappedCr 时非紧急退出必须 fail-closed 拒挂',
+    );
+
+    // 边界 B（异步在途竞态 1 — L091/L100）：sampleStrcPrice + evaluateExitPositions 判定达标，但进入互斥块复读 STRC 盘口时已过期
+    liveEngine.store.updatePosition({ ...liveEngine.store.getPosition(posB)!, status: 'hedged', updatedAt: now });
+    bnState.bid = '93.70';
+    bnState.ask = '93.80';
+    quoteMode = 'normal';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    let race1Triggered = false;
+    onQuoteAfterFirstInTick = () => { race1Triggered = true; quoteMode = 'stale'; };
+    await liveEngine.tick();
+    assert.equal(race1Triggered, true, '竞态 1 钩子必须在首轮采样返回新鲜 STRC 后触发');
+    assert.equal(
+      liveEngine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posB).length,
+      0,
+      '互斥块内复读 Binance STRC 盘口已过期时须 fail-closed 中止非紧急挂单',
+    );
+    assert.equal(liveEngine.store.getPosition(posB)?.status, 'hedged', '在途锚失效拒挂后持仓状态须保持 hedged');
+    assert.ok(liveLogs.some(l => l.includes('Binance STRCUSDT 实时盘口过期或不可用')), '在途 STRC 盘口失效须记录清晰失败日志');
+
+    // 边界 B（异步在途竞态 2 — L091/L100）：evaluateExitPositions 达标后互斥块复读时 STRC 迅速反弹至 100，最新比率 0.922/0.99=0.931 < 0.975 -> 放弃翻转 unwinding
+    quoteMode = 'normal';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    let race2Triggered = false;
+    onQuoteAfterFirstInTick = () => { race2Triggered = true; bnState.bid = '99.95'; bnState.ask = '100.05'; };
+    await liveEngine.tick();
+    assert.equal(race2Triggered, true, '竞态 2 钩子必须在首轮采样返回新鲜 STRC 后触发');
+    assert.equal(
+      liveEngine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posB).length,
+      0,
+      '异步刷新后 STRC 反弹导致最新比率跌回目标下方时，hedged 持仓不得误挂卖单',
+    );
+    assert.equal(liveEngine.store.getPosition(posB)?.status, 'hedged');
+
+    // 边界 C：STRC 盘外上涨（106.0 -> liveEstimatedCr=1.0 > cappedCr=0.99），触发与底线均封顶 cappedCr=0.99
+    bnState.bid = '105.95';
+    bnState.ask = '106.05';
+    now += 5_000;
+    // 0.960 / 0.99 = 0.9697 < 0.975 -> 不触发
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 106, curveSell: 0.96, curveBuy: 0.962,
+    });
+    await liveEngine.tick();
+    assert.equal(
+      liveEngine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posB).length,
+      0,
+      'STRC 盘外上涨但 curveSell/cappedCr 未达 0.975 时不触发退出',
+    );
+    // 0.970 / 0.99 = 0.9798 >= 0.975 -> 触发且 anchorCrAtCreate === 0.99
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 106, curveSell: 0.97, curveBuy: 0.972,
+    });
+    await liveEngine.tick();
+    const liveSellC = liveEngine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posB);
+    assert.ok(liveSellC, 'STRC 盘外上涨且达标时应按 cappedCr=0.99 挂单');
+    assert.equal(liveSellC.anchorCrAtCreate, 0.99);
+    assert.ok(Math.abs(liveSellC.limitPriceUsd - 0.968545) < 1e-4);
+
+    // 边界 D1：超时强平（urgent=true）即使休市且 Binance 盘口不可用也跳过目标底线并按 >=60 bps 让利挂单
+    liveEngine.store.updateCowOrder({ ...liveSellC, status: 'canceled', updatedAt: now });
+    liveEngine.store.updatePosition({ ...liveEngine.store.getPosition(posB)!, status: 'closed', closedAt: now });
+    const posTimeout = 'live-pos-anchor-timeout';
+    liveEngine.store.insertPosition({
+      id: posTimeout, mode: 'live', walletMode: 'eoa', vaultAddress: null, tradingAddress: TEST_ADDR,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 73 * 3_600_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    quoteMode = 'throw';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: null, curveSell: 0.9, curveBuy: 0.902,
+    });
+    await liveEngine.tick();
+    const sellTimeout = liveEngine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posTimeout);
+    assert.ok(sellTimeout, '超期强平（urgent=true）即使休市缺 STRC 也必须跳过目标底线正常挂出卖单');
+    assert.ok(Math.abs(sellTimeout.limitPriceUsd - 0.8946) < 1e-4, `超时强平应按 60 bps 让利至 0.8946，实际 ${sellTimeout.limitPriceUsd}`);
+    assert.equal(sellTimeout.anchorCrAtCreate, 0.99);
+
+    // 边界 D2：手动平仓（urgent=true）跳过底线按 60 bps 让利，同时在 STRC 新鲜时记录真实保守锚 0.9405
+    const posManual = 'live-pos-anchor-manual';
+    liveEngine.store.insertPosition({
+      id: posManual, mode: 'live', walletMode: 'eoa', vaultAddress: null, tradingAddress: TEST_ADDR,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    quoteMode = 'normal';
+    bnState.bid = '93.70';
+    bnState.ask = '93.80';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.9, curveBuy: 0.902,
+    });
+    await liveEngine.unwindPosition({ requestId: 'manual-urgent-anchor', positionId: posManual }, 's1');
+    const sellManual = liveEngine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posManual);
+    assert.ok(sellManual, '手动平仓（urgent=true）应成功挂出退出卖单');
+    assert.ok(Math.abs(sellManual.limitPriceUsd - 0.8946) < 1e-4, `手动平仓应按 60 bps 让利至 0.8946，实际 ${sellManual.limitPriceUsd}`);
+    assert.equal(sellManual.anchorCrAtCreate, 0.9405, '手动平仓在保守锚有效时应记录实时保守锚 0.9405');
+  } finally {
+    await liveEngine.drain();
+    rmSync(liveDir, { recursive: true, force: true });
+  }
+});
+
+test('自动退出卖单保守定价锚（Vault 合约模式）：实时锚低于链上 CR 时高于护栏正常挂单验签，低于护栏继续报 vault_min_sell_blocked', async () => {
+  const OWNER_PK = '0x5555555555555555555555555555555555555555555555555555555555555555';
+  const OP_PK = '0x3333333333333333333333333333333333333333333333333333333333333333';
+  const OWNER_ADDR = new Wallet(OWNER_PK).address.toLowerCase();
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+
+  let nowSec = 1_800_000_000;
+  let now = nowSec * 1000;
+  // Vault 护栏：oracleCr = 0.99，minSellCrRatioBps = 9500，ownerMinSellPrice = 0.94 -> effectiveMinSell = max(0.94, 0.9405) = 0.9405
+  const world = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR,
+    operatorAddr: OP_ADDR,
+    nowSec,
+    cr1e8: 99_000_000n,
+    guardConfig: {
+      ...DEFAULT_VAULT_GUARD_CONFIG,
+      allowSellOrders: true,
+      minSellCrRatioBps: 9500,
+      ownerMinSellPrice: 94_000_000n,
+    },
+  });
+  await world.mintApxToVault(2000n * 10n ** 18n);
+
+  const cow = makeFakeCow();
+  // 场景 E1：休市 STRC 跌至 98.0 -> anchorCr = 0.99 * (1 - 0.8 * 0.02) = 0.97416；
+  // curveSell = 0.952 -> 0.952 / 0.97416 = 0.97725 >= 0.975 -> 新口径卖价 0.950572（< 旧口径 0.9638，且 >= Vault 护栏 0.9405）
+  const bnState = { now: () => now, bid: '97.95', ask: '98.05', shortQty: '4.0' };
+  const bn = makeFakeBinance(bnState);
+  let snap = makeSnapshot({
+    now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 98, curveSell: 0.952, curveBuy: 0.954,
+  });
+
+  const logs: string[] = [];
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-exit-anchor-vault-'));
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => world.rpc,
+    now: () => now,
+    sleep: async () => {},
+    log: line => { logs.push(line); },
+  });
+
+  try {
+    await engine.setupWallet({ mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: world.vaultAddress, expectedOwner: OWNER_ADDR });
+    await engine.recoverOnBoot(new AbortController().signal);
+    const posVaultOk = 'vault-pos-anchor-ok';
+    engine.store.insertPosition({
+      id: posVaultOk, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    await engine.start({
+      requestId: 'vault-anchor-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    await engine.tick();
+    const sellOk = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posVaultOk);
+    assert.ok(sellOk, 'Vault 实时锚低于链上 CR 但卖价高于合约 effectiveMinSell 时应正常挂单');
+    assert.equal(sellOk.signingScheme, 'eip1271');
+    assert.equal(sellOk.anchorCrAtCreate, 0.97416, 'Vault 退出卖单须记录实际生效保守锚 0.97416');
+    assert.ok(Math.abs(sellOk.limitPriceUsd - 0.950572) < 1e-4, `Vault 退出卖价应为 0.950572 而非旧口径 0.9638，实际 ${sellOk.limitPriceUsd}`);
+
+    // 验证真实 @ethereumjs/vm 合约 isValidSignature 放行该卖单
+    const signedForCheck = signVaultCowOrder({
+      sellToken: APYX_CONTRACTS.apxUsd,
+      buyToken: APYX_CONTRACTS.usdc,
+      receiver: world.vaultAddress,
+      sellAmount: BigInt(sellOk.sellAmountRaw),
+      buyAmount: BigInt(sellOk.buyAmountRaw),
+      validTo: sellOk.validTo,
+    }, { vaultAddress: world.vaultAddress, operatorPrivateKey: OP_PK, orderEpoch: BigInt(sellOk.vaultEpoch!), nowSec });
+    assert.equal(await world.verifyOrderOnVault({
+      sellToken: APYX_CONTRACTS.apxUsd,
+      buyToken: APYX_CONTRACTS.usdc,
+      receiver: world.vaultAddress,
+      sellAmount: BigInt(sellOk.sellAmountRaw),
+      buyAmount: BigInt(sellOk.buyAmountRaw),
+      validTo: sellOk.validTo,
+      signature: signedForCheck.signature,
+    }, nowSec), true, '高于合约 effectiveMinSell 的保守锚卖单须通过链上 ApyxCowVault.isValidSignature');
+
+    // 场景 E2：休市 STRC 进一步跌至 92.0 -> anchorCr = 0.92664，curveSell = 0.910 -> 新口径卖价 0.908635 < Vault 护栏 0.9405 -> 正确报 vault_min_sell_blocked
+    const posVaultBlocked = 'vault-pos-anchor-blocked';
+    engine.store.insertPosition({
+      id: posVaultBlocked, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
+      status: 'hedged', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    });
+    bnState.bid = '91.95';
+    bnState.ask = '92.05';
+    now += 10_000;
+    nowSec = Math.floor(now / 1000);
+    await world.updateOracleCr(99_000_000n, nowSec);
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 92, curveSell: 0.91, curveBuy: 0.912,
+    });
+    await engine.tick();
+    assert.equal(
+      engine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posVaultBlocked).length,
+      0,
+      '退出卖价低于 Vault 合约 effectiveMinSell 时必须被拦截，不得挂单',
+    );
+    assert.equal(engine.store.getPosition(posVaultBlocked)?.status, 'hedged', '被 Vault 最低卖价拦截后持仓须保持 hedged');
+    assert.ok(logs.some(l => l.includes('低于 Vault 最低卖价保护线')), '自动退出触发 Vault 保护拦截须记录清晰日志');
+
+    // 手动触发同一仓位退出，同样准确抛出 vault_min_sell_blocked（ContractError code）
+    await assert.rejects(
+      engine.unwindPosition({ requestId: 'vault-min-sell-err', positionId: posVaultBlocked }, 's1'),
+      (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'vault_min_sell_blocked',
+    );
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 复核回归（P1 & P2）：盘中 cappedCrOffHours=false 实盘 Binance 故障 fail-closed、并行刷新与 urgent 短超时回落 lastBook', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-exit-p1p2-'));
+  let now = 1_800_000_000_000;
+  let snap = makeSnapshot({
+    now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 99, curveSell: 0.97, curveBuy: 0.972,
+  });
+  const cow = makeFakeCow();
+  const bnState = { now: () => now, bid: '93.70', ask: '93.80', shortQty: '4.0' };
+  const fakeBn = makeFakeBinance(bnState);
+
+  let quoteMode: 'normal' | 'throw' | 'stale' | 'hang_until_abort' = 'normal';
+  let onQuoteAfterFirstInTick: (() => void) | null = null;
+  let onQuoteEnter: (() => void) | null = null;
+  let lastQuoteAborted = false;
+  const origQuote = fakeBn.connector.quote.bind(fakeBn.connector);
+  fakeBn.connector.quote = async (symbol, opts) => {
+    onQuoteEnter?.();
+    if (quoteMode === 'throw') throw new VenueError('read-failed', 'binance quote down');
+    if (quoteMode === 'hang_until_abort') {
+      lastQuoteAborted = false;
+      return await new Promise<Quote>((_resolve, reject) => {
+        const sig = opts?.signal;
+        if (sig?.aborted) {
+          lastQuoteAborted = true;
+          reject(new Error('aborted'));
+          return;
+        }
+        sig?.addEventListener('abort', () => {
+          lastQuoteAborted = true;
+          reject(new Error('aborted'));
+        }, { once: true });
+      });
+    }
+    const q = await origQuote(symbol, opts);
+    if (quoteMode === 'stale') {
+      return { ...q, sourceTime: now - 60_000, receivedAt: now - 60_000 };
+    }
+    if (onQuoteAfterFirstInTick) {
+      const hook = onQuoteAfterFirstInTick;
+      onQuoteAfterFirstInTick = null;
+      hook();
+    }
+    return q;
+  };
+
+  let rpcBatchHook: (() => Promise<void>) | null = null;
+  const baseRpc = makeFakeRpc({
+    usdcBal: 10_000_000_000n,
+    usdcAllow: 10_000_000_000n,
+    apxBal: 5000n * 10n ** 18n,
+    apxAllow: 10_000n * 10n ** 18n,
+  });
+  const rpc: RpcClient = {
+    async request(method, params) {
+      return baseRpc.request(method, params);
+    },
+    async batch(calls) {
+      if (rpcBatchHook) {
+        const h = rpcBatchHook;
+        rpcBatchHook = null;
+        await h();
+      }
+      return baseRpc.batch(calls);
+    },
+  };
+
+  const logs: string[] = [];
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: fakeBn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => rpc,
+    now: () => now,
+    sleep: async () => {},
+    urgentStrcTimeoutMs: 40,
+    log: line => { logs.push(line); },
+  });
+
+  try {
+    await engine.setupWallet({ mode: 'eoa', privateKey: TEST_PK });
+    const posHedged = 'live-p1-hedged';
+    const posUnwinding = 'live-p1-unwinding';
+    const basePos = {
+      mode: 'live' as const, walletMode: 'eoa' as const, vaultAddress: null, tradingAddress: TEST_ADDR,
+      apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+      entryUsdcRaw: '430000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99, hedgeRatio: 0.8, targetStrcQty: '4.0',
+      hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100.00', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.2, realizedPnlUsd: null, openedAt: now - 60_000, closedAt: null, updatedAt: now, attentionReason: null,
+    };
+    engine.store.insertPosition({ ...basePos, id: posHedged, status: 'hedged' });
+    await engine.start({
+      requestId: 'p1p2-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    // ---- P1-A：盘中（cappedCrOffHours=false）hedged 达标但 Binance 报错 -> 必须 fail-closed 拒挂（0 单） ----
+    quoteMode = 'throw';
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 99, curveSell: 0.97, curveBuy: 0.972,
+    });
+    await engine.tick();
+    assert.equal(
+      engine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posHedged).length,
+      0,
+      '美股盘中 cappedCrOffHours=false 时 Binance STRC 报错仍须 fail-closed 拒绝挂出非紧急退出卖单',
+    );
+    assert.equal(engine.store.getPosition(posHedged)?.status, 'hedged');
+
+    // ---- P1-B：盘中（cappedCrOffHours=false）unwinding 持仓遇 Binance 盘口过期 -> 必须 fail-closed（不得退回 cappedCr=0.99 挂 0.9638） ----
+    engine.store.insertPosition({ ...basePos, id: posUnwinding, status: 'unwinding' });
+    quoteMode = 'stale';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    await engine.tick();
+    assert.equal(
+      engine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posUnwinding).length,
+      0,
+      '美股盘中 cappedCrOffHours=false 时 Binance 盘口过期，unwinding 续挂须 fail-closed 拒挂，不得静默退回 cappedCr',
+    );
+
+    // ---- P1-C：盘中（cappedCrOffHours=false）异步竞态：evaluateExitPositions 时新鲜，进互斥块复读时过期 -> 互斥块内拦截并记日志 ----
+    engine.store.updatePosition({ ...engine.store.getPosition(posUnwinding)!, status: 'closed', closedAt: now });
+    quoteMode = 'normal';
+    bnState.bid = '93.70';
+    bnState.ask = '93.80';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.922, curveBuy: 0.924,
+    });
+    let p1RaceHooked = false;
+    onQuoteAfterFirstInTick = () => { p1RaceHooked = true; quoteMode = 'stale'; };
+    await engine.tick();
+    assert.equal(p1RaceHooked, true);
+    assert.equal(
+      engine.store.listTrackingCowOrders('live').filter(o => o.side === 'sell_apx' && o.positionId === posHedged).length,
+      0,
+      '盘中异步复读 Binance STRC 盘口过期时须在互斥块内 fail-closed 拒挂',
+    );
+    assert.equal(engine.store.getPosition(posHedged)?.status, 'hedged');
+    assert.ok(logs.some(l => l.includes('Binance STRCUSDT 实时盘口过期或不可用')));
+
+    // ---- P1-D：盘中（cappedCrOffHours=false）+ Binance 故障下，超时强平（urgent=true）不受非紧急门禁阻断（L084） ----
+    const posTimeout = 'live-p1-timeout';
+    engine.store.insertPosition({ ...basePos, id: posTimeout, status: 'hedged', openedAt: now - 73 * 3_600_000 });
+    quoteMode = 'throw';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: null, curveSell: 0.9, curveBuy: 0.902,
+    });
+    await engine.tick();
+    const sellTimeout = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posTimeout);
+    assert.ok(sellTimeout, '盘中 Binance 故障时超时强平（urgent=true）必须正常挂出');
+    assert.ok(Math.abs(sellTimeout.limitPriceUsd - 0.8946) < 1e-4);
+
+    // ---- P2-A：实盘分支中 refreshWalletOnchainState 与 readFreshStrcBook 必须真正并行执行（而非串行） ----
+    quoteMode = 'normal';
+    bnState.bid = '93.70';
+    bnState.ask = '93.80';
+    now += 5_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.9, curveBuy: 0.902,
+    });
+    let rpcInFlight = false;
+    let quoteEnteredDuringRpc = false;
+    let resolveQuoteWait!: () => void;
+    const quoteEnteredP = new Promise<'quote'>(resolve => {
+      resolveQuoteWait = () => resolve('quote');
+    });
+    onQuoteEnter = () => {
+      if (rpcInFlight) quoteEnteredDuringRpc = true;
+      resolveQuoteWait();
+    };
+    let raceWinner: 'quote' | 'timeout' | null = null;
+    rpcBatchHook = async () => {
+      // 若为串行执行，rpcBatch 退出前 quote 永远不会进入，rpcInFlight 已置 false 且 raceWinner 为 'timeout'
+      rpcInFlight = true;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const timeoutP = new Promise<'timeout'>(resolve => {
+          timer = setTimeout(() => resolve('timeout'), 300);
+        });
+        raceWinner = await Promise.race([quoteEnteredP, timeoutP]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        rpcInFlight = false;
+      }
+    };
+    await engine.unwindPosition({ requestId: 'p2-parallel-check', positionId: posHedged }, 's1');
+    onQuoteEnter = null;
+    assert.equal(raceWinner, 'quote', 'refreshWalletOnchainState 在途期间应收到并行 quote 进入信号而非等待超时');
+    assert.equal(quoteEnteredDuringRpc, true, '实盘退出中 refreshWalletOnchainState 与 readFreshStrcBook 必须并行执行');
+    const sellParallel = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posHedged);
+    assert.ok(sellParallel);
+    assert.equal(sellParallel.anchorCrAtCreate, 0.9405, '并行为 hedger 刷新并写入新鲜 93.75 盘口 -> anchorCrAtCreate=0.9405');
+
+    // ---- P2-B：urgent=true 遇 Binance 黑洞挂起 -> 经 anySignal 短超时主动中止，且回落新鲜 lastBook()（3s 前 93.75 -> 0.9405） ----
+    const posUrgentFreshFallback = 'live-p2-urgent-fresh';
+    engine.store.insertPosition({ ...basePos, id: posUrgentFreshFallback, status: 'hedged' });
+    now += 3_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.9, curveBuy: 0.902,
+    });
+    quoteMode = 'hang_until_abort';
+    const t0 = Date.now();
+    await engine.unwindPosition({ requestId: 'p2-urgent-fresh-fallback', positionId: posUrgentFreshFallback }, 's1');
+    const elapsedFresh = Date.now() - t0;
+    assert.equal(lastQuoteAborted, true, 'urgent 短超时必须经 anySignal 主动中止挂起的 Binance 请求');
+    assert.ok(elapsedFresh < 1_000, `urgent 遇 Binance 黑洞应在短超时内返回，实际耗时 ${elapsedFresh}ms`);
+    const sellFreshFallback = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posUrgentFreshFallback);
+    assert.ok(sellFreshFallback);
+    assert.ok(Math.abs(sellFreshFallback.limitPriceUsd - 0.8946) < 1e-4);
+    assert.equal(sellFreshFallback.anchorCrAtCreate, 0.9405, 'urgent 超时回落仍在有效期内的 lastBook() 时应记录 0.9405');
+
+    // ---- P2-C：urgent=true 超时且 lastBook() 已过期（28s > maxStrcStaleSec=20s） -> 拒绝陈旧缓存，回退至 cappedCr=0.99 ----
+    const posUrgentStaleFallback = 'live-p2-urgent-stale';
+    engine.store.insertPosition({ ...basePos, id: posUrgentStaleFallback, status: 'hedged' });
+    now += 25_000;
+    snap = makeSnapshot({
+      now, cappedCr: 0.99, cappedCrOffHours: false, strcOracleUsd: 100, strcMark: 93.75, curveSell: 0.9, curveBuy: 0.902,
+    });
+    quoteMode = 'hang_until_abort';
+    await engine.unwindPosition({ requestId: 'p2-urgent-stale-fallback', positionId: posUrgentStaleFallback }, 's1');
+    assert.equal(lastQuoteAborted, true);
+    const sellStaleFallback = engine.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posUrgentStaleFallback);
+    assert.ok(sellStaleFallback);
+    assert.equal(sellStaleFallback.anchorCrAtCreate, 0.99, '已过期的 lastBook() 须被新鲜度复核淘汰，anchorCrAtCreate 回退至 cappedCr=0.99');
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

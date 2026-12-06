@@ -301,6 +301,110 @@ export function computeConservativeAnchor(input: {
   };
 }
 
+export interface ExitSellPricingInput {
+  curveSellPrice: number | null;
+  urgent: boolean;
+  exitTargetRatio: number;
+  exitDiscountBps: number;
+  anchor: ConservativeAnchorResult;
+  fallbackAnchorCr: number;
+}
+
+export type ExitSellPricingResult =
+  | {
+    ok: true;
+    sellLimitPrice: number;
+    floorTarget: number | null;
+    anchorCrAtCreate: number;
+  }
+  | {
+    ok: false;
+    code: 'spot_unavailable' | 'anchor_unavailable';
+    reason: string;
+  };
+
+function positiveFinite(value: number | null | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * 退出卖单定价与底线保护（与 evaluateExitPositions 触发口径 100% 同源）：
+ * - 非紧急退场（urgent=false）：必须存在有效保守锚 anchor.ok && anchor.anchorCr > 0，否则按 fail-closed 拒挂
+ *   （避免休市缺 STRC、预言机缺值或跌破 minCappedCr 时既不无底线贱卖，也不按过高链上 cappedCr 陷入 180s 死循环）；
+ *   底线 floorTarget = anchor.anchorCr * exitTargetRatio * (1 - exitDiscountBps / 10_000)，
+ *   anchorCrAtCreate 严格记录实际生效的 anchor.anchorCr。
+ * - 紧急退场（urgent=true，含超时强平与手动平仓）：跳过目标底线，保持 Math.max(exitDiscountBps, 60) 让利语义不变；
+ *   anchorCrAtCreate 优先记录当前保守锚或实时保守估值，缺值时回退链上 cappedCr / 建仓锚。
+ */
+export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPricingResult {
+  const { curveSellPrice, urgent, exitTargetRatio, exitDiscountBps, anchor, fallbackAnchorCr } = input;
+  if (!positiveFinite(curveSellPrice)) {
+    return {
+      ok: false,
+      code: 'spot_unavailable',
+      reason: '缺少新鲜 Curve apxUSD/USDC 卖出现价，拒绝回退低价挂单',
+    };
+  }
+  if (!Number.isFinite(exitDiscountBps) || exitDiscountBps < 0 || exitDiscountBps >= 10_000) {
+    return {
+      ok: false,
+      code: 'anchor_unavailable',
+      reason: '退出卖单让利参数无效',
+    };
+  }
+
+  if (urgent) {
+    const discountBps = Math.max(exitDiscountBps, 60);
+    const rawLimit = curveSellPrice * (1 - discountBps / 10_000);
+    const sellLimitPrice = Math.round(Math.max(0.5, Math.min(1.05, rawLimit)) * 1e6) / 1e6;
+    let anchorCrAtCreate: number;
+    if (anchor.ok && positiveFinite(anchor.anchorCr)) {
+      anchorCrAtCreate = anchor.anchorCr;
+    } else if (positiveFinite(anchor.cappedCr) && positiveFinite(anchor.liveEstimatedCr)) {
+      anchorCrAtCreate = Math.round(Math.min(anchor.cappedCr, anchor.liveEstimatedCr) * 1e6) / 1e6;
+    } else if (positiveFinite(anchor.cappedCr)) {
+      anchorCrAtCreate = anchor.cappedCr;
+    } else if (positiveFinite(fallbackAnchorCr)) {
+      anchorCrAtCreate = fallbackAnchorCr;
+    } else {
+      anchorCrAtCreate = 0;
+    }
+    return {
+      ok: true,
+      sellLimitPrice,
+      floorTarget: null,
+      anchorCrAtCreate,
+    };
+  }
+
+  if (!Number.isFinite(exitTargetRatio) || exitTargetRatio <= 0) {
+    return {
+      ok: false,
+      code: 'anchor_unavailable',
+      reason: '回归退出目标比率参数无效',
+    };
+  }
+  if (!anchor.ok || !positiveFinite(anchor.anchorCr)) {
+    return {
+      ok: false,
+      code: 'anchor_unavailable',
+      reason: anchor.reason
+        ? `保守定价锚不可用（${anchor.reason}），按 fail-closed 暂停挂出非紧急退出卖单`
+        : '保守定价锚不可用，按 fail-closed 暂停挂出非紧急退出卖单',
+    };
+  }
+
+  const floorTarget = anchor.anchorCr * exitTargetRatio * (1 - exitDiscountBps / 10_000);
+  const rawLimit = Math.max(curveSellPrice * (1 - exitDiscountBps / 10_000), floorTarget);
+  const sellLimitPrice = Math.round(Math.max(0.5, Math.min(1.05, rawLimit)) * 1e6) / 1e6;
+  return {
+    ok: true,
+    sellLimitPrice,
+    floorTarget,
+    anchorCrAtCreate: anchor.anchorCr,
+  };
+}
+
 const PRICE_SCALE = 100_000_000n; // 1e8 精确价格标度
 const DEC_DIFF_SCALE = 10n ** BigInt(APYX_DECIMALS.apxUsd - APYX_DECIMALS.usdc); // 1e12
 

@@ -104,7 +104,7 @@
   - CoW 主网 OrderBook API：`https://api.cow.fi/mainnet`（`POST /api/v1/orders`、`DELETE /api/v1/orders`、`GET /api/v1/orders/{uid}`、`GET /api/v1/account/{owner}/orders`）
 - **保守实时定价锚**：
   - 官方 Chainlink `Capped CR` 为上限；当同时存在新鲜 STRC 永续现价与 Chainlink `STRC/USD` 基价时，折算 `liveEstimatedCr = clamp(cappedCr × (1 + β × (STRC_perp / STRC_oracle - 1)), 0, 1.0)`（$\beta = 0.80$），**实盘挂单定价锚取 `min(cappedCr, liveEstimatedCr)`**——盘中或休市 STRC 下跌时立即下调挂单买价防被逆向成交，且绝不高于官方 `Capped CR`、绝不跟随 Curve 盘口追高。
-  - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单并撤销活动开仓单。
+  - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单、撤销活动开仓单并按 fail-closed 暂停挂出非紧急自动退出卖单（详见 §8.7）。
 - **三档梯度买单与短有效期滚动重挂**：
   - 默认三档脱锚折价：**`-8.0%` / `-10.0%` / `-12.0%`**（所有买单折价下限硬约束 `>= 8.0%` 相对实时锚），默认单档保守起步 **`500 / 1,000 / 1,500 USDC`**、总在途+持仓硬上限 **`3,000 USDC`**（均可在页面调大或调整档位）。
   - 所有订单强制 `kind = 'sell'`、`feeAmount = '0'`、`partiallyFillable = false`（Fill-or-Kill）、`sellTokenBalance = 'erc20'`、`buyTokenBalance = 'erc20'`、`receiver = operator`，`validTo` 默认 **180 秒**（可配 120–300 秒），距到期剩 45 秒或实时锚偏移超过 `repriceThresholdBps`（默认 35 bps）时链下零 Gas 撤单并经 30 秒结算保护窗核清后重挂，防止批拍卖竞态双成交。
@@ -223,3 +223,24 @@
   - `buildVaultOwnerCalldata` 扩展 `depositUsdc`（`USDC.transfer(vault, amountRaw)`，`ABI_SELECTORS.transfer = 0xa9059cbb`）、`withdrawToken(amount)`（支持 USDC 6 位 / apxUSD 18 位纯整数换算）与 `withdrawETH(amountEth)`（18 位纯整数换算），对未知 `guardConfig` 键与非字符串互斥金额字段严格 400 拦截。
 - **前端向导、浏览器钱包直签与 Safe JSON 导出**：详见 [frontend.md](frontend.md)《Apyx 代理金库一键部署向导与极简冷钱包操作台》及三轮独立审查记录 [2026-12-06-apyx-vault-one-click-deploy.md](reviews/2026-12-06-apyx-vault-one-click-deploy.md)。
 - **回滚**：`sudo bash install.sh --version v0.195.0`（零数据库/配置迁移，既有 `apyx-wallet.json` 完全兼容，`apyx-vault-setup.json` 与 `apyx-vault-known.json` 会被旧版安全忽略）。
+
+### 8.7 自动退出卖单保守定价锚口径修复（R3，回滚版本 v0.196.0）
+
+- **风险定级**：**R3（高风险）** — 涉及以太坊主网 CoW Swap 自动退出卖单底线定价与非紧急/紧急退场发送条件。
+- **用户可见变化**：
+  - 非紧急自动退出卖单（`urgent=false`，含首次触达回归目标与 `unwinding` 续挂）的价格底线 `floorTarget = anchor.anchorCr × exitTargetRatio × (1 − exitDiscountBps / 10_000)` 与记录的 `anchorCrAtCreate`（观察与实盘模式一致）统一采用与触发判定（`evaluateExitPositions`）100% 同源的保守实时锚 `anchor.anchorCr = min(cappedCr, liveEstimatedCr)`：美股休市或 Chainlink 滞后且 STRC 下跌时可按同口径挂出可成交卖单，不再按过高的链上 `cappedCr` 陷入 180 秒重挂死循环；STRC 盘外上涨时保守锚仍封顶于链上 `cappedCr`。
+  - 紧急退场（`urgent=true`，含 `maxHoldHours` 超时强平与手动平仓）保持跳过目标底线与 `Math.max(exitDiscountBps, 60)` 让利语义不变；`anchorCrAtCreate` 记录当前保守锚或实时保守估值（缺值时回退链上 `cappedCr` / 建仓锚）。
+  - Vault（`eip1271`）合约模式保持零合约变更：实时锚低于链上 `cappedCr` 时，只要退出卖价仍高于合约 `effectiveMinSell` 即可正常挂单并通过 `isValidSignature`，低于合约保护线时继续返回 `vault_min_sell_blocked`。
+- **影响面**：
+  - 修改后端与测试文档：`src/apyx/exec-types.ts`（新增纯函数 `computeExitSellPricing`）、`src/apyx/exec-engine.ts`（新增 `readFreshStrcBook`/`resolveFreshStrcPrice`，在 `evaluateExitPositions` 与 `submitExitSellOrderForPosition` 的 `enqueuePositionWork` 串行互斥块内并行刷新链上状态与 Binance STRC 盘口，按 L091/L100 同时间窗核验主网快照与 STRC 盘口，实盘严格仅采信 Binance 连接器盘口，且 `urgent=true` 绑定 2s `anySignal` 短超时防阻塞减险并在超时/失败时仅回落经新鲜度校验的 `lastBook()` 供审计记录）、`test/apyx-exec.test.ts`、`docs/apyx.md`。
+  - **明确不改**：`DEFAULT_APYX_EXEC_CONFIG.hedgeRatio` 默认值、`contracts/ApyxCowVault.sol`、`apyx-exec.sqlite` 表结构与版本、`apyx-wallet.json`、`config.json`、前端代码与部署脚本。
+- **失败处置与回滚**：
+  - **fail-closed 原则**：非紧急退出（`urgent=false`，含已处于 `unwinding` 的持仓）须同时满足两个条件，缺一即拒绝挂出非紧急卖单（既不无底线贱卖，也不按过期 `cappedCr` 循环挂单），保留持仓状态待恢复后自动续做：
+    1. 实盘模式（`pos.mode === 'live'`）无论美股盘中或休市（与 `cappedCrOffHours` 解耦）均强制要求 Binance `STRCUSDT` 连接器盘口新鲜（`strcLive.fresh === true`，严禁回落 Hyperliquid），与开仓买单门禁口径一致，避免对冲端故障期盲卖遗留裸空或盘中预言机滞后退回高 `cappedCr`；
+    2. 观察与实盘均要求保守锚有效（`anchor.ok && anchor.anchorCr !== null`，拦截休市缺/过期 STRC、链上 `cappedCr` 缺失及 `cappedCr`/`liveEstimatedCr` 跌破 `minCappedCr`）。
+    此外，异步刷新钱包与 STRC 盘口后若 `hedged` 持仓实时比率已回落至 `exitTargetRatio` 以下亦中止本次触发（L091/L100）。超时强平与手动平仓（`urgent=true`）严格遵守 L084 不受上述非紧急门禁阻断，并受 2s 短超时保护防 Binance 黑洞拖慢减险。
+  - **回滚版本**：**`v0.196.0`**（`sudo bash install.sh --version v0.196.0`）。本次零数据库、配置与合约变更，直接回退即可无损恢复 `v0.196.0`。
+- **本次不做**：
+  - 不修改 `hedgeRatio` 默认值（维持 `0.80`）；
+  - 不修改 `ApyxCowVault.sol` 链上 `effectiveMinSell` 护栏口径；
+  - 不新增数据库列、配置项或前端页面改动。

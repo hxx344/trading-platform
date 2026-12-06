@@ -20,6 +20,7 @@ import { ApyxExecStore } from './exec-store.ts';
 import {
   computeBuyOrderAmounts,
   computeConservativeAnchor,
+  computeExitSellPricing,
   computeSellOrderAmounts,
   computeStrcHedgeQty,
   computeVaultEffectiveMaxBuy1e8,
@@ -108,6 +109,7 @@ const COW_EXPIRE_CHAIN_GRACE_SEC = 60;
 const MAX_CONSECUTIVE_COW_ERRORS = 3;
 const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
+const URGENT_STRC_BOOK_TIMEOUT_MS = 2_000;
 const STRC_HISTORY_WINDOW_MS = 6 * 60_000;
 const WALLET_STATE_POLL_MS = 15_000;
 const L205_REFRESH_MS = 15_000;
@@ -140,6 +142,7 @@ export interface ApyxExecEngineDeps {
   onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
   log?: (line: string) => void;
   cancelGraceMs?: number;
+  urgentStrcTimeoutMs?: number;
 }
 
 export interface ApyxTierPreview {
@@ -323,6 +326,7 @@ export class ApyxExecEngine {
   private readonly onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
   private readonly log: (line: string) => void;
   private readonly cancelGraceMs: number;
+  private readonly urgentStrcTimeoutMs: number;
 
   // loopStopCtrl 中止周期轮询；ioStopCtrl 保持存活至 drain 完成，防止停机瞬间打断在途对冲或撤单
   private readonly loopStopCtrl = new AbortController();
@@ -399,6 +403,7 @@ export class ApyxExecEngine {
     this.onAlert = deps.onAlert;
     this.log = deps.log ?? (line => process.stderr.write(`[apyx-exec] ${line}\n`));
     this.cancelGraceMs = deps.cancelGraceMs ?? CANCEL_SETTLE_GRACE_MS;
+    this.urgentStrcTimeoutMs = deps.urgentStrcTimeoutMs ?? URGENT_STRC_BOOK_TIMEOUT_MS;
 
     this.cow = deps.cowClient ?? createCowClient({ fetchImpl: deps.fetchImpl });
     this.makeRpc = deps.createRpcClient ?? ((url, signal) => createEthMainnetRpc(url, { fetchImpl: deps.fetchImpl, signal }));
@@ -1955,7 +1960,7 @@ export class ApyxExecEngine {
 
     // 5. 仅在 running / paused 状态自动推进待退出或超时持仓（stopped / halted 绝不自动发实盘卖单）
     if ((this.status === 'running' || this.status === 'paused') && !this.draining) {
-      await this.evaluateExitPositions(snap, strcLive.price, signal);
+      await this.evaluateExitPositions(snap, strcLive.binanceBook, signal);
     }
 
     // 6. 若未处于 running，不挂新单；记录控制代次与会话编号防止与 pause/stop/emergencyCancel 竞态
@@ -2627,47 +2632,125 @@ export class ApyxExecEngine {
     }
   }
 
-  private async sampleStrcPrice(
-    snap: ApyxSnapshotView,
+  /**
+   * 读取 Binance 执行连接器新鲜 STRCUSDT 盘口（不写入急跌历史样本，供单轮采样与退出定价复用）：
+   * - 支持为 urgent 减险通道绑定短超时（使用 anySignal 遵守 L206，结束后同步清理定时器与转发链接，零泄漏）；
+   * - 仅在 fallbackLastBook=true（urgent 审计回退）时允许超时/失败回落 hedger.lastBook()，
+   *   仍由 resolveFreshStrcPrice 统一核验新鲜度；非紧急路径严禁使用缓存旧盘口。
+   */
+  private async readFreshStrcBook(
+    maxAgeMs: number,
     signal: AbortSignal,
-  ): Promise<{ price: number | null; source: string; fresh: boolean; ageMs: number | null }> {
-    const t = this.now();
-    const maxAgeMs = this.configState.config.maxStrcStaleSec * 1000;
+    options?: { timeoutMs?: number; fallbackLastBook?: boolean },
+  ): Promise<{ bid: string; ask: string; receivedAt: number } | null> {
+    if (!this.hedger.configured()) return null;
+    const timeoutMs = options?.timeoutMs;
+    const fallback = () => (options?.fallbackLastBook ? this.hedger.lastBook() : null);
+    if (timeoutMs === undefined) {
+      try {
+        return await this.hedger.readBook(signal, maxAgeMs);
+      } catch {
+        return fallback();
+      }
+    }
+    if (signal.aborted) return fallback();
+    const localCtrl = new AbortController();
+    const bookSignal = anySignal([signal, localCtrl.signal]);
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      const readPromise = this.hedger.readBook(bookSignal, maxAgeMs);
+      readPromise.catch(() => undefined);
+      const raceAbort = new Promise<null>(resolve => {
+        if (bookSignal.aborted) {
+          resolve(null);
+          return;
+        }
+        onAbort = () => resolve(null);
+        bookSignal.addEventListener('abort', onAbort, { once: true });
+        timeoutTimer = setTimeout(() => {
+          localCtrl.abort(new DOMException('urgent strc quote timeout', 'TimeoutError'));
+          resolve(null);
+        }, Math.max(0, timeoutMs));
+        timeoutTimer.unref?.();
+      });
+      const book = await Promise.race([readPromise, raceAbort]);
+      return book ?? fallback();
+    } catch {
+      return fallback();
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (onAbort) bookSignal.removeEventListener('abort', onAbort);
+      if (!localCtrl.signal.aborted) localCtrl.abort();
+    }
+  }
+
+  /**
+   * 在给定时刻 nowMs 按运行模式解析同时间窗新鲜 STRC 现价（L100）：
+   * - live 模式严守实盘铁律：仅采信 Binance 执行连接器新鲜盘口，绝不回落至监控公开报价（含 Hyperliquid）；
+   * - observe 模式优先采信新鲜 Binance 连接器盘口，缺失/过期时可回落至新鲜监控对照报价。
+   */
+  private resolveFreshStrcPrice(
+    mode: ApyxExecMode,
+    snap: ApyxSnapshotView,
+    binanceBook: { bid: string; ask: string; receivedAt: number } | null,
+    nowMs: number,
+    maxAgeMs: number,
+  ): { price: number | null; source: string; fresh: boolean; ageMs: number | null } {
     let price: number | null = null;
     let source = 'none';
     let updatedAt: number | null = null;
 
-    // 实盘强制优先读 Binance 执行连接器自身新鲜盘口；观察模式无 Binance 时可复用监控对照报价
-    if (this.hedger.configured()) {
-      try {
-        const book = await this.hedger.readBook(signal, maxAgeMs);
-        price = (Number(book.bid) + Number(book.ask)) / 2;
+    if (binanceBook) {
+      const mid = (Number(binanceBook.bid) + Number(binanceBook.ask)) / 2;
+      const bookAge = Math.max(0, nowMs - binanceBook.receivedAt);
+      if (Number.isFinite(mid) && mid > 0 && bookAge <= maxAgeMs) {
+        price = mid;
         source = 'binance_connector';
-        updatedAt = book.receivedAt;
-      } catch {
-        // 实盘模式下严禁拿 Hyperliquid 代替 Binance 对冲盘口新鲜度
-        if (this.mode === 'observe' && snap.strc.markPrice !== null && snap.sources.strc.ok && snap.sources.strc.at !== null) {
-          price = snap.strc.markPrice;
-          source = snap.strc.source;
-          updatedAt = snap.sources.strc.at;
-        }
+        updatedAt = binanceBook.receivedAt;
       }
-    } else if (snap.strc.markPrice !== null && snap.sources.strc.ok && snap.sources.strc.at !== null) {
+    }
+    if (
+      price === null
+      && mode === 'observe'
+      && snap.strc.markPrice !== null
+      && Number.isFinite(snap.strc.markPrice)
+      && snap.strc.markPrice > 0
+      && snap.sources.strc.ok
+      && snap.sources.strc.at !== null
+    ) {
       price = snap.strc.markPrice;
       source = snap.strc.source;
       updatedAt = snap.sources.strc.at;
     }
 
-    const ageMs = updatedAt !== null ? Math.max(0, t - updatedAt) : null;
+    const ageMs = updatedAt !== null ? Math.max(0, nowMs - updatedAt) : null;
     const fresh = price !== null && ageMs !== null && ageMs <= maxAgeMs;
-    if (fresh && price !== null) {
-      this.strcSamples.push({ at: t, price });
+    return { price: fresh ? price : null, source, fresh, ageMs };
+  }
+
+  private async sampleStrcPrice(
+    snap: ApyxSnapshotView,
+    signal: AbortSignal,
+  ): Promise<{
+    price: number | null;
+    source: string;
+    fresh: boolean;
+    ageMs: number | null;
+    binanceBook: { bid: string; ask: string; receivedAt: number } | null;
+  }> {
+    const maxAgeMs = this.configState.config.maxStrcStaleSec * 1000;
+    const binanceBook = await this.readFreshStrcBook(maxAgeMs, signal);
+    const t = this.now();
+    const resolved = this.resolveFreshStrcPrice(this.mode, snap, binanceBook, t, maxAgeMs);
+    if (resolved.fresh && resolved.price !== null) {
+      this.strcSamples.push({ at: t, price: resolved.price });
       const cutoff = t - STRC_HISTORY_WINDOW_MS;
       while (this.strcSamples.length > 0 && this.strcSamples[0]!.at < cutoff) {
         this.strcSamples.shift();
       }
     }
-    return { price: fresh ? price : null, source, fresh, ageMs };
+    return { ...resolved, binanceBook };
   }
 
   private computeStrcDrops(): { drop1mPct: number | null; drop5mPct: number | null } {
@@ -3231,20 +3314,18 @@ export class ApyxExecEngine {
   }
 
   /** 评估已对冲持仓是否达到回归目标或最大持仓时长，自动挂出 CoW 卖单退出（仅 running/paused 且主网行情新鲜）。 */
-  private async evaluateExitPositions(snap: ApyxSnapshotView, strcLivePrice: number | null, signal: AbortSignal): Promise<void> {
+  private async evaluateExitPositions(
+    snap: ApyxSnapshotView,
+    strcBinanceBook: { bid: string; ask: string; receivedAt: number } | null,
+    signal: AbortSignal,
+  ): Promise<void> {
     const active = this.store.listActivePositions().filter(p => p.status === 'hedged' || p.status === 'unwinding');
     if (active.length === 0) return;
     const cfg = this.configState.config;
     const nowMs = this.now();
+    const maxStrcAgeMs = cfg.maxStrcStaleSec * 1000;
     const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
     const rpcFresh = snap.sources.rpc.ok && rpcAgeMs <= cfg.maxRpcStaleSec * 1000;
-    const anchor = computeConservativeAnchor({
-      cappedCr: snap.protocol.cappedCr,
-      cappedCrOffHours: snap.protocol.cappedCrOffHours,
-      strcOracleUsd: snap.protocol.strcOracleUsd,
-      strcLiveUsd: strcLivePrice,
-      minCappedCr: cfg.minCappedCr,
-    });
     const curveSell = snap.curves.apxUsdc.spotSellPrice;
 
     for (const pos of active) {
@@ -3268,11 +3349,23 @@ export class ApyxExecEngine {
         .find(o => o.side === 'sell_apx' && o.positionId === pos.id);
       if (existingSell) continue;
 
-      const timedOut = nowMs - pos.openedAt >= cfg.maxHoldHours * 3_600_000;
-      const targetReached = anchor.ok && anchor.anchorCr !== null
-        && (curveSell / anchor.anchorCr) >= cfg.exitTargetRatio;
+      const strcLive = this.resolveFreshStrcPrice(pos.mode, snap, strcBinanceBook, nowMs, maxStrcAgeMs);
+      const anchor = computeConservativeAnchor({
+        cappedCr: snap.protocol.cappedCr,
+        cappedCrOffHours: snap.protocol.cappedCrOffHours,
+        strcOracleUsd: snap.protocol.strcOracleUsd,
+        strcLiveUsd: strcLive.price,
+        minCappedCr: cfg.minCappedCr,
+      });
 
-      if (pos.status === 'unwinding' || targetReached || timedOut) {
+      const timedOut = nowMs - pos.openedAt >= cfg.maxHoldHours * 3_600_000;
+      const anchorReady = anchor.ok && anchor.anchorCr !== null;
+      // 实盘非紧急退场（无论美股盘中或休市）均须具备新鲜 Binance STRC 盘口，避免对冲端不可用时盲卖或盘中滞后退回高 cappedCr
+      const liveStrcReady = pos.mode !== 'live' || strcLive.fresh;
+      const targetReached = anchorReady && liveStrcReady && (curveSell / anchor.anchorCr!) >= cfg.exitTargetRatio;
+
+      // 非紧急退场（含 unwinding 续挂）严格要求保守锚与实盘 Binance 盘口均就绪，否则 fail-closed 等待恢复；超时强平不受此限（L084）
+      if (timedOut || (anchorReady && liveStrcReady && (pos.status === 'unwinding' || targetReached))) {
         try {
           await this.submitExitSellOrderForPosition(pos.id, timedOut, signal);
         } catch (error) {
@@ -3300,6 +3393,10 @@ export class ApyxExecEngine {
         if (markDispatched) throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
         return;
       }
+      if (initialPos.status === 'attention') {
+        if (markDispatched) throw new ContractError(409, 'invalid_status', `持仓当前状态（${initialPos.status}）不可发退出卖单`);
+        return;
+      }
       const cfg = this.configState.config;
       const remainingApx = BigInt(initialPos.apxQtyRaw) - BigInt(initialPos.apxSoldRaw);
       if (isPositionApxCleared(initialPos) || remainingApx <= 0n) {
@@ -3315,39 +3412,77 @@ export class ApyxExecEngine {
         .find(o => o.side === 'sell_apx' && o.positionId === initialPos.id);
       if (existingSell) return;
 
-      const snap = this.getMonitorSnapshot();
-      const nowMs = this.now();
-      const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
-      if (!snap.sources.rpc.ok || rpcAgeMs > cfg.maxRpcStaleSec * 1000) {
-        throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
-      }
-      const curveSell = snap.curves.apxUsdc.spotSellPrice;
-      if (curveSell === null || !Number.isFinite(curveSell) || curveSell <= 0) {
-        throw new ContractError(502, 'spot_unavailable', '缺少新鲜 Curve apxUSD/USDC 卖出现价，拒绝回退低价挂单');
-      }
-      const discountBps = urgent ? Math.max(cfg.exitDiscountBps, 60) : cfg.exitDiscountBps;
-      let sellLimitPrice = curveSell * (1 - discountBps / 10_000);
-      if (!urgent && snap.protocol.cappedCr) {
-        const floorTarget = snap.protocol.cappedCr * cfg.exitTargetRatio * (1 - cfg.exitDiscountBps / 10_000);
-        sellLimitPrice = Math.max(sellLimitPrice, floorTarget);
-      }
-      sellLimitPrice = Math.round(Math.max(0.5, Math.min(1.05, sellLimitPrice)) * 1e6) / 1e6;
-
-      const { sellAmountRaw, buyAmountRaw, effectiveLimitPrice } = computeSellOrderAmounts(remainingApx, sellLimitPrice);
-      const nowSec = Math.floor(nowMs / 1000);
-      const validTo = nowSec + cfg.orderTtlSec;
+      const maxStrcAgeMs = cfg.maxStrcStaleSec * 1000;
 
       if (initialPos.mode === 'observe') {
+        // L100/L091：先读取最新 STRC 盘口，再同步获取监控快照与时间戳并在同一时间窗计算保守锚与底线；urgent 绑定短超时防阻塞减险（L084/L206）
+        const binanceBook = await this.readFreshStrcBook(
+          maxStrcAgeMs,
+          signal,
+          urgent ? { timeoutMs: this.urgentStrcTimeoutMs, fallbackLastBook: true } : undefined,
+        );
+        if (!markDispatched && (this.draining || this.closed || (this.status !== 'running' && this.status !== 'paused'))) {
+          return;
+        }
+        const pos = this.store.getPosition(positionId);
+        if (!pos || pos.status === 'closed') {
+          if (markDispatched && pos?.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓在挂单前已平仓结清');
+          return;
+        }
+        if (pos.status === 'hedging' || pos.status === 'attention') {
+          if (markDispatched) throw new ContractError(409, 'invalid_status', `持仓当前状态（${pos.status}）不可发退出卖单`);
+          return;
+        }
+        const remApx = BigInt(pos.apxQtyRaw) - BigInt(pos.apxSoldRaw);
+        if (isPositionApxCleared(pos) || remApx <= 0n) return;
+        if (this.store.listTrackingCowOrders(pos.mode).some(o => o.side === 'sell_apx' && o.positionId === pos.id)) {
+          return;
+        }
+
+        const latestCfg = this.configState.config;
+        const latestMaxStrcAgeMs = latestCfg.maxStrcStaleSec * 1000;
+        const snap = this.getMonitorSnapshot();
+        const nowMs = this.now();
+        const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
+        if (!snap.sources.rpc.ok || rpcAgeMs > latestCfg.maxRpcStaleSec * 1000) {
+          throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
+        }
+        const strcLive = this.resolveFreshStrcPrice('observe', snap, binanceBook, nowMs, latestMaxStrcAgeMs);
+        const anchor = computeConservativeAnchor({
+          cappedCr: snap.protocol.cappedCr,
+          cappedCrOffHours: snap.protocol.cappedCrOffHours,
+          strcOracleUsd: snap.protocol.strcOracleUsd,
+          strcLiveUsd: strcLive.price,
+          minCappedCr: latestCfg.minCappedCr,
+        });
+        const pricing = computeExitSellPricing({
+          curveSellPrice: snap.curves.apxUsdc.spotSellPrice,
+          urgent,
+          exitTargetRatio: latestCfg.exitTargetRatio,
+          exitDiscountBps: latestCfg.exitDiscountBps,
+          anchor,
+          fallbackAnchorCr: pos.anchorCrAtEntry,
+        });
+        if (!pricing.ok) {
+          throw new ContractError(502, pricing.code, pricing.reason);
+        }
+        if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < latestCfg.exitTargetRatio) {
+          return;
+        }
+
+        const { sellAmountRaw, buyAmountRaw, effectiveLimitPrice } = computeSellOrderAmounts(remApx, pricing.sellLimitPrice);
+        const nowSec = Math.floor(nowMs / 1000);
+        const validTo = nowSec + latestCfg.orderTtlSec;
         markDispatched?.();
-        const uid = `obs-sell-${initialPos.id.slice(0, 8)}-${nowMs}`;
+        const uid = `obs-sell-${pos.id.slice(0, 8)}-${nowMs}`;
         this.store.tx(() => {
-          this.store.updatePosition({ ...initialPos, status: 'unwinding', updatedAt: nowMs });
+          this.store.updatePosition({ ...pos, status: 'unwinding', updatedAt: nowMs });
           this.store.insertCowOrder({
             orderUid: uid,
             mode: 'observe',
             side: 'sell_apx',
             tierIndex: null,
-            positionId: initialPos.id,
+            positionId: pos.id,
             owner: this.tradingAddress() ?? '0x0000000000000000000000000000000000000000',
             sellToken: APX_LOWER,
             buyToken: USDC_LOWER,
@@ -3357,7 +3492,7 @@ export class ApyxExecEngine {
             executedBuyRaw: '0',
             accountedApxRaw: '0',
             limitPriceUsd: effectiveLimitPrice,
-            anchorCrAtCreate: snap.protocol.cappedCr ?? initialPos.anchorCrAtEntry,
+            anchorCrAtCreate: pricing.anchorCrAtCreate,
             discountPct: null,
             validTo,
             status: 'open',
@@ -3386,9 +3521,20 @@ export class ApyxExecEngine {
       if (initialPos.walletMode !== curMode || (initialPos.tradingAddress !== null && lower(initialPos.tradingAddress) !== tradeAddr)) {
         throw new ContractError(409, 'position_wallet_mismatch', '该持仓所属交易钱包与当前已配置钱包不一致，请切回原钱包或改用「仅平清 STRC 空单」');
       }
-      await this.refreshWalletOnchainState(signal, true);
+      // 并行刷新链上钱包/Vault 状态与 Binance STRC 盘口缩短观测时间差；urgent 绑定短超时并允许审计回落 lastBook（L084/L100/L206）
+      const [, binanceBook] = await Promise.all([
+        this.refreshWalletOnchainState(signal, true),
+        this.readFreshStrcBook(
+          maxStrcAgeMs,
+          signal,
+          urgent ? { timeoutMs: this.urgentStrcTimeoutMs, fallbackLastBook: true } : undefined,
+        ),
+      ]);
 
-      // 异步刷新链上状态后二次复核持仓与在途卖单状态，防止并发修改或已结清被覆写
+      // L091：异步刷新链上状态与 Binance STRC 盘口后二次复核运行状态、持仓、钱包配置与在途卖单状态
+      if (!markDispatched && (this.draining || this.closed || (this.status !== 'running' && this.status !== 'paused'))) {
+        return;
+      }
       const pos = this.store.getPosition(positionId);
       if (!pos || pos.status === 'closed') {
         if (markDispatched) throw new ContractError(409, 'already_closed', '该持仓在挂单前已平仓结清');
@@ -3401,6 +3547,15 @@ export class ApyxExecEngine {
       if (isPositionApxCleared(pos)) return;
       if (this.store.listTrackingCowOrders(pos.mode).some(o => o.side === 'sell_apx' && o.positionId === pos.id)) {
         return;
+      }
+      if (
+        !this.wallet
+        || this.walletMode() !== curMode
+        || this.operatorAddress() !== opAddr
+        || this.tradingAddress() !== tradeAddr
+        || this.vaultAddress() !== vaultAddr
+      ) {
+        throw new ContractError(409, 'wallet_changed', '挂单前热钱包/金库配置已变更，已中止本次退出卖单');
       }
 
       if (!this.onchainWallet) throw new ContractError(502, 'rpc_unavailable', '无法读取热钱包/金库 apxUSD 余额与授权');
@@ -3423,6 +3578,46 @@ export class ApyxExecEngine {
         if (v.oracleValid !== true || v.orderEpoch === null || v.oracleCrRaw === null || v.ownerMinSellPriceRaw === null || v.minSellCrRatioBps === null) {
           throw new ContractError(409, 'vault_oracle_invalid', 'ApyxCowVault CR 预言机当前无效、越界或超期，无法签发退出卖单');
         }
+      }
+
+      // L100：在同一时间窗校验主网监控快照与 Binance STRC 盘口，计算与触发判定同源的保守定价锚与卖单底线
+      const latestCfg = this.configState.config;
+      const latestMaxStrcAgeMs = latestCfg.maxStrcStaleSec * 1000;
+      const snap = this.getMonitorSnapshot();
+      const nowMs = this.now();
+      const rpcAgeMs = snap.sources.rpc.at !== null ? nowMs - snap.sources.rpc.at : Infinity;
+      if (!snap.sources.rpc.ok || rpcAgeMs > latestCfg.maxRpcStaleSec * 1000) {
+        throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
+      }
+      const strcLive = this.resolveFreshStrcPrice('live', snap, binanceBook, nowMs, latestMaxStrcAgeMs);
+      // 实盘非紧急退场无论是否休市均强制要求 Binance STRC 盘口新鲜，与买单门禁一致（L100）；urgent 强平跳过此限（L084）
+      if (!urgent && !strcLive.fresh) {
+        throw new ContractError(
+          502,
+          'anchor_unavailable',
+          'Binance STRCUSDT 实时盘口过期或不可用，按 fail-closed 暂停挂出非紧急退出卖单',
+        );
+      }
+      const anchor = computeConservativeAnchor({
+        cappedCr: snap.protocol.cappedCr,
+        cappedCrOffHours: snap.protocol.cappedCrOffHours,
+        strcOracleUsd: snap.protocol.strcOracleUsd,
+        strcLiveUsd: strcLive.price,
+        minCappedCr: latestCfg.minCappedCr,
+      });
+      const pricing = computeExitSellPricing({
+        curveSellPrice: snap.curves.apxUsdc.spotSellPrice,
+        urgent,
+        exitTargetRatio: latestCfg.exitTargetRatio,
+        exitDiscountBps: latestCfg.exitDiscountBps,
+        anchor,
+        fallbackAnchorCr: pos.anchorCrAtEntry,
+      });
+      if (!pricing.ok) {
+        throw new ContractError(502, pricing.code, pricing.reason);
+      }
+      if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < latestCfg.exitTargetRatio) {
+        return;
       }
 
       const apxBal = BigInt(this.onchainWallet.apxBalanceRaw);
@@ -3450,7 +3645,7 @@ export class ApyxExecEngine {
             : '热钱包 apxUSD 对 CoW VaultRelayer 授权不足，请先在「热钱包与授权」页签授权 apxUSD',
         );
       }
-      let recomputed = computeSellOrderAmounts(actualSell, sellLimitPrice);
+      let recomputed = computeSellOrderAmounts(actualSell, pricing.sellLimitPrice);
       if (recomputed.sellAmountRaw <= 0n || recomputed.buyAmountRaw <= 0n) {
         throw new ContractError(409, 'apx_dust_too_small', '待卖出 apxUSD 金额过小无法构成有效 CoW 卖单，请改用「仅平清 STRC 空单」');
       }
@@ -3479,9 +3674,10 @@ export class ApyxExecEngine {
         }
       }
 
+      const nowSec = Math.floor(nowMs / 1000);
       const liveValidTo = this.computeValidToSec(
         nowSec,
-        cfg,
+        latestCfg,
         curMode === 'vault' ? this.onchainVault : null,
         this.onchainWallet.blockTimestamp,
       );
@@ -3525,7 +3721,7 @@ export class ApyxExecEngine {
         executedBuyRaw: '0',
         accountedApxRaw: '0',
         limitPriceUsd: recomputed.effectiveLimitPrice,
-        anchorCrAtCreate: snap.protocol.cappedCr ?? pos.anchorCrAtEntry,
+        anchorCrAtCreate: pricing.anchorCrAtCreate,
         discountPct: null,
         validTo: liveValidTo,
         status: 'prepared',

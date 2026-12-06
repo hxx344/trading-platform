@@ -20,6 +20,9 @@ const OPPORTUNITY_MAX_ROWS = 20_000;
 export type TxStatus = 'recorded' | 'sent' | 'unknown' | 'expired' | 'success' | 'reverted' | 'replaced' | 'lost';
 export const OPEN_STATUSES: readonly TxStatus[] = ['recorded', 'sent', 'unknown', 'expired'];
 export type ReceiptStatus = 'success' | 'reverted';
+export type ProofPurpose = 'receipt' | 'occupant';
+type ProofProgress = FinalityCursor & { at?: number };
+type ProofsByPurpose = Partial<Record<ProofPurpose, ProofProgress>>;
 
 export interface StoredTx {
   hash: string;
@@ -251,7 +254,7 @@ export function openMevStore(file: string) {
     status=CASE WHEN receipt_status IS NULL THEN 'unknown' ELSE status END, error=? WHERE hash=?`);
   const knownHash = db.prepare(`SELECT *, (${walletScope}) AS current_wallet FROM transactions WHERE hash=$hash`);
   const readProof = db.prepare('SELECT ancestor_progress FROM transactions WHERE hash=?');
-  const saveProof = db.prepare('UPDATE transactions SET ancestor_progress=? WHERE hash=?');
+  const saveProof = db.prepare("UPDATE transactions SET ancestor_progress=json_set(COALESCE(ancestor_progress,'{}'), ?, json(?)) WHERE hash=?");
   const legacyCosts = db.prepare(`SELECT nonce,worst_cost,fee_wei FROM transactions WHERE ${walletScope} AND status IN ('success','reverted','replaced')
     AND nonce IN (SELECT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope})`);
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
@@ -415,12 +418,16 @@ export function openMevStore(file: string) {
       setMissing.run(1, 0, '最终区块已含原哈希，等待原交易的回执', hash);
       bumpTx();
     },
-    proofProgress(hash: string): FinalityCursor & { at?: number } {
+    proofProgress(hash: string, purpose: ProofPurpose, height: number): ProofProgress {
       const value = readProof.get(hash)?.ancestor_progress;
-      return typeof value === 'string' ? JSON.parse(value) : {};
+      if (typeof value !== 'string') return {};
+      const stored: ProofsByPurpose & ProofProgress = JSON.parse(value);
+      // 旧游标没有用途，可接续相同高度。高度变化只沿用轮转顺序，新的证明从最终锚开始。
+      const { at, ancestry } = stored[purpose] ?? stored;
+      return ancestry?.target === height ? { at, ancestry } : { at };
     },
-    saveProofProgress(hash: string, progress: FinalityCursor & { at: number }): void {
-      saveProof.run(JSON.stringify(progress), hash);
+    saveProofProgress(hash: string, purpose: ProofPurpose, progress: ProofProgress & { at: number }): void {
+      saveProof.run(`$.${purpose}`, JSON.stringify(progress), hash);
     },
     legacyReservations() {
       const scope = wallet();

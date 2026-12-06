@@ -178,13 +178,13 @@ test('Entropy 下单：IOC 没有对手盘是确定的未成交，交易所拒�
 
   h.exchange = () => json({ status: 'err', response: `User or API Wallet ${ADDRESS} does not exist.` });
   const rejected = await h.trader.place(order(IO, 12), signalFor);
-  assert.deepEqual(rejected, { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝：User or API Wallet 0x… does not exist.', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(rejected, { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所拒绝：User or API Wallet 0x… does not exist.', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   clean(rejected, '拒绝');
   h.exchange = () => json({ status: 'err', response: { code: 1 } });
-  assert.deepEqual(await h.trader.place(order(IO, 13), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝：未说明原因', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(await h.trader.place(order(IO, 13), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所拒绝：未说明原因', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   // 4xx（格式、限流）：交易所没有受理。
   h.exchange = () => text('Too Many Requests', 429);
-  assert.deepEqual(await h.trader.place(order(IO, 14), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所没有受理（HTTP 429）', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(await h.trader.place(order(IO, 14), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所没有受理（HTTP 429）', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   h.exchange = () => json({ error: 'bad' }, 422);
   assert.equal((await h.trader.place(order(IO, 15), signalFor)).kind, 'done');
   h.exchange = () => text('Bad Request', 400);

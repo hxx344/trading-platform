@@ -117,6 +117,11 @@ export class FakeOptions {
     } else this.positions.set(key, position);
   }
 
+  fillRemaining(order: FakeOrder): void {
+    this.fill(order, Number(order.qty) - Number(order.cumExecQty));
+    order.status = 'Filled';
+  }
+
   /** A market maker's quote on every leg of the RFQ, at the mark plus shift unless prices are given. */
   /** shift moves the short legs only (a better or worse credit). */
   addQuote({ quoteId = `q${this.rfqQuotes.length + 1}`, deskCode = 'DESK1', shift = 0, prices = {}, expiresInMs = 60_000, drop = null }: { quoteId?: string; deskCode?: string; shift?: number; prices?: Record<string, number>; expiresInMs?: number; drop?: string | null } = {}): string {

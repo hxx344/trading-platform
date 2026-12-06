@@ -23,6 +23,7 @@ import { parseAsterCredentials, type AsterCredentials } from '../aster/client.ts
 import { addressOf } from '../aster/eip712.ts';
 import { ContractError, exactSecretKeys, parseBinding, type AccountBinding } from '../contracts.ts';
 import { validCredentials, type LiveCredentials } from '../live/values.ts';
+import { matchesWickAccount, unsettledWickReasons, verifyWickAccount, type WickAccount, type WickAccountHint } from './account.ts';
 import { WICK_DB_FILE } from './store.ts';
 
 export const CREDENTIALS_FILE = 'aster-wick-credentials.json';
@@ -84,10 +85,7 @@ export interface AsterWickSetupConflicts {
   oilBinanceApiKey?: string;
 }
 
-export interface LastAccountInfo {
-  asterUser: string;
-  binanceAccountId: string;
-}
+export type LastAccountInfo = WickAccountHint;
 
 export interface CredentialsFileFingerprint {
   ino: number;
@@ -371,7 +369,8 @@ export function readLastAccount(dir: string): LastAccountInfo | null {
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 4096) return null;
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
     if (typeof raw.asterUser === 'string' && ADDRESS_RE.test(raw.asterUser) && typeof raw.binanceAccountId === 'string' && raw.binanceAccountId.length > 0) {
-      return { asterUser: raw.asterUser.toLowerCase(), binanceAccountId: raw.binanceAccountId };
+      if (raw.binanceSource !== undefined && raw.binanceSource !== 'oil' && raw.binanceSource !== 'dedicated') return null;
+      return { asterUser: raw.asterUser.toLowerCase(), binanceAccountId: raw.binanceAccountId, binanceSource: raw.binanceSource };
     }
     return null;
   } catch {
@@ -384,7 +383,7 @@ export function writeLastAccount(dir: string, info: LastAccountInfo): void {
     atomicWritePrivate(
       dir,
       LAST_ACCOUNT_FILE,
-      `${JSON.stringify({ asterUser: info.asterUser.toLowerCase(), binanceAccountId: info.binanceAccountId })}\n`,
+      `${JSON.stringify({ ...info, asterUser: info.asterUser.toLowerCase() })}\n`,
     );
   } catch {
     /* non-secret hint file; failure never blocks operation */
@@ -392,31 +391,23 @@ export function writeLastAccount(dir: string, info: LastAccountInfo): void {
 }
 
 /** Inspect existing aster-wick.sqlite read-only for unsettled live records before permitting cross-account switch. */
-export function inspectUnsettledWickDb(dir: string): UnsettledDbReport {
+export function inspectUnsettledWickDb(dir: string, next?: WickAccount): UnsettledDbReport {
   const file = join(dir, WICK_DB_FILE);
   if (!existsSync(file)) return { exists: false, unsettled: false, unreadable: false, reasons: [] };
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(file, { readOnly: true });
-    const reasons: string[] = [];
-    const hasTable = (name: string): boolean =>
-      Boolean(db!.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
-    if (hasTable('wick_positions')) {
-      const livePos = (db.prepare("SELECT COUNT(*) AS n FROM wick_positions WHERE status != 'closed' AND mode = 'live'").get() as { n: number }).n;
-      const attn = (db.prepare("SELECT COUNT(*) AS n FROM wick_positions WHERE status = 'attention'").get() as { n: number }).n;
-      if (livePos > 0) reasons.push(`本地账本存在 ${livePos} 笔未平实盘持仓`);
-      if (attn > 0) reasons.push(`本地账本存在 ${attn} 笔待人工核对仓位`);
-    }
-    if (hasTable('wick_orders')) {
-      const liveOrders = (db.prepare("SELECT COUNT(*) AS n FROM wick_orders WHERE closed_at IS NULL AND mode = 'live'").get() as { n: number }).n;
-      if (liveOrders > 0) reasons.push(`本地账本存在 ${liveOrders} 笔未终结实盘挂单`);
-    }
-    if (hasTable('wick_hedges')) {
-      const hedges = (db.prepare("SELECT COUNT(*) AS n FROM wick_hedges WHERE status IN ('inflight', 'unknown')").get() as { n: number }).n;
-      if (hedges > 0) reasons.push(`本地账本存在 ${hedges} 笔未结清 Binance 对冲单`);
-    }
+    const reasons = unsettledWickReasons(db);
+    if (next) verifyWickAccount(db, next, readLastAccount(dir), reasons);
     return { exists: true, unsettled: reasons.length > 0, unreadable: false, reasons };
-  } catch {
+  } catch (error) {
+    if (error instanceof ContractError) throw error;
+    if (next) {
+      const last = readLastAccount(dir);
+      if (!last || !matchesWickAccount(next, last)) {
+        throw new ContractError(409, 'unsettled_db_account_mismatch', '本地账本无法读取，且原账户归属无法确认');
+      }
+    }
     return {
       exists: true,
       unsettled: true,

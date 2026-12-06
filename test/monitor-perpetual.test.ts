@@ -9,15 +9,18 @@ import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGunzip } from 'node:zlib';
+import { setImmediate as settle } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
 import { PERPETUAL_CLIENT_BACKLOG, acceptsGzip, createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createPerpetualFeed, PERPETUAL_DISCOVERY_MS } from '../src/monitor/perpetual-feed.ts';
 import type { LoopContext } from '../src/monitor/anthropic.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorSummary, parseMonitorConfig } from '../src/service/monitor-config.ts';
 import { planMonitor } from '../src/service/import-modules.ts';
 import { closeMonitor, settleMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
-import { EXCHANGES, createSubscriptions } from '../src/vendor/perpetual-exchanges.mjs';
+import { EXCHANGES, createSubscriptions, discoverMarkets } from '../src/vendor/perpetual-exchanges.mjs';
+import { MAX_CATALOG_BYTES } from '../src/vendor/perpetual-collection-policy.mjs';
 import type { PerpetualMarket, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { disabledNotice } from '../web/src/monitor-control.ts';
 import { createHarness } from './harness.ts';
@@ -150,6 +153,63 @@ test('采集：断线按退避重连，消息无效重新订阅；合约列表�
     await until(() => venues.live('beta').length === 1, 'beta 恢复后连上');
     assert.deepEqual(venues.logs.filter(line => line.includes('Beta')).map(line => line.split('（')[0]), ['合约价差：Beta 合约列表获取失败', '合约价差：Beta 合约列表已恢复']);
   } finally { perpetual.stop(); }
+});
+
+test('Bitget 单一产品目录超限时保留原目录、报价和订阅，30 秒后重试', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const venues = fakeVenues();
+  let usdtBase = 'BTC', usdcReads = 0;
+  let usdcStatus: 'ok' | 'limit' | 'offline' = 'ok';
+  const feed = createPerpetualFeed({
+    ...venues.options, exchanges: [{ id: 'bitget', name: 'Bitget', kind: 'cex' }],
+    discover: discoverMarkets, observationIntervalMs: 0,
+    fetchImpl: async url => {
+      const quoteCoin = new URL(url).searchParams.get('productType') === 'USDC-FUTURES' ? 'USDC' : 'USDT';
+      if (quoteCoin === 'USDC') {
+        usdcReads++;
+        if (usdcStatus === 'limit') return new Response(null, { headers: { 'content-length': String(MAX_CATALOG_BYTES + 1) } });
+        if (usdcStatus === 'offline') return new Response(null, { status: 503 });
+      }
+      const baseCoin = quoteCoin === 'USDC' ? 'BTC' : usdtBase;
+      return Response.json({ code: '00000', data: [{ symbol: baseCoin + quoteCoin, baseCoin, quoteCoin, symbolStatus: 'normal', symbolType: 'perpetual' }] });
+    },
+  });
+  t.after(feed.subscribe(() => {}));
+  await settle();
+  t.mock.timers.tick(0);
+  const original = venues.live('bitget')[0];
+  venues.book('bitget', 100, 101, { symbol: 'BTCUSDC', quoteCurrency: 'USDC' });
+  assert.equal(feed.market('bitget', 'BTCUSDT')?.base, 'BTC');
+  assert.equal(feed.market('bitget', 'BTCUSDC')?.base, 'BTC');
+  assert.equal(feed.quote('bitget', 'BTCUSDC')?.bid, 100);
+
+  usdtBase = 'ETH';
+  usdcStatus = 'limit';
+  t.mock.timers.tick(PERPETUAL_DISCOVERY_MS);
+  await settle();
+  assert.equal(usdcReads, 2);
+  assert.equal(feed.fundingView()[0].failed, true);
+  assert.equal(feed.market('bitget', 'BTCUSDC')?.base, 'BTC');
+  assert.equal(feed.market('bitget', 'ETHUSDT'), undefined, '另一产品的新目录也等到整轮成功');
+  assert.equal(feed.quote('bitget', 'BTCUSDC')?.bid, 100);
+  assert.equal(venues.live('bitget')[0], original);
+
+  usdcStatus = 'ok';
+  t.mock.timers.tick(29_999);
+  await settle();
+  assert.equal(usdcReads, 2);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(usdcReads, 3);
+  assert.equal(feed.fundingView()[0].failed, false);
+  assert.equal(feed.market('bitget', 'ETHUSDT')?.base, 'ETH');
+  assert.equal(feed.market('bitget', 'BTCUSDC')?.base, 'BTC');
+
+  usdcStatus = 'offline';
+  t.mock.timers.tick(PERPETUAL_DISCOVERY_MS);
+  await settle();
+  assert.equal(feed.market('bitget', 'ETHUSDT')?.base, 'ETH', '普通 HTTP 错误仍允许单个产品降级');
+  assert.equal(feed.market('bitget', 'BTCUSDC'), undefined);
 });
 
 test('换代：旧一代断线后挂着的重连计时作废，到期也不会再连', async () => {

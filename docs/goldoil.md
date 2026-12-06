@@ -132,14 +132,24 @@
 
 ## 6 尚待实测
 
-- 三所 `XAUUSDT` 的合约乘数、步长、最小名义与合约类型：
-  - Binance 是否为 `TRADIFI_PERPETUAL`、账户是否已签相应协议；
-  - Bybit 是否为 `LinearPerpetual`；
-  - OKX `XAU-USDT-SWAP` 的面值。
-  - 预览按交易所当时返回的规则校验。
+本次核查按 R3 处理合约数量单位。Binance 与 Bybit 的专用商品合约（XAU、CL、BZ）若基础资产缺失或与合约名不符，执行器拒绝该合约的规格读取。OKX 同时核对面值币种。上游恢复一致后可重新读取。回退至 v0.194.0 会恢复较宽松的身份检查。
+
+- 三所挂牌规格见下表。具体账户是否已开通 Binance TradFi 权限仍待核实。每次预览按其时点的目录校验。
 - 黄金与原油休市时段（周末、节假日、每日休市）交易所是否仍返回盘口、是否为冻结旧价。实测前不要在休市时段下金油单。
 - 实盘最小金额同所开平各一次，须用户当次授权。
 - Bybit 追价策略按编号核对时只查该腿合约（[hynix.md](hynix.md) 第 2 节），加入 XAU 后同样适用。
+
+### XAU 公开目录证据（2026-12-06，#73）
+
+以下是 2026-12-06 16:49:52（北京时间）通过无凭据公开 GET 取到的目录产品行。固定夹具保存了各所返回的 XAU 完整产品行、请求地址、采集时刻和可用的服务端时间。上市时间使用 UTC。[原始产品行](../test/fixtures/xau-public-instruments-2026-12-06.json)
+
+| 公开来源 | 合约、状态与类型 | 报价 / 结算 | 每一数量单位 | 数量步长 / 最小量 / 最小名义（USDT） | 上市时间（UTC） |
+| --- | --- | --- | --- | --- | --- |
+| [Binance exchangeInfo](https://fapi.binance.com/fapi/v1/exchangeInfo) | XAUUSDT，TRADING，TRADIFI_PERPETUAL | USDT / USDT | 1 XAU | 0.001 / 0.001 / 5 | 2025-12-11 08:05:00 |
+| [Bybit instruments-info](https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=XAUUSDT) | XAUUSDT，Trading，LinearPerpetual | USDT / USDT | 1 XAU | 0.001 / 0.001 / 5 | 2026-03-09 02:14:00 |
+| [OKX instruments](https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=XAU-USDT-SWAP) | XAU-USDT-SWAP，live，linear | XAU-USDT / USDT | `ctVal 0.001 × ctMult 1` XAU / 张 | 1 张 / 1 张 / 目录未给独立的 USDT 名义下限 | 2025-04-09 10:00:00.563 |
+
+三个正式适配器均能解析上述快照。OKX 的独立名义下限字段缺失，适配器以 0 表示未设置额外门槛，仍执行合约最少一张的检查。另保留不同面值和步长的合成夹具，覆盖缺字段、错币种、错类型和非交易状态。单所 XAU 失效时，原油报价仍可更新。[规格测试](../test/goldoil-instruments.test.ts) · [监控测试](../test/monitor-goldoil.test.ts)
 
 ## 7 本次不做（后置）
 
@@ -149,4 +159,4 @@
 - **盈亏与资金费账本**：包括 Bybit `BASE_COINS` 加 XAU。
 - **原油页拆出金油油腿**：原油页持仓与盈亏把金油任务的 CL / BZ 拆出；原油自动规则的持有核对区分金油油腿。
 - **行情监控里的金油比**：另一批改动，见 [monitor.md](monitor.md)。
-- **任务列表查询的性能**：`recentJobs` 用 `json_each` 扫描 `jobs` 表找 XAU 腿，任务多时变慢；金油累计净持有已改为只扫新行、按版本缓存，但每次仍按缓存的任务编号读一次版本。后续可加品种列或索引（涉及库结构，R3），本批不改。
+- **任务列表查询的性能**：`recentJobs` 用 `json_each` 找 XAU 腿，累计净持有按任务与操作版本刷新。1 千、1 万、10 万历史任务已测冷读、热读、追加、旧成交修改、未知成交和重启。10 万、金油占 1% 的 20 次采样中，热读 p95 为 42.26 ms，冷读为 1489.24 ms。CI 用同一生成器和预算检测回归。生产历史分布、预算的独立评审仍待确认。[数据分布、预算与复现方式](reviews/2026-12-06-markets-audit.md)

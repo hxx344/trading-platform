@@ -5,21 +5,23 @@
 // - Bounded query verification on Aster `uncertain` unwind orders before retrying (P0-2)
 // - Dynamic contract rule fallback via aster.limitRule + binance.instrument when symbol left universe (P1-5)
 // - Freshness-checked book reads and guaranteed maker cancel before finalizing close (P1-5)
+import { ContractError } from '../contracts.ts';
 import { randomBytes } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { AsterOrderError, type AsterDepth, type LimitMarketRule, type LimitOrderReport, type LimitOrderRequest, type MarketOrderRequest } from '../aster/trading.ts';
 import type { VenueConnector } from '../connector.ts';
-import { add, cmp, floorToStep, isZero, sub } from '../decimal.ts';
+import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
 import type { WickHedger } from './hedger.ts';
-import { isTerminalOrderStatus, mergeOrderMonotonic } from './quoter.ts';
+import { pnlForPosition } from './pnl.ts';
+import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic } from './quoter.ts';
 import type { WickStore } from './store.ts';
 import {
+  accrueFill,
   commonDecimalStep,
   diffBps,
   priceAtOffsetBps,
   sanitizeErrorText,
-  weightedAvgPrice,
   WICK_ORDER_PREFIX,
   type UniverseSymbolEntry,
   type WickConfig,
@@ -27,8 +29,7 @@ import {
   type WickPositionRecord,
 } from './types.ts';
 
-const ASTER_TAKER_FEE_RATE = 0.0004;
-const BINANCE_TAKER_FEE_RATE = 0.0004;
+export { computePositionPnl } from './pnl.ts';
 const MAKER_REPRICE_MS = 2_000;
 const UNCERTAIN_ASTER_BACKOFF_MS = [300, 1_000, 2_000, 4_000, 5_000];
 
@@ -74,47 +75,6 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 function makeUnwindOrderId(): string {
   return `${WICK_ORDER_PREFIX}u0-${randomBytes(6).toString('hex')}`;
-}
-
-export function computePositionPnl(pos: WickPositionRecord, asterWasMakerClose: boolean): {
-  exitSpreadBps: number | null;
-  realizedPnlUsd: string;
-  feesUsd: string;
-  netPnlUsd: string;
-} {
-  const closedAsterQty = Number(pos.asterClosedQty);
-  const closedBinQty = Number(pos.binanceClosedQty);
-  const qty = Math.min(closedAsterQty, closedBinQty);
-  const astOpen = Number(pos.asterAvgPrice);
-  const astClose = Number(pos.asterCloseAvgPrice ?? pos.asterAvgPrice);
-  const binOpen = Number(pos.binanceAvgPrice ?? pos.asterAvgPrice);
-  const binClose = Number(pos.binanceCloseAvgPrice ?? binOpen);
-
-  if (!Number.isFinite(qty) || qty <= 0) {
-    return { exitSpreadBps: null, realizedPnlUsd: '0', feesUsd: '0', netPnlUsd: '0' };
-  }
-
-  const asterPnl = pos.direction === 'long_aster' ? (astClose - astOpen) * qty : (astOpen - astClose) * qty;
-  const binPnl = pos.direction === 'long_aster' ? (binOpen - binClose) * qty : (binClose - binOpen) * qty;
-  const grossPnl = asterPnl + binPnl;
-
-  const binOpenNotional = binOpen * qty;
-  const binCloseNotional = binClose * qty;
-  const astCloseNotional = astClose * qty;
-  const fees = (binOpenNotional + binCloseNotional) * BINANCE_TAKER_FEE_RATE
-    + (asterWasMakerClose ? 0 : astCloseNotional * ASTER_TAKER_FEE_RATE);
-  const net = grossPnl - fees;
-
-  const exitSpreadBps = pos.direction === 'long_aster'
-    ? Number(diffBps(String(binClose), String(astClose)).toFixed(2))
-    : Number(diffBps(String(astClose), String(binClose)).toFixed(2));
-
-  return {
-    exitSpreadBps,
-    realizedPnlUsd: grossPnl.toFixed(4),
-    feesUsd: fees.toFixed(4),
-    netPnlUsd: net.toFixed(4),
-  };
 }
 
 export class WickUnwinder {
@@ -170,8 +130,13 @@ export class WickUnwinder {
     if (pos.status === 'closed') return pos;
     if (pos.status === 'attention') throw new Error('待人工核对仓位不能直接强平，请先确认或使用人工归档');
     if (pos.status === 'hedging') throw new Error('对冲腿仍在执行中，暂不能强平，请等待对冲完成后再试');
+    if (this.inFlightPositions.has(positionId)) throw new ContractError(409, 'unwind_busy', '原仓位正在评估，本次强平尚未受理，可用同一请求编号重试');
     await this.evaluatePosition(pos, config, signal, true);
-    return this.store.getPosition(positionId) ?? pos;
+    const updated = this.store.getPosition(positionId);
+    if (!updated || updated.status === 'hedged' || updated.status === 'hedging') {
+      throw new ContractError(409, 'unwind_busy', '仓位状态已变化，本次强平尚未受理，可用同一请求编号重试');
+    }
+    return updated;
   }
 
   /** Operator manual dismissal of an `attention` position after reconciling on exchanges. */
@@ -199,30 +164,75 @@ export class WickUnwinder {
    * Single unified idempotent entry for ALL `wk-u*` reports (Aster WS push, Scheme A HTTP reply, Scheme B HTTP reply).
    * Atomically claims `accounted_qty` delta in SQLite and dispatches ONLY the remaining Binance gap (P0-1/P0-2).
    */
-  handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal, asterWasMaker = true): Promise<string> {
-    const positionId = this.orderToPos.get(report.clientOrderId) ?? this.store.getOrder(report.clientOrderId)?.positionId;
-    if (!positionId) return Promise.resolve('0');
-    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal, asterWasMaker));
+  async handleAsterUnwindUpdate(report: LimitOrderReport, config: WickConfig, signal: AbortSignal, storedFill = false): Promise<string> {
+    const prior = this.store.getOrder(report.clientOrderId);
+    const positionId = this.orderToPos.get(report.clientOrderId) ?? prior?.positionId;
+    try { assertWickReport(report, prior, 'unwind', 'live'); }
+    catch {
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 回报身份不符，请核对`;
+      if (positionId && this.store.getPosition(positionId)?.status !== 'closed') this.escalateAttention(positionId, reason);
+      else this.onHaltRequired(reason, report.clientOrderId);
+      return Promise.resolve('0');
+    }
+    if (!positionId) {
+      this.store.upsertOrder(mergeOrderMonotonic(prior, {
+        clientOrderId: report.clientOrderId, exchangeOrderId: report.orderId, mode: 'live', role: 'unwind',
+        symbol: report.symbol, side: report.side, tier: 0, price: report.price ?? '0', qty: report.quantity,
+        filledQty: report.filledQuantity, avgPrice: report.averagePrice, reportAt: report.updateTime,
+        anchorPrice: report.price ?? '0', targetBps: 0, positionId: null,
+        status: isZero(report.filledQuantity) ? report.status : 'unknown', createdAt: prior?.createdAt ?? this.now(),
+        updatedAt: this.now(), closedAt: isZero(report.filledQuantity) && isTerminalOrderStatus(report.status) ? this.now() : null,
+      }));
+      if (!isZero(report.filledQuantity)) this.onHaltRequired(`Aster 平仓成交 ${report.clientOrderId} 找不到关联仓位`, report.clientOrderId);
+      return Promise.resolve('0');
+    }
+    return this.enqueueReport(positionId, () => this.applyUnwindReportInternal(positionId, report, config, signal, storedFill));
   }
 
   /** Cancel any resting `wk-u*` unwind maker orders (called on stop/drain). */
-  async cancelAllMakerUnwinds(signal: AbortSignal): Promise<void> {
+  async cancelAllMakerUnwinds(signal: AbortSignal, config: WickConfig): Promise<void> {
     for (const state of this.active.values()) {
-      if (!state.makerOrder) continue;
-      const ord = state.makerOrder;
-      try {
-        await this.aster.cancelOrder(this.asterAccountId, ord.symbol, ord.clientOrderId, {
-          signal,
-          beforeSend: () => {
-            const cur = this.store.getOrder(ord.clientOrderId) ?? ord;
-            if (!isTerminalOrderStatus(cur.status)) {
-              this.store.upsertOrder({ ...cur, status: 'canceling', updatedAt: this.now() });
-            }
-          },
-        });
-      } catch { /* best effort on drain */ }
-      state.makerOrder = null;
+      if (state.makerOrder) await this.cancelMakerOrder(state.makerOrder, config, signal);
     }
+  }
+
+  private hasAccountedTerminal(clientOrderId: string): boolean {
+    const order = this.store.getOrder(clientOrderId);
+    return !!order && order.closedAt !== null && isTerminalOrderStatus(order.status) &&
+      cmp(order.accountedQty, order.filledQty) === 0 &&
+      (isZero(order.filledQty) || (order.avgPrice !== null && order.accountedNotional != null &&
+        cmp(order.accountedNotional, mul(order.filledQty, order.avgPrice)) === 0));
+  }
+
+  private persistBeforeSend(order: WickOrderRecord, positionId: string): void {
+    const position = this.store.getPosition(positionId);
+    if (this.reportQueues.has(positionId) || !position || (position.status !== 'unwinding' && position.status !== 'hedged') ||
+        cmp(sub(position.asterQty, position.asterClosedQty), order.qty) < 0 ||
+        this.store.listOrdersForPosition(positionId).some(original => original.role === 'unwind' && !this.hasAccountedTerminal(original.clientOrderId))) {
+      throw new Error('平仓原单状态或剩余数量已变化，须先核对原单');
+    }
+    this.store.upsertOrder(order);
+    this.orderToPos.set(order.clientOrderId, positionId);
+  }
+
+  private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal): Promise<boolean> {
+    try {
+      const result = await this.aster.cancelOrder(this.asterAccountId, order.symbol, order.clientOrderId, {
+        signal, beforeSend: () => {
+          const current = this.store.getOrder(order.clientOrderId)!;
+          if (current.statusAt == null && !isTerminalOrderStatus(current.status) && current.status !== 'unknown') {
+            this.store.upsertOrder({ ...current, status: 'canceling', statusAt: null, updatedAt: this.now() });
+          }
+        },
+      });
+      const report = 'missing' in result
+        ? await this.aster.queryOrder(this.asterAccountId, order.symbol, order.clientOrderId, { signal })
+        : result;
+      if (report?.clientOrderId === order.clientOrderId) await this.handleAsterUnwindUpdate(report, config, signal);
+    } catch { /* A concurrent WS terminal can still prove the cancel. */ }
+    if (this.hasAccountedTerminal(order.clientOrderId)) return true;
+    if (!signal.aborted) this.escalateAttention(order.positionId!, `Aster 平仓撤单 ${order.clientOrderId} 未获终态及成交确认，请核对原单`);
+    return false;
   }
 
   private enqueueReport<T>(positionId: string, work: () => Promise<T>): Promise<T> {
@@ -236,7 +246,7 @@ export class WickUnwinder {
       try { return await work(); }
       finally {
         release();
-        void tail.then(() => { if (this.reportQueues.get(positionId) === tail) this.reportQueues.delete(positionId); });
+        if (this.reportQueues.get(positionId) === tail) this.reportQueues.delete(positionId);
       }
     })();
   }
@@ -246,58 +256,69 @@ export class WickUnwinder {
     report: LimitOrderReport,
     config: WickConfig,
     signal: AbortSignal,
-    asterWasMaker: boolean,
+    storedFill: boolean,
   ): Promise<string> {
     const at = this.now();
-    const state = this.active.get(positionId);
-
-    const claimedDelta = this.store.tx(() => {
-      const existing = this.store.getOrder(report.clientOrderId);
-      const terminal = isTerminalOrderStatus(report.status);
-      let mergedOrder: WickOrderRecord | null = null;
-      if (existing) {
-        mergedOrder = mergeOrderMonotonic(existing, {
-          ...existing,
-          exchangeOrderId: report.orderId || existing.exchangeOrderId,
-          filledQty: report.filledQuantity,
-          avgPrice: report.averagePrice ?? existing.avgPrice,
-          status: report.status,
-          updatedAt: at,
-          closedAt: terminal ? at : null,
-        });
-        this.store.upsertOrder(mergedOrder);
-      }
-      if (state && state.makerOrder?.clientOrderId === report.clientOrderId) {
-        if (terminal) {
-          state.makerOrder = null;
-          this.orderToPos.delete(report.clientOrderId);
-        } else if (mergedOrder) {
-          // Keep in-memory makerOrder status in sync (e.g., unknown -> new) to stop redundant reconcile loops (P2-3)
-          state.makerOrder = mergedOrder;
-        }
-      }
-
-      const delta = this.store.claimOrderFillDelta(report.clientOrderId, report.filledQuantity, at);
-      if (isZero(delta)) return '0';
-
-      const cur = this.store.getPosition(positionId);
-      if (!cur) return '0';
-      const avgPrice = report.averagePrice ?? report.price ?? cur.asterAvgPrice;
-      const nextClosed = add(cur.asterClosedQty, delta);
-      const nextAvg = weightedAvgPrice(cur.asterClosedQty, cur.asterCloseAvgPrice, delta, avgPrice);
-      this.store.upsertPosition({
-        ...cur,
-        // Never regress a closed or attention position back to unwinding (Round-2 P0-2)
-        status: cur.status === 'attention' ? 'attention' : cur.status === 'closed' ? 'closed' : 'unwinding',
-        unwindingAt: cur.unwindingAt ?? at,
-        asterClosedQty: nextClosed,
-        asterCloseAvgPrice: nextAvg,
-        updatedAt: at,
-      });
-      return delta;
+    const existing = this.store.getOrder(report.clientOrderId);
+    if (!existing || existing.role !== 'unwind' || existing.positionId !== positionId) return '0';
+    // A preceding queued report may have pinned the venue id since this frame was received.
+    try { assertWickReport(report, existing, 'unwind', 'live'); }
+    catch {
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 回报身份不符`;
+      if (this.store.getPosition(positionId)?.status === 'closed') this.onHaltRequired(reason, positionId);
+      else this.escalateAttention(positionId, reason);
+      return '0';
+    }
+    // Replaying a price/quantity checkpoint supplies no new venue status or clock.
+    const merged = storedFill ? { ...existing, closedAt: isTerminalOrderStatus(existing.status) ? existing.closedAt ?? at : null } : mergeOrderMonotonic(existing, {
+      ...existing, exchangeOrderId: report.orderId || existing.exchangeOrderId, filledQty: report.filledQuantity,
+      avgPrice: report.averagePrice, reportAt: report.updateTime, statusAt: report.updateTime, status: report.status,
+      updatedAt: at, closedAt: isTerminalOrderStatus(report.status) ? at : null,
     });
+    let delta;
+    try {
+      // Retain the maximum observed quantity if accounting fails or the process stops before COMMIT.
+      // Leave a new terminal open for reconciliation until its fill checkpoint and position commit.
+      this.store.upsertOrder({ ...merged, closedAt: isTerminalOrderStatus(merged.status) ? existing.closedAt : null });
+      delta = this.store.tx(() => {
+        this.store.upsertOrder(merged);
+        const change = this.store.claimOrderFill(existing, merged.filledQty, merged.avgPrice, merged.reportAt ?? report.updateTime);
+        if (!change) return null;
+        const cur = this.store.getPosition(positionId);
+        if (!cur) throw new Error('平仓委托的关联仓位缺失');
+        const total = accrueFill(cur.asterClosedQty, cur.asterCloseAvgPrice, cur.asterCloseNotional, change.qty, change.notional);
+        if (cmp(total.qty, cur.asterQty) > 0) throw new Error('累计平仓量超出原仓位');
+        const next = {
+          ...cur, status: cur.status === 'hedged' ? 'unwinding' as const : cur.status,
+          unwindingAt: cur.unwindingAt ?? at, updatedAt: at, asterClosedQty: total.qty,
+          asterCloseNotional: total.notional, asterCloseAvgPrice: total.avg,
+        };
+        if (cur.status === 'closed' && cur.netPnlUsd !== null) Object.assign(next, pnlForPosition(this.store, next));
+        this.store.upsertPosition(next);
+        return change;
+      });
+    } catch (error) {
+      // Keep the original actionable. The position and accounting checkpoint did not advance.
+      const reason = `Aster 平仓原单 ${report.clientOrderId} 待核对：${sanitizeErrorText(error)}`;
+      if (this.store.getPosition(positionId)?.status === 'closed' && cmp(existing.accountedQty, report.filledQuantity) === 0) {
+        this.onHaltRequired(reason, positionId); // The durable raw correction will be replayed into its original reporting day.
+      } else {
+        this.escalateAttention(positionId, reason);
+      }
+      return '0';
+    }
 
-    if (isZero(claimedDelta)) return '0';
+    const state = this.active.get(positionId);
+    if (isTerminalOrderStatus(merged.status)) this.orderToPos.delete(report.clientOrderId);
+    if (state?.makerOrder?.clientOrderId === report.clientOrderId) {
+      state.makerOrder = isTerminalOrderStatus(merged.status) ? null : merged;
+    }
+    const updated = this.store.getPosition(positionId);
+    if (updated?.status === 'closed') {
+      if (delta && updated.netPnlUsd !== null) this.onPositionClosed?.(updated);
+      return delta?.qty ?? '0';
+    }
+    if (!delta && !isTerminalOrderStatus(merged.status)) return '0';
 
     // Dispatch Binance unwind ONLY for the true unclosed gap: max(0, min(binanceQty, asterClosedQty) - binanceClosedQty) (P0-2)
     const afterAster = this.store.getPosition(positionId);
@@ -309,9 +330,9 @@ export class WickUnwinder {
       if (cmp(gap, '0') > 0) {
         await this.hedger.executeBinanceUnwind(positionId, gap, config, signal, report.tradeTime ?? at);
       }
-      await this.checkAndFinalizeClosed(positionId, asterWasMaker, signal);
+      this.checkAndFinalizeClosed(positionId);
     }
-    return claimedDelta;
+    return delta?.qty ?? '0';
   }
 
   private async resolveUnwindRules(symbol: string, signal: AbortSignal): Promise<{ tickSize: string; commonQtyStep: string }> {
@@ -336,15 +357,38 @@ export class WickUnwinder {
     if (this.inFlightPositions.has(pos.id)) return;
     this.inFlightPositions.add(pos.id);
     try {
+      if (pos.mode === 'live') {
+        const tracked = this.active.get(pos.id)?.makerOrder?.clientOrderId;
+        // Process a previous generation's intents before computing any new order's remaining quantity.
+        for (const original of this.store.listOrdersForPosition(pos.id)) {
+          if (original.role !== 'unwind' || original.clientOrderId === tracked || this.hasAccountedTerminal(original.clientOrderId)) continue;
+          const report = await this.aster.queryOrder(this.asterAccountId, original.symbol, original.clientOrderId, { signal }).catch(() => null);
+          if (report) {
+            try { assertWickReport(report, original, 'unwind', 'live'); }
+            catch { this.escalateAttention(pos.id, `平仓原单 ${original.clientOrderId} 查询回报身份不符`); return; }
+            await this.handleAsterUnwindUpdate(report, config, signal);
+          }
+          if (!this.hasAccountedTerminal(original.clientOrderId)) {
+            if (report && !isTerminalOrderStatus(report.status)) {
+              if (!await this.cancelMakerOrder(original, config, signal)) return;
+            } else {
+              this.escalateAttention(pos.id, `平仓原单 ${original.clientOrderId} 未取得终态与完整成交证据，须核对原单`);
+              return;
+            }
+          }
+        }
+      }
       const freshPos = this.store.getPosition(pos.id);
       if (!freshPos || freshPos.status === 'closed' || freshPos.status === 'attention' || freshPos.status === 'hedging') return;
 
       const at = this.now();
       const remainingAster = sub(freshPos.asterQty, freshPos.asterClosedQty);
       const remainingBin = sub(freshPos.binanceQty, freshPos.binanceClosedQty);
-      if (cmp(remainingAster, '0') <= 0 && cmp(remainingBin, '0') <= 0 && cmp(freshPos.asterClosedQty, '0') > 0) {
-        await this.checkAndFinalizeClosed(freshPos.id, config.unwindMode === 'maker_first' && !forced, signal);
-        return;
+      if (!isZero(freshPos.asterClosedQty) && Number(remainingAster) * Number(freshPos.asterAvgPrice) < 15 &&
+          Number(remainingBin) * Number(freshPos.binanceAvgPrice) < 15) {
+        const maker = this.active.get(pos.id)?.makerOrder;
+        if (maker && !await this.cancelMakerOrder(maker, config, signal)) return;
+        if (this.checkAndFinalizeClosed(pos.id)) return;
       }
 
       // Freshness-enforced Binance book on non-forced path (P1-5 / L100)
@@ -414,19 +458,28 @@ export class WickUnwinder {
         const updatedShadow = this.store.tx(() => {
           const cur = this.store.getPosition(latestPos.id);
           if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return false;
+          this.store.upsertOrder({
+            clientOrderId: makeUnwindOrderId(), exchangeOrderId: null, mode: 'shadow', symbol: cur.symbol,
+            role: 'unwind', orderType: makerClose ? 'GTX' : 'IOC', tier: 0, side: cur.direction === 'long_aster' ? 'sell' : 'buy',
+            price: astClosePx, qty: cur.asterQty, filledQty: cur.asterQty, accountedQty: cur.asterQty,
+            accountedNotional: mul(cur.asterQty, astClosePx), avgPrice: astClosePx, anchorPrice: astClosePx,
+            targetBps: 0, status: 'filled', positionId: cur.id, createdAt: at, updatedAt: at, closedAt: at,
+          });
           this.store.upsertPosition({
             ...cur,
             status: 'unwinding',
             unwindingAt: cur.unwindingAt ?? at,
             asterClosedQty: cur.asterQty,
             asterCloseAvgPrice: astClosePx,
+            asterCloseNotional: mul(cur.asterQty, astClosePx),
             binanceClosedQty: cur.binanceQty,
             binanceCloseAvgPrice: binClosePx,
+            binanceCloseNotional: mul(cur.binanceQty, binClosePx),
             updatedAt: at,
           });
           return true;
         });
-        if (updatedShadow) await this.checkAndFinalizeClosed(latestPos.id, makerClose, signal);
+        if (updatedShadow) this.checkAndFinalizeClosed(latestPos.id);
         return;
       }
 
@@ -450,7 +503,7 @@ export class WickUnwinder {
     clientOrderId: string,
     config: WickConfig,
     signal: AbortSignal,
-    asterWasMaker: boolean,
+    allowWorkingMaker: boolean,
   ): Promise<{ settled: boolean; report: LimitOrderReport | null }> {
     for (const delay of UNCERTAIN_ASTER_BACKOFF_MS) {
       if (signal.aborted) return { settled: false, report: null };
@@ -458,16 +511,20 @@ export class WickUnwinder {
       try {
         const rep = await this.aster.queryOrder(this.asterAccountId, symbol, clientOrderId, { signal });
         if (rep) {
-          await this.handleAsterUnwindUpdate(rep, config, signal, asterWasMaker);
-          if (isTerminalOrderStatus(rep.status)) return { settled: true, report: rep };
+          assertWickReport(rep, this.store.getOrder(clientOrderId), 'unwind', 'live');
+          await this.handleAsterUnwindUpdate(rep, config, signal);
+          if (isTerminalOrderStatus(rep.status)) {
+            if (this.hasAccountedTerminal(clientOrderId)) return { settled: true, report: rep };
+            continue; // A stale terminal below an already observed fill cannot release the order.
+          }
           // Still open on venue -> cancel it if IOC/forced, or leave managed if maker
-          if (!asterWasMaker) {
+          if (!allowWorkingMaker) {
             const canceled = await this.aster.cancelOrder(this.asterAccountId, symbol, clientOrderId, {
               signal, beforeSend: () => undefined,
             }).catch(() => null);
-            if (canceled && !('missing' in canceled)) {
-              await this.handleAsterUnwindUpdate(canceled, config, signal, false);
-              if (isTerminalOrderStatus(canceled.status)) return { settled: true, report: canceled };
+            if (canceled && !('missing' in canceled) && canceled.clientOrderId === clientOrderId && canceled.symbol === symbol) {
+              await this.handleAsterUnwindUpdate(canceled, config, signal);
+              if (this.hasAccountedTerminal(clientOrderId)) return { settled: true, report: canceled };
             }
           } else {
             return { settled: true, report: rep };
@@ -495,7 +552,7 @@ export class WickUnwinder {
       if (cmp(remBin, '0') > 0) {
         await this.hedger.executeBinanceUnwind(pos.id, remBin, config, signal, at);
       }
-      await this.checkAndFinalizeClosed(pos.id, true, signal);
+      this.checkAndFinalizeClosed(pos.id);
       return;
     }
 
@@ -510,7 +567,8 @@ export class WickUnwinder {
     const closeSide: 'buy' | 'sell' = curPos.direction === 'long_aster' ? 'sell' : 'buy';
     const qty = floorToStep(remainingAster, rules.commonQtyStep);
     if (isZero(qty)) {
-      await this.checkAndFinalizeClosed(pos.id, true, signal);
+      if (state.makerOrder && !await this.cancelMakerOrder(state.makerOrder, config, signal)) return;
+      if (!this.checkAndFinalizeClosed(pos.id)) this.escalateAttention(pos.id, '平仓余量低于双所共同步长，须核对两腿残余敞口');
       return;
     }
 
@@ -528,34 +586,7 @@ export class WickUnwinder {
     // Reprice every 2s if resting order moved away from top of book
     if (state.makerOrder) {
       if (cmp(state.makerOrder.price, targetPrice) === 0 || at - state.lastRepriceAt < MAKER_REPRICE_MS) return;
-      const old = state.makerOrder;
-      try {
-        const canceled = await this.aster.cancelOrder(this.asterAccountId, old.symbol, old.clientOrderId, {
-          signal,
-          beforeSend: () => {
-            const dbOrd = this.store.getOrder(old.clientOrderId) ?? old;
-            if (!isTerminalOrderStatus(dbOrd.status)) {
-              this.store.upsertOrder({ ...dbOrd, status: 'canceling', updatedAt: this.now() });
-            }
-          },
-        });
-        if (!('missing' in canceled)) {
-          await this.handleAsterUnwindUpdate(canceled, config, signal, true);
-        } else {
-          // -2011: query without swallowing error (P0-5)
-          const q = await this.aster.queryOrder(this.asterAccountId, old.symbol, old.clientOrderId, { signal });
-          if (q) {
-            await this.handleAsterUnwindUpdate(q, config, signal, true);
-          } else {
-            this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(old.clientOrderId), {
-              ...old, status: 'canceled', updatedAt: this.now(), closedAt: this.now(),
-            }));
-            state.makerOrder = null;
-          }
-        }
-      } catch {
-        // Leave makerOrder in place until confirmed canceled
-      }
+      await this.cancelMakerOrder(state.makerOrder, config, signal);
       return; // Phase A -> Phase B
     }
 
@@ -566,6 +597,7 @@ export class WickUnwinder {
       mode: 'live',
       symbol: curPos.symbol,
       role: 'unwind',
+      orderType: 'GTX',
       tier: 0,
       side: closeSide,
       price: priceAtOffsetBps(targetPrice, 0, rules.tickSize, closeSide === 'sell' ? 'ceil' : 'floor'),
@@ -599,17 +631,17 @@ export class WickUnwinder {
         {
           signal,
           beforeSend: () => {
-            this.store.upsertOrder(rec);
-            this.orderToPos.set(clientOrderId, curPos.id);
+            this.persistBeforeSend(rec, curPos.id);
             state.makerOrder = rec;
             state.lastRepriceAt = at;
             persisted = true;
           },
         },
       );
-      await this.handleAsterUnwindUpdate(rep, config, signal, true);
+      assertWickReport(rep, this.store.getOrder(clientOrderId) ?? rec, 'unwind', 'live');
+      await this.handleAsterUnwindUpdate(rep, config, signal);
     } catch (error) {
-      if (error instanceof AsterOrderError && error.kind === 'rejected') {
+      if (error instanceof AsterOrderError && error.kind === 'rejected' && !this.store.getOrder(clientOrderId)?.exchangeOrderId) {
         if (persisted) {
           this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(clientOrderId), {
             ...rec, status: 'rejected', updatedAt: this.now(), closedAt: this.now(),
@@ -620,8 +652,9 @@ export class WickUnwinder {
       } else if (persisted) {
         // Uncertain: DO NOT clear makerOrder — keep tracked as unknown until reconciled (P0-2)
         const unk: WickOrderRecord = { ...rec, status: 'unknown', updatedAt: this.now() };
-        this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(clientOrderId), unk));
-        state.makerOrder = unk;
+        const merged = mergeOrderMonotonic(this.store.getOrder(clientOrderId), unk);
+        this.store.upsertOrder(merged);
+        state.makerOrder = isTerminalOrderStatus(merged.status) ? null : merged;
       }
     }
   }
@@ -634,53 +667,7 @@ export class WickUnwinder {
     config: WickConfig,
     signal: AbortSignal,
   ): Promise<void> {
-    // 1. Reconcile any unknown maker order, then cancel resting maker unwind and require terminal confirmation (P2-3)
-    if (state.makerOrder && state.makerOrder.status === 'unknown') {
-      const rec = await this.reconcileUncertainAsterOrder(pos.id, pos.symbol, state.makerOrder.clientOrderId, config, signal, false);
-      if (!rec.settled) return;
-      if (!rec.report || isTerminalOrderStatus(rec.report.status)) {
-        state.makerOrder = null;
-      }
-    }
-    if (state.makerOrder) {
-      const old = state.makerOrder;
-      try {
-        const res = await this.aster.cancelOrder(this.asterAccountId, old.symbol, old.clientOrderId, {
-          signal,
-          beforeSend: () => {
-            const dbOrd = this.store.getOrder(old.clientOrderId) ?? old;
-            if (!isTerminalOrderStatus(dbOrd.status)) {
-              this.store.upsertOrder({ ...dbOrd, status: 'canceling', updatedAt: this.now() });
-            }
-          },
-        });
-        let confirmedTerminal = false;
-        if (!('missing' in res)) {
-          await this.handleAsterUnwindUpdate(res, config, signal, false);
-          confirmedTerminal = isTerminalOrderStatus(res.status);
-        } else {
-          const q = await this.aster.queryOrder(this.asterAccountId, old.symbol, old.clientOrderId, { signal });
-          if (q) {
-            await this.handleAsterUnwindUpdate(q, config, signal, false);
-            confirmedTerminal = isTerminalOrderStatus(q.status);
-          } else {
-            this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(old.clientOrderId), {
-              ...old, status: 'canceled', updatedAt: this.now(), closedAt: this.now(),
-            }));
-            confirmedTerminal = true;
-          }
-        }
-        if (!confirmedTerminal) {
-          this.escalateAttention(pos.id, `强平前撤回 Aster Maker 挂单 ${old.clientOrderId} 未获终态确认，已停机防重复平仓`);
-          return;
-        }
-        state.makerOrder = null;
-        this.orderToPos.delete(old.clientOrderId);
-      } catch (error) {
-        this.escalateAttention(pos.id, `强平前撤回 Aster Maker 挂单 ${old.clientOrderId} 失败：${sanitizeErrorText(error)}`);
-        return;
-      }
-    }
+    if (state.makerOrder && !await this.cancelMakerOrder(state.makerOrder, config, signal)) return;
 
     let rules: { tickSize: string; commonQtyStep: string };
     try {
@@ -713,6 +700,7 @@ export class WickUnwinder {
         mode: 'live',
         symbol: latest.symbol,
         role: 'unwind',
+        orderType: slip > 0 ? 'IOC' : 'MARKET',
         tier: 0,
         side: closeSide,
         price: px,
@@ -738,8 +726,7 @@ export class WickUnwinder {
             }, {
               signal,
               beforeSend: () => {
-                this.store.upsertOrder(rec);
-                this.orderToPos.set(clientOrderId, latest.id);
+                this.persistBeforeSend(rec, latest.id);
                 persisted = true;
               },
             })
@@ -748,16 +735,20 @@ export class WickUnwinder {
             }, {
               signal,
               beforeSend: () => {
-                this.store.upsertOrder(rec);
-                this.orderToPos.set(clientOrderId, latest.id);
+                this.persistBeforeSend(rec, latest.id);
                 persisted = true;
               },
             });
 
+        assertWickReport(rep, this.store.getOrder(clientOrderId) ?? rec, 'unwind', 'live');
         // Unified transactional accounting + exact gap Binance follow (NO double accounting or double Binance unwind! P0-2)
-        await this.handleAsterUnwindUpdate(rep, config, signal, false);
+        await this.handleAsterUnwindUpdate(rep, config, signal);
+        if (!this.hasAccountedTerminal(clientOrderId)) {
+          const verified = await this.reconcileUncertainAsterOrder(latest.id, latest.symbol, clientOrderId, config, signal, false);
+          if (!verified.settled) return;
+        }
       } catch (error) {
-        if (error instanceof AsterOrderError && error.kind === 'rejected') {
+        if (error instanceof AsterOrderError && error.kind === 'rejected' && !this.store.getOrder(clientOrderId)?.exchangeOrderId) {
           if (persisted) {
             this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(clientOrderId), {
               ...rec, status: 'rejected', updatedAt: this.now(), closedAt: this.now(),
@@ -792,66 +783,11 @@ export class WickUnwinder {
         const outcome = await this.hedger.executeBinanceUnwind(finalPos.id, binGap, config, signal, this.now());
         if (!outcome.ok) return;
       }
-      await this.checkAndFinalizeClosed(finalPos.id, false, signal);
+      this.checkAndFinalizeClosed(finalPos.id);
     }
   }
 
-  private async checkAndFinalizeClosed(positionId: string, asterWasMakerClose: boolean, signal: AbortSignal): Promise<void> {
-    const pre = this.store.getPosition(positionId);
-    if (!pre || pre.status === 'closed' || pre.status === 'attention' || pre.status === 'hedging') return;
-    // Require actual closing volume before finalizing (P1-5)
-    if (isZero(pre.asterClosedQty)) return;
-    const preRemAstUsd = Math.max(0, Number(sub(pre.asterQty, pre.asterClosedQty))) * Number(pre.asterAvgPrice);
-    const preRemBinUsd = Math.max(0, Number(sub(pre.binanceQty, pre.binanceClosedQty))) * Number(pre.binanceAvgPrice ?? pre.asterAvgPrice);
-    if (preRemAstUsd >= 15 || preRemBinUsd >= 15) return;
-
-    // Confirm any resting maker unwind order is terminal BEFORE finalizing closed (Round-2 P0-2b / P1-5)
-    const state = this.active.get(positionId);
-    if (state?.makerOrder) {
-      const old = state.makerOrder;
-      try {
-        const res = await this.aster.cancelOrder(this.asterAccountId, old.symbol, old.clientOrderId, {
-          signal,
-          beforeSend: () => {
-            const dbOrd = this.store.getOrder(old.clientOrderId) ?? old;
-            if (!isTerminalOrderStatus(dbOrd.status)) {
-              this.store.upsertOrder({ ...dbOrd, status: 'canceling', updatedAt: this.now() });
-            }
-          },
-        });
-        if (!('missing' in res)) {
-          if (!isTerminalOrderStatus(res.status)) return;
-          // Persist confirmed terminal cancel + closedAt so wk-u* never lingers in listActiveOrders('live') (Round-3 P2-1)
-          const doneAt = this.now();
-          this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(old.clientOrderId), {
-            ...old,
-            exchangeOrderId: res.orderId || old.exchangeOrderId,
-            filledQty: res.filledQuantity,
-            avgPrice: res.averagePrice ?? old.avgPrice,
-            status: res.status,
-            updatedAt: doneAt,
-            closedAt: doneAt,
-          }));
-        } else {
-          const q = await this.aster.queryOrder(this.asterAccountId, old.symbol, old.clientOrderId, { signal });
-          if (q && !isTerminalOrderStatus(q.status)) return;
-          this.store.upsertOrder(mergeOrderMonotonic(this.store.getOrder(old.clientOrderId), {
-            ...old,
-            ...(q ? { exchangeOrderId: q.orderId || old.exchangeOrderId, filledQty: q.filledQuantity, avgPrice: q.averagePrice ?? old.avgPrice, status: q.status } : { status: 'canceled' as const }),
-            updatedAt: this.now(),
-            closedAt: this.now(),
-          }));
-        }
-        if (state.makerOrder?.clientOrderId === old.clientOrderId) {
-          state.makerOrder = null;
-          this.orderToPos.delete(old.clientOrderId);
-        }
-      } catch {
-        // Cannot confirm maker order is canceled -> defer finalizing so dust fills cannot reopen a closed position
-        return;
-      }
-    }
-
+  private checkAndFinalizeClosed(positionId: string): boolean {
     const at = this.now();
     // Atomic re-check & finalize inside SQLite tx so concurrent callers never double-close or overwrite fresh fills (Round-2 P0-2b)
     const closed = this.store.tx((): WickPositionRecord | null => {
@@ -861,28 +797,31 @@ export class WickUnwinder {
       const remAstUsd = Math.max(0, Number(sub(cur.asterQty, cur.asterClosedQty))) * Number(cur.asterAvgPrice);
       const remBinUsd = Math.max(0, Number(sub(cur.binanceQty, cur.binanceClosedQty))) * Number(cur.binanceAvgPrice ?? cur.asterAvgPrice);
       if (remAstUsd >= 15 || remBinUsd >= 15) return null;
-      const pnl = computePositionPnl(cur, asterWasMakerClose);
+      if (this.store.listOrdersForPosition(cur.id).some(o => o.role === 'unwind' && !this.hasAccountedTerminal(o.clientOrderId))) return null;
+      if (this.store.listUnsettledHedges().some(h => h.positionId === cur.id)) return null;
+      const pnl = pnlForPosition(this.store, cur);
       const next: WickPositionRecord = {
         ...cur,
-        status: 'closed',
-        exitSpreadBps: pnl.exitSpreadBps,
-        realizedPnlUsd: pnl.realizedPnlUsd,
-        feesUsd: pnl.feesUsd,
-        netPnlUsd: pnl.netPnlUsd,
-        closedAt: at,
+        ...pnl,
+        status: pnl.netPnlUsd === null ? 'attention' : 'closed',
+        closedAt: pnl.netPnlUsd === null ? null : at,
         updatedAt: at,
       };
       this.store.upsertPosition(next);
       return next;
     });
-    if (!closed) return;
-
+    if (!closed) return false;
+    if (closed.status === 'attention') {
+      this.escalateAttention(positionId, closed.attentionReason!);
+      return true;
+    }
     this.active.delete(positionId);
     try { this.onPositionClosed?.(closed); } catch { /* ignore */ }
     this.onAlert(
       'progress',
-      `【Aster 接针平仓完成】${closed.mode === 'shadow' ? '[影子] ' : ''}${closed.symbol} 净盈亏 $${Number(closed.netPnlUsd ?? '0').toFixed(2)}（毛利 $${Number(closed.realizedPnlUsd ?? '0').toFixed(2)}，费用 $${Number(closed.feesUsd ?? '0').toFixed(2)}，持仓 ${Math.round((at - closed.openedAt) / 1000)}s）`,
+      `【Aster 接针平仓完成】${closed.mode === 'shadow' ? '[影子] ' : ''}${closed.symbol} 净盈亏 $${Number(closed.netPnlUsd ?? '0').toFixed(2)}（毛利 $${Number(closed.realizedPnlUsd ?? '0').toFixed(2)}，估算手续费 $${Number(closed.feesUsd ?? '0').toFixed(2)}，持仓 ${Math.round((at - closed.openedAt) / 1000)}s）`,
     );
+    return true;
   }
 
   private escalateAttention(positionId: string, reason: string): void {
@@ -891,7 +830,7 @@ export class WickUnwinder {
     const safeReason = sanitizeErrorText(reason);
     this.store.upsertPosition({
       ...cur,
-      status: 'attention',
+      status: 'attention', closedAt: null, netPnlUsd: null, feesUsd: null,
       attentionReason: safeReason,
       updatedAt: this.now(),
     });

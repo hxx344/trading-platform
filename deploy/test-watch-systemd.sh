@@ -11,6 +11,8 @@ set -Eeuo pipefail
 repository=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 service=main-watch
 units=(main-watch.service main-watch.timer main-watch-heartbeat.service)
+override=/run/systemd/system/main-watch-heartbeat.service.d/ci-listen.conf
+[[ ! -e $override && ! -L $override ]] || exit 1
 for target in /opt/main-watch /etc/main-watch /var/lib/main-watch "${units[@]/#//etc/systemd/system/}" /usr/local/bin/main-watch; do
   [[ ! -e $target && ! -L $target ]] || { echo "Refusing to replace an existing fixture target: $target" >&2; exit 1; }
 done
@@ -24,6 +26,7 @@ cleanup() {
   if ((result)); then journalctl -u main-watch.service -u main-watch-heartbeat.service -u main-watch.timer --no-pager -n 60 || true; fi
   [[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null || true
   [[ -z $release_pid ]] || kill "$release_pid" 2>/dev/null || true
+  rm -f -- "$override"
   systemctl disable --now main-watch.timer main-watch-heartbeat.service >/dev/null 2>&1 || true
   rm -f "${units[@]/#//etc/systemd/system/}" /usr/local/bin/main-watch
   rm -rf /opt/main-watch /etc/main-watch /var/lib/main-watch /var/lib/private/main-watch
@@ -48,6 +51,8 @@ root = sys.argv[1]
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
+        if self.path == '/ci-receiver':
+            self.send_response_only(404); self.send_header('Server', 'main-watch'); self.end_headers(); return
         self.send_response(200 if self.path == '/api/ready' else 503); self.end_headers()
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
@@ -238,4 +243,117 @@ echo '== management command and uninstall'
 bash "${installer[@]}" --uninstall
 [[ ! -e /etc/systemd/system/main-watch.timer && ! -e /opt/main-watch && -f /etc/main-watch/config ]]
 if systemctl is-active --quiet main-watch.timer; then echo 'Timer still active after uninstall' >&2; exit 1; fi
+
+echo '== upgrade the workbench receiver at 7745181 using its own config and units'
+legacy_source="$fixture/workbench"
+legacy_commit=7745181e4a8faf6e9e40e4cbc4e88a43392ae15f
+legacy_repo="$repository/.watch-legacy"
+[[ $(git -c safe.directory="$legacy_repo" -C "$legacy_repo" rev-parse HEAD) == "$legacy_commit" ]]
+mkdir "$legacy_source"
+git -c safe.directory="$legacy_repo" -C "$legacy_repo" archive "$legacy_commit" deploy/install-main-watch.sh tools/main-watch/main_watch.py |
+  tar -x -C "$legacy_source" --no-same-owner
+chmod -R go-w,a+rX "$legacy_source"
+mv -- /etc/main-watch/config "$fixture/pre-legacy-config"
+legacy_listen="127.0.0.1:$(free_port)"
+legacy_token=$(printf 'c%.0s' {1..40})
+legacy_secret='fixture-only-signing-value'
+bash "$legacy_source/deploy/install-main-watch.sh" --source "$legacy_source" --revision "$legacy_commit" --main "127.0.0.1:$port" \
+  --checks "tcp://127.0.0.1:$port" --heartbeat-listen "$legacy_listen" --heartbeat-token "$legacy_token" \
+  --name 'fixture-receiver' --threshold 7 --remind 17 --webhook "http://127.0.0.1:$port/hook" --secret "$legacy_secret" >/dev/null
+legacy_config=/etc/main-watch/config
+for pair in "MAIN=127.0.0.1:$port" "CHECKS=tcp://127.0.0.1:$port" "HEARTBEAT_LISTEN=$legacy_listen" \
+    "HEARTBEAT_TOKEN=$legacy_token" "FEISHU_WEBHOOK=http://127.0.0.1:$port/hook" "FEISHU_SECRET=$legacy_secret" \
+    'NAME=fixture-receiver' 'FAIL_THRESHOLD=7' 'REMIND_MINUTES=17'; do grep -Fxq -- "$pair" "$legacy_config"; done
+legacy_files=(/opt/main-watch/main_watch.py "${units[@]/#//etc/systemd/system/}" /usr/local/bin/main-watch "$legacy_config")
+sha256sum "${legacy_files[@]}" >"$fixture/legacy.sha256"
+legacy_state() {
+  [[ $(stat -c '%U:%G %a' "$legacy_config") == "root:$service 640" ]] || return 1
+  for name in main-watch.timer main-watch-heartbeat.service; do
+    systemctl is-enabled --quiet "$name" && systemctl is-active --quiet "$name" || return 1
+  done
+  local headers
+  headers=$(curl --noproxy '*' --max-time 2 -sS -D - -o /dev/null "http://$legacy_listen/heartbeat") || return 1
+  grep -Eq '^HTTP/[^ ]+ 404 ' <<<"$headers" && grep -Eiq '^Server: main-watch[[:space:]]*$' <<<"$headers"
+}
+legacy_state
+touch "$fixture/fail"
+candidate_listen="127.0.0.1:$(free_port)"
+mkdir "$fixture/status-bin"
+cat >"$fixture/status-bin/systemctl" <<'SH'
+#!/bin/sh
+case "$*" in "show --all -p LoadState -p ActiveState -p UnitFileState $CI_STATUS_UNIT")
+  printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; exit 1 ;;
+esac
+exec /usr/bin/systemctl "$@"
+SH
+chmod 755 "$fixture/status-bin/systemctl"
+for affected in main-watch.timer main-watch-heartbeat.service; do
+  if PATH="$fixture/status-bin:$PATH" CI_STATUS_UNIT="$affected" bash "${installer[@]}" --heartbeat-listen "$candidate_listen" >"$fixture/status-failed.log" 2>&1; then exit 1; fi
+  grep -Fq "无法确认 $affected 的原运行及启用状态" "$fixture/status-failed.log"
+  sha256sum --check --status "$fixture/legacy.sha256"
+  legacy_state
+done
+if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-failed.log" 2>&1; then echo 'Expected a failed upgrade' >&2; exit 1; fi
+grep -q '飞书测试消息发送失败' "$fixture/upgrade-failed.log"
+grep -q '已恢复原有文件与定时器状态' "$fixture/upgrade-failed.log"
+sha256sum --check --status "$fixture/legacy.sha256"
+legacy_state
+
+# A receiver refusing a stop cannot prevent recovery of the already stopped timer.
+mkdir -p -- "${override%/*}"
+printf '[Unit]\nRefuseManualStop=yes\n' >"$override"
+systemctl daemon-reload
+if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-stop-failed.log" 2>&1; then exit 1; fi
+grep -q '未能完整恢复巡检服务' "$fixture/upgrade-stop-failed.log"
+systemctl is-active --quiet main-watch.timer
+sha256sum --check --status "$fixture/legacy.sha256"
+rm -- "$override"
+systemctl daemon-reload
+
+# Type=simple reports active even for this idle process. The rollback must retain the saved originals.
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n' >"$override"
+systemctl daemon-reload
+if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-no-listener.log" 2>&1; then exit 1; fi
+systemctl is-active --quiet main-watch-heartbeat.service
+grep -q '飞书测试消息发送失败' "$fixture/upgrade-no-listener.log"
+if grep -q '已恢复原有文件与定时器状态' "$fixture/upgrade-no-listener.log"; then exit 1; fi
+saved=$(sed -n 's/^.*原文件备份保留在 \(.*\)。$/\1/p' "$fixture/upgrade-no-listener.log")
+[[ $saved == /opt/main-watch/.install-*/backup && -d $saved && $(stat -c '%u:%a' "${saved%/*}") == 0:700 ]]
+for index in "${!legacy_files[@]}"; do cmp -- "$saved/$index" "${legacy_files[$index]}"; done
+sha256sum --check --status "$fixture/legacy.sha256"
+# An unrelated process at the restored address redirects to a different listener with the expected identity.
+cat >"$fixture/redirect.py" <<'PY'
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header('Location', 'http://127.0.0.1:' + sys.argv[2] + '/ci-receiver')
+        self.end_headers()
+http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+PY
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I %s/redirect.py %s %s\n' "$fixture" "${legacy_listen##*:}" "$port" >"$override"
+systemctl daemon-reload
+if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-redirect.log" 2>&1; then exit 1; fi
+[[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' "http://$legacy_listen/heartbeat") == 302 ]]
+saved=$(sed -n 's/^.*原文件备份保留在 \(.*\)。$/\1/p' "$fixture/upgrade-redirect.log")
+[[ $saved == /opt/main-watch/.install-*/backup && -d $saved ]]
+for index in "${!legacy_files[@]}"; do cmp -- "$saved/$index" "${legacy_files[$index]}"; done
+rm -- "$override"
+systemctl daemon-reload
+systemctl restart main-watch-heartbeat.service
+for _ in {1..40}; do if legacy_state; then break; fi; sleep 0.25; done
+legacy_state
+rm "$fixture/fail"
+legacy_hash=$(sha256sum "$legacy_config")
+bash "${installer[@]}" >"$fixture/upgrade.log" 2>&1
+cmp "$program" /opt/main-watch/main_watch.py
+grep -q '已部署版本' "$fixture/upgrade.log"
+legacy_state
+receiver_started=$(systemctl show --property=ActiveEnterTimestampMonotonic --value main-watch-heartbeat.service)
+before=$(posts)
+bash "${installer[@]}" >"$fixture/upgrade-again.log" 2>&1
+grep -q '跳过部署' "$fixture/upgrade-again.log"
+[[ $(posts) == "$before" && $(sha256sum "$legacy_config") == "$legacy_hash" ]]
+[[ $(systemctl show --property=ActiveEnterTimestampMonotonic --value main-watch-heartbeat.service) == "$receiver_started" ]]
+if grep -Fq -e "$legacy_token" -e "$legacy_secret" "$fixture"/upgrade*.log; then echo 'Upgrade logged a fixture credential' >&2; exit 1; fi
 echo 'main-watch systemd acceptance passed'

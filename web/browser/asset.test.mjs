@@ -1,0 +1,206 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { ASSET_DB_FILE } from '../../src/asset/db.ts';
+import { importLedger } from '../../src/asset/import.ts';
+import { createAssetStore } from '../../src/asset/store.ts';
+import { OWNER, writeWorkbenchLedger } from '../../test/asset-fixture.ts';
+import { freeze, hidden, json, lateReply, launchBrowser, nextRequest, openPage, serve, visibleText } from './fixture.mjs';
+import { strictServer } from './strict-server.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(() => browser?.close());
+
+async function ledgerPage(t, breakChunk = false) {
+  let personal = false;
+  const calls = { sync: 0, ledger: 0, apply: 0 };
+  const site = await serve(t, async h => {
+    const from = join(h.dir, 'workbench.sqlite'), dataDir = join(h.dir, 'asset');
+    writeWorkbenchLedger(from);
+    importLedger({ from, owner: OWNER, dataDir });
+    const store = createAssetStore(join(dataDir, ASSET_DB_FILE));
+    t.after(() => store.close());
+    const view = await store.ledger();
+    const ledger = () => ({ ...view, ledger: { ...view.ledger, dataKind: personal ? 'personal' : 'example' } });
+    return { views: { asset: {
+      state: store.state, history: store.history, dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
+      ledger: () => { calls.ledger++; return ledger(); }, sync: () => { calls.sync++; return ledger(); },
+      importSource(body) {
+        const fingerprint = body.source?.file ?? 'fixture';
+        if (!body.apply) return { preview: true, fingerprint, summary: {
+          source: body.source?.file ?? '合成账本', rows: 6, periods: 1, baselineDate: '2026-11-01', baselineTotal: 500, resultingRows: 6, retained: [],
+        } };
+        assert.equal(body.fingerprint, fingerprint);
+        calls.apply++; personal = true;
+        return { ...ledger(), preview: false, alreadyImported: false, import: { backupName: 'fixture' } };
+      },
+    } } };
+  });
+  const url = await strictServer(t, site.origin);
+  const page = await openPage(t, browser, site);
+  await freeze(page);
+  await page.goto(url + '?page=asset');
+  const open = page.getByRole('button', { name: '导入原表数据' });
+  const panel = page.getByRole('region', { name: '导入原表数据' });
+  if (breakChunk) await page.route(/\/AssetImport\.tsx(?:\?.*)?$/, route => route.abort(), { times: 1 });
+  await open.click();
+  if (!breakChunk) await panel.waitFor();
+  return { page, calls, panel, open, personal: value => { personal = value; } };
+}
+
+test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
+  const { page, panel, calls } = await ledgerPage(t);
+  const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });
+  const file = name => ({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ file: name })) });
+  const bodies = [];
+  page.on('request', req => { if (req.url().endsWith('/api/asset/import')) bodies.push(req.postDataJSON()); });
+  await page.evaluate(() => {
+    const read = File.prototype.text;
+    File.prototype.text = async function () {
+      if (this.name === 'first.json') await new Promise(resolve => { window.releaseFileRead = resolve; });
+      return read.call(this);
+    };
+  });
+  await input.setInputFiles(file('first.json'));
+  const held = await nextRequest(page, '**/api/asset/import');
+  await input.setInputFiles(file('second.json'));
+  const second = await held.taken;
+  assert.equal(second.request().postDataJSON().source.file, 'second.json');
+  await page.evaluate(() => window.releaseFileRead());
+  await input.setInputFiles(file('last.json'));
+  assert.ok(await apply.isDisabled());
+  await second.continue();
+  await visibleText(panel.locator('.import-summary strong'), /^last\.json$/);
+  await apply.click();
+  await page.getByText('原表已导入，旧数据已自动备份').waitFor();
+  assert.deepEqual(bodies, [
+    { source: { file: 'second.json' }, apply: false },
+    { source: { file: 'last.json' }, apply: false },
+    { source: { file: 'last.json' }, apply: true, fingerprint: 'last.json' },
+  ]);
+  assert.equal(calls.apply, 1);
+});
+
+test('#62 读文件期间另一表单开始保存，提示重选并可恢复预览', async t => {
+  const { page, panel } = await ledgerPage(t);
+  const input = panel.getByLabel(/原表导入文件/);
+  const file = { name: 'slower.json', mimeType: 'application/json', buffer: Buffer.from('{"file":"slower.json"}') };
+  await page.evaluate(() => {
+    const read = File.prototype.text;
+    File.prototype.text = async function () {
+      File.prototype.text = read;
+      await new Promise(resolve => { window.releaseFileRead = resolve; });
+      return read.call(this);
+    };
+  });
+  await page.getByRole('button', { name: '人民币汇率详情与备用设置' }).click();
+  await input.setInputFiles(file);
+  const held = await nextRequest(page, '**/api/asset/fx');
+  await page.getByRole('button', { name: '临时使用此汇率' }).click();
+  const rate = await held.taken;
+  await page.evaluate(() => window.releaseFileRead());
+  await visibleText(panel.getByRole('alert'), /保存完成后重新选择文件/);
+  await json(rate, {});
+  await input.setInputFiles(file);
+  await visibleText(panel.locator('.import-summary strong'), /^slower\.json$/);
+});
+
+test('#62 导入分块丢失也能取消并恢复自动同步', async t => {
+  const { page, calls } = await ledgerPage(t, true);
+  const notice = page.getByRole('alert').filter({ hasText: '原表导入面板加载失败' });
+  await notice.waitFor();
+  const before = calls.sync;
+  await page.clock.fastForward(60_000);
+  assert.equal(calls.sync, before);
+  await notice.getByRole('button', { name: '取消' }).click();
+  const resumed = page.waitForResponse(res => res.url().endsWith('/api/asset/sync'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await resumed;
+  assert.equal(calls.sync, before + 1);
+});
+
+test('#62 StrictMode 资产面板在取消、切页签、连接入口、示例消失及重挂后恢复一次同步', async t => {
+  const { page, calls, panel, open, personal } = await ledgerPage(t);
+  for (const leave of ['cancel', 'tab', 'connection', 'personal', 'unmount']) {
+    const before = calls.sync;
+    await page.clock.fastForward(60_000);
+    await page.clock.runFor(100);
+    assert.equal(calls.sync, before, leave + ' while open');
+    if (leave === 'cancel') await panel.getByRole('button', { name: '取消' }).click();
+    if (leave === 'tab') await page.getByRole('button', { name: /历史记录/ }).first().click();
+    if (leave === 'connection') await page.locator('.sync-panel button.connection-row').first().click();
+    if (leave === 'personal') {
+      personal(true);
+      await page.clock.fastForward(60_000);
+    }
+    if (leave === 'unmount') await page.getByRole('button', { name: 'mount' }).click();
+    await panel.waitFor({ state: 'detached' });
+    if (leave === 'unmount') {
+      await page.clock.fastForward(60_000);
+      assert.equal(calls.sync, before);
+      const resumed = page.waitForResponse(res => res.url().endsWith('/api/asset/sync') && res.ok());
+      await page.getByRole('button', { name: 'mount' }).click();
+      await resumed;
+    } else {
+      const next = page.waitForResponse(res => res.url().endsWith('/api/asset/sync'));
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await next;
+    }
+    await page.getByRole('button', { name: '刷新资产' }).waitFor();
+    assert.equal(calls.sync, before + 1, leave + ' releases sync exactly once');
+    await page.getByRole('button', { name: '资产总览', exact: true }).click();
+    if (leave === 'personal') { personal(false); await page.clock.fastForward(60_000); }
+    if (leave !== 'unmount') { await open.click(); await panel.waitFor(); }
+  }
+  assert.equal(calls.apply, 0);
+  const read = await nextRequest(page, '**/api/asset/sync');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const pending = await read.taken;
+  const failed = page.waitForEvent('requestfailed', req => req === pending.request());
+  await page.getByRole('button', { name: 'mount' }).click();
+  await failed;
+  await pending.abort();
+});
+
+test('#62 坏预览和超时不重读账本，可重选同一文件；应用撤销旧读取且只导入一次', async t => {
+  const { page, calls, panel } = await ledgerPage(t);
+  const input = panel.getByLabel(/原表导入文件/);
+  const file = { name: 'ledger.json', mimeType: 'application/json', buffer: Buffer.from('{"fixture":true}') };
+  const path = '**/api/asset/import';
+  const reads = calls.ledger;
+  await page.route(path, route => route.fulfill({ status: 200, contentType: 'application/json', body: '{' }), { times: 1 });
+  await input.setInputFiles(file);
+  await visibleText(panel.getByRole('alert'), /未收到预览结果/);
+  assert.equal(await input.inputValue(), '');
+  assert.equal(calls.ledger, reads);
+  await page.route(path, route => json(route, { preview: true, summary: {}, fingerprint: 'fixture' }), { times: 1 });
+  const invalid = page.waitForResponse(res => res.url().endsWith('/api/asset/import'));
+  await input.setInputFiles(file);
+  await invalid;
+  await visibleText(panel.getByRole('alert'), /未收到预览结果/);
+  assert.ok(await panel.getByRole('button', { name: '导入并保留已有修改' }).isDisabled());
+  assert.equal(calls.ledger, reads);
+  const held = await nextRequest(page, path);
+  await input.setInputFiles(file);
+  const request = await held.taken;
+  await hidden(page, true);
+  await page.clock.fastForward(60_010);
+  await visibleText(panel.getByRole('alert'), /预览超时/);
+  assert.equal(calls.ledger, reads);
+  await request.abort();
+  const oldRead = await nextRequest(page, '**/api/asset/ledger');
+  await hidden(page, false);
+  const stale = await oldRead.taken;
+  const snapshot = await stale.fetch();
+  await input.setInputFiles(file);
+  await visibleText(panel, /合成账本/);
+  const applied = page.waitForResponse(res => res.url().endsWith('/api/asset/import') && res.request().postDataJSON().apply);
+  await panel.getByRole('button', { name: '导入并保留已有修改' }).click();
+  assert.equal((await applied).status(), 200);
+  await page.getByText('原表已导入，旧数据已自动备份').waitFor();
+  await lateReply(stale, await snapshot.json());
+  await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
+  assert.equal(calls.apply, 1);
+  assert.equal(await panel.count(), 0);
+});

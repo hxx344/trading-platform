@@ -14,6 +14,11 @@ on:
         description: 用不带参数的完整顺序验收安装，并运行真实 systemd 部署
         type: boolean
         default: false
+      signal_runtime_candidate:
+        description: 与安装器固定 Node 对照验收的确切候选版本
+        type: string
+        required: false
+        default: '24.22.1'
 permissions:
   contents: read
 # A new push to a PR supersedes its running checks. Each run on main gets its own group, so none is queued or cancelled.
@@ -38,6 +43,10 @@ jobs:
       - name: 原生策略 SQLite 升级与回退
         timeout-minutes: 5
         run: node scripts/test-native-rollback.ts --fetch
+      - name: MEV 离线恢复矩阵
+        run: node --test --test-reporter=spec --test-name-pattern='MEV 恢复矩阵|MEV 目录刷新期间移出代币|实盘中定期核对读到 operator|替换费用按 nonce' test/mev-engine.test.ts
+      - name: DEX 宿主询价并发、超时与换证
+        run: node --test --test-reporter=spec --test-name-pattern='DEX 宿主按场所与并发限额询价' test/varlighter.test.ts
 
   # Needs no Node, so it skips the setup the other jobs share.
   lint:
@@ -75,8 +84,11 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       scenarios: ${{ steps.plan.outputs.scenarios }}
+      signal_nodes: ${{ steps.runtime.outputs.nodes }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
       - name: 检查安装、单元及进程边界是否变化
         id: affected
         env:
@@ -87,8 +99,12 @@ jobs:
         run: |
           # A manual run on a branch is compared with the commit where the branch left main; one with install_full, on
           # main or on a tag gets no commit and so runs every scenario.
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then BASE=$(node scripts/ci-systemd.mjs --base) || BASE=; fi
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git fetch --no-tags --depth=1 origin "$BASE" &&
+          depth=(--depth=1)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            BASE=$(node scripts/ci-systemd.mjs --base) || BASE=
+            depth=() # Keep release history complete for the Node matrix in the next step.
+          fi
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags "${depth[@]}" origin "$BASE"; } &&
               git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/varlighter/signer \
                 src/control src/market src/funding-ranking src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs src/vendor/perpetual-stream.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/vendor/crossex/*-reader.mjs' src/vendor/crossex/terminal-feed.mjs src/vendor/crossex/funding-client.mjs \
@@ -98,6 +114,44 @@ jobs:
           else
             echo "run=true" >>"$GITHUB_OUTPUT"
           fi
+      - name: 选择中止信号回归的 Node 版本
+        id: runtime
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CANDIDATE: ${{ inputs.signal_runtime_candidate }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pin() { sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p'; }
+          current=$(pin <deploy/install.sh)
+          [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          previous=$current
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"
+            previous=$(git show "$BASE:deploy/install.sh" | pin)
+            [[ $previous =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+          if [[ -n "$CANDIDATE" ]]; then
+            [[ $CANDIDATE =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '候选 Node 需为精确版本'; exit 1; }
+          elif [[ $previous == "$current" && -n "$BASE" && ! "$BASE" =~ ^0+$ ]] &&
+              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup/action.yml src/any-signal.mjs \
+                src/legs/executor.ts test/any-signal.test.ts scripts/check-signal-runtime.mjs scripts/release-node-pins.mjs scripts/wait-ci.ts; then
+            echo 'nodes=[]' >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          versions=("$previous" "$current" "${CANDIDATE:-24.22.1}")
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            release_pins=$(node scripts/release-node-pins.mjs "$GITHUB_SHA")
+            while IFS= read -r version; do versions+=("$version"); done <<<"$release_pins"
+            # A tag recheck has no event.before. Include every version that main scheduled on this exact commit.
+            main_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+            if [[ -n $main_run ]]; then
+              jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$main_run/jobs?filter=all&per_page=100" --jq '.jobs[].name')
+              while IFS= read -r job; do
+                if [[ $job =~ ^signal-runtime\ \(([0-9]+\.[0-9]+\.[0-9]+)\)$ ]]; then versions+=("${BASH_REMATCH[1]}"); fi
+              done <<<"$jobs"
+            fi
+          fi
+          nodes=$(node -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))].sort()))' "${versions[@]}")
+          echo "nodes=$nodes" >>"$GITHUB_OUTPUT"
       - name: 核对已有的 Ubuntu 验收
         id: plan
         env:
@@ -107,6 +161,34 @@ jobs:
           # The plan also accepts a manual run on a recent ancestor that differs from this commit by the version only.
           if [[ "$GITHUB_EVENT_NAME" == push && "$AFFECTED" == true ]]; then git fetch --no-tags --depth=6 origin "$GITHUB_SHA" || true; fi
           SYSTEMD_VERSION="$(dpkg-query -W -f='${Version}' systemd || true)" node scripts/ci-systemd.mjs
+
+  signal-runtime:
+    name: signal-runtime (${{ matrix.node }})
+    needs: platform-plan
+    if: needs.platform-plan.outputs.signal_nodes != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.platform-plan.outputs.signal_nodes) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Forced GC guards
+        run: node --expose-gc --test test/any-signal.test.ts
+      - name: Mixed signal load
+        if: ${{ !cancelled() }}
+        run: node --expose-gc scripts/check-signal-runtime.mjs signal-runtime.json
+      - name: Upload runtime report
+        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: signal-runtime-${{ matrix.node }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: signal-runtime.json
+          if-no-files-found: error
 
   platform-systemd:
     name: platform-systemd (${{ matrix.scenario }})
@@ -147,6 +229,20 @@ jobs:
       - run: npm test
         env:
           TEST_SHARD: ${{ matrix.shard }}/8
+      - name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
+        if: matrix.shard == 1
+        env:
+          TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
+        run: |
+          export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
+          "$CHROME_PATH" --version
+          npm run test:web-browser
+      - uses: actions/upload-artifact@v4
+        if: matrix.shard == 1 && !cancelled()
+        with:
+          name: web-loading-baseline
+          path: ${{ runner.temp }}/web-loading-baseline.json
+          if-no-files-found: ignore
 
   # The second server's watchdog (docs/watch.md) installed on a real systemd: units, sandbox, alert round, upgrade, uninstall.
   watch:
@@ -154,6 +250,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: 取工作台旧巡检接收端夹具
+        uses: actions/checkout@v4
+        with:
+          repository: hxx344/project-aggregation
+          ref: 7745181e4a8faf6e9e40e4cbc4e88a43392ae15f
+          path: .watch-legacy
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /deploy/install-main-watch.sh
+            /tools/main-watch/main_watch.py
       - name: 一次性 runner 上把安装路径整理为只有 root 可写
         run: |
           for path in /opt /usr/local /usr/local/bin; do

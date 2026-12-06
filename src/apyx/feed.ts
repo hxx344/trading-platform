@@ -2,7 +2,9 @@
 // 1) 双频轮询（L049 扣除本轮耗时）：页面 120s 内有查看时 30s 刷新，无查看时退回 5 分钟采样沉淀历史；
 // 2) 启动与出现新预言机轮次时有界增量回填 Chainlink Capped CR 历史（每批 50 轮、最多 25 批，严格止于 phase 边界）；
 // 3) 单飞手动刷新（10s 冷却）与优雅停机中止；任一子源故障仅局部降级并保留可读中文错误。
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { anySignal } from '../any-signal.mjs';
+import { advanceOracleBackfill, APYX_BACKFILL_SCAN_BUDGET } from './backfill.ts';
 import { untilAborted } from '../until-aborted.ts';
 import { createApyxAlertEngine, type ApyxAlertsView } from './alerts.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, MORPHO_CORE_MARKETS } from './contracts.ts';
@@ -50,6 +52,7 @@ export interface ApyxFeedOptions {
   refreshCooldownMs?: number;
   backfillBatchSize?: number;
   maxBackfillBatches?: number;
+  backfillScanBudget?: number;
   backfillPauseMs?: number;
   enableBackfill?: boolean;
   /** 当 CoW 执行引擎运行中或持仓时返回 true，强制监控采集维持高频活跃周期并按需唤醒。 */
@@ -168,7 +171,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
 
   let backfillState: ApyxStorageStatus['backfillState'] = 'idle';
   let backfilledHeadRoundId: string | null = null;
-  let backfillRunning = false;
+  let backfillWork: Promise<void> | null = null;
 
   const alerts = createApyxAlertEngine({
     store,
@@ -315,6 +318,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     let rpcSucceeded = false;
     if (rpcRes.status === 'fulfilled') {
       lastOnchain = rpcRes.value;
+      if (backfillState === 'done' && backfilledHeadRoundId !== lastOnchain.cappedCrRoundId) backfillState = 'partial';
       rpcHealth = { ok: true, at: tRpc, error: null, detail: rpcRes.value.endpointLabel };
       rpcSucceeded = true;
       if (rpcRes.value.cappedCrRoundId && rpcRes.value.cappedCrUpdatedAt && rpcRes.value.cappedCr !== null) {
@@ -483,83 +487,35 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     });
   }
 
-  async function maybeBackfillOracle(context: ApyxLoopContext): Promise<void> {
-    if (!enableBackfill || backfillRunning || stopController.signal.aborted || context.stopped()) return;
-    const headRaw = lastOnchain?.cappedCrRoundId;
-    if (!headRaw || headRaw === backfilledHeadRoundId) return;
-    let headRound: bigint;
-    try { headRound = BigInt(headRaw); } catch { return; }
-    const phase = headRound >> 64n;
-    const headAgg = headRound & AGGREGATOR_ROUND_MASK;
-    if (headAgg <= 1n) {
-      backfilledHeadRoundId = headRaw;
-      backfillState = 'done';
-      return;
-    }
-
-    backfillRunning = true;
+  function startBackfill(context: ApyxLoopContext): void {
+    const head = lastOnchain?.cappedCrRoundId;
+    if (!enableBackfill || backfillWork || !head || head === backfilledHeadRoundId && backfillState === 'done') return;
     backfillState = 'running';
-    let batchesUsed = 0;
-    let incomplete = false;
-    let hitBatchCap = false;
-
-    const flushBatch = async (batchIds: bigint[], hasMoreAfter: boolean): Promise<boolean> => {
-      if (batchIds.length === 0) return true;
-      if (batchesUsed >= maxBackfillBatches) {
-        hitBatchCap = true;
-        return false;
-      }
-      const fetched = await rpc.fetchOracleRoundsBatch(batchIds, stopController.signal);
-      batchesUsed++;
-      if (fetched.length > 0) store.upsertOracleRounds(fetched);
-      // 严守 L093：批内全部缺失轮次均须返回才算本批完整；任一缺失保留在库外并标 partial 待下轮续补
-      const fetchedSet = new Set(fetched.map(r => r.roundId));
-      const allCovered = batchIds.every(id => fetchedSet.has(id.toString()));
-      if (!allCovered) {
-        incomplete = true;
-        return false;
-      }
-      if (hasMoreAfter && backfillPauseMs > 0) {
-        await sleepAbortable(backfillPauseMs, context);
-      }
-      return true;
-    };
-
-    try {
-      // 从 headAgg - 1 单向扫至 agg === 1：O(1) 跳过内存已知轮次，按批打包所有缺口（含离线/故障遗留的中间洞）
-      let batch: bigint[] = [];
-      for (let agg = headAgg - 1n; agg >= 1n; agg -= 1n) {
-        if (stopController.signal.aborted || context.stopped()) {
-          incomplete = true;
-          break;
+    backfillWork = (async () => {
+      try {
+        let remainingBatches = maxBackfillBatches;
+        const deferredRounds = new Set<bigint>();
+        while (!context.stopped() && !stopController.signal.aborted && head === lastOnchain?.cappedCrRoundId) {
+          const result = await advanceOracleBackfill({
+            head: BigInt(head), rpc, store, signal: stopController.signal, stopped: () => context.stopped(),
+            batchSize: backfillBatchSize, maxBatches: remainingBatches, pauseMs: backfillPauseMs, deferredRounds,
+            scanBudget: options.backfillScanBudget ?? APYX_BACKFILL_SCAN_BUDGET,
+          });
+          if (result.complete && head === lastOnchain?.cappedCrRoundId) {
+            backfilledHeadRoundId = head;
+            backfillState = 'done';
+            return;
+          }
+          if (!result.scanLimitReached) break;
+          remainingBatches -= result.requests;
+          await nextTurn(); // 已知历史继续分段核对，所有分段共用本轮 RPC 配额。
         }
-        const roundId = (phase << 64n) | agg;
-        if (store.hasOracleRound(roundId.toString())) continue;
-        batch.push(roundId);
-        if (batch.length >= backfillBatchSize) {
-          const ok = await flushBatch(batch, agg > 1n);
-          batch = [];
-          if (!ok) break;
-        }
-      }
-      if (!incomplete && !hitBatchCap && batch.length > 0) {
-        await flushBatch(batch, false);
-      }
-
-      if (!incomplete && !hitBatchCap && !stopController.signal.aborted && !context.stopped()) {
-        backfilledHeadRoundId = headRaw;
-        backfillState = 'done';
-      } else {
         backfillState = 'partial';
-      }
-    } catch (error) {
-      if (!stopController.signal.aborted) {
-        log(`apyx: 预言机历史回填中断：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+      } catch (error) {
         backfillState = 'partial';
+        if (!stopController.signal.aborted) log(`apyx: 预言机历史回填中断：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
       }
-    } finally {
-      backfillRunning = false;
-    }
+    })().finally(() => { backfillWork = null; });
   }
 
   const maybeWakeForActivePoll = (t: number): void => {
@@ -649,7 +605,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
           }
         }
         if (context.stopped() || stopController.signal.aborted) break;
-        await maybeBackfillOracle(context);
+        startBackfill(context);
         if (context.stopped() || stopController.signal.aborted) break;
         const interval = currentPollIntervalMs(now());
         lastScheduledIntervalMs = interval;
@@ -657,6 +613,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         const delay = Math.max(1_000, interval - elapsed);
         await sleepAbortable(delay, context);
       }
+      await backfillWork;
     },
 
     shutdown(): void {

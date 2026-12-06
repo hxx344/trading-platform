@@ -116,3 +116,4 @@ sudo bash install.sh --watch-url http://<副服务器 IP>:8792/heartbeat --watch
 - `deploy/main-watch/test_main_watch.py`：巡检程序自己的测试（告警轮次、飞书、接收端拒绝重放等）。
 - `deploy/test-install.sh`：`--watch-url / --watch-import / --watch-off` 的参数检查、写入、恢复、输出不含令牌；发布文件含两个新文件且与校验清单一致。
 - `deploy/test-watch-systemd.sh`：在 CI 的一次性 Ubuntu 上做真实 systemd 安装，覆盖从发布文件引导安装、校验和不符时拒绝、告警一轮、无变化重跑、不带参数重跑保留配置、卸载。
+- 同一脚本从工作台固定提交 `7745181e4a8faf6e9e40e4cbc4e88a43392ae15f` 的原程序、配置格式和单元开始验证跨版本升级。切换前读取原单元的加载、运行和启用状态，查询失败时退出。恢复按旧配置监听地址本身的 HTTP 应答核实接收服务，遇到重定向会继续等待。单个单元停用出错时仍尝试恢复其他单元。未能完整恢复时安装器打印保留备份的路径，供修复和重试。

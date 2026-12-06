@@ -4,8 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { bindWickLedger, unsettledWickReasons, verifyWickAccount, type WickAccount, type WickAccountHint } from './account.ts';
 import type { PageCursor } from '../contracts.ts';
-import { cmp, sub } from '../decimal.ts';
+import { cmp, isZero, mul, sub } from '../decimal.ts';
 import {
   DEFAULT_WICK_CONFIG,
   normalizeWickConfig,
@@ -56,8 +57,8 @@ export interface WickStore {
   upsertOrder(order: WickOrderRecord): void;
   bindOrderPosition(clientOrderId: string, positionId: string, updatedAt: number): void;
   getOrder(clientOrderId: string): WickOrderRecord | null;
-  /** Atomically claim unaccounted fill delta for one order inside a tx (P0-1/P0-2). Returns '0' if already accounted. */
-  claimOrderFillDelta(clientOrderId: string, newFilledQty: string, updatedAt: number): string;
+  claimOrderFill(order: WickOrderRecord, qty: string, avg: string | null, reportAt: number): { qty: string; notional: string } | null;
+  listUnaccountedOrders(): WickOrderRecord[];
   listActiveOrders(mode?: WickMode): WickOrderRecord[];
   listOrdersForPosition(positionId: string): WickOrderRecord[];
   upsertPosition(pos: WickPositionRecord): void;
@@ -86,13 +87,17 @@ function percentile(sorted: number[], p: number): number | null {
   return sorted[idx]!;
 }
 
-export function openWickStore(dir: string, now: () => number = Date.now): WickStore {
+export function openWickStore(dir: string, now: () => number = Date.now, account?: WickAccount, last: WickAccountHint | null = null): WickStore {
+  let scope: string | null = null;
   const db = new DatabaseSync(join(dir, WICK_DB_FILE));
   try {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (currentVersion > WICK_SCHEMA_VERSION) {
       throw new Error(`Aster 接针数据库版本 ${currentVersion} 高于当前程序支持版本 ${WICK_SCHEMA_VERSION}`);
+    }
+    if (account && currentVersion !== 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'wick_ledger_account'").get()) {
+      verifyWickAccount(db, account, last, unsettledWickReasons(db));
     }
     if (currentVersion === 0) {
       db.exec(`
@@ -228,6 +233,60 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
         updated_at INTEGER NOT NULL
       );
     `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('wick_orders') WHERE name = 'accounted_notional'").get()) {
+      // A v1 ledger has no proof that individual Binance receipts reached the position, or what amount
+      // its Aster quantity checkpoint accrued. Never replay those fills into a live legacy position.
+      db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE wick_orders ADD COLUMN accounted_notional TEXT;
+        ALTER TABLE wick_orders ADD COLUMN accounted_at INTEGER;
+        ALTER TABLE wick_orders ADD COLUMN report_at INTEGER;
+        ALTER TABLE wick_orders ADD COLUMN reported_notional TEXT;
+        ALTER TABLE wick_orders ADD COLUMN order_type TEXT;
+        ALTER TABLE wick_hedges ADD COLUMN accounted_notional TEXT;
+        ALTER TABLE wick_positions ADD COLUMN aster_notional TEXT;
+        ALTER TABLE wick_positions ADD COLUMN aster_close_notional TEXT;
+        ALTER TABLE wick_positions ADD COLUMN binance_notional TEXT;
+        ALTER TABLE wick_positions ADD COLUMN binance_close_notional TEXT;
+        CREATE INDEX wick_orders_unaccounted_catch ON wick_orders(client_order_id)
+          WHERE mode = 'live' AND role = 'catch' AND closed_at IS NOT NULL AND (filled_qty != accounted_qty OR reported_notional != accounted_notional);
+        UPDATE wick_orders SET accounted_notional = '0' WHERE CAST(accounted_qty AS NUMERIC) = 0;
+        UPDATE wick_hedges SET accounted_notional = '0' WHERE CAST(filled_qty AS NUMERIC) = 0
+          AND NOT EXISTS (SELECT 1 FROM wick_positions p WHERE p.id = wick_hedges.position_id
+              AND CAST(CASE wick_hedges.role WHEN 'hedge' THEN p.binance_qty ELSE p.binance_closed_qty END AS NUMERIC) > 0);
+        UPDATE wick_positions SET status = 'attention',
+          attention_reason = COALESCE(attention_reason || '；', '') || '升级前逐单记账金额缺证，请逐腿核对原单及仓位'
+          WHERE status != 'closed' AND mode = 'live' AND (
+            EXISTS (SELECT 1 FROM wick_hedges h WHERE h.position_id = wick_positions.id AND h.accounted_notional IS NULL)
+            OR EXISTS (SELECT 1 FROM wick_orders o WHERE o.position_id = wick_positions.id AND o.accounted_notional IS NULL));
+        COMMIT;
+      `);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('wick_orders') WHERE name = 'account_scope'").get()) {
+      db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE wick_orders ADD COLUMN account_scope TEXT;
+        CREATE TABLE wick_ledger_account (id INTEGER PRIMARY KEY CHECK (id = 1), scope TEXT NOT NULL);
+        CREATE INDEX wick_orders_unaccounted ON wick_orders(client_order_id) WHERE mode = 'live' AND closed_at IS NOT NULL
+          AND (filled_qty != accounted_qty OR (reported_notional IS NOT NULL AND reported_notional IS NOT accounted_notional));
+        COMMIT;
+      `);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('wick_orders') WHERE name = 'status_at'").get()) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE wick_orders ADD COLUMN status_at INTEGER;
+        UPDATE wick_orders SET status_at = report_at WHERE report_at IS NOT NULL;
+        COMMIT;`);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('wick_orders') WHERE name = 'needs_status_check'").get()) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE wick_orders ADD COLUMN needs_status_check INTEGER NOT NULL DEFAULT 0;
+        UPDATE wick_orders SET needs_status_check = 1, closed_at = NULL
+          WHERE mode = 'live' AND role = 'unwind' AND closed_at IS NOT NULL AND status IN ('canceled','expired','rejected')
+          AND position_id IN (SELECT id FROM wick_positions WHERE mode = 'live' AND status != 'closed');
+        COMMIT;`);
+    }
+    if (account) scope = bindWickLedger(db, account, last);
     const existingCfg = db.prepare('SELECT id FROM wick_config WHERE id = 1').get();
     if (!existingCfg) {
       db.prepare('INSERT INTO wick_config (id, revision, updated_at, json) VALUES (1, 1, ?, ?)').run(now(), JSON.stringify(DEFAULT_WICK_CONFIG));
@@ -273,8 +332,8 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
   let depth = 0;
   function tx<T>(fn: () => T): T {
     if (depth > 0) return fn();
-    depth++;
     db.exec('BEGIN IMMEDIATE');
+    depth++;
     try {
       const result = fn();
       db.exec('COMMIT');
@@ -312,21 +371,28 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
   const stmtUpsertOrder = db.prepare(`
     INSERT INTO wick_orders (
       client_order_id, exchange_order_id, mode, symbol, role, tier, side, price, qty, filled_qty, accounted_qty, avg_price,
-      anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      anchor_price, target_bps, status, position_id, created_at, updated_at, closed_at, accounted_notional, accounted_at, report_at, order_type, reported_notional, account_scope, status_at, needs_status_check
+    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE ? IS NULL OR ? = (SELECT scope FROM wick_ledger_account WHERE id = 1)
     ON CONFLICT(client_order_id) DO UPDATE SET
       exchange_order_id = COALESCE(excluded.exchange_order_id, wick_orders.exchange_order_id),
       filled_qty = excluded.filled_qty,
-      avg_price = COALESCE(excluded.avg_price, wick_orders.avg_price),
+      avg_price = excluded.avg_price,
+      report_at = excluded.report_at,
+      status_at = excluded.status_at,
+      needs_status_check = excluded.needs_status_check,
+      reported_notional = excluded.reported_notional,
       status = excluded.status,
       position_id = COALESCE(excluded.position_id, wick_orders.position_id),
       updated_at = excluded.updated_at,
-      closed_at = COALESCE(wick_orders.closed_at, excluded.closed_at)
+      closed_at = excluded.closed_at
+    WHERE excluded.account_scope IS NULL OR wick_orders.account_scope = excluded.account_scope
   `);
   const stmtGetOrder = db.prepare('SELECT * FROM wick_orders WHERE client_order_id = ?');
   const stmtBindOrderPosition = db.prepare('UPDATE wick_orders SET position_id = COALESCE(position_id, ?), updated_at = ? WHERE client_order_id = ?');
-  const stmtSelectOrderFill = db.prepare('SELECT accounted_qty, filled_qty FROM wick_orders WHERE client_order_id = ?');
-  const stmtUpdateOrderFill = db.prepare('UPDATE wick_orders SET accounted_qty = ?, filled_qty = ?, updated_at = ? WHERE client_order_id = ?');
+  const stmtUpdateOrderFill = db.prepare('UPDATE wick_orders SET accounted_qty = ?, accounted_notional = ?, accounted_at = ? WHERE client_order_id = ?');
+  const stmtUnaccounted = db.prepare(`SELECT * FROM wick_orders WHERE mode = 'live' AND closed_at IS NOT NULL
+    AND (filled_qty != accounted_qty OR (reported_notional IS NOT NULL AND reported_notional IS NOT accounted_notional))`);
   const stmtListActiveOrdersMode = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL AND mode = ? ORDER BY created_at DESC');
   const stmtListActiveOrdersAll = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL ORDER BY created_at DESC');
   const stmtListOrdersForPosition = db.prepare('SELECT * FROM wick_orders WHERE position_id = ? ORDER BY created_at ASC');
@@ -335,11 +401,16 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
       id, mode, symbol, direction, status, aster_qty, aster_avg_price, aster_closed_qty, aster_close_avg_price,
       binance_qty, binance_avg_price, binance_closed_qty, binance_close_avg_price, residual_qty,
       entry_spread_bps, exit_spread_bps, realized_pnl_usd, fees_usd, net_pnl_usd,
-      opened_at, hedged_at, unwinding_at, closed_at, attention_reason, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      opened_at, hedged_at, unwinding_at, closed_at, attention_reason, updated_at,
+      aster_notional, aster_close_notional, binance_notional, binance_close_notional
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       status = excluded.status,
       aster_qty = excluded.aster_qty,
+      aster_notional = excluded.aster_notional,
+      aster_close_notional = excluded.aster_close_notional,
+      binance_notional = excluded.binance_notional,
+      binance_close_notional = excluded.binance_close_notional,
       aster_avg_price = excluded.aster_avg_price,
       aster_closed_qty = excluded.aster_closed_qty,
       aster_close_avg_price = excluded.aster_close_avg_price,
@@ -373,12 +444,12 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
   const stmtInsertHedge = db.prepare(`
     INSERT INTO wick_hedges (
       client_order_id, position_id, mode, role, attempt, symbol, side, order_type, limit_price,
-      qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, fill_trigger_at, error
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, fill_trigger_at, error, accounted_notional
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtUpdateHedge = db.prepare(`
     UPDATE wick_hedges SET
-      filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?
+      filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, error = ?, accounted_notional = ?
     WHERE client_order_id = ?
   `);
   const stmtGetHedge = db.prepare('SELECT * FROM wick_hedges WHERE client_order_id = ?');
@@ -418,6 +489,12 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     qty: String(row.qty),
     filledQty: String(row.filled_qty),
     accountedQty: String(row.accounted_qty ?? '0'),
+    accountedNotional: row.accounted_notional as string | null,
+    accountedAt: row.accounted_at as number | null,
+    reportAt: row.report_at as number | null,
+    statusAt: row.status_at as number | null,
+    needsStatusCheck: row.needs_status_check === 1,
+    orderType: row.order_type as WickOrderRecord['orderType'],
     avgPrice: row.avg_price === null ? null : String(row.avg_price),
     anchorPrice: String(row.anchor_price),
     targetBps: Number(row.target_bps),
@@ -435,6 +512,10 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     direction: row.direction as WickPositionRecord['direction'],
     status: row.status as WickPositionRecord['status'],
     asterQty: String(row.aster_qty),
+    asterNotional: row.aster_notional as string | null,
+    asterCloseNotional: row.aster_close_notional as string | null,
+    binanceNotional: row.binance_notional as string | null,
+    binanceCloseNotional: row.binance_close_notional as string | null,
     asterAvgPrice: String(row.aster_avg_price),
     asterClosedQty: String(row.aster_closed_qty),
     asterCloseAvgPrice: row.aster_close_avg_price === null ? null : String(row.aster_close_avg_price),
@@ -469,6 +550,7 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     qty: String(row.qty),
     filledQty: String(row.filled_qty),
     avgPrice: row.avg_price === null ? null : String(row.avg_price),
+    accountedNotional: row.accounted_notional as string | null,
     feeUsd: row.fee_usd === null ? null : String(row.fee_usd),
     status: row.status as WickHedgeRecord['status'],
     remoteId: row.remote_id === null ? null : String(row.remote_id),
@@ -561,15 +643,20 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
     },
 
     upsertOrder(order: WickOrderRecord): void {
-      stmtUpsertOrder.run(
+      const result = stmtUpsertOrder.run(
         order.clientOrderId, order.exchangeOrderId, order.mode, order.symbol, order.role, order.tier, order.side,
         order.price, order.qty, order.filledQty, order.accountedQty, order.avgPrice, order.anchorPrice, order.targetBps, order.status,
         order.positionId, order.createdAt, order.updatedAt, order.closedAt,
+        order.accountedNotional ?? (isZero(order.accountedQty) ? '0' : null), order.accountedAt ?? null, order.reportAt ?? null, order.orderType ?? null,
+        order.avgPrice ? mul(order.filledQty, order.avgPrice) : null, order.mode === 'live' ? scope : null, order.statusAt === undefined ? order.reportAt ?? null : order.statusAt,
+        order.needsStatusCheck ? 1 : 0, scope, scope,
       );
+      if (!result.changes) throw new Error('Aster 原单的账户归属与当前配置不一致');
     },
 
     getOrder(clientOrderId: string): WickOrderRecord | null {
       const row = stmtGetOrder.get(clientOrderId) as Record<string, unknown> | undefined;
+      if (row?.mode === 'live' && scope && row.account_scope !== scope) throw new Error('Aster 原单的账户归属未经当前账本确认');
       return row ? mapOrder(row) : null;
     },
 
@@ -577,15 +664,32 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
       stmtBindOrderPosition.run(positionId, updatedAt, clientOrderId);
     },
 
-    claimOrderFillDelta(clientOrderId: string, newFilledQty: string, updatedAt: number): string {
-      const row = stmtSelectOrderFill.get(clientOrderId) as { accounted_qty: string; filled_qty: string } | undefined;
-      if (!row) return '0';
-      const accounted = String(row.accounted_qty ?? '0');
-      if (cmp(newFilledQty, accounted) <= 0) return '0';
-      const delta = sub(newFilledQty, accounted);
-      const nextFilled = cmp(newFilledQty, String(row.filled_qty ?? '0')) >= 0 ? newFilledQty : String(row.filled_qty);
-      stmtUpdateOrderFill.run(newFilledQty, nextFilled, updatedAt, clientOrderId);
-      return delta;
+    claimOrderFill(order, qty, avg, reportAt) {
+      const growth = cmp(qty, order.accountedQty);
+      if (growth < 0 || isZero(qty)) return null;
+      if (!avg || cmp(avg, '0') <= 0) {
+        if (growth === 0) return null;
+        throw new Error(`委托 ${order.clientOrderId} 累计成交 ${qty} 缺少成交均价，须核对原单`);
+      }
+      if (order.accountedNotional == null && !isZero(order.accountedQty)) {
+        throw new Error(`委托 ${order.clientOrderId} 缺少已记账金额，须核对旧账`);
+      }
+      const amount = mul(qty, avg);
+      const notional = sub(amount, order.accountedNotional ?? '0');
+      if (growth === 0) {
+        if (reportAt < (order.accountedAt ?? 0)) return null;
+        if (isZero(notional) && reportAt === order.accountedAt) return null;
+        if (!isZero(notional) && reportAt === order.accountedAt) throw new Error(`委托 ${order.clientOrderId} 同一时刻的成交金额冲突`);
+      } else if (cmp(notional, '0') <= 0) {
+        throw new Error(`委托 ${order.clientOrderId} 新增成交的金额无效`);
+      }
+      stmtUpdateOrderFill.run(qty, amount, reportAt, order.clientOrderId);
+      return growth === 0 && isZero(notional) ? null : { qty: sub(qty, order.accountedQty), notional };
+    },
+
+    listUnaccountedOrders() {
+      return stmtUnaccounted.all().map(mapOrder).filter(o => cmp(o.filledQty, o.accountedQty) !== 0 ||
+        (o.avgPrice && (o.accountedNotional == null || cmp(mul(o.filledQty, o.avgPrice), o.accountedNotional) !== 0)));
     },
 
     listActiveOrders(mode?: WickMode): WickOrderRecord[] {
@@ -607,6 +711,7 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
         pos.binanceClosedQty, pos.binanceCloseAvgPrice, pos.residualQty,
         pos.entrySpreadBps, pos.exitSpreadBps, pos.realizedPnlUsd, pos.feesUsd, pos.netPnlUsd,
         pos.openedAt, pos.hedgedAt, pos.unwindingAt, pos.closedAt, pos.attentionReason, pos.updatedAt,
+        pos.asterNotional ?? null, pos.asterCloseNotional ?? null, pos.binanceNotional ?? null, pos.binanceCloseNotional ?? null,
       );
       invalidatePositions();
     },
@@ -673,13 +778,13 @@ export function openWickStore(dir: string, now: () => number = Date.now): WickSt
       stmtInsertHedge.run(
         hedge.clientOrderId, hedge.positionId, hedge.mode, hedge.role, hedge.attempt, hedge.symbol,
         hedge.side, hedge.orderType, hedge.limitPrice, hedge.qty, hedge.filledQty, hedge.avgPrice,
-        hedge.feeUsd, hedge.status, hedge.remoteId, hedge.sentAt, hedge.ackAt, hedge.fillTriggerAt, hedge.error,
+        hedge.feeUsd, hedge.status, hedge.remoteId, hedge.sentAt, hedge.ackAt, hedge.fillTriggerAt, hedge.error, hedge.accountedNotional ?? (isZero(hedge.filledQty) ? '0' : null),
       );
     },
 
     updateHedge(hedge: WickHedgeRecord): void {
       stmtUpdateHedge.run(
-        hedge.filledQty, hedge.avgPrice, hedge.feeUsd, hedge.status, hedge.remoteId, hedge.ackAt, hedge.error, hedge.clientOrderId,
+        hedge.filledQty, hedge.avgPrice, hedge.feeUsd, hedge.status, hedge.remoteId, hedge.ackAt, hedge.error, hedge.accountedNotional ?? null, hedge.clientOrderId,
       );
     },
 

@@ -395,6 +395,57 @@ test('采集循环：报价与 K 线两类轮次各自不重叠，停止后循�
   } finally { env.dispose(); }
 });
 
+test('采集循环：Binance 已返回、其余腿在途时停服，报价和 K 线都只保留上一完整轮', async t => {
+  const env = setup();
+  t.after(env.dispose);
+  let partial = false, stopped = false;
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const finished = new Set<string>();
+  let late = 0;
+  const fetchImpl: typeof env.venues.fetch = async (url, init) => {
+    const { hostname, pathname } = new URL(url);
+    if (partial && hostname !== 'fapi.binance.com') await waiting;
+    const response = await env.venues.fetch(url, init);
+    if (partial && hostname === 'fapi.binance.com' && response.ok) finished.add(pathname);
+    if (stopped && response.ok) late++;
+    return response;
+  };
+  const monitor = createAnthropicMonitor({ store: env.store, now: () => env.clock, fetchImpl, log: line => env.logs.push(line) });
+  await Promise.all([monitor.refreshQuote(), monitor.refreshCandles()]);
+  const persisted = () => [env.store.readState(QUOTE_KEY), env.store.readState(CANDLE_KEY), env.store.candles()];
+  const before = persisted(), status = monitor.status(), quote = monitor.quote()!, candles = monitor.candles(null)!;
+  assert.deepEqual([quote.errors, candles.metadata.errors], [{}, {}]);
+  env.clock += BAR;
+  env.venues.requests.clear();
+  partial = true;
+  const loops = monitor.loops({ stopped: () => stopped, pause: async () => assert.fail('停服后不应再调度') });
+  try {
+    await until(() => finished.size >= 2, 'Binance 报价与 K 线均已成功返回');
+    assert.deepEqual([...env.venues.requests.keys()].sort(), ['candles:binance', 'quote:binance']);
+  } finally {
+    stopped = true;
+    monitor.stop();
+    release();
+    await Promise.all(loops);
+  }
+  assert.deepEqual(monitor.status(), status);
+  assert.deepEqual(monitor.quote()!.binance, quote.binance);
+  assert.deepEqual(monitor.candles(null)!.data, candles.data);
+  assert.deepEqual(persisted(), before);
+  assert.ok(late > 0, '停服后其余腿仍返回成功应答');
+  assert.deepEqual(env.logs, []);
+
+  const restored = env.monitor();
+  assert.deepEqual([restored.quote()!.status, restored.candles(null)!.status], ['snapshot', 'snapshot']);
+  assert.deepEqual(restored.quote()!.binance, quote.binance);
+  assert.deepEqual(restored.candles(null)!.data, candles.data);
+  assert.deepEqual(restored.status(), status);
+  await Promise.all([restored.refreshQuote(), restored.refreshCandles()]);
+  assert.deepEqual([restored.quote()!.status, restored.candles(null)!.status], ['live', 'live']);
+  assert.equal(restored.quote()!.fetchedAt, iso(env.clock));
+});
+
 test('服务配置：monitor 段的默认股数与校验；只配 monitor 时 pairs 可以省略', async () => {
   assert.deepEqual(MODULE_KEYS, ['oil', 'options', 'monitor', 'asset', 'crossex', 'ondo', 'asterWick', 'mev']);
   const secretsFile = '/etc/tp/secrets.json';

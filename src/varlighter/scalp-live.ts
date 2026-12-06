@@ -43,6 +43,7 @@ const SCALP_ACCOUNT_FRESH_MS = 3 * 60_000;
 const SCALP_POSITION_CHECK_MS = 20_000;
 const SCALP_UNKNOWN_STUCK_MS = 15 * 60_000;
 const SCALP_RETRY_MS = 5_000;
+const SCALP_REJECT_RETRY_MS = 1_000;
 const SCALP_CLOSE_MAX_TRIES = 10;
 const SCALP_CLOSE_NOT_SENT_MAX_TRIES = 10;
 const SCALP_NO_QUOTE_ALERT_MS = 60_000;
@@ -795,23 +796,22 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return null;
   }
 
+  // 和本次订单结算或在途状态一起落盘，重启后按原编号核对不会重复计错。
   function recordOrderError(pairKey: string, why: string): void {
     const next = (runtime.errors[pairKey] ?? 0) + 1;
     runtime.errors[pairKey] = next;
-    if (next >= config.limits.maxConsecutiveErrors) {
-      runtime.paused[pairKey] = `连续 ${next} 次下单异常或状态不明（${why}）`;
-      persistRuntime();
+    dirtyKeys.runtime = true;
+    if (next >= config.limits.maxConsecutiveErrors && !runtime.paused[pairKey]) {
+      runtime.paused[pairKey] = `连续 ${next} 次下单失败或状态不明（${why}）`;
       alert(`scalp-pause:${pairKey}`, `【Entropy 剥头皮暂停】${pairKey} ${runtime.paused[pairKey]}`);
       event(pairKey, `剥头皮已自动暂停：${runtime.paused[pairKey]}`);
-    } else {
-      persistRuntime();
     }
   }
 
   function resetOrderError(pairKey: string): void {
     if (runtime.errors[pairKey]) {
       delete runtime.errors[pairKey];
-      persistRuntime();
+      dirtyKeys.runtime = true;
     }
   }
 
@@ -979,7 +979,12 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (filled > tol) {
       try { deps.onEntropyFill?.(); } catch { /* ignore */ }
     }
-    resetOrderError(position.pairKey);
+    if (outcome.rejected) {
+      recordOrderError(position.pairKey, outcome.note);
+      if (pending.purpose === 'open') runtime.cooldown[position.pairKey] = confirmAt + SCALP_REJECT_RETRY_MS;
+    } else if (filled > tol || fallbackSource === 'sync') {
+      resetOrderError(position.pairKey);
+    }
     position.pending = null;
     position.updatedAt = confirmAt;
     lastOperationAt = confirmAt;
@@ -1043,7 +1048,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         position.closeSignalAt = null;
         // IOC 正常没对上：下一条领先腿行情即可重新判断（与回测一致，见 docs/dexspread.md 第 52 节）。
         // 交易所拒单、没有受理（限流、保证金等）或查单得到的零成交仍等 1 秒，不让拒单按下单往返的节奏连发。
-        position.retryAt = outcome.iocMiss === true ? 0 : confirmAt + 1_000;
+        position.retryAt = outcome.iocMiss === true ? 0 : confirmAt + SCALP_REJECT_RETRY_MS;
         persistActive();
         return;
       }
@@ -1241,7 +1246,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
       rollback?.();
       if (!hadInActive) active.delete(position.id);
-      persistActive();
+      // The caller commits this withdrawal with its stop, retry or risk-limit decision.
+      dirtyKeys.active = true;
       throw new ScalpNotSentError(reason, kind);
     };
 
@@ -1437,7 +1443,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       );
     } catch (error) {
       if (error instanceof ScalpNotSentError) {
-        if (deps.stopped?.()) return;
+        if (error.kind === 'stopped' || deps.stopped?.()) {
+          persistState({});
+          return;
+        }
         noteCloseFail(position, error, '平仓单');
         return;
       }
@@ -1872,7 +1881,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         );
       } catch (error) {
         if (error instanceof ScalpNotSentError) {
-          skip(candidate.pairKey, error.message);
+          const stopping = error.kind === 'stopped' || deps.stopped?.();
+          if (!stopping && (error.kind === 'unsent' || error.kind === 'persist')) {
+            recordOrderError(candidate.pairKey, error.message);
+            runtime.cooldown[candidate.pairKey] = now() + SCALP_REJECT_RETRY_MS;
+          }
+          persistState({});
+          if (!stopping) skip(candidate.pairKey, error.message);
           return;
         }
         throw error;
@@ -1955,7 +1970,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         );
       } catch (error) {
         if (error instanceof ScalpNotSentError) {
-          if (error.kind === 'stopped' || deps.stopped?.()) return;
+          if (error.kind === 'stopped' || deps.stopped?.()) {
+            persistState({});
+            return;
+          }
           if (error.kind === 'binding') {
             stuck(position, error.message);
             return;
@@ -1967,11 +1985,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
             position.closeReason = 'reverse';
             position.closeSignalAt = signalAt;
             position.retryAt = 0;
+            persistActive();
             await sendCloseOrder(position, entLeg);
             return;
           }
           log(`varlighter: 剥头皮 ${position.pairKey} 反手委托未发出：${error.message}`);
-          position.retryAt = now() + 1_000;
+          recordOrderError(position.pairKey, error.message);
+          position.retryAt = now() + SCALP_REJECT_RETRY_MS;
           persistActive();
           return;
         }

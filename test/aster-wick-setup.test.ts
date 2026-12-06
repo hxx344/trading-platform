@@ -569,6 +569,7 @@ test('R3 边界：空仓 halted 允许移除防卡死、有 attention 拒绝移�
   const dir = tempDir();
   const store = openStore(join(dir, 'exec.sqlite'));
   const { binance } = createSimulatedVenues(Date.now);
+  binance.openAccount(OIL_BINDING.accountId, { BTCUSDT: 'one-way', ALGOUSDT: 'one-way' });
   const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
 
   const makeMgr = () => openAsterWick({
@@ -761,6 +762,44 @@ test('R3 边界：空仓 halted 允许移除防卡死、有 attention 拒绝移�
     await loopPromise;
     store.close();
     cleanDir(dir);
+  }
+});
+
+test('独立复核：页面换绑与托管重启都拒绝重放旧账户已终态但未记账的原单', async () => {
+  const dir = tempDir();
+  const db = openStore(join(dir, 'exec.sqlite'));
+  const ledger = openWickStore(dir, Date.now, { asterUser: USER_A, binanceAccountId: OIL_BINDING.accountId, binanceSource: 'oil' });
+  ledger.upsertOrder({ clientOrderId: 'wk-c-old-account', exchangeOrderId: '1234', mode: 'live', role: 'catch',
+    symbol: 'BTCUSDT', side: 'buy', tier: 1, price: '99', qty: '1', filledQty: '1', avgPrice: '100', accountedQty: '0',
+    anchorPrice: '100', targetBps: 50, status: 'filled', positionId: null, createdAt: 10, updatedAt: 20, closedAt: 20 });
+  ledger.close();
+  writeLastAccount(dir, { asterUser: USER_A, binanceAccountId: OIL_BINDING.accountId, binanceSource: 'oil' });
+  const source = { asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+    executorDb: db.db, oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET }, otherAddresses: () => [] };
+  const { binance } = createSimulatedVenues(Date.now);
+  let lookups = 0, subscriptions = 0, sends = 0;
+  const place = binance.place.bind(binance);
+  binance.place = (...args) => { sends++; return place(...args); };
+  const options = { locks: async () => ({ release() {} }), createBinance: () => binance,
+    createAster: () => ({ ...createStubAster(), allOpenOrdersDetailed: async () => { lookups++; return []; },
+      subscribePrefixedOrders: () => { subscriptions++; return () => {}; } }) };
+  const hooks = { log: () => undefined, notify: () => undefined };
+  const page = openAsterWick(source, dir, options, hooks);
+  const managed = openAsterWick({ ...source, config: { asterAccount: 'managed', binanceSource: 'oil' },
+    asterCredentials: { user: USER_B, signer: SIGNER_B, privateKey: KEY_B } }, dir, options, hooks);
+  const runner = makeFakeRunContext();
+  const loop = managed.loop(runner.ctx);
+  try {
+    await assert.rejects(() => page.views.setup({ asterUser: USER_B, asterPrivateKey: KEY_B, binanceSource: 'oil' }),
+      (err: unknown) => err instanceof ContractError && err.code === 'unsettled_db_account_mismatch' && /待记账/.test(err.message));
+    await waitFor(() => (managed.views.state() as { setup: AsterWickSetupView }).setup.stage === 'error');
+    assert.equal(managed.engine(), null);
+    assert.deepEqual([lookups, subscriptions, sends], [0,0,0]);
+    assert.equal(existsSync(join(dir,CREDENTIALS_FILE)), false);
+    const original = openWickStore(dir);
+    try { assert.equal(original.getOrder('wk-c-old-account')?.accountedQty,'0'); } finally { original.close(); }
+  } finally {
+    runner.stop(); await managed.drain(); await loop; await page.drain(); db.close(); cleanDir(dir);
   }
 });
 

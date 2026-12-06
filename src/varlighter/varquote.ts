@@ -49,7 +49,11 @@ const positive = (value: unknown): number => { const parsed = typeof value === '
 export function parseTokenQuote(input: unknown, instrument: Instrument, qty: string, now: number): TokenQuote {
   const value = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
   const echoed = value.instrument && typeof value.instrument === 'object' ? value.instrument as Record<string, unknown> : {};
-  if (echoed.underlying !== instrument.underlying || echoed.instrument_type !== instrument.instrument_type || positive(value.qty) !== Number(qty)) throw new Error('Var 询价应答的标的或数量与请求不符');
+  const kind = typeof echoed.kind === 'string' ? echoed.kind.trim().toLowerCase() : echoed.kind;
+  const wrongContract = echoed.underlying !== instrument.underlying || echoed.instrument_type !== instrument.instrument_type
+    || (echoed.settlement_asset !== undefined && echoed.settlement_asset !== instrument.settlement_asset)
+    || (kind != null && kind !== (instrument.kind ?? 'crypto'));
+  if (wrongContract || positive(value.qty) !== Number(qty)) throw new Error('Var 询价应答的标的或数量与请求不符');
   const bid = positive(value.bid), ask = positive(value.ask), mark = positive(value.mark_price);
   if (!(bid > 0) || !(ask >= bid) || !(mark > 0)) throw new Error('Var 询价应答的价格无效');
   const at = typeof value.timestamp === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value.timestamp) ? Date.parse(value.timestamp) : NaN;
@@ -96,12 +100,15 @@ export function createVarQuoter({ dir, source = dir === undefined ? undefined : 
       const { token } = read();
       if (!token) throw new Error('没有可用的 Var token');
       let answer: unknown;
-      try { answer = await requestVariational('/quotes/indicative', token, { fetcher, signal, body: { instrument, qty } }); }
+      try {
+        answer = await requestVariational('/quotes/indicative', token, { fetcher, signal, body: { instrument, qty } });
+        signal.throwIfAborted();
+      }
       catch (caught) {
         // requestVariational 抛出的已经是分类后的错误（固定文案，带 rejected / blocked）；别的才再分类一次。
         const known = caught as { variational?: boolean; rejected?: boolean; blocked?: boolean; message?: string } | null;
         const classified = known && typeof known === 'object' && known.variational === true ? known : variationalRequestError(caught);
-        if (stop.aborted) throw new Error(String(classified.message));
+        if (stop.aborted || tokenOf().token !== token) throw new Error(String(classified.message));
         // 被拒与被拦截是整个 token 的事；其余（超时、非 2xx、缺 Python）记在标的上，原因带标的代码。
         const message = classified.rejected || classified.blocked ? String(classified.message) : `${symbol}：${String(classified.message)}`;
         if (classified.rejected) rejected = token;
@@ -113,6 +120,7 @@ export function createVarQuoter({ dir, source = dir === undefined ? undefined : 
         failure = { token, at: now(), message };
         throw new Error(message);
       }
+      if (read().token !== token) throw new Error('询价期间 Var 会话已更改或失效');
       try {
         const quote = parseTokenQuote(answer, instrument, qty, now());
         if (unavailableToken === token) unavailableToken = '';

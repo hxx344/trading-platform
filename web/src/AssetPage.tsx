@@ -132,7 +132,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   // The workbench's importNotice and its dialog (A-6), the dialog as a panel under the notice.
   const example = data?.ledger?.dataKind === 'example'
     ? <><div className="notice import-notice"><Info size={15} aria-hidden="true" /><div><strong>当前为示例数据，尚未导入你的原表</strong><p>这里的资产和金额是演示内容。导入原表后才会显示你的真实持仓和历史。</p></div><button type="button" className="button primary" disabled={writer.busy || importOpen} onClick={() => toggleImport(true)}>导入原表数据</button></div>
-      {importOpen ? <LazyBoundary key="asset-import" what="原表导入面板" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载原表导入面板…" />}><ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /></Suspense></LazyBoundary> : null}</> : null;
+      {importOpen ? <LazyBoundary key="asset-import" what="原表导入面板" className="notice" onDismiss={() => toggleImport(false)}><Suspense fallback={<StatePanel kind="loading" title="加载原表导入面板…" />}><ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /></Suspense></LazyBoundary> : null}</> : null;
   return <div className="asset-desk">
     <div className="ledger-head">
       <h1 className="ledger-title">资产账本</h1>
@@ -176,7 +176,10 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
   const clear = useCallback(() => setError(null), []);
   const errorOf = useCallback((...paths: string[]) => error && paths.includes(error.path) ? error.text : '', [error]);
   const run = useCallback(async <T,>(path: string, body: unknown, done: (result: T) => void, options: WriteOptions<T> = {}) => {
-    if (running.current) return;
+    if (running.current) {
+      if (options.preview) setError({ path, text: '账本正在保存其他修改，请在保存完成后重新选择文件。' });
+      return;
+    }
     running.current = true; setBusy(true); setError(null); setSaved('');
     try {
       const result = await api<T>(path, { body, timeoutMs: writeTimeout(path) });

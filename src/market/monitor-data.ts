@@ -21,6 +21,7 @@ import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader
 import { createPerpetualMetricsReader } from '../vendor/perpetual-metrics-reader.mjs';
 import { perpetualMetricsIdentity } from '../vendor/perpetual-market-metrics-service.mjs';
 import { perpetualPriceIdentity } from '../vendor/perpetual-stream.mjs';
+import { confirmedListing, listingChanged } from '../vendor/perpetual-price-history.ts';
 import { createPerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs';
 import { createFundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
 import { fetchPositioning } from '../vendor/perpetual-positioning.mjs';
@@ -52,7 +53,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
   const stopped = new AbortController(), subscriptions = new Set<() => void>();
   // The cards, the comparison and the collector live in this process, so they share what they would each read (monitor/shared-reads.ts).
   const shared = createSharedMarketReads({ ...common, gate, quote: feed.quote, signal: stopped.signal });
-  const readers = createMarketReaders({ ...common, gate, shared });
+  const readers = createMarketReaders({ ...common, gate, shared, lifetime: stopped.signal });
   const exchanges = createExchangeReader({ ...common, log, gate, shared, oilQuote: () => null, hynixQuote: () => null, ...(WebSocketImpl ? { WebSocketImpl } : {}) });
   const source = (fetcher = fetchImpl) => ({ clock: now, ...(fetcher ? { fetchImpl: fetcher } : {}) });
   const metric = createPerpetualMetricsReader(source(options.metrics?.fetchImpl));
@@ -181,16 +182,22 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       case 'monitor.perpetual.fundingPage':
       case 'monitor.perpetual.funding':
       case 'monitor.perpetual.price': {
-        const page = op.endsWith('.fundingPage'), p = fields(input, page ? ['exchange', 'symbol', 'identity', 'range', 'cursor'] : ['exchange', 'symbol', 'identity', 'range']);
+        const page = op.endsWith('.fundingPage'), p = fields(input, page ? ['exchange', 'symbol', 'identity', 'listedAt', 'range', 'cursor'] : ['exchange', 'symbol', 'identity', 'listedAt', 'range']);
         const market = contract(p), bounds = fields(p.range, ['from', 'to']);
+        const listed = confirmedListing(market.listedAt, now()), expected = p.listedAt === undefined ? listed : timestamp(p.listedAt);
+        if (listingChanged(expected, listed)) throw new Error('行情合约目录或身份已变化');
         const window = { from: timestamp(bounds.from), to: timestamp(bounds.to) };
-        if (op.endsWith('.price')) return price(market, window, { signal });
-        if (!page) {
+        let result;
+        if (op.endsWith('.price')) result = await price(market, window, { signal });
+        else if (!page) {
           if (market.exchange === 'bitget') throw new Error('Bitget 资金费需逐页读取');
-          return funding(market, window, { signal });
+          result = await funding(market, window, { signal });
+        } else {
+          const cursor = p.cursor === null ? null : fields(p.cursor, ['page', 'before']);
+          result = await funding.bitgetPage(market, window, cursor && { page: timestamp(cursor.page), before: timestamp(cursor.before) }, { signal });
         }
-        const cursor = p.cursor === null ? null : fields(p.cursor, ['page', 'before']);
-        return funding.bitgetPage(market, window, cursor && { page: timestamp(cursor.page), before: timestamp(cursor.before) }, { signal });
+        if (listingChanged(expected, confirmedListing(contract(p).listedAt, now()))) throw new Error('行情合约目录或身份已变化');
+        return result;
       }
       case 'monitor.perpetual.positioning': {
         const p = fields(input, ['exchange', 'symbol', 'identity']);

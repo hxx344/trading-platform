@@ -5,12 +5,16 @@
 // written before it is acted on, so a restart finds every order the service could have sent.
 import { VenueError } from '../connector.ts';
 import { ContractError } from '../contracts.ts';
+import { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
+export { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
 import { add, cmp, decimal, isMultiple, isZero, min as minDecimal, sub } from '../decimal.ts';
 import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
 import type { OptionsClient, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
-import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type PerpInstrument, type PlanHedge } from './hedge.ts';
+import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type PerpInstrument, type PlanHedge } from './hedge.ts';
+import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
+import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
@@ -36,8 +40,6 @@ const READ_MS = 25_000;
 /** A filled RFQ is tracked from its saved structure once its trade list has not matched for this long (G2c). */
 const RFQ_TRADE_WAIT_MS = 120_000;
 /** M50 (docs/options.md, M50 均线择边): the daily signal from 08:15 UTC, a failed read retried each minute. */
-export const M50_SIGNAL_HOUR_UTC = 8;
-export const M50_SIGNAL_MINUTE_UTC = 15;
 export const M50_RETRY_MS = 60_000;
 /**
  * With config.json on M50 and still no signal this long after 08:15, and after M50_LATE_TRIES failed reads by this process
@@ -144,11 +146,6 @@ const validSignal = (value: unknown): value is TrendSignal => {
   const item = value as Record<string, unknown>;
   return typeof item.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.day) && [item.at, item.index, item.ma].every(number => typeof number === 'number' && Number.isFinite(number) && number > 0) && (item.side === 'Put' || item.side === 'Call');
 };
-/** The UTC day whose 08:15 signal applies at `at`: before 08:15 it is still the previous day's. */
-export function m50SignalDay(at: number): string {
-  const day = new Date(at), start = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC);
-  return new Date(at >= start ? at : at - 86_400_000).toISOString().slice(0, 10);
-}
 
 export interface AutoOpenSettings { enabled: boolean; hourUtc: number; minuteUtc: number; windowSeconds: number }
 /** The workbench's defaults: off, Friday 21:00 UTC, a 60 s window. */
@@ -292,6 +289,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
   // A perpetual order that may have left is only read back; without a recorded send, the previous process could have sent until now.
   for (const task of Object.values(state.tasks)) if (task.hedge && hedgeOpen(task.hedge)) {
+    task.hedge.reconciliation = restoreHedgeEvidence(task.hedge);
+    if (task.hedge.reconciliation.unattributedFill && task.hedge.evidence !== 'conflict') task.hedge.evidence = 'unquantified';
     Object.assign(task.hedge, { status: 'unknown', lastPossibleSendAt: task.hedge.lastPossibleSendAt ?? now() });
     restarted = true;
   }
@@ -363,6 +362,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
   function validatePlan(saved: SavedPlan): void {
     if (now() >= saved.plan.expiresAt) conflict('plan_expired', '交易计划已过期，请重新生成');
+    if (saved.plan.operation === 'open' && saved.plan.mode === 'trend_m50' && m50SignalDay(saved.plan.createdAt) !== m50SignalDay(now())) {
+      conflict('strategy_changed', 'M50 信号日已变化，请重新核对当天方案。');
+    }
     if (instrumentFingerprint(saved.plan.legs) !== saved.instrumentFingerprint) conflict('instrument_changed', '已确认合约的参数变了，请重新生成计划');
   }
 
@@ -759,6 +761,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       let proposalId: string | undefined, riskType: CustomRiskType | undefined, crossExpiry: boolean | undefined, maxLossUsd: number | null | undefined;
       let customLimits: SavedPlan['customLimits'];
       const requestedMode: TaskStrategyMode = request.mode ?? settings.strategyMode;
+      let signalDay: string | undefined;
       if (request.hedgeRatioPct !== undefined) {
         if (request.operation !== 'open' || requestedMode !== 'trend_m50') invalid('hedge_mode', '只有 M50 开仓可以同时开 BTC 永续');
         if (!validHedgeRatio(request.hedgeRatioPct)) invalid('hedge_ratio', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
@@ -781,6 +784,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           maxLossUsd = built.evaluation.maxLossUsd;
         } else {
           const view = preview(request.quantity ?? settings.legQty, requestedMode);
+          if (requestedMode === 'trend_m50') signalDay = currentSignal()?.day;
           validateRisk(view);
           legs = view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty));
           validateEntry(view);
@@ -798,6 +802,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const bounds = Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }]));
       const { gross, fee, net } = netEstimate(bounds, context);
       const created = now();
+      if (signalDay && signalDay !== m50SignalDay(created)) conflict('signal_changed', 'M50 信号日已变化，请重新核对当天方案。');
       const plan: Plan = {
         planId: newId(), operation: request.operation, mode, createdAt: created, expiresAt: created + PLAN_TTL_MS, legs,
         estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, estimatedMarginUsd: margin, unboundedLoss: unbounded,
@@ -1642,6 +1647,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   function touchHedge(task: Task, patch: Partial<Hedge>): void { Object.assign(task.hedge!, patch, { updatedAt: now() }); save(); }
 
+  function finishHedge(task: Task, patch: Partial<Hedge>): void {
+    const previous = { ...task.hedge! };
+    try { touchHedge(task, patch); }
+    catch (error) { Object.assign(task.hedge!, previous); throw error; }
+  }
+
   /**
    * After the option leg ended: the perpetual for the quantity that filled, less the same-direction position held now.
    * The intent is saved before the one IOC is sent; a refusal or a request that never left ends it, anything else is read
@@ -1664,7 +1675,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const price = hedgePrice(ticker, hedge.side, instrument.tick);
       if (price === null) { touchHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
       checkStop(task);
-      touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now() }); // Durable before it can exist.
+      touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now(), reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
       log(`期权任务 ${task.id}：期权成交 ${optionQty}，BTC 永续 ${hedge.side} ${sizing.orderQty}（目标 ${sizing.targetQty}，已持有 ${held}），IOC 限价 ${price}`);
       try {
         const answer = await client.perpCreate({ side: hedge.side, qty: sizing.orderQty, price, link: hedge.link }, AbortSignal.timeout(READ_MS), () => {
@@ -1674,7 +1685,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           save(); // Synchronous with the transport guard, before fetch.
         });
         const id = (answer.orderLinkId === undefined || answer.orderLinkId === hedge.link) && typeof answer.orderId === 'string' && answer.orderId.trim() ? answer.orderId : '';
-        touchHedge(task, { status: 'unknown', orderId: id });
+        touchHedge(task, { status: 'unknown', orderId: id, ...(id || answer.orderLinkId === hedge.link ? { evidence: 'order' } : {}) });
       } catch (error) {
         if (definite(error)) { touchHedge(task, { status: 'not_sent', message: describe(error) }); return; }
         touchHedge(task, { status: 'unknown', message: `下单结果未知，正在向交易所核对：${describe(error)}` });
@@ -1695,37 +1706,108 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   async function settleHedge(task: Task): Promise<void> {
     const hedge = task.hedge!;
     if (!hedgeOpen(hedge)) return;
-    let missing = hedge.orderId === '';
+    // Arm the journal before the I/O. Clearing the guard saves all observed evidence in the same SQLite transaction.
+    const guardedRead = async <T>(read: () => Promise<T>): Promise<T> => {
+      const journal = hedge.reconciliation!;
+      if (journal.readGuard === 'interrupted') return read();
+      touchHedge(task, { reconciliation: { ...journal, readGuard: 'reading' } });
+      try { return await read(); }
+      finally {
+        const observed = hedge.reconciliation!;
+        try { touchHedge(task, { reconciliation: { ...observed, readGuard: undefined } }); }
+        catch (error) { hedge.reconciliation = observed; throw error; }
+      }
+    };
+    const readOrder = () => guardedRead(async () => {
+      let changed = false;
+      const seenOrder = (_id: string, row: Row) => {
+        const patch = observeHedgeOrder(hedge, row);
+        if (patch) { Object.assign(hedge, patch); changed = true; }
+      };
+      const afterPage = () => { if (changed) { touchHedge(task, {}); changed = false; } };
+      const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder, afterPage);
+      if (order) seenOrder('', order);
+      return order;
+    });
+    const scanFills = () => guardedRead(async (): Promise<boolean> => {
+      const journal = hedge.reconciliation!, oldWork = !!journal.cursors?.length;
+      if (journal.coverage !== 'incomplete') touchHedge(task, { reconciliation: { ...journal, coverage: 'incomplete' } });
+      const visit = async (cursor: string, signal: AbortSignal): Promise<boolean> => {
+        let rawNext = '', observed = false;
+        const page = (rows: Row[], next = '', unreadable = false) => {
+          rawNext = next;
+          observed = true;
+          const patch = observeHedgeExecutions(hedge, rows, next, unreadable);
+          if (patch) touchHedge(task, patch);
+        };
+        const advanced = (current: string, next: string) => {
+          touchHedge(task, { reconciliation: verifiedHedgePage(hedge.reconciliation!, current, next) });
+        };
+        try {
+          const rows = await client.perpExecutions(hedge.link, signal, page, { start: cursor, advanced });
+          if (!observed) { page(rows); advanced(cursor, ''); }
+          return true;
+        } catch (error) {
+          touchHedge(task, { reconciliation: failedHedgePage(hedge.reconciliation!, cursor, rawNext) });
+          log(`BTC 永续订单 ${hedge.link} 成交页读取失败：${describe(error)}`);
+          return false;
+        }
+      };
+      // Always verify the current head. A bad head cannot take away the tail's own deadline or move its FIFO position.
+      const headRead = await visit('', AbortSignal.timeout(READ_MS));
+      const tried = new Set<string>(), signal = AbortSignal.timeout(READ_MS);
+      while ((headRead || oldWork) && tried.size < MAX_PAGES - 1 && !signal.aborted) {
+        const next = hedge.reconciliation!.cursors?.find(cursor => !tried.has(cursor));
+        if (!next) break;
+        tried.add(next);
+        await visit(next, signal);
+      }
+      const current = hedge.reconciliation!;
+      if (!headRead || current.cursors?.length) throw new Error('永续成交仍有未核实的分页');
+      touchHedge(task, { reconciliation: { ...current, coverage: 'complete', cursors: undefined, pages: undefined, sawRows: undefined } });
+      return !current.sawRows;
+    });
+    const withinHistory = () => hedge.createdAt !== null && now() >= hedge.createdAt && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
+    const settle = (order: Row, checkedFills: boolean) => {
+      const outcome = perpOutcome(order, hedge);
+      if (!outcome.terminal || (outcome.status !== 'filled' && !(checkedFills && withinHistory()))) return false;
+      finishHedge(task, { status: outcome.status, filledQty: outcome.filledQty, orderId: outcome.orderId, avgPrice: outcome.avgPrice, message: hedge.note ?? null });
+      log(`期权任务 ${task.id}：${hedgeText(hedge)}`);
+      return true;
+    };
+
+    let missing = true, partialCandidate = false;
     for (let attempt = 0; attempt < RECONCILE_CHECKS; attempt++) {
       try {
-        const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS));
+        const order = await readOrder();
         if (order !== null) {
           missing = false;
-          const outcome = perpOutcome(order, hedge);
-          if (outcome.terminal) {
-            touchHedge(task, { status: outcome.status, filledQty: outcome.filledQty, orderId: outcome.orderId, avgPrice: outcome.avgPrice, message: hedge.note ?? null });
-            log(`期权任务 ${task.id}：${hedgeText(hedge)}`);
-            return;
-          }
-          if (outcome.orderId !== hedge.orderId || outcome.filledQty !== hedge.filledQty) touchHedge(task, { orderId: outcome.orderId, filledQty: outcome.filledQty });
+          partialCandidate = isHedgeTerminal(order) && order.orderStatus !== 'Filled';
+          if (settle(order, false)) return;
         }
       } catch (error) { missing = false; log(`BTC 永续订单 ${hedge.link} 核对失败：${describe(error)}`); }
+      if (partialCandidate || hedge.evidence === 'conflict') break;
       if (attempt + 1 < RECONCILE_CHECKS) await sleep(RECONCILE_INTERVAL_MS);
     }
-    const settleable = () => hedgeOpen(hedge) && hedge.orderId === '' && isZero(hedge.filledQty) && hedge.lastPossibleSendAt !== null && hedge.createdAt !== null
-      && now() - hedge.lastPossibleSendAt >= missingSettleMs && now() - hedge.createdAt >= 0 && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
-    let note = 'BTC 永续单状态未知，已禁止自动重试，对账循环会继续核对';
-    if (missing && settleable()) {
+    if (hedge.evidence !== 'conflict') {
       try {
-        const fills = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS));
-        if (!fills.length && settleable()) {
-          touchHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
+        const empty = await scanFills();
+        if (partialCandidate) {
+          // A new page can raise the floor or complete an execution. Verify a fresh order after the last page.
+          const order = await readOrder();
+          if (order !== null && settle(order, true)) return;
+        } else if (missing && empty && hedge.reconciliation!.readGuard !== 'interrupted' && !hedge.evidence && !hedge.orderId && isZero(hedge.filledQty) && withinHistory()
+          && hedge.lastPossibleSendAt !== null && now() - hedge.lastPossibleSendAt >= missingSettleMs) {
+          finishHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
           log(`BTC 永续订单 ${hedge.link} 超过接收时限且查无委托及成交，按未下单结算`);
           return;
         }
-        if (fills.length) note = 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对';
       } catch (error) { log(`BTC 永续订单 ${hedge.link} 成交核对失败：${describe(error)}`); }
     }
+    const note = hedge.reconciliation!.readGuard === 'interrupted' ? 'BTC 永续上次读取中断，已见证据可能未落盘，请到交易所人工核对'
+      : hedge.evidence === 'conflict' ? 'BTC 永续委托身份或成交数量存在冲突，请到交易所人工核对'
+      : hedge.evidence === 'unquantified' ? 'BTC 永续单有成交记录，成交量尚未核实，请到交易所人工核对'
+      : hedge.evidence === 'execution' ? 'BTC 永续单有成交记录，尚未取得一致的委托终态，须到交易所人工核对' : 'BTC 永续单状态未知，已禁止自动重试，对账循环会继续核对';
     if (hedge.message !== note) touchHedge(task, { message: note });
   }
 
@@ -2163,13 +2245,22 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }),
     };
   }
-  function previewView(quantity: string | null, mode: StrategyMode | null) {
-    const view = preview(quantity ?? settings.legQty, mode ?? settings.strategyMode);
+  function previewView(quantity: string | null, mode: StrategyMode | null, expectedSignal?: string | null) {
+    const strategy = mode ?? settings.strategyMode;
+    const view = preview(quantity ?? settings.legQty, strategy);
+    if (strategy === 'trend_m50' && expectedSignal != null) {
+      const signal = currentSignal();
+      if (!signal || expectedSignal !== signal.day + '|' + signal.side) conflict('signal_changed', 'M50 信号已变化，请重新核对当天方向。');
+    }
     return { preview: view, riskProblem: riskProblem(view) };
   }
   function stateView() {
     const snapshot = market.snapshot();
-    const tasks = Object.values(state.tasks).sort((a, b) => b.acceptedAt - a.acceptedAt).slice(0, 30);
+    const tasks = Object.values(state.tasks).sort((a, b) => b.acceptedAt - a.acceptedAt).slice(0, 30).map(task => {
+      if (!task.hedge?.reconciliation) return task;
+      const { reconciliation, ...hedge } = task.hedge;
+      return { ...task, hedge };
+    });
     const orders = Object.entries(state.journal).map(([link, entry]) => ({ link, ...entry })).sort((a, b) => b.createdAt - a.createdAt).slice(0, 60);
     return {
       settings: { maxRiskUsd: settings.maxRiskUsd, maxMarginUsd: settings.maxMarginUsd, legQty: settings.legQty, strategyMode: settings.strategyMode, orderTimeoutSeconds: settings.orderTimeoutMs / 1000, feeRate: settings.estimates.feeRate, marginBufferPct: settings.estimates.marginBufferPct, marginMode: settings.estimates.marginMode },

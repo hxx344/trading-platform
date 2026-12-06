@@ -318,3 +318,15 @@ test('合约发现：Binance 收入 TRADIFI_PERPETUAL（原油、海力士），
   const aster = await discoverMarkets('aster', { fetchImpl });
   assert.deepEqual(aster.map(market => market.symbol), ['BTCUSDT']);
 });
+test('交易服务启动时把后置行情接到原油与海力士，预览和发送独立复核', async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { fileURLToPath } = await import('node:url');
+  const fixture = fileURLToPath(new URL('./fixtures/oil-service-books.ts', import.meta.url));
+  const { NODE_TEST_CONTEXT: _parent, ...env } = process.env;
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, ['--experimental-test-module-mocks', '--test', '--test-reporter=tap', fixture], { env, timeout: 45_000 });
+    assert.match(stdout, /^# pass 5$/m);
+  }
+  catch (error) { assert.fail((error as { stdout?: string }).stdout || String(error)); }
+});

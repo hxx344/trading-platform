@@ -158,6 +158,60 @@ test('在线更新：每分钟探测发布页的跳转，标签没变只确认�
   } finally { rmSync(s.dir!, { recursive: true, force: true }); }
 });
 
+test('版本探测按发布页解析相对跳转和大小写头，只接受本仓库 HTTPS 正式版本', async () => {
+  for (const [location, valid] of [
+    ['tag/v0.51.0', true], ['/hxx344/trading-platform/releases/tag/v0.51.0', true],
+    ['HTTPS://GITHUB.COM/hxx344/trading-platform/releases/tag/v0.51.0', true],
+    ['/example/other/releases/tag/v0.51.0', false], ['http://github.com/hxx344/trading-platform/releases/tag/v0.51.0', false],
+    ['tag/v0.51.0-rc1', false], ['tag/v0.51.0/notes', false], ['tag/v0.51.0?tab=notes', false],
+  ] as const) {
+    const s = setup([() => answer(200, release()), () => new Response(null, { status: 302, headers: { LoCaTiOn: location } }),
+      () => answer(200, release('v0.50.2'))]);
+    try {
+      await s.updates.check();
+      s.advance(60_000);
+      await s.updates.tick();
+      assert.deepEqual(s.calls, valid ? [API_URL, PAGE_URL, API_URL] : [API_URL, PAGE_URL], location);
+      assert.equal(s.updates.status().latest?.version, valid ? 'v0.50.2' : 'v0.50.0');
+      assert.throws(() => s.updates.apply({ version: 'v0.51.0' }), /最新正式版已变化/);
+      assert.equal(existsSync(join(s.dir!, UPDATE_REQUEST_FILE)), false);
+    } finally { rmSync(s.dir!, { recursive: true, force: true }); }
+  }
+});
+
+test('版本探测与手动检查并行时，任一完成顺序都沿用 API 的结果、退避和限流', async () => {
+  const pending = () => {
+    let resolve!: (value: Response) => void;
+    const promise = new Promise<Response>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  for (const manualFirst of [true, false]) for (const status of [200, 503, 429]) {
+    const head = pending(), api = pending();
+    const s = setup([() => answer(200, release()), () => head.promise, () => api.promise]);
+    try {
+      await s.updates.check();
+      s.advance(60_000);
+      const probing = s.updates.tick(), checking = s.updates.check();
+      const response = answer(status, release('v0.51.0'), status === 429 ? { 'retry-after': '120' } : {});
+      if (manualFirst) {
+        api.resolve(response); await checking;
+        head.resolve(redirect('v0.50.1')()); await probing;
+      } else {
+        head.resolve(redirect('v0.50.1')()); await probing;
+        api.resolve(response); await checking;
+      }
+      await s.updates.tick();
+      assert.deepEqual(s.calls, [API_URL, PAGE_URL, API_URL]);
+      const view = s.updates.status();
+      assert.equal(view.latest?.version, status === 200 ? 'v0.51.0' : 'v0.50.0');
+      assert.equal(view.error === null, status === 200);
+      assert.equal(view.retryAt, status === 429 ? s.now() + 120_000 : null);
+      await assert.rejects(s.updates.check(), (error: ContractError) => error.status === 429);
+      assert.equal(existsSync(join(s.dir!, UPDATE_REQUEST_FILE)), false);
+    } finally { rmSync(s.dir!, { recursive: true, force: true }); }
+  }
+});
+
 test('在线更新：服务停止时进行中的探测静默结束，不记日志', async () => {
   const logs: string[] = [];
   let clock = 1_800_000_000_000, asked = 0;

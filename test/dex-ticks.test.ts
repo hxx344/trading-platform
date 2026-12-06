@@ -11,10 +11,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { varLighterViews, routePage } from '../src/dex/host.ts';
 import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
-import { HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
+import { HyperliquidStream, MAX_DEPTH_MARKETS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
-import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
+import { comboPairs, lighterMarket, parseHyperliquidMarkets, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, TICK_SRC_MAX_SKEW_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
 import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -196,6 +196,197 @@ function fakeSink() {
   const ack = (batch: TickBatch, extra: Partial<TickAck> = {}) => state.handlers!.ack({ seq: batch.seq, rows: batch.ticks.length, written: batch.ticks.length, signals: batch.signals.length, bytes: 4096, full: false, error: null, ...extra });
   return { state, make, ack };
 }
+
+test('新录制批次接旧游标、重复批号不重复写信号；序号耗尽计丢弃，不影响其他腿或 Var 源时间', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const leg = 'rh:BTC', old = k(T0, TICK_SEQ - 3);
+  db.appendTicks([[leg, old, 95, 96], ['var:BTC', k(T0, 1), 95, 96]]);
+  const writer = createTickWriter(db, () => {}), stream = writer.recordingStream();
+  const batch: TickBatch = { seq: 1, freshTicks: true, ticks: [
+    [leg, k(T0 - 10), null, null], [leg, k(T0 - 10, 1), 98, 99], [leg, k(T0 - 10, 2), 99, 100],
+    ['lighter:BTC', k(T0 - 10), 80, 81], ['var:BTC', k(T0, 1), 85, 86],
+  ], signals: [signal(T0)] };
+  const first = stream(batch);
+  assert.deepEqual([first.written, first.signals], [3, 1]);
+  assert.deepEqual(stream(batch), first);
+  assert.deepEqual(reader.ticksAfter(leg, old, 10).map(r => [r.k, r.bid]), [[old + 1, null], [old + 2, 98]]);
+  assert.deepEqual(reader.ticksAfter('var:BTC', 0, 10).map(r => r.bid), [95]);
+  assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
+  const next: TickBatch = { seq: 2, freshTicks: true, ticks: [[leg, k(T0 + 1), null, null], [leg, k(T0 + 1, 1), 100, 101]], signals: [] };
+  assert.equal(stream(next).written, 2);
+  assert.equal(stream(batch).written, 0);
+  assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
+});
+
+test('录制器在耗尽序号的腿上续写断点和首价，迟到应答时满缓冲仍保留其他腿的顺序', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const a = 'rh:A', b = 'lighter:B', healthy = 'entropy:C', last = k(T0, TICK_SEQ - 1);
+  db.appendTicks([[a, last, 10, 11], [b, last, 20, 21]]);
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make, maxPending: 12 });
+  const write = createTickWriter(db, () => {}).recordingStream();
+  const rows = (leg: string, after: number) => reader.ticksAfter(leg, after, 20).map(row => [row.k, row.bid, row.src]);
+  recorder.setLegs(new Map([[a, null], [b, null], [healthy, null]]));
+  recorder.tick(a, 11, 12, T0);
+  recorder.tick(b, 21, 22, T0);
+  recorder.tick(healthy, 30, 31, T0);
+  recorder.tick(a, 12, 13, T0 + 1, 4, 5, T0);
+  recorder.tick(a, 12.5, 13.5, T0 + 1);
+  recorder.flush(T0 + 1);
+  const first = write(sink.state.batches[0]!);
+  // 写库已完成，ACK 尚未送达。已在上一批恢复的 A、需要在下一批恢复的 B 与健康腿交错入队。
+  recorder.tick(healthy, 31, 32, T0 + 2);
+  recorder.tick(b, 22, 23, T0 + 3, 40, 50, T0 + 1);
+  recorder.tick(a, 13, 14, T0 + 2);
+  recorder.tick(b, 23, 24, T0 + 3);
+  assert.equal(recorder.status().pending, 12);
+  assert.equal(recorder.tick(healthy, 32, 33, T0 + 4), false);
+  recorder.flush(T0 + 4);
+  assert.equal(sink.state.batches.length, 1);
+  sink.state.handlers!.ack(first);
+  sink.state.handlers!.ack(first); // 重复应答不再补断点或归还名额。
+  assert.equal(recorder.status().pending, 5);
+  recorder.tick(b, 24, 25, T0 + 3);
+  recorder.flush(T0 + 5);
+  const second = sink.state.batches[1]!;
+  assert.deepEqual(second.ticks.map(row => [row[0], row[2]]), [[healthy, 31], [b, null], [b, 22], [a, 13], [b, 23], [b, 24]]);
+  sink.state.handlers!.ack(write(second));
+  assert.deepEqual(rows(a, last), [[k(T0 + 1), null, undefined], [k(T0 + 1, 1), 12, T0], [k(T0 + 1, 2), 12.5, undefined], [k(T0 + 2), 13, undefined]]);
+  assert.deepEqual(reader.ticksAfter(b, last, 10).map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [k(T0 + 3), null, null, null, null, undefined], [k(T0 + 3, 1), 22, 23, 40, 50, T0 + 1],
+    [k(T0 + 3, 2), 23, 24, null, null, undefined], [k(T0 + 3, 3), 24, 25, null, null, undefined],
+  ]);
+  assert.deepEqual(rows(healthy, 0), [[k(T0), null, undefined], [k(T0, 1), 30, undefined], [k(T0 + 2), 31, undefined]]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [11, 5]);
+});
+
+test('迟到应答需在已排满一个毫秒的报价前补断点，尾价丢弃一次，下一毫秒重新补齐', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const leg = 'rh:A', last = k(T0, TICK_SEQ - 1);
+  db.appendTicks([[leg, last, 10, 11]]);
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const write = createTickWriter(db, () => {}).recordingStream();
+  recorder.setLegs(new Map([[leg, null]]));
+  recorder.tick(leg, 11, 12, T0);
+  recorder.flush(T0);
+  const first = write(sink.state.batches[0]!);
+  for (let i = 0; i < TICK_SEQ; i++) recorder.tick(leg, 100 + i, 101 + i, T0 + 1);
+  recorder.tick(leg, 20, 21, T0 + 2, 4, 5, T0 + 1);
+  sink.state.handlers!.ack(first);
+  recorder.flush(T0 + 3);
+  sink.state.handlers!.ack(write(sink.state.batches[1]!));
+  const rows = reader.ticksAfter(leg, last, TICK_SEQ + 5);
+  assert.equal(rows.length, TICK_SEQ + 2);
+  assert.deepEqual(rows.slice(0, 2).map(r => [r.k, r.bid]), [[k(T0 + 1), null], [k(T0 + 1, 1), 100]]);
+  assert.deepEqual(rows.slice(-3).map(r => [r.k, r.bid, r.src]), [
+    [k(T0 + 1, TICK_SEQ - 1), 100 + TICK_SEQ - 2, undefined], [k(T0 + 2), null, undefined], [k(T0 + 2, 1), 20, T0 + 1],
+  ]);
+  assert.deepEqual([recorder.status().dropped, recorder.status().written], [3, rows.length]);
+});
+
+function diskLimitedRecording(t: test.TestContext, leg: string) {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  let free = 2_000;
+  const writer = createTickWriter(db, () => {}, 2 ** 30, 7 * DAY, () => free, 1_000);
+  const write = writer.recordingStream(), sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  recorder.setLegs(new Map([[leg, null]]));
+  return { file, db, reader, recorder, write, sink, setFreeBytes(bytes: number) { free = bytes; return writer.maintain(T0).full; } };
+}
+
+test('磁盘拒写同毫秒 997 行后从持久游标续录，迟到 ACK 保留首价、数量和来源时间，重启后仍可续拉', async t => {
+  const leg = 'rh:A';
+  const { file, db, reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  recorder.tick(leg, 10, 11, T0);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[0]!));
+  const old = reader.ticksAfter(leg, 0, 10);
+  const cursor = old.at(-1)!.k;
+  assert.equal(cursor, k(T0, 1));
+
+  assert.equal(setFreeBytes(0), true);
+  for (let i = 0; i < 997; i++) recorder.tick(leg, 100 + i, 101 + i, T0);
+  recorder.flush(T0);
+  const refused = write(sink.state.batches[1]!);
+  assert.deepEqual([refused.rows, refused.written, refused.full], [997, 0, true]);
+  recorder.tick(leg, 2000, 2001, T0, 4, 5, T0 - 2);
+  recorder.tick(leg, 2002, 2003, T0, 6, 7, T0 - 1);
+  sink.state.handlers!.ack(refused);
+  sink.state.handlers!.ack(refused);
+  assert.equal(setFreeBytes(2_000), false);
+  recorder.tick(leg, 2004, 2005, T0, 8, 9, T0);
+  recorder.flush(T0);
+  const next = sink.state.batches[2];
+  assert.ok(next, '未写入库的 997 个序号不能挡住同毫秒的恢复报价');
+  sink.state.handlers!.ack(write(next));
+  const restored = reader.ticksAfter(leg, cursor, 10);
+  assert.deepEqual(restored.map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [cursor + 1, null, null, null, null, undefined],
+    [cursor + 2, 2000, 2001, 4, 5, T0 - 2], [cursor + 3, 2002, 2003, 6, 7, T0 - 1], [cursor + 4, 2004, 2005, 8, 9, T0],
+  ]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped, recorder.status().pending], [6, 997, 0]);
+  await recorder.close(T0);
+  db.close();
+
+  const restarted = createTickRecorder({ sink: handlers => directTickSink(file, handlers, () => T0) });
+  restarted.setLegs(new Map([[leg, null]]));
+  restarted.tick(leg, 3000, 3001, T0 - 1, 10, 11, T0 - 2);
+  await restarted.close(T0);
+  assert.deepEqual(reader.ticksAfter(leg, 0, 6), [...old, ...restored]);
+  assert.deepEqual(reader.ticksAfter(leg, restored.at(-1)!.k, 10).map(r => [r.k, r.bid, r.bidQty, r.src]), [
+    [cursor + 5, null, null, undefined], [cursor + 6, 3000, 10, T0 - 2],
+  ]);
+});
+
+test('拒写应答先于新价时释放该毫秒所有未写序号，已写但迟到的下一批仍占真实位置', t => {
+  const leg = 'binance:A';
+  const { reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  setFreeBytes(0);
+  for (let i = 1; i < TICK_SEQ; i++) recorder.tick(leg, i, i + 1, T0);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[0]!));
+  setFreeBytes(2_000);
+  assert.equal(recorder.tick(leg, 2000, 2001, T0, 2, 3, T0 - 1), true);
+  recorder.flush(T0);
+  const delayed = write(sink.state.batches[1]!);
+  const old = reader.ticksAfter(leg, 0, 10);
+  assert.deepEqual(old.map(r => [r.k, r.bid, r.src]), [[k(T0), null, undefined], [k(T0, 1), 2000, T0 - 1]]);
+  recorder.tick(leg, 3000, 3001, T0, 4, 5, T0);
+  sink.state.handlers!.ack(delayed);
+  recorder.flush(T0);
+  sink.state.handlers!.ack(write(sink.state.batches[2]!));
+  assert.deepEqual(reader.ticksAfter(leg, k(T0, 1), 10).map(r => [r.k, r.bid, r.bidQty, r.src]), [[k(T0, 2), 3000, 4, T0]]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [3, TICK_SEQ]);
+});
+
+test('同毫秒只剩两个持久位置时保留断点和首价，只丢超出的实价，下一毫秒另起断点', t => {
+  const leg = 'arcus:A';
+  const { db, reader, recorder, write, sink, setFreeBytes } = diskLimitedRecording(t, leg);
+  const last = k(T0, 997);
+  db.appendTicks([[leg, last, 10, 11]]);
+  setFreeBytes(0);
+  recorder.tick(leg, 11, 12, T0);
+  recorder.flush(T0);
+  const refused = write(sink.state.batches[0]!);
+  recorder.tick(leg, 12, 13, T0, 8, 9, T0 - 1);
+  recorder.tick(leg, 13, 14, T0);
+  recorder.tick(leg, 14, 15, T0 + 1, 10, 11, T0);
+  sink.state.handlers!.ack(refused);
+  setFreeBytes(2_000);
+  recorder.flush(T0 + 1);
+  sink.state.handlers!.ack(write(sink.state.batches[1]!));
+  assert.deepEqual(reader.ticksAfter(leg, last, 10).map(r => [r.k, r.bid, r.ask, r.bidQty, r.askQty, r.src]), [
+    [last + 1, null, null, null, null, undefined], [last + 2, 12, 13, 8, 9, T0 - 1],
+    [k(T0 + 1), null, null, null, null, undefined], [k(T0 + 1, 1), 14, 15, 10, 11, T0],
+  ]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [4, 3]);
+});
 
 test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
@@ -386,7 +577,7 @@ test('主线程缓冲：在途行数到上限后丢弃并计数；批次交不�
   assert.deepEqual([off.status().on, off.status().pending], [false, 0]);
 });
 
-test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一行改成断点；带数字的被挡原因与提交前没放行的信号同样限频', () => {
+test('主线程缓冲：失败应答晚到时在首价前补断点；带数字的被挡原因与提交前没放行的信号同样限频', () => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   let top: TopQuote = { bid: 10, ask: 11 };
   recorder.setLegs(new Map([['rh:BTC', () => top], ['lighter:BTC', () => ({ bid: 20, ask: 21 })]]));
@@ -396,21 +587,21 @@ test('主线程缓冲：丢失的应答晚到时，缓冲里每条腿的第一�
   recorder.tick('rh:BTC', 12, 13, T0 + 100); top = { bid: 12, ask: 13 };
   recorder.flush(T0 + 1_000);
   assert.deepEqual(sink.state.batches[1]!.ticks, [['rh:BTC', k(T0 + 100), 12, 13]]);
-  // 这一批还没应答，又来了两条；应答说没写进去：缓冲里的第一条改成断点，第二条照旧。
+  // 失败应答到达时两条新价已进缓冲。
   recorder.tick('rh:BTC', 14, 15, T0 + 1_100); recorder.tick('rh:BTC', 16, 17, T0 + 1_200); top = { bid: 16, ask: 17 };
   sink.ack(sink.state.batches[1]!, { written: 0, error: 'disk I/O error' });
   recorder.flush(T0 + 2_000);
-  assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 1_100), null, null], ['rh:BTC', k(T0 + 1_200), 16, 17]], '缓冲里没有行的腿等它的下一行之前再记断点');
-  // 缓冲里只有一条：改成断点后这条腿没有价了，下一秒的核对补回来。
+  assert.deepEqual(sink.state.batches[2]!.ticks, [['rh:BTC', k(T0 + 1_100), null, null], ['rh:BTC', k(T0 + 1_100, 1), 14, 15], ['rh:BTC', k(T0 + 1_200), 16, 17]]);
+  // 只有一条缓冲报价时也保留原接收时刻，下一秒无需重采这条价。
   recorder.tick('rh:BTC', 18, 19, T0 + 2_100); top = { bid: 18, ask: 19 };
-  sink.ack(sink.state.batches[2]!, { written: 1 });
+  sink.ack(sink.state.batches[2]!, { written: 2 });
   recorder.flush(T0 + 3_000);
-  assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 3_000), 18, 19]]);
+  assert.deepEqual(sink.state.batches[3]!.ticks, [['rh:BTC', k(T0 + 2_100), null, null], ['rh:BTC', k(T0 + 2_100, 1), 18, 19]]);
   sink.ack(sink.state.batches[3]!);
   // 另一条腿的报价未出现在失败批次中，关键帧保持连续。
   recorder.flush(T0 + TICK_KEYFRAME_MS);
   assert.deepEqual(sink.state.batches[4]!.ticks.filter(row => row[0] === 'lighter:BTC'), [['lighter:BTC', k(T0 + TICK_KEYFRAME_MS), 20, 21]]);
-  assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 1 + 2]);
+  assert.deepEqual([recorder.status().dropped, recorder.status().written], [2, 4 + 2 + 2]);
   sink.ack(sink.state.batches[4]!);
   // 只丢信号、逐笔行都写进去时不标缺口。
   recorder.signal(signal(T0 + 70_000, { reason: '实时价差偏离 12.3 基点低于入场阈值' }));
@@ -457,7 +648,7 @@ test('前批应答晚过两轮或连续失败：后批留在缓冲，恢复后�
   recorder.flush(T0 + 5_001);
   sink.state.handlers!.ack(writer.write(sink.state.batches[3]!));
   for (const leg of legs) assert.deepEqual(reader.ticksAfter(leg, 0, 20).map(row => [row.k, row.bid]), [
-    [k(T0), null], [k(T0, 1), 10], [k(T0 + 4_000), null], [k(T0 + 5_000), 15],
+    [k(T0), null], [k(T0, 1), 10], [k(T0 + 4_000), null], [k(T0 + 4_000, 1), 14], [k(T0 + 5_000), 15],
   ]);
   assert.equal(recorder.status().pending, 0);
 });
@@ -598,7 +789,7 @@ function sample(symbol: string, t: number, mid: number): Sample {
   };
 }
 
-function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typeof createVarLighterEngine>[0]['tickSink']) {
+function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typeof createVarLighterEngine>[0]['tickSink'], markets = [MARKET]) {
   const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
@@ -616,7 +807,7 @@ function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typ
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
   const sockets = new Map<string, FakeSocket>();
   const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, tickSink, now: () => state.clock, log: line => { state.logs.push(line); },
-    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: [MARKET] }),
+    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: markets }),
     connect: url => { const socket = new FakeSocket(); sockets.set(venueOf(url), socket); return socket; },
     liveKeys: keys, signerProblem: () => null, traders: venue => trader(venue) as never });
   let closed = false;
@@ -1291,6 +1482,82 @@ test('引擎：按币种名单录制与配对启用无关，名单从启用配�
   } finally { reader.close(); }
 });
 
+test('双场所满额录制：启用实盘、持仓保留名额、平仓释放、停录复录的订阅与旧游标', async t => {
+  const extras = Array.from({ length: MAX_DEPTH_MARKETS }, (_, i) => ({ ...MARKET, symbol: `R${i + 1}`, market_id: i + 2 }));
+  const last = extras.at(-1)!;
+  const h = recordingEngine(t, T0, undefined, [MARKET, ...extras]);
+  const venues = ['rh', 'lighter'] as const;
+  await h.start();
+  const setEnabled = (enabled: boolean) => h.engine.views.settings({ revision: h.engine.views.state().settings.revision, symbols: { [LIVE_BTC]: { enabled } } });
+  setEnabled(false);
+  await h.engine.views.recording({ symbols: { BTC: false, ...Object.fromEntries(extras.map(m => [m.symbol, true])) } });
+  const orders = (venue: string) => h.sockets.get(venue)!.sent.filter(m => String(m.channel).startsWith('order_book/'));
+  const mode = () => h.engine.views.state().sources.record!.symbols!.find(row => row.symbol === last.symbol)?.legs.map(l => l.mode);
+  const depths = () => h.engine.views.state().sources.venues.filter(v => v.venue === 'rh' || v.venue === 'lighter').map(v => v.depth.map(d => d.marketId));
+  const pushBooks = (mid: number) => {
+    for (const v of venues) h.sockets.get(v)!.push({ ...bookOf(mid), channel: `order_book:${last.market_id}` });
+  };
+  for (const v of venues) h.sockets.get(v)!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: {
+    [last.market_id]: { market_id: last.market_id, best_bid_price: '95', best_ask_price: '96', mark_price: '95.5' },
+  } });
+  h.state.clock++; pushBooks(100);
+  assert.deepEqual(mode(), ['tick', 'tick']);
+  assert.deepEqual(depths(), [[], []]);
+
+  let stopped = false, wake!: () => void;
+  const paused = new Promise<void>(resolve => { wake = resolve; });
+  const loop = h.engine.loop({ stopped: () => stopped, pause: () => paused });
+  const reader = openTickReader(h.tickFile);
+  try {
+    const cursors = venues.map(v => reader.ticksAfter(`${v}:${last.symbol}`, 0, 10).at(-1)!);
+    assert.deepEqual(cursors.map(r => r.bid), [99.99, 99.99]);
+    const offsets = venues.map(v => orders(v).length);
+    h.state.clock += 100;
+    setEnabled(true); setEnabled(true);
+    assert.deepEqual(mode(), ['stats', 'stats']);
+    assert.deepEqual(depths(), [[1], [1]]);
+    for (const [i, v] of venues.entries()) assert.deepEqual(orders(v).slice(offsets[i]).map(m => [m.type, m.channel]),
+      [['unsubscribe', `order_book/${last.market_id}`], ['subscribe', 'order_book/1']]);
+
+    // 实盘替身成交后撤掉策略启用：持仓仍占两边名额，直到正式平仓完成。
+    await h.engine.refreshAccounts(() => AbortSignal.timeout(1_000));
+    h.state.clock = T0 + 6_000;
+    h.sockets.get('lighter')!.push(bookOf(100)); h.sockets.get('rh')!.push(bookOf(101.02));
+    await h.engine.live()!.idle();
+    const position = h.engine.live()!.active()[0]!;
+    assert.equal(position.state, 'open');
+    setEnabled(false);
+    assert.deepEqual(mode(), ['stats', 'stats']);
+    assert.deepEqual(depths(), [[1], [1]]);
+    h.engine.views.liveClose({ id: position.id });
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0);
+    assert.deepEqual(mode(), ['tick', 'tick']);
+    assert.deepEqual(depths(), [[], []]);
+    h.state.clock++; pushBooks(101);
+
+    await h.engine.views.recording({ enabled: false });
+    assert.equal(h.engine.views.state().sources.record!.on, false);
+    h.state.clock -= 2;
+    pushBooks(105);
+    await h.engine.views.recording({ enabled: true });
+    h.state.clock++; pushBooks(102);
+    await h.engine.views.recording({ enabled: false });
+    for (const [i, v] of venues.entries()) {
+      const rows = reader.ticksAfter(`${v}:${last.symbol}`, cursors[i].k, 30);
+      assert.deepEqual(rows.map(r => r.bid), [null, 95, null, 100.99, null, 101.99], `${v} 的退订同步慢价、恢复与重开首价均在断点之后`);
+      assert.ok(rows.every((r, j) => r.k > (j ? rows[j - 1].k : cursors[i].k)));
+      const active = new Set<string>();
+      for (const m of orders(v)) {
+        if (m.type === 'subscribe') { assert.ok(!active.has(String(m.channel))); active.add(String(m.channel)); }
+        else assert.ok(active.delete(String(m.channel)));
+        assert.ok(active.size <= MAX_DEPTH_MARKETS);
+      }
+      assert.equal(active.size, 0);
+    }
+  } finally { reader.close(); stopped = true; wake(); await loop; }
+});
+
 test('引擎：分场所开关控制单腿与信号过滤', async t => {
   const { tickFile, engine, sockets, state, start, close } = recordingEngine(t);
   await start();
@@ -1823,3 +2090,61 @@ test('交易所时间：真实 Hyperliquid 行情流经 onTop 到录制库，价
     { k: k(T0 + 400), bid: 180.05, ask: 180.15, bidQty: null, askQty: null, src: T0 + 330 },
   ]);
 });
+
+for (const [venue, coin] of [['entropy', 'io:NVDA'], ['xyz', 'xyz:NVDA']] as const) {
+  test(`${venue} 录制：迟到的补盘口沿用期间独立推送的买卖档，完整推送后不产生旧价记录`, async t => {
+    const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+    const store = openVarLighterStore(':memory:');
+    closing(() => store.close());
+    store.setState(RECORD_SETTINGS_KEY, { ...DEFAULT_RECORD_SETTINGS, symbols: ['NVDA'] }, T0);
+    const [market] = parseHyperliquidMarkets([{ collateralToken: 0, universe: [{ name: coin, szDecimals: 2 }] }, [{}]], venue);
+    let now = T0;
+    const socket = new FakeSocket();
+    const stream: HyperliquidStream = new HyperliquidStream({ venue, now: () => now, connect: () => socket, onTop: id => recording.onTop(venue, id, now) });
+    const recording = createDexRecording({
+      store, sink: handlers => directTickSink(file, handlers, () => now),
+      activeKeys: () => [], pairOf: () => undefined, pairs: () => [],
+      marketOf: (v, symbol) => v === venue && symbol === market.symbol ? market : undefined, streamOf: v => v === venue ? stream : null,
+      now: () => now, varGapMs: 3 * VAR_POLL_MS, log: () => {},
+    });
+    const request = () => {
+      socket.sent.length = 0;
+      socket.push({ channel: 'pong' }); stream.tick();
+      const posts = socket.sent.filter(row => row.method === 'post');
+      assert.deepEqual(posts.map(row => row.request), [{ type: 'info', payload: { type: 'l2Book', coin } }]);
+      return posts[0]!.id;
+    };
+    const level = (px: number, sz: number) => ({ px: String(px), sz: String(sz) });
+    const reply = (id: unknown, bid: number, ask: number) => socket.push({ channel: 'post', data: { id, response: { type: 'info', payload: {
+      type: 'l2Book', data: { coin, time: now - 100, levels: [[level(bid, 1)], [level(ask, 2)]] },
+    } } } });
+    const quote = () => {
+      const top = stream.topAt(market.id, now)!;
+      return [top.at, top.bid, top.ask, top.bidSz, top.askSz, stream.topSource(market.id, top.at)];
+    };
+    try {
+      stream.setMarkets(new Map([[market.id, coin]])); stream.setDepthMarkets(new Map([[market.id, coin]]));
+      stream.start(); socket.open(); recording.syncLegs();
+      const old = request();
+      socket.push({ channel: 'bbo', data: { coin, time: T0 - 80, bbo: [level(110, 7), level(120, 8)] } }); // 请求和推送同毫秒
+      now += 30; reply(old, 100, 130);
+      assert.deepEqual(quote(), [T0, 110, 120, 7, 8, T0 - 80]);
+
+      now = T0 + 61_000;
+      const bidOnly = request();
+      socket.push({ channel: 'bbo', data: { coin, bbo: [level(115, 11), null] } });
+      now += 20; reply(bidOnly, 100, 122);
+      assert.deepEqual(quote(), [now, 115, 122, 11, 2, null]);
+
+      now = T0 + 122_000;
+      const askOnly = request();
+      socket.push({ channel: 'l2Book', data: { coin, levels: [[], [level(123, 9)]] } });
+      now += 20; reply(askOnly, 112, 130);
+      assert.deepEqual(quote(), [now, 112, 123, 1, 9, null]);
+    } finally { await recording.close(); stream.close(); }
+    const reader = openTickReader(file);
+    closing(() => reader.close());
+    assert.deepEqual(reader.ticksAfter(`${venue}:NVDA`, 0, 20).filter(row => row.bid !== null).map(row => [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.src ?? null]),
+      [[T0, 110, 120, T0 - 80], [T0 + 61_020, 115, 122, null], [T0 + 122_020, 112, 123, null]]);
+  });
+}

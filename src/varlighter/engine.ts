@@ -1849,7 +1849,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!cached || time - cached.at >= AUTO_REFRESH_MS + autoJitter(key) || cached.bucket !== bucket || cached.kind !== pair.kind) {
       // 两腿都是行情流的配对几秒一个样本：与基线一样约每分钟取一个（逐条定位着读，不读中间的），样本数门槛、半衰期与含 Var 的配对同口径。
       const gap = bothLive(key) ? LIVE_BASELINE_GAP_MS : 0, from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
-      const samples = gap > 0 ? store.samplesSpaced(key, from, time, gap) : store.samples(key, from, time);
+      const samples = gap > 0 ? store.liveRecommendationSamples(key, from, time, gap) : store.samples(key, from, time);
       let stats = symbolStats(pair.kind, samples, stored.entryBps, bucket);
       // 100k 档要完整盘口，启用前的样本没有：整个窗口都没有时先按 1k 档的成本算，开仓时的预期净利门槛仍按当时的 100k 档。
       if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, stored.entryBps, '1k');
@@ -2058,7 +2058,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const bucket: SizeBucket = arbConfig.clipUsd <= 1_000 ? '1k' : '100k';
     const gap = bothLive(pair.key) ? LIVE_BASELINE_GAP_MS : 0;
     const from = time - Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS) * 3_600_000;
-    const samples = gap > 0 ? store.samplesSpaced(pair.key, from, time, gap) : store.samples(pair.key, from, time);
+    const samples = gap > 0 ? store.liveRecommendationSamples(pair.key, from, time, gap) : store.samples(pair.key, from, time);
     const refEntry = storedOf(pair.key).entryBps;
     let stats = symbolStats(pair.kind, samples, refEntry, bucket);
     if (bucket !== '1k' && stats.at(-1)!.costMedian === null) stats = symbolStats(pair.kind, samples, refEntry, '1k');
@@ -2384,13 +2384,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const result = new Map<string, TokenQuote>();
     if (!quoter?.usable()) return result;
     const jobs: (() => Promise<void>)[] = [], phase = anySignal([signal], TOKEN_QUOTE_PHASE_MS), open = held();
+    const scheduled = new Map<VenueId, number>();
     for (const key of [...activeKeys()].sort()) {
       const pair = pairOf(key), varLeg = pair && [pair.a, pair.b].find(leg => leg.venue === 'var'), listing = varLeg && listings.get(varLeg.symbol);
       if (!pair || !varLeg || !listing) continue;
       if (!quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; continue; }
+      const venue = pair.a.venue === 'var' ? pair.b.venue : pair.a.venue;
+      const count = scheduled.get(venue) ?? 0;
+      if (count >= MAX_DEPTH_MARKETS) { stats.tokenSkipped++; continue; }
+      scheduled.set(venue, count + 1);
       jobs.push(async () => {
         // 到了阶段时限，或这一轮里前面的请求让 token 不可用了（被拒、被拦截）：剩下的不再发。
-        if (phase.aborted || !quoter.usable()) { stats.tokenSkipped++; return; }
+        if (phase.aborted || !quoter.usable() || !quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; return; }
         const position = open.get(key);
         const qty = varQuoteQty(position ? strategyOf(position) : paramsOf(key), pair.a.venue === 'var' ? 'a' : 'b', pair.ratio, listing.mark);
         if (!qty) { stats.tokenSkipped++; return; }
@@ -2773,6 +2778,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     varMarkets = new Map(fetched.map(listing => [listing.ticker, varMarket(listing)]));
     rebuildPairs();
     const asked = await tokenQuotes(signal, stats);
+    if (signal.aborted) return;
     const recorded = recording.varQuotes(asked, listings);
     const fresh: { pair: PairInfo; sample: Sample }[] = [];
     for (const pair of pairs) {
@@ -4104,7 +4110,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   };
 
   const readEquityCurves = createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
-  function accountsView(options?: { trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
+  function accountsView(options?: { venue?: unknown; trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
+    const historyVenue = options?.venue ?? 'all';
+    if (historyVenue !== 'all' && !ACCOUNT_VENUES.some(venue => venue === historyVenue)) return reject('invalid_params', '账户场所无效');
     const tradesLimit = boundedInt(options?.trades, 'trades', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
     const fundingLimit = boundedInt(options?.funding, 'funding', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
     const pointsLimit = boundedInt(options?.points, 'points', 0, ACCOUNT_CURVE_POINTS_MAX, ACCOUNT_CURVE_POINTS_MAX);
@@ -4224,7 +4232,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           });
         }
       }
-      if (histSnap && !duplicateScalpMain) {
+      if (histSnap && (historyVenue === 'all' ? !duplicateScalpMain : venue === historyVenue)) {
         tradesList.push(...histSnap.trades);
         fundingList.push(...histSnap.funding);
       }
@@ -4875,7 +4883,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (time >= nextCheckpoint) {
             nextCheckpoint = time + WAL_CHECKPOINT_MS;
             if (!liveTrader?.isBusy() && !scalpTrader?.isBusy()) {
-              try { store.checkpointPassive(); } catch (error) { log(`varlighter: WAL 检查点失败：${message(error)}`); }
+              background('WAL 检查点', async () => { await store.checkpointInBackground(); });
             }
           }
           if (time >= nextTelemetryFlush && !scalpTrader?.isBusy()) {

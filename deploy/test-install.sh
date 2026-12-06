@@ -737,6 +737,82 @@ printf 'test-password-123\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none run --se
 check '只改密码时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "程序包（未变化）" "$tmp/out"'
 check '设置登录密码只存摘要且为 600' '[[ $status -eq 0 && "$(stat -c %a "$TP_CONF_DIR/login-password")" == 600 ]] && grep -q "^scrypt:32768:8:1:" "$TP_CONF_DIR/login-password" && ! grep -q "test-password-123" "$TP_CONF_DIR/login-password" "$tmp/out"'
 check '设置密码后旧会话与只读令牌作废、配置检查与提示认出密码' '[[ ! -e "$TP_DATA_DIR/http-session" && ! -e "$TP_DATA_DIR/read-token.json" ]] && grep -q "登录密码已设置" "$tmp/out" && grep -q "用登录密码登录" "$tmp/out" && grep -q "登录密码（已打开的页面须重新登录，只读接口令牌已全部吊销）" "$tmp/out"'
+
+# Place an inert old-writer marker immediately before the real service-account ExecStartPre command.
+revocation="$tmp/password-cycle"
+mkdir -p "$revocation/bin"
+awk 'BEGIN { found=0; gated=0 }
+/^    if \(\(token_revocation_pending\)\); then as_service \/bin\/sh -ec "\$revocation_prestart"/ {
+  print "    source \"$TP_CI_PASSWORD_CYCLE/before\" || return 1"
+  print "    if [[ $TP_CI_PASSWORD_OUTCOME != missing-${to##*/} ]]; then"
+  print
+  print "    fi"
+  found++; next
+} /^    if \(\(token_revocation_pending\)\); then as_service "\$password_launcher"/ {
+  print; print "    source \"$TP_CI_PASSWORD_CYCLE/after\" || return 1"; gated++; next
+} { print } END { if (found != 1 || gated != 1) exit 1 }' "$install_sh" >"$revocation/install.sh"
+cat >"$revocation/before" <<'SH'
+[[ -f "$revocation_witness" && -f "$revocation_marker" ]] || return 1
+if [[ ${to##*/} == candidate ]]; then
+  [[ ! -e "$TP_DATA_DIR/read-token.json" ]] || return 1
+  printf 'fixture marker\n' >"$TP_DATA_DIR/read-token.json"
+  printf 'old-flush\nold-exit\n' >>"$TP_CI_PASSWORD_CYCLE/events"
+else [[ ${to##*/} == fallback && -f "$TP_DATA_DIR/read-token.json" ]] || return 1; fi
+SH
+cat >"$revocation/after" <<'SH'
+[[ ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$revocation_witness" ]] || return 1
+echo "${to##*/}-load-empty" >>"$TP_CI_PASSWORD_CYCLE/events"
+if [[ ${to##*/} == candidate && $TP_CI_PASSWORD_OUTCOME =~ ^(fallback|unconfirmed|missing-fallback)$ ]]; then
+  printf 'candidate fixture marker\n' >"$TP_DATA_DIR/read-token.json"
+  echo candidate-failed >>"$TP_CI_PASSWORD_CYCLE/events"; return 1
+fi
+if [[ ${to##*/} == fallback && $TP_CI_PASSWORD_OUTCOME == unconfirmed ]]; then echo fallback-failed >>"$TP_CI_PASSWORD_CYCLE/events"; return 1; fi
+echo "${to##*/}-ready" >>"$TP_CI_PASSWORD_CYCLE/events"
+SH
+cat >"$revocation/bin/rm" <<'SH'
+#!/usr/bin/env bash
+if [[ ${!#} == "$TP_DATA_DIR/read-token.json" ]]; then
+  if [[ " $* " == *" $TP_DATA_DIR/http-session "* ]]; then echo first-remove >>"$TP_CI_PASSWORD_CYCLE/events"
+  else
+    echo final-remove >>"$TP_CI_PASSWORD_CYCLE/events"
+    touch "$TP_CI_PASSWORD_CYCLE/finishing"
+    [[ $TP_CI_PASSWORD_OUTCOME != final-error ]] || exit 1
+  fi
+fi
+exec /usr/bin/rm "$@"
+SH
+chmod 700 "$revocation/bin/rm"
+cat >"$revocation/bin/sync" <<'SH'
+#!/usr/bin/env bash
+if [[ $TP_CI_PASSWORD_OUTCOME == receipt-sync && $# == 1 && $1 == "$TP_APP_DIR" && ! -e $TP_APP_DIR/.revoking-read-tokens && -e $TP_APP_DIR/.read-tokens-revoked ]]; then
+  if [[ -f $TP_CI_PASSWORD_CYCLE/finishing ]]; then exit 1; fi
+fi
+exec /usr/bin/sync "$@"
+SH
+chmod 700 "$revocation/bin/sync"
+for outcome in ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync; do
+  rm -f "$revocation/finishing"
+  : >"$revocation/events"
+  printf 'fixture marker\n' >"$TP_DATA_DIR/read-token.json"
+  printf 'fixture-login-123\n' | PATH="$revocation/bin:$PATH" TP_CI_PASSWORD_CYCLE="$revocation" TP_CI_PASSWORD_OUTCOME="$outcome" \
+    bash "$revocation/install.sh" --package "$tmp/a" --set-password --password-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  sequence=$(paste -sd' ' "$revocation/events")
+  case "$outcome" in
+    ok) check '新进程读到空状态才确认重启并最后清理' '[[ $status == 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]]' ;;
+    fallback) check '回退旧版同样先清理、读空状态再就绪' '[[ $status != 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-ready final-remove" ]] && grep -q "并确认运行正常" "$tmp/out"' ;;
+    unconfirmed) check '回退未确认时如实报告吊销状态' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-failed" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
+    final-error) check '最后清理失败时保留重试标记' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
+    missing-candidate) check '候选缺证时不能进入服务，上一版清理后可启动' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit fallback-load-empty fallback-ready final-remove" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+    missing-fallback) check '回退缺证时旧程序也不能进入服务' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+    receipt-sync) check '完成凭据的目录同步失败时保留重试状态' '[[ $status != 0 && -f "$TP_APP_DIR/.revoking-read-tokens" ]] && grep -q "未能保存只读令牌吊销完成状态" "$tmp/out"' ;;
+  esac
+  case "$outcome" in unconfirmed|final-error|missing-fallback|receipt-sync)
+    check '失败记录持久保留' '[[ -f "$TP_APP_DIR/.revoking-read-tokens" ]]'
+    prepare --package "$tmp/a"
+    ;;
+  esac
+  check '完成或重跑后清除持久标记' '[[ ! -e "$TP_APP_DIR/.revoking-read-tokens" && ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$TP_DATA_DIR/.read-token-start-pending" ]]'
+done
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?
 check '配置 host 后直接给出页面地址' '[[ $status -eq 0 ]] && grep -q "监听 127.0.0.1 与 100.64.0.5，登录密码已设置" "$tmp/out" && grep -q "注意：100.64.0.5 现在不在本机网卡上" "$tmp/out" && grep -q "页面：http://100.64.0.5:4720/ ，用登录密码登录" "$tmp/out"'

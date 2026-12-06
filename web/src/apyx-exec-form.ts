@@ -82,10 +82,12 @@ export const COW_STATUS_LABELS: Record<string, string> = {
   expired: '已过期',
   rejected: '被拒收',
   unknown: '待核对',
+  attention: '待人工核对',
 };
 
 export const TX_STATUS_LABELS: Record<ApproveTxStatus, string> = {
   prepared: '已签待发',
+  unverified: '历史结果待核实',
   sent: '广播待核实',
   confirmed: '已上链确认',
   reverted: '链上回滚',
@@ -95,6 +97,7 @@ export const TX_STATUS_LABELS: Record<ApproveTxStatus, string> = {
 
 export const TX_STATUS_TONES: Record<ApproveTxStatus, 'muted' | 'warn' | 'ok' | 'err'> = {
   prepared: 'warn',
+  unverified: 'warn',
   sent: 'warn',
   confirmed: 'ok',
   reverted: 'err',

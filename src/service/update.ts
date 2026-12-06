@@ -124,6 +124,7 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
   let retryAt: number | null = null, nextAt = now() + UPDATE_FIRST_CHECK_MS, failures = 0, manualAt = 0;
   let probeAt = nextAt + UPDATE_PROBE_INTERVAL_MS, probeError: string | null = null, broughtForwardAt = -Infinity;
   let checking: Promise<void> | null = null;
+  let apiGeneration = 0;
   /** The last request this service wrote (readJob). */
   let submitted: UpdateRequest | null = null;
   const stop = new AbortController();
@@ -159,6 +160,7 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
 
   function run(): Promise<void> {
     checking ??= (async () => {
+      apiGeneration++;
       try {
         await fetchLatest();
         checkedAt = now(); error = null; failures = 0; nextAt = now() + UPDATE_CHECK_INTERVAL_MS;
@@ -181,11 +183,13 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
    */
   async function probe(): Promise<void> {
     probeAt = now() + UPDATE_PROBE_INTERVAL_MS;
+    const generation = apiGeneration;
+    const pageUrl = `https://github.com/${repo}/releases/latest`;
     let tag: string;
     try {
       let response: Response;
       try {
-        response = await fetchImpl(`https://github.com/${repo}/releases/latest`, {
+        response = await fetchImpl(pageUrl, {
           method: 'HEAD', headers: { 'user-agent': 'trading-platform-updater' },
           redirect: 'manual', signal: anySignal([stop.signal], UPDATE_CHECK_TIMEOUT_MS),
         });
@@ -193,7 +197,8 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
         throw new Error(cause instanceof Error && cause.name === 'TimeoutError' ? '连接 GitHub 超时' : `连接 GitHub 失败：${message(cause).slice(0, 200)}`);
       }
       await response.body?.cancel().catch(() => undefined);
-      const prefix = `https://github.com/${repo}/releases/tag/`, location = response.headers.get('location') ?? '';
+      const prefix = `https://github.com/${repo}/releases/tag/`;
+      const location = URL.parse(response.headers.get('location') ?? '', pageUrl)?.href ?? '';
       const found = location.startsWith(prefix) ? location.slice(prefix.length) : '';
       if (response.status < 300 || response.status >= 400 || !isVersion(found)) throw new Error(`发布页的应答无法识别（HTTP ${response.status}）`);
       tag = found;
@@ -204,6 +209,8 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
       return;
     }
     if (probeError !== null) { log('每分钟的新版本探测已恢复'); probeError = null; }
+    // A manual API check started after this HEAD. Its result and schedule take precedence.
+    if (generation !== apiGeneration || stop.signal.aborted) return;
     const at = now();
     if (tag === latest?.version) { if (error === null) checkedAt = at; return; }
     // After a failed API check its backoff decides the next one; a tag the API keeps answering differently is asked

@@ -14,7 +14,7 @@ import type { TradeRequestResolution } from '../trade-request.ts';
 import { runUserStream, type SocketLike } from './stream.ts';
 import type { AsterWickServiceConfig } from './aster-wick-config.ts';
 import { WickEngine, type EngineAsterApi, type WickStateView } from '../aster-wick/engine.ts';
-import { clearWickRuntimeState } from '../aster-wick/store.ts';
+import { clearWickRuntimeState, openWickStore } from '../aster-wick/store.ts';
 import type { WebSocketFactory } from '../aster-wick/binance-feed.ts';
 import { readLocalBinanceL205 } from '../aster-wick/scanner.ts';
 import {
@@ -437,25 +437,8 @@ export function openAsterWick(
     });
     const nextIdentity = resolvePageIdentity(parsed);
 
-    // Fail-closed cross-account unsettled DB guard (P0-1):
-    // Only allow when aster-wick-account.json matches the incoming account, or when DB is readable and matches prevIdentity.
-    const dbReport = inspectUnsettledWickDb(dir);
-    if (dbReport.unsettled) {
-      const last = readLastAccount(dir);
-      const sameAsLast = last !== null
-        && last.asterUser === nextIdentity.aster.user.toLowerCase()
-        && last.binanceAccountId === nextIdentity.binanceBinding.accountId;
-      const sameAsPrev = prevIdentity !== null
-        && prevIdentity.aster.user.toLowerCase() === nextIdentity.aster.user.toLowerCase()
-        && prevIdentity.binanceBinding.accountId === nextIdentity.binanceBinding.accountId;
-      const allowed = sameAsLast || (!dbReport.unreadable && sameAsPrev);
-      if (!allowed) {
-        const hint = last
-          ? `须先重新录入原账户（${shortWallet(last.asterUser)}）核对结清后再更换其他账户`
-          : '缺少原账户归属记录，为防跨账户错平或破坏账本已拒绝接入；请先确认并结清本地 aster-wick.sqlite 中的未结清记录';
-        throw new ContractError(409, 'unsettled_db_account_mismatch', `${dbReport.reasons.join('；')}，${hint}`);
-      }
-    }
+    const nextAccount = { asterUser: nextIdentity.aster.user, binanceSource: nextIdentity.binanceSource, binanceAccountId: nextIdentity.binanceBinding.accountId };
+    inspectUnsettledWickDb(dir, nextAccount);
 
     // Synchronous atomic deactivation guard (closes race with concurrent start/config/unwind)
     if (engine) {
@@ -505,6 +488,9 @@ export function openAsterWick(
       // Re-check cross-module conflicts synchronously after awaits (P1-2 TOCTOU defense)
       try {
         checkStoredCredentialsConflicts(parsed, currentConflicts());
+        const ledger = inspectUnsettledWickDb(dir, nextAccount);
+        // Save proven legacy ownership before a successful credential replacement clears the old runtime row.
+        if (ledger.unsettled && !ledger.unreadable) openWickStore(dir, now, nextAccount, readLastAccount(dir)).close();
       } catch (cause) {
         try { newLock.release(); } catch { /* ignore */ }
         newLock = null;
@@ -522,10 +508,7 @@ export function openAsterWick(
         throw new ContractError(500, 'storage', sanitizeErrorText(cause, 160));
       }
 
-      writeLastAccount(dir, {
-        asterUser: nextIdentity.aster.user,
-        binanceAccountId: nextIdentity.binanceBinding.accountId,
-      });
+      writeLastAccount(dir, nextAccount);
       try {
         clearWickRuntimeState(dir);
       } catch (cause) {
@@ -588,6 +571,11 @@ export function openAsterWick(
       throw new ContractError(409, 'not_setup', '尚未在页面配置 Aster 接针账户');
     }
 
+    const ensureResetSafe = () => {
+      const report = inspectUnsettledWickDb(dir);
+      if (report.unsettled) throw new ContractError(409, 'busy', report.reasons.join('；'));
+    };
+    if (!engine) ensureResetSafe();
     if (engine) {
       const check = engine.tryBeginDeactivate();
       if (!check.ok) {
@@ -599,6 +587,7 @@ export function openAsterWick(
     try {
       await stopActiveGeneration();
       if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
+      ensureResetSafe();
       try {
         removeCredentials(dir);
       } catch (cause) {
@@ -684,10 +673,6 @@ export function openAsterWick(
       nextGenAllowAutoResume = true;
       const built = buildEngineFor(id, allowAutoResume);
       created = built.engine;
-      writeLastAccount(dir, {
-        asterUser: id.aster.user,
-        binanceAccountId: id.binanceBinding.accountId,
-      });
 
       if (built.asterTrading) {
         const tradingRef = built.asterTrading;
@@ -715,6 +700,11 @@ export function openAsterWick(
       await created.initialize(abort.signal);
       if (genStopped()) return;
 
+      writeLastAccount(dir, {
+        asterUser: id.aster.user,
+        binanceSource: id.binanceSource,
+        binanceAccountId: id.binanceBinding.accountId,
+      });
       engine = created;
       stage = 'ready';
       await created.runLoop({

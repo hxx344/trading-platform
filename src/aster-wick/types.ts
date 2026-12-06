@@ -189,6 +189,14 @@ export interface WickOrderRecord {
   filledQty: string;
   /** Exact cumulative quantity already accounted into wick_positions inside the same SQLite tx (P0-1). */
   accountedQty: string;
+  accountedNotional?: string | null;
+  accountedAt?: number | null;
+  reportAt?: number | null;
+  /** Exchange time of the latest credible order state, including reports without a fill price. */
+  statusAt?: number | null;
+  /** A legacy terminal for an open position still needs a matching venue receipt. */
+  needsStatusCheck?: boolean;
+  orderType?: 'GTX' | 'IOC' | 'MARKET' | null;
   avgPrice: string | null;
   anchorPrice: string;
   targetBps: number;
@@ -207,6 +215,10 @@ export interface WickPositionRecord {
   status: WickPositionStatus;
   asterQty: string;
   asterAvgPrice: string;
+  asterNotional?: string | null;
+  asterCloseNotional?: string | null;
+  binanceNotional?: string | null;
+  binanceCloseNotional?: string | null;
   asterClosedQty: string;
   asterCloseAvgPrice: string | null;
   binanceQty: string;
@@ -240,6 +252,7 @@ export interface WickHedgeRecord {
   qty: string;
   filledQty: string;
   avgPrice: string | null;
+  accountedNotional?: string | null;
   feeUsd: string | null;
   status: WickHedgeStatus;
   remoteId: string | null;
@@ -454,6 +467,13 @@ export function weightedAvgPrice(prevQty: string, prevAvg: string | null, deltaQ
   const den = units(totalQty);
   if (den <= 0n) return decimal(deltaPrice, 'positive');
   return fromUnits((num * SCALE_UNITS) / den);
+}
+
+export function accrueFill(qty: string, avg: string | null, notional: string | null | undefined, deltaQty: string, deltaNotional: string) {
+  const nextQty = add(qty, deltaQty);
+  const nextNotional = add(notional ?? mul(qty, avg ?? '0'), deltaNotional);
+  if (cmp(nextQty, '0') <= 0 || cmp(nextNotional, '0') <= 0) throw new Error('成交数量或金额缺少有效证据');
+  return { qty: nextQty, notional: nextNotional, avg: fromUnits(units(nextNotional) * SCALE_UNITS / units(nextQty)) };
 }
 
 /** Sanitize venue/runtime error text before storing in DB, returning over HTTP, or sending to Feishu (P2-4). */

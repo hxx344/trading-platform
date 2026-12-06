@@ -28,8 +28,9 @@ export function perpetualSource(monitor: () => PerpetualMonitor | null | undefin
     return {
       running: () => perpetual.running(),
       quotes: () => perpetual.liveQuotes(),
-      funding: (exchange, symbol, range, signal) => perpetual.legFunding(exchange, symbol, range, signal),
-      price: (exchange, symbol, range, signal) => perpetual.legPrice(exchange, symbol, range, signal),
+      contract: (exchange, symbol) => perpetual.legContract(exchange, symbol),
+      funding: (exchange, symbol, range, signal, expected, listedAt) => perpetual.legFunding(exchange, symbol, range, signal, expected, listedAt),
+      price: (exchange, symbol, range, signal, expected, listedAt) => perpetual.legPrice(exchange, symbol, range, signal, expected, listedAt),
     };
   };
 }

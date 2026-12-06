@@ -104,7 +104,11 @@ v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控
 
 实现在 `src/read-redact.ts`。
 
+**#64 真实视图复核（R3）**。CrossEx 的 Gate 成交和资金流水会以不同字段引用同一笔交易所订单。Entropy 成本明细带有客户委托编号 `cloid`、交易所订单及成交编号 `oid`、`tid`。同一个成交编号还出现在账户的成交列表中，委托编号也出现在测速记录中。具备 `portfolio` 范围的令牌通过 HTTP 或 MCP 读取这些私有引用时，应得到一致别名，会话保留原始记录。平台生成的轮次、分页游标和遥测序号仍用于钻取。打码在生成 ETag、gzip 与大小检查之前完成。资金、配置与业务数据库无迁移。若回退到 `v0.195.0`，回退前应吊销能读相关账户资料的令牌，旧版本会再次返回这些引用。已发送的历史应答不能撤回。
+
 - **按值匹配**（所有字符串，包括对象的键和日志正文）：
+  - DEX 的数值客户单号 `clientId` 与其 16 字节十六进制 `cloid` 使用同一别名。此规则涵盖测速、待核对单、旧编号区间、实盘遥测以及诊断和告警中的自编号。探针本地序号 `seq` 仍为数值。回退到本地 `a78a7b40` 前也应先吊销相关 `portfolio` 令牌。
+  - Entropy 成本明细逐笔保留场所订单号 `oid`、可选客户单号 `cloid` 和成交号 `tid`。场所订单号始终按场所原号打码，同一单的部分成交省略客户单号时仍可归到一起。两个账户复用同一客户单号时，可按各自的场所订单号区分。运维可用会话核对原始成交。若回退到 `c7a175f0`，带客户号的成交又会用客户号别名覆盖场所号；重新应用修正并重读受影响的成本明细即可恢复关联，无需迁移业务数据。
   - `0x` 加 40 位以上十六进制：恰好 40 位记作地址 `addr-`，更长的记作交易哈希或签名 `tx-`。十六进制先转小写再算别名，大小写不同的同一地址得到同一别名。
   - 已经打过星号的编号（`***` 加 1–8 位字母数字，如交易所返回的 `***1234`）：记作 `acct-`。
   - `UID`、`用户`、`账户`、`子账户`、`account` 后面跟着的 5 位以上数字：数字部分记作 `acct-`。
@@ -173,7 +177,7 @@ v0.83.0 起另有 `varlighter`、`varlighter_backtest`、`host_status`、`market
 - **页面**：设置页「只读接口令牌」面板（`web/src/ReadTokenSettings.tsx`，文案与校验在 `read-token-form.ts`）；侧栏「设置」入口下显示到期提示，与面板共用 `/api/read-token` 的订阅，每分钟刷新。
 - **MCP 服务端**：没有采用官方 SDK，改为无依赖的实现，避免为一个只在客户端机器运行的脚本引入依赖树。
 - **测试**：`test/read-token.test.ts`（令牌分支、白名单穷举、打码、限额、到期与吊销、会话专用管理接口；执行器状态、划转历史、ADL 事件用测试执行器、Ondo 状态用真实模块加替身客户端读取，断言令牌应答里没有会话应答中的任何标识原值，且读取 Ondo 状态不调用交易所客户端；`/api/status`、`/api/logs`、原油状态仍是手写夹具）、`test/mcp-readonly.test.ts`（七个工具对真实执行进程、参数校验、stdio、令牌文件）、`test/read-token-form.test.ts`（面板文案）、`test/control-transport.test.ts`（转发 `Authorization`、执行进程不可达、拆分部署下 `/api/update` 只答投影）。
-- **登记的 P2**：`/api/status`、`/api/logs`（真实 `logs.sqlite` 写入交易所错误原文）以及 CrossEx、期权、行情监控、原油与海力士的令牌读取还没有用各自的真实视图（替身交易所连接）做上面那种逐个核对，目前靠字段表与按值规则覆盖；下一次改这几个模块的状态应答时一并补上（审查记录 [reviews/2026-11-19-mcp-readonly.md](reviews/2026-11-19-mcp-readonly.md)）。
+- **当时登记的 P2** 后续由 #64 跟进。2026-12-06 已补验真实状态、日志库和模块视图，核对会话与令牌应答、交易所客户端计数及资产持仓许可的读取范围。[逐项验收记录](reviews/2026-11-19-mcp-readonly.md#issue-64)
 - **待实测**：第 5 节最后一条“真实环境”，需在服务器上生成令牌，从另一台机器经 Tailscale 调用，登记在 [live-results.md](live-results.md)。
 
 ## 8 对照工作台补齐（2026-11-25 起草并确认）
@@ -222,7 +226,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
   | `/api/varlighter/scalp/profit`（`hours`、`symbol`、`points`） | 剥头皮按时间范围（`hours` `0` 表示全部保留期或 `1–2160` 默认 `168`、`points` `0–1000` 默认 `300`、可选剥头皮配对键 `symbol`）查询的 90 天持久化盈利曲线、含返佣/返佣前双口径最大回撤与绩效汇总（窗口起点归零，含覆盖起点 `tradesSince` 与可筛选配对列表 `availablePairs`，[dexspread.md](dexspread.md) 第 61 节） | 只读本地库与内存待写队列，不触发外网请求；不含地址、哈希或凭据 |
   | `/api/varlighter/arb` | 自适应套利全局配置、汇总、各双实时流候选配对的自适应参数快照与 24h 遥测（[dexspread.md](dexspread.md) 第 37 节） | 只读本地库与内存态；地址经 `read-redact` 脱敏 |
   | `/api/varlighter/arb/history`（`symbol`、`hours`、`points`） | 单个双实时流配对的自适应参数因果演化历史与构成拆解（`hours` `1–168`、`points` `0–360`，[dexspread.md](dexspread.md) 第 39 节） | 只读本地库与内存态 |
-  | `/api/varlighter/accounts`（`trades`、`funding`、`points`、`live`） | 场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（v0.124.0 放行；v0.162.0 纳入 `entropy_scalp`「Entropy 剥头皮」及同地址去重；支持按参数裁剪明细与曲线，汇总仍算全量） | 只读内存缓存与本地快照库；不含私钥/账户编号，诊断字段经 `read-redact` 脱敏 |
+  | `/api/varlighter/accounts`（`venue`、`trades`、`funding`、`points`、`live`） | 场所账户保证金、权益、可用余额、活跃持仓、近 30 天成交/资金费与曲线（v0.124.0 放行；v0.162.0 纳入 `entropy_scalp`「Entropy 剥头皮」及同地址去重；`venue` 限定成交与资金费的取数场所，可按参数裁剪明细与曲线，汇总仍算全量） | 只读内存缓存与本地快照库；不含私钥/账户编号，诊断字段经 `read-redact` 脱敏 |
   | `/api/varlighter/entropy-cost`（`from`、`to`、`limit`、`account`） | Entropy 实际扣费与返佣明细；v0.162.0 新增可选 `account`（`all \| entropy \| entropy_scalp`，默认 `all`）与分账户汇总 `accounts`/`byAccount`；v0.175.0 新增预期返佣与净费率汇总字段，v0.176.0 升级为 T3 自返 80% + 推荐人 T4 全返 50% = 130% 并补充 `selfRebateRate`/`referrerRebateRate`/`summary.expectedSelfRebateUsd`/`expectedReferrerRebateUsd` | 只读本地库，不含钱包地址原文 |
   | `/api/varlighter/readiness` | 实盘前核对清单（v0.112.0 去掉模拟盘，`/api/varlighter/paper` 不再提供） | 只读本地库 |
   | `/api/varlighter/samples`（`symbol`、`after`、`limit`） | 原始样本，见上 | 只读本地库 |
@@ -269,11 +273,11 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 
 **实施记录（v0.85.0）**
 
-- `src/read-token.ts`：`generate({ name, scopes })` 返回令牌明文与编号；`revoke(id?)` 不带编号时吊销全部；`check` 返回编号、名称与范围；`admit(id)` 按令牌限额，另有合计 4 个的并发上限（`READ_TOKEN_TOTAL_CONCURRENT`）。第一次生成（或全部吊销之后、文件损坏之后）新建打码密钥与空的别名对照。每个读写入口（`view`、`generate`、`revoke`、`check`、`lookup`、`dueReminders`、落盘）都先核对文件是否还在，被外部删除时清空内存里的令牌、密钥与别名，之后生成按全新文件处理，不把旧令牌或统计写回，也不再发到期提醒。残留的时间窗：服务核对文件还在、到写临时文件并改名之间正好被删除时，旧内容会写回一次，重启也会把它读回来。所以 `install.sh --set-password` 删两次：配置检查通过后删一次，执行服务按新密码重启完成后再删一次（新进程在下一次请求时发现文件没了）。手工吊销全部时，先停服务、再删文件、再启动；或删除后在页面上确认列表为空。删除后马上重新生成时，还没结束的旧请求可能把旧密钥下的别名登记进新的别名表，只多几条只有页面会话能查的对照。
+- `src/read-token.ts`：`generate({ name, scopes })` 返回令牌明文与编号；`revoke(id?)` 不带编号时吊销全部；`check` 返回编号、名称与范围；`admit(id)` 按令牌限额，各令牌共用进程的在途总上限（`READ_TOKEN_TOTAL_CONCURRENT`）。第一次生成（或全部吊销之后、文件损坏之后）新建打码密钥与空的别名对照。每个读写入口（`view`、`generate`、`revoke`、`check`、`lookup`、`dueReminders`、落盘）都先核对文件是否还在，被外部删除时清空内存里的令牌、密钥与别名，之后生成按全新文件处理。残留的时间窗：服务核对文件还在、到写临时文件并改名之间正好被删除时，旧内容会写回一次，重启也会把它读回来。安装器在两代执行进程之间清理文件，流程见下文。需手工从磁盘吊销全部令牌时，先停执行服务，再删除文件并启动服务。
 - `src/http.ts`：生成要 `{ name, scopes }`，名称或范围不对 400 `token_input`，已满 409 `token_limit`；吊销给 `id`（8 位十六进制）吊销一枚，未知编号 404 `token_unknown`；吊销全部要显式给 `{ "all": true }`，空的请求体（升级前没刷新的旧页面发的就是空体）400，不当作全部。`/api/read-token/self` 不需要范围，但和其他令牌请求一样受每分钟次数与并发限额，计入使用统计；带查询参数时按白名单外处理。
 - `tools/mcp/readonly.ts`：每个工具标注范围；`platform_status` 的执行器状态属于 `portfolio`，只有 `system` 范围时写明 `unavailable`，其余照常返回。`logs` 属于 `portfolio`；`platform_status` 有 `system` 或 `portfolio` 其一即列出，缺的一半写明 `unavailable`；两半都不可用时报工具错误。读到 `self` 后记住范围；旧版平台对 `self` 回 403 `read_only` 时 5 分钟内不再问，网络错误下次调用再试。
 - 页面：令牌列表、生成表单（名称与范围多选）、逐枚吊销；到期提醒与侧栏提示逐枚写名称（[frontend.md](frontend.md)《只读接口令牌》）。
-- 安装脚本：`--set-password` 删除 `read-token.json`；`deploy/test-install.sh` 断言配置检查失败时不删、设置成功后删除。
+- `install.sh --set-password` 单独校验候选密码后，保留吊销标记 `.revoking-read-tokens`、清理旧凭据并停旧执行进程。候选和回退均通过 systemd 的 `ExecStartPre` 清理旧会话、令牌及本次启动的确认文件。实际启动命令会在进入服务前再核实三者均已清除；缺证时停止该次启动，HTTP 令牌管理器在等待清理时也暂停认证和签发。安装器在确认服务就绪并同步数据目录后，将标记原子改名为 `.read-tokens-revoked` 并同步安装目录。若中断，重跑会继续处理待吊销标记或重新同步完成凭据。修复后可从页面生成新令牌，新令牌在正常重启后继续有效。
 - 测试：`test/read-token.test.ts`（范围 403、`self` 及其限额、8 枚上限与输入校验、逐枚吊销与显式全部吊销、v1 迁移、全部吊销换密钥、外部删除后各入口不写回、`system` 令牌的状态投影、逐枚提醒、按令牌与合计并发）、`test/read-token-form.test.ts`（生成请求校验、多枚提醒文案）、`test/mcp-readonly.test.ts`（按范围列工具、范围外调用、读不到范围时列出全部、旧版平台的 403 记住 5 分钟）。
 
 **回退**：回退到 v0.84.0。v0.84.0 与之前的版本只认 `version: 1`，读到 `version: 2` 会当作文件损坏，拒绝所有令牌，面板显示损坏原因，不会放宽权限。回退后在面板重新生成即可覆盖；想保留原令牌，可在回退前从备份恢复 v1 文件。回退后 `--set-password` 不再删除令牌文件。
@@ -350,6 +354,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 - **用户可见行为**：
   - 带 `portfolio` 范围的只读令牌可调用 `GET /api/asset/positions`（可选查询参数 `schemaVersion=1`、`exchange`、`wait=0|1`），默认 `wait=1`（冷缓存或过期时最多等待 12 秒以首调返回实时持仓）。
   - 本机 MCP 服务端 `tools/mcp/readonly.ts` 新增 `asset_positions` 工具（`scope: 'portfolio'`），支持 `exchange`、`wait`、`includeUnconfigured`、`includeCycle`。
+  - 单所冷读会核验权限、读取持仓并按需查询合约资料。有适用的非空仓位时，默认后台任务还会读取该合约的成交及资金费历史，计算本轮净额并缓存。OKX 永续合约使用 `trade/fills-history` 与 `account/bills-archive` 的 GET；请求次数取决于分页和已有缓存。HTTP 可先返回 `cycle.status=loading`，随后热读可见完成的汇总。
   - 资产账本其余所有 GET/POST 接口（`state`、`ledger`、`history`、`daily-changes`、`withdrawals`、`cash-flows`、`period`、`fills`、`variational/session`、`sync`、`connections`、`import` 等）仍一律返回 `403 read_only`。
   - 网页会话调用 `GET /api/asset/positions` 默认仍为非阻塞（`wait=0`）并返回完整字段，行为零变化；设置页「只读接口令牌」面板文案同步更新。
 - **影响面**：
@@ -401,7 +406,9 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
   - `/api/var-screener/screen`（执行面基于全量 600 标的 × 11 所外所与历史统计跑共享 `filterAndRankVarScreener`，支持全套筛选排序分页与 `limit=0` 摘要，彻底消除 413 与 `compact=1` 丢外所）；
   - `/api/var-screener/funding-stats`（新增 `symbol`/`grade`/`limit`/`offset`）；
   - `/api/monitor/{oil,hynix}/funding`、`/api/monitor/{oil,goldoil,hynix,anthropic}/candles`（`days`）；
-  - `/api/monitor/perpetual/summary`、`/api/monitor/perpetual/funding-ranking`、`/api/monitor/perpetual/quote`（新增服务端 `?base=` 过滤）、`/api/monitor/perpetual/opportunities-v2`（新增服务端 `?quotes=0&limit=`）。
+  - `/api/monitor/perpetual/summary`、`/api/monitor/perpetual/funding-ranking`、`/api/monitor/perpetual/quote`（支持 `?base=`）、`/api/monitor/perpetual/opportunities-v2`（支持 `?quotes=0&limit=`）。令牌的机会视图返回已筛选的市场机会和报价。操作者保存的屏蔽列表、划转要求和配置修订号须通过 `portfolio` 范围的 `crossex-settings` 读取。
+
+  此项修复定级 R3，涉及 `public` 令牌的读取权限，覆盖完整和裁剪的机会响应。只读投影缺少字段时省略该字段。回退到 `v0.194.0` 前可吊销不应读取 CrossEx 设置的公开行情令牌，该版本的机会响应含完整筛选设置。已发给令牌持有人的历史数据无法从服务端收回。
 - **`portfolio` 范围新增/扩展**：
   - `/api/state`（新增 `jobs=0`）、`/api/jobs/<uuid>`、`/api/transfer-pairs/<id>/balances`（`range`，实为本地 `samples.sqlite` 读，修正旧文档误记）、`/api/aster/unwind/state`（`pairId`）；
   - `/api/{oil,hynix,goldoil}/market`（纯内存执行盘口）；

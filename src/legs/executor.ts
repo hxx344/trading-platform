@@ -2,11 +2,11 @@
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import {
-  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
+  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text, sameVarOrder, type VarOrderIdentity,
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
-  STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
+  STRATEGY_ID, OrderOwnerConflict, VarTerminalConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type VenueConnector,
 } from '../connector.ts';
 import type { Store } from '../store.ts';
@@ -229,6 +229,9 @@ export interface Operation {
   request: OrderRequest | ChaseRequest;
   state: OpState;
   remoteId: string | null;
+  varOrderIdentity?: VarOrderIdentity;
+  /** Highest disputed terminal claim, never included in booked fills until the venue sources agree. */
+  varDisputedFill?: string;
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
@@ -870,8 +873,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (action === 'open' && positionMode === 'one-way' && cmp(opposite, '0') > 0) reject('implicit_reduce', `${name} 单向模式已有反向仓位，开仓会变成隐式减仓`, 409);
     for (const order of snapshot.openOrders) {
       if (order.symbol !== leg.symbol) continue;
-      const known = own.some(op => op.venue === leg.venue && op.request?.symbol === order.symbol && op.identityMismatchAt == null
-        && op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null));
+      const known = own.some(op => {
+        if (op.venue !== leg.venue || op.request?.symbol !== order.symbol || op.identityMismatchAt != null) return false;
+        if (op.venue === 'variational' && (op.varOrderIdentity || order.varOrderIdentity)) {
+          return !!op.varOrderIdentity && !!order.varOrderIdentity && sameVarOrder(op.varOrderIdentity, order.varOrderIdentity);
+        }
+        return op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null);
+      });
       if (!known) reject('external_orders', `${name} 存在本任务之外的活动委托`, 409);
     }
     return { baseline, positionMode };
@@ -1640,11 +1648,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     noteReportedShortLead(op);
   }
   function applyReport(op: Operation, report: OrderReport, reviewingQuantities = false): boolean {
+    if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) {
+      reject('report_identity', 'Variational 回报与原委托编号字段不符，保留原单待核对', 409);
+    }
     // Cumulative fills never go backwards; a lower count is a stale or foreign answer.
     if ((!reviewingQuantities || boundedFill(op) !== null) && cmp(report.filledQuantity, op.filledQuantity) < 0) reject('report_regressed', '委托回报的成交数量回退，保留原状态', 409);
+    if (op.venueStatus === 'fill-observed' && cmp(report.filledQuantity, op.filledQuantity) === 0 && report.averagePrice !== op.averagePrice) {
+      reject('report_regressed', 'Variational 同一累计成交量的均价与已核对回报冲突', 409);
+    }
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
     if (working) op.verifiedWorking = true;
+    if (report.varOrderIdentity) op.varOrderIdentity = report.varOrderIdentity;
     Object.assign(op, { state, remoteId: report.remoteId, filledQuantity: report.filledQuantity, averagePrice: report.averagePrice, venueStatus: report.status, lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
     return working;
@@ -1652,6 +1667,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   // ---- reconciliation ----------------------------------------------------------
   const orderEvidence = createOrderEvidenceReader({ callVenue, connectorFor, chaseConnector, hasClientOrderId });
+  function legacyVarCreateWindow(op: Operation) {
+    if (op.venue !== 'variational' || op.varOrderIdentity || !op.remoteId || op.sentAt == null || !Number.isSafeInteger(op.sentAt)
+      || !Number.isSafeInteger(op.preparedAt) || op.preparedAt <= 0 || op.sentAt < op.preparedAt) return;
+    // Ordinary-order receipts and this event were committed together even before typed IDs were stored.
+    const rows = db.prepare(`SELECT at, json_extract(json,'$.state') IN ('open','filled','canceled','rejected') AS accepted
+      FROM events WHERE job_id=? AND type='operation-sent' AND json_extract(json,'$.op')=? LIMIT 2`).all(op.jobId, op.id);
+    const at = rows[0]?.at;
+    if (rows.length !== 1 || rows[0].accepted !== 1 || typeof at !== 'number' || !Number.isSafeInteger(at) || at < op.sentAt) return;
+    return { from: op.sentAt - budgets.adoptSkewMs, to: at + budgets.adoptSkewMs };
+  }
   const createSettledAt = (op: Operation): number => (op.sentAt ?? op.preparedAt) + Math.max(budgets.createObserveMs, budgets.callTimeoutMs + budgets.createArrivalMarginMs, connectorFor(op.venue).capabilities.requestValidityMs + budgets.createArrivalMarginMs);
 
   /**
@@ -1682,12 +1707,20 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
-    const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding);
+    const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding, legacyVarCreateWindow(op));
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
       const { error } = evidence;
       write(() => {
         const current = readOp(op.id);
+        if (SETTLED.has(current.state)) return;
+        if (error instanceof VarTerminalConflict && current.varOrderIdentity && sameVarOrder(current.varOrderIdentity, error.identity)) {
+          current.varOrderIdentity = { ...current.varOrderIdentity, ...error.identity, source: current.varOrderIdentity.source };
+          if (current.varDisputedFill === undefined || cmp(error.highestFill, current.varDisputedFill) > 0) {
+            current.varDisputedFill = error.highestFill;
+            event(job.id, 'variational-terminal-conflict', { op: op.id, reported: error.highestFill, confirmed: current.filledQuantity, detail: error.message });
+          }
+        }
         current.note = `核对读取失败：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`; current.lastCheckedAt = now();
         // Misses must be consecutive answers; a failed read in between starts the count again.
         if (current.state === 'unknown') { current.absentChecks = 0; current.absentAt = null; }
@@ -1698,13 +1731,23 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (evidence.type === 'found') {
       return write(() => {
         const current = readOp(op.id);
-        if (SETTLED.has(current.state)) return;
+        if (SETTLED.has(current.state) || current.varDisputedFill !== op.varDisputedFill) return;
+        if (current.varDisputedFill !== undefined && (!evidence.report.terminal || cmp(evidence.report.filledQuantity, current.varDisputedFill) < 0)) return;
         const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue); current.note = null;
+        if (evidence.report.terminal) delete current.varDisputedFill;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
       });
     }
-    if (op.state === 'open') { write(() => { const current = readOp(op.id); current.note = '交易所暂未查到原委托，保留编号继续核对'; saveOp(current); }); return; }
+    if (op.state === 'open' || (!hasClientOrderId(op.venue) && op.remoteId !== null)) {
+      write(() => {
+        const current = readOp(op.id);
+        if (SETTLED.has(current.state)) return;
+        Object.assign(current, { absentChecks: 0, absentAt: null, lastCheckedAt: now(), note: '交易所暂未查到原委托，保留编号继续核对' });
+        saveOp(current);
+      });
+      return;
+    }
     // A damaged ledger cannot prove that the account has no trace of an unknown order.
     if (op.state !== 'unknown' || job.fourLegQuantityIssue) return;
     // A miss is not proof (L039/L093): wait out the request validity window, count spaced misses, then require the account to show no trace.

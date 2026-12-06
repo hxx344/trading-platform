@@ -2,6 +2,8 @@
 // Public Kraken Multi-M perpetual feeds only. No account or trading endpoints.
 import { canonicalBase } from './asset-identity.mjs';
 import { anySignal } from '../any-signal.mjs';
+import { MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
+import { readJsonResponse } from './response.mjs';
 // https://docs.kraken.com/api-reference/instrument-details/get-instruments
 // https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker
 // https://support.kraken.com/articles/4844429542676-trading-multi-collateral-derivatives
@@ -13,9 +15,10 @@ const baseAlias = base => canonicalBase('kraken', base);
 const validTime = (value, now) => { const result = positive(value); return Number.isSafeInteger(result) && result >= 1e12 && result <= now + 5_000 ? result : null; };
 
 export async function discoverKrakenMarkets({ fetchImpl = fetch, signal, now = Date.now() } = {}) {
-  const response = await fetchImpl(API, { credentials: 'omit', signal: anySignal([signal], 15_000) });
+  const requestSignal = anySignal([signal], 15_000);
+  const response = await fetchImpl(API, { credentials: 'omit', signal: requestSignal });
   if (!response.ok) throw new Error(`Kraken: HTTP ${response.status}`);
-  const data = await response.json();
+  const data = await readJsonResponse(response, { maxBytes: MAX_CATALOG_BYTES, signal: requestSignal });
   if (data?.result !== 'success' || !Array.isArray(data.instruments)) throw new Error('Kraken: invalid market list');
   const markets = [], symbols = new Set();
   for (const row of data.instruments) {

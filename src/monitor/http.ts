@@ -184,15 +184,29 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
             limit = Number(rawLimit);
           }
           const view = collector.opportunities!(2);
-          if (rawQuotes === null && limit === undefined) return view;
-          if (!view || typeof view !== 'object') return view;
-          const obj = view as Record<string, unknown>;
-          const allQuotes = Array.isArray(obj.quotes) ? obj.quotes : [];
-          const allSignals = Array.isArray(obj.signals) ? obj.signals : [];
+          if (!view || typeof view !== 'object' || Array.isArray(view)) throw new Error('合约价差机会视图无效');
+          const snapshot = view as Record<string, unknown>;
+          const allQuotes = Array.isArray(snapshot.quotes) ? snapshot.quotes : [];
+          const allSignals = Array.isArray(snapshot.signals) ? snapshot.signals : [];
+          const signals = limit === undefined ? allSignals : allSignals.slice(0, limit);
+          // CrossEx also consumes this snapshot. Only its market data belongs in a public-scope response.
+          const obj = request.access === 'read-token'
+            ? {
+              schemaVersion: snapshot.schemaVersion, mode: snapshot.mode, source: snapshot.source, monitorId: snapshot.monitorId,
+              generatedAt: snapshot.generatedAt, status: snapshot.status, staleAfterMs: snapshot.staleAfterMs,
+              exchanges: snapshot.exchanges, fx: snapshot.fx, quotes: snapshot.quotes,
+              signals: signals.map(({ id, pairKey, base, quoteCurrency, long, short, grossSpreadPercent,
+                referenceBuyPrice, referenceSellPrice, observedAt, expiresAt }) => ({
+                id, pairKey, base, quoteCurrency, long, short, grossSpreadPercent, referenceBuyPrice, referenceSellPrice, observedAt, expiresAt,
+              })),
+              errorCode: snapshot.errorCode, error: snapshot.error,
+            }
+            : limit === undefined ? snapshot : { ...snapshot, signals };
+          if (rawQuotes === null && limit === undefined) return obj;
           return {
             ...obj,
             ...(rawQuotes === '0' ? { quotes: [], quoteCount: allQuotes.length } : {}),
-            ...(limit !== undefined ? { signals: allSignals.slice(0, limit), totalSignals: allSignals.length } : {}),
+            ...(limit !== undefined ? { totalSignals: allSignals.length } : {}),
           };
         }),
         'GET crossex-settings': collector.crossExSettings, 'GET alerts': collector.alerts,

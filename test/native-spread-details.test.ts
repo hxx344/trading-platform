@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import fs, { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -99,6 +99,64 @@ test('Var 启动读盘遇到短时冲突后接回原文件，同钱包换证沿�
   }
 });
 
+test('Var 会话路径需要修复时只核对路径，恢复原钱包后沿用原代次', async t => {
+  for (const fault of ['self', 'two-links', 'not-directory'] as const) {
+    // Windows reports ENOENT for a regular file used as a parent directory.
+    if (fault === 'not-directory' && process.platform === 'win32') continue;
+    await t.test(fault, async t => {
+      const root = mkdtempSync(join(tmpdir(), 'tp-var-path-'));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const links = join(root, 'paths'), dir = join(links, 'data'), peer = join(links, 'peer');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, VARIATIONAL_SESSION_FILE);
+      const now = varStatsReceivedAt, address = '0x111122223333444455556666777788889999aaaa';
+      const token = fakeVariationalToken(now + 3_600_000, 'path-fixture', address);
+      await writeVariationalSessionFile(file, { version: 1, revision: 5, token, updatedAt: new Date(now).toISOString() });
+      usePrivateFileModeOnWindows(t, file);
+      const actions: VariationalAccountTarget[] = [], logs: string[] = [];
+      const session = createVariationalSession({
+        dir, now: () => now, initialBinding: { address, credentialVersion: 8 },
+        fetcher: async () => assert.fail('读盘恢复不应发任何网络请求'),
+        onChange: target => actions.push(target), log: line => logs.push(line),
+      });
+      t.after(() => session.stop());
+      assert.equal(session.tradingCredentials()?.credentialVersion, 8);
+      renameSync(dir, join(root, 'original'));
+      // An actual cycle in the session path. Windows junctions produce ELOOP without symlink privileges.
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      try {
+        if (fault === 'not-directory') writeFileSync(dir, '');
+        else {
+          symlinkSync(fault === 'self' ? dir : peer, dir, linkType);
+          if (fault === 'two-links') symlinkSync(dir, peer, linkType);
+        }
+        const diagnostic = fault === 'not-directory' ? /目录.*修复路径/ : /循环符号链接.*修复路径/;
+        for (let i = 0; i < 3; i++) {
+          assert.equal(session.tradingCredentials(), null);
+          assert.equal(session.matchesTradingBinding(address, 8), false);
+          assert.match(session.tradingView().error, diagnostic);
+          assert.match(session.view().error, diagnostic);
+        }
+        assert.deepEqual(actions, [{ action: 'unregister' }]);
+        assert.equal(logs.filter(line => diagnostic.test(line)).length, 1);
+        for (const secret of [token, root, address]) assert.equal([...logs, session.tradingView().error].join(' ').includes(secret), false);
+      } finally {
+        // Moving the enclosing directory breaks both absolute links before removing a Windows junction.
+        renameSync(links, join(root, 'retired'));
+        mkdirSync(links);
+        renameSync(join(root, 'original'), dir);
+        mkdirSync(peer);
+        if (fault !== 'not-directory') fs.unlinkSync(join(root, 'retired', 'data'));
+        if (fault === 'two-links') fs.unlinkSync(join(root, 'retired', 'peer'));
+      }
+      assert.deepEqual(session.accountTarget(), { action: 'register', address, credentialVersion: 8 });
+      assert.equal(session.tradingCredentials()?.revision, 5);
+      assert.equal(session.tradingView().error, '');
+      assert.deepEqual(actions.map(target => target.action), ['unregister', 'register']);
+    });
+  }
+});
+
 for (const outcome of ['restored', 'invalid'] as const) {
   test(`Var 暂时读盘失败期间保留登记，随后确认 ${outcome}`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'tp-var-start-io-'));
@@ -112,7 +170,7 @@ for (const outcome of ['restored', 'invalid'] as const) {
     const { openSync: open } = fs;
     let interrupted = true;
     const fileIO = t.mock.method(fs, 'openSync', (path: fs.PathLike, ...args: unknown[]) => {
-      if (path === file && interrupted) throw Object.assign(new Error('模拟文件描述符暂时耗尽'), { code: 'EMFILE' });
+      if (path === file && interrupted) throw Object.assign(new Error('模拟短暂读盘失败'), { code: outcome === 'restored' ? 'EIO' : 'EMFILE' });
       return Reflect.apply(open, fs, [path, ...args]);
     });
     syncBuiltinESMExports();

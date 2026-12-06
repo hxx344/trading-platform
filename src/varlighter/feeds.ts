@@ -106,7 +106,11 @@ export interface TopPoint {
   bidSz?: number | null; askSz?: number | null;
 }
 /** at 是状态生效时间；quote.at 是所用报价的来源时间。连续同价盘口只追加毫秒时刻，空窗记为 null。 */
-interface LighterTopEvent { at: number; quote: TopPoint | null; confirmations?: number[] }
+interface LighterTopEvent {
+  at: number; quote: TopPoint | null; confirmations?: number[];
+  /** Book known at this event, effective again after the ahead ticker's inclusive deadline. */
+  afterTicker?: { until: number; at: number; bid: number; ask: number };
+}
 interface Segment { start: number; end: number | null }
 
 /** 历史保留时长：覆盖 Var 报价的最大可用年龄（maxQuoteAgeSec 上限 600 秒）再留余量。 */
@@ -123,6 +127,27 @@ const SILENCE_MS = 20_000;
 export const CONNECT_TIMEOUT_MS = 20_000;
 /** 断线不超过这么久再续上，「一档连续可用」的起点不重新计（与 Var 拉取失败的口径一致）。 */
 export const STREAM_GAP_MS = 3 * 60_000;
+
+/** Paired-symbol loss can only be attributed while the venue delivers subscribed market data. */
+class MarketDataHealth {
+  private last: number | null = null;
+  private since: number | null = null;
+  private seenOnConnection = false;
+
+  received(now: number, segment: Segment | undefined): void {
+    if (segment?.end !== null) return;
+    if (this.last === null || now - this.last > STREAM_GAP_MS) this.since = now;
+    this.last = now;
+    this.seenOnConnection = true;
+  }
+
+  disconnect(): void { this.seenOnConnection = false; }
+
+  continuousSince(segment: Segment | undefined, now: number): number | null {
+    return this.seenOnConnection && segment?.end === null && this.last !== null && this.last >= segment.start
+      && now - this.last <= STREAM_GAP_MS ? this.since : null;
+  }
+}
 const PING_MS = 25_000;
 const LIVE_SLACK_MS = 5_000;
 const decimal = (value: unknown): number | null => {
@@ -346,7 +371,7 @@ export class LighterStream implements LiveStream {
   private readonly current = new Map<number, Omit<TopPoint, 'at'>>();
   /** 一档数据的有效区间：快照（subscribed）开始，断线或沉默结束。 */
   private readonly topSegments: Segment[] = [];
-  private since: number | null = null;
+  private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
   private lastPing: number | null = null;
   private lastRefresh: number | null = null;
@@ -358,7 +383,7 @@ export class LighterStream implements LiveStream {
   /** 一档买卖价当前取自盘口的市场；其余取自 market_stats。 */
   private readonly bookTops = new Set<number>();
   /** market_stats 最近报的买卖价：盘口作废时退回用（断线清空）。 */
-  private readonly statsTop = new Map<number, { bid: number; ask: number; at: number }>();
+  private readonly statsTop = new Map<number, { bid: number; ask: number; bidAt: number; askAt: number; at: number }>();
   /** 当前盘口已经和 market_stats 的这组买卖价核对过；两边恢复一致或新盘口快照到达时清掉，避免持续错位被永久豁免。 */
   private readonly statsChecked = new Map<number, { bid: number; ask: number }>();
   /** 订阅了盘口的市场的 ticker 一档（断线、退订清空）。 */
@@ -380,12 +405,16 @@ export class LighterStream implements LiveStream {
     this.connectingAt = this.now();
     this.state.bytesSince ??= this.now();
     socket.onopen = () => {
+      if (this.socket !== socket) return;
       this.state.connected = true; this.state.connectedAt = this.now(); this.state.lastMessageAt = this.now();
       this.send({ type: 'subscribe', channel: 'market_stats/all' });
       for (const id of this.depthIds) { this.subscribeBook(id); this.send({ type: 'subscribe', channel: `ticker/${id}` }); }
     };
-    socket.onmessage = event => { try { this.receive(event.data); } catch (error) { this.state.lastError = error instanceof Error ? error.message : String(error); } };
-    socket.onerror = event => { this.state.lastError = (object(event)?.message as string | undefined) ?? 'WebSocket 错误'; };
+    socket.onmessage = event => {
+      if (this.socket !== socket) return;
+      try { this.receive(event.data); } catch (error) { this.state.lastError = error instanceof Error ? error.message : String(error); }
+    };
+    socket.onerror = event => { if (this.socket === socket) this.state.lastError = (object(event)?.message as string | undefined) ?? 'WebSocket 错误'; };
     socket.onclose = () => { if (this.socket === socket) this.drop('连接关闭'); };
     const timer = setInterval(() => this.tick(), 1_000);
     timer.unref?.();
@@ -401,7 +430,9 @@ export class LighterStream implements LiveStream {
   status(markets: number): StreamStatus { return { ...this.state, markets }; }
 
   /** 一档连续可用的起点：断线或还没收到快照时为 null；断线不超过 STREAM_GAP_MS 再续上的沿用之前的起点。 */
-  healthySince(): number | null { return this.topSegments.at(-1)?.end === null ? this.since : null; }
+  healthySince(): number | null {
+    return this.marketHealth.continuousSince(this.topSegments.at(-1), this.now());
+  }
 
   /** t 时刻有效的一档状态：t 落在某个连续区间内，且该区间内最近一次确认不早于 TOP_MAX_AGE_MS。 */
   topAt(marketId: number, t: number): TopPoint | null {
@@ -409,6 +440,10 @@ export class LighterStream implements LiveStream {
     if (!segment) return null;
     const event = lastAtOrBefore(this.top.get(marketId) ?? [], t);
     if (!event?.quote || event.at < segment.start) return null;
+    const book = event.afterTicker;
+    if (book && t > book.until) {
+      return t - book.at <= TOP_MAX_AGE_MS ? { ...event.quote, bid: book.bid, ask: book.ask, at: book.at } : null;
+    }
     const at = (event.confirmations && lastAtOrBefore(event.confirmations, t)) ?? event.quote.at;
     if (t - at > TOP_MAX_AGE_MS) return null;
     const list = this.top.get(marketId)!;
@@ -424,7 +459,9 @@ export class LighterStream implements LiveStream {
     const segment = this.segmentAt(this.topSegments, t);
     if (!segment) return null;
     // 重连后的第一档即使同价也按一次新变化处理，避免拿断线前的静默期放行。
-    return Math.max(segment.start, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start);
+    const event = lastAtOrBefore(this.top.get(marketId) ?? [], t), book = event?.afterTicker;
+    const fallbackAt = book && t > book.until && (book.bid !== event?.quote?.bid || book.ask !== event?.quote?.ask) ? book.until + 1 : segment.start;
+    return Math.max(segment.start, fallbackAt, lastAtOrBefore(this.topChanges.get(marketId) ?? [], t) ?? segment.start);
   }
 
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
@@ -554,21 +591,23 @@ export class LighterStream implements LiveStream {
       return;
     }
     if ((type === 'subscribed/market_stats' || type === 'update/market_stats') && channel === 'market_stats:all') {
-      if (type === 'subscribed/market_stats') {
+      const stats = object(message.market_stats);
+      if (!stats) return;
+      const snapshot = type === 'subscribed/market_stats';
+      const firstSnapshot = snapshot && this.topSegments.at(-1)?.end !== null;
+      if (snapshot) {
         // 快照之后的状态才可用；首个快照开新区间，定期重订阅的快照延续当前区间。
-        const last = this.topSegments.at(-1);
-        if (!last || last.end !== null) {
-          if (!last || now - last.end! > STREAM_GAP_MS) this.since = now;
-          this.topSegments.push({ start: now, end: null });
-        }
+        if (firstSnapshot) this.topSegments.push({ start: now, end: null });
         this.lastRefresh = now;
         this.attempt = 0;
       }
       if (!this.topSegments.length || this.topSegments.at(-1)!.end !== null) return;
-      const stats = object(message.market_stats);
-      if (stats) for (const raw of Object.values(stats)) this.mergeTop(object(raw), now, type === 'subscribed/market_stats');
+      for (const raw of Object.values(stats)) this.mergeTop(object(raw), now, snapshot);
       // 区间刚开：盘口快照可能先于 market_stats 快照到，这时才能把盘口的最优价记进历史。
-      if (type === 'subscribed/market_stats') for (const [id, book] of this.books) this.syncBookTop(id, book, now);
+      if (snapshot) {
+        for (const [id, book] of this.books) this.syncBookTop(id, book, now);
+        if (firstSnapshot && this.bookTops.size > 0) this.marketHealth.received(now, this.topSegments.at(-1));
+      }
     }
   }
 
@@ -625,6 +664,7 @@ export class LighterStream implements LiveStream {
     if (book.bidFloor !== null && book.bids.size < BOOK_KEEP_LEVELS / 2 || book.askCeil !== null && book.asks.size < BOOK_KEEP_LEVELS / 2) { this.resyncBook(id, '裁剪后的盘口变浅，重新订阅'); return; }
     if (book.bestBid !== null && book.bestAsk !== null && book.bestBid < book.bestAsk) {
       book.lastAt = now;
+      this.marketHealth.received(now, this.topSegments.at(-1));
       book.error = null;
       if (book.cachedDepth) book.cachedDepth.current = false;
     } else {
@@ -644,7 +684,10 @@ export class LighterStream implements LiveStream {
     if (bid === null || ask === null || !(bid > 0 && bid < ask) || updatedAt === null) this.tickers.delete(id);
     // 已有那条还在有效期内才挡撮合时间倒退的：一条撮合时间异常偏大的 ticker 不会一直挡住后面正常的。
     else if (seen && updatedAt < seen.updatedAt && now - seen.at <= TICKER_AHEAD_MS) return;
-    else this.tickers.set(id, { bid, ask, bidSz, askSz, updatedAt, at: now });
+    else {
+      this.tickers.set(id, { bid, ask, bidSz, askSz, updatedAt, at: now });
+      this.marketHealth.received(now, this.topSegments.at(-1));
+    }
     const book = this.books.get(id);
     if (book) this.syncBookTop(id, book, now, true);
   }
@@ -684,7 +727,7 @@ export class LighterStream implements LiveStream {
     const fromBook = this.bookTops.has(id);
     this.bookTops.add(id);
     const previous = this.current.get(id);
-    if (fromBook && previous?.bid === bid && previous.ask === ask) {
+    if (fromBook && !ahead && !this.top.get(id)?.at(-1)?.afterTicker && previous?.bid === bid && previous.ask === ask) {
       const event = this.top.get(id)?.at(-1);
       if (event?.quote && confirmedAt > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(confirmedAt);
       return;
@@ -709,11 +752,20 @@ export class LighterStream implements LiveStream {
       if (points.at(-1)?.quote) points.push({ at: now, quote: null });
       return;
     }
-    points.push({ at: now, quote: { at: confirmedAt, ...next } });
+    const expired = points.at(-1)?.afterTicker;
+    const returnedToBook = previous && expired && expired.until < now && (expired.bid !== previous.bid || expired.ask !== previous.ask);
+    const priorPrice = returnedToBook ? expired : previous;
+    const book = this.bookTops.has(id) ? this.books.get(id) : undefined;
+    const ticker = book && this.aheadTicker(id, book, now);
+    const afterTicker = ticker && book?.bestBid != null && book.bestAsk != null
+      ? { until: ticker.at + TICKER_AHEAD_MS, at: book.lastAt, bid: book.bestBid, ask: book.bestAsk } : undefined;
+    points.push({ at: now, quote: { at: confirmedAt, ...next }, afterTicker });
     this.top.set(id, points);
-    if (!previous || previous.bid !== next.bid || previous.ask !== next.ask) {
+    const changed = !priorPrice || priorPrice.bid !== next.bid || priorPrice.ask !== next.ask;
+    if (returnedToBook || changed) {
       const changes = this.topChanges.get(id) ?? [];
-      changes.push(now);
+      if (returnedToBook) changes.push(expired.until + 1);
+      if (changed && changes.at(-1) !== now) changes.push(now);
       this.topChanges.set(id, changes);
       this.options.onTop?.(id);
     }
@@ -724,8 +776,13 @@ export class LighterStream implements LiveStream {
     const id = item.market_id as number;
     const field = (key: string) => key in item ? decimal(item[key]) : undefined;
     const seen = this.statsTop.get(id);
-    const quoted = { bid: field('best_bid_price') ?? seen?.bid ?? 0, ask: field('best_ask_price') ?? seen?.ask ?? 0 };
-    this.statsTop.set(id, { ...quoted, at: now });
+    const bid = field('best_bid_price'), ask = field('best_ask_price');
+    const mark = positiveDecimal(item.mark_price), index = positiveDecimal(item.index_price), rate = field('current_funding_rate');
+    const bidAt = bid != null ? now : seen?.bidAt ?? -Infinity, askAt = ask != null ? now : seen?.askAt ?? -Infinity;
+    const quoted = { bid: bid ?? seen?.bid ?? 0, ask: ask ?? seen?.ask ?? 0, bidAt, askAt, at: Math.min(bidAt, askAt) };
+    this.statsTop.set(id, quoted);
+    const validQuote = bid != null && ask != null ? bid > 0 && ask >= bid : (bid ?? ask ?? 0) > 0;
+    if (validQuote || mark !== null || index !== null || rate != null) this.marketHealth.received(now, this.topSegments.at(-1));
     // market_stats 的买卖价与盘口不同、盘口却已这么久没有任何消息：盘口订阅没跟上（market_stats 最多晚约 10 秒），作废重订，先退回 market_stats。
     // 这个市场的每条 market_stats 都核对（只带标记价的也算：它不带买卖价时沿用上次报的），否则买卖价只变一次、之后只有标记价在动时，卡住的盘口会一直被当成新的。
     const book = this.books.get(id), checked = this.statsChecked.get(id);
@@ -740,14 +797,19 @@ export class LighterStream implements LiveStream {
     }
     this.expireTicker(id, now);
     const previous = this.current.get(id), fromBook = this.bookTops.has(id) && previous !== undefined;
-    const rate = field('current_funding_rate');
     const next = {
       bid: fromBook ? previous.bid : quoted.bid, ask: fromBook ? previous.ask : quoted.ask,
-      mark: field('mark_price') ?? previous?.mark ?? null, index: field('index_price') ?? previous?.index ?? null,
+      mark: mark ?? previous?.mark ?? null, index: index ?? previous?.index ?? null,
       funding: rate === undefined ? previous?.funding ?? null : rate === null ? null : rate / 100,
     };
     const changed = !previous || previous.bid !== next.bid || previous.ask !== next.ask || previous.mark !== next.mark || previous.index !== next.index || previous.funding !== next.funding;
-    if (changed || (snapshot && !fromBook)) this.recordTop(id, next, now, fromBook ? this.aheadTicker(id, book!, now)?.at ?? book!.lastAt : now);
+    // A second side can confirm a top with an older timestamp. It only became usable when that side arrived.
+    const caughtUp = seen && quoted.at > seen.at && quoted.at < now;
+    if (changed || (!fromBook && (snapshot || caughtUp))) this.recordTop(id, next, now, fromBook ? this.aheadTicker(id, book!, now)?.at ?? book!.lastAt : quoted.at);
+    else if (!fromBook && quoted.at === now) {
+      const event = this.top.get(id)?.at(-1);
+      if (event?.quote && now > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(now);
+    }
   }
 
   private drop(reason: string | null): void {
@@ -768,6 +830,7 @@ export class LighterStream implements LiveStream {
       this.liveTopSizes.clear();
     }
     this.state.connected = false;
+    this.marketHealth.disconnect();
     this.lastRefresh = null;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
@@ -800,6 +863,34 @@ const ENTROPY_BOOK_TOP_MS = 10_000;
 /** 市场状态（标记价、预言机价、资金费）的一条。 */
 interface CtxPoint { at: number; mark: number | null; index: number | null; funding: number | null }
 type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book';
+type PushedLevel = [price: number, size: number | null];
+export interface BookConfirmation { id: number; coin: string; at: number; bid?: PushedLevel; ask?: PushedLevel }
+
+export function readHyperliquidBbo(raw: unknown) {
+  if (!Array.isArray(raw)) return null;
+  const bid = object(raw[0]), ask = object(raw[1]);
+  const bidPx = positiveDecimal(bid?.px), askPx = positiveDecimal(ask?.px);
+  if ((raw[0] != null && bidPx === null) || (raw[1] != null && askPx === null) || (bidPx !== null && askPx !== null && bidPx > askPx)) return null;
+  return { bid: bidPx, ask: askPx, bidSz: positiveDecimal(bid?.sz), askSz: positiveDecimal(ask?.sz) };
+}
+
+/** 请求期间先后推来的单边可以合成新一档；此时两侧没有共同的交易所时刻。 */
+export function updateConfirmationSides(request: BookConfirmation, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null) {
+  if (bid !== null) request.bid = [bid, bidSz];
+  if (ask !== null) request.ask = [ask, askSz];
+  return request.bid && request.ask && request.bid[0] < request.ask[0] ? { bid: request.bid, ask: request.ask } : null;
+}
+
+/** 应答按请求归属核对盘口，只采用请求期间尚未由推送更新的侧。 */
+export function confirmedBookTop(request: BookConfirmation, book: Record<string, unknown> | null) {
+  if (!book || (Object.hasOwn(book, 'coin') && book.coin !== request.coin)) return null;
+  try {
+    const { bids, asks } = parseL2Levels(book);
+    if (!bids[0] || !asks[0] || bids[0][0] >= asks[0][0]) return null;
+    const bid = request.bid ?? bids[0], ask = request.ask ?? asks[0];
+    return bid[0] < ask[0] ? { bid, ask, time: request.bid || request.ask ? undefined : book.time } : null;
+  } catch { return null; }
+}
 
 /**
  * Entropy 的只读行情流：配对用到的每个 `io:` 市场订阅 bbo（最优买卖价）与 activeAssetCtx（标记价、预言机价、每小时资金费），
@@ -819,7 +910,7 @@ export class HyperliquidStream implements LiveStream {
   /** 每个市场最近一个一档点的接收时刻与它所依据的推送的区块时间（第 63 节）。 */
   private readonly topSources = new Map<number, { at: number; src: number }>();
   private readonly segments: Segment[] = [];
-  private since: number | null = null;
+  private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
   private connectingAt: number | null = null;
   private lastPing: number | null = null;
@@ -831,11 +922,11 @@ export class HyperliquidStream implements LiveStream {
   private readonly books = new Map<string, { snapshot: DepthSnapshot | null; error: string | null; askedAt: number }>();
   /** 已发出的订阅：`类型|代码`。 */
   private readonly subscribed = new Set<string>();
-  private readonly confirmAt = new Map<number, number>();
+  /** 每个市场最近的确认请求，同时用于限频和识别请求期间独立到达的买卖档。 */
+  private readonly confirmations = new Map<string, BookConfirmation>();
   private confirms: number[] = [];
   private postId = 0;
-  /** 在途的 l2Book 确认：postId → 发出时的完整代码（应答按代码找编号，编号换了币种也不会记错）。 */
-  private readonly posts = new Map<number, string>();
+  private readonly posts = new Map<number, BookConfirmation>();
   private readonly options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener };
   constructor(options: { url?: string; venue?: HyperliquidVenue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener }) { this.options = options; }
   private now(): number { return (this.options.now ?? Date.now)(); }
@@ -846,10 +937,14 @@ export class HyperliquidStream implements LiveStream {
   /** 更新要订阅一档与市场状态的市场；新加的立即订阅，去掉的退订。去掉或换了币种的编号立即清空一档与市场状态的历史。 */
   setMarkets(markets: ReadonlyMap<number, string>): void {
     // Entropy 的市场编号是目录里的序号：目录变动后同一编号可能换了币种，旧币种的价格不能算到新币种上。
-    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.confirmAt.delete(id); this.liveTopSizes.delete(id); this.topSources.delete(id); }
+    for (const [id, coin] of this.coins) if (markets.get(id) !== coin) { this.top.delete(id); this.topChanges.delete(id); this.ctx.delete(id); this.liveTopSizes.delete(id); this.topSources.delete(id); }
     this.coins = new Map(markets);
     this.byCoin.clear();
     for (const [id, coin] of markets) this.byCoin.set(coin, id);
+    for (const [coin, request] of this.confirmations) if (!this.byCoin.has(coin)) {
+      this.posts.delete(request.id);
+      this.confirmations.delete(coin);
+    }
     this.syncSubscriptions();
   }
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
@@ -884,12 +979,16 @@ export class HyperliquidStream implements LiveStream {
     this.connectingAt = this.now();
     this.state.bytesSince ??= this.now();
     socket.onopen = () => {
+      if (this.socket !== socket) return;
       this.state.connected = true; this.state.connectedAt = this.now(); this.state.lastMessageAt = this.now();
       this.subscribed.clear();
       this.syncSubscriptions();
     };
-    socket.onmessage = event => { try { this.receive(event.data); } catch (error) { this.state.lastError = errorText(error); } };
-    socket.onerror = event => { this.state.lastError = (object(event)?.message as string | undefined) ?? 'WebSocket 错误'; };
+    socket.onmessage = event => {
+      if (this.socket !== socket) return;
+      try { this.receive(event.data); } catch (error) { this.state.lastError = errorText(error); }
+    };
+    socket.onerror = event => { if (this.socket === socket) this.state.lastError = (object(event)?.message as string | undefined) ?? 'WebSocket 错误'; };
     socket.onclose = () => { if (this.socket === socket) this.drop('连接关闭'); };
     const timer = setInterval(() => this.tick(), 1_000);
     timer.unref?.();
@@ -901,7 +1000,7 @@ export class HyperliquidStream implements LiveStream {
     this.drop(null);
   }
   status(markets: number): StreamStatus { return { ...this.state, markets }; }
-  healthySince(): number | null { return this.segments.at(-1)?.end === null ? this.since : null; }
+  healthySince(): number | null { return this.marketHealth.continuousSince(this.segments.at(-1), this.now()); }
   /** t 时刻有效的一档，带上 t 时刻（同一连续区间内）最近的标记价、预言机价与资金费。 */
   topAt(marketId: number, t: number): TopPoint | null {
     const segment = this.segmentAt(t);
@@ -982,14 +1081,15 @@ export class HyperliquidStream implements LiveStream {
     const segmentStart = this.segments.at(-1)?.end === null ? this.segments.at(-1)!.start : Infinity;
     for (const [id, coin] of this.coins) {
       if (this.confirms.length >= ENTROPY_CONFIRM_PER_MIN) break;
-      const last = this.top.get(id)?.at(-1)?.at ?? -Infinity, asked = this.confirmAt.get(id) ?? -Infinity;
-      if ((last >= segmentStart && now - last < ENTROPY_CONFIRM_MS) || now - asked < 60_000) continue;
-      this.confirmAt.set(id, now); this.confirms.push(now);
-      const postId = ++this.postId;
-      this.posts.set(postId, coin);
-      this.send({ method: 'post', id: postId, request: { type: 'info', payload: { type: 'l2Book', coin } } });
+      const last = this.top.get(id)?.at(-1)?.at ?? -Infinity, previous = this.confirmations.get(coin);
+      if ((last >= segmentStart && now - last < ENTROPY_CONFIRM_MS) || (previous && now - previous.at < 60_000)) continue;
+      if (previous) this.posts.delete(previous.id);
+      const request: BookConfirmation = { id: ++this.postId, coin, at: now };
+      this.confirmations.set(coin, request);
+      this.posts.set(request.id, request);
+      this.confirms.push(now);
+      this.send({ method: 'post', id: request.id, request: { type: 'info', payload: { type: 'l2Book', coin } } });
     }
-    if (this.posts.size > 500) this.posts.clear();
     const cutoff = now - HISTORY_MS;
     for (const points of this.top.values()) prune(points, cutoff);
     for (const points of this.topChanges.values()) prune(points, cutoff);
@@ -1001,10 +1101,9 @@ export class HyperliquidStream implements LiveStream {
     const now = this.now();
     this.state.lastMessageAt = now;
     this.state.bytes += data.length;
-    // 连上后第一条消息开区间（断线不超过 STREAM_GAP_MS 续上的沿用之前的起点）。
+    // 第一条消息打开连接区间。失联归因另按有效市场消息计时。
     const last = this.segments.at(-1);
     if (!last || last.end !== null) {
-      if (!last || now - last.end! > STREAM_GAP_MS) this.since = now;
       this.segments.push({ start: now, end: null });
       this.attempt = 0;
     }
@@ -1013,9 +1112,10 @@ export class HyperliquidStream implements LiveStream {
     const channel = message.channel, payload = object(message.data);
     if (channel === 'error') { this.state.lastError = String(message.data).slice(0, 200); return; }
     if (channel === 'bbo' && payload) {
-      const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined, bbo = payload.bbo;
-      if (id === undefined || !Array.isArray(bbo)) return;
-      this.record(id, now, decimal(object(bbo[0])?.px), decimal(object(bbo[1])?.px), positiveDecimal(object(bbo[0])?.sz), positiveDecimal(object(bbo[1])?.sz), payload.time);
+      const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined;
+      if (id === undefined) return;
+      const top = readHyperliquidBbo(payload.bbo);
+      if (top) this.pushedTop(id, now, top.bid, top.ask, top.bidSz, top.askSz, payload.time);
       return;
     }
     if (channel === 'activeAssetCtx' && payload) {
@@ -1024,6 +1124,7 @@ export class HyperliquidStream implements LiveStream {
       const positive = (value: unknown) => { const parsed = decimal(value); return parsed !== null && parsed > 0 ? parsed : null; };
       const funding = decimal(ctx.funding);
       const next: CtxPoint = { at: now, mark: positive(ctx.markPx), index: positive(ctx.oraclePx), funding: funding !== null && Math.abs(funding) < 1 ? funding : null };
+      if (next.mark !== null || next.index !== null || next.funding !== null) this.marketHealth.received(now, this.segments.at(-1));
       const points = this.ctx.get(id) ?? [], previous = points.at(-1);
       // 同一区间内没变化的不重复记；断线后的第一条总要记（topAt 只认本区间的市场状态）。
       if (previous && previous.at >= this.segments.at(-1)!.start && previous.mark === next.mark && previous.index === next.index && previous.funding === next.funding) return;
@@ -1034,42 +1135,60 @@ export class HyperliquidStream implements LiveStream {
     if (channel === 'l2Book' && payload) {
       const coin = typeof payload.coin === 'string' ? payload.coin : '';
       const book = this.books.get(coin), topId = this.byCoin.get(coin);
-      let levels: { bids: [number, number][]; asks: [number, number][] };
+      let levels: ReturnType<typeof parseL2Levels> | undefined;
       try {
         levels = parseL2Levels(payload);
         if (book) { book.snapshot = depthSnapshot(levels, now); book.error = null; }
       } catch (error) {
         if (book) { book.snapshot = null; book.error = errorText(error); }
-        return;
+        // 单边仍可更新在途确认；先让读取深度的调用方看到快照已失效。
+        if (!levels || (levels.bids.length && levels.asks.length)) return;
       }
-      // 盘口推送也确认一档：价变了就记，没变的每 ENTROPY_BOOK_TOP_MS 记一次。
       if (topId !== undefined) {
-        const bid = levels.bids[0]?.[0] ?? null, ask = levels.asks[0]?.[0] ?? null, previous = this.top.get(topId)?.at(-1);
-        const bidSz = positiveDecimal(levels.bids[0]?.[1]), askSz = positiveDecimal(levels.asks[0]?.[1]);
-        if (bid !== null && ask !== null && bid > 0 && ask >= bid) this.liveTopSizes.set(topId, { bid, ask, bidSz, askSz, at: now });
-        if (!previous || previous.bid !== bid || previous.ask !== ask || now - previous.at >= ENTROPY_BOOK_TOP_MS) this.record(topId, now, bid, ask, bidSz, askSz, payload.time);
+        const bid = levels.bids[0], ask = levels.asks[0];
+        this.pushedTop(topId, now, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null, payload.time, true);
       }
       return;
     }
     if (channel === 'post' && payload) {
-      const coin = typeof payload.id === 'number' ? this.posts.get(payload.id) : undefined;
-      if (coin === undefined) return;
-      this.posts.delete(payload.id as number);
+      const request = typeof payload.id === 'number' ? this.posts.get(payload.id) : undefined;
+      if (!request) return;
+      this.posts.delete(request.id);
+      if (now < request.at || now - request.at > TOP_MAX_AGE_MS) return;
+      const { coin } = request;
       const id = this.byCoin.get(coin);
       if (id === undefined) return;
       const response = object(payload.response);
       if (response?.type === 'error') { this.state.lastError = String(response.payload).slice(0, 200); return; }
-      const book = object(object(response?.payload)?.data);
-      if (!book) return;
-      try {
-        const levels = parseL2Levels(book);
-        this.record(id, now, levels.bids[0]?.[0] ?? null, levels.asks[0]?.[0] ?? null, positiveDecimal(levels.bids[0]?.[1]), positiveDecimal(levels.asks[0]?.[1]), book.time);
-      } catch { /* 格式不对的回应跳过 */ }
+      const top = confirmedBookTop(request, object(object(response?.payload)?.data));
+      if (top) this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1], top.time);
     }
+  }
+  private pushedTop(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null, time?: unknown, depth = false): void {
+    if (bid !== null && ask !== null && bid > ask) return;
+    const request = this.confirmations.get(this.coins.get(id)!);
+    if (bid === null || ask === null) {
+      if (!request || !this.posts.has(request.id) || now - request.at > TOP_MAX_AGE_MS) return;
+      const top = updateConfirmationSides(request, bid, ask, bidSz, askSz);
+      if (!top) return;
+      this.posts.delete(request.id);
+      this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1]);
+      return;
+    }
+    if (request) this.posts.delete(request.id);
+    if (depth) {
+      const previous = this.top.get(id)?.at(-1);
+      if (previous?.bid === bid && previous.ask === ask && previous.at >= this.segments.at(-1)!.start && now - previous.at < ENTROPY_BOOK_TOP_MS) {
+        this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
+        return;
+      }
+    }
+    this.record(id, now, bid, ask, bidSz, askSz, time);
   }
   /** time 是推送自带的区块毫秒时间，原样传入；不是正整数的不记。 */
   private record(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null = null, askSz: number | null = null, time?: unknown): void {
     if (bid === null || ask === null || !(bid > 0 && ask >= bid)) return;
+    this.marketHealth.received(now, this.segments.at(-1));
     this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
     if (typeof time === 'number' && Number.isSafeInteger(time) && time > 0) this.topSources.set(id, { at: now, src: time }); else this.topSources.delete(id);
     const points = this.top.get(id) ?? [], previous = points.at(-1);
@@ -1094,7 +1213,8 @@ export class HyperliquidStream implements LiveStream {
       if (last && last.end === null) last.end = this.state.lastMessageAt ?? now;
     }
     this.state.connected = false;
-    this.subscribed.clear(); this.posts.clear(); this.confirmAt.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
+    this.marketHealth.disconnect();
+    this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear();
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();

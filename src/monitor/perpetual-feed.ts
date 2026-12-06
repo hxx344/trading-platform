@@ -4,6 +4,7 @@ import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, pa
 import { carryBybitFunding, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
+import { confirmedListing, listingChanged } from '../vendor/perpetual-price-history.ts';
 
 export const PERPETUAL_DISCOVERY_MS = 300_000;
 export const PERPETUAL_OBSERVATION_MS = 1_000;
@@ -287,17 +288,25 @@ export function createPerpetualFeed({
     const controller = new AbortController(), owner = states;
     const promise = (async () => {
       try {
-        const markets = await discover(exchange, { signal: controller.signal, ...(fetchImpl ? { fetchImpl } : {}) });
+        const discovered = await discover(exchange, { signal: controller.signal, ...(fetchImpl ? { fetchImpl } : {}) });
         if (!running || states !== owner) return;
-        if (!markets.length) throw new Error('No active markets');
-        const specs = subscriptions(exchange, markets);
+        if (!discovered.length) throw new Error('No active markets');
+        const specs = subscriptions(exchange, discovered);
         if (!specs.length) throw new Error('No subscriptions');
         if (state.discoveryFailing) { state.discoveryFailing = false; log(`合约价差：${state.name} 合约列表已恢复`); }
         if (state.error === DISCOVERY_ERROR) state.error = null;
-        state.marketCount = markets.length;
+        state.marketCount = discovered.length;
         // Funding intervals, multipliers and channel ids may change while symbols stay; lifecycle, fee and classification
         // fields reach readers without a new price and without resubscribing.
+        const previous = state.markets;
+        // 同一合约目录偶尔省略上市日。保留最近一次已确认值，避免缺字段掩盖下一次明确换代。
+        const markets = discovered.map(market => {
+          const old = previous?.get(market.symbol);
+          return old && confirmedListing(old.listedAt, clock()) && !confirmedListing(market.listedAt, clock()) && perpetualPriceIdentity(old) === perpetualPriceIdentity(market)
+            ? { ...market, listedAt: old.listedAt } : market;
+        });
         const identities = new Map(markets.map(market => [market.symbol, market]));
+        const relisted = (market: PerpetualMarket) => listingChanged(confirmedListing(previous?.get(market.symbol)?.listedAt, clock()), confirmedListing(market.listedAt, clock()));
         const signature = JSON.stringify([...markets].sort((left, right) => left.symbol.localeCompare(right.symbol)), (key, value) => CATALOG_FIELDS.has(key) ? undefined : value);
         const newGeneration = signature !== state.signature;
         state.markets = identities;
@@ -308,7 +317,7 @@ export function createPerpetualFeed({
           if (newGeneration && (!market || quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency
             || (quote.multiplier ?? 1) !== (market.multiplier ?? 1) || (market.contractUnit && market.contractUnit !== quote.contractUnit)
             || (market.comparable === false && quote.comparable !== false)
-            || (exchange === 'bybit' && quote.historyIdentity !== perpetualPriceIdentity(market)))) {
+            || quote.historyIdentity !== perpetualPriceIdentity(market) || relisted(market))) {
             quotes.delete(key); sides.delete(key); dirty.add(key);
             continue;
           }
@@ -324,7 +333,7 @@ export function createPerpetualFeed({
           const market = identities.get(quote.symbol);
           // A new Bybit subscription for the same contract retains the funding
           // observations accepted before this batch was published.
-          if (exchange === 'bybit' && market && quote.historyIdentity === perpetualPriceIdentity(market)
+          if (exchange === 'bybit' && market && !relisted(market) && quote.historyIdentity === perpetualPriceIdentity(market)
             && (market.comparable !== false || quote.comparable === false)) {
             const published = quotes.get(key);
             const carried = carryBybitFunding(published, quote);

@@ -86,6 +86,8 @@ export interface LimitOrderReport {
   averagePrice: string | null;
   status: LimitOrderStatus;
   updateTime: number;
+  /** Venue order/transaction time suitable for ordering same-quantity price corrections. */
+  fillPriceAt?: number | null;
   lastFilledQuantity?: string;
   lastFilledPrice?: string | null;
   tradeTime?: number;
@@ -158,6 +160,7 @@ export interface OpenOrderSummary {
   quantity: string;
   filledQuantity: string;
   status: LimitOrderStatus;
+  updateTime?: number;
 }
 
 /** One limit order answer in the bilateral unwind's report shape (kept separate from ADL orderReport). */
@@ -170,6 +173,7 @@ export function limitOrderReport(data: unknown): LimitOrderReport {
   if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('成交数量超过委托数量');
   if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('完全成交状态与成交数量不符');
   if ((status === 'new' || status === 'rejected') && !isZero(filledQuantity)) throw new ShapeError('未成交状态不应包含成交数量');
+  const updated = time(row.updateTime ?? row.time, '委托更新时间');
   return {
     clientOrderId: typeof row.clientOrderId === 'string' ? row.clientOrderId : '',
     orderId: identifier(row.orderId, '交易所订单号'),
@@ -181,7 +185,8 @@ export function limitOrderReport(data: unknown): LimitOrderReport {
     filledQuantity,
     averagePrice: isZero(filledQuantity) ? null : price(row.avgPrice, '成交均价'),
     status,
-    updateTime: time(row.updateTime ?? row.time, '委托更新时间'),
+    updateTime: updated,
+    fillPriceAt: row.updateTime == null ? null : updated,
   };
 }
 
@@ -215,6 +220,7 @@ export function orderStreamUpdate(event: unknown, prefix = 'unw-'): LimitOrderRe
       averagePrice: isZero(filledQuantity) ? null : price(order.ap, '成交均价'),
       status,
       updateTime: updated,
+      fillPriceAt: order.T != null || event.T != null ? created : null,
       ...(lastFilledQuantity !== undefined ? { lastFilledQuantity } : {}),
       ...(lastFilledPrice !== undefined ? { lastFilledPrice } : {}),
       ...(created > 0 ? { tradeTime: created } : {}),
@@ -417,6 +423,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
         quantity: num(item.origQty, '委托数量', 'positive'),
         filledQuantity: num(item.executedQty ?? '0', '成交数量'),
         status,
+        ...(item.updateTime != null ? { updateTime: time(item.updateTime, '委托更新时间') } : {}),
       };
     }), false);
   }
@@ -709,6 +716,7 @@ export class AsterTradingConnector implements AdlConnector, AsterPositionsConnec
         quantity: num(item.origQty, '委托数量', 'positive'),
         filledQuantity: num(item.executedQty ?? '0', '成交数量'),
         status,
+        ...(item.updateTime != null ? { updateTime: time(item.updateTime, '委托更新时间') } : {}),
       };
     }), false);
   }

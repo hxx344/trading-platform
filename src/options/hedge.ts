@@ -5,6 +5,7 @@
 import { bandEdge, cmp, decimal, floorToStep, fromUnits, isZero, units } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
 import type { Row } from './client.ts';
+import type { HedgeReconciliation } from './hedge-evidence.ts';
 import type { OptionType } from './market.ts';
 import type { Side } from './strategy.ts';
 
@@ -20,11 +21,15 @@ export const HEDGE_MAX_PCT = 100;
  * venue refused it or it provably never left.
  */
 export type HedgeStatus = 'pending' | 'skipped' | 'sending' | 'unknown' | 'filled' | 'partial' | 'unfilled' | 'not_sent';
+/** unquantified: a fill was reported but its quantity could not be checked against individual executions. */
+export type HedgeEvidence = 'order' | 'execution' | 'unquantified' | 'conflict';
 export interface Hedge {
   ratioPct: number; symbol: string; side: Side; link: string; status: HedgeStatus;
   /** The option quantity that filled, the perpetual quantity it asks for and the signed position read before ordering. */
   optionQty: string | null; targetQty: string | null; heldQty: string | null;
   orderQty: string | null; price: string | null; orderId: string; filledQty: string; avgPrice: string | null;
+  evidence?: HedgeEvidence;
+  reconciliation?: HedgeReconciliation;
   message: string | null;
   /** The sizing remark (只补差额), kept apart so it survives the wording shown while the order is unconfirmed. */
   note?: string | null;
@@ -88,14 +93,53 @@ export function hedgePrice(ticker: Row, side: Side, tick: string): string | null
 }
 
 const TERMINAL = new Set(['Filled', 'Cancelled', 'Rejected', 'PartiallyFilledCanceled', 'Deactivated']);
+export const isHedgeTerminal = (order: Row): boolean => TERMINAL.has(String(order.orderStatus));
+type SentHedge = Pick<Hedge, 'link' | 'side' | 'orderQty' | 'orderId'>;
+interface PerpOrderEvidence { kind: 'order' | 'unquantified' | 'conflict'; orderId: string; filledQty?: string }
+
+export function venueOrderId(row: Row): string {
+  return typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '';
+}
+
+/** A bound venue order id survives missing market columns. The link by itself also needs the contract and side. */
+export const quantityAttributed = (linked: boolean, bound: boolean, dimensions: boolean): boolean => bound || (linked && dimensions);
+
+export function reportedQuantity(value: unknown, sign: 'positive' | 'nonnegative'): string | null {
+  try { return decimal(value, sign); } catch { return null; }
+}
+
+/** Check positive contradictions against the durable intent even when another column is missing or malformed. */
+export function perpOrderEvidence(order: Row, hedge: SentHedge): PerpOrderEvidence | null {
+  const id = venueOrderId(order);
+  if (order.orderLinkId !== hedge.link) {
+    if (!id || id !== hedge.orderId) return null;
+    if (typeof order.orderLinkId === 'string' && order.orderLinkId.trim()) return { kind: 'conflict', orderId: '' };
+  }
+  if ((order.symbol && order.symbol !== HEDGE_SYMBOL) || (order.side && order.side !== hedge.side)
+    || (id && hedge.orderId && id !== hedge.orderId)) return { kind: 'conflict', orderId: '' };
+  const linked = order.orderLinkId === hedge.link, bound = !!id && id === hedge.orderId;
+  const dimensions = order.symbol === HEDGE_SYMBOL && order.side === hedge.side;
+  const orderId = bound || (linked && order.symbol === HEDGE_SYMBOL) ? id : '';
+  const requested = reportedQuantity(order.qty, 'positive'), filledQty = reportedQuantity(order.cumExecQty, 'nonnegative');
+  if (hedge.orderQty && ((requested && cmp(requested, hedge.orderQty) !== 0) || (filledQty && cmp(filledQty, hedge.orderQty) > 0))) return { kind: 'conflict', orderId };
+  const reportsFill = ['Filled', 'PartiallyFilled', 'PartiallyFilledCanceled'].includes(String(order.orderStatus));
+  if (order.symbol !== HEDGE_SYMBOL || order.side !== hedge.side || !requested || !hedge.orderQty || filledQty === null || (reportsFill && isZero(filledQty))) {
+    const positive = filledQty !== null && !isZero(filledQty);
+    return { kind: reportsFill || positive ? 'unquantified' : 'order', orderId,
+      ...(positive && quantityAttributed(linked, bound || (!!orderId && linked), dimensions) && hedge.orderQty && { filledQty }) };
+  }
+  return { kind: 'order', orderId, filledQty };
+}
+
 /** The order read back, checked against what was sent. */
-export function perpOutcome(order: Row, hedge: Pick<Hedge, 'link' | 'side' | 'orderQty' | 'orderId' | 'filledQty'>): { terminal: boolean; status: HedgeStatus; filledQty: string; orderId: string; avgPrice: string | null } {
-  let filled: string, requested: string;
-  try { filled = decimal(order.cumExecQty, 'nonnegative'); requested = decimal(order.qty, 'positive'); } catch { throw new Error('永续订单核对返回的数量无效'); }
-  const orderId = typeof order.orderId === 'string' ? order.orderId : '';
-  if (order.symbol !== HEDGE_SYMBOL || order.orderLinkId !== hedge.link || order.side !== hedge.side || hedge.orderQty === null || cmp(requested, hedge.orderQty) !== 0
-    || cmp(filled, requested) > 0 || cmp(filled, hedge.filledQty) < 0 || !orderId || (hedge.orderId && orderId !== hedge.orderId)) throw new Error('永续订单核对返回的编号、数量或方向与下单不一致');
-  const terminal = TERMINAL.has(String(order.orderStatus)), full = cmp(filled, requested) === 0;
+export function perpOutcome(order: Row, hedge: SentHedge & Pick<Hedge, 'filledQty' | 'evidence' | 'reconciliation'>): { terminal: boolean; status: HedgeStatus; filledQty: string; orderId: string; avgPrice: string | null } {
+  if (hedge.reconciliation?.readGuard === 'interrupted') throw new Error('上次永续核对中断，无法确认已读证据全部落盘');
+  const report = perpOrderEvidence(order, hedge);
+  if (order.orderLinkId !== hedge.link || report?.kind !== 'order' || !report.orderId || report.filledQty === undefined || hedge.orderQty === null) throw new Error('永续订单核对返回的编号、数量或方向与下单不一致');
+  const { orderId, filledQty: filled } = report;
+  const terminal = isHedgeTerminal(order), full = cmp(filled, hedge.orderQty) === 0;
+  const unquantified = hedge.evidence === 'unquantified' || (hedge.evidence === 'execution' && isZero(hedge.filledQty));
+  if (hedge.evidence === 'conflict' || cmp(filled, hedge.filledQty) < 0 || (unquantified && !full)) throw new Error('永续订单与已见委托或成交证据冲突');
   if (order.orderStatus === 'Filled' && !full) throw new Error('已成交永续订单的累计成交数量不完整');
   let avgPrice: string | null = null;
   try { avgPrice = isZero(filled) ? null : decimal(order.avgPrice, 'positive'); } catch { avgPrice = null; }

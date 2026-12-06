@@ -25,6 +25,7 @@ import {
   LEAD_GRID_STEP_MS,
   LEAD_MAX_WATCHERS,
   LEAD_RETENTION_DAYS,
+  LEAD_SOURCE_CODES,
   LeadError,
   LeadTracker,
   buildLeadCandidates,
@@ -453,6 +454,131 @@ test('7 个领先源 + 3 个 DEX 目标低延迟 WS 流：协议解析、单边�
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test('领先测速 Hyperliquid：迟到应答只补缺侧，页面、lead.sqlite 和只读分析均沿用有效报价', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-late-book-')), file = path.join(dir, LEAD_DB_FILE);
+  const start = 1_700_200_000_000, sockets: MockSocket[] = [];
+  let mono = 0;
+  const seed = openLeadStore(file);
+  try { seed.upsertWatcher(readLeadWatcherConfig({ symbol: 'NVDA', leads: { hl_xyz: 'xyz:NVDA' }, targets: { entropy: 'NVDA' } }), true, start); }
+  finally { seed.close(); }
+  const holder = openVarLighter(dir, {
+    now: () => start + mono, monoNow: () => mono,
+    fetchImpl: async (_url, init) => {
+      assert.deepEqual(JSON.parse(String(init.body)), { type: 'metaAndAssetCtxs', dex: 'io' });
+      return Response.json([{ universe: [{ name: 'io:NVDA', szDecimals: 2 }], collateralToken: 0 }, [{ markPx: '110' }]]);
+    },
+    connect: url => { const socket = new MockSocket(url); sockets.push(socket); return socket; },
+  }, () => {});
+  t.after(() => { holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); });
+  await holder.engine!.refreshCatalog(new AbortController().signal, 'entropy');
+  const forward = localDexForward(varLighterViews(holder));
+  const streams = async () => {
+    const page = await forward.page({ method: 'GET', path: 'lead', query: [['compact', '1']] });
+    assert.equal(page.status, 200);
+    return (page.body as LeadView).watchers[0]!.streams;
+  };
+  await streams(); // 已保存的 watcher 用当前目录恢复两条真实流
+  for (const socket of sockets) socket.open();
+  const subscribed = (coin: string) => sockets.findLast(socket => socket.sent.some(msg => JSON.parse(msg).subscription?.coin === coin))!;
+  const requestId = (socket: MockSocket) => {
+    const request = socket.sent.map(msg => JSON.parse(msg)).findLast(msg => msg.method === 'post');
+    assert.ok(request);
+    return request.id as number;
+  };
+  const bbo = (socket: MockSocket, coin: string, bid: number | null, ask: number | null) => socket.push({
+    channel: 'bbo', data: { coin, time: start + mono - 30, bbo: [bid, ask].map(px => px === null ? null : { px, sz: 5 }) },
+  });
+  const frame = (id: number, coin: string | undefined, bid: number, ask: number, time = start + mono - 20) => ({ channel: 'post', data: { id, response: {
+    type: 'info', payload: { type: 'l2Book', data: { coin, time, levels: [[{ px: bid, sz: 1 }], [{ px: ask, sz: 2 }]] } },
+  } } });
+  const xyzCoin = 'xyz:NVDA', entCoin = 'io:NVDA';
+  const xyz = subscribed(xyzCoin), ent = subscribed(entCoin), xyzId = requestId(xyz), entId = requestId(ent);
+  const readings = async () => (await streams()).map(s => [s.source, s.bid, s.ask, s.ticks, s.lastTickAt, s.exchangeLagMs]);
+  mono = 100;
+  bbo(xyz, xyzCoin, 110, 120); bbo(ent, entCoin, null, 114);
+  mono = 300;
+  xyz.push(frame(xyzId, xyzCoin, 100, 115, start)); ent.push(frame(entId, undefined, 100, 118, start));
+  assert.deepEqual(await readings(), [['hl_xyz', 110, 120, 1, start + 100, 30], ['entropy', 100, 114, 1, start + 300, null]]);
+  mono = 500;
+  bbo(xyz, xyzCoin, 110, 120); // 同价有效推送确认时刻，价变笔数维持一次
+  xyz.push(frame(xyzId, xyzCoin, 110, 120));
+  assert.equal((await streams())[0]!.lastTickAt, start + 500);
+
+  mono = 45_600;
+  for (const socket of [xyz, ent]) socket.push({ channel: 'pong' });
+  t.mock.timers.tick(1_000);
+  const nextXyz = requestId(xyz), oldEnt = requestId(ent);
+  assert.ok(nextXyz > xyzId && oldEnt > entId);
+  mono = 45_700; bbo(xyz, xyzCoin, 117, null); bbo(xyz, xyzCoin, 118, null);
+  mono = 45_900; xyz.push(frame(nextXyz, xyzCoin, 100, 124));
+  bbo(ent, entCoin, 300, null); // 断线前的单侧也须随请求失效
+  const detached = ent.onmessage!;
+  mono = 46_000; ent.close();
+  mono = 47_000; t.mock.timers.tick(1_000);
+  const reconnected = sockets.at(-1)!;
+  assert.notEqual(reconnected, ent);
+  reconnected.open();
+  const current = requestId(reconnected);
+  assert.ok(current > oldEnt);
+  detached({ data: JSON.stringify(frame(current, entCoin, 95, 96)) });
+  reconnected.push(frame(oldEnt, entCoin, 95, 96));
+  assert.deepEqual(await readings(), [['hl_xyz', 118, 124, 2, start + 45_900, 30], ['entropy', 100, 114, 1, start + 300, null]]);
+  mono = 47_200; reconnected.push(frame(current, entCoin, 125, 127));
+  mono = 47_400; reconnected.push(frame(current, entCoin, 93, 94));
+  const restored = (await streams()).find(s => s.source === 'entropy')!;
+  assert.deepEqual([restored.bid, restored.ask, restored.ticks, restored.lastTickAt, restored.reconnects], [125, 127, 2, start + 47_200, 1]);
+
+  const history = await forward.page({ method: 'GET', path: 'lead/analyze', query: [
+    ['symbol', 'NVDA'], ['leadSource', 'hl_xyz'], ['hours', '1'], ['series', '500'],
+  ] });
+  assert.equal(history.status, 200);
+  const series = (history.body as LeadAnalyzeView).series;
+  assert.equal(series.at(-1)!.values.hl_xyz, Number(((121 / 115 - 1) * 10_000).toFixed(2)));
+  assert.equal(series.at(-1)!.values.entropy, Number(((126 / 107 - 1) * 10_000).toFixed(2)));
+  assert.ok(series.some(p => p.t >= start + 46_000 && p.t < start + 47_200 && p.values.entropy === null));
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const mids = (source: 'hl_xyz' | 'entropy') => db.prepare('SELECT DISTINCT mid FROM lead_grid WHERE source=? AND mid IS NOT NULL ORDER BY mid')
+      .all(LEAD_SOURCE_CODES[source]).map(row => row.mid);
+    assert.deepEqual(mids('hl_xyz'), [115, 121]);
+    assert.deepEqual(mids('entropy'), [107, 126]);
+  } finally { db.close(); }
+});
+
+test('领先测速 Hyperliquid：重发、超时或合成倒挂均不确认行情，两个独立推送可恢复', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const coin = 'xyz:NVDA', socket = new MockSocket(), ticks: (number | null)[][] = [];
+  let mono = 0, confirmations = 0;
+  const stream = new HyperliquidBboStream({ coin, connect: () => socket, monoNow: () => mono, callbacks: {
+    onStatus() {}, onTick: (bid, ask, time) => ticks.push([bid, ask, time]), onHeartbeat: () => { confirmations++; },
+  } });
+  t.after(() => stream.close());
+  stream.start(); socket.open();
+  const lastRequest = () => socket.sent.map(msg => JSON.parse(msg)).findLast(msg => msg.method === 'post').id as number;
+  const renew = () => {
+    const previous = lastRequest();
+    mono += ENTROPY_CONFIRM_MS; socket.push({ channel: 'pong' }); t.mock.timers.tick(1_000);
+    const current = lastRequest();
+    assert.ok(current > previous);
+    return current;
+  };
+  const reply = (id: number) => socket.push({ channel: 'post', data: { id, response: { type: 'info', payload: { type: 'l2Book',
+    data: { coin, time: 100, levels: [[{ px: '100', sz: '1' }], [{ px: '115', sz: '1' }]] } } } } });
+  const old = lastRequest(), crossed = renew();
+  reply(old);
+  socket.push({ channel: 'bbo', data: { coin, bbo: [{ px: '116' }, null] } });
+  reply(crossed);
+  const expired = renew();
+  mono += 60_001; reply(expired);
+  assert.deepEqual([ticks, confirmations], [[], 0]);
+  const pending = renew();
+  socket.push({ channel: 'bbo', data: { coin, bbo: [null, { px: '118' }] } });
+  socket.push({ channel: 'bbo', data: { coin, bbo: [{ px: '116' }, null] } });
+  reply(pending);
+  assert.deepEqual([ticks, confirmations], [[[116, 118, null]], 0]);
 });
 
 test('LeadTracker：多源独立事件冷却、30m 滑动窗口淘汰、稀疏网格锚点与断线哨兵', () => {
@@ -953,6 +1079,24 @@ test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲
     const analyzed = analyzeRes.body as LeadAnalyzeView;
     assert.equal(analyzed.eventCount, 1, 'L054: lead/analyze 应在调用前刷盘，刚结算未满 1s 的事件立即可查');
     assert.equal(analyzed.leaderboard[0]!.leadSource, 'binance_equity');
+
+    // Source times are synthetic microseconds. The independent wall clock below controls receipt time.
+    const target = async () => ((await forward.page({ method: 'GET', path: 'lead', query: [] })).body as LeadView)
+      .watchers.find(w => w.symbol === 'NVDA')!.streams.find(s => s.source === 'lighter')!;
+    const sourceUs = wall * 1_000;
+    ltSock.push({ type: 'update/ticker', channel: 'ticker:110', ticker: { last_updated_at: sourceUs, b: { price: '180.11' }, a: { price: '180.13' } } });
+    const ahead = await target();
+    wall += 1_000;
+    ltSock.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 2, nonce: 3, last_updated_at: sourceUs - 500, bids: [], asks: [] } });
+    ltSock.push({ type: 'ping' });
+    assert.deepEqual([(await target()).bid, (await target()).lastTickAt], [180.11, ahead.lastTickAt]);
+    wall++;
+    ltSock.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 9, nonce: 10, last_updated_at: sourceUs + 200, bids: [], asks: [] } });
+    ltSock.push({ type: 'ping' });
+    assert.equal((await target()).lastTickAt, ahead.lastTickAt, '缺口后的旧盘口和 ping 都不能造出新价格');
+    ltSock.push({ type: 'subscribed/order_book', channel: 'order_book:110', order_book: { code: 0, nonce: 20, last_updated_at: sourceUs + 1000, bids: [{ price: '180.10', size: '5' }], asks: [{ price: '180.12', size: '5' }] } });
+    const recovered = await target();
+    assert.deepEqual([recovered.bid, recovered.ask, recovered.lastTickAt], [180.10, 180.12, wall]);
 
     // 再加第 2、第 3 个常驻标的并检验第 4 个超出上限 409
     assert.equal(LEAD_MAX_WATCHERS, 3);

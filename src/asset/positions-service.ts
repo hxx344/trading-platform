@@ -141,15 +141,34 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   const entries = new Map<string, Entry>();
   let activeFile: Database | null = null;
   function limiter(limit: number) {
-    let active = 0;
-    const queue: (() => void)[] = [];
-    return async (work: () => Promise<void>) => {
-      if (active >= limit) await new Promise<void>(resolve => queue.push(resolve));
-      else active++;
-      try { await work(); } finally { const next = queue.shift(); if (next) next(); else active--; }
+    let active = 0, turn = 0;
+    const lastTurn = new Map<PositionsExchangeId | undefined, number>();
+    const queue: { exchange?: PositionsExchangeId; start: () => void }[] = [];
+    function dispatch() {
+      while (active < limit && queue.length) {
+        // Each waiting venue gets a turn. FIFO within a venue (and for the single cycle queue).
+        let first = 0;
+        for (let i = 1; i < queue.length; i++) {
+          if ((lastTurn.get(queue[i]!.exchange) ?? 0) < (lastTurn.get(queue[first]!.exchange) ?? 0)) first = i;
+        }
+        const [job] = queue.splice(first, 1);
+        lastTurn.set(job!.exchange, ++turn);
+        active++;
+        job!.start();
+      }
+    }
+    return async (work: () => Promise<void>, exchange?: PositionsExchangeId) => {
+      await new Promise<void>(start => {
+        queue.push({ exchange, start });
+        // Let the synchronous catalog walk enqueue all venues before taking the first three slots.
+        if (active < limit && queue.length === 1) queueMicrotask(dispatch);
+      });
+      try { await work(); } finally { active--; dispatch(); }
     };
   }
-  const limited = limiter(Math.max(1, Math.min(3, options.concurrency ?? 3))), cycleLimited = limiter(1);
+  const concurrency = Math.max(1, Math.min(3, options.concurrency ?? 3));
+  const limited = limiter(concurrency), cycleLimited = limiter(1);
+  const filteredLimits = new Map(POSITIONS_CATALOG.map(({ id }) => [id, limiter(Math.max(1, concurrency - 1))]));
   const stop = (entry: Entry) => { entry.abort?.abort(); entry.cycleAbort?.abort(); };
   const cacheKey = (key: string, scope: string) => JSON.stringify([key, scope]);
   function selectFile(file: Database | null) {
@@ -234,11 +253,14 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       }
     }).catch(() => {}).finally(() => { entry.cycleJob = undefined; entry.cycleAbort = undefined; });
   }
-  function refresh(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string, unseal: Unseal) {
+  function refresh(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string, unseal: Unseal, reserveForPeer: boolean) {
     if (entry.pending) return;
     entry.scope.refreshing = true;
     const generation = historyGeneration(database, account.key, entry.revision, now);
-    entry.pending = limited(async () => {
+    const schedule = (work: () => Promise<void>) => reserveForPeer
+      ? filteredLimits.get(account.exchange)!(() => limited(work, account.exchange))
+      : limited(work, account.exchange);
+    entry.pending = schedule(async () => {
       if (entries.get(key) !== entry || !current(database, account, entry.revision)) return;
       const abort = new AbortController(); entry.abort = abort;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -355,6 +377,8 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     }
     const catalogList = exchange ? POSITIONS_CATALOG.filter(item => item.id === exchange) : POSITIONS_CATALOG;
     const targetAccounts = exchange ? allAccounts.filter(account => account.exchange === exchange) : allAccounts;
+    // A single-venue caller can arrive first. Leave a slot for a later caller reading another configured venue.
+    const reserveForPeer = !!exchange && allAccounts.some(account => account.exchange !== exchange && (account.row || account.sharedVar));
     const checkedViews: { scope: PositionsScope; allowed: () => boolean; clear: boolean }[] = [];
     const cycleViews: { account: SourceAccount; entry: Entry; positions: Position[] }[] = [];
     const exchanges = catalogList.map(catalog => ({ id: catalog.id, name: catalog.name,
@@ -374,7 +398,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           if (triggerRefresh) entry.touchedAt = now();
           checkRestored(entry);
           const sessionRotatedAfterError = Boolean(account.sharedVar && entry.scope.status === 'error' && entry.sessionRevision !== account.sharedVar.sessionRevision);
-          if (triggerRefresh && !entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal);
+          if (triggerRefresh && !entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
           if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current, clear: true });

@@ -5,12 +5,14 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { AsterOrderError, orderStreamUpdate, type AsterAccountBalance, type AsterContractSummary, type AsterDepth, type AsterPremiumIndex, type AsterTicker24h, type LimitMarketRule, type LimitOrderReport, type LimitOrderRequest, type MarketOrderRequest } from '../src/aster/trading.ts';
 import { POST_ONLY_REJECT_CODE } from '../src/aster/client.ts';
 import { BinanceBookFeed, type WsLike } from '../src/aster-wick/binance-feed.ts';
 import { WickEngine, type EngineAsterApi } from '../src/aster-wick/engine.ts';
+import { inspectUnsettledWickDb, writeLastAccount } from '../src/aster-wick/setup.ts';
 import { WickHedger } from '../src/aster-wick/hedger.ts';
 import { asterWickHttp, asterWickTradeRequests } from '../src/aster-wick/http.ts';
 import { WickQuoter } from '../src/aster-wick/quoter.ts';
@@ -25,6 +27,8 @@ import {
   type SymbolContractRules,
   type UniverseSymbolEntry,
   type WickConfig,
+  type WickPositionRecord,
+  type WickOrderRecord,
 } from '../src/aster-wick/types.ts';
 import { WickUnwinder, computePositionPnl } from '../src/aster-wick/unwinder.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -134,7 +138,15 @@ function makeFakeBinanceConnector(overrides: Partial<VenueConnector> = {}): Venu
   };
 }
 
-function makeFakeAsterApi(overrides: Partial<EngineAsterApi> = {}): EngineAsterApi {
+function originalReport(order: WickOrderRecord, status: LimitOrderReport['status'], at: number): LimitOrderReport {
+  return {
+    clientOrderId: order.clientOrderId, orderId: order.exchangeOrderId ?? 'ast-1', symbol: order.symbol, side: order.side,
+    positionSide: 'BOTH', price: order.price, quantity: order.qty, filledQuantity: order.filledQty, averagePrice: order.avgPrice, status, updateTime: at,
+  };
+}
+
+function makeFakeAsterApi(overrides: Partial<EngineAsterApi> = {}, now: () => number = Date.now): EngineAsterApi {
+  const placed = new Map<string, LimitOrderReport>();
   return {
     allLimitRules: async () => [],
     limitRule: async (symbol): Promise<LimitMarketRule> => ({
@@ -149,23 +161,27 @@ function makeFakeAsterApi(overrides: Partial<EngineAsterApi> = {}): EngineAsterA
     }),
     placeLimit: async (_acc, req, opts): Promise<LimitOrderReport> => {
       opts.beforeSend();
-      return {
+      const report: LimitOrderReport = {
         clientOrderId: req.clientOrderId, orderId: 'ast-1', symbol: req.symbol, side: req.side, positionSide: req.positionSide,
-        price: req.price, quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', updateTime: Date.now(),
+        price: req.price, quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', updateTime: now(),
       };
+      placed.set(req.clientOrderId, report);
+      return report;
     },
     placeMarket: async (_acc, req, opts): Promise<LimitOrderReport> => {
       opts.beforeSend();
       return {
         clientOrderId: req.clientOrderId, orderId: 'ast-mkt-1', symbol: req.symbol, side: req.side, positionSide: req.positionSide,
-        price: '0.2000', quantity: req.quantity, filledQuantity: req.quantity, averagePrice: '0.2000', status: 'filled', updateTime: Date.now(),
+        price: '0.2000', quantity: req.quantity, filledQuantity: req.quantity, averagePrice: '0.2000', status: 'filled', updateTime: now(),
       };
     },
     cancelOrder: async (_acc, symbol, clientOrderId, opts): Promise<LimitOrderReport> => {
       opts.beforeSend();
+      const original = placed.get(clientOrderId);
+      if (original) return { ...original, status: 'canceled', updateTime: now() };
       return {
         clientOrderId, orderId: 'ast-1', symbol, side: 'buy', positionSide: 'BOTH',
-        price: '0.1980', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: Date.now(),
+        price: '0.1980', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: now(),
       };
     },
     queryOrder: async () => null,
@@ -483,10 +499,7 @@ test('挂单网：精确十进制步长、Phase A 撤单未结清不重挂、动
         opts.beforeSend();
         canceled.push(cid);
         if (failCancel) throw new VenueError('uncertain', 'network timeout');
-        return {
-          clientOrderId: cid, orderId: 'id-1', symbol, side: 'buy', positionSide: 'BOTH',
-          price: '0.1980', quantity: '1000', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-        };
+        return originalReport(store.getOrder(cid)!, 'canceled', clock);
       },
     });
 
@@ -781,7 +794,7 @@ test('回归平仓引擎：方案 A Aster Maker 成交触发 Binance IOC 秒跟�
     assert.ok(Number(finalPos.netPnlUsd) > 2.0, `预期净赚 >$2，实际 ${finalPos.netPnlUsd}`);
 
     // Sanity check PnL calculation
-    const pnlCheck = computePositionPnl(finalPos, true);
+    const pnlCheck = computePositionPnl(finalPos, '0');
     assert.equal(pnlCheck.netPnlUsd, finalPos.netPnlUsd);
 
     // Manual dismiss of an attention position
@@ -1020,7 +1033,8 @@ test('R3 P0-1：跨重启落库成交去重（wk-c 与 wk-u 绝不重复对冲/�
     });
 
     // Pass 1: handle entry fill and close SQLite
-    const store1 = openWickStore(dir, () => clock);
+    const originalAccount = { asterUser: '0x0000000000000000000000000000000000000014', binanceSource: 'oil' as const, binanceAccountId: BINDING.accountId };
+    const store1 = openWickStore(dir, () => clock, originalAccount);
     const hedger1 = new WickHedger({
       binance, binanceBinding: BINDING, feed, store: store1, getRules: () => SAMPLE_RULES,
       onHaltRequired: () => undefined, onAlert: () => undefined, now: () => clock, sleep: async () => undefined,
@@ -1035,7 +1049,7 @@ test('R3 P0-1：跨重启落库成交去重（wk-c 与 wk-u 绝不重复对冲/�
     store1.close();
 
     // Pass 2: reopen SQLite with fresh WickHedger (empty in-memory map) and replay same fill -> MUST NOT re-hedge!
-    const store2 = openWickStore(dir, () => clock);
+    const store2 = openWickStore(dir, () => clock, originalAccount);
     const hedger2 = new WickHedger({
       binance, binanceBinding: BINDING, feed, store: store2, getRules: () => SAMPLE_RULES,
       onHaltRequired: () => undefined, onAlert: () => undefined, now: () => clock, sleep: async () => undefined,
@@ -1274,9 +1288,10 @@ test('R3 P0-3 & P0-5：部分对冲立即落账防丢、10s 有效期内拒判�
     let racedCid = '';
     wsHook = cid => {
       racedCid = cid;
+      const original = store.getOrder(cid)!;
       quoter.handleOrderUpdate({
         clientOrderId: cid, orderId: 'q1', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
-        price: '0.1970', quantity: '1000', filledQuantity: '1000', averagePrice: '0.1970', status: 'filled', updateTime: clock,
+        price: original.price, quantity: original.qty, filledQuantity: original.qty, averagePrice: original.price, status: 'filled', updateTime: clock,
       }, 'live', clock);
     };
     await quoter.reconcileAll({
@@ -1490,12 +1505,12 @@ test('R3 P0-4 / P1-2 / P0-6 / P1-6：影子模式下真实成交强制实盘对�
 
 // ---- 9. Round-2 Independent R3 Re-Review Regression Suite ------------------------------------------
 
-test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；unknown 10s 内不误放行；canceling 两次 -2013 干净释放', async () => {
+test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；unknown 10s 内不误放行；查无保留原单至取得终态', async () => {
   const dir = tempDir();
   try {
     let clock = 1_700_000_000_000;
     const store = openWickStore(dir, () => clock);
-    const feed = new BinanceBookFeed({ now: () => clock });
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock });
     feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', B: '10000', a: '0.2001', A: '10000', T: clock });
 
     let releaseFirstPlace!: () => void;
@@ -1518,10 +1533,7 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
       cancelOrder: async (_acc, symbol, cid, opts) => {
         opts.beforeSend();
         canceledIds.push(cid);
-        return {
-          clientOrderId: cid, orderId: 'in-flight-1', symbol, side: 'buy', positionSide: 'BOTH',
-          price: '0.1970', quantity: '1000', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-        };
+        return originalReport(store.getOrder(cid)!, 'canceled', ++clock);
       },
     });
     const quoter = new WickQuoter({
@@ -1547,11 +1559,16 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
 
     // P1-2 & Round-3 P1-1:
     // (a) Slot 0 (`unknown`) receives CLEAN `null` (-2013) inside 10s validity window -> MUST stay locked (status preserved as `unknown`)!
-    // (b) Slot 1 (known `new`) receives ECONNRESET on queryOrder -> stays locked as `canceling`, then releases after 2 clean nulls in reconcileStuckSlots!
+    // (b) Slot 1 (known `new`) receives ECONNRESET on queryOrder -> its observed state stays paired with its time and the slot remains locked.
     let failPlaceOnce = true;
     let unknownCid = '';
     let knownFaultCid = '';
     let failKnownQueryOnce = true;
+    let lateReport: LimitOrderReport | null = null;
+    const fills: Promise<unknown>[] = [];
+    const halts: string[] = [];
+    const catchLedger = new WickHedger({ store, feed, binance: makeFakeBinanceConnector(), binanceBinding: BINDING,
+      getRules: () => SAMPLE_RULES, onAlert: () => {}, onHaltRequired: () => {}, now: () => clock });
     const asterStuck = makeFakeAsterApi({
       placeLimit: async (_acc, req, opts) => {
         opts.beforeSend();
@@ -1575,29 +1592,51 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
           failKnownQueryOnce = false;
           throw new Error('ECONNRESET');
         }
-        // Clean -2013 null for unknownCid and all subsequent reads!
-        return null;
+        return cid === knownFaultCid ? lateReport : null;
       },
     });
     const quoter2 = new WickQuoter({
       asterAccountId: '0x0000000000000000000000000000000000000014',
-      aster: asterStuck, feed, store, onFill: () => undefined, now: () => clock,
+      aster: asterStuck, feed, store, onHaltRequired: reason => halts.push(reason),
+      onFill: fill => { fills.push(catchLedger.handleAsterFill(fill, DEFAULT_WICK_CONFIG, sig)); }, now: () => clock,
     });
     await quoter2.reconcileAll({
       universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live',
       canOpenNew: true, blockedSymbols: new Set(), signal: sig,
     });
     await quoter2.cancelAll('live', sig);
-    // Exactly 2 slots remain locked: Slot 0 (`unknown` receiving clean null inside 10s) AND Slot 1 (known `canceling` whose query threw ECONNRESET)
+    // Every DELETE returned missing; none has a terminal receipt.
     assert.equal(store.getOrder(unknownCid)?.status, 'unknown', 'cancelSlot beforeSend 绝不能把 DB 中的 unknown 覆写为 canceling');
-    assert.equal(store.getOrder(knownFaultCid)?.status, 'canceling');
-    assert.equal(quoter2.activeOrderCount(), 2, 'unknown(10s内干净null) 与 canceling(查单报错) 两个槽位必须继续锁定');
-    // Reconcile stuck slots twice after 10s -> BOTH unknown and canceling slots release cleanly!
+    assert.deepEqual([store.getOrder(knownFaultCid)?.status, store.getOrder(knownFaultCid)?.statusAt], ['new', clock]);
+    assert.equal(quoter2.activeOrderCount(), 6);
     clock += 11_000;
     await quoter2.reconcileStuckSlots(new Map(), sig);
-    assert.equal(quoter2.activeOrderCount(), 2, '仅 1 次 null 读不得解锁');
     await quoter2.reconcileStuckSlots(new Map(), sig);
-    assert.equal(quoter2.activeOrderCount(), 0, '满 10s 且连续 2 次 -2013 null 后 unknown 与 canceling 槽位须全部干净释放');
+    assert.equal(quoter2.activeOrderCount(), 6, '重复查无不能证明原单终态');
+    assert.equal(store.getOrder(knownFaultCid)?.closedAt, null);
+    assert.equal(store.getOrder(unknownCid)?.closedAt, null);
+
+    assert.ok(halts.some(reason => reason.includes(knownFaultCid)));
+    const known = store.getOrder(knownFaultCid)!;
+    const part: LimitOrderReport = { clientOrderId: knownFaultCid, orderId: known.exchangeOrderId!, symbol: known.symbol,
+      side: known.side, positionSide: 'BOTH', quantity: known.qty, price: known.price, filledQuantity: '100',
+      averagePrice: '0.2', status: 'partially-filled', updateTime: ++clock };
+    quoter2.handleOrderUpdate(part, 'live');
+    await Promise.all(fills);
+    assert.equal(store.getOrder(knownFaultCid)?.accountedQty, '100');
+    assert.equal(quoter2.activeOrderCount(), 6);
+    clock += 30;
+    lateReport = { ...part, status: 'canceled', updateTime: clock - 20 };
+    await quoter2.reconcileStuckSlots(new Map([[knownFaultCid, { ...part, updateTime: clock }]]), sig);
+    await Promise.all(fills);
+    assert.deepEqual([quoter2.activeOrderCount(), store.getOrder(knownFaultCid)?.closedAt, store.getOrder(knownFaultCid)?.statusAt],
+      [6, null, clock], '较新的活动单快照也须阻止旧同量终态释放槽位');
+    lateReport = { ...part, status: 'filled', filledQuantity: known.qty, updateTime: ++clock };
+    await quoter2.reconcileStuckSlots(new Map(), sig);
+    quoter2.handleOrderUpdate(lateReport, 'live');
+    await Promise.all(fills);
+    const latePos = store.getPosition(store.getOrder(knownFaultCid)!.positionId!)!;
+    assert.deepEqual([quoter2.activeOrderCount(), latePos.asterQty, latePos.binanceQty], [5, known.qty, known.qty]);
 
     // Round-3 P0-1: cancelAll MUST await an already in-flight cancelSlot (triggered by handleBookTick)
     let releaseInFlightCancel!: () => void;
@@ -1608,12 +1647,9 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
         opts.beforeSend();
         await cancelGate;
         cancelSettled = true;
-        return {
-          clientOrderId: cid, orderId: 'c-if', symbol, side: 'buy', positionSide: 'BOTH',
-          price: '0.1970', quantity: '1000', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-        };
+        return originalReport(store.getOrder(cid)!, 'canceled', ++clock);
       },
-    });
+    }, () => clock);
     const quoter3 = new WickQuoter({
       asterAccountId: '0x0000000000000000000000000000000000000014',
       aster: asterInFlightCancel, feed, store, onFill: () => undefined, now: () => clock,
@@ -1711,6 +1747,8 @@ test('R3 Round-2 P0-2 & P0-3：evaluatePosition 不覆盖并发对冲增量、�
     assert.equal(store.getPosition(closedId)?.status, 'closed', '已平仓记录收到迟到成交绝不能回退为 unwinding');
 
     // telemetrySummary equityCurve excludes dismissed attention rows (netPnlUsd === null) (Round-2 P2-4)
+    assert.equal(store.getPosition(closedId)?.netPnlUsd, null, '旧仓没有平仓手续费证据，迟到回报不能伪造净收益');
+    store.upsertPosition({ ...store.getPosition(closedId)!, id: 'known-profit', netPnlUsd: '2.00' });
     const dismissedId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3';
     store.upsertPosition({
       ...store.getPosition(closedId)!, id: dismissedId, netPnlUsd: null, closedAt: clock - 500,
@@ -1890,14 +1928,20 @@ test('R3 Round-2 P0-4 / P1-1 / P1-3 / P1-4 / P1-5 / P1-6：停机防绕过、冷
         (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_orders_open',
       );
 
-      // Round-3 P0-1: stop() stays `paused` (NEVER `stopped`) when an unconfirmed live order remains in DB
+      await assert.rejects(
+        engine.start({ requestId: 'req-live-unresolved', mode: 'live', confirmLive: true, clearHalt: true }, 'sess-1'),
+        (err: unknown) => err instanceof ContractError && err.code === 'orders_pending',
+      );
+      const pending = engine.store.getOrder('wk-c1-openlive')!;
+      engine.store.upsertOrder({ ...pending, status: 'canceled', closedAt: Date.now() });
       const restarted = await engine.start({ requestId: 'req-live-res2', mode: 'live', confirmLive: true, clearHalt: true }, 'sess-1');
       assert.equal(restarted.status, 'running');
+      engine.store.upsertOrder({ ...pending, clientOrderId: 'wk-c1-stop-pending' });
       const stopWithOpenOrd = await engine.stop({ requestId: 'req-stop-openord', expectedSessionId: restarted.sessionId }, 'sess-1');
       assert.equal(stopWithOpenOrd.status, 'paused', '仍有未终结实盘挂单时 stop() 必须保持 paused 继续补撤与对账，绝不进入 stopped');
       // Close the synthetic order so subsequent tests start clean
       engine.store.upsertOrder({
-        clientOrderId: 'wk-c1-openlive', exchangeOrderId: 'ex-open', mode: 'live', role: 'catch',
+        clientOrderId: 'wk-c1-stop-pending', exchangeOrderId: 'ex-open', mode: 'live', role: 'catch',
         symbol: 'ALGOUSDT', side: 'buy', tier: 1, price: '0.19', qty: '100', filledQty: '0', accountedQty: '0',
         avgPrice: null, anchorPrice: '0.20', targetBps: 100, status: 'canceled', positionId: null,
         createdAt: Date.now(), updatedAt: Date.now(), closedAt: Date.now(),
@@ -2215,7 +2259,7 @@ function makeStubEngine(
     asterAccountId: '0x111122223333444455556666777788889999abcd',
     binanceSource: 'oil',
     binanceBinding: BINDING,
-    aster: makeFakeAsterApi(),
+    aster: makeFakeAsterApi({}, overrides.now),
     binance: makeFakeBinanceConnector(),
     l205Check: async () => ({ blocked: new Map() }),
     fetchImpl: (async () => new Response('{"symbols":[]}', { status: 200 })) as typeof fetch,
@@ -2246,15 +2290,28 @@ test('R3 持久化与回滚兼容：旧 v1 库平滑补建 wick_runtime_state、
       CREATE TABLE wick_hedges (client_order_id TEXT PRIMARY KEY, position_id TEXT NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, order_type TEXT NOT NULL, limit_price TEXT, qty TEXT NOT NULL, filled_qty TEXT NOT NULL, avg_price TEXT, fee_usd TEXT, status TEXT NOT NULL, remote_id TEXT, sent_at INTEGER NOT NULL, ack_at INTEGER, fill_trigger_at INTEGER NOT NULL, error TEXT);
       CREATE TABLE wick_telemetry (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, mode TEXT NOT NULL, kind TEXT NOT NULL, symbol TEXT NOT NULL, ws_delay_ms REAL, prep_ms REAL, round_trip_ms REAL, expected_slip_bps REAL, actual_slip_bps REAL, note TEXT);
       CREATE TABLE wick_commands (request_id TEXT PRIMARY KEY, operation TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', rejection_code TEXT, reference_kind TEXT NOT NULL, reference_id TEXT NOT NULL, accepted_at INTEGER NOT NULL, response_json TEXT NOT NULL, session_digest TEXT);
+      INSERT INTO wick_positions (id, mode, symbol, direction, status, aster_qty, aster_avg_price, aster_closed_qty, binance_qty, binance_closed_qty, residual_qty, opened_at, updated_at, net_pnl_usd)
+        VALUES ('legacy-active','live','ALGOUSDT','long_aster','hedging','2','100','0','1','0','1',1,10,NULL),
+               ('legacy-closed','live','ALGOUSDT','long_aster','closed','2','100','2','2','2','0',1,10,'5.0000');
+      INSERT INTO wick_hedges (client_order_id,position_id,mode,role,attempt,symbol,side,order_type,qty,filled_qty,status,sent_at,fill_trigger_at)
+        VALUES ('legacy-unknown','legacy-active','live','hedge',1,'ALGOUSDT','sell','IOC','2','0','unknown',1,1),
+               ('legacy-terminal','legacy-closed','live','hedge',1,'ALGOUSDT','sell','IOC','2','2','filled',1,1);
       PRAGMA user_version = 1;
     `);
+    legacyDb.exec(`INSERT INTO wick_orders(client_order_id,mode,symbol,role,tier,side,price,qty,filled_qty,accounted_qty,anchor_price,target_bps,status,created_at,updated_at,closed_at)
+      VALUES ('legacy-catch','live','ALGOUSDT','catch',1,'buy','0.19','5','4.00000000000000001','4','0.2',50,'canceled',1,10,10)`);
     legacyDb.close();
+    assert.match(inspectUnsettledWickDb(emptyDir).reasons.join(' '), /1 笔已终态但成交待记账/);
 
     // 3. Upgrade opens cleanly, keeps PRAGMA user_version = 1 for seamless rollback to v0.186.3
     const store = openWickStore(emptyDir);
     const uv = (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     assert.equal(uv, 1, 'PRAGMA user_version 必须保持 1 以确保回滚至 v0.186.3 兼容');
     assert.equal(store.getRuntimeState(), null, '旧库首次升级时运行态为空');
+    assert.equal(store.getPosition('legacy-active')?.status, 'attention');
+    assert.equal(store.getHedge('legacy-unknown')?.accountedNotional, null);
+    assert.equal(store.getPosition('legacy-closed')?.status, 'closed');
+    assert.equal(store.getPosition('legacy-closed')?.netPnlUsd, '5.0000');
 
     store.saveRuntimeState({
       desiredStatus: 'shadow',
@@ -2871,19 +2928,16 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
       let finishCancel!: () => void;
       const cancelBarrier = new Promise<void>(resolve => { finishCancel = resolve; });
 
-      const eng1 = makeStubEngine(dir, {
+      const eng1: WickEngine = makeStubEngine(dir, {
         now: () => clock,
         aster: makeFakeAsterApi({
           cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
             opts.beforeSend();
             releaseCancel();
             await cancelBarrier;
-            return {
-              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
-              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-            };
+            return originalReport(eng1.store.getOrder(clientOrderId)!, 'canceled', clock + 1);
           },
-        }),
+        }, () => clock),
       });
       await eng1.initialize(new AbortController().signal);
       const started = await eng1.start({ requestId: '40000000-0000-4000-8000-000000000001', mode: 'live', confirmLive: true }, 'sess');
@@ -2925,7 +2979,7 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
         openedAt: clock - 30_000, hedgedAt: clock - 29_000, unwindingAt: clock - 5_000, closedAt: null, attentionReason: null, updatedAt: clock - 5_000,
       });
       st.upsertOrder({
-        clientOrderId: 'wk-u-loss-close', exchangeOrderId: '555', mode: 'live', symbol: 'ALGOUSDT', role: 'unwind',
+        clientOrderId: 'wk-u-loss-close', exchangeOrderId: '555', mode: 'live', symbol: 'ALGOUSDT', role: 'unwind', orderType: 'GTX',
         tier: 0, side: 'sell', price: '0.5000', qty: '1000', filledQty: '0', accountedQty: '0', avgPrice: null,
         anchorPrice: '1.0000', targetBps: 0, status: 'new', positionId: '55555555-5555-4555-8555-555555555501',
         createdAt: clock - 5_000, updatedAt: clock - 5_000, closedAt: null,
@@ -2975,16 +3029,13 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
       st.close();
 
       let cancelSentToAster = 0;
-      const eng = makeStubEngine(dir, {
+      const eng: WickEngine = makeStubEngine(dir, {
         now: () => clock,
         aster: makeFakeAsterApi({
           cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
             opts.beforeSend();
             cancelSentToAster++;
-            return {
-              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
-              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-            };
+            return originalReport(eng.store.getOrder(clientOrderId)!, 'canceled', clock);
           },
         }),
       });
@@ -3246,17 +3297,14 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
       const cancelEntered = new Promise<void>(resolve => { entered = resolve; });
       let finish!: () => void;
       const cancelWait = new Promise<void>(resolve => { finish = resolve; });
-      const eng = makeStubEngine(dir, {
+      const eng: WickEngine = makeStubEngine(dir, {
         now: () => clock,
         aster: makeFakeAsterApi({
           cancelOrder: async (_acc, symbol, clientOrderId, opts) => {
             opts.beforeSend();
             entered();
             await cancelWait;
-            return {
-              clientOrderId, orderId: '1', symbol, side: 'buy', positionSide: 'BOTH',
-              price: '0.19', quantity: '100', filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock,
-            };
+            return originalReport(eng.store.getOrder(clientOrderId)!, 'canceled', clock);
           },
         }),
       });
@@ -3275,5 +3323,1029 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
       assert.equal(eng.store.getRuntimeState()?.desiredStatus, 'halted');
       await eng.drain();
     } finally { cleanDir(dir); }
+  }
+});
+
+function auditPosition(id: string, qty = '4'): WickPositionRecord {
+  return {
+    id, mode: 'live', symbol: 'ALGOUSDT', direction: 'long_aster', status: 'hedged',
+    asterQty: qty, asterAvgPrice: '100', asterClosedQty: '0', asterCloseAvgPrice: null,
+    binanceQty: qty, binanceAvgPrice: '100', binanceClosedQty: '0', binanceCloseAvgPrice: null,
+    residualQty: '0', entrySpreadBps: 0, exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null,
+    openedAt: 100_000, hedgedAt: 100_000, unwindingAt: null, closedAt: null, attentionReason: null, updatedAt: 100_000,
+  };
+}
+
+test('#143 两种 Binance 原单在回执、仓位、COMMIT、遥测失败后重开原库，正常与未知回包均只入账一次', async () => {
+  const sig = new AbortController().signal;
+  for (const role of ['hedge', 'unwind'] as const) {
+    for (const unknown of [false, true]) {
+      for (const phase of ['receipt', 'position', 'commit', 'telemetry']) {
+        const dir = tempDir();
+        let store = openWickStore(dir);
+        const label = `${role}/${unknown ? 'query' : 'place'}/${phase}`;
+        try {
+          const ids = new Set<string>();
+          let sends = 0;
+          const fillReport = (req: OrderRequest): OrderReport => ({
+            clientOrderId: req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,
+            remoteId: 'bn-original', filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: 100_000,
+          });
+          const conn = makeFakeBinanceConnector({
+            quote: async symbol => ({ venue: 'binance', symbol, bid: '100', ask: '100', receivedAt: 100_000, sourceTime: 100_000, connectionGeneration: 1, sequence: 1, complete: true }),
+            place: async (_b, req, opt) => {
+              opt.beforeSend(); sends++; ids.add(req.clientOrderId);
+              if (unknown) throw new VenueError('uncertain', 'lost reply');
+              return fillReport(req);
+            },
+            query: async (_b, req) => { assert.ok(ids.has(req.clientOrderId), label); return fillReport(req); },
+          });
+          const openHedger = () => new WickHedger({
+            binance: conn, binanceBinding: BINDING, feed: new BinanceBookFeed(), store, getRules: () => SAMPLE_RULES,
+            onHaltRequired: () => {}, onAlert: () => {}, now: () => 100_000, sleep: async () => {},
+          });
+          const hedger = openHedger();
+          if (role === 'unwind') store.upsertPosition({ ...auditPosition('pos'), status: 'unwinding', asterClosedQty: '4', asterCloseAvgPrice: '100' });
+          if (phase === 'receipt') store.db.exec("CREATE TEMP TRIGGER fail_receipt AFTER UPDATE ON wick_hedges WHEN NEW.status='filled' BEGIN SELECT RAISE(ABORT,'receipt'); END");
+          if (phase === 'position') store.db.exec(`CREATE TEMP TRIGGER fail_position AFTER UPDATE ON wick_positions WHEN NEW.${role === 'hedge' ? 'binance_qty' : 'binance_closed_qty'} != OLD.${role === 'hedge' ? 'binance_qty' : 'binance_closed_qty'} BEGIN SELECT RAISE(ABORT,'position'); END`);
+          if (phase === 'commit') store.db.exec(`
+            CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+            CREATE TEMP TABLE deferred_failure(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TEMP TRIGGER fail_commit AFTER UPDATE ON wick_hedges WHEN NEW.status='filled' BEGIN INSERT INTO deferred_failure VALUES (99); END;
+          `);
+          if (phase === 'telemetry') store.db.exec("CREATE TEMP TRIGGER fail_telemetry BEFORE INSERT ON wick_telemetry BEGIN SELECT RAISE(ABORT,'telemetry'); END");
+          if (role === 'hedge') {
+            await hedger.handleAsterFill({ clientOrderId: 'wk-c1-atomic', exchangeOrderId: 'a1', symbol: 'ALGOUSDT', side: 'buy',
+              filledQty: '4', avgPrice: '100', status: 'filled', tradeTime: 100_000, receivedAt: 100_000, mode: 'live' }, DEFAULT_WICK_CONFIG, sig);
+          } else {
+            await hedger.executeBinanceUnwind('pos', '4', DEFAULT_WICK_CONFIG, sig);
+          }
+          const id = [...ids][0]!;
+          const hedgeBefore = store.getHedge(id)!;
+          const quantity = (p: WickPositionRecord) => role === 'hedge' ? p.binanceQty : p.binanceClosedQty;
+          assert.equal(quantity(store.getPosition(hedgeBefore.positionId)!), phase === 'telemetry' ? '4' : '0', label);
+          assert.equal(hedgeBefore.status === 'filled', phase === 'telemetry', label);
+          store.close();
+          store = openWickStore(dir);
+          const reopened = openHedger();
+          await reopened.recoverUnsettledHedges(sig);
+          await reopened.recoverUnsettledHedges(sig);
+          const hedge = store.getHedge(id)!;
+          const p = store.getPosition(hedge.positionId)!;
+          assert.deepEqual([sends, hedge.status, hedge.filledQty, hedge.accountedNotional, quantity(p), p.residualQty],
+            [1, 'filled', '4', '400', '4', '0'], label);
+          assert.equal(role === 'hedge' ? p.asterQty : p.asterClosedQty, quantity(p), label);
+        } finally { store.close(); cleanDir(dir); }
+      }
+    }
+  }
+});
+
+test('#145 分档累计均价、三档乱序、跨单和重启回放，较新同量修订同步修正已结净盈亏', async () => {
+  const dir = tempDir();
+  let store = openWickStore(dir);
+  let sends = 0;
+  const sig = new AbortController().signal;
+  const cfg = DEFAULT_WICK_CONFIG;
+  const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => {
+    opts.beforeSend(); sends++;
+    return { clientOrderId: req.clientOrderId, remoteId: String(sends), symbol: req.symbol, side: req.side, quantity: req.quantity,
+      filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: 110_000 };
+  } });
+  const components = () => {
+    const feed = new BinanceBookFeed();
+    const hedger = new WickHedger({ store, feed, binance, binanceBinding: BINDING, getRules: () => SAMPLE_RULES, onHaltRequired: () => {}, onAlert: () => {} });
+    const unwinder = new WickUnwinder({ store, feed, binance, hedger, aster: makeFakeAsterApi(), asterAccountId: 'test',
+      getUniverseEntry: () => SAMPLE_UNIVERSE_ENTRY, onHaltRequired: () => {}, onAlert: () => {} });
+    return { hedger, unwinder };
+  };
+  try {
+    const pos = auditPosition('steps');
+    store.upsertPosition(pos);
+    for (const [id, qty] of [['steps-1', '3'], ['steps-2', '1']]) {
+      store.upsertOrder({ clientOrderId: id, exchangeOrderId: id, mode: 'live', role: 'unwind', orderType: 'IOC',
+        symbol: pos.symbol, side: 'sell', tier: 0, price: '95', qty, filledQty: '0', accountedQty: '0', avgPrice: null,
+        anchorPrice: '100', targetBps: 50, status: 'new', positionId: pos.id, createdAt: 1, updatedAt: 1, closedAt: null });
+    }
+    const report = (id: string, qty: string, avg: string | null, at: number): LimitOrderReport => {
+      const orig = id === 'steps-2' ? '1' : '3';
+      return { clientOrderId: id, orderId: id, symbol: pos.symbol, side: 'sell', positionSide: 'BOTH', price: '95',
+        quantity: orig, filledQuantity: qty, averagePrice: avg, status: qty === orig ? 'filled' : 'partially-filled', updateTime: at };
+    };
+    let { unwinder } = components();
+    const apply = (id: string, qty: string, avg: string | null, at: number) => unwinder.handleAsterUnwindUpdate(report(id, qty, avg, at), cfg, sig);
+    await apply('steps-1', '1', '100', 1);
+    await apply('steps-1', '2', '110', 2);
+    assert.equal(store.getPosition(pos.id)?.asterCloseAvgPrice, '110');
+    assert.equal(store.getOrder('steps-1')?.accountedNotional, '220');
+    store.close(); store = openWickStore(dir); unwinder = components().unwinder;
+    await apply('steps-1', '3', '120', 3);
+    await apply('steps-1', '1', '100', 1);
+    await apply('steps-1', '3', '120', 3);
+    await apply('steps-2', '1', '80', 4);
+    let closed = store.getPosition(pos.id)!;
+    assert.deepEqual([closed.status, closed.asterCloseNotional, closed.asterCloseAvgPrice, closed.realizedPnlUsd, closed.netPnlUsd],
+      ['closed', '440', '110', '40.0000', '39.5040']);
+    await apply('steps-2', '1', '84', 5);
+    await apply('steps-2', '1', '80', 4);
+    closed = store.getPosition(pos.id)!;
+    assert.deepEqual([closed.asterCloseNotional, closed.asterCloseAvgPrice, closed.netPnlUsd, sends], ['444', '111', '43.5024', 4]);
+    assert.equal(store.dailyClosedStats(0, 'live').netPnlUsd, 43.5024);
+
+    // Opening uses the same cumulative claim and the original bound position.
+    const { hedger } = components();
+    const entry = (qty: string, avg: string, t: number) => hedger.handleAsterFill({
+      clientOrderId: 'wk-c-entry', exchangeOrderId: 'a', symbol: 'ALGOUSDT', side: 'buy', filledQty: qty, avgPrice: avg,
+      status: 'partially-filled', tradeTime: t, receivedAt: t, mode: 'shadow',
+    }, cfg, sig);
+    await entry('1', '100', 1); await entry('2', '110', 2); await entry('1', '100', 1);
+    const opened = store.getPosition(store.getOrder('wk-c-entry')!.positionId!)!;
+    assert.deepEqual([opened.asterNotional, opened.asterAvgPrice, opened.asterQty], ['220', '110', '2']);
+  } finally { store.close(); cleanDir(dir); }
+});
+
+test('#146 原委托类型决定估算手续费：Maker、IOC、混合路径在 WS/HTTP 两种顺序和发单后冷重启结果一致', async () => {
+  const sig = new AbortController().signal;
+  for (const scheme of ['maker', 'ioc', 'mixed']) {
+    for (const wsFirst of [false, true]) {
+      const dir = tempDir(), crashDir = tempDir();
+      let engine: WickEngine | undefined, recovered: WickEngine | undefined;
+      try {
+        const now = () => 100_000;
+        const config = { ...DEFAULT_WICK_CONFIG, dailyLossLimitUsd: 105, maxConsecutiveLosses: 1 };
+        const setup = openWickStore(dir); setup.saveConfig(config, 1, now()); setup.close();
+        const replies = new Map<string, LimitOrderReport>();
+        let push: ((accountId: string, r: LimitOrderReport) => void) | undefined;
+        const account = '0x111122223333444455556666777788889999abcd';
+        const aster = makeFakeAsterApi({
+          subscribePrefixedOrders: (_prefix, cb) => { push = cb; return () => {}; },
+          depth: async symbol => ({ symbol, bids: [['100', '1000']], asks: [['100', '1000']], venueTime: now(), receivedAt: now(), lastUpdateId: 1 }),
+          cancelOrder: async (_a, _s, cid, opts) => {
+            opts.beforeSend();
+            const prior = replies.get(cid)!;
+            const r = { ...prior, status: 'canceled' as const, updateTime: prior.updateTime + 1 }; replies.set(cid, r); return r;
+          },
+          queryOrder: async (_a, _s, cid) => replies.get(cid) ?? null,
+          placeLimit: async (_a, req, opts) => {
+            opts.beforeSend();
+            const partial = scheme === 'mixed' && req.timeInForce === 'GTX';
+            const r: LimitOrderReport = {
+              clientOrderId: req.clientOrderId, orderId: req.clientOrderId, symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+              quantity: req.quantity, price: req.price, filledQuantity: partial ? '400' : req.quantity, averagePrice: '100',
+              status: partial ? 'partially-filled' : 'filled', updateTime: now(),
+            };
+            replies.set(req.clientOrderId, r);
+            if (!partial) {
+              // Crash image after beforeSend and before either source delivers the terminal.
+              engine!.store.db.prepare('VACUUM INTO ?').run(join(crashDir, WICK_DB_FILE));
+            }
+            if (wsFirst) {
+              push!(account, r);
+              await new Promise<void>(resolve => setImmediate(resolve));
+            }
+            return r;
+          },
+        });
+        const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => {
+          opts.beforeSend();
+          return { clientOrderId: req.clientOrderId, remoteId: req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,
+            filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: now() };
+        } });
+        engine = makeStubEngine(dir, { now, aster, binance });
+        await engine.initialize(sig);
+        await engine.start({ requestId: 'fee-audit-start', mode: 'live', confirmLive: true }, 'test-session');
+        engine.store.upsertPosition(auditPosition('fee-evidence', '1000'));
+        engine.feed.ingestPayload({ s: 'ALGOUSDT', b: '100', a: '100', T: now() });
+        if (scheme !== 'ioc') await engine.unwinder.tick(config, sig);
+        if (scheme !== 'maker') await engine.unwinder.forceUnwind('fee-evidence', config, sig);
+        for (const r of replies.values()) push!(account, r);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const fees = scheme === 'maker' ? '80.0000' : scheme === 'mixed' ? '104.0000' : '120.0000';
+        const check = (e: WickEngine) => {
+          const p = e.store.getPosition('fee-evidence')!;
+          assert.deepEqual([p.status, p.asterClosedQty, p.binanceClosedQty, p.feesUsd, p.netPnlUsd], ['closed', '1000', '1000', fees, '-' + fees]);
+          assert.equal(e.store.dailyClosedStats(0, 'live').consecutiveLosses, 1);
+          assert.deepEqual(e.store.listOrdersForPosition(p.id).map(o => o.orderType).sort(),
+            scheme === 'mixed' ? ['GTX', 'IOC'] : [scheme === 'maker' ? 'GTX' : 'IOC']);
+        };
+        check(engine);
+        assert.equal(engine.stateView().status, scheme === 'ioc' ? 'halted' : 'paused');
+        if (scheme !== 'ioc') assert.match(engine.stateView().pauseReason ?? '', /连续 1 笔净亏/);
+        recovered = makeStubEngine(crashDir, { now, aster, binance });
+        await recovered.initialize(sig);
+        check(recovered);
+      } finally {
+        await engine?.drain(); await recovered?.drain(); cleanDir(dir); cleanDir(crashDir);
+      }
+    }
+  }
+});
+
+test('#144 已知部分成交撤单查无或网络错误：Maker 改价、转 IOC、零碎收尾和停服都保留原单，REST 补回迟到成交只记一次', async () => {
+  const sig = new AbortController().signal;
+  for (const reason of ['reprice', 'force', 'dust', 'drain']) {
+    const dir = tempDir();
+    let engine: WickEngine | undefined;
+    try {
+      let clock = 100_000;
+      let ask = '100';
+      let report!: LimitOrderReport;
+      let fullReportReady = false;
+      const sent: string[] = [];
+      const binance = makeFakeBinanceConnector();
+      const instrument = binance.instrument.bind(binance);
+      binance.instrument = async (symbol, opts) => ({ ...await instrument(symbol, opts), minQuantity: '0.1', quantityStep: '0.1' });
+      const aster = makeFakeAsterApi({
+        depth: async symbol => ({ symbol, bids: [['100', '50']], asks: [[ask, '50']], receivedAt: clock, venueTime: clock, lastUpdateId: 1 }),
+        placeLimit: async (_a, req, opts) => {
+          opts.beforeSend(); sent.push(req.clientOrderId);
+          report = { clientOrderId: req.clientOrderId, orderId: 'orig', symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+            quantity: req.quantity, price: req.price, filledQuantity: reason === 'dust' ? '3.9' : '1', averagePrice: '100',
+            status: 'partially-filled', updateTime: clock };
+          return report;
+        },
+        cancelOrder: async (_a, _s, _id, opts) => { opts.beforeSend(); return { missing: true }; },
+        queryOrder: async () => {
+          if (fullReportReady) return { ...report, status: 'filled', filledQuantity: '4', updateTime: ++clock };
+          if (reason === 'reprice') throw new Error('ETIMEDOUT');
+          return null;
+        },
+      });
+      engine = makeStubEngine(dir, { aster, binance, now: () => clock });
+      engine.store.upsertPosition(auditPosition('await-cancel'));
+      const tick = () => {
+        engine!.feed.ingestPayload({ s: 'ALGOUSDT', b: '100', a: '100', T: clock });
+        return engine!.unwinder.tick(DEFAULT_WICK_CONFIG, sig);
+      };
+      await tick();
+      assert.equal(engine.store.getOrder(report.clientOrderId)?.status, 'partially-filled');
+      if (reason === 'force') await engine.unwinder.forceUnwind('await-cancel', DEFAULT_WICK_CONFIG, sig);
+      else if (reason === 'drain') await engine.unwinder.cancelAllMakerUnwinds(sig, DEFAULT_WICK_CONFIG);
+      else { clock += 3_000; ask = '100.2'; await tick(); }
+      assert.equal(sent.length, 1);
+      assert.equal(engine.store.getOrder(report.clientOrderId)?.closedAt, null, reason);
+      assert.equal(engine.store.getPosition('await-cancel')?.status, 'attention', reason);
+      fullReportReady = true;
+      const fallback = engine as unknown as { reconcileLiveFallback(signal: AbortSignal): Promise<void> };
+      await fallback.reconcileLiveFallback(sig);
+      await engine.unwinder.handleAsterUnwindUpdate({ ...report, status: 'filled', filledQuantity: '4', updateTime: clock }, DEFAULT_WICK_CONFIG, sig);
+      assert.deepEqual([engine.store.getOrder(report.clientOrderId)?.accountedQty,
+        engine.store.getPosition('await-cancel')?.asterClosedQty, sent.length], ['4', '4', 1], reason);
+    } finally { await engine?.drain(); cleanDir(dir); }
+  }
+});
+
+test('#144 IOC 已见部分成交时拒绝旧的零成交终态，原单查到全量后只补剩余 Binance 腿', async () => {
+  const dir = tempDir();
+  const sig = new AbortController().signal;
+  const store = openWickStore(dir);
+  let places = 0, queries = 0, reductions = 0;
+  let unwind: WickUnwinder;
+  let original: LimitOrderReport;
+  const aster = makeFakeAsterApi({
+    placeLimit: async (_account, req, opts) => {
+      opts.beforeSend(); places++;
+      original = { clientOrderId: req.clientOrderId, orderId: 'original', symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+        quantity: req.quantity, price: req.price, filledQuantity: '1', averagePrice: '100', status: 'partially-filled', updateTime: 100_002 };
+      await unwind.handleAsterUnwindUpdate(original, DEFAULT_WICK_CONFIG, sig);
+      return { ...original, filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: 100_001 };
+    },
+    queryOrder: async (_a, _s, id) => {
+      assert.equal(id, original.clientOrderId);
+      queries++;
+      return { ...original, filledQuantity: '4', status: 'filled', updateTime: 100_003 };
+    },
+  });
+  const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => {
+    opts.beforeSend(); reductions++;
+    return { clientOrderId: req.clientOrderId, remoteId: req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,
+      filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: 100_003 };
+  } });
+  const feed = new BinanceBookFeed({ now: () => 100_000 });
+  const hedger = new WickHedger({ store, binance, feed, binanceBinding: BINDING, getRules: () => SAMPLE_RULES,
+    now: () => 100_000, onHaltRequired: () => {}, onAlert: () => {}, sleep: async () => {} });
+  unwind = new WickUnwinder({ store, aster, binance, hedger, feed, asterAccountId: 'offline',
+    now: () => 100_000, getUniverseEntry: () => SAMPLE_UNIVERSE_ENTRY, onHaltRequired: () => {}, onAlert: () => {}, sleep: async () => {} });
+  try {
+    store.upsertPosition(auditPosition('stale-terminal'));
+    feed.ingestPayload({ s: 'ALGOUSDT', b: '100', a: '100', T: 100_000 });
+    await unwind.forceUnwind('stale-terminal', DEFAULT_WICK_CONFIG, sig);
+    const p = store.getPosition('stale-terminal')!;
+    assert.deepEqual([places, queries, reductions, p.status, p.asterClosedQty, p.binanceClosedQty], [1, 1, 2, 'closed', '4', '4']);
+  } finally { store.close(); cleanDir(dir); }
+});
+
+test('#143 非终态 Binance 成交跨重启后查无仍保留原单，最终只补数量和金额差', async () => {
+  const dir = tempDir();
+  const sig = new AbortController().signal;
+  let store = openWickStore(dir);
+  let clock = 100_000, sends = 0, ready = false;
+  let id = '';
+  const makeReport = (req: OrderRequest, terminal: boolean): OrderReport => ({
+    clientOrderId: req.clientOrderId, remoteId: 'partial-original', symbol: req.symbol, side: req.side, quantity: req.quantity,
+    filledQuantity: terminal ? '4' : '1', averagePrice: terminal ? '110' : '100', status: terminal ? 'filled' : 'partially-filled', terminal, updatedAt: clock,
+  });
+  const conn = makeFakeBinanceConnector({
+    place: async (_b, req, opt) => { opt.beforeSend(); id = req.clientOrderId; sends++; return makeReport(req, false); },
+    query: async (_b, req) => ready ? makeReport(req, true) : null,
+  });
+  const create = () => new WickHedger({ store, feed: new BinanceBookFeed(), binance: conn, binanceBinding: BINDING,
+    getRules: () => SAMPLE_RULES, onHaltRequired: () => {}, onAlert: () => {}, now: () => clock, sleep: async ms => { clock += ms; } });
+  try {
+    store.upsertPosition({ ...auditPosition('partial-bin'), status: 'unwinding', asterClosedQty: '4', asterCloseAvgPrice: '100' });
+    await create().executeBinanceUnwind('partial-bin', '4', DEFAULT_WICK_CONFIG, sig);
+    assert.equal(store.getHedge(id)?.status, 'unknown');
+    assert.equal(store.getPosition('partial-bin')?.binanceCloseNotional, '100');
+    store.close(); store = openWickStore(dir); clock += 16_000;
+    await create().recoverUnsettledHedges(sig);
+    assert.equal(store.getHedge(id)?.status, 'unknown');
+    ready = true;
+    await create().recoverUnsettledHedges(sig);
+    await create().recoverUnsettledHedges(sig);
+    assert.deepEqual([store.getHedge(id)?.accountedNotional, store.getPosition('partial-bin')?.binanceClosedQty,
+      store.getPosition('partial-bin')?.binanceCloseNotional, sends], ['440', '4', '440', 1]);
+  } finally { store.close(); cleanDir(dir); }
+});
+
+test('#144/#145 已确认接针原单在缺价、漏 WS 及回报落库后中断时，以原始累计证据补账', async () => {
+  const sig = new AbortController().signal;
+  const dir = tempDir();
+  let engine: WickEngine | undefined;
+  let avg: string | null = null;
+  let sends = 0;
+  const id = 'wk-c1-restore';
+  const at = 100_000;
+  const rep = (): LimitOrderReport => ({ clientOrderId: id, orderId: 'a', symbol: 'ALGOUSDT', side: 'buy', positionSide: 'BOTH',
+    price: '95', quantity: '4', filledQuantity: '4', averagePrice: avg, status: 'filled', updateTime: at + 5 });
+  const aster = makeFakeAsterApi({ queryOrder: async () => rep() });
+  const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => { opts.beforeSend(); sends++;
+    return { clientOrderId: req.clientOrderId, remoteId: 'h', symbol: req.symbol, side: req.side, quantity: req.quantity,
+      filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: at };
+  } });
+  binance.quote = async symbol => ({ venue: 'binance', symbol, bid: '100', ask: '100', receivedAt: at, sourceTime: at, connectionGeneration: 1, sequence: 1, complete: true });
+  const opts = { aster, binance, now: () => at };
+  try {
+    engine = makeStubEngine(dir, opts);
+    const base = { clientOrderId: id, exchangeOrderId: 'a', mode: 'live' as const, role: 'catch' as const, symbol: 'ALGOUSDT',
+      side: 'buy' as const, tier: 1, price: '95', qty: '4', filledQty: '4', accountedQty: '0', avgPrice: null,
+      anchorPrice: '100', targetBps: 50, status: 'filled' as const, positionId: null, createdAt: at, updatedAt: at, closedAt: at };
+    engine.store.upsertOrder(base);
+    engine.quoter.handleOrderUpdate(rep(), 'live', at);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(engine.stateView().status, 'halted');
+    assert.equal(engine.store.listActivePositions().length, 0);
+    assert.equal(engine.store.listUnaccountedOrders()[0]?.price, '95');
+    assert.equal(sends, 0);
+    // A missed WS gets the actual aggregate from the original REST query.
+    avg = '105';
+    const reconcile = () => (engine as unknown as { reconcileLiveFallback(s: AbortSignal): Promise<void> }).reconcileLiveFallback(sig);
+    await reconcile(); await new Promise(resolve => setImmediate(resolve));
+    const order = engine.store.getOrder(id)!;
+    assert.deepEqual([order.accountedNotional, engine.store.getPosition(order.positionId!)?.asterNotional, sends], ['420', '420', 1]);
+    // Crash window after a same-quantity correction was observed but before its queue claimed it.
+    engine.store.upsertOrder({ ...order, avgPrice: '106', reportAt: at + 10, updatedAt: at + 10 });
+    assert.equal(engine.store.listUnaccountedOrders().length, 1);
+    await engine.drain();
+    engine = makeStubEngine(dir, opts);
+    await engine.initialize(sig);
+    await reconcile();
+    assert.deepEqual([engine.store.getOrder(id)?.accountedNotional, engine.store.getPosition(order.positionId!)?.asterNotional,
+      engine.store.listUnaccountedOrders().length, sends], ['424', '424', 0, 1]);
+  } finally { await engine?.drain(); cleanDir(dir); }
+});
+
+test('增量复核：t30 已见部分成交，t10 同量撤单可补较旧缺价但不能释放 3 单位余量', async () => {
+  const dir = tempDir(), sig = new AbortController().signal;
+  const pos = { ...auditPosition('state-time'), status: 'unwinding' as const,
+    asterClosedQty: '1', asterCloseAvgPrice: '100', asterCloseNotional: '100', binanceClosedQty: '1', binanceCloseAvgPrice: '100' };
+  const order: WickOrderRecord = { clientOrderId: 'wk-u-old-terminal', exchangeOrderId: 'a', symbol: pos.symbol, role: 'unwind',
+    orderType: 'GTX', mode: 'live', side: 'sell', tier: 0, qty: '4', filledQty: '1', avgPrice: '100', reportAt: 5,
+    accountedQty: '1', accountedNotional: '100', accountedAt: 5, status: 'partially-filled',
+    anchorPrice: '100', targetBps: 0, price: '100', positionId: pos.id, createdAt: 1, updatedAt: 5, closedAt: null };
+  let sends = 0;
+  const stale = { ...originalReport(order, 'canceled', 10), averagePrice: '101' };
+  const aster = makeFakeAsterApi({ queryOrder: async () => stale,
+    placeLimit: async () => { sends++; throw Error('unexpected replacement'); },
+    placeMarket: async () => { sends++; throw Error('unexpected replacement'); } });
+  let e = makeStubEngine(dir,{ aster });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    await e.unwinder.handleAsterUnwindUpdate({ ...originalReport(order,'partially-filled',30), averagePrice: null }, DEFAULT_WICK_CONFIG,sig);
+    await e.drain(); e = makeStubEngine(dir,{ aster });
+    await e.initialize(sig);
+    assert.equal(e.stateView().status,'halted');
+    await e.forceUnwindPosition({ requestId: 'check-old-terminal', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 's');
+    const retained = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([retained.closedAt,retained.statusAt,retained.reportAt,retained.accountedNotional,retained.qty,e.store.getPosition(pos.id)?.asterClosedQty,sends],
+      [null,30,10,'101','4','1',0]);
+    await e.unwinder.handleAsterUnwindUpdate({ ...stale, updateTime: 40 }, DEFAULT_WICK_CONFIG,sig);
+    assert.equal(e.store.getOrder(order.clientOrderId)?.status,'canceled');
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+function partiallyClosedWickOrder() {
+  const pos = { ...auditPosition('state-proof'), status: 'unwinding' as const, asterClosedQty: '1', asterCloseNotional: '100',
+    asterCloseAvgPrice: '100', binanceClosedQty: '1', binanceCloseAvgPrice: '100' };
+  const order: WickOrderRecord = { clientOrderId: 'wk-u-state-proof', exchangeOrderId: 'original', symbol: pos.symbol, mode: 'live', role: 'unwind',
+    orderType: 'GTX', side: 'sell', tier: 0, price: '100', qty: '4', filledQty: '1', accountedQty: '1', accountedNotional: '100',
+    avgPrice: '100', reportAt: 5, statusAt: 5, accountedAt: 5, anchorPrice: '100', targetBps: 0, status: 'partially-filled',
+    positionId: pos.id, createdAt: 1, updatedAt: 5, closedAt: null };
+  return { pos, order };
+}
+
+for (const [cancelAt, activeAt, cancelFirst, confirmedQty] of [
+  [10, 30, true, null], [10, 30, true, '1'], [10, 30, false, '2'], [30, 30, true, '2'], [30, 30, false, null],
+] as const) test(`接针原单状态时间：撤单 ${cancelAt} 活动 ${activeAt}，${cancelFirst ? '撤单' : '活动'}先到，重启强平${confirmedQty ? '确认成交 ' + confirmedQty : '仅见旧终态'}`, { timeout: 5000 }, async () => {
+  const dir = tempDir(), signal = AbortSignal.timeout(4000), account = '0x111122223333444455556666777788889999abcd';
+  const { pos, order } = partiallyClosedWickOrder();
+  const cancel = originalReport(order, 'canceled', cancelAt), active = { ...originalReport(order, 'partially-filled', activeAt), averagePrice: null };
+  const newer = { ...cancel, filledQuantity: confirmedQty ?? '1', updateTime: 40 };
+  const rest: string[] = [], sent: string[] = [];
+  let forcing = false;
+  const aster = makeFakeAsterApi({
+    queryOrder: async (owner, _symbol, id) => {
+      assert.equal(owner, account); assert.equal(id, order.clientOrderId);
+      if (!forcing) return null;
+      rest.push('query'); return active;
+    },
+    cancelOrder: async (owner, _symbol, id, opts) => {
+      assert.equal(owner, account); assert.equal(id, order.clientOrderId); opts.beforeSend();
+      rest.push('cancel'); return confirmedQty ? newer : cancel;
+    },
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (owner, req, opts) => {
+      assert.equal(owner, account); opts.beforeSend(); sent.push(req.quantity);
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  });
+  let e = makeStubEngine(dir, { aster });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    for (const report of (cancelFirst ? [cancel, active] : [active, cancel])) await e.unwinder.handleAsterUnwindUpdate(report, DEFAULT_WICK_CONFIG, signal);
+    await e.drain(); e = makeStubEngine(dir, { aster }); await e.initialize(signal);
+    const previous = e.store.getOrder(order.clientOrderId)!;
+    const pending = e.store.listActiveOrders('live').some(o => o.clientOrderId === order.clientOrderId);
+    forcing = true;
+    const result = await e.forceUnwindPosition({ requestId: 'force-state-proof', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    assert.deepEqual({ rest, sent }, { rest: ['query', 'cancel'], sent: confirmedQty ? [String(4 - Number(confirmedQty))] : [] });
+    assert.deepEqual([pending, previous.closedAt, previous.statusAt, previous.filledQty, previous.accountedQty], [true, null, activeAt, '1', '1']);
+    const original = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([original.statusAt, original.accountedQty, result.asterClosedQty, result.status],
+      confirmedQty ? [40, confirmedQty, '4', 'closed'] : [activeAt, '1', '1', 'attention']);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('已释放的接针档位在原单重新出现时锁回原号，无时刻快照不能给旧终态补时间', { timeout: 5000 }, async () => {
+  const dir = tempDir(), e = makeStubEngine(dir);
+  try {
+    const { order } = partiallyClosedWickOrder();
+    const catchOrder = { ...order, clientOrderId: 'wk-c1-reopen', role: 'catch' as const, tier: 1, positionId: null,
+      filledQty: '0', accountedQty: '0', accountedNotional: '0', avgPrice: null, status: 'canceled' as const, statusAt: 10, closedAt: 10 };
+    e.store.upsertOrder(catchOrder);
+    const update = (status: 'new' | 'canceled', at: number) => e.quoter.handleOrderUpdate(originalReport(catchOrder, status, at), 'live', 100);
+    update('new', 30); update('canceled', 30);
+    assert.deepEqual(e.quoter.listSlotSummaries().map(slot => [slot.clientOrderId, slot.status]), [[catchOrder.clientOrderId, 'canceling']]);
+    assert.deepEqual([e.store.getOrder(catchOrder.clientOrderId)?.status, e.store.getOrder(catchOrder.clientOrderId)?.statusAt], ['new', 30]);
+    update('canceled', 40);
+    assert.equal(e.quoter.activeOrderCount(), 0);
+    const { updateTime: _missing, ...untimed } = originalReport(catchOrder, 'new', 0);
+    e.quoter.observeOpenOrder(untimed, catchOrder); update('canceled', 40);
+    const pending = e.store.getOrder(catchOrder.clientOrderId)!;
+    assert.deepEqual([e.quoter.activeOrderCount(), pending.status, pending.statusAt, pending.closedAt], [1, 'unknown', 40, null]);
+    update('canceled', 50);
+    assert.deepEqual([e.quoter.activeOrderCount(), e.store.getOrder(catchOrder.clientOrderId)?.statusAt], [0, 50]);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('活动列表在强平发送前重现原单，保留较高成交量并拦住已计算的余量', { timeout: 5000 }, async () => {
+  const dir = tempDir(), sig = AbortSignal.timeout(4000), { pos, order } = partiallyClosedWickOrder();
+  const active = { ...originalReport(order, 'new', 30), filledQuantity: '0', averagePrice: null };
+  let listed = false, reads = 0, attempts = 0, sends = 0;
+  const e = makeStubEngine(dir, { aster: makeFakeAsterApi({
+    allOpenOrdersDetailed: async () => { reads++; return listed ? [active] : []; },
+    queryOrder: async () => originalReport(order, 'canceled', 10),
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (_account, req, opts) => {
+      attempts++; listed = true;
+      await (e as unknown as { reconcileLiveFallback(signal: AbortSignal): Promise<void> }).reconcileLiveFallback(sig);
+      opts.beforeSend(); sends++;
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  }) });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    await e.unwinder.handleAsterUnwindUpdate(originalReport(order, 'canceled', 10), DEFAULT_WICK_CONFIG, sig);
+    const update = await e.forceUnwindPosition({ requestId: 'list-before-send', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    const saved = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([reads, attempts, sends, saved.filledQty, saved.accountedQty, saved.statusAt, saved.closedAt, update.status], [1, 1, 0, '1', '1', 30, null, 'attention']);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('旧库已结撤单须按原号核实，跨账户较新推送与本账户旧终态都不能解除', { timeout: 5000 }, async () => {
+  const dir = tempDir(), sig = AbortSignal.timeout(4000), { pos, order } = partiallyClosedWickOrder();
+  let phase = 0, queries = 0, receive!: (account: string, report: LimitOrderReport) => void;
+  const sends: string[] = [];
+  const aster = makeFakeAsterApi({
+    subscribePrefixedOrders: (_prefix, callback) => { receive = callback; return () => {}; },
+    queryOrder: async (owner, _symbol, id) => {
+      assert.equal(id, order.clientOrderId); assert.equal(owner, '0x111122223333444455556666777788889999abcd'); queries++;
+      return phase ? { ...originalReport(order, 'canceled', 40), filledQuantity: '2' } : originalReport(order, 'canceled', 10);
+    },
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (_owner, req, opts) => {
+      opts.beforeSend(); sends.push(req.quantity);
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  });
+  let e = makeStubEngine(dir, { aster });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder({ ...order, status: 'canceled', reportAt: 10, statusAt: 30, closedAt: 31 });
+    await e.drain();
+    const legacy = new DatabaseSync(join(dir, WICK_DB_FILE));
+    try { legacy.exec('ALTER TABLE wick_orders DROP COLUMN needs_status_check'); } finally { legacy.close(); }
+    e = makeStubEngine(dir, { aster }); await e.initialize(sig);
+    receive('0x222233334444555566667777888899990000eeee', { ...originalReport(order, 'filled', 60), filledQuantity: '4' });
+    await new Promise<void>(r => setImmediate(r));
+    const pending = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([queries, sends, pending.needsStatusCheck, pending.closedAt, pending.accountedQty, pending.statusAt], [1, [], true, null, '1', 30]);
+    phase++;
+    const done = await e.forceUnwindPosition({ requestId: 'legacy-original', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    assert.deepEqual([queries, sends, done.status, e.store.getOrder(order.clientOrderId)?.needsStatusCheck], [2, ['2'], 'closed', false]);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('增量复核：普通评估等待盘口期间手动强平可同号重试，实际受理后重复请求只发送一次', async () => {
+  const dir = tempDir(), sig = new AbortController().signal;
+  let enter!: () => void, release!: () => void, sends = 0;
+  const occupied = new Promise<void>(r => { enter = r; }), gate = new Promise<void>(r => { release = r; });
+  const aster = makeFakeAsterApi({ depth: async symbol => {
+    enter(); await gate; return { symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 };
+  }, placeMarket: async (_acc, req, opts) => {
+    opts.beforeSend(); sends++; return { ...req, orderId: 'close', price: null, filledQuantity: req.quantity, averagePrice: '100', status: 'filled', updateTime: 200 };
+  } });
+  const e = makeStubEngine(dir, { aster });
+  try {
+    const pos = auditPosition('concurrent-force');
+    e.store.upsertPosition(pos);
+    const tick = e.unwinder.tick(DEFAULT_WICK_CONFIG,sig);
+    await occupied;
+    const input = { requestId: 'same-force-id', expectedSessionId: e.stateView().sessionId, positionId: pos.id };
+    await assert.rejects(() => e.forceUnwindPosition(input,'s'), (err: unknown) => err instanceof ContractError && err.code === 'unwind_busy');
+    assert.deepEqual([e.store.getCommand(input.requestId), e.store.getPosition(pos.id)?.status, sends], [null,'hedged',0]);
+    release(); await tick;
+    const update = await e.forceUnwindPosition(input,'s');
+    assert.equal(update.status, 'closed');
+    assert.equal(e.store.getCommand(input.requestId)?.state,'accepted');
+    assert.equal((await e.forceUnwindPosition(input,'s')).status, 'closed');
+    assert.equal(sends,1);
+  } finally { release(); await e.drain(); cleanDir(dir); }
+});
+
+test('增量复核：已结平仓 100 改为 101，两次写入间的真实 SQLite 快照重启后补回原日盈亏', async () => {
+  const dir = tempDir(), crashed = tempDir(), sig = new AbortController().signal;
+  let captured = false, sends = 0;
+  const opts = { now: () => 100, binance: makeFakeBinanceConnector({ place: async () => { sends++; throw Error('unexpected'); } }) };
+  let e = makeStubEngine(dir,opts);
+  try {
+    const pos = { ...auditPosition('close-reprice'), status: 'closed' as const, asterClosedQty: '4', asterCloseAvgPrice: '100', asterCloseNotional: '400',
+      binanceClosedQty: '4', binanceCloseAvgPrice: '100', binanceCloseNotional: '400', realizedPnlUsd: '0.0000', netPnlUsd: '-0.3200', feesUsd: '0.3200', closedAt: 50 };
+    const order: WickOrderRecord = { clientOrderId: 'wk-u-correction', exchangeOrderId: 'a', symbol: pos.symbol, role: 'unwind',
+      orderType: 'GTX', mode: 'live', side: 'sell', tier: 0, qty: '4', filledQty: '4', avgPrice: '100', reportAt: 10,
+      accountedQty: '4', accountedNotional: '400', accountedAt: 10, status: 'filled',
+      anchorPrice: '100', targetBps: 0, price: '100', positionId: pos.id, createdAt: 1, updatedAt: 10, closedAt: 10 };
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    const original = e.store.upsertOrder.bind(e.store);
+    e.store.upsertOrder = row => {
+      original(row);
+      if (!captured && row.avgPrice === '101') {
+        captured = true;
+        e.store.db.prepare('VACUUM INTO ?').run(join(crashed,WICK_DB_FILE));
+      }
+    };
+    await e.unwinder.handleAsterUnwindUpdate({ ...originalReport(order,'filled',30), averagePrice: '101' },DEFAULT_WICK_CONFIG,sig);
+    assert.ok(captured);
+    await e.drain(); e = makeStubEngine(crashed,opts);
+    assert.deepEqual([e.store.getOrder(order.clientOrderId)?.avgPrice,e.store.getOrder(order.clientOrderId)?.accountedNotional,
+      e.store.getPosition(pos.id)?.asterCloseNotional,e.store.dailyClosedStats(0,'live').netPnlUsd], ['101','400','400',-0.32]);
+    for (let generation = 0; generation < 2; generation++) {
+      await e.initialize(sig);
+      assert.deepEqual([e.store.getPosition(pos.id)?.closedAt,e.store.getPosition(pos.id)?.asterCloseNotional,
+        e.store.getOrder(order.clientOrderId)?.accountedNotional,e.store.dailyClosedStats(0,'live').netPnlUsd,
+        e.store.dailyClosedStats(51,'live').total,e.store.listUnaccountedOrders().length,sends],[50,'404','404',3.68,0,0,0]);
+      if (generation === 0) { await e.drain(); e = makeStubEngine(crashed,opts); }
+    }
+  } finally { await e.drain(); cleanDir(dir); cleanDir(crashed); }
+});
+
+test('独立复核：旧库终态的数量或金额待记账时，换绑、来源冲突和实际 Binance UID 不符均不能重放', async () => {
+  const sig = new AbortController().signal;
+  const owner = { asterUser: '0x111122223333444455556666777788889999abcd', binanceSource: 'oil' as const, binanceAccountId: BINDING.accountId };
+  const row: WickOrderRecord = {
+    clientOrderId: 'wk-c-owner', exchangeOrderId: 'original', mode: 'live', role: 'catch', symbol: 'ALGOUSDT', side: 'buy',
+    tier: 1, price: '0.19', qty: '100', filledQty: '100', accountedQty: '0', avgPrice: '0.2',
+    anchorPrice: '0.2', targetBps: 50, status: 'filled', positionId: null, createdAt: 10, updatedAt: 20, reportAt: 20, closedAt: 20,
+  };
+  for (const priceOnly of [false, true]) {
+    const dir = tempDir();
+    let engine: WickEngine | null = null, sends = 0, venueReads = 0;
+    try {
+      const legacy = openWickStore(dir);
+      const id = 'closed-owner';
+      if (priceOnly) {
+        legacy.upsertPosition({ ...auditPosition(id), status: 'closed', asterQty: '100', asterNotional: '19', asterAvgPrice: '0.19',
+          asterClosedQty: '100', asterCloseNotional: '20', asterCloseAvgPrice: '0.2', closedAt: 18 });
+      }
+      legacy.upsertOrder(priceOnly ? { ...row, positionId: id, accountedQty: '100', accountedAt: 15, accountedNotional: '19' } : row);
+      legacy.db.exec('DROP TABLE wick_ledger_account; ALTER TABLE wick_orders DROP COLUMN account_scope; DROP INDEX wick_orders_unaccounted');
+      legacy.close();
+      assert.match(inspectUnsettledWickDb(dir).reasons.join(' '), /已终态但成交待记账/);
+      const setup = { allowAutoResume: false, aster: makeFakeAsterApi({ allOpenOrdersDetailed: async () => { venueReads++; return []; } }) };
+      assert.throws(() => makeStubEngine(dir, setup), /原账本记录/);
+      writeLastAccount(dir, { asterUser: owner.asterUser.toUpperCase().replace('0X','0x'), binanceAccountId: owner.binanceAccountId });
+      const old = openWickStore(dir);
+      old.saveRuntimeState({ desiredStatus: 'stopped', desiredMode: 'live', asterAccountId: owner.asterUser, binanceSource: owner.binanceSource,
+        binanceAccountId: owner.binanceAccountId, lossCooldownUntil: null, haltReason: null, pauseReason: null, updatedAt: 20 });
+      old.close();
+      for (const mismatch of [{ asterAccountId: '0x222233334444555566667777888899990000eeee' },
+        { binanceSource: 'dedicated' as const }, { binanceBinding: { ...BINDING, accountId: '999999' } }]) {
+        assert.throws(() => makeStubEngine(dir, { ...setup, ...mismatch }), /原账本记录/);
+      }
+      const bn = makeFakeBinanceConnector();
+      const balance = bn.accountBalance!.bind(bn), place = bn.place.bind(bn);
+      bn.place = (...args) => { sends++; return place(...args); };
+      bn.accountBalance = async (...args) => ({ ...await balance(...args), accountId: 'other-actual-uid' });
+      engine = makeStubEngine(dir, { ...setup, binance: bn });
+      await assert.rejects(() => engine!.initialize(sig), /签名读取的账户/);
+      await assert.rejects(() => engine!.initialize(sig), /签名读取的账户/);
+      assert.deepEqual([venueReads, sends, engine.store.getOrder(row.clientOrderId)?.accountedNotional], [0, 0, priceOnly ? '19' : '0']);
+      assert.ok(engine.busy().some(reason => reason.includes('待记账')));
+      assert.ok(engine.busySymbols().has(row.symbol));
+      await engine.drain(); engine = null;
+      bn.accountBalance = balance;
+      // The verified ledger owner now survives clearing runtime intent and losing the legacy sidecar.
+      rmSync(join(dir, 'aster-wick-account.json'), { force: true });
+      assert.throws(() => makeStubEngine(dir, { ...setup, binanceBinding: { ...BINDING, accountId: 'other' } }), /原账本记录/);
+      for (let generation = 0; generation < 2; generation++) {
+        engine = makeStubEngine(dir, { ...setup, binance: bn });
+        await engine.initialize(sig);
+        assert.equal(engine.store.getOrder(row.clientOrderId)?.accountedNotional, '20');
+        assert.equal(engine.store.listUnaccountedOrders().length, 0);
+        assert.equal(sends, priceOnly ? 0 : 1);
+        await engine.drain(); engine = null;
+      }
+      if (priceOnly) {
+        let receive!: (accountId: string, report: LimitOrderReport) => void;
+        const other = '0x222233334444555566667777888899990000eeee';
+        engine = makeStubEngine(dir, { ...setup, asterAccountId: other, binance: bn,
+          aster: makeFakeAsterApi({ subscribePrefixedOrders: (_prefix, listener) => { receive = listener; return () => {}; } }) });
+        await engine.initialize(sig);
+        receive(other, { ...originalReport(row, 'filled', 30), averagePrice: '0.3' });
+        assert.equal(engine.stateView().status, 'halted');
+        assert.equal(engine.store.getPosition(id)?.asterNotional, '20');
+        assert.equal(sends, 0);
+      }
+    } finally { await engine?.drain(); cleanDir(dir); }
+  }
+});
+
+test('独立复核：同客户号的回报在 WS、撤单、补查和冷启动中必须符合整笔原单身份', async () => {
+  const dir = tempDir(), sig = new AbortController().signal;
+  let clock = 100_000, fills = 0, cancels = 0;
+  const faults: string[] = [];
+  const rows = new Map<string, LimitOrderReport>();
+  let wrong: LimitOrderReport | null = null;
+  const aster = makeFakeAsterApi({
+    placeLimit: async (_a, req, opts) => {
+      opts.beforeSend();
+      const row: LimitOrderReport = { ...req, orderId: req.clientOrderId, averagePrice: null, filledQuantity: '0', status: 'new', updateTime: clock };
+      rows.set(row.clientOrderId, row); return row;
+    },
+    cancelOrder: async (_a, _s, id, opts) => { opts.beforeSend(); cancels++; return wrong?.clientOrderId === id ? wrong : { missing: true }; },
+    queryOrder: async (_a, _s, id) => wrong?.clientOrderId === id ? wrong : null,
+    allOpenOrdersDetailed: async () => wrong ? [wrong] : [],
+  });
+  const e = makeStubEngine(dir,{ aster, now: () => clock });
+  try {
+    const q = new WickQuoter({ store: e.store, feed: e.feed, aster, asterAccountId: 'test', now: () => clock,
+      onFill: () => { fills++; }, onHaltRequired: reason => faults.push(reason) });
+    e.feed.ingestPayload({ s: 'ALGOUSDT', b: '0.1999', a: '0.2001', T: clock });
+    await q.reconcileAll({ universe: [SAMPLE_UNIVERSE_ENTRY], config: DEFAULT_WICK_CONFIG, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal: sig });
+    const original = [...rows.values()][0]!;
+    const corruptions: Partial<LimitOrderReport>[] = [{ orderId: 'other-id' }, { symbol: 'OTHERUSDT' }, { side: original.side === 'buy' ? 'sell' : 'buy' },
+      { quantity: '1' }, { positionSide: 'LONG' }];
+    for (const override of corruptions) {
+      wrong = { ...original, ...override, status: 'canceled', filledQuantity: '1', averagePrice: '0.2', updateTime: ++clock };
+      q.handleOrderUpdate(wrong, 'live');
+      await q.cancelAll('live', sig);
+      await q.reconcileStuckSlots(new Map(), sig);
+      await q.reconcileStuckSlots(new Map([[original.clientOrderId, wrong]]), sig);
+      const retained = e.store.getOrder(original.clientOrderId)!;
+      assert.deepEqual([retained.closedAt,retained.exchangeOrderId,retained.filledQty,fills,q.activeOrderCount()], [null,original.orderId,'0',0,6]);
+    }
+    assert.ok(faults.some(reason => reason.includes(original.clientOrderId)));
+    e.store.upsertPosition({ ...auditPosition('wrong-unwind'), status: 'unwinding' });
+    const u = { ...e.store.getOrder(original.clientOrderId)!, clientOrderId: 'wk-u-check-id', exchangeOrderId: 'original-u',
+      side: 'sell' as const, role: 'unwind' as const, qty: '4', positionId: 'wrong-unwind', status: 'new' as const };
+    e.store.upsertOrder(u);
+    for (const override of [{ orderId: 'other' }, { side: 'buy' as const }, { quantity: '5' }, { positionSide: 'SHORT' as const }]) {
+      await e.unwinder.handleAsterUnwindUpdate({ ...originalReport(u,'canceled',clock), ...override, filledQuantity: '1', averagePrice: '100' }, DEFAULT_WICK_CONFIG, sig);
+      assert.equal(e.store.getOrder(u.clientOrderId)?.filledQty, '0');
+    }
+    const orphan = { ...original, clientOrderId: 'wk-c-ws-first' };
+    q.handleOrderUpdate(orphan, 'live');
+    q.handleOrderUpdate({ ...orphan, orderId: 'different', filledQuantity: '1', status: 'partially-filled', averagePrice: '0.2' }, 'live');
+    assert.deepEqual([e.store.getOrder(orphan.clientOrderId)?.exchangeOrderId, fills], [orphan.orderId, 0]);
+    const beforeCold = cancels;
+    wrong = { ...original, orderId: 'wrong-open-id' };
+    await e.initialize(sig);
+    assert.equal(cancels, beforeCold, '冷启动发现同客户号不同交易所号之前不能调用 DELETE');
+    assert.equal(e.store.getOrder(original.clientOrderId)?.exchangeOrderId, original.orderId);
+    assert.equal(e.store.getPosition('wrong-unwind')?.asterClosedQty, '0');
+    assert.equal(e.store.listHedgesForPosition('wrong-unwind').length,0);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('独立复核：重启后手动强平必须先核对持久化 Maker / IOC / 旧委托编号', async () => {
+  const sig = new AbortController().signal;
+  for (const orderType of ['GTX', 'IOC', null] as const) {
+    const dir = tempDir();
+    let queries = 0, newOrders = 0, hedgeOrders = 0;
+    let originalDone = false;
+    const symbol = 'ALGOUSDT', clientOrderId = 'wk-u-restore-first';
+    const report: LimitOrderReport = { clientOrderId, orderId: 'venue-original', symbol, side: 'sell', positionSide: 'BOTH',
+      price: '100', quantity: '4', filledQuantity: '4', averagePrice: '100', status: 'filled', updateTime: 100_000 };
+    const aster = makeFakeAsterApi({
+      queryOrder: async (_a, _s, id) => { assert.equal(id, clientOrderId); queries++; return originalDone ? report : null; },
+      placeLimit: async () => { newOrders++; throw new Error('unexpected replacement'); },
+      placeMarket: async () => { newOrders++; throw new Error('unexpected replacement'); },
+    });
+    const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => {
+      opts.beforeSend(); hedgeOrders++;
+      return { clientOrderId: req.clientOrderId, remoteId: 'bn', symbol, side: req.side, quantity: req.quantity,
+        filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: 100_000 };
+    } });
+    let e = makeStubEngine(dir, { aster, binance, now: () => 100_000 });
+    try {
+      e.store.upsertPosition({ ...auditPosition('restore'), status: 'unwinding' });
+      e.store.upsertOrder({ clientOrderId, exchangeOrderId: report.orderId, mode: 'live', role: 'unwind', orderType,
+        symbol, side: 'sell', tier: 0, price: '100', qty: '4', filledQty: '0', accountedQty: '0', avgPrice: null,
+        anchorPrice: '100', targetBps: 0, status: 'unknown', positionId: 'restore', createdAt: 1, updatedAt: 1, closedAt: null });
+      await e.drain();
+      e = makeStubEngine(dir, { aster, binance, now: () => 100_000 });
+      await e.initialize(sig);
+      assert.equal(e.stateView().status, 'halted');
+      assert.equal(e.store.getPosition('restore')?.status, 'unwinding');
+      originalDone = orderType === 'IOC';
+      const input = { requestId: 'cold-force', positionId: 'restore', expectedSessionId: e.stateView().sessionId };
+      const [first, duplicate] = await Promise.all([e.forceUnwindPosition(input, 's'), e.forceUnwindPosition(input, 's')]);
+      assert.equal(first.status, originalDone ? 'closed' : 'attention');
+      assert.equal(duplicate.status, first.status);
+      assert.ok(queries >= 2);
+      assert.deepEqual([newOrders, hedgeOrders], [0, originalDone ? 1 : 0]);
+      assert.equal(e.store.getOrder(clientOrderId)?.closedAt !== null, originalDone);
+    } finally { await e.drain(); cleanDir(dir); }
+  }
+});
+
+test('独立复核：平仓先见无均价部分成交、再见旧零终态，重开后只能按最高观察量补账', async () => {
+  const dir = tempDir(), sig = new AbortController().signal;
+  const opts = { now: () => 100_000 };
+  let e = makeStubEngine(dir, opts);
+  try {
+    const id = 'wk-u-missing-price';
+    e.store.upsertPosition({ ...auditPosition('missing-price'), status: 'unwinding' });
+    e.store.upsertOrder({ clientOrderId: id, exchangeOrderId: 'a', mode: 'live', role: 'unwind', orderType: 'IOC',
+      symbol: 'ALGOUSDT', side: 'sell', tier: 0, price: '95', qty: '4', filledQty: '0', accountedQty: '0', avgPrice: null,
+      anchorPrice: '100', targetBps: 0, status: 'new', positionId: 'missing-price', createdAt: 1, updatedAt: 1, closedAt: null });
+    const partial: LimitOrderReport = { clientOrderId: id, orderId: 'a', symbol: 'ALGOUSDT', side: 'sell', positionSide: 'BOTH',
+      quantity: '4', price: '95', filledQuantity: '0.4', averagePrice: null, status: 'partially-filled', updateTime: 30 };
+    const old: LimitOrderReport = { ...partial, filledQuantity: '0', status: 'canceled', updateTime: 10 };
+    await e.unwinder.handleAsterUnwindUpdate(partial, DEFAULT_WICK_CONFIG, sig);
+    await e.unwinder.handleAsterUnwindUpdate(old, DEFAULT_WICK_CONFIG, sig);
+    await e.drain(); e = makeStubEngine(dir, opts);
+    const observed = e.store.getOrder(id)!;
+    assert.deepEqual([observed.filledQty, observed.accountedQty, observed.closedAt, e.store.getPosition('missing-price')?.status], ['0.4','0',null,'attention']);
+    const priced: LimitOrderReport = { ...partial, status: 'canceled', averagePrice: '105', updateTime: 40 };
+    for (const r of [priced, old, priced]) await e.unwinder.handleAsterUnwindUpdate(r, DEFAULT_WICK_CONFIG, sig);
+    assert.deepEqual([e.store.getOrder(id)?.accountedQty, e.store.getOrder(id)?.accountedNotional,
+      e.store.getPosition('missing-price')?.asterCloseNotional, e.store.listHedgesForPosition('missing-price').length], ['0.4','42','42',0]);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('独立复核：接针开仓同量补价保留已结仓位与原日期，同步修正正反向净利和风控', async () => {
+  const sig = new AbortController().signal;
+  for (const direction of ['long_aster','short_aster'] as const) {
+    const dir = tempDir();
+    const store = openWickStore(dir);
+    try {
+      const p = { ...auditPosition('repriced'), direction, status: 'closed' as const,
+        asterNotional: '400', asterClosedQty: '4', asterCloseAvgPrice: '100', asterCloseNotional: '400',
+        binanceClosedQty: '4', binanceCloseAvgPrice: '100', binanceCloseNotional: '400',
+        realizedPnlUsd: '0.0000', netPnlUsd: '-0.3200', feesUsd: '0.3200', closedAt: 50 };
+      store.upsertPosition(p);
+      const side = direction === 'long_aster' ? 'buy' : 'sell';
+      const entry = { clientOrderId: 'wk-c-entry-reprice', exchangeOrderId: 'open', mode: 'live' as const, role: 'catch' as const,
+        symbol: p.symbol, side: side as 'buy'|'sell', tier: 1, price: '100', qty: '4', filledQty: '4', accountedQty: '4',
+        accountedNotional: '400', avgPrice: '100', reportAt: 20, accountedAt: 20,
+        anchorPrice: '100', targetBps: 50, status: 'filled' as const, positionId: p.id, createdAt: 1, updatedAt: 20, closedAt: 20 };
+      store.upsertOrder(entry);
+      store.upsertOrder({ ...entry, clientOrderId: 'wk-u-original', exchangeOrderId: 'exit', role: 'unwind', orderType: 'GTX', side: side === 'buy' ? 'sell' : 'buy' });
+      let changed = 0, sends = 0, halted = 0;
+      const h = new WickHedger({ store, feed: new BinanceBookFeed(), binance: makeFakeBinanceConnector({ place: async () => { sends++; throw Error('unexpected'); } }),
+        binanceBinding: BINDING, getRules: () => SAMPLE_RULES, onHaltRequired: () => { halted++; }, onAlert: () => {}, onPositionRepriced: () => { changed++; } });
+      for (const [avg,at] of [['101',40],['100',20],['101',40]] as const) {
+        await h.handleAsterFill({ ...entry, side, avgPrice: avg, tradeTime: at, receivedAt: at, reportAt: at }, DEFAULT_WICK_CONFIG, sig);
+      }
+      const result = store.getPosition(p.id)!;
+      const net = direction === 'long_aster' ? '-4.3200' : '3.6800';
+      assert.deepEqual([result.status,result.closedAt,result.asterNotional,result.feesUsd,result.netPnlUsd,changed,sends,halted],
+        ['closed',50,'404','0.3200',net,1,0,0]);
+      const stats = store.dailyClosedStats(0,'live');
+      assert.deepEqual([stats.total,stats.netPnlUsd,stats.consecutiveLosses], [1,Number(net),direction === 'long_aster' ? 1 : 0]);
+    } finally { store.close(); cleanDir(dir); }
+  }
+});
+
+test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队列和实际 SQLite 写入', async t => {
+  for (const size of [35, 50]) {
+    const dir = tempDir();
+    const symbols = Array.from({ length: size }, (_, i) => `COIN${i}USDT`);
+    const clockStart = 100_000;
+    let clock = clockStart;
+    let queueDepth = 0, peakQueue = 0, quoteWrites = 0, sqliteMs = 0;
+    let serial = Promise.resolve(), burstAt = 0, hostBurstAt = 0;
+    const terminalAt = new Set<string>();
+    const hostLatencies: number[] = [];
+    const latencies: number[] = [];
+    let fillSeenAt = 0, hostFillAt = 0, hedgeCompletedMs: number | null = null, hostHedgeMs: number | null = null;
+    const attempts = new Map<string, number>();
+    const counts: Record<string, number> = {};
+    const orders = new Map<string, LimitOrderReport>();
+    const failedIds = new Set<string>();
+    let firstFill = '', unknown = '', timedOut = '';
+    let recover = false;
+    const count = (name: string) => { counts[name] = (counts[name] ?? 0) + 1; };
+    // One signer with 2 ms service per original HTTP attempt. Concurrent callers queue on the same clock.
+    function signed<T>(action: string, call: () => T): Promise<T> {
+      count(action);
+      peakQueue = Math.max(peakQueue, ++queueDepth);
+      const response = serial.then(() => { clock += 2; return call(); }).finally(() => { queueDepth--; });
+      serial = response.then(() => {}, () => {});
+      return response;
+    }
+    const book = { bids: [['99.99', '2000']] as [string, string][], asks: [['100.01', '2000']] as [string, string][] };
+    const aster = makeFakeAsterApi({
+      allLimitRules: async () => { count('catalog'); return symbols.map(symbol => ({
+        symbol, baseAsset: symbol.slice(0, -4), status: 'TRADING', contractType: 'PERPETUAL', underlyingType: 'COIN',
+        tickSize: '0.01', minPrice: '0.01', maxPrice: '99999', quantityStep: '1', minQuantity: '1', maxQuantity: '1000000',
+        minNotional: '5', quoteAsset: 'USDT', tradable: true, supportsGtx: true, supportsHidden: false,
+        percentPriceUp: '1.1', percentPriceDown: '0.9',
+      })); },
+      tickers24h: async () => { count('tickers'); return symbols.map(symbol => ({ symbol, lastPrice: '100', quoteVolume: '10000000', count: 10000 })); },
+      premiumIndex: async () => { count('premium'); return symbols.map(symbol => ({
+        symbol, markPrice: '100', indexPrice: '100', lastFundingRate: '0', nextFundingTime: clock + 3_600_000,
+      })); },
+      depth: async symbol => { count('depth'); return { ...book, symbol, lastUpdateId: 1, venueTime: clock, receivedAt: clock }; },
+      placeLimit: async (_a, req, opts) => signed('place', () => {
+        opts.beforeSend();
+        const r: LimitOrderReport = { clientOrderId: req.clientOrderId, orderId: req.clientOrderId, symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+          price: req.price, quantity: req.quantity, averagePrice: null, filledQuantity: '0', status: 'new', updateTime: clock };
+        orders.set(req.clientOrderId, r);
+        return r;
+      }),
+      cancelOrder: async (_a, _s, cid, opts) => signed('cancel', () => {
+        opts.beforeSend();
+        const n = (attempts.get(cid) ?? 0) + 1;
+        attempts.set(cid, n);
+        if (!firstFill) firstFill = cid;
+        else if (!unknown && cid !== firstFill) unknown = cid;
+        else if (!timedOut && cid !== firstFill && cid !== unknown) timedOut = cid;
+        if (!recover && cid === unknown) { failedIds.add(cid); throw new Error('HTTP 429'); }
+        if (!recover && cid === timedOut) { failedIds.add(cid); throw new Error('ETIMEDOUT'); }
+        const prev = orders.get(cid)!;
+        const r: LimitOrderReport = { ...prev, status: 'canceled', filledQuantity: cid === firstFill ? '1' : '0',
+          averagePrice: cid === firstFill ? '99' : null, updateTime: clock };
+        if (cid === firstFill && !fillSeenAt) { fillSeenAt = clock; hostFillAt = performance.now(); }
+        orders.set(cid, r);
+        return r;
+      }),
+      queryOrder: async (_a, _s, cid) => signed('query', () => recover ? orders.get(cid) ?? null : null),
+    });
+    const binFetch: typeof fetch = async input => {
+      const url = String(input);
+      if (url.includes('exchangeInfo')) count('binCatalog');
+      if (url.includes('ticker/24hr')) count('binTickers');
+      if (url.includes('premiumIndex')) count('binPremium');
+      if (url.includes('exchangeInfo')) return Response.json({ symbols: symbols.map(symbol => ({
+        symbol, baseAsset: symbol.slice(0, -4), status: 'TRADING', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [],
+        quoteAsset: 'USDT', marginAsset: 'USDT', filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0.01' }, { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: '1', minQty: '1', maxQty: '1000000' }, { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      })) });
+      if (url.includes('ticker/24hr')) return Response.json(symbols.map(symbol => ({ symbol, lastPrice: '100', quoteVolume: '50000000' })));
+      if (url.includes('premiumIndex')) return Response.json(symbols.map(symbol => ({ symbol, markPrice: '100', lastFundingRate: '0', nextFundingTime: clock + 3_600_000 })));
+      if (url.includes('/depth')) { count('binDepth'); return Response.json(book); }
+      throw new Error('unexpected fixture URL');
+    };
+    const sig = new AbortController().signal;
+    const store = openWickStore(dir, () => clock);
+    const wsEvents = new Map<string, (event: unknown) => void>();
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock,
+      wsFactory: () => ({ readyState: 1, addEventListener: (type, fn) => { wsEvents.set(type, fn); },
+        removeEventListener: type => { wsEvents.delete(type); }, close: () => {} }),
+    });
+    const config = { ...DEFAULT_WICK_CONFIG, maxSymbols: size };
+    const loopDelay = monitorEventLoopDelay({ resolution: 1 });
+    loopDelay.enable();
+    await new Promise(resolve => setTimeout(resolve, 3));
+    const cpuStart = process.cpuUsage();
+    try {
+      const savePosition = store.upsertPosition.bind(store);
+      store.upsertPosition = pos => {
+        savePosition(pos);
+        if (hedgeCompletedMs === null && fillSeenAt && pos.binanceQty === '1') {
+          hedgeCompletedMs = clock - fillSeenAt;
+          hostHedgeMs = Math.round(performance.now() - hostFillAt);
+        }
+      };
+      const upsert = store.upsertOrder.bind(store);
+      store.upsertOrder = order => {
+        const at = performance.now(); upsert(order); sqliteMs += performance.now() - at; quoteWrites++;
+        if (burstAt && order.closedAt !== null && !terminalAt.has(order.clientOrderId)) {
+          terminalAt.add(order.clientOrderId);
+          latencies.push(clock - burstAt);
+          hostLatencies.push(performance.now() - hostBurstAt);
+        }
+      };
+      const scan = new UniverseScanner({ aster, fetchImpl: binFetch, l205Check: async () => ({ blocked: new Map() }), now: () => clock });
+      const universe = (await scan.scan(config, new Map(), sig)).active;
+      assert.equal(universe.length, size);
+      feed.setSymbols(symbols);
+      feed.start();
+      wsEvents.get('open')!({});
+      assert.equal(feed.health().connected, true);
+      const hedgeTasks: Promise<unknown>[] = [];
+      const binance = makeFakeBinanceConnector();
+      const balance = binance.accountBalance!.bind(binance);
+      binance.accountBalance = (...args) => { count('binAccount'); return balance(...args); };
+      const hedger = new WickHedger({ binance: { ...binance,
+        place: async (_b, req, opts) => {
+          opts.beforeSend(); count('binHedge');
+          return { clientOrderId: req.clientOrderId, remoteId: req.clientOrderId, symbol: req.symbol, side: req.side, quantity: req.quantity,
+            filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: clock };
+        },
+      }, binanceBinding: BINDING, feed, store, getRules: () => SAMPLE_RULES, onAlert: () => {}, onHaltRequired: reason => assert.fail(reason) });
+      const quoter = new WickQuoter({ asterAccountId: 'offline', aster, feed, store, now: () => clock,
+        onFill: f => { hedgeTasks.push(hedger.handleAsterFill(f, config, sig)); } });
+      const reconcile = (canOpenNew: boolean) => quoter.reconcileAll({ universe, config, mode: 'live', blockedSymbols: new Set(), canOpenNew, signal: sig });
+      for (const symbol of symbols) feed.ingestPayload({ s: symbol, b: '99.99', a: '100.01', T: clock });
+      await reconcile(true);
+      assert.equal(quoter.activeOrderCount(), size * 6);
+      // A scheduled rescan overlaps a whole-market 3% move and the stop sweep. No new source ticks after this burst.
+      clock += config.scanIntervalSec * 1000;
+      burstAt = clock; hostBurstAt = performance.now();
+      const rescan = scan.scan(config, quoter.getEmaBasisMap(), sig);
+      for (const symbol of symbols) {
+        feed.ingestPayload({ s: symbol, b: '96.99', a: '97.01', T: clock });
+        quoter.handleBookTick(feed.getBook(symbol)!, { ...feed.getMomentum(symbol), change1sBps: -300 }, config, 'live', true, sig);
+      }
+      wsEvents.get('close')!({});
+      assert.equal(feed.health().outageCount, 1);
+      await Promise.all([rescan, quoter.cancelAll('live', sig)]);
+      // Failures remain addressable, and a stale book cannot place any replacement.
+      assert.deepEqual(new Set(store.listActiveOrders('live').map(o => o.clientOrderId)), failedIds);
+      assert.equal(failedIds.size, 2);
+      clock += config.bookFreshnessMs + 3_000;
+      await reconcile(true);
+      assert.equal(counts.place, size * 6);
+      recover = true;
+      await quoter.reconcileStuckSlots(new Map(), sig);
+      await quoter.cancelAll('live', sig);
+      await Promise.all(hedgeTasks);
+      assert.equal(quoter.activeOrderCount(), 0);
+      assert.equal(store.listActiveOrders('live').length, 0);
+      assert.deepEqual([counts.binAccount, counts.binHedge], [1,1]);
+      assert.notEqual(hedgeCompletedMs, null);
+      assert.deepEqual([counts.binCatalog, counts.binTickers, counts.binPremium], [2, 2, 2]);
+      assert.equal(store.listActivePositions('live')[0]?.binanceQty, '1');
+      assert.equal(queueDepth, 0);
+      assert.equal(counts.place, size * 6);
+      const sorted = latencies.sort((a, b) => a - b);
+      const pct = (p: number) => sorted[Math.ceil(p * sorted.length) - 1]!;
+      hostLatencies.sort((a, b) => a - b);
+      const hostPct = (p: number) => Math.round(hostLatencies[Math.ceil(p * hostLatencies.length) - 1]!);
+      const actual = { p50: pct(.5), p95: pct(.95), p99: pct(.99), max: sorted.at(-1), peakQueue, counts };
+      // At most six requests per symbol per sweep, plus retries of the two faulted originals.
+      assert.equal(sorted.length, size * 6);
+      assert.ok(counts.cancel <= size * 6 + 8 && peakQueue <= size * 6);
+      assert.ok(pct(.99) <= (size * 6 + 6) * 2);
+      assert.equal(counts.depth, size * 2);
+      await new Promise(resolve => setTimeout(resolve, 3));
+      const cpu = process.cpuUsage(cpuStart);
+      const weight = counts.place + counts.cancel + counts.query + 2 * counts.depth + counts.catalog + 40 * counts.tickers + 10 * counts.premium;
+      t.diagnostic(JSON.stringify({ size, ...actual, asterWeight: weight, sqliteOrderWrites: quoteWrites, sqliteOrderWriteMs: Math.round(sqliteMs),
+        hedgeCompletedMs, hostHedgeMs, hostMs: [hostPct(.5), hostPct(.95), hostPct(.99), hostPct(1)], cpuMs: Math.round((cpu.user + cpu.system) / 1000), eventLoopMaxMs: Math.round(loopDelay.max / 1e6) }));
+    } finally { feed.stop(); loopDelay.disable(); store.close(); cleanDir(dir); }
   }
 });

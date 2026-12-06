@@ -16,7 +16,7 @@ const request: OrderRequest = {
   quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
 };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, replies?: { receipt?: Record<string, unknown>; history?: Record<string, unknown>; quantityStep?: string }) {
   const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
   let now = Date.UTC(2026, 11, 4);
   const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
@@ -39,12 +39,14 @@ async function fixture(t: TestContext) {
       const afterQuote = onQuote;
       onQuote = undefined;
       await afterQuote?.();
-      return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now });
+      const limits = replies?.quantityStep ? { bid: { min_qty_tick: replies.quantityStep }, ask: { min_qty_tick: replies.quantityStep } } : undefined;
+      return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now, qty_limits: limits });
     }
     if (path === '/api/orders/new/market') {
       orders.push({ cookie, wallet: headers.get('vr-connected-address'), body: JSON.parse(String(init.body)) });
-      return Response.json({ rfq_id: 'venue-order' });
+      return Response.json(replies?.receipt ?? { rfq_id: 'venue-order' });
     }
+    if (path === '/api/orders/v2' && replies?.history) return Response.json({ result: [replies.history], total: 1 });
     throw new Error(`意外的替身接口 ${path}`);
   };
   const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
@@ -69,8 +71,11 @@ async function fixture(t: TestContext) {
       now += VARIATIONAL_SAVE_INTERVAL_MS;
       return session.update({ token: newToken, llToken, revision: session.tradingView().revision });
     },
-    place({ account = binding, beforeSend = () => {} }: { account?: AccountBinding; beforeSend?: () => void } = {}) {
-      return connector.place(account, request, { signal: new AbortController().signal, beforeSend });
+    place({ account = binding, beforeSend = () => {}, quantity = request.quantity }: { account?: AccountBinding; beforeSend?: () => void; quantity?: string } = {}) {
+      return connector.place(account, { ...request, quantity }, { signal: new AbortController().signal, beforeSend });
+    },
+    queryOrderId(remoteId: string) {
+      return connector.query(binding, request, { signal: new AbortController().signal, remoteId, varOrderIdentity: { source: 'order_id', order_id: remoteId }, expectedAssetClass: 'crypto' });
     },
   };
 }
@@ -98,12 +103,72 @@ test('Variational 会话移除后，保留的账户绑定无法发送已询价�
   assert.equal(h.orders.length, 0);
 });
 
+test('Variational 的 RFQ 传输精度不能改变实际下单量', async t => {
+  const h = await fixture(t, { quantityStep: '0.000000001' });
+  for (const quantity of ['1.000000001', '1000000000000']) {
+    await assert.rejects(h.place({ quantity }), { kind: 'not-sent', message: /询价数量/ });
+  }
+  assert.deepEqual([h.quotes.length, h.orders.length], [0, 0]);
+  const accepted = await h.place({ quantity: '1.0000000100' });
+  assert.equal(h.quotes[0]?.quantity, '1.00000001');
+  assert.equal(accepted.remoteId, 'venue-order');
+  assert.equal(h.orders.length, 1);
+});
+
+test('Variational 保留仅有的受理编号，冲突的即时成交证据等待原号确认', async t => {
+  const valid = { order_id: 'original-order', underlying: 'BTC', settlement_asset: 'USDC',
+    side: 'buy', qty: '2', filled_qty: '2', execution_price: '100', status: 'filled' };
+  for (const receipt of [{ order_id: 'original-order' }, { ...valid, settlement_asset: 'USDT', instrument: { settlement_asset: 'USDC' } }]) {
+    const h = await fixture(t, { receipt, history: { ...valid, rfq_id: 'separate-rfq' } });
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], ['original-order', 'acknowledged', false, '0']);
+    const result = await h.queryOrderId(ack.remoteId);
+    assert.deepEqual([result?.remoteId, result?.status, result?.filledQuantity], ['original-order', 'filled', '2']);
+    assert.equal(h.orders.length, 1);
+  }
+});
+
 test('Variational 账户绑定版本不一致时拒绝发送', async t => {
   const h = await fixture(t);
   const account = { ...h.binding, credentialVersion: h.binding.credentialVersion + 1 };
 
   await assert.rejects(h.place({ account }), { kind: 'not-sent', message: /当前会话/ });
   assert.equal(h.orders.length, 0);
+});
+
+test('Variational 即时回执和原号查单以一致的累计数量证明成交', async t => {
+  const base = { order_id: 'quantity-evidence', underlying: 'BTC', side: 'buy', qty: '2' };
+  const replies = { receipt: { ...base } as Record<string, unknown>, history: { ...base } as Record<string, unknown> };
+  const h = await fixture(t, replies);
+  const bad: Record<string, unknown>[] = [];
+  for (const status of ['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed']) {
+    for (const fields of [{}, { filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }, { filled_qty: -1 }]) bad.push({ status, ...fields });
+  }
+  bad.push(
+    { status: 'partially-filled', filled_qty: '0' }, { status: 'partially_filled', filled_qty: '2', execution_price: '100' },
+    { status: 'expired', filled_qty: '0', executed_qty: '1' }, { status: 'cancelled', filled_qty: '1' },
+    { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
+    { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
+    { status: 'rejected', filled_qty: '1', execution_price: '100' },
+  );
+  for (const evidence of bad) {
+    replies.receipt = replies.history = { ...base, ...evidence };
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
+    await assert.rejects(h.queryOrderId(base.order_id), { kind: 'read-failed' });
+  }
+  for (const [row, filled, terminal] of [
+    [{ status: 'canceled', filled_qty: '0' }, '0', true],
+    [{ status: 'expired', filledQty: 0 }, '0', true],
+    [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', true],
+    [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', false],
+    [{ status: 'cleared', execution_price: '100' }, '2', true],
+  ] as const) {
+    replies.receipt = replies.history = { ...base, ...row };
+    for (const result of [await h.place(), await h.queryOrderId(base.order_id)]) {
+      assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.terminal], [base.order_id, filled, terminal]);
+    }
+  }
 });
 
 test('Variational 在现有发送守卫之后核对会话可用性', async t => {

@@ -12,8 +12,8 @@ import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/cod
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
-import { createRpc } from '../src/mev/rpc.ts';
-import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, settleOpen } from '../src/mev/sender.ts';
+import { createRpc, RpcError } from '../src/mev/rpc.ts';
+import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, RECEIPT_RECHECK_MS, settleOpen } from '../src/mev/sender.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall } from '../src/mev/pools.ts';
 import { callData, selector } from '../src/mev/codec.ts';
@@ -69,22 +69,27 @@ function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExec
   });
   const chain = createFakeChain({ executor: EXECUTOR, owner: OWNER, operator: OPERATOR, tokens: options.chainTokens ?? TOKENS, pools: options.pools ?? makePools(), now, profit: options.profit ?? profitable });
   const logs: string[] = [], notices: string[] = [];
+  const attempts = { signs: 0, broadcasts: 0 };
   const open = (privateKey = KEY) => {
     const store = openMevStore(join(dir, MEV_FILE));
     // 白名单已就绪：不去读默认的中间代币。
     if (!store.tokens().length) { for (const token of TOKENS) store.putToken(token, now()); store.writeState('seeded', true, now()); store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], now()); }
     const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
-    const engine = createMevEngine({ store, rpc, sendRpc: rpc, chainId: BASE_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey, now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
+    const sendRpc = { ...rpc, request: (...args: Parameters<typeof rpc.request>) => { attempts.broadcasts++; return rpc.request(...args); } };
+    const engine = createMevEngine({ store, rpc, sendRpc, chainId: BASE_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey,
+      sign: (...args) => { attempts.signs++; return signTransaction(...args); },
+      now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
     engines.add(engine);
     return { store, engine, rpc };
   };
   const first = open();
+  const close = (engine: typeof first.engine) => { engine.close(); engines.delete(engine); };
   /** 出若干个新区块（时钟每块走两秒），引擎处理一轮。 */
   const step = async (engine = first.engine, blocks = 1): Promise<void> => { clock += 2_000 * blocks; chain.advance(blocks); await engine.tick(); };
   return {
-    ...first, chain, dir, logs, notices, step, open,
+    ...first, chain, dir, logs, notices, attempts, step, open,
     advanceClock(ms: number): void { clock += ms; },
-    closeFirst(): void { first.engine.close(); engines.delete(first.engine); },
+    close, closeFirst(): void { close(first.engine); },
     /** 核对合约并走到目录就绪。 */
     async ready(engine = first.engine): Promise<void> { await engine.verify(); await step(engine); await step(engine); },
     async goLive(engine = first.engine): Promise<void> { const seen = engine.views.state(); assert.deepEqual(await engine.views.start({ confirm: OPERATOR, fault: seen.fault, haltReason: seen.haltReason }), { mode: 'live' }); },
@@ -374,6 +379,7 @@ test('短重组把前两笔改为回滚，后续成功同轮或次轮确认都�
       const receipt = s.chain.state.receipts.get(item.hash)!;
       receipt.blockHash = '0x' + (90 + item.nonce).toString(16).repeat(32);
       s.chain.state.blockHashes.set(receipt.block, receipt.blockHash);
+      s.chain.state.transactions.get(item.hash)!.blockHash = receipt.blockHash;
       receipt.status = 'reverted';
     }
     if (split) {
@@ -517,6 +523,7 @@ test('已有新版日报表后回退旧版：午夜前再次升级照报原日�
     // 再次回退期间旧程序补了一笔同日成交。此前已投递的日报需要更正。
     if (!previouslyReported) oldDate(nextDay);
     s.chain.state.receipts.set(extra, { ...receipt, status: 'reverted' });
+    s.chain.state.transactions.set(extra, { ...s.chain.state.transactions.get(first.hash)!, hash: extra, nonce: '0x1' });
     s.chain.state.nonce = 2;
     oldSettlement(extra, 'reverted');
     const corrected = s.open();
@@ -555,6 +562,7 @@ test('回退旧版结算观察回执：同高度同状态也要最终证明，�
     assert.equal(restored.store.settledSince(0).success, 0);
     receipt.status = 'reverted'; receipt.l1Fee = 9n; receipt.blockHash = '0x' + 'ad'.repeat(32);
     s.chain.state.blockHashes.set(receipt.block, receipt.blockHash);
+    s.chain.state.transactions.get(tx.hash)!.blockHash = receipt.blockHash;
     s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
     await s.step(restored.engine);
     const verified = restored.store.recentTxs(1)[0]!;
@@ -677,6 +685,242 @@ test('节点拒绝发送：记为结果不明并等过期；连续拒绝到上�
   assert.equal(s.engine.isLive(), false);
   assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝发送/);
   assert.ok(s.notices.some(text => text.includes('已停止实盘')));
+});
+
+test('MEV 恢复矩阵：过期熔断后重新确认，时钟回拨也只数新会话；旧哈希继续核对', async t => {
+  const s = setup(t);
+  await s.ready();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  await s.goLive();
+  s.chain.state.send = 'drop';
+  await s.step();
+  for (let i = 0; i < 3; i++) await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.match(s.engine.views.state().haltReason ?? '', /3 笔交易过期/);
+  assert.equal(s.notices.filter(text => text.includes('已停止实盘')).length, 1);
+  const previous = s.store.openTxs();
+  assert.deepEqual(previous.map(tx => tx.status), ['expired', 'expired', 'expired']);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+
+  s.advanceClock(-120_000);
+  await s.goLive();
+  s.chain.state.send = 'accept';
+  await s.step();
+  assert.deepEqual(s.attempts, { signs: 4, broadcasts: 4 });
+  assert.equal(s.store.openTxs().length, 4);
+  assert.equal(s.engine.views.state().today.reservedEth, Number(s.store.openTxs().reduce((max, tx) => tx.worstCostWei > max ? tx.worstCostWei : max, 0n)) / 1e18);
+  s.closeFirst();
+  const again = s.open();
+  assert.equal(again.engine.isLive(), false);
+  assert.equal(again.store.openTxs().length, 4);
+  s.chain.mine(previous[0]!.hash, 'reverted');
+  await s.step(again.engine);
+  assert.deepEqual(again.store.txTotals(), { replaced: 3, reverted: 1 });
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  assert.deepEqual(s.attempts, { signs: 4, broadcasts: 4 });
+});
+
+test('MEV 恢复矩阵：定期核对连续两次读不到仍重试，成功清零；连续第三次停，恢复后保持观察', async t => {
+  const s = setup(t, { profit: () => null });
+  await s.ready(); await s.goLive();
+  const verification = () => s.engine.views.state().verification;
+  async function untilDue() {
+    const at = verification().checkedAt;
+    while (s.engine.views.state().checkedAt - at + 52_000 < REVERIFY_MS) {
+      s.advanceClock(50_000); await s.step();
+    }
+    s.chain.state.failCall = true;
+    s.advanceClock(50_000); await s.step();
+    assert.equal(verification().checkedAt, at);
+    assert.equal(s.engine.isLive(), true);
+    await s.step();
+    assert.equal(verification().checkedAt, at);
+    assert.equal(s.engine.isLive(), true);
+  }
+  await untilDue();
+  s.chain.state.failCall = false;
+  await s.step();
+  assert.equal(verification().ok, true);
+  await untilDue();
+  await s.step();
+  assert.equal(verification().ok, false);
+  assert.equal(s.engine.isLive(), false);
+  s.chain.state.failCall = false;
+  s.advanceClock(60_000); await s.step();
+  assert.equal(verification().ok, true);
+  assert.equal(s.engine.isLive(), false);
+  assert.equal(s.notices.filter(text => text.includes('已停止实盘')).length, 1);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.openTxs(), []);
+});
+
+for (const action of ['移出路径代币', '停止后重新开始'] as const) test(`MEV 恢复矩阵：估费途中${action}，旧报价不签名、不发送`, async t => {
+  const pools = makePools(true).filter((_, i) => i !== 1);
+  const s = setup(t, { pools });
+  await s.ready(); await s.goLive();
+  let started!: () => void, release!: () => void;
+  const arrived = new Promise<void>(resolve => { started = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (...args) => {
+    const result = await batch(...args);
+    if (args[0].some(call => call.method === 'eth_estimateGas')) {
+      started(); await resume;
+    }
+    return result;
+  };
+  s.advanceClock(31_000);
+  const tick = s.step();
+  await arrived;
+  if (action === '移出路径代币') {
+    await s.engine.views.tokens({ action: 'remove', address: AERO });
+  } else {
+    s.engine.views.stop(s.engine.currentLiveSession()!);
+    await s.goLive();
+  }
+  release(); await tick;
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.txTotals(), {});
+  if (action === '移出路径代币') {
+    assert.ok(s.engine.views.state().opportunities.some(o => o.reason?.includes('已移出白名单')));
+  } else {
+    await s.step();
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  }
+});
+
+for (const [stage, key, value] of [
+  ['报价', 'maxNotionalUsd', 100],
+  ['估费', 'maxNotionalUsd', 100],
+  ['估费', 'minDepthUsd', 100_000_000],
+  ['估费', 'maxNotionalUsd', DEFAULT_SETTINGS.maxNotionalUsd],
+] as const) test(`MEV 恢复矩阵：${stage}期间保存 ${key}=${value} 后按当前风控签发`, async t => {
+  const s = setup(t, { profit: call => call.amountIn / 50n });
+  const previous = { ...DEFAULT_SETTINGS, tipShare: 0 };
+  s.engine.views.settings({ settings: previous });
+  await s.ready(); await s.goLive();
+  const next = { ...previous, [key]: value };
+  let saved = false;
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (calls, timeout) => {
+    const results = await batch(calls, timeout);
+    if (!saved && calls.some(call => stage === '估费' ? call.method === 'eth_estimateGas'
+      : call.method === 'eth_call' && (call.params[0] as { to?: string }).to === EXECUTOR)) {
+      saved = true;
+      s.engine.views.settings({ settings: next });
+    }
+    return results;
+  };
+  await s.step();
+  assert.equal(saved, true);
+  if (previous[key] === value) {
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 }, '重复保存相同参数仍可发本块报价');
+    return;
+  }
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.openTxs(), []);
+
+  await s.step();
+  if (key === 'minDepthUsd') {
+    assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 }, '新深度门槛筛掉全部旧路径');
+    return;
+  }
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  const [tx] = s.store.openTxs();
+  const amount = new AbiReader('0x' + Transaction.from(tx!.raw).data.slice(10)).uint(32);
+  const price = s.engine.views.state().tokens.find(token => token.address === tx!.start)!.priceUsd!;
+  assert.ok(amount > 0n && amount <= BigInt(Math.floor(value / price * 10 ** decimalsOf(tx!.start))));
+  s.closeFirst();
+  const reopened = s.open();
+  assert.equal(reopened.engine.isLive(), false);
+  assert.equal(reopened.engine.views.state().settings.maxNotionalUsd, value);
+  assert.equal(reopened.store.openTxs()[0]?.hash, tx!.hash);
+});
+
+test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最高费用；nonce 落后时保留预留并拒发', async t => {
+  const s = setup(t);
+  await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  const at = Date.UTC(2026, 10, 25, 10);
+  const oldFees = [{ cap: 160_000_000n, tip: 1n }, { cap: 90_000_000n, tip: 80_000_000n }];
+  for (const [index, fee] of oldFees.entries()) {
+    const hash = '0x' + String(index + 1).repeat(64);
+    s.store.recordTx({ ...walletTx(KEY, 0, at), hash, maxFeePerGas: fee.cap, maxPriorityFeePerGas: fee.tip });
+    s.store.setTxStatus(hash, 'expired');
+  }
+  await s.goLive();
+  const request = s.rpc.request;
+  s.rpc.request = (method, ...args) => {
+    if (method === 'eth_sendRawTransaction') throw new RpcError(-32000, 'replacement transaction underpriced', null);
+    return request(method, ...args);
+  };
+  await s.step();
+  const rejected = s.store.openTxs().find(tx => tx.status === 'unknown')!;
+  assert.match(rejected.error ?? '', /underpriced/);
+  assert.ok(rejected.maxFeePerGas < oldFees[0].cap);
+  s.closeFirst();
+  const again = s.open();
+  await s.ready(again.engine); await s.goLive(again.engine);
+  await s.step(again.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  const replacement = again.store.openTxs().find(tx => tx.status === 'sent')!;
+  assert.equal(replacement.nonce, 0);
+  assert.equal(replacement.maxFeePerGas, oldFees[0].cap * 5n / 4n + 1n);
+  assert.equal(replacement.maxPriorityFeePerGas, oldFees[1].tip * 5n / 4n + 1n);
+  assert.ok(again.engine.views.state().today.reservedEth > 0);
+  again.engine.views.stop();
+  s.chain.mine(replacement.hash, 'success'); await s.step(again.engine);
+  assert.deepEqual(again.store.txTotals(), { replaced: 3, success: 1 });
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  s.chain.state.nonce = 0;
+  await s.goLive(again.engine); s.advanceClock(31_000); await s.step(again.engine);
+  assert.deepEqual(s.attempts, { signs: 2, broadcasts: 2 });
+  assert.ok(again.engine.views.state().opportunities.some(o => o.reason?.includes('nonce 落后')));
+  s.chain.state.nonce = 1; await s.step(again.engine);
+  assert.equal(again.store.openTxs()[0]?.nonce, 1);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+});
+
+test('MEV 恢复矩阵：旧会话发送的迟到拒收仍落原行，不消耗新会话的连续拒收次数', async t => {
+  const s = setup(t);
+  await s.ready(); await s.goLive();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  const request = s.rpc.request;
+  let entered!: () => void, release!: () => void;
+  const sent = new Promise<void>(resolve => { entered = resolve; });
+  const reply = new Promise<void>(resolve => { release = resolve; });
+  s.rpc.request = async (method, ...args) => {
+    if (method !== 'eth_sendRawTransaction') return request(method, ...args);
+    entered(); await reply;
+    throw new RpcError(-32000, 'mock rejection', null);
+  };
+  const pending = s.step();
+  await sent;
+  const [old] = s.store.openTxs();
+  assert.equal(old?.status, 'recorded');
+  s.engine.views.stop(s.engine.currentLiveSession()!); await s.goLive();
+  release(); await pending;
+  assert.equal(s.store.openTxs()[0]?.status, 'unknown');
+  for (let i = 0; i < 2; i++) await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.equal(s.engine.isLive(), true);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+  await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝/);
+});
+
+test('MEV 广播回显错号或 unknown transaction 时保留原哈希核对，明确 already known 才记为已发送', async t => {
+  for (const result of ['mismatch', 'unknown transaction', 'already known']) {
+    const s = setup(t);
+    await s.ready(); await s.goLive();
+    const request = s.rpc.request;
+    s.rpc.request = async (method, ...args) => {
+      if (method !== 'eth_sendRawTransaction') return request(method, ...args);
+      if (result === 'mismatch') return '0x' + '22'.repeat(32);
+      throw new RpcError(-32000, result, null);
+    };
+    await s.step(); await s.step();
+    const [tx] = s.store.openTxs();
+    assert.equal(tx?.status, result === 'already known' ? 'sent' : 'unknown');
+    assert.notEqual(tx?.hash, '0x' + '22'.repeat(32));
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  }
 });
 
 test('久远的过期交易不再抬高加价的底', async t => {
@@ -858,11 +1102,16 @@ test('nonce 被不属于本模块的交易占用：核对几轮后记为丢失�
   await s.step();
   const [tx] = s.store.openTxs();
   assert.ok(tx);
-  s.chain.state.nonce++;
+  const foreignHash = '0x' + 'fa'.repeat(32);
+  s.chain.mine(foreignHash, 'success');
   for (let i = 0; i < MISSING_LIMIT - 1; i++) { await s.step(); assert.equal(s.engine.isLive(), true, '回执可能只是滞后，先不下结论'); }
   await s.step();
   assert.equal(s.engine.isLive(), false);
-  assert.equal(s.store.recentTxs(10).find(entry => entry.hash === tx!.hash)!.status, 'lost');
+  const lost = s.store.recentTxs(10).find(entry => entry.hash === tx.hash)!;
+  assert.equal(lost.status, 'lost');
+  assert.equal(lost.blockHash, s.chain.state.transactions.get(foreignHash)!.blockHash);
+  assert.ok(lost.error?.includes(foreignHash));
+  assert.equal(s.engine.views.state().today.reservedEth, 0);
   assert.match(s.engine.views.state().fault ?? '', /nonce 0 被不属于本模块的交易占用/);
   assert.equal(sends(s.chain), 1);
   s.closeFirst();
@@ -872,6 +1121,457 @@ test('nonce 被不属于本模块的交易占用：核对几轮后记为丢失�
   await s.ready(again.engine);
   await s.goLive(again.engine);
   assert.equal(again.engine.views.state().fault, null, '用户确认开始后清掉故障记录');
+  s.chain.state.nonce = tx.nonce; await s.step(again.engine);
+  assert.equal(sends(s.chain), 1, '落后节点不能让已证实的外部占号再被签发');
+  s.chain.state.nonce++; await s.step(again.engine);
+  assert.equal(again.store.openTxs()[0]?.nonce, tx.nonce + 1);
+});
+
+test('最终区块已有原哈希但回执迟到：保留同 nonce 预留，冷重启后低频查原号并按完整费用结算', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, reserved = s.engine.views.state().today.reservedEth;
+  s.chain.mine(tx.hash, 'success', { profit: 713n });
+  const receipt = s.chain.state.receipts.get(tx.hash)!;
+  s.chain.state.receipts.delete(tx.hash);
+  for (let i = 0; i < MISSING_LIMIT; i++) await s.step();
+  assert.ok(s.chain.state.calls.includes('eth_getTransactionByHash'));
+  const reads = () => s.chain.state.calls.filter(method => method === 'eth_getTransactionReceipt').length;
+  const before = reads();
+  assert.equal(s.store.openTxs()[0]?.hash, tx.hash);
+  assert.equal(s.engine.views.state().fault, null);
+  assert.equal(s.engine.views.state().today.reservedEth, reserved);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  s.closeFirst();
+  const again = s.open();
+  await s.ready(again.engine);
+  assert.equal(reads(), before);
+  assert.equal(again.engine.views.state().today.reservedEth, reserved);
+  s.chain.state.receipts.set(tx.hash, { ...receipt, l1Fee: null });
+  await s.step(again.engine, Math.ceil(RECEIPT_RECHECK_MS / 2_000));
+  assert.equal(again.store.openTxs()[0]?.receiptStatus, 'success');
+  assert.equal(again.engine.views.state().today.reservedEth, reserved);
+  s.chain.state.receipts.set(tx.hash, receipt);
+  await s.step(again.engine); await s.step(again.engine);
+  assert.equal(again.store.openTxs().length, 0);
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.deepEqual([...again.store.settledSince(0).profits.values()], [713n]);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+});
+
+test('占号交易的 RPC 缺失、错号、错块或错误发送者均保留预算，证据补齐后才处理真实替换', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, reserved = s.engine.views.state().today.reservedEth;
+  s.chain.state.nonce = 1; // 尚无任何可核对的区块交易。
+  let at = tx.createdAt;
+  const check = () => settleOpen(s.rpc, s.store, OPERATOR, at += RECEIPT_RECHECK_MS);
+  const pending = () => {
+    assert.equal(s.store.openTxs()[0]?.hash, tx.hash); assert.equal(s.engine.views.state().today.reservedEth, reserved);
+    assert.equal(s.store.settledSince(0).feeWei, 0n);
+  };
+  for (let i = 0; i < MISSING_LIMIT + 1; i++) { assert.equal((await check()).fault, null); pending(); }
+  const foreign = '0x' + 'ef'.repeat(32);
+  s.chain.state.nonce = 0; s.chain.mine(foreign, 'success'); s.chain.advance();
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (calls, timeout) => calls[0]?.method === 'eth_getTransactionByHash'
+    ? calls.map(() => ({ ok: true, result: s.chain.state.transactions.get(foreign) })) : batch(calls, timeout);
+  assert.equal((await check()).fault, null); pending();
+  s.rpc.batch = batch;
+  let brokenReceiptReads = 0;
+  s.rpc.batch = async (calls, timeout) => {
+    const results = await batch(calls, timeout);
+    const index = calls.findIndex(call => call.method === 'eth_getTransactionReceipt');
+    if (index >= 0) { brokenReceiptReads++; results[index] = { ok: true, result: { transactionHash: foreign } }; }
+    return results;
+  };
+  await assert.rejects(check(), /交易哈希对不上/); pending();
+  await settleOpen(s.rpc, s.store, OPERATOR, at + 2_000);
+  assert.equal(brokenReceiptReads, 1, '回执格式异常也沿用低频重试时间');
+  s.rpc.batch = batch;
+  const request = s.rpc.request;
+  for (const mode of ['archive-error', 'wrong-block', 'wrong-nonce', 'wrong-from', 'conflicting-hash']) {
+    s.rpc.request = async (method, params, timeout) => {
+      if (mode === 'archive-error' && method === 'eth_getTransactionCount') throw new Error('历史状态不可用');
+      const raw = await request(method, params, timeout);
+      if (method !== 'eth_getBlockByNumber' || params[1] !== true) return raw;
+      const block = raw as { transactions: Record<string, unknown>[] };
+      const included = block.transactions[0]!;
+      if (mode === 'wrong-block') included.blockHash = '0x' + '01'.repeat(32);
+      if (mode === 'wrong-nonce') included.nonce = '0x1';
+      if (mode === 'wrong-from') included.from = OWNER;
+      if (mode === 'conflicting-hash') included.hash = '0x' + 'ab'.repeat(32);
+      return block;
+    };
+    assert.equal((await check()).fault, null, mode); pending();
+  }
+  s.rpc.request = request;
+  assert.ok((await check()).fault?.includes(foreign));
+  assert.equal(s.store.openTxs().length, 0);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+});
+
+test('区块中占号的是库内早期替换单：恢复该原号等待回执，同 nonce 只结清一次', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, winner = walletTx(KEY, tx.nonce, tx.createdAt);
+  s.store.recordTx(winner); s.store.settleTx(winner.hash, 'replaced', winner.createdAt);
+  s.chain.mine(winner.hash, 'reverted');
+  const receipt = s.chain.state.receipts.get(winner.hash)!;
+  s.chain.state.receipts.delete(winner.hash);
+  for (let i = 0; i < MISSING_LIMIT; i++) await s.step();
+  assert.deepEqual(new Set(s.store.openTxs().map(row => row.hash)), new Set([tx.hash, winner.hash]));
+  assert.equal(s.engine.views.state().fault, null);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  s.closeFirst(); const again = s.open();
+  s.chain.state.receipts.set(winner.hash, receipt);
+  await s.ready(again.engine);
+  assert.equal(again.store.recentTxs(2).find(row => row.hash === winner.hash)?.status, 'reverted');
+  assert.deepEqual(again.store.txTotals(), { replaced: 1, reverted: 1 });
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+});
+
+for (const depth of [1, 37]) for (const origin of ['原单回执', '旧版成交', '外部占号', '旧版占号'] as const) {
+  test(`最终锚祖先：${depth} 块之外的${origin}来自旧分叉时，SQLite 保留预留并在恢复后结清`, async t => {
+    const s = setup(t), height = s.chain.state.block, tag = '0x' + height.toString(16);
+    const at = s.chain.state.timestamp * 1000, forkHash = '0x' + 'ab'.repeat(32);
+    const tx = { ...walletTx(KEY, 0, at), worstCostWei: 10n ** 16n };
+    const own = origin === '原单回执' || origin === '旧版成交';
+    const winner = own ? tx.hash : '0x' + 'fe'.repeat(32);
+    s.store.recordTx(tx); s.chain.mine(winner, 'reverted'); s.chain.advance(depth);
+    s.chain.state.historyStorage = false; // 连续父块路径必须有界且能跨进程续读。
+    const receipt = s.chain.state.receipts.get(winner)!;
+    const fee = receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!;
+    if (origin === '旧版成交') s.store.settleTx(tx.hash, 'reverted', at, { block: height, blockHash: forkHash, feeWei: fee });
+    if (origin === '旧版占号') s.store.settleTx(tx.hash, 'lost', at, { block: height, blockHash: forkHash, error: '旧节点按高度判断占号' });
+    s.closeFirst();
+    const db = new DatabaseSync(join(s.dir, MEV_FILE));
+    db.prepare('UPDATE transactions SET ancestor_hash=NULL WHERE hash=?').run(tx.hash);
+    db.close();
+    let session = s.open(), fork = true, hideMembership = false, clock = at, headerReads = 0;
+    const calls: string[] = [];
+    // 最终标签与其父链保持一致。历史副本返回同高度另一分叉的块、交易列表和回执，互相也吻合。
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      const queries: { id: number; method: string; params: unknown[] }[] = Array.isArray(body) ? body : [body];
+      calls.push(...queries.map(q => q.method));
+      headerReads += queries.filter(q => q.method === 'eth_getBlockByNumber' && q.params[0] !== 'finalized' && q.params[1] === false).length;
+      const response = await s.chain.fetchImpl(url, init), replies = await response.json();
+      for (const reply of Array.isArray(replies) ? replies : [replies]) {
+        const q = queries.find(item => item.id === reply.id)!;
+        if (hideMembership && q.method === 'eth_getBlockByNumber' && q.params[0] === tag) reply.result.transactions = [];
+        if (!fork || !reply.result) continue;
+        if (q.method === 'eth_getBlockByNumber' && q.params[0] === tag) {
+          reply.result.hash = forkHash;
+          if (q.params[1]) for (const included of reply.result.transactions) included.blockHash = forkHash;
+        }
+        if (q.method === 'eth_getTransactionReceipt' || q.method === 'eth_getTransactionByHash') reply.result.blockHash = forkHash;
+      }
+      return Response.json(replies);
+    } });
+    async function poll() {
+      headerReads = 0;
+      const result = await settleOpen(rpc, session.store, OPERATOR, clock += RECEIPT_RECHECK_MS);
+      assert.ok(headerReads <= 20, '每次只增加一批祖先头，另有回执、占号和锚的复读');
+      return result;
+    }
+    for (let i = 0; i < MISSING_LIMIT + 4; i++) {
+      assert.equal(session.engine.views.state().today.reservedEth, 0.01);
+      assert.equal((await poll()).fault, null);
+      assert.equal(session.store.settledSince(0).feeWei, 0n);
+    }
+    if (depth > 16) {
+      const progress = session.store.proofProgress(tx.hash, own ? 'receipt' : 'occupant', height).ancestry;
+      assert.ok(progress && progress.height < height + depth - 16 && progress.height > height);
+    }
+    s.close(session.engine); session = s.open();
+    assert.equal(session.engine.views.state().today.reservedEth, 0.01);
+    fork = false;
+    if (own) {
+      hideMembership = true; await poll(); hideMembership = false;
+      assert.equal(session.engine.views.state().today.reservedEth, 0.01, '只有正确块哈希、区块交易列表缺原号时仍保留预算');
+    }
+    for (let i = 0; i < 4 && session.store.openTxs().length; i++) await poll();
+    assert.equal(session.store.recentTxs(1)[0]?.status, own ? 'reverted' : 'lost');
+    assert.equal(session.store.recentTxs(1)[0]?.blockHash, receipt.blockHash);
+    assert.equal(session.engine.views.state().today.reservedEth, 0);
+    assert.equal(session.store.settledSince(0).feeWei, own ? fee : 0n);
+    assert.ok(!calls.includes('eth_call'), '部署代码不符时不能使用历史合约');
+    assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  });
+}
+
+for (const changeHeight of [false, true]) test(`最终锚双目标：${changeHeight ? '旧游标升级后原回执换高度' : '原回执持续在孤块'}，重启仍能结清较低的真实占号`, async t => {
+  const s = setup(t), at = s.chain.state.timestamp * 1000, winnerHeight = s.chain.state.block;
+  const tx = { ...walletTx(KEY, 0, at), worstCostWei: 10n ** 16n };
+  const winner = '0x' + 'ea'.repeat(32);
+  s.store.recordTx(tx); s.chain.mine(winner, 'reverted'); s.chain.advance(60);
+  s.chain.state.historyStorage = !changeHeight;
+  const winnerReceipt = s.chain.state.receipts.get(winner)!;
+  const final = s.chain.state.block, tag = (n: number) => '0x' + n.toString(16);
+  let staleHeight = winnerHeight + 23;
+  function publishStaleReceipt(height: number) {
+    staleHeight = height;
+    const blockHash = '0x' + 'ab'.repeat(30) + height.toString(16).padStart(4, '0');
+    s.chain.state.receipts.set(tx.hash, { ...winnerReceipt, block: height, blockHash });
+    s.chain.state.transactions.set(tx.hash, { hash: tx.hash, from: OPERATOR, nonce: '0x0', blockNumber: tag(height), blockHash });
+  }
+  publishStaleReceipt(staleHeight);
+  s.closeFirst();
+  if (changeHeight) {
+    // 5a8e33c6 在上一批已从 1060 连到 1044，旧列没有记录这条路径用于查哪种证据。
+    const header = async (height: number) => await s.rpc.request('eth_getBlockByNumber', [tag(height), false]) as { hash: string; parentHash: string };
+    const root = await header(final), checkpoint = await header(final - 16);
+    const old = new DatabaseSync(join(s.dir, MEV_FILE));
+    old.prepare('UPDATE transactions SET ancestor_progress=? WHERE hash=?').run(JSON.stringify({ at,
+      ancestry: { target: staleHeight, root: final, rootHash: root.hash, height: final - 16, hash: checkpoint.hash, parentHash: checkpoint.parentHash } }), tx.hash);
+    old.close();
+  }
+  let session = s.open(), fullReads = 0, changed = false, reopened = false;
+  const batches: number[][] = [], jumps: number[] = [];
+  const rpc = {
+    request: async (...args: Parameters<typeof s.rpc.request>) => {
+      const [method, params] = args;
+      if (method === 'eth_getBlockByNumber' && params[0] === tag(winnerHeight) && params[1] === true) fullReads++;
+      if (method === 'eth_call') jumps.push(Number(BigInt((params[0] as { data: string }).data)));
+      return s.rpc.request(...args);
+    },
+    batch: async (...args: Parameters<typeof s.rpc.batch>) => {
+      const [calls] = args, replies = await s.rpc.batch(...args);
+      if (calls.every(q => q.method === 'eth_getBlockByNumber')) batches.push(calls.map(q => Number(BigInt(String(q.params[0])))));
+      // 回执索引及它读取的历史块均来自孤块；沿最终头查到的真实祖先和占号块仍然可读。
+      if (calls[0]?.method === 'eth_getTransactionCount') {
+        const index = calls.findIndex(q => q.method === 'eth_getBlockByNumber' && q.params[0] === tag(staleHeight)), reply = replies[index];
+        if (reply?.ok) reply.result = { ...reply.result as object, hash: s.chain.state.receipts.get(tx.hash)!.blockHash, transactions: [tx.hash] };
+      }
+      return replies;
+    },
+  };
+  for (let poll = 1; poll <= 32 && session.store.openTxs().length; poll++) {
+    const before = batches.length, callsBefore = jumps.length, fullBefore = fullReads;
+    assert.equal(session.engine.views.state().today.reservedEth, 0.01);
+    assert.equal(session.store.settledSince(0).feeWei, 0n);
+    await settleOpen(rpc, session.store, OPERATOR, at + poll * RECEIPT_RECHECK_MS);
+    assert.ok(batches.length - before <= 1 && (batches[before]?.length ?? 0) <= 16);
+    assert.ok(jumps.length - callsBefore <= 1, '60 块内只需对一个深目标读取历史哈希');
+    if (poll === 1 && changeHeight) assert.equal(batches[0][0], final - 17, '旧库中相同目标的半程游标应续读');
+    if (poll === 2) {
+      s.close(session.engine); session = s.open();
+    }
+    if (changeHeight && !changed && fullReads > fullBefore && batches[before]?.[0] === final - 1) {
+      const receipt = session.store.proofProgress(tx.hash, 'receipt', staleHeight);
+      const occupant = session.store.proofProgress(tx.hash, 'occupant', winnerHeight);
+      assert.equal(receipt.ancestry?.target, staleHeight);
+      assert.equal(occupant.ancestry?.height, final - 16);
+      publishStaleReceipt(staleHeight + 1); changed = true;
+      s.close(session.engine); session = s.open();
+      assert.deepEqual(session.store.proofProgress(tx.hash, 'occupant', winnerHeight), occupant);
+      assert.deepEqual(session.store.proofProgress(tx.hash, 'receipt', staleHeight), { at: receipt.at });
+    } else if (changed && !reopened) {
+      assert.equal(session.store.proofProgress(tx.hash, 'receipt', staleHeight).ancestry?.target, staleHeight);
+      assert.equal(session.store.proofProgress(tx.hash, 'occupant', winnerHeight).ancestry?.height, final - 16);
+      reopened = true;
+    }
+  }
+  const row = session.store.recentTxs(1)[0];
+  assert.equal(row.status, 'lost', '孤块仍可见时也应查证实际占号');
+  assert.equal(row.block, winnerHeight); assert.equal(row.blockHash, winnerReceipt.blockHash);
+  assert.match(row.error!, new RegExp(winner));
+  assert.equal(session.store.settledSince(0).feeWei, 0n);
+  assert.equal(session.engine.views.state().today.reservedEth, 0);
+  assert.ok(fullReads > 0 && s.chain.state.receipts.has(tx.hash));
+  if (changeHeight) assert.ok(changed && reopened);
+  else assert.ok(jumps.includes(staleHeight) && jumps.includes(winnerHeight));
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+});
+
+test('同钱包 A→B→A：旧代次原号上链时保留新组预留，费用齐全后只按旧行入账', async t => {
+  const s = setup(t), at = s.chain.state.timestamp * 1000;
+  const original = walletTx(KEY, 0, at);
+  s.store.recordTx(original); s.closeFirst();
+  const other = s.open('0x' + '33'.repeat(32)); s.close(other.engine);
+  let current = s.open();
+  const different = signTransaction({ chainId: BASE_CHAIN_ID, nonce: 0n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
+  current.store.recordTx({ ...original, ...different, worstCostWei: 168_000n });
+  s.chain.mine(original.hash, 'reverted'); s.chain.advance();
+  const receipt = s.chain.state.receipts.get(original.hash)!;
+  s.chain.state.receipts.delete(original.hash);
+  let clock = at;
+  const poll = () => settleOpen(current.rpc, current.store, OPERATOR, clock += RECEIPT_RECHECK_MS);
+  for (let i = 0; i <= MISSING_LIMIT; i++) assert.equal((await poll()).fault, null);
+  assert.equal(current.store.knownOccupant(original.hash, 0)?.current, false);
+  assert.deepEqual(new Set(current.store.openTxs().map(row => row.hash)), new Set([different.hash, original.hash]));
+  const reserved = current.engine.views.state().today.reservedEth;
+  assert.ok(reserved > 0);
+  s.chain.state.receipts.set(original.hash, { ...receipt, l1Fee: null });
+  await poll();
+  assert.equal(current.engine.views.state().today.reservedEth, reserved);
+  s.close(current.engine); current = s.open();
+  s.chain.state.receipts.set(original.hash, receipt);
+  assert.equal((await poll()).fault, null);
+  await poll();
+  assert.equal(current.store.knownOccupant(original.hash, 0)?.current, false);
+  assert.equal(current.store.knownOccupant(original.hash, 0)?.tx.status, 'reverted');
+  assert.equal(current.store.knownOccupant(different.hash, 0)?.tx.status, 'replaced');
+  assert.equal(current.store.revertRuns().peak, 0);
+  assert.equal(current.store.maxMinedNonce(), 0);
+  assert.equal(current.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.equal(current.engine.views.state().today.reservedEth, 0);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+});
+
+test('逐块核对归档原号与孤块回执：缺 L1 时其他 nonce、池状态和日报仍推进，补费只结清一次', async t => {
+  const s = setup(t);
+  s.advanceClock(12 * 3_600_000 - 20_000); s.chain.advance(0);
+  const at = s.chain.state.timestamp * 1000, height = s.chain.state.block;
+  const earlier = walletTx(KEY, 0, at), original = walletTx(KEY, 1, at), later = walletTx(KEY, 2, at);
+  s.store.recordTx(original); s.closeFirst();
+  s.close(s.open('0x' + '33'.repeat(32)).engine);
+  const current = s.open(), { engine, store, rpc } = current;
+  const replacement = signTransaction({ chainId: BASE_CHAIN_ID, nonce: 1n, maxPriorityFeePerGas: 2n, maxFeePerGas: 8n, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: '0x' }, KEY);
+  store.recordTx({ ...original, ...replacement, worstCostWei: 10n ** 16n });
+  s.chain.mine(earlier.hash, 'success', { profit: 9n });
+  s.chain.mine(original.hash, 'reverted', { l1Fee: null });
+  s.chain.mine(later.hash, 'success', { gasUsed: 21_000n, gasPrice: 1n, l1Fee: 0n }); s.chain.advance(60);
+  await engine.verify();
+  for (let i = 0; i < MISSING_LIMIT; i++) await s.step(engine);
+  assert.equal(store.knownOccupant(original.hash, 1)?.tx.status, 'unknown', '最终块占号应恢复旧代次的真实原号');
+
+  const staleHeight = height + 23, staleTag = '0x' + staleHeight.toString(16), fork = '0x' + 'bc'.repeat(32);
+  const oldReceipt = s.chain.state.receipts.get(original.hash)!;
+  s.chain.state.receipts.set(replacement.hash, { ...oldReceipt, block: staleHeight, blockHash: fork, status: 'success', l1Fee: 42n });
+  s.chain.state.transactions.set(replacement.hash, { hash: replacement.hash, from: OPERATOR, nonce: '0x1', blockNumber: staleTag, blockHash: fork });
+  const batch = rpc.batch;
+  rpc.batch = async (calls, timeout) => {
+    const replies = await batch(calls, timeout);
+    if (calls[0]?.method === 'eth_getTransactionCount') {
+      const row = replies[calls.findIndex(q => q.method === 'eth_getBlockByNumber' && q.params[0] === staleTag)];
+      if (row?.ok) row.result = { ...row.result as object, hash: fork, transactions: [replacement.hash] };
+    }
+    return replies;
+  };
+  store.recordTx(earlier); store.recordTx(later);
+  s.advanceClock(RECEIPT_RECHECK_MS); // 越过 UTC 午夜，两笔同 nonce 候选均到期。
+  const reports = () => s.notices.filter(text => text.includes('日汇总'));
+  for (let i = 0; i < 6; i++) {
+    await s.step(engine);
+    assert.ok(engine.views.state().directory.usable > 0, '这一块的池状态应已刷新');
+    assert.equal(store.knownOccupant(original.hash, 1)?.current, false);
+    assert.equal(store.openTxs().filter(tx => tx.nonce === 1).length, 2);
+  }
+  const earlierReceipt = s.chain.state.receipts.get(earlier.hash)!;
+  const earlierFee = earlierReceipt.gasUsed * earlierReceipt.gasPrice + earlierReceipt.l1Fee!;
+  assert.equal(store.knownOccupant(earlier.hash, 0)?.tx.status, 'success');
+  const waiting = store.knownOccupant(later.hash, 2)!.tx;
+  assert.equal(waiting.receiptStatus, 'success'); assert.equal(waiting.feeWei, 21_000n);
+  assert.equal(waiting.settledAt, null, '较高 nonce 继续核对回执，并按原有顺序等待结账');
+  assert.equal(store.settledSince(0).feeWei, earlierFee);
+  assert.equal(engine.views.state().today.reservedEth, Number(10n ** 16n + later.worstCostWei) / 1e18);
+  assert.equal(reports().length, 1); assert.match(reports()[0], /2026-11-25.*成功 1、回滚 0/);
+
+  oldReceipt.l1Fee = 17n;
+  for (let i = 0; i < 3; i++) await s.step(engine);
+  // 冷启动后再处理一个区块，原费用、日报和代次归属均应保持。
+  s.close(engine); const restored = s.open(); await s.step(restored.engine);
+  assert.equal(restored.store.openTxs().length, 0);
+  assert.equal(restored.store.knownOccupant(original.hash, 1)?.current, false);
+  assert.equal(restored.store.knownOccupant(original.hash, 1)?.tx.status, 'reverted');
+  assert.equal(restored.store.knownOccupant(replacement.hash, 1)?.tx.status, 'replaced');
+  assert.equal(restored.store.knownOccupant(later.hash, 2)?.tx.status, 'success');
+  assert.equal(restored.store.revertRuns().peak, 0);
+  assert.equal(restored.store.settledSince(0).feeWei, earlierFee + oldReceipt.gasUsed * oldReceipt.gasPrice + 17n + 21_000n);
+  assert.equal(restored.engine.views.state().today.reservedEth, 0);
+  assert.equal(reports().length, 2); assert.match(reports()[1], /汇总更新.*2026-11-25.*成功 2、回滚 1/);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+});
+
+test('同 nonce 的两份候选回执不放行新签名，仅当两个哈希均获最终证明才报冲突', async t => {
+  const s = setup(t); await s.ready(); await s.goLive();
+  const tx = walletTx(KEY, 0, s.chain.state.timestamp * 1000), second = '0x' + 'b2'.repeat(32);
+  s.store.recordTx(tx); s.store.recordTx({ ...tx, hash: second });
+  s.chain.state.finalized = s.chain.state.block - 1; s.chain.state.finalizedNonce = 0;
+  s.chain.mine(tx.hash, 'success'); s.chain.state.nonce = 0; s.chain.mine(second, 'success');
+  const before = s.engine.views.state().counters.simulated;
+  await s.step();
+  assert.ok(s.engine.views.state().counters.simulated > before);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.equal(s.store.openTxs().length, 2);
+  s.chain.state.receipts.get(second)!.l1Fee = null;
+  s.chain.state.finalized = null; s.chain.state.finalizedNonce = null;
+  await assert.rejects(s.step(), /同一 nonce 的规范回执互相冲突/);
+  assert.equal(s.store.settledSince(0).feeWei, 0n);
+  assert.equal(s.store.openTxs().length, 2);
+});
+
+test('跨四万块的旧原号：核对 Isthmus 代码并按块哈希读取历史，冷重启接续已证实的祖先', async t => {
+  const s = setup(t), at = s.chain.state.timestamp * 1000, height = s.chain.state.block;
+  const tx = walletTx(KEY, 0, at);
+  s.store.recordTx(tx); s.chain.mine(tx.hash, 'success', { profit: 91n }); s.chain.advance(40_003);
+  const anchors: string[] = [];
+  let codeReads = 0;
+  const rpc = { ...s.rpc, request: async (...args: Parameters<typeof s.rpc.request>) => {
+    const [method, params] = args;
+    if (method === 'eth_call' || method === 'eth_getCode') {
+      const ref = params[1] as { blockHash: string; requireCanonical: boolean };
+      assert.ok(/^0x[0-9a-f]{64}$/.test(ref.blockHash));
+      assert.equal(ref.requireCanonical, true);
+      if (method === 'eth_call') anchors.push(ref.blockHash);
+      else codeReads++;
+    }
+    return s.rpc.request(...args);
+  } };
+  await settleOpen(rpc, s.store, OPERATOR, at);
+  assert.equal(anchors.length, 4);
+  const path = s.store.proofProgress(tx.hash, 'receipt', height).ancestry!;
+  assert.equal(path.height, height + 8_003);
+  assert.equal(s.store.settledSince(0).success, 0);
+  s.closeFirst(); const again = s.open();
+  s.chain.advance(3);
+  await settleOpen(rpc, again.store, OPERATOR, at + RECEIPT_RECHECK_MS);
+  assert.equal(codeReads, 6);
+  assert.equal(anchors[4], path.hash);
+  assert.equal(anchors.length, 6);
+  assert.equal(again.store.openTxs().length, 0);
+  assert.equal(again.store.settledSince(0).profits.get(WETH), 91n);
+});
+
+test('归档代次原单费用已结清：同钱包新组取得占号证明后只解除自己的预留', async t => {
+  const s = setup(t), at = s.chain.state.timestamp * 1000, original = walletTx(KEY, 0, at);
+  s.store.recordTx(original); s.chain.mine(original.hash, 'reverted');
+  await settleOpen(s.rpc, s.store, OPERATOR, at);
+  const fee = s.store.settledSince(0).feeWei, revisions = s.store.dueReports(at + 86_400_000);
+  assert.ok(fee > 0n);
+  s.closeFirst(); s.close(s.open('0x' + '33'.repeat(32)).engine);
+  const again = s.open(), currentHash = '0x' + 'f0'.repeat(32);
+  again.store.recordTx({ ...original, hash: currentHash });
+  for (let i = 1; i <= MISSING_LIMIT; i++) await settleOpen(again.rpc, again.store, OPERATOR, at + i * RECEIPT_RECHECK_MS);
+  assert.equal(again.store.knownOccupant(currentHash, 0)?.tx.status, 'replaced');
+  assert.equal(again.store.knownOccupant(original.hash, 0)?.current, false);
+  assert.equal(again.store.settledSince(0).feeWei, fee);
+  assert.deepEqual(again.store.dueReports(at + 86_400_000), revisions);
+  assert.equal(again.store.maxMinedNonce(), 0);
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+});
+
+test('旧库误记 lost 的当前钱包交易恢复原号及费用，先前钱包的同 nonce 交易仍归原钱包', async t => {
+  const s = setup(t);
+  const oldReason = '该 nonce 已被占用，但查不到本模块这笔交易的回执';
+  const previous = walletTx('0x' + '33'.repeat(32), 0, Date.UTC(2026, 10, 25, 10));
+  s.store.recordTx(previous); s.store.settleTx(previous.hash, 'lost', previous.createdAt, { error: oldReason });
+  s.store.writeState('identityTxScope', { owner: OPERATOR, at: 0, row: s.store.lastTxRow() }, previous.createdAt);
+  await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const tx = s.store.openTxs()[0]!;
+  s.store.settleTx(tx.hash, 'lost', tx.createdAt, { error: oldReason });
+  s.closeFirst();
+  const old = new DatabaseSync(join(s.dir, MEV_FILE));
+  old.exec('ALTER TABLE transactions DROP COLUMN next_receipt_check_at'); old.close();
+  const again = s.open();
+  assert.deepEqual(again.store.openTxs().map(row => row.hash), [tx.hash]);
+  assert.ok(again.engine.views.state().today.reservedEth > 0);
+  s.chain.mine(tx.hash, 'reverted');
+  await s.ready(again.engine);
+  assert.deepEqual(again.store.txTotals(), { lost: 1, reverted: 1 });
+  assert.equal(again.store.recentTxs(2).find(row => row.hash === previous.hash)?.error, oldReason);
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  assert.ok(again.store.settledSince(0).feeWei > 0n);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
 
 test('重启恢复：入库后还没发出去就退出的交易，重启后按回执结清，不重发、不自动恢复实盘', async t => {
@@ -1030,7 +1730,7 @@ test('默认代币：v0.116.0 之前初始化的库补入新加的默认代币�
   assert.ok(!again.store.tokens().some(token => token.address === EURC));
 });
 
-test('新池型与目录筛选：Uniswap v2 类池子按登记费率入目录并显示场所名；过浅的池子不进目录，调低深度门槛后下次刷新收进来', async t => {
+test('新池型与目录筛选：v2 登记费率与场所正确，降低深度后在下个新区块发现浅池', async t => {
   const v2 = FACTORIES.find(factory => factory.label === 'Uniswap v2')!;
   const pools = makePools();
   const pool = (factory: FactoryInfo, tier: bigint | undefined, fee: bigint, depthUsd: number, serial: number): FakePool => {
@@ -1049,9 +1749,50 @@ test('新池型与目录筛选：Uniswap v2 类池子按登记费率入目录并
   assert.ok(!view.pools.some(entry => entry.address === shallow.address));
   assert.ok(view.pools.some(entry => entry.kind === 'Aerodrome Slipstream'));
   s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
-  s.advanceClock(11 * 60_000);
+  assert.ok(!s.engine.views.state().pools.some(entry => entry.address === shallow.address));
   await s.step();
-  assert.ok(s.engine.views.state().pools.some(entry => entry.address === shallow.address), '门槛调低后下次刷新收进目录');
+  assert.ok(s.store.pools().some(entry => entry.address === shallow.address), '首个新区块重查并持久化，省去十分钟等待');
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, false, '目录快照不能替代出价区块的深度');
+  const refreshed = s.engine.views.state().directory.at;
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, refreshed, '目录发现后下一块按新池子读状态');
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, true);
+  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  assert.equal(s.engine.views.state().pools.find(p => p.address === shallow.address)?.usable, false);
+  s.engine.views.settings({ settings: DEFAULT_SETTINGS });
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, refreshed, '提高或重复保存门槛均不额外发现目录');
+});
+
+test('目录发现途中降低深度：丢弃旧代结果，下块发现失败保留完整目录，30 秒后自愈', async t => {
+  const s = setup(t);
+  await s.ready();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 100_000_000 } });
+  s.advanceClock(10 * 60_000); await s.step();
+  assert.deepEqual(s.store.pools(), []);
+  let lowered = false;
+  s.chain.state.poolReply = (_address, method) => {
+    if (!lowered && method === selector('getReserves()')) {
+      lowered = true;
+      s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, minDepthUsd: 1_000 } });
+    }
+    return undefined;
+  };
+  s.advanceClock(10 * 60_000); await s.step();
+  assert.ok(lowered);
+  assert.deepEqual(s.store.pools(), []);
+  s.chain.state.poolReply = (_address, method) => method === selector('getReserves()') ? null : undefined;
+  await s.step();
+  const failed = s.engine.views.state().directory;
+  assert.match(failed.error ?? '', /状态读取不完整/);
+  assert.deepEqual(s.store.pools(), []);
+  s.chain.state.poolReply = null;
+  await s.step();
+  assert.equal(s.engine.views.state().directory.at, failed.at);
+  s.advanceClock(30_000); await s.step();
+  assert.equal(s.engine.views.state().directory.error, null);
+  assert.equal(s.store.pools().length, 3);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
 });
 
 test('合约登记的 v2 类费率与本版本不一致时核对不过', async t => {

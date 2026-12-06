@@ -29,6 +29,7 @@ if (!isMainThread && parentPort && isJob(workerData)) {
   const tickFile = workerData.tickFile;
   const log = (line: string) => reply({ type: 'log', line });
   const writer = createTickWriter(store, log, undefined, undefined, () => freeBytesOf(tickFile));
+  const writeMain = writer.recordingStream();
   const timer = startTickMaintenance(writer.maintain, status => reply({ type: 'storage', status }));
   let feed: BinanceTickFeed | null = null, sentStats = '', reportedAt = -Infinity;
   let arcusFeed: ArcusTickFeed | null = null, sentArcusStats = '', arcusReportedAt = -Infinity;
@@ -56,17 +57,17 @@ if (!isMainThread && parentPort && isJob(workerData)) {
       catch (error) { reply({ type: 'varCursors', id: message.id, error: String(error instanceof Error ? error.message : error).slice(0, 200) }); }
       return;
     }
-    if (message.type === 'batch') { reply({ type: 'ack', ack: writer.write(message.batch) }); return; }
+    if (message.type === 'batch') { reply({ type: 'ack', ack: writeMain(message.batch) }); return; }
     if (message.type === 'refs') {
       if (!feed && message.pairs.length) {
-        feed = hostBinanceFeed(refDeps(), batch => writer.write(batch), (rows, t) => store.saveRefs(rows, t));
+        feed = hostBinanceFeed(refDeps(), writer.recordingStream(), (rows, t) => store.saveRefs(rows, t));
       }
       feed?.setPairs(message.pairs);
       return;
     }
     if (message.type === 'arcusRefs') {
       if (!arcusFeed && message.pairs.length) {
-        arcusFeed = hostArcusFeed(refDeps(), batch => writer.write(batch), (rows, t) => store.saveSourceRefs('arcus', rows, t));
+        arcusFeed = hostArcusFeed(refDeps(), writer.recordingStream(), (rows, t) => store.saveSourceRefs('arcus', rows, t));
       }
       arcusFeed?.setPairs(message.pairs);
       return;

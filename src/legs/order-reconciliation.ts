@@ -1,7 +1,7 @@
 import { ContractError, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
 import {
   OrderOwnerConflict, parseOrderReport, parseStrategyReport,
-  type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type VenueConnector,
+  type ChaseConnector, type ChaseRequest, type OrderLookupOptions, type OrderReport, type OrderRequest, type StrategyIdentity, type StrategyReport, type VenueConnector,
 } from '../connector.ts';
 import type { Operation, PlannedLeg } from './executor.ts';
 
@@ -28,11 +28,14 @@ interface VenueReads {
 
 /** Reads and validates venue evidence; the executor decides how to apply it under its writer lease. */
 export function createOrderEvidenceReader({ callVenue, connectorFor, chaseConnector, hasClientOrderId }: VenueReads) {
-  async function order(op: Operation, leg: Pick<PlannedLeg, 'positionMode' | 'instrument'>, binding: AccountBinding): Promise<Evidence<OrderReport>> {
+  async function order(op: Operation, leg: Pick<PlannedLeg, 'positionMode' | 'instrument'>, binding: AccountBinding, varCreateWindow?: OrderLookupOptions['varCreateWindow']): Promise<Evidence<OrderReport>> {
     const request = op.request as OrderRequest;
     try {
       const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, {
         signal, remoteId: op.remoteId, positionMode: leg.positionMode,
+        ...(op.varOrderIdentity ? { varOrderIdentity: op.varOrderIdentity, varPersistedFill: { filledQuantity: op.filledQuantity, averagePrice: op.averagePrice } } : {}),
+        ...(op.varDisputedFill !== undefined ? { varDisputedFill: op.varDisputedFill } : {}),
+        ...(varCreateWindow ? { varCreateWindow } : {}),
         ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}),
       }));
       if (value === null) return { type: 'missing' };

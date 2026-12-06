@@ -12,8 +12,10 @@ import { dexCommandKey } from '../src/dex/command-write.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { readTokenAllows } from '../src/read-token.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
+import { EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
+import { signL1Action, type PackValue } from '../src/varlighter/hyperliquid.ts';
 import { DEFAULT_LIVE_SETTINGS, LiveError } from '../src/varlighter/live.ts';
-import { accountHashOf, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
+import { accountHashOf, createLiveKeysStore, type LiveKeys, type LiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
 import { cloidOf, createEntropyTrader, type OrderOutcome, type ResolveOutcome, type VenueOrder, type VenueTrader } from '../src/varlighter/orders.ts';
 import {
@@ -22,7 +24,7 @@ import {
 } from '../src/varlighter/scalp.ts';
 import {
   SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_OPEN_MISSES_KEY, SCALP_LIVE_RUNTIME_KEY, SCALP_LIVE_SUMMARY_KEY, createScalpTrader,
-  type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpTrader,
+  type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpRuntimeState, type ScalpTrader,
 } from '../src/varlighter/scalp-live.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -34,6 +36,7 @@ import { TOOLS } from '../tools/mcp/readonly.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
 
 const T0 = Date.parse('2026-12-01T15:00:00Z');
+const DAY_MS = 86_400_000;
 const ENTROPY_ADDRESS = '0x00000000000000000000000000000000000000ee';
 const ENTROPY_KEY = '0x' + '22'.repeat(32);
 const SCALP_ADDRESS = '0x00000000000000000000000000000000000000cc';
@@ -176,13 +179,13 @@ function setupScalpHarness(t: test.TestContext) {
     return found;
   };
 
-  const build = (customStore = store): ScalpTrader => createScalpTrader({
+  const build = (customStore = store, trader: (keys: LiveKeys) => VenueTrader = () => traderImpl): ScalpTrader => createScalpTrader({
     stopped: () => state.stopped,
     store: customStore,
     keys: keysStore,
     now: () => state.clock,
     log: () => {},
-    trader: () => traderImpl,
+    trader,
     venueProblem: () => state.venueProb,
     candidateOf: key => state.candidates.get(key),
     leadQuoteAt: (binanceSymbol, at) => pickAt(state.leadHistory, binanceSymbol, at),
@@ -216,6 +219,395 @@ function setupScalpHarness(t: test.TestContext) {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   return { dir, store, state, setLeadQuote, setEntQuote, build, settle };
 }
+
+type SignedOrder = { action: { orders: { s: string; b: boolean; r: boolean; c: string }[] }; nonce: number; signature: unknown; vaultAddress: string | null };
+const statuses = (item: unknown) => ({ status: 'ok', response: { type: 'order', data: { statuses: [item] } } });
+const iocMiss = () => statuses({ error: 'Order could not immediately match against any resting orders.' });
+
+// 只替换 HTTP 和 WS 对端。正式剥头皮状态机、签名、发送前守卫、回执解析与 SQLite 都参与。
+function scalpExchange(t: test.TestContext, transport: 'http' | 'ws') {
+  const h = setupScalpHarness(t);
+  const sub = { address: SCALP_ADDRESS, privateKey: SCALP_KEY, master: ENTROPY_ADDRESS };
+  h.state.keys = { ...h.state.keys, entropy_scalp: sub };
+  const sent: { transport: string; order: SignedOrder }[] = [], resolved: string[] = [];
+  const peer = {
+    reply: (order: SignedOrder): { status: number; body: unknown } =>
+      ({ status: 200, body: statuses({ filled: { totalSz: order.action.orders[0]!.s, avgPx: '100' } }) }),
+    query: (): unknown => ({ status: 'unknownOid' }),
+    authorize: async () => {},
+  };
+  const socket: SocketLike = {
+    readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, close() {},
+    send(raw) {
+      const frame = JSON.parse(raw);
+      if (frame.method !== 'post') return;
+      sent.push({ transport: 'ws', order: frame.request.payload });
+      const { status, body } = peer.reply(frame.request.payload);
+      const response = status === 200 ? { type: 'action', payload: body } : { type: 'error', payload: String(status) };
+      socket.onmessage?.({ data: JSON.stringify({ channel: 'post', data: { id: frame.id, response } }) });
+    },
+  };
+  const stream = transport === 'ws' ? new EntropyExecStream({ connect: () => socket, now: () => h.state.clock }) : null;
+  stream?.start(); socket.onopen?.({});
+  t.after(() => stream?.close());
+  const exchange = createEntropyTrader({
+    key: sub, now: () => h.state.clock, execStream: stream,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (url.endsWith('/exchange')) {
+        sent.push({ transport: 'http', order: body });
+        const result = peer.reply(body);
+        return Response.json(result.body, { status: result.status });
+      }
+      if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+      if (body.type === 'userRole') return Response.json(body.user === SCALP_ADDRESS
+        ? { role: 'subAccount', data: { master: sub.master } } : { role: 'agent', data: { user: sub.master } });
+      if (body.type === 'extraAgents') {
+        await peer.authorize();
+        return Response.json([{ address: addressOf(SCALP_KEY), name: 'test', validUntil: T0 + DAY_MS }]);
+      }
+      if (body.type === 'orderStatus') { resolved.push(body.oid); return Response.json(peer.query()); }
+      throw new Error(`意外的请求 ${body.type}`);
+    },
+  });
+  const build = (store = h.store) => h.build(store, () => exchange);
+  const trader = build(), key = SNDK_BIN.pairKey;
+  trader.updateConfig({ on: true, limits: { maxConsecutiveErrors: 3 }, pairs: { [key]: { enabled: true,
+    triggerBps: 8, exitBps: 8, followShare: 0.5, windowMs: 1000, exit: 'flip', maxHoldSec: 60, notionalUsd: 500, cooldownSec: 0 } } }, () => SNDK_BIN);
+  const signal = (at: number, move: 'up' | 'down' | 'flat', target = trader) => {
+    h.state.clock = h.state.accountAt = at;
+    h.setLeadQuote('SNDKUSDT', 100, at - 1_000);
+    h.setLeadQuote('SNDKUSDT', move === 'up' ? 100.15 : move === 'down' ? 99.85 : 100, at);
+    h.setEntQuote('SNDK', 100, at - 1_000); h.setEntQuote('SNDK', 100, at);
+    target.onLeadTick(SNDK_BIN, at);
+    return target.idle();
+  };
+  return { ...h, peer, sent, resolved, build, trader, key, signal, sub };
+}
+
+for (const transport of ['http', 'ws'] as const) {
+  test(`剥头皮 ${transport}：只有 master 在授权期间改变时撤回已落盘意图；恢复后按原子账户签名发送`, async t => {
+    const h = scalpExchange(t, transport);
+    let started!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    h.peer.authorize = () => { started(); return barrier; };
+    const placing = h.signal(T0, 'up');
+    await entered;
+    const queued = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)![0]!;
+    assert.ok(queued.pending && queued.pending.accountHash === accountHashOf('entropy_scalp', h.state.keys));
+    h.state.keys = { ...h.state.keys, entropy_scalp: { ...h.sub, master: '0x' + 'aa'.repeat(20) } };
+    release(); await placing;
+    assert.equal(h.sent.length, 0);
+    assert.deepEqual(h.store.state(SCALP_LIVE_ACTIVE_KEY), []);
+    assert.match(h.trader.view().lastSkip!.reason, /发送前.*凭据已变化/);
+    assert.deepEqual(h.trader.view().errors, {});
+    assert.equal(h.state.orderLinks.length, 0);
+    const restarted = h.build();
+    await restarted.drive();
+    assert.deepEqual(h.resolved, []);
+    h.state.keys = { ...h.state.keys, entropy_scalp: h.sub };
+    await h.signal(T0 + 2_000, 'up', restarted);
+    assert.deepEqual(h.sent.map(row => row.transport), [transport]);
+    const { action, signature, nonce, vaultAddress } = h.sent[0]!.order;
+    assert.equal(vaultAddress, SCALP_ADDRESS);
+    assert.deepEqual(signature, signL1Action(action as PackValue, nonce, SCALP_KEY, true, SCALP_ADDRESS));
+    assert.notEqual(restarted.active()[0]!.orders[0]!.clientId, queued.pending.clientId);
+    assert.equal(restarted.active()[0]!.state, 'open');
+  });
+
+  for (const [name, status, body] of [
+    ['整批额度拒绝', 200, { status: 'err', response: 'Too many cumulative requests sent' }],
+    ['保证金不足', 200, statuses({ error: 'Insufficient margin to place order.' })],
+    ['格式拒绝', 400, null], ['不可受理', 422, null], ['限流', 429, null],
+  ] as const) {
+    test(`剥头皮 ${transport} ${name}：连续三次反手拒绝持久暂停，恢复仅按剩余量减仓`, async t => {
+      const h = scalpExchange(t, transport);
+      await h.signal(T0, 'up');
+      const { id, qty, feesUsd, accountHash } = h.trader.active()[0]!;
+      const fill = h.peer.reply;
+      h.peer.reply = () => ({ status, body });
+      let at = T0;
+      for (let i = 1; i <= 3; i++) {
+        at += 1_000;
+        await h.signal(at, 'down');
+        const pos = h.trader.active()[0]!;
+        assert.deepEqual([pos.id, pos.accountHash, pos.qty, pos.exitQty, pos.feesUsd, pos.pending, pos.retryAt],
+          [id, accountHash, qty, 0, feesUsd, null, at + 1_000]);
+        assert.equal(h.trader.view().errors[h.key], i);
+        assert.equal(Boolean(h.trader.view().paused[h.key]), i === 3);
+        await h.signal(at + 999, 'down');
+        assert.equal(h.sent.length, i + 1);
+      }
+      const restarted = h.build();
+      assert.match(restarted.view().paused[h.key]!, /连续 3 次/);
+      h.peer.reply = fill;
+      await h.signal(at + 1_000, 'flat', restarted);
+      assert.equal(h.sent.length, 4, '没有反向信号时不发单');
+      await h.signal(at + 2_000, 'down', restarted);
+      assert.deepEqual(h.sent.map(x => x.transport), Array(5).fill(transport));
+      const reduced = h.sent.at(-1)!.order.action.orders[0]!;
+      assert.deepEqual([reduced.r, reduced.b, Number(reduced.s)], [true, false, qty]);
+      assert.equal(restarted.active().length, 0);
+      assert.match(restarted.view().paused[h.key]!, /连续 3 次/);
+      assert.ok(Math.abs(restarted.view().trades[0]!.feesUsd - 2 * feesUsd) < 1e-10);
+      await h.signal(at + 4_000, 'up', restarted);
+      assert.equal(h.sent.length, 5);
+    });
+  }
+}
+
+test('停服中断开仓授权只撤回意图，重启可按新信号发单', async t => {
+  const h = scalpExchange(t, 'http');
+  h.trader.updateConfig({ limits: { maxConsecutiveErrors: 1 } }, () => SNDK_BIN);
+  let entered!: () => void, cancel!: (reason: Error) => void;
+  const authorizing = new Promise<void>(resolve => { entered = resolve; });
+  h.peer.authorize = () => new Promise<void>((_, reject) => { cancel = reject; entered(); });
+  const work = h.signal(T0, 'up');
+  await authorizing;
+  h.state.stopped = true;
+  cancel(new DOMException('Stopped', 'AbortError'));
+  await work;
+  assert.equal(h.sent.length, 0);
+  h.state.stopped = false;
+  h.peer.authorize = async () => {};
+  const cold = h.build();
+  assert.deepEqual(cold.view().errors, {});
+  assert.deepEqual(cold.view().paused, {});
+  assert.deepEqual(cold.active(), []);
+  await h.signal(T0 + 1_000, 'up', cold);
+  assert.equal(h.sent.length, 1);
+});
+
+for (const purpose of ['close', 'flip'] as const) {
+  test(`已有仓位准备 ${purpose} 时停服，冷恢复保留原仓和重试次数`, async t => {
+    const h = scalpExchange(t, 'http');
+    await h.signal(T0, 'up');
+    const original = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)![0]!;
+    assert.equal(h.sent.length, 1);
+    let entered!: () => void, release!: () => void;
+    const authorizing = new Promise<void>(resolve => { entered = resolve; });
+    h.peer.authorize = () => new Promise<void>(resolve => { release = resolve; entered(); });
+    if (purpose === 'close') h.trader.manualClose({ id: original.id });
+    const work = purpose === 'close' ? h.trader.idle() : h.signal(T0 + 1_000, 'down');
+    await authorizing;
+    const prepared = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY)![0]!;
+    assert.equal(prepared.pending?.purpose, purpose);
+    if (purpose === 'close') assert.equal(prepared.tries, original.tries + 1);
+    h.state.stopped = true;
+    release();
+    await work;
+
+    h.state.stopped = false;
+    const reopened = openVarLighterStore(path.join(h.dir, 'varlighter.sqlite'));
+    try {
+      const cold = h.build(reopened);
+      if (purpose === 'flip') await cold.drive();
+      const positions = cold.active();
+      assert.equal(positions.length, 1);
+      const [restored] = positions;
+      assert.ok(restored);
+      assert.deepEqual([restored.id, restored.accountHash, restored.side, restored.qty, restored.exitQty, restored.feesUsd],
+        [original.id, original.accountHash, original.side, original.qty, original.exitQty, original.feesUsd]);
+      assert.deepEqual([restored.pending, restored.tries, restored.closeNotSentTries ?? 0, restored.retryAt],
+        [null, original.tries, original.closeNotSentTries ?? 0, original.retryAt]);
+      assert.equal(restored.state, purpose === 'close' ? 'closing' : 'open');
+      assert.deepEqual(cold.view().errors, {});
+      assert.deepEqual(cold.view().paused, {});
+      assert.equal(h.sent.length, 1, '只有已经成交的原始开仓单');
+      assert.deepEqual(h.resolved, [], '冷恢复无需查询尚未发送的单号');
+    } finally { reopened.close(); }
+  });
+}
+
+for (const purpose of ['open', 'flip'] as const) {
+  test(`准备失败时撤回 ${purpose} 意图的事务已记录暂停和退避`, async t => {
+    const h = scalpExchange(t, 'http');
+    h.trader.updateConfig({ limits: { maxConsecutiveErrors: 1 } }, () => SNDK_BIN);
+    if (purpose === 'flip') await h.signal(T0, 'up');
+    h.peer.authorize = async () => { throw new Error('模拟普通授权读数超时'); };
+    let wasPending = false;
+    const withdrawals: { errors: number; pause: string; retryAt: number }[] = [];
+    const write = h.store.writeLiveTransaction;
+    t.mock.method(h.store, 'writeLiveTransaction', (batch: () => void) => {
+      write(batch);
+      const positions = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY) ?? [];
+      const pending = positions.some(position => position.pending?.purpose === purpose);
+      if (wasPending && !pending) {
+        const runtime = h.store.state<ScalpRuntimeState>(SCALP_LIVE_RUNTIME_KEY)!;
+        withdrawals.push({ errors: runtime.errors[h.key] ?? 0, pause: runtime.paused[h.key] ?? '',
+          retryAt: purpose === 'open' ? runtime.cooldown[h.key] : positions[0]!.retryAt });
+      }
+      wasPending = pending;
+    });
+    await h.signal(T0 + 1_000, purpose === 'open' ? 'up' : 'down');
+    assert.equal(withdrawals.length, 1);
+    assert.equal(withdrawals[0]!.errors, 1);
+    assert.match(withdrawals[0]!.pause, /连续 1 次/);
+    assert.equal(withdrawals[0]!.retryAt, T0 + 2_000);
+    assert.equal(h.sent.length, purpose === 'open' ? 0 : 1);
+    assert.match(h.build().view().paused[h.key]!, /连续 1 次/);
+  });
+}
+
+for (const source of ['venue', 'identity lookup', 'intent storage'] as const) {
+  test(`开仓持续失败（${source}）按实际尝试计数，重启保留冷却和暂停`, async t => {
+    const h = scalpExchange(t, 'http');
+    let attempts = 0;
+    if (source === 'venue') h.peer.reply = () => { attempts++; return { status: 429, body: {} }; };
+    if (source === 'identity lookup') h.peer.authorize = async () => { attempts++; throw new Error('模拟授权查询不可用'); };
+    if (source === 'intent storage') {
+      const write = h.store.saveLiveState;
+      t.mock.method(h.store, 'saveLiveState', (...args: Parameters<typeof write>) => {
+        if (args[0] === SCALP_LIVE_ACTIVE_KEY && Array.isArray(args[1]) && args[1].some(pos => pos.pending)) {
+          attempts++; throw new Error('模拟意图写入失败');
+        }
+        return write(...args);
+      });
+    }
+    let trader = h.trader;
+    for (let i = 0; i < 3; i++) {
+      const at = T0 + i * 1_000;
+      await h.signal(at, 'up', trader);
+      assert.equal(attempts, i + 1);
+      assert.equal(trader.view().errors[h.key], i + 1);
+      assert.deepEqual(trader.active(), []);
+      trader = h.build();
+      await h.signal(at + 999, 'up', trader);
+      assert.equal(attempts, i + 1);
+    }
+    await h.signal(T0 + 10_000, 'up', trader);
+    assert.match(trader.view().paused[h.key]!, /连续 3 次/);
+    assert.equal(attempts, 3);
+    assert.equal(h.sent.length, source === 'venue' ? 3 : 0);
+    assert.equal(h.resolved.length, 0);
+  });
+}
+
+test('超过持仓时限后持续拒绝减仓，坚持只减原仓，十次尝试后转人工并停止发送', async t => {
+  const h = scalpExchange(t, 'http');
+  await h.signal(T0, 'up');
+  const { id, qty, feesUsd } = h.trader.active()[0]!;
+  h.peer.reply = () => ({ status: 429, body: {} });
+  for (let i = 0; i <= 10; i++) {
+    h.state.clock = h.state.accountAt = T0 + 60_000 + i * 5_000;
+    h.setEntQuote('SNDK', 100, h.state.clock);
+    await h.trader.drive();
+    assert.equal(h.sent.length, 1 + Math.min(i + 1, 10));
+  }
+  assert.ok(h.sent.slice(1).every(x => x.order.action.orders[0]!.r && Number(x.order.action.orders[0]!.s) === qty));
+  const restarted = h.build(), pos = restarted.active()[0]!;
+  assert.deepEqual([pos.state, pos.id, pos.qty, pos.exitQty, pos.feesUsd], ['stuck', id, qty, 0, feesUsd]);
+  await h.signal(T0 + 150_000, 'down', restarted);
+  await restarted.drive();
+  assert.equal(h.sent.length, 11);
+});
+
+test('反手收到 IOC 未撮合不累计失败；未知结果经原编号查到零成交只计一次，超时只减仓', async t => {
+  const h = scalpExchange(t, 'http');
+  await h.signal(T0, 'up');
+  const { id, qty, feesUsd } = h.trader.active()[0]!;
+  const fill = h.peer.reply;
+  h.peer.reply = () => ({ status: 200, body: iocMiss() });
+  for (let index = 0; index < 4; index++) {
+    await h.signal(T0 + 1_000 + index * 10, 'down');
+    assert.equal(h.trader.active()[0]!.retryAt, 0);
+  }
+  assert.equal(h.sent.length, 5);
+  assert.deepEqual(h.trader.view().errors, {});
+  h.peer.reply = () => ({ status: 503, body: {} });
+  let target = h.trader;
+  for (let i = 1; i <= 3; i++) {
+    const at = T0 + 3_000 * i;
+    await h.signal(at, 'down', target);
+    const pending = target.active()[0]!.pending!;
+    assert.equal(target.active()[0]!.retryAt, at + 2_000);
+    assert.equal(target.view().errors[h.key], i);
+    await h.signal(at + 1_999, 'down', target);
+    assert.equal(h.sent.length, 5 + i);
+    h.peer.query = () => ({ status: 'order', order: { status: 'canceled', order: {
+      coin: 'io:SNDK', cloid: cloidOf(pending.clientId), side: 'A', origSz: String(pending.qty), sz: String(pending.qty),
+    } } });
+    target = h.build();
+    h.state.clock = at + 2_000;
+    await target.drive();
+    assert.equal(h.resolved.at(-1), cloidOf(pending.clientId));
+    assert.equal(target.view().errors[h.key], i);
+    const pos = target.active()[0]!;
+    assert.deepEqual([pos.id, pos.qty, pos.exitQty, pos.feesUsd, pos.pending, pos.retryAt], [id, qty, 0, feesUsd, null, at + 3_000]);
+  }
+  h.peer.reply = fill;
+  h.state.clock = T0 + 60_000;
+  await target.drive();
+  assert.equal(h.sent.length, 9);
+  assert.equal(h.sent.at(-1)!.order.action.orders[0]!.r, true);
+  assert.equal(target.view().trades[0]!.reason, 'timeout');
+});
+
+test('正式引擎主槽测速与子账户剥头皮平仓共享签名者 nonce，同毫秒、回拨及换钥再换回均保持唯一', async t => {
+  const h = scalpExchange(t, 'http');
+  await h.signal(T0, 'up');
+  const position = h.trader.active()[0]!;
+  const store = openVarLighterStore(path.join(h.dir, 'nonce.sqlite'));
+  store.setState(SCALP_LIVE_ACTIVE_KEY, [position], T0);
+  const keys = createLiveKeysStore(h.dir);
+  keys.set('entropy', { address: ENTROPY_ADDRESS, privateKey: SCALP_KEY });
+  keys.set('entropy_scalp', h.sub);
+  let now = T0 - 1_000;
+  const orders: SignedOrder[] = [], marketSockets: SocketLike[] = [];
+  const engine = createVarLighterEngine({
+    store, liveKeys: keys, now: () => now, entropyExecWs: false,
+    connect: url => {
+      const socket: SocketLike = { readyState: 1, onopen: null, onclose: null, onmessage: null, onerror: null, send() {}, close() {} };
+      if (url.includes('hyperliquid')) marketSockets.push(socket);
+      return socket;
+    },
+    fetchImpl: async (url, init) => {
+      if (url.includes('exchangeInfo')) return Response.json({ symbols: [] });
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.endsWith('/exchange')) {
+        orders.push(body);
+        return Response.json(body.vaultAddress ? statuses({ filled: { totalSz: body.action.orders[0].s, avgPx: '100' } }) : iocMiss());
+      }
+      if (body.type === 'metaAndAssetCtxs') return Response.json([
+        { universe: ['io:TEST', 'io:SNDK'].map(name => ({ name, szDecimals: 2, growthMode: 'enabled' })), collateralToken: 0 },
+        [0, 1].map(() => ({ markPx: '100', oraclePx: '100', funding: '0', openInterest: '1000' })),
+      ]);
+      if (body.type === 'userRole') return Response.json(body.user === SCALP_ADDRESS
+        ? { role: 'subAccount', data: { master: ENTROPY_ADDRESS } } : { role: 'agent', data: { user: ENTROPY_ADDRESS } });
+      if (body.type === 'extraAgents') return Response.json([SCALP_KEY, ENTROPY_KEY].map(pk => ({ address: addressOf(pk), name: 'test', validUntil: T0 + DAY_MS })));
+      if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+      if (body.type === 'userAbstraction') return Response.json('disabled');
+      throw new Error(`意外的请求 ${body.type}`);
+    },
+  });
+  try {
+    await engine.refreshCatalog(new AbortController().signal, 'entropy');
+    engine.startStreams();
+    for (const ws of marketSockets) {
+      ws.onopen?.({});
+      ws.onmessage?.({ data: JSON.stringify({ channel: 'bbo', data: { coin: 'io:SNDK', time: now, bbo: [{ px: '99.99', sz: '20', n: 1 }, { px: '100.01', sz: '20', n: 1 }] } }) });
+    }
+    const mainOrder = async () => {
+      engine.views.orderBenchStart({ venue: 'entropy', symbol: 'SNDK', count: 1, confirmed: true });
+      for (let turn = 0; turn < 100 && engine.views.orderBench().active; turn++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(engine.views.orderBench().history[0]?.status, 'completed');
+    };
+    now = T0;
+    await mainOrder();
+    engine.views.scalpClose({ id: position.id });
+    await engine.scalp()!.idle();
+    await mainOrder();
+    now -= 500;
+    await engine.views.liveKeys({ venue: 'entropy', address: ENTROPY_ADDRESS, privateKey: ENTROPY_KEY });
+    await mainOrder();
+    await engine.views.liveKeys({ venue: 'entropy', address: ENTROPY_ADDRESS, privateKey: SCALP_KEY });
+    await mainOrder();
+    assert.deepEqual(orders.map(o => [o.vaultAddress, o.nonce]),
+      [[null, T0], [SCALP_ADDRESS, T0 + 1], [null, T0 + 2], [null, T0 - 500], [null, T0 + 3]]);
+    orders.forEach((o, i) => assert.deepEqual(o.signature, signL1Action(o.action as PackValue, o.nonce, i === 3 ? ENTROPY_KEY : SCALP_KEY, true, o.vaultAddress ?? undefined)));
+  } finally { engine.close(); }
+});
 
 test('预设模型、仅允许 Binance 美股领先校验与同 Entropy 合约互斥（400）', () => {
   assert.equal(SCALP_PRESETS.length, 6);

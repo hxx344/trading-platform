@@ -14,7 +14,7 @@ export type ResourceSnapshot<T> = { data: T | null; error: Error | null; status:
 export const readFailure = (resource: Pick<ResourceSnapshot<unknown>, 'error' | 'status'>) =>
   resource.status === 'offline' ? '网络离线' : resource.error?.message ?? null;
 export type DisplayRetention<T> = { fresh: (value: T, now: number) => boolean; history?: boolean };
-export type ResourceSource<T> = { read: (signal: AbortSignal) => Promise<T>; intervalMs: number | null; retain?: DisplayRetention<T>; background?: boolean };
+export type ResourceSource<T> = { read: (signal: AbortSignal) => Promise<T>; intervalMs: number | null; retain?: DisplayRetention<T>; background?: boolean; clearOnError?: (error: unknown) => boolean };
 export type Subscription = (() => void) & { retune: (intervalMs: number | null) => void; setBackground: (background: boolean) => void };
 
 export type ResourceEnvironment = {
@@ -29,6 +29,7 @@ export type ResourceEnvironment = {
 
 type Subscriber = { intervalMs: number | null; background: boolean; listener: (snapshot: ResourceSnapshot<unknown>) => void };
 type Entry = {
+  clearOnError?: (error: unknown) => boolean;
   read: (signal: AbortSignal) => Promise<unknown>;
   retain?: DisplayRetention<unknown>;
   reuseUntil: number | null;
@@ -106,7 +107,7 @@ export function createResourceStore(env: ResourceEnvironment) {
       if (ok) publish(entry, { data: value, error: null, status: 'ready', receivedAt: env.now(), cached: false });
       else {
         entry.stopped = httpStatus(failure) === 401;
-        publish(entry, { ...(readAccessDenied(failure) ? empty() : {}), error: failure instanceof Error ? failure : new Error('读取失败，请稍后重试。'), status: 'error' });
+        publish(entry, { ...(readAccessDenied(failure) || entry.clearOnError?.(failure) ? empty() : {}), error: failure instanceof Error ? failure : new Error('读取失败，请稍后重试。'), status: 'error' });
       }
       schedule(key, entry);
     })();
@@ -170,7 +171,7 @@ export function createResourceStore(env: ResourceEnvironment) {
         const available = saved?.snapshot.receivedAt != null && now >= saved.snapshot.receivedAt && now - saved.snapshot.receivedAt < HISTORY_RETENTION_MS;
         const fresh = available && foreground() && source.intervalMs !== null && now < Math.min(saved.nextReadAt, saved.lastAttemptAt + source.intervalMs) && source.retain?.fresh(saved.snapshot.data as T, now);
         const snapshot = fresh || (available && source.retain?.history) ? saved.snapshot : empty();
-        entry = { read: source.read, retain: source.retain as DisplayRetention<unknown> | undefined, reuseUntil: fresh ? saved.nextReadAt : null, subscribers: new Set(), snapshot, generation: 0, request: null, timer: undefined, lastAttemptAt: fresh ? saved.lastAttemptAt : null, stopped: false, interrupted: false };
+        entry = { read: source.read, clearOnError: source.clearOnError, retain: source.retain as DisplayRetention<unknown> | undefined, reuseUntil: fresh ? saved.nextReadAt : null, subscribers: new Set(), snapshot, generation: 0, request: null, timer: undefined, lastAttemptAt: fresh ? saved.lastAttemptAt : null, stopped: false, interrupted: false };
         entries.set(key, entry);
         unlisten ??= env.listen(wake);
       }

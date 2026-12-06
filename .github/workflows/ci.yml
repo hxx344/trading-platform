@@ -87,6 +87,8 @@ jobs:
       signal_nodes: ${{ steps.runtime.outputs.nodes }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
       - name: 检查安装、单元及进程边界是否变化
         id: affected
         env:
@@ -97,8 +99,12 @@ jobs:
         run: |
           # A manual run on a branch is compared with the commit where the branch left main; one with install_full, on
           # main or on a tag gets no commit and so runs every scenario.
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then BASE=$(node scripts/ci-systemd.mjs --base) || BASE=; fi
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git fetch --no-tags --depth=1 origin "$BASE" &&
+          depth=(--depth=1)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            BASE=$(node scripts/ci-systemd.mjs --base) || BASE=
+            depth=() # Keep release history complete for the Node matrix in the next step.
+          fi
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags "${depth[@]}" origin "$BASE"; } &&
               git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/varlighter/signer \
                 src/control src/market src/funding-ranking src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs src/vendor/perpetual-stream.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/vendor/crossex/*-reader.mjs' src/vendor/crossex/terminal-feed.mjs src/vendor/crossex/funding-client.mjs \
@@ -128,11 +134,13 @@ jobs:
             [[ $CANDIDATE =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '候选 Node 需为精确版本'; exit 1; }
           elif [[ $previous == "$current" && -n "$BASE" && ! "$BASE" =~ ^0+$ ]] &&
               git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup/action.yml src/any-signal.mjs \
-                src/legs/executor.ts test/any-signal.test.ts scripts/check-signal-runtime.mjs; then
+                src/legs/executor.ts test/any-signal.test.ts scripts/check-signal-runtime.mjs scripts/release-node-pins.mjs scripts/wait-ci.ts; then
             echo 'nodes=[]' >>"$GITHUB_OUTPUT"; exit 0
           fi
           versions=("$previous" "$current" "${CANDIDATE:-24.22.1}")
           if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            release_pins=$(node scripts/release-node-pins.mjs "$GITHUB_SHA")
+            while IFS= read -r version; do versions+=("$version"); done <<<"$release_pins"
             # A tag recheck has no event.before. Include every version that main scheduled on this exact commit.
             main_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
             if [[ -n $main_run ]]; then

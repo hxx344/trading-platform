@@ -133,33 +133,92 @@ backup_what=''
 interrupted=0
 token_revocation_pending=0
 revocation_marker="$APP_DIR/.revoking-read-tokens"
+revocation_receipt="$APP_DIR/.read-tokens-revoked"
 revocation_witness="$DATA_DIR/.read-token-start-pending"
+password_launcher="$APP_DIR/password-start"
 password_stage=''
 resume_password_writer=0
 # systemd runs this as the executor account, after the old writer exits and before any release opens its token store.
 # shellcheck disable=SC2016 # The child /bin/sh receives the marker and data directory as its own arguments.
 revocation_prestart='if [ -f "$1" ]; then /usr/bin/rm -f -- "$2/http-session" "$2/read-token.json" && /usr/bin/rm -f -- "$2/.read-token-start-pending"; fi'
+password_launcher_loaded() {
+  local command
+  command=$(systemctl show -p ExecStart --value "$SERVICE") && [[ $command == "{ path=$password_launcher ; "* ]]
+}
+stop_unproved_password_writer() {
+  [[ $TEST_MODE != 1 ]] || return 0
+  local state pid
+  if steady systemctl stop "$SERVICE"; then
+    state=$(systemctl show -p ActiveState --value "$SERVICE") || state=''
+    if [[ $state == failed ]] && steady systemctl reset-failed "$SERVICE"; then
+      state=$(systemctl show -p ActiveState --value "$SERVICE") || state=''
+    fi
+    if [[ $state == inactive ]] && pid=$(systemctl show -p MainPID --value "$SERVICE") && [[ $pid == 0 ]]; then return 0; fi
+  fi
+  fail '未能确认执行服务已停止，已保留吊销记录。请检查服务状态后重跑安装器。'
+}
 finish_password_revocation() {
   ((token_revocation_pending)) || return 0
-  [[ ! -e $revocation_witness && ! -L $revocation_witness ]] || fail '未确认执行服务启动前已清理旧凭据'
+  if [[ -e $revocation_witness || -L $revocation_witness ]]; then
+    stop_unproved_password_writer
+    fail '未确认执行服务启动前已清理旧凭据'
+  fi
   rm -f -- "$DATA_DIR/read-token.json" || fail '重启后清理旧只读令牌文件失败'
-  if ! sync "$DATA_DIR" || ! rm -f -- "$revocation_marker" || ! sync "$APP_DIR"; then fail '未能保存只读令牌吊销完成状态'; fi
+  if ! sync "$DATA_DIR" || ! mv -Tf -- "$revocation_marker" "$revocation_receipt"; then fail '未能保存只读令牌吊销完成状态'; fi
+  if ! sync "$APP_DIR"; then
+    # Either name survives a crash. On this boot retry from pending if possible, or sync the completed receipt again.
+    mv -Tf -- "$revocation_receipt" "$revocation_marker" || log '已保留吊销完成凭据，重跑安装器将重试目录同步。'
+    fail '未能保存只读令牌吊销完成状态'
+  fi
   token_revocation_pending=0
 }
 put_file() { # atomically replace a file in a root-owned directory
   [[ ! -L "$2" ]] && cmp -s "$1" "$2" && [[ $(stat -c '%u %a %h' "$2") == "$(id -u) $3 1" ]] && return 0
   install -m "$3" "$1" "$2.next" && mv -Tf "$2.next" "$2"
 }
+# Keep the actual exec gate in the unit itself. A drop-in resetting ExecStartPre must not expose even an older release.
+guard_password_unit() {
+  local input=$1 output=$2 prefix
+  # shellcheck disable=SC2016 # Literal percent and dollar signs in systemd arguments must survive unit expansion.
+  prefix=$("$NODE_BIN" -e 'console.log(process.argv.slice(1).map(p => JSON.stringify(p.replaceAll("%", "%%").replaceAll("$", () => "$$"))).join(" "))' "$password_launcher" "$DATA_DIR") || return 1
+  TP_PASSWORD_EXEC="$prefix" awk '
+    BEGIN { prefix = "ExecStart=" ENVIRON["TP_PASSWORD_EXEC"] " "; count = 0 }
+    /^ExecStart=/ { count++; if (index($0,prefix)==1) { print; next }
+      if ($0 !~ /^ExecStart=\//) exit 1; print prefix substr($0,11); next }
+    { print } END { if (count != 1) exit 1 }' "$input" >"$output"
+}
 arm_password_revocation() {
   local dir="$UNIT_FILE.d" args
   if [[ ! -e $dir && ! -L $dir ]]; then mkdir -m 755 -- "$dir" || return 1; fi
   [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == "$(id -u)" ]] && mode_denies_other_writers "$dir" || return 1
+  cat >"$work_dir/password-start" <<'SH' || return 1
+#!/bin/sh
+set -eu
+marker=${0%/*}/.revoking-read-tokens
+data=$1
+shift
+if [ -e "$marker" ] || [ -L "$marker" ]; then
+  for path in "$data/.read-token-start-pending" "$data/read-token.json" "$data/http-session"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      echo '未确认执行服务启动前已清理旧凭据' >&2
+      exit 1
+    fi
+  done
+fi
+exec "$@"
+SH
+  put_file "$work_dir/password-start" "$password_launcher" 755 && sync "$password_launcher" "$APP_DIR" || return 1
+  if [[ -f $UNIT_FILE ]]; then
+    guard_password_unit "$UNIT_FILE" "$work_dir/password-unit" &&
+      put_file "$work_dir/password-unit" "$UNIT_FILE" 644 && sync "$UNIT_FILE" "$UNIT_DIR" || return 1
+  fi
   # ':' disables systemd's variable expansion; quote arguments and escape its percent specifiers.
   args=$("$NODE_BIN" -e 'console.log(process.argv.slice(1).map(p => JSON.stringify(p.replaceAll("%", "%%"))).join(" "))' "$revocation_marker" "$DATA_DIR") || return 1
   printf "[Service]\nExecStartPre=:/bin/sh -ec '%s' sh %s\n" "$revocation_prestart" "$args" >"$work_dir/password-guard.conf" || return 1
   put_file "$work_dir/password-guard.conf" "$dir/70-trading-platform-password.conf" 644 &&
     sync "$dir/70-trading-platform-password.conf" "$dir" "$UNIT_DIR" || return 1
   [[ $TEST_MODE == 1 ]] || steady systemctl daemon-reload || return 1
+  [[ $TEST_MODE == 1 || ! -f $UNIT_FILE ]] || password_launcher_loaded || return 1
   : >"$revocation_marker" || return 1
   token_revocation_pending=1
   sync "$revocation_marker" "$APP_DIR"
@@ -169,7 +228,8 @@ stop_password_writer() {
   local loaded state pid
   loaded=$(systemctl show -p LoadState --value "$SERVICE") || [[ $loaded == not-found ]] || return 1
   if [[ $loaded == not-found && ! -e $UNIT_FILE ]]; then return 0; fi
-  if systemctl is-active --quiet "$SERVICE"; then resume_password_writer=1; fi
+  [[ $loaded == loaded ]] && state=$(systemctl show -p ActiveState --value "$SERVICE") || return 1
+  case $state in active|reloading) resume_password_writer=1 ;; inactive|failed) ;; *) return 1 ;; esac
   steady systemctl stop "$SERVICE" || return 1
   state=$(systemctl show -p ActiveState --value "$SERVICE") && pid=$(systemctl show -p MainPID --value "$SERVICE") &&
     [[ $state == inactive && $pid == 0 ]]
@@ -467,6 +527,7 @@ as_root_dir "$APP_DIR" 755
 exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个安装进程正在运行。'
 [[ ! -e $revocation_marker ]] || token_revocation_pending=1
+if [[ -e $revocation_receipt ]]; then sync "$APP_DIR" || fail '未能确认上次只读令牌吊销的目录同步'; fi
 in_legacy_update_unit() {
   # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
   local unit="$SERVICE-update.service" controllers group expected
@@ -1224,6 +1285,10 @@ prepare_record() {
   fi
   printf '%s\n' "$target" >"$out/current" || return 1
   render_to "$target/deploy/trading-platform.service" "$out/executor.service" || return 1
+  if [[ -f $password_launcher ]]; then
+    guard_password_unit "$out/executor.service" "$out/executor.service.next" &&
+      mv -Tf -- "$out/executor.service.next" "$out/executor.service" || return 1
+  fi
   if [[ -f "$target/.control-sha256" ]]; then
     for name in executor control market dex; do
       [[ -f "$target/.$name-sha256" ]] || continue
@@ -1634,6 +1699,7 @@ activate() {
   if ((changes_unit)); then changes+=('systemd 单元'); else skipped+=('systemd 单元（未变化）'); fi
   if [[ "$TEST_MODE" == 1 ]]; then
     if ((token_revocation_pending)); then as_service /bin/sh -ec "$revocation_prestart" sh "$revocation_marker" "$DATA_DIR" || return 1; fi
+    if ((token_revocation_pending)); then as_service "$password_launcher" "$DATA_DIR" /bin/true || return 1; fi
     skipped+=('systemctl（测试模式）'); return 0
   fi
   if ((!changes_unit && !helper_changed)); then
@@ -1643,6 +1709,10 @@ activate() {
   fi
   if ((changes_unit || helper_changed)); then steady systemctl daemon-reload || return 1; fi
   if ((!configured)); then skipped+=('启动服务（尚无 config.json）'); return 0; fi
+  if ((token_revocation_pending)) && ! password_launcher_loaded; then
+    stop_unproved_password_writer
+    log '执行服务的实际启动命令缺少凭据清理检查。'; return 1
+  fi
   enable_service "$SERVICE" || return 1
   if ! systemctl is-active --quiet "$SERVICE"; then action_ex=start
   elif ((change_ex)) || { [[ -n "$exe" ]] && ! running_from "$SERVICE" "$exe"; }; then action_ex=restart; fi
@@ -1681,7 +1751,13 @@ activate() {
     steady systemctl reset-failed "$SERVICE" 2>/dev/null || true
     # restart also starts an inactive unit. A plain start could race an automatic start after the state check:
     # its access-url might already have been written before our marker, leaving a healthy generation unprovable.
-    steady systemctl restart "$SERVICE" && healthy_executor "$exe" || return 1
+    if ! steady systemctl restart "$SERVICE" || { ((token_revocation_pending)) && [[ -e $revocation_witness || -L $revocation_witness ]]; }; then
+      if ((token_revocation_pending)); then
+        stop_unproved_password_writer
+      fi
+      return 1
+    fi
+    healthy_executor "$exe" || return 1
     if [[ -n "$exe" ]] && ! probe_execution_config "$target" "$(read_value "$to/config-key")"; then
       log '新执行服务未能确认目标配置，正在恢复。'; return 1
     fi

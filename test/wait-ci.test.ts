@@ -1,6 +1,11 @@
 // The release gate (scripts/wait-ci.ts): which ci runs let a tag be published, and that every other outcome refuses.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { releaseNodePins } from '../scripts/release-node-pins.mjs';
 import { githubReads, parseRuns, waitForCi, type Run } from '../scripts/wait-ci.ts';
 
 const sha = 'a'.repeat(40);
@@ -27,6 +32,7 @@ function scripted(polls: Array<Run[] | Error>, releaseTime = epoch + 10) {
     options: {
       read: async () => { const poll = polls[Math.min(reads++, polls.length - 1)]; if (poll instanceof Error) throw poll; return poll; },
       signalJobs: async (_run: Run) => new Map([['24.15.0', true], ['24.22.1', true]]),
+      releasePins: () => ['24.15.0', '24.22.1'],
       tag, releaseCreatedAt: async () => releaseTime,
       sleep: async (ms: number) => { clock += ms; },
       now: () => clock,
@@ -179,6 +185,32 @@ test('发布门禁：标签手动补验须实际跑完同一提交主线矩阵�
   const { options } = scripted([[manual]], epoch - 100);
   options.signalJobs = async () => new Map();
   assert.equal((await waitForCi(options)).ok, false);
+});
+
+test('标签无主线矩阵时从上一正式版本取固定版，缺老版或缺版本证据均拒绝', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'signal-pins-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  mkdirSync(join(dir, 'deploy'));
+  const commit = (pin: string) => {
+    writeFileSync(join(dir, 'deploy/install.sh'), `NODE_VERSION=${pin}\n`);
+    git('add', 'deploy/install.sh'); git('commit', '-qm', 'pin');
+  };
+  commit('24.15.0'); git('tag', 'v1.0.0');
+  commit('24.22.1'); git('commit', '--allow-empty', '-qm', 'release'); git('tag', 'v1.1.0');
+  const head = git('rev-parse', 'HEAD');
+  assert.deepEqual(releaseNodePins(head, dir), ['24.15.0', '24.22.1']);
+  const manual = run('workflow_dispatch', 'completed', 'success', 12, { branch: tag });
+  const { options } = scripted([[manual]], epoch - 100);
+  options.releasePins = () => releaseNodePins(head, dir);
+  options.signalJobs = async () => new Map([['24.22.1', true]]);
+  assert.equal((await waitForCi(options)).reason, 'failed');
+  options.signalJobs = async () => new Map([['24.15.0', true], ['24.22.1', true]]);
+  assert.equal((await waitForCi(options)).reason, 'passed');
+  git('tag', '-d', 'v1.0.0');
+  assert.equal((await waitForCi(options)).reason, 'unreadable');
 });
 
 test('发布门禁：以运行、提交、重跑及具体步骤核验运行时报告', async () => {

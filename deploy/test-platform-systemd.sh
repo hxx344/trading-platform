@@ -1013,6 +1013,27 @@ UNIT
   systemctl restart "$service"
   for _ in {1..60}; do if [[ $(readonly_status after) == 200 ]]; then break; fi; sleep 0.5; done
   [[ $(readonly_status after) == 200 && $(readonly_status before) == 401 ]]
+
+  # Clear every ExecStartPre as an old override can do. The real ExecStart guard must block both candidate and fallback.
+  cat >"$unitdir/$service.service.d/99-ci-password-missing.conf" <<UNIT
+[Service]
+Restart=no
+ExecStartPre=
+ExecStartPre=/bin/sh -ec 'echo attempt >> "$data/ci-password-starts"'
+ExecStopPost=/bin/sh -ec 'echo fixture > "$data/read-token.json"'
+UNIT
+  systemctl daemon-reload
+  if printf 'fixture-password-second\n' | bash "$root/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1; then exit 1; fi
+  [[ $(wc -l <"$data/ci-password-starts") == 2 && -f $app/.revoking-read-tokens && -f $data/.read-token-start-pending ]]
+  [[ $(systemctl show -p MainPID --value "$service") == 0 && $(systemctl show -p ActiveState --value "$service") == inactive ]]
+  [[ $(readonly_status after || true) != 200 ]]
+  rm -- "$unitdir/$service.service.d/99-ci-password-missing.conf"
+  systemctl daemon-reload
+  bash "$root/deploy/install.sh" >"$fixture/out" 2>&1
+  [[ $(readonly_status after) == 401 && ! -e $app/.revoking-read-tokens && ! -e $data/.read-token-start-pending ]]
+  curl --noproxy '*' -fsS --max-time 3 -c "$fixture/cookie" -o /dev/null -d 'password=fixture-password-only' "$(url /login)"
+  issue_fixture_token recovered
+  [[ $(readonly_status recovered) == 200 ]]
 fi
 
 printf 'Real systemd acceptance passed (%s).\n' "$scenario"

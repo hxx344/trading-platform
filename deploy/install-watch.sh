@@ -169,10 +169,19 @@ scratch=$(mktemp -d "$root/.install-XXXXXX")
 backup="$scratch/backup" switched=0
 # 记录定时器与心跳接收服务原来的启用与运行状态，失败时按原样恢复。
 declare -A was_enabled=() was_active=()
-for name in "${units[@]:1}"; do
-  systemctl is-enabled --quiet "$name" 2>/dev/null && was_enabled[$name]=1
-  systemctl is-active --quiet "$name" 2>/dev/null && was_active[$name]=1
-done
+remember_unit() {
+  local name=$1 snapshot status=0 load='' active='' enabled=unread key value
+  snapshot=$(systemctl show --all -p LoadState -p ActiveState -p UnitFileState "$name") || status=$?
+  while IFS='=' read -r key value; do
+    case $key in LoadState) load=$value ;; ActiveState) active=$value ;; UnitFileState) enabled=$value ;; esac
+  done <<<"$snapshot"
+  if [[ $load == not-found && $active == inactive && ( -z $enabled || $enabled == not-found ) && ! -e $systemd_dir/$name && ! -L $systemd_dir/$name ]]; then
+    [[ $status == 0 || $status == 4 ]]; return
+  fi
+  [[ $status == 0 && $load == loaded ]] || return 1
+  case $active in active) was_active[$name]=1 ;; inactive|failed) ;; *) return 1 ;; esac
+  case $enabled in enabled|enabled-runtime) was_enabled[$name]=$enabled ;; disabled) ;; *) return 1 ;; esac
+}
 targets=("$root/main_watch.py" "${units[@]/#/$systemd_dir/}" "$command_path" "$config")
 config_index=$((${#targets[@]} - 1)) command_index=$((${#targets[@]} - 2))
 heartbeat_address() {
@@ -188,15 +197,16 @@ PY
 receiver_up() {
   # GET /heartbeat identifies the receiver without writing a beat or reading its token.
   "$python_bin" -I - "$1" "$2" 9>&- <<'PY'
-import sys, urllib.error, urllib.request
-host = f'[{sys.argv[1]}]' if ':' in sys.argv[1] else sys.argv[1]
+import http.client, sys
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=2)
 try:
-    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://{host}:{sys.argv[2]}/heartbeat', timeout=2)
-except urllib.error.HTTPError as error:
-    sys.exit(0 if error.code == 404 and (error.headers.get('Server') or '').split()[:1] == ['main-watch'] else 1)
-except Exception:
-    pass
-sys.exit(1)
+    conn.request('GET', '/heartbeat')
+    response = conn.getresponse()
+    sys.exit(0 if response.status == 404 and (response.getheader('Server') or '').split()[:1] == ['main-watch'] else 1)
+except (OSError, http.client.HTTPException):
+    sys.exit(1)
+finally:
+    conn.close()
 PY
 }
 wait_receiver() {
@@ -222,7 +232,9 @@ restore() {
   ((files_failed == 0)) && systemctl daemon-reload || return 1
   for name in "${units[@]:1}"; do
     if [[ -n ${was_enabled[$name]:-} ]]; then
-      systemctl enable "$name" >/dev/null && systemctl is-enabled --quiet "$name" || failed=1
+      local -a flags=()
+      [[ ${was_enabled[$name]} != enabled-runtime ]] || flags+=(--runtime)
+      systemctl enable "${flags[@]}" "$name" >/dev/null && systemctl is-enabled --quiet "$name" || failed=1
     fi
     if [[ -n ${was_active[$name]:-} ]]; then
       systemctl reset-failed "$name" >/dev/null 2>&1 || true
@@ -443,9 +455,12 @@ id "$service" >/dev/null 2>&1 || useradd --system --user-group --no-create-home 
 [[ $(id -u "$service") != 0 ]] || die '服务账号不能是 root。'
 # 跳过标准与部署成功标准一致：文件与权限不变、定时器在运行、最近一轮在 systemd 下成功，
 # 心跳接收服务的运行状态与配置一致。
+for name in "${units[@]:1}"; do
+  remember_unit "$name" || die "无法确认 $name 的原运行及启用状态，已停止部署。"
+done
 healthy=0
 if [[ -f $config && $(stat -c '%U:%G %a' "$config") == "root:$service 640" && $(stat -c '%U:%G %a' "$etc") == "root:$service 750" ]] &&
-    systemctl is-enabled --quiet "${units[1]}" && systemctl is-active --quiet "${units[1]}" &&
+    [[ -n ${was_enabled[main-watch.timer]:-} && -n ${was_active[main-watch.timer]:-} ]] &&
     [[ $(systemctl show --property=Result --value "${units[0]}") == success ]]; then healthy=1; fi
 for name in "${units[@]}"; do
   [[ $(systemctl show --property=NeedDaemonReload --value "$name") == no ]] || healthy=0
@@ -454,10 +469,10 @@ done
 # 按 UTC 取时间：本地时区缩写（如 CST）会被 date 误解。
 started_at() { local value; value=$(TZ=UTC systemctl show --property=ActiveEnterTimestamp --value "$1"); [[ -n $value ]] && TZ=UTC date -d "$value" +%s || echo 0; }
 if ((${#heartbeat[@]})); then
-  if ! systemctl is-enabled --quiet main-watch-heartbeat.service || ! systemctl is-active --quiet main-watch-heartbeat.service ||
+  if [[ -z ${was_enabled[main-watch-heartbeat.service]:-} || -z ${was_active[main-watch-heartbeat.service]:-} ]] ||
       (( $(started_at main-watch-heartbeat.service) < $(stat -c %Y "$config" "$root/main_watch.py" | sort -n | tail -n 1) )) ||
       ! receiver_up "${heartbeat[1]}" "${heartbeat[2]}"; then healthy=0; fi
-elif systemctl is-active --quiet main-watch-heartbeat.service; then healthy=0; fi
+elif [[ -n ${was_active[main-watch-heartbeat.service]:-} || -n ${was_enabled[main-watch-heartbeat.service]:-} ]]; then healthy=0; fi
 if ((${#changed[@]} == 0 && healthy)); then
   say "版本 $revision_label：程序、配置与服务均未变化，跳过部署。"
   if ((send_test)); then "$command_path" test 9>&-; fi

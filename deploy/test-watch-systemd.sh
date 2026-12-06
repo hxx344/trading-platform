@@ -51,6 +51,8 @@ root = sys.argv[1]
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
+        if self.path == '/ci-receiver':
+            self.send_response_only(404); self.send_header('Server', 'main-watch'); self.end_headers(); return
         self.send_response(200 if self.path == '/api/ready' else 503); self.end_headers()
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
@@ -276,6 +278,21 @@ legacy_state() {
 legacy_state
 touch "$fixture/fail"
 candidate_listen="127.0.0.1:$(free_port)"
+mkdir "$fixture/status-bin"
+cat >"$fixture/status-bin/systemctl" <<'SH'
+#!/bin/sh
+case "$*" in "show --all -p LoadState -p ActiveState -p UnitFileState $CI_STATUS_UNIT")
+  printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; exit 1 ;;
+esac
+exec /usr/bin/systemctl "$@"
+SH
+chmod 755 "$fixture/status-bin/systemctl"
+for affected in main-watch.timer main-watch-heartbeat.service; do
+  if PATH="$fixture/status-bin:$PATH" CI_STATUS_UNIT="$affected" bash "${installer[@]}" --heartbeat-listen "$candidate_listen" >"$fixture/status-failed.log" 2>&1; then exit 1; fi
+  grep -Fq "无法确认 $affected 的原运行及启用状态" "$fixture/status-failed.log"
+  sha256sum --check --status "$fixture/legacy.sha256"
+  legacy_state
+done
 if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-failed.log" 2>&1; then echo 'Expected a failed upgrade' >&2; exit 1; fi
 grep -q '飞书测试消息发送失败' "$fixture/upgrade-failed.log"
 grep -q '已恢复原有文件与定时器状态' "$fixture/upgrade-failed.log"
@@ -304,6 +321,23 @@ saved=$(sed -n 's/^.*原文件备份保留在 \(.*\)。$/\1/p' "$fixture/upgrade
 [[ $saved == /opt/main-watch/.install-*/backup && -d $saved && $(stat -c '%u:%a' "${saved%/*}") == 0:700 ]]
 for index in "${!legacy_files[@]}"; do cmp -- "$saved/$index" "${legacy_files[$index]}"; done
 sha256sum --check --status "$fixture/legacy.sha256"
+# An unrelated process at the restored address redirects to a different listener with the expected identity.
+cat >"$fixture/redirect.py" <<'PY'
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header('Location', 'http://127.0.0.1:' + sys.argv[2] + '/ci-receiver')
+        self.end_headers()
+http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+PY
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I %s/redirect.py %s %s\n' "$fixture" "${legacy_listen##*:}" "$port" >"$override"
+systemctl daemon-reload
+if bash "${installer[@]}" --heartbeat-listen "$candidate_listen" --test >"$fixture/upgrade-redirect.log" 2>&1; then exit 1; fi
+[[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' "http://$legacy_listen/heartbeat") == 302 ]]
+saved=$(sed -n 's/^.*原文件备份保留在 \(.*\)。$/\1/p' "$fixture/upgrade-redirect.log")
+[[ $saved == /opt/main-watch/.install-*/backup && -d $saved ]]
+for index in "${!legacy_files[@]}"; do cmp -- "$saved/$index" "${legacy_files[$index]}"; done
 rm -- "$override"
 systemctl daemon-reload
 systemctl restart main-watch-heartbeat.service

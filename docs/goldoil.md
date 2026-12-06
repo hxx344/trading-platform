@@ -132,28 +132,24 @@
 
 ## 6 尚待实测
 
-本次核查按 R3 处理合约数量单位。Binance 与 Bybit 的专用商品合约（XAU、CL、BZ）若基础资产缺失或与合约名不符，执行器须拒绝该合约的规格读取，避免把别的资产按一单位黄金或原油折算。OKX 已核对面值币种。上游恢复一致后可重新读取；不改委托、已有任务、配置或库结构。回滚目标为 v0.194.0，回退会恢复此前较宽松的身份检查。三所当前实际挂牌参数与真实最小下单仍须单独验证。
+本次核查按 R3 处理合约数量单位。Binance 与 Bybit 的专用商品合约（XAU、CL、BZ）若基础资产缺失或与合约名不符，执行器拒绝该合约的规格读取。OKX 同时核对面值币种。上游恢复一致后可重新读取。回退至 v0.194.0 会恢复较宽松的身份检查。
 
-- 三所 `XAUUSDT` 的合约乘数、步长、最小名义与合约类型：
-  - Binance 是否为 `TRADIFI_PERPETUAL`、账户是否已签相应协议；
-  - Bybit 是否为 `LinearPerpetual`；
-  - OKX `XAU-USDT-SWAP` 的面值。
-  - 预览按交易所当时返回的规则校验。
+- 三所挂牌规格见下表。具体账户是否已开通 Binance TradFi 权限仍待核实。每次预览按其时点的目录校验。
 - 黄金与原油休市时段（周末、节假日、每日休市）交易所是否仍返回盘口、是否为冻结旧价。实测前不要在休市时段下金油单。
 - 实盘最小金额同所开平各一次，须用户当次授权。
 - Bybit 追价策略按编号核对时只查该腿合约（[hynix.md](hynix.md) 第 2 节），加入 XAU 后同样适用。
 
 ### XAU 公开目录证据（2026-12-06，#73）
 
-以下数值全为离线测试输入与适配结果。三所真实原始响应、采集时间和当时挂牌状态均缺失。本次核查限定离线，旧监控审查记有 Binance HTTP 451。
+以下是 2026-12-06 16:49:52（北京时间）通过无凭据公开 GET 取到的目录产品行。固定夹具保存了各所返回的 XAU 完整产品行、请求地址、采集时刻和可用的服务端时间。上市时间使用 UTC。[原始产品行](../test/fixtures/xau-public-instruments-2026-12-06.json)
 
-| 公开 GET 接口 | 夹具合约、状态与类型 | 报价 / 结算 | 每一数量单位 | 数量步长 / 最小量 / 最小名义（USDT） | 上市时间 |
+| 公开来源 | 合约、状态与类型 | 报价 / 结算 | 每一数量单位 | 数量步长 / 最小量 / 最小名义（USDT） | 上市时间（UTC） |
 | --- | --- | --- | --- | --- | --- |
-| Binance `/fapi/v1/exchangeInfo` | XAUUSDT，TRADING，TRADIFI_PERPETUAL | USDT / USDT | 1 XAU | 0.1 / 0.1 / 5 | 监控校验 `onboardDate`，与 CL、BZ 取最晚值并向上对齐 15 分钟。真实值未知 |
-| Bybit `/v5/market/instruments-info`，linear | XAUUSDT，Trading，LinearPerpetual | USDT / USDT | 1 XAU | 0.1 / 0.1 / 5 | 适配规格不输出上市时间，真实值未知 |
-| OKX `/api/v5/public/instruments`，SWAP | XAU-USDT-SWAP，live，linear，映射到 XAUUSDT | 合约以 USDT 报价 / USDT 结算 | `ctVal 0.01 × ctMult 2 = 0.02` XAU / 张 | 1 张 / 1 张 / 适配器以 0 表示没有额外名义下限，场所规则待核实 | 适配规格不输出上市时间，真实值未知 |
+| [Binance exchangeInfo](https://fapi.binance.com/fapi/v1/exchangeInfo) | XAUUSDT，TRADING，TRADIFI_PERPETUAL | USDT / USDT | 1 XAU | 0.001 / 0.001 / 5 | 2025-12-11 08:05:00 |
+| [Bybit instruments-info](https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=XAUUSDT) | XAUUSDT，Trading，LinearPerpetual | USDT / USDT | 1 XAU | 0.001 / 0.001 / 5 | 2026-03-09 02:14:00 |
+| [OKX instruments](https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=XAU-USDT-SWAP) | XAU-USDT-SWAP，live，linear | XAU-USDT / USDT | `ctVal 0.001 × ctMult 1` XAU / 张 | 1 张 / 1 张 / 目录未给独立的 USDT 名义下限 | 2025-04-09 10:00:00.563 |
 
-三份夹具经正式连接器的公开 GET 路径读取。XAU 缺失或错误的单位、非交易状态和错配类型会被拒绝。独立监控测试还覆盖 XAU 失效而原油报价继续更新。补齐真实证据需要带采集时间、来源和版本的公开目录原文，各字段按该快照重新核对。[规格测试](../test/goldoil-instruments.test.ts)、[监控测试](../test/monitor-goldoil.test.ts)
+三个正式适配器均能解析上述快照。OKX 的独立名义下限字段缺失，适配器以 0 表示未设置额外门槛，仍执行合约最少一张的检查。另保留不同面值和步长的合成夹具，覆盖缺字段、错币种、错类型和非交易状态。单所 XAU 失效时，原油报价仍可更新。[规格测试](../test/goldoil-instruments.test.ts) · [监控测试](../test/monitor-goldoil.test.ts)
 
 ## 7 本次不做（后置）
 

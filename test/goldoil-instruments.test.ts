@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
@@ -37,6 +38,17 @@ test('XAU 三所公开规格通过各自适配器校验数量单位、步长、�
     assert.deepEqual([result.symbol, result.kind, result.settleAsset], [symbol, 'linear-perpetual', 'USDT']);
     assert.deepEqual([result.contractSize, result.quantityStep, result.minQuantity, result.minNotional],
       venue === 'okx' ? ['0.02', '1', '1', '0'] : ['1', '0.1', '0.1', '5']);
+  }
+});
+
+test('2026-12-06 公开 XAU 目录的实际产品行经正式适配器解析', async () => {
+  const file = new URL('./fixtures/xau-public-instruments-2026-12-06.json', import.meta.url);
+  const observed = JSON.parse(readFileSync(file, 'utf8')) as Record<Exchange, { row: Record<string, unknown> }>;
+  for (const venue of ['binance', 'bybit', 'okx'] as const) {
+    const spec = await reader(venue, observed[venue].row);
+    assert.deepEqual([spec.symbol, spec.kind, spec.settleAsset], [symbol, 'linear-perpetual', 'USDT']);
+    assert.deepEqual([spec.contractSize, spec.quantityStep, spec.minQuantity, spec.minNotional],
+      venue === 'okx' ? ['0.001', '1', '1', '0'] : ['1', '0.001', '0.001', '5']);
   }
 });
 

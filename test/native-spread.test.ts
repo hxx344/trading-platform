@@ -314,6 +314,41 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     await assert.rejects(lookup('external', 'order_id'), readFailed);
   });
 
+  await t.test('终态复核保留后页读失败、限制请求，也读取较早历史行后的已声明候选页', async () => {
+    const id = 'verify-budget', at = h.clock.now;
+    const row = { ...external, order_id: id, rfq_id: undefined, status: 'canceled', filled_qty: '0.003', execution_price: '99000', created_at: at };
+    const query = () => connector.query(binding, request, { ...options, remoteId: id, varOrderIdentity: { source: 'order_id', order_id: id },
+      varPersistedFill: { filledQuantity: '0.003', averagePrice: '99000' }, expectedAssetClass: 'crypto' });
+    orders = q => q.has('order_id') ? (q.get('offset') === '0' ? { orders: [row], total: 2 } : {}) : { orders: [row], total: 1 };
+    await assert.rejects(query(), readFailed);
+    orders = q => q.has('order_id') ? {} : { orders: [row], total: 1 };
+    await assert.rejects(query(), readFailed);
+    const bad = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cleared' };
+    orders = q => q.has('order_id') ? { orders: [row, bad], has_more: true } : { orders: [row], total: 1 };
+    assert.equal((await query())?.status, 'fill-observed');
+    orders = q => q.has('order_id') ? { orders: [{ ...row, filled_qty: '0.006' }, bad], total: 2 } : { orders: [row], total: 1 };
+    await assert.rejects(query(), /原单终态冲突/);
+    let calls = 0;
+    orders = q => {
+      calls++;
+      const offset = Number(q.get('offset'));
+      return { orders: [offset === 0 ? row : { order_id: `unrelated-${offset}`, status: 'cleared' }], total: 100_000, offset };
+    };
+    await assert.rejects(query(), /分页上限/);
+    assert.equal(calls, 65, '发现候选后至多再读 64 页');
+    calls = 0;
+    orders = q => {
+      calls++;
+      if (q.has('order_id')) return { orders: [row], total: 1 };
+      assert.equal(q.get('order'), 'desc');
+      return Number(q.get('offset')) === 0
+        ? { orders: [row, { ...row, order_id: 'older', created_at: at - 1 }], total: 3 }
+        : { orders: [{ ...row, filled_qty: '0.006' }], total: 3 };
+    };
+    await assert.rejects(query(), /原单终态冲突/);
+    assert.equal(calls, 3);
+  });
+
   await t.test('两份委托列表的 JSON 键顺序无关，行或值矛盾拒绝', async () => {
     const row = { ...external, instrument: { underlying: 'BTC', settlement_asset: 'USDC' } };
     const mirror = { instrument: { settlement_asset: 'USDC', underlying: 'BTC' }, ...Object.fromEntries(Object.entries(external).reverse()) };
@@ -1774,6 +1809,56 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity,
         marketCalls, fakeBn.orders.size, [...fakeBn.orders.values()].at(-1)?.origQty], [false, 'canceled', '3', '3', before + 1, hedgeBefore + 1, '3.000']);
     });
+
+    for (const path of ['精确查询第二页', '已核实 RFQ 编号', '标的历史', '一致终态'] as const) {
+      await t.test(`原单终态复核：${path}，SQLite 重启后只对冲已确认的差额`, async () => {
+        const id = 'terminal-order', rfq = 'terminal-rfq', before = marketCalls, hedgeBefore = fakeBn.orders.size;
+        const jobId = await acceptedLead(id, { order_id: id }, false);
+        const partial = { order_id: id, ...(path === '标的历史' ? {} : { rfq_id: rfq }), underlying: 'KAITO', side: 'buy', qty: '10', filled_qty: '3',
+          execution_price: '70.12', status: 'partially_filled', updated_at: new Date(now).toISOString() };
+        positions.push({ underlying: 'KAITO', qty: '3' });
+        history = () => ({ orders: [partial], total: 1 });
+        await ex.tickJobs();
+        assert.deepEqual([ex.jobView(jobId).legs[1].filledQuantity, fakeBn.orders.size], ['3', hedgeBefore + 1]);
+        reopenExecutor(1_000);
+        const three = { ...partial, status: 'cancelled', updated_at: new Date(now).toISOString() };
+        const six = { ...three, filled_qty: '6' };
+        positions[0].qty = '6';
+        const calls: string[] = [];
+        history = q => {
+          const source = q.has('order_id') ? 'order' : q.has('rfq_id') ? 'rfq' : 'symbol';
+          const offset = Number(q.get('offset'));
+          calls.push(`${source}:${offset}`);
+          if (path === '精确查询第二页' && source === 'order') return { orders: [offset === 0 ? three : six], offset, total: 2 };
+          const row = path === '一致终态' || (path === '已核实 RFQ 编号' && source === 'order') || (path === '标的历史' && source === 'symbol') ? six : three;
+          return { orders: [row], total: 1 };
+        };
+        if (path !== '一致终态') {
+          const assertHeld = () => {
+            const job = ex.jobView(jobId);
+            assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity, fakeBn.orders.size],
+              [true, 'open', '3', '3', hedgeBefore + 1]);
+          };
+          await ex.tickJobs();
+          assertHeld();
+          assert.ok(calls.includes(path === '精确查询第二页' ? 'order:1' : path === '已核实 RFQ 编号' ? 'rfq:0' : 'symbol:0'));
+          assert.ok(calls.length <= 4);
+          reopenExecutor(1_000);
+          history = () => ({ orders: [three], total: 1 });
+          await ex.tickJobs();
+          assertHeld();
+          history = q => q.has('order_id') ? { orders: [six], total: 1 } : { orders: [], total: 0 };
+          await ex.tickJobs();
+          assertHeld();
+          history = () => ({ orders: [six], total: 1 });
+        }
+        const job = await settle({ ex, advance } as Harness, jobId);
+        const hedges = [...fakeBn.orders.values()].slice(hedgeBefore).map(order => order.origQty);
+        assert.deepEqual([job.status, job.locked, job.legs[0].filledQuantity, job.legs[1].filledQuantity, marketCalls, hedges],
+          ['completed', false, '6', '6', before + 1, ['3.000', '3.000']]);
+        if (path === '一致终态') assert.deepEqual(calls, ['order:0', 'rfq:0', 'symbol:0']);
+      });
+    }
 
     for (const foreign of [false, true]) {
       await t.test(foreign ? '对冲账户截然不同的同名字段保留外部委托拦截' : 'Var 对冲首单已补出双编号，活动视图短时只回 RFQ 编号仍能补余量', async () => {

@@ -6,7 +6,7 @@ import {
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
-  STRATEGY_ID, OrderOwnerConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
+  STRATEGY_ID, OrderOwnerConflict, VarTerminalConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type VenueConnector,
 } from '../connector.ts';
 import type { Store } from '../store.ts';
@@ -230,6 +230,8 @@ export interface Operation {
   state: OpState;
   remoteId: string | null;
   varOrderIdentity?: VarOrderIdentity;
+  /** Highest disputed terminal claim, never included in booked fills until the venue sources agree. */
+  varDisputedFill?: string;
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
@@ -1711,6 +1713,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const { error } = evidence;
       write(() => {
         const current = readOp(op.id);
+        if (SETTLED.has(current.state)) return;
+        if (error instanceof VarTerminalConflict && current.varOrderIdentity && sameVarOrder(current.varOrderIdentity, error.identity)) {
+          current.varOrderIdentity = { ...current.varOrderIdentity, ...error.identity, source: current.varOrderIdentity.source };
+          if (current.varDisputedFill === undefined || cmp(error.highestFill, current.varDisputedFill) > 0) {
+            current.varDisputedFill = error.highestFill;
+            event(job.id, 'variational-terminal-conflict', { op: op.id, reported: error.highestFill, confirmed: current.filledQuantity, detail: error.message });
+          }
+        }
         current.note = `核对读取失败：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`; current.lastCheckedAt = now();
         // Misses must be consecutive answers; a failed read in between starts the count again.
         if (current.state === 'unknown') { current.absentChecks = 0; current.absentAt = null; }
@@ -1721,8 +1731,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (evidence.type === 'found') {
       return write(() => {
         const current = readOp(op.id);
-        if (SETTLED.has(current.state)) return;
+        if (SETTLED.has(current.state) || current.varDisputedFill !== op.varDisputedFill) return;
+        if (current.varDisputedFill !== undefined && (!evidence.report.terminal || cmp(evidence.report.filledQuantity, current.varDisputedFill) < 0)) return;
         const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue); current.note = null;
+        if (evidence.report.terminal) delete current.varDisputedFill;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
       });

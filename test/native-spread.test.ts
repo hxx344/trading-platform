@@ -136,6 +136,77 @@ test('原生规则报价有效期包含报价年龄上限的最后一毫秒', ()
 }));
 
 const mixedPairTicket: NativeTicket = { ...manual, shortVenue: 'variational' };
+
+test('Variational 账户快照和原号查单要求完整数组，后续页的外部委托阻止开仓', t => variationalPairFixture(async (h, simulated) => {
+  const wallet = '0x111122223333444455556666777788889999aaaa';
+  const expiresAt = h.clock.now + 3_600_000, token = fakeVariationalToken(expiresAt, 'account-read', wallet);
+  const binding = { venue: 'variational', accountId: wallet, accountMode: 'one-way', credentialVersion: 1, environment: 'mainnet' } as const;
+  let positions: unknown = { positions: [] };
+  let orders: (query: URLSearchParams) => unknown = () => ({ orders: [] });
+  const reads: string[] = [];
+  const fetcher: Parameters<typeof createVariationalSession>[0]['fetcher'] = async url => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === '/api/positions') { reads.push('positions'); return Response.json(positions); }
+    assert.equal(pathname, '/api/orders/v2');
+    if (!searchParams.has('rfq_id')) assert.equal(searchParams.get('underlying'), 'BTC');
+    reads.push(searchParams.get('rfq_id') ?? searchParams.get('offset')!);
+    return Response.json(orders(searchParams));
+  };
+  const session = createVariationalSession({ dir: h.dir, now: () => h.clock.now, fetcher, log() {} });
+  t.after(() => session.stop());
+  t.mock.method(session, 'tradingCredentials', () => ({ token, address: wallet, rawAddress: wallet, revision: 1, credentialVersion: 1, expiresAt }));
+  const connector = createVariationalConnector({ session, now: () => h.clock.now, fetcher });
+  const options = { signal: new AbortController().signal }, symbol = mixedPairTicket.symbol;
+  const readFailed = { kind: 'read-failed' };
+  simulated.openAccount(wallet, { [symbol]: 'one-way' });
+  h.ex.registerAccount({ ...binding, environment: 'simulated' });
+  t.mock.method(simulated, 'account', (...[, symbols, options]: Parameters<typeof simulated.account>) => connector.account(binding, symbols, options));
+
+  const preview = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  assert.deepEqual((await connector.nativePositions!(binding, options)).positions, []);
+  positions = { error: 'incomplete' };
+  await assert.rejects(h.ex.nativePreview(mixedPairTicket, SESSION), { code: 'venue_read_failed' });
+  await assert.rejects(connector.nativePositions!(binding, options), readFailed);
+  positions = [];
+  orders = () => ({ result: null });
+  await assert.rejects(h.ex.nativePreview(mixedPairTicket, SESSION), { code: 'venue_read_failed' });
+
+  const request = { clientOrderId: 'local', symbol, side: 'sell', positionSide: 'short', quantity: '0.01', type: 'market', limitPrice: null, reduceOnly: false } as const;
+  const lookup = () => connector.query(binding, request, { ...options, expectedAssetClass: 'crypto', remoteId: 'external' });
+  await assert.rejects(lookup(), readFailed);
+  orders = q => q.has('rfq_id') ? { result: [] } : { error: 'incomplete' };
+  await assert.rejects(lookup(), readFailed);
+  orders = () => ({ result: [] });
+  assert.equal(await lookup(), null);
+
+  const closed = Array.from({ length: 50 }, (_, index) => ({ rfq_id: `closed-${index}`, underlying: 'BTC', status: 'cleared' }));
+  const external = { rfq_id: 'external', underlying: 'BTC', status: 'pending', side: 'sell', qty: '0.01' };
+  orders = q => {
+    if (q.has('rfq_id')) return [];
+    switch (q.get('offset')) {
+      case '0': return { result: closed };
+      case '50': return { orders: [external] };
+      default: return [];
+    }
+  };
+  reads.length = 0;
+  await assert.rejects(h.ex.nativePreview(mixedPairTicket, SESSION), { code: 'external_orders' });
+  assert.deepEqual(reads, ['0', '50', '51', 'positions']);
+  assert.equal((await lookup())?.remoteId, 'external');
+
+  orders = () => ({ result: closed });
+  await assert.rejects(connector.account(binding, [symbol], options), readFailed);
+  orders = () => ({ result: [], pagination: { has_more: true } });
+  await assert.rejects(connector.account(binding, [symbol], options), readFailed);
+  orders = q => q.get('offset') === '0' ? { result: closed, pagination: { total: 51 } } : [];
+  await assert.rejects(connector.account(binding, [symbol], options), readFailed);
+
+  orders = () => ({ message: 'temporarily unavailable' });
+  const id = h.ex.confirm(confirm(preview.id), SESSION).job.id;
+  await h.ex.tickJobs();
+  assert.match(h.ex.jobView(id).reason ?? '', /委托列表/);
+  assert.deepEqual([h.binance.arrived.place, simulated.arrived.place], [0, 0]);
+}));
 const quoteWindowMs = DEFAULT_BUDGETS.pairQuoteWindowMs;
 
 for (const [longVenue, shortVenue] of [['variational', 'binance'], ['binance', 'variational']] as const) {

@@ -29,6 +29,8 @@ Variational 连接器在准备发送市价单后重新读取磁盘会话，核�
 
 账户时效从开始取样时刻和返回的快照时间中取较早者。Var 先读活动委托，再读持仓，使查询间的成交可以反映在持仓中。含 Var 的交互预览允许服务读取至多 55 秒，网页等待 60 秒。请求断开或超时会停止读取，预览未完成时不会留下可确认的记录。普通两家 CEX 的网页预览等待 30 秒。
 
+Variational 账户核对按标的分页读取委托，涵盖所有活动状态，再取持仓。交易所须给出明确的列表。订单页重复、分页超过上限或应答缺少列表时，本轮开仓检查失败。按原交易所编号查单时，编号查询和后备历史读取使用相同的列表校验。[审查与回退](reviews/2026-12-06-variational-account-evidence.md)
+
 「双边标的详情」（`GET /api/native-spread/details` 与 `NativeSpreadDetails.tsx`）提供双所并发快照对比（350ms 标的防抖 + 400ms 数量防抖，每 5 秒轮询并支持手动刷新）：
 - **价差对比**：开仓毛价差、平仓毛价差、中间价差、按目标数量的估算成交价差（CEX L2 吃单 VWAP 对照 Variational 认证 `indicative`）、盘口陈旧标记及 `跨币结算` 提示；
 - **资金费对比**：两腿当前/预测单期费率（Variational 取 `predicted_funding_rate`，OKX `nextAt` 取 `fundingTime ?? nextFundingTime` 并校验 `settleCcy === 'USDT' && state === 'live'` 与无交割时间）、周期（1h/4h/8h）、折算 8h 与年化、下次结算时间，以及自动按多空方向计算的净资金费差与净收/净付方向；

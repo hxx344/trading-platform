@@ -554,7 +554,7 @@ export interface ApyxHedgeRecord {
   error: string | null;
 }
 
-export type ApproveTxStatus = 'prepared' | 'sent' | 'confirmed' | 'reverted' | 'replaced' | 'rejected';
+export type ApproveTxStatus = 'prepared' | 'sent' | 'confirmed' | 'reverted' | 'replaced' | 'rejected' | 'unverified';
 
 export interface ApyxApproveTxRecord {
   txHash: string;

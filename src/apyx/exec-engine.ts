@@ -47,6 +47,7 @@ import {
   broadcastSignedTransaction,
   buildVaultOwnerCalldata,
   checkApproveReceipt,
+  checkLegacyNonceBeforeSigning,
   type ApyxReceiptSearches,
   cleanApyxWalletTemps,
   createEthMainnetRpc,
@@ -314,6 +315,7 @@ export class ApyxExecEngine {
   // 钱包与主网状态
   private walletEpoch = 0;
   private receiptSearches: ApyxReceiptSearches = new Map();
+  private legacyReceiptWork: Promise<void> | null = null;
   private lastAttemptedRecoveryEpoch = -1;
   private wallet: ApyxWalletFile | null = null;
   private walletError: string | null = null;
@@ -1045,6 +1047,10 @@ export class ApyxExecEngine {
         if (error instanceof ContractError) throw error;
         throw new ContractError(502, 'rpc_failed', `估算主网授权交易失败：${sanitizeExecError(error)}`);
       }
+      await checkLegacyNonceBeforeSigning(rpc, opAddr, this.store.highestUnverifiedNonce(opAddr), plan.nonce);
+      if (!this.wallet || this.walletMode() !== 'eoa' || this.operatorAddress() !== opAddr || this.ioStopCtrl.signal.aborted) {
+        throw new ContractError(409, 'wallet_changed', '原授权钱包已更换或服务已停止');
+      }
       const signed = signApproveTransaction(plan, walletOperatorPrivateKey(this.wallet));
       const t = this.now();
       const rec: ApyxApproveTxRecord = {
@@ -1067,8 +1073,9 @@ export class ApyxExecEngine {
       };
       // L095 / L212：广播前先落盘
       this.store.tx(() => {
-        this.store.insertApproveTx(rec);
+        this.store.insertApproveTx(rec, true);
       });
+      this.store.beginWalletBroadcast('approve', rec.txHash);
       try {
         const res = await broadcastSignedTransaction(rpc, signed);
         if (res.outcome === 'rejected') {
@@ -1109,7 +1116,7 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'wallet_mismatch', '确认地址与当前 Vault 金库地址不一致');
       }
       if (this.store.listPendingVaultTxs(vaultAddr).length > 0) {
-        throw new ContractError(409, 'vault_tx_pending', '已有在途 Vault 链上交易正在等待确认，请稍后再试');
+        throw new ContractError(409, 'vault_tx_pending', '已有在途 Vault 交易。需立即急停时，请在钱包页生成 pause() 调用并由冷 Owner 的独立账户提交，在途原哈希继续核对');
       }
       const res = await this.executeVaultOperatorTx({ kind: 'emergency_pause' }, {
         reason: '人工触发 Vault emergencyPause() 链上急停',
@@ -1304,6 +1311,10 @@ export class ApyxExecEngine {
         return { tx: null, error: this.handleVaultTxFailure(error, action.kind) };
       }
 
+      await checkLegacyNonceBeforeSigning(rpc, opAddr, this.store.highestUnverifiedNonce(opAddr), plan.nonce);
+      if (this.vaultAddress() !== vaultAddr || this.operatorAddress() !== opAddr || options.signal.aborted) {
+        throw new ContractError(409, 'wallet_changed', '原 Vault、Operator 或运行状态已变化');
+      }
       const signed = signVaultOperatorTx(plan, opKey);
       const t = this.now();
       const rec: ApyxVaultTxRecord = {
@@ -1326,8 +1337,9 @@ export class ApyxExecEngine {
       };
       // L095 / L212：链上广播前先落盘 prepared
       this.store.tx(() => {
-        this.store.insertVaultTx(rec);
+        this.store.insertVaultTx(rec, true);
       });
+      this.store.beginWalletBroadcast('vault', rec.txHash);
 
       try {
         const res = await broadcastSignedTransaction(rpc, signed);
@@ -1392,6 +1404,7 @@ export class ApyxExecEngine {
   private async runTick(signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.closed || this.draining) return;
     this.lastTickAt = this.now();
+    this.scheduleLegacyReceipts(signal);
 
     // 1. 首次冷启动恢复
     if (!this.bootRecovered) {
@@ -1729,32 +1742,62 @@ export class ApyxExecEngine {
     }
   }
 
+  private scheduleLegacyReceipts(signal: AbortSignal): void {
+    if (!this.wallet || this.legacyReceiptWork) return;
+    const wallet = this.wallet, epoch = this.walletEpoch;
+    const rows = this.store.legacyReceipts(walletOperatorAddress(wallet), walletVaultAddress(wallet), this.now());
+    if (!rows.length) return;
+    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), signal);
+    const work = (async () => {
+      for (const row of rows) {
+        if (signal.aborted || this.draining || this.closed || this.walletEpoch !== epoch) return;
+        const searches: ApyxReceiptSearches = new Map();
+        searches.set(row.hash, row.search);
+        const result = await checkApproveReceipt(rpc, row.sender, row.hash, row.nonce, {
+          now: this.now, searches, submittedAt: row.createdAt,
+          knownBlock: row.blockNumber !== null && row.blockHash ? { number: row.blockNumber, hash: row.blockHash } : undefined,
+        }).catch(() => ({ state: 'pending' as const, blockNumber: null, blockHash: null, detail: '无法核实旧交易的主网身份或回执，请核对原地址、nonce 和节点' }));
+        if (signal.aborted || this.draining || this.closed || this.walletEpoch !== epoch) return;
+        // 只校正交易表，保留原 UID。CoW 成交/作废由 UID 跟踪处理；旧结果禁止重放交易业务回调。
+        this.store.updateLegacyReceipt(row, result, searches.get(row.hash), this.now());
+      }
+    })().catch(error => this.log(`核对历史链上交易失败：${sanitizeExecError(error)}`)).finally(() => {
+      if (this.legacyReceiptWork === work) this.legacyReceiptWork = null;
+    });
+    this.legacyReceiptWork = work;
+  }
+
   private async reconcilePendingApproves(signal: AbortSignal): Promise<void> {
     if (!this.wallet) return;
-    const pending = this.store.listPendingApproveTxs();
+    const epoch = this.walletEpoch;
+    const pending = this.store.listPendingApproveTxs(walletOperatorAddress(this.wallet));
     if (pending.length === 0) return;
     const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
     for (const tx of pending) {
-      if (signal.aborted) break;
+      if (signal.aborted || epoch !== this.walletEpoch) break;
+      if (this.store.closeNeverBroadcast('approve', tx.txHash, this.now())) continue;
       try {
+        if (!this.receiptSearches.has(tx.txHash)) this.receiptSearches.set(tx.txHash, this.store.loadPendingReceiptSearch('approve', tx.txHash));
         const res = await checkApproveReceipt(rpc, tx.owner, tx.txHash, tx.nonce, {
           submittedAt: tx.createdAt,
           searches: this.receiptSearches,
           now: this.now,
         });
+        if (signal.aborted || this.closed || epoch !== this.walletEpoch) return;
+        if (res.state === 'pending') this.store.savePendingReceiptSearch('approve', tx.txHash, this.receiptSearches.get(tx.txHash));
         if (res.state === 'pending' && res.detail && res.detail !== tx.error) {
           this.store.notePendingTx('approve', tx.txHash, res.detail, this.now());
         }
         if (res.state !== 'pending') {
-          this.store.updateApproveTx({
+          const changed = this.store.updateApproveTx({
             ...tx,
             status: res.state,
             blockNumber: res.blockNumber,
             blockHash: res.blockHash,
             updatedAt: this.now(),
             error: res.state === 'reverted' ? '授权交易链上回滚' : res.detail ?? null,
-          });
-          if (res.state === 'confirmed') {
+          }, true);
+          if (changed && res.state === 'confirmed') {
             await this.refreshWalletOnchainState(signal, true).catch(() => undefined);
           }
         }
@@ -1765,31 +1808,37 @@ export class ApyxExecEngine {
   }
 
   private async reconcilePendingVaultTxs(signal: AbortSignal): Promise<void> {
-    if (!this.wallet) return;
-    const pending = this.store.listPendingVaultTxs();
+    if (!this.wallet || !this.vaultAddress()) return;
+    const epoch = this.walletEpoch, sender = walletOperatorAddress(this.wallet);
+    const pending = this.store.listPendingVaultTxs(this.vaultAddress()!).filter(tx => tx.operatorAddress.toLowerCase() === sender);
     if (pending.length === 0) return;
     const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
     for (const tx of pending) {
-      if (signal.aborted) break;
+      if (signal.aborted || epoch !== this.walletEpoch) break;
+      if (this.store.closeNeverBroadcast('vault', tx.txHash, this.now())) continue;
       try {
+        if (!this.receiptSearches.has(tx.txHash)) this.receiptSearches.set(tx.txHash, this.store.loadPendingReceiptSearch('vault', tx.txHash));
         const res = await checkApproveReceipt(rpc, tx.operatorAddress, tx.txHash, tx.nonce, {
           submittedAt: tx.createdAt,
           searches: this.receiptSearches,
           now: this.now,
         });
+        if (signal.aborted || this.closed || epoch !== this.walletEpoch) return;
         if (res.state === 'pending') {
+          this.store.savePendingReceiptSearch('vault', tx.txHash, this.receiptSearches.get(tx.txHash));
           if (res.detail && res.detail !== tx.error) this.store.notePendingTx('vault', tx.txHash, res.detail, this.now());
           continue;
         }
         const nowMs = this.now();
-        this.store.updateVaultTx({
+        const changed = this.store.updateVaultTx({
           ...tx,
           status: res.state,
           blockNumber: res.blockNumber,
           blockHash: res.blockHash,
           updatedAt: nowMs,
           error: res.state === 'reverted' ? 'Vault 链上风控交易执行回滚' : res.detail ?? null,
-        });
+        }, true);
+        if (!changed) continue;
 
         const uids = tx.orderUids.map(x => x.toLowerCase());
 
@@ -3653,6 +3702,7 @@ export class ApyxExecEngine {
         await Promise.race([
           Promise.allSettled([
             this.tickInflight ?? Promise.resolve(),
+            this.legacyReceiptWork ?? Promise.resolve(),
             this.lifecycleQueue,
             this.vaultTxQueue,
             ...this.positionLocks.values(),

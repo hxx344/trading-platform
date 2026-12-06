@@ -193,7 +193,7 @@ test('手动刷新单飞锁、冷却、L202 按 runId 精确中止，以及正�
     assert.equal(afterExec.taskId, 'task-999');
     assert.match(env.service.view().memory.recent[0]!.outcomeNote!, /task-999/);
 
-    // A task that ended unfilled reopens only the proposal it was marked with, and only while that is the newest one
+    // A task that ended unfilled reopens only the proposal it was marked with, and only while nothing valid came after it
     env.service.reopenUnfilled('task-000');
     assert.equal(env.service.view().proposals.find(p => p.id === activeId)!.status, 'executed');
     env.service.reopenUnfilled('task-999');

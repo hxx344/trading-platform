@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { anySignal } from '../any-signal.mjs';
 import {
-  VenueError, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport,
+  VarTerminalConflict, VenueError, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport,
   type OrderRequest, type OrderStatus, type PlaceOptions, type QuoteOptions, type VenueConnector,
 } from '../connector.ts';
 import { VAR_ORDER_ID_FIELDS, parseVarOrderIdentity, sameVarOrder, type VarOrderIdentity, type VarOrderIdField, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type Quote } from '../contracts.ts';
@@ -53,6 +53,7 @@ const MAX_BOUNDED_CACHE = 256;
 const ORDER_PAGE_SIZE = 100;
 const HISTORY_PAGE_CONCURRENCY = 4;
 const HISTORY_TIMEOUT_MS = 120_000;
+const TERMINAL_RECHECK_PAGES = 64;
 const MAX_ACTIVE_ORDERS = 5_000;
 
 type VarCryptoInstrument = {
@@ -82,6 +83,7 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_BOUNDED_
 
 /** Distinguishes explicit contract-qualification rejections from transient stats/parse failures (L084). */
 class StatsRejectionError extends ShapeError {}
+class MissingOrderFill extends ShapeError {}
 
 const TERMINAL_STATUS: Record<string, OrderStatus> = {
   cleared: 'filled',
@@ -135,15 +137,17 @@ function orderIdentity(row: Record<string, unknown>): VarOrderIdentity {
 
 type HistoryOrder = Record<string, unknown>;
 type VarOrderReport = OrderReport & { varOrderIdentity: VarOrderIdentity };
-type ReadOrderPages = (filter: Record<string, string>) => AsyncIterable<HistoryOrder[]>;
+type HistoryPage = { rows: HistoryOrder[]; more: boolean; error?: unknown };
+type ReadOrderPages = (filter: Record<string, string>, beforeRequest?: () => void) => AsyncIterable<HistoryPage>;
 type ParseHistoryOrder = (row: HistoryOrder, identity: VarOrderIdentity) => VarOrderReport;
 
 function matchesRawId(value: unknown, target: string | undefined): boolean {
   return target !== undefined && (value === target || (typeof value === 'number' && String(value) === target));
 }
 
-function knownOrderOnPage(rows: HistoryOrder[], known: VarOrderIdentity, parse: ParseHistoryOrder) {
+function knownOrderOnPage(rows: HistoryOrder[], known: VarOrderIdentity, parse: ParseHistoryOrder, source: string) {
   let found: VarOrderReport | undefined, invalidReport: ShapeError | undefined, damaged: ShapeError | undefined;
+  let workingWithoutFill = false;
   for (const row of rows) {
     if (!VAR_ORDER_ID_FIELDS.some(key => row[key] != null && row[key] !== '')) continue;
     const matches = VAR_ORDER_ID_FIELDS.some(key => matchesRawId(row[key], known[key]));
@@ -155,49 +159,113 @@ function knownOrderOnPage(rows: HistoryOrder[], known: VarOrderIdentity, parse: 
       continue;
     }
     if (!matches) continue;
-    if (found || invalidReport || !sameVarOrder(known, ids)) throw new ShapeError('Variational 原号重复或同域编号冲突');
-    try { found = parse(row, { ...known, ...ids, source: known.source }); }
+    if (invalidReport || !sameVarOrder(known, ids)) throw new ShapeError('Variational 原号重复或同域编号冲突');
+    let next: VarOrderReport;
+    try { next = parse(row, { ...known, ...ids, source: known.source }); }
     catch (error) {
-      if (!(error instanceof ShapeError)) throw error;
+      if (!(error instanceof ShapeError) || found) throw error;
       invalidReport = error;
+      workingWithoutFill = error instanceof MissingOrderFill && typeof row.status === 'string' && Object.hasOwn(WORKING_STATUS, row.status.toLowerCase());
+      continue;
     }
+    if (found) {
+      if (found.terminal && next.terminal) compareTerminals(found, source, next, source);
+      throw new ShapeError('Variational 原号重复或同域编号冲突');
+    }
+    found = next;
   }
-  return { found, invalidReport, damaged };
+  return { found, invalidReport, workingWithoutFill, damaged };
 }
 
-async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string, string>[], read: ReadOrderPages, parse: ParseHistoryOrder, persistedFill?: OrderLookupOptions['varPersistedFill']) {
-  let lowerBound: VarOrderReport | undefined, incomplete: ShapeError | undefined;
+function compareTerminals(first: VarOrderReport, firstSource: string, next: VarOrderReport, source: string): void {
+  if (!sameVarOrder(first.varOrderIdentity, next.varOrderIdentity)) throw new ShapeError('Variational 原号别名冲突');
+  if (first.status === next.status && first.filledQuantity === next.filledQuantity && first.averagePrice === next.averagePrice) return;
+  const highest = cmp(first.filledQuantity, next.filledQuantity) >= 0 ? first.filledQuantity : next.filledQuantity;
+  throw new VarTerminalConflict({ ...first.varOrderIdentity, ...next.varOrderIdentity }, highest,
+    `${firstSource} ${first.status} ${first.filledQuantity}@${first.averagePrice}，${source} ${next.status} ${next.filledQuantity}@${next.averagePrice}`);
+}
+
+async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string, string>[], read: ReadOrderPages, parse: ParseHistoryOrder,
+  persistedFill?: OrderLookupOptions['varPersistedFill'], disputed?: string) {
+  let lowerBound: VarOrderReport | undefined, increasedTerminal: VarOrderReport | undefined, increaseSource = '', incomplete: unknown, unfinished: unknown;
+  let terminal: VarOrderReport | undefined, firstSource = '', remainingPages = TERMINAL_RECHECK_PAGES;
+  const sources = new Set<string>();
+  const beforeRequest = () => {
+    if ((terminal || disputed !== undefined) && remainingPages-- <= 0) throw new ShapeError('Variational 原单终态复核已达单轮分页上限');
+  };
   for (const filter of filters) {
-    for await (const page of read(filter)) {
-      const { found, invalidReport, damaged } = knownOrderOnPage(page, known, parse);
+    const source = Object.keys(filter)[0];
+    const verifyingSymbol = source === 'underlying' && (terminal !== undefined || disputed !== undefined);
+    let moreCandidates = false;
+    for await (const page of read(verifyingSymbol ? { ...filter, order: 'desc' } : filter, beforeRequest)) {
+      if (page.error) {
+        unfinished = page.error;
+        incomplete = page.error;
+        break;
+      }
+      const { found, invalidReport, workingWithoutFill, damaged } = knownOrderOnPage(page.rows, known, parse, source);
       if (invalidReport) {
-        if (lowerBound) return lowerBound;
+        if (terminal && workingWithoutFill) {
+          if (page.more) continue;
+          break;
+        }
+        if (lowerBound && !terminal && disputed === undefined) return lowerBound;
         throw invalidReport;
       }
-      if (damaged) incomplete = damaged;
+      if (damaged) {
+        incomplete = damaged;
+        if (moreCandidates || disputed !== undefined || (page.more && (terminal || found?.terminal))) unfinished = damaged;
+      }
       if (found) {
-        if (lowerBound) {
-          if (!sameVarOrder(lowerBound.varOrderIdentity, found.varOrderIdentity)) throw new ShapeError('Variational 原号别名冲突');
-          found.varOrderIdentity = { ...lowerBound.varOrderIdentity, ...found.varOrderIdentity };
+        known = { ...known, ...found.varOrderIdentity, source: known.source };
+        if (increasedTerminal && !damaged && found.terminal && cmp(found.filledQuantity, increasedTerminal.filledQuantity) < 0) {
+          compareTerminals(increasedTerminal, increaseSource, found, source);
         }
         const previous = lowerBound ?? persistedFill;
         if (previous) {
           const difference = cmp(found.filledQuantity, previous.filledQuantity);
           if (difference < 0 || (difference === 0 && found.averagePrice !== previous.averagePrice)) {
             incomplete = new ShapeError('Variational 原号累计成交回退或同量均价冲突');
+            if (page.more) continue;
             break;
           }
         }
-        if (!damaged) return found;
-        if (!isZero(found.filledQuantity)) {
+        if (!damaged && found.terminal) {
+          const partial = !isZero(found.filledQuantity) && cmp(found.filledQuantity, found.quantity) < 0;
+          if (!terminal && disputed === undefined && !partial && (!persistedFill || isZero(persistedFill.filledQuantity)) && (filter.underlying || !page.more)) return found;
+          if (terminal) compareTerminals(terminal, firstSource, found, source);
+          else { terminal = found; firstSource = source; }
+          sources.add(source);
+          for (const key of ['rfq_id', 'order_id'] as const) {
+            if (known[key] && !filters.some(other => other[key] === known[key])) filters.push({ [key]: known[key]! });
+          }
+          moreCandidates = page.more;
+          if (moreCandidates) continue;
+          break;
+        }
+        if (terminal && cmp(found.filledQuantity, terminal.filledQuantity) > 0) compareTerminals(terminal, firstSource, found, source);
+        if (!damaged && !terminal && disputed === undefined) return found;
+        if (damaged && !isZero(found.filledQuantity) && !terminal && disputed === undefined) {
           lowerBound = { ...found, status: 'fill-observed', terminal: false };
-          // Let the writer persist new exposure first. The next tick can then wait on other sources or time out.
-          if (persistedFill && cmp(lowerBound.filledQuantity, persistedFill.filledQuantity) > 0) return lowerBound;
+          // Commit newly proven exposure before another network read can time out.
+          if (persistedFill && cmp(lowerBound.filledQuantity, persistedFill.filledQuantity) > 0) {
+            if (isZero(persistedFill.filledQuantity) || !found.terminal) return lowerBound;
+            increasedTerminal = found;
+            increaseSource = source;
+          }
         }
       }
-      if (damaged) break;
+      if (damaged || (moreCandidates && !page.more)) break;
     }
   }
+  if (unfinished && (terminal || disputed !== undefined)) {
+    if (lowerBound && !increasedTerminal && disputed === undefined) return lowerBound;
+    throw unfinished;
+  }
+  if (disputed !== undefined && (!terminal || sources.size < 2 || cmp(terminal.filledQuantity, disputed) < 0)) {
+    throw new ShapeError('Variational 原单终态争议尚缺独立、足量的一致回报');
+  }
+  if (terminal) return { ...terminal, varOrderIdentity: known };
   if (lowerBound) return lowerBound;
   if (incomplete) throw incomplete;
   return null;
@@ -700,7 +768,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     const terminal = statusRaw ? Object.hasOwn(TERMINAL_STATUS, statusRaw) : false;
     const cumulative = reportedOrderAmount(row, ['filled_qty', 'executed_qty', 'filledQty'], '累计成交数量', 'nonnegative');
     const filledQuantity = cumulative ?? (status === 'filled' ? reportedQuantity : undefined);
-    if (filledQuantity === undefined) throw new ShapeError('Variational 缺少可核对的累计成交数量');
+    if (filledQuantity === undefined) throw new MissingOrderFill('Variational 缺少可核对的累计成交数量');
     if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('Variational 成交数量超过委托数量');
     if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('Variational 已成交委托成交数量不足');
     if (status === 'partially-filled' && (isZero(filledQuantity) || cmp(filledQuantity, quantity) === 0)) throw new ShapeError('Variational 部分成交数量与状态矛盾');
@@ -724,8 +792,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     const owners = new Map<VarOrderIdField, { createdAt: number; ids: VarOrderIdentity }>();
     let candidate: VarOrderReport | null = null;
     for (const filter of filters) {
-      for await (const page of read(filter)) {
-        for (const row of page) {
+      for await (const { rows } of read(filter)) {
+        for (const row of rows) {
           const fields = VAR_ORDER_ID_FIELDS.filter(key => matchesRawId(row[key], remoteId));
           if (!fields.length) continue;
           const inst = orderInstrument(row), ids = orderIdentity(row);
@@ -802,7 +870,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     return readOrders(creds, query, signal).then(payload => orderPage(payload, offset, limit));
   }
 
-  async function* scanHistory(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, parallel: boolean) {
+  async function* scanHistory(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, parallel: boolean, beforeRequest?: () => void) {
     let offset = 0, limit = ORDER_PAGE_SIZE, expectedEnd = 0;
     let total: number | undefined;
     for (;;) {
@@ -810,6 +878,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       // stays sequential so a later unavailable page cannot hide a match already returned by the venue.
       const count = parallel && total !== undefined ? Math.min(HISTORY_PAGE_CONCURRENCY, Math.ceil((total - offset) / limit)) : 1;
       const step = limit;
+      beforeRequest?.();
       const pages = await Promise.all(Array.from({ length: count }, (_, i) => readHistoryPage(creds, filter, offset + i * step, step, signal)));
       for (const [index, page] of pages.entries()) {
         if (signal.aborted) throw new VenueError('read-failed', 'Variational 委托分页已取消或超时');
@@ -823,7 +892,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
           || (index < pages.length - 1 && page.rows.length !== step)) {
           throw new ShapeError('Variational 委托列表尚有后续记录却提前结束或偏移不一致');
         }
-        yield page.rows;
+        yield { rows: page.rows, more: !page.complete && end !== total && (total !== undefined || page.expectedCount > end || page.rows.length === step) };
         if (page.complete || end === total) return;
         offset = end;
         if (total !== undefined) limit = Math.min(step, page.rows.length);
@@ -833,16 +902,16 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
   /** Scan afresh. Multiple data pages need two complete observations of the same membership and status;
    * equal creation times may change order, so compare by venue ID rather than by position. */
-  async function* orderHistoryPages(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, lookup: boolean): AsyncGenerator<Record<string, unknown>[]> {
+  async function* orderHistoryPages(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, lookup: boolean, beforeRequest?: () => void): AsyncGenerator<HistoryPage> {
     let previous: Map<string, string> | undefined;
     for (;;) {
       const observed = new Map<string, string>(), working: Record<string, unknown>[] = [];
       const seenIds = new Set<string>();
       let pages = 0, changed = false;
-      for await (const rows of scanHistory(creds, filter, signal, !lookup)) {
+      for await (const page of scanHistory(creds, filter, signal, !lookup, beforeRequest)) {
         pages++;
-        if (lookup) yield rows;
-        for (const row of rows) {
+        if (lookup) yield page;
+        for (const row of page.rows) {
           const ids = orderIdentity(row), id = `${ids.source}:${ids[ids.source]}`, status = String(row.status ?? '').toLowerCase();
           for (const field of VAR_ORDER_ID_FIELDS) {
             if (ids[field] === undefined) continue;
@@ -864,7 +933,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         throw new ShapeError('Variational 委托分页复核时编号、活动状态或合约发生变化');
       }
       if (previous || pages <= 1) {
-        if (working.length) yield working;
+        if (working.length) yield { rows: working, more: false };
         return;
       }
       previous = observed;
@@ -954,7 +1023,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       const ordersByBase = await Promise.all([...wantedBases.entries()].map(async ([base, wanted]) => {
         const active: OpenOrder[] = [];
         for await (const page of orderHistoryPages(creds, { underlying: base, order_by: 'created_at', order: 'asc' }, historySignal, false)) {
-          for (const row of page) {
+          for (const row of page.rows) {
             const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : '';
             if (Object.hasOwn(TERMINAL_STATUS, statusRaw)) continue;
             const inst = orderInstrument(row), underlying = inst.underlying;
@@ -1363,7 +1432,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       }
     },
 
-    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, varOrderIdentity, varCreateWindow, varPersistedFill, expectedAssetClass }: OrderLookupOptions): Promise<OrderReport | null> {
+    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, varOrderIdentity, varCreateWindow, varPersistedFill, varDisputedFill, expectedAssetClass }: OrderLookupOptions): Promise<OrderReport | null> {
       const base = variationalBase(request.symbol);
       if (remoteId == null || !base) return null;
       let expectedInstrumentType: ExpectedOrderInstrumentType = expectedAssetClass === 'crypto'
@@ -1387,17 +1456,18 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         for (const key of searchFields) if (key !== 'id') filters.push({ [key]: known?.[key] ?? remoteId });
         filters.push({ underlying: base, order_by: 'created_at', order: 'asc' });
         let incomplete: unknown;
-        async function* pages(filter: Record<string, string>) {
+        async function* pages(filter: Record<string, string>, beforeRequest?: () => void) {
           try {
-            yield* orderHistoryPages(creds, filter, historySignal, true);
+            yield* orderHistoryPages(creds, filter, historySignal, true, beforeRequest);
           } catch (error) {
             if (!known || historySignal.aborted || session.tradingCredentials()?.token !== creds.token) throw error;
             incomplete = error;
+            yield { rows: [], more: false, error };
           }
         }
         const parse: ParseHistoryOrder = (row, identity) => parseOrderRow(row, request.symbol, base, request.clientOrderId, identity, request.side, request.quantity, expectedInstrumentType);
         const found = known
-          ? await lookupKnownOrder(known, filters, pages, parse, varPersistedFill)
+          ? await lookupKnownOrder(known, filters, pages, parse, varPersistedFill, varDisputedFill)
           : await lookupLegacyOrder(remoteId, base, varCreateWindow, filters, pages, parse);
         if (!found && incomplete) throw incomplete;
         if (session.tradingCredentials()?.token !== creds.token) throw new ShapeError('Variational 查单期间原账户会话失效');

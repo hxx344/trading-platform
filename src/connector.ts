@@ -24,6 +24,16 @@ export class VenueError extends Error {
 }
 /** An order located by its known venue ID is explicitly attributed to a different client order. */
 export class OrderOwnerConflict extends VenueError {}
+/** Two attributable terminal reports disagree. The ledger keeps their maximum claim pending corroboration. */
+export class VarTerminalConflict extends VenueError {
+  readonly identity: VarOrderIdentity;
+  readonly highestFill: string;
+  constructor(identity: VarOrderIdentity, highestFill: string, detail: string) {
+    super('read-failed', `Variational 原单终态冲突，保留已确认成交：${detail}`);
+    this.identity = identity;
+    this.highestFill = highestFill;
+  }
+}
 export function checkOrderOwner(
   id: string, clientId: unknown, expectedId: string | null | undefined, expectedClientId: string | null,
   kind: 'read-failed' | 'uncertain', clientIdPattern = /^[\x21-\x7e]{1,64}$/,
@@ -202,6 +212,7 @@ export interface OrderLookupOptions extends CallOptions {
   varCreateWindow?: { from: number; to: number };
   /** A newly observed fill on an incomplete page must reach the ledger before another network read. */
   varPersistedFill?: Pick<OrderReport, 'filledQuantity' | 'averagePrice'>;
+  varDisputedFill?: string;
   expectedAssetClass?: 'crypto' | 'equity';
 }
 

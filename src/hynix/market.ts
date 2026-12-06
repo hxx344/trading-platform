@@ -5,7 +5,7 @@ import { HYNIX_ADR, HYNIX_ORDINARY, HYNIX_SYMBOLS, VENUE_NAMES, parseInstrument,
 import type { VenueConnector } from '../connector.ts';
 import { createMarketReader, type BookSlot, type MarketReadConnector, type MarketReadOptions } from '../dual-leg/market-reader.ts';
 import { MARKET_READ_MS, MARKET_TIMEOUT_MS, POSITIONS_READ_MS, POSITIONS_TIMEOUT_MS, boundedRead } from '../dual-leg/read-timing.ts';
-import { balanceLevel, pairBalance, rebalanceOrder, type BalanceLevel, type BalanceSettings, type PairBalance, type RebalanceOrder } from './balance.ts';
+import { balanceLevel, pairBalance, rebalanceOrder, type BalanceLevel, type BalanceThresholds, type PairBalance, type RebalanceOrder } from './balance.ts';
 import { midOf, premiumPercent } from './sizing.ts';
 
 /** Contract rules change rarely: a good read is kept this long before it is read again (a failed one is retried next round). */
@@ -76,7 +76,7 @@ export function createHynixMarket(options: HynixMarketOptions) {
    * One row per configured account (one per venue). A row with positions or either book missing, failed or older than two
    * read spacings plus a timeout, or without both contracts' rules, is unavailable: no reading and no suggestion.
    */
-  function balanceView(settings: BalanceSettings): BalanceRow[] {
+  function balanceView(settings: BalanceThresholds): BalanceRow[] {
     const time = now();
     const quoteMaxAge = 2 * MARKET_READ_MS + quoteTimeoutMs, positionsMaxAge = 2 * POSITIONS_READ_MS + positionsTimeoutMs;
     return reader.positionsView().accounts.map((account): BalanceRow => {

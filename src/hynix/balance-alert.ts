@@ -91,10 +91,13 @@ export function createBalanceAlerts({ notify, busy, now = Date.now, log = line =
       if (send(row.venue, `${title}${detail}（持续 ${Math.floor((time - current.since) / 60_000)} 分钟未恢复）`)) Object.assign(current, { alerted: level, sentAt: time });
     }
   }
+  const reset = (): void => { states.clear(); failures.clear(); };
   return {
     judge(rows: readonly BalanceRow[], settings: BalanceSettings): void {
+      if (!settings.alertEnabled) { reset(); return; }
       for (const row of rows) judgeRow(row, settings);
     },
+    reset,
   };
 }
 export type BalanceAlerts = ReturnType<typeof createBalanceAlerts>;

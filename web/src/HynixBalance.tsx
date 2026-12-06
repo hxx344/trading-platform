@@ -1,9 +1,9 @@
-import { ArrowRightLeft, ChevronDown, LoaderCircle } from 'lucide-react';
+import { ArrowRightLeft, Bell, BellOff, ChevronDown, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
-import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, contractName, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type SettingsForm } from './hynix-balance.ts';
+import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, balanceAlertBody, balanceAlertConfirmText, contractName, effectiveAlertEnabled, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type AlertOverride, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
 import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './trading-shared.tsx';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
@@ -56,9 +56,10 @@ function BalanceRowView({ row, locked, pending, onRebalance }: { row: HynixBalan
   </tr>;
 }
 
-function SettingsPanel({ balance, receivedAt, onSaved }: { balance: HynixBalanceView; receivedAt: number | null; onSaved: () => void }) {
+function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance: HynixBalanceView; alertEnabled: boolean; receivedAt: number | null; onSaved: () => void }) {
   const server = balance.settings;
-  const [draft, setDraft] = useState<SettingsForm>(() => ({ ...server }));
+  const serverThresholds = (): SettingsForm => ({ rebalancePercent: server.rebalancePercent, hardPercent: server.hardPercent, minGapUsdt: server.minGapUsdt });
+  const [draft, setDraft] = useState<SettingsForm>(serverThresholds);
   const [dirty, setDirty] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -69,7 +70,8 @@ function SettingsPanel({ balance, receivedAt, onSaved }: { balance: HynixBalance
   useEffect(() => {
     if (!followsServer(dirty, savedAt, receivedAt)) return;
     if (savedAt !== null) setSavedAt(null);
-    setDraft(current => sameSettings(current, server) ? current : { ...server });
+    const next = { rebalancePercent: server.rebalancePercent, hardPercent: server.hardPercent, minGapUsdt: server.minGapUsdt };
+    setDraft(current => sameSettings(current, next) ? current : next);
   }, [server.rebalancePercent, server.hardPercent, server.minGapUsdt, dirty, savedAt, receivedAt]);
   const set = (key: keyof SettingsForm, value: string) => { setDraft(current => ({ ...current, [key]: value })); setDirty(true); setMessage(null); };
 
@@ -86,14 +88,15 @@ function SettingsPanel({ balance, receivedAt, onSaved }: { balance: HynixBalance
         setDirty(false);
         setDraft({ rebalancePercent: saved.rebalancePercent ?? checked.settings.rebalancePercent, hardPercent: saved.hardPercent ?? checked.settings.hardPercent, minGapUsdt: saved.minGapUsdt ?? checked.settings.minGapUsdt });
       }
-      setMessage({ tone: 'ok', text: '已保存，状态按新阈值判断' });
+      const enabledAfter = saved.alertEnabled ?? alertEnabled;
+      setMessage({ tone: 'ok', text: enabledAfter ? '已保存，状态按新阈值判断' : '已保存，页面状态按新阈值判断（失衡告警当前已关闭）' });
       onSaved();
     } catch (error) { setMessage({ tone: 'err', text: errorText(error) }); }
     finally { setBusy(false); }
   }
 
   return <details className="execution-advanced" id="hynixBalanceSettings" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary><span><strong>阈值设置</strong><small>调平线 {server.rebalancePercent}% · 硬上限 {server.hardPercent}% · 最小差额 {server.minGapUsdt} USDT</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+    <summary><span><strong>阈值设置</strong><small>失衡告警{alertEnabled ? '已开启' : '已关闭'} · 调平线 {server.rebalancePercent}% · 硬上限 {server.hardPercent}% · 最小差额 {server.minGapUsdt} USDT</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
     {!balance.settingsAvailable || balance.settingsError ? <p className="execution-warning" role="alert">{balance.settingsError ?? '设置库不可用，按默认阈值判断'}</p> : null}
     <form onSubmit={event => { event.preventDefault(); void save(); }} aria-label="两腿名义平衡阈值">
       <fieldset disabled={busy}>
@@ -164,10 +167,45 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
   previewRef.current = preview;
   const [unanswered, setUnanswered] = useState<string | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
+  const [alertBusy, setAlertBusy] = useState(false);
+  const alertBusyRef = useRef(false);
+  const [alertOverride, setAlertOverride] = useState<AlertOverride | null>(null);
+  const [alertMessage, setAlertMessage] = useState<Message | null>(null);
   const reviewRef = useRef<HTMLDivElement>(null);
   // Bumped when a preview is dropped: one answered after the cancel is not shown.
   const version = useRef(0);
   useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
+  useEffect(() => {
+    if (alertOverride && followsServer(false, alertOverride.savedAt, receivedAt)) setAlertOverride(null);
+  }, [alertOverride, receivedAt]);
+
+  const alertEnabled = effectiveAlertEnabled(balance.settings.alertEnabled, alertOverride, receivedAt);
+
+  async function toggleAlert(): Promise<void> {
+    if (alertBusyRef.current) return;
+    const next = !alertEnabled;
+    const question = balanceAlertConfirmText(next);
+    if (question && !await dialog.confirm(question, { title: '关闭两腿失衡告警', confirmLabel: '关闭告警', tone: 'danger' })) return;
+    if (!dialog.isAlive() || alertBusyRef.current) return;
+    alertBusyRef.current = true;
+    setAlertBusy(true);
+    setAlertMessage({ tone: 'muted', text: next ? '正在开启两腿失衡告警…' : '正在关闭两腿失衡告警…' });
+    try {
+      const saved = await api<HynixBalanceSettings>('/api/hynix/balance/settings', { body: balanceAlertBody(next) });
+      if (!dialog.isAlive()) return;
+      const resolved = saved.alertEnabled ?? next;
+      setAlertOverride({ enabled: resolved, savedAt: Date.now() });
+      setAlertMessage(resolved ? { tone: 'ok', text: '已开启两腿失衡告警：满 60 秒失衡后重新开始提醒' } : null);
+      onSaved();
+    } catch (error) {
+      if (!dialog.isAlive()) return;
+      setAlertMessage({ tone: 'err', text: `未能切换失衡告警：${errorText(error)}` });
+      onSaved();
+    } finally {
+      alertBusyRef.current = false;
+      if (dialog.isAlive()) setAlertBusy(false);
+    }
+  }
 
   async function runPreview(venue: string, method: RebalanceMethod): Promise<void> {
     const asked = ++version.current;
@@ -204,9 +242,18 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
   }
 
   const locked = busy || pending !== null || preview !== null;
+  const alertTitle = !balance.settingsAvailable ? (balance.settingsError ?? '设置库不可用，暂不可切换') : stale ? '执行状态未刷新，暂不可切换' : undefined;
   return <section className="trading-panel execution-panel" id="hynixBalance" aria-labelledby="hynix-balance-title">
     <header className="trading-panel-heading"><div><h2 id="hynix-balance-title">两腿名义平衡</h2>
-      <p>同一交易所同一账户的 ADR 与正股 · 名义金额 = 数量 × 合约乘数 × 盘口中间价 · 占比 = 净敞口 ÷ 较大一腿名义 · 建议数量向下取整到下单步长，实际数量以预览为准</p></div></header>
+      <p>同一交易所同一账户的 ADR 与正股 · 名义金额 = 数量 × 合约乘数 × 盘口中间价 · 占比 = 净敞口 ÷ 较大一腿名义 · 建议数量向下取整到下单步长，实际数量以预览为准</p></div>
+      <button className="button secondary" type="button" id="hynixBalanceAlertToggle" data-alert-enabled={alertEnabled ? 'true' : 'false'}
+        disabled={alertBusy || stale || !balance.settingsAvailable} title={alertTitle} onClick={() => void toggleAlert()}>
+        {alertBusy ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : alertEnabled ? <BellOff size={15} aria-hidden="true" /> : <Bell size={15} aria-hidden="true" />}
+        {alertEnabled ? '关闭失衡告警' : '开启失衡告警'}
+      </button>
+    </header>
+    {!alertEnabled ? <p className="execution-message warning" id="hynixBalanceAlertBanner" role="status">两腿失衡告警已关闭：后台不再检测失衡、不记告警日志也不发飞书；页面读数与手动调平照常可用。恢复双腿对冲持仓后请及时重新开启。</p> : null}
+    {alertMessage ? <p className={`execution-message${alertMessage.tone === 'err' ? ' warning' : ''}`} id="hynixBalanceAlertMsg" role="status">{alertMessage.text}</p> : null}
     <div className="spread-markets oil-spread-markets"><div className="execution-table-wrap"><table className="execution-progress-table spread-table" id="hynixBalanceTable">
       <thead><tr><th scope="col">交易所</th><th scope="col">多头腿<small>数量 · 名义</small></th><th scope="col">空头腿<small>数量 · 名义</small></th><th scope="col">净敞口<small>USDT</small></th><th scope="col">占比</th><th scope="col">状态</th><th scope="col">建议</th></tr></thead>
       <tbody>{balance.venues.length ? balance.venues.map((row, index) => <BalanceRowView key={`${row.venue}:${index}`} row={row} locked={locked} pending={pending} onRebalance={(venue, method) => void runPreview(venue, method)} />)
@@ -215,6 +262,6 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
     {stale ? <p className="trading-footnote trading-warning">执行状态未能刷新，显示的是上次读取的结果。</p> : null}
     {message ? <p className={`execution-message${message.tone === 'err' ? ' warning' : ''}`} id="hynixBalanceMsg" role="status">{message.text}</p> : null}
     <div ref={reviewRef}>{preview ? <RebalanceReview preview={preview} busy={busy} unknown={unanswered === preview.id} onConfirm={() => void runConfirm(preview)} onCancel={() => void cancel()} /> : null}</div>
-    <div className="execution-builder"><SettingsPanel balance={balance} receivedAt={receivedAt} onSaved={onSaved} /></div>
+    <div className="execution-builder"><SettingsPanel balance={balance} alertEnabled={alertEnabled} receivedAt={receivedAt} onSaved={onSaved} /></div>
   </section>;
 }

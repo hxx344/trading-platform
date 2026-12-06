@@ -1,7 +1,7 @@
 // The H2 two-leg balance panel of the SK hynix page (docs/hynix.md section 7): reading GET /api/hynix/state's balance,
 // formatting it, checking the threshold form and building the rebalance preview intent. Kept free of the DOM so the tests
 // import it.
-import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, RebalanceMethod, RebalanceSuggestion } from './oil-types.ts';
+import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceThresholds, HynixBalanceView, HynixRebalancePreview, RebalanceMethod, RebalanceSuggestion } from './oil-types.ts';
 
 export const REBALANCE_TIMEOUT_MS = 60_000;
 const NAME: Record<string, string> = { SKHYUSDT: 'ADR', SKHYNIXUSDT: '正股' };
@@ -57,7 +57,12 @@ function suggestion(value: unknown): RebalanceSuggestion {
 export function readBalance(raw: unknown): HynixBalanceView | null {
   if (!isObject(raw) || !isObject(raw.settings) || !Array.isArray(raw.venues)) return null;
   const s = raw.settings;
-  const settings: HynixBalanceSettings = { rebalancePercent: text(s.rebalancePercent) ?? '', hardPercent: text(s.hardPercent) ?? '', minGapUsdt: text(s.minGapUsdt) ?? '' };
+  const settings: HynixBalanceSettings = {
+    rebalancePercent: text(s.rebalancePercent) ?? '',
+    hardPercent: text(s.hardPercent) ?? '',
+    minGapUsdt: text(s.minGapUsdt) ?? '',
+    alertEnabled: s.alertEnabled !== false,
+  };
   const venues = raw.venues.filter(isObject).map((row): HynixBalanceRow => {
     const base = { venue: text(row.venue) ?? '—', positionsAt: typeof row.positionsAt === 'number' ? row.positionsAt : null, quotesAt: typeof row.quotesAt === 'number' ? row.quotesAt : null };
     const level = isLevel(row.level) ? row.level : 'hard';
@@ -111,7 +116,7 @@ export function rebalanceConfirmText(preview: Pick<HynixRebalancePreview, 'inten
 export interface SettingsForm { rebalancePercent: string; hardPercent: string; minGapUsdt: string }
 const PERCENT = /^(0|[1-9]\d?)(\.\d{1,2})?$/, USDT = /^(0|[1-9]\d{0,5})(\.\d{1,2})?$/;
 /** The same rules as the service (0.1 ≤ rebalance line < hard limit ≤ 50, minimum gap 0–100000, two decimals at most). */
-export function settingsFormError(form: SettingsForm): { settings: HynixBalanceSettings } | { error: string } {
+export function settingsFormError(form: SettingsForm): { settings: HynixBalanceThresholds } | { error: string } {
   const rebalancePercent = form.rebalancePercent.trim(), hardPercent = form.hardPercent.trim(), minGapUsdt = form.minGapUsdt.trim();
   if (!PERCENT.test(rebalancePercent)) return { error: '调平线须为 0.1–50 之间的数，最多两位小数' };
   if (!PERCENT.test(hardPercent)) return { error: '硬上限须为 0.1–50 之间的数，最多两位小数' };
@@ -123,6 +128,23 @@ export function settingsFormError(form: SettingsForm): { settings: HynixBalanceS
   return { settings: { rebalancePercent, hardPercent, minGapUsdt } };
 }
 export const sameSettings = (a: SettingsForm, b: SettingsForm): boolean => a.rebalancePercent === b.rebalancePercent && a.hardPercent === b.hardPercent && a.minGapUsdt === b.minGapUsdt;
+
+/** Request body for toggling the background imbalance alert switch without overwriting thresholds. */
+export const balanceAlertBody = (enabled: boolean): { alertEnabled: boolean } => ({ alertEnabled: enabled });
+
+/** Turning off the imbalance alert asks for confirmation; turning it back on needs none. */
+export const balanceAlertConfirmText = (enabled: boolean): string | null => enabled
+  ? null
+  : '关闭海力士两腿失衡告警后，后台将不再检测两腿名义偏差与单腿持仓，既不发送飞书通知也不记录告警日志（页面读数与手动调平仍照常可用）。单腿裸敞口期间不会再提醒，确定关闭？';
+
+export interface AlertOverride { enabled: boolean; savedAt: number }
+
+/**
+ * Keeps the just-saved alert switch visible until a fresh state read taken after the save arrives (L089), so a late
+ * poll started before the toggle cannot briefly flip the button and banner back.
+ */
+export const effectiveAlertEnabled = (serverEnabled: boolean, override: AlertOverride | null, receivedAt: number | null): boolean =>
+  override && !followsServer(false, override.savedAt, receivedAt) ? override.enabled : serverEnabled;
 
 /**
  * Whether the form follows the server's thresholds: only without unsaved edits, and after a save only once a read taken

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
-import { DEFAULT_BALANCE_SETTINGS, balanceLevel, pairBalance, parseBalanceSettings, rebalanceOrder, rebalanceStillFits, type HeldContract, type PairBalance } from '../src/hynix/balance.ts';
+import { DEFAULT_BALANCE_SETTINGS, balanceLevel, pairBalance, parseBalanceAlert, parseBalanceSettings, parseBalanceSettingsPatch, parseBalanceThresholds, rebalanceOrder, rebalanceStillFits, type HeldContract, type PairBalance } from '../src/hynix/balance.ts';
 
 const adr = (long: string, short: string, price = '125.74'): HeldContract => ({ symbol: 'SKHYUSDT', long, short, price, contractSize: '1' });
 const ordinary = (long: string, short: string, price = '843.6'): HeldContract => ({ symbol: 'SKHYNIXUSDT', long, short, price, contractSize: '1' });
@@ -53,8 +53,16 @@ test('两腿名义：没有持仓、单腿、同向、同一合约双向都不�
   assert.match((pairBalance(adr('1', '430.28'), ordinary('61.5', '0')) as { reason: string }).reason, /同时持有多头与空头/);
 });
 
-test('平衡设置：调平线 0.1 起且低于硬上限，硬上限不超过 50，最小差额 0–100000，最多两位小数，不收多余字段', () => {
-  assert.deepEqual(parseBalanceSettings({ rebalancePercent: '2.0', hardPercent: '5', minGapUsdt: '50.50' }), { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50.5' });
+test('平衡设置：调平线 0.1 起且低于硬上限，硬上限不超过 50，最小差额 0–100000，最多两位小数，不收多余字段；补丁支持单改阈值、单改开关或全量', () => {
+  assert.deepEqual(parseBalanceThresholds({ rebalancePercent: '2.0', hardPercent: '5', minGapUsdt: '50.50' }), { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50.5' });
+  assert.deepEqual(parseBalanceSettings({ rebalancePercent: '2.0', hardPercent: '5', minGapUsdt: '50.50' }), { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50.5', alertEnabled: true });
+  assert.deepEqual(parseBalanceSettings({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: false }), { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: false });
+  assert.equal(parseBalanceAlert({ enabled: true }), true);
+  assert.equal(parseBalanceAlert({ enabled: false }), false);
+  assert.deepEqual(parseBalanceSettingsPatch({ alertEnabled: false }), { alertEnabled: false });
+  assert.deepEqual(parseBalanceSettingsPatch({ rebalancePercent: '2.0', hardPercent: '5', minGapUsdt: '50.50' }), { thresholds: { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50.5' } });
+  assert.deepEqual(parseBalanceSettingsPatch({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: false }), { thresholds: { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50' }, alertEnabled: false });
+
   const refused = (value: unknown) => assert.throws(() => parseBalanceSettings(value), (error: unknown) => error instanceof ContractError);
   refused({ rebalancePercent: '0.05', hardPercent: '5', minGapUsdt: '50' });
   refused({ rebalancePercent: '5', hardPercent: '5', minGapUsdt: '50' });
@@ -65,6 +73,17 @@ test('平衡设置：调平线 0.1 起且低于硬上限，硬上限不超过 50
   refused({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '-1' });
   refused({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', extra: 1 });
   refused({ rebalancePercent: '2', hardPercent: '5' });
+  refused({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: 'false' });
+
+  const refusedPatch = (value: unknown, codeName: string) => assert.throws(() => parseBalanceSettingsPatch(value), (error: unknown) => error instanceof ContractError && error.code === codeName);
+  refusedPatch({}, 'missing_field');
+  refusedPatch({ rebalancePercent: '2', alertEnabled: false }, 'missing_field');
+  refusedPatch({ alertEnabled: 'no' }, 'invalid_value');
+  refusedPatch({ alertEnabled: null }, 'invalid_value');
+  refusedPatch({ alertEnabled: false, extra: 1 }, 'unknown_field');
+  refusedPatch(null, 'invalid_shape');
+  assert.throws(() => parseBalanceAlert({ enabled: 1 }), (error: unknown) => error instanceof ContractError && error.code === 'invalid_value');
+  assert.throws(() => parseBalanceAlert({}), (error: unknown) => error instanceof ContractError && error.code === 'missing_field');
 });
 
 test('发送前复核：确认张数的名义不超过当前差额 1.5 倍且合约、方向仍对得上时才算相容', () => {

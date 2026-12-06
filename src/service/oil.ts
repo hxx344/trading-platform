@@ -203,6 +203,8 @@ export function oilViews(oil: OilRuntime, executor: Executor, rules?: OilRulesRu
 /** The H2 balance settings as the page, the alerts and the save use them; a store that cannot open keeps the defaults. */
 export interface HynixBalanceRuntime {
   settings(): BalanceSettings;
+  /** Incremented whenever the imbalance alert switch transitions off, so a quick off-then-on toggle between ticks still resets alert state. */
+  alertEpoch(): number;
   /** False only when the file cannot be used: saves are refused. */
   readonly available: boolean;
   /** Why the defaults are in effect: the file cannot be used, or the saved value is invalid (a save then overwrites it). */
@@ -220,23 +222,32 @@ export function openHynixBalance(dir: string, { log = (line: string) => process.
     const store = createBalanceStore(join(dir, HYNIX_DATABASE));
     const invalid = store.invalid();
     if (invalid) log(`海力士两腿平衡设置：${invalid}`);
+    let epoch = 0;
     const save = (body: unknown): BalanceSettings => {
       const before = store.settings();
+      const beforeInvalid = store.invalid();
       let next: BalanceSettings;
       try { next = store.save(body); }
       catch (error) {
         if (error instanceof ContractError) throw error;
         throw new ContractError(503, 'settings_unavailable', `海力士两腿平衡设置未能保存：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`);
       }
-      const show = (s: BalanceSettings) => `调平线 ${s.rebalancePercent}% / 硬上限 ${s.hardPercent}% / 最小差额 ${s.minGapUsdt} USDT`;
-      log(`海力士两腿平衡设置已修改：${show(before)} → ${show(next)}`);
+      if (before.alertEnabled && !next.alertEnabled) epoch++;
+      const changed = before.alertEnabled !== next.alertEnabled
+        || before.rebalancePercent !== next.rebalancePercent
+        || before.hardPercent !== next.hardPercent
+        || before.minGapUsdt !== next.minGapUsdt;
+      if (changed || beforeInvalid !== store.invalid()) {
+        const show = (s: BalanceSettings) => `失衡告警 ${s.alertEnabled ? '开启' : '关闭'} / 调平线 ${s.rebalancePercent}% / 硬上限 ${s.hardPercent}% / 最小差额 ${s.minGapUsdt} USDT`;
+        log(`海力士两腿平衡设置已修改：${show(before)} → ${show(next)}`);
+      }
       return next;
     };
-    return { settings: store.settings, available: true, get error() { return store.invalid(); }, save, close: store.close };
+    return { settings: store.settings, alertEpoch: () => epoch, available: true, get error() { return store.invalid(); }, save, close: store.close };
   } catch (error) {
     const reason = `海力士设置库无法打开，两腿平衡按默认阈值判断、设置不能保存（下单与任务不受影响）：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`;
     log(reason);
-    return { settings: () => ({ ...DEFAULT_BALANCE_SETTINGS }), available: false, error: reason, save: () => { throw new ContractError(503, 'settings_unavailable', reason); }, close: () => {} };
+    return { settings: () => ({ ...DEFAULT_BALANCE_SETTINGS }), alertEpoch: () => 0, available: false, error: reason, save: () => { throw new ContractError(503, 'settings_unavailable', reason); }, close: () => {} };
   }
 }
 
@@ -249,9 +260,20 @@ export function hynixBusy(executor: Pick<Executor, 'unfinished' | 'jobView'>): (
 }
 
 /** The balance alert judged after each hynix positions round (docs/hynix.md 7.4). */
-export function hynixBalanceCheck(oil: OilRuntime, balance: Pick<HynixBalanceRuntime, 'settings'>, options: Parameters<typeof createBalanceAlerts>[0]): () => void {
+export function hynixBalanceCheck(
+  oil: OilRuntime,
+  balance: Pick<HynixBalanceRuntime, 'settings'> & Partial<Pick<HynixBalanceRuntime, 'alertEpoch'>>,
+  options: Parameters<typeof createBalanceAlerts>[0],
+): () => void {
   const alerts = createBalanceAlerts(options);
-  return () => { const settings = balance.settings(); alerts.judge(oil.hynix.balanceView(settings), settings); };
+  let lastEpoch = balance.alertEpoch?.() ?? 0;
+  return () => {
+    const epoch = balance.alertEpoch?.() ?? 0;
+    if (epoch !== lastEpoch) { alerts.reset(); lastEpoch = epoch; }
+    const settings = balance.settings();
+    if (!settings.alertEnabled) { alerts.reset(); return; }
+    alerts.judge(oil.hynix.balanceView(settings), settings);
+  };
 }
 
 /** The page's hynix reads (docs/hynix.md): the books and premium, the accounts, hynix positions, hynix jobs and the balance. */

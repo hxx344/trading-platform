@@ -89,7 +89,8 @@ export interface OilConfirmResult { accepted: boolean; duplicate: boolean; job: 
 
 /** H2 (docs/hynix.md section 7): the two hynix legs one venue's account holds, compared by USDT notional. */
 export type RebalanceMethod = 'reduce' | 'add';
-export interface HynixBalanceSettings { rebalancePercent: string; hardPercent: string; minGapUsdt: string }
+export interface HynixBalanceThresholds { rebalancePercent: string; hardPercent: string; minGapUsdt: string }
+export interface HynixBalanceSettings extends HynixBalanceThresholds { alertEnabled: boolean }
 export interface HynixBalanceLeg { symbol: string; side: 'long' | 'short'; quantity: string; price: string; notional: string }
 /** The one order that levels the legs, or why it is not offered. */
 export type RebalanceSuggestion = { symbol: string; side: 'long' | 'short'; action: 'open' | 'close'; quantity: string } | { error: string };

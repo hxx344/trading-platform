@@ -1,9 +1,19 @@
 // The H2 balance settings (docs/hynix.md 7.4) in hynix.sqlite beside the main database; an older version never opens it.
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_BALANCE_SETTINGS, parseBalanceSettings, type BalanceSettings } from './balance.ts';
+import {
+  DEFAULT_BALANCE_SETTINGS,
+  DEFAULT_BALANCE_THRESHOLDS,
+  parseBalanceAlert,
+  parseBalanceSettingsPatch,
+  parseBalanceThresholds,
+  type BalanceSettings,
+  type BalanceThresholds,
+} from './balance.ts';
 
 export const HYNIX_DATABASE = 'hynix.sqlite';
 export const HYNIX_SCHEMA_VERSION = 1;
+const BALANCE_KEY = 'balance';
+const ALERT_KEY = 'balance-alert';
 
 function openDatabase(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
@@ -21,28 +31,49 @@ function openDatabase(file: string): DatabaseSync {
 }
 
 /**
- * Opens the store and reads the saved settings (the defaults before any save). A saved value that no longer parses leaves
- * the defaults in effect with `invalid` naming why, and the next save overwrites it; a file or table that is wrong throws.
+ * Opens the store and reads the saved settings (the defaults before any save). Thresholds stay in `key = 'balance'` with
+ * the original 3 fields so rolling back to v0.194.1 still reads them cleanly; the alert switch lives in its own row
+ * `key = 'balance-alert'`. A saved value that no longer parses leaves its default in effect with `invalid` naming why,
+ * and the next save of that part overwrites it; a file or table that is wrong throws.
  */
 export function createBalanceStore(file: string) {
   const db = openDatabase(file);
-  let current: BalanceSettings = { ...DEFAULT_BALANCE_SETTINGS }, invalid: string | null = null;
+  let thresholds: BalanceThresholds = { ...DEFAULT_BALANCE_THRESHOLDS };
+  let alertEnabled = DEFAULT_BALANCE_SETTINGS.alertEnabled;
+  let balanceInvalid: string | null = null;
+  let alertInvalid: string | null = null;
   try {
-    const row = db.prepare('SELECT json FROM settings WHERE key = ?').get('balance') as { json: string } | undefined;
+    const read = db.prepare('SELECT json FROM settings WHERE key = ?');
+    const row = read.get(BALANCE_KEY) as { json: string } | undefined;
     if (row) {
-      try { current = parseBalanceSettings(JSON.parse(row.json)); }
-      catch (error) { invalid = `已保存的设置无效，暂按默认值；重新保存即可覆盖（${error instanceof Error ? error.message.slice(0, 120) : String(error)}）`; }
+      try { thresholds = parseBalanceThresholds(JSON.parse(row.json)); }
+      catch (error) { balanceInvalid = `已保存的设置无效，暂按默认值；重新保存即可覆盖（${error instanceof Error ? error.message.slice(0, 120) : String(error)}）`; }
+    }
+    const alertRow = read.get(ALERT_KEY) as { json: string } | undefined;
+    if (alertRow) {
+      try { alertEnabled = parseBalanceAlert(JSON.parse(alertRow.json)); }
+      catch (error) { alertInvalid = `已保存的失衡告警开关无效，暂按开启；重新切换即可覆盖（${error instanceof Error ? error.message.slice(0, 120) : String(error)}）`; }
     }
   } catch (error) { db.close(); throw error; }
   const write = db.prepare('INSERT INTO settings (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json');
+  const invalid = (): string | null => [balanceInvalid, alertInvalid].filter(Boolean).join('；') || null;
   return {
-    settings: (): BalanceSettings => ({ ...current }),
-    invalid: (): string | null => invalid,
+    settings: (): BalanceSettings => ({ ...thresholds, alertEnabled }),
+    invalid,
     save(body: unknown): BalanceSettings {
-      const next = parseBalanceSettings(body);
-      write.run('balance', JSON.stringify(next));
-      current = next; invalid = null;
-      return { ...current };
+      const patch = parseBalanceSettingsPatch(body);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (patch.thresholds) write.run(BALANCE_KEY, JSON.stringify(patch.thresholds));
+        if (patch.alertEnabled !== undefined) write.run(ALERT_KEY, JSON.stringify({ enabled: patch.alertEnabled }));
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* rollback best effort */ }
+        throw error;
+      }
+      if (patch.thresholds) { thresholds = patch.thresholds; balanceInvalid = null; }
+      if (patch.alertEnabled !== undefined) { alertEnabled = patch.alertEnabled; alertInvalid = null; }
+      return { ...thresholds, alertEnabled };
     },
     close: () => db.close(),
   };

@@ -2,7 +2,7 @@
 // balance defensively, suggestion and confirm wording, the threshold form and the rebalance preview body.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2 } from '../web/src/hynix-balance.ts';
+import { balanceAlertBody, balanceAlertConfirmText, effectiveAlertEnabled, fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2 } from '../web/src/hynix-balance.ts';
 
 test('金额与占比：两位小数，按十进制字符串四舍五入，不丢大数精度；空值与非数字显示破折号', () => {
   assert.equal(fixed2('52.02'), '52.02');
@@ -59,7 +59,9 @@ test('读取 balance：旧服务没有时为 null；各状态按约定读出；�
     ],
   });
   assert.ok(view);
-  assert.deepEqual(view.settings, { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50' });
+  assert.deepEqual(view.settings, { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: true });
+  const muted = readBalance({ settings: { rebalancePercent: '2', hardPercent: '5', minGapUsdt: '50', alertEnabled: false }, settingsAvailable: true, settingsError: null, venues: [] });
+  assert.equal(muted?.settings.alertEnabled, false);
   assert.equal(view.settingsAvailable, true);
   assert.deepEqual(view.venues.map(row => row.status), ['paired', 'unpaired', 'unavailable', 'none', 'unavailable', 'unavailable']);
   const paired = view.venues[0]!;
@@ -94,13 +96,25 @@ test('阈值表单：同服务的规则，给出中文原因；通过时去掉�
   assert.equal(error('02', '5', '50'), '调平线须为 0.1–50 之间的数，最多两位小数');
 });
 
-test('表单跟随服务端：有未保存修改时不跟随；保存后只认保存之后取得的读数（L089）', () => {
+test('表单跟随服务端：有未保存修改时不跟随；保存后只认保存之后取得的读数（L089）；失衡告警开关确认与迟到轮询保护', () => {
   assert.equal(followsServer(false, null, 100), true);
   assert.equal(followsServer(true, null, 100), false);
   assert.equal(followsServer(false, 200, 150), false);
   assert.equal(followsServer(false, 200, 200), false);
   assert.equal(followsServer(false, 200, 201), true);
   assert.equal(followsServer(false, 200, null), false);
+
+  assert.deepEqual(balanceAlertBody(false), { alertEnabled: false });
+  assert.deepEqual(balanceAlertBody(true), { alertEnabled: true });
+  assert.equal(balanceAlertConfirmText(true), null);
+  assert.match(balanceAlertConfirmText(false) ?? '', /不再检测两腿名义偏差与单腿持仓/);
+
+  assert.equal(effectiveAlertEnabled(true, null, 100), true);
+  assert.equal(effectiveAlertEnabled(false, null, 100), false);
+  assert.equal(effectiveAlertEnabled(true, { enabled: false, savedAt: 200 }, 150), false, '迟到的旧轮询不能把刚关闭的开关翻回去');
+  assert.equal(effectiveAlertEnabled(true, { enabled: false, savedAt: 200 }, 200), false);
+  assert.equal(effectiveAlertEnabled(true, { enabled: false, savedAt: 200 }, null), false);
+  assert.equal(effectiveAlertEnabled(true, { enabled: false, savedAt: 200 }, 201), true, '保存之后的新读数到达后回归跟随服务端');
 });
 
 test('调平预览请求不带合约、方向与数量，执行参数固定；确认文案写清合约、方向、数量、价格保护界限与金额，缺字段不抛错', () => {

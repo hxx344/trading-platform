@@ -14,13 +14,13 @@ import { pushedBooks, type CollectorBook } from '../src/dual-leg/pushed-books.ts
 import { DEFAULT_BALANCE_SETTINGS } from '../src/hynix/balance.ts';
 import { createBalanceStore, HYNIX_DATABASE } from '../src/hynix/balance-store.ts';
 import { BALANCE_ALERT_DELAY_MS, BALANCE_ALERT_REPEAT_MS, BALANCE_FAILURE_LOG_MS, createBalanceAlerts, fixed2 } from '../src/hynix/balance-alert.ts';
-import { hynixBusy, hynixViews, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
+import { hynixBalanceCheck, hynixBusy, hynixViews, oilLoops, openHynixBalance, type OilRuntime } from '../src/service/oil.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const code = (expected: string, status?: number) => (error: unknown) => error instanceof ContractError && error.code === expected && (status === undefined || error.status === status);
 const START = Date.UTC(2026, 10, 16, 1, 0, 0);
-const WIDE = { rebalancePercent: '2', hardPercent: '20', minGapUsdt: '50' };
+const WIDE = { ...DEFAULT_BALANCE_SETTINGS, hardPercent: '20' };
 
 function venues() {
   const clock = { now: START };
@@ -171,12 +171,26 @@ test('设置库：保存后重开读回；文件打不开或表结构不对时�
     assert.deepEqual(store.settings(), DEFAULT_BALANCE_SETTINGS);
     assert.throws(() => store.save({ rebalancePercent: '5', hardPercent: '5', minGapUsdt: '0' }), code('invalid_value', 400));
     assert.throws(() => store.save({ rebalancePercent: '1', hardPercent: '5' }), code('missing_field', 400));
-    assert.deepEqual(store.save({ rebalancePercent: '1.50', hardPercent: '10', minGapUsdt: '0' }), { rebalancePercent: '1.5', hardPercent: '10', minGapUsdt: '0' });
+    assert.deepEqual(store.save({ rebalancePercent: '1.50', hardPercent: '10', minGapUsdt: '0' }), { rebalancePercent: '1.5', hardPercent: '10', minGapUsdt: '0', alertEnabled: true });
+    assert.deepEqual(store.save({ alertEnabled: false }), { rebalancePercent: '1.5', hardPercent: '10', minGapUsdt: '0', alertEnabled: false });
     store.close();
-    const again = openHynixBalance(dir, { log: () => assert.fail('不应记录失败') });
-    assert.equal(again.available, true);
-    assert.deepEqual(again.settings(), { rebalancePercent: '1.5', hardPercent: '10', minGapUsdt: '0' });
-    again.close();
+    // Verify rollback safety: `balance` row keeps strictly the 3 legacy threshold keys while `balance-alert` holds the switch.
+    const rawDb = new DatabaseSync(file, { readOnly: true });
+    try {
+      const balanceRow = rawDb.prepare('SELECT json FROM settings WHERE key = ?').get('balance') as { json: string };
+      const alertRow = rawDb.prepare('SELECT json FROM settings WHERE key = ?').get('balance-alert') as { json: string };
+      assert.deepEqual(Object.keys(JSON.parse(balanceRow.json)).sort(), ['hardPercent', 'minGapUsdt', 'rebalancePercent']);
+      assert.deepEqual(JSON.parse(alertRow.json), { enabled: false });
+    } finally { rawDb.close(); }
+    const againLogs: string[] = [];
+    const again = openHynixBalance(dir, { log: line => againLogs.push(line) });
+    try {
+      assert.equal(again.available, true);
+      assert.deepEqual(againLogs, [], '正常打开不应记录失败');
+      assert.deepEqual(again.settings(), { rebalancePercent: '1.5', hardPercent: '10', minGapUsdt: '0', alertEnabled: false });
+      assert.deepEqual(again.save({ rebalancePercent: '2.5', hardPercent: '12', minGapUsdt: '25' }), { rebalancePercent: '2.5', hardPercent: '12', minGapUsdt: '25', alertEnabled: false });
+      assert.equal(againLogs.length, 1);
+    } finally { again.close(); }
 
     const logs: string[] = [];
     const missing = openHynixBalance(join(dir, 'missing', 'deeper'), { log: line => logs.push(line) });
@@ -215,15 +229,35 @@ test('设置库：已保存的内容无效时按默认值、可用并写明原�
       assert.equal(balance.error, '已保存的设置无效，暂按默认值；重新保存即可覆盖（调平线须低于硬上限）');
       assert.equal(logs.length, 1);
       assert.match(logs[0]!, /已保存的设置无效/);
-      assert.deepEqual(balance.save({ rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10' }), { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10' });
+      assert.deepEqual(balance.save({ rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10' }), { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10', alertEnabled: true });
       assert.equal(balance.error, null);
-      assert.equal(logs[1], '海力士两腿平衡设置已修改：调平线 2% / 硬上限 5% / 最小差额 50 USDT → 调平线 3% / 硬上限 8% / 最小差额 10 USDT');
+      assert.equal(logs[1], '海力士两腿平衡设置已修改：失衡告警 开启 / 调平线 2% / 硬上限 5% / 最小差额 50 USDT → 失衡告警 开启 / 调平线 3% / 硬上限 8% / 最小差额 10 USDT');
+      // Idempotent save with identical values and no invalid row does not spam logs.
+      assert.deepEqual(balance.save({ alertEnabled: true }), { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10', alertEnabled: true });
+      assert.equal(logs.length, 2);
+      assert.deepEqual(balance.save({ alertEnabled: false }), { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10', alertEnabled: false });
+      assert.equal(logs[2], '海力士两腿平衡设置已修改：失衡告警 开启 / 调平线 3% / 硬上限 8% / 最小差额 10 USDT → 失衡告警 关闭 / 调平线 3% / 硬上限 8% / 最小差额 10 USDT');
     } finally { balance.close(); }
     const again = openHynixBalance(dir, { log: line => logs.push(line) });
     try {
-      assert.deepEqual([again.available, again.error, again.settings()], [true, null, { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10' }]);
-      assert.equal(logs.length, 2);
+      assert.deepEqual([again.available, again.error, again.settings()], [true, null, { rebalancePercent: '3', hardPercent: '8', minGapUsdt: '10', alertEnabled: false }]);
+      assert.equal(logs.length, 3);
     } finally { again.close(); }
+
+    // Corrupted balance-alert falls back fail-safe to enabled=true, survives threshold save, and clears when switch is re-saved.
+    const corrupt = new DatabaseSync(file);
+    corrupt.prepare('INSERT INTO settings (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json').run('balance-alert', '{"enabled":"no"}');
+    corrupt.close();
+    const recovered = openHynixBalance(dir, { log: line => logs.push(line) });
+    try {
+      assert.equal(recovered.available, true);
+      assert.equal(recovered.settings().alertEnabled, true);
+      assert.match(recovered.error ?? '', /失衡告警开关无效/);
+      recovered.save({ rebalancePercent: '4', hardPercent: '9', minGapUsdt: '20' });
+      assert.match(recovered.error ?? '', /失衡告警开关无效/);
+      recovered.save({ alertEnabled: true });
+      assert.equal(recovered.error, null);
+    } finally { recovered.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -265,15 +299,28 @@ test('接口：state 带 balance；保存设置须登录与页面标记、未配
     assert.deepEqual((await main!.post(path, JSON.stringify({ rebalancePercent: '3', hardPercent: '60', minGapUsdt: '0' }))).body, { code: 'invalid_value', message: '硬上限不能高于 50%' });
     assert.equal((await main!.post(path, JSON.stringify({ rebalancePercent: 3, hardPercent: '8', minGapUsdt: '0' }))).status, 400);
     assert.equal((await main!.post(path, JSON.stringify({ rebalancePercent: '3', hardPercent: '8', minGapUsdt: '0', extra: 1 }))).body.code, 'unknown_field');
-    assert.equal((await main!.post(path, 'x'.repeat(2_000_000))).status, 413);
+    assert.equal((await main!.post(path, 'x'.repeat(16 * 1024 + 1))).status, 413);
     const refused = await unavailable!.post(path, good);
     assert.equal(refused.status, 503);
     assert.equal(refused.body.code, 'settings_unavailable');
     assert.equal((await unavailable!.get('/api/hynix/state')).body.balance.settingsAvailable, false);
 
+    assert.equal((await main!.post(path, JSON.stringify({}))).body.code, 'missing_field');
+    assert.equal((await main!.post(path, JSON.stringify({ alertEnabled: 'no' }))).body.code, 'invalid_value');
+    assert.equal((await main!.post(path, JSON.stringify({ rebalancePercent: '3', alertEnabled: false }))).body.code, 'missing_field');
+    assert.equal((await unavailable!.post(path, JSON.stringify({ alertEnabled: false }))).status, 503);
+
     const saved = await main!.post(path, good);
-    assert.deepEqual(saved, { status: 200, body: { rebalancePercent: '3', hardPercent: '8.5', minGapUsdt: '100' } });
+    assert.deepEqual(saved, { status: 200, body: { rebalancePercent: '3', hardPercent: '8.5', minGapUsdt: '100', alertEnabled: true } });
     assert.deepEqual((await main!.get('/api/hynix/state')).body.balance.settings, saved.body);
+    const muted = await main!.post(path, JSON.stringify({ alertEnabled: false }));
+    assert.deepEqual(muted, { status: 200, body: { rebalancePercent: '3', hardPercent: '8.5', minGapUsdt: '100', alertEnabled: false } });
+    assert.deepEqual((await main!.get('/api/hynix/state')).body.balance.settings, muted.body);
+    const reopened = await main!.post(path, JSON.stringify({ rebalancePercent: '2', hardPercent: '6', minGapUsdt: '50' }));
+    assert.deepEqual(reopened, { status: 200, body: { rebalancePercent: '2', hardPercent: '6', minGapUsdt: '50', alertEnabled: false } });
+    const full = await main!.post(path, JSON.stringify({ rebalancePercent: '2.5', hardPercent: '7.5', minGapUsdt: '80', alertEnabled: true }));
+    assert.deepEqual(full, { status: 200, body: { rebalancePercent: '2.5', hardPercent: '7.5', minGapUsdt: '80', alertEnabled: true } });
+    assert.deepEqual((await main!.get('/api/hynix/state')).body.balance.settings, full.body);
   } finally {
     await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
     balance.close();
@@ -456,4 +503,148 @@ test('有未结束任务：只看海力士任务及其腿所在交易所，单�
 
 test('金额显示：两位小数四舍五入', () => {
   assert.deepEqual(['412.2', '0.005', '0.004999', '-1.235', '0', '12.620087336244541484'].map(fixed2), ['412.20', '0.01', '0.00', '-1.24', '0.00', '12.62']);
+});
+
+test('告警开关：关闭后静音且清空状态；重开不补发旧恢复、须重新计满 60 秒；两轮间快切关再开仍重置状态', async () => {
+  // Direct judge() guard when alertEnabled is false.
+  const directSent: string[] = [];
+  const directClock = { now: START };
+  const directAlert = createBalanceAlerts({ notify: text => directSent.push(text), busy: () => false, now: () => directClock.now });
+  directAlert.judge([pairedRow('hard')], WIDE);
+  directClock.now += BALANCE_ALERT_DELAY_MS;
+  directAlert.judge([pairedRow('hard')], WIDE);
+  assert.equal(directSent.length, 1);
+  directAlert.judge([pairedRow('hard')], { ...WIDE, alertEnabled: false });
+  directAlert.judge([pairedRow('ok')], WIDE);
+  directClock.now += BALANCE_ALERT_DELAY_MS;
+  directAlert.judge([pairedRow('ok')], WIDE);
+  assert.equal(directSent.length, 1, 'judge 见到 alertEnabled=false 后清空状态，重开不再补发旧恢复');
+
+  const dir = mkdtempSync(join(tmpdir(), 'tp-hynix-switch-'));
+  const balance = openHynixBalance(dir, { log: () => undefined });
+  try {
+    const v = venues();
+    v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+    await v.read();
+
+    const sent: string[] = [];
+    let viewCalls = 0;
+    const oil = {
+      hynix: {
+        balanceView: (settings: typeof DEFAULT_BALANCE_SETTINGS) => { viewCalls++; return v.market.balanceView(settings); },
+      },
+    } as unknown as OilRuntime;
+    const check = hynixBalanceCheck(oil, balance, { notify: text => sent.push(text), busy: () => false, now: () => v.clock.now });
+
+    // Single-leg SKHYUSDT triggers after 60 s when enabled.
+    check();
+    v.clock.now += BALANCE_ALERT_DELAY_MS;
+    await v.read();
+    check();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /^【海力士两腿失衡·尽快处理】Binance 两腿不成对/);
+
+    // Switch off: neither repeat alerts nor balanceView calls happen, while the page balanceView stays live.
+    balance.save({ alertEnabled: false });
+    const callsAtOff = viewCalls;
+    v.clock.now += BALANCE_ALERT_REPEAT_MS;
+    await v.read();
+    check();
+    assert.equal(sent.length, 1);
+    assert.equal(viewCalls, callsAtOff, '关闭期间后台巡检跳过 balanceView 计算');
+    assert.equal(row(v.market.balanceView(balance.settings()), 'binance').status, 'unpaired', '页面读数仍正常展示单腿状态');
+
+    // Re-open while still unpaired: must wait a fresh 60 s (no instant repeat or stale duration).
+    balance.save({ alertEnabled: true });
+    check();
+    assert.equal(sent.length, 1);
+    v.clock.now += BALANCE_ALERT_DELAY_MS - 1;
+    await v.read();
+    check();
+    assert.equal(sent.length, 1);
+    v.clock.now += 1;
+    await v.read();
+    check();
+    assert.equal(sent.length, 2);
+    assert.doesNotMatch(sent[1]!, /持续 .* 分钟未恢复/);
+
+    // Quick off-then-on toggle between two ticks: epoch bump resets memory state so closing the leg does NOT emit a stale recovery.
+    balance.save({ alertEnabled: false });
+    balance.save({ alertEnabled: true });
+    v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '0');
+    await v.read();
+    check();
+    v.clock.now += BALANCE_ALERT_DELAY_MS;
+    await v.read();
+    check();
+    assert.equal(sent.length, 2, '两轮间快切关再开后不再补发陈旧的已恢复平衡通知');
+  } finally {
+    balance.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('设置库写盘失败回滚与发送失败节流清零：双键事务失败回滚为 503 且不改内存/epoch；关再开清空失败节流', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-hynix-rollback-'));
+  const file = join(dir, HYNIX_DATABASE);
+  const logs: string[] = [];
+  const balance = openHynixBalance(dir, { log: line => logs.push(line) });
+  try {
+    balance.save({ rebalancePercent: '2', hardPercent: '6', minGapUsdt: '50', alertEnabled: true });
+    const epochBefore = balance.alertEpoch();
+    const logCountBefore = logs.length;
+    // Inject a write failure specifically on the second key (`balance-alert`) inside the same transaction.
+    const admin = new DatabaseSync(file);
+    try {
+      admin.exec(`
+        CREATE TRIGGER fail_alert_insert BEFORE INSERT ON settings WHEN NEW.key = 'balance-alert' BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+        CREATE TRIGGER fail_alert_update BEFORE UPDATE ON settings WHEN NEW.key = 'balance-alert' BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+      `);
+      assert.throws(
+        () => balance.save({ rebalancePercent: '4', hardPercent: '12', minGapUsdt: '120', alertEnabled: false }),
+        code('settings_unavailable', 503),
+      );
+      assert.deepEqual(balance.settings(), { rebalancePercent: '2', hardPercent: '6', minGapUsdt: '50', alertEnabled: true }, '事务失败后内存态未变');
+      assert.equal(balance.error, null);
+      assert.equal(balance.alertEpoch(), epochBefore, '事务失败不得递增 alertEpoch');
+      assert.equal(logs.length, logCountBefore, '事务失败不得写修改成功日志');
+      const persistedBalance = JSON.parse((admin.prepare('SELECT json FROM settings WHERE key = ?').get('balance') as { json: string }).json);
+      assert.deepEqual(persistedBalance, { rebalancePercent: '2', hardPercent: '6', minGapUsdt: '50' }, '第一键 balance 写入已随 ROLLBACK 回滚');
+
+      admin.exec('DROP TRIGGER fail_alert_insert; DROP TRIGGER fail_alert_update;');
+    } finally { admin.close(); }
+
+    // Subsequent save succeeds cleanly, proving no dangling SQLite transaction.
+    assert.deepEqual(
+      balance.save({ rebalancePercent: '4', hardPercent: '12', minGapUsdt: '120', alertEnabled: false }),
+      { rebalancePercent: '4', hardPercent: '12', minGapUsdt: '120', alertEnabled: false },
+    );
+    assert.equal(balance.alertEpoch(), epochBefore + 1);
+  } finally {
+    balance.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Closing and re-opening clears the 10-minute failure log throttle so a subsequent failure logs immediately.
+  const clock = { now: START };
+  const failLogs: string[] = [];
+  const alert = createBalanceAlerts({
+    notify: () => { throw new Error('出站队列写入失败'); },
+    busy: () => false,
+    now: () => clock.now,
+    log: line => failLogs.push(line),
+  });
+  alert.judge([pairedRow('hard')], WIDE);
+  clock.now += BALANCE_ALERT_DELAY_MS;
+  alert.judge([pairedRow('hard')], WIDE);
+  assert.equal(failLogs.length, 1);
+  clock.now += 15_000;
+  alert.judge([pairedRow('hard')], WIDE);
+  assert.equal(failLogs.length, 1, '10 分钟节流期内不重复记失败日志');
+  alert.judge([pairedRow('hard')], { ...WIDE, alertEnabled: false });
+  clock.now += 15_000;
+  alert.judge([pairedRow('hard')], WIDE);
+  clock.now += BALANCE_ALERT_DELAY_MS;
+  alert.judge([pairedRow('hard')], WIDE);
+  assert.equal(failLogs.length, 2, '关再开清空 failures 后再次发送失败立即记日志');
 });

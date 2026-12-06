@@ -42,7 +42,7 @@ export const ALERT_CATEGORIES = [
   { id: 'job-hynix-rebalance', group: 'trading', name: '海力士调平任务进度', detail: '海力士调平任务已确认、完成、已停止', critical: false },
   { id: 'job-goldoil', group: 'trading', name: '金油任务进度', detail: '金油任务已确认、完成、已停止', critical: false },
   { id: 'job-native', group: 'trading', name: '原生跨所任务进度', detail: '原生跨所任务已确认、完成、已停止', critical: false },
-  { id: 'hynix-balance', group: 'trading', name: '海力士两腿失衡', detail: '两腿失衡建议调平、尽快处理、升级、30 分钟重复提醒与恢复平衡通知（阈值在海力士页修改）', critical: true },
+  { id: 'hynix-balance', group: 'trading', name: '海力士两腿失衡', detail: '两腿失衡建议调平、尽快处理、升级、30 分钟重复提醒与恢复平衡通知（此处仅控制飞书发送、关闭后仍记日志；阈值与检测开关在海力士页修改）', critical: true },
   { id: 'rules-blocked', group: 'trading', name: '自动规则受阻', detail: '原油、海力士、金油自动规则受阻', critical: true },
   { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失、AI 提案凭据过期或异常', critical: true },
   { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，AI 提案建议与凭据恢复，重试后已启动', critical: false },

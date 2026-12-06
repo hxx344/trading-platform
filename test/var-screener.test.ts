@@ -811,9 +811,9 @@ test('Var 筛选的真实 HTTP 令牌在无人查看时不唤醒 prices WS 或�
     externalFundingFallback: true, externalFetchImpl: async url => { external.push(url); return fallback(url); }, log() {},
   });
   const stop = startModule(module);
-  t.after(async () => { await stop(); mock.timers.reset(); });
+  t.after(async () => { try { await stop(); } finally { mock.timers.reset(); } });
   await settle();
-  const r = await moduleReader(t, { moduleHttp: registerModuleHttp([varScreenerHttp(() => module.views)]) }, ['public']);
+  const r = await moduleReader(t, { moduleHttp: registerModuleHttp([varScreenerHttp(() => module.views)]) }, ['public'], { keepAlive: false });
   const path = '/api/var-screener', priceOpens = () => sockets.filter(socket => socket.url === VAR_WS_PRICES_URL).length;
   type View = { items: { symbol: string }[]; pricesWs: { active: boolean }; rest: { error: string | null } };
   const read = async () => (await (await r.read(path)).json()) as View;
@@ -1427,7 +1427,7 @@ test('运行中 SQLite 故障降级后续写新桶：history 保留全部降级�
 });
 
 test('外所盘口点差新鲜度校验、吃单费率换算与 600×6 满载 funding-stats 载荷体积及 204 稳定性', async t => {
-  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   const now = Date.now();
   assert.equal(computeBookSpreadBps(100, 100.1), 10);
   assert.equal(computeBookSpreadBps(100.2, 100), null, '倒挂盘口返回 null');
@@ -1514,7 +1514,8 @@ test('外所盘口点差新鲜度校验、吃单费率换算与 600×6 满载 fu
   await settle();
   assert.equal(fallbackFeed.view({ touch: false }).items[0]!.externalFunding.find(e => e.venue === 'bybit')?.spreadBps, 3);
   restFailBybit = true;
-  await advance(EXTERNAL_BOOK_STALE_MS + 5_000);
+  t.mock.timers.tick(EXTERNAL_BOOK_STALE_MS + 5_000);
+  await settle();
   const afterStaleBook = fallbackFeed.view({ touch: false }).items[0]!.externalFunding.find(e => e.venue === 'bybit');
   assert.ok(afterStaleBook, '65s 后资金费率仍在 5 分钟有效期内');
   assert.equal(afterStaleBook.spreadBps, undefined, '65s 后旧 Bybit 盘口点差已剥离');
@@ -1541,7 +1542,7 @@ test('外所盘口点差新鲜度校验、吃单费率换算与 600×6 满载 fu
     externalFundingFallback: false,
     log: () => {},
   });
-  t.after(() => { feed.close(); mock.timers.reset(); });
+  t.after(() => feed.close());
   await settle();
 
   const fullView = feed.view({ touch: false });

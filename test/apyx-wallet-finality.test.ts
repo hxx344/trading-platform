@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -63,7 +63,7 @@ test('旧结论独立分批复核，跨重启沿原最终锚继续，CAS 保留�
     assert.equal(store.legacyReceipts(sender, null, now).length, 0);
     const first = store.legacyReceipts(sender, vault, now)[0]!;
     assert.equal(first.hash, original);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 9; i++) {
       const [row] = store.legacyReceipts(sender, vault, now);
       assert.ok(row);
       const searches: ApyxReceiptSearches = new Map([[original, row.search]]);
@@ -71,7 +71,7 @@ test('旧结论独立分批复核，跨重启沿原最终锚继续，CAS 保留�
       store.updateLegacyReceipt(row, result, searches.get(original), now);
       if (result.state === 'reverted') break;
       assert.equal(result.state, 'pending');
-      assert.equal(searches.get(original)?.ancestry?.root, 60);
+      assert.equal(searches.get(original)?.paths?.find(path => path.target === 10)?.root, 60);
       assert.equal(store.legacyReceipts(sender, vault, now).length, 0);
       store.close();
       store = ApyxExecStore.openInDir(dir);
@@ -113,33 +113,112 @@ test('准备阶段断点和可疑广播分开；本机仅导出同一原哈希�
     const signed = signApproveTransaction(plan, key);
     const row: ApyxApproveTxRecord = { ...plan, txHash: signed.hash, owner: account, spender: COW_CONTRACTS.vaultRelayer.toLowerCase(),
       status: 'prepared', blockNumber: null, blockHash: null, updatedAt: 1, createdAt: 1, error: null };
+    writeApyxWallet(dir, { privateKey: key });
+    const args = ['--data-dir', dir, '--hash', signed.hash], out = join(dir, 'original.hex');
+    const exportArgs = [...args, '--signed-file', out, '--confirm-sender', account];
     store.insertApproveTx(row, true);
+    assert.equal(inspectWalletTx(args).transaction.status, 'prepared');
+    assert.throws(() => inspectWalletTx(exportArgs), /准备/);
+    assert.equal(existsSync(out), false);
     assert.equal(store.closeNeverBroadcast('approve', signed.hash, 2), true);
+    assert.throws(() => inspectWalletTx(exportArgs), /恢复/);
     assert.equal(store.listPendingApproveTxs().length, 0);
     store.insertApproveTx(row, true);
     store.beginWalletBroadcast('approve', signed.hash);
+    assert.throws(() => inspectWalletTx(exportArgs), /准备/, '节点仍可能明确拒收正在广播的交易');
+    assert.equal(existsSync(out), false);
     assert.equal(store.closeNeverBroadcast('approve', signed.hash, 3), false);
+    const sent = { ...row, status: 'sent' as const };
+    store.updateApproveTx(sent);
     store.insertVaultTx(vaultRow(original, 3, 'prepared'));
     assert.equal(store.closeNeverBroadcast('vault', original, 3), false, '旧版 prepared 没有广播边界证据');
-    writeApyxWallet(dir, { privateKey: key });
-    const args = ['--data-dir', dir, '--hash', signed.hash], out = join(dir, 'original.hex');
     assert.equal(inspectWalletTx(args).sender, account);
     assert.throws(() => inspectWalletTx([...args, '--signed-file', out, '--confirm-sender', sender]), /原发送者/);
-    inspectWalletTx([...args, '--signed-file', out, '--confirm-sender', account]);
+    inspectWalletTx(exportArgs);
     assert.equal(readFileSync(out, 'utf8').trim(), signed.raw);
-    assert.throws(() => inspectWalletTx([...args, '--signed-file', out, '--confirm-sender', account]), /EEXIST/);
-    assert.throws(() => recoverOriginalWalletTx({ ...row, amountRaw: '568' }, { privateKey: key }), /原交易哈希不符/);
-    assert.throws(() => recoverOriginalWalletTx({ ...row, spender: APYX_CONTRACTS.apxUsd }, { privateKey: key }), /授权地址/);
+    assert.throws(() => inspectWalletTx(exportArgs), /EEXIST/);
+    assert.throws(() => recoverOriginalWalletTx({ ...sent, amountRaw: '568' }, { privateKey: key }), /原交易哈希不符/);
+    assert.throws(() => recoverOriginalWalletTx({ ...sent, spender: APYX_CONTRACTS.apxUsd }, { privateKey: key }), /授权地址/);
     const vaultWallet = { mode: 'vault' as const, operatorPrivateKey: key, vaultAddress: vault };
     const uid = vaultRow(original, 5, 'prepared').orderUids[0]!;
     const vaultPlan = await planVaultOperatorTx(rpc, vault, account, { kind: 'invalidate_orders', orderUids: [uid] });
     const signedVault = signVaultOperatorTx(vaultPlan, key);
     const vaultTx = { ...vaultRow(signedVault.hash, 5, 'prepared'), ...vaultPlan };
-    assert.equal(recoverOriginalWalletTx(vaultTx, vaultWallet), signedVault.raw);
-    assert.throws(() => recoverOriginalWalletTx(vaultTx, { ...vaultWallet, vaultAddress: sender }), /所属 Vault/);
-    assert.throws(() => recoverOriginalWalletTx(vaultTx, vaultWallet, 0xffffffff * 1000), /过期 UID/);
+    store.insertVaultTx(vaultTx, true);
+    writeApyxWallet(dir, vaultWallet);
+    const vaultArgs = ['--data-dir', dir, '--hash', signedVault.hash, '--signed-file', join(dir, 'vault.hex'), '--confirm-sender', account];
+    assert.throws(() => inspectWalletTx(vaultArgs), /准备/);
+    store.beginWalletBroadcast('vault', signedVault.hash);
+    assert.throws(() => inspectWalletTx(vaultArgs), /准备/);
+    assert.equal(existsSync(join(dir, 'vault.hex')), false);
+    store.updateVaultTx({ ...vaultTx, status: 'replaced' });
+    assert.equal(inspectWalletTx(vaultArgs).transaction.status, 'unverified');
+    assert.equal(readFileSync(join(dir, 'vault.hex'), 'utf8').trim(), signedVault.raw);
+    assert.equal(store.closeNeverBroadcast('vault', signedVault.hash, 4), false);
+    const unverified = { ...vaultTx, status: 'unverified' as const };
+    assert.throws(() => recoverOriginalWalletTx(unverified, { ...vaultWallet, vaultAddress: sender }), /所属 Vault/);
+    assert.throws(() => recoverOriginalWalletTx(unverified, vaultWallet, 0xffffffff * 1000), /过期 UID/);
     assert.equal(store.listPendingApproveTxs()[0]?.txHash, signed.hash);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('深历史的原块线索与同 nonce 归属可跨重启结清，迁移旧单游标并共用每轮父块预算', async () => {
+  for (const indexedOrphan of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-old-replacement-'));
+    let store = ApyxExecStore.openInDir(dir);
+    const mined = 10, final = 122, recorded = indexedOrphan ? 23 : mined;
+    let fullReads = 0, now = 1_000, indexedHeight = 17;
+    const heads: number[] = [];
+    const rpc = isolatedRpc((method, params) => {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getTransactionReceipt') return indexedOrphan ? { ...receipt(indexedHeight, '0x1'), blockHash: blockHash(317) } : null;
+      if (method === 'eth_getTransactionCount') return Number(params[1]) >= mined ? '0x4' : '0x3';
+      if (method === 'eth_getBlockReceipts') return [];
+      if (method === 'eth_getBlockByNumber') {
+        if (params[0] === 'finalized') return header(final);
+        const n = Number(params[0]);
+        if (params[1] === true) {
+          fullReads++;
+          assert.equal(n, mined);
+          return { ...header(n), transactions: [{ from: sender, nonce: '0x3', hash: other }] };
+        }
+        heads.push(n);
+        return header(n);
+      }
+      throw Error(method);
+    });
+    try {
+      const old = { ...vaultRow(original, 3, 'replaced'), blockNumber: recorded, blockHash: blockHash(recorded) };
+      store.insertVaultTx(old);
+      if (!indexedOrphan) {
+        const saved = { target: mined, root: final, rootHash: blockHash(final), height: 74, hash: blockHash(74), parentHash: blockHash(73) };
+        store.db.prepare('UPDATE apyx_vault_txs SET receipt_search_json = ? WHERE tx_hash = ?').run(JSON.stringify({ ancestry: saved }), original);
+      }
+      for (let round = 0; round < 30; round++, now += 61_000) {
+        const [row] = store.legacyReceipts(sender, vault, now);
+        assert.ok(row);
+        const searches: ApyxReceiptSearches = new Map([[original, row.search]]);
+        heads.length = 0;
+        indexedHeight = 17 + round % 4;
+        const proof = await checkApproveReceipt(rpc, sender, original, 3, {
+          searches, now: () => now, knownBlock: { number: row.blockNumber!, hash: row.blockHash! },
+        });
+        if (round === 0 && !indexedOrphan) assert.equal(heads[0], 73, '沿旧单游标已验证的父哈希续读');
+        assert.ok(heads.length <= 16, '不同来源共用每笔每轮 16 个连续块头的预算');
+        store.updateLegacyReceipt(row, proof, searches.get(original), now);
+        if (proof.state !== 'pending') break;
+        assert.equal(ApyxExecStore.walletTxByHash(store.db, original).status, 'unverified');
+        if (round === 2) { store.close(); store = ApyxExecStore.openInDir(dir); }
+      }
+      const verified = ApyxExecStore.walletTxByHash(store.db, original) as ApyxVaultTxRecord;
+      assert.equal(verified.status, 'replaced');
+      assert.equal(verified.blockHash, blockHash(mined));
+      assert.match(verified.error!, new RegExp(other));
+      assert.deepEqual(verified.orderUids, old.orderUids);
+      assert.equal(fullReads, 1);
+      assert.equal(store.legacyReceipts(sender, vault, now).length, 0);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('链尖的成功及回滚经过浅重组后，结论取自原哈希的最终规范回执', async () => {

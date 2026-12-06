@@ -176,7 +176,10 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
   const clear = useCallback(() => setError(null), []);
   const errorOf = useCallback((...paths: string[]) => error && paths.includes(error.path) ? error.text : '', [error]);
   const run = useCallback(async <T,>(path: string, body: unknown, done: (result: T) => void, options: WriteOptions<T> = {}) => {
-    if (running.current) return;
+    if (running.current) {
+      if (options.preview) setError({ path, text: '账本正在保存其他修改，请在保存完成后重新选择文件。' });
+      return;
+    }
     running.current = true; setBusy(true); setError(null); setSaved('');
     try {
       const result = await api<T>(path, { body, timeoutMs: writeTimeout(path) });

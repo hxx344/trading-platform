@@ -28,11 +28,13 @@ export async function mcpRead<T>(base: string, token: string, name: string, args
 }
 
 /** Supply production service views backed by fixture storage and clients. Every read uses the executor HTTP router. */
-export async function moduleReader(t: TestContext, views: ServiceViews, scopes: ReadScope[]) {
+export async function moduleReader(t: TestContext, views: ServiceViews, scopes: ReadScope[], { keepAlive = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-module-read-'));
   const h = createHarness(), tokens = createReadTokens({ dir, log() {} });
   const { token, id } = tokens.generate({ name: 'fixture', scopes });
   const server = createExecutorServer({ executor: h.ex, views, accessToken: 'fixture-page-access', session: 'fixture-page-session', readTokens: tokens, log() {} });
+  // A mock clock must not leave an idle HTTP client's keep-alive timer for a later test.
+  if (!keepAlive) server.maxRequestsPerSocket = 1;
   t.after(async () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
     h.dispose();

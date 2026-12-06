@@ -14,6 +14,7 @@ import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
   parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
 } from '../chain-finality.ts';
+import { cowSettlementBlock, cowTradeBlock, type CowProofProgress } from './cow-finality.ts';
 import { abiEncode, addressOf, eventTopic, isAddress, lower, quantity, signTransaction, toQuantity, type Eip1559Transaction, type Hex } from '../mev/codec.ts';
 import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { ABI_SELECTORS, decodeRoundData, decodeUint256, encodeAddress, encodeCall, encodeUint256 } from './abi.ts';
@@ -713,51 +714,26 @@ function cowFilledAmount(value: unknown): bigint {
   return BigInt(value);
 }
 
-function cowBlockHeader(value: unknown) {
-  const block = value as { number?: unknown; timestamp?: unknown; hash?: unknown } | null;
-  if (!block || typeof block.hash !== 'string' || !HASH_RE.test(block.hash)) throw new Error('核验 CoW 订单缺少规范区块哈希');
-  return { height: parseHexQuantity(block.number, 'block.number'), time: parseHexQuantity(block.timestamp, 'block.timestamp'), hash: block.hash };
-}
-
-export interface CowFinalizedFill {
+export interface CowFinalizedFill extends ReceiptBlock {
+  orderUid: string;
   amount: bigint;
   coversExpiry: boolean;
-  height: bigint;
-  hash: string;
+  anchorHash: string;
 }
 
-/** 最终头越过 validTo 后，读最后一个仍可成交的区块。GPv2 允许随后清空 filledAmount。 */
-export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string): Promise<CowFinalizedFill> {
-  const call = { to: SETTLEMENT_LOWER, data: encodeCowFilledAmountCall(orderUid) };
-  const [chain, result] = unwrap(await rpc.batch([
+/** 过期后的 storage 可能被清空；先证明最后有效块，再按其规范哈希读数。 */
+export async function readOnchainCowFilledAmount(rpc: RpcClient, orderUid: string, progress: CowProofProgress): Promise<CowFinalizedFill> {
+  const [chain, head] = unwrap(await rpc.batch([
     { method: 'eth_chainId', params: [] },
     { method: 'eth_getBlockByNumber', params: ['finalized', false] },
   ]));
   const chainId = parseHexQuantity(chain, 'eth_chainId');
   if (chainId !== ETH_MAINNET_CHAIN_ID) throw new Error(`RPC 链编号为 ${chainId}，非以太坊主网`);
-  const expiry = BigInt(unpackCowOrderUid(orderUid).validTo);
-  let high = cowBlockHeader(result);
-  const readAt = async (block: typeof high, coversExpiry: boolean): Promise<CowFinalizedFill> => ({
-    amount: cowFilledAmount(await rpc.request('eth_call', [call, { blockHash: block.hash, requireCanonical: true }])),
-    coversExpiry, height: block.height, hash: block.hash,
-  });
-  if (high.time <= expiry) return readAt(high, false);
-  let low: ReturnType<typeof cowBlockHeader> | null = null;
-  // 12 秒时隙仅用于估算初始范围，以相邻区块的实际时间为准。
-  for (let i = 0; i < 32; i++) {
-    if (low && high.height === low.height + 1n) {
-      return readAt(low, true);
-    }
-    const slots = (high.time - expiry + 11n) / 12n;
-    const height: bigint = low ? (low.height + high.height) / 2n : high.height > slots ? high.height - slots : 0n;
-    const probe = cowBlockHeader(await rpc.request('eth_getBlockByNumber', [toQuantity(height), false]));
-    if (probe.height !== height || probe.time >= high.time || (low && probe.time <= low.time)) {
-      throw new Error('CoW 到期核验的区块高度或时间不一致');
-    }
-    if (probe.time > expiry) high = probe;
-    else low = probe;
-  }
-  throw new Error('CoW 到期核验达到 32 次查块上限');
+  const { validTo } = unpackCowOrderUid(orderUid);
+  const { block, anchorHash, coversExpiry } = await cowSettlementBlock(rpc, validTo, parseApyxBlockHeader(head), progress);
+  const call = { to: SETTLEMENT_LOWER, data: encodeCowFilledAmountCall(orderUid) };
+  const amount = cowFilledAmount(await rpc.request('eth_call', [call, { blockHash: block.hash, requireCanonical: true }]));
+  return { ...block, orderUid, amount, anchorHash, coversExpiry };
 }
 
 /** 恢复孤儿单只在同一规范区块验公钥与 Vault 代次，使用主网 ecrecover 预编译。 */
@@ -786,38 +762,47 @@ const COW_TRADE_TOPIC = eventTopic('Trade(address,address,address,uint256,uint25
 /** FOK 在有效期内最多一个 Trade。由最终头或最后有效块反查，单次 getLogs 至多 32 块。 */
 export async function matchesFinalizedCowTrade(
   rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string },
-  sold: bigint, bought: bigint,
+  sold: bigint, bought: bigint, progress: CowProofProgress,
 ): Promise<boolean> {
-  const [chain, anchor] = unwrap(await rpc.batch([
-    { method: 'eth_chainId', params: [] }, { method: 'eth_getBlockByNumber', params: [toQuantity(block.height), false] },
-  ]));
-  const canonical = cowBlockHeader(anchor);
-  if (parseHexQuantity(chain, 'eth_chainId') !== ETH_MAINNET_CHAIN_ID || canonical.height !== block.height
-      || canonical.hash.toLowerCase() !== block.hash.toLowerCase()) throw new Error('GPv2 Trade 查询与已核验的主网最终区块不一致');
+  if (block.orderUid !== order.orderUid || unpackCowOrderUid(order.orderUid).owner !== order.owner.toLowerCase()) {
+    throw new Error('GPv2 Trade 查询与已核验的 UID 或所有者不一致');
+  }
+  const chainId = parseHexQuantity(await rpc.request('eth_chainId', []), 'eth_chainId');
+  if (chainId !== ETH_MAINNET_CHAIN_ID) throw new Error('GPv2 Trade 查询不是以太坊主网');
   const ownerTopic = abiEncode(['address'], [order.owner]);
-  const data = abiEncode(['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
-    [order.sellToken, order.buyToken, sold, bought, 0n, order.orderUid]);
-  // 主网 PoS 时隙 12 秒，按签名层最长 TTL（600 秒）覆盖整个订单生命周期，包含两端。
-  const span = BigInt(Math.ceil(COW_MAX_TTL_SEC / 12));
-  const first = block.height > span ? block.height - span : 0n;
-  for (let to = block.height; to >= first;) {
-    const from = to - first >= 32n ? to - 31n : first;
-    const logs = await rpc.request('eth_getLogs', [{ address: SETTLEMENT_LOWER, topics: [COW_TRADE_TOPIC, ownerTopic],
-      fromBlock: toQuantity(from), toBlock: toQuantity(to) }]);
+  const tradeData = (sell: bigint, buy: bigint) => abiEncode(['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
+    [order.sellToken, order.buyToken, sell, buy, 0n, order.orderUid]);
+  const expected = tradeData(sold, bought);
+  const filter = { address: SETTLEMENT_LOWER, topics: [COW_TRADE_TOPIC, ownerTopic] };
+  const logsAt = async (where: { fromBlock: string; toBlock: string } | { blockHash: string }) => {
+    const logs = await rpc.request('eth_getLogs', [{ ...filter, ...where }]);
     if (!Array.isArray(logs) || logs.length > 4096) throw new Error('GPv2 Trade 日志响应异常');
-    for (const log of logs) {
+    return logs.filter(log => {
       if (log?.removed !== false || log.address?.toLowerCase() !== SETTLEMENT_LOWER || log.topics?.length !== 2
           || log.topics[0]?.toLowerCase() !== COW_TRADE_TOPIC || log.topics[1]?.toLowerCase() !== ownerTopic
-          || log.data?.toLowerCase() !== data) continue;
-      const height = parseHexQuantity(log.blockNumber, 'Trade.blockNumber');
+          || typeof log.data !== 'string' || log.data.length !== expected.length) return false;
+      const data = log.data.toLowerCase();
+      return data === tradeData(decodeUint256(data, 2), decodeUint256(data, 3));
+    });
+  };
+  const first = Math.max(0, block.number - Math.ceil(COW_MAX_TTL_SEC / 12));
+  for (let to = block.number; to >= first;) {
+    const from = Math.max(first, to - 31);
+    for (const log of await logsAt({ fromBlock: toQuantity(from), toBlock: toQuantity(to) })) {
+      const height = receiptBlockHeight(log.blockNumber);
       if (height < from || height > to) throw new Error('GPv2 Trade 日志高度超出最终规范区间');
-      const header = height === block.height ? block : cowBlockHeader(await rpc.request('eth_getBlockByNumber', [toQuantity(height), false]));
-      if (header.height !== height || header.hash.toLowerCase() !== log.blockHash?.toLowerCase()) throw new Error('GPv2 Trade 区块哈希与最终规范链不一致');
-      return true;
+      const ancestor = await cowTradeBlock(rpc, height, block, progress);
+      if (ancestor.hash !== log.blockHash?.toLowerCase()) throw new Error('GPv2 Trade 区块哈希与最终祖先不一致');
+      const pinned = await logsAt({ blockHash: ancestor.hash });
+      if (!pinned.some(row => row.blockHash?.toLowerCase() === ancestor.hash && receiptBlockHeight(row.blockNumber) === height
+          && row.data.toLowerCase() === log.data.toLowerCase())) {
+        throw new Error('尚未按最终祖先的区块哈希读到相同 GPv2 Trade');
+      }
+      return log.data.toLowerCase() === expected;
     }
-    to = from - 1n;
+    to = from - 1;
   }
-  return false;
+  throw new Error('尚未定位到该 UID 的 GPv2 Trade，等待日志索引可读');
 }
 
 async function estimateEip1559Plan(

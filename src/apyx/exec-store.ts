@@ -103,12 +103,15 @@ export interface ApyxExecConfigState {
   updatedAt: number;
 }
 
+export interface CowBlockProof { hash: string; anchorHash: string }
+export function cowProofKey(uid: string, stage: 'expiry' | 'trade'): string { return `cow_finality_${stage}:${uid}`; }
+
 interface CowFillClaim {
   orderUid: string;
   executedSellRaw: string;
   executedBuyRaw: string;
   updatedAt: number;
-  finalizedBlockHash?: string;
+  finalized?: CowBlockProof;
 }
 
 export interface ClaimCowFillResult {
@@ -319,10 +322,11 @@ export class ApyxExecStore {
     this.ensureColumn('apyx_cow_orders', 'operator_address', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'vault_epoch', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'finalized_block_hash', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'finalized_anchor_hash', 'TEXT');
     this.ensureColumn('apyx_cow_orders', 'archive_origin', 'TEXT');
     // 老版本曾把 OrderBook 的 DuplicatedOrder 写成 rejected，该 UID 可能已经在簿上。
     this.db.exec("UPDATE apyx_cow_orders SET archive_origin = 'rejected' WHERE mode = 'live' AND status = 'rejected' AND archive_origin IS NULL AND error LIKE '%DuplicatedOrder%'");
-    this.db.exec("CREATE INDEX IF NOT EXISTS idx_apyx_cow_unverified ON apyx_cow_orders (updated_at, order_uid) WHERE mode = 'live' AND finalized_block_hash IS NULL AND status IN ('canceled', 'expired', 'filled', 'rejected')");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_apyx_cow_unproved_anchor ON apyx_cow_orders (updated_at, order_uid) WHERE mode = 'live' AND finalized_anchor_hash IS NULL AND status IN ('canceled', 'expired', 'filled', 'rejected')");
     this.ensureColumn('apyx_positions', 'wallet_mode', "TEXT NOT NULL DEFAULT 'eoa'");
     this.ensureColumn('apyx_positions', 'vault_address', 'TEXT');
     this.ensureColumn('apyx_positions', 'trading_address', 'TEXT');
@@ -712,7 +716,7 @@ export class ApyxExecStore {
   /** 每轮只取一批旧归档。已核清的区块哈希与终态一同落盘，重启后从余项继续。 */
   unverifiedArchivedCowOrders(limit: number): ApyxCowOrderRecord[] {
     const rows = this.db.prepare(`
-      SELECT o.* FROM apyx_cow_orders o WHERE o.mode = 'live' AND o.finalized_block_hash IS NULL
+      SELECT o.* FROM apyx_cow_orders o WHERE o.mode = 'live' AND o.finalized_anchor_hash IS NULL
         AND o.status IN ('canceled', 'expired', 'filled', 'rejected')
         AND (o.status <> 'rejected' OR o.archive_origin IS NOT NULL)
         AND (o.status <> 'filled' OR EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = o.position_id AND p.status NOT IN ('closed', 'attention')))
@@ -722,13 +726,13 @@ export class ApyxExecStore {
   }
 
   flagReportedRejectedCowOrder(uid: string): void {
-    this.db.prepare("UPDATE apyx_cow_orders SET archive_origin = 'rejected' WHERE order_uid = ? AND status = 'rejected' AND archive_origin IS NULL AND finalized_block_hash IS NULL").run(uid);
+    this.db.prepare("UPDATE apyx_cow_orders SET archive_origin = 'rejected' WHERE order_uid = ? AND status = 'rejected' AND archive_origin IS NULL AND finalized_anchor_hash IS NULL").run(uid);
   }
 
   resumeArchivedCowOrder(order: ApyxCowOrderRecord, now: number): void {
     this.db.prepare(`UPDATE apyx_cow_orders SET archive_origin = status, status = 'canceling', cancel_requested_at = NULL,
       updated_at = ?, error = '旧归档缺少最终链证明，恢复跟踪并核实撤单' WHERE order_uid = ? AND status = ?
-      AND finalized_block_hash IS NULL`).run(now, order.orderUid, order.status);
+      AND finalized_anchor_hash IS NULL`).run(now, order.orderUid, order.status);
   }
 
   wasArchivedCowOrder(uid: string): boolean {
@@ -736,30 +740,39 @@ export class ApyxExecStore {
   }
 
   hasFinalizedBuyFill(positionId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live' AND status = 'filled' AND finalized_block_hash IS NOT NULL LIMIT 1").get(positionId);
+    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND side = 'buy_apx' AND mode = 'live' AND status = 'filled' AND finalized_anchor_hash IS NOT NULL LIMIT 1").get(positionId);
   }
 
   hasUnverifiedPositionFill(positionId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live' AND status = 'filled' AND finalized_block_hash IS NULL LIMIT 1").get(positionId);
+    return !!this.db.prepare("SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live' AND status = 'filled' AND finalized_anchor_hash IS NULL LIMIT 1").get(positionId);
   }
 
   deferArchivedCowOrder(order: ApyxCowOrderRecord, now: number, reason: string): boolean {
     const result = this.db.prepare(`UPDATE apyx_cow_orders SET updated_at = ?, error = ? WHERE order_uid = ?
-      AND status = ? AND finalized_block_hash IS NULL`).run(now, reason, order.orderUid, order.status);
+      AND status = ? AND finalized_anchor_hash IS NULL`).run(now, reason, order.orderUid, order.status);
     return result.changes > 0;
   }
 
-  confirmCowArchive(order: ApyxCowOrderRecord, status: 'canceled' | 'expired' | 'filled', hash: string, now: number): void {
-    this.db.prepare(`UPDATE apyx_cow_orders SET status = ?, finalized_block_hash = ?, updated_at = ?, error = NULL
-      WHERE order_uid = ? AND status = ?`).run(status, hash, now, order.orderUid, order.status);
+  private clearCowProof(uid: string): void {
+    this.db.prepare('DELETE FROM apyx_exec_meta WHERE key IN (?, ?)').run(cowProofKey(uid, 'expiry'), cowProofKey(uid, 'trade'));
   }
 
-  private saveCowAccounting(rec: ApyxCowOrderRecord, finalizedBlockHash?: string): void {
+  confirmCowArchive(order: ApyxCowOrderRecord, status: 'canceled' | 'expired' | 'filled', proof: CowBlockProof, now: number): void {
+    this.tx(() => {
+      const saved = this.db.prepare(`UPDATE apyx_cow_orders SET status = ?, finalized_block_hash = ?, finalized_anchor_hash = ?, updated_at = ?, error = NULL
+        WHERE order_uid = ? AND status = ?`).run(status, proof.hash, proof.anchorHash, now, order.orderUid, order.status);
+      if (saved.changes) this.clearCowProof(order.orderUid);
+    });
+  }
+
+  private saveCowAccounting(rec: ApyxCowOrderRecord, finalized?: CowBlockProof): void {
     this.db.prepare(`
       UPDATE apyx_cow_orders SET status = ?, executed_sell_raw = ?, executed_buy_raw = ?, accounted_apx_raw = ?,
-          position_id = ?, updated_at = ?, error = ?, finalized_block_hash = COALESCE(?, finalized_block_hash) WHERE order_uid = ?
+          position_id = ?, updated_at = ?, error = ?, finalized_block_hash = COALESCE(?, finalized_block_hash),
+          finalized_anchor_hash = COALESCE(?, finalized_anchor_hash) WHERE order_uid = ?
     `).run(rec.status, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
-      rec.positionId, rec.updatedAt, rec.error, finalizedBlockHash ?? null, rec.orderUid);
+      rec.positionId, rec.updatedAt, rec.error, finalized?.hash ?? null, finalized?.anchorHash ?? null, rec.orderUid);
+    if (finalized || rec.status === 'attention') this.clearCowProof(rec.orderUid);
   }
 
   getCowOrder(orderUid: string): ApyxCowOrderRecord | null {
@@ -813,7 +826,7 @@ export class ApyxExecStore {
     const deltaApxRaw = side === 'buy_apx' ? bought : sold;
     const filled: ApyxCowOrderRecord = { ...order, status: 'filled', executedSellRaw: sold.toString(), executedBuyRaw: bought.toString(),
       accountedApxRaw: deltaApxRaw.toString(), updatedAt: params.updatedAt, error: null };
-    this.saveCowAccounting(filled, params.finalizedBlockHash);
+    this.saveCowAccounting(filled, params.finalized);
     return { order: filled, deltaApxRaw, deltaUsdcRaw: side === 'buy_apx' ? sold : bought };
   }
 

@@ -111,7 +111,7 @@ async function executionGuards() {
   return results;
 }
 
-async function recoverRecording(socket) {
+async function recoverRecording(socket, refreshStats) {
   const rowsAfter = k => query(tickFile, "SELECT k,bid FROM ticks JOIN legs ON ticks.leg=legs.id WHERE key='lighter:NVDA' AND k>? ORDER BY k", k);
   const last = () => query(tickFile, "SELECT MAX(k) AS k FROM ticks JOIN legs ON ticks.leg=legs.id WHERE key='lighter:NVDA'")[0].k;
   const push = mid => socket.push(JSON.stringify({ type: 'subscribed/order_book', channel: 'order_book:1', order_book: {
@@ -146,6 +146,7 @@ async function recoverRecording(socket) {
   const droppedAfter = status().dropped;
   assert.ok(droppedAfter > droppedBefore);
   now += TICK_RESPAWN_MS + 1;
+  refreshStats();
   const afterCrash = await restarted(beforeCrash, 99);
   return { resumedRows: resumed, recoveredRows: afterCrash, faultDropped: droppedAfter - droppedBefore, retryMs: TICK_RESPAWN_MS };
 }
@@ -249,7 +250,7 @@ try {
   refreshBooks();
   loop = engine.loop({ stopped: () => stopping, pause: () => new Promise(resolve => waiting.add(resolve)) });
   await Promise.all([lead.ready, tick.ready]);
-  trail.pulse(engine, 0);
+  trail.pulse(engine, cadence ? -1 : 0);
   lead.worker.postMessage({ type: 'markets', markets });
   await Promise.all([lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
   const views = varLighterViews({ engine }), leadBefore = await lead.resources(), tickBefore = await tick.resources();
@@ -283,6 +284,7 @@ try {
     burstMs.push(await queued);
   }
   now += expireAfter;
+  if (cadence) trail.pulse(engine, 0);
   refreshStats();
   refreshBooks();
   orderIds.push(20_000);
@@ -363,7 +365,7 @@ try {
   const ackMs = dist(ackLatency), walCheckpoints = [...checkpoints];
   if (slowAckMs) assert.ok(ackMs.max >= slowAckMs - 1 && holdPeak > 0);
   const dbSizes = Object.fromEntries([file, leadFile, tickFile].map(f => [path.basename(f), statSync(f).size]));
-  const recovery = await recoverRecording(socket);
+  const recovery = await recoverRecording(socket, refreshStats);
   let extra;
   if (cadence) {
     const tx = (await transport).value, successes = (await guards).value;

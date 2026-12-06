@@ -178,3 +178,57 @@ test('#57 调平预览与持仓变化、二次确认、重复点击及离页交�
   await dialog.waitFor({ state: 'hidden' });
   assert.equal(sent.length, 1);
 });
+
+test('#57 迟到的阈值保存回执只确认阈值，开关显示较新的结果', async t => {
+  const { page, views } = await desk(t);
+  const toggle = page.locator('#hynixBalanceAlertToggle'), form = page.locator('#hynixBalanceSettings');
+  await toggle.click();
+  await page.getByRole('dialog', { name: '关闭两腿失衡告警' }).getByRole('button', { name: '关闭告警' }).click();
+  await visibleText(toggle, /开启失衡告警/);
+  await form.locator('summary').click();
+  await page.locator('#hynixRebalancePercent').fill('3');
+  const held = await nextRequest(page, '**/api/hynix/balance/settings');
+  await page.locator('#hynixBalanceSave').click();
+  const pending = await held.taken;
+  const previouslySaved = views.saveBalanceSettings(pending.request().postDataJSON());
+  assert.equal(previouslySaved.alertEnabled, false);
+  await toggle.click();
+  await visibleText(toggle, /关闭失衡告警/);
+  await json(pending, previouslySaved);
+  await visibleText(page.locator('#hynixBalanceSettingsMsg'), /^阈值已保存，页面状态按新阈值判断$/);
+  await visibleText(form.locator('summary'), /失衡告警已开启.*调平线 3%/);
+});
+
+test('#57 原编号待核对时，替换确认中的新预览仍随持仓变化失效', async t => {
+  const { page, exchange, market } = await desk(t, mobile);
+  const key = 'trading-platform:trade-requests:v1';
+  const original = { slot: 'hynix-balance-confirm', domain: 'execution', operation: 'confirm', label: '海力士名义平衡确认',
+    target: 'earlier-preview', requestId: 'exec-v1-12345678-1234-4234-8234-123456789012' };
+  await page.evaluate(({ key, original }) => sessionStorage.setItem(key, JSON.stringify([original])), { key, original });
+  const sent = [];
+  await page.route('**' + tradeRequestWritePath('/api/confirm'), route => {
+    sent.push(route.request().postDataJSON());
+    return json(route, { accepted: true, job: { id: 'fixture-job-2', status: 'accepted' } });
+  });
+  const preview = page.locator('[data-hynix-rebalance="binance:reduce"]');
+  const confirm = page.locator('#hynixRebalanceConfirm');
+  await preview.click();
+  await confirm.click();
+  const replace = page.getByRole('button', { name: '已核对，发送新预览' });
+  await replace.waitFor();
+  exchange.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'short', '12');
+  await market.refreshPositions();
+  await page.clock.fastForward(5_000);
+  await visibleText(page.locator('[data-hynix-balance="binance"]'), /ADR 12/);
+  await replace.click();
+  await confirm.waitFor({ state: 'detached' });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key), [original]);
+  await preview.click();
+  await confirm.click();
+  await replace.click();
+  await visibleText(page.locator('#hynixBalanceMsg'), /已受理/);
+  assert.equal(sent.length, 1);
+  assert.notEqual(sent[0].requestId, original.requestId);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key), [{ ...original, retained: true }]);
+});

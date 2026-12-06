@@ -27,10 +27,11 @@ async function ledgerPage(t, breakChunk = false) {
       state: store.state, history: store.history, dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
       ledger: () => { calls.ledger++; return ledger(); }, sync: () => { calls.sync++; return ledger(); },
       importSource(body) {
-        if (!body.apply) return { preview: true, fingerprint: 'fixture', summary: {
-          source: '合成账本', rows: 6, periods: 1, baselineDate: '2026-11-01', baselineTotal: 500, resultingRows: 6, retained: [],
+        const fingerprint = body.source?.file ?? 'fixture';
+        if (!body.apply) return { preview: true, fingerprint, summary: {
+          source: body.source?.file ?? '合成账本', rows: 6, periods: 1, baselineDate: '2026-11-01', baselineTotal: 500, resultingRows: 6, retained: [],
         } };
-        assert.equal(body.fingerprint, 'fixture');
+        assert.equal(body.fingerprint, fingerprint);
         calls.apply++; personal = true;
         return { ...ledger(), preview: false, alreadyImported: false, import: { backupName: 'fixture' } };
       },
@@ -47,6 +48,39 @@ async function ledgerPage(t, breakChunk = false) {
   if (!breakChunk) await panel.waitFor();
   return { page, calls, panel, open, personal: value => { personal = value; } };
 }
+
+test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
+  const { page, panel, calls } = await ledgerPage(t);
+  const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });
+  const file = name => ({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ file: name })) });
+  const bodies = [];
+  page.on('request', req => { if (req.url().endsWith('/api/asset/import')) bodies.push(req.postDataJSON()); });
+  await page.evaluate(() => {
+    const read = File.prototype.text;
+    File.prototype.text = async function () {
+      if (this.name === 'first.json') await new Promise(resolve => { window.releaseFileRead = resolve; });
+      return read.call(this);
+    };
+  });
+  await input.setInputFiles(file('first.json'));
+  const held = await nextRequest(page, '**/api/asset/import');
+  await input.setInputFiles(file('second.json'));
+  const second = await held.taken;
+  assert.equal(second.request().postDataJSON().source.file, 'second.json');
+  await page.evaluate(() => window.releaseFileRead());
+  await input.setInputFiles(file('last.json'));
+  assert.ok(await apply.isDisabled());
+  await second.continue();
+  await visibleText(panel.locator('.import-summary strong'), /^last\.json$/);
+  await apply.click();
+  await page.getByText('原表已导入，旧数据已自动备份').waitFor();
+  assert.deepEqual(bodies, [
+    { source: { file: 'second.json' }, apply: false },
+    { source: { file: 'last.json' }, apply: false },
+    { source: { file: 'last.json' }, apply: true, fingerprint: 'last.json' },
+  ]);
+  assert.equal(calls.apply, 1);
+});
 
 test('#62 导入分块丢失也能取消并恢复自动同步', async t => {
   const { page, calls } = await ledgerPage(t, true);

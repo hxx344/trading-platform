@@ -1278,7 +1278,7 @@ for (const depth of [1, 37]) for (const origin of ['原单回执', '旧版成交
       assert.equal(session.store.settledSince(0).feeWei, 0n);
     }
     if (depth > 16) {
-      const progress = session.store.proofProgress(tx.hash).ancestry;
+      const progress = session.store.proofProgress(tx.hash, own ? 'receipt' : 'occupant', height).ancestry;
       assert.ok(progress && progress.height < height + depth - 16 && progress.height > height);
     }
     s.close(session.engine); session = s.open();
@@ -1297,6 +1297,90 @@ for (const depth of [1, 37]) for (const origin of ['原单回执', '旧版成交
     assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
   });
 }
+
+for (const changeHeight of [false, true]) test(`最终锚双目标：${changeHeight ? '旧游标升级后原回执换高度' : '原回执持续在孤块'}，重启仍能结清较低的真实占号`, async t => {
+  const s = setup(t), at = s.chain.state.timestamp * 1000, winnerHeight = s.chain.state.block;
+  const tx = { ...walletTx(KEY, 0, at), worstCostWei: 10n ** 16n };
+  const winner = '0x' + 'ea'.repeat(32);
+  s.store.recordTx(tx); s.chain.mine(winner, 'reverted'); s.chain.advance(60);
+  s.chain.state.historyStorage = !changeHeight;
+  const winnerReceipt = s.chain.state.receipts.get(winner)!;
+  const final = s.chain.state.block, tag = (n: number) => '0x' + n.toString(16);
+  let staleHeight = winnerHeight + 23;
+  function publishStaleReceipt(height: number) {
+    staleHeight = height;
+    const blockHash = '0x' + 'ab'.repeat(30) + height.toString(16).padStart(4, '0');
+    s.chain.state.receipts.set(tx.hash, { ...winnerReceipt, block: height, blockHash });
+    s.chain.state.transactions.set(tx.hash, { hash: tx.hash, from: OPERATOR, nonce: '0x0', blockNumber: tag(height), blockHash });
+  }
+  publishStaleReceipt(staleHeight);
+  s.closeFirst();
+  if (changeHeight) {
+    // 5a8e33c6 在上一批已从 1060 连到 1044，旧列没有记录这条路径用于查哪种证据。
+    const header = async (height: number) => await s.rpc.request('eth_getBlockByNumber', [tag(height), false]) as { hash: string; parentHash: string };
+    const root = await header(final), checkpoint = await header(final - 16);
+    const old = new DatabaseSync(join(s.dir, MEV_FILE));
+    old.prepare('UPDATE transactions SET ancestor_progress=? WHERE hash=?').run(JSON.stringify({ at,
+      ancestry: { target: staleHeight, root: final, rootHash: root.hash, height: final - 16, hash: checkpoint.hash, parentHash: checkpoint.parentHash } }), tx.hash);
+    old.close();
+  }
+  let session = s.open(), fullReads = 0, changed = false, reopened = false;
+  const batches: number[][] = [], jumps: number[] = [];
+  const rpc = {
+    request: async (...args: Parameters<typeof s.rpc.request>) => {
+      const [method, params] = args;
+      if (method === 'eth_getBlockByNumber' && params[0] === tag(winnerHeight) && params[1] === true) fullReads++;
+      if (method === 'eth_call') jumps.push(Number(BigInt((params[0] as { data: string }).data)));
+      return s.rpc.request(...args);
+    },
+    batch: async (...args: Parameters<typeof s.rpc.batch>) => {
+      const [calls] = args, replies = await s.rpc.batch(...args);
+      if (calls.every(q => q.method === 'eth_getBlockByNumber')) batches.push(calls.map(q => Number(BigInt(String(q.params[0])))));
+      // 回执索引及它读取的历史块均来自孤块；沿最终头查到的真实祖先和占号块仍然可读。
+      if (calls[0]?.method === 'eth_getTransactionCount') {
+        const index = calls.findIndex(q => q.method === 'eth_getBlockByNumber' && q.params[0] === tag(staleHeight)), reply = replies[index];
+        if (reply?.ok) reply.result = { ...reply.result as object, hash: s.chain.state.receipts.get(tx.hash)!.blockHash, transactions: [tx.hash] };
+      }
+      return replies;
+    },
+  };
+  for (let poll = 1; poll <= 32 && session.store.openTxs().length; poll++) {
+    const before = batches.length, callsBefore = jumps.length, fullBefore = fullReads;
+    assert.equal(session.engine.views.state().today.reservedEth, 0.01);
+    assert.equal(session.store.settledSince(0).feeWei, 0n);
+    await settleOpen(rpc, session.store, OPERATOR, at + poll * RECEIPT_RECHECK_MS);
+    assert.ok(batches.length - before <= 1 && (batches[before]?.length ?? 0) <= 16);
+    assert.ok(jumps.length - callsBefore <= 1, '60 块内只需对一个深目标读取历史哈希');
+    if (poll === 1 && changeHeight) assert.equal(batches[0][0], final - 17, '旧库中相同目标的半程游标应续读');
+    if (poll === 2) {
+      s.close(session.engine); session = s.open();
+    }
+    if (changeHeight && !changed && fullReads > fullBefore && batches[before]?.[0] === final - 1) {
+      const receipt = session.store.proofProgress(tx.hash, 'receipt', staleHeight);
+      const occupant = session.store.proofProgress(tx.hash, 'occupant', winnerHeight);
+      assert.equal(receipt.ancestry?.target, staleHeight);
+      assert.equal(occupant.ancestry?.height, final - 16);
+      publishStaleReceipt(staleHeight + 1); changed = true;
+      s.close(session.engine); session = s.open();
+      assert.deepEqual(session.store.proofProgress(tx.hash, 'occupant', winnerHeight), occupant);
+      assert.deepEqual(session.store.proofProgress(tx.hash, 'receipt', staleHeight), { at: receipt.at });
+    } else if (changed && !reopened) {
+      assert.equal(session.store.proofProgress(tx.hash, 'receipt', staleHeight).ancestry?.target, staleHeight);
+      assert.equal(session.store.proofProgress(tx.hash, 'occupant', winnerHeight).ancestry?.height, final - 16);
+      reopened = true;
+    }
+  }
+  const row = session.store.recentTxs(1)[0];
+  assert.equal(row.status, 'lost', '孤块仍可见时也应查证实际占号');
+  assert.equal(row.block, winnerHeight); assert.equal(row.blockHash, winnerReceipt.blockHash);
+  assert.match(row.error!, new RegExp(winner));
+  assert.equal(session.store.settledSince(0).feeWei, 0n);
+  assert.equal(session.engine.views.state().today.reservedEth, 0);
+  assert.ok(fullReads > 0 && s.chain.state.receipts.has(tx.hash));
+  if (changeHeight) assert.ok(changed && reopened);
+  else assert.ok(jumps.includes(staleHeight) && jumps.includes(winnerHeight));
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+});
 
 test('同钱包 A→B→A：旧代次原号上链时保留新组预留，费用齐全后只按旧行入账', async t => {
   const s = setup(t), at = s.chain.state.timestamp * 1000;
@@ -1352,7 +1436,7 @@ test('跨四万块的旧原号：核对 Isthmus 代码并按块哈希读取历�
   } };
   await settleOpen(rpc, s.store, OPERATOR, at);
   assert.equal(anchors.length, 4);
-  const path = s.store.proofProgress(tx.hash).ancestry!;
+  const path = s.store.proofProgress(tx.hash, 'receipt', height).ancestry!;
   assert.equal(path.height, height + 8_003);
   assert.equal(s.store.settledSince(0).success, 0);
   s.closeFirst(); const again = s.open();

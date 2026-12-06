@@ -9,7 +9,7 @@ import { HISTORY_RUNTIME, HISTORY_STORAGE } from './chain.ts';
 import { RpcError, unwrap, type RpcCall, type RpcClient } from './rpc.ts';
 import { EXECUTED_TOPIC } from './simulate.ts';
 import { utcDayStart } from './risk.ts';
-import type { MevStore, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
+import type { MevStore, ProofPurpose, ReceiptStatus, StoredTx, TxStatus } from './store.ts';
 
 /** 过了 deadlineBlock 之后再等多少个区块才认定过期（Base 约 2 秒一块）。 */
 export const EXPIRE_GRACE_BLOCKS = 15;
@@ -38,6 +38,7 @@ export interface Settled { tx: StoredTx; status: TxStatus }
 export interface SettleResult { account: ChainAccount; settled: Settled[]; fault: string | null; checkedLegacy: boolean }
 
 interface Receipt { status: ReceiptStatus; block: number; blockHash: string; feeWei: bigint | null; profit: bigint | null }
+interface ProofTarget { hash: string; purpose: ProofPurpose }
 
 function blockHash(value: unknown): string {
   if (typeof value !== 'string' || !/^0x[\da-f]{64}$/i.test(value)) throw new TypeError('区块哈希无效');
@@ -51,7 +52,7 @@ function blockOf(raw: unknown) {
 
 /** 用本轮已读取的连续头免费核对多个高度；其余每轮只推进一个目标，按上次核对时间轮转。 */
 async function finalizedBlocks(rpc: RpcClient, store: MevStore, final: FinalityBlockHeader, headers: Map<number, FinalityBlockHeader>,
-  targets: Map<number, string>, now: number, timeoutMs = 4_000) {
+  targets: Map<number, ProofTarget>, now: number, timeoutMs = 4_000) {
   const proven = new Map<number, FinalityBlockHeader>();
   const connect = (head: FinalityBlockHeader) => {
     proven.set(head.number, head);
@@ -64,7 +65,7 @@ async function finalizedBlocks(rpc: RpcClient, store: MevStore, final: FinalityB
   };
   connect(final);
   const pending = [...targets].filter(([n]) => n < final.number && !proven.has(n))
-    .map(([height, hash]) => ({ height, hash, progress: store.proofProgress(hash) }))
+    .map(([height, target]) => ({ height, ...target, progress: store.proofProgress(target.hash, target.purpose, height) }))
     .sort((a, b) => (a.progress.at ?? 0) - (b.progress.at ?? 0) || b.height - a.height);
   const next = pending[0];
   if (!next) return proven;
@@ -90,7 +91,9 @@ async function finalizedBlocks(rpc: RpcClient, store: MevStore, final: FinalityB
     const history = final.number - next.height > 16 ? HISTORY_STORAGE : undefined;
     connect(await resolveFinalizedAncestor(bounded, next.height, final, next.progress, history));
   } catch { /* 仅保存已连接的父块；RPC 缺项或与最终锚冲突时，交易继续占用预算。 */ }
-  store.saveProofProgress(next.hash, { ...next.progress, at: now });
+  // 即使两轮同毫秒或时钟回拨，刚推进的用途也排到本轮其他候选之后。
+  const at = Math.max(now, (pending[pending.length - 1].progress.at ?? 0) + 1);
+  store.saveProofProgress(next.hash, next.purpose, { ...next.progress, at });
   return proven;
 }
 
@@ -238,15 +241,18 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
       catch { /* 缺项、错号、超时或节点不提供历史状态：继续按原号核对。 */ }
     }
   }
-  const targets = new Map<number, string>();
+  const targets = new Map<number, ProofTarget>();
   for (const tx of checking) {
     const r = receipts.get(tx.hash);
-    if (r && listed(tx, r) && tx.nonce < finalNonce) targets.set(r.block, tx.hash);
+    if (r && listed(tx, r) && tx.nonce < finalNonce) targets.set(r.block, { hash: tx.hash, purpose: 'receipt' });
   }
   if (occupant) {
     const height = occupant.block.number, previous = canonical.get(height);
     if (previous && previous.hash !== occupant.block.hash) occupant = null;
-    else { canonical.set(height, occupant.block); targets.set(height, due!.hash); }
+    else {
+      canonical.set(height, occupant.block);
+      if (!targets.has(height)) targets.set(height, { hash: due!.hash, purpose: 'occupant' });
+    }
   }
   const proven = await finalizedBlocks(rpc, store, final, canonical, targets, now, timeoutMs);
   if (occupant && proven.get(occupant.block.number)?.hash !== occupant.block.hash) occupant = null;

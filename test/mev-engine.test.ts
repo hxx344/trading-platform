@@ -13,7 +13,7 @@ import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_H
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
 import { createRpc, RpcError } from '../src/mev/rpc.ts';
-import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, settleOpen } from '../src/mev/sender.ts';
+import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, RECEIPT_RECHECK_MS, settleOpen } from '../src/mev/sender.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall } from '../src/mev/pools.ts';
 import { callData, selector } from '../src/mev/codec.ts';
@@ -1098,11 +1098,16 @@ test('nonce 被不属于本模块的交易占用：核对几轮后记为丢失�
   await s.step();
   const [tx] = s.store.openTxs();
   assert.ok(tx);
-  s.chain.state.nonce++;
+  const foreignHash = '0x' + 'fa'.repeat(32);
+  s.chain.mine(foreignHash, 'success');
   for (let i = 0; i < MISSING_LIMIT - 1; i++) { await s.step(); assert.equal(s.engine.isLive(), true, '回执可能只是滞后，先不下结论'); }
   await s.step();
   assert.equal(s.engine.isLive(), false);
-  assert.equal(s.store.recentTxs(10).find(entry => entry.hash === tx!.hash)!.status, 'lost');
+  const lost = s.store.recentTxs(10).find(entry => entry.hash === tx.hash)!;
+  assert.equal(lost.status, 'lost');
+  assert.equal(lost.blockHash, s.chain.state.transactions.get(foreignHash)!.blockHash);
+  assert.ok(lost.error?.includes(foreignHash));
+  assert.equal(s.engine.views.state().today.reservedEth, 0);
   assert.match(s.engine.views.state().fault ?? '', /nonce 0 被不属于本模块的交易占用/);
   assert.equal(sends(s.chain), 1);
   s.closeFirst();
@@ -1112,6 +1117,135 @@ test('nonce 被不属于本模块的交易占用：核对几轮后记为丢失�
   await s.ready(again.engine);
   await s.goLive(again.engine);
   assert.equal(again.engine.views.state().fault, null, '用户确认开始后清掉故障记录');
+  s.chain.state.nonce = tx.nonce; await s.step(again.engine);
+  assert.equal(sends(s.chain), 1, '落后节点不能让已证实的外部占号再被签发');
+  s.chain.state.nonce++; await s.step(again.engine);
+  assert.equal(again.store.openTxs()[0]?.nonce, tx.nonce + 1);
+});
+
+test('最终区块已有原哈希但回执迟到：保留同 nonce 预留，冷重启后低频查原号并按完整费用结算', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, reserved = s.engine.views.state().today.reservedEth;
+  s.chain.mine(tx.hash, 'success', { profit: 713n });
+  const receipt = s.chain.state.receipts.get(tx.hash)!;
+  s.chain.state.receipts.delete(tx.hash);
+  for (let i = 0; i < MISSING_LIMIT; i++) await s.step();
+  assert.ok(s.chain.state.calls.includes('eth_getTransactionByHash'));
+  const reads = () => s.chain.state.calls.filter(method => method === 'eth_getTransactionReceipt').length;
+  const before = reads();
+  assert.equal(s.store.openTxs()[0]?.hash, tx.hash);
+  assert.equal(s.engine.views.state().fault, null);
+  assert.equal(s.engine.views.state().today.reservedEth, reserved);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  s.closeFirst();
+  const again = s.open();
+  await s.ready(again.engine);
+  assert.equal(reads(), before);
+  assert.equal(again.engine.views.state().today.reservedEth, reserved);
+  s.chain.state.receipts.set(tx.hash, { ...receipt, l1Fee: null });
+  await s.step(again.engine, Math.ceil(RECEIPT_RECHECK_MS / 2_000));
+  assert.equal(again.store.openTxs()[0]?.receiptStatus, 'success');
+  assert.equal(again.engine.views.state().today.reservedEth, reserved);
+  s.chain.state.receipts.set(tx.hash, receipt);
+  await s.step(again.engine); await s.step(again.engine);
+  assert.equal(again.store.openTxs().length, 0);
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+  assert.deepEqual([...again.store.settledSince(0).profits.values()], [713n]);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+});
+
+test('占号交易的 RPC 缺失、错号、错块或错误发送者均保留预算，证据补齐后才处理真实替换', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, reserved = s.engine.views.state().today.reservedEth;
+  s.chain.state.nonce = 1; // 尚无任何可核对的区块交易。
+  let at = tx.createdAt;
+  const check = () => settleOpen(s.rpc, s.store, OPERATOR, at += RECEIPT_RECHECK_MS);
+  const pending = () => {
+    assert.equal(s.store.openTxs()[0]?.hash, tx.hash); assert.equal(s.engine.views.state().today.reservedEth, reserved);
+    assert.equal(s.store.settledSince(0).feeWei, 0n);
+  };
+  for (let i = 0; i < MISSING_LIMIT + 1; i++) { assert.equal((await check()).fault, null); pending(); }
+  const foreign = '0x' + 'ef'.repeat(32);
+  s.chain.state.nonce = 0; s.chain.mine(foreign, 'success'); s.chain.advance();
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (calls, timeout) => calls[0]?.method === 'eth_getTransactionByHash'
+    ? calls.map(() => ({ ok: true, result: s.chain.state.transactions.get(foreign) })) : batch(calls, timeout);
+  assert.equal((await check()).fault, null); pending();
+  s.rpc.batch = batch;
+  let brokenReceiptReads = 0;
+  s.rpc.batch = async (calls, timeout) => {
+    const results = await batch(calls, timeout);
+    const index = calls.findIndex(call => call.method === 'eth_getTransactionReceipt');
+    if (index >= 0) { brokenReceiptReads++; results[index] = { ok: true, result: { transactionHash: foreign } }; }
+    return results;
+  };
+  await assert.rejects(check(), /交易哈希对不上/); pending();
+  await settleOpen(s.rpc, s.store, OPERATOR, at + 2_000);
+  assert.equal(brokenReceiptReads, 1, '回执格式异常也沿用低频重试时间');
+  s.rpc.batch = batch;
+  const request = s.rpc.request;
+  for (const mode of ['archive-error', 'wrong-block', 'wrong-nonce', 'wrong-from', 'conflicting-hash']) {
+    s.rpc.request = async (method, params, timeout) => {
+      if (mode === 'archive-error' && method === 'eth_getTransactionCount') throw new Error('历史状态不可用');
+      const raw = await request(method, params, timeout);
+      if (method !== 'eth_getBlockByNumber' || params[1] !== true) return raw;
+      const block = raw as { transactions: Record<string, unknown>[] };
+      const included = block.transactions[0]!;
+      if (mode === 'wrong-block') included.blockHash = '0x' + '01'.repeat(32);
+      if (mode === 'wrong-nonce') included.nonce = '0x1';
+      if (mode === 'wrong-from') included.from = OWNER;
+      if (mode === 'conflicting-hash') included.hash = '0x' + 'ab'.repeat(32);
+      return block;
+    };
+    assert.equal((await check()).fault, null, mode); pending();
+  }
+  s.rpc.request = request;
+  assert.ok((await check()).fault?.includes(foreign));
+  assert.equal(s.store.openTxs().length, 0);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+});
+
+test('区块中占号的是库内早期替换单：恢复该原号等待回执，同 nonce 只结清一次', async t => {
+  const s = setup(t); await s.ready(); await s.goLive(); await s.step();
+  const tx = s.store.openTxs()[0]!, winner = walletTx(KEY, tx.nonce, tx.createdAt);
+  s.store.recordTx(winner); s.store.settleTx(winner.hash, 'replaced', winner.createdAt);
+  s.chain.mine(winner.hash, 'reverted');
+  const receipt = s.chain.state.receipts.get(winner.hash)!;
+  s.chain.state.receipts.delete(winner.hash);
+  for (let i = 0; i < MISSING_LIMIT; i++) await s.step();
+  assert.deepEqual(new Set(s.store.openTxs().map(row => row.hash)), new Set([tx.hash, winner.hash]));
+  assert.equal(s.engine.views.state().fault, null);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  s.closeFirst(); const again = s.open();
+  s.chain.state.receipts.set(winner.hash, receipt);
+  await s.ready(again.engine);
+  assert.equal(again.store.recentTxs(2).find(row => row.hash === winner.hash)?.status, 'reverted');
+  assert.deepEqual(again.store.txTotals(), { replaced: 1, reverted: 1 });
+  assert.equal(again.store.settledSince(0).feeWei, receipt.gasUsed * receipt.gasPrice + receipt.l1Fee!);
+});
+
+test('旧库误记 lost 的当前钱包交易恢复原号及费用，先前钱包的同 nonce 交易仍归原钱包', async t => {
+  const s = setup(t);
+  const oldReason = '该 nonce 已被占用，但查不到本模块这笔交易的回执';
+  const previous = walletTx('0x' + '33'.repeat(32), 0, Date.UTC(2026, 10, 25, 10));
+  s.store.recordTx(previous); s.store.settleTx(previous.hash, 'lost', previous.createdAt, { error: oldReason });
+  s.store.writeState('identityTxScope', { owner: OPERATOR, at: 0, row: s.store.lastTxRow() }, previous.createdAt);
+  await s.ready(); await s.goLive(); await s.step(); s.engine.views.stop();
+  const tx = s.store.openTxs()[0]!;
+  s.store.settleTx(tx.hash, 'lost', tx.createdAt, { error: oldReason });
+  s.closeFirst();
+  const old = new DatabaseSync(join(s.dir, MEV_FILE));
+  old.exec('ALTER TABLE transactions DROP COLUMN next_receipt_check_at'); old.close();
+  const again = s.open();
+  assert.deepEqual(again.store.openTxs().map(row => row.hash), [tx.hash]);
+  assert.ok(again.engine.views.state().today.reservedEth > 0);
+  s.chain.mine(tx.hash, 'reverted');
+  await s.ready(again.engine);
+  assert.deepEqual(again.store.txTotals(), { lost: 1, reverted: 1 });
+  assert.equal(again.store.recentTxs(2).find(row => row.hash === previous.hash)?.error, oldReason);
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  assert.ok(again.store.settledSince(0).feeWei > 0n);
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
 
 test('重启恢复：入库后还没发出去就退出的交易，重启后按回执结清，不重发、不自动恢复实盘', async t => {

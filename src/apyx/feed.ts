@@ -494,10 +494,11 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     backfillWork = (async () => {
       try {
         let remainingBatches = maxBackfillBatches;
+        const deferredRounds = new Set<bigint>();
         while (!context.stopped() && !stopController.signal.aborted && head === lastOnchain?.cappedCrRoundId) {
           const result = await advanceOracleBackfill({
             head: BigInt(head), rpc, store, signal: stopController.signal, stopped: () => context.stopped(),
-            batchSize: backfillBatchSize, maxBatches: remainingBatches, pauseMs: backfillPauseMs,
+            batchSize: backfillBatchSize, maxBatches: remainingBatches, pauseMs: backfillPauseMs, deferredRounds,
             scanBudget: options.backfillScanBudget ?? APYX_BACKFILL_SCAN_BUDGET,
           });
           if (result.complete && head === lastOnchain?.cappedCrRoundId) {

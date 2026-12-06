@@ -74,6 +74,35 @@ function history(file, symbols) {
   } finally { db.close(); }
 }
 
+async function checkDeparture(t, site) {
+  const page = await openPage(t, browser, site);
+  // Install before mounting the real poller. Keep the performance runs on the native browser clock.
+  await page.clock.install();
+  const reads = [];
+  page.on('request', req => reads.push(new URL(req.url()).pathname));
+  const statePath = '/api/varlighter/state';
+  await page.goto(site.origin + '/#/varlighter');
+  await page.getByRole('region', { name: '价差总览', exact: true }).waitFor();
+  const beforePoll = reads.filter(path => path === statePath).length;
+  const poll = page.waitForResponse(res => new URL(res.url()).pathname === statePath);
+  await page.clock.fastForward(5_000);
+  const answer = await poll;
+  assert.ok([200, 204].includes(answer.status()));
+  await answer.finished();
+  assert.ok(reads.filter(path => path === statePath).length > beforePoll);
+  await hash(page, '/settings');
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor();
+  const left = reads.length;
+  // Observe an unrelated poll as a positive control for elapsed time and delivery of browser requests.
+  const shell = page.waitForRequest(req => new URL(req.url()).pathname === '/api/shell');
+  await page.clock.fastForward(60_000);
+  const shellResponse = await (await shell).response();
+  assert.ok(shellResponse);
+  await shellResponse.finished();
+  assert.deepEqual(reads.slice(left).filter(path => path.startsWith('/api/varlighter')), [], '离页后仍读取 Var/Lighter');
+  await page.close();
+}
+
 test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史和离页轮询', async t => {
   for (const count of [0, 210]) {
     const symbols = Array.from({ length: count }, (_, i) => i ? 'T' + String(i).padStart(3, '0') : 'BTC');
@@ -82,19 +111,11 @@ test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史�
     const listings = symbols.map(ticker => ({ ticker, name: ticker, mark_price: '100', quotes: { updated_at: new Date(at - 2_000).toISOString(),
       base: { bid: '99', ask: '101' }, size_1k: { bid: '99', ask: '101' } } }));
     const viewMs = [];
-    let size, engine;
-    const site = await serve(t, async h => {
-      const file = join(h.dir, 'varlighter.sqlite');
-      const store = openVarLighterStore(file);
-      size = history(file, symbols);
-      assert.equal(size.rows, count * minutes);
-      assert.equal(size.pairs, count);
-      engine = createVarLighterEngine({ store, now: () => at, connect: () => ({ addEventListener() {}, close() {}, send() {} }),
-        fetchImpl: async url => Response.json(url.includes('orderBookDetails') ? { code: 200, order_book_details: url.includes('api.rh.') ? catalog : [] } : { listings }) });
-      t.after(() => engine.close());
-      const signal = new AbortController().signal;
-      await engine.refreshCatalog(signal, 'rh');
-      await engine.pollVar(signal);
+    let file, store, engine;
+    // Register before serve's directory cleanup. The engine takes ownership only after its construction succeeds.
+    t.after(() => { if (engine) engine.close(); else store?.close(); });
+    const site = await serve(t, h => {
+      file = join(h.dir, 'varlighter.sqlite');
       return { views: { varlighter: { page: async ({ path }) => {
         if (path !== 'state') return { status: 404, body: { message: '未提供该视图' } };
         const start = performance.now(), body = engine.views.state();
@@ -103,7 +124,16 @@ test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史�
         return { status: 200, body };
       } } } };
     });
-    const { runs, page, requests } = await visits(t, site, async ({ page, measure }) => ({
+    store = openVarLighterStore(file);
+    const size = history(file, symbols);
+    assert.equal(size.rows, count * minutes);
+    assert.equal(size.pairs, count);
+    engine = createVarLighterEngine({ store, now: () => at, connect: () => ({ addEventListener() {}, close() {}, send() {} }),
+      fetchImpl: async url => Response.json(url.includes('orderBookDetails') ? { code: 200, order_book_details: url.includes('api.rh.') ? catalog : [] } : { listings }) });
+    const signal = new AbortController().signal;
+    await engine.refreshCatalog(signal, 'rh');
+    await engine.pollVar(signal);
+    const { runs, page } = await visits(t, site, async ({ page, measure }) => ({
       overview: await measure(() => hash(page, '/varlighter'), page.getByRole('region', { name: '价差总览', exact: true })),
     }));
     let background = null;
@@ -123,15 +153,9 @@ test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史�
         background = { ms: performance.now() - start, maxGapMs, heartbeats, samples: result.samples, points: result.points.length };
       } finally { clearInterval(timer); stopped = true; done.resolve(); await running; }
     }
-    await hash(page, '/settings');
-    await page.getByRole('heading', { name: '设置', exact: true }).waitFor();
-    const left = requests.length;
-    await page.clock.install();
-    await page.clock.fastForward(60_000);
-    await page.clock.runFor(100);
-    assert.ok(!requests.slice(left).some(path => path.startsWith('/api/varlighter')));
-    t.diagnostic(JSON.stringify({ ...buildInfo(browser), size, runs, viewMs, background }));
     await page.close();
+    await checkDeparture(t, site);
+    t.diagnostic(JSON.stringify({ ...buildInfo(browser), size, runs, viewMs, background }));
   }
 });
 
@@ -148,7 +172,10 @@ test('#68 筛选 600 标的、原生详情往返与离页后 120 秒按需休眠
       return Response.json({ ...sample, listings, num_markets: listings.length });
     }, connect(url) {
       const socket = fake.connect(url);
-      const lifetime = { role: new URL(url).pathname, at: Date.now(), closed: null };
+      const lifetime = { role: new URL(url).pathname, at: Date.now(), opened: null, received: false, closed: null };
+      socket.addEventListener('open', () => { lifetime.opened = Date.now(); });
+      socket.addEventListener('message', () => { lifetime.received = true; });
+      socket.addEventListener('close', () => { lifetime.closed ??= Date.now(); });
       sockets.push(lifetime);
       return { addEventListener: socket.addEventListener.bind(socket), send: socket.send.bind(socket), close() {
         lifetime.closed = Date.now(); socket.close();
@@ -183,11 +210,14 @@ test('#68 筛选 600 标的、原生详情往返与离页后 120 秒按需休眠
   await hash(page, '/settings');
   await page.getByRole('heading', { name: '设置', exact: true }).waitFor();
   const left = Date.now(), from = requests.length, reads = publicReads;
+  const statusLive = () => sockets.some(item => item.role.endsWith('/market_status') && item.opened !== null && item.received && item.closed === null);
+  assert.ok(statusLive(), '离页时市场状态 WS 应在线');
   // Observe the real server idle timer; common REST and the market-status socket have independent lifetimes.
   await delay(121_500);
   const price = sockets.filter(item => item.role.includes('prices'));
   assert.ok(price.length > 0 && price.every(item => item.closed !== null), JSON.stringify(sockets));
   assert.ok(price.some(item => item.closed - left >= 115_000 && item.closed - left < 125_000));
+  assert.ok(statusLive(), '价格 WS 休眠后市场状态 WS 应在线');
   assert.ok(!requests.slice(from).some(path => path.startsWith('/api/var-screener') || path.startsWith('/api/native-spread')));
   assert.ok(publicReads > reads);
   assert.equal(observed, 600);

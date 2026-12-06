@@ -5,6 +5,8 @@
 // written before it is acted on, so a restart finds every order the service could have sent.
 import { VenueError } from '../connector.ts';
 import { ContractError } from '../contracts.ts';
+import { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
+export { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
 import { add, cmp, decimal, isMultiple, isZero, min as minDecimal, sub } from '../decimal.ts';
 import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
@@ -36,8 +38,6 @@ const READ_MS = 25_000;
 /** A filled RFQ is tracked from its saved structure once its trade list has not matched for this long (G2c). */
 const RFQ_TRADE_WAIT_MS = 120_000;
 /** M50 (docs/options.md, M50 均线择边): the daily signal from 08:15 UTC, a failed read retried each minute. */
-export const M50_SIGNAL_HOUR_UTC = 8;
-export const M50_SIGNAL_MINUTE_UTC = 15;
 export const M50_RETRY_MS = 60_000;
 /**
  * With config.json on M50 and still no signal this long after 08:15, and after M50_LATE_TRIES failed reads by this process
@@ -144,11 +144,6 @@ const validSignal = (value: unknown): value is TrendSignal => {
   const item = value as Record<string, unknown>;
   return typeof item.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.day) && [item.at, item.index, item.ma].every(number => typeof number === 'number' && Number.isFinite(number) && number > 0) && (item.side === 'Put' || item.side === 'Call');
 };
-/** The UTC day whose 08:15 signal applies at `at`: before 08:15 it is still the previous day's. */
-export function m50SignalDay(at: number): string {
-  const day = new Date(at), start = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC);
-  return new Date(at >= start ? at : at - 86_400_000).toISOString().slice(0, 10);
-}
 
 export interface AutoOpenSettings { enabled: boolean; hourUtc: number; minuteUtc: number; windowSeconds: number }
 /** The workbench's defaults: off, Friday 21:00 UTC, a 60 s window. */
@@ -363,6 +358,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
   function validatePlan(saved: SavedPlan): void {
     if (now() >= saved.plan.expiresAt) conflict('plan_expired', '交易计划已过期，请重新生成');
+    if (saved.plan.operation === 'open' && saved.plan.mode === 'trend_m50' && m50SignalDay(saved.plan.createdAt) !== m50SignalDay(now())) {
+      conflict('strategy_changed', 'M50 信号日已变化，请重新核对当天方案。');
+    }
     if (instrumentFingerprint(saved.plan.legs) !== saved.instrumentFingerprint) conflict('instrument_changed', '已确认合约的参数变了，请重新生成计划');
   }
 
@@ -759,6 +757,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       let proposalId: string | undefined, riskType: CustomRiskType | undefined, crossExpiry: boolean | undefined, maxLossUsd: number | null | undefined;
       let customLimits: SavedPlan['customLimits'];
       const requestedMode: TaskStrategyMode = request.mode ?? settings.strategyMode;
+      let signalDay: string | undefined;
       if (request.hedgeRatioPct !== undefined) {
         if (request.operation !== 'open' || requestedMode !== 'trend_m50') invalid('hedge_mode', '只有 M50 开仓可以同时开 BTC 永续');
         if (!validHedgeRatio(request.hedgeRatioPct)) invalid('hedge_ratio', `BTC 永续比例须为 ${HEDGE_MIN_PCT} 到 ${HEDGE_MAX_PCT} 的整数（百分比）`);
@@ -781,6 +780,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           maxLossUsd = built.evaluation.maxLossUsd;
         } else {
           const view = preview(request.quantity ?? settings.legQty, requestedMode);
+          if (requestedMode === 'trend_m50') signalDay = currentSignal()?.day;
           validateRisk(view);
           legs = view.legs.map(leg => planLeg(leg.symbol, leg.side, leg.qty));
           validateEntry(view);
@@ -798,6 +798,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const bounds = Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }]));
       const { gross, fee, net } = netEstimate(bounds, context);
       const created = now();
+      if (signalDay && signalDay !== m50SignalDay(created)) conflict('signal_changed', 'M50 信号日已变化，请重新核对当天方案。');
       const plan: Plan = {
         planId: newId(), operation: request.operation, mode, createdAt: created, expiresAt: created + PLAN_TTL_MS, legs,
         estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, estimatedMarginUsd: margin, unboundedLoss: unbounded,
@@ -2163,8 +2164,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }),
     };
   }
-  function previewView(quantity: string | null, mode: StrategyMode | null) {
-    const view = preview(quantity ?? settings.legQty, mode ?? settings.strategyMode);
+  function previewView(quantity: string | null, mode: StrategyMode | null, expectedSignal?: string | null) {
+    const strategy = mode ?? settings.strategyMode;
+    const view = preview(quantity ?? settings.legQty, strategy);
+    if (strategy === 'trend_m50' && expectedSignal != null) {
+      const signal = currentSignal();
+      if (!signal || expectedSignal !== signal.day + '|' + signal.side) conflict('signal_changed', 'M50 信号已变化，请重新核对当天方向。');
+    }
     return { preview: view, riskProblem: riskProblem(view) };
   }
   function stateView() {

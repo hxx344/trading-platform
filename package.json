@@ -13,6 +13,7 @@
     "build:web": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts --host 127.0.0.1",
     "test": "node scripts/test.ts",
+    "test:web-browser": "node --test --test-concurrency=2 --test-timeout=90000 web/browser/*.test.mjs",
     "start": "node src/main.ts",
     "service": "node src/service/main.ts",
     "measure": "node scripts/measure.ts"
@@ -25,6 +26,7 @@
     "@vitejs/plugin-react": "6.0.2",
     "ethers": "6.17.0",
     "lucide-react": "1.31.0",
+    "playwright-core": "1.64.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "solc": "0.8.30",

@@ -24,6 +24,12 @@ export async function readImportFile(file: File): Promise<unknown> {
   catch (cause) { throw cause instanceof SyntaxError ? new Error('请选择从原表生成的 JSON 导入文件') : new Error('无法读取导入文件'); }
 }
 
+function validSummary(value: Partial<ImportSummary> | null | undefined): value is ImportSummary {
+  return !!value && typeof value.source === 'string' && typeof value.baselineDate === 'string' &&
+    Number.isFinite(value.baselineTotal) && [value.rows, value.periods, value.resultingRows].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) &&
+    Array.isArray(value.retained) && value.retained.every(label => typeof label === 'string');
+}
+
 /** The workbench's summary block. */
 export function summaryLines(summary: ImportSummary): string[] {
   return [
@@ -47,9 +53,9 @@ export function ImportPanel({ writer, gate, onClose }: { writer: Writer; gate: I
     let data: unknown;
     try { data = await readImportFile(file); } catch (cause) { setFileError((cause as Error).message); return; }
     await writer.run<Partial<ImportReply>>(IMPORT_PATH, { source: data, apply: false }, reply => {
-      if (reply.preview === true && reply.summary && reply.fingerprint) { setSource(data); setPreview({ summary: reply.summary, fingerprint: reply.fingerprint }); return; }
+      if (reply.preview === true && validSummary(reply.summary) && typeof reply.fingerprint === 'string' && reply.fingerprint) { setSource(data); setPreview({ summary: reply.summary, fingerprint: reply.fingerprint }); return; }
       // The same file was imported before: the workbench closes the dialog and keeps the ledger as it is.
-      if (reply.preview === false) { onClose(); return; }
+      if (reply.preview === false && reply.alreadyImported === true) { onClose(); return; }
       setFileError('未收到预览结果，请重新选择文件');
     }, { preview: true, saved: () => '这份原表已导入，保留当前修改' });
   }

@@ -107,6 +107,7 @@ const L205_REFRESH_MS = 15_000;
 const VAULT_CANCEL_FAIL_ALERT_MS = 60_000;
 const COW_BOOT_PAGE_SIZE = 50;
 const MAX_COW_BOOT_PAGES = 20;
+const COW_ORPHAN_CHECK_BATCH = 64;
 
 const USDC_LOWER = lower(APYX_CONTRACTS.usdc);
 const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
@@ -1551,7 +1552,6 @@ export class ApyxExecEngine {
       const mode = walletSnap ? walletModeOf(walletSnap) : null;
       const opAddr = walletSnap ? walletOperatorAddress(walletSnap) : null;
       const tradeAddr = walletSnap ? walletTradingAddress(walletSnap) : null;
-      const vaultAddr = walletSnap ? walletVaultAddress(walletSnap) : null;
       if (tradeAddr && opAddr && mode && walletSnap) {
         const lastTrading = this.store.getMeta('last_trading_address') ?? this.store.getMeta('last_wallet_address');
         const lastOperator = this.store.getMeta('last_operator_address');
@@ -1568,103 +1568,77 @@ export class ApyxExecEngine {
           const remoteOrders: CowRemoteOrder[] = [];
           const seenRemoteUids = new Set<string>();
           let sawPaginationEnd = false;
-          for (let page = 0; page < MAX_COW_BOOT_PAGES; page++) {
-            const batch = await this.cow.listAccountOrders(
-              tradeAddr,
-              { limit: COW_BOOT_PAGE_SIZE, offset: page * COW_BOOT_PAGE_SIZE },
-              signal,
-            );
-            if (epoch !== this.walletEpoch) return;
-            for (const item of batch) {
-              if (!seenRemoteUids.has(item.uid)) {
-                seenRemoteUids.add(item.uid);
-                remoteOrders.push(item);
+          let historyError: string | null = null;
+          try {
+            for (let page = 0; page < MAX_COW_BOOT_PAGES; page++) {
+              const batch = await this.cow.listAccountOrders(
+                tradeAddr,
+                { limit: COW_BOOT_PAGE_SIZE, offset: page * COW_BOOT_PAGE_SIZE },
+                signal,
+              );
+              if (epoch !== this.walletEpoch) return;
+              for (const item of batch) {
+                if (!seenRemoteUids.has(item.uid)) {
+                  seenRemoteUids.add(item.uid);
+                  remoteOrders.push(item);
+                }
+              }
+              if (batch.length < COW_BOOT_PAGE_SIZE) {
+                sawPaginationEnd = true;
+                break;
               }
             }
-            if (batch.length < COW_BOOT_PAGE_SIZE) {
-              sawPaginationEnd = true;
-              break;
-            }
+          } catch (error) {
+            historyError = sanitizeExecError(error);
           }
+          if (epoch !== this.walletEpoch || signal.aborted) return;
           if (!sawPaginationEnd) {
-            if (epoch !== this.walletEpoch) return;
-            const msg = `冷启动翻页拉取 CoW 账户订单超过 ${MAX_COW_BOOT_PAGES * COW_BOOT_PAGE_SIZE} 条仍未见尾，按 fail-closed 阻断实盘启动（L093）`;
-            this.log(msg);
-            this.bootRecoveryError = msg;
-            this.bootRecovered = false;
-            return;
+            historyError ??= `冷启动翻页拉取 CoW 账户订单超过 ${MAX_COW_BOOT_PAGES * COW_BOOT_PAGE_SIZE} 条仍未见尾（L093）`;
+            // 截尾的列表不接纳新单。此前独立落盘的 UID 仍可用单查和最终链继续核对。
+            remoteOrders.length = 0;
           }
 
-          const orphanOrders: CowRemoteOrder[] = [];
+          const orphanReports = new Map<string, CowRemoteOrder>();
+          const knownReports: [ApyxCowOrderRecord, CowRemoteOrder][] = [];
           for (const remote of remoteOrders) {
-            if (epoch !== this.walletEpoch) return;
             const local = this.store.getCowOrder(remote.uid);
-            // EthFlow 等历史单可按 onchainUser 出现在账户页，UID 的 owner 仍是其他合约。
             if (!local && remote.owner !== tradeAddr && remote.onchainUser === tradeAddr) continue;
             if (remote.owner !== tradeAddr) throw new Error('CoW 历史订单 owner 与所查交易主体不一致');
             if (local) {
-              if (local.status === 'rejected') this.store.flagReportedRejectedCowOrder(local.orderUid);
-              await this.applyRemoteCowOrderState(local, remote, signal);
-              continue;
-            }
-            const isBuy = remote.sellToken === USDC_LOWER && remote.buyToken === APX_LOWER;
-            const isSell = remote.sellToken === APX_LOWER && remote.buyToken === USDC_LOWER;
-            // 账户历史还可能包含手动单、其他应用和其他币对，只有本模块签名条款的孤儿单可接管。
-            if ((!isBuy && !isSell) || remote.appDataHash !== COW_DEFAULT_APP_DATA_HASH) continue;
-            const scheme = mode === 'vault' ? 'eip1271' : 'eip712';
-            verifyApyxCowOrder(remote, tradeAddr, scheme);
-            const nowMs = this.now();
-            const sell = scaleBigInt(BigInt(remote.sellAmount), isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
-            const buy = scaleBigInt(BigInt(remote.buyAmount), isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
-            const rpc = this.makeRpc(resolveWalletRpcUrl(walletSnap), signal);
-            const fill = await this.readCowFillAt(rpc, remote.uid);
-            if (epoch !== this.walletEpoch || signal.aborted) return;
-            const closedWindow = fill.coversExpiry && nowMs >= (remote.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) * 1000;
-            const reportedFill = hasReportedCowFill(remote);
-            const zeroAtExpiry = !reportedFill && closedWindow && fill.amount === 0n;
-            let vaultEpoch: string | null = null;
-            let approvalError: string | null = null;
-            if (!zeroAtExpiry) {
-              let approval;
-              try { approval = apyxCowApproval(remote); }
-              catch (error) { approvalError = sanitizeExecError(error); }
-              if (approval) {
-                const proof = await verifyCowOrphanApproval(rpc, fill.hash, approval, tradeAddr, opAddr);
-                if (!proof.recognized || (!closedWindow && !proof.current && fill.amount === 0n)) approvalError = '孤儿单签名人或 Vault epoch 未获最终链确认';
-                vaultEpoch = approval.epoch?.toString() ?? null;
-              }
-              if (approvalError && !closedWindow) throw new Error(approvalError);
-            }
-            if (epoch !== this.walletEpoch || signal.aborted) return;
-            const open = !approvalError && remote.status === 'open' && !reportedFill && fill.amount === 0n
-              && nowMs < remote.validTo * 1000;
-            const orphan: ApyxCowOrderRecord = {
-              orderUid: remote.uid, mode: 'live', side: isBuy ? 'buy_apx' : 'sell_apx', tierIndex: null, positionId: null,
-              owner: tradeAddr, sellToken: remote.sellToken, buyToken: remote.buyToken,
-              sellAmountRaw: remote.sellAmount, buyAmountRaw: remote.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
-              limitPriceUsd: isBuy ? (buy > 0 ? sell / buy : 0) : (sell > 0 ? buy / sell : 0), anchorCrAtCreate: 0,
-              discountPct: null, validTo: remote.validTo, status: open ? 'canceling' : 'unknown',
-              createdAt: nowMs, updatedAt: nowMs, cancelRequestedAt: null, error: '冷启动发现本地无下单意图的 CoW 孤儿单',
-              walletMode: mode, vaultAddress: vaultAddr, signingScheme: scheme, operatorAddress: opAddr, vaultEpoch,
-            };
-            if (zeroAtExpiry) {
-              this.store.tx(() => {
-                if (this.store.insertCowOrder(orphan)) this.store.confirmCowArchive(orphan, 'expired', fill, nowMs);
-              });
-              continue;
-            }
-            if (!this.store.insertCowOrder(orphan)) continue;
-            if (approvalError) {
-              await this.markCowAttention(orphan, `最终链 filledAmount=${fill.amount}，本模块孤儿单归属待核：${approvalError}`);
-            } else if (open) {
-              orphanOrders.push(remote);
+              knownReports.push([local, remote]);
             } else {
-              await this.applyRemoteCowOrderState(orphan, remote, signal, { ...fill, walletEpoch: epoch });
+              const pair = (remote.sellToken === USDC_LOWER && remote.buyToken === APX_LOWER)
+                || (remote.sellToken === APX_LOWER && remote.buyToken === USDC_LOWER);
+              if (pair && remote.appDataHash === COW_DEFAULT_APP_DATA_HASH) orphanReports.set(remote.uid, remote);
             }
           }
-          if (epoch !== this.walletEpoch) return;
-          if (orphanOrders.length > 0) {
-            const orphanUids = orphanOrders.map(o => o.uid);
+          if (orphanReports.size) this.store.enqueueCowOrphans(tradeAddr, mode, orphanReports.keys());
+          for (const [local, remote] of knownReports) {
+            if (epoch !== this.walletEpoch || signal.aborted) return;
+            if (local.status === 'rejected') this.store.flagReportedRejectedCowOrder(local.orderUid);
+            await this.applyRemoteCowOrderState(local, remote, signal);
+          }
+
+          const orphanUids: string[] = [];
+          for (const { uid } of this.store.pendingCowOrphans(tradeAddr, mode, COW_ORPHAN_CHECK_BATCH)) {
+            if (epoch !== this.walletEpoch || signal.aborted) return;
+            this.store.rotateCowOrphan(tradeAddr, mode, uid);
+            try {
+              if (!this.store.getCowOrder(uid)) {
+                const remote = orphanReports.get(uid) ?? await this.cow.getOrder(uid, signal);
+                if (epoch !== this.walletEpoch || signal.aborted) return;
+                if (!remote || remote.uid !== uid || remote.appDataHash !== COW_DEFAULT_APP_DATA_HASH) throw new Error('缺少原 UID 的本模块签名订单');
+                if (await this.recoverCowOrphan(walletSnap, remote, epoch, signal)) orphanUids.push(uid);
+              }
+            } catch (error) {
+              if (epoch !== this.walletEpoch || signal.aborted) return;
+              this.store.finishCowOrphanCheck(tradeAddr, mode, uid, sanitizeExecError(error));
+              continue;
+            }
+            if (epoch !== this.walletEpoch || signal.aborted) return;
+            this.store.finishCowOrphanCheck(tradeAddr, mode, uid, null);
+          }
+          if (orphanUids.length > 0) {
             if (mode === 'vault') {
               const batch = orphanUids.slice(0, VAULT_MAX_INVALIDATE_BATCH);
               const action: VaultOperatorTxAction = { kind: 'invalidate_orders', orderUids: batch };
@@ -1710,6 +1684,7 @@ export class ApyxExecEngine {
           const unsubmitted = this.store.listTrackingCowOrders('live').filter(o => o.walletMode === mode
             && lower(o.owner) === tradeAddr && o.status === 'canceling' && o.cancelRequestedAt === null
             && (mode === 'eoa' || !this.hasPendingVaultCancelFor(o)));
+          if (historyError) throw new Error(historyError);
           if (unsubmitted.length > 0) {
             const action = mode === 'vault' ? 'Vault 待撤挂单尚未送达链上作废' : 'EOA 待撤挂单尚未送达订单簿';
             const msg = `冷启动仍有 ${unsubmitted.length} 笔 ${action}，已阻止启动实盘`;
@@ -1732,6 +1707,12 @@ export class ApyxExecEngine {
       await this.recoverInterruptedPositions(signal);
       if (epoch !== this.walletEpoch) return;
 
+      const pendingOrphan = tradeAddr && mode ? this.store.pendingCowOrphans(tradeAddr, mode, 1)[0] : null;
+      if (pendingOrphan) {
+        this.bootRecovered = false;
+        this.bootRecoveryError = `CoW 孤儿单 ${pendingOrphan.uid.slice(0, 12)} 等待核对：${pendingOrphan.error ?? '分批核验中'}`;
+        return;
+      }
       const [pendingArchive] = this.wallet ? this.store.unverifiedArchivedCowOrders(1) : [];
       if (pendingArchive) {
         this.bootRecovered = false;
@@ -1749,6 +1730,64 @@ export class ApyxExecEngine {
         this.lastAttemptedRecoveryEpoch = epoch;
       }
     }
+  }
+
+  /** 只有已核实归属、尚未成交且在有效期内的 open 单需要加入本轮撤单批次。 */
+  private async recoverCowOrphan(wallet: ApyxWalletFile, remote: CowRemoteOrder, epoch: number, signal: AbortSignal): Promise<boolean> {
+    const tradeAddr = walletTradingAddress(wallet), opAddr = walletOperatorAddress(wallet);
+    const mode = walletModeOf(wallet), vaultAddr = walletVaultAddress(wallet);
+    const isBuy = remote.sellToken === USDC_LOWER;
+    const scheme = mode === 'vault' ? 'eip1271' : 'eip712';
+    verifyApyxCowOrder(remote, tradeAddr, scheme);
+    const nowMs = this.now();
+    const sell = scaleBigInt(BigInt(remote.sellAmount), isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
+    const buy = scaleBigInt(BigInt(remote.buyAmount), isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
+    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), signal);
+    const fill = await this.readCowFillAt(rpc, remote.uid);
+    if (epoch !== this.walletEpoch || signal.aborted) return false;
+    const closedWindow = fill.coversExpiry && nowMs >= (remote.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) * 1000;
+    const reportedFill = hasReportedCowFill(remote);
+    const zeroAtExpiry = !reportedFill && closedWindow && fill.amount === 0n;
+    let vaultEpoch: string | null = null;
+    let approvalError: string | null = null;
+    if (!zeroAtExpiry) {
+      let approval;
+      try { approval = apyxCowApproval(remote); }
+      catch (error) { approvalError = sanitizeExecError(error); }
+      if (approval) {
+        const proof = await verifyCowOrphanApproval(rpc, fill.hash, approval, tradeAddr, opAddr);
+        if (!proof.recognized || (!closedWindow && !proof.current && fill.amount === 0n)) approvalError = '孤儿单签名人或 Vault epoch 未获最终链确认';
+        vaultEpoch = approval.epoch?.toString() ?? null;
+      }
+      if (approvalError && !closedWindow) throw new Error(approvalError);
+    }
+    if (epoch !== this.walletEpoch || signal.aborted) return false;
+    const open = !approvalError && remote.status === 'open' && !reportedFill && fill.amount === 0n
+      && nowMs < remote.validTo * 1000;
+    const orphan: ApyxCowOrderRecord = {
+      orderUid: remote.uid, mode: 'live', side: isBuy ? 'buy_apx' : 'sell_apx', tierIndex: null, positionId: null,
+      owner: tradeAddr, sellToken: remote.sellToken, buyToken: remote.buyToken,
+      sellAmountRaw: remote.sellAmount, buyAmountRaw: remote.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
+      limitPriceUsd: isBuy ? (buy > 0 ? sell / buy : 0) : (sell > 0 ? buy / sell : 0), anchorCrAtCreate: 0,
+      discountPct: null, validTo: remote.validTo, status: open ? 'canceling' : 'unknown',
+      createdAt: nowMs, updatedAt: nowMs, cancelRequestedAt: null, error: '冷启动发现本地无下单意图的 CoW 孤儿单',
+      walletMode: mode, vaultAddress: vaultAddr, signingScheme: scheme, operatorAddress: opAddr, vaultEpoch,
+    };
+    if (zeroAtExpiry) {
+      this.store.tx(() => {
+        if (this.store.insertCowOrder(orphan)) this.store.confirmCowArchive(orphan, 'expired', fill, nowMs);
+      });
+      return false;
+    }
+    if (!this.store.insertCowOrder(orphan)) return false;
+    if (approvalError) {
+      await this.markCowAttention(orphan, `最终链 filledAmount=${fill.amount}，本模块孤儿单归属待核：${approvalError}`);
+    } else if (open) {
+      return true;
+    } else {
+      await this.applyRemoteCowOrderState(orphan, remote, signal, { ...fill, walletEpoch: epoch });
+    }
+    return false;
   }
 
   private async reconcileArchivedCowOrders(signal: AbortSignal): Promise<void> {

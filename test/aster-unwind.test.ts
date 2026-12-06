@@ -2835,6 +2835,158 @@ test('拆单实际持仓增减均须与预期一致，成交缺少均价时等�
   }
 });
 
+test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已结历史补价均幂等', async () => {
+  const ctx = setupUnwind();
+  let engine = ctx.makeEngine();
+  const store = openUnwindStore(ctx.dir);
+  try {
+    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+    const requestId = randomUUID();
+    const { task: started } = engine.views.start({ requestId, previewId: preview.previewId }, SESSION);
+    await engine.tick();
+    engine.close();
+    const task = store.getTask(started.id)!;
+    const [sell, buy] = (['sellLong', 'buyShort'] as const).map(leg => store.listTaskOrders(task.id).find(o => o.leg === leg)!);
+    assert.ok(sell && buy);
+    const sellBook = ctx.fake.bookOrders.get(sell.clientOrderId)!;
+    const canceledId = randomUUID();
+    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills');
+    store.tx(() => {
+      task.status = 'completed';
+      task.closedAt = task.updatedAt;
+      task.sellLong.filledQty = task.buyShort.filledQty = '262';
+      task.sellLong.filledNotional = add(mul('261', '44'), sell.price);
+      task.buyShort.filledNotional = mul('262', '41');
+      delete task.sellLong.missingFillPrice;
+      delete task.buyShort.missingFillPrice;
+      store.updateTask(task);
+      const rawSell = { ...sell, state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: null };
+      const rawBuy = { ...buy, state: 'canceled' as const, settled: true, filledQuantity: '262', averagePrice: '41' };
+      store.updateOrder(rawSell);
+      store.updateOrder(rawBuy);
+      for (let i = 0; i < 261; i++) {
+        store.insertOrder({ ...rawSell, clientOrderId: `old-sell-${i}`, orderId: String(i + 1), averagePrice: '44',
+          createdAt: i === 260 ? sell.createdAt - 1 : sell.createdAt });
+      }
+      const canceled = structuredClone(task);
+      canceled.id = canceledId;
+      canceled.status = 'canceled';
+      canceled.createdAt--;
+      canceled.sellLong.filledQty = canceled.buyShort.filledQty = '1';
+      canceled.sellLong.filledNotional = '46';
+      canceled.buyShort.filledNotional = '43';
+      store.insertTask(canceled);
+      store.insertOrder({ ...rawSell, taskId: canceledId, clientOrderId: 'old-canceled-sell', averagePrice: '46' });
+      store.insertOrder({ ...rawBuy, taskId: canceledId, clientOrderId: 'old-canceled-buy', filledQuantity: '1', averagePrice: '43' });
+    });
+    const calls = ctx.fake.calls.length;
+    engine = ctx.makeEngine();
+    const historical = () => engine.views.state('xau').recentTasks.find(t => t.id === task.id)!;
+    assert.deepEqual([historical().status, historical().sellLong.filledQty, historical().sellLong.avgPrice,
+      historical().sellLong.filledNotional, historical().realizedPnlEstimate], ['completed', '262', null, null, null]);
+    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, null);
+    const cursor = store.getTask(task.id)!.fillRebuild;
+    assert.ok(cursor);
+    const buyBook = ctx.fake.bookOrders.get(buy.clientOrderId)!;
+    ctx.trading.push(buy.accountId, { e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow, o: {
+      c: buyBook.clientOrderId, i: buyBook.orderId, s: buyBook.symbol, S: buyBook.side, ps: buyBook.positionSide,
+      p: buyBook.price, q: buyBook.origQty, z: '262', ap: '43', X: 'CANCELED', T: ctx.fake.clockNow,
+    } });
+    assert.equal(historical().buyShort.avgPrice, '43');
+    engine.close();
+    store.db.exec(`CREATE TRIGGER fail_fill_rebuild BEFORE UPDATE ON unwind_tasks
+      BEGIN SELECT RAISE(ABORT, 'injected history write failure'); END`);
+    engine = ctx.makeEngine();
+    assert.equal(engine.views.state('xau').available, true);
+    assert.deepEqual(store.getTask(task.id)!.fillRebuild, cursor);
+    store.db.exec('DROP TRIGGER fail_fill_rebuild');
+    ctx.advance(60_000);
+    await engine.tick();
+    const repaired = store.getTask(task.id)!;
+    assert.equal(repaired.fillRebuild, undefined);
+    assert.deepEqual([repaired.sellLong.filledNotional, repaired.sellLong.missingFillPrice, historical().buyShort.avgPrice,
+      historical().sellLong.filledNotional, historical().realizedSpread], [mul('261', '44'), true, '43', null, null]);
+    assert.equal(engine.views.state('xau').recentTasks.find(t => t.id === canceledId)!.realizedPnlEstimate, '3');
+    const at = ctx.fake.clockNow;
+    const emit = (price: string, offset: number, account = sellBook.accountId, override: Record<string, unknown> = {}) =>
+      ctx.trading.push(account, { e: 'ORDER_TRADE_UPDATE', E: at + offset, T: at + offset, o: {
+        c: sellBook.clientOrderId, i: sellBook.orderId, s: sellBook.symbol, S: sellBook.side, ps: sellBook.positionSide,
+        p: sellBook.price, q: sellBook.origQty, z: '1', ap: price, X: 'CANCELED', T: at + offset, ...override,
+      } });
+    emit('44', 10);
+    emit('44.00', 30);
+    engine.close();
+    engine = ctx.makeEngine();
+    emit('45', 20);
+    emit('45', 30);
+    emit('45', 40, buy.accountId);
+    for (const wrong of [{ i: 111 }, { s: 'ETHUSDT' }, { S: 'BUY' }, { ps: 'BOTH' }, { q: '10' }, { z: '2' }, { X: 'EXPIRED' }]) {
+      emit('45', 40, sellBook.accountId, wrong);
+    }
+    emit('0', 50);
+    assert.equal(store.getOrder(sell.clientOrderId)!.fillReportAt, at + 30);
+    assert.deepEqual([historical().sellLong.filledQty, historical().sellLong.avgPrice, historical().sellLong.filledNotional,
+      historical().realizedPnlEstimate, historical().updatedAt], ['262', '44', mul('262', '44'), '262', task.updatedAt]);
+    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, '262');
+    emit('45', 60);
+    assert.equal(store.getTask(task.id)!.sellLong.filledNotional, add(mul('262', '44'), '1'));
+    const snapshot = store.getTask(task.id);
+    await engine.tick();
+    engine.close();
+    engine = ctx.makeEngine();
+    assert.deepEqual(store.getTask(task.id), snapshot);
+    assert.equal(ctx.fake.calls.length, calls);
+  } finally { engine.close(); store.close(); ctx.cleanup(); }
+});
+
+test('拆单下单、撤单和查单在 WS 先结清后只接受原单的同量 REST 补价', async t => {
+  for (const method of ['POST', 'DELETE', 'GET']) for (const wrongOrder of [false, true]) {
+    await t.test(`${method} ${wrongOrder ? '错单号' : '原单'}`, async () => {
+      const ctx = setupUnwind();
+      const engine = ctx.makeEngine();
+      const store = openUnwindStore(ctx.dir);
+      try {
+        const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+        const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+        if (method !== 'POST') {
+          await engine.tick();
+          engine.views.cancel(task.id, { requestId: randomUUID() }, SESSION);
+          if (method === 'GET') ctx.fake.script('DELETE /fapi/v3/order', () => json({ code: -2011, msg: 'Unknown order sent.' }, 400));
+        }
+        let clientId = '';
+        ctx.fake.script(`${method} /fapi/v3/order`, ({ params }) => {
+          clientId = (params.newClientOrderId ?? params.origClientOrderId)!;
+          const order = store.getOrder(clientId)!;
+          const id = Number(order.orderId ?? 900050001);
+          const at = ctx.fake.clockNow;
+          ctx.trading.push(order.accountId, { e: 'ORDER_TRADE_UPDATE', E: at + 20, T: at + 20, o: {
+            c: clientId, i: id, s: order.symbol, S: order.side.toUpperCase(), ps: order.positionSide, p: order.price,
+            q: order.quantity, z: '2', ap: '0', X: 'CANCELED', T: at + 20,
+          } });
+          assert.equal(store.getTask(task.id)![order.leg].missingFillPrice, true);
+          ctx.fake.bookOrders.delete(clientId);
+          if (order.leg === 'sellLong') ctx.fake.posLong = sub(ctx.fake.posLong, '2');
+          else ctx.fake.posShort = sub(ctx.fake.posShort, '2');
+          ctx.fake.syncPositions();
+          return json({ clientOrderId: clientId, orderId: wrongOrder ? id + 1 : id, symbol: order.symbol,
+            side: order.side.toUpperCase(), positionSide: order.positionSide, price: order.price, origQty: order.quantity,
+            executedQty: '2', avgPrice: '44', status: 'CANCELED', updateTime: at + 10 });
+        });
+        await engine.tick();
+        const result = store.getOrder(clientId)!;
+        const summary = store.getTask(task.id)!;
+        assert.deepEqual([result.state, result.settled, result.filledQuantity, result.averagePrice, result.fillReportAt],
+          ['canceled', true, '2', wrongOrder ? null : '44', wrongOrder ? undefined : ctx.fake.clockNow + 10]);
+        assert.deepEqual([summary[result.leg].filledQty, summary[result.leg].filledNotional, summary[result.leg].missingFillPrice],
+          ['2', wrongOrder ? '0' : '88', wrongOrder]);
+        assert.equal(summary.status, method === 'POST' ? 'running' : 'canceled');
+        assert.equal(summary.consecutiveGtxMisses, 0);
+        assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, method === 'POST' ? 1 : 2);
+      } finally { engine.close(); store.close(); ctx.cleanup(); }
+    });
+  }
+});
+
 test('#125 双配对共用 signer：100/500 ms 行情、持仓滞后与 403/429 急撤整链请求基线', async t => {
   for (const [frameMs, status, cooldown] of [[100, 403, 30_000], [500, 429, 180_000]]) {
     const left = new UnwindFakeAster();

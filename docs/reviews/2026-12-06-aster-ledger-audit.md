@@ -53,6 +53,16 @@ node --test --test-reporter=spec --test-name-pattern="#147" test/aster-wick.test
 - 配对拆单的旧汇总代码会把限价用于缺失的成交均价。现保留数量并将相关均价、名义金额、已实现价差显示为未知，已结单可按原编号接收较新的价格补证。用真实推送解析入口回放了零均价及补证后的乱序旧帧。
 - 核对了 `src/aster-wick/{engine,quoter,hedger,unwinder,store,types,scanner,binance-feed,http}.ts`，配对拆单引擎与存储、`src/aster/{client,trading,depth-stream,execution-runtime}.ts` 的签名、盘口、订单解析及恢复入口。沿 `src/executor.ts`、`src/service/{main,aster-wick}.ts` 核对主执行器装配、回报分发及停机路径，核对了 `src/live/binance.ts` 对有量无均价回报的处理。页面检查限于 `PairUnwindPanel` 的历史任务和 `AsterWickPage` 的流水与费用。
 
+## 配对拆单独立审查后的修复
+
+固定差异 `0d062a14` 的独立审查发现三项 P1，范围为 `src/aster/unwind.ts`、`unwind-store.ts` 和对应的离线拆单回放。
+
+- 旧版已完成或取消的任务保存过按委托限价代替实际均价的金额。现在从原单分批恢复两腿，未核完或仍缺价格证据的金额、收益显示为待核对。每轮至多 12 个任务、256 条原单，排序同毫秒时以 SQLite 行号续读。回放以 263 条原单跨批，覆盖已完成和已取消任务、回算期间另一腿收到修订、写入失败后续算及再次重启。缺价腿保留 262 单位。补齐后两腿均价为 44、43，配对成交的收益估计为 262 USD1。
+- WS 先给出终态与成交数量时，原先下单、撤单、查单的迟到响应会提前返回。三种接口现均通过原单身份、终态及同量检查后接受均价。用每种接口分别返回正确和错误的交易所单号，正确单号补成 2 单位、88 名义金额；错单号保留 2 单位待核对。两组的下单次数一致。
+- 同量回报先报 44，来源时间 10，随后时间 30 仍报 44。现在两次价格证据都推进来源时间，重启后时间 20 的 45 和错账户、错合约、错单号、错方向、错数量及冲突终态均未覆盖原值。时间 60 的有效修订才增加名义金额。
+
+Windows 原生 Node 24.22.1 运行 `node --test --test-reporter=spec test/aster-unwind.test.ts`，31 项通过。后端 `tsc -p tsconfig.json` 通过。SQLite 查询计划显示两个分页分支都使用既有的 `unwind_orders_task` 索引。回滚基线为 `v0.195.0`，步骤见[拆单模块文档](../aster-unwind.md)。本组使用交易所替身与临时 SQLite，增量差异交协调会话独立复核。
+
 ## 检查与回滚
 
 - Windows 原生运行 `node --test --test-reporter=spec test/aster-wick.test.ts`，31 项通过。接针配置及宿主的 8 项在本批双文件运行中通过。修正缺价夹具的 Binance 报价后，重新运行对应回归通过。

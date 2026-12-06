@@ -4,11 +4,31 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { AdlPositionSide } from '../adl-contracts.ts';
+import { add, isZero, mul } from '../decimal.ts';
 import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus, UnwindTimeInForce } from './unwind-contracts.ts';
 
 export const UNWIND_DB_FILE = 'aster-unwind.sqlite';
 const UNWIND_SCHEMA_VERSION = 1;
 const RETENTION_MS = 90 * 86_400_000;
+const FILL_REBUILD_TASK_LIMIT = 12;
+const FILL_REBUILD_ORDER_LIMIT = 256;
+const NEEDS_FILL_REBUILD = `json_extract(json, '$.sellLong.missingFillPrice') IS NULL
+  OR json_extract(json, '$.buyShort.missingFillPrice') IS NULL`;
+
+interface LegFillTotals {
+  filledQty: string;
+  filledNotional: string;
+  missingFillPrice: boolean;
+}
+
+const emptyFillTotals = (): LegFillTotals => ({ filledQty: '0', filledNotional: '0', missingFillPrice: false });
+
+function addOrderFill(totals: LegFillTotals, order: UnwindOrderRecord): void {
+  if (isZero(order.filledQuantity)) return;
+  totals.filledQty = add(totals.filledQty, order.filledQuantity);
+  if (!order.averagePrice || isZero(order.averagePrice)) totals.missingFillPrice = true;
+  else totals.filledNotional = add(totals.filledNotional, mul(order.filledQuantity, order.averagePrice));
+}
 
 export interface UnwindLegRecord {
   accountId: string;
@@ -58,6 +78,7 @@ export interface UnwindTaskRecord {
   createdAt: number;
   updatedAt: number;
   closedAt: number | null;
+  fillRebuild?: { createdAt: number; rowId: number; sellLong: LegFillTotals; buyShort: LegFillTotals };
 }
 
 export interface UnwindOrderRecord {
@@ -112,6 +133,7 @@ export interface UnwindStore {
   listTasksForPair(pairId: string, limit?: number): UnwindTaskRecord[];
   insertTask(task: UnwindTaskRecord): void;
   updateTask(task: UnwindTaskRecord): void;
+  rebuildLegacyFills(): void;
   getOrder(clientOrderId: string): UnwindOrderRecord | null;
   listOpenOrders(taskId: string): UnwindOrderRecord[];
   listTaskOrders(taskId: string, limit?: number): UnwindOrderRecord[];
@@ -176,6 +198,7 @@ export function openUnwindStore(dir: string): UnwindStore {
       request_id TEXT PRIMARY KEY REFERENCES unwind_commands(request_id) ON DELETE CASCADE,
       session_digest TEXT NOT NULL
     )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS unwind_tasks_rebuild_fills ON unwind_tasks(created_at DESC) WHERE ${NEEDS_FILL_REBUILD}`);
   } catch (error) {
     db.close();
     throw error;
@@ -198,6 +221,14 @@ export function openUnwindStore(dir: string): UnwindStore {
   const parseTask = (row: { json: string } | undefined): UnwindTaskRecord | null => (row ? JSON.parse(row.json) as UnwindTaskRecord : null);
   const parseOrder = (row: { json: string } | undefined): UnwindOrderRecord | null => (row ? JSON.parse(row.json) as UnwindOrderRecord : null);
 
+  // The existing (task_id, created_at DESC) index orders timestamp ties by rowid.
+  const rebuildTasks = db.prepare(`SELECT json FROM unwind_tasks WHERE ${NEEDS_FILL_REBUILD} ORDER BY created_at DESC LIMIT ?`);
+  const rebuildOrders = db.prepare(`SELECT rowid, created_at, json FROM unwind_orders
+    WHERE task_id = :task AND created_at = :at AND rowid > :row
+    UNION ALL SELECT rowid, created_at, json FROM unwind_orders WHERE task_id = :task AND created_at < :at
+    ORDER BY created_at DESC, rowid ASC LIMIT :size`);
+  let fillsRebuilt = false;
+
   return {
     db,
     tx,
@@ -212,6 +243,41 @@ export function openUnwindStore(dir: string): UnwindStore {
     updateTask(task) {
       db.prepare('UPDATE unwind_tasks SET status = ?, final = ?, updated_at = ?, json = ? WHERE id = ?')
         .run(task.status, isFinal(task.status), task.updatedAt, JSON.stringify(task), task.id);
+    },
+    rebuildLegacyFills() {
+      if (fillsRebuilt) return;
+      if (!rebuildTasks.get(1)) {
+        fillsRebuilt = true;
+        return;
+      }
+      tx(() => {
+        let remaining = FILL_REBUILD_ORDER_LIMIT;
+        for (const row of rebuildTasks.all(FILL_REBUILD_TASK_LIMIT)) {
+          const task = JSON.parse(row.json as string) as UnwindTaskRecord;
+          const cursor = task.fillRebuild ?? {
+            createdAt: Number.MAX_SAFE_INTEGER, rowId: 0, sellLong: emptyFillTotals(), buyShort: emptyFillTotals(),
+          };
+          const rows = rebuildOrders.all({ task: task.id, at: cursor.createdAt, row: cursor.rowId, size: remaining });
+          for (const item of rows) {
+            const order = JSON.parse(item.json as string) as UnwindOrderRecord;
+            addOrderFill(cursor[order.leg], order);
+            cursor.createdAt = item.created_at as number;
+            cursor.rowId = item.rowid as number;
+          }
+          remaining -= rows.length;
+          if (remaining === 0) {
+            task.fillRebuild = cursor;
+            this.updateTask(task);
+            break;
+          }
+          // A live report may already have recomputed one leg between two batches.
+          for (const leg of ['sellLong', 'buyShort'] as const) {
+            if (task[leg].missingFillPrice == null) Object.assign(task[leg], cursor[leg]);
+          }
+          delete task.fillRebuild;
+          this.updateTask(task);
+        }
+      });
     },
     getOrder: clientOrderId => parseOrder(db.prepare('SELECT json FROM unwind_orders WHERE client_order_id = ?').get(clientOrderId) as { json: string } | undefined),
     listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC').all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
@@ -251,4 +317,13 @@ export function openUnwindStore(dir: string): UnwindStore {
       if (db.isOpen) db.close();
     },
   };
+}
+
+export function recomputeLegTotals(s: UnwindStore, task: UnwindTaskRecord, leg: UnwindLeg): void {
+  const totals = emptyFillTotals();
+  for (const row of s.db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND leg = ?').iterate(task.id, leg)) {
+    addOrderFill(totals, JSON.parse(row.json as string) as UnwindOrderRecord);
+  }
+  Object.assign(task[leg], totals);
+  if (task.sellLong.missingFillPrice != null && task.buyShort.missingFillPrice != null) delete task.fillRebuild;
 }

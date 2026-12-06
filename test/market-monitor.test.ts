@@ -337,6 +337,7 @@ function controlledBooks(now: () => number) {
 test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时间行情均不能续鲜；历史读验证目录身份', async () => {
   let time = Date.now();
   const now = () => time, venue = controlledBooks(now), dir = mkdtempSync(join(tmpdir(), 'tp-market-feed-')), path = socketPath(dir);
+  venue.markets[0] = { ...venue.markets[0]!, listedAt: time - 90 * DAY };
   const publicReads: string[] = [];
   const fetchImpl = async (url: string) => {
     publicReads.push(url); const u = new URL(url);
@@ -381,6 +382,9 @@ test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时�
     assert.deepEqual(await planner.price('binance', 'BZUSDT', range, signal), [{ time: range.to, close: 74.1 }]);
     const count = publicReads.length;
     await assert.rejects(remote.price({ ...market, multiplier: 6 }, { from, to: from + HOUR }), /身份/);
+    for (const kind of ['price', 'funding'] as const) {
+      await assert.rejects(remote[kind]({ ...market, listedAt: time - 80 * DAY }, range), /身份/);
+    }
     assert.equal(publicReads.length, count, '身份错误不会发出上游读');
 
     daemon.close(); await until(() => !client.epoch() && !book());
@@ -482,8 +486,10 @@ test('资金费组合直连采集器：目录、标记价和两边盘口时效�
   assert.deepEqual(await read('price', signal, 'CLUSDT'), [{ time: range.to, close: 74.1 }]);
 });
 
-test('资金费组合在途历史读跨过同名合约换代时拒绝旧结果，新目录可以续读', async t => {
+for (const change of ['倍率', '上市日'] as const) test(`资金费组合在途历史读跨过同名合约${change}换代时拒绝旧结果，新目录可以续读`, async t => {
   const now = () => Date.UTC(2026, 11, 1, 12), venue = controlledBooks(now);
+  const listed = now() - 90 * DAY;
+  venue.markets[0] = { ...venue.markets[0]!, listedAt: listed };
   const range = { from: now() - 2 * HOUR, to: now() - HOUR };
   let release!: () => void, requests = 0;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -499,10 +505,12 @@ test('资金费组合在途历史读跨过同名合约换代时拒绝旧结果�
   collector.start();
   await until(() => !!venue.active('book'));
   const source = perpetualSource(() => collector)()!, signal = new AbortController().signal, initial = venue.active('book');
+  initial!.tick({ bid: 74, ask: 75, sourceTime: now() });
+  await until(() => source.quotes().some(quote => quote.bid === 74));
   const oldIdentity = source.contract!('binance', 'BZUSDT')!.identity;
   const rejected = Promise.allSettled([source.funding('binance', 'BZUSDT', range, signal, oldIdentity), source.price('binance', 'BZUSDT', range, signal, oldIdentity)]);
   await until(() => requests === 2);
-  venue.markets[0] = { ...venue.markets[0]!, multiplier: 10 };
+  venue.markets[0] = { ...venue.markets[0]!, ...(change === '倍率' ? { multiplier: 10 } : { listedAt: listed + DAY }) };
   await until(() => !!venue.active('book') && venue.active('book') !== initial);
   release();
   for (const reply of await rejected) {
@@ -510,11 +518,59 @@ test('资金费组合在途历史读跨过同名合约换代时拒绝旧结果�
     assert.match(String(reply.reason), /合约目录已变化/);
   }
   const newIdentity = source.contract!('binance', 'BZUSDT')!.identity;
-  assert.notEqual(oldIdentity, newIdentity);
-  for (const kind of ['price', 'funding'] as const) assert.throws(() => source[kind]('binance', 'BZUSDT', range, signal, oldIdentity), /合约目录已变化/);
+  if (change === '倍率') assert.notEqual(oldIdentity, newIdentity);
+  else assert.equal(newIdentity, oldIdentity, '交易条款相同，单独校验上市时刻');
+  await until(() => !source.quotes().some(quote => quote.bid === 74));
+  for (const kind of ['price', 'funding'] as const) assert.throws(() => source[kind]('binance', 'BZUSDT', range, signal, oldIdentity, listed), /合约目录已变化/);
   assert.equal(requests, 2, '排队前已换代的读取不能送出');
   assert.deepEqual(await source.funding('binance', 'BZUSDT', range, signal, newIdentity), [{ time: range.from + 1, rate: -0.0001 }]);
-  assert.deepEqual(await source.price('binance', 'BZUSDT', range, signal, newIdentity), [{ time: range.to, close: 74.1 / 10 }]);
+  assert.deepEqual(await source.price('binance', 'BZUSDT', range, signal, newIdentity), [{ time: range.to, close: change === '倍率' ? 74.1 / 10 : 74.1 }]);
+});
+
+test('Lighter 同名换 marketId 撤下旧盘标记，等新订阅给出自己的报价', async t => {
+  const now = () => Date.UTC(2026, 11, 1, 12), venue = controlledBooks(now);
+  venue.markets[0] = { exchange: 'lighter', id: 'lighter:BTC', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDC', marketId: 1 };
+  const collector = createPerpetualMonitor({ ...venue.options, exchanges: [{ id: 'lighter', name: 'Lighter', kind: 'dex' }], discoveryIntervalMs: 40, log: quiet });
+  t.after(async () => { collector.stop(); await collector.settled(); });
+  collector.start(); await until(() => !!venue.active('ticker'));
+  const planner = perpetualSource(() => collector)()!, old = venue.active('ticker')!;
+  old.tick({ mark: 100_000, sourceTime: now() });
+  await until(() => planner.quotes().some(q => q.mark === 100_000));
+  const original = planner.contract!('lighter', 'BTC')!.identity;
+  venue.markets[0] = { ...venue.markets[0], marketId: 2 };
+  await until(() => !!venue.active('ticker') && venue.active('ticker') !== old);
+  const next = planner.contract!('lighter', 'BTC')!.identity;
+  assert.notEqual(next, original); assert.deepEqual(planner.quotes(), []);
+  old.tick({ mark: 100_000, sourceTime: now() });
+  venue.active('ticker')!.tick({ mark: 90_000, sourceTime: now() });
+  await until(() => planner.quotes().some(q => q.historyIdentity === next && q.mark === 90_000));
+});
+
+test('独立行情进程在应答前重新核对上市日，原请求失效后新盘可读', async t => {
+  const now = () => Date.UTC(2026, 11, 1, 12), venue = controlledBooks(now);
+  const old = { ...venue.markets[0]!, listedAt: now() - 90 * DAY }, range = { from: now() - 2 * HOUR, to: now() - HOUR };
+  venue.markets[0] = old;
+  let release!: () => void, pending = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const dir = mkdtempSync(join(tmpdir(), 'tp-market-listing-')), path = socketPath(dir);
+  const daemon = await listen(path, { now, log: quiet, perpetual: { ...venue.options, discoveryIntervalMs: 40 }, fetchImpl: async url => {
+    pending++; await held;
+    return new URL(url).pathname.endsWith('/fundingRate') ? Response.json([{ symbol: old.symbol, fundingTime: range.from, fundingRate: '0.0001' }])
+      : Response.json([[range.from, '1', '1', '1', '1', '0', range.to - 1]]);
+  } });
+  const client = createMarketClient(path), remote = createRemoteMonitor(client, now).perpetual;
+  const stop = client.stream('monitor.perpetual.quotes', null, { data() {}, down() {} });
+  t.after(() => { release(); stop(); client.close(); daemon.close(); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => !!venue.active('book'));
+  const initial = venue.active('book');
+  const reads = Promise.allSettled([remote.price(old, range), remote.funding(old, range)]);
+  await until(() => pending === 2);
+  venue.markets[0] = { ...old, listedAt: old.listedAt + DAY };
+  await until(() => !!venue.active('book') && venue.active('book') !== initial);
+  release();
+  for (const row of await reads) { assert.equal(row.status, 'rejected'); assert.match(String(row.reason), /身份已变化/); }
+  assert.deepEqual(await remote.price(venue.markets[0]!, range), [{ time: range.to, close: 1 }]);
+  assert.deepEqual(await remote.funding(venue.markets[0]!, range), [{ time: range.from, rate: 0.0001 }]);
 });
 
 test('合约详情只向行情服务传合约身份；资金、成交和市场指标经原页面入口落入原缓存', async () => {

@@ -41,6 +41,8 @@ interface PriceMarketIdentity {
   marketId?: number; multiplier?: number; contractUnit?: string; collateralCurrency?: string;
 }
 export const perpetualPriceIdentity = (market: PriceMarketIdentity) => JSON.stringify([market.exchange, market.symbol, market.base, market.quoteCurrency, market.marketId ?? null, market.multiplier ?? 1, market.contractUnit ?? null, market.collateralCurrency ?? null]);
+export const confirmedListing = (value: unknown, now: number): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= Date.UTC(2000, 0, 1) && value <= now ? value : null;
+export const listingChanged = (first?: number | null, second?: number | null): boolean => first != null && second != null && first !== second;
 const time = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= Date.UTC(2020, 0, 1);
 const hour = (value: unknown): value is number => time(value) && value % PRICE_HOUR_MS === 0;
 

@@ -2,12 +2,13 @@
 // 生成路径规划并记入模拟盘。第一期不读任何账户、不向任何交易所发单；行情与历史都经合约价差监控读取，监控没有
 // 运行时本模块不采集也不规划。
 import { ACCOUNT_ID, DEFAULT_SETTINGS, parseSettings, PRICE_VENUES, record, VENUE_SPECS, venueSpec, type Settings } from './model.ts';
-import { accountEquity, accrueFunding, applyPlan, newBook, occupiedAccounts, reconcileAccounts, unrealized, type PaperBook } from './paper.ts';
+import { accountEquity, accrueFunding, applyPlan, newBook, occupiedAccounts, reconcileAccounts, unrealized, type PaperBook, type PaperPosition } from './paper.ts';
 import { buildPlan, type PlanLeg } from './plan.ts';
 import { allocate, accountRisk, solve, type SolveAccount, type SolveInput, type Solution } from './solver.ts';
 import { DAY, fundingStats, HOUR, riskAnchor, riskModel, type FundingRecord, type FundingStats, type PricePoint, type RiskModel } from './stats.ts';
-import { missingFunding } from './history.ts';
-import { perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
+import { matchesContract, missingFunding } from './history.ts';
+import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
+import { confirmedListing, perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
 import type { Coverage, FundingBookStore } from './store.ts';
 import type { BookView, LegView, RoundAccount, RoundBase, RoundSummary, RoundView, StateView } from './views.ts';
 
@@ -27,9 +28,9 @@ export interface MarketSource {
   quotes(): readonly SourceQuote[];
   contract?(exchange: string, symbol: string): { identity: string; base: string; listedAt: number | null; fundingIntervalHours: number | null } | null;
   /** 已结算资金费，时间在 [from, to] 内；每次结算的原始费率。 */
-  funding(exchange: string, symbol: string, range: HistoryRange, signal: AbortSignal, expected?: string): Promise<FundingRecord[]>;
+  funding(exchange: string, symbol: string, range: HistoryRange, signal: AbortSignal, expected?: string, listedAt?: number | null): Promise<FundingRecord[]>;
   /** 小时收盘价，时间是整点（那一小时的结束），在 (from, to] 内；from、to 须为整点。 */
-  price(exchange: string, symbol: string, range: HistoryRange, signal: AbortSignal, expected?: string): Promise<PricePoint[]>;
+  price(exchange: string, symbol: string, range: HistoryRange, signal: AbortSignal, expected?: string, listedAt?: number | null): Promise<PricePoint[]>;
 }
 export class FundingBookError extends Error {
   readonly status: number; readonly code: string;
@@ -130,9 +131,18 @@ export function createFundingBookEngine(options: EngineOptions) {
     if (recovery.book) messages.push(`模拟账本不可用（${recovery.book}），请修复原记录后重启，或在模拟盘中确认重置`);
     return messages.length ? messages.join('。') : null;
   }
+  function restorePositionContracts(): void {
+    if (!book || recovery.settings || recovery.book) return;
+    // 旧账本没有记录开仓身份。只能沿用持仓游标之前已绑定的历史来源，不能从重启后第一条报价认领。
+    for (const { id, venue } of settings.accounts) for (const position of Object.values(book.accounts[id]?.positions ?? {})) {
+      const saved = store.contract(legKey(venue, position.symbol));
+      if (!position.contract && saved && Math.max(saved.since, saved.listedAt ?? 0) <= position.fundingAt) position.contract = { identity: saved.identity, listedAt: saved.listedAt, openedAt: position.fundingAt };
+    }
+  }
   const initialError = recoveryError();
   if (initialError) log(`fundingbook: ${initialError}`);
   else if (book) {
+    restorePositionContracts();
     const initAt = now();
     const pick = currentIndex();
     risk = computeRisk(initAt, pick);
@@ -157,8 +167,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       const catalog = market.contract?.(quote.exchange, quote.symbol);
       const identity = quote.historyIdentity ?? perpetualPriceIdentity(quote);
       if (market.contract && (!catalog || catalog.identity !== identity || catalog.base !== quote.base)) continue;
-      const listed = (catalog ? catalog.listedAt : quote.listedAt) ?? 0;
-      const confirmed = { ...quote, historyIdentity: identity, listedAt: Number.isSafeInteger(listed) && listed > 0 && listed <= now() ? listed : null };
+      const confirmed = { ...quote, historyIdentity: identity, listedAt: confirmedListing(catalog ? catalog.listedAt : quote.listedAt, now()) };
       const key = `${quote.exchange}|${quote.base}`, list = found.get(key);
       if (list) list.push(confirmed); else found.set(key, [confirmed]);
     }
@@ -182,25 +191,47 @@ export function createFundingBookEngine(options: EngineOptions) {
   }
 
   function sameContract(market: MarketSource, quote: SeriesQuote): boolean {
-    if (market.contract) return market.contract(quote.exchange, quote.symbol)?.identity === quote.historyIdentity;
+    if (market.contract) return matchesContract(market.contract(quote.exchange, quote.symbol) ?? undefined, quote.historyIdentity, quote.listedAt);
     const live = market.quotes().find(row => row.exchange === quote.exchange && row.symbol === quote.symbol);
-    return !!live && live.comparable !== false && live.historyIdentity !== null && (live.historyIdentity ?? perpetualPriceIdentity(live)) === quote.historyIdentity;
+    return !!live && live.comparable !== false && live.historyIdentity !== null &&
+      matchesContract({ identity: live.historyIdentity ?? perpetualPriceIdentity(live), listedAt: confirmedListing(live.listedAt, now()) }, quote.historyIdentity, quote.listedAt);
+  }
+
+  function heldLegs(): Map<string, PaperPosition[]> {
+    const held = new Map<string, PaperPosition[]>();
+    for (const { id, venue } of settings.accounts) for (const position of Object.values(book?.accounts[id]?.positions ?? {})) {
+      const leg = legKey(venue, position.symbol), positions = held.get(leg);
+      if (positions) positions.push(position); else held.set(leg, [position]);
+    }
+    return held;
+  }
+
+  function positionMatches(position: PaperPosition, leg: string, identity: string, listedAt?: number | null): boolean {
+    if (!position.contract || !matchesContract(position.contract, identity, listedAt) || (listedAt ?? 0) > position.contract.openedAt) return false;
+    const saved = store.contract(leg);
+    return !saved || (saved.since <= position.fundingAt && matchesContract(saved, identity, listedAt) && matchesContract(position.contract, saved.identity, saved.listedAt));
+  }
+
+  function heldQuote(pick: QuoteLookup | null, venue: string, base: string, position: PaperPosition): HistoryQuote | null {
+    const quote = pick?.(venue, base, position.symbol);
+    return quote && positionMatches(position, legKey(venue, position.symbol), quote.historyIdentity, quote.listedAt) ? quote : null;
   }
 
   function selectedLegs(pick: QuoteLookup): Map<string, SelectedLeg> {
     const result = new Map<string, SelectedLeg>(), bases = riskBases();
     for (const { id, venue } of settings.accounts) for (const base of bases) {
-      const held = book?.accounts[id]?.positions?.[base]?.symbol;
+      const held = book?.accounts[id]?.positions?.[base];
       if (!held && !settings.bases.includes(base)) continue;
-      const quote = pick(venue, base, held), symbol = held ?? quote?.symbol ?? '';
+      const quote = held ? heldQuote(pick, venue, base, held) : pick(venue, base), symbol = held?.symbol ?? quote?.symbol ?? '';
       result.set(`${id}|${base}`, { id: `${venue}|${base}|${symbol}`, venue, base, symbol, quote });
     }
     return result;
   }
 
   function historySources(pick: QuoteLookup): string {
-    return JSON.stringify([[...selectedLegs(pick).values()].map(leg => leg.quote?.historyIdentity ?? null),
-      riskBases().map(base => referenceQuote(pick, base)?.historyIdentity ?? null)]);
+    const identity = (quote: HistoryQuote | null) => quote && [quote.historyIdentity, quote.listedAt];
+    return JSON.stringify([[...selectedLegs(pick).values()].map(leg => identity(leg.quote)),
+      riskBases().map(base => identity(referenceQuote(pick, base)))]);
   }
 
   function heldPriceError(pick: QuoteLookup | null): string | null {
@@ -208,8 +239,8 @@ export function createFundingBookEngine(options: EngineOptions) {
     for (const { id, venue } of settings.accounts) {
       if (!Object.hasOwn(book.accounts, id)) continue;
       for (const [base, position] of Object.entries(book.accounts[id]!.positions)) {
-        const quote = pick?.(venue, base, position.symbol);
-        if (!quote || quotePrice(quote) === null) return `账户 ${id} 的 ${base} 模拟持仓拿不到价格（${venue} ${position.symbol}），本轮不规划`;
+        const quote = heldQuote(pick, venue, base, position);
+        if (!quote || quotePrice(quote) === null) return `账户 ${id} 的 ${base} 模拟持仓拿不到价格（${venue} ${position.symbol}），须核对原合约身份和报价，本轮不规划`;
       }
     }
     return null;
@@ -217,6 +248,13 @@ export function createFundingBookEngine(options: EngineOptions) {
 
   function targets(market: MarketSource, pick: QuoteLookup, at: number): Target[] {
     const list: Target[] = [];
+    const held = heldLegs();
+    function bind(leg: string, identity: string, base: string, listedAt?: number | null) {
+      const positions = held.get(leg);
+      if (positions?.some(p => !positionMatches(p, leg, identity, listedAt))) return null;
+      const cursor = positions && Math.min(...positions.map(p => p.fundingAt));
+      return store.bindContract(leg, identity, at, base, listedAt ?? positions?.find(p => p.contract?.listedAt)?.contract?.listedAt ?? null, cursor);
+    }
     const funding = new Set<string>();
     for (const { venue, symbol, base, quote } of selectedLegs(pick).values()) {
       const leg = legKey(venue, symbol), key = `funding:${leg}`;
@@ -226,12 +264,16 @@ export function createFundingBookEngine(options: EngineOptions) {
       const history = quote ?? (catalog && catalog.base === base ? { exchange: venue, symbol, base, historyIdentity: catalog.identity,
         fundingIntervalHours: catalog.fundingIntervalHours, listedAt: catalog.listedAt } : null);
       if (!history) {
-        if (catalog && store.contract(leg)?.identity !== catalog.identity) store.bindContract(leg, catalog.identity, at, catalog.base);
+        if (catalog) bind(leg, catalog.identity, catalog.base, catalog.listedAt);
         continue;
       }
+      const bound = bind(leg, history.historyIdentity, base, history.listedAt);
+      if (bound === null) continue;
       funding.add(key);
-      const since = store.bindContract(leg, history.historyIdentity, at, base);
-      list.push({ key, kind: 'funding', leg, quote: history, since, want: Math.max(since, at - settings.longDays * DAY), segment: fundingSegment(venue) });
+      const cursor = Math.min(at, ...(held.get(leg) ?? []).map(p => p.fundingAt));
+      const since = Math.max(bound, store.legacyFloor(key, cursor));
+      const want = Math.min(at - settings.longDays * DAY, cursor);
+      list.push({ key, kind: 'funding', leg, quote: { ...history, listedAt: store.contract(leg)!.listedAt }, since, want: Math.max(since, want), segment: fundingSegment(venue) });
     }
     for (const base of riskBases()) {
       const quote = referenceQuote(pick, base);
@@ -239,28 +281,37 @@ export function createFundingBookEngine(options: EngineOptions) {
         const previous = store.priceSource(base);
         if (previous && market.contract) {
           const colon = previous.indexOf(':'), catalog = market.contract(previous.slice(0, colon), previous.slice(colon + 1));
-          if (catalog && store.contract(previous)?.identity !== catalog.identity) store.bindContract(previous, catalog.identity, at, catalog.base);
+          if (catalog) bind(previous, catalog.identity, catalog.base, catalog.listedAt);
         }
         continue;
       }
-      const leg = legKey(quote.exchange, quote.symbol), bound = store.bindContract(leg, quote.historyIdentity, at, base);
-      const since = Math.ceil(Math.max(bound, quote.listedAt ?? 0) / HOUR) * HOUR;
+      const leg = legKey(quote.exchange, quote.symbol), bound = bind(leg, quote.historyIdentity, base, quote.listedAt);
+      if (bound === null) continue;
+      const since = Math.ceil(Math.max(bound, store.contract(leg)!.listedAt ?? 0, store.legacyFloor(`price:${base}`, at)) / HOUR) * HOUR;
       store.bindPrice(base, leg, at);
-      list.push({ key: `price:${base}:${leg}`, kind: 'price', leg, quote, since, want: Math.max(since, riskAnchor(at, settings.volDays) - HOUR), segment: PRICE_SEGMENT });
+      list.push({ key: `price:${base}:${leg}`, kind: 'price', leg, quote: { ...quote, listedAt: store.contract(leg)!.listedAt }, since, want: Math.max(since, riskAnchor(at, settings.volDays) - HOUR), segment: PRICE_SEGMENT });
     }
     for (const key of repairNext) if (!funding.has(key)) repairNext.delete(key);
     return list;
   }
 
+  /** 查询边界到本轮时刻之间也可能到期，例如在退避中移除持仓标的，或刚过整点还没到十分钟刷新。 */
+  function unreadDue(leg: string, quote: SeriesQuote, after: number, at: number, unknown = true): boolean {
+    if (at <= after) return false;
+    const schedule = settlementSchedule(store.recentFunding(leg, at), quote.fundingIntervalHours, quote.nextFundingAt);
+    return schedule ? settlementSlot(at, schedule) > after : unknown;
+  }
+
   /** 这条序列下一段要查的范围与查完后的覆盖范围；不用查时为 null。先接上最新的，再往回补。 */
   function need(target: Target, coverage: Coverage | null, at: number): { range: HistoryRange; next: HistoryRange } | null {
-    const end = target.kind === 'price' ? Math.floor(at / HOUR) * HOUR : at - 2_000;
+    const end = target.kind === 'price' ? Math.floor(at / HOUR) * HOUR : at;
     if (end <= target.since) return null;
     if (!coverage || coverage.from === null || coverage.to === null || end - coverage.to > target.segment) {
       const range = { from: Math.max(target.since, end - target.segment), to: end };
       return { range, next: range };
     }
-    const due = target.kind === 'price' ? end > coverage.to : end - coverage.to >= FUNDING_REFRESH_MS;
+    const due = target.kind === 'price' ? end > coverage.to : end - coverage.to >= FUNDING_REFRESH_MS ||
+      (end > coverage.to && unreadDue(target.leg, target.quote, coverage.to, end, false));
     if (due) return { range: { from: Math.max(coverage.from, coverage.to - REFRESH_LOOKBACK_MS, end - target.segment), to: end }, next: { from: coverage.from, to: end } };
     if (coverage.from > target.want) {
       const from = Math.max(target.want, coverage.from - target.segment);
@@ -289,7 +340,7 @@ export function createFundingBookEngine(options: EngineOptions) {
         const gap = step ? undefined : dueGap;
         // 按天重读可取到刚过结算整点几毫秒才落下的记录，也避免对单个端点发送零长度请求。
         const day = gap && Math.floor(gap.from / DAY) * DAY;
-        const range = step?.range ?? (day !== undefined ? { from: Math.max(target.since, day), to: Math.min(day + DAY - 1, at - 2_000) } : undefined);
+        const range = step?.range ?? (day !== undefined ? { from: Math.max(target.since, day), to: Math.min(day + DAY - 1, at) } : undefined);
         if (!range) continue;
         if (step && dueGap) repairNext.add(target.key); else repairNext.delete(target.key);
         const { quote, leg } = target;
@@ -300,18 +351,19 @@ export function createFundingBookEngine(options: EngineOptions) {
         try {
           const done: Coverage = step ? { ...step.next, error: null, retryAt: 0 } : coverage!;
           if (target.kind === 'funding') {
-            const response = await market.funding(quote.exchange, quote.symbol, range, controller.signal, quote.historyIdentity);
+            const response = await market.funding(quote.exchange, quote.symbol, range, controller.signal, quote.historyIdentity, quote.listedAt);
             if (!current() || !sameContract(market, quote)) return false;
             controller.signal.throwIfAborted();
             if (response.some(row => !Number.isSafeInteger(row.time) || row.time < range.from || row.time > range.to || !Number.isFinite(row.rate))) throw new Error('资金费记录超出查询范围或费率无效');
             const rows = response.filter(row => row.time >= (quote.listedAt ?? 0));
             const stored = store.fundingRange(leg, range.from, range.to);
             const recent = [...new Map([...store.recentFunding(leg, at), ...rows].map(row => [row.time, row])).values()].sort((a, b) => a.time - b.time).slice(-4);
-            const neighbors = gap ? [...store.recentFunding(leg, range.from - 1), ...store.nextFunding(leg, range.to)] : undefined;
-            const holes = missingFunding(gap ?? range, rows, stored, recent, quote, at, neighbors);
+            const neighbors = [...store.recentFunding(leg, range.from - 1), ...store.nextFunding(leg, range.to)];
+            const checked = gap ? { from: Math.max(range.from, gap.from), to: Math.min(range.to, gap.to) } : range;
+            const holes = missingFunding(checked, rows, stored, recent, quote, at, neighbors);
             store.addFunding(leg, rows, target.key, done, holes, at + RETRY_MS, gap);
           } else {
-            const rows = await market.price(quote.exchange, quote.symbol, range, controller.signal, quote.historyIdentity);
+            const rows = await market.price(quote.exchange, quote.symbol, range, controller.signal, quote.historyIdentity, quote.listedAt);
             if (!current() || !sameContract(market, quote)) return false;
             controller.signal.throwIfAborted();
             if (rows.some(row => row.time % HOUR !== 0 || row.time <= range.from || row.time > range.to || !Number.isFinite(row.close) || row.close <= 0)) throw new Error('小时价超出查询范围或价格无效');
@@ -341,18 +393,26 @@ export function createFundingBookEngine(options: EngineOptions) {
     }
     collect = { done, total: list.length, errors: errors.slice(0, 20) };
     markUpdated(at);
-    if (at - prunedAt > HOUR) { prunedAt = at; store.prune(at - RETENTION_MS); }
+    if (at - prunedAt > HOUR) {
+      store.prune(at - RETENTION_MS, new Map([...heldLegs()].map(([leg, positions]) => [leg, Math.min(...positions.map(p => p.fundingAt))])));
+      prunedAt = at;
+    }
     return waiting === 0;
   }
 
   function priceHistoryMatches(base: string, quote: HistoryQuote): boolean {
     const leg = legKey(quote.exchange, quote.symbol);
-    return store.priceSource(base) === leg && store.contract(leg)?.identity === quote.historyIdentity;
+    return store.priceSource(base) === leg && historyMatches(store.contract(leg), quote);
+  }
+
+  function historyMatches(contract: ReturnType<FundingBookStore['contract']>, quote: HistoryQuote): boolean {
+    // 首次补齐上市日也先让采集器核对既有记录是否早于上市，冷启动读取不能抢先使用旧缓存。
+    return contract?.identity === quote.historyIdentity && (quote.listedAt == null || contract.listedAt === quote.listedAt);
   }
 
   function storedSourcesMatch(pick: QuoteLookup): boolean {
     for (const { quote } of selectedLegs(pick).values()) {
-      if (quote && store.contract(legKey(quote.exchange, quote.symbol))?.identity !== quote.historyIdentity) return false;
+      if (quote && !historyMatches(store.contract(legKey(quote.exchange, quote.symbol)), quote)) return false;
     }
     return riskBases().every(base => {
       const quote = referenceQuote(pick, base);
@@ -382,15 +442,17 @@ export function createFundingBookEngine(options: EngineOptions) {
         result.set(id, { key: '', stats: null, usable: false, view: { venue, base, symbol, price: null, currentApr: null, shortApr: null, longApr: null, adjustedApr: null, settlements: 0, coverageDays: 0, note: '行情里没有这个合约' } });
         continue;
       }
-      const key = legKey(venue, quote.symbol), contract = store.contract(key), matched = contract?.identity === quote.historyIdentity;
+      const key = legKey(venue, quote.symbol), contract = store.contract(key), matched = historyMatches(contract, quote);
       const coverage = matched ? store.coverage(`funding:${key}`) : null, price = quotePrice(quote), after = at - settings.longDays * DAY;
       const hole = matched ? store.gapEnd(key, after) : null;
-      const stats = matched ? fundingStats(store.funding(key, after), coverage?.from ?? null, at, settings, Math.max(hole ?? 0, contract.since)) : null;
+      const due = coverage?.to != null && unreadDue(key, quote, coverage.to, at);
+      const stats = matched && contract && !due ? fundingStats(store.funding(key, after), coverage?.from ?? null, at, settings, Math.max(hole ?? 0, contract.since)) : null;
       const note = price === null ? '没有价格'
         : !settings.bases.includes(base) ? '已从规划标的中移出'
         : quote.delisting ? '持仓合约正在下架'
         : coverage?.to == null ? (coverage?.error ? `资金费读取失败：${coverage.error}` : '资金费历史还在回补')
         : at - coverage.to > STALE_FUNDING_MS ? `资金费数据已过期${coverage.error ? `：${coverage.error}` : ''}`
+        : due ? `到期结算尚未核实${coverage.error ? `：${coverage.error}` : ''}`
         : !stats ? (hole !== null && hole > at - settings.shortDays * DAY ? '短窗口内有待回补的资金费结算' : '资金费历史还没有覆盖短窗口')
         : !model.bases.includes(base) ? '价格样本不足，没进风险模型' : null;
       const currentApr = quote.fundingRate !== null && quote.fundingIntervalHours ? quote.fundingRate / quote.fundingIntervalHours * 8760 : null;
@@ -439,7 +501,11 @@ export function createFundingBookEngine(options: EngineOptions) {
     for (const [a, account] of accounts.entries()) for (const [base, position] of Object.entries(working.accounts[account.id]!.positions)) {
       const price = prices[a]![bases.indexOf(base)]!;
       const key = legKey(account.venue, position.symbol);
-      if (store.gapEnd(key, position.fundingAt) !== null) throw new FundingBookError(409, 'funding_gap', `持仓 ${key} 的结算区间待回补，本轮保留原账本`);
+      const coverage = store.coverage(`funding:${key}`), quote = contracts[a]![bases.indexOf(base)]!.quote!;
+      if (coverage?.from == null || coverage.to == null || coverage.from > position.fundingAt ||
+          store.gapEnd(key, position.fundingAt) !== null || unreadDue(key, quote, Math.max(coverage.to, position.fundingAt), at)) {
+        throw new FundingBookError(409, 'funding_gap', `持仓 ${key} 的结算区间待回补${coverage?.error ? `（${coverage.error}）` : ''}，本轮保留原账本`);
+      }
       accrueFunding(working.accounts[account.id]!, base, store.funding(key, position.fundingAt), price, at);
     }
     const equity = accounts.map((account, a) => accountEquity(working.accounts[account.id]!, base => prices[a]![bases.indexOf(base)] ?? null) ?? 0);
@@ -515,6 +581,10 @@ export function createFundingBookEngine(options: EngineOptions) {
         distance: item.sigma > 0 ? (targetEquity[a]! - item.mm) / item.sigma : null, positions };
     });
     if (current.paperAuto) applyPlan(working, steps, id => solveAccounts[ids.indexOf(id)]?.costRate ?? 0, at);
+    for (const { id, venue } of accounts) for (const position of Object.values(working.accounts[id]!.positions)) {
+      const contract = store.contract(legKey(venue, position.symbol))!;
+      position.contract = { identity: contract.identity, listedAt: contract.listedAt, openedAt: position.contract?.openedAt ?? position.fundingAt };
+    }
     const summary: RoundSummary = { capital, gross, stepCount: steps.length, expectedApr: expected / capital, optimisticApr: optimistic / capital };
     const detail: RoundView = {
       ...summary, id: 0, at, horizonDays: current.horizonDays, safetySigma: current.safetySigma,
@@ -537,7 +607,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       const venue = venues.get(id);
       let own: number | null = account.cash;
       const positions = Object.entries(account.positions).map(([base, position]) => {
-        const quote = pick && venue ? pick(venue, base, position.symbol) : null, price = quote ? quotePrice(quote) : null;
+        const quote = venue ? heldQuote(pick, venue, base, position) : null, price = quote ? quotePrice(quote) : null;
         const floating = price === null ? null : unrealized(position, price);
         own = own === null || floating === null ? null : own + floating;
         return { base, symbol: position.symbol, qty: position.qty, entry: position.entry, price, notional: price === null ? null : position.qty * price, unrealized: floating };
@@ -587,6 +657,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       const at = now();
       store.saveSettings(next, at);
       settings = next; recovery.settings = null; revision += 1; nextRoundAt = 0; roundError = null;
+      restorePositionContracts();
       risk = book && !recovery.book ? computeRisk(at, currentIndex()) : null; legsView = [];
       markUpdated(at);
       inflight?.abort(new Error('参数已修改'));

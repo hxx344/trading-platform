@@ -54,7 +54,7 @@ import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader
 import { createPerpetualScannerDataService } from '../vendor/perpetual-scanner-data-service.mjs';
 import { createPerpetualPriceHistoryService, type PerpetualPriceHistoryStore } from '../vendor/perpetual-price-history-service.mjs';
 import { createPerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs';
-import type { PriceHistoryReply } from '../vendor/perpetual-price-history.ts';
+import { confirmedListing, listingChanged, type PriceHistoryReply } from '../vendor/perpetual-price-history.ts';
 import { createPerpetualQualityService, type PerpetualQualityStore } from '../vendor/perpetual-quality-service.mjs';
 import { createFundamentalsClient, type FundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
 import { fetchPositioning, type PositioningFetch } from '../vendor/perpetual-positioning.mjs';
@@ -273,16 +273,17 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const priceFetch = priceOptions?.fetchImpl ?? fetchImpl;
   const priceReader = remote?.price ?? createPerpetualPriceReader({ clock, requestSpacingMs: 350, ...(priceFetch ? { fetchImpl: priceFetch } : {}) });
   type Range = { from: number; to: number };
-  function readLeg<T>(reader: (market: PerpetualMarket, range: Range, options: { signal: AbortSignal }) => Promise<T>, exchange: string, symbol: string, range: Range, signal: AbortSignal, expected?: string) {
+  function readLeg<T>(reader: (market: PerpetualMarket, range: Range, options: { signal: AbortSignal }) => Promise<T>, exchange: string, symbol: string, range: Range, signal: AbortSignal, expected?: string, expectedListedAt?: number | null) {
     const market = running ? getMarket(exchange, symbol) : undefined;
     if (!market) throw new PerpetualInspectionError(503, '合约价差采集未运行，或目录里没有这个合约');
     const identity = perpetualPriceIdentity(market);
-    if (expected !== undefined && expected !== identity) throw new PerpetualInspectionError(503, '合约目录已变化');
+    const listed = confirmedListing(market.listedAt, clock());
+    if ((expected !== undefined && expected !== identity) || listingChanged(expectedListedAt, listed)) throw new PerpetualInspectionError(503, '合约目录已变化');
     const life = anySignal([signal, legReads.signal]);
     return reader(market, range, { signal: life }).then(result => {
       life.throwIfAborted();
       const current = getMarket(exchange, symbol);
-      if (!current || perpetualPriceIdentity(current) !== identity) throw new PerpetualInspectionError(503, '合约目录已变化');
+      if (!current || perpetualPriceIdentity(current) !== identity || listingChanged(listed ?? expectedListedAt, confirmedListing(current.listedAt, clock()))) throw new PerpetualInspectionError(503, '合约目录已变化');
       return result;
     });
   }
@@ -665,16 +666,14 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     legContract(exchange: string, symbol: string) {
       const market = running ? getMarket(exchange, symbol) : undefined;
       if (!market || market.comparable === false) return null;
-      const listedAt = market.listedAt;
       return { identity: perpetualPriceIdentity(market), base: market.base, fundingIntervalHours: market.fundingIntervalHours ?? null,
-        listedAt: typeof listedAt === 'number' && Number.isSafeInteger(listedAt)
-        && listedAt >= Date.UTC(2000, 0, 1) && listedAt <= clock() ? listedAt : null };
+        listedAt: confirmedListing(market.listedAt, clock()) };
     },
-    legFunding(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string) {
-      return readLeg(fundingReader, exchange, symbol, range, signal, expected);
+    legFunding(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string, listedAt?: number | null) {
+      return readLeg(fundingReader, exchange, symbol, range, signal, expected, listedAt);
     },
-    legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string) {
-      return readLeg(priceReader, exchange, symbol, range, signal, expected);
+    legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string, listedAt?: number | null) {
+      return readLeg(priceReader, exchange, symbol, range, signal, expected, listedAt);
     },
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,

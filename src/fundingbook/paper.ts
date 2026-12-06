@@ -3,10 +3,13 @@
 // 单边成本率从现金里扣；资金费按已结算记录逐笔计，持仓数量取计入那一刻的数量。
 import type { PlanStep } from './plan.ts';
 import type { FundingRecord } from './stats.ts';
+import type { ContractIdentity } from './history.ts';
 import { ACCOUNT_ID, BASE_ID, record, StateFormatError } from './model.ts';
 
 export interface PaperPosition {
   symbol: string;
+  /** 与开仓轮次一起持久化。旧版持仓只从已有的历史合约绑定恢复。 */
+  contract?: ContractIdentity & { openedAt: number };
   /** 带符号的数量（标的单位），多为正。 */
   qty: number;
   entry: number;
@@ -17,7 +20,7 @@ export interface PaperAccount { cash: number; funding: number; fees: number; rea
 export interface PaperBook { startedAt: number; initialCapital: number; accounts: Record<string, PaperAccount> }
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-const timestamp = (value: unknown): boolean => finite(value) && Number.isSafeInteger(value) && value >= 0;
+const timestamp = (value: unknown): value is number => finite(value) && Number.isSafeInteger(value) && value >= 0;
 
 function bookFields(value: unknown, keys: readonly string[]): Record<string, unknown> {
   const fields = record(value);
@@ -35,8 +38,15 @@ export function storedBook(raw: unknown): PaperBook {
     const account = bookFields(item, ['cash', 'funding', 'fees', 'realized', 'positions']), positions = record(account.positions);
     if (!ACCOUNT_ID.test(id) || !finite(account.cash) || !finite(account.funding) || !finite(account.realized) || !finite(account.fees) || account.fees < 0 || !positions) throw new StateFormatError('账本账户结构或金额无效');
     for (const [base, item] of Object.entries(positions)) {
-      const p = bookFields(item, ['symbol', 'qty', 'entry', 'fundingAt']);
+      const fields = ['symbol', 'qty', 'entry', 'fundingAt'];
+      if (Object.hasOwn(record(item) ?? {}, 'contract')) fields.push('contract');
+      const p = bookFields(item, fields);
       if (!BASE_ID.test(base) || typeof p.symbol !== 'string' || !p.symbol.trim() || !finite(p.qty) || p.qty === 0 || !finite(p.entry) || p.entry <= 0 || !timestamp(p.fundingAt)) throw new StateFormatError('账本持仓结构或数值无效');
+      if ('contract' in p) {
+        const contract = bookFields(p.contract, ['identity', 'listedAt', 'openedAt']);
+        if (typeof contract.identity !== 'string' || !contract.identity || !timestamp(contract.openedAt) || contract.openedAt > p.fundingAt ||
+          (contract.listedAt !== null && (!timestamp(contract.listedAt) || contract.listedAt > contract.openedAt))) throw new StateFormatError('持仓合约身份无效');
+      }
     }
   }
   return raw as PaperBook;

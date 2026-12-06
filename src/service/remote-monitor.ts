@@ -13,6 +13,7 @@ import type { ReadFundingLeg } from '../monitor/funding-archive.ts';
 import { variationalRequestError, type VariationalPublicFunding } from '../vendor/variational-market.mjs';
 import { createPerpetualEstimates } from '../vendor/perpetual-estimates.mjs';
 import { perpetualPriceIdentity, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
+import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import type { PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import type { SpotAsset, SpotTransferReader } from '../vendor/perpetual-spot-transfer.mjs';
 import type { FundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
@@ -41,9 +42,12 @@ export interface RemotePerpetual {
   fundamentals: FundamentalsClient;
   positioning: PositioningFetch;
 }
-const contract = (market: PerpetualMarket) => ({ exchange: market.exchange, symbol: market.symbol, identity: perpetualPriceIdentity(market) });
 
 export function createRemoteMonitor(client: MarketClient, clock: () => number = Date.now) {
+  const historyContract = (market: PerpetualMarket) => {
+    const listedAt = confirmedListing(market.listedAt, clock());
+    return { exchange: market.exchange, symbol: market.symbol, identity: perpetualPriceIdentity(market), ...(listedAt === null ? {} : { listedAt }) };
+  };
   async function read<T>(name: string, input: unknown, signal?: AbortSignal): Promise<T> {
     return unwrapMarketRead(await client.call<MarketRead<T>>('monitor.' + name, input, signal));
   }
@@ -85,7 +89,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
   // A batch ticker read warms other registered contracts. Carry the worker's actual expiry back to the scheduler.
   const cached = new Map<string, number>(), retries = new Map<string, number>();
   const metrics: RemotePerpetual['metrics'] = Object.assign(async (market: PerpetualMarket, { signal, readerState }: { signal: AbortSignal; readerState?: unknown }) => {
-    const batch = await read<MetricBatch>('perpetual.metrics', { ...contract(market), identity: perpetualMetricsIdentity(market), readerState }, signal);
+    const batch = await read<MetricBatch>('perpetual.metrics', { exchange: market.exchange, symbol: market.symbol, identity: perpetualMetricsIdentity(market), readerState }, signal);
     retries.set(market.exchange, batch.retryAt);
     for (const [key, expires] of batch.cached) cached.set(key, expires);
     if (cached.size > 800) for (const [key, expires] of cached) if (expires <= clock() || cached.size > 800) cached.delete(key);
@@ -124,11 +128,11 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     },
     metrics,
     async funding(market, range, options) {
-      const input = { ...contract(market), range };
+      const input = { ...historyContract(market), range };
       if (market.exchange !== 'bitget') return read('perpetual.funding', input, options?.signal);
       return collectBitgetPages(range, cursor => read('perpetual.fundingPage', { ...input, cursor }, options?.signal), options?.onProgress);
     },
-    price: (market, range, options) => read('perpetual.price', { ...contract(market), range }, options?.signal),
+    price: (market, range, options) => read('perpetual.price', { ...historyContract(market), range }, options?.signal),
     fundamentals: {
       async refresh(bases, options) {
         const rows = await read<FundamentalRow[]>('perpetual.fundamentals', { bases }, options?.signal);

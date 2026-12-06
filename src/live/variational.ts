@@ -290,14 +290,6 @@ function parseQtyLimits(rawQuote: Record<string, unknown>): { minQuantity: strin
   return { minQuantity, maxQuantity, quantityStep };
 }
 
-function maxQtyFraction(quantity: string): string {
-  // Variational indicative transport requires at most 12 integer and 8 fractional digits.
-  const trimmed = decimal(quantity, 'positive');
-  const dot = trimmed.indexOf('.');
-  if (dot < 0 || trimmed.length - dot - 1 <= 8) return trimmed;
-  return trimmed.slice(0, dot + 9).replace(/\.?0+$/, '') || '0';
-}
-
 export function variationalProbeQty(markPrice?: number): string {
   if (markPrice === undefined || !Number.isFinite(markPrice) || markPrice <= 0) return '1';
   if (markPrice >= 5000) return '0.01';
@@ -498,8 +490,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     signal: AbortSignal,
     allowCryptoFallback = false,
   ) {
-    const qty = maxQtyFraction(quantity);
-    if (!qty || isZero(qty)) throw new VenueError('not-sent', 'Variational 询价数量超出精度或为零');
+    const qty = amount(quantity, 'Variational 询价数量', 'positive');
+    if (!/^\d{1,12}(?:\.\d{1,8})?$/.test(qty)) throw new ShapeError('Variational 询价数量超出传输精度');
     const sendQuote = (targetSpec: VarIndicativeInstrument) => requestVariational('/quotes/indicative', creds.token, {
       fetcher,
       address: creds.rawAddress,

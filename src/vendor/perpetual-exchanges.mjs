@@ -44,6 +44,11 @@ function timestamp(value, unit = 'ms') {
   return unit === 's' ? n * 1000 : unit === 'us' ? Math.floor(n / 1000) : n;
 }
 
+function listingTime(value, now) {
+  const listedAt = timestamp(value);
+  return Number.isSafeInteger(listedAt) && listedAt >= Date.UTC(2000, 0, 1) && listedAt <= now ? { listedAt } : {};
+}
+
 export function normalizeUnderlying(rawBase, exchange = '') {
   const raw = String(rawBase ?? '');
   if (exchange === 'hyperliquid' && HL_SCALED.has(raw)) return { base: raw.slice(1).toUpperCase(), multiplier: 1000 };
@@ -236,7 +241,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         // https://docs.asterdex.com/trading/perpetuals/fees-and-specs/fees
         const asterRate = ['rwa', 'equity'].includes(identity.assetClass) ? 0.00009 : identity.assetClass === 'crypto' ? row.quoteAsset === 'USDT' ? 0.0004 : row.quoteAsset === 'USD1' ? 0.00005 : null : null;
         return market(exchangeId, row.symbol, row.baseAsset, row.quoteAsset, {
-          ...identity, ...delistingMetadata(exchangeId, row),
+          ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.onboardDate, now),
           ...(exchangeId === 'binance' ? { collateralCurrency: row.marginAsset, identitySource: `${identity.identitySource};underlyingType=${row.underlyingType ?? 'unknown'}`, identityVerified: row.underlyingType === 'COIN' && identity.assetClass === 'crypto' } : {}),
           ...(exchangeId === 'aster' ? takerMetadata(asterRate, 'aster-standard', now) : {}),
           // Binance fundingInfo lists adjusted intervals; unlisted contracts use 8h.
@@ -254,7 +259,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       if (page.length > BYBIT_CATALOG_PAGE_SIZE) throw new Error('Bybit: market page exceeds requested limit');
       rows.push(...page
         .filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && STABLE_QUOTES.has(row.quoteCoin) && row.settleCoin === row.quoteCoin)
-        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
+        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
       cursor = data.result.nextPageCursor ?? '';
       if (typeof cursor !== 'string' || cursor.length > 4096) throw new Error('Bybit: invalid pagination cursor');
       if (cursor && seen.has(cursor)) throw new Error('Bybit: repeated pagination cursor');
@@ -268,7 +273,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       .map(row => {
         const rawBase = row.ctValCcy || row.instId.split('-')[0], identity = classifyMarketIdentity(exchangeId, rawBase, row);
         const rate = identity.assetClass === 'crypto' && ['4', '5'].includes(String(row.groupId)) ? 0.0005 : null;
-        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(rate, 'okx-standard', now), crossexVerified: ['1', '2'].includes(String(row.instCategory)) && row.ruleType === 'normal' && row.ctValCcy === rawBase && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 });
+        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), crossexVerified: ['1', '2'].includes(String(row.instCategory)) && row.ruleType === 'normal' && row.ctValCcy === rawBase && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 });
       });
   } else if (exchangeId === 'bitget') {
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {

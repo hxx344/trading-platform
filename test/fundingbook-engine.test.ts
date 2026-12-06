@@ -12,6 +12,8 @@ import type { PaperBook } from '../src/fundingbook/paper.ts';
 import type { RoundView, StateView } from '../src/fundingbook/views.ts';
 import { openFundingBook } from '../src/service/fundingbook.ts';
 import { moduleReader } from './module-read-fixture.ts';
+import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
+import { normalizePerpetualPriceCandles } from '../src/vendor/perpetual-price-reader.mjs';
 
 const START = Date.UTC(2026, 0, 15, 12, 30);
 // 每条腿的年化资金费（多头付为正）：Lighter 的 BTC 明显高，其余接近；ETH 各所几乎一样（没有息差）。
@@ -237,6 +239,208 @@ test('一条腿读不到资金费时这条腿不参与，其余照常规划', as
   assert.ok(state.collect.errors.some(text => text.includes('lighter')));
   assert.match(state.legs.find(leg => leg.venue === 'lighter' && leg.base === 'BTC')!.note ?? '', /读取失败/);
   assert.equal(state.round!.accounts.find(account => account.id === 'lighter-1')!.positions.length, 0);
+});
+
+test('已上市合约的旧空段跨重启轮流回补，只撤下覆盖缺口的年化', async t => {
+  const h = harness(t), market = h.market.source, read = market.funding;
+  const today = Math.floor(START / DAY) * DAY, first = today - 14 * DAY, second = today - 8 * DAY;
+  const missing = new Set([first, second]), repairs = new Set<number>();
+  let partial = false;
+  market.funding = async (venue, symbol, range, signal) => {
+    const rows = await read(venue, symbol, range, signal);
+    if (venue !== 'bybit' || symbol !== 'BTCUSDT') return rows;
+    if (range.to - range.from <= DAY && (range.from === first || range.from === second)) repairs.add(range.from);
+    return rows.filter(row => !missing.has(Math.floor(row.time / DAY) * DAY) || (partial && row.time === first));
+  };
+  const settings = settingsFor({ bases: ['BTC'], shortDays: 3, longDays: 30, paperAuto: false });
+  h.engine.views.settings(settings);
+  await oneTick(h.engine);
+  const leg = (engine: FundingBookEngine) => engine.views.state().legs.find(row => row.venue === 'bybit')!;
+  assert.ok(Math.abs(leg(h.engine).shortApr! - APR.bybit!.BTC!) < 1e-10);
+  assert.equal(leg(h.engine).longApr, null);
+  h.engine.views.settings({ ...settings, shortDays: 9 });
+  await oneTick(h.engine);
+  assert.equal(leg(h.engine).shortApr, null);
+  assert.ok(h.engine.views.state().legs.find(row => row.venue === 'bitget')!.longApr);
+
+  h.engine.quiesce(); h.store.close();
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    missing.delete(second); partial = true; h.advance(11 * 60_000);
+    await oneTick(engine);
+    assert.deepEqual([...repairs].sort(), [first, second].sort());
+    assert.ok(leg(engine).shortApr); assert.equal(leg(engine).longApr, null);
+    assert.equal(store.funding('bybit:BTCUSDT', first - 1).filter(row => row.time < first + DAY).length, 1, '当天只补回一次，尚不能恢复长窗口');
+    assert.equal(store.funding('bybit:BTCUSDT', second - 1).filter(row => row.time < second + DAY).length, 3);
+    missing.clear(); h.advance(5 * 60_000);
+    await oneTick(engine);
+    assert.ok(Math.abs(leg(engine).longApr! - APR.bybit!.BTC!) < 1e-10);
+  } finally { store.close(); }
+});
+
+test('上市前的空历史不计为缺失；无法核实上市日时同样的空段保留待补', async t => {
+  const h = harness(t), source = h.market.source, quotes = source.quotes, funding = source.funding;
+  const listed = Math.floor(START / DAY) * DAY - 4 * DAY + HOUR;
+  source.quotes = () => quotes().map(q => ({ ...q, listedAt: q.exchange === 'bybit' ? listed : null }));
+  source.funding = async (...args) => (await funding(...args)).filter(row => row.time >= listed);
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], shortDays: 3, paperAuto: false }));
+  await oneTick(h.engine);
+  const legs = h.engine.views.state().legs, proven = legs.find(row => row.venue === 'bybit')!, unknown = legs.find(row => row.venue === 'bitget')!;
+  assert.ok(proven.shortApr && unknown.shortApr);
+  assert.ok(proven.longApr && proven.longApr < proven.shortApr);
+  assert.equal(unknown.longApr, null);
+});
+
+test('今日已改为每日结算，不能据此放过旧小时周期的半天空段', async t => {
+  const h = harness(t), market = h.market.source, read = market.funding, quotes = market.quotes;
+  const today = Math.floor(START / DAY) * DAY, changed = today - 4 * DAY, day = today - 8 * DAY;
+  let restored = false;
+  market.quotes = () => quotes().map(q => q.exchange === 'bybit' ? { ...q, fundingIntervalHours: 24, nextFundingAt: today + DAY } : q);
+  market.funding = async (venue, symbol, range, signal) => {
+    if (venue !== 'bybit') return read(venue, symbol, range, signal);
+    const rows = [];
+    for (let time = Math.ceil(range.from / HOUR) * HOUR; time <= range.to; time += HOUR) {
+      if (time >= changed && time % DAY !== 0) continue;
+      if (!restored && time >= day + 13 * HOUR && time < day + DAY) continue;
+      rows.push({ time, rate: 0.00001 });
+    }
+    return rows;
+  };
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], shortDays: 3, paperAuto: false }));
+  await oneTick(h.engine);
+  const leg = () => h.engine.views.state().legs.find(row => row.venue === 'bybit')!;
+  assert.ok(leg().shortApr); assert.equal(leg().longApr, null);
+  restored = true; h.advance(6 * 60_000); await oneTick(h.engine);
+  assert.ok(leg().longApr);
+  assert.equal(h.store.funding('bybit:BTCUSDT', day - 1).filter(row => row.time < day + DAY).length, 24);
+});
+
+for (const terms of ['公布周期', '历史周期']) test(`八小时结算按${terms}排除空闲时段，逾期空读能在两小时以外补入真实零费率`, async t => {
+  const h = harness(t), read = h.market.source.funding, due = Math.floor(START / DAY) * DAY + 16 * HOUR;
+  const quotes = h.market.source.quotes;
+  if (terms === '历史周期') h.market.source.quotes = () => quotes().map(q => q.exchange === 'bybit' ? { ...q, fundingIntervalHours: null } : q);
+  let published = false;
+  h.market.source.funding = async (venue, symbol, range, signal) => {
+    const rows = await read(venue, symbol, range, signal);
+    if (venue !== 'bybit' || symbol !== 'BTCUSDT') return rows;
+    return rows.flatMap(row => row.time === due ? (published && due + 3 <= range.to ? [{ time: due + 3, rate: 0 }] : []) : [row]);
+  };
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], paperAuto: false }));
+  await oneTick(h.engine);
+  const leg = () => h.engine.views.state().legs.find(row => row.venue === 'bybit')!;
+  const covered = h.store.coverage('funding:bybit:BTCUSDT')!.to!;
+  h.advance(11 * 60_000); await oneTick(h.engine);
+  assert.ok(h.store.coverage('funding:bybit:BTCUSDT')!.to! > covered);
+  assert.ok(leg().longApr);
+  for (let n = 0; n < 7; n++) { h.advance(HOUR); await oneTick(h.engine); }
+  assert.ok(h.now() - due > 2 * HOUR); assert.equal(leg().shortApr, null);
+  published = true; h.advance(11 * 60_000); await oneTick(h.engine);
+  assert.deepEqual(h.store.funding('bybit:BTCUSDT', due - 1).map(row => ({ ...row })), [{ time: due + 3, rate: 0 }]);
+  assert.ok(leg().longApr);
+});
+
+for (const change of ['同名倍率', '同名基础资产'] as const) test(`资金费库跨重启隔离${change}换代的小时价与回补进度`, async t => {
+  const h = harness(t), market = h.market.source, original = market.quotes;
+  let multiplier = 1, base = 'BTC', unavailable = false;
+  market.quotes = () => original().filter(q => q.exchange === 'bybit' && q.symbol === 'BTCUSDT').map(q => ({ ...q, multiplier, base }));
+  const rawCloses = (from: number, to: number, raw: string) => {
+    const rows = [];
+    for (let open = from; open < to; open += HOUR) rows.push([open, '1', '1', '1', raw]);
+    return rows;
+  };
+  // 原报价随合约包大小同比例变动时，两代折回每个基础单位的价格确实相同。
+  const range = { from: Math.floor(START / HOUR) * HOUR - HOUR, to: Math.floor(START / HOUR) * HOUR };
+  const units = (raw: string, multiple: number) => normalizePerpetualPriceCandles('bybit', rawCloses(range.from, range.to, raw),
+    { id: 'bybit:BTCUSDT', exchange: 'bybit', symbol: 'BTCUSDT', base, quoteCurrency: 'USDT', multiplier: multiple }, range, START)[0]!.close;
+  assert.deepEqual([units('100', 1), units('1000', 10), units('100', 10)], [100, 100, 10]);
+  market.price = async (exchange, symbol, range) => unavailable ? [] : normalizePerpetualPriceCandles(exchange, rawCloses(range.from, range.to, '100'),
+    { id: symbol, exchange, symbol, base, quoteCurrency: 'USDT', multiplier }, range, h.now());
+  h.engine.views.settings(settingsFor({ volDays: 8, paperAuto: false }));
+  await oneTick(h.engine);
+  assert.deepEqual(h.engine.views.state().risk!.bases, ['BTC']);
+  assert.deepEqual(new Set(h.store.prices('BTC', 0).map(row => row.close)), new Set([100]));
+  h.engine.quiesce(); h.store.close();
+  if (change === '同名倍率') multiplier = 10; else base = 'ETH';
+  h.advance(2 * HOUR);
+  const changedAt = h.now(), store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    const startupRisk = engine.views.state().risk!.bases;
+    await oneTick(engine);
+    assert.deepEqual({ startupRisk, closes: [...new Set(store.prices('BTC', 0).map(row => row.close))] }, { startupRisk: [], closes: [] });
+    assert.deepEqual(store.funding('bybit:BTCUSDT', 0), []);
+    unavailable = true; h.advance(2 * HOUR); await oneTick(engine);
+    assert.deepEqual(engine.views.state().risk!.bases, []);
+    engine.quiesce(); store.close();
+    const reopened = openFundingBookStore(h.file);
+    try {
+      const next = createFundingBookEngine({ store: reopened, source: () => market, now: h.now });
+      unavailable = false; h.advance(8 * DAY); await oneTick(next);
+      const points = reopened.prices(base, 0), risk = next.views.state().risk!;
+      assert.ok(points.length >= 169 && points.every(p => p.time > changedAt && p.close === 100 / multiplier));
+      assert.deepEqual([risk.bases, risk.vol], [[base], [0]]);
+      assert.ok(reopened.funding('bybit:BTCUSDT', 0).every(row => row.time >= changedAt));
+    } finally { reopened.close(); }
+  } finally { try { store.close(); } catch { /* reopened above */ } }
+});
+
+for (const legacy of ['首次升级', '回滚后再升级']) test(`旧库的匿名历史在${legacy}时重新采集，保留参数、持仓与历史轮次`, async t => {
+  const h = harness(t), market = h.market.source, price = market.price;
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], volDays: 7 }));
+  await oneTick(h.engine);
+  const saved = h.engine.views.state();
+  assert.ok(saved.book!.accounts.some(account => account.positions.length));
+  h.engine.quiesce(); h.store.close();
+  const db = new DatabaseSync(h.file);
+  try {
+    if (legacy === '首次升级') db.exec('DROP TABLE funding_gaps; DROP TABLE history_contracts; DROP TABLE price_sources');
+    db.exec(`INSERT INTO coverage SELECT substr(key, 9), from_ms, to_ms, error, retry_at FROM coverage WHERE key GLOB 'history:*';
+      UPDATE prices SET close=999; UPDATE funding SET rate=0.5`);
+    if (legacy === '首次升级') db.exec("DELETE FROM coverage WHERE key GLOB 'history:*'");
+  } finally { db.close(); }
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    const before = store.book(), bound = h.now();
+    assert.deepEqual(engine.views.state().risk!.bases, []);
+    market.price = async () => [];
+    await oneTick(engine);
+    h.advance(3 * HOUR); await oneTick(engine);
+    assert.deepEqual(store.prices('BTC', 0), []);
+    assert.ok(store.funding('bybit:BTCUSDT', 0).every(row => row.time >= bound && row.rate !== 0.5));
+    assert.equal(engine.views.state().round, null);
+    assert.deepEqual(store.book(), before);
+    assert.deepEqual(engine.views.state().settings, saved.settings);
+    assert.deepEqual(engine.views.round(saved.round!.id), saved.round);
+    market.price = price; h.advance(10 * DAY); await oneTick(engine);
+    if (!engine.views.state().round) {
+      assert.match(engine.views.state().roundError ?? '', /结算区间待回补/);
+      h.advance(5 * 60_000); await oneTick(engine);
+    }
+    const ready = engine.views.state();
+    assert.deepEqual(ready.risk!.bases, ['BTC']);
+    assert.ok(ready.round && ready.round.id > saved.round!.id, ready.roundError ?? '等待新轮次');
+    assert.ok(store.prices('BTC', 0).every(row => row.time > bound && row.close !== 999));
+    assert.deepEqual(engine.views.round(saved.round!.id), saved.round);
+  } finally { store.close(); }
+});
+
+test('同一基础资产更换参考场所时，缺少新小时线不能沿用旧价格，恢复后只用新场所', async t => {
+  const h = harness(t), market = h.market.source, quotes = market.quotes;
+  let bybit = true, missing = false;
+  market.quotes = () => quotes().filter(q => q.base === 'BTC' && (bybit || q.exchange !== 'bybit'));
+  market.price = async (venue, _symbol, range) => missing ? [] : closes('BTC', range.from, range.to).map(row => ({ time: row.time, close: venue === 'bybit' ? 80 : 100 }));
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], volDays: 7, paperAuto: false }));
+  await oneTick(h.engine);
+  assert.deepEqual([...new Set(h.store.prices('BTC', 0).map(row => row.close))], [80]);
+  bybit = false; missing = true;
+  assert.deepEqual(h.engine.views.state().risk!.bases, []);
+  await oneTick(h.engine);
+  assert.deepEqual(h.store.prices('BTC', 0), []);
+  missing = false; h.advance(6 * 60_000); await oneTick(h.engine);
+  assert.deepEqual([...new Set(h.store.prices('BTC', 0).map(row => row.close))], [100]);
+  assert.deepEqual(h.engine.views.state().risk!.vol, [0]);
 });
 
 test('监控停止后不再读取；删掉仍有资金的账户被拒绝；重置清空模拟盘与规划', async t => {
@@ -629,6 +833,10 @@ test('同场所的两账户持有不同 BTC 合约，按各自原合约估值、
     source.quotes = () => {
       const quotes = initialQuotes(), btc = quotes.find(q => q.exchange === 'bybit' && q.base === 'BTC')!;
       return [...quotes, { ...btc, symbol: 'BTC-PERP-B', mark: 120 }, ...(firstVisible ? [{ ...btc, symbol: 'BTC-PERP-A', mark: 80 }] : [])];
+    };
+    source.contract = (exchange, symbol) => {
+      const row = initialQuotes().find(q => q.exchange === exchange && (q.symbol === symbol || (q.base === 'BTC' && symbol.startsWith('BTC-PERP-'))));
+      return row ? { identity: perpetualPriceIdentity({ ...row, symbol }), base: row.base, fundingIntervalHours: row.fundingIntervalHours, listedAt: null } : null;
     };
     source.funding = async (venue, symbol, range, signal) => {
       if (!symbol.startsWith('BTC-PERP-')) return originalFunding(venue, symbol, range, signal);

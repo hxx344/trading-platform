@@ -50,3 +50,21 @@ test('Binance 资金费附表超限时保留有效合约，资金费周期保持
     : Response.json({ symbols: [listing] }) });
   assert.deepEqual(markets.map(({ symbol, fundingIntervalHours }) => [symbol, fundingIntervalHours]), [['BTCUSDT', null]]);
 });
+
+test('合约目录只采信以毫秒表示、已经发生的上市时间', async () => {
+  const listed = Date.UTC(2025, 0, 1), now = listed + 86_400_000;
+  const binance = { symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', marginAsset: 'USDT', status: 'TRADING', contractType: 'PERPETUAL' };
+  const bybit = { symbol: 'BTCUSDT', baseCoin: 'BTC', contractType: 'LinearPerpetual', status: 'Trading', quoteCoin: 'USDT', settleCoin: 'USDT' };
+  const okx = { instId: 'BTC-USDT-SWAP', instType: 'SWAP', state: 'live', ctType: 'linear', settleCcy: 'USDT' };
+  for (const [input, expected] of [[String(listed), listed], [listed / 1000, undefined], [now + 1, undefined], [null, undefined]]) {
+    for (const venue of ['binance', 'aster', 'bybit', 'okx']) {
+      const fetchImpl = async url => {
+        if (venue === 'okx') return Response.json({ data: [{ ...okx, listTime: input }] });
+        if (venue === 'bybit') return Response.json({ result: { list: [{ ...bybit, launchTime: input }] } });
+        return Response.json(url.endsWith('/fundingInfo') ? [] : { symbols: [{ ...binance, onboardDate: input }] });
+      };
+      const [market] = await discoverMarkets(venue, { fetchImpl, now });
+      assert.equal(market.listedAt, expected, venue);
+    }
+  }
+});

@@ -1,6 +1,6 @@
 // 阶段 1 快速下单管线专项测试（fast EIP-712 对拍与基准、单次 saveLiveIntent 与 #9 回滚、dirty 重扫、WAL checkpointPassive、history-worker 与 lead-runtime-worker）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,6 +21,7 @@ import { createVarLighterEngine, SETTINGS_KEY, VarLighterError } from '../src/va
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import type { OrderOutcome, VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, prepareSampleAfterAt } from '../src/varlighter/store.ts';
+import { checkpointFile } from '../src/varlighter/checkpoint-worker.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
@@ -250,6 +251,54 @@ test('store.ts：prepareSampleAfterAt（含新旧两表）与 WAL checkpointPass
   assert.equal(typeof cp.busy, 'number');
   assert.equal(typeof cp.log, 'number');
   assert.equal(typeof cp.checkpointed, 'number');
+});
+
+test('文件库 PASSIVE 后台检查点保留在读快照，解除读锁后补齐，路径失效不新建库', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-wal-')), file = path.join(dir, '历史 #1.sqlite');
+  const store = openVarLighterStore(file), reader = new DatabaseSync(file, { readOnly: true });
+  t.after(() => { reader.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const key = 'var:NVDA|rh:NVDA';
+  store.addSamples([makeSample(key, T0, 100, 100)]);
+  reader.exec('BEGIN');
+  const count = () => reader.prepare('SELECT COUNT(*) AS n FROM leg_samples').get()!.n;
+  assert.equal(count(), 1);
+  store.addSamples([makeSample(key, T0 + 1000, 102, 100)]);
+  const held = await store.checkpointInBackground();
+  assert.ok(held.log > held.checkpointed && held.checkpointed >= 0, JSON.stringify(held));
+  assert.equal(count(), 1);
+  reader.exec('COMMIT');
+  const next = await store.checkpointInBackground();
+  assert.equal(next.busy, 0); assert.equal(next.checkpointed, next.log); assert.equal(count(), 2);
+  const missing = path.join(dir, 'missing.sqlite');
+  await assert.rejects(checkpointFile(missing), /unable to open database file/);
+  assert.equal(existsSync(missing), false);
+});
+
+test('主循环检查点失败下周期再试，在途去重，停服等它退出', async t => {
+  const store = openVarLighterStore(':memory:');
+  let now = T0, stopped = false, release!: () => void, attempts = 0;
+  const log: string[] = [], waiters = new Set<() => void>();
+  const next = async () => { for (const f of [...waiters]) { waiters.delete(f); f(); } await new Promise(resolve => setImmediate(resolve)); };
+  t.mock.method(store, 'checkpointInBackground', async () => {
+    if (++attempts === 1) throw Error('临时忙');
+    await new Promise<void>(r => { release = r; });
+    return { busy: 0, log: 1, checkpointed: 1, sqliteMs: 0 };
+  });
+  const engine = createVarLighterEngine({ store, now: () => now, log: line => log.push(line),
+    connect: () => { throw Error('未配置场所'); }, fetchImpl: async () => Response.json({ listings: [], code: 200, order_book_details: [] }) });
+  const running = engine.loop({ stopped: () => stopped, pause: () => new Promise(resolve => waiters.add(resolve)) });
+  let done = false;
+  void running.then(() => { done = true; });
+  try {
+    now += 30_000; await next();
+    assert.equal(attempts, 1); assert.ok(log.some(s => s.includes('临时忙')));
+    now += 30_000; await next();
+    now += 30_000; await next();
+    assert.equal(attempts, 2);
+    stopped = true; await next();
+    assert.equal(done, false);
+  } finally { stopped = true; release?.(); await next(); await running; engine.close(); }
+  assert.equal(done, true);
 });
 
 test('history-worker.ts：真实临时库下 loop 运行期间 symbolAsync 走只读工作线程并与同步结果一致（含并发去重）', async t => {

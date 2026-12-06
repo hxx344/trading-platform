@@ -59,6 +59,12 @@ const log = line => { if (logs.length < 50) logs.push(line); };
 let peakRss = 0, maxPending = 0, tick, lead, engine, loop, privateStream, stopping = false, now = base, ackWait = 0, stall = 0, unexpectedTradeCalls = 0;
 const waiting = new Set(), wake = () => { for (const f of [...waiting]) { waiting.delete(f); f(); } };
 const sampling = monitorEventLoopDelay({ resolution: 5 });
+const blocking = [], pauses = [];
+let heartbeat, previousBeat;
+function observeBlocking(name, start) {
+  const end = performance.now();
+  if (end - start >= 20) blocking.push({ name, start, end });
+}
 const resources = () => {
   peakRss = Math.max(peakRss, process.memoryUsage.rss());
   for (const [key, db] of Object.entries({ main: file, lead: leadFile, ticks: tickFile })) {
@@ -66,7 +72,9 @@ const resources = () => {
   }
 };
 function recordStat() {
+  const at = performance.now();
   const r = engine.views.state().sources.record;
+  observeBlocking('state', at);
   maxPending = Math.max(maxPending, r.pending);
   assert.ok(r.pending < TICK_MAX_PENDING && !r.error && !r.full, JSON.stringify(r));
   return r;
@@ -175,11 +183,25 @@ try {
       return data;
     };
   }
-  const checkpoint = store.checkpointPassive;
-  store.checkpointPassive = () => {
-    const t = performance.now(), info = checkpoint();
-    checkpoints.push({ ...info, ms: round(performance.now() - t) }); return info;
-  };
+  let pendingCheckpoint;
+  if (store.checkpointInBackground) {
+    const checkpoint = store.checkpointInBackground;
+    store.checkpointInBackground = () => {
+      const t = performance.now();
+      pendingCheckpoint = checkpoint().then(info => {
+        checkpoints.push({ ...info, ms: round(performance.now() - t) }); return info;
+      });
+      return pendingCheckpoint;
+    };
+  } else {
+    // 同一脚本可在同步检查点版本上对照。
+    const checkpoint = store.checkpointPassive;
+    store.checkpointPassive = () => {
+      const t = performance.now(), info = checkpoint();
+      observeBlocking('wal', t);
+      checkpoints.push({ ...info, ms: round(performance.now() - t) }); return info;
+    };
+  }
   const sockets = new Map(), ackBegins = new Map(), trail = heldScalp(dir, store, base, () => now, Boolean(cadence));
   const warmScans = [], baselineScan = store.baselineScan;
   store.baselineScan = (...args) => {
@@ -250,7 +272,7 @@ try {
   refreshBooks();
   loop = engine.loop({ stopped: () => stopping, pause: () => new Promise(resolve => waiting.add(resolve)) });
   await Promise.all([lead.ready, tick.ready]);
-  trail.pulse(engine, cadence ? -1 : 0);
+  trail.pulse(engine, -1);
   lead.worker.postMessage({ type: 'markets', markets });
   await Promise.all([lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
   const views = varLighterViews({ engine }), leadBefore = await lead.resources(), tickBefore = await tick.resources();
@@ -261,7 +283,14 @@ try {
   const beforeChecks = engine.views.state().sources.push.checks;
   const threadCpu = process.threadCpuUsage(), processCpu = process.cpuUsage(), elu = performance.eventLoopUtilization();
   let holdPeak = 0;
-  sampling.enable(); resources(); await delay(10);
+  sampling.enable(); resources();
+  previousBeat = performance.now();
+  heartbeat = setInterval(() => {
+    const t = performance.now(), elapsed = t - previousBeat;
+    if (elapsed >= 100) pauses.push({ ms: round(elapsed), spans: blocking.filter(s => s.start < t && s.end > previousBeat).map(s => [s.name, round(s.end - s.start)]) });
+    previousBeat = t;
+  }, 10);
+  await delay(10);
   const socket = sockets.get('lighter');
   const bursts = [true, false].map(add => Array.from({ length: aCount }, (_, i) => JSON.stringify({
     type: 'update/order_book', channel: 'order_book:' + (i + 1), order_book: { bids: [{ price: '99.995', size: add ? '100' : '0' }], asks: [] } })));
@@ -281,10 +310,11 @@ try {
     for (const msg of bursts[index % 2]) {
       const at = performance.now(); socket.push(msg); handlersMs.push(performance.now() - at);
     }
+    observeBlocking('push', start);
     burstMs.push(await queued);
   }
   now += expireAfter;
-  if (cadence) trail.pulse(engine, 0);
+  trail.pulse(engine, 0);
   refreshStats();
   refreshBooks();
   orderIds.push(20_000);
@@ -341,6 +371,7 @@ try {
   while (recordStat().pending && performance.now() < until) { wake(); await delay(20); }
   const recorder = recordStat();
   assert.equal(recorder.pending, 0); assert.equal(recorder.dropped, 0); assert.ok(recorder.written > 0);
+  await pendingCheckpoint;
   assert.ok(checkpoints.length && checkpoints.every(c => c.busy === 0));
   lead.worker.postMessage({ type: 'markets', markets });
   await lead.rpc('view', { compact: true, fetchCatalog: false });
@@ -356,7 +387,8 @@ try {
     FROM ticks JOIN legs ON legs.id=ticks.leg WHERE key='binance:NVDAUSDT' AND k>=? WINDOW w AS (ORDER BY k))
     SELECT count(*) AS n FROM observed WHERE bid=b AND ask=a AND bid_qty<>q`, base * TICK_SEQ)[0].n;
   assert.ok(qtyOnly > 0);
-  resources(); sampling.disable();
+  await delay(12);
+  resources(); sampling.disable(); clearInterval(heartbeat);
   const mainCpu = process.threadCpuUsage(threadCpu), totalCpu = process.cpuUsage(processCpu);
   const [leadEnd, tickEnd, leadWrites, tickWrites] = await Promise.all([lead.resources(), tick.resources(), lead.call({ type: 'metrics' }), tick.call({ type: 'metrics' })]);
   const forWorker = (before, end, writes) => ({ cpuMs: round(end.cpuMs - before.cpuMs), activeMs: round(end.loop.active - before.loop.active),
@@ -399,10 +431,10 @@ try {
     orders: { count: orderIds.length, totalFilled: confirmations.totalFilled, restLookups: confirmations.lookups, confirmMs: dist(confirmations.confirmed), scheduledFrameLagMs: dist(confirmations.waits),
       wsWaitMs: dist(confirmations.wsWaits), wsBudgetMs: confirmations.waitBudgetMs },
     ackMs, maxPending, slowWindowPending: holdPeak, dropped: recorder.dropped, written: recorder.written, walBytes: wal, dbBytes: dbSizes, checkpoints: walCheckpoints,
-    recovery, qtyOnly, baselineWarmMs: dist(warmScans), extra, overBudget: Math.max(...burstMs) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs }));
-  if (Math.max(...burstMs) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs) process.exitCode = 1;
+    recovery, qtyOnly, baselineWarmMs: dist(warmScans), pauses, extra, overBudget: Math.max(...burstMs, sampling.max / 1e6) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs }));
+  if (Math.max(...burstMs, sampling.max / 1e6) >= budgetMs || Math.max(...confirmations.wsWaits) >= confirmations.waitBudgetMs) process.exitCode = 1;
 } finally {
-  sampling.disable(); stopping = true; wake(); privateStream?.close();
+  sampling.disable(); clearInterval(heartbeat); stopping = true; wake(); privateStream?.close();
   if (loop) await loop;
   if (engine) engine.close(); else store.close();
   if (lead) { await lead.worker.terminate(); }

@@ -48,6 +48,13 @@ CREATE INDEX IF NOT EXISTS idx_oracle_rounds_updated ON oracle_rounds(updated_at
 CREATE TABLE IF NOT EXISTS oracle_coverage (
   phase TEXT PRIMARY KEY, low TEXT NOT NULL, high TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS oracle_scan (
+  phase TEXT PRIMARY KEY, low TEXT NOT NULL, high TEXT NOT NULL, next_work TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS oracle_retry (
+  phase TEXT NOT NULL, round TEXT NOT NULL, UNIQUE(phase, round)
+);
+CREATE INDEX IF NOT EXISTS idx_oracle_retry_phase ON oracle_retry(phase);
 CREATE TABLE IF NOT EXISTS apyx_samples (
   bucket_at INTEGER PRIMARY KEY,
   capped_cr REAL,
@@ -101,14 +108,17 @@ export interface ApyxStore extends ApyxAlertPersistence {
   recordSample(sample: Omit<ApyxSamplePoint, 'at'>, at: number): boolean;
   upsertOracleRounds(rounds: readonly ApyxOracleRoundPoint[]): number;
   hasOracleRound(roundId: string): boolean;
-  oracleCoverage(phase: string): OracleCoverage | null;
-  saveOracleCoverage(phase: string, coverage: OracleCoverage): boolean;
+  oracleScan(phase: string): OracleScan | null;
+  oracleRetries(phase: string, target: bigint, limit: number): bigint[] | null;
+  checkpointOracleScan(phase: string, scan: OracleScan, attempted: readonly bigint[], missing: readonly bigint[]): boolean;
   status(backfillState?: ApyxStorageStatus['backfillState']): ApyxStorageStatus;
   history(range: ApyxHistoryRange, now: number, backfillState?: ApyxStorageStatus['backfillState']): ApyxHistoryView;
   close(): void;
 }
 
-export interface OracleCoverage { low: bigint; high: bigint }
+export interface OracleScan { low: bigint; high: bigint; next: 'newer' | 'retry' | 'older' }
+// phase 内的 uint64 编号可能超出 SQLite 有符号整数；等长十进制文本可按当前 head 过滤。
+const roundKey = (n: bigint) => n.toString().padStart(20, '0');
 
 export function apyxBucketFloor(at: number): number {
   return Math.floor(at / APYX_SAMPLE_STEP_MS) * APYX_SAMPLE_STEP_MS;
@@ -213,7 +223,11 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     insertRound: SqlStmt;
     hasRound: SqlStmt;
     readCoverage: SqlStmt;
-    saveCoverage: SqlStmt;
+    readScan: SqlStmt;
+    saveScan: SqlStmt;
+    nextRetries: SqlStmt;
+    removeRetry: SqlStmt;
+    addRetry: SqlStmt;
     samplesRange: SqlStmt;
     samplesAll: SqlStmt;
     roundsRange: SqlStmt;
@@ -244,7 +258,8 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   const memSamples = new Map<number, ApyxSamplePoint>();
   const memRounds = new Map<string, ApyxOracleRoundPoint>();
   let memOldestOracleAt: number | null = null, memLatestOracleAt: number | null = null;
-  const memCoverage = new Map<string, OracleCoverage>();
+  const memScans = new Map<string, OracleScan>();
+  const memRetries = new Map<string, Set<bigint>>();
   let memAlertConfig: ApyxAlertConfigRecord = {
     revision: 0,
     config: { ...DEFAULT_APYX_ALERT_CONFIG },
@@ -299,7 +314,11 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         insertRound: conn.prepare('INSERT OR IGNORE INTO oracle_rounds (round_id, updated_at, cr) VALUES (?, ?, ?)'),
         hasRound: conn.prepare('SELECT 1 FROM oracle_rounds WHERE round_id=?'),
         readCoverage: conn.prepare('SELECT low, high FROM oracle_coverage WHERE phase=?'),
-        saveCoverage: conn.prepare('INSERT OR REPLACE INTO oracle_coverage(phase,low,high) VALUES(?,?,?)'),
+        readScan: conn.prepare('SELECT low, high, next_work FROM oracle_scan WHERE phase=?'),
+        saveScan: conn.prepare('INSERT OR REPLACE INTO oracle_scan(phase,low,high,next_work) VALUES(?,?,?,?)'),
+        nextRetries: conn.prepare('SELECT round FROM oracle_retry WHERE phase=? AND round<=? ORDER BY rowid LIMIT ?'),
+        removeRetry: conn.prepare('DELETE FROM oracle_retry WHERE phase=? AND round=?'),
+        addRetry: conn.prepare('INSERT OR REPLACE INTO oracle_retry(phase,round) VALUES(?,?)'),
         samplesRange: conn.prepare('SELECT * FROM apyx_samples WHERE bucket_at >= ? AND bucket_at <= ? ORDER BY bucket_at ASC'),
         samplesAll: conn.prepare('SELECT * FROM apyx_samples ORDER BY bucket_at ASC'),
         roundsRange: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC'),
@@ -495,23 +514,52 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       return memRounds.has(roundId);
     },
 
-    oracleCoverage(phase) {
+    oracleScan(phase) {
       if (stmts) {
         try {
-          const row = stmts.readCoverage.get(phase);
-          return row ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)) } : null;
+          // 旧版两端间每个编号都已证实，可直接作为没有空洞的扫描起点。
+          const row = stmts.readScan.get(phase) ?? stmts.readCoverage.get(phase);
+          return row ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)), next: (row.next_work ?? 'newer') as OracleScan['next'] } : null;
         } catch (error) { degrade('读取回填进度', error); }
       }
-      return memCoverage.get(phase) ?? null;
+      return memScans.get(phase) ?? null;
     },
 
-    saveOracleCoverage(phase, coverage) {
-      if (closed || degraded) return false;
+    oracleRetries(phase, target, limit) {
       if (stmts) {
-        try { stmts.saveCoverage.run(phase, String(coverage.low), String(coverage.high)); }
-        catch (error) { degrade('保存回填进度', error); return false; }
+        try { return stmts.nextRetries.all(phase, roundKey(target), limit).map(row => BigInt(String(row.round))); }
+        catch (error) { degrade('读取待补轮次', error); }
+      }
+      if (closed || degraded) return null;
+      const rows: bigint[] = [];
+      for (const n of memRetries.get(phase) ?? []) {
+        if (rows.length >= limit) break;
+        if (n <= target) rows.push(n);
+      }
+      return rows;
+    },
+
+    checkpointOracleScan(phase, scan, attempted, missing) {
+      if (closed || degraded) return false;
+      if (filePath) {
+        const conn = openDb();
+        if (!conn || !stmts) return false;
+        try {
+          conn.exec('BEGIN');
+          for (const n of attempted) stmts.removeRetry.run(phase, roundKey(n));
+          for (const n of missing) stmts.addRetry.run(phase, roundKey(n));
+          stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
+          conn.exec('COMMIT');
+        } catch (error) {
+          try { conn.exec('ROLLBACK'); } catch { /* 连接可能已失效 */ }
+          degrade('保存回填进度', error); return false;
+        }
       } else {
-        memCoverage.set(phase, coverage);
+        const retry = memRetries.get(phase) ?? new Set<bigint>();
+        for (const n of attempted) retry.delete(n);
+        for (const n of missing) retry.add(n);
+        memRetries.set(phase, retry);
+        memScans.set(phase, scan);
       }
       return true;
     },

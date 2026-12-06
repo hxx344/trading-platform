@@ -619,6 +619,45 @@ test('历史 RPC 挂起时定时采集仍可更新快照；停机中止后没有
   feed.close();
 });
 
+test('一轮采集跨扫描分段时只查一次长期空洞，另一批 RPC 继续补更早历史', async () => {
+  const base = 1n << 64n;
+  const store = createApyxStore();
+  const point = (id: bigint) => ({ roundId: String(id), at: 1_000, cr: 1 });
+  store.upsertOracleRounds(Array.from({ length: 60 }, (_, i) => BigInt(i + 1))
+    .filter(n => n !== 58n && n !== 3n).map(n => point(base + n)));
+  const client = createApyxRpcClient({ urls: ['https://fixture.invalid'], fetchImpl: async () =>
+    Response.json({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ crRoundId: base + 60n }) }) });
+  const reads: bigint[] = [];
+  let recovered = false;
+  const feed = createApyxFeed({
+    store, activePollMs: 0, backfillScanBudget: 4, maxBackfillBatches: 2, backfillBatchSize: 1, backfillPauseMs: 0,
+    rpc: { fetchOnchainSnapshot: client.fetchOnchainSnapshot, async fetchOracleRoundsBatch(ids) {
+      reads.push(...ids.map(id => id - base));
+      return ids.filter(id => recovered || id !== base + 58n).map(point);
+    } },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], detail: 'fixture', error: null }; } },
+    strc: { async fetchComparison() { return { ok: true, comparison: empty.strc, detail: 'fixture', error: null }; } },
+  });
+  const empty = feed.view({ touch: false });
+  const loop = feed.loop({ stopped: () => false, async pause() {} });
+  async function waitFor(state: 'partial' | 'done') {
+    const start = performance.now();
+    while (feed.view({ touch: false }).storage.backfillState !== state) {
+      assert.ok(performance.now() - start < 5_000, `等待 ${state} 超时`);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+  try {
+    await waitFor('partial');
+    assert.deepEqual(reads, [58n, 3n]);
+    assert.equal(store.status().oracleRounds, 59);
+    recovered = true; feed.wake();
+    await waitFor('done');
+    assert.deepEqual(reads, [58n, 3n, 58n]);
+    assert.equal(store.status().oracleRounds, 60);
+  } finally { feed.shutdown(); await loop; feed.close(); store.close(); }
+});
+
 test('P1-2：Chainlink 回填超批、中断与空批不误标 done，续做完整补齐到 aggRoundId=1', async () => {
   const t = 1_775_386_000_000;
   const dir = mkdtempSync(join(tmpdir(), 'apyx-backfill-'));

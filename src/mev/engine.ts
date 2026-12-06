@@ -149,6 +149,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       if (row > 0) checkingWallet = checkWalletHistory();
     } else if (scope.checking) checkingWallet = checkWalletHistory();
   }
+  store.recoverUnprovenLosses();
   let { tail: consecutiveReverts, peak: longestReverts } = store.revertRuns();
   let verifyFailures = 0;
   let pendingVerification: { command: number; result: Promise<boolean> } | null = null;
@@ -333,11 +334,14 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     + `（${cycle.hops.map(hop => factoryLabel(hop.pool.factory)).join('、')}）`;
 
   async function settle(at: number): Promise<void> {
-    if (checkingWallet) checkingWallet = checkWalletHistory();
+    if (checkingWallet) {
+      checkingWallet = checkWalletHistory();
+      store.recoverUnprovenLosses();
+    }
     const result = await settleOpen(rpc, store, operator, at);
     account = result.account;
     if (result.checkedLegacy || result.settled.length) ({ tail: consecutiveReverts, peak: longestReverts } = store.revertRuns());
-    if (result.fault) { fault = result.fault; persist('fault', fault); halt(result.fault); }
+    if (result.fault) { fault = result.fault; halt(result.fault); }
     if (live && longestReverts >= settings.maxConsecutiveReverts) {
       const reason = `连续 ${longestReverts} 笔上链回滚`;
       persist('revertHalt', reason); halt(reason);
@@ -382,7 +386,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
     if (at - block.seenAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
     // 成功且费用齐全的规范链回执可以继续到下一 nonce；最终确认前仍核对其哈希并保留全额预算。
-    const included = new Set(open.filter(tx => tx.receiptStatus === 'success' && tx.feeWei !== null && tx.nonce < account!.nonce).map(tx => tx.nonce));
+    const included = new Set(open.filter(tx => tx.receiptStatus === 'success' && tx.feeWei !== null && !tx.missingChecks && tx.nonce < account!.nonce).map(tx => tx.nonce));
     const outstanding = open.filter(tx => !included.has(tx.nonce));
     if (outstanding.some(tx => tx.status !== 'expired')) return record('blocked', '上一笔交易还没有结论');
     if (outstanding.some(tx => tx.nonce < account!.nonce)) return record('blocked', '有 nonce 对不上的未结清交易，等待核对');

@@ -74,6 +74,7 @@ export function createFakeChain(options: FakeChainOptions) {
     /** 发送的处理方式：accept 收下；reject 报 nonce 错误；reject-definite 明确拒收；drop 传输失败。 */
     send: 'accept' as 'accept' | 'reject' | 'reject-definite' | 'drop',
     sent: [] as { raw: string; hash: string }[],
+    transactions: new Map<string, { hash: string; from: string; nonce: string; blockNumber: string; blockHash: string }>(),
     receipts: new Map<string, FakeReceipt>(),
     calls: [] as string[],
     profit: options.profit ?? (() => null),
@@ -84,6 +85,7 @@ export function createFakeChain(options: FakeChainOptions) {
   const hashAt = (block: number): string => state.blockHashes.get(block) ?? '0x' + block.toString(16).padStart(64, '0');
   /** 让一笔已发送的交易在当前区块上链，占用它的 nonce。 */
   function mine(hash: string, status: 'success' | 'reverted', detail: Partial<Omit<FakeReceipt, 'status' | 'block'>> = {}): void {
+    state.transactions.set(hash, { hash, from: operator, nonce: toQuantity(state.nonce), blockNumber: toQuantity(state.block), blockHash: hashAt(state.block) });
     state.receipts.set(hash, { status, block: state.block, blockHash: hashAt(state.block), gasUsed: 400_000n, gasPrice: state.baseFee + 1_000_000n, l1Fee: 2_000_000_000n, profit: 0n, ...detail });
     state.nonce++;
   }
@@ -174,9 +176,22 @@ export function createFakeChain(options: FakeChainOptions) {
       case 'eth_getBlockByNumber': {
         const tag = params[0];
         const block = tag === 'finalized' ? state.finalized ?? state.block : tag === 'latest' ? state.block : Number(BigInt(String(tag)));
-        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), timestamp: toQuantity(state.timestamp - (state.block - block) * 2), baseFeePerGas: toQuantity(state.baseFee) } };
+        const transactions = [...state.transactions.values()].filter(tx => tx.blockHash === hashAt(block));
+        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), timestamp: toQuantity(state.timestamp - (state.block - block) * 2),
+          baseFeePerGas: toQuantity(state.baseFee), transactions: params[1] ? transactions : transactions.map(tx => tx.hash) } };
       }
-      case 'eth_getTransactionCount': return { result: toQuantity(params[1] === 'latest' ? state.nonce : state.finalizedNonce ?? state.nonce) };
+      case 'eth_getTransactionCount': {
+        if (params[1] === 'latest') return { result: toQuantity(state.nonce) };
+        const block = Number(BigInt(String(params[1])));
+        if (block === (state.finalized ?? state.block)) return { result: toQuantity(state.finalizedNonce ?? state.nonce) };
+        let count = 0;
+        for (const tx of state.transactions.values()) {
+          const height = Number(BigInt(tx.blockNumber));
+          if (height <= block && tx.blockHash === hashAt(height)) count = Math.max(count, Number(BigInt(tx.nonce)) + 1);
+        }
+        return { result: toQuantity(count) };
+      }
+      case 'eth_getTransactionByHash': return { result: state.transactions.get(String(params[0])) ?? null };
       case 'eth_getBalance': return { result: toQuantity(state.balance) };
       case 'eth_getTransactionReceipt': return { result: receipt(String(params[0])) };
       case 'eth_call': return call(params);

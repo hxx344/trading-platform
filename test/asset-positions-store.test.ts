@@ -29,7 +29,7 @@ import type { HubPositions, Position, PositionCycle } from '../src/asset/positio
 import type { HubFills, ReadFill } from '../src/asset/fills-types.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
-import { moduleReader } from './module-read-fixture.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
 
 const NOW = Date.parse('2026-11-10T04:00:00Z');
 const KEY = 'binance-key-B1N4', SECRET = 'binance-secret-0001';
@@ -83,7 +83,7 @@ function world(t: TestContext, options: Omit<AssetStoreOptions, 'now'> = {}, { i
   };
   const latestDaily = () => read(database => JSON.parse(database.prepare("SELECT data FROM snapshots WHERE date GLOB '[0-9]*' ORDER BY date DESC LIMIT 1").get<{ data: string }>()!.data) as Record<string, unknown>);
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  return { root, file, dataDir, from, store, clock, urls, fillRows, historyCount, positionRows, seedHistory, latestDaily };
+  return { root, file, dataDir, from, store, clock, urls, read, fillRows, historyCount, positionRows, seedHistory, latestDaily };
 }
 async function idle(store: AssetStore, rounds = 20) { for (let i = 0; i < rounds; i++) await settle(); void store; }
 
@@ -92,6 +92,8 @@ const okxSources = { ...sources, syncOkx: async () => ({ total: 10, details: [],
 
 test('资产持仓令牌只触发许可的 OKX 读取，冷刷共享一次，热读和拒绝不增加请求', { timeout: 10_000 }, async t => {
   const calls: string[] = [], started = deferred(), resume = deferred(), symbol = 'BTC-USDT-SWAP', original = 'fixture-okx-position-731';
+  const historyStarted = deferred(), historyResume = deferred(), billsRead = deferred(), fillId = '978512304601', billId = '978512304602';
+  t.after(() => { resume.resolve(); historyResume.resolve(); });
   const fetcher: typeof fetch = async (input, init) => {
     const u = new URL(String(input));
     const key = (init?.method ?? 'GET') + ' ' + u.pathname + (u.searchParams.has('instType') ? ' ' + u.searchParams.get('instType') : '');
@@ -105,16 +107,27 @@ test('资产持仓令牌只触发许可的 OKX 读取，冷刷共享一次，热
         return answer([{ instId: symbol, instType: 'SWAP', pos: '-3', posSide: 'net', posId: original, mgnMode: 'cross', avgPx: '70500', markPx: '71000', uTime: String(NOW) }]);
       case 'GET /api/v5/public/instruments SWAP':
         return answer([{ instId: symbol, instType: 'SWAP', uly: 'BTC-USDT', settleCcy: 'USDT', ctVal: '0.01', ctMult: '1', ctValCcy: 'BTC' }]);
+      case 'GET /api/v5/trade/fills-history SWAP':
+        assert.equal(u.searchParams.get('instId'), symbol);
+        historyStarted.resolve();
+        await historyResume.promise;
+        return answer([{ billId: fillId, instId: symbol, ts: String(NOW - 3600_000), side: 'sell', posSide: 'net', fillSz: '3', fillPx: '70500', fillPnl: '0', fee: '-0.25', feeCcy: 'USDT' }]);
+      case 'GET /api/v5/account/bills-archive SWAP':
+        assert.equal(u.searchParams.get('instId'), symbol);
+        assert.equal(u.searchParams.get('type'), '8');
+        billsRead.resolve();
+        return answer([{ billId, instId: symbol, ts: String(NOW - 1800_000), type: '8', subType: '173', pnl: '0.75', ccy: 'USDT' }]);
       default: throw new Error('unexpected fixture request ' + key);
     }
   };
-  const w = world(t, { sources: okxSources, fetch: fetcher, positions: { fetcher, cycle: null } });
+  const w = world(t, { sources: okxSources, fetch: fetcher });
   await w.store.connect(okx);
   const r = await moduleReader(t, { asset: w.store }, ['portfolio']);
   const path = '/api/asset/positions?exchange=okx', pub = r.issue(['public']);
   calls.length = 0;
   assert.equal((await r.read(path, pub)).status, 403);
   assert.deepEqual(calls, []);
+  assert.equal(w.historyCount(), 0);
   const cold = r.read(path);
   try {
     await started.promise;
@@ -126,19 +139,39 @@ test('资产持仓令牌只触发许可的 OKX 读取，冷刷共享一次，热
   const scope = scopeOf(projection, 'okx', 'SWAP');
   assert.equal(scope.positions[0]?.quantity, '3');
   assert.equal(scope.positions[0]?.symbol, symbol);
+  assert.equal(scope.positions[0]?.cycle?.status, 'loading');
+  await historyStarted.promise;
+  historyResume.resolve();
+  await billsRead.promise;
+  await settle();
   const page = await (await r.page(path)).json() as HubPositions;
+  const cycle = scopeOf(page, 'okx', 'SWAP').positions[0]?.cycle;
+  assert.equal(cycle?.status, 'complete', cycle?.note ?? undefined);
+  assert.deepEqual([cycle.fees, cycle.funding, cycle.net], ['-0.25', '0.75', '0.5']);
   assert.ok(scopeOf(page, 'okx', 'SWAP').positions[0]!.id);
   assert.ok(!Object.hasOwn(scope.positions[0]!, 'id'));
   assert.ok(!JSON.stringify(projection).includes(okx.apiKey));
-  const expected = ['GET /api/v5/account/config', 'GET /api/v5/account/positions SWAP', 'GET /api/v5/account/positions FUTURES', 'GET /api/v5/public/instruments SWAP'].sort();
+  const expected = ['GET /api/v5/account/config', 'GET /api/v5/account/positions SWAP', 'GET /api/v5/account/positions FUTURES',
+    'GET /api/v5/public/instruments SWAP', 'GET /api/v5/trade/fills-history SWAP', 'GET /api/v5/account/bills-archive SWAP'].sort();
   assert.deepEqual([...calls].sort(), expected);
-  const rows = w.positionRows();
-  const tool = await r.tool<{ exchanges: unknown[] }>('asset_positions', { exchange: 'okx' });
-  assert.ok(tool.exchanges.length > 0);
+  const savedHistory = () => w.read(db => db.prepare('SELECT source, data FROM asset_history_windows WHERE instrument=? ORDER BY source,start')
+    .bind(symbol).rows<{ source: string; data: string }>());
+  const rows = w.positionRows(), windows = savedHistory();
+  assert.ok(windows.some(row => row.source === 'okx-fills' && row.data.includes(fillId)));
+  assert.ok(windows.some(row => row.source === 'okx-funding' && row.data.includes(billId)));
+  const hot = await (await r.read(path)).json() as HubPositions;
+  assert.equal(scopeOf(hot, 'okx', 'SWAP').positions[0]?.cycle?.net, '0.5');
+  assertMasked(page, hot, [fillId, billId]);
+  const tool = await r.tool<HubPositions>('asset_positions', { exchange: 'okx' });
+  assert.equal(scopeOf(tool, 'okx', 'SWAP').positions[0]?.cycle?.net, '0.5');
+  assertMasked(page, tool, [fillId, billId]);
+  w.clock.at += 10 * 60_000; // Both position and cycle caches would be eligible for another refresh.
+  assert.equal((await r.read(path, pub)).status, 403);
   r.revoke();
   assert.equal((await r.read(path)).status, 401);
   assert.deepEqual([...calls].sort(), expected);
   assert.deepEqual(w.positionRows(), rows);
+  assert.deepEqual(savedHistory(), windows);
 });
 
 test('持仓和两个成交市场共享一次 SWAP 读取，入出场与覆盖区间使用原查询起止时间', async t => {

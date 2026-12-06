@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { localDexForward, openVarLighter, varLighterViews, type VarLighterOptions } from '../src/dex/host.ts';
+import { BENCH_CLIENT_ID_BASE, ORDER_BENCH_HISTORY_KEY, ORDER_BENCH_PENDING_KEY, ORDER_BENCH_RUNTIME_KEY } from '../src/varlighter/order-bench.ts';
+import { cloidOf } from '../src/varlighter/orders.ts';
+import { openVarLighterStore, VARLIGHTER_FILE } from '../src/varlighter/store.ts';
 import { openTickStore, TICK_SEQ, type TickRow } from '../src/varlighter/tick-store.ts';
 import type { AccountsView, EntropyCostView, SignalsView, TicksView } from '../src/varlighter/views.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
@@ -98,7 +101,17 @@ test('损坏的逐笔库经真实 HTTP 返回同一 503，保留文件内容并�
 
 test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态经过只读 HTTP 与 MCP', async t => {
   const dir = fixtureDir(), other = '0x' + '34'.repeat(20);
-  const tid = 7123689451, oid = 8654321701, cloid = '0x' + 'a9'.repeat(16);
+  const tid = 7123689451, oid = 8654321701, clientId = BENCH_CLIENT_ID_BASE + 3;
+  const cloid = cloidOf(clientId), scalpCloid = '0x' + 'a9'.repeat(16), fingerprint = 'cc71bfe6dc9affe2';
+  const persisted = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  try {
+    const pending = { clientId, venue: 'entropy', symbol: 'NVDA', accountHash: fingerprint, coin: 'io:NVDA', marketId: 1, qty: 1, limit: 100, sentAt: now, status: 'unknown', filledQty: null };
+    persisted.setState(ORDER_BENCH_RUNTIME_KEY, { lastClientId: clientId }, now);
+    persisted.setState(ORDER_BENCH_PENDING_KEY, [pending], now);
+    persisted.setState(ORDER_BENCH_HISTORY_KEY, [{ id: 'fixture-run', venue: 'entropy', symbol: 'NVDA', status: 'aborted', summary: {},
+      error: '第 1 笔测速单结果未知，请按自编号 ' + clientId + ' 核对交易所',
+      probes: [{ seq: 1, clientId, cloid, totalMs: 17, qty: 1, limit: 100, sentAt: now, classification: 'unknown' }] }], now);
+  } finally { persisted.close(); }
   const account = { entropy: { address: addr }, entropy_scalp: { address: other } };
   const r = await dexReader(t, dir, {
     accounts: () => ({ accounts: account, problem: null }),
@@ -106,7 +119,7 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
       const body = JSON.parse(String(init?.body)) as { type: string; user?: string };
       const scalp = body.user === other;
       if (body.type === 'userFunding') return Response.json([{ hash, time: now - 500, delta: { type: 'funding', coin: 'io:NVDA', usdc: scalp ? '1.25' : '-0.5', szi: '1' } }]);
-      if (body.type === 'userFillsByTime') return Response.json([{ tid: tid + Number(scalp), oid: oid + Number(scalp), time: now - 1000, coin: 'io:NVDA', side: 'B', sz: '1', px: '100', crossed: true, fee: scalp ? '0.02' : '0.01', feeToken: 'USDC', cloid }]);
+      if (body.type === 'userFillsByTime') return Response.json([{ tid: tid + Number(scalp), oid: oid + Number(scalp), time: now - 1000, coin: 'io:NVDA', side: 'B', sz: '1', px: '100', crossed: true, fee: scalp ? '0.02' : '0.01', feeToken: 'USDC', cloid: scalp ? scalpCloid : cloid }]);
       if (body.type === 'userFees' && scalp) throw new Error('offline https://' + host + '/rates');
       if (body.type === 'userFees') return Response.json({ userCrossRate: '0.00045', userAddRate: '0.00015', activeReferralDiscount: '0' });
       if (body.type === 'allMids') return Response.json({ HYPE: '66' });
@@ -126,7 +139,29 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assert.deepEqual(accounts.trades.map(row => row.venue).sort(), ['entropy', 'entropy_scalp']);
   const cost = await (await r.page('/api/varlighter/entropy-cost?from=0')).json() as EntropyCostView;
   const all = await r.tool<EntropyCostView>('varlighter', { view: 'entropy_cost', from: 0 });
-  assertMasked(cost, all, [host, cloid, String(tid), String(tid + 1), String(oid), String(oid + 1)]);
+  assertMasked(cost, all, [host, cloid, scalpCloid, String(tid), String(tid + 1), String(oid), String(oid + 1)]);
+  const benchPath = '/api/varlighter/order-bench';
+  type TokenBench = { history: { error: string; probes: { seq: number; totalMs: number; clientId: string; cloid: string }[] }[];
+    pending: { status: string; clientId: string; accountHash: string }[]; legacy: { firstClientId: string; lastClientId: string; knownHighWater: string } };
+  const sessionBench = await (await r.page(benchPath)).json();
+  const httpBench = await (await r.read(benchPath)).json() as TokenBench;
+  const bench = await r.tool<TokenBench>('varlighter', { view: 'order_bench' });
+  const markers = [String(clientId), String(clientId - 2), String(clientId - 1), cloid, fingerprint];
+  assertMasked(sessionBench, httpBench, markers);
+  assert.deepEqual(bench, httpBench);
+  const probe = bench.history[0]!.probes[0]!, orderAlias = probe.clientId;
+  assert.match(orderAlias, /^acct-[a-f0-9]{8}$/);
+  assert.deepEqual([probe.seq, probe.totalMs], [1, 17]);
+  assert.equal(probe.cloid, orderAlias);
+  assert.equal(bench.pending[0]!.clientId, orderAlias);
+  assert.equal(bench.pending[0]!.status, 'unknown');
+  assert.match(bench.pending[0]!.accountHash, /^acct-[a-f0-9]{8}$/);
+  assert.equal(bench.legacy.knownHighWater, orderAlias);
+  assert.notEqual(bench.legacy.firstClientId, bench.legacy.lastClientId);
+  assert.ok(bench.history[0]!.error.includes(orderAlias));
+  const primary = all.fills.find(fill => fill.account === 'entropy')!;
+  assert.equal(primary.cloid, orderAlias);
+  assert.equal(primary.oid, orderAlias);
   for (const fill of all.fills) {
     assert.match(String(fill.tid), /^acct-[a-f0-9]{8}$/);
     assert.ok(accounts.trades.some(trade => trade.id === fill.account + ':' + fill.tid));

@@ -2056,6 +2056,8 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 
 ### 52.5 持续拒单的暂停边界（R3，回滚版本 v0.194.0）
 
+剥头皮撤回一笔确认尚未发送的开仓或反手意图时，在同一 SQLite 事务里保存准备失败的计数、退避和暂停。停服中止准备工作时只撤回该意图。上一稳定版 v0.194.1 可读取相同的状态库，回退前须核对仍在途的订单与已暂停的配对。
+
 Hyperliquid 将保证金不足与 IOC 未撮合列为不同的单笔错误。地址请求额度耗尽也可能返回整批 `status: err`，限额期间继续按一秒发送会重复消耗请求。公开资料能核对回执形状，本平台实际发生频率与额度余量仍待实测。[错误类型](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses)、[地址限额](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)、[脱敏回执](https://github.com/freqtrade/freqtrade/issues/10960)
 
 - 剥头皮将明确的交易所拒单计入 `maxConsecutiveErrors`，开仓或反手遇到意图写盘、构单或提交准备失败也计一次。达到阈值暂停该配对开仓及反手开新仓。再次尝试增仓至少等一秒，开仓原有的更长冷却照常生效。已有持仓继续按反向信号或最长持有时间走只减仓路径，平仓有独立次数上限，耗尽后转人工。

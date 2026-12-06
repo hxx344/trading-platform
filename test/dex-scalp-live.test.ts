@@ -24,7 +24,7 @@ import {
 } from '../src/varlighter/scalp.ts';
 import {
   SCALP_CLIENT_ID_BASE, SCALP_LIVE_ACTIVE_KEY, SCALP_LIVE_CONFIG_KEY, SCALP_LIVE_HISTORY_KEY, SCALP_LIVE_OPEN_MISSES_KEY, SCALP_LIVE_RUNTIME_KEY, SCALP_LIVE_SUMMARY_KEY, createScalpTrader,
-  type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpTrader,
+  type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLivePosition, type ScalpOpenMiss, type ScalpRuntimeState, type ScalpTrader,
 } from '../src/varlighter/scalp-live.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -355,6 +355,58 @@ for (const transport of ['http', 'ws'] as const) {
       assert.equal(h.sent.length, 5);
     });
   }
+}
+
+test('停服中断开仓授权只撤回意图，重启可按新信号发单', async t => {
+  const h = scalpExchange(t, 'http');
+  h.trader.updateConfig({ limits: { maxConsecutiveErrors: 1 } }, () => SNDK_BIN);
+  let entered!: () => void, cancel!: (reason: Error) => void;
+  const authorizing = new Promise<void>(resolve => { entered = resolve; });
+  h.peer.authorize = () => new Promise<void>((_, reject) => { cancel = reject; entered(); });
+  const work = h.signal(T0, 'up');
+  await authorizing;
+  h.state.stopped = true;
+  cancel(new DOMException('Stopped', 'AbortError'));
+  await work;
+  assert.equal(h.sent.length, 0);
+  h.state.stopped = false;
+  h.peer.authorize = async () => {};
+  const cold = h.build();
+  assert.deepEqual(cold.view().errors, {});
+  assert.deepEqual(cold.view().paused, {});
+  assert.deepEqual(cold.active(), []);
+  await h.signal(T0 + 1_000, 'up', cold);
+  assert.equal(h.sent.length, 1);
+});
+
+for (const purpose of ['open', 'flip'] as const) {
+  test(`准备失败时撤回 ${purpose} 意图的事务已记录暂停和退避`, async t => {
+    const h = scalpExchange(t, 'http');
+    h.trader.updateConfig({ limits: { maxConsecutiveErrors: 1 } }, () => SNDK_BIN);
+    if (purpose === 'flip') await h.signal(T0, 'up');
+    h.peer.authorize = async () => { throw new Error('模拟普通授权读数超时'); };
+    let wasPending = false;
+    const withdrawals: { errors: number; pause: string; retryAt: number }[] = [];
+    const write = h.store.writeLiveTransaction;
+    t.mock.method(h.store, 'writeLiveTransaction', (batch: () => void) => {
+      write(batch);
+      const positions = h.store.state<ScalpLivePosition[]>(SCALP_LIVE_ACTIVE_KEY) ?? [];
+      const pending = positions.some(position => position.pending?.purpose === purpose);
+      if (wasPending && !pending) {
+        const runtime = h.store.state<ScalpRuntimeState>(SCALP_LIVE_RUNTIME_KEY)!;
+        withdrawals.push({ errors: runtime.errors[h.key] ?? 0, pause: runtime.paused[h.key] ?? '',
+          retryAt: purpose === 'open' ? runtime.cooldown[h.key] : positions[0]!.retryAt });
+      }
+      wasPending = pending;
+    });
+    await h.signal(T0 + 1_000, purpose === 'open' ? 'up' : 'down');
+    assert.equal(withdrawals.length, 1);
+    assert.equal(withdrawals[0]!.errors, 1);
+    assert.match(withdrawals[0]!.pause, /连续 1 次/);
+    assert.equal(withdrawals[0]!.retryAt, T0 + 2_000);
+    assert.equal(h.sent.length, purpose === 'open' ? 0 : 1);
+    assert.match(h.build().view().paused[h.key]!, /连续 1 次/);
+  });
 }
 
 for (const source of ['venue', 'identity lookup', 'intent storage'] as const) {

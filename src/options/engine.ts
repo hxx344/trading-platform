@@ -855,15 +855,17 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   /**
-   * Before a taker task is admitted: every leg at the far side of the book as it stands now must meet the net limit and
-   * the risk and margin limits together. Each IOC is still reserved one by one when sent; this refuses up front the
-   * case where the buys would fill and the sells then be held back. Nothing is saved or sent on a refusal.
+   * Before a taker task is admitted: the first level of every leg must hold the leg's quantity, and every leg at the
+   * far side of the book as it stands now must meet the net limit and the risk and margin limits together. Each IOC is
+   * still reserved one by one when sent; this refuses up front the cases already known to end with some legs filled
+   * and others not. Nothing is saved or sent on a refusal.
    */
   function takerPreflight(task: Task): void {
     const prices: Record<string, number> = {}, proposed = structuredClone(task.netLegs);
     for (const leg of Object.values(task.legs)) {
       const quote = takerQuote(leg);
       if (!quote) return conflict('taker_limit', `${leg.symbol} 没有可用的对手价，请重新生成计划`);
+      if (quote.thin) conflict('taker_limit', `${leg.symbol} ${leg.side === 'Buy' ? '卖一' : '买一'}数量不足 ${leg.qty} BTC，对手价 IOC 只能成交一部分，未下单；请减小数量或改用被动挂单`);
       prices[leg.symbol] = quote.price;
       const bound = proposed[leg.symbol]!;
       bound.priceBound = leg.side === 'Buy' ? Math.max(quote.price, bound.priceBound) : Math.min(quote.price, bound.priceBound);

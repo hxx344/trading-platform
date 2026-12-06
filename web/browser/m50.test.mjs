@@ -123,7 +123,7 @@ test('#97 跨日同方向也作废在途固定方案；已打开的旧方案不�
   await risk.check();
   await open.click();
   const confirm = page.getByRole('dialog', { name: '核对开仓方案' });
-  await confirm.getByRole('checkbox').check();
+  await confirm.getByRole('checkbox', { name: /我确认/ }).check();
   await page.route('**/api/options/preview?*', route => json(route, { message: '当天信号失效' }, 409));
   await page.clock.fastForward(10_000);
   await confirm.waitFor({ state: 'hidden' });
@@ -136,7 +136,7 @@ test('#97 离开执行台后迟到的受理应答保留任务和用户当前页�
   await risk.check();
   await open.click();
   const dialog = page.getByRole('dialog', { name: '核对开仓方案' });
-  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('checkbox', { name: /我确认/ }).check();
   await dialog.getByRole('button', { name: '确认并开仓' }).click();
   const route = await held.taken;
   const accepted = await engine.startTask(route.request().postDataJSON());
@@ -174,7 +174,7 @@ test('#97 结果未知后只查原 requestId，轮询与重新进入保留已受
   const submit = dialog.getByRole('button', { name: '确认并开仓' });
   assert.ok(await submit.isDisabled());
   assert.deepEqual(writes, []);
-  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('checkbox', { name: /我确认/ }).check();
   await submit.click();
   await visibleText(dialog.locator('#planError'), /原请求|请求编号|结果未知/);
   await page.clock.fastForward(5_000);

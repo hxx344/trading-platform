@@ -554,7 +554,6 @@ test('期权 IOC 兜底：兜底等待期间停止不发 IOC；兜底前读不�
   } finally { blind.dispose(); }
 });
 
-/** Friday 2026-11-13 21:00 UTC (the default opening time), plus offsetMs. */
 const farSide = (s: Setup, leg: { symbol: string; side: 'Buy' | 'Sell' }): number => {
   const quote = s.fake.quote(leg.symbol);
   return leg.side === 'Buy' ? Math.floor(Number(quote.ask1Price) / 5) * 5 : Math.ceil(Number(quote.bid1Price) / 5) * 5;
@@ -673,6 +672,92 @@ test('期权对手价立即成交：受理前按当前对手价核对净价限�
   } finally { thin.dispose(); }
 });
 
+test('期权对手价立即成交：受理前风险上限按对手价核对；第一档数量不足不受理；发单时盘口变差则买腿成交、变差的卖腿不发', async () => {
+  const probe = setup();
+  let loss: number, spread: number;
+  try {
+    const plan = await probe.engine.createPlan({ operation: 'open' });
+    loss = probe.engine.previewView(null, null).preview.maxLossUsd!;
+    spread = plan.estimatedGrossUsd - plan.taker!.estimatedGrossUsd;
+    assert.ok(spread > 20);
+  } finally { probe.dispose(); }
+  // The limit sits between the passive loss and the far-side one: the plan is made, the taker start is refused.
+  const risky = setup({ maxRiskUsd: loss + spread / 2, maxMarginUsd: 5_000_000 });
+  try {
+    const plan = await risky.engine.createPlan({ operation: 'open' });
+    await assert.rejects(risky.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0010', confirmLive: true, execution: 'taker' }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /最大亏损/.test(error.message));
+    assert.equal(risky.fake.creates, 0);
+    assert.deepEqual(risky.engine.state().tasks, {});
+    // The same plan still opens passively under that limit.
+    const started = await risky.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0011', confirmLive: true });
+    await finished(risky, started.taskId);
+    assert.equal(risky.engine.state().tasks[started.taskId]!.status, 'completed', risky.engine.state().tasks[started.taskId]!.error ?? '');
+  } finally { risky.dispose(); }
+
+  const thin = setup({ maxRiskUsd: 5_000_000, maxMarginUsd: 5_000_000 });
+  try {
+    const plan = await thin.engine.createPlan({ operation: 'open', quantity: '6' });
+    await assert.rejects(thin.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0012', confirmLive: true, execution: 'taker', minNetIncomeUsd: plan.taker!.estimatedNetUsd - 50_000 }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /数量不足/.test(error.message));
+    assert.equal(thin.fake.creates, 0);
+    assert.deepEqual(thin.engine.state().tasks, {});
+  } finally { thin.dispose(); }
+
+  // The book is fine at admission and turns once the first order is on its way: each IOC is still reserved when sent.
+  const moved = setup();
+  try {
+    const plan = await moved.engine.createPlan({ operation: 'open' });
+    const sell = plan.legs.find(leg => leg.side === 'Sell')!;
+    moved.hooks.reply = (url, init) => { if (init.method === 'POST' && url.pathname === '/v5/order/create') moved.fake.shifts.set(sell.symbol, -60); return undefined; };
+    const started = await moved.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0013', confirmLive: true, execution: 'taker' });
+    await finished(moved, started.taskId);
+    const task = moved.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'partial');
+    assert.equal(task.netBlocked, true);
+    assert.match(task.error ?? '', /净价限制/);
+    assert.ok(![...moved.fake.orders.values()].some(order => order.symbol === sell.symbol));
+    for (const leg of plan.legs.filter(item => item.side === 'Buy')) assert.equal(moved.engine.state().tracked.sizes[`${leg.symbol}|Buy`], leg.qty);
+    assert.ok(moved.fake.creates <= plan.legs.length - 1);
+  } finally { moved.dispose(); }
+});
+
+test('期权对手价立即成交：IOC 应答丢失且读不到委托时任务转待核对、卖腿不发；重启后只核对不重发，委托可见后按成交结算', async () => {
+  const s = setup();
+  s.fake.iocMode = 'lost';
+  s.fake.failExecutions = true;
+  const second = openOptionsStore(join(s.dir, 'second.sqlite'));
+  try {
+    const plan = await s.engine.createPlan({ operation: 'open' });
+    const buys = plan.legs.filter(leg => leg.side === 'Buy');
+    const started = await s.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0014', confirmLive: true, execution: 'taker' });
+    await finished(s, started.taskId);
+    const task = s.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'recovery_needed');
+    const creates = s.fake.creates;
+    assert.equal(creates, buys.length);
+    assert.ok([...s.fake.orders.values()].every(order => order.side === 'Buy'));
+    const buyLinks = task.links.filter(link => s.engine.state().journal[link]);
+    assert.equal(buyLinks.length, buys.length);
+    for (const link of buyLinks) assert.deepEqual([s.engine.state().journal[link]!.kind, s.engine.state().journal[link]!.terminal], ['ioc', false]);
+    // The process dies with the IOCs unresolved: the next one only reads, never sends.
+    second.save(structuredClone(s.store.load()));
+    s.fake.failExecutions = false;
+    const restarted = s.make(second);
+    await restarted.reconcileOnce();
+    await assert.rejects(restarted.createPlan({ operation: 'open' }), refused('orders_unresolved'));
+    assert.equal(s.fake.creates, creates);
+    for (const order of s.fake.orders.values()) order.visible = true;
+    await restarted.reconcileOnce();
+    for (const link of buyLinks) assert.deepEqual([restarted.state().journal[link]!.terminal, restarted.state().journal[link]!.status, restarted.state().journal[link]!.filledQty], [true, 'filled', '1']);
+    assert.equal(restarted.state().tasks[started.taskId]!.status, 'partial');
+    for (const leg of buys) assert.equal(restarted.state().tracked.sizes[`${leg.symbol}|Buy`], '1');
+    assert.equal(s.fake.creates, creates);
+    assert.ok([...s.fake.orders.values()].every(order => order.side === 'Buy'));
+  } finally { second.close(); s.dispose(); }
+});
+
+/** Friday 2026-11-13 21:00 UTC (the default opening time), plus offsetMs. */
 const OPENING = (offsetMs = 0) => Date.UTC(2026, 10, 13, 21) + offsetMs;
 const AUTO = (enabled: boolean, windowSeconds = 60): AutoOpenSettings => ({ enabled, hourUtc: 21, minuteUtc: 0, windowSeconds });
 

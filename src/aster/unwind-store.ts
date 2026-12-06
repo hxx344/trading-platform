@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { AdlPositionSide } from '../adl-contracts.ts';
-import { add, isZero, mul } from '../decimal.ts';
+import { add, isZero, mul, sub } from '../decimal.ts';
 import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus, UnwindTimeInForce } from './unwind-contracts.ts';
 
 export const UNWIND_DB_FILE = 'aster-unwind.sqlite';
@@ -22,15 +22,31 @@ interface LegFillTotals {
   filledQty: string;
   filledNotional: string;
   missingFillPrice: boolean;
+  missingFillCount?: number;
 }
 
-const emptyFillTotals = (): LegFillTotals => ({ filledQty: '0', filledNotional: '0', missingFillPrice: false });
+const emptyFillTotals = (): LegFillTotals => ({ filledQty: '0', filledNotional: '0', missingFillPrice: false, missingFillCount: 0 });
+
+function missingPrice(order: UnwindOrderRecord): boolean {
+  return !isZero(order.filledQuantity) && (!order.averagePrice || isZero(order.averagePrice));
+}
+
+function fillNotional(order: UnwindOrderRecord): string {
+  return !order.averagePrice || isZero(order.filledQuantity) ? '0' : mul(order.filledQuantity, order.averagePrice);
+}
+
+function knownMissingCount(totals: Pick<UnwindLegRecord, 'missingFillPrice' | 'missingFillCount'>): number | undefined {
+  return totals.missingFillCount ?? (totals.missingFillPrice === false ? 0 : undefined);
+}
 
 function addOrderFill(totals: LegFillTotals, order: UnwindOrderRecord): void {
   if (isZero(order.filledQuantity)) return;
   totals.filledQty = add(totals.filledQty, order.filledQuantity);
-  if (!order.averagePrice || isZero(order.averagePrice)) totals.missingFillPrice = true;
-  else totals.filledNotional = add(totals.filledNotional, mul(order.filledQuantity, order.averagePrice));
+  totals.filledNotional = add(totals.filledNotional, fillNotional(order));
+  if (missingPrice(order)) {
+    totals.missingFillPrice = true;
+    totals.missingFillCount = (totals.missingFillCount ?? 0) + 1;
+  }
 }
 
 export interface UnwindLegRecord {
@@ -44,6 +60,7 @@ export interface UnwindLegRecord {
   filledQty: string;
   filledNotional: string;
   missingFillPrice?: boolean;
+  missingFillCount?: number;
   pauseReason: string | null;
 }
 
@@ -282,6 +299,7 @@ export function openUnwindStore(dir: string): UnwindStore {
         .run(task.id, task.pairId, task.symbol, task.status, isFinal(task.status), task.createdAt, task.updatedAt, JSON.stringify(task));
     },
     updateTask(task) {
+      if (task.sellLong.missingFillPrice == null || task.buyShort.missingFillPrice == null) fillsRebuilt = false;
       db.prepare('UPDATE unwind_tasks SET status = ?, final = ?, updated_at = ?, json = ? WHERE id = ?')
         .run(task.status, isFinal(task.status), task.updatedAt, JSON.stringify(task), task.id);
     },
@@ -301,7 +319,10 @@ export function openUnwindStore(dir: string): UnwindStore {
               clearFailure.run(id);
               return;
             }
-            const cursor = task.fillRebuild ?? {
+            // Older cursors with a missing price boolean do not say how many original orders lacked prices.
+            const previous = task.fillRebuild;
+            const canResume = previous && knownMissingCount(previous.sellLong) !== undefined && knownMissingCount(previous.buyShort) !== undefined;
+            const cursor = canResume ? previous : {
               createdAt: Number.MAX_SAFE_INTEGER, rowId: 0, sellLong: emptyFillTotals(), buyShort: emptyFillTotals(),
             };
             const rows = rebuildOrders.all({ task: task.id, at: cursor.createdAt, row: cursor.rowId, size: remaining });
@@ -315,7 +336,7 @@ export function openUnwindStore(dir: string): UnwindStore {
             if (remaining === 0) {
               task.fillRebuild = cursor;
             } else {
-              // A live report may already have recomputed one leg between two batches.
+              // A leg with an existing verified total remains current through per-order deltas.
               for (const leg of ['sellLong', 'buyShort'] as const) {
                 if (task[leg].missingFillPrice == null) Object.assign(task[leg], cursor[leg]);
               }
@@ -332,7 +353,9 @@ export function openUnwindStore(dir: string): UnwindStore {
       }
     },
     getOrder: clientOrderId => parseOrder(db.prepare('SELECT json FROM unwind_orders WHERE client_order_id = ?').get(clientOrderId) as { json: string } | undefined),
-    listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC').all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
+    // Sort only open rows, preserving the history index's reverse-rowid order for equal creation times.
+    listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders INDEXED BY unwind_orders_open WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC, rowid DESC')
+      .all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
     listTaskOrders: (taskId, limit = 50) => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? ORDER BY created_at DESC LIMIT ?').all(taskId, limit) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
     insertOrder(order) {
       db.prepare('INSERT INTO unwind_orders (client_order_id, task_id, leg, account_id, state, settled, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -373,11 +396,35 @@ export function openUnwindStore(dir: string): UnwindStore {
   };
 }
 
-export function recomputeLegTotals(s: UnwindStore, task: UnwindTaskRecord, leg: UnwindLeg): void {
-  const totals = emptyFillTotals();
-  for (const row of s.db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND leg = ?').iterate(task.id, leg)) {
-    addOrderFill(totals, JSON.parse(row.json as string) as UnwindOrderRecord);
+// Called inside the same transaction as the updated original order. Each path changes one order's contribution.
+export function updateLegFillTotals(s: UnwindStore, task: UnwindTaskRecord, before: UnwindOrderRecord, after: UnwindOrderRecord): void {
+  const qty = sub(after.filledQuantity, before.filledQuantity);
+  const notional = sub(fillNotional(after), fillNotional(before));
+  const missing = Number(missingPrice(after)) - Number(missingPrice(before));
+  const applyDelta = (totals: Pick<UnwindLegRecord, 'filledQty' | 'filledNotional' | 'missingFillPrice' | 'missingFillCount'>) => {
+    totals.filledQty = add(totals.filledQty, qty);
+    totals.filledNotional = add(totals.filledNotional, notional);
+    if (totals.missingFillPrice === undefined) return; // The old notional remains hidden until its bounded rebuild finishes.
+    const count = knownMissingCount(totals);
+    if (count !== undefined && count + missing >= 0) {
+      totals.missingFillCount = count + missing;
+      totals.missingFillPrice = totals.missingFillCount > 0;
+    } else if (missing < 0) {
+      // A legacy 'true' cannot tell us whether this was the last unpriced order.
+      delete totals.missingFillPrice;
+      delete totals.missingFillCount;
+    }
+  };
+  applyDelta(task[before.leg]);
+  const cursor = task.fillRebuild;
+  if (!cursor) return;
+  if (knownMissingCount(cursor.sellLong) === undefined || knownMissingCount(cursor.buyShort) === undefined) {
+    delete task.fillRebuild;
+    return;
   }
-  Object.assign(task[leg], totals);
-  if (task.sellLong.missingFillPrice != null && task.buyShort.missingFillPrice != null) delete task.fillRebuild;
+  // The rebuild reads created_at DESC, rowid ASC. Unvisited rows will supply their updated contribution when scanned.
+  const key = s.db.prepare('SELECT created_at, rowid FROM unwind_orders WHERE client_order_id=?').get(before.clientOrderId)!;
+  if (Number(key.created_at) > cursor.createdAt || (Number(key.created_at) === cursor.createdAt && Number(key.rowid) <= cursor.rowId)) {
+    applyDelta(cursor[before.leg]);
+  }
 }

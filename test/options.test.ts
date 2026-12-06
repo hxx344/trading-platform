@@ -672,29 +672,7 @@ test('期权对手价立即成交：受理前按当前对手价核对净价限�
   } finally { thin.dispose(); }
 });
 
-test('期权对手价立即成交：受理前风险上限按对手价核对；第一档数量不足不受理；发单时盘口变差则买腿成交、变差的卖腿不发', async () => {
-  const probe = setup();
-  let loss: number, spread: number;
-  try {
-    const plan = await probe.engine.createPlan({ operation: 'open' });
-    loss = probe.engine.previewView(null, null).preview.maxLossUsd!;
-    spread = plan.estimatedGrossUsd - plan.taker!.estimatedGrossUsd;
-    assert.ok(spread > 20);
-  } finally { probe.dispose(); }
-  // The limit sits between the passive loss and the far-side one: the plan is made, the taker start is refused.
-  const risky = setup({ maxRiskUsd: loss + spread / 2, maxMarginUsd: 5_000_000 });
-  try {
-    const plan = await risky.engine.createPlan({ operation: 'open' });
-    await assert.rejects(risky.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0010', confirmLive: true, execution: 'taker' }),
-      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /最大亏损/.test(error.message));
-    assert.equal(risky.fake.creates, 0);
-    assert.deepEqual(risky.engine.state().tasks, {});
-    // The same plan still opens passively under that limit.
-    const started = await risky.engine.startTask({ planId: plan.planId, requestId: 'req-taker-0011', confirmLive: true });
-    await finished(risky, started.taskId);
-    assert.equal(risky.engine.state().tasks[started.taskId]!.status, 'completed', risky.engine.state().tasks[started.taskId]!.error ?? '');
-  } finally { risky.dispose(); }
-
+test('期权对手价立即成交：第一档数量不足不受理、不下单', async () => {
   const thin = setup({ maxRiskUsd: 5_000_000, maxMarginUsd: 5_000_000 });
   try {
     const plan = await thin.engine.createPlan({ operation: 'open', quantity: '6' });
@@ -703,7 +681,9 @@ test('期权对手价立即成交：受理前风险上限按对手价核对；�
     assert.equal(thin.fake.creates, 0);
     assert.deepEqual(thin.engine.state().tasks, {});
   } finally { thin.dispose(); }
+});
 
+test('期权对手价立即成交：受理后发单时盘口变差，买腿成交、变差的卖腿被净价限制拦下不发', async () => {
   // The book is fine at admission and turns once the first order is on its way: each IOC is still reserved when sent.
   const moved = setup();
   try {

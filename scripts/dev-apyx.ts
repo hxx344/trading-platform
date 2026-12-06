@@ -369,8 +369,10 @@ const devRpc = (): RpcClient => {
         timestamp: `0x${(blockSec - (devBlockNum - Number(numHex)) * 12).toString(16)}`,
         baseFeePerGas: '0x3b9aca00',
         hash: blockHashFor(numHex),
+        parentHash: blockHashFor(`0x${(Number(numHex) - 1).toString(16)}`),
       };
     }
+    if (method === 'eth_getLogs') return [];
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
       return addr === DEV_VAULT_ADDR ? VAULT_RUNTIME_CODE : '0x';
@@ -429,6 +431,7 @@ const devRpc = (): RpcClient => {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') return blockHashFor(`0x${BigInt(callObj.data).toString(16)}`);
       if (to === '0x0000000000000000000000000000000000000001') {
         const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
         return coder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]);

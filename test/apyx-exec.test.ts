@@ -12,6 +12,8 @@ import { APYX_CONTRACTS, APYX_REFERENCE, COW_CONTRACTS } from '../src/apyx/contr
 import { signCowOrder, signVaultCowOrder, type CowOrderCreationPayload } from '../src/apyx/cow-eip712.ts';
 import { createCowClient, CowApiError, type CowClient, type CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
+import { cowProofKey } from '../src/apyx/exec-store.ts';
+import { restoreCowProof } from '../src/apyx/cow-finality.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../src/apyx/exec-types.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
@@ -25,7 +27,7 @@ import {
   encodeVaultDeploymentData,
   type VaultGuardConfig,
 } from '../src/apyx/vault-deploy.ts';
-import { broadcastSignedTransaction, checkApproveReceipt, readOnchainCowFilledAmount } from '../src/apyx/wallet.ts';
+import { broadcastSignedTransaction, checkApproveReceipt, matchesFinalizedCowTrade, readOnchainCowFilledAmount } from '../src/apyx/wallet.ts';
 import { openApyx } from '../src/service/apyx.ts';
 import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
@@ -134,6 +136,15 @@ function tradeLog(order: CowRemoteOrder, height: string, hash: string) {
       [order.sellToken, order.buyToken, order.executedSellAmount, order.executedBuyAmount, 0, order.uid]) };
 }
 
+const historyAddress = '0x0000f90827f1c53a10cb7a02335b175320002935';
+const numericBlockHash = (n: number | bigint) => '0x' + n.toString(16).padStart(64, '0');
+const fakeBlockHash = (n: number) => n === 25_000_000 ? '0x' + 'aa'.repeat(32) : numericBlockHash(n);
+
+function logsForBlock(logs: ReturnType<typeof tradeLog>[], filter: { fromBlock?: string; toBlock?: string; blockHash?: string }) {
+  return logs.filter(log => filter.blockHash ? log.blockHash === filter.blockHash
+    : Number(log.blockNumber) >= Number(filter.fromBlock) && Number(log.blockNumber) <= Number(filter.toBlock));
+}
+
 function makeFakeRpc(state: {
   chainId?: bigint;
   ethWei?: bigint;
@@ -148,6 +159,7 @@ function makeFakeRpc(state: {
   latestAmounts?: Map<string, bigint>;
   trades?: ReturnType<typeof tradeLog>[];
   finalizedTime?: () => number | null;
+  historySupported?: boolean;
   blockTime?: () => number;
   broadcastReject?: string | null;
 }): RpcClient {
@@ -164,13 +176,11 @@ function makeFakeRpc(state: {
         number: '0x' + height.toString(16),
         timestamp: '0x' + (tipTime - (25_000_000 - height) * 12).toString(16),
         baseFeePerGas: '0x3b9aca00',
-        hash: height === 25_000_000 ? '0x' + 'aa'.repeat(32) : '0x' + height.toString(16).padStart(64, '0'),
-        parentHash: '0x' + Math.max(0, height - 1).toString(16).padStart(64, '0'),
+        hash: fakeBlockHash(height), parentHash: fakeBlockHash(Math.max(0, height - 1)),
       };
     }
     if (method === 'eth_getLogs') {
-      const range = params[0] as { fromBlock: string; toBlock: string };
-      return (state.trades ?? []).filter(l => Number(l.blockNumber) >= Number(range.fromBlock) && Number(l.blockNumber) <= Number(range.toBlock));
+      return logsForBlock(state.trades ?? [], params[0] as Parameters<typeof logsForBlock>[1]);
     }
     if (method === 'eth_getBalance') return `0x${(state.ethWei ?? 100_000_000_000_000_000n).toString(16)}`;
     if (method === 'eth_getTransactionCount') return `0x${(state.nonce ?? 3).toString(16)}`;
@@ -200,6 +210,7 @@ function makeFakeRpc(state: {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === historyAddress) return state.historySupported === false ? '0x' : fakeBlockHash(Number(callObj.data));
       if (to === '0x0000000000000000000000000000000000000001') {
         const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
         return coder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]);
@@ -318,7 +329,7 @@ test('到期核验选取最后一个有效区块，历史状态缺失时保留�
   const expiry = 1_800_000_180;
   const times = [expiry - 24, expiry - 12, expiry, expiry + 36, expiry + 48, expiry + 60];
   const header = (height: number) => ({ number: '0x' + height.toString(16),
-    timestamp: '0x' + times[height]!.toString(16), hash: '0x' + String(height).padStart(64, '0') });
+    timestamp: '0x' + times[height]!.toString(16), hash: numericBlockHash(height), parentHash: numericBlockHash(Math.max(0, height - 1)) });
   const pinned: unknown[] = [];
   let available = true;
   const rpc: RpcClient = {
@@ -329,16 +340,133 @@ test('到期核验选取最后一个有效区块，历史状态缺失时保留�
     async request(method, params) {
       if (method === 'eth_getBlockByNumber') return header(Number(params[0]));
       assert.equal(method, 'eth_call');
+      const call = params[0] as { to: string; data: string };
+      if (call.to === historyAddress) {
+        assert.deepEqual(params[1], { blockHash: header(5).hash, requireCanonical: true });
+        return header(Number(call.data)).hash;
+      }
       pinned.push(params[1]);
       if (!available) throw new Error('historical state unavailable');
       return '0x' + (500_000_000n).toString(16).padStart(64, '0');
     },
   };
-  assert.deepEqual(await readOnchainCowFilledAmount(rpc, uid),
-    { amount: 500_000_000n, coversExpiry: true, height: 2n, hash: header(2).hash });
+  assert.deepEqual(await readOnchainCowFilledAmount(rpc, uid, {}),
+    { orderUid: uid, amount: 500_000_000n, coversExpiry: true, number: 2, timestamp: expiry,
+      hash: header(2).hash, parentHash: header(1).hash, anchorHash: header(5).hash });
   assert.deepEqual(pinned, [{ blockHash: header(2).hash, requireCanonical: true }]);
   available = false;
-  await assert.rejects(readOnchainCowFilledAmount(rpc, uid), /historical state unavailable/);
+  await assert.rejects(readOnchainCowFilledAmount(rpc, uid, {}), /historical state unavailable/);
+});
+
+test('到期边界和 Trade 只采信同一最终锚的祖先，同高度旧分支与迟到日志保持待核', async () => {
+  const expiry = 1_800_000_180;
+  const report = historicalCowOrder(TEST_ADDR, expiry, 500_000_000n, 550n * 10n ** 18n);
+  fillCowReport(report, (BigInt(report.buyAmount) + 10n ** 18n).toString());
+  const order = { ...report, orderUid: report.uid };
+  const sold = BigInt(report.executedSellAmount), bought = BigInt(report.executedBuyAmount);
+  const header = (n: number) => ({ number: '0x' + n.toString(16), hash: numericBlockHash(n), parentHash: numericBlockHash(n - 1),
+    timestamp: '0x' + (expiry + (n - 100) * 12).toString(16) });
+  let finalHeight = 101, oldHeight: number | null = 100;
+  const oldHash = '0x' + 'ab'.repeat(32);
+  const stateReads: string[] = [], byHashReads: string[] = [];
+  let rangeLogs: ReturnType<typeof tradeLog>[] = [], pinnedLogs: typeof rangeLogs = [];
+  const rpc: RpcClient = {
+    async batch(calls) { return Promise.all(calls.map(async c => ({ ok: true as const, result: await this.request(c.method, c.params) }))); },
+    async request(method, params) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        const n = params[0] === 'finalized' ? finalHeight : Number(params[0]);
+        return n === oldHeight ? { ...header(n), hash: oldHash } : header(n);
+      }
+      if (method === 'eth_getLogs') {
+        const filter = params[0] as Parameters<typeof logsForBlock>[1];
+        if (filter.blockHash) byHashReads.push(filter.blockHash);
+        return logsForBlock(filter.blockHash ? pinnedLogs : rangeLogs, filter);
+      }
+      assert.equal(method, 'eth_call');
+      const { to, data } = params[0] as { to: string; data: string };
+      const pin = params[1] as { blockHash: string; requireCanonical: boolean };
+      assert.equal(pin.requireCanonical, true);
+      if (to === historyAddress) {
+        assert.ok(pin.blockHash === header(finalHeight).hash || pin.blockHash === header(100).hash);
+        return header(Number(data)).hash;
+      }
+      assert.equal(to, COW_CONTRACTS.settlement.toLowerCase());
+      stateReads.push(pin.blockHash);
+      return numericBlockHash(pin.blockHash === oldHash ? 0n : sold);
+    },
+  };
+
+  await assert.rejects(readOnchainCowFilledAmount(rpc, report.uid, {}), /父哈希/);
+  finalHeight = 108;
+  oldHeight = 101;
+  await assert.rejects(readOnchainCowFilledAmount(rpc, report.uid, {}), /祖先/);
+  assert.deepEqual(stateReads, [], '旧分支的最后有效块和首个过期块均不能用于读取结算状态');
+  oldHeight = null;
+  const fill = await readOnchainCowFilledAmount(rpc, report.uid, {});
+  assert.deepEqual(stateReads, [header(100).hash]);
+  assert.equal(fill.amount, sold);
+  assert.equal(fill.anchorHash, header(finalHeight).hash);
+  const verify = () => matchesFinalizedCowTrade(rpc, fill, order, sold, bought, {});
+  for (const n of [99, 96]) {
+    const canonical = tradeLog(report, header(n).number, header(n).hash);
+    oldHeight = n;
+    rangeLogs = pinnedLogs = [{ ...canonical, blockHash: oldHash }];
+    await assert.rejects(verify(), /祖先/);
+    oldHeight = null;
+    rangeLogs = [canonical];
+    await assert.rejects(verify(), /尚未按最终祖先/);
+    pinnedLogs = rangeLogs;
+    assert.equal(await verify(), true);
+    rangeLogs = pinnedLogs = [tradeLog({ ...report, executedBuyAmount: (bought - 1n).toString() }, header(n).number, header(n).hash)];
+    assert.equal(await verify(), false, '同一 UID 的已证明收付与回报相差一个原始单位');
+  }
+  const other = historicalCowOrder(TEST_ADDR, expiry, sold, bought);
+  for (const otherOrder of [{ ...report, owner: OTHER_ADDR }, other]) {
+    rangeLogs = pinnedLogs = [tradeLog(otherOrder, header(99).number, header(99).hash)];
+    await assert.rejects(verify(), /尚未定位/);
+  }
+  assert.ok(!byHashReads.includes(oldHash));
+});
+
+test('节点切换后同高度、相邻或更远的最终头替换旧锚，旧父块游标从新锚继续', async () => {
+  const expiry = 1_800_000_180;
+  const order = historicalCowOrder(TEST_ADDR, expiry, 500_000_000n, 550n * 10n ** 18n);
+  for (const advance of [0, 1, 8]) {
+    let finalHeight = 96, branch = 0;
+    const hashAt = (n: number) => numericBlockHash(branch * 1000 + n);
+    const pinned: string[] = [];
+    const rpc: RpcClient = {
+      async batch(calls) { return Promise.all(calls.map(async c => ({ ok: true as const, result: await this.request(c.method, c.params) }))); },
+      async request(method, params) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const n = params[0] === 'finalized' ? finalHeight : Number(params[0]);
+          return { number: '0x' + n.toString(16), hash: hashAt(n), parentHash: hashAt(n - 1),
+            timestamp: '0x' + (expiry + (n - 50) * 12).toString(16) };
+        }
+        assert.equal(method, 'eth_call');
+        if ((params[0] as { to: string }).to === historyAddress) return '0x';
+        pinned.push((params[1] as { blockHash: string }).blockHash);
+        return numericBlockHash(BigInt(order.sellAmount));
+      },
+    };
+    let progress = restoreCowProof(null);
+    await assert.rejects(readOnchainCowFilledAmount(rpc, order.uid, progress), /分批/);
+    assert.equal(progress.work?.ancestry?.hash, hashAt(80));
+    progress = restoreCowProof(JSON.stringify(progress.work));
+    branch = 1;
+    finalHeight += advance;
+    await assert.rejects(readOnchainCowFilledAmount(rpc, order.uid, progress), /分批/);
+    assert.equal(progress.work?.anchor.hash, hashAt(finalHeight));
+    assert.equal(progress.work?.ancestry?.height, finalHeight - 16);
+    for (let remaining = finalHeight - 16 - 51; remaining > 16; remaining -= 16) {
+      await assert.rejects(readOnchainCowFilledAmount(rpc, order.uid, progress), /分批/);
+    }
+    const fill = await readOnchainCowFilledAmount(rpc, order.uid, progress);
+    assert.equal(fill.anchorHash, hashAt(finalHeight));
+    assert.deepEqual(pinned, [hashAt(50)]);
+  }
 });
 
 function makeFakeCow(): {
@@ -924,6 +1052,90 @@ test('浅重组、finalized 滞后与 RPC 中断跨重启：同一笔最终 FOK 
     assert.equal(engine.store.getCowOrder(report.uid)?.status, 'filled');
     assert.equal(engine.store.listActivePositions('live')[0]?.apxQtyRaw, report.executedBuyAmount);
     assert.equal(bn.placed.length, 1);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('旧节点的到期和 Trade 祖先证明按 UID 落盘，最终头推进和两次重启后只对冲一次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-parent-history-'));
+  const tip = 25_000_000, nowSec = 1_800_000_000, now = nowSec * 1000, expiry = nowSec - 1_200;
+  let finalized = tip - 40;
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+  const signed = signCowOrder({ sellToken: APYX_CONTRACTS.usdc, buyToken: APYX_CONTRACTS.apxUsd, receiver: TEST_ADDR,
+    sellAmount: 500_000_000n, buyAmount: 550n * 10n ** 18n, validTo: expiry }, TEST_PK, expiry - 600);
+  const filled = cowReport(signed.payload, signed.orderUid);
+  fillCowReport(filled, (560n * 10n ** 18n).toString());
+  const archived = historicalCowOrder(TEST_ADDR, expiry - 60, 500_000_000n, 550n * 10n ** 18n);
+  const cutoff = tip - 100, traded = cutoff - 36;
+  cow.orders.set(filled.uid, filled);
+  const state = { filledAmounts: new Map([[filled.uid, BigInt(filled.sellAmount)]]),
+    trades: [tradeLog(filled, '0x' + traded.toString(16), fakeBlockHash(traded))], historySupported: false,
+    blockTime: () => nowSec, finalizedTime: () => nowSec - (tip - finalized) * 12 };
+  const batches: number[] = [];
+  const makeRpc = () => {
+    const rpc = makeFakeRpc(state);
+    return { ...rpc, async batch(calls: readonly RpcCall[]) {
+      if (calls.every(c => c.method === 'eth_getBlockByNumber')) batches.push(calls.length);
+      return rpc.batch(calls);
+    } };
+  };
+  const connect = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
+    cowClient: cow.client, binance: bn.connector, binanceBinding: BINANCE_BINDING, createRpcClient: makeRpc,
+    now: () => now, sleep: async () => {}, log: () => {} });
+  let engine = connect();
+  const recover = () => engine.recoverOnBoot(new AbortController().signal);
+  const progress = (uid: string, stage: 'expiry' | 'trade') => restoreCowProof(engine.store.getMeta(cowProofKey(uid, stage))).work;
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    for (const r of [archived, filled]) {
+      engine.store.insertCowOrder({ orderUid: r.uid, owner: r.owner, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: null,
+        sellToken: r.sellToken, buyToken: r.buyToken, sellAmountRaw: r.sellAmount, buyAmountRaw: r.buyAmount, executedSellRaw: '0',
+        executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.91, anchorCrAtCreate: 0.99, discountPct: 8, validTo: r.validTo,
+        status: r === archived ? 'canceled' : 'open', createdAt: (r.validTo - 600) * 1000, updatedAt: now, cancelRequestedAt: null, error: null });
+    }
+    // 上一版已有规范状态块哈希，缺少该块属于最终锚的证明。
+    engine.store.db.prepare('UPDATE apyx_cow_orders SET finalized_block_hash = ? WHERE order_uid = ?').run(fakeBlockHash(cutoff - 5), archived.uid);
+    await recover();
+    const first = progress(filled.uid, 'expiry')!.ancestry!;
+    assert.equal(first.height, finalized - 16);
+    assert.equal(first.rootHash, fakeBlockHash(finalized));
+    assert.equal(first.target, cutoff + 1);
+    assert.equal(progress(archived.uid, 'expiry')?.ancestry?.target, cutoff - 5 + 1);
+    assert.equal(progress(filled.uid, 'trade'), undefined);
+    assert.equal(bn.placed.length, 0);
+    await engine.drain();
+    engine = connect();
+    assert.deepEqual(progress(filled.uid, 'expiry')?.ancestry, first);
+    finalized = tip;
+    let sawRenewal = false;
+    for (let i = 0; i < 10 && !progress(filled.uid, 'trade')?.ancestry; i++) {
+      await recover();
+      sawRenewal ||= !!progress(filled.uid, 'expiry')?.renewal?.ancestry;
+      assert.equal(bn.placed.length, 0);
+    }
+    assert.equal(sawRenewal, true);
+    const path = progress(filled.uid, 'trade')!.ancestry!;
+    assert.deepEqual([path.rootHash, path.target, path.height], [fakeBlockHash(cutoff), traded, cutoff - 16]);
+    await engine.drain();
+    engine = connect();
+    assert.deepEqual(progress(filled.uid, 'trade')?.ancestry, path);
+    for (let i = 0; i < 5 && !bn.placed.length; i++) await recover();
+    await recover();
+    assert.equal(engine.store.getCowOrder(filled.uid)?.status, 'filled');
+    assert.equal(engine.store.getCowOrder(archived.uid)?.status, 'expired');
+    const proof = engine.store.db.prepare('SELECT finalized_block_hash, finalized_anchor_hash FROM apyx_cow_orders WHERE order_uid = ?');
+    for (const [uid, height] of [[filled.uid, cutoff], [archived.uid, cutoff - 5]] as const) {
+      const row = proof.get(uid)!;
+      assert.deepEqual([row.finalized_block_hash, row.finalized_anchor_hash], [fakeBlockHash(height), fakeBlockHash(finalized)]);
+      assert.equal(progress(uid, 'expiry'), undefined);
+      assert.equal(progress(uid, 'trade'), undefined);
+    }
+    assert.equal(engine.store.listActivePositions('live')[0]?.apxQtyRaw, filled.executedBuyAmount);
+    assert.equal(bn.placed.length, 1);
+    assert.ok(batches.length > 0 && batches.every(size => size > 0 && size <= 16));
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -2061,8 +2273,7 @@ async function createVmVaultWorld(options: {
     const bHash = `0x${blockNumber.toString(16).padStart(64, '0')}`;
     blocks.set(bHex, {
       number: bHex,
-      hash: bHash,
-      parentHash: `0x${(blockNumber - 1n).toString(16).padStart(64, '0')}`,
+      hash: bHash, parentHash: numericBlockHash(blockNumber - 1n),
       transactions: [{ from, nonce: toQty(tx.nonce), hash: txHash, blockHash: bHash, blockNumber: bHex }],
       timestamp: toQty(blockTimestamp),
       baseFeePerGas: '0x3b9aca00',
@@ -2093,8 +2304,7 @@ async function createVmVaultWorld(options: {
       if (method === 'eth_chainId') return '0x1';
       if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
       if (method === 'eth_getLogs') {
-        const filter = params[0] as { fromBlock: string; toBlock: string };
-        return settlementLogs.filter(l => Number(l.blockNumber) >= Number(filter.fromBlock) && Number(l.blockNumber) <= Number(filter.toBlock));
+        return logsForBlock(settlementLogs, params[0] as Parameters<typeof logsForBlock>[1]);
       }
       if (method === 'eth_getBlockByNumber') {
         const tag = String(params[0]);
@@ -2102,16 +2312,15 @@ async function createVmVaultWorld(options: {
           const height = tag === 'finalized' ? heldFinalizedHeight ?? blockNumber : blockNumber;
           return {
             number: toQty(height),
-            hash: `0x${height.toString(16).padStart(64, '0')}`,
-            parentHash: `0x${(height - 1n).toString(16).padStart(64, '0')}`,
-            timestamp: toQty(blockTimestamp),
+            hash: numericBlockHash(height), parentHash: numericBlockHash(height - 1n),
+            timestamp: toQty(blockTimestamp - (blockNumber - height) * 12n),
             baseFeePerGas: '0x3b9aca00',
           };
         }
         const known = blocks.get(tag.toLowerCase());
         if (known) return known;
         const height = BigInt(tag);
-        return { number: tag, hash: '0x' + height.toString(16).padStart(64, '0'),
+        return { number: tag, hash: numericBlockHash(height), parentHash: numericBlockHash(height - 1n),
           timestamp: toQty(blockTimestamp - (blockNumber - height) * 12n) };
       }
       if (method === 'eth_getBalance') {
@@ -2136,6 +2345,7 @@ async function createVmVaultWorld(options: {
       }
       if (method === 'eth_call') {
         const callObj = params[0] as { from?: string; to: string; data: string };
+        if (callObj.to.toLowerCase() === historyAddress) return numericBlockHash(BigInt(callObj.data));
         const res = await callVm(callObj.from ?? deployer, callObj.to, callObj.data, true);
         if (!res.ok) throw new Error(`eth_call reverted: ${res.data}`);
         return res.data;

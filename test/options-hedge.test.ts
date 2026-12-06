@@ -897,24 +897,85 @@ test('M50 逐笔证据：无成交编号的同一行只抬高单笔下限', () =
   await check('filled', '0.5');
 }));
 
-test('M50 逐笔证据：循环游标跨重启保留未决，尾页修正后结清', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+test('M50 逐笔证据：循环游标跨重启保留未决，环中任一页修正后结清', async t => {
+  for (const repair of ['one', 'two', 'new-branch']) await t.test(repair, () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const original = s.fake.fetch;
+    let fixed = false;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.2';
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      const cursor = url.searchParams.get('cursor') ?? '';
+      const nextPageCursor = cursor === 'new-end' || (fixed && cursor === repair) ? ''
+        : fixed && repair === 'new-branch' && cursor === 'one' ? 'new-end' : cursor === 'one' ? 'two' : 'one';
+      return ok({ category: 'linear', list: [{ ...fill, execQty: '0.2' }], nextPageCursor });
+    };
+    await check('unknown', '0.2');
+    await restart();
+    await check('unknown', '0.2');
+    fixed = true;
+    await check('partial', '0.2');
+  }));
+});
+
+test('M50 逐笔证据：旧游标复读失败后同轮首页引用它，必须亲自读尽才结清', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
   const original = s.fake.fetch;
-  let fixed = false;
-  s.fake.perpVisible = true;
-  order.status = 'Cancelled';
-  order.cumExecQty = '0.2';
+  let phase = 0, oneReads = 0;
   s.fake.fetch = async (input, init) => {
     const url = new URL(input);
     if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
-    const cursor = url.searchParams.get('cursor') ?? '';
-    const nextPageCursor = cursor === 'one' ? 'two' : cursor === 'two' && fixed ? '' : 'one';
-    return ok({ category: 'linear', list: [{ ...fill, execQty: '0.2' }], nextPageCursor });
+    const cursor = url.searchParams.get('cursor');
+    if (!cursor) {
+      const list = phase === 1 ? [{ orderId: 'external', symbol: 'ETHUSDT' }] : [{ ...fill, execQty: '0.2' }];
+      return ok({ category: 'linear', list, nextPageCursor: 'one' });
+    }
+    if (cursor === 'two') return phase === 0 ? fail(10016, 503) : ok({ category: 'linear', list: [], nextPageCursor: '' });
+    oneReads++;
+    if (phase === 1 || phase === 2) return fail(10016, 503);
+    return ok({ category: 'linear', list: phase === 3 ? [{ ...fill, execId: 'B', execQty: '0.3' }] : [], nextPageCursor: phase === 0 ? 'two' : '' });
   };
   await check('unknown', '0.2');
+  for (phase = 1; phase <= 2; phase++) {
+    await restart();
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.2';
+    await check('unknown', '0.2');
+  }
   await restart();
-  await check('unknown', '0.2');
-  fixed = true;
-  await check('partial', '0.2');
+  const before = oneReads;
+  await check('unknown', '0.5');
+  assert.ok(oneReads > before);
+  order.cumExecQty = '0.5';
+  await check('filled', '0.5');
+}));
+
+test('M50 逐笔证据：新首页换出另一条尾页时，两条分支的成交都要核实', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  const original = s.fake.fetch;
+  let recovered = false;
+  const tails = new Set<string>();
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    const cursor = url.searchParams.get('cursor');
+    if (cursor && !recovered) return fail(10016, 503);
+    if (cursor) tails.add(cursor);
+    const next = cursor ? '' : recovered ? 'new-tail' : 'old-tail';
+    const id = cursor ?? (recovered ? 'new-head' : 'old-head');
+    return ok({ category: 'linear', list: [{ ...fill, execId: id, execQty: '0.1' }], nextPageCursor: next });
+  };
+  await check('unknown', '0.1');
+  await restart();
+  recovered = true;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.2';
+  await check('unknown', '0.4');
+  assert.deepEqual([...tails].sort(), ['new-tail', 'old-tail']);
+  order.cumExecQty = '0.4';
+  await check('partial', '0.4');
 }));
 
 test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {

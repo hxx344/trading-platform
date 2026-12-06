@@ -41,6 +41,17 @@ export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {
   if (hedge.reconciliation) {
     const { anonymous, ...journal } = hedge.reconciliation;
     if (anonymous) journal.bounds = [...journal.bounds ?? [], ...anonymous.map(fill => ({ ...fill, unidentified: true as const }))];
+    // Older scans kept a cached edge even for a page explicitly awaiting a retry. Re-read every such cursor.
+    if (journal.pages?.length && journal.cursors?.length) {
+      const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+      for (const cursor of journal.cursors) {
+        const successor = pages.get(cursor);
+        pages.delete(cursor);
+        if (successor && !pages.has(successor)) pending.add(successor);
+      }
+      journal.pages = [...pages];
+      journal.cursors = coverageQueue(pages, pending);
+    }
     if (journal.readGuard === 'reading') journal.readGuard = 'interrupted';
     return journal;
   }
@@ -52,19 +63,51 @@ export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {
 const higher = (a: string, b: string): string => cmp(a, b) >= 0 ? a : b;
 const execId = (row: Row): string => typeof row.execId === 'string' && row.execId.trim() ? row.execId : '';
 
-export function advanceHedgePage(journal: HedgeReconciliation, cursor: string, next: string): { journal: HedgeReconciliation; joined: boolean } {
-  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
-  const joined = !!next && pages.has(next);
-  // A cursor visited in an earlier slice may close a cycle across restarts. It can never certify the end.
-  const path = new Set([cursor]);
-  for (let tail = next; tail; tail = pages.get(tail) ?? '') {
-    if (path.has(tail)) throw new Error('永续成交的分页游标跨轮重复');
-    path.add(tail);
+/** Known edges constitute coverage only when every discovered path ends. Failed or cyclic pages need actual reads. */
+function coverageQueue(pages: Map<string, string>, pending: Set<string>): string[] {
+  const examined = new Set<string>(), cyclic = new Set<string>();
+  for (const first of pages.keys()) {
+    let cursor = first;
+    const path = new Set<string>();
+    while (cursor && pages.has(cursor) && !examined.has(cursor) && !path.has(cursor)) {
+      path.add(cursor);
+      cursor = pages.get(cursor)!;
+    }
+    if (cursor && !pages.has(cursor)) pending.add(cursor);
+    if (path.has(cursor)) {
+      const start = cursor;
+      do { cyclic.add(cursor); cursor = pages.get(cursor)!; } while (cursor !== start);
+    }
+    for (const member of path) examined.add(member);
   }
-  if (cursor) pages.set(cursor, next);
-  pending.delete(cursor);
-  if (joined) pending.delete(next); else if (next) pending.add(next);
-  return { journal: { ...journal, pages: [...pages], cursors: [...pending] }, joined };
+  for (const cursor of cyclic) pending.add(cursor);
+  // A failed/unread page has no outgoing edge. A validated page only needs retrying while it belongs to a cycle.
+  return [...pending].filter(cursor => !pages.has(cursor) || cyclic.has(cursor));
+}
+
+export function verifiedHedgePage(journal: HedgeReconciliation, cursor: string, next: string): HedgeReconciliation {
+  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+  if (cursor) {
+    pages.set(cursor, next);
+    pending.delete(cursor); // Only reading this very page retires its explicit obligation.
+  }
+  if (next && !pages.has(next)) pending.add(next);
+  const cursors = coverageQueue(pages, pending);
+  return { ...journal, pages: [...pages], cursors };
+}
+
+export function failedHedgePage(journal: HedgeReconciliation, cursor: string, rawNext: string): HedgeReconciliation {
+  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+  // An invalid envelope can reveal a real branch. Neither that branch nor the failed page has a reliable current edge.
+  for (const key of [cursor, rawNext]) {
+    if (!key) continue;
+    const oldNext = pages.get(key);
+    pages.delete(key);
+    if (oldNext && !pages.has(oldNext)) pending.add(oldNext);
+    if (key === cursor) pending.delete(key); // Move an attempted page behind other work.
+    pending.add(key);
+  }
+  return { ...journal, cursors: coverageQueue(pages, pending), pages: [...pages] };
 }
 
 function otherIdentity(hedge: Hedge, row: Row): boolean {
@@ -169,7 +212,9 @@ export function observeHedgeExecutions(hedge: Hedge, rows: Row[], nextCursor?: s
   let journal = hedge.reconciliation!;
   if (hedge.evidence === 'conflict') return null;
   if (rows.length && !journal.sawRows) journal = { ...journal, sawRows: true };
-  if (nextCursor && !journal.cursors?.includes(nextCursor)) journal = { ...journal, cursors: [...journal.cursors ?? [], nextCursor] };
+  if (nextCursor && !journal.cursors?.includes(nextCursor) && !journal.pages?.some(([cursor]) => cursor === nextCursor)) {
+    journal = { ...journal, cursors: [...journal.cursors ?? [], nextCursor] };
+  }
   if (unreadableRows && !journal.unattributedFill) journal = { ...journal, unattributedFill: true };
   if (!rows.length && journal === hedge.reconciliation) return null;
   journal = recordExclusions(journal, rows.filter(row => otherIdentity(hedge, row)));

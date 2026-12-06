@@ -13,8 +13,8 @@ import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarize
 import type { OptionsClient, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type PerpInstrument, type PlanHedge } from './hedge.ts';
-import { advanceHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence } from './hedge-evidence.ts';
-import { MAX_PAGES, PageBudgetReached } from './listing.ts';
+import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
+import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
@@ -1729,43 +1729,44 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (order) seenOrder('', order);
       return order;
     });
-    const scanFills = async (): Promise<boolean> => {
-      const journal = hedge.reconciliation!;
+    const scanFills = () => guardedRead(async (): Promise<boolean> => {
+      const journal = hedge.reconciliation!, oldWork = !!journal.cursors?.length;
       if (journal.coverage !== 'incomplete') touchHedge(task, { reconciliation: { ...journal, coverage: 'incomplete' } });
-      const advanced = (cursor: string, next: string) => {
-        const slot = advanceHedgePage(hedge.reconciliation!, cursor, next);
-        touchHedge(task, { reconciliation: slot.journal });
-        return slot.joined;
-      };
-      const readSlice = async (start: string, limit: number): Promise<boolean> => {
+      const visit = async (cursor: string, signal: AbortSignal): Promise<boolean> => {
+        let rawNext = '', observed = false;
+        const page = (rows: Row[], next = '', unreadable = false) => {
+          rawNext = next;
+          observed = true;
+          const patch = observeHedgeExecutions(hedge, rows, next, unreadable);
+          if (patch) touchHedge(task, patch);
+        };
+        const advanced = (current: string, next: string) => {
+          touchHedge(task, { reconciliation: verifiedHedgePage(hedge.reconciliation!, current, next) });
+        };
         try {
-          await guardedRead(async () => {
-            let sawPage = false;
-            const page = (rows: Row[], next?: string, unreadable?: boolean) => {
-              sawPage = true;
-              const patch = observeHedgeExecutions(hedge, rows, next, unreadable);
-              if (patch) touchHedge(task, patch);
-            };
-            const rows = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, { start, limit, advanced });
-            if (!sawPage) page(rows);
-          });
+          const rows = await client.perpExecutions(hedge.link, signal, page, { start: cursor, advanced });
+          if (!observed) { page(rows); advanced(cursor, ''); }
           return true;
         } catch (error) {
-          if (error instanceof PageBudgetReached) return true; // Its continuation is already durable.
+          touchHedge(task, { reconciliation: failedHedgePage(hedge.reconciliation!, cursor, rawNext) });
           log(`BTC 永续订单 ${hedge.link} 成交页读取失败：${describe(error)}`);
           return false;
         }
       };
-      const tail = journal.cursors?.[0], limit = tail ? Math.floor(MAX_PAGES / 2) : MAX_PAGES;
-      if (tail && !await readSlice(tail, limit)) {
-        const current = hedge.reconciliation!, pending = current.cursors ?? [];
-        if (pending.length > 1 && pending[0] === tail) touchHedge(task, { reconciliation: { ...current, cursors: [...pending.slice(1), tail] } });
+      // Always verify the current head. A bad head cannot take away the tail's own deadline or move its FIFO position.
+      const headRead = await visit('', AbortSignal.timeout(READ_MS));
+      const tried = new Set<string>(), signal = AbortSignal.timeout(READ_MS);
+      while ((headRead || oldWork) && tried.size < MAX_PAGES - 1 && !signal.aborted) {
+        const next = hedge.reconciliation!.cursors?.find(cursor => !tried.has(cursor));
+        if (!next) break;
+        tried.add(next);
+        await visit(next, signal);
       }
-      const headRead = await readSlice('', limit), current = hedge.reconciliation!;
+      const current = hedge.reconciliation!;
       if (!headRead || current.cursors?.length) throw new Error('永续成交仍有未核实的分页');
       touchHedge(task, { reconciliation: { ...current, coverage: 'complete', cursors: undefined, pages: undefined, sawRows: undefined } });
       return !current.sawRows;
-    };
+    });
     const withinHistory = () => hedge.createdAt !== null && now() >= hedge.createdAt && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
     const settle = (order: Row, checkedFills: boolean) => {
       const outcome = perpOutcome(order, hedge);

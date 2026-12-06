@@ -13,7 +13,7 @@ const operations: Record<string, string> = {
   stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',
   'live-start': '开始实盘', 'live-stop': '停止实盘', deploy: '部署合约',
   config: '保存参数', 'emergency-cancel': '急停全撤', unwind: '强平仓位', dismiss: '核实归档', approve: '链上授权',
-  'vault-emergency-pause': '金库链上锁定', 'vault-invalidate': '金库链上作废', 'vault-deploy': '一键部署金库',
+  'vault-emergency-pause': '金库链上锁定', 'vault-invalidate': '金库链上作废',
   'fl-config': '循环贷保存参数', 'fl-start': '循环贷启动', 'fl-pause': '循环贷暂停', 'fl-stop': '循环贷停止',
   'fl-trigger': '循环贷手动开仓', 'fl-deloop': '循环贷单块平仓', 'fl-emergency-pause': '循环贷金库锁定',
   'fl-vault-deploy': '部署循环贷金库', 'fl-dismiss': '循环贷核实归档', 'fl-reset-reverts': '重置回滚熔断',

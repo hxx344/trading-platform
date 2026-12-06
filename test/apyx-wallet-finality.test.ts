@@ -8,6 +8,7 @@ import { FinalityProofPending, parseFinalityBlockHeader, resolveFinalizedAncesto
 import type { ApyxApproveTxRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
 import { inspectWalletTx } from '../src/apyx/inspect-wallet-tx.ts';
 import { checkApproveReceipt, checkLegacyNonceBeforeSigning, planApproveTransaction, planVaultOperatorTx, recoverOriginalWalletTx, signApproveTransaction, signVaultOperatorTx, writeApyxWallet, type ApyxReceiptSearches } from '../src/apyx/wallet.ts';
+import { computeRuntimeCodeHash } from '../src/apyx/vault-codec.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../src/apyx/contracts.ts';
 import { addressOf, toQuantity } from '../src/mev/codec.ts';
 import { RpcError, type RpcClient } from '../src/mev/rpc.ts';
@@ -107,6 +108,7 @@ test('准备阶段断点和可疑广播分开；本机仅导出同一原哈希�
     if (method === 'eth_getTransactionCount') return '0x5';
     if (method === 'eth_maxPriorityFeePerGas') return '0x50';
     if (method === 'eth_estimateGas') return '0x1000';
+    if (method === 'eth_getCode') return '0x600160005260206000f3';
     throw Error(method);
   });
   try {
@@ -140,9 +142,21 @@ test('准备阶段断点和可疑广播分开；本机仅导出同一原哈希�
     assert.throws(() => inspectWalletTx(exportArgs), /EEXIST/);
     assert.throws(() => recoverOriginalWalletTx({ ...sent, amountRaw: '568' }, { privateKey: key }), /原交易哈希不符/);
     assert.throws(() => recoverOriginalWalletTx({ ...sent, spender: APYX_CONTRACTS.apxUsd }, { privateKey: key }), /授权地址/);
-    const vaultWallet = { mode: 'vault' as const, operatorPrivateKey: key, vaultAddress: vault };
+    const mockCodeHash = computeRuntimeCodeHash('0x600160005260206000f3');
+    const vaultWallet = {
+      mode: 'vault' as const,
+      operatorPrivateKey: key,
+      vaultAddress: vault,
+      expectedCodeHash: mockCodeHash,
+      domainName: 'VaultCore',
+      domainVersion: '1',
+    };
     const uid = vaultRow(original, 5, 'prepared').orderUids[0]!;
-    const vaultPlan = await planVaultOperatorTx(rpc, vault, account, { kind: 'invalidate_orders', orderUids: [uid] });
+    const vaultPlan = await planVaultOperatorTx(rpc, vault, account, mockCodeHash, { kind: 'invalidate_orders', orderUids: [uid] });
+    await assert.rejects(
+      () => planVaultOperatorTx(rpc, vault, account, '0x' + 'ee'.repeat(32), { kind: 'invalidate_orders', orderUids: [uid] }),
+      /expectedCodeHash/,
+    );
     const signedVault = signVaultOperatorTx(vaultPlan, key);
     const vaultTx = { ...vaultRow(signedVault.hash, 5, 'prepared'), ...vaultPlan };
     store.insertVaultTx(vaultTx, true);

@@ -20,19 +20,16 @@ export const COW_CONTRACTS = {
   vaultRelayer: '0xC92E8bdf79f0507f65a392b0ab4667716BFE0110',
 } as const;
 export const COW_API_BASE = 'https://api.cow.fi/mainnet';
+export const COW_MAINNET_DOMAIN_SEPARATOR_HEX = '0xc078f884a2676e1345748b1feace7b0abee5d00ecadb6e574dcdd109a63e8943';
 export const APYX_WALLET_FILE = 'apyx-wallet.json';
-export const APYX_VAULT_SETUP_FILE = 'apyx-vault-setup.json';
-export const APYX_VAULT_KNOWN_FILE = 'apyx-vault-known.json';
-// v0.196.0 金库运行时代码的 keccak256，供恢复旧金库时识别。
-export const VAULT_LEGACY_RUNTIME_HASH = '0x6d8d8d038c0d67aee8d53600d69e23c53f0214239c56bdce24cacc57e80c842c';
 
-/** 金库身份读取须覆盖已确认的创建区块，区块时间允许滞后 120 秒或领先本机 30 秒。 */
+/** 金库身份读取须覆盖已确认的历史高度，区块时间允许滞后 120 秒或领先本机 30 秒。 */
 export function vaultHeadIsCurrent(
-  blockNumber: number, blockTimestampMs: number, nowMs: number, creationHeight: number,
+  blockNumber: number, blockTimestampMs: number, nowMs: number, minHeight = 0,
 ): boolean {
   const ageMs = nowMs - blockTimestampMs;
-  return Number.isSafeInteger(creationHeight) && creationHeight >= 0
-    && Number.isSafeInteger(blockNumber) && blockNumber >= creationHeight
+  return Number.isSafeInteger(minHeight) && minHeight >= 0
+    && Number.isSafeInteger(blockNumber) && blockNumber >= minHeight
     && Number.isSafeInteger(blockTimestampMs) && blockTimestampMs > 0
     && Number.isSafeInteger(nowMs) && nowMs > 0
     && ageMs >= -30_000 && ageMs <= 120_000;
@@ -50,7 +47,7 @@ export function isVaultRecoveryAction(intent: { action: string; amount?: unknown
     case 'pause':
     case 'emergencyPause':
     case 'bumpOrderEpoch':
-    case 'invalidateCowOrders':
+    case 'invalidateOrders':
     case 'cancelOwnershipTransfer':
     case 'acceptOwnership':
       return true;

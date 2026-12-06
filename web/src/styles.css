@@ -971,7 +971,8 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .apyx-form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px}
 .aster-desk .apyx-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .aster-desk .apyx-field label{font-size:11.5px;color:var(--text-tertiary)}
-.aster-desk .apyx-field input[type="text"],.aster-desk .apyx-field input[type="password"],.aster-desk .apyx-field input[type="number"],.aster-desk .apyx-field select{width:100%;min-width:0;box-sizing:border-box;padding:7px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:12.5px;font-family:var(--font-mono)}
+.aster-desk .apyx-field input[type="text"],.aster-desk .apyx-field input[type="password"],.aster-desk .apyx-field input[type="number"],.aster-desk .apyx-field select,.aster-desk .apyx-field textarea{width:100%;min-width:0;box-sizing:border-box;padding:7px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:12.5px;font-family:var(--font-mono)}
+.aster-desk .apyx-field textarea{resize:vertical;min-height:92px;line-height:1.45}
 .aster-desk .apyx-field select{font-family:var(--font-sans)}
 .aster-desk .apyx-field-span-2{grid-column:span 2}
 .aster-desk .apyx-preset-row{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}

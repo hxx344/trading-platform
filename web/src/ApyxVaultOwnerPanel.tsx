@@ -1,9 +1,9 @@
 // Apyx ERC-1271 代理金库「极简冷钱包 Owner 操作台」（#/apyx/wallet 已就绪态）。
-// 替代原有 14 项底层 Calldata 下拉框：
+// 替代原有 13 项底层 Calldata 下拉框：
 // 1) 开跑前 3 步检查清单（合约就绪 → 转入 USDC → 授权 CoW）；
 // 2) 浏览器钱包（MetaMask / Rabby / OKX / 硬件钱包插件）一键直签 + Safe Transaction Builder JSON 一键导出双通道；
 // 3) 3 张高频人话操作卡（授权 CoW、向金库转入 USDC、提取金库资金，全部人类可读数字，零 1e6/1e18/wei 心算）；
-// 4) 暂停锁定态醒目一键 unpause；低频专家管理与完整 14 项 Calldata 生成器收进折叠区。
+// 4) 暂停锁定态醒目一键 unpause；低频专家管理与完整 13 项 Calldata 生成器收进折叠区。
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -26,6 +26,7 @@ import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { api, ApiError } from './api.ts';
+import { sameApyxAddress } from './apyx-address.ts';
 import { vaultIntentBlocker, type VaultBinding } from './apyx-vault-binding.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -81,7 +82,6 @@ export interface ApyxVaultOwnerPanelProps {
 interface VaultPreview {
   intent: VaultIntent;
   call: VaultOwnerCalldataReply;
-  legacy: boolean;
   provider: Eip1193Provider | null;
 }
 
@@ -145,12 +145,10 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
   // 导出 Safe / Calldata 抽屉态
   const [exportedPreview, setExportedPreview] = useState<VaultPreview | null>(null);
 
-  // 折叠的高级 14 项原始 Calldata 工具状态
+  // 折叠的高级 13 项原始 Calldata 工具状态
   const [advDraft, setAdvDraft] = useState<VaultOwnerCalldataDraft>(() => ({
     action: 'setGuardConfig',
     vaultAddress: vaultAddr,
-    owner: ownerAddr,
-    operator: binding?.operator ?? '',
     newOperator: '',
     newOwner: '',
     token: 'USDC',
@@ -170,11 +168,11 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
   const providerRef = useRef(activeWallet?.provider);
   providerRef.current = activeWallet?.provider;
   const visibleCall = (preview: VaultPreview | null) =>
-    preview && preview.provider === (activeWallet?.provider ?? null) && preview.legacy === (v?.legacy === true) && !blockerFor(preview.intent) ? preview.call : null;
+    preview && preview.provider === (activeWallet?.provider ?? null) && !blockerFor(preview.intent) ? preview.call : null;
   const advReply = visibleCall(advPreview);
   const exportedCall = visibleCall(exportedPreview);
 
-  // 统一更新高级 14 项草稿：任何字段或预设变动一律递增草稿代次并清空已生成的陈旧载荷，防止在途旧响应或导出与当前输入错配
+  // 统一更新高级 13 项草稿：任何字段或预设变动一律递增草稿代次并清空已生成的陈旧载荷，防止在途旧响应或导出与当前输入错配
   const updateAdvDraft = (patch: Partial<VaultOwnerCalldataDraft> | ((prev: VaultOwnerCalldataDraft) => VaultOwnerCalldataDraft)) => {
     advDraftSeqRef.current += 1;
     setAdvDraft(prev => (typeof patch === 'function' ? patch(prev) : { ...prev, ...patch }));
@@ -323,20 +321,19 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
   };
 
   const fetchCalldata = async (body: VaultIntent, previewOnly = false): Promise<VaultPreview | null> => {
-    const legacy = stateRef.current.wallet.vault?.legacy === true;
     const blocker = blockerFor(body);
     if (blocker) throw new Error(blocker);
     try {
       const { encodeVaultIntent, verifyVaultIntent, verifyWalletVault } = await import('./apyx-vault-intent.ts');
-      const local = encodeVaultIntent(body, legacy);
+      const local = encodeVaultIntent(body);
       const [remote] = await Promise.all([
-        api<unknown>(`${APYX_EXEC_BASE}/vault/owner-calldata`, { body, timeoutMs: 15_000 }),
-        previewOnly && activeWallet ? verifyWalletVault(activeWallet.provider, binding, body, legacy, v?.pendingOwner ?? null, v?.creationHeight ?? null) : null,
+        api<unknown>(`${APYX_EXEC_BASE}/vault/owner-calldata`, { body, timeoutMs: 25_000 }),
+        previewOnly && activeWallet ? verifyWalletVault(activeWallet.provider, binding, body, v?.pendingOwner ?? null) : null,
       ]);
       const currentBlocker = blockerFor(body);
-      if (currentBlocker || legacy !== (stateRef.current.wallet.vault?.legacy === true)) throw new Error(currentBlocker ?? '金库版本已变化，请重新核对');
+      if (currentBlocker) throw new Error(currentBlocker);
       if (providerRef.current !== activeWallet?.provider) throw new Error('浏览器钱包已切换，请重新核验');
-      return { intent: body, legacy, provider: activeWallet?.provider ?? null, call: verifyVaultIntent(local, remote) };
+      return { intent: body, provider: activeWallet?.provider ?? null, call: verifyVaultIntent(local, remote) };
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
@@ -454,10 +451,15 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       if (opts.allowAnySender) {
         requiredFrom = conn.address;
       } else if (opts.requirePendingOwner) {
-        if (!snapIdentity.pendingOwner) {
+        if (snapIdentity.pendingOwner) {
+          requiredFrom = snapIdentity.pendingOwner;
+        } else if (initialV?.stateReadUnauthorized && binding) {
+          const { verifyWalletVault } = await import('./apyx-vault-intent.ts');
+          const verified = await verifyWalletVault(activeWallet.provider, binding, body, null);
+          requiredFrom = verified.onchainPendingOwner;
+        } else {
           throw new Error('当前链上无待接收的 pendingOwner，无法执行所有权接管');
         }
-        requiredFrom = snapIdentity.pendingOwner;
       } else {
         const candidate = opts.requiredSender !== undefined ? opts.requiredSender : binding?.owner;
         if (!candidate || isZeroEthAddress(candidate)) {
@@ -495,9 +497,9 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       if (!ok || !dialog.isAlive()) return;
 
       const { verifyWalletVault } = await import('./apyx-vault-intent.ts');
-      await verifyWalletVault(activeWallet.provider, binding, body, preview.legacy, snapIdentity.pendingOwner, stateRef.current.wallet.vault?.creationHeight ?? null);
+      await verifyWalletVault(activeWallet.provider, binding, body, opts.requirePendingOwner ? requiredFrom : snapIdentity.pendingOwner);
       // 弹窗确认返回后防漂移复核（L091）：若金库绑定或 Owner / pendingOwner 在弹窗期间发生变化，中止广播
-      if (!dialog.isAlive() || !isIdentityStillMatch() || blockerFor(body) || preview.legacy !== (stateRef.current.wallet.vault?.legacy === true)) {
+      if (!dialog.isAlive() || !isIdentityStillMatch() || blockerFor(body)) {
         setNotice({ tone: 'warning', text: '确认期间金库绑定或链上所有权状态已变更，已中止签名，请核对后重试' });
         return;
       }
@@ -623,14 +625,13 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
   const handleSendAdvancedViaWallet = () => {
     if (!advReply || !advPreview) return;
     void executeOwnerAction('adv-send', advPreview.intent, 'wallet', {
-      allowAnySender: advDraft.action === 'deploy',
       requirePendingOwner: advDraft.action === 'acceptOwnership',
-      rejectAddresses: advDraft.action === 'deploy' ? [advDraft.operator.trim(), w.operatorAddress] : undefined,
       title: `高级操作 · ${advDraft.action}`,
     });
   };
 
   const checklist = vaultReadyChecklist(state, fundingError);
+  const stateReadUnauthorized = Boolean(v?.stateReadUnauthorized);
   const pendingOwnerAddr = v?.pendingOwner && !isZeroEthAddress(v.pendingOwner) ? v.pendingOwner : '';
   const ownerMatchesConnected = Boolean(walletConn && ownerAddr && walletConn.address === ownerAddr.toLowerCase());
   const quickApprove = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken));
@@ -640,22 +641,21 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
     ? '请先载入当前链上护栏、选择默认护栏或编辑参数'
     : advRequest.ok ? blockerFor(advRequest.body) : advRequest.error;
   const pendingOwnerMatchesConnected = Boolean(walletConn && pendingOwnerAddr && walletConn.address === pendingOwnerAddr.toLowerCase());
-  // 严格失败默认拒绝：未读到链上 Owner 时绝不放行任何 Owner 签名按钮
+  // 严格失败默认拒绝：未读到链上 Owner 时绝不放行任何 Owner 签名按钮；
+  // Operator 被撤权（stateReadUnauthorized）导致服务端读不到 pendingOwner 时，交由浏览器钱包节点核实 onchainPendingOwner 后放行 acceptOwnership。
   const canSignOwnerTx = Boolean(!recoveryError && activeWallet && walletConn && walletConn.isMainnet && ownerAddr && ownerMatchesConnected);
   const canSignDepositTx = Boolean(activeWallet && walletConn && walletConn.isMainnet);
-  const canSignAcceptOwnership = Boolean(activeWallet && walletConn && walletConn.isMainnet && pendingOwnerAddr && pendingOwnerMatchesConnected);
-  const deployConnectedConflictsOperator = Boolean(
-    walletConn
-    && [advDraft.operator, w.operatorAddress].some(addr => {
-      const trimmed = typeof addr === 'string' ? addr.trim() : '';
-      return Boolean(trimmed && trimmed.toLowerCase() === walletConn.address);
-    }),
+  const canSignAcceptOwnership = Boolean(
+    activeWallet
+    && walletConn
+    && walletConn.isMainnet
+    && (pendingOwnerAddr
+      ? pendingOwnerMatchesConnected
+      : stateReadUnauthorized && binding && sameApyxAddress(binding.vaultAddress, w.vaultAddress)),
   );
-  const canSignAdvancedWalletTx = advDraft.action === 'deploy'
-    ? (canSignDepositTx && !deployConnectedConflictsOperator)
-    : advDraft.action === 'acceptOwnership'
-      ? canSignAcceptOwnership
-      : canSignOwnerTx;
+  const canSignAdvancedWalletTx = advDraft.action === 'acceptOwnership'
+    ? canSignAcceptOwnership
+    : canSignOwnerTx;
   const ownerBtnTip = !activeWallet
     ? '当前浏览器未检测到 MetaMask / Rabby 等钱包插件，可使用右侧「导出 Safe JSON」'
     : !walletConn
@@ -674,23 +674,23 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       : !walletConn.isMainnet
         ? '请先将钱包切换至以太坊主网'
         : undefined;
-  const advWalletBtnTip = advDraft.action === 'deploy'
-    ? (deployConnectedConflictsOperator ? '冷热分权拦截：当前浏览器钱包与 Operator 地址相同，请切换账号' : depositBtnTip)
-    : advDraft.action === 'acceptOwnership'
-      ? (!pendingOwnerAddr
-        ? '当前链上无待接收的 pendingOwner，无法执行所有权接管'
+  const advWalletBtnTip = advDraft.action === 'acceptOwnership'
+    ? (!pendingOwnerAddr && !stateReadUnauthorized
+      ? '当前链上无待接收的 pendingOwner，无法执行所有权接管'
+      : !activeWallet
+        ? '当前浏览器未检测到 MetaMask / Rabby 等钱包插件，可使用右侧「导出 Safe JSON」'
         : !walletConn
           ? '请先点击上方「连接冷钱包」'
           : !walletConn.isMainnet
             ? '请先将钱包切换至以太坊主网'
-            : !pendingOwnerMatchesConnected
+            : pendingOwnerAddr && !pendingOwnerMatchesConnected
               ? `当前连接账号不是待接收的新 Owner（须为 ${shortHex(pendingOwnerAddr, 8, 6)}）`
               : undefined)
-      : ownerBtnTip;
+    : ownerBtnTip;
 
   const exportedSafe = exportedCall ? buildSafeTxBuilderJson(exportedCall) : null;
   const advSafe = advReply ? buildSafeTxBuilderJson(advReply) : null;
-  const showAdvGuard = advDraft.action === 'deploy' || advDraft.action === 'setGuardConfig';
+  const showAdvGuard = advDraft.action === 'setGuardConfig';
 
   const vaultUsdcText = oc ? formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2) : '—';
   const vaultApxText = oc ? formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, 2) : '—';
@@ -1005,11 +1005,11 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       ) : null}
     </section>
 
-    {/* 4. 折叠：低频高级 Owner 管理与完整 14 项原始 Calldata 工具 */}
+    {/* 4. 折叠：低频高级 Owner 管理与完整 13 项原始 Calldata 工具 */}
     <details className="apyx-details">
       <summary>
         <ChevronDown size={15} aria-hidden="true" />
-        <span>高级 Owner 管理与完整 14 项 Calldata 工具（修改护栏 / 更换 Operator / 暂停 / 移交所有权）</span>
+        <span>高级 Owner 管理与完整 13 项 Calldata 工具（修改静态护栏 / 更换 Operator / 暂停 / 移交所有权）</span>
       </summary>
       <div className="apyx-details-body">
         <div className="apyx-card-head">
@@ -1034,17 +1034,10 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
             </select>
           </div>
 
-          {advDraft.action !== 'deploy' ? (
-            <div className="apyx-field">
-              <label htmlFor="apyx-adv-vault">Vault 金库合约地址</label>
-              <input id="apyx-adv-vault" type="text" value={advDraft.vaultAddress} onChange={e => updateAdvDraft({ vaultAddress: e.target.value })} />
-            </div>
-          ) : null}
-
-          {advDraft.action === 'deploy' ? <>
-            <div className="apyx-field"><label htmlFor="apyx-adv-owner">冷钱包 Owner 地址</label><input id="apyx-adv-owner" type="text" value={advDraft.owner} onChange={e => updateAdvDraft({ owner: e.target.value })} /></div>
-            <div className="apyx-field"><label htmlFor="apyx-adv-op">Operator 地址</label><input id="apyx-adv-op" type="text" value={advDraft.operator} onChange={e => updateAdvDraft({ operator: e.target.value })} /></div>
-          </> : null}
+          <div className="apyx-field">
+            <label htmlFor="apyx-adv-vault">Vault 金库合约地址</label>
+            <input id="apyx-adv-vault" type="text" value={advDraft.vaultAddress} onChange={e => updateAdvDraft({ vaultAddress: e.target.value })} />
+          </div>
 
           {advDraft.action === 'approveRelayer' ? <>
             <div className="apyx-field">
@@ -1095,19 +1088,16 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         {showAdvGuard ? (
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3>链上护栏参数 GuardConfig</h3>
+              <h3>链上静态护栏参数 GuardConfig</h3>
               <div className="apyx-btn-row">
-                {v?.ownerMaxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => updateAdvGuard(guardDraftFromVaultState(v))}>载入当前链上护栏</button> : null}
+                {v?.maxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => updateAdvGuard(guardDraftFromVaultState(v))}>载入当前链上护栏</button> : null}
                 <button type="button" className="button secondary" onClick={() => updateAdvGuard(DEFAULT_VAULT_GUARD_DRAFT)}>使用默认护栏</button>
               </div>
             </div>
             <div className="apyx-form-grid">
-              <div className="apyx-field"><label htmlFor="apyx-ag-maxbuy">Owner 最高买价（USD）</label><input id="apyx-ag-maxbuy" type="text" value={advDraft.guard.ownerMaxBuyPrice} onChange={e => updateAdvGuard({ ownerMaxBuyPrice: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-mindisc">最小折价（bps）</label><input id="apyx-ag-mindisc" type="text" value={advDraft.guard.minBuyDiscountBps} onChange={e => updateAdvGuard({ minBuyDiscountBps: e.target.value })} /></div>
+              <div className="apyx-field"><label htmlFor="apyx-ag-maxbuy">静态最高买价（USD）</label><input id="apyx-ag-maxbuy" type="text" value={advDraft.guard.maxBuyPrice} onChange={e => updateAdvGuard({ maxBuyPrice: e.target.value })} /></div>
+              <div className="apyx-field"><label htmlFor="apyx-ag-minsell">静态最低卖价（USD）</label><input id="apyx-ag-minsell" type="text" value={advDraft.guard.minSellPrice} onChange={e => updateAdvGuard({ minSellPrice: e.target.value })} /></div>
               <div className="apyx-field"><label htmlFor="apyx-ag-maxdur">订单最长有效期（60–600s）</label><input id="apyx-ag-maxdur" type="text" value={advDraft.guard.maxOrderDuration} onChange={e => updateAdvGuard({ maxOrderDuration: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-mincr">预言机 CR 下限</label><input id="apyx-ag-mincr" type="text" value={advDraft.guard.minOracleCr} onChange={e => updateAdvGuard({ minOracleCr: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-maxcr">预言机 CR 上限</label><input id="apyx-ag-maxcr" type="text" value={advDraft.guard.maxOracleCr} onChange={e => updateAdvGuard({ maxOracleCr: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-stale">预言机陈旧上限（秒）</label><input id="apyx-ag-stale" type="text" value={advDraft.guard.maxOracleStaleSec} onChange={e => updateAdvGuard({ maxOracleStaleSec: e.target.value })} /></div>
               <div className="apyx-field">
                 <label>卖单开关</label>
                 <label className="apyx-check">
@@ -1115,8 +1105,6 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
                   <span>允许 Vault 签发退出卖单</span>
                 </label>
               </div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-minsell">Owner 最低卖价（USD）</label><input id="apyx-ag-minsell" type="text" value={advDraft.guard.ownerMinSellPrice} onChange={e => updateAdvGuard({ ownerMinSellPrice: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-sellratio">卖单最低 CR 比例（bps）</label><input id="apyx-ag-sellratio" type="text" value={advDraft.guard.minSellCrRatioBps} onChange={e => updateAdvGuard({ minSellCrRatioBps: e.target.value })} /></div>
             </div>
           </div>
         ) : null}

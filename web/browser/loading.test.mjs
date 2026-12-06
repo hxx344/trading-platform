@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { VAULT_CREATION_CODE } from '../../src/apyx/vault-artifact.ts';
 import { loadWebApp } from '../../src/web-assets.ts';
 import { hash, launchBrowser, openPage } from './fixture.mjs';
 import { buildInfo, instrument, loadingSite, network } from './loading-fixture.mjs';
@@ -86,10 +85,15 @@ test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 ident
     }
   }
   const requested = new Set(report.runs.flatMap(run => run.chunks.map(chunk => chunk.name)));
-  const vaultChunks = [...loadWebApp(process.env.TP_WEB_TEST_DIST).assets]
-    .filter(([name, asset]) => name.endsWith('.js') && asset.body.includes(VAULT_CREATION_CODE));
-  assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的金库创建代码');
-  for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库创建代码 ' + name);
+  const jsAssets = [...loadWebApp(process.env.TP_WEB_TEST_DIST).assets]
+    .filter(([name]) => name.endsWith('.js'));
+  const vaultChunks = jsAssets
+    .filter(([, asset]) => asset.body.includes('revokeRelayerApprovals') && asset.body.includes('approveRelayer'));
+  assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的通用金库意图编码分块');
+  for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库本地核验分块 ' + name);
+  for (const [name, asset] of jsAssets) {
+    assert.ok(!asset.body.includes('ApyxCowVault'), '发布包不应包含旧合约标识 ApyxCowVault：' + name);
+  }
   if (process.env.TP_WEB_BASELINE_REPORT) writeFileSync(process.env.TP_WEB_BASELINE_REPORT, JSON.stringify(report, null, 2) + '\n');
   t.diagnostic(JSON.stringify(report));
 });

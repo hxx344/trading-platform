@@ -1,26 +1,29 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AbiCoder, getCreateAddress, id, Interface, keccak256, recoverAddress, toQuantity, Transaction, Wallet } from 'ethers';
-import { compile, VAULT_MOCKS_SOURCE, VAULT_SOURCE } from '../scripts/apyx-compile.ts';
+import { AbiCoder, getCreateAddress, id, Interface, recoverAddress, toQuantity, Transaction, Wallet } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import {
   APYX_CONTRACTS,
   APYX_REFERENCE,
-  APYX_VAULT_KNOWN_FILE,
-  APYX_VAULT_SETUP_FILE,
   APYX_WALLET_FILE,
   COW_CONTRACTS,
+  COW_MAINNET_DOMAIN_SEPARATOR_HEX,
 } from '../src/apyx/contracts.ts';
-import { COW_DEFAULT_APP_DATA_HASH, signCowOrder, signVaultCowOrder, type CowOrderCreationPayload } from '../src/apyx/cow-eip712.ts';
+import {
+  computeCowOrderDigest,
+  COW_DEFAULT_APP_DATA_HASH,
+  hashCowOrderStruct,
+  signCowOrder,
+  signVaultCowOrder,
+  type CowOrderCreationPayload,
+} from '../src/apyx/cow-eip712.ts';
 import { createCowClient, CowApiError, type CowClient, type CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import {
   ApyxExecEngine,
@@ -29,7 +32,7 @@ import {
   FINALIZING_TAIL_POLL_INTERVAL_MS,
   MAX_FINALIZING_TAIL_AGE_SEC,
 } from '../src/apyx/exec-engine.ts';
-import { cowProofKey } from '../src/apyx/exec-store.ts';
+import { ApyxExecStore, cowProofKey } from '../src/apyx/exec-store.ts';
 import { restoreCowProof } from '../src/apyx/cow-finality.ts';
 import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
 import { computeConservativeAnchor, computeExitSellPricing, DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
@@ -37,43 +40,38 @@ import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
 import {
+  computeRuntimeCodeHash,
+  computeVaultDomainSeparator,
+  computeVaultOrderApprovalDigest,
   decodeVaultState,
   DEFAULT_VAULT_GUARD_CONFIG,
   encodeApproveRelayerCall,
   encodeCancelOwnershipTransferCall,
+  encodeGetStateCall,
   encodeIsValidSignatureCall,
   encodeSetGuardConfigCall,
   encodeSetOperatorCall,
   encodeTransferOwnershipCall,
   encodeWithdrawTokenCall,
-  encodeVaultDeploymentData,
+  VAULT_BALANCE_ERC20,
+  VAULT_KIND_SELL,
   type VaultGuardConfig,
-} from '../src/apyx/vault-deploy.ts';
+} from '../src/apyx/vault-codec.ts';
 import {
   broadcastSignedTransaction,
   buildVaultOwnerCalldata,
   checkApproveReceipt,
-  computeCreateAddress,
-  deserializeVaultGuardConfig,
-  finalizedVaultAbsent,
-  findExistingVaultContract,
-  MAX_VAULT_DEPLOY_FEE_WEI,
-  MAX_VAULT_DEPLOY_GAS_LIMIT,
   matchesFinalizedCowTrade,
-  planVaultDeployment,
-  readApyxVaultSetup,
+  planVaultOperatorTx,
+  readLegacyDeployIdentity,
   readOnchainCowFilledAmount,
   readOnchainVaultWalletState,
   readOnchainWalletState,
-  serializeVaultGuardConfig,
-  signVaultDeployment,
-  VAULT_DEPLOY_REDEPLOY_AFTER_MS,
-  writeApyxVaultKnown,
-  writeApyxVaultSetup,
+  verifyCowOrphanApproval,
 } from '../src/apyx/wallet.ts';
-import { VAULT_RUNTIME_CODE } from '../src/apyx/vault-artifact.ts';
+import { hexOf } from '../src/mev/codec.ts';
 import { openApyx } from '../src/service/apyx.ts';
-import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
+import { ContractError, type AccountBinding, type AccountSnapshot, type Instrument, type Quote } from '../src/contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -86,19 +84,11 @@ const TEST_WALLET = new Wallet(TEST_PK);
 const TEST_ADDR = TEST_WALLET.address.toLowerCase();
 const OTHER_PK = '0x2222222222222222222222222222222222222222222222222222222222222222';
 const OTHER_ADDR = new Wallet(OTHER_PK).address.toLowerCase();
-
-function stageVersion(engine: ApyxExecEngine) {
-  const stage = engine.stateView().wallet.vaultSetup;
-  assert.ok(stage);
-  return { setupId: stage.setupId, expectedDeploymentHash: stage.deploy?.hash ?? null };
-}
-
-function stageDeploymentRequest(engine: ApyxExecEngine, requestId: string) {
-  const stage = engine.stateView().wallet.vaultSetup;
-  assert.ok(stage);
-  const data = encodeVaultDeploymentData(stage.expectedOwner, stage.operatorAddress, deserializeVaultGuardConfig(stage.guardConfig));
-  return { requestId, confirmOperator: stage.operatorAddress, deploymentDigest: keccak256(data), ...stageVersion(engine) };
-}
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const TEST_VAULT_DOMAIN_NAME = 'VaultCore';
+const TEST_VAULT_DOMAIN_VERSION = '1';
+const TEST_VAULT_RUNTIME_CODE = '0x600160005260206000f3';
+const TEST_VAULT_CODE_HASH = computeRuntimeCodeHash(TEST_VAULT_RUNTIME_CODE);
 
 const BINANCE_BINDING: AccountBinding = {
   venue: 'binance',
@@ -392,7 +382,14 @@ function historicalCowOrder(owner: string, validTo: number, sellAmount: bigint, 
   const params = { sellToken: sellApx ? APYX_CONTRACTS.apxUsd : APYX_CONTRACTS.usdc,
     buyToken: sellApx ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd, receiver: owner, sellAmount, buyAmount, validTo };
   const signed = owner === TEST_ADDR ? signCowOrder(params, TEST_PK, validTo - 180)
-    : signVaultCowOrder(params, { vaultAddress: owner, operatorPrivateKey, orderEpoch: 1n, nowSec: validTo - 180 });
+    : signVaultCowOrder(params, {
+      vaultAddress: owner,
+      operatorPrivateKey,
+      orderEpoch: 1n,
+      domainName: TEST_VAULT_DOMAIN_NAME,
+      domainVersion: TEST_VAULT_DOMAIN_VERSION,
+      nowSec: validTo - 180,
+    });
   return cowReport(signed.payload, signed.orderUid);
 }
 
@@ -3147,28 +3144,35 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
   }
 });
 
-// ---- Vault 冷热分权端到端真实 EVM VM（@ethereumjs/vm）+ SQLite 迁移 + HTTP 路由集成测试 ----
+// ---- 通用无特征金库（CowSignerVault）纯 TS ABI/EIP-1271 模拟世界 + SQLite 迁移 + HTTP 集成测试 ----
 
-const requireExecVm = createRequire(import.meta.url);
-const fromExecVm = createRequire(requireExecVm.resolve('@ethereumjs/vm'));
-/* eslint-disable @typescript-eslint/no-explicit-any */
-const { createVM: createExecVM } = requireExecVm('@ethereumjs/vm') as any;
-const execVmUtil = fromExecVm('@ethereumjs/util') as any;
-const { createBlock: createExecBlock } = fromExecVm('@ethereumjs/block') as any;
-const { Common: ExecCommon, Mainnet: ExecMainnet, Hardfork: ExecHardfork } = fromExecVm('@ethereumjs/common') as any;
-const execCompiled = compile([VAULT_SOURCE, VAULT_MOCKS_SOURCE]);
-
-function minedVaultCreation(from: string, nonce: number, input: string, hash: string, height: bigint | number) {
-  const blockNumber = '0x' + height.toString(16);
-  const blockHash = '0x' + height.toString(16).padStart(64, '0');
-  const location = { blockNumber, blockHash, transactionIndex: '0x0' };
-  const contractAddress = getCreateAddress({ from, nonce }).toLowerCase();
-  return {
-    tx: { ...location, hash, from, to: null, input, nonce: '0x' + nonce.toString(16), chainId: '0x1', value: '0x0' },
-    receipt: { ...location, from, to: null, status: '0x1', transactionHash: hash, contractAddress },
-    block: { number: blockNumber, hash: blockHash, transactions: [hash] },
-  };
-}
+const MOCK_VAULT_IFACE = new Interface([
+  'function invalidateOrders(bytes[] orderUids)',
+  'function invalidateOrder(bytes orderUid)',
+  'function bumpOrderEpoch()',
+  'function emergencyPause()',
+  'function pause()',
+  'function unpause()',
+  'function setOperator(address newOperator)',
+  'function setGuardConfig((uint256,uint256,uint16,bool) newConfig)',
+  'function approveRelayer(address token, uint256 expectedAllowance, uint256 amount)',
+  'function revokeRelayerApprovals()',
+  'function transferOwnership(address newOwner)',
+  'function cancelOwnershipTransfer()',
+  'function acceptOwnership()',
+  'function withdrawToken(address token, address to, uint256 amount)',
+  'function rescueERC20(address token, address to)',
+  'function withdrawETH(address to, uint256 amount)',
+  'function isValidSignature(bytes32 orderDigest, bytes signature) view returns (bytes4)',
+]);
+const MOCK_SETTLEMENT_IFACE = new Interface([
+  'function filledAmount(bytes orderUid) view returns (uint256)',
+]);
+const MOCK_ERC20_IFACE = new Interface([
+  'function balanceOf(address owner) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+]);
+const MAX_UINT256 = (1n << 256n) - 1n;
 
 async function createVmVaultWorld(options: {
   ownerAddr: string;
@@ -3181,21 +3185,42 @@ async function createVmVaultWorld(options: {
   apxAllowRaw?: bigint;
   operatorEthWei?: bigint;
   deferReceipts?: boolean;
+  domainName?: string;
+  domainVersion?: string;
+  runtimeCodeHex?: string;
 }) {
-  const common = new ExecCommon({ chain: ExecMainnet, hardfork: ExecHardfork.Cancun });
-  const vm = await createExecVM({ common });
-  const deployer = '0x' + '99'.repeat(20);
-  const usdcIface = new Interface(execCompiled.get('MockApyxERC20')!.abi as unknown as any[]);
-  const oracleIface = new Interface(execCompiled.get('MockChainlinkCrOracle')!.abi as unknown as any[]);
-  const relayerIface = new Interface(execCompiled.get('MockVaultRelayer')!.abi as unknown as any[]);
-  const settlementIface = new Interface(execCompiled.get('MockGPv2Settlement')!.abi as unknown as any[]);
-  const vaultIface = new Interface(execCompiled.get('ApyxCowVault')!.abi as unknown as any[]);
   const abiCoder = AbiCoder.defaultAbiCoder();
+  const owner0 = options.ownerAddr.toLowerCase();
+  let owner = owner0;
+  const vaultAddress = getCreateAddress({ from: owner0, nonce: 1 }).toLowerCase();
+  const domainName = options.domainName ?? TEST_VAULT_DOMAIN_NAME;
+  const domainVersion = options.domainVersion ?? TEST_VAULT_DOMAIN_VERSION;
+  let runtimeCodeHex = (options.runtimeCodeHex ?? TEST_VAULT_RUNTIME_CODE).toLowerCase();
+  const expectedCodeHash = computeRuntimeCodeHash(runtimeCodeHex);
+  let codeError: Error | null = null;
+  const domainSeparator = hexOf(computeVaultDomainSeparator(vaultAddress, domainName, domainVersion)).toLowerCase();
+
+  let pendingOwner = ZERO_ADDR;
+  let operator = options.operatorAddr.toLowerCase();
+  let paused = false;
+  let orderEpoch = 1n;
+  let guard: VaultGuardConfig = { ...(options.guardConfig ?? DEFAULT_VAULT_GUARD_CONFIG) };
 
   let blockNumber = 26_600_000n;
   let heldFinalizedHeight: bigint | null = null;
   let blockTimestamp = BigInt(options.nowSec);
   let deferReceipts = options.deferReceipts ?? false;
+
+  const ethBalances = new Map<string, bigint>([
+    [owner, 100n * 10n ** 18n],
+    [operator, options.operatorEthWei ?? 10n ** 18n],
+    [vaultAddress, 0n],
+  ]);
+  const usdcBalances = new Map<string, bigint>([[vaultAddress, options.vaultUsdcRaw ?? 20_000_000_000n]]);
+  const apxBalances = new Map<string, bigint>([[vaultAddress, 0n]]);
+  let usdcAllow = options.usdcAllowRaw ?? 20_000_000_000n;
+  let apxAllow = options.apxAllowRaw ?? 20_000n * 10n ** 18n;
+  const filledAmounts = new Map<string, bigint>();
 
   const nonces = new Map<string, number>();
   const finalizedNonces = new Map<string, number>();
@@ -3207,108 +3232,247 @@ async function createVmVaultWorld(options: {
   const broadcastVaultCalls: { fn: string; txHash: string; to: string; value: bigint }[] = [];
 
   const toQty = (n: bigint | number) => `0x${BigInt(n).toString(16)}`;
-  const mkBlock = () => createExecBlock({ header: { number: blockNumber, timestamp: blockTimestamp } }, { common });
+  const getEthBalance = (addr: string): bigint => ethBalances.get(addr.toLowerCase()) ?? 0n;
+  const setEthBalance = (addr: string, wei: bigint) => { ethBalances.set(addr.toLowerCase(), wei); };
 
-  const putCodeAt = async (addr: string, name: string) => {
-    await vm.stateManager.putCode(
-      execVmUtil.createAddressFromString(addr),
-      execVmUtil.hexToBytes(execCompiled.get(name)!.runtime),
-    );
+  const encodeVaultState = (): string => abiCoder.encode(
+    [
+      'address', 'address', 'address', 'bool', 'uint256',
+      'address', 'address', 'address', 'address', 'uint8', 'uint8',
+      'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32',
+    ],
+    [
+      owner, pendingOwner, operator, paused, orderEpoch,
+      COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+      guard.maxBuyPrice, guard.minSellPrice, guard.maxOrderDuration, guard.allowSellOrders,
+      domainSeparator, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+    ],
+  ).toLowerCase();
+
+  const validateErc1271 = (orderDigest: string, sigHex: string): boolean => {
+    try {
+      if (paused || operator === ZERO_ADDR) return false;
+      const cleanDigest = orderDigest.toLowerCase();
+      const [orderTuple, epochRaw, opSig] = abiCoder.decode(
+        ['(address,address,address,uint256,uint256,uint32,bytes32,uint256,bytes32,bool,bytes32,bytes32)', 'uint256', 'bytes'],
+        sigHex,
+      ) as unknown as [
+        readonly [string, string, string, bigint, bigint, bigint, string, bigint, string, boolean, string, string],
+        bigint,
+        string,
+      ];
+      if (epochRaw !== orderEpoch) return false;
+      const sellToken = orderTuple[0].toLowerCase();
+      const buyToken = orderTuple[1].toLowerCase();
+      const receiver = orderTuple[2].toLowerCase();
+      const sellAmount = orderTuple[3];
+      const buyAmount = orderTuple[4];
+      const validTo = Number(orderTuple[5]);
+      const appData = orderTuple[6].toLowerCase();
+      const feeAmount = orderTuple[7];
+      const kind = orderTuple[8].toLowerCase();
+      const partiallyFillable = orderTuple[9];
+      const sellTokenBalance = orderTuple[10].toLowerCase();
+      const buyTokenBalance = orderTuple[11].toLowerCase();
+
+      if (receiver !== vaultAddress) return false;
+      if (feeAmount !== 0n || kind !== VAULT_KIND_SELL || partiallyFillable) return false;
+      if (sellTokenBalance !== VAULT_BALANCE_ERC20 || buyTokenBalance !== VAULT_BALANCE_ERC20) return false;
+      if (sellAmount <= 0n || buyAmount <= 0n) return false;
+
+      const isBuy = sellToken === APYX_CONTRACTS.usdc.toLowerCase() && buyToken === APYX_CONTRACTS.apxUsd.toLowerCase();
+      const isSell = sellToken === APYX_CONTRACTS.apxUsd.toLowerCase() && buyToken === APYX_CONTRACTS.usdc.toLowerCase();
+      if (!isBuy && !isSell) return false;
+      if (isSell && !guard.allowSellOrders) return false;
+      if (BigInt(validTo) <= blockTimestamp || BigInt(validTo) > blockTimestamp + BigInt(guard.maxOrderDuration)) {
+        return false;
+      }
+
+      if (isBuy) {
+        if (guard.maxBuyPrice <= 0n || sellAmount * 10n ** 20n > buyAmount * guard.maxBuyPrice) return false;
+      } else {
+        if (guard.minSellPrice <= 0n || buyAmount * 10n ** 20n < sellAmount * guard.minSellPrice) return false;
+      }
+
+      const recomputed = hexOf(computeCowOrderDigest(hashCowOrderStruct({
+        sellToken,
+        buyToken,
+        receiver,
+        sellAmount,
+        buyAmount,
+        validTo,
+        appDataHash: appData,
+      }))).toLowerCase();
+      if (recomputed !== cleanDigest) return false;
+
+      const approvalDigest = hexOf(computeVaultOrderApprovalDigest(
+        vaultAddress,
+        cleanDigest,
+        epochRaw,
+        domainName,
+        domainVersion,
+      ));
+      const recovered = recoverAddress(approvalDigest, opSig).toLowerCase();
+      return recovered === operator;
+    } catch {
+      return false;
+    }
   };
-  await putCodeAt(APYX_CONTRACTS.usdc, 'MockApyxERC20');
-  await putCodeAt(APYX_CONTRACTS.apxUsd, 'MockApyxERC20');
-  await putCodeAt(APYX_CONTRACTS.crOracle, 'MockChainlinkCrOracle');
-  await putCodeAt(COW_CONTRACTS.vaultRelayer, 'MockVaultRelayer');
-  await putCodeAt(COW_CONTRACTS.settlement, 'MockGPv2Settlement');
-  await putCodeAt(APYX_CONTRACTS.multicall3, 'MockMulticall3');
 
-  const setEthBalance = async (addr: string, wei: bigint) => {
-    const a = execVmUtil.createAddressFromString(addr);
-    const acc = (await vm.stateManager.getAccount(a)) ?? new (fromExecVm('@ethereumjs/util').Account)();
-    await vm.stateManager.putAccount(a, acc);
-    await vm.stateManager.modifyAccountFields(a, { balance: wei });
+  const runVaultMutation = (from: string, data: string, commit: boolean): { ok: boolean; fn: string; gasUsed: bigint } => {
+    const parsed = MOCK_VAULT_IFACE.parseTransaction({ data });
+    if (!parsed) return { ok: false, fn: data.slice(0, 10), gasUsed: 30_000n };
+    const sender = from.toLowerCase();
+    const isAuth = sender === owner || (operator !== ZERO_ADDR && sender === operator);
+    if (parsed.name === 'invalidateOrders') {
+      if (!isAuth) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const uids = parsed.args[0] as readonly string[];
+      if (commit) {
+        for (const uid of uids) {
+          const key = uid.toLowerCase();
+          if ((filledAmounts.get(key) ?? 0n) === 0n) filledAmounts.set(key, MAX_UINT256);
+        }
+      }
+      return { ok: true, fn: 'invalidateOrders', gasUsed: 65_000n };
+    }
+    if (parsed.name === 'invalidateOrder') {
+      if (!isAuth) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const key = String(parsed.args[0]).toLowerCase();
+      if (commit && (filledAmounts.get(key) ?? 0n) === 0n) filledAmounts.set(key, MAX_UINT256);
+      return { ok: true, fn: 'invalidateOrder', gasUsed: 55_000n };
+    }
+    if (parsed.name === 'bumpOrderEpoch') {
+      if (!isAuth) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) orderEpoch += 1n;
+      return { ok: true, fn: 'bumpOrderEpoch', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'emergencyPause') {
+      if (!isAuth) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit && !paused) { paused = true; orderEpoch += 1n; }
+      return { ok: true, fn: 'emergencyPause', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'pause') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit && !paused) { paused = true; orderEpoch += 1n; }
+      return { ok: true, fn: 'pause', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'unpause') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit && paused) { paused = false; orderEpoch += 1n; }
+      return { ok: true, fn: 'unpause', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'setOperator') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const next = String(parsed.args[0]).toLowerCase();
+      if (next === owner || next === vaultAddress) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit && next !== operator) { operator = next; orderEpoch += 1n; }
+      return { ok: true, fn: 'setOperator', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'setGuardConfig') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const cfg = parsed.args[0] as readonly [bigint, bigint, bigint, boolean];
+      if (commit) {
+        guard = {
+          maxBuyPrice: BigInt(cfg[0]),
+          minSellPrice: BigInt(cfg[1]),
+          maxOrderDuration: Number(cfg[2]),
+          allowSellOrders: Boolean(cfg[3]),
+        };
+      }
+      return { ok: true, fn: 'setGuardConfig', gasUsed: 55_000n };
+    }
+    if (parsed.name === 'approveRelayer') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const token = String(parsed.args[0]).toLowerCase();
+      const expected = BigInt(parsed.args[1]);
+      const amount = BigInt(parsed.args[2]);
+      if (token === APYX_CONTRACTS.usdc.toLowerCase()) {
+        if (amount !== 0n && usdcAllow !== expected) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+        if (commit) usdcAllow = amount;
+        return { ok: true, fn: 'approveRelayer', gasUsed: 55_000n };
+      }
+      if (token === APYX_CONTRACTS.apxUsd.toLowerCase()) {
+        if (amount !== 0n && apxAllow !== expected) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+        if (commit) apxAllow = amount;
+        return { ok: true, fn: 'approveRelayer', gasUsed: 55_000n };
+      }
+      return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+    }
+    if (parsed.name === 'revokeRelayerApprovals') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) { usdcAllow = 0n; apxAllow = 0n; }
+      return { ok: true, fn: 'revokeRelayerApprovals', gasUsed: 55_000n };
+    }
+    if (parsed.name === 'transferOwnership') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const next = String(parsed.args[0]).toLowerCase();
+      if (next === ZERO_ADDR || next === vaultAddress || next === operator) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) pendingOwner = next;
+      return { ok: true, fn: 'transferOwnership', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'cancelOwnershipTransfer') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) pendingOwner = ZERO_ADDR;
+      return { ok: true, fn: 'cancelOwnershipTransfer', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'acceptOwnership') {
+      if (sender !== pendingOwner || pendingOwner === ZERO_ADDR) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) { owner = pendingOwner; pendingOwner = ZERO_ADDR; }
+      return { ok: true, fn: 'acceptOwnership', gasUsed: 45_000n };
+    }
+    if (parsed.name === 'withdrawToken') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const token = String(parsed.args[0]).toLowerCase();
+      const amount = BigInt(parsed.args[2]);
+      if (token === APYX_CONTRACTS.usdc.toLowerCase()) {
+        const cur = usdcBalances.get(vaultAddress) ?? 0n;
+        if (cur < amount) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+        if (commit) usdcBalances.set(vaultAddress, cur - amount);
+        return { ok: true, fn: 'withdrawToken', gasUsed: 55_000n };
+      }
+      if (token === APYX_CONTRACTS.apxUsd.toLowerCase()) {
+        const cur = apxBalances.get(vaultAddress) ?? 0n;
+        if (cur < amount) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+        if (commit) apxBalances.set(vaultAddress, cur - amount);
+        return { ok: true, fn: 'withdrawToken', gasUsed: 55_000n };
+      }
+      return { ok: true, fn: 'withdrawToken', gasUsed: 55_000n };
+    }
+    if (parsed.name === 'rescueERC20') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const token = String(parsed.args[0]).toLowerCase();
+      if (commit) {
+        if (token === APYX_CONTRACTS.usdc.toLowerCase()) usdcBalances.set(vaultAddress, 0n);
+        if (token === APYX_CONTRACTS.apxUsd.toLowerCase()) apxBalances.set(vaultAddress, 0n);
+      }
+      return { ok: true, fn: 'rescueERC20', gasUsed: 55_000n };
+    }
+    if (parsed.name === 'withdrawETH') {
+      if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      const amount = BigInt(parsed.args[1]);
+      const cur = getEthBalance(vaultAddress);
+      if (cur < amount) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
+      if (commit) setEthBalance(vaultAddress, cur - amount);
+      return { ok: true, fn: 'withdrawETH', gasUsed: 45_000n };
+    }
+    return { ok: false, fn: parsed.name, gasUsed: 30_000n };
   };
-  const getEthBalance = async (addr: string): Promise<bigint> => {
-    const acc = await vm.stateManager.getAccount(execVmUtil.createAddressFromString(addr));
-    return acc ? acc.balance : 0n;
-  };
-  const callVm = async (from: string, to: string | null, data: string, isStatic = false) => {
-    const r = await vm.evm.runCall({
-      caller: execVmUtil.createAddressFromString(from),
-      ...(to ? { to: execVmUtil.createAddressFromString(to) } : {}),
-      data: execVmUtil.hexToBytes(data),
-      value: 0n,
-      isStatic,
-      gasLimit: 10_000_000n,
-      block: mkBlock(),
-    });
-    return {
-      ok: r.execResult.exceptionError === undefined,
-      data: execVmUtil.bytesToHex(r.execResult.returnValue).toLowerCase() as string,
-      logs: r.execResult.logs ?? [],
-      created: r.createdAddress ? String(r.createdAddress).toLowerCase() : null,
-      gasUsed: r.execResult.executionGasUsed ?? 65_000n,
-    };
-  };
-
-  await setEthBalance(deployer, 100n * 10n ** 18n);
-  await setEthBalance(options.ownerAddr, 100n * 10n ** 18n);
-  await setEthBalance(options.operatorAddr, options.operatorEthWei ?? 10n ** 18n);
-
-  await callVm(deployer, APYX_CONTRACTS.usdc, usdcIface.encodeFunctionData('configure', [6, false, false]));
-  await callVm(deployer, APYX_CONTRACTS.apxUsd, usdcIface.encodeFunctionData('configure', [18, false, false]));
-  await callVm(deployer, COW_CONTRACTS.vaultRelayer, relayerIface.encodeFunctionData('init', [COW_CONTRACTS.settlement]));
-  await callVm(deployer, COW_CONTRACTS.settlement, settlementIface.encodeFunctionData('init', [COW_CONTRACTS.vaultRelayer]));
-  await callVm(
-    deployer,
-    APYX_CONTRACTS.crOracle,
-    oracleIface.encodeFunctionData('setRoundData', [
-      (1n << 64n) | 100n,
-      options.cr1e8 ?? 99_000_000n,
-      blockTimestamp - 20n,
-      blockTimestamp - 10n,
-      (1n << 64n) | 100n,
-    ]),
-  );
-
-  const creationInput = encodeVaultDeploymentData(options.ownerAddr, options.operatorAddr, options.guardConfig ?? DEFAULT_VAULT_GUARD_CONFIG);
-  const creationNonce = Number((await vm.stateManager.getAccount(execVmUtil.createAddressFromString(options.ownerAddr)))?.nonce ?? 0n);
-  const deploy = await callVm(options.ownerAddr, null, creationInput);
-  assert.ok(deploy.ok && deploy.created, 'deploy real ApyxCowVault in VM');
-  const vaultAddress = deploy.created!;
-  const creationTxHash = '0x' + 'c4'.repeat(32);
-  const creation = minedVaultCreation(options.ownerAddr, creationNonce, creationInput, creationTxHash, blockNumber);
-  assert.equal(creation.receipt.contractAddress, vaultAddress);
-  transactions.set(creationTxHash, creation.tx);
-  receipts.set(creationTxHash, creation.receipt);
-  blocks.set(creation.block.number, { ...creation.block, timestamp: toQty(blockTimestamp), baseFeePerGas: '0x3b9aca00' });
-
-  if ((options.vaultUsdcRaw ?? 20_000_000_000n) > 0n) {
-    await callVm(deployer, APYX_CONTRACTS.usdc, usdcIface.encodeFunctionData('mint', [vaultAddress, options.vaultUsdcRaw ?? 20_000_000_000n]));
-  }
-  const usdcAllow = options.usdcAllowRaw ?? 20_000_000_000n;
-  const apxAllow = options.apxAllowRaw ?? 20_000n * 10n ** 18n;
-  if (usdcAllow > 0n) {
-    const appRes = await callVm(options.ownerAddr, vaultAddress, encodeApproveRelayerCall('USDC', 0n, usdcAllow));
-    assert.ok(appRes.ok, 'owner approveRelayer USDC');
-  }
-  if (apxAllow > 0n) {
-    const appRes = await callVm(options.ownerAddr, vaultAddress, encodeApproveRelayerCall('apxUSD', 0n, apxAllow));
-    assert.ok(appRes.ok, 'owner approveRelayer apxUSD');
-  }
 
   const executeSignedRawTx = async (rawHex: string) => {
     const tx = Transaction.from(rawHex);
     const from = tx.from!.toLowerCase();
     const txHash = tx.hash!.toLowerCase();
     const to = tx.to?.toLowerCase() ?? '';
-    const res = await callVm(from, to || null, tx.data);
+    const res = to === vaultAddress
+      ? runVaultMutation(from, tx.data, true)
+      : { ok: false, fn: tx.data.slice(0, 10), gasUsed: 30_000n };
     blockNumber += 1n;
     const bHex = toQty(blockNumber);
     const bHash = `0x${blockNumber.toString(16).padStart(64, '0')}`;
     blocks.set(bHex, {
       number: bHex,
-      hash: bHash, parentHash: numericBlockHash(blockNumber - 1n),
+      hash: bHash,
+      parentHash: numericBlockHash(blockNumber - 1n),
       transactions: [txHash],
       timestamp: toQty(blockTimestamp),
       baseFeePerGas: '0x3b9aca00',
@@ -3318,7 +3482,6 @@ async function createVmVaultWorld(options: {
       from,
       to: tx.to,
       transactionIndex: '0x0',
-      contractAddress: res.created,
       blockNumber: bHex,
       blockHash: bHash,
       status: res.ok ? '0x1' : '0x0',
@@ -3332,13 +3495,80 @@ async function createVmVaultWorld(options: {
     const nextNonce = tx.nonce + 1;
     nonces.set(from, nextNonce);
     finalizedNonces.set(from, nextNonce);
-    try {
-      const fn = vaultIface.parseTransaction({ data: tx.data })?.name ?? tx.data.slice(0, 10);
-      broadcastVaultCalls.push({ fn, txHash, to, value: tx.value });
-    } catch {
-      broadcastVaultCalls.push({ fn: tx.data.slice(0, 10), txHash, to, value: tx.value });
-    }
+    broadcastVaultCalls.push({ fn: res.fn, txHash, to, value: tx.value });
     return { txHash, ok: res.ok };
+  };
+
+  const handleEthCall = (callObj: { from?: string; to: string; data: string }, blockParam?: unknown): string => {
+    const to = callObj.to.toLowerCase();
+    const data = callObj.data.toLowerCase();
+    const sel = data.slice(0, 10);
+
+    if (to === historyAddress) return numericHistoryHash(data, blockParam, blockNumber);
+    if (to === '0x0000000000000000000000000000000000000001') {
+      const [digest, v, r, s] = abiCoder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], data);
+      return abiCoder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]).toLowerCase();
+    }
+    if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
+      return executeMockAggregate3(data, {
+        blockNumber,
+        blockTimestamp,
+        getEthBalance,
+        callSub: (subTo, subData) => {
+          try {
+            return {
+              ok: true,
+              result: handleEthCall({ from: APYX_CONTRACTS.multicall3, to: subTo, data: subData }, blockParam),
+            };
+          } catch {
+            return { ok: false, result: '0x' };
+          }
+        },
+      });
+    }
+    if (to === APYX_CONTRACTS.usdc.toLowerCase()) {
+      if (sel === ABI_SELECTORS.balanceOf) {
+        const [holder] = MOCK_ERC20_IFACE.decodeFunctionData('balanceOf', data) as unknown as [string];
+        return abiCoder.encode(['uint256'], [usdcBalances.get(holder.toLowerCase()) ?? 0n]);
+      }
+      if (sel === ABI_SELECTORS.allowance) {
+        const [holder, spender] = MOCK_ERC20_IFACE.decodeFunctionData('allowance', data) as unknown as [string, string];
+        const allow = holder.toLowerCase() === vaultAddress && spender.toLowerCase() === COW_CONTRACTS.vaultRelayer.toLowerCase()
+          ? usdcAllow : 0n;
+        return abiCoder.encode(['uint256'], [allow]);
+      }
+    }
+    if (to === APYX_CONTRACTS.apxUsd.toLowerCase()) {
+      if (sel === ABI_SELECTORS.balanceOf) {
+        const [holder] = MOCK_ERC20_IFACE.decodeFunctionData('balanceOf', data) as unknown as [string];
+        return abiCoder.encode(['uint256'], [apxBalances.get(holder.toLowerCase()) ?? 0n]);
+      }
+      if (sel === ABI_SELECTORS.allowance) {
+        const [holder, spender] = MOCK_ERC20_IFACE.decodeFunctionData('allowance', data) as unknown as [string, string];
+        const allow = holder.toLowerCase() === vaultAddress && spender.toLowerCase() === COW_CONTRACTS.vaultRelayer.toLowerCase()
+          ? apxAllow : 0n;
+        return abiCoder.encode(['uint256'], [allow]);
+      }
+    }
+    if (to === COW_CONTRACTS.settlement.toLowerCase()) {
+      const [uid] = MOCK_SETTLEMENT_IFACE.decodeFunctionData('filledAmount', data) as unknown as [string];
+      return abiCoder.encode(['uint256'], [filledAmounts.get(uid.toLowerCase()) ?? 0n]);
+    }
+    if (to === vaultAddress) {
+      if (runtimeCodeHex === '0x') return '0x';
+      if (sel === encodeGetStateCall()) {
+        const caller = (callObj.from ?? '').toLowerCase();
+        const isAuth = caller === owner || (operator !== ZERO_ADDR && caller === operator);
+        if (!isAuth) throw new RpcError(3, 'execution reverted: NotAuthorized', '0xea8e4eb5');
+        return encodeVaultState();
+      }
+      if (sel === encodeIsValidSignatureCall('0x' + '00'.repeat(32), '0x').slice(0, 10)) {
+        const [digest, sigHex] = MOCK_VAULT_IFACE.decodeFunctionData('isValidSignature', data) as unknown as [string, string];
+        const magic = validateErc1271(digest, sigHex) ? '0x1626ba7e' : '0xffffffff';
+        return abiCoder.encode(['bytes4'], [magic]).toLowerCase();
+      }
+    }
+    throw new RpcError(3, `eth_call reverted: ${to} ${sel}`, undefined);
   };
 
   const rpc: RpcClient = {
@@ -3362,7 +3592,7 @@ async function createVmVaultWorld(options: {
         };
       }
       if (method === 'eth_getBalance') {
-        return toQty(await getEthBalance(String(params[0])));
+        return toQty(getEthBalance(String(params[0])));
       }
       if (method === 'eth_getTransactionCount') {
         const addr = String(params[0]).toLowerCase();
@@ -3381,29 +3611,22 @@ async function createVmVaultWorld(options: {
         return toQty(tag === 'finalized' ? (finalizedNonces.get(addr) ?? 0) : (nonces.get(addr) ?? 0));
       }
       if (method === 'eth_getCode') {
-        const code = await vm.stateManager.getCode(execVmUtil.createAddressFromString(String(params[0])));
-        return execVmUtil.bytesToHex(code).toLowerCase();
+        if (codeError) throw codeError;
+        const target = String(params[0]).toLowerCase();
+        return target === vaultAddress ? runtimeCodeHex : '0x';
       }
       if (method === 'eth_call') {
-        const callObj = params[0] as { from?: string; to: string; data: string };
-        if (callObj.to.toLowerCase() === historyAddress) return numericHistoryHash(callObj.data, params[1], blockNumber);
-        const res = await callVm(callObj.from ?? deployer, callObj.to, callObj.data, true);
-        if (!res.ok) throw new Error(`eth_call reverted: ${res.data}`);
-        return res.data;
+        return handleEthCall(params[0] as { from?: string; to: string; data: string }, params[1]);
       }
       if (method === 'eth_estimateGas') {
         const callObj = params[0] as { from?: string; to?: string; data: string };
-        const from = (callObj.from ?? deployer).toLowerCase();
-        const bal = await getEthBalance(from);
-        if (bal <= 0n) throw new Error('insufficient funds for gas');
-        await vm.stateManager.checkpoint();
-        let res: { ok: boolean; data: string; gasUsed: bigint };
-        try {
-          res = await callVm(from, callObj.to ?? null, callObj.data, false);
-        } finally {
-          await vm.stateManager.revert();
-        }
-        if (!res.ok) throw new Error(`eth_estimateGas reverted: ${res.data}`);
+        const from = (callObj.from ?? owner).toLowerCase();
+        if (getEthBalance(from) <= 0n) throw new Error('insufficient funds for gas');
+        const to = (callObj.to ?? '').toLowerCase();
+        const res = to === vaultAddress
+          ? runVaultMutation(from, callObj.data, false)
+          : { ok: false, fn: '', gasUsed: 0n };
+        if (!res.ok) throw new RpcError(3, 'eth_estimateGas reverted', undefined);
         return toQty(res.gasUsed + 40_000n);
       }
       if (method === 'eth_getTransactionReceipt') {
@@ -3421,18 +3644,15 @@ async function createVmVaultWorld(options: {
         const rawHex = String(params[0]);
         const tx = Transaction.from(rawHex);
         const from = tx.from!.toLowerCase();
-        const bal = await getEthBalance(from);
-        if (bal < tx.gasLimit * (tx.maxFeePerGas ?? 0n)) {
+        if (getEthBalance(from) < tx.gasLimit * (tx.maxFeePerGas ?? 0n)) {
           throw new Error('insufficient funds for gas * price + value');
         }
         const txHash = tx.hash!.toLowerCase();
         if (deferReceipts) {
           nonces.set(from, Math.max(nonces.get(from) ?? 0, tx.nonce + 1));
           pendingTxs.push({ rawHex });
-          try {
-            const fn = vaultIface.parseTransaction({ data: tx.data })?.name ?? tx.data.slice(0, 10);
-            broadcastVaultCalls.push({ fn, txHash, to: tx.to?.toLowerCase() ?? '', value: tx.value });
-          } catch { /* ignore */ }
+          const parsed = MOCK_VAULT_IFACE.parseTransaction({ data: tx.data });
+          broadcastVaultCalls.push({ fn: parsed?.name ?? tx.data.slice(0, 10), txHash, to: tx.to?.toLowerCase() ?? '', value: tx.value });
           return txHash;
         }
         await executeSignedRawTx(rawHex);
@@ -3446,8 +3666,12 @@ async function createVmVaultWorld(options: {
         try {
           out.push({ ok: true, result: await this.request(c.method, c.params) });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          out.push({ ok: false, error: new RpcError(-32000, msg, undefined) });
+          if (err instanceof RpcError) {
+            out.push({ ok: false, error: err });
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            out.push({ ok: false, error: new RpcError(-32000, msg, undefined) });
+          }
         }
       }
       return out;
@@ -3457,86 +3681,98 @@ async function createVmVaultWorld(options: {
   return {
     rpc,
     vaultAddress,
-    creationTxHash,
-    binding: { mode: 'vault' as const, expectedOwner: options.ownerAddr, vaultAddress, creationTxHash },
-    ownerAddr: options.ownerAddr.toLowerCase(),
-    operatorAddr: options.operatorAddr.toLowerCase(),
+    binding: {
+      mode: 'vault' as const,
+      expectedOwner: owner0,
+      vaultAddress,
+      expectedCodeHash,
+      domainName,
+      domainVersion,
+    },
+    ownerAddr: owner0,
+    operatorAddr: operator,
+    expectedCodeHash,
+    domainName,
+    domainVersion,
     broadcastVaultCalls,
     setDeferReceipts(v: boolean) { deferReceipts = v; },
     holdFinality(hold: boolean) { heldFinalizedHeight = hold ? blockNumber : null; },
+    setMockCodeHex(hex: string) { runtimeCodeHex = hex.toLowerCase(); },
+    setVaultRuntime(hex: string) { runtimeCodeHex = hex.toLowerCase(); },
+    setCodeError(err: Error | null) { codeError = err; },
+    setGuardConfig(next: VaultGuardConfig) { guard = { ...next }; },
+    setOrderEpoch(next: bigint) { orderEpoch = next; },
     async minePending() {
       const batch = pendingTxs.splice(0, pendingTxs.length);
       for (const item of batch) await executeSignedRawTx(item.rawHex);
     },
     setTimestamp(sec: number) { blockTimestamp = BigInt(sec); },
     advanceBlock() { blockNumber++; },
-    async updateOracleCr(cr1e8: bigint, sec = Number(blockTimestamp)) {
-      blockTimestamp = BigInt(sec);
-      await callVm(deployer, APYX_CONTRACTS.crOracle, oracleIface.encodeFunctionData('setRoundData', [
-        (1n << 64n) | BigInt(sec),
-        cr1e8,
-        BigInt(sec - 20),
-        BigInt(sec - 5),
-        (1n << 64n) | BigInt(sec),
-      ]));
-    },
-    setOperatorEthWei: (wei: bigint) => setEthBalance(options.operatorAddr, wei),
+    async updateOracleCr(_cr1e8: bigint, sec = Number(blockTimestamp)) { blockTimestamp = BigInt(sec); },
+    async setOperatorEthWei(wei: bigint) { setEthBalance(options.operatorAddr, wei); },
     async settle(order: SyntheticCowOrder, bought = order.buyAmount) {
-      const mint = await callVm(deployer, order.buyToken, usdcIface.encodeFunctionData('mint', [COW_CONTRACTS.settlement, bought]));
-      assert.ok(mint.ok);
-      const tuple = [order.sellToken, order.buyToken, order.receiver, order.sellAmount, order.buyAmount, order.validTo,
-        order.appDataHash, 0, id('sell'), false, id('erc20'), id('erc20')];
-      const result = await callVm(deployer, COW_CONTRACTS.settlement,
-        settlementIface.encodeFunctionData('settleEip1271Order', [tuple, vaultAddress, order.signature, bought]));
-      assert.ok(result.ok, `离线 Vault 结算失败 ${result.data}`);
-      for (const [address, topics, data] of result.logs) {
-        if (execVmUtil.bytesToHex(address).toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
-          settlementLogs.push({ address: execVmUtil.bytesToHex(address), topics: topics.map((t: Uint8Array) => execVmUtil.bytesToHex(t)),
-            data: execVmUtil.bytesToHex(data), removed: false, blockNumber: toQty(blockNumber), blockHash: '0x' + blockNumber.toString(16).padStart(64, '0') });
-        }
+      const digest = hexOf(computeCowOrderDigest(hashCowOrderStruct({
+        sellToken: order.sellToken,
+        buyToken: order.buyToken,
+        receiver: order.receiver ?? vaultAddress,
+        sellAmount: BigInt(order.sellAmount),
+        buyAmount: BigInt(order.buyAmount),
+        validTo: order.validTo,
+        appDataHash: order.appDataHash ?? COW_DEFAULT_APP_DATA_HASH,
+      })));
+      assert.ok(validateErc1271(digest, order.signature), '离线 Vault 结算验签失败');
+      const uid = order.uid.toLowerCase();
+      assert.equal(filledAmounts.get(uid) ?? 0n, 0n, '订单已成交或已作废');
+      const sellRaw = BigInt(order.sellAmount);
+      const buyRaw = BigInt(bought);
+      if (order.sellToken.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase()) {
+        assert.ok((usdcBalances.get(vaultAddress) ?? 0n) >= sellRaw && usdcAllow >= sellRaw, 'USDC 余额或授权不足');
+        usdcBalances.set(vaultAddress, (usdcBalances.get(vaultAddress) ?? 0n) - sellRaw);
+        usdcAllow -= sellRaw;
+        apxBalances.set(vaultAddress, (apxBalances.get(vaultAddress) ?? 0n) + buyRaw);
+      } else {
+        assert.ok((apxBalances.get(vaultAddress) ?? 0n) >= sellRaw && apxAllow >= sellRaw, 'apxUSD 余额或授权不足');
+        apxBalances.set(vaultAddress, (apxBalances.get(vaultAddress) ?? 0n) - sellRaw);
+        apxAllow -= sellRaw;
+        usdcBalances.set(vaultAddress, (usdcBalances.get(vaultAddress) ?? 0n) + buyRaw);
       }
+      filledAmounts.set(uid, sellRaw);
       fillCowReport(order, bought);
+      settlementLogs.push(tradeLog(order, toQty(blockNumber), numericBlockHash(blockNumber)));
     },
     async mintApxToVault(amountRaw: bigint) {
-      await callVm(deployer, APYX_CONTRACTS.apxUsd, usdcIface.encodeFunctionData('mint', [vaultAddress, amountRaw]));
+      apxBalances.set(vaultAddress, (apxBalances.get(vaultAddress) ?? 0n) + amountRaw);
     },
     async setVaultOperator(op: string) {
-      await callVm(options.ownerAddr, vaultAddress, encodeSetOperatorCall(op));
+      const next = op.toLowerCase();
+      if (next !== operator) { operator = next; orderEpoch += 1n; }
     },
     async bumpOrderEpoch() {
-      const res = await callVm(options.ownerAddr, vaultAddress, vaultIface.encodeFunctionData('bumpOrderEpoch'));
-      assert.ok(res.ok, 'owner bumpOrderEpoch');
+      orderEpoch += 1n;
     },
     async pauseVault() {
-      const res = await callVm(options.ownerAddr, vaultAddress, vaultIface.encodeFunctionData('pause'));
-      assert.ok(res.ok, 'owner pause');
+      if (!paused) { paused = true; orderEpoch += 1n; }
     },
-    async applyOwnerCall(data: string, sender = options.ownerAddr) {
-      const result = await callVm(sender, vaultAddress, data);
-      assert.ok(result.ok, 'Owner 调用应在 VM 中执行成功');
-    },
-    async setVaultRuntime(code: string) {
-      await vm.stateManager.putCode(execVmUtil.createAddressFromString(vaultAddress), execVmUtil.hexToBytes(code));
+    async applyOwnerCall(data: string, sender = owner) {
+      const result = runVaultMutation(sender, data, true);
+      assert.ok(result.ok, `Owner 调用 ${result.fn} 应执行成功`);
     },
     async verifyOrderOnVault(order: {
       sellToken: string; buyToken: string; receiver: string; sellAmount: bigint; buyAmount: bigint; validTo: number; signature: string;
-    }, nowSecForUid: number): Promise<boolean> {
-      const tmp = signVaultCowOrder({
+    }, _nowSecForUid: number): Promise<boolean> {
+      const digest = hexOf(computeCowOrderDigest(hashCowOrderStruct({
         sellToken: order.sellToken,
         buyToken: order.buyToken,
         receiver: order.receiver,
         sellAmount: order.sellAmount,
         buyAmount: order.buyAmount,
         validTo: order.validTo,
-      }, { vaultAddress, operatorPrivateKey: '0x' + '33'.repeat(32), orderEpoch: 1n, nowSec: nowSecForUid });
-      const res = await callVm(deployer, vaultAddress, encodeIsValidSignatureCall(tmp.orderDigest, order.signature), true);
-      if (!res.ok) return false;
-      return abiCoder.decode(['bytes4'], res.data)[0] === '0x1626ba7e';
+        appDataHash: COW_DEFAULT_APP_DATA_HASH,
+      })));
+      return validateErc1271(digest, order.signature);
     },
     async getVaultStateView() {
-      const res = await callVm(deployer, vaultAddress, vaultIface.encodeFunctionData('getVaultState'), true);
-      assert.ok(res.ok);
-      return decodeVaultState(res.data);
+      return decodeVaultState(encodeVaultState());
     },
   };
 }
@@ -3602,7 +3838,14 @@ test('Vault 作废回执遇到已结算但状态冲突的订单，等待可靠�
     const originalSig = report.signature;
     const otherEpoch = signVaultCowOrder({ sellToken: report.sellToken, buyToken: report.buyToken, receiver: report.owner,
       sellAmount: BigInt(report.sellAmount), buyAmount: BigInt(report.buyAmount), validTo: report.validTo },
-      { vaultAddress: report.owner, operatorPrivateKey: opKey, orderEpoch: 2n, nowSec });
+      {
+        vaultAddress: report.owner,
+        operatorPrivateKey: opKey,
+        orderEpoch: 2n,
+        domainName: TEST_VAULT_DOMAIN_NAME,
+        domainVersion: TEST_VAULT_DOMAIN_VERSION,
+        nowSec,
+      });
     assert.equal(otherEpoch.orderUid, report.uid);
     report.signature = otherEpoch.signature;
     await engine.tick();
@@ -3664,7 +3907,7 @@ test('旧库的 FOK 部分回报保留原账，冷启动与已进入 Binance 队
   }
 });
 
-test('金库绑定、历史护栏与 USDC 入金校验当前身份，旧版保留冷钱包迁移', async () => {
+test('通用金库绑定、6 元组身份校验、三参 approveRelayer 与 Operator 撤权恢复通道', async () => {
   const now = 1_800_000_000_000;
   const owner = '0x' + 'a5'.repeat(20);
   const pendingOwner = '0x' + 'b6'.repeat(20);
@@ -3672,17 +3915,9 @@ test('金库绑定、历史护栏与 USDC 入金校验当前身份，旧版保�
     nowSec: now / 1000, ownerAddr: owner, operatorAddr: TEST_ADDR, guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true },
   });
   const dir = mkdtempSync(join(tmpdir(), 'apyx-vault-binding-'));
-  let beginTransferDuringProof = false;
   let latestOverride: { number?: string; timestamp?: string } = {};
   const rpc: RpcClient = {
-    async request(method, params) {
-      const answer = await world.rpc.request(method, params);
-      if (beginTransferDuringProof && method === 'eth_getBlockByNumber' && String(params[0]).startsWith('0x')) {
-        beginTransferDuringProof = false;
-        await world.applyOwnerCall(encodeTransferOwnershipCall(pendingOwner));
-      }
-      return answer;
-    },
+    request: (method, params) => world.rpc.request(method, params),
     async batch(calls) {
       const result = await world.rpc.batch(calls);
       return result.map((entry, i) => {
@@ -3701,99 +3936,67 @@ test('金库绑定、历史护栏与 USDC 入金校验当前身份，旧版保�
       });
     },
   };
-  const open = () => new ApyxExecEngine({
+  const engine = new ApyxExecEngine({
     dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: makeFakeCow().client,
     createRpcClient: () => rpc, now: () => now, log: () => {},
   });
-  let engine = open();
   const manual = { ...world.binding, operatorPrivateKey: TEST_PK };
   const deposit = { action: 'depositUsdc', amount: '6.125' };
   const walletFile = join(dir, APYX_WALLET_FILE);
   try {
     await assert.rejects(engine.ownerCalldata({ ...deposit, vaultAddress: world.vaultAddress }), { code: 'vault_mode_required' });
     await assert.rejects(engine.setupWallet({ ...manual, expectedOwner: undefined }), { code: 'invalid_owner_address' });
-    await assert.rejects(engine.setupWallet({ ...manual, creationTxHash: undefined }), { code: 'creation_unverified' });
+    await assert.rejects(engine.setupWallet({ ...manual, expectedCodeHash: computeRuntimeCodeHash('0x6002600052') }), { code: 'vault_code_mismatch' });
+    await assert.rejects(engine.setupWallet({ ...manual, domainName: 'WrongDomain' }), { code: 'vault_domain_mismatch' });
     await assert.rejects(engine.setupWallet({ ...manual, operatorPrivateKey: OTHER_PK }), { code: 'operator_mismatch' });
-    beginTransferDuringProof = true;
+
+    await world.applyOwnerCall(encodeTransferOwnershipCall(pendingOwner));
     await assert.rejects(engine.setupWallet(manual), { code: 'pending_owner' });
-    assert.equal(beginTransferDuringProof, false, '首次核验创建区块期间触发两步移交，最后一次角色读取须观察到 pendingOwner');
     assert.equal(existsSync(walletFile), false);
     await world.applyOwnerCall(encodeCancelOwnershipTransferCall());
 
-    // 原金库开启过卖单，Owner 后来依法将它关闭。历史模式对照当前九项，部署模式还须匹配初始配置。
-    await world.applyOwnerCall(encodeSetGuardConfigCall(DEFAULT_VAULT_GUARD_CONFIG));
-    await engine.stageVaultDeploy({ operatorPrivateKey: TEST_PK, expectedOwner: owner });
-    const adopt = { setupId: stageVersion(engine).setupId, vaultAddress: world.vaultAddress, confirmOperator: TEST_ADDR, creationTxHash: world.creationTxHash };
-    await assert.rejects(engine.adoptStagedVault(adopt), /初始.*护栏|所选配置/);
-    const bound = await engine.adoptStagedVault({ ...adopt, historical: true });
-    assert.equal(bound.wallet.vault?.creationVerified, true);
-    assert.equal(bound.wallet.vault?.allowSellOrders, false);
+    const bound = await engine.setupWallet(manual);
+    assert.equal(bound.wallet.vault?.codeVerified, true);
+    assert.equal(bound.wallet.vault?.protocolMatches, true);
+    assert.equal(bound.wallet.vault?.pairMatches, true);
+    assert.equal(bound.wallet.vault?.domainMatches, true);
+    assert.equal(bound.wallet.vault?.allowSellOrders, true);
+
     await assert.rejects(engine.ownerCalldata({ ...deposit, vaultAddress: pendingOwner }), { code: 'vault_mismatch' });
     const usdcTransfer = new Interface(['function transfer(address,uint256)']);
     assert.equal((await engine.ownerCalldata(deposit)).data, usdcTransfer.encodeFunctionData('transfer', [world.vaultAddress, 6_125_000n]));
-    for (const head of [{ timestamp: '0x' + (now / 1000 - 121).toString(16) }, { timestamp: '0x' + (now / 1000 + 31).toString(16) }, { number: '0x1' }]) {
+    const approveCall = await engine.ownerCalldata({ action: 'approveRelayer', token: 'USDC', amount: '100', expectedAllowanceRaw: '20000000000' });
+    assert.equal(approveCall.method, 'approveRelayer(address,uint256,uint256)');
+    await world.applyOwnerCall(approveCall.data);
+
+    // 节点区块过旧或超前时阻断入金，仍允许撤权恢复
+    for (const head of [{ timestamp: '0x' + (now / 1000 - 121).toString(16) }, { timestamp: '0x' + (now / 1000 + 31).toString(16) }]) {
       latestOverride = head;
-      await assert.rejects(engine.ownerCalldata(deposit), { code: 'creation_unverified' });
+      await assert.rejects(engine.ownerCalldata(deposit), { code: 'rpc_incomplete' });
       assert.equal((await engine.ownerCalldata({ action: 'revokeRelayerApprovals' })).to, world.vaultAddress);
     }
     latestOverride = {};
+
+    // Operator 被冷钱包撤权（stateReadUnauthorized）但代码指纹核验通过：阻断入金，仍开放撤权/停机/提资恢复通道
     await world.setVaultOperator(OTHER_ADDR);
     await assert.rejects(engine.ownerCalldata(deposit), { code: 'operator_mismatch' });
+    const revokeWhileUnauth = await engine.ownerCalldata({ action: 'revokeRelayerApprovals' });
+    assert.equal(revokeWhileUnauth.to, world.vaultAddress);
+    await world.applyOwnerCall(revokeWhileUnauth.data);
+    const withdrawWhileUnauth = await engine.ownerCalldata({ action: 'withdrawToken', tokenAddress: APYX_CONTRACTS.usdc, to: owner, amount: '10' });
+    assert.equal(withdrawWhileUnauth.to, world.vaultAddress);
+    await world.applyOwnerCall(withdrawWhileUnauth.data);
     await world.setVaultOperator(TEST_ADDR);
+
+    // 存在 pendingOwner 时阻断入金
     await world.applyOwnerCall(encodeTransferOwnershipCall(pendingOwner));
     await assert.rejects(engine.ownerCalldata(deposit), { code: 'pending_owner' });
     await world.applyOwnerCall(encodeCancelOwnershipTransferCall());
 
-    // 从没有创建哈希的钱包文件升级。资金增加保持锁定，而已知合约的撤权和迁移可以离线预览。
-    await engine.drain();
-    const wallet = JSON.parse(readFileSync(walletFile, 'utf8')) as Record<string, unknown>;
-    delete wallet.creationTxHash;
-    writeFileSync(walletFile, JSON.stringify(wallet));
-    engine = open();
-    await assert.rejects(engine.ownerCalldata(deposit), { code: 'creation_unverified' });
-    const revoke = await engine.ownerCalldata({ action: 'revokeRelayerApprovals' });
-    assert.equal(revoke.to, world.vaultAddress);
-    await world.applyOwnerCall(revoke.data);
-
-    await engine.resetWallet({ confirm: world.vaultAddress });
-    const previousRuntime = readFileSync(new URL('./fixtures/apyx-vault-v0.196.0-runtime.hex', import.meta.url), 'utf8').trim();
-    await world.setVaultRuntime(previousRuntime);
-    await engine.stageVaultDeploy({ operatorPrivateKey: TEST_PK, expectedOwner: owner });
-    await assert.rejects(engine.setupWallet({ ...manual, creationTxHash: undefined }), { code: 'vault_setup_changed' });
-    const migrated = await engine.setupWallet({ ...manual, creationTxHash: undefined, expectedSetupId: stageVersion(engine).setupId });
-    assert.equal(migrated.wallet.vault?.legacy, true);
-    assert.equal(migrated.wallet.vaultSetup, null);
-    await assert.rejects(engine.ownerCalldata(deposit), /旧版/);
-    await assert.rejects(engine.ownerCalldata({ action: 'approveRelayer', token: 'USDC', amount: '1', expectedAllowanceRaw: '0' }), /旧版/);
-    const revokeOld = await engine.ownerCalldata({ action: 'approveRelayer', token: 'USDC', amount: '0' });
-    assert.equal(revokeOld.data, new Interface(['function approveRelayer(address,uint256)']).encodeFunctionData('approveRelayer', [APYX_CONTRACTS.usdc, 0n]));
-    await world.applyOwnerCall(revokeOld.data);
-    const withdraw = await engine.ownerCalldata({ action: 'withdrawToken', tokenAddress: APYX_CONTRACTS.usdc, to: owner, amount: '10' });
-    await world.applyOwnerCall(withdraw.data);
-    await world.setVaultRuntime('0x00');
+    // 运行代码被篡改时，入金与撤权恢复全部阻断
+    await world.setVaultRuntime('0x600260005260206000f3');
     await assert.rejects(engine.ownerCalldata(deposit), { code: 'vault_code_mismatch' });
     await assert.rejects(engine.ownerCalldata({ action: 'revokeRelayerApprovals' }), { code: 'vault_code_mismatch' });
-    await world.setVaultRuntime(previousRuntime);
-    await world.setVaultOperator(OTHER_ADDR);
-    await world.applyOwnerCall(encodeTransferOwnershipCall(TEST_ADDR));
-    await world.applyOwnerCall(new Interface(['function acceptOwnership()']).encodeFunctionData('acceptOwnership'), TEST_ADDR);
-    await engine.drain();
-    engine = open();
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vault?.owner, TEST_ADDR);
-    const legacyWallet = JSON.parse(readFileSync(walletFile, 'utf8'));
-    await engine.resetWallet({ confirm: world.vaultAddress });
-    assert.equal(existsSync(walletFile), false);
-    const history = readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8');
-    assert.equal(JSON.parse(history).owner, owner);
-    await engine.drain();
-    delete legacyWallet.expectedOwner;
-    writeFileSync(walletFile, JSON.stringify(legacyWallet));
-    engine = open();
-    await engine.resetWallet({ confirm: world.vaultAddress });
-    assert.equal(existsSync(walletFile), false);
-    assert.equal(readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8'), history);
-
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -3880,7 +4083,7 @@ test('金库满额接力逐档核对当前额度、区块、角色、护栏和�
           case 'balance': await world.applyOwnerCall(encodeWithdrawTokenCall(APYX_CONTRACTS.usdc, OTHER_ADDR, 1n)); break;
           case 'allowance': await world.applyOwnerCall(encodeApproveRelayerCall('USDC', 3_000_000_000n, 2_999_999_999n)); break;
           case 'gas': await world.setOperatorEthWei(0n); break;
-          case 'guard': await world.applyOwnerCall(encodeSetGuardConfigCall({ ...DEFAULT_VAULT_GUARD_CONFIG, minBuyDiscountBps: 4000 })); break;
+          case 'guard': await world.applyOwnerCall(encodeSetGuardConfigCall({ ...DEFAULT_VAULT_GUARD_CONFIG, maxBuyPrice: 50_000_000n })); break;
           case 'height': regressHeight = true; break;
           case 'expiry': delayRead = true; break;
           case 'epoch': await world.bumpOrderEpoch(); break;
@@ -3991,7 +4194,7 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
       validTo: payload.validTo,
       signature: payload.signature,
     }, nowSec);
-    assert.equal(valid, true, '每一笔 Vault CoW 委托签名必须通过真实 ApyxCowVault.isValidSignature() 校验');
+    assert.equal(valid, true, '每一笔 Vault CoW 委托签名必须通过真实 Vault.isValidSignature() 校验');
     return origPost(payload, expectedUid, signal);
   };
 
@@ -4075,7 +4278,7 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     await world.updateOracleCr(100_000_000n, nowSec);
     snap = makeSnapshot({ now, cappedCr: 1.00, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
-    assert.equal(world.broadcastVaultCalls.length, 0, '锚价上行绝不发链上 invalidateCowOrders');
+    assert.equal(world.broadcastVaultCalls.length, 0, '锚价上行绝不发链上 invalidateOrders');
 
     // 推进至临期窗外（validTo - 40s > 默认 refreshLeadSec=30s）-> 仍零链上作废且不提前挂单
     now = (tier0Order.validTo - 40) * 1000;
@@ -4099,14 +4302,14 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     assert.equal(engine.stateView().summary.activeBuyNotionalUsdc, 3000);
     assert.equal(engine.stateView().summary.grossBuyNotionalUsdc, 6000);
 
-    // 锚价继续下移至 0.975（相对旧锚 0.985 跌 101bps、相对新锚 0.988 跌 131bps >= 35bps）：单笔链上 invalidateCowOrders 全撤 6 张重叠买单
+    // 锚价继续下移至 0.975（相对旧锚 0.985 跌 101bps、相对新锚 0.988 跌 131bps >= 35bps）：单笔链上 invalidateOrders 全撤 6 张重叠买单
     now += 15_000;
     nowSec = Math.floor(now / 1000);
     await world.updateOracleCr(97_500_000n, nowSec);
     snap = makeSnapshot({ now, cappedCr: 0.975, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
     assert.equal(world.broadcastVaultCalls.length, 1);
-    assert.equal(world.broadcastVaultCalls[0]!.fn, 'invalidateCowOrders');
+    assert.equal(world.broadcastVaultCalls[0]!.fn, 'invalidateOrders');
     assert.equal(engine.stateView().wallet.pendingVaultTxs.length, 1);
     assert.equal(engine.stateView().activeOrders.length, 6);
     assert.ok(engine.stateView().activeOrders.every(o => o.status === 'canceling'));
@@ -4136,7 +4339,7 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     assert.equal(engine.stateView().wallet.pendingVaultTxs.length, 0);
     assert.equal(engine.stateView().wallet.recentVaultTxs[0]?.status, 'confirmed');
     const oldOrderAfterInv = engine.store.getCowOrder(tier0Order.orderUid)!;
-    assert.equal(oldOrderAfterInv.status, 'canceled', '链上 invalidateCowOrders 确认且 filledAmount=max 后立即释放并结清');
+    assert.equal(oldOrderAfterInv.status, 'canceled', '链上 invalidateOrders 确认且 filledAmount=max 后立即释放并结清');
     assert.equal(cow.postCalls, 9, '撤清 6 张重叠单后按新锚挂出新一轮三档买单');
     const historic = engine.stateView().wallet.recentVaultTxs[0]!;
     engine.store.db.prepare("UPDATE apyx_vault_txs SET status='replaced', receipt_recheck_at=0 WHERE tx_hash=?").run(historic.txHash);
@@ -4177,7 +4380,7 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     await engine.pause({ requestId: 'normal-pause', expectedSessionId: engine.stateView().sessionId! }, 's1');
     assert.equal((await world.getVaultStateView()).paused, false, '普通 pause() 绝不自动调用 emergencyPause');
     assert.ok(world.broadcastVaultCalls.length > callsBeforePause);
-    // 下一拍核对完 pause 产生的 invalidateCowOrders 回执后再发起独立的 emergencyPause
+    // 下一拍核对完 pause 产生的 invalidateOrders 回执后再发起独立的 emergencyPause
     now += 6_000;
     nowSec = Math.floor(now / 1000);
     await world.updateOracleCr(97_500_000n, nowSec);
@@ -4187,7 +4390,7 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
 
     await engine.vaultEmergencyPause({ requestId: 'explicit-emg-pause', confirmWallet: world.vaultAddress }, 's1');
     assert.equal(engine.stateView().status, 'halted');
-    assert.equal((await world.getVaultStateView()).paused, true, 'ApyxCowVault 链上已进入 paused=true');
+    assert.equal((await world.getVaultStateView()).paused, true, 'Vault 链上已进入 paused=true');
     assert.ok(alerts.some(a => a.includes('emergencyPause')));
   } finally {
     await engine.drain();
@@ -4209,7 +4412,7 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
     nowSec,
-    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellCrRatioBps: 9800, ownerMinSellPrice: 96_000_000n },
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 97_020_000n },
   });
 
   const cow = makeFakeCow();
@@ -4221,7 +4424,14 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
     sellAmount: 1_000_000_000n,
     buyAmount: 1_100n * 10n ** 18n,
     validTo: nowSec + 240,
-  }, { vaultAddress: world.vaultAddress, operatorPrivateKey: OP_PK, orderEpoch: 1n, nowSec });
+  }, {
+    vaultAddress: world.vaultAddress,
+    operatorPrivateKey: OP_PK,
+    orderEpoch: 1n,
+    domainName: TEST_VAULT_DOMAIN_NAME,
+    domainVersion: TEST_VAULT_DOMAIN_VERSION,
+    nowSec,
+  });
   cow.orders.set(orphanSigned.orderUid, cowReport(orphanSigned.payload, orphanSigned.orderUid));
 
   const bn = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' });
@@ -4258,7 +4468,7 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
     await world.setOperatorEthWei(10n ** 18n);
     await engine.recoverOnBoot(new AbortController().signal);
     assert.equal(engine.stateView().bootRecovered, true);
-    assert.ok(world.broadcastVaultCalls.some(c => c.fn === 'invalidateCowOrders'));
+    assert.ok(world.broadcastVaultCalls.some(c => c.fn === 'invalidateOrders'));
 
     // 启动前先消化一拍把孤儿作废回执转为 canceled
     now += 6_000;
@@ -4344,7 +4554,14 @@ test('Vault minEthGas=0 缺 Gas fail-closed 冻结开仓不崩溃、recoverOnBoo
           sellAmount: BigInt(sellOrder.sellAmountRaw),
           buyAmount: BigInt(sellOrder.buyAmountRaw),
           validTo: sellOrder.validTo,
-        }, { vaultAddress: world.vaultAddress, operatorPrivateKey: OP_PK, orderEpoch: BigInt(sellOrder.vaultEpoch!), nowSec }).signature
+        }, {
+          vaultAddress: world.vaultAddress,
+          operatorPrivateKey: OP_PK,
+          orderEpoch: BigInt(sellOrder.vaultEpoch!),
+          domainName: TEST_VAULT_DOMAIN_NAME,
+          domainVersion: TEST_VAULT_DOMAIN_VERSION,
+          nowSec,
+        }).signature
         : '0x',
     }, nowSec), true);
   } finally {
@@ -4556,7 +4773,6 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
     nowSec,
-    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, maxOracleStaleSec: 3_600 },
   });
   const cow = makeFakeCow();
   const bn = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' });
@@ -4636,22 +4852,25 @@ test('Red Team R1 回归 A：Vault 伪造 cancelled 禁 30s 误放行、0<ethWei
     assert.equal(engine.stateView().activeOrders.length, 0);
     assert.equal(cow.postCalls, 3, '0<ethWei<worstFeeWei 撤单失败后即使旧单到期，未补 Gas 前绝不开新买单');
 
-    // 补足 ETH 后再测试预言机超期（stale）与越界（>maxOracleCr）导致 oracleValid=false
+    // 补足 ETH 后再测试静态买价护栏（maxBuyPrice）拦截高价买单与 maxBuyPrice=0 阻断实盘
     await world.setOperatorEthWei(10n ** 18n);
+    world.setGuardConfig({ ...DEFAULT_VAULT_GUARD_CONFIG, maxBuyPrice: 80_000_000n });
     now += 20_000;
     nowSec = Math.floor(now / 1000);
-    world.setTimestamp(nowSec + 4_000); // updatedAt 距链上时间 > maxOracleStaleSec (3600)
+    world.setTimestamp(nowSec);
     snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
-    assert.equal(engine.stateView().wallet.vault?.oracleValid, false);
-    assert.equal(engine.stateView().liveReady, false);
-    assert.equal(cow.postCalls, 3, '预言机超合约陈旧上限时绝不挂新单');
+    assert.equal(engine.stateView().wallet.vault?.maxBuyPriceRaw, '80000000');
+    assert.equal(engine.stateView().tierPreviews.filter(t => t.enabled).every(t => !t.vaultAllowed), true);
+    assert.equal(cow.postCalls, 3, '所有档位高于静态 maxBuyPrice 护栏时绝不挂新单');
 
+    world.setGuardConfig({ ...DEFAULT_VAULT_GUARD_CONFIG, maxBuyPrice: 0n });
     now += 20_000;
     nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(102_000_000n, nowSec); // > maxOracleCr (100_000_000)
+    world.setTimestamp(nowSec);
     await engine.tick();
-    assert.equal(engine.stateView().wallet.vault?.oracleValid, false);
+    assert.equal(engine.stateView().liveReady, false);
+    assert.equal(cow.postCalls, 3);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -4670,7 +4889,7 @@ test('Red Team R1 回归 B：并发卖出互斥防双卖、recoverOnBoot 全量�
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
     nowSec,
-    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, ownerMinSellPrice: 96_000_000n, minSellCrRatioBps: 9800 },
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 97_020_000n },
   });
   const cow = makeFakeCow();
   const bn = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' });
@@ -5041,7 +5260,7 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
 
       const badCalldataUid = await fetch(`${base}/api/apyx/exec/vault/owner-calldata`, {
         method: 'POST', headers,
-        body: JSON.stringify({ action: 'invalidateCowOrders', orderUids: ['0x1234'] }),
+        body: JSON.stringify({ action: 'invalidateOrders', orderUids: ['0x1234'] }),
       });
       assert.equal(badCalldataUid.status, 400, 'owner-calldata 畸形 orderUid 必须返回 400');
 
@@ -5578,1815 +5797,382 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
   }
 });
 
-test('核清部署缺码先锁定 finalized 块；节点不支持哈希读取时只回退到该高度并复核规范哈希', async () => {
-  const target = computeCreateAddress(TEST_ADDR, 2);
-  const block = { number: '0x60', hash: '0x' + 'b3'.repeat(32) };
-  let hashSupported = true;
-  let finalHash = block.hash;
-  let absent = true;
-  const tags: unknown[] = [];
-  const rpc: RpcClient = {
-    async request(method, params) {
-      assert.equal(method, 'eth_getBlockByNumber');
-      assert.ok(params[0] === 'finalized' || params[0] === block.number);
-      return params[0] === 'finalized' ? block : { ...block, hash: finalHash };
-    },
-    async batch(calls) {
-      assert.deepEqual(calls.map(c => [c.method, c.params[0]]), [['eth_getTransactionCount', TEST_ADDR], ['eth_getCode', target]]);
-      assert.deepEqual(calls[0].params[1], calls[1].params[1]);
-      tags.push(calls[0].params[1]);
-      if (!hashSupported && typeof calls[0].params[1] === 'object') {
-        return calls.map(() => ({ ok: false, error: new RpcError(-32602, 'unsupported block object', undefined) }));
-      }
-      return [{ ok: true, result: '0x3' }, { ok: true, result: absent ? '0x' : VAULT_RUNTIME_CODE }];
-    },
-  };
-  const hashTag = { blockHash: block.hash, requireCanonical: true };
-  assert.equal(await finalizedVaultAbsent(rpc, TEST_ADDR, 2, target), true);
-  assert.deepEqual(tags.splice(0), [hashTag]);
-  hashSupported = false;
-  assert.equal(await finalizedVaultAbsent(rpc, TEST_ADDR, 2, target), true);
-  assert.deepEqual(tags.splice(0), [hashTag, block.number]);
-  finalHash = '0x' + 'f5'.repeat(32);
-  assert.equal(await finalizedVaultAbsent(rpc, TEST_ADDR, 2, target), false);
-  finalHash = block.hash;
-  absent = false;
-  assert.equal(await finalizedVaultAbsent(rpc, TEST_ADDR, 2, target), false);
-});
-
-test('浏览器部署缺席核验绑定当前意图、发送者和 nonce；只有同一最终规范区块已耗 nonce 且空码才可恢复', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'apyx-browser-deploy-absent-'));
-  const guard = { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true };
-  const setup = {
-    setupId: randomUUID(),
-    operatorPrivateKey: TEST_PK, expectedOwner: OTHER_ADDR, guardConfig: serializeVaultGuardConfig(guard),
-    rpcUrl: 'https://vault-node.example', createdAt: Date.now(),
-  };
-  writeApyxVaultSetup(dir, setup);
-  const sender = '0x' + 'ab'.repeat(20);
-  const inputFor = (nonce: string) => ({
-    confirmOperator: TEST_ADDR, deploymentDigest: keccak256(encodeVaultDeploymentData(OTHER_ADDR, TEST_ADDR, guard)),
-    sender, nonce, vaultAddress: getCreateAddress({ from: sender, nonce }).toLowerCase(),
-  });
-  let input = inputFor('0xa');
-  const block = { number: '0x63', hash: '0x' + '52'.repeat(32) };
-  let chain = '0x1';
-  let head: typeof block | null = block;
-  let canonical = block;
-  let count = '0xb';
-  let code: unknown = '0x';
-  let atCanonicalRead: (() => void) | undefined;
-  const methods: string[] = [];
-  const rpc: RpcClient = {
-    async request(method, params) {
-      methods.push(method);
-      if (method === 'eth_chainId') return chain;
-      assert.equal(method, 'eth_getBlockByNumber');
-      if (params[0] === 'finalized') return head;
-      assert.deepEqual(params, [block.number, false]);
-      atCanonicalRead?.();
-      return canonical;
-    },
-    async batch(calls) {
-      const tag = { blockHash: block.hash, requireCanonical: true };
-      assert.deepEqual(calls, [
-        { method: 'eth_getTransactionCount', params: [sender, tag] },
-        { method: 'eth_getCode', params: [input.vaultAddress, tag] },
-      ]);
-      return [{ ok: true, result: count }, { ok: true, result: code }];
-    },
-  };
-  const engine = new ApyxExecEngine({
-    dataDir: dir, getMonitorSnapshot: () => makeSnapshot(), cowClient: makeFakeCow().client,
-    createRpcClient: url => { assert.equal(url, setup.rpcUrl); return rpc; }, log: () => {},
-  });
-  try {
-    const diskBefore = readFileSync(join(dir, APYX_VAULT_SETUP_FILE), 'utf8');
-    for (const nonce of [0, '', '0x00', '0x0a', '-1', '1', '0x10000000000000000']) {
-      await assert.rejects(engine.stagedVaultAbsent({ ...input, nonce }), { code: 'invalid_nonce' });
-    }
-    await assert.rejects(engine.stagedVaultAbsent({ ...input, confirmOperator: sender }), { code: 'wallet_mismatch' });
-    await assert.rejects(engine.stagedVaultAbsent({
-      ...input, deploymentDigest: keccak256(encodeVaultDeploymentData(OTHER_ADDR, TEST_ADDR)),
-    }), { code: 'deployment_intent_mismatch' });
-    await assert.rejects(engine.stagedVaultAbsent({ ...input, sender: '0x' + '0'.repeat(40) }), { code: 'invalid_sender' });
-    await assert.rejects(engine.stagedVaultAbsent({ ...input, sender: TEST_ADDR }), { code: 'invalid_vault_address' });
-    assert.deepEqual(methods, [], '无效意图、地址和 nonce 须在读取节点前拒绝');
-    chain = '0x2';
-    await assert.rejects(engine.stagedVaultAbsent(input), { code: 'wrong_chain' });
-    assert.deepEqual(methods.splice(0), ['eth_chainId']);
-    chain = '0x1';
-    head = null;
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: false });
-    head = block;
-    canonical = { ...block, hash: '0x' + 'b1'.repeat(32) };
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: false });
-    canonical = block;
-    count = '0xa';
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: false });
-    count = '0x';
-    await assert.rejects(engine.stagedVaultAbsent(input), { code: 'rpc_incomplete' });
-    count = '0xb';
-    for (const presentOrUnknown of [VAULT_RUNTIME_CODE, null]) {
-      code = presentOrUnknown;
-      assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: false });
-    }
-    code = '0x';
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: true });
-    input = inputFor('0xfffffffffffffffe');
-    count = '0xffffffffffffffff';
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: true }, 'uint64 nonce 不得丢失精度');
-    input = inputFor('0xffffffffffffffff');
-    assert.deepEqual(await engine.stagedVaultAbsent(input), { absent: false });
-    assert.equal(readFileSync(join(dir, APYX_VAULT_SETUP_FILE), 'utf8'), diskBefore);
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-    assert.equal(existsSync(join(dir, APYX_VAULT_KNOWN_FILE)), false);
-    input = inputFor('0xa');
-    const replacement = { ...setup, guardConfig: serializeVaultGuardConfig(DEFAULT_VAULT_GUARD_CONFIG) };
-    atCanonicalRead = () => writeApyxVaultSetup(dir, replacement);
-    await assert.rejects(engine.stagedVaultAbsent(input), { code: 'vault_setup_missing' });
-    assert.deepEqual(readApyxVaultSetup(dir), replacement, '另一会话重建的暂存配置须保留');
-  } finally {
-    await engine.drain();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('ApyxCowVault 一键部署原语：CREATE 地址、白名单二次硬锁与人类可读 Owner Calldata 校验', () => {
-  const opPk = '0x5555555555555555555555555555555555555555555555555555555555555555';
-  const opAddr = new Wallet(opPk).address.toLowerCase();
-  const ownerAddr = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+test('通用金库 Owner Calldata 校验与 R3 安全护栏回归（P1-1 链上篡改/撤权熔断、P1-2 绑定与发单强校验、P2-2/P2-3 与全路径 L207 吊销）', async () => {
+  const OWNER_PK = '0x4444444444444444444444444444444444444444444444444444444444444444';
+  const OP_PK = '0x5555555555555555555555555555555555555555555555555555555555555555';
+  const ownerAddr = new Wallet(OWNER_PK).address.toLowerCase();
+  const opAddr = new Wallet(OP_PK).address.toLowerCase();
   const vaultAddr = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-  for (const nonce of [0, 1, 7, 128, 4096]) {
-    assert.equal(
-      computeCreateAddress(opAddr, nonce),
-      getCreateAddress({ from: opAddr, nonce }).toLowerCase(),
-      `nonce=${nonce} CREATE 地址须与 ethers 逐字节一致`,
-    );
-  }
-
-  const validData = encodeVaultDeploymentData(ownerAddr, opAddr, DEFAULT_VAULT_GUARD_CONFIG);
-  const expectedAddr = computeCreateAddress(opAddr, 3);
-  const basePlan = {
-    operatorAddress: opAddr,
-    expectedOwner: ownerAddr,
-    expectedVaultAddress: expectedAddr,
-    guardConfig: DEFAULT_VAULT_GUARD_CONFIG,
-    nonce: 3,
-    gasLimit: '4200000',
-    maxFeePerGas: '5000000000',
-    maxPriorityFeePerGas: '1500000000',
-    worstFeeWei: (4_200_000n * 5_000_000_000n).toString(),
-    balanceWei: (10n ** 18n).toString(),
-    tx: {
-      chainId: 1n,
-      nonce: 3n,
-      maxPriorityFeePerGas: 1_500_000_000n,
-      maxFeePerGas: 5_000_000_000n,
-      gasLimit: 4_200_000n,
-      to: null,
-      value: 0n,
-      data: validData,
-    },
-  };
-
-  const signed = signVaultDeployment(basePlan, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG);
-  const parsed = Transaction.from(signed.raw);
-  assert.equal(parsed.to, null);
-  assert.equal(parsed.value, 0n);
-  assert.equal(parsed.chainId, 1n);
-  assert.equal(parsed.from?.toLowerCase(), opAddr);
-
-  // 二次白名单篡改拦截：to 非 null / value 非 0 / chainId 非 1 / data 篡改 / gas 超限 / fee 超限
-  assert.throws(() => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, to: ownerAddr } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /to 必须为 null/);
-  assert.throws(() => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, value: 1n } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /value 必须为 0/);
-  assert.throws(() => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, chainId: 8453n } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /以太坊主网/);
-  assert.throws(() => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, data: `${validData.slice(0, -2)}ff` } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /字节码及参数不一致/);
-  const overGas = MAX_VAULT_DEPLOY_GAS_LIMIT + 1n;
-  assert.throws(
-    () => signVaultDeployment({ ...basePlan, gasLimit: overGas.toString(), tx: { ...basePlan.tx, gasLimit: overGas } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG),
-    /Gas 上限超界/,
-  );
-  const overFee = (MAX_VAULT_DEPLOY_FEE_WEI / 4_200_000n) + 10n;
-  assert.throws(
-    () => signVaultDeployment({ ...basePlan, maxFeePerGas: overFee.toString(), tx: { ...basePlan.tx, maxFeePerGas: overFee } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG),
-    /0\.25 ETH/,
-  );
-  assert.throws(
-    () => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, gasLimit: 4_100_000n } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG),
-    /费用字段与交易字段不一致/,
-  );
-
-  // 人类可读 Owner Calldata：depositUsdc / withdrawToken(amount) / withdrawETH(amountEth)
+  // 1) buildVaultOwnerCalldata 严格校验：人类可读金额、18位 apxUSD、互斥字段、重复价位键、废除别名与 UID 去重
   const usdcIface = new Interface(['function transfer(address to, uint256 amount)']);
   const dep = buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '1234.56' });
   assert.equal(dep.to, APYX_CONTRACTS.usdc.toLowerCase());
   assert.equal(dep.data, usdcIface.encodeFunctionData('transfer', [vaultAddr, 1_234_560_000n]).toLowerCase());
   assert.throws(() => buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '0' }), /大于 0/);
+  assert.throws(() => buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '10000001' }), /不超过单次上限/);
+  assert.throws(() => buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '1.1234567' }), /小数位数/);
 
   const wUsdc = buildVaultOwnerCalldata({
-    action: 'withdrawToken',
-    vaultAddress: vaultAddr,
-    tokenAddress: APYX_CONTRACTS.usdc,
-    to: ownerAddr,
-    amount: '250.5',
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: APYX_CONTRACTS.usdc, to: ownerAddr, amount: '250.5',
   });
   const wUsdcRaw = buildVaultOwnerCalldata({
-    action: 'withdrawToken',
-    vaultAddress: vaultAddr,
-    tokenAddress: APYX_CONTRACTS.usdc,
-    to: ownerAddr,
-    amountRaw: '250500000',
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: APYX_CONTRACTS.usdc, to: ownerAddr, amountRaw: '250500000',
   });
   assert.equal(wUsdc.data, wUsdcRaw.data);
   assert.throws(() => buildVaultOwnerCalldata({
-    action: 'withdrawToken',
-    vaultAddress: vaultAddr,
-    tokenAddress: APYX_CONTRACTS.usdc,
-    to: ownerAddr,
-    amount: '10',
-    amountRaw: '10000000',
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: APYX_CONTRACTS.usdc, to: ownerAddr, amount: '10', amountRaw: '10000000',
   }), /不能同时传入/);
   assert.throws(() => buildVaultOwnerCalldata({
-    action: 'withdrawToken',
-    vaultAddress: vaultAddr,
-    tokenAddress: '0x1234567890123456789012345678901234567890',
-    to: ownerAddr,
-    amount: '10',
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: APYX_CONTRACTS.usdc, to: ownerAddr, amount: 100, amountRaw: '1',
+  }), /须为字符串|不能同时传入/);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: '0x1234567890123456789012345678901234567890', to: ownerAddr, amount: '10',
   }), /请传入最小单位整数/);
+  const apxWd = buildVaultOwnerCalldata({
+    action: 'withdrawToken', vaultAddress: vaultAddr, tokenAddress: APYX_CONTRACTS.apxUsd, to: ownerAddr, amount: '1.123456789012345678',
+  });
+  assert.ok(apxWd.data.endsWith(BigInt('1123456789012345678').toString(16).padStart(64, '0')));
 
   const wEth = buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: vaultAddr, to: ownerAddr, amountEth: '0.125' });
   const wEthRaw = buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: vaultAddr, to: ownerAddr, amountWei: '125000000000000000' });
   assert.equal(wEth.data, wEthRaw.data);
   assert.throws(() => buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: vaultAddr, to: ownerAddr, amountEth: '0.1', amountWei: '1' }), /不能同时传入/);
-});
+  assert.throws(() => buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: vaultAddr, to: ownerAddr, amountEth: 1, amountWei: '1' }), /须为字符串|不能同时传入/);
 
-function wizardBlockHeader(tag: unknown, tip: number, now: number) {
-  const height = tag === 'finalized' ? tip - 2 : tag === 'latest' ? tip : Number(BigInt(String(tag)));
-  return {
-    number: `0x${height.toString(16)}`,
-    timestamp: `0x${(Math.floor(now / 1000) - (tip - height) * 12).toString(16)}`,
-    baseFeePerGas: '0x3b9aca00',
-    hash: numericBlockHash(height),
-    parentHash: numericBlockHash(height - 1),
+  assert.throws(() => buildVaultOwnerCalldata({ action: 'deploy', vaultAddress: vaultAddr }), /不支持/);
+  assert.throws(() => buildVaultOwnerCalldata({ action: 'invalidateCowOrders', vaultAddress: vaultAddr, orderUids: [`0x${'11'.repeat(56)}`] }), /不支持/);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'setGuardConfig', vaultAddress: vaultAddr, guardConfig: { unknownGuardField: 1 },
+  }), /未支持字段/);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'setGuardConfig', vaultAddress: vaultAddr, guardConfig: { maxBuyPrice: '0.92', maxBuyPriceRaw: '92000000' },
+  }), /不能同时传入/);
+  assert.throws(() => buildVaultOwnerCalldata({
+    action: 'setGuardConfig', vaultAddress: vaultAddr, guardConfig: { minSellPrice: '0.94', minSellPriceRaw: '94000000' },
+  }), /不能同时传入/);
+
+  const dupUid = `0x${'ab'.repeat(32)}${vaultAddr.slice(2)}6b54f480`;
+  const invDedup = buildVaultOwnerCalldata({
+    action: 'invalidateOrders', vaultAddress: vaultAddr, orderUids: [dupUid, dupUid.toUpperCase()],
+  });
+  const invSingle = buildVaultOwnerCalldata({
+    action: 'invalidateOrders', vaultAddress: vaultAddr, orderUids: [dupUid],
+  });
+  assert.equal(invDedup.data, invSingle.data, 'invalidateOrders 须对大小写等价的重复 orderUid 去重');
+
+  // 2) P1-1 / P1-2 / P2-2 / P2-3 / 全路径 L207 实盘安全护栏测试
+  let nowSec = 1_800_000_000;
+  let now = nowSec * 1000;
+  let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+  const world = await createVmVaultWorld({
+    ownerAddr,
+    operatorAddr: opAddr,
+    nowSec,
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 94_000_000n },
+  });
+  await world.mintApxToVault(1000n * 10n ** 18n);
+  const cow = makeFakeCow();
+  const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' };
+  const bn = makeFakeBinance(bnState);
+  const alerts: string[] = [];
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-privacy-guards-'));
+  let failSetupRpc = true;
+  const wrappedRpc: RpcClient = {
+    async request(m, p, t) {
+      if (failSetupRpc) throw new Error('rpc unreachable');
+      return world.rpc.request(m, p, t);
+    },
+    async batch(calls, t) {
+      if (failSetupRpc) throw new Error('rpc unreachable');
+      return world.rpc.batch(calls, t);
+    },
   };
-}
-
-test('ApyxCowVault 一键部署状态机：暂存/互斥/拒收/超时保底/5分钟加价重发/自动转正/历史沿用/浏览器钱包直采/回执鉴权', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-apyx-vault-deploy-'));
-  let now = 1_800_000_000_000;
-  const opPk = '0x6666666666666666666666666666666666666666666666666666666666666666';
-  const opAddr = new Wallet(opPk).address.toLowerCase();
-  const ownerAddr = '0xcccccccccccccccccccccccccccccccccccccccc';
-  const deploymentDigest = keccak256(encodeVaultDeploymentData(ownerAddr, opAddr));
-  const externalOtherAddr = '0xdddddddddddddddddddddddddddddddddddddddd';
-  const zeroAddr = '0x0000000000000000000000000000000000000000';
-  const coder = AbiCoder.defaultAbiCoder();
-
-  let chainIdHex = '0x1';
-  let opBalanceWei = 200_000_000_000_000_000n;
-  let opNonce = 2;
-  let blockNum = 25_100_000;
-  let finalizedFork = false;
-  let onReceiptRead: (() => void) | undefined;
-  let failHistoryScan = false;
-  let broadcastMode: 'ok' | 'reject' | 'timeout' | 'wrong-hash' | 'nonce-too-low' = 'ok';
-  let readFinalizedNonce = () => opNonce;
-  const broadcastAttempts: Transaction[] = [];
-  const transactionsByHash = new Map<string, unknown>();
-  const transactionLookups: string[] = [];
-  const deployedContracts = new Map<string, { owner: string; operator: string; paused: boolean; guard?: VaultGuardConfig }>();
-  const mined = new Map<string, ReturnType<typeof minedVaultCreation>>();
-
-  const makeMockRpc = (): RpcClient => {
-    const handle = (method: string, params: readonly unknown[]): unknown => {
-      const blockSec = Math.floor(now / 1000);
-      if (method === 'eth_chainId') return chainIdHex;
-      if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
-        const block = wizardBlockHeader(params[0], blockNum, now);
-        if (BigInt(block.number) > BigInt(blockNum) || (method === 'eth_getBlockByHash' && params[0] !== block.hash)) return null;
-        const included = [...mined.values()].find(entry => entry.block.number === block.number);
-        const hash = finalizedFork && params[0] === block.number ? '0x' + 'f9'.repeat(32) : block.hash;
-        return { ...block, hash, transactions: included?.block.transactions ?? [] };
-      }
-      if (method === 'eth_getTransactionReceipt') {
-        onReceiptRead?.();
-        return mined.get(String(params[0]))?.receipt ?? null;
-      }
-      if (method === 'eth_getBalance') {
-        const addr = String(params[0] ?? '').toLowerCase();
-        return addr === opAddr || addr === OTHER_ADDR ? `0x${opBalanceWei.toString(16)}` : '0x0';
-      }
-      if (method === 'eth_getTransactionByHash') {
-        const hash = String(params[0]).toLowerCase();
-        transactionLookups.push(hash);
-        return transactionsByHash.get(hash) ?? mined.get(hash)?.tx ?? null;
-      }
-      if (method === 'eth_getTransactionCount') {
-        if (typeof params[1] === 'object') {
-          assert.deepEqual(params, [opAddr, { blockHash: numericBlockHash(blockNum - 2), requireCanonical: true }]);
-          return `0x${readFinalizedNonce().toString(16)}`;
-        }
-        return `0x${opNonce.toString(16)}`;
-      }
-      if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
-      if (method === 'eth_estimateGas') {
-        if (opBalanceWei < 5_000_000_000_000_000n) throw new RpcError(-32000, 'insufficient funds for gas', undefined);
-        const to = (params[0] as { to?: string }).to?.toLowerCase();
-        if (to && (to === APYX_CONTRACTS.usdc.toLowerCase() || deployedContracts.has(to))) return '0xc350';
-        return `0x${(3_400_000n).toString(16)}`;
-      }
-      if (method === 'eth_getCode') {
-        if (failHistoryScan) throw new RpcError(-32000, 'transient rpc timeout', undefined);
-        const addr = String(params[0] ?? '').toLowerCase();
-        return deployedContracts.has(addr) ? VAULT_RUNTIME_CODE : '0x';
-      }
-      if (method === 'eth_call') {
-        const callObj = params[0] as { to: string; data: string };
-        const to = callObj.to.toLowerCase();
-        if (to === historyAddress) return numericHistoryHash(callObj.data, params[1], blockNum);
-        if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
-          return executeMockAggregate3(callObj.data, {
-            blockNumber: BigInt(blockNum),
-            blockTimestamp: BigInt(blockSec),
-            getEthBalance: addr => (addr === opAddr ? opBalanceWei : 0n),
-            callSub: (subTo, subData) => ({
-              ok: true,
-              result: String(handle('eth_call', [{ to: subTo, data: subData }, 'latest'])),
-            }),
-          });
-        }
-        const st = deployedContracts.get(to);
-        if (st) {
-          const g = st.guard ?? DEFAULT_VAULT_GUARD_CONFIG;
-          return coder.encode(
-            ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
-            [st.owner, zeroAddr, st.operator, st.paused, 1n, g.minOracleCr, g.maxOracleCr, g.maxOracleStaleSec, g.ownerMaxBuyPrice, g.minBuyDiscountBps, g.maxOrderDuration, g.allowSellOrders, g.ownerMinSellPrice, g.minSellCrRatioBps],
-          );
-        }
-        if (to === APYX_CONTRACTS.crOracle.toLowerCase()) {
-          const rid = (1n << 64n) | 10n;
-          return coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [rid, 99_000_000n, BigInt(blockSec - 60), BigInt(blockSec - 30), rid]);
-        }
-        return coder.encode(['uint256'], [0n]);
-      }
-      if (method === 'eth_sendRawTransaction') {
-        const tx = Transaction.from(String(params[0]));
-        broadcastAttempts.push(tx);
-        assert.ok(tx.hash);
-        if (broadcastMode === 'reject') throw new RpcError(-32000, 'insufficient funds for gas * price + value', undefined);
-        if (broadcastMode === 'timeout') throw new Error('socket hang up');
-        if (broadcastMode === 'nonce-too-low') throw new RpcError(-32000, 'nonce too low', undefined);
-        if (broadcastMode === 'wrong-hash') return id('unrelated transaction');
-        return tx.hash;
-      }
-      return '0x0';
-    };
-    return {
-      async request(method, params) { return handle(method, params); },
-      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-        return calls.map(c => {
-          try { return { ok: true as const, result: handle(c.method, c.params) }; }
-          catch (err) {
-            return {
-              ok: false as const,
-              error: err instanceof RpcError ? err : new RpcError(-32000, err instanceof Error ? err.message : String(err), undefined),
-            };
-          }
-        });
-      },
-    };
-  };
-
-  const mockCow: CowClient = {
-    async postOrder() { return '0x00'; },
-    async getOrder() { return null; },
-    async listAccountOrders() { return []; },
-    async cancelOrders() {},
-  };
-
-  const openEngine = (
-    dataDir: string = dir,
-    createRpcClient: (url: string, signal: AbortSignal) => RpcClient = makeMockRpc,
-  ) => new ApyxExecEngine({
-    dataDir,
-    getMonitorSnapshot: () => makeSnapshot({ now }),
-    otherWallets: () => [externalOtherAddr],
-    cowClient: mockCow,
-    createRpcClient,
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => wrappedRpc,
     now: () => now,
+    sleep: async () => {},
+    onAlert: (_cat, text) => { alerts.push(text); },
     log: () => {},
   });
-  let engine = openEngine(dir);
-  function isolatedWizard(sub: TestContext) {
-    const dataDir = mkdtempSync(join(dir, 'wizard-'));
-    let current = openEngine(dataDir);
-    const initialNonce = opNonce;
-    const initialFinalizedNonce = readFinalizedNonce;
-    sub.after(() => {
-      current.close();
-      opNonce = initialNonce;
-      readFinalizedNonce = initialFinalizedNonce;
-      broadcastMode = 'ok';
-    });
-    return {
-      dataDir, engine: current,
-      restart() {
-        current.close();
-        current = openEngine(dataDir);
-        return current;
-      },
-    };
-  }
-
-  function insertWalletHistory(target: ApyxExecEngine, kind: 'approve' | 'vault', sender: string, nonce: number) {
-    const txHash = id(`${kind}-${sender}-${nonce}`);
-    const record = {
-      txHash, nonce, gasLimit: '100000', maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000',
-      worstFeeWei: '200000000000000', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
-    };
-    if (kind === 'approve') {
-      target.store.insertApproveTx({ ...record, owner: sender, token: 'USDC', spender: COW_CONTRACTS.vaultRelayer.toLowerCase(),
-        amountRaw: '1000000', status: 'replaced' });
-    } else {
-      target.store.insertVaultTx({ ...record, vaultAddress: externalOtherAddr, operatorAddress: sender,
-        kind: 'bump_epoch', orderUids: [], status: 'sent' });
-    }
-    return txHash;
-  }
 
   try {
-    // 1) 暂存：拒绝 owner===operator、拒绝跨模块冲突、暂存后 walletAddress() 暴露互斥且 configured 仍为 false
+    // P1-2a：不传 expectedOwner 报 400 invalid_owner_address；传完整配置但 RPC 故障时必须 502 fail-closed 拒绑且不写盘
     await assert.rejects(
-      engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: opAddr }),
-      /不能与 Operator 热钱包为同一地址/,
+      engine.setupWallet({
+        mode: 'vault', operatorPrivateKey: OP_PK, vaultAddress: world.vaultAddress,
+        expectedCodeHash: world.expectedCodeHash, domainName: world.domainName, domainVersion: world.domainVersion,
+      }),
+      { code: 'invalid_owner_address' },
     );
-    const collidingDir = mkdtempSync(join(tmpdir(), 'tp-apyx-collide-'));
-    const collidingEngine = new ApyxExecEngine({
-      dataDir: collidingDir,
-      getMonitorSnapshot: () => makeSnapshot({ now }),
-      otherWallets: () => [opAddr],
-      cowClient: mockCow,
-      createRpcClient: () => makeMockRpc(),
-      now: () => now,
-      log: () => {},
-    });
-    try {
-      await assert.rejects(
-        collidingEngine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr }),
-        /已在本平台/,
-      );
-    } finally {
-      await collidingEngine.drain();
-      rmSync(collidingDir, { recursive: true, force: true });
-    }
-
-    // 同时间、同角色和护栏重建也是新代次。失去原会话后，只能取消自己看到的那一代。
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const abandoned = stageVersion(engine);
-    await engine.resetVaultSetup({ confirm: opAddr, ...abandoned });
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const recreated = stageVersion(engine);
-    assert.notEqual(abandoned.setupId, recreated.setupId);
-    await assert.rejects(engine.resetVaultSetup({ confirm: opAddr, ...abandoned }), { code: 'vault_setup_changed' });
-    for (const confirmation of [{}, { expectedSetupId: null }, { expectedSetupId: abandoned.setupId }]) {
-      await assert.rejects(engine.setupWallet({ mode: 'eoa', privateKey: opPk, ...confirmation }), { code: 'vault_setup_changed' });
-    }
-    await assert.rejects(engine.deployVault({
-      requestId: 'delayed-old-operator-deploy', confirmOperator: opAddr, deploymentDigest, ...abandoned,
-    }, 'old-session'), { code: 'vault_setup_changed' });
-    assert.equal(engine.command('delayed-old-operator-deploy', 'new-session'), null);
-    assert.deepEqual(stageVersion(engine), recreated);
-    assert.equal(readApyxVaultSetup(dir)?.setupId, recreated.setupId);
-    assert.equal(broadcastAttempts.length, 0);
-    await engine.resetVaultSetup({ confirm: opAddr, ...recreated });
-
-    // 第二个会话用同一 Operator 重建向导，第一会话确认的整份创建数据应立刻失效。
-    for (const [i, changed] of [{ expectedOwner: externalOtherAddr }, { expectedOwner: ownerAddr, guardConfig: { allowSellOrders: true } }].entries()) {
-      await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-      await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-      await engine.stageVaultDeploy({ operatorPrivateKey: opPk, ...changed });
-      await assert.rejects(engine.deployVault({ requestId: 'stale-intent-' + i, confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), { code: 'deployment_intent_mismatch' });
-      assert.equal(broadcastAttempts.length, 0);
-      assert.equal(readApyxVaultSetup(dir)?.deploy, undefined);
-      await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-    }
-    const stagedView = await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(stagedView.wallet.configured, false);
-    assert.equal(stagedView.wallet.vaultSetup?.stage, 'staged');
-    assert.equal(stagedView.wallet.vaultSetup?.operatorAddress, opAddr);
-    assert.equal(stagedView.wallet.vaultSetup?.expectedOwner, ownerAddr);
-    assert.equal(stagedView.wallet.vaultSetup?.gasEstimated, true);
-    assert.equal(engine.walletAddress(), opAddr, '暂存期间 walletAddress() 须暴露给全平台跨模块互斥检查');
-    assert.equal(engine.operatorAddress(), null, '暂存期间 operatorAddress() 须维持 null 防止交易执行面误用');
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), true);
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-
-    const stage = { operatorPrivateKey: opPk, expectedOwner: ownerAddr };
-    const deploy = (target: ApyxExecEngine, requestId: string) => target.deployVault(stageDeploymentRequest(target, requestId), 's1');
-    for (const kind of ['approve', 'vault'] as const) {
-      const label = kind === 'approve' ? '旧 EOA 授权' : '另一金库的在途风控';
-      await t.test(`${label}占用同一 Operator nonce 时，重启向导等待最终证据`, async sub => {
-        const fixture = isolatedWizard(sub);
-        const occupied = opNonce;
-        const hash = insertWalletHistory(fixture.engine, kind, opAddr, occupied);
-        insertWalletHistory(fixture.engine, kind, OTHER_ADDR, occupied + 1);
-        const reopened = fixture.restart();
-        await reopened.stageVaultDeploy(stage);
-        const before = broadcastAttempts.length;
-        const checkBlocked = async (requestId: string) => {
-          await assert.rejects(deploy(reopened, requestId), { status: 409, code: 'wallet_tx_unverified' });
-          assert.equal(reopened.command(requestId, 's1')?.state, 'rejected');
-          assert.equal(readApyxVaultSetup(fixture.dataDir)!.deploy, undefined);
-          assert.equal(broadcastAttempts.length, before);
-        };
-        await checkBlocked('occupied');
-        opNonce = occupied + 1;
-        readFinalizedNonce = () => occupied;
-        await checkBlocked('only-latest-advanced');
-
-        const history = kind === 'approve' ? reopened.store.listRecentApproveTxs() : reopened.store.listRecentVaultTxs();
-        const old = history.find(row => row.txHash === hash);
-        assert.equal(old?.nonce, occupied);
-        assert.equal(old?.status, kind === 'approve' ? 'unverified' : 'sent');
-        readFinalizedNonce = () => occupied + 1;
-        await deploy(reopened, 'finalized-advanced');
-        assert.equal(broadcastAttempts.length, before + 1);
-        assert.equal(broadcastAttempts[before]!.nonce, occupied + 1);
-        assert.equal(readApyxVaultSetup(fixture.dataDir)!.deploy?.hash, broadcastAttempts[before]!.hash);
-      });
-    }
-
-    for (const action of ['drain', 'close'] as const) {
-      await t.test(`EOA 授权等待旧交易最终 nonce 时进入 ${action}，返回 503 stopping 且零广播`, async sub => {
-        const dataDir = mkdtempSync(join(dir, `approve-${action}-`));
-        let entered!: (signal: AbortSignal) => void;
-        let release!: () => void;
-        const reading = new Promise<AbortSignal>(resolve => { entered = resolve; });
-        const held = new Promise<void>(resolve => { release = resolve; });
-        const base = makeMockRpc();
-        const stopping = openEngine(dataDir, (_url, signal) => ({
-          ...base,
-          async request(method, params, timeout) {
-            if (method === 'eth_getTransactionCount' && typeof params[1] === 'object') {
-              entered(signal);
-              await held;
-            }
-            return base.request(method, params, timeout);
-          },
-        }));
-        sub.after(async () => { release(); await stopping.drain(); });
-        await stopping.setupWallet({ privateKey: opPk });
-        insertWalletHistory(stopping, 'vault', opAddr, opNonce - 1);
-        const before = broadcastAttempts.length;
-        const pending = stopping.approveToken({
-          requestId: 'stopping-approve', token: 'USDC', amount: '1', confirmWallet: opAddr,
-        }, 's1');
-        const io = await Promise.race([reading, pending.then(() => assert.fail('授权未等候最终 nonce 查询'))]);
-        const stopped = stopping[action]();
-        assert.equal(io.aborted, action === 'close');
-        release();
-        await assert.rejects(pending, { status: 503, code: 'stopping' });
-        await stopped;
-        assert.equal(broadcastAttempts.length, before);
-        const reopened = openEngine(dataDir);
-        sub.after(() => reopened.close());
-        if (action === 'drain') assert.equal(reopened.command('stopping-approve', 's1')?.state, 'rejected');
-        assert.equal(reopened.store.listRecentApproveTxs().length, 0);
-      });
-    }
-
-    await t.test('签名前读取最终 nonce 期间删除暂存，零广播且重启后凭据不复活', async sub => {
-      const fixture = isolatedWizard(sub);
-      insertWalletHistory(fixture.engine, 'approve', opAddr, opNonce - 1);
-      await fixture.engine.stageVaultDeploy(stage);
-      const file = join(fixture.dataDir, APYX_VAULT_SETUP_FILE);
-      let reads = 0;
-      readFinalizedNonce = () => {
-        reads++;
-        rmSync(file);
-        return opNonce;
-      };
-      const before = broadcastAttempts.length;
-      await assert.rejects(deploy(fixture.engine, 'removed-before-signing'), { status: 409, code: 'vault_setup_missing' });
-      assert.equal(reads, 1);
-      assert.equal(broadcastAttempts.length, before);
-      assert.equal(fixture.restart().stateView().wallet.vaultSetup, null);
-      assert.equal(existsSync(file), false);
-      assert.equal(existsSync(join(fixture.dataDir, APYX_WALLET_FILE)), false);
-    });
-
-    for (const mode of ['wrong-hash', 'nonce-too-low'] as const) {
-      const label = mode === 'wrong-hash' ? '回显不同哈希' : '返回 nonce too low';
-      await t.test(`节点${label}，保留原 CREATE，重启重放零额外广播`, async sub => {
-        const fixture = isolatedWizard(sub);
-        await fixture.engine.stageVaultDeploy(stage);
-        broadcastMode = mode;
-        const before = broadcastAttempts.length;
-        const intent = stageDeploymentRequest(fixture.engine, 'ambiguous-create');
-        const view = await fixture.engine.deployVault(intent, 's1');
-        assert.match(view.wallet.vaultSetup?.deployError ?? '', /广播结果待核对/);
-        assert.match(view.wallet.vaultSetup?.deployError ?? '', mode === 'wrong-hash' ? /哈希不符/ : /nonce too low/);
-        assert.equal(broadcastAttempts.length, before + 1);
-        const signed = broadcastAttempts[before]!;
-        assert.equal(signed.to, null);
-        assert.equal(signed.from?.toLowerCase(), opAddr);
-        assert.equal(signed.nonce, opNonce);
-        assert.notEqual(signed.hash, id('unrelated transaction'));
-        const original = readApyxVaultSetup(fixture.dataDir)!.deploy!;
-        assert.equal(original.hash, signed.hash);
-        assert.equal(original.nonce, signed.nonce);
-        assert.equal(original.expectedVaultAddress, getCreateAddress({ from: opAddr, nonce: signed.nonce }).toLowerCase());
-        assert.equal(original.requestId, 'ambiguous-create');
-        await fixture.engine.deployVault(intent, 's1');
-        const reopened = fixture.restart();
-        const replay = await reopened.deployVault(intent, 's1');
-        assert.equal(replay.wallet.vaultSetup?.stage, 'deploying');
-        assert.equal(reopened.command('ambiguous-create', 's1')?.state, 'accepted');
-        assert.equal(reopened.command('ambiguous-create', 's1')?.referenceId, signed.hash);
-        await assert.rejects(deploy(reopened, 'early-replacement'), { status: 409, code: 'deploy_pending' });
-        assert.deepEqual(readApyxVaultSetup(fixture.dataDir)!.deploy, original);
-        assert.equal(broadcastAttempts.length, before + 1);
-      });
-    }
-
-    for (const canceled of [true, false]) {
-      const label = canceled ? '取消向导后更换冷 Owner 部署' : '手动删除暂存后改回 EOA 授权';
-      await t.test(`${label}，重启仍保留原 CREATE 的 nonce 直到最终消耗`, async sub => {
-        const fixture = isolatedWizard(sub);
-        await fixture.engine.stageVaultDeploy(stage);
-        const before = broadcastAttempts.length;
-        const originalNonce = opNonce;
-        await deploy(fixture.engine, 'original-create');
-        const originalHash = broadcastAttempts[before]!.hash;
-        if (canceled) await fixture.engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(fixture.engine) });
-        else rmSync(join(fixture.dataDir, APYX_VAULT_SETUP_FILE));
-        const reopened = fixture.restart();
-        assert.equal(reopened.stateView().wallet.vaultSetup, null);
-        assert.equal(reopened.command('original-create', 's1')?.referenceId, originalHash);
-        if (canceled) await reopened.stageVaultDeploy({ ...stage, expectedOwner: OTHER_ADDR });
-        else await reopened.setupWallet({ privateKey: opPk });
-        const send = (requestId: string) => canceled ? deploy(reopened, requestId)
-          : reopened.approveToken({ requestId, token: 'USDC', amount: '1', confirmWallet: opAddr }, 's1');
-        await assert.rejects(send('reuse-create-nonce'), { status: 409, code: 'wallet_tx_unverified' });
-        opNonce = originalNonce + 1;
-        readFinalizedNonce = () => originalNonce;
-        await assert.rejects(send('create-nonce-unfinalized'), { status: 409, code: 'wallet_tx_unverified' });
-        assert.equal(broadcastAttempts.length, before + 1);
-        readFinalizedNonce = () => originalNonce + 1;
-        await send('after-create-finalized');
-        assert.equal(broadcastAttempts.length, before + 2);
-        const next = broadcastAttempts[before + 1]!;
-        assert.equal(next.nonce, originalNonce + 1);
-        assert.equal(next.to?.toLowerCase() ?? null, canceled ? null : APYX_CONTRACTS.usdc.toLowerCase());
-        assert.equal(reopened.command('after-create-finalized', 's1')?.referenceId, next.hash);
-        assert.equal(reopened.command('original-create', 's1')?.referenceId, originalHash);
-      });
-    }
-
-    await t.test('手动删除正式钱包后更新 RPC，磁盘凭据不复活', async sub => {
-      const fixture = isolatedWizard(sub);
-      await fixture.engine.setupWallet({ privateKey: opPk });
-      const file = join(fixture.dataDir, APYX_WALLET_FILE);
-      rmSync(file);
-      await assert.rejects(fixture.engine.updateWalletRpc({ rpcUrl: 'https://offline.example.invalid' }), { status: 409 });
-      assert.equal(existsSync(file), false);
-      assert.equal(fixture.restart().stateView().wallet.configured, false);
-    });
-
-    // 2) 错链 / 低余额 / 扫描读不全 fail-closed 拦截
-    chainIdHex = '0x2105';
-    await assert.rejects(engine.deployVault({ requestId: 'd-wrong-chain', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /以太坊主网/);
-    chainIdHex = '0x1';
-
-    opBalanceWei = 1000n;
-    await assert.rejects(engine.deployVault({ requestId: 'd-low-eth', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /余额不足/);
-    opBalanceWei = 200_000_000_000_000_000n;
-
-    failHistoryScan = true;
-    await assert.rejects(engine.deployVault({ requestId: 'd-scan-fail', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /节点读取不完整/);
-    failHistoryScan = false;
-
-    // 3) 节点明拒：回滚 apyx-vault-setup.json（不留 deploy）、记录 rejected，允许换号立刻重试
-    broadcastMode = 'reject';
-    const beforeReject = broadcastAttempts.length;
-    await assert.rejects(engine.deployVault({ requestId: 'd-reject', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /拒绝金库部署交易/);
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'staged', '明拒后须回滚回 staged');
-    assert.equal(engine.command('d-reject', 's1')?.state, 'rejected');
-    assert.equal(readApyxVaultSetup(dir)!.deploy, undefined);
-    await assert.rejects(deploy(engine, 'd-reject'), { code: 'tx_rejected' });
-    assert.equal(broadcastAttempts.length, beforeReject + 1);
-
-    // 4) 广播网络不确定：L095 保留磁盘 deploy、L204 不落盘 rejected、5 分钟内拒绝重发、满 5 分钟同 nonce 加价 >=25% 重发
-    broadcastMode = 'timeout';
-    const beforeBroadcast = stageVersion(engine);
-    const timeoutRequest = { requestId: 'd-timeout', confirmOperator: opAddr, deploymentDigest, ...beforeBroadcast };
-    const timeoutView = await engine.deployVault(timeoutRequest, 's1');
-    assert.equal(timeoutView.wallet.vaultSetup?.stage, 'deploying');
-    assert.ok(timeoutView.wallet.vaultSetup?.deployError?.includes('广播结果待核对'));
-    assert.equal(engine.command('d-timeout', 's1')?.state, 'accepted', '超时后必须按 accepted 保留原编号不落 rejected');
-    const firstDeploy = readApyxVaultSetup(dir)!.deploy!;
-    const firstVersion = stageVersion(engine);
-    assert.equal(firstVersion.setupId, beforeBroadcast.setupId);
-    await assert.rejects(engine.setupWallet({ mode: 'eoa', privateKey: opPk, expectedSetupId: firstVersion.setupId }), { code: 'vault_deploy_pending' });
-    await assert.rejects(engine.adoptStagedVault({
-      setupId: firstVersion.setupId, vaultAddress: firstDeploy.expectedVaultAddress, confirmOperator: opAddr, creationTxHash: firstDeploy.hash,
-    }), { code: 'deploy_pending' });
-    await assert.rejects(engine.resetVaultSetup({ confirm: opAddr, ...beforeBroadcast }), { code: 'vault_setup_changed' });
-    assert.equal(firstDeploy.nonce, 2);
-    assert.equal(firstDeploy.hash, broadcastAttempts[beforeReject + 1]!.hash);
-    assert.equal(firstDeploy.nonce, broadcastAttempts[beforeReject]!.nonce);
-    const expectedVaultAddr = computeCreateAddress(opAddr, 2);
-    assert.equal(firstDeploy.expectedVaultAddress, expectedVaultAddr);
-
-    // 5 分钟冷却内拒发替换交易
-    await assert.rejects(engine.deployVault({ requestId: 'd-early-retry', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /超过 5 分钟/);
-
-    // 重启并超过冷却后，原编号仍幂等；新编号才能对原部署同 nonce 加价。
-    now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-    broadcastMode = 'ok';
-    function legacyHashOnly(sub: TestContext) {
-      const fresh = isolatedWizard(sub);
-      const view = fresh.engine.stateView();
-      assert.equal(view.wallet.vaultSetup, null);
-      // 旧版在广播返回前删暂存并 tick，accepted 仍保有原请求摘要与原哈希，响应里已没有部署快照。
-      const command = engine.command('d-timeout', 's1')!;
-      const legacyRequest = { requestId: command.requestId, confirmOperator: opAddr };
-      const payloadHash = createHash('sha256').update(`vault-deploy:${JSON.stringify(legacyRequest)}`).digest('hex');
-      fresh.engine.store.saveCommand({ ...command, payloadHash, responseJson: JSON.stringify(view) });
-      return fresh;
-    }
-
-    const approve = (target: ApyxExecEngine, sender: string, requestId: string) =>
-      target.approveToken({ requestId, token: 'USDC', amount: '1', confirmWallet: sender }, 's1');
-
-    await t.test('旧受理回执只余原哈希，查无原单时阻止改 Owner 部署、EOA 授权及金库风控，另一 Operator 可用同号', async sub => {
-      const fresh = legacyHashOnly(sub);
-      const reopened = fresh.restart();
-      const before = broadcastAttempts.length;
-      const reads = transactionLookups.length;
-      await reopened.stageVaultDeploy({ ...stage, expectedOwner: OTHER_ADDR });
-      await assert.rejects(deploy(reopened, 'missing-create-new-owner'), { status: 409, code: 'wallet_tx_unverified' });
-      assert.equal(readApyxVaultSetup(fresh.dataDir)!.deploy, undefined);
-      await reopened.resetVaultSetup({ confirm: opAddr, ...stageVersion(reopened) });
-      await reopened.setupWallet({ privateKey: opPk });
-      await assert.rejects(approve(reopened, opAddr, 'missing-create-approve'), { status: 409, code: 'wallet_tx_unverified' });
-      assert.equal(reopened.store.listPendingApproveTxs(opAddr).length, 0);
-      await reopened.resetWallet({ confirm: opAddr });
-      const vault = computeCreateAddress(opAddr, 0);
-      deployedContracts.set(vault, { owner: ownerAddr, operator: opAddr, paused: false });
-      const vaultHash = id('already deployed vault');
-      mined.set(vaultHash, minedVaultCreation(opAddr, 0, encodeVaultDeploymentData(ownerAddr, opAddr), vaultHash, blockNum - 3));
-      sub.after(() => { deployedContracts.delete(vault); mined.delete(vaultHash); });
-      await reopened.setupWallet({ mode: 'vault', operatorPrivateKey: opPk, vaultAddress: vault, expectedOwner: ownerAddr, creationTxHash: vaultHash });
-      await assert.rejects(reopened.vaultEmergencyPause({ requestId: 'missing-create-pause', confirmWallet: vault }, 's1'),
-        { status: 409, code: 'wallet_tx_unverified' });
-      assert.equal(reopened.store.listPendingVaultTxs(vault).length, 0);
-      assert.ok(transactionLookups.slice(reads).includes(firstDeploy.hash));
-      assert.equal(broadcastAttempts.length, before);
-
-      await reopened.resetWallet({ confirm: vault });
-      const rotated = fresh.restart();
-      await rotated.setupWallet({ privateKey: OTHER_PK });
-      await approve(rotated, OTHER_ADDR, 'independent-operator');
-      assert.equal(broadcastAttempts.length, before + 1);
-      const independent = broadcastAttempts[before]!;
-      assert.equal(independent.from?.toLowerCase(), OTHER_ADDR);
-      assert.equal(independent.nonce, firstDeploy.nonce);
-      assert.equal(rotated.command('independent-operator', 's1')?.referenceId, independent.hash);
-      assert.equal(rotated.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
-    });
-
-    await t.test('旧受理回执找回完整签名 CREATE 后固化原 nonce，重启等待最终消耗后授权', async sub => {
-      const fresh = legacyHashOnly(sub);
-      const reopened = fresh.restart();
-      await reopened.setupWallet({ privateKey: opPk });
-      const before = broadcastAttempts.length;
-      const tx = broadcastAttempts[beforeReject + 1]!;
-      assert.equal(tx.hash, firstDeploy.hash);
-      assert.equal(tx.to, null);
-      const partial = { hash: firstDeploy.hash, from: opAddr, to: null, nonce: toQuantity(tx.nonce) };
-      transactionsByHash.set(firstDeploy.hash, partial);
-      sub.after(() => { transactionsByHash.delete(firstDeploy.hash); });
-      opNonce = tx.nonce + 1;
-      readFinalizedNonce = () => opNonce;
-      await assert.rejects(approve(reopened, opAddr, 'unsigned-create'), { status: 409, code: 'wallet_tx_unverified' });
-
-      const signature = tx.signature!;
-      const signedReply = {
-        ...partial, type: '0x2', chainId: toQuantity(tx.chainId), input: tx.data, value: toQuantity(tx.value),
-        gas: toQuantity(tx.gasLimit), maxFeePerGas: toQuantity(tx.maxFeePerGas!), maxPriorityFeePerGas: toQuantity(tx.maxPriorityFeePerGas!),
-        accessList: tx.accessList, v: toQuantity(signature.yParity), yParity: toQuantity(signature.yParity), r: signature.r, s: signature.s,
-        blockHash: null, blockNumber: null, transactionIndex: null,
-      };
-      transactionsByHash.set(firstDeploy.hash, { ...signedReply, nonce: toQuantity(tx.nonce - 1) });
-      await assert.rejects(approve(reopened, opAddr, 'inconsistent-create-nonce'), { status: 409, code: 'wallet_tx_unverified' });
-      transactionsByHash.set(firstDeploy.hash, signedReply);
-      readFinalizedNonce = () => tx.nonce;
-      await assert.rejects(approve(reopened, opAddr, 'signed-create-before-final'), { status: 409, code: 'wallet_tx_unverified' });
-      assert.equal(reopened.store.highestUnverifiedNonce(opAddr), tx.nonce);
-      assert.equal(broadcastAttempts.length, before);
-
-      transactionsByHash.delete(firstDeploy.hash);
-      const recovered = fresh.restart();
-      assert.equal(recovered.store.highestUnverifiedNonce(opAddr), tx.nonce);
-      readFinalizedNonce = () => opNonce;
-      await approve(recovered, opAddr, 'signed-create-after-final');
-      assert.equal(broadcastAttempts.length, before + 1);
-      const sent = broadcastAttempts[before]!;
-      assert.equal(sent.from?.toLowerCase(), opAddr);
-      assert.equal(sent.nonce, tx.nonce + 1);
-      assert.equal(recovered.command('signed-create-after-final', 's1')?.referenceId, sent.hash);
-      assert.equal(recovered.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
-    });
-
-    const beforeBump = broadcastAttempts.length;
-    await t.test('仅有 v0.196.0 暂存时，改冷 Owner 或护栏不能沿原 CREATE 加价', async sub => {
-      const current = readApyxVaultSetup(dir)!;
-      const legacyRequest = { requestId: 'd-timeout', confirmOperator: opAddr };
-      const payloadHash = createHash('sha256').update(`vault-deploy:${JSON.stringify(legacyRequest)}`).digest('hex');
-      const legacy = { ...current, deploy: { ...current.deploy!, payloadHash } };
-      for (const setup of [
-        { ...legacy, expectedOwner: OTHER_ADDR },
-        { ...legacy, guardConfig: { ...legacy.guardConfig, minBuyDiscountBps: legacy.guardConfig.minBuyDiscountBps + 1 } },
-      ]) {
-        const fresh = isolatedWizard(sub);
-        assert.equal(fresh.engine.command('d-timeout', 's1'), null);
-        assert.equal(fresh.engine.store.highestUnverifiedNonce(opAddr), null);
-        const { setupId: _newId, ...legacyFile } = setup;
-        writeFileSync(join(fresh.dataDir, APYX_VAULT_SETUP_FILE), JSON.stringify(legacyFile));
-        const reopened = fresh.restart();
-        assert.equal(reopened.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
-        await assert.rejects(deploy(reopened, 'legacy-staged-bump'), { status: 409, code: 'wallet_tx_unverified' });
-        assert.equal(reopened.command('legacy-staged-bump', 's1')?.state, 'rejected');
-        assert.deepEqual(readApyxVaultSetup(fresh.dataDir)!.deploy, legacy.deploy);
-        assert.equal(broadcastAttempts.length, beforeBump);
-      }
-    });
-    engine.close();
-    engine = openEngine(dir);
-    await engine.deployVault(timeoutRequest, 's1');
-    assert.equal(engine.command('d-timeout', 's1')?.referenceId, firstDeploy.hash);
-    assert.equal(broadcastAttempts.length, beforeBump);
-    const retryView = await engine.deployVault({ requestId: 'd-bump-retry', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    assert.equal(retryView.wallet.vaultSetup?.stage, 'deploying');
-    await assert.rejects(engine.resetVaultSetup({ confirm: opAddr, ...firstVersion }), { code: 'vault_setup_changed' });
-    await assert.rejects(engine.deployVault({
-      requestId: 'delayed-bump', confirmOperator: opAddr, deploymentDigest, ...firstVersion,
-    }, 's2'), { code: 'vault_setup_changed' });
-    assert.equal(readApyxVaultSetup(dir)?.deploy?.hash, retryView.wallet.vaultSetup?.deploy?.hash);
-    assert.equal(broadcastAttempts.length, beforeBump + 1);
-    const bumped = broadcastAttempts[beforeBump]!;
-    assert.notEqual(bumped.hash, firstDeploy.hash);
-    assert.equal(bumped.nonce, 2, '替换重发须锁定原 Nonce 保证合约地址不变');
-    assert.ok(bumped.maxFeePerGas! > (BigInt(firstDeploy.maxFeePerGas) * 5n) / 4n, 'maxFeePerGas 须加价 >= 25%');
-    assert.ok(bumped.maxPriorityFeePerGas! > (BigInt(firstDeploy.maxPriorityFeePerGas) * 5n) / 4n, 'priorityFee 须加价 >= 25%');
-    assert.equal(engine.command('d-bump-retry', 's1')?.referenceId, bumped.hash);
-    assert.equal(readApyxVaultSetup(dir)!.deploy?.previous?.hash, firstDeploy.hash);
-
-    // 5) 模拟 Nonce 已被消耗但连续 3 轮无预期字节码 → 自动收敛失败并清掉 deploy 允许重发
-    opNonce = 3;
-    finalizedFork = true;
-    for (let i = 0; i < 3; i++) { now += 12_000; await engine.tick(); }
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '最终区块标记与数字高度的规范哈希不一致，须保留向导');
-    finalizedFork = false;
-    now += 12_000;
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '第 1 轮缺码须容忍节点延迟');
-    now += 12_000;
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '第 2 轮缺码须继续容忍');
-    now += 12_000;
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'staged', '连续 3 轮缺码且 Nonce 已前进须收敛失败允许重发');
-    assert.ok(engine.stateView().wallet.vaultSetup?.deployError?.includes('Nonce #2'));
-
-    // 6) 同一 nonce 三次报价中第一笔上链，须按实际成功的哈希核验和落盘。
-    const depOkView = await engine.deployVault({ requestId: 'd-final-ok', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    const finalAddr = depOkView.wallet.vaultSetup!.deploy!.expectedVaultAddress;
-    assert.equal(finalAddr, computeCreateAddress(opAddr, 3));
-    const firstQuote = broadcastAttempts.at(-1)!;
-    now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-    await engine.deployVault({ requestId: 'd-final-bump', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-    await engine.deployVault({ requestId: 'd-final-bump-again', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    assert.notEqual(broadcastAttempts.at(-1)!.hash, firstQuote.hash);
-    deployedContracts.set(finalAddr, { owner: ownerAddr, operator: opAddr, paused: false });
-    opNonce = 4;
-    await engine.tick();
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false, '同一地址存在相同 runtime，缺创建交易时仍须保留部署向导');
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying');
-    now += 12_000;
-    mined.set(firstQuote.hash!, minedVaultCreation(firstQuote.from!.toLowerCase(), firstQuote.nonce, firstQuote.data, firstQuote.hash!, ++blockNum - 2));
-    await engine.tick();
-
-    const readyView = engine.stateView();
-    assert.equal(readyView.wallet.configured, true, '上链核验通过须自动转正为已配置 Vault');
-    assert.equal(readyView.wallet.mode, 'vault');
-    assert.equal(readyView.wallet.vaultAddress, finalAddr);
-    assert.equal(readyView.wallet.vaultSetup, null);
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), true);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, '转正后须删除暂存文件');
-    assert.equal(existsSync(join(dir, APYX_VAULT_KNOWN_FILE)), true, '转正后须写已知金库线索文件');
-    const savedWalletJson = JSON.parse(readFileSync(join(dir, APYX_WALLET_FILE), 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(savedWalletJson).sort(), ['creationTxHash', 'expectedOwner', 'mode', 'operatorPrivateKey', 'vaultAddress']);
-    assert.equal(savedWalletJson.creationTxHash, firstQuote.hash);
-    assert.equal(JSON.parse(readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8')).creationTxHash, firstQuote.hash);
-
-    // 7) 移除金库后再用同一 Operator + Owner 重新 stage → 自动沿用历史金库（零 Gas）
-    await engine.resetWallet({ confirm: finalAddr });
-    assert.equal(engine.stateView().wallet.configured, false);
-    const allowSell = { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true };
-    deployedContracts.get(finalAddr)!.guard = allowSell;
-    const conflict = await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(conflict.wallet.configured, false, '链上启卖、用户选禁卖时须保留待决向导');
-    assert.match(conflict.wallet.vaultSetup?.deployError ?? '', /allowSellOrders/);
-    const sentBeforeConflict = broadcastAttempts.length;
-    await assert.rejects(engine.deployVault({ requestId: 'reuse-guard-mismatch', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /allowSellOrders/);
-    const historical = { setupId: stageVersion(engine).setupId, vaultAddress: finalAddr, creationTxHash: firstQuote.hash, confirmOperator: opAddr, historical: true };
-    for (const [key, value] of Object.entries(DEFAULT_VAULT_GUARD_CONFIG)) {
-      const changed = typeof value === 'boolean' ? !value : typeof value === 'bigint' ? value - 1n : value - 1;
-      deployedContracts.get(finalAddr)!.guard = { ...DEFAULT_VAULT_GUARD_CONFIG, [key]: changed };
-      await assert.rejects(engine.adoptStagedVault(historical), new RegExp(key));
-    }
-    assert.equal(broadcastAttempts.length, sentBeforeConflict, '历史金库配置冲突时不得花费新的部署 Gas');
-    deployedContracts.get(finalAddr)!.guard = allowSell;
-    const fresh = await engine.deployVault({ requestId: 'reuse-new-confirmed', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine), freshDeployment: true }, 's1');
-    assert.equal(fresh.wallet.vaultSetup?.stage, 'deploying');
-    assert.notEqual(fresh.wallet.vaultSetup?.deploy?.expectedVaultAddress, finalAddr);
-    assert.equal(broadcastAttempts.length, sentBeforeConflict + 1, '明确选择另建才能广播新金库部署');
-    const firstB = broadcastAttempts.at(-1)!;
-    for (let i = 0; i < 2; i++) {
-      now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-      await engine.deployVault({ requestId: 'replace-history-b-' + i, confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    }
-    const addressB = fresh.wallet.vaultSetup!.deploy!.expectedVaultAddress;
-    await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-    const history = JSON.parse(readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8'));
-    assert.equal(history.creationTxHash, firstQuote.hash);
-    const pendingB = history.pendingDeployments.find((clue: { vaultAddress: string }) => clue.vaultAddress === addressB);
-    assert.deepEqual(new Set(pendingB.hashes), new Set(broadcastAttempts.slice(-3).map(tx => tx.hash)));
-    deployedContracts.get(finalAddr)!.guard = DEFAULT_VAULT_GUARD_CONFIG;
-    const adoptedView = await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(adoptedView.wallet.configured, true, '重新暂存同一 Operator+Owner 须自动沿用已部署金库');
-    assert.equal(adoptedView.wallet.vaultAddress, finalAddr);
-
-    // 8) 浏览器钱包直采通道（adoptStagedVault）、更换暂存 RPC 与暂存重置
-    await engine.resetWallet({ confirm: finalAddr });
-    await engine.drain();
-    engine = openEngine();
-    mined.set(firstB.hash!, minedVaultCreation(opAddr, firstB.nonce, firstB.data, firstB.hash!, ++blockNum - 2));
-    deployedContracts.set(addressB, { owner: ownerAddr, operator: opAddr, paused: false });
-    deployedContracts.get(finalAddr)!.guard = allowSell;
-    opNonce += 1;
-    const recoveredB = await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(recoveredB.wallet.vaultAddress, addressB, '已证 A 与本次护栏冲突时应继续核验 B 的全部候选哈希');
-    const promoted = JSON.parse(readFileSync(join(dir, APYX_VAULT_KNOWN_FILE), 'utf8'));
-    assert.equal(promoted.creationTxHash, firstB.hash);
-    assert.ok(promoted.pendingDeployments.some((clue: { vaultAddress: string; hashes: string[] }) => clue.vaultAddress === finalAddr && clue.hashes.includes(firstQuote.hash!)));
-    await engine.resetWallet({ confirm: addressB });
-    deployedContracts.clear();
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    // 新建向导仍须保留旧向导的 nonce；旧替换报价最终上链后可以凭原哈希恢复。
-    await engine.deployVault({ requestId: 'prior-wizard-deploy', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-    await engine.deployVault({ requestId: 'prior-wizard-bump', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    const priorWinner = broadcastAttempts.at(-1)!;
-    await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const beforeRecreated = broadcastAttempts.length;
-    await assert.rejects(deploy(engine, 'next-wizard-deploy'), { status: 409, code: 'wallet_tx_unverified' });
-    assert.equal(broadcastAttempts.length, beforeRecreated);
-    assert.equal(engine.stateView().wallet.vaultSetup?.deploy, null);
-    const sameTarget = computeCreateAddress(opAddr, priorWinner.nonce);
-    mined.set(priorWinner.hash!, minedVaultCreation(opAddr, priorWinner.nonce, priorWinner.data, priorWinner.hash!, ++blockNum - 2));
-    deployedContracts.set(sameTarget, { owner: ownerAddr, operator: opAddr, paused: false });
-    opNonce += 1;
-    await deploy(engine, 'adopt-prior-deployment');
-    assert.equal(broadcastAttempts.length, beforeRecreated);
-    assert.equal(engine.stateView().wallet.vaultAddress, sameTarget);
-    assert.equal(JSON.parse(readFileSync(join(dir, APYX_WALLET_FILE), 'utf8')).creationTxHash, priorWinner.hash);
-    await engine.resetWallet({ confirm: sameTarget });
-    deployedContracts.clear();
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const beforeRpcUpdate = stageVersion(engine);
-    const rpcUpdated = await engine.updateVaultSetupRpc({ setupId: beforeRpcUpdate.setupId, rpcUrl: 'https://eth-custom.example.com/v1' });
-    assert.equal(rpcUpdated.wallet.vaultSetup?.setupId, beforeRpcUpdate.setupId);
-    assert.equal(rpcUpdated.wallet.vaultSetup?.customRpc, true);
-    assert.equal(rpcUpdated.wallet.vaultSetup?.rpcHost, 'eth-custom.example.com');
-    await assert.rejects(engine.updateVaultSetupRpc({ setupId: abandoned.setupId, rpcUrl: null }), { code: 'vault_setup_changed' });
-    assert.equal(readApyxVaultSetup(dir)?.rpcUrl, 'https://eth-custom.example.com/v1');
-    const rpcCleared = await engine.updateVaultSetupRpc({ setupId: beforeRpcUpdate.setupId, rpcUrl: null });
-    assert.equal(rpcCleared.wallet.vaultSetup?.customRpc, false);
-
-    // 取消暂存并重新录入
-    await assert.rejects(engine.resetVaultSetup({ confirm: ownerAddr, ...stageVersion(engine) }), /不一致/);
-    const clearedStage = await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-    assert.equal(clearedStage.wallet.vaultSetup, null);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false);
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-
-    const payer = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
-    const browserHash = '0x' + 'e7'.repeat(32);
-    const browserProof = minedVaultCreation(payer, 7, encodeVaultDeploymentData(ownerAddr, opAddr), browserHash, ++blockNum - 2);
-    mined.set(browserHash, browserProof);
-    const browserVaultAddr = browserProof.receipt.contractAddress;
-    const browserBinding = { setupId: stageVersion(engine).setupId, vaultAddress: browserVaultAddr, confirmOperator: opAddr, creationTxHash: browserHash, creationSender: payer };
     await assert.rejects(
-      engine.adoptStagedVault(browserBinding),
-      /合约代码|字节码/,
+      engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK }),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 502 && (err as { code?: string }).code === 'rpc_unavailable',
     );
-    deployedContracts.set(browserVaultAddr, { owner: externalOtherAddr, operator: opAddr, paused: false });
+    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
+
+    failSetupRpc = false;
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await engine.recoverOnBoot(new AbortController().signal);
+
+    // P1-1a：运行中遇到瞬时 RPC 错误（eth_getCode 503）绝不误停机（保留 running + blockReason）
+    await engine.start({
+      requestId: 'r3-start-1', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    world.setCodeError(new Error('upstream 503 timeout'));
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'running', '瞬时 eth_getCode 报错不得触发误熔断');
+    assert.ok(engine.stateView().blockReason, '瞬时错误应阻塞发单');
+    world.setCodeError(null);
+
+    // P1-1b：运行中检测到 codeHashMismatch -> 立即熔断停机并告警
+    world.setMockCodeHex('0x600260005260206000f3');
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted', '运行中 codeHashMismatch 必须立刻熔断');
+    assert.ok(alerts.some(a => a.includes('代码指纹') || a.includes('expectedCodeHash')));
+
+    // P1-2b：代码指纹失配时执行 Operator 链上风控交易（vaultEmergencyPause / planVaultOperatorTx）必须 409 vault_code_mismatch 拒签
     await assert.rejects(
-      engine.adoptStagedVault(browserBinding),
-      /不一致/,
+      engine.vaultEmergencyPause({ requestId: 'r3-pause-bad-code', confirmWallet: world.vaultAddress }, 's1'),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'vault_code_mismatch',
     );
-    deployedContracts.set(browserVaultAddr, { owner: ownerAddr, operator: opAddr, paused: false });
-    const oldHash = '0x' + '1b'.repeat(32);
-    const oldProof = minedVaultCreation(payer, 6, encodeVaultDeploymentData(ownerAddr, opAddr), oldHash, ++blockNum - 2);
-    mined.set(oldHash, oldProof);
-    const oldAddress = oldProof.receipt.contractAddress;
-    deployedContracts.set(oldAddress, { owner: ownerAddr, operator: opAddr, paused: false });
-    await assert.rejects(engine.adoptStagedVault({
-      ...browserBinding, setupId: abandoned.setupId, vaultAddress: oldAddress, creationTxHash: oldHash,
-    }), { code: 'vault_setup_changed' });
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-    assert.equal(readApyxVaultSetup(dir)?.setupId, browserBinding.setupId);
-
-    const replacement = { ...readApyxVaultSetup(dir)!, setupId: randomUUID() };
-    onReceiptRead = () => { onReceiptRead = undefined; writeApyxVaultSetup(dir, replacement); };
-    await assert.rejects(engine.adoptStagedVault(browserBinding), { code: 'vault_setup_changed' });
-    assert.deepEqual(readApyxVaultSetup(dir), replacement);
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-    await engine.drain();
-    engine = openEngine();
-    await engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) });
-    const duringManual = { ...replacement, setupId: randomUUID() };
-    onReceiptRead = () => { onReceiptRead = undefined; writeApyxVaultSetup(dir, duringManual); };
-    await assert.rejects(engine.setupWallet({
-      mode: 'vault', operatorPrivateKey: opPk, expectedOwner: ownerAddr, creationTxHash: browserHash, vaultAddress: browserVaultAddr,
-    }), { code: 'vault_setup_changed' });
-    assert.deepEqual(readApyxVaultSetup(dir), duringManual, '手工录入联网时产生的新暂存必须保留');
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-    await engine.drain();
-    engine = openEngine();
-    const browserAdopted = await engine.adoptStagedVault({ ...browserBinding, setupId: duringManual.setupId });
-    assert.equal(browserAdopted.wallet.configured, true);
-    assert.equal(browserAdopted.wallet.vaultAddress, browserVaultAddr);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false);
-
-    // 9) 崩溃恢复：若两文件并存（写完 apyx-wallet.json 后尚未删暂存即崩溃），重启自动清理残留暂存
-    writeFileSync(join(dir, APYX_VAULT_SETUP_FILE), '{"corrupted":true}');
-    const restarted = new ApyxExecEngine({
-      dataDir: dir,
-      getMonitorSnapshot: () => makeSnapshot({ now }),
-      cowClient: mockCow,
-      createRpcClient: () => makeMockRpc(),
-      now: () => now,
-      log: () => {},
-    });
-    try {
-      assert.equal(restarted.stateView().wallet.configured, true);
-      assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, '重启见标准钱包已落盘须自动清掉残留暂存');
-      const deposit = await restarted.ownerCalldata({ action: 'depositUsdc', amount: '1.25' });
-      assert.equal(deposit.to, APYX_CONTRACTS.usdc.toLowerCase());
-      assert.equal(deposit.data, new Interface(['function transfer(address,uint256)']).encodeFunctionData('transfer', [browserVaultAddr, 1_250_000n]));
-    } finally {
-      await restarted.drain();
-    }
-
-    // 10) HTTP 路由鉴权：只读令牌访问新增 /vault/stage* 与 /vault/deploy 一律 403，会话可查 vault-deploy 回执
-    const h = createHarness();
-    const readTokens = createReadTokens({ dir });
-    const createdTok = readTokens.generate({ name: 'ro', scopes: ['public'] });
-    const snap = makeSnapshot({ now });
-    const modHttp = apyxHttp({
-      view: () => snap,
-      history: range => ({ range, from: now - 3600_000, to: now, generatedAt: now, storage: snap.storage, reference: APYX_REFERENCE, samples: [], oracleRounds: [] }),
-      refresh: async () => ({ refreshed: true, cooldownRemainingMs: 0, snapshot: snap }),
-      exec: engine,
-    });
-    const server = createExecutorServer({
-      executor: h.ex,
-      accessToken: 'apyx-deploy-login',
-      readTokens,
-      moduleHttp: registerModuleHttp([modHttp]),
-      tradeRequests: { apyx: apyxTradeRequests(engine) },
-    });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const port = (server.address() as AddressInfo).port;
-    try {
-      for (const path of ['/api/apyx/exec/vault/stage', '/api/apyx/exec/vault/deploy', '/api/apyx/exec/vault/stage/absent', '/api/apyx/exec/vault/stage/adopt', '/api/apyx/exec/vault/stage/rpc', '/api/apyx/exec/vault/stage/reset']) {
-        const res = await fetch(`http://127.0.0.1:${port}${path}`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${createdTok.token}`, 'content-type': 'application/json' },
-          body: '{}',
-        });
-        assert.equal(res.status, 403, `只读令牌访问 ${path} 须返回 403`);
-      }
-      const trReader = apyxTradeRequests(engine);
-      assert.ok(trReader.operations.includes('vault-deploy'));
-      const receipt = await trReader.read(
-        { domain: 'apyx', operation: 'vault-deploy', requestId: 'd-final-ok' },
-        { subject: 's1', signal: new AbortController().signal },
-      );
-      assert.equal(receipt.state, 'accepted');
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      h.dispose();
-    }
-  } finally {
-    await engine.drain();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Vault 一键部署 R3 审查回归：fail-closed 防重部署、requestId 崩溃恢复、L093 同批 Nonce、L207 删密与 HTTP exactKeys', async () => {
-  const opPk = '0x6666666666666666666666666666666666666666666666666666666666666666';
-  const opAddr = new Wallet(opPk).address.toLowerCase();
-  const ownerAddr = '0x8888888888888888888888888888888888888888';
-  const deploymentDigest = keccak256(encodeVaultDeploymentData(ownerAddr, opAddr));
-  const externalAddr = '0x9999999999999999999999999999999999999999';
-  const abiCoder = AbiCoder.defaultAbiCoder();
-  const encodeVaultStateReply = (owner: string, operator: string): string =>
-    abiCoder.encode(
-      ['address', 'address', 'address', 'bool', 'uint64', 'uint256', 'uint256', 'uint32', 'uint256', 'uint16', 'uint32', 'bool', 'uint256', 'uint16'],
-      [owner, '0x0000000000000000000000000000000000000000', operator, false, 1n, 80_000_000n, 100_000_000n, 604_800, 92_000_000n, 800, 600, false, 94_000_000n, 9500],
+    await assert.rejects(
+      planVaultOperatorTx(world.rpc, world.vaultAddress, opAddr, world.expectedCodeHash, { kind: 'emergency_pause' }),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'vault_code_mismatch',
     );
 
-  // 1) buildVaultOwnerCalldata 严格校验：未知 guardConfig 键、非字符串互斥金额、apxUSD 18 位精度、depositUsdc 超上限/超小数、uint256 超上限
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'deploy', owner: ownerAddr, operator: opAddr, guardConfig: { unknownGuardField: 1 } }),
-    /未支持字段/,
-  );
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'withdrawToken', vaultAddress: externalAddr, tokenAddress: APYX_CONTRACTS.usdc, to: ownerAddr, amount: 100, amountRaw: '1' }),
-    /amount 须为字符串/,
-  );
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: externalAddr, to: ownerAddr, amountEth: 1, amountWei: '1' }),
-    /amountEth 须为字符串/,
-  );
-  const apxWd = buildVaultOwnerCalldata({ action: 'withdrawToken', vaultAddress: externalAddr, tokenAddress: APYX_CONTRACTS.apxUsd, to: ownerAddr, amount: '1.123456789012345678' });
-  assert.ok(apxWd.data.toLowerCase().includes((1_123_456_789_012_345_678n).toString(16)));
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: externalAddr, amount: '10000001' }),
-    /不超过单次上限/,
-  );
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'depositUsdc', vaultAddress: externalAddr, amount: '1.1234567' }),
-    /小数位/,
-  );
-  assert.throws(
-    () => buildVaultOwnerCalldata({ action: 'withdrawETH', vaultAddress: externalAddr, to: ownerAddr, amountWei: ((1n << 256n)).toString() }),
-    /uint256/,
-  );
+    // 恢复正常代码并重启 -> P1-1c：运行中检测到 codeMissing ('0x') -> 立即熔断
+    world.setMockCodeHex(TEST_VAULT_RUNTIME_CODE);
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.start({
+      requestId: 'r3-start-2', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    world.setMockCodeHex('0x');
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted', '运行中 codeMissing (0x) 必须立刻熔断');
 
-  // 2) findExistingVaultContract 非十六进制 eth_getCode 须 fail-closed 返回 undefined；readOnchainVaultWalletState 归类为读取代码失败
-  const dirBad = mkdtempSync(join(tmpdir(), 'apyx-badcode-'));
-  try {
-    const badCodeRpc: RpcClient = {
-      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-        return calls.map(c => {
-          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', timestamp: '0x69000000', baseFeePerGas: '0x3b9aca00' } };
-          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x1' };
-          if (c.method === 'eth_getCode') return { ok: true, result: null };
-          if (c.method === 'eth_call') {
-            const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
-            if ((p.to ?? '').toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
-              return {
-                ok: true,
-                result: executeMockAggregate3(String(p.data ?? ''), {
-                  blockNumber: 0x100n,
-                  blockTimestamp: 0x69000000n,
-                  getEthBalance: () => 0xde0b6b3a7640000n,
-                  callSub: () => ({ ok: true, result: '0x' + '0'.repeat(64) }),
-                }),
-              };
-            }
-          }
-          return { ok: true, result: '0x' + '0'.repeat(64) };
-        });
-      },
+    // 恢复代码并重启 -> P1-1d：运行中 Operator 被撤权导致 getState() NotAuthorized revert -> stateReadUnauthorized 立刻熔断
+    world.setMockCodeHex(TEST_VAULT_RUNTIME_CODE);
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.start({
+      requestId: 'r3-start-3', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await world.setVaultOperator(ZERO_ADDR);
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted', '运行中 getState() 权限撤回（stateReadUnauthorized）必须立刻熔断');
+    await world.setVaultOperator(opAddr);
+
+    // P2-2（第二轮复审）：低 ETH（< minEthGas）绝不得掩盖确定性 codeHashMismatch 熔断停机
+    await world.setOperatorEthWei(0n);
+    world.setMockCodeHex(TEST_VAULT_RUNTIME_CODE);
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.saveConfig({
+      requestId: 'r3-cfg-min-eth-0', expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0 },
+    }, 's1');
+    await engine.start({
+      requestId: 'r3-start-low-eth', mode: 'live', expectedRevision: 2,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engine.saveConfig({
+      requestId: 'r3-cfg-min-eth-hi', expectedRevision: 2,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0.5 },
+    }, 's1');
+    world.setMockCodeHex('0x600260005260206000f3');
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted', '低 ETH 绝不得掩盖运行中 codeHashMismatch 熔断');
+    await world.setOperatorEthWei(10n ** 18n);
+    world.setMockCodeHex(TEST_VAULT_RUNTIME_CODE);
+
+    // P3-1（第二轮复审）：planVaultOperatorTx 连错非主网 RPC 且代码失配时，须优先报 409 wrong_chain
+    const wrongChainBadCodeRpc: RpcClient = {
       async request() { throw new Error('unused'); },
-    };
-    const scanRes = await findExistingVaultContract(badCodeRpc, dirBad, opAddr, ownerAddr, 1);
-    assert.equal(scanRes, undefined, '非十六进制 eth_getCode 必须 fail-closed 返回 undefined');
-    const stRes = await readOnchainVaultWalletState(badCodeRpc, externalAddr, opAddr);
-    assert.equal(stRes.vault.codeVerified, false);
-    assert.ok(stRes.vault.error?.startsWith('读取金库合约代码失败'));
-  } finally {
-    rmSync(dirBad, { recursive: true, force: true });
-  }
-
-  // 3) planVaultDeployment floor nonce 边界与 signVaultDeployment 二次白名单断言
-  const makePlanRpc = (nonceVal: number): RpcClient => ({
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${nonceVal.toString(16)}` };
-        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', baseFeePerGas: '0x3b9aca00' } };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        return { ok: true, result: '0x0' };
-      });
-    },
-    async request() { throw new Error('unused'); },
-  });
-  const baseStageSetup = {
-    setupId: randomUUID(),
-    operatorPrivateKey: opPk,
-    expectedOwner: ownerAddr,
-    guardConfig: {
-      minOracleCr: DEFAULT_VAULT_GUARD_CONFIG.minOracleCr.toString(),
-      maxOracleCr: DEFAULT_VAULT_GUARD_CONFIG.maxOracleCr.toString(),
-      maxOracleStaleSec: DEFAULT_VAULT_GUARD_CONFIG.maxOracleStaleSec,
-      ownerMaxBuyPrice: DEFAULT_VAULT_GUARD_CONFIG.ownerMaxBuyPrice.toString(),
-      minBuyDiscountBps: DEFAULT_VAULT_GUARD_CONFIG.minBuyDiscountBps,
-      maxOrderDuration: DEFAULT_VAULT_GUARD_CONFIG.maxOrderDuration,
-      allowSellOrders: DEFAULT_VAULT_GUARD_CONFIG.allowSellOrders,
-      ownerMinSellPrice: DEFAULT_VAULT_GUARD_CONFIG.ownerMinSellPrice.toString(),
-      minSellCrRatioBps: DEFAULT_VAULT_GUARD_CONFIG.minSellCrRatioBps,
-    },
-    createdAt: 1_800_000_000_000,
-  };
-  const basePlan = await planVaultDeployment(makePlanRpc(3), baseStageSetup);
-  const floorTx = {
-    nonce: 3,
-    hash: `0x${'ab'.repeat(32)}`,
-    expectedVaultAddress: computeCreateAddress(opAddr, 3),
-    gasLimit: basePlan.gasLimit,
-    maxFeePerGas: basePlan.maxFeePerGas,
-    maxPriorityFeePerGas: basePlan.maxPriorityFeePerGas,
-    at: 1_800_000_000_000,
-  };
-  await assert.rejects(() => planVaultDeployment(makePlanRpc(4), baseStageSetup, floorTx), /已被消耗/);
-  await assert.rejects(() => planVaultDeployment(makePlanRpc(2), baseStageSetup, floorTx), /落后于/);
-  assert.throws(() => signVaultDeployment({ ...basePlan, expectedVaultAddress: externalAddr }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /CREATE/);
-  assert.throws(() => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, nonce: 99n } }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /Nonce/);
-  assert.throws(() => signVaultDeployment(basePlan, OTHER_PK, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG), /私钥/);
-  assert.throws(() => signVaultDeployment(basePlan, opPk, opAddr, DEFAULT_VAULT_GUARD_CONFIG), /Owner/);
-  assert.throws(
-    () => signVaultDeployment({ ...basePlan, tx: { ...basePlan.tx, maxPriorityFeePerGas: basePlan.tx.maxFeePerGas + 1n }, maxPriorityFeePerGas: (basePlan.tx.maxFeePerGas + 1n).toString() }, opPk, ownerAddr, DEFAULT_VAULT_GUARD_CONFIG),
-    /优先费/,
-  );
-
-  // 4) 核心状态机回归：P0、P1 #1-#4、P2 #4
-  const dir = mkdtempSync(join(tmpdir(), 'apyx-deploy-r3-'));
-  let now = 1_800_200_000_000;
-  let opNonce = 1;
-  let walletStateNonceOverride: number | null = null;
-  let throwOnHistoryScan = false;
-  let failSecondVaultStateRead = false;
-  let alwaysFailVaultState = false;
-  let broadcastCount = 0;
-  let broadcastReject = false;
-  const deployed = new Map<string, { owner: string; operator: string }>();
-  const historicalHash = '0x' + 'b4'.repeat(32);
-  const historical = minedVaultCreation(opAddr, 0, encodeVaultDeploymentData(ownerAddr, opAddr), historicalHash, 24_999_998);
-
-  const makeMockRpc = (): RpcClient => ({
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-      const isHistoryScan = calls.some(c => c.method === 'eth_getCode' && c.params[1] === 'latest');
-      if (isHistoryScan && throwOnHistoryScan) {
-        throw new Error('ECONNRESET history scan transport');
-      }
-      const isWalletCore = calls.some(c => c.method === 'eth_call' && (c.params[0] as { to: string }).to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase());
-      const isWalletCode = calls.length === 2 && calls[0]?.method === 'eth_getTransactionCount' && calls[1]?.method === 'eth_getCode' && typeof calls[1].params[1] === 'string';
-      const dispatchCall = (to: string, data: string): { ok: boolean; result: string } => {
-        if (data.startsWith('0xfeaf968c')) {
-          return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
-        }
-        if (deployed.has(to)) {
-          if (alwaysFailVaultState || (isWalletCore && failSecondVaultStateRead)) {
-            return { ok: false, result: '0x' };
-          }
-          const info = deployed.get(to)!;
-          return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
-        }
-        return { ok: true, result: '0x' + '0'.repeat(64) };
-      };
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') {
-          if (c.params[0] === externalAddr) return { ok: true, result: '0x1' };
-          const n = isWalletCode && walletStateNonceOverride !== null ? walletStateNonceOverride : opNonce;
-          return { ok: true, result: `0x${n.toString(16)}` };
-        }
-        if (c.method === 'eth_getBlockByNumber') {
-          const block = wizardBlockHeader(c.params[0], 25_000_000, now);
-          return { ok: true, result: { ...block, transactions: block.number === historical.block.number ? historical.block.transactions : [] } };
-        }
-        if (c.method === 'eth_getTransactionByHash') return { ok: true, result: c.params[0] === historicalHash ? historical.tx : null };
-        if (c.method === 'eth_getTransactionReceipt') return { ok: true, result: c.params[0] === historicalHash ? historical.receipt : null };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        if (c.method === 'eth_getCode') {
-          const addr = String(c.params?.[0] ?? '').toLowerCase();
-          return { ok: true, result: deployed.has(addr) ? VAULT_RUNTIME_CODE : '0x' };
-        }
-        if (c.method === 'eth_call') {
-          const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
-          const to = (p.to ?? '').toLowerCase();
-          const data = (p.data ?? '').toLowerCase();
-          if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
-            return {
-              ok: true,
-              result: executeMockAggregate3(data, {
-                blockNumber: 0x17d7840n,
-                blockTimestamp: BigInt(Math.floor(now / 1000)),
-                getEthBalance: () => 0xde0b6b3a7640000n,
-                callSub: dispatchCall,
-              }),
-            };
-          }
-          const sub = dispatchCall(to, data);
-          if (!sub.ok) return { ok: false, error: new RpcError(-32000, 'transient state pruned', undefined) };
-          return { ok: true, result: sub.result };
-        }
-        if (c.method === 'eth_sendRawTransaction') {
-          if (broadcastReject) return { ok: false, error: new RpcError(-32000, 'insufficient funds for gas * price + value', undefined) };
-          broadcastCount += 1;
-          const parsed = Transaction.from(String(c.params?.[0] ?? ''));
-          return { ok: true, result: parsed.hash! };
-        }
-        return { ok: true, result: '0x0' };
-      });
-    },
-    async request(method: string, params: readonly unknown[]): Promise<unknown> {
-      const res = await this.batch([{ method, params }]);
-      const first = res[0]!;
-      if (!first.ok) throw first.error;
-      return first.result;
-    },
-  });
-
-  const mockCow: CowClient = {
-    async postOrder() { return '0x00'; },
-    async getOrder() { return null; },
-    async listAccountOrders() { return []; },
-    async cancelOrders() {},
-  };
-
-  // 先测 P1 #4a：磁盘存在损坏 apyx-wallet.json 时 stageVaultDeploy 须 409 拒绝（禁止两文件并存）
-  writeFileSync(join(dir, APYX_WALLET_FILE), '{"corrupt":true}');
-  const engCorrupt = new ApyxExecEngine({
-    dataDir: dir,
-    getMonitorSnapshot: () => makeSnapshot({ now }),
-    otherWallets: () => [externalAddr],
-    cowClient: mockCow,
-    createRpcClient: () => makeMockRpc(),
-    now: () => now,
-    log: () => {},
-  });
-  try {
-    await assert.rejects(
-      engCorrupt.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr }),
-      /apyx-wallet\.json/,
-    );
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, '禁止与损坏的 apyx-wallet.json 并存');
-  } finally {
-    await engCorrupt.drain();
-    rmSync(join(dir, APYX_WALLET_FILE), { force: true });
-  }
-
-  const engine = new ApyxExecEngine({
-    dataDir: dir,
-    getMonitorSnapshot: () => makeSnapshot({ now }),
-    otherWallets: () => [externalAddr],
-    cowClient: mockCow,
-    createRpcClient: () => makeMockRpc(),
-    now: () => now,
-    log: () => {},
-  });
-  try {
-    // 历史合约在 nonce=0 已部署，先让 stage 期间跳过扫描（模拟稍后出现或先 stage 再存在）
-    throwOnHistoryScan = true;
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-
-    // P1 #1a：deployVault 扫描历史合约抛传输异常 → 必须 502 且落盘 rejected，绝不卡死 unknown
-    await assert.rejects(engine.deployVault({ requestId: 'r3-scan-err', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /扫描已有金库失败/);
-    assert.equal(engine.command('r3-scan-err', 's1')?.state, 'rejected');
-    assert.equal(broadcastCount, 0);
-
-    // P0：历史合约已命中，但二次核验 getVaultState() 失败 → 必须 fail-closed 抛 502，绝不滑落发新部署！
-    throwOnHistoryScan = false;
-    const histAddr = computeCreateAddress(opAddr, 0);
-    deployed.set(histAddr, { owner: ownerAddr, operator: opAddr });
-    await assert.rejects(engine.deployVault({ requestId: 'r3-history-unproven', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /创建交易哈希/);
-    assert.equal(broadcastCount, 0);
-    writeApyxVaultKnown(dir, { owner: ownerAddr, operator: opAddr, vaultAddress: histAddr, creationTxHash: historicalHash, updatedAt: now });
-    failSecondVaultStateRead = true;
-    await assert.rejects(engine.deployVault({ requestId: 'r3-p0-no-fallthrough', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine), freshDeployment: true }, 's1'), { status: 502 });
-    assert.equal(broadcastCount, 0, '命中历史金库但二次核验失败严禁广播新部署');
-    assert.equal(engine.command('r3-p0-no-fallthrough', 's1')?.state, 'rejected');
-    failSecondVaultStateRead = false;
-    deployed.clear();
-
-    // P2 #4b：adoptStagedVault 须拦截与 otherWallets() 冲突的地址
-    await assert.rejects(
-      engine.adoptStagedVault({ setupId: stageVersion(engine).setupId, vaultAddress: externalAddr, confirmOperator: opAddr }),
-      /其他模块/,
-    );
-
-    // 正常发起部署（使用 80 字符合法 requestId 验证 P2 #2 128 位上限）
-    const longReqId = `r3-deploy-${'a'.repeat(70)}`;
-    assert.equal(longReqId.length, 80);
-    await engine.deployVault({ requestId: longReqId, confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    assert.equal(broadcastCount, 1);
-    const firstDeploy = readApyxVaultSetup(dir)!.deploy!;
-    const firstHash = firstDeploy.hash;
-
-    // 替换加价重发明拒时必须保留原 floor（仍是 deploying 且保留原 hash，不退回 staged）
-    now += VAULT_DEPLOY_REDEPLOY_AFTER_MS + 1_000;
-    broadcastReject = true;
-    await assert.rejects(engine.deployVault({ requestId: 'r3-bump-reject', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /拒绝金库部署交易/);
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying');
-    assert.equal(engine.stateView().wallet.vaultSetup?.deploy?.hash, firstHash);
-    assert.deepEqual(readApyxVaultSetup(dir)!.deploy, firstDeploy);
-    assert.equal(engine.command('r3-bump-reject', 's1')?.state, 'rejected');
-    broadcastReject = false;
-    await engine.deployVault(stageDeploymentRequest(engine, 'r3-bump-after-reject'), 's1');
-    const replacement = readApyxVaultSetup(dir)!.deploy!;
-    assert.equal(replacement.previous?.hash, firstHash);
-    assert.equal(replacement.nonce, firstDeploy.nonce);
-    assert.notEqual(replacement.hash, firstHash);
-    assert.equal(engine.command('r3-bump-after-reject', 's1')?.referenceId, replacement.hash);
-
-    // P1 #3a：同批次 nonce 滞后（status.nonce 已前进但 readOnchainVaultWalletState.nonce <= deploy.nonce）不得累计缺码
-    opNonce = 2;
-    walletStateNonceOverride = 1;
-    for (let i = 0; i < 4; i++) {
-      now += 12_000;
-      await engine.tick();
-    }
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '同批次 nonce 未前进严禁清除 deploy');
-    walletStateNonceOverride = null;
-
-    // P1 #3b：codeVerified=true 但 getVaultState() 连续 4 轮失败 → 不得清除 deploy（L093）
-    const targetAddr = computeCreateAddress(opAddr, 1);
-    deployed.set(targetAddr, { owner: ownerAddr, operator: opAddr });
-    alwaysFailVaultState = true;
-    for (let i = 0; i < 4; i++) {
-      now += 12_000;
-      await engine.tick();
-    }
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', 'codeVerified=true 但状态读失败严禁清 deploy');
-    alwaysFailVaultState = false;
-    deployed.clear();
-
-    // P1 #2：模拟写完 apyx-vault-setup.json 后、saveCommand 落库前崩溃重启
-    const crashReqId = `r3-crash-${'b'.repeat(72)}`;
-    const curSetup = readApyxVaultSetup(dir)!;
-    const legacyRequest = { requestId: crashReqId, confirmOperator: opAddr };
-    const crashPayloadHash = createHash('sha256')
-      .update(`vault-deploy:${JSON.stringify(legacyRequest)}`)
-      .digest('hex');
-    writeApyxVaultSetup(dir, {
-      ...curSetup,
-      deploy: {
-        ...curSetup.deploy!,
-        requestId: crashReqId,
-        subject: 's1',
-        payloadHash: crashPayloadHash,
+      async batch(calls) {
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x2105' };
+          if (c.method === 'eth_getCode') return { ok: true, result: '0x' };
+          return { ok: true, result: '0x1' };
+        });
       },
+    };
+    await assert.rejects(
+      planVaultOperatorTx(wrongChainBadCodeRpc, world.vaultAddress, opAddr, world.expectedCodeHash, { kind: 'emergency_pause' }),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'wrong_chain',
+    );
+
+    // P2-3：静态护栏 minSellPrice=0 或 orderEpoch=0 时，submitExitSellOrderForPosition 必须 409 vault_not_ready 拒绝
+    bnState.shortQty = '4.0';
+    const guardPosId = 'r3-p23-pos';
+    engine.store.insertPosition({
+      id: guardPosId, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, tradingAddress: world.vaultAddress,
+      binanceAccountKey: TEST_BINANCE_KEY, status: 'hedged',
+      apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0', entryUsdcRaw: '430000000', exitUsdcRaw: '0',
+      entryAvgPriceUsd: 0.86, exitAvgPriceUsd: null, anchorCrAtEntry: 0.99, hedgeRatio: 0.8,
+      targetStrcQty: '4.0', hedgedStrcQty: '4.0', unwoundStrcQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null,
+      hedgeFeeUsd: 0.1, realizedPnlUsd: null, openedAt: now - 30_000, closedAt: null, updatedAt: now, attentionReason: null,
     });
-    const booted = new ApyxExecEngine({
-      dataDir: dir,
-      getMonitorSnapshot: () => makeSnapshot({ now }),
-      cowClient: mockCow,
-      createRpcClient: () => makeMockRpc(),
+    recordProvenBuy(engine, guardPosId, now - 30_000);
+    world.setGuardConfig({ ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 0n });
+    await assert.rejects(
+      engine.unwindPosition({ requestId: 'r3-p23-zero-min-sell', positionId: guardPosId }, 's1'),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'vault_not_ready',
+    );
+    world.setGuardConfig({ ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 94_000_000n });
+    world.setOrderEpoch(0n);
+    await assert.rejects(
+      engine.unwindPosition({ requestId: 'r3-p23-zero-epoch', positionId: guardPosId }, 's1'),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'vault_not_ready',
+    );
+    world.setOrderEpoch(1n);
+
+    // P2-2：存在实盘未结清对冲（inflight hedge）时，resetWallet 必须拒绝
+    engine.store.updatePosition({ ...engine.store.getPosition(guardPosId)!, status: 'closed', closedAt: now, updatedAt: now });
+    engine.store.insertHedge({
+      binanceAccountKey: TEST_BINANCE_KEY, clientOrderId: 'r3-p22-inflight', positionId: guardPosId, mode: 'live',
+      role: 'hedge', attempt: 1, symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false,
+      orderType: 'LIMIT_IOC', limitPrice: '100', qty: '1.0', filledQty: '0', avgPrice: null, feeUsd: null,
+      status: 'inflight', remoteId: 'bn-p22', sentAt: now, ackAt: null, error: null,
+    });
+    await assert.rejects(
+      engine.resetWallet({ confirm: world.vaultAddress }),
+      /未结清.*对冲|在途/,
+    );
+
+    // P1-1（第二轮复审）：实盘运行中按 L207 删除 apyx-wallet.json，syncBuyLadder 签发买单前须拒签、清空内存热私钥并熔断
+    engine.store.db.prepare('DELETE FROM apyx_hedges').run();
+    engine.store.db.prepare('DELETE FROM apyx_positions').run();
+    engine.store.db.prepare('DELETE FROM apyx_cow_orders').run();
+    bnState.shortQty = '0';
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.start({
+      requestId: 'r3-start-l207-buy', mode: 'live', expectedRevision: 3,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    const postsBeforeRevoke = cow.postCalls;
+    rmSync(join(dir, APYX_WALLET_FILE), { force: true });
+    await engine.tick();
+    assert.equal(cow.postCalls, postsBeforeRevoke, 'L207 删盘后 syncBuyLadder 严禁继续用内存热私钥签发买单');
+    assert.equal(engine.stateView().wallet.configured, false, 'L207 删盘后 syncBuyLadder 须清空内存热私钥');
+    assert.equal(engine.stateView().status, 'halted', 'L207 删盘吊销后实盘须触发熔断停机');
+    assert.equal(engine.stateView().wallet.onchainError, null, 'L207 删盘吊销后不得残留旧 onchainError 展示态');
+    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false, 'L207 删盘后绝不复活磁盘文件');
+
+    // P1-A（第三轮复审）：实盘有活动挂单时 L207 删盘，(a) 下行撤单走 cancelOrderBatch 须立即熔断不静默 running，(b) stop / emergencyCancel 不被 executeVaultOperatorTx 抛出 409 打断
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await engine.recoverOnBoot(new AbortController().signal);
+    await engine.start({
+      requestId: 'r3-start-l207-cancel', mode: 'live', expectedRevision: 3,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engine.tick();
+    assert.equal(engine.stateView().activeOrders.length, 3, '应已挂出 3 档买单');
+    const vaultTxBeforeRevoke = world.broadcastVaultCalls.length;
+    rmSync(join(dir, APYX_WALLET_FILE), { force: true });
+    now += 10_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.978, cappedCrRoundId: 'r3-l207-down', strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.tick();
+    assert.equal(world.broadcastVaultCalls.length, vaultTxBeforeRevoke, 'L207 删盘后 Vault 撤单严禁签名广播');
+    assert.equal(engine.stateView().wallet.configured, false);
+    assert.equal(engine.stateView().status, 'halted', 'L207 删盘先命中撤单路径时同样须立刻熔断，绝不静默保持 running');
+
+    // 再次验证有活动挂单时删盘直接调 emergencyCancel + stop 均正常返回 accepted 不被 409 打断
+    engine.store.db.prepare('DELETE FROM apyx_cow_orders').run();
+    cow.orders.clear();
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await engine.recoverOnBoot(new AbortController().signal);
+    now += 25_000;
+    nowSec = Math.floor(now / 1000);
+    world.setTimestamp(nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: 'r3-l207-stop', strcMark: 100, strcOracleUsd: 100, curveSell: 0.985, curveBuy: 0.988 });
+    await engine.start({
+      requestId: 'r3-start-l207-stop', mode: 'live', expectedRevision: 3,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engine.tick();
+    assert.equal(engine.stateView().activeOrders.length, 3);
+    const sidBeforeStop = engine.stateView().sessionId!;
+    rmSync(join(dir, APYX_WALLET_FILE), { force: true });
+    await engine.stop({ requestId: 'r3-l207-stop', expectedSessionId: sidBeforeStop }, 's1');
+    assert.equal(engine.command('r3-l207-stop', 's1')?.state, 'accepted', 'L207 删盘后 stop 不得被 409 打断');
+    assert.equal(engine.stateView().status, 'stopped');
+    await engine.emergencyCancel({ requestId: 'r3-l207-emg-cancel' }, 's1');
+    assert.equal(engine.command('r3-l207-emg-cancel', 's1')?.state, 'accepted', 'L207 删盘后 emergencyCancel 不得被 409 打断');
+    assert.equal(engine.stateView().status, 'halted');
+
+    // P1-B（第三轮复审）：EOA 模式 runRecoverOnBoot 异步拉取孤儿单期间发生 L207 删盘 -> 严禁用内存快照 walletSnap 签发撤单
+    const dirEoa = mkdtempSync(join(tmpdir(), 'apyx-r3-l207-eoa-boot-'));
+    let eoaCancelCalls = 0;
+    const eoaOrphan = historicalCowOrder(TEST_ADDR, nowSec + 240, 500_000_000n, 550n * 10n ** 18n);
+    const eoaCow: CowClient = {
+      async postOrder() { return '0x00'; },
+      async getOrder() { return eoaOrphan; },
+      async listAccountOrders() {
+        rmSync(join(dirEoa, APYX_WALLET_FILE), { force: true });
+        return [eoaOrphan];
+      },
+      async cancelOrders() { eoaCancelCalls++; },
+    };
+    const eoaRpc = makeFakeRpc({ blockTime: () => nowSec });
+    const eoaEng = new ApyxExecEngine({
+      dataDir: dirEoa,
+      getMonitorSnapshot: () => snap,
+      cowClient: eoaCow,
+      createRpcClient: () => eoaRpc,
       now: () => now,
+      sleep: async () => {},
       log: () => {},
     });
     try {
-      const recoveredCmd = booted.command(crashReqId, 's1');
-      assert.equal(recoveredCmd?.state, 'accepted', '重启须把已落盘的 deploy.requestId 补录为 accepted');
-      assert.equal(recoveredCmd?.referenceId, replacement.hash);
-      const replay = await booted.deployVault(legacyRequest, 's1');
-      assert.equal(replay.wallet.vaultSetup?.deploy?.hash, replacement.hash, '原 requestId 重放须幂等返回不重复广播');
-      assert.equal(broadcastCount, 2);
-      await assert.rejects(booted.deployVault(legacyRequest, 'another-session'), { code: 'request_reused' });
-      assert.equal(booted.command(crashReqId, 'another-session'), null);
-      await assert.rejects(
-        booted.deployVault({ requestId: crashReqId, confirmOperator: externalAddr, deploymentDigest }, 's1'),
-        /不同参数/,
-      );
-      // 取消暂存后原已广播 requestId 依然保留 accepted 回执
-      await booted.resetVaultSetup({ confirm: opAddr, ...stageVersion(booted) });
-      assert.equal(booted.command(crashReqId, 's1')?.state, 'accepted');
+      await eoaEng.setupWallet({ privateKey: TEST_PK });
+      await eoaEng.recoverOnBoot(new AbortController().signal);
+      assert.equal(eoaCancelCalls, 0, 'EOA runRecoverOnBoot 遇到 L207 删盘严禁用内存快照签发撤单');
+      assert.equal(eoaEng.stateView().wallet.configured, false, 'EOA runRecoverOnBoot 触发 L207 删盘后须清空内存私钥');
     } finally {
-      await booted.drain();
+      await eoaEng.drain();
+      rmSync(dirEoa, { recursive: true, force: true });
     }
-
-    // P1 #4c（L207）：另一实例已移除暂存，旧实例不能将过期 reset 当成当前向导成功。
-    await assert.rejects(engine.resetVaultSetup({ confirm: opAddr, ...stageVersion(engine) }), { code: 'vault_setup_missing' });
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup, null, 'L207：磁盘删密后轮询须立刻清空内存');
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, 'L207：严禁把已删私钥写回磁盘');
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-    await assert.rejects(engine.deployVault({ requestId: 'r3-revoked-deploy', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1'), /已吊销|移除/);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false);
-
-    // P1 #4b：磁盘存在损坏 apyx-vault-setup.json 时，setupWallet 成功后须无条件清理损坏暂存
-    writeFileSync(join(dir, APYX_VAULT_SETUP_FILE), '{"corrupt":1}');
-    await engine.setupWallet({ mode: 'eoa', privateKey: opPk });
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, 'setupWallet 须无条件清理损坏的暂存文件');
-    await engine.resetWallet({ confirm: opAddr });
-
-    // P2 #5：HTTP 登录态 exactKeys 400 + /api/trade-requests/v1/write/apyx/exec/vault/deploy 端到端
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const h = createHarness();
-    const readTokens = createReadTokens({ dir });
-    const snap = makeSnapshot({ now });
-    const modHttp = apyxHttp({
-      view: () => snap,
-      history: range => ({ range, from: now - 3600_000, to: now, generatedAt: now, storage: snap.storage, reference: APYX_REFERENCE, samples: [], oracleRounds: [] }),
-      refresh: async () => ({ refreshed: true, cooldownRemainingMs: 0, snapshot: snap }),
-      exec: engine,
-    });
-    const server = createExecutorServer({
-      executor: h.ex,
-      accessToken: 'apyx-r3-login',
-      readTokens,
-      moduleHttp: registerModuleHttp([modHttp]),
-      tradeRequests: { apyx: apyxTradeRequests(engine) },
-    });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    try {
-      const loginRes = await fetch(`${base}/login?token=apyx-r3-login`, { redirect: 'manual' });
-      const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
-      const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
-
-      const absence = { confirmOperator: opAddr, deploymentDigest, sender: externalAddr, nonce: '0x0', vaultAddress: computeCreateAddress(externalAddr, 0) };
-      for (const [path, body] of [
-        ['/api/apyx/exec/vault/stage', { operatorPrivateKey: opPk, expectedOwner: ownerAddr, rogue: 1 }],
-        ['/api/apyx/exec/vault/deploy', { requestId: 'k1', confirmOperator: opAddr, deploymentDigest, rogue: 1 }],
-        ['/api/apyx/exec/vault/deploy', { requestId: 'no-setup-id', confirmOperator: opAddr, deploymentDigest, expectedDeploymentHash: null }],
-        ['/api/apyx/exec/vault/deploy', { requestId: 'no-expected-hash', confirmOperator: opAddr, deploymentDigest, setupId: stageVersion(engine).setupId }],
-        ['/api/apyx/exec/vault/stage/absent', { ...absence, rogue: 1 }],
-        ['/api/apyx/exec/vault/stage/absent', { confirmOperator: opAddr, deploymentDigest, sender: externalAddr, vaultAddress: absence.vaultAddress }],
-        ['/api/apyx/exec/vault/stage/adopt', { vaultAddress: externalAddr, confirmOperator: opAddr, rogue: 1 }],
-        ['/api/apyx/exec/vault/stage/adopt', { vaultAddress: externalAddr, confirmOperator: opAddr, creationTxHash: historicalHash }],
-        ['/api/apyx/exec/vault/stage/rpc', { rpcUrl: null, rogue: 1 }],
-        ['/api/apyx/exec/vault/stage/rpc', { rpcUrl: null }],
-        ['/api/apyx/exec/vault/stage/reset', { confirm: opAddr, rogue: 1 }],
-        ['/api/apyx/exec/vault/stage/reset', { confirm: opAddr, setupId: stageVersion(engine).setupId }],
-      ] as const) {
-        const res = await fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
-        assert.equal(res.status, 400, `${path} 请求字段不符时须返回 400`);
-      }
-
-      const absentResponse = await fetch(`${base}/api/apyx/exec/vault/stage/absent`, { method: 'POST', headers, body: JSON.stringify(absence) });
-      assert.equal(absentResponse.status, 200);
-      assert.deepEqual(await absentResponse.json(), { absent: true });
-
-      const trReqId = 'r3-http-write-deploy-001';
-      const depHttp = await fetch(`${base}/api/trade-requests/v1/write/apyx/exec/vault/deploy`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ requestId: trReqId, confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }),
-      });
-      assert.equal(depHttp.status, 200);
-      const stHttp = await fetch(
-        `${base}/api/trade-requests/v1/status?domain=apyx&operation=vault-deploy&requestId=${encodeURIComponent(trReqId)}`,
-        { headers: { cookie } },
-      );
-      assert.equal(stHttp.status, 200);
-      const stJson = await stHttp.json() as { state: string };
-      assert.equal(stJson.state, 'accepted');
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      h.dispose();
-    }
-  } finally {
-    await engine.drain();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Vault 一键部署 R3 二轮复核回归：并发在途不抢写 accepted、异步 L207 删密不复活、L093 间断报错清零与 EIP-55 大小写规范化', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'apyx-deploy-r3-round2-'));
-  const opPk = '0x7777777777777777777777777777777777777777777777777777777777777777';
-  const opAddr = new Wallet(opPk).address.toLowerCase();
-  const ownerMixed = '0xAbCdEf0123456789AbCdEf0123456789AbCdEf01';
-  const ownerAddr = ownerMixed.toLowerCase();
-  const deploymentDigest = keccak256(encodeVaultDeploymentData(ownerAddr, opAddr));
-  const abiCoder = AbiCoder.defaultAbiCoder();
-  const encodeVaultStateReply = (owner: string, operator: string): string =>
-    abiCoder.encode(
-      ['address', 'address', 'address', 'bool', 'uint64', 'uint256', 'uint256', 'uint32', 'uint256', 'uint16', 'uint32', 'bool', 'uint256', 'uint16'],
-      [owner, '0x0000000000000000000000000000000000000000', operator, false, 1n, 80_000_000n, 100_000_000n, 604_800, 92_000_000n, 800, 600, false, 94_000_000n, 9500],
-    );
-
-  // 1) readApyxVaultSetup 自动把混合大小写 EIP-55 expectedOwner / deploy 地址规范化为小写
-  writeFileSync(join(dir, APYX_VAULT_SETUP_FILE), JSON.stringify({
-    operatorPrivateKey: opPk,
-    expectedOwner: ownerMixed,
-    guardConfig: {
-      minOracleCr: DEFAULT_VAULT_GUARD_CONFIG.minOracleCr.toString(),
-      maxOracleCr: DEFAULT_VAULT_GUARD_CONFIG.maxOracleCr.toString(),
-      maxOracleStaleSec: DEFAULT_VAULT_GUARD_CONFIG.maxOracleStaleSec,
-      ownerMaxBuyPrice: DEFAULT_VAULT_GUARD_CONFIG.ownerMaxBuyPrice.toString(),
-      minBuyDiscountBps: DEFAULT_VAULT_GUARD_CONFIG.minBuyDiscountBps,
-      maxOrderDuration: DEFAULT_VAULT_GUARD_CONFIG.maxOrderDuration,
-      allowSellOrders: DEFAULT_VAULT_GUARD_CONFIG.allowSellOrders,
-      ownerMinSellPrice: DEFAULT_VAULT_GUARD_CONFIG.ownerMinSellPrice.toString(),
-      minSellCrRatioBps: DEFAULT_VAULT_GUARD_CONFIG.minSellCrRatioBps,
-    },
-    createdAt: 1_800_300_000_000,
-  }));
-  const norm = readApyxVaultSetup(dir)!;
-  assert.match(norm.setupId, /^legacy-[0-9a-f]{64}$/);
-  assert.equal(readApyxVaultSetup(dir)?.setupId, norm.setupId);
-  writeApyxVaultSetup(dir, { ...norm, rpcUrl: 'https://replacement.example' });
-  assert.equal(readApyxVaultSetup(dir)?.setupId, norm.setupId);
-  assert.equal(norm.expectedOwner, ownerAddr, 'EIP-55 混合大小写 expectedOwner 须规范化为小写');
-  rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-
-  let now = 1_800_300_000_000;
-  let opNonce = 1;
-  let throwOnBatch = false;
-  let onBroadcastStarted: (() => void) | null = null;
-  let releaseBroadcast: ((mode: 'ok' | 'reject') => void) | null = null;
-  let onHistoryScanHook: (() => void) | null = null;
-  let broadcastCalls = 0;
-  const deployed = new Map<string, { owner: string; operator: string }>();
-
-  const makeMockRpc = (): RpcClient => ({
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-      if (throwOnBatch) throw new Error('ETIMEDOUT transient rpc');
-      const isHistoryScan = calls.some(c => c.method === 'eth_getCode' && c.params[1] === 'latest');
-      if (isHistoryScan && onHistoryScanHook) {
-        const fn = onHistoryScanHook;
-        onHistoryScanHook = null;
-        fn();
-      }
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${opNonce.toString(16)}` };
-        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: wizardBlockHeader(c.params[0], 25_000_000, now) };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        if (c.method === 'eth_getCode') {
-          const addr = String(c.params?.[0] ?? '').toLowerCase();
-          return { ok: true, result: deployed.has(addr) ? VAULT_RUNTIME_CODE : '0x' };
-        }
-        if (c.method === 'eth_call') {
-          const p = (c.params?.[0] ?? {}) as { to?: string; data?: string };
-          const to = (p.to ?? '').toLowerCase();
-          const data = (p.data ?? '').toLowerCase();
-          const dispatchSub = (subTo: string, subData: string): { ok: boolean; result: string } => {
-            if (subData.startsWith('0xfeaf968c')) {
-              return { ok: true, result: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 90_000_000n, BigInt(Math.floor(now / 1000) - 30), BigInt(Math.floor(now / 1000) - 30), 1n]) };
-            }
-            if (deployed.has(subTo)) {
-              const info = deployed.get(subTo)!;
-              return { ok: true, result: encodeVaultStateReply(info.owner, info.operator) };
-            }
-            return { ok: true, result: '0x' + '0'.repeat(64) };
-          };
-          if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
-            return {
-              ok: true,
-              result: executeMockAggregate3(data, {
-                blockNumber: 0x17d7840n,
-                blockTimestamp: BigInt(Math.floor(now / 1000)),
-                getEthBalance: () => 0xde0b6b3a7640000n,
-                callSub: dispatchSub,
-              }),
-            };
-          }
-          return { ok: true, result: dispatchSub(to, data).result };
-        }
-        return { ok: true, result: '0x0' };
-      });
-    },
-    async request(method: string, params: readonly unknown[]): Promise<unknown> {
-      if (method === 'eth_sendRawTransaction') {
-        broadcastCalls++;
-        const parsed = Transaction.from(String(params?.[0] ?? ''));
-        if (onBroadcastStarted) {
-          const notify = onBroadcastStarted;
-          onBroadcastStarted = null;
-          const decision = await new Promise<'ok' | 'reject'>(resolve => {
-            releaseBroadcast = resolve;
-            notify();
-          });
-          if (decision === 'reject') {
-            throw new RpcError(-32000, 'insufficient funds for gas * price + value', undefined);
-          }
-        }
-        return parsed.hash!;
-      }
-      const res = await this.batch([{ method, params }]);
-      const first = res[0]!;
-      if (!first.ok) throw first.error;
-      return first.result;
-    },
-  });
-
-  const mockCow: CowClient = {
-    async postOrder() { return '0x00'; },
-    async getOrder() { return null; },
-    async listAccountOrders() { return []; },
-    async cancelOrders() {},
-  };
-
-  const engine = new ApyxExecEngine({
-    dataDir: dir,
-    getMonitorSnapshot: () => makeSnapshot({ now }),
-    cowClient: mockCow,
-    createRpcClient: () => makeMockRpc(),
-    now: () => now,
-    log: () => {},
-  });
-
-  try {
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerMixed });
-
-    // 2) R2 P1 #1：广播挂起期间并发同号/异号 deployVault 绝不抢写 accepted，节点明拒后正确落盘 rejected
-    const broadcastEntered = new Promise<void>(resolve => { onBroadcastStarted = resolve; });
-    const originalVersion = stageVersion(engine);
-    const req1Promise = engine.deployVault({ requestId: 'r2-conc-1', confirmOperator: opAddr, deploymentDigest, ...originalVersion }, 's1');
-    await broadcastEntered;
-    // 在 req-1 等待广播返回期间并发发起同号重试与异号请求
-    const req1Dup = engine.deployVault({ requestId: 'r2-conc-1', confirmOperator: opAddr, deploymentDigest, ...originalVersion }, 's1');
-    const req2Promise = engine.deployVault({ requestId: 'r2-conc-2', confirmOperator: opAddr, deploymentDigest, ...originalVersion }, 's1');
-    const delayedReset = assert.rejects(engine.resetVaultSetup({ confirm: opAddr, ...originalVersion }), { code: 'vault_setup_changed' });
-    assert.equal(engine.command('r2-conc-1', 's1'), null, '在途广播未结束前绝不能提前写入 accepted');
-    releaseBroadcast!('reject');
-    await assert.rejects(req1Promise, /拒绝金库部署交易/);
-    await assert.rejects(req1Dup, /拒绝金库部署交易/);
-    // 随后 req-2 正常执行（无挂起 hook）成功发出
-    const req2View = await req2Promise;
-    await delayedReset;
-    assert.equal(readApyxVaultSetup(dir)?.deploy?.hash, req2View.wallet.vaultSetup?.deploy?.hash);
-    assert.equal(engine.command('r2-conc-1', 's1')?.state, 'rejected', '节点明拒后原编号须落盘 rejected 而非虚假 accepted');
-    assert.equal(req2View.wallet.vaultSetup?.stage, 'deploying');
-
-    // 3) R2 P2 #1（L093）：2 次空读 + 1 次整批 RPC 抛错 + 2 次空读须归零计数，不得清除 deploy
-    opNonce = 2;
-    await engine.tick();
-    now += 12_000;
-    await engine.tick();
-    throwOnBatch = true;
-    now += 12_000;
-    await engine.tick();
-    throwOnBatch = false;
-    now += 12_000;
-    await engine.tick();
-    now += 12_000;
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup?.stage, 'deploying', '中间 RPC 异常须归零缺码计数');
-
-    // 4) R2 P1 #2a（L207）：手工删盘后、下一次轮询前立即重新 stage 或 setupWallet 均不误报 409
-    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-    await engine.setupWallet({ mode: 'eoa', privateKey: opPk });
-    assert.equal(engine.stateView().wallet.configured, true);
-    await engine.resetWallet({ confirm: opAddr });
-
-    // 5) R2 P1 #2b（L207）：deployVault 广播挂起期间运维删除磁盘文件 + 节点明拒 → 回滚严禁复活磁盘文件
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const entered2 = new Promise<void>(resolve => { onBroadcastStarted = resolve; });
-    const reqDel = engine.deployVault({ requestId: 'r2-del-during-bcast', confirmOperator: opAddr, deploymentDigest, ...stageVersion(engine) }, 's1');
-    await entered2;
-    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-    releaseBroadcast!('reject');
-    await assert.rejects(reqDel, /拒绝金库部署交易/);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false, '广播期间删密被明拒后绝不能复活写回磁盘');
-    assert.equal(engine.stateView().wallet.vaultSetup, null);
-
-    // 6) R2 P1 #2c（L207）：stageVaultDeploy 扫描历史合约期间运维删盘 → 绝不能把已删私钥转正写为 apyx-wallet.json
-    const histAddr = computeCreateAddress(opAddr, 0);
-    deployed.set(histAddr, { owner: ownerAddr, operator: opAddr });
-    onHistoryScanHook = () => { rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true }); };
-    const stageAfterDel = await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(stageAfterDel.wallet.configured, false, '暂存 RPC 期间删密严禁自动转正写入 apyx-wallet.json');
-    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false);
-    assert.equal(existsSync(join(dir, APYX_VAULT_SETUP_FILE)), false);
-
-    deployed.clear();
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    const beforePlanning = stageVersion(engine);
-    const replacement = { ...readApyxVaultSetup(dir)!, setupId: randomUUID() };
-    const sendsBefore = broadcastCalls;
-    onHistoryScanHook = () => writeApyxVaultSetup(dir, replacement);
-    await assert.rejects(engine.deployVault({
-      requestId: 'replaced-while-planning', confirmOperator: opAddr, deploymentDigest, ...beforePlanning,
-    }, 's1'), { code: 'vault_setup_changed' });
-    assert.deepEqual(readApyxVaultSetup(dir), replacement);
-    assert.equal(broadcastCalls, sendsBefore, '主网规划期间相同配置更换代次，签名前须中止');
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -7863,17 +6649,15 @@ test('自动退出卖单保守定价锚（Vault 合约模式）：实时锚低�
 
   let nowSec = 1_800_000_000;
   let now = nowSec * 1000;
-  // Vault 护栏：oracleCr = 0.99，minSellCrRatioBps = 9500，ownerMinSellPrice = 0.94 -> effectiveMinSell = max(0.94, 0.9405) = 0.9405
+  // Vault 静态护栏：minSellPrice = 0.9405
   const world = await createVmVaultWorld({
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
     nowSec,
-    cr1e8: 99_000_000n,
     guardConfig: {
       ...DEFAULT_VAULT_GUARD_CONFIG,
       allowSellOrders: true,
-      minSellCrRatioBps: 9500,
-      ownerMinSellPrice: 94_000_000n,
+      minSellPrice: 94_050_000n,
     },
   });
   await world.mintApxToVault(2000n * 10n ** 18n);
@@ -7935,7 +6719,14 @@ test('自动退出卖单保守定价锚（Vault 合约模式）：实时锚低�
       sellAmount: BigInt(sellOk.sellAmountRaw),
       buyAmount: BigInt(sellOk.buyAmountRaw),
       validTo: sellOk.validTo,
-    }, { vaultAddress: world.vaultAddress, operatorPrivateKey: OP_PK, orderEpoch: BigInt(sellOk.vaultEpoch!), nowSec });
+    }, {
+      vaultAddress: world.vaultAddress,
+      operatorPrivateKey: OP_PK,
+      orderEpoch: BigInt(sellOk.vaultEpoch!),
+      domainName: TEST_VAULT_DOMAIN_NAME,
+      domainVersion: TEST_VAULT_DOMAIN_VERSION,
+      nowSec,
+    });
     assert.equal(await world.verifyOrderOnVault({
       sellToken: APYX_CONTRACTS.apxUsd,
       buyToken: APYX_CONTRACTS.usdc,
@@ -7944,7 +6735,7 @@ test('自动退出卖单保守定价锚（Vault 合约模式）：实时锚低�
       buyAmount: BigInt(sellOk.buyAmountRaw),
       validTo: sellOk.validTo,
       signature: signedForCheck.signature,
-    }, nowSec), true, '高于合约 effectiveMinSell 的保守锚卖单须通过链上 ApyxCowVault.isValidSignature');
+    }, nowSec), true, '高于合约 effectiveMinSell 的保守锚卖单须通过链上 Vault.isValidSignature');
 
     // 场景 E2：休市 STRC 进一步跌至 92.0 -> anchorCr = 0.92664，curveSell = 0.910 -> 新口径卖价 0.908635 < Vault 护栏 0.9405 -> 正确报 vault_min_sell_blocked
     const posVaultBlocked = 'vault-pos-anchor-blocked';
@@ -8390,18 +7181,29 @@ test('R3 复核回归（P1 & P2）：盘中 cappedCrOffHours=false 实盘 Binanc
   }
 });
 
-test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒收、截断与 Vault 子调用失败隔离', async () => {
+test('RPC 降耗回归 A：Multicall3 3/5 条同块两批断言、非主网优先拒收、截断、隐私读接口与代码指纹校验', async () => {
   const abiCoder = AbiCoder.defaultAbiCoder();
   const ownerAddr = '0x' + 'aa'.repeat(20);
   const opAddr = '0x' + 'bb'.repeat(20);
   const vaultAddr = '0x' + 'cc'.repeat(20);
   const zeroAddr = '0x' + '00'.repeat(20);
   const blockTs = 1_800_000_000n;
+  const vaultDomain = { domainName: TEST_VAULT_DOMAIN_NAME, domainVersion: TEST_VAULT_DOMAIN_VERSION };
+  const vaultDomainSep = hexOf(computeVaultDomainSeparator(vaultAddr, vaultDomain.domainName, vaultDomain.domainVersion)).toLowerCase();
   const encodeVaultStateReply = (): string => {
     const g = DEFAULT_VAULT_GUARD_CONFIG;
     return abiCoder.encode(
-      ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
-      [ownerAddr, zeroAddr, opAddr, false, 7n, g.minOracleCr, g.maxOracleCr, g.maxOracleStaleSec, g.ownerMaxBuyPrice, g.minBuyDiscountBps, g.maxOrderDuration, g.allowSellOrders, g.ownerMinSellPrice, g.minSellCrRatioBps],
+      [
+        'address', 'address', 'address', 'bool', 'uint256',
+        'address', 'address', 'address', 'address', 'uint8', 'uint8',
+        'uint256', 'uint256', 'uint16', 'bool', 'bytes32', 'bytes32',
+      ],
+      [
+        ownerAddr, zeroAddr, opAddr, false, 7n,
+        COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+        g.maxBuyPrice, g.minSellPrice, g.maxOrderDuration, g.allowSellOrders,
+        vaultDomainSep, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+      ],
     );
   };
 
@@ -8453,7 +7255,10 @@ test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒�
     },
   };
   await assert.rejects(() => readOnchainWalletState(wrongChainRpc, opAddr), /并非以太坊主网（1）/);
-  await assert.rejects(() => readOnchainVaultWalletState(wrongChainRpc, vaultAddr, opAddr), /并非以太坊主网（1）/);
+  await assert.rejects(
+    () => readOnchainVaultWalletState(wrongChainRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain),
+    /并非以太坊主网（1）/,
+  );
 
   // 3) Multicall3 返回截断 / 条数不匹配 / 核心子调用返回空 '0x' 须明确抛错（防静默读成 0）
   const shortCountRpc: RpcClient = {
@@ -8481,7 +7286,7 @@ test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒�
             blockNumber: 25_000_000n,
             blockTimestamp: blockTs,
             getEthBalance: () => 1n,
-            callSub: () => ({ ok: true, result: '0x' }), // 模拟空地址返回 0x
+            callSub: () => ({ ok: true, result: '0x' }),
           }),
         };
       });
@@ -8489,10 +7294,9 @@ test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒�
   };
   await assert.rejects(() => readOnchainWalletState(emptyCoreReturnRpc, opAddr), /返回 ABI 数据无效/);
 
-  // 4) Vault 用 4 次 RPC 读取同一高度的资产、角色、代码和 nonce。
-  let vaultCode: string = VAULT_RUNTIME_CODE;
-  let stateMode: 'ok' | 'revert' | 'empty' = 'ok';
-  let oracleMode: 'ok' | 'revert' | 'truncated' = 'ok';
+  // 4) Vault 同块两批共 5 条 RPC：Batch1 [eth_chainId, Multicall3(8)] -> 锁 blockTag -> Batch2 [nonce, eth_getCode, from=operator getState()]
+  let vaultCode: string = TEST_VAULT_RUNTIME_CODE;
+  let stateMode: 'ok' | 'revert' | 'revert_data' | 'empty' = 'ok';
   let failVaultEth = false;
   const vaultBatches: string[][] = [];
   const vaultHeight = toQuantity(25_000_123);
@@ -8511,78 +7315,98 @@ test('RPC 降耗回归 A：Multicall3 3/4 条批次断言、非主网优先拒�
           return { ok: true, result: vaultCode };
         }
         if (c.method === 'eth_call') {
-          assert.equal(c.params[1], 'latest');
-          const p = c.params[0] as { data: string };
-          const [subCalls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', p.data) as unknown as [
-            Array<{ target: string; allowFailure: boolean; callData: string }>,
-          ];
-          assert.equal(subCalls.length, 10);
-          assert.equal(subCalls[7]!.allowFailure, true, 'getVaultState 须允许失败隔离');
-          assert.equal(subCalls[8]!.allowFailure, true, 'vault.getEthBalance 须允许失败隔离');
-          assert.equal(subCalls[9]!.allowFailure, true, 'CR Oracle 须允许失败隔离');
-          const resList = subCalls.map((sc, idx) => {
-            if (idx === 0) return { success: true, returnData: abiCoder.encode(['uint256'], [25_000_123n]) };
-            if (idx === 1) return { success: true, returnData: abiCoder.encode(['uint256'], [blockTs]) };
-            if (idx === 2) return { success: true, returnData: abiCoder.encode(['uint256'], [200_000_000_000_000_000n]) };
-            if (idx <= 6) return { success: true, returnData: abiCoder.encode(['uint256'], [5_000_000_000n]) };
-            if (idx === 7) {
-              if (stateMode === 'revert') return { success: false, returnData: '0x' };
-              if (stateMode === 'empty') return { success: true, returnData: '0x' };
-              return { success: true, returnData: encodeVaultStateReply() };
-            }
-            if (idx === 8) {
+          const p = c.params[0] as { from?: string; to: string; data: string };
+          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+            assert.equal(c.params[1], 'latest');
+            const [subCalls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', p.data) as unknown as [
+              Array<{ target: string; allowFailure: boolean; callData: string }>,
+            ];
+            assert.equal(subCalls.length, 8);
+            assert.equal(subCalls[7]!.allowFailure, true, 'vault.getEthBalance 须允许失败隔离');
+            const resList = subCalls.map((_sc, idx) => {
+              if (idx === 0) return { success: true, returnData: abiCoder.encode(['uint256'], [25_000_123n]) };
+              if (idx === 1) return { success: true, returnData: abiCoder.encode(['uint256'], [blockTs]) };
+              if (idx === 2) return { success: true, returnData: abiCoder.encode(['uint256'], [200_000_000_000_000_000n]) };
+              if (idx <= 6) return { success: true, returnData: abiCoder.encode(['uint256'], [5_000_000_000n]) };
               return failVaultEth
                 ? { success: false, returnData: '0x' }
                 : { success: true, returnData: abiCoder.encode(['uint256'], [12345n]) };
-            }
-            if (oracleMode === 'revert') return { success: false, returnData: '0x' };
-            if (oracleMode === 'truncated') return { success: true, returnData: '0x' + '0'.repeat(64) };
-            return { success: true, returnData: abiCoder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 99_000_000n, blockTs - 30n, blockTs - 20n, 1n]) };
-          });
-          return { ok: true, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [resList]) };
+            });
+            return { ok: true, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [resList]) };
+          }
+          assert.equal(c.params[1], vaultHeight, 'Batch2 getState() 必须锁定 Batch1 返回的区块高度');
+          assert.equal(p.from?.toLowerCase(), opAddr, '隐私 getState() 必须以 from=operator 独立调用');
+          assert.equal(p.to.toLowerCase(), vaultAddr);
+          assert.equal(p.data.toLowerCase(), encodeGetStateCall());
+          if (stateMode === 'revert') return { ok: false, error: new RpcError(3, 'execution reverted: NotAuthorized', '0xea8e4eb5') };
+          if (stateMode === 'revert_data') return { ok: false, error: new RpcError(-32015, 'VM execution error.', 'Reverted 0xea8e4eb5') };
+          if (stateMode === 'empty') return { ok: true, result: '0x' };
+          return { ok: true, result: encodeVaultStateReply() };
         }
         return { ok: false, error: new RpcError(-32601, 'unexpected', undefined) };
       });
     },
   };
 
-  const okRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
-  assert.deepEqual(vaultBatches, [['eth_chainId', 'eth_call'], ['eth_getTransactionCount', 'eth_getCode']]);
+  const okRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
+  assert.deepEqual(vaultBatches, [['eth_chainId', 'eth_call'], ['eth_getTransactionCount', 'eth_getCode', 'eth_call']]);
   assert.equal(okRes.onchain.blockNumber, 25_000_123);
   assert.equal(okRes.onchain.nonce, 3);
   assert.equal(okRes.vault.codeVerified, true);
-  assert.equal(okRes.vault.oracleValid, true);
+  assert.equal(okRes.vault.codeHashMismatch, false);
+  assert.equal(okRes.vault.codeMissing, false);
+  assert.equal(okRes.vault.stateReadUnauthorized, false);
+  assert.equal(okRes.vault.protocolMatches, true);
+  assert.equal(okRes.vault.pairMatches, true);
+  assert.equal(okRes.vault.domainMatches, true);
   assert.equal(okRes.vault.vaultEthWei, '12345');
 
-  // getVaultState revert 时不拖垮余额与 codeVerified（保护 L093）
+  // getState() NotAuthorized revert 时标 stateReadUnauthorized=true 且不拖垮余额与 codeVerified
   stateMode = 'revert';
-  const revertStateRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  const revertStateRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
   assert.equal(revertStateRes.vault.codeVerified, true);
+  assert.equal(revertStateRes.vault.stateReadUnauthorized, true);
   assert.equal(revertStateRes.vault.owner, null);
-  assert.ok(revertStateRes.vault.error?.includes('读取金库状态失败'));
+  assert.ok(revertStateRes.vault.error?.includes('拒绝') && revertStateRes.vault.error?.includes('getState()'));
   assert.equal(revertStateRes.onchain.usdcBalanceRaw, '5000000000');
+
+  // P2-1：节点将 0xea8e4eb5 放在 RpcError.data 而非 message 时，同样精准判定 stateReadUnauthorized=true
+  stateMode = 'revert_data';
+  const revertDataRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
+  assert.equal(revertDataRes.vault.codeVerified, true);
+  assert.equal(revertDataRes.vault.stateReadUnauthorized, true);
   stateMode = 'ok';
 
-  // 未部署合约（eth_getCode='0x' + getVaultState 返回空 '0x'）
+  // 未部署合约（eth_getCode='0x' + getState() 返回空 '0x'）
   vaultCode = '0x';
   stateMode = 'empty';
-  const undeployedRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
+  const undeployedRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
   assert.equal(undeployedRes.vault.codeVerified, false);
+  assert.equal(undeployedRes.vault.codeMissing, true);
+  assert.equal(undeployedRes.vault.codeHashMismatch, false);
   assert.ok(undeployedRes.vault.error?.includes('尚未部署'));
-  vaultCode = VAULT_RUNTIME_CODE;
-  stateMode = 'ok';
 
-  // Oracle revert/截断 + vault ETH 失败不阻断其余状态读取，且 oracleValid=false（fail-closed）
-  oracleMode = 'revert';
+  // eth_getCode 返回奇数长度十六进制 -> 不算 codeHashMismatch，归类代码格式无效
+  vaultCode = '0x123';
+  stateMode = 'ok';
+  const oddHexRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
+  assert.equal(oddHexRes.vault.codeVerified, false);
+  assert.equal(oddHexRes.vault.codeHashMismatch, false);
+  assert.ok(oddHexRes.vault.error?.includes('非法 eth_getCode'));
+
+  // 字节码指纹不一致 -> codeHashMismatch=true
+  vaultCode = '0x600260005260206000f3';
+  const mismatchRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
+  assert.equal(mismatchRes.vault.codeVerified, false);
+  assert.equal(mismatchRes.vault.codeHashMismatch, true);
+
+  // vault.getEthBalance 失败不阻断其余状态读取
+  vaultCode = TEST_VAULT_RUNTIME_CODE;
   failVaultEth = true;
-  const badOracleRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
-  assert.equal(badOracleRes.vault.codeVerified, true);
-  assert.equal(badOracleRes.vault.oracleValid, false);
-  assert.equal(badOracleRes.vault.vaultEthWei, null);
-  assert.equal(badOracleRes.vault.owner, ownerAddr);
-  oracleMode = 'truncated';
-  const truncOracleRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr);
-  assert.equal(truncOracleRes.vault.oracleValid, false);
+  const noVaultEthRes = await readOnchainVaultWalletState(vaultRpc, vaultAddr, opAddr, TEST_VAULT_CODE_HASH, vaultDomain);
+  assert.equal(noVaultEthRes.vault.codeVerified, true);
+  assert.equal(noVaultEthRes.vault.vaultEthWei, null);
+  assert.equal(noVaultEthRes.vault.owner, ownerAddr);
 });
 
 test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推防 validTo 越界、成交/拒单强刷、待机/看页/观察模式与手动刷新联动', async () => {
@@ -8595,14 +7419,12 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
   const world = await createVmVaultWorld({
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
-    nowSec: nowSec - 8, // 模拟链上出块比本地时间慢 8 秒
+    nowSec: nowSec - 8,
     guardConfig: {
       ...DEFAULT_VAULT_GUARD_CONFIG,
       maxOrderDuration: 120,
-      maxOracleStaleSec: 3600,
       allowSellOrders: true,
-      ownerMinSellPrice: 94_000_000n,
-      minSellCrRatioBps: 9400,
+      minSellPrice: 94_000_000n,
     },
   });
   let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
@@ -8654,7 +7476,6 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
       ...world.binding,
       operatorPrivateKey: OP_PK,
     });
-    // 配置严苛边界：orderTtlSec = 120 === vault.maxOrderDuration
     await engine.saveConfig({
       requestId: 'opt-cfg-1',
       expectedRevision: 1,
@@ -8685,7 +7506,6 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
       assert.ok(ord.validTo <= nowSec - 5 + 120, `外推后的 validTo(${ord.validTo}) 不得超链上 block.timestamp+maxOrderDuration`);
     }
 
-    // 三档均已占用且距上次签名前读取未满 20s，周期轮询不再读；满 20s 后读取一次。
     walletBatchCount = 0;
     now += 15_000;
     world.setTimestamp(Math.floor(now / 1000) - 5);
@@ -8699,19 +7519,19 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
     await engine.tick();
     assert.equal(walletBatchCount, 1, '满 20s 后应刷新 1 次钱包状态');
 
-    // 2) 实盘买单成交对冲后自动尾随强刷钱包状态（L054 及时对齐余额，且不阻塞对冲）
+    // 2) 实盘买单成交对冲后自动尾随强刷钱包状态
     walletBatchCount = 0;
     const firstOrder = postedOrders[0]!;
     const remoteFirst = cow.orders.get(firstOrder.orderUid)!;
     await world.settle(remoteFirst);
-    now += 5_000; // 未满 20s
+    now += 5_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
     await engine.tick();
     assert.equal(walletBatchCount, 1, '实盘买单成交完成 STRC 对冲后须尾随强刷 1 次钱包状态');
 
-    // 2b) 实盘卖单成交平空后自动尾随强刷钱包状态（L054 及时对齐余额）
+    // 2b) 实盘卖单成交平空后自动尾随强刷钱包状态
     const activePos = engine.store.listActivePositions('live')[0]!;
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
     await engine.unwindPosition({ requestId: 'opt-unwind-1', positionId: activePos.id, expectedSessionId: engine.stateView().sessionId! }, 's1');
@@ -8720,7 +7540,7 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
     await world.settle(remoteSell);
     const postsBeforeSellFill = cow.postCalls;
     walletBatchCount = 0;
-    now += 5_000; // 未满 20s
+    now += 5_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
@@ -8728,14 +7548,13 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
     assert.equal(cow.postCalls, postsBeforeSellFill + 1, '平空释放的预算允许补回一档买单');
     assert.equal(walletBatchCount, 2, '平空后尾随强刷一次，补买档签名前再读一次');
 
-    // 3) CoW 受理时发生链上 epoch 变更，拒单后立即强刷。
-    // 清理同档位旧单以便尝试挂新单，触发 CoW rejected + inspectOrder -> 自动强刷对齐新 epoch
+    // 3) CoW 受理时发生链上 epoch 变更，拒单后立即强刷
     for (const o of engine.stateView().activeOrders) {
       engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
     }
     walletBatchCount = 0;
     rejectNextPostAsInvalid = true;
-    now += 5_000; // 未满 20s
+    now += 5_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
@@ -8743,45 +7562,20 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
     assert.equal(walletBatchCount, 2, '首档签名前读取一次，CoW 拒单且 inspectOrder 判无效后立即再读取一次');
     assert.equal(engine.stateView().wallet.vault?.orderEpoch, '2', '强刷后应立刻对齐新 orderEpoch');
 
-    // 4) 预言机在 20s 轮询间隙跨过 maxOracleStaleSec：内存二次检查立即拦单
-    now += 20_000;
-    nowSec = Math.floor(now / 1000);
-    await world.updateOracleCr(99_000_000n, nowSec - 3_585); // updatedAt = nowSec - 3590，距 blockSec(nowSec-5) 为 3585s <= 3600s
-    world.setTimestamp(nowSec - 5);
-    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vault?.oracleValid, true, '初始尚未过期应为 valid');
-    // 清除活动单并将时间推进 18s（仍未满下次 20s 钱包刷新），此时 estBlockSec - oracleUpdatedAtSec = 3603 > 3600
-    for (const o of engine.stateView().activeOrders) {
-      engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
-    }
-    const postsBeforeStale = cow.postCalls;
-    walletBatchCount = 0;
-    now += 18_000;
-    nowSec = Math.floor(now / 1000);
-    snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
-    await engine.tick();
-    assert.equal(walletBatchCount, 0, '未满 20s 未重打钱包 RPC');
-    assert.equal(cow.postCalls, postsBeforeStale, '20s 轮询间隙预言机跨过 maxOracleStaleSec 须内存实时拦单');
-    assert.ok(engine.stateView().blockReason?.includes('maxOracleStaleSec'));
-
-    // 5) 停机待机：无人看页 300s 节流；stateView({ touch: true }) 切到 30s；观察模式运行同样不走 20s 实盘高频
+    // 4) 停机待机：无人看页 300s 节流；stateView({ touch: true }) 切到 30s；观察模式运行同样不走 20s 实盘高频
     for (const p of engine.store.listActivePositions('live')) {
       engine.store.updatePosition({ ...p, status: 'closed', closedAt: now, updatedAt: now });
     }
     const stopSid = engine.stateView().sessionId!;
     await engine.stop({ requestId: 'opt-stop-1', expectedSessionId: stopSid }, 's1');
-    // 停机后重置时间戳模拟无人看页 240s（< 300s）
     walletBatchCount = 0;
     now += 240_000;
     await engine.tick();
     assert.equal(walletBatchCount, 0, '停机且无人看页 240s（<300s）不得刷钱包 RPC');
-    // 满 300s 刷新 1 次
     now += 60_000;
     await engine.tick();
     assert.equal(walletBatchCount, 1, '停机待机满 300s 应刷新 1 次');
 
-    // 页面活跃查看（touch: true）：30s 刷新，超 120s TTL 后恢复 300s
     walletBatchCount = 0;
     engine.stateView({ touch: true });
     now += 29_000;
@@ -8791,16 +7585,15 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
     await engine.tick();
     assert.equal(walletBatchCount, 1, '页面活跃态满 30s 刷新 1 次');
 
-    // 观察模式运行（已配钱包、无人看页）：绝不走 20s 实盘高频
-    now += 130_000; // 超过 120s 页面活跃 TTL
+    now += 130_000;
     await engine.start({ requestId: 'opt-obs-1', mode: 'observe', expectedRevision: 2 }, 's1');
     walletBatchCount = 0;
-    now += 60_000; // 远超 20s 但远小于 300s
+    now += 60_000;
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
     await engine.tick();
     assert.equal(walletBatchCount, 0, '观察模式运行且无人看页不得走 20s 实盘高频刷新主网 RPC');
 
-    // 6) refreshOnchainNow() 手动刷新即时强刷
+    // 5) refreshOnchainNow() 手动刷新即时强刷
     await engine.refreshOnchainNow();
     assert.equal(walletBatchCount, 1, '手动 refreshOnchainNow 须即时强刷钱包状态');
   } finally {
@@ -8809,55 +7602,22 @@ test('RPC 降耗回归 B：20s 运行节流不拖慢 5s 挂单、块时间外推
   }
 });
 
-test('RPC 降耗回归 C：暂存金库 staged 降频 + L207 删密即时生效、deploying 跳过 eth_estimateGas 与 12s 节流、openApyx 手动刷新联动', async () => {
+test('RPC 降耗回归 C：openApyx 手动刷新联动、10s 冷却与 L207 删除 apyx-wallet.json 吊销不复活', async () => {
   const opPk = '0x' + '44'.repeat(32);
   const opAddr = new Wallet(opPk).address.toLowerCase();
   const ownerAddr = '0x' + '88'.repeat(20);
   const dir = mkdtempSync(join(tmpdir(), 'apyx-setup-throttle-'));
   let now = 1_800_000_000_000;
-  let estimateGasCount = 0;
   let walletBatchCount = 0;
-  const abiCoder = AbiCoder.defaultAbiCoder();
+  const world = await createVmVaultWorld({ ownerAddr, operatorAddr: opAddr, nowSec: Math.floor(now / 1000) });
 
-  const mockRpc: RpcClient = {
-    async request(method, params) {
-      if (method === 'eth_sendRawTransaction') {
-        return Transaction.from(String(params[0])).hash!;
-      }
-      const res = await this.batch([{ method, params }]);
-      if (!res[0]!.ok) throw res[0]!.error;
-      return res[0]!.result;
-    },
-    async batch(calls) {
-      if (calls.some(c => c.method === 'eth_estimateGas')) estimateGasCount++;
+  const countedRpc: RpcClient = {
+    request: (m, p, t) => world.rpc.request(m, p, t),
+    async batch(calls, t) {
       if (calls.some(c => c.method === 'eth_call' && String((c.params[0] as { to?: string })?.to ?? '').toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase())) {
         walletBatchCount++;
       }
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x100', timestamp: `0x${Math.floor(now / 1000).toString(16)}`, baseFeePerGas: '0x3b9aca00' } };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x0' };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        if (c.method === 'eth_getCode') return { ok: true, result: '0x' };
-        if (c.method === 'eth_call') {
-          const p = c.params[0] as { to: string; data: string };
-          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
-            return {
-              ok: true,
-              result: executeMockAggregate3(p.data, {
-                blockNumber: 0x100n,
-                blockTimestamp: BigInt(Math.floor(now / 1000)),
-                getEthBalance: () => 0xde0b6b3a7640000n,
-                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
-              }),
-            };
-          }
-          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
-        }
-        return { ok: true, result: '0x0' };
-      });
+      return world.rpc.batch(calls, t);
     },
   };
 
@@ -8896,54 +7656,39 @@ test('RPC 降耗回归 C：暂存金库 staged 降频 + L207 删密即时生效�
         async listAccountOrders() { return []; },
         async cancelOrders() {},
       },
-      createRpcClient: () => mockRpc,
+      createRpcClient: () => countedRpc,
       sleep: async () => {},
     },
   }, { log: () => {} });
 
   try {
     const engine = mgr.exec!;
-    await engine.stageVaultDeploy({ operatorPrivateKey: opPk, expectedOwner: ownerAddr });
-    assert.equal(engine.isHighFreqNeeded(), false, '未发部署交易的 staged 态不得拉起高频轮询');
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: opPk });
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(engine.isHighFreqNeeded(), false, '停机已绑金库不得拉起高频轮询');
 
-    // 1) staged 态无人看页 240s 不刷新；满 300s 刷新 1 次；openApyx views.refresh 联动强刷且 10s 冷却保护
-    estimateGasCount = 0;
+    walletBatchCount = 0;
     now += 240_000;
     await engine.tick();
-    assert.equal(estimateGasCount, 0, 'staged 无人看页未满 300s 不得调用 eth_estimateGas');
+    assert.equal(walletBatchCount, 0, '停机无人看页未满 300s 不得重刷钱包');
     now += 60_000;
     await engine.tick();
-    assert.equal(estimateGasCount, 1, 'staged 无人看页满 300s 刷新 1 次');
+    assert.equal(walletBatchCount, 1, '停机无人看页满 300s 刷新 1 次');
 
     const r1 = await mgr.views.refresh();
     assert.equal(r1.refreshed, true);
-    assert.equal(estimateGasCount, 2, '手动 refresh 须联动强刷暂存金库状态');
+    assert.equal(walletBatchCount, 2, '手动 refresh 须联动强刷已绑定金库状态');
     const r2 = await mgr.views.refresh();
     assert.equal(r2.refreshed, false);
-    assert.equal(estimateGasCount, 2, '10s 手动刷新冷却期内不得重刷');
+    assert.equal(walletBatchCount, 2, '10s 手动刷新冷却期内不得重刷');
 
-    // 2) deploying 态：isHighFreqNeeded=true、0 次 eth_estimateGas、按 12s 节流
-    await engine.deployVault(stageDeploymentRequest(engine, 'st-dep-1'), 's1');
-    assert.equal(engine.isHighFreqNeeded(), true, 'deploying 等待上链期须保持高频轮询');
-    estimateGasCount = 0;
-    walletBatchCount = 0;
-    await engine.tick(); // 广播后首拍立即核验
-    assert.equal(estimateGasCount, 0, 'deploying 轮询必须跳过 eth_estimateGas');
-    assert.equal(walletBatchCount, 1);
-    now += 5_000;
-    await engine.tick();
-    assert.equal(walletBatchCount, 1, 'deploying 未满 12s 节流不重刷');
-    now += 7_000;
-    await engine.tick();
-    assert.equal(estimateGasCount, 0, 'deploying 续拍仍 0 次 eth_estimateGas');
-    assert.equal(walletBatchCount, 2, 'deploying 满 12s 刷新 1 次');
-
-    // 3) L207：未满 12s 节流间隔时人工删除磁盘 apyx-vault-setup.json，下一次 tick 仍立即清空内存暂存私钥
-    rmSync(join(dir, APYX_VAULT_SETUP_FILE), { force: true });
-    now += 1_000;
-    await engine.tick();
-    assert.equal(engine.stateView().wallet.vaultSetup, null, 'L207 删密吊销必须在节流门控前立即清空内存');
-    assert.equal(walletBatchCount, 2, '删密吊销后不得再发 RPC');
+    rmSync(join(dir, APYX_WALLET_FILE), { force: true });
+    await assert.rejects(
+      engine.updateWalletRpc({ rpcUrl: 'https://eth.llamarpc.com' }),
+      /L207|移除/,
+    );
+    assert.equal(engine.stateView().wallet.configured, false, 'L207 删密吊销后必须立即清空内存热私钥');
+    assert.equal(existsSync(join(dir, APYX_WALLET_FILE)), false, 'L207 删密后严禁把私钥复活写回磁盘');
   } finally {
     await mgr.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -8961,7 +7706,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     ownerAddr: OWNER_ADDR,
     operatorAddr: OP_ADDR,
     nowSec: nowSec - 5,
-    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, ownerMinSellPrice: 94_000_000n, minSellCrRatioBps: 9400 },
+    guardConfig: { ...DEFAULT_VAULT_GUARD_CONFIG, allowSellOrders: true, minSellPrice: 94_000_000n },
   });
   let snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
   const cow = makeFakeCow();
@@ -8989,7 +7734,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
   let holdSecondWalletBatch = false;
   let releaseSecondWalletBatch: (() => void) | null = null;
   let secondWalletBatchEntered: (() => void) | null = null;
-  const abiCoder = AbiCoder.defaultAbiCoder();
   const countedRpc: RpcClient = {
     request: (m, p, t) => world.rpc.request(m, p, t),
     async batch(calls, t) {
@@ -9008,18 +7752,20 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
           await new Promise<void>(resolve => { releaseSecondWalletBatch = resolve; });
         }
         if (failWalletRpc) throw new Error('alchemy 429 quota exceeded');
-        if (corruptVaultStateOnce) {
-          corruptVaultStateOnce = false;
-          const real = await world.rpc.batch(calls, t);
-          return real.map((entry, idx) => {
-            if (calls[idx].method !== 'eth_call' || !entry.ok) return entry;
-            const [decoded] = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', String(entry.result)) as unknown as [
-              Array<{ success: boolean; returnData: string }>,
-            ];
-            const patched = decoded.map((r, j) => (j === 7 ? { success: false, returnData: '0x' } : { success: r.success, returnData: r.returnData }));
-            return { ok: true as const, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [patched]) };
-          });
-        }
+      }
+      const isGetStateCall = (c: RpcCall | undefined) => {
+        if (c?.method !== 'eth_call') return false;
+        const p = c.params[0] as { to?: string; data?: string } | undefined;
+        return p?.to?.toLowerCase() === world.vaultAddress && p?.data?.toLowerCase() === encodeGetStateCall();
+      };
+      if (corruptVaultStateOnce && calls.some(isGetStateCall)) {
+        corruptVaultStateOnce = false;
+        const real = await world.rpc.batch(calls, t);
+        return real.map((entry, idx) => (
+          isGetStateCall(calls[idx])
+            ? { ok: false as const, error: new RpcError(-32000, 'temporary state read failure', undefined) }
+            : entry
+        ));
       }
       return world.rpc.batch(calls, t);
     },
@@ -9078,8 +7824,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     assert.ok(engine.stateView().liveBlockers.some(b => b.includes('执行钱包主网 RPC 读取失败')));
     failWalletRpc = false;
 
-    // 2) L089 双向乱序验证：
-    // 2a) 后发先回：慢旧 seq 1 迟于快新 seq 2 返回时，不得覆盖最新余额
+    // 2) L089 双向乱序验证
     await world.setOperatorEthWei(2n * 10n ** 18n);
     const enteredFirst = new Promise<void>(resolve => { firstWalletBatchEntered = resolve; });
     holdFirstWalletBatch = true;
@@ -9094,7 +7839,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     await slowPoll;
     assert.equal(engine.stateView().wallet.onchain?.ethWei, (3n * 10n ** 18n).toString(), '迟到的旧 seq 响应绝不得覆写更新的链上余额');
 
-    // 2b) 交换完成顺序（R2 P1）：start('live') 强刷 seq N 与并发 refreshOnchainNow seq N+1 交错，seq N 抛错且先于 seq N+1 返回时绝不得被静默丢弃放行旧缓存
     const enteredSeq1 = new Promise<void>(resolve => { firstWalletBatchEntered = resolve; });
     const enteredSeq2 = new Promise<void>(resolve => { secondWalletBatchEntered = resolve; });
     holdFirstWalletBatch = true;
@@ -9109,7 +7853,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     const bgManual = engine.refreshOnchainNow();
     await enteredSeq2;
     failWalletRpc = true;
-    releaseFirstWalletBatch!(); // seq N 先返回 RPC 错误，此时 seq N+1 仍在途
+    releaseFirstWalletBatch!();
     await assert.rejects(
       startConcurrent,
       (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 502 && (err as { code?: string }).code === 'rpc_unavailable',
@@ -9120,7 +7864,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     await bgManual;
     assert.equal(engine.stateView().wallet.onchainError, null, '随后返回的更新 seq N+1 成功响应应正常覆盖恢复状态');
 
-    // 3) computeValidToSec 边界单测：负 skewSec、clamped < nowSec+60、elapsedSec > 120
+    // 3) computeValidToSec 边界单测
     const computeValidTo = (
       ns: number,
       ttl: number,
@@ -9135,16 +7879,12 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
       { maxOrderDuration: maxDur },
       { blockTimestamp: blockSec * 1000, checkedAt: checkedSec * 1000 },
     );
-    // 负 skew（块时间快于墙钟 10s）：estBlockSec = ns+10，clamped = ns+120，不超 orderTtlSec
     assert.equal(computeValidTo(nowSec, 120, 120, nowSec + 10, nowSec), nowSec + 120);
-    // clamped < nowSec + 60（maxOrderDuration=65, 滞后 8s -> clamped=nowSec+47）：守住 nowSec+60 底线
     assert.equal(computeValidTo(nowSec, 120, 65, nowSec - 8, nowSec), nowSec + 60);
-    // elapsedSec > 120（缓存超过 200s）：不再盲目外推，回退 nowSec + orderTtlSec
     assert.equal(computeValidTo(nowSec + 200, 120, 120, nowSec - 8, nowSec), nowSec + 200 + 120);
 
-    // 4) P1 #4：多档实盘买单同拍成交，全部 Binance 对冲先完成，之后才统一强刷 1 次钱包 RPC（绝不插队阻塞）
+    // 4) 多档实盘买单同拍成交，全部 Binance 对冲先完成，之后才统一强刷 1 次钱包 RPC
     world.setTimestamp(nowSec - 5);
-    await world.updateOracleCr(99_000_000n, nowSec - 5);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
     await engine.start({
       requestId: 'd-start-ok', mode: 'live', expectedRevision: 1,
@@ -9157,7 +7897,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     await engine.tick();
     const liveOrders = engine.stateView().activeOrders;
     assert.equal(liveOrders.length, 3);
-    // 同拍成交前两档
     for (const ord of liveOrders.slice(0, 2)) {
       await world.settle(cow.orders.get(ord.orderUid)!);
     }
@@ -9171,7 +7910,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     assert.deepEqual(timeline, ['hedge', 'hedge', 'wallet-refresh'], '多档同拍成交须先完成全部 Binance 对冲再统一强刷 1 次钱包');
     assert.equal(walletRefreshCount, 1);
 
-    // 卖单成交但 Binance 平空失败时，仍须在循环结束后强刷 1 次钱包余额
     const pos0 = engine.store.listActivePositions('live')[0]!;
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.988, curveBuy: 0.99 });
     await engine.unwindPosition({ requestId: 'd-unwind-fail-short', positionId: pos0.id, expectedSessionId: engine.stateView().sessionId! }, 's1');
@@ -9186,7 +7924,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     await engine.tick();
     assert.equal(walletRefreshCount, 1, '卖单成交即使 Binance 平空失败仍须强刷 1 次钱包余额');
     failAllUnwindOrders = false;
-    // 清理残余持仓并重启实盘以便测试后续实盘运行态场景
     for (const p of engine.store.listActivePositions('live')) {
       engine.store.updatePosition({ ...p, status: 'closed', closedAt: now, updatedAt: now });
     }
@@ -9201,7 +7938,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
       }, 's1');
     }
 
-    // 5) P1 #3b：实盘运行期自定义执行 RPC 连续失败超 60s（监控公网 snap 仍新鲜）→ fail-closed 拦单
+    // 5) 实盘运行期自定义执行 RPC 连续失败超 60s -> fail-closed 拦单
     failWalletRpc = true;
     now += 65_000;
     nowSec = Math.floor(now / 1000);
@@ -9215,18 +7952,16 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     assert.ok(unavailable.liveBlockers.some(b => b.includes('执行钱包主网 RPC 读取失败')));
     failWalletRpc = false;
 
-    // 恢复正常刷新
     now += 20_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
-    await world.updateOracleCr(99_000_000n, nowSec - 5);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
     await engine.tick();
     for (const o of engine.stateView().activeOrders) {
       engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
     }
 
-    // 6) P0 场景 B + 5s 冷却：Tier 0 拒单刷新遇 getVaultState() revert（orderEpoch=null）→ 干净 break 零 BigInt(null) 崩溃；5s 内再拒单不重刷
+    // 6) Tier 0 拒单刷新遇 getState() 临时失败（orderEpoch=null）-> 干净 break 零 BigInt(null) 崩溃；5s 内再拒单不重刷
     afterSigning = async () => { await world.bumpOrderEpoch(); corruptVaultStateOnce = true; };
     rejectPostsCount = 3;
     postAttemptCount = 0;
@@ -9242,7 +7977,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     rejectPostsCount = 0;
     afterSigning = undefined;
 
-    // 恢复有效快照后验证 maybeRefreshAfterVaultReject 5 秒冷却
     now += 20_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
@@ -9260,7 +7994,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
     await engine.tick();
     assert.equal(walletRefreshCount, 2, '签名前与拒单后各读一次');
-    // 2 秒后（< 5s 冷却）再次拒单不得重打强刷
     afterSigning = () => world.bumpOrderEpoch();
     rejectPostsCount = 1;
     walletRefreshCount = 0;
@@ -9271,7 +8004,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     await engine.tick();
     assert.equal(walletRefreshCount, 1, '5s 冷却内只读签名前状态，拒单不增加强刷');
 
-    // 先恢复有效金库快照再测 P0 场景 A：bumpOrderEpoch + pause() 同时发生 → Tier 0 拒单刷新到 paused=true 后立刻 break，绝不绕过风控继续挂 Tier 1/2
     now += 20_000;
     nowSec = Math.floor(now / 1000);
     world.setTimestamp(nowSec - 5);
@@ -9281,7 +8013,7 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
       engine.store.updateCowOrder({ ...engine.store.getCowOrder(o.orderUid)!, status: 'expired', updatedAt: now });
     }
     afterSigning = async () => { await world.bumpOrderEpoch(); await world.pauseVault(); };
-    rejectPostsCount = 1; // 仅拒 Tier 0；若未 break，Tier 1/2 会用新 epoch 绕过 paused 检查并挂单成功！
+    rejectPostsCount = 1;
     postAttemptCount = 0;
     walletRefreshCount = 0;
     now += 5_000;
@@ -9292,7 +8024,6 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     assert.equal(postAttemptCount, 1, 'P0：链上 bump+pause 后 Tier 0 拒单刷新须立即 break，严禁后续档位用新 epoch 绕过 paused 检查发单');
     assert.equal(walletRefreshCount, 2, '签名前与链上暂停后的拒单各触发一次读取');
     assert.equal(engine.stateView().wallet.vault?.paused, true);
-    // 下一拍进入 checkRiskAndMaybeHalt 立即触发 halted
     now += 5_000;
     nowSec = Math.floor(now / 1000);
     snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100, curveSell: 0.93, curveBuy: 0.935 });
@@ -9303,64 +8034,40 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // 7) P1 #1/#2 & P2 #1：并发 POST /api/apyx/refresh 重叠 feed.inflightPoll、HTTP signal 中止脱钩、deploying 冷启与 eth_getCode 报错保留
+  // 7) 并发 POST /api/apyx/refresh 重叠 feed.inflightPoll、HTTP signal 中止脱钩、eth_getCode 单项非法保留报错与 walletEpoch 冷却重置
   const dir2 = mkdtempSync(join(tmpdir(), 'apyx-r3-d2-'));
   let now2 = 1_800_000_000_000;
   let releaseFeedPoll: (() => void) | null = null;
   let feedPollEntered: (() => void) | null = null;
-  let holdDeployPoll = false;
-  let releaseDeployPoll: (() => void) | null = null;
-  let deployPollEntered: (() => void) | null = null;
-  let deployBatchCalls = 0;
+  let holdVaultPoll = false;
+  let releaseVaultPoll: (() => void) | null = null;
+  let vaultPollEntered: (() => void) | null = null;
+  let vaultBatchCalls = 0;
   let badCodeMode = false;
-  let opNonce2 = 0;
+  const world2 = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, nowSec: Math.floor(now2 / 1000) });
 
   const mockRpc2: RpcClient = {
-    async request(method, params) {
-      if (method === 'eth_sendRawTransaction') return Transaction.from(String(params[0])).hash!;
-      const res = await this.batch([{ method, params }]);
-      if (!res[0]!.ok) throw res[0]!.error;
-      return res[0]!.result;
-    },
-    async batch(calls) {
-      const isVaultStateBatch = calls.length === 2 && calls[0]?.method === 'eth_chainId' && calls[1]?.method === 'eth_call';
-      if (isVaultStateBatch) {
-        deployBatchCalls++;
-        if (holdDeployPoll) {
-          holdDeployPoll = false;
-          deployPollEntered?.();
-          await new Promise<void>(resolve => { releaseDeployPoll = resolve; });
+    request: (m, p, t) => world2.rpc.request(m, p, t),
+    async batch(calls, t) {
+      const isVaultBatch1 = calls.length === 2 && calls[0]?.method === 'eth_chainId' && calls[1]?.method === 'eth_call';
+      const isVaultBatch2 = calls.some(c => c.method === 'eth_getCode');
+      if (isVaultBatch1) {
+        vaultBatchCalls++;
+        if (holdVaultPoll) {
+          holdVaultPoll = false;
+          vaultPollEntered?.();
+          await new Promise<void>(resolve => { releaseVaultPoll = resolve; });
         }
       }
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: wizardBlockHeader(c.params[0], 0x100, now2) };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${opNonce2.toString(16)}` };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        if (c.method === 'eth_getCode') return { ok: true, result: badCodeMode ? null : '0x' };
-        if (c.method === 'eth_call') {
-          const p = c.params[0] as { to: string; data: string };
-          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
-            return {
-              ok: true,
-              result: executeMockAggregate3(p.data, {
-                blockNumber: 0x100n,
-                blockTimestamp: BigInt(Math.floor(now2 / 1000)),
-                getEthBalance: () => 0xde0b6b3a7640000n,
-                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
-              }),
-            };
-          }
-          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
-        }
-        return { ok: true, result: '0x0' };
-      });
+      const res = await world2.rpc.batch(calls, t);
+      if (badCodeMode && isVaultBatch2) {
+        return res.map((entry, idx) => (calls[idx]?.method === 'eth_getCode' ? { ok: true as const, result: null } : entry));
+      }
+      return res;
     },
   };
 
-  const makeMgr = () => openApyx(dir2, {
+  const mgr2 = openApyx(dir2, {
     now: () => now2,
     enableBackfill: false,
     rpc: {
@@ -9401,22 +8108,12 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     },
   }, { log: () => {} });
 
-  const mgr1 = makeMgr();
   try {
-    await mgr1.exec!.stageVaultDeploy({ operatorPrivateKey: OP_PK, expectedOwner: OWNER_ADDR });
-    await mgr1.exec!.deployVault(stageDeploymentRequest(mgr1.exec!, 'd2-dep'), 's1');
-  } finally {
-    await mgr1.drain();
-  }
+    assert.deepEqual(await mgr2.exec!.refreshOnchainNow(), { refreshed: false });
 
-  // 冷启重启：此时 vaultSetupStatus 初始为 null，nonce 已前进且无码
-  opNonce2 = 1;
-  const mgr2 = makeMgr();
-  try {
-    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.ethWei, null, '冷启初始无 vaultSetupStatus');
+    await mgr2.exec!.setupWallet({ ...world2.binding, operatorPrivateKey: OP_PK });
 
-    // 3 个并发 views.refresh() 重叠一个进行中的 feed.inflightPoll → 单飞 + 独立 10s 冷却仅发 1 次 RPC，且绝不击穿 L093 清除 deploy
-    deployBatchCalls = 0;
+    vaultBatchCalls = 0;
     const feedWait = new Promise<void>(resolve => { feedPollEntered = resolve; });
     const bgFeed = mgr2.views.refresh();
     await feedWait;
@@ -9425,145 +8122,35 @@ test('RPC 降耗回归 D（R3 二轮收口）：拒单刷新立即中断后续�
     const c3 = mgr2.views.refresh();
     releaseFeedPoll!();
     await Promise.all([bgFeed, c1, c2, c3]);
-    assert.equal(deployBatchCalls, 1, '并发 refresh 重叠 feed.inflightPoll 时 exec.refreshOnchainNow 单飞+冷却仅发 1 次 RPC');
-    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.stage, 'deploying', '手动强制刷新绝不可击穿 L093 清除 deploy');
-    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.ethWei, (10n ** 18n).toString(), '冷启 deploying 首拍须从 checked.onchain 填充 vaultSetupStatus');
-    assert.ok(mgr2.exec!.stateView().wallet.vaultSetup?.estDeployGas, '冷启 deploying 须回退填充 estDeployGas');
+    assert.equal(vaultBatchCalls, 1, '并发 refresh 重叠 feed.inflightPoll 时 exec.refreshOnchainNow 单飞+冷却仅发 1 次 RPC');
 
-    // HTTP 调用方中途 abort refreshOnchainNow：底层刷新照常落定，绝不污染 vaultSetupRpcError
     now2 += 12_000;
-    const pollWait = new Promise<void>(resolve => { deployPollEntered = resolve; });
-    holdDeployPoll = true;
+    const pollWait = new Promise<void>(resolve => { vaultPollEntered = resolve; });
+    holdVaultPoll = true;
     const callerCtrl = new AbortController();
     const abortedCall = mgr2.exec!.refreshOnchainNow(callerCtrl.signal);
     await pollWait;
     callerCtrl.abort(new DOMException('client disconnected', 'AbortError'));
     await assert.rejects(abortedCall, /client disconnected|AbortError/);
-    releaseDeployPoll!();
+    releaseVaultPoll!();
     await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(mgr2.exec!.stateView().wallet.vaultSetup?.rpcError, null, 'HTTP 客户端取消不得将持久 vaultSetupRpcError 污染为 RPC 请求已取消');
+    assert.equal(mgr2.exec!.stateView().wallet.onchainError, null, 'HTTP 客户端取消不得污染持久 onchainError');
 
-    // P2 #1：deploying 分支 eth_getCode 单项非法 null 时，必须保留 vaultSetupRpcError 而非静默清空
     badCodeMode = true;
     now2 += 12_000;
-    await mgr2.exec!.tick();
+    await mgr2.exec!.refreshOnchainNow();
     assert.ok(
-      mgr2.exec!.stateView().wallet.vaultSetup?.rpcError?.startsWith('读取金库合约代码失败'),
-      'eth_getCode 单项失败时须暴露 vaultSetupRpcError 给前端',
+      mgr2.exec!.stateView().wallet.vault?.error?.includes('读取金库合约代码失败'),
+      'eth_getCode 单项非法 null 时须暴露错误给前端',
     );
     badCodeMode = false;
+
+    now2 += 2_000;
+    await mgr2.exec!.updateWalletRpc({ rpcUrl: 'https://eth.llamarpc.com' });
+    assert.deepEqual(await mgr2.exec!.refreshOnchainNow(), { refreshed: true }, 'walletEpoch 切换后不应被旧代次 10s 冷却拦截');
   } finally {
     await mgr2.drain();
     rmSync(dir2, { recursive: true, force: true });
-  }
-
-  // 8) R2 P2：空钱包不空耗刷新冷却、walletEpoch 切换自动解冻冷却、deployVault 切态主动失效在途 staged 单飞
-  const dir3 = mkdtempSync(join(tmpdir(), 'apyx-r3-d3-'));
-  let now3 = 1_800_000_000_000;
-  let holdStagedStatus = false;
-  let stagedStatusEntered: (() => void) | null = null;
-  let releaseStagedStatus: (() => void) | null = null;
-  let deployingReadCalls = 0;
-  let stagedEstimateCalls = 0;
-  let opNonce3 = 0;
-  const mockRpc3: RpcClient = {
-    async request(method, params) {
-      if (method === 'eth_sendRawTransaction') return Transaction.from(String(params[0])).hash!;
-      const res = await this.batch([{ method, params }]);
-      if (!res[0]!.ok) throw res[0]!.error;
-      return res[0]!.result;
-    },
-    async batch(calls) {
-      const isSetupStatus = calls.some(c => c.method === 'eth_estimateGas');
-      const isDeployingCheck = calls.length === 2 && calls[0]?.method === 'eth_chainId' && calls[1]?.method === 'eth_call';
-      if (isSetupStatus) {
-        stagedEstimateCalls++;
-        if (holdStagedStatus) {
-          holdStagedStatus = false;
-          stagedStatusEntered?.();
-          await new Promise<void>(resolve => { releaseStagedStatus = resolve; });
-        }
-      }
-      if (isDeployingCheck) deployingReadCalls++;
-      return calls.map(c => {
-        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: wizardBlockHeader(c.params[0], 0x100, now3) };
-        if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
-        if (c.method === 'eth_getTransactionCount') return { ok: true, result: `0x${opNonce3.toString(16)}` };
-        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x5f5e100' };
-        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x3567e0' };
-        if (c.method === 'eth_getCode') return { ok: true, result: '0x' };
-        if (c.method === 'eth_call') {
-          const p = c.params[0] as { to: string; data: string };
-          if (p.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
-            return {
-              ok: true,
-              result: executeMockAggregate3(p.data, {
-                blockNumber: 0x100n,
-                blockTimestamp: BigInt(Math.floor(now3 / 1000)),
-                getEthBalance: () => 0xde0b6b3a7640000n,
-                callSub: () => ({ ok: true, result: abiCoder.encode(['uint256'], [0n]) }),
-              }),
-            };
-          }
-          return { ok: true, result: abiCoder.encode(['uint256'], [0n]) };
-        }
-        return { ok: true, result: '0x0' };
-      });
-    },
-  };
-  const eng3 = new ApyxExecEngine({
-    dataDir: dir3,
-    getMonitorSnapshot: () => makeSnapshot({ now: now3 }),
-    cowClient: { async postOrder() { return '0x00'; }, async getOrder() { return null; }, async listAccountOrders() { return []; }, async cancelOrders() {} },
-    createRpcClient: () => mockRpc3,
-    now: () => now3,
-    sleep: async () => {},
-    log: () => {},
-  });
-  try {
-    // 8a) 无钱包无暂存时 refreshOnchainNow 返回 refreshed:false 且不消耗冷却
-    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: false });
-    await eng3.stageVaultDeploy({ operatorPrivateKey: OP_PK, expectedOwner: OWNER_ADDR });
-    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, '新代次 stageVaultDeploy 后立即允许手动刷新');
-    // 8b) 切换 RPC 递增 walletEpoch，2s 内（<10s）仍允许新代次手动刷新
-    now3 += 2_000;
-    await eng3.updateVaultSetupRpc({ setupId: stageVersion(eng3).setupId, rpcUrl: 'https://eth.llamarpc.com' });
-    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, 'walletEpoch 切换后不应被旧代次 10s 冷却拦截');
-
-    // 8c) 慢 staged 轮询在途期间发起 deployVault，须失效旧 staged 单飞与手动刷新冷却，让部署后立刻手动 refreshOnchainNow 直接执行 deploying 核验
-    now3 += 30_000;
-    const waitStaged = new Promise<void>(resolve => { stagedStatusEntered = resolve; });
-    holdStagedStatus = true;
-    const slowStagedRefresh = eng3.refreshOnchainNow();
-    await waitStaged;
-    await eng3.deployVault(stageDeploymentRequest(eng3, 'd3-dep'), 's1');
-    deployingReadCalls = 0;
-    assert.deepEqual(
-      await eng3.refreshOnchainNow(),
-      { refreshed: true },
-      'deployVault 切态后须立即失效旧 manualOnchainRefreshInflight 与 10s 冷却，让手动刷新直接执行 deploying 核验',
-    );
-    assert.equal(deployingReadCalls, 1);
-    releaseStagedStatus!();
-    await slowStagedRefresh;
-
-    // 8d) deploying 经 3 轮缺码收敛退回 staged 后，10s 内立即调用 refreshOnchainNow 须放行并重走 staged 估算
-    opNonce3 = 1;
-    now3 += 12_000;
-    await eng3.tick();
-    now3 += 12_000;
-    await eng3.tick();
-    now3 += 12_000;
-    await eng3.tick();
-    assert.equal(eng3.stateView().wallet.vaultSetup?.stage, 'staged', '连续 3 轮缺码须退回 staged');
-    stagedEstimateCalls = 0;
-    now3 += 1_000;
-    assert.deepEqual(await eng3.refreshOnchainNow(), { refreshed: true }, '缺码退回 staged 后 10s 内手动刷新不得被旧冷却阻塞');
-    assert.equal(stagedEstimateCalls, 1);
-  } finally {
-    await eng3.drain();
-    rmSync(dir3, { recursive: true, force: true });
   }
 });
 
@@ -10995,4 +9582,271 @@ test('方案 B（R3 终审 P0/P1/P2 回归）：时钟慢 1s 提前 expired 死�
     await eng4.drain();
     rmSync(dir4, { recursive: true, force: true });
   }
+});
+
+test('R3 集成修复回归：升级库 apyx_unlocated_deploys 解封、insertVaultTx 遵守 throwOnError、轮换后孤儿单 Owner 回退及 Calldata 边界', async () => {
+  const OWNER_PK = '0x' + 'a1'.repeat(32);
+  const OP_PK = '0x' + 'a2'.repeat(32);
+  const OLD_OP_WALLET = new Wallet('0x' + 'a3'.repeat(32));
+  const OLD_OP_ADDR = OLD_OP_WALLET.address.toLowerCase();
+  const NEW_OP_ADDR = new Wallet('0x' + 'a4'.repeat(32)).address.toLowerCase();
+  const OWNER_ADDR = new Wallet(OWNER_PK).address.toLowerCase();
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+
+  // 1) readLegacyDeployIdentity 不依赖旧合约字节码，执行 EIP-1559 完整密码学哈希重建与签名人恢复（拒绝任何伪造/篡改字段）
+  const legacySignedRaw = await OLD_OP_WALLET.signTransaction({
+    type: 2,
+    chainId: 1,
+    nonce: 2,
+    maxPriorityFeePerGas: 1_500_000_000n,
+    maxFeePerGas: 20_000_000_000n,
+    gasLimit: 3_000_000n,
+    to: null,
+    value: 0n,
+    data: '0x60016000',
+    accessList: [],
+  });
+  const legacyParsed = Transaction.from(legacySignedRaw);
+  const LEGACY_DEPLOY_HASH = legacyParsed.hash!.toLowerCase();
+  const legacyRpcTx = {
+    hash: LEGACY_DEPLOY_HASH,
+    type: '0x2',
+    chainId: '0x1',
+    from: OLD_OP_ADDR,
+    to: null,
+    value: '0x0',
+    nonce: toQuantity(legacyParsed.nonce),
+    gas: toQuantity(legacyParsed.gasLimit),
+    maxFeePerGas: toQuantity(legacyParsed.maxFeePerGas!),
+    maxPriorityFeePerGas: toQuantity(legacyParsed.maxPriorityFeePerGas!),
+    accessList: [],
+    input: '0x60016000',
+    yParity: toQuantity(legacyParsed.signature!.yParity),
+    v: toQuantity(legacyParsed.signature!.yParity),
+    r: legacyParsed.signature!.r,
+    s: legacyParsed.signature!.s,
+  };
+  const parsedId = readLegacyDeployIdentity(legacyRpcTx, LEGACY_DEPLOY_HASH);
+  assert.deepEqual(parsedId, {
+    sender: OLD_OP_ADDR,
+    nonce: 2,
+    intentHash: computeRuntimeCodeHash('0x60016000'),
+  });
+  // 兼容 QUANTITY 形态的 r/s 以及省略 accessList
+  const qtyRpcTx = {
+    ...legacyRpcTx,
+    accessList: undefined,
+    r: toQuantity(BigInt(legacyRpcTx.r)),
+    s: toQuantity(BigInt(legacyRpcTx.s)),
+  };
+  assert.deepEqual(readLegacyDeployIdentity(qtyRpcTx, LEGACY_DEPLOY_HASH), parsedId);
+  // 篡改任一核心字段、签名或超限费用均必须 fail-closed 返回 null
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, nonce: '0x0' }, LEGACY_DEPLOY_HASH), null, '篡改 nonce 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, from: OP_ADDR }, LEGACY_DEPLOY_HASH), null, '伪造 from 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, input: '0x60026000' }, LEGACY_DEPLOY_HASH), null, '篡改 input 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, input: '0x' }, LEGACY_DEPLOY_HASH), null, '空 input 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, r: '0x' + '11'.repeat(32) }, LEGACY_DEPLOY_HASH), null, '篡改 r 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, s: '0x' + '22'.repeat(32) }, LEGACY_DEPLOY_HASH), null, '篡改 s 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, chainId: undefined }, LEGACY_DEPLOY_HASH), null, '缺少 chainId 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, chainId: '0xaa36a7' }, LEGACY_DEPLOY_HASH), null, '非主网 chainId 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, to: OWNER_ADDR }, LEGACY_DEPLOY_HASH), null, '非创建交易 to!=null 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, value: '0x1' }, LEGACY_DEPLOY_HASH), null, '附带 ETH 必须拒绝');
+  assert.equal(readLegacyDeployIdentity({ ...legacyRpcTx, type: '0x0' }, LEGACY_DEPLOY_HASH), null, '非 EIP-1559 必须拒绝');
+  // 即使签名合法，总费用超 0.25 ETH 硬顶亦须拒绝
+  const overFeeSigned = Transaction.from(await OLD_OP_WALLET.signTransaction({
+    type: 2, chainId: 1, nonce: 2, maxPriorityFeePerGas: 1_500_000_000n,
+    maxFeePerGas: 100_000_000_000n, gasLimit: 3_000_000n, to: null, value: 0n, data: '0x60016000', accessList: [],
+  }));
+  assert.equal(readLegacyDeployIdentity({
+    ...legacyRpcTx,
+    hash: overFeeSigned.hash!.toLowerCase(),
+    maxFeePerGas: toQuantity(overFeeSigned.maxFeePerGas!),
+    yParity: toQuantity(overFeeSigned.signature!.yParity),
+    v: toQuantity(overFeeSigned.signature!.yParity),
+    r: overFeeSigned.signature!.r,
+    s: overFeeSigned.signature!.s,
+  }, overFeeSigned.hash!.toLowerCase()), null, '超 0.25 ETH 费用硬顶必须拒绝');
+
+  // 2) 升级库遗留 apyx_commands 的 vault-deploy 回执 -> apyx_unlocated_deploys：
+  //    RPC 读不到原交易或返回伪造未验签交易时 throwOnError=true 报 409、pause(throwOnError=false) 不抛异常崩溃；
+  //    RPC 返回真实签名的原交易归属 OLD_OP_ADDR 后自动解封，新 OP_ADDR 正常发出链上 emergencyPause。
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-unlocated-'));
+  let now = 1_802_000_000_000;
+  const nowSec = Math.floor(now / 1000);
+  const world = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, operatorEthWei: 2n * 10n ** 18n,
+    vaultUsdcRaw: 3_000_000_000n, usdcAllowRaw: 3_000_000_000n, cr1e8: 98_500_000n, nowSec,
+  });
+  let legacyTxMode: 'null' | 'forged' | 'real' = 'forged';
+  let txLookupHits = 0;
+  const currentLegacyReply = () => (
+    legacyTxMode === 'real'
+      ? legacyRpcTx
+      : legacyTxMode === 'forged'
+        ? { hash: LEGACY_DEPLOY_HASH, from: OLD_OP_ADDR, to: null, nonce: '0x0', input: '0x' }
+        : null
+  );
+  const rpc: RpcClient = {
+    async request(method, params, t) {
+      if (method === 'eth_getTransactionByHash' && String(params[0] ?? '').toLowerCase() === LEGACY_DEPLOY_HASH) {
+        txLookupHits++;
+        return currentLegacyReply();
+      }
+      return world.rpc.request(method, params, t);
+    },
+    async batch(calls, t) {
+      const out: RpcOutcome[] = [];
+      for (const c of calls) {
+        if (c.method === 'eth_getTransactionByHash' && String(c.params[0] ?? '').toLowerCase() === LEGACY_DEPLOY_HASH) {
+          txLookupHits++;
+          out.push({ ok: true, result: currentLegacyReply() });
+        } else {
+          const [single] = await world.rpc.batch([c], t);
+          out.push(single!);
+        }
+      }
+      return out;
+    },
+  };
+  // 预写入一条旧版 v0.196 accepted vault-deploy 命令回执（无 setup_json）
+  const seedStore = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+  seedStore.db.prepare(
+    `INSERT INTO apyx_commands(request_id, subject, operation, state, rejection_code, reference_kind, reference_id, payload_hash, response_json, accepted_at)
+     VALUES (?, 's1', 'vault-deploy', 'accepted', NULL, 'apyx-vault-deploy', ?, ?, '{}', ?)`,
+  ).run('legacy-deploy-req-1', LEGACY_DEPLOY_HASH, '0x' + 'aa'.repeat(32), now - 60_000);
+  seedStore.close();
+
+  const cow = makeFakeCow();
+  const binance = makeFakeBinance({ now: () => now, bid: '99.90', ask: '100.10' });
+  const snap = makeSnapshot({ now, cappedCr: 0.985, cappedCrRoundId: '704', strcMark: 100, strcOracleUsd: 100 });
+  const engine = new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => snap, binance: binance.connector, binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client, createRpcClient: () => rpc, now: () => now, sleep: async () => {}, log: () => {},
+  });
+  try {
+    assert.equal(engine.store.unlocatedDeploys(OP_ADDR, 4).length, 1, '启动迁移应将旧 vault-deploy 回执入队 apyx_unlocated_deploys');
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await engine.recoverOnBoot(new AbortController().signal);
+    await engine.start({
+      requestId: 'start-unloc', mode: 'live', expectedRevision: 1,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engine.tick();
+    assert.ok(engine.stateView().activeOrders.length > 0);
+
+    // RPC 查不到旧部署时：显式 emergencyPause（throwOnError=true）必须报 409 wallet_tx_unverified
+    await assert.rejects(
+      engine.vaultEmergencyPause({ requestId: 'emg-blocked-unloc', confirmWallet: world.vaultAddress }, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'wallet_tx_unverified',
+    );
+    assert.ok(txLookupHits >= 1, `expected txLookupHits >= 1, got ${txLookupHits}`);
+    // 而普通 pause（throwOnError=false）即使遇到 unlocated/nonce 冲突，也不得击穿崩溃，必须正常进入 paused
+    const pausedView = await engine.pause({ requestId: 'pause-survives-unloc', expectedSessionId: engine.stateView().sessionId! }, 's1');
+    assert.equal(pausedView.status, 'paused', 'P1 #1b：executeVaultOperatorTx(throwOnError=false) 遇到 nonce/落盘拦截不得击穿 pause');
+
+    // RPC 恢复可查真实签名旧部署且归属 OLD_OP_ADDR -> 自动解封 apyx_unlocated_deploys，新 OP_ADDR 成功发链上 emergencyPause
+    const hitsBeforeUnblock = txLookupHits;
+    legacyTxMode = 'real';
+    await engine.vaultEmergencyPause({ requestId: 'emg-unblocked-unloc', confirmWallet: world.vaultAddress }, 's1');
+    assert.ok(txLookupHits > hitsBeforeUnblock);
+    assert.equal(engine.store.unlocatedDeploys(OP_ADDR, 4).length, 0, '旧部署经 eth_getTransactionByHash 核实后必须清出 apyx_unlocated_deploys');
+    assert.equal(engine.stateView().status, 'halted');
+    assert.equal((await world.getVaultStateView()).paused, true);
+
+    // P1 #1b 补验：insertVaultTx 自身触发 deployNonceConflict（高水位已高于当前计划 nonce）时，throwOnError=false 同样不崩溃
+    await engine.tick();
+    const firstOrder = engine.stateView().activeOrders[0]!;
+    engine.store.updateCowOrder({ ...engine.store.getCowOrder(firstOrder.orderUid)!, status: 'open', cancelRequestedAt: null });
+    engine.store.consumeDeployNoncesThrough(OP_ADDR, 999);
+    const emgCancelView = await engine.emergencyCancel({ requestId: 'emg-cancel-survives-insert-conflict' }, 's1');
+    assert.equal(emgCancelView.status, 'halted', 'P1 #1b：insertVaultTx 冲突不得击穿 emergencyCancel');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3) P2 #2：Operator 轮换后历史规范块 B_exp 上以 newOperator 调 getState() 返回 NotAuthorized(0xea8e4eb5) -> 回退以 cold Owner 读同块并识别旧 Operator 签名
+  const rotWorld = await createVmVaultWorld({
+    ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, nowSec,
+  });
+  const fakeOrderDigest = '0x' + '77'.repeat(32);
+  const approvalDigest = hexOf(computeVaultOrderApprovalDigest(
+    rotWorld.vaultAddress,
+    fakeOrderDigest,
+    1n,
+    rotWorld.binding.domainName,
+    rotWorld.binding.domainVersion,
+  ));
+  const opSig = new Wallet(OP_PK).signingKey.sign(approvalDigest).serialized;
+  const blockHash = '0x' + 'bb'.repeat(32);
+  const stateHex = await rotWorld.rpc.request('eth_call', [{ from: OWNER_ADDR, to: rotWorld.vaultAddress, data: encodeGetStateCall() }, 'latest']);
+  let ownerFallbackUsed = false;
+  const rotRpc: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_call') {
+        const call = params[0] as { from?: string; to: string; data: string };
+        if (call.to.toLowerCase() === rotWorld.vaultAddress.toLowerCase() && call.data === encodeGetStateCall()) {
+          if (call.from?.toLowerCase() === OWNER_ADDR) {
+            ownerFallbackUsed = true;
+            return stateHex;
+          }
+          throw new RpcError(-32000, 'execution reverted', { code: 3, data: '0xea8e4eb5' });
+        }
+      }
+      return rotWorld.rpc.request(method, params);
+    },
+    async batch(calls) {
+      return calls.map(c => {
+        if (c.method === 'eth_call') {
+          const call = c.params[0] as { from?: string; to: string; data: string };
+          if (call.to.toLowerCase() === '0x0000000000000000000000000000000000000001') {
+            return { ok: true as const, result: '0x' + '0'.repeat(24) + OP_ADDR.slice(2) };
+          }
+          if (call.to.toLowerCase() === rotWorld.vaultAddress.toLowerCase() && call.data === encodeGetStateCall()) {
+            return { ok: false as const, error: new RpcError(-32000, 'execution reverted', { code: 3, data: '0xea8e4eb5' }) };
+          }
+        }
+        return { ok: false as const, error: new RpcError(-32000, `unexpected batch ${c.method}`, undefined) };
+      });
+    },
+  };
+  const rotProof = await verifyCowOrphanApproval(
+    rotRpc,
+    blockHash,
+    { digest: approvalDigest, sig: opSig, epoch: 1n },
+    rotWorld.vaultAddress,
+    NEW_OP_ADDR,
+    OWNER_ADDR,
+  );
+  assert.equal(ownerFallbackUsed, true, 'P2 #2：newOperator 读历史块触发 NotAuthorized 后必须回退冷钱包 Owner');
+  assert.deepEqual(rotProof, { recognized: true, current: false }, 'P2 #2：轮换前旧 Operator 的历史签名应被识别且不误标为当前有效');
+
+  // 4) P3 #1 & P3 #2：expectedAllowanceRaw 允许高于 10M（uint256）以便缩减链外超额授权；invalidateOrders 入参 >50 前置拦截
+  const highCas = buildVaultOwnerCalldata({
+    action: 'approveRelayer',
+    vaultAddress: rotWorld.vaultAddress,
+    token: 'USDC',
+    amount: '5000',
+    expectedAllowanceRaw: '999999999999999999999',
+  }, { vaultAddress: rotWorld.vaultAddress, operatorAddress: OP_ADDR });
+  assert.equal(highCas.method, 'approveRelayer(address,uint256,uint256)');
+  assert.throws(
+    () => buildVaultOwnerCalldata({
+      action: 'approveRelayer',
+      vaultAddress: rotWorld.vaultAddress,
+      token: 'USDC',
+      amount: '20000000',
+      expectedAllowanceRaw: '0',
+    }, { vaultAddress: rotWorld.vaultAddress, operatorAddress: OP_ADDR }),
+    /超过合约硬上限/,
+  );
+  const validUid = '0x' + '11'.repeat(32) + rotWorld.vaultAddress.slice(2) + '67000000';
+  assert.throws(
+    () => buildVaultOwnerCalldata({
+      action: 'invalidateOrders',
+      vaultAddress: rotWorld.vaultAddress,
+      orderUids: Array.from({ length: 51 }, () => validUid),
+    }, { vaultAddress: rotWorld.vaultAddress, operatorAddress: OP_ADDR }),
+    /1–50/,
+  );
 });

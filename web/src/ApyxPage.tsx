@@ -249,10 +249,6 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               <span className={`apyx-pill ${execState.wallet.vault?.paused ? 'err' : 'info'}`}>
                 {execState.wallet.vault?.paused ? 'Vault 已锁定' : 'Vault 冷热分权'}
               </span>
-            ) : execState.wallet.vaultSetup ? (
-              <span className={`apyx-pill ${execState.wallet.vaultSetup.stage === 'deploying' ? 'warn' : 'info'}`}>
-                {execState.wallet.vaultSetup.stage === 'deploying' ? 'Vault 部署中' : 'Vault 待部署'}
-              </span>
             ) : null}
           </> : null}
           {flashState ? <>

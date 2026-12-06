@@ -10,7 +10,7 @@ import {
 import type { ApyxCowOrderRecord } from './exec-types.ts';
 import type { FetchImpl } from './rpc.ts';
 import { hexOf } from '../mev/codec.ts';
-import { computeVaultOrderApprovalDigest, encodeVaultEip1271Signature } from './vault-deploy.ts';
+import { computeVaultOrderApprovalDigest, encodeVaultEip1271Signature, type VaultDomainIdentity } from './vault-codec.ts';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_COW_BYTES = 2 * 1024 * 1024;
@@ -150,17 +150,33 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
   };
 }
 
-/** 提取 EOA 签名或核对完整的 Vault 证书编码，返回其签署的域摘要及代次。 */
-export function apyxCowApproval(remote: CowRemoteOrder) {
-  const digest = unpackCowOrderUid(remote.uid).orderDigest;
+/** 核对 Vault 证书结构体编码并提取 epoch 与 operator 签名（不依赖自定义 EIP-712 域）。 */
+export function parseVaultCowCertificate(remote: CowRemoteOrder): { orderDigest: string; operatorSig: string; epoch: bigint } {
+  const orderDigest = unpackCowOrderUid(remote.uid).orderDigest;
   const sig = remote.signature?.toLowerCase() ?? '';
-  if (remote.signingScheme === 'eip712' && /^0x[0-9a-f]{130}$/.test(sig)) return { digest, sig, epoch: null };
   if (remote.signingScheme === 'eip1271' && /^0x[0-9a-f]{1152}$/.test(sig)) {
     const epoch = BigInt('0x' + sig.slice(2 + 12 * 64, 2 + 13 * 64));
     const operatorSig = '0x' + sig.slice(2 + 15 * 64, 2 + 15 * 64 + 130);
     const expected = encodeVaultEip1271Signature({ sellToken: remote.sellToken, buyToken: remote.buyToken, receiver: remote.owner,
       sellAmount: BigInt(remote.sellAmount), buyAmount: BigInt(remote.buyAmount), validTo: remote.validTo, appData: remote.appDataHash }, epoch, operatorSig);
-    if (epoch > 0n && sig === expected) return { digest: hexOf(computeVaultOrderApprovalDigest(remote.owner, digest, epoch)), sig: operatorSig, epoch };
+    if (epoch > 0n && sig === expected) return { orderDigest, operatorSig, epoch };
+  }
+  throw new CowApiError('uncertain', 'CoW 签名字节、Vault 证书条款或 epoch 无法核实');
+}
+
+/** 提取 EOA 签名或核对完整的 Vault 证书编码，返回其签署的域摘要及代次（Vault 订单须传入当前金库自定义 EIP-712 域）。 */
+export function apyxCowApproval(remote: CowRemoteOrder, vaultDomain?: VaultDomainIdentity) {
+  const digest = unpackCowOrderUid(remote.uid).orderDigest;
+  const sig = remote.signature?.toLowerCase() ?? '';
+  if (remote.signingScheme === 'eip712' && /^0x[0-9a-f]{130}$/.test(sig)) return { digest, sig, epoch: null };
+  if (remote.signingScheme === 'eip1271') {
+    if (!vaultDomain) throw new CowApiError('uncertain', 'Vault 订单核验缺少金库自定义 EIP-712 域配置');
+    const cert = parseVaultCowCertificate(remote);
+    return {
+      digest: hexOf(computeVaultOrderApprovalDigest(remote.owner, cert.orderDigest, cert.epoch, vaultDomain.domainName, vaultDomain.domainVersion)),
+      sig: cert.operatorSig,
+      epoch: cert.epoch,
+    };
   }
   throw new CowApiError('uncertain', 'CoW 签名字节、Vault 证书条款或 epoch 无法核实');
 }
@@ -187,7 +203,7 @@ export function verifyApyxCowOrder(
   if (remote.uid !== packCowOrderUid(digest, wallet, remote.validTo)) {
     throw new CowApiError('uncertain', 'CoW 回报签名字段与订单 UID 摘要不一致');
   }
-  if (local?.walletMode === 'vault' && local.vaultEpoch !== null && apyxCowApproval(remote).epoch?.toString() !== local.vaultEpoch) {
+  if (local?.walletMode === 'vault' && local.vaultEpoch !== null && parseVaultCowCertificate(remote).epoch.toString() !== local.vaultEpoch) {
     throw new CowApiError('uncertain', 'CoW 回报 Vault 签名 epoch 与本地下单意图不一致');
   }
   if (local && (remote.uid !== local.orderUid || remote.validTo !== local.validTo || local.mode !== 'live'

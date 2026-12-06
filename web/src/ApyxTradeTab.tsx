@@ -283,13 +283,13 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
     const uidPreview = activeVaultUids.slice(0, 5).map(u => shortHex(u, 10, 6)).join('、');
     const confirmMessage = mode === 'bump_epoch'
       ? [
-        '确认发送以太坊主网交易调用 ApyxCowVault.bumpOrderEpoch()？',
+        '确认发送以太坊主网交易调用 Vault.bumpOrderEpoch()？',
         `Vault 金库：${vaultAddr}`,
         `当前 orderEpoch：${snapEpoch ?? '—'}（执行后递增为 +1，O(1) 作废当前代次全部 CoW 挂单）`,
         'Operator 热钱包将支付一笔主网 ETH Gas 费。',
       ].join('\n')
       : [
-        `确认发送以太坊主网交易调用 ApyxCowVault.invalidateCowOrders(...) 作废 ${activeVaultUids.length} 笔活动挂单？`,
+        `确认发送以太坊主网交易调用 Vault.invalidateOrders(...) 作废 ${activeVaultUids.length} 笔活动挂单？`,
         `Vault 金库：${vaultAddr}`,
         `目标订单：${uidPreview}${activeVaultUids.length > 5 ? ` 等共 ${activeVaultUids.length} 笔` : ''}`,
         'Operator 热钱包将支付一笔主网 ETH Gas 费。',
@@ -380,7 +380,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
     const snapExistingHashes = new Set([...snap.wallet.pendingVaultTxs, ...snap.wallet.recentVaultTxs].map(t => t.txHash));
     const ok = await dialog.confirm(
       [
-        '确认立即发送以太坊主网交易调用 ApyxCowVault.emergencyPause() 链上锁定金库？',
+        '确认立即发送以太坊主网交易调用 Vault.emergencyPause() 链上锁定金库？',
         `Vault 金库：${vaultAddr}`,
         `冷钱包 Owner：${snapOwner ?? '未知'}`,
         `代理 Operator：${snap.wallet.operatorAddress ?? '—'}`,
@@ -429,7 +429,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
         },
       );
       if (res.state === 'submitted') {
-        setNotice({ tone: 'warning', text: '已广播 ApyxCowVault.emergencyPause() 主网交易并置为熔断停机，恢复须由冷钱包 Owner 链上调用 unpause()' });
+        setNotice({ tone: 'warning', text: '已广播 Vault.emergencyPause() 主网交易并置为熔断停机，恢复须由冷钱包 Owner 链上调用 unpause()' });
       } else if (res.state === 'recovered') {
         setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
       }
@@ -713,7 +713,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
                 value={invalidateMode}
                 onChange={e => setInvalidateMode(e.target.value as 'orders' | 'bump_epoch')}
               >
-                <option value="orders">作废当前活动挂单（invalidateCowOrders · {activeVaultOrders.length} 笔）</option>
+                <option value="orders">作废当前活动挂单（invalidateOrders · {activeVaultOrders.length} 笔）</option>
                 <option value="bump_epoch">递增 orderEpoch（bumpOrderEpoch · O(1) 全撤）</option>
               </select>
             </div>

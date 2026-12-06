@@ -7,9 +7,9 @@ import { ContractError, type PageCursor } from '../contracts.ts';
 import { cmp, fromUnits, sub, units } from '../decimal.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { scaleBigInt } from './abi.ts';
-import { isAddress } from '../mev/codec.ts';
-import { computeCreateAddress, MAX_VAULT_DEPLOY_FEE_WEI, MAX_VAULT_DEPLOY_GAS_LIMIT,
-  type ApyxPendingVaultDeployTx, type ApyxReceiptSearch } from './wallet.ts';
+import { keccak256 } from '../aster/eip712.ts';
+import { bytesOf, hexOf, isAddress, lower, minimalBytes, rlpEncode } from '../mev/codec.ts';
+import type { ApyxReceiptSearch } from './wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
 import { unpackCowOrderUid } from './cow-eip712.ts';
 import {
@@ -55,10 +55,27 @@ interface UnlocatedDeploy {
   sender: string | null;
 }
 
+const LEGACY_DEPLOY_MAX_GAS_LIMIT = 5_500_000n;
+const LEGACY_DEPLOY_MAX_FEE_WEI = 250_000_000_000_000_000n;
+
+interface LegacyPendingDeployTx {
+  nonce: number;
+  hash: string;
+  expectedVaultAddress: string;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  at: number;
+}
+
+function legacyCreateAddress(sender: string, nonce: number): string {
+  return hexOf(keccak256(rlpEncode([bytesOf(lower(sender)), minimalBytes(BigInt(nonce))])).subarray(12));
+}
+
 interface UnprovenDeploy {
   txHash: string;
   at: number;
-  staged: ApyxPendingVaultDeployTx | null;
+  staged: LegacyPendingDeployTx | null;
 }
 
 interface LegacyDeploySnapshot {
@@ -79,18 +96,18 @@ function legacyDeploySnapshot(raw: unknown, hash: string): LegacyDeploySnapshot 
   const tx = setup?.deploy, sender = setup?.operatorAddress;
   if (!isAddress(sender) || typeof tx?.hash !== 'string' || tx.hash.toLowerCase() !== hash ||
       !Number.isSafeInteger(tx.nonce) || tx.nonce < 0 || !isAddress(tx.expectedVaultAddress) ||
-      tx.expectedVaultAddress.toLowerCase() !== computeCreateAddress(sender, tx.nonce)) return null;
+      tx.expectedVaultAddress.toLowerCase() !== legacyCreateAddress(sender, tx.nonce)) return null;
   return { sender: sender.toLowerCase(), hash, nonce: tx.nonce, expectedVaultAddress: tx.expectedVaultAddress.toLowerCase(),
     at: Number.isSafeInteger(tx.at) && tx.at >= 0 ? tx.at : null,
     gasLimit: tx.gasLimit, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas };
 }
 
-function publicDeployGas(snapshot: LegacyDeploySnapshot): ApyxPendingVaultDeployTx | null {
+function publicDeployGas(snapshot: LegacyDeploySnapshot): LegacyPendingDeployTx | null {
   const { hash, nonce, expectedVaultAddress, at, gasLimit, maxFeePerGas, maxPriorityFeePerGas } = snapshot;
   const decimal = (value: unknown): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,17})$/.test(value);
   if (at === null || at <= 0 || !decimal(gasLimit) || !decimal(maxFeePerGas) || !decimal(maxPriorityFeePerGas)) return null;
   const gas = BigInt(gasLimit), fee = BigInt(maxFeePerGas);
-  if (gas <= 0n || gas > MAX_VAULT_DEPLOY_GAS_LIMIT || fee <= 0n || gas * fee > MAX_VAULT_DEPLOY_FEE_WEI ||
+  if (gas <= 0n || gas > LEGACY_DEPLOY_MAX_GAS_LIMIT || fee <= 0n || gas * fee > LEGACY_DEPLOY_MAX_FEE_WEI ||
       BigInt(maxPriorityFeePerGas) > fee) return null;
   return { hash, nonce, expectedVaultAddress, at, gasLimit, maxFeePerGas, maxPriorityFeePerGas };
 }

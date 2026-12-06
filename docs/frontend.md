@@ -1237,9 +1237,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 ## Apyx 金库的冷钱包确认与 Safe 导出
 
-冷钱包操作台从用户自己的部署或钱包记录取得金库、Owner 和 Operator 地址。本机仅保存公开地址和部署参数。用户更换浏览器或清除记录后，需要重新核对地址。Owner 与 Operator 自行部署时，页面按已确认的九项护栏与固定合约编译产物构造交易。交易确认框列出角色、护栏和收款目标，服务端返回的目标、value 和 calldata 均须与本机结果一致。
+冷钱包操作台从用户本机导入或确认的金库身份记录（`VaultBinding` 6 元组）取得金库、Owner、Operator、运行代码哈希与自定义 EIP-712 域。本机仅保存公开身份参数，不含任何私钥。用户更换浏览器或清除记录后，可通过粘贴/上传私有仓导出的 `profile.json` 或手工核对恢复本机绑定。页面按本机核对的公开地址、通用金库固定 ABI 与用户输入构造调用数据，交易确认框列出角色、静态护栏和收款目标，服务端返回的目标、`value` 和 `calldata` 均须与本机结果逐字节一致。
 
-直接签名和 Safe 导出共用本机交易。浏览器发现钱包节点时可独立读取其主网角色、运行代码、暂停状态及当前授权。非零调额展示旧额度和新额度。资金增加操作需要完整的当前金库身份，减险操作允许使用已识别的旧版金库。浏览器直接部署在钱包受理前记下出资人、nonce、预计金库地址和构造数据摘要，收到哈希后等待主网最终确认。刷新时若钱包已经受理但未返回哈希，可从钱包活动记录补录原交易。
+直接签名和 Safe 导出共用本机交易。浏览器发现钱包节点时以 `{ from: pin.owner }` 独立读取主网运行代码哈希、协议域、交易对、自定义 EIP-712 域、角色、暂停状态及当前授权额度。非零调额使用三参 `approveRelayer(token, expectedAllowance, amount)` 并展示旧额度和新额度。资金增加操作需要完整的当前金库身份；Operator 已被冷钱包撤权（`stateReadUnauthorized`）但运行代码哈希仍核验通过时，页面继续开放撤权、停机与提资等恢复操作，交由冷钱包在浏览器独立复核后签名。
 
 ## Apyx apyUSD 单块循环贷页签（`#/apyx/flash-loop`，v0.198.0，R3，回滚版本 v0.197.1）
 
@@ -1249,3 +1249,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - **未配置向导 & 冷钱包操作台**：支持一键部署 `ApyxFlashLoopVault`（WebCrypto 生成热私钥、EIP-6963 浏览器钱包直签部署、5 分钟同 Nonce 加价重发与 `stage/adopt` 恢复、复用 `insecurePage` 识别 Tailscale）与绑定已有金库；已配置态提供受控展开的冷钱包操作台（6 张高频直签+Safe JSON 卡覆盖转入 USDC、提取代币/ETH、ParaSwap/Pendle 路由开关、危机逃生 `ownerDeLoop`、`ownerStartUnlock` 3–20 天费率说明与 `ownerClaimUnlock` + 18 项折叠高级工具），其中 `ownerDeLoop` 明确标示 `0 = 零还债仅撤押` 并在有负债或未读到链上借债份额（`ps === null`）时 fail-closed 硬拦截，所有快捷卡改参即时清空过期 `exportedCall`；HTTP/WS RPC 局部更新仅提交变动项、清除需显式勾选才发 `null`；
   - **三路比价与执行控制**：实时并行比价 ParaSwap V6.2 / Pendle V4 / Direct Curve（展示净产出与胜出路线）；全部写操作走 `submitDomainTrade('apyx', 'fl-*')` + `useDialogGuard` 确认后重拉 `/state` 防漂移复核与权威 `cur` 基线 `accepts`；`handleManualDeLoop` 与后端 `hasLiveToClose` 1:1 同步并在观察模式未读到链上仓位时 fail-closed、观察语义严格固定传 `confirmWallet: 'observe'`；配置表单移除 `wsRpcUrl` 仅保留纯净源站 `builderEndpoints`、L089 乐观锁防旧 GET 倒灌，并内置「重置连续回滚熔断」（`fl-reset-reverts`）与 `UnlockReceipt` 凭证追踪表。
 - **双视口浏览器验收与回滚**：无 DOM 单测见 `test/apyx-flash-loop-page.test.ts`；在本地离线替身 `scripts/dev-apyx.ts`（`4758` 已配置与 `4759 --unconfigured`）完成真实 Chromium `1280×800` 与 `390×844` 双视口实测，核验 5 页签切换、开仓 ParaSwap 胜出与平仓 Pendle 胜出、真实 `3/3 Builder 受理` 与 `2/3 Builder 受理（1 传输未知）` 徽标、`ownerDeLoop` 零还债提示与 Safe JSON 导出、`UnlockReceipt` `#42/#43` 追踪、既有监控/CoW 页签零回归及未配置生成私钥暂存进第 2 步待部署；两服务两视口均零整页横向溢出、零 `[style]`、零 `<img>`、零 console/pageerror/CSP 报错。**回滚版本**：**`v0.197.1`**（`dc2e2884`，`sudo bash install.sh --version v0.197.1`）。
+
+## Apyx 通用无特征金库与 `profile.json` 导入（`#/apyx/wallet`，v0.199.0，R3，回滚版本 v0.198.1）
+
+- **改动范围与设计目标**：彻底移除公开仓内置的 `ApyxVaultDeployWizard.tsx` 一键部署向导与 `ApyxCowVault` 合约字节码（首页延迟分包 `apyx-vault-intent` 降至零字节码、严禁包含 `ApyxCowVault` 字样），保留「绑定通用金库」与「传统 EOA 热钱包」双模式，复用既有 `tokens.css` 与 `.aster-desk .apyx-*` 样式体系，零内联 `style=`、零外部图片与脚本。
+- **`profile.json` 安全导入与本机 6 元组固定（`web/src/ApyxWalletTab.tsx`、`web/src/apyx-vault-binding.ts`、`web/src/apyx-exec-form.ts`）**：
+  - 未配置页与已配置页本地确认卡片均支持粘贴或选择私有仓离线工具导出的 `profile.json` 自动回填 `vaultAddress`、`expectedOwner`、`expectedCodeHash`、`domainName`、`domainVersion`；解析器内置 64 KB 体积上限、最大 16 层嵌套限制及 10 项私钥/助记词敏感键拒收（防误传密钥文件），切档导入时同步清空或覆写 `expectedOwner` 防串用旧地址。
+  - 绑定成功自动写入 `tp:apyx:vault-binding:v2` 6 元组；仅恢复模式留空 Operator 保存后仍保留核对卡片并提示补填 Operator（完整固定后提供「重设本机核对」入口）；移除未核验的金库地址裸复制按钮（入金地址统一经 `copyFundingAddress` 复核后复制）；清空/解绑钱包同步清除本机固定记录。
+- **冷钱包操作台与执行台对齐（`web/src/ApyxVaultOwnerPanel.tsx`、`web/src/ApyxTradeTab.tsx`）**：
+  - Owner 操作台缩减为 13 项通用无特征动作（无 `deploy`）与 4 项静态护栏（`maxBuyPriceRaw`、`minSellPriceRaw`、`maxOrderDuration`、`allowSellOrders`），`stateReadUnauthorized` 下支持由钱包节点核实 `onchainPendingOwner` 后直签 `acceptOwnership`；Safe JSON 批次名统一中性化为 `Vault · ...`，交易页标签中性化为 `Vault.invalidateOrders` / `Vault.emergencyPause` / `Vault.bumpOrderEpoch`，并完整保留 `v0.197.0` 买单 `refreshLeadSec`（10–120s）临期重叠接力展示。
+- **验收与回滚**：无 DOM 表单、6 元组固定与浏览器节点复核单测见 `test/apyx-page.test.ts`，首页分包与零 `ApyxCowVault` 产物断言见 `web/browser/loading.test.mjs`；实机 Chromium 验收已于 `scripts/dev-apyx.ts --port 4748` 完成 `1280×800` 与 `390×844` 双视口实测（核验未固定拦截、粘贴示例 `profile.json` 回填 6 元组并解锁跨页持久固定、三参 `approveRelayer(address,uint256,uint256)` 本机/服务端逐字节一致与中性 `Vault · approveRelayer` Safe JSON、高级区 13 动作/无 `deploy`/4 项静态护栏、`#/apyx/trade` 接力提前量与中性紧急标签，两视口零横向溢出、零内联 `[style]`、零 console/pageerror/CSP 报错）；回滚版本 **`v0.198.1`**（`049b837e`）。

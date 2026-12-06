@@ -1,5 +1,5 @@
 // Apyx CoW Swap 执行与对冲前端无 DOM 表单校验、确认文案、Vault Calldata 校验与格式化（供页面与单元测试共用）。
-import type { ApyxExecStateView, ApyxVaultSetupView } from '../../src/apyx/exec-engine.ts';
+import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxOnchainVaultState, SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { normalizedApyxAddress } from './apyx-address.ts';
@@ -23,21 +23,17 @@ export const APYX_TABS: readonly { id: ApyxTab; label: string }[] = [
 
 export const APYX_EXEC_BASE = '/api/apyx/exec';
 export const ZERO_ETH_ADDRESS = '0x0000000000000000000000000000000000000000';
+export const ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000';
+export const EMPTY_BYTECODE_HASH = '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470';
 export const VAULT_MAX_INVALIDATE_BATCH = 50;
-export const VAULT_DEPLOY_REDEPLOY_AFTER_MS = 5 * 60_000;
-const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
-// 与 src/apyx/vault-deploy.ts 护栏硬边界保持一致（纯常数，避免浏览器包引入部署字节码）
+// 与 src/apyx/vault-codec.ts 护栏硬边界保持一致（纯常数，零字节码）
 export const VAULT_BOUNDS = {
-  minOracleCr: 0.1,
-  maxOracleCr: 1.05,
+  minPrice: 0.1,
+  maxBuyPrice: 1.05,
   maxSellPrice: 1.2,
-  minStaleSec: 3_600,
-  maxStaleSec: 14 * 86_400,
-  maxBuyDiscountBps: 9_500,
   minOrderDurationSec: 60,
   maxOrderDurationSec: 600,
-  maxSellCrRatioBps: 10_500,
   maxRelayerApproveTokens: 10_000_000,
 } as const;
 
@@ -312,6 +308,155 @@ export function isNonZeroEthAddress(raw: string): boolean {
   return isEthAddress(raw) && !isZeroEthAddress(raw);
 }
 
+export function isValidExpectedCodeHashInput(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return /^0x[0-9a-f]{64}$/.test(lower) && lower !== ZERO_BYTES32 && lower !== EMPTY_BYTECODE_HASH;
+}
+
+export function isValidVaultDomainNameInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length >= 1 && trimmed.length <= 64 && !/[\x00-\x1f\x7f]/.test(trimmed);
+}
+
+export function isValidVaultDomainVersionInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length >= 1 && trimmed.length <= 32 && !/[\x00-\x1f\x7f]/.test(trimmed);
+}
+
+export interface ParsedCowVaultProfile {
+  vaultAddress: string;
+  expectedCodeHash: string;
+  domainName: string;
+  domainVersion: string;
+  owner?: string;
+  operator?: string;
+}
+
+const SENSITIVE_KEY_TOKENS = [
+  'privatekey',
+  'private_key',
+  'privkey',
+  'priv_key',
+  'secretkey',
+  'secret_key',
+  'mnemonic',
+  'seedphrase',
+  'seed_phrase',
+  'ciphertext',
+] as const;
+
+function containsSensitiveKey(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (depth > 16) return true;
+  if (Array.isArray(value)) return value.some(item => containsSensitiveKey(item, depth + 1));
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const lk = k.toLowerCase();
+    if (SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) {
+      return true;
+    }
+    if (containsSensitiveKey(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/** 解析私有合约仓导出的 CowSignerVault profile.json（零私钥，自动校验主网链号、币对与指纹格式）。 */
+export function parseVaultProfileJson(
+  raw: string,
+): { ok: true; profile: ParsedCowVaultProfile } | { ok: false; error: string } {
+  if (raw.length > 64 * 1024) {
+    return { ok: false, error: 'profile.json 内容过大（上限 64 KB）' };
+  }
+  const text = raw.trim();
+  if (!text) return { ok: false, error: '请先粘贴或选择 profile.json 内容' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, error: 'profile.json 不是合法的 JSON 格式' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'profile.json 根节点须为 JSON 对象' };
+  }
+  if (containsSensitiveKey(parsed)) {
+    return { ok: false, error: '安全拦截：profile.json 不得包含私钥、助记词、Keystore 密文或超深嵌套结构' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) {
+    return { ok: false, error: '不支持的 profile.json schemaVersion（当前仅支持 1）' };
+  }
+  if (obj.contractType !== 'CowSignerVault') {
+    return { ok: false, error: 'profile.json 的 contractType 须为 CowSignerVault' };
+  }
+  if (obj.chainId !== 1) {
+    return { ok: false, error: 'profile.json 的 chainId 须为 1（以太坊主网）' };
+  }
+  const vaultAddress = typeof obj.vaultAddress === 'string' ? obj.vaultAddress.trim() : '';
+  if (!isNonZeroEthAddress(vaultAddress)) {
+    return { ok: false, error: 'profile.json 缺少有效的非零 vaultAddress' };
+  }
+  const expectedCodeHash = typeof obj.expectedCodeHash === 'string' ? obj.expectedCodeHash.trim().toLowerCase() : '';
+  if (!isValidExpectedCodeHashInput(expectedCodeHash)) {
+    return { ok: false, error: 'profile.json 缺少有效的 expectedCodeHash（不能为零哈希或空字节码哈希）' };
+  }
+  const domainName = typeof obj.domainName === 'string' ? obj.domainName.trim() : '';
+  if (!isValidVaultDomainNameInput(domainName)) {
+    return { ok: false, error: 'profile.json 的 domainName 无效（须为 1–64 位可见字符）' };
+  }
+  const domainVersion = typeof obj.domainVersion === 'string' ? obj.domainVersion.trim() : '';
+  if (!isValidVaultDomainVersionInput(domainVersion)) {
+    return { ok: false, error: 'profile.json 的 domainVersion 无效（须为 1–32 位可见字符）' };
+  }
+
+  let owner: string | undefined;
+  if (obj.owner !== undefined && obj.owner !== null && obj.owner !== '') {
+    if (typeof obj.owner !== 'string' || !isNonZeroEthAddress(obj.owner)) {
+      return { ok: false, error: 'profile.json 中的 owner 地址格式无效或为零地址' };
+    }
+    if (obj.owner.trim().toLowerCase() === vaultAddress.toLowerCase()) {
+      return { ok: false, error: 'profile.json 中的 owner 不能等于 vaultAddress' };
+    }
+    owner = obj.owner.trim();
+  }
+
+  let operator: string | undefined;
+  if (obj.operator !== undefined && obj.operator !== null && obj.operator !== '') {
+    if (typeof obj.operator !== 'string' || !isEthAddress(obj.operator)) {
+      return { ok: false, error: 'profile.json 中的 operator 地址格式无效' };
+    }
+    const cleanOp = obj.operator.trim();
+    if (cleanOp.toLowerCase() === vaultAddress.toLowerCase()) {
+      return { ok: false, error: 'profile.json 中的 operator 不能等于 vaultAddress' };
+    }
+    if (owner && !isZeroEthAddress(cleanOp) && cleanOp.toLowerCase() === owner.toLowerCase()) {
+      return { ok: false, error: 'profile.json 中的 operator 与 owner 不能相同（违反冷热分权）' };
+    }
+    operator = cleanOp;
+  }
+
+  if (obj.quoteToken !== undefined && obj.quoteToken !== null && obj.quoteToken !== '') {
+    if (typeof obj.quoteToken !== 'string' || obj.quoteToken.trim().toLowerCase() !== APYX_CONTRACTS.usdc.toLowerCase()) {
+      return { ok: false, error: `profile.json 的 quoteToken 与以太坊主网 USDC (${APYX_CONTRACTS.usdc}) 不一致` };
+    }
+  }
+  if (obj.baseToken !== undefined && obj.baseToken !== null && obj.baseToken !== '') {
+    if (typeof obj.baseToken !== 'string' || obj.baseToken.trim().toLowerCase() !== APYX_CONTRACTS.apxUsd.toLowerCase()) {
+      return { ok: false, error: `profile.json 的 baseToken 与以太坊主网 apxUSD (${APYX_CONTRACTS.apxUsd}) 不一致` };
+    }
+  }
+
+  return {
+    ok: true,
+    profile: {
+      vaultAddress,
+      expectedCodeHash,
+      domainName,
+      domainVersion,
+      ...(owner ? { owner } : {}),
+      ...(operator ? { operator } : {}),
+    },
+  };
+}
+
 /** 精确十进制转 BigInt 定点字符串（避免浮点精度误差）。 */
 export function parseDecimalToScaledString(
   raw: string,
@@ -347,16 +492,26 @@ export type WalletSetupMode = 'vault' | 'eoa';
 export interface WalletSetupDraft {
   mode: WalletSetupMode;
   vaultAddress: string;
+  expectedCodeHash: string;
+  domainName: string;
+  domainVersion: string;
   operatorPrivateKey: string;
   expectedOwner: string;
-  creationTxHash?: string;
-  legacyRecovery?: boolean;
   privateKey: string;
   rpcUrl: string;
 }
 
 export type WalletSetupPayload =
-  | { mode: 'vault'; vaultAddress: string; operatorPrivateKey: string; expectedOwner: string; creationTxHash?: string; rpcUrl?: string }
+  | {
+    mode: 'vault';
+    vaultAddress: string;
+    expectedCodeHash: string;
+    domainName: string;
+    domainVersion: string;
+    operatorPrivateKey: string;
+    expectedOwner: string;
+    rpcUrl?: string;
+  }
   | { mode: 'eoa'; privateKey: string; rpcUrl?: string };
 
 export function validateWalletSetupDraft(
@@ -387,6 +542,18 @@ export function validateWalletSetupDraft(
   if (!isNonZeroEthAddress(vaultAddress)) {
     return { ok: false, error: 'Vault 合约地址须为有效的非零以太坊地址' };
   }
+  const expectedCodeHash = draft.expectedCodeHash.trim().toLowerCase();
+  if (!isValidExpectedCodeHashInput(expectedCodeHash)) {
+    return { ok: false, error: 'expectedCodeHash 须为有效的 32 字节 keccak256 哈希（不能为零哈希或空字节码哈希）' };
+  }
+  const domainName = draft.domainName.trim();
+  if (!isValidVaultDomainNameInput(domainName)) {
+    return { ok: false, error: 'domainName 须为 1–64 位不含控制字符的字符串' };
+  }
+  const domainVersion = draft.domainVersion.trim();
+  if (!isValidVaultDomainVersionInput(domainVersion)) {
+    return { ok: false, error: 'domainVersion 须为 1–32 位不含控制字符的字符串' };
+  }
   const opPk = draft.operatorPrivateKey.trim();
   if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(opPk)) {
     return { ok: false, error: 'Operator 代理热私钥须为 64 位十六进制字符串（可带 0x）' };
@@ -398,122 +565,75 @@ export function validateWalletSetupDraft(
   if (expectedOwner.toLowerCase() === vaultAddress.toLowerCase()) {
     return { ok: false, error: '冷钱包 Owner 地址不能与 Vault 合约地址相同' };
   }
-  const creationTxHash = draft.creationTxHash?.trim() ?? '';
-  if ((!creationTxHash && !draft.legacyRecovery) || (creationTxHash && !/^0x[0-9a-f]{64}$/i.test(creationTxHash))) {
-    return { ok: false, error: '请填写主网上创建该金库的交易哈希（0x 加 64 位十六进制）' };
-  }
   return {
     ok: true,
     payload: {
       mode: 'vault',
       vaultAddress,
+      expectedCodeHash,
+      domainName,
+      domainVersion,
       operatorPrivateKey: opPk.startsWith('0x') || opPk.startsWith('0X') ? `0x${opPk.slice(2)}` : `0x${opPk}`,
       expectedOwner,
-      ...(creationTxHash ? { creationTxHash } : {}),
       ...(rpc ? { rpcUrl: rpc } : {}),
     },
   };
 }
 
 export interface VaultGuardDraft {
-  minOracleCr: string;
-  maxOracleCr: string;
-  maxOracleStaleSec: string;
-  ownerMaxBuyPrice: string;
-  minBuyDiscountBps: string;
+  maxBuyPrice: string;
+  minSellPrice: string;
   maxOrderDuration: string;
   allowSellOrders: boolean;
-  ownerMinSellPrice: string;
-  minSellCrRatioBps: string;
 }
 
 export const DEFAULT_VAULT_GUARD_DRAFT: VaultGuardDraft = {
-  minOracleCr: '0.80',
-  maxOracleCr: '1.00',
-  maxOracleStaleSec: '604800',
-  ownerMaxBuyPrice: '0.92',
-  minBuyDiscountBps: '800',
+  maxBuyPrice: '0.92',
+  minSellPrice: '0.94',
   maxOrderDuration: '600',
   allowSellOrders: false,
-  ownerMinSellPrice: '0.94',
-  minSellCrRatioBps: '9500',
 };
 
 export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | null | undefined): VaultGuardDraft {
   if (!vault) return { ...DEFAULT_VAULT_GUARD_DRAFT };
   return {
-    minOracleCr: vault.minOracleCrRaw ? format1e8(vault.minOracleCrRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.minOracleCr,
-    maxOracleCr: vault.maxOracleCrRaw ? format1e8(vault.maxOracleCrRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.maxOracleCr,
-    maxOracleStaleSec: vault.maxOracleStaleSec !== null ? String(vault.maxOracleStaleSec) : DEFAULT_VAULT_GUARD_DRAFT.maxOracleStaleSec,
-    ownerMaxBuyPrice: vault.ownerMaxBuyPriceRaw ? format1e8(vault.ownerMaxBuyPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.ownerMaxBuyPrice,
-    minBuyDiscountBps: vault.minBuyDiscountBps !== null ? String(vault.minBuyDiscountBps) : DEFAULT_VAULT_GUARD_DRAFT.minBuyDiscountBps,
+    maxBuyPrice: vault.maxBuyPriceRaw ? format1e8(vault.maxBuyPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.maxBuyPrice,
+    minSellPrice: vault.minSellPriceRaw ? format1e8(vault.minSellPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.minSellPrice,
     maxOrderDuration: vault.maxOrderDuration !== null ? String(vault.maxOrderDuration) : DEFAULT_VAULT_GUARD_DRAFT.maxOrderDuration,
     allowSellOrders: vault.allowSellOrders ?? DEFAULT_VAULT_GUARD_DRAFT.allowSellOrders,
-    ownerMinSellPrice: vault.ownerMinSellPriceRaw ? format1e8(vault.ownerMinSellPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.ownerMinSellPrice,
-    minSellCrRatioBps: vault.minSellCrRatioBps !== null ? String(vault.minSellCrRatioBps) : DEFAULT_VAULT_GUARD_DRAFT.minSellCrRatioBps,
   };
 }
 
 export function validateVaultGuardDraft(draft: VaultGuardDraft): { ok: true; guardConfig: SerializedVaultGuardConfig } | { ok: false; error: string } {
-  const minOracleCr = parseDecimalToScaledString(draft.minOracleCr, 8, 'CR 预言机下限', {
+  const maxBuyPrice = parseDecimalToScaledString(draft.maxBuyPrice, 8, '静态最高买价', {
     minRaw: 10_000_000n,
     maxRaw: 105_000_000n,
   });
-  if (!minOracleCr.ok) return minOracleCr;
-  const maxOracleCr = parseDecimalToScaledString(draft.maxOracleCr, 8, 'CR 预言机上限', {
-    minRaw: 10_000_000n,
-    maxRaw: 105_000_000n,
-  });
-  if (!maxOracleCr.ok) return maxOracleCr;
-  if (BigInt(minOracleCr.value) > BigInt(maxOracleCr.value)) {
-    return { ok: false, error: 'CR 预言机下限不能高于 CR 预言机上限' };
-  }
-  const maxOracleStaleSec = parseFinite(draft.maxOracleStaleSec, VAULT_BOUNDS.minStaleSec, VAULT_BOUNDS.maxStaleSec, '预言机陈旧上限(秒)', true);
-  if (!maxOracleStaleSec.ok) return maxOracleStaleSec;
-  const ownerMaxBuyPrice = parseDecimalToScaledString(draft.ownerMaxBuyPrice, 8, 'Owner 最高买价', {
-    minRaw: 10_000_000n,
-    maxRaw: 105_000_000n,
-  });
-  if (!ownerMaxBuyPrice.ok) return ownerMaxBuyPrice;
-  const minBuyDiscountBps = parseFinite(draft.minBuyDiscountBps, 0, VAULT_BOUNDS.maxBuyDiscountBps, '最小买单折价(bps)', true);
-  if (!minBuyDiscountBps.ok) return minBuyDiscountBps;
-  const maxOrderDuration = parseFinite(draft.maxOrderDuration, VAULT_BOUNDS.minOrderDurationSec, VAULT_BOUNDS.maxOrderDurationSec, '订单最长有效期(秒)', true);
-  if (!maxOrderDuration.ok) return maxOrderDuration;
-  const ownerMinSellPrice = parseDecimalToScaledString(draft.ownerMinSellPrice, 8, 'Owner 最低卖价', {
+  if (!maxBuyPrice.ok) return maxBuyPrice;
+  const minSellPrice = parseDecimalToScaledString(draft.minSellPrice, 8, '静态最低卖价', {
     minRaw: 10_000_000n,
     maxRaw: 120_000_000n,
   });
-  if (!ownerMinSellPrice.ok) return ownerMinSellPrice;
-  const minSellCrRatioBps = parseFinite(draft.minSellCrRatioBps, 0, VAULT_BOUNDS.maxSellCrRatioBps, '卖单相对 CR 最低比例(bps)', true);
-  if (!minSellCrRatioBps.ok) return minSellCrRatioBps;
+  if (!minSellPrice.ok) return minSellPrice;
+  const maxOrderDuration = parseFinite(draft.maxOrderDuration, VAULT_BOUNDS.minOrderDurationSec, VAULT_BOUNDS.maxOrderDurationSec, '订单最长有效期(秒)', true);
+  if (!maxOrderDuration.ok) return maxOrderDuration;
 
-  if (draft.allowSellOrders) {
-    if (BigInt(ownerMinSellPrice.value) <= BigInt(ownerMaxBuyPrice.value)) {
-      return { ok: false, error: '开启卖单时 Owner 最低卖价须严格高于 Owner 最高买价（防高买低卖对敲洗空）' };
-    }
-    if (minSellCrRatioBps.value > 0 && minSellCrRatioBps.value <= 10_000 - minBuyDiscountBps.value) {
-      return { ok: false, error: '开启卖单且启用相对 CR 比例时，minSellCrRatioBps 须严格大于 10000 - minBuyDiscountBps' };
-    }
+  if (draft.allowSellOrders && BigInt(minSellPrice.value) <= BigInt(maxBuyPrice.value)) {
+    return { ok: false, error: '开启卖单时静态最低卖价须严格高于静态最高买价（防高买低卖对敲洗空）' };
   }
 
   return {
     ok: true,
     guardConfig: {
-      minOracleCr: minOracleCr.value,
-      maxOracleCr: maxOracleCr.value,
-      maxOracleStaleSec: maxOracleStaleSec.value,
-      ownerMaxBuyPrice: ownerMaxBuyPrice.value,
-      minBuyDiscountBps: minBuyDiscountBps.value,
+      maxBuyPrice: maxBuyPrice.value,
+      minSellPrice: minSellPrice.value,
       maxOrderDuration: maxOrderDuration.value,
       allowSellOrders: draft.allowSellOrders,
-      ownerMinSellPrice: ownerMinSellPrice.value,
-      minSellCrRatioBps: minSellCrRatioBps.value,
     },
   };
 }
 
 export type VaultOwnerActionId =
-  | 'deploy'
   | 'approveRelayer'
   | 'revokeRelayerApprovals'
   | 'setGuardConfig'
@@ -529,13 +649,12 @@ export type VaultOwnerActionId =
   | 'withdrawETH';
 
 export const VAULT_OWNER_ACTIONS: readonly { id: VaultOwnerActionId; label: string; hint: string }[] = [
-  { id: 'deploy', label: 'deploy · 部署新 ApyxCowVault 合约', hint: '冷钱包/Safe 发送部署交易（to = null）' },
   { id: 'approveRelayer', label: 'approveRelayer · 有界授权 GPv2VaultRelayer', hint: '授权 USDC 或 apxUSD 给官方 Relayer（0 = 撤销）' },
   { id: 'revokeRelayerApprovals', label: 'revokeRelayerApprovals · 一键撤销全部 Relayer 授权', hint: '同时归零 USDC 与 apxUSD 授权' },
-  { id: 'setGuardConfig', label: 'setGuardConfig · 修改链上风控护栏参数', hint: '设置最高买价、最小折价、预言机区间与卖单开关' },
-  { id: 'setOperator', label: 'setOperator · 更换或吊销 Operator 热钱包', hint: '传入零地址可立即吊销服务器代理签单权' },
-  { id: 'pause', label: 'pause · 暂停金库全部 CoW 签单', hint: '链上暂停 ERC-1271 签名，需 unpause 恢复' },
-  { id: 'unpause', label: 'unpause · 解除金库链上锁定', hint: '仅 Owner 可解除 emergencyPause 或 pause' },
+  { id: 'setGuardConfig', label: 'setGuardConfig · 修改链上静态护栏参数', hint: '设置静态最高买价、最低卖价、最长有效期与卖单开关' },
+  { id: 'setOperator', label: 'setOperator · 更换或吊销 Operator 热钱包', hint: '传入零地址可立即吊销服务器代理签单权（并自动递增 orderEpoch）' },
+  { id: 'pause', label: 'pause · 暂停金库全部 CoW 签单', hint: '链上暂停 ERC-1271 签名并递增 orderEpoch，需 unpause 恢复' },
+  { id: 'unpause', label: 'unpause · 解除金库链上锁定', hint: '仅 Owner 可解除 emergencyPause 或 pause（同时递增 orderEpoch）' },
   { id: 'bumpOrderEpoch', label: 'bumpOrderEpoch · 递增 orderEpoch 全撤', hint: 'O(1) 立即作废当前代次所有 CoW 挂单' },
   { id: 'withdrawToken', label: 'withdrawToken · 提取指定数额代币', hint: '按最小单位从金库转出 USDC/apxUSD 或任意代币' },
   { id: 'rescueERC20', label: 'rescueERC20 · 提取代币全部余额', hint: '将金库内该 ERC-20 全部余额转至接收地址' },
@@ -548,8 +667,6 @@ export const VAULT_OWNER_ACTIONS: readonly { id: VaultOwnerActionId; label: stri
 export interface VaultOwnerCalldataDraft {
   action: VaultOwnerActionId;
   vaultAddress: string;
-  owner: string;
-  operator: string;
   newOperator: string;
   newOwner: string;
   token: 'USDC' | 'apxUSD';
@@ -562,7 +679,6 @@ export interface VaultOwnerCalldataDraft {
 }
 
 export type VaultIntent =
-  | { action: 'deploy'; owner: string; operator: string; guardConfig: SerializedVaultGuardConfig }
   | { action: 'setGuardConfig'; vaultAddress: string; guardConfig: SerializedVaultGuardConfig }
   | { action: 'approveRelayer'; vaultAddress: string; token: 'USDC' | 'apxUSD'; amount: string; expectedAllowanceRaw: string }
   | { action: 'depositUsdc'; vaultAddress: string; amount: string }
@@ -580,29 +696,6 @@ export function buildOwnerCalldataRequest(
   expectedAllowanceRaw: string | null = null,
 ): VaultRequestResult {
   const action = draft.action;
-  if (action === 'deploy') {
-    if (!isNonZeroEthAddress(draft.owner)) {
-      return { ok: false, error: '冷钱包 Owner 地址须为有效的非零以太坊地址' };
-    }
-    if (!isEthAddress(draft.operator)) {
-      return { ok: false, error: 'Operator 地址格式无效（允许传零地址 0x000…0 暂不启用）' };
-    }
-    if (draft.owner.trim().toLowerCase() === draft.operator.trim().toLowerCase()) {
-      return { ok: false, error: '冷热分权拦截：Owner 与 Operator 不能为同一个地址' };
-    }
-    const guard = validateVaultGuardDraft(draft.guard);
-    if (!guard.ok) return guard;
-    return {
-      ok: true,
-      body: {
-        action,
-        owner: draft.owner.trim(),
-        operator: draft.operator.trim(),
-        guardConfig: guard.guardConfig,
-      },
-    };
-  }
-
   const vaultAddress = draft.vaultAddress.trim();
   if (!isNonZeroEthAddress(vaultAddress)) {
     return { ok: false, error: '请填写有效的 Vault 金库合约地址' };
@@ -700,16 +793,12 @@ export function formatOwnerCalldataPayloadJson(reply: VaultOwnerCalldataReply): 
 
 export function vaultGuardSummaryText(vault: ApyxOnchainVaultState | null | undefined): string {
   if (!vault) return '尚未读取链上护栏参数';
-  const buyCap = vault.ownerMaxBuyPriceRaw ? `$${format1e8(vault.ownerMaxBuyPriceRaw, 8)}` : '—';
-  const minDisc = vault.minBuyDiscountBps !== null ? `${(vault.minBuyDiscountBps / 100).toFixed(2)}%` : '—';
-  const crRange = vault.minOracleCrRaw && vault.maxOracleCrRaw
-    ? `${format1e8(vault.minOracleCrRaw, 8)}–${format1e8(vault.maxOracleCrRaw, 8)}`
-    : '—';
+  const buyCap = vault.maxBuyPriceRaw ? `$${format1e8(vault.maxBuyPriceRaw, 8)}` : '—';
   const ttlCap = vault.maxOrderDuration !== null ? `${vault.maxOrderDuration}s` : '—';
   const sellInfo = vault.allowSellOrders
-    ? `允许卖单(底价 $${format1e8(vault.ownerMinSellPriceRaw, 8)})`
+    ? `允许卖单(底价 $${format1e8(vault.minSellPriceRaw, 8)})`
     : '禁止卖单';
-  return `买价≤${buyCap} · 最小折价≥${minDisc} · CR [${crRange}] · TTL≤${ttlCap} · ${sellInfo} · Epoch ${vault.orderEpoch ?? '—'}`;
+  return `静态买价≤${buyCap} · TTL≤${ttlCap} · ${sellInfo} · Epoch ${vault.orderEpoch ?? '—'}`;
 }
 
 export function filterActiveVaultOrders(state: ApyxExecStateView): ApyxCowOrderRecord[] {
@@ -723,19 +812,26 @@ export function filterActiveVaultOrders(state: ApyxExecStateView): ApyxCowOrderR
   );
 }
 
-/** 入金、扩大授权与实盘共享同一组来源及当前权限证据。空 pendingOwner 表示未读到。 */
+/** 入金、扩大授权与实盘共享同一组代码指纹、协议/域及角色核验。 */
 export function vaultFundingBlocker(w: ApyxExecStateView['wallet']): string | null {
   const v = w.vault;
   if (!w.configured || w.mode !== 'vault' || !v || !w.onchain || w.error || w.onchainError) {
     return '尚未核实金库主网状态';
   }
-  if (v.legacy !== false || v.creationVerified !== true) return '金库缺少新版创建证明，仅可进行撤权、暂停或提取等恢复操作';
-  if (v.creationHeight === null || !Number.isSafeInteger(v.creationHeight) || v.creationHeight < 0 || w.onchain.blockNumber < v.creationHeight) return '金库状态尚未覆盖已确认的创建区块';
-  if (v.codeVerified !== true || v.codeHashMismatch !== false || v.error) return '金库合约字节码未通过核验';
+  if (v.codeHashMismatch) return '金库合约代码指纹（keccak256）与录入的 expectedCodeHash 不一致';
+  if (v.codeMissing) return '金库地址未检测到已部署合约代码';
+  if (v.stateReadUnauthorized) return '金库拒绝当前 Operator 读取 getState()（可能已被撤销权限）';
+  if (v.codeVerified !== true || v.error) return v.error ?? '金库合约字节码指纹未通过核验';
+  if (!v.protocolMatches || !v.pairMatches || !v.domainMatches) {
+    return '金库链上协议地址、USDC/apxUSD 币对或自定义 EIP-712 域分隔符与预期不一致';
+  }
   const vaultAddress = w.vaultAddress?.toLowerCase();
   if (!vaultAddress || !isNonZeroEthAddress(vaultAddress) || v.vaultAddress.toLowerCase() !== vaultAddress
     || w.tradingAddress?.toLowerCase() !== vaultAddress || w.onchain.address.toLowerCase() !== vaultAddress || w.onchain.chainId !== 1) {
     return '资金地址与当前主网金库不一致';
+  }
+  if (!w.expectedCodeHash || v.expectedCodeHash.toLowerCase() !== w.expectedCodeHash.toLowerCase()) {
+    return '金库预期代码指纹配置不一致';
   }
   const owner = w.expectedOwner?.toLowerCase();
   const operator = w.operatorAddress?.toLowerCase();
@@ -764,19 +860,12 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
     if (!w.vaultAddress) return '缺少 Vault 金库合约地址';
     if (!w.operatorAddress) return '缺少 Operator 代理热钱包地址';
     const v = w.vault;
-    if (!v) return '尚未读到 ApyxCowVault 合约链上状态';
-    if (v.error) return `读取 ApyxCowVault 状态失败：${v.error}`;
-    if (!v.codeVerified) {
-      return v.codeHashMismatch
-        ? 'Vault 地址合约字节码与 ApyxCowVault 标准产物不一致'
-        : 'Vault 地址未检测到已校验的 ApyxCowVault 合约代码';
-    }
-    if (!v.operatorMatches) return 'ApyxCowVault 链上 operator 与当前 Operator 热钱包不一致';
-    if (!v.ownerSeparationOk) return 'ApyxCowVault 链上 owner 与 operator/vault 地址重合（违反冷热分权）';
+    if (!v) return '尚未读到通用金库合约链上状态';
     const fundingError = vaultFundingBlocker(w);
     if (fundingError) return fundingError;
-    if (v.paused !== false) return 'ApyxCowVault 当前处于链上锁定状态（paused=true），需冷钱包 Owner 执行 unpause';
-    if (v.oracleValid !== true) return '金库预言机状态未核实或已超合约陈旧/界限，Vault 合约将拒签 CoW 订单';
+    if (v.paused !== false) return '金库当前处于链上锁定状态（paused=true），需冷钱包 Owner 执行 unpause';
+    if (v.orderEpoch === null || BigInt(v.orderEpoch) <= 0n) return '金库 orderEpoch 无效（须 > 0）';
+    if (v.maxBuyPriceRaw === null || BigInt(v.maxBuyPriceRaw) <= 0n) return '金库静态买价上限 maxBuyPrice 为 0，当前禁止挂买单';
     if (!w.onchain) return w.onchainError ?? '尚未读到 Vault 与 Operator 主网链上状态';
     if (enabledTiers.length > 0) {
       if (BigInt(w.onchain.usdcBalanceRaw) < minTierUsdcRaw) {
@@ -870,9 +959,11 @@ export function startModeLabel(mode: ApyxExecMode): string {
   return mode === 'live' ? '实盘模式' : '观察模式';
 }
 
-export type VaultEntryTab = 'deploy' | 'bind' | 'eoa';
+export type VaultEntryTab = 'bind' | 'eoa';
 
-/** 在浏览器本地使用加密安全随机源生成新的 secp256k1 私钥（用于专用零提币 Operator 热钱包）。 */
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+/** 在浏览器本地使用加密安全随机源生成新的 secp256k1 私钥（供循环贷等需要零提币 Operator 热钱包的模块复用）。 */
 export function generateRandomEthPrivateKey(
   fillRandom: (bytes: Uint8Array) => Uint8Array = bytes => globalThis.crypto.getRandomValues(bytes),
 ): string {
@@ -884,109 +975,7 @@ export function generateRandomEthPrivateKey(
     const scalar = BigInt(`0x${hex}`);
     if (scalar > 0n && scalar < SECP256K1_N) return `0x${hex}`;
   }
-  throw new Error('生成随机私钥失败，请重试');
-}
-
-export interface VaultStageDraft {
-  expectedOwner: string;
-  operatorPrivateKey: string;
-  rpcUrl: string;
-  guard: VaultGuardDraft;
-}
-
-export function validateVaultStageDraft(
-  draft: VaultStageDraft,
-): { ok: true; payload: { expectedOwner: string; operatorPrivateKey: string; guardConfig: SerializedVaultGuardConfig; rpcUrl?: string } } | { ok: false; error: string } {
-  const owner = draft.expectedOwner.trim();
-  if (!isNonZeroEthAddress(owner)) {
-    return { ok: false, error: '请填写有效的冷钱包 Owner 地址（硬件钱包或 Safe 多签地址，不可为零地址）' };
-  }
-  const pk = draft.operatorPrivateKey.trim();
-  if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(pk)) {
-    return { ok: false, error: 'Operator 代理热私钥须为 64 位十六进制字符串（可点上方「一键生成新热私钥」）' };
-  }
-  const rpc = draft.rpcUrl.trim();
-  if (rpc && !/^https?:\/\/[^\s@]+$/i.test(rpc)) {
-    return { ok: false, error: '以太坊主网 RPC 须为 http(s):// 地址，且不能含内联账号密码' };
-  }
-  const guard = validateVaultGuardDraft(draft.guard);
-  if (!guard.ok) return guard;
-  return {
-    ok: true,
-    payload: {
-      expectedOwner: owner,
-      operatorPrivateKey: pk.startsWith('0x') || pk.startsWith('0X') ? `0x${pk.slice(2)}` : `0x${pk}`,
-      guardConfig: guard.guardConfig,
-      ...(rpc ? { rpcUrl: rpc } : {}),
-    },
-  };
-}
-
-export function guardDraftFromSerialized(cfg: SerializedVaultGuardConfig | null | undefined): VaultGuardDraft {
-  if (!cfg) return { ...DEFAULT_VAULT_GUARD_DRAFT };
-  return {
-    minOracleCr: format1e8(cfg.minOracleCr, 8),
-    maxOracleCr: format1e8(cfg.maxOracleCr, 8),
-    maxOracleStaleSec: String(cfg.maxOracleStaleSec),
-    ownerMaxBuyPrice: format1e8(cfg.ownerMaxBuyPrice, 8),
-    minBuyDiscountBps: String(cfg.minBuyDiscountBps),
-    maxOrderDuration: String(cfg.maxOrderDuration),
-    allowSellOrders: cfg.allowSellOrders,
-    ownerMinSellPrice: format1e8(cfg.ownerMinSellPrice, 8),
-    minSellCrRatioBps: String(cfg.minSellCrRatioBps),
-  };
-}
-
-export function vaultSetupGuardSummary(cfg: SerializedVaultGuardConfig | null | undefined): string {
-  if (!cfg) return '推荐默认护栏：买价 ≤ $0.92 · 折价 ≥ 8% · CR [0.80–1.00] · 默认禁卖单';
-  const buyCap = `$${format1e8(cfg.ownerMaxBuyPrice, 4)}`;
-  const minDisc = `${(cfg.minBuyDiscountBps / 100).toFixed(2).replace(/\.00$/, '')}%`;
-  const crRange = `${format1e8(cfg.minOracleCr, 2)}–${format1e8(cfg.maxOracleCr, 2)}`;
-  const sellText = cfg.allowSellOrders ? `允许卖单（底价 $${format1e8(cfg.ownerMinSellPrice, 4)}）` : '默认禁卖单';
-  return `买价 ≤ ${buyCap} · 折价 ≥ ${minDisc} · CR [${crRange}] · TTL ≤ ${cfg.maxOrderDuration}s · ${sellText}`;
-}
-
-export function vaultDeployBlocker(
-  setup: ApyxVaultSetupView,
-  nowMs: number,
-  liveError: string | null,
-): string | null {
-  if (liveError) return `状态刷新异常（${liveError}），请恢复后再部署`;
-  if (setup.deploy) {
-    const leftMs = VAULT_DEPLOY_REDEPLOY_AFTER_MS - Math.max(0, nowMs - setup.deploy.at);
-    if (leftMs > 0) {
-      const leftSec = Math.ceil(leftMs / 1000);
-      return `部署交易已发出，等待主网确认中（若 ${leftSec} 秒后仍未上链可同 Nonce 加价重发）`;
-    }
-  }
-  if (setup.ethWei === null) {
-    return setup.rpcError ? `主网节点暂不可读：${setup.rpcError}` : '正在读取 Operator 热钱包余额与部署 Gas 估算…';
-  }
-  const bal = BigInt(setup.ethWei);
-  if (bal === 0n) {
-    const need = setup.estDeployFeeWei ? `${formatRawToken(setup.estDeployFeeWei, 18, 5)} ETH` : '少量 ETH';
-    return `Operator 热钱包余额为 0 ETH，请先转入至少约 ${need}（建议多留 0.005 ETH 备用撤单 Gas）`;
-  }
-  if (setup.estDeployFeeWei && bal < BigInt(setup.estDeployFeeWei)) {
-    return `Operator 余额（${formatRawToken(setup.ethWei, 18, 5)} ETH）低于当前预估部署上限（${formatRawToken(setup.estDeployFeeWei, 18, 5)} ETH）`;
-  }
-  return null;
-}
-
-export function vaultDeployConfirmText(setup: ApyxVaultSetupView, guardSummary = vaultSetupGuardSummary(setup.guardConfig)): string {
-  const isRetry = Boolean(setup.deploy);
-  const feeText = setup.estDeployFeeWei ? `约 ${formatRawToken(setup.estDeployFeeWei, 18, 5)} ETH（最坏上限，实际按链上 Gas 结算）` : '按主网实时 Gas 结算';
-  return [
-    isRetry
-      ? '确认在原 Nonce 上加价 25% 重发 ApyxCowVault 部署交易？（合约地址与之前完全一致，不会重复部署两个合约）'
-      : '确认由 Operator 热钱包在以太坊主网一键部署 ApyxCowVault 代理金库合约？',
-    `冷钱包 Owner（资产与授权独占）：${setup.expectedOwner}`,
-    `代理 Operator（仅付 Gas / 签单，零提币权限）：${setup.operatorAddress}`,
-    `链上护栏：${guardSummary}`,
-    `预估部署费用：${feeText}（当前余额 ${formatRawToken(setup.ethWei, 18, 5)} ETH）`,
-    `主网节点：${setup.rpcHost}`,
-    '部署者地址在合约内不具备任何管理特权，部署完成后请由冷钱包向金库转入 USDC 并授权 GPv2VaultRelayer。',
-  ].join('\n');
+  throw new Error('未能生成有效的以太坊私钥，请重试');
 }
 
 export function buildQuickDepositRequest(
@@ -1073,7 +1062,7 @@ export function buildSafeTxBuilderJson(
   if (!reply.to) {
     return {
       ok: false,
-      error: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易，请优先使用「Operator 一键部署」或「浏览器钱包直接部署」',
+      error: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易',
     };
   }
   const safeSlug = reply.action.replace(/[^a-zA-Z0-9_-]/g, '-');
@@ -1082,7 +1071,7 @@ export function buildSafeTxBuilderJson(
     chainId: '1',
     createdAt: options.createdAt ?? Date.now(),
     meta: {
-      name: `ApyxCowVault · ${reply.action}`,
+      name: `Vault · ${reply.action}`,
       description: reply.description,
       txBuilderVersion: '1.16.5',
     },
@@ -1098,7 +1087,7 @@ export function buildSafeTxBuilderJson(
   };
   return {
     ok: true,
-    filename: `apyx-vault-${safeSlug}-safe.json`,
+    filename: `vault-${safeSlug}-safe.json`,
     json: JSON.stringify(payload, null, 2),
   };
 }
@@ -1124,8 +1113,8 @@ export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: stri
   const oc = state.wallet.onchain;
 
   const fundingError = localBlocker ?? vaultFundingBlocker(state.wallet);
-  const contractOk = !fundingError && v?.paused === false;
-  const contractDetail = fundingError ?? (contractOk ? '创建来源、固定字节码与当前角色均已核验' : '金库已锁定或尚未读到暂停状态');
+  const contractOk = !fundingError && v?.paused === false && v?.orderEpoch !== null && BigInt(v.orderEpoch) > 0n;
+  const contractDetail = fundingError ?? (contractOk ? '代码指纹、协议/域分隔符与冷热角色均已核验' : '金库已锁定或尚未读到暂停/代次状态');
 
   const usdcBalRaw = oc ? BigInt(oc.usdcBalanceRaw) : 0n;
   const depositOk = Boolean(oc && usdcBalRaw >= minTierRaw);

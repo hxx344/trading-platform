@@ -56,7 +56,7 @@ export function apyxTradeRequests(
   return {
     operations: [
       'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
-      'vault-emergency-pause', 'vault-invalidate', 'vault-deploy',
+      'vault-emergency-pause', 'vault-invalidate',
       'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-deloop', 'fl-dismiss',
       'fl-vault-deploy', 'fl-emergency-pause', 'fl-reset-reverts',
     ],
@@ -69,7 +69,6 @@ export function apyxTradeRequests(
       `${EXEC_BASE}/wallet/approve`,
       `${EXEC_BASE}/vault/emergency-pause`,
       `${EXEC_BASE}/vault/invalidate-orders`,
-      `${EXEC_BASE}/vault/deploy`,
       UNWIND_RE,
       DISMISS_RE,
       `${FL_BASE}/config`,
@@ -328,44 +327,10 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['action'],
-          ['vaultAddress', 'owner', 'operator', 'guardConfig', 'token', 'amount', 'expectedAllowanceRaw', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei', 'amountEth'],
+          ['vaultAddress', 'guardConfig', 'token', 'amount', 'expectedAllowanceRaw', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei', 'amountEth'],
         );
         return ok(await exec.ownerCalldata(body));
-      }),
-      execRoute('POST', `${EXEC_BASE}/vault/stage`, async (exec, request) => {
-        const body = exactKeys(await request.readJson(), ['operatorPrivateKey', 'expectedOwner'], ['guardConfig', 'rpcUrl']);
-        return ok(await exec.stageVaultDeploy(body));
       }, 25_000),
-      execRoute('POST', `${EXEC_BASE}/vault/deploy`, async (exec, request, sessionId) => {
-        // 同会话可以按原请求完整重放升级前的回执。首次执行须在生命周期队列内核对全部确认字段。
-        const body = exactKeys(await request.readJson(), ['requestId', 'confirmOperator'], ['deploymentDigest', 'setupId', 'expectedDeploymentHash', 'freshDeployment']);
-        if (body.freshDeployment !== undefined && typeof body.freshDeployment !== 'boolean') throw new ContractError(400, 'invalid_confirmation', 'freshDeployment 须为布尔值');
-        return ok(await exec.deployVault({
-          requestId: requireRequestId(body.requestId),
-          confirmOperator: body.confirmOperator,
-          deploymentDigest: body.deploymentDigest,
-          setupId: body.setupId,
-          expectedDeploymentHash: body.expectedDeploymentHash,
-          ...(body.freshDeployment === true ? { freshDeployment: true } : {}),
-        }, sessionId));
-      }, 45_000),
-      execRoute('POST', `${EXEC_BASE}/vault/stage/absent`, async (exec, request) => {
-        const body = exactKeys(await request.readJson(), ['confirmOperator', 'deploymentDigest', 'sender', 'nonce', 'vaultAddress']);
-        return ok(await exec.stagedVaultAbsent(body));
-      }, 25_000),
-      execRoute('POST', `${EXEC_BASE}/vault/stage/adopt`, async (exec, request) => {
-        const body = exactKeys(await request.readJson(), ['setupId', 'vaultAddress', 'confirmOperator', 'creationTxHash'], ['creationSender', 'historical']);
-        if (body.historical !== undefined && typeof body.historical !== 'boolean') throw new ContractError(400, 'invalid_confirmation', 'historical 须为布尔值');
-        return ok(await exec.adoptStagedVault(body));
-      }, 25_000),
-      execRoute('POST', `${EXEC_BASE}/vault/stage/rpc`, async (exec, request) => {
-        const body = exactKeys(await request.readJson(), ['setupId'], ['rpcUrl']);
-        return ok(await exec.updateVaultSetupRpc(body));
-      }, 25_000),
-      execRoute('POST', `${EXEC_BASE}/vault/stage/reset`, async (exec, request) => {
-        const body = exactKeys(await request.readJson(), ['confirm', 'setupId', 'expectedDeploymentHash']);
-        return ok(await exec.resetVaultSetup(body));
-      }),
       execRoute('POST', `${EXEC_BASE}/vault/emergency-pause`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
         return ok(await exec.vaultEmergencyPause({

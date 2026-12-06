@@ -383,6 +383,24 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 2. 停止执行服务 `trading-platform.service` 后，私密归档数据目录中的 `apyx-wallet.json`、`apyx-vault-setup.json`、`apyx-vault-known.json` 及 `apyx-exec.sqlite` 和同名 `-wal`、`-shm` 文件（如存在）。钱包与暂存含热私钥，归档保留原属主和访问权限。旧程序恢复已核清的旧库环境或以空的 Apyx 钱包启动。
 3. 其他功能必须立即回退而 Apyx 仍有在途交易时，在服务停止后将整组 Apyx 执行数据移出活动目录并保留本版发行包，回退期间让旧版的 Apyx 保持无钱包、无实盘。恢复跟踪时先停止旧执行器，用保留的本版及整组原始数据启动唯一执行器，再按原哈希、地址及 nonce 续查。处理完在途和资金后再恢复旧版 Apyx。
 
+### 8.12 通用无特征金库方案 A：去公开合约与字节码、静态护栏与私有合约仓拆分（v0.199.0，R3，回滚版本 v0.198.1）
+
+- **风险定级与变更边界**：**R3（高风险）** — 将 Apyx CoW 链上金库从公开主仓彻底拆出至私有仓库 `hxx344/vault-contracts`（仅含 `CowSignerVault.sol` 与 `MorphoLoopVault.sol`，编译去除 CBOR 元数据、合约内仅存通用无特征接口与自定义 EIP-712 域），主仓 `trading-platform` 保持公开且彻底移除全部 16 个旧 `ApyxCowVault` 源码、字节码、部署向导与创建交易证明文件（`contracts/ApyxCowVault.sol`、`contracts/test/ApyxMocks.sol`、`scripts/apyx-compile.ts`、`scripts/deploy-apyx-vault.ts`、`src/apyx/vault-artifact.ts`、`src/apyx/vault-deploy.ts`、`src/apyx/legacy-deploy.ts`、`src/apyx/legacy-vault-deploy.ts`、`src/apyx/vault-proof.ts`、`web/src/ApyxVaultDeployWizard.tsx`、4 个旧合约/部署单测及 2 个旧字节码 fixture）；同时**完整保留** `v0.197.0` 买单 0 空档临期重叠接力、`v0.197.1` 每档签名前链上重验/浏览器本地构造交易逐字节核对/首页分包/三参 `approveRelayer` CAS 检查，以及 `v0.198.0`/`v0.198.1` 循环贷模块；不升 `APYX_EXEC_SCHEMA_VERSION`（维持 `2`）。
+- **零字节码绑定与 6 元组本地身份固定（`src/apyx/vault-codec.ts`、`src/apyx/wallet.ts`、`web/src/apyx-vault-binding.ts`、`web/src/apyx-vault-intent.ts`）**：
+  - 公开仓库不再内嵌 `CowSignerVault` 合约字节码，仅保留与 `CowSignerVault` 对齐的通用无特征 ABI 编解码与自定义 EIP-712 域计算（`domainName`、`domainVersion`）。
+  - 钱包录入（`POST /api/apyx/exec/wallet/setup`）强制要求提供 `vaultAddress`、`expectedOwner`、`expectedCodeHash`（非空/非零 32 字节 `keccak256(runtimeCode)`）、`domainName` 与 `domainVersion`；前端支持直接粘贴或上传私有仓离线工具导出的无敏感键 `profile.json`（严格拒绝含私钥/助记词字段、超 64 KB 或嵌套超 16 层的 JSON），切档时同步重置 `expectedOwner` 防止串用旧冷钱包地址。
+  - 浏览器 `localStorage`（`tp:apyx:vault-binding:v2`）固化 6 元组 `VaultBinding`（`vaultAddress`、`owner`、`operator`、`expectedCodeHash`、`domainName`、`domainVersion`）；仅恢复模式留空 Operator 保存后仍保留核对卡片供后续补填；移除未核验的金库地址裸复制按钮（入金地址复制统一走经钱包节点复核的 `copyFundingAddress`）；冷钱包签名前，浏览器 `verifyWalletVault` 独立向钱包节点读取 `eth_getCode` 核对 `keccak256(code) === pin.expectedCodeHash`，并以 **`{ from: pin.owner }`** 调用 `getState()` 校验 `COW_MAINNET_DOMAIN_SEPARATOR_HEX`、`USDC(6)/apxUSD(18)`、自定义 EIP-712 域哈希、角色与 `approveRelayer` 当前授权额度，并逐字节校验服务端返回的 `{ to, value, data }`。
+- **两批 5 RPC 同块锁定读取与权限隐私门控（`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`）**：
+  - `CowSignerVault.getState()` 与 `isOrderInvalidated(bytes32)` 仅允许 `owner` 或 `operator` 调用（`onlyOwnerOrOperator`，对外链上查询全部 revert）。
+  - 服务端 `readOnchainVaultWalletState` 拆为两批同块锁定调用（共 5 条 RPC）：第 1 批读 `eth_chainId` 与 Multicall3 8 项公开余额/授权/最新块号，锁定十六进制 `blockTag` 后，第 2 批在同块读 `eth_getTransactionCount(operator, blockTag)`、`eth_getCode(vault, blockTag)` 与 `{ from: operator } getState()`。
+  - `isDeterministicCallRevert` 同时识别节点 `code === 3`、`message` 与 `data` 中的确定性 revert；当 `codeMissing`、`codeHashMismatch` 或 `stateReadUnauthorized`（Operator 已被冷钱包撤权）触发时，先于低 Gas 检查立即 fail-closed 停机并阻断签单。冷钱包端在 `codeVerified === true && stateReadUnauthorized === true` 场景下仍开放撤权/停机/提资/接收所有权（`acceptOwnership` 由钱包节点以 `{ from: pin.owner }` 核实 `onchainPendingOwner` 后直签）等恢复通道；Operator 轮换后的历史已成交孤儿单恢复在 `getState()` 返回确定性 `NotAuthorized` 时自动以冷钱包 `expectedOwner` 回退读取同一规范历史块。
+- **四项静态护栏、代次自动递增、升级库兼容与全路径 L207 磁盘吊销**：
+  - 合约彻底移除链上 Chainlink/APYX 预言机依赖，改由 4 项冷钱包可调静态护栏约束：`maxBuyPriceRaw`（最高买价，1e8）、`minSellPriceRaw`（最低卖价，1e8）、`maxOrderDuration`（最大订单有效期）与 `allowSellOrders`（是否允许卖出）；`pause`、`unpause`、`emergencyPause` 与有效 `setOperator` 均自动递增 `orderEpoch`，`approveRelayer(token, expectedAllowance, amount)` 在非零调额时强制 CAS 核对旧额度（支持链外超 10M 旧额度缩减）。
+  - 执行引擎全部 6 处签名入口统一前置 `requireActiveWalletOnDisk()` 与 `purgeRevokedWalletMemory()`（L207），并修复 `!this.wallet` 停机先于 STRC 冷却、`executeVaultOperatorTx`（含 `insertVaultTx` 落盘）严格遵守 `options.throwOnError`（不中断停机/急停路径）、历史升级库 `apyx_unlocated_deploys` 经 `eth_getTransactionByHash` 无字节码核实解封，以及存在未平 STRC 对冲持仓时拒绝 `resetWallet`。
+- **旧金库退场与回滚基线**：
+  - **旧 `ApyxCowVault` 退场**：已部署的旧版公开金库请在升级前（使用 `v0.198.1`）或直接通过冷钱包/Safe 完成停单、撤权与提资，再从私有仓 `hxx344/vault-contracts` 离线部署新的 `CowSignerVault` 并导入 `profile.json` 绑定；本版不再识别旧版 `ApyxCowVault` 字节码或暂存向导文件。
+  - **软件回滚基线**：**`v0.198.1`**（`049b837e`，`sudo bash install.sh --version v0.198.1`）。本版未升 SQLite schema 版本；若需回退，先停止实盘并核清在途单与对冲仓位，停服务后归档新格式的 `apyx-wallet.json`（含 `expectedCodeHash`/`domainName`/`domainVersion` 字段，旧版严格白名单会拒绝解析），再切回 `v0.198.1` 恢复原有旧库文件或空钱包启动。审查与跨仓实链字节码对拍记录见 [通用无特征金库拆分审查](reviews/2026-12-07-apyx-generic-vault-privacy.md)。
+
 ## 9 apyUSD 单块原子循环贷接针（ApyxFlashLoopVault，v0.198.0，R3，回滚版本 v0.197.1）
 
 在完整保留第 6、8 节既有 `apxUSD` CoW Swap 接针（EOA / `ApyxCowVault`、`apyx-exec.sqlite`、`apyx-wallet.json` 零破坏）的基础上，新增独立的 **`apyUSD` 单块原子循环贷接针**能力：基于以太坊主网冷热分权金库合约 `contracts/ApyxFlashLoopVault.sol`、**ParaSwap V6.2 + Pendle Router V4 + 合约内置 Curve/`apyUSD.deposit()` 零 API 兜底**三路比价路由、WebSocket `newHeads` 低延迟块 `N+1` 触发、多 Builder 私有 Bundle 扇出（Titan / Beaverbuild / Flashbots Relay）与复用的 `oil` Binance `STRCUSDT` 自动对冲。

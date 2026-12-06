@@ -8,6 +8,7 @@ import { AbiCoder, computeAddress, getCreateAddress, keccak256, recoverAddress, 
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
+import { COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
 import {
@@ -29,20 +30,21 @@ import type { FetchLike } from '../src/mev/rpc.ts';
 import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
 import { createApyxStore } from '../src/apyx/store.ts';
-import { VAULT_CREATION_CODE, VAULT_RUNTIME_CODE } from '../src/apyx/vault-artifact.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
+  computeRuntimeCodeHash,
+  computeVaultDomainSeparator,
   encodeBumpOrderEpochCall,
   encodeEmergencyPauseCall,
-  encodeGetVaultStateCall,
-  encodeInvalidateCowOrderCall,
-  encodeInvalidateCowOrdersCall,
+  encodeGetStateCall,
+  encodeInvalidateOrderCall,
+  encodeInvalidateOrdersCall,
   encodeIsValidSignatureCall,
-  encodeVaultDeploymentData,
-} from '../src/apyx/vault-deploy.ts';
+} from '../src/apyx/vault-codec.ts';
 import type { AccountBinding, Instrument, Quote } from '../src/contracts.ts';
 import type { OrderReport, VenueConnector } from '../src/connector.ts';
-import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
+import { hexOf } from '../src/mev/codec.ts';
+import { RpcError, type RpcCall, type RpcClient, type RpcOutcome } from '../src/mev/rpc.ts';
 import { createExecutor } from '../src/executor.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
@@ -313,21 +315,24 @@ const feed = createApyxFeed({
 
 await feed.pollOnce();
 
-// 离线替身 ERC-1271 Vault 合约状态 / CoW / 主网 RPC / Binance 连接器
+// 离线替身通用 ERC-1271 Vault 合约状态 / CoW / 主网 RPC / Binance 连接器（不含任何业务合约字节码）
+const DEV_VAULT_ADDR = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const DEV_OWNER_ADDR = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const DEV_ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 // 离线演示专用固定占位私钥，严禁用于真实链上资产
 const DEV_OPERATOR_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
 const DEV_OPERATOR_ADDR = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
-const DEV_VAULT_ADDR = getCreateAddress({ from: DEV_OPERATOR_ADDR, nonce: 0 }).toLowerCase();
-const DEV_CREATION_HASH = keccak256(Buffer.from('offline-apyx-vault-creation'));
+const DEV_MOCK_RUNTIME_CODE = '0x600160005260206000f3';
+const DEV_EXPECTED_CODE_HASH = computeRuntimeCodeHash(DEV_MOCK_RUNTIME_CODE);
+const DEV_DOMAIN_NAME = 'VaultCore';
+const DEV_DOMAIN_VERSION = '1';
 
-const SEL_GET_VAULT_STATE = encodeGetVaultStateCall();
+const SEL_GET_STATE = encodeGetStateCall();
 const SEL_EMERGENCY_PAUSE = encodeEmergencyPauseCall();
 const SEL_BUMP_EPOCH = encodeBumpOrderEpochCall();
 const DUMMY_UID = '0x' + '11'.repeat(56);
-const SEL_INVALIDATE_ONE = encodeInvalidateCowOrderCall(DUMMY_UID).slice(0, 10);
-const SEL_INVALIDATE_MANY = encodeInvalidateCowOrdersCall([DUMMY_UID]).slice(0, 10);
+const SEL_INVALIDATE_ONE = encodeInvalidateOrderCall(DUMMY_UID).slice(0, 10);
+const SEL_INVALIDATE_MANY = encodeInvalidateOrdersCall([DUMMY_UID]).slice(0, 10);
 const SEL_IS_VALID_SIG = encodeIsValidSignatureCall('0x' + '00'.repeat(32), '0x').slice(0, 10);
 
 const devVaultState = {
@@ -336,27 +341,25 @@ const devVaultState = {
   operator: DEV_OPERATOR_ADDR,
   paused: false,
   orderEpoch: 1n,
-  // 设 ownerMaxBuyPrice = $0.8000，使 -8% 档位（约 $0.8047）直观触发链上护栏拦截，同时 -10% / -12% 正常通过
+  settlement: COW_CONTRACTS.settlement.toLowerCase(),
+  vaultRelayer: COW_CONTRACTS.vaultRelayer.toLowerCase(),
+  quoteToken: APYX_CONTRACTS.usdc.toLowerCase(),
+  baseToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+  quoteDecimals: 6,
+  baseDecimals: 18,
+  // 设 maxBuyPrice = $0.8000，使 -8% 档位（约 $0.8047）直观触发链上静态护栏拦截，同时 -10% / -12% 正常通过
   guard: {
     ...DEFAULT_VAULT_GUARD_CONFIG,
-    ownerMaxBuyPrice: 80_000_000n,
+    maxBuyPrice: 80_000_000n,
   },
+  domainSeparator: hexOf(computeVaultDomainSeparator(DEV_VAULT_ADDR, DEV_DOMAIN_NAME, DEV_DOMAIN_VERSION)).toLowerCase(),
+  cowDomainSeparator: COW_MAINNET_DOMAIN_SEPARATOR_HEX.toLowerCase(),
 };
-const devVaults = new Map<string, typeof devVaultState>();
+const devVaults = new Map<string, typeof devVaultState>([[DEV_VAULT_ADDR, devVaultState]]);
 const invalidatedUids = new Set<string>();
-const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null; to: string | null; nonce: number; input: string }>();
-const accountNonces = new Map<string, number>();
+const txReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null }>();
+const accountNonces = new Map<string, number>([[DEV_OPERATOR_ADDR, 2]]);
 let devBlockNum = 25_000_000;
-const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-block-${numHex}`, 'utf8'));
-if (!values.unconfigured) {
-  devVaults.set(DEV_VAULT_ADDR, devVaultState);
-  accountNonces.set(DEV_OPERATOR_ADDR, 2);
-  const height = `0x${devBlockNum.toString(16)}`;
-  txReceipts.set(DEV_CREATION_HASH, {
-    blockNumber: height, blockHash: blockHashFor(height), from: DEV_OPERATOR_ADDR, contractAddress: DEV_VAULT_ADDR, to: null, nonce: 0,
-    input: encodeVaultDeploymentData(DEV_OWNER_ADDR, DEV_OPERATOR_ADDR, devVaultState.guard),
-  });
-}
 
 const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
@@ -385,6 +388,7 @@ const devCow: CowClient = {
 
 const coder = AbiCoder.defaultAbiCoder();
 const devRpc = (): RpcClient => {
+  const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-block-${numHex}`, 'utf8'));
   const handle = (method: string, params: readonly unknown[]): unknown => {
     const blockSec = Math.floor(Date.now() / 1000);
     if (method === 'eth_chainId') return '0x1';
@@ -397,13 +401,12 @@ const devRpc = (): RpcClient => {
         baseFeePerGas: '0x3b9aca00',
         hash: blockHashFor(numHex),
         parentHash: blockHashFor(`0x${(Number(numHex) - 1).toString(16)}`),
-        transactions: [...txReceipts].filter(([, tx]) => tx.blockNumber === numHex).map(([hash]) => hash),
       };
     }
     if (method === 'eth_getLogs') return [];
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
-      return devVaults.has(addr) ? VAULT_RUNTIME_CODE : '0x';
+      return devVaults.has(addr) ? DEV_MOCK_RUNTIME_CODE : '0x';
     }
     if (method === 'eth_getBalance') {
       const addr = String(params[0] ?? '').toLowerCase();
@@ -415,10 +418,6 @@ const devRpc = (): RpcClient => {
     }
     if (method === 'eth_maxPriorityFeePerGas') return '0x59682f00';
     if (method === 'eth_estimateGas') {
-      const txObj = params[0] as { to?: string | null; data?: string } | undefined;
-      if (txObj && !txObj.to && typeof txObj.data === 'string' && txObj.data.toLowerCase().startsWith(VAULT_CREATION_CODE.toLowerCase())) {
-        return '0x34a200';
-      }
       return '0x15f90';
     }
     if (method === 'eth_sendRawTransaction') {
@@ -427,49 +426,19 @@ const devRpc = (): RpcClient => {
       const txHash = (parsed.hash ?? keccak256(rawTx)).toLowerCase();
       const fromAddr = (parsed.from ?? DEV_OPERATOR_ADDR).toLowerCase();
       const dataHex = (parsed.data ?? '0x').toLowerCase();
-      let contractAddress: string | null = null;
-      if (!parsed.to && dataHex.startsWith(VAULT_CREATION_CODE.toLowerCase())) {
-        const argHex = `0x${dataHex.slice(VAULT_CREATION_CODE.length)}`;
-        const [ownerRaw, operatorRaw, guardRaw] = coder.decode(
-          ['address', 'address', 'tuple(uint256,uint256,uint256,uint256,uint16,uint16,bool,uint256,uint16)'],
-          argHex,
-        );
-        contractAddress = getCreateAddress({ from: fromAddr, nonce: parsed.nonce }).toLowerCase();
-        devVaults.set(contractAddress, {
-          owner: String(ownerRaw).toLowerCase(),
-          pendingOwner: DEV_ZERO_ADDR,
-          operator: String(operatorRaw).toLowerCase(),
-          paused: false,
-          orderEpoch: 1n,
-          guard: {
-            minOracleCr: BigInt(guardRaw[0]),
-            maxOracleCr: BigInt(guardRaw[1]),
-            maxOracleStaleSec: Number(guardRaw[2]),
-            ownerMaxBuyPrice: BigInt(guardRaw[3]),
-            minBuyDiscountBps: Number(guardRaw[4]),
-            maxOrderDuration: Number(guardRaw[5]),
-            allowSellOrders: Boolean(guardRaw[6]),
-            ownerMinSellPrice: BigInt(guardRaw[7]),
-            minSellCrRatioBps: Number(guardRaw[8]),
-          },
-        });
-      } else {
-        const targetVault = devVaults.get((parsed.to ?? '').toLowerCase()) ?? devVaultState;
-        const sel = dataHex.slice(0, 10);
-        if (sel === SEL_EMERGENCY_PAUSE) {
-          if (!targetVault.paused) {
-            targetVault.paused = true;
-            targetVault.orderEpoch += 1n;
-          }
-        } else if (sel === SEL_BUMP_EPOCH) {
-          targetVault.orderEpoch += 1n;
-        } else if (sel === SEL_INVALIDATE_MANY) {
-          const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
-          for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
-        } else if (sel === SEL_INVALIDATE_ONE) {
-          const uid = String(coder.decode(['bytes'], `0x${dataHex.slice(10)}`)[0]);
-          invalidatedUids.add(uid.toLowerCase());
-        }
+      const targetVault = devVaults.get((parsed.to ?? '').toLowerCase()) ?? devVaultState;
+      const sel = dataHex.slice(0, 10);
+      if (sel === SEL_EMERGENCY_PAUSE) {
+        targetVault.paused = true;
+        targetVault.orderEpoch += 1n;
+      } else if (sel === SEL_BUMP_EPOCH) {
+        targetVault.orderEpoch += 1n;
+      } else if (sel === SEL_INVALIDATE_MANY) {
+        const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
+        for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
+      } else if (sel === SEL_INVALIDATE_ONE) {
+        const uid = String(coder.decode(['bytes'], `0x${dataHex.slice(10)}`)[0]);
+        invalidatedUids.add(uid.toLowerCase());
       }
       devBlockNum += 1;
       accountNonces.set(fromAddr, Math.max(accountNonces.get(fromAddr) ?? 0, parsed.nonce + 1));
@@ -478,22 +447,16 @@ const devRpc = (): RpcClient => {
         blockNumber: bHex,
         blockHash: blockHashFor(bHex),
         from: fromAddr,
-        contractAddress,
-        to: parsed.to, nonce: parsed.nonce, input: dataHex,
+        contractAddress: null,
       });
       return txHash;
     }
-    if (method === 'eth_getTransactionReceipt' || method === 'eth_getTransactionByHash') {
+    if (method === 'eth_getTransactionReceipt') {
       const hash = String(params[0] ?? '').toLowerCase();
       const rec = txReceipts.get(hash);
       if (!rec) return null;
-      if (method === 'eth_getTransactionByHash') return {
-        hash, from: rec.from, to: rec.to, chainId: '0x1', value: '0x0', nonce: `0x${rec.nonce.toString(16)}`,
-        input: rec.input, blockNumber: rec.blockNumber, blockHash: rec.blockHash, transactionIndex: '0x0',
-      };
       return {
         transactionHash: hash,
-        to: rec.to, transactionIndex: '0x0',
         from: rec.from,
         status: '0x1',
         blockNumber: rec.blockNumber,
@@ -504,72 +467,81 @@ const devRpc = (): RpcClient => {
       };
     }
     if (method === 'eth_call') {
-      const callObj = params[0] as { to: string; data: string };
+      const callObj = params[0] as { from?: string; to: string; data: string };
       const to = callObj.to.toLowerCase();
+      const from = (callObj.from ?? '').toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
-      if (to === APYX_CONTRACTS.multicall3.toLowerCase()) {
-        const tag = String(params[1] ?? 'latest');
-        const height = tag.startsWith('0x') ? Number(tag) : devBlockNum;
-        if (sel === ABI_SELECTORS.getBlockNumber) return coder.encode(['uint256'], [height]);
-        if (sel === ABI_SELECTORS.getCurrentBlockTimestamp) return coder.encode(['uint256'], [blockSec - (devBlockNum - height) * 12]);
-        if (sel === ABI_SELECTORS.getEthBalance) {
-          const [account] = coder.decode(['address'], `0x${callObj.data.slice(10)}`);
-          return coder.encode(['uint256'], [handle('eth_getBalance', [account, tag])]);
-        }
-        if (sel === ABI_SELECTORS.aggregate3) {
-          const [calls] = coder.decode(['tuple(address target,bool allowFailure,bytes callData)[]'], `0x${callObj.data.slice(10)}`);
-          const results = Array.from(calls as readonly { target: string; allowFailure: boolean; callData: string }[], call => {
-            try {
-              const result = handle('eth_call', [{ to: call.target, data: call.callData }, tag]);
-              if (typeof result !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(result)) throw new Error('离线子调用返回格式无效');
-              return [true, result];
-            } catch (error) {
-              if (!call.allowFailure) throw error;
-              return [false, '0x'];
-            }
-          });
-          return coder.encode(['tuple(bool success,bytes returnData)[]'], [results]);
-        }
-      }
       if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') return blockHashFor(`0x${BigInt(callObj.data).toString(16)}`);
       if (to === '0x0000000000000000000000000000000000000001') {
         const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
         return coder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]);
       }
+      if (to === APYX_CONTRACTS.multicall3.toLowerCase() && sel === ABI_SELECTORS.aggregate3) {
+        const [calls] = coder.decode(['tuple(address target,bool allowFailure,bytes callData)[]'], `0x${callObj.data.slice(10)}`);
+        const out = (calls as { target: string; allowFailure: boolean; callData: string }[]).map(c => {
+          const t = c.target.toLowerCase();
+          const d = c.callData.toLowerCase();
+          const s = d.slice(0, 10);
+          try {
+            if (t === APYX_CONTRACTS.multicall3.toLowerCase()) {
+              if (s === ABI_SELECTORS.getBlockNumber) return { success: true, returnData: coder.encode(['uint256'], [BigInt(devBlockNum)]) };
+              if (s === ABI_SELECTORS.getCurrentBlockTimestamp) return { success: true, returnData: coder.encode(['uint256'], [BigInt(blockSec)]) };
+              if (s === ABI_SELECTORS.getEthBalance) {
+                const [addr] = coder.decode(['address'], `0x${d.slice(10)}`);
+                const wei = devVaults.has(String(addr).toLowerCase()) ? 0n : 150_000_000_000_000_000n;
+                return { success: true, returnData: coder.encode(['uint256'], [wei]) };
+              }
+            }
+            const ret = handle('eth_call', [{ to: t, data: d }]);
+            return { success: true, returnData: typeof ret === 'string' ? ret : '0x' };
+          } catch {
+            return { success: false, returnData: '0x' };
+          }
+        });
+        return coder.encode(['tuple(bool success,bytes returnData)[]'], [out]);
+      }
       const matchedVault = devVaults.get(to);
       if (matchedVault) {
-        if (sel === SEL_GET_VAULT_STATE) {
+        if (sel === SEL_GET_STATE) {
+          const isAuthorized = Boolean(from) && (
+            from === matchedVault.owner.toLowerCase()
+            || (matchedVault.operator.toLowerCase() !== DEV_ZERO_ADDR && from === matchedVault.operator.toLowerCase())
+          );
+          if (!isAuthorized) {
+            throw new RpcError(3, 'execution reverted: Unauthorized', '0x82b42900');
+          }
           const g = matchedVault.guard;
           return coder.encode(
-            ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'bool', 'uint256', 'uint16'],
+            [
+              'address', 'address', 'address', 'bool', 'uint256',
+              'address', 'address', 'address', 'address', 'uint8', 'uint8',
+              'uint256', 'uint256', 'uint16', 'bool',
+              'bytes32', 'bytes32',
+            ],
             [
               matchedVault.owner,
               matchedVault.pendingOwner,
               matchedVault.operator,
               matchedVault.paused,
               matchedVault.orderEpoch,
-              g.minOracleCr,
-              g.maxOracleCr,
-              g.maxOracleStaleSec,
-              g.ownerMaxBuyPrice,
-              g.minBuyDiscountBps,
+              matchedVault.settlement,
+              matchedVault.vaultRelayer,
+              matchedVault.quoteToken,
+              matchedVault.baseToken,
+              matchedVault.quoteDecimals,
+              matchedVault.baseDecimals,
+              g.maxBuyPrice,
+              g.minSellPrice,
               g.maxOrderDuration,
               g.allowSellOrders,
-              g.ownerMinSellPrice,
-              g.minSellCrRatioBps,
+              matchedVault.domainSeparator,
+              matchedVault.cowDomainSeparator,
             ],
           );
         }
         if (sel === SEL_IS_VALID_SIG) {
           return '0x1626ba7e' + '00'.repeat(28);
         }
-      }
-      if (to === APYX_CONTRACTS.crOracle.toLowerCase() && sel === ABI_SELECTORS.latestRoundData) {
-        const roundId = (1n << 64n) | 791n;
-        return coder.encode(
-          ['uint80', 'int256', 'uint256', 'uint256', 'uint80'],
-          [roundId, 88_841_400n, BigInt(blockSec - 120), BigInt(blockSec - 60), roundId],
-        );
       }
       if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === ABI_SELECTORS.balanceOf) {
         return coder.encode(['uint256'], [15_000_000_000n]);
@@ -593,7 +565,16 @@ const devRpc = (): RpcClient => {
   };
   return {
     async request(method, params) { return handle(method, params); },
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> { return calls.map(c => ({ ok: true as const, result: handle(c.method, c.params) })); },
+    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+      return calls.map(c => {
+        try {
+          return { ok: true as const, result: handle(c.method, c.params) };
+        } catch (err) {
+          const rpcErr = err instanceof RpcError ? err : new RpcError(-32000, err instanceof Error ? err.message : 'RPC error', undefined);
+          return { ok: false as const, error: rpcErr };
+        }
+      });
+    },
   };
 };
 
@@ -741,9 +722,11 @@ if (!values.unconfigured) {
   await apyxExec.setupWallet({
     mode: 'vault',
     vaultAddress: DEV_VAULT_ADDR,
+    expectedCodeHash: DEV_EXPECTED_CODE_HASH,
+    domainName: DEV_DOMAIN_NAME,
+    domainVersion: DEV_DOMAIN_VERSION,
     operatorPrivateKey: DEV_OPERATOR_PK,
     expectedOwner: DEV_OWNER_ADDR,
-    creationTxHash: DEV_CREATION_HASH,
   });
   await apyxExec.recoverOnBoot(new AbortController().signal);
 }
@@ -1417,10 +1400,24 @@ for (let i = 0; i < 40 && !link; i++) {
 }
 process.stdout.write(`登录并打开 Apyx 监控页：${link}#/apyx\n`);
 process.stdout.write(`打开 apyUSD 单块循环贷页签：${link}#/apyx/flash-loop\n`);
+const sampleProfile = JSON.stringify({
+  schemaVersion: 1,
+  contractType: 'CowSignerVault',
+  chainId: 1,
+  vaultAddress: DEV_VAULT_ADDR,
+  expectedCodeHash: DEV_EXPECTED_CODE_HASH,
+  domainName: DEV_DOMAIN_NAME,
+  domainVersion: DEV_DOMAIN_VERSION,
+  owner: DEV_OWNER_ADDR,
+  operator: DEV_OPERATOR_ADDR,
+  quoteToken: APYX_CONTRACTS.usdc.toLowerCase(),
+  baseToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+});
 if (!values.unconfigured) {
-  process.stdout.write(`已预配置离线 CoW Vault：${DEV_VAULT_ADDR}（Owner ${DEV_OWNER_ADDR} / Operator ${DEV_OPERATOR_ADDR}）\n`);
+  process.stdout.write(`已预配置离线通用 CoW Vault 金库：${DEV_VAULT_ADDR}（Owner ${DEV_OWNER_ADDR} / Operator ${DEV_OPERATOR_ADDR} / 域 ${DEV_DOMAIN_NAME} v${DEV_DOMAIN_VERSION}）\n`);
   process.stdout.write(`已预配置离线循环贷 Vault：${DEV_FL_VAULT_ADDR}（Owner ${DEV_FL_OWNER_ADDR} / Operator ${DEV_FL_OPERATOR_ADDR}）\n`);
 }
+process.stdout.write(`示例 profile.json：${sampleProfile}\n`);
 
 const stop = () => {
   void run.shutdown('signal').finally(() => {

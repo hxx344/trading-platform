@@ -8,7 +8,7 @@
 import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
 import { bytesOf, callData, concatBytes, hexOf, isAddress, lower } from '../mev/codec.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
-import { encodeVaultEip1271Signature, signVaultOrderApproval } from './vault-deploy.ts';
+import { encodeVaultEip1271Signature, signVaultOrderApproval } from './vault-codec.ts';
 
 const utf8 = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'utf8'));
 
@@ -327,10 +327,10 @@ export function signCowOrder(
 }
 
 /**
- * 为 ApyxCowVault 签发 ERC-1271 CoW 限价单：
+ * 为通用冷热分权 ERC-1271 金库签发 CoW 限价单：
  * - from / receiver / orderUid.owner 均为金库合约地址；
- * - operator 私钥仅签署金库域隔离的 VaultOrderApproval(orderDigest, epoch)；
- * - 完整 signature = abi.encode(GPv2OrderData, epoch, operatorSig)，透传给金库 isValidSignature。
+ * - operator 私钥仅签署金库自定义域隔离的 VaultOrderApproval(orderDigest, epoch)；
+ * - 完整 signature = abi.encode(OrderData, epoch, operatorSig)，透传给金库 isValidSignature。
  */
 export function signVaultCowOrder(
   params: CowOrderParams,
@@ -338,6 +338,8 @@ export function signVaultCowOrder(
     vaultAddress: string;
     operatorPrivateKey: string;
     orderEpoch: bigint;
+    domainName: string;
+    domainVersion: string;
     nowSec?: number;
   },
 ): SignedCowOrder {
@@ -363,6 +365,8 @@ export function signVaultCowOrder(
     digestHex,
     options.orderEpoch,
     options.operatorPrivateKey,
+    options.domainName,
+    options.domainVersion,
     ETH_MAINNET_CHAIN_ID,
   );
   const signature = encodeVaultEip1271Signature({

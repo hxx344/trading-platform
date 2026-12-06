@@ -524,43 +524,21 @@ export function sanitizeExecError(error: unknown, maxLen = 200): string {
   return cleaned.slice(0, maxLen) || '未知错误';
 }
 
-/** Vault 链上价格硬护栏纯 BigInt 交叉相乘校对，严守 L208，与 ApyxCowVault.sol 逐比特同口径。 */
-export function computeVaultEffectiveMaxBuy1e8(
-  cr1e8: bigint,
-  minBuyDiscountBps: number,
-  ownerMaxBuyPrice1e8: bigint,
-): bigint {
-  if (cr1e8 <= 0n || ownerMaxBuyPrice1e8 <= 0n || minBuyDiscountBps < 0 || minBuyDiscountBps > 10_000) return 0n;
-  const oracleBuyCap = (cr1e8 * BigInt(10_000 - minBuyDiscountBps)) / 10_000n;
-  return oracleBuyCap < ownerMaxBuyPrice1e8 ? oracleBuyCap : ownerMaxBuyPrice1e8;
-}
-
-export function computeVaultEffectiveMinSell1e8(
-  cr1e8: bigint,
-  minSellCrRatioBps: number,
-  ownerMinSellPrice1e8: bigint,
-): bigint {
-  if (cr1e8 <= 0n || ownerMinSellPrice1e8 <= 0n || minSellCrRatioBps < 0) return 0n;
-  const oracleSellFloor = minSellCrRatioBps === 0
-    ? 0n
-    : (cr1e8 * BigInt(minSellCrRatioBps) + 9_999n) / 10_000n;
-  return oracleSellFloor > ownerMinSellPrice1e8 ? oracleSellFloor : ownerMinSellPrice1e8;
-}
-
+/** 通用金库链上静态价格硬护栏纯 BigInt 交叉相乘校对（严守 L208，与 CowSignerVault 逐比特同口径）。 */
 export function vaultBuyOrderSatisfiesGuard(
   sellUsdcRaw: bigint,
   buyApxRaw: bigint,
-  effectiveMaxBuy1e8: bigint,
+  maxBuyPrice1e8: bigint,
 ): boolean {
-  return effectiveMaxBuy1e8 > 0n && sellUsdcRaw > 0n && buyApxRaw > 0n && sellUsdcRaw * 10n ** 20n <= buyApxRaw * effectiveMaxBuy1e8;
+  return maxBuyPrice1e8 > 0n && sellUsdcRaw > 0n && buyApxRaw > 0n && sellUsdcRaw * 10n ** 20n <= buyApxRaw * maxBuyPrice1e8;
 }
 
 export function vaultSellOrderSatisfiesGuard(
   sellApxRaw: bigint,
   buyUsdcRaw: bigint,
-  effectiveMinSell1e8: bigint,
+  minSellPrice1e8: bigint,
 ): boolean {
-  return effectiveMinSell1e8 > 0n && sellApxRaw > 0n && buyUsdcRaw > 0n && buyUsdcRaw * 10n ** 20n >= sellApxRaw * effectiveMinSell1e8;
+  return minSellPrice1e8 > 0n && sellApxRaw > 0n && buyUsdcRaw > 0n && buyUsdcRaw * 10n ** 20n >= sellApxRaw * minSellPrice1e8;
 }
 
 export type ApyxWalletMode = 'eoa' | 'vault';

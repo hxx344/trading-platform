@@ -48,3 +48,34 @@ Windows 10.0.22631，Intel Core i5-14600KF，Node 24.22.1，SQLite 3.53.4。以�
 $env:GOLDOIL_SCALE_FULL = '1'
 node --test test/goldoil-scale.test.ts
 ```
+
+## 验证与回退
+
+核心差异固定在 `e9ab93b1..cc3e71fb`。作者在 Windows 原生 PowerShell、独立临时数据库及替身 HTTP / WebSocket 上验证。测试涉及网络时，只允许回环 HTTP 和本机 IPC。后端 `pnpm exec tsc -p tsconfig.json --pretty false` 通过。
+
+第一组 198 项通过。以名称略过 `monitor.test.ts` 中 2 项需要 Linux 服务进程的测试。
+
+```powershell
+node --test --test-concurrency=2 --test-skip-pattern='服务进程' test/monitor.test.ts test/asset-shared-reads.test.ts test/asset-sources-hyperliquid.test.ts test/monitor-shared-reads.test.ts test/market-monitor.test.ts test/monitor-goldoil.test.ts test/monitor-perpetual-funding.test.ts test/monitor-perpetual-price.test.ts test/fundingbook-engine.test.ts test/perpetual/funding-reader.test.mjs test/perpetual/funding-cex.test.mjs test/perpetual/price-reader.test.mjs test/perpetual/funding-history.test.mjs
+```
+
+第二组 121 项通过，包含三档规模的常规 5 次采样，及原油/海力士的四种服务启动场景。略过一项需要 Linux 账户进程锁的 OKX 服务测试。
+
+```powershell
+node --test --test-concurrency=1 --test-skip-pattern='服务启动（OKX 账户）' test/oil-pushed.test.ts test/dual-leg-market-reader.test.ts test/hynix.test.ts test/goldoil.test.ts test/goldoil-instruments.test.ts test/live-binance.test.ts test/live-bybit.test.ts test/live-okx.test.ts test/news-feed.test.ts test/market-funding-ranking.test.ts test/goldoil-scale.test.ts
+```
+
+下列定向检查分别通过 2、2、1、4 项。前两行含对已运行用例的复查及一个新增的同名合约换代用例，计数不与上两组简单相加。
+
+```powershell
+node --test --test-name-pattern='Binance 已返回|单腿失败只标出' test/monitor.test.ts
+node --test --test-name-pattern='资金费组合直连采集器|在途历史读跨过同名合约' test/market-monitor.test.ts
+node --test --test-name-pattern='资金费组合通过真实模块' test/mcp-readonly.test.ts
+node --test --test-name-pattern='STRC 行情优先|STRC 缺 mark|行情监控的资金费新鲜|外所盘口点差新鲜度' test/apyx.test.ts test/native-spread-funding.test.ts test/var-screener.test.ts
+```
+
+固定代码之外分别做了七次临时故障注入。#61 的三种错误接线均使本机与 IPC 的推送断言失败。#103 分别移除价格时效判断、运行/目录检查、调用方中止信号、采集器停服信号，四次都触发直连接线用例的断言失败。每次均按原字节恢复，没有把变体提交。
+
+作者自查的 P1 包括专用商品在错误基础资产下仍接受规格、部分盘口连接已断但报价仍被组合采用、以及重置或改参数后迟到历史可能推进成功覆盖。对应修复分别位于 `src/live/{binance,bybit}.ts`、`src/monitor/perpetual.ts`、`src/fundingbook/engine.ts`。P2 包括原油读取取消延迟、金油目录生命周期、同主机并发历史请求挤在一起、公共报价查询的准入与上述回归缺口。独立审查和统一 CI 由协调会话收口。
+
+回退版本为 v0.194.0。数据库、配置与任务格式兼容，可直接按原版本恢复。回退会恢复较宽松的商品规格检查和此前的读取时序，已有历史中的未知成交须继续保留。真实场所、真实账户账单、Linux 实机、浏览器及部署未运行。

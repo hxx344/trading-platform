@@ -17,6 +17,8 @@ export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   // Exchange accounts: ids, uids (Gate `user_id`, CrossEx `accountUid`), the ***last4 forms (`account`, `mainAccountId`).
   // An object under one of these names (CrossEx `live.account`) is walked like any other.
   'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
+  // Hyperliquid accepts a 16-byte client order reference in fills and order probes.
+  'cloid',
   // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, Ondo `hint`), monitor login, RPC host, URLs.
   'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'url',
 ]);
@@ -42,7 +44,7 @@ export function aliasOf(key: Buffer, kind: AliasKind, original: string): string 
 
 export interface Redactor {
   /** A copy of `value` with the identifiers replaced; plain JSON data only (what the routes answer). */
-  (value: unknown): unknown;
+  (value: unknown, path?: string): unknown;
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
@@ -50,6 +52,14 @@ const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
+
+// Gate repeats exchange identifiers under different keys in trades, ledger entries, external orders and their raw
+// receipts. Local execution IDs and list cursors are still usable by a reader.
+function crossexReference(name: string, container: string, row: object): boolean {
+  if (['orderId', 'order_id', 'transaction_id', 'business_id', 'clientText'].includes(name)) return true;
+  if (name === 'id') return container === 'accountBook' || (container === 'orders' && 'external' in row && row.external === true);
+  return name === 'text' && ['recentTrades', 'orders', 'legs', 'raw'].includes(container);
+}
 
 /** `seen` receives each alias with its original, for the page's lookup. */
 export function createRedactor(key: Buffer, seen: (alias: string, original: string) => void = () => {}): Redactor {
@@ -62,7 +72,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     .replace(HEX_RUN, run => alias(run.length === 42 ? 'addr' : 'tx', run))
     .replace(MASKED_ID, masked => alias('acct', masked))
     .replace(NAMED_NUMBER, (_, word: string, gap: string, digits: string) => `${word}${gap}${alias('acct', digits)}`);
-  const whole = (value: unknown, name: string): unknown => {
+  const whole = (value: unknown, name: string, path: string, numericId = NUMERIC_ID.test(fieldKey(name))): unknown => {
     if (typeof value === 'string') {
       if (value === '') return value;
       if (fieldKey(name) === 'account' && SCALP_ACCOUNT_ENUMS.has(value)) return value;
@@ -70,18 +80,18 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
       if (/^0x[0-9a-fA-F]{40,}$/.test(value)) return text(value);
       return alias('acct', value);
     }
-    if (typeof value === 'number' || typeof value === 'bigint') return NUMERIC_ID.test(fieldKey(name)) ? alias('acct', String(value)) : value;
-    if (Array.isArray(value)) return value.map(item => whole(item, name));
-    if (value !== null && typeof value === 'object') return walk(value);
+    if (typeof value === 'number' || typeof value === 'bigint') return numericId ? alias('acct', String(value)) : value;
+    if (Array.isArray(value)) return value.map(item => whole(item, name, path, numericId));
+    if (value !== null && typeof value === 'object') return walk(value, path, name);
     return value;
   };
-  const walk = (value: unknown): unknown => {
+  const walk = (value: unknown, path = '', container = ''): unknown => {
     if (typeof value === 'string') return text(value);
-    if (Array.isArray(value)) return value.map(walk);
+    if (Array.isArray(value)) return value.map(item => walk(item, path, container));
     if (value === null || typeof value !== 'object') return value;
     // toJSON (a Date) gives the value JSON.stringify would write.
     const plain = typeof (value as { toJSON?: unknown }).toJSON === 'function' ? (value as { toJSON(): unknown }).toJSON() : value;
-    if (plain !== value) return walk(plain);
+    if (plain !== value) return walk(plain, path, container);
     const out: Record<string, unknown> = {};
     for (const [name, field] of Object.entries(value)) {
       // Only diagnostics contain transport details. Structured data such as a news link retains its API contract.
@@ -92,7 +102,17 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
         : isDiagList
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
-      out[text(name)] = identifierField(name) ? whole(cleaned, name) : walk(cleaned);
+      if ((path === '/api/crossex/state' && crossexReference(name, container, value))
+        || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))) {
+        out[text(name)] = whole(field, name, path, true);
+      } else if (path === '/api/varlighter/accounts' && (container === 'trades' || container === 'funding') && name === 'id' && typeof field === 'string') {
+        // accounts.ts uses venue:<exchange id> or venue-f:<exchange id> when an upstream ID exists.
+        // The fallback keys also contain time/price/symbol segments and already mask embedded hashes by value.
+        const direct = /^((?:entropy|entropy_scalp|xyz|lighter|rh)(?:-f)?):([^:]+)$/.exec(field);
+        out.id = direct ? `${direct[1]}:${whole(direct[2], name, path)}` : text(field);
+      } else {
+        out[text(name)] = identifierField(name) ? whole(cleaned, name, path) : walk(cleaned, path, name);
+      }
     }
     return out;
   };

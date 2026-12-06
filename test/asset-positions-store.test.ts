@@ -29,6 +29,7 @@ import type { HubPositions, Position, PositionCycle } from '../src/asset/positio
 import type { HubFills, ReadFill } from '../src/asset/fills-types.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
+import { moduleReader } from './module-read-fixture.ts';
 
 const NOW = Date.parse('2026-11-10T04:00:00Z');
 const KEY = 'binance-key-B1N4', SECRET = 'binance-secret-0001';
@@ -88,6 +89,57 @@ async function idle(store: AssetStore, rounds = 20) { for (let i = 0; i < rounds
 
 const okx = { exchange: 'okx', apiKey: 'okx-fixture', apiSecret: 'secret-fixture', passphrase: 'phrase-fixture' };
 const okxSources = { ...sources, syncOkx: async () => ({ total: 10, details: [], updatedAt: new Date(NOW).toISOString() }) };
+
+test('资产持仓令牌只触发许可的 OKX 读取，冷刷共享一次，热读和拒绝不增加请求', { timeout: 10_000 }, async t => {
+  const calls: string[] = [], started = deferred(), resume = deferred(), symbol = 'BTC-USDT-SWAP', original = 'fixture-okx-position-731';
+  const fetcher: typeof fetch = async (input, init) => {
+    const u = new URL(String(input));
+    const key = (init?.method ?? 'GET') + ' ' + u.pathname + (u.searchParams.has('instType') ? ' ' + u.searchParams.get('instType') : '');
+    calls.push(key);
+    const answer = (data: unknown[]) => Response.json({ code: '0', data });
+    switch (key) {
+      case 'GET /api/v5/account/config': return answer([{ perm: 'read_only' }]);
+      case 'GET /api/v5/account/positions FUTURES': return answer([]);
+      case 'GET /api/v5/account/positions SWAP':
+        started.resolve(); await resume.promise;
+        return answer([{ instId: symbol, instType: 'SWAP', pos: '-3', posSide: 'net', posId: original, mgnMode: 'cross', avgPx: '70500', markPx: '71000', uTime: String(NOW) }]);
+      case 'GET /api/v5/public/instruments SWAP':
+        return answer([{ instId: symbol, instType: 'SWAP', uly: 'BTC-USDT', settleCcy: 'USDT', ctVal: '0.01', ctMult: '1', ctValCcy: 'BTC' }]);
+      default: throw new Error('unexpected fixture request ' + key);
+    }
+  };
+  const w = world(t, { sources: okxSources, fetch: fetcher, positions: { fetcher, cycle: null } });
+  await w.store.connect(okx);
+  const r = await moduleReader(t, { asset: w.store }, ['portfolio']);
+  const path = '/api/asset/positions?exchange=okx', pub = r.issue(['public']);
+  calls.length = 0;
+  assert.equal((await r.read(path, pub)).status, 403);
+  assert.deepEqual(calls, []);
+  const cold = r.read(path);
+  try {
+    await started.promise;
+    assert.equal((await r.read(path + '&wait=0')).status, 200);
+  } finally { resume.resolve(); }
+  const res = await cold;
+  assert.equal(res.status, 200);
+  const projection = await res.json() as HubPositions;
+  const scope = scopeOf(projection, 'okx', 'SWAP');
+  assert.equal(scope.positions[0]?.quantity, '3');
+  assert.equal(scope.positions[0]?.symbol, symbol);
+  const page = await (await r.page(path)).json() as HubPositions;
+  assert.ok(scopeOf(page, 'okx', 'SWAP').positions[0]!.id);
+  assert.ok(!Object.hasOwn(scope.positions[0]!, 'id'));
+  assert.ok(!JSON.stringify(projection).includes(okx.apiKey));
+  const expected = ['GET /api/v5/account/config', 'GET /api/v5/account/positions SWAP', 'GET /api/v5/account/positions FUTURES', 'GET /api/v5/public/instruments SWAP'].sort();
+  assert.deepEqual([...calls].sort(), expected);
+  const rows = w.positionRows();
+  const tool = await r.tool<{ exchanges: unknown[] }>('asset_positions', { exchange: 'okx' });
+  assert.ok(tool.exchanges.length > 0);
+  r.revoke();
+  assert.equal((await r.read(path)).status, 401);
+  assert.deepEqual([...calls].sort(), expected);
+  assert.deepEqual(w.positionRows(), rows);
+});
 
 test('持仓和两个成交市场共享一次 SWAP 读取，入出场与覆盖区间使用原查询起止时间', async t => {
   const started = deferred(), release = deferred(), ends = new Map<string, number>();

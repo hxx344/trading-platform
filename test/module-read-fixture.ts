@@ -9,6 +9,15 @@ import { handle, OUTPUT_MAX_BYTES, platformGet } from '../tools/mcp/readonly.ts'
 import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
+/** The page must really contain each independent fixture marker before its absence on a token read is evidence. */
+export function assertMasked(page: unknown, tokenView: unknown, originals: readonly string[]): void {
+  const full = JSON.stringify(page), masked = JSON.stringify(tokenView);
+  for (const original of originals) {
+    assert.ok(full.includes(original), `fixture missing from page: ${original}`);
+    assert.ok(!masked.includes(original), `fixture visible in token view: ${original}`);
+  }
+}
+
 export async function mcpRead<T>(base: string, token: string, name: string, args: object): Promise<T> {
   const reply = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
     platformGet({ base: new URL(base), token })) as { result: { isError?: boolean; content: { text: string }[] } };
@@ -22,7 +31,7 @@ export async function mcpRead<T>(base: string, token: string, name: string, args
 export async function moduleReader(t: TestContext, views: ServiceViews, scopes: ReadScope[]) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-module-read-'));
   const h = createHarness(), tokens = createReadTokens({ dir, log() {} });
-  const { token } = tokens.generate({ name: 'fixture', scopes });
+  const { token, id } = tokens.generate({ name: 'fixture', scopes });
   const server = createExecutorServer({ executor: h.ex, views, accessToken: 'fixture-page-access', session: 'fixture-page-session', readTokens: tokens, log() {} });
   t.after(async () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -34,9 +43,10 @@ export async function moduleReader(t: TestContext, views: ServiceViews, scopes: 
   const login = await fetch(base + '/login?token=fixture-page-access', { redirect: 'manual' });
   const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
   return {
-    base, token,
+    base, token, revoke: () => tokens.revoke(id),
+    issue: (otherScopes: ReadScope[]) => tokens.generate({ name: 'scope fixture', scopes: otherScopes }).token,
     page: (path: string) => fetch(base + path, { headers: { cookie } }),
-    read: (path: string) => fetch(base + path, { headers: { authorization: `Bearer ${token}` } }),
+    read: (path: string, bearer = token, headers: Record<string, string> = {}) => fetch(base + path, { headers: { ...headers, authorization: `Bearer ${bearer}` } }),
     tool: <T>(name: string, args: object) => mcpRead<T>(base, token, name, args),
   };
 }

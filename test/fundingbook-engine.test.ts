@@ -179,9 +179,9 @@ test('回补完成后规划一轮并记入模拟盘：在 Lighter 做空 BTC，�
   assert.deepEqual(engine.views.round(round.id), round);
 });
 
-test('资金费组合的真实规划经只读 HTTP 与 MCP 保留轮次、金额和可钻取的历史', async t => {
+for (const missing of [false, true]) test('资金费组合的真实规划经只读 HTTP 与 MCP 保留轮次、金额和可钻取的历史' + (missing ? '（一所缺失）' : ''), async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-read-fundingbook-')), now = () => START;
-  const market = fakeMarket(now);
+  const market = fakeMarket(now, { fail: venue => missing && venue === 'lighter' });
   const manager = openFundingBook(dir, () => market.source, { now }, { log() {} });
   t.after(() => { manager.close(); rmSync(dir, { recursive: true, force: true }); });
   const p = await moduleReader(t, { fundingbook: manager.views }, ['portfolio']);
@@ -201,6 +201,7 @@ test('资金费组合的真实规划经只读 HTTP 与 MCP 保留轮次、金额
       const { id, capital } = page.rounds[0]!;
       assert.ok(id > 0 && capital > 0);
       const state = await p.tool<StateView>('module_state', { module: 'fundingbook', view: 'state' });
+      assert.equal(state.collect.errors.some(text => text.includes('lighter')), missing);
       assert.equal(state.rounds[0]!.id, id);
       const round = await p.tool<RoundView>('module_state', { module: 'fundingbook', view: 'round', roundId: id });
       assert.equal(round.id, id);

@@ -28,7 +28,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function makeFakeDeribitFetch(nowFn: () => number, overrides: { btcDvol?: number; ethDvol?: number; btcPrev24h?: number; farIv?: number; frontIv?: number; failPath?: string } = {}) {
+function makeFakeDeribitFetch(nowFn: () => number, overrides: { btcDvol?: number; ethDvol?: number; btcPrev24h?: number; farIv?: number; frontIv?: number; failPath?: string; dailyDays?: number } = {}) {
   const calls: string[] = [];
   const fetchImpl = async (url: string): Promise<Response> => {
     const u = new URL(url);
@@ -48,9 +48,10 @@ function makeFakeDeribitFetch(nowFn: () => number, overrides: { btcDvol?: number
       const res = u.searchParams.get('resolution');
       if (res === '1D') {
         const dayFloor = Math.floor(now / DAY_MS) * DAY_MS;
-        const data = Array.from({ length: 365 }, (_, i) => {
-          const val = i === 364 ? dvolNow : 42 + (i % 45);
-          return [dayFloor - (364 - i) * DAY_MS, val, val + 2, val - 2, val];
+        const days = overrides.dailyDays ?? 365;
+        const data = Array.from({ length: days }, (_, i) => {
+          const val = i === days - 1 ? dvolNow : 42 + (i % 45);
+          return [dayFloor - (days - 1 - i) * DAY_MS, val, val + 2, val - 2, val];
         });
         return jsonResponse({ jsonrpc: '2.0', usOut: now * 1000, result: { data, continuation: null } });
       }
@@ -410,7 +411,7 @@ test('service/options-iv：旧版行情服务返回 404 时优雅提示降级，
 test('HTTP 与隔离边界：无 Bybit 期权或 Bybit 503 时 /api/options/iv 仍 200，只读令牌仅放行公开 /api/options/iv', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-iv-http-'));
   let clock = Date.UTC(2026, 11, 5, 12, 0, 0);
-  const { fetchImpl, calls } = makeFakeDeribitFetch(() => clock);
+  const { fetchImpl, calls } = makeFakeDeribitFetch(() => clock, { dailyDays: 10 });
   const store = openStore(join(dir, 'exec.sqlite'));
   const readTokens = createReadTokens({ dir });
   const ivService = createOptionsIvService({ dir, options: { fetchImpl, now: () => clock }, log: () => undefined });
@@ -493,6 +494,9 @@ test('HTTP 与隔离边界：无 Bybit 期权或 Bybit 503 时 /api/options/iv �
     const toolView = await mcpRead<typeof observed>(base, pub.token, 'module_state', { module: 'options', view: 'iv', currency: 'BTC', ivWindow: '90d' });
     assert.equal(observed.detail.stale, true);
     assert.equal(toolView.detail.stale, true);
+    assert.equal(toolView.detail.stats.d365.complete, false);
+    assert.equal(toolView.detail.stats.d365.sampleDays, observed.detail.stats.d365.sampleDays);
+    assert.ok(toolView.detail.regime.reasons.some(reason => reason.includes('样本不足')));
     assert.equal(toolView.detail.dvol, ivBody.detail.dvol);
     assert.equal(toolView.selectedCurrency, 'BTC');
     assert.equal((await fetch(`${base}/api/options/iv?currency=ETH&window=30d`, { headers: auth })).status, 200);

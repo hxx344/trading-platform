@@ -1152,7 +1152,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
 
 test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-engine-'));
-  const clock = Date.UTC(2026, 11, 1, 16, 0);
+  let clock = Date.UTC(2026, 11, 1, 16, 0), transportCalls = 0;
   const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
   store.setState(SETTINGS_KEY, {
     revision: 1,
@@ -1164,8 +1164,8 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     auto: [],
   }, clock);
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] }, clock);
-  store.addSamples(Array.from({ length: 16 }, (_, i) => {
-    const t = clock - (16 - i) * 60_000;
+  store.addSamples(Array.from({ length: 80 }, (_, i) => {
+    const t = clock - (80 - i) * 60_000;
     return {
       symbol: 'xyz:NVDA|entropy:NVDA',
       t,
@@ -1187,6 +1187,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
   store.close();
 
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    transportCalls++;
     const url = String(input instanceof Request ? input.url : input);
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
     if (url.includes('variational.io')) {
@@ -1207,7 +1208,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     }
     return Response.json({});
   };
-  const fakeSock = () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
+  const fakeSock = () => { transportCalls++; return { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }; };
   const holder = openVarLighter(dir, { now: () => clock, fetchImpl: fetchImpl as typeof fetch, connect: fakeSock as never }, () => {});
   let p: Awaited<ReturnType<typeof platform>> | undefined;
   try {
@@ -1219,6 +1220,8 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     await holder.engine.refreshCatalog(ac.signal, 'xyz');
     p = await platform(['portfolio'], localDexForward(varLighterViews(holder), () => {}));
     const get = platformGet({ base: new URL(p.base), token: p.token });
+    const callsBefore = transportCalls;
+    assert.ok(callsBefore > 0);
 
     const arbRes = await call(get, 'varlighter', { view: 'arb' });
     assert.equal(arbRes.result?.isError, undefined, arbRes.result?.content[0]?.text);
@@ -1228,10 +1231,29 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
 
     const histRes = await call(get, 'varlighter', { view: 'arb_history', symbol: 'xyz:NVDA|entropy:NVDA', hours: 4, points: 10 });
     assert.equal(histRes.result?.isError, undefined, histRes.result?.content[0]?.text);
-    const hist = JSON.parse(histRes.result!.content[0]!.text) as { symbol: string; hours: number; points: unknown[] };
+    const hist = JSON.parse(histRes.result!.content[0]!.text) as { symbol: string; hours: number; sampleCount: number; points: unknown[] };
     assert.equal(hist.symbol, 'xyz:NVDA|entropy:NVDA');
     assert.equal(hist.hours, 4);
-    assert.ok(Array.isArray(hist.points));
+    assert.ok(hist.points.length > 0 && hist.sampleCount > 0);
+    const historyPath = '/api/varlighter/arb/history?symbol=' + encodeURIComponent(hist.symbol) + '&hours=4&points=10';
+    const publicKey = await fetch(p.base + '/api/read-token/generate', { method: 'POST', headers: { cookie: p.cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ name: 'public', scopes: ['public'] }) });
+    const publicToken = (await publicKey.json() as { token: string }).token;
+    const readHistory = (token = p!.token, path = historyPath) => fetch(p!.base + path, { headers: { authorization: 'Bearer ' + token, 'accept-encoding': 'gzip' } });
+    assert.equal((await readHistory(publicToken)).status, 403);
+    assert.equal((await readHistory(publicToken, '/api/varlighter/arb')).status, 403);
+    assert.equal((await readHistory(p.token, historyPath.replace('points=10', 'points=361'))).status, 400);
+    const added = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+    try {
+      const last = added.samples(hist.symbol, clock - 4 * 3600_000, clock).at(-1)!;
+      added.addSamples([{ ...last, t: clock, receivedAt: clock, decisionAt: clock }]);
+    } finally { added.close(); }
+    const cached = await readHistory();
+    assert.equal(cached.status, 200);
+    assert.equal(cached.headers.get('content-encoding'), 'gzip');
+    assert.equal((await cached.json() as typeof hist).sampleCount, hist.sampleCount);
+    clock += 61_000;
+    const fresh = await (await readHistory()).json() as typeof hist;
+    assert.equal(fresh.sampleCount, hist.sampleCount + 1);
 
     const liveRes = await call(get, 'varlighter', { view: 'live', trades: 10 });
     assert.equal(liveRes.result?.isError, undefined, liveRes.result?.content[0]?.text);
@@ -1257,6 +1279,10 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
       });
     } finally { telStore.close(); }
     const telRes = await call(get, 'varlighter', { view: 'scalp_telemetry', hours: 24, limit: 10 });
+    const fullTelemetry = await fetch(p.base + '/api/varlighter/scalp/telemetry?hours=24&limit=10', { headers: { cookie: p.cookie } });
+    assert.equal(fullTelemetry.status, 200);
+    const sessionText = await fullTelemetry.text();
+    for (const original of [ADDRESS, 'internal.local', '10.0.0.9']) assert.ok(sessionText.includes(original));
     assert.equal(telRes.result?.isError, undefined, telRes.result?.content[0]?.text);
     const telText = telRes.result!.content[0]!.text;
     assert.doesNotMatch(telText, /https?:\/\/|10\.0\.0\.9/);
@@ -1279,6 +1305,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
     assert.equal(varRejected.result?.isError, true);
     assert.match(varRejected.result!.content[0]!.text, /400.*双实时行情流/);
+    assert.equal(transportCalls, callsBefore);
   } finally {
     await p?.close();
     holder.engine?.close();

@@ -345,16 +345,17 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
   }
 
-  async function consider(candidate: Candidate, block: { number: number; baseFee: bigint; seenAt: number }, tokens: ReadonlyMap<string, TokenInfo>, sentThisBlock: { value: boolean }, session: string | null): Promise<void> {
+  async function consider(candidate: Candidate, block: { number: number; baseFee: bigint; seenAt: number }, tokens: ReadonlyMap<string, TokenInfo>, sentThisBlock: { value: boolean }, session: string | null, selectedSettings: Settings): Promise<void> {
     const { cycle } = candidate, start = tokens.get(cycle.start), unitUsd = prices.get(cycle.start), ethUnit = prices.get(WETH);
     if (!start || unitUsd === undefined || ethUnit === undefined || !account) return;
     const startUsd = unitUsd * 10 ** start.decimals, ethUsd = ethUnit * 1e18;
     const target = { executor, operator, cycle, deadlineBlock: BigInt(block.number + DEADLINE_BLOCKS), block: toQuantity(block.number) };
     counters.simulated++;
-    const { best } = await bestSize(rpc, target, startUsd, start.decimals, settings.maxNotionalUsd);
+    const { best } = await bestSize(rpc, target, startUsd, start.decimals, selectedSettings.maxNotionalUsd);
+    if (selectedSettings !== settings) return;
     if (!best) { setCycleTime(cooldownUntil, cycle.id, now() + UNPROFITABLE_COOLDOWN_MS); return; }
     const costs = await estimateCosts(rpc, target, best.amountIn, chainId);
-    if (!costs) return;
+    if (!costs || selectedSettings !== settings) return;
     const open = store.openTxs();
     const atNonce = open.filter(tx => tx.nonce === account!.nonce);
     // 加价的底：近期的同 nonce 交易可能还在节点的交易池里。久远的不再抬高底价，否则一笔高小费的过期交易会让之后的
@@ -479,12 +480,17 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const tag = toQuantity(block.number);
     updatePoolStates(await readPoolStates(rpc, pools, tag));
     for (const [id, until] of cooldownUntil) if (until <= at) cooldownUntil.delete(id);
-    const candidates = rankCandidates(cycles, states, usable, settings.minEdgeBps, settings.maxSimulationsPerBlock + cooldownUntil.size)
-      .filter(candidate => !cooldownUntil.has(candidate.cycle.id)).slice(0, settings.maxSimulationsPerBlock);
+    // 排序、深度门槛、金额搜索和签名须使用同一份参数。页面在等待节点时可以修改任一项。
+    const selectedSettings = settings;
+    const candidates = rankCandidates(cycles, states, usable, selectedSettings.minEdgeBps, selectedSettings.maxSimulationsPerBlock + cooldownUntil.size)
+      .filter(candidate => !cooldownUntil.has(candidate.cycle.id)).slice(0, selectedSettings.maxSimulationsPerBlock);
     counters.candidates += candidates.length;
     if (!candidates.length) return true;
     const tokens = tokenMap(), sentThisBlock = { value: false };
-    for (const candidate of candidates) await consider(candidate, block, tokens, sentThisBlock, session);
+    for (const candidate of candidates) {
+      if (selectedSettings !== settings) break;
+      await consider(candidate, block, tokens, sentThisBlock, session, selectedSettings);
+    }
     return true;
   }
 
@@ -555,9 +561,12 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     /** 保存整份风控参数。 */
     settings(body: unknown): unknown {
       const next = parseSettings(requireBody(body).settings);
-      settings = next;
       persist('settings', next);
-      updatePoolStates(states);
+      if ((Object.keys(next) as (keyof Settings)[]).some(key => next[key] !== settings[key])) {
+        settings = next;
+        cooldownUntil.clear();
+        updatePoolStates(states);
+      }
       return { settings };
     },
     /** 开始实盘：重新核对合约，清掉上次的熔断原因与故障记录（页面的确认提示里已把它们给用户看过）。 */

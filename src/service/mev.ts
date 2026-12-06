@@ -10,7 +10,7 @@ import { domainRequest, openDomainRequestJournal, preflightRefusal, type DomainR
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { BASE_CHAIN_ID } from '../mev/chain.ts';
 import { AbiReader, addressOf, quantity, selector } from '../mev/codec.ts';
-import { createMevEngine, expectedRuntimeCode, MevError, type MevEngine } from '../mev/engine.ts';
+import { createMevEngine, expectedRuntimeCode, MevError, type MevEngine, type MevEngineOptions } from '../mev/engine.ts';
 import { SettingsError, weiToEth } from '../mev/risk.ts';
 import { createRpc, RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
@@ -18,8 +18,8 @@ import { MEV_FILE, openMevStore } from '../mev/store.ts';
 import type { MevSetupView } from '../mev/views.ts';
 import type { MevSecrets, MevServiceConfig } from './mev-config.ts';
 
-/** 测试里替换节点传输与时钟。 */
-export interface MevOptions { fetchImpl?: FetchLike; now?: () => number; pollMs?: number }
+/** 离线测试可替换节点传输、时钟与签名入口。 */
+export interface MevOptions { fetchImpl?: FetchLike; now?: () => number; pollMs?: number; sign?: MevEngineOptions['sign'] }
 /** 运维文件里的 `mev`（两处都有才算）与本服务其他用途的钱包地址（热钱包必须专用）。 */
 export interface MevSource { config?: MevServiceConfig | undefined; secrets?: MevSecrets | undefined; others?: readonly string[] | (() => readonly string[]) }
 interface Hooks { log: (line: string) => void; notify: (key: string, text: string) => unknown }
@@ -304,6 +304,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
         const created = createMevEngine({
           store, rpc, sendRpc, chainId: BASE_CHAIN_ID, ...current, log: hooks.log, notify: hooks.notify,
           ...(options.now ? { now: options.now } : {}), ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+          sign: options.sign,
         });
         error = null;
         return created;

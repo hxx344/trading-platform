@@ -12,6 +12,7 @@ import type { VenueConnector } from '../connector.ts';
 import { add, cmp, floorToStep, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceBookFeed } from './binance-feed.ts';
 import type { WickHedger } from './hedger.ts';
+import { pnlForPosition } from './pnl.ts';
 import { isTerminalOrderStatus, mergeOrderMonotonic } from './quoter.ts';
 import type { WickStore } from './store.ts';
 import {
@@ -27,8 +28,7 @@ import {
   type WickPositionRecord,
 } from './types.ts';
 
-const ASTER_TAKER_FEE_RATE = '0.0004';
-const BINANCE_TAKER_FEE_RATE = '0.0004';
+export { computePositionPnl } from './pnl.ts';
 const MAKER_REPRICE_MS = 2_000;
 const UNCERTAIN_ASTER_BACKOFF_MS = [300, 1_000, 2_000, 4_000, 5_000];
 
@@ -74,34 +74,6 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 function makeUnwindOrderId(): string {
   return `${WICK_ORDER_PREFIX}u0-${randomBytes(6).toString('hex')}`;
-}
-
-export function computePositionPnl(pos: WickPositionRecord, asterTakerNotional: string): {
-  exitSpreadBps: number | null;
-  realizedPnlUsd: string;
-  feesUsd: string;
-  netPnlUsd: string;
-} {
-  const astClose = pos.asterCloseAvgPrice;
-  const binClose = pos.binanceCloseAvgPrice;
-  if (!astClose || !binClose || !pos.binanceAvgPrice) throw new Error('两腿成交均价缺证');
-  const astOpenAmount = pos.asterNotional != null && cmp(pos.asterQty, pos.asterClosedQty) === 0
-    ? pos.asterNotional : mul(pos.asterAvgPrice, pos.asterClosedQty);
-  const astCloseAmount = pos.asterCloseNotional ?? mul(astClose, pos.asterClosedQty);
-  const binOpenAmount = pos.binanceNotional != null && cmp(pos.binanceQty, pos.binanceClosedQty) === 0
-    ? pos.binanceNotional : mul(pos.binanceAvgPrice, pos.binanceClosedQty);
-  const binCloseAmount = pos.binanceCloseNotional ?? mul(binClose, pos.binanceClosedQty);
-  const longPnl = add(sub(astCloseAmount, astOpenAmount), sub(binOpenAmount, binCloseAmount));
-  const grossPnl = pos.direction === 'long_aster' ? longPnl : sub('0', longPnl);
-  const fees = add(mul(add(binOpenAmount, binCloseAmount), BINANCE_TAKER_FEE_RATE), mul(asterTakerNotional, ASTER_TAKER_FEE_RATE));
-  const exitSpreadBps = Number((pos.direction === 'long_aster' ? diffBps(binClose, astClose) : diffBps(astClose, binClose)).toFixed(2));
-
-  return {
-    exitSpreadBps,
-    realizedPnlUsd: Number(grossPnl).toFixed(4),
-    feesUsd: Number(fees).toFixed(4),
-    netPnlUsd: Number(sub(grossPnl, fees)).toFixed(4),
-  };
 }
 
 export class WickUnwinder {
@@ -213,7 +185,10 @@ export class WickUnwinder {
 
   private hasAccountedTerminal(clientOrderId: string): boolean {
     const order = this.store.getOrder(clientOrderId);
-    return !!order && isTerminalOrderStatus(order.status) && cmp(order.accountedQty, order.filledQty) === 0;
+    return !!order && order.closedAt !== null && isTerminalOrderStatus(order.status) &&
+      cmp(order.accountedQty, order.filledQty) === 0 &&
+      (isZero(order.filledQty) || (order.avgPrice !== null && order.accountedNotional != null &&
+        cmp(order.accountedNotional, mul(order.filledQty, order.avgPrice)) === 0));
   }
 
   private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal): Promise<boolean> {
@@ -266,6 +241,9 @@ export class WickUnwinder {
     });
     let delta;
     try {
+      // Retain the maximum observed quantity if accounting fails or the process stops before COMMIT.
+      // Leave a new terminal open for reconciliation until its fill checkpoint and position commit.
+      this.store.upsertOrder({ ...merged, closedAt: existing.closedAt });
       delta = this.store.tx(() => {
         this.store.upsertOrder(merged);
         const change = this.store.claimOrderFill(existing, report.filledQuantity, report.averagePrice, report.updateTime);
@@ -279,7 +257,7 @@ export class WickUnwinder {
           unwindingAt: cur.unwindingAt ?? at, updatedAt: at, asterClosedQty: total.qty,
           asterCloseNotional: total.notional, asterCloseAvgPrice: total.avg,
         };
-        if (cur.status === 'closed' && cur.netPnlUsd !== null) Object.assign(next, this.pnlForPosition(next));
+        if (cur.status === 'closed' && cur.netPnlUsd !== null) Object.assign(next, pnlForPosition(this.store, next));
         this.store.upsertPosition(next);
         return change;
       });
@@ -338,6 +316,23 @@ export class WickUnwinder {
     if (this.inFlightPositions.has(pos.id)) return;
     this.inFlightPositions.add(pos.id);
     try {
+      if (pos.mode === 'live') {
+        const tracked = this.active.get(pos.id)?.makerOrder?.clientOrderId;
+        // Process a previous generation's intents before computing any new order's remaining quantity.
+        for (const original of this.store.listOrdersForPosition(pos.id)) {
+          if (original.role !== 'unwind' || original.clientOrderId === tracked || this.hasAccountedTerminal(original.clientOrderId)) continue;
+          const report = await this.aster.queryOrder(this.asterAccountId, original.symbol, original.clientOrderId, { signal }).catch(() => null);
+          if (report?.clientOrderId === original.clientOrderId) await this.handleAsterUnwindUpdate(report, config, signal);
+          if (!this.hasAccountedTerminal(original.clientOrderId)) {
+            if (report && !isTerminalOrderStatus(report.status)) {
+              if (!await this.cancelMakerOrder(original, config, signal)) return;
+            } else {
+              this.escalateAttention(pos.id, `平仓原单 ${original.clientOrderId} 未取得终态与完整成交证据，须核对原单`);
+              return;
+            }
+          }
+        }
+      }
       const freshPos = this.store.getPosition(pos.id);
       if (!freshPos || freshPos.status === 'closed' || freshPos.status === 'attention' || freshPos.status === 'hedging') return;
 
@@ -749,22 +744,6 @@ export class WickUnwinder {
     }
   }
 
-  private pnlForPosition(pos: WickPositionRecord) {
-    const missing = { exitSpreadBps: null, realizedPnlUsd: null, feesUsd: null, netPnlUsd: null, attentionReason: '平仓成交均价、逐单金额或手续费来源缺证，请核对原单' };
-    let totalQty = '0';
-    let takerNotional = '0';
-    for (const order of this.store.listOrdersForPosition(pos.id)) {
-      if (order.role !== 'unwind' || isZero(order.accountedQty)) continue;
-      if (!order.orderType || order.accountedNotional == null) return missing;
-      totalQty = add(totalQty, order.accountedQty);
-      if (order.orderType !== 'GTX') takerNotional = add(takerNotional, order.accountedNotional);
-    }
-    if (cmp(totalQty, pos.asterClosedQty) !== 0 || !pos.asterCloseAvgPrice || !pos.binanceCloseAvgPrice || !pos.binanceAvgPrice) {
-      return missing;
-    }
-    return computePositionPnl(pos, takerNotional);
-  }
-
   private checkAndFinalizeClosed(positionId: string): boolean {
     const at = this.now();
     // Atomic re-check & finalize inside SQLite tx so concurrent callers never double-close or overwrite fresh fills (Round-2 P0-2b)
@@ -775,9 +754,9 @@ export class WickUnwinder {
       const remAstUsd = Math.max(0, Number(sub(cur.asterQty, cur.asterClosedQty))) * Number(cur.asterAvgPrice);
       const remBinUsd = Math.max(0, Number(sub(cur.binanceQty, cur.binanceClosedQty))) * Number(cur.binanceAvgPrice ?? cur.asterAvgPrice);
       if (remAstUsd >= 15 || remBinUsd >= 15) return null;
-      if (this.store.listOrdersForPosition(cur.id).some(o => o.role === 'unwind' && o.closedAt === null)) return null;
+      if (this.store.listOrdersForPosition(cur.id).some(o => o.role === 'unwind' && !this.hasAccountedTerminal(o.clientOrderId))) return null;
       if (this.store.listUnsettledHedges().some(h => h.positionId === cur.id)) return null;
-      const pnl = this.pnlForPosition(cur);
+      const pnl = pnlForPosition(this.store, cur);
       const next: WickPositionRecord = {
         ...cur,
         ...pnl,

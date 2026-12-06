@@ -3706,6 +3706,107 @@ test('#144/#145 已确认接针原单在缺价、漏 WS 及回报落库后中断
   } finally { await engine?.drain(); cleanDir(dir); }
 });
 
+test('独立复核：重启后手动强平必须先核对持久化 Maker / IOC / 旧委托编号', async () => {
+  const sig = new AbortController().signal;
+  for (const orderType of ['GTX', 'IOC', null] as const) {
+    const dir = tempDir();
+    let queries = 0, newOrders = 0, hedgeOrders = 0;
+    let originalDone = false;
+    const symbol = 'ALGOUSDT', clientOrderId = 'wk-u-restore-first';
+    const report: LimitOrderReport = { clientOrderId, orderId: 'venue-original', symbol, side: 'sell', positionSide: 'BOTH',
+      price: '100', quantity: '4', filledQuantity: '4', averagePrice: '100', status: 'filled', updateTime: 100_000 };
+    const aster = makeFakeAsterApi({
+      queryOrder: async (_a, _s, id) => { assert.equal(id, clientOrderId); queries++; return originalDone ? report : null; },
+      placeLimit: async () => { newOrders++; throw new Error('unexpected replacement'); },
+      placeMarket: async () => { newOrders++; throw new Error('unexpected replacement'); },
+    });
+    const binance = makeFakeBinanceConnector({ place: async (_b, req, opts) => {
+      opts.beforeSend(); hedgeOrders++;
+      return { clientOrderId: req.clientOrderId, remoteId: 'bn', symbol, side: req.side, quantity: req.quantity,
+        filledQuantity: req.quantity, averagePrice: '100', status: 'filled', terminal: true, updatedAt: 100_000 };
+    } });
+    let e = makeStubEngine(dir, { aster, binance, now: () => 100_000 });
+    try {
+      e.store.upsertPosition({ ...auditPosition('restore'), status: 'unwinding' });
+      e.store.upsertOrder({ clientOrderId, exchangeOrderId: report.orderId, mode: 'live', role: 'unwind', orderType,
+        symbol, side: 'sell', tier: 0, price: '100', qty: '4', filledQty: '0', accountedQty: '0', avgPrice: null,
+        anchorPrice: '100', targetBps: 0, status: 'unknown', positionId: 'restore', createdAt: 1, updatedAt: 1, closedAt: null });
+      await e.drain();
+      e = makeStubEngine(dir, { aster, binance, now: () => 100_000 });
+      await e.initialize(sig);
+      assert.equal(e.stateView().status, 'halted');
+      assert.equal(e.store.getPosition('restore')?.status, 'unwinding');
+      originalDone = orderType === 'IOC';
+      const input = { requestId: 'cold-force', positionId: 'restore', expectedSessionId: e.stateView().sessionId };
+      const [first, duplicate] = await Promise.all([e.forceUnwindPosition(input, 's'), e.forceUnwindPosition(input, 's')]);
+      assert.equal(first.status, originalDone ? 'closed' : 'attention');
+      assert.equal(duplicate.status, first.status);
+      assert.ok(queries >= 2);
+      assert.deepEqual([newOrders, hedgeOrders], [0, originalDone ? 1 : 0]);
+      assert.equal(e.store.getOrder(clientOrderId)?.closedAt !== null, originalDone);
+    } finally { await e.drain(); cleanDir(dir); }
+  }
+});
+
+test('独立复核：平仓先见无均价部分成交、再见旧零终态，重开后只能按最高观察量补账', async () => {
+  const dir = tempDir(), sig = new AbortController().signal;
+  const opts = { now: () => 100_000 };
+  let e = makeStubEngine(dir, opts);
+  try {
+    const id = 'wk-u-missing-price';
+    e.store.upsertPosition({ ...auditPosition('missing-price'), status: 'unwinding' });
+    e.store.upsertOrder({ clientOrderId: id, exchangeOrderId: 'a', mode: 'live', role: 'unwind', orderType: 'IOC',
+      symbol: 'ALGOUSDT', side: 'sell', tier: 0, price: '95', qty: '4', filledQty: '0', accountedQty: '0', avgPrice: null,
+      anchorPrice: '100', targetBps: 0, status: 'new', positionId: 'missing-price', createdAt: 1, updatedAt: 1, closedAt: null });
+    const partial: LimitOrderReport = { clientOrderId: id, orderId: 'a', symbol: 'ALGOUSDT', side: 'sell', positionSide: 'BOTH',
+      quantity: '4', price: '95', filledQuantity: '0.4', averagePrice: null, status: 'partially-filled', updateTime: 30 };
+    const old: LimitOrderReport = { ...partial, filledQuantity: '0', status: 'canceled', updateTime: 10 };
+    await e.unwinder.handleAsterUnwindUpdate(partial, DEFAULT_WICK_CONFIG, sig);
+    await e.unwinder.handleAsterUnwindUpdate(old, DEFAULT_WICK_CONFIG, sig);
+    await e.drain(); e = makeStubEngine(dir, opts);
+    const observed = e.store.getOrder(id)!;
+    assert.deepEqual([observed.filledQty, observed.accountedQty, observed.closedAt, e.store.getPosition('missing-price')?.status], ['0.4','0',null,'attention']);
+    const priced: LimitOrderReport = { ...partial, status: 'canceled', averagePrice: '105', updateTime: 40 };
+    for (const r of [priced, old, priced]) await e.unwinder.handleAsterUnwindUpdate(r, DEFAULT_WICK_CONFIG, sig);
+    assert.deepEqual([e.store.getOrder(id)?.accountedQty, e.store.getOrder(id)?.accountedNotional,
+      e.store.getPosition('missing-price')?.asterCloseNotional, e.store.listHedgesForPosition('missing-price').length], ['0.4','42','42',0]);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('独立复核：接针开仓同量补价保留已结仓位与原日期，同步修正正反向净利和风控', async () => {
+  const sig = new AbortController().signal;
+  for (const direction of ['long_aster','short_aster'] as const) {
+    const dir = tempDir();
+    const store = openWickStore(dir);
+    try {
+      const p = { ...auditPosition('repriced'), direction, status: 'closed' as const,
+        asterNotional: '400', asterClosedQty: '4', asterCloseAvgPrice: '100', asterCloseNotional: '400',
+        binanceClosedQty: '4', binanceCloseAvgPrice: '100', binanceCloseNotional: '400',
+        realizedPnlUsd: '0.0000', netPnlUsd: '-0.3200', feesUsd: '0.3200', closedAt: 50 };
+      store.upsertPosition(p);
+      const side = direction === 'long_aster' ? 'buy' : 'sell';
+      const entry = { clientOrderId: 'wk-c-entry-reprice', exchangeOrderId: 'open', mode: 'live' as const, role: 'catch' as const,
+        symbol: p.symbol, side: side as 'buy'|'sell', tier: 1, price: '100', qty: '4', filledQty: '4', accountedQty: '4',
+        accountedNotional: '400', avgPrice: '100', reportAt: 20, accountedAt: 20,
+        anchorPrice: '100', targetBps: 50, status: 'filled' as const, positionId: p.id, createdAt: 1, updatedAt: 20, closedAt: 20 };
+      store.upsertOrder(entry);
+      store.upsertOrder({ ...entry, clientOrderId: 'wk-u-original', exchangeOrderId: 'exit', role: 'unwind', orderType: 'GTX', side: side === 'buy' ? 'sell' : 'buy' });
+      let changed = 0, sends = 0, halted = 0;
+      const h = new WickHedger({ store, feed: new BinanceBookFeed(), binance: makeFakeBinanceConnector({ place: async () => { sends++; throw Error('unexpected'); } }),
+        binanceBinding: BINDING, getRules: () => SAMPLE_RULES, onHaltRequired: () => { halted++; }, onAlert: () => {}, onPositionRepriced: () => { changed++; } });
+      for (const [avg,at] of [['101',40],['100',20],['101',40]] as const) {
+        await h.handleAsterFill({ ...entry, side, avgPrice: avg, tradeTime: at, receivedAt: at, reportAt: at }, DEFAULT_WICK_CONFIG, sig);
+      }
+      const result = store.getPosition(p.id)!;
+      const net = direction === 'long_aster' ? '-4.3200' : '3.6800';
+      assert.deepEqual([result.status,result.closedAt,result.asterNotional,result.feesUsd,result.netPnlUsd,changed,sends,halted],
+        ['closed',50,'404','0.3200',net,1,0,0]);
+      const stats = store.dailyClosedStats(0,'live');
+      assert.deepEqual([stats.total,stats.netPnlUsd,stats.consecutiveLosses], [1,Number(net),direction === 'long_aster' ? 1 : 0]);
+    } finally { store.close(); cleanDir(dir); }
+  }
+});
+
 test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队列和实际 SQLite 写入', async t => {
   for (const size of [35, 50]) {
     const dir = tempDir();

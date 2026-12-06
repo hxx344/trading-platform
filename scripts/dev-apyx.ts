@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AbiCoder, getCreateAddress, keccak256, Transaction } from 'ethers';
+import { AbiCoder, getCreateAddress, keccak256, recoverAddress, Transaction } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
@@ -335,7 +335,10 @@ const cowOrders = new Map<string, CowRemoteOrder>();
 const devCow: CowClient = {
   async postOrder(payload, expectedUid) {
     cowOrders.set(expectedUid, {
-      uid: expectedUid, owner: payload.from, receiver: payload.receiver,
+      partiallyFillable: payload.partiallyFillable, feeAmount: payload.feeAmount, signingScheme: payload.signingScheme,
+      sellTokenBalance: payload.sellTokenBalance, buyTokenBalance: payload.buyTokenBalance,
+      appDataHash: payload.appDataHash, settlementContract: COW_CONTRACTS.settlement.toLowerCase(),
+      uid: expectedUid, owner: payload.from, receiver: payload.receiver, signature: payload.signature,
       sellToken: payload.sellToken, buyToken: payload.buyToken,
       sellAmount: payload.sellAmount, buyAmount: payload.buyAmount,
       executedSellAmount: '0', executedBuyAmount: '0', executedSellAmountBeforeFees: '0', executedFeeAmount: '0',
@@ -364,11 +367,13 @@ const devRpc = (): RpcClient => {
       const numHex = tag.startsWith('0x') ? tag : `0x${devBlockNum.toString(16)}`;
       return {
         number: numHex,
-        timestamp: `0x${blockSec.toString(16)}`,
+        timestamp: `0x${(blockSec - (devBlockNum - Number(numHex)) * 12).toString(16)}`,
         baseFeePerGas: '0x3b9aca00',
         hash: blockHashFor(numHex),
+        parentHash: blockHashFor(`0x${(Number(numHex) - 1).toString(16)}`),
       };
     }
+    if (method === 'eth_getLogs') return [];
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
       return devVaults.has(addr) ? VAULT_RUNTIME_CODE : '0x';
@@ -466,6 +471,11 @@ const devRpc = (): RpcClient => {
       const callObj = params[0] as { to: string; data: string };
       const to = callObj.to.toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+      if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') return blockHashFor(`0x${BigInt(callObj.data).toString(16)}`);
+      if (to === '0x0000000000000000000000000000000000000001') {
+        const [digest, v, r, s] = coder.decode(['bytes32', 'uint256', 'bytes32', 'bytes32'], callObj.data);
+        return coder.encode(['address'], [recoverAddress(digest, { r, s, v: Number(v) })]);
+      }
       const matchedVault = devVaults.get(to);
       if (matchedVault) {
         if (sel === SEL_GET_VAULT_STATE) {

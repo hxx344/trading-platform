@@ -29,6 +29,7 @@ import type { HubPositions, Position, PositionCycle } from '../src/asset/positio
 import type { HubFills, ReadFill } from '../src/asset/fills-types.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
 
 const NOW = Date.parse('2026-11-10T04:00:00Z');
 const KEY = 'binance-key-B1N4', SECRET = 'binance-secret-0001';
@@ -82,12 +83,96 @@ function world(t: TestContext, options: Omit<AssetStoreOptions, 'now'> = {}, { i
   };
   const latestDaily = () => read(database => JSON.parse(database.prepare("SELECT data FROM snapshots WHERE date GLOB '[0-9]*' ORDER BY date DESC LIMIT 1").get<{ data: string }>()!.data) as Record<string, unknown>);
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  return { root, file, dataDir, from, store, clock, urls, fillRows, historyCount, positionRows, seedHistory, latestDaily };
+  return { root, file, dataDir, from, store, clock, urls, read, fillRows, historyCount, positionRows, seedHistory, latestDaily };
 }
 async function idle(store: AssetStore, rounds = 20) { for (let i = 0; i < rounds; i++) await settle(); void store; }
 
 const okx = { exchange: 'okx', apiKey: 'okx-fixture', apiSecret: 'secret-fixture', passphrase: 'phrase-fixture' };
 const okxSources = { ...sources, syncOkx: async () => ({ total: 10, details: [], updatedAt: new Date(NOW).toISOString() }) };
+
+test('资产持仓令牌只触发许可的 OKX 读取，冷刷共享一次，热读和拒绝不增加请求', { timeout: 10_000 }, async t => {
+  const calls: string[] = [], started = deferred(), resume = deferred(), symbol = 'BTC-USDT-SWAP', original = 'fixture-okx-position-731';
+  const historyStarted = deferred(), historyResume = deferred(), billsRead = deferred(), fillId = '978512304601', billId = '978512304602';
+  t.after(() => { resume.resolve(); historyResume.resolve(); });
+  const fetcher: typeof fetch = async (input, init) => {
+    const u = new URL(String(input));
+    const key = (init?.method ?? 'GET') + ' ' + u.pathname + (u.searchParams.has('instType') ? ' ' + u.searchParams.get('instType') : '');
+    calls.push(key);
+    const answer = (data: unknown[]) => Response.json({ code: '0', data });
+    switch (key) {
+      case 'GET /api/v5/account/config': return answer([{ perm: 'read_only' }]);
+      case 'GET /api/v5/account/positions FUTURES': return answer([]);
+      case 'GET /api/v5/account/positions SWAP':
+        started.resolve(); await resume.promise;
+        return answer([{ instId: symbol, instType: 'SWAP', pos: '-3', posSide: 'net', posId: original, mgnMode: 'cross', avgPx: '70500', markPx: '71000', uTime: String(NOW) }]);
+      case 'GET /api/v5/public/instruments SWAP':
+        return answer([{ instId: symbol, instType: 'SWAP', uly: 'BTC-USDT', settleCcy: 'USDT', ctVal: '0.01', ctMult: '1', ctValCcy: 'BTC' }]);
+      case 'GET /api/v5/trade/fills-history SWAP':
+        assert.equal(u.searchParams.get('instId'), symbol);
+        historyStarted.resolve();
+        await historyResume.promise;
+        return answer([{ billId: fillId, instId: symbol, ts: String(NOW - 3600_000), side: 'sell', posSide: 'net', fillSz: '3', fillPx: '70500', fillPnl: '0', fee: '-0.25', feeCcy: 'USDT' }]);
+      case 'GET /api/v5/account/bills-archive SWAP':
+        assert.equal(u.searchParams.get('instId'), symbol);
+        assert.equal(u.searchParams.get('type'), '8');
+        billsRead.resolve();
+        return answer([{ billId, instId: symbol, ts: String(NOW - 1800_000), type: '8', subType: '173', pnl: '0.75', ccy: 'USDT' }]);
+      default: throw new Error('unexpected fixture request ' + key);
+    }
+  };
+  const w = world(t, { sources: okxSources, fetch: fetcher });
+  await w.store.connect(okx);
+  const r = await moduleReader(t, { asset: w.store }, ['portfolio']);
+  const path = '/api/asset/positions?exchange=okx', pub = r.issue(['public']);
+  calls.length = 0;
+  assert.equal((await r.read(path, pub)).status, 403);
+  assert.deepEqual(calls, []);
+  assert.equal(w.historyCount(), 0);
+  const cold = r.read(path);
+  try {
+    await started.promise;
+    assert.equal((await r.read(path + '&wait=0')).status, 200);
+  } finally { resume.resolve(); }
+  const res = await cold;
+  assert.equal(res.status, 200);
+  const projection = await res.json() as HubPositions;
+  const scope = scopeOf(projection, 'okx', 'SWAP');
+  assert.equal(scope.positions[0]?.quantity, '3');
+  assert.equal(scope.positions[0]?.symbol, symbol);
+  assert.equal(scope.positions[0]?.cycle?.status, 'loading');
+  await historyStarted.promise;
+  historyResume.resolve();
+  await billsRead.promise;
+  await settle();
+  const page = await (await r.page(path)).json() as HubPositions;
+  const cycle = scopeOf(page, 'okx', 'SWAP').positions[0]?.cycle;
+  assert.equal(cycle?.status, 'complete', cycle?.note ?? undefined);
+  assert.deepEqual([cycle.fees, cycle.funding, cycle.net], ['-0.25', '0.75', '0.5']);
+  assert.ok(scopeOf(page, 'okx', 'SWAP').positions[0]!.id);
+  assert.ok(!Object.hasOwn(scope.positions[0]!, 'id'));
+  assert.ok(!JSON.stringify(projection).includes(okx.apiKey));
+  const expected = ['GET /api/v5/account/config', 'GET /api/v5/account/positions SWAP', 'GET /api/v5/account/positions FUTURES',
+    'GET /api/v5/public/instruments SWAP', 'GET /api/v5/trade/fills-history SWAP', 'GET /api/v5/account/bills-archive SWAP'].sort();
+  assert.deepEqual([...calls].sort(), expected);
+  const savedHistory = () => w.read(db => db.prepare('SELECT source, data FROM asset_history_windows WHERE instrument=? ORDER BY source,start')
+    .bind(symbol).rows<{ source: string; data: string }>());
+  const rows = w.positionRows(), windows = savedHistory();
+  assert.ok(windows.some(row => row.source === 'okx-fills' && row.data.includes(fillId)));
+  assert.ok(windows.some(row => row.source === 'okx-funding' && row.data.includes(billId)));
+  const hot = await (await r.read(path)).json() as HubPositions;
+  assert.equal(scopeOf(hot, 'okx', 'SWAP').positions[0]?.cycle?.net, '0.5');
+  assertMasked(page, hot, [fillId, billId]);
+  const tool = await r.tool<HubPositions>('asset_positions', { exchange: 'okx' });
+  assert.equal(scopeOf(tool, 'okx', 'SWAP').positions[0]?.cycle?.net, '0.5');
+  assertMasked(page, tool, [fillId, billId]);
+  w.clock.at += 10 * 60_000; // Both position and cycle caches would be eligible for another refresh.
+  assert.equal((await r.read(path, pub)).status, 403);
+  r.revoke();
+  assert.equal((await r.read(path)).status, 401);
+  assert.deepEqual([...calls].sort(), expected);
+  assert.deepEqual(w.positionRows(), rows);
+  assert.deepEqual(savedHistory(), windows);
+});
 
 test('持仓和两个成交市场共享一次 SWAP 读取，入出场与覆盖区间使用原查询起止时间', async t => {
   const started = deferred(), release = deferred(), ends = new Map<string, number>();
@@ -495,6 +580,50 @@ test('A-5 之前导入的库没有 fill_cache：服务打开时补表，成交�
 
 const TOKEN = 'asset-access-token-0005';
 const SESSION = 'asset-session-value-0005';
+test('持仓 HTTP 在 Binance 冷读期间从共享刷新返回 OKX，待完成的期权保留采样状态', async t => {
+  const hold = deferred(), reads: string[] = [];
+  const w = world(t, { sources: okxSources, positions: { waitMs: 100, cycle: null, read: async (account, id) => {
+    reads.push(account.exchange + '/' + id);
+    if (['um', 'pm-um', 'options'].includes(id)) await hold.promise;
+    return id === 'options' || id === 'SWAP' ? held('2') : [];
+  } } });
+  await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
+  await w.store.connect(okx);
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, views: { asset: w.store } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const login = await fetch(base + '/login?token=' + TOKEN, { redirect: 'manual' });
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const get = async (query: string) => {
+      const reply = await fetch(base + '/api/asset/positions?' + query, { headers: { cookie } });
+      assert.equal(reply.status, 200);
+      return await reply.json() as HubPositions;
+    };
+    await get('exchange=binance&wait=0');
+    const [all, filtered] = await Promise.all([get('wait=1'), get('exchange=okx&wait=1')]);
+    assert.deepEqual(filtered.exchanges.map(item => item.id), ['okx']);
+    for (const report of [all, filtered]) {
+      const swap = scopeOf(report, 'okx', 'SWAP');
+      assert.deepEqual([swap.status, swap.positions[0]?.quantity, swap.fetchedAt], ['live', '2', new Date(NOW).toISOString()]);
+    }
+    const pending = scopeOf(all, 'binance', 'options');
+    assert.deepEqual([pending.status, pending.refreshing, pending.fetchedAt], ['loading', true, null]);
+    hold.resolve();
+    const late = scopeOf(await get('exchange=binance&wait=1'), 'binance', 'options');
+    assert.deepEqual([late.status, late.positions[0]?.quantity], ['live', '2']);
+    assert.equal(reads.length, 7);
+    assert.equal(new Set(reads).size, 7);
+  } finally {
+    hold.resolve();
+    await w.store.positions({ wait: true });
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    h.dispose();
+  }
+});
+
 test('接口：GET /api/asset/positions 与 /api/asset/fills 的参数校验、404、503，回应不含凭据', async t => {
   const w = world(t, { positions: { read: async () => held() }, fills: { read: async () => [], fills: async () => [] } });
   await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });

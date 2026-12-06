@@ -8,16 +8,22 @@ import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSyn
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { Transaction } from 'ethers';
 import { USDC, WETH } from '../src/mev/chain.ts';
 import { addressOf } from '../src/mev/codec.ts';
 import { deploymentData } from '../src/mev/deploy-data.ts';
-import { MevError } from '../src/mev/engine.ts';
+import { MevError, SEND_WINDOW_MS } from '../src/mev/engine.ts';
+import { mevHttp, mevTradeRequests } from '../src/mev/http.ts';
+import { createExecutorServer, sessionCookieName } from '../src/http.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath, type TradeRequestStatus } from '../src/trade-request.ts';
+import { createHarness, SESSION } from './harness.ts';
 import { createFakeChain } from '../src/mev/fake-chain.ts';
 import { contractAddress, KNOWN_FILE, parseRpcUrl, parseSetup, readKnown, readWallet, REDEPLOY_AFTER_MS, WALLET_FILE, writeWallet } from '../src/mev/setup.ts';
 import type { MevSetupView, MevStateView } from '../src/mev/views.ts';
 import { MEV_FILE } from '../src/mev/store.ts';
-import { openMev, type MevSource } from '../src/service/mev.ts';
+import { openMev, type MevOptions, type MevSource } from '../src/service/mev.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const OPERATOR = addressOf(KEY), OWNER = '0x000000000000000000000000000000000000b0b0';
@@ -31,7 +37,7 @@ const code = async (run: () => unknown): Promise<string> => {
   return '';
 };
 
-function setup(t: { after(fn: () => void): void }, source: MevSource = {}, chainNonce = 0) {
+function setup(t: { after(fn: () => void): void }, source: MevSource = {}, chainNonce = 0, sign?: MevOptions['sign']) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-setup-'));
   let clock = 1_800_000_000_000;
   const chain = createFakeChain({
@@ -41,7 +47,7 @@ function setup(t: { after(fn: () => void): void }, source: MevSource = {}, chain
   chain.state.deployed = false; chain.state.nonce = chainNonce;
   const lines: string[] = [];
   let stopped = false, running: Promise<void> | null = null;
-  const open = () => openMev(source, dir, { fetchImpl: chain.fetchImpl, now: () => clock, pollMs: 5 }, { log: line => lines.push(line), notify: (_key, text) => lines.push(text) });
+  const open = () => openMev(source, dir, { fetchImpl: chain.fetchImpl, now: () => clock, pollMs: 5, sign }, { log: line => lines.push(line), notify: (_key, text) => lines.push(text) });
   let mev = open();
   const start = () => { stopped = false; running = mev.loop({ stopped: () => stopped, pause: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 5))) }); };
   const stop = async () => { stopped = true; mev.shutdown(); await running; running = null; };
@@ -269,7 +275,7 @@ test('并发与重发：同时两次部署只发一笔；重发被拒收保留�
   assert.equal(original.nonce, 2);
 
   tick(REDEPLOY_AFTER_MS);
-  chain.state.send = 'reject';
+  chain.state.send = 'reject-definite';
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'rejected');
   assert.deepEqual([state().setup.stage, readWallet(dir)!.deploy], ['deploying', original], '重发被拒收：原来那笔的记录还在');
   assert.match(state().setup.error!, /结果不明/, '原来那笔仍是结果不明');
@@ -295,7 +301,7 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   chain.state.balance = 10n ** 13n;
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'low_balance');
   chain.state.balance = 10n ** 16n;
-  chain.state.send = 'reject';
+  chain.state.send = 'reject-definite';
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'rejected');
   assert.deepEqual([state().setup.stage, readWallet(dir)?.deploy], ['wallet', undefined]);
 
@@ -319,6 +325,41 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   start();
   const ready = await until(view => view.mode === 'observe', '重启后核对到部署');
   assert.equal(ready.executor, contractAddress(OPERATOR, 0));
+});
+
+test('无编号部署遇到 nonce too low 保留本地交易，重启继续核对并禁止立即重发', async t => {
+  const { chain, views, stop, reopen, dir } = setup(t);
+  await views().setup({ privateKey: KEY, owner: OWNER });
+  chain.state.send = 'reject';
+  const pending = await views().deploy({ confirm: OPERATOR }) as State;
+  assert.match(pending.setup.error ?? '', /结果不明/);
+  const tx = readWallet(dir)!.deploy!;
+  await stop(); reopen();
+  assert.deepEqual(readWallet(dir)!.deploy, tx);
+  assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'pending');
+  assert.equal(chain.state.calls.filter(method => method === 'eth_sendRawTransaction').length, 1);
+});
+
+test('部署回显与原签名哈希不符时，旧客户端和编号请求均保留原笔核对', async t => {
+  for (const numbered of [false, true]) {
+    const s = setup(t);
+    await s.stop();
+    const wrapped = s.chain.fetchImpl;
+    s.chain.fetchImpl = async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      const reply = await wrapped(url, init);
+      return body.method === 'eth_sendRawTransaction'
+        ? Response.json({ jsonrpc: '2.0', id: body.id, result: '0x' + '22'.repeat(32) }) : reply;
+    };
+    s.reopen();
+    await s.views().setup({ privateKey: KEY, owner: OWNER });
+    const state = await s.views().deploy({ confirm: OPERATOR, ...(numbered ? { requestId: randomUUID() } : {}) }) as State;
+    assert.equal(state.setup.stage, 'deploying');
+    assert.match(state.setup.error ?? '', /回显不符/);
+    assert.equal(readWallet(s.dir)!.deploy!.hash, s.chain.state.sent[0]!.hash);
+    assert.equal(await code(() => s.views().deploy({ confirm: OPERATOR })), 'pending');
+    assert.equal(s.chain.state.sent.length, 1);
+  }
 });
 
 test('统一查询用部署原号恢复丢失的节点答复，重放与换会话均不签发第二笔', async t => {
@@ -489,7 +530,100 @@ test('MEV 初始回执写入失败时没有发包，重开也没有伪造的在�
   } finally { db.close(); }
 });
 
-test('MEV 已授权的原会话停止在回执库拒绝写入时仍停发', async t => {
+test('MEV 编号停止经执行服务 HTTP 分发，在 SQLite 写锁内应答、去重，解锁后保存原会话', async t => {
+  let signs = 0;
+  const f = setup(t, { config: { executor: contractAddress(OPERATOR, 0), owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } },
+    0, () => { signs++; throw new Error('停止测试意外进入签名'); });
+  f.chain.state.deployed = true;
+  f.start();
+  await f.until(view => view.mode === 'observe' && !!view.head && !!view.wallet, '引擎就绪');
+  const harness = createHarness();
+  t.after(() => harness.dispose());
+  const server = createExecutorServer({ executor: harness.ex, accessToken: 'offline-mev-stop', session: SESSION,
+    moduleHttp: registerModuleHttp([mevHttp(f.views())]), tradeRequests: { mev: mevTradeRequests(f.views()) } });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port, base = `http://127.0.0.1:${port}`;
+  const headers = { cookie: `${sessionCookieName(port)}=${SESSION}`, 'content-type': 'application/json', 'x-pa-executor': '1' };
+  const post = async (path: `/api/${string}`, body: unknown) => fetch(base + tradeRequestWritePath(path), { method: 'POST', headers, body: JSON.stringify(body) });
+  const startId = randomUUID(), stopId = randomUUID();
+  const lookup = async () => (await (await fetch(base + TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({
+    domain: 'mev', operation: 'live-stop', requestId: stopId,
+  }), { headers })).json()) as TradeRequestStatus;
+  assert.equal((await post('/api/mev/live/start', { requestId: startId, confirm: OPERATOR })).status, 200);
+  const liveSession = f.state().liveSession;
+  assert.ok(liveSession);
+  const command = { requestId: stopId, liveSession };
+  const blocker = new DatabaseSync(join(f.dir, MEV_FILE));
+  try {
+    blocker.exec('BEGIN IMMEDIATE');
+    assert.equal(((await (await post('/api/mev/live/stop', { requestId: startId, liveSession })).json()) as { code: string }).code, 'request_reused');
+    const at = performance.now();
+    const reply = await post('/api/mev/live/stop', command);
+    const ms = performance.now() - at;
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.json(), { mode: 'observe' });
+    assert.ok(ms < SEND_WINDOW_MS, `持锁 HTTP 停止耗时 ${ms} ms`);
+    t.diagnostic(`持锁 v1 HTTP 停止 ${ms.toFixed(2)} ms`);
+    assert.equal((await lookup()).state, 'unknown');
+    assert.deepEqual(await (await post('/api/mev/live/stop', command)).json(), { mode: 'observe' });
+    for (const path of ['/api/mev/live/start', '/api/mev/setup/deploy'] as const) {
+      assert.equal(((await (await post(path, { requestId: stopId, confirm: OPERATOR })).json()) as { code: string }).code, 'request_reused');
+    }
+    assert.equal(((await (await post('/api/mev/live/stop', { ...command, liveSession: randomUUID() })).json()) as { code: string }).code, 'request_reused');
+  } finally { blocker.close(); }
+  let proof = await lookup();
+  for (let i = 0; i < 150 && proof.state === 'unknown'; i++) { await pause(20); proof = await lookup(); }
+  assert.equal(proof.state, 'accepted');
+  assert.deepEqual(proof.receipt.reference, { kind: 'mev-live-session', id: liveSession });
+  assert.deepEqual([signs, f.chain.state.sent.length], [0, 0]);
+});
+
+for (const retryLocked of [false, true]) test(`MEV 停止补写前重启仍能恢复，原号不会停止新会话（补记库${retryLocked ? '先被占用' : '可写'}）`, async t => {
+  const f = setup(t, { config: { executor: contractAddress(OPERATOR, 0), owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } });
+  f.chain.state.deployed = true;
+  f.start();
+  await f.until(view => view.mode === 'observe' && !!view.head && !!view.wallet, '引擎就绪');
+  const subject = 'owner', startId = randomUUID(), id = randomUUID();
+  await f.views().start({ confirm: OPERATOR, requestId: startId }, subject);
+  const start = f.views().tradeRequestStatus!('live-start', startId, subject);
+  assert.equal(start.state, 'accepted');
+  const session = f.state().liveSession!;
+  const command = { requestId: id, liveSession: session };
+  const read = () => f.views().tradeRequestStatus!('live-stop', id, subject);
+  const lock = new DatabaseSync(join(f.dir, MEV_FILE));
+  const side = retryLocked ? new DatabaseSync(join(f.dir, 'mev-stop-retries.sqlite')) : undefined;
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    side?.exec('BEGIN IMMEDIATE');
+    await f.views().stop(command, subject);
+    assert.equal(read().state, 'unknown');
+    if (side) {
+      side.exec('ROLLBACK');
+      await f.until(() => !!side.prepare("SELECT 1 FROM sqlite_schema WHERE name='stops'").get()
+        && !!side.prepare('SELECT 1 FROM stops WHERE id=?').get(id), '主库仍锁住时重试保存去重标记');
+      assert.equal(read().state, 'unknown');
+    }
+    await f.stop();
+  } finally { side?.close(); lock.close(); }
+  f.tick(5_000);
+  f.reopen(); f.start();
+  await f.until(view => view.mode === 'observe' && !!view.head && !!view.wallet, '重启观察');
+  await f.views().start({ confirm: OPERATOR });
+  await assert.rejects(Promise.resolve(f.views().stop(command, 'different-owner')), { code: 'request_reused' });
+  assert.deepEqual(await f.views().stop(command, subject), { mode: 'observe' });
+  assert.equal(f.state().mode, 'live');
+  await f.until(() => read().state === 'accepted', '补回原会话回执');
+  const proof = read();
+  assert.equal(proof.state, 'accepted');
+  assert.equal(proof.receipt.reference.id, session);
+  assert.equal(proof.receipt.acceptedAt, start.receipt.acceptedAt, '沿用原停止时的夹具时钟，补记时已经前进 5 秒');
+  assert.equal(f.views().tradeRequestStatus!('live-stop', id, 'different-owner').state, 'unknown');
+  assert.deepEqual(await f.views().stop(command, subject), { mode: 'observe' });
+  assert.equal(f.state().mode, 'live');
+});
+
+for (const [write, refusal] of [['INSERT', "ABORT, 'receipt store full'"], ['UPDATE', "ABORT, 'receipt store full'"], ['UPDATE', 'IGNORE']]) test(`MEV 回执库拒绝 ${write} (${refusal}) 时仍停发，原库恢复后补记`, async t => {
   const executor = contractAddress(OPERATOR, 0);
   const f = setup(t, { config: { executor, owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } });
   f.chain.state.deployed = true;
@@ -501,18 +635,21 @@ test('MEV 已授权的原会话停止在回执库拒绝写入时仍停发', asyn
   assert.ok(liveSession);
   const db = new DatabaseSync(join(f.dir, MEV_FILE));
   try {
-    db.exec("CREATE TRIGGER fail_live_stop_reserve BEFORE INSERT ON domain_trade_requests WHEN NEW.operation='live-stop' BEGIN SELECT RAISE(ABORT, 'receipt store full'); END");
+    db.exec(`CREATE TRIGGER fail_live_stop BEFORE ${write} ON domain_trade_requests WHEN NEW.operation='live-stop' BEGIN SELECT RAISE(${refusal}); END`);
     await assert.rejects(Promise.resolve(f.views().stop({ requestId: startId, liveSession }, subject)), { code: 'request_reused' });
     await assert.rejects(Promise.resolve(f.views().stop({ requestId: randomUUID(), liveSession: randomUUID() }, subject)), { code: 'stale' });
     assert.equal(f.state().mode, 'live');
     const stopId = randomUUID();
     assert.deepEqual(await f.views().stop({ requestId: stopId, liveSession }, subject), { mode: 'observe' });
     assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    assert.equal(db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, write === 'INSERT' ? undefined : null);
     await f.stop();
     f.reopen();
     f.start();
     await f.until(view => view.mode === 'observe', '重启保持观察');
     assert.deepEqual(f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    db.exec('DROP TRIGGER fail_live_stop');
+    await f.until(() => f.views().tradeRequestStatus!('live-stop', stopId, subject).state === 'accepted', '原库恢复后补记停止');
     assert.equal(f.chain.state.sent.length, 0);
   } finally { db.close(); }
 });

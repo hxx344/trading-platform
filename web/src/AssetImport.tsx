@@ -5,7 +5,7 @@
 //   the answer, the conflicts and a lost session are handled as for the other writes; the toasts are its status line;
 // - apply sends the fingerprint the preview returned, and the server refuses a file that differs from the previewed one;
 // - the help text also says where the JSON file comes from (scripts/import-workbook.py in the install directory).
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ImportReply, ImportSummary } from '../../src/asset/views.ts';
 import { money } from './asset-format.ts';
 import type { Writer } from './AssetPage.tsx';
@@ -24,6 +24,12 @@ export async function readImportFile(file: File): Promise<unknown> {
   catch (cause) { throw cause instanceof SyntaxError ? new Error('请选择从原表生成的 JSON 导入文件') : new Error('无法读取导入文件'); }
 }
 
+function validSummary(value: Partial<ImportSummary> | null | undefined): value is ImportSummary {
+  return !!value && typeof value.source === 'string' && typeof value.baselineDate === 'string' &&
+    Number.isFinite(value.baselineTotal) && [value.rows, value.periods, value.resultingRows].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) &&
+    Array.isArray(value.retained) && value.retained.every(label => typeof label === 'string');
+}
+
 /** The workbench's summary block. */
 export function summaryLines(summary: ImportSummary): string[] {
   return [
@@ -33,34 +39,50 @@ export function summaryLines(summary: ImportSummary): string[] {
 }
 
 export function ImportPanel({ writer, gate, onClose }: { writer: Writer; gate: ImportGate; onClose: () => void }) {
-  const [source, setSource] = useState<unknown>(), [preview, setPreview] = useState<{ summary: ImportSummary; fingerprint: string } | null>(null);
+  const [preview, setPreview] = useState<{ source: unknown; summary: ImportSummary; fingerprint: string } | null>(null);
   const [fileError, setFileError] = useState('');
   const panel = useRef<HTMLElement | null>(null);
+  const selection = useRef(0);
+  const previewRequest = useRef<Promise<void> | null>(null);
+  useLayoutEffect(() => () => { selection.current++; }, []);
   useEffect(() => { panel.current?.scrollIntoView({ block: 'nearest' }); }, []);
   // Held while mounted: the automatic sync pauses and resumes however the panel goes away (asset-import-gate.ts).
   useEffect(() => gate.hold(), [gate]);
   async function choose(input: HTMLInputElement) {
+    const version = ++selection.current;
     const file = input.files?.[0];
     input.value = ''; // Let the user select the same file again after a failed preview.
-    setSource(undefined); setPreview(null); setFileError(''); writer.clear();
+    setPreview(null); setFileError(''); writer.clear();
     if (!file) return;
     let data: unknown;
-    try { data = await readImportFile(file); } catch (cause) { setFileError((cause as Error).message); return; }
-    await writer.run<Partial<ImportReply>>(IMPORT_PATH, { source: data, apply: false }, reply => {
-      if (reply.preview === true && reply.summary && reply.fingerprint) { setSource(data); setPreview({ summary: reply.summary, fingerprint: reply.fingerprint }); return; }
+    try { data = await readImportFile(file); } catch (cause) {
+      if (version === selection.current) setFileError((cause as Error).message);
+      return;
+    }
+    if (version !== selection.current) return;
+    if (previewRequest.current) await previewRequest.current;
+    if (version !== selection.current) return;
+    const request = writer.run<Partial<ImportReply>>(IMPORT_PATH, { source: data, apply: false }, reply => {
+      if (version !== selection.current) return;
+      if (reply.preview === true && validSummary(reply.summary) && typeof reply.fingerprint === 'string' && reply.fingerprint) {
+        setPreview({ source: data, summary: reply.summary, fingerprint: reply.fingerprint });
+        return;
+      }
       // The same file was imported before: the workbench closes the dialog and keeps the ledger as it is.
-      if (reply.preview === false) { onClose(); return; }
+      if (reply.preview === false && reply.alreadyImported === true) { onClose(); return; }
       setFileError('未收到预览结果，请重新选择文件');
     }, { preview: true, saved: () => '这份原表已导入，保留当前修改' });
+    previewRequest.current = request;
+    try { await request; } finally { if (previewRequest.current === request) previewRequest.current = null; }
   }
   // An answer without the result (api.ts answers {}): the ledger is read again and the workbench's message says to check it.
-  const apply = () => { if (preview) void writer.run<Partial<ImportReply>>(IMPORT_PATH, { source, apply: true, fingerprint: preview.fingerprint }, onClose, { saved: reply => reply.preview === false ? '原表已导入，旧数据已自动备份' : '未收到导入结果，请重新打开账本核实' }); };
+  const apply = () => { if (preview) void writer.run<Partial<ImportReply>>(IMPORT_PATH, { source: preview.source, apply: true, fingerprint: preview.fingerprint }, onClose, { saved: reply => reply.preview === false ? '原表已导入，旧数据已自动备份' : '未收到导入结果，请重新打开账本核实' }); };
   const error = fileError || writer.errorOf(IMPORT_PATH);
   return <section ref={panel} className="panel edit-panel import-panel" aria-label="导入原表数据">
     <h2>导入原表数据</h2>
     <p className="help">选择从《资产统计.xlsx》生成的 JSON 文件，先核对内容，再导入到当前账本。</p>
     <div className="form-grid">
-      <label>原表导入文件（JSON）<input type="file" accept=".json,application/json" disabled={writer.busy} onChange={event => void choose(event.currentTarget)} /></label>
+      <label>原表导入文件（JSON）<input type="file" accept=".json,application/json" disabled={writer.busy && !previewRequest.current} onChange={event => void choose(event.currentTarget)} /></label>
       {preview ? <div className="import-summary"><strong>{preview.summary.source}</strong>{summaryLines(preview.summary).map(line => <p key={line}>{line}</p>)}</div> : null}
       <p className="help">已有手动修改、只读 API 连接及同步余额会保留。导入前自动备份；旧示例快照保留在历史记录，不参与真实资产曲线。当前估值会随实时行情变化。</p>
       <p className="help">导入文件由随本服务安装的脚本生成：它在安装目录下的 <code>{IMPORT_SCRIPT_PATH}</code>（默认安装目录 <code>{DEFAULT_APP_DIR}</code>），复制到装有 openpyxl 的电脑上运行 <code>{IMPORT_SCRIPT}</code>，得到 imported-ledger.json。</p>

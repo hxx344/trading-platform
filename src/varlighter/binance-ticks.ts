@@ -103,6 +103,8 @@ export function createBinanceTickFeed({ connect, fetchImpl, now, monoNow, log, r
   }
   function drop(reason: string | null): void {
     const current = socket;
+    // 配对更新可在两次 flush 之间重连，新连接的同价首包也必须属于新段。
+    if (reason !== null) for (const symbol of tops.keys()) recorder.markGap(BINANCE_LEG_PREFIX + symbol);
     socket = null; connected = false; subscribed = new Set(); tops.clear();
     if (current) {
       current.onopen = current.onmessage = current.onclose = current.onerror = null;

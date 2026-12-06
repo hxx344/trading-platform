@@ -575,7 +575,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         if (!res?.success || res.returnData.length < 322) continue;
         try {
           const rd = decodeRoundData(res.returnData);
-          if (rd.roundId > 0n && rd.answer > 0n && rd.updatedAt > 0n) {
+          if (rd.roundId === roundIds[i] && rd.answer > 0n && rd.updatedAt > 0n) {
             const cr = roundNum(scaleBigInt(rd.answer, APYX_DECIMALS.oracle, 8), 6);
             if (cr !== null) {
               out.push({ roundId: rd.roundId.toString(), at: Number(rd.updatedAt) * 1_000, cr });

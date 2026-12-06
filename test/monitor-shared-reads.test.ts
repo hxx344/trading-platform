@@ -1,6 +1,8 @@
 // What the market service's monitor readers share (src/monitor/shared-reads.ts): the Binance funding terms, the Hyperliquid
 // xyz contexts, and the spread collector's Binance marks in place of premiumIndex reads. Every venue is the stand-in.
 import test from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { createMonitorData } from '../src/market/monitor-data.ts';
 import assert from 'node:assert/strict';
 import { createBinanceGate } from '../src/vendor/anthropic-market.mjs';
 import type { PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
@@ -125,4 +127,57 @@ test('行情服务：Anthropic 卡片与多所对比共用 Hyperliquid xyz 的�
   const [refused, expected] = [await readers.anthropicQuote(signal()), await alone.anthropicQuote(signal())];
   assert.deepEqual([refused.xyz, refused.errors.xyz], [null, expected.errors.xyz]);
   assert.match(String(refused.errors.xyz), /500/);
+});
+test('行情服务在途共享读取：取消一位原油读者及时返回，停服才中止底层 fundingInfo', async () => {
+  const venues = fakeAnthropicVenues({ now: Date.now });
+  let reportStarted!: (life: AbortSignal) => void;
+  const started = new Promise<AbortSignal>(resolve => { reportStarted = resolve; });
+  let requests = 0;
+  const data = createMonitorData({ log: () => {}, fetchImpl: async (url, init) => {
+    if (!url.includes('/fundingInfo')) return venues.fetch(url, init);
+    requests++;
+    const life = init.signal!;
+    reportStarted(life);
+    return new Promise<Response>((_, reject) => life.addEventListener('abort', () => reject(life.reason), { once: true }));
+  } });
+  const caller = new AbortController();
+  let returned = false;
+  const read = (signal: AbortSignal) => data.call('monitor.oil.quote', null, signal);
+  const first = assert.rejects(read(caller.signal), { name: 'AbortError' }).then(() => { returned = true; });
+  const other = assert.rejects(read(new AbortController().signal), { name: 'AbortError' });
+  const life = await started;
+  try {
+    await flush();
+    caller.abort();
+    await flush();
+    assert.equal(life.aborted, false);
+    assert.equal(returned, true);
+  } finally {
+    data.close();
+    await Promise.all([first, other]);
+  }
+  assert.equal(life.aborted, true);
+  assert.equal(requests, 1);
+});
+
+test('金油目录由行情服务拥有，单读者取消不打断同轮报价，停服释放实际请求', async () => {
+  let signalRead!: AbortSignal, requests = 0;
+  const data = createMonitorData({ log: () => {}, fetchImpl: async (url, init) => {
+    assert.ok(url.endsWith('/exchangeInfo'));
+    requests++;
+    signalRead = init.signal!;
+    return new Promise<Response>((_, reject) => signalRead.addEventListener('abort', () => reject(signalRead.reason), { once: true }));
+  } });
+  const caller = new AbortController();
+  const read = (signal: AbortSignal) => data.call('monitor.goldoil.quote', null, signal);
+  const first = assert.rejects(read(caller.signal), { name: 'AbortError' });
+  const second = assert.rejects(read(new AbortController().signal), { name: 'AbortError' });
+  try {
+    await flush();
+    caller.abort();
+    await first;
+    assert.equal(signalRead.aborted, false);
+  } finally { data.close(); await second; }
+  assert.equal(signalRead.aborted, true);
+  assert.equal(requests, 1);
 });

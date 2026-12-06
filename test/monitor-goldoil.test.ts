@@ -268,6 +268,15 @@ test('页面数据：按油腿取比值，缺腿断线；区间统计与缺口�
   assert.deepEqual(withGoldOilBreaks(sampled, cl).map(point => [point.time - t0, point.ratio === null]), [[0, false], [2 * BAR, false], [3 * BAR, true], [6 * BAR, false]]);
 });
 
+test('目录中 XAU 不是永续时金油单独报错，原油报价继续刷新', async t => {
+  const { env, venues, store, monitor, dispose } = goldEnv();
+  t.after(dispose);
+  const gold = monitor(), oil = createOilMonitor({ store, gate: createBinanceGate(), fetchImpl: venues.fetch, now: () => env.clock, log: () => {} });
+  venues.xauContractType = 'CURRENT_QUARTER';
+  await Promise.all([gold.refreshQuote(), oil.refreshQuote()]);
+  assert.deepEqual([gold.quote(), gold.status().quoteError, oil.quote()!.status], [null, '合约类型、状态或计价资产不符', 'live']);
+});
+
 test('失败：429 后原油与金油比共用 Binance 冷却，冷却结束后都恢复；合约目录读不到时报价同样失败并给中文原因', async () => {
   const { env, venues, store, dispose } = goldEnv();
   try {

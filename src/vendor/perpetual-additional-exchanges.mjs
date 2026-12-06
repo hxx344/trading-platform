@@ -1,7 +1,8 @@
 // 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/additional-exchanges.mjs（提交 c84ba27），改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）；另按 perpetual-equities.mjs 的核对清单扩充两处的每股合约（docs/monitor.md《股票类合约跨所配对》）。
 // Public feeds only. Robinhood Lighter is a separate deployment and order book;
 // Entropy is the `io` HIP-3 namespace, not Hyperliquid's native perpetual venue.
-import { AUXILIARY_BOOK_POLL_MS, RH_LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
+import { AUXILIARY_BOOK_POLL_MS, MAX_CATALOG_BYTES, RH_LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
+import { readJsonResponse } from './response.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { verifiedEquityTicker } from './perpetual-equities.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
@@ -30,9 +31,10 @@ function quote(market, receivedAt, sourceTime, fields, venueTime = sourceTime, u
   return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
 }
 async function request(url, options, fetchImpl, signal) {
-  const response = await fetchImpl(url, { ...options, signal: anySignal([signal], 15000) });
+  const requestSignal = anySignal([signal], 15_000);
+  const response = await fetchImpl(url, { ...options, signal: requestSignal });
   if (!response.ok) throw new Error(`公开合约目录请求失败 (${response.status})`);
-  return response.json();
+  return readJsonResponse(response, { maxBytes: MAX_CATALOG_BYTES, signal: requestSignal });
 }
 
 export function entropyShareIdentity(symbol, verifiedTicker = verifiedEquityTicker) {

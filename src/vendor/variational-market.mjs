@@ -165,7 +165,7 @@ export function isVariationalPath(path) {
       else if (k === 'status' || k === 'order_by') { if (!VARIATIONAL_WORD_RE.test(v)) return false; }
       else if (k === 'order') { if (v !== 'asc' && v !== 'desc') return false; }
       else if (k === 'limit') { if (!/^(?:[1-9]\d?|100)$/.test(v)) return false; }
-      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,4})$/.test(v)) return false; }
+      else if (k === 'offset') { if (!/^(?:0|[1-9]\d{0,14})$/.test(v)) return false; }
       else return false;
     }
     return true;

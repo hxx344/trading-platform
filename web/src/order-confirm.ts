@@ -79,6 +79,9 @@ export async function executeOrderConfirm<R>(options: OrderConfirmOptions<R>): P
       return { result, text: formatAccepted(result) };
     }, {
       recoverOnly: recovering,
+      beforeNewRequest() {
+        if (!dialog.isAlive() || currentPreviewId() !== previewId) throw new Error('预览已变化，请重新预览。');
+      },
       async replacePending(original) {
         if (original.target === previewId || !dialog.isAlive() || currentPreviewId() !== previewId) return false;
         if (!original.target) {

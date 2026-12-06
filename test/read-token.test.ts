@@ -2,7 +2,7 @@
 // limits, expiry and its reminders, and the page-only management.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -47,8 +47,8 @@ function views(overrides: Partial<ServiceViews> = {}): ServiceViews {
   };
 }
 
-async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews>, readTokens = true } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews>, readTokens = true, dataDir = undefined as string | undefined } = {}) {
+  const dir = dataDir ?? mkdtempSync(join(tmpdir(), 'tp-read-token-'));
   const h = createHarness();
   bindAccounts(h.ex);
   const lines: string[] = [];
@@ -68,7 +68,7 @@ async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews
   const read = (token: string, path: string, init: RequestInit = {}) => fetch(base + path, { ...init, headers: { authorization: `Bearer ${token}`, ...init.headers as Record<string, string> } });
   return {
     dir, base, cookie, lines, tokens, sessionPost, generate, read,
-    async close() { await new Promise(resolve => server.close(resolve)); h.dispose(); rmSync(dir, { recursive: true, force: true }); },
+    async close() { await new Promise(resolve => server.close(resolve)); h.dispose(); if (!dataDir) rmSync(dir, { recursive: true, force: true }); },
   };
 }
 const clock = { now: Date.UTC(2026, 10, 19) };
@@ -338,7 +338,7 @@ test('只读令牌：文件只存摘要且为 600；吊销后立即 401；到期
   try {
     const token = await s.generate();
     const file = join(s.dir, READ_TOKEN_FILE);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.ok(!readFileSync(file, 'utf8').includes(token.slice(4)), '文件里没有令牌明文');
     const view = (await (await fetch(`${s.base}/api/read-token`, { headers: { cookie: s.cookie } })).json() as { tokens: { state: string; expiresAt: number; warn: boolean }[] }).tokens[0]!;
     assert.equal(view.state, 'active');
@@ -399,6 +399,29 @@ test('只读令牌：生成与吊销只接受会话与请求标记；令牌文�
     assert.deepEqual(broken.check(token), { ok: false, reason: 'none' });
     assert.match(broken.view().error ?? '', /格式无效/);
   } finally { await s.close(); }
+});
+
+test('打码：DEX 自编号在字段、待核对事件和服务日志使用同一别名，保留运行序号与金额', () => {
+  const seen = new Map<string, string>(), redact = createRedactor(Buffer.alloc(32, 7), (alias, original) => seen.set(alias, original));
+  const id = 2 ** 46 + 5, hex = '0X' + id.toString(16).toUpperCase().padStart(32, '0'), hash = 'ada0fa67cb648000';
+  const probe = redact({ clientId: id, cloid: hex, client_order_indexes: [id], seq: 5, marketId: 11, quantity: 1.25, accountHash: hash },
+    '/api/varlighter/order-bench') as { clientId: string; accountHash: string };
+  assert.match(probe.clientId, /^acct-[0-9a-f]{8}$/);
+  assert.equal(seen.get(probe.clientId), String(id));
+  assert.deepEqual(probe, { clientId: probe.clientId, cloid: probe.clientId, client_order_indexes: [probe.clientId], seq: 5, marketId: 11, quantity: 1.25, accountHash: probe.accountHash });
+  const diagnostic = `第 5 笔 seq=5 clientId=${id} ${hex}，遗留未决单 #${id}，订单 ${id}，原账户指纹 ${hash}`;
+  assert.deepEqual(redact({ text: diagnostic }, '/api/logs'),
+    { text: `第 5 笔 seq=5 clientId=${probe.clientId} ${probe.clientId}，遗留未决单 #${probe.clientId}，订单 ${probe.clientId}，原账户指纹 ${probe.accountHash}` });
+  assert.deepEqual(redact({ key: 'orderbench:pending:' + id, reasons: ['待核对起号 ' + id] }, '/api/varlighter/state'),
+    { key: 'orderbench:pending:' + probe.clientId, reasons: ['待核对起号 ' + probe.clientId] });
+  const direct = redact({ fills: [{ oid: id, cloid: null }, { oid: id + 1, cloid: hex }] }, '/api/varlighter/entropy-cost') as
+    { fills: { oid: string; cloid: string | null }[] };
+  assert.deepEqual(direct.fills[0], { oid: probe.clientId, cloid: null });
+  const linked = direct.fills[1]!;
+  assert.equal(linked.cloid, probe.clientId);
+  assert.equal(seen.get(linked.oid), String(id + 1));
+  const article = { link: 'https://news.invalid/item/' + hex + '?clientId=15', marketId: 23, seq: 15 };
+  assert.deepEqual(redact(article, '/api/news'), article);
 });
 
 test('打码：字段名不分大小写与下划线；地址类字段里的地址与别处同一别名；数组逐项处理，对象按普通对象处理', () => {
@@ -602,6 +625,32 @@ test('只读令牌：全部吊销后别名与密钥一起换掉；令牌文件�
   } finally { await s.close(); }
 });
 
+test('密码更新清理后重启，旧只读令牌持续返回 401，统计刷新保留空状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-revocation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, READ_TOKEN_FILE);
+  const old = await start({ dataDir: dir });
+  let token: string;
+  try {
+    token = await old.generate(['system']);
+    const response = await old.read(token, '/api/status');
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+    old.tokens!.flush();
+  } finally { await old.close(); }
+  // After the installer confirms activation it removes the file. The new writer may already have loaded it.
+  const restarted = await start({ dataDir: dir });
+  try {
+    rmSync(file);
+    const response = await restarted.read(token, '/api/status');
+    assert.equal(response.status, 401);
+    assert.equal((await response.json() as { code: string }).code, 'token');
+    restarted.tokens!.flush();
+    assert.deepEqual(restarted.tokens!.view().tokens, []);
+    assert.equal(existsSync(file), false);
+  } finally { await restarted.close(); }
+});
+
 test('只读令牌：到期提醒按令牌分别发，文字写明名称与编号', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
   const start0 = Date.UTC(2026, 10, 19);
@@ -651,6 +700,26 @@ test('只读令牌：文件被外部删除后，不经令牌请求直接生成�
     assert.throws(() => statSync(file), /ENOENT/);
     assert.ok(lines.some(line => line.includes('文件已被删除')));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('改密码的清理待确认时旧进程和重新打开的 HTTP 服务均进入吊销状态，重试后可重新签发', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-password-generation-'));
+  const old = await start({ dataDir: dir });
+  const token = await old.generate(['system']);
+  assert.equal((await old.read(token, '/api/read-token/self')).status, 200);
+  const witness = join(dir, '.read-token-start-pending');
+  writeFileSync(witness, '');
+  const cold = await start({ dataDir: dir });
+  t.after(async () => { await cold.close(); await old.close(); rmSync(dir, { recursive: true, force: true }); });
+  for (const service of [old, cold]) {
+    assert.equal((await service.read(token, '/api/read-token/self')).status, 401);
+    assert.equal((await service.sessionPost('/api/read-token/generate', ALL)).status, 409);
+    assert.deepEqual(service.tokens!.view().tokens, []);
+  }
+  rmSync(join(dir, READ_TOKEN_FILE)); rmSync(witness);
+  const fresh = await cold.generate(['system']);
+  assert.equal((await cold.read(fresh, '/api/read-token/self')).status, 200);
+  assert.equal((await old.read(token, '/api/read-token/self')).status, 401);
 });
 
 test('只读令牌：没有 portfolio 的令牌读 /api/status 只得到运行状态，不含飞书消息原文与账户行情流；日志属于 portfolio', async () => {
@@ -896,6 +965,7 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       '/api/varlighter/arb',
       '/api/varlighter/arb/history?symbol=xyz%3ASKHX%7Centropy%3ASKHX&hours=24&points=0',
       '/api/varlighter/accounts?trades=5&points=0&live=1',
+      '/api/varlighter/accounts?venue=entropy&trades=1&funding=1',
       '/api/varlighter/entropy-cost?from=0&limit=10',
       '/api/varlighter/lead?compact=1',
       '/api/varlighter/lead/analyze?symbol=NVDA&hours=6&events=30&series=0',
@@ -1033,6 +1103,106 @@ test('只读令牌：样本、逐笔、信号的分页导出另计每分钟 120 
   assert.ok(bSlots.every(Boolean));
   assert.equal(tokens.admit('b', true), null, '并发上限对导出同样有效');
   for (const rel of bSlots) rel!();
+});
+
+const bulkPages = ['samples', 'ticks', 'signals'].map(path =>
+  `/api/varlighter/${path}?symbol=rh%3ABTC%7Clighter%3ABTC&limit=1${path === 'ticks' ? '&leg=a' : ''}`);
+const plainPage = '/api/varlighter/state';
+
+test('只读 HTTP：三个导出入口共享 120 次，普通读取另计 120 次，两令牌分开滚动恢复', async () => {
+  let at = Date.UTC(2026, 11, 6);
+  const seen = new Set<string>();
+  const s = await start({ now: () => at, extra: { varlighter: { page: async request => {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.noFetch, true);
+    seen.add(request.path);
+    return { status: 200, body: { items: [{ price: 37, wallet: ADDRESS }], next: null } };
+  } } } });
+  try {
+    const a = await s.generate(['portfolio'], 'A'), b = await s.generate(['portfolio'], 'B');
+    const check = async (token: string, path: string, expected: number) => {
+      const res = await s.read(token, path);
+      assert.equal(res.status, expected, path);
+      if (expected === 429) {
+        assert.equal((await res.json() as { code: string }).code, 'token_rate');
+      } else {
+        const value = await res.json() as { items: { price: number; wallet: string }[] };
+        assert.equal(value.items[0]?.price, 37);
+        assert.notEqual(value.items[0]?.wallet, ADDRESS);
+      }
+    };
+    const fill = async (bulk: string, plain: string) => {
+      for (let i = 0; i < 120; i++) {
+        await check(bulk, bulkPages[i % 3]!, 200);
+        await check(plain, plainPage, 200);
+      }
+      for (const path of bulkPages) await check(bulk, path, 429);
+      await check(plain, plainPage, 429);
+    };
+    await fill(a, b);
+    at += 30_000;
+    await fill(b, a);
+    at += 30_001;
+    await check(a, bulkPages[0]!, 200); await check(a, plainPage, 429);
+    await check(b, plainPage, 200); await check(b, bulkPages[2]!, 429);
+    at += 30_000;
+    await check(a, plainPage, 200); await check(b, bulkPages[1]!, 200);
+    assert.deepEqual(seen, new Set(['samples', 'ticks', 'signals', 'state']));
+  } finally { await s.close(); }
+});
+
+test('只读 HTTP：普通与批量共用每令牌 4 个及全局 8 个槽，完成、中断和 413 逐一释放', { timeout: 15_000 }, async () => {
+  type Reply = { status: number; body: unknown };
+  let onEnter: ((finish: (value: Reply) => void) => void) | undefined;
+  const ok = { status: 200, body: { items: [1] } };
+  const held: ((value: Reply) => void)[] = [];
+  const s = await start({ extra: { varlighter: { page: async () => {
+    const enter = onEnter; onEnter = undefined;
+    if (!enter) return ok;
+    return new Promise<Reply>(finish => { held.push(finish); enter(finish); });
+  } } } });
+  try {
+    const a = await s.generate(['portfolio'], 'A'), b = await s.generate(['portfolio'], 'B'), c = await s.generate(['portfolio'], 'C');
+    const hold = async (token: string, path: string) => {
+      const entered = new Promise<(value: Reply) => void>(resolve => { onEnter = resolve; });
+      const client = new AbortController();
+      const result = s.read(token, path, { signal: client.signal }).then(async res => ({ status: res.status, body: await res.json() }));
+      const finish = await Promise.race([entered, result.then(res => assert.fail(`应进入视图，收到 ${res.status}`))]);
+      return { client, result, finish };
+    };
+    const check = async (token: string, path: string, status: number) => {
+      const res = await s.read(token, path);
+      assert.equal(res.status, status);
+      if (status === 429) assert.equal((await res.json() as { code: string }).code, 'token_rate');
+      else await res.arrayBuffer();
+    };
+    const slots = [];
+    for (const token of [a, b]) {
+      for (const path of [plainPage, ...bulkPages]) slots.push(await hold(token, path));
+      await check(token, plainPage, 429);
+    }
+    await check(c, bulkPages[0]!, 429);
+    slots[0]!.finish(ok);
+    assert.equal((await slots[0]!.result).status, 200);
+    slots[0] = await hold(c, bulkPages[0]!);
+    await check(a, plainPage, 429);
+    slots[1]!.finish({ status: 200, body: { payload: 'x'.repeat(513 * 1024) } });
+    const oversized = await slots[1]!.result;
+    assert.equal((oversized.body as { code: string }).code, 'too_large');
+    assert.equal(oversized.status, 413);
+    slots[1] = await hold(a, plainPage);
+    await check(c, plainPage, 429);
+    slots[2]!.client.abort();
+    await assert.rejects(slots[2]!.result, { name: 'AbortError' });
+    const deadline = performance.now() + 2_000;
+    while (!s.lines.some(line => line.includes('连接中断')) && performance.now() < deadline) await new Promise(r => setTimeout(r, 5));
+    assert.ok(s.lines.some(line => line.includes('连接中断')));
+    await check(b, plainPage, 429); // B still has all four of its own requests in flight.
+    await check(a, plainPage, 200);
+  } finally {
+    for (const finish of held) finish(ok);
+    await s.close();
+  }
 });
 
 test('只读令牌：接受 gzip 且应答不小于 4 KiB 时压缩发出，413 仍按压缩前字节；小应答、不接受 gzip 时原样', async () => {
@@ -1418,6 +1588,11 @@ test('只读令牌：MEV 的 rpcHost/executor/owner/operator/fault/hash 全部�
 
 test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quotes=0&limit= 服务端裁剪与 400 校验', async () => {
   clock.now = Date.UTC(2026, 10, 19);
+  const publicSignal = {
+    id: 's1', pairKey: 'BTC-binance-bybit', base: 'BTC', quoteCurrency: 'USDT',
+    long: { exchange: 'binance', symbol: 'BTCUSDT' }, short: { exchange: 'bybit', symbol: 'BTCUSDT' },
+    grossSpreadPercent: 1, referenceBuyPrice: 100, referenceSellPrice: 101, observedAt: clock.now, expiresAt: clock.now + 10_000,
+  };
   const s = await start({
     extra: {
       monitor: {
@@ -1436,7 +1611,8 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
           opportunities: () => ({
             status: 'live',
             quotes: [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }],
-            signals: [{ id: 's1', base: 'BTC' }, { id: 's2', base: 'ETH' }],
+            signals: [{ ...publicSignal, spotTransfer: { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 } }, { id: 's2', base: 'ETH' }],
+            crossexFilter: { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 },
           }),
         }),
       },
@@ -1459,15 +1635,23 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
     assert.equal(oppBody.quoteCount, 2);
     assert.deepEqual(oppBody.signals.map(sig => sig.id), ['s1']);
     assert.equal(oppBody.totalSignals, 2);
+    assert.equal(Object.hasOwn(oppBody, 'crossexFilter'), false);
+    assert.deepEqual(oppBody.signals[0], publicSignal);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?quotes=2')).status, 400);
     assert.equal((await s.read(pub, '/api/monitor/perpetual/opportunities-v2?limit=999')).status, 400);
 
     // 不带参数时保持原样返回
     const fullOpp = await s.read(pub, '/api/monitor/perpetual/opportunities-v2');
     assert.equal(fullOpp.status, 200);
-    const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: unknown[] };
+    const fullOppBody = await fullOpp.json() as { quotes: unknown[]; signals: object[] };
     assert.equal(fullOppBody.quotes.length, 2);
     assert.equal(fullOppBody.signals.length, 2);
+    assert.equal(Object.hasOwn(fullOppBody, 'crossexFilter'), false);
+    assert.deepEqual(fullOppBody.signals[0], publicSignal);
+    const page = await fetch(s.base + '/api/monitor/perpetual/opportunities-v2', { headers: { cookie: s.cookie } });
+    const pageBody = await page.json() as { crossexFilter: unknown; signals: { spotTransfer?: unknown }[] };
+    assert.deepEqual(pageBody.crossexFilter, { requireSpotTransfer: true, blockedBases: ['EXAMPLE'], revision: 7, excluded: 4 });
+    assert.deepEqual(pageBody.signals[0]!.spotTransfer, { networks: ['synthetic'], checkedAt: 1, expiresAt: 2 });
   } finally { await s.close(); }
 });
 

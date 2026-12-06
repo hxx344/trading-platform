@@ -114,8 +114,8 @@ test('official discovery carries explicit class and settlement evidence, rejecti
   const binanceRows = [binanceBase, { ...binanceBase, symbol: 'ETHUSDT', baseAsset: 'ETH', underlyingType: undefined }, { ...binanceBase, symbol: 'GOLDUSDT', baseAsset: 'GOLD', underlyingSubType: ['commodity'] }];
   const bybitBase = { symbol: 'BTCUSDT', baseCoin: 'BTC', quoteCoin: 'USDT', settleCoin: 'USDT', contractType: 'LinearPerpetual', status: 'Trading', symbolType: '', isPreListing: false };
   const bybitRows = [bybitBase, { ...bybitBase, symbol: 'ETHUSDT', baseCoin: 'ETH', symbolType: undefined }, { ...bybitBase, symbol: 'NEWUSDT', baseCoin: 'NEW' }, { ...bybitBase, symbol: 'INNOUSDT', baseCoin: 'INNO', symbolType: 'innovation' }, { ...bybitBase, symbol: 'GOLDUSDT', baseCoin: 'GOLD', symbolType: 'commodity' }, { ...bybitBase, symbolType: 'crypto', symbol: 'SOLUSDT', baseCoin: 'SOL' }];
-  const binance = await discoverMarkets('binance', { fetchImpl: async url => ({ ok: true, json: async () => url.endsWith('fundingInfo') ? [] : { symbols: binanceRows } }) });
-  const bybit = await discoverMarkets('bybit', { fetchImpl: async () => ({ ok: true, json: async () => ({ retCode: 0, result: { list: bybitRows, nextPageCursor: '' } }) }) });
+  const binance = await discoverMarkets('binance', { fetchImpl: async url => Response.json(url.endsWith('fundingInfo') ? [] : { symbols: binanceRows }) });
+  const bybit = await discoverMarkets('bybit', { fetchImpl: async () => Response.json({ retCode: 0, result: { list: bybitRows, nextPageCursor: '' } }) });
   assert.deepEqual(binanceRows.map(row => binance.find(q => q.symbol === row.symbol).identityVerified), [true, false, false]);
   assert.deepEqual(bybitRows.map(row => bybit.find(q => q.symbol === row.symbol).identityVerified), [true, false, false, true, false, false]);
   assert.equal(bybit.find(q => q.symbol === 'BTCUSDT').identitySource, 'symbolType='); assert.equal(bybit.find(q => q.symbol === 'ETHUSDT').identitySource, 'symbolType=unknown');

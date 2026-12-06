@@ -8,6 +8,8 @@ Var（Variational Omni）与 Lighter 两个场所——Lighter RH（`api.rh.ligh
 
 ## 1 范围（v0.80.0，R2）
 
+现行采集按每个对手场所最多 10 个配对、全局并发 4 个、每轮最多 8 秒询价。旧参数超过上限时，其余配对仍可采集公开报价。Lighter 仅有心跳时不延长一档或单标的失联计时。ticker 超过一秒时，按原盘口确认时刻回退。详见[跨层回放及服务装配核查](reviews/2026-12-06-venues-audit.md)。
+
 - 新模块，只读公开接口，只写自己的 `varlighter.sqlite`；不碰执行器、划转、资金与凭据。按 [code-review.md](code-review.md) 定为 R2。
 - 默认开启（与 EQN 快讯一样），`config.json` 写 `"varLighter": false` 关闭；没有需要导入的工作台数据，不进「从工作台导入」。
 - 工作台没有对应页面；页面骨架照 Ondo 页，见 [frontend.md](frontend.md)《DEX 价差页》。

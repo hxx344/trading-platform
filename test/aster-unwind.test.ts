@@ -15,9 +15,9 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { independentTradeRequestReaders } from '../src/service/independent-trade-requests.ts';
 import { openStore } from '../src/store.ts';
-import { add, cmp, sub } from '../src/decimal.ts';
+import { add, cmp, mul, sub } from '../src/decimal.ts';
 import { createHarness } from './harness.ts';
-import { CREDENTIALS, FakeAster, LONG, MAIN, NOW, SHORT, json, symbolInfo } from './aster-fake.ts';
+import { CREDENTIALS, FakeAster, LONG, MAIN, NOW, OTHER_WALLETS, SHORT, json, symbolInfo, type FakeWallets } from './aster-fake.ts';
 
 interface BookOrder {
   clientOrderId: string;
@@ -64,8 +64,8 @@ class UnwindFakeAster extends FakeAster {
   clockNow = NOW;
   private readonly origFetch: (url: string, init: RequestInit) => Promise<Response>;
 
-  constructor() {
-    super();
+  constructor(wallets?: FakeWallets) {
+    super(wallets);
     this.origFetch = this.fetch;
     this.fetch = this.handleFetch;
     this.info = [
@@ -88,8 +88,8 @@ class UnwindFakeAster extends FakeAster {
   syncPositions(): void {
     const longAmt = cmp(this.posLong, '0') > 0 ? this.posLong : '0';
     const shortAmt = cmp(this.posShort, '0') > 0 ? `-${this.posShort}` : '0';
-    const longAccount = this.reversedOrientation ? SHORT.user : LONG.user;
-    const shortAccount = this.reversedOrientation ? LONG.user : SHORT.user;
+    const longAccount = this.reversedOrientation ? this.wallets.short.user : this.wallets.long.user;
+    const shortAccount = this.reversedOrientation ? this.wallets.long.user : this.wallets.short.user;
     const extraLongAccount = this.ambiguousSideA
       ? [{ symbol: 'XAGUSD1', positionSide: 'SHORT', direction: 'short', amount: '-5', positionAmt: '-5', entryPrice: '44', markPrice: '44.05', unRealizedProfit: '0', updateTime: this.clockNow }]
       : [];
@@ -108,8 +108,8 @@ class UnwindFakeAster extends FakeAster {
     const activeFor = (accountId: string) => [...this.bookOrders.values()]
       .filter(o => o.accountId === accountId && (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED'))
       .map(o => ({ symbol: o.symbol, clientOrderId: o.clientOrderId, orderId: o.orderId, side: o.side, positionSide: o.positionSide, price: o.price, origQty: o.origQty, executedQty: o.executedQty, status: o.status }));
-    this.openOrders.set(LONG.user, activeFor(LONG.user));
-    this.openOrders.set(SHORT.user, activeFor(SHORT.user));
+    this.openOrders.set(this.wallets.long.user, activeFor(this.wallets.long.user));
+    this.openOrders.set(this.wallets.short.user, activeFor(this.wallets.short.user));
   }
 
   fillRestingOrder(clientOrderId: string, qty?: string, fillPrice?: string): BookOrder {
@@ -255,13 +255,15 @@ class UnwindFakeAster extends FakeAster {
   };
 }
 
-function setupUnwind({ limit = 2400, reserve = 200 } = {}) {
+function setupUnwind({ limit = 2400, reserve = 200, venue, sharedClient, pairId = 'xau' }: {
+  limit?: number; reserve?: number; venue?: UnwindFakeAster; sharedClient?: AsterClient; pairId?: string;
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-unwind-'));
-  const fake = new UnwindFakeAster();
+  const fake = venue ?? new UnwindFakeAster();
   let micros = BigInt(NOW) * 1000n;
   const budget = new RequestBudget({ limitPerMinute: limit, adlReserve: reserve, now: () => fake.clockNow });
-  const client = new AsterClient({ budget, fetchImpl: fake.fetch, microseconds: () => micros, timeoutMs: 1_000 });
-  const lookup = (id: string) => { const found = CREDENTIALS.get(id); if (!found) throw new Error('missing'); return found; };
+  const client = sharedClient ?? new AsterClient({ budget, fetchImpl: fake.fetch, microseconds: () => micros, timeoutMs: 1_000 });
+  const lookup = (id: string) => { const found = Object.values(fake.wallets).find(w => w.user === id); if (!found) throw new Error('missing'); return found; };
   const trading = new AsterTradingConnector({ client, credentials: lookup, now: () => fake.clockNow });
   let pairEnabled = true;
   let openAdl = false;
@@ -273,7 +275,7 @@ function setupUnwind({ limit = 2400, reserve = 200 } = {}) {
     maxAgeMs: 45_000,
     checkedAt: fake.clockNow,
     pairs: [{
-      pairId: 'xau',
+      pairId,
       enabled: pairEnabled,
       long: {
         account: '***2b2b', state: 'fresh' as const, sampledAt: fake.clockNow, ageMs: 0, note: null,
@@ -296,7 +298,7 @@ function setupUnwind({ limit = 2400, reserve = 200 } = {}) {
     dir,
     trading,
     ...(opts?.depthStream ? { depthStream: opts.depthStream } : {}),
-    pairs: () => [{ id: 'xau', enabled: pairEnabled, mainAccountId: MAIN.user, long: LONG.user, short: SHORT.user }],
+    pairs: () => [{ id: pairId, enabled: pairEnabled, mainAccountId: fake.wallets.main.user, long: fake.wallets.long.user, short: fake.wallets.short.user }],
     positionsView: positionsSnapshot,
     hasOpenAdl: () => openAdl,
     isWriterActive: () => opts?.writer ? !opts.writer.retired : writerActive,
@@ -630,7 +632,7 @@ test('有界未知恢复（L039/L091/L093/L212）：超时未知阻塞发新单�
     await engine.tick();
     const haltedState = engine.views.state('xau').activeTask!;
     assert.equal(haltedState.status, 'halted');
-    assert.match(haltedState.reason ?? '', /持仓从 .* 降至/);
+    assert.match(haltedState.reason ?? '', /持仓为 .*预期/);
     // Passive read-only check resets cleanly and clicking cancel on halted task once book cleared closes task.
     ctx.fake.bookOrders.clear();
     ctx.fake.syncOpenOrders();
@@ -743,6 +745,10 @@ test('撤单连续失败达上限暂停告警后不再每轮重发 DELETE 或刷
 
 test('并发与报文防护（P0/P1/P2）：depth 异步期间 WS 成清止盈不再超发、refreshScene 撕裂防护、对锁暂停与超量回报拦截', async () => {
   // 1. Report validation (L212): rejects overfill executedQty > origQty and mismatched FILLED qty.
+  const priced = { status: 'CANCELED', clientOrderId: 'unw-timestamp', symbol: 'XAGUSD1', orderId: '7', side: 'SELL',
+    positionSide: 'BOTH', price: '44', origQty: '10', executedQty: '1', avgPrice: '44', time: NOW };
+  assert.equal(limitOrderReport(priced).fillPriceAt, null);
+  assert.equal(limitOrderReport({ ...priced, updateTime: NOW + 100 }).fillPriceAt, NOW + 100);
   assert.throws(() => limitOrderReport({
     clientOrderId: 'unw-1', orderId: 1, symbol: 'XAGUSD1', side: 'BUY', positionSide: 'SHORT',
     price: '44', origQty: '10', executedQty: '12', avgPrice: '44', status: 'PARTIALLY_FILLED', updateTime: NOW,
@@ -2788,5 +2794,550 @@ test('标记价急撤保护、Phase A 标记价跳变拦截、单边成交即时
   } finally {
     tdEng.close();
     tdCtx.cleanup();
+  }
+});
+
+test('拆单实际持仓增减均须与预期一致，成交缺少均价时等待同一原单补证', async () => {
+  for (const scenario of ['higher-position', 'missing-average']) {
+    const ctx = setupUnwind();
+    const engine = ctx.makeEngine();
+    try {
+      const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+      engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+      if (scenario === 'higher-position') ctx.fake.script('POST /fapi/v3/order', () => json({ code: -1000, msg: 'unknown' }, 503));
+      await engine.tick();
+      const state = () => engine.views.state('xau');
+      if (scenario === 'higher-position') {
+        const original = state().activeOrders.find(o => o.state === 'unknown')!;
+        if (original.leg === 'sellLong') ctx.fake.posLong = add(ctx.fake.posLong, '10');
+        else ctx.fake.posShort = add(ctx.fake.posShort, '10');
+        const sent = () => ctx.fake.calls.filter(c => c.method === 'POST' && c.path === '/fapi/v3/order').length;
+        const before = sent();
+        ctx.advance(3_000); await engine.tick();
+        ctx.advance(16_000); await engine.tick();
+        assert.equal(state().activeTask!.status, 'halted');
+        assert.equal(state().activeOrders.find(o => o.clientOrderId === original.clientOrderId)!.settled, false);
+        assert.equal(sent(), before);
+      } else {
+        const buy = state().activeOrders.find(o => o.leg === 'buyShort' && o.state === 'open')!;
+        const fill = ctx.fake.fillRestingOrder(buy.clientOrderId, buy.quantity, buy.price);
+        const push = (at: number, avg: string) => ctx.trading.push(SHORT.user, {
+          e: 'ORDER_TRADE_UPDATE', E: at, T: at,
+          o: { c: fill.clientOrderId, i: fill.orderId, s: fill.symbol, S: fill.side, ps: fill.positionSide,
+            p: fill.price, q: fill.origQty, z: fill.executedQty, ap: avg, X: fill.status, T: at },
+        });
+        const at = ctx.fake.clockNow;
+        push(at, '0');
+        assert.deepEqual([state().activeTask!.buyShort.filledQty, state().activeTask!.buyShort.avgPrice,
+          state().activeTask!.buyShort.filledNotional], [buy.quantity, null, null]);
+        push(at + 2, '44');
+        push(at + 1, '45');
+        assert.equal(state().activeTask!.buyShort.avgPrice, '44');
+        assert.equal(state().activeTask!.buyShort.filledNotional, mul(buy.quantity, '44'));
+      }
+    } finally { engine.close(); ctx.cleanup(); }
+  }
+});
+
+test('拆单旧库按批从原单恢复两腿成交证据，断点重启及已结历史补价均幂等', async () => {
+  const ctx = setupUnwind();
+  let engine = ctx.makeEngine();
+  const store = openUnwindStore(ctx.dir);
+  try {
+    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+    const requestId = randomUUID();
+    const { task: started } = engine.views.start({ requestId, previewId: preview.previewId }, SESSION);
+    await engine.tick();
+    engine.close();
+    const task = store.getTask(started.id)!;
+    const [sell, buy] = (['sellLong', 'buyShort'] as const).map(leg => store.listTaskOrders(task.id).find(o => o.leg === leg)!);
+    assert.ok(sell && buy);
+    const sellBook = ctx.fake.bookOrders.get(sell.clientOrderId)!;
+    const canceledId = randomUUID();
+    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills_safe');
+    store.tx(() => {
+      task.status = 'completed';
+      task.closedAt = task.updatedAt;
+      task.sellLong.filledQty = task.buyShort.filledQty = '262';
+      task.sellLong.filledNotional = add(mul('261', '44'), sell.price);
+      task.buyShort.filledNotional = mul('262', '44');
+      delete task.sellLong.missingFillPrice;
+      delete task.buyShort.missingFillPrice;
+      store.updateTask(task);
+      const rawSell = { ...sell, state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: null };
+      const rawBuy = { ...buy, state: 'canceled' as const, settled: true, filledQuantity: '262', averagePrice: '44' };
+      store.updateOrder(rawSell);
+      store.updateOrder(rawBuy);
+      for (let i = 0; i < 261; i++) {
+        store.insertOrder({ ...rawSell, clientOrderId: `old-sell-${i}`, orderId: String(i + 1), averagePrice: '44',
+          createdAt: i === 260 ? sell.createdAt - 1 : sell.createdAt });
+      }
+      const canceled = structuredClone(task);
+      canceled.id = canceledId;
+      canceled.status = 'canceled';
+      canceled.createdAt--;
+      canceled.sellLong.filledQty = canceled.buyShort.filledQty = '1';
+      canceled.sellLong.filledNotional = '46';
+      canceled.buyShort.filledNotional = '43';
+      store.insertTask(canceled);
+      store.insertOrder({ ...rawSell, taskId: canceledId, clientOrderId: 'old-canceled-sell', averagePrice: '46' });
+      store.insertOrder({ ...rawBuy, taskId: canceledId, clientOrderId: 'old-canceled-buy', filledQuantity: '1', averagePrice: '43' });
+    });
+    const calls = ctx.fake.calls.length;
+    engine = ctx.makeEngine();
+    const historical = () => engine.views.state('xau').recentTasks.find(t => t.id === task.id)!;
+    assert.deepEqual([historical().status, historical().sellLong.filledQty, historical().sellLong.avgPrice,
+      historical().sellLong.filledNotional, historical().realizedPnlEstimate], ['completed', '262', null, null, null]);
+    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, null);
+    const cursor = store.getTask(task.id)!.fillRebuild;
+    assert.ok(cursor);
+    const buyBook = ctx.fake.bookOrders.get(buy.clientOrderId)!;
+    const pushOldBuy = (price: string, offset: number) => ctx.trading.push(buy.accountId, { e: 'ORDER_TRADE_UPDATE', E: ctx.fake.clockNow + offset, o: {
+      c: buyBook.clientOrderId, i: buyBook.orderId, s: buyBook.symbol, S: buyBook.side, ps: buyBook.positionSide,
+      p: buyBook.price, q: buyBook.origQty, z: '262', ap: price, X: 'CANCELED', T: ctx.fake.clockNow + offset,
+    } });
+    pushOldBuy('44', -200);
+    pushOldBuy('39', -100);
+    assert.deepEqual([store.getOrder(buy.clientOrderId)!.averagePrice, store.getOrder(buy.clientOrderId)!.fillReportAt],
+      ['44', undefined], '早于旧原单的同价不能把后续乱序旧价授权为修订');
+    pushOldBuy('44', -ctx.fake.clockNow); // Missing exchange time is represented as zero by the WS parser.
+    pushOldBuy('39', 10);
+    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
+    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, undefined);
+    pushOldBuy('44.00', 30);
+    pushOldBuy('39', 20);
+    pushOldBuy('43', 40);
+    assert.equal(store.getOrder(buy.clientOrderId)!.averagePrice, '44');
+    assert.equal(store.getOrder(buy.clientOrderId)!.fillReportAt, undefined);
+    engine.close();
+    store.db.exec(`CREATE TRIGGER fail_fill_rebuild BEFORE UPDATE ON unwind_tasks
+      BEGIN SELECT RAISE(ABORT, 'injected history write failure'); END`);
+    engine = ctx.makeEngine();
+    assert.equal(engine.views.state('xau').available, true);
+    assert.deepEqual(store.getTask(task.id)!.fillRebuild, cursor);
+    store.db.exec('DROP TRIGGER fail_fill_rebuild');
+    ctx.advance(60_000);
+    await engine.tick();
+    const repaired = store.getTask(task.id)!;
+    assert.equal(repaired.fillRebuild, undefined);
+    assert.deepEqual([repaired.sellLong.filledNotional, repaired.sellLong.missingFillPrice, historical().buyShort.avgPrice,
+      historical().sellLong.filledNotional, historical().realizedSpread], [mul('261', '44'), true, '44', null, null]);
+    assert.equal(engine.views.state('xau').recentTasks.find(t => t.id === canceledId)!.realizedPnlEstimate, '3');
+    const at = ctx.fake.clockNow;
+    const emit = (price: string, offset: number, account = sellBook.accountId, override: Record<string, unknown> = {}) =>
+      ctx.trading.push(account, { e: 'ORDER_TRADE_UPDATE', E: at + offset, T: at + offset, o: {
+        c: sellBook.clientOrderId, i: sellBook.orderId, s: sellBook.symbol, S: sellBook.side, ps: sellBook.positionSide,
+        p: sellBook.price, q: sellBook.origQty, z: '1', ap: price, X: 'CANCELED', T: at + offset, ...override,
+      } });
+    emit('44', 10);
+    emit('44.00', 30);
+    engine.close();
+    engine = ctx.makeEngine();
+    emit('45', 20);
+    emit('39', 55, sellBook.accountId, { T: at + 20 }); // Late envelope, older original order transaction.
+    ctx.trading.push(sellBook.accountId, { e: 'ORDER_TRADE_UPDATE', E: at + 56, o: {
+      c: sellBook.clientOrderId, i: sellBook.orderId, s: sellBook.symbol, S: sellBook.side, ps: sellBook.positionSide,
+      p: sellBook.price, q: sellBook.origQty, z: '1', ap: '39', X: 'CANCELED',
+    } }); // An envelope time alone cannot order a correction.
+
+    emit('45', 30);
+    emit('45', 40, buy.accountId);
+    for (const wrong of [{ i: 111 }, { s: 'ETHUSDT' }, { S: 'BUY' }, { ps: 'BOTH' }, { q: '10' }, { z: '2' }, { X: 'EXPIRED' }]) {
+      emit('45', 40, sellBook.accountId, wrong);
+    }
+    emit('0', 50);
+    assert.equal(store.getOrder(sell.clientOrderId)!.fillReportAt, at + 30);
+    assert.deepEqual([historical().sellLong.filledQty, historical().sellLong.avgPrice, historical().sellLong.filledNotional,
+      historical().realizedPnlEstimate, historical().updatedAt], ['262', '44', mul('262', '44'), '0', task.updatedAt]);
+    assert.equal(engine.views.command(requestId, SESSION)!.task!.realizedPnlEstimate, '0');
+    emit('45', 60);
+    assert.equal(store.getTask(task.id)!.sellLong.filledNotional, add(mul('262', '44'), '1'));
+    const snapshot = store.getTask(task.id);
+    assert.ok(snapshot);
+    assert.equal(snapshot.buyShort.filledNotional, mul('262', '44'));
+    assert.equal(sub(snapshot.sellLong.filledNotional, snapshot.buyShort.filledNotional), '1');
+    assert.equal(historical().realizedPnlEstimate, '1.000054'); // The view computes its estimate from six-decimal leg averages.
+    await engine.tick();
+    engine.close();
+    engine = ctx.makeEngine();
+    assert.deepEqual(store.getTask(task.id), snapshot);
+    assert.deepEqual([store.getOrder(buy.clientOrderId)!.averagePrice, historical().buyShort.avgPrice], ['44', '44']);
+    assert.equal(ctx.fake.calls.length, calls);
+  } finally { engine.close(); store.close(); ctx.cleanup(); }
+});
+
+test('拆单下单、撤单和查单在 WS 先结清后只接受原单的同量 REST 补价', async t => {
+  for (const method of ['POST', 'DELETE', 'GET']) for (const wrongOrder of [false, true]) {
+    await t.test(`${method} ${wrongOrder ? '错单号' : '原单'}`, async () => {
+      const ctx = setupUnwind();
+      const engine = ctx.makeEngine();
+      const store = openUnwindStore(ctx.dir);
+      try {
+        const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+        const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+        if (method !== 'POST') {
+          await engine.tick();
+          engine.views.cancel(task.id, { requestId: randomUUID() }, SESSION);
+          if (method === 'GET') ctx.fake.script('DELETE /fapi/v3/order', () => json({ code: -2011, msg: 'Unknown order sent.' }, 400));
+        }
+        let clientId = '';
+        ctx.fake.script(`${method} /fapi/v3/order`, ({ params }) => {
+          clientId = (params.newClientOrderId ?? params.origClientOrderId)!;
+          const order = store.getOrder(clientId)!;
+          const id = Number(order.orderId ?? 900050001);
+          const at = ctx.fake.clockNow;
+          ctx.trading.push(order.accountId, { e: 'ORDER_TRADE_UPDATE', E: at + 20, T: at + 20, o: {
+            c: clientId, i: id, s: order.symbol, S: order.side.toUpperCase(), ps: order.positionSide, p: order.price,
+            q: order.quantity, z: '2', ap: '0', X: 'CANCELED', T: at + 20,
+          } });
+          assert.equal(store.getTask(task.id)![order.leg].missingFillPrice, true);
+          ctx.fake.bookOrders.delete(clientId);
+          if (order.leg === 'sellLong') ctx.fake.posLong = sub(ctx.fake.posLong, '2');
+          else ctx.fake.posShort = sub(ctx.fake.posShort, '2');
+          ctx.fake.syncPositions();
+          return json({ clientOrderId: clientId, orderId: wrongOrder ? id + 1 : id, symbol: order.symbol,
+            side: order.side.toUpperCase(), positionSide: order.positionSide, price: order.price, origQty: order.quantity,
+            executedQty: '2', avgPrice: '44', status: 'CANCELED', updateTime: at + 10 });
+        });
+        await engine.tick();
+        const result = store.getOrder(clientId)!;
+        const summary = store.getTask(task.id)!;
+        assert.deepEqual([result.state, result.settled, result.filledQuantity, result.averagePrice, result.fillReportAt],
+          ['canceled', true, '2', wrongOrder ? null : '44', wrongOrder ? undefined : ctx.fake.clockNow + 10]);
+        assert.deepEqual([summary[result.leg].filledQty, summary[result.leg].filledNotional, summary[result.leg].missingFillPrice],
+          ['2', wrongOrder ? '0' : '88', wrongOrder]);
+        assert.equal(summary.status, method === 'POST' ? 'running' : 'canceled');
+        assert.equal(summary.consecutiveGtxMisses, 0);
+        assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, method === 'POST' ? 1 : 2);
+      } finally { engine.close(); store.close(); ctx.cleanup(); }
+    });
+  }
+});
+
+test('同腿有两张缺价原单，补一张仍隐藏金额，旧布尔标记按批恢复缺价笔数', async t => {
+  for (const counted of [true, false]) await t.test(counted ? '已保存缺价笔数' : '旧库只有缺价标记', async () => {
+    const ctx = setupUnwind();
+    const engine = ctx.makeEngine(), store = openUnwindStore(ctx.dir);
+    try {
+      const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+      const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+      await engine.tick();
+      const history = store.getTask(task.id)!;
+      history.id = randomUUID(); history.status = 'completed'; history.closedAt = history.updatedAt;
+      Object.assign(history.sellLong, { filledQty: '2', filledNotional: '0', missingFillPrice: true, missingFillCount: counted ? 2 : undefined });
+      const original = store.listOpenOrders(task.id).find(o => o.leg === 'sellLong')!;
+      const orders = [1, 2].map(i => ({ ...original, taskId: history.id, clientOrderId: `unw-missing-${i}`, orderId: String(95_000 + i),
+        state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: i === 1 ? '0' : null }));
+      store.tx(() => { store.insertTask(history); for (const o of orders) store.insertOrder(o); });
+      const price = (index: number, value: string) => {
+        const o = orders[index]!;
+        ctx.trading.push(o.accountId, { e: 'ORDER_TRADE_UPDATE', o: { c: o.clientOrderId, i: o.orderId, s: o.symbol,
+          S: 'SELL', ps: o.positionSide, p: o.price, q: o.quantity, z: '1', ap: value, X: 'CANCELED', T: ctx.fake.clockNow } });
+      };
+      const view = () => engine.views.state('xau').recentTasks.find(r => r.id === history.id)!.sellLong;
+      price(0, '44');
+      assert.deepEqual([view().filledQty, view().filledNotional], ['2', null]);
+      await engine.tick(); // Old true could represent more than one order. Rebuild just this history within the batch.
+      assert.equal(store.getTask(history.id)!.sellLong.missingFillCount, 1);
+      price(1, '45'); price(0, '44');
+      assert.deepEqual([view().filledQty, view().filledNotional, store.getTask(history.id)!.sellLong.missingFillCount], ['2', '89', 0]);
+    } finally { engine.close(); store.close(); ctx.cleanup(); }
+  });
+});
+
+test('拆单旧库隔离损坏 JSON 与持续写失败的历史任务，健康任务和在途撤单仍推进', async () => {
+  const ctx = setupUnwind();
+  let engine = ctx.makeEngine();
+  const store = openUnwindStore(ctx.dir);
+  try {
+    const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+    const { task: live } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+    await engine.tick();
+    engine.close();
+    const active = store.getTask(live.id)!;
+    const order = store.listTaskOrders(live.id)[0]!;
+    const damagedId = randomUUID(), goodId = randomUUID(), failures: string[] = [];
+    store.db.exec('DROP INDEX unwind_tasks_rebuild_fills_safe');
+    store.tx(() => {
+      const history = structuredClone(active);
+      history.status = 'canceled';
+      history.closedAt = history.updatedAt;
+      delete history.sellLong.missingFillPrice;
+      delete history.buyShort.missingFillPrice;
+      const fill = { ...order, state: 'canceled' as const, settled: true, filledQuantity: '1', averagePrice: '44' };
+      for (let i = 0; i < 14; i++) {
+        const id = randomUUID();
+        failures.push(id);
+        store.insertTask({ ...history, id, pairId: 'broken', createdAt: history.createdAt + 100 + i });
+        store.insertOrder({ ...fill, taskId: id, clientOrderId: `blocked-${i}` });
+      }
+      store.insertTask({ ...history, id: goodId });
+      store.insertOrder({ ...fill, taskId: goodId, clientOrderId: 'healthy-history' });
+      store.db.prepare(`INSERT INTO unwind_tasks(id,pair_id,symbol,status,final,created_at,updated_at,json)
+        VALUES(?,?,'XAGUSD1','canceled',1,?,?,'{incomplete')`).run(damagedId, live.pairId, active.createdAt, active.updatedAt);
+      store.insertOrder({ ...fill, taskId: damagedId, clientOrderId: 'damaged-history' });
+    });
+    store.db.exec(`CREATE TRIGGER reject_history_update BEFORE UPDATE ON unwind_tasks WHEN OLD.pair_id='broken'
+      BEGIN SELECT RAISE(ABORT, 'injected failure for isolated historical tasks'); END`);
+    const posts = ctx.fake.actionLog.filter(c => c.method === 'POST').length;
+    engine = ctx.makeEngine();
+    const state = () => engine.views.state('xau');
+    assert.equal(state().available, true);
+    assert.equal(state().activeTask!.status, 'pausing');
+    assert.equal(state().activeOrders.filter(o => !o.settled).length, 2);
+    assert.ok(state().error?.includes(damagedId));
+    const marked = () => Number(store.db.prepare('SELECT count(*) AS n FROM unwind_fill_rebuild_errors').get()!.n);
+    for (let i = 0; i < 3; i++) {
+      ctx.advance(60_000);
+      await engine.tick();
+    }
+    assert.equal(state().activeTask!.status, 'paused');
+    assert.equal(state().activeOrders.filter(o => !o.settled).length, 0);
+    assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, posts);
+    assert.equal(store.getTask(goodId)![order.leg].filledNotional, '44');
+    assert.equal(marked(), failures.length + 1);
+    const latestRetry = store.db.prepare('SELECT retry_at FROM unwind_fill_rebuild_errors WHERE task_id=?').get(failures.at(-1)!)!;
+    assert.ok(Number(latestRetry.retry_at) > active.createdAt + 60_000);
+    store.db.exec('DROP TRIGGER reject_history_update');
+    ctx.advance(60_000);
+    await engine.tick(); await engine.tick();
+    assert.equal(marked(), 1);
+    for (const id of failures) assert.equal(store.getTask(id)![order.leg].filledNotional, '44');
+    store.prune(ctx.fake.clockNow + 1);
+    assert.equal(store.db.prepare('SELECT json FROM unwind_tasks WHERE id=?').get(damagedId)!.json, '{incomplete');
+    assert.equal(store.getOrder('damaged-history')!.filledQuantity, '1');
+  } finally { engine.close(); store.close(); ctx.cleanup(); }
+});
+
+test('602 张原单的活动拆单重启先撤两张在途单，每轮历史读取均在 256 条以内', async t => {
+  const scenarios = [
+    { name: '停机期间没有新增成交', filled: false, visited: true },
+    { name: '成交原单已进入回算游标', filled: true, visited: true },
+    { name: '成交原单尚未扫描', filled: true, visited: false },
+  ];
+  for (const { name, filled, visited } of scenarios) await t.test(name, async t => {
+    const finalQty = filled ? '601' : '600';
+    const finalNotional = filled ? '26444' : '26400';
+    const ctx = setupUnwind();
+    let engine = ctx.makeEngine();
+    const store = openUnwindStore(ctx.dir);
+    try {
+      const preview = await engine.views.preview(DEFAULT_BODY, SESSION);
+      const { task } = engine.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+      await engine.tick();
+      engine.close();
+      const active = store.getTask(task.id)!;
+      const open = store.listOpenOrders(task.id);
+      const order = open[0]!;
+      store.tx(() => {
+        delete active.sellLong.missingFillPrice;
+        delete active.buyShort.missingFillPrice;
+        active[order.leg].filledQty = '600';
+        active[order.leg].filledNotional = '26400';
+        store.updateTask(active);
+        for (let i = 0; i < 600; i++) store.insertOrder({ ...order, clientOrderId: `capacity-history-${i}`,
+          createdAt: order.createdAt + (visited ? 0 : 1), state: 'canceled', settled: true, filledQuantity: '1', averagePrice: '44' });
+      });
+      if (filled) ctx.fake.fillRestingOrder(order.clientOrderId, '1', '44'); // Actual venue fill during downtime, without WS.
+      const parse = JSON.parse;
+      let reads = 0;
+      t.mock.method(JSON, 'parse', (...args: Parameters<typeof JSON.parse>) => {
+        const value = parse(...args);
+        if (typeof value?.clientOrderId === 'string' && value.clientOrderId.startsWith('capacity-history-')) reads++;
+        return value;
+      });
+      const readsBeforeCancel: number[] = [];
+      const qtyBeforeCancel: string[] = [];
+      const cancel = ctx.trading.cancelOrder.bind(ctx.trading);
+      t.mock.method(ctx.trading, 'cancelOrder', (account: string, symbol: string, id: string, opts: Parameters<typeof cancel>[3]) =>
+        cancel(account, symbol, id, { ...opts, beforeSend: () => {
+          opts.beforeSend();
+          readsBeforeCancel.push(reads);
+          qtyBeforeCancel.push(store.getTask(task.id)![order.leg].filledQty);
+        } }));
+      engine = ctx.makeEngine();
+      assert.equal(store.getTask(task.id)!.status, 'pausing');
+      const batches = [reads];
+      assert.ok(reads > 0 && reads <= 256, `startup read ${reads} historical orders`);
+      assert.equal(store.listOpenOrders(task.id).length, 2);
+      for (let i = 0; i < 2; i++) {
+        reads = 0;
+        await engine.tick();
+        if (i === 0) {
+          assert.deepEqual(readsBeforeCancel, [0, 0], `保护撤单前读取历史数量 ${readsBeforeCancel.join(',')}，整轮 ${reads}`);
+          assert.deepEqual(qtyBeforeCancel, ['600', finalQty]);
+          assert.equal(store.getTask(task.id)![order.leg].filledNotional, finalNotional);
+        }
+        batches.push(reads);
+        assert.ok(reads > 0 && reads <= 256, `tick read ${reads} historical orders`);
+        assert.equal(store.getTask(task.id)!.status, 'paused');
+        assert.equal(store.listOpenOrders(task.id).length, 0);
+      }
+      const closed = store.getTask(task.id)!;
+      assert.equal(closed.fillRebuild, undefined);
+      assert.equal(closed[order.leg].missingFillPrice, false);
+      assert.equal(closed[order.leg].filledQty, finalQty);
+      assert.equal(closed[order.leg].filledNotional, finalNotional);
+      assert.deepEqual(ctx.fake.actionLog.filter(c => c.method === 'DELETE').map(c => c.clientOrderId).sort(),
+        open.map(o => o.clientOrderId).sort());
+      assert.equal(ctx.fake.actionLog.filter(c => c.method === 'POST').length, 2);
+      engine.close(); engine = ctx.makeEngine();
+      const reopened = store.getTask(task.id)![order.leg];
+      assert.deepEqual([reopened.filledQty, reopened.filledNotional], [finalQty, finalNotional]);
+      t.diagnostic(`撤单发包前历史读取 ${readsBeforeCancel.join('/')}，启动和两轮回算 ${batches.join('/')}，数量 ${finalQty}，金额 ${finalNotional}`);
+    } finally { engine.close(); store.close(); ctx.cleanup(); }
+  });
+});
+
+test('#125 双配对共用 signer：100/500 ms 行情、持仓滞后与 403/429 急撤整链请求基线', async t => {
+  for (const [frameMs, status, cooldown] of [[100, 403, 30_000], [500, 429, 180_000]]) {
+    const left = new UnwindFakeAster();
+    const right = new UnwindFakeAster({ ...OTHER_WALLETS, long: { ...LONG, user: OTHER_WALLETS.long.user } });
+    const venues = [left, right];
+    let clock = NOW;
+    const advance = (ms: number) => { clock += ms; for (const v of venues) v.clockNow = clock; };
+    const budget = new RequestBudget({ limitPerMinute: 2400, adlReserve: 200, now: () => clock });
+    const trace: { at: number; end: number; method: string; path: string; id: string | null; status: number; signer: string | null; nonce: bigint | null }[] = [];
+    const queueWait: number[] = [];
+    const waiting = new Map<string, { at: number }[]>();
+    const key = (user: string, method: string, path: string) => [user, method, path].join('|');
+    const client = new AsterClient({ budget, microseconds: () => BigInt(clock) * 1000n, timeoutMs: 5000,
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const method = init.method ?? 'GET';
+        const q = new URLSearchParams(method === 'GET' ? u.search : String(init.body));
+        const user = q.get('user') ?? '';
+        const venue = (user === right.wallets.long.user || user === right.wallets.short.user) ? right : left;
+        const start = clock;
+        const arrival = waiting.get(key(user, method, u.pathname))?.shift();
+        if (arrival !== undefined) queueWait.push(start - arrival.at);
+        const response = await venue.fetch(url, init);
+        advance(2);
+        trace.push({ at: start, end: clock, method, path: u.pathname, id: q.get('origClientOrderId') ?? q.get('newClientOrderId'),
+          status: response.status, signer: q.get('signer'), nonce: q.has('nonce') ? BigInt(q.get('nonce')!) : null });
+        return response;
+      },
+    });
+    const signed = client.signed.bind(client);
+    client.signed = async (creds, req, opts) => {
+      const k = key(creds.user, req.method, req.path);
+      const arrivals = waiting.get(k) ?? [];
+      waiting.set(k, arrivals);
+      const arrival = { at: clock };
+      arrivals.push(arrival);
+      try { return await signed(creds, req, opts); }
+      finally {
+        // Budget may deny a call after queueing, before it reaches the HTTP stand-in.
+        const idx = arrivals.indexOf(arrival);
+        if (idx >= 0) arrivals.splice(idx, 1);
+      }
+    };
+    const contexts = venues.map((venue, i) => setupUnwind({ venue, sharedClient: client, pairId: `pair${i}` }));
+    const sockets: FakeDepthSocket[] = [];
+    let markFrames = 0, fallbackSockets = 0;
+    if (frameMs === 500) t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    const streams = contexts.map((_ctx, i) => createAsterDepthStream({
+      now: () => clock, log: () => {},
+      connect: url => {
+        const ws = new FakeDepthSocket(url); sockets[i] = ws;
+        if (url.endsWith('@depth10@500ms')) fallbackSockets++;
+        queueMicrotask(() => ws.emit('open'));
+        return ws;
+      },
+    }));
+    const engines = contexts.map((ctx, i) => ctx.makeEngine({ depthStream: streams[i] }));
+    const tick = () => Promise.all(engines.map(e => e.tick()));
+    let seq = 0, frames = 0;
+    const push = (bid: string, ask: string) => {
+      for (const [i, ws] of sockets.entries()) {
+        venues[i]!.extBid = bid; venues[i]!.extAsk = ask;
+        ws.emit('message', JSON.stringify({ e: 'depthUpdate', s: 'XAGUSD1', E: clock, T: clock, u: ++seq,
+          b: [[bid, '2000'], [sub(bid, '0.02'), '900']], a: [[ask, '2000'], [add(ask, '0.02'), '900']] }));
+        frames++;
+      }
+    };
+    try {
+      for (const [i, e] of engines.entries()) {
+        const v = venues[i]!; v.posLong = '1000'; v.posShort = '1000'; v.syncPositions();
+        const preview = await e.views.preview({ ...DEFAULT_BODY, pairId: `pair${i}`, clipQty: '100', maxImbalanceQty: '200',
+          intervalMs: 5000, markGuard: false }, SESSION);
+        e.views.start({ requestId: randomUUID(), previewId: preview.previewId }, SESSION);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (frameMs === 500) {
+        for (let second = 0; second < 5; second++) {
+          for (const ws of sockets) {
+            ws.emit('message', JSON.stringify({ e: 'markPriceUpdate', s: 'XAGUSD1', E: clock, p: '44.06' }));
+            markFrames++;
+          }
+          advance(1000); t.mock.timers.tick(1000);
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+        advance(500); t.mock.timers.tick(500);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual([sockets.length, markFrames, fallbackSockets], [2, 10, 2]);
+      }
+      trace.length = 0; queueWait.length = 0;
+      push('44.02', '44.10'); await tick();
+      const initialSells = venues.map(v => [...v.bookOrders.values()].find(o => o.side === 'SELL')!);
+      assert.ok(initialSells.every(Boolean));
+      for (let i = 0; i < 4; i++) { advance(frameMs); push(i % 2 ? '44.02' : '44.03', '44.10'); await tick(); }
+      assert.equal(trace.filter(a => a.method === 'DELETE').length, 0, '1 tick 微抖动未到最短挂单期');
+      const fill = [...left.bookOrders.values()].find(o => o.side === 'BUY')!;
+      left.fillRestingOrder(fill.clientOrderId, '20');
+      const updated = left.bookOrders.get(fill.clientOrderId)!;
+      contexts[0]!.trading.push(SHORT.user, { e: 'ORDER_TRADE_UPDATE', E: clock, T: clock, o: {
+        c: updated.clientOrderId, i: updated.orderId, s: updated.symbol, S: updated.side, ps: updated.positionSide,
+        p: updated.price, q: updated.origQty, z: updated.executedQty, ap: updated.avgPrice, X: updated.status,
+      } });
+      // Hold the short-side account at its pre-fill quantity for three seconds.
+      const releasedAt = clock + 3000;
+      left.posShort = '1000'; left.syncPositions();
+      const eventAt = clock;
+      left.script('DELETE /fapi/v3/order', () => json({ msg: 'injected throttle' }, status));
+      advance(frameMs); push('44.40', '44.48'); await tick();
+      const throttled = trace.find(a => a.status === status);
+      assert.ok(throttled, '持仓尚未追平时须能调度保护撤单');
+      const placeAtFailure = trace.filter(a => a.method === 'POST').length;
+      advance(releasedAt - clock); left.posShort = '980'; left.syncPositions();
+      await tick();
+      assert.equal(trace.filter(a => a.method === 'POST').length, placeAtFailure);
+      // Neither a gateway refusal nor a queue-local rejection consumes the ordinary cancel retry budget.
+      const failedOrder = engines[0]!.views.state('pair0').activeOrders.find(o => o.clientOrderId === throttled.id)!;
+      assert.ok(failedOrder);
+      const store = openUnwindStore(contexts[0]!.dir);
+      try { assert.equal(store.getOrder(failedOrder.clientOrderId)?.cancels, 0); } finally { store.close(); }
+      advance(throttled.end + cooldown + 2 - clock);
+      push('44.40', '44.48'); await tick();
+      advance(5100); // No WS depth in this period: the next read falls back to REST.
+      await tick();
+      for (const [i, sell] of initialSells.entries()) {
+        assert.equal(venues[i]!.bookOrders.get(sell.clientOrderId)!.status, 'CANCELED');
+      }
+      const finishes = initialSells.map(o => trace.find(a => a.id === o.clientOrderId && a.method === 'DELETE' && a.status === 200)!.end - eventAt);
+      const after = trace.slice(trace.indexOf(throttled) + 1);
+      const resumed = after.find(a => a.method === 'POST');
+      assert.ok(resumed && resumed.at >= releasedAt);
+      assert.ok(after.some(a => a.path.endsWith('/positionRisk') && a.end <= resumed.at), '恢复后先读取最新现场');
+      const bySigner = trace.filter(a => a.signer === LONG.signer && a.nonce !== null);
+      for (let i = 1; i < bySigner.length; i++) assert.ok(bySigner[i]!.nonce! > bySigner[i - 1]!.nonce!);
+      assert.deepEqual(venues.flatMap(v => v.refused), []);
+      assert.ok(Math.max(...queueWait) >= 2, '须实际覆盖另一个配对排队');
+      const count = (method: string, suffix: string) => trace.filter(a => a.method === method && a.path.endsWith(suffix)).length;
+      const calls = { place: count('POST','/order'), cancel: count('DELETE','/order'), query: count('GET','/order'),
+        position: count('GET','/positionRisk'), open: count('GET','/openOrders'), depth: count('GET','/depth') };
+      const weight = calls.place + calls.cancel + calls.query + calls.position * 5 + calls.open + calls.depth * 2;
+      assert.deepEqual(calls, { place: 9, cancel: 6, query: 7, position: 10, open: 10, depth: 2 });
+      assert.equal(weight, 86);
+      const sorted = finishes.sort((a,b) => a-b);
+      assert.ok(sorted[1]! >= cooldown && sorted[1]! < cooldown + frameMs + 5300, '完整耗时包含 HTTP 冷却与一次调度');
+      t.diagnostic(JSON.stringify({ frameMs, status, calls, scene: calls.position / 2, weight, wsFrames: frames, markFrames, fallbackSockets, maxQueueMs: Math.max(...queueWait),
+        p50CancelMs: sorted[0], p95CancelMs: sorted[1], maxCancelMs: sorted[1], modeledHttpMs: 2, resumeMs: resumed.at - eventAt }));
+    } finally {
+      for (const e of engines) e.close();
+      for (const stream of streams) stream.close();
+      for (const ctx of contexts) ctx.cleanup();
+      if (frameMs === 500) t.mock.timers.reset();
+    }
   }
 });

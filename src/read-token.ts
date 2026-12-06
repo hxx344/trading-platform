@@ -2,16 +2,17 @@
 // may read, made and revoked only from the logged-in page. <data dir>/read-token.json (version 2) keeps each token's
 // digest (never the token), dates, request counts and sent reminders, plus one masking key and one alias table shared by
 // all tokens, so every token reads the same aliases. A version 1 file (one token, before v0.85.0) is read as one token
-// named MCP with every scope and rewritten as version 2 on the next write. Deleting the file revokes every token: the
-// statistics flush never recreates it, and a restart reads none.
+// named MCP with every scope and rewritten as version 2 on the next write. A manager that observes deletion forgets
+// the tokens. install.sh also clears credentials between writer generations, before any new manager opens the file.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRedactor, type Redactor } from './read-redact.ts';
 import type { HubPositions } from './asset/positions-types.ts';
 import type { UpdateView } from './service/update-types.ts';
 
 export const READ_TOKEN_FILE = 'read-token.json';
+export const READ_TOKEN_START_PENDING = '.read-token-start-pending';
 export const READ_TOKEN_TTL_MS = 90 * 86_400_000;
 /** The page and the sidebar warn from this long before expiry; the robot sends at 7 days and at 1 day. */
 export const READ_TOKEN_WARN_MS = 7 * 86_400_000;
@@ -106,7 +107,7 @@ function parse(raw: unknown): Stored {
 }
 
 export class ReadTokenError extends Error {
-  readonly code: 'token_input' | 'token_limit' | 'token_unknown';
+  readonly code: 'token_input' | 'token_limit' | 'token_unknown' | 'token_revoking';
   constructor(code: ReadTokenError['code'], message: string) { super(message); this.code = code; }
 }
 
@@ -143,9 +144,15 @@ export interface ReadTokens {
 
 export function createReadTokens({ dir, now = Date.now, log = line => process.stderr.write(`${line}\n`) }: { dir: string; now?: () => number; log?: (line: string) => void }): ReadTokens {
   const file = join(dir, READ_TOKEN_FILE);
+  const witness = join(dir, READ_TOKEN_START_PENDING);
+  const awaitingCleanup = () => {
+    try { return lstatSync(witness, { throwIfNoEntry: false }) !== undefined; }
+    catch { return true; }
+  };
+  const revoking = '密码变更的令牌清理尚未确认，请完成安装器重试后再签发';
   let stored: Stored | null = null;
   let loadError: string | null = null;
-  try { stored = parse(JSON.parse(readFileSync(file, 'utf8'))); }
+  try { if (!awaitingCleanup()) stored = parse(JSON.parse(readFileSync(file, 'utf8'))); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       // An unreadable file accepts no token; the page shows why and generating a new one replaces it.
@@ -169,11 +176,13 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   };
   const forget = () => { stored = null; redact = null; dirty = false; aliases.clear(); limits.clear(); };
   /**
-   * Deleted from outside (install.sh --set-password, or by hand) revokes every token: each entry point that reads or
-   * writes the tokens checks this first, so none of them shows, reminds about or writes back a revoked token.
+   * Forget externally deleted credentials before using the cached records. A stats rename that already passed this
+   * check can still finish, so the installer also clears the file after writer exit and before the next writer starts.
    */
   const vanished = () => {
+    if (awaitingCleanup()) { forget(); return true; }
     if (stored && !existsSync(file)) { log('只读接口令牌文件已被删除，全部令牌已吊销'); forget(); }
+    return false;
   };
   const flush = () => {
     vanished();
@@ -205,15 +214,15 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
     };
   };
   const view = (): ReadTokenView => {
-    vanished();
+    const pending = vanished();
     const at = now();
-    return { tokens: stored ? stored.tokens.map(token => item(token, at)) : [], max: READ_TOKEN_MAX, error: stored ? null : loadError };
+    return { tokens: stored ? stored.tokens.map(token => item(token, at)) : [], max: READ_TOKEN_MAX, error: pending ? revoking : loadError };
   };
 
   return {
     view,
     generate({ name: rawName, scopes: rawScopes }) {
-      vanished();
+      if (vanished()) throw new ReadTokenError('token_revoking', revoking);
       const name = readTokenName(rawName), scopes = readTokenScopes(rawScopes);
       if (name === null) throw new ReadTokenError('token_input', `名称须为 1–${NAME_MAX} 个字，不含控制字符`);
       if (scopes === null) throw new ReadTokenError('token_input', `范围须从 ${READ_SCOPES.join('、')} 中至少选一个`);
@@ -389,7 +398,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/varlighter/scalp/profit', scope: 'portfolio', query: ['hours', 'symbol', 'points'] },
   { path: '/api/varlighter/arb', scope: 'portfolio', query: [] },
   { path: '/api/varlighter/arb/history', scope: 'portfolio', query: ['symbol', 'hours', 'points'] },
-  { path: '/api/varlighter/accounts', scope: 'portfolio', query: ['trades', 'funding', 'points', 'live'] },
+  { path: '/api/varlighter/accounts', scope: 'portfolio', query: ['venue', 'trades', 'funding', 'points', 'live'] },
   { path: '/api/varlighter/entropy-cost', scope: 'portfolio', query: ['from', 'to', 'limit', 'account'] },
   { path: '/api/varlighter/lead', scope: 'portfolio', query: ['compact'] },
   { path: '/api/varlighter/lead/analyze', scope: 'portfolio', query: ['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series'] },

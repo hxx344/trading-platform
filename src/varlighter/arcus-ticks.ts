@@ -135,6 +135,7 @@ export function createArcusTickFeed({ connect, fetchImpl, now, monoNow, log, rec
   }
   function drop(reason: string | null): void {
     const current = socket;
+    if (reason !== null) for (const symbol of tops.keys()) recorder.markGap(ARCUS_LEG_PREFIX + symbol);
     socket = null; connected = false; subscribed = new Set(); tops.clear();
     if (current) {
       current.onopen = current.onmessage = current.onclose = current.onerror = null;

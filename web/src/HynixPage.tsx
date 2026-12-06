@@ -344,7 +344,7 @@ export function HynixPage({ onExpired }: { onExpired: () => void }) {
       <MarketPanel live={market} />
       {state.data ? <PositionsPanel state={state.data} stale={stale} kind={POSITIONS} /> : null}
     </div>
-    {state.data && balance ? <BalancePanel balance={balance} stale={stale} receivedAt={state.receivedAt} onSaved={() => { void state.refresh(); }} onAccepted={accepted} /> : null}
+    {state.data && balance ? <BalancePanel balance={balance} accounts={state.data.accounts} stale={stale} receivedAt={state.receivedAt} onSaved={() => { void state.refresh(); }} onAccepted={accepted} /> : null}
     {!state.data ? (state.status === 'error' || state.status === 'offline'
       ? <StatePanel kind="error" title="读取海力士状态失败" detail={state.error?.message ?? '网络离线'} />
       : <StatePanel kind="loading" title="加载中…" />)

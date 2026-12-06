@@ -1,6 +1,6 @@
 // Apyx CoW Swap 动态限价单 + Binance STRCUSDT 自动对冲共享类型、配置校验与精确 BigInt 定价数学（docs/apyx.md 第 6 节）。
 // 严守 L208：所有链上原始数量、价格限价与 Binance 对冲量均以 BigInt/精确十进制计算，避免浮点舍入导致成交越界。
-import { ContractError } from '../contracts.ts';
+import { accountKey, ContractError, type AccountBinding } from '../contracts.ts';
 import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
 import { APYX_DECIMALS, APYX_REFERENCE } from './contracts.ts';
 
@@ -565,10 +565,15 @@ export function vaultSellOrderSatisfiesGuard(
 
 export type ApyxWalletMode = 'eoa' | 'vault';
 export type CowOrderSide = 'buy_apx' | 'sell_apx';
-export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown';
+export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown' | 'attention';
+
+export function isTrackingCowStatus(status: CowOrderStatus): boolean {
+  return status === 'prepared' || status === 'open' || status === 'canceling' || status === 'unknown';
+}
 
 export interface ApyxCowOrderRecord {
   orderUid: string;
+  binanceAccountKey?: string | null;
   mode: ApyxExecMode;
   walletMode: ApyxWalletMode;
   vaultAddress: string | null;
@@ -602,6 +607,7 @@ export type ApyxPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' |
 
 export interface ApyxPositionRecord {
   id: string;
+  binanceAccountKey?: string | null;
   mode: ApyxExecMode;
   walletMode: ApyxWalletMode;
   vaultAddress: string | null;
@@ -629,10 +635,27 @@ export interface ApyxPositionRecord {
 }
 
 export type ApyxHedgeRole = 'hedge' | 'unwind';
+
+export function estimatedStrcFeeUsd(notional: string): number {
+  return Number((Number(notional) * 0.00045).toFixed(4));
+}
+
+/** 账户身份、环境和交易模式决定对冲归属。同一主体可轮换凭据。 */
+export function hedgeAccountKey(binding?: Pick<AccountBinding, 'venue' | 'environment' | 'accountId' | 'accountMode'>): string | null {
+  return binding?.venue === 'binance' ? `${accountKey(binding)}:${binding.accountMode}` : null;
+}
+
+export function isPositionApxCleared(pos: ApyxPositionRecord): boolean {
+  const total = BigInt(pos.apxQtyRaw);
+  const sold = BigInt(pos.apxSoldRaw);
+  return sold >= total || (total > 0n && sold * 1000n >= total * 995n);
+}
+
 export type ApyxHedgeStatus = 'inflight' | 'unknown' | 'filled' | 'partial' | 'rejected' | 'canceled';
 
 export interface ApyxHedgeRecord {
   clientOrderId: string;
+  binanceAccountKey?: string | null;
   positionId: string;
   mode: ApyxExecMode;
   role: ApyxHedgeRole;
@@ -654,7 +677,7 @@ export interface ApyxHedgeRecord {
   error: string | null;
 }
 
-export type ApproveTxStatus = 'prepared' | 'sent' | 'confirmed' | 'reverted' | 'replaced' | 'rejected';
+export type ApproveTxStatus = 'prepared' | 'sent' | 'confirmed' | 'reverted' | 'replaced' | 'rejected' | 'unverified';
 
 export interface ApyxApproveTxRecord {
   txHash: string;

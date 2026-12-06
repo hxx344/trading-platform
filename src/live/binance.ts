@@ -336,10 +336,11 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     const matches = bySymbol.get(symbol) ?? [];
     if (matches.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
     const row = record(matches[0], '合约');
+    const base = symbol.slice(0, -4);
+    if (isDedicatedCommodityBase(base) && row.baseAsset !== base) throw new ShapeError(`${symbol} 的商品数量单位不符`);
     const isNative = isNativeSymbol(symbol) || isMultiplierCrypto(symbol);
     let assetClass: 'crypto' | 'equity' | undefined;
     if (isNative) {
-      const base = symbol.slice(0, -4);
       const allStringSubTypes = Array.isArray(row.underlyingSubType) && row.underlyingSubType.every(value => typeof value === 'string');
       const subTypes = allStringSubTypes
         ? (row.underlyingSubType as string[]).map(value => value.toLowerCase())

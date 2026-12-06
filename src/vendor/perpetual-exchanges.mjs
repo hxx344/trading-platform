@@ -10,7 +10,8 @@
  */
 import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAdditionalMessage, getAdditionalControlResponse } from './perpetual-additional-exchanges.mjs';
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
-import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
+import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS, MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
+import { ExchangeResponseError, readJsonResponse } from './response.mjs';
 import { canonicalBase } from './asset-identity.mjs';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
@@ -20,6 +21,7 @@ import { anySignal } from '../any-signal.mjs';
 export { EXCHANGES } from './perpetual-venues.mjs';
 
 const HOUR = 3_600_000;
+const BYBIT_CATALOG_PAGE_SIZE = 1_000;
 const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD1']);
 // Explicit underlying names avoid stripping numbers from actual tokens such as 1INCH.
 const SCALED_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'SATS', 'RATS', 'CAT', 'CHEEMS', 'BABYDOGE', 'WHY', 'MOG', 'TOSHI', 'NOT', 'BTT', 'DOGS', 'TURBO', 'MUMU', 'NEIRO', 'APU']);
@@ -40,6 +42,11 @@ function timestamp(value, unit = 'ms') {
   const n = number(value, true);
   if (n === null) return null;
   return unit === 's' ? n * 1000 : unit === 'us' ? Math.floor(n / 1000) : n;
+}
+
+function listingTime(value, now) {
+  const listedAt = timestamp(value);
+  return Number.isSafeInteger(listedAt) && listedAt >= Date.UTC(2000, 0, 1) && listedAt <= now ? { listedAt } : {};
 }
 
 export function normalizeUnderlying(rawBase, exchange = '') {
@@ -202,10 +209,11 @@ function assertArray(value, exchange) {
   return value;
 }
 
-async function request(url, { fetchImpl, signal }, body) {
-  const response = await fetchImpl(url, { credentials: 'omit', signal: anySignal([signal], 15_000), ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+async function request(url, { fetchImpl, signal, maxBytes }, body) {
+  const requestSignal = anySignal([signal], 15_000);
+  const response = await fetchImpl(url, { credentials: 'omit', signal: requestSignal, ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   if (!response.ok) throw new Error(`${new URL(url).hostname}: HTTP ${response.status}`);
-  const data = await response.json();
+  const data = maxBytes === undefined ? await response.json() : await readJsonResponse(response, { maxBytes, signal: requestSignal });
   if (data?.retCode !== undefined && data.retCode !== 0) throw new Error(`Bybit: ${data.retMsg || data.retCode}`);
   if (data?.code !== undefined && !['0', '00000', '200'].includes(String(data.code))) throw new Error(`${new URL(url).hostname}: ${data.msg || data.message || data.code}`);
   return data;
@@ -213,7 +221,7 @@ async function request(url, { fetchImpl, signal }, body) {
 
 /** Dynamic discovery includes active, stablecoin quoted perpetual contracts only. */
 export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, now = Date.now() } = {}) {
-  const options = { fetchImpl, signal, now };
+  const options = { fetchImpl, signal, now, maxBytes: MAX_CATALOG_BYTES };
   if (exchangeId === 'kraken') return discoverKrakenMarkets(options);
   if (ADDITIONAL_IDS.has(exchangeId)) return discoverAdditionalMarkets(exchangeId, options);
   let rows;
@@ -233,7 +241,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         // https://docs.asterdex.com/trading/perpetuals/fees-and-specs/fees
         const asterRate = ['rwa', 'equity'].includes(identity.assetClass) ? 0.00009 : identity.assetClass === 'crypto' ? row.quoteAsset === 'USDT' ? 0.0004 : row.quoteAsset === 'USD1' ? 0.00005 : null : null;
         return market(exchangeId, row.symbol, row.baseAsset, row.quoteAsset, {
-          ...identity, ...delistingMetadata(exchangeId, row),
+          ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.onboardDate, now),
           ...(exchangeId === 'binance' ? { collateralCurrency: row.marginAsset, identitySource: `${identity.identitySource};underlyingType=${row.underlyingType ?? 'unknown'}`, identityVerified: row.underlyingType === 'COIN' && identity.assetClass === 'crypto' } : {}),
           ...(exchangeId === 'aster' ? takerMetadata(asterRate, 'aster-standard', now) : {}),
           // Binance fundingInfo lists adjusted intervals; unlisted contracts use 8h.
@@ -246,11 +254,14 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
     let cursor = '';
     const seen = new Set();
     do {
-      const data = await request(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, options);
-      rows.push(...assertArray(data.result?.list, exchangeId)
+      const data = await request(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=${BYBIT_CATALOG_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, options);
+      const page = assertArray(data.result?.list, exchangeId);
+      if (page.length > BYBIT_CATALOG_PAGE_SIZE) throw new Error('Bybit: market page exceeds requested limit');
+      rows.push(...page
         .filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && STABLE_QUOTES.has(row.quoteCoin) && row.settleCoin === row.quoteCoin)
-        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
-      cursor = data.result.nextPageCursor || '';
+        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
+      cursor = data.result.nextPageCursor ?? '';
+      if (typeof cursor !== 'string' || cursor.length > 4096) throw new Error('Bybit: invalid pagination cursor');
       if (cursor && seen.has(cursor)) throw new Error('Bybit: repeated pagination cursor');
       seen.add(cursor);
       if (seen.size > 30) throw new Error('Bybit: excessive market pagination');
@@ -262,7 +273,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       .map(row => {
         const rawBase = row.ctValCcy || row.instId.split('-')[0], identity = classifyMarketIdentity(exchangeId, rawBase, row);
         const rate = identity.assetClass === 'crypto' && ['4', '5'].includes(String(row.groupId)) ? 0.0005 : null;
-        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(rate, 'okx-standard', now), crossexVerified: ['1', '2'].includes(String(row.instCategory)) && row.ruleType === 'normal' && row.ctValCcy === rawBase && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 });
+        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), crossexVerified: ['1', '2'].includes(String(row.instCategory)) && row.ruleType === 'normal' && row.ctValCcy === rawBase && Number(row.ctVal) > 0 && Number(row.ctMult) === 1 });
       });
   } else if (exchangeId === 'bitget') {
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {
@@ -273,6 +284,9 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : {}) })).filter(item => item.identity)
         .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
+    // Publishing the other product alone would retire contracts from the last complete catalog.
+    const limited = results.find(result => result.status === 'rejected' && result.reason instanceof ExchangeResponseError && result.reason.code === 'response_limit');
+    if (limited) throw limited.reason;
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;
     rows = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
   } else if (exchangeId === 'gate') {

@@ -87,6 +87,32 @@ const day = (report: PerpetualFundingHistoryReport) => fundingWindowTotal(report
 const historyReady = (report: PerpetualFundingHistoryReport) => report.legs[pair.longKey]?.status === 'ready' && report.legs[pair.shortKey]?.status === 'ready';
 const refused = async (promise: Promise<unknown>) => { try { await promise; } catch (error) { assert.ok(error instanceof PerpetualInspectionError); return [error.status, error.message]; } assert.fail('应当拒绝'); };
 
+test('历史面板与资金费组合查同所同类历史时共用 350 ms 请求间隔', async t => {
+  const { options } = venues();
+  const fundingStarts: number[] = [], priceStarts: number[] = [];
+  const fetchImpl = async (input: string) => {
+    const url = new URL(input);
+    if (url.host === 'fapi.binance.com') {
+      const starts = url.pathname.endsWith('/klines') ? priceStarts : fundingStarts;
+      starts.push(performance.now());
+      return Response.json([]);
+    }
+    return Response.json({ retCode: 0, result: { category: 'linear', list: [] } });
+  };
+  const m = createPerpetualMonitor({ ...options, fundingHistory: { fetchImpl }, priceHistory: { fetchImpl } });
+  t.after(async () => { m.stop(); await m.settled(); });
+  m.start();
+  await until(() => m.snapshot().quotes.length === 2, '两腿报价');
+  await Promise.all([m.fundingHistory(pairs), m.priceHistory({ pair, days: 7 })]);
+  await until(() => fundingStarts.length > 0 && priceStarts.length > 0, '面板的首次历史请求');
+  const to = Math.floor(Date.now() / HOUR) * HOUR, range = { from: to - HOUR, to }, signal = new AbortController().signal;
+  await Promise.all([m.legFunding('binance', 'BTCUSDT', range, signal), m.legPrice('binance', 'BTCUSDT', range, signal)]);
+  for (const starts of [fundingStarts, priceStarts]) {
+    assert.ok(starts.length >= 2);
+    assert.ok(starts.slice(1).every((at, i) => at - starts[i]! >= 330), JSON.stringify(starts));
+  }
+});
+
 test('采集器：运行时读历史资金费；未运行 503，组合无效 400；停止时写回缓存，新开的采集器先给缓存里的结算', async () => {
   const { options, requests } = venues();
   const saved = new Map<string, PerpetualContractCacheEntry>();

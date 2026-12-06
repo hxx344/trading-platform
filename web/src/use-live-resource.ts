@@ -99,6 +99,8 @@ type Options<T> = {
   timeoutMs?: number;
   // 边界校验：抛错按读取失败处理，不覆盖上次结果。
   parse?: (raw: unknown) => T;
+  // An authoritative refusal revokes the previous view, including through subsequent transient failures.
+  clearOnError?: (error: unknown) => boolean;
   // A conditional history read can use its own transport while sharing the same polling lifecycle.
   read?: (signal: AbortSignal) => Promise<T>;
   // 只有明确列入的只读展示数据可以跨页面复用；私有账户、执行盘口与预览不传此项。
@@ -184,7 +186,7 @@ export function useCoarseNow(intervalMs: number, syncAt?: number | null): number
 
 // 同一 path 的订阅者共享请求与结果，读取函数、超时与校验以第一个订阅者为准，
 // 所以共享同一 path 的页面须使用相同的 timeoutMs 与 parse。
-export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_000, parse, read: customRead, retain, enabled = true, background = false, onExpired }: Options<T>): LiveResource<T> {
+export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_000, parse, clearOnError, read: customRead, retain, enabled = true, background = false, onExpired }: Options<T>): LiveResource<T> {
   const [state, setState] = useState<{ path: string; snapshot: ResourceSnapshot<T> }>(() => ({ path, snapshot: initial<T>(enabled) }));
   const expired = useRef(onExpired);
   expired.current = onExpired;
@@ -214,14 +216,14 @@ export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_00
         throw error;
       }
     };
-    const current = store.subscribe<T>(path, { read, retain, intervalMs: interval.current, background: inBackground.current }, snapshot => {
+    const current = store.subscribe<T>(path, { read, retain, clearOnError, intervalMs: interval.current, background: inBackground.current }, snapshot => {
       if (snapshot.error instanceof ApiError && snapshot.error.status === 401 && snapshot.error !== handled.current) { handled.current = snapshot.error; expired.current(); }
       if (path === '/api/shell' && snapshot.status === 'ready') store.resumeSession();
       setState({ path, snapshot });
     });
     subscription.current = current;
     return () => { if (subscription.current === current) subscription.current = null; current(); };
-  }, [path, enabled, timeoutMs, customRead, retain]);
+  }, [path, enabled, timeoutMs, customRead, retain, clearOnError]);
   // 间隔随页面状态变化时只调整计时，不重新订阅。
   useEffect(() => { subscription.current?.retune(intervalMs); }, [intervalMs]);
   useEffect(() => { subscription.current?.setBackground(background); }, [background]);

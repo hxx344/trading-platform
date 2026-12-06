@@ -13,6 +13,7 @@ import { boundedReply, BinanceCooldown, OIL_CANDLE_WINDOW_MS } from './market-co
 import { GOLDOIL_CANDLE_MS, GOLDOIL_SYMBOLS, goldOilKlinePage, goldOilListing, pairGoldOilRows, parseGoldOilQuote, type GoldOilCandleRow, type GoldOilQuote } from './goldoil-market.ts';
 import { HYPERLIQUID_INFO, XYZ_CONTEXTS_BODY, type SharedMarketReads } from './shared-reads.ts';
 import { anySignal } from '../any-signal.mjs';
+import { untilAborted } from '../until-aborted.ts';
 
 /** The workbench's limits (lib/exchange-service.ts parseBinanceQuote): a mark's source time near this clock, both legs close together. */
 const SOURCE_PAST_MS = 120_000, SOURCE_FUTURE_MS = 60_000, LEG_SKEW_MS = 15_000;
@@ -65,20 +66,12 @@ export function parseOilQuote(brentTicker: unknown, wtiTicker: unknown, fundingI
   return validateMarket({ source: 'Binance', currency: 'USDT', fetchedAt: new Date(Math.min(...sources)).toISOString(), brent, wti });
 }
 
-/** Ends this caller's wait on its own signal; the shared read goes on for the others. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const stop = (): void => reject(signal.reason);
-    if (signal.aborted) { work.catch(() => {}); return stop(); }
-    signal.addEventListener('abort', stop, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
-  });
-}
-
-export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = createBinanceGate(), shared }: {
+export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = createBinanceGate(), shared, lifetime }: {
   fetchImpl?: AnthropicFetcher; now?: () => number; gate?: BinanceGate;
   /** The market service's reads in common with the comparison and the collector (./shared-reads.ts); absent, every read is its own. */
   shared?: SharedMarketReads;
+  /** Stops the shared gold/oil catalog read when its owner closes. Individual callers cancel only their wait. */
+  lifetime?: AbortSignal;
 } = {}) {
   const rh = createRhLighterState();
   const fetcher = (signal: AbortSignal): AnthropicFetcher => async (url, init) => {
@@ -110,12 +103,15 @@ export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = 
     if (shared) {
       // The funding terms stay optional, and marks the collector cannot vouch for are read from the venue as before.
       const funding = shared.fundingInfo().catch(() => null), rows = shared.binanceMarks([ASSETS.brent.coin, ASSETS.wti.coin]);
-      if (rows) { try { return parseOilQuote(rows[0], rows[1], await funding, now()); } catch { /* read premiumIndex instead */ } }
+      if (rows) {
+        const terms = await untilAborted(funding, signal);
+        try { return parseOilQuote(rows[0], rows[1], terms, now()); } catch { /* read premiumIndex instead */ }
+      }
       const [brent, wti] = await Promise.all([
         requestBinance('/fapi/v1/premiumIndex', { symbol: ASSETS.brent.coin }, options),
         requestBinance('/fapi/v1/premiumIndex', { symbol: ASSETS.wti.coin }, options),
       ]);
-      return parseOilQuote(brent, wti, await funding, now());
+      return parseOilQuote(brent, wti, await untilAborted(funding, signal), now());
     }
     const [brent, wti, funding] = await Promise.all([
       requestBinance('/fapi/v1/premiumIndex', { symbol: ASSETS.brent.coin }, options),
@@ -136,7 +132,9 @@ export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = 
     if (catalog && now() < catalog.until) return Promise.resolve(catalog.start);
     catalogRead ??= (async () => {
       try {
-        const info = await requestBinance('/fapi/v1/exchangeInfo', {}, { fetcher: oilFetcher(AbortSignal.timeout(GOLDOIL_CATALOG_TIMEOUT_MS)), timeout: 15_000 });
+        const signal = anySignal([lifetime], GOLDOIL_CATALOG_TIMEOUT_MS);
+        const info = await requestBinance('/fapi/v1/exchangeInfo', {}, { fetcher: oilFetcher(signal), timeout: 15_000 });
+        signal.throwIfAborted();
         const start = goldOilListing(info, now());
         catalog = { start, until: now() + GOLDOIL_CATALOG_MS };
         return start;

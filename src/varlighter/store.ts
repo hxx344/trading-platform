@@ -4,8 +4,9 @@
 // 不再写也不改：旧样本按配对键映射后与新表合并读出，旧持仓与成交在首次启动时一次性复制到新表（同一事务，带完成标记）。
 // 回退到 v0.87.0 时旧版本照常读写旧表，升级后新开的模拟盘记录在回退版本里看不到（docs/dexspread.md 第 9 节）。
 import { DatabaseSync } from 'node:sqlite';
+import { checkpointFile, passiveCheckpoint } from './checkpoint-worker.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
-import { SAMPLE_FIELDS, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type Regime, type Sample } from './model.ts';
+import { SAMPLE_FIELDS, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type PriceSample, type Regime, type Sample } from './model.ts';
 import { upgradePosition, type ClosedTrade, type LegFees, type Position } from './strategy.ts';
 import type { Settings } from './views.ts';
 import type { LivePosition } from './live.ts';
@@ -310,6 +311,17 @@ export function openVarLighterStore(file: string) {
   } catch (error) { db.close(); throw error; }
   const insertSample = db.prepare(`INSERT OR IGNORE INTO leg_samples(${LEG_COLUMNS.join(', ')}) VALUES (${LEG_COLUMNS.map(() => '?').join(', ')})`);
   const sampleRange = prepareSampleRange(db);
+  // 双流配对只存在于 leg_samples。每次沿主键找上一行 + gap 以后的第一行；不把中间样本或整行成交字段送到 JS。
+  const livePrices = db.prepare(`WITH RECURSIVE chosen(t) AS (
+    SELECT min(t) FROM leg_samples WHERE symbol = :symbol AND t BETWEEN :start AND :end
+    UNION ALL
+    SELECT (SELECT min(s.t) FROM leg_samples s WHERE s.symbol = :symbol AND s.t BETWEEN chosen.t + :gap AND :end)
+      FROM chosen WHERE t IS NOT NULL
+  ) SELECT s.t, s.regime, s.ratio, s.a_bid0 AS aBid0, s.a_ask0 AS aAsk0, s.b_bid0 AS bBid0, s.b_ask0 AS bAsk0,
+      s.a_bid1k AS aBid1k, s.a_ask1k AS aAsk1k, s.b_bid1k AS bBid1k, s.b_ask1k AS bAsk1k,
+      s.a_bid100k AS aBid100k, s.a_ask100k AS aAsk100k, s.b_bid100k AS bBid100k, s.b_ask100k AS bAsk100k
+    FROM chosen CROSS JOIN leg_samples s WHERE s.symbol = :symbol AND s.t = chosen.t ORDER BY chosen.t`);
+  livePrices.setReturnArrays(true);
   const baselineRange = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   const oldBaselineRange = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   const seekSample = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
@@ -649,6 +661,15 @@ export function openVarLighterStore(file: string) {
     addNewSamples,
     samples(symbol: string, from: number, to: number): Sample[] {
       return [...sampleRange(symbol, from, to)];
+    },
+    liveRecommendationSamples(symbol: string, from: number, to: number, gapMs: number): PriceSample[] {
+      // StatementSync 按列名逐行创建的对象会拖慢大批统计。只在这个固定投影按列序读，
+      // 再以普通对象交回同一份 PriceSample，保留两侧缺档的 null。
+      const rows = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) }) as unknown as
+        [number, Regime, number, number, number, number, number, ...Array<number | null>][];
+      return rows.map(([t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k]) => ({
+        t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k,
+      }));
     },
     /**
      * 按间隔抽稀的样本（至多 limit 条）：[from, to] 里的第一条，之后每次取「上一条的时刻 + gapMs」以后的第一条，走主键逐条定位、不读中间的。
@@ -1040,8 +1061,13 @@ export function openVarLighterStore(file: string) {
       });
     },
     checkpointPassive(): { busy: number; log: number; checkpointed: number } {
-      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy: number; log: number; checkpointed: number } | undefined;
-      return { busy: row?.busy ?? 0, log: row?.log ?? 0, checkpointed: row?.checkpointed ?? 0 };
+      return passiveCheckpoint(db);
+    },
+    async checkpointInBackground() {
+      const location = db.location();
+      if (location) return checkpointFile(location);
+      const start = performance.now(), result = passiveCheckpoint(db);
+      return { ...result, sqliteMs: performance.now() - start };
     },
     close(): void { db.close(); },
   };

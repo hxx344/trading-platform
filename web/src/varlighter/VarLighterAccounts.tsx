@@ -29,10 +29,11 @@ function parseAccounts(raw: unknown): AccountsView {
 }
 
 export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
-  const live = useLiveResource<AccountsView>(ACCOUNTS_PATH, { intervalMs: ACCOUNTS_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseAccounts, onExpired });
+  const [filter, setFilter] = useState<AccountVenueFilter>('all');
+  const path = filter === 'all' ? ACCOUNTS_PATH : `${ACCOUNTS_PATH}?venue=${filter}`;
+  const live = useLiveResource<AccountsView>(path, { intervalMs: ACCOUNTS_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseAccounts, onExpired });
   const data = live.data;
   const write = useWrite();
-  const [filter, setFilter] = useState<AccountVenueFilter>('all');
   const [recordsTab, setRecordsTab] = useState<RecordsTab>('trades');
   const [chartKind, setChartKind] = useState<ChartKind>('equity');
   const refresh = live.refresh;
@@ -203,7 +204,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
       <section className="panel" aria-label="交易与盈亏汇总">
         <div className="panel-heading"><h2>近 {data.windowDays} 天交易与盈亏汇总</h2><span className="muted">按场所口径</span></div>
         {data.venues.some(item => item.configured) ? <div className="vl-table"><table>
-          <thead><tr><th>场所</th><th className="num">成交笔数</th><th className="num">成交额</th><th className="num">手续费</th><th className="num">已实现盈亏</th><th className="num">资金费净额</th></tr></thead>
+          <thead><tr><th>场所</th><th className="num">已读成交笔数</th><th className="num">已读成交额</th><th className="num">手续费</th><th className="num">已实现盈亏</th><th className="num">资金费净额</th></tr></thead>
           <tbody>{visibleVenues.filter(item => item.configured).map(venue => <tr key={venue.venue}>
             <td><span className="vl-symbol">{venue.name}</span><small>{venue.collateralAsset}</small></td>
             <td className="num">{venue.historyAt === null || venue.tradesError ? '—' : venue.summary.tradeCount}</td>
@@ -258,7 +259,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
       ) : null}
 
       {recordsTab === 'trades' ? <>
-        {tradesTruncatedVenues.length ? <p className="vl-note">注意：{tradesTruncatedVenues.map(item => item.name).join('、')} 的近 {data.windowDays} 天成交已触及分页上限，仅显示最新部分及对应汇总。</p> : null}
+        {tradesTruncatedVenues.length ? <p className="vl-note">{tradesTruncatedVenues.map(item => item.name).join('、')} 的近 {data.windowDays} 天成交历史已截断，仅显示已读记录。</p> : null}
         {trades.length ? <div className="vl-table"><table>
           <thead><tr><th>时间</th><th>场所 · 标的</th><th>方向 · 角色</th><th className="num">成交价</th><th className="num">数量</th><th className="num">成交额</th><th className="num">手续费</th><th className="num">已实现盈亏</th></tr></thead>
           <tbody>{trades.map(trade => {
@@ -276,7 +277,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
           })}</tbody>
         </table></div> : <TableEmpty>近 {data.windowDays} 天暂无交易所成交记录</TableEmpty>}
       </> : recordsTab === 'funding' ? <>
-        {fundingTruncatedVenues.length ? <p className="vl-note">注意：{fundingTruncatedVenues.map(item => item.name).join('、')} 的资金费记录已触及分页上限，仅显示最新部分。</p> : null}
+        {fundingTruncatedVenues.length ? <p className="vl-note">{fundingTruncatedVenues.map(item => item.name).join('、')} 的资金费历史已截断，仅显示已读记录。</p> : null}
         {funding.length ? <div className="vl-table"><table>
           <thead><tr><th>时间</th><th>场所 · 标的</th><th>方向</th><th className="num">持仓量</th><th className="num">费率</th><th className="num">资金费净额</th></tr></thead>
           <tbody>{funding.map(item => {

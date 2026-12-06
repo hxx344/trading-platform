@@ -15,6 +15,10 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { openTickStore, TICK_RETENTION_DAYS, type SignalRow } from '../src/varlighter/tick-store.ts';
 import type { SignalsView } from '../src/varlighter/views.ts';
 import { createReadTokens, readTokenSystemStatus } from '../src/read-token.ts';
+import { openFundingBook } from '../src/service/fundingbook.ts';
+import { FUNDINGBOOK_FILE, openFundingBookStore } from '../src/fundingbook/store.ts';
+import { DEFAULT_SETTINGS as FUNDING_SETTINGS } from '../src/fundingbook/model.ts';
+import { newBook } from '../src/fundingbook/paper.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -27,7 +31,7 @@ import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
 
-async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter'], asset?: ServiceViews['asset']) {
+async function platform(scopes: readonly string[] = ['public', 'system', 'portfolio'], varlighter?: ServiceViews['varlighter'], asset?: ServiceViews['asset'], fundingbook?: ServiceViews['fundingbook']) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-'));
   const h = createHarness();
   bindAccounts(h.ex);
@@ -35,6 +39,7 @@ async function platform(scopes: readonly string[] = ['public', 'system', 'portfo
     views: {
       varlighter,
       asset,
+      fundingbook,
       status: () => ({ wallet: ADDRESS }),
       logs: (filter, before, limit) => ({ items: [{ id: '9', at: 1, level: filter === 'problems' ? 'problem' : 'info', text: `签名者 ${ADDRESS} before=${before} limit=${limit}` }], next: null }),
       oil: { market: () => ({}), state: () => ({ accountId: '***1234' }), pnl: (range, page) => ({ range, page }) },
@@ -49,6 +54,64 @@ const call = async (get: Get, name: string, args: unknown = {}, scopes?: () => P
   const answer = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, get, scopes) as { result?: { content: { text: string }[]; isError?: boolean }; error?: { code: number } };
   return answer;
 };
+
+test('资金费组合通过真实模块、SQLite、令牌 HTTP 与 MCP 只读轮次，缺风险时保留历史', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-fundingbook-mcp-')), now = Date.UTC(2026, 11, 1);
+  let external = 0;
+  const noRead = async (): Promise<never> => { external++; throw new Error('offline'); };
+  const open = () => openFundingBook(dir, () => ({ running: () => false, quotes: () => [], funding: noRead, price: noRead }), { now: () => now }, { log: () => {} });
+  let module = open();
+  t.after(() => { module.close(); rmSync(dir, { recursive: true, force: true }); });
+  const empty = await platform(['portfolio'], undefined, undefined, module.views);
+  const missing = await platform(['portfolio']);
+  async function view(p: typeof empty, args: Record<string, unknown>) {
+    const get = platformGet({ base: new URL(p.base), token: p.token });
+    const result = (await call(get, 'module_state', { module: 'fundingbook', ...args })).result!;
+    assert.ok(!result.isError, result.content[0]?.text);
+    return JSON.parse(result.content[0]!.text);
+  }
+  try {
+    const state = await view(empty, { view: 'state' });
+    assert.deepEqual([state.settings.enabled, state.risk, state.round, state.rounds], [false, null, null, []]);
+    assert.match((await view(missing, { view: 'state' })).unavailable, /404/);
+  } finally { await missing.close(); await empty.close(); module.close(); }
+
+  const store = openFundingBookStore(join(dir, FUNDINGBOOK_FILE));
+  try {
+    const settings = { ...FUNDING_SETTINGS, enabled: true }, accounts = settings.accounts;
+    const book = newBook(accounts.map(account => account.id), settings.capital, now);
+    book.accounts[accounts[0]!.id]!.positions.BTC = { symbol: 'BTC', qty: 1, entry: 100, fundingAt: now };
+    store.saveSettings(settings, now);
+    for (let i = 1; i <= 51; i++) {
+      const summary = { capital: 10000, gross: 100, expectedApr: 0, optimisticApr: 0, stepCount: 0 };
+      store.commitRound(book, now + i, summary, { ...summary, at: now + i, accounts: accounts.map(({ id, venue }) => ({ id, venue })),
+        wallet: ADDRESS, apiKey: 'fixture-key-42', applied: false });
+    }
+  } finally { store.close(); }
+  module = open();
+  const p = await platform(['portfolio'], undefined, undefined, module.views);
+  const denied = await platform(['public'], undefined, undefined, module.views);
+  try {
+    const state = await view(p, { view: 'state' });
+    assert.match(state.roundError, /风险与所需资金未知/);
+    assert.deepEqual(state.rounds.map((row: { id: number }) => row.id), Array.from({ length: 50 }, (_, i) => 51 - i));
+    for (const id of [1, 2, 51]) {
+      const row = await view(p, { view: 'round', roundId: id });
+      assert.deepEqual([row.id, row.at, row.applied], [id, now + id, false]);
+      assert.match(row.wallet, /^addr-[0-9a-f]{8}$/);
+      assert.match(row.apiKey, /^acct-[0-9a-f]{8}$/);
+    }
+    assert.match((await view(p, { view: 'round', roundId: 52 })).unavailable, /404/);
+    for (const path of ['/api/fundingbook/state', '/api/fundingbook/round?id=1']) {
+      assert.equal((await fetch(denied.base + path, { headers: { authorization: 'Bearer ' + denied.token } })).status, 403);
+    }
+    for (const path of ['settings', 'plan', 'paper/reset']) {
+      assert.equal((await fetch(p.base + '/api/fundingbook/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + p.token, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' })).status, 403);
+    }
+    assert.deepEqual(await view(p, { view: 'state' }), state);
+    assert.equal(external, 0);
+  } finally { await p.close(); await denied.close(); }
+});
 
 test('MCP：各工具经令牌读取白名单接口，应答已打码；未配置的模块写明不可用而不报错', async () => {
   const p = await platform();
@@ -1089,7 +1152,7 @@ test('MCP：view=scalp 按 trades 裁剪成交并排在最后，默认只留活�
 
 test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 与 xyz 配对，非双实时流 arb_history 报错', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-engine-'));
-  const clock = Date.UTC(2026, 11, 1, 16, 0);
+  let clock = Date.UTC(2026, 11, 1, 16, 0), transportCalls = 0;
   const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
   store.setState(SETTINGS_KEY, {
     revision: 1,
@@ -1101,8 +1164,8 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     auto: [],
   }, clock);
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: ['xyz:NVDA|entropy:NVDA'] }, clock);
-  store.addSamples(Array.from({ length: 16 }, (_, i) => {
-    const t = clock - (16 - i) * 60_000;
+  store.addSamples(Array.from({ length: 80 }, (_, i) => {
+    const t = clock - (80 - i) * 60_000;
     return {
       symbol: 'xyz:NVDA|entropy:NVDA',
       t,
@@ -1124,6 +1187,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
   store.close();
 
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    transportCalls++;
     const url = String(input instanceof Request ? input.url : input);
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
     if (url.includes('variational.io')) {
@@ -1144,7 +1208,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     }
     return Response.json({});
   };
-  const fakeSock = () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
+  const fakeSock = () => { transportCalls++; return { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }; };
   const holder = openVarLighter(dir, { now: () => clock, fetchImpl: fetchImpl as typeof fetch, connect: fakeSock as never }, () => {});
   let p: Awaited<ReturnType<typeof platform>> | undefined;
   try {
@@ -1156,6 +1220,8 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     await holder.engine.refreshCatalog(ac.signal, 'xyz');
     p = await platform(['portfolio'], localDexForward(varLighterViews(holder), () => {}));
     const get = platformGet({ base: new URL(p.base), token: p.token });
+    const callsBefore = transportCalls;
+    assert.ok(callsBefore > 0);
 
     const arbRes = await call(get, 'varlighter', { view: 'arb' });
     assert.equal(arbRes.result?.isError, undefined, arbRes.result?.content[0]?.text);
@@ -1165,10 +1231,29 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
 
     const histRes = await call(get, 'varlighter', { view: 'arb_history', symbol: 'xyz:NVDA|entropy:NVDA', hours: 4, points: 10 });
     assert.equal(histRes.result?.isError, undefined, histRes.result?.content[0]?.text);
-    const hist = JSON.parse(histRes.result!.content[0]!.text) as { symbol: string; hours: number; points: unknown[] };
+    const hist = JSON.parse(histRes.result!.content[0]!.text) as { symbol: string; hours: number; sampleCount: number; points: unknown[] };
     assert.equal(hist.symbol, 'xyz:NVDA|entropy:NVDA');
     assert.equal(hist.hours, 4);
-    assert.ok(Array.isArray(hist.points));
+    assert.ok(hist.points.length > 0 && hist.sampleCount > 0);
+    const historyPath = '/api/varlighter/arb/history?symbol=' + encodeURIComponent(hist.symbol) + '&hours=4&points=10';
+    const publicKey = await fetch(p.base + '/api/read-token/generate', { method: 'POST', headers: { cookie: p.cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ name: 'public', scopes: ['public'] }) });
+    const publicToken = (await publicKey.json() as { token: string }).token;
+    const readHistory = (token = p!.token, path = historyPath) => fetch(p!.base + path, { headers: { authorization: 'Bearer ' + token, 'accept-encoding': 'gzip' } });
+    assert.equal((await readHistory(publicToken)).status, 403);
+    assert.equal((await readHistory(publicToken, '/api/varlighter/arb')).status, 403);
+    assert.equal((await readHistory(p.token, historyPath.replace('points=10', 'points=361'))).status, 400);
+    const added = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+    try {
+      const last = added.samples(hist.symbol, clock - 4 * 3600_000, clock).at(-1)!;
+      added.addSamples([{ ...last, t: clock, receivedAt: clock, decisionAt: clock }]);
+    } finally { added.close(); }
+    const cached = await readHistory();
+    assert.equal(cached.status, 200);
+    assert.equal(cached.headers.get('content-encoding'), 'gzip');
+    assert.equal((await cached.json() as typeof hist).sampleCount, hist.sampleCount);
+    clock += 61_000;
+    const fresh = await (await readHistory()).json() as typeof hist;
+    assert.equal(fresh.sampleCount, hist.sampleCount + 1);
 
     const liveRes = await call(get, 'varlighter', { view: 'live', trades: 10 });
     assert.equal(liveRes.result?.isError, undefined, liveRes.result?.content[0]?.text);
@@ -1194,14 +1279,20 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
       });
     } finally { telStore.close(); }
     const telRes = await call(get, 'varlighter', { view: 'scalp_telemetry', hours: 24, limit: 10 });
+    const fullTelemetry = await fetch(p.base + '/api/varlighter/scalp/telemetry?hours=24&limit=10', { headers: { cookie: p.cookie } });
+    assert.equal(fullTelemetry.status, 200);
+    const sessionText = await fullTelemetry.text();
+    for (const original of [ADDRESS, 'internal.local', '10.0.0.9']) assert.ok(sessionText.includes(original));
     assert.equal(telRes.result?.isError, undefined, telRes.result?.content[0]?.text);
     const telText = telRes.result!.content[0]!.text;
     assert.doesNotMatch(telText, /https?:\/\/|10\.0\.0\.9/);
     assert.ok(!telText.includes(ADDRESS));
-    const tel = JSON.parse(telText) as { hours: number; ordersTotal: number; orders: { clientId: number }[] };
+    const tel = JSON.parse(telText) as { hours: number; ordersTotal: number; orders: { clientId: string }[] };
     assert.equal(tel.hours, 24);
     assert.equal(tel.ordersTotal, 1);
-    assert.equal(tel.orders[0]?.clientId, 2 ** 45 + 99);
+    assert.ok(sessionText.includes(String(2 ** 45 + 99)));
+    assert.ok(!telText.includes(String(2 ** 45 + 99)));
+    assert.match(tel.orders[0]!.clientId, /^acct-[0-9a-f]{8}$/);
 
     const profitRes = await call(get, 'varlighter', { view: 'scalp_profit', hours: 168, points: 10 });
     assert.equal(profitRes.result?.isError, undefined, profitRes.result?.content[0]?.text);
@@ -1216,6 +1307,7 @@ test('MCP：真实 openVarLighter 引擎下读取 view=arb、arb_history、live 
     const varRejected = await call(get, 'varlighter', { view: 'arb_history', symbol: 'var:NVDA|rh:NVDA' });
     assert.equal(varRejected.result?.isError, true);
     assert.match(varRejected.result!.content[0]!.text, /400.*双实时行情流/);
+    assert.equal(transportCalls, callsBefore);
   } finally {
     await p?.close();
     holder.engine?.close();

@@ -55,6 +55,57 @@ test('普通日志跨分钟填满缓冲区后仍写入问题和交易告警', ()
   assert.match(log.page({limit: 2}).items[1].text, /有 1061 行未写入/);
 }));
 
+test('页面日志按级别保留最新 50000 行，定时和显式裁剪后的同毫秒分页不漏不重', () => withLog((log, clock) => {
+  const rows: { text: string; level: 'info' | 'problem' | 'alert' }[] = [];
+  const add = (text: string, level: typeof rows[number]['level']) => { rows.push({ text, level }); log.append(text); };
+  log.append('已过保留期');
+  const expired = Number(log.page({}).items[0]!.id);
+  clock.at += LOG_RETENTION_MS + 60_000;
+  let oldCursor = 0;
+  for (let minute = 0; minute <= 40; minute++, clock.at += 60_000) {
+    if (minute === 38) rows.push({ text: '日志过多：有 1 行未写入页面日志（服务日志 journalctl 里完整）', level: 'info' });
+    for (let i = 0; i < (minute === 37 ? 1200 : 1000); i++) add(`记录 ${minute}/${i}`, 'info');
+    for (let i = 0; i < 200; i++) add(`读取失败 ${minute}/${i}`, 'problem');
+    for (let i = 0; i < 50; i++) add(`告警：${minute}/${i}`, 'alert');
+    if (minute === 37) {
+      const original: string[] = [];
+      const stream = new Writable({ write(chunk, _encoding, done) { original.push(String(chunk)); done(); } }) as unknown as NodeJS.WriteStream;
+      const undo = teeStream(stream, log);
+      try { stream.write('被限流的原始输出\n'); } finally { undo(); }
+      assert.deepEqual(original, ['被限流的原始输出\n']);
+    }
+    const newest = log.page({ limit: 1 }).items[0]!;
+    if (minute === 0) oldCursor = Number(newest.id);
+  }
+
+  const verify = () => {
+    const keep = { info: 40_000, problem: 8_000, alert: 2_000 };
+    const retained = rows.toReversed().filter(row => keep[row.level]-- > 0);
+    assert.equal(retained.length, 50_000);
+    for (const filter of ['all', 'problems'] as const) {
+      const expected = filter === 'all' ? retained : retained.filter(row => row.level !== 'info');
+      let offset = 0, cursor: number | null = null, lastId = Infinity;
+      do {
+        const page = log.page({ filter, before: cursor, limit: 197 });
+        assert.deepEqual(page.items.map(row => row.text), expected.slice(offset, offset + 197).map(row => row.text));
+        for (const row of page.items) { assert.ok(Number(row.id) < lastId); lastId = Number(row.id); }
+        offset += page.items.length;
+        cursor = page.next === null ? null : Number(page.next);
+        if (cursor !== null) assert.equal(cursor, lastId);
+      } while (cursor !== null);
+      assert.equal(offset, expected.length);
+      assert.deepEqual(log.page({ filter, before: oldCursor }), { items: [], next: null });
+      assert.deepEqual(log.page({ filter, before: expired }), { items: [], next: null });
+    }
+  };
+  verify();
+  add('显式裁剪后的普通记录', 'info');
+  add('读取失败 显式裁剪', 'problem');
+  add('告警：显式裁剪', 'alert');
+  log.prune();
+  verify();
+}));
+
 test('批量写入失败时仍可读历史，恢复后只补写一次', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-log-retry-')), file = join(dir, 'log.sqlite');
   const log = createServiceLog({ file }), admin = new DatabaseSync(file);

@@ -1,8 +1,9 @@
 import { ArrowRightLeft, Bell, BellOff, ChevronDown, LoaderCircle } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label } from './labels.ts';
+import type { Account } from './types.ts';
 import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, balanceAlertBody, balanceAlertConfirmText, contractName, effectiveAlertEnabled, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type AlertOverride, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
 import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './trading-shared.tsx';
@@ -66,6 +67,9 @@ function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState<Message | null>(null);
   const draftRef = useRef(draft);
+  const saving = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   draftRef.current = draft;
   useEffect(() => {
     if (!followsServer(dirty, savedAt, receivedAt)) return;
@@ -76,30 +80,41 @@ function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance
   const set = (key: keyof SettingsForm, value: string) => { setDraft(current => ({ ...current, [key]: value })); setDirty(true); setMessage(null); };
 
   async function save(): Promise<void> {
+    if (saving.current) return;
     const checked = settingsFormError(draft);
     if ('error' in checked) { setMessage({ tone: 'err', text: checked.error }); return; }
+    saving.current = true;
     setBusy(true); setMessage({ tone: 'muted', text: '保存中…' });
     const sent = draft;
     try {
-      const saved = await api<HynixBalanceSettings>('/api/hynix/balance/settings', { body: checked.settings });
+      const saved = await api<HynixBalanceSettings | null>('/api/hynix/balance/settings', { body: checked.settings });
+      if (!mounted.current) return;
+      const keys = ['rebalancePercent', 'hardPercent', 'minGapUsdt'] as const;
+      if (!saved || !keys.every(key => typeof saved[key] === 'string' && saved[key].trim() !== '' && Number(saved[key]) === Number(checked.settings[key])) ||
+          'error' in settingsFormError(saved)) {
+        setMessage({ tone: 'err', text: '保存结果未确认，已重新读取阈值，请核对后再保存。' });
+        onSaved();
+        return;
+      }
       setSavedAt(Date.now());
       // Edits typed while the save was in flight stay unsaved; otherwise the form takes the saved values.
       if (sameSettings(draftRef.current, sent)) {
         setDirty(false);
-        setDraft({ rebalancePercent: saved.rebalancePercent ?? checked.settings.rebalancePercent, hardPercent: saved.hardPercent ?? checked.settings.hardPercent, minGapUsdt: saved.minGapUsdt ?? checked.settings.minGapUsdt });
+        setDraft({ rebalancePercent: saved.rebalancePercent, hardPercent: saved.hardPercent, minGapUsdt: saved.minGapUsdt });
+        setMessage({ tone: 'ok', text: '阈值已保存，页面状态按新阈值判断' });
+      } else {
+        setMessage({ tone: 'ok', text: '先前提交的阈值已保存，当前修改尚未保存' });
       }
-      const enabledAfter = saved.alertEnabled ?? alertEnabled;
-      setMessage({ tone: 'ok', text: enabledAfter ? '已保存，状态按新阈值判断' : '已保存，页面状态按新阈值判断（失衡告警当前已关闭）' });
       onSaved();
-    } catch (error) { setMessage({ tone: 'err', text: errorText(error) }); }
-    finally { setBusy(false); }
+    } catch (error) { if (mounted.current) setMessage({ tone: 'err', text: errorText(error) }); }
+    finally { saving.current = false; if (mounted.current) setBusy(false); }
   }
 
   return <details className="execution-advanced" id="hynixBalanceSettings" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><span><strong>阈值设置</strong><small>失衡告警{alertEnabled ? '已开启' : '已关闭'} · 调平线 {server.rebalancePercent}% · 硬上限 {server.hardPercent}% · 最小差额 {server.minGapUsdt} USDT</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
     {!balance.settingsAvailable || balance.settingsError ? <p className="execution-warning" role="alert">{balance.settingsError ?? '设置库不可用，按默认阈值判断'}</p> : null}
     <form onSubmit={event => { event.preventDefault(); void save(); }} aria-label="两腿名义平衡阈值">
-      <fieldset disabled={busy}>
+      <fieldset>
         <div className="execution-settings">
           <label>调平线 · %<input id="hynixRebalancePercent" type="text" inputMode="decimal" autoComplete="off" maxLength={6} value={draft.rebalancePercent} onChange={event => set('rebalancePercent', event.target.value)} /></label>
           <label>硬上限 · %<input id="hynixHardPercent" type="text" inputMode="decimal" autoComplete="off" maxLength={6} value={draft.hardPercent} onChange={event => set('hardPercent', event.target.value)} /></label>
@@ -107,7 +122,7 @@ function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance
         </div>
         <p className="execution-help">净敞口不超过调平线，或差额低于最小差额，为正常；超过调平线为建议调平，超过硬上限或两腿不成对为尽快处理。0.1 ≤ 调平线 &lt; 硬上限 ≤ 50，最多两位小数。</p>
         <div className="execution-actions">
-          <button className="button primary" type="submit" id="hynixBalanceSave" disabled={!balance.settingsAvailable}>{busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}保存</button>
+          <button className="button primary" type="submit" id="hynixBalanceSave" disabled={busy || !balance.settingsAvailable}>{busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}保存</button>
           {dirty ? <span className="execution-help">有未保存的修改</span> : null}
           {message ? <span id="hynixBalanceSettingsMsg" className={messageClass(message)} role="status">{message.text}</span> : null}
         </div>
@@ -156,7 +171,17 @@ function RebalanceReview({ preview, busy, unknown, onConfirm, onCancel }: { prev
   </section>;
 }
 
-export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }: { balance: HynixBalanceView; stale: boolean; receivedAt: number | null; onSaved: () => void; onAccepted: (job: OilJob) => void }) {
+function rebalanceScope(balance: HynixBalanceView, accounts: Account[], venue: string, method: RebalanceMethod): string | null {
+  const row = balance.venues.find(item => item.venue === venue);
+  const account = accounts.find(item => item.venue === venue);
+  if (!account || row?.status !== 'paired') return null;
+  const order = row.suggest?.[method];
+  if (!order || 'error' in order) return null;
+  return JSON.stringify([account.accountId, account.accountMode, account.credentialVersion,
+    row.long.symbol, row.long.quantity, row.short.symbol, row.short.quantity, order.symbol, order.side, order.quantity]);
+}
+
+export function BalancePanel({ balance, accounts, stale, receivedAt, onSaved, onAccepted }: { balance: HynixBalanceView; accounts: Account[]; stale: boolean; receivedAt: number | null; onSaved: () => void; onAccepted: (job: OilJob) => void }) {
   const [preview, setPreview] = useState<HynixRebalancePreview | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -174,6 +199,17 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
   const reviewRef = useRef<HTMLDivElement>(null);
   // Bumped when a preview is dropped: one answered after the cancel is not shown.
   const version = useRef(0);
+  const selected = useRef<{ venue: string; method: RebalanceMethod; scope: string; sent: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const target = selected.current;
+    // Once sent, the original request remains available for reconciliation even if the position has moved.
+    if (!target || target.sent || rebalanceScope(balance, accounts, target.venue, target.method) === target.scope) return;
+    version.current++;
+    selected.current = null;
+    previewRef.current = null;
+    setPreview(null); setPending(null); setUnanswered(null); setMessage({ tone: 'err', text: '持仓或调平建议已变化，请重新预览。' });
+  }, [balance, accounts]);
+  useEffect(() => () => { version.current++; }, []);
   useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
   useEffect(() => {
     if (alertOverride && followsServer(false, alertOverride.savedAt, receivedAt)) setAlertOverride(null);
@@ -208,12 +244,20 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
   }
 
   async function runPreview(venue: string, method: RebalanceMethod): Promise<void> {
+    const scope = rebalanceScope(balance, accounts, venue, method);
+    if (scope === null) return;
+    selected.current = { venue, method, scope, sent: false };
     const asked = ++version.current;
     setPending(`${venue}:${method}`); setPreview(null); setMessage({ tone: 'muted', text: `${venueLabel(venue)} ${METHOD_LABEL[method]}预览中…` });
     try {
       const result = await api<HynixRebalancePreview>('/api/preview', { body: rebalanceIntent(venue, method) });
       if (asked === version.current) { setPreview(result); setMessage(null); setUnanswered(null); }
-    } catch (error) { if (asked === version.current) setMessage({ tone: 'err', text: `${venueLabel(venue)} ${METHOD_LABEL[method]}：${errorText(error)}` }); }
+    } catch (error) {
+      if (asked === version.current) {
+        selected.current = null;
+        setMessage({ tone: 'err', text: `${venueLabel(venue)} ${METHOD_LABEL[method]}：${errorText(error)}` });
+      }
+    }
     finally { if (asked === version.current) setPending(null); }
   }
 
@@ -226,18 +270,21 @@ export function BalancePanel({ balance, stale, receivedAt, onSaved, onAccepted }
       confirmText: rebalanceConfirmText(current),
       confirmTitle: '确认名义平衡下单',
       dialog, slot: 'hynix-balance-confirm', label: '海力士名义平衡确认', operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
-      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true }),
+      send: requestId => {
+        if (selected.current) selected.current.sent = true;
+        return writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: current.id, requestId, confirmLive: true });
+      },
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? ''), '下方'),
       onAccepted: result => onAccepted(result.job),
-      clearPreview: () => { version.current++; setPreview(null); },
-      setUnanswered, setMessage,
+      clearPreview: () => { version.current++; selected.current = null; setPreview(null); },
+      setUnanswered: id => setUnanswered(selected.current?.sent ? id : null), setMessage,
     });
   }
 
   async function cancel(): Promise<void> {
     await leaveOrderPreview({
       dialog, isBusy: () => busyRef.current, currentPreviewId: previewIdOf, unansweredId: unanswered,
-      onClear: () => { version.current++; setPreview(null); setUnanswered(null); setMessage(null); setPending(null); },
+      onClear: () => { version.current++; selected.current = null; setPreview(null); setUnanswered(null); setMessage(null); setPending(null); },
     });
   }
 

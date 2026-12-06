@@ -2,6 +2,9 @@
 // isPool 应答、费率档、池子实现里的 swap 与回调选择器、v2 类池子代码里的费率常数（与各自路由的 getAmountOut 一致）、
 // Multicall3 与 GasPriceOracle 有代码。换链或加工厂时同样先核对再写进来。
 export const BASE_CHAIN_ID = 8453n;
+/** Isthmus 的 EIP-2935 系统合约。仅在给定最终块上核对运行时代码之后采用。 */
+export const HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
+export const HISTORY_RUNTIME = '0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500';
 
 export const WETH = '0x4200000000000000000000000000000000000006';
 export const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';

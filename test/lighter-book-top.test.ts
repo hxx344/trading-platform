@@ -146,8 +146,11 @@ test('盘口快照先于 market_stats 快照到：区间开启时补记盘口的
     assert.equal(h.top(), null, '还没有 market_stats 快照，区间没开');
     assert.deepEqual(h.tops, []);
     h.state.clock += 300;
-    h.stats('subscribed', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
+    assert.equal(h.stream.healthySince(), null);
+    h.stats('subscribed', {});
     assert.deepEqual(h.top(), [99.95, 100.05], '区间一开就用已同步的盘口');
+    assert.equal(h.stream.healthySince(), h.state.clock, '空快照使本次连接已同步的盘口生效，从此时起计');
+    h.stats('update', { 1: { best_bid_price: '99.9', best_ask_price: '100.1', mark_price: '100' } });
     assert.equal(h.stream.topAt(1, h.state.clock)!.mark, 100);
     assert.equal(h.top(1, T0), null, '区间开启前的时刻没有一档');
 
@@ -274,6 +277,40 @@ test('market_stats 没报过的市场：盘口作废后没有一档可用，不�
     assert.deepEqual(h.top(2), [49.9, 50.1]);
     h.book('subscribed', { code: 0, bids: [h.level('99.96')], asks: [h.level('100.04')], nonce: 9 });
     assert.deepEqual(h.top(), [99.96, 100.04], '新快照到了再用盘口的');
+  } finally { h.stream.close(); }
+});
+
+test('stats 仅更新单边不能给另一侧续期，两边重新确认后不回填旧时刻', () => {
+  const h = harness();
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99', best_ask_price: '101' } });
+    h.state.clock += TOP_MAX_AGE_MS + 1;
+    const bidAt = h.state.clock;
+    h.stats('update', { 1: { best_bid_price: '99.5' } });
+    assert.equal(h.stream.topAt(1, bidAt), null, '卖价仍然过期');
+    h.state.clock += 10;
+    const askAt = h.state.clock;
+    h.stats('update', { 1: { best_ask_price: '101' } });
+    assert.equal(h.stream.topAt(1, bidAt + 5), null);
+    assert.deepEqual([h.top(), h.stream.topAt(1, askAt)?.at], [[99.5, 101], bidAt]);
+    h.state.clock += 10;
+    h.stats('update', { 1: { best_bid_price: '99.5' } });
+    assert.deepEqual([h.stream.topAt(1, askAt)?.at, h.stream.topAt(1, h.state.clock)?.at], [bidAt, askAt]);
+  } finally { h.stream.close(); }
+});
+
+test('ticker 在两次定时检查之间过期又报同价，按实际回落与再变化时刻计算静默', () => {
+  const h = harness(), ticker = tickerOf(h);
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99', best_ask_price: '101' } });
+    h.book('subscribed', { nonce: 1, last_updated_at: 1_000, bids: [h.level('99')], asks: [h.level('101')] });
+    h.state.clock += 10;
+    ticker('99.5', '100.5', 2_000);
+    const until = h.state.clock + TICKER_AHEAD_MS;
+    h.state.clock = until + 5;
+    ticker('99.5', '100.5', 3_000);
+    assert.deepEqual([h.top(1, until + 1), h.stream.topChangedAt(1, until + 1)], [[99, 101], until + 1]);
+    assert.deepEqual([h.top(), h.stream.topChangedAt(1, h.state.clock)], [[99.5, 100.5], until + 5]);
   } finally { h.stream.close(); }
 });
 

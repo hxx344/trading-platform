@@ -3,6 +3,10 @@
 // 行情都是假的：fetch 与 WebSocket 由测试替换，不连任何外部服务。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -778,6 +782,126 @@ test('Entropy 行情流：按配对订阅 bbo，没有一档或长时间没变�
   } finally { stream.close(); }
 });
 
+test('Entropy 与 XYZ 补盘口逐笔匹配请求市场，错币种和坏一档不更新行情，重新确认可恢复', () => {
+  for (const [venue, prefix] of [['entropy', 'io'], ['xyz', 'xyz']] as const) {
+    let now = T0;
+    const socket = new FakeSocket(), changed: number[] = [];
+    const stream = new HyperliquidStream({ venue, now: () => now, connect: () => socket, onTop: id => changed.push(id) });
+    const coins = [`${prefix}:AAA`, `${prefix}:BBB`];
+    const requestBooks = () => {
+      socket.sent.length = 0;
+      socket.push({ channel: 'pong' });
+      stream.tick();
+      const posts = socket.sent.filter(msg => msg.method === 'post');
+      assert.deepEqual(posts.map(msg => msg.request), coins.map(coin => ({ type: 'info', payload: { type: 'l2Book', coin } })));
+      return posts.map(msg => msg.id);
+    };
+    const levels = (bid: string, ask: string) => [[{ px: bid, sz: '1' }], [{ px: ask, sz: '2' }]];
+    const reply = (id: unknown, data: unknown) => socket.push({ channel: 'post', data: { id, response: { type: 'info', payload: { type: 'l2Book', data } } } });
+    try {
+      stream.setMarkets(new Map(coins.map((coin, id) => [id, coin])));
+      stream.start(); socket.open();
+      for (const bad of [levels('101', '100'), levels('101', '101'), levels('0', '101'), [[], []]]) {
+        const [first, second] = requestBooks();
+        reply(second, { coin: coins[0], levels: levels('8', '9') });
+        reply(first, { coin: coins[0], levels: bad });
+        reply(second, { coin: coins[1], levels: levels('8', '9') }); // 重复应答
+        assert.deepEqual([stream.topAt(0, now), stream.topAt(1, now), stream.healthySince(), changed], [null, null, null, []]);
+        now += 60_001;
+      }
+      const [first, second] = requestBooks();
+      reply(second, { levels: levels('8', '9') }); // 有些场所依赖请求编号，省略 coin
+      reply(first, { coin: coins[0], levels: levels('100', '101') });
+      assert.deepEqual([stream.topAt(0, now)?.bid, stream.topAt(1, now)?.bid, stream.healthySince(), changed], [100, 8, now, [1, 0]]);
+    } finally { stream.close(); }
+  }
+});
+
+test('Entropy 与 XYZ 只收 pong 或未知市场时维持连接，单标的失联从本场所业务恢复时重计', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  for (const [venue, coin] of [['entropy', 'io:TEST'], ['xyz', 'xyz:TEST']] as const) {
+    let now = T0;
+    const sockets: FakeSocket[] = [];
+    const stream = new HyperliquidStream({ venue, now: () => now, connect: () => {
+      const socket = new FakeSocket(); sockets.push(socket); return socket;
+    } });
+    try {
+      stream.setMarkets(new Map([[1, coin]])); stream.start(); sockets[0]!.open();
+      const frame = (channel: string, data?: unknown) => sockets.at(-1)!.push({ channel, data });
+      frame('pong');
+      frame('activeAssetCtx', { coin: 'UNKNOWN', ctx: { markPx: '100' } });
+      assert.deepEqual([stream.healthySince(), stream.segmentAliveAt(now)], [null, now]);
+      const quote = { coin, bbo: [{ px: '99' }, { px: '101' }], time: T0 - 10 };
+      now++; frame('bbo', quote);
+      const first = now;
+      now += 180_000; frame('pong');
+      assert.deepEqual([stream.healthySince(), stream.topAt(1, now)], [first, null]);
+      now++; frame('activeAssetCtx', { coin, ctx: {} });
+      assert.deepEqual([stream.healthySince(), stream.status(1).connected, stream.segmentAliveAt(now)], [null, true, now]);
+      frame('activeAssetCtx', { coin, ctx: { markPx: '100' } });
+      const resumed = now;
+      now += 179_000; frame('activeAssetCtx', { coin, ctx: { markPx: '100' } });
+      const old = sockets[0]!.onmessage!;
+      sockets[0]!.onclose?.({}); t.mock.timers.tick(1000); sockets.at(-1)!.open();
+      frame('pong');
+      old({ data: JSON.stringify({ channel: 'bbo', data: quote }) });
+      assert.equal(stream.healthySince(), null);
+      now += 2_000; frame('bbo', quote);
+      assert.deepEqual([stream.healthySince(), stream.topChangedAt(1, now)], [resumed, now]);
+    } finally { stream.close(); }
+  }
+});
+
+test('Hyperliquid 补盘口按市场订阅、连接和请求换代，单侧合成倒挂时等待有效行情', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  let now = T0;
+  const sockets: FakeSocket[] = [], changed: number[] = [], coin = 'io:TEST';
+  const stream = new HyperliquidStream({ now: () => now, connect: () => {
+    const socket = new FakeSocket(); sockets.push(socket); return socket;
+  }, onTop: id => changed.push(id) });
+  t.after(() => stream.close());
+  const markets = new Map([[1, coin]]);
+  const request = () => {
+    const socket = sockets.at(-1)!;
+    socket.sent.length = 0; socket.push({ channel: 'pong' }); stream.tick();
+    const posts = socket.sent.filter(msg => msg.method === 'post');
+    assert.equal(posts.length, 1);
+    return posts[0]!.id;
+  };
+  const response = (id: unknown) => ({ channel: 'post', data: { id, response: { type: 'info', payload: { type: 'l2Book',
+    data: { coin, levels: [[{ px: '100', sz: '1' }], [{ px: '101', sz: '2' }]] } } } } });
+  stream.setMarkets(markets); stream.start(); sockets[0]!.open();
+  const removed = request();
+  stream.setMarkets(new Map()); stream.setMarkets(markets);
+  const old = request();
+  sockets[0]!.push(response(removed));
+  now += 60_001;
+  const disconnected = request();
+  sockets[0]!.push(response(old));
+  const oldHandler = sockets[0]!.onmessage!;
+  sockets[0]!.onclose?.({}); now += 1_000; t.mock.timers.tick(1_000); sockets[1]!.open();
+  const current = request();
+  oldHandler({ data: JSON.stringify(response(current)) });
+  sockets[1]!.push(response(disconnected));
+  const bbo = (bid: number | null, ask: number | null) => sockets[1]!.push({ channel: 'bbo', data: { coin,
+    bbo: [bid === null ? null : { px: bid, sz: 5 }, ask === null ? null : { px: ask, sz: 7 }] } });
+  bbo(110, null); sockets[1]!.push(response(current)); // 应答本身有效，但 110 / 101 倒挂
+  assert.deepEqual([stream.topAt(1, now), stream.healthySince(), changed], [null, null, []]);
+  now += 60_001;
+  const superseded = request();
+  bbo(110, null); bbo(null, 115);
+  const pushed = now;
+  now += 50; sockets[1]!.push(response(superseded));
+  const top = stream.topAt(1, now)!;
+  assert.deepEqual([top.at, top.bid, top.ask, top.bidSz, top.askSz, changed], [pushed, 110, 115, 5, 7, [1]]);
+  now += 60_001;
+  const expired = request();
+  now += 90_000; sockets[1]!.push(response(expired));
+  assert.deepEqual([stream.topAt(1, now), changed], [null, [1]]);
+  sockets[1]!.push(response(request()));
+  assert.deepEqual([stream.topAt(1, now)?.bid, changed], [100, [1, 1]]);
+});
+
 test('下单预演：按场所精度向下取整，核对最小数量与金额，带 Var 腿的不就绪、两腿都是下单场所的可以就绪；Entropy 腿按 5 位有效数字限价', () => {
   const listing = { ticker: 'BTC', name: 'Bitcoin', mark: 100.3, fundingRate: null, fundingIntervalS: null, quote: null };
   const main = { symbol: 'BTC', marketId: 1, mark: 100, sizeDecimals: 2, priceDecimals: 2, minBase: 0.5, minQuote: 10, takerFeeBps: 0, makerFeeBps: 0 };
@@ -894,7 +1018,7 @@ test('引擎：各组合各自对齐样本写库，盘口快照，Var 配对只�
       rh().push({ type: 'update/order_book', channel: 'order_book:1', order_book: depth });
       main().push({ type: 'update/order_book', channel: 'order_book:7', order_book: depth });
       rh().push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, mark_price: String(100 + tick * 0.0001) } } });
-      main().push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 7: { market_id: 7, mark_price: String(100 + tick * 0.0001) }, 8: { market_id: 8, mark_price: String(10 + tick * 0.0001) } } });
+      main().push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 7: { market_id: 7, mark_price: String(100 + tick * 0.0001) }, 8: { market_id: 8, best_bid_price: '9.99', best_ask_price: '10.01', mark_price: String(10 + tick * 0.0001) } } });
       await engine.pollVar(signal);
     };
     for (let index = 0; index < 12; index++) await minute();
@@ -1281,6 +1405,142 @@ test('失联判定：规格改判、数据源连续正常 30 分钟仍无样本�
     for (const engine of engines) { try { engine.close(); } catch { /* 已关闭 */ } }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Lighter 原始帧跨层回放：ticker 截止、旧包、备用价、仅心跳、业务恢复和重连首档', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let now = T0;
+  const signal = new AbortController().signal;
+  const tier = { bid: '99.98', ask: '100.02' };
+  const { engine, sockets, dispose } = seededEngine(store => {
+    store.setState(SETTINGS_KEY, settings2({ [RH_BTC]: { ...DEFAULT_SYMBOL, enabled: true } }), now);
+  }, { clock: () => now, fetchImpl: async url => {
+    if (url.includes('orderBookDetails')) return Response.json({ code: 200, order_book_details: [{ symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', mark_price: '100', size_decimals: 3, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '1' }] });
+    assert.match(url, /metadata\/stats/);
+    return Response.json({ listings: [{ ticker: 'BTC', mark_price: '100', quotes: { updated_at: new Date(now).toISOString(), base: tier, size_1k: tier, size_100k: tier } }] });
+  } });
+  // rx = milliseconds after T0. Exchange last_updated_at = synthetic microseconds, independent of rx.
+  const frame = (rx: number, payload: unknown) => { now = T0 + rx; sockets.at(-1)!.push(payload); };
+  const ticker = (rx: number, exchange: number, bid: string) => frame(rx, { type: 'update/ticker', channel: 'ticker:1',
+    ticker: { last_updated_at: exchange, b: { price: bid }, a: { price: '100.03' } } });
+  const checkSample = async (rx: number, bid: number, confirmed: number) => {
+    frame(rx, { type: 'ping' }); await engine.pollVar(signal);
+    const detail = engine.views.symbol(RH_BTC, 1).latest!, state = engine.views.state();
+    assert.deepEqual([detail.bBid0, detail.bAt, detail.receivedAt, detail.t], [bid, T0 + confirmed, now, now]);
+    assert.equal(state.rows.find(row => row.key === RH_BTC)?.sampleAt, detail.t);
+    assert.equal(state.sources.var.poll?.written, 1);
+    assert.deepEqual(state.orphans, []);
+  };
+  try {
+    engine.startStreams(); sockets[0]!.open();
+    await engine.refreshCatalog(signal, 'rh'); await engine.pollVar(signal);
+    assert.equal(engine.views.state().sources.var.poll?.noTop, 1, '启动尚无快照');
+    frame(1, RH_SNAPSHOT);
+    frame(2, { type: 'subscribed/order_book', channel: 'order_book:1', order_book: { nonce: 1, last_updated_at: 1_000, bids: [{ price: '99.95', size: '9' }], asks: [{ price: '100.05', size: '9' }] } });
+    ticker(10, 3_000, '99.96');
+    ticker(20, 2_000, '99.70');
+    await checkSample(1_010, 99.96, 10);
+    await checkSample(1_011, 99.95, 2);
+    frame(1_020, { type: 'update/order_book', channel: 'order_book:1', order_book: { begin_nonce: 99, nonce: 100, bids: [], asks: [] } });
+    frame(2_021, { type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, mark_price: '100.01' } } });
+    await checkSample(2_022, 99.99, 1);
+    const lastGood = now;
+    const health = () => engine.views.state().orphans.map(row => row.key);
+    for (let m = 1; m <= 32; m++) {
+      frame(2_022 + m * 60_000, { type: 'ping' });
+      await engine.pollVar(signal);
+    }
+    assert.equal(engine.views.state().sources.var.poll?.noTop, 1);
+    assert.equal(engine.views.symbol(RH_BTC, 1).latest!.t, lastGood + 60_000, '75 秒以内的一档可用；其后心跳不能续期');
+    assert.deepEqual(health(), [], '全场所没有业务行情');
+    for (let m = 0; m <= 31; m++) {
+      frame(now - T0 + 60_000, { type: 'update/market_stats', channel: 'market_stats:all',
+        market_stats: { 2: { market_id: 2, mark_price: '-50', index_price: '0' } } });
+      await engine.pollVar(signal);
+    }
+    assert.deepEqual(health(), [], '持续收到非正标记价和指数价仍是场所异常');
+    const resumed = now - T0;
+    for (let m = 0; m <= 31; m++) {
+      frame(resumed + m * 60_000, { type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 2: { market_id: 2, mark_price: '50' } } });
+      await engine.pollVar(signal);
+      assert.deepEqual(health(), m <= 30 ? [] : [RH_BTC], '其他市场恢复后从恢复点计 30 分钟');
+    }
+    const staleDelivery = sockets[0]!.onmessage!;
+    for (const gap of [2_000, 180_000, 180_001]) {
+      sockets.at(-1)!.onclose?.({});
+      assert.deepEqual(health(), []);
+      now += gap; t.mock.timers.tick(1_000); sockets.at(-1)!.open();
+      staleDelivery({ data: JSON.stringify(RH_SNAPSHOT) });
+      assert.deepEqual(health(), [], '旧连接回调不能开启新连接区间');
+      // An actual Var poll near reconnection keeps the independent Var health clock current.
+      await engine.pollVar(signal);
+      sockets.at(-1)!.push({ ...RH_SNAPSHOT, market_stats: { 2: { market_id: 2, mark_price: '50' } } });
+      if (gap <= 180_000) assert.deepEqual(health(), [RH_BTC], '含 3 分钟边界的短断线继承计时');
+      if (gap > 180_000) assert.deepEqual(health(), [], '长断线重计');
+    }
+    now++;
+    sockets.at(-1)!.push(RH_SNAPSHOT);
+    await checkSample(now - T0, 99.99, now - T0);
+  } finally { dispose(); }
+});
+
+test('首次及重连的 Lighter 全市场快照延迟 31 分钟，其他市场 ticker 和盘口不提前启动单配对失联计时', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let now = T0;
+  const signal = new AbortController().signal;
+  const enabled = { ...DEFAULT_SYMBOL, enabled: true };
+  const symbols = ['BTC', 'ETH'];
+  const { engine, sockets, dispose } = seededEngine(store => {
+    store.setState(SETTINGS_KEY, settings2({ [RH_BTC]: enabled, 'var:ETH|rh:ETH': enabled }), now);
+  }, { clock: () => now, fetchImpl: async url => {
+    if (url.includes('orderBookDetails')) return Response.json({ code: 200, order_book_details: symbols.map((symbol, i) => ({
+      symbol, market_id: i + 1, market_type: 'perp', status: 'active', mark_price: '100', size_decimals: 3, price_decimals: 2,
+      min_base_amount: '0.001', min_quote_amount: '1',
+    })) });
+    assert.match(url, /metadata\/stats/);
+    return Response.json({ listings: symbols.map(ticker => ({ ticker, mark_price: '100' })) });
+  } });
+  const hasLostBtc = () => engine.views.state().orphans.some(row => row.key === RH_BTC);
+  const push = (frame: unknown) => sockets.at(-1)!.push(frame);
+  const quote = { last_updated_at: 1000, b: { price: '99' }, a: { price: '101' } };
+  const book = { nonce: 1, bids: [{ price: '99', size: '1' }], asks: [{ price: '101', size: '1' }] };
+  try {
+    engine.startStreams(); sockets[0]!.open();
+    await engine.refreshCatalog(signal, 'rh'); await engine.pollVar(signal);
+    const stream = engine.stream('rh')!;
+    for (const reconnect of [false, true]) {
+      if (reconnect) {
+        sockets.at(-1)!.onclose?.({});
+        now += 1_000; t.mock.timers.tick(1_000); sockets.at(-1)!.open();
+      }
+      assert.ok(sockets.at(-1)!.sent.some(msg => msg.channel === 'ticker/2'));
+      if (reconnect) push({ type: 'subscribed/market_stats', channel: 'market_stats:all' });
+      for (let m = 0; m < 31; m++) {
+        push({ type: 'update/ticker', channel: 'ticker:2', ticker: quote });
+        push({ type: 'subscribed/order_book', channel: 'order_book:2', order_book: book });
+        await engine.pollVar(signal);
+        assert.equal(stream.healthySince(), null);
+        assert.equal(hasLostBtc(), false);
+        now += 60_000;
+      }
+      const start = now;
+      if (reconnect) push({ type: 'subscribed/order_book', channel: 'order_book:2',
+        order_book: { ...book, asks: [{ price: '98', size: '1' }] } });
+      push({ ...RH_SNAPSHOT, market_stats: reconnect ? {} : { 2: { market_id: 2, mark_price: '100' } } });
+      if (reconnect) {
+        push({ type: 'update/ticker', channel: 'ticker:2', ticker: { ...quote, a: { price: '98' } } });
+        assert.equal(stream.healthySince(), null, '空快照、倒挂盘口与坏 ticker 都没有可用行情');
+        push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 2: { market_id: 2, current_funding_rate: '-0.001' } } });
+      }
+      assert.equal(stream.healthySince(), start);
+      for (let m = 0; m <= 31; m++) {
+        now = start + m * 60_000;
+        push({ type: 'update/ticker', channel: 'ticker:2', ticker: quote });
+        await engine.pollVar(signal);
+        assert.equal(hasLostBtc(), m > 30);
+      }
+    }
+  } finally { dispose(); }
 });
 
 test('失联计时：行情流短暂断线再续上不重新计，断开超过 3 分钟才从续上的时刻算起；连上但没收到快照不判断', async t => {
@@ -1752,6 +2012,11 @@ test('Var 询价：各类别的合约写法、名义金额折数量、应答核�
   const answer = (extra: Record<string, unknown> = {}) => ({ instrument, qty: '9.98', bid: '100.19', ask: '100.21', mark_price: '100.2', timestamp: new Date(T0 - 400).toISOString(), ...extra });
   assert.deepEqual(parseTokenQuote(answer(), instrument, '9.98', T0), { bid: 100.19, ask: 100.21, mark: 100.2, qty: 9.98, at: T0 - 400, receivedAt: T0 });
   assert.equal(parseTokenQuote(answer({ qty: 9.98 }), instrument, '9.98', T0).qty, 9.98, '数量按数值比较');
+  assert.equal(parseTokenQuote(answer({ instrument: { ...instrument, kind: 'CRYPTO' } }), instrument, '9.98', T0).qty, 9.98);
+  const stock = varInstrument('equity', 'TEST')!;
+  for (const echo of [{ ...stock, settlement_asset: 'USDT' }, { ...stock, kind: 'etf' }, { ...stock, kind: 1 }]) {
+    assert.throws(() => parseTokenQuote(answer({ instrument: echo }), stock, '9.98', T0), /标的或数量与请求不符/);
+  }
   for (const wrong of [{ qty: '1' }, { instrument: { ...instrument, underlying: 'ETH' } }, { instrument: { ...instrument, instrument_type: 'perpetual_rwa_future' } }, { instrument: null }]) {
     assert.throws(() => parseTokenQuote(answer(wrong), instrument, '9.98', T0), /标的或数量与请求不符/);
   }
@@ -2046,6 +2311,112 @@ test('样本库升级：v0.81 的库补上 Var 询价的三列，旧样本读成
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('DEX 宿主按场所与并发限额询价，阶段超时仍落公共样本，换证与停服丢弃旧结果', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-quote-host-'));
+  const symbols = ['AAVE', 'BTC', 'ETH', 'HYPE', 'LINK', 'NEAR', 'SOL', 'SUI', 'TRX', 'UNI', 'XMR'];
+  const keys = symbols.map(symbol => `var:${symbol}|rh:${symbol}`);
+  const seed = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  // Older settings (and custom pairs sharing a hedge market) may exceed today's admission limit.
+  seed.setState(SETTINGS_KEY, settings2(Object.fromEntries(keys.map(key => [key, { ...DEFAULT_SYMBOL, enabled: true }]))), T0);
+  seed.close();
+  let now = T0, token = fakeVariationalToken(T0 + 86_400_000, 'host-old');
+  const old = token, logs: string[] = [], sockets: FakeSocket[] = [];
+  const queue: { symbol: string; reply(status: number): void }[] = [];
+  let flights = 0, peak = 0, killed = 0;
+  const spawn = t.mock.method(childProcess, 'spawn', (command: string, args: string[], options: { env: Record<string, string> }) => {
+    assert.equal(command, 'python3');
+    assert.deepEqual(args.slice(0, 2), ['-I', '-B']);
+    assert.match(args[2]!, /variational-request\.py$/);
+    assert.ok(!JSON.stringify([args, options.env]).includes(token));
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { flights--; killed++; return true; } });
+    child.stdin.once('data', bytes => {
+      const input = JSON.parse(String(bytes));
+      assert.deepEqual([input.url, input.method, input.headers.Cookie], ['https://omni.variational.io/api/quotes/indicative', 'POST', `vr-token=${token}`]);
+      const { instrument, qty } = input.body;
+      const symbol = String(instrument.underlying);
+      assert.deepEqual(instrument, varInstrument('crypto', symbol));
+      flights++; peak = Math.max(peak, flights);
+      queue.push({ symbol, reply(status) {
+        flights--;
+        const body = { instrument, qty, bid: '99.9', ask: '100.1', mark_price: '100', timestamp: new Date(now).toISOString() };
+        child.stdout.write(JSON.stringify({ status, headers: { 'content-type': 'application/json', ...(status === 401 ? { 'x-omni-auth': 'r' } : {}) }, body: Buffer.from(JSON.stringify(body)).toString('base64') }));
+        child.emit('close', 0);
+      } });
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const markets = symbols.map((symbol, id) => ({ symbol, market_id: id + 1, market_type: 'perp', status: 'active', size_decimals: 3, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '1', taker_fee: '0', maker_fee: '0', mark_price: '100' }));
+  const tier = { bid: '99.8', ask: '100.2' };
+  const holder = openVarLighter(dir, {
+    now: () => now, tokenSource: () => ({ token, problem: '' }),
+    connect: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+    fetchImpl: async url => {
+      if (url.includes('orderBookDetails')) return Response.json({ code: 200, order_book_details: markets });
+      assert.match(url, /metadata\/stats/);
+      return Response.json({ listings: symbols.map(ticker => ({ ticker, mark_price: '100', quotes: {
+        updated_at: new Date(now).toISOString(), base: tier, size_1k: tier, size_100k: tier,
+      } })) });
+    },
+  }, line => logs.push(line));
+  const engine = holder.engine!;
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  const signal = new AbortController().signal, settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  engine.startStreams();
+  const socket = sockets[0]!;
+  socket.open();
+  const snapshot = () => socket.push({ type: 'subscribed/market_stats', channel: 'market_stats:all',
+    market_stats: Object.fromEntries(markets.map(m => [m.market_id, { market_id: m.market_id, best_bid_price: '99.99', best_ask_price: '100.01' }])) });
+  snapshot(); await engine.refreshCatalog(signal, 'rh');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const begin = (stop = signal) => { now += 60_000; snapshot(); return engine.pollVar(stop); };
+  const stats = () => engine.views.state().sources.var.poll!;
+  const first = begin();
+  await settle();
+  assert.equal(queue.length, 4);
+  queue.shift()!.reply(200); queue.shift()!.reply(500);
+  await settle();
+  assert.equal(queue.length, 4, '空出的两个名额才启动后续任务');
+  t.mock.timers.tick(7_999);
+  assert.equal(killed, 0);
+  t.mock.timers.tick(1);
+  assert.equal(killed, 4, '8 秒边界立即取消全部在途询价');
+  await first;
+  assert.deepEqual([peak, killed, spawn.mock.callCount(), stats().tokenOk, stats().tokenFailed, stats().tokenSkipped, stats().written], [4, 4, 6, 1, 5, 5, 11]);
+  assert.equal(engine.views.symbol(keys[0]!, 1).latest?.aTkQty, 10);
+  assert.equal(engine.views.symbol(keys[1]!, 1).latest?.aTkQty, null);
+  queue.length = 0;
+  const second = begin();
+  await settle();
+  assert.ok(!queue.some(q => q.symbol === 'BTC'), '单标的退避不会阻塞其他标的');
+  queue.shift()!.reply(401);
+  await settle();
+  for (const q of queue.splice(0)) q.reply(200);
+  await second;
+  assert.equal(engine.views.state().sources.var.token?.status, 'rejected');
+  assert.deepEqual([stats().tokenOk, stats().tokenFailed, stats().tokenSkipped], [0, 4, 7]);
+  token = fakeVariationalToken(T0 + 2 * 86_400_000, 'host-new');
+  now += TOKEN_SYMBOL_PAUSE_MS;
+  const third = begin(); await settle();
+  token = fakeVariationalToken(T0 + 3 * 86_400_000, 'host-latest');
+  for (const [i, q] of queue.splice(0).entries()) q.reply(i === 0 ? 500 : 200);
+  for (let i = 0; i < 3; i++) { await settle(); for (const q of queue.splice(0)) q.reply(200); }
+  await third;
+  assert.deepEqual([stats().tokenOk, stats().tokenFailed, stats().tokenSkipped], [6, 4, 1]);
+  assert.equal(engine.views.state().sources.var.token?.error, null);
+  assert.equal(engine.views.symbol(keys[1]!, 1).latest?.aTkQty, null);
+  const stop = new AbortController(), lastAt = stats().at;
+  const last = begin(stop.signal); await settle();
+  assert.equal(queue.length, 4);
+  assert.equal(queue[0]!.symbol, symbols[0], '旧 token 的迟到失败没有暂停新会话的同一标的');
+  stop.abort(); await last;
+  assert.equal(stats().at, lastAt);
+  assert.equal(engine.views.state().sources.var.token?.error, null);
+  for (const secret of [old, token]) assert.equal(JSON.stringify([logs, engine.views.state(), engine.views.readiness()]).includes(secret), false);
+});
+
 test('引擎接 Var 询价：只给已启用的配对询价，询价记进样本；询价失败、过旧或没有 token 时样本不带询价', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
   let clock = T0, varMid = 100.2, tick = 0, publicAge = 2000, tokenWait = 0;
@@ -2086,8 +2457,9 @@ test('引擎接 Var 询价：只给已启用的配对询价，询价记进样本
   const signal = AbortSignal.timeout(5000);
   const minute = async () => {
     clock += 60_000; tick++;
-    sockets.get('rh')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, mark_price: String(100 + tick * 0.0001) } } });
-    sockets.get('lighter')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 7: { market_id: 7, mark_price: String(100 + tick * 0.0001) } } });
+    const stats = { best_bid_price: '99.99', best_ask_price: '100.01', mark_price: String(100 + tick * 0.0001) };
+    sockets.get('rh')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { ...stats, market_id: 1 } } });
+    sockets.get('lighter')!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 7: { ...stats, market_id: 7 } } });
     const book = { code: 0, bids: [{ price: '99.99', size: '100' }], asks: [{ price: '100.01', size: '100' }] };
     sockets.get('rh')!.push({ type: 'subscribed/order_book', channel: 'order_book:1', order_book: book });
     sockets.get('lighter')!.push({ type: 'subscribed/order_book', channel: 'order_book:7', order_book: book });

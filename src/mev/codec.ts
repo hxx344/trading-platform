@@ -74,11 +74,24 @@ function transactionFields(tx: Eip1559Transaction): RlpItem[] {
 /** 未签名的 EIP-1559 交易（`0x02 || rlp(...)`）；估 L1 数据费时也用它（另补 65 字节占位签名）。 */
 export const unsignedTransaction = (tx: Eip1559Transaction): Uint8Array => concatBytes(Uint8Array.of(2), rlpEncode(transactionFields(tx)));
 
+const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+function canonicalSignature(yParity: bigint, r: bigint, s: bigint): boolean {
+  return (yParity === 0n || yParity === 1n) && r > 0n && r < SECP256K1_ORDER && s > 0n && s <= SECP256K1_ORDER / 2n;
+}
+
+/** 将已有签名和交易字段编码为 type-2 原始字节，供签发与按原哈希核对共用。 */
+export function encodeSignedTransaction(tx: Eip1559Transaction, yParity: bigint, r: bigint, s: bigint): Uint8Array {
+  if (!canonicalSignature(yParity, r, s)) throw new RangeError('EIP-1559 交易签名无效');
+  return concatBytes(Uint8Array.of(2), rlpEncode([...transactionFields(tx), minimalBytes(yParity), minimalBytes(r), minimalBytes(s)]));
+}
+
 /** 签名后的原始交易与它的哈希。 */
 export function signTransaction(tx: Eip1559Transaction, privateKey: string): { raw: Hex; hash: Hex } {
   const signature = bytesOf(signDigest(keccak256(unsignedTransaction(tx)), privateKey));
-  const strip = (bytes: Uint8Array): Uint8Array => { let start = 0; while (start < bytes.length && bytes[start] === 0) start++; return bytes.subarray(start); };
-  const raw = concatBytes(Uint8Array.of(2), rlpEncode([...transactionFields(tx), minimalBytes(BigInt(signature[64]! - 27)), strip(signature.subarray(0, 32)), strip(signature.subarray(32, 64))]));
+  const r = BigInt(hexOf(signature.subarray(0, 32)));
+  const s = BigInt(hexOf(signature.subarray(32, 64)));
+  const raw = encodeSignedTransaction(tx, BigInt(signature[64]! - 27), r, s);
   return { raw: hexOf(raw), hash: hexOf(keccak256(raw)) };
 }
 
@@ -119,9 +132,9 @@ export function signedByWallet(raw: string, hash: string, nonce: number, private
     if ([1, 9, 10, 11].some(i => fields[i]!.length > 32)) return false;
     const integer = (i: number) => fields[i]!.length ? BigInt(hexOf(fields[i]!)) : 0n;
     if (integer(1) !== BigInt(nonce) || hexOf(keccak256(bytes)) !== hash.toLowerCase()) return false;
-    const order = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const order = SECP256K1_ORDER;
     const parity = integer(9), r = integer(10), s = integer(11);
-    if (parity > 1n || r === 0n || r >= order || s === 0n || s > order / 2n) return false;
+    if (!canonicalSignature(parity, r, s)) return false;
     const body = bytes.subarray(envelope.start, unsignedEnd);
     const digest = BigInt(hexOf(keccak256(concatBytes(Uint8Array.of(2), rlpLength(body.length, 0xc0), body))));
     // ECDSA 的原签名满足 s·R = (digest + r·d)·G。由候选钱包 d 还原 R，比较完整的压缩点（含奇偶）。

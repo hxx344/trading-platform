@@ -22,6 +22,7 @@ import { executorSessionId, openSessionStore } from '../src/sessions.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
+import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
 
 const CREDENTIALS = { apiKey: 'options-test-key', apiSecret: 'options-test-secret' };
@@ -66,6 +67,30 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
   return { plan, started };
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
+
+test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
+  const s = setup(), host = 'fixture.bybit.example.invalid';
+  t.after(() => s.dispose());
+  const saved = structuredClone(s.engine.state());
+  saved.schedule.attemptWeek = isoWeek(s.now());
+  saved.schedule.lastAttemptAt = s.now();
+  saved.schedule.lastError = '账户核对失败 https://' + host + '/account 192.0.2.72';
+  s.store.save(saved);
+  const engine = s.make(s.store);
+  await s.market.refresh();
+  const r = await moduleReader(t, { options: optionsViews(engine) }, ['portfolio']);
+  const before = s.fake.calls.length, persisted = s.store.load();
+  assert.ok(before > 0);
+  const page = await (await r.page('/api/options/state')).json();
+  const state = await r.tool<ReturnType<typeof engine.stateView>>('module_state', { module: 'options' });
+  assertMasked(page, state, ['***' + UID.slice(-4), host, '192.0.2.72']);
+  assert.equal(state.settings.maxRiskUsd, 50_000);
+  const chain = await r.tool<ReturnType<typeof engine.marketView>>('module_state', { module: 'options', view: 'market' });
+  assert.ok(chain.rows.some(row => row.strike > 0));
+  for (const view of ['performance', 'rfq']) assert.equal((await r.read('/api/options/' + view)).status, 200);
+  assert.equal(s.fake.calls.length, before);
+  assert.deepEqual(s.store.load(), persisted);
+});
 
 function optionReceiptRoutes(options: ReturnType<typeof optionsViews>) {
   const tradeRequests = { options: optionsTradeRequests(options) };
@@ -172,6 +197,52 @@ test('期权：一腿部分成交，超时撤单后任务为部分成交，跟�
     assert.equal(s.engine.state().tracked.sizes[`${symbolOf(102000, 'C')}|Sell`], '0.5');
     assert.equal([...s.fake.orders.values()].find(order => order.symbol === symbolOf(102000, 'C'))!.status, 'PartiallyFilledCanceled');
   } finally { s.dispose(); }
+});
+
+test('期权改单遇到 110001 或订单号冲突，按原委托核对已记账数量', async t => {
+  for (const conflict of [false, true]) await t.test(conflict ? '同一关联号返回不同订单号' : '改单与撤单均拒绝时查到已成交', async () => {
+    const s = setup({ orderTimeoutMs: 5_000 });
+    const symbol = symbolOf(116000, 'C'), key = symbol + '|Buy';
+    s.fake.modes.set(symbol, 'partial');
+    const writes: { path: string; link: string }[] = [];
+    let atAmend: string | undefined;
+    s.hooks.reply = (url, init) => {
+      if (init.method !== 'POST') return;
+      const body = JSON.parse(String(init.body));
+      if (body.symbol !== symbol) return;
+      writes.push({ path: url.pathname, link: body.orderLinkId });
+      if (url.pathname === '/v5/order/create') s.fake.shifts.set(symbol, -5);
+      if (url.pathname === '/v5/order/amend') {
+        atAmend = (s.store.load() as OptionsState).tracked.sizes[key];
+        const order = s.fake.orders.get(body.orderLinkId)!;
+        s.fake.fillRemaining(order);
+        return conflict ? ok({ orderLinkId: order.link, orderId: 'different-id' }) : fail(110001);
+      }
+      if (url.pathname === '/v5/order/cancel') return fail(110001);
+    };
+    try {
+      const { started } = await open(s);
+      await finished(s, started.taskId);
+      const original = [...s.fake.orders.values()].find(item => item.symbol === symbol)!;
+      assert.equal(atAmend, '0.5');
+      assert.deepEqual(writes, ['create', 'amend', 'cancel'].map(op => ({ path: '/v5/order/' + op, link: original.link })));
+      assert.ok(s.fake.calls.some(call => call.path === '/v5/order/history' && call.params.get('orderLinkId') === original.link));
+      await s.engine.reconcileOnce();
+      const saved = s.store.load() as OptionsState, entry = saved.journal[original.link]!;
+      assert.equal(entry.orderId, original.orderId);
+      if (conflict) {
+        assert.equal(entry.conflictingOrderId, 'different-id');
+        assert.deepEqual([entry.terminal, entry.filledQty, saved.tracked.sizes[key]], [false, '0.5', '0.5']);
+        assert.equal(saved.tasks[started.taskId]!.status, 'recovery_needed');
+        assert.equal(s.fake.creates, 2, '未核实买翼时不会开出卖腿');
+      } else {
+        assert.deepEqual([entry.status, entry.terminal, entry.filledQty, saved.tracked.sizes[key]], ['filled', true, '1', '1']);
+        assert.deepEqual(s.store.executions().filter(fill => fill.orderLinkId === original.link).map(fill => fill.execQty), [0.5, 0.5]);
+        assert.equal(saved.tasks[started.taskId]!.status, 'completed');
+        assert.equal(s.fake.creates, 4);
+      }
+    } finally { await s.engine.close(); s.dispose(); }
+  });
 });
 
 test('期权 IOC 兜底：买翼超时未成交，剩余数量发一次 IOC 补齐后才下卖腿，任务完成', async () => {

@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS oracle_rounds (
   cr REAL NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_oracle_rounds_updated ON oracle_rounds(updated_at);
+CREATE TABLE IF NOT EXISTS oracle_coverage (
+  phase TEXT PRIMARY KEY, low TEXT NOT NULL, high TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS oracle_scan (
+  phase TEXT PRIMARY KEY, low TEXT NOT NULL, high TEXT NOT NULL, next_work TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS oracle_retry (
+  phase TEXT NOT NULL, round TEXT NOT NULL, UNIQUE(phase, round)
+);
+CREATE INDEX IF NOT EXISTS idx_oracle_retry_phase ON oracle_retry(phase);
 CREATE TABLE IF NOT EXISTS apyx_samples (
   bucket_at INTEGER PRIMARY KEY,
   capped_cr REAL,
@@ -98,10 +108,17 @@ export interface ApyxStore extends ApyxAlertPersistence {
   recordSample(sample: Omit<ApyxSamplePoint, 'at'>, at: number): boolean;
   upsertOracleRounds(rounds: readonly ApyxOracleRoundPoint[]): number;
   hasOracleRound(roundId: string): boolean;
+  oracleScan(phase: string): OracleScan | null;
+  oracleRetries(phase: string, target: bigint, limit: number): bigint[] | null;
+  checkpointOracleScan(phase: string, scan: OracleScan, attempted: readonly bigint[], missing: readonly bigint[]): boolean;
   status(backfillState?: ApyxStorageStatus['backfillState']): ApyxStorageStatus;
   history(range: ApyxHistoryRange, now: number, backfillState?: ApyxStorageStatus['backfillState']): ApyxHistoryView;
   close(): void;
 }
+
+export interface OracleScan { low: bigint; high: bigint; next: 'newer' | 'retry' | 'older' }
+// phase 内的 uint64 编号可能超出 SQLite 有符号整数；等长十进制文本可按当前 head 过滤。
+const roundKey = (n: bigint) => n.toString().padStart(20, '0');
 
 export function apyxBucketFloor(at: number): number {
   return Math.floor(at / APYX_SAMPLE_STEP_MS) * APYX_SAMPLE_STEP_MS;
@@ -204,6 +221,13 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     sampleStats: SqlStmt;
     upsertSample: SqlStmt;
     insertRound: SqlStmt;
+    hasRound: SqlStmt;
+    readCoverage: SqlStmt;
+    readScan: SqlStmt;
+    saveScan: SqlStmt;
+    nextRetries: SqlStmt;
+    removeRetry: SqlStmt;
+    addRetry: SqlStmt;
     samplesRange: SqlStmt;
     samplesAll: SqlStmt;
     roundsRange: SqlStmt;
@@ -233,7 +257,9 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   // 内存态（无目录测试模式，或 SQLite 故障降级时承接读写）
   const memSamples = new Map<number, ApyxSamplePoint>();
   const memRounds = new Map<string, ApyxOracleRoundPoint>();
-  const knownRoundIds = new Set<string>();
+  let memOldestOracleAt: number | null = null, memLatestOracleAt: number | null = null;
+  const memScans = new Map<string, OracleScan>();
+  const memRetries = new Map<string, Set<bigint>>();
   let memAlertConfig: ApyxAlertConfigRecord = {
     revision: 0,
     config: { ...DEFAULT_APYX_ALERT_CONFIG },
@@ -273,13 +299,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       if (typeof maxRow?.max_bucket === 'number' && Number.isFinite(maxRow.max_bucket)) {
         bootMaxBucketAt = maxRow.max_bucket;
       }
-      const roundRows = conn.prepare('SELECT round_id FROM oracle_rounds').all() as { round_id?: string }[];
-      for (const r of roundRows) {
-        if (typeof r.round_id === 'string' && r.round_id) knownRoundIds.add(r.round_id);
-      }
       stmts = {
         pruneSamples: conn.prepare('DELETE FROM apyx_samples WHERE bucket_at < ?'),
-        oracleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(updated_at) AS min_at, MAX(updated_at) AS max_at FROM oracle_rounds'),
+        oracleStats: conn.prepare(`SELECT (SELECT COUNT(*) FROM oracle_rounds) AS cnt,
+          (SELECT MIN(updated_at) FROM oracle_rounds) AS min_at, (SELECT MAX(updated_at) FROM oracle_rounds) AS max_at`),
         sampleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(bucket_at) AS min_at, MAX(bucket_at) AS max_at FROM apyx_samples'),
         upsertSample: conn.prepare(`
           INSERT OR REPLACE INTO apyx_samples (
@@ -289,6 +312,13 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `),
         insertRound: conn.prepare('INSERT OR IGNORE INTO oracle_rounds (round_id, updated_at, cr) VALUES (?, ?, ?)'),
+        hasRound: conn.prepare('SELECT 1 FROM oracle_rounds WHERE round_id=?'),
+        readCoverage: conn.prepare('SELECT low, high FROM oracle_coverage WHERE phase=?'),
+        readScan: conn.prepare('SELECT low, high, next_work FROM oracle_scan WHERE phase=?'),
+        saveScan: conn.prepare('INSERT OR REPLACE INTO oracle_scan(phase,low,high,next_work) VALUES(?,?,?,?)'),
+        nextRetries: conn.prepare('SELECT round FROM oracle_retry WHERE phase=? AND round<=? ORDER BY rowid LIMIT ?'),
+        removeRetry: conn.prepare('DELETE FROM oracle_retry WHERE phase=? AND round=?'),
+        addRetry: conn.prepare('INSERT OR REPLACE INTO oracle_retry(phase,round) VALUES(?,?)'),
         samplesRange: conn.prepare('SELECT * FROM apyx_samples WHERE bucket_at >= ? AND bucket_at <= ? ORDER BY bucket_at ASC'),
         samplesAll: conn.prepare('SELECT * FROM apyx_samples ORDER BY bucket_at ASC'),
         roundsRange: conn.prepare('SELECT round_id, updated_at, cr FROM oracle_rounds WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC'),
@@ -334,7 +364,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     }
   }
 
-  // 若历史库已存在则启动时立刻打开并加载 bootMaxBucketAt（L214）及已知轮次索引；尚不存在则延迟到首次写入时建库。
+  // 仅恢复采样桶边界（L214）。历史轮次按主键分段核对。
   if (filePath && existsSync(filePath)) {
     openDb();
   }
@@ -358,6 +388,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   }
 
   function readStatus(backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxStorageStatus {
+    if (degraded && backfillState === 'done') backfillState = 'partial';
     if (statusCache) return { ...statusCache, backfillState };
     const conn = !degraded && db ? db : null;
     const prepared = conn ? stmts : null;
@@ -386,19 +417,18 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       }
     }
     const sampleKeys = [...memSamples.keys()].sort((a, b) => a - b);
-    const roundTimes = [...memRounds.values()].map(r => r.at).sort((a, b) => a - b);
     statusCache = {
       persisted: Boolean(filePath && !degraded && db),
       degraded,
       error: dbError,
       oracleRounds: memRounds.size,
       sampleCount: memSamples.size,
-      oldestOracleAt: roundTimes.length > 0 ? roundTimes[0]! : null,
-      latestOracleAt: roundTimes.length > 0 ? roundTimes[roundTimes.length - 1]! : null,
+      oldestOracleAt: memOldestOracleAt,
+      latestOracleAt: memLatestOracleAt,
       oldestSampleAt: sampleKeys.length > 0 ? sampleKeys[0]! : null,
       latestSampleAt: sampleKeys.length > 0 ? sampleKeys[sampleKeys.length - 1]! : null,
     };
-    return { ...statusCache, backfillState };
+    return { ...statusCache, backfillState: degraded && backfillState === 'done' ? 'partial' : backfillState };
   }
 
   return {
@@ -451,7 +481,6 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             for (const r of valid) {
               const info = prepared.insertRound.run(r.roundId, Math.round(r.at), r.cr);
               if (Number(info.changes) > 0) inserted++;
-              knownRoundIds.add(r.roundId);
             }
             conn.exec('COMMIT');
           } catch (inner) {
@@ -467,8 +496,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       let added = 0;
       for (const r of valid) {
         if (!memRounds.has(r.roundId)) {
-          memRounds.set(r.roundId, { roundId: r.roundId, at: Math.round(r.at), cr: r.cr });
-          knownRoundIds.add(r.roundId);
+          const at = Math.round(r.at);
+          memRounds.set(r.roundId, { roundId: r.roundId, at, cr: r.cr });
+          memOldestOracleAt = Math.min(memOldestOracleAt ?? at, at);
+          memLatestOracleAt = Math.max(memLatestOracleAt ?? at, at);
           added++;
         }
       }
@@ -477,7 +508,60 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     hasOracleRound(roundId: string): boolean {
-      return knownRoundIds.has(roundId);
+      if (stmts) {
+        try { return Boolean(stmts.hasRound.get(roundId)); } catch (error) { degrade('核对预言机轮次', error); }
+      }
+      return memRounds.has(roundId);
+    },
+
+    oracleScan(phase) {
+      if (stmts) {
+        try {
+          // 旧版两端间每个编号都已证实，可直接作为没有空洞的扫描起点。
+          const row = stmts.readScan.get(phase) ?? stmts.readCoverage.get(phase);
+          return row ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)), next: (row.next_work ?? 'newer') as OracleScan['next'] } : null;
+        } catch (error) { degrade('读取回填进度', error); }
+      }
+      return memScans.get(phase) ?? null;
+    },
+
+    oracleRetries(phase, target, limit) {
+      if (stmts) {
+        try { return stmts.nextRetries.all(phase, roundKey(target), limit).map(row => BigInt(String(row.round))); }
+        catch (error) { degrade('读取待补轮次', error); }
+      }
+      if (closed || degraded) return null;
+      const rows: bigint[] = [];
+      for (const n of memRetries.get(phase) ?? []) {
+        if (rows.length >= limit) break;
+        if (n <= target) rows.push(n);
+      }
+      return rows;
+    },
+
+    checkpointOracleScan(phase, scan, attempted, missing) {
+      if (closed || degraded) return false;
+      if (filePath) {
+        const conn = openDb();
+        if (!conn || !stmts) return false;
+        try {
+          conn.exec('BEGIN');
+          for (const n of attempted) stmts.removeRetry.run(phase, roundKey(n));
+          for (const n of missing) stmts.addRetry.run(phase, roundKey(n));
+          stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
+          conn.exec('COMMIT');
+        } catch (error) {
+          try { conn.exec('ROLLBACK'); } catch { /* 连接可能已失效 */ }
+          degrade('保存回填进度', error); return false;
+        }
+      } else {
+        const retry = memRetries.get(phase) ?? new Set<bigint>();
+        for (const n of attempted) retry.delete(n);
+        for (const n of missing) retry.add(n);
+        memRetries.set(phase, retry);
+        memScans.set(phase, scan);
+      }
+      return true;
     },
 
     status(backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxStorageStatus {

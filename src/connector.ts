@@ -1,7 +1,7 @@
 // Venue connector contract. Each connector declares its real idempotency
 // identity and whether an uncertain result can be queried (plan 5.3).
 import {
-  TRAN_ID, TRANSFER_ASSET, exactKeys, oneOf, text, integer, decimalField, reject,
+  TRAN_ID, TRANSFER_ASSET, exactKeys, oneOf, text, integer, decimalField, reject, parseVarOrderIdentity, type VarOrderIdentity,
   type AccountBinding, type AccountSnapshot, type Instrument, type OrderSide, type OrderType, type PositionSide, type Quote, type SubAccountList, type TransferBalance, type TransferHistory, type Venue,
 } from './contracts.ts';
 import { cmp } from './decimal.ts';
@@ -24,6 +24,16 @@ export class VenueError extends Error {
 }
 /** An order located by its known venue ID is explicitly attributed to a different client order. */
 export class OrderOwnerConflict extends VenueError {}
+/** Two attributable terminal reports disagree. The ledger keeps their maximum claim pending corroboration. */
+export class VarTerminalConflict extends VenueError {
+  readonly identity: VarOrderIdentity;
+  readonly highestFill: string;
+  constructor(identity: VarOrderIdentity, highestFill: string, detail: string) {
+    super('read-failed', `Variational 原单终态冲突，保留已确认成交：${detail}`);
+    this.identity = identity;
+    this.highestFill = highestFill;
+  }
+}
 export function checkOrderOwner(
   id: string, clientId: unknown, expectedId: string | null | undefined, expectedClientId: string | null,
   kind: 'read-failed' | 'uncertain', clientIdPattern = /^[\x21-\x7e]{1,64}$/,
@@ -70,11 +80,12 @@ export interface OrderRequest {
   reduceOnly: boolean;
 }
 
-/** acknowledged means the venue assigned an ID; the working state and any fills still need an order report. */
-export type OrderStatus = 'acknowledged' | 'new' | 'partially-filled' | 'filled' | 'canceled' | 'rejected' | 'expired';
+/** acknowledged proves acceptance. fill-observed proves cumulative fills while the order state still needs reconciliation. */
+export type OrderStatus = 'acknowledged' | 'fill-observed' | 'new' | 'partially-filled' | 'filled' | 'canceled' | 'rejected' | 'expired';
 export interface OrderReport {
   clientOrderId: string;
   remoteId: string;
+  varOrderIdentity?: VarOrderIdentity;
   symbol: string;
   side: OrderSide;
   quantity: string;
@@ -86,7 +97,7 @@ export interface OrderReport {
 }
 
 export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'clientOrderId' | 'symbol' | 'side' | 'quantity'>, expectedRemoteId: string | null = null, { matchClientOrderId = true }: { matchClientOrderId?: boolean } = {}): OrderReport {
-  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt']);
+  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt'], ['varOrderIdentity']);
   const report: OrderReport = {
     clientOrderId: text(raw.clientOrderId, '客户订单号'),
     remoteId: text(raw.remoteId, '交易所订单号'),
@@ -95,17 +106,19 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
     quantity: decimalField(raw.quantity, '委托数量'),
     filledQuantity: decimalField(raw.filledQuantity, '成交数量', 'nonnegative'),
     averagePrice: raw.averagePrice === null ? null : decimalField(raw.averagePrice, '成交均价'),
-    status: oneOf(raw.status, ['acknowledged', 'new', 'partially-filled', 'filled', 'canceled', 'rejected', 'expired'] as const, '委托状态'),
+    status: oneOf(raw.status, ['acknowledged', 'fill-observed', 'new', 'partially-filled', 'filled', 'canceled', 'rejected', 'expired'] as const, '委托状态'),
     terminal: typeof raw.terminal === 'boolean' ? raw.terminal : reject('report_shape', '委托终态标记无效', 502),
     updatedAt: integer(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, '委托更新时间'),
   };
   // A report for another order, or one that overstates fills, never settles this operation.
   if (report.symbol !== request.symbol) reject('report_identity', '委托回报的合约与原委托不一致', 409);
+  if (raw.varOrderIdentity !== undefined) report.varOrderIdentity = parseVarOrderIdentity(raw.varOrderIdentity, report.remoteId);
   if (matchClientOrderId) checkOrderOwner(report.remoteId, report.clientOrderId, expectedRemoteId, request.clientOrderId, 'read-failed');
   if (expectedRemoteId !== null && report.remoteId !== expectedRemoteId) reject('report_identity', '回报与原交易所委托编号不一致，保留原单待核对', 409);
   if ((matchClientOrderId && report.clientOrderId !== request.clientOrderId) || report.side !== request.side || cmp(report.quantity, request.quantity) !== 0) reject('report_identity', '委托回报的身份或数量与本操作不一致', 409);
   if (cmp(report.filledQuantity, report.quantity) > 0) reject('report_overfill', '委托回报成交数量超过委托数量', 409);
   if (report.status === 'acknowledged' && cmp(report.filledQuantity, '0') !== 0) reject('report_fill', '仅有订单受理编号的回报不能确认成交', 502);
+  if (report.status === 'fill-observed' && (expectedRemoteId === null || !report.varOrderIdentity || report.filledQuantity === '0')) reject('report_fill', '待核对的成交下限需要已归属的原号和正成交量', 502);
   if (report.terminal !== ['filled', 'canceled', 'rejected', 'expired'].includes(report.status)) reject('report_terminal', '委托终态与状态不一致', 502);
   if ((report.averagePrice === null) !== (cmp(report.filledQuantity, '0') === 0)) reject('report_price', '成交均价与成交数量不一致', 502);
   return report;
@@ -194,6 +207,12 @@ export interface OrderLookupOptions extends CallOptions {
   positionMode?: 'one-way' | 'hedge';
   /** A known venue ID is the lookup/cancel target. The returned order must still match the original client ID. */
   remoteId?: string | null;
+  varOrderIdentity?: VarOrderIdentity;
+  /** Original local send-to-receipt interval with clock tolerance, for older Variational rows without a typed ID. */
+  varCreateWindow?: { from: number; to: number };
+  /** A newly observed fill on an incomplete page must reach the ledger before another network read. */
+  varPersistedFill?: Pick<OrderReport, 'filledQuantity' | 'averagePrice'>;
+  varDisputedFill?: string;
   expectedAssetClass?: 'crypto' | 'equity';
 }
 

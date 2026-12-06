@@ -198,7 +198,25 @@ export function checkQuoteFresh(quote: Quote, now: number, maxAgeMs: number, fut
 
 export type PositionSide = 'long' | 'short';
 export interface Position { symbol: string; side: PositionSide; quantity: string }
-export interface OpenOrder { symbol: string; clientOrderId: string | null; remoteId: string }
+export const VAR_ORDER_ID_FIELDS = ['rfq_id', 'order_id', 'id'] as const;
+export type VarOrderIdField = typeof VAR_ORDER_ID_FIELDS[number];
+export type VarOrderIdentity = { source: VarOrderIdField } & Partial<Record<VarOrderIdField, string>>;
+
+export function parseVarOrderIdentity(value: unknown, remoteId: string): VarOrderIdentity {
+  const raw = exactKeys(value, ['source'], VAR_ORDER_ID_FIELDS);
+  const source = oneOf(raw.source, VAR_ORDER_ID_FIELDS, 'Variational 原号字段');
+  const result: VarOrderIdentity = { source };
+  for (const key of VAR_ORDER_ID_FIELDS) if (raw[key] !== undefined) result[key] = text(raw[key], 'Variational 委托编号');
+  if (result[source] !== remoteId) reject('report_identity', 'Variational 原号与其字段不符', 409);
+  return result;
+}
+
+export function sameVarOrder(a: VarOrderIdentity, b: VarOrderIdentity): boolean {
+  const shared = VAR_ORDER_ID_FIELDS.filter(key => a[key] !== undefined && b[key] !== undefined);
+  return shared.length > 0 && shared.every(key => a[key] === b[key]);
+}
+
+export interface OpenOrder { symbol: string; clientOrderId: string | null; remoteId: string; varOrderIdentity?: VarOrderIdentity }
 export interface AccountSnapshot {
   venue: Venue;
   accountId: string;
@@ -223,8 +241,10 @@ export function parseAccountSnapshot(value: unknown, venue: Venue): AccountSnaps
     return parsed;
   });
   const openOrders = raw.openOrders.map(item => {
-    const order = exactKeys(item, ['symbol', 'clientOrderId', 'remoteId']);
-    return { symbol: text(order.symbol, '合约'), clientOrderId: order.clientOrderId === null ? null : text(order.clientOrderId, '客户订单号'), remoteId: text(order.remoteId, '交易所订单号') };
+    const order = exactKeys(item, ['symbol', 'clientOrderId', 'remoteId'], ['varOrderIdentity']);
+    const remoteId = text(order.remoteId, '交易所订单号');
+    return { symbol: text(order.symbol, '合约'), clientOrderId: order.clientOrderId === null ? null : text(order.clientOrderId, '客户订单号'), remoteId,
+      ...(order.varOrderIdentity === undefined ? {} : { varOrderIdentity: parseVarOrderIdentity(order.varOrderIdentity, remoteId) }) };
   });
   return { venue, accountId: text(raw.accountId, '账户真实身份', /^[0-9A-Za-z_-]{1,64}$/), positionModes, positions, openOrders, receivedAt: integer(raw.receivedAt, 0, Number.MAX_SAFE_INTEGER, '接收时间') };
 }

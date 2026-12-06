@@ -23,11 +23,11 @@ const COVERAGE_SLACK = 2 * HOUR;
  * `coveredFrom` 是已查询范围的起点（不是第一条记录的时间：新上市的合约窗口前段本来就没有结算）。
  * 查询范围没覆盖短窗口、或短窗口里一次结算都没有时返回 null，这条腿本轮不参与。
  */
-export function fundingStats(records: readonly FundingRecord[], coveredFrom: number | null, now: number, options: { shortDays: number; longDays: number; shortWeight: number }): FundingStats | null {
+export function fundingStats(records: readonly FundingRecord[], coveredFrom: number | null, now: number, options: { shortDays: number; longDays: number; shortWeight: number }, unverifiedThrough: number | null = null): FundingStats | null {
   if (coveredFrom === null) return null;
   const { shortDays, longDays, shortWeight } = options;
   const shortFrom = now - shortDays * DAY, longFrom = now - longDays * DAY;
-  if (coveredFrom > shortFrom + COVERAGE_SLACK) return null;
+  if (coveredFrom > shortFrom + COVERAGE_SLACK || (unverifiedThrough !== null && unverifiedThrough > shortFrom)) return null;
   let shortSum = 0, longSum = 0, count = 0, lastAt: number | null = null;
   for (const { time, rate } of records) {
     if (time > now || time <= longFrom) continue;
@@ -37,9 +37,9 @@ export function fundingStats(records: readonly FundingRecord[], coveredFrom: num
   }
   if (!count) return null;
   const shortApr = shortSum / shortDays * 365;
-  const longApr = coveredFrom <= longFrom + COVERAGE_SLACK ? longSum / longDays * 365 : null;
+  const longApr = coveredFrom <= longFrom + COVERAGE_SLACK && (unverifiedThrough === null || unverifiedThrough <= longFrom) ? longSum / longDays * 365 : null;
   const adjustedApr = longApr === null ? shortApr * shortWeight : shortApr * shortWeight + longApr * (1 - shortWeight);
-  return { shortApr, longApr, adjustedApr, count, coverageDays: Math.min(longDays, (now - coveredFrom) / DAY), lastAt };
+  return { shortApr, longApr, adjustedApr, count, coverageDays: Math.min(longDays, (now - Math.max(coveredFrom, unverifiedThrough ?? 0)) / DAY), lastAt };
 }
 
 export interface RiskModel {

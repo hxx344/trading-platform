@@ -623,6 +623,8 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       const rows = list(result.list, '合约目录', 2);
       if (result.category !== 'linear' || rows.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
       const row = record(rows[0], '合约');
+      const base = symbol.slice(0, -4);
+      if (isDedicatedCommodityBase(base) && row.baseCoin !== base) throw new ShapeError(`${symbol} 的商品数量单位不符`);
       let assetClass: 'crypto' | 'equity' | undefined;
       if (isNativeSymbol(symbol)) {
         const parsedClass = bybitNativeAssetClass(symbol, row);

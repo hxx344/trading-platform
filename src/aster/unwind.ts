@@ -21,7 +21,7 @@ import {
   type QuoteLeg, type UnwindConfig, type UnwindLeg, type UnwindOrderState, type UnwindTaskStatus, type UnwindTimeInForce,
 } from './unwind-contracts.ts';
 import {
-  commandDigest, openUnwindStore, type UnwindLegRecord, type UnwindMarketSnapshot,
+  commandDigest, openUnwindStore, updateLegFillTotals, UnwindTaskDataError, type UnwindLegRecord, type UnwindMarketSnapshot,
   type UnwindOrderRecord, type UnwindStore, type UnwindTaskRecord,
 } from './unwind-store.ts';
 
@@ -102,7 +102,7 @@ export interface UnwindLegView {
   filledQty: string;
   remainingQty: string;
   avgPrice: string | null;
-  filledNotional: string;
+  filledNotional: string | null;
   pauseReason: string | null;
 }
 
@@ -258,6 +258,7 @@ function legRemaining(leg: UnwindLegRecord, step: string): string {
 }
 
 function projectLeg(leg: UnwindLegRecord, step: string, fallbackSide: 'long' | 'short'): UnwindLegView {
+  const missingPrice = leg.missingFillPrice ?? !isZero(leg.filledQty);
   return {
     account: maskId(leg.accountId),
     pairSide: leg.pairSide ?? fallbackSide,
@@ -267,8 +268,8 @@ function projectLeg(leg: UnwindLegRecord, step: string, fallbackSide: 'long' | '
     actualQty: leg.actualQty,
     filledQty: leg.filledQty,
     remainingQty: legRemaining(leg, step),
-    avgPrice: isZero(leg.filledQty) ? null : divFixed(leg.filledNotional, leg.filledQty, 6),
-    filledNotional: leg.filledNotional,
+    avgPrice: missingPrice || isZero(leg.filledQty) ? null : divFixed(leg.filledNotional, leg.filledQty, 6),
+    filledNotional: missingPrice ? null : leg.filledNotional,
     pauseReason: leg.pauseReason,
   };
 }
@@ -471,22 +472,7 @@ export function createAsterUnwind({
     catch (error) { throw new VenueError('not-sent', errText(error)); }
   };
 
-  function recomputeLegTotals(s: UnwindStore, task: UnwindTaskRecord, leg: UnwindLeg): void {
-    const orders = s.db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND leg = ?').all(task.id, leg) as { json: string }[];
-    let totalQty = '0';
-    let totalNotional = '0';
-    for (const row of orders) {
-      const order = JSON.parse(row.json) as UnwindOrderRecord;
-      if (isZero(order.filledQuantity)) continue;
-      totalQty = add(totalQty, order.filledQuantity);
-      const px = order.averagePrice ?? order.price;
-      totalNotional = add(totalNotional, mul(order.filledQuantity, px));
-    }
-    task[leg].filledQty = totalQty;
-    task[leg].filledNotional = totalNotional;
-  }
-
-  function applyReportToOrder(order: UnwindOrderRecord, report: LimitOrderReport, at: number): { order: UnwindOrderRecord; filledIncreased: boolean } {
+  function applyReportToOrder(order: UnwindOrderRecord, report: LimitOrderReport, at: number): { order: UnwindOrderRecord; filledIncreased: boolean; fillChanged: boolean } {
     if (report.clientOrderId !== order.clientOrderId || report.symbol !== order.symbol || report.side !== order.side || report.positionSide !== order.positionSide || cmp(report.quantity, order.quantity) !== 0) {
       throw new Error(`委托 ${order.clientOrderId} 回报身份或数量不符`);
     }
@@ -506,10 +492,10 @@ export function createAsterUnwind({
     // Ignore stale REST snapshots arriving out-of-order after a more advanced WS update for the same exchange orderId.
     if (order.orderId !== null && report.orderId === order.orderId) {
       if (cmp(report.filledQuantity, order.filledQuantity) < 0 || (order.settled && nextState !== order.state)) {
-        return { filledIncreased: false, order: { ...order, updatedAt: at } };
+        return { filledIncreased: false, fillChanged: false, order: { ...order, updatedAt: at } };
       }
       if (!order.settled && order.state === 'canceling' && report.status === 'new') {
-        return { filledIncreased: false, order: { ...order, updatedAt: at } };
+        return { filledIncreased: false, fillChanged: false, order: { ...order, updatedAt: at } };
       }
     }
     if (cmp(report.filledQuantity, order.filledQuantity) < 0) {
@@ -519,15 +505,26 @@ export function createAsterUnwind({
       throw new Error(`委托 ${order.clientOrderId} 已结清后状态发生变化`);
     }
     const filledIncreased = cmp(report.filledQuantity, order.filledQuantity) > 0;
+    const reportedPrice = report.averagePrice && !isZero(report.averagePrice) ? report.averagePrice : null;
+    const priceAt = reportedPrice !== null && report.fillPriceAt != null && Number.isSafeInteger(report.fillPriceAt) && report.fillPriceAt > 0
+      ? report.fillPriceAt : undefined;
+    // Legacy updatedAt records the host write. Even a matching price can be an older exchange event;
+    // it cannot date an already-known price or authorize a later replay at the same cumulative quantity.
+    const knownPrice = order.averagePrice != null && !isZero(order.averagePrice);
+    const newerPrice = priceAt !== undefined && order.fillReportAt !== undefined && order.fillReportAt > 0 && priceAt > order.fillReportAt;
+    const useReportPrice = filledIncreased || (reportedPrice !== null && (!knownPrice || newerPrice));
+    const averagePrice = useReportPrice ? reportedPrice : order.averagePrice;
     const settled = TERMINAL_UNWIND_ORDERS.has(nextState);
     const mergedState: UnwindOrderState = !settled && order.state === 'canceling' ? 'canceling' : nextState;
     return {
       filledIncreased,
+      fillChanged: filledIncreased || averagePrice !== order.averagePrice,
       order: {
         ...order,
         orderId: report.orderId,
         filledQuantity: report.filledQuantity,
-        averagePrice: report.averagePrice,
+        averagePrice,
+        fillReportAt: useReportPrice ? priceAt : order.fillReportAt,
         state: mergedState,
         settled,
         exhausted: settled ? false : order.exhausted,
@@ -537,6 +534,33 @@ export function createAsterUnwind({
         updatedAt: at,
       },
     };
+  }
+
+  function recordSettledPrice(s: UnwindStore, order: UnwindOrderRecord, report: LimitOrderReport): void {
+    if (order.orderId === null || report.averagePrice === null || cmp(report.filledQuantity, order.filledQuantity) !== 0
+      || orderStatusToState(report.status) !== order.state) return;
+    let next: UnwindOrderRecord;
+    try { next = applyReportToOrder(order, report, now()).order; }
+    catch (error) {
+      log(`ASTER 拆单忽略已结委托的补价回报：${errText(error)}`);
+      return;
+    }
+    if (next.fillReportAt === order.fillReportAt && next.averagePrice === order.averagePrice) return;
+    // Keep settlement times and retry state intact. A newer identical price only advances the source time.
+    s.updateOrder({ ...order, averagePrice: next.averagePrice, fillReportAt: next.fillReportAt });
+    if (next.averagePrice === order.averagePrice) return;
+    const task = s.getTask(order.taskId);
+    if (task) { updateLegFillTotals(s, task, order, next); s.updateTask(task); }
+  }
+
+  let nextFillRebuildAt = 0;
+  function rebuildLegacyFills(s: UnwindStore): void {
+    if (draining || !isWriterActive() || now() < nextFillRebuildAt) return;
+    try { s.rebuildLegacyFills(now(), log); }
+    catch (error) {
+      nextFillRebuildAt = now() + 60_000;
+      log(`ASTER 拆单历史成交汇总稍后重试：${errText(error)}`);
+    }
   }
 
   // Startup recovery (R3): never keep `prepared`/`sending` or auto-resume `running` after a restart.
@@ -561,13 +585,11 @@ export function createAsterUnwind({
           task.updatedAt = at;
           changed = true;
         }
-        if (changed) {
-          recomputeLegTotals(s, task, 'sellLong');
-          recomputeLegTotals(s, task, 'buyShort');
-          s.updateTask(task);
-        }
+        // The startup transitions above change no fills. The prior totals and any legacy cursor stay intact.
+        if (changed) s.updateTask(task);
       }
     });
+    rebuildLegacyFills(s);
   }
 
   const unsubscribeOrders = trading.subscribeOrders((accountId, report) => {
@@ -578,7 +600,11 @@ export function createAsterUnwind({
     try {
       s.tx(() => {
         const order = s.getOrder(report.clientOrderId);
-        if (!order || order.accountId !== accountId || order.settled) return;
+        if (!order || order.accountId !== accountId) return;
+        if (order.settled) {
+          recordSettledPrice(s, order, report);
+          return;
+        }
         const applied = applyReportToOrder(order, report, now());
         s.updateOrder(applied.order);
         const task = s.getTask(order.taskId);
@@ -595,11 +621,11 @@ export function createAsterUnwind({
         } else if (applied.order.state === 'open' || applied.order.state === 'filled') {
           task.consecutiveGtxMisses = 0;
         }
-        if (applied.filledIncreased) {
-          recomputeLegTotals(s, task, order.leg);
+        if (applied.fillChanged) {
+          updateLegFillTotals(s, task, order, applied.order);
           task.updatedAt = now();
           s.updateTask(task);
-          markFillActivity(task.id);
+          if (applied.filledIncreased) markFillActivity(task.id);
           updated = true;
         } else if (applied.order.settled) {
           task.updatedAt = now();
@@ -819,6 +845,7 @@ export function createAsterUnwind({
         const cur = s.getOrder(order.clientOrderId);
         if (!cur) return;
         if (cur.settled) {
+          recordSettledPrice(s, cur, report);
           settledNow = true;
           filledIncreased = cmp(cur.filledQuantity, order.filledQuantity) > 0;
           return;
@@ -829,7 +856,7 @@ export function createAsterUnwind({
         s.updateOrder(applied.order);
         const latestTask = s.getTask(task.id);
         if (latestTask) {
-          recomputeLegTotals(s, latestTask, cur.leg);
+          if (applied.fillChanged) updateLegFillTotals(s, latestTask, cur, applied.order);
           latestTask.updatedAt = at;
           s.updateTask(latestTask);
         }
@@ -891,7 +918,7 @@ export function createAsterUnwind({
       const expectedQty = cmp(legRec.actualQty, filledSinceScene) > 0
         ? sub(legRec.actualQty, filledSinceScene)
         : '0';
-      if (cmp(actualQty, expectedQty) >= 0) {
+      if (cmp(actualQty, expectedQty) === 0) {
         const finalState: UnwindOrderState = isUnknown && order.orderId === null ? 'not-created' : 'canceled';
         s.tx(() => {
           const cur = s.getOrder(order.clientOrderId);
@@ -920,7 +947,7 @@ export function createAsterUnwind({
             settled: true,
             exhausted: false,
             unknownMissingReads: isUnknown ? reads : cur.unknownMissingReads,
-            note: `结束任务确认挂单已不在盘口（持仓 ${actualQty}，原预期 ${expectedQty}），已结清`,
+            note: `人工结束任务时挂单已不在盘口（持仓 ${actualQty}，原预期 ${expectedQty}），最终成交量待核对`,
             updatedAt: checkAt,
           });
         });
@@ -941,13 +968,13 @@ export function createAsterUnwind({
             exhausted: true,
             exhaustedAt: checkAt,
             unknownMissingReads: isUnknown ? reads : cur.unknownMissingReads,
-            note: `查无但持仓降至 ${actualQty}（预期 ${expectedQty}），请人工核对`,
+            note: `查无但实际持仓 ${actualQty} 与预期 ${expectedQty} 不同，请人工核对`,
             updatedAt: checkAt,
           });
           shouldHalt = true;
         });
         if (shouldHalt) {
-          haltTask(s, task.id, `委托 ${order.clientOrderId} 查无但持仓从 ${expectedQty} 降至 ${actualQty}，请人工核对`);
+          haltTask(s, task.id, `委托 ${order.clientOrderId} 查无但持仓为 ${actualQty}（预期 ${expectedQty}），请人工核对`);
           return { settledNow: false, filledIncreased: false };
         }
         return { settledNow: true, filledIncreased: alreadySettledFilled };
@@ -1058,6 +1085,7 @@ export function createAsterUnwind({
       s.tx(() => {
         const cur = s.getOrder(order.clientOrderId);
         if (!cur || cur.settled) {
+          if (cur) recordSettledPrice(s, cur, res);
           settled = true;
           filledIncreased = cur ? cmp(cur.filledQuantity, prevFilled) > 0 : false;
           return;
@@ -1068,7 +1096,7 @@ export function createAsterUnwind({
         s.updateOrder(applied.order);
         const latest = s.getTask(task.id);
         if (latest) {
-          recomputeLegTotals(s, latest, cur.leg);
+          if (applied.fillChanged) updateLegFillTotals(s, latest, cur, applied.order);
           latest.updatedAt = now();
           s.updateTask(latest);
         }
@@ -1205,13 +1233,17 @@ export function createAsterUnwind({
       let filledIncreased = false;
       s.tx(() => {
         const cur = s.getOrder(clientOrderId);
-        if (!cur || cur.settled) return;
+        if (!cur) return;
+        if (cur.settled) {
+          recordSettledPrice(s, cur, report);
+          return;
+        }
         const applied = applyReportToOrder(cur, report, at);
         if (applied.filledIncreased) filledIncreased = true;
         s.updateOrder(applied.order);
         const latest = s.getTask(taskId);
         if (!latest) return;
-        recomputeLegTotals(s, latest, leg);
+        if (applied.fillChanged) updateLegFillTotals(s, latest, cur, applied.order);
         if (applied.order.state === 'expired') {
           latest.consecutiveGtxMisses += 1;
           if (latest.consecutiveGtxMisses >= MAX_CONSECUTIVE_GTX_MISSES && latest.status !== 'stopping' && latest.status !== 'halted') {
@@ -1853,6 +1885,7 @@ export function createAsterUnwind({
         });
       }
     }
+    rebuildLegacyFills(s);
     syncDepthSubscriptions();
   }
 
@@ -1933,10 +1966,10 @@ export function createAsterUnwind({
         };
       }
       const active = store.getActiveTaskForPair(validPair);
-      const recent = store.listTasksForPair(validPair, 12).filter(t => t.id !== active?.id);
+      const recent = store.listTasksForPair(validPair, 12);
       return {
         available: true,
-        error: null,
+        error: recent.errors.length ? recent.errors.join('。') : null,
         pairId: validPair,
         pairEnabled: pair?.enabled ?? false,
         hasOpenAdl: hasOpenAdl(validPair),
@@ -1944,7 +1977,7 @@ export function createAsterUnwind({
         candidates: candidatesForPair(validPair),
         activeTask: active ? projectTask(active) : null,
         activeOrders: active ? store.listTaskOrders(active.id, 60).map(projectOrder) : [],
-        recentTasks: recent.map(projectTask),
+        recentTasks: recent.tasks.filter(t => t.id !== active?.id).map(projectTask),
       };
     },
 
@@ -2163,6 +2196,7 @@ export function createAsterUnwind({
             filledAtActualQty: '0',
             filledQty: '0',
             filledNotional: '0',
+            missingFillPrice: false,
             pauseReason: preview.initialQuotes.pauseReason.sell,
           },
           buyShort: {
@@ -2175,6 +2209,7 @@ export function createAsterUnwind({
             filledAtActualQty: '0',
             filledQty: '0',
             filledNotional: '0',
+            missingFillPrice: false,
             pauseReason: preview.initialQuotes.pauseReason.buy,
           },
           market: {
@@ -2336,6 +2371,7 @@ export function createAsterUnwind({
     },
 
     failure(error: unknown) {
+      if (error instanceof UnwindTaskDataError) return { status: 503, body: { code: 'unwind_task_corrupt', message: error.message }, internal: true };
       if (error instanceof ContractError) return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
       if (error instanceof VenueError) return { status: 502, body: { code: 'venue_error', message: error.message }, internal: false };
       return { status: 500, body: { code: 'internal', message: '双边拆单模块内部错误' }, internal: true };
@@ -2366,11 +2402,18 @@ export function createAsterUnwind({
             } else {
               s.tx(() => {
                 const cur = s.getOrder(order.clientOrderId);
-                if (!cur || cur.settled) return;
+                if (!cur) return;
+                if (cur.settled) {
+                  recordSettledPrice(s, cur, res);
+                  return;
+                }
                 const applied = applyReportToOrder(cur, res, now());
                 s.updateOrder(applied.order);
                 const latest = s.getTask(task.id);
-                if (latest) { recomputeLegTotals(s, latest, cur.leg); s.updateTask(latest); }
+                if (latest && applied.fillChanged) {
+                  updateLegFillTotals(s, latest, cur, applied.order);
+                  s.updateTask(latest);
+                }
               });
             }
           } catch (error) {

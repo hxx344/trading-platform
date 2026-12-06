@@ -1012,14 +1012,14 @@ export function accountActivityFoot(
     const realized = venue.summary.realizedPnlUsd !== null
       ? ` · 已实现 ${signedCurrencyAmount(venue.summary.realizedPnlUsd, venue.collateralAsset)}`
       : '';
-    return `成交 ${venue.summary.tradeCount} 笔 · 成交额 ${usd(venue.summary.volumeUsd, 0)}${realized}`;
+    return `${venue.tradesTruncated ? '已读成交' : '成交'} ${venue.summary.tradeCount} 笔 · 成交额 ${usd(venue.summary.volumeUsd, 0)}${realized}`;
   }
   const configured = data.venues.filter(item => item.configured);
   if (!configured.length) return '还没有配置实盘场所账户';
   const tradeOk = configured.filter(item => item.historyAt !== null && !item.tradesError);
   const tradePart = tradeOk.length === 0
     ? '成交未拉取'
-    : tradeOk.length < configured.length
+    : tradeOk.length < configured.length || tradeOk.some(item => item.tradesTruncated)
       ? `已读成交 ${data.totals.tradeCount30d} 笔（${tradeOk.map(item => venueShort(item.venue)).join('、')}）`
       : `成交 ${data.totals.tradeCount30d} 笔`;
   const fundingPartial = data.totals.fundingVenues.length > 0 && data.totals.fundingVenues.length < configured.length

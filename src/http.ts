@@ -419,7 +419,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!redact) { release(); return sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' }); }
     const rawIfNoneMatch = request.headers['if-none-match'];
     tokenAnswers.set(response, {
-      redact,
+      redact: body => redact(body, url.pathname),
       bytes: 0,
       scopes: checked.scopes,
       gzip: acceptsGzip(request.headers['accept-encoding']),
@@ -521,7 +521,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         try { return send(response, 200, work()); }
         catch (error) {
           if (!(error instanceof ReadTokenError)) throw error;
-          return send(response, error.code === 'token_limit' ? 409 : error.code === 'token_unknown' ? 404 : 400, { code: error.code, message: error.message });
+          return send(response, error.code === 'token_limit' || error.code === 'token_revoking' ? 409 : error.code === 'token_unknown' ? 404 : 400, { code: error.code, message: error.message });
         }
       };
       if (request.method === 'POST' && url.pathname === '/api/read-token/generate') {

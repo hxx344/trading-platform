@@ -7,7 +7,7 @@ import type { Fetcher, Json } from './http.ts';
 import { untilAborted } from '../../until-aborted.ts';
 
 const SHARED = [
-  /^https:\/\/api\.coingecko\.com\/api\/v3\/simple\/price\?[\w,=&-]{1,200}$/,
+  /^https:\/\/api\.coingecko\.com\/api\/v3\/simple\/price\?ids=[a-z0-9,-]{1,150}&vs_currencies=usd&include_last_updated_at=true$/,
   /^https:\/\/api\.coinbase\.com\/v2\/exchange-rates\?currency=[A-Z]{1,10}$/,
   /^https:\/\/api\.bybit\.com\/v5\/market\/tickers\?category=spot&symbol=[A-Z0-9]{1,24}$/,
   /^https:\/\/api\.frankfurter\.dev\/v2\/rate\/USD\/CNY\?providers=ecb$/,

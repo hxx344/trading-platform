@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { VAULT_CREATION_CODE } from '../../src/apyx/vault-artifact.ts';
+import { loadWebApp } from '../../src/web-assets.ts';
 import { hash, launchBrowser, openPage } from './fixture.mjs';
 import { buildInfo, instrument, loadingSite, network } from './loading-fixture.mjs';
 
@@ -83,6 +85,11 @@ test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 ident
       await page.close();
     }
   }
+  const requested = new Set(report.runs.flatMap(run => run.chunks.map(chunk => chunk.name)));
+  const vaultChunks = [...loadWebApp(process.env.TP_WEB_TEST_DIST).assets]
+    .filter(([name, asset]) => name.endsWith('.js') && asset.body.includes(VAULT_CREATION_CODE));
+  assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的金库创建代码');
+  for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库创建代码 ' + name);
   if (process.env.TP_WEB_BASELINE_REPORT) writeFileSync(process.env.TP_WEB_BASELINE_REPORT, JSON.stringify(report, null, 2) + '\n');
   t.diagnostic(JSON.stringify(report));
 });
@@ -107,7 +114,6 @@ test('#68 匿名访问、快讯轮询 200/204、进入配对恢复精简读取�
   const requests = [], samples = [];
   const start = Date.UTC(2026, 10, 13, 8, 15);
   await page.clock.install({ time: new Date(start) });
-  await page.clock.pauseAt(new Date(start + 60_000));
   site.news.connection.state = 'retrying';
   site.news.connection.since = start + 58_000;
   page.on('request', req => requests.push(pathname(req.url())));
@@ -115,10 +121,14 @@ test('#68 匿名访问、快讯轮询 200/204、进入配对恢复精简读取�
   await page.goto(site.origin + '/#/news');
   await page.getByRole('button', { name: '刷新页面', exact: true }).click();
   await page.getByText('固定快讯样本').waitFor();
+  // Let React finish the lazy reload before freezing its timers for the six-second polling window.
+  const isNews = message => pathname(message.url()) === '/api/news';
+  const beforeWindow = page.waitForResponse(isNews);
+  await page.clock.pauseAt(new Date(start + 60_000));
+  await (await beforeWindow).finished();
   const age = page.getByText(/推送断开 \d+ 秒/);
   let previous = Number((await age.innerText()).match(/断开 (\d+) 秒/)[1]);
   const windowRequests = [];
-  const isNews = message => pathname(message.url()) === '/api/news';
   const observe = req => { if (isNews(req)) windowRequests.push(req); };
   page.on('request', observe);
   const step = async () => {

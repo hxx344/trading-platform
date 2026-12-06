@@ -937,6 +937,8 @@ v0.113.0 之后复查实盘链路，剩下四类问题：
 
 ### 20.5 验证
 
+**同时到期的自动推荐（R3，回滚版本 v0.194.0）**。50 个配对在同一批盘口更新进入判断时，Windows 替身基准测到排队回调等待 2.72–4.56 秒，其中大部分时间在读取最近 72 小时的样本。修复限定在双流配对的推荐读数：保留原窗口、从首行起按上一取样时刻加一分钟取下一行的规则、所有报价档和现有同步生效时机。查询失败继续走原判断失败路径；交易意图、持仓和库结构无变化，可直接回退。组合负载和目标机容量另行核验。
+
 - 最终代码通过 `pnpm check`、`pnpm build:web`、`node deploy/component-digests.mjs .`。
 - 最终相关测试：`node --test test/varlighter.test.ts test/lighter-book-top.test.ts test/dex-live.test.ts test/dex-spread-hotpath.test.ts test/varlighter-local.test.ts test/dex-service.test.ts test/dex-accounts.test.ts test/dex-entropy-cost.test.ts test/asset-dex-spread.test.ts test/mcp-readonly.test.ts web/test/varlighter-form.test.mjs`，201 项，198 通过、3 跳过（Windows 不跑的库复制场景）、0 失败。覆盖一档优先盘口、持续错位再重订、恢复一致再错位、无效 stats 清旧价、基线定位读取与旧表合并、运行中打开实盘的完整预热、memo 跨 UTC 日、汇总读取失败退回、gate 分类、结果计数与执行质量口径。
 - 扩展相关组还跑过 `test/dex-orders.test.ts`、`test/dex-livekeys.test.ts`、`test/dex-lighter-signer.test.ts`、`test/dex-keys.test.ts`、`test/dex-hyperliquid.test.ts`、`test/read-token.test.ts`、`test/workspace-nav.test.ts`、`test/monitor-goldoil.test.ts`、`web/test/api.test.mjs` 等：92 项，89 通过、2 跳过、1 失败。唯一失败是 `test/read-token.test.ts:245` 的 POSIX `0o600` 权限断言在 Windows NTFS 上读成 `438` 而非 `384`，与本次改动无关，交由 Ubuntu CI。
@@ -2042,6 +2044,8 @@ Lighter 主网与 RH 的逐笔精度来自 `order_book` 与 `ticker` 订阅，�
 - 只影响平仓方式为 `flip` 的剥头皮配对。不改库结构、配置格式、接口与页面。
 
 ### 52.3 失败时的表现、回滚与不做
+
+本小节记录 v0.166.1 的行为。持续拒单的现行暂停条件见第 52.5 节。
 
 - **发单变多**：行情持续满足反手条件而 Entropy 一直够不到限价时，会按下单往返的节奏连续发 IOC（约每 0.7 秒一笔），直到成交、信号消失或到最长持有时间吃单平仓。未成交的 IOC 不收手续费，但计入 Hyperliquid 按地址的请求额度（初始 1 万次，此后每成交 1 美元加 1 次）；按 2026-12-04 一次 72 小时回测（NVDA，2.5 基点 / 300 毫秒）反手 8,627 发 3,217 成、每笔成交约 600 美元估算额度净增，但这以实盘成交率接近回测为前提，实盘成交率待实测。剥头皮账户当前的实际额度余量没有读取通路，未核对。
 - **拒单不会连发，也不会停机**：额度用尽或其他原因被拒时，零成交不带 `iocMiss`，反手仍每次等 1 秒再判断（与改动前相同）。拒单在连接器里是确定的 `done(0)`，**不计入** `maxConsecutiveErrors` 的连续失败（只有抛错与结果不明才计），所以持续拒单不会自动暂停该配对，上界是信号消失或最长持有到时平仓。这是改动前就有的行为，本次不改，登记在审查记录。

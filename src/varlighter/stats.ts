@@ -1,6 +1,6 @@
 // 价差基线（docs/varlighter.md 第 4 节）：按时段分组的滚动中位数与稳健离散度，以及页面的基线统计。
 // 模拟盘与回测共用 BaselineTracker，任何时刻的基线只用该时刻之前的样本（不看未来）。
-import { midBasis, regimesOf, spreadOf, type AssetKind, type BaselinePoint, type Regime, type Sample, type SizeBucket } from './model.ts';
+import { midBasis, regimesOf, spreadOf, type AssetKind, type BaselinePoint, type PriceSample, type Regime, type SizeBucket } from './model.ts';
 
 /** 稳健离散度比例系数（正态分布下 MAD × 1.4826 ≈ σ）。 */
 const MAD_SCALE = 1.4826;
@@ -264,7 +264,7 @@ export interface RegimeStats {
 /** 相邻样本间隔超过这个值时不当作连续（半衰期回归与穿越计数都跳过）。 */
 const CONTIGUOUS_MS = 3 * 60_000;
 
-export function regimeStats(regime: Regime, samples: readonly Sample[], entryBps: number, bucket: SizeBucket = '1k'): RegimeStats {
+export function regimeStats(regime: Regime, samples: readonly PriceSample[], entryBps: number, bucket: SizeBucket = '1k'): RegimeStats {
   const values = samples.map(midBasis).filter(Number.isFinite);
   const sorted = [...values].sort((a, b) => a - b);
   const median = quantileOf(sorted, 0.5);
@@ -311,7 +311,7 @@ export function regimeStats(regime: Regime, samples: readonly Sample[], entryBps
 }
 
 /** 一个标的在各时段与全天的统计；全天排在最后。 */
-export function symbolStats(kind: AssetKind, samples: readonly Sample[], entryBps: number, bucket: SizeBucket = '1k'): RegimeStats[] {
+export function symbolStats(kind: AssetKind, samples: readonly PriceSample[], entryBps: number, bucket: SizeBucket = '1k'): RegimeStats[] {
   const groups = regimesOf(kind);
   const result = groups.filter(regime => regime !== 'all').map(regime => regimeStats(regime, samples.filter(sample => sample.regime === regime), entryBps, bucket));
   result.push(regimeStats('all', samples, entryBps, bucket));

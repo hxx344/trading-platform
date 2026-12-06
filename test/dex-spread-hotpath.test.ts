@@ -14,7 +14,7 @@ import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, createLiveTrader, type LivePos
 import { createLiveSummary, summaryRowOf } from '../src/varlighter/live-summary.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { regimeOf, regimesOf, type BaselinePoint, type Sample } from '../src/varlighter/model.ts';
-import { BaselineTracker, LIVE_BASELINE_GAP_MS } from '../src/varlighter/stats.ts';
+import { BaselineTracker, LIVE_BASELINE_GAP_MS, symbolStats } from '../src/varlighter/stats.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, LOSS_BLOCK, type GlobalParams, type SymbolParams } from '../src/varlighter/strategy.ts';
 
@@ -69,7 +69,9 @@ test('按间隔逐条定位着读与逐条全读的结果相同：基线预热�
   // 三小时、5 / 20 / 7 秒交替的不规则间隔，中间停采十分钟；每 37 条里有一条 B 腿报价为 0（基差算不出，不计入基线）。
   const rows: Sample[] = [];
   for (let at = T0 - 3 * 3_600_000, index = 0; at < T0; index++) {
-    rows.push(sample(LIVE_BTC, at, 100 + Math.sin(index / 9), index % 37 === 5 ? 0 : 100, { regime: regimeOf('equity', at) }));
+    rows.push(sample(LIVE_BTC, at, 100 + Math.sin(index / 9), index % 37 === 5 ? 0 : 100, {
+      regime: regimeOf('equity', at), ...(index % 3 && { aBid100k: 98, aAsk100k: 102, bBid100k: 99, bAsk100k: 101 }),
+    }));
     at += [5_000, 20_000, 7_000][index % 3]! + (index === 400 ? 600_000 : 0);
   }
   assert.equal(store.addSamples(rows), rows.length);
@@ -88,6 +90,14 @@ test('按间隔逐条定位着读与逐条全读的结果相同：基线预热�
   let kept = -Infinity;
   const thinned = all.filter(item => item.t - kept >= LIVE_BASELINE_GAP_MS && (kept = item.t, true));
   assert.deepEqual(store.samplesSpaced(LIVE_BTC, from, T0, LIVE_BASELINE_GAP_MS), thinned, '抽稀后的样本与逐条过滤的相同（基差算不出的也照留）');
+  const prices = store.liveRecommendationSamples(LIVE_BTC, from, T0, LIVE_BASELINE_GAP_MS);
+  assert.deepEqual(prices.map(s => s.t), thinned.map(s => s.t), '不整齐的样本和缺口仍从上一条取用时刻计算间隔');
+  for (const bucket of ['1k', '100k'] as const) {
+    assert.deepEqual(symbolStats('equity', prices, 15, bucket), symbolStats('equity', thinned, 15, bucket), '各时段和全天的推荐输入一致');
+  }
+  assert.deepEqual(store.liveRecommendationSamples(LIVE_BTC, T0 + 1, T0 + 2, LIVE_BASELINE_GAP_MS), []);
+  const edge = thinned.at(-1)!.t;
+  assert.deepEqual(store.liveRecommendationSamples(LIVE_BTC, edge, edge, LIVE_BASELINE_GAP_MS).map(s => s.t), [edge]);
   assert.deepEqual(store.samplesSpaced(LIVE_BTC, from, T0, LIVE_BASELINE_GAP_MS, 3), thinned.slice(0, 3));
   assert.deepEqual(store.samplesSpaced('rh:NOPE|lighter:NOPE', from, T0, LIVE_BASELINE_GAP_MS), []);
   let none = 0;

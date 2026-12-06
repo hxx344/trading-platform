@@ -3790,6 +3790,11 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
     };
     const sig = new AbortController().signal;
     const store = openWickStore(dir, () => clock);
+    const wsEvents = new Map<string, (event: unknown) => void>();
+    const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock,
+      wsFactory: () => ({ readyState: 1, addEventListener: (type, fn) => { wsEvents.set(type, fn); },
+        removeEventListener: type => { wsEvents.delete(type); }, close: () => {} }),
+    });
     const config = { ...DEFAULT_WICK_CONFIG, maxSymbols: size };
     const loopDelay = monitorEventLoopDelay({ resolution: 1 });
     loopDelay.enable();
@@ -3816,7 +3821,10 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       const scan = new UniverseScanner({ aster, fetchImpl: binFetch, l205Check: async () => ({ blocked: new Map() }), now: () => clock });
       const universe = (await scan.scan(config, new Map(), sig)).active;
       assert.equal(universe.length, size);
-      const feed = new BinanceBookFeed({ now: () => clock, monoNow: () => clock });
+      feed.setSymbols(symbols);
+      feed.start();
+      wsEvents.get('open')!({});
+      assert.equal(feed.health().connected, true);
       const hedgeTasks: Promise<unknown>[] = [];
       const hedger = new WickHedger({ binance: makeFakeBinanceConnector({
         place: async (_b, req, opts) => {
@@ -3839,6 +3847,8 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
         feed.ingestPayload({ s: symbol, b: '96.99', a: '97.01', T: clock });
         quoter.handleBookTick(feed.getBook(symbol)!, { ...feed.getMomentum(symbol), change1sBps: -300 }, config, 'live', true, sig);
       }
+      wsEvents.get('close')!({});
+      assert.equal(feed.health().outageCount, 1);
       await Promise.all([rescan, quoter.cancelAll('live', sig)]);
       // Failures remain addressable, and a stale book cannot place any replacement.
       assert.deepEqual(new Set(store.listActiveOrders('live').map(o => o.clientOrderId)), failedIds);
@@ -3873,6 +3883,6 @@ test('#147 满规模扫描、动量全网撤单、断流与补查：确定性队
       const weight = counts.place + counts.cancel + counts.query + 2 * counts.depth + counts.catalog + 40 * counts.tickers + 10 * counts.premium;
       t.diagnostic(JSON.stringify({ size, ...actual, asterWeight: weight, sqliteOrderWrites: quoteWrites, sqliteOrderWriteMs: Math.round(sqliteMs),
         hedgeCompletedMs, hostHedgeMs, hostMs: [hostPct(.5), hostPct(.95), hostPct(.99), hostPct(1)], cpuMs: Math.round((cpu.user + cpu.system) / 1000), eventLoopMaxMs: Math.round(loopDelay.max / 1e6) }));
-    } finally { loopDelay.disable(); store.close(); cleanDir(dir); }
+    } finally { feed.stop(); loopDelay.disable(); store.close(); cleanDir(dir); }
   }
 });

@@ -333,9 +333,9 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
    * 有逐笔行没写进库：之后的第一行之前要有断点。工作线程的应答是异步的，丢失的那一批交出之后缓冲里可能已经有新行，
    * 所以把缓冲里每条腿的第一行改成断点（那一行的价由下一秒的核对补回）；缓冲里没有行的腿等下一行之前再记。
    */
-  const markGaps = (missing: readonly TickRow[]): void => {
-    if (!missing.length) return;
-    const affected = new Set(missing.map(row => row[0]));
+  const markGaps = (missing: readonly TickRow[], knownLegs?: readonly string[]): void => {
+    const affected = new Set(knownLegs ?? missing.map(row => row[0]));
+    if (!affected.size) return;
     const counts = new Map<string, number>();
     for (let index = 0; index < ticks.length; index++) {
       const row = ticks[index]!, count = counts.get(row[0]) ?? 0;
@@ -373,9 +373,9 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
         if (!sent || sent.seq !== ack.seq) return;
         workerError = null;
         inFlight = null;
-        const lostRows = sent.ticks.length - ack.written;
+        const lostRows = ack.tickLoss?.dropped ?? sent.ticks.length - ack.written;
         stats.written += ack.written; stats.signals += ack.signals; stats.dropped += lostRows + sent.signals.length - ack.signals;
-        if (lostRows > 0) markGaps(sent.ticks);
+        if (lostRows > 0) markGaps(sent.ticks, ack.tickLoss?.gapLegs);
         stats.bytes = ack.bytes; stats.full = ack.full;
         if (ack.written || ack.signals) stats.lastWriteAt = clock;
         if (ack.error) note(`varlighter: 逐笔录制写库失败：${ack.error}`, ack.error); else stats.error = null;

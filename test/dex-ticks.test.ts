@@ -220,6 +220,36 @@ test('新录制批次接旧游标、重复批号不重复写信号；序号耗�
   assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
 });
 
+test('录制器在耗尽序号的腿上按新的毫秒续写断点和报价，迟到的应答保留健康腿的缓冲报价', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const a = 'rh:A', b = 'lighter:B', healthy = 'entropy:C', last = k(T0, TICK_SEQ - 1);
+  db.appendTicks([[a, last, 10, 11], [b, last, 20, 21]]);
+  const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
+  const write = createTickWriter(db, () => {}).recordingStream();
+  const rows = (leg: string, after: number) => reader.ticksAfter(leg, after, 20).map(row => [row.k, row.bid, row.src]);
+  recorder.setLegs(new Map([[a, null], [b, null], [healthy, null]]));
+  recorder.tick(a, 11, 12, T0);
+  recorder.tick(b, 21, 22, T0);
+  recorder.tick(healthy, 30, 31, T0);
+  recorder.tick(a, 12, 13, T0 + 1, 4, 5, T0);
+  recorder.tick(a, 12.5, 13.5, T0 + 1);
+  recorder.flush(T0 + 1);
+  const first = write(sink.state.batches[0]!);
+  // 另一腿的报价可以在 ACK 送达主线程前进缓冲，已在同批恢复的 A 也不应再断一次。
+  recorder.tick(healthy, 31, 32, T0 + 2);
+  recorder.tick(a, 13, 14, T0 + 2);
+  sink.state.handlers!.ack(first);
+  recorder.tick(b, 22, 23, T0 + 3);
+  recorder.flush(T0 + 3);
+  sink.state.handlers!.ack(write(sink.state.batches[1]!));
+  assert.deepEqual(rows(a, last), [[k(T0 + 1), null, undefined], [k(T0 + 1, 1), 12, T0], [k(T0 + 1, 2), 12.5, undefined], [k(T0 + 2), 13, undefined]]);
+  assert.deepEqual(rows(b, last), [[k(T0 + 3), null, undefined], [k(T0 + 3, 1), 22, undefined]]);
+  assert.deepEqual(rows(healthy, 0), [[k(T0), null, undefined], [k(T0, 1), 30, undefined], [k(T0 + 2), 31, undefined]]);
+  assert.deepEqual([recorder.status().written, recorder.status().dropped], [9, 4]);
+});
+
 test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
   const store = openTickStore(':memory:');

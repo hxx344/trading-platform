@@ -460,11 +460,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       }
       setPlanError(null);
       setPlan(created);
-    } catch (error) { setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
+    } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
     finally { if (dialog.isAlive()) setPreparing(null); }
   }
   async function submit(limit: string) {
     if (!plan) return;
+    const submittedFrom = location.hash;
     const revision = openingRevision.current;
     const built = startBody(plan, '', limit);
     if ('error' in built) { setPlanError(built.error); return; }
@@ -473,21 +474,22 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       const result = await submitDomainTrade('options', 'task-start', requestId =>
         api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
       { accepts: answer => acceptsTask(answer, plan.planId) && answer.operation === plan.operation });
-      if (result.state === 'cancelled') return;
+      if (!dialog.isAlive() || result.state === 'cancelled') return;
       setPlan(null);
       setUnanswered(null);
       setRiskChecked(false);
       setNotice({ tone: 'info', text: result.state === 'recovered' ? confirmedDomainTrade(result.requestId)
         : `${result.value.operation === 'close' ? '平仓' : '开仓'}任务已受理（${STATUS_TEXT[result.value.status]}），进度见“组合执行”。` });
-      location.hash = '#/options/orders';
+      if (location.hash === submittedFrom) location.hash = '#/options/orders';
       void state.refresh();
     } catch (error) {
+      if (!dialog.isAlive()) return;
       const pending = hasPendingDomainTrade('options', 'task-start');
       if (!pending && plan.operation === 'open' && plan.mode === 'trend_m50' && revision !== openingRevision.current) setPlan(null);
       setUnanswered(pending ? plan.planId : null);
       setPlanError(pending ? `${UNKNOWN_START}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();
-    } finally { setSending(false); }
+    } finally { if (dialog.isAlive()) setSending(false); }
   }
   async function toggleAutoOpen(enabled: boolean) {
     if (!data?.schedule || togglingRef.current) return;

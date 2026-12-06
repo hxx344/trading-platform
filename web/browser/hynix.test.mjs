@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { createHynixMarket } from '../../src/hynix/market.ts';
+import { DEFAULT_BALANCE_SETTINGS } from '../../src/hynix/balance.ts';
 import { hynixViews, openHynixBalance } from '../../src/service/oil.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS } from '../../src/simulation.ts';
 import { bindAccounts } from '../../test/harness.ts';
@@ -92,6 +93,42 @@ test('#57 阈值保存作废早发的状态读取，保留继续输入的草稿�
   await finished;
   await page.clock.runFor(100);
   assert.equal(reads, 0, '旧面板不会刷新重新挂载的页面');
+});
+
+test('#57 已发布的失衡告警开关、阈值草稿和调平预览互相独立', {
+  skip: Object.hasOwn(DEFAULT_BALANCE_SETTINGS, 'alertEnabled') ? false : '此版本早于 v0.195.0 的告警开关',
+}, async t => {
+  const { page, views } = await desk(t);
+  const writes = [], path = '**/api/hynix/balance/settings';
+  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/api/hynix/balance/settings')) writes.push(req.postDataJSON()); });
+  const toggle = page.locator('#hynixBalanceAlertToggle'), form = page.locator('#hynixBalanceSettings');
+  await form.locator('summary').click();
+  const input = page.locator('#hynixRebalancePercent');
+  await input.fill('3');
+  const held = await nextRequest(page, path);
+  await page.locator('#hynixBalanceSave').click();
+  const threshold = await held.taken;
+  await input.fill('4');
+  await page.locator('[data-hynix-rebalance="binance:reduce"]').click();
+  const preview = page.locator('#hynixRebalanceConfirm');
+  await preview.waitFor();
+  await toggle.click();
+  await page.getByRole('dialog', { name: '关闭两腿失衡告警' }).getByRole('button', { name: '关闭告警' }).click();
+  await visibleText(toggle, /开启失衡告警/);
+  assert.equal(await input.inputValue(), '4');
+  assert.ok(await preview.isVisible());
+  await json(threshold, views.saveBalanceSettings(threshold.request().postDataJSON()));
+  await visibleText(form.locator('summary'), /调平线 3%/);
+  assert.equal(views.state().balance.settings.alertEnabled, false);
+  assert.equal(await input.inputValue(), '4');
+  await visibleText(page.locator('#hynixBalanceSettingsMsg'), /当前修改尚未保存/);
+  await visibleText(toggle, /开启失衡告警/);
+  assert.ok(await preview.isVisible());
+  await toggle.click();
+  await visibleText(toggle, /关闭失衡告警/);
+  assert.equal(await input.inputValue(), '4');
+  assert.ok(await preview.isVisible());
+  assert.deepEqual(writes, [{ rebalancePercent: '3', hardPercent: '5', minGapUsdt: '50' }, { alertEnabled: false }, { alertEnabled: true }]);
 });
 
 test('#57 调平预览与持仓变化、二次确认、重复点击及离页交错', async t => {

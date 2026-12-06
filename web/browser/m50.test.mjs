@@ -130,6 +130,26 @@ test('#97 跨日同方向也作废在途固定方案；已打开的旧方案不�
   assert.deepEqual(writes, []);
 });
 
+test('#97 离开执行台后迟到的受理应答保留任务和用户当前页面', async t => {
+  const { page, risk, open, engine } = await desk(t);
+  const held = await nextRequest(page, '**' + tradeRequestWritePath('/api/options/tasks'));
+  await risk.check();
+  await open.click();
+  const dialog = page.getByRole('dialog', { name: '核对开仓方案' });
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: '确认并开仓' }).click();
+  const route = await held.taken;
+  const accepted = await engine.startTask(route.request().postDataJSON());
+  await hash(page, '/settings');
+  await page.getByRole('heading', { name: '设置', exact: true }).waitFor();
+  const delivered = page.waitForEvent('requestfinished', req => req === route.request());
+  await json(route, accepted); await delivered;
+  await page.clock.runFor(100);
+  assert.equal(new URL(page.url()).hash, '#/settings');
+  await hash(page, '/options/orders');
+  await page.locator('main').getByText(new RegExp(accepted.taskId)).first().waitFor({ state: 'attached' });
+});
+
 test('#97 结果未知后只查原 requestId，轮询与重新进入保留已受理任务', async t => {
   const { page, risk, open, engine } = await desk(t);
   const writes = [], lookups = [];

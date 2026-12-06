@@ -60,7 +60,8 @@ export async function advanceOracleBackfill(options: BackfillOptions) {
     for (let i = 0; i < (work === 'retry' ? retrying.length : slice); i++) {
       const n = work === 'retry' ? retrying[i]! : first + BigInt(i) * step;
       scanned++;
-      if (!store.hasOracleRound(String(base + n))) {
+      const id = base + n;
+      if (!deferred.has(id) && !store.hasOracleRound(String(id))) {
         if (requests >= maxBatches) { blocked = true; break; }
         missing.push(n);
       }

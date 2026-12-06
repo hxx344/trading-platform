@@ -74,7 +74,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
 ## 3 历史存储与轮询节流
 
 - **独立库 `apyx.sqlite`**（`src/apyx/store.ts`）：存放于执行服务数据目录，WAL 模式 + `synchronous=NORMAL` + `busy_timeout=2000`：
-  - `oracle_rounds` 按 `round_id` 不可变追加。`oracle_scan` 记录每个 phase 已扫描的两端和下一类工作，首次可沿用旧 `oracle_coverage` 的连续区间。部分回包后，未入库轮号进入 `oracle_retry`，空洞与扫描进度一同提交。新 head、待重试轮号和更早历史轮流读取，重启后续做。第一轮至当前 head 都已扫描且区间内没有待补轮号时显示完成。
+  - `oracle_rounds` 按 `round_id` 不可变追加。`oracle_scan` 记录每个 phase 已扫描的两端和下一类工作，首次可沿用旧 `oracle_coverage` 的连续区间。部分回包后，未入库轮号进入 `oracle_retry`，空洞与扫描进度一同提交。新 head、待重试轮号和更早历史轮流读取，重启后续做。扫描遇到本轮已经请求过的空洞时推进区间，留待下轮重试。第一轮至当前 head 都已扫描且区间内没有待补轮号时显示完成。
   - 旧库按主键核实，每段最多检查 4,096 轮，每片最多 256 轮，连续检查 4 ms 后主动让出事件循环。一次采集的所有分段共享最多 25 批 RPC，每批最多 50 轮，批间等待 200 ms。同次采集已失败的轮号留到下次轮询，避免耗尽更早历史的配额。采集与主动刷新可在历史请求等待期间继续。[离线基线与恢复证据](reviews/2026-12-06-chain-audit.md)
   - `apyx_samples`：按 **5 分钟桶**落盘核心比率、`apxUSD`/`apyUSD`/CR/STRC 价格、Curve 池 USDC 余额与 Morpho 核心池利用率/借款 APY，磁盘保留 **90 天**并每小时清理 + `PASSIVE` checkpoint。
   - 遵守 L214：启动记录 `bootMaxBucketAt`，不覆写已落盘历史桶、拒绝时钟回拨；任何建库或读写异常自动降级为内存缓冲并标明 `storage.degraded`；预编译常用 SQLite 语句，并在读路径缓存 `status()` 与按 `(range, to)` 键控的 `history()` 结果（去重内部 `readStatus()` 调用；采样写入、预言机落盘、清理、降级或关闭时立即失效）。

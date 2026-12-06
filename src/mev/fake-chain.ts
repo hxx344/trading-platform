@@ -3,7 +3,7 @@
 // 池子只有现货状态，没有曲线：一条环路模拟出多少利润由调用方的 `profit` 决定。
 import { keccak256 } from '../aster/eip712.ts';
 import { AbiReader, abiEncode, bytesOf, callData, hexOf, lower, selector, toQuantity, type Hex } from './codec.ts';
-import { FACTORIES, GAS_PRICE_ORACLE, KIND_SLIPSTREAM, KIND_V2, KIND_V3, MULTICALL3, type FactoryInfo, type TokenInfo } from './chain.ts';
+import { FACTORIES, GAS_PRICE_ORACLE, HISTORY_RUNTIME, HISTORY_STORAGE, KIND_SLIPSTREAM, KIND_V2, KIND_V3, MULTICALL3, type FactoryInfo, type TokenInfo } from './chain.ts';
 import { expectedRuntimeCode } from './engine.ts';
 import { isReservePool } from './pools.ts';
 import type { FetchLike } from './rpc.ts';
@@ -52,7 +52,7 @@ export function createFakeChain(options: FakeChainOptions) {
   }
   const state = {
     chainId: 8453n, block: 1_000, timestamp: Math.floor(now() / 1000), baseFee: 5_000_000n, nonce: 0, balance: 10n ** 16n,
-    finalized: null as number | null, finalizedNonce: null as number | null, blockHashes: new Map<number, string>(),
+    finalized: null as number | null, finalizedNonce: null as number | null, blockHashes: new Map<number, string>(), historyStorage: true,
     /** 链上的 operator；测试里改成别的地址模拟配置不符。 */
     operator,
     /** 执行合约是否已在链上；测试页面启用时先置 false，部署「上链」后置 true。 */
@@ -142,6 +142,14 @@ export function createFakeChain(options: FakeChainOptions) {
   function call(params: readonly unknown[]): { result: unknown } | { error: unknown } {
     const { to, data } = params[0] as { to: string; data: string }, target = lower(to), name = data.slice(0, 10);
     if (target === MULTICALL3) return { result: aggregate(data) };
+    if (target === HISTORY_STORAGE) {
+      const anchor = params[1] as { blockHash: string; requireCanonical: boolean };
+      const root = [...state.blockHashes].find(([, hash]) => hash === anchor?.blockHash)?.[0] ?? Number(BigInt(anchor?.blockHash ?? -1));
+      const height = Number(BigInt(data));
+      if (!state.historyStorage || !anchor.requireCanonical || !Number.isSafeInteger(root) || root < 0 || root > state.block ||
+          hashAt(root) !== anchor.blockHash || height >= root || root - height > 8191) return { error: { code: -32000, message: 'history unavailable' } };
+      return { result: hashAt(height) };
+    }
     if (target === GAS_PRICE_ORACLE) return { result: word(2_000_000_000n) };
     if (target !== executor) return { result: '0x' };
     if (name === selector('owner()')) return { result: word(BigInt(owner)) };
@@ -171,13 +179,16 @@ export function createFakeChain(options: FakeChainOptions) {
     state.hook?.(method);
     switch (method) {
       case 'eth_chainId': return { result: toQuantity(state.chainId) };
-      case 'eth_getCode': if (state.failCode) return { error: { code: -32005, message: 'limit exceeded' } }; return { result: state.deployed && lower(String(params[0])) === executor ? expectedRuntimeCode(owner) : '0x' };
+      case 'eth_getCode':
+        if (state.failCode) return { error: { code: -32005, message: 'limit exceeded' } };
+        if (params[0] === HISTORY_STORAGE) return { result: state.historyStorage ? HISTORY_RUNTIME : '0x' };
+        return { result: state.deployed && lower(String(params[0])) === executor ? expectedRuntimeCode(owner) : '0x' };
       case 'eth_blockNumber': return { result: toQuantity(state.block) };
       case 'eth_getBlockByNumber': {
         const tag = params[0];
         const block = tag === 'finalized' ? state.finalized ?? state.block : tag === 'latest' ? state.block : Number(BigInt(String(tag)));
         const transactions = [...state.transactions.values()].filter(tx => tx.blockHash === hashAt(block));
-        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), timestamp: toQuantity(state.timestamp - (state.block - block) * 2),
+        return { result: block > state.block ? null : { number: toQuantity(block), hash: hashAt(block), parentHash: hashAt(Math.max(0, block - 1)), timestamp: toQuantity(state.timestamp - (state.block - block) * 2),
           baseFeePerGas: toQuantity(state.baseFee), transactions: params[1] ? transactions : transactions.map(tx => tx.hash) } };
       }
       case 'eth_getTransactionCount': {

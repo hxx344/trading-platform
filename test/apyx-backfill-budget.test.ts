@@ -81,6 +81,32 @@ test('同 phase 的 head 退到已扫描范围以下再恢复，旧洞在同次�
   assert.equal(store.status().oracleRounds, 10);
 });
 
+test('回退后先重试的洞与向前扫描重叠，只用一批 RPC 并保留待补轮次', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-overlap-'));
+  let store = createApyxStore({ dir });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const calls: bigint[] = [];
+  let available = false;
+  const run = (head: bigint, scanBudget = 30) => advanceOracleBackfill({
+    head, store, batchSize: 1, maxBatches: 8, scanBudget, pauseMs: 0, stopped: () => false, signal: new AbortController().signal,
+    rpc: { async fetchOracleRoundsBatch(ids) {
+      calls.push(...ids);
+      return ids.filter(n => n !== 9n || available).map(n => ({ roundId: String(n), at: 1_000, cr: 1 }));
+    } },
+  });
+  assert.equal((await run(10n, 5)).complete, false);
+  assert.equal((await run(3n)).complete, true);
+  calls.length = 0;
+  assert.equal((await run(10n)).complete, false);
+  assert.deepEqual(calls, [4n, 9n, 5n]);
+  assert.equal(store.oracleScan('0')?.high, 10n);
+  store.close(); store = createApyxStore({ dir });
+  assert.deepEqual(store.oracleRetries('0', 10n, 8), [9n]);
+  calls.length = 0; available = true;
+  assert.equal((await run(10n)).complete, true);
+  assert.deepEqual(calls, [9n]);
+});
+
 for (const holeCount of [1, 72]) test(`Apyx 600 轮含 ${holeCount} 个连续空洞，重启后仍扫描到第一轮并轮流重试`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-retry-'));
   const base = 1n << 64n;

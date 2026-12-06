@@ -1,8 +1,8 @@
 # 2026-12-07 期权确认框「对手价立即成交」
 
 - 等级：R3（下单路径：新增按对手价 IOC 逐腿开仓的执行方式）
-- 范围：`d9355d45..HEAD`（基线 `v0.199.1`）。`src/options/engine.ts`、`src/options/orders.ts`、`src/service/options.ts`、`web/src/OptionsPage.tsx`、`web/src/options-form.ts`、`web/src/options-types.ts`、`test/options.test.ts`、`test/options-form.test.ts`、`web/browser/m50.test.mjs`、`docs/options.md`。另带一处与主题无关的开发配置：`.claude/launch.json` 增加 `options-ai-preview`，用于在离线替身上做浏览器验证。
-- 回滚版本：`v0.199.1`（`sudo bash install.sh --version v0.199.1`，不改配置与数据库；任务文档多出的 `execution` 字段旧版本忽略）。
+- 范围：`d9355d45..HEAD`（开发基线 `v0.199.1`，合入前变基到 `v0.200.0`）。`src/options/engine.ts`、`src/options/orders.ts`、`src/service/options.ts`、`web/src/OptionsPage.tsx`、`web/src/options-form.ts`、`web/src/options-types.ts`、`test/options.test.ts`、`test/options-form.test.ts`、`web/browser/m50.test.mjs`、`docs/options.md`。另带一处与主题无关的开发配置：`.claude/launch.json` 增加 `options-ai-preview`，用于在离线替身上做浏览器验证。
+- 回滚版本：`v0.200.0`（`sudo bash install.sh --version v0.200.0`，不改配置与数据库；任务文档多出的 `execution` 字段旧版本忽略）。
 - 审查方式：两轮独立子代理（`r3-reviewer`，每轮新开，只给差异范围与待核查重点）。
 
 ## 第一轮（`d9355d45..2f627004`）

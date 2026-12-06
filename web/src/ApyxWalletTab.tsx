@@ -19,6 +19,7 @@ import {
   formatOwnerCalldataPayloadJson,
   formatRawToken,
   guardDraftFromVaultState,
+  insecurePage,
   isZeroEthAddress,
   shortHex,
   TX_STATUS_LABELS,
@@ -38,11 +39,6 @@ export interface ApyxWalletTabProps {
   onRefresh: () => Promise<void>;
   onExpired: () => void;
 }
-
-const isInsecureRemoteHttp = (): boolean =>
-  typeof window !== 'undefined'
-  && window.location.protocol === 'http:'
-  && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
 
 async function copyTextSafe(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -653,8 +649,8 @@ export function ApyxWalletTab({ state, onRefresh, onExpired }: ApyxWalletTabProp
             </button>
           </div>
 
-          {isInsecureRemoteHttp() ? (
-            <Callout tone="warning">当前为非本机明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
+          {typeof window !== 'undefined' && insecurePage(window.location) ? (
+            <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
           ) : null}
 
           {setupMode === 'vault' ? <>

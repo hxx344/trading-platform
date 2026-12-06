@@ -174,7 +174,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - 按代次（`generation`）在共享 `AsterClient`（共用出口 IP 权重预算）上动态创建 `AsterTradingConnector`、按代次拉起/终止 Aster `runUserStream` 与主机账户锁 `holdAccountLocks`。
   - 激活后无需重启立即生效 L205 本地 SQLite 隔离、`native-spread` 反向冲突拦截、`oilSwitchBlockers` 与 `DomainTradeRecovery`。
   - 热更换与移除须在引擎空闲（`stopped`，或零实盘持仓/挂单/对冲/待核对的 `halted`）时执行，经同步原子守卫 `tryBeginDeactivate()` 封闭与并发 `start`/`config` 的竞态。
-  - 录入、更换与移除均推送脱敏的飞书进度通知（仅含首尾脱敏地址，不含任何私钥或 API 密钥）；非 HTTPS 非本机打开页面时表单顶部展示明文风险提醒。
+  - 录入、更换与移除均推送脱敏的飞书进度通知（仅含首尾脱敏地址，不含任何私钥或 API 密钥）；非 HTTPS 且非本机/Tailscale 地址打开页面时表单顶部展示明文风险提醒。
 - **回滚到 `v0.185.1`**：先在页面停止策略；若不想在服务器保留页面录入的私钥文件，在「参数与风控 → 账户与凭据管理」点击「移除账户凭据」后再回退。`v0.185.1` 及更早版本忽略 `aster-wick-credentials.json` 与 `aster-wick-account.json`；使用 `config.json` 托管的不受影响。
 
 ---

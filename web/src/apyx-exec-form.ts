@@ -8,6 +8,7 @@ import {
   APYX_MAX_TIERS,
   APYX_MIN_DISCOUNT_PCT,
 } from '../../src/apyx/exec-types.ts';
+export { insecurePage } from './page-transport.ts';
 
 export type ApyxTab = 'monitor' | 'trade' | 'wallet' | 'history';
 

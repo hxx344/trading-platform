@@ -495,9 +495,8 @@ export const emptySetupForm = (oilAvailable: boolean): AsterWickSetupForm => ({
   binanceApiSecret: '',
 });
 
-/** Plain HTTP on non-loopback host: warn before submitting private keys. */
-export const insecurePage = (location: { protocol: string; hostname: string }): boolean =>
-  location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+/** Plain HTTP on non-loopback/non-Tailscale host: warn before submitting private keys. */
+export { insecurePage } from './page-transport.ts';
 
 /** Format-only validation; errors NEVER echo privateKey, apiKey, or apiSecret. */
 export function asterWickSetupRequest(

@@ -827,6 +827,9 @@ test('HTTP 路由鉴权、双向 MEV 钱包防撞与前端表单纯函数校验'
 
     // Frontend pure helpers
     assert.equal(insecurePage({ protocol: 'http:', hostname: '127.0.0.1' }), false);
+    assert.equal(insecurePage({ protocol: 'http:', hostname: '100.100.10.2' }), false);
+    assert.equal(insecurePage({ protocol: 'http:', hostname: '[fd7a:115c:a1e0::1]' }), false);
+    assert.equal(insecurePage({ protocol: 'http:', hostname: 'wick.tail1234.ts.net' }), false);
     assert.equal(insecurePage({ protocol: 'http:', hostname: '10.0.0.5' }), true);
     assert.equal(insecurePage({ protocol: 'https:', hostname: '10.0.0.5' }), false);
 

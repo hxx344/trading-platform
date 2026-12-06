@@ -173,9 +173,8 @@ export function setupRequest(form: SetupForm): { ok: true; body: { privateKey: s
   return { ok: true, body: { privateKey: `0x${key}`, owner, ...(rpcUrl ? { rpcUrl } : {}) } };
 }
 
-/** 页面经明文 http 打开且不是本机：录入私钥前要提醒。 */
-export const insecurePage = (location: { protocol: string; hostname: string }): boolean =>
-  location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+/** 页面经明文 http 打开且不是本机或 Tailscale：录入私钥前要提醒。 */
+export { insecurePage } from '../page-transport.ts';
 
 export function deployBlocker(setup: MevSetupView): string | null {
   if (!setup.wallet) return setup.rpcError ? '读不到热钱包余额' : '正在读取热钱包余额';

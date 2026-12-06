@@ -107,9 +107,20 @@ test('启用表单：私钥可不带 0x，助记词与短私钥拒绝且报错�
   assert.match(setupRequest({ privateKey: key, owner: OWNER, rpcUrl: 'node.example' }).message, /节点地址/);
 });
 
-test('明文 http 且不是本机时提醒；部署前要有余额；确认文案带热钱包与收款地址；重发间隔与服务端一致', () => {
-  assert.equal(insecurePage({ protocol: 'http:', hostname: '203.0.113.7' }), true);
-  for (const location of [{ protocol: 'https:', hostname: 'tp.example' }, { protocol: 'http:', hostname: 'localhost' }, { protocol: 'http:', hostname: '127.0.0.1' }, { protocol: 'http:', hostname: '[::1]' }]) assert.equal(insecurePage(location), false);
+test('明文 http 且不是本机或 Tailscale 时提醒；部署前要有余额；确认文案带热钱包与收款地址；重发间隔与服务端一致', () => {
+  for (const hostname of ['203.0.113.7', '100.63.255.255', '100.128.0.0', '10.0.0.5', 'node.ts.net.evil.com']) {
+    assert.equal(insecurePage({ protocol: 'http:', hostname }), true, hostname);
+  }
+  for (const location of [
+    { protocol: 'https:', hostname: 'tp.example' },
+    { protocol: 'http:', hostname: 'localhost' },
+    { protocol: 'http:', hostname: '127.0.0.1' },
+    { protocol: 'http:', hostname: '[::1]' },
+    { protocol: 'http:', hostname: '100.64.0.1' },
+    { protocol: 'http:', hostname: '100.127.255.255' },
+    { protocol: 'http:', hostname: '[fd7a:115c:a1e0::1]' },
+    { protocol: 'http:', hostname: 'node.tail1234.ts.net' },
+  ]) assert.equal(insecurePage(location), false);
   const setup = (patch = {}) => ({ stage: 'wallet', managed: false, operator: OPERATOR, owner: OWNER, rpcHost: 'mainnet.base.org', defaultRpc: true, wallet: { eth: 0.012, nonce: 0, checkedAt: 1 }, rpcError: null, deploy: null, error: null, checkedAt: 2, ...patch });
   assert.equal(deployBlocker(setup()), null);
   assert.match(deployBlocker(setup({ wallet: { eth: 0, nonce: 0, checkedAt: 1 } })), /先转入 gas/);

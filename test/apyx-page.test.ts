@@ -21,6 +21,7 @@ import {
   filterActiveVaultOrders,
   formatOwnerCalldataPayloadJson,
   guardDraftFromVaultState,
+  insecurePage,
   liveStartBlocker,
   liveStartConfirmText,
   validateConfigDraft,
@@ -104,6 +105,10 @@ test('apyx-form：解析校验、格式化与区间文案', () => {
   assert.equal(zoneMeta('extreme_dip').tone, 'err');
   assert.equal(zoneMeta('dip_watch').label, '脱锚关注区');
   assert.equal(zoneMeta('normal').tone, 'ok');
+  assert.equal(insecurePage({ protocol: 'http:', hostname: '100.88.1.2' }), false);
+  assert.equal(insecurePage({ protocol: 'http:', hostname: '[fd7a:115c:a1e0::1]' }), false);
+  assert.equal(insecurePage({ protocol: 'http:', hostname: 'srv.tail1234.ts.net' }), false);
+  assert.equal(insecurePage({ protocol: 'http:', hostname: '203.0.113.7' }), true);
 });
 
 test('apyx-form：三组历史图构造、动态断线、价格图严格有序无折返、横轴钳制与冷启动', () => {

@@ -102,8 +102,8 @@ export interface OptionsClient {
   /** One IOC limit in one-way mode; never reduce-only. */
   perpCreate(order: { side: 'Buy' | 'Sell'; qty: string; price: string; link: string }, signal: AbortSignal, beforeSend: () => void): Promise<Row>;
   /** As order(), for the perpetual: null only when the open list and the history were both read to the end and lack it. */
-  perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void): Promise<Row | null>;
-  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[]) => void, progress?: PageProgress): Promise<Row[]>;
+  perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, afterPage?: () => void): Promise<Row | null>;
+  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[], next?: string, unreadableRows?: boolean) => void, progress?: PageProgress): Promise<Row[]>;
 }
 
 export interface OptionsClientOptions { marketClient?: MarketClient; credentials: LiveCredentials; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string }
@@ -183,15 +183,16 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
   }
 
   /** Every page of a listing; a repeated or malformed cursor, a missing identity or too many pages fails the read. */
-  function pages(path: string, params: Record<string, string>, identity: readonly string[], signal: AbortSignal, onPage?: (rows: Row[]) => void, requireEnd = false, progress?: PageProgress): Promise<Row[]> {
+  function pages(path: string, params: Record<string, string>, identity: readonly string[], signal: AbortSignal, onPage?: (rows: Row[], next?: string, unreadableRows?: boolean) => void, requireEnd = false, progress?: PageProgress): Promise<Row[]> {
     return bybitPages(async cursor => {
       const data = await signed('GET', path, { ...params, ...(cursor ? { cursor } : {}) }, signal);
       if ((requireEnd || (onPage && data.category !== undefined)) && data.category !== params.category) throw new VenueError('read-failed', 'Bybit 列表类别缺失或与请求不一致');
       const next = data.nextPageCursor;
-      if (typeof next === 'string' && next.trim() && next.length <= 2000) progress?.discovered(next);
+      const nextCursor = typeof next === 'string' && next.trim() && next.length <= 2000 ? next : '';
+      if (progress && !Array.isArray(data.list)) onPage?.([], nextCursor);
       if ((onPage || requireEnd) && Array.isArray(data.list)) {
         const rows = data.list.filter(isRecord); // Keep identifiable evidence even if another row fails bybitPages.
-        onPage?.(rows);
+        onPage?.(rows, nextCursor, rows.length !== data.list.length);
         if (data.list.length > Number(params.limit) || ((requireEnd || data.list.length === Number(params.limit)) && typeof next !== 'string')
           || (typeof next === 'string' && next !== '' && !next.trim())) throw new VenueError('read-failed', 'Bybit 返回的页大小或分页标记无效');
       }
@@ -205,7 +206,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
   };
 
   // Closed records can leave the open list after a venue restart; absence from both is unknown, never a cancellation.
-  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, requireEnd?: boolean): Promise<Row | null> {
+  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, requireEnd?: boolean, afterPage?: () => void): Promise<Row | null> {
     for (const path of ['/v5/order/realtime', '/v5/order/history']) {
       let count = 0;
       const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
@@ -213,6 +214,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
         for (const row of page) if (category === 'linear' || row.orderLinkId === link) {
           seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '', row);
         }
+        afterPage?.();
         count += page.length;
         if (count > 1 || page.some(row => row.orderLinkId !== link || row.symbol !== symbol || typeof row.orderId !== 'string' || !row.orderId.trim())) {
           throw new VenueError('read-failed', 'Bybit 按关联号查询的订单身份不一致、缺失或重复');
@@ -284,7 +286,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     },
     perpPositions: signal => pages('/v5/position/list', { category: 'linear', symbol: PERP_SYMBOL, limit: '200' }, ['symbol', 'side'], signal, undefined, true),
     perpCreate: ({ side, qty, price, link }, signal, guard) => signed('POST', '/v5/order/create', { category: 'linear', symbol: PERP_SYMBOL, side, orderType: 'Limit', qty, price, timeInForce: 'IOC', orderLinkId: link, positionIdx: 0, reduceOnly: false }, signal, guard),
-    perpOrder: (link, signal, seen) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true),
+    perpOrder: (link, signal, seen, afterPage) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true, afterPage),
     perpExecutions: (link, signal, onPage, progress) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true, progress),
   };
 }

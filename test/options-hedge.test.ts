@@ -723,18 +723,37 @@ test('M50 逐笔证据：畸形部分累计由同号逐笔与修正的部分终�
   await check('partial', '0.3');
 }));
 
-test('M50 逐笔证据：双编号已绑定，缺方向的明确成交仍受实发量约束', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
-  s.fake.perpVisible = true;
-  order.status = 'New';
-  order.cumExecQty = '0';
-  delete fill.side;
-  fill.execQty = '0.6';
-  await check('unknown', '0');
-  await restart();
-  order.status = 'Filled';
-  order.cumExecQty = '0.5';
-  await check('unknown', '0');
-}));
+test('M50 逐笔证据：双编号已绑定的单笔超量，缺列、字段补齐与无关成交对照', async t => {
+  for (const shape of ['缺方向', '缺成交号', '两项都缺', '分两次补齐', '其他合约', '外部订单'] as const) await t.test(shape, () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    s.fake.perpVisible = true;
+    order.status = 'New';
+    order.cumExecQty = '0';
+    const record = { ...fill, execQty: '0.6' } as typeof fill;
+    if (shape === '缺方向' || shape === '两项都缺' || shape === '分两次补齐') delete record.side;
+    if (shape === '缺成交号' || shape === '两项都缺') delete record.execId;
+    if (shape === '分两次补齐') delete record.execQty;
+    if (shape === '其他合约') Object.assign(record, { symbol: 'ETHUSDT', orderId: 'external', execId: 'eth' });
+    if (shape === '外部订单') Object.assign(record, { orderLinkId: undefined, orderId: 'external', execId: 'other' });
+    const original = s.fake.fetch;
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      return ok({ category: 'linear', list: [record, record], nextPageCursor: '' });
+    };
+    await check('unknown', '0');
+    if (shape === '分两次补齐') {
+      await restart();
+      record.execQty = '0.6';
+      await check('unknown', '0');
+    }
+    await restart();
+    s.fake.fetch = original;
+    order.status = 'Filled';
+    order.cumExecQty = '0.5';
+    if (shape === '其他合约' || shape === '外部订单') await check('filled', '0.5');
+    else await check('unknown', '0');
+  }));
+});
 
 test('M50 逐笔证据：关联号吻合但成交反向且没给订单号，此后连续空读仍须核对', () => replayRecovery(async ({ s, fill, restart, check }) => {
   fill.side = 'Buy';
@@ -761,6 +780,141 @@ test('M50 逐笔证据：同一成交编号换关联号并缺交易所订单号�
   order.status = 'Cancelled';
   order.cumExecQty = '0.3';
   await check('unknown', '0.3');
+}));
+
+test('M50 逐笔证据：已绑定订单的明确数量保留在缺方向的两种回报中', async t => {
+  for (const source of ['匿名成交', '委托累计'] as const) await t.test(source, () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    s.fake.perpVisible = true;
+    s.fake.executions = [];
+    order.status = 'New';
+    order.cumExecQty = '0';
+    await check('unknown', '0');
+    if (source === '匿名成交') s.fake.executions.push({ ...fill, execQty: '0.6', execId: undefined, side: undefined });
+    else {
+      order.status = 'PartiallyFilled';
+      order.cumExecQty = '0.4';
+      Reflect.deleteProperty(order, 'side');
+    }
+    await check('unknown', source === '匿名成交' ? '0' : '0.4');
+    await restart();
+    s.fake.executions = [{ ...fill, execQty: '0.2' }];
+    order.side = 'Sell';
+    order.status = source === '匿名成交' ? 'Filled' : 'Cancelled';
+    order.cumExecQty = source === '匿名成交' ? '0.5' : '0.2';
+    await check('unknown', source === '匿名成交' ? '0' : '0.4');
+  }));
+});
+
+test('M50 逐笔证据：明确外单自身成交数量冲突，两种绑定次序都与本单隔离', async t => {
+  for (const boundFirst of [true, false]) await t.test(boundFirst ? '本单先绑定' : '外单先出现', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const original = s.fake.fetch;
+    s.fake.perpVisible = boundFirst;
+    order.status = 'New';
+    order.cumExecQty = '0';
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      const foreign = { ...fill, orderLinkId: undefined, orderId: 'external', execId: 'external-fill' };
+      return ok({ category: 'linear', list: [{ ...foreign, execQty: '0.2' }, { ...foreign, execQty: '0.25' }], nextPageCursor: '' });
+    };
+    await check('unknown', '0');
+    await restart();
+    s.fake.fetch = original;
+    s.fake.perpVisible = true;
+    order.status = 'Filled';
+    order.cumExecQty = '0.5';
+    await check('filled', '0.5');
+  }));
+});
+
+test('M50 逐笔证据：同页成交和游标首次写入失败后一起恢复', () => replayRecovery(async ({ s, hedge, order, fill, restart, check }) => {
+  const original = s.fake.fetch, save = s.store.save.bind(s.store);
+  let failOnce = true, recovered = false;
+  s.store.save = (state, write) => {
+    if (failOnce && hedge.reconciliation?.cursors?.includes('tail')) { failOnce = false; throw new Error('模拟保存游标暂时失败'); }
+    save(state, write);
+  };
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    if (url.searchParams.get('cursor') === 'tail') return ok({ category: 'linear', list: [{ ...fill, execId: 'B', execQty: '0.3' }], nextPageCursor: '' });
+    return ok({ category: 'linear', list: recovered ? [] : [{ ...fill, execQty: '0.2' }], nextPageCursor: recovered ? '' : 'tail' });
+  };
+  await check('unknown', '0.2');
+  assert.equal(failOnce, false);
+  await restart();
+  recovered = true;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.3';
+  await check('unknown', '0.5');
+}));
+
+test('M50 逐笔证据：101 个有限页跨重启续查，暂时损坏的首页也给旧尾页留预算', async t => {
+  for (const badAfterRestart of [false, true]) await t.test(badAfterRestart ? '恢复时首页损坏' : '有限分页', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const original = s.fake.fetch;
+    let badHead = false, tailRequests = 0, reads = 0;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.101';
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      const page = Number(url.searchParams.get('cursor')?.slice(1) ?? 0);
+      reads++;
+      if (page === 100) tailRequests++;
+      const list = badHead && page === 0 ? [{ orderId: 'other', symbol: 'ETHUSDT' }] : [{ ...fill, execId: 'fill-' + page, execQty: '0.001' }];
+      return ok({ category: 'linear', list, nextPageCursor: page < 100 ? 'p' + (page + 1) : '' });
+    };
+    await check('unknown', '0.101');
+    assert.deepEqual([reads, tailRequests], [100, 0]);
+    await restart();
+    reads = 0;
+    badHead = badAfterRestart;
+    if (badHead) {
+      await check('unknown', '0.101');
+      assert.equal(tailRequests, 1, '首页坏掉时仍会补查已经发现的旧尾');
+      assert.ok(reads <= 100);
+      await restart();
+      badHead = false;
+      reads = 0;
+    }
+    await check('partial', '0.101');
+    assert.ok(tailRequests >= 1 && reads <= 100);
+  }));
+});
+
+test('M50 逐笔证据：无成交编号的同一行只抬高单笔下限', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  s.fake.perpVisible = true;
+  order.status = 'New';
+  order.cumExecQty = '0';
+  const row = { ...fill, execId: undefined, side: undefined, execQty: '0.3' };
+  s.fake.executions = [row, { ...row }];
+  await check('unknown', '0.3');
+  await restart();
+  order.status = 'Filled';
+  order.cumExecQty = '0.5';
+  await check('filled', '0.5');
+}));
+
+test('M50 逐笔证据：循环游标跨重启保留未决，尾页修正后结清', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  const original = s.fake.fetch;
+  let fixed = false;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.2';
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    const cursor = url.searchParams.get('cursor') ?? '';
+    const nextPageCursor = cursor === 'one' ? 'two' : cursor === 'two' && fixed ? '' : 'one';
+    return ok({ category: 'linear', list: [{ ...fill, execQty: '0.2' }], nextPageCursor });
+  };
+  await check('unknown', '0.2');
+  await restart();
+  await check('unknown', '0.2');
+  fixed = true;
+  await check('partial', '0.2');
 }));
 
 test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {

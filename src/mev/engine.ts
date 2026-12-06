@@ -97,8 +97,8 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let live = false, liveSince: number | null = null, haltReason = store.readState<string>('revertHalt'), sendRejects = 0;
   let liveCommand = 0;
   let sessionStartRow = 0;
-  /** 白名单每改一次加一：在途的目录刷新据此知道自己读的名单已经过时。 */
-  let tokenGeneration = 0;
+  /** 白名单变化或目录深度下调后，丢弃在途的旧发现结果。 */
+  let directoryGeneration = 0;
   let head: { number: number; hash: string; timestamp: number; baseFee: bigint; seenAt: number } | null = null;
   let account: ChainAccount | null = null;
   let lagging = false, lastError: string | null = null, lastOkAt = 0;
@@ -281,7 +281,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
 
   async function refreshDirectory(): Promise<void> {
     const at = now();
-    let generation = tokenGeneration;
+    let generation = directoryGeneration;
     try {
       const pending = seedPending();
       if (pending.length) {
@@ -296,10 +296,10 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
         markSeeded(pending);
       }
       // 补入的代币已在名单里，下面的查询按它查：从这里起算名单有没有再变。
-      generation = tokenGeneration;
+      generation = directoryGeneration;
       const found = await discoverPools(directoryRpc, store.tokens().map(token => token.address));
       const kept = await deepestPools(found);
-      if (generation === tokenGeneration) {
+      if (generation === directoryGeneration) {
         store.replacePools(kept, at);
         pools = kept;
         directoryError = null;
@@ -313,8 +313,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     rebuildCycles();
     updatePoolStates(states);
     directoryAt = now();
-    // 刷新期间白名单变过：这份目录是按旧名单查的，下一轮重查。
-    directoryStale = generation !== tokenGeneration;
+    directoryStale = generation !== directoryGeneration;
   }
 
   /** 未结清交易按最坏情况预留的费用：同一个 nonce 上只可能有一笔上链，取其中最大的。 */
@@ -567,6 +566,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       const next = parseSettings(requireBody(body).settings);
       persist('settings', next);
       if ((Object.keys(next) as (keyof Settings)[]).some(key => next[key] !== settings[key])) {
+        if (next.minDepthUsd < settings.minDepthUsd) { directoryGeneration++; directoryStale = true; }
         settings = next;
         cooldownUntil.clear();
         updatePoolStates(states);
@@ -630,7 +630,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
         store.putToken(token, now());
       } else throw new MevError(400, 'invalid_action', 'action 须为 add 或 remove');
       // 移出立即生效：内存里的目录与环路当场按新名单过滤，不等目录刷新成功。加入的代币等下一次刷新查到池子。
-      tokenGeneration++;
+      directoryGeneration++;
       directoryStale = true;
       if (action === 'remove') { pools = allowedPools(pools); rebuildCycles(); updatePoolStates(states); }
       return { tokens: store.tokens() };

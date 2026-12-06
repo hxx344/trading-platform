@@ -161,6 +161,26 @@ export function openDomainRequestJournal(db: DatabaseSync) {
 
   return {
     run,
+    /** A reducing command already happened. Persist its original evidence without dispatching the command again. */
+    recoverAcceptance(id: string, operation: string, owner: string, intent: unknown, receipt: TradeRequestReceipt, value: unknown): void {
+      const statements = ledger ??= prepareJournal(db);
+      const fingerprint = digest(intent);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = statements.read(id);
+        if (row) assertScope(row, operation, owner, fingerprint);
+        const existing = decision(row);
+        if (existing) {
+          if (!('receipt' in existing) || existing.receipt.reference.kind !== receipt.reference.kind || existing.receipt.reference.id !== receipt.reference.id) {
+            throw new Error('交易回执的业务引用已变化');
+          }
+        } else {
+          if (!row && !statements.insert.run(id, operation, owner, fingerprint).changes) throw new Error('交易请求编号未能登记');
+          if (!statements.save(id, { receipt, value }).changes) throw new Error('交易回执未能保存');
+        }
+        db.exec('COMMIT');
+      } catch (cause) { db.exec('ROLLBACK'); throw cause; }
+    },
     // A native transaction may provide its own binding when this ledger cannot record a reducing action.
     assertScopeIfKnown(request: DomainRequest, operation: string, intent: unknown): void {
       let row: Stored | undefined;

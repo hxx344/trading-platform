@@ -166,6 +166,8 @@ async function run(size: keyof typeof sizes, injectedDelay: number, lockStopJour
     assert.ok(liveSession);
     const stopId = randomUUID();
     let stopMs = NaN;
+    const readStop = () => store.requests.status('live-stop', stopId, subject);
+    let stopReceipt: ReturnType<typeof readStop>['state'] | undefined;
     nextBatch = async () => {
       const blocker = lockStopJournal ? new DatabaseSync(database) : null;
       try {
@@ -175,23 +177,26 @@ async function run(size: keyof typeof sizes, injectedDelay: number, lockStopJour
           const reply = await service.views.stop({ requestId: stopId, liveSession }, subject);
           stopMs = performance.now() - posted;
           assert.deepEqual(reply, { mode: 'observe' });
+          // 另一条连接在锁释放之前读原号，恢复速度不会改变锁内结果。
+          stopReceipt = readStop().state;
+          assert.equal(stopReceipt, lockStopJournal ? 'unknown' : 'accepted');
         });
         await Promise.all([stop, pause(100)]);
       } finally { blocker?.close(); }
     };
     await sample('stop-during-read', tick);
     assert.equal(engine!.isLive(), false); assert.equal(signs, 0);
-    // 用另一个 SQLite 连接按原编号复核。写锁负例走正式的无回执降级，停止仍须生效。
-    const receipt = store.requests.status('live-stop', stopId, subject);
-    assert.equal(receipt.state, lockStopJournal ? 'unknown' : 'accepted');
-    if (receipt.state === 'accepted') assert.deepEqual(receipt.receipt.reference, { kind: 'mev-live-session', id: liveSession });
+    let receipt = readStop();
+    for (let i = 0; i < 150 && receipt.state === 'unknown'; i++) { await pause(20); receipt = readStop(); }
+    assert.equal(receipt.state, 'accepted');
+    assert.deepEqual(receipt.receipt.reference, { kind: 'mev-live-session', id: liveSession });
     assert.ok(Number.isFinite(stopMs));
     // 停止应在当前区块的发送窗口内生效；单次页面写请求还有 15 秒超时。
     if (stopMs > SEND_WINDOW_MS) violations.push('stop-ack');
     console.log(JSON.stringify({ size, tokens: tokens.length, pools: poolCount, cycles: cycles.length,
       node: process.version, os: process.platform + ' ' + release(), cpu: cpus()[0].model,
       budgets: { directoryMs: MAX_HEAD_LAG_SEC * 1_000, blockMs: SEND_WINDOW_MS, stopMs: SEND_WINDOW_MS, loopP99Ms: SEND_WINDOW_MS / 2, rssMiB: 512 },
-      stopMs: round(stopMs), stopReceipt: receipt.state, lockStopJournal, signCalls: signs, injectedDelay, violations, rows }));
+      stopMs: round(stopMs), stopReceipt, recoveredReceipt: receipt.state, lockStopJournal, signCalls: signs, injectedDelay, violations, rows }));
     if (violations.length) process.exitCode = 2;
   } finally {
     ended = true; service.shutdown(); resumeLoop();

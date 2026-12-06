@@ -1,12 +1,13 @@
 // MEV 套利模块接进执行服务（docs/mev.md）。模块总是加载：热钱包、收款地址与节点由页面录入（存数据目录的
 // mev-wallet.json，执行合约由热钱包自己部署，见 src/mev/setup.ts），或沿用运维文件里的 `mev`（--set-mev 写入，
-// 此时页面不能改）。模块只写自己的 mev.sqlite 与 mev-wallet.json，打不开库或节点不通都不影响执行服务本身；
+// 此时页面不能改）。模块自行保存交易库、停止补记和页面钱包，打不开库或节点不通都不影响执行服务本身；
 // 引擎启动后是观察模式，实盘只能从页面开始，重启后回到观察模式。
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { UUID, text } from '../contracts.ts';
 import { domainRequest, openDomainRequestJournal, preflightRefusal, type DomainRequestEditor } from './domain-request-journal.ts';
+import { mevStopReceipts } from './mev-stop-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { BASE_CHAIN_ID } from '../mev/chain.ts';
 import { AbiReader, addressOf, quantity, selector } from '../mev/codec.ts';
@@ -473,25 +474,24 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
 
   const refusal = (error: unknown) => error instanceof MevError ? preflightRefusal(error.status, error.code, error.message) : undefined;
   const receiptFailure = (cause: unknown) => hooks.log(`mev: 停止实盘回执未能保存：${errorText(cause)}`);
+  const stopReceipts = mevStopReceipts(requestFile, now, receiptFailure);
   const views: MevViews = {
     state,
     settings: body => current().views.settings(body),
     start(body, subject) {
+      if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const running = current(), seen = record(body), request = domainRequest(seen.requestId, subject);
       if (!request) return running.views.start(body);
+      stopReceipts.assertNotDeferredStop(request);
       return running.requests.run(request, 'live-start', [seen.confirm, seen.fault ?? null, seen.haltReason ?? null], editor =>
         running.views.start(body, (id, at) => editor!.record({ kind: 'mev-live-session', id }, { mode: 'live' }, at)), { refusal });
     },
     stop(body, subject) {
+      if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const running = current(), seen = record(body), request = domainRequest(seen.requestId, subject);
       if (!request) return running.views.stop();
       const id = text(seen.liveSession, '实盘会话编号', UUID);
-      return running.requests.run(request, 'live-stop', [id], editor => {
-        const result = running.views.stop(id);
-        try { editor?.record({ kind: 'mev-live-session', id }, result, now()); }
-        catch (cause) { receiptFailure(cause); }
-        return result;
-      }, { allowWithoutReceipt: true, onStorageError: receiptFailure, refusal });
+      return stopReceipts.stop(request, id, running.requests, () => running.views.stop(id), refusal);
     },
     tradeRequestStatus(operation, requestId, subject) {
       const requests = engine?.requests ?? deploymentRequests;
@@ -531,8 +531,10 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       return state();
     },
     deploy(body, subject) {
+      if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const seen = record(body), request = domainRequest(seen.requestId, subject);
       if (!request) return deploy(body);
+      stopReceipts.assertNotDeferredStop(request);
       return requestStore().run(request, 'deploy', [seen.confirm], editor => deploy(body, editor, request.requestId), { replay: state, refusal });
     },
     reset(body) {
@@ -577,7 +579,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       return wallet ? addressOf(wallet.privateKey) : null;
     },
     /** 停服：不再签名与发送，中止在途的节点请求。已发出的交易留在库里，下次启动按回执、nonce 与区块号核对。 */
-    shutdown(): void { shut = true; engine?.quiesce(); abort.abort(); requestDb?.close(); requestDb = undefined; deploymentRequests = undefined; },
+    shutdown(): void { shut = true; engine?.quiesce(); abort.abort(); stopReceipts.close(); requestDb?.close(); requestDb = undefined; deploymentRequests = undefined; },
     async loop(context: LoopContext): Promise<void> {
       try {
         while (!context.stopped() && !shut) {
@@ -594,7 +596,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
           if (!identity()) await poll();
           if (at === generation) await context.pause(identity() ? 5_000 : options.pollMs ?? SETUP_POLL_MS);
         }
-      } finally { shut = true; engine?.quiesce(); engine = null; abort.abort(); if (!error) error = '服务正在停止'; }
+      } finally { shut = true; engine?.quiesce(); engine = null; abort.abort(); stopReceipts.close(); if (!error) error = '服务正在停止'; }
     },
   };
 }

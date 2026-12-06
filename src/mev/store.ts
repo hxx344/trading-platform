@@ -2,6 +2,7 @@
 // 只有本模块写。丢掉这个文件丢的是记录与白名单；链上已发出的交易不受影响，但未结清的交易会失去台账，
 // 所以交易在发送之前先写进这里。
 import { DatabaseSync } from 'node:sqlite';
+import type { FinalityCursor } from '../chain-finality.ts';
 import type { Pool } from './pools.ts';
 import type { TokenInfo } from './chain.ts';
 import { utcDayStart } from './risk.ts';
@@ -126,6 +127,14 @@ export function openMevStore(file: string) {
             AND (r.reported<r.revision OR NOT EXISTS (SELECT 1 FROM state WHERE key='summaryDay'));
         COMMIT;`);
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('transactions') WHERE name='ancestor_hash'").get()) {
+      db.exec('BEGIN IMMEDIATE; ALTER TABLE transactions ADD COLUMN ancestor_hash TEXT; ALTER TABLE transactions ADD COLUMN ancestor_progress TEXT; COMMIT;');
+    }
+    // 上次按高度结清（包括降级期间写的记录）的交易须重新核验。保留曾计入的日报，原结果一致时不重复更正。
+    db.exec(`BEGIN IMMEDIATE;
+      INSERT OR IGNORE INTO legacy_report_entries(hash) SELECT hash FROM transactions WHERE receipt_final=1 AND ancestor_hash IS NOT block_hash;
+      UPDATE transactions SET receipt_final=0 WHERE receipt_final=1 AND ancestor_hash IS NOT block_hash;
+      COMMIT;`);
     db.exec(`CREATE INDEX IF NOT EXISTS transactions_nonce ON transactions(nonce,created_at);
       CREATE INDEX IF NOT EXISTS transactions_unverified ON transactions(nonce,created_at) WHERE receipt_final=0 AND status IN ('success','reverted');`);
     // v0.133 的程序也通过 state 的 upsert 换钱包。让这笔写入与旧账户最后一行、熔断重置一起提交，独立于系统时间。
@@ -224,23 +233,27 @@ export function openMevStore(file: string) {
   const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
     VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?)`);
   const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ? WHERE hash = ?');
-  const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, receipt_final=0, fee_wei = ?, error = ?, missing_checks = 0, next_receipt_check_at=0 WHERE hash = ?");
-  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, profit = NULL, missing_checks = 0, next_receipt_check_at=0, error = '回执已脱离规范链，按原交易重新核对'";
+  const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, receipt_final=0, ancestor_hash=NULL, fee_wei = ?, error = ?, missing_checks = ?, next_receipt_check_at=? WHERE hash = ?");
+  const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, ancestor_hash=NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, profit = NULL, missing_checks = 0, next_receipt_check_at=0, error = '回执已脱离规范链，按原交易重新核对'";
   const forgetReceipt = db.prepare(`UPDATE transactions SET ${resetFields} WHERE hash = ?`);
   const walletScope = 'created_at >= $since AND rowid > $walletRow';
-  const recoverLost = db.prepare(`UPDATE transactions SET status='unknown', settled_at=NULL, missing_checks=MAX(1,missing_checks), next_receipt_check_at=0,
+  const recoverLost = db.prepare(`UPDATE transactions SET status='unknown', settled_at=NULL, block=NULL, block_hash=NULL, ancestor_hash=NULL, missing_checks=MAX(1,missing_checks), next_receipt_check_at=0,
     error='旧版未取得占号交易，按原哈希重新核对'
-    WHERE status='lost' AND error='该 nonce 已被占用，但查不到本模块这笔交易的回执' AND ${walletScope}`);
+    WHERE status='lost' AND (error='该 nonce 已被占用，但查不到本模块这笔交易的回执' OR (block_hash IS NOT NULL AND ancestor_hash IS NOT block_hash)) AND ${walletScope}`);
   const legacyNonces = `SELECT DISTINCT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope} ORDER BY nonce DESC LIMIT 8`;
   const legacyGroups = db.prepare(`SELECT * FROM transactions WHERE ${walletScope} AND nonce IN (${legacyNonces}) AND status IN ('success','reverted','replaced') ORDER BY nonce,created_at`);
   const hasLegacy = db.prepare(`SELECT 1 FROM (${legacyNonces}) LIMIT 1`);
-  const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, receipt_status=status, receipt_final=1, settled_at=? WHERE hash=?');
+  const identifyLegacy = db.prepare('UPDATE transactions SET block_hash=?, ancestor_hash=?, ancestor_progress=NULL, receipt_status=status, receipt_final=1, settled_at=? WHERE hash=?');
   const forgetLegacyReport = db.prepare('DELETE FROM legacy_report_entries WHERE hash=?');
   const orderedOutcomes = db.prepare("SELECT nonce,status FROM transactions WHERE status IN ('success','reverted') AND receipt_final=1 AND nonce > ? AND created_at >= ? AND rowid > ? ORDER BY nonce");
-  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, receipt_status = ?, receipt_final=?, fee_wei = ?, profit = ?, error = ?, missing_checks=0, next_receipt_check_at=0 WHERE hash = ? RETURNING nonce');
+  const settleTx = db.prepare('UPDATE transactions SET status = ?, settled_at = ?, block = ?, block_hash = ?, ancestor_hash=?, ancestor_progress=NULL, receipt_status = ?, receipt_final=?, fee_wei = ?, profit = ?, error = ?, missing_checks=0, next_receipt_check_at=0 WHERE hash = ? RETURNING nonce');
   const setMissing = db.prepare(`UPDATE transactions SET missing_checks=?, next_receipt_check_at=?,
     status=CASE WHEN receipt_status IS NULL THEN 'unknown' ELSE status END, error=? WHERE hash=?`);
-  const knownHash = db.prepare(`SELECT nonce, status, (${walletScope}) AS current_wallet FROM transactions WHERE hash=$hash`);
+  const knownHash = db.prepare(`SELECT *, (${walletScope}) AS current_wallet FROM transactions WHERE hash=$hash`);
+  const readProof = db.prepare('SELECT ancestor_progress FROM transactions WHERE hash=?');
+  const saveProof = db.prepare('UPDATE transactions SET ancestor_progress=? WHERE hash=?');
+  const legacyCosts = db.prepare(`SELECT nonce,worst_cost,fee_wei FROM transactions WHERE ${walletScope} AND status IN ('success','reverted','replaced')
+    AND nonce IN (SELECT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope})`);
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
   const recentTxs = db.prepare('SELECT * FROM transactions ORDER BY created_at DESC LIMIT ?');
   const settledSince = db.prepare(`SELECT fee_wei, profit, start, status FROM transactions WHERE settled_at >= $from AND settled_at < $until
@@ -249,7 +262,7 @@ export function openMevStore(file: string) {
   const unreported = db.prepare('SELECT day,revision,reported FROM daily_reports WHERE day < ? AND reported < revision ORDER BY day LIMIT 8');
   const markReported = db.prepare('UPDATE daily_reports SET reported=? WHERE day=? AND revision=?');
   const maxMined = db.prepare(`SELECT MAX(nonce) AS n FROM transactions WHERE
-    (status IN ('success', 'reverted') OR (status='lost' AND block IS NOT NULL AND block_hash IS NOT NULL)) AND ${walletScope}`);
+    (status IN ('success', 'reverted') OR (status IN ('lost','replaced') AND block IS NOT NULL AND ancestor_hash=block_hash)) AND ${walletScope}`);
   const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
   const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
   const lastTxRowStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions');
@@ -346,8 +359,8 @@ export function openMevStore(file: string) {
       bumpTx();
     },
     setTxStatus(hash: string, status: TxStatus, error: string | null = null): void { setStatus.run(status, error, hash); bumpTx(); },
-    observeReceipt(hash: string, block: number, blockHash: string, status: ReceiptStatus, feeWei: bigint | null, reason: string): void {
-      observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, hash);
+    observeReceipt(hash: string, block: number, blockHash: string, status: ReceiptStatus, feeWei: bigint | null, reason: string, checks = 0, nextAt = 0): void {
+      observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, checks, nextAt, hash);
       bumpTx();
     },
     forgetReceipt(hash: string): void { forgetReceipt.run(hash); bumpTx(); },
@@ -368,7 +381,7 @@ export function openMevStore(file: string) {
       return checking;
     },
     identifyLegacy(hash: string, canonicalHash: string, at: number): void {
-      identifyLegacy.run(canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null; bumpTx();
+      identifyLegacy.run(canonicalHash, canonicalHash, at, hash); forgetLegacyReport.run(hash); reverts = null; bumpTx();
     },
     reopenLegacy(tx: StoredTx): void {
       if ((tx.status === 'success' || tx.status === 'reverted') && tx.settledAt !== null) changedDay.run(utcDayStart(tx.settledAt));
@@ -383,7 +396,7 @@ export function openMevStore(file: string) {
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
       const receipt = status === 'success' || status === 'reverted' ? status : null;
       const final = Boolean(receipt && detail.blockHash && detail.block != null && detail.feeWei != null);
-      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, receipt, Number(final), detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
+      const row = settleTx.get(status, at, detail.block ?? null, detail.blockHash ?? null, detail.blockHash ?? null, receipt, Number(final), detail.feeWei?.toString() ?? null, detail.profit?.toString() ?? null, detail.error ?? null, hash);
       if (row && reverts && Number(row.nonce) <= reverts.nonce) reverts = null;
       if (status === 'success' || status === 'reverted') changedDay.run(utcDayStart(at));
       bumpTx();
@@ -391,14 +404,27 @@ export function openMevStore(file: string) {
     dueReports(today: number) { return unreported.all(today) as { day: number; revision: number; reported: number }[]; },
     reportSent(day: number, revision: number) { markReported.run(revision, day, revision); },
     recoverUnprovenLosses(): void { if (recoverLost.run(wallet()).changes) bumpTx(); },
-    resumeKnownOccupant(hash: string, nonce: number): boolean {
+    knownOccupant(hash: string, nonce: number) {
       const row = knownHash.get({ ...wallet(), hash });
-      if (row?.current_wallet && row.nonce === nonce && (row.status === 'replaced' || row.status === 'lost')) {
-        forgetReceipt.run(hash);
-        setMissing.run(1, 0, '最终区块已含原哈希，等待原交易的回执', hash);
-        bumpTx();
-      }
-      return Boolean(row);
+      if (row && row.nonce !== nonce) throw new TypeError('占号交易与台账 nonce 不符');
+      return row ? { tx: txOf(row), current: Boolean(row.current_wallet),
+        finalReceipt: row.receipt_final === 1 && row.ancestor_hash === row.block_hash && row.receipt_status === row.status } : null;
+    },
+    resumeOccupant(hash: string): void {
+      forgetReceipt.run(hash);
+      setMissing.run(1, 0, '最终区块已含原哈希，等待原交易的回执', hash);
+      bumpTx();
+    },
+    proofProgress(hash: string): FinalityCursor & { at?: number } {
+      const value = readProof.get(hash)?.ancestor_progress;
+      return typeof value === 'string' ? JSON.parse(value) : {};
+    },
+    saveProofProgress(hash: string, progress: FinalityCursor & { at: number }): void {
+      saveProof.run(JSON.stringify(progress), hash);
+    },
+    legacyReservations() {
+      const scope = wallet();
+      return hasLegacy.get(scope) ? legacyCosts.all(scope).map(row => ({ nonce: Number(row.nonce), worstCostWei: big(row.worst_cost), feeWei: optionalBig(row.fee_wei) })) : [];
     },
     waitForReceipt(hash: string, checks: number, nextAt: number, reason: string): void { setMissing.run(checks, nextAt, reason, hash); bumpTx(); },
     openTxs(): StoredTx[] {

@@ -517,7 +517,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
         cachedTodayView = {
           dayStart: day, txVer: vers.tx, oppVer: vers.opp, tokenVer: vers.token, poolStateVer, budgetEth: settings.dailyGasBudgetEth,
           value: {
-            gasSpentEth: weiToEth(today.feeWei), reservedEth: weiToEth(reservedWei(open)), budgetEth: settings.dailyGasBudgetEth, success: today.success, reverted: today.reverted,
+            gasSpentEth: weiToEth(today.feeWei), reservedEth: weiToEth(reservedWei([...open, ...store.legacyReservations()])), budgetEth: settings.dailyGasBudgetEth, success: today.success, reverted: today.reverted,
             profits: [...today.profits].map(([address, value]) => ({ symbol: tokens.get(address)?.symbol ?? address, amount: amount(value, address), usd: usd(value, address) })),
             observed: store.opportunityStats(day),
           },

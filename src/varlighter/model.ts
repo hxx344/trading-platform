@@ -441,6 +441,8 @@ export interface Spread {
 }
 /** 基线只用到的样本字段：时刻、时段与两腿一档。 */
 export type BaselinePoint = Pick<Sample, 't' | 'regime' | 'ratio' | 'aBid0' | 'aAsk0' | 'bBid0' | 'bAsk0'>;
+/** 分时段的推荐统计只使用两腿一档与两个金额档的公开买卖价。 */
+export type PriceSample = BaselinePoint & Pick<Sample, 'aBid1k' | 'aAsk1k' | 'bBid1k' | 'bAsk1k' | 'aBid100k' | 'aAsk100k' | 'bBid100k' | 'bAsk100k'>;
 export const midBasis = (sample: Pick<Sample, 'ratio' | 'aBid0' | 'aAsk0' | 'bBid0' | 'bAsk0'>): number => {
   const bMid = sample.ratio * ((sample.bBid0 + sample.bAsk0) / 2);
   return ((sample.aBid0 + sample.aAsk0) / 2 / bMid - 1) * 10_000;
@@ -457,7 +459,7 @@ export type VarPriceSource = 'token' | PublicPriceSource;
 
 type BookSide = 'Bid' | 'Ask';
 /** 将对齐时刻该侧的 VWAP 冲击平移到选用的一档。 */
-function quoteAtTop(sample: Sample, side: Side, bookSide: BookSide, bucket: Bucket, top: number): number | null {
+function quoteAtTop(sample: PriceSample, side: Side, bookSide: BookSide, bucket: Bucket, top: number): number | null {
   const price = sample[`${side}${bookSide}${bucket}`];
   if (price == null) return null;
   const aligned = sample[`${side}${bookSide}0`];
@@ -465,7 +467,7 @@ function quoteAtTop(sample: Sample, side: Side, bookSide: BookSide, bucket: Buck
   return filled > 0 && Number.isFinite(filled) ? filled : null;
 }
 
-function publicLeg(sample: Sample, side: Side, bucket: SizeBucket, bid: number, ask: number): (LegPrice & { bucket: Bucket }) | null {
+function publicLeg(sample: PriceSample, side: Side, bucket: SizeBucket, bid: number, ask: number): (LegPrice & { bucket: Bucket }) | null {
   let used: Bucket = bucket;
   if (sample[`${side}Bid${used}`] == null || sample[`${side}Ask${used}`] == null) {
     if (bucket === '100k') return null;
@@ -477,7 +479,7 @@ function publicLeg(sample: Sample, side: Side, bucket: SizeBucket, bid: number, 
 }
 
 /** 指定公共档位的可成交价差。开仓信号只看对齐样本，大档缺价时不能用小档发现信号。 */
-export function spreadOf(sample: Sample, bucket: SizeBucket): Spread | null {
+export function spreadOf(sample: PriceSample, bucket: SizeBucket): Spread | null {
   const a = publicLeg(sample, 'a', bucket, sample.aBid0, sample.aAsk0);
   const b = publicLeg(sample, 'b', bucket, sample.bBid0, sample.bAsk0);
   return a && b ? combineSpread(a, b, sample.ratio) : null;

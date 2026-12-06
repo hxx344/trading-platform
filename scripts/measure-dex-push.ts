@@ -73,8 +73,8 @@ try {
         rules: { exitBps: 0, stopBps: 200, maxHoldMinutes: 1_440 } } });
   }
   let clock = startAt, scanCount = 0, scanMs = 0, stall = 0, sends = 0;
-  const sockets = new Map<string, Socket>(), read = store.samplesSpaced;
-  store.samplesSpaced = (...args) => {
+  const sockets = new Map<string, Socket>(), read = store.liveRecommendationSamples;
+  store.liveRecommendationSamples = (...args) => {
     const t = performance.now();
     if (stall) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stall); stall = 0; }
     const rows = read(...args);

@@ -12,7 +12,8 @@ import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
 import type { OptionsClient, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
-import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeExecutionPages, hedgeOpen, hedgePrice, hedgeSide, hedgeText, parsePerpInstrument, perpHeld, perpOrderEvidence, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type HedgeEvidence, type PerpInstrument, type PlanHedge } from './hedge.ts';
+import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeHedge, validHedgeRatio, type Hedge, type PerpInstrument, type PlanHedge } from './hedge.ts';
+import { observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence } from './hedge-evidence.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
@@ -287,9 +288,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
   // A perpetual order that may have left is only read back; without a recorded send, the previous process could have sent until now.
   for (const task of Object.values(state.tasks)) if (task.hedge && hedgeOpen(task.hedge)) {
-    // Before structured evidence, a nonempty execution lookup only left this message.
-    if ((!task.hedge.evidence && task.hedge.message === 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对')
-      || (task.hedge.evidence === 'execution' && isZero(task.hedge.filledQty))) task.hedge.evidence = 'unquantified';
+    task.hedge.reconciliation = restoreHedgeEvidence(task.hedge);
+    if (task.hedge.reconciliation.unattributedFill && task.hedge.evidence !== 'conflict') task.hedge.evidence = 'unquantified';
     Object.assign(task.hedge, { status: 'unknown', lastPossibleSendAt: task.hedge.lastPossibleSendAt ?? now() });
     restarted = true;
   }
@@ -1646,6 +1646,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   function touchHedge(task: Task, patch: Partial<Hedge>): void { Object.assign(task.hedge!, patch, { updatedAt: now() }); save(); }
 
+  function finishHedge(task: Task, patch: Partial<Hedge>): void {
+    const previous = { ...task.hedge! };
+    try { touchHedge(task, patch); }
+    catch (error) { Object.assign(task.hedge!, previous); throw error; }
+  }
+
   /**
    * After the option leg ended: the perpetual for the quantity that filled, less the same-direction position held now.
    * The intent is saved before the one IOC is sent; a refusal or a request that never left ends it, anything else is read
@@ -1668,7 +1674,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const price = hedgePrice(ticker, hedge.side, instrument.tick);
       if (price === null) { touchHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
       checkStop(task);
-      touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now() }); // Durable before it can exist.
+      touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now(), reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
       log(`期权任务 ${task.id}：期权成交 ${optionQty}，BTC 永续 ${hedge.side} ${sizing.orderQty}（目标 ${sizing.targetQty}，已持有 ${held}），IOC 限价 ${price}`);
       try {
         const answer = await client.perpCreate({ side: hedge.side, qty: sizing.orderQty, price, link: hedge.link }, AbortSignal.timeout(READ_MS), () => {
@@ -1699,44 +1705,60 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   async function settleHedge(task: Task): Promise<void> {
     const hedge = task.hedge!;
     if (!hedgeOpen(hedge)) return;
-    const observe = (kind: HedgeEvidence, id: string, qty = '0') => {
-      const orderId = hedge.orderId || id;
-      const evidence = (id && id !== orderId) || kind === 'conflict' || hedge.evidence === 'conflict' ? 'conflict'
-        : kind === 'unquantified' || hedge.evidence === 'unquantified' ? 'unquantified'
-        : kind === 'execution' || hedge.evidence === 'execution' ? 'execution' : 'order';
-      const filledQty = evidence !== 'conflict' && cmp(qty, hedge.filledQty) > 0 ? qty : hedge.filledQty;
-      if (hedge.evidence !== evidence || hedge.orderId !== orderId || hedge.filledQty !== filledQty) touchHedge(task, { evidence, orderId, filledQty });
-    };
     const seenOrder = (_id: string, row: Row) => {
-      const report = perpOrderEvidence(row, hedge);
-      if (report) observe(report.kind, report.orderId, report.filledQty);
+      const patch = observeHedgeOrder(hedge, row);
+      if (patch) touchHedge(task, patch);
     };
-    let missing = !hedge.evidence && hedge.orderId === '';
+    const readOrder = () => client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder);
+    const scanFills = async () => {
+      const coverage = (value: 'incomplete' | 'complete') => {
+        if (hedge.reconciliation!.coverage !== value) touchHedge(task, { reconciliation: { ...hedge.reconciliation!, coverage: value } });
+      };
+      let sawPage = false;
+      const page = (rows: Row[]) => {
+        sawPage = true;
+        const patch = observeHedgeExecutions(hedge, rows);
+        if (patch) touchHedge(task, patch);
+      };
+      coverage('incomplete');
+      const fills = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page);
+      if (!sawPage) page(fills);
+      coverage('complete');
+      return fills;
+    };
+    const withinHistory = () => hedge.createdAt !== null && now() >= hedge.createdAt && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
+    const settle = (order: Row, checkedFills: boolean) => {
+      const outcome = perpOutcome(order, hedge);
+      if (!outcome.terminal || (outcome.status !== 'filled' && !(checkedFills && withinHistory()))) return false;
+      finishHedge(task, { status: outcome.status, filledQty: outcome.filledQty, orderId: outcome.orderId, avgPrice: outcome.avgPrice, message: hedge.note ?? null });
+      log(`期权任务 ${task.id}：${hedgeText(hedge)}`);
+      return true;
+    };
+
+    let missing = true, partialCandidate = false;
     for (let attempt = 0; attempt < RECONCILE_CHECKS; attempt++) {
       try {
-        const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder);
+        const order = await readOrder();
         if (order !== null) {
           missing = false;
-          const outcome = perpOutcome(order, hedge);
-          if (outcome.terminal) {
-            touchHedge(task, { status: outcome.status, filledQty: outcome.filledQty, orderId: outcome.orderId, avgPrice: outcome.avgPrice, message: hedge.note ?? null });
-            log(`期权任务 ${task.id}：${hedgeText(hedge)}`);
-            return;
-          }
-          if (outcome.orderId !== hedge.orderId || outcome.filledQty !== hedge.filledQty) touchHedge(task, { orderId: outcome.orderId, filledQty: outcome.filledQty });
+          seenOrder('', order);
+          partialCandidate = isHedgeTerminal(order) && order.orderStatus !== 'Filled';
+          if (settle(order, false)) return;
         }
       } catch (error) { missing = false; log(`BTC 永续订单 ${hedge.link} 核对失败：${describe(error)}`); }
+      if (partialCandidate || hedge.evidence === 'conflict') break;
       if (attempt + 1 < RECONCILE_CHECKS) await sleep(RECONCILE_INTERVAL_MS);
     }
-    const settleable = () => hedgeOpen(hedge) && !hedge.evidence && hedge.orderId === '' && isZero(hedge.filledQty) && hedge.lastPossibleSendAt !== null && hedge.createdAt !== null
-      && now() - hedge.lastPossibleSendAt >= missingSettleMs && now() - hedge.createdAt >= 0 && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
-    if (missing && settleable()) {
+    if (hedge.evidence !== 'conflict') {
       try {
-        const page = hedgeExecutionPages(hedge, observe);
-        const fills = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page);
-        if (fills.length && !hedge.evidence) page(fills);
-        if (!fills.length && settleable()) {
-          touchHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
+        const fills = await scanFills();
+        if (partialCandidate) {
+          // A new page can raise the floor or complete an execution. Verify a fresh order after the last page.
+          const order = await readOrder();
+          if (order !== null) { seenOrder('', order); if (settle(order, true)) return; }
+        } else if (missing && !fills.length && !hedge.evidence && !hedge.orderId && isZero(hedge.filledQty) && withinHistory()
+          && hedge.lastPossibleSendAt !== null && now() - hedge.lastPossibleSendAt >= missingSettleMs) {
+          finishHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
           log(`BTC 永续订单 ${hedge.link} 超过接收时限且查无委托及成交，按未下单结算`);
           return;
         }
@@ -2193,7 +2215,11 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
   function stateView() {
     const snapshot = market.snapshot();
-    const tasks = Object.values(state.tasks).sort((a, b) => b.acceptedAt - a.acceptedAt).slice(0, 30);
+    const tasks = Object.values(state.tasks).sort((a, b) => b.acceptedAt - a.acceptedAt).slice(0, 30).map(task => {
+      if (!task.hedge?.reconciliation) return task;
+      const { reconciliation, ...hedge } = task.hedge;
+      return { ...task, hedge };
+    });
     const orders = Object.entries(state.journal).map(([link, entry]) => ({ link, ...entry })).sort((a, b) => b.createdAt - a.createdAt).slice(0, 60);
     return {
       settings: { maxRiskUsd: settings.maxRiskUsd, maxMarginUsd: settings.maxMarginUsd, legQty: settings.legQty, strategyMode: settings.strategyMode, orderTimeoutSeconds: settings.orderTimeoutMs / 1000, feeRate: settings.estimates.feeRate, marginBufferPct: settings.estimates.marginBufferPct, marginMode: settings.estimates.marginMode },

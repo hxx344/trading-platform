@@ -19,7 +19,7 @@ const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed', 're
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
 const INSTRUMENT = { qtyStep: '0.001', minQty: '0.001', maxQty: '100', tick: '0.1' };
 
-interface Setup { fake: FakeOptions; market: ReturnType<typeof createOptionMarket>; engine: OptionsEngine; store: OptionsStore; notes: string[]; logs: string[]; make(): OptionsEngine; dispose(): void }
+interface Setup { fake: FakeOptions; market: ReturnType<typeof createOptionMarket>; engine: OptionsEngine; store: OptionsStore; notes: string[]; logs: string[]; make(): OptionsEngine; reopen(): OptionsEngine; dispose(): void }
 async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs }: { side?: 'Put' | 'Call'; missingSettleMs?: number } = {}): Promise<Setup> {
   const started = Date.now();
   const now = () => FRIDAY + (Date.now() - started);
@@ -30,7 +30,8 @@ async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs }: { side
   const client = createOptionsClient({ credentials: { apiKey: 'options-test-key', apiSecret: 'options-test-secret' }, fetchImpl: async (url, init) => fake.fetch(url, init) });
   const market = createOptionMarket(client, { now });
   const dir = mkdtempSync(join(tmpdir(), 'options-hedge-'));
-  const store = openOptionsStore(join(dir, 'options.sqlite'));
+  const dbPath = join(dir, 'options.sqlite');
+  let store = openOptionsStore(dbPath);
   const notes: string[] = [], logs: string[] = [];
   const make = () => createOptionsEngine({
     client, market, store, uid: UID, now, notify: text => { notes.push(text); }, log: line => logs.push(line),
@@ -40,7 +41,9 @@ async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs }: { side
   const engine = make();
   await market.refresh();
   await engine.trendTick();
-  return { fake, market, engine, store, notes, logs, make, dispose: () => { try { store.close(); } catch { /* closed */ } rmSync(dir, { recursive: true, force: true }); } };
+  return { fake, market, engine, get store() { return store; }, notes, logs, make,
+    reopen: () => { store.close(); store = openOptionsStore(dbPath); return make(); },
+    dispose: () => { try { store.close(); } catch { /* closed */ } rmSync(dir, { recursive: true, force: true }); } };
 }
 async function until(check: () => boolean, ms = 8_000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -283,10 +286,11 @@ test('M50 永续保留已见委托或成交，跨重启后空读及较低累计�
       if (phase === 'empty') return page([]);
       if (url.pathname === '/v5/execution/list') {
         const fills = s.fake.executions.filter(row => row.orderLinkId === link);
-        if (phase === 'evidence' && (evidence === 'fill-page' || evidence === 'conflicting-fill')) {
+        if (evidence === 'fill-page' || evidence === 'conflicting-fill') {
           const first = { ...fills[0], execQty: '0.2' }, cursor = url.searchParams.get('cursor');
-          if (!cursor) return page([first], 'more');
           const second = { ...first, execId: evidence === 'conflicting-fill' ? fills[0]!.execId : 'second-fill', execQty: '0.3' };
+          if (phase !== 'evidence') return page([first, second]);
+          if (!cursor) return page([first], 'more');
           return cursor === 'more' ? page([first, second], 'last') : fail(10016, 503);
         }
         return original(input, init);
@@ -396,7 +400,7 @@ test('M50 永续区分可由足额终态核实的残缺成交和委托冲突', a
       }
       await engine.reconcileOnce();
       assert.equal(hedge.evidence, conflict ? 'conflict' : 'unquantified');
-      assert.equal(hedge.filledQty, fault === '缺成交编号' ? '0.3' : '0');
+      assert.equal(hedge.filledQty, fault === '缺成交编号' ? '0.3' : fault === '委托缺下单量' ? '0.5' : '0');
       if (fault === '同一关联号返回反向委托') assert.equal(hedge.orderId, '');
       await engine.close();
       engine = s.make();
@@ -418,6 +422,211 @@ test('M50 永续区分可由足额终态核实的残缺成交和委托冲突', a
     } finally { await engine.close(); s.dispose(); }
   });
 });
+
+type RecoveryReplay = Awaited<ReturnType<typeof lostPerp>> & {
+  s: Setup;
+  restart(): Promise<void>;
+  check(status: 'unknown' | 'partial' | 'filled' | 'unfilled', qty: string): Promise<void>;
+};
+
+async function replayRecovery(run: (r: RecoveryReplay) => Promise<void>) {
+  const s = await setup({ missingSettleMs: 0 });
+  let engine = s.engine;
+  try {
+    const sent = await lostPerp(s);
+    const writes = () => s.fake.calls.filter(call => call.method === 'POST').length;
+    const before = writes();
+    await run({ ...sent, s,
+      async restart() { await engine.close(); engine = s.reopen(); },
+      async check(status, qty) {
+        await engine.reconcileOnce();
+        const task = engine.state().tasks[sent.task.id]!;
+        assert.deepEqual([task.hedge!.status, task.hedge!.filledQty], [status, qty]);
+        if (status === 'unknown') {
+          assert.equal(task.status, 'recovery_needed');
+          await assert.rejects(engine.createPlan({ operation: 'close' }), refused('operation_active'));
+        } else {
+          assert.equal(task.status, 'completed');
+          assert.ok((await engine.createPlan({ operation: 'close' })).planId);
+        }
+      },
+    });
+    assert.deepEqual([s.fake.perpCreates.length, writes() - before], [1, 0], '恢复及准入检查只读');
+  } finally { await engine.close(); s.dispose(); }
+}
+
+test('M50 逐笔证据：旧库非零成交下限在冷启动重新核实', async t => {
+  for (const history of ['有两笔', '查空'] as const) await t.test(history, () => replayRecovery(async ({ s, task, hedge, order, fill, restart, check }) => {
+    const saved = structuredClone(s.engine.state());
+    // This exact pre-ledger record retained A but omitted B because its venue order id was missing.
+    Object.assign(saved.tasks[task.id]!.hedge!, { orderId: order.orderId, evidence: 'execution', filledQty: '0.2' });
+    Reflect.deleteProperty(saved.tasks[task.id]!.hedge!, 'reconciliation');
+    s.store.save(saved);
+    await restart();
+    fill.execQty = '0.2';
+    const second = { ...fill, execId: 'fill-B', execQty: '0.3' };
+    Reflect.deleteProperty(second, 'orderId');
+    s.fake.executions.push(second);
+    if (history === '查空') s.fake.executions = s.fake.executions.filter(row => row.orderLinkId !== hedge.link);
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.2';
+    await check('unknown', history === '查空' ? '0.2' : '0.5');
+    order.status = 'Filled';
+    order.cumExecQty = '0.5';
+    await check('filled', '0.5');
+  }));
+});
+
+test('M50 逐笔证据：续查失败的第二页，跨重启按成交编号合并', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  const original = s.fake.fetch;
+  let failNext = true;
+  const a = { ...fill, execQty: '0.2' }, b = { ...fill, execId: 'fill-B', execQty: '0.3' };
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    if (!url.searchParams.has('cursor')) return ok({ category: 'linear', list: failNext ? [a] : [b], nextPageCursor: 'next' });
+    return failNext ? fail(10016, 503) : ok({ category: 'linear', list: [b], nextPageCursor: '' });
+  };
+  await check('unknown', '0.2');
+  await restart();
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.2';
+  await check('unknown', '0.2');
+  failNext = false;
+  await check('unknown', '0.5');
+  order.cumExecQty = '0.5';
+  await check('filled', '0.5');
+}));
+
+test('M50 逐笔证据：类型缺失的成交按编号保留至补齐', () => replayRecovery(async ({ s, hedge, order, fill, restart, check }) => {
+  fill.execQty = '0.3';
+  delete fill.execType;
+  await check('unknown', '0');
+  await restart();
+  s.fake.perpVisible = true;
+  s.fake.executions = s.fake.executions.filter(row => row.orderLinkId !== hedge.link);
+  order.status = 'Cancelled';
+  order.cumExecQty = '0';
+  await check('unknown', '0');
+  s.fake.executions.push({ ...fill, execType: 'Trade', execQty: undefined });
+  order.cumExecQty = '0.3';
+  await check('partial', '0.3');
+}));
+
+test('M50 逐笔证据：先用实发数量识别超量，畸形累计可由完整终态核实', async t => {
+  for (const fault of ['缺委托量并超量', '累计不可解析'] as const) await t.test(fault, () => replayRecovery(async ({ s, order, restart, check }) => {
+    s.fake.perpVisible = true;
+    s.fake.executions = [];
+    order.qty = fault === '缺委托量并超量' ? '' : '0.5';
+    order.cumExecQty = fault === '缺委托量并超量' ? '0.6' : '?';
+    await check('unknown', '0');
+    await restart();
+    order.qty = '0.5';
+    order.cumExecQty = '0.5';
+    if (fault === '缺委托量并超量') await check('unknown', '0');
+    else await check('filled', '0.5');
+  }));
+});
+
+test('M50 逐笔证据：同一成交编号两种补齐顺序及数量冲突', async t => {
+  for (const sequence of ['残缺在先', '完整在先', '两次明确数量不同'] as const) await t.test(sequence, () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const firstQty = sequence === '残缺在先' ? undefined : '0.3';
+    const secondQty = sequence === '完整在先' ? undefined : sequence === '两次明确数量不同' ? '0.2' : '0.3';
+    fill.execQty = firstQty;
+    await check('unknown', firstQty ?? '0');
+    await restart();
+    fill.execQty = secondQty;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.3';
+    if (sequence !== '两次明确数量不同') { await check('partial', '0.3'); return; }
+    await check('unknown', '0.3');
+    await restart();
+    order.status = 'Filled';
+    order.cumExecQty = '0.5';
+    await check('unknown', '0.3');
+  }));
+});
+
+test('M50 逐笔证据：同一次分页的重复成交可双向补齐', async t => {
+  for (const completeFirst of [false, true]) await t.test(completeFirst ? '完整在前' : '残缺在前', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const complete = { ...fill, execQty: '0.3' }, partial = { ...complete, execQty: undefined };
+    const original = s.fake.fetch;
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+      const next = url.searchParams.has('cursor');
+      return ok({ category: 'linear', list: [next === completeFirst ? partial : complete], nextPageCursor: next ? '' : 'next' });
+    };
+    await check('unknown', '0.3');
+    await restart();
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.3';
+    await check('partial', '0.3');
+  }));
+});
+
+test('M50 逐笔证据：先收到只有交易所订单号的成交，绑定关联号后再核实', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  const original = s.fake.fetch;
+  let visible = true;
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    return ok({ category: 'linear', list: visible ? [{ ...fill, orderLinkId: '', execQty: '0.3' }] : [], nextPageCursor: '' });
+  };
+  await check('unknown', '0');
+  await restart();
+  visible = false;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0';
+  await check('unknown', '0.3');
+  order.cumExecQty = '0.3';
+  await check('partial', '0.3');
+}));
+
+test('M50 逐笔证据：已绑定的交易所订单号出现在另一关联号下，跨重启保留冲突', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  fill.execQty = '0.3';
+  await check('unknown', '0.3');
+  const original = s.fake.fetch;
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/order/history' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    return ok({ category: 'linear', list: [{ orderLinkId: 'other-link', orderId: order.orderId, symbol: 'BTCUSDT', side: order.side }], nextPageCursor: '' });
+  };
+  await check('unknown', '0.3');
+  await restart();
+  s.fake.fetch = original;
+  s.fake.perpVisible = true;
+  await check('unknown', '0.3');
+}));
+
+test('M50 逐笔证据：读完明细后重新核对委托，终态落盘失败保留交易锁', () => replayRecovery(async ({ s, order, fill, check }) => {
+  fill.execQty = '0.3';
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.3';
+  const original = s.fake.fetch;
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname === '/v5/execution/list' && url.searchParams.get('category') === 'linear') s.fake.perpVisible = false;
+    return original(input, init);
+  };
+  await check('unknown', '0.3');
+  s.fake.fetch = original;
+  s.fake.perpVisible = true;
+  const save = s.store.save.bind(s.store);
+  s.store.save = (state, write) => {
+    if (s.engine.stateView().tasks.some(task => task.hedge?.status === 'partial')) throw new Error('模拟终态落盘失败');
+    save(state, write);
+  };
+  await check('unknown', '0.3');
+  s.store.save = save;
+  await check('partial', '0.3');
+}));
 
 test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {
   const stopped = await setup();

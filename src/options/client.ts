@@ -208,7 +208,8 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     for (const path of ['/v5/order/realtime', '/v5/order/history']) {
       let count = 0;
       const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
-        for (const row of page) if (row.orderLinkId === link) {
+        // A linear hedge can also recognize its previously bound venue id on a malformed link lookup.
+        for (const row of page) if (category === 'linear' || row.orderLinkId === link) {
           seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '', row);
         }
         count += page.length;

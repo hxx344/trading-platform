@@ -277,6 +277,25 @@ test('market_stats 没报过的市场：盘口作废后没有一档可用，不�
   } finally { h.stream.close(); }
 });
 
+test('stats 仅更新单边不能给另一侧续期，两边重新确认后不回填旧时刻', () => {
+  const h = harness();
+  try {
+    h.stats('subscribed', { 1: { best_bid_price: '99', best_ask_price: '101' } });
+    h.state.clock += TOP_MAX_AGE_MS + 1;
+    const bidAt = h.state.clock;
+    h.stats('update', { 1: { best_bid_price: '99.5' } });
+    assert.equal(h.stream.topAt(1, bidAt), null, '卖价仍然过期');
+    h.state.clock += 10;
+    const askAt = h.state.clock;
+    h.stats('update', { 1: { best_ask_price: '101' } });
+    assert.equal(h.stream.topAt(1, bidAt + 5), null);
+    assert.deepEqual([h.top(), h.stream.topAt(1, askAt)?.at], [[99.5, 101], bidAt]);
+    h.state.clock += 10;
+    h.stats('update', { 1: { best_bid_price: '99.5' } });
+    assert.deepEqual([h.stream.topAt(1, askAt)?.at, h.stream.topAt(1, h.state.clock)?.at], [bidAt, askAt]);
+  } finally { h.stream.close(); }
+});
+
 test('ticker 在两次定时检查之间过期又报同价，按实际回落与再变化时刻计算静默', () => {
   const h = harness(), ticker = tickerOf(h);
   try {

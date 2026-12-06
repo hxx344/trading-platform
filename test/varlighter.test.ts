@@ -782,6 +782,41 @@ test('Entropy 行情流：按配对订阅 bbo，没有一档或长时间没变�
   } finally { stream.close(); }
 });
 
+test('Entropy 与 XYZ 只收 pong 或未知市场时维持连接，单标的失联从本场所业务恢复时重计', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  for (const [venue, coin] of [['entropy', 'io:TEST'], ['xyz', 'xyz:TEST']] as const) {
+    let now = T0;
+    const sockets: FakeSocket[] = [];
+    const stream = new HyperliquidStream({ venue, now: () => now, connect: () => {
+      const socket = new FakeSocket(); sockets.push(socket); return socket;
+    } });
+    try {
+      stream.setMarkets(new Map([[1, coin]])); stream.start(); sockets[0]!.open();
+      const frame = (channel: string, data?: unknown) => sockets.at(-1)!.push({ channel, data });
+      frame('pong');
+      frame('activeAssetCtx', { coin: 'UNKNOWN', ctx: { markPx: '100' } });
+      assert.deepEqual([stream.healthySince(), stream.segmentAliveAt(now)], [null, now]);
+      const quote = { coin, bbo: [{ px: '99' }, { px: '101' }], time: T0 - 10 };
+      now++; frame('bbo', quote);
+      const first = now;
+      now += 180_000; frame('pong');
+      assert.deepEqual([stream.healthySince(), stream.topAt(1, now)], [first, null]);
+      now++; frame('activeAssetCtx', { coin, ctx: {} });
+      assert.deepEqual([stream.healthySince(), stream.status(1).connected, stream.segmentAliveAt(now)], [null, true, now]);
+      frame('activeAssetCtx', { coin, ctx: { markPx: '100' } });
+      const resumed = now;
+      now += 179_000; frame('activeAssetCtx', { coin, ctx: { markPx: '100' } });
+      const old = sockets[0]!.onmessage!;
+      sockets[0]!.onclose?.({}); t.mock.timers.tick(1000); sockets.at(-1)!.open();
+      frame('pong');
+      old({ data: JSON.stringify({ channel: 'bbo', data: quote }) });
+      assert.equal(stream.healthySince(), null);
+      now += 2_000; frame('bbo', quote);
+      assert.deepEqual([stream.healthySince(), stream.topChangedAt(1, now)], [resumed, now]);
+    } finally { stream.close(); }
+  }
+});
+
 test('下单预演：按场所精度向下取整，核对最小数量与金额，带 Var 腿的不就绪、两腿都是下单场所的可以就绪；Entropy 腿按 5 位有效数字限价', () => {
   const listing = { ticker: 'BTC', name: 'Bitcoin', mark: 100.3, fundingRate: null, fundingIntervalS: null, quote: null };
   const main = { symbol: 'BTC', marketId: 1, mark: 100, sizeDecimals: 2, priceDecimals: 2, minBase: 0.5, minQuote: 10, takerFeeBps: 0, makerFeeBps: 0 };

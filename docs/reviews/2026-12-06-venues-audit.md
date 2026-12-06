@@ -10,6 +10,8 @@
 - R3。Lighter 静默回放涉及即时判断使用的一档及失联计时。来源切换保留真实确认时刻，无有效报价时延后判断。全场所仅收心跳时暂停配对失联判定，接受业务行情后按原 3/30 分钟规则恢复。按同一基线回退，无数据迁移。
 - 可回退至 v0.194.0，沿用原会话文件和 SQLite 库。回退后会重新出现旧版的读盘提示及询价处理。生产账单证据、市场日历、逐配对询价诊断界面及筛选排名导出分别保留在原 Issue。
 - 账户历史只读计算影响手续费和累计净盈亏展示。保留原始成交和资金费明细，无法确定美元金额时将该项和依赖它的合计标为未知。读取同一份历史即可重算，无需改库或重建账户。
+- 相邻的 Entropy/XYZ 行情流也将任意消息作为场所健康证明。修复只影响失联归因，以已订阅市场的有效行情恢复业务计时。连接心跳仍反映连接存活，逐笔录制的连接区间仍可单独查询。可独立回退到首个本地提交 `a2f7ebb3`。
+- Lighter 的 stats 增量可以只带单侧价格。保存双边各自的确认时刻，以较旧一侧限制可用期，另一侧到达后再恢复有效报价。保留新消息实际到达前的历史视图，沿用同一回退点。
 
 ## 逐项核查
 
@@ -32,13 +34,29 @@
 
 从行情与询价装配继续检查了接收时间对齐、Ticker 到期后的历史读取、失联和静默计时、采样事务写入、令牌更换/拒绝后的在途结果、停服取消，以及同一标的在持仓、询价、委托回报与账本中的分类。CrossEx 走生产 SQLite 建表、清理、运行时视图及锁监视器。原生导航走实际 React 处理器。Var 筛选的 UI、只读视图、内存统计和持久化资金费分别核对。剥头皮执行和逐笔录制由其他模块审阅。
 
+相邻路径中还修复了两个可离线重现的问题。Entropy 与 XYZ 只收 pong 或未知市场消息时，连接仍存活，已订阅市场的健康起点要等有效 BBO、深度或市场状态恢复。Lighter 的 stats 只更新买卖一侧时，整档时效按较早一侧计算。另一侧回来可以恢复报价，但不能回写收到新证据之前的历史。
+
+### 本地验证
+
+均在 Windows 原生工作树运行，使用 Node v24.22.1、pnpm 11.25.0、SQLite 3.53.4。没有读取真实账户或请求生产场所。以下条目有交叉覆盖，分别列出原始计数。
+
+| 范围 | 实际检查和结果 |
+| --- | --- |
+| 行情、询价、视图 | `node --test --test-concurrency=1 test/lighter-book-top.test.ts test/varlighter.test.ts`，最终 106/106 通过，含单边恢复、1 秒到期、3/30 分钟界限及 Entropy/XYZ。测速的 `test/dex-lead.test.ts` 协议、LeadTracker 与服务路由三个定向用例通过。 |
+| 部署装配及白名单 | 宿主用例在选中分支的 106 项内，验证 TypeScript 默认传输。系统自带 Python 3.11 直接执行 `request_definition` 与 TS 对照用例，1/1 通过，无网络调用。会话登记重试、回调重读、真实写盘失败和 TS 白名单共 4/4 通过。 |
+| 账户 | `node --test test/dex-accounts.test.ts` 14/14 通过。`test/dex-keys.test.ts` 统一模式/不支持模式 2/2，`test/dex-live.test.ts` 先发腿与部分成交 3/3 通过。 |
+| 原生跨所与凭据 | `node --test --test-concurrency=2 test/native-spread.test.ts test/native-spread-details.test.ts test/variational-send-fence.test.ts` 88/88 通过。Binance 动态目录和 OKX 动态未成交两项均通过。扩大到完整 OKX 连接器文件时，既有原油服务启动锁用例在 Windows 被 `holdAccountLocks` 的 Linux 平台限制拦截，交给协调会话的 Linux CI。 |
+| 浏览器 | `pnpm build:web` 完成。用 `node scripts/dev-monitor.ts --port 48763 --seed-native` 开本机替身，Edge 登录后运行 `playwright-cli -s=tp-venues-audit run-code --filename test/browser/native-spread-navigation.js`。6 个保留浏览器默认行为的事件、普通左键、行内导入均通过。预览未挂载的周边读接口及详情请求返回过 404，断言覆盖导航和地址变化。 |
+| 类型 | 按仓库 `tsconfig.json` 检查七个受影响 TypeScript 测试入口及其传递源码依赖。全仓类型检查与独立审查由协调会话执行。 |
+| 变异对照 | Node 模块加载时仅对替身测试的一个条件做内存替换。并发 4 改 5 时观察到 5 个请求，8 秒改 9 秒时第 8 秒取消 0 个。去掉 Binance 清退时测试收到 5 次目录请求（预期 6），取消专用预留时只有 2 次（预期 3）。去掉显式减仓类别锁会多出一次 crypto 询价，接受数字 kind 会漏掉预期拒绝。6 次均在对应断言失败。 |
+
 ## 账户字段证据
 
 下表核对日期为 2026-12-06。公开资料采样日与今日合成夹具分开登记。生产字段归属可回溯到[基线解析器](https://github.com/hxx344/trading-platform/blob/e9ab93b1ff619bd351a00988d595a44e4c861e10/src/varlighter/accounts.ts)，真实口径限制见[基线实测登记](https://github.com/hxx344/trading-platform/blob/e9ab93b1ff619bd351a00988d595a44e4c861e10/docs/live-results.md)。
 
 | 场所、账户/接口 | 可核对的定义与单位 | 日期、证据与仍待对平的项目 |
 | --- | --- | --- |
-| Lighter 主网（配置 USDC）及 RH（配置 USDG），`/api/v1/trades` | 买方取本账户 `bid_account_pnl`，卖方取 `ask_account_pnl`。按 maker/taker 取本方 fee。显式零保留，非零金额单位未证，保留 null。角色缺失仅在两侧均明确零时显示零。 | 2026-12-06 离线矩阵含开仓零、正负减仓、部分成交数量、对手方干扰及缺字段。没有同笔场所账单可核实计价币、是否已含费、真实非零费是金额还是 ppm。 |
+| Lighter 主网（配置 USDC）及 RH（配置 USDG），`/api/v1/trades` | 买方取本账户 `bid_account_pnl`，卖方取 `ask_account_pnl`。按 maker/taker 取本方 fee。显式零保留，非零金额单位未证，保留 null。角色缺失仅在两侧均明确零时显示零。 | 2026-12-06 离线矩阵含开仓零、正负减仓、对手方干扰及缺字段。没有同笔场所账单可核实计价币、是否已含费、真实非零费是金额还是 ppm。 |
 | 两网 `/api/v1/positionFunding`、`/api/v1/pnl`、`/api/v1/account` | 资金费用 `change` 或 `payment` 原符号，单独读取 `trade_pnl` 曲线。权益优先取场所总资产字段。主网与 RH 的标注币种分别保留。 | 2026-12-06 离线负资金费和独立曲线可回放。两网资金费真实收付方向、`trade_pnl` 当日或累计口径，以及 RH 保证金与 USDG 的对应仍缺逐笔凭证。 |
 | Entropy io，`userAbstraction` / `spotClearinghouseState` / `clearinghouseState` | 分盘模式按本盘权益和 withdrawable。统一账户视图取 token 0 USDC total 为权益，available 取 max(0, total − hold)，保留 io 持仓和浮盈亏，不把分盘权益再加一次。未知/不支持的模式明确报错。 | 2026-11-27 有无仓公开接口及部分样本记录。活跃逐仓、明显浮盈亏、`tokenToAvailableAfterMaintenance` 和分盘权益的同刻对账待补。见[当日只读核查](https://github.com/hxx344/trading-platform/blob/e9ab93b1ff619bd351a00988d595a44e4c861e10/docs/reviews/2026-11-27-entropy-unified-account.md)。 |
 | Entropy `userFillsByTime` / `userFunding` | 成交明细保留成交量、closedPnl 及可确定的 USDC 费用。曲线按 closedPnl − fee + funding 累加。任一成交所需金额未知时，保留明细和已知分类合计，曲线返回空数组及原因。 | 2026-12-06 替身覆盖正净额、非 USDC、缺费用币种及缺 closedPnl。交易所没有提供可用计价换算的费用继续留空。 |

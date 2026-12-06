@@ -412,7 +412,7 @@ test('传输脚本：真实 python3 收到白名单外或格式不对的输入�
   }
 });
 
-test('传输脚本：真实 python3 对询价请求体的判断与 TS 一侧一致，接受的三种合约写法逐字段重建', { skip: spawnSync('python3', ['--version']).status !== 0 && '本机没有 python3' }, async () => {
+test('传输脚本：真实 Python 对询价请求体的判断与 TS 一侧一致，接受的三种合约写法逐字段重建', { skip: spawnSync(testPython, ['--version']).status !== 0 && '本机没有 Python 3' }, async () => {
   const token = fakeVariationalToken(T0 + DAY);
   // 先让 TS 一侧生成它会交给脚本的输入，再改动其中的请求体交给脚本自己的检查函数。
   const captured = fakeSpawn(child => { child.stdout.end(JSON.stringify({ status: 200, headers: {}, body: '' })); child.emit('close', 0); });
@@ -446,7 +446,7 @@ for value in json.load(sys.stdin):
         out.append(None)
 print(json.dumps(out))
 `;
-  const run = spawnSync('python3', ['-I', '-B', '-c', script, VARIATIONAL_HELPER], { input: JSON.stringify(cases.map(item => ({ ...base, body: item.body }))), encoding: 'utf8', timeout: 10_000 });
+  const run = spawnSync(testPython, ['-I', '-B', '-c', script, VARIATIONAL_HELPER], { input: JSON.stringify(cases.map(item => ({ ...base, body: item.body }))), encoding: 'utf8', timeout: 10_000 });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), cases.map(item => item.ok ? item.body : null));
 });

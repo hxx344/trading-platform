@@ -1,4 +1,5 @@
 // release.yml waits for ci on the tagged commit. A candidate's manual preflight must not hide a pending or failed main push.
+import { releaseNodePins } from './release-node-pins.mjs';
 const APPEAR_MS = 180_000;
 const LIMIT_MS = 25 * 60_000;
 const INTERVAL_MS = 10_000;
@@ -107,6 +108,7 @@ export function githubReads(request: typeof fetch, api: string, repo: string, sh
 export type WaitOptions = {
   read: () => Promise<Run[]>;
   signalJobs: (run: Run) => Promise<Map<string, boolean>>;
+  releasePins: () => string[];
   tag: string;
   releaseCreatedAt: () => Promise<number>;
   sleep: (ms: number) => Promise<void>;
@@ -155,9 +157,13 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
         if (registrationWindowOver && manual.createdAt > releaseTime) { state = verdict(manual); replacement = manual; }
       }
       if (state === 'passed' && replacement) {
+        let pins: string[];
+        try { pins = options.releasePins(); }
+        catch { log('无法从发布提交的历史核实固定 Node 版本'); return { ok: false, reason: 'unreadable', runs }; }
         const [required, checked] = await Promise.all([main ? options.signalJobs(main) : new Map<string, boolean>(), options.signalJobs(replacement)]);
-        if (!checked.size || [...checked.values()].some(passed => !passed) || [...required.keys()].some(version => !checked.get(version))) {
-          log(`手动补验的 Node 版本或运行报告不完整，主线要求 ${[...required.keys()].join('、') || '标签运行时验收'}，实际通过 ${[...checked].filter(([, passed]) => passed).map(([v]) => v).join('、') || '无'}`);
+        const versions = new Set([...pins, ...required.keys()]);
+        if (!versions.size || [...checked.values()].some(passed => !passed) || [...versions].some(version => !checked.get(version))) {
+          log(`手动补验的 Node 版本或运行报告不完整，需要 ${[...versions].join('、')}，实际通过 ${[...checked].filter(([, passed]) => passed).map(([v]) => v).join('、') || '无'}`);
           state = 'failed';
         }
       }
@@ -185,7 +191,7 @@ if (import.meta.main) {
     process.stderr.write('需要 GITHUB_REPOSITORY（owner/name）、GITHUB_SHA（40 位）与 GITHUB_TOKEN\n');
     process.exit(2);
   }
-  const result = await waitForCi({ ...githubReads(fetch, api, repo, sha, token, ref, process.env.GITHUB_RUN_ID ?? ''), tag: ref,
+  const result = await waitForCi({ ...githubReads(fetch, api, repo, sha, token, ref, process.env.GITHUB_RUN_ID ?? ''), tag: ref, releasePins: () => releaseNodePins(sha),
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), now: () => performance.now(), log: line => process.stdout.write(`${line}\n`) });
   const list = result.runs.map(run => `${run.id}/${run.attempt} ${run.event} ${run.branch} ${run.status} ${run.conclusion ?? '-'}`).join('；') || '无';
   const retry = '之后重跑本次发布运行里失败的任务。';

@@ -741,13 +741,16 @@ check '设置密码后旧会话与只读令牌作废、配置检查与提示认�
 # Place an inert old-writer marker immediately before the real service-account ExecStartPre command.
 revocation="$tmp/password-cycle"
 mkdir -p "$revocation/bin"
-awk '/^    if \(\(token_revocation_pending\)\); then as_service \/bin\/sh -ec "\$revocation_prestart"/ {
+awk 'BEGIN { found=0; gated=0 }
+/^    if \(\(token_revocation_pending\)\); then as_service \/bin\/sh -ec "\$revocation_prestart"/ {
   print "    source \"$TP_CI_PASSWORD_CYCLE/before\" || return 1"
-  print "    if [[ $TP_CI_PASSWORD_OUTCOME != missing-proof ]]; then"
+  print "    if [[ $TP_CI_PASSWORD_OUTCOME != missing-${to##*/} ]]; then"
   print
   print "    fi"
-  print "    source \"$TP_CI_PASSWORD_CYCLE/after\" || return 1"; found++; next
-} { print } END { if (found != 1) exit 1 }' "$install_sh" >"$revocation/install.sh"
+  found++; next
+} /^    if \(\(token_revocation_pending\)\); then as_service "\$password_launcher"/ {
+  print; print "    source \"$TP_CI_PASSWORD_CYCLE/after\" || return 1"; gated++; next
+} { print } END { if (found != 1 || gated != 1) exit 1 }' "$install_sh" >"$revocation/install.sh"
 cat >"$revocation/before" <<'SH'
 [[ -f "$revocation_witness" && -f "$revocation_marker" ]] || return 1
 if [[ ${to##*/} == candidate ]]; then
@@ -757,11 +760,9 @@ if [[ ${to##*/} == candidate ]]; then
 else [[ ${to##*/} == fallback && -f "$TP_DATA_DIR/read-token.json" ]] || return 1; fi
 SH
 cat >"$revocation/after" <<'SH'
-if [[ $TP_CI_PASSWORD_OUTCOME != missing-proof ]]; then
-  [[ ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$revocation_witness" ]] || return 1
-  echo "${to##*/}-load-empty" >>"$TP_CI_PASSWORD_CYCLE/events"
-fi
-if [[ ${to##*/} == candidate && $TP_CI_PASSWORD_OUTCOME =~ ^(fallback|unconfirmed)$ ]]; then
+[[ ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$revocation_witness" ]] || return 1
+echo "${to##*/}-load-empty" >>"$TP_CI_PASSWORD_CYCLE/events"
+if [[ ${to##*/} == candidate && $TP_CI_PASSWORD_OUTCOME =~ ^(fallback|unconfirmed|missing-fallback)$ ]]; then
   printf 'candidate fixture marker\n' >"$TP_DATA_DIR/read-token.json"
   echo candidate-failed >>"$TP_CI_PASSWORD_CYCLE/events"; return 1
 fi
@@ -774,13 +775,23 @@ if [[ ${!#} == "$TP_DATA_DIR/read-token.json" ]]; then
   if [[ " $* " == *" $TP_DATA_DIR/http-session "* ]]; then echo first-remove >>"$TP_CI_PASSWORD_CYCLE/events"
   else
     echo final-remove >>"$TP_CI_PASSWORD_CYCLE/events"
+    touch "$TP_CI_PASSWORD_CYCLE/finishing"
     [[ $TP_CI_PASSWORD_OUTCOME != final-error ]] || exit 1
   fi
 fi
 exec /usr/bin/rm "$@"
 SH
 chmod 700 "$revocation/bin/rm"
-for outcome in ok fallback unconfirmed final-error missing-proof; do
+cat >"$revocation/bin/sync" <<'SH'
+#!/usr/bin/env bash
+if [[ $TP_CI_PASSWORD_OUTCOME == receipt-sync && $# == 1 && $1 == "$TP_APP_DIR" && ! -e $TP_APP_DIR/.revoking-read-tokens && -e $TP_APP_DIR/.read-tokens-revoked ]]; then
+  if [[ -f $TP_CI_PASSWORD_CYCLE/finishing ]]; then exit 1; fi
+fi
+exec /usr/bin/sync "$@"
+SH
+chmod 700 "$revocation/bin/sync"
+for outcome in ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync; do
+  rm -f "$revocation/finishing"
   : >"$revocation/events"
   printf 'fixture marker\n' >"$TP_DATA_DIR/read-token.json"
   printf 'fixture-login-123\n' | PATH="$revocation/bin:$PATH" TP_CI_PASSWORD_CYCLE="$revocation" TP_CI_PASSWORD_OUTCOME="$outcome" \
@@ -791,9 +802,11 @@ for outcome in ok fallback unconfirmed final-error missing-proof; do
     fallback) check '回退旧版同样先清理、读空状态再就绪' '[[ $status != 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-ready final-remove" ]] && grep -q "并确认运行正常" "$tmp/out"' ;;
     unconfirmed) check '回退未确认时如实报告吊销状态' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-failed" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
     final-error) check '最后清理失败时保留重试标记' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
-    missing-proof) check '就绪但缺少启动前清理实证不报成功' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-ready" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+    missing-candidate) check '候选缺证时不能进入服务，上一版清理后可启动' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit fallback-load-empty fallback-ready final-remove" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+    missing-fallback) check '回退缺证时旧程序也不能进入服务' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+    receipt-sync) check '完成凭据的目录同步失败时保留重试状态' '[[ $status != 0 && -f "$TP_APP_DIR/.revoking-read-tokens" ]] && grep -q "未能保存只读令牌吊销完成状态" "$tmp/out"' ;;
   esac
-  case "$outcome" in unconfirmed|final-error|missing-proof)
+  case "$outcome" in unconfirmed|final-error|missing-fallback|receipt-sync)
     check '失败记录持久保留' '[[ -f "$TP_APP_DIR/.revoking-read-tokens" ]]'
     prepare --package "$tmp/a"
     ;;

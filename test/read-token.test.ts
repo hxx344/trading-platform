@@ -338,7 +338,7 @@ test('只读令牌：文件只存摘要且为 600；吊销后立即 401；到期
   try {
     const token = await s.generate();
     const file = join(s.dir, READ_TOKEN_FILE);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.ok(!readFileSync(file, 'utf8').includes(token.slice(4)), '文件里没有令牌明文');
     const view = (await (await fetch(`${s.base}/api/read-token`, { headers: { cookie: s.cookie } })).json() as { tokens: { state: string; expiresAt: number; warn: boolean }[] }).tokens[0]!;
     assert.equal(view.state, 'active');
@@ -700,6 +700,26 @@ test('只读令牌：文件被外部删除后，不经令牌请求直接生成�
     assert.throws(() => statSync(file), /ENOENT/);
     assert.ok(lines.some(line => line.includes('文件已被删除')));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('改密码的清理待确认时旧进程和重新打开的 HTTP 服务均进入吊销状态，重试后可重新签发', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-password-generation-'));
+  const old = await start({ dataDir: dir });
+  const token = await old.generate(['system']);
+  assert.equal((await old.read(token, '/api/read-token/self')).status, 200);
+  const witness = join(dir, '.read-token-start-pending');
+  writeFileSync(witness, '');
+  const cold = await start({ dataDir: dir });
+  t.after(async () => { await cold.close(); await old.close(); rmSync(dir, { recursive: true, force: true }); });
+  for (const service of [old, cold]) {
+    assert.equal((await service.read(token, '/api/read-token/self')).status, 401);
+    assert.equal((await service.sessionPost('/api/read-token/generate', ALL)).status, 409);
+    assert.deepEqual(service.tokens!.view().tokens, []);
+  }
+  rmSync(join(dir, READ_TOKEN_FILE)); rmSync(witness);
+  const fresh = await cold.generate(['system']);
+  assert.equal((await cold.read(fresh, '/api/read-token/self')).status, 200);
+  assert.equal((await old.read(token, '/api/read-token/self')).status, 401);
 });
 
 test('只读令牌：没有 portfolio 的令牌读 /api/status 只得到运行状态，不含飞书消息原文与账户行情流；日志属于 portfolio', async () => {

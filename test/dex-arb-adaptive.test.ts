@@ -1228,7 +1228,7 @@ test('P1/P2 引擎回归：allStats 回退命中 300s 缓存、updateSettings �
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
 
   // P1：300s 缓存周期内多次读取不重复扫库（11 个候选首次各读 1 次）
-  const spaced = t.mock.method(store, 'samplesSpaced');
+  const spaced = t.mock.method(store, 'liveRecommendationSamples');
   const first = engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!;
   assert.equal(first.ready, true);
   assert.equal(first.fallback, true);

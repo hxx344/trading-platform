@@ -27,7 +27,7 @@ function fixture(t: TestContext) {
     side: () => side ??= new DatabaseSync(join(dir, 'mev-stop-retries.sqlite')),
     reopen() { receipts.close(); receipts = open(); },
     stop(id: string, session: string, subject = 'operator') {
-      return receipts.stop({ requestId: id, subject }, session, authority, () => {
+      return receipts.stop({ requestId: id, subject }, session, () => {
         applied++;
         return { mode: 'observe' };
       }, () => undefined);
@@ -67,6 +67,21 @@ test('MEV 刚重启读不到补记库时仅重放主库已确认的原号，恢�
   f.reopen();
   assert.deepEqual(await f.stop('fresh', 'session-3'), { mode: 'observe' });
   assert.equal(f.applied(), applied + 1);
+});
+
+test('MEV 主库的旧绑定暂不可读时，重放不能停止另一会话', async t => {
+  const f = fixture(t);
+  await f.stop('original', 'session-1');
+  f.reopen();
+  f.db.exec('BEGIN EXCLUSIVE');
+  await assert.rejects(f.stop('original', 'session-2'), { code: 'trade_request_unavailable', status: 503 });
+  await assert.rejects(f.stop('fresh', 'session-2'), { code: 'trade_request_unavailable', status: 503 });
+  assert.equal(f.applied(), 1);
+  f.db.exec('ROLLBACK');
+  await assert.rejects(f.stop('original', 'session-2'), { code: 'request_reused' });
+  assert.deepEqual(await f.stop('original', 'session-1'), { mode: 'observe' });
+  assert.deepEqual(await f.stop('fresh', 'session-2'), { mode: 'observe' });
+  assert.equal(f.applied(), 2);
 });
 
 test('MEV 两个停止编号分别使用先解锁的库，重启后按各自的原会话和时间补齐', async t => {

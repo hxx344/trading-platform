@@ -33,6 +33,7 @@ type Stored = {
   fingerprint: string;
   accepted: string | null;
 };
+const readRequestSql = 'SELECT operation, owner, fingerprint, accepted FROM domain_trade_requests WHERE id = ?';
 
 interface RunOptions<T> {
   replay?: () => T;
@@ -68,7 +69,7 @@ function prepareJournal(db: DatabaseSync) {
     reference_id TEXT, accepted TEXT
   );
   CREATE INDEX IF NOT EXISTS domain_trade_requests_reference ON domain_trade_requests(reference_id)`);
-  const get = db.prepare('SELECT operation, owner, fingerprint, accepted FROM domain_trade_requests WHERE id = ?');
+  const get = db.prepare(readRequestSql);
   const insert = db.prepare('INSERT OR IGNORE INTO domain_trade_requests (id, operation, owner, fingerprint) VALUES (?, ?, ?, ?)');
   const update = db.prepare('UPDATE domain_trade_requests SET reference_id = ?, accepted = ? WHERE id = ?');
   const related = db.prepare('SELECT id, operation, accepted FROM domain_trade_requests WHERE reference_id = ?');
@@ -161,6 +162,16 @@ export function openDomainRequestJournal(db: DatabaseSync) {
 
   return {
     run,
+    /** A missing row is meaningful only when the lookup succeeded. This read does not require a writable journal. */
+    lookupReceipt(request: DomainRequest, operation: string, intent: unknown): TradeRequestReceipt | undefined {
+      const row = ledger ? ledger.read(request.requestId) : db.prepare(readRequestSql).get(request.requestId) as Stored | undefined;
+      if (!row) return undefined;
+      assertScope(row, operation, domainRequestOwner(request.subject), digest(intent));
+      const evidence = decision(row);
+      if (!evidence) throw new ContractError(409, 'trade_request_pending', '原请求结果尚未确认，请用原编号查询');
+      if ('rejection' in evidence) throw new ContractError(evidence.status, evidence.code, evidence.message);
+      return evidence.receipt;
+    },
     /** A reducing command already happened. Persist its original evidence without dispatching the command again. */
     recoverAcceptance(id: string, operation: string, owner: string, intent: unknown, receipt: TradeRequestReceipt, value: unknown): void {
       const statements = ledger ??= prepareJournal(db);

@@ -491,7 +491,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       const running = current(), seen = record(body), request = domainRequest(seen.requestId, subject);
       if (!request) return running.views.stop();
       const id = text(seen.liveSession, '实盘会话编号', UUID);
-      return stopReceipts.stop(request, id, running.requests, () => running.views.stop(id), refusal);
+      return stopReceipts.stop(request, id, () => running.views.stop(id), refusal);
     },
     tradeRequestStatus(operation, requestId, subject) {
       const requests = engine?.requests ?? deploymentRequests;

@@ -110,36 +110,43 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
     }
     return true;
   }
+  const unavailable = () => new ContractError(503, 'trade_request_unavailable', '暂时无法核对原停止编号，请使用原编号重试');
+  function primaryReplay(fast: ReturnType<typeof primary>, request: DomainRequest, session: string) {
+    try {
+      const receipt = fast.lookupReceipt(request, 'live-stop', [session]);
+      if (!receipt) return false;
+      if (receipt.reference.kind === 'mev-live-session' && receipt.reference.id === session) return true;
+      throw unavailable();
+    } catch (cause) {
+      if (cause instanceof ContractError) throw cause;
+      report(cause);
+      throw unavailable();
+    }
+  }
   return {
     assertNotDeferredStop(request: DomainRequest): void { replay(request); },
-    async stop(request: DomainRequest, session: string, authority: ReturnType<typeof openDomainRequestJournal>,
+    async stop(request: DomainRequest, session: string,
       apply: () => unknown, refusal: (cause: unknown) => ReturnType<typeof preflightRefusal>) {
+      let markerReadable = true;
       try {
         if (replay(request, session)) return stopped();
       } catch (cause) {
         if (cause instanceof ContractError) throw cause;
         report(cause);
-        authority.assertScopeIfKnown(request, 'live-stop', [session]);
-        try {
-          const receipt = authority.status('live-stop', request.requestId, request.subject);
-          if (receipt.state === 'accepted' && receipt.receipt.reference.kind === 'mev-live-session'
-            && receipt.receipt.reference.id === session) return stopped();
-        } catch (error) { report(error); }
-        // An unread marker may bind this ID to another session. A retry can decide when it becomes readable.
-        throw new ContractError(503, 'trade_request_unavailable', '暂时无法核对原停止编号，请使用原编号重试');
+        markerReadable = false;
       }
       let fast: ReturnType<typeof primary>;
       try { fast = primary(); }
-      catch (cause) {
-        report(cause);
-        authority.assertScopeIfKnown(request, 'live-stop', [session]);
-        const result = apply();
-        remember(request, session, now());
-        return result;
+      catch (cause) { report(cause); throw unavailable(); }
+      if (!markerReadable) {
+        if (primaryReplay(fast, request, session)) return stopped();
+        throw unavailable();
       }
       let storageFailed = false;
       const failed = (cause: unknown) => { storageFailed = true; report(cause); };
       return fast.run(request, 'live-stop', [session], editor => {
+        // The fallback can mean a failed read or a failed insert. Only a verified missing row permits a new stop.
+        if (!editor && primaryReplay(fast, request, session)) return stopped();
         const result = apply(), at = now();
         try {
           if (editor) {

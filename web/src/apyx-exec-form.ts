@@ -221,10 +221,10 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   }
   const orderTtlSec = parseFinite(draft.orderTtlSec, 120, 300, '挂单有效期(秒)', true);
   if (!orderTtlSec.ok) return orderTtlSec;
-  const refreshLeadSec = parseFinite(draft.refreshLeadSec, 20, 120, '提前重挂秒数', true);
+  const refreshLeadSec = parseFinite(draft.refreshLeadSec, 10, 120, '提前接力重挂秒数', true);
   if (!refreshLeadSec.ok) return refreshLeadSec;
   if (refreshLeadSec.value >= orderTtlSec.value - 30) {
-    return { ok: false, error: '提前重挂秒数须至少比挂单有效期小 30 秒' };
+    return { ok: false, error: '提前接力重挂秒数须至少比挂单有效期小 30 秒' };
   }
   const repriceThresholdBps = parseFinite(draft.repriceThresholdBps, 10, 500, '改价重挂阈值(bps)', true);
   if (!repriceThresholdBps.ok) return repriceThresholdBps;

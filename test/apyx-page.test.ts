@@ -535,13 +535,13 @@ test('Vault liveStartBlocker 与 liveStartConfirmText 预检与二次确认文�
         tierIndex: 0, discountPct: 8, amountUsdc: 500, enabled: true, limitPriceUsd: 0.828,
         estApxQty: 603.86, estStrcQty: '5.3', estStrcNotionalUsd: 480, hedgeable: true, hedgeBlockReason: null,
         vaultAllowed: false, vaultBlockReason: '买单限价 $0.8280 高于 Vault 链上上限 $0.8200',
-        activeOrderUid: null, activeOrderStatus: null,
+        activeOrderUid: null, activeOrderStatus: null, rolloverOrderUid: null, rolloverOrderStatus: null,
       },
       {
         tierIndex: 1, discountPct: 10, amountUsdc: 1000, enabled: true, limitPriceUsd: 0.81,
         estApxQty: 1234.56, estStrcQty: '10.8', estStrcNotionalUsd: 970, hedgeable: true, hedgeBlockReason: null,
         vaultAllowed: true, vaultBlockReason: null,
-        activeOrderUid: null, activeOrderStatus: null,
+        activeOrderUid: null, activeOrderStatus: null, rolloverOrderUid: null, rolloverOrderStatus: null,
       },
     ],
     wallet: {
@@ -611,7 +611,8 @@ test('Vault liveStartBlocker 与 liveStartConfirmText 预检与二次确认文�
       l205BlockedReason: null,
     },
     summary: {
-      activeOrderCount: 0, activeBuyNotionalUsdc: 0, openPositionCount: 0, attentionPositionCount: 0,
+      activeOrderCount: 0, activeBuyNotionalUsdc: 0, grossBuyNotionalUsdc: 0, rolloverOrderCount: 0,
+      openPositionCount: 0, attentionPositionCount: 0,
       heldApxUsd: 0, heldCostUsdc: 0, netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000,
     },
     liveReady: true,
@@ -1075,7 +1076,7 @@ test('Apyx 一键部署向导与极简 Owner 表单纯函数：随机私钥、�
       onchainError: null, pendingApproves: [], recentApproves: [], pendingVaultTxs: [], recentVaultTxs: [], vaultSetup: null,
     },
     binance: { configured: true, accountId: '1', accountMode: 'standard', symbol: 'STRCUSDT', rules: null, book: null, l205BlockedReason: null },
-    summary: { activeOrderCount: 0, activeBuyNotionalUsdc: 0, openPositionCount: 0, attentionPositionCount: 0, heldApxUsd: 0, heldCostUsdc: 0, netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000 },
+    summary: { activeOrderCount: 0, activeBuyNotionalUsdc: 0, grossBuyNotionalUsdc: 0, rolloverOrderCount: 0, openPositionCount: 0, attentionPositionCount: 0, heldApxUsd: 0, heldCostUsdc: 0, netShortStrcQty: '0', todayRealizedPnlUsd: 0, remainingBudgetUsdc: 3000 },
     liveReady: false, liveBlockers: [], activeOrders: [], recentOrders: [], activePositions: [], recentHedges: [], updatedAt: 1,
   });
   assert.equal(checklistPartial.allDone, false);
@@ -1240,4 +1241,24 @@ test('eth-browser-wallet：主网/发件人/冷热冲突/calldata 拦截、回�
       Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: origStorage });
     }
   }
+});
+
+test('refreshLeadSec 10–120s 接力提前量边界：前后端校验完全一致', () => {
+  const baseDraft = configToDraft({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 180 });
+  for (const [val, expectOk] of [['9', false], ['10', true], ['15', true], ['120', true], ['121', false], ['150', false]] as const) {
+    const front = validateConfigDraft({ ...baseDraft, refreshLeadSec: val });
+    assert.equal(front.ok, expectOk, `前端 refreshLeadSec=${val} 应为 ${expectOk}`);
+    let backOk = true;
+    try {
+      validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 180, refreshLeadSec: Number(val) });
+    } catch {
+      backOk = false;
+    }
+    assert.equal(backOk, expectOk, `后端 refreshLeadSec=${val} 应为 ${expectOk}`);
+  }
+  const shortTtlDraft = configToDraft({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120 });
+  assert.equal(validateConfigDraft({ ...shortTtlDraft, refreshLeadSec: '89' }).ok, true);
+  assert.equal(validateConfigDraft({ ...shortTtlDraft, refreshLeadSec: '90' }).ok, false);
+  assert.doesNotThrow(() => validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120, refreshLeadSec: 89 }));
+  assert.throws(() => validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120, refreshLeadSec: 90 }));
 });

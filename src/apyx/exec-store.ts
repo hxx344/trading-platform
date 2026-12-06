@@ -477,6 +477,7 @@ export class ApyxExecStore {
         WHERE ${historicTerminal} AND receipt_recheck_at IS NULL`);
     }
     this.ensureColumn('apyx_cow_orders', 'binance_account_key', 'TEXT');
+    this.ensureColumn('apyx_cow_orders', 'rollover_state', 'TEXT');
     this.ensureColumn('apyx_positions', 'binance_account_key', 'TEXT');
     this.ensureColumn('apyx_hedges', 'binance_account_key', 'TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_apyx_cow_owner_status ON apyx_cow_orders (owner, status, valid_to);');
@@ -1022,6 +1023,9 @@ export class ApyxExecStore {
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
       cancelRequestedAt: r.cancel_requested_at === null ? null : Number(r.cancel_requested_at),
+      rolloverState: r.rollover_state === 'natural_expired' || r.rollover_state === 'eoa_rollover_canceled'
+        ? r.rollover_state
+        : null,
       error: r.error === null ? null : String(r.error),
     };
   }
@@ -1059,6 +1063,26 @@ export class ApyxExecStore {
       WHERE order_uid = ? AND status IN ('prepared', 'open', 'canceling', 'unknown')
         AND NOT (status = 'canceling' AND ? IN ('open', 'unknown'))
     `).run(rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderUid, rec.status);
+  }
+
+  /** 仅允许对当前 open 且未发起过撤单的买单原子写入 natural_expired 接力标记，严防 prepared/unknown/canceling 与退出卖单被漂白。 */
+  markCowNaturalExpired(orderUid: string): boolean {
+    const res = this.db.prepare(`
+      UPDATE apyx_cow_orders
+      SET rollover_state = 'natural_expired'
+      WHERE order_uid = ? AND side = 'buy_apx' AND status = 'open' AND cancel_requested_at IS NULL AND rollover_state IS NULL
+    `).run(orderUid.toLowerCase());
+    return res.changes === 1;
+  }
+
+  /** EOA 接力新单确认 open 后，原子将原 open 旧单转入 canceling 并落盘 eoa_rollover_canceled 标记。 */
+  markCowEoaRolloverCanceling(orderUid: string, updatedAt: number, error: string): boolean {
+    const res = this.db.prepare(`
+      UPDATE apyx_cow_orders
+      SET status = 'canceling', rollover_state = 'eoa_rollover_canceled', updated_at = ?, error = ?
+      WHERE order_uid = ? AND mode = 'live' AND wallet_mode = 'eoa' AND status = 'open' AND cancel_requested_at IS NULL AND rollover_state IS NULL
+    `).run(updatedAt, error, orderUid.toLowerCase());
+    return res.changes === 1;
   }
 
   /** 每轮只取一批旧归档。已核清的区块哈希与终态一同落盘，重启后从余项继续。 */

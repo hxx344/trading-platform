@@ -21,7 +21,7 @@ export interface ApyxExecConfig {
   maxTotalUsdc: number;
   /** CoW 限价单有效期（秒，120–300）。 */
   orderTtlSec: number;
-  /** 距到期提前滚动重挂时间（秒，20–120，须 < orderTtlSec - 30）。 */
+  /** 距到期提前接力重挂时间（秒，10–120，须 < orderTtlSec - 30；到期前先挂新单实现 0 空档）。 */
   refreshLeadSec: number;
   /** 保守锚变动超过该 bps 时主动撤单并重挂（10–500）。 */
   repriceThresholdBps: number;
@@ -73,7 +73,7 @@ export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
   ],
   maxTotalUsdc: 3000,
   orderTtlSec: 180,
-  refreshLeadSec: 45,
+  refreshLeadSec: 30,
   repriceThresholdBps: 35,
   hedgeRatio: 0.8,
   hedgeSlip1Bps: 25,
@@ -163,9 +163,9 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
     }
   }
   const orderTtlSec = intInRange(obj.orderTtlSec, 120, 300, '挂单有效期(秒)');
-  const refreshLeadSec = intInRange(obj.refreshLeadSec, 20, 120, '提前重挂秒数');
+  const refreshLeadSec = intInRange(obj.refreshLeadSec, 10, 120, '提前接力重挂秒数');
   if (refreshLeadSec >= orderTtlSec - 30) {
-    throw new ContractError(400, 'invalid_config', '提前重挂秒数须至少比挂单有效期小 30 秒');
+    throw new ContractError(400, 'invalid_config', '提前接力重挂秒数须至少比挂单有效期小 30 秒');
   }
   const repriceThresholdBps = intInRange(obj.repriceThresholdBps, 10, 500, '改价重挂阈值(bps)');
   const hedgeRatio = Math.round(finiteInRange(obj.hedgeRatio, 0.5, 1.0, 'STRC 对冲比率') * 1000) / 1000;
@@ -566,6 +566,7 @@ export function vaultSellOrderSatisfiesGuard(
 export type ApyxWalletMode = 'eoa' | 'vault';
 export type CowOrderSide = 'buy_apx' | 'sell_apx';
 export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown' | 'attention';
+export type CowRolloverState = 'natural_expired' | 'eoa_rollover_canceled';
 
 export function isTrackingCowStatus(status: CowOrderStatus): boolean {
   return status === 'prepared' || status === 'open' || status === 'canceling' || status === 'unknown';
@@ -600,6 +601,7 @@ export interface ApyxCowOrderRecord {
   createdAt: number;
   updatedAt: number;
   cancelRequestedAt: number | null;
+  rolloverState?: CowRolloverState | null;
   error: string | null;
 }
 

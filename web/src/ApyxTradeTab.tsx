@@ -774,7 +774,12 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
           <span className="apyx-kpi-tag">总上限 ${state.config.maxTotalUsdc}</span>
         </div>
         <strong className="num">${state.summary.activeBuyNotionalUsdc.toFixed(0)} / ${state.summary.remainingBudgetUsdc.toFixed(0)}</strong>
-        <small>在途单数 {state.summary.activeOrderCount} · 撤单保护窗 30s 防竞态双成</small>
+        <small>
+          在途单数 {state.summary.activeOrderCount}
+          {state.summary.rolloverOrderCount > 0
+            ? ` · 临期接力/待最终化 ${state.summary.rolloverOrderCount} 笔（毛名义 $${state.summary.grossBuyNotionalUsdc.toFixed(0)}）`
+            : ' · 临期重叠接力 0 空档 · 改价撤单等待最终链核验'}
+        </small>
       </div>
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
@@ -799,7 +804,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
     <section className="apyx-card" aria-label="三档梯度挂单预演与在途订单">
       <div className="apyx-card-head">
         <h3>CoW Swap apxUSD / USDC 梯度挂单预演（仅 Fill-or-Kill · 折价 ≥ 8%）</h3>
-        <span className="apyx-mono-sub">TTL {state.config.orderTtlSec}s · 提前 {state.config.refreshLeadSec}s 重挂 · 偏移 {state.config.repriceThresholdBps}bp 改价</span>
+        <span className="apyx-mono-sub">TTL {state.config.orderTtlSec}s · 提前 {state.config.refreshLeadSec}s 接力（0 空档） · 偏移 {state.config.repriceThresholdBps}bp 改价</span>
       </div>
       <div className="table-wrap">
         <table className="data apyx-table apyx-exec-table">
@@ -844,6 +849,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
                   {t.activeOrderUid ? <>
                     <span className="apyx-pill info">{COW_STATUS_LABELS[t.activeOrderStatus ?? ''] ?? t.activeOrderStatus}</span>{' '}
                     {shortHex(t.activeOrderUid, 10, 6)}
+                    {t.rolloverOrderUid ? (
+                      <small className="apyx-cell-sub">
+                        接力旧单 · {COW_STATUS_LABELS[t.rolloverOrderStatus ?? ''] ?? t.rolloverOrderStatus} {shortHex(t.rolloverOrderUid, 8, 4)}
+                      </small>
+                    ) : null}
                   </> : <span className="apyx-mono-sub">空闲</span>}
                 </td>
               </tr>
@@ -996,7 +1006,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
       <div className="apyx-form-grid">
         <div className="apyx-field"><label htmlFor="apyx-cfg-max">总仓位上限 (USDC)</label><input id="apyx-cfg-max" type="text" value={draft.maxTotalUsdc} onChange={e => mutateDraft(d => ({ ...d, maxTotalUsdc: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-ttl">CoW 挂单有效期 (120–300s)</label><input id="apyx-cfg-ttl" type="text" value={draft.orderTtlSec} onChange={e => mutateDraft(d => ({ ...d, orderTtlSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-lead">到期前重挂提前量 (秒)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-lead">到期前接力提前量 (10–120s)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-reprice">锚偏离重挂阈值 (bps)</label><input id="apyx-cfg-reprice" type="text" value={draft.repriceThresholdBps} onChange={e => mutateDraft(d => ({ ...d, repriceThresholdBps: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-hr">STRC 对冲比率 (0.50–1.00)</label><input id="apyx-cfg-hr" type="text" value={draft.hedgeRatio} onChange={e => mutateDraft(d => ({ ...d, hedgeRatio: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-exit">回归退出目标比率</label><input id="apyx-cfg-exit" type="text" value={draft.exitTargetRatio} onChange={e => mutateDraft(d => ({ ...d, exitTargetRatio: e.target.value }))} /></div>

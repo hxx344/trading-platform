@@ -1229,3 +1229,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - 高频操作提炼为 3 张人类可读卡片（授权 CoW Relayer 支持 USDC / apxUSD 完整精度余额预设与一键撤销全部、向金库转入 USDC、提取金库 USDC / apxUSD / 滞留 ETH 支持一键提取全部或人类可读小数）；
   - 原有完整 14 项底层管理与 Calldata 生成器收进底部 `<details>` 折叠区，按 `advDraftSeqRef` 严控改参清空旧载荷与防异步旧响应覆写，并在未读到 Owner、空 `pendingOwner` 接管或高级部署冷热地址冲突时按失败默认拒绝禁用直签；回执跟踪条按 `vaultAddress` 作用域隔离且支持「立即查回执」与即时中止轮询的「关闭跟踪」。
 - **验收与回滚**：无 DOM 表单与 `eth-browser-wallet.ts` 单元测试见 `test/apyx-page.test.ts`；在本地离线替身 `scripts/dev-apyx.ts`（`4749 --unconfigured` 与 `4748`）完成 `1280×800` 与 `390×844` 双视口真实 Chromium 验收（涵盖生成私钥 → 暂存 → 一键部署 → 自动转正、EIP-6963 切主网 + 3 笔直签 + Safe JSON + P0 改参清载荷 + P1 `acceptOwnership` 保护 + `emergencyPause` 后醒目 `unpause` 解锁条），零报错、零 CSP 违规、零内联样式、零横向溢出；回滚版本 **`v0.195.0`**（`d109ffd9`，`sudo bash install.sh --version v0.195.0`）。
+
+## Apyx CoW 买单临期重叠接力展示与校验（`#/apyx/trade`，v0.197.0，R3，回滚版本 v0.196.3）
+
+- **改动范围（`web/src/ApyxTradeTab.tsx`、`web/src/apyx-exec-form.ts`）**：同步后端买单临期重叠接力（方案 B，详见 [apyx.md](apyx.md) 第 8.10 节），将「到期前接力提前量」输入标签与无 DOM 校验 `validateConfigDraft` 放宽至 `10–120s`（仍要求 `< orderTtlSec - 30`）；在 KPI 卡片小字区分展示常态「临期重叠接力 0 空档 · 改价撤单等待最终链核验」与重叠/待最终化期「临期接力/待最终化 N 笔（毛名义 $X）」；梯队预演表头同步为「提前 Xs 接力（0 空档）」，「当前 CoW 挂单」列按 `(validTo DESC, createdAt DESC)` 展示最新主力单并以既有 `.apyx-cell-sub` 展示「接力旧单 · 状态 UID」，零新增 CSS 与内联样式。
+- **验收与回滚**：无 DOM 前后端边界一致性测试见 `test/apyx-page.test.ts`；本地离线替身 `scripts/dev-apyx.ts` 完成 `1280×800` 与 `390×844` 双视口验收（核验默认值 `30`、`9` 拦截、`15` 保存生效并即时刷新表头、零溢出、零 `[style]`、零 console/CSP 报错）；回滚版本 **`v0.196.3`**（`4edfa654`；若已保存 `refreshLeadSec < 20`，降级前先改回 `20–120`）。

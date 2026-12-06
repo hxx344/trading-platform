@@ -122,11 +122,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
         : isDiagList
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
-      if (path === '/api/varlighter/entropy-cost' && container === 'fills' && name === 'oid'
-        && field != null && 'cloid' in value && typeof value.cloid === 'string' && value.cloid) {
-        // This fill explicitly links the venue order ID to its client order ID. The trade ID remains a distinct reference.
-        out.oid = whole(value.cloid, 'cloid', path);
-      } else if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
+      if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
         || (path === '/api/crossex/state' && crossexReference(name, container, value))
         || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))) {
         out[key] = whole(field, name, path, true);

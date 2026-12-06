@@ -174,6 +174,52 @@ test('期权：一腿部分成交，超时撤单后任务为部分成交，跟�
   } finally { s.dispose(); }
 });
 
+test('期权改单遇到 110001 或订单号冲突，按原委托核对已记账数量', async t => {
+  for (const conflict of [false, true]) await t.test(conflict ? '同一关联号返回不同订单号' : '改单与撤单均拒绝时查到已成交', async () => {
+    const s = setup({ orderTimeoutMs: 5_000 });
+    const symbol = symbolOf(116000, 'C'), key = symbol + '|Buy';
+    s.fake.modes.set(symbol, 'partial');
+    const writes: { path: string; link: string }[] = [];
+    let atAmend: string | undefined;
+    s.hooks.reply = (url, init) => {
+      if (init.method !== 'POST') return;
+      const body = JSON.parse(String(init.body));
+      if (body.symbol !== symbol) return;
+      writes.push({ path: url.pathname, link: body.orderLinkId });
+      if (url.pathname === '/v5/order/create') s.fake.shifts.set(symbol, -5);
+      if (url.pathname === '/v5/order/amend') {
+        atAmend = (s.store.load() as OptionsState).tracked.sizes[key];
+        const order = s.fake.orders.get(body.orderLinkId)!;
+        s.fake.fillRemaining(order);
+        return conflict ? ok({ orderLinkId: order.link, orderId: 'different-id' }) : fail(110001);
+      }
+      if (url.pathname === '/v5/order/cancel') return fail(110001);
+    };
+    try {
+      const { started } = await open(s);
+      await finished(s, started.taskId);
+      const original = [...s.fake.orders.values()].find(item => item.symbol === symbol)!;
+      assert.equal(atAmend, '0.5');
+      assert.deepEqual(writes, ['create', 'amend', 'cancel'].map(op => ({ path: '/v5/order/' + op, link: original.link })));
+      assert.ok(s.fake.calls.some(call => call.path === '/v5/order/history' && call.params.get('orderLinkId') === original.link));
+      await s.engine.reconcileOnce();
+      const saved = s.store.load() as OptionsState, entry = saved.journal[original.link]!;
+      assert.equal(entry.orderId, original.orderId);
+      if (conflict) {
+        assert.equal(entry.conflictingOrderId, 'different-id');
+        assert.deepEqual([entry.terminal, entry.filledQty, saved.tracked.sizes[key]], [false, '0.5', '0.5']);
+        assert.equal(saved.tasks[started.taskId]!.status, 'recovery_needed');
+        assert.equal(s.fake.creates, 2, '未核实买翼时不会开出卖腿');
+      } else {
+        assert.deepEqual([entry.status, entry.terminal, entry.filledQty, saved.tracked.sizes[key]], ['filled', true, '1', '1']);
+        assert.deepEqual(s.store.executions().filter(fill => fill.orderLinkId === original.link).map(fill => fill.execQty), [0.5, 0.5]);
+        assert.equal(saved.tasks[started.taskId]!.status, 'completed');
+        assert.equal(s.fake.creates, 4);
+      }
+    } finally { await s.engine.close(); s.dispose(); }
+  });
+});
+
 test('期权 IOC 兜底：买翼超时未成交，剩余数量发一次 IOC 补齐后才下卖腿，任务完成', async () => {
   const s = setup({ marketFallback: true });
   s.fake.modes.set(symbolOf(116000, 'C'), 'rest');

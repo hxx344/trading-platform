@@ -13,7 +13,7 @@ import { createOptionMarket } from '../src/options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { FRIDAY, FakeOptions, UID } from './options-fake.ts';
+import { FRIDAY, FakeOptions, UID, fail, ok } from './options-fake.ts';
 
 const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed', 'recovery_needed'];
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
@@ -255,6 +255,73 @@ test('永续下单没到交易所（应答 503）：接收时限内保持未知�
     assert.equal(s.fake.perpCreates.length, 1);
     assert.equal(s.fake.perpSize, 0);
   } finally { await s.engine.close(); s.dispose(); }
+});
+
+test('M50 永续保留已见委托或成交，跨重启后空读及较低累计都不能解除未决', async t => {
+  for (const evidence of ['fills', 'order-page', 'fill-page', 'conflicting-fill', 'legacy-note'] as const) await t.test(evidence, async () => {
+    const s = await setup({ missingSettleMs: 0 });
+    let engine = s.engine, phase: 'evidence' | 'empty' | 'stale' | 'final' = 'evidence';
+    const original = s.fake.fetch;
+    s.fake.perpMode = 'lost';
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.searchParams.get('category') !== 'linear') return original(input, init);
+      const link = url.searchParams.get('orderLinkId') ?? '', order = s.fake.orders.get(link);
+      if (!order) return original(input, init);
+      const page = (list: unknown[], nextPageCursor = '') => ok({ category: 'linear', list, nextPageCursor });
+      if (phase === 'empty') return page([]);
+      if (url.pathname === '/v5/execution/list') {
+        const fills = s.fake.executions.filter(row => row.orderLinkId === link);
+        if (phase === 'evidence' && (evidence === 'fill-page' || evidence === 'conflicting-fill')) {
+          const first = { ...fills[0], execQty: '0.2' }, cursor = url.searchParams.get('cursor');
+          if (!cursor) return page([first], 'more');
+          const second = { ...first, execId: evidence === 'conflicting-fill' ? fills[0]!.execId : 'second-fill', execQty: '0.3' };
+          return cursor === 'more' ? page([first, second], 'last') : fail(10016, 503);
+        }
+        return original(input, init);
+      }
+      if (url.pathname !== '/v5/order/history') return original(input, init);
+      const row = { symbol: order.symbol, side: order.side, qty: order.qty, orderId: order.orderId, orderLinkId: link,
+        orderStatus: phase === 'stale' ? 'Cancelled' : 'Filled', cumExecQty: phase === 'stale' ? '0' : order.qty };
+      if (phase === 'evidence' && evidence === 'order-page') return url.searchParams.has('cursor') ? fail(10016, 503) : page([row], 'more');
+      return phase === 'evidence' ? page([]) : page([row]);
+    };
+    try {
+      const { task } = await open(s, 50);
+      assert.equal(task.status, 'recovery_needed');
+      assert.equal(s.fake.perpSize, -0.5);
+      await engine.close();
+      if (evidence === 'legacy-note') {
+        // The previous format only persisted this wording after reading a nonempty execution list.
+        const saved = engine.state(), h = saved.tasks[task.id]!.hedge!;
+        saved.tasks[task.id]!.hedge = {
+          ratioPct: h.ratioPct, symbol: h.symbol, side: h.side, link: h.link, status: 'unknown', optionQty: h.optionQty,
+          targetQty: h.targetQty, heldQty: h.heldQty, orderQty: h.orderQty, price: h.price, orderId: '', filledQty: '0',
+          avgPrice: null, message: 'BTC 永续单查不到委托但有成交记录，须到交易所人工核对', note: null,
+          createdAt: h.createdAt, lastPossibleSendAt: h.lastPossibleSendAt, updatedAt: h.updatedAt,
+        };
+        s.store.save(saved);
+      }
+      phase = 'empty';
+      engine = s.make();
+      await engine.reconcileOnce();
+      const hedge = engine.state().tasks[task.id]!.hedge!;
+      assert.equal(hedge.status, 'unknown', '已见证据之后完整查空不能判未下单');
+      if (evidence !== 'legacy-note') {
+        assert.equal(hedge.orderId, s.fake.orders.get(hedge.link)!.orderId);
+        assert.equal(hedge.filledQty, evidence === 'conflicting-fill' ? '0.2' : '0.5');
+      }
+      phase = 'stale';
+      await engine.reconcileOnce();
+      assert.equal(hedge.status, 'unknown', '零成交终态与已见成交矛盾');
+      phase = 'final';
+      await engine.reconcileOnce();
+      if (evidence === 'conflicting-fill') {
+        assert.deepEqual([hedge.status, hedge.filledQty, s.fake.perpCreates.length], ['unknown', '0.2', 1]);
+        assert.match(hedge.message!, /冲突/);
+      } else assert.deepEqual([hedge.status, hedge.filledQty, s.fake.perpCreates.length], ['filled', '0.5', 1]);
+    } finally { await engine.close(); s.dispose(); }
+  });
 });
 
 test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {

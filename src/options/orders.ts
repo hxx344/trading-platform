@@ -65,9 +65,16 @@ export interface ReconcileHooks {
   log(line: string): void;
 }
 
-function receiptId(answer: Row, link: string): string {
+function observedId(previous: string, id: string, seen?: (id: string) => void): string {
+  seen?.(id);
+  if (id && previous && id !== previous) throw new Error('同一关联号返回了不同的交易所订单号');
+  return id || previous;
+}
+
+function receiptId(answer: Row, link: string, previous: string, seen?: (id: string) => void): string {
   if (answer.orderLinkId !== undefined && answer.orderLinkId !== link) throw new Error('Bybit 委托回执关联号不一致');
-  return typeof answer.orderId === 'string' && answer.orderId.trim() ? answer.orderId : '';
+  const id = typeof answer.orderId === 'string' && answer.orderId.trim() ? answer.orderId : '';
+  return id || answer.orderLinkId === link ? observedId(previous, id, seen) : previous;
 }
 
 /** Cancels (optionally), then reads the order back up to RECONCILE_CHECKS times. A cancel receipt proves existence only. */
@@ -76,16 +83,13 @@ export async function reconcileOrder(client: OptionsClient, spec: Pick<OrderSpec
   let missing = previous.orderId === '' && cmp(previous.filledQty, '0') === 0;
   const seen = (id: string) => {
     missing = false;
-    hooks.seen?.(id);
-    if (id && outcome.orderId && id !== outcome.orderId) throw new Error('同一关联号返回了不同的交易所订单号');
-    if (id) outcome = { ...outcome, orderId: id };
+    outcome = { ...outcome, orderId: observedId(outcome.orderId, id, hooks.seen) };
   };
   if (cancel) {
     try {
       const answer = await client.cancel(spec.symbol, spec.link, AbortSignal.timeout(CALL_MS));
       missing = false;
-      const id = receiptId(answer, spec.link);
-      if (id || answer.orderLinkId === spec.link) seen(id);
+      outcome.orderId = receiptId(answer, spec.link, outcome.orderId, hooks.seen);
     }
     catch (error) { hooks.log(`期权订单 ${spec.link} 撤单未确认：${describe(error)}`); }
   }
@@ -160,8 +164,7 @@ export async function followOrder(client: OptionsClient, spec: OrderSpec, hooks:
           attempted = true;
           try {
             const answer = await client.create({ symbol: spec.symbol, side: spec.side, qty: spec.qty, price, link: spec.link, reduceOnly: spec.reduceOnly }, AbortSignal.timeout(CALL_MS), atTransmission(client, ticker, price, hooks));
-            outcome.orderId = receiptId(answer, spec.link);
-            if (outcome.orderId || answer.orderLinkId === spec.link) hooks.seen?.(outcome.orderId);
+            outcome.orderId = receiptId(answer, spec.link, outcome.orderId, hooks.seen);
           } catch (error) {
             // A refusal, or a request that never left, proves no order exists to reconcile.
             if (error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent')) attempted = false;
@@ -172,7 +175,8 @@ export async function followOrder(client: OptionsClient, spec: OrderSpec, hooks:
           hooks.record(outcome);
           hooks.checkStop();
         } else if (price !== lastPrice) {
-          await client.amend(spec.symbol, spec.link, price, AbortSignal.timeout(CALL_MS), atTransmission(client, ticker, price, hooks, false));
+          const answer = await client.amend(spec.symbol, spec.link, price, AbortSignal.timeout(CALL_MS), atTransmission(client, ticker, price, hooks, false));
+          outcome.orderId = receiptId(answer, spec.link, outcome.orderId, hooks.seen);
           lastPrice = price;
           outcome.price = price;
           hooks.checkStop();
@@ -219,8 +223,7 @@ export async function iocOrder(client: OptionsClient, spec: OrderSpec, hooks: Io
       attempted = true;
       try {
         const answer = await client.create({ symbol: spec.symbol, side: spec.side, qty: spec.qty, price, link: spec.link, reduceOnly: spec.reduceOnly, timeInForce: 'IOC' }, AbortSignal.timeout(CALL_MS), atTransmission(client, ticker, price, hooks));
-        outcome.orderId = receiptId(answer, spec.link);
-        if (outcome.orderId || answer.orderLinkId === spec.link) hooks.seen?.(outcome.orderId);
+        outcome.orderId = receiptId(answer, spec.link, outcome.orderId, hooks.seen);
       } catch (error) {
         if (error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent')) attempted = false;
         throw error;

@@ -102,8 +102,8 @@ export interface OptionsClient {
   /** One IOC limit in one-way mode; never reduce-only. */
   perpCreate(order: { side: 'Buy' | 'Sell'; qty: string; price: string; link: string }, signal: AbortSignal, beforeSend: () => void): Promise<Row>;
   /** As order(), for the perpetual: null only when the open list and the history were both read to the end and lack it. */
-  perpOrder(link: string, signal: AbortSignal): Promise<Row | null>;
-  perpExecutions(link: string, signal: AbortSignal): Promise<Row[]>;
+  perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void): Promise<Row | null>;
+  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[]) => void): Promise<Row[]>;
 }
 
 export interface OptionsClientOptions { marketClient?: MarketClient; credentials: LiveCredentials; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string }
@@ -145,7 +145,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     const before = now();
     const reply = await exchange(fetchImpl, timeoutMs, { url: `${host}/v5/market/time`, method: 'GET', maxBytes: 4096 }, { signal });
     const after = now();
-    const nano = codeOf(reply) === 0 && isRecord(reply.data) && isRecord(reply.data.result) ? reply.data.result.timeNano : undefined;
+    const nano = reply.status >= 200 && reply.status < 300 && codeOf(reply) === 0 && isRecord(reply.data) && isRecord(reply.data.result) ? reply.data.result.timeNano : undefined;
     if (typeof nano !== 'string' || !/^\d{1,25}$/.test(nano) || after - before > 5_000) throw new VenueError('read-failed', 'Bybit 服务器时间读取失败');
     const next = Math.round(Number(BigInt(nano) / 1_000_000n) - (before + after) / 2);
     if (!Number.isSafeInteger(next) || Math.abs(next) > MAX_CLOCK_OFFSET_MS) throw new VenueError('read-failed', `本机时钟与 Bybit 相差 ${next} 毫秒，超过上限`);
@@ -204,12 +204,12 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
   };
 
   // Closed records can leave the open list after a venue restart; absence from both is unknown, never a cancellation.
-  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string) => void, requireEnd?: boolean): Promise<Row | null> {
+  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, requireEnd?: boolean): Promise<Row | null> {
     for (const path of ['/v5/order/realtime', '/v5/order/history']) {
       let count = 0;
       const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
         for (const row of page) if (row.orderLinkId === link) {
-          seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '');
+          seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '', row);
         }
         count += page.length;
         if (count > 1 || page.some(row => row.orderLinkId !== link || row.symbol !== symbol || typeof row.orderId !== 'string' || !row.orderId.trim())) {
@@ -282,7 +282,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     },
     perpPositions: signal => pages('/v5/position/list', { category: 'linear', symbol: PERP_SYMBOL, limit: '200' }, ['symbol', 'side'], signal, undefined, true),
     perpCreate: ({ side, qty, price, link }, signal, guard) => signed('POST', '/v5/order/create', { category: 'linear', symbol: PERP_SYMBOL, side, orderType: 'Limit', qty, price, timeInForce: 'IOC', orderLinkId: link, positionIdx: 0, reduceOnly: false }, signal, guard),
-    perpOrder: (link, signal) => orderBy('linear', PERP_SYMBOL, link, signal, undefined, true),
-    perpExecutions: (link, signal) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, undefined, true),
+    perpOrder: (link, signal, seen) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true),
+    perpExecutions: (link, signal, onPage) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true),
   };
 }

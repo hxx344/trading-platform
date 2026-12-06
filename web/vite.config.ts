@@ -19,6 +19,8 @@ export default defineConfig({
     rolldownOptions: { output: { codeSplitting: { groups: [
       { name: 'vendor-react', test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
       { name: 'vendor-icons', test: /[\\/]node_modules[\\/]lucide-react[\\/]/ },
+      // Keep the HTML entry's static dependencies together when another feature adds a lazy import.
+      { name: 'index', test: /[\\/]web[\\/]index\.html$/ },
     ] } } },
     sourcemap: false,
     target: 'es2022',

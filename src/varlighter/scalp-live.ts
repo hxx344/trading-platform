@@ -1246,7 +1246,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
       rollback?.();
       if (!hadInActive) active.delete(position.id);
-      persistActive();
+      // The caller commits this withdrawal with its stop, retry or risk-limit decision.
+      dirtyKeys.active = true;
       throw new ScalpNotSentError(reason, kind);
     };
 
@@ -1442,7 +1443,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       );
     } catch (error) {
       if (error instanceof ScalpNotSentError) {
-        if (deps.stopped?.()) return;
+        if (error.kind === 'stopped' || deps.stopped?.()) {
+          persistState({});
+          return;
+        }
         noteCloseFail(position, error, '平仓单');
         return;
       }
@@ -1877,12 +1881,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         );
       } catch (error) {
         if (error instanceof ScalpNotSentError) {
-          if (error.kind === 'unsent' || error.kind === 'persist') {
+          const stopping = error.kind === 'stopped' || deps.stopped?.();
+          if (!stopping && (error.kind === 'unsent' || error.kind === 'persist')) {
             recordOrderError(candidate.pairKey, error.message);
             runtime.cooldown[candidate.pairKey] = now() + SCALP_REJECT_RETRY_MS;
-            persistRuntime();
           }
-          skip(candidate.pairKey, error.message);
+          persistState({});
+          if (!stopping) skip(candidate.pairKey, error.message);
           return;
         }
         throw error;
@@ -1965,7 +1970,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         );
       } catch (error) {
         if (error instanceof ScalpNotSentError) {
-          if (error.kind === 'stopped' || deps.stopped?.()) return;
+          if (error.kind === 'stopped' || deps.stopped?.()) {
+            persistState({});
+            return;
+          }
           if (error.kind === 'binding') {
             stuck(position, error.message);
             return;
@@ -1977,6 +1985,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
             position.closeReason = 'reverse';
             position.closeSignalAt = signalAt;
             position.retryAt = 0;
+            persistActive();
             await sendCloseOrder(position, entLeg);
             return;
           }

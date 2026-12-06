@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { varLighterViews, routePage } from '../src/dex/host.ts';
 import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
-import { HyperliquidStream, type SocketLike } from '../src/varlighter/feeds.ts';
+import { HyperliquidStream, MAX_DEPTH_MARKETS, type SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { comboPairs, lighterMarket, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
@@ -196,6 +196,29 @@ function fakeSink() {
   const ack = (batch: TickBatch, extra: Partial<TickAck> = {}) => state.handlers!.ack({ seq: batch.seq, rows: batch.ticks.length, written: batch.ticks.length, signals: batch.signals.length, bytes: 4096, full: false, error: null, ...extra });
   return { state, make, ack };
 }
+
+test('新录制批次接旧游标、重复批号不重复写信号；序号耗尽计丢弃，不影响其他腿或 Var 源时间', t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const db = openTickStore(file), reader = openTickReader(file);
+  closing(() => db.close()); closing(() => reader.close());
+  const leg = 'rh:BTC', old = k(T0, TICK_SEQ - 3);
+  db.appendTicks([[leg, old, 95, 96], ['var:BTC', k(T0, 1), 95, 96]]);
+  const writer = createTickWriter(db, () => {}), stream = writer.recordingStream();
+  const batch: TickBatch = { seq: 1, freshTicks: true, ticks: [
+    [leg, k(T0 - 10), null, null], [leg, k(T0 - 10, 1), 98, 99], [leg, k(T0 - 10, 2), 99, 100],
+    ['lighter:BTC', k(T0 - 10), 80, 81], ['var:BTC', k(T0, 1), 85, 86],
+  ], signals: [signal(T0)] };
+  const first = stream(batch);
+  assert.deepEqual([first.written, first.signals], [3, 1]);
+  assert.deepEqual(stream(batch), first);
+  assert.deepEqual(reader.ticksAfter(leg, old, 10).map(r => [r.k, r.bid]), [[old + 1, null], [old + 2, 98]]);
+  assert.deepEqual(reader.ticksAfter('var:BTC', 0, 10).map(r => r.bid), [95]);
+  assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
+  const next: TickBatch = { seq: 2, freshTicks: true, ticks: [[leg, k(T0 + 1), null, null], [leg, k(T0 + 1, 1), 100, 101]], signals: [] };
+  assert.equal(stream(next).written, 2);
+  assert.equal(stream(batch).written, 0);
+  assert.equal(reader.signalsAfter(null, 0, 10).length, 1);
+});
 
 test('没有双腿批次时，维护独立回报收紧与恢复、保留失败前的时刻，线程退出撤销其读数', t => {
   const sink = fakeSink(), recorder = createTickRecorder({ sink: sink.make });
@@ -598,7 +621,7 @@ function sample(symbol: string, t: number, mid: number): Sample {
   };
 }
 
-function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typeof createVarLighterEngine>[0]['tickSink']) {
+function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typeof createVarLighterEngine>[0]['tickSink'], markets = [MARKET]) {
   const { dir, closing } = tempDir(t), tickFile = path.join(dir, 'ticks.sqlite');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
@@ -616,7 +639,7 @@ function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typ
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
   const sockets = new Map<string, FakeSocket>();
   const engine = createVarLighterEngine({ store, tickStoreFile: tickFile, tickSink, now: () => state.clock, log: line => { state.logs.push(line); },
-    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: [MARKET] }),
+    fetchImpl: async (url: string) => url.includes('/account?') ? Response.json(account(Number(new URL(url).searchParams.get('value')))) : Response.json({ code: 200, order_book_details: markets }),
     connect: url => { const socket = new FakeSocket(); sockets.set(venueOf(url), socket); return socket; },
     liveKeys: keys, signerProblem: () => null, traders: venue => trader(venue) as never });
   let closed = false;
@@ -1289,6 +1312,82 @@ test('引擎：按币种名单录制与配对启用无关，名单从启用配�
     const btcRows = reader.ticksAfter('rh:BTC', 0, 50);
     assert.ok(btcRows.length > 0 && btcRows.every(row => Math.floor(row.k / TICK_SEQ) < T0 + 2_000), '移出前录到过，移出名单后启用中的配对也不录');
   } finally { reader.close(); }
+});
+
+test('双场所满额录制：启用实盘、持仓保留名额、平仓释放、停录复录的订阅与旧游标', async t => {
+  const extras = Array.from({ length: MAX_DEPTH_MARKETS }, (_, i) => ({ ...MARKET, symbol: `R${i + 1}`, market_id: i + 2 }));
+  const last = extras.at(-1)!;
+  const h = recordingEngine(t, T0, undefined, [MARKET, ...extras]);
+  const venues = ['rh', 'lighter'] as const;
+  await h.start();
+  const setEnabled = (enabled: boolean) => h.engine.views.settings({ revision: h.engine.views.state().settings.revision, symbols: { [LIVE_BTC]: { enabled } } });
+  setEnabled(false);
+  await h.engine.views.recording({ symbols: { BTC: false, ...Object.fromEntries(extras.map(m => [m.symbol, true])) } });
+  const orders = (venue: string) => h.sockets.get(venue)!.sent.filter(m => String(m.channel).startsWith('order_book/'));
+  const mode = () => h.engine.views.state().sources.record!.symbols!.find(row => row.symbol === last.symbol)?.legs.map(l => l.mode);
+  const depths = () => h.engine.views.state().sources.venues.filter(v => v.venue === 'rh' || v.venue === 'lighter').map(v => v.depth.map(d => d.marketId));
+  const pushBooks = (mid: number) => {
+    for (const v of venues) h.sockets.get(v)!.push({ ...bookOf(mid), channel: `order_book:${last.market_id}` });
+  };
+  for (const v of venues) h.sockets.get(v)!.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: {
+    [last.market_id]: { market_id: last.market_id, best_bid_price: '95', best_ask_price: '96', mark_price: '95.5' },
+  } });
+  h.state.clock++; pushBooks(100);
+  assert.deepEqual(mode(), ['tick', 'tick']);
+  assert.deepEqual(depths(), [[], []]);
+
+  let stopped = false, wake!: () => void;
+  const paused = new Promise<void>(resolve => { wake = resolve; });
+  const loop = h.engine.loop({ stopped: () => stopped, pause: () => paused });
+  const reader = openTickReader(h.tickFile);
+  try {
+    const cursors = venues.map(v => reader.ticksAfter(`${v}:${last.symbol}`, 0, 10).at(-1)!);
+    assert.deepEqual(cursors.map(r => r.bid), [99.99, 99.99]);
+    const offsets = venues.map(v => orders(v).length);
+    h.state.clock += 100;
+    setEnabled(true); setEnabled(true);
+    assert.deepEqual(mode(), ['stats', 'stats']);
+    assert.deepEqual(depths(), [[1], [1]]);
+    for (const [i, v] of venues.entries()) assert.deepEqual(orders(v).slice(offsets[i]).map(m => [m.type, m.channel]),
+      [['unsubscribe', `order_book/${last.market_id}`], ['subscribe', 'order_book/1']]);
+
+    // 实盘替身成交后撤掉策略启用：持仓仍占两边名额，直到正式平仓完成。
+    await h.engine.refreshAccounts(() => AbortSignal.timeout(1_000));
+    h.state.clock = T0 + 6_000;
+    h.sockets.get('lighter')!.push(bookOf(100)); h.sockets.get('rh')!.push(bookOf(101.02));
+    await h.engine.live()!.idle();
+    const position = h.engine.live()!.active()[0]!;
+    assert.equal(position.state, 'open');
+    setEnabled(false);
+    assert.deepEqual(mode(), ['stats', 'stats']);
+    assert.deepEqual(depths(), [[1], [1]]);
+    h.engine.views.liveClose({ id: position.id });
+    await h.engine.live()!.idle();
+    assert.equal(h.engine.live()!.active().length, 0);
+    assert.deepEqual(mode(), ['tick', 'tick']);
+    assert.deepEqual(depths(), [[], []]);
+    h.state.clock++; pushBooks(101);
+
+    await h.engine.views.recording({ enabled: false });
+    assert.equal(h.engine.views.state().sources.record!.on, false);
+    h.state.clock -= 2;
+    pushBooks(105);
+    await h.engine.views.recording({ enabled: true });
+    h.state.clock++; pushBooks(102);
+    await h.engine.views.recording({ enabled: false });
+    for (const [i, v] of venues.entries()) {
+      const rows = reader.ticksAfter(`${v}:${last.symbol}`, cursors[i].k, 30);
+      assert.deepEqual(rows.map(r => r.bid), [null, 95, null, 100.99, null, 101.99], `${v} 的退订同步慢价、恢复与重开首价均在断点之后`);
+      assert.ok(rows.every((r, j) => r.k > (j ? rows[j - 1].k : cursors[i].k)));
+      const active = new Set<string>();
+      for (const m of orders(v)) {
+        if (m.type === 'subscribe') { assert.ok(!active.has(String(m.channel))); active.add(String(m.channel)); }
+        else assert.ok(active.delete(String(m.channel)));
+        assert.ok(active.size <= MAX_DEPTH_MARKETS);
+      }
+      assert.equal(active.size, 0);
+    }
+  } finally { reader.close(); stopped = true; wake(); await loop; }
 });
 
 test('引擎：分场所开关控制单腿与信号过滤', async t => {

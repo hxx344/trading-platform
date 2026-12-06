@@ -7,11 +7,13 @@ import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '..
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { AsterWickViews } from '../service/aster-wick.ts';
 import type { WickEngine } from './engine.ts';
+import { parseOrderDetailQuery } from './order-detail.ts';
 import { sanitizeErrorText, type WickMode } from './types.ts';
 
 const basePath = '/api/aster-wick';
 const unwindPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
 const dismissPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/dismiss$/;
+const ordersPath = /^\/api\/aster-wick\/positions\/([0-9A-Fa-f-]{36})\/orders$/;
 const SETUP_MAX_BYTES = 16 * 1024;
 
 export type AsterWickHttpTarget = AsterWickViews | WickEngine;
@@ -112,6 +114,11 @@ export function asterWickHttp(target: AsterWickHttpTarget | undefined): ModuleHt
           mode: parseModeFilter(searchParams.get('mode')),
         };
         return ok(isViews(active) ? active.history(opts) : active.historyView(opts));
+      }),
+      route('GET', ordersPath, (active, { params, url: { searchParams } }) => {
+        const query = parseOrderDetailQuery(searchParams);
+        const positionId = params[0]!;
+        return ok(isViews(active) ? active.positionOrders(positionId, query) : active.positionOrdersView(positionId, query));
       }),
       route('GET', `${basePath}/telemetry`, (active, { url: { searchParams } }) => {
         const rawHours = Number(searchParams.get('hours') ?? '24');

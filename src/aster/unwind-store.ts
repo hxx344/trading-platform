@@ -9,7 +9,8 @@ import type { UnwindConfig, UnwindLeg, UnwindOrderState, UnwindTaskStatus, Unwin
 
 export const UNWIND_DB_FILE = 'aster-unwind.sqlite';
 const UNWIND_SCHEMA_VERSION = 1;
-const RETENTION_MS = 90 * 86_400_000;
+export const UNWIND_RETENTION_DAYS = 90;
+const RETENTION_MS = UNWIND_RETENTION_DAYS * 86_400_000;
 const FILL_REBUILD_TASK_LIMIT = 12;
 const FILL_REBUILD_ORDER_LIMIT = 256;
 const NEEDS_FILL_REBUILD = `CASE WHEN json_valid(json) THEN
@@ -132,6 +133,31 @@ export interface UnwindOrderRecord {
   updatedAt: number;
 }
 
+export interface UnwindOrderPageCursor {
+  createdAt: number;
+  rowId: number;
+  upto: number;
+}
+
+export interface UnwindOrderPage {
+  orders: UnwindOrderRecord[];
+  next: UnwindOrderPageCursor | null;
+  upto: number;
+}
+
+export interface UnwindLegOrderTotals {
+  orders: number;
+  filledOrders: number;
+  filledQty: string;
+  unsettledOrders: number;
+  missingPriceOrders: number;
+}
+
+export interface UnwindOrderTotals {
+  total: number;
+  legs: Record<UnwindLeg, UnwindLegOrderTotals> | null;
+}
+
 export interface UnwindCommandRow {
   requestId: string;
   kind: string;
@@ -157,6 +183,8 @@ export interface UnwindStore {
   getOrder(clientOrderId: string): UnwindOrderRecord | null;
   listOpenOrders(taskId: string): UnwindOrderRecord[];
   listTaskOrders(taskId: string, limit?: number): UnwindOrderRecord[];
+  pageTaskOrders(taskId: string, cursor: UnwindOrderPageCursor | null, limit: number): UnwindOrderPage;
+  taskOrderTotals(taskId: string, upto: number, scanLimit: number): UnwindOrderTotals;
   insertOrder(order: UnwindOrderRecord): void;
   updateOrder(order: UnwindOrderRecord): void;
   getCommand(requestId: string): UnwindCommandRow | null;
@@ -266,6 +294,21 @@ export function openUnwindStore(dir: string): UnwindStore {
     UNION ALL SELECT rowid, created_at, json FROM unwind_orders WHERE task_id = :task AND created_at < :at
     ORDER BY created_at DESC, rowid ASC LIMIT :size`);
   let fillsRebuilt = false;
+  // Pages share one rowid ceiling so orders inserted while paging cannot shift the set; same order as rebuildOrders.
+  const orderPage = db.prepare(`SELECT rowid, created_at, json FROM unwind_orders
+    WHERE task_id = :task AND rowid <= :upto AND created_at = :at AND rowid > :row
+    UNION ALL SELECT rowid, created_at, json FROM unwind_orders WHERE task_id = :task AND rowid <= :upto AND created_at < :at
+    ORDER BY created_at DESC, rowid ASC LIMIT :size`);
+  const orderCeiling = db.prepare('SELECT coalesce(max(rowid), 0) AS upto FROM unwind_orders WHERE task_id = ?');
+  const orderCount = db.prepare('SELECT count(*) AS n FROM unwind_orders WHERE task_id = ? AND rowid <= ?');
+  const orderFills = db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? AND rowid <= ?');
+  const parseTaskOrder = (taskId: string, json: string): UnwindOrderRecord => {
+    try {
+      const order = JSON.parse(json) as UnwindOrderRecord;
+      if (order?.taskId === taskId && (order.leg === 'sellLong' || order.leg === 'buyShort')) return order;
+    } catch { /* Reported below with the task it belongs to. */ }
+    throw new UnwindTaskDataError(`拆单任务 ${taskId} 有委托记录损坏，原记录已保留，请核对`);
+  };
 
   return {
     db,
@@ -357,6 +400,36 @@ export function openUnwindStore(dir: string): UnwindStore {
     listOpenOrders: taskId => (db.prepare('SELECT json FROM unwind_orders INDEXED BY unwind_orders_open WHERE task_id = ? AND settled = 0 ORDER BY created_at ASC, rowid DESC')
       .all(taskId) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
     listTaskOrders: (taskId, limit = 50) => (db.prepare('SELECT json FROM unwind_orders WHERE task_id = ? ORDER BY created_at DESC LIMIT ?').all(taskId, limit) as { json: string }[]).map(row => JSON.parse(row.json) as UnwindOrderRecord),
+    pageTaskOrders(taskId, cursor, limit) {
+      const upto = cursor?.upto ?? Number((orderCeiling.get(taskId) as { upto: number }).upto);
+      const rows = orderPage.all({
+        task: taskId, upto, at: cursor?.createdAt ?? Number.MAX_SAFE_INTEGER, row: cursor?.rowId ?? 0, size: limit + 1,
+      }) as { rowid: number; created_at: number; json: string }[];
+      const page = rows.slice(0, limit);
+      const last = page.at(-1);
+      return {
+        orders: page.map(row => parseTaskOrder(taskId, row.json)),
+        next: rows.length > limit && last ? { createdAt: Number(last.created_at), rowId: Number(last.rowid), upto } : null,
+        upto,
+      };
+    },
+    taskOrderTotals(taskId, upto, scanLimit) {
+      const total = Number((orderCount.get(taskId, upto) as { n: number }).n);
+      if (total > scanLimit) return { total, legs: null };
+      const empty = (): UnwindLegOrderTotals => ({ orders: 0, filledOrders: 0, filledQty: '0', unsettledOrders: 0, missingPriceOrders: 0 });
+      const legs: Record<UnwindLeg, UnwindLegOrderTotals> = { sellLong: empty(), buyShort: empty() };
+      for (const row of orderFills.all(taskId, upto) as { json: string }[]) {
+        const order = parseTaskOrder(taskId, row.json);
+        const leg = legs[order.leg];
+        leg.orders++;
+        if (!order.settled) leg.unsettledOrders++;
+        if (isZero(order.filledQuantity)) continue;
+        leg.filledOrders++;
+        leg.filledQty = add(leg.filledQty, order.filledQuantity);
+        if (missingPrice(order)) leg.missingPriceOrders++;
+      }
+      return { total, legs };
+    },
     insertOrder(order) {
       db.prepare('INSERT INTO unwind_orders (client_order_id, task_id, leg, account_id, state, settled, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(order.clientOrderId, order.taskId, order.leg, order.accountId, order.state, order.settled ? 1 : 0, order.createdAt, order.updatedAt, JSON.stringify(order));

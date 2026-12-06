@@ -5,6 +5,8 @@
 // single-robot mode did. The schedule is kept in notify.sqlite: a restart keeps the next due time, missed periods are
 // skipped rather than sent in a burst, and a send that keeps failing gives up on its period after three tries. The
 // interval comes from config.json until it is set on the 设置 page, which then wins; the page can also ask for a card now.
+// The oil and options modules add a short section each (summary-modules.ts); a service with neither them nor pairs sends
+// nothing, and one with them but no pairs sends a card without the ASTER parts.
 import { DatabaseSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { sendFeishu } from './feishu.ts';
@@ -43,7 +45,20 @@ export interface SummaryInput {
   intervalMinutes: number;
   /** One line each from other modules (CrossEx: groups, total notional, pending orders), shown above the footer. */
   extraLines?: string[];
+  /** The configured oil and options modules (disabled ones are not configured), after the pairs. */
+  modules?: SummaryModule[];
 }
+/** A module's section: its state, the last good read and its job counts only, never amounts (no sum across currencies). */
+export type SummaryModule = { name: string; failed: string } | {
+  name: string; status: string; running: boolean;
+  /** The last good read; null: none yet (or unknown while the module is not running). */
+  readAt: number | null; staleAfterMs: number;
+  /** The latest read failed; readAt keeps the one before. */
+  readError: string | null;
+  /** null: unknown (the module is not running). */
+  unfinished: number | null; review: number | null;
+  note?: string;
+};
 
 const TRANSFER_STATE: Record<string, string> = { prepared: '准备中', sending: '发送中', acknowledged: '已受理待结算', unknown: '结果未知' };
 const ADL_STATUS: Record<string, string> = { active: '自动减仓中', blocked: '受阻', halted: '已停止', watching: '观察中', completed: '已完成' };
@@ -132,6 +147,24 @@ function pairBlock(pair: SummaryPair, now: number): { urgent: boolean; elements:
   return { urgent: urgent(pair), elements };
 }
 
+const stamp = (at: number): string => { const t = china(at); return `${two(t.getUTCMonth() + 1)}-${two(t.getUTCDate())} ${two(t.getUTCHours())}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())} UTC+8`; };
+const ago = (ms: number): string => {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds < 120 ? `${seconds} 秒前` : seconds < 7_200 ? `${Math.round(seconds / 60)} 分钟前` : `${Math.round(seconds / 3_600)} 小时前`;
+};
+
+function moduleBlock(module: SummaryModule, now: number): unknown[] {
+  if ('failed' in module) return [label(`${text(module.name, 24)}  |  读取失败`, 'heading', 'orange'), label(`摘要读取失败：${text(module.failed, 160)}`, 'normal', 'orange')];
+  const elements: unknown[] = [label(`${text(module.name, 24)}  |  ${text(module.status, 80)}`, 'heading', module.running ? 'default' : 'orange')];
+  if (module.readAt === null) elements.push(label(module.running ? '尚未成功读取' : '最后成功读取 未知', 'notation', 'orange'));
+  else if (now - module.readAt > module.staleAfterMs) elements.push(label(`数据过期：最后成功读取 ${stamp(module.readAt)}（${ago(now - module.readAt)}）`, 'normal', 'orange'));
+  else elements.push(label(`最后成功读取 ${stamp(module.readAt)}（${ago(now - module.readAt)}）`, 'notation'));
+  if (module.readError) elements.push(label(`最近一次读取失败：${text(module.readError, 160)}`, 'normal', 'orange'));
+  const count = (value: number | null) => value === null ? '未知' : String(value);
+  elements.push(label(`未结束任务 ${count(module.unfinished)} · 待人工核对 ${count(module.review)}${module.note ? `（${text(module.note, 60)}）` : ''}`, 'normal', module.review ? 'orange' : 'default'));
+  return elements;
+}
+
 /** Sum of the unrealized PnL on every pair's two sides; null while a side has not been read. */
 function totalPnl(pairs: SummaryPair[]): { value: string | null; stale: boolean } {
   let value = '0', stale = false;
@@ -148,33 +181,36 @@ function totalPnl(pairs: SummaryPair[]): { value: string | null; stale: boolean 
 
 /** The card (Feishu card JSON 2.0) for `input` at `now`. */
 export function summaryCard(input: SummaryInput, now: number): Record<string, unknown> {
+  const aster = input.pairs.length > 0;
   const pnl = totalPnl(input.pairs);
   const sign = pnl.value === null ? 0 : cmp(pnl.value, '0');
-  let elements: unknown[] = metric('实盘合计浮盈亏 · USD1', amount(pnl.value), 'heading-1', sign < 0 ? 'red' : sign > 0 ? 'green' : 'default');
+  let elements: unknown[] = aster ? metric('实盘合计浮盈亏 · USD1', amount(pnl.value), 'heading-1', sign < 0 ? 'red' : sign > 0 ? 'green' : 'default') : [];
   if (pnl.stale) elements.push(label('浮盈亏含未刷新快照', 'notation', 'orange'));
+  // Kept whole (a few short lines each) and counted against the size limit before the pairs are.
+  const modules = (input.modules ?? []).flatMap((module, index) => [...(aster || index ? [{ tag: 'hr' }] : []), ...moduleBlock(module, now)]);
   const blocks = input.pairs.map(pair => pairBlock(pair, now)).sort((a, b) => Number(b.urgent) - Number(a.urgent));
   const connected = input.streams.filter(stream => stream.connected).length;
   const footer = [`推送 ${input.streams.length ? `已连接 ${connected} / ${input.streams.length}` : '未配置'}`, `API 近一分钟 ${input.budget.usedLastMinute} / ${input.budget.limitPerMinute}`];
   const day = new Date(now).toISOString().slice(0, 10);
-  const tail: unknown[] = [{ tag: 'hr' }, label(footer.join(' · '), 'notation'), label(`金额 USD1 · UTC 日期 ${day} · 每 ${input.intervalMinutes} 分钟`, 'notation', 'grey')];
-  const lastError = input.streams.find(stream => !stream.connected && stream.lastError)?.lastError;
+  const tail: unknown[] = aster ? [{ tag: 'hr' }, label(footer.join(' · '), 'notation'), label(`金额 USD1 · UTC 日期 ${day} · 每 ${input.intervalMinutes} 分钟`, 'notation', 'grey')]
+    : [{ tag: 'hr' }, label(`UTC 日期 ${day} · 每 ${input.intervalMinutes} 分钟`, 'notation', 'grey')];
+  const lastError = !aster ? undefined : input.streams.find(stream => !stream.connected && stream.lastError)?.lastError;
   if (lastError) tail.splice(1, 0, label(`推送：${text(lastError, 120)}`, 'normal', 'orange'));
-  if (input.budget.coolingUntil !== null && input.budget.coolingUntil > now) tail.splice(1, 0, label(`API 冷却等待 ${Math.ceil((input.budget.coolingUntil - now) / 1000)} 秒${input.budget.reason ? `：${text(input.budget.reason, 80)}` : ''}`, 'normal', 'orange'));
+  if (aster && input.budget.coolingUntil !== null && input.budget.coolingUntil > now) tail.splice(1, 0, label(`API 冷却等待 ${Math.ceil((input.budget.coolingUntil - now) / 1000)} 秒${input.budget.reason ? `：${text(input.budget.reason, 80)}` : ''}`, 'normal', 'orange'));
   for (const line of (input.extraLines ?? []).toReversed()) tail.splice(1, 0, label(text(line, 200), 'normal'));
-  const at = china(now);
   const card = {
-    schema: '2.0', config: { summary: { content: 'ASTER 定时运行摘要' } },
-    header: { template: 'turquoise', title: { tag: 'plain_text', content: 'ASTER 运行摘要' }, subtitle: { tag: 'plain_text', content: `${two(at.getUTCMonth() + 1)}-${two(at.getUTCDate())} ${two(at.getUTCHours())}:${two(at.getUTCMinutes())}:${two(at.getUTCSeconds())} UTC+8` } },
+    schema: '2.0', config: { summary: { content: aster ? 'ASTER 定时运行摘要' : '定时运行摘要' } },
+    header: { template: 'turquoise', title: { tag: 'plain_text', content: aster ? 'ASTER 运行摘要' : '运行摘要' }, subtitle: { tag: 'plain_text', content: stamp(now) } },
     body: { direction: 'vertical', padding: '16px', vertical_spacing: '12px', elements: [] as unknown[] },
   };
   let omitted = 0;
   for (const block of blocks) {
     const candidate = [...elements, { tag: 'hr' }, ...block.elements];
-    card.body.elements = [...candidate, ...tail];
+    card.body.elements = [...candidate, ...modules, ...tail];
     if (Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES) elements = candidate; else omitted += 1;
   }
   if (omitted) elements.push(label(`另有 ${omitted} 个配对未展开，请在页面查看；异常优先。`, 'notation'));
-  card.body.elements = [...elements, ...tail];
+  card.body.elements = [...elements, ...modules, ...tail];
   return card;
 }
 
@@ -248,12 +284,14 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     sending = true;
     try {
       const input = collect();
-      // A service that runs oil only has nothing for an ASTER card: the period passes without a post.
-      if (!input.pairs.length) { advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary); return; }
+      // Neither pairs nor an oil or options section: nothing to report, the period passes without a post.
+      const modules = input.modules ?? [];
+      if (!input.pairs.length && !modules.length) { advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary); return; }
       await sendFeishu(robot.secret, { msg_type: 'interactive', card: summaryCard({ ...input, intervalMinutes: interval / 60_000 }, at) }, { now, ...(fetchImpl ? { fetchImpl } : {}) });
       db.prepare('UPDATE summary_schedule SET last_sent_at = ?, last_sent_robot = ? WHERE id = 1').run(now(), robot.kind);
       advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary);
-      log(`定时运行摘要已发送（${input.pairs.length} 个配对，${ROBOT_NAME[robot.kind]}）`);
+      const parts = [...(input.pairs.length ? [`${input.pairs.length} 个配对`] : []), ...modules.map(module => module.name)];
+      log(`定时运行摘要已发送（${parts.join('、')}，${ROBOT_NAME[robot.kind]}）`);
     } catch (error) {
       const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
       const attempts = row.attempts + 1;

@@ -472,3 +472,16 @@ test('对称目标量超当前持仓自动置空、清除默认记录与多标�
   assert.equal(Object.hasOwn(safeParsed.pairs.xau.symbols, 'constructor'), false);
   assert.equal(safeParsed.pairs.xau.symbols.XAGUSD1.clipQty, '20');
 });
+
+test('逐笔委托对平只比较原值，缺均价显示未知不补零', async () => {
+  const { legFillReconcile, orderAveragePriceText, unwindTaskOrdersPath } = await import('../src/unwind-form.ts');
+  assert.equal(legFillReconcile('1.50', '1.5'), 'match');
+  assert.equal(legFillReconcile('0.5', '0.4'), 'mismatch');
+  assert.equal(legFillReconcile('0.5', null), 'unknown');
+  assert.equal(orderAveragePriceText({ filledQuantity: '0.3', averagePrice: null }), '未知');
+  assert.equal(orderAveragePriceText({ filledQuantity: '0.3', averagePrice: '0' }), '未知');
+  assert.equal(orderAveragePriceText({ filledQuantity: '0', averagePrice: null }), '—');
+  assert.equal(orderAveragePriceText({ filledQuantity: '1', averagePrice: '44.05' }), '44.05');
+  assert.equal(unwindTaskOrdersPath('abc', null), '/api/aster/unwind/abc/orders?limit=50');
+  assert.equal(unwindTaskOrdersPath('abc', '1-2-3'), '/api/aster/unwind/abc/orders?limit=50&cursor=1-2-3');
+});

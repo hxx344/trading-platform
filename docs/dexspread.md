@@ -1320,7 +1320,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
   - `ticks(leg, k, bid, ask)`，主键 `(leg, k)`，无 rowid。`k = 本机接收毫秒 × 1000 + 同一毫秒内的序号`，同一条腿单调递增；时钟回拨时沿用上一条的毫秒只加序号，同一毫秒超过 1000 条的丢弃并计数。
   - `signals(id, t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask)`。
 - 写入在独立工作线程（`tick-worker.ts`，环境变量 v0.139.0 前为空、之后只带代理项，见第 36.3 节，L211）。主线程只把行放进内存缓冲，主循环每秒把一批交给工作线程，一批一个事务。主线程不为录制做任何磁盘写。
-- 保留 7 天（`TICK_RETENTION_DAYS`），工作线程每分钟删过期行。库的在用页超过 20 GiB（`TICK_MAX_BYTES`），或库所在磁盘的剩余空间低于 2 GiB（`TICK_MIN_FREE_BYTES`，同盘还有交易状态要落盘）时，停止写入逐笔一档与信号并每 10 分钟记一条日志；库降到上限的 90% 以下、剩余空间回到 2.2 GiB 以上恢复（两个条件各算各的）。按周末约每天一百万条估，7 天远低于上限；美股盘中的实际条数登记待实测。
+- 保留 7 天（`TICK_RETENTION_DAYS`；v0.200.0 起可在页面设为 1–30 天，见 30.9），工作线程每分钟删过期行。库的在用页超过 20 GiB（`TICK_MAX_BYTES`），或库所在磁盘的剩余空间低于 2 GiB（`TICK_MIN_FREE_BYTES`，同盘还有交易状态要落盘）时，停止写入逐笔一档与信号并每 10 分钟记一条日志；库降到上限的 90% 以下、剩余空间回到 2.2 GiB 以上恢复（两个条件各算各的）。按周末约每天一百万条估，7 天远低于上限；美股盘中的实际条数登记待实测。
 - 没有开关：服务运行且有启用的配对就录。停用的办法是回滚版本。（v0.158.0 起已新增持久化总开关与分场所开关及页面控制入口，详见第 46 节。）
 
 ### 30.4 失败时会怎样
@@ -1355,7 +1355,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 30.7 本次不做（登记）
 
 - 用录制数据重放的延迟回测（各场所下单延迟、先发腿、静默毫秒数、双腿同发）与本机拉取工具。
-- 录制开关与保留天数的页面设置（注：录制总开关与 6 场所分开关已于第 46 节 v0.158.0 实现，保留天数设置仍不做）。
+- 录制开关与保留天数的页面设置（注：录制总开关与 6 场所分开关已于第 46 节 v0.158.0 实现，保留天数设置于 v0.200.0 实现，见 30.9）。
 - 盘口深度与一档数量的录制。
 - 工作线程长期起不来时的运维告警（现在只有每 30 秒的日志与 `sources.record.error`）。
 - 写入端读的是真实磁盘剩余空间：工作线程与引擎的几条用例要求测试机临时目录剩余 2 GiB 以上（GitHub 托管 runner 满足）。
@@ -1369,6 +1369,20 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 - 三轮独立只读审查（`r3-reviewer`），记录在 [reviews/2026-11-29-dexspread-tick-record.md](reviews/2026-11-29-dexspread-tick-record.md)。
 - 没有验证：真实行情下的写入量、库大小与对事件循环的影响；真实工作线程下应答的时序。登记在 [live-results.md](live-results.md)。
 
+### 30.9 页面设置保留天数（v0.200.0，R2，回滚版本 v0.199.1，#119）
+
+定为 R2 的原因：只改录制设置的一个字段与录制写入端的清理阈值，缩短会删除录制数据（只是研究用的逐笔与信号，不涉及交易状态）；不改交易开关、行情订阅、策略判断与下单路径。
+
+- **设置字段**：保留天数存在录制设置 `tickRecording`（`varlighter.sqlite` 的状态键，与总开关、分场所开关、币种名单同一份）的 `retentionDays`，只收 1–30 的整数（`TICK_RETENTION_MIN_DAYS`、`TICK_RETENTION_MAX_DAYS`，在 `tick-store.ts`）。越界、非整数、字符串一律 400。没有这一项（旧设置、从没改过）按 `TICK_RETENTION_DAYS` 即 7 天，行为与之前相同；只改别的开关不会凭空写入这一项。已保存的值损坏时记一条日志并按 7 天。上界取 30 天：按第 30.3 节的估算，7 天远低于 20 GiB，30 天在盘中写入量较大时可能先碰到 20 GiB 或剩余空间保护；保护仍按原阈值停写，不因保留期变化而放宽。容量保护只停写、不提前删旧数据，空间要等数据按保留期到期才腾出来，所以保留期越长，触顶后的停写可能持续越久（最长接近保留天数）；要尽快恢复写入就缩短保留期。
+- **保存路径**：仍是 `POST /api/varlighter/recording`，请求体多两项 `retentionDays` 与 `retentionConfirm: { from, to }`。新值与其他开关一起在一个状态库事务里写入（设置与审计事件同一事务），重启后只会读到完整的旧设置或完整的新设置。事务失败时接口报错，内存里的设置与写入端都保持旧值。保存成功后才把新保留期交给写入端。
+- **写入端跟随**：录制器持有已保存的保留期。工作线程拉起时经 `workerData.retentionMs` 拿到它（线程一起来就维护一次，必须先用对值）；运行中改了就发 `{ type: 'retention', ms }`，线程立即按新值维护一次并回报。进程内写入端（测试、本地预览）在下一批交来时维护。每次成功维护的回报 `sources.record.storage` 多一项 `retentionMs`，是那次清理实际用的保留期；`policy.retentionDays` 是已保存的值，另给 `minRetentionDays`、`maxRetentionDays`。总开关关着时写入端不运行，既不写也不清理，重新打开后按已保存的值清理。只读接口 `ticks`、`signals` 应答里的 `retentionDays` 改为已保存的值。
+- **缩短前预览**：`POST /api/varlighter/recording/retention-preview`，请求体 `{ retentionDays }`，只读，应答 `{ fromDays, toDays, shortens, at, cutoffAt, range, database, legs: { total, affected }, ticks: { rows, capped }, signals: { rows, capped }, bytes, confirm }`。口径：`cutoffAt = 预览时刻 − toDays 天`；在主线程的只读连接上逐腿按主键取最早一行，得出受影响的腿数与最早时刻（`range` 为最早一行到 `cutoffAt`，没有要删的为 `null`）；逐笔按 `(leg, k)` 主键区间计数、信号按 `signals_t` 索引计数，各自数到 10 万行（`TICK_PREVIEW_COUNT_MAX`）就停，`capped` 为真时页面写「至少」。不经写入线程，不阻塞写入。`bytes` 只是当前在用字节：删除后的空页留在库里复用、文件不变小，能释放多少不估算。录制库还没建出来时 `database` 为 `false`、计数为 0；库文件在而打不开时报 503，与只读接口一致。参考腿映射 `pair_refs`、`pair_ref_sources` 也按同一截止时刻清理，预览不单独计数。
+- **确认绑定**：缩短（新值小于当前生效值）的保存请求必须带预览应答里的 `confirm`（`{ from: 当前天数, to: 目标天数 }`），否则 409 `retention_confirm_required`；`from` 或 `to` 与服务端此刻的值不一致（期间别的页面改过，或目标值变了）时 409 `retention_confirm_stale`，要求重新预览。`retentionConfirm` 不能脱离 `retentionDays` 单独提交。延长不需要确认。页面取消预览不发任何请求，不改设置也不删数据。实际删除发生在写入端下一次维护，按维护那一刻的时间截止，比预览时刻晚几秒到一分钟，多删的只是这段时间里新到期的行。
+- **鉴权**：两个接口都走原有 DEX 页面转发，POST 需要页面会话与 `x-pa-executor` 头；只读令牌白名单里没有这两个路径，读写都被拒绝。
+- **页面**：`web/src/varlighter/RecordingPanel.tsx` 在录制控制区新增「保留天数」一行（输入框与「保存保留期」按钮，样式沿用 `vl-record-add`，新增的几条规则在 `styles.css` 录制小节）。延长直接保存；缩短先请求预览，在警告框里列出截止时刻、删除时段、腿数、逐笔与信号行数和空间说明，点「确认缩短到 N 天」才保存，「取消，不改保留期」只关掉预览。保存后按应答判断：服务没采用新值报错；写入端已回报新值显示已生效；总开关关着、总开关开着但写入端没在运行、写入端还没按新值维护或旧线程不回报时分别如实提示。预览返回时保留期已被别处改成不需要缩短的值，警告框只说明不会删除数据，确认按钮不可用。「共享录制库」一行在写入端上次清理用的值与已保存的值不同时注明。旧服务的 `policy` 没有上下界，页面不显示这一行。表单逻辑在 `varlighter-form.ts`（`recordRetentionInput`、`recordingRetentionBody`、`retentionPreviewLines`、`retentionApplied`）。
+- **涉及文件**：`src/varlighter/{tick-store,tick-worker,recorder,recording,views,engine}.ts`、`src/dex/host.ts`、`web/src/varlighter/{RecordingPanel.tsx,varlighter-form.ts}`、`web/src/api.ts`（预览按只读查询处理超时文案）、`web/src/styles.css`。没有改 `ticks.sqlite` 的结构。
+- **回滚到 v0.199.1**：直接回退。旧版本读设置时忽略 `retentionDays`，按 7 天清理；之前设得更长的，旧版本第一次维护就会删掉 7 天之前的数据。旧版本再保存录制开关时会去掉这一项。
+- **验证**：`test/dex-tick-retention.test.ts`（上下界与旧设置兼容、写入端改值后的清理与回报、预览计数与上限、未确认与确认过期不保存、确认后按新值清理、延长免确认、重启沿用、保存失败保持旧值、线程拉起与运行中改值、真实录制线程的回报、页面路由与只读令牌）与 `web/test/recording-retention-form.test.mjs`（页面输入、请求体、预览说明、生效判断）。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](reviews/2026-12-07-issue-evidence-views-and-summary.md)。
 ## 31. 止损持续确认（v0.133.0，R3，回滚版本 v0.132.0）
 
 定为 R3 的原因：改的是实盘平仓信号到下单的路径（`engine.ts` 的止损判断）和执行参数的存储（新增一个状态键）。

@@ -6,7 +6,7 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VarPriceSource, VenueId } from '../../../src/varlighter/model.ts';
 import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { ScalpExit, ScalpFillClock, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
+import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 
 export type { PairModeResult, PairStrategyMode, RecordSettings, RecordVenue };
@@ -136,6 +136,48 @@ export function recordingToggleBody(change: { enabled?: boolean; venue?: { id: R
     ...(change.venue !== undefined ? { venues: { [change.venue.id]: change.venue.on } } : {}),
     ...(change.symbol !== undefined ? { symbols: { [change.symbol.id]: change.symbol.on } } : {}),
   };
+}
+
+/** 录制保留天数的上下界（docs/dexspread.md 第 30.9 节），同 src/varlighter/tick-store.ts；服务在 policy 里给出时以服务为准。 */
+export const RECORD_RETENTION_MIN_DAYS = 1;
+export const RECORD_RETENTION_MAX_DAYS = 30;
+const RECORD_DAY_MS = 86_400_000;
+export function recordRetentionInput(raw: string, current: number, min = RECORD_RETENTION_MIN_DAYS, max = RECORD_RETENTION_MAX_DAYS): { ok: true; days: number; shortens: boolean } | { ok: false; error: string } {
+  const text = raw.trim();
+  const days = /^\d{1,3}$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(days) || days < min || days > max) return { ok: false, error: `保留天数须为 ${min}–${max} 的整数` };
+  if (days === current) return { ok: false, error: `保留期已是 ${days} 天` };
+  return { ok: true, days, shortens: days < current };
+}
+/** 保存保留期的请求体。缩短时 confirm 是预览应答里的 confirm，原样带回。 */
+export function recordingRetentionBody(days: number, confirm?: { from: number; to: number } | null): { retentionDays: number; retentionConfirm?: { from: number; to: number } } {
+  return { retentionDays: days, ...(confirm ? { retentionConfirm: { from: confirm.from, to: confirm.to } } : {}) };
+}
+/** 缩短保留期前的影响说明，一项一行。time 把毫秒时刻格式化成页面上的时间。 */
+export function retentionPreviewLines(preview: RecordRetentionPreview, time: (at: number) => string): string[] {
+  const n = (value: number) => value.toLocaleString('zh-CN');
+  if (!preview.shortens) return [`当前保留期已是 ${preview.fromDays} 天，改为 ${preview.toDays} 天不会删除数据；请关闭后重新填写。`];
+  const lines = [`保留期从 ${preview.fromDays} 天改为 ${preview.toDays} 天：${time(preview.cutoffAt)} 之前的逐笔、信号与参考腿映射会在写入端下一次维护时删除，删除后无法恢复。`];
+  if (!preview.database) lines.push('录制库还没有建出来，没有可删除的数据。');
+  else if (!preview.range) lines.push('库里没有早于这个时刻的数据，本次不会删除任何行。');
+  else {
+    lines.push(`将删除 ${time(preview.range.from)} 至 ${time(preview.range.to)} 的数据，涉及 ${n(preview.legs.affected)} / ${n(preview.legs.total)} 条腿。`);
+    lines.push(`逐笔${preview.ticks.capped ? '至少' : '约'} ${n(preview.ticks.rows)} 行，信号${preview.signals.capped ? '至少' : ''} ${n(preview.signals.rows)} 条（按预览时刻计；数到上限即停，所以超过上限时只给下限）。`);
+  }
+  lines.push(`能释放多少空间不估算：删除后的空页留在库内供新数据复用，库文件不会变小${preview.bytes !== null ? `；当前在用 ${formatDbBytes(preview.bytes, 'iec')}` : ''}。`);
+  return lines;
+}
+/**
+ * 已保存的保留期在写入端是否生效：applied 已按它清理过一次；pending 写入端还没按它维护（线程未起、刚保存）；
+ * stopped 总开关关着，不清理也不写；down 总开关开着但写入端没在运行；unknown 写入端是旧版，不报实际值。
+ */
+export function retentionApplied(record: Pick<RecordingView, 'on' | 'settings' | 'storage'>, days: number): 'applied' | 'pending' | 'stopped' | 'down' | 'unknown' {
+  if (record.settings?.enabled === false) return 'stopped';
+  if (record.on === false) return 'down';
+  const storage = record.storage;
+  if (!storage) return 'pending';
+  if (storage.retentionMs === undefined) return 'unknown';
+  return storage.retentionMs === days * RECORD_DAY_MS ? 'applied' : 'pending';
 }
 
 /** 录制币种名单（docs/dexspread.md 第 50 节）：代码格式与上限同 src/varlighter/recorder.ts，大小写按场所目录原样。 */

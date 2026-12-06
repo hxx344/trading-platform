@@ -4,7 +4,13 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export const TICK_DB_FILE = 'ticks.sqlite';
+/** 默认保留天数：旧设置没有 retentionDays 时按它清理。页面可设的上下界见 TICK_RETENTION_MIN_DAYS / TICK_RETENTION_MAX_DAYS。 */
 export const TICK_RETENTION_DAYS = 7;
+export const TICK_RETENTION_MIN_DAYS = 1;
+export const TICK_RETENTION_MAX_DAYS = 30;
+export const DAY_MS = 86_400_000;
+/** 缩短保留期的预览在主线程只读连接上计数，逐笔与信号各数到这么多行就停，超出时只报「至少」。 */
+export const TICK_PREVIEW_COUNT_MAX = 100_000;
 export const TICK_MAINTENANCE_MS = 60_000;
 /** 库的在用页超过这个字节数就停止写入逐笔一档，降到 90% 以下恢复。 */
 export const TICK_MAX_BYTES = 20 * 1024 ** 3;
@@ -231,6 +237,7 @@ export function openTickReader(file: string) {
   const idOf = (leg: string): number | null => { const row = legId.get(leg) as { id: number } | undefined; return row ? Number(row.id) : null; };
   let refStatement: typeof first | null = null;
   let sourceRefStatement: typeof first | null = null;
+  let previewStatements: { legs: typeof first; ticks: typeof first; signalsFirst: typeof first; signals: typeof first } | null = null;
   const kOf = (statement: typeof first, id: number): number | null => { const k = (statement.get(id) as { k: number | null } | undefined)?.k; return k === null || k === undefined ? null : Number(k); };
   return {
     /** src 只在这一行有交易所时间时才有这个属性（第 63 节）。 */
@@ -269,6 +276,40 @@ export function openTickReader(file: string) {
         throw error;
       }
     },
+    /**
+     * 按保留期截到 cutoff（毫秒）时会删掉的范围：逐腿取最早一行（主键定位），再按主键区间计数，合计到 cap 行就停。
+     * 不扫全表，也不碰写入端；oldestAt 是早于 cutoff 的最早一行的时刻，没有为 null。
+     */
+    retentionScan(cutoff: number, cap = TICK_PREVIEW_COUNT_MAX): { legs: number; affectedLegs: number; oldestAt: number | null; ticks: number; ticksCapped: boolean; signals: number; signalsCapped: boolean } {
+      previewStatements ??= {
+        legs: db.prepare('SELECT id FROM legs'),
+        ticks: db.prepare('SELECT count(*) AS k FROM (SELECT 1 FROM ticks WHERE leg = ? AND k < ? LIMIT ?)'),
+        signalsFirst: db.prepare('SELECT min(t) AS k FROM signals'),
+        signals: db.prepare('SELECT count(*) AS k FROM (SELECT 1 FROM signals WHERE t < ? LIMIT ?)'),
+      };
+      const s = previewStatements, bound = Math.floor(cutoff) * TICK_SEQ;
+      let legs = 0, affectedLegs = 0, oldest: number | null = null, ticks = 0, ticksCapped = false;
+      for (const row of s.legs.all() as { id: number }[]) {
+        legs++;
+        const id = Number(row.id), firstK = kOf(first, id);
+        if (firstK === null || firstK >= bound) continue;
+        affectedLegs++;
+        const at = Math.floor(firstK / TICK_SEQ);
+        if (oldest === null || at < oldest) oldest = at;
+        if (ticksCapped) continue;
+        const left = cap - ticks;
+        const n = Number((s.ticks.get(id, bound, left + 1) as { k: number }).k);
+        if (n > left) { ticks = cap; ticksCapped = true; } else ticks += n;
+      }
+      const signalFirst = (s.signalsFirst.get() as { k: number | null } | undefined)?.k;
+      let signals = 0, signalsCapped = false;
+      if (typeof signalFirst === 'number' && signalFirst < cutoff) {
+        if (oldest === null || signalFirst < oldest) oldest = signalFirst;
+        const n = Number((s.signals.get(Math.floor(cutoff), cap + 1) as { k: number }).k);
+        if (n > cap) { signals = cap; signalsCapped = true; } else signals = n;
+      }
+      return { legs, affectedLegs, oldestAt: oldest, ticks, ticksCapped, signals, signalsCapped };
+    },
     signalsAfter(pair: string | null, after: number, limit: number): SignalRecord[] {
       const rows = (pair === null ? signalsAll.all(after, limit) : signalsPair.all(pair, after, limit)) as Record<string, unknown>[];
       return rows.map(row => ({
@@ -293,16 +334,18 @@ export interface TickAck {
   /** 丢弃的输入行数、到本批末仍待补断点的腿。written 包含在本批补写的断点。 */
   tickLoss?: { dropped: number; gapLegs: string[] };
 }
-/** 本线程最近一次成功维护的读数。维护失败仍保留原时刻与读数，error 对应本次尝试。 */
-export interface TickStorageStatus { checkedAt: number | null; bytes: number | null; freeBytes: number | null; full: boolean | null; error: string | null }
+/** 本线程最近一次成功维护的读数。维护失败仍保留原时刻与读数，error 对应本次尝试。retentionMs 是那次成功清理实际用的保留期，旧线程没有这一项。 */
+export interface TickStorageStatus { checkedAt: number | null; bytes: number | null; freeBytes: number | null; full: boolean | null; error: string | null; retentionMs?: number | null }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
 /** 写入与清理的共同逻辑：工作线程与进程内写入（测试）都用它。任何一步出错只体现在应答与日志里，不抛出。 */
-export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * 86_400_000,
+export const validRetentionMs = (ms: unknown): ms is number => typeof ms === 'number' && Number.isSafeInteger(ms) && ms >= TICK_RETENTION_MIN_DAYS * DAY_MS && ms <= TICK_RETENTION_MAX_DAYS * DAY_MS;
+
+export function createTickWriter(store: TickStore, log: (line: string) => void, maxBytes = TICK_MAX_BYTES, retentionMs = TICK_RETENTION_DAYS * DAY_MS,
   /** 库所在磁盘的剩余字节数；读不到返回 null（这时只按库的大小判断）。 */ freeBytes: () => number | null = () => null, minFreeBytes = TICK_MIN_FREE_BYTES) {
   let full = false, tooBig = false, diskLow = false, bytes: number | null = null, fullLogAt = -Infinity;
-  let checkedAt: number | null = null, lastFree: number | null = null;
+  let checkedAt: number | null = null, lastFree: number | null = null, retention = retentionMs, appliedRetention: number | null = null;
   function write(batch: TickBatch, continueReceiveOrder = false): TickAck {
     let written = 0, signals = 0, error: string | null = null;
     let tickLoss: TickAck['tickLoss'];
@@ -329,10 +372,18 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
         return last = write(batch, true);
       };
     },
+    /** 页面改了保留期：下一次维护起按新值清理。越界的值不接受，返回 false。 */
+    setRetentionMs(ms: number): boolean {
+      if (!validRetentionMs(ms)) return false;
+      retention = ms;
+      return true;
+    },
     maintain(t: number): TickStorageStatus {
       let error: string | null = null;
       try {
-        store.prune(t - retentionMs);
+        const using = retention;
+        store.prune(t - using);
+        appliedRetention = using;
         bytes = store.bytes();
         let free: number | null = null;
         try { free = freeBytes(); } catch { free = null; }
@@ -346,7 +397,7 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
           log(tooBig ? `varlighter: 逐笔录制库已到 ${Math.round(bytes / 1024 ** 2)} MiB 上限，暂停写入` : `varlighter: 磁盘剩余 ${Math.round((free ?? 0) / 1024 ** 2)} MiB，暂停写入逐笔录制库`);
         }
       } catch (failure) { error = errorText(failure); log(`varlighter: 逐笔录制库清理失败：${error}`); }
-      return { checkedAt, bytes, freeBytes: lastFree, full: checkedAt === null ? null : full, error };
+      return { checkedAt, bytes, freeBytes: lastFree, full: checkedAt === null ? null : full, error, retentionMs: appliedRetention };
     },
   };
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from './api.ts';
+import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { formatNumber as fmt } from './number-format.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
@@ -9,10 +9,10 @@ import { useLiveResource } from './use-live-resource.ts';
 import { clock, stamp } from './labels.ts';
 import {
   UNWIND_ORDER_STATE_LABELS, UNWIND_PREFS_STORAGE_KEY, UNWIND_STATUS_LABELS, clearSymbolUnwindPrefs,
-  defaultUnwindDraft, formatSpreadSummary, mergePairUnwindPrefs, parseStoredUnwindPrefs, parseUnwindPreviewBody,
-  resolveDefaultUnwindSymbol, resolveUnwindDraft, saveLastUnwindSymbol, saveSymbolUnwindPrefs,
-  serializeStoredUnwindPrefs, sideTag, unwindConfirmText, unwindDraftEquals,
-  type StoredUnwindPrefs, type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskView,
+  defaultUnwindDraft, formatSpreadSummary, legFillReconcile, mergePairUnwindPrefs, orderAveragePriceText, parseStoredUnwindPrefs,
+  parseUnwindPreviewBody, resolveDefaultUnwindSymbol, resolveUnwindDraft, saveLastUnwindSymbol, saveSymbolUnwindPrefs,
+  serializeStoredUnwindPrefs, sideTag, unwindConfirmText, unwindDraftEquals, unwindTaskOrdersPath,
+  type StoredUnwindPrefs, type UnwindDraft, type UnwindPreviewView, type UnwindStateView, type UnwindTaskOrdersView, type UnwindTaskView,
 } from './unwind-form.ts';
 import type { AdlPairView, PairView } from './types.ts';
 
@@ -223,6 +223,103 @@ function ActiveTaskView({
   </div>;
 }
 
+const UNAVAILABLE_CODES = new Set(['unwind_task_unavailable', 'unwind_unavailable', 'unwind_task_corrupt']);
+// Must stay referentially stable: useLiveResource resubscribes when this option changes.
+const clearOnAnyError = () => true;
+
+function parseTaskOrders(taskId: string) {
+  return (raw: unknown): UnwindTaskOrdersView => {
+    const view = raw as UnwindTaskOrdersView | null;
+    if (view?.available !== true || view.task?.id !== taskId || !Array.isArray(view.orders) || !Number.isSafeInteger(view.total)) {
+      throw new Error('应答缺少可核对的逐笔委托');
+    }
+    return view;
+  };
+}
+
+function TaskOrdersView({ task, onExpired }: { task: UnwindTaskView; onExpired: () => void }) {
+  // Each entry is the cursor that opened that page; the first page has none.
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const cursor = cursors[cursors.length - 1] ?? null;
+  const live = useLiveResource<UnwindTaskOrdersView>(unwindTaskOrdersPath(task.id, cursor), {
+    intervalMs: null,
+    parse: parseTaskOrders(task.id),
+    clearOnError: clearOnAnyError,
+    onExpired,
+  });
+  const data = live.data;
+  const error = live.error;
+  const unavailable = error instanceof ApiError && error.code !== undefined && UNAVAILABLE_CODES.has(error.code);
+  const view = data?.task ?? task;
+
+  return <div className="unwind-task-orders" data-unwind-orders={task.id}>
+    <div className="unwind-task-orders-head">
+      <strong>{stamp(task.createdAt)} · {task.symbol} 逐笔委托</strong>
+      <span className="muted">只读本地记录，结束任务保留 {data?.retentionDays ?? 90} 天</span>
+    </div>
+    {unavailable ? <p className="message message-error" role="alert">逐笔委托不可用：{error.message}</p>
+      : error ? <p className="message message-error" role="alert">读取逐笔委托失败：{error.message}</p> : null}
+    {!data && !error ? <p className="muted unwind-task-orders-note">正在读取逐笔委托…</p> : null}
+    {data ? <>
+      <div className="pair-adl-summary unwind-summary">
+        {(['sellLong', 'buyShort'] as const).map(leg => {
+          const totals = data.legTotals?.[leg] ?? null;
+          const verdict = legFillReconcile(view[leg].filledQty, totals?.filledQty);
+          return <div key={leg} data-unwind-leg-total={leg} data-unwind-reconcile={verdict}>
+            <span className="muted">{legLabel(view, leg)}</span>
+            <strong>逐笔合计 {totals ? totals.filledQty : '未知'} / 任务汇总 {view[leg].filledQty}</strong>
+            <small className={verdict === 'mismatch' ? 'amber' : 'muted'}>
+              {verdict === 'match' ? '两数一致' : verdict === 'mismatch' ? '两数不一致，均按原记录显示' : '逐笔合计未知'}
+              {totals ? ` · ${totals.orders} 笔委托 · ${totals.filledOrders} 笔有成交` : ''}
+              {totals?.unsettledOrders ? ` · ${totals.unsettledOrders} 笔未结清` : ''}
+              {totals?.missingPriceOrders ? ` · ${totals.missingPriceOrders} 笔缺均价` : ''}
+            </small>
+          </div>;
+        })}
+        <div>
+          <span className="muted">委托总数 / 状态</span>
+          <strong>{data.total} 笔 · {UNWIND_STATUS_LABELS[view.status]}</strong>
+          <small className="muted">{data.legTotalsNote ?? `第 ${cursors.length} 页 · 每页 ${data.limit} 笔 · 按创建时间倒序`}</small>
+        </div>
+      </div>
+      <div className="table-scroll">
+        <table aria-label={`${task.symbol} 拆单逐笔委托`}>
+          <thead>
+            <tr>
+              <th>创建时间</th><th>原委托编号</th><th>腿</th><th>方式</th><th className="number">限价</th><th className="number">数量</th>
+              <th className="number">累计成交</th><th className="number">成交均价</th><th>终态</th><th>结算</th><th>发送时间</th><th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.orders.length ? data.orders.map(order => <tr key={order.clientOrderId} data-unwind-order={order.clientOrderId}>
+              <td>{stamp(order.createdAt)}</td>
+              <td className="unwind-order-id">{order.clientOrderId}<small className="muted">交易所单号 {order.orderId ?? '未知'} · {order.account}</small></td>
+              <td>{legLabel(view, order.leg)}</td>
+              <td>{order.timeInForce ?? 'GTX'}</td>
+              <td className="number">{order.price}</td>
+              <td className="number">{order.quantity}</td>
+              <td className="number">{order.filledQuantity}</td>
+              <td className="number">{orderAveragePriceText(order)}</td>
+              <td>{UNWIND_ORDER_STATE_LABELS[order.state] ?? '未知'}</td>
+              <td>{order.settled ? '已结算' : '未结算'}</td>
+              <td>{order.sentAt ? stamp(order.sentAt) : '未知'}</td>
+              <td>{order.note ?? '—'}</td>
+            </tr>)
+              : <tr><td colSpan={12} className="muted">{data.total ? '本页没有委托' : '该任务没有委托记录'}</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </> : null}
+    <div className="form-actions unwind-task-orders-pager">
+      <button type="button" className="button secondary" data-slot="button" data-unwind-orders-prev={task.id}
+        disabled={cursors.length <= 1} onClick={() => setCursors(list => list.slice(0, -1))}>上一页</button>
+      <button type="button" className="button secondary" data-slot="button" data-unwind-orders-next={task.id}
+        disabled={!data?.nextCursor} onClick={() => { const next = data?.nextCursor; if (next) setCursors(list => [...list, next]); }}>下一页</button>
+      {error ? <button type="button" className="button secondary" data-slot="button" onClick={() => void live.refresh()}>重新读取</button> : null}
+    </div>
+  </div>;
+}
+
 export function PairUnwindPanel({
   pair, adl, stale, onChanged, onExpired,
 }: {
@@ -258,6 +355,7 @@ export function PairUnwindPanel({
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
 
   const commitPrefs = (buildNext: (base: StoredUnwindPrefs) => StoredUnwindPrefs) => {
     const built = buildNext(prefsRef.current);
@@ -520,10 +618,10 @@ export function PairUnwindPanel({
       <div className="table-scroll">
         <table aria-label="历史拆单任务">
           <thead>
-            <tr><th>时间</th><th>合约</th><th>模式</th><th className="number">平多成交</th><th className="number">平空成交</th><th>实现价差</th><th>状态</th></tr>
+            <tr><th>时间</th><th>合约</th><th>模式</th><th className="number">平多成交</th><th className="number">平空成交</th><th>实现价差</th><th>状态</th><th>逐笔</th></tr>
           </thead>
           <tbody>
-            {data.recentTasks.map(item => <tr key={item.id}>
+            {data.recentTasks.map(item => <tr key={item.id} data-unwind-history={item.id}>
               <td>{stamp(item.createdAt)}</td>
               <td>{item.symbol}</td>
               <td>{item.config.mode === 'flatten' ? '全平' : '对称'} · {item.config.timeInForce ?? 'GTX'}</td>
@@ -531,10 +629,21 @@ export function PairUnwindPanel({
               <td className="number">{fmt(item.buyShort.filledQty)} @ {item.buyShort.avgPrice ?? '—'}</td>
               <td>{formatSpreadSummary(item).text}</td>
               <td>{UNWIND_STATUS_LABELS[item.status]}</td>
+              <td>
+                <button type="button" className="button secondary" data-slot="button" data-unwind-orders-toggle={item.id}
+                  aria-expanded={expandedTaskId === item.id}
+                  onClick={() => setExpandedTaskId(current => (current === item.id ? null : item.id))}>
+                  {expandedTaskId === item.id ? '收起' : '展开'}
+                </button>
+              </td>
             </tr>)}
           </tbody>
         </table>
       </div>
+      {(() => {
+        const expanded = data.recentTasks.find(item => item.id === expandedTaskId);
+        return expanded ? <TaskOrdersView key={expanded.id} task={expanded} onExpired={onExpired} /> : null;
+      })()}
     </details> : null}
   </section>;
 }

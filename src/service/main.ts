@@ -94,7 +94,8 @@ import { createOndoModule, type OndoModule } from './ondo.ts';
 import { ondoSummary } from './ondo-config.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createReadTokens } from '../read-token.ts';
-import { createSummary, type Summary, type SummaryInput } from './summary.ts';
+import { createSummary, type Summary, type SummaryInput, type SummaryModule } from './summary.ts';
+import { oilJobCounts, oilSection, optionsSection, readSection } from './summary-modules.ts';
 import { createWatch, watchLoop, watchSummary, type Watch } from './watch.ts';
 import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
@@ -567,6 +568,14 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   // The scheduled summary card: the workbench's 定时 robot when imported, else the alert robot.
   const names = new Map(config.pairs.map(pair => [pair.id, { long: pair.long, short: pair.short }]));
   const intervalMinutes = config.summary?.intervalMinutes ?? 60;
+  // A module switched off is not in this config (activeConfig), so it has no section.
+  const summaryModules = (): SummaryModule[] => {
+    const optionsNow = options;
+    return [
+      ...(oil ? [readSection('原油', () => oilSection({ accounts: oil.market.positionsView().accounts, jobs: oilJobCounts(store.db) }))] : []),
+      ...(optionsNow ? [readSection('期权', () => optionsSection(optionsNow))] : []),
+    ];
+  };
   // The card's interval is replaced by the one in effect (the page's, once set) when the card is made.
   const collect = (): SummaryInput => {
     const positions = new Map(executor.asterPositions().pairs.map(pair => [pair.pairId, pair]));
@@ -580,6 +589,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
         positions: positions.get(pair.id) ?? null, adl: adl.get(pair.id) ?? null,
       })),
       ...(crossex ? { extraLines: [crossex.summaryLine()] } : {}),
+      modules: summaryModules(),
     };
   };
   let summary: Summary;

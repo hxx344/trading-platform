@@ -19,6 +19,7 @@ const TRANSFER_PAGE_MAX = 50, ADL_PAGE_MAX = 20;
 const unwindPath = '/api/aster/unwind';
 // The legacy path prefix is case-sensitive. Task IDs and action names may be uppercase.
 const actionPath = /^\/api\/aster\/unwind\/([0-9A-Fa-f-]{36})\/([pP][aA][uU][sS][eE]|[rR][eE][sS][uU][mM][eE]|[cC][aA][nN][cC][eE][lL])$/;
+const ordersPath = /^\/api\/aster\/unwind\/([0-9A-Fa-f-]{36})\/orders$/;
 const noUnwind = { status: 404, body: { code: 'not_found', message: '本服务未启用双边拆单平仓' } };
 const ok = (body: unknown) => ({ status: 200, body });
 const notFound = { status: 404, body: { code: 'not_found', message: '不存在' } };
@@ -104,6 +105,11 @@ export function asterUnwindHttp(unwind: Omit<UnwindViews, 'command'> | undefined
     enabled: () => unwind !== undefined,
     routes: [
       route('GET', `${unwindPath}/state`, (view, { url }) => ok(view.state(url.searchParams.get('pairId') ?? ''))),
+      route('GET', ordersPath, (view, request) => {
+        session(request);
+        const { searchParams } = request.url;
+        return ok(view.taskOrders(request.params[0]!, { cursor: searchParams.get('cursor'), limit: searchParams.get('limit') }));
+      }),
       route('POST', `${unwindPath}/preview`, async (view, request) => ok(await view.preview(await request.readJson(), session(request)))),
       route('POST', `${unwindPath}/start`, async (view, request) => ok(view.start(await request.readJson(), session(request)))),
       route('POST', actionPath, async (view, request) => {

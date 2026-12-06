@@ -93,6 +93,7 @@ export interface AsterWickViews {
   universe(): unknown;
   history(options: { before?: PageCursor | null; limit: number; mode?: WickMode | 'all' }): unknown;
   telemetry(hours: number, mode?: WickMode | 'all'): unknown;
+  positionOrders(positionId: string, query: Parameters<WickEngine['positionOrdersView']>[1]): unknown;
   saveConfig(input: { requestId: string; expectedRevision: number; config: unknown }, sessionId: string): Promise<unknown>;
   start(input: { requestId: string; mode: WickMode; confirmLive?: boolean; clearHalt?: boolean; expectedRevision?: number; expectedSessionId?: string }, sessionId: string): Promise<unknown>;
   pause(input: { requestId: string; expectedSessionId: string }, sessionId: string): Promise<unknown>;
@@ -626,6 +627,7 @@ export function openAsterWick(
     universe: () => requireEngine().universeView(),
     history: opts => requireEngine().historyView(opts),
     telemetry: (hours, mode) => requireEngine().telemetryView(hours, mode),
+    positionOrders: (positionId, query) => requireEngine().positionOrdersView(positionId, query),
     saveConfig: (input, sessionId) => requireEngine().saveConfig(input, sessionId),
     start: (input, sessionId) => requireEngine().start(input, sessionId),
     pause: (input, sessionId) => requireEngine().pause(input, sessionId),

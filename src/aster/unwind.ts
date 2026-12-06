@@ -21,8 +21,8 @@ import {
   type QuoteLeg, type UnwindConfig, type UnwindLeg, type UnwindOrderState, type UnwindTaskStatus, type UnwindTimeInForce,
 } from './unwind-contracts.ts';
 import {
-  commandDigest, openUnwindStore, updateLegFillTotals, UnwindTaskDataError, type UnwindLegRecord, type UnwindMarketSnapshot,
-  type UnwindOrderRecord, type UnwindStore, type UnwindTaskRecord,
+  commandDigest, openUnwindStore, updateLegFillTotals, UNWIND_RETENTION_DAYS, UnwindTaskDataError, type UnwindLegOrderTotals,
+  type UnwindLegRecord, type UnwindMarketSnapshot, type UnwindOrderPageCursor, type UnwindOrderRecord, type UnwindStore, type UnwindTaskRecord,
 } from './unwind-store.ts';
 
 const DEPTH_LIMIT = 10;
@@ -148,6 +148,30 @@ export interface UnwindOrderView {
   updatedAt: number;
 }
 
+export interface UnwindTaskOrderView extends UnwindOrderView {
+  orderId: string | null;
+  account: string;
+  symbol: string;
+  fillReportAt: number | null;
+  cancels: number;
+  queries: number;
+  exhausted: boolean | null;
+  createdAt: number;
+}
+
+export interface UnwindTaskOrdersView {
+  available: true;
+  retentionDays: number;
+  task: UnwindTaskView;
+  final: boolean;
+  total: number;
+  limit: number;
+  orders: UnwindTaskOrderView[];
+  nextCursor: string | null;
+  legTotals: Record<UnwindLeg, UnwindLegOrderTotals> | null;
+  legTotalsNote: string | null;
+}
+
 export interface UnwindStateView {
   available: boolean;
   error: string | null;
@@ -197,6 +221,7 @@ export interface UnwindPreviewView {
 export interface UnwindViews {
   command(requestId: string, session: string): { kind: string; taskId: string; acceptedAt: number; task: UnwindTaskView | null } | null;
   state(pairId: string): UnwindStateView;
+  taskOrders(taskId: string, query: { cursor: string | null; limit: string | null }): UnwindTaskOrdersView;
   preview(body: unknown, session: string): Promise<UnwindPreviewView>;
   start(body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
   pause(taskId: string, body: unknown, session: string): { duplicate: boolean; task: UnwindTaskView };
@@ -323,6 +348,42 @@ function projectOrder(order: UnwindOrderRecord): UnwindOrderView {
     sentAt: order.sentAt,
     updatedAt: order.updatedAt,
   };
+}
+
+function projectTaskOrder(order: UnwindOrderRecord): UnwindTaskOrderView {
+  return {
+    ...projectOrder(order),
+    orderId: order.orderId,
+    account: maskId(order.accountId),
+    symbol: order.symbol,
+    fillReportAt: order.fillReportAt ?? null,
+    cancels: order.cancels,
+    queries: order.queries,
+    exhausted: order.exhausted ?? null,
+    createdAt: order.createdAt,
+  };
+}
+
+export const UNWIND_ORDER_PAGE_MAX = 100;
+const UNWIND_ORDER_PAGE_DEFAULT = 50;
+const UNWIND_ORDER_TOTALS_SCAN_LIMIT = 20_000;
+const ORDER_CURSOR = /^(\d{1,16})-(\d{1,16})-(\d{1,16})$/;
+
+export const encodeOrderCursor = (cursor: UnwindOrderPageCursor): string => `${cursor.createdAt}-${cursor.rowId}-${cursor.upto}`;
+
+function parseOrderPage(cursor: string | null, limit: string | null): { cursor: UnwindOrderPageCursor | null; limit: number } {
+  let parsed: UnwindOrderPageCursor | null = null;
+  if (cursor !== null) {
+    const match = ORDER_CURSOR.exec(cursor);
+    const [createdAt, rowId, upto] = match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [];
+    if (!match || ![createdAt, rowId, upto].every(Number.isSafeInteger)) throw new ContractError(400, 'invalid_cursor', '翻页位置无效');
+    parsed = { createdAt: createdAt!, rowId: rowId!, upto: upto! };
+  }
+  if (limit === null) return { cursor: parsed, limit: UNWIND_ORDER_PAGE_DEFAULT };
+  if (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > UNWIND_ORDER_PAGE_MAX) {
+    throw new ContractError(400, 'invalid_limit', `每页条数须为 1–${UNWIND_ORDER_PAGE_MAX}`);
+  }
+  return { cursor: parsed, limit: Number(limit) };
 }
 
 function pickOpposingPosition(positions: readonly AsterPosition[], symbol: string, direction: 'long' | 'short'): AsterPosition | null {
@@ -1978,6 +2039,30 @@ export function createAsterUnwind({
         activeTask: active ? projectTask(active) : null,
         activeOrders: active ? store.listTaskOrders(active.id, 60).map(projectOrder) : [],
         recentTasks: recent.tasks.filter(t => t.id !== active?.id).map(projectTask),
+      };
+    },
+
+    taskOrders(taskId, query) {
+      const id = text(taskId, '任务编号', UUID).toLowerCase();
+      const page = parseOrderPage(query.cursor, query.limit);
+      const s = requireStore();
+      const task = s.getTask(id);
+      if (!task) {
+        throw new ContractError(404, 'unwind_task_unavailable', `该拆单任务不存在或已超过 ${UNWIND_RETENTION_DAYS} 天保留期被清理，逐笔委托不可用`);
+      }
+      const result = s.pageTaskOrders(id, page.cursor, page.limit);
+      const totals = s.taskOrderTotals(id, result.upto, UNWIND_ORDER_TOTALS_SCAN_LIMIT);
+      return {
+        available: true,
+        retentionDays: UNWIND_RETENTION_DAYS,
+        task: projectTask(task),
+        final: task.status === 'completed' || task.status === 'canceled',
+        total: totals.total,
+        limit: page.limit,
+        orders: result.orders.map(projectTaskOrder),
+        nextCursor: result.next ? encodeOrderCursor(result.next) : null,
+        legTotals: totals.legs,
+        legTotalsNote: totals.legs ? null : `委托超过 ${UNWIND_ORDER_TOTALS_SCAN_LIMIT} 笔，未逐笔汇总，各腿合计未知`,
       };
     },
 

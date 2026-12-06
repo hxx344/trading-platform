@@ -122,7 +122,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
     </section> : null}
     {data.summary ? <section className="panel">
       <div className="section-head"><h2>飞书定时运行摘要</h2></div>
-      <p className="panel-note">照工作台的「ASTER 运行摘要」卡片：合计浮盈亏、各配对两侧可用保证金与占用率、持仓、划转与 ADL 状态，需要处理的配对排在前面。</p>
+      <p className="panel-note">照工作台的「ASTER 运行摘要」卡片：合计浮盈亏、各配对两侧可用保证金与占用率、持仓、划转与 ADL 状态，需要处理的配对排在前面；配置了原油、期权时各加一段状态与任务数，没有配对时也照常发送。</p>
       <Summary summary={data.summary} />
     </section> : null}
     {data.watch ? <section className="panel">

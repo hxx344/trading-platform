@@ -38,6 +38,7 @@ export interface VarLighterViews {
   settings(body: unknown, command?: DexCommandWrite): unknown;
   pairMode(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   recording(body: unknown): Promise<unknown> | unknown;
+  recordingPreview(body: unknown): unknown;
   live(): unknown;
   liveKeys(body: unknown): unknown;
   liveKeysRemove(body: unknown): unknown;
@@ -111,6 +112,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     settings: (body, command) => engine().views.settings(body, command),
     pairMode: (body, command) => engine().views.pairMode(body, command),
     recording: body => engine().views.recording(body),
+    recordingPreview: body => engine().views.recordingPreview(body),
     live: () => engine().views.live(),
     liveKeys: body => engine().views.liveKeys(body),
     liveKeysRemove: body => engine().views.liveKeysRemove(body),
@@ -270,6 +272,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'settings') return { status: 200, body: views.settings(body, command) };
     if (method === 'POST' && path === 'pair-mode') return { status: 200, body: await views.pairMode(body, command) };
     if (method === 'POST' && path === 'recording') return { status: 200, body: await views.recording(body) };
+    if (method === 'POST' && path === 'recording/retention-preview') return { status: 200, body: views.recordingPreview(body) };
     if (method === 'GET' && path === 'live') return { status: 200, body: views.live() };
     // 凭据的请求体带私钥：这里不记、不回显，出错时也只给固定文案。
     if (method === 'POST' && path === 'live/keys') return { status: 200, body: await views.liveKeys(body) };

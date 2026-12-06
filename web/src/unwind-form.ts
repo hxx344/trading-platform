@@ -100,6 +100,69 @@ export interface UnwindStateView {
   recentTasks: UnwindTaskView[];
 }
 
+export interface UnwindTaskOrderView extends UnwindOrderView {
+  orderId: string | null;
+  account: string;
+  symbol: string;
+  fillReportAt: number | null;
+  cancels: number;
+  queries: number;
+  exhausted: boolean | null;
+  createdAt: number;
+}
+
+export interface UnwindLegOrderTotals {
+  orders: number;
+  filledOrders: number;
+  filledQty: string;
+  unsettledOrders: number;
+  missingPriceOrders: number;
+}
+
+export interface UnwindTaskOrdersView {
+  available: true;
+  retentionDays: number;
+  task: UnwindTaskView;
+  final: boolean;
+  total: number;
+  limit: number;
+  orders: UnwindTaskOrderView[];
+  nextCursor: string | null;
+  legTotals: Record<'sellLong' | 'buyShort', UnwindLegOrderTotals> | null;
+  legTotalsNote: string | null;
+}
+
+export const UNWIND_ORDER_PAGE_SIZE = 50;
+
+export const unwindTaskOrdersPath = (taskId: string, cursor: string | null): string =>
+  `/api/aster/unwind/${encodeURIComponent(taskId)}/orders?limit=${UNWIND_ORDER_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+
+const DECIMAL_TEXT = /^-?\d+(?:\.\d+)?$/;
+
+function normalizeDecimalText(value: string): string | null {
+  if (!DECIMAL_TEXT.test(value)) return null;
+  const negative = value.startsWith('-');
+  const [whole, frac = ''] = (negative ? value.slice(1) : value).split('.');
+  const int = whole!.replace(/^0+(?=\d)/, '');
+  const trimmed = frac.replace(/0+$/, '');
+  const body = trimmed ? `${int}.${trimmed}` : int;
+  return negative && body !== '0' ? `-${body}` : body;
+}
+
+/** Compares the task summary with the per-order sum without correcting either; null totals stay unknown. */
+export function legFillReconcile(summaryQty: string, ordersQty: string | null | undefined): 'match' | 'mismatch' | 'unknown' {
+  if (ordersQty == null) return 'unknown';
+  const a = normalizeDecimalText(summaryQty), b = normalizeDecimalText(ordersQty);
+  if (a === null || b === null) return 'unknown';
+  return a === b ? 'match' : 'mismatch';
+}
+
+/** A filled order without a recorded average price is unknown evidence, not zero. */
+export function orderAveragePriceText(order: Pick<UnwindOrderView, 'filledQuantity' | 'averagePrice'>): string {
+  if (order.averagePrice && normalizeDecimalText(order.averagePrice) !== '0') return order.averagePrice;
+  return normalizeDecimalText(order.filledQuantity) === '0' ? '—' : '未知';
+}
+
 export interface UnwindPreviewView {
   previewId: string;
   pairId: string;

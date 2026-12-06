@@ -396,6 +396,13 @@ span.news-coin{cursor:default}
 .aster-desk .pair-unwind-panel .unwind-summary small{font-size:11px}
 .aster-desk .pair-unwind-panel .unwind-orders-history,.aster-desk .pair-unwind-panel .unwind-recent-tasks{border:0;border-top:1px solid var(--border);border-radius:0}
 .aster-desk .pair-unwind-panel .unwind-orders-history>summary,.aster-desk .pair-unwind-panel .unwind-recent-tasks>summary{padding:10px 14px;font-size:12px;font-weight:600}
+.aster-desk .pair-unwind-panel .unwind-task-orders{border-top:1px solid var(--border)}
+.aster-desk .pair-unwind-panel .unwind-task-orders-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px;padding:10px 14px;font-size:12px;border-bottom:1px solid var(--border)}
+.aster-desk .pair-unwind-panel .unwind-task-orders-head strong{overflow-wrap:anywhere}
+.aster-desk .pair-unwind-panel .unwind-task-orders-note,.aster-desk .pair-unwind-panel .unwind-task-orders>.message{margin:10px 14px}
+.aster-desk .pair-unwind-panel .unwind-task-orders-pager{padding:8px 14px 12px}
+.aster-desk .pair-unwind-panel .unwind-order-id{font-family:var(--font-mono);white-space:nowrap}
+.aster-desk .pair-unwind-panel .unwind-order-id small{display:block;font-family:inherit;font-size:11px}
 @media(max-width:760px){
   .aster-desk .pair-unwind-panel .unwind-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
   .aster-desk .pair-unwind-panel .pair-settings-form .settings-form-grid{grid-template-columns:minmax(0,1fr)}
@@ -421,6 +428,10 @@ span.news-coin{cursor:default}
 .vl-record-modes .vl-badge{margin-left:0}
 .vl-record-add{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-sm)}
 .vl-record-add input{width:11rem;min-width:0;max-width:100%}
+.vl-record-retention{display:flex;flex-direction:column;gap:var(--space-xs);padding-top:var(--space-xs);border-top:1px solid var(--surface-4)}
+.vl-record-retention .vl-record-add strong{color:var(--text-primary)}
+.vl-record-retention .vl-record-add input{width:6rem}
+.vl-record-retention-actions{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-sm);padding-top:var(--space-xs)}
 .vl-record-candidates summary{color:var(--text-secondary);cursor:pointer}
 .vl-record-candidate-list{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md);max-height:10rem;padding-top:var(--space-xs);overflow-y:auto}
 .vl-record-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-xs) var(--space-md);padding:var(--space-sm) var(--space-lg);color:var(--text-secondary);font-size:.75rem;overflow-wrap:anywhere}

@@ -163,6 +163,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/asset/positions?exchange=binance&wait=1&schemaVersion=1', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/asset/positions?owner=x', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/asset/positions?foo=1', 'http://x')), false);
+    // These session-only views return raw venue order ids.
+    for (const orderEvidence of ['/api/aster/unwind/t1/orders', '/api/aster-wick/positions/p1/orders?leg=aster']) assert.equal(readTokenAllows(new URL(orderEvidence, 'http://x')), false, orderEvidence);
     for (const blockedAsset of ['/api/asset/state', '/api/asset/ledger', '/api/asset/history', '/api/asset/daily-changes', '/api/asset/withdrawals', '/api/asset/cash-flows', '/api/asset/period?id=p1', '/api/asset/fills?market=oil', '/api/asset/variational/session']) {
       assert.equal(readTokenAllows(new URL(blockedAsset, 'http://x')), false, blockedAsset);
       assert.equal((await s.read(token, blockedAsset)).status, 403, blockedAsset);

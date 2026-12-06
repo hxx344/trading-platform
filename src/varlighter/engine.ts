@@ -28,7 +28,7 @@ import { LEAD_DB_FILE } from './lead-store.ts';
 import { VarLighterError } from './errors.ts';
 import { directTickSink, workerTickSink } from './recorder.ts';
 import { createDexRecording } from './recording.ts';
-import { TICK_DB_FILE, TICK_RETENTION_DAYS, TICK_SEQ, openTickReader, type TickReader } from './tick-store.ts';
+import { TICK_DB_FILE, TICK_SEQ, openTickReader, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
 import { sampleExtrema } from './account-curves.ts';
@@ -677,6 +677,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return targets;
     },
     streamOf: venue => live.get(venue)!.stream,
+    reader: () => ticksDb(),
   });
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity;
   const traderCache = new Map<AccountVenue, { id: string; trader: VenueTrader }>();
@@ -3852,7 +3853,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       columns: includeSrc ? ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src'] : includeQty ? ['t', 'bid', 'ask', 'bidQty', 'askQty'] : ['t', 'bid', 'ask'],
       rows,
       next: found.length && (found.length === limit || rows.length < found.length) ? found[rows.length - 1].k : null,
-      ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: TICK_RETENTION_DAYS,
+      ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: recording.retentionDays(),
     };
   }
   /** 到线信号的一页（第 30 节）：symbol 可省；after 是上一页的 next（信号 id），不含本身。 */
@@ -3866,7 +3867,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
       rows.push(row);
     }
-    return { symbol, rows, next: rows.length && (found.length === limit || rows.length < found.length) ? rows[rows.length - 1].id : null, retentionDays: TICK_RETENTION_DAYS };
+    return { symbol, rows, next: rows.length && (found.length === limit || rows.length < found.length) ? rows[rows.length - 1].id : null, retentionDays: recording.retentionDays() };
   }
 
   function updateSettings(body: unknown, command?: DexCommandWrite): Settings {
@@ -4766,7 +4767,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         default: return undefined;
       }
     },
-    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, readiness,
+    views: { state, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, recordingPreview: recording.retentionPreview, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpProfit: scalpProfitView, scalpConfig, scalpClose, scalpDismiss, scalpResume,

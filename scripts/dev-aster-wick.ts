@@ -258,6 +258,46 @@ if (wick) {
       wsDelayMs: 18 + i * 4, prepMs: 3, roundTripMs: 38 + i * 9, expectedSlipBps: 35, actualSlipBps: 2.1 + i * 0.4, note: '第 1 轮 LIMIT_IOC',
     });
   }
+  // Order evidence for the first closed position (ALGOUSDT, short_aster, 12000): more than one
+  // 20-row page of Aster orders, one partial catch fill and one unwind fill without an average price.
+  {
+    const posId = '00000000-0000-4000-8000-000000000001';
+    const closedAt = now - 6 * 35 * 60_000;
+    const openedAt = closedAt - 185_000;
+    const asterOrders: { role: 'catch' | 'unwind'; tier: number; side: 'buy' | 'sell'; type: 'GTX' | 'IOC'; price: string; qty: string; filled: string; avg: string | null; notional: string | null; status: 'filled' | 'canceled'; at: number }[] = [];
+    for (let i = 0; i < 15; i++) {
+      const tier = (i % 3) + 1;
+      asterOrders.push({ role: 'catch', tier, side: 'sell', type: 'GTX', price: (0.1660 + tier * 0.0004).toFixed(4), qty: String(tier * 4000), filled: '0', avg: null, notional: '0', status: 'canceled', at: openedAt - 600_000 + i * 30_000 });
+    }
+    asterOrders.push({ role: 'catch', tier: 1, side: 'sell', type: 'GTX', price: '0.1652', qty: '5000', filled: '5000', avg: '0.1652', notional: '826', status: 'filled', at: openedAt - 2_000 });
+    asterOrders.push({ role: 'catch', tier: 2, side: 'sell', type: 'GTX', price: '0.1648', qty: '8000', filled: '4000', avg: '0.1648', notional: '659.2', status: 'canceled', at: openedAt - 1_500 });
+    asterOrders.push({ role: 'catch', tier: 3, side: 'sell', type: 'GTX', price: '0.1645', qty: '3000', filled: '3000', avg: '0.1645', notional: '493.5', status: 'filled', at: openedAt - 1_000 });
+    asterOrders.push({ role: 'unwind', tier: 0, side: 'buy', type: 'GTX', price: '0.1650', qty: '6000', filled: '6000', avg: '0.1650', notional: '990', status: 'filled', at: closedAt - 12_000 });
+    asterOrders.push({ role: 'unwind', tier: 0, side: 'buy', type: 'GTX', price: '0.1649', qty: '6000', filled: '0', avg: null, notional: '0', status: 'canceled', at: closedAt - 9_000 });
+    asterOrders.push({ role: 'unwind', tier: 0, side: 'buy', type: 'GTX', price: '0.1651', qty: '4000', filled: '4000', avg: '0.1651', notional: '660.4', status: 'filled', at: closedAt - 6_000 });
+    asterOrders.push({ role: 'unwind', tier: 0, side: 'buy', type: 'IOC', price: '0.1653', qty: '2000', filled: '2000', avg: null, notional: null, status: 'filled', at: closedAt - 3_000 });
+    asterOrders.forEach((o, i) => {
+      wick.store.upsertOrder({
+        clientOrderId: `wk-demo-${String(i + 1).padStart(3, '0')}`, exchangeOrderId: String(7_100_000 + i), mode: 'shadow', symbol: 'ALGOUSDT',
+        role: o.role, tier: o.tier, side: o.side, price: o.price, qty: o.qty, filledQty: o.filled, accountedQty: o.filled,
+        accountedNotional: o.notional, accountedAt: o.filled === '0' ? null : o.at + 400, reportAt: o.at + 300, statusAt: o.at + 300,
+        orderType: o.type, avgPrice: o.avg, anchorPrice: '0.1650', targetBps: o.role === 'catch' ? 60 + o.tier * 40 : 0,
+        status: o.status, positionId: posId, createdAt: o.at, updatedAt: o.at + 400, closedAt: o.at + 400,
+      });
+    });
+    const hedges: { role: 'hedge' | 'unwind'; attempt: number; side: 'buy' | 'sell'; type: 'LIMIT_IOC' | 'MARKET'; limit: string | null; qty: string; filled: string; avg: string; notional: string; fee: string | null; status: 'filled' | 'partial'; at: number }[] = [
+      { role: 'hedge', attempt: 1, side: 'buy', type: 'LIMIT_IOC', limit: '0.1655', qty: '12000', filled: '7000', avg: '0.1651', notional: '1155.7', fee: '0.4623', status: 'partial', at: openedAt + 60 },
+      { role: 'hedge', attempt: 2, side: 'buy', type: 'MARKET', limit: null, qty: '5000', filled: '5000', avg: '0.1653', notional: '826.5', fee: '0.3306', status: 'filled', at: openedAt + 100 },
+      { role: 'unwind', attempt: 1, side: 'sell', type: 'LIMIT_IOC', limit: '0.1645', qty: '12000', filled: '12000', avg: '0.1649', notional: '1978.8', fee: null, status: 'filled', at: closedAt - 2_500 },
+    ];
+    hedges.forEach((h, i) => {
+      wick.store.insertHedge({
+        clientOrderId: `wk-demo-h${i + 1}`, positionId: posId, mode: 'shadow', role: h.role, attempt: h.attempt, symbol: 'ALGOUSDT',
+        side: h.side, orderType: h.type, limitPrice: h.limit, qty: h.qty, filledQty: h.filled, avgPrice: h.avg, accountedNotional: h.notional,
+        feeUsd: h.fee, status: h.status, remoteId: String(8_200_000 + i), sentAt: h.at, ackAt: h.at + 35, fillTriggerAt: h.at - 20, error: null,
+      });
+    });
+  }
   wick.store.upsertPosition({
     id: '11111111-1111-4111-8111-111111111111',
     mode: 'shadow',

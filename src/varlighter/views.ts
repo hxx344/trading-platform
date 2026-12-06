@@ -144,8 +144,31 @@ export interface RecordingView extends RecordStats {
   settings?: RecordSettings;
   /** 各 DEX 场所当前正在跟踪的腿数。旧版状态没有这一项。 */
   venueLegs?: Record<VenueId, number>;
-  /** 写入端的保留期与容量保护阈值。旧版状态没有这一项。 */
-  policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number; maintenanceMs?: number };
+  /**
+   * 写入端的保留期与容量保护阈值。旧版状态没有这一项。retentionDays 是已保存的保留天数（v0.200.0 起可在页面设置），
+   * 写入端实际按哪个值清理看 storage.retentionMs；minRetentionDays / maxRetentionDays 是可设的上下界，v0.200.0 起。
+   */
+  policy?: { retentionDays: number; maxBytes: number; minFreeBytes: number; maintenanceMs?: number; minRetentionDays?: number; maxRetentionDays?: number };
+}
+/**
+ * 把保留期从 fromDays 改到 toDays 前的只读预览（docs/dexspread.md 第 30.9 节）。缩短时 confirm 原样带回保存请求，
+ * 服务端核对当时的保留期与目标仍是预览时的值才保存。
+ */
+export interface RecordRetentionPreview {
+  fromDays: number; toDays: number; shortens: boolean;
+  /** 预览时刻与新保留期的截止时刻：早于 cutoffAt 的逐笔、信号与参考腿映射会在下一次维护时删除。 */
+  at: number; cutoffAt: number;
+  /** 会删除的时间段：库里早于 cutoffAt 的最早一行到 cutoffAt；没有要删的为 null。 */
+  range: { from: number; to: number } | null;
+  /** 录制库还没建出来时为 false，这时下面的计数都是 0。 */
+  database: boolean;
+  legs: { total: number; affected: number };
+  /** capped 为真表示数到上限就停了，实际至少这么多行。 */
+  ticks: { rows: number; capped: boolean };
+  signals: { rows: number; capped: boolean };
+  /** 录制库此刻的在用字节（最近一次维护读数）；能释放多少不估算。 */
+  bytes: number | null;
+  confirm: { from: number; to: number } | null;
 }
 export interface StateView {
   now: number; startedAt: number;

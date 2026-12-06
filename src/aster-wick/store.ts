@@ -61,6 +61,7 @@ export interface WickStore {
   listUnaccountedOrders(): WickOrderRecord[];
   listActiveOrders(mode?: WickMode): WickOrderRecord[];
   listOrdersForPosition(positionId: string): WickOrderRecord[];
+  pageOrdersForPosition(positionId: string, mode: WickMode, after: { at: number; id: string } | null, limit: number): { items: WickOrderRecord[]; hasMore: boolean };
   upsertPosition(pos: WickPositionRecord): void;
   getPosition(id: string): WickPositionRecord | null;
   listActivePositions(mode?: WickMode): WickPositionRecord[];
@@ -72,6 +73,7 @@ export interface WickStore {
   getHedge(clientOrderId: string): WickHedgeRecord | null;
   listUnsettledHedges(): WickHedgeRecord[];
   listHedgesForPosition(positionId: string): WickHedgeRecord[];
+  pageHedgesForPosition(positionId: string, mode: WickMode, after: { at: number; id: string } | null, limit: number): { items: WickHedgeRecord[]; hasMore: boolean };
   insertTelemetry(row: WickTelemetryRecord): void;
   telemetrySummary(hours: number, nowMs: number, mode?: WickMode | 'all'): WickTelemetrySummary;
   getCommand(requestId: string): WickCommandRecord | null;
@@ -396,6 +398,9 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
   const stmtListActiveOrdersMode = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL AND mode = ? ORDER BY created_at DESC');
   const stmtListActiveOrdersAll = db.prepare('SELECT * FROM wick_orders WHERE closed_at IS NULL ORDER BY created_at DESC');
   const stmtListOrdersForPosition = db.prepare('SELECT * FROM wick_orders WHERE position_id = ? ORDER BY created_at ASC');
+  const stmtPageOrders = db.prepare('SELECT * FROM wick_orders WHERE position_id = ? AND mode = ? ORDER BY created_at ASC, client_order_id ASC LIMIT ?');
+  const stmtPageOrdersAfter = db.prepare(`SELECT * FROM wick_orders WHERE position_id = ? AND mode = ?
+    AND (created_at > ? OR (created_at = ? AND client_order_id > ?)) ORDER BY created_at ASC, client_order_id ASC LIMIT ?`);
   const stmtUpsertPosition = db.prepare(`
     INSERT INTO wick_positions (
       id, mode, symbol, direction, status, aster_qty, aster_avg_price, aster_closed_qty, aster_close_avg_price,
@@ -455,6 +460,9 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
   const stmtGetHedge = db.prepare('SELECT * FROM wick_hedges WHERE client_order_id = ?');
   const stmtListUnsettledHedges = db.prepare("SELECT * FROM wick_hedges WHERE status IN ('inflight', 'unknown') ORDER BY sent_at ASC");
   const stmtListHedgesForPosition = db.prepare('SELECT * FROM wick_hedges WHERE position_id = ? ORDER BY sent_at ASC');
+  const stmtPageHedges = db.prepare('SELECT * FROM wick_hedges WHERE position_id = ? AND mode = ? ORDER BY sent_at ASC, client_order_id ASC LIMIT ?');
+  const stmtPageHedgesAfter = db.prepare(`SELECT * FROM wick_hedges WHERE position_id = ? AND mode = ?
+    AND (sent_at > ? OR (sent_at = ? AND client_order_id > ?)) ORDER BY sent_at ASC, client_order_id ASC LIMIT ?`);
   const stmtInsertTelemetry = db.prepare(`
     INSERT INTO wick_telemetry (at, mode, kind, symbol, ws_delay_ms, prep_ms, round_trip_ms, expected_slip_bps, actual_slip_bps, note)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -704,6 +712,15 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
       return (rows as Record<string, unknown>[]).map(mapOrder);
     },
 
+    pageOrdersForPosition(positionId, mode, after, limit) {
+      const cap = Math.min(Math.max(1, Math.trunc(limit)), 100);
+      const rows = (after
+        ? stmtPageOrdersAfter.all(positionId, mode, after.at, after.at, after.id, cap + 1)
+        : stmtPageOrders.all(positionId, mode, cap + 1)) as Record<string, unknown>[];
+      const hasMore = rows.length > cap;
+      return { items: (hasMore ? rows.slice(0, cap) : rows).map(mapOrder), hasMore };
+    },
+
     upsertPosition(pos: WickPositionRecord): void {
       stmtUpsertPosition.run(
         pos.id, pos.mode, pos.symbol, pos.direction, pos.status, pos.asterQty, pos.asterAvgPrice,
@@ -801,6 +818,15 @@ export function openWickStore(dir: string, now: () => number = Date.now, account
     listHedgesForPosition(positionId: string): WickHedgeRecord[] {
       const rows = stmtListHedgesForPosition.all(positionId);
       return (rows as Record<string, unknown>[]).map(mapHedge);
+    },
+
+    pageHedgesForPosition(positionId, mode, after, limit) {
+      const cap = Math.min(Math.max(1, Math.trunc(limit)), 100);
+      const rows = (after
+        ? stmtPageHedgesAfter.all(positionId, mode, after.at, after.at, after.id, cap + 1)
+        : stmtPageHedges.all(positionId, mode, cap + 1)) as Record<string, unknown>[];
+      const hasMore = rows.length > cap;
+      return { items: (hasMore ? rows.slice(0, cap) : rows).map(mapHedge), hasMore };
     },
 
     insertTelemetry(row: WickTelemetryRecord): void {

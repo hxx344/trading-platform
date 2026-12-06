@@ -1,10 +1,11 @@
 import { useState, type FormEvent } from 'react';
 import { LoaderCircle } from 'lucide-react';
-import type { RecordingView } from '../../../src/varlighter/views.ts';
+import type { RecordRetentionPreview, RecordingView } from '../../../src/varlighter/views.ts';
 import { api } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import { Badge, useWrite } from './parts.tsx';
-import { RECORD_SYMBOLS_MAX, RECORD_VENUE_OPTIONS, formatDbBytes, recordCandidates, recordSymbolInput, recordSymbolLegs, refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
+import { RECORD_RETENTION_MAX_DAYS, RECORD_RETENTION_MIN_DAYS, RECORD_SYMBOLS_MAX, RECORD_VENUE_OPTIONS, formatDbBytes, recordCandidates, recordRetentionInput, recordSymbolInput, recordSymbolLegs, recordingRetentionBody,
+  refRecordingConnection, recordingReportFresh, recordingStatus, recordingToggleBody, retentionApplied, retentionPreviewLines, type RecordVenue, VARLIGHTER_BASE } from './varlighter-form.ts';
 
 const counts = new Intl.NumberFormat('zh-CN');
 const clock = new Intl.DateTimeFormat('zh-CN', {
@@ -18,6 +19,9 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
   const write = useWrite();
   const [draft, setDraft] = useState('');
   const [draftError, setDraftError] = useState<string | null>(null);
+  const [retentionDraft, setRetentionDraft] = useState('');
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<RecordRetentionPreview | null>(null);
   const status = record && recordingStatus(record, fresh, now);
   const policy = record?.policy, storage = record?.storage;
   const settings = record?.settings;
@@ -82,6 +86,54 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
     setDraftError(null);
     void toggleSymbol(read.symbol, true).then(ok => { if (ok) setDraft(''); });
   };
+  const savedDays = policy?.retentionDays;
+  const minDays = policy?.minRetentionDays ?? RECORD_RETENTION_MIN_DAYS, maxDays = policy?.maxRetentionDays ?? RECORD_RETENTION_MAX_DAYS;
+  // 旧服务的 policy 没有上下界，也不认 retentionDays，不显示设置入口。
+  const retentionSettable = policy?.minRetentionDays !== undefined && typeof savedDays === 'number';
+  const appliedMs = storage?.retentionMs;
+  const saveRetention = async (days: number, confirm: RecordRetentionPreview['confirm']): Promise<boolean> => {
+    const done = await write.run(
+      'retention',
+      async () => {
+        const updated = await api<RecordingView>(`${VARLIGHTER_BASE}/recording`, { body: recordingRetentionBody(days, confirm) });
+        await onChanged?.().catch(() => {});
+        return updated;
+      },
+      updated => {
+        if (updated.policy?.retentionDays !== days) return { tone: 'error', text: `服务没有采用 ${days} 天，当前保留期仍是 ${updated.policy?.retentionDays ?? '未知'} 天` };
+        const state = retentionApplied(updated, days), base = `保留期已保存为 ${days} 天`;
+        if (state === 'applied') return `${base}，写入端已按新值清理`;
+        if (state === 'stopped') return { tone: 'warning', text: `${base}。录制总开关关着，写入端不运行、不清理，重新打开后按 ${days} 天清理` };
+        if (state === 'down') return { tone: 'warning', text: `${base}。总开关开着但写入端没在运行，暂时不清理，恢复运行后按 ${days} 天清理；原因见下方录制状态` };
+        if (state === 'unknown') return { tone: 'warning', text: `${base}，写入端没有回报实际采用的保留期` };
+        return { tone: 'warning', text: `${base}，写入端还没按新值维护（约 1 分钟内），以下方「共享录制库」一行为准` };
+      },
+    );
+    return done !== null;
+  };
+  const submitRetention = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canToggle || !retentionSettable || typeof savedDays !== 'number' || preview) return;
+    const read = recordRetentionInput(retentionDraft, savedDays, minDays, maxDays);
+    if (!read.ok) { setRetentionError(read.error); return; }
+    setRetentionError(null);
+    if (!read.shortens) { void saveRetention(read.days, null).then(ok => { if (ok) setRetentionDraft(''); }); return; }
+    void write.run(
+      'retention',
+      () => api<RecordRetentionPreview>(`${VARLIGHTER_BASE}/recording/retention-preview`, { body: { retentionDays: read.days } }),
+      result => { setPreview(result); return { tone: 'warning', text: '还没有保存：请核对上方的删除范围，确认后才会保存' }; },
+    );
+  };
+  const confirmRetention = () => {
+    if (!preview?.confirm || !canToggle) return;
+    const target = preview;
+    void saveRetention(target.toDays, target.confirm).then(ok => {
+      // 失败（含服务端发现保留期已变）时也撤掉旧预览：它给出的删除范围已不可信，须重新预览。
+      setPreview(null);
+      if (ok) setRetentionDraft('');
+    });
+  };
+  const cancelRetention = () => { setPreview(null); write.clear(); };
   const toggleVenue = (id: RecordVenue, label: string, next: boolean) => {
     if (!canToggle) return;
     void write.run(
@@ -160,6 +212,27 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
             </div>
           </details> : null}
         </div> : <p className="vl-note">币种名单尚未生成：服务完成首次同步后，会把升级时在录的币种写成名单。</p>}
+        {retentionSettable ? <div className="vl-record-retention">
+          <form className="vl-record-add" onSubmit={submitRetention}>
+            <strong>保留天数</strong>
+            <input type="number" inputMode="numeric" min={minDays} max={maxDays} step={1} value={retentionDraft} placeholder={String(savedDays)} aria-label="逐笔录制保留天数"
+              disabled={!canToggle || preview !== null} onChange={event => { setRetentionDraft(event.target.value); setRetentionError(null); }} />
+            <button type="submit" className="button secondary" disabled={!canToggle || preview !== null || !retentionDraft.trim()}>
+              {write.busy === 'retention' && !preview ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}保存保留期
+            </button>
+            {retentionError ? <span className="vl-note err" role="alert">{retentionError}</span>
+              : <span className="muted">当前 {count(savedDays)} 天，可设 {count(minDays)}–{count(maxDays)} 天；延长直接保存，缩短先预览会删除的数据，确认后才保存</span>}
+          </form>
+          {preview ? <Callout tone="warning">
+            {retentionPreviewLines(preview, time).map(line => <p key={line}>{line}</p>)}
+            <div className="vl-record-retention-actions">
+              <button type="button" className="button danger" disabled={!canToggle || !preview.confirm} onClick={confirmRetention}>
+                {write.busy === 'retention' ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}确认缩短到 {count(preview.toDays)} 天
+              </button>
+              <button type="button" className="button secondary" disabled={write.busy === 'retention'} onClick={cancelRetention}>取消，不改保留期</button>
+            </div>
+          </Callout> : null}
+        </div> : null}
         {write.message ? <div className="vl-record-feedback"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
       </div> : null}
       <div className="vl-record-line"><strong>币种各腿与信号</strong><span>DEX 服务本次启动以来 · 跟踪 {count(record.legs)} 条腿</span></div>
@@ -177,7 +250,8 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
           : storage?.checkedAt == null ? <span>尚无本次工作线程的成功维护读数。</span>
             : <><span>在用 <b>{formatDbBytes(storage.bytes, 'iec')}</b> · 磁盘可用 {storage.freeBytes == null ? '未测得' : formatDbBytes(storage.freeBytes, 'iec')}</span>
               <span>成功维护 {time(storage.checkedAt)} · {currentStorage ? '' : '上次判定'}{storage.full === true ? '存储保护停写' : storage.full === false ? '允许写入' : '保护状态未上报'}</span></>}
-        {policy ? <span>保留 {count(policy.retentionDays)} 天。库在用超过 {formatDbBytes(policy.maxBytes, 'iec')} 或磁盘可用低于 {formatDbBytes(policy.minFreeBytes, 'iec')} 时停写。</span> : <span>服务未提供保留期与保护阈值。</span>}
+        {policy ? <span>保留 {count(policy.retentionDays)} 天{typeof appliedMs === 'number' && appliedMs !== policy.retentionDays * 86_400_000
+          ? `（写入端上次按 ${count(Math.round(appliedMs / 86_400_000))} 天清理，下次维护起按新值）` : ''}。库在用超过 {formatDbBytes(policy.maxBytes, 'iec')} 或磁盘可用低于 {formatDbBytes(policy.minFreeBytes, 'iec')} 时停写。</span> : <span>服务未提供保留期与保护阈值。</span>}
       </div>
       {storage?.error ? <p className="vl-note err" role="status">上次存储维护错误：{storage.error}</p> : null}
       {refs.map(item => {

@@ -7,7 +7,8 @@ import type { Connect, FetchLike } from './feeds.ts';
 import { proxyEnvOnly } from './proxy-env.ts';
 import type { VenueId } from './model.ts';
 import { ParamsError } from './strategy.ts';
-import { TICK_MAINTENANCE_MS, TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, type SignalRow, type TickAck, type TickBatch, type TickRow, type TickStorageStatus } from './tick-store.ts';
+import { DAY_MS, TICK_MAINTENANCE_MS, TICK_RETENTION_DAYS, TICK_RETENTION_MAX_DAYS, TICK_RETENTION_MIN_DAYS, TICK_SEQ, createTickWriter, freeBytesOf, openTickStore, validRetentionMs,
+  type SignalRow, type TickAck, type TickBatch, type TickRow, type TickStorageStatus } from './tick-store.ts';
 import type { TickWorkerData, TickWorkerReply, TickWorkerRequest } from './tick-worker.ts';
 
 export type RecordVenue = VenueId | 'binance' | 'arcus';
@@ -19,20 +20,30 @@ const RECORD_SYMBOL = /^[A-Za-z0-9._-]{1,24}$/;
 /**
  * symbols 是按币种录制的名单（第 50 节），顺序即 Lighter 盘口名额的先后；
  * 没有这一项表示还没从旧版「跟随启用配对」迁移，由录制模块首次同步时写入。
+ * retentionDays 是页面设的保留天数；没有这一项（旧设置、从没改过）按 TICK_RETENTION_DAYS。
  */
-export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean>; symbols?: string[] }
+export interface RecordSettings { enabled: boolean; venues: Record<RecordVenue, boolean>; symbols?: string[]; retentionDays?: number }
 export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
   enabled: true,
   venues: { var: true, lighter: true, rh: true, entropy: true, xyz: true, binance: true, arcus: true },
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const cloneRecordSettings = (value: RecordSettings): RecordSettings => ({ enabled: value.enabled, venues: { ...value.venues }, ...(value.symbols ? { symbols: [...value.symbols] } : {}) });
+const cloneRecordSettings = (value: RecordSettings): RecordSettings => ({ enabled: value.enabled, venues: { ...value.venues }, ...(value.symbols ? { symbols: [...value.symbols] } : {}),
+  ...(value.retentionDays !== undefined ? { retentionDays: value.retentionDays } : {}) });
+const validRetentionDays = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= TICK_RETENTION_MIN_DAYS && value <= TICK_RETENTION_MAX_DAYS;
+/** 录制设置实际采用的保留天数。 */
+export const recordRetentionDays = (settings: Pick<RecordSettings, 'retentionDays'>): number => settings.retentionDays ?? TICK_RETENTION_DAYS;
+/** 页面提交的保留天数：只收 TICK_RETENTION_MIN_DAYS–TICK_RETENTION_MAX_DAYS 的整数。 */
+export function readRetentionDays(value: unknown): number {
+  if (!validRetentionDays(value)) throw new ParamsError(`保留天数须为 ${TICK_RETENTION_MIN_DAYS}–${TICK_RETENTION_MAX_DAYS} 的整数`);
+  return value;
+}
 
 /** 校验并合并页面提交的录制开关配置（支持仅传 enabled、局部 venues 或局部 symbols patch；symbols 的值 true 加入名单、false 移出）。 */
 export function readRecordSettings(value: unknown, base: RecordSettings = DEFAULT_RECORD_SETTINGS): RecordSettings {
   if (!isPlainObject(value)) throw new ParamsError('录制设置须为对象');
-  const unknown = Object.keys(value).find(key => key !== 'enabled' && key !== 'venues' && key !== 'symbols');
+  const unknown = Object.keys(value).find(key => key !== 'enabled' && key !== 'venues' && key !== 'symbols' && key !== 'retentionDays');
   if (unknown) throw new ParamsError(`录制设置包含未知字段 ${unknown.slice(0, 40)}`);
   let enabled = base.enabled;
   if ('enabled' in value) {
@@ -48,7 +59,9 @@ export function readRecordSettings(value: unknown, base: RecordSettings = DEFAUL
       venues[key as RecordVenue] = flag;
     }
   }
-  if (!('symbols' in value)) return { enabled, venues, ...(base.symbols ? { symbols: [...base.symbols] } : {}) };
+  const retentionDays = 'retentionDays' in value ? readRetentionDays(value.retentionDays) : base.retentionDays;
+  const retention = retentionDays !== undefined ? { retentionDays } : {};
+  if (!('symbols' in value)) return { enabled, venues, ...(base.symbols ? { symbols: [...base.symbols] } : {}), ...retention };
   if (!isPlainObject(value.symbols)) throw new ParamsError('币种录制开关须为对象');
   const symbols = [...base.symbols ?? []];
   for (const [symbol, flag] of Object.entries(value.symbols)) {
@@ -59,7 +72,7 @@ export function readRecordSettings(value: unknown, base: RecordSettings = DEFAUL
     if (!flag && index >= 0) symbols.splice(index, 1);
   }
   if (symbols.length > RECORD_SYMBOLS_MAX) throw new ParamsError(`录制名单最多 ${RECORD_SYMBOLS_MAX} 个币种`);
-  return { enabled, venues, symbols };
+  return { enabled, venues, symbols, ...retention };
 }
 
 /** 启动读取持久化的录制开关：缺项与新版本残留的未知场所键兼容回退默认值。 */
@@ -82,15 +95,20 @@ export function normalizeRecordSettings(raw: unknown, warn?: (line: string) => v
       warn?.('varlighter: 场所录制开关配置无效，已回退默认全开');
     }
   }
-  if (!('symbols' in raw)) return { enabled, venues };
+  let retention: { retentionDays?: number } = {};
+  if ('retentionDays' in raw) {
+    if (validRetentionDays(raw.retentionDays)) retention = { retentionDays: raw.retentionDays };
+    else warn?.(`varlighter: 录制保留天数配置无效，已按默认 ${TICK_RETENTION_DAYS} 天`);
+  }
+  if (!('symbols' in raw)) return { enabled, venues, ...retention };
   // 名单无效时按空名单处理而不是重新迁移：不让损坏的值把录制悄悄接回启用配对。
   if (!Array.isArray(raw.symbols)) {
     warn?.('varlighter: 币种录制名单配置无效，已按空名单处理');
-    return { enabled, venues, symbols: [] };
+    return { enabled, venues, symbols: [], ...retention };
   }
   const symbols = [...new Set(raw.symbols.filter((item): item is string => typeof item === 'string' && RECORD_SYMBOL.test(item)))].slice(0, RECORD_SYMBOLS_MAX);
   if (symbols.length !== raw.symbols.length) warn?.('varlighter: 币种录制名单里的无效或重复项已忽略');
-  return { enabled, venues, symbols };
+  return { enabled, venues, symbols, ...retention };
 }
 
 /** 连续这么久没有记录的腿补一条同价的关键帧。 */
@@ -126,12 +144,16 @@ export interface TickSink {
   retryRefs?(): void;
   /** 恢复 Var 源时间；正式服务由持有录制库的线程读取。 */
   varCursors?(): Promise<Map<string, number>>;
+  /** 已保存的保留期改了：写入端从下一次维护起按它清理。 */
+  retention?(ms: number): void;
   close(graceMs?: number): Promise<void>;
 }
 export interface TickSinkHandlers {
   ack(ack: TickAck): void;
   /** 写入端不可用。已在途且不会收到应答的批次只结算一次。 */ lost(reason?: string): void;
   log(line: string): void; binance?(stats: BinanceTickStats | null): void; arcus?(stats: ArcusTickStats | null): void; storage?(stats: TickStorageStatus | null): void;
+  /** 此刻已保存的保留期（毫秒）：写入端建库或拉起线程时读一次，之后的改动经 TickSink.retention 送达。 */
+  retentionMs?(): number;
 }
 export interface BinanceFeedDeps { connect: Connect; fetchImpl: FetchLike; now: () => number; monoNow: () => number; log: (line: string) => void }
 export interface DirectTickRefs extends Pick<BinanceFeedDeps, 'connect' | 'fetchImpl'> { binance?: boolean; arcus?: boolean }
@@ -152,7 +174,8 @@ const text = (error: unknown) => (error instanceof Error ? error.message : Strin
 
 /** 进程内写入（测试/本地预览用）：同步写、同步应答。给了连接与请求依赖时按配置起 Binance / Arcus 参考腿，每次交批或 flush 时推进。 */
 export function directTickSink(file: string, handlers: TickSinkHandlers, now: () => number, refs?: DirectTickRefs): TickSink {
-  const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
+  const initialRetention = handlers.retentionMs?.();
+  const store = openTickStore(file), writer = createTickWriter(store, handlers.log, undefined, validRetentionMs(initialRetention) ? initialRetention : undefined, file === ':memory:' ? undefined : () => freeBytesOf(file));
   const writeMain = writer.recordingStream();
   const enableBinance = refs !== undefined && refs.binance !== false;
   const enableArcus = refs?.arcus === true;
@@ -163,6 +186,10 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
   };
   return {
     async varCursors() { return store.varCursors(); },
+    retention(ms) {
+      if (closed || !writer.setRetentionMs(ms)) return;
+      maintainedAt = -Infinity;
+    },
     post(batch) {
       if (closed) return false;
       const t = now();
@@ -199,8 +226,10 @@ export function directTickSink(file: string, handlers: TickSinkHandlers, now: ()
 export function workerTickSink(file: string, handlers: TickSinkHandlers, now: () => number = Date.now,
   // 引擎向写入端传递的第四参供进程内参考腿使用。工作线程自行创建行情连接。
   _refs?: DirectTickRefs,
-  startWorker = (tickFile: string) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
+  startWorker = (tickFile: string, retentionMs?: number) => new Worker(new URL('./tick-worker.ts', import.meta.url), { workerData: { tickFile, ...(retentionMs !== undefined ? { retentionMs } : {}) } satisfies TickWorkerData, env: proxyEnvOnly(), execArgv: [] })): TickSink {
   let worker: Worker | null = null, closed = false, retryAt = -Infinity, closing: Promise<void> | null = null;
+  const firstRetention = handlers.retentionMs?.();
+  let retentionMs = validRetentionMs(firstRetention) ? firstRetention : undefined;
   let cursorRequestId = 0;
   /** 最近一份在录的配对：线程每次启动后先交给它。 */
   let refPairs: readonly BinanceRefPair[] = [];
@@ -209,7 +238,7 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
     if (worker) return worker;
     if (now() < retryAt) return null;
     let started: Worker;
-    try { started = startWorker(file); }
+    try { started = startWorker(file, retentionMs); }
     catch (error) {
       retryAt = now() + TICK_RESPAWN_MS;
       const reason = `逐笔录制线程启动失败：${text(error)}`;
@@ -268,6 +297,13 @@ export function workerTickSink(file: string, handlers: TickSinkHandlers, now: ()
     retryRefs() {
       if (!closed && !worker && (refPairs.length || arcusRefPairs.length)) spawn();
     },
+    retention(ms) {
+      if (closed || !validRetentionMs(ms)) return;
+      retentionMs = ms;
+      // 没在跑的线程下次拉起时从 workerData 拿到这个值。
+      const running = worker;
+      if (running) { try { running.postMessage({ type: 'retention', ms } satisfies TickWorkerRequest); } catch (error) { handlers.log(`varlighter: 逐笔录制的保留期没有交给线程：${text(error)}`); } }
+    },
     async varCursors() {
       const target = !closed && spawn();
       if (!target) throw new Error('录制线程暂不可用');
@@ -320,10 +356,12 @@ interface LegState {
 export interface TickRecorderOptions {
   /** 建写入端；null 表示不录（没有库文件可写）。 */ sink: ((handlers: TickSinkHandlers) => TickSink) | null;
   /** 初始总开关状态；默认 true。设为 false 时不启动写入端。 */ enabled?: boolean;
+  /** 已保存的保留期（毫秒）；默认 TICK_RETENTION_DAYS。 */ retentionMs?: number;
   log?: (line: string) => void; maxPending?: number;
 }
 
-export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = true, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
+export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = true, retentionMs: initialRetention = TICK_RETENTION_DAYS * DAY_MS, log = () => {}, maxPending = TICK_MAX_PENDING }: TickRecorderOptions) {
+  let retentionMs = initialRetention;
   const legs = new Map<string, LegState>();
   let ticks: TickRow[] = [], signals: SignalRow[] = [];
   // 下一批留在可补断点的缓冲中，直到写入端确认这一批。交易和行情入口从不等待 ACK。
@@ -416,6 +454,7 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
       binance(next) { if (gen !== sinkGen || stopping) return; if (next) stats.binance = next; else delete stats.binance; },
       arcus(next) { if (gen !== sinkGen || stopping) return; if (next) stats.arcus = next; else delete stats.arcus; },
       storage(next) { if (gen !== sinkGen || stopping) return; stats.storage = next; if (next) workerError = null; },
+      retentionMs: () => retentionMs,
       log,
     };
     try {
@@ -512,6 +551,12 @@ export function createTickRecorder({ sink: makeSink, enabled: initialEnabled = t
 
   return {
     enabled: (): boolean => enabled,
+    /** 保存成功后调用：在跑的写入端立刻改用新值，之后新建的写入端从 handlers.retentionMs 读到它。 */
+    setRetention(ms: number): void {
+      retentionMs = ms;
+      if (!sink || closed) return;
+      try { sink.retention?.(ms); } catch (error) { log(`varlighter: 逐笔录制的保留期没有交给写入端：${text(error)}`); }
+    },
     async varCursors(): Promise<Map<string, number>> {
       if (!sink || closed || !enabled) throw new Error('录制已停止');
       if (!sink.varCursors) throw new Error('写入端不能读取 Var 录制游标');

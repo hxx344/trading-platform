@@ -4,6 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FIRST_SUMMARY_MS, createSummary, summaryCard, type SummaryInput, type SummaryPair } from '../src/service/summary.ts';
+import { OPTIONS_STALE_MS, oilJobCounts, oilSection, optionsSection, readSection } from '../src/service/summary-modules.ts';
+import { OPTIONS_START_REASONS } from '../src/service/options.ts';
+import { activeConfig, type ServiceConfig } from '../src/service/config.ts';
 
 const NOW = Date.UTC(2026, 10, 13, 12, 0, 0);
 const pair = (id: string, extra: Partial<SummaryPair> = {}): SummaryPair => ({
@@ -102,7 +105,7 @@ test('定时摘要排程：启动后约 2 分钟第一张，之后按间隔；�
     summary.close();
     summary = open(30);
     assert.equal(summary.status().nextDueAt, clock + 30 * 60_000);
-    // Without pairs (oil only) a period passes without a post.
+    // Without pairs or module sections a period passes without a post.
     summary.close();
     clock += 30 * 60_000;
     summary = createSummary({ file: join(dir, 'notify.sqlite'), intervalMinutes: 30, robot, collect: () => input([]), now: () => clock, fetchImpl });
@@ -269,4 +272,100 @@ test('定时摘要发送失败与历史状态：剥离异常文本里的地址�
     assert.equal(summary.status().lastError, 'legacy error [URL]');
     summary.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('定时摘要卡片：仅原油、仅期权、混合时各模块段只列状态、最后成功读取时间与任务数；过期与读取失败明确标注', () => {
+  const oil = oilSection({ accounts: [{ venue: 'binance', receivedAt: NOW - 5_000, error: null }, { venue: 'bybit', receivedAt: NOW - 8_000, error: null }], jobs: { unfinished: 1, review: 0 } });
+  // Oil only: no ASTER total, footer or pushes; the section and the date line only.
+  const oilCard = summaryCard({ ...input([]), modules: [oil] }, NOW);
+  assert.deepEqual(oilCard.config, { summary: { content: '定时运行摘要' } });
+  const oilOnly = texts(oilCard);
+  assert.deepEqual(oilOnly, ['运行摘要', '11-13 20:00:00 UTC+8', '原油  |  运行中', '最后成功读取 11-13 19:59:52 UTC+8（8 秒前）',
+    '未结束任务 1 · 待人工核对 0（含海力士、金油与原生跨所任务，四腿按组计；待人工核对的任务已结束，不在未结束之内）', 'UTC 日期 2026-11-13 · 每 60 分钟']);
+  // Options only, not started: the reason, and the read time and counts unknown rather than zero.
+  const down = optionsSection({ running: () => undefined, problem: () => ({ reason: 'unreachable' }) });
+  const optionsOnly = texts(summaryCard({ ...input([]), modules: [down] }, NOW));
+  assert.equal(optionsOnly[0], '运行摘要');
+  assert.ok(optionsOnly.includes(`期权  |  未启动：${OPTIONS_START_REASONS.unreachable}`), optionsOnly.join('\n'));
+  assert.ok(optionsOnly.includes('最后成功读取 未知') && optionsOnly.includes('未结束任务 未知 · 待人工核对 未知'));
+  // Options running with its last good reconciliation long ago and the latest one failing.
+  const tasks = [{ status: 'running' as const }, { status: 'recovery_needed' as const }, { status: 'completed' as const }];
+  const stale = optionsSection({ running: () => ({ engine: { stateView: () => ({ tasks, reconciliation: { error: '读取超时', lastSuccessAt: NOW - 600_000, pendingOrders: 2 } }) } }), problem: () => null });
+  assert.equal(OPTIONS_STALE_MS, 45_000);
+  // Mixed: the ASTER card as before, the sections after the pairs, one failed section beside a normal one.
+  const mixed = texts(summaryCard({ ...input([pair('xau')]), modules: [readSection('原油', () => { throw new Error('jobs 表读不出'); }), stale] }, NOW));
+  assert.equal(mixed[0], 'ASTER 运行摘要');
+  assert.ok(mixed.includes('-293.33') && mixed.includes('金额 USD1 · UTC 日期 2026-11-13 · 每 60 分钟'));
+  const at = (line: string) => mixed.indexOf(line);
+  assert.ok(at('xau · XAUUSD1  |  运行中') < at('原油  |  读取失败'));
+  assert.ok(mixed.includes('摘要读取失败：jobs 表读不出'));
+  assert.ok(mixed.includes('期权  |  运行中'));
+  assert.ok(mixed.includes('数据过期：最后成功读取 11-13 19:50:00 UTC+8（10 分钟前）'), mixed.join('\n'));
+  assert.ok(mixed.includes('最近一次读取失败：读取超时'));
+  assert.ok(mixed.includes('未结束任务 2 · 待人工核对 1（未确认委托 2 笔）'));
+  assert.ok(!mixed.some(line => /期权.*(USD|USDT)/.test(line)), '模块段不列金额');
+  // Oil: one account never read leaves the section without a read time; a failed account read is named.
+  const unread = texts(summaryCard({ ...input([]), modules: [oilSection({ accounts: [{ venue: 'binance', receivedAt: NOW - 60_000, error: null }, { venue: 'okx', receivedAt: null, error: '签名错误' }], jobs: { unfinished: 0, review: 2 } })] }, NOW));
+  assert.ok(unread.includes('尚未成功读取') && unread.includes('最近一次读取失败：OKX 签名错误') && unread.includes('未结束任务 0 · 待人工核对 2（含海力士、金油与原生跨所任务，四腿按组计；待人工核对的任务已结束，不在未结束之内）'));
+  assert.ok(texts(summaryCard({ ...input([]), modules: [oilSection({ accounts: [{ venue: 'binance', receivedAt: NOW - 46_000, error: null }], jobs: { unfinished: 0, review: 0 } })] }, NOW)).some(line => line.startsWith('数据过期：最后成功读取')), '超过 3 轮持仓读取即过期');
+  // Many pairs: the sections stay whole within the size limit.
+  const many = summaryCard({ ...input(Array.from({ length: 40 }, (_, index) => pair(`p${index}`))), modules: [oil, stale] }, NOW);
+  assert.ok(Buffer.byteLength(JSON.stringify(many)) <= 18_000);
+  assert.ok(texts(many).includes('原油  |  运行中') && texts(many).includes('期权  |  运行中'));
+});
+
+test('定时摘要模块段：原油任务数四腿按组计、只计未确认的待人工任务；关闭的模块不在配置里', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, final INTEGER NOT NULL, json TEXT NOT NULL)');
+    const add = (id: string, status: string, final: number, json: Record<string, unknown>) => db.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?)').run(id, status, final, JSON.stringify({ id, status, acknowledgedAt: null, ...json }));
+    add('a', 'running', 0, { group: { id: 'g1', index: 0, peer: 'b' } });
+    add('b', 'running', 0, { group: { id: 'g1', index: 1, peer: 'a' } });
+    add('c', 'accepted', 0, {});
+    add('d', 'attention', 1, {});
+    add('e', 'attention', 1, { acknowledgedAt: NOW });
+    add('f', 'attention', 1, { group: { id: 'g2', index: 0, peer: 'h' } });
+    add('h', 'attention', 1, { group: { id: 'g2', index: 1, peer: 'f' } });
+    add('i', 'completed', 1, {});
+    assert.deepEqual(oilJobCounts(db), { unfinished: 2, review: 2 });
+  } finally { db.close(); }
+  // A module named in disabledModules is dropped from the config the service runs on, so main.ts has no section for it.
+  const config = { port: 1, budget: { limitPerMinute: 1, adlReserve: 0 }, secretsFile: 'x', pairs: [], oil: { accounts: [] }, options: {}, disabledModules: ['oil'] } as unknown as ServiceConfig;
+  const active = activeConfig(config);
+  assert.equal(active.oil, undefined);
+  assert.ok(active.options);
+});
+
+test('定时摘要排程：没有配对但有原油或期权段时照常发送，日志写模块名；三者皆无时跳过', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-summary-modules-'));
+  let clock = NOW;
+  const bodies: string[] = [], lines: string[] = [];
+  const fetchImpl = async (_url: string, init: RequestInit) => { bodies.push(String(init.body)); return new Response(JSON.stringify({ code: 0 }), { status: 200 }); };
+  const robot = { secret: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/modules1234', secret: null }, kind: 'scheduled' as const };
+  const oil = oilSection({ accounts: [{ venue: 'binance', receivedAt: NOW, error: null }], jobs: { unfinished: 0, review: 0 } });
+  let current: SummaryInput = input([]);
+  const summary = createSummary({ file: join(dir, 'notify.sqlite'), intervalMinutes: 60, robot, collect: () => current, now: () => clock, fetchImpl, log: line => lines.push(line) });
+  try {
+    clock += FIRST_SUMMARY_MS;
+    current = { ...input([]), modules: [] };
+    await summary.tick();
+    assert.equal(bodies.length, 0, '三者皆无不发');
+    clock += 3_600_000;
+    current = { ...input([]), modules: [oil] };
+    await summary.tick();
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0]!, /原油  \|  运行中/);
+    assert.ok(lines.includes('定时运行摘要已发送（原油，定时机器人）'), lines.join('\n'));
+    clock += 3_600_000;
+    current = { ...input([]), modules: [readSection('期权', () => { throw new Error('状态读不出'); })] };
+    await summary.tick();
+    assert.equal(bodies.length, 2, '单个模块读取失败照常发送');
+    assert.match(bodies[1]!, /摘要读取失败：状态读不出/);
+    clock += 3_600_000;
+    current = { ...input([pair('xau')]), modules: [oil, optionsSection({ running: () => undefined, problem: () => null })] };
+    await summary.tick();
+    assert.equal(bodies.length, 3);
+    assert.ok(lines.includes('定时运行摘要已发送（1 个配对、原油、期权，定时机器人）'), lines.join('\n'));
+  } finally { summary.close(); rmSync(dir, { recursive: true, force: true }); }
 });

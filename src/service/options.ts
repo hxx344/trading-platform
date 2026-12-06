@@ -28,7 +28,8 @@ import { anySignal } from '../any-signal.mjs';
 
 export const OPTIONS_DATABASE = 'options.sqlite';
 const PREFLIGHT_MS = 30_000;
-const RECONCILE_MS = 15_000;
+export const OPTIONS_RECONCILE_MS = 15_000;
+const RECONCILE_MS = OPTIONS_RECONCILE_MS;
 const HEALTH_MS = 15_000;
 const PERFORMANCE_TICK_MS = 15_000;
 /** An unfinished RFQ (G2c) is read every 3 s, as the workbench page polls it. */

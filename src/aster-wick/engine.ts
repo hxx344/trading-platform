@@ -12,6 +12,7 @@ import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { WickHedger } from './hedger.ts';
+import { positionOrdersView, type WickOrderLeg, type WickPositionOrdersView } from './order-detail.ts';
 import { assertWickReport, isTerminalOrderStatus, mergeOrderMonotonic, WickQuoter, type QuoteSlotSummary } from './quoter.ts';
 import { UniverseScanner, type L205ExclusionResult } from './scanner.ts';
 import { openWickStore, wickCommandDigest, type WickStore, type WickTelemetrySummary } from './store.ts';
@@ -1913,6 +1914,14 @@ export class WickEngine {
     const last = items.at(-1);
     const nextBefore = hasMore && last && last.closedAt !== null ? pageCursor(last.closedAt, last.id) : null;
     return { items, nextBefore };
+  }
+
+  positionOrdersView(
+    positionId: string,
+    query: { leg: WickOrderLeg; after: { at: number; id: string } | null; limit: number; mode: WickMode | null },
+  ): WickPositionOrdersView {
+    if (this.dbClosed) throw new ContractError(503, 'unavailable', 'Aster 接针数据库已关闭，暂不能查看委托明细');
+    return positionOrdersView(this.store, positionId, query);
   }
 
   telemetryView(hours: number, mode: WickMode | 'all' = 'all'): WickTelemetrySummary {

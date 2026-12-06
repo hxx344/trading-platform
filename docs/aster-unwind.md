@@ -66,6 +66,7 @@
 所有接口均在登录校验与 `x-pa-executor: 1` 检查之后，**不加入只读 MCP 令牌白名单**（只读令牌访问返回 403），且任何响应均对账户地址做末 4 位打码（`***xxxx`）：
 
 - `GET /api/aster/unwind/state?pairId=<配对>`：返回可用状态、候选双边反向持仓合约、当前活动任务、委托明细与近期历史任务。
+- `GET /api/aster/unwind/<任务编号>/orders`：只读分页列出某个任务的逐笔委托，仅登录会话可读，见下文《已结束任务的逐笔委托查看》。
 - `POST /api/aster/unwind/preview`：拉取实时规则、持仓、挂单与深度，校验无现有挂单后生成 30 秒有效预览（`previewId`）。
 - `POST /api/aster/unwind/start`：校验 `{ requestId, previewId }`，幂等落盘并启动任务。
 - `POST /api/aster/unwind/:id/pause` / `resume` / `cancel`：按具体任务编号校验 `{ requestId }` 执行幂等控制。
@@ -88,3 +89,17 @@
 复核基点 `41d2e284` 的 R3 改动涉及历史汇总、活动原单的成交回报和重启保护性撤单。每次成交或修价按同一原单前后的差额，在同一 SQLite 事务中更新任务的数量、已知金额及缺价笔数。分批核查已读过该原单时同步更新游标小计，尚未读到时由后续分批读取新值。旧库仅有「缺价」标记时，继续隐藏该腿金额，直到核清缺价笔数。重启撤单只读取未结委托，单个历史任务损坏或写入失败时保留原记录并独立重试。页面与命令回执共用任务汇总，价格修订保留原结清时间和重试状态。
 
 回退至 `v0.195.0` 前停止活动任务、核对原单并备份 `aster-unwind.sqlite`。SQLite 仍为第 1 版，旧程序可能按旧口径展示缺少价格证据的收益。超过原有 90 天保留期的已清理历史及真实交易所历史补查另行处理。
+
+### 已结束任务的逐笔委托查看（v0.200.0，R2，回滚版本 v0.199.1）
+
+历史拆单表每行增加「展开」，在表下方分页列出该任务在 `aster-unwind.sqlite` 中保存的原委托，用来核对两腿累计成交由哪些 `clientOrderId` 组成。接口和页面只读本地拆单库，不联系交易所，不撤单、补单、重试或写入任何业务状态。
+
+- **接口**：`GET /api/aster/unwind/<任务编号>/orders?limit=<1–100，默认 50>&cursor=<上一页的 nextCursor>`，只接受登录会话（路由内要求 `access === 'session'`，未登录 401），不进只读令牌白名单与 MCP（令牌访问 403）。应答含交易所单号，将来若要对令牌开放须先去掉它（`test/read-token.test.ts` 断言这条路径不在白名单）。接口不限制任务状态：进行中的任务也能按编号读取（应答 `final: false`），这时逐笔合计只统计到首页上界那一刻、任务汇总是实时值，两数可能暂时不一致；页面只在历史表提供入口。
+- **分页**：按 `created_at DESC, rowid ASC` 排序，与历史成交重算的游标顺序相同。首页记下该任务当时最大的 `rowid` 作为上界，游标 `<createdAt>-<rowid>-<上界>` 携带它，翻页期间新增的委托不会挤入或打乱已列出的集合；要看新委托就回到首页。每页最多 100 条。
+- **应答**：`task`（与状态视图相同的任务汇总投影）、`final`、`total`（上界内的委托数）、`limit`、`retentionDays`（90）、`nextCursor`（末页为 `null`）、`orders` 与 `legTotals`。每条委托含 `clientOrderId`、交易所单号 `orderId`、打码账户、腿、方向、持仓方向、挂单方式、限价、数量、累计成交、成交均价、终态、是否已结算、撤单与查单次数、`exhausted`、`fillReportAt`、备注及准备、发送、创建、更新时间。旧记录缺少的 `fillReportAt`、`exhausted` 返回 `null`，不补默认值。
+- **逐笔合计**：`legTotals` 对上界内的全部委托按腿给出委托数、有成交笔数、累计成交量、未结清笔数和缺均价笔数；委托超过 20000 笔时返回 `null` 并在 `legTotalsNote` 说明未汇总。页面把逐笔合计与任务汇总的 `filledQty` 并列显示，对不上时提示「两数不一致」并原样显示两个数，不做修正。
+- **不可用**：任务不存在或已超过 90 天保留期被清理时返回 404 `unwind_task_unavailable`；拆单库未打开为 503 `unwind_unavailable`，委托记录损坏为 503 `unwind_task_corrupt`。页面把这三种显示为「逐笔委托不可用」，不显示成没有委托；任务存在但确实没有委托时才显示「该任务没有委托记录」。有成交但均价缺失的委托显示「未知」，未记录发送时间、交易所单号也显示「未知」。
+- **页面**：`web/src/PairUnwindPanel.tsx` 的 `TaskOrdersView`，展开时才读取，`useLiveResource` 取 `intervalMs: null` 只读一次，收起即取消订阅，翻页换一个地址读取一次，不轮询。表格放在 `.table-scroll` 内，390 宽度下只在自身框内横向滚动；新增样式在 `web/src/styles.css` 本模块小节，只用设计令牌。
+- **测试**：`test/aster-unwind-orders.test.ts` 覆盖超过一页、同时间按 `rowid` 排序且无重复无漏项、不串任务、翻页期间新增委托不进入上界、部分成交后取消与缺均价、任务不存在与清理后不可用、翻页参数越界、未登录与只读令牌拒绝、账户打码，以及全程没有交易所请求。
+- **本地预览**：`pnpm build:web; node scripts/dev-aster-unwind.ts [--port 4763]`，预置两条已结束任务（一条 56 笔委托、一条逐笔合计与汇总故意不一致），交易接口全部拒绝。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](reviews/2026-12-07-issue-evidence-views-and-summary.md)。
+- **回滚**：回退到 `v0.199.1` 只会去掉这个只读入口，拆单库结构不变（仍为第 1 版），无需迁移。

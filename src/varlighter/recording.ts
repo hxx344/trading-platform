@@ -4,15 +4,15 @@ import type { BinanceRefPair } from './binance-ticks.ts';
 import { VarLighterError } from './errors.ts';
 import type { LiveStream } from './feeds.ts';
 import { TOKEN_QUOTE_MAX_AGE_MS, VENUE_IDS, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Sample, type VarListing, type VenueId } from './model.ts';
-import { RECORD_SETTINGS_KEY, RECORD_SYMBOLS_MAX, RECORD_VENUES, createTickRecorder, normalizeRecordSettings, readRecordSettings,
+import { RECORD_SETTINGS_KEY, RECORD_SYMBOLS_MAX, RECORD_VENUES, createTickRecorder, normalizeRecordSettings, readRecordSettings, readRetentionDays, recordRetentionDays,
   type RecordSettings, type TickRecorderOptions, type TopQuote } from './recorder.ts';
 import { parseScalpPairKey } from './scalp.ts';
 import type { Baseline } from './stats.ts';
 import type { VarLighterStore } from './store.ts';
 import { ParamsError, type Decision, type SymbolParams } from './strategy.ts';
-import { TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_DAYS, type SignalOutcome } from './tick-store.ts';
+import { DAY_MS, TICK_MAINTENANCE_MS, TICK_MAX_BYTES, TICK_MIN_FREE_BYTES, TICK_RETENTION_MAX_DAYS, TICK_RETENTION_MIN_DAYS, type SignalOutcome, type TickReader } from './tick-store.ts';
 import type { TokenQuote } from './varquote.ts';
-import type { RecordLegMode, RecordingView } from './views.ts';
+import type { RecordLegMode, RecordRetentionPreview, RecordingView } from './views.ts';
 
 interface RecordingScalpTarget {
   pairKey: string;
@@ -38,6 +38,8 @@ interface RecordingOptions {
   resync?(): void;
   scalpTargets?: () => readonly RecordingScalpTarget[];
   streamOf(venue: LiveVenue): Pick<LiveStream, 'running' | 'topAt' | 'topSource'> | null;
+  /** 录制库的只读连接（主线程），供缩短保留期的预览计数；库文件还没建出来时为 null。 */
+  reader?: () => Pick<TickReader, 'retentionScan'> | null;
   varGapMs: number;
   now(): number;
   log(line: string): void;
@@ -52,12 +54,17 @@ interface JudgedSample {
 }
 
 const emptyCounts = (): Record<VenueId, number> => ({ var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 });
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const invalid = (error: unknown): never => {
+  if (error instanceof ParamsError) throw new VarLighterError(400, 'invalid_params', error.message);
+  throw error;
+};
 /** 名单迁移写库失败后，隔这么久再试；期间按算出的名单录。 */
 export const RECORD_SEED_RETRY_MS = 30_000;
 
-export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, marketOf, depthOn, resync, scalpTargets, streamOf, varGapMs, now, log }: RecordingOptions) {
+export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, marketOf, depthOn, resync, scalpTargets, streamOf, reader, varGapMs, now, log }: RecordingOptions) {
   let settings = normalizeRecordSettings(store.state<unknown>(RECORD_SETTINGS_KEY), log);
-  const recorder = createTickRecorder({ sink, enabled: settings.enabled, log });
+  const recorder = createTickRecorder({ sink, enabled: settings.enabled, retentionMs: recordRetentionDays(settings) * DAY_MS, log });
   let applying: Promise<void> = Promise.resolve();
   let marketLegs = new Map<string, string>();
   let varSymbols = new Map<string, number>(), nextSubscription = 0;
@@ -273,29 +280,67 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     return {
       ...recorder.status(),
       available: sink !== null,
-      settings: { enabled: settings.enabled, venues: { ...settings.venues }, ...(symbols ? { symbols: [...symbols] } : {}) },
+      settings: { enabled: settings.enabled, venues: { ...settings.venues }, ...(symbols ? { symbols: [...symbols] } : {}),
+        ...(settings.retentionDays !== undefined ? { retentionDays: settings.retentionDays } : {}) },
       venueLegs: { ...counts },
       ...(symbols ? { symbols: symbols.map(symbol => ({
         symbol,
         legs: VENUE_IDS.flatMap(venue => { const market = marketOf(venue, symbol); return market ? [{ venue, mode: legMode(venue, market) }] : []; }),
       })) } : {}),
-      policy: { retentionDays: TICK_RETENTION_DAYS, maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES, maintenanceMs: TICK_MAINTENANCE_MS },
+      policy: { retentionDays: recordRetentionDays(settings), maxBytes: TICK_MAX_BYTES, minFreeBytes: TICK_MIN_FREE_BYTES, maintenanceMs: TICK_MAINTENANCE_MS,
+        minRetentionDays: TICK_RETENTION_MIN_DAYS, maxRetentionDays: TICK_RETENTION_MAX_DAYS },
+    };
+  }
+
+  /** 改保留期之前的只读预览：只读主线程的只读连接，按主键定位和有上限的区间计数，不经写入端、不改任何数据。 */
+  function retentionPreview(body: unknown): RecordRetentionPreview {
+    if (sink === null) throw new VarLighterError(409, 'recording_unavailable', '当前服务未配置逐笔录制库');
+    if (!isObject(body) || Object.keys(body).some(key => key !== 'retentionDays')) throw new VarLighterError(400, 'invalid_params', '预览请求只接受 retentionDays');
+    let toDays = 0;
+    try { toDays = readRetentionDays(body.retentionDays); } catch (error) { invalid(error); }
+    const fromDays = recordRetentionDays(settings), at = now(), cutoffAt = at - toDays * DAY_MS;
+    const scan = reader?.()?.retentionScan(cutoffAt) ?? null;
+    const status = recorder.status();
+    return {
+      fromDays, toDays, shortens: toDays < fromDays, at, cutoffAt,
+      range: scan?.oldestAt != null ? { from: scan.oldestAt, to: cutoffAt } : null,
+      database: scan !== null,
+      legs: { total: scan?.legs ?? 0, affected: scan?.affectedLegs ?? 0 },
+      ticks: { rows: scan?.ticks ?? 0, capped: scan?.ticksCapped ?? false },
+      signals: { rows: scan?.signals ?? 0, capped: scan?.signalsCapped ?? false },
+      bytes: status.storage?.bytes ?? status.bytes ?? null,
+      confirm: toDays < fromDays ? { from: fromDays, to: toDays } : null,
     };
   }
 
   async function update(body: unknown): Promise<RecordingView> {
     if (sink === null) throw new VarLighterError(409, 'recording_unavailable', '当前服务未配置逐笔录制库');
-    let next: RecordSettings;
+    let next = settings, input = body, confirm: { from: number; to: number } | null = null;
+    if (isObject(body) && 'retentionConfirm' in body) {
+      const { retentionConfirm, ...rest } = body;
+      if (!('retentionDays' in rest)) throw new VarLighterError(400, 'invalid_params', '确认缩短保留期时须同时提交 retentionDays');
+      if (!isObject(retentionConfirm) || Object.keys(retentionConfirm).some(key => key !== 'from' && key !== 'to')) throw new VarLighterError(400, 'invalid_params', 'retentionConfirm 须为 { from, to }');
+      try { confirm = { from: readRetentionDays(retentionConfirm.from), to: readRetentionDays(retentionConfirm.to) }; } catch (error) { invalid(error); }
+      input = rest;
+    }
     symbolList();
     // 名单还没迁移落库时不接受名单改动：否则会以空名单为底，把升级时在录的币种全部丢掉。
-    if (!settings.symbols && typeof body === 'object' && body !== null && 'symbols' in body) {
+    if (!settings.symbols && isObject(input) && 'symbols' in input) {
       throw new VarLighterError(503, 'recording_list_unsaved', '录制币种名单还没有保存成功，请稍后再试');
     }
-    try { next = readRecordSettings(body, settings); }
-    catch (error) { if (error instanceof ParamsError) throw new VarLighterError(400, 'invalid_params', error.message); throw error; }
+    try { next = readRecordSettings(input, settings); } catch (error) { invalid(error); }
+    const fromDays = recordRetentionDays(settings), toDays = recordRetentionDays(next);
+    // 确认绑定预览时的原值与目标：期间别的页面改过保留期，旧预览给出的删除范围已不准。
+    if (confirm && (confirm.from !== fromDays || confirm.to !== toDays)) {
+      throw new VarLighterError(409, 'retention_confirm_stale', `保留期已是 ${fromDays} 天，与预览时不同，请重新预览后再确认`);
+    }
+    if (toDays < fromDays && !confirm) {
+      throw new VarLighterError(409, 'retention_confirm_required', `把保留期从 ${fromDays} 天缩短到 ${toDays} 天会删除更早的录制，须先预览并确认`);
+    }
     const before = settings.symbols ?? [], after = next.symbols ?? before;
     const added = after.filter(symbol => !before.includes(symbol)), removed = before.filter(symbol => !after.includes(symbol));
-    const changed = next.enabled !== settings.enabled || RECORD_VENUES.some(venue => next.venues[venue] !== settings.venues[venue]) || added.length > 0 || removed.length > 0;
+    const changed = next.enabled !== settings.enabled || RECORD_VENUES.some(venue => next.venues[venue] !== settings.venues[venue]) || added.length > 0 || removed.length > 0
+      || next.retentionDays !== settings.retentionDays;
     if (!changed && next.enabled === recorder.enabled()) return view();
     if (changed) {
       const time = now();
@@ -303,11 +348,14 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
       const symbolNote = added.length || removed.length
         ? `；币种名单 ${after.length} 个${added.length ? `，加入 ${added.slice(0, 20).join('、')}` : ''}${removed.length ? `，移出 ${removed.slice(0, 20).join('、')}` : ''}`
         : '';
+      const retentionNote = toDays !== fromDays ? `；保留期 ${fromDays} 天改为 ${toDays} 天` : '';
+      const saved = next;
       store.writeLiveTransaction(() => {
-        store.setState(RECORD_SETTINGS_KEY, next, time);
-        store.event(time, 'settings', null, `逐笔录制开关已更新：总开关 ${next.enabled ? '开启' : '关闭'}，停录场所：${disabledVenues}${symbolNote}`);
+        store.setState(RECORD_SETTINGS_KEY, saved, time);
+        store.event(time, 'settings', null, `逐笔录制开关已更新：总开关 ${saved.enabled ? '开启' : '关闭'}，停录场所：${disabledVenues}${symbolNote}${retentionNote}`);
       });
-      settings = next;
+      settings = saved;
+      if (toDays !== fromDays) recorder.setRetention(toDays * DAY_MS);
     }
     if (!settings.enabled || !settings.venues.var) varSymbols = new Map();
     if (!settings.enabled) {
@@ -330,5 +378,5 @@ export function createDexRecording({ store, sink, activeKeys, pairOf, pairs, mar
     varSymbols = new Map();
     return recorder.close(now());
   }
-  return { syncLegs, markets, depthChanging, onTop, signal, varFailure, varQuotes, view, update, flush: () => recorder.flush(now()), close };
+  return { syncLegs, markets, depthChanging, onTop, signal, varFailure, varQuotes, view, update, retentionPreview, retentionDays: () => recordRetentionDays(settings), flush: () => recorder.flush(now()), close };
 }

@@ -148,6 +148,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
   - `GET /api/aster-wick/state`（不进 `ReadViewCache`，保持实时读取；内部 `dailyClosedStats` 与 `listActivePositions` 按 `positions` 写版本号与 UTC 日起点缓存，事务回滚失效）
   - `GET /api/aster-wick/universe`
   - `GET /api/aster-wick/history?before=&limit=&mode=`（纳入展示读 `ReadViewCache` 204/增量协商）
+  - `GET /api/aster-wick/positions/:id/orders?leg=aster|binance&after=&limit=&mode=`（已结束仓位的双腿委托只读明细，见第 12 节）
   - `GET /api/aster-wick/telemetry?hours=24`（纳入展示读 `ReadViewCache` 204/增量协商；存储层预编译 SQLite 语句并按「遥测汇总」与「已平仓权益曲线」两层写版本号 + 窗口滑出边界缓存）
   - `POST /api/aster-wick/config`
   - `POST /api/aster-wick/start`
@@ -235,3 +236,24 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
    - `initialize()` 阶段仅执行账本核验与轻量化实盘预检（`allOpenOrdersDetailed` 首次失败且需恢复实盘时有界补读 1 次；`getPositionMode` / `accountBalance` / `dedicated` Binance `preflight` 区分硬拒绝不重试 vs 瞬时网络故障按 `[1s, 2s]` 退避最多 3 次，单次 `anySignal([signal], 8s)`，收到 `signal` 中止时立刻退出且**保留原持久化意图不覆写**）。
    - 恢复成功后立即启动 Binance WS（订阅活跃持仓 + `BTCUSDT`）并置 `lastScanAt = 0`，选币池刷新与杠杆确认在暴露引擎后由 `stepOnce` 首拍后台非阻塞推进（扫描失败带 15s 退避；连亏冷却到期切回运行时无条件同步完整选币池至 WS）；实盘冷启动给予 15s `asterStreamWarmupUntil` 预热窗口，用户流连上前绝不挂新单也不误报断流故障，超时未连即转入正常断流保护与告警。
 4. **待实测**：真实服务器上执行页面「系统更新」触发执行面重启后的影子/实盘自动恢复与真实 Aster 用户流衔接（本机以替身与单测验证）。
+
+---
+
+## 12. 已结束仓位的双腿委托明细（v0.200.0，R2，回滚版本 v0.199.1）
+
+对应 issue #149。历史页原来只有仓位汇总，复核多次接针、部分成交和费用缺证时只能查库。本节只加只读查看，不改引擎的下单、对冲与记账逻辑，不改表结构（`user_version` 仍为 1），也不加只读令牌或 MCP 权限。
+
+- **接口**：`GET /api/aster-wick/positions/:id/orders?leg=aster|binance&after=&limit=&mode=`，与本模块其他接口放在同一个 `requireSession` 之后，只读令牌返回 403 `read_token_forbidden`；不在 `ReadViewCache` 展示读列表里，也不在只读令牌白名单里。实现在 `src/aster-wick/order-detail.ts`，由 `WickEngine.positionOrdersView` 与 `AsterWickViews.positionOrders` 转发。
+  - `leg` 必填：`aster` 读 `wick_orders`（`catch` 接针、`unwind` 回归平仓），`binance` 读 `wick_hedges`（`hedge` 对冲、`unwind` 平仓对冲）。`mode` 可选，给出且与仓位模式不符时按不可用处理；无论是否给出，都只返回与仓位同模式的委托。
+  - 分页：按 `(下单时间, 原委托编号)` 升序的键集游标，`after` 为上页返回的 `nextAfter`（形如 `<毫秒>.<clientOrderId>`），`limit` 默认 20、上限 100。Aster 腿按 `created_at`，Binance 腿按 `sent_at`；翻页期间新下的委托只会出现在游标之后，不重复；下单时间早于当前游标、事后才补绑到该仓位的委托不会出现在本次翻页里（合计按全量计算，仍会计入），重新打开详情即可看到。
+  - 仓位不存在（含将来被保留策略清理）或模式不符返回 404 `position_unavailable`；仓位未结束返回 409 `position_open`；接针数据库已关闭返回 503。
+- **响应**：`{ position, leg, items, nextAfter, totals, gaps }`。
+  - `items[]`：`role`、`clientOrderId`、`venueOrderId`（Aster 交易所编号或 Binance `remoteId`）、`side`、`orderType`、`price`、`qty`、`tier`/`attempt`、`placedAt`、`reportAt`（Aster 为成交回报或状态时间，Binance 为回执时间）、`closedAt`、`status`、`terminal`、`needsStatusCheck`、`filledQty`、`avgPrice`、`filledNotional`、`accountedQty`、`accountedNotional`、`accounting`、`feeUsd`、`feeSource`、`error`。
+  - 缺证不补零：已成交但无均价时 `filledNotional = null`；旧账没有逐单记账金额时 `accountedNotional = null`、`accounting = 'unknown'`；零成交是确定的 `'0'`。Binance 腿不保存逐单已记账数量，`accountedQty = null`。
+  - `terminal`：Aster 委托须已关闭、状态为成交/撤销/过期/拒绝且不在待查（`needsStatusCheck`）；Binance 为 `filled`/`partial`/`canceled`/`rejected`。`inflight`、`unknown` 和待查委托一律不算结清。
+  - `feeSource`：`estimated`（Binance 按 taker 费率对成交金额估算，即账本现有 `fee_usd`）、`simulated`（影子模拟）、`not_recorded`（Aster 委托没有逐单费用列，仓位费用按委托类型估算后只记在汇总里）、`missing`（已成交但无费用）、`no_fill`。
+  - `totals[]`：该腿每个角色的委托数、成交数量合计、已记账数量合计、成交金额合计（有一笔缺证即为 `null`，并给出缺证笔数）、未终态与未完成记账笔数，以及对比的仓位字段（`asterQty`/`asterClosedQty`/`binanceQty`/`binanceClosedQty`）和 `matches`。Aster 用已记账数量对比，Binance 用成交数量对比。合计按该腿全部委托计算，不受分页影响。
+  - `gaps[]`：对不上的两个数、缺均价、未确认终态、记账未完成和缺费用证据的中文说明。
+- **页面**：「流水与收益」页签的历史已平仓位表新增「委托」列，点「查看委托」在表下打开只读详情，再点「收起」或「关闭」收回；切换模式筛选也会关闭。详情分 Aster 腿、Binance 腿两块，各自先列角色合计与仓位汇总并排的对平表（对不上时显示两个数），再列委托分页表，「加载更多委托」按游标续读。打开时各腿只读一次，不轮询；关闭、切页签或离开页面时中止在途请求。表格放在 `.table-wrap` 内横向滚动，沿用 `.aw-table`、`Badge`、`Callout`、`TableEmpty`，未新增样式。
+- **验证**：`test/aster-wick-orders.test.ts` 覆盖同刻多笔分页与翻页中追加、模式与仓位隔离、多次接针和部分成交的合计对平、缺均价与缺费用显示未知、零成交、待查终态、仓位不存在/模式不符/未结束、参数越界和只读令牌拒绝。浏览器验收见 [reviews/2026-12-07-issue-evidence-views-and-summary.md](reviews/2026-12-07-issue-evidence-views-and-summary.md)。
+- **回滚**：回到 `v0.199.1` 即可，无数据迁移；旧版不认识该路由，返回 404。

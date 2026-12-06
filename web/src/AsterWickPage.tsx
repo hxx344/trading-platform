@@ -8,6 +8,7 @@ import type { AsterWickSetupView } from '../../src/aster-wick/setup.ts';
 import type { WickTelemetrySummary } from '../../src/aster-wick/store.ts';
 import type { UniverseSnapshot, WickConfig, WickMode, WickPositionRecord } from '../../src/aster-wick/types.ts';
 import type { QuoteSlotSummary } from '../../src/aster-wick/quoter.ts';
+import type { WickLegRoleTotal, WickOrderDetailRow, WickPositionOrdersView } from '../../src/aster-wick/order-detail.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { AccountCredentialsCard, AsterWickSetupPanel } from './AsterWickSetup.tsx';
@@ -874,6 +875,7 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
   const [nextBefore, setNextBefore] = useState<CursorState>(undefined);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<WickPositionRecord | null>(null);
   const loadGenRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
 
@@ -890,6 +892,7 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
     setNextBefore(undefined);
     setLoadingMore(false);
     setLoadMoreError(null);
+    setDetail(null);
   }, [mode]);
 
   useEffect(() => () => {
@@ -1015,6 +1018,7 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
                   <th title="按原委托类型估算：Aster GTX 免手续费，IOC 和市价单按 0.04%，Binance 双腿按 0.04%">估算手续费</th>
                   <th>净盈亏</th>
                   <th>持仓时长</th>
+                  <th>委托</th>
                 </tr>
               </thead>
               <tbody>
@@ -1035,6 +1039,11 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
                     </td>
                     <td className={`aw-mono ${net > 0 ? 'aw-pos' : net < 0 ? 'aw-neg' : ''}`}>{formatSignedUsd(row.netPnlUsd)}</td>
                     <td>{row.closedAt ? formatDuration(row.closedAt - row.openedAt) : '—'}</td>
+                    <td>
+                      <button type="button" className="button secondary" aria-pressed={detail?.id === row.id} onClick={() => setDetail(detail?.id === row.id ? null : row)}>
+                        {detail?.id === row.id ? '收起' : '查看委托'}
+                      </button>
+                    </td>
                   </tr>;
                 })}
               </tbody>
@@ -1051,5 +1060,162 @@ function HistoryTab({ onExpired }: { onExpired: () => void }) {
         </>
       )}
     </section>
+    {detail ? <PositionOrdersPanel key={detail.id} position={detail} onClose={() => setDetail(null)} onExpired={onExpired} /> : null}
+  </div>;
+}
+
+type LegKey = WickPositionOrdersView['leg'];
+const ORDER_PAGE_SIZE = 20;
+const LEG_LABELS: Record<LegKey, string> = { aster: 'Aster 腿（接针与回归平仓委托）', binance: 'Binance 腿（对冲与平仓委托）' };
+const ROLE_LABELS: Record<LegKey, Record<string, string>> = {
+  aster: { catch: '接针', unwind: '回归平仓' },
+  binance: { hedge: '对冲', unwind: '平仓对冲' },
+};
+const POSITION_FIELD_LABELS: Record<WickLegRoleTotal['positionField'], string> = {
+  asterQty: 'Aster 开仓数量', asterClosedQty: 'Aster 已平数量', binanceQty: 'Binance 对冲数量', binanceClosedQty: 'Binance 已平数量',
+};
+const ORDER_STATUS_LABELS: Record<string, string> = {
+  new: '挂单中', 'partially-filled': '部分成交', filled: '全部成交', canceling: '撤单中', canceled: '已撤', expired: '已过期',
+  rejected: '已拒绝', unknown: '结果未知', inflight: '在途', partial: '部分成交',
+};
+const ACCOUNTING_LABELS: Record<WickOrderDetailRow['accounting'], [string, 'ok' | 'warn' | 'bad' | 'info']> = {
+  complete: ['已记账', 'ok'], partial: ['部分记账', 'warn'], pending: ['待记账', 'warn'], unknown: ['缺证', 'bad'],
+};
+
+function feeText(row: WickOrderDetailRow): string {
+  switch (row.feeSource) {
+    case 'estimated': return `${formatUsd(row.feeUsd, 4)}（按费率估算）`;
+    case 'simulated': return `${formatUsd(row.feeUsd, 4)}（模拟）`;
+    case 'not_recorded': return '未逐单记录';
+    case 'missing': return '未知（缺证）';
+    default: return '—';
+  }
+}
+
+function PositionOrdersPanel({ position, onClose, onExpired }: { position: WickPositionRecord; onClose: () => void; onExpired: () => void }) {
+  return <section className="panel" aria-label="仓位委托明细">
+    <div className="panel-heading">
+      <h2>仓位委托明细 · {position.symbol} · {position.mode === 'live' ? '实盘' : '影子'}</h2>
+      <button type="button" className="button secondary" onClick={onClose}>关闭</button>
+    </div>
+    <div className="panel-body">
+      <p className="muted">只读本地账本，不向交易所查询或下单。平仓 {stamp(position.closedAt)}，仓位编号 <span className="aw-mono">{position.id}</span>。</p>
+    </div>
+    <LegOrders position={position} leg="aster" onExpired={onExpired} />
+    <LegOrders position={position} leg="binance" onExpired={onExpired} />
+  </section>;
+}
+
+function LegOrders({ position, leg, onExpired }: { position: WickPositionRecord; leg: LegKey; onExpired: () => void }) {
+  const [view, setView] = useState<WickPositionOrdersView | null>(null);
+  const [rows, setRows] = useState<WickOrderDetailRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  // The parent re-renders on every history poll; keeping onExpired out of the deps stops that from refetching page one.
+  const expiredRef = useRef(onExpired);
+  expiredRef.current = onExpired;
+
+  const load = useCallback(async (after: string | null) => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ leg, limit: String(ORDER_PAGE_SIZE), mode: position.mode });
+      if (after) qs.set('after', after);
+      const page = await api<WickPositionOrdersView>(`${ASTER_WICK_BASE}/positions/${position.id}/orders?${qs}`, { signal: ac.signal, timeoutMs: 10_000 });
+      if (ac.signal.aborted) return;
+      setView(page);
+      setRows(prev => {
+        const base = after ? prev : [];
+        const seen = new Set(base.map(r => r.clientOrderId));
+        return [...base, ...page.items.filter(r => !seen.has(r.clientOrderId))];
+      });
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      if (err instanceof ApiError && err.status === 401) { expiredRef.current(); return; }
+      setError(err instanceof Error ? err.message : '读取委托明细失败');
+    } finally {
+      if (!ac.signal.aborted) setLoading(false);
+    }
+  }, [leg, position.id, position.mode]);
+
+  useEffect(() => {
+    void load(null);
+    return () => { abortRef.current?.abort(); };
+  }, [load]);
+
+  return <div className="panel-body aw-stack">
+    <h3>{LEG_LABELS[leg]}</h3>
+    {error ? <p className="vl-note err" role="status">{view ? '加载更多失败' : '读取失败'}：{error}{view ? null : <> <button type="button" className="button secondary" disabled={loading} onClick={() => void load(null)}>重新读取</button></>}</p> : null}
+    {view ? <>
+      <div className="table-wrap">
+        <table className="data aw-table">
+          <thead>
+            <tr>
+              <th>角色</th><th>委托数</th><th>委托成交合计</th><th>已记账合计</th><th>成交金额合计</th><th>仓位汇总</th><th>对平</th>
+            </tr>
+          </thead>
+          <tbody>
+            {view.totals.map(t => <tr key={t.role}>
+              <td>{ROLE_LABELS[leg][t.role] ?? t.role}</td>
+              <td className="aw-mono">{t.count}</td>
+              <td className="aw-mono">{t.filledQty}</td>
+              <td className="aw-mono">{t.accountedQty ?? '未逐单记录'}</td>
+              <td className="aw-mono">{t.filledNotional === null ? `未知（${t.missingNotionalCount} 笔缺证）` : formatUsd(t.filledNotional, 4)}</td>
+              <td className="aw-mono" title={POSITION_FIELD_LABELS[t.positionField]}>{t.positionQty}</td>
+              <td>{t.matches ? <Badge tone="ok">一致</Badge> : <Badge tone="bad">{t.comparedQty} ≠ {t.positionQty}</Badge>}</td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+      {view.gaps.length ? <Callout tone="warning"><ul>{view.gaps.map(text => <li key={text}>{text}</li>)}</ul></Callout> : null}
+      {rows.length === 0 ? <TableEmpty>该腿没有关联委托记录。</TableEmpty> : (
+        <div className="table-wrap">
+          <table className="data aw-table">
+            <thead>
+              <tr>
+                <th>角色</th><th>原委托编号</th><th>交易所编号</th><th>方向 / 类型</th><th>下单时间</th><th>回报时间</th><th>状态</th>
+                <th>委托 / 成交数量</th><th>成交均价</th><th>成交金额</th><th>已记账</th><th>费用</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(r => {
+                const [accLabel, accTone] = ACCOUNTING_LABELS[r.accounting];
+                return <tr key={r.clientOrderId}>
+                  <td>{ROLE_LABELS[leg][r.role] ?? r.role}{r.attempt !== null ? ` #${r.attempt}` : ''}</td>
+                  <td className="aw-mono">{r.clientOrderId}</td>
+                  <td className="aw-mono">{r.venueOrderId ?? '—'}</td>
+                  <td>{r.side === 'buy' ? '买' : '卖'} · {r.orderType ?? '—'}</td>
+                  <td className="aw-mono">{stamp(r.placedAt)}</td>
+                  <td className="aw-mono">{stamp(r.reportAt)}</td>
+                  <td>
+                    {ORDER_STATUS_LABELS[r.status] ?? r.status}{' '}
+                    {r.terminal ? null : <Badge tone="warn">{r.needsStatusCheck ? '待核实终态' : '未确认终态'}</Badge>}
+                  </td>
+                  <td className="aw-mono">{r.qty} / {r.filledQty}</td>
+                  <td className="aw-mono">{r.avgPrice ?? (r.filledNotional === '0' ? '—' : '未知')}</td>
+                  <td className="aw-mono">{r.filledNotional === null ? '未知（缺证）' : formatUsd(r.filledNotional, 4)}</td>
+                  <td>
+                    <Badge tone={accTone}>{accLabel}</Badge>
+                    <span className="aw-mono"> {[r.accountedQty, r.accountedNotional !== null ? formatUsd(r.accountedNotional, 4) : '金额缺证'].filter(part => part !== null).join(' / ')}</span>
+                  </td>
+                  <td className="aw-mono">{feeText(r)}</td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {view.nextAfter !== null ? (
+        <div className="aw-load-more">
+          <button type="button" className="button secondary" disabled={loading} onClick={() => void load(view.nextAfter)}>
+            {loading ? '加载中…' : '加载更多委托'}
+          </button>
+        </div>
+      ) : null}
+    </> : loading ? <p className="muted">读取委托明细…</p> : null}
   </div>;
 }

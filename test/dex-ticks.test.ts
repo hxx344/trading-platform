@@ -398,7 +398,7 @@ test('没有双腿批次时，维护独立回报收紧与恢复、保留失败�
   const timer = startTickMaintenance(writer.maintain, status => sink.state.handlers!.storage!(status));
   try {
     const initial = recorder.status().storage!;
-    assert.deepEqual(initial, { checkedAt: T0, bytes: store.bytes(), freeBytes: 2_000, full: false, error: null });
+    assert.deepEqual(initial, { checkedAt: T0, bytes: store.bytes(), freeBytes: 2_000, full: false, error: null, retentionMs: 7 * DAY });
     free = 500; t.mock.timers.tick(TICK_MAINTENANCE_MS);
     const stopped = recorder.status().storage!;
     assert.deepEqual(stopped, { ...initial, checkedAt: T0 + TICK_MAINTENANCE_MS, freeBytes: 500, full: true });
@@ -988,7 +988,7 @@ test('引擎：没有给录制库路径的测试引擎不录，状态如实显�
     available: false,
     settings: DEFAULT_RECORD_SETTINGS,
     venueLegs: { var: 0, rh: 0, lighter: 0, entropy: 0, xyz: 0 },
-    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3, maintenanceMs: 60_000 },
+    policy: { retentionDays: 7, maxBytes: 20 * 1024 ** 3, minFreeBytes: 2 * 1024 ** 3, maintenanceMs: 60_000, minRetentionDays: 1, maxRetentionDays: 30 },
   });
   assert.equal(existsSync(path.join(dir, 'ticks.sqlite')), false);
   assert.deepEqual(engine.views.ticks(LIVE_BTC, 'a', null, null).rows, []);

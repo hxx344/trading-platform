@@ -168,7 +168,7 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
     ledger: declareExecutorModule('executor', { http: 'asterLedger' },
       asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined)),
     unwind: declareExecutorModule('executor', { http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
-      views: { state: unexpected, preview: unexpected, start: unexpected, pause: unexpected, resume: unexpected, cancel: unexpected, failure: unexpected },
+      views: { state: unexpected, taskOrders: unexpected, preview: unexpected, start: unexpected, pause: unexpected, resume: unexpected, cancel: unexpected, failure: unexpected },
       async loop() { events.push('unwind-run'); },
       beginStop() { events.push('unwind-stop'); },
     })),

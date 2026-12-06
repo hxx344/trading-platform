@@ -194,6 +194,8 @@ export interface WickOrderRecord {
   reportAt?: number | null;
   /** Exchange time of the latest credible order state, including reports without a fill price. */
   statusAt?: number | null;
+  /** A legacy terminal for an open position still needs a matching venue receipt. */
+  needsStatusCheck?: boolean;
   orderType?: 'GTX' | 'IOC' | 'MARKET' | null;
   avgPrice: string | null;
   anchorPrice: string;

@@ -113,3 +113,11 @@ Windows 原生 `node --test --test-reporter=spec test/aster-unwind.test.ts test/
 `node --test --test-reporter=spec test/aster-unwind.test.ts test/aster.test.ts` 的 41 项通过，覆盖共用 ASTER 连接器变更。按仓库 tsconfig 对接针及配置测试入口和传递依赖创建 TypeScript 程序，零诊断。本轮未改页面，沿用首轮浏览器证据。全仓类型检查、集成后的独立复审与正式发布由协调方执行。
 
 `user_version` 保持 1，本轮增加的账户归属与交易所状态时间保存在独立接针数据库中。回退 `v0.194.0` 前停止模块，核对并结清双所仓位、活动原单及已终态但未记账的成交，保留 SQLite 和原账户身份记录。旧版会忽略新增的归属和来源时间，不能用于续接这些未决委托。
+
+### 接针原单状态时间复核（R3 / P0）
+
+在 `b780afd5` 的接针代码上，原单委托量 4、累计成交 1。先送时刻 10 的撤单，再送时刻 30 的活动回报，重开 SQLite 并调用 `forceUnwindPosition`，替身记录到原单查询 0 次、新发数量 3。同一时刻的活动和撤单回报按两种顺序输入也会误发。工作树按项目规则变基至 `origin/main` 后，修复前的 `8b556d18` 与 `b780afd5` 的接针源码和主测试文件相同。
+
+修复后，两种顺序都保留原号。同量同刻冲突或旧撤单返回时，正式强平先查原号并撤原单，新增发送为零。时刻 40 确认累计成交 1 时只发 3，确认累计成交 2 时只发 2。运行期活动列表在发送前报告原单重新出现时，替身在 `beforeSend` 被拦下。切到旧库格式后再启动，另一账户的更新和原账户的旧终态都不能清除待查标记。接针档位在原单重新出现时恢复对该编号的跟踪。实盘账户与交易所均未接入。回退目标为 `v0.195.0`，先停用、在原账户结清双所并备份接针库。[回归用例](../../test/aster-wick.test.ts)
+
+Windows 原生 `node --test test/aster-wick.test.ts test/aster-wick-setup.test.ts` 共 56 项通过，`pnpm check` 通过。其中 8 项新增用例使用临时 SQLite 与有界替身。独立复核和主线 CI 由协调会话处理。

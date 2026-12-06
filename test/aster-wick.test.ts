@@ -1533,7 +1533,7 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
       cancelOrder: async (_acc, symbol, cid, opts) => {
         opts.beforeSend();
         canceledIds.push(cid);
-        return originalReport(store.getOrder(cid)!, 'canceled', clock);
+        return originalReport(store.getOrder(cid)!, 'canceled', ++clock);
       },
     });
     const quoter = new WickQuoter({
@@ -1559,7 +1559,7 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
 
     // P1-2 & Round-3 P1-1:
     // (a) Slot 0 (`unknown`) receives CLEAN `null` (-2013) inside 10s validity window -> MUST stay locked (status preserved as `unknown`)!
-    // (b) Slot 1 (known `new`) receives ECONNRESET on queryOrder -> stays locked as `canceling`, remains tracked until the original terminal arrives.
+    // (b) Slot 1 (known `new`) receives ECONNRESET on queryOrder -> its observed state stays paired with its time and the slot remains locked.
     let failPlaceOnce = true;
     let unknownCid = '';
     let knownFaultCid = '';
@@ -1607,7 +1607,7 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
     await quoter2.cancelAll('live', sig);
     // Every DELETE returned missing; none has a terminal receipt.
     assert.equal(store.getOrder(unknownCid)?.status, 'unknown', 'cancelSlot beforeSend 绝不能把 DB 中的 unknown 覆写为 canceling');
-    assert.equal(store.getOrder(knownFaultCid)?.status, 'canceling');
+    assert.deepEqual([store.getOrder(knownFaultCid)?.status, store.getOrder(knownFaultCid)?.statusAt], ['new', clock]);
     assert.equal(quoter2.activeOrderCount(), 6);
     clock += 11_000;
     await quoter2.reconcileStuckSlots(new Map(), sig);
@@ -1647,7 +1647,7 @@ test('R3 Round-2 P0-1 & P1-2：cancelAll 拦截在途 placeLimit 自动补撤；
         opts.beforeSend();
         await cancelGate;
         cancelSettled = true;
-        return originalReport(store.getOrder(cid)!, 'canceled', clock);
+        return originalReport(store.getOrder(cid)!, 'canceled', ++clock);
       },
     }, () => clock);
     const quoter3 = new WickQuoter({
@@ -2935,7 +2935,7 @@ test('R3 复审回归：冷启动未撤清实盘单阻断、stop/pause 撤单中
             opts.beforeSend();
             releaseCancel();
             await cancelBarrier;
-            return originalReport(eng1.store.getOrder(clientOrderId)!, 'canceled', clock);
+            return originalReport(eng1.store.getOrder(clientOrderId)!, 'canceled', clock + 1);
           },
         }, () => clock),
       });
@@ -3482,7 +3482,8 @@ test('#146 原委托类型决定估算手续费：Maker、IOC、混合路径在 
           depth: async symbol => ({ symbol, bids: [['100', '1000']], asks: [['100', '1000']], venueTime: now(), receivedAt: now(), lastUpdateId: 1 }),
           cancelOrder: async (_a, _s, cid, opts) => {
             opts.beforeSend();
-            const r = { ...replies.get(cid)!, status: 'canceled' as const }; replies.set(cid, r); return r;
+            const prior = replies.get(cid)!;
+            const r = { ...prior, status: 'canceled' as const, updateTime: prior.updateTime + 1 }; replies.set(cid, r); return r;
           },
           queryOrder: async (_a, _s, cid) => replies.get(cid) ?? null,
           placeLimit: async (_a, req, opts) => {
@@ -3739,6 +3740,137 @@ test('增量复核：t30 已见部分成交，t10 同量撤单可补较旧缺价
       [null,30,10,'101','4','1',0]);
     await e.unwinder.handleAsterUnwindUpdate({ ...stale, updateTime: 40 }, DEFAULT_WICK_CONFIG,sig);
     assert.equal(e.store.getOrder(order.clientOrderId)?.status,'canceled');
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+function partiallyClosedWickOrder() {
+  const pos = { ...auditPosition('state-proof'), status: 'unwinding' as const, asterClosedQty: '1', asterCloseNotional: '100',
+    asterCloseAvgPrice: '100', binanceClosedQty: '1', binanceCloseAvgPrice: '100' };
+  const order: WickOrderRecord = { clientOrderId: 'wk-u-state-proof', exchangeOrderId: 'original', symbol: pos.symbol, mode: 'live', role: 'unwind',
+    orderType: 'GTX', side: 'sell', tier: 0, price: '100', qty: '4', filledQty: '1', accountedQty: '1', accountedNotional: '100',
+    avgPrice: '100', reportAt: 5, statusAt: 5, accountedAt: 5, anchorPrice: '100', targetBps: 0, status: 'partially-filled',
+    positionId: pos.id, createdAt: 1, updatedAt: 5, closedAt: null };
+  return { pos, order };
+}
+
+for (const [cancelAt, activeAt, cancelFirst, confirmedQty] of [
+  [10, 30, true, null], [10, 30, true, '1'], [10, 30, false, '2'], [30, 30, true, '2'], [30, 30, false, null],
+] as const) test(`接针原单状态时间：撤单 ${cancelAt} 活动 ${activeAt}，${cancelFirst ? '撤单' : '活动'}先到，重启强平${confirmedQty ? '确认成交 ' + confirmedQty : '仅见旧终态'}`, { timeout: 5000 }, async () => {
+  const dir = tempDir(), signal = AbortSignal.timeout(4000), account = '0x111122223333444455556666777788889999abcd';
+  const { pos, order } = partiallyClosedWickOrder();
+  const cancel = originalReport(order, 'canceled', cancelAt), active = { ...originalReport(order, 'partially-filled', activeAt), averagePrice: null };
+  const newer = { ...cancel, filledQuantity: confirmedQty ?? '1', updateTime: 40 };
+  const rest: string[] = [], sent: string[] = [];
+  let forcing = false;
+  const aster = makeFakeAsterApi({
+    queryOrder: async (owner, _symbol, id) => {
+      assert.equal(owner, account); assert.equal(id, order.clientOrderId);
+      if (!forcing) return null;
+      rest.push('query'); return active;
+    },
+    cancelOrder: async (owner, _symbol, id, opts) => {
+      assert.equal(owner, account); assert.equal(id, order.clientOrderId); opts.beforeSend();
+      rest.push('cancel'); return confirmedQty ? newer : cancel;
+    },
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (owner, req, opts) => {
+      assert.equal(owner, account); opts.beforeSend(); sent.push(req.quantity);
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  });
+  let e = makeStubEngine(dir, { aster });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    for (const report of (cancelFirst ? [cancel, active] : [active, cancel])) await e.unwinder.handleAsterUnwindUpdate(report, DEFAULT_WICK_CONFIG, signal);
+    await e.drain(); e = makeStubEngine(dir, { aster }); await e.initialize(signal);
+    const previous = e.store.getOrder(order.clientOrderId)!;
+    const pending = e.store.listActiveOrders('live').some(o => o.clientOrderId === order.clientOrderId);
+    forcing = true;
+    const result = await e.forceUnwindPosition({ requestId: 'force-state-proof', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    assert.deepEqual({ rest, sent }, { rest: ['query', 'cancel'], sent: confirmedQty ? [String(4 - Number(confirmedQty))] : [] });
+    assert.deepEqual([pending, previous.closedAt, previous.statusAt, previous.filledQty, previous.accountedQty], [true, null, activeAt, '1', '1']);
+    const original = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([original.statusAt, original.accountedQty, result.asterClosedQty, result.status],
+      confirmedQty ? [40, confirmedQty, '4', 'closed'] : [activeAt, '1', '1', 'attention']);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('已释放的接针档位在原单重新出现时锁回原号，无时刻快照不能给旧终态补时间', { timeout: 5000 }, async () => {
+  const dir = tempDir(), e = makeStubEngine(dir);
+  try {
+    const { order } = partiallyClosedWickOrder();
+    const catchOrder = { ...order, clientOrderId: 'wk-c1-reopen', role: 'catch' as const, tier: 1, positionId: null,
+      filledQty: '0', accountedQty: '0', accountedNotional: '0', avgPrice: null, status: 'canceled' as const, statusAt: 10, closedAt: 10 };
+    e.store.upsertOrder(catchOrder);
+    const update = (status: 'new' | 'canceled', at: number) => e.quoter.handleOrderUpdate(originalReport(catchOrder, status, at), 'live', 100);
+    update('new', 30); update('canceled', 30);
+    assert.deepEqual(e.quoter.listSlotSummaries().map(slot => [slot.clientOrderId, slot.status]), [[catchOrder.clientOrderId, 'canceling']]);
+    assert.deepEqual([e.store.getOrder(catchOrder.clientOrderId)?.status, e.store.getOrder(catchOrder.clientOrderId)?.statusAt], ['new', 30]);
+    update('canceled', 40);
+    assert.equal(e.quoter.activeOrderCount(), 0);
+    const { updateTime: _missing, ...untimed } = originalReport(catchOrder, 'new', 0);
+    e.quoter.observeOpenOrder(untimed, catchOrder); update('canceled', 40);
+    const pending = e.store.getOrder(catchOrder.clientOrderId)!;
+    assert.deepEqual([e.quoter.activeOrderCount(), pending.status, pending.statusAt, pending.closedAt], [1, 'unknown', 40, null]);
+    update('canceled', 50);
+    assert.deepEqual([e.quoter.activeOrderCount(), e.store.getOrder(catchOrder.clientOrderId)?.statusAt], [0, 50]);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('活动列表在强平发送前重现原单，保留较高成交量并拦住已计算的余量', { timeout: 5000 }, async () => {
+  const dir = tempDir(), sig = AbortSignal.timeout(4000), { pos, order } = partiallyClosedWickOrder();
+  const active = { ...originalReport(order, 'new', 30), filledQuantity: '0', averagePrice: null };
+  let listed = false, reads = 0, attempts = 0, sends = 0;
+  const e = makeStubEngine(dir, { aster: makeFakeAsterApi({
+    allOpenOrdersDetailed: async () => { reads++; return listed ? [active] : []; },
+    queryOrder: async () => originalReport(order, 'canceled', 10),
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (_account, req, opts) => {
+      attempts++; listed = true;
+      await (e as unknown as { reconcileLiveFallback(signal: AbortSignal): Promise<void> }).reconcileLiveFallback(sig);
+      opts.beforeSend(); sends++;
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  }) });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder(order);
+    await e.unwinder.handleAsterUnwindUpdate(originalReport(order, 'canceled', 10), DEFAULT_WICK_CONFIG, sig);
+    const update = await e.forceUnwindPosition({ requestId: 'list-before-send', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    const saved = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([reads, attempts, sends, saved.filledQty, saved.accountedQty, saved.statusAt, saved.closedAt, update.status], [1, 1, 0, '1', '1', 30, null, 'attention']);
+  } finally { await e.drain(); cleanDir(dir); }
+});
+
+test('旧库已结撤单须按原号核实，跨账户较新推送与本账户旧终态都不能解除', { timeout: 5000 }, async () => {
+  const dir = tempDir(), sig = AbortSignal.timeout(4000), { pos, order } = partiallyClosedWickOrder();
+  let phase = 0, queries = 0, receive!: (account: string, report: LimitOrderReport) => void;
+  const sends: string[] = [];
+  const aster = makeFakeAsterApi({
+    subscribePrefixedOrders: (_prefix, callback) => { receive = callback; return () => {}; },
+    queryOrder: async (owner, _symbol, id) => {
+      assert.equal(id, order.clientOrderId); assert.equal(owner, '0x111122223333444455556666777788889999abcd'); queries++;
+      return phase ? { ...originalReport(order, 'canceled', 40), filledQuantity: '2' } : originalReport(order, 'canceled', 10);
+    },
+    depth: async symbol => ({ symbol, bids: [], asks: [], lastUpdateId: 1, venueTime: 100, receivedAt: 100 }),
+    placeMarket: async (_owner, req, opts) => {
+      opts.beforeSend(); sends.push(req.quantity);
+      return { ...req, orderId: 'replacement', price: null, averagePrice: '100', filledQuantity: req.quantity, status: 'filled', updateTime: 50 };
+    },
+  });
+  let e = makeStubEngine(dir, { aster });
+  try {
+    e.store.upsertPosition(pos); e.store.upsertOrder({ ...order, status: 'canceled', reportAt: 10, statusAt: 30, closedAt: 31 });
+    await e.drain();
+    const legacy = new DatabaseSync(join(dir, WICK_DB_FILE));
+    try { legacy.exec('ALTER TABLE wick_orders DROP COLUMN needs_status_check'); } finally { legacy.close(); }
+    e = makeStubEngine(dir, { aster }); await e.initialize(sig);
+    receive('0x222233334444555566667777888899990000eeee', { ...originalReport(order, 'filled', 60), filledQuantity: '4' });
+    await new Promise<void>(r => setImmediate(r));
+    const pending = e.store.getOrder(order.clientOrderId)!;
+    assert.deepEqual([queries, sends, pending.needsStatusCheck, pending.closedAt, pending.accountedQty, pending.statusAt], [1, [], true, null, '1', 30]);
+    phase++;
+    const done = await e.forceUnwindPosition({ requestId: 'legacy-original', expectedSessionId: e.stateView().sessionId, positionId: pos.id }, 'test');
+    assert.deepEqual([queries, sends, done.status, e.store.getOrder(order.clientOrderId)?.needsStatusCheck], [2, ['2'], 'closed', false]);
   } finally { await e.drain(); cleanDir(dir); }
 });
 

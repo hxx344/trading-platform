@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, taskSummary } from '../web/src/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options-types.ts';
 
 const PLAN: Plan = {
@@ -39,6 +39,37 @@ test('期权页面表单：数量只收正数（最多 8 位小数），计划�
   await views.start(closing.body);
   assert.equal(calls.length, 5);
   for (const bad of ['abc', '1e3', '99999999', '--1']) assert.ok('error' in startBody(PLAN, 'req-0000-0004', bad));
+});
+
+test('期权页面表单：对手价立即成交只对带对手价估算的开仓计划可选，勾选后请求体带 execution、数字与默认限制换成对手价估算', async () => {
+  const far = { prices: { A: 110, B: 40 }, estimatedGrossUsd: 70, estimatedFeeUsd: 3, estimatedNetUsd: 67, minNetIncomeUsd: 66.99996, thin: ['B'] };
+  const plan: Plan = { ...PLAN, taker: far };
+  assert.equal(takerAvailable(PLAN), false);
+  assert.equal(takerAvailable(plan), true);
+  assert.equal(takerAvailable({ ...plan, operation: 'close', minNetIncomeUsd: null, maxNetCostUsd: 40 }), false);
+  assert.equal(planLimit(plan), 98);
+  assert.equal(planLimit(plan, true), 66.99996);
+  assert.equal(planLimit(PLAN, true), 98);
+  const passive = planFigures(plan, false), taker = planFigures(plan, true);
+  assert.deepEqual([passive.price('A', 120), passive.grossUsd, passive.feeUsd, passive.netUsd], [120, 100, 2, 98]);
+  assert.deepEqual([taker.price('A', 120), taker.price('C', 9), taker.grossUsd, taker.feeUsd, taker.netUsd], [110, 9, 70, 3, 67]);
+  assert.deepEqual(planFigures(PLAN, true).netUsd, 98);
+
+  const { calls, views } = captured();
+  const chosen = startBody(plan, 'req-0000-0011', '66.9999', true);
+  assert.ok('body' in chosen);
+  assert.deepEqual(chosen.body, { planId: plan.planId, requestId: 'req-0000-0011', confirmLive: true, execution: 'taker', minNetIncomeUsd: 66.9999 });
+  await views.start(chosen.body);
+  const untouched = startBody(plan, 'req-0000-0012', '', true);
+  assert.ok('body' in untouched && untouched.body.execution === 'taker');
+  // Not ticked, or a plan without the estimate: the request is exactly what it was before the option existed.
+  for (const built of [startBody(plan, 'req-0000-0013', '', false), startBody(PLAN, 'req-0000-0013', '', true)]) {
+    assert.ok('body' in built);
+    assert.deepEqual(built.body, { planId: plan.planId, requestId: 'req-0000-0013', confirmLive: true });
+  }
+  assert.deepEqual(calls, [{ planId: plan.planId, requestId: 'req-0000-0011', confirmLive: true, execution: 'taker', minNetIncomeUsd: 66.9999 }]);
+  await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0014', confirmLive: true, execution: 'market' }));
+  await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0015', confirmLive: true, execution: true }));
 });
 
 test('期权页面表单：只有服务端对启动本身的拒绝才换请求编号；无应答、401/403 与 5xx 保留编号', () => {

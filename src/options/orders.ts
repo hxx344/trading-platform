@@ -200,6 +200,8 @@ export interface IocHooks extends ReconcileHooks {
   checkStop(): void;
   /** Reserves the IOC price against the task's limits; a throw sends nothing. */
   checkPrice(price: number): void;
+  /** What the messages call this order; the fallback's name when absent. */
+  label?: string;
 }
 
 /**
@@ -210,12 +212,13 @@ export interface IocHooks extends ReconcileHooks {
 export async function iocOrder(client: OptionsClient, spec: OrderSpec, hooks: IocHooks): Promise<OrderOutcome> {
   let outcome: OrderOutcome = { orderId: '', status: 'unknown', terminal: false, filledQty: '0' };
   let attempted = false;
+  const label = hooks.label ?? 'IOC 兜底';
   try {
     hooks.checkStop();
     const ticker = await client.ticker(spec.symbol, AbortSignal.timeout(CALL_MS));
     hooks.checkStop();
     const price = toTick(spec.side === 'Buy' ? ticker?.ask1Price : ticker?.bid1Price, spec.tick, spec.side === 'Buy' ? 'down' : 'up');
-    if (price === null) outcome = { ...outcome, status: 'not_submitted', terminal: true, message: '没有可用的对手价，未发 IOC 兜底' };
+    if (price === null) outcome = { ...outcome, status: 'not_submitted', terminal: true, message: `没有可用的对手价，未发 ${label}` };
     else {
       hooks.checkPrice(Number(price));
       hooks.checkStop();
@@ -234,7 +237,7 @@ export async function iocOrder(client: OptionsClient, spec: OrderSpec, hooks: Io
       if (!outcome.terminal) outcome = await reconcileOrder(client, spec, outcome, true, hooks);
     }
   } catch (error) {
-    hooks.log(`期权 IOC 兜底 ${spec.link} 中断：${describe(error)}`);
+    hooks.log(`期权 ${label} ${spec.link} 中断：${describe(error)}`);
     outcome = attempted ? await reconcileOrder(client, spec, outcome, true, hooks) : { ...outcome, status: 'not_submitted', terminal: true };
     outcome = { ...outcome, message: describe(error) };
   }

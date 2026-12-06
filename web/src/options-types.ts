@@ -33,6 +33,8 @@ export interface Plan {
   planId: string; operation: 'open' | 'close'; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
+  /** A manual opening: the estimate when each leg is sent once as an IOC at the far side of the book. */
+  taker?: { prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; minNetIncomeUsd: number; thin: string[] };
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full. */
   hedge?: PlanHedge;
   proposalId?: string;
@@ -64,6 +66,8 @@ export interface Task {
   rfq?: { rfqId: string; quoteId: string; deskCode: string };
   hedge?: Hedge;
   aiProposalId?: string;
+  /** Confirmed as「对手价立即成交」: one IOC per leg. */
+  execution?: 'taker';
 }
 export interface OrderRow {
   link: string; taskId: string; symbol: string; side: Side; qty: string; reduceOnly: boolean; status: string; terminal: boolean;

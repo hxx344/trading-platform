@@ -73,15 +73,24 @@ export function hedgeTaskLine(hedge: Hedge): { label: string; tone: 'profit' | '
  * The net limit typed in the confirmation: an opening's lowest accepted net income, a closing's highest accepted net
  * cost (both after the estimated fees). Empty keeps the plan's own limit; anything else must be a finite number.
  */
-export function startBody(plan: Plan, requestId: string, limitText: string): { body: Record<string, unknown> } | { error: string } {
+export function startBody(plan: Plan, requestId: string, limitText: string, taker = false): { body: Record<string, unknown> } | { error: string } {
   const text = limitText.trim().replace(/^−/, '-');
-  const body: Record<string, unknown> = { planId: plan.planId, requestId, confirmLive: true };
+  const body: Record<string, unknown> = { planId: plan.planId, requestId, confirmLive: true, ...(takerAvailable(plan) && taker ? { execution: 'taker' } : {}) };
   if (text === '') return { body };
   if (!/^-?\d+(\.\d+)?$/.test(text) || !Number.isFinite(Number(text)) || Math.abs(Number(text)) > 10_000_000) return { error: '净价限制须为数字（USD）' };
   body[plan.operation === 'open' ? 'minNetIncomeUsd' : 'maxNetCostUsd'] = Number(text);
   return { body };
 }
-export const planLimit = (plan: Plan): number | null => plan.operation === 'open' ? plan.minNetIncomeUsd : plan.maxNetCostUsd;
+/** 「对手价立即成交」 is offered for an opening whose plan carries the far-side estimate. */
+export const takerAvailable = (plan: Plan): boolean => plan.operation === 'open' && plan.taker !== undefined;
+export const planLimit = (plan: Plan, taker = false): number | null => plan.operation === 'open' ? (takerAvailable(plan) && taker ? plan.taker!.minNetIncomeUsd : plan.minNetIncomeUsd) : plan.maxNetCostUsd;
+/** The prices and amounts the confirmation shows: the passive estimate, or the far-side one when taker is chosen. */
+export function planFigures(plan: Plan, taker: boolean): { price: (symbol: string, passive: number) => number; grossUsd: number; feeUsd: number; netUsd: number } {
+  const far = takerAvailable(plan) && taker ? plan.taker! : null;
+  return far
+    ? { price: (symbol, passive) => far.prices[symbol] ?? passive, grossUsd: far.estimatedGrossUsd, feeUsd: far.estimatedFeeUsd, netUsd: far.estimatedNetUsd }
+    : { price: (_symbol, passive) => passive, grossUsd: plan.estimatedGrossUsd, feeUsd: plan.estimatedFeeUsd, netUsd: plan.estimatedNetUsd };
+}
 /**
  * Formats a numeric net limit to 4 decimals without scientific notation, so startBody always accepts untouched defaults.
  * Rounds away from the plan's own estimate (an opening's lowest income down, a closing's highest cost up): a default

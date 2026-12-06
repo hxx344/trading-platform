@@ -604,6 +604,28 @@ test('M50 逐笔证据：已绑定的交易所订单号出现在另一关联号�
   await check('unknown', '0.3');
 }));
 
+test('M50 逐笔证据：先出现另一身份再绑定本单，跨重启保留矛盾', async t => {
+  for (const source of ['委托关联号', '成交关联号', '成交合约'] as const) await t.test(source, () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+    const original = s.fake.fetch;
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.searchParams.get('category') !== 'linear') return original(input, init);
+      if (source === '委托关联号' && url.pathname === '/v5/order/history') {
+        return ok({ category: 'linear', list: [{ orderId: order.orderId, orderLinkId: 'other', symbol: order.symbol }], nextPageCursor: '' });
+      }
+      if (url.pathname !== '/v5/execution/list') return original(input, init);
+      const list = source === '委托关联号' ? [] : [{ ...fill, orderLinkId: source === '成交关联号' ? 'other' : order.link,
+        symbol: source === '成交合约' ? 'ETHUSDT' : order.symbol }];
+      return ok({ category: 'linear', list, nextPageCursor: '' });
+    };
+    await check('unknown', '0');
+    await restart();
+    s.fake.fetch = original;
+    s.fake.perpVisible = true;
+    await check('unknown', '0');
+  }));
+});
+
 test('M50 逐笔证据：读完明细后重新核对委托，终态落盘失败保留交易锁', () => replayRecovery(async ({ s, order, fill, check }) => {
   fill.execQty = '0.3';
   s.fake.perpVisible = true;
@@ -626,6 +648,114 @@ test('M50 逐笔证据：读完明细后重新核对委托，终态落盘失败�
   await check('unknown', '0.3');
   s.store.save = save;
   await check('partial', '0.3');
+}));
+
+test('M50 逐笔证据：从新的空首页继续上一次未读的旧游标', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  const original = s.fake.fetch;
+  let recovered = false, resumed = 0;
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    if (url.searchParams.get('cursor') === 'old-tail') {
+      if (!recovered) return fail(10016, 503);
+      resumed++;
+      return ok({ category: 'linear', list: [{ ...fill, execId: 'tail-B', execQty: '0.3' }], nextPageCursor: '' });
+    }
+    return ok({ category: 'linear', list: recovered ? [] : [{ ...fill, execQty: '0.2' }], nextPageCursor: recovered ? '' : 'old-tail' });
+  };
+  await check('unknown', '0.2');
+  await restart();
+  recovered = true;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.2';
+  await check('unknown', '0.5');
+  assert.equal(resumed, 1);
+  order.cumExecQty = '0.5';
+  await check('filled', '0.5');
+}));
+
+test('M50 逐笔证据：已见成交写库持续失败后冷启动，查空不能结清', () => replayRecovery(async ({ s, order, fill, hedge, restart, check }) => {
+  fill.execQty = '0.3';
+  const save = s.store.save.bind(s.store);
+  s.store.save = (state, write) => {
+    if (hedge.filledQty === '0.3') throw new Error('模拟介质拒写所有后续状态');
+    save(state, write);
+  };
+  await check('unknown', '0.3');
+  await restart();
+  s.fake.executions = [];
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0';
+  await check('unknown', '0');
+}));
+
+test('M50 逐笔证据：旧 order/0 可能来自缺成交类型，不能按零结清', () => replayRecovery(async ({ s, task, order, restart, check }) => {
+  const saved = structuredClone(s.engine.state());
+  const old = saved.tasks[task.id]!.hedge!;
+  Object.assign(old, { orderId: order.orderId, evidence: 'order', filledQty: '0' });
+  delete old.reconciliation;
+  s.store.save(saved);
+  await restart();
+  s.fake.perpVisible = true;
+  s.fake.executions = [];
+  order.status = 'Cancelled';
+  order.cumExecQty = '0';
+  await check('unknown', '0');
+}));
+
+test('M50 逐笔证据：畸形部分累计由同号逐笔与修正的部分终态共同核实', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  s.fake.perpVisible = true;
+  order.status = 'PartiallyFilled';
+  order.cumExecQty = '?';
+  s.fake.executions = [];
+  await check('unknown', '0');
+  await restart();
+  s.fake.executions.push({ ...fill, execQty: '0.3' });
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.3';
+  await check('partial', '0.3');
+}));
+
+test('M50 逐笔证据：双编号已绑定，缺方向的明确成交仍受实发量约束', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  s.fake.perpVisible = true;
+  order.status = 'New';
+  order.cumExecQty = '0';
+  delete fill.side;
+  fill.execQty = '0.6';
+  await check('unknown', '0');
+  await restart();
+  order.status = 'Filled';
+  order.cumExecQty = '0.5';
+  await check('unknown', '0');
+}));
+
+test('M50 逐笔证据：关联号吻合但成交反向且没给订单号，此后连续空读仍须核对', () => replayRecovery(async ({ s, fill, restart, check }) => {
+  fill.side = 'Buy';
+  delete fill.orderId;
+  await check('unknown', '0');
+  await restart();
+  s.fake.executions = [];
+  await check('unknown', '0');
+}));
+
+test('M50 逐笔证据：同一成交编号换关联号并缺交易所订单号，保留矛盾', () => replayRecovery(async ({ s, order, fill, restart, check }) => {
+  fill.execQty = '0.3';
+  await check('unknown', '0.3');
+  const original = s.fake.fetch;
+  s.fake.fetch = async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('category') !== 'linear') return original(input, init);
+    return ok({ category: 'linear', list: [{ ...fill, orderLinkId: 'other', orderId: undefined, execQty: '0.2' }], nextPageCursor: '' });
+  };
+  await check('unknown', '0.3');
+  await restart();
+  s.fake.fetch = original;
+  s.fake.perpVisible = true;
+  order.status = 'Cancelled';
+  order.cumExecQty = '0.3';
+  await check('unknown', '0.3');
 }));
 
 test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手动平', async () => {

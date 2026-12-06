@@ -1705,26 +1705,57 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   async function settleHedge(task: Task): Promise<void> {
     const hedge = task.hedge!;
     if (!hedgeOpen(hedge)) return;
+    // Arm the journal before the I/O. Clearing the guard saves all observed evidence in the same SQLite transaction.
+    const guardedRead = async <T>(read: () => Promise<T>): Promise<T> => {
+      const journal = hedge.reconciliation!;
+      if (journal.readGuard === 'interrupted') return read();
+      touchHedge(task, { reconciliation: { ...journal, readGuard: 'reading' } });
+      try { return await read(); }
+      finally {
+        const observed = hedge.reconciliation!;
+        try { touchHedge(task, { reconciliation: { ...observed, readGuard: undefined } }); }
+        catch (error) { hedge.reconciliation = observed; throw error; }
+      }
+    };
     const seenOrder = (_id: string, row: Row) => {
       const patch = observeHedgeOrder(hedge, row);
       if (patch) touchHedge(task, patch);
     };
-    const readOrder = () => client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder);
+    const readOrder = () => guardedRead(async () => {
+      const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder);
+      if (order) seenOrder('', order);
+      return order;
+    });
     const scanFills = async () => {
       const coverage = (value: 'incomplete' | 'complete') => {
         if (hedge.reconciliation!.coverage !== value) touchHedge(task, { reconciliation: { ...hedge.reconciliation!, coverage: value } });
       };
-      let sawPage = false;
-      const page = (rows: Row[]) => {
-        sawPage = true;
-        const patch = observeHedgeExecutions(hedge, rows);
-        if (patch) touchHedge(task, patch);
+      const advanced = (cursor: string, next: string) => {
+        const journal = hedge.reconciliation!, pending = new Set(journal.cursors);
+        const removed = pending.delete(cursor);
+        if (!removed && (!next || pending.has(next))) return;
+        if (next) pending.add(next);
+        touchHedge(task, { reconciliation: { ...journal, cursors: [...pending] } });
       };
+      const readFrom = (start: string) => guardedRead(async () => {
+        let sawPage = false;
+        const page = (rows: Row[]) => {
+          sawPage = true;
+          const patch = observeHedgeExecutions(hedge, rows);
+          if (patch) touchHedge(task, patch);
+        };
+        const rows = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, { start, advanced });
+        if (!sawPage) page(rows);
+        return rows.length;
+      });
       coverage('incomplete');
-      const fills = await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page);
-      if (!sawPage) page(fills);
+      let count = await readFrom('');
+      // A changed or empty first page need not lead to the old unread tail. Bound the extra traversal per round.
+      const tail = hedge.reconciliation!.cursors?.[0];
+      if (tail) count += await readFrom(tail);
+      if (hedge.reconciliation!.cursors?.length) throw new Error('永续成交仍有未核实的分页');
       coverage('complete');
-      return fills;
+      return count;
     };
     const withinHistory = () => hedge.createdAt !== null && now() >= hedge.createdAt && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
     const settle = (order: Row, checkedFills: boolean) => {
@@ -1741,7 +1772,6 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         const order = await readOrder();
         if (order !== null) {
           missing = false;
-          seenOrder('', order);
           partialCandidate = isHedgeTerminal(order) && order.orderStatus !== 'Filled';
           if (settle(order, false)) return;
         }
@@ -1751,12 +1781,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
     if (hedge.evidence !== 'conflict') {
       try {
-        const fills = await scanFills();
+        const count = await scanFills();
         if (partialCandidate) {
           // A new page can raise the floor or complete an execution. Verify a fresh order after the last page.
           const order = await readOrder();
-          if (order !== null) { seenOrder('', order); if (settle(order, true)) return; }
-        } else if (missing && !fills.length && !hedge.evidence && !hedge.orderId && isZero(hedge.filledQty) && withinHistory()
+          if (order !== null && settle(order, true)) return;
+        } else if (missing && count === 0 && hedge.reconciliation!.readGuard !== 'interrupted' && !hedge.evidence && !hedge.orderId && isZero(hedge.filledQty) && withinHistory()
           && hedge.lastPossibleSendAt !== null && now() - hedge.lastPossibleSendAt >= missingSettleMs) {
           finishHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
           log(`BTC 永续订单 ${hedge.link} 超过接收时限且查无委托及成交，按未下单结算`);
@@ -1764,7 +1794,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         }
       } catch (error) { log(`BTC 永续订单 ${hedge.link} 成交核对失败：${describe(error)}`); }
     }
-    const note = hedge.evidence === 'conflict' ? 'BTC 永续委托身份或成交数量存在冲突，请到交易所人工核对'
+    const note = hedge.reconciliation!.readGuard === 'interrupted' ? 'BTC 永续上次读取中断，已见证据可能未落盘，请到交易所人工核对'
+      : hedge.evidence === 'conflict' ? 'BTC 永续委托身份或成交数量存在冲突，请到交易所人工核对'
       : hedge.evidence === 'unquantified' ? 'BTC 永续单有成交记录，成交量尚未核实，请到交易所人工核对'
       : hedge.evidence === 'execution' ? 'BTC 永续单有成交记录，尚未取得一致的委托终态，须到交易所人工核对' : 'BTC 永续单状态未知，已禁止自动重试，对账循环会继续核对';
     if (hedge.message !== note) touchHedge(task, { message: note });

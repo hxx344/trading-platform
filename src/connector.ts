@@ -1,7 +1,7 @@
 // Venue connector contract. Each connector declares its real idempotency
 // identity and whether an uncertain result can be queried (plan 5.3).
 import {
-  TRAN_ID, TRANSFER_ASSET, exactKeys, oneOf, text, integer, decimalField, reject,
+  TRAN_ID, TRANSFER_ASSET, exactKeys, oneOf, text, integer, decimalField, reject, parseVarOrderIdentity, type VarOrderIdentity,
   type AccountBinding, type AccountSnapshot, type Instrument, type OrderSide, type OrderType, type PositionSide, type Quote, type SubAccountList, type TransferBalance, type TransferHistory, type Venue,
 } from './contracts.ts';
 import { cmp } from './decimal.ts';
@@ -75,6 +75,7 @@ export type OrderStatus = 'acknowledged' | 'new' | 'partially-filled' | 'filled'
 export interface OrderReport {
   clientOrderId: string;
   remoteId: string;
+  varOrderIdentity?: VarOrderIdentity;
   symbol: string;
   side: OrderSide;
   quantity: string;
@@ -86,7 +87,7 @@ export interface OrderReport {
 }
 
 export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'clientOrderId' | 'symbol' | 'side' | 'quantity'>, expectedRemoteId: string | null = null, { matchClientOrderId = true }: { matchClientOrderId?: boolean } = {}): OrderReport {
-  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt']);
+  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt'], ['varOrderIdentity']);
   const report: OrderReport = {
     clientOrderId: text(raw.clientOrderId, '客户订单号'),
     remoteId: text(raw.remoteId, '交易所订单号'),
@@ -101,6 +102,7 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   };
   // A report for another order, or one that overstates fills, never settles this operation.
   if (report.symbol !== request.symbol) reject('report_identity', '委托回报的合约与原委托不一致', 409);
+  if (raw.varOrderIdentity !== undefined) report.varOrderIdentity = parseVarOrderIdentity(raw.varOrderIdentity, report.remoteId);
   if (matchClientOrderId) checkOrderOwner(report.remoteId, report.clientOrderId, expectedRemoteId, request.clientOrderId, 'read-failed');
   if (expectedRemoteId !== null && report.remoteId !== expectedRemoteId) reject('report_identity', '回报与原交易所委托编号不一致，保留原单待核对', 409);
   if ((matchClientOrderId && report.clientOrderId !== request.clientOrderId) || report.side !== request.side || cmp(report.quantity, request.quantity) !== 0) reject('report_identity', '委托回报的身份或数量与本操作不一致', 409);
@@ -194,6 +196,7 @@ export interface OrderLookupOptions extends CallOptions {
   positionMode?: 'one-way' | 'hedge';
   /** A known venue ID is the lookup/cancel target. The returned order must still match the original client ID. */
   remoteId?: string | null;
+  varOrderIdentity?: VarOrderIdentity;
   expectedAssetClass?: 'crypto' | 'equity';
 }
 

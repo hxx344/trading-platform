@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import {
-  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text,
+  ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text, sameVarOrder, type VarOrderIdentity,
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
@@ -229,6 +229,7 @@ export interface Operation {
   request: OrderRequest | ChaseRequest;
   state: OpState;
   remoteId: string | null;
+  varOrderIdentity?: VarOrderIdentity;
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
@@ -870,8 +871,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (action === 'open' && positionMode === 'one-way' && cmp(opposite, '0') > 0) reject('implicit_reduce', `${name} 单向模式已有反向仓位，开仓会变成隐式减仓`, 409);
     for (const order of snapshot.openOrders) {
       if (order.symbol !== leg.symbol) continue;
-      const known = own.some(op => op.venue === leg.venue && op.request?.symbol === order.symbol && op.identityMismatchAt == null
-        && op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null));
+      const known = own.some(op => {
+        if (op.venue !== leg.venue || op.request?.symbol !== order.symbol || op.identityMismatchAt != null) return false;
+        if (op.venue === 'variational' && (op.varOrderIdentity || order.varOrderIdentity)) {
+          return !!op.varOrderIdentity && !!order.varOrderIdentity && sameVarOrder(op.varOrderIdentity, order.varOrderIdentity);
+        }
+        return op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null);
+      });
       if (!known) reject('external_orders', `${name} 存在本任务之外的活动委托`, 409);
     }
     return { baseline, positionMode };
@@ -1640,11 +1646,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     noteReportedShortLead(op);
   }
   function applyReport(op: Operation, report: OrderReport, reviewingQuantities = false): boolean {
+    if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) {
+      reject('report_identity', 'Variational 回报与原委托编号字段不符，保留原单待核对', 409);
+    }
     // Cumulative fills never go backwards; a lower count is a stale or foreign answer.
     if ((!reviewingQuantities || boundedFill(op) !== null) && cmp(report.filledQuantity, op.filledQuantity) < 0) reject('report_regressed', '委托回报的成交数量回退，保留原状态', 409);
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
     if (working) op.verifiedWorking = true;
+    if (report.varOrderIdentity) op.varOrderIdentity = report.varOrderIdentity;
     Object.assign(op, { state, remoteId: report.remoteId, filledQuantity: report.filledQuantity, averagePrice: report.averagePrice, venueStatus: report.status, lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
     return working;
@@ -1704,7 +1714,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         return working;
       });
     }
-    if (op.state === 'open') { write(() => { const current = readOp(op.id); current.note = '交易所暂未查到原委托，保留编号继续核对'; saveOp(current); }); return; }
+    if (op.state === 'open' || (!hasClientOrderId(op.venue) && op.remoteId !== null)) {
+      write(() => {
+        const current = readOp(op.id);
+        if (SETTLED.has(current.state)) return;
+        Object.assign(current, { absentChecks: 0, absentAt: null, lastCheckedAt: now(), note: '交易所暂未查到原委托，保留编号继续核对' });
+        saveOp(current);
+      });
+      return;
+    }
     // A damaged ledger cannot prove that the account has no trace of an unknown order.
     if (op.state !== 'unknown' || job.fourLegQuantityIssue) return;
     // A miss is not proof (L039/L093): wait out the request validity window, count spaced misses, then require the account to show no trace.

@@ -136,6 +136,41 @@ test('Variational 账户绑定版本不一致时拒绝发送', async t => {
   assert.equal(h.orders.length, 0);
 });
 
+test('Variational 即时回执和原号查单以一致的累计数量证明成交', async t => {
+  const base = { order_id: 'quantity-evidence', underlying: 'BTC', side: 'buy', qty: '2' };
+  const replies = { receipt: { ...base } as Record<string, unknown>, history: { ...base } as Record<string, unknown> };
+  const h = await fixture(t, replies);
+  const bad: Record<string, unknown>[] = [];
+  for (const status of ['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed']) {
+    for (const fields of [{}, { filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }]) bad.push({ status, ...fields });
+  }
+  bad.push(
+    { status: 'partially-filled', filled_qty: '0' }, { status: 'partially_filled', filled_qty: '2', execution_price: '100' },
+    { status: 'expired', filled_qty: '0', executed_qty: '1' }, { status: 'cancelled', filled_qty: '1' },
+    { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
+    { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
+    { status: 'rejected', filled_qty: '1', execution_price: '100' },
+  );
+  for (const evidence of bad) {
+    replies.receipt = replies.history = { ...base, ...evidence };
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
+    await assert.rejects(h.query(base.order_id), { kind: 'read-failed' });
+  }
+  for (const [row, filled, terminal] of [
+    [{ status: 'canceled', filled_qty: '0' }, '0', true],
+    [{ status: 'expired', filledQty: 0 }, '0', true],
+    [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', true],
+    [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', false],
+    [{ status: 'cleared', execution_price: '100' }, '2', true],
+  ] as const) {
+    replies.receipt = replies.history = { ...base, ...row };
+    for (const result of [await h.place(), await h.query(base.order_id)]) {
+      assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.terminal], [base.order_id, filled, terminal]);
+    }
+  }
+});
+
 test('Variational 在现有发送守卫之后核对会话可用性', async t => {
   const h = await fixture(t);
   await assert.rejects(h.place({ beforeSend() {

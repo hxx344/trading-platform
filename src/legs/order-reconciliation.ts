@@ -33,6 +33,7 @@ export function createOrderEvidenceReader({ callVenue, connectorFor, chaseConnec
     try {
       const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, {
         signal, remoteId: op.remoteId, positionMode: leg.positionMode,
+        ...(op.varOrderIdentity ? { varOrderIdentity: op.varOrderIdentity } : {}),
         ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}),
       }));
       if (value === null) return { type: 'missing' };

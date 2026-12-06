@@ -461,7 +461,11 @@ export function vaultSellOrderSatisfiesGuard(
 
 export type ApyxWalletMode = 'eoa' | 'vault';
 export type CowOrderSide = 'buy_apx' | 'sell_apx';
-export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown';
+export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown' | 'attention';
+
+export function isTrackingCowStatus(status: CowOrderStatus): boolean {
+  return status === 'prepared' || status === 'open' || status === 'canceling' || status === 'unknown';
+}
 
 export interface ApyxCowOrderRecord {
   orderUid: string;

@@ -120,10 +120,20 @@
   - 热钱包 `apyx-wallet.json` 以 `0o600` 原子写入临时文件并 `fsync` + `rename`，启动与移除自动清理残留 `.tmp`；与 ASTER 账户/签名器及 MEV 热钱包双向动态互斥；私钥与自定义 RPC URL 绝不进入日志、HTTP 响应、SQLite 或飞书告警。
 - **Binance `STRCUSDT` 自动对冲与 L205 隔离**：
   - 复用 `oil` 配置的 Binance 永续连接器（共享 `exchangeInfo` 缓存与进程锁），**绝不调用** `pnlPositions`/`ledger`（仅原油/海力士/金油白名单）。
-  - 对冲目标空单量按实际 `apxUSD` 成交增量（经 `claimCowFillDelta` 同事务去重，含 CoW 正盈余）计算：`floorToStep(filledApxQty × effectiveAnchorCr × hedgeRatio / strcRefPrice, qtyStep)`；挂出 CoW 买单前预检每档折算 STRC 名义额满足 Binance `minNotional × 1.25` 与 `minQuantity`。
+  - 对冲目标空单量按实际 `apxUSD` 成交增量（按订单 UID 与仓位同事务认领，含 CoW 正盈余）计算：`floorToStep(filledApxQty × effectiveAnchorCr × hedgeRatio / strcRefPrice, qtyStep)`；挂出 CoW 买单前预检每档折算 STRC 名义额满足 Binance `minNotional × 1.25` 与 `minQuantity`。
   - 3 档渐进 `LIMIT_IOC`（默认 25 bps / 60 bps 滑点）→ 盘口点差达标时的 `MARKET` 兜底；减险 `reduceOnly` 平仓拥有独立 5 轮通道（L084）；未知结果严格按 L039/L091/L092/L093（满 `requestValidityMs` + `!sawWorkingOrder` + 连续 2 次干净 `null` + 后置 `account(['STRCUSDT'])` 校验，兼容 `one-way`/`hedge`）核验，失败转 `attention` + `halted` + 飞书加急告警。
   - L205 双向防撞：Apyx 开挂单前核查 Binance 外部 `STRCUSDT` 持仓/挂单（包含远端空仓被 ADL/强平/外部平清归零时的漂移核对）及本地 `locks`/`native_spread_rules`；`native-spread`、`aster-wick` 与设置页关闭 `oil` 模块（`oilSwitchBlockers`）均实时拦截 Apyx 活跃/未结或建库失败（fail-closed）期间的 `STRCUSDT` 操作。
   - **崩溃恢复与停机排空**：CoW 成交认领与建仓/卖单退出记录、Binance 对冲结果与仓位累计均采用单事务原子落库；冷启动 `recoverOnBoot` 单飞执行，核查未结 `approve`、未结 Binance 委托、中断中的 `hedging`/`unwinding` 持仓与远端孤儿 CoW 单（有钱包但 CoW API 不可达时保持阻断实盘启动）；到期未报成交订单须满 `validTo + 60s` 后查链上 `GPv2Settlement.filledAmount`，若发现晚成交立即落盘 `attention` 持仓并停机阻断重启；服务优雅停机时先排空在途对冲并撤清全部未终态买单，再刷新飞书告警并关闭 `apyx-exec.sqlite`。
+
+### 6.4 实盘 CoW 成交核验与恢复（R3）
+
+EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查单、冷启动账户历史、Vault 作废回执按同一套条件核对 UID、签名方式、有效期、代币、卖量与最低买量。两种交易方向均使用 CoW 的 `sell` 型 FOK。只有状态为 `fulfilled`、卖量等于签名全量、实收买量达到签名下限且结算合约的 `filledAmount(uid)` 与卖量相符，才在同一笔 SQLite 事务中认领订单和仓位，再按实际敞口开空或平空 STRC。重复回报和迟到的撤单应答保留首次认领结果。
+
+签名字段 `feeAmount` 与累计签名手续费 `executedFeeAmount` 均为零，所以 `executedSellAmountBeforeFees` 等于 `executedSellAmount`。协议另外报告的动态 `executedFee` 可为正，实际收付已经反映这笔费用。买入数量取订单簿的 `executedBuyAmount`，包含价格改善。`filledAmount` 只证明卖量；本模块对买量校验签名下限，实际入账仍依赖订单簿，未逐笔核对 `Trade` 日志。[CoW OrderBook 字段](https://github.com/cowprotocol/services/blob/main/crates/orderbook/openapi.yml) · [GPv2 结算合约](https://github.com/cowprotocol/contracts/blob/main/src/contracts/GPv2Settlement.sol)
+
+**失败恢复。** 有效期内回报有冲突，订单保留原因并占用档位，一致的后续回报可以继续结算。超过 `validTo + 60s` 后，按 UID 中的时间定位最后一个有效区块，以规范区块哈希读结算状态（查块最多 32 轮）。GPv2 允许清理过期订单的存储。历史块的零成交或作废可核清缺明细订单；若有成交而回报仍矛盾、完整成交回报与链上冲突，或 RPC 到 `validTo + 120s` 仍无法提供所需历史状态，订单与持仓转「待人工核对」并熔断。缺少实际买量时保留原账，核对原因中记下已取得的链上证据。已核实成交的孤儿单只转人工。重启前检查现存活动仓位关联的历史成交；旧库中与 FOK 矛盾的账面数量留存，停止自动续对冲。人工应按 UID 核对成交、钱包收付与 Binance 净空仓，处置敞口后从持仓页归档。
+
+**回滚。** 基线为 `v0.194.0`（`e9ab93b1`），数据库仍为 v2。先停用实盘，核清在途与人工待核订单，结清对应的 apxUSD 和 STRC 敞口。停服备份执行库及钱包配置。如果需要退回旧版，停服期间将 `apyx-wallet.json` 安全移出数据目录，再按 `sudo bash install.sh --version v0.194.0` 回退并保持实盘关闭，避免旧版按原规则重新处理同一批历史回报。
 
 ## 7 Apyx 飞书行情与砸盘监控（v0.188.0，R2）
 

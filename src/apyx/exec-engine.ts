@@ -14,8 +14,8 @@ import { addressOf, lower, type Hex } from '../mev/codec.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS } from './contracts.ts';
-import { createCowClient, CowApiError, type CowClient, type CowRemoteOrder } from './cow-client.ts';
-import { COW_INVALIDATED_FILLED_AMOUNT, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid } from './cow-eip712.ts';
+import { createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
+import { COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT, COW_MAX_BATCH_CANCEL, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid } from './cow-eip712.ts';
 import { ApyxExecStore } from './exec-store.ts';
 import {
   computeBuyOrderAmounts,
@@ -24,6 +24,7 @@ import {
   computeStrcHedgeQty,
   computeVaultEffectiveMaxBuy1e8,
   computeVaultEffectiveMinSell1e8,
+  isTrackingCowStatus,
   sanitizeExecError,
   validateApyxExecConfig,
   vaultBuyOrderSatisfiesGuard,
@@ -85,6 +86,7 @@ const ACTIVE_TICK_MS = 5_000;
 const IDLE_TICK_MS = 15_000;
 const CANCEL_SETTLE_GRACE_MS = 30_000;
 const COW_EXPIRE_CHAIN_GRACE_SEC = 60;
+const COW_EXPIRY_RPC_RETRY_SEC = 60;
 const MAX_CONSECUTIVE_COW_ERRORS = 3;
 const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
@@ -255,6 +257,11 @@ interface InFlightCommandEntry {
   operation: string;
   payloadHash: string;
   promise: Promise<unknown>;
+}
+
+function hasReportedCowFill(remote: CowRemoteOrder): boolean {
+  return remote.status === 'fulfilled' || [remote.executedSellAmount, remote.executedBuyAmount,
+    remote.executedSellAmountBeforeFees, remote.executedFeeAmount].some(amount => BigInt(amount) !== 0n);
 }
 
 export class ApyxExecEngine {
@@ -802,7 +809,7 @@ export class ApyxExecEngine {
             }
             // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
             markDispatched();
-            await this.hedger.unwindShort(latestPos.id, netShort, this.configState.config, this.ioStopCtrl.signal);
+            await this.hedger.unwindShort(latestPos.id, netShort, this.configState.config, this.ioStopCtrl.signal, true);
           }
           this.tryFinalizePosition(latestPos.id, true);
         });
@@ -1386,7 +1393,6 @@ export class ApyxExecEngine {
     // 1. 首次冷启动恢复
     if (!this.bootRecovered) {
       await this.recoverOnBoot(signal);
-      if (this.mode === 'live' && !this.bootRecovered) return;
     }
 
     // 2. 刷新热钱包/Vault 主网状态与在途链上交易回执
@@ -1410,6 +1416,7 @@ export class ApyxExecEngine {
 
     // 4. 始终跟踪所有未终态 CoW 订单（即使处于 paused / stopped / halted 也防漏晚成交！）
     await this.reconcileTrackingCowOrders(snap, signal);
+    if (this.mode === 'live' && !this.bootRecovered) return;
 
     // 5. 仅在 running / paused 状态自动推进待退出或超时持仓（stopped / halted 绝不自动发实盘卖单）
     if ((this.status === 'running' || this.status === 'paused') && !this.draining) {
@@ -1500,6 +1507,12 @@ export class ApyxExecEngine {
       }
 
       // 先抢救已落盘的 hedging / unwinding 实盘持仓，即使 CoW API 暂时不可达也不让裸仓滞留
+      for (const pos of this.store.listActivePositions('live')) {
+        if (pos.status === 'attention') continue;
+        const conflict = this.store.conflictingCowFill(pos);
+        if (conflict) await this.markCowAttention(conflict, '历史成交与签名 FOK 或仓位累计不一致，保留原账');
+        if (epoch !== this.walletEpoch) return;
+      }
       await this.recoverInterruptedPositions(signal);
       if (epoch !== this.walletEpoch) return;
 
@@ -1554,132 +1567,45 @@ export class ApyxExecEngine {
           const orphanOrders: CowRemoteOrder[] = [];
           for (const remote of remoteOrders) {
             if (epoch !== this.walletEpoch) return;
-            const isApxPair = (remote.sellToken === USDC_LOWER && remote.buyToken === APX_LOWER)
-              || (remote.sellToken === APX_LOWER && remote.buyToken === USDC_LOWER);
-            if (!isApxPair) continue;
             const local = this.store.getCowOrder(remote.uid);
-            const execSell = BigInt(remote.executedSellAmount);
-            const execBuy = BigInt(remote.executedBuyAmount);
-            const hasFill = remote.status === 'fulfilled' || execSell > 0n || execBuy > 0n;
-            if (!local) {
-              if (hasFill) {
-                const nowMs = this.now();
-                const isBuy = remote.sellToken === USDC_LOWER;
-                const effectiveSell = execSell > 0n ? execSell : BigInt(remote.sellAmount);
-                const effectiveBuy = execBuy > 0n ? execBuy : BigInt(remote.buyAmount);
-                const sellNum = scaleBigInt(effectiveSell, isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
-                const buyNum = scaleBigInt(effectiveBuy, isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
-                const limitPrice = isBuy
-                  ? (buyNum > 0 ? sellNum / buyNum : 0)
-                  : (sellNum > 0 ? buyNum / sellNum : 0);
-                const uidLower = remote.uid.toLowerCase();
-                this.store.insertCowOrder({
-                  orderUid: uidLower,
-                  mode: 'live',
-                  side: isBuy ? 'buy_apx' : 'sell_apx',
-                  tierIndex: null,
-                  positionId: null,
-                  owner: tradeAddr,
-                  sellToken: remote.sellToken.toLowerCase(),
-                  buyToken: remote.buyToken.toLowerCase(),
-                  sellAmountRaw: effectiveSell.toString(),
-                  buyAmountRaw: effectiveBuy.toString(),
-                  executedSellRaw: execSell.toString(),
-                  executedBuyRaw: execBuy.toString(),
-                  accountedApxRaw: '0',
-                  limitPriceUsd: Math.round(limitPrice * 1e6) / 1e6,
-                  anchorCrAtCreate: 0,
-                  discountPct: null,
-                  validTo: remote.validTo,
-                  status: 'unknown',
-                  createdAt: nowMs,
-                  updatedAt: nowMs,
-                  cancelRequestedAt: null,
-                  error: '冷启动发现本地无记录但远端已成交 CoW 孤儿单',
-                  walletMode: mode,
-                  vaultAddress: vaultAddr,
-                  signingScheme: mode === 'vault' ? 'eip1271' : 'eip712',
-                  operatorAddress: opAddr,
-                  vaultEpoch: null,
-                });
-                const msg = `冷启动发现本地无记录且远端已成交的 CoW 孤儿单 ${uidLower.slice(0, 12)}（status=${remote.status}, executedSell=${remote.executedSellAmount}, executedBuy=${remote.executedBuyAmount}），可能缺失 STRC 对冲，已转人工核查并熔断停机`;
-                this.store.recordOnchainLateFillAttention({
-                  orderUid: uidLower,
-                  filledAmountRaw: effectiveSell,
-                  ...(execSell > 0n ? { executedSellRaw: execSell } : {}),
-                  ...(execBuy > 0n ? { executedBuyRaw: execBuy } : {}),
-                  positionId: randomUUID(),
-                  hedgeRatio: this.configState.config.hedgeRatio,
-                  reason: msg,
-                  now: nowMs,
-                });
-                await this.triggerHalt(msg);
-              } else if (remote.status === 'open') {
-                orphanOrders.push(remote);
-              }
-            } else if (['prepared', 'open', 'canceling', 'unknown'].includes(local.status)) {
+            // EthFlow 等历史单可按 onchainUser 出现在账户页，UID 的 owner 仍是其他合约。
+            if (!local && remote.owner !== tradeAddr && remote.onchainUser === tradeAddr) continue;
+            if (remote.owner !== tradeAddr) throw new Error('CoW 历史订单 owner 与所查交易主体不一致');
+            if (local) {
               await this.applyRemoteCowOrderState(local, remote, signal);
-            } else if (hasFill) {
-              const totalApx = local.side === 'buy_apx' ? execBuy : execSell;
-              if (local.status !== 'filled' || totalApx > BigInt(local.accountedApxRaw)) {
-                const nowMs = this.now();
-                const msg = `冷启动检测到本地已终态（${local.status}）CoW 订单 ${local.orderUid.slice(0, 12)} 在远端存在未记账成交（executedSell=${remote.executedSellAmount}, executedBuy=${remote.executedBuyAmount}），已转人工核查并熔断停机`;
-                this.store.recordOnchainLateFillAttention({
-                  orderUid: local.orderUid,
-                  filledAmountRaw: execSell > 0n ? execSell : BigInt(local.sellAmountRaw),
-                  ...(execSell > 0n ? { executedSellRaw: execSell } : {}),
-                  ...(execBuy > 0n ? { executedBuyRaw: execBuy } : {}),
-                  positionId: randomUUID(),
-                  hedgeRatio: this.configState.config.hedgeRatio,
-                  reason: msg,
-                  now: nowMs,
-                });
-                await this.triggerHalt(msg);
-              }
+              continue;
+            }
+            const isBuy = remote.sellToken === USDC_LOWER && remote.buyToken === APX_LOWER;
+            const isSell = remote.sellToken === APX_LOWER && remote.buyToken === USDC_LOWER;
+            // 账户历史还可能包含手动单、其他应用和其他币对，只有本模块签名条款的孤儿单可接管。
+            if ((!isBuy && !isSell) || remote.appDataHash !== COW_DEFAULT_APP_DATA_HASH) continue;
+            if ((remote.status === 'expired' || remote.status === 'cancelled') && !hasReportedCowFill(remote)) continue;
+            const scheme = mode === 'vault' ? 'eip1271' : 'eip712';
+            verifyApyxCowOrder(remote, tradeAddr, scheme);
+            const nowMs = this.now();
+            const sell = scaleBigInt(BigInt(remote.sellAmount), isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
+            const buy = scaleBigInt(BigInt(remote.buyAmount), isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
+            const open = remote.status === 'open' && !hasReportedCowFill(remote);
+            const orphan: ApyxCowOrderRecord = {
+              orderUid: remote.uid, mode: 'live', side: isBuy ? 'buy_apx' : 'sell_apx', tierIndex: null, positionId: null,
+              owner: tradeAddr, sellToken: remote.sellToken, buyToken: remote.buyToken,
+              sellAmountRaw: remote.sellAmount, buyAmountRaw: remote.buyAmount, executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
+              limitPriceUsd: isBuy ? (buy > 0 ? sell / buy : 0) : (sell > 0 ? buy / sell : 0), anchorCrAtCreate: 0,
+              discountPct: null, validTo: remote.validTo, status: open ? 'canceling' : 'unknown',
+              createdAt: nowMs, updatedAt: nowMs, cancelRequestedAt: null, error: '冷启动发现本地无下单意图的 CoW 孤儿单',
+              walletMode: mode, vaultAddress: vaultAddr, signingScheme: scheme, operatorAddress: opAddr, vaultEpoch: null,
+            };
+            this.store.insertCowOrder(orphan);
+            if (open) {
+              orphanOrders.push(remote);
+            } else {
+              await this.applyRemoteCowOrderState(orphan, remote, signal);
             }
           }
           if (epoch !== this.walletEpoch) return;
           if (orphanOrders.length > 0) {
             const orphanUids = orphanOrders.map(o => o.uid);
             if (mode === 'vault') {
-              const nowMs = this.now();
-              for (const remote of orphanOrders) {
-                const isBuy = remote.sellToken === USDC_LOWER;
-                const sellNum = scaleBigInt(BigInt(remote.sellAmount), isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
-                const buyNum = scaleBigInt(BigInt(remote.buyAmount), isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
-                const limitPrice = isBuy
-                  ? (buyNum > 0 ? sellNum / buyNum : 0)
-                  : (sellNum > 0 ? buyNum / sellNum : 0);
-                this.store.insertCowOrder({
-                  orderUid: remote.uid.toLowerCase(),
-                  mode: 'live',
-                  side: isBuy ? 'buy_apx' : 'sell_apx',
-                  tierIndex: null,
-                  positionId: null,
-                  owner: tradeAddr,
-                  sellToken: remote.sellToken.toLowerCase(),
-                  buyToken: remote.buyToken.toLowerCase(),
-                  sellAmountRaw: remote.sellAmount,
-                  buyAmountRaw: remote.buyAmount,
-                  executedSellRaw: remote.executedSellAmount,
-                  executedBuyRaw: remote.executedBuyAmount,
-                  accountedApxRaw: '0',
-                  limitPriceUsd: Math.round(limitPrice * 1e6) / 1e6,
-                  anchorCrAtCreate: 0,
-                  discountPct: null,
-                  validTo: remote.validTo,
-                  status: 'canceling',
-                  createdAt: nowMs,
-                  updatedAt: nowMs,
-                  cancelRequestedAt: null,
-                  error: '冷启动发现 Vault 远端孤儿 CoW 挂单，发起链上作废',
-                  walletMode: 'vault',
-                  vaultAddress: vaultAddr,
-                  signingScheme: 'eip1271',
-                  operatorAddress: opAddr,
-                  vaultEpoch: null,
-                });
-              }
               const action: VaultOperatorTxAction = orphanUids.length <= VAULT_MAX_INVALIDATE_BATCH
                 ? { kind: 'invalidate_orders', orderUids: orphanUids.map(u => u.toLowerCase()) }
                 : { kind: 'bump_epoch' };
@@ -1707,8 +1633,16 @@ export class ApyxExecEngine {
               }
               this.log(`冷启动已发出 Vault 链上作废交易（${action.kind}），覆盖 ${orphanUids.length} 笔远端孤儿挂单`);
             } else {
-              const signed = signCowCancellations(orphanUids, walletOperatorPrivateKey(walletSnap));
-              await this.cow.cancelOrders(signed.payload, signal);
+              for (let i = 0; i < orphanUids.length; i += COW_MAX_BATCH_CANCEL) {
+                const batch = orphanUids.slice(i, i + COW_MAX_BATCH_CANCEL);
+                const signed = signCowCancellations(batch, walletOperatorPrivateKey(walletSnap));
+                await this.cow.cancelOrders(signed.payload, signal);
+                if (epoch !== this.walletEpoch) return;
+                for (const uid of batch) {
+                  const cur = this.store.getCowOrder(uid);
+                  if (cur?.status === 'canceling') this.store.updateCowOrder({ ...cur, cancelRequestedAt: this.now(), updatedAt: this.now() });
+                }
+              }
               if (epoch !== this.walletEpoch) return;
               this.log(`冷启动自动撤销 ${orphanUids.length} 笔远端孤儿 CoW 挂单`);
             }
@@ -1858,8 +1792,8 @@ export class ApyxExecEngine {
             for (const uid of uids) {
               if (signal.aborted) break;
               const local = this.store.getCowOrder(uid);
-              if (!local || ['filled', 'canceled', 'expired', 'rejected'].includes(local.status)) continue;
-              const filled = await readOnchainCowFilledAmount(rpc, uid);
+              if (!local || !isTrackingCowStatus(local.status)) continue;
+              const filled = await this.readCowFill(local, signal);
               if (filled === COW_INVALIDATED_FILLED_AMOUNT) {
                 this.store.updateCowOrder({
                   ...local,
@@ -1870,23 +1804,10 @@ export class ApyxExecEngine {
                 });
               } else if (filled > 0n) {
                 const remote = await this.cow.getOrder(uid, signal).catch(() => null);
-                if (remote && BigInt(remote.executedSellAmount) > 0n && BigInt(remote.executedBuyAmount) > 0n) {
-                  await this.applyRemoteCowOrderState(local, remote, signal);
+                if (remote) {
+                  await this.applyRemoteCowOrderState(local, remote, signal, filled);
                 } else {
-                  const msg = `链上作废核查发现 CoW 单 ${uid.slice(0, 12)} 实际已先成交（filledAmount=${filled.toString()}），请人工核对钱包与对冲`;
-                  const remoteSell = remote ? BigInt(remote.executedSellAmount) : 0n;
-                  const remoteBuy = remote ? BigInt(remote.executedBuyAmount) : 0n;
-                  this.store.recordOnchainLateFillAttention({
-                    orderUid: uid,
-                    filledAmountRaw: filled,
-                    executedSellRaw: remoteSell > filled ? remoteSell : filled,
-                    ...(remoteBuy > 0n ? { executedBuyRaw: remoteBuy } : {}),
-                    positionId: randomUUID(),
-                    hedgeRatio: this.configState.config.hedgeRatio,
-                    reason: msg,
-                    now: nowMs,
-                  });
-                  await this.triggerHalt(msg);
+                  await this.markCowAttention(local, `链上作废时发现先成交（filledAmount=${filled}），CoW 明细暂不可用`);
                 }
               } else {
                 this.store.updateCowOrder({
@@ -2274,13 +2195,14 @@ export class ApyxExecEngine {
       } catch (error) {
         if (signal.aborted) break;
         this.consecutiveCowErrors++;
+        this.notePendingCowOrder(order, sanitizeExecError(error));
         this.log(`查询 CoW 订单 ${order.orderUid.slice(0, 12)} 失败：${sanitizeExecError(error)}`);
         if (this.consecutiveCowErrors >= MAX_CONSECUTIVE_COW_ERRORS && this.status === 'running' && this.mode === 'live') {
           await this.triggerHalt(`CoW OrderBook API 连续异常 ${this.consecutiveCowErrors} 次：${sanitizeExecError(error)}`);
         }
         // 已过期超 60s 时，即使 CoW API 挂掉也走主网 RPC 链上核查
         if (nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) {
-          await this.reconcileUnknownExpiredOnchain(order, signal);
+          await this.reconcileUnknownExpiredOnchain(order, signal, sanitizeExecError(error));
         }
       }
     }
@@ -2303,75 +2225,109 @@ export class ApyxExecEngine {
     }
     const curveSell = snap.curves.apxUsdc.spotSellPrice;
     const curveBuy = snap.curves.apxUsdc.spotBuyPrice;
-    if (order.side === 'buy_apx' && curveSell !== null && curveSell <= order.limitPriceUsd) {
-      const claim = this.store.claimBuyFillAndOpenPosition({
-        orderUid: order.orderUid,
-        executedSellRaw: order.sellAmountRaw,
-        executedBuyRaw: order.buyAmountRaw,
-        nextStatus: 'filled',
-        updatedAt: nowMs,
-        positionId: randomUUID(),
-        hedgeRatio: this.configState.config.hedgeRatio,
-      });
-      if (claim && claim.newlyFilled && claim.position) {
-        await this.hedgeOpenedPosition(claim.order, claim.position, claim.deltaApxRaw, claim.deltaUsdcRaw, signal);
-      }
-    } else if (order.side === 'sell_apx' && curveBuy !== null && curveBuy >= order.limitPriceUsd) {
-      const claim = this.store.claimSellFillAndRecordExit({
-        orderUid: order.orderUid,
-        executedSellRaw: order.sellAmountRaw,
-        executedBuyRaw: order.buyAmountRaw,
-        nextStatus: 'filled',
-        updatedAt: nowMs,
-      });
-      if (claim && claim.newlyFilled && claim.position) {
-        await this.unwindAfterSellFill(claim.position, claim.deltaApxRaw, signal);
-      }
+    if ((order.side === 'buy_apx' && curveSell !== null && curveSell <= order.limitPriceUsd)
+        || (order.side === 'sell_apx' && curveBuy !== null && curveBuy >= order.limitPriceUsd)) {
+      await this.accountCowFill(order, order.sellAmountRaw, order.buyAmountRaw, signal);
     }
+  }
+
+  private async accountCowFill(order: ApyxCowOrderRecord, sold: string, bought: string, signal: AbortSignal): Promise<void> {
+    const params = { orderUid: order.orderUid, executedSellRaw: sold, executedBuyRaw: bought, updatedAt: this.now() };
+    let claim;
+    try {
+      claim = order.side === 'buy_apx'
+        ? this.store.claimBuyFillAndOpenPosition({ ...params, positionId: randomUUID(), hedgeRatio: this.configState.config.hedgeRatio })
+        : this.store.claimSellFillAndRecordExit(params);
+    } catch (error) {
+      await this.markCowAttention(order, `认领 CoW 成交失败：${sanitizeExecError(error)}（卖出 ${sold}，买入 ${bought}）`);
+      return;
+    }
+    if (!claim) return;
+    if (order.side === 'buy_apx') {
+      await this.hedgeOpenedPosition(claim.order, claim.position, claim.deltaApxRaw, claim.deltaUsdcRaw, signal);
+    } else {
+      await this.unwindAfterSellFill(claim.position, claim.deltaApxRaw, signal);
+    }
+  }
+
+  private async markCowAttention(order: ApyxCowOrderRecord, detail: string, fill?: { sold: bigint; bought: bigint }): Promise<void> {
+    const reason = `CoW 单 ${order.orderUid.slice(0, 12)} 待人工核对：${detail}。请核对钱包收付与 STRC 对冲`;
+    if (this.store.recordCowFillAttention({
+      orderUid: order.orderUid, previousStatus: order.status, fill, reason, positionId: randomUUID(),
+      hedgeRatio: this.configState.config.hedgeRatio, now: this.now(),
+    })) await this.triggerHalt(reason);
+  }
+
+  private readCowFill(order: ApyxCowOrderRecord, signal: AbortSignal, atExpiry = false): Promise<bigint> {
+    const uid = unpackCowOrderUid(order.orderUid);
+    if (uid.owner !== order.owner.toLowerCase() || uid.validTo !== order.validTo) throw new Error('本地 CoW 交易主体或有效期与 UID 不一致');
+    if (!this.wallet) throw new Error('未配置用于核对 CoW 成交的主网 RPC');
+    return readOnchainCowFilledAmount(this.makeRpc(resolveWalletRpcUrl(this.wallet), signal), order.orderUid, atExpiry);
   }
 
   private async applyRemoteCowOrderState(
     local: ApyxCowOrderRecord,
     remote: CowRemoteOrder,
     signal: AbortSignal,
+    chainFilled?: bigint,
   ): Promise<void> {
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
-    const execSell = BigInt(remote.executedSellAmount);
-    const execBuy = BigInt(remote.executedBuyAmount);
-
-    // 防止异常 CoW API 响应返回 status='fulfilled' 却给 0 成交量导致静默放弃追踪
-    if (remote.status === 'fulfilled' && (execSell <= 0n || execBuy <= 0n)) {
-      this.log(`CoW 订单 ${local.orderUid.slice(0, 12)} 远端状态 fulfilled 但成交量为 0，按读异常处理并保持追踪`);
+    const afterGrace = nowSec >= local.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
+    const tracking = isTrackingCowStatus(local.status);
+    if (local.status === 'attention' || (!tracking && !hasReportedCowFill(remote))) return;
+    const sold = BigInt(remote.executedSellAmount);
+    const bought = BigInt(remote.executedBuyAmount);
+    // 已完成的相同收付无需再查询历史链状态；旧版导入的孤儿单可能把实际成交量存为了委托量。
+    if (local.status === 'filled' && sold === BigInt(local.executedSellRaw) && bought === BigInt(local.executedBuyRaw)
+        && BigInt(local.accountedApxRaw) === (local.side === 'buy_apx' ? bought : sold)) return;
+    try {
+      verifyApyxCowOrder(remote, local.owner, local.walletMode === 'vault' ? 'eip1271' : 'eip712', local);
+      verifyApyxCowExecution(remote);
+    } catch (error) {
+      const reason = sanitizeExecError(error);
+      if (chainFilled !== undefined && chainFilled > 0n && chainFilled !== COW_INVALIDATED_FILLED_AMOUNT) {
+        await this.markCowAttention(local, `${reason}，链上 filledAmount=${chainFilled}`);
+      } else if (afterGrace || !tracking) {
+        await this.reconcileUnknownExpiredOnchain(local, signal, reason);
+      } else {
+        this.notePendingCowOrder(local, reason);
+      }
       return;
     }
 
-    if (remote.status === 'fulfilled' || (execSell > 0n && execBuy > 0n)) {
-      if (local.side === 'buy_apx') {
-        const claim = this.store.claimBuyFillAndOpenPosition({
-          orderUid: local.orderUid,
-          executedSellRaw: remote.executedSellAmount,
-          executedBuyRaw: remote.executedBuyAmount,
-          nextStatus: 'filled',
-          updatedAt: nowMs,
-          positionId: randomUUID(),
-          hedgeRatio: this.configState.config.hedgeRatio,
-        });
-        if (claim && claim.newlyFilled && claim.position) {
-          await this.hedgeOpenedPosition(claim.order, claim.position, claim.deltaApxRaw, claim.deltaUsdcRaw, signal);
-        }
-      } else {
-        const claim = this.store.claimSellFillAndRecordExit({
-          orderUid: local.orderUid,
-          executedSellRaw: remote.executedSellAmount,
-          executedBuyRaw: remote.executedBuyAmount,
-          nextStatus: 'filled',
-          updatedAt: nowMs,
-        });
-        if (claim && claim.newlyFilled && claim.position) {
-          await this.unwindAfterSellFill(claim.position, claim.deltaApxRaw, signal);
-        }
+    if (remote.status === 'fulfilled') {
+      let filled: bigint;
+      try {
+        filled = chainFilled ?? await this.readCowFill(local, signal, afterGrace);
+      } catch (error) {
+        if (signal.aborted) return;
+        await this.handleCowReadFailure(local, `CoW 已报成交，结算合约核验失败：${sanitizeExecError(error)}`);
+        return;
       }
+      // RPC 在途时，另一条恢复路径可能已经记账、撤单或改变钱包。
+      const current = this.store.getCowOrder(local.orderUid);
+      if (!current || current.status === 'attention') return;
+      if (current.status === 'filled' && sold === BigInt(current.executedSellRaw) && bought === BigInt(current.executedBuyRaw)) return;
+      if (filled !== sold) {
+        const reason = `CoW 报全额成交，链上 filledAmount=${filled} 与签名卖量 ${sold} 不一致`;
+        if (afterGrace || !isTrackingCowStatus(current.status) || (filled > 0n && filled !== COW_INVALIDATED_FILLED_AMOUNT)) {
+          await this.markCowAttention(current, reason);
+        } else {
+          this.notePendingCowOrder(current, reason);
+        }
+        return;
+      }
+      const orphan = current.side === 'buy_apx' ? current.tierIndex === null : current.positionId === null;
+      if (!isTrackingCowStatus(current.status) || orphan || this.tradingAddress() !== current.owner.toLowerCase() || this.walletMode() !== current.walletMode) {
+        await this.markCowAttention(current, `链上确认卖出 ${sold}、订单簿报告买入 ${bought}，与本地终态、下单归属或当前钱包不一致`, { sold, bought });
+        return;
+      }
+      await this.accountCowFill(current, remote.executedSellAmount, remote.executedBuyAmount, signal);
+      return;
+    }
+    if (chainFilled !== undefined && chainFilled > 0n && chainFilled !== COW_INVALIDATED_FILLED_AMOUNT) {
+      await this.markCowAttention(local, `订单簿报告 ${remote.status} 未成交，链上 filledAmount=${chainFilled}`);
       return;
     }
 
@@ -2391,60 +2347,22 @@ export class ApyxExecEngine {
     }
 
     if (remote.status === 'cancelled') {
-      if (local.walletMode === 'vault') {
-        // Vault eip1271 订单严禁仅凭 CoW API cancelled + 30s 宽限直接释放档位，必须核实链上 filledAmount === 2^256-1 或等待 validTo+60s 结清
-        if (this.wallet) {
-          try {
-            const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
-            const filled = await readOnchainCowFilledAmount(rpc, local.orderUid);
-            if (filled === COW_INVALIDATED_FILLED_AMOUNT) {
-              this.store.updateCowOrder({
-                ...local,
-                status: 'canceled',
-                cancelRequestedAt: local.cancelRequestedAt ?? nowMs,
-                updatedAt: nowMs,
-                error: null,
-              });
-              return;
-            }
-            if (filled > 0n) {
-              const msg = `CoW API 返回 cancelled 但链上 GPv2Settlement.filledAmount 证实 Vault 订单 ${local.orderUid.slice(0, 12)} 实际已成交（filledAmount=${filled.toString()}），请人工核对钱包与对冲`;
-              this.store.recordOnchainLateFillAttention({
-                orderUid: local.orderUid,
-                filledAmountRaw: filled,
-                executedSellRaw: execSell > filled ? execSell : filled,
-                ...(execBuy > 0n ? { executedBuyRaw: execBuy } : {}),
-                positionId: randomUUID(),
-                hedgeRatio: this.configState.config.hedgeRatio,
-                reason: msg,
-                now: nowMs,
-              });
-              await this.triggerHalt(msg);
-              return;
-            }
-          } catch (err) {
-            this.log(`核验 Vault cancelled 订单 ${local.orderUid.slice(0, 12)} 链上 filledAmount 失败：${sanitizeExecError(err)}`);
-          }
-        }
-        this.store.updateCowOrder({
-          ...local,
-          status: 'canceling',
-          cancelRequestedAt: local.cancelRequestedAt,
-          updatedAt: nowMs,
-          error: local.error ?? 'CoW 返回 cancelled，等待链上 invalidate 或 validTo+60s 核清',
-        });
-        return;
-      }
-
-      // EOA 模式严守 30s 结算保护窗：禁止用 nowSec >= validTo 缩短；若尚未记录撤单时间则从首次观测到 cancelled 起算
       const cancelAt = local.cancelRequestedAt ?? nowMs;
-      const graceElapsed = local.cancelRequestedAt !== null && (nowMs - cancelAt >= this.cancelGraceMs);
-      this.store.updateCowOrder({
-        ...local,
-        status: graceElapsed ? 'canceled' : 'canceling',
-        cancelRequestedAt: cancelAt,
-        updatedAt: nowMs,
-      });
+      const eoaGraceElapsed = local.walletMode === 'eoa' && nowMs - cancelAt >= this.cancelGraceMs;
+      if (local.walletMode === 'vault' || eoaGraceElapsed) {
+        const filled = await this.readCowFill(local, signal);
+        if (filled === COW_INVALIDATED_FILLED_AMOUNT || (eoaGraceElapsed && filled === 0n)) {
+          this.store.updateCowOrder({ ...local, status: 'canceled', cancelRequestedAt: cancelAt, updatedAt: nowMs, error: null });
+          return;
+        }
+        if (filled > 0n) {
+          await this.markCowAttention(local, `订单簿报告 cancelled，链上 filledAmount=${filled}`);
+          return;
+        }
+      }
+      this.store.updateCowOrder({ ...local, status: 'canceling', updatedAt: nowMs,
+        cancelRequestedAt: local.walletMode === 'vault' ? local.cancelRequestedAt : cancelAt,
+        error: local.walletMode === 'vault' ? '等待链上作废或到期后核验' : '等待撤单保护窗结束后核验' });
       return;
     }
 
@@ -2460,39 +2378,47 @@ export class ApyxExecEngine {
           await this.cancelOrderBatch([local], local.error ?? '远端仍挂单，自动重发 CoW 撤单', signal);
         }
       } else if (local.status !== 'open') {
-        this.store.updateCowOrder({ ...local, status: 'open', updatedAt: nowMs });
+        this.store.updateCowOrder({ ...local, status: 'open', updatedAt: nowMs, error: null });
       }
     }
   }
 
-  private async reconcileUnknownExpiredOnchain(order: ApyxCowOrderRecord, signal: AbortSignal): Promise<void> {
-    if (!this.wallet) return;
-    const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+  private notePendingCowOrder(order: ApyxCowOrderRecord, reason: string): void {
+    const current = this.store.getCowOrder(order.orderUid);
+    if (!current || !isTrackingCowStatus(current.status)) return;
+    this.store.updateCowOrder({ ...current, status: current.status === 'canceling' ? 'canceling' : 'unknown',
+      updatedAt: this.now(), error: reason });
+  }
+
+  private async handleCowReadFailure(order: ApyxCowOrderRecord, reason: string): Promise<void> {
+    const retryUntil = (order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC + COW_EXPIRY_RPC_RETRY_SEC) * 1000;
+    if (isTrackingCowStatus(order.status) && this.now() < retryUntil) {
+      this.notePendingCowOrder(order, reason);
+    } else {
+      await this.markCowAttention(order, reason);
+    }
+  }
+
+  private async reconcileUnknownExpiredOnchain(
+    order: ApyxCowOrderRecord, signal: AbortSignal, reason = '订单簿未提供可核实的成交明细',
+  ): Promise<void> {
+    const afterGrace = Math.floor(this.now() / 1000) >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
+    let filled: bigint;
     try {
-      const filled = await readOnchainCowFilledAmount(rpc, order.orderUid);
-      if (filled === 0n || filled === COW_INVALIDATED_FILLED_AMOUNT) {
-        this.store.updateCowOrder({
-          ...order,
-          status: filled === COW_INVALIDATED_FILLED_AMOUNT ? 'canceled' : 'expired',
-          updatedAt: this.now(),
-          error: null,
-        });
-      } else {
-        // 链上证实有成交但 CoW API 未回报明细：单事务落盘 filled + attention 持仓，强制人工核实归档前禁重启实盘
-        const msg = `链上核查证实已过期 CoW 单 ${order.orderUid.slice(0, 12)} 实际已成交（filledAmount=${filled.toString()}），但 CoW API 未返回明细，请人工核对钱包与对冲`;
-        this.store.recordOnchainLateFillAttention({
-          orderUid: order.orderUid,
-          filledAmountRaw: filled,
-          executedSellRaw: filled,
-          positionId: randomUUID(),
-          hedgeRatio: this.configState.config.hedgeRatio,
-          reason: msg,
-          now: this.now(),
-        });
-        await this.triggerHalt(msg);
-      }
+      filled = await this.readCowFill(order, signal, afterGrace);
     } catch (error) {
-      this.log(`链上核查已过期 CoW 单 ${order.orderUid.slice(0, 12)} 失败：${sanitizeExecError(error)}`);
+      if (!signal.aborted) await this.handleCowReadFailure(order, `${reason}，链上核验失败：${sanitizeExecError(error)}`);
+      return;
+    }
+    const current = this.store.getCowOrder(order.orderUid);
+    if (!current || (current.status !== order.status && !isTrackingCowStatus(current.status))) return;
+    if (filled > 0n && filled !== COW_INVALIDATED_FILLED_AMOUNT) {
+      await this.markCowAttention(current, `${reason}，链上 filledAmount=${filled}，实际买入量待核`);
+    } else if (isTrackingCowStatus(current.status) && (afterGrace || filled === COW_INVALIDATED_FILLED_AMOUNT)) {
+      this.store.updateCowOrder({ ...current, status: filled === COW_INVALIDATED_FILLED_AMOUNT ? 'canceled' : 'expired',
+        updatedAt: this.now(), error: null });
+    } else if (!isTrackingCowStatus(current.status) && current.status !== 'attention') {
+      await this.markCowAttention(current, `本地终态与新回报不一致，${reason}，链上 filledAmount=${filled}`);
     }
   }
 
@@ -2510,7 +2436,7 @@ export class ApyxExecEngine {
 
     const hedgeRes = await this.hedger.hedgePosition(pos.id, cfg, signal);
     const updated = this.store.getPosition(pos.id);
-    if (hedgeRes.ok && updated && updated.status !== 'attention') {
+    if (hedgeRes.ok && updated?.status === 'hedging') {
       this.store.updatePosition({ ...updated, status: 'hedged', updatedAt: this.now() });
       this.onAlert?.(
         'apyx-progress',

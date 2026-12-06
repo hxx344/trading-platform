@@ -535,20 +535,21 @@ test('增量刷新回看两小时；保存参数中止在途读取时不记成�
 
 test('模拟盘里有持仓的账户不能换场所；一条有持仓的腿读不到资金费时这个标的保持不动', async t => {
   let broken = false;
-  const { engine, until, advance } = harness(t, { fail: venue => broken && venue === 'lighter' });
+  const { engine, until, advance, store } = harness(t, { fail: venue => broken && venue === 'lighter' });
   engine.views.settings(settingsFor());
   await until(() => engine.views.state().round !== null);
-  const first = engine.views.state().round!;
+  const first = engine.views.state().round!, original = store.book();
   const swapped = settingsFor();
   swapped.accounts = swapped.accounts.map(account => account.id === 'lighter-1' ? { ...account, venue: 'hyperliquid' as const } : account);
   assert.throws(() => engine.views.settings(swapped), (error: unknown) => error instanceof FundingBookError && error.code === 'account_in_use');
 
   broken = true;
   advance(7 * HOUR);
-  await until(() => engine.views.state().round!.id > first.id, 80);
-  const state = engine.views.state(), round = state.round!;
+  await oneTick(engine);
+  const state = engine.views.state();
   assert.match(state.legs.find(leg => leg.venue === 'lighter' && leg.base === 'BTC')!.note ?? '', /过期/);
-  assert.deepEqual(round.steps.filter(step => step.kind === 'order'), [], '数据过期不该把仓位平掉');
+  assert.equal(state.round, null); assert.equal(state.rounds[0]!.id, first.id);
+  assert.deepEqual(store.book(), original, '到期费用未知时保留原仓、现金和游标');
   assert.ok(state.book!.accounts.find(account => account.id === 'lighter-1')!.positions.some(position => position.base === 'BTC' && position.qty < 0));
 });
 
@@ -657,6 +658,8 @@ for (const paperAuto of [true, false]) test(`损坏账本在 paperAuto=${paperAu
       ['{"PRIVATE_MARKER"', 'JSON 损坏'], ['null', '结构'], [JSON.stringify({ ...original, PRIVATE_MARKER: 2 }), '不支持'],
       [badAcct({ ...first, positions: [] }), '结构'], [badAcct({ ...first, fees: -1 }), '结构'],
       [badAcct({ ...first, positions: { BTC: { ...first.positions.BTC, entry: 0 } } }), '结构'],
+      [badAcct({ ...first, positions: { BTC: { ...first.positions.BTC, fundingAt: { toString: null, valueOf: null } } } }), '结构'],
+      [badAcct({ ...first, positions: { BTC: { ...first.positions.BTC, contract: { ...first.positions.BTC.contract, openedAt: START + DAY } } } }), '结构'],
       [badAcct({ ...first, positions: { BTC: { ...first.positions.BTC, PRIVATE_MARKER: true } } }), '不支持'],
     ] as const;
     for (const [raw, reason] of cases) {
@@ -838,11 +841,16 @@ test('同场所的两账户持有不同 BTC 合约，按各自原合约估值、
       const row = initialQuotes().find(q => q.exchange === exchange && (q.symbol === symbol || (q.base === 'BTC' && symbol.startsWith('BTC-PERP-'))));
       return row ? { identity: perpetualPriceIdentity({ ...row, symbol }), base: row.base, fundingIntervalHours: row.fundingIntervalHours, listedAt: null } : null;
     };
+    for (const symbol of ['BTC-PERP-A', 'BTC-PERP-B']) {
+      const { identity } = source.contract('bybit', symbol)!;
+      f.db.prepare('INSERT INTO history_contracts(leg,identity,since,seen) VALUES (?,?,?,?)').run('bybit:' + symbol, identity, 0, START - DAY);
+    }
     source.funding = async (venue, symbol, range, signal) => {
       if (!symbol.startsWith('BTC-PERP-')) return originalFunding(venue, symbol, range, signal);
       requested.add(symbol);
-      const time = START - HOUR;
-      return range.from <= time && range.to >= time ? [{ time, rate: symbol.endsWith('-A') ? 0.01 : 0.02 }] : [];
+      const anchor = START - HOUR, step = 8 * HOUR, rows = [];
+      for (let time = anchor + Math.ceil((range.from - anchor) / step) * step; time <= range.to; time += step) rows.push({ time, rate: symbol.endsWith('-A') ? 0.01 : 0.02 });
+      return rows;
     };
     const engine = f.restart();
     engine.views.plan(); await oneTick(engine);
@@ -976,6 +984,220 @@ test('兼容的无版本旧账本及只缺 paperAuto 的旧参数正常继续，
     engine.views.plan(); await oneTick(engine);
     assert.ok(engine.views.state().round!.id > f.saved.round!.id);
     assert.equal(f.db.prepare("SELECT json FROM state WHERE key='settings'").get()!.json, raw);
+  } finally { f.close(); }
+});
+
+test('已有完整查询进度的旧库重新核对九日窗口中间的一笔，迟到后恢复 1.44% 年化', async t => {
+  const h = harness(t), read = h.market.source.funding, due = Math.floor(START / DAY) * DAY - 4 * DAY + 8 * HOUR;
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], paperAuto: false }));
+  await oneTick(h.engine);
+  h.engine.quiesce(); h.store.close();
+  const db = new DatabaseSync(h.file);
+  try {
+    if (db.prepare("SELECT 1 FROM pragma_table_info('history_contracts') WHERE name='listed_at'").get()) db.exec('ALTER TABLE history_contracts DROP COLUMN listed_at');
+    db.prepare("DELETE FROM funding WHERE leg='bybit:BTCUSDT' AND time=?").run(due);
+  } finally { db.close(); }
+  let late = true;
+  h.market.source.funding = async (...args) => (await read(...args)).filter(row => !late || args[0] !== 'bybit' || row.time !== due);
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => h.market.source, now: h.now });
+    await oneTick(engine);
+    const leg = () => engine.views.state().legs.find(row => row.venue === 'bybit')!;
+    assert.equal(store.fundingRange('bybit:BTCUSDT', due - 8 * HOUR, due + 8 * HOUR).length, 2);
+    assert.equal(leg().shortApr, null); assert.equal(store.gapEnd('bybit:BTCUSDT', due - 1), due);
+    late = false; h.advance(6 * 60_000); await oneTick(engine);
+    assert.ok(Math.abs(leg().shortApr! - 0.0144) < 1e-12); assert.equal(store.gapEnd('bybit:BTCUSDT', due - 1), null);
+  } finally { store.close(); }
+});
+
+for (const days of [3, 8, 102]) test(`13 点缺行而 14 点已入库，暂停 ${days} 天并重启后按旧仓逐笔结息一次`, async t => {
+  const h = harness(t), market = h.market.source, read = market.funding, due = Math.floor(START / HOUR) * HOUR + HOUR;
+  const settings = settingsFor({ bases: ['BTC'], shortDays: 3, longDays: 7, volDays: 7 });
+  let late = true, repairs = 0;
+  market.funding = async (...args) => {
+    const rows = await read(...args);
+    if (args[0] === 'lighter' && args[1] === 'BTC' && args[2].from <= due && args[2].to >= due) {
+      if (late) return rows.filter(row => row.time !== due);
+      repairs++;
+    }
+    return rows;
+  };
+  h.engine.views.settings(settings); await oneTick(h.engine);
+  const before = h.engine.views.state(), original = h.store.book();
+  const qty = before.book!.accounts.find(row => row.id === 'lighter-1')!.positions[0]!.qty;
+  const elapsedHours = days === 3 ? 4 : 2; // 13 点分别落在两小时重叠区之前和之内。
+  h.advance(elapsedHours * HOUR); await oneTick(h.engine);
+  assert.equal(h.store.fundingRange('lighter:BTC', due, due + HOUR)[0]!.time, due + HOUR);
+  assert.match(h.engine.views.state().roundError ?? '', /结算区间待回补/);
+  assert.deepEqual(h.store.book(), original);
+  h.engine.views.settings({ ...settings, enabled: false, paperAuto: false });
+  h.advance(days * DAY); await oneTick(h.engine);
+  h.engine.quiesce(); h.store.close();
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    engine.views.settings({ ...settings, paperAuto: false });
+    await oneTick(engine);
+    assert.equal(engine.views.state().round, null); assert.deepEqual(store.book(), original);
+    assert.ok(store.fundingRange('lighter:BTC', due, due + HOUR).length, '保留老仓未入账的实收记录');
+    late = false; h.advance(6 * 60_000); await oneTick(engine);
+    const resumed = engine.views.state();
+    assert.ok(repairs > 0 && resumed.round && resumed.round.id > before.round!.id, resumed.roundError ?? '需要正常回补老仓');
+    const paid = resumed.book!.accounts.find(row => row.id === 'lighter-1')!.funding;
+    const unit = -qty * PRICE.BTC! * APR.lighter!.BTC! / 8760;
+    assert.ok(Math.abs(paid - (days * 24 + elapsedHours) * unit) < 1e-8, `实记 ${paid}，每次 ${unit}`);
+    engine.views.plan(); await oneTick(engine);
+    assert.equal(engine.views.state().book!.accounts.find(row => row.id === 'lighter-1')!.funding, paid);
+  } finally { store.close(); }
+});
+
+test('历史读错且尚无缺口行时移出 BTC，补齐两笔之前不平仓或收取平仓费', async t => {
+  let broken = false;
+  const h = harness(t, { fail: venue => broken && venue === 'lighter' });
+  const settings = settingsFor({ bases: ['BTC'] });
+  h.engine.views.settings(settings); await oneTick(h.engine);
+  const initial = h.engine.views.state(), original = h.store.book();
+  const held = initial.book!.accounts.find(row => row.id === 'lighter-1')!.positions[0]!;
+  broken = true; h.advance(2 * HOUR); h.engine.views.settings({ ...settings, bases: ['ETH'] }); await oneTick(h.engine);
+  const failed = h.engine.views.state();
+  assert.equal(h.store.gapEnd('lighter:BTC', START), null);
+  assert.deepEqual(failed.book, initial.book);
+  assert.match(failed.roundError ?? '', /持仓 lighter:BTC.*场所没有应答/);
+  assert.deepEqual(failed.rounds, initial.rounds); assert.deepEqual(h.store.book(), original);
+  broken = false; h.advance(5 * 60_000); await oneTick(h.engine);
+  const complete = h.engine.views.state(), account = complete.book!.accounts.find(row => row.id === 'lighter-1')!;
+  assert.ok(complete.round!.steps.some(row => row.account === account.id && row.base === 'BTC' && row.close));
+  assert.ok(!account.positions.some(row => row.base === 'BTC'));
+  assert.ok(Math.abs(account.funding - (-held.qty * held.price! * 2 * APR.lighter!.BTC! / 8760)) < 1e-10);
+});
+
+test('回滚期间仅 Bybit 写入匿名资金费，重开只清该序列并保留 Lighter 持仓的旧缺口', async t => {
+  const h = harness(t), due = Math.floor(START / HOUR) * HOUR + HOUR, read = h.market.source.funding;
+  const quotes = h.market.source.quotes;
+  h.market.source.quotes = () => quotes().map(q => ({ ...q, nextFundingAt: (Math.floor(h.now() / interval(q.exchange)) + 1) * interval(q.exchange) }));
+  h.engine.views.settings(settingsFor({ bases: ['BTC'] })); await oneTick(h.engine);
+  let late = true;
+  h.market.source.funding = async (...args) => (await read(...args)).filter(row => args[0] !== 'lighter' || row.time !== due || !late);
+  h.advance(2 * HOUR); await oneTick(h.engine);
+  const original = h.store.book(), clean = h.store.funding('lighter:BTC', 0), prices = h.store.prices('BTC', 0);
+  h.engine.quiesce(); h.store.close();
+  const db = new DatabaseSync(h.file);
+  try {
+    db.exec("UPDATE funding SET rate=9 WHERE leg='bybit:BTCUSDT'; INSERT INTO coverage(key,retry_at) VALUES ('funding:bybit:BTCUSDT',0)");
+  } finally { db.close(); }
+  const store = openFundingBookStore(h.file);
+  try {
+    assert.equal(store.gapEnd('lighter:BTC', START), due);
+    assert.deepEqual(store.funding('lighter:BTC', 0), clean); assert.deepEqual(store.prices('BTC', 0), prices);
+    assert.deepEqual(store.funding('bybit:BTCUSDT', 0), []);
+    const engine = createFundingBookEngine({ store, source: () => h.market.source, now: h.now });
+    await oneTick(engine);
+    assert.equal(engine.views.state().round, null); assert.deepEqual(store.book(), original);
+    late = false; h.advance(6 * 60_000); await oneTick(engine);
+    assert.ok(engine.views.state().round, engine.views.state().roundError ?? '应恢复规划'); assert.equal(store.gapEnd('lighter:BTC', START), null);
+    assert.ok(store.funding('bybit:BTCUSDT', 0).every(row => row.rate !== 9));
+  } finally { store.close(); }
+});
+
+test('旧版只重写 BTC 小时价时，保留绑定同一 Bybit 合约的资金费和其他标的小时价', async t => {
+  const h = harness(t);
+  h.engine.views.settings(settingsFor()); await oneTick(h.engine);
+  const funding = h.store.funding('bybit:BTCUSDT', 0), eth = h.store.prices('ETH', 0), original = h.store.book();
+  h.engine.quiesce(); h.store.close();
+  const db = new DatabaseSync(h.file);
+  try { db.exec("UPDATE prices SET close=9 WHERE base='BTC'; INSERT INTO coverage(key,retry_at) VALUES ('price:BTC:bybit:BTCUSDT',0)"); }
+  finally { db.close(); }
+  const store = openFundingBookStore(h.file);
+  try {
+    assert.deepEqual(store.prices('BTC', 0), []);
+    assert.deepEqual(store.prices('ETH', 0), eth); assert.deepEqual(store.funding('bybit:BTCUSDT', 0), funding);
+    const engine = createFundingBookEngine({ store, source: () => h.market.source, now: h.now });
+    await oneTick(engine);
+    assert.equal(engine.views.state().round, null); assert.deepEqual(store.book(), original);
+  } finally { store.close(); }
+});
+
+test('同符号同倍率两个已知上市日隔离冷库，暂缺上市日仍沿用已确认代际', async t => {
+  const h = harness(t), market = h.market.source, quotes = market.quotes;
+  let listedAt: number | null = START - 200 * DAY;
+  market.quotes = () => quotes().map(q => ({ ...q, listedAt }));
+  h.engine.views.settings(settingsFor({ bases: ['BTC'], paperAuto: false })); await oneTick(h.engine);
+  assert.equal(h.store.prices('BTC', 0).length, 721); assert.equal(h.store.funding('bybit:BTCUSDT', 0).length, 90);
+  listedAt = null; h.advance(11 * 60_000); await oneTick(h.engine);
+  assert.equal(h.store.prices('BTC', 0).length, 721, '暂缺元数据不清空已有小时线');
+  h.engine.quiesce(); h.store.close();
+  listedAt = START - HOUR;
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    assert.deepEqual(engine.views.state().risk!.bases, []);
+    await oneTick(engine);
+    assert.deepEqual(store.prices('BTC', 0), []); assert.deepEqual(store.funding('bybit:BTCUSDT', 0), []);
+    assert.equal(store.contract('bybit:BTCUSDT')!.listedAt, listedAt);
+    const bound = h.now();
+    h.advance(8 * DAY); await oneTick(engine);
+    assert.ok(store.prices('BTC', 0).length >= 168 && store.prices('BTC', 0).every(row => row.time > bound));
+    assert.ok(store.funding('bybit:BTCUSDT', 0).length > 0 && store.funding('bybit:BTCUSDT', 0).every(row => row.time >= bound));
+  } finally { store.close(); }
+});
+
+test('Lighter 同名换 marketId 后旧仓跨重启保留，恢复原盘后才按原价平仓', async t => {
+  let marketId = 1;
+  const h = harness(t, { price: (venue, base) => venue === 'lighter' && marketId === 2 ? 90_000 : PRICE[base]! });
+  const market = h.market.source, quotes = market.quotes;
+  market.quotes = () => quotes().map(q => q.exchange === 'lighter' ? { ...q, marketId } : q);
+  const settings = settingsFor({ bases: ['BTC'] });
+  h.engine.views.settings(settings); await oneTick(h.engine);
+  const first = h.engine.views.state(), original = h.store.book(), prior = h.store.contract('lighter:BTC');
+  const assertUnpriced = (engine: FundingBookEngine) => {
+    const state = engine.views.state(), account = state.book!.accounts.find(a => a.id === 'lighter-1')!;
+    assert.equal(account.positions[0]!.price, null); assert.equal(account.positions[0]!.unrealized, null);
+    assert.equal(state.round, null); assert.equal(state.book!.equity, null);
+    assert.equal(account.fees, first.book!.accounts.find(a => a.id === account.id)!.fees);
+    assert.deepEqual(state.rounds, first.rounds);
+  };
+  marketId = 2; assertUnpriced(h.engine);
+  h.engine.views.settings({ ...settings, bases: ['ETH'] }); await oneTick(h.engine);
+  assertUnpriced(h.engine); assert.deepEqual(h.store.book(), original);
+  h.engine.quiesce(); h.store.close();
+  const store = openFundingBookStore(h.file);
+  try {
+    const engine = createFundingBookEngine({ store, source: () => market, now: h.now });
+    h.advance(DAY); await oneTick(engine);
+    assertUnpriced(engine); assert.deepEqual(store.book(), original);
+    assert.deepEqual(store.contract('lighter:BTC'), prior);
+    marketId = 1; engine.views.plan(); await oneTick(engine);
+    const closed = engine.views.state();
+    assert.equal(closed.roundError, null);
+    assert.ok(closed.round!.steps.some(step => step.account === 'lighter-1' && step.base === 'BTC' && step.close && step.price === 100_000));
+    assert.equal(closed.book!.accounts.find(a => a.id === 'lighter-1')!.realized, 0);
+  } finally { store.close(); }
+});
+
+test('旧账本只能继承游标之前的目录绑定，缺少身份的老仓跨多次启动仍保留原账', async t => {
+  const f = await persistedFixture(t);
+  try {
+    const raw = JSON.parse(String(f.db.prepare("SELECT json FROM state WHERE key='book'").get()!.json)) as PaperBook;
+    for (const account of Object.values(raw.accounts)) for (const position of Object.values(account.positions)) delete position.contract;
+    f.db.prepare("UPDATE state SET json=? WHERE key='book'").run(JSON.stringify(raw));
+    const leg = 'lighter:BTC', prior = f.db.prepare('SELECT * FROM history_contracts WHERE leg=?').get(leg)!;
+    f.db.prepare('DELETE FROM history_contracts WHERE leg=?').run(leg);
+    const saved = f.snapshot();
+    for (let i = 0; i < 2; i++) {
+      const engine = f.restart(); await oneTick(engine);
+      const state = engine.views.state();
+      assert.match(state.roundError ?? '', /原合约身份/); assert.equal(state.book!.equity, null);
+      assert.deepEqual(f.snapshot(), saved);
+      assert.equal(f.db.prepare('SELECT * FROM history_contracts WHERE leg=?').get(leg), undefined);
+      engine.quiesce();
+    }
+    f.db.prepare('INSERT INTO history_contracts(leg,identity,since,seen,listed_at) VALUES (?,?,?,?,?)')
+      .run(leg, prior.identity!, prior.since!, prior.seen!, prior.listed_at!);
+    const restored = f.restart(); await oneTick(restored);
+    assert.ok(restored.views.state().round!.id > f.saved.round!.id);
+    const book = JSON.parse(String(f.db.prepare("SELECT json FROM state WHERE key='book'").get()!.json)) as PaperBook;
+    assert.equal(book.accounts['lighter-1']!.positions.BTC!.contract!.identity, prior.identity);
   } finally { f.close(); }
 });
 

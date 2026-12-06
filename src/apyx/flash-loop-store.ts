@@ -13,6 +13,7 @@ import {
   type FlashLoopConfig,
   type FlashLoopMode,
   type FlashLoopRouterMode,
+  type FlashLoopRuntimeIntent,
   type FlashLoopSubmitMode,
 } from './flash-loop-types.ts';
 
@@ -596,11 +597,12 @@ export class ApyxFlashLoopStore {
       return { config: def, revision: 1, updatedAt: t };
     }
     const parsed = JSON.parse(row.config_json) as unknown;
-    // P0-4：兼容读取历史旧 fl_config 中的遗留 wsRpcUrl 字段，优雅剥离而非拒启
+    // 兼容读取历史旧 fl_config：平滑剥离遗留 wsRpcUrl 并将旧 direct 路由偏好归一化为 auto（不改库，保回滚无损）
     const sanitized = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (() => {
         const copy = { ...(parsed as Record<string, unknown>) };
         delete copy.wsRpcUrl;
+        if (copy.routerPreference === 'direct') copy.routerPreference = 'auto';
         return copy;
       })()
       : parsed;
@@ -638,6 +640,18 @@ export class ApyxFlashLoopStore {
     } else {
       this.stmts.setMeta.run(key, value);
     }
+  }
+
+  getRuntimeIntentRaw(): string | null {
+    return this.getMeta('runtime_intent');
+  }
+
+  saveRuntimeIntent(intent: FlashLoopRuntimeIntent): void {
+    this.setMeta('runtime_intent', JSON.stringify(intent));
+  }
+
+  clearRuntimeIntent(): void {
+    this.setMeta('runtime_intent', null);
   }
 
   // ---- Positions ----

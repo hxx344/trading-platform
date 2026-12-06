@@ -20,10 +20,13 @@ export interface ApyxServiceOptions extends Omit<ApyxFeedOptions, 'dir' | 'log' 
   otherWallets?: () => readonly string[];
   readLocalL205?: () => ReadonlyMap<string, string>;
   peerBusySymbols?: () => ReadonlySet<string>;
-  execOverrides?: Partial<Pick<ApyxExecEngineDeps, 'cowClient' | 'createRpcClient' | 'fetchImpl' | 'sleep' | 'cancelGraceMs'>>;
+  execOverrides?: Partial<Pick<
+    ApyxExecEngineDeps,
+    'cowClient' | 'createRpcClient' | 'fetchImpl' | 'sleep' | 'cancelGraceMs' | 'autoResumeMaxAttempts' | 'autoResumeMaxWaitMs' | 'autoResumeBackoffMs'
+  >>;
   flashLoopOverrides?: Partial<Pick<
     ApyxFlashLoopEngineDeps,
-    'createRpcClient' | 'fetchImpl' | 'sleep' | 'WebSocketImpl' | 'directQuote' | 'paraswapBaseUrl' | 'pendleBaseUrl' | 'getEthPriceUsd'
+    'createRpcClient' | 'fetchImpl' | 'sleep' | 'WebSocketImpl' | 'directQuote' | 'paraswapBaseUrl' | 'pendleBaseUrl' | 'getEthPriceUsd' | 'autoResumeMaxAttempts' | 'autoResumeMaxWaitMs' | 'autoResumeBackoffMs'
   >>;
 }
 

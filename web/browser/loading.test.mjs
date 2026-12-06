@@ -91,8 +91,13 @@ test('#68 生产构建分空/非空数据，三次冷开、一次暖开与 ident
     .filter(([, asset]) => asset.body.includes('revokeRelayerApprovals') && asset.body.includes('approveRelayer'));
   assert.ok(vaultChunks.length > 0, '发布包须包含冷钱包本地核验使用的通用金库意图编码分块');
   for (const [name] of vaultChunks) assert.ok(!requested.has(name), '配对首页不应下载金库本地核验分块 ' + name);
+  const flVaultChunks = jsAssets
+    .filter(([, asset]) => asset.body.includes('ownerWithdrawCollateral') && asset.body.includes('isRouterAllowed'));
+  assert.ok(flVaultChunks.length > 0, '发布包须包含循环贷冷钱包本地核验使用的意图编码分块');
+  for (const [name] of flVaultChunks) assert.ok(!requested.has(name), '配对首页不应下载循环贷金库本地核验分块 ' + name);
   for (const [name, asset] of jsAssets) {
     assert.ok(!asset.body.includes('ApyxCowVault'), '发布包不应包含旧合约标识 ApyxCowVault：' + name);
+    assert.ok(!asset.body.includes('ApyxFlashLoopVault'), '发布包不应包含旧合约标识 ApyxFlashLoopVault：' + name);
   }
   if (process.env.TP_WEB_BASELINE_REPORT) writeFileSync(process.env.TP_WEB_BASELINE_REPORT, JSON.stringify(report, null, 2) + '\n');
   t.diagnostic(JSON.stringify(report));

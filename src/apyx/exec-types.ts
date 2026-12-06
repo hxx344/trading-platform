@@ -711,3 +711,211 @@ export interface ApyxCommandRecord {
   responseJson: string;
   acceptedAt: number;
 }
+
+export type ApyxAutoResumeState = 'idle' | 'pending' | 'resumed' | 'blocked';
+
+export interface ApyxAutoResumeView {
+  state: ApyxAutoResumeState;
+  targetStatus: 'running' | 'paused' | null;
+  targetMode: 'observe' | 'live' | null;
+  message: string | null;
+  at: number | null;
+  attempts: number;
+  lastError: string | null;
+}
+
+export function idleAutoResumeView(): ApyxAutoResumeView {
+  return {
+    state: 'idle',
+    targetStatus: null,
+    targetMode: null,
+    message: null,
+    at: null,
+    attempts: 0,
+    lastError: null,
+  };
+}
+
+export interface ApyxExecWalletFingerprint {
+  mode: ApyxWalletMode;
+  tradingAddress: string;
+  operatorAddress: string;
+  vaultAddress: string | null;
+  expectedOwner: string | null;
+  expectedCodeHash: string | null;
+  domainName: string | null;
+  domainVersion: string | null;
+}
+
+export interface ApyxExecRuntimeIntent {
+  version: 1;
+  desiredStatus: 'running' | 'paused';
+  mode: ApyxExecMode;
+  configRevision: number;
+  walletFingerprint: ApyxExecWalletFingerprint | null;
+  binanceAccountKey: string | null;
+  updatedAt: number;
+}
+
+const ETH_ADDR_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
+const ETH_ZERO_ADDR_RE = /^0x0{40}$/i;
+const ETH_HASH_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
+const ZERO_CODE_HASH = '0x0000000000000000000000000000000000000000000000000000000000000000';
+const EMPTY_CODE_HASH = '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470';
+const EXEC_FP_ALLOWED_KEYS = new Set([
+  'mode',
+  'tradingAddress',
+  'operatorAddress',
+  'vaultAddress',
+  'expectedOwner',
+  'expectedCodeHash',
+  'domainName',
+  'domainVersion',
+]);
+
+function isNonZeroAddrHex(value: unknown): value is string {
+  return typeof value === 'string' && ETH_ADDR_HEX_RE.test(value) && !ETH_ZERO_ADDR_RE.test(value);
+}
+
+function isValidCodeHashHex(value: unknown): value is string {
+  if (typeof value !== 'string' || !ETH_HASH_HEX_RE.test(value)) return false;
+  const low = value.toLowerCase();
+  return low !== ZERO_CODE_HASH && low !== EMPTY_CODE_HASH;
+}
+
+function isValidDomainText(value: unknown, maxLen: number): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length >= 1 && trimmed.length <= maxLen && !/[\x00-\x1f\x7f]/.test(trimmed);
+}
+
+export function parseApyxExecRuntimeIntent(
+  raw: string,
+): { ok: true; intent: ApyxExecRuntimeIntent } | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: 'runtime_intent JSON 损坏' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'runtime_intent 格式无效' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== 1) return { ok: false, error: `不支持的 runtime_intent 版本：${String(obj.version)}` };
+  if (obj.desiredStatus !== 'running' && obj.desiredStatus !== 'paused') {
+    return { ok: false, error: 'runtime_intent.desiredStatus 无效' };
+  }
+  if (obj.mode !== 'observe' && obj.mode !== 'live') {
+    return { ok: false, error: 'runtime_intent.mode 无效' };
+  }
+  if (typeof obj.configRevision !== 'number' || !Number.isSafeInteger(obj.configRevision) || obj.configRevision < 1) {
+    return { ok: false, error: 'runtime_intent.configRevision 无效' };
+  }
+  if (typeof obj.updatedAt !== 'number' || !Number.isFinite(obj.updatedAt) || obj.updatedAt <= 0) {
+    return { ok: false, error: 'runtime_intent.updatedAt 无效' };
+  }
+
+  if (obj.mode === 'observe') {
+    if (obj.walletFingerprint !== null && obj.walletFingerprint !== undefined) {
+      return { ok: false, error: 'observe 模式的 walletFingerprint 必须为 null' };
+    }
+    if (obj.binanceAccountKey !== null && obj.binanceAccountKey !== undefined) {
+      return { ok: false, error: 'observe 模式的 binanceAccountKey 必须为 null' };
+    }
+    return {
+      ok: true,
+      intent: {
+        version: 1,
+        desiredStatus: obj.desiredStatus,
+        mode: 'observe',
+        configRevision: obj.configRevision,
+        walletFingerprint: null,
+        binanceAccountKey: null,
+        updatedAt: obj.updatedAt,
+      },
+    };
+  }
+
+  const fp = obj.walletFingerprint;
+  if (!fp || typeof fp !== 'object' || Array.isArray(fp)) {
+    return { ok: false, error: 'live 模式缺少有效的 walletFingerprint' };
+  }
+  const fpObj = fp as Record<string, unknown>;
+  for (const key of Object.keys(fpObj)) {
+    if (!EXEC_FP_ALLOWED_KEYS.has(key)) {
+      return { ok: false, error: `walletFingerprint 包含不兼容的旧版或未知字段：${key}` };
+    }
+  }
+  if (fpObj.mode !== 'eoa' && fpObj.mode !== 'vault') {
+    return { ok: false, error: 'walletFingerprint.mode 无效' };
+  }
+  if (!isNonZeroAddrHex(fpObj.tradingAddress)) {
+    return { ok: false, error: 'walletFingerprint.tradingAddress 无效' };
+  }
+  if (!isNonZeroAddrHex(fpObj.operatorAddress)) {
+    return { ok: false, error: 'walletFingerprint.operatorAddress 无效' };
+  }
+  let vaultAddress: string | null = null;
+  let expectedOwner: string | null = null;
+  let expectedCodeHash: string | null = null;
+  let domainName: string | null = null;
+  let domainVersion: string | null = null;
+  if (fpObj.mode === 'vault') {
+    if (!isNonZeroAddrHex(fpObj.vaultAddress)) {
+      return { ok: false, error: 'vault 模式 walletFingerprint.vaultAddress 无效' };
+    }
+    if (!isNonZeroAddrHex(fpObj.expectedOwner)) {
+      return { ok: false, error: 'vault 模式 walletFingerprint.expectedOwner 缺失或无效' };
+    }
+    if (!isValidCodeHashHex(fpObj.expectedCodeHash)) {
+      return { ok: false, error: 'vault 模式 walletFingerprint.expectedCodeHash 缺失或无效' };
+    }
+    if (!isValidDomainText(fpObj.domainName, 64)) {
+      return { ok: false, error: 'vault 模式 walletFingerprint.domainName 缺失或无效' };
+    }
+    if (!isValidDomainText(fpObj.domainVersion, 32)) {
+      return { ok: false, error: 'vault 模式 walletFingerprint.domainVersion 缺失或无效' };
+    }
+    vaultAddress = fpObj.vaultAddress.toLowerCase();
+    expectedOwner = fpObj.expectedOwner.toLowerCase();
+    expectedCodeHash = fpObj.expectedCodeHash.toLowerCase();
+    domainName = fpObj.domainName.trim();
+    domainVersion = fpObj.domainVersion.trim();
+  } else {
+    if (
+      (fpObj.vaultAddress !== null && fpObj.vaultAddress !== undefined)
+      || (fpObj.expectedOwner !== null && fpObj.expectedOwner !== undefined)
+      || (fpObj.expectedCodeHash !== null && fpObj.expectedCodeHash !== undefined)
+      || (fpObj.domainName !== null && fpObj.domainName !== undefined)
+      || (fpObj.domainVersion !== null && fpObj.domainVersion !== undefined)
+    ) {
+      return { ok: false, error: 'eoa 模式 walletFingerprint 的金库专属字段必须为 null' };
+    }
+  }
+  if (typeof obj.binanceAccountKey !== 'string' || !obj.binanceAccountKey.trim()) {
+    return { ok: false, error: 'live 模式缺少有效的 binanceAccountKey' };
+  }
+
+  return {
+    ok: true,
+    intent: {
+      version: 1,
+      desiredStatus: obj.desiredStatus,
+      mode: 'live',
+      configRevision: obj.configRevision,
+      walletFingerprint: {
+        mode: fpObj.mode,
+        tradingAddress: fpObj.tradingAddress.toLowerCase(),
+        operatorAddress: fpObj.operatorAddress.toLowerCase(),
+        vaultAddress,
+        expectedOwner,
+        expectedCodeHash,
+        domainName,
+        domainVersion,
+      },
+      binanceAccountKey: obj.binanceAccountKey.trim(),
+      updatedAt: obj.updatedAt,
+    },
+  };
+}

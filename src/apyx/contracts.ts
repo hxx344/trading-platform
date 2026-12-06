@@ -60,12 +60,33 @@ export function isVaultRecoveryAction(intent: { action: string; amount?: unknown
   }
 }
 
+/** 仅在 action 及其参数经编码器校验后用于判定 MorphoLoopVault 应急恢复通道（Operator 被撤权时仍可离线生成冷钱包自救 calldata）。 */
+export function isFlashLoopRecoveryAction(intent: { action: string; newOperator?: unknown; allowed?: unknown }): boolean {
+  switch (intent.action) {
+    case 'withdrawToken':
+    case 'withdrawETH':
+    case 'rescueERC20':
+    case 'ownerWithdrawCollateral':
+    case 'ownerRepay':
+    case 'ownerDeLoop':
+    case 'pause':
+    case 'emergencyPause':
+    case 'cancelOwnershipTransfer':
+    case 'acceptOwnership':
+      return true;
+    case 'setOperator':
+      return typeof intent.newOperator === 'string' && /^0x0{40}$/i.test(intent.newOperator.trim());
+    case 'setRouter':
+      return intent.allowed === false;
+    default:
+      return false;
+  }
+}
+
 export {
   DEFAULT_FLASH_LOOP_BUILDERS,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DB_FILE,
-  FLASH_LOOP_KNOWN_FILE,
-  FLASH_LOOP_SETUP_FILE,
   FLASH_LOOP_WALLET_FILE,
   MORPHO_APY_USDC_LLTV_18,
   MORPHO_APY_USDC_LLTV_BPS,

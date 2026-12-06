@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AbiCoder, computeAddress, getCreateAddress, keccak256, recoverAddress, Transaction } from 'ethers';
+import { AbiCoder, computeAddress, keccak256, recoverAddress, Transaction } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
@@ -12,16 +12,18 @@ import { COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
 import {
+  APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+  MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
+  MORPHO_LOOP_POSITION_ADJUSTED_TOPIC,
   encodeEmergencyPauseCall as encodeFlEmergencyPauseCall,
   encodeExecuteDeLoopCall,
   encodeExecuteFlashLoopCall,
   encodeGetPositionStateCall,
-  encodeGetVaultStateCall as encodeFlGetVaultStateCall,
-  FLASH_LOOP_CONTRACTS,
-  FLASH_LOOP_CREATION_CODE,
-  FLASH_LOOP_RUNTIME_CODE,
-} from '../src/apyx/flash-loop-deploy.ts';
+  encodeGetStateCall as encodeFlGetStateCall,
+  encodeIsRouterAllowedCall,
+} from '../src/apyx/flash-loop-codec.ts';
+import { FLASH_LOOP_CONTRACTS } from '../src/apyx/flash-loop-types.ts';
 import { ApyxFlashLoopEngine } from '../src/apyx/flash-loop-engine.ts';
 import type { DirectQuoteProvider } from '../src/apyx/flash-loop-router.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
@@ -732,32 +734,36 @@ if (!values.unconfigured) {
 }
 await apyxExec.tick();
 
-// ---- 离线替身：apyUSD 单块原子循环贷 ApyxFlashLoopVault + ParaSwap/Pendle/Direct 三路报价 + 多 Builder + UnlockReceipt ----
+// ---- 离线替身：apyUSD 单块原子循环贷通用 MorphoLoopVault + ParaSwap/Pendle/Direct 实时比价 + 多 Builder + UnlockReceipt ----
 const DEV_FL_VAULT_ADDR = '0xcccccccccccccccccccccccccccccccccccccccc';
 const DEV_FL_OWNER_ADDR = '0xdddddddddddddddddddddddddddddddddddddddd';
 // 离线演示专用固定占位私钥（与 CoW Operator 严格隔离，严禁用于真实资产）
 const DEV_FL_OPERATOR_PK = '0x2222222222222222222222222222222222222222222222222222222222222222';
 const DEV_FL_OPERATOR_ADDR = computeAddress(DEV_FL_OPERATOR_PK).toLowerCase();
+const DEV_FL_RUNTIME_CODE = '0x600260005260206000f3';
+const DEV_FL_EXPECTED_CODE_HASH = computeRuntimeCodeHash(DEV_FL_RUNTIME_CODE);
+const DEV_FL_MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
 
-const FL_SEL_GET_VAULT_STATE = encodeFlGetVaultStateCall();
-const FL_SEL_GET_POS_STATE = encodeGetPositionStateCall();
-const FL_SEL_EMG_PAUSE = encodeFlEmergencyPauseCall();
+const FL_SEL_GET_STATE = encodeFlGetStateCall().toLowerCase();
+const FL_SEL_GET_POS_STATE = encodeGetPositionStateCall().toLowerCase();
+const FL_SEL_IS_ROUTER_ALLOWED = encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.paraswapV62).slice(0, 10).toLowerCase();
+const FL_SEL_EMG_PAUSE = encodeFlEmergencyPauseCall().toLowerCase();
 const FL_SEL_EXEC_LOOP = encodeExecuteFlashLoopCall({
-  equityUsdc: 1n,
-  flashAmountUsdc: 1n,
-  minApyOut: 1n,
-  routerMode: 0,
-  routerData: '0x',
+  equityLoan: 1n,
+  flashAmountLoan: 1n,
+  minColOut: 1n,
+  router: FLASH_LOOP_CONTRACTS.paraswapV62,
+  routerData: '0x12345678',
   deadlineBlock: 1n,
-}).slice(0, 10);
+}).slice(0, 10).toLowerCase();
 const FL_SEL_EXEC_DELOOP = encodeExecuteDeLoopCall({
   repayShares: 0n,
-  withdrawCollateralApy: 1n,
-  minUsdcOut: 1n,
-  routerMode: 0,
-  routerData: '0x',
+  withdrawCollateral: 1n,
+  minLoanOut: 1n,
+  router: FLASH_LOOP_CONTRACTS.pendleV4,
+  routerData: '0x12345678',
   deadlineBlock: 1n,
-}).slice(0, 10);
+}).slice(0, 10).toLowerCase();
 const UNLOCK_SEL_OWNER_OF = selector('ownerOf(uint256)').toLowerCase();
 const UNLOCK_SEL_GET_RECEIPT = selector('getReceipt(uint256)').toLowerCase();
 const UNLOCK_SEL_PREVIEW_CLAIM = selector('previewClaim(uint256)').toLowerCase();
@@ -770,11 +776,13 @@ interface DevFlVaultState {
   operator: string;
   paused: boolean;
   guard: typeof DEFAULT_FLASH_LOOP_GUARD_CONFIG;
-  collateralApy: bigint;
+  paraswapAllowed: boolean;
+  pendleAllowed: boolean;
+  collateral: bigint;
   borrowShares: bigint;
-  debtUsdc: bigint;
-  usdcBalance: bigint;
-  apyBalance: bigint;
+  debt: bigint;
+  loanBalance: bigint;
+  collateralBalance: bigint;
   apxBalance: bigint;
 }
 
@@ -784,19 +792,21 @@ const defaultDevFlVault = (): DevFlVaultState => ({
   operator: DEV_FL_OPERATOR_ADDR,
   paused: false,
   guard: { ...DEFAULT_FLASH_LOOP_GUARD_CONFIG },
-  collateralApy: 4_320n * 10n ** 18n,
+  paraswapAllowed: true,
+  pendleAllowed: true,
+  collateral: 4_320n * 10n ** 18n,
   borrowShares: 3_620n * 10n ** 12n,
-  debtUsdc: 3_620n * 10n ** 6n,
-  usdcBalance: 8_500n * 10n ** 6n,
-  apyBalance: 450n * 10n ** 18n,
+  debt: 3_620n * 10n ** 6n,
+  loanBalance: 8_500n * 10n ** 6n,
+  collateralBalance: 450n * 10n ** 18n,
   apxBalance: 0n,
 });
 const devFlVaults = new Map<string, DevFlVaultState>([[DEV_FL_VAULT_ADDR, defaultDevFlVault()]]);
 const devFlNonces = new Map<string, number>([[DEV_FL_OPERATOR_ADDR, 4]]);
-const devFlReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; contractAddress: string | null }>();
+const devFlReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; logs: { address: string; topics: string[]; data: string }[] }>();
 const devFlUnlocks = new Map<string, { owner: string; apyShares: bigint; netApxAssets: bigint; feeInAssets: bigint; createdAtSec: number; claimableAtSec: number; previewAssets: bigint }>([
   ['42', {
-    owner: DEV_FL_VAULT_ADDR,
+    owner: DEV_FL_OWNER_ADDR,
     apyShares: 320n * 10n ** 18n,
     netApxAssets: 469_800_000_000_000_000_000n,
     feeInAssets: 470_000_000_000_000_000n,
@@ -805,7 +815,7 @@ const devFlUnlocks = new Map<string, { owner: string; apyShares: bigint; netApxA
     previewAssets: 459_100_000_000_000_000_000n,
   }],
   ['43', {
-    owner: DEV_FL_VAULT_ADDR,
+    owner: DEV_FL_OWNER_ADDR,
     apyShares: 180n * 10n ** 18n,
     netApxAssets: 264_200_000_000_000_000_000n,
     feeInAssets: 264_000_000_000_000_000n,
@@ -818,6 +828,8 @@ const devFlUnlocks = new Map<string, { owner: string; apyShares: bigint; netApxA
 let devFlBlockNum = 25_000_120;
 const devFlRpc = (): RpcClient => {
   const blockHashFor = (numHex: string): string => keccak256(Buffer.from(`dev-fl-block-${numHex}`, 'utf8'));
+  const padTopicAddr = (addr: string): string => `0x${addr.toLowerCase().replace(/^0x/, '').padStart(64, '0')}`;
+  const padTopicUint = (val: bigint | number): string => `0x${BigInt(val).toString(16).padStart(64, '0')}`;
   const handle = (method: string, params: readonly unknown[]): unknown => {
     const blockSec = Math.floor(Date.now() / 1000);
     if (method === 'eth_chainId') return '0x1';
@@ -829,7 +841,7 @@ const devFlRpc = (): RpcClient => {
     }
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
-      return devFlVaults.has(addr) ? FLASH_LOOP_RUNTIME_CODE : '0x';
+      return devFlVaults.has(addr) ? DEV_FL_RUNTIME_CODE : '0x';
     }
     if (method === 'eth_getBalance') {
       const addr = String(params[0] ?? '').toLowerCase();
@@ -842,9 +854,6 @@ const devFlRpc = (): RpcClient => {
     if (method === 'eth_maxPriorityFeePerGas') return '0x77359400';
     if (method === 'eth_estimateGas') {
       const txObj = params[0] as { to?: string | null; data?: string } | undefined;
-      if (txObj && !txObj.to && typeof txObj.data === 'string' && txObj.data.toLowerCase().startsWith(FLASH_LOOP_CREATION_CODE.toLowerCase())) {
-        return '0x53ec60';
-      }
       if (txObj?.data?.toLowerCase().startsWith(FL_SEL_EMG_PAUSE)) return '0x15f90';
       return '0xb71b0';
     }
@@ -854,80 +863,63 @@ const devFlRpc = (): RpcClient => {
       const txHash = (parsed.hash ?? keccak256(rawTx)).toLowerCase();
       const fromAddr = (parsed.from ?? DEV_FL_OPERATOR_ADDR).toLowerCase();
       const dataHex = (parsed.data ?? '0x').toLowerCase();
-      let contractAddress: string | null = null;
-      if (!parsed.to && dataHex.startsWith(FLASH_LOOP_CREATION_CODE.toLowerCase())) {
-        const argHex = `0x${dataHex.slice(FLASH_LOOP_CREATION_CODE.length)}`;
-        const [ownerRaw, operatorRaw, guardRaw] = coder.decode(
-          ['address', 'address', 'tuple(uint256,uint256,uint256,uint256,uint16,uint16,uint256,uint256,bool,uint256,uint16,uint256,bool,bool,uint256)'],
-          argHex,
-        );
-        contractAddress = getCreateAddress({ from: fromAddr, nonce: parsed.nonce }).toLowerCase();
-        devFlVaults.set(contractAddress, {
-          owner: String(ownerRaw).toLowerCase(),
-          pendingOwner: DEV_ZERO_ADDR,
-          operator: String(operatorRaw).toLowerCase(),
-          paused: false,
-          guard: {
-            minOracleCr: BigInt(guardRaw[0]),
-            maxOracleCr: BigInt(guardRaw[1]),
-            maxOracleStaleSec: Number(guardRaw[2]),
-            ownerMaxBuyPrice: BigInt(guardRaw[3]),
-            minBuyDiscountBps: Number(guardRaw[4]),
-            ownerMaxLtvBps: Number(guardRaw[5]),
-            ownerMaxTotalDebtUsdc: BigInt(guardRaw[6]),
-            maxEquityPerTxUsdc: BigInt(guardRaw[7]),
-            allowOperatorDeLoop: Boolean(guardRaw[8]),
-            ownerMinSellPrice: BigInt(guardRaw[9]),
-            minSellCrRatioBps: Number(guardRaw[10]),
-            maxEquityTopUpPerTxUsdc: BigInt(guardRaw[11]),
-            allowParaswapRouter: Boolean(guardRaw[12]),
-            allowPendleRouter: Boolean(guardRaw[13]),
-            maxVaultRate: BigInt(guardRaw[14]),
-          },
-          collateralApy: 0n,
-          borrowShares: 0n,
-          debtUsdc: 0n,
-          usdcBalance: 6_000n * 10n ** 6n,
-          apyBalance: 0n,
-          apxBalance: 0n,
-        });
-      } else {
-        const target = devFlVaults.get((parsed.to ?? '').toLowerCase());
-        const sel = dataHex.slice(0, 10);
-        if (target) {
-          if (sel === FL_SEL_EMG_PAUSE) {
-            target.paused = true;
-          } else if (sel === FL_SEL_EXEC_LOOP) {
-            const [eq, flash, minOut] = coder.decode(['uint256', 'uint256', 'uint256', 'uint8', 'bytes', 'uint256'], `0x${dataHex.slice(10)}`);
-            const eqBig = BigInt(eq);
-            const flashBig = BigInt(flash);
-            target.usdcBalance = target.usdcBalance > eqBig ? target.usdcBalance - eqBig : 0n;
-            target.debtUsdc += flashBig;
-            target.borrowShares += flashBig * 1_000_000n;
-            target.collateralApy += BigInt(minOut);
-          } else if (sel === FL_SEL_EXEC_DELOOP) {
-            const [repayShares, withdrawApy] = coder.decode(['uint256', 'uint256', 'uint256', 'uint8', 'bytes', 'uint256'], `0x${dataHex.slice(10)}`);
-            const wApy = BigInt(withdrawApy);
-            const rSh = BigInt(repayShares);
-            target.collateralApy = target.collateralApy > wApy ? target.collateralApy - wApy : 0n;
-            if (rSh > 0n) {
-              if (rSh >= target.borrowShares) {
-                target.borrowShares = 0n;
-                target.debtUsdc = 0n;
-              } else {
-                const debtCut = (target.debtUsdc * rSh) / target.borrowShares;
-                target.borrowShares -= rSh;
-                target.debtUsdc = target.debtUsdc > debtCut ? target.debtUsdc - debtCut : 0n;
-              }
+      const targetAddr = (parsed.to ?? '').toLowerCase();
+      const target = devFlVaults.get(targetAddr);
+      const sel = dataHex.slice(0, 10);
+      const logs: { address: string; topics: string[]; data: string }[] = [];
+      if (target) {
+        if (sel === FL_SEL_EMG_PAUSE) {
+          target.paused = true;
+        } else if (sel === FL_SEL_EXEC_LOOP) {
+          const [eq, flash, minOut, router] = coder.decode(
+            ['uint256', 'uint256', 'uint256', 'address', 'bytes', 'uint256'],
+            `0x${dataHex.slice(10)}`,
+          );
+          const eqBig = BigInt(eq);
+          const flashBig = BigInt(flash);
+          const outBig = BigInt(minOut);
+          target.loanBalance = target.loanBalance > eqBig ? target.loanBalance - eqBig : 0n;
+          target.debt += flashBig;
+          target.borrowShares += flashBig * 1_000_000n;
+          target.collateral += outBig;
+          logs.push({
+            address: targetAddr,
+            topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(1), padTopicAddr(String(router))],
+            data: coder.encode(['uint256', 'uint256'], [outBig, flashBig]),
+          });
+        } else if (sel === FL_SEL_EXEC_DELOOP) {
+          const [repayShares, withdrawCol, minLoanOut, router] = coder.decode(
+            ['uint256', 'uint256', 'uint256', 'address', 'bytes', 'uint256'],
+            `0x${dataHex.slice(10)}`,
+          );
+          const wCol = BigInt(withdrawCol);
+          const rSh = BigInt(repayShares);
+          const loanOut = BigInt(minLoanOut) > 0n ? BigInt(minLoanOut) : 1_200n * 10n ** 6n;
+          target.collateral = target.collateral > wCol ? target.collateral - wCol : 0n;
+          let repaidAssets = 0n;
+          if (rSh > 0n) {
+            if (rSh >= target.borrowShares) {
+              repaidAssets = target.debt;
+              target.borrowShares = 0n;
+              target.debt = 0n;
+            } else {
+              repaidAssets = (target.debt * rSh) / target.borrowShares;
+              target.borrowShares -= rSh;
+              target.debt = target.debt > repaidAssets ? target.debt - repaidAssets : 0n;
             }
-            target.usdcBalance += 1_200n * 10n ** 6n;
           }
+          if (loanOut > repaidAssets) target.loanBalance += loanOut - repaidAssets;
+          logs.push({
+            address: targetAddr,
+            topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(2), padTopicAddr(String(router))],
+            data: coder.encode(['uint256', 'uint256'], [repaidAssets, loanOut]),
+          });
         }
       }
       devFlBlockNum += 1;
       devFlNonces.set(fromAddr, Math.max(devFlNonces.get(fromAddr) ?? 0, parsed.nonce + 1));
       const bHex = `0x${devFlBlockNum.toString(16)}`;
-      devFlReceipts.set(txHash, { blockNumber: bHex, blockHash: blockHashFor(bHex), from: fromAddr, contractAddress });
+      devFlReceipts.set(txHash, { blockNumber: bHex, blockHash: blockHashFor(bHex), from: fromAddr, logs });
       return txHash;
     }
     if (method === 'eth_getTransactionReceipt') {
@@ -940,46 +932,103 @@ const devFlRpc = (): RpcClient => {
         status: '0x1',
         blockNumber: rec.blockNumber,
         blockHash: rec.blockHash,
-        contractAddress: rec.contractAddress,
         gasUsed: '0x9a420',
         effectiveGasPrice: '0x77359400',
-        logs: [],
+        logs: rec.logs,
       };
     }
     if (method === 'eth_call') {
-      const callObj = params[0] as { to: string; data: string };
+      const callObj = params[0] as { from?: string; to: string; data: string };
       const to = callObj.to.toLowerCase();
+      const from = (callObj.from ?? '').toLowerCase();
       const sel = callObj.data.slice(0, 10).toLowerCase();
+
+      if (to === APYX_CONTRACTS.multicall3.toLowerCase() && sel === ABI_SELECTORS.aggregate3) {
+        const [calls] = coder.decode(['tuple(address target,bool allowFailure,bytes callData)[]'], `0x${callObj.data.slice(10)}`);
+        const out = (calls as { target: string; allowFailure: boolean; callData: string }[]).map(c => {
+          const t = c.target.toLowerCase();
+          const d = c.callData.toLowerCase();
+          const s = d.slice(0, 10);
+          try {
+            if (t === APYX_CONTRACTS.multicall3.toLowerCase() && s === ABI_SELECTORS.getEthBalance) {
+              const [addr] = coder.decode(['address'], `0x${d.slice(10)}`);
+              const wei = devFlVaults.has(String(addr).toLowerCase()) ? 0n : 280_000_000_000_000_000n;
+              return { success: true, returnData: coder.encode(['uint256'], [wei]) };
+            }
+            if (t === APYX_CONTRACTS.apxUsd.toLowerCase() && s === ABI_SELECTORS.balanceOf) {
+              const [addr] = coder.decode(['address'], `0x${d.slice(10)}`);
+              const v = devFlVaults.get(String(addr).toLowerCase());
+              return { success: true, returnData: coder.encode(['uint256'], [v?.apxBalance ?? 0n]) };
+            }
+            if (t === APYX_CONTRACTS.apyUsd.toLowerCase() && s === ABI_SELECTORS.convertToAssets) {
+              return { success: true, returnData: coder.encode(['uint256'], [1_469_600_000_000_000_000n]) };
+            }
+            if (t === APYX_CONTRACTS.crOracle.toLowerCase() && s === ABI_SELECTORS.latestRoundData) {
+              return {
+                success: true,
+                returnData: coder.encode(
+                  ['uint80', 'int256', 'uint256', 'uint256', 'uint80'],
+                  [1n, 88_841_400n, BigInt(blockSec - 120), BigInt(blockSec - 60), 1n],
+                ),
+              };
+            }
+            return { success: false, returnData: '0x' };
+          } catch {
+            return { success: false, returnData: '0x' };
+          }
+        });
+        return coder.encode(['tuple(bool success,bytes returnData)[]'], [out]);
+      }
+
       const flVault = devFlVaults.get(to);
       if (flVault) {
-        if (sel === FL_SEL_GET_VAULT_STATE) {
+        if (sel === FL_SEL_GET_STATE || sel === FL_SEL_GET_POS_STATE || sel === FL_SEL_IS_ROUTER_ALLOWED) {
+          const isAuthorized = Boolean(from) && (
+            from === flVault.owner.toLowerCase()
+            || (flVault.operator.toLowerCase() !== DEV_ZERO_ADDR && from === flVault.operator.toLowerCase())
+          );
+          if (!isAuthorized) {
+            throw new RpcError(3, 'execution reverted: NotAuthorized', MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR);
+          }
+        }
+        if (sel === FL_SEL_GET_STATE) {
           const g = flVault.guard;
           return coder.encode(
-            ['address', 'address', 'address', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'uint256', 'uint256', 'bool', 'uint256', 'uint16', 'uint256', 'bool', 'bool', 'uint256'],
+            [
+              'address', 'address', 'address', 'bool',
+              'address', 'bytes32', 'address', 'address', 'uint8', 'uint8', 'uint256',
+              'uint256', 'uint256', 'uint16', 'uint256', 'uint256', 'uint256', 'bool',
+            ],
             [
               flVault.owner, flVault.pendingOwner, flVault.operator, flVault.paused,
-              g.minOracleCr, g.maxOracleCr, g.maxOracleStaleSec, g.ownerMaxBuyPrice, g.minBuyDiscountBps,
-              g.ownerMaxLtvBps, g.ownerMaxTotalDebtUsdc, g.maxEquityPerTxUsdc, g.allowOperatorDeLoop,
-              g.ownerMinSellPrice, g.minSellCrRatioBps, g.maxEquityTopUpPerTxUsdc,
-              g.allowParaswapRouter, g.allowPendleRouter, g.maxVaultRate,
+              APYX_CONTRACTS.morphoBlue, DEV_FL_MARKET_ID, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, APYX_MORPHO_MARKET_PARAMS.lltv,
+              g.maxBuyPrice, g.minSellPrice, g.maxLtvBps, g.maxTotalDebt, g.maxEquityPerTx, g.maxEquityTopUpPerTx, g.allowOperatorDeLoop,
             ],
           );
         }
         if (sel === FL_SEL_GET_POS_STATE) {
           const oraclePrice24 = 1_305_600_000_000_000_000_000_000n; // $1.3056e24
-          const vaultRate18 = 1_469_600_000_000_000_000n;
-          const cr8 = 88_841_400n;
-          const colUsd6 = (flVault.collateralApy * oraclePrice24) / (10n ** 36n);
-          const ltvBps = colUsd6 > 0n ? (flVault.debtUsdc * 10_000n) / colUsd6 : 0n;
-          const hf1e4 = flVault.debtUsdc > 0n && ltvBps > 0n ? (8_600n * 10_000n) / ltvBps : 0n;
+          const colUsd6 = (flVault.collateral * oraclePrice24) / (10n ** 36n);
+          const ltvBps = colUsd6 > 0n ? (flVault.debt * 10_000n) / colUsd6 : 0n;
+          const hf1e4 = flVault.debt > 0n && ltvBps > 0n ? (8_600n * 10_000n) / ltvBps : 0n;
           return coder.encode(
-            ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
+            ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
             [
-              flVault.collateralApy, flVault.borrowShares, flVault.debtUsdc,
-              oraclePrice24, vaultRate18, cr8, true, ltvBps, hf1e4,
-              flVault.usdcBalance, flVault.apyBalance, flVault.apxBalance, 228_000n * 10n ** 6n,
+              flVault.collateral, flVault.borrowShares, flVault.debt,
+              oraclePrice24, ltvBps, hf1e4,
+              flVault.loanBalance, flVault.collateralBalance, 228_000n * 10n ** 6n,
             ],
           );
+        }
+        if (sel === FL_SEL_IS_ROUTER_ALLOWED) {
+          const [routerRaw] = coder.decode(['address'], `0x${callObj.data.slice(10)}`);
+          const r = String(routerRaw).toLowerCase();
+          const allowed = r === FLASH_LOOP_CONTRACTS.paraswapV62.toLowerCase()
+            ? flVault.paraswapAllowed
+            : r === FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()
+              ? flVault.pendleAllowed
+              : false;
+          return coder.encode(['bool'], [allowed]);
         }
         if (sel === FL_SEL_EXEC_LOOP || sel === FL_SEL_EXEC_DELOOP || sel === FL_SEL_EMG_PAUSE) {
           return '0x';
@@ -987,9 +1036,8 @@ const devFlRpc = (): RpcClient => {
       }
       if (to === UNLOCK_ADDR_LOWER) {
         const tokenId = BigInt(`0x${callObj.data.slice(10, 74)}`).toString();
-        const activeVault = [...devFlVaults.keys()][0] ?? DEV_FL_VAULT_ADDR;
         const entry = devFlUnlocks.get(tokenId) ?? {
-          owner: activeVault,
+          owner: DEV_FL_OWNER_ADDR,
           apyShares: 250n * 10n ** 18n,
           netApxAssets: 367_000_000_000_000_000_000n,
           feeInAssets: 367_000_000_000_000_000n,
@@ -1012,7 +1060,16 @@ const devFlRpc = (): RpcClient => {
   };
   return {
     async request(method, params) { return handle(method, params); },
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> { return calls.map(c => ({ ok: true as const, result: handle(c.method, c.params) })); },
+    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+      return calls.map(c => {
+        try {
+          return { ok: true as const, result: handle(c.method, c.params) };
+        } catch (err) {
+          const rpcErr = err instanceof RpcError ? err : new RpcError(-32000, err instanceof Error ? err.message : 'RPC error', undefined);
+          return { ok: false as const, error: rpcErr };
+        }
+      });
+    },
   };
 };
 
@@ -1362,6 +1419,8 @@ if (!values.unconfigured) {
     vaultAddress: DEV_FL_VAULT_ADDR,
     operatorPrivateKey: DEV_FL_OPERATOR_PK,
     expectedOwner: DEV_FL_OWNER_ADDR,
+    expectedCodeHash: DEV_FL_EXPECTED_CODE_HASH,
+    marketId: DEV_FL_MARKET_ID,
   });
   await apyxFlashLoop.recoverOnBoot(new AbortController().signal);
 }
@@ -1413,11 +1472,30 @@ const sampleProfile = JSON.stringify({
   quoteToken: APYX_CONTRACTS.usdc.toLowerCase(),
   baseToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
 });
+const sampleFlProfile = JSON.stringify({
+  schemaVersion: 1,
+  contractType: 'MorphoLoopVault',
+  chainId: 1,
+  vaultAddress: DEV_FL_VAULT_ADDR,
+  expectedCodeHash: DEV_FL_EXPECTED_CODE_HASH,
+  owner: DEV_FL_OWNER_ADDR,
+  operator: DEV_FL_OPERATOR_ADDR,
+  morpho: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+  marketId: DEV_FL_MARKET_ID,
+  marketParams: {
+    loanToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    collateralToken: APYX_CONTRACTS.apyUsd.toLowerCase(),
+    oracle: FLASH_LOOP_CONTRACTS.morphoApyUsdcOracle.toLowerCase(),
+    irm: FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm.toLowerCase(),
+    lltv: APYX_MORPHO_MARKET_PARAMS.lltv.toString(),
+  },
+});
 if (!values.unconfigured) {
   process.stdout.write(`已预配置离线通用 CoW Vault 金库：${DEV_VAULT_ADDR}（Owner ${DEV_OWNER_ADDR} / Operator ${DEV_OPERATOR_ADDR} / 域 ${DEV_DOMAIN_NAME} v${DEV_DOMAIN_VERSION}）\n`);
-  process.stdout.write(`已预配置离线循环贷 Vault：${DEV_FL_VAULT_ADDR}（Owner ${DEV_FL_OWNER_ADDR} / Operator ${DEV_FL_OPERATOR_ADDR}）\n`);
+  process.stdout.write(`已预配置离线通用循环贷 Vault：${DEV_FL_VAULT_ADDR}（Owner ${DEV_FL_OWNER_ADDR} / Operator ${DEV_FL_OPERATOR_ADDR}）\n`);
 }
-process.stdout.write(`示例 profile.json：${sampleProfile}\n`);
+process.stdout.write(`示例 CoW profile.json：${sampleProfile}\n`);
+process.stdout.write(`示例 MorphoLoop profile.json：${sampleFlProfile}\n`);
 
 const stop = () => {
   void run.shutdown('signal').finally(() => {

@@ -36,6 +36,7 @@ export interface ApyxTradeTabProps {
   state: ApyxExecStateView;
   liveError: string | null;
   onRefresh: () => Promise<void>;
+  onCommit?: (next: ApyxExecStateView) => void;
   onExpired: () => void;
 }
 
@@ -44,7 +45,7 @@ function browserStartBlocker(state: ApyxExecStateView, liveError: string | null)
     ?? (state.wallet.mode === 'vault' ? boundVaultFundingBlocker(state.wallet, readVaultBinding()) : null);
 }
 
-export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTradeTabProps) {
+export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired }: ApyxTradeTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -60,6 +61,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
   const editSeqRef = useRef(0);
   const [invalidateMode, setInvalidateMode] = useState<'orders' | 'bump_epoch'>('orders');
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
+  const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
+  const [cancelingAutoResume, setCancelingAutoResume] = useState(false);
   const [draftState, setDraftState] = useState<{ rev: number; dirty: boolean; draft: ApyxExecConfigDraft }>(() => ({
     rev: state.configRevision,
     dirty: false,
@@ -600,6 +603,27 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
     }
   };
 
+  const handleCancelAutoResume = async () => {
+    if (busyRef.current) return;
+    setBusySync(true);
+    setCancelingAutoResume(true);
+    setNotice(null);
+    try {
+      const next = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/cancel-auto-resume`, { body: {}, timeoutMs: 15_000 });
+      onCommit?.(next);
+      setNotice({ tone: 'info', text: '已取消重启自动恢复，当前保持停止' });
+      await onRefresh();
+    } catch (error) {
+      handleApiError(error, '取消自动恢复失败');
+      if (error instanceof ApiError && error.status === 409) {
+        await onRefresh().catch(() => undefined);
+      }
+    } finally {
+      setCancelingAutoResume(false);
+      setBusySync(false);
+    }
+  };
+
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
@@ -613,6 +637,21 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onExpired }: ApyxTra
 
   return <div className="apyx-body">
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
+    {state.autoResume?.state === 'pending' ? (
+      <Callout tone="info" action={{ label: cancelingAutoResume ? '取消中…' : '取消自动恢复', onClick: () => void handleCancelAutoResume() }}>
+        <strong>重启自动恢复核验中：</strong>
+        {state.autoResume.message}
+        {state.autoResume.lastError ? `（最近未就绪：${state.autoResume.lastError}）` : ''}
+      </Callout>
+    ) : state.autoResume?.state === 'resumed' && state.autoResume.at !== dismissedAutoResumeAt ? (
+      <Callout tone="info" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
+        <strong>重启自动恢复：</strong>{state.autoResume.message}
+      </Callout>
+    ) : state.autoResume?.state === 'blocked' && state.autoResume.at !== dismissedAutoResumeAt ? (
+      <Callout tone="warning" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
+        <strong>重启自动恢复已阻止：</strong>{state.autoResume.message}
+      </Callout>
+    ) : null}
     {state.haltReason ? (
       <Callout tone="error">
         <strong>熔断停机原因：</strong>{state.haltReason}

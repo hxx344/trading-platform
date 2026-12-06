@@ -1,4 +1,4 @@
-// Apyx apyUSD 单块原子循环贷三路并行比价与 calldata 构造器（ParaSwap V6.2 + Pendle Router V4 + Direct Curve/Vault）。
+// Apyx apyUSD 单块原子循环贷白名单聚合器并行比价与 calldata 构造器（ParaSwap V6.2 + Pendle Router V4 + Direct 只读参考基准）。
 // 严守 L206（全链路采用 anySignal，绝不调用 AbortSignal.any）与 L208（产出与滑点纯 BigInt 比较），零外部运行时依赖。
 import { anySignal } from '../any-signal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
@@ -17,7 +17,6 @@ import { APYX_CONTRACTS, APYX_DECIMALS } from './contracts.ts';
 import type { FetchImpl } from './rpc.ts';
 import {
   FLASH_LOOP_CONTRACTS,
-  FLASH_LOOP_ROUTER_IDS,
   sanitizeFlashLoopError,
   type FlashLoopRouterMode,
   type FlashLoopRouterPreference,
@@ -73,11 +72,13 @@ export interface RouteQuoteRequest {
   operatorAddress: string;
   maxSlippageBps: number;
   routerPreference: FlashLoopRouterPreference;
-  /** 对应链上 ApyxFlashLoopVault 的 allowParaswapRouter 开关（默认 true）。 */
+  /** 对应链上 MorphoLoopVault.isRouterAllowed(PARASWAP_V62_ROUTER)（默认 true）。 */
   allowParaswap?: boolean;
-  /** 对应链上 ApyxFlashLoopVault 的 allowPendleRouter 开关（默认 true）。 */
+  /** 对应链上 MorphoLoopVault.isRouterAllowed(PENDLE_V4_ROUTER)（默认 true）。 */
   allowPendle?: boolean;
-  /** 注入 Direct 链上报价器（优先于 rpcClient，便于测试或复用同块快照）。 */
+  /** 是否附带 Direct（Curve/Vault）链上只读参考基准（默认 routerPreference === 'auto' 时附带，永不参与实盘选中）。 */
+  includeDirectBenchmark?: boolean;
+  /** 注入 Direct 只读链上报价器（优先于 rpcClient，便于测试或复用同块快照）。 */
   directQuote?: DirectQuoteProvider;
   /** 可选 RPC 客户端，用于 Direct Auto 实时 Multicall3 链上询价。 */
   rpcClient?: RpcClient;
@@ -95,8 +96,9 @@ export interface RouteQuoteRequest {
 
 export interface FlashLoopRouteCandidate {
   routerMode: FlashLoopRouterMode;
-  routerId: 0 | 1 | 2;
   routerAddress: string | null;
+  /** 通用无特征金库仅执行白名单外部路由器（ParaSwap V6.2 / Pendle V4）；Direct 为只读参考基准（executable=false）。 */
+  executable: boolean;
   ok: boolean;
   amountInRaw: bigint;
   expectedOutRaw: bigint;
@@ -227,8 +229,8 @@ function failedCandidate(
 ): FlashLoopRouteCandidate {
   return {
     routerMode,
-    routerId: FLASH_LOOP_ROUTER_IDS[routerMode],
     routerAddress,
+    executable: routerMode !== 'direct',
     ok: false,
     amountInRaw,
     expectedOutRaw: 0n,
@@ -309,7 +311,6 @@ export async function quoteParaswapV62Route(params: {
       side: 'SELL',
       network: '1',
       version: '6.2',
-      partner: 'apyx',
     });
 
     const priceRes = await fetchImpl(`${baseUrl}/prices?${query.toString()}`, {
@@ -352,7 +353,6 @@ export async function quoteParaswapV62Route(params: {
         txOrigin: lower(params.operatorAddress),
         receiver: lower(params.vaultAddress),
         slippage: params.maxSlippageBps,
-        partner: 'apyx',
       }),
       signal,
       redirect: 'error',
@@ -385,8 +385,8 @@ export async function quoteParaswapV62Route(params: {
 
     return {
       routerMode: 'paraswap',
-      routerId: FLASH_LOOP_ROUTER_IDS.paraswap,
       routerAddress: PARASWAP_V62_ROUTER,
+      executable: true,
       ok: true,
       amountInRaw: params.amountInRaw,
       expectedOutRaw,
@@ -573,8 +573,8 @@ export async function quotePendleV4Route(params: {
 
     return {
       routerMode: 'pendle',
-      routerId: FLASH_LOOP_ROUTER_IDS.pendle,
       routerAddress: PENDLE_V4_ROUTER,
+      executable: true,
       ok: true,
       amountInRaw: params.amountInRaw,
       expectedOutRaw: bestParsed.expectedOutRaw,
@@ -692,8 +692,9 @@ async function estimateDirectViaRpc(
 }
 
 /**
- * Direct Auto 零 API 链上兜底路由报价：
- * 开仓自动比价 Curve apyUSD/apxUSD vs apyUSD.previewDeposit，返回 routerMode='direct'、routerData='0x'。
+ * Direct（Curve / ERC-4626 Vault）链上只读参考基准报价：
+ * 通用无特征 MorphoLoopVault 不内置硬编码 Curve/Vault 兑换逻辑，因此此候选始终标记 executable=false、routerAddress=null，
+ * 仅供实时比价面板对照聚合器滑点优劣，绝不作为链上执行路由选中。
  */
 export async function quoteDirectCurveVaultRoute(params: {
   direction: FlashLoopTradeDirection;
@@ -722,7 +723,7 @@ export async function quoteDirectCurveVaultRoute(params: {
       if (signal.aborted) throw new Error('Direct 链上报价已取消');
       quote = await estimateDirectViaRpc(params.rpcClient, params.direction, params.amountInRaw, timeoutMs);
     } else {
-      throw new Error('缺少 directQuote 或 rpcClient，无法估算 Direct 链上产出');
+      throw new Error('缺少 directQuote 或 rpcClient，无法估算 Direct 链上参考价');
     }
 
     if (quote.expectedOutRaw <= 0n) throw new Error('Direct 链上估算产出为零');
@@ -739,8 +740,8 @@ export async function quoteDirectCurveVaultRoute(params: {
 
     return {
       routerMode: 'direct',
-      routerId: FLASH_LOOP_ROUTER_IDS.direct,
       routerAddress: null,
+      executable: false,
       ok: true,
       amountInRaw: params.amountInRaw,
       expectedOutRaw: quote.expectedOutRaw,
@@ -759,9 +760,9 @@ export async function quoteDirectCurveVaultRoute(params: {
 }
 
 const MODE_TIE_PRIORITY: Record<FlashLoopRouterMode, number> = {
-  direct: 3,
   paraswap: 2,
   pendle: 1,
+  direct: 0,
 };
 
 function isBetterCandidate(a: FlashLoopRouteCandidate, b: FlashLoopRouteCandidate): boolean {
@@ -771,8 +772,8 @@ function isBetterCandidate(a: FlashLoopRouteCandidate, b: FlashLoopRouteCandidat
 }
 
 /**
- * 并行向启用的路由（ParaSwap V6.2 + Pendle V4 + Direct Curve/Vault）发起独立超时询价：
- * 单路失败或超时绝不拖垮其他路，按净产出最高选出最优路由，同时返回全量候选列表供前端实时比价展示。
+ * 并行向启用的白名单路由器（ParaSwap V6.2 + Pendle V4）发起独立超时询价，并可选附带 Direct 只读链上参考基准：
+ * 单路失败或超时绝不拖垮其他路，严格仅从 executable=true 且具白名单 routerAddress 的候选中按净产出最高择优。
  */
 export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promise<SelectedFlashLoopRoute> {
   const allowParaswap = request.allowParaswap !== false;
@@ -794,7 +795,7 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
 
   const wantParaswap = request.routerPreference === 'auto' || request.routerPreference === 'paraswap';
   const wantPendle = request.routerPreference === 'auto' || request.routerPreference === 'pendle';
-  const wantDirect = request.routerPreference === 'auto' || request.routerPreference === 'direct';
+  const wantDirectBenchmark = request.includeDirectBenchmark ?? (request.routerPreference === 'auto' && Boolean(request.directQuote || request.rpcClient));
 
   if (wantParaswap) {
     if (allowParaswap) {
@@ -813,8 +814,8 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
         ethPriceUsd: request.ethPriceUsd,
         apyPriceUsd: request.apyPriceUsd,
       }));
-    } else if (request.routerPreference === 'paraswap') {
-      tasks.push(Promise.resolve(failedCandidate('paraswap', PARASWAP_V62_ROUTER, request.amountInRaw, 0, '金库已禁用 ParaSwap 路由器')));
+    } else {
+      tasks.push(Promise.resolve(failedCandidate('paraswap', PARASWAP_V62_ROUTER, request.amountInRaw, 0, '金库链上未启用 ParaSwap V6.2 白名单')));
     }
   }
 
@@ -834,12 +835,12 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
         ethPriceUsd: request.ethPriceUsd,
         apyPriceUsd: request.apyPriceUsd,
       }));
-    } else if (request.routerPreference === 'pendle') {
-      tasks.push(Promise.resolve(failedCandidate('pendle', PENDLE_V4_ROUTER, request.amountInRaw, 0, '金库已禁用 Pendle 路由器')));
+    } else {
+      tasks.push(Promise.resolve(failedCandidate('pendle', PENDLE_V4_ROUTER, request.amountInRaw, 0, '金库链上未启用 Pendle V4 白名单')));
     }
   }
 
-  if (wantDirect) {
+  if (wantDirectBenchmark) {
     tasks.push(quoteDirectCurveVaultRoute({
       direction: request.direction,
       amountInRaw: request.amountInRaw,
@@ -858,7 +859,7 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
   const candidates = await Promise.all(tasks);
   let selected: FlashLoopRouteCandidate | null = null;
   for (const cand of candidates) {
-    if (!cand.ok || cand.expectedOutRaw <= 0n) continue;
+    if (!cand.ok || !cand.executable || !isAddress(cand.routerAddress ?? '') || cand.expectedOutRaw <= 0n) continue;
     if (!selected || isBetterCandidate(cand, selected)) {
       selected = cand;
     }
@@ -866,7 +867,7 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
 
   if (!selected) {
     const errors = candidates
-      .filter(c => c.error)
+      .filter(c => c.executable && c.error)
       .map(c => `${c.routerMode}:${c.error}`)
       .join('; ');
     return {
@@ -875,7 +876,7 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
       amountInRaw: request.amountInRaw,
       selected: null,
       candidates,
-      reason: errors || '所有候选路由均未返回有效报价',
+      reason: errors || '所有白名单可执行路由器（ParaSwap V6.2 / Pendle V4）均未返回有效报价',
     };
   }
 

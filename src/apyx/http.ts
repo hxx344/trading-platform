@@ -58,7 +58,7 @@ export function apyxTradeRequests(
       'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
       'vault-emergency-pause', 'vault-invalidate',
       'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-deloop', 'fl-dismiss',
-      'fl-vault-deploy', 'fl-emergency-pause', 'fl-reset-reverts',
+      'fl-emergency-pause', 'fl-reset-reverts',
     ],
     writePaths: [
       `${EXEC_BASE}/config`,
@@ -77,7 +77,6 @@ export function apyxTradeRequests(
       `${FL_BASE}/stop`,
       `${FL_BASE}/trigger`,
       `${FL_BASE}/deloop`,
-      `${FL_BASE}/vault/deploy`,
       `${FL_BASE}/vault/emergency-pause`,
       `${FL_BASE}/reset-reverts`,
       FL_DISMISS_RE,
@@ -274,6 +273,10 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           expectedSessionId: body.expectedSessionId,
         }, sessionId));
       }),
+      execRoute('POST', `${EXEC_BASE}/cancel-auto-resume`, async (exec, request) => {
+        exactKeys(await request.readJson(), []);
+        return ok(await exec.cancelAutoResume());
+      }),
       execRoute('POST', `${EXEC_BASE}/emergency-cancel`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId'], ['expectedSessionId']);
         return ok(await exec.emergencyCancel({
@@ -398,6 +401,10 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           expectedSessionId: body.expectedSessionId,
         }, sessionId));
       }),
+      flRoute('POST', `${FL_BASE}/cancel-auto-resume`, async (fl, request) => {
+        exactKeys(await request.readJson(), []);
+        return ok(await fl.cancelAutoResume());
+      }),
       flRoute('POST', `${FL_BASE}/trigger`, async (fl, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedSessionId', 'confirmWallet'], ['routerPreference', 'equityUsdc']);
         return ok(await fl.manualTrigger({
@@ -436,13 +443,6 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           note: body.note,
         }, sessionId));
       }),
-      flRoute('POST', `${FL_BASE}/vault/deploy`, async (fl, request, sessionId) => {
-        const body = exactKeys(await request.readJson(), ['requestId', 'confirmOperator']);
-        return ok(await fl.deployVault({
-          requestId: requireRequestId(body.requestId),
-          confirmOperator: body.confirmOperator,
-        }, sessionId));
-      }, 45_000),
       flRoute('POST', `${FL_BASE}/vault/emergency-pause`, async (fl, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
         return ok(await fl.vaultEmergencyPause({
@@ -460,8 +460,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       flRoute('POST', `${FL_BASE}/wallet/setup`, async (fl, request) => {
         const body = exactKeys(
           await request.readJson(),
-          ['operatorPrivateKey', 'vaultAddress'],
-          ['expectedOwner', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
+          ['operatorPrivateKey', 'vaultAddress', 'expectedOwner', 'expectedCodeHash'],
+          ['marketId', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
         );
         return ok(await fl.setupWallet(body));
       }, 25_000),
@@ -473,39 +473,20 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(await request.readJson(), ['confirm']);
         return ok(await fl.resetWallet(body));
       }),
-      flRoute('POST', `${FL_BASE}/vault/stage`, async (fl, request) => {
-        const body = exactKeys(
-          await request.readJson(),
-          ['operatorPrivateKey', 'expectedOwner'],
-          ['guardConfig', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
-        );
-        return ok(await fl.stageVaultDeploy(body));
-      }, 25_000),
-      flRoute('POST', `${FL_BASE}/vault/stage/adopt`, async (fl, request) => {
-        const body = exactKeys(await request.readJson(), ['vaultAddress', 'confirmOperator']);
-        return ok(await fl.adoptStagedVault(body));
-      }, 25_000),
-      flRoute('POST', `${FL_BASE}/vault/stage/rpc`, async (fl, request) => {
-        const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'wsRpcUrl']);
-        return ok(await fl.updateSetupRpc(body));
-      }, 25_000),
-      flRoute('POST', `${FL_BASE}/vault/stage/reset`, async (fl, request) => {
-        const body = exactKeys(await request.readJson(), ['confirm']);
-        return ok(await fl.resetVaultSetup(body));
-      }),
       flRoute('POST', `${FL_BASE}/vault/owner-calldata`, async (fl, request) => {
         const body = exactKeys(
           await request.readJson(),
           ['action'],
           [
-            'vaultAddress', 'owner', 'operator', 'guardConfig', 'amount', 'allowParaswap', 'allowPendle',
-            'newOperator', 'repayShares', 'withdrawCollateralApy', 'minUsdcOut', 'deadlineBlock',
-            'routerMode', 'routerData', 'assets', 'shares', 'to', 'amountRaw', 'apyShares',
-            'tokenId', 'receiver', 'tokenAddress', 'amountWei', 'amountEth', 'newOwner',
+            'vaultAddress', 'guardConfig', 'marketParams', 'amount', 'router', 'allowed',
+            'newOperator', 'repayShares', 'withdrawCollateral', 'withdrawCollateralApy',
+            'minLoanOut', 'minUsdcOut', 'deadlineBlock', 'routerData',
+            'assets', 'shares', 'to', 'amountRaw',
+            'tokenAddress', 'amountWei', 'amountEth', 'newOwner',
           ],
         );
-        return ok(fl.ownerCalldata(body));
-      }),
+        return ok(await fl.ownerCalldata(body));
+      }, 25_000),
       flRoute('POST', `${FL_BASE}/unlocks/track`, async (fl, request) => {
         const body = exactKeys(await request.readJson(), ['tokenId'], ['apyShares', 'claimTxHash']);
         return ok(await fl.trackUnlockReceipt(body, request.signal));

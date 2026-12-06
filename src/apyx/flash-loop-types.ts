@@ -5,16 +5,11 @@ import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
 
 export type FlashLoopMode = 'observe' | 'live';
 export type FlashLoopStatus = 'stopped' | 'running' | 'paused' | 'halted';
+/** 路由类型：实盘仅执行白名单路由器（paraswap / pendle），direct 仅用于链上只读参考基准及历史库记录展示。 */
 export type FlashLoopRouterMode = 'direct' | 'paraswap' | 'pendle';
-export type FlashLoopRouterPreference = 'auto' | 'paraswap' | 'pendle' | 'direct';
+export type FlashLoopExecutableRouterMode = 'paraswap' | 'pendle';
+export type FlashLoopRouterPreference = 'auto' | 'paraswap' | 'pendle';
 export type FlashLoopSubmitMode = 'bundle' | 'private_tx' | 'public_rpc';
-
-/** 路由器枚举值（与 ApyxFlashLoopVault.sol 逐比特一致）。 */
-export const FLASH_LOOP_ROUTER_IDS: Record<FlashLoopRouterMode, 0 | 1 | 2> = {
-  direct: 0,
-  paraswap: 1,
-  pendle: 2,
-} as const;
 
 /** 以太坊主网单块循环贷白名单核心地址与常量（已在主网块 26572143 实证）。 */
 export const FLASH_LOOP_CONTRACTS = {
@@ -30,8 +25,6 @@ export const MORPHO_APY_USDC_LLTV_BPS = 8_600;
 export const MORPHO_APY_USDC_LLTV_18 = 860_000_000_000_000_000n;
 
 export const FLASH_LOOP_WALLET_FILE = 'apyx-flash-loop-wallet.json';
-export const FLASH_LOOP_SETUP_FILE = 'apyx-flash-loop-setup.json';
-export const FLASH_LOOP_KNOWN_FILE = 'apyx-flash-loop-known.json';
 export const FLASH_LOOP_DB_FILE = 'apyx-flash-loop.sqlite';
 
 export const DEFAULT_FLASH_LOOP_BUILDERS = [
@@ -141,7 +134,7 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   maxConsecutiveReverts: 3,
 };
 
-const VALID_ROUTER_PREFERENCES = new Set<FlashLoopRouterPreference>(['auto', 'paraswap', 'pendle', 'direct']);
+const VALID_ROUTER_PREFERENCES = new Set<FlashLoopRouterPreference>(['auto', 'paraswap', 'pendle']);
 const VALID_SUBMIT_MODES = new Set<FlashLoopSubmitMode>(['bundle', 'private_tx', 'public_rpc']);
 const PRIVATE_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)$/;
 
@@ -249,7 +242,7 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
   const maxMorphoBorrowApyPct = roundTo(finiteInRange(obj.maxMorphoBorrowApyPct, B.maxMorphoBorrowApyPct.min, B.maxMorphoBorrowApyPct.max, 'Morpho 最高借款 APY(%)'), 100);
 
   if (typeof obj.routerPreference !== 'string' || !VALID_ROUTER_PREFERENCES.has(obj.routerPreference as FlashLoopRouterPreference)) {
-    throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle / direct');
+    throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle（通用无特征金库仅执行白名单路由器，Direct 仅作链上只读参考）');
   }
   const routerPreference = obj.routerPreference as FlashLoopRouterPreference;
   const maxSlippageBps = intInRange(obj.maxSlippageBps, B.maxSlippageBps.min, B.maxSlippageBps.max, '最大滑点(bps)');
@@ -655,5 +648,159 @@ export function computeApyUsdHedgeQty(params: ApyUsdHedgeQtyInput): ApyUsdHedgeQ
     apxEquivalent18,
     targetNotionalUsd: Number(notional1e8) / Number(CR_SCALE),
     qty,
+  };
+}
+
+export type {
+  ApyxAutoResumeState,
+  ApyxAutoResumeView,
+} from './exec-types.ts';
+
+export interface FlashLoopWalletFingerprint {
+  vaultAddress: string;
+  operatorAddress: string;
+  expectedOwner: string;
+  expectedCodeHash: string;
+  marketId: string;
+}
+
+export interface FlashLoopRuntimeIntent {
+  version: 1;
+  desiredStatus: 'running' | 'paused';
+  mode: FlashLoopMode;
+  configRevision: number;
+  walletFingerprint: FlashLoopWalletFingerprint | null;
+  enableBinanceHedge: boolean;
+  binanceAccountKey: string | null;
+  updatedAt: number;
+}
+
+const FL_ADDR_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
+const FL_ZERO_ADDR_RE = /^0x0{40}$/i;
+const FL_BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
+const FL_ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000';
+const FL_EMPTY_CODE_HASH = '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470';
+const FL_FP_ALLOWED_KEYS = new Set(['vaultAddress', 'operatorAddress', 'expectedOwner', 'expectedCodeHash', 'marketId']);
+
+function isNonZeroFlAddr(value: unknown): value is string {
+  return typeof value === 'string' && FL_ADDR_HEX_RE.test(value) && !FL_ZERO_ADDR_RE.test(value);
+}
+
+function isValidFlCodeHash(value: unknown): value is string {
+  if (typeof value !== 'string' || !FL_BYTES32_HEX_RE.test(value)) return false;
+  const low = value.toLowerCase();
+  return low !== FL_ZERO_BYTES32 && low !== FL_EMPTY_CODE_HASH;
+}
+
+function isValidFlMarketId(value: unknown): value is string {
+  return typeof value === 'string' && FL_BYTES32_HEX_RE.test(value) && value.toLowerCase() !== FL_ZERO_BYTES32;
+}
+
+export function parseFlashLoopRuntimeIntent(
+  raw: string,
+): { ok: true; intent: FlashLoopRuntimeIntent } | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: 'runtime_intent JSON 损坏' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'runtime_intent 格式无效' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== 1) return { ok: false, error: `不支持的 runtime_intent 版本：${String(obj.version)}` };
+  if (obj.desiredStatus !== 'running' && obj.desiredStatus !== 'paused') {
+    return { ok: false, error: 'runtime_intent.desiredStatus 无效' };
+  }
+  if (obj.mode !== 'observe' && obj.mode !== 'live') {
+    return { ok: false, error: 'runtime_intent.mode 无效' };
+  }
+  if (typeof obj.configRevision !== 'number' || !Number.isSafeInteger(obj.configRevision) || obj.configRevision < 1) {
+    return { ok: false, error: 'runtime_intent.configRevision 无效' };
+  }
+  if (typeof obj.enableBinanceHedge !== 'boolean') {
+    return { ok: false, error: 'runtime_intent.enableBinanceHedge 无效' };
+  }
+  if (typeof obj.updatedAt !== 'number' || !Number.isFinite(obj.updatedAt) || obj.updatedAt <= 0) {
+    return { ok: false, error: 'runtime_intent.updatedAt 无效' };
+  }
+
+  if (obj.mode === 'observe') {
+    if (obj.walletFingerprint !== null && obj.walletFingerprint !== undefined) {
+      return { ok: false, error: 'observe 模式的 walletFingerprint 必须为 null' };
+    }
+    if (obj.binanceAccountKey !== null && obj.binanceAccountKey !== undefined) {
+      return { ok: false, error: 'observe 模式的 binanceAccountKey 必须为 null' };
+    }
+    return {
+      ok: true,
+      intent: {
+        version: 1,
+        desiredStatus: obj.desiredStatus,
+        mode: 'observe',
+        configRevision: obj.configRevision,
+        walletFingerprint: null,
+        enableBinanceHedge: obj.enableBinanceHedge,
+        binanceAccountKey: null,
+        updatedAt: obj.updatedAt,
+      },
+    };
+  }
+
+  const fp = obj.walletFingerprint;
+  if (!fp || typeof fp !== 'object' || Array.isArray(fp)) {
+    return { ok: false, error: 'live 模式缺少有效的 walletFingerprint' };
+  }
+  const fpObj = fp as Record<string, unknown>;
+  for (const key of Object.keys(fpObj)) {
+    if (!FL_FP_ALLOWED_KEYS.has(key)) {
+      return { ok: false, error: `walletFingerprint 包含不兼容的旧版或未知字段：${key}` };
+    }
+  }
+  if (!isNonZeroFlAddr(fpObj.vaultAddress)) {
+    return { ok: false, error: 'walletFingerprint.vaultAddress 无效' };
+  }
+  if (!isNonZeroFlAddr(fpObj.operatorAddress)) {
+    return { ok: false, error: 'walletFingerprint.operatorAddress 无效' };
+  }
+  if (!isNonZeroFlAddr(fpObj.expectedOwner)) {
+    return { ok: false, error: 'walletFingerprint.expectedOwner 缺失或无效' };
+  }
+  if (!isValidFlCodeHash(fpObj.expectedCodeHash)) {
+    return { ok: false, error: 'walletFingerprint.expectedCodeHash 缺失或无效' };
+  }
+  if (!isValidFlMarketId(fpObj.marketId)) {
+    return { ok: false, error: 'walletFingerprint.marketId 缺失或无效' };
+  }
+
+  let binanceAccountKey: string | null = null;
+  if (obj.enableBinanceHedge) {
+    if (typeof obj.binanceAccountKey !== 'string' || !obj.binanceAccountKey.trim()) {
+      return { ok: false, error: '启用 Binance 对冲的 live 模式缺少 binanceAccountKey' };
+    }
+    binanceAccountKey = obj.binanceAccountKey.trim();
+  } else if (obj.binanceAccountKey !== null && obj.binanceAccountKey !== undefined) {
+    return { ok: false, error: '未启用 Binance 对冲时 binanceAccountKey 必须为 null' };
+  }
+
+  return {
+    ok: true,
+    intent: {
+      version: 1,
+      desiredStatus: obj.desiredStatus,
+      mode: 'live',
+      configRevision: obj.configRevision,
+      walletFingerprint: {
+        vaultAddress: fpObj.vaultAddress.toLowerCase(),
+        operatorAddress: fpObj.operatorAddress.toLowerCase(),
+        expectedOwner: fpObj.expectedOwner.toLowerCase(),
+        expectedCodeHash: fpObj.expectedCodeHash.toLowerCase(),
+        marketId: fpObj.marketId.toLowerCase(),
+      },
+      enableBinanceHedge: obj.enableBinanceHedge,
+      binanceAccountKey,
+      updatedAt: obj.updatedAt,
+    },
   };
 }

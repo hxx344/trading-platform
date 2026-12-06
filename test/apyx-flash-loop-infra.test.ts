@@ -4,38 +4,34 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AbiCoder, getCreateAddress, id as ethersId, Interface, Transaction, verifyMessage, Wallet } from 'ethers';
+import { AbiCoder, id as ethersId, Interface, Transaction, verifyMessage, Wallet } from 'ethers';
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
 import { RpcError } from '../src/mev/rpc.ts';
 import { selector } from '../src/mev/codec.ts';
+import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS } from '../src/apyx/contracts.ts';
 import {
+  APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+  MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
+  computeRuntimeCodeHash,
   encodeExecuteFlashLoopCall,
+  encodeGetPositionStateCall,
+  encodeGetStateCall,
+  encodeIsRouterAllowedCall,
   encodeWithdrawTokenCall,
-  FLASH_LOOP_ABI,
-  FLASH_LOOP_RUNTIME_CODE,
-} from '../src/apyx/flash-loop-deploy.ts';
+} from '../src/apyx/flash-loop-codec.ts';
 import {
   buildFlashLoopOwnerCalldata,
-  findExistingFlashLoopVault,
   flashLoopIdentityPrivateKey,
   flashLoopOperatorAddress,
-  parseFlashLoopStageSetup,
   parseFlashLoopWalletRpc,
   parseFlashLoopWalletSetup,
   planFlashLoopOperatorTx,
-  planFlashLoopVaultDeployment,
-  readFlashLoopKnown,
   readFlashLoopOnchainState,
-  readFlashLoopSetup,
   readFlashLoopWallet,
-  removeFlashLoopSetup,
   removeFlashLoopWallet,
   signFlashLoopOperatorTx,
-  signFlashLoopVaultDeployment,
-  writeFlashLoopKnown,
-  writeFlashLoopSetup,
   writeFlashLoopWallet,
 } from '../src/apyx/flash-loop-wallet.ts';
 import {
@@ -380,13 +376,13 @@ test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.routerMode, 'paraswap');
-  assert.equal(okRes.routerId, 1);
+  assert.equal(okRes.executable, true);
   assert.equal(okRes.routerAddress, PARASWAP_V62_ROUTER);
   assert.equal(okRes.expectedOutRaw, 76_631_950_000_000_000_000_000n);
   assert.equal(okRes.minOutRaw, (76_631_950_000_000_000_000_000n * 9920n) / 10_000n);
   assert.equal(okRes.routeSummary, 'CurveV1StableNG+UniswapV4');
   assert.ok(seenRequests[0]!.url.includes('version=6.2'));
-  assert.ok(seenRequests[0]!.url.includes('partner=apyx'));
+  assert.equal(seenRequests[0]!.url.includes('partner=apyx'), false, '通用无特征路由请求不得携带 partner=apyx');
   const postPayload = JSON.parse(seenRequests[1]!.body!) as Record<string, unknown>;
   assert.equal(postPayload.userAddress, TEST_VAULT);
   assert.equal(postPayload.txOrigin, TEST_OPERATOR);
@@ -483,7 +479,7 @@ test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优）
   });
   assert.equal(res.ok, true);
   assert.equal(res.routerMode, 'pendle');
-  assert.equal(res.routerId, 2);
+  assert.equal(res.executable, true);
   assert.equal(res.routerAddress, PENDLE_V4_ROUTER);
   assert.equal(res.expectedOutRaw, 126_800_000_000n);
   assert.equal(res.routerData, '0xa373cf1a' + 'bb'.repeat(32));
@@ -575,7 +571,8 @@ test('quoteDirectCurveVaultRoute：链上 Multicall3 自动比较 previewDeposit
   });
   assert.equal(curveWins.ok, true);
   assert.equal(curveWins.routerMode, 'direct');
-  assert.equal(curveWins.routerId, 0);
+  assert.equal(curveWins.executable, false);
+  assert.equal(curveWins.routerAddress, null);
   assert.equal(curveWins.routerData, '0x');
   assert.equal(curveWins.directSubpath, 'curve_2hop');
   assert.equal(curveWins.expectedOutRaw, 76_579n * 10n ** 18n);
@@ -637,7 +634,7 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
   assert.equal(res1.selected?.routerMode, 'pendle');
   assert.equal(res1.selected?.expectedOutRaw, 126_500_000_000n);
 
-  // 2) 故障隔离：ParaSwap 卡死超时、Pendle HTTP 500，Direct 仍顺利兜底成功
+  // 2) 故障隔离：ParaSwap 卡死超时、Pendle HTTP 500 -> Direct 仅作只读参考（executable=false），绝不被选为可执行路由
   const started = Date.now();
   const res2 = await quoteBestFlashLoopRoute({
     direction: 'open',
@@ -657,14 +654,16 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
       return new Response('server error', { status: 500 });
     },
   });
-  assert.equal(res2.ok, true);
-  assert.equal(res2.selected?.routerMode, 'direct');
+  assert.equal(res2.ok, false);
+  assert.equal(res2.selected, null);
   assert.equal(res2.candidates.length, 3);
+  assert.equal(res2.candidates.find(c => c.routerMode === 'direct')?.ok, true);
+  assert.equal(res2.candidates.find(c => c.routerMode === 'direct')?.executable, false);
   assert.equal(res2.candidates.find(c => c.routerMode === 'paraswap')?.ok, false);
   assert.equal(res2.candidates.find(c => c.routerMode === 'pendle')?.ok, false);
   assert.ok(Date.now() - started < 1_500, '超时控制生效且未阻塞');
 
-  // 3) 启用 Gas 折算时：高 Gas 环境下 Direct 省 Gas 反超微弱优势的 ParaSwap
+  // 3) 启用 Gas 折算时：高 Gas 环境下低耗 Gas 的 ParaSwap 净产出反超略高毛产出的 Pendle（且 Direct 仍不参与执行竞选）
   const res3 = await quoteBestFlashLoopRoute({
     direction: 'close',
     amountInRaw: 10_000n * 10n ** 18n,
@@ -672,23 +671,31 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
     routerPreference: 'auto',
-    allowPendle: false,
     gasPriceWei: 100_000_000_000n, // 100 gwei
-    ethPriceUsd: 3_000, // 250k gas 差额 = $75
-    directQuote: async () => ({ expectedOutRaw: 12_500_000_000n, directSubpath: 'curve_2hop', estimatedGas: 500_000n }),
-    fetchImpl: async url => url.includes('/prices')
-      ? jsonResponse({
-        priceRoute: {
-          destAmount: '12520000000',
-          gasCost: '800000',
-          contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
-        },
-      }) // 仅多 $20，但多耗 $90 Gas
-      : jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' }),
+    ethPriceUsd: 3_000, // 300k gas 差额 = $90
+    directQuote: async () => ({ expectedOutRaw: 13_000_000_000n, directSubpath: 'curve_2hop', estimatedGas: 500_000n }),
+    fetchImpl: async url => {
+      if (url.includes('paraswap.io/prices')) {
+        return jsonResponse({
+          priceRoute: {
+            destAmount: '12500000000',
+            gasCost: '500000',
+            contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+          },
+        });
+      }
+      if (url.includes('paraswap.io/transactions')) {
+        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' });
+      }
+      return jsonResponse({
+        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a00', gas: '800000' },
+        outputs: [{ token: APYX_CONTRACTS.usdc, amount: '12520000000' }],
+      }, 201);
+    },
   });
   assert.equal(res3.ok, true);
-  assert.equal(res3.selected?.routerMode, 'direct');
-  assert.ok(res3.selected!.netOutRaw > res3.candidates.find(c => c.routerMode === 'paraswap')!.netOutRaw);
+  assert.equal(res3.selected?.routerMode, 'paraswap');
+  assert.ok(res3.selected!.netOutRaw > res3.candidates.find(c => c.routerMode === 'pendle')!.netOutRaw);
 });
 
 // ============================================================================
@@ -1199,21 +1206,49 @@ const TEST_OWNER_ADDR = '0x3333333333333333333333333333333333333333';
 const TEST_OP_PK = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 const TEST_OP_WALLET = new Wallet(TEST_OP_PK);
 const TEST_OP_ADDR = TEST_OP_WALLET.address.toLowerCase();
+const TEST_MOCK_RUNTIME_CODE = '0x600460005260206000f3';
+const TEST_EXPECTED_CODE_HASH = computeRuntimeCodeHash(TEST_MOCK_RUNTIME_CODE);
+const TEST_MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
+const MORPHO_LOOP_ABI = [
+  'function getState() view returns (address,address,address,bool,address,bytes32,address,address,uint8,uint8,uint256,uint256,uint256,uint16,uint256,uint256,uint256,bool)',
+  'function getPositionState() view returns (uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)',
+  'function isRouterAllowed(address) view returns (bool)',
+  'function setGuardConfig((uint256,uint256,uint16,uint256,uint256,uint256,bool))',
+  'function setRouter(address,bool)',
+  'function setMarket((address,address,address,address,uint256),(uint256,uint256,uint16,uint256,uint256,uint256,bool))',
+  'function ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256)',
+  'function ownerRepay(uint256,uint256)',
+  'function ownerWithdrawCollateral(uint256,address)',
+  'function withdrawToken(address,address,uint256)',
+  'function rescueERC20(address,address)',
+  'function withdrawETH(address,uint256)',
+  'function setOperator(address)',
+  'function transferOwnership(address)',
+  'function acceptOwnership()',
+  'function cancelOwnershipTransfer()',
+  'function pause()',
+  'function unpause()',
+  'function emergencyPause()',
+];
 
-test('flash-loop-wallet：0o600 原子持久化、冷热分权与跨模块钱包互斥', () => {
+test('flash-loop-wallet：0o600 原子持久化、5 元组指纹、旧文件 fail-closed、冷热分权与跨模块钱包互斥', () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-fl-wallet-'));
   try {
-    // 1) 正常解析自动生成独立 flashbotsIdentityKey
+    // 1) 正常解析自动生成独立 flashbotsIdentityKey，且强制 5 元组指纹
     const parsed = parseFlashLoopWalletSetup({
       operatorPrivateKey: TEST_OP_PK,
       vaultAddress: TEST_VAULT,
       expectedOwner: TEST_OWNER_ADDR,
+      expectedCodeHash: TEST_EXPECTED_CODE_HASH,
+      marketId: TEST_MARKET_ID,
       rpcUrl: 'https://eth-mainnet.example.com/v2/secret',
       wsRpcUrl: 'wss://eth-ws.example.com/ws',
     }, ['0x4444444444444444444444444444444444444444']);
     assert.equal(parsed.operatorAddress, TEST_OP_ADDR);
     assert.equal(parsed.vaultAddress, TEST_VAULT);
     assert.equal(parsed.expectedOwner, TEST_OWNER_ADDR);
+    assert.equal(parsed.expectedCodeHash, TEST_EXPECTED_CODE_HASH);
+    assert.equal(parsed.marketId, TEST_MARKET_ID);
     assert.notEqual(flashLoopIdentityPrivateKey(parsed.wallet), TEST_OP_PK);
 
     writeFlashLoopWallet(dir, parsed.wallet);
@@ -1221,41 +1256,46 @@ test('flash-loop-wallet：0o600 原子持久化、冷热分权与跨模块钱包
     assert.ok(loaded);
     assert.equal(flashLoopOperatorAddress(loaded), TEST_OP_ADDR);
     assert.equal(loaded.vaultAddress, TEST_VAULT);
+    assert.equal(loaded.expectedCodeHash, TEST_EXPECTED_CODE_HASH);
     assert.equal(loaded.wsRpcUrl, 'wss://eth-ws.example.com/ws');
 
-    // 2) 暂存文件与已知金库线索读写
-    const staged = parseFlashLoopStageSetup({
-      operatorPrivateKey: TEST_OP_PK,
-      expectedOwner: TEST_OWNER_ADDR,
-      guardConfig: { ownerMaxLtvBps: 6500 },
-      wsRpcUrl: 'ws://127.0.0.1:8546',
-    }, []);
-    writeFlashLoopSetup(dir, staged.setup);
-    assert.equal(readFlashLoopSetup(dir)?.guardConfig.ownerMaxLtvBps, 6500);
-    writeFlashLoopKnown(dir, { operator: TEST_OP_ADDR, owner: TEST_OWNER_ADDR, vaultAddress: TEST_VAULT, updatedAt: Date.now() });
-    assert.equal(readFlashLoopKnown(dir)?.vaultAddress, TEST_VAULT);
-
-    // 3) RPC 更新字段解析
+    // 2) RPC 更新字段解析
     const rpcUpdate = parseFlashLoopWalletRpc({ rpcUrl: 'https://rpc.example.com', wsRpcUrl: '' });
     assert.equal(rpcUpdate.hasRpcUrl, true);
     assert.equal(rpcUpdate.rpcUrl, 'https://rpc.example.com');
     assert.equal(rpcUpdate.hasWsRpcUrl, true);
     assert.equal(rpcUpdate.wsRpcUrl, undefined);
 
-    // 4) 冷热分权与跨模块互斥拦截
-    assert.throws(() => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_OP_ADDR }, []), /不能与 Vault 金库地址相同/);
+    // 3) 缺少 expectedCodeHash / expectedOwner、冷热分权与跨模块互斥拦截
     assert.throws(
-      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT, expectedOwner: TEST_OP_ADDR }, []),
+      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT, expectedOwner: TEST_OWNER_ADDR }, []),
+      /expectedCodeHash/,
+    );
+    assert.throws(
+      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_OP_ADDR, expectedOwner: TEST_OWNER_ADDR, expectedCodeHash: TEST_EXPECTED_CODE_HASH }, []),
+      /不能与 Vault 金库地址相同/,
+    );
+    assert.throws(
+      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT, expectedOwner: TEST_OP_ADDR, expectedCodeHash: TEST_EXPECTED_CODE_HASH }, []),
       /Owner 冷钱包地址不能与 Operator/,
     );
     assert.throws(
-      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT }, [TEST_OP_ADDR]),
+      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT, expectedOwner: TEST_OWNER_ADDR, expectedCodeHash: TEST_EXPECTED_CODE_HASH }, [TEST_OP_ADDR]),
       /已被本平台其他模块/,
     );
     assert.throws(
-      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT }, [TEST_VAULT]),
+      () => parseFlashLoopWalletSetup({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT, expectedOwner: TEST_OWNER_ADDR, expectedCodeHash: TEST_EXPECTED_CODE_HASH }, [TEST_VAULT]),
       /地址冲突/,
     );
+
+    // 4) 旧版无指纹钱包文件严格 fail-closed 提示重新绑定，且不删除磁盘旧文件（保留回滚能力）
+    writeFileSync(join(dir, 'apyx-flash-loop-wallet.json'), JSON.stringify({
+      operatorPrivateKey: TEST_OP_PK,
+      vaultAddress: TEST_VAULT,
+      expectedOwner: TEST_OWNER_ADDR,
+    }), 'utf8');
+    assert.throws(() => readFlashLoopWallet(dir), /旧版循环贷金库配置/);
+    assert.ok(readFileSync(join(dir, 'apyx-flash-loop-wallet.json'), 'utf8').includes(TEST_VAULT));
 
     // 5) 损坏钱包文件抛出不含私钥的安全错
     writeFileSync(join(dir, 'apyx-flash-loop-wallet.json'), `{"operatorPrivateKey":"${TEST_OP_PK}"`, 'utf8');
@@ -1265,67 +1305,87 @@ test('flash-loop-wallet：0o600 原子持久化、冷热分权与跨模块钱包
     });
 
     removeFlashLoopWallet(dir);
-    removeFlashLoopSetup(dir);
     assert.equal(readFlashLoopWallet(dir), null);
-    assert.equal(readFlashLoopSetup(dir), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('readFlashLoopOnchainState：强制主网 chainId=1、逐字节校验运行时字节码并解码状态与仓位', async () => {
-  const iface = new Interface(FLASH_LOOP_ABI);
-  const encodedVaultState = iface.encodeFunctionResult('getVaultState', [[
+test('readFlashLoopOnchainState：两批同块锁定、{ from: operator } 隐私读取、expectedCodeHash 指纹与路由白名单核验', async () => {
+  const iface = new Interface(MORPHO_LOOP_ABI);
+  const coder = AbiCoder.defaultAbiCoder();
+  const g = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  const encodedVaultState = iface.encodeFunctionResult('getState', [
     TEST_OWNER_ADDR,
     '0x0000000000000000000000000000000000000000',
     TEST_OP_ADDR,
     false,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.minOracleCr,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxOracleCr,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxOracleStaleSec,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxBuyPrice,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.minBuyDiscountBps,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxLtvBps,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxTotalDebtUsdc,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxEquityPerTxUsdc,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowOperatorDeLoop,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMinSellPrice,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.minSellCrRatioBps,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxEquityTopUpPerTxUsdc,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowParaswapRouter,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowPendleRouter,
-    DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxVaultRate,
-  ]]);
-  const encodedPositionState = iface.encodeFunctionResult('getPositionState', [[
+    APYX_CONTRACTS.morphoBlue,
+    TEST_MARKET_ID,
+    APYX_CONTRACTS.usdc,
+    APYX_CONTRACTS.apyUsd,
+    6,
+    18,
+    APYX_MORPHO_MARKET_PARAMS.lltv,
+    g.maxBuyPrice,
+    g.minSellPrice,
+    g.maxLtvBps,
+    g.maxTotalDebt,
+    g.maxEquityPerTx,
+    g.maxEquityTopUpPerTx,
+    g.allowOperatorDeLoop,
+  ]);
+  const encodedPositionState = iface.encodeFunctionResult('getPositionState', [
     5_000n * 10n ** 18n,
     4_000_000_000_000_000n,
     4_000_000_000n,
     1_305_000_000_000_000_000_000_000n,
-    1_470_000_000_000_000_000n,
-    88_746_600n,
-    true,
     6130n,
     14029n,
     2_500_000_000n,
     0n,
-    0n,
     919_190_000_000n,
-  ]]);
+  ]);
+  const mcResult = coder.encode(
+    ['tuple(bool success,bytes returnData)[]'],
+    [[
+      { success: true, returnData: coder.encode(['uint256'], [1_000_000_000_000_000_000n]) },
+      { success: true, returnData: coder.encode(['uint256'], [0n]) },
+      { success: true, returnData: coder.encode(['uint256'], [0n]) },
+      { success: true, returnData: coder.encode(['uint256'], [1_470_000_000_000_000_000n]) },
+      { success: true, returnData: coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, 88_746_600n, 1_765_000_000n, 1_765_000_000n, 1n]) },
+    ]],
+  );
 
-  function makeStateRpc(chainHex: string, codeHex: string): RpcClient {
+  function makeStateRpc(chainHex: string, codeHex: string, opts: { unauth?: boolean; paraswapOk?: boolean; pendleOk?: boolean } = {}): RpcClient {
+    const seenFroms: string[] = [];
     return {
       async request() { throw new Error('unused'); },
       async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
         return calls.map(c => {
           if (c.method === 'eth_chainId') return { ok: true, result: chainHex };
           if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', timestamp: '0x69345000', baseFeePerGas: '0x3b9aca00' } };
-          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
           if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x5' };
           if (c.method === 'eth_getCode') return { ok: true, result: codeHex };
           if (c.method === 'eth_call') {
-            const data = (c.params[0] as { data: string }).data;
-            if (data === iface.getFunction('getVaultState')!.selector) return { ok: true, result: encodedVaultState };
-            return { ok: true, result: encodedPositionState };
+            const callObj = c.params[0] as { from?: string; to: string; data: string };
+            const to = callObj.to.toLowerCase();
+            const data = callObj.data.toLowerCase();
+            if (to === APYX_CONTRACTS.multicall3.toLowerCase() && data.startsWith(ABI_SELECTORS.aggregate3)) {
+              return { ok: true, result: mcResult };
+            }
+            seenFroms.push((callObj.from ?? '').toLowerCase());
+            if (opts.unauth || callObj.from?.toLowerCase() !== TEST_OP_ADDR) {
+              return { ok: false, error: new RpcError(3, 'execution reverted: NotAuthorized', MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR) };
+            }
+            if (data === encodeGetStateCall()) return { ok: true, result: encodedVaultState };
+            if (data === encodeGetPositionStateCall()) return { ok: true, result: encodedPositionState };
+            if (data === encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.paraswapV62)) {
+              return { ok: true, result: coder.encode(['bool'], [opts.paraswapOk ?? true]) };
+            }
+            if (data === encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.pendleV4)) {
+              return { ok: true, result: coder.encode(['bool'], [opts.pendleOk ?? false]) };
+            }
           }
           return { ok: false, error: new RpcError(-32601, 'unknown', null) };
         });
@@ -1333,36 +1393,59 @@ test('readFlashLoopOnchainState：强制主网 chainId=1、逐字节校验运行
     };
   }
 
-  const okState = await readFlashLoopOnchainState(makeStateRpc('0x1', FLASH_LOOP_RUNTIME_CODE), TEST_VAULT, TEST_OP_ADDR);
+  const okState = await readFlashLoopOnchainState(makeStateRpc('0x1', TEST_MOCK_RUNTIME_CODE), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID);
   assert.equal(okState.codeVerified, true);
   assert.equal(okState.codeHashMismatch, false);
+  assert.equal(okState.codeMissing, false);
+  assert.equal(okState.stateReadUnauthorized, false);
+  assert.equal(okState.marketMatches, true);
   assert.equal(okState.operatorMatches, true);
   assert.equal(okState.ownerSeparationOk, true);
-  assert.equal(okState.vaultState?.ownerMaxLtvBps, 6800);
-  assert.equal(okState.positionState?.debtUsdc, 4_000_000_000n);
-  assert.equal(okState.positionState?.morphoAvailableUsdc, 919_190_000_000n);
+  assert.equal(okState.paraswapAllowed, true);
+  assert.equal(okState.pendleAllowed, false);
+  assert.equal(okState.vaultState?.maxLtvBps, 6800);
+  assert.equal(okState.positionState?.debt, 4_000_000_000n);
+  assert.equal(okState.positionState?.morphoAvailableLoan, 919_190_000_000n);
+
+  // Operator 撤权触发 NotAuthorized -> stateReadUnauthorized=true
+  const unauthState = await readFlashLoopOnchainState(
+    makeStateRpc('0x1', TEST_MOCK_RUNTIME_CODE, { unauth: true }),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    TEST_MARKET_ID,
+  );
+  assert.equal(unauthState.codeVerified, true);
+  assert.equal(unauthState.stateReadUnauthorized, true);
+  assert.equal(unauthState.vaultState, null);
 
   // 字节码被篡改时标记 codeHashMismatch=true
-  const badCode = await readFlashLoopOnchainState(makeStateRpc('0x1', '0x6001600055'), TEST_VAULT, TEST_OP_ADDR);
+  const badCode = await readFlashLoopOnchainState(makeStateRpc('0x1', '0x6001600055'), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID);
   assert.equal(badCode.codeVerified, false);
   assert.equal(badCode.codeHashMismatch, true);
 
+  // 空代码标记 codeMissing=true
+  const emptyCode = await readFlashLoopOnchainState(makeStateRpc('0x1', '0x'), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID);
+  assert.equal(emptyCode.codeVerified, false);
+  assert.equal(emptyCode.codeMissing, true);
+
   // 非以太坊主网拒绝采信
-  await assert.rejects(() => readFlashLoopOnchainState(makeStateRpc('0x2105', FLASH_LOOP_RUNTIME_CODE), TEST_VAULT, TEST_OP_ADDR), /并非以太坊主网/);
+  await assert.rejects(() => readFlashLoopOnchainState(makeStateRpc('0x2105', TEST_MOCK_RUNTIME_CODE), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID), /并非以太坊主网/);
 });
 
-test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：预模拟拦截回滚、签名对照 ethers、严锁白名单防篡改', async () => {
-  function makeExecRpc(opts: { simRevert?: boolean; baseFeeHex?: string } = {}): RpcClient {
+test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验、预模拟拦截、签名对照 ethers、严锁白名单防篡改', async () => {
+  function makeExecRpc(opts: { simRevert?: boolean; baseFeeHex?: string; codeHex?: string } = {}): RpcClient {
     return {
       async request() { throw new Error('unused'); },
       async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
         return calls.map(c => {
           if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', baseFeePerGas: opts.baseFeeHex ?? '0x2540be400' } }; // 10 gwei
+          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', baseFeePerGas: opts.baseFeeHex ?? '0x2540be400' } };
           if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x7' };
-          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' }; // 1 ETH
-          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' }; // 2 gwei
-          if (c.method === 'eth_estimateGas') return { ok: true, result: '0xc3500' }; // 800,000
+          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
+          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' };
+          if (c.method === 'eth_getCode') return { ok: true, result: opts.codeHex ?? TEST_MOCK_RUNTIME_CODE };
+          if (c.method === 'eth_estimateGas') return { ok: true, result: '0xc3500' };
           if (c.method === 'eth_call') {
             if (opts.simRevert) return { ok: false, error: new RpcError(3, 'execution reverted: PriceOutOfBounds', null) };
             return { ok: true, result: '0x' };
@@ -1374,17 +1457,23 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：预模拟拦截回滚�
   }
 
   const loopParams = {
-    equityUsdc: 2_000_000_000n,
-    flashAmountUsdc: 4_800_000_000n,
-    minApyOut: 5_500n * 10n ** 18n,
-    routerMode: 'direct' as const,
-    routerData: '0x' as const,
+    equityLoan: 2_000_000_000n,
+    flashAmountLoan: 4_800_000_000n,
+    minColOut: 5_500n * 10n ** 18n,
+    router: FLASH_LOOP_CONTRACTS.paraswapV62,
+    routerData: '0xe3ead59e11223344' as const,
     deadlineBlock: 26_572_034n,
   };
 
+  // 0) 字节码指纹不匹配在签名前即拒签
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(makeExecRpc({ codeHex: '0x6099' }), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, { kind: 'execute_flash_loop', params: loopParams }),
+    /expectedCodeHash 不一致/,
+  );
+
   // 1) 预模拟回滚在签名前即被拦截
   await assert.rejects(
-    () => planFlashLoopOperatorTx(makeExecRpc({ simRevert: true }), TEST_VAULT, TEST_OP_ADDR, { kind: 'execute_flash_loop', params: loopParams }),
+    () => planFlashLoopOperatorTx(makeExecRpc({ simRevert: true }), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, { kind: 'execute_flash_loop', params: loopParams }),
     /链上预模拟回滚/,
   );
 
@@ -1393,6 +1482,7 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：预模拟拦截回滚�
     makeExecRpc(),
     TEST_VAULT,
     TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
     { kind: 'execute_flash_loop', params: loopParams },
     { maxGasGwei: 80, priorityFeeGwei: 3 },
   );
@@ -1427,128 +1517,38 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：预模拟拦截回滚�
   );
 });
 
-test('planFlashLoopVaultDeployment / signFlashLoopVaultDeployment / findExistingFlashLoopVault：一键部署与历史金库认领', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'apyx-fl-deploy-'));
-  try {
-    const { setup } = parseFlashLoopStageSetup({
-      operatorPrivateKey: TEST_OP_PK,
-      expectedOwner: TEST_OWNER_ADDR,
-    }, []);
-    const expectedAddr = getCreateAddress({ from: TEST_OP_ADDR, nonce: 3 }).toLowerCase();
-
-    const deployRpc: RpcClient = {
-      async request() { throw new Error('unused'); },
-      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-        return calls.map(c => {
-          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
-          if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', baseFeePerGas: '0x12a05f200' } }; // 5 gwei
-          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x3' };
-          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' }; // 1 ETH
-          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' };
-          if (c.method === 'eth_estimateGas') return { ok: true, result: '0x4c4b40' }; // 5,000,000
-          return { ok: false, error: new RpcError(-32601, 'unknown', null) };
-        });
-      },
-    };
-
-    const plan = await planFlashLoopVaultDeployment(deployRpc, setup);
-    assert.equal(plan.expectedVaultAddress, expectedAddr);
-    assert.equal(plan.nonce, 3);
-    const signed = signFlashLoopVaultDeployment(plan, TEST_OP_PK, TEST_OWNER_ADDR, plan.guardConfig);
-    const parsedTx = Transaction.from(signed.raw);
-    assert.equal(parsedTx.to, null);
-    assert.equal(parsedTx.value, 0n);
-    assert.equal(parsedTx.from?.toLowerCase(), TEST_OP_ADDR);
-
-    // 同 Nonce 加价替换至少提价 25% + 1 wei
-    const bumped = await planFlashLoopVaultDeployment(deployRpc, setup, {
-      nonce: 3,
-      hash: signed.hash,
-      expectedVaultAddress: expectedAddr,
-      gasLimit: plan.gasLimit,
-      maxFeePerGas: plan.maxFeePerGas,
-      maxPriorityFeePerGas: plan.maxPriorityFeePerGas,
-      at: Date.now() - 360_000,
-    });
-    assert.ok(BigInt(bumped.maxFeePerGas) > (BigInt(plan.maxFeePerGas) * 5n) / 4n);
-
-    // findExistingFlashLoopVault 命中历史 CREATE 地址
-    const iface = new Interface(FLASH_LOOP_ABI);
-    const vaultStateHex = iface.encodeFunctionResult('getVaultState', [[
-      TEST_OWNER_ADDR,
-      '0x0000000000000000000000000000000000000000',
-      TEST_OP_ADDR,
-      false,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.minOracleCr,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxOracleCr,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxOracleStaleSec,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxBuyPrice,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.minBuyDiscountBps,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxLtvBps,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMaxTotalDebtUsdc,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxEquityPerTxUsdc,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowOperatorDeLoop,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.ownerMinSellPrice,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.minSellCrRatioBps,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxEquityTopUpPerTxUsdc,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowParaswapRouter,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.allowPendleRouter,
-      DEFAULT_FLASH_LOOP_GUARD_CONFIG.maxVaultRate,
-    ]]);
-    const adoptRpc: RpcClient = {
-      async request() { throw new Error('unused'); },
-      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-        return calls.map(c => {
-          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x4' };
-          if (c.method === 'eth_getCode') {
-            const addr = String(c.params[0]).toLowerCase();
-            return { ok: true, result: addr === expectedAddr ? FLASH_LOOP_RUNTIME_CODE : '0x' };
-          }
-          if (c.method === 'eth_call') return { ok: true, result: vaultStateHex };
-          return { ok: false, error: new RpcError(-32601, 'unknown', null) };
-        });
-      },
-    };
-    const found = await findExistingFlashLoopVault(adoptRpc, dir, TEST_OP_ADDR, TEST_OWNER_ADDR, 4);
-    assert.equal(found, expectedAddr);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('buildFlashLoopOwnerCalldata：全部冷钱包管理/应急逃生/解锁 calldata 与 ethers.Interface 逐字节一致', () => {
-  const iface = new Interface(FLASH_LOOP_ABI);
+test('buildFlashLoopOwnerCalldata：全部 MorphoLoopVault 冷钱包管理/逃生 calldata 与 ethers.Interface 逐字节一致，并拒绝已废弃动作', () => {
+  const iface = new Interface(MORPHO_LOOP_ABI);
   const erc20Iface = new Interface(['function transfer(address to, uint256 value) returns (bool)']);
   const ctx = { vaultAddress: TEST_VAULT, operatorAddress: TEST_OP_ADDR };
 
-  // deploy
-  const dep = buildFlashLoopOwnerCalldata({ action: 'deploy', owner: TEST_OWNER_ADDR, operator: TEST_OP_ADDR }, ctx);
-  assert.equal(dep.to, null);
-  assert.equal(dep.value, '0');
-  assert.ok(dep.data.startsWith('0x6080'));
+  // 已移除的公开部署与协议解锁动作必须拒绝
+  for (const removed of ['deploy', 'setRouterEnabled', 'ownerStartUnlock', 'ownerClaimUnlock']) {
+    assert.throws(() => buildFlashLoopOwnerCalldata({ action: removed }, ctx), /不支持/);
+  }
 
   // depositUsdc
   const deposit = buildFlashLoopOwnerCalldata({ action: 'depositUsdc', amount: '2500.5' }, ctx);
   assert.equal(deposit.to, APYX_CONTRACTS.usdc.toLowerCase());
   assert.equal(deposit.data, erc20Iface.encodeFunctionData('transfer', [TEST_VAULT, 2_500_500_000n]).toLowerCase());
 
-  // setRouterEnabled
-  const routerToggle = buildFlashLoopOwnerCalldata({ action: 'setRouterEnabled', allowParaswap: true, allowPendle: false }, ctx);
-  assert.equal(routerToggle.data, iface.encodeFunctionData('setRouterEnabled', [true, false]).toLowerCase());
+  // setRouter
+  const routerToggle = buildFlashLoopOwnerCalldata({ action: 'setRouter', router: FLASH_LOOP_CONTRACTS.pendleV4, allowed: true }, ctx);
+  assert.equal(routerToggle.data, iface.encodeFunctionData('setRouter', [FLASH_LOOP_CONTRACTS.pendleV4, true]).toLowerCase());
 
   // ownerDeLoop
   const deLoop = buildFlashLoopOwnerCalldata({
     action: 'ownerDeLoop',
     repayShares: '123456',
-    withdrawCollateralApy: '500000000000000000000',
-    minUsdcOut: '600000000',
-    routerMode: 'pendle',
+    withdrawCollateral: '500000000000000000000',
+    minLoanOut: '600000000',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
     routerData: '0xa373cf1a00',
     deadlineBlock: '26572999',
   }, ctx);
   assert.equal(
     deLoop.data,
-    iface.encodeFunctionData('ownerDeLoop', [123456n, 500n * 10n ** 18n, 600_000_000n, 2, '0xa373cf1a00', 26_572_999n]).toLowerCase(),
+    iface.encodeFunctionData('ownerDeLoop', [123456n, 500n * 10n ** 18n, 600_000_000n, FLASH_LOOP_CONTRACTS.pendleV4, '0xa373cf1a00', 26_572_999n]).toLowerCase(),
   );
   assert.ok(deLoop.warnings.some(w => w.includes('绕过')));
 
@@ -1558,14 +1558,7 @@ test('buildFlashLoopOwnerCalldata：全部冷钱包管理/应急逃生/解锁 ca
   const wCol = buildFlashLoopOwnerCalldata({ action: 'ownerWithdrawCollateral', amount: '12.5', to: TEST_OWNER_ADDR }, ctx);
   assert.equal(wCol.data, iface.encodeFunctionData('ownerWithdrawCollateral', [12_500_000_000_000_000_000n, TEST_OWNER_ADDR]).toLowerCase());
 
-  // ownerStartUnlock & ownerClaimUnlock
-  const startUnlock = buildFlashLoopOwnerCalldata({ action: 'ownerStartUnlock', amount: '100' }, ctx);
-  assert.equal(startUnlock.data, iface.encodeFunctionData('ownerStartUnlock', [100n * 10n ** 18n]).toLowerCase());
-  assert.ok(startUnlock.warnings.some(w => w.includes('无 cancel') && w.includes('3 天')));
-  const claimUnlock = buildFlashLoopOwnerCalldata({ action: 'ownerClaimUnlock', tokenId: '42', receiver: TEST_OWNER_ADDR }, ctx);
-  assert.equal(claimUnlock.data, iface.encodeFunctionData('ownerClaimUnlock', [42n, TEST_OWNER_ADDR]).toLowerCase());
-
-  // withdrawToken / rescueERC20 / withdrawETH / Ownable2Step
+  // withdrawToken / rescueERC20 / withdrawETH / Ownable2Step / pause
   const wTok = buildFlashLoopOwnerCalldata({ action: 'withdrawToken', tokenAddress: APYX_CONTRACTS.apyUsd, amount: '5.25', to: TEST_OWNER_ADDR }, ctx);
   assert.equal(wTok.data, iface.encodeFunctionData('withdrawToken', [APYX_CONTRACTS.apyUsd, TEST_OWNER_ADDR, 5_250_000_000_000_000_000n]).toLowerCase());
   const rescue = buildFlashLoopOwnerCalldata({ action: 'rescueERC20', tokenAddress: APYX_CONTRACTS.apxUsd, to: TEST_OWNER_ADDR }, ctx);
@@ -1578,11 +1571,13 @@ test('buildFlashLoopOwnerCalldata：全部冷钱包管理/应急逃生/解锁 ca
   assert.equal(buildFlashLoopOwnerCalldata({ action: 'cancelOwnershipTransfer' }, ctx).data, iface.encodeFunctionData('cancelOwnershipTransfer').toLowerCase());
   assert.equal(buildFlashLoopOwnerCalldata({ action: 'pause' }, ctx).data, iface.encodeFunctionData('pause').toLowerCase());
   assert.equal(buildFlashLoopOwnerCalldata({ action: 'unpause' }, ctx).data, iface.encodeFunctionData('unpause').toLowerCase());
+  assert.equal(buildFlashLoopOwnerCalldata({ action: 'emergencyPause' }, ctx).data, iface.encodeFunctionData('emergencyPause').toLowerCase());
 });
 
 test('L206 静态门禁：所有 flash-loop 源码禁止直接调用 AbortSignal.any', () => {
   const root = process.cwd();
   const files = [
+    'src/apyx/flash-loop-codec.ts',
     'src/apyx/flash-loop-types.ts',
     'src/apyx/flash-loop-router.ts',
     'src/apyx/flash-loop-builder.ts',

@@ -16,7 +16,7 @@ const operations: Record<string, string> = {
   'vault-emergency-pause': '金库链上锁定', 'vault-invalidate': '金库链上作废',
   'fl-config': '循环贷保存参数', 'fl-start': '循环贷启动', 'fl-pause': '循环贷暂停', 'fl-stop': '循环贷停止',
   'fl-trigger': '循环贷手动开仓', 'fl-deloop': '循环贷单块平仓', 'fl-emergency-pause': '循环贷金库锁定',
-  'fl-vault-deploy': '部署循环贷金库', 'fl-dismiss': '循环贷核实归档', 'fl-reset-reverts': '重置回滚熔断',
+  'fl-dismiss': '循环贷核实归档', 'fl-reset-reverts': '重置回滚熔断',
 };
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };

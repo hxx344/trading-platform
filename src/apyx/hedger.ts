@@ -357,6 +357,7 @@ export class ApyxStrcHedger {
       const attentionIds: string[] = [];
       let settled = 0;
       for (const hedge of unsettled) {
+        if (signal.aborted) break;
         if (hedge.mode === 'observe') {
           this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '重启清理未结观察对冲' });
           settled++;
@@ -386,6 +387,7 @@ export class ApyxStrcHedger {
           reduceOnly: hedge.reduceOnly,
         };
         const res = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true, hedge.remoteId !== null);
+        if (signal.aborted) break;
         if (res.settled) {
           settled++;
         } else {
@@ -505,6 +507,9 @@ export class ApyxStrcHedger {
     try {
       rules = await this.readRules(signal);
     } catch (error) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
+      }
       const reason = `无法读取 Binance STRCUSDT 合约规则：${sanitizeExecError(error)}`;
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
@@ -522,6 +527,9 @@ export class ApyxStrcHedger {
     try {
       book = await this.readBook(signal, config.maxStrcStaleSec * 1000);
     } catch (error) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
+      }
       const reason = `无法读取新鲜 Binance STRCUSDT 盘口：${sanitizeExecError(error)}`;
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
@@ -755,6 +763,9 @@ export class ApyxStrcHedger {
         lastError = msg;
 
         if (!persisted) {
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           const reason = `对冲单未发出即中止：${msg}`;
           this.escalateAttention(positionId, reason);
           return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };

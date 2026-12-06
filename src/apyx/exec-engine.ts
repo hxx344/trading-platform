@@ -29,18 +29,23 @@ import {
   computeSellOrderAmounts,
   computeStrcHedgeQty,
   hedgeAccountKey,
+  idleAutoResumeView,
   isPositionApxCleared,
   isTrackingCowStatus,
+  parseApyxExecRuntimeIntent,
   sanitizeExecError,
   validateApyxExecConfig,
   vaultBuyOrderSatisfiesGuard,
   vaultSellOrderSatisfiesGuard,
   type ApyxApproveTxRecord,
+  type ApyxAutoResumeView,
   type ApyxCommandRecord,
   type ApyxCowOrderRecord,
   type ApyxExecConfig,
   type ApyxExecMode,
+  type ApyxExecRuntimeIntent,
   type ApyxExecStatus,
+  type ApyxExecWalletFingerprint,
   type ApyxHedgeRecord,
   type ApyxPositionRecord,
   type ApyxVaultTxRecord,
@@ -183,6 +188,11 @@ const VAULT_CANCEL_FAIL_ALERT_MS = 60_000;
 const COW_BOOT_PAGE_SIZE = 50;
 const MAX_COW_BOOT_PAGES = 20;
 const COW_ORPHAN_CHECK_BATCH = 64;
+const AUTO_RESUME_BACKOFF_MS: readonly number[] = [5_000, 10_000, 15_000, 30_000];
+const AUTO_RESUME_MAX_ATTEMPTS = 30;
+const AUTO_RESUME_MAX_WAIT_MS = 10 * 60_000;
+const AUTO_RESUME_ATTEMPT_TIMEOUT_MS = 15_000;
+const VAULT_DRAIN_MIN_ETH_WEI = 10n ** 14n;
 
 const USDC_LOWER = lower(APYX_CONTRACTS.usdc);
 const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
@@ -210,6 +220,9 @@ export interface ApyxExecEngineDeps {
   log?: (line: string) => void;
   cancelGraceMs?: number;
   urgentStrcTimeoutMs?: number;
+  autoResumeMaxAttempts?: number;
+  autoResumeMaxWaitMs?: number;
+  autoResumeBackoffMs?: readonly number[];
 }
 
 export interface ApyxTierPreview {
@@ -304,6 +317,7 @@ export interface ApyxExecStateView {
   recentOrders: ApyxCowOrderRecord[];
   activePositions: ApyxPositionRecord[];
   recentHedges: ApyxHedgeRecord[];
+  autoResume?: ApyxAutoResumeView;
   updatedAt: number;
 }
 
@@ -604,10 +618,14 @@ export class ApyxExecEngine {
   private readonly log: (line: string) => void;
   private readonly cancelGraceMs: number;
   private readonly urgentStrcTimeoutMs: number;
+  private readonly autoResumeMaxAttempts: number;
+  private readonly autoResumeMaxWaitMs: number;
+  private readonly autoResumeBackoffMs: readonly number[];
 
   // loopStopCtrl 中止周期轮询；ioStopCtrl 保持存活至 drain 完成，防止停机瞬间打断在途对冲或撤单
   private readonly loopStopCtrl = new AbortController();
   private readonly ioStopCtrl = new AbortController();
+  private autoResumeAttemptCtrl: AbortController | null = null;
   private draining = false;
   private closed = false;
   private drained = false;
@@ -654,6 +672,15 @@ export class ApyxExecEngine {
   private manualOnchainRefreshInflight: { epoch: number; promise: Promise<void> } | null = null;
   private lastViewedAt = 0;
   private readonly vaultReadHistory = new WeakMap<ApyxVaultWalletFile, { height: number; budget: ApyxOnchainWalletState | null }>();
+  private pendingAutoResume: {
+    intent: ApyxExecRuntimeIntent;
+    createdAt: number;
+    attempts: number;
+    nextAttemptAt: number;
+    lastError: string | null;
+    canceled?: boolean;
+  } | null = null;
+  private autoResumeView: ApyxAutoResumeView = idleAutoResumeView();
 
   // L205 缓存与 STRC 价格急跌跟踪
   private l205BlockedReason: string | null = null;
@@ -687,6 +714,11 @@ export class ApyxExecEngine {
     this.log = deps.log ?? (line => process.stderr.write(`[apyx-exec] ${line}\n`));
     this.cancelGraceMs = deps.cancelGraceMs ?? CANCEL_SETTLE_GRACE_MS;
     this.urgentStrcTimeoutMs = deps.urgentStrcTimeoutMs ?? URGENT_STRC_BOOK_TIMEOUT_MS;
+    this.autoResumeMaxAttempts = deps.autoResumeMaxAttempts ?? AUTO_RESUME_MAX_ATTEMPTS;
+    this.autoResumeMaxWaitMs = deps.autoResumeMaxWaitMs ?? AUTO_RESUME_MAX_WAIT_MS;
+    this.autoResumeBackoffMs = deps.autoResumeBackoffMs && deps.autoResumeBackoffMs.length > 0
+      ? deps.autoResumeBackoffMs
+      : AUTO_RESUME_BACKOFF_MS;
 
     this.cow = deps.cowClient ?? createCowClient({ fetchImpl: deps.fetchImpl });
     this.makeRpc = deps.createRpcClient ?? ((url, signal) => createEthMainnetRpc(url, { fetchImpl: deps.fetchImpl, signal }));
@@ -710,6 +742,163 @@ export class ApyxExecEngine {
     });
 
     this.reloadWalletFromDisk();
+    this.initAutoResumeFromDisk();
+  }
+
+  private currentWalletFingerprint(): ApyxExecWalletFingerprint | null {
+    if (!this.wallet) return null;
+    const domain = walletVaultDomain(this.wallet);
+    return {
+      mode: walletModeOf(this.wallet),
+      tradingAddress: walletTradingAddress(this.wallet),
+      operatorAddress: walletOperatorAddress(this.wallet),
+      vaultAddress: walletVaultAddress(this.wallet),
+      expectedOwner: walletExpectedOwner(this.wallet),
+      expectedCodeHash: walletExpectedCodeHash(this.wallet),
+      domainName: domain?.domainName ?? null,
+      domainVersion: domain?.domainVersion ?? null,
+    };
+  }
+
+  private walletFingerprintMatches(expected: ApyxExecWalletFingerprint | null): boolean {
+    const actual = this.currentWalletFingerprint();
+    if (!expected || !actual) return false;
+    return expected.mode === actual.mode
+      && expected.tradingAddress === actual.tradingAddress
+      && expected.operatorAddress === actual.operatorAddress
+      && expected.vaultAddress === actual.vaultAddress
+      && expected.expectedOwner === actual.expectedOwner
+      && expected.expectedCodeHash === actual.expectedCodeHash
+      && expected.domainName === actual.domainName
+      && expected.domainVersion === actual.domainVersion;
+  }
+
+  private buildRuntimeIntent(desiredStatus: 'running' | 'paused'): ApyxExecRuntimeIntent {
+    const isLive = this.mode === 'live';
+    return {
+      version: 1,
+      desiredStatus,
+      mode: this.mode,
+      configRevision: this.configState.revision,
+      walletFingerprint: isLive ? this.currentWalletFingerprint() : null,
+      binanceAccountKey: isLive ? hedgeAccountKey(this.binanceBinding) : null,
+      updatedAt: this.now(),
+    };
+  }
+
+  private persistRuntimeIntent(desiredStatus: 'running' | 'paused'): void {
+    const intent = this.buildRuntimeIntent(desiredStatus);
+    if (intent.mode === 'live' && (!intent.walletFingerprint || !intent.binanceAccountKey)) return;
+    this.store.saveRuntimeIntent(intent);
+  }
+
+  private clearPendingAutoResumeAndIntent(resetView = true): void {
+    this.pendingAutoResume = null;
+    this.store.clearRuntimeIntent();
+    if (resetView) this.autoResumeView = idleAutoResumeView();
+  }
+
+  private clearLiveAutoResumeIfAny(): void {
+    if (this.pendingAutoResume?.intent.mode === 'live') {
+      this.pendingAutoResume = null;
+      this.autoResumeView = idleAutoResumeView();
+    }
+    const raw = this.store.getRuntimeIntentRaw();
+    if (raw) {
+      const parsed = parseApyxExecRuntimeIntent(raw);
+      if (!parsed.ok || parsed.intent.mode === 'live') {
+        this.store.clearRuntimeIntent();
+      }
+    }
+  }
+
+  private blockAutoResume(intent: ApyxExecRuntimeIntent | null, reason: string, attempts = 0): void {
+    this.pendingAutoResume = null;
+    try {
+      this.store.clearRuntimeIntent();
+    } catch (err) {
+      this.log(`清除 runtime_intent 失败：${sanitizeExecError(err)}`);
+    }
+    this.autoResumeView = {
+      state: 'blocked',
+      targetStatus: intent?.desiredStatus ?? null,
+      targetMode: intent?.mode ?? null,
+      message: reason,
+      at: this.now(),
+      attempts,
+      lastError: reason,
+    };
+    this.log(`自动恢复已阻止：${reason}`);
+    this.onAlert?.('apyx-fault', `【Apyx 脱锚执行自动恢复已阻止】${reason}`);
+  }
+
+  private initAutoResumeFromDisk(): void {
+    const raw = this.store.getRuntimeIntentRaw();
+    if (!raw) return;
+    const parsed = parseApyxExecRuntimeIntent(raw);
+    if (!parsed.ok) {
+      this.blockAutoResume(null, `持久化运行意图损坏（${parsed.error}），已清空并保持停止`);
+      return;
+    }
+    const intent = parsed.intent;
+    if (this.haltReason !== null) {
+      this.blockAutoResume(intent, `存在未清除的熔断停机原因，已拒绝自动恢复：${this.haltReason}`);
+      return;
+    }
+    if (intent.configRevision !== this.configState.revision) {
+      this.blockAutoResume(intent, `参数版本已变更（重启前 v${intent.configRevision}，当前 v${this.configState.revision}），请核对后手动启动`);
+      return;
+    }
+    if (intent.mode === 'live') {
+      if (this.walletError || !this.wallet) {
+        this.blockAutoResume(intent, `磁盘热钱包不可用或已移除（${this.walletError ?? '未录入'}），已拒绝自动恢复实盘`);
+        return;
+      }
+      if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
+        this.blockAutoResume(intent, '热钱包或 Vault 金库身份已变更，已拒绝自动恢复实盘');
+        return;
+      }
+      if (
+        this.wallet.mode === 'vault'
+        && (!walletExpectedOwner(this.wallet) || !walletExpectedCodeHash(this.wallet) || !walletVaultDomain(this.wallet))
+      ) {
+        this.blockAutoResume(intent, '通用代理金库缺少冷钱包 Owner、代码指纹或自定义 EIP-712 域配置，无法自动恢复实盘');
+        return;
+      }
+      if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
+        this.blockAutoResume(intent, 'Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
+        return;
+      }
+    }
+    const at = this.now();
+    this.pendingAutoResume = {
+      intent,
+      createdAt: at,
+      attempts: 0,
+      nextAttemptAt: 0,
+      lastError: null,
+    };
+    this.autoResumeView = {
+      state: 'pending',
+      targetStatus: intent.desiredStatus,
+      targetMode: intent.mode,
+      message: `服务重启后正在核验并自动恢复${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态' : '运行'}`,
+      at,
+      attempts: 0,
+      lastError: null,
+    };
+  }
+
+  /** L207：实盘启动或自动恢复前复核磁盘钱包文件未被删除或改写。 */
+  private verifyDiskWalletForLive(): void {
+    try {
+      this.requireActiveWalletOnDisk();
+    } catch (error) {
+      const reason = error instanceof ContractError ? error.message : '磁盘上的 Apyx 钱包文件已被移除或更改（L207）';
+      this.purgeRevokedWalletMemory(reason);
+      this.walletError = '磁盘上的 Apyx 钱包文件已被移除或更改（L207）';
+      throw new ContractError(409, 'wallet_revoked', reason);
+    }
   }
 
   private scheduleHalt(reason: string): void {
@@ -825,6 +1014,7 @@ export class ApyxExecEngine {
 
   isHighFreqNeeded(): boolean {
     if (this.status === 'running') return true;
+    if (this.pendingAutoResume !== null) return true;
     if (this.store.listTrackingCowOrders().length > 0) return true;
     if (this.store.listActivePositions().length > 0) return true;
     if (this.store.listPendingApproveTxs().length > 0) return true;
@@ -895,6 +1085,8 @@ export class ApyxExecEngine {
     const reasons: string[] = [];
     if (this.mode === 'live' && (this.status === 'running' || this.status === 'paused')) {
       reasons.push('Apyx CoW 执行处于实盘运行/暂停态，请先在 Apyx 页面停止实盘');
+    } else if (this.pendingAutoResume?.intent.mode === 'live') {
+      reasons.push('Apyx CoW 执行正在等待重启自动恢复实盘，请等待恢复完成或取消自动恢复');
     }
     const livePositions = this.store.listActivePositions('live');
     if (livePositions.length > 0) {
@@ -1043,6 +1235,15 @@ export class ApyxExecEngine {
           }
           throw error;
         }
+        if (this.status === 'running' || this.status === 'paused') {
+          this.persistRuntimeIntent(this.status);
+        } else if (this.pendingAutoResume !== null) {
+          this.blockAutoResume(
+            this.pendingAutoResume.intent,
+            '等待重启自动恢复期间策略参数已修改，请核对最新参数后手动启动',
+            this.pendingAutoResume.attempts,
+          );
+        }
         return { referenceId: `rev-${this.configState.revision}`, value: this.stateView() };
       },
     );
@@ -1087,6 +1288,7 @@ export class ApyxExecEngine {
         if (!opAddr || !tradeAddr || !this.wallet) {
           throw new ContractError(409, 'wallet_missing', '请先在「热钱包与授权」页签录入专用以太坊主网热钱包');
         }
+        this.verifyDiskWalletForLive();
         if (!input.confirmWallet || lower(input.confirmWallet) !== tradeAddr) {
           throw new ContractError(
             409,
@@ -1133,6 +1335,8 @@ export class ApyxExecEngine {
         if (blockers.length > 0) {
           throw new ContractError(409, 'live_not_ready', blockers[0]!);
         }
+        // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘钱包未被吊销
+        this.verifyDiskWalletForLive();
       }
 
       this.mode = input.mode;
@@ -1145,20 +1349,25 @@ export class ApyxExecEngine {
       this.cooldownReason = null;
       this.blockReason = null;
       this.consecutiveCowErrors = 0;
-      this.store.setMeta('halt_reason', null);
+      this.pendingAutoResume = null;
+      this.autoResumeView = idleAutoResumeView();
       const walletMode = this.walletMode();
       const opAddr = this.operatorAddress();
       const tradeAddr = this.tradingAddress();
-      if (tradeAddr) {
-        this.store.setMeta('last_wallet_address', tradeAddr);
-        this.store.setMeta('last_trading_address', tradeAddr);
-      }
-      if (opAddr) {
-        this.store.setMeta('last_operator_address', opAddr);
-      }
-      if (walletMode) {
-        this.store.setMeta('last_wallet_mode', walletMode);
-      }
+      this.store.tx(() => {
+        this.store.setMeta('halt_reason', null);
+        this.persistRuntimeIntent('running');
+        if (tradeAddr) {
+          this.store.setMeta('last_wallet_address', tradeAddr);
+          this.store.setMeta('last_trading_address', tradeAddr);
+        }
+        if (opAddr) {
+          this.store.setMeta('last_operator_address', opAddr);
+        }
+        if (walletMode) {
+          this.store.setMeta('last_wallet_mode', walletMode);
+        }
+      });
       this.onWakeFeed?.();
       this.onAlert?.(
         'apyx-progress',
@@ -1180,6 +1389,9 @@ export class ApyxExecEngine {
       if (this.status === 'running') {
         this.controlEpoch++;
         this.status = 'paused';
+        this.pendingAutoResume = null;
+        this.autoResumeView = idleAutoResumeView();
+        this.persistRuntimeIntent('paused');
         markDispatched();
         await this.cancelAllActiveBuyOrders('手动暂停接新单', this.ioStopCtrl.signal);
       }
@@ -1194,6 +1406,7 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'session_mismatch', '会话编号已变更，请刷新页面核对当前状态');
       }
       this.controlEpoch++;
+      this.clearPendingAutoResumeAndIntent(true);
       if (this.status !== 'halted') {
         this.status = 'stopped';
         this.sessionId = null;
@@ -1204,23 +1417,84 @@ export class ApyxExecEngine {
     });
   }
 
-  emergencyCancel(input: { requestId: string; expectedSessionId?: unknown }, subject: string): Promise<ApyxExecStateView> {
-    return this.runIdempotent('emergency-cancel', input.requestId, subject, input, 'apyx-emergency', async markDispatched => {
-      const expectedSessionId = input.expectedSessionId === undefined || input.expectedSessionId === null
-        ? null
-        : requireSessionIdToken(input.expectedSessionId);
-      if (expectedSessionId && this.sessionId && expectedSessionId !== this.sessionId) {
-        throw new ContractError(409, 'session_mismatch', '会话编号已变更，请刷新后重试');
-      }
+  cancelAutoResume(): Promise<ApyxExecStateView> {
+    if (this.pendingAutoResume !== null && this.status === 'stopped') {
+      this.pendingAutoResume.canceled = true;
       this.controlEpoch++;
-      this.status = 'halted';
-      this.haltReason = '人工触发一键急停全撤';
-      this.store.setMeta('halt_reason', this.haltReason);
-      markDispatched();
-      await this.cancelAllActiveBuyOrders('手动一键急停全撤', this.ioStopCtrl.signal);
-      this.onAlert?.('apyx-fault', '【Apyx 一键急停全撤】已撤销全部在途 CoW 买单并冻结新开仓，后台将继续追踪未到期订单与既有持仓');
-      return { referenceId: this.sessionId ?? 'emergency', value: this.stateView() };
+      this.autoResumeAttemptCtrl?.abort();
+    }
+    return this.enqueueLifecycle(async () => {
+      if (this.pendingAutoResume !== null) {
+        this.controlEpoch++;
+        this.clearPendingAutoResumeAndIntent(true);
+        return this.stateView();
+      }
+      if (this.status === 'running' || this.status === 'paused') {
+        throw new ContractError(409, 'already_resumed', '自动恢复已完成，引擎当前处于运行/暂停态，如需停机请点击停止会话');
+      }
+      if (this.autoResumeView.state !== 'idle') {
+        this.autoResumeView = idleAutoResumeView();
+      }
+      return this.stateView();
     });
+  }
+
+  private isFreshCommandRequest(requestId: unknown): boolean {
+    if (typeof requestId !== 'string' || !requestId.trim()) return false;
+    return !this.inFlightCommands.has(requestId) && !this.store.getCommandAnySubject(requestId);
+  }
+
+  private preemptAutoResumeForEmergency(reason: string): () => void {
+    if (this.pendingAutoResume === null || this.status !== 'stopped') return () => undefined;
+    const preempted = this.pendingAutoResume;
+    preempted.canceled = true;
+    this.controlEpoch++;
+    this.autoResumeAttemptCtrl?.abort();
+    return () => {
+      if (this.pendingAutoResume === preempted) {
+        this.blockAutoResume(preempted.intent, reason, preempted.attempts);
+      }
+    };
+  }
+
+  emergencyCancel(input: { requestId: string; expectedSessionId?: unknown }, subject: string): Promise<ApyxExecStateView> {
+    const validSessionPrecheck = input.expectedSessionId === undefined
+      || input.expectedSessionId === null
+      || (
+        typeof input.expectedSessionId === 'string'
+        && input.expectedSessionId.length <= 64
+        && /^apx-s-[0-9-]+$/.test(input.expectedSessionId)
+        && (!this.sessionId || input.expectedSessionId === this.sessionId)
+      );
+    const finalizePreempt = this.isFreshCommandRequest(input.requestId) && validSessionPrecheck
+      ? this.preemptAutoResumeForEmergency('人工触发一键急停全撤已中止自动恢复，本次急停未能落定，请核对后手动处理')
+      : () => undefined;
+    try {
+      return this.runIdempotent('emergency-cancel', input.requestId, subject, input, 'apyx-emergency', async markDispatched => {
+        const expectedSessionId = input.expectedSessionId === undefined || input.expectedSessionId === null
+          ? null
+          : requireSessionIdToken(input.expectedSessionId);
+        if (expectedSessionId && this.sessionId && expectedSessionId !== this.sessionId) {
+          throw new ContractError(409, 'session_mismatch', '会话编号已变更，请刷新后重试');
+        }
+        this.controlEpoch++;
+        this.status = 'halted';
+        this.haltReason = '人工触发一键急停全撤';
+        this.pendingAutoResume = null;
+        this.autoResumeView = idleAutoResumeView();
+        this.store.tx(() => {
+          this.store.setMeta('halt_reason', this.haltReason);
+          this.store.clearRuntimeIntent();
+        });
+        markDispatched();
+        await this.cancelAllActiveBuyOrders('手动一键急停全撤', this.ioStopCtrl.signal);
+        this.onAlert?.('apyx-fault', '【Apyx 一键急停全撤】已撤销全部在途 CoW 买单并冻结新开仓，后台将继续追踪未到期订单与既有持仓');
+        return { referenceId: this.sessionId ?? 'emergency', value: this.stateView() };
+      }).finally(finalizePreempt);
+    } catch (error) {
+      finalizePreempt();
+      throw error;
+    }
   }
 
   unwindPosition(input: {
@@ -1341,6 +1615,7 @@ export class ApyxExecEngine {
       writeApyxWallet(this.dataDir, parsed.wallet);
       this.walletEpoch++;
       this.wallet = parsed.wallet;
+      this.clearLiveAutoResumeIfAny();
       this.walletError = null;
       this.onchainWallet = preOnchainWallet;
       this.onchainVault = preOnchainVault;
@@ -1365,7 +1640,7 @@ export class ApyxExecEngine {
     });
   }
 
-  private purgeRevokedWalletMemory(): void {
+  private purgeRevokedWalletMemory(reason = '磁盘上的 Apyx 钱包文件已被移除或更改（L207），已取消自动恢复实盘'): void {
     if (this.wallet) {
       this.wallet = null;
       this.walletError = null;
@@ -1376,6 +1651,10 @@ export class ApyxExecEngine {
       this.lastVaultCancelFailAt = 0;
       this.lastVaultCancelFailEthWei = null;
       this.walletEpoch++;
+    }
+    if (this.pendingAutoResume?.intent.mode === 'live') {
+      const pending = this.pendingAutoResume;
+      this.blockAutoResume(pending.intent, reason, pending.attempts + 1);
     }
   }
 
@@ -1464,6 +1743,7 @@ export class ApyxExecEngine {
       removeApyxWallet(this.dataDir);
       this.walletEpoch++;
       this.wallet = null;
+      this.clearLiveAutoResumeIfAny();
       this.walletError = null;
       this.onchainWallet = null;
       this.onchainVault = null;
@@ -1631,49 +1911,69 @@ export class ApyxExecEngine {
   }
 
   vaultEmergencyPause(input: { requestId: string; confirmWallet?: unknown }, subject: string): Promise<ApyxExecStateView> {
-    return this.runIdempotent('vault-emergency-pause', input.requestId, subject, input, 'apyx-vault-tx', async markDispatched => {
-      if (!this.wallet || this.walletMode() !== 'vault') {
-        throw new ContractError(409, 'vault_mode_required', '仅 Vault 冷热分权模式支持触发 emergencyPause');
-      }
-      const vaultAddr = this.vaultAddress()!;
-      if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
-        throw new ContractError(400, 'invalid_confirm', '缺少 Vault 金库确认地址');
-      }
-      if (lower(input.confirmWallet.trim()) !== vaultAddr) {
-        throw new ContractError(409, 'wallet_mismatch', '确认地址与当前 Vault 金库地址不一致');
-      }
-      if (this.store.listPendingVaultTxs(vaultAddr).length > 0) {
-        throw new ContractError(409, 'vault_tx_pending', '已有在途 Vault 交易。需立即急停时，请在钱包页生成 pause() 调用并由冷 Owner 的独立账户提交，在途原哈希继续核对');
-      }
-      const res = await this.executeVaultOperatorTx({ kind: 'emergency_pause' }, {
-        reason: '人工触发 Vault emergencyPause() 链上急停',
-        signal: this.ioStopCtrl.signal,
-        markDispatched,
-        throwOnError: true,
-      });
-      if (!res.tx) {
-        throw new ContractError(502, 'vault_tx_failed', res.error ?? '未能发出 Vault emergencyPause() 链上急停交易');
-      }
-      const tx = res.tx;
-      this.controlEpoch++;
-      this.status = 'halted';
-      this.haltReason = '人工触发 Vault 链上 emergencyPause()';
-      this.store.setMeta('halt_reason', this.haltReason);
-      const nowMs = this.now();
-      for (const order of this.store.listTrackingCowOrders('live')) {
-        if (order.walletMode === 'vault' && lower(order.owner) === vaultAddr && ['prepared', 'open', 'canceling', 'unknown'].includes(order.status)) {
-          this.store.updateCowOrder({
-            ...order,
-            status: 'canceling',
-            cancelRequestedAt: order.cancelRequestedAt ?? nowMs,
-            updatedAt: nowMs,
-            error: 'Vault 已触发 emergencyPause()，等待链上确认与订单结清',
-          });
+    const vaultAddrPre = this.wallet && this.walletMode() === 'vault' ? this.vaultAddress() : null;
+    const validPrecheck = Boolean(
+      vaultAddrPre
+      && typeof input.confirmWallet === 'string'
+      && lower(input.confirmWallet.trim()) === vaultAddrPre
+      && this.store.listPendingVaultTxs(vaultAddrPre).length === 0,
+    );
+    const finalizePreempt = this.isFreshCommandRequest(input.requestId) && validPrecheck
+      ? this.preemptAutoResumeForEmergency('人工触发 Vault 链上急停已中止自动恢复，本次链上提交未能落定，请核对后手动处理')
+      : () => undefined;
+    try {
+      return this.runIdempotent('vault-emergency-pause', input.requestId, subject, input, 'apyx-vault-tx', async markDispatched => {
+        if (!this.wallet || this.walletMode() !== 'vault') {
+          throw new ContractError(409, 'vault_mode_required', '仅 Vault 冷热分权模式支持触发 emergencyPause');
         }
-      }
-      this.onAlert?.('apyx-fault', `【Apyx Vault 链上紧急熔断已发出】已调用 emergencyPause()，交易 ${tx.txHash.slice(0, 12)}…`);
-      return { referenceId: tx.txHash, value: this.stateView() };
-    });
+        const vaultAddr = this.vaultAddress()!;
+        if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
+          throw new ContractError(400, 'invalid_confirm', '缺少 Vault 金库确认地址');
+        }
+        if (lower(input.confirmWallet.trim()) !== vaultAddr) {
+          throw new ContractError(409, 'wallet_mismatch', '确认地址与当前 Vault 金库地址不一致');
+        }
+        if (this.store.listPendingVaultTxs(vaultAddr).length > 0) {
+          throw new ContractError(409, 'vault_tx_pending', '已有在途 Vault 交易。需立即急停时，请在钱包页生成 pause() 调用并由冷 Owner 的独立账户提交，在途原哈希继续核对');
+        }
+        const res = await this.executeVaultOperatorTx({ kind: 'emergency_pause' }, {
+          reason: '人工触发 Vault emergencyPause() 链上急停',
+          signal: this.ioStopCtrl.signal,
+          markDispatched,
+          throwOnError: true,
+        });
+        if (!res.tx) {
+          throw new ContractError(502, 'vault_tx_failed', res.error ?? '未能发出 Vault emergencyPause() 链上急停交易');
+        }
+        const tx = res.tx;
+        this.controlEpoch++;
+        this.status = 'halted';
+        this.haltReason = '人工触发 Vault 链上 emergencyPause()';
+        this.pendingAutoResume = null;
+        this.autoResumeView = idleAutoResumeView();
+        this.store.tx(() => {
+          this.store.setMeta('halt_reason', this.haltReason);
+          this.store.clearRuntimeIntent();
+        });
+        const nowMs = this.now();
+        for (const order of this.store.listTrackingCowOrders('live')) {
+          if (order.walletMode === 'vault' && lower(order.owner) === vaultAddr && ['prepared', 'open', 'canceling', 'unknown'].includes(order.status)) {
+            this.store.updateCowOrder({
+              ...order,
+              status: 'canceling',
+              cancelRequestedAt: order.cancelRequestedAt ?? nowMs,
+              updatedAt: nowMs,
+              error: 'Vault 已触发 emergencyPause()，等待链上确认与订单结清',
+            });
+          }
+        }
+        this.onAlert?.('apyx-fault', `【Apyx Vault 链上紧急熔断已发出】已调用 emergencyPause()，交易 ${tx.txHash.slice(0, 12)}…`);
+        return { referenceId: tx.txHash, value: this.stateView() };
+      }).finally(finalizePreempt);
+    } catch (error) {
+      finalizePreempt();
+      throw error;
+    }
   }
 
   vaultInvalidateOrders(input: {
@@ -1984,6 +2284,15 @@ export class ApyxExecEngine {
         this.pruneVerifiedLiveBuyFills(epochNow, this.onchainWallet ?? previous ?? null, false);
       }
     }
+
+    // 4.5 重启自动恢复：在 boot 与晚成交核对之后执行，串行过 lifecycleQueue 并受 controlEpoch / walletEpoch 保护
+    if (this.pendingAutoResume && !this.draining && !this.closed && !signal.aborted) {
+      const prevStatus = this.status;
+      const prevMode = this.mode;
+      await this.tryAutoResume(signal);
+      // P0-2（L091/L100）：切入运行/暂停态后本拍立刻退出，交由下一高频拍按新模式重新采集 snap/cfg/Binance 盘口，杜绝恢复前 observe 公开价渗漏
+      if (this.status !== prevStatus || this.mode !== prevMode) return;
+    }
     if (this.mode === 'live' && !this.bootRecovered) return;
 
     const remainingUnverified = this.currentUnverifiedBuyFills(this.walletEpoch);
@@ -2068,6 +2377,294 @@ export class ApyxExecEngine {
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
     this.blockReason = null;
     await this.syncBuyLadder(anchor.anchorCr, strcLive.price, signal, tickEpoch, tickSessionId, hedgeVersion, cfg, postFill);
+  }
+
+  private async tryAutoResume(parentSignal: AbortSignal): Promise<void> {
+    const initial = this.pendingAutoResume;
+    if (!initial || initial.canceled || this.closed || this.draining || this.loopStopCtrl.signal.aborted || parentSignal.aborted) return;
+    if (this.now() < initial.nextAttemptAt) return;
+
+    await this.enqueueLifecycle(async () => {
+      const pending = this.pendingAutoResume;
+      if (!pending || pending.canceled || this.closed || this.draining || this.loopStopCtrl.signal.aborted || parentSignal.aborted) return;
+      if (this.now() < pending.nextAttemptAt) return;
+      if (this.status !== 'stopped') {
+        this.pendingAutoResume = null;
+        return;
+      }
+
+      const attemptEpoch = this.controlEpoch;
+      const attemptWalletEpoch = this.walletEpoch;
+      const intent = pending.intent;
+      const stillValid = (): boolean => !this.closed
+        && !this.draining
+        && !this.loopStopCtrl.signal.aborted
+        && !parentSignal.aborted
+        && this.pendingAutoResume === pending
+        && !pending.canceled
+        && this.status === 'stopped'
+        && this.controlEpoch === attemptEpoch
+        && this.walletEpoch === attemptWalletEpoch;
+
+      const failDeterministic = (reason: string): void => {
+        if (!stillValid()) return;
+        this.blockAutoResume(intent, reason, pending.attempts + 1);
+      };
+
+      const deferTransient = (reason: string): void => {
+        if (!stillValid()) return;
+        pending.attempts += 1;
+        pending.lastError = reason;
+        const nowMs = this.now();
+        if (pending.attempts >= this.autoResumeMaxAttempts || nowMs - pending.createdAt >= this.autoResumeMaxWaitMs) {
+          this.blockAutoResume(intent, `重启自动恢复重试超限（已重试 ${pending.attempts} 次）：${reason}`, pending.attempts);
+          return;
+        }
+        const delay = this.autoResumeBackoffMs[Math.min(pending.attempts - 1, this.autoResumeBackoffMs.length - 1)]!;
+        pending.nextAttemptAt = nowMs + delay;
+        this.autoResumeView = {
+          state: 'pending',
+          targetStatus: intent.desiredStatus,
+          targetMode: intent.mode,
+          message: `等待重启自动恢复${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态' : '运行'}（第 ${pending.attempts} 次核验未就绪，稍后自动重试）`,
+          at: nowMs,
+          attempts: pending.attempts,
+          lastError: reason,
+        };
+      };
+
+      if (this.haltReason !== null) {
+        failDeterministic(`存在未清除的熔断停机原因：${this.haltReason}`);
+        return;
+      }
+      if (intent.configRevision !== this.configState.revision) {
+        failDeterministic(`等待恢复期间参数版本已变更（原 v${intent.configRevision}，当前 v${this.configState.revision}），请核对后手动启动`);
+        return;
+      }
+
+      if (intent.mode === 'live') {
+        const attemptCtrl = new AbortController();
+        this.autoResumeAttemptCtrl = attemptCtrl;
+        try {
+          const bootSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+          const preflightSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+          if (!this.bootRecovered) {
+            await this.recoverOnBoot(bootSignal);
+            if (this.haltReason !== null) return;
+            if (!stillValid()) return;
+            if (!this.bootRecovered) {
+              deferTransient(this.bootRecoveryError ?? '冷启动核对尚未完成');
+              return;
+            }
+          }
+
+          if (!this.wallet || this.walletError) {
+            failDeterministic(`热钱包不可用或已移除：${this.walletError ?? '未录入'}`);
+            return;
+          }
+          try {
+            this.verifyDiskWalletForLive();
+          } catch (err) {
+            if (this.autoResumeView.state !== 'blocked') {
+              this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+            }
+            return;
+          }
+          if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
+            failDeterministic('热钱包或 Vault 金库身份已变更，已拒绝自动恢复实盘');
+            return;
+          }
+          if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
+            failDeterministic('Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
+            return;
+          }
+
+        const activeLivePos = this.store.listActivePositions('live');
+        const hasActiveLivePos = activeLivePos.length > 0;
+        const attention = activeLivePos.filter(p => p.status === 'attention');
+        if (attention.length > 0) {
+          failDeterministic(`存在 ${attention.length} 笔待人工核对的异常持仓，已拒绝自动恢复实盘`);
+          return;
+        }
+        const modeNow = this.walletMode();
+        const tradeAddr = this.tradingAddress();
+        if (modeNow && tradeAddr) {
+          const foreignPos = activeLivePos.filter(p => p.walletMode !== modeNow || p.tradingAddress?.toLowerCase() !== tradeAddr);
+          if (foreignPos.length > 0) {
+            failDeterministic(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓`);
+            return;
+          }
+          const foreignOrders = this.store.listTrackingCowOrders('live').filter(o => o.walletMode !== modeNow || lower(o.owner) !== tradeAddr);
+          if (foreignOrders.length > 0) {
+            failDeterministic(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单`);
+            return;
+          }
+        }
+        const key = hedgeAccountKey(this.binanceBinding);
+        if (activeLivePos.some(pos => !key || pos.binanceAccountKey !== key)) {
+          failDeterministic('未结持仓的原 Binance 账户缺失或与当前配置不符');
+          return;
+        }
+        if (this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && (!key || o.binanceAccountKey !== key))) {
+          failDeterministic('未结 CoW 买单的原 Binance 对冲账户缺失或与当前配置不符');
+          return;
+        }
+        if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
+          deferTransient('仍有在途 STRC 对冲委托尚未结清');
+          return;
+        }
+
+        const beforeAppliedSeq = this.walletPollAppliedSeq;
+        const walletState = await this.refreshWalletOnchainState(preflightSignal, true);
+        if (this.haltReason !== null) return;
+        if (!stillValid()) return;
+        if ((!walletState && this.walletPollAppliedSeq <= beforeAppliedSeq) || !this.onchainWallet || this.onchainWalletError) {
+          deferTransient(`无法核对以太坊主网钱包状态：${this.onchainWalletError ?? '节点不可用'}`);
+          return;
+        }
+
+        if (this.wallet.mode === 'vault') {
+          const pendingUnlocated = this.store.unlocatedDeploys(walletOperatorAddress(this.wallet), 1)[0];
+          if (pendingUnlocated) {
+            failDeterministic(`旧金库部署 ${pendingUnlocated.txHash} 的原发送者或 nonce 尚待核实，请核验后再手动启动实盘`);
+            return;
+          }
+          const v = this.onchainVault;
+          if (!v) {
+            deferTransient('尚未读到通用金库合约链上状态');
+            return;
+          }
+          if (!v.codeVerified && !v.codeHashMismatch && !v.codeMissing && !v.stateReadUnauthorized && Boolean(v.error)) {
+            deferTransient(v.error!);
+            return;
+          }
+          const vIssue = vaultIdentityError(v, walletExpectedOwner(this.wallet));
+          if (vIssue) {
+            if (vIssue.status === 502) {
+              deferTransient(vIssue.message);
+              return;
+            }
+            failDeterministic(vIssue.message);
+            return;
+          }
+          if (v.error) {
+            deferTransient(`读取通用金库状态失败：${v.error}`);
+            return;
+          }
+          if (v.paused !== false) {
+            failDeterministic('金库当前处于链上暂停状态（paused=true），需冷钱包 Owner 执行 unpause');
+            return;
+          }
+          if (v.orderEpoch === null || BigInt(v.orderEpoch) <= 0n) {
+            failDeterministic('金库 orderEpoch 无效（须 > 0）');
+            return;
+          }
+          if (v.maxBuyPriceRaw === null || BigInt(v.maxBuyPriceRaw) <= 0n) {
+            failDeterministic('金库静态买价上限 maxBuyPrice 为 0，当前禁止挂买单');
+            return;
+          }
+          if (v.maxOrderDuration === null || v.maxOrderDuration < 60) {
+            failDeterministic(`金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration ?? '未知'}s）低于 60s 最低要求`);
+            return;
+          }
+          if (this.configState.config.orderTtlSec > v.maxOrderDuration) {
+            failDeterministic(`配置 orderTtlSec（${this.configState.config.orderTtlSec}s）超出金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration}s）`);
+            return;
+          }
+        }
+
+        try {
+          await this.hedger.readRules(preflightSignal, true);
+          await this.hedger.readBook(preflightSignal, this.configState.config.maxStrcStaleSec * 1000);
+        } catch (error) {
+          if (!stillValid()) return;
+          deferTransient(`Binance STRCUSDT 预检失败：${sanitizeExecError(error)}`);
+          return;
+        }
+        if (!stillValid()) return;
+
+        await this.refreshL205Status(preflightSignal, true);
+        if (!stillValid()) return;
+        if (this.l205BlockedReason) {
+          if (this.l205BlockedReason.startsWith('L205 隔离核验读取失败')) {
+            deferTransient(this.l205BlockedReason);
+          } else {
+            failDeterministic(this.l205BlockedReason);
+          }
+          return;
+        }
+
+        // P0-1：显式按 intent.mode 查当日已实现亏损，禁止误读重启默认 observe 账本
+        const dailyLoss = this.dailyLossReason(this.now(), this.configState.config, intent.mode);
+        if (dailyLoss) {
+          failDeterministic(dailyLoss);
+          return;
+        }
+
+        // P1-1：存在活跃实盘持仓时允许恢复 running（保障自动退出与平空保护，新挂买单仍受运行时风控拦截）；
+        // 无活跃持仓时，瞬态预言机异常走退避重试，确定性资金/授权/Gas 缺口走阻断。
+        if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
+          const cfg = this.configState.config;
+          const gasIssues = this.buyGasBlockers(this.onchainWallet, modeNow, cfg.minEthGas);
+          if (gasIssues.length > 0) {
+            failDeterministic(gasIssues[0]!);
+            return;
+          }
+          const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
+          const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
+          const minTierUsdc = Math.min(...cfg.tiers.filter(t => t.enabled).map(t => t.amountUsdc));
+          const fundPrefix = modeNow === 'vault' ? 'Vault 金库' : '热钱包';
+          if (usdc < minTierUsdc) {
+            failDeterministic(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+            return;
+          }
+          if (allowUsdc < minTierUsdc) {
+            failDeterministic(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+            return;
+          }
+        }
+
+          // P2-2（L091/L207）：全部网络 await 结束、切态落盘前同步复核磁盘钱包未被吊销
+          try {
+            this.verifyDiskWalletForLive();
+          } catch (err) {
+            if (this.autoResumeView.state !== 'blocked') {
+              this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+            }
+            return;
+          }
+        } finally {
+          attemptCtrl.abort();
+          if (this.autoResumeAttemptCtrl === attemptCtrl) this.autoResumeAttemptCtrl = null;
+        }
+      }
+
+      if (!stillValid()) return;
+      this.mode = intent.mode;
+      this.status = intent.desiredStatus;
+      this.sessionSeq++;
+      this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
+      this.controlEpoch++;
+      this.haltReason = null;
+      this.cooldownUntil = null;
+      this.cooldownReason = null;
+      this.blockReason = null;
+      this.consecutiveCowErrors = 0;
+      this.pendingAutoResume = null;
+      const msg = `服务更新/重启核验通过，已自动恢复${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态（继续跟踪既有持仓退出）' : '运行'}`;
+      this.autoResumeView = {
+        state: 'resumed',
+        targetStatus: intent.desiredStatus,
+        targetMode: intent.mode,
+        message: msg,
+        at: this.now(),
+        attempts: pending.attempts + 1,
+        lastError: null,
+      };
+      this.persistRuntimeIntent(intent.desiredStatus);
+      this.onWakeFeed?.();
+      this.onAlert?.('apyx-progress', `【Apyx 脱锚执行已自动恢复】${msg}`);
+    });
   }
 
   /** 冷启动核对（单飞互斥）：恢复未结 approve、Binance STRC 委托、中断中的 hedging/unwinding 持仓与远端孤儿 CoW 单。 */
@@ -2302,6 +2899,11 @@ export class ApyxExecEngine {
       if (pendingArchive) {
         this.bootRecovered = false;
         this.bootRecoveryError = `旧 CoW 订单等待最终链核对（${pendingArchive.orderUid.slice(0, 12)}）：${pendingArchive.error ?? '分批核验中'}`;
+        return;
+      }
+      if (signal.aborted || this.closed) {
+        this.bootRecovered = false;
+        this.bootRecoveryError = '冷启动核对被中止';
         return;
       }
       this.bootRecovered = true;
@@ -3032,8 +3634,8 @@ export class ApyxExecEngine {
     return false;
   }
 
-  private dailyLossReason(at: number, cfg: ApyxExecConfig): string | null {
-    const pnl = this.store.sumTodayRealizedPnl(utcDayStart(at), this.mode);
+  private dailyLossReason(at: number, cfg: ApyxExecConfig, mode: ApyxExecMode = this.mode): string | null {
+    const pnl = this.store.sumTodayRealizedPnl(utcDayStart(at), mode);
     return pnl <= -cfg.maxDailyLossUsd ? `当日已实现亏损 $${Math.abs(pnl).toFixed(2)} 达到上限 $${cfg.maxDailyLossUsd}` : null;
   }
 
@@ -4674,11 +5276,27 @@ export class ApyxExecEngine {
 
   private async triggerHalt(reason: string): Promise<void> {
     this.controlEpoch++;
+    const hadPending = this.pendingAutoResume;
+    this.pendingAutoResume = null;
+    if (hadPending || this.autoResumeView.state === 'pending') {
+      this.autoResumeView = {
+        state: 'blocked',
+        targetStatus: hadPending?.intent.desiredStatus ?? this.autoResumeView.targetStatus,
+        targetMode: hadPending?.intent.mode ?? this.autoResumeView.targetMode,
+        message: `触发熔断停机，已终止自动恢复：${reason}`,
+        at: this.now(),
+        attempts: (hadPending?.attempts ?? this.autoResumeView.attempts) + 1,
+        lastError: reason,
+      };
+    }
     if (this.status === 'halted' && this.haltReason === reason) return;
     this.status = 'halted';
     this.haltReason = reason;
     try {
-      this.store.setMeta('halt_reason', reason);
+      this.store.tx(() => {
+        this.store.setMeta('halt_reason', reason);
+        this.store.clearRuntimeIntent();
+      });
     } catch (err) {
       this.log(`落盘 halt_reason 失败：${sanitizeExecError(err)}`);
     }
@@ -5012,6 +5630,7 @@ export class ApyxExecEngine {
       recentOrders: this.store.listRecentCowOrders(30),
       activePositions,
       recentHedges: this.store.listRecentHedges(30),
+      autoResume: { ...this.autoResumeView },
       updatedAt: this.lastTickAt || t,
     };
   }
@@ -5063,7 +5682,30 @@ export class ApyxExecEngine {
         if (!this.closed) {
           // 撤单窗口独立在等待阶段之后创建，且 waitInFlightMs=0（上方已等满 DRAIN_WAIT_MS），确保单笔挂起绝不耗尽撤单超时
           const cancelSignal = anySignal([drainCtrl.signal], DRAIN_CANCEL_TIMEOUT_MS);
-          await this.cancelAllActiveBuyOrders('服务停止撤单', cancelSignal, 0).catch(() => undefined);
+          const ethWei = this.onchainWallet !== null ? BigInt(this.onchainWallet.ethWei) : null;
+          const skipLiveVaultZeroEthCancel = this.walletMode() === 'vault'
+            && this.configState.config.minEthGas === 0
+            && (
+              ethWei === null
+              || ethWei < VAULT_DRAIN_MIN_ETH_WEI
+              || (this.lastVaultCancelFailEthWei !== null && ethWei <= BigInt(this.lastVaultCancelFailEthWei))
+            );
+          if (skipLiveVaultZeroEthCancel) {
+            const obsActive = this.store.listTrackingCowOrders('observe').filter(
+              o => o.side === 'buy_apx' && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
+            );
+            if (obsActive.length > 0) {
+              await this.cancelOrderBatch(obsActive, '服务停止撤单', cancelSignal).catch(() => undefined);
+            }
+            const liveActive = this.store.listTrackingCowOrders('live').filter(
+              o => o.side === 'buy_apx' && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
+            );
+            if (liveActive.length > 0) {
+              this.log('Vault 零 ETH 模式停机跳过实盘买单链上作废，重启后将继续跟踪或按短 TTL 自然到期');
+            }
+          } else {
+            await this.cancelAllActiveBuyOrders('服务停止撤单', cancelSignal, 0).catch(() => undefined);
+          }
         }
       } finally {
         drainCtrl.abort();

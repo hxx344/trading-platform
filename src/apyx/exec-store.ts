@@ -21,6 +21,7 @@ import {
   type ApyxCowOrderRecord,
   type ApyxExecConfig,
   type ApyxExecMode,
+  type ApyxExecRuntimeIntent,
   type ApyxHedgeRecord,
   type ApyxPositionRecord,
   type ApyxVaultTxRecord,
@@ -670,6 +671,18 @@ export class ApyxExecStore {
         'INSERT INTO apyx_exec_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       ).run(key, value);
     }
+  }
+
+  getRuntimeIntentRaw(): string | null {
+    return this.getMeta('runtime_intent');
+  }
+
+  saveRuntimeIntent(intent: ApyxExecRuntimeIntent): void {
+    this.setMeta('runtime_intent', JSON.stringify(intent));
+  }
+
+  clearRuntimeIntent(): void {
+    this.setMeta('runtime_intent', null);
   }
 
   // ---- Approve Txs ----

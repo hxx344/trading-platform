@@ -245,6 +245,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <span className={`apyx-pill ${EXEC_STATUS_TONES[execState.status]}`}>
               执行 {EXEC_STATUS_LABELS[execState.status]}（{execState.mode === 'live' ? '实盘' : '观察'}）
             </span>
+            {execState.autoResume?.state === 'pending' ? (
+              <span className="apyx-pill warn">恢复核验中</span>
+            ) : null}
             {execState.wallet.mode === 'vault' ? (
               <span className={`apyx-pill ${execState.wallet.vault?.paused ? 'err' : 'info'}`}>
                 {execState.wallet.vault?.paused ? 'Vault 已锁定' : 'Vault 冷热分权'}
@@ -255,12 +258,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <span className={`apyx-pill ${FLASH_LOOP_STATUS_TONES[flashState.status]}`}>
               循环贷 {FLASH_LOOP_STATUS_LABELS[flashState.status]}（{flashState.mode === 'live' ? '实盘' : '观察'}）
             </span>
+            {flashState.autoResume?.state === 'pending' ? (
+              <span className="apyx-pill warn">循环贷恢复核验中</span>
+            ) : null}
             {flashState.wallet.onchain?.vaultState?.paused ? (
               <span className="apyx-pill err">循环贷金库已锁定</span>
-            ) : !flashState.wallet.configured && flashState.wallet.setup ? (
-              <span className={`apyx-pill ${flashState.wallet.setup.stage === 'deploying' ? 'warn' : 'info'}`}>
-                {flashState.wallet.setup.stage === 'deploying' ? '循环贷金库部署中' : '循环贷金库待部署'}
-              </span>
             ) : null}
           </> : null}
           {snap ? <>
@@ -336,7 +338,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 apyUSD 循环贷状态…" />
     ) : tab === 'trade' ? (
       execState ? (
-        <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
+        <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onCommit={execLive.commit} onExpired={onExpired} />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
         <StatePanel kind="error" title="无法读取 Apyx 执行状态" detail={execLive.error?.message ?? '执行面不可用或网络离线'}>
           <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>

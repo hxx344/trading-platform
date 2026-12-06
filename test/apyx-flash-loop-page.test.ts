@@ -5,23 +5,37 @@ import test from 'node:test';
 import { APYX_CONTRACTS } from '../src/apyx/contracts.ts';
 import {
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
-  FLASH_LOOP_GUARD_BOUNDS,
-} from '../src/apyx/flash-loop-deploy.ts';
+  MORPHO_LOOP_MAX_AMOUNT_CAP,
+  MORPHO_LOOP_MAX_PRICE_BOUND,
+  MORPHO_LOOP_MIN_LTV_BPS,
+  computeRuntimeCodeHash,
+} from '../src/apyx/flash-loop-codec.ts';
 import {
   computeRealAnchorLtvCapBps,
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_CONFIG_BOUNDS,
+  FLASH_LOOP_CONTRACTS,
+  MORPHO_APY_USDC_LLTV_18,
   validateFlashLoopConfig,
 } from '../src/apyx/flash-loop-types.ts';
 import { buildFlashLoopOwnerCalldata, serializeFlashLoopGuardConfig } from '../src/apyx/flash-loop-wallet.ts';
 import { APYX_TABS, apyxHref } from '../web/src/apyx-exec-form.ts';
 import {
-  buildFlClaimUnlockRequest,
+  clearFlashLoopBinding,
+  flBindingMatchesWallet,
+  flBoundFundingBlocker,
+  flBrowserLiveStartBlocker,
+  flVaultIntentBlocker,
+  readFlashLoopBinding,
+  saveFlashLoopBinding,
+  type FlashLoopVaultBinding,
+} from '../web/src/apyx-flash-loop-binding.ts';
+import {
   buildFlOwnerDeLoopRequest,
+  buildFlOwnerWithdrawCollateralRequest,
   buildFlQuickDepositRequest,
   buildFlQuickWithdrawRequest,
-  buildFlRouterToggleRequest,
-  buildFlStartUnlockRequest,
+  buildFlSetRouterRequest,
   buildFlashLoopOwnerCalldataRequest,
   buildFlashLoopRpcPatch,
   buildFlashLoopSafeTxBuilderJson,
@@ -29,14 +43,11 @@ import {
   computeRouteSlippageBps,
   computeUnlockReceiptFeeInfo,
   DEFAULT_FLASH_LOOP_GUARD_DRAFT,
-  FLASH_LOOP_DEPLOY_REDEPLOY_AFTER_MS,
   FLASH_LOOP_GUARD_UI_BOUNDS,
   FLASH_LOOP_OWNER_ACTIONS,
   flashLoopConfigToDraft,
   flashLoopDeLoopBlocker,
   flashLoopDeLoopConfirmText,
-  flashLoopDeployBlocker,
-  flashLoopDeployConfirmText,
   flashLoopEmergencyPauseConfirmText,
   flashLoopGuardSummary,
   flashLoopLiveStartBlocker,
@@ -49,16 +60,15 @@ import {
   guardDraftFromFlashLoopSerialized,
   hasFlashLoopLiveToClose,
   parseBuilderSummaryBadge,
+  parseFlashLoopProfileJson,
   parseOptionalFiniteNumber,
   previewFlashLoopLeverage,
   resolveFlashLoopDeLoopMode,
   validateFlashLoopBindDraft,
   validateFlashLoopConfigDraft,
   validateFlashLoopGuardDraft,
-  validateFlashLoopStageDraft,
   ZERO_ETH_ADDRESS,
   type FlashLoopOwnerCalldataDraft,
-  type FlashLoopSetupView,
   type FlashLoopStateView,
 } from '../web/src/apyx-flash-loop-form.ts';
 import {
@@ -73,6 +83,8 @@ const OWNER_ADDR = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const OP_ADDR = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
 const NEW_OWNER_ADDR = '0xcccccccccccccccccccccccccccccccccccccccc';
 const DUMMY_PK = '22'.repeat(32);
+const MOCK_CODE_HASH = computeRuntimeCodeHash('0x600560005260206000f3');
+const MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
 
 function makeReadyState(overrides: Partial<FlashLoopStateView> = {}): FlashLoopStateView {
   return {
@@ -102,6 +114,8 @@ function makeReadyState(overrides: Partial<FlashLoopStateView> = {}): FlashLoopS
       vaultAddress: VAULT_ADDR,
       operatorAddress: OP_ADDR,
       expectedOwner: OWNER_ADDR,
+      expectedCodeHash: MOCK_CODE_HASH,
+      marketId: MARKET_ID,
       rpcHost: 'eth.example.com',
       wsRpcHost: 'ws.example.com',
       flashbotsIdentityAddress: '0xdddddddddddddddddddddddddddddddddddddddd',
@@ -114,51 +128,56 @@ function makeReadyState(overrides: Partial<FlashLoopStateView> = {}): FlashLoopS
         operatorNonce: 5,
         operatorEthWei: '250000000000000000',
         vaultAddress: VAULT_ADDR,
+        expectedCodeHash: MOCK_CODE_HASH,
+        codeHashActual: MOCK_CODE_HASH,
         codeVerified: true,
         codeHashMismatch: false,
+        codeMissing: false,
+        stateReadUnauthorized: false,
+        marketMatches: true,
         operatorMatches: true,
         ownerSeparationOk: true,
+        paraswapAllowed: true,
+        pendleAllowed: true,
         vaultEthWei: '0',
+        apxBalance: '0',
+        vaultRate18: '1469600000000000000',
+        cappedCr1e8: '88841400',
+        cappedCrUpdatedAtMs: 1_800_000_000_000,
         vaultState: {
           owner: OWNER_ADDR,
           pendingOwner: ZERO_ETH_ADDRESS,
           operator: OP_ADDR,
           paused: false,
-          minOracleCr: '70000000',
-          maxOracleCr: '100000000',
-          maxOracleStaleSec: 604800,
-          ownerMaxBuyPrice: '92000000',
-          minBuyDiscountBps: 800,
-          ownerMaxLtvBps: 6800,
-          ownerMaxTotalDebtUsdc: '50000000000',
-          maxEquityPerTxUsdc: '20000000000',
+          morpho: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+          marketId: MARKET_ID,
+          loanToken: APYX_CONTRACTS.usdc.toLowerCase(),
+          collateralToken: APYX_CONTRACTS.apyUsd.toLowerCase(),
+          loanDecimals: 6,
+          collateralDecimals: 18,
+          lltv: MORPHO_APY_USDC_LLTV_18.toString(),
+          maxBuyPrice: '150000000',
+          minSellPrice: '155000000',
+          maxLtvBps: 6800,
+          maxTotalDebt: '50000000000',
+          maxEquityPerTx: '20000000000',
+          maxEquityTopUpPerTx: '2000000000',
           allowOperatorDeLoop: true,
-          ownerMinSellPrice: '94000000',
-          minSellCrRatioBps: 9400,
-          maxEquityTopUpPerTxUsdc: '2000000000',
-          allowParaswapRouter: true,
-          allowPendleRouter: true,
-          maxVaultRate: '3000000000000000000',
         },
         positionState: {
-          collateralApy: '0',
+          collateral: '0',
           borrowShares: '0',
-          debtUsdc: '0',
+          debt: '0',
           oraclePrice: '1305600000000000000000000',
-          vaultRate: '1469600000000000000',
-          cr: '88841400',
-          crValid: true,
           ltvBps: 0,
           healthFactor1e4: '0',
-          usdcBalance: '5000000000',
-          apyBalance: '0',
-          apxBalance: '0',
-          morphoAvailableUsdc: '250000000000',
+          loanBalance: '5000000000',
+          collateralBalance: '0',
+          morphoAvailableLoan: '250000000000',
         },
         checkedAt: 1_800_000_000_000,
         error: null,
       },
-      setup: null,
       lastError: null,
     },
     binance: {
@@ -252,16 +271,11 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
   assert.equal('wsRpcUrl' in defaultDraft, false);
 });
 
-test('金库 GuardConfig 护栏常数与后端 FLASH_LOOP_GUARD_BOUNDS 逐项 1:1 同步且跨边隔离一致', () => {
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minOracleCrMinRaw, FLASH_LOOP_GUARD_BOUNDS.minOracleCrMin);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minOracleCrMaxRaw, FLASH_LOOP_GUARD_BOUNDS.minOracleCrMax);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxOracleStaleSecMin, FLASH_LOOP_GUARD_BOUNDS.maxOracleStaleSecMin);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxOracleStaleSecMax, FLASH_LOOP_GUARD_BOUNDS.maxOracleStaleSecMax);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.ownerMaxLtvBpsMin, FLASH_LOOP_GUARD_BOUNDS.ownerMaxLtvBpsMin);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.ownerMaxLtvBpsMax, FLASH_LOOP_GUARD_BOUNDS.ownerMaxLtvBpsMax);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.ownerMaxTotalDebtUsdcMaxRaw, FLASH_LOOP_GUARD_BOUNDS.ownerMaxTotalDebtUsdcMax);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxVaultRateMinRaw, FLASH_LOOP_GUARD_BOUNDS.maxVaultRateMin);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxVaultRateMaxRaw, FLASH_LOOP_GUARD_BOUNDS.maxVaultRateMax);
+test('金库 7 项静态 GuardConfig 护栏常数与后端 1:1 同步且跨边隔离一致', () => {
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw, MORPHO_LOOP_MAX_PRICE_BOUND);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMaxRaw, MORPHO_LOOP_MAX_PRICE_BOUND);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxLtvBpsMin, MORPHO_LOOP_MIN_LTV_BPS);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxTotalDebtMaxRaw, MORPHO_LOOP_MAX_AMOUNT_CAP);
 
   const defaultCheck = validateFlashLoopGuardDraft(DEFAULT_FLASH_LOOP_GUARD_DRAFT);
   assert.equal(defaultCheck.ok, true);
@@ -271,17 +285,17 @@ test('金库 GuardConfig 护栏常数与后端 FLASH_LOOP_GUARD_BOUNDS 逐项 1:
     assert.equal(validateFlashLoopGuardDraft(roundTrip).ok, true);
   }
 
+  // 支持 apyUSD 高于 1.05（例如 1.50 / 1.55 / 2.20），并强制 maxLtvBps < 8600
+  assert.equal(validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '1.80', minSellPrice: '2.20', maxLtvBps: '8599' }).ok, true);
+  assert.equal(validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxLtvBps: '8600' }).ok, false);
+
   // 开启 allowOperatorDeLoop 时强制跨边隔离
   assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, allowOperatorDeLoop: true, ownerMaxBuyPrice: '0.94', ownerMinSellPrice: '0.94' }).ok,
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, allowOperatorDeLoop: true, maxBuyPrice: '1.55', minSellPrice: '1.55' }).ok,
     false,
   );
   assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, allowOperatorDeLoop: true, minBuyDiscountBps: '800', minSellCrRatioBps: '9200' }).ok,
-    false,
-  );
-  assert.equal(
-    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, allowOperatorDeLoop: false, ownerMaxBuyPrice: '0.95', ownerMinSellPrice: '0.94' }).ok,
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, allowOperatorDeLoop: false, maxBuyPrice: '1.55', minSellPrice: '1.50' }).ok,
     true,
   );
   assert.match(flashLoopGuardSummary(serializeFlashLoopGuardConfig(DEFAULT_FLASH_LOOP_GUARD_CONFIG)), /LTV ≤ 68%/);
@@ -327,30 +341,27 @@ test('防周末陈旧 CR 杠杆与健康因子预览与后端 computeRealAnchorL
   assert.equal(dryMorpho.estFlashUsdc, 0);
 });
 
-test('一键部署暂存、绑定校验、部署阻断与全部 18 项冷钱包 Owner Calldata + Safe JSON 对齐后端', () => {
-  const stageOk = validateFlashLoopStageDraft({
-    expectedOwner: OWNER_ADDR,
-    operatorPrivateKey: DUMMY_PK,
-    rpcUrl: 'https://eth.example.com',
-    wsRpcUrl: 'wss://eth.example.com/ws',
-    guard: DEFAULT_FLASH_LOOP_GUARD_DRAFT,
-  });
-  assert.equal(stageOk.ok, true);
-  assert.equal(
-    validateFlashLoopStageDraft({
-      expectedOwner: ZERO_ETH_ADDRESS,
-      operatorPrivateKey: DUMMY_PK,
-      rpcUrl: '',
-      wsRpcUrl: '',
-      guard: DEFAULT_FLASH_LOOP_GUARD_DRAFT,
-    }).ok,
-    false,
-  );
+test('MorphoLoopVault profile.json 导入、5 元组绑定校验与全部 17 项冷钱包 Owner Calldata + 中性 Safe JSON 对齐后端', () => {
+  const profileCheck = parseFlashLoopProfileJson(JSON.stringify({
+    schemaVersion: 1,
+    contractType: 'MorphoLoopVault',
+    chainId: 1,
+    vaultAddress: VAULT_ADDR,
+    expectedCodeHash: MOCK_CODE_HASH,
+    owner: OWNER_ADDR,
+    operator: OP_ADDR,
+    morpho: APYX_CONTRACTS.morphoBlue,
+    marketId: MARKET_ID,
+  }));
+  assert.equal(profileCheck.ok, true);
+  assert.equal(parseFlashLoopProfileJson(JSON.stringify({ schemaVersion: 1, contractType: 'MorphoLoopVault', chainId: 1, mnemonic: 'x' })).ok, false);
 
   const bindOk = validateFlashLoopBindDraft({
     vaultAddress: VAULT_ADDR,
-    operatorPrivateKey: DUMMY_PK,
     expectedOwner: OWNER_ADDR,
+    expectedCodeHash: MOCK_CODE_HASH,
+    marketId: MARKET_ID,
+    operatorPrivateKey: DUMMY_PK,
     rpcUrl: '',
     wsRpcUrl: '',
   });
@@ -358,104 +369,56 @@ test('一键部署暂存、绑定校验、部署阻断与全部 18 项冷钱包 
   assert.equal(
     validateFlashLoopBindDraft({
       vaultAddress: VAULT_ADDR,
-      operatorPrivateKey: DUMMY_PK,
       expectedOwner: VAULT_ADDR,
+      expectedCodeHash: MOCK_CODE_HASH,
+      marketId: MARKET_ID,
+      operatorPrivateKey: DUMMY_PK,
+      rpcUrl: '',
+      wsRpcUrl: '',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlashLoopBindDraft({
+      vaultAddress: VAULT_ADDR,
+      expectedOwner: OWNER_ADDR,
+      expectedCodeHash: '0x' + '00'.repeat(32),
+      marketId: MARKET_ID,
+      operatorPrivateKey: DUMMY_PK,
       rpcUrl: '',
       wsRpcUrl: '',
     }).ok,
     false,
   );
 
-  const setup: FlashLoopSetupView = {
-    stage: 'staged',
-    operatorAddress: OP_ADDR,
-    expectedOwner: OWNER_ADDR,
-    flashbotsIdentityAddress: '0xdddddddddddddddddddddddddddddddddddddddd',
-    guardConfig: serializeFlashLoopGuardConfig(DEFAULT_FLASH_LOOP_GUARD_CONFIG),
-    rpcHost: 'eth.example.com',
-    wsRpcHost: 'ws.example.com',
-    customRpc: true,
-    checkedAt: 1_800_000_000_000,
-    ethWei: '200000000000000000',
-    nonce: 0,
-    estDeployGas: '5500000',
-    estDeployFeeWei: '120000000000000000',
-    gasEstimated: true,
-    rpcError: null,
-    deploy: null,
-    deployError: null,
-  };
-  assert.equal(flashLoopDeployBlocker(setup, 1_800_000_010_000, null), null);
-  assert.match(flashLoopDeployConfirmText(setup), /ApyxFlashLoopVault/);
-  assert.match(
-    flashLoopDeployBlocker(
-      {
-        ...setup,
-        stage: 'deploying',
-        deploy: {
-          nonce: 0,
-          hash: `0x${'ab'.repeat(32)}`,
-          expectedVaultAddress: VAULT_ADDR,
-          gasLimit: '5500000',
-          maxFeePerGas: '20000000000',
-          maxPriorityFeePerGas: '2000000000',
-          at: 1_800_000_000_000,
-        },
-      },
-      1_800_000_060_000,
-      null,
-    ) ?? '',
-    /等待主网确认/,
-  );
-  assert.equal(
-    flashLoopDeployBlocker(
-      {
-        ...setup,
-        stage: 'deploying',
-        deploy: {
-          nonce: 0,
-          hash: `0x${'ab'.repeat(32)}`,
-          expectedVaultAddress: VAULT_ADDR,
-          gasLimit: '5500000',
-          maxFeePerGas: '20000000000',
-          maxPriorityFeePerGas: '2000000000',
-          at: 1_800_000_000_000,
-        },
-      },
-      1_800_000_000_000 + FLASH_LOOP_DEPLOY_REDEPLOY_AFTER_MS,
-      null,
-    ),
-    null,
-  );
-
-  // 全部 18 项 Owner Calldata 经 buildFlashLoopOwnerCalldataRequest 直连后端 buildFlashLoopOwnerCalldata 验证
+  // 全部 17 项 Owner Calldata 经 buildFlashLoopOwnerCalldataRequest 直连后端 buildFlashLoopOwnerCalldata 验证
   const baseDraft: FlashLoopOwnerCalldataDraft = {
     action: 'setGuardConfig',
     vaultAddress: VAULT_ADDR,
-    owner: OWNER_ADDR,
-    operator: OP_ADDR,
     newOperator: ZERO_ETH_ADDRESS,
     newOwner: NEW_OWNER_ADDR,
     depositUsdcAmount: '2500',
-    allowParaswap: true,
-    allowPendle: false,
+    routerAddress: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerAllowed: true,
     repayAssetsUsdc: '1000',
     repayShares: '500000000000',
     repayBy: 'assets',
     withdrawCollateralApy: '500',
     minUsdcOut: '600',
-    routerMode: 'direct',
-    routerData: '0x',
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000120',
-    unlockApyAmount: '200',
-    unlockTokenId: '42',
     tokenAddress: APYX_CONTRACTS.usdc,
     to: OWNER_ADDR,
     amountRaw: '100000000',
     amountWei: '100000000000000000',
+    marketLoanToken: APYX_CONTRACTS.usdc,
+    marketCollateralToken: APYX_CONTRACTS.apyUsd,
+    marketOracle: FLASH_LOOP_CONTRACTS.morphoApyUsdcOracle,
+    marketIrm: FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm,
+    marketLltv: MORPHO_APY_USDC_LLTV_18.toString(),
     guard: DEFAULT_FLASH_LOOP_GUARD_DRAFT,
   };
-  assert.equal(FLASH_LOOP_OWNER_ACTIONS.length, 18);
+  assert.equal(FLASH_LOOP_OWNER_ACTIONS.length, 17);
   for (const item of FLASH_LOOP_OWNER_ACTIONS) {
     const req = buildFlashLoopOwnerCalldataRequest({ ...baseDraft, action: item.id });
     assert.equal(req.ok, true, `action=${item.id} 应通过前端校验`);
@@ -465,17 +428,15 @@ test('一键部署暂存、绑定校验、部署阻断与全部 18 项冷钱包 
       const rawJson = JSON.parse(formatFlashLoopCalldataJson(reply)) as { to: string | null; value: string; data: string };
       assert.equal(rawJson.value, '0');
       const safeRes = buildFlashLoopSafeTxBuilderJson(reply, { createdAt: 1_800_000_000_000 });
-      if (item.id === 'deploy') {
-        assert.equal(safeRes.ok, false);
-      } else {
-        assert.equal(safeRes.ok, true);
-        if (safeRes.ok) {
-          const parsedSafe = JSON.parse(safeRes.json) as { version: string; chainId: string; transactions: { to: string; data: string }[] };
-          assert.equal(parsedSafe.version, '1.0');
-          assert.equal(parsedSafe.chainId, '1');
-          assert.equal(parsedSafe.transactions[0]!.to, reply.to);
-          assert.equal(parsedSafe.transactions[0]!.data, reply.data);
-        }
+      assert.equal(safeRes.ok, true);
+      if (safeRes.ok) {
+        assert.ok(safeRes.filename.startsWith('vault-'));
+        const parsedSafe = JSON.parse(safeRes.json) as { version: string; chainId: string; meta: { name: string }; transactions: { to: string; data: string }[] };
+        assert.equal(parsedSafe.version, '1.0');
+        assert.equal(parsedSafe.chainId, '1');
+        assert.equal(parsedSafe.meta.name, `Vault · ${reply.action}`);
+        assert.equal(parsedSafe.transactions[0]!.to, reply.to);
+        assert.equal(parsedSafe.transactions[0]!.data, reply.data);
       }
     }
   }
@@ -489,28 +450,25 @@ test('一键部署暂存、绑定校验、部署阻断与全部 18 项冷钱包 
   assert.equal(qWdAll.ok, true);
   if (qWdAll.ok) assert.equal(buildFlashLoopOwnerCalldata(qWdAll.body).method, 'rescueERC20(address,address)');
 
-  const qRt = buildFlRouterToggleRequest(VAULT_ADDR, true, false);
+  const qRt = buildFlSetRouterRequest(VAULT_ADDR, FLASH_LOOP_CONTRACTS.paraswapV62, true);
   assert.equal(qRt.ok, true);
-  if (qRt.ok) assert.equal(buildFlashLoopOwnerCalldata(qRt.body).method, 'setRouterEnabled(bool,bool)');
+  if (qRt.ok) assert.equal(buildFlashLoopOwnerCalldata(qRt.body).method, 'setRouter(address,bool)');
 
   const qEsc = buildFlOwnerDeLoopRequest({
     vaultAddress: VAULT_ADDR,
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
   });
   assert.equal(qEsc.ok, true);
-  if (qEsc.ok) assert.equal(buildFlashLoopOwnerCalldata(qEsc.body).method, 'ownerDeLoop(uint256,uint256,uint256,uint8,bytes,uint256)');
+  if (qEsc.ok) assert.equal(buildFlashLoopOwnerCalldata(qEsc.body).method, 'ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256)');
 
-  const qStartUl = buildFlStartUnlockRequest(VAULT_ADDR, '150');
-  assert.equal(qStartUl.ok, true);
-  if (qStartUl.ok) assert.equal(buildFlashLoopOwnerCalldata(qStartUl.body).method, 'ownerStartUnlock(uint256)');
-
-  const qClaimUl = buildFlClaimUnlockRequest(VAULT_ADDR, '42', OWNER_ADDR);
-  assert.equal(qClaimUl.ok, true);
-  if (qClaimUl.ok) assert.equal(buildFlashLoopOwnerCalldata(qClaimUl.body).method, 'ownerClaimUnlock(uint256,address)');
+  const qCol = buildFlOwnerWithdrawCollateralRequest(VAULT_ADDR, '150', OWNER_ADDR);
+  assert.equal(qCol.ok, true);
+  if (qCol.ok) assert.equal(buildFlashLoopOwnerCalldata(qCol.body).method, 'ownerWithdrawCollateral(uint256,address)');
 });
 
 test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–20 天费率与 CSP 静态门禁', () => {
@@ -518,7 +476,7 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
   assert.equal(flashLoopLiveStartBlocker(ready, null), null);
   assert.equal(flashLoopReadyChecklist(ready).allDone, true);
 
-  assert.match(flashLoopLiveStartConfirmText(ready), /ApyxFlashLoopVault|循环贷金库/);
+  assert.match(flashLoopLiveStartConfirmText(ready), /循环贷金库/);
   assert.match(flashLoopLiveStartConfirmText(ready), /STRCUSDT/);
   assert.match(flashLoopManualTriggerConfirmText(ready, 2_000, 'auto'), /2000 USDC/);
   assert.match(flashLoopDeLoopConfirmText(ready, { closeAll: true }), /onMorphoRepay/);
@@ -561,21 +519,32 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
   assert.equal(formatHealthFactor1e4('0'), '—');
   assert.equal(computeRouteSlippageBps('10000', '9920'), 80);
 
-  // 严格 CSP 静态门禁：ApyxFlashLoopTab.tsx 零内联 style=、零 <script、零 <img
-  const tsxRaw = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
-  const tsxCode = tsxRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.equal(/\bstyle\s*=/.test(tsxCode), false, '禁止内联 style= 属性');
-  assert.equal(/<script\b/i.test(tsxCode), false, '禁止内联 <script> 标签');
-  assert.equal(/<img\b/i.test(tsxCode), false, '禁止 <img> 标签（严守 img-src self CSP）');
+  // 严格 CSP 与零泄露静态门禁：所有循环贷前端文件零内联 style=、零 <script、零 <img、零旧合约名
+  for (const rel of [
+    'web/src/ApyxFlashLoopTab.tsx',
+    'web/src/ApyxLoopVaultPanel.tsx',
+    'web/src/apyx-flash-loop-form.ts',
+    'web/src/apyx-flash-loop-binding.ts',
+    'web/src/apyx-flash-loop-intent.ts',
+  ]) {
+    const tsxRaw = readFileSync(join(process.cwd(), rel), 'utf8');
+    const tsxCode = tsxRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.equal(/\bstyle\s*=/.test(tsxCode), false, `${rel} 禁止内联 style= 属性`);
+    assert.equal(/<script\b/i.test(tsxCode), false, `${rel} 禁止内联 <script> 标签`);
+    assert.equal(/<img\b/i.test(tsxCode), false, `${rel} 禁止 <img> 标签（严守 img-src self CSP）`);
+    assert.equal(tsxRaw.includes('ApyxFlashLoopVault'), false, `${rel} 严禁残留旧合约名 ApyxFlashLoopVault`);
+    assert.equal(tsxRaw.includes('ApyxCowVault'), false, `${rel} 严禁残留旧合约名 ApyxCowVault`);
+  }
 
-  // DomainTradeRecovery 登记全部 10 项 fl-* 编号写操作（含 fl-reset-reverts）
+  // DomainTradeRecovery 登记全部 9 项 fl-* 编号写操作（含 fl-reset-reverts，已移除 fl-vault-deploy）
   const recoveryRaw = readFileSync(join(process.cwd(), 'web/src/DomainTradeRecovery.tsx'), 'utf8');
   for (const op of [
     'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger',
-    'fl-deloop', 'fl-emergency-pause', 'fl-vault-deploy', 'fl-dismiss', 'fl-reset-reverts',
+    'fl-deloop', 'fl-emergency-pause', 'fl-dismiss', 'fl-reset-reverts',
   ]) {
     assert.ok(recoveryRaw.includes(`'${op}'`), `DomainTradeRecovery 应登记 ${op}`);
   }
+  assert.equal(recoveryRaw.includes("'fl-vault-deploy'"), false);
 });
 
 test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builder 数组回执、命名空间隔离与工具函数', () => {
@@ -585,7 +554,8 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
     currentBorrowShares: '3620000000000000',
     allowZeroRepay: false,
@@ -598,7 +568,8 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
     currentBorrowShares: '3620000000000000',
     allowZeroRepay: true,
@@ -610,7 +581,8 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
     currentBorrowShares: '0',
     allowZeroRepay: false,
@@ -623,7 +595,8 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
     currentBorrowShares: null,
     allowZeroRepay: false,
@@ -636,7 +609,8 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
     repayShares: '0',
     withdrawCollateralApy: '100',
     minUsdcOut: '110',
-    routerMode: 'direct',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0xa373cf1a00112233',
     deadlineBlock: '25000200',
     currentBorrowShares: null,
     allowZeroRepay: true,
@@ -702,7 +676,7 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
       ...liveReady.wallet,
       onchain: {
         ...liveReady.wallet.onchain!,
-        positionState: { ...liveReady.wallet.onchain!.positionState!, collateralApy: '500000000000000000000' },
+        positionState: { ...liveReady.wallet.onchain!.positionState!, collateral: '500000000000000000000' },
       },
     },
   });
@@ -775,20 +749,24 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
   assert.equal(buildFlashLoopRpcPatch({ rpcUrl: '', wsRpcUrl: '' }).ok, false);
   assert.equal(buildFlashLoopRpcPatch({ rpcUrl: 'http://public-rpc.example.com', wsRpcUrl: '' }).ok, false);
   assert.equal(
-    validateFlashLoopStageDraft({
+    validateFlashLoopBindDraft({
+      vaultAddress: VAULT_ADDR,
       expectedOwner: OWNER_ADDR,
+      expectedCodeHash: MOCK_CODE_HASH,
+      marketId: MARKET_ID,
       operatorPrivateKey: DUMMY_PK,
       rpcUrl: 'http://public-rpc.example.com',
       wsRpcUrl: '',
-      guard: DEFAULT_FLASH_LOOP_GUARD_DRAFT,
     }).ok,
     false,
   );
   assert.equal(
     validateFlashLoopBindDraft({
       vaultAddress: VAULT_ADDR,
-      operatorPrivateKey: DUMMY_PK,
       expectedOwner: OWNER_ADDR,
+      expectedCodeHash: MOCK_CODE_HASH,
+      marketId: MARKET_ID,
+      operatorPrivateKey: DUMMY_PK,
       rpcUrl: 'http://100.88.1.2:8545',
       wsRpcUrl: 'ws://100.88.1.2:8546',
     }).ok,
@@ -845,4 +823,72 @@ test('R3 审查回归：ownerDeLoop 零还债拦截、部分 RPC 更新、Builde
       Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: origStorage });
     }
   }
+});
+
+test('R3 Round-1 回归 [P1 #1 / P2 #5]：浏览器 5 元组本地固定读写、flBrowserLiveStartBlocker 与 flVaultIntentBlocker 通道隔离', () => {
+  const ready = makeReadyState();
+  const pin: FlashLoopVaultBinding = {
+    vaultAddress: ready.wallet.vaultAddress!,
+    owner: ready.wallet.expectedOwner!,
+    operator: ready.wallet.operatorAddress!,
+    expectedCodeHash: ready.wallet.expectedCodeHash!,
+    marketId: ready.wallet.marketId!,
+  };
+
+  // 1) localStorage 读写与清除
+  const mem = new Map<string, string>();
+  const origLocal = (globalThis as { localStorage?: unknown }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v); },
+      removeItem: (k: string) => { mem.delete(k); },
+    },
+  });
+  try {
+    assert.equal(readFlashLoopBinding(), null);
+    saveFlashLoopBinding(pin);
+    assert.deepEqual(readFlashLoopBinding(), pin);
+    clearFlashLoopBinding();
+    assert.equal(readFlashLoopBinding(), null);
+  } finally {
+    if (origLocal === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: origLocal });
+    }
+  }
+
+  // 2) P1 #1: 未核对 5 元组或服务端返回被篡改的 codeHash 时，flBrowserLiveStartBlocker 必须阻断启动实盘
+  assert.equal(flBindingMatchesWallet(pin, ready.wallet), true);
+  assert.equal(flBoundFundingBlocker(ready.wallet, pin), null);
+  assert.equal(flBrowserLiveStartBlocker(ready.wallet, pin, flashLoopLiveStartBlocker(ready, null)), null);
+  assert.match(
+    flBrowserLiveStartBlocker(ready.wallet, null, flashLoopLiveStartBlocker(ready, null)) ?? '',
+    /profile\.json|本机/,
+  );
+  const tamperedWallet = { ...ready.wallet, expectedCodeHash: '0x' + 'ee'.repeat(32) };
+  assert.match(flBrowserLiveStartBlocker(tamperedWallet, pin, null) ?? '', /本机/);
+
+  // 3) 恢复通道 vs 正向通道：stateReadUnauthorized 放行 pause / setRouter(false) / acceptOwnership，拒绝 setRouter(true) / depositUsdc
+  const unauthWallet = {
+    ...ready.wallet,
+    onchain: { ...ready.wallet.onchain!, stateReadUnauthorized: true, paraswapAllowed: null, pendleAllowed: null },
+  };
+  assert.equal(flVaultIntentBlocker(unauthWallet, pin, { action: 'pause', vaultAddress: VAULT_ADDR }, null), null);
+  assert.equal(
+    flVaultIntentBlocker(unauthWallet, pin, { action: 'setRouter', vaultAddress: VAULT_ADDR, router: FLASH_LOOP_CONTRACTS.pendleV4, allowed: false }, null),
+    null,
+  );
+  assert.equal(flVaultIntentBlocker(unauthWallet, pin, { action: 'acceptOwnership', vaultAddress: VAULT_ADDR }, null), null);
+  assert.ok(
+    flVaultIntentBlocker(unauthWallet, pin, { action: 'setRouter', vaultAddress: VAULT_ADDR, router: FLASH_LOOP_CONTRACTS.pendleV4, allowed: true }, null),
+    'stateReadUnauthorized 时正向启用路由必须阻断',
+  );
+  assert.ok(
+    flVaultIntentBlocker(unauthWallet, pin, { action: 'depositUsdc', vaultAddress: VAULT_ADDR, amount: '100' }, null),
+    'stateReadUnauthorized 时转入 USDC 必须阻断',
+  );
 });

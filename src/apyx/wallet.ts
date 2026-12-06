@@ -1256,6 +1256,10 @@ export async function checkApproveReceipt(
       }
     }
   }
+  // 回执可能暂时读不全。仍查得到原交易或查询失败时，nonce 已用不能证明被另一笔替换。
+  if (receipt !== null || !r4?.ok || r4.result !== null) {
+    return { state: 'pending', blockNumber: null, blockHash: null, gasUsed: null, effectiveGasPrice: null };
+  }
   if (finalizedNonce !== null && finalizedNonce > nonce) {
     return { state: 'replaced', blockNumber: null, blockHash: null, gasUsed: null, effectiveGasPrice: null };
   }
@@ -1265,7 +1269,7 @@ export async function checkApproveReceipt(
       return { state: 'replaced', blockNumber: null, blockHash: null, gasUsed: null, effectiveGasPrice: null };
     }
   }
-  if (r4 && r4.ok && r4.result === null && latestNonce <= nonce && options.submittedAt !== undefined) {
+  if (latestNonce <= nonce && options.submittedAt !== undefined) {
     const dropAgeMs = options.status === 'prepared'
       ? APPROVE_PREPARED_MEMPOOL_DROP_AGE_MS
       : APPROVE_SENT_MEMPOOL_DROP_AGE_MS;
@@ -1277,17 +1281,17 @@ export async function checkApproveReceipt(
 }
 
 /** 广播已签名交易，区分节点明确拒收与网络不确定错误。 */
-export async function broadcastSignedTransaction(rpc: RpcClient, rawTx: Hex): Promise<{ outcome: 'sent'; hash: string } | { outcome: 'rejected'; reason: string }> {
+export async function broadcastSignedTransaction(rpc: RpcClient, signed: { raw: Hex; hash: string }): Promise<{ outcome: 'sent'; hash: string } | { outcome: 'rejected'; reason: string }> {
   try {
-    const hash = await rpc.request('eth_sendRawTransaction', [rawTx], 12_000);
-    if (typeof hash !== 'string' || !HASH_RE.test(hash)) {
-      throw new Error('eth_sendRawTransaction 返回了非哈希结果');
+    const hash = await rpc.request('eth_sendRawTransaction', [signed.raw], 12_000);
+    if (typeof hash !== 'string' || !HASH_RE.test(hash) || hash.toLowerCase() !== signed.hash) {
+      throw new Error('节点回显的交易哈希不符，继续按原哈希核对');
     }
     return { outcome: 'sent', hash: hash.toLowerCase() };
   } catch (error) {
     if (error instanceof RpcError) {
       const explicit = error.code === -32601 || error.code === -32602
-        || /^(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too low|max fee per gas less than block base fee)\b/i.test(error.message);
+        || /^(?:insufficient funds|intrinsic gas too low|invalid sender|max fee per gas less than block base fee)\b/i.test(error.message);
       if (explicit) return { outcome: 'rejected', reason: error.message.slice(0, 160) };
     }
     throw error;

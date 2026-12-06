@@ -22,6 +22,13 @@ const u256 = (v: bigint): string => coder.encode(['uint256'], [v]);
 const addr = (a: string): string => coder.encode(['address'], [a]);
 const roundData = (roundId: bigint, answer: bigint, updatedAt: bigint): string =>
   coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [roundId, answer, updatedAt - 10n, updatedAt, roundId]);
+
+test('历史 Multicall 中错位的 roundId 不能用于证明另一轮完整', async () => {
+  const ids = [11n, 12n, 13n];
+  const result = mc3Iface.encodeFunctionResult('aggregate3', [[12n, 11n, 13n].map(id => [true, roundData(id, 90_000_000n, 1_000n)])]);
+  const client = createApyxRpcClient({ urls: ['https://fixture.invalid'], fetchImpl: async () => Response.json({ jsonrpc: '2.0', id: 1, result }) });
+  assert.deepEqual((await client.fetchOracleRoundsBatch(ids)).map(row => row.roundId), ['13']);
+});
 const morphoMarket = (supply: bigint, borrow: bigint, updatedAt: bigint): string =>
   coder.encode(['uint128', 'uint128', 'uint128', 'uint128', 'uint128', 'uint128'], [supply, supply, borrow, borrow, updatedAt, 0n]);
 
@@ -570,6 +577,45 @@ test('P1-1：STRC 与 Morpho 采集失败过期后不复用旧价且绝不污染
   assert.equal(hist.samples[0]!.morphoUsdcUtil, 0.99);
   assert.equal(hist.samples[1]!.strcUsd, null, '失败轮次不得落盘过期 STRC');
   assert.equal(hist.samples[1]!.morphoUsdcUtil, null, '失败轮次不得落盘过期 Morpho');
+  feed.close();
+});
+
+test('历史 RPC 挂起时定时采集仍可更新快照；停机中止后没有迟到的轮次入库', { timeout: 5_000 }, async () => {
+  let head = (1n << 64n) + 4n;
+  let polls = 0, announceHistory!: () => void, announcePoll!: () => void;
+  const historyStarted = new Promise<void>(resolve => { announceHistory = resolve; });
+  const nextPoll = new Promise<void>(resolve => { announcePoll = resolve; });
+  const client = createApyxRpcClient({ urls: ['https://fixture.invalid'], fetchImpl: async () => {
+    return Response.json({ jsonrpc: '2.0', id: 1, result: buildMockSnapshotReturn({ crRoundId: head }) });
+  } });
+  const feed = createApyxFeed({
+    activePollMs: 0, idlePollMs: 0,
+    rpc: {
+      async fetchOnchainSnapshot(signal) {
+        const snapshot = await client.fetchOnchainSnapshot(signal);
+        if (++polls === 2) announcePoll();
+        return snapshot;
+      },
+      async fetchOracleRoundsBatch(ids, signal) {
+        announceHistory();
+        await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        return ids.map(id => ({ roundId: String(id), at: 1_000, cr: 0.98 }));
+      },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], detail: 'fixture', error: null }; } },
+    strc: { async fetchComparison() { return { ok: true, comparison: empty.strc, detail: 'fixture', error: null }; } },
+  });
+  const empty = feed.view({ touch: false });
+  const loop = feed.loop({ stopped: () => false, async pause() {} });
+  try {
+    await historyStarted; head++; feed.wake(); await nextPoll;
+    const snapshot = await feed.pollOnce();
+    assert.equal(snapshot.protocol.cappedCrRoundId, String(head));
+    assert.equal(snapshot.storage.backfillState, 'running');
+  } finally { feed.shutdown(); await loop; }
+  const final = feed.view({ touch: false }).storage;
+  assert.equal(final.oracleRounds, 2);
+  assert.equal(final.backfillState, 'partial');
   feed.close();
 });
 

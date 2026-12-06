@@ -30,6 +30,7 @@ export interface MevEngineOptions {
   executor: string;
   owner: string;
   privateKey: string;
+  sign?: typeof signTransaction;
   now?: () => number;
   log?: (line: string) => void;
   /** 飞书通知；同一个 key 只发一次。 */
@@ -85,7 +86,7 @@ export function expectedRuntimeCode(owner: string): string {
 
 export type MevEngine = ReturnType<typeof createMevEngine>;
 
-export function createMevEngine({ store, rpc, sendRpc, chainId, executor: executorAddress, owner: ownerAddress, privateKey, now = Date.now, log = () => undefined, notify = () => undefined, pollMs = 500 }: MevEngineOptions) {
+export function createMevEngine({ store, rpc, sendRpc, chainId, executor: executorAddress, owner: ownerAddress, privateKey, sign = signTransaction, now = Date.now, log = () => undefined, notify = () => undefined, pollMs = 500 }: MevEngineOptions) {
   if (!isAddress(executorAddress) || !isAddress(ownerAddress)) throw new TypeError('执行合约或 owner 地址无效');
   const executor = lower(executorAddress), owner = lower(ownerAddress), operator = addressOf(privateKey);
 
@@ -95,10 +96,9 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   let liveSession: string | null = null;
   let live = false, liveSince: number | null = null, haltReason = store.readState<string>('revertHalt'), sendRejects = 0;
   let liveCommand = 0;
+  let sessionStartRow = 0;
   /** 白名单每改一次加一：在途的目录刷新据此知道自己读的名单已经过时。 */
   let tokenGeneration = 0;
-  /** 节点以 replacement underpriced 拒收过的 nonce：这个 nonce 上按全部过期交易加价。 */
-  let underpricedNonce: number | null = null;
   let head: { number: number; hash: string; timestamp: number; baseFee: bigint; seenAt: number } | null = null;
   let account: ChainAccount | null = null;
   let lagging = false, lastError: string | null = null, lastOkAt = 0;
@@ -345,7 +345,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
   }
 
-  async function consider(candidate: Candidate, block: { number: number; baseFee: bigint; seenAt: number }, tokens: ReadonlyMap<string, TokenInfo>, sentThisBlock: { value: boolean }): Promise<void> {
+  async function consider(candidate: Candidate, block: { number: number; baseFee: bigint; seenAt: number }, tokens: ReadonlyMap<string, TokenInfo>, sentThisBlock: { value: boolean }, session: string | null): Promise<void> {
     const { cycle } = candidate, start = tokens.get(cycle.start), unitUsd = prices.get(cycle.start), ethUnit = prices.get(WETH);
     if (!start || unitUsd === undefined || ethUnit === undefined || !account) return;
     const startUsd = unitUsd * 10 ** start.decimals, ethUsd = ethUnit * 1e18;
@@ -358,8 +358,9 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const open = store.openTxs();
     const atNonce = open.filter(tx => tx.nonce === account!.nonce);
     // 加价的底：近期的同 nonce 交易可能还在节点的交易池里。久远的不再抬高底价，否则一笔高小费的过期交易会让之后的
-    // 小机会永远「净利不足」；节点真的还留着它时会拒收，underpricedNonce 记下后改按全部加价。
-    const floorFrom = underpricedNonce === account.nonce ? atNonce : atNonce.filter(tx => now() - tx.createdAt < FEE_FLOOR_WINDOW_MS);
+    // 小机会永远「净利不足」。已落盘的同 nonce 拒价证据在重启后也有效。
+    const underpriced = atNonce.some(tx => /underpriced/i.test(tx.error ?? ''));
+    const floorFrom = underpriced ? atNonce : atNonce.filter(tx => now() - tx.createdAt < FEE_FLOOR_WINDOW_MS);
     const feeFloor = floorFrom.length ? {
       maxFeePerGas: floorFrom.reduce((max, tx) => tx.maxFeePerGas > max ? tx.maxFeePerGas : max, 0n),
       maxPriorityFeePerGas: floorFrom.reduce((max, tx) => tx.maxPriorityFeePerGas > max ? tx.maxPriorityFeePerGas : max, 0n),
@@ -376,7 +377,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       store.addOpportunity({ ...entry, outcome, reason });
     };
     if (!plan.ok) return record('thin', plan.reason);
-    if (!live || stopping) return record('observed', null);
+    if (!live || stopping || session !== liveSession) return record('observed', null);
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
     if (at - block.seenAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
     // 成功且费用齐全的规范链回执可以继续到下一 nonce；最终确认前仍核对其哈希并保留全额预算。
@@ -392,14 +393,14 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     const mined = store.maxMinedNonce();
     if (mined !== null && account.nonce <= mined) return record('blocked', '节点返回的 nonce 落后于已上链的交易，等待下一轮');
     // 只数本次实盘会话里过期的：熔断后用户处理完节点或费用问题、重新开始实盘，可以在这个 nonce 上再试。
-    const expiredThisSession = atNonce.filter(tx => liveSince !== null && tx.createdAt >= liveSince).length;
+    const expiredThisSession = store.expiredAfter(account.nonce, sessionStartRow);
     if (expiredThisSession >= MAX_OPEN_PER_NONCE) { halt(`同一个 nonce 上本次实盘已有 ${expiredThisSession} 笔交易过期未上链，费用或节点可能有问题`); return record('blocked', '同一 nonce 过期交易过多'); }
     const { feeWei: spentTodayWei } = store.settledSince(utcDayStart(at));
     const requiredWei = reservedWei([...open, { nonce: account.nonce, worstCostWei: plan.worstCostWei }]);
     const blocked = gate({ settings, spentTodayWei, requiredWei, walletWei: account.balance, consecutiveReverts });
     if (blocked) { if (blocked.halt) halt(blocked.reason); return record('blocked', blocked.reason); }
 
-    const signed = signTransaction({
+    const signed = sign({
       chainId, nonce: BigInt(account.nonce), maxPriorityFeePerGas: plan.maxPriorityFeePerGas, maxFeePerGas: plan.maxFeePerGas, gasLimit: plan.gasLimit,
       to: executor, value: 0n, data: executeData(cycle, best.amountIn, plan.minProfit, target.deadlineBlock),
     }, privateKey);
@@ -412,9 +413,9 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     });
     sentThisBlock.value = true;
     const sent = await sendRecorded(sendRpc, store, signed);
+    if (!live || session !== liveSession) return;
     if (sent.accepted) { sendRejects = 0; log(`mev: 已发送 ${signed.hash}，预期净利 ${plan.netUsd.toFixed(4)} 美元`); return; }
     log(`mev: 发送 ${signed.hash} 没有被确认接受：${sent.error}`);
-    if (sent.rejected && /underpriced/i.test(sent.error ?? '')) underpricedNonce = account.nonce;
     if (sent.rejected && ++sendRejects >= SEND_REJECT_LIMIT) halt(`节点连续 ${sendRejects} 次拒绝发送：${sent.error}`);
   }
 
@@ -446,6 +447,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
   /** 一轮：有新区块才做事。返回是否处理了新区块。 */
   async function tick(): Promise<boolean> {
     const at = now();
+    const session = live ? liveSession : null;
     if (live && lastOkAt && at - lastOkAt > RPC_DOWN_HALT_MS) halt(`节点已 ${Math.round((at - lastOkAt) / 1000)} 秒没有成功应答`);
     if (!verification.ok && at - verification.checkedAt >= 60_000) await verify();
     const raw = await rpc.request('eth_getBlockByNumber', ['latest', false]) as Record<string, unknown> | null;
@@ -482,7 +484,7 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
     counters.candidates += candidates.length;
     if (!candidates.length) return true;
     const tokens = tokenMap(), sentThisBlock = { value: false };
-    for (const candidate of candidates) await consider(candidate, block, tokens, sentThisBlock);
+    for (const candidate of candidates) await consider(candidate, block, tokens, sentThisBlock, session);
     return true;
   }
 
@@ -576,14 +578,14 @@ export function createMevEngine({ store, rpc, sendRpc, chainId, executor: execut
       // 确认要绑定操作者看到的状态：页面数据可能是几秒前的，另一个标签页可能停在故障发生之前。
       // 请求带上页面所见的故障记录与停止原因，和现在的不一样就不清除、不开始，让页面刷新后重新确认。
       if ((seen.fault ?? null) !== fault || (seen.haltReason ?? null) !== haltReason) throw new MevError(409, 'stale', '页面上的故障记录或停止原因已不是最新的，请刷新后重新确认');
-      const session = randomUUID(), at = now();
+      const session = randomUUID(), at = now(), lastRow = store.lastTxRow();
       store.transaction(() => {
         persist('revertResetNonce', store.maxMinedNonce() ?? -1); persist('consecutiveReverts', 0);
         persist('fault', null); persist('revertHalt', null);
         recordStart?.(session, at);
       });
       consecutiveReverts = 0; longestReverts = 0; sendRejects = 0; fault = null; haltReason = null;
-      liveSession = session; live = true; liveSince = at;
+      liveSession = session; live = true; liveSince = at; sessionStartRow = lastRow;
       log('mev: 实盘开始');
       say(`mev:start:${liveSince}`, `【MEV 套利开始实盘】热钱包 ${operator}，余额 ${weiToEth(account.balance).toFixed(6)} ETH，每日 gas 预算 ${settings.dailyGasBudgetEth} ETH`);
       return { mode: 'live' };

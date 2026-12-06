@@ -243,6 +243,7 @@ export function openMevStore(file: string) {
   const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
   const totals = db.prepare("SELECT status, COUNT(*) AS n FROM transactions GROUP BY status");
   const lastTxRowStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions');
+  const sessionExpired = db.prepare("SELECT COUNT(*) AS count FROM transactions WHERE nonce=? AND rowid>? AND status='expired'");
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
   const stateNumber = (key: string, fallback: number): number => {
@@ -368,6 +369,7 @@ export function openMevStore(file: string) {
     },
     revertRuns,
     lastTxRow: (): number => Number(lastTxRowStmt.get()!.id),
+    expiredAfter: (nonce: number, row: number): number => Number(sessionExpired.get(nonce, row)!.count),
     settleTx(hash: string, status: TxStatus, at: number, detail: { block?: number | null; blockHash?: string; feeWei?: bigint | null; profit?: bigint | null; error?: string | null } = {}): void {
       const receipt = status === 'success' || status === 'reverted' ? status : null;
       const final = Boolean(receipt && detail.blockHash && detail.block != null && detail.feeWei != null);

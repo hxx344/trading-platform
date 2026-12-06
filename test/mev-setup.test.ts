@@ -269,7 +269,7 @@ test('并发与重发：同时两次部署只发一笔；重发被拒收保留�
   assert.equal(original.nonce, 2);
 
   tick(REDEPLOY_AFTER_MS);
-  chain.state.send = 'reject';
+  chain.state.send = 'reject-definite';
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'rejected');
   assert.deepEqual([state().setup.stage, readWallet(dir)!.deploy], ['deploying', original], '重发被拒收：原来那笔的记录还在');
   assert.match(state().setup.error!, /结果不明/, '原来那笔仍是结果不明');
@@ -295,7 +295,7 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   chain.state.balance = 10n ** 13n;
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'low_balance');
   chain.state.balance = 10n ** 16n;
-  chain.state.send = 'reject';
+  chain.state.send = 'reject-definite';
   assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'rejected');
   assert.deepEqual([state().setup.stage, readWallet(dir)?.deploy], ['wallet', undefined]);
 
@@ -319,6 +319,41 @@ test('部署：余额不足不发；节点拒收撤掉记录可重试；结果�
   start();
   const ready = await until(view => view.mode === 'observe', '重启后核对到部署');
   assert.equal(ready.executor, contractAddress(OPERATOR, 0));
+});
+
+test('无编号部署遇到 nonce too low 保留本地交易，重启继续核对并禁止立即重发', async t => {
+  const { chain, views, stop, reopen, dir } = setup(t);
+  await views().setup({ privateKey: KEY, owner: OWNER });
+  chain.state.send = 'reject';
+  const pending = await views().deploy({ confirm: OPERATOR }) as State;
+  assert.match(pending.setup.error ?? '', /结果不明/);
+  const tx = readWallet(dir)!.deploy!;
+  await stop(); reopen();
+  assert.deepEqual(readWallet(dir)!.deploy, tx);
+  assert.equal(await code(() => views().deploy({ confirm: OPERATOR })), 'pending');
+  assert.equal(chain.state.calls.filter(method => method === 'eth_sendRawTransaction').length, 1);
+});
+
+test('部署回显与原签名哈希不符时，旧客户端和编号请求均保留原笔核对', async t => {
+  for (const numbered of [false, true]) {
+    const s = setup(t);
+    await s.stop();
+    const wrapped = s.chain.fetchImpl;
+    s.chain.fetchImpl = async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      const reply = await wrapped(url, init);
+      return body.method === 'eth_sendRawTransaction'
+        ? Response.json({ jsonrpc: '2.0', id: body.id, result: '0x' + '22'.repeat(32) }) : reply;
+    };
+    s.reopen();
+    await s.views().setup({ privateKey: KEY, owner: OWNER });
+    const state = await s.views().deploy({ confirm: OPERATOR, ...(numbered ? { requestId: randomUUID() } : {}) }) as State;
+    assert.equal(state.setup.stage, 'deploying');
+    assert.match(state.setup.error ?? '', /回显不符/);
+    assert.equal(readWallet(s.dir)!.deploy!.hash, s.chain.state.sent[0]!.hash);
+    assert.equal(await code(() => s.views().deploy({ confirm: OPERATOR })), 'pending');
+    assert.equal(s.chain.state.sent.length, 1);
+  }
 });
 
 test('统一查询用部署原号恢复丢失的节点答复，重放与换会话均不签发第二笔', async t => {

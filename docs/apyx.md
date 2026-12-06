@@ -4,6 +4,8 @@
 
 ## 1 范围、定级与回滚
 
+本次历史回填为 R2。监控库新增每个 phase 已逐轮确认的连续区间，旧版可忽略该表。广播与回执核对另按 R3 处理，涉及 EOA 授权与 Vault 运维交易。广播回显不符、nonce 已用但原哈希仍可见时保留原交易并继续核对。故障时停止新提交，按本地原哈希核对在途交易；回退版本为 v0.194.0，交易记录、钱包与配置格式兼容。生产节点对回执、交易池和最终区块的索引延迟仍待实测。
+
 - **风险定级**：**R2（中风险）**——只读公开链上与行情采集、独立只读 SQLite 历史库、新增只读页面与接口，不涉及下单/平仓/划转/私钥/凭据、不触碰 `config.json`、`executor-live.sqlite`、`market` IPC、`import-helper` 或 `install.sh` / systemd 单元。
 - **用户可见变化**：
   - 侧栏「链上」工作区新增独立页面「Apyx 监控」（`#/apyx`，位于「链上折价套利」之后）；
@@ -52,7 +54,7 @@
 ## 3 历史存储与轮询节流
 
 - **独立库 `apyx.sqlite`**（`src/apyx/store.ts`）：存放于执行服务数据目录，WAL 模式 + `synchronous=NORMAL` + `busy_timeout=2000`：
-  - `oracle_rounds`：按 `round_id` 持久化 Chainlink CR（`0x2037...23b4`）全历史轮次；启动后按有界小批次（每批 50 轮 Multicall3、最多 25 批、批间 200ms 退避、遇到 `aggRoundId === 1` 停止，防止跨 phase 越界）增量回补。
+  - `oracle_rounds` 按 `round_id` 不可变追加。后台从 `oracle_coverage` 恢复每个已见 phase 的连续区间，两端均已逐轮确认。新 head 先补上沿，再补向第一轮的旧洞。旧库从主键分段核实，开库无需遍历。每段最多核对 4,096 轮，每片最多 256 轮，经过 4 ms 即让出事件循环；每轮采集共享最多 25 批 RPC，每批最多 50 个缺口，批间等待 200 ms。部分应答只推进至第一个未证实轮次，错误或中止后按库内进度继续。当前 phase 覆盖第一轮至当前 head 才显示完成。采集与主动刷新均可在历史请求等待期间继续。[离线基线与恢复证据](reviews/2026-12-06-chain-audit.md)
   - `apyx_samples`：按 **5 分钟桶**落盘核心比率、`apxUSD`/`apyUSD`/CR/STRC 价格、Curve 池 USDC 余额与 Morpho 核心池利用率/借款 APY，磁盘保留 **90 天**并每小时清理 + `PASSIVE` checkpoint。
   - 遵守 L214：启动记录 `bootMaxBucketAt`，不覆写已落盘历史桶、拒绝时钟回拨；任何建库或读写异常自动降级为内存缓冲并标明 `storage.degraded`；预编译常用 SQLite 语句，并在读路径缓存 `status()` 与按 `(range, to)` 键控的 `history()` 结果（去重内部 `readStatus()` 调用；采样写入、预言机落盘、清理、降级或关闭时立即失效）。
 - **双节奏调度（遵循 L049）**：页面活跃查看期间（`touch: true`，120 秒窗口）每 **30 秒**轮询（扣除请求耗时）；无人查看时降为每 **5 分钟**低频采样维持历史曲线连续性。所有定时与网络请求使用 `src/any-signal.mjs` 的 `anySignal`（L206）。

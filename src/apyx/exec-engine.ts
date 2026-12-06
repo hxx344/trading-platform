@@ -1060,7 +1060,7 @@ export class ApyxExecEngine {
         this.store.insertApproveTx(rec);
       });
       try {
-        const res = await broadcastSignedTransaction(rpc, signed.raw);
+        const res = await broadcastSignedTransaction(rpc, signed);
         if (res.outcome === 'rejected') {
           const cleanReason = sanitizeExecError(res.reason, 160);
           this.store.updateApproveTx({ ...rec, status: 'rejected', updatedAt: this.now(), error: cleanReason });
@@ -1320,7 +1320,7 @@ export class ApyxExecEngine {
       });
 
       try {
-        const res = await broadcastSignedTransaction(rpc, signed.raw);
+        const res = await broadcastSignedTransaction(rpc, signed);
         if (res.outcome === 'rejected') {
           const cleanReason = sanitizeExecError(res.reason, 160);
           const rejectedRec: ApyxVaultTxRecord = { ...rec, status: 'rejected', updatedAt: this.now(), error: cleanReason };

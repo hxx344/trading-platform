@@ -416,7 +416,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       try { echoed = await client.request('eth_sendRawTransaction', [signed.raw]); } catch (cause) {
         // 节点明确拒收（不是超时或断连）：这一笔没有进交易池。恢复发送前的记录（首次发送即撤掉，可以马上重试；
         // 重发则保留原来那笔的哈希与时间），把拒收原因交给页面。链上 nonce 变化后会重新扫描已部署的合约。
-        if (cause instanceof RpcError && (!editor || explicitlyRejected(cause))) {
+        if (cause instanceof RpcError && explicitlyRejected(cause)) {
           const evidenceSaved = markSend('rejected');
           if (evidenceSaved && (wallet === next || requestId && wallet?.deploy === pending)) {
             save(requestId ? withoutRejectedDeploy(wallet!) : before);
@@ -429,7 +429,8 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
         if (wallet === next) error = '部署交易的发送结果不明（超时或断连），正在按合约地址核对；5 分钟后仍没有上链可以加价重发';
         return state();
       }
-      if (editor && (typeof echoed !== 'string' || echoed.toLowerCase() !== signed.hash)) {
+      if (typeof echoed !== 'string' || echoed.toLowerCase() !== signed.hash) {
+        if (wallet === next) error = '部署交易的节点回显不符，正在按原交易核对';
         hooks.log(`mev: 部署交易 ${signed.hash} 的节点回显不符，按原哈希核对`);
         return state();
       }

@@ -25,7 +25,7 @@ import {
   encodeVaultDeploymentData,
   type VaultGuardConfig,
 } from '../src/apyx/vault-deploy.ts';
-import { checkApproveReceipt } from '../src/apyx/wallet.ts';
+import { broadcastSignedTransaction, checkApproveReceipt } from '../src/apyx/wallet.ts';
 import { openApyx } from '../src/service/apyx.ts';
 import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
@@ -156,7 +156,7 @@ function makeFakeRpc(state: {
     if (method === 'eth_estimateGas') return '0xc350'; // 50,000
     if (method === 'eth_sendRawTransaction') {
       if (state.broadcastReject) throw new Error(state.broadcastReject);
-      return '0x' + 'cc'.repeat(32);
+      return Transaction.from(String(params[0])).hash!;
     }
     if (method === 'eth_getTransactionReceipt') {
       if (!state.receiptStatus || state.receiptStatus === 'pending') return null;
@@ -1155,6 +1155,20 @@ test('R3 故障路径 C：CoW 撤单失败重撤、60s 链上到期宽限、晚�
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Apyx 授权与 Vault 广播保留原哈希，已用 nonce 与可见原交易不能误记替换', async () => {
+  const rpc = makeFakeRpc({ nonce: 4, txInMempool: true });
+  const signed = { raw: '0x00', hash: '0x' + '11'.repeat(32) };
+  rpc.request = async () => '0x' + '22'.repeat(32);
+  await assert.rejects(broadcastSignedTransaction(rpc, signed), /回显.*不符/);
+  rpc.request = async () => { throw new RpcError(-32000, 'nonce too low', null); };
+  await assert.rejects(broadcastSignedTransaction(rpc, signed), /nonce too low/);
+  rpc.request = async () => signed.hash;
+  assert.deepEqual(await broadcastSignedTransaction(rpc, signed), { outcome: 'sent', hash: signed.hash });
+  assert.equal((await checkApproveReceipt(rpc, TEST_ADDR, signed.hash, 3)).state, 'pending');
+  assert.equal((await checkApproveReceipt(makeFakeRpc({ nonce: 4, txInMempool: false }), TEST_ADDR, signed.hash, 3)).state, 'replaced');
+  assert.equal((await checkApproveReceipt(makeFakeRpc({ nonce: 4, receiptStatus: '0x1' }), TEST_ADDR, signed.hash, 3)).state, 'confirmed');
 });
 
 test('R3 故障路径 D/E/F/G：停机禁盲卖、L205 空仓归零检测、stateView 盘口时效、急停并发、service drain 先撤单后关库、建库失败 fail-closed 与回执防短重组', async () => {

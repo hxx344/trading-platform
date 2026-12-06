@@ -38,6 +38,8 @@ jobs:
       - name: 原生策略 SQLite 升级与回退
         timeout-minutes: 5
         run: node scripts/test-native-rollback.ts --fetch
+      - name: MEV 离线恢复矩阵
+        run: node --test --test-reporter=spec --test-name-pattern='MEV 恢复矩阵|MEV 目录刷新期间移出代币|实盘中定期核对读到 operator|替换费用按 nonce' test/mev-engine.test.ts
 
   # Needs no Node, so it skips the setup the other jobs share.
   lint:

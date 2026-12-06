@@ -169,13 +169,14 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
 /** 发出一笔已入库的交易。返回节点是否接受；不接受或结果不明时状态记为 unknown，由 settleOpen 给结论。 */
 export async function sendRecorded(rpc: RpcClient, store: MevStore, tx: { hash: string; raw: string }, timeoutMs?: number): Promise<{ accepted: boolean; error: string | null; rejected: boolean }> {
   try {
-    await rpc.request('eth_sendRawTransaction', [tx.raw], timeoutMs);
+    const echoed = await rpc.request('eth_sendRawTransaction', [tx.raw], timeoutMs);
+    if (typeof echoed !== 'string' || lower(echoed) !== tx.hash) throw new Error('节点回显的交易哈希不符，继续按原哈希核对');
     store.setTxStatus(tx.hash, 'sent');
     return { accepted: true, error: null, rejected: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : '未知错误';
     // 节点说已经有这笔交易：之前那次发送其实到了。
-    if (error instanceof RpcError && /already known|known transaction|already imported/i.test(message)) { store.setTxStatus(tx.hash, 'sent'); return { accepted: true, error: null, rejected: false }; }
+    if (error instanceof RpcError && /^(?:already known|known transaction|already imported)\b/i.test(message)) { store.setTxStatus(tx.hash, 'sent'); return { accepted: true, error: null, rejected: false }; }
     store.setTxStatus(tx.hash, 'unknown', message.slice(0, 200));
     return { accepted: false, error: message.slice(0, 200), rejected: error instanceof RpcError };
   }

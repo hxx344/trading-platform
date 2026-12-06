@@ -12,7 +12,7 @@ import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/cod
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
-import { createRpc } from '../src/mev/rpc.ts';
+import { createRpc, RpcError } from '../src/mev/rpc.ts';
 import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, settleOpen } from '../src/mev/sender.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall } from '../src/mev/pools.ts';
@@ -69,12 +69,16 @@ function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExec
   });
   const chain = createFakeChain({ executor: EXECUTOR, owner: OWNER, operator: OPERATOR, tokens: options.chainTokens ?? TOKENS, pools: options.pools ?? makePools(), now, profit: options.profit ?? profitable });
   const logs: string[] = [], notices: string[] = [];
+  const attempts = { signs: 0, broadcasts: 0 };
   const open = (privateKey = KEY) => {
     const store = openMevStore(join(dir, MEV_FILE));
     // 白名单已就绪：不去读默认的中间代币。
     if (!store.tokens().length) { for (const token of TOKENS) store.putToken(token, now()); store.writeState('seeded', true, now()); store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], now()); }
     const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
-    const engine = createMevEngine({ store, rpc, sendRpc: rpc, chainId: BASE_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey, now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
+    const sendRpc = { ...rpc, request: (...args: Parameters<typeof rpc.request>) => { attempts.broadcasts++; return rpc.request(...args); } };
+    const engine = createMevEngine({ store, rpc, sendRpc, chainId: BASE_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey,
+      sign: (...args) => { attempts.signs++; return signTransaction(...args); },
+      now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
     engines.add(engine);
     return { store, engine, rpc };
   };
@@ -82,7 +86,7 @@ function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExec
   /** 出若干个新区块（时钟每块走两秒），引擎处理一轮。 */
   const step = async (engine = first.engine, blocks = 1): Promise<void> => { clock += 2_000 * blocks; chain.advance(blocks); await engine.tick(); };
   return {
-    ...first, chain, dir, logs, notices, step, open,
+    ...first, chain, dir, logs, notices, attempts, step, open,
     advanceClock(ms: number): void { clock += ms; },
     closeFirst(): void { first.engine.close(); engines.delete(first.engine); },
     /** 核对合约并走到目录就绪。 */
@@ -677,6 +681,194 @@ test('节点拒绝发送：记为结果不明并等过期；连续拒绝到上�
   assert.equal(s.engine.isLive(), false);
   assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝发送/);
   assert.ok(s.notices.some(text => text.includes('已停止实盘')));
+});
+
+test('MEV 恢复矩阵：过期熔断后重新确认，时钟回拨也只数新会话；旧哈希继续核对', async t => {
+  const s = setup(t);
+  await s.ready();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  await s.goLive();
+  s.chain.state.send = 'drop';
+  await s.step();
+  for (let i = 0; i < 3; i++) await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.match(s.engine.views.state().haltReason ?? '', /3 笔交易过期/);
+  assert.equal(s.notices.filter(text => text.includes('已停止实盘')).length, 1);
+  const previous = s.store.openTxs();
+  assert.deepEqual(previous.map(tx => tx.status), ['expired', 'expired', 'expired']);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+
+  s.advanceClock(-120_000);
+  await s.goLive();
+  s.chain.state.send = 'accept';
+  await s.step();
+  assert.deepEqual(s.attempts, { signs: 4, broadcasts: 4 });
+  assert.equal(s.store.openTxs().length, 4);
+  assert.equal(s.engine.views.state().today.reservedEth, Number(s.store.openTxs().reduce((max, tx) => tx.worstCostWei > max ? tx.worstCostWei : max, 0n)) / 1e18);
+  s.closeFirst();
+  const again = s.open();
+  assert.equal(again.engine.isLive(), false);
+  assert.equal(again.store.openTxs().length, 4);
+  s.chain.mine(previous[0]!.hash, 'reverted');
+  await s.step(again.engine);
+  assert.deepEqual(again.store.txTotals(), { replaced: 3, reverted: 1 });
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  assert.deepEqual(s.attempts, { signs: 4, broadcasts: 4 });
+});
+
+test('MEV 恢复矩阵：定期核对连续两次读不到仍重试，成功清零；连续第三次停，恢复后保持观察', async t => {
+  const s = setup(t, { profit: () => null });
+  await s.ready(); await s.goLive();
+  const verification = () => s.engine.views.state().verification;
+  async function untilDue() {
+    const at = verification().checkedAt;
+    while (s.engine.views.state().checkedAt - at + 52_000 < REVERIFY_MS) {
+      s.advanceClock(50_000); await s.step();
+    }
+    s.chain.state.failCall = true;
+    s.advanceClock(50_000); await s.step();
+    assert.equal(verification().checkedAt, at);
+    assert.equal(s.engine.isLive(), true);
+    await s.step();
+    assert.equal(verification().checkedAt, at);
+    assert.equal(s.engine.isLive(), true);
+  }
+  await untilDue();
+  s.chain.state.failCall = false;
+  await s.step();
+  assert.equal(verification().ok, true);
+  await untilDue();
+  await s.step();
+  assert.equal(verification().ok, false);
+  assert.equal(s.engine.isLive(), false);
+  s.chain.state.failCall = false;
+  s.advanceClock(60_000); await s.step();
+  assert.equal(verification().ok, true);
+  assert.equal(s.engine.isLive(), false);
+  assert.equal(s.notices.filter(text => text.includes('已停止实盘')).length, 1);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.openTxs(), []);
+});
+
+for (const action of ['移出路径代币', '停止后重新开始'] as const) test(`MEV 恢复矩阵：估费途中${action}，旧报价不签名、不发送`, async t => {
+  const pools = makePools(true).filter((_, i) => i !== 1);
+  const s = setup(t, { pools });
+  await s.ready(); await s.goLive();
+  let started!: () => void, release!: () => void;
+  const arrived = new Promise<void>(resolve => { started = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const batch = s.rpc.batch;
+  s.rpc.batch = async (...args) => {
+    const result = await batch(...args);
+    if (args[0].some(call => call.method === 'eth_estimateGas')) {
+      started(); await resume;
+    }
+    return result;
+  };
+  s.advanceClock(31_000);
+  const tick = s.step();
+  await arrived;
+  if (action === '移出路径代币') {
+    await s.engine.views.tokens({ action: 'remove', address: AERO });
+  } else {
+    s.engine.views.stop(s.engine.currentLiveSession()!);
+    await s.goLive();
+  }
+  release(); await tick;
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.txTotals(), {});
+  if (action === '移出路径代币') {
+    assert.ok(s.engine.views.state().opportunities.some(o => o.reason?.includes('已移出白名单')));
+  } else {
+    await s.step();
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  }
+});
+
+test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最高费用；nonce 落后时保留预留并拒发', async t => {
+  const s = setup(t);
+  await s.ready(); s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  const at = Date.UTC(2026, 10, 25, 10);
+  const oldFees = [{ cap: 160_000_000n, tip: 1n }, { cap: 90_000_000n, tip: 80_000_000n }];
+  for (const [index, fee] of oldFees.entries()) {
+    const hash = '0x' + String(index + 1).repeat(64);
+    s.store.recordTx({ ...walletTx(KEY, 0, at), hash, maxFeePerGas: fee.cap, maxPriorityFeePerGas: fee.tip });
+    s.store.setTxStatus(hash, 'expired');
+  }
+  await s.goLive();
+  const request = s.rpc.request;
+  s.rpc.request = (method, ...args) => {
+    if (method === 'eth_sendRawTransaction') throw new RpcError(-32000, 'replacement transaction underpriced', null);
+    return request(method, ...args);
+  };
+  await s.step();
+  const rejected = s.store.openTxs().find(tx => tx.status === 'unknown')!;
+  assert.match(rejected.error ?? '', /underpriced/);
+  assert.ok(rejected.maxFeePerGas < oldFees[0].cap);
+  s.closeFirst();
+  const again = s.open();
+  await s.ready(again.engine); await s.goLive(again.engine);
+  await s.step(again.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  const replacement = again.store.openTxs().find(tx => tx.status === 'sent')!;
+  assert.equal(replacement.nonce, 0);
+  assert.equal(replacement.maxFeePerGas, oldFees[0].cap * 5n / 4n + 1n);
+  assert.equal(replacement.maxPriorityFeePerGas, oldFees[1].tip * 5n / 4n + 1n);
+  assert.ok(again.engine.views.state().today.reservedEth > 0);
+  again.engine.views.stop();
+  s.chain.mine(replacement.hash, 'success'); await s.step(again.engine);
+  assert.deepEqual(again.store.txTotals(), { replaced: 3, success: 1 });
+  assert.equal(again.engine.views.state().today.reservedEth, 0);
+  s.chain.state.nonce = 0;
+  await s.goLive(again.engine); s.advanceClock(31_000); await s.step(again.engine);
+  assert.deepEqual(s.attempts, { signs: 2, broadcasts: 2 });
+  assert.ok(again.engine.views.state().opportunities.some(o => o.reason?.includes('nonce 落后')));
+  s.chain.state.nonce = 1; await s.step(again.engine);
+  assert.equal(again.store.openTxs()[0]?.nonce, 1);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+});
+
+test('MEV 恢复矩阵：旧会话发送的迟到拒收仍落原行，不消耗新会话的连续拒收次数', async t => {
+  const s = setup(t);
+  await s.ready(); await s.goLive();
+  s.engine.views.settings({ settings: { ...DEFAULT_SETTINGS, tipShare: 0 } });
+  const request = s.rpc.request;
+  let entered!: () => void, release!: () => void;
+  const sent = new Promise<void>(resolve => { entered = resolve; });
+  const reply = new Promise<void>(resolve => { release = resolve; });
+  s.rpc.request = async (method, ...args) => {
+    if (method !== 'eth_sendRawTransaction') return request(method, ...args);
+    entered(); await reply;
+    throw new RpcError(-32000, 'mock rejection', null);
+  };
+  const pending = s.step();
+  await sent;
+  const [old] = s.store.openTxs();
+  assert.equal(old?.status, 'recorded');
+  s.engine.views.stop(s.engine.currentLiveSession()!); await s.goLive();
+  release(); await pending;
+  assert.equal(s.store.openTxs()[0]?.status, 'unknown');
+  for (let i = 0; i < 2; i++) await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.equal(s.engine.isLive(), true);
+  assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
+  await s.step(s.engine, DEADLINE_BLOCKS + EXPIRE_GRACE_BLOCKS + 1);
+  assert.match(s.engine.views.state().haltReason ?? '', /连续 3 次拒绝/);
+});
+
+test('MEV 广播回显错号或 unknown transaction 时保留原哈希核对，明确 already known 才记为已发送', async t => {
+  for (const result of ['mismatch', 'unknown transaction', 'already known']) {
+    const s = setup(t);
+    await s.ready(); await s.goLive();
+    const request = s.rpc.request;
+    s.rpc.request = async (method, ...args) => {
+      if (method !== 'eth_sendRawTransaction') return request(method, ...args);
+      if (result === 'mismatch') return '0x' + '22'.repeat(32);
+      throw new RpcError(-32000, result, null);
+    };
+    await s.step(); await s.step();
+    const [tx] = s.store.openTxs();
+    assert.equal(tx?.status, result === 'already known' ? 'sent' : 'unknown');
+    assert.notEqual(tx?.hash, '0x' + '22'.repeat(32));
+    assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+  }
 });
 
 test('久远的过期交易不再抬高加价的底', async t => {

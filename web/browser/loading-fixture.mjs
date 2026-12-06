@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SIM_TRANSFER_PAIR } from '../../src/simulation.ts';
+import { createReadTokens } from '../../src/read-token.ts';
 import { asterPageState } from '../../src/service/aster-page.ts';
 import { newsHttp } from '../../src/service/news.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -38,7 +39,8 @@ export function instrument(page) {
   });
 }
 
-export async function loadingSite(t, dataset) {
+export async function loadingSite(t, dataset, { publicToken = false } = {}) {
+  let token;
   const views = [], now = Date.UTC(2026, 10, 13, 8, 15);
   const news = { connection: { state: 'open', since: now, lastPushAt: now, closeCode: null, reconnects: 0 },
     rest: { at: now, error: null }, items: [] };
@@ -50,15 +52,17 @@ export async function loadingSite(t, dataset) {
     return result;
   };
   const site = await serve(t, h => {
+    const readTokens = publicToken ? createReadTokens({ dir: h.dir, log() {} }) : undefined;
+    if (readTokens) token = readTokens.generate({ name: '本地快讯验收', scopes: ['public'] }).token;
     if (dataset === 'nonempty') {
       bindAccounts(h.ex);
       h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
       news.items.push({ no: 1, time: now, zh: '固定快讯样本', coins: ['BTC'], channels: [], points: [], pushed: false });
     }
-    return { views: { stateFields: measure('pairs', asterPageState(h.ex)) },
+    return { readTokens, views: { stateFields: measure('pairs', asterPageState(h.ex)) },
       moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) }))]),
       shell: () => ({ modules: { news: true }, monitor: {} }),
     };
   });
-  return { ...site, views, news, moves };
+  return { ...site, views, news, moves, publicToken: token };
 }

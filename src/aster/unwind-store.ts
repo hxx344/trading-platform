@@ -20,6 +20,7 @@ export interface UnwindLegRecord {
   filledAtActualQty: string;
   filledQty: string;
   filledNotional: string;
+  missingFillPrice?: boolean;
   pauseReason: string | null;
 }
 
@@ -73,6 +74,7 @@ export interface UnwindOrderRecord {
   orderId: string | null;
   filledQuantity: string;
   averagePrice: string | null;
+  fillReportAt?: number;
   state: UnwindOrderState;
   settled: boolean;
   cancels: number;

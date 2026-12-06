@@ -119,7 +119,16 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
       const body = JSON.parse(String(init?.body)) as { type: string; user?: string };
       const scalp = body.user === other;
       if (body.type === 'userFunding') return Response.json([{ hash, time: now - 500, delta: { type: 'funding', coin: 'io:NVDA', usdc: scalp ? '1.25' : '-0.5', szi: '1' } }]);
-      if (body.type === 'userFillsByTime') return Response.json([{ tid: tid + Number(scalp), oid: oid + Number(scalp), time: now - 1000, coin: 'io:NVDA', side: 'B', sz: '1', px: '100', crossed: true, fee: scalp ? '0.02' : '0.01', feeToken: 'USDC', cloid: scalp ? scalpCloid : cloid }]);
+      if (body.type === 'userFillsByTime') {
+        const fill = { time: now - 1000, coin: 'io:NVDA', side: 'B', sz: '0.5', px: '100', crossed: true, feeToken: 'USDC' };
+        return Response.json(scalp ? [
+          { ...fill, tid: tid + 1, oid: oid + 1, fee: '0.01', cloid },
+          { ...fill, time: now - 2000, tid: tid + 3, oid: oid + 2, fee: '0.01', cloid: scalpCloid },
+        ] : [
+          { ...fill, tid, oid, fee: '0.005', cloid },
+          { ...fill, time: now - 2000, tid: tid + 2, oid, fee: '0.005' },
+        ]);
+      }
       if (body.type === 'userFees' && scalp) throw new Error('offline https://' + host + '/rates');
       if (body.type === 'userFees') return Response.json({ userCrossRate: '0.00045', userAddRate: '0.00015', activeReferralDiscount: '0' });
       if (body.type === 'allMids') return Response.json({ HYPE: '66' });
@@ -134,12 +143,19 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assert.ok(before.some(call => call.includes('userFunding') && call.includes(other)));
   const page = await (await r.page('/api/varlighter/accounts')).json() as AccountsView;
   const accounts = await r.tool<AccountsView>('varlighter', { view: 'accounts', trades: 5, funding: 5 });
-  assertMasked(page, accounts, [hash, String(tid), String(tid + 1)]);
+  const tradeIds = [tid, tid + 1, tid + 2, tid + 3].map(String);
+  assertMasked(page, accounts, [hash, ...tradeIds]);
   assert.deepEqual(accounts.funding.map(row => [row.venue, row.amountUsd]).sort(), [['entropy', -0.5], ['entropy_scalp', 1.25]]);
-  assert.deepEqual(accounts.trades.map(row => row.venue).sort(), ['entropy', 'entropy_scalp']);
-  const cost = await (await r.page('/api/varlighter/entropy-cost?from=0')).json() as EntropyCostView;
-  const all = await r.tool<EntropyCostView>('varlighter', { view: 'entropy_cost', from: 0 });
-  assertMasked(cost, all, [host, cloid, scalpCloid, String(tid), String(tid + 1), String(oid), String(oid + 1)]);
+  assert.deepEqual(accounts.trades.map(row => row.venue).sort(), ['entropy', 'entropy', 'entropy_scalp', 'entropy_scalp']);
+  type TokenCost = Omit<EntropyCostView, 'fills'> & {
+    fills: (Omit<EntropyCostView['fills'][number], 'tid' | 'oid'> & { tid: string; oid: string })[];
+  };
+  const costPath = '/api/varlighter/entropy-cost?from=0';
+  const cost = await (await r.page(costPath)).json() as EntropyCostView;
+  const httpCost = await (await r.read(costPath)).json() as TokenCost;
+  const all = await r.tool<TokenCost>('varlighter', { view: 'entropy_cost', from: 0 });
+  assertMasked(cost, httpCost, [host, cloid, scalpCloid, ...tradeIds, String(oid), String(oid + 1), String(oid + 2)]);
+  assert.deepEqual(all, httpCost);
   const benchPath = '/api/varlighter/order-bench';
   type TokenBench = { history: { error: string; probes: { seq: number; totalMs: number; clientId: string; cloid: string }[] }[];
     pending: { status: string; clientId: string; accountHash: string }[]; legacy: { firstClientId: string; lastClientId: string; knownHighWater: string } };
@@ -159,19 +175,33 @@ test('Entropy 双账户的实际成交、资金费、预期返佣和失败状态
   assert.equal(bench.legacy.knownHighWater, orderAlias);
   assert.notEqual(bench.legacy.firstClientId, bench.legacy.lastClientId);
   assert.ok(bench.history[0]!.error.includes(orderAlias));
-  const primary = all.fills.find(fill => fill.account === 'entropy')!;
-  assert.equal(primary.cloid, orderAlias);
-  assert.equal(primary.oid, orderAlias);
+  const primary = all.fills.find(fill => fill.account === 'entropy' && fill.cloid === orderAlias);
+  assert.ok(primary);
+  await t.test('同一场所单的两笔成交只有一笔带客户号，仍能按场所号归单', () => {
+    const otherFill = all.fills.find(fill => fill.account === 'entropy' && fill.cloid === null);
+    assert.ok(otherFill);
+    assert.equal(otherFill.oid, primary.oid);
+    assert.notEqual(otherFill.tid, primary.tid);
+  });
+  await t.test('另一账户复用客户号时，两笔成交保留各自的场所号', () => {
+    const otherOrder = all.fills.find(fill => fill.account === 'entropy_scalp' && fill.cloid === orderAlias);
+    assert.ok(otherOrder);
+    assert.notEqual(otherOrder.oid, primary.oid);
+    assert.notEqual(otherOrder.oid, orderAlias);
+    assert.notEqual(primary.oid, orderAlias);
+  });
   for (const fill of all.fills) {
-    assert.match(String(fill.tid), /^acct-[a-f0-9]{8}$/);
+    assert.match(fill.tid, /^acct-[a-f0-9]{8}$/);
+    assert.match(fill.oid, /^acct-[a-f0-9]{8}$/);
     assert.ok(accounts.trades.some(trade => trade.id === fill.account + ':' + fill.tid));
   }
-  assert.equal(all.summary.fills, 2);
+  assert.equal(all.summary.fills, 4);
   assert.equal(all.byAccount?.entropy?.summary.usdcFeeUsd, 0.01);
   assert.equal(all.byAccount?.entropy_scalp?.summary.usdcFeeUsd, 0.02);
   assert.ok(Math.abs(all.summary.expectedTier3RebateUsd! - 0.039) < 1e-8);
   assert.ok(all.byAccount?.entropy_scalp?.sync.error);
-  const one = await r.tool<EntropyCostView>('varlighter', { view: 'entropy_cost', account: 'entropy_scalp' });
-  assert.deepEqual(one.fills.map(fill => [fill.account, fill.feeUsd]), [['entropy_scalp', 0.02]]);
+  const one = await r.tool<TokenCost>('varlighter', { view: 'entropy_cost', account: 'entropy_scalp' });
+  assert.deepEqual(one.fills, all.fills.filter(fill => fill.account === 'entropy_scalp'));
+  assert.deepEqual(one.fills.map(fill => fill.feeUsd), [0.01, 0.01]);
   assert.deepEqual(r.calls, before);
 });

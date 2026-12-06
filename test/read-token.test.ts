@@ -414,8 +414,12 @@ test('打码：DEX 自编号在字段、待核对事件和服务日志使用同�
     { text: `第 5 笔 seq=5 clientId=${probe.clientId} ${probe.clientId}，遗留未决单 #${probe.clientId}，订单 ${probe.clientId}，原账户指纹 ${probe.accountHash}` });
   assert.deepEqual(redact({ key: 'orderbench:pending:' + id, reasons: ['待核对起号 ' + id] }, '/api/varlighter/state'),
     { key: 'orderbench:pending:' + probe.clientId, reasons: ['待核对起号 ' + probe.clientId] });
-  const direct = redact({ fills: [{ oid: id, cloid: null }] }, '/api/varlighter/entropy-cost');
-  assert.deepEqual(direct, { fills: [{ oid: probe.clientId, cloid: null }] });
+  const direct = redact({ fills: [{ oid: id, cloid: null }, { oid: id + 1, cloid: hex }] }, '/api/varlighter/entropy-cost') as
+    { fills: { oid: string; cloid: string | null }[] };
+  assert.deepEqual(direct.fills[0], { oid: probe.clientId, cloid: null });
+  const linked = direct.fills[1]!;
+  assert.equal(linked.cloid, probe.clientId);
+  assert.equal(seen.get(linked.oid), String(id + 1));
   const article = { link: 'https://news.invalid/item/' + hex + '?clientId=15', marketId: 23, seq: 15 };
   assert.deepEqual(redact(article, '/api/news'), article);
 });

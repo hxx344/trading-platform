@@ -7178,6 +7178,80 @@ test('自动退出卖单仅使用本轮钱包余额和原 Binance UID，等待�
   }
 });
 
+test('退出卖单强刷读到 125 apxUSD，核对 Binance UID 期间迟到的 500 不增大签单数量', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-exit-late-balance-'));
+  let now = 1_800_000_000_000;
+  const pos = heldApxPosition('late-balance', now);
+  const freshRaw = 125n * 10n ** 18n;
+  const balances = { apxBal: BigInt(pos.apxQtyRaw), apxAllow: BigInt(pos.apxQtyRaw), blockTime: () => Math.floor(now / 1000) };
+  const rpc = makeFakeRpc(balances);
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, shortQty: pos.hedgedStrcQty });
+  let holdPoll = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let duringUidCheck: (() => Promise<void>) | undefined;
+  const engine = new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), cowClient: cow.client, binanceBinding: BINANCE_BINDING,
+    binance: { ...bn.connector, async account(...args) {
+      const snapshot = await bn.connector.account(...args);
+      const wait = duringUidCheck;
+      duringUidCheck = undefined;
+      await wait?.();
+      return snapshot;
+    } },
+    createRpcClient: () => ({ ...rpc, async batch(calls) {
+      const replies = await rpc.batch(calls);
+      if (holdPoll && calls.some(c => c.method === 'eth_getBalance')) {
+        holdPoll = false;
+        entered();
+        await held;
+      }
+      return replies;
+    } }),
+    now: () => now, log: () => {},
+  });
+  try {
+    await engine.setupWallet({ privateKey: TEST_PK });
+    engine.store.insertPosition(pos);
+    recordProvenBuy(engine, pos.id, now);
+    await engine.recoverOnBoot(new AbortController().signal);
+    assert.equal(engine.stateView().wallet.onchain?.apxBalanceRaw, (500n * 10n ** 18n).toString());
+
+    now += 20_000;
+    holdPoll = true;
+    const poll = engine.tick();
+    try {
+      await Promise.race([reading, poll.then(() => assert.fail('背景轮询未读取钱包余额'))]);
+      balances.apxBal = balances.apxAllow = freshRaw;
+      let sawUidCheck = false;
+      duringUidCheck = async () => {
+        sawUidCheck = true;
+        assert.equal(engine.stateView().wallet.onchain?.apxBalanceRaw, freshRaw.toString());
+        release();
+        await poll;
+      };
+      await engine.unwindPosition({ requestId: 'exit-during-old-poll', positionId: pos.id }, 's1');
+      assert.equal(sawUidCheck, true);
+      assert.equal(cow.postCalls, 1);
+      const [sell] = engine.store.listTrackingCowOrders('live');
+      assert.equal(sell?.positionId, pos.id);
+      assert.equal(sell.sellAmountRaw, freshRaw.toString());
+      assert.equal(cow.orders.get(sell.orderUid)?.sellAmount, freshRaw.toString());
+      assert.equal(engine.stateView().wallet.onchain?.apxBalanceRaw, freshRaw.toString());
+      assert.equal(engine.stateView().wallet.onchain?.apxAllowanceRaw, freshRaw.toString());
+    } finally {
+      release();
+      await poll;
+    }
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('R3 复核回归（P1 & P2）：盘中 cappedCrOffHours=false 实盘 Binance 故障 fail-closed、并行刷新与 urgent 短超时回落 lastBook', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-exit-p1p2-'));
   let now = 1_800_000_000_000;

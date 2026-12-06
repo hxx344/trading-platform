@@ -382,6 +382,7 @@ export class ApyxExecEngine {
   private onchainVault: ApyxOnchainVaultState | null = null;
   private onchainWalletError: string | null = null;
   private lastWalletPollAt = 0;
+  private walletReadSequence = 0;
   private lastVaultCancelFailAt = 0;
   private lastVaultCancelFailEthWei: string | null = null;
   // 金库一键部署暂存状态（未上链转正前隔离在 apyx-vault-setup.json，不污染 apyx-wallet.json）
@@ -2659,40 +2660,35 @@ export class ApyxExecEngine {
     }
   }
 
-  private async refreshWalletOnchainState(signal: AbortSignal, force: boolean): Promise<boolean> {
+  private async refreshWalletOnchainState(signal: AbortSignal, force: boolean): Promise<{ onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState | null } | null> {
     const epoch = this.walletEpoch;
     const walletSnap = this.wallet;
     const mode = walletSnap ? walletModeOf(walletSnap) : null;
     const opAddr = walletSnap ? walletOperatorAddress(walletSnap) : null;
     const tradeAddr = walletSnap ? walletTradingAddress(walletSnap) : null;
     const vaultAddr = walletSnap ? walletVaultAddress(walletSnap) : null;
-    if (!walletSnap || !mode || !opAddr || !tradeAddr) return false;
-    if (!force && this.now() - this.lastWalletPollAt < WALLET_STATE_POLL_MS) return false;
+    if (!walletSnap || !mode || !opAddr || !tradeAddr) return null;
+    if (!force && this.now() - this.lastWalletPollAt < WALLET_STATE_POLL_MS) return null;
+    const sequence = ++this.walletReadSequence;
     this.lastWalletPollAt = this.now();
     const rpc = this.makeRpc(resolveWalletRpcUrl(walletSnap), signal);
     try {
-      if (mode === 'vault' && vaultAddr) {
-        const { onchain, vault } = await readOnchainVaultWalletState(rpc, vaultAddr, opAddr, this.now);
-        if (epoch !== this.walletEpoch) return false;
-        this.onchainWallet = onchain;
-        this.onchainVault = vault;
-      } else {
-        const onchain = await readOnchainWalletState(rpc, opAddr, this.now);
-        if (epoch !== this.walletEpoch) return false;
-        this.onchainWallet = onchain;
-        this.onchainVault = null;
-      }
-      if (this.lastVaultCancelFailEthWei !== null && BigInt(this.onchainWallet.ethWei) > BigInt(this.lastVaultCancelFailEthWei)) {
+      const state = mode === 'vault' && vaultAddr
+        ? await readOnchainVaultWalletState(rpc, vaultAddr, opAddr, this.now)
+        : { onchain: await readOnchainWalletState(rpc, opAddr, this.now), vault: null };
+      if (epoch !== this.walletEpoch || sequence !== this.walletReadSequence || this.closed || signal.aborted) return null;
+      this.onchainWallet = state.onchain;
+      this.onchainVault = state.vault;
+      if (this.lastVaultCancelFailEthWei !== null && BigInt(state.onchain.ethWei) > BigInt(this.lastVaultCancelFailEthWei)) {
         this.lastVaultCancelFailEthWei = null;
         this.lastVaultCancelFailAt = 0;
       }
       this.onchainWalletError = null;
       this.lastWalletPollAt = this.now();
-      return true;
+      return state;
     } catch (error) {
-      if (epoch !== this.walletEpoch) return false;
-      this.onchainWalletError = sanitizeExecError(error);
-      return false;
+      if (epoch === this.walletEpoch && sequence === this.walletReadSequence && !this.closed) this.onchainWalletError = sanitizeExecError(error);
+      return null;
     }
   }
 
@@ -3722,7 +3718,7 @@ export class ApyxExecEngine {
       }
       const walletEpoch = this.walletEpoch;
       // 并行刷新链上钱包/Vault 状态与 Binance STRC 盘口缩短观测时间差；urgent 绑定短超时并允许审计回落 lastBook（L084/L100/L206）
-      const [walletFresh, binanceBook] = await Promise.all([
+      const [walletState, binanceBook] = await Promise.all([
         this.refreshWalletOnchainState(signal, true),
         this.readFreshStrcBook(
           maxStrcAgeMs,
@@ -3762,10 +3758,13 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'wallet_changed', '挂单前热钱包/金库配置已变更，已中止本次退出卖单');
       }
 
-      if (!walletFresh || !this.onchainWallet) throw new ContractError(502, 'rpc_unavailable', '本次未能核实热钱包或金库的 apxUSD 余额与授权');
+      if (!walletState) throw new ContractError(502, 'rpc_unavailable', '本次未能核实热钱包或金库的 apxUSD 余额与授权');
+      if (this.onchainWallet !== walletState.onchain) {
+        throw new ContractError(409, 'wallet_changed', '核对账户期间钱包状态已刷新，请重新核对退出卖单');
+      }
 
       if (curMode === 'vault') {
-        const v = this.onchainVault;
+        const v = walletState.vault;
         if (!v || v.error || !v.codeVerified || !v.operatorMatches || !v.ownerSeparationOk) {
           throw new ContractError(409, 'vault_not_ready', `Vault 链上状态未就绪：${v?.error ?? '合约或分权校验未通过'}`);
         }
@@ -3824,8 +3823,8 @@ export class ApyxExecEngine {
         return;
       }
 
-      const apxBal = BigInt(this.onchainWallet.apxBalanceRaw);
-      const apxAllow = BigInt(this.onchainWallet.apxAllowanceRaw);
+      const apxBal = BigInt(walletState.onchain.apxBalanceRaw);
+      const apxAllow = BigInt(walletState.onchain.apxAllowanceRaw);
       const remainingAfterRecheck = BigInt(pos.apxQtyRaw) - BigInt(pos.apxSoldRaw);
       const actualSell = apxBal < remainingAfterRecheck ? apxBal : remainingAfterRecheck;
       if (actualSell <= 0n) {
@@ -3854,7 +3853,7 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'apx_dust_too_small', '待卖出 apxUSD 金额过小无法构成有效 CoW 卖单，请改用「仅平清 STRC 空单」');
       }
       if (curMode === 'vault') {
-        const v = this.onchainVault!;
+        const v = walletState.vault!;
         const effectiveMinSell1e8 = computeVaultEffectiveMinSell1e8(
           BigInt(v.oracleCrRaw!),
           v.minSellCrRatioBps!,
@@ -3882,10 +3881,10 @@ export class ApyxExecEngine {
       const liveValidTo = this.computeValidToSec(
         nowSec,
         latestCfg,
-        curMode === 'vault' ? this.onchainVault : null,
-        this.onchainWallet.blockTimestamp,
+        walletState.vault,
+        walletState.onchain.blockTimestamp,
       );
-      const opKey = walletOperatorPrivateKey(this.wallet);
+      const opKey = walletOperatorPrivateKey(this.requireActiveWalletOnDisk());
       const signed = curMode === 'vault'
         ? signVaultCowOrder({
           sellToken: APYX_CONTRACTS.apxUsd,
@@ -3897,7 +3896,7 @@ export class ApyxExecEngine {
         }, {
           vaultAddress: vaultAddr!,
           operatorPrivateKey: opKey,
-          orderEpoch: BigInt(this.onchainVault!.orderEpoch!),
+          orderEpoch: BigInt(walletState.vault!.orderEpoch!),
           nowSec,
         })
         : signCowOrder({

@@ -200,6 +200,15 @@ test('createAgyCliRunner：凭据过期、主动取消、stdout 超限、缺少�
     const missingRes = await missingRunner.run({ runId: 'r-miss', prompt: 'x', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
     assert.equal(missingRes.ok, false);
     if (!missingRes.ok) assert.equal(missingRes.kind, 'not_found');
+
+    const failedStub = writeStub(dir, `
+      process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', structured_output: { action: 'wait' } } }));
+      process.exitCode = 1;
+    `);
+    const failedRunner = createAgyCliRunner({ bin: process.execPath, baseArgs: [failedStub], workDir });
+    const failed = await failedRunner.run({ runId: 'r-exit', prompt: 'x', schema: {}, timeoutMs: 10_000, signal: new AbortController().signal });
+    assert.equal(failed.ok, false);
+    if (!failed.ok) assert.equal(failed.kind, 'exec_error');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-// Bybit Options AI Proposal tab (#/options/ai): triggers headless `agy -p` analysis, displays live server-validated
+// Bybit Options AI Proposal tab (#/options/ai): triggers headless `agy` analysis, displays live server-validated
 // multi-leg / cross-expiry proposals, manages schedule & risk guardrails, and hands approved plans to OptionsPage's
 // shared PlanDialog for manual live confirmation (never auto-executes).
 import { useEffect, useId, useRef, useState } from 'react';
@@ -133,7 +133,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       const result = await api<{ started: true; runId: string }>(OPTIONS_AI_REFRESH_PATH, { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
       if (!mountedRef.current) return;
       setIsRunning(true);
-      setNotice({ tone: 'info', text: `已启动 agy -p 分析（编号 ${result.runId}），完成后将自动刷新提案卡片。` });
+      setNotice({ tone: 'info', text: `已启动 agy 分析（编号 ${result.runId}），完成后将自动刷新提案卡片。` });
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
@@ -273,7 +273,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
   return <div className="tab-pane ai-stack">
     <section className="panel ai-panel" aria-label="AI 提案控制栏">
       <div className="panel-h">
-        <h2>AI 期权提案<span className="heading-detail">轻量 agy -p · 仅观察 Bybit 期权持仓 · 手动确认下单</span></h2>
+        <h2>AI 期权提案<span className="heading-detail">agy · 仅观察 Bybit 期权持仓 · 手动确认下单</span></h2>
         <div className="right ai-actions-row">
           {data.running
             ? <button type="button" className="button stop-execution" disabled={busyAction !== null} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
@@ -282,7 +282,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       </div>
       <div className="ai-status-bar">
         <span className={`ai-pill ${data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
-          {data.running ? `分析中（${data.running.trigger === 'scheduled' ? '定时' : '手动'} · ${utcTime(data.running.startedAt).slice(6)} UTC）` : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪 · agy -p'}
+          {data.running ? `分析中（${data.running.trigger === 'scheduled' ? '定时' : '手动'} · ${utcTime(data.running.startedAt).slice(6)} UTC）` : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪 · agy'}
         </span>
         <span className="ai-pill">{data.settings.enabled ? `定时每 ${data.settings.intervalMinutes} 分钟${data.nextRunAt ? ` · 下次 ${utcMinute(data.nextRunAt)} UTC` : ''}` : '定时关闭 · 仅手动触发'}</span>
         <span className="ai-pill">{data.news.configured ? (data.news.available === false ? 'EQN 快讯暂不可用' : 'EQN 快讯已接入') : 'EQN 快讯未启用'}</span>
@@ -313,7 +313,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         </div>
       </div>
 
-      {!proposal ? <div className="empty">暂无 AI 提案。点击右上角「立即分析」，系统将把当前 Bybit 多到期日期权链、BTC 实际波动率、本账户期权持仓与 EQN 快讯送入 agy -p 生成提案（绝不自动下单）。</div> : <div className="ai-card-body">
+      {!proposal ? <div className="empty">暂无 AI 提案。点击右上角「立即分析」，系统将把当前 Bybit 多到期日期权链、BTC 实际波动率、本账户期权持仓与 EQN 快讯送入 agy 生成提案（绝不自动下单）。</div> : <div className="ai-card-body">
         <div className="ai-title-row">
           <div>
             <h3>{proposal.output.title}</h3>

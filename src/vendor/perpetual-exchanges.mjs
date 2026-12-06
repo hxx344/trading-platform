@@ -10,7 +10,8 @@
  */
 import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAdditionalMessage, getAdditionalControlResponse } from './perpetual-additional-exchanges.mjs';
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
-import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
+import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS, MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
+import { readJsonResponse } from './response.mjs';
 import { canonicalBase } from './asset-identity.mjs';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
@@ -20,6 +21,7 @@ import { anySignal } from '../any-signal.mjs';
 export { EXCHANGES } from './perpetual-venues.mjs';
 
 const HOUR = 3_600_000;
+const BYBIT_CATALOG_PAGE_SIZE = 1_000;
 const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD1']);
 // Explicit underlying names avoid stripping numbers from actual tokens such as 1INCH.
 const SCALED_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'SATS', 'RATS', 'CAT', 'CHEEMS', 'BABYDOGE', 'WHY', 'MOG', 'TOSHI', 'NOT', 'BTT', 'DOGS', 'TURBO', 'MUMU', 'NEIRO', 'APU']);
@@ -202,10 +204,11 @@ function assertArray(value, exchange) {
   return value;
 }
 
-async function request(url, { fetchImpl, signal }, body) {
-  const response = await fetchImpl(url, { credentials: 'omit', signal: anySignal([signal], 15_000), ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+async function request(url, { fetchImpl, signal, maxBytes }, body) {
+  const requestSignal = anySignal([signal], 15_000);
+  const response = await fetchImpl(url, { credentials: 'omit', signal: requestSignal, ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   if (!response.ok) throw new Error(`${new URL(url).hostname}: HTTP ${response.status}`);
-  const data = await response.json();
+  const data = maxBytes === undefined ? await response.json() : await readJsonResponse(response, { maxBytes, signal: requestSignal });
   if (data?.retCode !== undefined && data.retCode !== 0) throw new Error(`Bybit: ${data.retMsg || data.retCode}`);
   if (data?.code !== undefined && !['0', '00000', '200'].includes(String(data.code))) throw new Error(`${new URL(url).hostname}: ${data.msg || data.message || data.code}`);
   return data;
@@ -213,7 +216,7 @@ async function request(url, { fetchImpl, signal }, body) {
 
 /** Dynamic discovery includes active, stablecoin quoted perpetual contracts only. */
 export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, now = Date.now() } = {}) {
-  const options = { fetchImpl, signal, now };
+  const options = { fetchImpl, signal, now, maxBytes: MAX_CATALOG_BYTES };
   if (exchangeId === 'kraken') return discoverKrakenMarkets(options);
   if (ADDITIONAL_IDS.has(exchangeId)) return discoverAdditionalMarkets(exchangeId, options);
   let rows;
@@ -246,11 +249,14 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
     let cursor = '';
     const seen = new Set();
     do {
-      const data = await request(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, options);
-      rows.push(...assertArray(data.result?.list, exchangeId)
+      const data = await request(`https://api.bybit.com/v5/market/instruments-info?category=linear&limit=${BYBIT_CATALOG_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, options);
+      const page = assertArray(data.result?.list, exchangeId);
+      if (page.length > BYBIT_CATALOG_PAGE_SIZE) throw new Error('Bybit: market page exceeds requested limit');
+      rows.push(...page
         .filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && STABLE_QUOTES.has(row.quoteCoin) && row.settleCoin === row.quoteCoin)
         .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, crossexVerified: ['', 'crypto', 'innovation'].includes(row.symbolType), identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && CROSSEX_STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
-      cursor = data.result.nextPageCursor || '';
+      cursor = data.result.nextPageCursor ?? '';
+      if (typeof cursor !== 'string' || cursor.length > 4096) throw new Error('Bybit: invalid pagination cursor');
       if (cursor && seen.has(cursor)) throw new Error('Bybit: repeated pagination cursor');
       seen.add(cursor);
       if (seen.size > 30) throw new Error('Bybit: excessive market pagination');

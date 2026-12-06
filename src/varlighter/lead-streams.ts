@@ -11,8 +11,11 @@ import {
   CONNECT_TIMEOUT_MS,
   ENTROPY_ENDPOINTS,
   LIGHTER_ENDPOINTS,
-  parseL2Levels,
+  confirmedBookTop,
+  readHyperliquidBbo,
   readJson,
+  updateConfirmationSides,
+  type BookConfirmation,
   type Connect,
   type FetchLike,
   type SocketLike,
@@ -21,6 +24,7 @@ import {
 import {
   BINANCE_FAPI_EXCHANGE_INFO,
   BINANCE_FSTREAM_WS,
+  LEAD_BASE_STALE_MS,
   LEAD_MAX_WATCHERS,
   LEAD_REF_NAMES,
   LEAD_REF_SOURCES,
@@ -380,6 +384,7 @@ export class HyperliquidBboStream extends BaseLeadStream {
   private lastPing = 0;
   private lastTopAt = 0;
   private lastConfirmSentAt = 0;
+  private pending: BookConfirmation | null = null;
 
   constructor(options: { coin: string; url?: string; connect: Connect; monoNow: () => number; callbacks: LeadStreamCallbacks }) {
     super({ url: options.url ?? ENTROPY_ENDPOINTS.stream, connect: options.connect, monoNow: options.monoNow, silenceMs: ENTROPY_SILENCE_MS, callbacks: options.callbacks });
@@ -390,10 +395,17 @@ export class HyperliquidBboStream extends BaseLeadStream {
     const m = this.mono();
     this.lastPing = m;
     this.lastTopAt = m;
-    this.lastConfirmSentAt = m;
     this.send({ method: 'subscribe', subscription: { type: 'bbo', coin: this.coin } });
     // bbo 只在价格变化时推；连接伊始立刻发一次 l2Book 查询补初始一档。
-    this.send({ method: 'post', id: ++this.postId, request: { type: 'info', payload: { type: 'l2Book', coin: this.coin } } });
+    this.requestBook(m);
+  }
+
+  protected onDropped(): void { this.pending = null; }
+
+  private requestBook(monoMs: number): void {
+    this.lastConfirmSentAt = monoMs;
+    this.pending = { id: ++this.postId, at: monoMs, coin: this.coin };
+    this.send({ method: 'post', id: this.pending.id, request: { type: 'info', payload: { type: 'l2Book', coin: this.coin } } });
   }
 
   protected onConnectedTick(monoMs: number): void {
@@ -402,8 +414,7 @@ export class HyperliquidBboStream extends BaseLeadStream {
       this.send({ method: 'ping' });
     }
     if (monoMs - this.lastTopAt >= ENTROPY_CONFIRM_MS && monoMs - this.lastConfirmSentAt >= ENTROPY_CONFIRM_MS) {
-      this.lastConfirmSentAt = monoMs;
-      this.send({ method: 'post', id: ++this.postId, request: { type: 'info', payload: { type: 'l2Book', coin: this.coin } } });
+      this.requestBook(monoMs);
     }
   }
 
@@ -412,25 +423,35 @@ export class HyperliquidBboStream extends BaseLeadStream {
     if (!msg) return;
     const channel = msg.channel, payload = isObject(msg.data) ? msg.data : null;
     if (channel === 'error') throw new Error(String(msg.data ?? 'Hyperliquid 错误').slice(0, 160));
-    if (channel === 'bbo' && payload) {
-      if (payload.coin !== this.coin || !Array.isArray(payload.bbo)) return;
-      const bid = decimal((isObject(payload.bbo[0]) ? payload.bbo[0].px : null));
-      const ask = decimal((isObject(payload.bbo[1]) ? payload.bbo[1].px : null));
-      if (this.emitTop(bid, ask, safeTime(payload.time))) this.lastTopAt = this.mono();
+    if (!payload || (channel !== 'bbo' && channel !== 'post')) return;
+    const now = this.mono();
+    if (this.pending && (now < this.pending.at || now - this.pending.at > LEAD_BASE_STALE_MS)) this.pending = null;
+    const request = this.pending;
+    if (channel === 'bbo') {
+      if (payload.coin !== this.coin) return;
+      const top = readHyperliquidBbo(payload.bbo);
+      if (!top) return;
+      if (top.bid === null || top.ask === null) {
+        if (!request) return;
+        const combined = updateConfirmationSides(request, top.bid, top.ask, top.bidSz, top.askSz);
+        if (!combined) return;
+        this.emitTop(combined.bid[0], combined.ask[0], null, true);
+      } else {
+        this.emitTop(top.bid, top.ask, safeTime(payload.time), true);
+      }
+      this.pending = null;
+      this.lastTopAt = now;
       return;
     }
-    if (channel === 'post' && payload) {
-      const response = isObject(payload.response) ? payload.response : null;
-      if (response?.type === 'error') return;
-      const inner = isObject(response?.payload) ? response.payload : null;
-      const book = isObject(inner?.data) ? inner.data : null;
-      if (!book || book.coin !== this.coin) return;
-      try {
-        const levels = parseL2Levels(book);
-        if (this.emitTop(levels.bids[0]?.[0] ?? null, levels.asks[0]?.[0] ?? null, safeTime(book.time), true)) {
-          this.lastTopAt = this.mono();
-        }
-      } catch { /* 格式不对的回应跳过 */ }
+    if (!request || payload.id !== request.id) return;
+    this.pending = null;
+    const response = isObject(payload.response) ? payload.response : null;
+    if (response?.type === 'error') return;
+    const inner = isObject(response?.payload) ? response.payload : null;
+    const top = confirmedBookTop(request, isObject(inner?.data) ? inner.data : null);
+    if (top) {
+      this.emitTop(top.bid[0], top.ask[0], safeTime(top.time), true);
+      this.lastTopAt = now;
     }
   }
 }

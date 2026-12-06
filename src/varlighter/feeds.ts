@@ -864,7 +864,33 @@ const ENTROPY_BOOK_TOP_MS = 10_000;
 interface CtxPoint { at: number; mark: number | null; index: number | null; funding: number | null }
 type Subscription = 'bbo' | 'activeAssetCtx' | 'l2Book';
 type PushedLevel = [price: number, size: number | null];
-interface BookConfirmation { id: number; coin: string; at: number; bid?: PushedLevel; ask?: PushedLevel }
+export interface BookConfirmation { id: number; coin: string; at: number; bid?: PushedLevel; ask?: PushedLevel }
+
+export function readHyperliquidBbo(raw: unknown) {
+  if (!Array.isArray(raw)) return null;
+  const bid = object(raw[0]), ask = object(raw[1]);
+  const bidPx = positiveDecimal(bid?.px), askPx = positiveDecimal(ask?.px);
+  if ((raw[0] != null && bidPx === null) || (raw[1] != null && askPx === null) || (bidPx !== null && askPx !== null && bidPx > askPx)) return null;
+  return { bid: bidPx, ask: askPx, bidSz: positiveDecimal(bid?.sz), askSz: positiveDecimal(ask?.sz) };
+}
+
+/** 请求期间先后推来的单边可以合成新一档；此时两侧没有共同的交易所时刻。 */
+export function updateConfirmationSides(request: BookConfirmation, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null) {
+  if (bid !== null) request.bid = [bid, bidSz];
+  if (ask !== null) request.ask = [ask, askSz];
+  return request.bid && request.ask && request.bid[0] < request.ask[0] ? { bid: request.bid, ask: request.ask } : null;
+}
+
+/** 应答按请求归属核对盘口，只采用请求期间尚未由推送更新的侧。 */
+export function confirmedBookTop(request: BookConfirmation, book: Record<string, unknown> | null) {
+  if (!book || (Object.hasOwn(book, 'coin') && book.coin !== request.coin)) return null;
+  try {
+    const { bids, asks } = parseL2Levels(book);
+    if (!bids[0] || !asks[0] || bids[0][0] >= asks[0][0]) return null;
+    const bid = request.bid ?? bids[0], ask = request.ask ?? asks[0];
+    return bid[0] < ask[0] ? { bid, ask, time: request.bid || request.ask ? undefined : book.time } : null;
+  } catch { return null; }
+}
 
 /**
  * Entropy 的只读行情流：配对用到的每个 `io:` 市场订阅 bbo（最优买卖价）与 activeAssetCtx（标记价、预言机价、每小时资金费），
@@ -1086,12 +1112,10 @@ export class HyperliquidStream implements LiveStream {
     const channel = message.channel, payload = object(message.data);
     if (channel === 'error') { this.state.lastError = String(message.data).slice(0, 200); return; }
     if (channel === 'bbo' && payload) {
-      const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined, bbo = payload.bbo;
-      if (id === undefined || !Array.isArray(bbo)) return;
-      const bid = positiveDecimal(object(bbo[0])?.px), ask = positiveDecimal(object(bbo[1])?.px);
-      if ((bbo[0] != null && bid === null) || (bbo[1] != null && ask === null)) return;
-      const bidSz = positiveDecimal(object(bbo[0])?.sz), askSz = positiveDecimal(object(bbo[1])?.sz);
-      this.pushedTop(id, now, bid, ask, bidSz, askSz, payload.time);
+      const id = typeof payload.coin === 'string' ? this.byCoin.get(payload.coin) : undefined;
+      if (id === undefined) return;
+      const top = readHyperliquidBbo(payload.bbo);
+      if (top) this.pushedTop(id, now, top.bid, top.ask, top.bidSz, top.askSz, payload.time);
       return;
     }
     if (channel === 'activeAssetCtx' && payload) {
@@ -1136,16 +1160,8 @@ export class HyperliquidStream implements LiveStream {
       if (id === undefined) return;
       const response = object(payload.response);
       if (response?.type === 'error') { this.state.lastError = String(response.payload).slice(0, 200); return; }
-      const book = object(object(response?.payload)?.data);
-      if (!book || (Object.hasOwn(book, 'coin') && book.coin !== coin)) return;
-      try {
-        const { bids, asks } = parseL2Levels(book);
-        const bid = bids[0], ask = asks[0];
-        if (!bid || !ask || bid[0] >= ask[0]) return;
-        const [bidPrice, bidSize] = request.bid ?? bid, [askPrice, askSize] = request.ask ?? ask;
-        if (bidPrice >= askPrice) return;
-        this.record(id, now, bidPrice, askPrice, bidSize, askSize, request.bid || request.ask ? undefined : book.time);
-      } catch { /* 格式不对的回应跳过 */ }
+      const top = confirmedBookTop(request, object(object(response?.payload)?.data));
+      if (top) this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1], top.time);
     }
   }
   private pushedTop(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null, time?: unknown, depth = false): void {
@@ -1153,11 +1169,10 @@ export class HyperliquidStream implements LiveStream {
     const request = this.confirmations.get(this.coins.get(id)!);
     if (bid === null || ask === null) {
       if (!request || !this.posts.has(request.id) || now - request.at > TOP_MAX_AGE_MS) return;
-      if (bid !== null) request.bid = [bid, bidSz];
-      if (ask !== null) request.ask = [ask, askSz];
-      if (!request.bid || !request.ask || request.bid[0] >= request.ask[0]) return;
+      const top = updateConfirmationSides(request, bid, ask, bidSz, askSz);
+      if (!top) return;
       this.posts.delete(request.id);
-      this.record(id, now, request.bid[0], request.ask[0], request.bid[1], request.ask[1]);
+      this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1]);
       return;
     }
     if (request) this.posts.delete(request.id);

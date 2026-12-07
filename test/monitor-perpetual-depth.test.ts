@@ -2,23 +2,9 @@
 // service's own rules are the workbench's tests (test/perpetual/*.test.mjs); these cover what this service adds.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
-import { PerpetualInspectionError, createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
 import { NodeWebSocket } from '../src/vendor/perpetual-depth.mjs';
-import type { PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
-import { parseServiceConfig } from '../src/service/config.ts';
-import { closeMonitor, monitorViews, openMonitor, settleMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from './executor-http-fixture.ts';
-import { createHarness } from './harness.ts';
-
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, what: string): Promise<void> {
-  for (let i = 0; i < 500; i++) { if (check()) return; await sleep(4); }
-  assert.fail(`等待超时：${what}`);
-}
+import { createPerpetualOptions, expectInspectionRefused as refused, jsonResponse as json, until, withPerpetualHttpPair } from './helpers/monitor-perpetual.ts';
 test('NodeWebSocket：ws 兼容（文本帧与二进制帧都交付可 String() 解码的 Buffer，超过 8 MB 断开）', () => {
   const original = globalThis.WebSocket;
   type Record = { url: string; binaryType: string; listeners: Map<string, (event: { data?: unknown; code?: number }) => void>; sent: string[]; closed: number };
@@ -62,24 +48,6 @@ test('NodeWebSocket：ws 兼容（文本帧与二进制帧都交付可 String() 
 /** Binance and Bybit with one BTCUSDT quote each, pushed once their sockets open; public REST books answered from memory. */
 function venues() {
   const requests: string[] = [];
-  class FakeSocket {
-    readyState = 0; binaryType = 'blob';
-    readonly listeners = new Map<string, ((event: { data: unknown }) => void)[]>();
-    readonly url: string;
-    constructor(url: string) {
-      this.url = url;
-      setTimeout(() => {
-        this.readyState = 1; this.emit('open');
-        const exchange = url.includes('binance') ? 'binance' : 'bybit', mid = exchange === 'binance' ? 100.5 : 102.5;
-        this.emit('message', JSON.stringify({ updates: [{ exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', bid: mid - 0.5, ask: mid + 0.5, mark: mid }] }));
-      }, 0);
-    }
-    addEventListener(type: string, listener: (event: { data: unknown }) => void): void { this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]); }
-    emit(type: string, data?: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener({ data }); }
-    send(): void { /* Subscriptions are not checked here. */ }
-    close(): void { this.readyState = 3; }
-  }
-  const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
   const fetchImpl = async (url: string) => {
     requests.push(url);
     const now = Date.now();
@@ -88,23 +56,13 @@ function venues() {
     if (url.includes('api.gateio.ws/api/v4/spot/order_book')) return json({ update: now, bids: [['0.9995', '1000']], asks: [['1.0005', '1000']] });
     throw new Error('offline');
   };
-  const options: PerpetualOptions = {
-    exchanges: [{ id: 'binance', name: 'Binance', kind: 'cex' }, { id: 'bybit', name: 'Bybit', kind: 'cex' }],
-    discover: async exchange => [{ id: `${exchange}:BTCUSDT`, exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, delisting: false, delistingAt: null }],
-    subscriptions: (exchange, markets) => [{ url: `wss://${exchange}.test/ws`, markets, subscribe: [], sendIntervalMs: 1 }],
-    parse: ((_exchange: string, payload: unknown) => (payload as { updates?: PerpetualUpdate[] }).updates ?? []) as PerpetualOptions['parse'],
-    control: (() => null) as PerpetualOptions['control'],
-    WebSocketImpl: FakeSocket, fetchImpl: fetchImpl as PerpetualOptions['fetchImpl'],
-    retryMs: 20, observationIntervalMs: 5, broadcastIntervalMs: 15, log: () => undefined,
-  };
-  return { options, requests };
+  return { options: createPerpetualOptions({ fetchImpl: fetchImpl as PerpetualOptions['fetchImpl'] }), requests };
 }
 const legs = { long: { exchange: 'binance', symbol: 'BTCUSDT' }, short: { exchange: 'bybit', symbol: 'BTCUSDT' } };
 
 test('采集器：运行时按需读盘口算成交价差与平仓收益；未运行 503，输入无效 400；停止后再启动换新的查询服务', async () => {
   const { options, requests } = venues();
   const perpetual = createPerpetualMonitor(options);
-  const refused = async (promise: Promise<unknown>) => { try { await promise; } catch (error) { assert.ok(error instanceof PerpetualInspectionError); return [error.status, error.message]; } assert.fail('应当拒绝'); };
   try {
     assert.deepEqual(await refused(perpetual.depth({ ...legs, notional: 1000 })), [503, '合约价差采集未运行，开启后再查询盘口']);
     perpetual.start();
@@ -129,48 +87,24 @@ test('采集器：运行时按需读盘口算成交价差与平仓收益；未�
   } finally { perpetual.stop(); }
 });
 
-test('接口：depth / exit 用 POST、fx 用 GET；拒绝带服务的原因与状态；未配置 404，关闭后 423', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-perpetual-depth-'));
-  const { options } = venues();
-  const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {}, perpetual: {} } }).monitor!;
-  const runtime = openMonitor(config, dir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined, perpetualOptions: options });
-  const bareDir = mkdtempSync(join(tmpdir(), 'tp-perpetual-bare-'));
-  const bare = openMonitor(parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {} } }).monitor!, bareDir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined });
-  const h = createHarness();
-  const servers = [runtime, bare].map(item => createExecutorServer({ executor: h.ex, accessToken: 'perpetual-token-0001', views: { monitor: monitorViews(item) } }));
-  try {
-    const urls: string[] = [];
-    for (const server of servers) { await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); urls.push(`http://127.0.0.1:${(server.address() as AddressInfo).port}`); }
-    const login = async (url: string) => ((await fetch(`${url}/login?token=perpetual-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
-    const cookies = [await login(urls[0]!), await login(urls[1]!)];
-    const call = async (index: number, path: string, payload?: unknown) => {
-      const response = await fetch(urls[index]! + path, payload === undefined ? { headers: { cookie: cookies[index]! } } : { method: 'POST', headers: { cookie: cookies[index]!, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-      return { status: response.status, body: await response.json() as Record<string, any> };
-    };
-    assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/fx`)).status, 401, '须登录');
-    assert.deepEqual(await call(0, '/api/monitor/perpetual/depth', { ...legs, notional: 1000 }), { status: 503, body: { code: 'unavailable', message: '合约价差采集未运行，开启后再查询盘口' } });
-    runtime.perpetual!.start();
-    await until(() => runtime.perpetual!.snapshot().quotes.length === 2, '两腿报价');
-    const depth = await call(0, '/api/monitor/perpetual/depth', { ...legs, notional: 1010 });
-    assert.deepEqual([depth.status, depth.body.complete, depth.body.quantity], [200, true, 10]);
-    const exit = await call(0, '/api/monitor/perpetual/exit', { ...legs, quantity: 2, entryLongPrice: 99, entryShortPrice: 104, entryFeePaid: 0, settledFunding: 0, capital: null });
-    assert.deepEqual([exit.status, exit.body.kind], [200, 'exit']);
-    const invalid = await call(0, '/api/monitor/perpetual/depth', { ...legs, notional: -5 });
-    assert.deepEqual([invalid.status, invalid.body.code], [400, 'invalid_request']);
-    const changed = await call(0, '/api/monitor/perpetual/exit', { ...legs, identity: 'old', quantity: 2, entryLongPrice: 99, entryShortPrice: 104, entryFeePaid: 0, settledFunding: 0, capital: null });
-    assert.deepEqual([changed.status, changed.body.code], [409, 'identity_changed']);
-    const fx = await call(0, '/api/monitor/perpetual/fx');
-    assert.deepEqual([fx.status, fx.body.baseCurrency], [200, 'USDT']);
-    assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/fx`, { method: 'POST', headers: { cookie: cookies[0]!, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' })).status, 404, 'fx 只读');
-    assert.equal((await call(0, '/api/monitor/perpetual/depth')).status, 404, 'depth 不接受 GET');
-    assert.deepEqual((await call(1, '/api/monitor/perpetual/fx')).status, 404, '未配置合约价差');
-    runtime.control.update('perpetual', { enabled: false, revision: 0 });
-    assert.equal((await call(0, '/api/monitor/perpetual/depth', { ...legs, notional: 1000 })).status, 423, '关闭后');
-  } finally {
-    runtime.perpetual?.stop();
-    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
-    await settleMonitor(runtime); closeMonitor(runtime); closeMonitor(bare); h.dispose();
-    rmSync(bareDir, { recursive: true, force: true });
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+test('接口：depth / exit 用 POST、fx 用 GET；拒绝带服务的原因与状态；未配置 404，关闭后 423', () => withPerpetualHttpPair('tp-perpetual-depth-', venues().options, async ({ runtime, urls, cookies, call }) => {
+  assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/fx`)).status, 401, '须登录');
+  assert.deepEqual(await call(0, 'depth', { ...legs, notional: 1000 }), { status: 503, body: { code: 'unavailable', message: '合约价差采集未运行，开启后再查询盘口' } });
+  runtime.perpetual!.start();
+  await until(() => runtime.perpetual!.snapshot().quotes.length === 2, '两腿报价');
+  const depth = await call(0, 'depth', { ...legs, notional: 1010 });
+  assert.deepEqual([depth.status, depth.body.complete, depth.body.quantity], [200, true, 10]);
+  const exit = await call(0, 'exit', { ...legs, quantity: 2, entryLongPrice: 99, entryShortPrice: 104, entryFeePaid: 0, settledFunding: 0, capital: null });
+  assert.deepEqual([exit.status, exit.body.kind], [200, 'exit']);
+  const invalid = await call(0, 'depth', { ...legs, notional: -5 });
+  assert.deepEqual([invalid.status, invalid.body.code], [400, 'invalid_request']);
+  const changed = await call(0, 'exit', { ...legs, identity: 'old', quantity: 2, entryLongPrice: 99, entryShortPrice: 104, entryFeePaid: 0, settledFunding: 0, capital: null });
+  assert.deepEqual([changed.status, changed.body.code], [409, 'identity_changed']);
+  const fx = await call(0, 'fx');
+  assert.deepEqual([fx.status, fx.body.baseCurrency], [200, 'USDT']);
+  assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/fx`, { method: 'POST', headers: { cookie: cookies[0], 'x-pa-executor': '1', 'content-type': 'application/json' }, body: '{}' })).status, 404, 'fx 只读');
+  assert.equal((await call(0, 'depth')).status, 404, 'depth 不接受 GET');
+  assert.deepEqual((await call(1, 'fx')).status, 404, '未配置合约价差');
+  runtime.control.update('perpetual', { enabled: false, revision: 0 });
+  assert.equal((await call(0, 'depth', { ...legs, notional: 1000 })).status, 423, '关闭后');
+}));

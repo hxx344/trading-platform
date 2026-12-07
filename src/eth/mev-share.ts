@@ -1,6 +1,4 @@
 // 通用以太坊主网 Flashbots MEV-Share SSE 事件流（支持动态热更新监听池地址）与 mev_sendBundle 同块 Backrun 提交客户端（L206/L213）。
-import { anySignal } from '../any-signal.mjs';
-import { readJsonResponse } from '../vendor/response.mjs';
 import { addressOf } from '../aster/eip712.ts';
 import { isAddress, isHex, lower, toQuantity, type Hex } from '../mev/codec.ts';
 import { createKeepAliveFetch, createKeepAlivePool, type EthFetchImpl, type KeepAliveHttpPool } from './http-pool.ts';
@@ -10,8 +8,9 @@ import {
   sanitizeEndpointLabel,
   sanitizeEthError,
   validBuilderUrl,
+  validSseHttpsUrl,
 } from './endpoints.ts';
-import { signFlashbotsBody, type BuilderSubmissionDisposition } from './builder-client.ts';
+import { postFlashbotsJsonRpc, type BuilderSubmissionDisposition } from './builder-client.ts';
 
 export const DEFAULT_MEV_SHARE_BACKOFF_MS = [1_000, 2_000, 4_000, 10_000, 30_000] as const;
 export const DEFAULT_MEV_SHARE_SUBMIT_TIMEOUT_MS = 2_500;
@@ -19,7 +18,7 @@ export const DEFAULT_MEV_SHARE_CONNECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_MEV_SHARE_IDLE_TIMEOUT_MS = 60_000;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 const MAX_MEV_SHARE_RESPONSE_BYTES = 128 * 1024;
-const UNCERTAIN_MEV_SHARE_ERR_RE = /\b(timeout|timed out|deadline|rate limit|too many requests|temporarily unavailable|try again|overloaded|internal error|service unavailable|bad gateway|gateway timeout|econnreset|socket|connection)\b/i;
+const UNCERTAIN_MEV_SHARE_ERR_RE = /\b(already\s+known|known\s+transaction|nonce\s+too\s+low|replacement\s+(?:transaction\s+)?underpriced|already\s+submitted|already\s+imported|already\s+exists|duplicat(?:e|ed|es|ing)|busy|overload\w*|timeout|timed\s+out|deadline|rate.?limit\w*|too\s+many\s+requests|temporar(?:ily|y)|try\s+again|internal\s+error|service\s+unavailable|bad\s+gateway|gateway\s+timeout|eof|econnreset|socket|connection)\b/i;
 const HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
 
 /** 常见主流 DEX Swap / Sync 日志 topic0，供 MEV-Share / WS 过滤快速识别大额兑换。 */
@@ -89,6 +88,7 @@ export interface EthMevShareStreamOptions {
   connectTimeoutMs?: number;
   idleTimeoutMs?: number;
   now?: () => number;
+  sanitizeError?: (error: unknown) => string;
 }
 
 export interface EthMevShareStream {
@@ -168,22 +168,14 @@ export function parseEthMevShareHintPayload(
   };
 }
 
-function validSseHttpsUrl(url: string): boolean {
-  if (typeof url !== 'string' || url.length === 0 || url.length > 512) return false;
-  let parsed: URL;
-  try { parsed = new URL(url); } catch { return false; }
-  if (parsed.username || parsed.password || parsed.hash) return false;
-  if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
-  return parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(parsed.hostname);
-}
-
 /** 创建可动态更新监听池集合的 Flashbots MEV-Share SSE 流客户端（严守 L206）。 */
 export function createEthMevShareStream(options: EthMevShareStreamOptions): EthMevShareStream {
   const sseUrl = (options.sseUrl ?? DEFAULT_MEV_SHARE_SSE_URL).trim();
   if (!validSseHttpsUrl(sseUrl)) throw new TypeError('无效的 MEV-Share SSE URL（仅允许 https://）');
   const endpointLabel = sanitizeEndpointLabel(sseUrl);
   const now = options.now ?? Date.now;
-  let ownPool: KeepAliveHttpPool | null = options.fetchImpl && options.fetchImpl !== fetch ? null : createKeepAlivePool();
+  const sanitizeError = options.sanitizeError ?? sanitizeEthError;
+  let ownPool: KeepAliveHttpPool | null = null;
   const fetchImpl: EthFetchImpl = (url, init) => {
     if (options.fetchImpl && options.fetchImpl !== fetch) return options.fetchImpl(url, init);
     if (!ownPool) ownPool = createKeepAlivePool();
@@ -266,10 +258,10 @@ export function createEthMevShareStream(options: EthMevShareStreamOptions): EthM
     try {
       const maybe = options.onHint(hint);
       if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
-        void (maybe as Promise<void>).catch(err => log('warn', `MEV-Share onHint 异步异常：${sanitizeEthError(err)}`));
+        void (maybe as Promise<void>).catch(err => log('warn', `MEV-Share onHint 异步异常：${sanitizeError(err)}`));
       }
     } catch (err) {
-      log('warn', `MEV-Share onHint 异常：${sanitizeEthError(err)}`);
+      log('warn', `MEV-Share onHint 异常：${sanitizeError(err)}`);
     }
   }
 
@@ -277,7 +269,7 @@ export function createEthMevShareStream(options: EthMevShareStreamOptions): EthM
     connected = false;
     if (!running) return;
     clearReconnectTimer();
-    const clean = sanitizeEthError(reason);
+    const clean = sanitizeError(reason);
     const delayMs = backoffSchedule[Math.min(reconnectAttempts, backoffSchedule.length - 1)]!;
     reconnectAttempts += 1;
     setState('reconnecting', clean);
@@ -448,6 +440,7 @@ export interface MevShareBackrunParams {
   fetchImpl?: EthFetchImpl;
   signal?: AbortSignal;
   now?: () => number;
+  sanitizeError?: (error: unknown) => string;
 }
 
 export interface MevShareBundlePayload {
@@ -508,25 +501,43 @@ export function buildMevShareBackrunPayload(params: {
 
 export async function submitMevShareBackrunBundle(params: MevShareBackrunParams): Promise<MevShareBundleSubmitResult> {
   const now = params.now ?? Date.now;
+  const sanitizeError = params.sanitizeError ?? sanitizeEthError;
   const startedAt = now();
   const relayUrl = (params.relayUrl ?? DEFAULT_MEV_SHARE_RPC_URL).trim();
   const endpointLabel = sanitizeEndpointLabel(relayUrl);
   const maxBlockNumber = params.maxBlockNumber ?? params.targetBlockNumber;
+  const backrunTxHash = params.backrunTxHash.toLowerCase() as Hex;
 
-  const failLocal = (error: string): MevShareBundleSubmitResult => ({
-    ok: false,
-    disposition: 'rejected',
+  const makeResult = (
+    disposition: BuilderSubmissionDisposition,
+    targetTxHash: Hex,
+    opts: {
+      bundleHash?: string | null;
+      httpStatus?: number | null;
+      latencyMs: number;
+      notSent: boolean;
+      error: string | null;
+    },
+  ): MevShareBundleSubmitResult => ({
+    ok: disposition === 'accepted',
+    disposition,
     endpointLabel,
-    targetTxHash: params.targetTxHash.toLowerCase() as Hex,
-    backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
+    targetTxHash,
+    backrunTxHash,
     targetBlockNumber: params.targetBlockNumber,
     maxBlockNumber,
-    bundleHash: null,
-    httpStatus: null,
-    latencyMs: Math.max(0, now() - startedAt),
-    notSent: true,
-    error,
+    bundleHash: opts.bundleHash ?? null,
+    httpStatus: opts.httpStatus ?? null,
+    latencyMs: opts.latencyMs,
+    notSent: opts.notSent,
+    error: opts.error,
   });
+
+  const failLocal = (error: string): MevShareBundleSubmitResult => makeResult(
+    'rejected',
+    params.targetTxHash.toLowerCase() as Hex,
+    { latencyMs: Math.max(0, now() - startedAt), notSent: true, error },
+  );
 
   if (!validBuilderUrl(relayUrl)) return failLocal('MEV-Share Relay 端点须为纯净源站 https://<host>');
   if (!HASH32_RE.test(params.backrunTxHash)) return failLocal('backrunTxHash 格式无效');
@@ -545,81 +556,71 @@ export async function submitMevShareBackrunBundle(params: MevShareBackrunParams)
     return failLocal(err instanceof Error ? err.message : 'mev_sendBundle 参数无效');
   }
 
-  const fetchImpl = createKeepAliveFetch(params.fetchImpl);
-  const timeoutMs = params.timeoutMs ?? DEFAULT_MEV_SHARE_SUBMIT_TIMEOUT_MS;
-  const signal = anySignal([params.signal], timeoutMs);
+  const targetTxHash = payload.body[0].hash;
+  const resp = await postFlashbotsJsonRpc({
+    url: relayUrl,
+    method: 'mev_sendBundle',
+    rpcParams: [payload],
+    identityPrivateKey: params.identityPrivateKey,
+    maxResponseBytes: MAX_MEV_SHARE_RESPONSE_BYTES,
+    invalidBodyMessage: 'MEV-Share JSON-RPC 应答格式无效',
+    defaultRpcErrorMessage: 'MEV-Share 拒绝捆绑包',
+    timeoutMs: params.timeoutMs ?? DEFAULT_MEV_SHARE_SUBMIT_TIMEOUT_MS,
+    fetchImpl: createKeepAliveFetch(params.fetchImpl),
+    signal: params.signal,
+    now,
+  });
 
-  try {
-    const bodyJson = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'mev_sendBundle', params: [payload] });
-    const sigHeader = signFlashbotsBody(bodyJson, params.identityPrivateKey).headerValue;
-    const res = await fetchImpl(relayUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json', 'X-Flashbots-Signature': sigHeader },
-      body: bodyJson,
-      signal,
-      redirect: 'error',
+  if (resp.kind === 'http_error') {
+    const isDet = resp.httpStatus >= 400 && resp.httpStatus < 500 && resp.httpStatus !== 408 && resp.httpStatus !== 429
+      && !UNCERTAIN_MEV_SHARE_ERR_RE.test(resp.detail);
+    return makeResult(isDet ? 'rejected' : 'unknown', targetTxHash, {
+      httpStatus: resp.httpStatus,
+      latencyMs: resp.latencyMs,
+      notSent: false,
+      error: sanitizeError(resp.detail),
     });
-
-    const httpStatus = res.status;
-    if (!res.ok) {
-      let detail = `HTTP ${httpStatus}`;
-      try {
-        const errBody = await readJsonResponse(res, { maxBytes: 16 * 1024, signal }) as { error?: { message?: unknown } };
-        if (typeof errBody?.error?.message === 'string' && errBody.error.message.trim()) detail = `HTTP ${httpStatus}: ${errBody.error.message.trim()}`;
-      } catch { await res.body?.cancel().catch(() => undefined); }
-      const isDet = httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408 && httpStatus !== 429
-        && !UNCERTAIN_MEV_SHARE_ERR_RE.test(detail);
-      return {
-        ok: false, disposition: isDet ? 'rejected' : 'unknown', endpointLabel,
-        targetTxHash: payload.body[0].hash, backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
-        targetBlockNumber: params.targetBlockNumber, maxBlockNumber, bundleHash: null, httpStatus,
-        latencyMs: Math.max(0, now() - startedAt), notSent: false, error: sanitizeEthError(detail),
-      };
-    }
-
-    const body = await readJsonResponse(res, { maxBytes: MAX_MEV_SHARE_RESPONSE_BYTES, signal }) as Record<string, unknown>;
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('MEV-Share JSON-RPC 应答格式无效');
-    if (body.error && typeof body.error === 'object') {
-      const errObj = body.error as { code?: unknown; message?: unknown };
-      const msg = typeof errObj.message === 'string' ? errObj.message : 'MEV-Share 拒绝捆绑包';
-      const isDet = (errObj.code === -32600 || errObj.code === -32601 || errObj.code === -32602)
-        && !UNCERTAIN_MEV_SHARE_ERR_RE.test(msg);
-      return {
-        ok: false, disposition: isDet ? 'rejected' : 'unknown', endpointLabel,
-        targetTxHash: payload.body[0].hash, backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
-        targetBlockNumber: params.targetBlockNumber, maxBlockNumber, bundleHash: null, httpStatus,
-        latencyMs: Math.max(0, now() - startedAt), notSent: false, error: sanitizeEthError(msg),
-      };
-    }
-    if (body.result === undefined || body.result === null) {
-      return {
-        ok: false, disposition: 'unknown', endpointLabel,
-        targetTxHash: payload.body[0].hash, backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
-        targetBlockNumber: params.targetBlockNumber, maxBlockNumber, bundleHash: null, httpStatus,
-        latencyMs: Math.max(0, now() - startedAt), notSent: false, error: 'MEV-Share 应答缺少 result 字段',
-      };
-    }
-
-    let bundleHash: string | null = null;
-    if (typeof body.result === 'string' && body.result.trim()) bundleHash = body.result.trim();
-    else if (body.result && typeof body.result === 'object' && !Array.isArray(body.result)) {
-      const rec = body.result as Record<string, unknown>;
-      if (typeof rec.bundleHash === 'string' && rec.bundleHash.trim()) bundleHash = rec.bundleHash.trim();
-      else if (typeof rec.smart === 'string' && rec.smart.trim()) bundleHash = rec.smart.trim();
-    }
-
-    return {
-      ok: true, disposition: 'accepted', endpointLabel,
-      targetTxHash: payload.body[0].hash, backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
-      targetBlockNumber: params.targetBlockNumber, maxBlockNumber, bundleHash, httpStatus,
-      latencyMs: Math.max(0, now() - startedAt), notSent: false, error: null,
-    };
-  } catch (err) {
-    return {
-      ok: false, disposition: 'unknown', endpointLabel,
-      targetTxHash: payload.body[0].hash, backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
-      targetBlockNumber: params.targetBlockNumber, maxBlockNumber, bundleHash: null, httpStatus: null,
-      latencyMs: Math.max(0, now() - startedAt), notSent: false, error: sanitizeEthError(err),
-    };
   }
+  if (resp.kind === 'rpc_error') {
+    const isDet = (resp.code === -32600 || resp.code === -32601 || resp.code === -32602)
+      && !UNCERTAIN_MEV_SHARE_ERR_RE.test(resp.message);
+    return makeResult(isDet ? 'rejected' : 'unknown', targetTxHash, {
+      httpStatus: resp.httpStatus,
+      latencyMs: resp.latencyMs,
+      notSent: false,
+      error: sanitizeError(resp.message),
+    });
+  }
+  if (resp.kind === 'transport_error') {
+    return makeResult('unknown', targetTxHash, {
+      httpStatus: null,
+      latencyMs: resp.latencyMs,
+      notSent: false,
+      error: sanitizeError(resp.error),
+    });
+  }
+  if (resp.result === undefined || resp.result === null) {
+    return makeResult('unknown', targetTxHash, {
+      httpStatus: resp.httpStatus,
+      latencyMs: resp.latencyMs,
+      notSent: false,
+      error: 'MEV-Share 应答缺少 result 字段',
+    });
+  }
+
+  let bundleHash: string | null = null;
+  if (typeof resp.result === 'string' && resp.result.trim()) bundleHash = resp.result.trim();
+  else if (resp.result && typeof resp.result === 'object' && !Array.isArray(resp.result)) {
+    const rec = resp.result as Record<string, unknown>;
+    if (typeof rec.bundleHash === 'string' && rec.bundleHash.trim()) bundleHash = rec.bundleHash.trim();
+    else if (typeof rec.smart === 'string' && rec.smart.trim()) bundleHash = rec.smart.trim();
+  }
+
+  return makeResult('accepted', targetTxHash, {
+    bundleHash,
+    httpStatus: resp.httpStatus,
+    latencyMs: resp.latencyMs,
+    notSent: false,
+    error: null,
+  });
 }

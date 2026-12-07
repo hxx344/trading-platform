@@ -1,6 +1,7 @@
 // DEX 价差页共用的小部件：指标卡、标记、写操作状态、价差走势图与累计盈亏图。
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError } from '../api.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import type { LiveTradeView } from '../../../src/varlighter/views.ts';
@@ -18,10 +19,10 @@ export type WriteMessage = { tone: 'success' | 'error' | 'warning'; text: string
 export function useWrite() {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<WriteMessage | null>(null);
-  const running = useRef(false);
+  const busyRef = useRef<string | null>(null);
   const run = useCallback(async <T,>(key: string, send: () => Promise<T>, done: (result: T) => string | WriteMessage): Promise<T | null> => {
-    if (running.current) return null;
-    running.current = true; setBusy(key); setMessage(null);
+    if (busyRef.current !== null) return null;
+    busyRef.current = key; setBusy(key); setMessage(null);
     try {
       const result = await send();
       const feedback = done(result);
@@ -31,10 +32,38 @@ export function useWrite() {
       if (error instanceof ApiError) setMessage({ tone: 'error', text: error.message });
       else setMessage({ tone: 'warning', text: `${error instanceof Error ? error.message : String(error)}（结果未知，请刷新核对）` });
       return null;
-    } finally { running.current = false; setBusy(null); }
+    } finally { busyRef.current = null; setBusy(null); }
   }, []);
   const clear = useCallback(() => setMessage(null), []);
-  return { busy, message, run, clear };
+  return { busy, busyRef, message, run, clear };
+}
+
+export interface GuardedRunOptions<T> {
+  key: string;
+  canRun?: () => boolean;
+  confirm?: { message: string; title: string; confirmLabel: string; tone?: 'danger' | 'default' };
+  afterConfirm?: () => boolean;
+  send: () => Promise<T>;
+  done: (result: T) => string | WriteMessage;
+}
+
+/** 组合 useDialogGuard + useWrite 的确认防重入执行器：自动校验 busyRef、组件存活与确认前后状态守卫。 */
+export function useGuardedWrite() {
+  const dialog = useDialogGuard();
+  const write = useWrite();
+  const { confirm: askConfirm, isAlive } = dialog;
+  const { busyRef, run } = write;
+  const confirmAndRun = useCallback(async <T,>(opts: GuardedRunOptions<T>): Promise<T | null> => {
+    if (busyRef.current !== null || (opts.canRun && !opts.canRun())) return null;
+    if (opts.confirm) {
+      const { message, ...dialogOpts } = opts.confirm;
+      if (!await askConfirm(message, dialogOpts)) return null;
+      if (!isAlive() || busyRef.current !== null) return null;
+      if (opts.afterConfirm && !opts.afterConfirm()) return null;
+    }
+    return run(opts.key, opts.send, opts.done);
+  }, [askConfirm, isAlive, busyRef, run]);
+  return { ...write, dialog, confirmAndRun };
 }
 
 const MARGIN = { top: 12, right: 56, bottom: 30 };

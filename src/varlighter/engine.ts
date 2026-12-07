@@ -21,6 +21,7 @@ import { DEPTH_MAX_GAP_MS, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, 
 import { EntropyExecStream } from './entropy-exec.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
+import { EpochTtlCache, HistoryWindowCache, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
 import { capArbHistory, minOrderFloorUsd, replayArbHistory, toArbReplayPair, toArbSparkPoint } from './arb-history.ts';
 import { createLeadTester } from './lead-streams.ts';
 import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
@@ -525,30 +526,24 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const pendingLinkHist = new PendingLinkHist();
   const pendingOrderWrites: StoredScalpOrder[] = [];
   const pendingTradeWrites: StoredScalpTrade[] = [];
-  let scalpTelemetryEpoch = 0;
-  let scalpProfitEpoch = 0;
-  let scalpTelemetryErrorLogMono = -Infinity;
-  let scalpProfitErrorLogMono = -Infinity;
-  const scalpTelemetryCache = new Map<string, { at: number; epoch: number; value: ScalpTelemetryView }>();
-  const scalpProfitCache = new Map<string, { at: number; epoch: number; value: ScalpProfitView }>();
-  const logTelemetryError = (tag: string, error: unknown) => {
-    const mono = monoNow();
-    if (mono < scalpTelemetryErrorLogMono || mono - scalpTelemetryErrorLogMono >= 60_000) {
-      scalpTelemetryErrorLogMono = mono;
-      log(`varlighter: ${tag}：${message(error)}`);
-    }
+  const scalpTelemetryCache = new EpochTtlCache<ScalpTelemetryView>(SCALP_TELEMETRY_CACHE_MS, SCALP_TELEMETRY_CACHE_MAX);
+  const scalpProfitCache = new EpochTtlCache<ScalpProfitView>(SCALP_PROFIT_CACHE_MS, SCALP_PROFIT_CACHE_MAX);
+  const createRateLimitedLogger = (intervalMs = 60_000) => {
+    let lastMono = -Infinity;
+    return (tag: string, error: unknown) => {
+      const mono = monoNow();
+      if (mono < lastMono || mono - lastMono >= intervalMs) {
+        lastMono = mono;
+        log(`varlighter: ${tag}：${message(error)}`);
+      }
+    };
   };
-  const logProfitError = (tag: string, error: unknown) => {
-    const mono = monoNow();
-    if (mono < scalpProfitErrorLogMono || mono - scalpProfitErrorLogMono >= 60_000) {
-      scalpProfitErrorLogMono = mono;
-      log(`varlighter: ${tag}：${message(error)}`);
-    }
-  };
+  const logTelemetryError = createRateLimitedLogger();
+  const logProfitError = createRateLimitedLogger();
   function enqueueScalpOrder(pairKey: string, order: ScalpLiveOrder): void {
     const stored = toStoredScalpOrder(pairKey, order);
     if (!stored) return;
-    scalpTelemetryEpoch++;
+    scalpTelemetryCache.bump();
     scalpChainSchedule.orderRecorded();
     try {
       store.upsertScalpOrder(stored);
@@ -561,7 +556,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function enqueueScalpTrade(trade: ScalpClosedTrade | null): void {
     const stored = toStoredScalpTrade(trade);
     if (!stored) return;
-    scalpProfitEpoch++;
+    scalpProfitCache.bump();
     try {
       store.upsertScalpTrade(stored);
     } catch (error) {
@@ -572,33 +567,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       logProfitError('剥头皮平仓流水写入失败，已暂存重试', error);
     }
   }
+  function drainPending<T>(queue: T[], write: (item: T) => void, onOk: () => void, errorTag: string, logError: (tag: string, error: unknown) => void): void {
+    while (queue.length) {
+      try {
+        write(queue[0]!);
+        queue.shift();
+        onOk();
+      } catch (error) {
+        logError(errorTag, error);
+        break;
+      }
+    }
+  }
   function flushScalpTelemetry(includeCurrentMinute: boolean): void {
-    if (pendingOrderWrites.length) {
-      while (pendingOrderWrites.length) {
-        const next = pendingOrderWrites[0]!;
-        try {
-          store.upsertScalpOrder(next);
-          pendingOrderWrites.shift();
-          scalpTelemetryEpoch++;
-        } catch (error) {
-          logTelemetryError('剥头皮订单遥测补写失败', error);
-          break;
-        }
-      }
-    }
-    if (pendingTradeWrites.length) {
-      while (pendingTradeWrites.length) {
-        const next = pendingTradeWrites[0]!;
-        try {
-          store.upsertScalpTrade(next);
-          pendingTradeWrites.shift();
-          scalpProfitEpoch++;
-        } catch (error) {
-          logProfitError('剥头皮平仓流水补写失败', error);
-          break;
-        }
-      }
-    }
+    drainPending(pendingOrderWrites, item => store.upsertScalpOrder(item), () => scalpTelemetryCache.bump(), '剥头皮订单遥测补写失败', logTelemetryError);
+    drainPending(pendingTradeWrites, item => store.upsertScalpTrade(item), () => scalpProfitCache.bump(), '剥头皮平仓流水补写失败', logProfitError);
     const items = pendingLinkHist.readyToFlush(now(), includeCurrentMinute);
     if (!items.length) return;
     try {
@@ -1087,7 +1070,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       arbSnapshots.delete(position.symbol);
       arbSparkRing.delete(position.symbol);
       historyEpochByPair.set(position.symbol, (historyEpochByPair.get(position.symbol) ?? 0) + 1);
-      for (const [id, entry] of arbHistoryCache) if (entry.key === position.symbol) arbHistoryCache.delete(id);
+      arbHistoryCache.deleteByKey(position.symbol);
       updateDepth();
       syncPrivateStreams();
       // 余额与持仓变了：下一轮循环马上重读账户，不等每分钟一次的轮询。
@@ -1097,14 +1080,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stopped: () => liveStop.signal.aborted,
     wake: delayMs => { const timer = setTimeout(() => { if (!liveStop.signal.aborted) liveTrader?.tick(); }, delayMs); timer.unref?.(); },
     recheck: (symbol, delayMs) => scheduleQuietRecheck(symbol, delayMs),
-    onOrderSent: ({ venue, address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
-      store.saveEntropyOrderLink({
-        cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
-        coin: leg.market.coin ?? hyperliquidCoinOf(venue === 'xyz' ? 'xyz' : 'entropy', leg.symbol), assumedFeeBps,
-        catalogFeeBps: leg.market.takerFeeBps, deployerFeeScale: leg.market.deployerFeeScale ?? null,
-        growthMode: leg.market.growthMode ?? null, at,
-      });
-    },
+    onOrderSent: saveEntropyOrderSent,
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
     externalBlock: (venue, symbol) => orderBencher?.liveBlock(venue === 'xyz' ? 'entropy' : venue, symbol) ?? null,
   }) : null;
@@ -1214,14 +1190,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     readAccount: (signal, accounts) => fetchAccount(fetchImpl, signal, 'entropy_scalp', accounts),
     entropyExec: () => scalpExecStream?.status() ?? null,
     signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
-    onOrderSent: ({ venue, address, cloid, positionId, purpose, leg, assumedFeeBps, at }) => {
-      store.saveEntropyOrderLink({
-        cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
-        coin: leg.market.coin ?? hyperliquidCoinOf(venue, leg.symbol), assumedFeeBps,
-        catalogFeeBps: leg.market.takerFeeBps, deployerFeeScale: leg.market.deployerFeeScale ?? null,
-        growthMode: leg.market.growthMode ?? null, at,
-      });
-    },
+    onOrderSent: saveEntropyOrderSent,
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, now() + ENTROPY_COST_AFTER_FILL_MS); },
     onOrderRecorded: (pairKey, order) => enqueueScalpOrder(pairKey, order),
     onFinished: trade => {
@@ -1237,38 +1206,59 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       scheduleImmediateAccountsRefresh();
     },
   }) : null;
+  function saveEntropyOrderSent({ venue, address, cloid, positionId, purpose, leg, assumedFeeBps, at }: {
+    venue: LiveVenue; address: string; cloid: string; positionId: string; purpose: string; leg: LegInfo; assumedFeeBps: number; at: number;
+  }): void {
+    store.saveEntropyOrderLink({
+      cloid, accountHash: entropyAccountHashOf(address), positionId, purpose,
+      coin: leg.market.coin ?? hyperliquidCoinOf(venue === 'xyz' ? 'xyz' : 'entropy', leg.symbol), assumedFeeBps,
+      catalogFeeBps: leg.market.takerFeeBps, deployerFeeScale: leg.market.deployerFeeScale ?? null,
+      growthMode: leg.market.growthMode ?? null, at,
+    });
+  }
+  const initScalpSince = (
+    stateKey: string, retentionDays: number, backfill: (cutoff: number) => void,
+    errorTag: string, logError: (tag: string, error: unknown) => void,
+  ): number | null => {
+    let since: number | null = null;
+    try {
+      const saved = store.state<unknown>(stateKey);
+      if (typeof saved === 'number' && Number.isFinite(saved) && saved > 0) {
+        since = saved;
+      } else {
+        const initAt = now();
+        store.setState(stateKey, initAt, initAt);
+        since = initAt;
+      }
+      backfill(now() - retentionDays * 86_400_000);
+    } catch (error) {
+      logError(errorTag, error);
+    }
+    return since;
+  };
   let scalpTelemetrySince: number | null = null;
   let scalpTradesSince: number | null = null;
   if (scalpTrader) {
-    try {
-      const savedSince = store.state<unknown>(SCALP_TELEMETRY_SINCE_KEY);
-      if (typeof savedSince === 'number' && Number.isFinite(savedSince) && savedSince > 0) {
-        scalpTelemetrySince = savedSince;
-      } else {
-        scalpTelemetrySince = now();
-        store.setState(SCALP_TELEMETRY_SINCE_KEY, scalpTelemetrySince, scalpTelemetrySince);
-      }
-      const cutoff = now() - SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000;
-      const seedRows = collectBackfillScalpOrders(scalpTrader.active(), scalpTrader.history(), scalpTrader.openMisses(), cutoff);
-      if (seedRows.length) store.backfillScalpOrders(seedRows);
-    } catch (error) {
-      logTelemetryError('剥头皮遥测初始化回填失败', error);
-    }
-    try {
-      const savedTradesSince = store.state<unknown>(SCALP_TRADES_SINCE_KEY);
-      if (typeof savedTradesSince === 'number' && Number.isFinite(savedTradesSince) && savedTradesSince > 0) {
-        scalpTradesSince = savedTradesSince;
-      } else {
-        const initAt = now();
-        store.setState(SCALP_TRADES_SINCE_KEY, initAt, initAt);
-        scalpTradesSince = initAt;
-      }
-      const profitCutoff = now() - SCALP_PROFIT_RETENTION_DAYS * 86_400_000;
-      const seedTrades = collectBackfillScalpTrades(scalpTrader.history(), profitCutoff);
-      if (seedTrades.length) store.backfillScalpTrades(seedTrades);
-    } catch (error) {
-      logProfitError('剥头皮平仓流水初始化回填失败', error);
-    }
+    scalpTelemetrySince = initScalpSince(
+      SCALP_TELEMETRY_SINCE_KEY,
+      SCALP_TELEMETRY_RETENTION_DAYS,
+      cutoff => {
+        const seedRows = collectBackfillScalpOrders(scalpTrader.active(), scalpTrader.history(), scalpTrader.openMisses(), cutoff);
+        if (seedRows.length) store.backfillScalpOrders(seedRows);
+      },
+      '剥头皮遥测初始化回填失败',
+      logTelemetryError,
+    );
+    scalpTradesSince = initScalpSince(
+      SCALP_TRADES_SINCE_KEY,
+      SCALP_PROFIT_RETENTION_DAYS,
+      cutoff => {
+        const seedTrades = collectBackfillScalpTrades(scalpTrader.history(), cutoff);
+        if (seedTrades.length) store.backfillScalpTrades(seedTrades);
+      },
+      '剥头皮平仓流水初始化回填失败',
+      logProfitError,
+    );
   }
   const scalpOf = (): ScalpTrader => scalpTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
   const liveOf = (): LiveTrader => liveTrader ?? reject('unavailable', '这个服务没有开启实盘', 503);
@@ -1640,21 +1630,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!Number.isSafeInteger(val) || val < min || val > max) return reject('invalid_params', `${name} 须为 ${min} 到 ${max} 的整数`, 400);
     return val;
   }
+  function parseOptionalScalpSymbol(symbolRaw?: string | null): string | null {
+    if (symbolRaw === null || symbolRaw === undefined || symbolRaw === '') return null;
+    if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
+    return symbolRaw;
+  }
   function scalpTelemetryView(hoursRaw?: string | null, limitRaw?: string | null, symbolRaw?: string | null): ScalpTelemetryView {
     scalpOf();
     const hours = parseTelemetryInt(hoursRaw, 1, SCALP_TELEMETRY_MAX_HOURS, SCALP_TELEMETRY_DEFAULT_HOURS, 'hours');
     const limit = parseTelemetryInt(limitRaw, 0, SCALP_TELEMETRY_MAX_LIMIT, SCALP_TELEMETRY_DEFAULT_LIMIT, 'limit');
-    let symbol: string | null = null;
-    if (symbolRaw !== null && symbolRaw !== undefined && symbolRaw !== '') {
-      if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
-      symbol = symbolRaw;
-    }
+    const symbol = parseOptionalScalpSymbol(symbolRaw);
     const time = now();
     const cacheKey = `${hours}:${limit}:${symbol ?? ''}`;
-    const hit = scalpTelemetryCache.get(cacheKey);
-    if (hit && hit.epoch === scalpTelemetryEpoch && time >= hit.at && time - hit.at <= SCALP_TELEMETRY_CACHE_MS) {
-      return hit.value;
-    }
+    const hit = scalpTelemetryCache.get(cacheKey, time);
+    if (hit) return hit;
     const from = Math.max(0, time - hours * SCALP_TELEMETRY_HOUR_MS);
     const rawSummaryRows = store.scalpOrderSummaryRows(from, time, symbol, SCALP_TELEMETRY_MAX_SCAN + 1);
     const truncated = rawSummaryRows.length > SCALP_TELEMETRY_MAX_SCAN;
@@ -1710,25 +1699,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       },
       orders,
     };
-    if (scalpTelemetryCache.size >= SCALP_TELEMETRY_CACHE_MAX) scalpTelemetryCache.clear();
-    scalpTelemetryCache.set(cacheKey, { at: time, epoch: scalpTelemetryEpoch, value: view });
-    return view;
+    return scalpTelemetryCache.set(cacheKey, time, view);
   }
   function scalpProfitView(hoursRaw?: string | null, pointsRaw?: string | null, symbolRaw?: string | null): ScalpProfitView {
     scalpOf();
     const hours = parseTelemetryInt(hoursRaw, 0, SCALP_PROFIT_MAX_HOURS, SCALP_PROFIT_DEFAULT_HOURS, 'hours');
     const points = parseTelemetryInt(pointsRaw, 0, SCALP_PROFIT_MAX_POINTS, SCALP_PROFIT_DEFAULT_POINTS, 'points');
-    let symbol: string | null = null;
-    if (symbolRaw !== null && symbolRaw !== undefined && symbolRaw !== '') {
-      if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
-      symbol = symbolRaw;
-    }
+    const symbol = parseOptionalScalpSymbol(symbolRaw);
     const time = now();
     const cacheKey = `${hours}:${points}:${symbol ?? ''}`;
-    const hit = scalpProfitCache.get(cacheKey);
-    if (hit && hit.epoch === scalpProfitEpoch && time >= hit.at && time - hit.at <= SCALP_PROFIT_CACHE_MS) {
-      return hit.value;
-    }
+    const hit = scalpProfitCache.get(cacheKey, time);
+    if (hit) return hit;
     const queryFrom = hours === 0 ? 0 : Math.max(0, time - hours * SCALP_PROFIT_HOUR_MS);
     const dbTotal = store.scalpTradesCount(queryFrom, time, symbol);
     const dbTruncated = dbTotal > SCALP_PROFIT_MAX_SCAN;
@@ -1779,9 +1760,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       summary,
       points: curvePoints,
     };
-    if (scalpProfitCache.size >= SCALP_PROFIT_CACHE_MAX) scalpProfitCache.clear();
-    scalpProfitCache.set(cacheKey, { at: time, epoch: scalpProfitEpoch, value: view });
-    return view;
+    return scalpProfitCache.set(cacheKey, time, view);
   }
   function scalpConfig(body: unknown, command?: DexCommandWrite): ScalpLiveConfig | Promise<ScalpLiveConfig> {
     const trader = scalpOf();
@@ -2957,12 +2936,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (samples.length) {
       const changed = new Set(samples.map(sample => sample.symbol));
       for (const sym of changed) historyEpochByPair.set(sym, (historyEpochByPair.get(sym) ?? 0) + 1);
-      if (historyCache.size) {
-        for (const [id, entry] of historyCache) if (changed.has(entry.key)) historyCache.delete(id);
-      }
-      if (arbHistoryCache.size) {
-        for (const [id, entry] of arbHistoryCache) if (changed.has(entry.key)) arbHistoryCache.delete(id);
-      }
+      historyCache.deleteByKeys(changed);
+      arbHistoryCache.deleteByKeys(changed);
     }
     for (const sample of samples) {
       const counted = recent.get(sample.symbol);
@@ -2981,39 +2956,28 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   /** 分批删过期样本，批间让出事件循环；停服时停下。在后台跑，不拖住每秒一次的采样与实盘推进。 */
   async function pruneSamples(time: number, stopped: () => boolean): Promise<void> {
-    while (!stopped() && store.pruneSamples(time, PRUNE_BATCH) === PRUNE_BATCH) await new Promise(resolve => setImmediate(resolve));
+    const pruneBatches = async (step: () => number): Promise<number> => {
+      let total = 0;
+      while (!stopped()) {
+        const deleted = step();
+        total += deleted;
+        if (deleted < PRUNE_BATCH) break;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return total;
+    };
+    await pruneBatches(() => store.pruneSamples(time, PRUNE_BATCH));
     historyCache.clear();
     arbHistoryCache.clear();
     historyEpochAll++;
     store.pruneEvents(time);
     store.pruneAccountSnapshots(time);
     store.pruneEntropyOrderLinks(time);
-    let prunedScalp = 0;
-    while (!stopped()) {
-      const deleted = store.pruneScalpOrders(time, PRUNE_BATCH);
-      prunedScalp += deleted;
-      if (deleted < PRUNE_BATCH) break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    while (!stopped()) {
-      if (store.pruneScalpChain(PRUNE_BATCH) < PRUNE_BATCH) break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    while (!stopped()) {
-      const deleted = store.pruneScalpLinkHist(time, PRUNE_BATCH);
-      prunedScalp += deleted;
-      if (deleted < PRUNE_BATCH) break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    if (prunedScalp > 0) scalpTelemetryEpoch++;
-    let prunedProfit = 0;
-    while (!stopped()) {
-      const deleted = store.pruneScalpTrades(time, PRUNE_BATCH);
-      prunedProfit += deleted;
-      if (deleted < PRUNE_BATCH) break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    if (prunedProfit > 0) scalpProfitEpoch++;
+    let prunedScalp = await pruneBatches(() => store.pruneScalpOrders(time, PRUNE_BATCH));
+    await pruneBatches(() => store.pruneScalpChain(PRUNE_BATCH));
+    prunedScalp += await pruneBatches(() => store.pruneScalpLinkHist(time, PRUNE_BATCH));
+    if (prunedScalp > 0) scalpTelemetryCache.bump();
+    if (await pruneBatches(() => store.pruneScalpTrades(time, PRUNE_BATCH)) > 0) scalpProfitCache.bump();
     firsts.clear(); firstSample = undefined;
   }
   function firstOf(key: string): number | null {
@@ -3230,12 +3194,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   // Cache only the replay. Order plans, freshness, live positions and trades are read on every request.
   type History = Pick<SymbolView, 'stats' | 'samples' | 'points'>;
-  const historyCache = new Map<string, { key: string; from: number; expires: number; value: History }>();
+  const historyCache = new HistoryWindowCache<History>(16, VAR_POLL_MS);
   function historyOf(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): History {
     const span = hours * 3_600_000, from = time - span, windowMs = settings.global.windowHours * 3_600_000;
     const id = JSON.stringify([pair.key, hours, pair.kind, settings.revision, bucket, entryBps]);
-    const hit = historyCache.get(id);
-    if (hit && from >= hit.from && time <= hit.expires) return hit.value;
+    const hit = historyCache.get(id, from, time);
+    if (hit) return hit;
     const all = store.samples(pair.key, from - windowMs, time);
     const livePair = bothLive(pair.key);
     const local = new BaselineTracker(pair.kind, windowMs, settings.global.minSamples, livePair ? LIVE_BASELINE_GAP_MS : 0);
@@ -3257,72 +3221,48 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     // Sliding either SQL bound past its first sample changes the replay (including baseline warm-up).
     // A small positive exchange-clock skew can also leave a committed sample just beyond the right bound.
     const next = store.samplesAfter(pair.key, time, 1)[0];
-    const expires = Math.min((all[0]?.t ?? Infinity) + span + windowMs, (inRange[0]?.t ?? Infinity) + span,
-      next ? next.t - 1 : Infinity, time + VAR_POLL_MS);
-    if (!hit && historyCache.size >= 16) historyCache.delete(historyCache.keys().next().value!);
-    historyCache.set(id, { key: pair.key, from, expires, value });
-    return value;
+    return historyCache.set(id, pair.key, from, span, windowMs, time, {
+      firstSampleAt: all[0]?.t ?? null,
+      firstInRangeAt: inRange[0]?.t ?? null,
+      nextAt: next?.t ?? null,
+    }, value);
   }
 
   const historyWorkers = new Set<Worker>();
-  const historyInflight = new Map<string, Promise<History>>();
   const historyEpochByPair = new Map<string, number>();
   let historyEpochAll = 0;
-  function cacheHistoryValue(id: string, key: string, from: number, span: number, windowMs: number, time: number,
-    firstSampleAt: number | null, firstInRangeAt: number | null, nextAt: number | null, value: History, hadHit: boolean): History {
-    const expires = Math.min((firstSampleAt ?? Infinity) + span + windowMs, (firstInRangeAt ?? Infinity) + span,
-      nextAt !== null ? nextAt - 1 : Infinity, time + VAR_POLL_MS);
-    if (!hadHit && historyCache.size >= 16) historyCache.delete(historyCache.keys().next().value!);
-    historyCache.set(id, { key, from, expires, value });
-    return value;
-  }
   function historyAsync(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): Promise<History> {
     const span = hours * 3_600_000, from = time - span, windowMs = settings.global.windowHours * 3_600_000;
     const id = JSON.stringify([pair.key, hours, pair.kind, settings.revision, bucket, entryBps]);
-    const hit = historyCache.get(id);
-    if (hit && from >= hit.from && time <= hit.expires) return Promise.resolve(hit.value);
+    const hit = historyCache.get(id, from, time);
+    if (hit) return Promise.resolve(hit);
     if (!looping || store.file === ':memory:') return Promise.resolve(historyOf(pair, hours, time, bucket, entryBps));
-    const active = historyInflight.get(id);
-    if (active) return active;
-    const startAllEpoch = historyEpochAll;
-    const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
-    const startRevision = settings.revision;
-    const livePair = bothLive(pair.key), gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0, gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-    const job: HistoryJob = {
-      file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
-      minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
-    };
-    const promise = new Promise<History>((resolve, fail) => {
-      const worker = new Worker(new URL('./history-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
-      historyWorkers.add(worker);
-      let result: HistoryWorkerResult | undefined, timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, HISTORY_WORKER_TIMEOUT_MS);
-      timer.unref?.();
-      worker.once('message', msg => { result = msg as HistoryWorkerResult; });
-      worker.once('error', error => {
-        clearTimeout(timer);
-        historyWorkers.delete(worker);
-        fail(error);
+    return historyCache.runInflight(id, () => {
+      const startAllEpoch = historyEpochAll;
+      const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
+      const startRevision = settings.revision;
+      const livePair = bothLive(pair.key), gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0, gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
+      const job: HistoryJob = {
+        file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
+        minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
+      };
+      return runManagedWorker<HistoryWorkerResult>(
+        new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+        {
+          timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
+          unref: true,
+          track: historyWorkers,
+          onTimeout: () => new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'),
+          onIncomplete: () => new Error('历史走势加载未完成'),
+        },
+      ).then(result => {
+        const value: History = { points: result.points, samples: result.samples, stats: result.stats };
+        const fresh = startAllEpoch === historyEpochAll
+          && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
+          && startRevision === settings.revision;
+        return fresh ? historyCache.set(id, pair.key, from, span, windowMs, time, result, value) : value;
       });
-      worker.once('exit', code => {
-        clearTimeout(timer);
-        historyWorkers.delete(worker);
-        if (timedOut) return fail(new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'));
-        if (code === 0 && result) {
-          const value: History = { points: result.points, samples: result.samples, stats: result.stats };
-          const fresh = startAllEpoch === historyEpochAll
-            && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
-            && startRevision === settings.revision;
-          resolve(fresh
-            ? cacheHistoryValue(id, pair.key, from, span, windowMs, time, result.firstSampleAt, result.firstInRangeAt, result.nextAt, value, Boolean(hit))
-            : value);
-          return;
-        }
-        fail(new Error('历史走势加载未完成'));
-      });
-    }).finally(() => { if (historyInflight.get(id) === promise) historyInflight.delete(id); });
-    historyInflight.set(id, promise);
-    return promise;
+    });
   }
 
   function parseSymbolArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
@@ -3337,8 +3277,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
 
   type ArbHistoryCached = Pick<ArbHistoryView, 'points' | 'summary' | 'sampleCount' | 'evalStepMs' | 'telemetryTrades24h'>;
-  const arbHistoryCache = new Map<string, { key: string; from: number; expires: number; value: ArbHistoryCached }>();
-  const arbHistoryInflight = new Map<string, Promise<ArbHistoryCached>>();
+  const arbHistoryCache = new HistoryWindowCache<ArbHistoryCached>(16, VAR_POLL_MS);
   function clearArbCaches(): void {
     arbSnapshots.clear();
     arbSparkRing.clear();
@@ -3384,21 +3323,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       arbConfigRev, settings.revision, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, closedSig,
     ]);
   }
-  function cacheArbHistoryValue(
-    id: string, key: string, from: number, span: number, loadWindowMs: number, time: number,
-    firstSampleAt: number | null, firstInRangeAt: number | null, nextAt: number | null,
-    value: ArbHistoryCached, hadHit: boolean,
-  ): ArbHistoryCached {
-    const expires = Math.min(
-      (firstSampleAt ?? Infinity) + span + loadWindowMs,
-      (firstInRangeAt ?? Infinity) + span,
-      nextAt !== null ? nextAt - 1 : Infinity,
-      time + VAR_POLL_MS,
-    );
-    if (!hadHit && arbHistoryCache.size >= 16) arbHistoryCache.delete(arbHistoryCache.keys().next().value!);
-    arbHistoryCache.set(id, { key, from, expires, value });
-    return value;
-  }
   function parseArbHistoryArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
     const key = upgradeKey(String(keyRaw ?? ''));
     const pair = key ? pairOf(key) : undefined;
@@ -3433,8 +3357,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
     const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
     const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
-    const hit = arbHistoryCache.get(id);
-    if (hit && from >= hit.from && time <= hit.expires) return hit.value;
+    const hit = arbHistoryCache.get(id, from, time);
+    if (hit) return hit;
     const samples = store.samples(pair.key, from - loadWindowMs, time);
     const livePair = bothLive(pair.key);
     const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
@@ -3467,7 +3391,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       evalStepMs: replayed.evalStepMs,
       telemetryTrades24h,
     };
-    return cacheArbHistoryValue(id, pair.key, from, span, loadWindowMs, time, replayed.firstSampleAt, replayed.firstInRangeAt, next?.t ?? null, value, Boolean(hit));
+    return arbHistoryCache.set(id, pair.key, from, span, loadWindowMs, time, {
+      firstSampleAt: replayed.firstSampleAt,
+      firstInRangeAt: replayed.firstInRangeAt,
+      nextAt: next?.t ?? null,
+    }, value);
   }
   async function arbHistoryAsync(
     pair: PairInfo, hours: number, pointsLimit: number, time: number,
@@ -3480,80 +3408,65 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
     const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
     const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
-    const hit = arbHistoryCache.get(id);
-    if (hit && from >= hit.from && time <= hit.expires) return hit.value;
+    const hit = arbHistoryCache.get(id, from, time);
+    if (hit) return hit;
     if (!looping || store.file === ':memory:') {
       return arbHistorySync(pair, hours, pointsLimit, time, closedPositions, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
     }
-    const active = arbHistoryInflight.get(id);
-    if (active) return active;
-    const startAllEpoch = historyEpochAll;
-    const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
-    const startConfigRev = arbConfigRev;
-    const startSettingsRev = settings.revision;
-    const startLiveRev = liveSettingsRevision;
-    const livePair = bothLive(pair.key);
-    const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
-    const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-    const job: ArbHistoryJob = {
-      file: store.file,
-      pair: toArbReplayPair(pair),
-      from,
-      to: time,
-      baselineWindowMs,
-      autoWindowMs,
-      minSamples: settings.global.minSamples,
-      gapMs,
-      gapBeforeMs,
-      maxPoints: pointsLimit,
-      config: arbConfig,
-      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
-      liveLimitsSlippageBps,
-      livePerTradeUsd,
-      fees,
-      refEntryBps,
-      closedPositions: closed,
-    };
-    const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
-    const promise = new Promise<ArbHistoryCached>((resolve, fail) => {
-      const worker = new Worker(new URL('./arb-history-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
-      historyWorkers.add(worker);
-      let result: ArbHistoryWorkerResult | undefined, timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, HISTORY_WORKER_TIMEOUT_MS);
-      timer.unref?.();
-      worker.once('message', msg => { result = msg as ArbHistoryWorkerResult; });
-      worker.once('error', error => {
-        clearTimeout(timer);
-        historyWorkers.delete(worker);
-        fail(error);
+    return arbHistoryCache.runInflight(id, () => {
+      const startAllEpoch = historyEpochAll;
+      const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
+      const startConfigRev = arbConfigRev;
+      const startSettingsRev = settings.revision;
+      const startLiveRev = liveSettingsRevision;
+      const livePair = bothLive(pair.key);
+      const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
+      const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
+      const job: ArbHistoryJob = {
+        file: store.file,
+        pair: toArbReplayPair(pair),
+        from,
+        to: time,
+        baselineWindowMs,
+        autoWindowMs,
+        minSamples: settings.global.minSamples,
+        gapMs,
+        gapBeforeMs,
+        maxPoints: pointsLimit,
+        config: arbConfig,
+        globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+        liveLimitsSlippageBps,
+        livePerTradeUsd,
+        fees,
+        refEntryBps,
+        closedPositions: closed,
+      };
+      const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
+      return runManagedWorker<ArbHistoryWorkerResult>(
+        new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+        {
+          timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
+          unref: true,
+          track: historyWorkers,
+          onTimeout: () => new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'),
+          onIncomplete: () => new Error('自适应参数演化加载未完成'),
+        },
+      ).then(result => {
+        const value: ArbHistoryCached = {
+          points: result.points,
+          summary: result.summary,
+          sampleCount: result.sampleCount,
+          evalStepMs: result.evalStepMs,
+          telemetryTrades24h,
+        };
+        const fresh = startAllEpoch === historyEpochAll
+          && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
+          && startConfigRev === arbConfigRev
+          && startSettingsRev === settings.revision
+          && startLiveRev === liveSettingsRevision;
+        return fresh ? arbHistoryCache.set(id, pair.key, from, span, loadWindowMs, time, result, value) : value;
       });
-      worker.once('exit', code => {
-        clearTimeout(timer);
-        historyWorkers.delete(worker);
-        if (timedOut) return fail(new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'));
-        if (code === 0 && result) {
-          const value: ArbHistoryCached = {
-            points: result.points,
-            summary: result.summary,
-            sampleCount: result.sampleCount,
-            evalStepMs: result.evalStepMs,
-            telemetryTrades24h,
-          };
-          const fresh = startAllEpoch === historyEpochAll
-            && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
-            && startConfigRev === arbConfigRev
-            && startSettingsRev === settings.revision
-            && startLiveRev === liveSettingsRevision;
-          resolve(fresh
-            ? cacheArbHistoryValue(id, pair.key, from, span, loadWindowMs, time, result.firstSampleAt, result.firstInRangeAt, result.nextAt, value, Boolean(hit))
-            : value);
-          return;
-        }
-        fail(new Error('自适应参数演化加载未完成'));
-      });
-    }).finally(() => { if (arbHistoryInflight.get(id) === promise) arbHistoryInflight.delete(id); });
-    arbHistoryInflight.set(id, promise);
-    return promise;
+    });
   }
   async function arbHistoryViewAsync(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): Promise<ArbHistoryView> {
     const { pair, hours, pointsLimit } = parseArbHistoryArgs(keyRaw, hoursRaw, pointsRaw);
@@ -3682,17 +3595,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 在工作线程里跑一次回测；同时只跑一个（配对回测、自适应回测与剥头皮回测共用），110 秒后终止。 */
   async function runReplay<T>(file: URL, job: unknown): Promise<T> {
     if (replayWorker) return reject('backtest_busy', '已有回测进行中，请稍后重试', 429);
-    const worker = new Worker(file, { workerData: job, env: {}, execArgv: [] });
-    replayWorker = worker;
-    const timer = setTimeout(() => { void worker.terminate(); }, 110_000);
-    try {
-      return await new Promise<T>((resolve, fail) => {
-        let view: T | undefined;
-        worker.once('message', result => { view = result; });
-        worker.once('error', fail);
-        worker.once('exit', code => code === 0 && view ? resolve(view) : fail(new Error('回测未完成')));
-      });
-    } finally { clearTimeout(timer); replayWorker = null; }
+    return runManagedWorker<T>(new Worker(file, isolatedWorkerOptions(job)), {
+      timeoutMs: 110_000,
+      onStart: worker => { replayWorker = worker; },
+      onFinish: worker => { if (replayWorker === worker) replayWorker = null; },
+      onIncomplete: () => new Error('回测未完成'),
+    });
   }
   /** 剥头皮回测的配对：只允许 Binance 美股永续领先 + Entropy 交易（docs/dexspread.md 第 35、49 节）。 */
   function scalpPair(key: string) {
@@ -4877,7 +4785,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   store, accountHash: entropyAccountHashOf(address), now, retentionMs: SCALP_TELEMETRY_RETENTION_DAYS * 86_400_000,
                   readStatus: cloid => fetchOrderStatus(fetchImpl, address, cloid, request()), stopped: () => context.stopped(),
                 });
-                if (round.written) scalpTelemetryEpoch++;
+                if (round.written) scalpTelemetryCache.bump();
                 if (round.failed) failed('剥头皮订单上链时刻查询失败', new Error(round.failed));
                 else if (!round.todo) scalpChainSchedule.idle();
               } catch (error) {

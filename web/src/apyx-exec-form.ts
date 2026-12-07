@@ -2,7 +2,33 @@
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxOnchainVaultState, SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
-import { normalizedApyxAddress } from './apyx-address.ts';
+import {
+  buildCommonVaultOwnerActionRequest,
+  buildVaultQuickDepositRequest,
+  buildVaultQuickWithdrawRequest,
+  buildVaultSafeTxBuilderJson,
+  EMPTY_BYTECODE_HASH,
+  formatVaultCalldataPayloadJson,
+  isEthAddress,
+  isNonZeroEthAddress,
+  isValidExpectedCodeHashInput,
+  isZeroEthAddress,
+  parseDecimalToScaledString,
+  parseVaultProfileEnvelope,
+  parseVaultProfileRoles,
+  ZERO_BYTES32,
+  ZERO_ETH_ADDRESS,
+} from './apyx-form-shared.ts';
+export {
+  EMPTY_BYTECODE_HASH,
+  isEthAddress,
+  isNonZeroEthAddress,
+  isValidExpectedCodeHashInput,
+  isZeroEthAddress,
+  parseDecimalToScaledString,
+  ZERO_BYTES32,
+  ZERO_ETH_ADDRESS,
+} from './apyx-form-shared.ts';
 import type { ApyxCowOrderRecord, ApyxExecConfig, ApyxExecMode, ApyxExecStatus, ApyxPositionStatus, ApyxVaultTxKind, ApproveTxStatus } from '../../src/apyx/exec-types.ts';
 import {
   APYX_MAX_DISCOUNT_PCT,
@@ -22,9 +48,6 @@ export const APYX_TABS: readonly { id: ApyxTab; label: string }[] = [
 ];
 
 export const APYX_EXEC_BASE = '/api/apyx/exec';
-export const ZERO_ETH_ADDRESS = '0x0000000000000000000000000000000000000000';
-export const ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000';
-export const EMPTY_BYTECODE_HASH = '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470';
 export const VAULT_MAX_INVALIDATE_BATCH = 50;
 
 // 与 src/apyx/vault-codec.ts 护栏硬边界保持一致（纯常数，零字节码）
@@ -300,23 +323,6 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   };
 }
 
-export function isEthAddress(raw: string): boolean {
-  return normalizedApyxAddress(raw) !== null;
-}
-
-export function isZeroEthAddress(addr: string | null | undefined): boolean {
-  return typeof addr === 'string' && addr.trim().toLowerCase() === ZERO_ETH_ADDRESS;
-}
-
-export function isNonZeroEthAddress(raw: string): boolean {
-  return isEthAddress(raw) && !isZeroEthAddress(raw);
-}
-
-export function isValidExpectedCodeHashInput(raw: string): boolean {
-  const lower = raw.trim().toLowerCase();
-  return /^0x[0-9a-f]{64}$/.test(lower) && lower !== ZERO_BYTES32 && lower !== EMPTY_BYTECODE_HASH;
-}
-
 export function isValidVaultDomainNameInput(raw: string): boolean {
   const trimmed = raw.trim();
   return trimmed.length >= 1 && trimmed.length <= 64 && !/[\x00-\x1f\x7f]/.test(trimmed);
@@ -336,81 +342,14 @@ export interface ParsedCowVaultProfile {
   operator?: string;
 }
 
-const UINT256_MAX = (1n << 256n) - 1n;
-
-const SENSITIVE_KEY_TOKENS = [
-  'privatekey',
-  'private_key',
-  'private-key',
-  'privkey',
-  'priv_key',
-  'priv-key',
-  'secretkey',
-  'secret_key',
-  'secret-key',
-  'mnemonic',
-  'seedphrase',
-  'seed_phrase',
-  'seed-phrase',
-  'ciphertext',
-] as const;
-
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function containsSensitiveKey(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== 'object') return false;
-  if (depth > 16) return true;
-  if (Array.isArray(value)) return value.some(item => containsSensitiveKey(item, depth + 1));
-  const record = value as Record<string, unknown>;
-  for (const k of Object.getOwnPropertyNames(record)) {
-    const lk = k.toLowerCase();
-    if (FORBIDDEN_PROTO_KEYS.has(lk) || SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) {
-      return true;
-    }
-    if (containsSensitiveKey(record[k], depth + 1)) return true;
-  }
-  return false;
-}
-
 /** 解析私有合约仓导出的 CowSignerVault profile.json（零私钥，自动校验主网链号、币对与指纹格式）。 */
 export function parseVaultProfileJson(
   raw: string,
 ): { ok: true; profile: ParsedCowVaultProfile } | { ok: false; error: string } {
-  if (raw.length > 64 * 1024) {
-    return { ok: false, error: 'profile.json 内容过大（上限 64 KB）' };
-  }
-  const text = raw.trim();
-  if (!text) return { ok: false, error: '请先粘贴或选择 profile.json 内容' };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, error: 'profile.json 不是合法的 JSON 格式' };
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'profile.json 根节点须为 JSON 对象' };
-  }
-  if (containsSensitiveKey(parsed)) {
-    return { ok: false, error: '安全拦截：profile.json 不得包含私钥、助记词、Keystore 密文或超深嵌套结构' };
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) {
-    return { ok: false, error: '不支持的 profile.json schemaVersion（当前仅支持 1）' };
-  }
-  if (obj.contractType !== 'CowSignerVault') {
-    return { ok: false, error: 'profile.json 的 contractType 须为 CowSignerVault' };
-  }
-  if (obj.chainId !== 1) {
-    return { ok: false, error: 'profile.json 的 chainId 须为 1（以太坊主网）' };
-  }
-  const vaultAddress = typeof obj.vaultAddress === 'string' ? obj.vaultAddress.trim() : '';
-  if (!isNonZeroEthAddress(vaultAddress)) {
-    return { ok: false, error: 'profile.json 缺少有效的非零 vaultAddress' };
-  }
-  const expectedCodeHash = typeof obj.expectedCodeHash === 'string' ? obj.expectedCodeHash.trim().toLowerCase() : '';
-  if (!isValidExpectedCodeHashInput(expectedCodeHash)) {
-    return { ok: false, error: 'profile.json 缺少有效的 expectedCodeHash（不能为零哈希或空字节码哈希）' };
-  }
+  const env = parseVaultProfileEnvelope(raw, 'CowSignerVault');
+  if (!env.ok) return env;
+  const { obj, vaultAddress, expectedCodeHash } = env;
+
   const domainName = typeof obj.domainName === 'string' ? obj.domainName.trim() : '';
   if (!isValidVaultDomainNameInput(domainName)) {
     return { ok: false, error: 'profile.json 的 domainName 无效（须为 1–64 位可见字符）' };
@@ -420,31 +359,8 @@ export function parseVaultProfileJson(
     return { ok: false, error: 'profile.json 的 domainVersion 无效（须为 1–32 位可见字符）' };
   }
 
-  let owner: string | undefined;
-  if (obj.owner !== undefined && obj.owner !== null && obj.owner !== '') {
-    if (typeof obj.owner !== 'string' || !isNonZeroEthAddress(obj.owner)) {
-      return { ok: false, error: 'profile.json 中的 owner 地址格式无效或为零地址' };
-    }
-    if (obj.owner.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 owner 不能等于 vaultAddress' };
-    }
-    owner = obj.owner.trim();
-  }
-
-  let operator: string | undefined;
-  if (obj.operator !== undefined && obj.operator !== null && obj.operator !== '') {
-    if (typeof obj.operator !== 'string' || !isEthAddress(obj.operator)) {
-      return { ok: false, error: 'profile.json 中的 operator 地址格式无效' };
-    }
-    const cleanOp = obj.operator.trim();
-    if (cleanOp.toLowerCase() === vaultAddress.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 operator 不能等于 vaultAddress' };
-    }
-    if (owner && !isZeroEthAddress(cleanOp) && cleanOp.toLowerCase() === owner.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 operator 与 owner 不能相同（违反冷热分权）' };
-    }
-    operator = cleanOp;
-  }
+  const roles = parseVaultProfileRoles(obj, vaultAddress);
+  if (!roles.ok) return roles;
 
   if (obj.quoteToken !== undefined && obj.quoteToken !== null && obj.quoteToken !== '') {
     if (typeof obj.quoteToken !== 'string' || obj.quoteToken.trim().toLowerCase() !== APYX_CONTRACTS.usdc.toLowerCase()) {
@@ -464,37 +380,10 @@ export function parseVaultProfileJson(
       expectedCodeHash,
       domainName,
       domainVersion,
-      ...(owner ? { owner } : {}),
-      ...(operator ? { operator } : {}),
+      ...(roles.owner ? { owner: roles.owner } : {}),
+      ...(roles.operator ? { operator: roles.operator } : {}),
     },
   };
-}
-
-/** 精确十进制转 BigInt 定点字符串（避免浮点精度误差）。 */
-export function parseDecimalToScaledString(
-  raw: string,
-  decimals: number,
-  label: string,
-  bounds?: { minRaw?: bigint; maxRaw?: bigint },
-): { ok: true; value: string } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false, error: `${label} 不能为空` };
-  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    return { ok: false, error: `${label} 须为非负十进制数字` };
-  }
-  const [wholePart, fracPart = ''] = trimmed.split('.');
-  if (fracPart.length > decimals) {
-    return { ok: false, error: `${label} 小数位不能超过 ${decimals} 位` };
-  }
-  const scaled = BigInt(wholePart!) * (10n ** BigInt(decimals)) + BigInt(fracPart.padEnd(decimals, '0') || '0');
-  if (bounds?.minRaw !== undefined && scaled < bounds.minRaw) {
-    return { ok: false, error: `${label} 低于允许下限` };
-  }
-  const effectiveMax = bounds?.maxRaw !== undefined && bounds.maxRaw < UINT256_MAX ? bounds.maxRaw : UINT256_MAX;
-  if (scaled > effectiveMax) {
-    return { ok: false, error: `${label} 超过允许上限` };
-  }
-  return { ok: true, value: scaled.toString() };
 }
 
 export function format1e8(raw: string | null | undefined, digits = 4): string {
@@ -711,79 +600,22 @@ export function buildOwnerCalldataRequest(
       if (!guard.ok) return guard;
       return { ok: true, body: { action, vaultAddress, guardConfig: guard.guardConfig } };
     }
-    case 'setOperator': {
-      if (!isEthAddress(draft.newOperator)) {
-        return { ok: false, error: '新 Operator 地址格式无效（传入 0x000…0 可吊销热钱包权限）' };
-      }
-      if (draft.newOperator.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-        return { ok: false, error: 'newOperator 不能等于 Vault 金库合约地址' };
-      }
-      return { ok: true, body: { action, vaultAddress, newOperator: draft.newOperator.trim() } };
-    }
-    case 'transferOwnership': {
-      if (!isNonZeroEthAddress(draft.newOwner)) {
-        return { ok: false, error: '新冷钱包 Owner 地址须为有效的非零以太坊地址' };
-      }
-      if (draft.newOwner.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-        return { ok: false, error: 'newOwner 不能等于 Vault 金库合约地址' };
-      }
-      return { ok: true, body: { action, vaultAddress, newOwner: draft.newOwner.trim() } };
-    }
-    case 'withdrawToken': {
-      if (!isNonZeroEthAddress(draft.tokenAddress)) {
-        return { ok: false, error: '代币合约地址须为有效的非零以太坊地址' };
-      }
-      if (!isNonZeroEthAddress(draft.to)) {
-        return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      }
-      const raw = draft.amountRaw.trim();
-      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n || BigInt(raw) > UINT256_MAX) {
-        return { ok: false, error: 'amountRaw 须为正整数最小单位且不超过 uint256 上限（如 USDC 为 6 位、apxUSD 为 18 位）' };
-      }
-      return {
-        ok: true,
-        body: { action, vaultAddress, tokenAddress: draft.tokenAddress.trim(), to: draft.to.trim(), amountRaw: raw },
-      };
-    }
-    case 'rescueERC20': {
-      if (!isNonZeroEthAddress(draft.tokenAddress)) {
-        return { ok: false, error: '代币合约地址须为有效的非零以太坊地址' };
-      }
-      if (!isNonZeroEthAddress(draft.to)) {
-        return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      }
-      return {
-        ok: true,
-        body: { action, vaultAddress, tokenAddress: draft.tokenAddress.trim(), to: draft.to.trim() },
-      };
-    }
-    case 'withdrawETH': {
-      if (!isNonZeroEthAddress(draft.to)) {
-        return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      }
-      const wei = draft.amountWei.trim();
-      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n || BigInt(wei) > UINT256_MAX) {
-        return { ok: false, error: 'amountWei 须为正整数 Wei 且不超过 uint256 上限' };
-      }
-      return {
-        ok: true,
-        body: { action, vaultAddress, to: draft.to.trim(), amountWei: wei },
-      };
-    }
+    case 'setOperator':
+    case 'transferOwnership':
+    case 'withdrawToken':
+    case 'rescueERC20':
+    case 'withdrawETH':
+      return buildCommonVaultOwnerActionRequest(action, vaultAddress, draft, {
+        operatorHint: '传入 0x000…0 可吊销热钱包权限',
+        vaultName: ' Vault 金库合约地址',
+        amountRawError: 'amountRaw 须为正整数最小单位且不超过 uint256 上限（如 USDC 为 6 位、apxUSD 为 18 位）',
+        amountWeiError: 'amountWei 须为正整数 Wei 且不超过 uint256 上限',
+      });
   }
 }
 
 export function formatOwnerCalldataPayloadJson(reply: VaultOwnerCalldataReply): string {
-  return JSON.stringify(
-    {
-      to: reply.to,
-      value: reply.value,
-      data: reply.data,
-      summary: reply.description,
-    },
-    null,
-    2,
-  );
+  return formatVaultCalldataPayloadJson(reply);
 }
 
 export function vaultGuardSummaryText(vault: ApyxOnchainVaultState | null | undefined): string {
@@ -975,16 +807,15 @@ export function buildQuickDepositRequest(
   vaultAddress: string,
   amount: string,
 ): VaultRequestResult {
-  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
-  const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.usdc, '转入 USDC 数量', {
-    minRaw: 1n,
-    maxRaw: BigInt(VAULT_BOUNDS.maxRelayerApproveTokens) * 10n ** BigInt(APYX_DECIMALS.usdc),
+  return buildVaultQuickDepositRequest({
+    vaultAddress,
+    vaultMissingError: '缺少有效的金库地址',
+    action: 'depositUsdc',
+    amount,
+    decimals: APYX_DECIMALS.usdc,
+    label: '转入 USDC 数量',
+    maxTokens: VAULT_BOUNDS.maxRelayerApproveTokens,
   });
-  if (!amt.ok) return amt;
-  return {
-    ok: true,
-    body: { action: 'depositUsdc', vaultAddress: vaultAddress.trim(), amount: amount.trim() },
-  };
 }
 
 export function buildQuickApproveRequest(
@@ -1018,34 +849,10 @@ export function buildQuickWithdrawRequest(input: {
   to: string;
   vaultEthWei?: string | null;
 }): VaultRequestResult {
-  if (!isNonZeroEthAddress(input.vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
-  if (!isNonZeroEthAddress(input.to)) return { ok: false, error: '接收地址须为有效的非零以太坊地址' };
-  const vaultAddress = input.vaultAddress.trim();
-  const to = input.to.trim();
-
-  if (input.asset === 'ETH') {
-    if (input.withdrawAll) {
-      const wei = input.vaultEthWei && /^\d+$/.test(input.vaultEthWei) ? BigInt(input.vaultEthWei) : 0n;
-      if (wei <= 0n) return { ok: false, error: '金库当前没有滞留的 ETH 可提取' };
-      if (wei > UINT256_MAX) return { ok: false, error: '金库 ETH 余额超过 uint256 上限' };
-      return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: wei.toString() } };
-    }
-    const amt = parseDecimalToScaledString(input.amount, 18, '提取 ETH 数量', { minRaw: 1n });
-    if (!amt.ok) return amt;
-    return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: amt.value } };
-  }
-
-  const tokenAddress = input.asset === 'USDC' ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd;
-  if (input.withdrawAll) {
-    return { ok: true, body: { action: 'rescueERC20', vaultAddress, tokenAddress, to } };
-  }
-  const decimals = input.asset === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
-  const amt = parseDecimalToScaledString(input.amount, decimals, `提取 ${input.asset} 数量`, { minRaw: 1n });
-  if (!amt.ok) return amt;
-  return {
-    ok: true,
-    body: { action: 'withdrawToken', vaultAddress, tokenAddress, to, amountRaw: amt.value },
-  };
+  return buildVaultQuickWithdrawRequest({
+    ...input,
+    vaultMissingError: '缺少有效的金库地址',
+  });
 }
 
 /** 生成标准 Safe Transaction Builder v1.0 JSON（可直接导入 app.safe.global 批量签发，无需逐字段复制）。 */
@@ -1053,38 +860,10 @@ export function buildSafeTxBuilderJson(
   reply: VaultOwnerCalldataReply,
   options: { createdAt?: number } = {},
 ): { ok: true; filename: string; json: string } | { ok: false; error: string } {
-  if (!reply.to) {
-    return {
-      ok: false,
-      error: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易',
-    };
-  }
-  const neutralMethod = reply.method.replace(/^[a-zA-Z0-9_]+\.transfer\(/, 'ERC20.transfer(');
-  const safeSlug = reply.action.replace(/[^a-zA-Z0-9_-]/g, '-');
-  const payload = {
-    version: '1.0',
-    chainId: '1',
-    createdAt: options.createdAt ?? Date.now(),
-    meta: {
-      name: `Vault · ${reply.action}`,
-      description: `Contract call ${reply.action} (${neutralMethod}) to ${reply.to}`,
-      txBuilderVersion: '1.16.5',
-    },
-    transactions: [
-      {
-        to: reply.to,
-        value: reply.value,
-        data: reply.data,
-        contractMethod: null,
-        contractInputsValues: null,
-      },
-    ],
-  };
-  return {
-    ok: true,
-    filename: `vault-${safeSlug}-safe.json`,
-    json: JSON.stringify(payload, null, 2),
-  };
+  return buildVaultSafeTxBuilderJson(reply, {
+    createdAt: options.createdAt,
+    missingToError: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易',
+  });
 }
 
 export interface VaultChecklistStep {

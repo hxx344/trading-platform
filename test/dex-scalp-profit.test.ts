@@ -5,10 +5,9 @@
 // - 真实引擎缓存与时钟回拨失效、写盘/回填失败隔离、内存待写合并去重、停服刷盘、严格参数校验与零外网请求。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { withTempDir } from './helpers/temp-dir.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { LowLatencySocket } from '../src/varlighter/low-latency-ws.ts';
@@ -35,10 +34,6 @@ import {
 } from '../src/varlighter/scalp-profit.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { ScalpProfitView } from '../src/varlighter/views.ts';
-
-function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
 
 function makeTrade(overrides: Partial<StoredScalpTrade> & { id: string; closedAt: number; netUsd: number }): StoredScalpTrade {
   const grossUsd = overrides.grossUsd ?? overrides.netUsd;
@@ -278,10 +273,8 @@ test('mergePendingScalpTrades：去重合并内存待写成交并在超上限时
   assert.deepEqual(preTrunc.rows.map(r => r.id), ['t2', 't3', 't6']);
 });
 
-test('store 与回填：user_version 保持 0、幂等回填不覆盖规范行、90 天分批清理与配对按频次排序', () => {
-  const dir = tempDir('tp-scalp-profit-store-');
+test('store 与回填：user_version 保持 0、幂等回填不覆盖规范行、90 天分批清理与配对按频次排序', () => withTempDir('tp-scalp-profit-store-', dir => {
   const file = join(dir, 'varlighter.sqlite');
-  try {
     const now = Date.UTC(2026, 11, 5, 10, 0, 0);
     const store = openVarLighterStore(file);
     try {
@@ -329,15 +322,10 @@ test('store 与回填：user_version 保持 0、幂等回填不覆盖规范行�
       const uv = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
       assert.equal(uv.user_version, 0);
     } finally { rawDb.close(); }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
-test('真实引擎集成：独立 scalpTradesSince、缓存与时钟回拨、参数校验、零外网、写盘失败内存合并与停服刷盘', async () => {
-  const dir = tempDir('tp-scalp-profit-engine-');
+test('真实引擎集成：独立 scalpTradesSince、缓存与时钟回拨、参数校验、零外网、写盘失败内存合并与停服刷盘', () => withTempDir('tp-scalp-profit-engine-', async dir => {
   const file = join(dir, 'varlighter.sqlite');
-  try {
     let clock = Date.UTC(2026, 11, 5, 8, 0, 0);
     const keys = createLiveKeysStore(dir);
     keys.set('entropy_scalp', { address: '0x' + 'cd'.repeat(20), privateKey: '0x' + '22'.repeat(32) });
@@ -605,7 +593,4 @@ test('真实引擎集成：独立 scalpTradesSince、缓存与时钟回拨、参
       const res = await routePage(views2, { method: 'GET', path: 'scalp/profit', query: [], noFetch: true }, () => {});
       assert.equal(res.status, 200);
     } finally { engine2.close(); }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));

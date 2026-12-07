@@ -2,44 +2,34 @@
 // the service wiring that opens <data-dir>/asset.sqlite when config.json has `asset`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
-import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
+import type { ServiceViews } from './executor-http-fixture.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore } from '../src/asset/store.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
-import { bindAccounts, createHarness } from './harness.ts';
 import { FakeAster } from './aster-fake.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
+import { withAuthServer } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 
 const TOKEN = 'asset-access-token-0001';
 const SESSION = 'asset-session-value-0001';
 const NOW = Date.parse('2026-11-10T04:00:00Z');
 const PATHS = ['/api/asset/state', '/api/asset/ledger', '/api/asset/history', '/api/asset/daily-changes', '/api/asset/withdrawals', '/api/asset/cash-flows', '/api/asset/period?id=P1'];
 
-async function withServer(views: ServiceViews | undefined, run: (get: (path: string, cookie?: boolean) => Promise<Response>) => Promise<void>) {
-  const h = createHarness();
-  bindAccounts(h.ex);
-  const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, ...(views ? { views } : {}) });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  try {
-    const login = await fetch(`${base}/login?token=${TOKEN}`, { redirect: 'manual' });
-    const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
-    await run((path, withCookie = true) => fetch(base + path, withCookie ? { headers: { cookie } } : {}));
-  } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
-}
+const withServer = (views: ServiceViews | undefined, run: (get: (path: string, cookie?: boolean) => Promise<Response>) => Promise<void>) =>
+  withAuthServer({ views, accessToken: TOKEN, session: SESSION }, ({ get }) => run(get));
 
 function imported() {
-  const root = mkdtempSync(join(tmpdir(), 'tp-asset-http-'));
+  const root = makeTempDir('tp-asset-http-');
   const from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data');
   writeWorkbenchLedger(from, { now: NOW });
   importLedger({ from, owner: OWNER, dataDir, now: () => NOW });
   const reader = createAssetStore(join(dataDir, ASSET_DB_FILE), { now: () => NOW });
-  return { reader, done: () => { reader.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { reader, done: () => { reader.close(); removeTempDir(root); } };
 }
 
 test('资产接口：须登录；服务没有 asset 时 404', () => withServer(undefined, async get => {
@@ -52,17 +42,18 @@ test('资产接口：须登录；服务没有 asset 时 404', () => withServer(u
 }));
 
 test('资产接口：未导入时 200 与空数据，导入后给出账本；期次编号无效 400、不存在 404', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'tp-asset-http-empty-'));
-  const empty = createAssetStore(join(root, ASSET_DB_FILE), { now: () => NOW });
-  try {
-    await withServer({ asset: empty }, async get => {
-      for (const path of PATHS) {
-        const response = await get(path);
-        assert.equal(response.status, 200, path);
-        assert.equal(((await response.json()) as { imported: boolean }).imported, false, path);
-      }
-    });
-  } finally { empty.close(); rmSync(root, { recursive: true, force: true }); }
+  await withTempDir('tp-asset-http-empty-', async root => {
+    const empty = createAssetStore(join(root, ASSET_DB_FILE), { now: () => NOW });
+    try {
+      await withServer({ asset: empty }, async get => {
+        for (const path of PATHS) {
+          const response = await get(path);
+          assert.equal(response.status, 200, path);
+          assert.equal(((await response.json()) as { imported: boolean }).imported, false, path);
+        }
+      });
+    } finally { empty.close(); }
+  });
   const w = imported();
   try {
     await withServer({ asset: w.reader }, async get => {
@@ -90,8 +81,7 @@ test('资产接口：数据库读取失败时返回固定 503 文案', async () 
 });
 
 // The service holds per-account process locks that exist on Linux only (live/setup.ts).
-test('服务进程：配置了 asset 时读数据目录里的 asset.sqlite，导入后无需重启', { skip: process.platform !== 'linux' && '服务进程只在 Linux 上运行' }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-asset-service-'));
+test('服务进程：配置了 asset 时读数据目录里的 asset.sqlite，导入后无需重启', { skip: process.platform !== 'linux' && '服务进程只在 Linux 上运行' }, () => withTempDir('tp-asset-service-', async dir => {
   const fake = new FakeAster();
   const { createServer } = await import('node:net');
   const port = await new Promise<number>(resolve => { const probe = createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
@@ -113,6 +103,5 @@ test('服务进程：配置了 asset 时读数据目录里的 asset.sqlite，导
     } finally { await run.shutdown(); await run.done; }
   } finally {
     process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM');
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));

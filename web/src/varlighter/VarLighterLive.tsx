@@ -4,12 +4,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { ApiError, api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
-import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/varlighter/live.ts';
 import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
-import { Badge, Metric, stampText, useWrite } from './parts.tsx';
+import { Badge, Metric, stampText, useGuardedWrite, useWrite } from './parts.tsx';
 import { RebateLedgerPanel } from './VarLighterRebateLedger.tsx';
 import {
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
@@ -59,18 +58,17 @@ export function VarLighterLive({ stateView, onStateChanged, onExpired }: { state
 }
 
 function ResumeBar({ view, onChanged }: { view: LiveView; onChanged: () => Promise<void> }) {
-  const dialog = useDialogGuard();
   const haltRef = useRef(view.halt);
   haltRef.current = view.halt;
-  const write = useWrite();
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const resume = async () => {
-    if (writeBusyRef.current !== null || !haltRef.current) return;
-    if (!await dialog.confirm('确认已在交易所核对过账户持仓，恢复实盘开仓？', { title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !haltRef.current) return;
-    void write.run('resume', () => dexCommand('live-resume', {}), () => { void onChanged(); return '实盘已恢复'; });
-  };
+  const write = useGuardedWrite();
+  const resume = () => write.confirmAndRun({
+    key: 'resume',
+    canRun: () => Boolean(haltRef.current),
+    confirm: { message: '确认已在交易所核对过账户持仓，恢复实盘开仓？', title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' },
+    afterConfirm: () => Boolean(haltRef.current),
+    send: () => dexCommand('live-resume', {}),
+    done: () => { void onChanged(); return '实盘已恢复'; },
+  });
   return <Callout tone="error">实盘已停止，不再开新仓：{view.halt}
     <div className="vl-live-inline"><button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void resume()}>{write.busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}核对后恢复</button>
       {write.message ? <span className={write.message.tone === 'success' ? 'muted' : 'vl-down'}>{write.message.text}</span> : null}</div>
@@ -79,8 +77,7 @@ function ResumeBar({ view, onChanged }: { view: LiveView; onChanged: () => Promi
 
 /** 总开关、当前实盘配对摘要与限额/执行参数：配对启停已在「价差总览」统一联动。 */
 function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; view: LiveView; onChanged: () => Promise<void> }) {
-  const dialog = useDialogGuard();
-  const write = useWrite();
+  const write = useGuardedWrite();
   const stateViewRef = useRef(stateView);
   stateViewRef.current = stateView;
   const saved = view.settings;
@@ -125,92 +122,105 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   parsedExecRef.current = parsedExec;
   const savedOnRef = useRef(saved.on);
   savedOnRef.current = saved.on;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
   const dirty = !sameLiveForm(form, liveSwitchForm(saved, savedExec));
   const missing = (key: string) => { const item = view.candidates.find(row => row.key === key); return item ? [item.a.venue, item.b.venue].filter(venue => !view.keys[(venue === 'xyz' ? 'entropy' : venue) as KeyVenue]) : []; };
   const catalogReady = stateView
     ? stateView.rows.length > 0 || stateView.sources.venues.some(v => v.catalog.ok)
     : view.candidates.length > 0;
   // 总开关只在点「打开实盘」「关闭实盘」时才提交；保存限额与执行参数不带它，也不改动已同步的配对列表。
-  const send = (body: Record<string, unknown>, done: string) => {
-    void write.run('settings', async () => {
-      await dexCommand('live-settings', body, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
-      await onChanged().catch(() => {});
-    }, () => done);
+  const postSettings = async (body: Record<string, unknown>) => {
+    await dexCommand('live-settings', body, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
+    await onChanged().catch(() => {});
   };
+  const send = (body: Record<string, unknown>, done: string) => { void write.run('settings', () => postSettings(body), () => done); };
   const save = (done: string) => { if (parsed.ok && parsedExec.ok) send({ limits: parsed.value, exec: parsedExec.value }, done); };
-  const changePairMode = async (key: string, mode: 'off' | 'normal' | 'adaptive', done: string, label?: string) => {
-    if (writeBusyRef.current !== null) return;
+  const changePairMode = (key: string, mode: 'off' | 'normal' | 'adaptive', done: string, label?: string) => {
+    if (write.busyRef.current !== null) return;
     const baseRevision = stateViewRef.current?.settings.revision;
     const liveOnBefore = savedOnRef.current;
-    let confirmSpec = false;
-    if (mode !== 'off') {
-      const stateRow = stateViewRef.current?.rows.find(r => r.key === key);
-      const confirmOpts = pairModeConfirmOptions({
-        label: label ?? pairLabel(key).symbol,
-        targetMode: mode,
-        currentMode: mode,
-        varPair: false,
-        identity: stateRow?.identity ?? 'verified',
-        eligible: stateRow?.eligible ?? true,
-        liveOn: liveOnBefore,
-        wasInLive: false,
-      });
-      if (confirmOpts) {
-        confirmSpec = confirmOpts.confirmSpec;
-        const ok = await dialog.confirm(confirmOpts.message, {
-          title: confirmOpts.title,
-          confirmLabel: confirmOpts.confirmLabel,
-          tone: confirmOpts.tone,
-        });
-        if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
-        if (savedOnRef.current !== liveOnBefore) {
-          void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
-          return;
-        }
-      }
-    }
-    void write.run(`mode:${key}`, async () => {
-      await dexCommand('pair-mode', pairModeBody(key, mode, {
-        ...(confirmSpec ? { confirmSpec: true } : {}),
-        ...(baseRevision !== undefined ? { revision: baseRevision } : {}),
-      }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
-      await onChanged().catch(() => {});
-    }, () => done);
+    const stateRow = mode !== 'off' ? stateViewRef.current?.rows.find(r => r.key === key) : undefined;
+    const confirmOpts = mode !== 'off' ? pairModeConfirmOptions({
+      label: label ?? pairLabel(key).symbol,
+      targetMode: mode,
+      currentMode: mode,
+      varPair: false,
+      identity: stateRow?.identity ?? 'verified',
+      eligible: stateRow?.eligible ?? true,
+      liveOn: liveOnBefore,
+      wasInLive: false,
+    }) : null;
+    void write.confirmAndRun({
+      key: `mode:${key}`,
+      confirm: confirmOpts ? { message: confirmOpts.message, title: confirmOpts.title, confirmLabel: confirmOpts.confirmLabel, tone: confirmOpts.tone } : undefined,
+      afterConfirm: () => {
+        if (savedOnRef.current === liveOnBefore) return true;
+        void write.dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return false;
+      },
+      send: async () => {
+        await dexCommand('pair-mode', pairModeBody(key, mode, {
+          ...(confirmOpts?.confirmSpec ? { confirmSpec: true } : {}),
+          ...(baseRevision !== undefined ? { revision: baseRevision } : {}),
+        }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
+        await onChanged().catch(() => {});
+      },
+      done: () => done,
+    });
   };
-  const clearOrphans = async () => {
-    if (!catalogReady || writeBusyRef.current !== null) return;
+  const clearOrphans = () => {
+    if (!catalogReady || write.busyRef.current !== null) return;
     const keysBefore = [...activePairKeysRef.current];
-    const ok = await dialog.confirm(
-      `确认从实盘白名单清理上述 ${legacyOrphanKeys.length} 个遗留或未启用条目？这只移除无效白名单项，不会影响当前生效配对或已有持仓。`,
-      { title: '清理无效实盘白名单', confirmLabel: '确认清理', tone: 'default' },
-    );
-    if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
-    if (JSON.stringify(keysBefore) !== JSON.stringify(activePairKeysRef.current)) {
-      void dialog.alert('生效实盘配对在确认期间已更新，已取消清理，请核对后再试', { title: '配置已变更', tone: 'warning' });
-      return;
-    }
-    send({ pairs: keysBefore }, '已清理未启用的遗留实盘白名单');
+    void write.confirmAndRun({
+      key: 'settings',
+      confirm: {
+        message: `确认从实盘白名单清理上述 ${legacyOrphanKeys.length} 个遗留或未启用条目？这只移除无效白名单项，不会影响当前生效配对或已有持仓。`,
+        title: '清理无效实盘白名单',
+        confirmLabel: '确认清理',
+        tone: 'default',
+      },
+      afterConfirm: () => {
+        if (JSON.stringify(keysBefore) === JSON.stringify(activePairKeysRef.current)) return true;
+        void write.dialog.alert('生效实盘配对在确认期间已更新，已取消清理，请核对后再试', { title: '配置已变更', tone: 'warning' });
+        return false;
+      },
+      send: () => postSettings({ pairs: keysBefore }),
+      done: () => '已清理未启用的遗留实盘白名单',
+    });
   };
-  const turnOn = async () => {
+  const turnOn = () => {
     const activeKeys = activePairKeysRef.current;
-    if (!activeKeys.length || !parsed.ok || !parsedExec.ok || writeBusyRef.current !== null) return;
-    const confirmedPairs = [...activeKeys];
-    const confirmedLimits = parsed.value;
-    const confirmedExec = parsedExec.value;
+    if (!activeKeys.length || !parsed.ok || !parsedExec.ok || write.busyRef.current !== null) return;
+    const confirmedPairs = [...activeKeys], confirmedLimits = parsed.value, confirmedExec = parsedExec.value;
     const samePairs = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
     const lines = active.map(item => `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}·${item.mode === 'adaptive' ? '自适应' : '普通'}）`).join('、');
     const levWarn = confirmedExec.maxLeverage > 1 ? ` 当前保证金倍率上限 ${confirmedExec.maxLeverage}×，请确认已在各交易所手动将对应合约杠杆设为 ≥ ${confirmedExec.maxLeverage}× 并留足强平缓冲。` : '';
-    if (!await dialog.confirm(`打开实盘？打开后，下列已启用配对每次发出开仓信号，都会在两个交易所下真实订单：${lines}。单笔不超过 ${confirmedLimits.perTradeUsd} 美元，同时不超过 ${confirmedLimits.maxOpen} 笔。${levWarn}`, { title: '确认打开实盘', confirmLabel: '确认打开', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || savedOnRef.current) return;
-    const latestPairs = activePairKeysRef.current, latestParsed = parsedRef.current, latestExec = parsedExecRef.current;
-    if (!latestParsed.ok || !latestExec.ok || !samePairs(latestPairs, confirmedPairs) || JSON.stringify(latestParsed.value) !== JSON.stringify(confirmedLimits) || JSON.stringify(latestExec.value) !== JSON.stringify(confirmedExec)) {
-      void dialog.alert('实盘配对、限额或执行优化在确认期间已更新，已取消打开，请核对后再试', { title: '配置已变更', tone: 'warning' });
-      return;
-    }
-    send({ on: true, pairs: confirmedPairs, limits: confirmedLimits, exec: confirmedExec }, '实盘已打开：按策略信号下真实订单');
+    void write.confirmAndRun({
+      key: 'settings',
+      confirm: {
+        message: `打开实盘？打开后，下列已启用配对每次发出开仓信号，都会在两个交易所下真实订单：${lines}。单笔不超过 ${confirmedLimits.perTradeUsd} 美元，同时不超过 ${confirmedLimits.maxOpen} 笔。${levWarn}`,
+        title: '确认打开实盘',
+        confirmLabel: '确认打开',
+        tone: 'danger',
+      },
+      afterConfirm: () => {
+        if (savedOnRef.current) return false;
+        const latestPairs = activePairKeysRef.current, latestParsed = parsedRef.current, latestExec = parsedExecRef.current;
+        if (!latestParsed.ok || !latestExec.ok || !samePairs(latestPairs, confirmedPairs) || JSON.stringify(latestParsed.value) !== JSON.stringify(confirmedLimits) || JSON.stringify(latestExec.value) !== JSON.stringify(confirmedExec)) {
+          void write.dialog.alert('实盘配对、限额或执行优化在确认期间已更新，已取消打开，请核对后再试', { title: '配置已变更', tone: 'warning' });
+          return false;
+        }
+        return true;
+      },
+      send: () => postSettings({ on: true, pairs: confirmedPairs, limits: confirmedLimits, exec: confirmedExec }),
+      done: () => '实盘已打开：按策略信号下真实订单',
+    });
   };
+  const renderField = <K extends string>(field: { key: K; label: string; min: number; hint: string }, value: string, error: string | undefined, onChange: (text: string) => void) => (
+    <label className="vl-field" key={field.key}>{field.label}
+      <input inputMode={field.min < 0 ? 'text' : 'decimal'} aria-invalid={error ? true : undefined} value={value} onChange={event => onChange(event.target.value)} />
+      <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small>
+    </label>
+  );
   return <section className="panel" aria-label="实盘开关">
     <div className="panel-heading"><h2>实盘</h2><span className="muted">配对在「价差总览」选择自适应或普通模式时会自动同步到实盘白名单；本页集中控制总开关、凭据、限额与执行参数 · <a href={varLighterHref('accounts')}>查看各场所账户资产与成交 →</a></span></div>
     <div className="vl-actions vl-pause">
@@ -266,15 +276,11 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     </Callout></div> : null}
     <h3 className="vl-live-sub">限额</h3>
     <div className="vl-fields">
-      {LIVE_LIMIT_FIELDS.map(field => { const error = limitErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
-        <input inputMode="decimal" aria-invalid={error ? true : undefined} value={limits[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, limits: { ...value.limits, [field.key]: text } })); }} />
-        <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
+      {LIVE_LIMIT_FIELDS.map(field => renderField(field, limits[field.key], limitErrors[field.key], text => setForm(value => ({ ...value, limits: { ...value.limits, [field.key]: text } }))))}
     </div>
     <h3 className="vl-live-sub">资金与杠杆</h3>
     <div className="vl-fields">
-      {coreExecFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
-        <input inputMode={field.min < 0 ? 'text' : 'decimal'} aria-invalid={error ? true : undefined} value={execForm[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } })); }} />
-        <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
+      {coreExecFields.map(field => renderField(field, execForm[field.key], execErrors[field.key], text => setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } }))))}
       <label className="vl-field vl-live-check"><span>余额自适应</span>
         <span className="vl-live-checkrow"><input type="checkbox" checked={execForm.autoSizeByBalance} disabled={write.busy !== null} onChange={event => { const on = event.target.checked; setForm(value => ({ ...value, exec: { ...value.exec, autoSizeByBalance: on } })); }} />余额不足按 95% 自动缩量</span>
         <small>可用余额 × 倍率上限不足单笔名义时按 95% 自动缩量，避免整笔拒单</small>
@@ -286,17 +292,13 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
         {hasAdvErrors ? <span className="vl-warn"> · {advErrors} 项格式错误</span> : <span className="muted"> · 展开调整先发腿、滑点微调、对冲重试与自动暂停规则</span>}
       </summary>
       <div className="vl-fields">
-        {advExecFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
-          <input inputMode={field.min < 0 ? 'text' : 'decimal'} aria-invalid={error ? true : undefined} value={execForm[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } })); }} />
-          <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
+        {advExecFields.map(field => renderField(field, execForm[field.key], execErrors[field.key], text => setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } }))))}
         {execForm.firstLeg === undefined ? null : <label className="vl-field">开仓先发哪条腿
           <select value={execForm.firstLeg} disabled={write.busy !== null} onChange={event => { const firstLeg = event.target.value as LiveExecSettings['firstLeg']; setForm(value => ({ ...value, exec: { ...value.exec, firstLeg } })); }}>
             {LIVE_FIRST_LEG_OPTIONS.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}</select>
           <small>仅顺序模式生效（自适应套利并发 IOC 跳过此项）；默认先发 Entropy 腿（XYZ 同通道），另一条腿按实际成交量对冲</small>
         </label>}
-        {brakeFields.map(field => { const error = execErrors[field.key]; return <label className="vl-field" key={field.key}>{field.label}
-          <input inputMode="decimal" aria-invalid={error ? true : undefined} value={execForm[field.key]} onChange={event => { const text = event.target.value; setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } })); }} />
-          <small className={error ? 'vl-warn' : undefined}>{error ?? field.hint}</small></label>; })}
+        {brakeFields.map(field => renderField(field, execForm[field.key], execErrors[field.key], text => setForm(value => ({ ...value, exec: { ...value.exec, [field.key]: text } }))))}
       </div>
       <p className="vl-note">开仓刹车与新鲜度检查只拦开新仓，不影响已有持仓的第二腿、回补与平仓。自动暂停到期自行恢复。</p>
     </details>
@@ -320,15 +322,12 @@ function KeysPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promi
   </section>;
 }
 function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured: boolean; onChanged: () => Promise<void> }) {
-  const dialog = useDialogGuard();
   const configuredRef = useRef(configured);
   configuredRef.current = configured;
   const spec = KEY_FIELDS[venue];
   const empty = Object.fromEntries(spec.fields.map(field => [field.key, ''])) as Record<string, string>;
   const [form, setForm] = useState(empty);
-  const write = useWrite();
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
+  const write = useGuardedWrite();
   const filled = spec.fields.every(field => field.optional || form[field.key]!.trim());
   const submit = () => {
     const body = { venue, ...Object.fromEntries(spec.fields.map(field => [field.key, form[field.key]!.trim()])) };
@@ -336,12 +335,14 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
     setForm(value => ({ ...value, privateKey: '' }));
     void write.run('set', () => api(`${LIVE_PATH}/keys`, { body, timeoutMs: VARLIGHTER_AGENT_CHECK_TIMEOUT_MS }), () => { setForm(empty); void onChanged(); return `${spec.title} 的凭据已保存`; });
   };
-  const remove = async () => {
-    if (writeBusyRef.current !== null || !configuredRef.current) return;
-    if (!await dialog.confirm(`移除 ${spec.title} 的下单凭据？移除后这个场所不能再下单。`, { title: '移除下单凭据', confirmLabel: '确认移除', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !configuredRef.current) return;
-    void write.run('remove', () => api(`${LIVE_PATH}/keys/remove`, { body: { venue } }), () => { void onChanged(); return `${spec.title} 的凭据已移除`; });
-  };
+  const remove = () => write.confirmAndRun({
+    key: 'remove',
+    canRun: () => configuredRef.current,
+    confirm: { message: `移除 ${spec.title} 的下单凭据？移除后这个场所不能再下单。`, title: '移除下单凭据', confirmLabel: '确认移除', tone: 'danger' },
+    afterConfirm: () => configuredRef.current,
+    send: () => api(`${LIVE_PATH}/keys/remove`, { body: { venue } }),
+    done: () => { void onChanged(); return `${spec.title} 的凭据已移除`; },
+  });
   return <form className="vl-live-key" autoComplete="off" onSubmit={event => { event.preventDefault(); if (filled && write.busy === null) submit(); }}>
     <div className="vl-live-keyhead"><strong>{spec.title}</strong>{configured ? <Badge tone="ok">已录入</Badge> : <Badge>未录入</Badge>}</div>
     <small>{spec.hint}</small>
@@ -357,24 +358,25 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
 }
 
 function PositionsPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promise<void> }) {
-  const dialog = useDialogGuard();
   const positionsRef = useRef(view.positions);
   positionsRef.current = view.positions;
-  const write = useWrite();
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const close = async (position: LivePosition) => {
-    if (writeBusyRef.current !== null || !canManualClosePosition(position)) return;
-    if (!await dialog.confirm(`在两个交易所平掉 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）的实盘持仓？`, { title: '平掉实盘持仓', confirmLabel: '确认平仓', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && canManualClosePosition(item))) return;
-    void write.run(`close:${position.id}`, () => dexCommand('live-close', { id: position.id }), () => { void onChanged(); return '已开始平仓，结果见下方'; });
-  };
-  const dismiss = async (position: LivePosition) => {
-    if (writeBusyRef.current !== null || position.state !== 'stuck') return;
-    if (!await dialog.confirm(`把 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）这笔实盘持仓标记为已结束？这一步不发任何订单，只改记录；请先在两个交易所把剩余持仓手动处理干净。`, { title: '标记为已人工处理', confirmLabel: '已处理干净，标记结束', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !positionsRef.current.some(item => item.id === position.id && item.state === 'stuck')) return;
-    void write.run(`dismiss:${position.id}`, () => dexCommand('live-dismiss', { id: position.id, confirm: 'DISMISS' }), () => { void onChanged(); return '已标记为结束'; });
-  };
+  const write = useGuardedWrite();
+  const close = (position: LivePosition) => write.confirmAndRun({
+    key: `close:${position.id}`,
+    canRun: () => canManualClosePosition(position),
+    confirm: { message: `在两个交易所平掉 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）的实盘持仓？`, title: '平掉实盘持仓', confirmLabel: '确认平仓', tone: 'danger' },
+    afterConfirm: () => positionsRef.current.some(item => item.id === position.id && canManualClosePosition(item)),
+    send: () => dexCommand('live-close', { id: position.id }),
+    done: () => { void onChanged(); return '已开始平仓，结果见下方'; },
+  });
+  const dismiss = (position: LivePosition) => write.confirmAndRun({
+    key: `dismiss:${position.id}`,
+    canRun: () => position.state === 'stuck',
+    confirm: { message: `把 ${pairLabel(position.symbol).symbol}（${pairLabel(position.symbol).short}）这笔实盘持仓标记为已结束？这一步不发任何订单，只改记录；请先在两个交易所把剩余持仓手动处理干净。`, title: '标记为已人工处理', confirmLabel: '已处理干净，标记结束', tone: 'danger' },
+    afterConfirm: () => positionsRef.current.some(item => item.id === position.id && item.state === 'stuck'),
+    send: () => dexCommand('live-dismiss', { id: position.id, confirm: 'DISMISS' }),
+    done: () => { void onChanged(); return '已标记为结束'; },
+  });
   return <section className="panel" aria-label="实盘持仓">
     <div className="panel-heading"><h2>实盘持仓</h2><span className="muted">数量与均价来自交易所的成交回报；浮盈、价差与平仓线单位为基点，按最新样本估算</span></div>
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}

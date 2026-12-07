@@ -1,0 +1,117 @@
+// DEX 价差查询与离线计算共用的 Worker 生命周期管理与 Epoch 缓存。
+// 注意：调用方必须把字面量 `new Worker(new URL('./...-worker.ts', import.meta.url), isolatedWorkerOptions(job))` 留在业务文件内，
+// 以满足 test/architecture.test.ts 与 component-digests.mjs 对静态 Worker 入口的扫描守卫。
+import type { Worker, WorkerOptions } from 'node:worker_threads';
+
+/** 隔离主线程环境变量与执行参数的 Worker 构造选项。 */
+export const isolatedWorkerOptions = (workerData: unknown): WorkerOptions => ({ workerData, env: {}, execArgv: [] });
+
+export interface ManagedWorkerOptions {
+  timeoutMs: number;
+  unref?: boolean;
+  track?: Set<Worker>;
+  onStart?: (worker: Worker) => void;
+  onFinish?: (worker: Worker) => void;
+  onError?: (error: unknown) => unknown;
+  onTimeout?: () => unknown;
+  onIncomplete: () => unknown;
+}
+
+/** 托管单个查询/回测 Worker 的超时终止、活跃集合追踪与 message/error/exit 收敛。 */
+export function runManagedWorker<T>(worker: Worker, options: ManagedWorkerOptions): Promise<T> {
+  const { timeoutMs, unref = false, track, onStart, onFinish, onError, onTimeout, onIncomplete } = options;
+  track?.add(worker);
+  onStart?.(worker);
+  return new Promise<T>((resolve, reject) => {
+    let result: T | undefined, timedOut = false, settled = false;
+    const finish = () => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      track?.delete(worker);
+      onFinish?.(worker);
+      return true;
+    };
+    const timer = setTimeout(() => { timedOut = true; void worker.terminate(); }, timeoutMs);
+    if (unref) timer.unref?.();
+    worker.once('message', msg => { result = msg as T; });
+    worker.once('error', error => { if (finish()) reject(onError ? onError(error) : error); });
+    worker.once('exit', code => {
+      if (!finish()) return;
+      if (timedOut) reject((onTimeout ?? onIncomplete)());
+      else if (code === 0 && result) resolve(result);
+      else reject(onIncomplete());
+    });
+  });
+}
+
+export interface HistoryWindowBounds { firstSampleAt: number | null; firstInRangeAt: number | null; nextAt: number | null }
+
+/** 历史重放窗口缓存 + 同键在途去重（按样本上下界自动计算失效时刻，FIFO 上限淘汰）。 */
+export class HistoryWindowCache<T> {
+  private readonly entries = new Map<string, { key: string; from: number; expires: number; value: T }>();
+  private readonly inflight = new Map<string, Promise<T>>();
+  private readonly maxEntries: number;
+  private readonly maxTtlMs: number;
+
+  constructor(maxEntries: number, maxTtlMs: number) { this.maxEntries = maxEntries; this.maxTtlMs = maxTtlMs; }
+
+  get(id: string, from: number, time: number): T | undefined {
+    const hit = this.entries.get(id);
+    return hit && from >= hit.from && time <= hit.expires ? hit.value : undefined;
+  }
+
+  set(id: string, key: string, from: number, span: number, windowMs: number, time: number, bounds: HistoryWindowBounds, value: T): T {
+    const expires = Math.min(
+      (bounds.firstSampleAt ?? Infinity) + span + windowMs,
+      (bounds.firstInRangeAt ?? Infinity) + span,
+      bounds.nextAt !== null ? bounds.nextAt - 1 : Infinity,
+      time + this.maxTtlMs,
+    );
+    if (!this.entries.has(id) && this.entries.size >= this.maxEntries) this.entries.delete(this.entries.keys().next().value!);
+    this.entries.set(id, { key, from, expires, value });
+    return value;
+  }
+
+  deleteByKey(key: string): void {
+    for (const [id, entry] of this.entries) if (entry.key === key) this.entries.delete(id);
+  }
+
+  deleteByKeys(keys: ReadonlySet<string>): void {
+    if (!this.entries.size) return;
+    for (const [id, entry] of this.entries) if (keys.has(entry.key)) this.entries.delete(id);
+  }
+
+  clear(): void { this.entries.clear(); }
+
+  runInflight(id: string, factory: () => Promise<T>): Promise<T> {
+    const active = this.inflight.get(id);
+    if (active) return active;
+    const promise = factory().finally(() => { if (this.inflight.get(id) === promise) this.inflight.delete(id); });
+    this.inflight.set(id, promise);
+    return promise;
+  }
+}
+
+/** 带 Epoch 失效与 TTL 的有界视图缓存（写满整体清空，与原剥头皮遥测/收益缓存语义一致）。 */
+export class EpochTtlCache<T> {
+  private epoch = 0;
+  private readonly entries = new Map<string, { at: number; epoch: number; value: T }>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+
+  constructor(ttlMs: number, maxEntries: number) { this.ttlMs = ttlMs; this.maxEntries = maxEntries; }
+
+  bump(): void { this.epoch++; }
+
+  get(key: string, time: number): T | undefined {
+    const hit = this.entries.get(key);
+    return hit && hit.epoch === this.epoch && time >= hit.at && time - hit.at <= this.ttlMs ? hit.value : undefined;
+  }
+
+  set(key: string, time: number, value: T): T {
+    if (this.entries.size >= this.maxEntries) this.entries.clear();
+    this.entries.set(key, { at: time, epoch: this.epoch, value });
+    return value;
+  }
+}

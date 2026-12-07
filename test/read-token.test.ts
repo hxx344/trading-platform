@@ -2,11 +2,11 @@
 // limits, expiry and its reminders, and the page-only management.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
 import { createExecutorServer, type ServiceViews } from './executor-http-fixture.ts';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
 import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenAssetPositionsView, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
@@ -45,17 +45,15 @@ function views(overrides: Partial<ServiceViews> = {}): ServiceViews {
 }
 
 async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews>, readTokens = true, dataDir = undefined as string | undefined } = {}) {
-  const dir = dataDir ?? mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+  const dir = dataDir ?? makeTempDir('tp-read-token-');
   const h = createHarness();
   bindAccounts(h.ex);
   const lines: string[] = [];
   const tokens = readTokens ? createReadTokens({ dir, now, log: line => lines.push(line) }) : undefined;
   const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, views: views(extra), log: line => lines.push(line),
     ...(tokens ? { readTokens: tokens } : {}), tokenThrottle: () => new LoginThrottle(now) });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const login = await fetch(`${base}/login?token=${TOKEN}`, { redirect: 'manual' });
-  const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+  const { base } = await listenServer(server);
+  const cookie = await loginCookie(base, TOKEN);
   const sessionPost = (path: string, body: unknown = {}) => fetch(base + path, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify(body) });
   const generate = async (scopes: readonly ReadScope[] = READ_SCOPES, name = 'test') => {
     const response = await sessionPost('/api/read-token/generate', { name, scopes });
@@ -65,7 +63,7 @@ async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews
   const read = (token: string, path: string, init: RequestInit = {}) => fetch(base + path, { ...init, headers: { authorization: `Bearer ${token}`, ...init.headers as Record<string, string> } });
   return {
     dir, base, cookie, lines, tokens, sessionPost, generate, read,
-    async close() { await new Promise(resolve => server.close(resolve)); h.dispose(); if (!dataDir) rmSync(dir, { recursive: true, force: true }); },
+    async close() { await closeServer(server); h.dispose(); if (!dataDir) removeTempDir(dir); },
   };
 }
 const clock = { now: Date.UTC(2026, 10, 19) };
@@ -311,8 +309,8 @@ test('只读令牌：每分钟 120 次之后 429，下一分钟恢复；应答�
   } finally { await s.close(); }
 });
 
-test('只读令牌：每个令牌同时最多 4 个请求在处理，全部令牌合计最多 8 个；每分钟 120 次按令牌分别计', () => {
-  const tokens = createReadTokens({ dir: mkdtempSync(join(tmpdir(), 'tp-read-token-')), now: () => 0, log: () => {} });
+test('只读令牌：每个令牌同时最多 4 个请求在处理，全部令牌合计最多 8 个；每分钟 120 次按令牌分别计', t => {
+  const tokens = createReadTokens({ dir: makeTempDir('tp-read-token-', t), now: () => 0, log: () => {} });
   const aSlots = Array.from({ length: READ_TOKEN_CONCURRENT }, () => tokens.admit('a'));
   assert.ok(aSlots.every(Boolean));
   assert.equal(tokens.admit('a'), null);
@@ -370,11 +368,9 @@ test('只读令牌：文件只存摘要且为 600；吊销后立即 401；到期
   } finally { await s.close(); }
 });
 
-test('只读令牌：到期提醒交给通知后才标记已发，通知抛错时下次仍提醒（#71 同类路径）', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+test('只读令牌：到期提醒交给通知后才标记已发，通知抛错时下次仍提醒（#71 同类路径）', () => withTempDir('tp-read-token-', dir => {
   const at = { now: Date.UTC(2026, 10, 19) };
   const open = () => createReadTokens({ dir, now: () => at.now, log: () => {} });
-  try {
     open().generate(ALL);
     at.now += READ_TOKEN_TTL_MS - 7 * 86_400_000 + 1000;
     assert.throws(() => open().dueReminders(() => { throw new Error('database is locked'); }), /database is locked/);
@@ -384,8 +380,7 @@ test('只读令牌：到期提醒交给通知后才标记已发，通知抛错�
     assert.match(sent[0]!, /7 天内到期/);
     assert.deepEqual(open().dueReminders(text => sent.push(text)), []);
     assert.equal(sent.length, 1);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 test('只读令牌：生成与吊销只接受会话与请求标记；令牌文件损坏时不接受任何令牌并在页面说明', async () => {
   clock.now = Date.UTC(2026, 10, 19);
@@ -566,11 +561,9 @@ test('只读令牌：最多 8 个，第 9 个 409；名称与范围逐项校验 
   } finally { await s.close(); }
 });
 
-test('只读令牌：版本 1 的文件读作一个名为 MCP、三个范围都有的令牌，编号、日期、密钥与别名不变，下次写入改为版本 2', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+test('只读令牌：版本 1 的文件读作一个名为 MCP、三个范围都有的令牌，编号、日期、密钥与别名不变，下次写入改为版本 2', () => withTempDir('tp-read-token-', dir => {
   const at = { now: Date.UTC(2026, 10, 19) };
   const open = () => createReadTokens({ dir, now: () => at.now, log: () => {} });
-  try {
     const { token } = open().generate({ name: '临时', scopes: ['public'] });
     const file = join(dir, READ_TOKEN_FILE);
     const v2 = JSON.parse(readFileSync(file, 'utf8')) as { redactKey: string; tokens: Record<string, unknown>[] };
@@ -587,8 +580,7 @@ test('只读令牌：版本 1 的文件读作一个名为 MCP、三个范围都�
     assert.deepEqual(written.tokens.map(item => item.name), ['MCP', '第二个']);
     writeFileSync(file, JSON.stringify({ version: 3, redactKey: v2.redactKey, aliases: [], tokens: [] }), { mode: 0o600 });
     assert.match(open().view().error ?? '', /格式无效/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 test('只读令牌：全部吊销后别名与密钥一起换掉；令牌文件被外部删除后下一次请求就 401，统计不写回文件', async () => {
   clock.now = Date.UTC(2026, 10, 19);
@@ -616,8 +608,7 @@ test('只读令牌：全部吊销后别名与密钥一起换掉；令牌文件�
 });
 
 test('密码更新清理后重启，旧只读令牌持续返回 401，统计刷新保留空状态', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-revocation-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('tp-revocation-', t);
   const file = join(dir, READ_TOKEN_FILE);
   const old = await start({ dataDir: dir });
   let token: string;
@@ -641,12 +632,10 @@ test('密码更新清理后重启，旧只读令牌持续返回 401，统计刷�
   } finally { await restarted.close(); }
 });
 
-test('只读令牌：到期提醒按令牌分别发，文字写明名称与编号', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+test('只读令牌：到期提醒按令牌分别发，文字写明名称与编号', () => withTempDir('tp-read-token-', dir => {
   const start0 = Date.UTC(2026, 10, 19);
   const at = { now: start0 };
   const open = () => createReadTokens({ dir, now: () => at.now, log: () => {} });
-  try {
     const a = open().generate({ name: '甲', scopes: ['public'] });
     at.now += 10 * 86_400_000;
     const b = open().generate({ name: '乙', scopes: ['system'] });
@@ -659,15 +648,12 @@ test('只读令牌：到期提醒按令牌分别发，文字写明名称与编�
     assert.equal(second.length, 1, '甲已到期不再提醒，乙到了 7 天');
     assert.match(second[0]!, new RegExp(`「乙」（编号 ${b.id}）`));
     assert.deepEqual(open().dueReminders(), []);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
-test('只读令牌：文件被外部删除后，不经令牌请求直接生成、逐个吊销或看列表，都不把旧令牌写回；到期提醒不再发', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
+test('只读令牌：文件被外部删除后，不经令牌请求直接生成、逐个吊销或看列表，都不把旧令牌写回；到期提醒不再发', () => withTempDir('tp-read-token-', dir => {
   const at = { now: Date.UTC(2026, 10, 19) };
   const lines: string[] = [];
   const tokens = createReadTokens({ dir, now: () => at.now, log: line => lines.push(line) });
-  try {
     const file = join(dir, READ_TOKEN_FILE);
     const old = tokens.generate({ name: '旧', scopes: ['system'] });
     const oldKey = (JSON.parse(readFileSync(file, 'utf8')) as { redactKey: string }).redactKey;
@@ -689,18 +675,17 @@ test('只读令牌：文件被外部删除后，不经令牌请求直接生成�
     assert.deepEqual(again.dueReminders(() => assert.fail('已吊销的令牌不提醒')), []);
     assert.throws(() => statSync(file), /ENOENT/);
     assert.ok(lines.some(line => line.includes('文件已被删除')));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 test('改密码的清理待确认时旧进程和重新打开的 HTTP 服务均进入吊销状态，重试后可重新签发', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-password-generation-'));
+  const dir = makeTempDir('tp-password-generation-');
   const old = await start({ dataDir: dir });
   const token = await old.generate(['system']);
   assert.equal((await old.read(token, '/api/read-token/self')).status, 200);
   const witness = join(dir, '.read-token-start-pending');
   writeFileSync(witness, '');
   const cold = await start({ dataDir: dir });
-  t.after(async () => { await cold.close(); await old.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await cold.close(); await old.close(); removeTempDir(dir); });
   for (const service of [old, cold]) {
     assert.equal((await service.read(token, '/api/read-token/self')).status, 401);
     assert.equal((await service.sessionPost('/api/read-token/generate', ALL)).status, 409);
@@ -985,11 +970,11 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
   } finally { await vl.close(); }
 
   // 真实引擎挂载下：只读令牌读 GET /api/varlighter/lead（含无参数或 compact=0）、accounts?live=1 与 samples 均绝不触发外网请求；页面会话读 lead 则触发。
-  const leadDir = mkdtempSync(join(tmpdir(), 'tp-read-token-lead-'));
-  let fetchCalls = 0;
-  let holder: ReturnType<typeof openVarLighter> | undefined;
-  try {
-    holder = openVarLighter(leadDir, {
+  await withTempDir('tp-read-token-lead-', async leadDir => {
+    let fetchCalls = 0;
+    let holder: ReturnType<typeof openVarLighter> | undefined;
+    try {
+      holder = openVarLighter(leadDir, {
       now: () => 50_000,
       fetchImpl: (async () => {
         fetchCalls += 1;
@@ -1038,16 +1023,16 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.equal(recSession.status, 409);
       assert.equal((await recSession.json() as { code: string }).code, 'recording_unavailable');
     } finally { await leadSrv.close(); }
-  } finally {
-    try { holder?.engine?.close(); } catch { /* ignore */ }
-    rmSync(leadDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+    } finally {
+      try { holder?.engine?.close(); } catch { /* ignore */ }
+    }
+  });
 
   // 真实 HTTP + 只读令牌对 GET /api/varlighter/ticks?leg=arcus 的鉴权、200 读出与 404 arcus_unmapped。
-  const arcusDir = mkdtempSync(join(tmpdir(), 'tp-read-token-arcus-'));
-  const arcusTickFile = join(arcusDir, 'ticks.sqlite');
-  let arcusHolder: ReturnType<typeof openVarLighter> | undefined;
-  try {
+  await withTempDir('tp-read-token-arcus-', async arcusDir => {
+    const arcusTickFile = join(arcusDir, 'ticks.sqlite');
+    let arcusHolder: ReturnType<typeof openVarLighter> | undefined;
+    try {
     const tickDb = openTickStore(arcusTickFile);
     try {
       tickDb.saveSourceRefs('arcus', [{ pair: 'lighter:NVDA|entropy:NVDA', leg: 'arcus:NVDA-USD' }], 1_000);
@@ -1070,15 +1055,14 @@ test('只读令牌：打码覆盖 problem 与 note；system 范围从 /api/statu
       assert.equal(unmappedRes.status, 404);
       assert.equal((await unmappedRes.json() as { code: string }).code, 'arcus_unmapped');
     } finally { await arcusSrv.close(); }
-  } finally {
-    try { arcusHolder?.engine?.close(); } catch { /* ignore */ }
-    rmSync(arcusDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+    } finally {
+      try { arcusHolder?.engine?.close(); } catch { /* ignore */ }
+    }
+  });
 });
 
 test('只读令牌：样本、逐笔、信号的分页导出另计每分钟 120 次，不占其余接口的 120 次；并发上限共用', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('tp-read-token-', t);
   const tokens = createReadTokens({ dir, now: () => 0, log: () => {} });
   assert.equal(READ_TOKEN_BULK_PER_MINUTE, 120);
   for (const path of READ_TOKEN_BULK_ROUTES) assert.ok(READ_TOKEN_ROUTES.some(route => route.path === path), `${path} 在白名单里`);
@@ -1222,9 +1206,8 @@ test('只读令牌：接受 gzip 且应答不小于 4 KiB 时压缩发出，413 
   } finally { await s.close(); }
 });
 
-test('只读令牌：/api/asset/positions 真实持仓投影剔除 revision/name/positions.id/cycle.evidence，打码账户并支持单所冷刷等待', async () => {
+test('只读令牌：/api/asset/positions 真实持仓投影剔除 revision/name/positions.id/cycle.evidence，打码账户并支持单所冷刷等待', () => withTempDir('tp-read-token-asset-', async workDir => {
   clock.now = Date.UTC(2026, 10, 19);
-  const workDir = mkdtempSync(join(tmpdir(), 'tp-read-token-asset-'));
   const wbFile = join(workDir, 'workbench.sqlite');
   const dataDir = join(workDir, 'data');
   const assetFile = join(dataDir, ASSET_DB_FILE);
@@ -1385,13 +1368,11 @@ test('只读令牌：/api/asset/positions 真实持仓投影剔除 revision/name
   } finally {
     await s?.close();
     store?.close();
-    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
-});
+}));
 
-test('只读令牌：HTTP 客户端断连中断 /api/asset/positions?wait=1 立即释放并发槽、记录连接中断且后台刷新照常完成', async () => {
+test('只读令牌：HTTP 客户端断连中断 /api/asset/positions?wait=1 立即释放并发槽、记录连接中断且后台刷新照常完成', () => withTempDir('tp-read-token-disc-', async workDir => {
   clock.now = Date.UTC(2026, 10, 19);
-  const workDir = mkdtempSync(join(tmpdir(), 'tp-read-token-disc-'));
   const wbFile = join(workDir, 'workbench.sqlite');
   const dataDir = join(workDir, 'data');
   const assetFile = join(dataDir, ASSET_DB_FILE);
@@ -1478,9 +1459,8 @@ test('只读令牌：HTTP 客户端断连中断 /api/asset/positions?wait=1 立�
     releaseRead();
     await s?.close();
     store?.close();
-    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
-});
+}));
 
 test('只读令牌：弱 ETag 与 If-None-Match 命中返回 304（0 字节）；内容变动、不同范围或吊销换密钥均重新返回 200', async () => {
   clock.now = Date.UTC(2026, 10, 19);
@@ -1645,9 +1625,8 @@ test('只读令牌：/api/monitor/perpetual/quote?base= 与 opportunities-v2?quo
   } finally { await s.close(); }
 });
 
-test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4 KiB 且带 gzip/If-None-Match 也原样明文回传控制面', async () => {
+test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4 KiB 且带 gzip/If-None-Match 也原样明文回传控制面', () => withTempDir('tp-read-token-split-', async dir => {
   clock.now = Date.UTC(2026, 10, 19);
-  const dir = mkdtempSync(join(tmpdir(), 'tp-read-token-split-'));
   const h = createHarness();
   bindAccounts(h.ex);
   const tokens = createReadTokens({ dir, now: () => clock.now, log: () => {} });
@@ -1661,8 +1640,7 @@ test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4
       legacyUpdate: () => ({ id: 'j1', version: 'v0.177.0', from: 'v0.176.0', startedAt: 1, at: 2, phase: 'done', message: '', output: bigOutput } satisfies UpdateView['job']),
     },
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { base } = await listenServer(server);
   try {
     const { token } = tokens.generate({ name: 'sys', scopes: ['system'] });
     const headers = {
@@ -1680,8 +1658,7 @@ test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4
     const body = await res.json() as { job: { output: string[] } };
     assert.equal(body.job.output[0]!.length, bigOutput[0]!.length);
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));

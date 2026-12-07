@@ -3,10 +3,10 @@
 // 独立数据库 lead.sqlite 事务/清理/损坏降级、真实只读 Worker 离线分析、与 DEX 服务路由/引擎生命周期集成。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import {
   BinanceBookTickerStream,
@@ -458,7 +458,7 @@ test('7 个领先源 + 3 个 DEX 目标低延迟 WS 流：协议解析、单边�
 
 test('领先测速 Hyperliquid：迟到应答只补缺侧，页面、lead.sqlite 和只读分析均沿用有效报价', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-late-book-')), file = path.join(dir, LEAD_DB_FILE);
+  const dir = makeTempDir('tp-lead-late-book-'), file = path.join(dir, LEAD_DB_FILE);
   const start = 1_700_200_000_000, sockets: MockSocket[] = [];
   let mono = 0;
   const seed = openLeadStore(file);
@@ -472,7 +472,7 @@ test('领先测速 Hyperliquid：迟到应答只补缺侧，页面、lead.sqlite
     },
     connect: url => { const socket = new MockSocket(url); sockets.push(socket); return socket; },
   }, () => {});
-  t.after(() => { holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { holder.engine?.close(); removeTempDir(dir); });
   await holder.engine!.refreshCatalog(new AbortController().signal, 'entropy');
   const forward = localDexForward(varLighterViews(holder));
   const streams = async () => {
@@ -662,9 +662,7 @@ test('LeadTracker：多源独立事件冷却、30m 滑动窗口淘汰、稀疏�
   assert.equal(wView.recentSummary.find(r => r.leadSource === 'binance_perp')!.events, 0);
 });
 
-test('lead-store.ts：WITHOUT ROWID 建表、run 收口、7 天分批清理、L202 乐观锁与损坏库降级', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-store-'));
-  try {
+test('lead-store.ts：WITHOUT ROWID 建表、run 收口、7 天分批清理、L202 乐观锁与损坏库降级', () => withTempDir('tp-lead-store-', dir => {
     const dbFile = path.join(dir, LEAD_DB_FILE);
     const store = openLeadStore(dbFile);
     const tbl = store.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lead_grid'").get() as { sql: string };
@@ -745,13 +743,9 @@ test('lead-store.ts：WITHOUT ROWID 建表、run 收口、7 天分批清理、L2
     assert.ok(degraded.storage.error, '损坏数据库应暴露 storage.error 且不阻断 view()');
     assert.throws(() => tester.addWatcher(cfg), e => e instanceof LeadError && e.status === 503 && e.code === 'storage_unavailable');
     tester.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
-test('lead-worker.ts：真实只读 Worker 离线分析、Leaderboard/vsBinancePerpMs、6h 互相关截断、跨段/断线隔离与 429 互斥', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-worker-'));
+test('lead-worker.ts：真实只读 Worker 离线分析、Leaderboard/vsBinancePerpMs、6h 互相关截断、跨段/断线隔离与 429 互斥', () => withTempDir('tp-lead-worker-', async dir => {
   let tester: ReturnType<typeof createLeadTester> | undefined;
   try {
     const dbFile = path.join(dir, LEAD_DB_FILE);
@@ -884,12 +878,10 @@ test('lead-worker.ts：真实只读 Worker 离线分析、Leaderboard/vsBinanceP
     );
   } finally {
     tester?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('写库错误隔离与退避：startRun / flush 失败不被 summary() 清零，且 30s 内不重复刷日志', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-writeerr-'));
+test('写库错误隔离与退避：startRun / flush 失败不被 summary() 清零，且 30s 内不重复刷日志', () => withTempDir('tp-lead-writeerr-', dir => {
   let tester: ReturnType<typeof createLeadTester> | undefined;
   try {
     const dbFile = path.join(dir, LEAD_DB_FILE);
@@ -961,12 +953,10 @@ test('写库错误隔离与退避：startRun / flush 失败不被 summary() 清�
     assert.match(afterSummaryRefresh.storage.error ?? '', /readonly events/, '只读 summary() 刷新不得抹掉未恢复的写库错误');
   } finally {
     tester?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲突、L054 查前刷盘与重启恢复', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-lead-'));
+test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲突、L054 查前刷盘与重启恢复', () => withTempDir('tp-dex-lead-', async dir => {
   let holder: ReturnType<typeof openVarLighter> | undefined;
   let holder2: ReturnType<typeof openVarLighter> | undefined;
   try {
@@ -1180,12 +1170,10 @@ test('DEX 服务路由与引擎全生命周期：3 标的上限制约、L202 冲
   } finally {
     holder?.engine?.close();
     holder2?.engine?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷启动拉取；GET lead/analyze 支持参数校验与裁剪', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-lead-mcp-'));
+test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷启动拉取；GET lead/analyze 支持参数校验与裁剪', () => withTempDir('tp-dex-lead-mcp-', async dir => {
   let holder: ReturnType<typeof openVarLighter> | undefined;
   try {
     let wall = 1_700_300_000_000;
@@ -1307,12 +1295,10 @@ test('领先测速只读 MCP 接口：compact=1 略去全量目录并跳过冷�
     }
   } finally {
     holder?.engine?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('VarLighterLead 存储摘要 1s 刷盘不击穿 30s TTL（轻量增量 + 30s 校准）与 catalogVersion 协同', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-ttl-catver-'));
+test('VarLighterLead 存储摘要 1s 刷盘不击穿 30s TTL（轻量增量 + 30s 校准）与 catalogVersion 协同', () => withTempDir('tp-lead-ttl-catver-', async dir => {
   let tester: ReturnType<typeof createLeadTester> | undefined;
   try {
     const dbFile = path.join(dir, LEAD_DB_FILE);
@@ -1452,6 +1438,5 @@ test('VarLighterLead 存储摘要 1s 刷盘不击穿 30s TTL（轻量增量 + 30
     assert.equal(tester.view({ compact: true }).storage.totalEvents, afterRemoveEvents, '10s 后 pruneBatch 删除旧事件须立即失效缓存（无需等 30s）');
   } finally {
     tester?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));

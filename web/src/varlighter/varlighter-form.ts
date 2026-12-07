@@ -8,8 +8,19 @@ import type { AutoParams, Direction, GlobalParams, SymbolParams } from '../../..
 import type { ScalpExit, ScalpFillClock, ScalpHow, ScalpParams, ScalpPreset, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, SymbolPoint, VenueAccountView, VenuePositionView } from '../../../src/varlighter/views.ts';
 import type { VarLighterTab } from '../route-parse.ts';
+import {
+  isFiniteNumber as finite,
+  normalizeFormValue,
+  parseNumericField,
+  parseRequiredNumber,
+  quantile,
+  shouldFollowServerForm,
+  type NumericFieldSpec,
+  type Parsed,
+} from './form-shared.ts';
 
-export type { PairModeResult, PairStrategyMode, RecordSettings, RecordVenue };
+export type { PairModeResult, PairStrategyMode, Parsed, RecordSettings, RecordVenue };
+export { quantile };
 
 export const VARLIGHTER_BASE = '/api/varlighter';
 /** 触发 Hyperliquid 代理核验的写接口前端请求超时（高于后端 20s 与 IPC 25s）。 */
@@ -76,7 +87,6 @@ export const LIVE_STATE_LABELS: Record<string, string> = { opening: '开仓中',
 export const IDENTITY_LABELS: Record<string, string> = { verified: '已核对', review: '待确认', mismatch: '规格不同' };
 
 // ---- 读数 ----
-const finite = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value);
 /** 基点，带正负号。 */
 export const bps = (value: number | null | undefined, digits = 1): string => finite(value) ? `${value > 0 ? '+' : ''}${value.toFixed(digits)}` : '—';
 export const plain = (value: number | null | undefined, digits = 1): string => finite(value) ? value.toFixed(digits) : '—';
@@ -362,7 +372,7 @@ export const matchesCombo = (row: Pick<StateRow, 'a' | 'b' | 'custom'>, filter: 
   filter === 'all' || (filter === 'custom' ? row.custom : !row.custom && rowCombo(row) === filter);
 
 // ---- 参数表单 ----
-type NumberField<K extends string> = { key: K; label: string; min: number; max: number; integer?: boolean; unit: string; hint?: string; /** 可留空（null） */ optional?: boolean };
+type NumberField<K extends string> = NumericFieldSpec<K> & { unit: string; hint?: string };
 export const SYMBOL_FIELDS: readonly NumberField<Exclude<keyof SymbolParams, 'enabled' | 'regimes' | 'directions'>>[] = [
   { key: 'notionalUsd', label: '每笔名义金额', min: 10, max: 100_000, unit: '美元', hint: '≤ 1000 用 1k 档报价，以上用 100k 档（需要 Lighter 完整盘口）' },
   { key: 'entryBps', label: '入场偏离', min: 0.5, max: 2000, unit: '基点', hint: '可成交价差偏离基线中位数至少这么多才开仓' },
@@ -409,16 +419,8 @@ export function globalForm(params: Partial<GlobalParams> & Pick<GlobalParams, 'p
   return form;
 }
 
-export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
-function readNumber<K extends string>(field: NumberField<K>, raw: string): Parsed<number | null> {
-  const trimmed = raw.trim();
-  if (field.optional && trimmed === '') return { ok: true, value: null };
-  const value = trimmed === '' ? Number.NaN : Number(trimmed);
-  if (!Number.isFinite(value)) return { ok: false, error: `${field.label}须填数字` };
-  if (value < field.min || value > field.max) return { ok: false, error: `${field.label}须在 ${field.min} 到 ${field.max} 之间` };
-  if (field.integer && !Number.isInteger(value)) return { ok: false, error: `${field.label}须为整数` };
-  return { ok: true, value };
-}
+const readNumber = <K extends string>(field: NumberField<K>, raw: string): Parsed<number | null> =>
+  parseNumericField(field, raw, { checkOrder: 'range-first' });
 /** 表单 → 标的参数（与服务端 readSymbolParams 同样的范围；服务端仍会再校验）。 */
 export function symbolRequest(form: SymbolForm): Parsed<SymbolParams> {
   const out = { enabled: form.enabled, regimes: ALL_REGIMES.filter(item => form.regimes.includes(item)), directions: ALL_DIRECTIONS.filter(item => form.directions.includes(item)) } as SymbolParams;
@@ -731,7 +733,7 @@ export const BRAKE_EXEC_KEYS: readonly (keyof typeof LIVE_EXEC_RANGES)[] = ['hed
 export const LIVE_FIRST_LEG_OPTIONS: readonly { value: LiveExecSettings['firstLeg']; label: string }[] = [
   { value: 'entropy', label: '只有一条 Entropy 腿时先发它' }, { value: 'a', label: '固定先发 A 腿' },
 ];
-type RangeField<K extends string> = { key: K; label: string; min: number; max: number; integer?: boolean; hint: string };
+type RangeField<K extends string> = Omit<NumericFieldSpec<K>, 'optional'> & { hint: string };
 export type LiveLimitsForm = Record<keyof LiveLimits, string>;
 export const LIVE_LIMIT_FIELDS: readonly RangeField<keyof LiveLimits>[] = [
   { key: 'perTradeUsd', label: '单笔名义（美元）', min: LIVE_LIMIT_RANGES.perTradeUsd[0], max: LIVE_LIMIT_RANGES.perTradeUsd[1], hint: '10–100000；每笔取它与配对参数里名义金额中较小的一个' },
@@ -761,19 +763,10 @@ export const LIVE_EXEC_FIELDS: readonly RangeField<LiveExecNumberKey>[] = [
   { key: 'missPauseSec', label: '漏单暂停时长（秒）', min: 1, max: 3_600, integer: true, hint: '默认 300 秒（1–3600 的整数），到期自动恢复' },
   { key: 'momentumBlockBps', label: '第一腿动量过滤（基点）', min: 0, max: 100, hint: '默认 0 关闭（0–100）；第一腿 2 秒不利动量达到它就不开仓' },
 ];
-/** 一个数字输入是否在服务端接受的范围里；不合规时返回带字段名的说明。 */
-const numberText = (raw: string): string => raw.trim().replace(/\u2212/g, '-');
-function rangeError(field: RangeField<string>, raw: string): string | null {
-  const trimmed = numberText(raw), value = Number(trimmed);
-  if (!trimmed || !Number.isFinite(value)) return `${field.label}须填数字`;
-  if (field.integer && !Number.isInteger(value)) return `${field.label}须为整数`;
-  if (value < field.min || value > field.max) return `${field.label}须在 ${field.min} 到 ${field.max} 之间`;
-  return null;
-}
 /** 字段旁的提示：不合规的字段给出范围，合规的不出现在结果里。 */
 export function rangeFieldErrors<K extends string>(fields: readonly RangeField<K>[], form: Record<K, string>): Partial<Record<K, string>> {
   const out: Partial<Record<K, string>> = {};
-  for (const field of fields) if (rangeError(field, form[field.key]) !== null) out[field.key] = `须为 ${field.min} 到 ${field.max}${field.integer ? ' 的整数' : ' 之间的数'}`;
+  for (const field of fields) if (!parseRequiredNumber(field, form[field.key], { normalizeMinus: true }).ok) out[field.key] = `须为 ${field.min} 到 ${field.max}${field.integer ? ' 的整数' : ' 之间的数'}`;
   return out;
 }
 export const liveLimitsForm = (limits: LiveLimits): LiveLimitsForm => ({ perTradeUsd: String(limits.perTradeUsd), maxOpen: String(limits.maxOpen), dailyLossUsd: String(limits.dailyLossUsd), slippageBps: String(limits.slippageBps) });
@@ -781,9 +774,9 @@ export const liveLimitsForm = (limits: LiveLimits): LiveLimitsForm => ({ perTrad
 export function parseLiveLimits(form: LiveLimitsForm): Parsed<LiveLimits> {
   const out = {} as LiveLimits;
   for (const field of LIVE_LIMIT_FIELDS) {
-    const error = rangeError(field, form[field.key]);
-    if (error) return { ok: false, error };
-    out[field.key] = Number(numberText(form[field.key]));
+    const parsed = parseRequiredNumber(field, form[field.key], { normalizeMinus: true });
+    if (!parsed.ok) return parsed;
+    out[field.key] = parsed.value;
   }
   return { ok: true, value: out };
 }
@@ -801,9 +794,9 @@ export const liveExecForm = (exec: Partial<LiveExecSettings> & Pick<LiveExecSett
 export function parseLiveExec(form: LiveExecForm, fields: readonly RangeField<LiveExecNumberKey>[] = LIVE_EXEC_FIELDS): Parsed<LiveExecSettings> {
   const out = { autoSizeByBalance: form.autoSizeByBalance, ...(form.firstLeg !== undefined && { firstLeg: form.firstLeg }) } as LiveExecSettings;
   for (const field of fields) {
-    const error = rangeError(field, form[field.key]);
-    if (error) return { ok: false, error };
-    out[field.key] = Number(numberText(form[field.key]));
+    const parsed = parseRequiredNumber(field, form[field.key], { normalizeMinus: true });
+    if (!parsed.ok) return parsed;
+    out[field.key] = parsed.value;
   }
   return { ok: true, value: out };
 }
@@ -842,9 +835,8 @@ export function partitionLivePairs(candidates: readonly LiveCandidate[], livePai
 export interface LiveSwitchForm { limits: LiveLimitsForm; exec: LiveExecForm }
 export const liveSwitchForm = (settings: Pick<LiveSettings, 'limits'>, exec: LiveExecSettings): LiveSwitchForm =>
   ({ limits: liveLimitsForm(settings.limits), exec: liveExecForm(exec) });
-const formValue = (raw: string): number | string => { const trimmed = numberText(raw), value = Number(trimmed); return trimmed && Number.isFinite(value) ? value : trimmed; };
 const liveFormKey = (form: LiveSwitchForm): string => JSON.stringify([
-  LIVE_LIMIT_FIELDS.map(field => formValue(form.limits[field.key])), LIVE_EXEC_FIELDS.map(field => formValue(form.exec[field.key])), form.exec.autoSizeByBalance, form.exec.firstLeg,
+  LIVE_LIMIT_FIELDS.map(field => normalizeFormValue(form.limits[field.key])), LIVE_EXEC_FIELDS.map(field => normalizeFormValue(form.exec[field.key])), form.exec.autoSizeByBalance, form.exec.firstLeg,
 ]);
 /** 两份表单代表的设置是否相同（配对不计顺序，「100」与「100.0」相同）。 */
 export const sameLiveForm = (a: LiveSwitchForm, b: LiveSwitchForm): boolean => liveFormKey(a) === liveFormKey(b);
@@ -853,7 +845,7 @@ export const sameLiveForm = (a: LiveSwitchForm, b: LiveSwitchForm): boolean => l
  * 或已经和新值一样（保存成功）时跟随；否则保留用户没保存的编辑（LESSONS.md L089），包括保存期间接着改的。
  */
 export const followServerForm = (current: LiveSwitchForm, base: LiveSwitchForm, next: LiveSwitchForm): boolean =>
-  sameLiveForm(current, base) || sameLiveForm(current, next);
+  shouldFollowServerForm(current, base, next, sameLiveForm);
 const CONFIRM_SOURCE_LABEL: Record<string, string> = { ws: 'WS', rest: 'REST', sync: '同步', account: '对账' };
 const SUBMIT_TRANSPORT_LABEL: Record<string, string> = { ws: 'WS发', http: 'HTTP发' };
 export function tradeTelemetrySummary(trade: Pick<LivePosition, 'orders'>): string | null {
@@ -954,12 +946,6 @@ export const firstLegMissRate = (counts: LiveOutcomeCounts): number | null => { 
 export const ORDER_ROLES: readonly { role: LiveOrderRole; label: string }[] = [
   { role: 'openA', label: '开仓第一腿' }, { role: 'openB', label: '开仓第二腿' }, { role: 'closeA', label: '平仓 A 腿' }, { role: 'closeB', label: '平仓 B 腿' }, { role: 'flatten', label: '回补' },
 ];
-/** 分位数（线性插值）；没有样本为 null，单个样本就是它本身。 */
-export function quantile(values: readonly number[], q: number): number | null {
-  if (!values.length) return null;
-  const sorted = [...values].sort((x, y) => x - y), at = (sorted.length - 1) * q, low = Math.floor(at), high = Math.ceil(at);
-  return sorted[low]! + (sorted[high]! - sorted[low]!) * (at - low);
-}
 export interface RoleTelemetry {
   role: LiveOrderRole; label: string; orders: number; filled: number; fillRate: number | null;
   /** 逆向滑点（基点，正值为劣于预期价），null 的不计；samples 是计入的笔数。 */ slipMean: number | null; slipP50: number | null; slipP90: number | null; slipSamples: number;

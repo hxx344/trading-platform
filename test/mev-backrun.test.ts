@@ -265,6 +265,79 @@ test('MEV-Share SSE 流动态更新监听目标 + 反跑处理发出带签名的
   assert.equal(missingResult.disposition, 'unknown');
 });
 
+test('L213/L220 保守分类：HTTP 400 JSON/纯文本返回 already known 与 nonce too low 等不确定错误一律判 unknown', async () => {
+  const targetHash = '0x' + 'cd'.repeat(32);
+  const backrunTxHash = '0x' + '11'.repeat(32);
+  const uncertainHttp400Bodies: Array<{ label: string; body: string; contentType: string }> = [
+    { label: 'JSON error.message already known', body: JSON.stringify({ error: { message: 'already known in pool' } }), contentType: 'application/json' },
+    { label: 'JSON error.message nonce too low', body: JSON.stringify({ error: { message: 'nonce too low: next nonce 5, tx nonce 4' } }), contentType: 'application/json' },
+    { label: 'JSON string error already known', body: JSON.stringify({ error: 'already known' }), contentType: 'application/json' },
+    { label: 'JSON string error nonce too low', body: JSON.stringify({ error: 'nonce too low' }), contentType: 'application/json' },
+    { label: 'JSON message already submitted', body: JSON.stringify({ message: 'bundle already submitted' }), contentType: 'application/json' },
+    { label: 'JSON string error duplicate/busy', body: JSON.stringify({ error: 'duplicate bundle, relay busy' }), contentType: 'application/json' },
+    { label: 'plain text already known', body: 'already known', contentType: 'text/plain' },
+    { label: 'plain text nonce too low', body: 'nonce too low', contentType: 'text/plain' },
+    { label: 'plain text temporary overload rate-limit', body: 'temporary overload: rate-limit exceeded', contentType: 'text/plain' },
+  ];
+
+  for (const item of uncertainHttp400Bodies) {
+    const mevShareRes = await submitMevShareBackrunBundle({
+      relayUrl: 'https://relay.flashbots.net',
+      identityPrivateKey: ID_KEY,
+      targetTxHash: targetHash,
+      backrunRawTx: RAW_TX_A,
+      backrunTxHash,
+      targetBlockNumber: 22_000_010,
+      fetchImpl: async () => new Response(item.body, { status: 400, headers: { 'content-type': item.contentType } }),
+    });
+    assert.equal(mevShareRes.ok, false, item.label);
+    assert.equal(mevShareRes.httpStatus, 400, item.label);
+    assert.equal(mevShareRes.disposition, 'unknown', `MEV-Share ${item.label} 必须保守判 unknown`);
+
+    const builderRes = await submitEthBundle({
+      builderEndpoints: ['https://relay.flashbots.net'],
+      txs: [RAW_TX_A],
+      txHash: backrunTxHash,
+      targetBlockNumber: 22_000_010,
+      identityPrivateKey: ID_KEY,
+      fetchImpl: async () => new Response(item.body, { status: 400, headers: { 'content-type': item.contentType } }),
+    });
+    assert.equal(builderRes.ok, false, item.label);
+    assert.equal(builderRes.outcome, 'unknown', `Builder ${item.label} 必须保守判 unknown`);
+    assert.equal(builderRes.hasUnknownOutcome, true, item.label);
+    assert.equal(builderRes.allDeterministicRejected, false, item.label);
+    assert.equal(builderRes.results[0]?.disposition, 'unknown', `Builder 单路 ${item.label} 必须保守判 unknown`);
+  }
+
+  // 对照：确定性 4xx 签名/参数拒绝仍准确判 rejected
+  for (const body of [JSON.stringify({ error: { message: 'invalid bundle signature' } }), 'invalid signature']) {
+    const mevShareDet = await submitMevShareBackrunBundle({
+      relayUrl: 'https://relay.flashbots.net',
+      identityPrivateKey: ID_KEY,
+      targetTxHash: targetHash,
+      backrunRawTx: RAW_TX_A,
+      backrunTxHash,
+      targetBlockNumber: 22_000_010,
+      fetchImpl: async () => new Response(body, { status: 400 }),
+    });
+    assert.equal(mevShareDet.ok, false);
+    assert.equal(mevShareDet.disposition, 'rejected');
+
+    const builderDet = await submitEthBundle({
+      builderEndpoints: ['https://relay.flashbots.net'],
+      txs: [RAW_TX_A],
+      txHash: backrunTxHash,
+      targetBlockNumber: 22_000_010,
+      identityPrivateKey: ID_KEY,
+      fetchImpl: async () => new Response(body, { status: 400 }),
+    });
+    assert.equal(builderDet.ok, false);
+    assert.equal(builderDet.outcome, 'rejected');
+    assert.equal(builderDet.allDeterministicRejected, true);
+    assert.equal(builderDet.results[0]?.disposition, 'rejected');
+  }
+});
+
 test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时绝不广播或落库', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-mempool-race-'));
   const store = openMevStore(join(dir, MEV_FILE));

@@ -3,14 +3,12 @@
 // it, the endpoints (table, summary, the SSE stream with and without gzip, 404 and 423), the config and the import.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, get, type IncomingMessage, type ServerResponse } from 'node:http';
 import { EventEmitter } from 'node:events';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { setImmediate as settle } from 'node:timers/promises';
-import type { AddressInfo } from 'node:net';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { withTempDir } from './helpers/temp-dir.ts';
 import { PERPETUAL_CLIENT_BACKLOG, acceptsGzip, createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
 import { createPerpetualFeed, PERPETUAL_DISCOVERY_MS } from '../src/monitor/perpetual-feed.ts';
 import type { LoopContext } from '../src/monitor/anthropic.ts';
@@ -271,8 +269,7 @@ function frames(response: IncomingMessage, gzip: boolean) {
   return { received, retry: () => retry };
 }
 
-test('接口：合约表、概要与 SSE（首帧全量带 retry，其后按 baseSequence 增量；gzip 可选）；未配置 404，关闭后 423，开关启停采集器', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-perpetual-'));
+test('接口：合约表、概要与 SSE（首帧全量带 retry，其后按 baseSequence 增量；gzip 可选）；未配置 404，关闭后 423，开关启停采集器', () => withTempDir('tp-perpetual-', async dir => {
   const venues = fakeVenues();
   const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {}, perpetual: {} } }).monitor!;
   const runtime = openMonitor(config, dir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined, perpetualOptions: venues.options });
@@ -283,9 +280,8 @@ test('接口：合约表、概要与 SSE（首帧全量带 retry，其后按 bas
   const server = createExecutorServer({ executor: h.ex, accessToken: 'perpetual-token-0001', views: { monitor: monitorViews(runtime) } });
   const responses: IncomingMessage[] = [];
   try {
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const cookie = ((await fetch(`${url}/login?token=perpetual-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const { base: url } = await listenServer(server);
+    const cookie = await loginCookie(url, 'perpetual-token-0001');
     const call = async (path: string, body?: unknown) => {
       const response = await fetch(url + path, body === undefined ? { headers: { cookie } } : { method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify(body) });
       return { status: response.status, body: await response.json() as Record<string, any> };
@@ -345,24 +341,21 @@ test('接口：合约表、概要与 SSE（首帧全量带 retry，其后按 bas
     for (const response of responses) response.destroy();
     await Promise.all(loops);
     assert.equal(runtime.perpetual!.running(), false, '服务停止时采集器停下');
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose();
     await settleMonitor(runtime); closeMonitor(runtime);
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('接口：未配置合约价差时各读取 404', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-perpetual-none-'));
+test('接口：未配置合约价差时各读取 404', () => withTempDir('tp-perpetual-none-', async dir => {
   const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {} } }).monitor!;
   const runtime = openMonitor(config, dir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined });
   const h = createHarness();
   const server = createExecutorServer({ executor: h.ex, accessToken: 'perpetual-token-0002', views: { monitor: monitorViews(runtime) } });
   try {
     assert.equal(runtime.perpetual, null);
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const cookie = ((await fetch(`${url}/login?token=perpetual-token-0002`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const { base: url } = await listenServer(server);
+    const cookie = await loginCookie(url, 'perpetual-token-0002');
     for (const path of ['quote', 'summary', 'stream', 'alerts', 'crossex-settings', 'opportunities-v2', 'diagnostics']) {
       const response = await fetch(`${url}/api/monitor/perpetual/${path}`, { headers: { cookie } });
       assert.deepEqual([response.status, ((await response.json()) as { message: string }).message], [404, '本服务没有配置合约价差行情监控'], path);
@@ -370,11 +363,10 @@ test('接口：未配置合约价差时各读取 404', async () => {
     const control = await fetch(`${url}/api/monitor/perpetual/control`, { method: 'POST', headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false, revision: 0 }) });
     assert.equal(control.status, 404);
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose(); runtime.store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
 test('配置与导入：perpetual 不带设置；--check-config 摘要；从工作台导入补上 perpetual，已有的保留', () => {
   assert.deepEqual(parseMonitorConfig({ perpetual: {} }), { perpetual: {} });
@@ -433,8 +425,7 @@ test('SSE：先到的与中途加入的读者都能按工作台规则拼回服�
   const responses: IncomingMessage[] = [];
   const open = (url: string) => new Promise<IncomingMessage>((resolve, reject) => { get(url, response => { responses.push(response); resolve(response); }).on('error', reject); });
   try {
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    const url = `${(await listenServer(server)).base}/`;
     perpetual.start();
     await until(() => venues.live('alpha').length === 1 && venues.live('beta').length === 1, '连上');
     const first = frames(await open(url), false);
@@ -457,7 +448,7 @@ test('SSE：先到的与中途加入的读者都能按工作台规则拼回服�
   } finally {
     for (const response of responses) response.destroy();
     perpetual.stop();
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
   }
 });
 

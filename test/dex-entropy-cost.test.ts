@@ -2,9 +2,8 @@
 // 覆盖：解析校验、负手续费、非 USDC 隔离、满页二分与有界上限（L093）、坏行不推游标、HYPE 历史价回填、cloid 关联、账户隔离与脱敏（D4）、并发与路由。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { withTempDir } from './helpers/temp-dir.ts';
 import { ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyTier3Fee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
@@ -46,9 +45,20 @@ test('解析器：过滤非 io 标的、支持负手续费、坏行计入 invali
   assert.deepEqual([parsed.fills[0]!.tid, parsed.fills[0]!.feeUsd, parsed.fills[0]!.builderFeeUsd], [10, -0.002, 0]);
 });
 
-test('采集、去重、关联 cloid、历史 HYPE K 线回填、非 USDC 隔离与隐私保护', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-cost-'));
+const withStore = <T>(prefix: string, fn: (store: ReturnType<typeof openVarLighterStore>, dir: string) => T): T => withTempDir(prefix, dir => {
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  let asyncResult = false;
+  try {
+    const result = fn(store, dir);
+    if (result && typeof (result as { then?: unknown }).then === 'function') {
+      asyncResult = true;
+      return Promise.resolve(result).finally(() => store.close()) as T;
+    }
+    return result;
+  } finally { if (!asyncResult) store.close(); }
+});
+
+test('采集、去重、关联 cloid、历史 HYPE K 线回填、非 USDC 隔离与隐私保护', () => withStore('tp-entropy-cost-', async store => {
   let clock = T0;
   let currentAddress: string | null = ADDR_A;
   const requests: { type: string; body: Record<string, unknown> }[] = [];
@@ -123,12 +133,10 @@ test('采集、去重、关联 cloid、历史 HYPE K 线回填、非 USDC 隔离
     const unconfigured = collector.view();
     assert.equal(unconfigured.configured, false);
     assert.equal((await collector.sync(false)).configured, false);
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally {}
+}));
 
-test('L093 分页满页拆分、请求上限游标安全与坏行不推游标，报错脱敏', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-l093-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+test('L093 分页满页拆分、请求上限游标安全与坏行不推游标，报错脱敏', () => withStore('tp-entropy-l093-', async store => {
   let clock = T0;
   const logs: string[] = [];
   let mode: 'split' | 'overflow' | 'invalid' | 'error' = 'split';
@@ -187,11 +195,10 @@ test('L093 分页满页拆分、请求上限游标安全与坏行不推游标，
     assert.equal(resErr.ok, false);
     assert.doesNotMatch(resErr.error ?? '', new RegExp(ADDR_A.slice(2), 'i'));
     assert.doesNotMatch(logs.join('\n'), new RegExp(ADDR_A.slice(2), 'i'));
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally {}
+}));
 
-test('host 路由与参数校验：GET entropy-cost / POST entropy-cost/sync', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-host-'));
+test('host 路由与参数校验：GET entropy-cost / POST entropy-cost/sync', () => withTempDir('tp-entropy-host-', async dir => {
   const holder = openVarLighter(dir, {
     fetchImpl: (async (_url: unknown, init?: RequestInit) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { type?: string } : {};
@@ -219,12 +226,10 @@ test('host 路由与参数校验：GET entropy-cost / POST entropy-cost/sync', a
     assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['from', String(T0)], ['to', '10']] })).status, 400);
     assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['account', 'entropy_scalp']] })).status, 200);
     assert.equal((await forward.page({ method: 'GET', path: 'entropy-cost', query: [['account', 'other']] })).status, 400);
-  } finally { holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally { holder.engine?.close(); }
+}));
 
-test('P1/P2/P3 修复回归：手动限时返回 pending、跨轮满页二分推进、局部失败不覆盖费率快照、大小写 cloid 与空假设回退目录费率', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-fix-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+test('P1/P2/P3 修复回归：手动限时返回 pending、跨轮满页二分推进、局部失败不覆盖费率快照、大小写 cloid 与空假设回退目录费率', () => withStore('tp-entropy-fix-', async store => {
   let clock = T0;
   let scenario: 'dense-split' | 'slow-manual' | 'fees-fail' | 'hype-missing' | 'backfill-hype' = 'dense-split';
   let assumed: number | null = null;
@@ -337,12 +342,10 @@ test('P1/P2/P3 修复回归：手动限时返回 pending、跨轮满页二分推
     assert.deepEqual([manualRes.ok, manualRes.pending, manualRes.added], [true, true, 0]);
     await collector.idle();
     assert.equal(collector.view(0, T0 + 200_000, 50).summary.fills, 6);
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally {}
+}));
 
-test('P1/P2 终轮回归：cursorMs > 0 跨重叠窗多轮满页推进，以及停服中止与后台抛错保护', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-cursor-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+test('P1/P2 终轮回归：cursorMs > 0 跨重叠窗多轮满页推进，以及停服中止与后台抛错保护', () => withStore('tp-entropy-cursor-', async store => {
   const hash = accountHashOf(ADDR_A);
   const c = T0;
   let clock = T0 + 48 * 3_600_000; // 48 小时后做增量拉取
@@ -421,13 +424,10 @@ test('P1/P2 终轮回归：cursorMs > 0 跨重叠窗多轮满页推进，以及�
     const beforeAbort = fetchCalls;
     const afterAbort = await safeCollector.sync(false);
     assert.deepEqual([afterAbort.ok, afterAbort.error, fetchCalls], [false, '服务正在停止', beforeAbort]);
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally {}
+}));
 
-test('多账户隔离与汇总：entropy 与 entropy_scalp 各自采集、按账户筛选，误配同地址时汇总不去重不双算', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-multi-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  try {
+test('多账户隔离与汇总：entropy 与 entropy_scalp 各自采集、按账户筛选，误配同地址时汇总不去重不双算', () => withStore('tp-entropy-multi-', async store => {
     let map: Partial<Record<'entropy' | 'entropy_scalp', string>> = { entropy: ADDR_A, entropy_scalp: ADDR_B };
     const collector = createEntropyCostCollector({
       store,
@@ -474,13 +474,9 @@ test('多账户隔离与汇总：entropy 与 entropy_scalp 各自采集、按账
     map = { entropy: ADDR_A, entropy_scalp: ADDR_A };
     const dedupView = collector.view(0, T0, 50, 'all');
     assert.equal(dedupView.summary.fills, 1);
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
-test('entropyFirstFillTimes：同一自编号取最早一条成交，限行数时留下最新的自编号，排除没有自编号的行与别的账户', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-first-fill-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  try {
+test('entropyFirstFillTimes：同一自编号取最早一条成交，限行数时留下最新的自编号，排除没有自编号的行与别的账户', () => withStore('tp-entropy-first-fill-', store => {
     const hashA = accountHashOf(ADDR_A);
     const hashB = accountHashOf(ADDR_B);
     const row = (accountHash: string, tid: number, cloid: string | null, time: number) => ({
@@ -504,11 +500,7 @@ test('entropyFirstFillTimes：同一自编号取最早一条成交，限行数�
     assert.deepEqual(store.entropyFirstFillTimes(hashA, T0 - 1_000, 100).map(item => item.cloid), ['0xcc', '0xbb', '0xaa'], '起点之前的成交不取');
     assert.deepEqual(rows(hashB, 0, 100), [{ cloid: '0xee', time: T0 - 250 }]);
     assert.deepEqual(store.entropyFirstFillTimes(accountHashOf(`0x${'9'.repeat(40)}`), 0, 100), []);
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
 test('Entropy T3 自返 80% + 推荐人 T4 全返 50%（合计 130%）：快照/目录/非 Growth 拆算、上限钳位与负 Maker 返佣不倒算', async () => {
   const snap0 = { userCrossRate: 0.00045, referralDiscount: 0.04, stakingDiscount: 0 };
@@ -546,9 +538,7 @@ test('Entropy T3 自返 80% + 推荐人 T4 全返 50%（合计 130%）：快照/
   assert.ok(Math.abs(nanDisc.netFeeBps - (-0.27)) < 1e-12);
 
   // 成本汇总：负 Maker 返佣与非 USDC 计费不倒算返佣，并输出自返/推荐拆项
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-t3-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  try {
+  await withStore('tp-entropy-t3-', async store => {
     const collector = createEntropyCostCollector({
       store,
       fetchImpl: (async (_u: unknown, init?: RequestInit) => {
@@ -585,16 +575,10 @@ test('Entropy T3 自返 80% + 推荐人 T4 全返 50%（合计 130%）：快照/
     assert.ok(expectedNet < 0, '130% 返佣下净手续费为负（净返佣收入）');
     assert.ok(Math.abs((v.summary.expectedTier3NetFeeUsd ?? 0) - expectedNet) < 1e-12);
     assert.ok(Math.abs((v.summary.expectedTier3NetFeeBps ?? 0) - (expectedNet / 200) * 10_000) < 1e-10);
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
-test('entropy-cost view() 缓存：按 (hash, from, to, fillVersion) 复用、滑窗推移复用、回填 HYPE 价即时失效与 assumedFeeBps 分离', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-cost-cache-'));
-  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  try {
+test('entropy-cost view() 缓存：按 (hash, from, to, fillVersion) 复用、滑窗推移复用、回填 HYPE 价即时失效与 assumedFeeBps 分离', t => withStore('tp-entropy-cost-cache-', async (store, dir) => {
     let clock = T0;
     let assumed: number | null = null;
     let sendMissingHype = true;
@@ -743,8 +727,4 @@ test('entropy-cost view() 缓存：按 (hash, from, to, fillVersion) 复用、�
     const vExt = collector.view(undefined, undefined, 50, 'entropy');
     assert.equal(fillsSpy.mock.callCount(), 6, '跨连接写入后 PRAGMA data_version 变化须立即失效缓存');
     assert.equal(vExt.summary.fills, 3);
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));

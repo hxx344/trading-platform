@@ -3,10 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, globSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as requestHttp } from 'node:http';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +20,8 @@ import { createDexServer } from '../src/dex/server.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { createHarness } from './harness.ts';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const socketIn = (dir: string, name: string) => process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-${name}` : path.join(dir, `${name}.sock`);
@@ -29,11 +30,11 @@ const silent = (): SocketLike => { const s: SocketLike = { readyState: 0, onopen
 const offline = { fetchImpl: (async () => { throw new Error('offline'); }) as unknown as typeof fetch, connect: silent };
 
 test('DEX 只接受序号更大的 token 推送，超过租约后不再持有 token', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-token-'));
+  const dir = makeTempDir('dex-token-');
   let clock = 1_000_000;
   const dex = startDex({ socket: socketIn(dir, 'dex'), stateDir: dir, build: 'test', options: offline, log: () => {}, now: () => clock });
   const client = createDexClient(socketIn(dir, 'dex'));
-  t.after(async () => { client.close(); await dex.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await dex.stop(); removeTempDir(dir); });
   await dex.ready;
   const first = { seq: 5, token: 'a', problem: '' };
   assert.equal((await client.pushToken(first)).token, tokenDigest(first));
@@ -48,8 +49,7 @@ test('DEX 只接受序号更大的 token 推送，超过租约后不再持有 to
 });
 
 test('DEX 只报告 24 小时以内的崩溃记录', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-crash-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('dex-crash-', t);
   const at = 2_000_000_000_000;
   writeFileSync(path.join(dir, CRASH_FILE), JSON.stringify({ at, process: 'DEX 价差服务', kind: 'uncaughtException', message: 'boom', stack: '' }));
   for (const [clock, expected] of [[at + DEX_CRASH_REPORT_MS, true], [at + DEX_CRASH_REPORT_MS + 1, false]] as const) {
@@ -61,8 +61,7 @@ test('DEX 只报告 24 小时以内的崩溃记录', async t => {
 });
 
 test('执行面每轮推 token：status 读失败时照推，确知版本不兼容时停推', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-tick-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('dex-tick-', t);
   const pushes: DexTokenPush[] = [];
   let status: () => Promise<DexStatus> = async () => { throw new Error('timeout'); };
   const fake = {
@@ -87,10 +86,10 @@ test('执行面每轮推 token：status 读失败时照推，确知版本不兼�
 });
 
 test('执行面转发：DEX 正常时原样返回，停了以后读与写都是 503', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-forward-'));
+  const dir = makeTempDir('dex-forward-');
   const dex = startDex({ socket: socketIn(dir, 'dex'), stateDir: dir, build: 'test', options: offline, log: () => {} });
   const client = createDexClient(socketIn(dir, 'dex'));
-  t.after(async () => { client.close(); await dex.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await dex.stop(); removeTempDir(dir); });
   await dex.ready;
   assert.equal((await client.page({ method: 'GET', path: 'state', query: [] })).status, 200);
   assert.equal((await client.page({ method: 'GET', path: 'nothing', query: [] })).status, 404);
@@ -105,12 +104,12 @@ test('执行面转发：DEX 正常时原样返回，停了以后读与写都是 
 });
 
 test('POST 发出后应答丢失：写操作结果未知，回测返回 504，读返回 503', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-lost-'));
+  const dir = makeTempDir('dex-lost-');
   const socket = socketIn(dir, 'lost');
   const server = createServer(connection => connection.once('data', () => connection.destroy()));
   await new Promise<void>(resolve => server.listen(socket, resolve));
   const client = createDexClient(socket);
-  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); removeTempDir(dir); });
   await assert.rejects(client.page({ method: 'POST', path: 'settings', query: [], body: {} }), DexOutcomeUnknown);
   assert.equal((await client.page({ method: 'POST', path: 'backtest', query: [], body: {} })).status, 504);
   assert.equal((await client.page({ method: 'GET', path: 'state', query: [] })).status, 503);
@@ -126,7 +125,7 @@ test('POST 发出后应答丢失：写操作结果未知，回测返回 504，�
 });
 
 test('旧 DEX 的裸异常和不完整应答不能代替写入结果，确认的拒绝保留', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bad-reply-'));
+  const dir = makeTempDir('dex-bad-reply-');
   const socket = socketIn(dir, 'reply');
   let status = 200, answer: unknown = null;
   const server = createHttpServer((req, res) => {
@@ -135,7 +134,7 @@ test('旧 DEX 的裸异常和不完整应答不能代替写入结果，确认的
   });
   await new Promise<void>(resolve => server.listen(socket, resolve));
   const client = createDexClient(socket);
-  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await closeServer(server); removeTempDir(dir); });
   const post = { method: 'POST', path: 'order-bench/start', query: [], body: {} } as const;
   const write = () => client.page({ ...post, query: [] });
   for (const reply of [
@@ -200,8 +199,7 @@ function importFrom(input: string, dir: string, stamp: string): string {
 }
 
 test('库复制：核对行数，原有库改名为备份并只留最近几份，篡改的输入被拒绝', { skip: process.platform === 'win32' }, t => {
-  const base = mkdtempSync(path.join(tmpdir(), 'dex-move-'));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const base = makeTempDir('dex-move-', t);
   const [from, to, work, empty] = ['from', 'to', 'work', 'empty'].map(name => path.join(base, name));
   for (const dir of [from, to, work, empty]) mkdirSync(dir);
   makeDb(from, 25);
@@ -227,8 +225,7 @@ test('库复制：核对行数，原有库改名为备份并只留最近几份�
 });
 
 test('库复制：还有连接持有写锁时拒绝导出，不等待', { skip: process.platform === 'win32' }, t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-lock-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('dex-lock-', t);
   makeDb(dir, 3);
   const holder = new DatabaseSync(path.join(dir, DB_FILE));
   holder.exec('BEGIN IMMEDIATE');
@@ -240,8 +237,7 @@ test('库复制：还有连接持有写锁时拒绝导出，不等待', { skip: 
 });
 
 test('库复制：收到的库含触发器或视图时拒绝，目标处的库还被占用时拒绝', { skip: process.platform === 'win32' }, t => {
-  const base = mkdtempSync(path.join(tmpdir(), 'dex-harden-'));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const base = makeTempDir('dex-harden-', t);
   const [from, to, work] = ['from', 'to', 'work'].map(name => path.join(base, name));
   for (const dir of [from, to, work]) mkdirSync(dir);
   makeDb(from, 3);
@@ -270,22 +266,21 @@ test('执行面代码不导入 src/varlighter（含动态导入），只有 DEX 
 });
 
 test('执行面 http：写请求发到 DEX 后应答丢失时断开页面连接，不回 503；读请求回 503', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-http-'));
+  const dir = makeTempDir('dex-http-');
   const socket = socketIn(dir, 'lost');
   const dex = createServer(connection => connection.once('data', () => connection.destroy()));
   await new Promise<void>(resolve => dex.listen(socket, resolve));
   const client = createDexClient(socket);
   const h = createHarness();
   const server = createExecutorServer({ executor: h.ex, accessToken: 'dex-http-access-01', session: 'dex-http-session-01', log: () => {}, views: { varlighter: { page: request => client.page(request) } } });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { base } = await listenServer(server);
   const stderr = process.stderr.write.bind(process.stderr);
   t.after(async () => {
     process.stderr.write = stderr;
-    client.close(); await new Promise(resolve => server.close(resolve)); await new Promise(resolve => dex.close(resolve));
-    h.dispose(); rmSync(dir, { recursive: true, force: true });
+    client.close(); await closeServer(server); await new Promise(resolve => dex.close(resolve));
+    h.dispose(); removeTempDir(dir);
   });
-  const cookie = ((await fetch(`${base}/login?token=dex-http-access-01`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const cookie = await loginCookie(base, 'dex-http-access-01');
   const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
   let logged = '';
   process.stderr.write = ((chunk: string | Uint8Array) => { logged += String(chunk); return true; }) as typeof process.stderr.write;
@@ -298,7 +293,7 @@ test('执行面 http：写请求发到 DEX 后应答丢失时断开页面连接�
 });
 
 test('执行面 HTTP 测速启动只在未派发时证明原号可释放', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-http-bench-'));
+  const dir = makeTempDir('dex-http-bench-');
   const socket = socketIn(dir, 'bench');
   const client = createDexClient(socket);
   const h = createHarness();
@@ -318,15 +313,14 @@ test('执行面 HTTP 测速启动只在未派发时证明原号可释放', async
   });
   t.after(async () => {
     client.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer(server);
     if (dex.server.listening) await new Promise<void>(resolve => { dex.server.once('close', resolve); dex.close(); });
     else dex.close();
     h.dispose();
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const cookie = ((await fetch(`${base}/login?token=dex-bench-http-access`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const { base } = await listenServer(server);
+  const cookie = await loginCookie(base, 'dex-bench-http-access');
   const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
   const post = (requestId: string) => fetch(`${base}/api/varlighter/order-bench/start`, { method: 'POST', headers, body: JSON.stringify({ requestId }) });
   const beforeDispatch = await post(notSentId);
@@ -352,11 +346,11 @@ test('执行面 HTTP 测速启动只在未派发时证明原号可释放', async
 });
 
 test('DEX 只读场所账户接口：页面凭据优先于 keys.env，不含私钥，拒绝未知字段与旧版 404', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-accounts-ipc-'));
+  const dir = makeTempDir('dex-accounts-ipc-');
   const envState = { accounts: { lighter: { accountIndex: 11 }, rh: { accountIndex: 22 } }, problem: null };
   const dex = startDex({ socket: socketIn(dir, 'dex'), stateDir: dir, build: 'test', options: { ...offline, accounts: () => envState }, log: () => {} });
   const client = createDexClient(socketIn(dir, 'dex'));
-  t.after(async () => { client.close(); await dex.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await dex.stop(); removeTempDir(dir); });
   await dex.ready;
 
   assert.deepEqual(await client.accounts(), { accounts: { lighter: { accountIndex: 11 }, rh: { accountIndex: 22 } }, problem: null });
@@ -395,7 +389,7 @@ test('DEX 只读场所账户接口：页面凭据优先于 keys.env，不含私�
 });
 
 test('DEX IPC page 透传 noFetch 且拒绝非布尔 noFetch', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-nofetch-ipc-'));
+  const dir = makeTempDir('dex-nofetch-ipc-');
   let seen: DexPageRequest | null = null;
   const { createDexServer } = await import('../src/dex/server.ts');
   const srv = createDexServer({
@@ -407,7 +401,7 @@ test('DEX IPC page 透传 noFetch 且拒绝非布尔 noFetch', async t => {
   const sock = socketIn(dir, 'custom');
   await new Promise<void>(resolve => srv.server.listen(sock, resolve));
   const client = createDexClient(sock);
-  t.after(async () => { client.close(); srv.close(); await new Promise(resolve => srv.server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); srv.close(); await closeServer(srv.server); removeTempDir(dir); });
 
   assert.equal((await client.page({ method: 'GET', path: 'lead', query: [['compact', '0']], noFetch: true })).status, 200);
   assert.equal(seen!.noFetch, true);
@@ -418,9 +412,9 @@ test('DEX IPC page 透传 noFetch 且拒绝非布尔 noFetch', async t => {
 });
 
 test('startDex().stop() 幂等复用同一次停服承诺并在完成后释放数据库与监听', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-stop-idempotent-'));
+  const dir = makeTempDir('dex-stop-idempotent-');
   const dex = startDex({ socket: socketIn(dir, 'dex'), stateDir: dir, build: 'test', options: offline, log: () => {} });
-  t.after(async () => { await dex.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await dex.stop(); removeTempDir(dir); });
   await dex.ready;
   const first = dex.stop();
   const second = dex.stop();
@@ -436,7 +430,7 @@ test('startDex().stop() 幂等复用同一次停服承诺并在完成后释放�
 });
 
 test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTERM 迅速退出且不损库，监听失败也迅速返回 1', { skip: process.platform === 'win32' }, async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-market-sigterm-'));
+  const dir = makeTempDir('dex-market-sigterm-');
   const sockets = new Set<Socket>();
   const blackhole = createServer(socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
   blackhole.listen(0, '127.0.0.1');
@@ -445,7 +439,7 @@ test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTE
   t.after(async () => {
     for (const socket of sockets) socket.destroy();
     blackhole.close();
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
   const preload = 'data:text/javascript,' + encodeURIComponent(
     `const OrigFetch = globalThis.fetch;`

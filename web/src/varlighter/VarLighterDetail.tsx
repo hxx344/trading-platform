@@ -3,12 +3,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, CircleAlert, LoaderCircle, Play, Save } from 'lucide-react';
 import { api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
-import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveTradeView } from '../../../src/varlighter/views.ts';
 import type { BacktestView, ScalpView, StateView, SymbolView } from '../../../src/varlighter/views.ts';
-import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, stampText, useWrite } from './parts.tsx';
+import { Badge, EquityChart, Metric, SpreadChart, SpreadLegend, stampMsText, stampText, useGuardedWrite, useWrite } from './parts.tsx';
 import {
   ALL_DIRECTIONS, AUTO_FIELDS, BACKTEST_HOURS, IDENTITY_LABELS, REASON_LABELS, REGIME_LABELS, reasonLabel, SYMBOL_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VAR_QUOTE_LABELS, age, autoBody, autoFormPatch, backtestBody, bps,
   chartRows, directionLabel, duration, fundingAnnual, isLegacyUnlinked, isVarPair, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, price, settingsBody, signal, signedUsd, symbolForm, symbolRequest, tone, usd, varLighterHref, venueLabel, venueShort, pairLabel, type PairStrategyMode, type SymbolForm,
@@ -93,14 +92,11 @@ function StatsPanel({ data }: { data: SymbolView }) {
 }
 
 function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateView; onChanged: () => Promise<void> }) {
-  const dialog = useDialogGuard();
   const [form, setForm] = useState<SymbolForm>(() => symbolForm(data.params));
   const [loadedFor, setLoadedFor] = useState(data.key);
   const [btHours, setBtHours] = useState(168);
   const [result, setResult] = useState<BacktestView | null>(null);
-  const write = useWrite(), clearMessage = write.clear;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
+  const write = useGuardedWrite(), clearMessage = write.clear;
   const viewRef = useRef(view);
   viewRef.current = view;
   const stateRow = view.rows.find(item => item.key === data.key);
@@ -127,39 +123,29 @@ function ParamsPanel({ data, view, onChanged }: { data: SymbolView; view: StateV
     enabled: enabledNow,
     arb: stateRow?.arb,
   }, view.trading.pairs);
-  const changeMode = async (targetMode: PairStrategyMode) => {
-    if (writeBusyRef.current !== null || (targetMode === currentMode && !(legacyUnlinked && targetMode !== 'off'))) return;
-    if (data.identity === 'mismatch' && targetMode !== 'off') return;
-    if (varPair && targetMode === 'adaptive') return;
+  const changeMode = (targetMode: PairStrategyMode) => {
+    if (write.busyRef.current !== null || (targetMode === currentMode && !(legacyUnlinked && targetMode !== 'off'))) return;
+    if ((data.identity === 'mismatch' && targetMode !== 'off') || (varPair && targetMode === 'adaptive')) return;
     const label = `${data.symbol}（${venueShort(data.a.venue)}↔${venueShort(data.b.venue)}）`;
-    const baseRevision = viewRef.current.settings.revision;
-    const liveOnBefore = viewRef.current.trading.on;
+    const baseRevision = viewRef.current.settings.revision, liveOnBefore = viewRef.current.trading.on;
     const confirmOpts = pairModeConfirmOptions({
-      label,
-      targetMode,
-      currentMode,
-      varPair,
-      identity: data.identity,
-      eligible: data.eligible,
-      liveOn: liveOnBefore,
-      wasInLive: viewRef.current.trading.pairs.includes(data.key),
+      label, targetMode, currentMode, varPair,
+      identity: data.identity, eligible: data.eligible, liveOn: liveOnBefore, wasInLive: viewRef.current.trading.pairs.includes(data.key),
     });
-    if (confirmOpts) {
-      const ok = await dialog.confirm(confirmOpts.message, {
-        title: confirmOpts.title,
-        confirmLabel: confirmOpts.confirmLabel,
-        tone: confirmOpts.tone,
-      });
-      if (!ok || !dialog.isAlive() || writeBusyRef.current !== null) return;
-      if (viewRef.current.trading.on !== liveOnBefore) {
-        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
-        return;
-      }
-    }
-    void write.run('mode', async () => {
-      await dexCommand('pair-mode', pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
-      await onChanged().catch(() => {});
-    }, () => targetMode === 'off' ? `${label} 已停用` : `${label} 模式已切换`);
+    void write.confirmAndRun({
+      key: 'mode',
+      confirm: confirmOpts ? { message: confirmOpts.message, title: confirmOpts.title, confirmLabel: confirmOpts.confirmLabel, tone: confirmOpts.tone } : undefined,
+      afterConfirm: () => {
+        if (viewRef.current.trading.on === liveOnBefore) return true;
+        void write.dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return false;
+      },
+      send: async () => {
+        await dexCommand('pair-mode', pairModeBody(data.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
+        await onChanged().catch(() => {});
+      },
+      done: () => targetMode === 'off' ? `${label} 已停用` : `${label} 模式已切换`,
+    });
   };
   const save = () => {
     const snapSettings = viewRef.current.settings;

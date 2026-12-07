@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import { dexHttp, dexTradeRequestReader } from '../src/dex/http.ts';
@@ -32,7 +31,7 @@ const socketIn = (dir: string, name: string) => process.platform === 'win32'
 const offline = { fetchImpl: (async () => { throw new Error('不接外网'); }) as typeof fetch, connect: () => { throw new Error('不接外网'); } };
 
 test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知，写后按号核对且重启不重做', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-trade-'));
+  const dir = makeTempDir('tp-dex-trade-');
   const socket = socketIn(dir, 'dex');
   const h = createHarness();
   const client = createDexClient(socket);
@@ -65,17 +64,15 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
   let server = executorHttp();
   const stopExecutor = async () => {
     server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await closeServer(server);
   };
   t.after(async () => {
     client.close(); await stopExecutor();
-    await finishDex(); h.dispose(); rmSync(dir, { recursive: true, force: true });
+    await finishDex(); h.dispose(); removeTempDir(dir);
   });
   await new Promise<void>(resolve => dex.server.listen(socket, resolve));
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const executorPort = (server.address() as AddressInfo).port;
-  const base = `http://127.0.0.1:${executorPort}`;
-  const login = async () => (await fetch(`${base}/login?token=test-dex-access-only`, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+  const { port: executorPort, base } = await listenServer(server);
+  const login = () => loginCookie(base, 'test-dex-access-only');
   const cookie = await login(), other = await login();
   const write = (path: string, body: unknown, identity = cookie, csrf = true) => fetch(base + path, { method: 'POST',
     headers: { connection: 'close', cookie: identity, 'content-type': 'application/json', ...(csrf ? { 'x-pa-executor': '1' } : {}) }, body: JSON.stringify(body) });
@@ -244,12 +241,12 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
 });
 
 test('新版执行面遇到旧 DEX 时不会调度旧 page handler，旧路径仍可用', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-old-'));
+  const dir = makeTempDir('tp-dex-old-');
   const socket = socketIn(dir, 'old');
   let legacyWrites = 0;
   const legacy = createDexServer({ async page() { legacyWrites++; return { status: 200, body: { ok: true } }; }, token() { return false; }, tokenDigest() { return null; }, crash() { return null; } }, 'old');
   const client = createDexClient(socket);
-  t.after(async () => { client.close(); const closed = once(legacy.server, 'close'); legacy.close(); await closed; rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); const closed = once(legacy.server, 'close'); legacy.close(); await closed; removeTempDir(dir); });
   await new Promise<void>(resolve => legacy.server.listen(socket, resolve));
   const tradeSubject = 's'.repeat(43), requestId = commandId('live-resume', {}), path = `${DEX_COMMAND_PATH}live-resume`;
   assert.deepEqual(await client.page({ method: 'POST', path, query: [], tradeSubject, body: { requestId, input: {} } }), {
@@ -270,10 +267,10 @@ test('新版执行面遇到旧 DEX 时不会调度旧 page handler，旧路径�
 });
 
 test('并发原号在异步业务检查期间只领取一次；受理事务失败时业务写回滚，重开库后保留未知', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-durable-'));
+  const dir = makeTempDir('tp-dex-durable-');
   const file = join(dir, VARLIGHTER_FILE);
   let store = openVarLighterStore(file);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const subject = 's'.repeat(43), input = { id: 'position-A', confirm: 'DISMISS' };
   const requestId = commandId('live-dismiss', input);
   const journal = createDexCommandStore(store, () => 10);
@@ -321,9 +318,9 @@ test('并发原号在异步业务检查期间只领取一次；受理事务失�
 });
 
 for (const fault of ['回执读取失败', '受理时间损坏'] as const) test(`${fault}时，已用编号仍拒绝跨会话、异操作和异内容，空闲编号仍可停发`, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-command-identity-')), file = join(dir, VARLIGHTER_FILE);
+  const dir = makeTempDir('tp-dex-command-identity-'), file = join(dir, VARLIGHTER_FILE);
   let store = openVarLighterStore(file);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const original = 'a'.repeat(43), other = 'b'.repeat(43);
   const beforeStop = { runId: 'ob-original' }, current = { runId: 'ob-current' };
   const usedId = commandId('order-bench-stop', beforeStop), newId = commandId('order-bench-stop', current);
@@ -386,9 +383,9 @@ for (const fault of ['回执读取失败', '受理时间损坏'] as const) test(
 });
 
 test('编号身份整体不可读时保留进程已知冲突，暂查不到归属的编号不执行停发', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-command-unavailable-'));
+  const dir = makeTempDir('tp-dex-command-unavailable-');
   const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const original = 'a'.repeat(43), other = 'b'.repeat(43);
   let offline = false, executions = 0;
   const create = () => createDexCommandStore({ ...store,
@@ -428,9 +425,9 @@ test('编号身份整体不可读时保留进程已知冲突，暂查不到归�
 });
 
 test('纯停发的原号在两处编号写入失败并重开库后仍无法启动测速或启用同一策略', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-stop-scope-')), file = join(dir, VARLIGHTER_FILE);
+  const dir = makeTempDir('tp-dex-stop-scope-'), file = join(dir, VARLIGHTER_FILE);
   let store = openVarLighterStore(file);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const faultConnection = new DatabaseSync(file);
   try {
     faultConnection.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v1:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
@@ -464,7 +461,7 @@ test('纯停发的原号在两处编号写入失败并重开库后仍无法启�
 });
 
 test('纯停发两处失写并重启后，原编号仍只绑定同一配对及提交的设置版本', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-dex-stop-intent-')), file = join(dir, VARLIGHTER_FILE);
+  const dir = makeTempDir('tp-dex-stop-intent-'), file = join(dir, VARLIGHTER_FILE);
   const firstPair = 'xyz:NVDA|entropy:NVDA', nextPair = 'xyz:TSLA|entropy:TSLA';
   const seeded = openVarLighterStore(file);
   seeded.setState(SETTINGS_KEY, {
@@ -478,7 +475,7 @@ test('纯停发两处失写并重启后，原编号仍只绑定同一配对及�
   const fault = new DatabaseSync(file);
   let dex = createVarLighterModule('dex', dir, offline, () => {}, Date.now);
   const stop = () => dex.run({ stopped: () => true, pause: async () => {} });
-  t.after(async () => { await stop(); fault.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await stop(); fault.close(); removeTempDir(dir); });
   fault.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v1:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
 
   const operation = 'pair-mode', tradeSubject = 's'.repeat(43);

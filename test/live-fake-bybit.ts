@@ -1,25 +1,19 @@
 // Stateful Bybit stand-in shared by the connector tests and the executor end-to-end test. No network is used.
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { VenueError, type OrderRequest, type StrategyRequest } from '../src/connector.ts';
+import type { OrderRequest, StrategyRequest } from '../src/connector.ts';
 import type { AccountBinding } from '../src/contracts.ts';
+import { FakeVenueBase, NOW, json, kind, makeOrder, send, signal, type Row } from './helpers/fake-venue.ts';
 
-export const KEY = 'test-key', SECRET = 'test-secret', NOW = 1_800_000_000_000;
+export { NOW, json, kind, send, signal, type Row };
+export const KEY = 'test-key', SECRET = 'test-secret';
 export const STRATEGY_A = '3f1c2a9e-6b7d-4c58-9a0e-1d2b3c4d5e6f';
-export type Row = Record<string, unknown>;
 export interface Call { method: string; path: string; params: URLSearchParams; body: Row | null; apiKey: string | null }
-// BigInt values are written as bare JSON numbers, like the venue's 64-bit ids.
-export const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body, (_key, value) => typeof value === 'bigint' ? `__big${value}__` : value).replace(/"__big(\d+)__"/g, '$1'), { status, headers: { 'content-type': 'application/json' } });
 export const ok = (result: unknown): Response => json({ retCode: 0, retMsg: 'OK', result, retExtInfo: {}, time: NOW });
 export const fail = (retCode: number, retMsg = 'refused', status = 200): Response => json({ retCode, retMsg, result: {}, retExtInfo: {}, time: NOW }, status);
 export const binding = (overrides: Partial<AccountBinding> = {}): AccountBinding => ({ venue: 'bybit', environment: 'mainnet', accountId: '9007199254740993', accountMode: 'unified', credentialVersion: 1, ...overrides });
-export const order = (overrides: Partial<OrderRequest> = {}): OrderRequest => ({
-  clientOrderId: 'pa1-0123456789abcdef01234567-0', symbol: 'CLUSDT', side: 'buy', positionSide: 'long', quantity: '2', type: 'limit', limitPrice: '70.5', timeInForce: 'ioc', reduceOnly: false, ...overrides,
-});
+export const order = (overrides: Partial<OrderRequest> = {}): OrderRequest => makeOrder(overrides);
 export const chase = (overrides: Partial<StrategyRequest> = {}): StrategyRequest => ({ symbol: 'CLUSDT', side: 'buy', positionSide: 'long', quantity: '2', maxChasePrice: '71', reduceOnly: false, ...overrides });
-export const kind = (expected: string) => (error: unknown) => error instanceof VenueError && error.kind === expected;
-export const signal = () => new AbortController().signal;
-export const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), beforeSend });
 
 export const instrumentRow = (overrides: Row = {}): Row => ({
   symbol: 'CLUSDT', contractType: 'LinearPerpetual', status: 'Trading', baseCoin: String(overrides.symbol ?? 'CLUSDT').slice(0, -4), quoteCoin: 'USDT', settleCoin: 'USDT', unifiedMarginTrade: true,
@@ -36,19 +30,14 @@ export const strategyRow = (overrides: Row = {}): Row => ({
 export const childRow = (overrides: Row = {}): Row => ({ strategyId: STRATEGY_A, symbol: 'CLUSDT', side: 'Buy', orderId: 'c1a2b3c4-0000-4000-8000-000000000001', positionIdx: 0, status: '5', orderType: 'UNKNOWN', size: '2', executedSize: '2', ...overrides });
 
 /** Stateful stand-in: verifies every signature and recv window against its own clock, keeps orders by orderLinkId. */
-export class FakeBybit {
-  clock = NOW;
-  serverSkew = 0;
+export class FakeBybit extends FakeVenueBase<Call> {
   mode: 'one-way' | 'hedge' = 'one-way';
-  calls: Call[] = [];
   orders: Row[] = [];
   history: Row[] = [];
   positions: Row[] | null = null;
   strategies: Row[] = [];
   children: Row[] = [];
   instruments: Row[] = [instrumentRow()];
-  /** One-shot replies by "METHOD path", consumed in order. */
-  scripted = new Map<string, ((call: Call) => Response | Promise<Response>)[]>();
   nextOrder = 1;
   /** query-api answer of a key that may trade contracts only. */
   apiInfo: Row = {
@@ -66,9 +55,8 @@ export class FakeBybit {
    * and a one-way position is kept per symbol, which position/list then reports instead of `positions`.
    */
   fillAll = false;
-  net = new Map<string, number>();
 
-  move(symbol: string, side: unknown, quantity: number): void { this.net.set(symbol, (this.net.get(symbol) ?? 0) + (side === 'Buy' ? quantity : -quantity)); }
+  move(symbol: string, side: unknown, quantity: number): void { this.adjustNet(symbol, side === 'Buy' ? quantity : -quantity); }
   /** Every running chase fills in full through one child order and ends. */
   finishChases(): void {
     for (const row of this.strategies.filter(item => item.status === 2)) {
@@ -78,19 +66,15 @@ export class FakeBybit {
     }
   }
 
-  script(route: string, ...replies: ((call: Call) => Response | Promise<Response>)[]): void { this.scripted.set(route, [...(this.scripted.get(route) ?? []), ...replies]); }
-  count(route: string): number { return this.calls.filter(call => `${call.method} ${call.path}` === route).length; }
-  last(route: string): Call { return this.calls.filter(call => `${call.method} ${call.path}` === route).at(-1)!; }
-
   fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const parsed = new URL(url), headers = new Headers(init.headers), body = typeof init.body === 'string' ? init.body : null;
     assert.equal(parsed.origin, 'https://api.bybit.com');
     assert.equal(init.redirect, 'error');
     const call: Call = { method: init.method ?? 'GET', path: parsed.pathname, params: parsed.searchParams, body: body === null ? null : JSON.parse(body), apiKey: headers.get('X-BAPI-API-KEY') };
-    this.calls.push(call);
-    const route = `${call.method} ${call.path}`, queue = this.scripted.get(route);
+    const route = this.recordCall(call);
     if (call.path.startsWith('/v5/market/')) {
-      if (queue?.length) return queue.shift()!(call);
+      const scripted = this.nextScripted(route, call);
+      if (scripted) return scripted;
       if (call.path === '/v5/market/time') { const at = this.clock + this.serverSkew; return ok({ timeSecond: String(Math.floor(at / 1000)), timeNano: `${at}000000` }); }
       if (call.path === '/v5/market/instruments-info') return ok({ category: 'linear', list: this.instruments.filter(row => row.symbol === call.params.get('symbol')), nextPageCursor: '' });
       if (call.path === '/v5/market/orderbook') return ok({ s: call.params.get('symbol'), b: [['70.10', '31']], a: [['70.12', '12.5']], ts: this.clock - 250, u: 1, seq: 2, cts: this.clock - 260 });
@@ -98,7 +82,8 @@ export class FakeBybit {
     const refused = this.checkSignature(headers, call.method === 'POST' ? body ?? '' : parsed.search.slice(1));
     if (refused) return refused;
     if (call.method === 'POST') assert.equal(headers.get('Content-Type'), 'application/json');
-    if (queue?.length) return queue.shift()!(call);
+    const scripted = this.nextScripted(route, call);
+    if (scripted) return scripted;
     const p = call.params;
     switch (route) {
       case 'GET /v5/user/query-api': return ok(this.apiInfo);

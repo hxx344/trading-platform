@@ -23,15 +23,18 @@ import {
   type ApyxL205ParticipantLedger,
 } from '../src/apyx/l205-coordinator.ts';
 import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
+import type { OrderReport, VenueConnector } from '../src/connector.ts';
 import type {
   AccountBinding,
   AccountSnapshot,
-  Instrument,
   OpenOrder,
-  Quote,
 } from '../src/contracts.ts';
-import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
-import { add, cmp, isZero, sub } from '../src/decimal.ts';
+import { isZero } from '../src/decimal.ts';
+import {
+  makeL205FakeBinance as makeFakeBinance,
+  numericBlockHash as fakeBlockHash,
+  type FakeL205BinanceState as FakeBinanceState,
+} from './helpers/apyx-fixtures.ts';
 
 const TEST_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
 const TEST_ADDR = new Wallet(TEST_PK).address.toLowerCase();
@@ -45,158 +48,9 @@ const BINANCE_BINDING: AccountBinding = {
 };
 const TEST_BINANCE_KEY = hedgeAccountKey(BINANCE_BINDING)!;
 
-function fakeBlockHash(height: number): string {
-  return '0x' + height.toString(16).padStart(64, '0');
-}
-
 function makeOrderUid(seedByte: string, validTo: number): string {
   const digest = Buffer.from(seedByte.repeat(32), 'hex');
   return packCowOrderUid(digest, TEST_ADDR, validTo);
-}
-
-interface FakeBinanceState {
-  now: () => number;
-  bid: string;
-  ask: string;
-  shortQty: string;
-  longQty?: string;
-  openOrders?: OpenOrder[];
-  rejectLimitOrders?: boolean;
-}
-
-function makeFakeBinance(state: FakeBinanceState): {
-  connector: VenueConnector;
-  placed: OrderRequest[];
-} {
-  const placed: OrderRequest[] = [];
-  let seq = 0;
-
-  const connector = {
-    venue: 'binance',
-    capabilities: {
-      supportsMarket: true,
-      supportsLimitIoc: true,
-      postOnly: true,
-      requestValidityMs: 10_000,
-    },
-    async instrument(symbol: string): Promise<Instrument> {
-      return {
-        venue: 'binance',
-        symbol,
-        kind: 'linear-perpetual',
-        settleAsset: 'USDT',
-        contractSize: '1',
-        tickSize: '0.01',
-        quantityStep: '0.01',
-        minQuantity: '0.01',
-        maxQuantity: '10000',
-        maxMarketQuantity: '10000',
-        minNotional: '5',
-        catalogVersion: '1',
-        assetClass: 'equity',
-      };
-    },
-    async quote(symbol: string): Promise<Quote> {
-      const t = state.now();
-      return {
-        venue: 'binance',
-        symbol,
-        bid: state.bid,
-        ask: state.ask,
-        sourceTime: t,
-        receivedAt: t,
-        connectionGeneration: 1,
-        sequence: 1,
-        complete: true,
-      };
-    },
-    async account(binding: AccountBinding): Promise<AccountSnapshot> {
-      const positions: AccountSnapshot['positions'] = [];
-      if (!isZero(state.shortQty)) {
-        positions.push({
-          symbol: APYX_HEDGE_SYMBOL,
-          side: 'short',
-          quantity: state.shortQty,
-        });
-      }
-      if (state.longQty && !isZero(state.longQty)) {
-        positions.push({
-          symbol: APYX_HEDGE_SYMBOL,
-          side: 'long',
-          quantity: state.longQty,
-        });
-      }
-      return {
-        venue: 'binance',
-        accountId: binding.accountId,
-        positionModes: { [APYX_HEDGE_SYMBOL]: 'hedge' },
-        positions,
-        openOrders: state.openOrders ?? [],
-        receivedAt: state.now(),
-      };
-    },
-    async place(
-      _binding: AccountBinding,
-      req: OrderRequest,
-      opts?: { beforeSend?: () => void },
-    ): Promise<OrderReport> {
-      seq++;
-      opts?.beforeSend?.();
-      placed.push(req);
-      if (state.rejectLimitOrders && req.type === 'limit') {
-        return {
-          clientOrderId: req.clientOrderId,
-          remoteId: `rm-${seq}`,
-          symbol: req.symbol,
-          side: req.side,
-          quantity: req.quantity,
-          filledQuantity: '0',
-          averagePrice: null,
-          status: 'expired',
-          terminal: true,
-          updatedAt: state.now(),
-        };
-      }
-      const fillPrice = req.side === 'buy' ? state.ask : state.bid;
-      if (req.side === 'sell') {
-        state.shortQty = add(state.shortQty, req.quantity);
-      } else {
-        const next = sub(state.shortQty, req.quantity);
-        state.shortQty = cmp(next, '0') > 0 ? next : '0';
-      }
-      return {
-        clientOrderId: req.clientOrderId,
-        remoteId: `rm-${seq}`,
-        symbol: req.symbol,
-        side: req.side,
-        quantity: req.quantity,
-        filledQuantity: req.quantity,
-        averagePrice: fillPrice,
-        status: 'filled',
-        terminal: true,
-        updatedAt: state.now(),
-      };
-    },
-    async query(): Promise<OrderReport | null> {
-      return null;
-    },
-    async cancel(_binding: AccountBinding, req: OrderRequest): Promise<OrderReport> {
-      return {
-        clientOrderId: req.clientOrderId,
-        remoteId: 'rm-cancel',
-        symbol: req.symbol,
-        side: req.side,
-        quantity: req.quantity,
-        filledQuantity: '0',
-        averagePrice: null,
-        status: 'canceled',
-        terminal: true,
-        updatedAt: state.now(),
-      };
-    },
-  } as unknown as VenueConnector;
-
-  return { connector, placed };
 }
 
 function seedVerifiedLivePosition(

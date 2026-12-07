@@ -54,6 +54,16 @@ export function validBuilderUrl(value: unknown): value is string {
   return lowerValue === parsed.origin || lowerValue === `${parsed.origin}/`;
 }
 
+/** 校验 MEV-Share SSE URL：仅允许 https:// 或本机回环 http://（localhost / 127.0.0.1 / [::1]），严禁账密或 hash。 */
+export function validSseHttpsUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) return false;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
+  return parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(parsed.hostname);
+}
+
 /** 校验本机 Reth / Geth IPC 路径（Unix socket 绝对路径或 Windows 命名管道）。 */
 export function validIpcPath(value: unknown): value is string {
   if (typeof value !== 'string') return false;

@@ -26,6 +26,7 @@ import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxLoopVaultPanel } from './ApyxLoopVaultPanel.tsx';
+import { copyTextSafe } from './apyx-browser-utils.ts';
 import {
   clearFlashLoopBinding,
   flBrowserLiveStartBlocker,
@@ -35,6 +36,7 @@ import {
   type FlashLoopVaultBinding,
 } from './apyx-flash-loop-binding.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
+import { AutoResumeCallout, runApyxDomainTrade, type ApyxDomainTradeOpts, type ApyxNotice } from './apyx-vault-shared.tsx';
 import {
   fmtCompactUsd,
   fmtDateTime,
@@ -104,28 +106,6 @@ export interface ApyxFlashLoopTabProps {
   onExpired: () => void;
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch { /* fallback below */ }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.className = 'visually-hidden';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 // ---- 主组件：ApyxFlashLoopTab ----
 
 export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpired }: ApyxFlashLoopTabProps) {
@@ -141,7 +121,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     busyRef.current = next;
     setBusy(next);
   };
-  const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<ApyxNotice | null>(null);
   const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
 
   // 本机 5 元组绑定态与纯本机应急恢复态（均提升至 key={JSON.stringify(binding)} 之上的父组件，防止保存绑定重挂载时冲掉应急态；订阅跨标签页同步 P2-8）
@@ -243,6 +223,26 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     setNotice({ tone: 'error', text: error instanceof Error ? error.message : fallback });
   };
 
+  const runTrade = (opts: {
+    busyKey: string;
+    op: string;
+    path: `/api/${string}`;
+    body: (requestId: string) => unknown;
+    timeoutMs: number;
+    tradeOpts: ApyxDomainTradeOpts<FlashLoopStateView>;
+    onSubmitted?: (value: FlashLoopStateView) => ApyxNotice | void | Promise<ApyxNotice | void>;
+    onRecovered?: (requestId: string) => Promise<void> | void;
+    errorFallback: string;
+  }) => runApyxDomainTrade<FlashLoopStateView, string | null>({
+    idleBusy: null,
+    setBusySync,
+    setNotice,
+    onExpired,
+    onRefresh,
+    onCommit,
+    ...opts,
+  });
+
   // ---- 三路实时比价预览 ----
   const handleQuote = async () => {
     quoteAbortRef.current?.abort();
@@ -334,63 +334,35 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
         setNotice({ tone: 'warning', text: '确认期间配置、金库状态、对冲账户或运行态已变更，已中止启动，请重新核对' });
         return;
       }
-      setBusySync('start-live');
-      setNotice(null);
-      try {
-        const res = await submitDomainTrade<FlashLoopStateView>(
-          'apyx',
-          'fl-start',
-          requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/start`), {
-            body: {
-              requestId,
-              mode: 'live',
-              expectedRevision: snapRev,
-              ...(snapVault ? { confirmWallet: snapVault } : {}),
-              ...(snapBinAcc ? { confirmBinanceAccount: snapBinAcc } : {}),
-            },
-            timeoutMs: 30_000,
-          }),
-          { accepts: reply => reply.status === 'running' && reply.mode === 'live' },
-        );
-        if (res.state === 'submitted') {
-          onCommit?.(res.value);
-          setNotice({ tone: 'info', text: '已启动循环贷实盘模式' });
-        } else if (res.state === 'recovered') {
-          setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-        }
-        await onRefresh();
-      } catch (error) {
-        handleApiError(error, '启动循环贷实盘失败');
-      } finally {
-        setBusySync(null);
-      }
+      await runTrade({
+        busyKey: 'start-live',
+        op: 'fl-start',
+        path: `${APYX_FLASH_LOOP_BASE}/start`,
+        body: requestId => ({
+          requestId,
+          mode: 'live',
+          expectedRevision: snapRev,
+          ...(snapVault ? { confirmWallet: snapVault } : {}),
+          ...(snapBinAcc ? { confirmBinanceAccount: snapBinAcc } : {}),
+        }),
+        timeoutMs: 30_000,
+        tradeOpts: { accepts: reply => reply.status === 'running' && reply.mode === 'live' },
+        onSubmitted: () => ({ tone: 'info', text: '已启动循环贷实盘模式' }),
+        errorFallback: '启动循环贷实盘失败',
+      });
       return;
     }
 
-    setBusySync('start-observe');
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-start',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/start`), {
-          body: { requestId, mode: 'observe', expectedRevision: stateRef.current.revision },
-          timeoutMs: 20_000,
-        }),
-        { accepts: reply => reply.status === 'running' && reply.mode === 'observe' },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'info', text: '已启动循环贷观察模式（只读链上数据并模拟演练，不发主网交易）' });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '启动观察模式失败');
-    } finally {
-      setBusySync(null);
-    }
+    await runTrade({
+      busyKey: 'start-observe',
+      op: 'fl-start',
+      path: `${APYX_FLASH_LOOP_BASE}/start`,
+      body: requestId => ({ requestId, mode: 'observe', expectedRevision: stateRef.current.revision }),
+      timeoutMs: 20_000,
+      tradeOpts: { accepts: reply => reply.status === 'running' && reply.mode === 'observe' },
+      onSubmitted: () => ({ tone: 'info', text: '已启动循环贷观察模式（只读链上数据并模拟演练，不发主网交易）' }),
+      errorFallback: '启动观察模式失败',
+    });
   };
 
   // ---- 会话绑定暂停 / 停止 ----
@@ -407,49 +379,35 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       ? '确认暂停自动新开单块循环贷？（已持有的 Morpho 杠杆仓位与紧急减仓护栏仍继续监控）'
       : '确认停止当前 apyUSD 循环贷会话并断开 WS 块监听？';
 
-    setBusySync(opName);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        opName,
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/${action}`), {
-          body: { requestId, expectedSessionId },
-          timeoutMs: 20_000,
-        }),
-        {
-          accepts: reply => action === 'pause' ? reply.status === 'paused' : reply.status === 'stopped',
-          stop: {
-            target: `${opName}:${expectedSessionId}`,
-            current: async () => {
-              const latest = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
-              if (!dialog.isAlive() || latest.sessionId !== expectedSessionId) return false;
-              return action === 'pause'
-                ? latest.status === 'running'
-                : (latest.status === 'running' || latest.status === 'paused');
-            },
-            visible: () => dialog.isAlive(),
-            confirmFirst: true,
-            confirm: originalId => dialog.confirm(scopedStopQuestion(originalId, q), {
-              title,
-              confirmLabel: action === 'pause' ? '确认暂停' : '确认停止',
-              cancelLabel: '取消',
-            }),
+    await runTrade({
+      busyKey: opName,
+      op: opName,
+      path: `${APYX_FLASH_LOOP_BASE}/${action}`,
+      body: requestId => ({ requestId, expectedSessionId }),
+      timeoutMs: 20_000,
+      tradeOpts: {
+        accepts: reply => action === 'pause' ? reply.status === 'paused' : reply.status === 'stopped',
+        stop: {
+          target: `${opName}:${expectedSessionId}`,
+          current: async () => {
+            const latest = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
+            if (!dialog.isAlive() || latest.sessionId !== expectedSessionId) return false;
+            return action === 'pause'
+              ? latest.status === 'running'
+              : (latest.status === 'running' || latest.status === 'paused');
           },
+          visible: () => dialog.isAlive(),
+          confirmFirst: true,
+          confirm: originalId => dialog.confirm(scopedStopQuestion(originalId, q), {
+            title,
+            confirmLabel: action === 'pause' ? '确认暂停' : '确认停止',
+            cancelLabel: '取消',
+          }),
         },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'info', text: `${title}已生效` });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, `${title}失败`);
-    } finally {
-      setBusySync(null);
-    }
+      },
+      onSubmitted: () => ({ tone: 'info', text: `${title}已生效` }),
+      errorFallback: `${title}失败`,
+    });
   };
 
   // ---- 手动单块触发接针 ----
@@ -491,41 +449,27 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     const prePosIds = new Set(cur.activePositions.map(p => p.id));
     const preTotalOpens = cur.stats.totalOpens;
 
-    setBusySync('fl-trigger');
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-trigger',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/trigger`), {
-          body: {
-            requestId,
-            expectedSessionId: snapSession,
-            confirmWallet,
-            routerPreference: manualRouterPref,
-            equityUsdc: eq,
-          },
-          timeoutMs: 45_000,
-        }),
-        {
-          accepts: reply =>
-            reply.recentTxs.some(tx => tx.kind === 'open' && !preTxIds.has(tx.id) && (!tx.txHash || !preTxHashes.has(tx.txHash)))
-            || reply.activePositions.some(p => !prePosIds.has(p.id))
-            || reply.stats.totalOpens > preTotalOpens,
-        },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'info', text: '手动开仓已受理，请查看下方持仓与执行回执' });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '手动单块循环贷触发失败');
-    } finally {
-      setBusySync(null);
-    }
+    await runTrade({
+      busyKey: 'fl-trigger',
+      op: 'fl-trigger',
+      path: `${APYX_FLASH_LOOP_BASE}/trigger`,
+      body: requestId => ({
+        requestId,
+        expectedSessionId: snapSession,
+        confirmWallet,
+        routerPreference: manualRouterPref,
+        equityUsdc: eq,
+      }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply =>
+          reply.recentTxs.some(tx => tx.kind === 'open' && !preTxIds.has(tx.id) && (!tx.txHash || !preTxHashes.has(tx.txHash)))
+          || reply.activePositions.some(p => !prePosIds.has(p.id))
+          || reply.stats.totalOpens > preTotalOpens,
+      },
+      onSubmitted: () => ({ tone: 'info', text: '手动开仓已受理，请查看下方持仓与执行回执' }),
+      errorFallback: '手动单块循环贷触发失败',
+    });
   };
 
   // ---- 手动单块平仓 executeDeLoop / 仅平空单 ----
@@ -697,30 +641,16 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       { title: '确认人工核实归档', confirmLabel: '确认归档', cancelLabel: '取消' },
     );
     if (!ok || !dialog.isAlive() || busyRef.current) return;
-    setBusySync(`dismiss-${positionId}`);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-dismiss',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/positions/${positionId}/dismiss`), {
-          body: { requestId, note: '网页人工核实归档' },
-          timeoutMs: 20_000,
-        }),
-        { accepts: reply => !reply.activePositions.some(p => p.id === positionId && p.status === 'attention') },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'info', text: `持仓 ${shortHex(positionId, 8, 4)} 已归档` });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '持仓归档失败');
-    } finally {
-      setBusySync(null);
-    }
+    await runTrade({
+      busyKey: `dismiss-${positionId}`,
+      op: 'fl-dismiss',
+      path: `${APYX_FLASH_LOOP_BASE}/positions/${positionId}/dismiss`,
+      body: requestId => ({ requestId, note: '网页人工核实归档' }),
+      timeoutMs: 20_000,
+      tradeOpts: { accepts: reply => !reply.activePositions.some(p => p.id === positionId && p.status === 'attention') },
+      onSubmitted: () => ({ tone: 'info', text: `持仓 ${shortHex(positionId, 8, 4)} 已归档` }),
+      errorFallback: '持仓归档失败',
+    });
   };
 
   // ---- 热钱包链上紧急锁定 emergencyPause ----
@@ -757,36 +687,22 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       setNotice({ tone: 'warning', text: '确认期间金库状态已变更，已中止发送链上锁定' });
       return;
     }
-    setBusySync('fl-emergency-pause');
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-emergency-pause',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/vault/emergency-pause`), {
-          body: { requestId, confirmWallet: vaultAddr },
-          timeoutMs: 45_000,
-        }),
-        {
-          accepts: reply =>
-            reply.wallet.onchain?.vaultState?.paused === true
-            || reply.recentTxs.some(
-              tx => tx.kind === 'emergency_pause' && !snapPauseTxIds.has(tx.id) && (!tx.txHash || !snapPauseTxHashes.has(tx.txHash)),
-            ),
-        },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'warning', text: '已广播金库锁定交易，引擎已停机，等待区块确认' });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '发起金库链上锁定失败');
-    } finally {
-      setBusySync(null);
-    }
+    await runTrade({
+      busyKey: 'fl-emergency-pause',
+      op: 'fl-emergency-pause',
+      path: `${APYX_FLASH_LOOP_BASE}/vault/emergency-pause`,
+      body: requestId => ({ requestId, confirmWallet: vaultAddr }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply =>
+          reply.wallet.onchain?.vaultState?.paused === true
+          || reply.recentTxs.some(
+            tx => tx.kind === 'emergency_pause' && !snapPauseTxIds.has(tx.id) && (!tx.txHash || !snapPauseTxHashes.has(tx.txHash)),
+          ),
+      },
+      onSubmitted: () => ({ tone: 'warning', text: '已广播金库锁定交易，引擎已停机，等待区块确认' }),
+      errorFallback: '发起金库链上锁定失败',
+    });
   };
 
   // ---- 重置连续回滚熔断水位 fl-reset-reverts ----
@@ -811,30 +727,16 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       setNotice({ tone: 'warning', text: '确认期间金库或连续回滚状态已变更，已中止重置，请重新核对' });
       return;
     }
-    setBusySync('fl-reset-reverts');
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-reset-reverts',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/reset-reverts`), {
-          body: { requestId, confirmWallet: vaultAddr },
-          timeoutMs: 20_000,
-        }),
-        { accepts: reply => reply.stats.consecutiveReverts === 0 && reply.haltReason === null && reply.status !== 'halted' },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
-        setNotice({ tone: 'info', text: '连续回滚熔断已重置，可手动重启会话' });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '重置连续回滚熔断失败');
-    } finally {
-      setBusySync(null);
-    }
+    await runTrade({
+      busyKey: 'fl-reset-reverts',
+      op: 'fl-reset-reverts',
+      path: `${APYX_FLASH_LOOP_BASE}/reset-reverts`,
+      body: requestId => ({ requestId, confirmWallet: vaultAddr }),
+      timeoutMs: 20_000,
+      tradeOpts: { accepts: reply => reply.stats.consecutiveReverts === 0 && reply.haltReason === null && reply.status !== 'halted' },
+      onSubmitted: () => ({ tone: 'info', text: '连续回滚熔断已重置，可手动重启会话' }),
+      errorFallback: '重置连续回滚熔断失败',
+    });
   };
 
   const handleCancelAutoResume = async () => {
@@ -866,28 +768,23 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     }
     const submitSeq = editSeqRef.current;
     const submitRev = draftState.rev;
-    setBusySync('fl-config');
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<FlashLoopStateView>(
-        'apyx',
-        'fl-config',
-        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/config`), {
-          body: { requestId, expectedRevision: submitRev, config: checked.config },
-          timeoutMs: 20_000,
-        }),
-        { accepts: reply => reply.revision > submitRev },
-      );
-      if (res.state === 'submitted') {
-        onCommit?.(res.value);
+    await runTrade({
+      busyKey: 'fl-config',
+      op: 'fl-config',
+      path: `${APYX_FLASH_LOOP_BASE}/config`,
+      body: requestId => ({ requestId, expectedRevision: submitRev, config: checked.config }),
+      timeoutMs: 20_000,
+      tradeOpts: { accepts: reply => reply.revision > submitRev },
+      onSubmitted: value => {
         if (editSeqRef.current === submitSeq) {
-          setDraftState({ rev: res.value.revision, dirty: false, draft: flashLoopConfigToDraft(res.value.config) });
+          setDraftState({ rev: value.revision, dirty: false, draft: flashLoopConfigToDraft(value.config) });
         } else {
-          setDraftState(prev => ({ ...prev, rev: res.value.revision, dirty: true }));
+          setDraftState(prev => ({ ...prev, rev: value.revision, dirty: true }));
         }
-        setNotice({ tone: 'info', text: `策略参数已保存（版本 #${res.value.revision}）` });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
+        return { tone: 'info', text: `策略参数已保存（版本 #${value.revision}）` };
+      },
+      onRecovered: async requestId => {
+        setNotice({ tone: 'info', text: confirmedDomainTrade(requestId) });
         try {
           const latest = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
           if (!dialog.isAlive()) return;
@@ -900,13 +797,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
         } catch (syncErr) {
           if (syncErr instanceof ApiError && syncErr.status === 401) { onExpired(); return; }
         }
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '保存循环贷策略参数失败');
-    } finally {
-      setBusySync(null);
-    }
+      },
+      errorFallback: '保存循环贷策略参数失败',
+    });
   };
 
   // ---- UnlockReceipt 链上查询追踪 ----
@@ -1008,6 +901,13 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     || state.blockers.some(b => /回滚|revert/i.test(b));
   const nowMs = Date.now();
 
+  const draftField = (key: { [K in keyof FlashLoopConfigDraft]: FlashLoopConfigDraft[K] extends string ? K : never }[keyof FlashLoopConfigDraft], label: string) => (
+    <div className="apyx-field">
+      <label>{label}</label>
+      <input type="text" value={draftState.draft[key]} onChange={e => mutateDraft({ [key]: e.target.value })} />
+    </div>
+  );
+
   return <div className="apyx-body apyx-fl-root">
     {/* 顶部低延迟通道与状态胶囊条 */}
     <div className="apyx-toolbar">
@@ -1057,21 +957,14 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     {/* 顶层告警提示区 */}
     {liveError ? <Callout tone="error">状态轮询失败：{liveError}</Callout> : null}
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
-    {state.autoResume?.state === 'pending' ? (
-      <Callout tone="info" action={{ label: busy === 'fl-cancel-auto-resume' ? '取消中…' : '取消自动恢复', onClick: () => void handleCancelAutoResume() }}>
-        <strong>重启自动恢复中：</strong>
-        {state.autoResume.message}
-        {state.autoResume.lastError ? `（最近未就绪：${state.autoResume.lastError}）` : ''}
-      </Callout>
-    ) : state.autoResume?.state === 'resumed' && state.autoResume.at !== dismissedAutoResumeAt ? (
-      <Callout tone="info" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>重启自动恢复：</strong>{state.autoResume.message}
-      </Callout>
-    ) : state.autoResume?.state === 'blocked' && state.autoResume.at !== dismissedAutoResumeAt ? (
-      <Callout tone="warning" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>重启自动恢复已阻止：</strong>{state.autoResume.message}
-      </Callout>
-    ) : null}
+    <AutoResumeCallout
+      autoResume={state.autoResume}
+      dismissedAt={dismissedAutoResumeAt}
+      onDismiss={setDismissedAutoResumeAt}
+      canceling={busy === 'fl-cancel-auto-resume'}
+      onCancel={() => void handleCancelAutoResume()}
+      labels={{ pending: '重启自动恢复中：', resumed: '重启自动恢复：', blocked: '重启自动恢复已阻止：' }}
+    />
     {state.haltReason ? <Callout tone="error">引擎已熔断停机：{state.haltReason}</Callout> : null}
     {state.lastError ? <Callout tone="warning">最近运行异常：{state.lastError}</Callout> : null}
     {state.binance.externalConflict ? <Callout tone="error">{state.binance.externalConflict}</Callout> : null}
@@ -1504,67 +1397,20 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
             ))}
           </select>
         </div>
-        <div className="apyx-field">
-          <label>开仓最低折价（%，4–40）</label>
-          <input type="text" value={draftState.draft.minDiscountPct} onChange={e => mutateDraft({ minDiscountPct: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>防接飞刀最高折价上限（%，8–60，须高于触发线）</label>
-          <input type="text" value={draftState.draft.maxDiscountPct} onChange={e => mutateDraft({ maxDiscountPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>CR 单次骤降熔断步长（%，0.5–20）</label>
-          <input type="text" value={draftState.draft.crDropStepPct} onChange={e => mutateDraft({ crDropStepPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>最低允许官方 Capped CR（0.50–0.99）</label>
-          <input type="text" value={draftState.draft.minCappedCr} onChange={e => mutateDraft({ minCappedCr: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>平仓目标比率（%，85–105）</label>
-          <input type="text" value={draftState.draft.targetExitCrRatioPct} onChange={e => mutateDraft({ targetExitCrRatioPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>单笔本金（USDC，100–1M）</label>
-          <input type="text" value={draftState.draft.equityPerTradeUsdc} onChange={e => mutateDraft({ equityPerTradeUsdc: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>总负债上限（USDC，0–10M）</label>
-          <input type="text" value={draftState.draft.maxTotalDebtUsdc} onChange={e => mutateDraft({ maxTotalDebtUsdc: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>目标 LTV（%，10–78）</label>
-          <input type="text" value={draftState.draft.targetSafeLtvPct} onChange={e => mutateDraft({ targetSafeLtvPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>休市期最大安全 LTV（%，10–78，须 ≤ 目标 LTV）</label>
-          <input type="text" value={draftState.draft.offHoursMaxSafeLtvPct} onChange={e => mutateDraft({ offHoursMaxSafeLtvPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>紧急减仓 LTV（%，须比目标高 3% 以上）</label>
-          <input type="text" value={draftState.draft.emergencyDeLoopLtvPct} onChange={e => mutateDraft({ emergencyDeLoopLtvPct: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>Morpho 最低可用流动（1k–50M）</label>
-          <input type="text" value={draftState.draft.minMorphoAvailableUsdc} onChange={e => mutateDraft({ minMorphoAvailableUsdc: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>Morpho 流动性缓冲（%，50–95）</label>
-          <input type="text" value={draftState.draft.morphoLiquidityBufferPct} onChange={e => mutateDraft({ morphoLiquidityBufferPct: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>Morpho 开仓借款 APY 上限（%，5–100）</label>
-          <input type="text" value={draftState.draft.maxMorphoBorrowApyPct} onChange={e => mutateDraft({ maxMorphoBorrowApyPct: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>存量高息减仓 APY 阈值（%，10–300，须 ≥ 开仓上限）</label>
-          <input type="text" value={draftState.draft.exitMaxBorrowApyPct} onChange={e => mutateDraft({ exitMaxBorrowApyPct: e.target.value })} />
-        </div>
+        {draftField('minDiscountPct', '开仓最低折价（%，4–40）')}
+        {draftField('maxDiscountPct', '防接飞刀最高折价上限（%，8–60，须高于触发线）')}
+        {draftField('crDropStepPct', 'CR 单次骤降熔断步长（%，0.5–20）')}
+        {draftField('minCappedCr', '最低允许官方 Capped CR（0.50–0.99）')}
+        {draftField('targetExitCrRatioPct', '平仓目标比率（%，85–105）')}
+        {draftField('equityPerTradeUsdc', '单笔本金（USDC，100–1M）')}
+        {draftField('maxTotalDebtUsdc', '总负债上限（USDC，0–10M）')}
+        {draftField('targetSafeLtvPct', '目标 LTV（%，10–78）')}
+        {draftField('offHoursMaxSafeLtvPct', '休市期最大安全 LTV（%，10–78，须 ≤ 目标 LTV）')}
+        {draftField('emergencyDeLoopLtvPct', '紧急减仓 LTV（%，须比目标高 3% 以上）')}
+        {draftField('minMorphoAvailableUsdc', 'Morpho 最低可用流动（1k–50M）')}
+        {draftField('morphoLiquidityBufferPct', 'Morpho 流动性缓冲（%，50–95）')}
+        {draftField('maxMorphoBorrowApyPct', 'Morpho 开仓借款 APY 上限（%，5–100）')}
+        {draftField('exitMaxBorrowApyPct', '存量高息减仓 APY 阈值（%，10–300，须 ≥ 开仓上限）')}
         <div className="apyx-field">
           <label>路由偏好</label>
           <select value={draftState.draft.routerPreference} onChange={e => mutateDraft({ routerPreference: e.target.value as FlashLoopRouterPreference })}>
@@ -1573,11 +1419,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
             ))}
           </select>
         </div>
-        <div className="apyx-field">
-          <label>最大滑点（bps，10–500）</label>
-          <input type="text" value={draftState.draft.maxSlippageBps} onChange={e => mutateDraft({ maxSlippageBps: e.target.value })} />
-        </div>
-
+        {draftField('maxSlippageBps', '最大滑点（bps，10–500）')}
         <div className="apyx-field">
           <label>交易提交通道</label>
           <select value={draftState.draft.submitMode} onChange={e => mutateDraft({ submitMode: e.target.value as FlashLoopSubmitMode })}>
@@ -1586,45 +1428,21 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
             ))}
           </select>
         </div>
-        <div className="apyx-field">
-          <label>最高 Gas 费（gwei，5–500）</label>
-          <input type="text" value={draftState.draft.maxGasGwei} onChange={e => mutateDraft({ maxGasGwei: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>优先小费（gwei，0.1–100）</label>
-          <input type="text" value={draftState.draft.priorityFeeGwei} onChange={e => mutateDraft({ priorityFeeGwei: e.target.value })} />
-        </div>
-
+        {draftField('maxGasGwei', '最高 Gas 费（gwei，5–500）')}
+        {draftField('priorityFeeGwei', '优先小费（gwei，0.1–100）')}
         <label className="apyx-check">
           <input type="checkbox" checked={draftState.draft.dynamicPriorityFee} onChange={e => mutateDraft({ dynamicPriorityFee: e.target.checked })} />
           <span>启用盈利驱动动态优先小费（高竞争开仓按净利出价）</span>
         </label>
-        <div className="apyx-field">
-          <label>单笔 Operator 贿赂上限（ETH，0–1，默认 0 禁用）</label>
-          <input type="text" value={draftState.draft.maxBribeEth} onChange={e => mutateDraft({ maxBribeEth: e.target.value })} />
-        </div>
+        {draftField('maxBribeEth', '单笔 Operator 贿赂上限（ETH，0–1，默认 0 禁用）')}
         <label className="apyx-check">
           <input type="checkbox" checked={draftState.draft.mevShareEnabled} onChange={e => mutateDraft({ mevShareEnabled: e.target.checked })} />
           <span>订阅 Flashbots MEV-Share SSE 同块 Backrun</span>
         </label>
-
-        <div className="apyx-field">
-          <label>Gas 余额下限（ETH，0.002–5）</label>
-          <input type="text" value={draftState.draft.minEthGas} onChange={e => mutateDraft({ minEthGas: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>截止块数（1–10）</label>
-          <input type="text" value={draftState.draft.blockDeadlineOffset} onChange={e => mutateDraft({ blockDeadlineOffset: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>执行冷却（秒，12–3600）</label>
-          <input type="text" value={draftState.draft.cooldownSec} onChange={e => mutateDraft({ cooldownSec: e.target.value })} />
-        </div>
-
-        <div className="apyx-field">
-          <label>连续回滚上限（1–10）</label>
-          <input type="text" value={draftState.draft.maxConsecutiveReverts} onChange={e => mutateDraft({ maxConsecutiveReverts: e.target.value })} />
-        </div>
+        {draftField('minEthGas', 'Gas 余额下限（ETH，0.002–5）')}
+        {draftField('blockDeadlineOffset', '截止块数（1–10）')}
+        {draftField('cooldownSec', '执行冷却（秒，12–3600）')}
+        {draftField('maxConsecutiveReverts', '连续回滚上限（1–10）')}
         <div className="apyx-field apyx-field-span-2">
           <label>WebSocket RPC 节点</label>
           <p className="apyx-ref-foot">
@@ -1666,18 +1484,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
           <input type="checkbox" checked={draftState.draft.enableBinanceHedge} onChange={e => mutateDraft({ enableBinanceHedge: e.target.checked })} />
           <span>用 Binance STRCUSDT 空单对冲</span>
         </label>
-        <div className="apyx-field">
-          <label>STRC 对冲比率（0.5–1.0）</label>
-          <input type="text" value={draftState.draft.hedgeRatio} onChange={e => mutateDraft({ hedgeRatio: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>对冲点差上限（bps，10–300）</label>
-          <input type="text" value={draftState.draft.hedgeMaxSpreadBps} onChange={e => mutateDraft({ hedgeMaxSpreadBps: e.target.value })} />
-        </div>
-        <div className="apyx-field">
-          <label>STRC 急跌熔断（%，1–30）</label>
-          <input type="text" value={draftState.draft.maxStrcDropPct} onChange={e => mutateDraft({ maxStrcDropPct: e.target.value })} />
-        </div>
+        {draftField('hedgeRatio', 'STRC 对冲比率（0.5–1.0）')}
+        {draftField('hedgeMaxSpreadBps', '对冲点差上限（bps，10–300）')}
+        {draftField('maxStrcDropPct', 'STRC 急跌熔断（%，1–30）')}
       </div>
     </section>
 

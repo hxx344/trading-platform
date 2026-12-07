@@ -1,7 +1,7 @@
 // 自适应套利（#/varlighter/arb）每配对参数演化可视化示波器与回测轨迹组件：
 // 严格遵守 CSP（零内联 style= / <style>）与全站 design tokens（tokens.css）。
 import { Activity, AlertTriangle, Crosshair, LoaderCircle, RefreshCw, Sparkles, Waves } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { api, ApiError } from '../api.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { SvgPlot, createHoverStore, type HoverStore, type PlotLayer } from '../svg-plot.tsx';
@@ -66,6 +66,35 @@ function formatStepText(ms: number): string {
   return `${(ms / 3_600_000).toFixed(1)} 小时`;
 }
 
+function GlowFilter({ id, stdDeviation, box = [-50, -50, 4000, 1000] }: { id: string; stdDeviation: number; box?: readonly [number, number, number, number] }) {
+  return (
+    <filter id={id} filterUnits="userSpaceOnUse" x={box[0]} y={box[1]} width={box[2]} height={box[3]}>
+      <feGaussianBlur stdDeviation={stdDeviation} result="b" />
+      <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  );
+}
+
+function HatchPattern({ id }: { id: string }) {
+  return (
+    <pattern id={id} width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--error)" strokeOpacity="0.24" strokeWidth="2" />
+    </pattern>
+  );
+}
+
+const buildArbConfigBounds = (
+  config: ArbConfig, livePerTradeUsd: number, liveSlippageBps: number, minFloorUsd: number,
+): ArbConfigBounds => ({
+  minEntryBps: config.minEntryBps, maxEntryBps: config.maxEntryBps,
+  minExitBps: config.minExitBps, maxExitBps: config.maxExitBps,
+  minIocSlippageBps: config.minIocSlippageBps, maxIocSlippageBps: config.maxIocSlippageBps,
+  clipUsd: config.clipUsd, livePerTradeUsd, liveSlippageBps,
+  maxPairNotionalUsd: config.maxPairNotionalUsd, maxClipsPerPair: config.maxClipsPerPair,
+  clipStepBps: config.clipStepBps, maxFundingTiltBps: config.maxFundingTiltBps,
+  minFloorUsd, openMode: config.openMode,
+});
+
 /** 候选配对行内迷你入场阈值曲线或范围指示 */
 export function ArbMiniSpark({ row }: { row: ArbCandidateView }) {
   const uid = useId().replace(/:/g, '');
@@ -76,12 +105,7 @@ export function ArbMiniSpark({ row }: { row: ArbCandidateView }) {
     return (
       <div className="vl-arb-spark-cell" aria-label={`${row.symbol} 近阶段入场阈值变化`}>
         <svg className="vl-arb-spark-svg" viewBox="0 0 88 22" width="88" height="22" aria-hidden="true">
-          <defs>
-            <filter id={`sp-${uid}`} filterUnits="userSpaceOnUse" x="-10" y="-10" width="108" height="42">
-              <feGaussianBlur stdDeviation="1.1" result="b" />
-              <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-            </filter>
-          </defs>
+          <defs><GlowFilter id={`sp-${uid}`} stdDeviation={1.1} box={[-10, -10, 108, 42]} /></defs>
           {geom.cheapPath ? (
             <polyline points={geom.cheapPath} fill="none" stroke="var(--emerald)" strokeWidth="1.2" strokeOpacity="0.7" />
           ) : null}
@@ -143,15 +167,7 @@ function ArbGaugeCard({
       <div className="vl-arb-gauge-title">{title}</div>
       <div className="vl-arb-gauge-ring">
         <svg viewBox="0 0 124 74" width="124" height="74" aria-hidden="true">
-          <defs>
-            <filter id={glowId} filterUnits="userSpaceOnUse" x="-16" y="-16" width="156" height="106">
-              <feGaussianBlur stdDeviation="2.2" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-          </defs>
+          <defs><GlowFilter id={glowId} stdDeviation={2.2} box={[-16, -16, 156, 106]} /></defs>
           <path d={geom.trackPath} fill="none" stroke="var(--surface-5)" strokeWidth="6" strokeLinecap="round" />
           {geom.valuePath ? (
             <path d={geom.valuePath} fill="none" stroke={`var(--gauge-${tone})`} strokeWidth="6" strokeLinecap="round" filter={`url(#${glowId})`} />
@@ -298,6 +314,72 @@ function ArbFormulaBar({
   );
 }
 
+type TrackLegendItem = readonly [swatch: string, label: string];
+
+const TRACK1_LEGEND: readonly TrackLegendItem[] = [
+  ['accent glow', '卖A入场'], ['emerald glow', '买A入场'], ['warning dashed', '成本底线'],
+  ['purple dashed', '过冲出场'], ['info', '实时偏离脉冲'], ['blocked', '受阻区'],
+];
+const TRACK2_LEGEND: readonly TrackLegendItem[] = [
+  ['info', 'P90/95 统计'], ['warning dashed', '成本底线'], ['error', '遥测惩罚'],
+  ['accent', '卖A倾斜'], ['emerald dashed', '买A倾斜'],
+];
+const TRACK3A_LEGEND: readonly TrackLegendItem[] = [
+  ['warning glow', 'IOC 滑点'], ['error', '有效滑点'], ['purple', '1k 冲击'], ['muted dashed', '盘口宽'],
+];
+const ZERO_REF = [{ y: 0, color: 'var(--surface-6)', dash: '2 3' }];
+const bpsYTick = (v: number) => `${plain(v, 0)}`;
+const usdYTick = (v: number) => `${Math.round(v)}`;
+
+interface ArbTrackSpec {
+  title: string;
+  legend: readonly TrackLegendItem[];
+  boxClass: 'tall' | 'mid' | 'low';
+  height: number;
+  axis: { domain: [number, number]; ticks: number[] };
+  yTick: (value: number) => string;
+  layers: PlotLayer[];
+  references: { y: number; color: string; dash?: string }[];
+  hatchId: string;
+  glows?: readonly [id: string, stdDeviation: number][];
+  label: string;
+  tooltip: (row: ArbPlotRow) => ReactNode;
+}
+
+function ArbTrackCard({ spec, series, xDomain, xTick, hover, makeUnderlay }: {
+  spec: ArbTrackSpec;
+  series: ReturnType<typeof buildArbPlotSeries>;
+  xDomain: [number, number];
+  xTick: (time: number) => string;
+  hover: HoverStore;
+  makeUnderlay: (patternId: string) => (scales: { x: (t: number) => number }, rect: { y: number; height: number }) => ReactNode;
+}) {
+  const underlay = useMemo(() => makeUnderlay(spec.hatchId), [makeUnderlay, spec.hatchId]);
+  const defs = useMemo(
+    () => <>{spec.glows?.map(([id, sd]) => <GlowFilter key={id} id={id} stdDeviation={sd} />)}<HatchPattern id={spec.hatchId} /></>,
+    [spec.glows, spec.hatchId],
+  );
+  return (
+    <div className="vl-arb-track">
+      <div className="vl-arb-track-head">
+        <strong>{spec.title}</strong>
+        <div className="vl-arb-legend-inline">
+          {spec.legend.map(([swatch, label]) => <span key={label}><i className={`sw ${swatch}`} />{label}</span>)}
+        </div>
+      </div>
+      <div className={`vl-arb-plot-box ${spec.boxClass}`}>
+        <SvgPlot
+          rows={series.rows} hoverRows={series.hoverRows} xDomain={xDomain}
+          yDomain={spec.axis.domain} yTicks={spec.axis.ticks} yTick={spec.yTick} xTick={xTick}
+          layers={spec.layers} references={spec.references} underlay={underlay} defs={defs}
+          margin={CHART_MARGIN} height={spec.height} label={spec.label} hover={hover}
+          tooltip={row => spec.tooltip(row as ArbPlotRow)}
+        />
+      </div>
+    </div>
+  );
+}
+
 /** 共享 HoverStore 的三轨联动示波器（同时用于实时页面演化和回测轨迹） */
 export function ArbOscilloscopeCharts({
   points,
@@ -347,10 +429,6 @@ export function ArbOscilloscopeCharts({
   const glowEmerald = `ge-${uid}`;
   const glowWarn = `gw-${uid}`;
   const glowEmerald3b = `ge3b-${uid}`;
-  const hatch1 = `h1-${uid}`;
-  const hatch2 = `h2-${uid}`;
-  const hatch3a = `h3a-${uid}`;
-  const hatch3b = `h3b-${uid}`;
 
   const track1Layers: PlotLayer[] = useMemo(() => [
     { kind: 'area', key: 'entryBpsRich', lower: 'entryBpsCheap', fill: 'var(--accent)', opacity: 0.1 },
@@ -424,240 +502,98 @@ export function ArbOscilloscopeCharts({
     [bands],
   );
 
-  const underlay1 = useMemo(() => makeUnderlay(hatch1), [makeUnderlay, hatch1]);
-  const underlay2 = useMemo(() => makeUnderlay(hatch2), [makeUnderlay, hatch2]);
-  const underlay3a = useMemo(() => makeUnderlay(hatch3a), [makeUnderlay, hatch3a]);
-  const underlay3b = useMemo(() => makeUnderlay(hatch3b), [makeUnderlay, hatch3b]);
-
-  const hatchPattern = (id: string) => (
-    <pattern id={id} width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
-      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--error)" strokeOpacity="0.24" strokeWidth="2" />
-    </pattern>
-  );
-
-  const defs1 = (
-    <>
-      <filter id={glowAccent} filterUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="1000">
-        <feGaussianBlur stdDeviation="2.1" result="b" />
-        <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-      </filter>
-      <filter id={glowEmerald} filterUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="1000">
-        <feGaussianBlur stdDeviation="1.9" result="b" />
-        <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-      </filter>
-      {hatchPattern(hatch1)}
-    </>
-  );
-  const defs2 = hatchPattern(hatch2);
-  const defs3a = (
-    <>
-      <filter id={glowWarn} filterUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="1000">
-        <feGaussianBlur stdDeviation="1.9" result="b" />
-        <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-      </filter>
-      {hatchPattern(hatch3a)}
-    </>
-  );
-  const defs3b = (
-    <>
-      <filter id={glowEmerald3b} filterUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="1000">
-        <feGaussianBlur stdDeviation="1.9" result="b" />
-        <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-      </filter>
-      {hatchPattern(hatch3b)}
-    </>
-  );
+  const track1Glows = useMemo<readonly [string, number][]>(() => [[glowAccent, 2.1], [glowEmerald, 1.9]], [glowAccent, glowEmerald]);
+  const track3aGlows = useMemo<readonly [string, number][]>(() => [[glowWarn, 1.9]], [glowWarn]);
+  const track3bGlows = useMemo<readonly [string, number][]>(() => [[glowEmerald3b, 1.9]], [glowEmerald3b]);
 
   if (!points.length || !track1Axis) {
     return <TableEmpty>当前时间窗口内暂无可绘制的参数演化轨迹</TableEmpty>;
   }
 
+  const xDomain: [number, number] = [from, to];
   const effCapUsd = Math.min(configBounds.clipUsd, configBounds.livePerTradeUsd, configBounds.maxPairNotionalUsd);
   const track3ClipRefs = Math.abs(effCapUsd - configBounds.minFloorUsd) < 1e-6
     ? [{ y: configBounds.minFloorUsd, color: 'var(--error)', dash: '4 3' }]
-    : [
-        { y: configBounds.minFloorUsd, color: 'var(--error)', dash: '4 3' },
-        { y: effCapUsd, color: 'var(--surface-6)', dash: '2 4' },
-      ];
+    : [{ y: configBounds.minFloorUsd, color: 'var(--error)', dash: '4 3' }, { y: effCapUsd, color: 'var(--surface-6)', dash: '2 4' }];
 
+  const tracks: readonly [ArbTrackSpec, ArbTrackSpec, ArbTrackSpec, ArbTrackSpec] = [
+    {
+      title: '轨 1 · 双方向自适应阈值通道 & 成本底线（bps）', legend: TRACK1_LEGEND,
+      boxClass: 'tall', height: 220, axis: track1Axis, yTick: bpsYTick,
+      layers: track1Layers, references: ZERO_REF, hatchId: `h1-${uid}`, glows: track1Glows,
+      label: `${labelPrefix} 入场出场阈值与成本底线演化`,
+      tooltip: r => {
+        const raw = series.pointByTime.get(r.time);
+        return (
+          <div className="vl-tip">
+            <b>{formatStamp(r.time)} · {regimeLabelOf(raw?.regime ?? null, regimeNames)}</b>
+            <span>状态</span><span>{raw?.ready ? '就绪' : raw?.blockedReason ?? '受阻'}</span>
+            <span>卖A / 买A 入场</span><span>{plain(r.entryBpsRich)} / {plain(r.entryBpsCheap)} bps</span>
+            <span>卖A / 买A 出场</span><span>{bps(r.exitBpsRich)} / {bps(r.exitBpsCheap)} bps</span>
+            <span>成本底线 / 止损</span><span>{plain(r.costFloorBps)} / {plain(r.stopBps, 0)} bps</span>
+            <span>实时偏离（卖A/买A）</span><span>{bps(r.richDeviation)} / {bps(r.cheapDeviation)} bps</span>
+          </div>
+        );
+      },
+    },
+    {
+      title: '轨 2 · 统计目标、遥测惩罚与资金费非对称倾斜（bps）', legend: TRACK2_LEGEND,
+      boxClass: 'mid', height: 145, axis: track2Axis ?? track1Axis, yTick: bpsYTick,
+      layers: track2Layers, references: ZERO_REF, hatchId: `h2-${uid}`,
+      label: `${labelPrefix} 驱动因子与资金费倾斜`,
+      tooltip: r => {
+        const raw = series.pointByTime.get(r.time);
+        return (
+          <div className="vl-tip">
+            <b>{formatStamp(r.time)} · 驱动因子</b>
+            <span>统计目标</span><span>{plain(r.statTargetBps)} bps（样本 {raw?.samples ?? '—'}）</span>
+            <span>成本底线 / 惩罚</span><span>{plain(r.costFloorBps)} / +{plain(r.telemetryAdjBps)} bps</span>
+            <span>费差（卖A买B）</span><span>{raw?.hourlyCarryRichBps === null || raw?.hourlyCarryRichBps === undefined ? '—' : `${signedBps(raw.hourlyCarryRichBps, 2)}/h`}</span>
+            <span>卖A / 买A 倾斜</span><span>{signedBps(r.fundingTiltRichBps)} / {signedBps(r.fundingTiltCheapBps)} bps</span>
+          </div>
+        );
+      },
+    },
+    {
+      title: `轨 3A · ${configBounds.openMode === 'sequential' ? '计算保护滑点（当前顺序模式按实盘限价执行）' : 'IOC 保护滑点、EWMA 滑点与盘口冲击'}（bps）`,
+      legend: TRACK3A_LEGEND, boxClass: 'low', height: 138,
+      axis: track3SlipAxis ?? { domain: [0, 35], ticks: [0, 10, 20, 30] }, yTick: bpsYTick,
+      layers: track3SlipLayers, references: [{ y: configBounds.liveSlippageBps, color: 'var(--error)', dash: '2 4' }],
+      hatchId: `h3a-${uid}`, glows: track3aGlows, label: `${labelPrefix} 保护滑点与盘口冲击`,
+      tooltip: r => (
+        <div className="vl-tip">
+          <b>{formatStamp(r.time)} · 滑点与冲击</b>
+          <span>计算 IOC 滑点</span><span>{plain(r.iocSlippageBps)} bps（实盘上限 {configBounds.liveSlippageBps}）</span>
+          <span>有效滑点（EWMA）</span><span>{plain(r.effSlippageBps)} bps</span>
+          <span>1k 盘口冲击 / 盘口宽</span><span>{r.impact1kBps === null ? '—' : `${plain(r.impact1kBps)} bps`} / {plain(r.bookCostBps)} bps</span>
+        </div>
+      ),
+    },
+    {
+      title: '轨 3B · 动态自适应切片额度 & 最小下单底线（USD）',
+      legend: [['emerald glow', '有效切片'], ['error dashed', `最小下单底线 (${configBounds.minFloorUsd} USD)`]],
+      boxClass: 'low', height: 138, axis: track3ClipAxis ?? { domain: [0, 500], ticks: [0, 250, 500] }, yTick: usdYTick,
+      layers: track3ClipLayers, references: track3ClipRefs,
+      hatchId: `h3b-${uid}`, glows: track3bGlows, label: `${labelPrefix} 动态切片额度演化`,
+      tooltip: r => (
+        <div className="vl-tip">
+          <b>{formatStamp(r.time)} · 切片额度</b>
+          <span>自适应切片</span><span>{usd(r.clipUsd, 0)}（名义上限 {usd(effCapUsd, 0)}）</span>
+          <span>最小下单底线</span><span>{usd(configBounds.minFloorUsd, 0)}</span>
+          <span>1k 盘口冲击</span><span>{r.impact1kBps === null ? '—' : `${plain(r.impact1kBps)} bps`}</span>
+        </div>
+      ),
+    },
+  ];
+
+  const shared = { series, xDomain, xTick, hover: store, makeUnderlay };
   return (
     <div className="vl-arb-tracks">
-      <div className="vl-arb-track">
-        <div className="vl-arb-track-head">
-          <strong>轨 1 · 双方向自适应阈值通道 &amp; 成本底线（bps）</strong>
-          <div className="vl-arb-legend-inline">
-            <span><i className="sw accent glow" />卖A入场</span>
-            <span><i className="sw emerald glow" />买A入场</span>
-            <span><i className="sw warning dashed" />成本底线</span>
-            <span><i className="sw purple dashed" />过冲出场</span>
-            <span><i className="sw info" />实时偏离脉冲</span>
-            <span><i className="sw blocked" />受阻区</span>
-          </div>
-        </div>
-        <div className="vl-arb-plot-box tall">
-          <SvgPlot
-            rows={series.rows}
-            hoverRows={series.hoverRows}
-            xDomain={[from, to]}
-            yDomain={track1Axis.domain}
-            yTicks={track1Axis.ticks}
-            yTick={v => `${plain(v, 0)}`}
-            xTick={xTick}
-            layers={track1Layers}
-            references={[{ y: 0, color: 'var(--surface-6)', dash: '2 3' }]}
-            underlay={underlay1}
-            defs={defs1}
-            margin={CHART_MARGIN}
-            height={220}
-            label={`${labelPrefix} 入场出场阈值与成本底线演化`}
-            hover={store}
-            tooltip={row => {
-              const r = row as ArbPlotRow;
-              const raw = series.pointByTime.get(r.time);
-              return (
-                <div className="vl-tip">
-                  <b>{formatStamp(r.time)} · {regimeLabelOf(raw?.regime ?? null, regimeNames)}</b>
-                  <span>状态</span><span>{raw?.ready ? '就绪' : raw?.blockedReason ?? '受阻'}</span>
-                  <span>卖A / 买A 入场</span><span>{plain(r.entryBpsRich)} / {plain(r.entryBpsCheap)} bps</span>
-                  <span>卖A / 买A 出场</span><span>{bps(r.exitBpsRich)} / {bps(r.exitBpsCheap)} bps</span>
-                  <span>成本底线 / 止损</span><span>{plain(r.costFloorBps)} / {plain(r.stopBps, 0)} bps</span>
-                  <span>实时偏离（卖A/买A）</span><span>{bps(r.richDeviation)} / {bps(r.cheapDeviation)} bps</span>
-                </div>
-              );
-            }}
-          />
-        </div>
-      </div>
-
-      <div className="vl-arb-track">
-        <div className="vl-arb-track-head">
-          <strong>轨 2 · 统计目标、遥测惩罚与资金费非对称倾斜（bps）</strong>
-          <div className="vl-arb-legend-inline">
-            <span><i className="sw info" />P90/95 统计</span>
-            <span><i className="sw warning dashed" />成本底线</span>
-            <span><i className="sw error" />遥测惩罚</span>
-            <span><i className="sw accent" />卖A倾斜</span>
-            <span><i className="sw emerald dashed" />买A倾斜</span>
-          </div>
-        </div>
-        <div className="vl-arb-plot-box mid">
-          <SvgPlot
-            rows={series.rows}
-            hoverRows={series.hoverRows}
-            xDomain={[from, to]}
-            yDomain={(track2Axis ?? track1Axis).domain}
-            yTicks={(track2Axis ?? track1Axis).ticks}
-            yTick={v => `${plain(v, 0)}`}
-            xTick={xTick}
-            layers={track2Layers}
-            references={[{ y: 0, color: 'var(--surface-6)', dash: '2 3' }]}
-            underlay={underlay2}
-            defs={defs2}
-            margin={CHART_MARGIN}
-            height={145}
-            label={`${labelPrefix} 驱动因子与资金费倾斜`}
-            hover={store}
-            tooltip={row => {
-              const r = row as ArbPlotRow;
-              const raw = series.pointByTime.get(r.time);
-              return (
-                <div className="vl-tip">
-                  <b>{formatStamp(r.time)} · 驱动因子</b>
-                  <span>统计目标</span><span>{plain(r.statTargetBps)} bps（样本 {raw?.samples ?? '—'}）</span>
-                  <span>成本底线 / 惩罚</span><span>{plain(r.costFloorBps)} / +{plain(r.telemetryAdjBps)} bps</span>
-                  <span>费差（卖A买B）</span><span>{raw?.hourlyCarryRichBps === null || raw?.hourlyCarryRichBps === undefined ? '—' : `${signedBps(raw.hourlyCarryRichBps, 2)}/h`}</span>
-                  <span>卖A / 买A 倾斜</span><span>{signedBps(r.fundingTiltRichBps)} / {signedBps(r.fundingTiltCheapBps)} bps</span>
-                </div>
-              );
-            }}
-          />
-        </div>
-      </div>
-
+      <ArbTrackCard spec={tracks[0]} {...shared} />
+      <ArbTrackCard spec={tracks[1]} {...shared} />
       <div className="vl-arb-track-pair">
-        <div className="vl-arb-track">
-          <div className="vl-arb-track-head">
-            <strong>
-              轨 3A · {configBounds.openMode === 'sequential' ? '计算保护滑点（当前顺序模式按实盘限价执行）' : 'IOC 保护滑点、EWMA 滑点与盘口冲击'}（bps）
-            </strong>
-            <div className="vl-arb-legend-inline">
-              <span><i className="sw warning glow" />IOC 滑点</span>
-              <span><i className="sw error" />有效滑点</span>
-              <span><i className="sw purple" />1k 冲击</span>
-              <span><i className="sw muted dashed" />盘口宽</span>
-            </div>
-          </div>
-          <div className="vl-arb-plot-box low">
-            <SvgPlot
-              rows={series.rows}
-              hoverRows={series.hoverRows}
-              xDomain={[from, to]}
-              yDomain={(track3SlipAxis ?? { domain: [0, 35], ticks: [0, 10, 20, 30] }).domain}
-              yTicks={(track3SlipAxis ?? { domain: [0, 35], ticks: [0, 10, 20, 30] }).ticks}
-              yTick={v => `${plain(v, 0)}`}
-              xTick={xTick}
-              layers={track3SlipLayers}
-              references={[{ y: configBounds.liveSlippageBps, color: 'var(--error)', dash: '2 4' }]}
-              underlay={underlay3a}
-              defs={defs3a}
-              margin={CHART_MARGIN}
-              height={138}
-              label={`${labelPrefix} 保护滑点与盘口冲击`}
-              hover={store}
-              tooltip={row => {
-                const r = row as ArbPlotRow;
-                return (
-                  <div className="vl-tip">
-                    <b>{formatStamp(r.time)} · 滑点与冲击</b>
-                    <span>计算 IOC 滑点</span><span>{plain(r.iocSlippageBps)} bps（实盘上限 {configBounds.liveSlippageBps}）</span>
-                    <span>有效滑点（EWMA）</span><span>{plain(r.effSlippageBps)} bps</span>
-                    <span>1k 盘口冲击 / 盘口宽</span><span>{r.impact1kBps === null ? '—' : `${plain(r.impact1kBps)} bps`} / {plain(r.bookCostBps)} bps</span>
-                  </div>
-                );
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="vl-arb-track">
-          <div className="vl-arb-track-head">
-            <strong>轨 3B · 动态自适应切片额度 &amp; 最小下单底线（USD）</strong>
-            <div className="vl-arb-legend-inline">
-              <span><i className="sw emerald glow" />有效切片</span>
-              <span><i className="sw error dashed" />最小下单底线 ({configBounds.minFloorUsd} USD)</span>
-            </div>
-          </div>
-          <div className="vl-arb-plot-box low">
-            <SvgPlot
-              rows={series.rows}
-              hoverRows={series.hoverRows}
-              xDomain={[from, to]}
-              yDomain={(track3ClipAxis ?? { domain: [0, 500], ticks: [0, 250, 500] }).domain}
-              yTicks={(track3ClipAxis ?? { domain: [0, 500], ticks: [0, 250, 500] }).ticks}
-              yTick={v => `${Math.round(v)}`}
-              xTick={xTick}
-              layers={track3ClipLayers}
-              references={track3ClipRefs}
-              underlay={underlay3b}
-              defs={defs3b}
-              margin={CHART_MARGIN}
-              height={138}
-              label={`${labelPrefix} 动态切片额度演化`}
-              hover={store}
-              tooltip={row => {
-                const r = row as ArbPlotRow;
-                return (
-                  <div className="vl-tip">
-                    <b>{formatStamp(r.time)} · 切片额度</b>
-                    <span>自适应切片</span><span>{usd(r.clipUsd, 0)}（名义上限 {usd(effCapUsd, 0)}）</span>
-                    <span>最小下单底线</span><span>{usd(configBounds.minFloorUsd, 0)}</span>
-                    <span>1k 盘口冲击</span><span>{r.impact1kBps === null ? '—' : `${plain(r.impact1kBps)} bps`}</span>
-                  </div>
-                );
-              }}
-            />
-          </div>
-        </div>
+        <ArbTrackCard spec={tracks[2]} {...shared} />
+        <ArbTrackCard spec={tracks[3]} {...shared} />
       </div>
     </div>
   );
@@ -714,23 +650,10 @@ export function ArbBacktestTraceChart({
   regimeNames?: Record<Regime, string>;
 }) {
   const [hover] = useState(createHoverStore);
-  const bounds: ArbConfigBounds = useMemo(() => ({
-    minEntryBps: config.minEntryBps,
-    maxEntryBps: config.maxEntryBps,
-    minExitBps: config.minExitBps,
-    maxExitBps: config.maxExitBps,
-    minIocSlippageBps: config.minIocSlippageBps,
-    maxIocSlippageBps: config.maxIocSlippageBps,
-    clipUsd: config.clipUsd,
-    livePerTradeUsd,
-    liveSlippageBps,
-    maxPairNotionalUsd: config.maxPairNotionalUsd,
-    maxClipsPerPair: config.maxClipsPerPair,
-    clipStepBps: config.clipStepBps,
-    maxFundingTiltBps: config.maxFundingTiltBps,
-    minFloorUsd,
-    openMode: config.openMode,
-  }), [config, livePerTradeUsd, liveSlippageBps, minFloorUsd]);
+  const bounds: ArbConfigBounds = useMemo(
+    () => buildArbConfigBounds(config, livePerTradeUsd, liveSlippageBps, minFloorUsd),
+    [config, livePerTradeUsd, liveSlippageBps, minFloorUsd],
+  );
 
   const summary = useMemo<ArbHistorySummary>(() => {
     let readyPoints = 0, blockedPoints = 0, regimeTransitions = 0, smoothedPoints = 0;
@@ -937,23 +860,8 @@ export function ArbAdaptivePanel({
   const bounds: ArbConfigBounds = useMemo(() => {
     const minQuoteA = selectedRow?.a.minQuote ?? 10;
     const minQuoteB = selectedRow?.b.minQuote ?? 10;
-    const liveBounds: ArbConfigBounds = {
-      minEntryBps: config.minEntryBps,
-      maxEntryBps: config.maxEntryBps,
-      minExitBps: config.minExitBps,
-      maxExitBps: config.maxExitBps,
-      minIocSlippageBps: config.minIocSlippageBps,
-      maxIocSlippageBps: config.maxIocSlippageBps,
-      clipUsd: config.clipUsd,
-      livePerTradeUsd,
-      liveSlippageBps,
-      maxPairNotionalUsd: config.maxPairNotionalUsd,
-      maxClipsPerPair: config.maxClipsPerPair,
-      clipStepBps: config.clipStepBps,
-      maxFundingTiltBps: config.maxFundingTiltBps,
-      minFloorUsd: Math.max(15, Math.ceil(minQuoteA * 1.2), Math.ceil(minQuoteB * 1.2)),
-      openMode: config.openMode,
-    };
+    const minFloor = Math.max(15, Math.ceil(minQuoteA * 1.2), Math.ceil(minQuoteB * 1.2));
+    const liveBounds = buildArbConfigBounds(config, livePerTradeUsd, liveSlippageBps, minFloor);
     return selectedRow ? liveBounds : (history?.symbol === targetKey ? history.configBounds : liveBounds);
   }, [history, targetKey, selectedRow, config, livePerTradeUsd, liveSlippageBps]);
 

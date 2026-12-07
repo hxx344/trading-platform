@@ -3,10 +3,9 @@
 // 引擎刷新冷却与在途失效（L089/L207）、隐私脱敏与只读令牌隔离（D4）。全部使用替身应答，不连外网。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import type { DexAccountsState } from '../src/dex/keys.ts';
 import { accountCurve, sampleEquity, sampleExtrema } from '../src/varlighter/account-curves.ts';
 import { createAccountCurveReader } from '../src/varlighter/account-curve-cache.ts';
@@ -77,11 +76,11 @@ test('零点权益摘要与全量合计的同轮规则一致，覆盖同刻、30
 });
 
 test('25,908 行权益：零点冷读只取索引摘要、300 点冷读两列，10 秒轮询复用结果并随换号、窗口、补录与清理失效', t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-equity-')), file = path.join(dir, 'varlighter.sqlite');
+  const dir = makeTempDir('dex-equity-'), file = path.join(dir, 'varlighter.sqlite');
   const store = openVarLighterStore(file), state: DexAccountsState = { accounts: { lighter: { accountIndex: 31 }, rh: { accountIndex: 32 }, entropy: { address: ADDRESS } }, problem: null };
   let clock = T0;
   const engine = createVarLighterEngine({ store, accounts: () => state, now: () => clock, connect: silent, fetchImpl: async () => { throw new Error('离线用例'); } });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const indices = ['lighter', 'rh', 'entropy'] as const;
   const since = T0 - 30 * 86_400_000, start = since + 8 * 60_000;
   const put = (venue: typeof indices[number], at: number, equity: number) => store.addAccountSnapshot({ venue, accountHash: accountHashOf(venue, state.accounts)!, at, equity, collateral: 100, available: 100, unrealizedPnl: 0, positions: 0 });
@@ -468,9 +467,9 @@ test('账户明细在所选场所内取最近 200 条，独立的分页截断仍
 });
 
 test('SQLite 账户快照：写入、按 account_hash 隔离与 30 天清理', t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-store-'));
+  const dir = makeTempDir('dex-acc-store-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   store.addAccountSnapshot({ venue: 'lighter', accountHash: 'h1', at: T0 - 40 * 86_400_000, equity: 100, collateral: 100, available: 90, unrealizedPnl: 0, positions: 0 });
   store.addAccountSnapshot({ venue: 'lighter', accountHash: 'h1', at: T0 - 3_600_000, equity: 120, collateral: 118, available: 95, unrealizedPnl: 2, positions: 1 });
   store.addAccountSnapshot({ venue: 'lighter', accountHash: 'h1', at: T0 - 3_600_000, equity: 999, collateral: 999, available: 999, unrealizedPnl: 0, positions: 0 });
@@ -482,7 +481,7 @@ test('SQLite 账户快照：写入、按 account_hash 隔离与 30 天清理', t
 });
 
 test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L089）、手动刷新冷却、脱敏与只读令牌拒绝', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-engine-'));
+  const dir = makeTempDir('dex-acc-engine-');
   let clock = T0;
   let releaseLighter!: () => void;
   let holdLighter = false;
@@ -525,7 +524,7 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
     accounts: () => envState, liveKeys, signerProblem: () => null,
     lighterAuth: async venue => venue === 'lighter' ? AUTH_SECRET : null,
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const signalFor = () => new AbortController().signal;
 
   await engine.refreshAccounts(signalFor);
@@ -614,7 +613,7 @@ test('引擎与接口：汇总完整性、凭据切换使在途读取失效（L0
 });
 
 test('L049：慢应答时账户资产与历史时间戳均记录请求发起时刻', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-l049-'));
+  const dir = makeTempDir('dex-acc-l049-');
   let clock = T0;
   const historyFetch = (async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { type: string };
@@ -631,7 +630,7 @@ test('L049：慢应答时账户资产与历史时间戳均记录请求发起时�
     accounts: () => ({ accounts: { entropy: { address: ADDRESS } }, problem: null }),
     signerProblem: () => null,
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const signalFor = () => new AbortController().signal;
 
   const accStart = clock;
@@ -648,7 +647,7 @@ test('L049：慢应答时账户资产与历史时间戳均记录请求发起时�
 });
 
 test('并发竞争与下采样：每场所序号防止旧读取/旧失败覆盖，换密钥不影响无关场所，pnlCurve 限 300 点', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-race-'));
+  const dir = makeTempDir('dex-acc-race-');
   let clock = T0;
   let releaseOldLighter!: () => void;
   let holdFirstLighter = true;
@@ -716,7 +715,7 @@ test('并发竞争与下采样：每场所序号防止旧读取/旧失败覆盖�
     liveKeys, signerProblem: () => null,
     lighterAuth: async () => AUTH_SECRET,
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const signalFor = () => new AbortController().signal;
 
   // 1. 先发起旧的账户与历史请求（在途挂起），接着推进时钟发起新请求并完成，最后放行旧请求（带失败或旧数据）。
@@ -755,7 +754,7 @@ test('并发竞争与下采样：每场所序号防止旧读取/旧失败覆盖�
 });
 
 test('账户资产视图：Entropy 统一账户从现货账本汇总权益、可用余额与现货明细，写入快照且不泄露地址', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-acc-unified-'));
+  const dir = makeTempDir('dex-acc-unified-');
   let clock = T0;
   const fetchImpl = (async (url: string, init: RequestInit) => {
     if (url.includes('hyperliquid.xyz/info')) {
@@ -787,7 +786,7 @@ test('账户资产视图：Entropy 统一账户从现货账本汇总权益、可
     accounts: () => ({ accounts: { entropy: { address: ADDRESS } }, problem: null }),
     signerProblem: () => null,
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const signalFor = () => new AbortController().signal;
 
   await engine.refreshAccounts(signalFor);
@@ -861,7 +860,7 @@ test('Entropy 剥头皮专用账户独立拉取 io 余额与历史，仅使用 e
 
 test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView 全维度去重；非统一 io + xyz 同地址各自独立汇总', async t => {
   // 1. entropy_scalp 与主 entropy 同址 -> 权益、保证金、浮盈、持仓、成交、资金费全部只计一次
-  const dir1 = mkdtempSync(path.join(tmpdir(), 'dex-acc-dedup-'));
+  const dir1 = makeTempDir('dex-acc-dedup-');
   const sameFetch = (async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { type: string; dex?: string };
     if (body.type === 'userAbstraction') return json('disabled');
@@ -887,7 +886,7 @@ test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView �
     accounts: () => ({ accounts: { entropy: { address: ADDRESS }, entropy_scalp: { address: ADDRESS.toUpperCase() } }, problem: null }),
     signerProblem: () => null,
   });
-  t.after(() => { eng1.close(); rmSync(dir1, { recursive: true, force: true }); });
+  t.after(() => { eng1.close(); removeTempDir(dir1); });
   await eng1.refreshAccounts(() => new AbortController().signal);
   await eng1.refreshAccountHistory(() => new AbortController().signal);
   const v1 = eng1.views.accounts();
@@ -910,7 +909,7 @@ test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView �
   assert.equal(v1.totals.fundingUsd30d, 0.12);
 
   // 2. 同一非统一主钱包同时启用 io (entropy) 与 xyz -> 各自读写各自净值与持仓，不共享去重，总额为两者之和
-  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-acc-nonuni-'));
+  const dir2 = makeTempDir('dex-acc-nonuni-');
   const store2 = openVarLighterStore(path.join(dir2, 'v.sqlite'));
   store2.setState(SETTINGS_KEY, { revision: 1, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [], combos: ['xyz|entropy'], pairs: [] }, T0);
   const sepFetch = (async (_url: string, init: RequestInit) => {
@@ -938,7 +937,7 @@ test('同一主地址同时配置 entropy 与 entropy_scalp 时，accountsView �
     accounts: () => ({ accounts: { entropy: { address: ADDRESS } }, problem: null }),
     signerProblem: () => null,
   });
-  t.after(() => { eng2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  t.after(() => { eng2.close(); removeTempDir(dir2); });
   await eng2.refreshAccounts(() => new AbortController().signal);
   await eng2.refreshAccountHistory(() => new AbortController().signal);
   const v2 = eng2.views.accounts();

@@ -77,33 +77,12 @@ import {
   type ApyxChartTab,
 } from './apyx-form.ts';
 import { clock } from './labels.ts';
+import { copyTextSafe } from './apyx-browser-utils.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
 const ApyxLoopVaultPanel = lazy(() => import('./ApyxLoopVaultPanel.tsx').then(m => ({ default: m.ApyxLoopVaultPanel })));
-
-async function copyTextOfflineSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch { /* fallback below */ }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.className = 'visually-hidden';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 /** P2-7：后端宕机时按本机固定身份构造最小离线的 CoW 金库应急视图，供冷钱包执行暂停/撤权/提资。 */
 function makeOfflineExecState(pin: VaultBinding): ApyxExecStateView {
@@ -555,7 +534,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
                   }}
                   onRefresh={async () => { await flashLive.refresh(); }}
                   onExpired={onExpired}
-                  onCopy={copyTextOfflineSafe}
+                  onCopy={copyTextSafe}
                 />
               </Suspense>
             </LazyBoundary>
@@ -587,7 +566,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               offlineEmergency
               onRefresh={async () => { await execLive.refresh(); }}
               onExpired={onExpired}
-              onCopy={copyTextOfflineSafe}
+              onCopy={copyTextSafe}
             />
           ) : null}
         </div>

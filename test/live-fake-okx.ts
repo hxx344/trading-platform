@@ -3,31 +3,26 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import type { OrderRequest } from '../src/connector.ts';
 import type { AccountBinding } from '../src/contracts.ts';
+import { FakeVenueBase, NOW, json, makeOrder, type Row } from './helpers/fake-venue.ts';
 
-export const KEY = 'okx-test-key', SECRET = 'okx-test-secret', PASSPHRASE = 'okx-pass-phrase', NOW = 1_800_000_000_000, UID = '5551234567';
+export { NOW, json, type Row };
+export const KEY = 'okx-test-key', SECRET = 'okx-test-secret', PASSPHRASE = 'okx-pass-phrase', UID = '5551234567';
 export const CREDENTIALS = { apiKey: KEY, apiSecret: SECRET, passphrase: PASSPHRASE };
-export type Row = Record<string, unknown>;
 export interface Call { method: string; path: string; params: URLSearchParams; body: Row | null; apiKey: string | null; expTime: string | null }
-export const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 export const ok = (data: unknown[]): Response => json({ code: '0', msg: '', data });
 /** A refusal of a whole request (code in the envelope). */
 export const fail = (code: string, msg = 'error', status = 200): Response => json({ code, msg, data: [] }, status);
 /** A refused write: code 1 with the one row's sCode, as OKX answers order requests. */
 export const failWrite = (sCode: string, sMsg = 'refused', status = 200): Response => json({ code: '1', msg: 'All operations failed', data: [{ clOrdId: '', ordId: '', sCode, sMsg, tag: '' }] }, status);
 export const binding = (overrides: Partial<AccountBinding> = {}): AccountBinding => ({ venue: 'okx', environment: 'mainnet', accountId: UID, accountMode: 'cross', credentialVersion: 1, ...overrides });
-export const order = (overrides: Partial<OrderRequest> = {}): OrderRequest => ({
-  clientOrderId: 'pa1-0123456789abcdef01234567-0', symbol: 'CLUSDT', side: 'buy', positionSide: 'long', quantity: '20', type: 'limit', limitPrice: '70.5', timeInForce: 'ioc', reduceOnly: false, ...overrides,
-});
+export const order = (overrides: Partial<OrderRequest> = {}): OrderRequest => makeOrder(overrides, { quantity: '20' });
 export const INST: Record<string, string> = { CLUSDT: 'CL-USDT-SWAP', BZUSDT: 'BZ-USDT-SWAP', SKHYUSDT: 'SKHY-USDT-SWAP', SKHYNIXUSDT: 'SKHYNIX-USDT-SWAP' };
 export const instrumentRow = (instId: string, overrides: Row = {}): Row => ({
   instType: 'SWAP', instId, uly: instId.replace('-SWAP', ''), ctType: 'linear', settleCcy: 'USDT', ctValCcy: instId.split('-')[0], ctVal: '0.1', ctMult: '1',
   tickSz: '0.01', lotSz: '1', minSz: '1', maxLmtSz: '100000', maxMktSz: '5000', maxLmtAmt: '20000000', maxMktAmt: '1000000', state: 'live', ...overrides,
 });
 
-export class FakeOkx {
-  clock = NOW;
-  serverSkew = 0;
-  calls: Call[] = [];
+export class FakeOkx extends FakeVenueBase<Call> {
   posMode: 'net_mode' | 'long_short_mode' = 'net_mode';
   config: Row = { uid: UID, mainUid: UID, acctLv: '2', perm: 'read_only,trade', ip: '203.0.113.7', label: 'pa', level: 'Lv1' };
   instruments: Row[] = Object.values(INST).map(instId => instrumentRow(instId));
@@ -51,15 +46,9 @@ export class FakeOkx {
   liveAfterCancel = 0;
   overlaps = 0;
   book = { bid: '70.10', ask: '70.12' };
-  /** Every order moves the one-way position kept per symbol (in contracts). */
-  net = new Map<string, number>();
-  scripted = new Map<string, ((call: Call) => Response | Promise<Response>)[]>();
   nextOrderId = 700_000_000_000_000_001n;
 
-  script(route: string, ...replies: ((call: Call) => Response | Promise<Response>)[]): void { this.scripted.set(route, [...(this.scripted.get(route) ?? []), ...replies]); }
-  count(route: string): number { return this.calls.filter(call => `${call.method} ${call.path}` === route).length; }
-  last(route: string): Call { return this.calls.filter(call => `${call.method} ${call.path}` === route).at(-1)!; }
-  move(instId: string, side: unknown, quantity: number): void { this.net.set(instId, (this.net.get(instId) ?? 0) + (side === 'buy' ? quantity : -quantity)); }
+  move(instId: string, side: unknown, quantity: number): void { this.adjustNet(instId, side === 'buy' ? quantity : -quantity); }
   findOrder(instId: unknown, ordId: unknown, clOrdId: unknown): Row | undefined {
     const row = typeof ordId === 'string' ? [...this.orders.values()].find(item => item.ordId === ordId) : this.orders.get(clOrdId as string);
     return row?.instId === instId ? row : undefined;
@@ -70,11 +59,11 @@ export class FakeOkx {
     assert.equal(parsed.origin, 'https://www.okx.com');
     assert.equal(init.redirect, 'error');
     const call: Call = { method: init.method ?? 'GET', path: parsed.pathname, params: parsed.searchParams, body: body ? JSON.parse(body) as Row : null, apiKey: headers.get('OK-ACCESS-KEY'), expTime: headers.get('expTime') };
-    this.calls.push(call);
-    const route = `${call.method} ${call.path}`, queue = this.scripted.get(route), p = call.params;
+    const route = this.recordCall(call), p = call.params;
     if (call.path.startsWith('/api/v5/public/') || call.path.startsWith('/api/v5/market/')) {
       assert.equal(headers.get('OK-ACCESS-KEY'), null, '公共接口不带密钥');
-      if (queue?.length) return queue.shift()!(call);
+      const scripted = this.nextScripted(route, call);
+      if (scripted) return scripted;
       if (call.path === '/api/v5/public/time') return ok([{ ts: String(this.clock + this.serverSkew) }]);
       if (call.path === '/api/v5/public/instruments') return ok(this.instruments.filter(row => row.instId === p.get('instId')));
       if (call.path === '/api/v5/market/books') return ok([{ asks: [[this.book.ask, '125', '0', '3']], bids: [[this.book.bid, '310', '0', '5']], ts: String(this.clock - 250) }]);
@@ -82,7 +71,8 @@ export class FakeOkx {
     const refused = this.checkSignature(headers, call.method, `${parsed.pathname}${parsed.search}`, body);
     if (refused) return refused;
     if (call.method === 'POST') assert.equal(headers.get('Content-Type'), 'application/json');
-    if (queue?.length) return queue.shift()!(call);
+    const scripted = this.nextScripted(route, call);
+    if (scripted) return scripted;
     switch (route) {
       case 'GET /api/v5/account/config': return ok([{ ...this.config, posMode: this.posMode }]);
       case 'GET /api/v5/account/balance': return ok([this.balance]);

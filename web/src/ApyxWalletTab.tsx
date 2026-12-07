@@ -1,14 +1,14 @@
 // Apyx「热钱包与授权」页签（#/apyx/wallet，docs/apyx.md 第 6 & 8 节）。
 // 未配置时绑定通用金库（支持粘贴或导入 profile.json）；已绑定时展示本机身份核对、检查清单、金库状态与冷钱包 Owner 操作台。
 // 传统 EOA 热钱包不再提供接入入口，已有的 EOA 配置只保留撤销授权与移除。
-import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import { ChevronDown, ExternalLink, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
-import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
+import { copyTextSafe } from './apyx-browser-utils.ts';
 import {
   bindingMatchesWallet,
   clearVaultBinding,
@@ -20,7 +20,7 @@ import {
   vaultBackendConflictReason,
   type VaultBinding,
 } from './apyx-vault-binding.ts';
-import { confirmedDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
+import { ProfileJsonFileButton, runApyxDomainTrade, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime } from './apyx-form.ts';
 import {
   APYX_EXEC_BASE,
@@ -49,34 +49,10 @@ export interface ApyxWalletTabProps {
   onExpired: () => void;
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch { /* fallback below */ }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.className = 'visually-hidden';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }: ApyxWalletTabProps) {
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
-  const profileFileRef = useRef<HTMLInputElement | null>(null);
-  const pinProfileFileRef = useRef<HTMLInputElement | null>(null);
 
   const [profileJsonInput, setProfileJsonInput] = useState('');
   const [vaultAddressInput, setVaultAddressInput] = useState('');
@@ -103,7 +79,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   };
   // P2-4 / P1-18：后端返回 HTTP 200 未配置、mode==='eoa' 或与本机 6 元组任一冲突时，允许按本机身份切入纯本机应急恢复模式
   const [forceOfflineConsole, setForceOfflineConsole] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<ApyxNotice | null>(null);
   useEffect(() => {
     if (!binding) setForceOfflineConsole(false);
   }, [binding]);
@@ -137,20 +113,6 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         ? '已从 profile.json 填入，请核对后点击「核对并保存本机身份」'
         : '已从 profile.json 填入表单，请核对后填入 Operator 私钥并绑定',
     });
-  };
-
-  const handleProfileFileChange = async (file: File | null | undefined, forPin = false) => {
-    if (!file) return;
-    if (file.size > 64 * 1024) {
-      setNotice({ tone: 'error', text: 'profile.json 文件过大（上限 64 KB）' });
-      return;
-    }
-    try {
-      const content = await file.text();
-      applyProfileJson(content, forPin);
-    } catch {
-      setNotice({ tone: 'error', text: '读取本地 profile.json 文件失败' });
-    }
   };
 
   const handleSetupWallet = async () => {
@@ -271,29 +233,24 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       setNotice({ tone: 'warning', text: '确认期间钱包模式、地址或 RPC 节点已变化，已中止撤销，请重新核对' });
       return;
     }
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'approve',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/wallet/approve`), {
-          body: { requestId, token, amount: '0', confirmWallet: addr },
-          timeoutMs: 45_000,
-        }),
-        {
-          accepts: reply => [...reply.wallet.pendingApproves, ...reply.wallet.recentApproves]
-            .some(tx => tx.token === token && !snapApproveHashes.has(tx.txHash)),
-        },
-      );
-      if (res.state === 'submitted') setNotice({ tone: 'info', text: `已发送 ${token} 撤销授权主网交易，等待链上确认` });
-      else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      await onRefresh();
-    } catch (error) {
-      handleError(error, '发送撤销授权交易失败');
-    } finally {
-      setBusySync(false);
-    }
+    await runApyxDomainTrade<ApyxExecStateView, boolean>({
+      busyKey: true,
+      idleBusy: false,
+      setBusySync,
+      setNotice,
+      onExpired,
+      onRefresh,
+      op: 'approve',
+      path: `${APYX_EXEC_BASE}/wallet/approve`,
+      body: requestId => ({ requestId, token, amount: '0', confirmWallet: addr }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply => [...reply.wallet.pendingApproves, ...reply.wallet.recentApproves]
+          .some(tx => tx.token === token && !snapApproveHashes.has(tx.txHash)),
+      },
+      onSubmitted: () => ({ tone: 'info', text: `已发送 ${token} 撤销授权主网交易，等待链上确认` }),
+      errorFallback: '发送撤销授权交易失败',
+    });
   };
   const w = state.wallet;
   const oc = w.onchain;
@@ -482,26 +439,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             <div className="apyx-subcard" aria-label="导入 profile.json">
               <div className="apyx-subcard-head">
                 <h3>导入 profile.json</h3>
-                <div className="apyx-btn-row">
-                  <input
-                    ref={profileFileRef}
-                    type="file"
-                    accept=".json,application/json"
-                    className="visually-hidden"
-                    onChange={e => {
-                      void handleProfileFileChange(e.target.files?.[0], false);
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => profileFileRef.current?.click()}
-                  >
-                    <Upload size={14} aria-hidden="true" /> 选择本地 profile.json
-                  </button>
-                </div>
+                <ProfileJsonFileButton
+                  label="选择本地 profile.json"
+                  disabled={busy}
+                  onApply={content => applyProfileJson(content, false)}
+                  onError={text => setNotice({ tone: 'error', text })}
+                />
               </div>
               <div className="apyx-field">
                 <label htmlFor="apyx-profile-json">或粘贴 profile.json 内容</label>
@@ -580,25 +523,11 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
           <section className="apyx-card" aria-label="核对本机金库身份">
             <div className="apyx-card-head">
               <h3>核对本机金库身份</h3>
-              <div className="apyx-btn-row">
-                <input
-                  ref={pinProfileFileRef}
-                  type="file"
-                  accept=".json,application/json"
-                  className="visually-hidden"
-                  onChange={e => {
-                    void handleProfileFileChange(e.target.files?.[0], true);
-                    e.target.value = '';
-                  }}
-                />
-                <button
-                  type="button"
-                  className="button secondary"
-                  onClick={() => pinProfileFileRef.current?.click()}
-                >
-                  <Upload size={14} aria-hidden="true" /> 从 profile.json 导入核对
-                </button>
-              </div>
+              <ProfileJsonFileButton
+                label="从 profile.json 导入核对"
+                onApply={content => applyProfileJson(content, true)}
+                onError={text => setNotice({ tone: 'error', text })}
+              />
             </div>
             {bindingMatches && !bindingOperatorComplete ? (
               <Callout tone="warning">
@@ -771,19 +700,11 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             </summary>
             <div className="apyx-details-body">
               <div className="apyx-btn-row">
-                <input
-                  ref={pinProfileFileRef}
-                  type="file"
-                  accept=".json,application/json"
-                  className="visually-hidden"
-                  onChange={e => {
-                    void handleProfileFileChange(e.target.files?.[0], true);
-                    e.target.value = '';
-                  }}
+                <ProfileJsonFileButton
+                  label="从 profile.json 导入"
+                  onApply={content => applyProfileJson(content, true)}
+                  onError={text => setNotice({ tone: 'error', text })}
                 />
-                <button type="button" className="button secondary" onClick={() => pinProfileFileRef.current?.click()}>
-                  <Upload size={14} aria-hidden="true" /> 从 profile.json 导入
-                </button>
               </div>
               <div className="apyx-field">
                 <label htmlFor="apyx-eoa-pin-profile-json">粘贴 profile.json（可选）</label>

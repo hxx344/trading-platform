@@ -1,9 +1,9 @@
 // 阶段 1 快速下单管线专项测试（fast EIP-712 对拍与基准、单次 saveLiveIntent 与 #9 回滚、dirty 重扫、WAL checkpointPassive、history-worker 与 lead-runtime-worker）。
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import test from 'node:test';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import { Wallet } from 'ethers';
@@ -96,9 +96,9 @@ test('fast EIP-712：warmSecp256k1 后随机多组 signL1Action 与 ethers.Walle
 });
 
 test('live.ts 热路径：单次 saveLiveIntent 开仓、onOrderSent 后置于 place() 发起、#9 失败草稿保存与 dirty 重扫', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-fast-live-'));
+  const dir = makeTempDir('tp-fast-live-');
   const rawStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rawStore.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { rawStore.close(); removeTempDir(dir); });
 
   const keys = createLiveKeysStore(dir);
   keys.set('lighter', { accountIndex: 987654, apiKeyIndex: 5, privateKey: LIGHTER_KEY });
@@ -226,10 +226,10 @@ test('live.ts 热路径：单次 saveLiveIntent 开仓、onOrderSent 后置于 p
 });
 
 test('store.ts：prepareSampleAfterAt（含新旧两表）与 WAL checkpointPassive', t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-store-fast-'));
+  const dir = makeTempDir('tp-store-fast-');
   const file = path.join(dir, 'varlighter.sqlite');
   const store = openVarLighterStore(file);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   const key = 'var:NVDA|rh:NVDA';
   store.addSamples([makeSample(key, T0 + 10_000, 100, 100), makeSample(key, T0 + 30_000, 101, 101)]);
@@ -254,9 +254,9 @@ test('store.ts：prepareSampleAfterAt（含新旧两表）与 WAL checkpointPass
 });
 
 test('文件库 PASSIVE 后台检查点保留在读快照，解除读锁后补齐，路径失效不新建库', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-wal-')), file = path.join(dir, '历史 #1.sqlite');
+  const dir = makeTempDir('tp-dex-wal-'), file = path.join(dir, '历史 #1.sqlite');
   const store = openVarLighterStore(file), reader = new DatabaseSync(file, { readOnly: true });
-  t.after(() => { reader.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { reader.close(); store.close(); removeTempDir(dir); });
   const key = 'var:NVDA|rh:NVDA';
   store.addSamples([makeSample(key, T0, 100, 100)]);
   reader.exec('BEGIN');
@@ -302,9 +302,8 @@ test('主循环检查点失败下周期再试，在途去重，停服等它退�
 });
 
 test('history-worker.ts：真实临时库下 loop 运行期间 symbolAsync 走只读工作线程并与同步结果一致（含并发去重）', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-hist-worker-'));
+  const dir = makeTempDir('tp-hist-worker-', t);
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
 
   const key = 'rh:BTC|lighter:BTC';
   store.setState(SETTINGS_KEY, {
@@ -379,8 +378,7 @@ test('lead-runtime-worker.ts：proxyEnvOnly 隔离凭据环境变量、Worker RP
     NO_PROXY: '127.0.0.1,localhost',
   });
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-lead-worker-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = makeTempDir('tp-lead-worker-', t);
   const proxy = createLeadTesterWorkerProxy({
     leadStoreFile: path.join(dir, 'lead.sqlite'),
     log: () => {},
@@ -407,9 +405,8 @@ test('lead-runtime-worker.ts：proxyEnvOnly 隔离凭据环境变量、Worker RP
 });
 
 test('R3 回归（P1）：syncPrivateStreams 异步预热在同 tick 删钥/换钥后不复活旧凭据或不误杀新私有流', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-warm-race-'));
+  const dir = makeTempDir('tp-warm-race-', t);
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
 
   const keys = createLiveKeysStore(dir);
   keys.set('lighter', { accountIndex: 987654, apiKeyIndex: 5, privateKey: LIGHTER_KEY });
@@ -474,9 +471,9 @@ test('R3 回归（P1）：syncPrivateStreams 异步预热在同 tick 删钥/换�
 });
 
 test('R3 第 2 轮 P2 回归：live busy 写库失败不残留在途草稿、>16 轮溢出 reschedulePending 被 idle() 排干', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-live-overflow-'));
+  const dir = makeTempDir('tp-live-overflow-');
   const rawStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rawStore.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { rawStore.close(); removeTempDir(dir); });
 
   const keys = createLiveKeysStore(dir);
   keys.set('lighter', { accountIndex: 987654, apiKeyIndex: 5, privateKey: LIGHTER_KEY });
@@ -587,8 +584,7 @@ test('R3 第 2 轮 P2 回归：live busy 写库失败不残留在途草稿、>16
 
 test('R3 第 2 轮 P2 回归：lead-runtime-worker 在途 RPC 并发 close() 按 503 拒绝，historyAsync 并发写入不被旧缓存写穿', async t => {
   // 1. lead-runtime-worker 并发 close()
-  const leadDir = mkdtempSync(path.join(tmpdir(), 'tp-lead-race-'));
-  t.after(() => rmSync(leadDir, { recursive: true, force: true }));
+  const leadDir = makeTempDir('tp-lead-race-', t);
   const proxy = createLeadTesterWorkerProxy({
     leadStoreFile: path.join(leadDir, 'lead.sqlite'),
     log: () => {},
@@ -608,9 +604,8 @@ test('R3 第 2 轮 P2 回归：lead-runtime-worker 在途 RPC 并发 close() 按
   ]);
 
   // 2. historyAsync 并发写入新样本：Worker 运行期间 sampleLive() 写入后，epoch 变化拦截旧缓存写回。
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-hist-epoch-'));
+  const dir = makeTempDir('tp-hist-epoch-', t);
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const key = 'rh:BTC|lighter:BTC';
   store.setState(SETTINGS_KEY, {

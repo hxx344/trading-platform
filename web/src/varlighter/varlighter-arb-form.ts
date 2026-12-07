@@ -1,6 +1,14 @@
 // 自适应套利页签（#/varlighter/arb，docs/dexspread.md 第 37 节）不依赖 DOM 的表单转换、脏草稿保护、候选排序与格式化。
 import type { ArbConfig, ArbOpenMode } from '../../../src/varlighter/arb-adaptive.ts';
 import type { ArbCandidateView } from '../../../src/varlighter/views.ts';
+import {
+  normalizeFormValue,
+  parseFiniteNumber,
+  parseRequiredNumber,
+  shouldFollowServerForm,
+  type NumericFieldSpec,
+  type Parsed,
+} from './form-shared.ts';
 
 export type ArbNumberKey =
   | 'clipUsd'
@@ -18,12 +26,7 @@ export type ArbNumberKey =
   | 'maxFundingTiltBps'
   | 'refreshSec';
 
-export interface ArbNumberField {
-  key: ArbNumberKey;
-  label: string;
-  min: number;
-  max: number;
-  integer?: boolean;
+export interface ArbNumberField extends Omit<NumericFieldSpec<ArbNumberKey>, 'optional'> {
   unit: string;
   hint: string;
 }
@@ -70,19 +73,15 @@ export function arbLimitConflicts(
   limits: { perTradeUsd: number; maxOpen?: number; slippageBps: number },
 ): Partial<Record<ArbNumberKey, string>> {
   const out: Partial<Record<ArbNumberKey, string>> = {};
-  const numOf = (raw: string): number | null => {
-    const val = Number(raw.trim().replace(/\u2212/g, '-'));
-    return raw.trim() && Number.isFinite(val) ? val : null;
-  };
-  const clipUsd = numOf(form.clipUsd);
+  const clipUsd = parseFiniteNumber(form.clipUsd);
   if (clipUsd !== null && clipUsd > limits.perTradeUsd) {
     out.clipUsd = `受实盘单笔硬上限 ${limits.perTradeUsd} 美元截断，实际按 ${limits.perTradeUsd} 美元开仓`;
   }
-  const maxClips = numOf(form.maxClipsPerPair);
+  const maxClips = parseFiniteNumber(form.maxClipsPerPair);
   if (limits.maxOpen !== undefined && maxClips !== null && maxClips > limits.maxOpen) {
     out.maxClipsPerPair = `受实盘同时持仓上限 ${limits.maxOpen} 笔截断，实际最多同时持 ${limits.maxOpen} 笔`;
   }
-  const maxSlip = numOf(form.maxIocSlippageBps);
+  const maxSlip = parseFiniteNumber(form.maxIocSlippageBps);
   if (form.openMode === 'parallel_ioc' && maxSlip !== null && maxSlip > limits.slippageBps) {
     out.maxIocSlippageBps = `受实盘限价保护 ${limits.slippageBps} bps 截断，实际最高 ${limits.slippageBps} bps`;
   }
@@ -110,33 +109,19 @@ export function arbConfigForm(config: Pick<ArbConfig, 'openMode' | 'requireGrowt
   return form;
 }
 
-const numberText = (raw: string): string => raw.trim().replace(/\u2212/g, '-');
-
-const normValue = (raw: string): number | string => {
-  const trimmed = numberText(raw);
-  const num = Number(trimmed);
-  return trimmed && Number.isFinite(num) ? num : trimmed;
-};
-
 const arbFormKey = (form: ArbConfigForm): string => JSON.stringify([
   form.openMode,
   form.requireGrowthMode,
-  ARB_NUMBER_FIELDS.map(field => normValue(form[field.key])),
+  ARB_NUMBER_FIELDS.map(field => normalizeFormValue(form[field.key])),
 ]);
 
 export const sameArbForm = (a: ArbConfigForm, b: ArbConfigForm): boolean => arbFormKey(a) === arbFormKey(b);
 
 export const followServerArbForm = (current: ArbConfigForm, base: ArbConfigForm, next: ArbConfigForm): boolean =>
-  sameArbForm(current, base) || sameArbForm(current, next);
+  shouldFollowServerForm(current, base, next, sameArbForm);
 
-function fieldError(field: ArbNumberField, raw: string): string | null {
-  const trimmed = numberText(raw);
-  const value = Number(trimmed);
-  if (!trimmed || !Number.isFinite(value)) return `${field.label}须填数字`;
-  if (field.integer && !Number.isInteger(value)) return `${field.label}须为整数`;
-  if (value < field.min || value > field.max) return `${field.label}须在 ${field.min} 到 ${field.max} 之间${field.integer ? '（整数）' : ''}`;
-  return null;
-}
+const parseArbField = (field: ArbNumberField, raw: string): Parsed<number> =>
+  parseRequiredNumber(field, raw, { normalizeMinus: true, rangeIntegerSuffix: true });
 
 const ARB_RANGE_PAIRS: readonly { minKey: ArbNumberKey; maxKey: ArbNumberKey; strictLt?: boolean; error: string }[] = [
   { minKey: 'minIocSlippageBps', maxKey: 'maxIocSlippageBps', error: '最小保护滑点不能大于最大保护滑点' },
@@ -148,9 +133,9 @@ export function arbFieldErrors(form: ArbConfigForm): Partial<Record<ArbNumberKey
   const out: Partial<Record<ArbNumberKey, string>> = {};
   const nums: Partial<Record<ArbNumberKey, number>> = {};
   for (const field of ARB_NUMBER_FIELDS) {
-    const err = fieldError(field, form[field.key]);
-    if (err) out[field.key] = err;
-    else nums[field.key] = Number(numberText(form[field.key]));
+    const parsed = parseArbField(field, form[field.key]);
+    if (!parsed.ok) out[field.key] = parsed.error;
+    else nums[field.key] = parsed.value;
   }
   for (const rule of ARB_RANGE_PAIRS) {
     if (out[rule.minKey] || out[rule.maxKey]) continue;
@@ -164,15 +149,15 @@ export function arbFieldErrors(form: ArbConfigForm): Partial<Record<ArbNumberKey
   return out;
 }
 
-export function parseArbConfigForm(form: ArbConfigForm): { ok: true; value: ArbTuningPayload } | { ok: false; error: string } {
+export function parseArbConfigForm(form: ArbConfigForm): Parsed<ArbTuningPayload> {
   const next = {
     openMode: form.openMode,
     requireGrowthMode: form.requireGrowthMode,
   } as ArbTuningPayload;
   for (const field of ARB_NUMBER_FIELDS) {
-    const err = fieldError(field, form[field.key]);
-    if (err) return { ok: false, error: err };
-    next[field.key] = Number(numberText(form[field.key]));
+    const parsed = parseArbField(field, form[field.key]);
+    if (!parsed.ok) return parsed;
+    next[field.key] = parsed.value;
   }
   for (const rule of ARB_RANGE_PAIRS) {
     const minVal = next[rule.minKey], maxVal = next[rule.maxKey];

@@ -117,8 +117,16 @@ import {
   type BlockHeadInfo,
   type BlockHeadWatcherStatus,
   type CurveSwapLogEvent,
-  type WebSocketLike,
 } from '../src/apyx/flash-loop-watcher.ts';
+import {
+  encodeTestParaswapSwapData as encodeBaseParaswapSwapData,
+  encodeTestPendleSwapData,
+  FakeWatcherWebSocket as FakeWebSocket,
+  jsonResponse,
+  PARASWAP_TEST_IFACE,
+  PENDLE_TEST_IFACE,
+  TEST_OFFICIAL_PENDLE_SWAP,
+} from './helpers/apyx-fixtures.ts';
 
 const TEST_IDENTITY_PK = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const TEST_IDENTITY_PK_2 = '0x1111111111111111111111111111111111111111111111111111111111111111';
@@ -126,13 +134,6 @@ const TEST_VAULT = '0x1111111111111111111111111111111111111111';
 const TEST_OPERATOR = '0x2222222222222222222222222222222222222222';
 const SAMPLE_RAW_TX = '0x02f86b01808459682f008459682f008252089411111111111111111111111111111111111111118080c080a01111111111111111111111111111111111111111111111111111111111111111a02222222222222222222222222222222222222222222222222222222222222222';
 const SAMPLE_TX_HASH = '0x' + 'ab'.repeat(32);
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json' },
-  });
-}
 
 // ============================================================================
 // 1. flash-loop-types.ts：配置校验、URL/错误脱敏、防陈旧 CR LTV 与动态缩量
@@ -494,79 +495,8 @@ test('computeApyUsdHedgeQty：全 BigInt 换算 apyUSD -> STRC 空单量与 L208
 // 2. flash-loop-router.ts：ParaSwap V6.2 + Pendle V4 + Direct 三路比价与安全核验
 // ============================================================================
 
-const PARASWAP_TEST_IFACE = new Interface([
-  'function swapExactAmountIn(address executor, (address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) swapData, uint256 partnerAndFee, bytes permit, bytes executorData)',
-  'function swapExactAmountInOnCurveV1((uint256 curveData, uint256 curveAssets, address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) curveV1Data, uint256 partnerAndFee, bytes permit)',
-  'function swapExactAmountInOnCurveV2((uint256 curveData, uint256 i, uint256 j, address poolAddress, address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) curveV2Data, uint256 partnerAndFee, bytes permit)',
-  'function swapExactAmountInOnUniswapV3((address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary, bytes pools) uniData, uint256 partnerAndFee, bytes permit)',
-  'function swapExactAmountInOnBalancerV2(bytes data, uint256 partnerAndFee, bytes permit)',
-]);
-
-const PENDLE_TEST_IFACE = new Interface([
-  'function redeemSyToToken(address receiver, address SY, uint256 netSyIn, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
-  'function swapTokenToToken(address receiver, uint256 minTokenOut, (address tokenIn, uint256 netTokenIn, address tokenMintSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) input, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
-  'function swapTokenToTokenViaSy(address receiver, address SY, (address tokenIn, uint256 netTokenIn, address tokenMintSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) input, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
-  'function swapTokensToTokens(address pendleSwap, (address tokenIn, address tokenOut, uint256 minOut, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData)[] swaps, uint256[] netSwaps)',
-]);
-
-const TEST_OFFICIAL_PENDLE_SWAP = [...PENDLE_OFFICIAL_SWAP_ADDRESSES][0]!;
-const TEST_PARASWAP_EXECUTOR = '0x9999999999999999999999999999999999999999';
-
-function encodeTestParaswapSwapData(p: {
-  srcToken: string;
-  destToken: string;
-  fromAmount: bigint;
-  toAmount: bigint;
-  quotedAmount?: bigint;
-  beneficiary?: string;
-  partnerAndFee?: bigint;
-  permit?: string;
-  executorData?: string;
-}): string {
-  return PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountIn', [
-    TEST_PARASWAP_EXECUTOR,
-    [
-      p.srcToken,
-      p.destToken,
-      p.fromAmount,
-      p.toAmount,
-      p.quotedAmount ?? p.toAmount,
-      '0x' + '00'.repeat(32),
-      p.beneficiary ?? TEST_VAULT,
-    ],
-    p.partnerAndFee ?? 0n,
-    p.permit ?? '0x',
-    p.executorData ?? '0x1234',
-  ]).toLowerCase();
-}
-
-function encodeTestPendleSwapData(p: {
-  tokenIn: string;
-  tokenOut: string;
-  amountIn: bigint;
-  minOut: bigint;
-  pendleSwap?: string;
-  swapType?: number;
-  extRouter?: string;
-  extCalldata?: string;
-}): string {
-  const swapType = p.swapType ?? 0;
-  return PENDLE_TEST_IFACE.encodeFunctionData('swapTokensToTokens', [
-    p.pendleSwap ?? TEST_OFFICIAL_PENDLE_SWAP,
-    [[
-      p.tokenIn,
-      p.tokenOut,
-      p.minOut,
-      [
-        swapType,
-        p.extRouter ?? (swapType === 0 ? '0x0000000000000000000000000000000000000000' : PARASWAP_V62_ROUTER),
-        p.extCalldata ?? (swapType === 0 ? '0x' : '0xdeadbeef'),
-        false,
-      ],
-    ]],
-    [p.amountIn],
-  ]).toLowerCase();
-}
+const encodeTestParaswapSwapData = (p: Parameters<typeof encodeBaseParaswapSwapData>[0]): string =>
+  encodeBaseParaswapSwapData({ beneficiary: TEST_VAULT, ...p });
 
 test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to / 非零 value / 异常 spender', async () => {
   const seenRequests: Array<{ url: string; method: string; body?: string }> = [];
@@ -1366,63 +1296,6 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
 // ============================================================================
 // 4. flash-loop-watcher.ts：WebSocket newHeads 订阅、去重、断线退避重连与 HTTP 兜底
 // ============================================================================
-
-class FakeWebSocket implements WebSocketLike {
-  static instances: FakeWebSocket[] = [];
-  readyState = 0;
-  readonly url: string;
-  readonly sent: string[] = [];
-  closed = false;
-  readonly listeners = new Map<string, Set<(event: unknown) => void>>();
-
-  constructor(url: string) {
-    this.url = url;
-    FakeWebSocket.instances.push(this);
-  }
-
-  send(data: string): void {
-    this.sent.push(data);
-  }
-
-  close(): void {
-    this.closed = true;
-    this.readyState = 3;
-  }
-
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(listener);
-  }
-
-  removeEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  totalListenerCount(): number {
-    let count = 0;
-    for (const set of this.listeners.values()) count += set.size;
-    return count;
-  }
-
-  emitOpen(): void {
-    this.readyState = 1;
-    for (const fn of [...(this.listeners.get('open') ?? [])]) fn({});
-  }
-
-  emitMessage(obj: unknown): void {
-    const data = JSON.stringify(obj);
-    for (const fn of [...(this.listeners.get('message') ?? [])]) fn({ data });
-  }
-
-  emitClose(code = 1006): void {
-    this.readyState = 3;
-    for (const fn of [...(this.listeners.get('close') ?? [])]) fn({ code });
-  }
-}
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 

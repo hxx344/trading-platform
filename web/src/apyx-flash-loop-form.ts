@@ -54,6 +54,15 @@ import type {
 } from '../../src/apyx/flash-loop-store.ts';
 import type { BlockHeadWatcherState, BlockHeadWatcherStatus } from '../../src/apyx/flash-loop-watcher.ts';
 import {
+  buildCommonVaultOwnerActionRequest,
+  buildVaultQuickDepositRequest,
+  buildVaultQuickWithdrawRequest,
+  buildVaultSafeTxBuilderJson,
+  formatVaultCalldataPayloadJson,
+  parseVaultProfileEnvelope,
+  parseVaultProfileRoles,
+} from './apyx-form-shared.ts';
+import {
   format1e8,
   formatRawToken,
   isEthAddress,
@@ -1221,38 +1230,6 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
 
 // ---- 私有仓 MorphoLoopVault profile.json 导入与 5 元组绑定校验 ----
 
-const SENSITIVE_KEY_TOKENS = [
-  'privatekey',
-  'private_key',
-  'private-key',
-  'privkey',
-  'priv_key',
-  'priv-key',
-  'secretkey',
-  'secret_key',
-  'secret-key',
-  'mnemonic',
-  'seedphrase',
-  'seed_phrase',
-  'seed-phrase',
-  'ciphertext',
-] as const;
-
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function containsSensitiveKey(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== 'object') return false;
-  if (depth > 16) return true;
-  if (Array.isArray(value)) return value.some(item => containsSensitiveKey(item, depth + 1));
-  const record = value as Record<string, unknown>;
-  for (const k of Object.getOwnPropertyNames(record)) {
-    const lk = k.toLowerCase();
-    if (FORBIDDEN_PROTO_KEYS.has(lk) || SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) return true;
-    if (containsSensitiveKey(record[k], depth + 1)) return true;
-  }
-  return false;
-}
-
 export interface ParsedMorphoLoopProfile {
   vaultAddress: string;
   expectedCodeHash: string;
@@ -1267,41 +1244,9 @@ export interface ParsedMorphoLoopProfile {
 export function parseFlashLoopProfileJson(
   raw: string,
 ): { ok: true; profile: ParsedMorphoLoopProfile } | { ok: false; error: string } {
-  if (raw.length > 64 * 1024) {
-    return { ok: false, error: 'profile.json 内容过大（上限 64 KB）' };
-  }
-  const text = raw.trim();
-  if (!text) return { ok: false, error: '请先粘贴或选择 profile.json 内容' };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, error: 'profile.json 不是合法的 JSON 格式' };
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'profile.json 根节点须为 JSON 对象' };
-  }
-  if (containsSensitiveKey(parsed)) {
-    return { ok: false, error: '安全拦截：profile.json 不得包含私钥、助记词、Keystore 密文或超深嵌套结构' };
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) {
-    return { ok: false, error: '不支持的 profile.json schemaVersion（当前仅支持 1）' };
-  }
-  if (obj.contractType !== 'MorphoLoopVault') {
-    return { ok: false, error: 'profile.json 的 contractType 须为 MorphoLoopVault' };
-  }
-  if (obj.chainId !== 1) {
-    return { ok: false, error: 'profile.json 的 chainId 须为 1（以太坊主网）' };
-  }
-  const vaultAddress = typeof obj.vaultAddress === 'string' ? obj.vaultAddress.trim() : '';
-  if (!isNonZeroEthAddress(vaultAddress)) {
-    return { ok: false, error: 'profile.json 缺少有效的非零 vaultAddress' };
-  }
-  const expectedCodeHash = typeof obj.expectedCodeHash === 'string' ? obj.expectedCodeHash.trim().toLowerCase() : '';
-  if (!isValidExpectedCodeHashInput(expectedCodeHash)) {
-    return { ok: false, error: 'profile.json 缺少有效的 expectedCodeHash（不能为零哈希或空字节码哈希）' };
-  }
+  const env = parseVaultProfileEnvelope(raw, 'MorphoLoopVault');
+  if (!env.ok) return env;
+  const { obj, vaultAddress, expectedCodeHash } = env;
 
   if (obj.morpho !== undefined && obj.morpho !== null && obj.morpho !== '') {
     if (typeof obj.morpho !== 'string' || obj.morpho.trim().toLowerCase() !== APYX_CONTRACTS.morphoBlue.toLowerCase()) {
@@ -1338,31 +1283,9 @@ export function parseFlashLoopProfileJson(
     }
   }
 
-  let owner: string | undefined;
-  if (obj.owner !== undefined && obj.owner !== null && obj.owner !== '') {
-    if (typeof obj.owner !== 'string' || !isNonZeroEthAddress(obj.owner)) {
-      return { ok: false, error: 'profile.json 中的 owner 地址格式无效或为零地址' };
-    }
-    if (obj.owner.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 owner 不能等于 vaultAddress' };
-    }
-    owner = obj.owner.trim();
-  }
-
-  let operator: string | undefined;
-  if (obj.operator !== undefined && obj.operator !== null && obj.operator !== '') {
-    if (typeof obj.operator !== 'string' || !isEthAddress(obj.operator)) {
-      return { ok: false, error: 'profile.json 中的 operator 地址格式无效' };
-    }
-    const cleanOp = obj.operator.trim();
-    if (cleanOp.toLowerCase() === vaultAddress.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 operator 不能等于 vaultAddress' };
-    }
-    if (owner && !isZeroEthAddress(cleanOp) && cleanOp.toLowerCase() === owner.toLowerCase()) {
-      return { ok: false, error: 'profile.json 中的 operator 与 owner 不能相同（违反冷热分权）' };
-    }
-    operator = cleanOp;
-  }
+  const roles = parseVaultProfileRoles(obj, vaultAddress);
+  if (!roles.ok) return roles;
+  const { owner, operator } = roles;
 
   const rawAdapterAddr = obj.adapterAddress ?? obj.poolSwapAdapterAddress;
   const rawAdapterHash = obj.adapterCodeHash ?? obj.poolSwapAdapterCodeHash;
@@ -1866,16 +1789,15 @@ export function buildFlQuickDepositRequest(
   vaultAddress: string,
   amount: string,
 ): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
-  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
-  const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.usdc, '转入 USDC 数量', {
-    minRaw: 1n,
-    maxRaw: BigInt(FLASH_LOOP_MAX_DEPOSIT_USDC) * 10n ** BigInt(APYX_DECIMALS.usdc),
+  return buildVaultQuickDepositRequest({
+    vaultAddress,
+    vaultMissingError: '缺少有效的循环贷金库地址',
+    action: 'depositUsdc',
+    amount,
+    decimals: APYX_DECIMALS.usdc,
+    label: '转入 USDC 数量',
+    maxTokens: FLASH_LOOP_MAX_DEPOSIT_USDC,
   });
-  if (!amt.ok) return amt;
-  return {
-    ok: true,
-    body: { action: 'depositUsdc', vaultAddress: vaultAddress.trim(), amount: amount.trim() },
-  };
 }
 
 export function buildFlQuickWithdrawRequest(input: {
@@ -1886,38 +1808,10 @@ export function buildFlQuickWithdrawRequest(input: {
   to: string;
   vaultEthWei?: string | null;
 }): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
-  if (!isNonZeroEthAddress(input.vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
-  if (!isNonZeroEthAddress(input.to)) return { ok: false, error: '接收地址须为有效的非零以太坊地址' };
-  const vaultAddress = input.vaultAddress.trim();
-  const to = input.to.trim();
-
-  if (input.asset === 'ETH') {
-    if (input.withdrawAll) {
-      const wei = input.vaultEthWei && /^\d+$/.test(input.vaultEthWei) ? BigInt(input.vaultEthWei) : 0n;
-      if (wei <= 0n) return { ok: false, error: '金库当前没有滞留的 ETH 可提取' };
-      if (wei > UINT256_MAX) return { ok: false, error: '金库 ETH 余额超过 uint256 上限' };
-      return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: wei.toString() } };
-    }
-    const amt = parseDecimalToScaledString(input.amount, 18, '提取 ETH 数量', { minRaw: 1n });
-    if (!amt.ok) return amt;
-    return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: amt.value } };
-  }
-
-  const tokenAddress = input.asset === 'USDC'
-    ? APYX_CONTRACTS.usdc
-    : input.asset === 'apxUSD'
-      ? APYX_CONTRACTS.apxUsd
-      : APYX_CONTRACTS.apyUsd;
-  if (input.withdrawAll) {
-    return { ok: true, body: { action: 'rescueERC20', vaultAddress, tokenAddress, to } };
-  }
-  const decimals = input.asset === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apyUsd;
-  const amt = parseDecimalToScaledString(input.amount, decimals, `提取 ${input.asset} 数量`, { minRaw: 1n });
-  if (!amt.ok) return amt;
-  return {
-    ok: true,
-    body: { action: 'withdrawToken', vaultAddress, tokenAddress, to, amountRaw: amt.value },
-  };
+  return buildVaultQuickWithdrawRequest({
+    ...input,
+    vaultMissingError: '缺少有效的循环贷金库地址',
+  });
 }
 
 export function buildFlSetRouterRequest(
@@ -1945,16 +1839,15 @@ export function buildFlQuickDepositApxRequest(
   vaultAddress: string,
   amount: string,
 ): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
-  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
-  const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.apxUsd, '转入 apxUSD 数量', {
-    minRaw: 1n,
-    maxRaw: BigInt(FLASH_LOOP_MAX_DEPOSIT_USDC) * 10n ** BigInt(APYX_DECIMALS.apxUsd),
+  return buildVaultQuickDepositRequest({
+    vaultAddress,
+    vaultMissingError: '缺少有效的循环贷金库地址',
+    action: 'depositApxUsd',
+    amount,
+    decimals: APYX_DECIMALS.apxUsd,
+    label: '转入 apxUSD 数量',
+    maxTokens: FLASH_LOOP_MAX_DEPOSIT_USDC,
   });
-  if (!amt.ok) return amt;
-  return {
-    ok: true,
-    body: { action: 'depositApxUsd', vaultAddress: vaultAddress.trim(), amount: amount.trim() },
-  };
 }
 
 export function buildFlSetRemainingEquityBudgetRequest(
@@ -2255,58 +2148,23 @@ export function buildFlashLoopOwnerCalldataRequest(
         },
       };
     }
-    case 'setOperator': {
-      if (!isEthAddress(draft.newOperator)) {
-        return { ok: false, error: '新 Operator 地址格式无效（传入 0x000…0 可立即撤销服务器权限）' };
-      }
-      if (draft.newOperator.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-        return { ok: false, error: 'newOperator 不能等于金库合约地址' };
-      }
-      return { ok: true, body: { action, vaultAddress, newOperator: draft.newOperator.trim() } };
-    }
-    case 'transferOwnership': {
-      if (!isNonZeroEthAddress(draft.newOwner)) {
-        return { ok: false, error: '新冷钱包 Owner 地址须为有效的非零以太坊地址' };
-      }
-      if (draft.newOwner.trim().toLowerCase() === vaultAddress.toLowerCase()) {
-        return { ok: false, error: 'newOwner 不能等于金库合约地址' };
-      }
-      return { ok: true, body: { action, vaultAddress, newOwner: draft.newOwner.trim() } };
-    }
     case 'pause':
     case 'unpause':
     case 'emergencyPause':
     case 'acceptOwnership':
     case 'cancelOwnershipTransfer':
       return { ok: true, body: { action, vaultAddress } };
-    case 'withdrawToken': {
-      if (!isNonZeroEthAddress(draft.tokenAddress)) return { ok: false, error: '代币合约地址须为有效的非零以太坊地址' };
-      if (!isNonZeroEthAddress(draft.to)) return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      const raw = draft.amountRaw.trim();
-      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n || BigInt(raw) > UINT256_MAX) {
-        return { ok: false, error: 'amountRaw 须为不超过 uint256 上限的正整数最小单位（USDC 6 位 / apyUSD 18 位）' };
-      }
-      return {
-        ok: true,
-        body: { action, vaultAddress, tokenAddress: draft.tokenAddress.trim(), to: draft.to.trim(), amountRaw: raw },
-      };
-    }
-    case 'rescueERC20': {
-      if (!isNonZeroEthAddress(draft.tokenAddress)) return { ok: false, error: '代币合约地址须为有效的非零以太坊地址' };
-      if (!isNonZeroEthAddress(draft.to)) return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      return {
-        ok: true,
-        body: { action, vaultAddress, tokenAddress: draft.tokenAddress.trim(), to: draft.to.trim() },
-      };
-    }
-    case 'withdrawETH': {
-      if (!isNonZeroEthAddress(draft.to)) return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
-      const wei = draft.amountWei.trim();
-      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n || BigInt(wei) > UINT256_MAX) {
-        return { ok: false, error: 'amountWei 须为不超过 uint256 上限的正整数 Wei' };
-      }
-      return { ok: true, body: { action, vaultAddress, to: draft.to.trim(), amountWei: wei } };
-    }
+    case 'setOperator':
+    case 'transferOwnership':
+    case 'withdrawToken':
+    case 'rescueERC20':
+    case 'withdrawETH':
+      return buildCommonVaultOwnerActionRequest(action, vaultAddress, draft, {
+        operatorHint: '传入 0x000…0 可立即撤销服务器权限',
+        vaultName: '金库合约地址',
+        amountRawError: 'amountRaw 须为不超过 uint256 上限的正整数最小单位（USDC 6 位 / apyUSD 18 位）',
+        amountWeiError: 'amountWei 须为不超过 uint256 上限的正整数 Wei',
+      });
   }
 }
 
@@ -2315,52 +2173,15 @@ export function buildFlashLoopSafeTxBuilderJson(
   reply: FlashLoopOwnerCalldataReply,
   options: { createdAt?: number } = {},
 ): { ok: true; filename: string; json: string } | { ok: false; error: string } {
-  if (!reply.to) {
-    return {
-      ok: false,
-      error: 'Safe Transaction Builder 不支持目标地址为空的交易',
-    };
-  }
-  const neutralAction = reply.action === 'depositApxUsd' ? 'depositToken' : reply.action;
-  const neutralMethod = reply.method.replace(/^[a-zA-Z0-9_]+\.transfer\(/, 'ERC20.transfer(');
-  const safeSlug = neutralAction.replace(/[^a-zA-Z0-9_-]/g, '-');
-  const payload = {
-    version: '1.0',
-    chainId: '1',
-    createdAt: options.createdAt ?? Date.now(),
-    meta: {
-      name: `Vault · ${neutralAction}`,
-      description: `Contract call ${neutralAction} (${neutralMethod}) to ${reply.to}`,
-      txBuilderVersion: '1.16.5',
-    },
-    transactions: [
-      {
-        to: reply.to,
-        value: reply.value,
-        data: reply.data,
-        contractMethod: null,
-        contractInputsValues: null,
-      },
-    ],
-  };
-  return {
-    ok: true,
-    filename: `vault-${safeSlug}-safe.json`,
-    json: JSON.stringify(payload, null, 2),
-  };
+  return buildVaultSafeTxBuilderJson(reply, {
+    createdAt: options.createdAt,
+    missingToError: 'Safe Transaction Builder 不支持目标地址为空的交易',
+    neutralizeAction: action => (action === 'depositApxUsd' ? 'depositToken' : action),
+  });
 }
 
 export function formatFlashLoopCalldataJson(reply: FlashLoopOwnerCalldataReply): string {
-  return JSON.stringify(
-    {
-      to: reply.to,
-      value: reply.value,
-      data: reply.data,
-      summary: reply.description,
-    },
-    null,
-    2,
-  );
+  return formatVaultCalldataPayloadJson(reply);
 }
 
 // ---- 实盘启动阻断项、开跑前 3 步检查清单与二次确认文案 ----

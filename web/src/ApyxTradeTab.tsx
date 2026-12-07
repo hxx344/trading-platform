@@ -5,7 +5,6 @@ import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { APYX_MAX_TIERS, type ApyxExecMode } from '../../src/apyx/exec-types.ts';
-import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -15,7 +14,8 @@ import {
   subscribeVaultBinding,
   type VaultBinding,
 } from './apyx-vault-binding.ts';
-import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
+import { confirmedDomainTrade, scopedStopQuestion } from './domain-trade-requests.ts';
+import { AutoResumeCallout, runApyxDomainTrade, type ApyxDomainTradeOpts, type ApyxNotice } from './apyx-vault-shared.tsx';
 import { fmtDateTime, fmtRatio, fmtSignedPct, fmtUsdPrice } from './apyx-form.ts';
 import {
   APYX_EXEC_BASE,
@@ -70,7 +70,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
   };
   const editSeqRef = useRef(0);
   const [invalidateMode, setInvalidateMode] = useState<'orders' | 'bump_epoch'>('orders');
-  const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<ApyxNotice | null>(null);
   const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
   const [cancelingAutoResume, setCancelingAutoResume] = useState(false);
   const [draftState, setDraftState] = useState<{ rev: number; dirty: boolean; draft: ApyxExecConfigDraft }>(() => ({
@@ -98,6 +98,25 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     }
     setNotice({ tone: 'error', text: error instanceof Error ? error.message : fallback });
   };
+
+  const runTrade = (opts: {
+    op: string;
+    path: `/api/${string}`;
+    body: (requestId: string) => unknown;
+    timeoutMs: number;
+    tradeOpts: ApyxDomainTradeOpts<ApyxExecStateView>;
+    onSubmitted?: (value: ApyxExecStateView) => ApyxNotice | void | Promise<ApyxNotice | void>;
+    onRecovered?: (requestId: string) => Promise<void> | void;
+    errorFallback: string;
+  }) => runApyxDomainTrade<ApyxExecStateView, boolean>({
+    busyKey: true,
+    idleBusy: false,
+    setBusySync,
+    setNotice,
+    onExpired,
+    onRefresh,
+    ...opts,
+  });
 
   const handleStart = async (mode: ApyxExecMode) => {
     if (busyRef.current) return;
@@ -155,55 +174,33 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         setNotice({ tone: 'warning', text: '确认期间配置、钱包或账户状态有变化，已中止启动，请重新核对' });
         return;
       }
-      setBusySync(true);
-      setNotice(null);
-      try {
-        const res = await submitDomainTrade<ApyxExecStateView>(
-          'apyx',
-          'start',
-          requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/start`), {
-            body: {
-              requestId,
-              mode: 'live',
-              expectedRevision: snapRev,
-              confirmWallet: snapWallet,
-              confirmBinanceAccount: snapBinAcc,
-            },
-            timeoutMs: 30_000,
-          }),
-          { accepts: reply => reply.status === 'running' && reply.mode === 'live' },
-        );
-        if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动实盘' });
-        else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-        await onRefresh();
-      } catch (error) {
-        handleApiError(error, '启动实盘失败');
-      } finally {
-        setBusySync(false);
-      }
+      await runTrade({
+        op: 'start',
+        path: `${APYX_EXEC_BASE}/start`,
+        body: requestId => ({
+          requestId,
+          mode: 'live',
+          expectedRevision: snapRev,
+          confirmWallet: snapWallet,
+          confirmBinanceAccount: snapBinAcc,
+        }),
+        timeoutMs: 30_000,
+        tradeOpts: { accepts: reply => reply.status === 'running' && reply.mode === 'live' },
+        onSubmitted: () => ({ tone: 'info', text: '已启动实盘' }),
+        errorFallback: '启动实盘失败',
+      });
       return;
     }
 
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'start',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/start`), {
-          body: { requestId, mode: 'observe', expectedRevision: stateRef.current.configRevision },
-          timeoutMs: 20_000,
-        }),
-        { accepts: reply => reply.status === 'running' && reply.mode === 'observe' },
-      );
-      if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动观察模式（只模拟，不真实下单）' });
-      else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '启动观察模式失败');
-    } finally {
-      setBusySync(false);
-    }
+    await runTrade({
+      op: 'start',
+      path: `${APYX_EXEC_BASE}/start`,
+      body: requestId => ({ requestId, mode: 'observe', expectedRevision: stateRef.current.configRevision }),
+      timeoutMs: 20_000,
+      tradeOpts: { accepts: reply => reply.status === 'running' && reply.mode === 'observe' },
+      onSubmitted: () => ({ tone: 'info', text: '已启动观察模式（只模拟，不真实下单）' }),
+      errorFallback: '启动观察模式失败',
+    });
   };
 
   const handleScopedControl = async (action: 'pause' | 'stop' | 'emergency-cancel') => {
@@ -219,48 +216,37 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       'emergency-cancel': { title: '一键急停全撤', q: '确认触发一键急停全撤？将立即撤销全部在途 CoW 买单并置为熔断停机，需人工重新确认方可重启。', btn: '立即急停全撤' },
     }[action];
 
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        action,
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/${action}`), {
-          body: expectedSessionId ? { requestId, expectedSessionId } : { requestId },
-          timeoutMs: 20_000,
-        }),
-        {
-          accepts: reply => action === 'pause' ? reply.status === 'paused' : action === 'stop' ? reply.status === 'stopped' : reply.status === 'halted',
-          stop: {
-            target: `${action}:${expectedSessionId ?? 'global'}`,
-            current: async () => {
-              const latest = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state`, { timeoutMs: 12_000 });
-              if (!dialog.isAlive()) return false;
-              if (action === 'emergency-cancel') return true;
-              if (latest.sessionId !== expectedSessionId) return false;
-              return action === 'pause'
-                ? latest.status === 'running'
-                : (latest.status === 'running' || latest.status === 'paused');
-            },
-            visible: () => dialog.isAlive(),
-            confirmFirst: true,
-            confirm: originalId => dialog.confirm(scopedStopQuestion(originalId, labels.q), {
-              title: labels.title,
-              confirmLabel: labels.btn,
-              cancelLabel: '取消',
-              tone: action === 'emergency-cancel' ? 'danger' : 'default',
-            }),
+    await runTrade({
+      op: action,
+      path: `${APYX_EXEC_BASE}/${action}`,
+      body: requestId => (expectedSessionId ? { requestId, expectedSessionId } : { requestId }),
+      timeoutMs: 20_000,
+      tradeOpts: {
+        accepts: reply => action === 'pause' ? reply.status === 'paused' : action === 'stop' ? reply.status === 'stopped' : reply.status === 'halted',
+        stop: {
+          target: `${action}:${expectedSessionId ?? 'global'}`,
+          current: async () => {
+            const latest = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state`, { timeoutMs: 12_000 });
+            if (!dialog.isAlive()) return false;
+            if (action === 'emergency-cancel') return true;
+            if (latest.sessionId !== expectedSessionId) return false;
+            return action === 'pause'
+              ? latest.status === 'running'
+              : (latest.status === 'running' || latest.status === 'paused');
           },
+          visible: () => dialog.isAlive(),
+          confirmFirst: true,
+          confirm: originalId => dialog.confirm(scopedStopQuestion(originalId, labels.q), {
+            title: labels.title,
+            confirmLabel: labels.btn,
+            cancelLabel: '取消',
+            tone: action === 'emergency-cancel' ? 'danger' : 'default',
+          }),
         },
-      );
-      if (res.state === 'submitted') setNotice({ tone: 'info', text: `${labels.title}已受理` });
-      else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, `${labels.title}失败`);
-    } finally {
-      setBusySync(false);
-    }
+      },
+      onSubmitted: () => ({ tone: 'info', text: `${labels.title}已受理` }),
+      errorFallback: `${labels.title}失败`,
+    });
   };
 
   const handleVaultInvalidateOrders = async () => {
@@ -330,46 +316,32 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       setNotice({ tone: 'warning', text: '确认期间金库状态或挂单有变化，已中止作废，请重新核对' });
       return;
     }
-    setBusySync(true);
-    setNotice(null);
     const expectedKind = mode === 'bump_epoch' ? 'bump_epoch' : 'invalidate_orders';
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'vault-invalidate',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/vault/invalidate-orders`), {
-          body: mode === 'bump_epoch'
-            ? { requestId, confirmWallet: vaultAddr, mode: 'bump_epoch' }
-            : { requestId, confirmWallet: vaultAddr, mode: 'orders', orderUids: activeVaultUids },
-          timeoutMs: 45_000,
-        }),
-        {
-          accepts: reply => {
-            const hasNewTx = [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
-              .some(tx => tx.kind === expectedKind && !snapExistingHashes.has(tx.txHash));
-            if (hasNewTx) return true;
-            return mode === 'bump_epoch'
-              && snapEpoch !== null
-              && Boolean(reply.wallet.vault?.orderEpoch && reply.wallet.vault.orderEpoch !== snapEpoch);
-          },
+    await runTrade({
+      op: 'vault-invalidate',
+      path: `${APYX_EXEC_BASE}/vault/invalidate-orders`,
+      body: requestId => (mode === 'bump_epoch'
+        ? { requestId, confirmWallet: vaultAddr, mode: 'bump_epoch' }
+        : { requestId, confirmWallet: vaultAddr, mode: 'orders', orderUids: activeVaultUids }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply => {
+          const hasNewTx = [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
+            .some(tx => tx.kind === expectedKind && !snapExistingHashes.has(tx.txHash));
+          if (hasNewTx) return true;
+          return mode === 'bump_epoch'
+            && snapEpoch !== null
+            && Boolean(reply.wallet.vault?.orderEpoch && reply.wallet.vault.orderEpoch !== snapEpoch);
         },
-      );
-      if (res.state === 'submitted') {
-        setNotice({
-          tone: 'info',
-          text: mode === 'bump_epoch'
-            ? '已发送作废全部挂单交易，等待链上确认'
-            : `已发送作废 ${activeVaultUids.length} 笔挂单的交易，等待链上确认`,
-        });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '发送链上作废交易失败');
-    } finally {
-      setBusySync(false);
-    }
+      },
+      onSubmitted: () => ({
+        tone: 'info',
+        text: mode === 'bump_epoch'
+          ? '已发送作废全部挂单交易，等待链上确认'
+          : `已发送作废 ${activeVaultUids.length} 笔挂单的交易，等待链上确认`,
+      }),
+      errorFallback: '发送链上作废交易失败',
+    });
   };
 
   const handleVaultEmergencyPause = async () => {
@@ -422,36 +394,22 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       setNotice({ tone: 'warning', text: '确认期间金库状态有变化，已中止锁定，请重新核对' });
       return;
     }
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'vault-emergency-pause',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/vault/emergency-pause`), {
-          body: { requestId, confirmWallet: vaultAddr },
-          timeoutMs: 45_000,
-        }),
-        {
-          accepts: reply => {
-            if (reply.status !== 'halted') return false;
-            const hasNewPauseTx = [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
-              .some(tx => tx.kind === 'emergency_pause' && !snapExistingHashes.has(tx.txHash));
-            return hasNewPauseTx || reply.wallet.vault?.paused === true;
-          },
+    await runTrade({
+      op: 'vault-emergency-pause',
+      path: `${APYX_EXEC_BASE}/vault/emergency-pause`,
+      body: requestId => ({ requestId, confirmWallet: vaultAddr }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply => {
+          if (reply.status !== 'halted') return false;
+          const hasNewPauseTx = [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
+            .some(tx => tx.kind === 'emergency_pause' && !snapExistingHashes.has(tx.txHash));
+          return hasNewPauseTx || reply.wallet.vault?.paused === true;
         },
-      );
-      if (res.state === 'submitted') {
-        setNotice({ tone: 'warning', text: '已发送锁定交易并熔断停机；恢复须由冷钱包 Owner 在链上调用 unpause()' });
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '锁定金库失败');
-    } finally {
-      setBusySync(false);
-    }
+      },
+      onSubmitted: () => ({ tone: 'warning', text: '已发送锁定交易并熔断停机；恢复须由冷钱包 Owner 在链上调用 unpause()' }),
+      errorFallback: '锁定金库失败',
+    });
   };
 
   const handleSaveConfig = async () => {
@@ -463,27 +421,22 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     }
     const sentEditSeq = editSeqRef.current;
     const sentRev = draftState.rev;
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'config',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/config`), {
-          body: { requestId, expectedRevision: sentRev, config: checked.config },
-          timeoutMs: 15_000,
-        }),
-        { accepts: reply => reply.configRevision > sentRev },
-      );
-      if (res.state === 'submitted') {
+    await runTrade({
+      op: 'config',
+      path: `${APYX_EXEC_BASE}/config`,
+      body: requestId => ({ requestId, expectedRevision: sentRev, config: checked.config }),
+      timeoutMs: 15_000,
+      tradeOpts: { accepts: reply => reply.configRevision > sentRev },
+      onSubmitted: value => {
         if (editSeqRef.current === sentEditSeq) {
-          setDraftState({ rev: res.value.configRevision, dirty: false, draft: configToDraft(res.value.config) });
+          setDraftState({ rev: value.configRevision, dirty: false, draft: configToDraft(value.config) });
         } else {
           // L089：保存期间用户继续编辑草稿，保留未保存输入仅同步最新修订号
-          setDraftState(prev => ({ ...prev, rev: res.value.configRevision, dirty: true }));
+          setDraftState(prev => ({ ...prev, rev: value.configRevision, dirty: true }));
         }
-        setNotice({ tone: 'info', text: `参数已保存（修订 v${res.value.configRevision}）` });
-      } else if (res.state === 'recovered') {
+        return { tone: 'info', text: `参数已保存（修订 v${value.configRevision}）` };
+      },
+      onRecovered: async requestId => {
         try {
           const latest = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/state`, { timeoutMs: 12_000 });
           if (editSeqRef.current === sentEditSeq) {
@@ -492,14 +445,10 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
             setDraftState(prev => ({ ...prev, rev: latest.configRevision, dirty: true }));
           }
         } catch { /* ignore, onRefresh will update state */ }
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '保存参数失败');
-    } finally {
-      setBusySync(false);
-    }
+        setNotice({ tone: 'info', text: confirmedDomainTrade(requestId) });
+      },
+      errorFallback: '保存参数失败',
+    });
   };
 
   const handleUnwind = async (posId: string, forceCloseShortOnly: boolean) => {
@@ -530,50 +479,36 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       setNotice({ tone: 'warning', text: '确认期间该持仓已变更或结清，请刷新核对' });
       return;
     }
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'unwind',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/positions/${posId}/unwind`), {
-          body: {
-            requestId,
-            ...(snapSessionId ? { expectedSessionId: snapSessionId } : {}),
-            ...(forceCloseShortOnly ? { forceCloseShortOnly: true } : {}),
-          },
-          timeoutMs: 30_000,
-        }),
-        {
-          accepts: reply => {
-            const after = reply.activePositions.find(p => p.id === posId);
-            if (!after) return true;
-            if (forceCloseShortOnly) {
-              return after.status !== snapPosStatus || after.unwoundStrcQty !== snapPosUnwound || after.updatedAt > snapPosUpdatedAt;
-            }
-            return after.status === 'unwinding'
-              || after.status === 'attention'
-              || after.updatedAt > snapPosUpdatedAt
-              || reply.activeOrders.some(o => o.positionId === posId && o.side === 'sell_apx');
-          },
+    await runTrade({
+      op: 'unwind',
+      path: `${APYX_EXEC_BASE}/positions/${posId}/unwind`,
+      body: requestId => ({
+        requestId,
+        ...(snapSessionId ? { expectedSessionId: snapSessionId } : {}),
+        ...(forceCloseShortOnly ? { forceCloseShortOnly: true } : {}),
+      }),
+      timeoutMs: 30_000,
+      tradeOpts: {
+        accepts: reply => {
+          const after = reply.activePositions.find(p => p.id === posId);
+          if (!after) return true;
+          if (forceCloseShortOnly) {
+            return after.status !== snapPosStatus || after.unwoundStrcQty !== snapPosUnwound || after.updatedAt > snapPosUpdatedAt;
+          }
+          return after.status === 'unwinding'
+            || after.status === 'attention'
+            || after.updatedAt > snapPosUpdatedAt
+            || reply.activeOrders.some(o => o.positionId === posId && o.side === 'sell_apx');
         },
-      );
-      if (res.state === 'submitted') {
-        const afterPos = res.value.activePositions.find(p => p.id === posId);
-        if (afterPos?.status === 'attention') {
-          setNotice({ tone: 'warning', text: `退出指令已执行但需人工核对：${afterPos.attentionReason ?? '请检查 Binance 仓位'}` });
-        } else {
-          setNotice({ tone: 'info', text: '退出指令已提交' });
-        }
-      } else if (res.state === 'recovered') {
-        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
-      }
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '强平退出失败');
-    } finally {
-      setBusySync(false);
-    }
+      },
+      onSubmitted: value => {
+        const afterPos = value.activePositions.find(p => p.id === posId);
+        return afterPos?.status === 'attention'
+          ? { tone: 'warning', text: `退出指令已执行但需人工核对：${afterPos.attentionReason ?? '请检查 Binance 仓位'}` }
+          : { tone: 'info', text: '退出指令已提交' };
+      },
+      errorFallback: '强平退出失败',
+    });
   };
 
   const handleDismiss = async (posId: string) => {
@@ -587,30 +522,21 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       setNotice({ tone: 'warning', text: '确认期间该异常持仓状态已变化，已取消归档' });
       return;
     }
-    setBusySync(true);
-    setNotice(null);
-    try {
-      await submitDomainTrade<ApyxExecStateView>(
-        'apyx',
-        'dismiss',
-        requestId => api<ApyxExecStateView>(tradeRequestWritePath(`${APYX_EXEC_BASE}/positions/${posId}/dismiss`), {
-          body: { requestId, note: '页面人工核实归档' },
-          timeoutMs: 15_000,
-        }),
-        {
-          accepts: reply => {
-            const after = reply.activePositions.find(p => p.id === posId);
-            return !after || after.status === 'closed';
-          },
+    await runTrade({
+      op: 'dismiss',
+      path: `${APYX_EXEC_BASE}/positions/${posId}/dismiss`,
+      body: requestId => ({ requestId, note: '页面人工核实归档' }),
+      timeoutMs: 15_000,
+      tradeOpts: {
+        accepts: reply => {
+          const after = reply.activePositions.find(p => p.id === posId);
+          return !after || after.status === 'closed';
         },
-      );
-      setNotice({ tone: 'info', text: '异常持仓已核实归档' });
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '归档失败');
-    } finally {
-      setBusySync(false);
-    }
+      },
+      onSubmitted: () => ({ tone: 'info', text: '异常持仓已核实归档' }),
+      onRecovered: () => { setNotice({ tone: 'info', text: '异常持仓已核实归档' }); },
+      errorFallback: '归档失败',
+    });
   };
 
   const handleCancelAutoResume = async () => {
@@ -634,84 +560,62 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     }
   };
 
-  const handleResetSupplyBaseline = async () => {
+  const runConfirmedPost = async <T,>(opts: {
+    question: string; title: string; confirmLabel: string; path: `/api/${string}`;
+    onOk: (res: T) => string; errorFallback: string;
+  }) => {
     if (busyRef.current) return;
-    const ok = await dialog.confirm(
-      [
-        '确认将 CoW 执行引擎的 apxUSD 总供应量基线重置为当前最新主网快照？',
-        '',
-        '请先核实本次 apxUSD 增发确属协议正常扩张（而非漏洞增发）；重置仅更新供应量基线，不会自动解除停机或启动实盘。',
-      ].join('\n'),
-      {
-        title: '重置 apxUSD 供应量基线',
-        confirmLabel: '确认重置基线',
-        cancelLabel: '取消',
-        tone: 'danger',
-      },
-    );
+    const ok = await dialog.confirm(opts.question, { title: opts.title, confirmLabel: opts.confirmLabel, cancelLabel: '取消', tone: 'danger' });
     if (!ok || !dialog.isAlive() || busyRef.current) return;
     setBusySync(true);
     setNotice(null);
     try {
-      const res = await api<{
-        previousSupply: number | null;
-        previousAt: number | null;
-        baselineSupply: number | null;
-        baselineAt: number | null;
-        state: ApyxExecStateView;
-      }>(`${APYX_EXEC_BASE}/reset-supply-baseline`, { body: {}, timeoutMs: 15_000 });
-      if (res.state) onCommit?.(res.state);
-      const prevText = res.previousSupply !== null ? res.previousSupply.toLocaleString() : '—';
-      const nextText = res.baselineSupply !== null ? res.baselineSupply.toLocaleString() : '已清空';
-      setNotice({
-        tone: 'info',
-        text: `已重置 apxUSD 供应量基线（${prevText} → ${nextText}）；停机状态保持不变，请核对后手动重启`,
-      });
+      const res = await api<T>(opts.path, { body: {}, timeoutMs: 15_000 });
+      setNotice({ tone: 'info', text: opts.onOk(res) });
       await onRefresh();
     } catch (error) {
-      handleApiError(error, '重置 apxUSD 供应量基线失败');
+      handleApiError(error, opts.errorFallback);
     } finally {
       setBusySync(false);
     }
   };
 
-  const handleResetVaultRatePeak = async () => {
-    if (busyRef.current) return;
-    const ok = await dialog.confirm(
-      [
-        '确认将行情采集与双执行引擎的 apyUSD 金库净值峰值（apyVaultRatePeak）重置为当前最新主网读数？',
-        '',
-        '仅用于排除单次异常高读数导致的误熔断；若金库底层资产发生真实坏账/回撤，请勿重置！重置不会自动启动实盘。',
-      ].join('\n'),
-      {
-        title: '重置 apyUSD 净值峰值',
-        confirmLabel: '确认重置峰值',
-        cancelLabel: '取消',
-        tone: 'danger',
-      },
-    );
-    if (!ok || !dialog.isAlive() || busyRef.current) return;
-    setBusySync(true);
-    setNotice(null);
-    try {
-      const res = await api<{
-        previousPeak: number | null;
-        peak: number | null;
-        resetAt: number;
-      }>('/api/apyx/reset-vault-rate-peak', { body: {}, timeoutMs: 15_000 });
+  const handleResetSupplyBaseline = () => runConfirmedPost<{
+    previousSupply: number | null; previousAt: number | null; baselineSupply: number | null; baselineAt: number | null; state: ApyxExecStateView;
+  }>({
+    question: [
+      '确认将 CoW 执行引擎的 apxUSD 总供应量基线重置为当前最新主网快照？',
+      '',
+      '请先核实本次 apxUSD 增发确属协议正常扩张（而非漏洞增发）；重置仅更新供应量基线，不会自动解除停机或启动实盘。',
+    ].join('\n'),
+    title: '重置 apxUSD 供应量基线',
+    confirmLabel: '确认重置基线',
+    path: `${APYX_EXEC_BASE}/reset-supply-baseline`,
+    onOk: res => {
+      if (res.state) onCommit?.(res.state);
+      const prevText = res.previousSupply !== null ? res.previousSupply.toLocaleString() : '—';
+      const nextText = res.baselineSupply !== null ? res.baselineSupply.toLocaleString() : '已清空';
+      return `已重置 apxUSD 供应量基线（${prevText} → ${nextText}）；停机状态保持不变，请核对后手动重启`;
+    },
+    errorFallback: '重置 apxUSD 供应量基线失败',
+  });
+
+  const handleResetVaultRatePeak = () => runConfirmedPost<{ previousPeak: number | null; peak: number | null; resetAt: number }>({
+    question: [
+      '确认将行情采集与双执行引擎的 apyUSD 金库净值峰值（apyVaultRatePeak）重置为当前最新主网读数？',
+      '',
+      '仅用于排除单次异常高读数导致的误熔断；若金库底层资产发生真实坏账/回撤，请勿重置！重置不会自动启动实盘。',
+    ].join('\n'),
+    title: '重置 apyUSD 净值峰值',
+    confirmLabel: '确认重置峰值',
+    path: '/api/apyx/reset-vault-rate-peak',
+    onOk: res => {
       const prevText = res.previousPeak !== null ? res.previousPeak.toFixed(6) : '—';
       const nextText = res.peak !== null ? res.peak.toFixed(6) : '已清空';
-      setNotice({
-        tone: 'info',
-        text: `已重置 apyUSD 金库净值峰值（${prevText} → ${nextText}），并同步刷新双引擎基线`,
-      });
-      await onRefresh();
-    } catch (error) {
-      handleApiError(error, '重置 apyUSD 净值峰值失败');
-    } finally {
-      setBusySync(false);
-    }
-  };
+      return `已重置 apyUSD 金库净值峰值（${prevText} → ${nextText}），并同步刷新双引擎基线`;
+    },
+    errorFallback: '重置 apyUSD 净值峰值失败',
+  });
 
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
@@ -722,21 +626,14 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
 
   return <div className="apyx-body">
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
-    {state.autoResume?.state === 'pending' ? (
-      <Callout tone="info" action={{ label: cancelingAutoResume ? '取消中…' : '取消自动恢复', onClick: () => void handleCancelAutoResume() }}>
-        <strong>自动恢复核验中：</strong>
-        {state.autoResume.message}
-        {state.autoResume.lastError ? `（最近未就绪：${state.autoResume.lastError}）` : ''}
-      </Callout>
-    ) : state.autoResume?.state === 'resumed' && state.autoResume.at !== dismissedAutoResumeAt ? (
-      <Callout tone="info" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>已自动恢复：</strong>{state.autoResume.message}
-      </Callout>
-    ) : state.autoResume?.state === 'blocked' && state.autoResume.at !== dismissedAutoResumeAt ? (
-      <Callout tone="warning" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>自动恢复被阻止：</strong>{state.autoResume.message}
-      </Callout>
-    ) : null}
+    <AutoResumeCallout
+      autoResume={state.autoResume}
+      dismissedAt={dismissedAutoResumeAt}
+      onDismiss={setDismissedAutoResumeAt}
+      canceling={cancelingAutoResume}
+      onCancel={() => void handleCancelAutoResume()}
+      labels={{ pending: '自动恢复核验中：', resumed: '已自动恢复：', blocked: '自动恢复被阻止：' }}
+    />
     {state.haltReason ? (
       <Callout tone="error">
         <strong>已熔断停机：</strong>{state.haltReason}

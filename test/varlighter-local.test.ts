@@ -3,15 +3,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AddressInfo } from 'node:net';
 import { createExecutorServer } from './executor-http-fixture.ts';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { runBacktest, type BacktestResult } from '../src/varlighter/backtest.ts';
@@ -48,8 +48,8 @@ function sample(t: number, varMid: number, rhMid = 100): Sample {
 const oscillating = (from: number, count: number): Sample[] => Array.from({ length: count }, (_, index) => sample(T0 + (from + index) * 60_000, 100 * (1 + ((from + index) % 30 === 15 ? 45 : 20) / 1e4)));
 
 async function platform(params = PARAMS, fees = FEES) {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-local-'));
-  const root = mkdtempSync(join(tmpdir(), 'tp-vl-cache-'));
+  const dir = makeTempDir('tp-vl-local-');
+  const root = makeTempDir('tp-vl-cache-');
   const h = createHarness();
   bindAccounts(h.ex);
   const holder = openVarLighter(dir, { fetchImpl: async () => Response.json({}), connect: () => { throw new Error('不连行情'); } }, () => {});
@@ -59,9 +59,8 @@ async function platform(params = PARAMS, fees = FEES) {
     settings: { revision: 3, global: GLOBAL, symbols: { [KEY]: params }, confirmed: [KEY], combos: ['var|rh'], pairs: [] } } as unknown as StateView;
   const server = createExecutorServer({ executor: h.ex, accessToken: 'vl-local-access-01', session: 'vl-local-session-01', readTokens: createReadTokens({ dir, log: () => {} }), log: () => {},
     views: { varlighter: localDexForward({ ...varLighterViews(holder), state: () => state }) } });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const cookie = ((await fetch(`${base}/login?token=vl-local-access-01`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const { base } = await listenServer(server);
+  const cookie = await loginCookie(base, 'vl-local-access-01');
   const tokenFile = join(dir, 'client-token');
   const newReader = async () => {
     const { token } = await (await fetch(`${base}/api/read-token/generate`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{"name":"test","scopes":["public","system","portfolio"]}' })).json() as { token: string };
@@ -70,7 +69,7 @@ async function platform(params = PARAMS, fees = FEES) {
   };
   return {
     root, local: sourceCache(root, base).dir, base, tokenFile, writer, get: await newReader(), newReader,
-    async close() { writer.close(); await new Promise(resolve => server.close(resolve)); h.dispose(); holder.engine?.close(); rmSync(dir, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); },
+    async close() { writer.close(); await closeServer(server); h.dispose(); holder.engine?.close(); removeTempDir(dir); removeTempDir(root); },
   };
 }
 
@@ -148,9 +147,7 @@ test('本机拉样本：按页增量续拉，重拉不重复；--enabled 含已�
   } finally { await p.close(); }
 });
 
-test('本机拉样本：429 按 Retry-After 等待后继续，413 把每页减半，其他错误直接抛出', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-retry-'));
-  try {
+test('本机拉样本：429 按 Retry-After 等待后继续，413 把每页减半，其他错误直接抛出', () => withTempDir('tp-vl-retry-', async dir => {
     const waits: number[] = [], limits: string[] = [];
     let refusals = 2;
     const get: Get = async path => {
@@ -172,8 +169,7 @@ test('本机拉样本：429 按 Retry-After 等待后继续，413 把每页减�
     const old: Get = async path => path === '/api/varlighter/state' ? await get(path)
       : { symbol: KEY, columns: ['symbol', 't'], rows: [[KEY, T0]], next: null, firstAt: T0, retentionDays: 14 };
     await assert.rejects(pull({ get: bind(old), dir, symbols: ['var:ETH|rh:ETH'] }), /样本格式是 1/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 // ---- 审查补充（docs/reviews/2026-11-25-varlighter-ai-readonly.md）----
 
@@ -201,9 +197,7 @@ test('本机拉样本：同一配对并发拉取不重复；中断留下的半�
   } finally { await p.close(); }
 });
 
-test('本机样本：服务器已过保留期时报告空档；载入时跳过不递增的行并列出超过 30 分钟的空档', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-gap-'));
-  try {
+test('本机样本：服务器已过保留期时报告空档；载入时跳过不递增的行并列出超过 30 分钟的空档', () => withTempDir('tp-vl-gap-', async dir => {
     const later = T0 + 3 * 3_600_000;
     let time = T0;
     const get = Object.assign(async (path: string) => path === '/api/varlighter/state'
@@ -227,8 +221,7 @@ test('本机样本：服务器已过保留期时报告空档；载入时跳过�
     assert.deepEqual(loaded.gaps, [{ from: T0 + 60_000, to: T0 + 60_000 + GAP_MS + 1 }]);
     appendFileSync(file, '{"symbol":"var:BTC|rh:BTC","t":');
     assert.equal(loadSamples(file).samples.length, 3, '正在追加的半行不读');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 test('本机回测参数：命令行与 JSON 请求同一套校验；grid 展开全部组合', () => {
   assert.deepEqual(parseArgs(['--symbol', KEY, '--hours', '48', '--params', '{"entryBps":20}', '--trades', 'all']), { symbol: KEY, hours: 48, params: { entryBps: 20 }, trades: 'all' });
@@ -245,11 +238,10 @@ test('本机回测参数：命令行与 JSON 请求同一套校验；grid 展开
   assert.deepEqual(parsePullArgs(['--enabled', '--ticks']), { symbols: [], enabled: true, ticks: true });
   assert.throws(() => parsePullArgs([]), /--symbol/);
   // --check 只按参数规则核对，不读样本：没有 state.json 时用默认参数。
-  const empty = mkdtempSync(join(tmpdir(), 'tp-vl-check-'));
-  try {
+  withTempDir('tp-vl-check-', empty => {
     assert.deepEqual(checkRequest({ symbol: KEY, grid: { entryBps: [10, 20], windowHours: [2, 4] } }, empty), { ok: true, combos: 4 });
     assert.throws(() => checkRequest({ symbol: KEY, params: { entryBps: -1 } }, empty));
-  } finally { rmSync(empty, { recursive: true, force: true }); }
+  });
 });
 
 test('MCP varlighter_backtest：先增量拉取，再在新进程里用仓库代码回测，结果与本机回测一致', async () => {
@@ -338,8 +330,7 @@ test('两个平台共用缓存根：命令行、并发 MCP、切回原平台与�
   assert.equal(readFileSync(legacyFile, 'utf8'), legacySample);
 });
 
-test('同来源跨进程刷新先取得状态锁再发 GET，旧请求拉样本期间新请求可以发布自己的快照', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'tp-vl-state-lock-'));
+test('同来源跨进程刷新先取得状态锁再发 GET，旧请求拉样本期间新请求可以发布自己的快照', () => withTempDir('tp-vl-state-lock-', async root => {
   const latch = () => {
     let open!: () => void;
     const wait = new Promise<void>(resolve => { open = resolve; });
@@ -359,8 +350,7 @@ test('同来源跨进程刷新先取得状态锁再发 GET，旧请求拉样本�
       response.end(JSON.stringify({ symbol: KEY, format: 2, columns: ['symbol', 't'], rows: [], firstAt: null, next: null }));
     }
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const source = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { base: source } = await listenServer(server);
   const tokenFile = join(root, 'token');
   writeFileSync(tokenFile, `tpr_${'A'.repeat(43)}`, { mode: 0o600 });
   const child = promisify(execFile)(process.execPath, [fileURLToPath(new URL('../tools/varlighter/pull.ts', import.meta.url)), '--symbol', KEY], {
@@ -384,14 +374,11 @@ test('同来源跨进程刷新先取得状态锁再发 GET，旧请求拉样本�
   } finally {
     sendOldState.open(); sendPage.open();
     await Promise.allSettled([child, childStopped, newer]);
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    rmSync(root, { recursive: true, force: true });
+    await closeServer(server);
   }
-});
+}));
 
-test('配对键大小写进入文件、锁和每条样本校验，错误配对不能续写或回放', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'tp-vl-pair-case-'));
-  try {
+test('配对键大小写进入文件、锁和每条样本校验，错误配对不能续写或回放', () => withTempDir('tp-vl-pair-case-', async root => {
     const lower = 'var:btc|rh:btc', source = 'https://test.invalid', dir = sourceCache(root, source).dir;
     const upperFile = sampleFile(dir, KEY), lowerFile = sampleFile(dir, lower);
     assert.notEqual(upperFile.toLowerCase(), lowerFile.toLowerCase());
@@ -420,12 +407,9 @@ test('配对键大小写进入文件、锁和每条样本校验，错误配对�
     assert.throws(() => runLocal({ symbol: KEY }, root, source), /样本配对与请求/);
     await assert.rejects(pull({ get, dir: root, symbols: [KEY] }), /样本配对与请求/);
     assert.equal(readFileSync(upperFile, 'utf8'), foreignTail, '发现异配对后保留文件，包括最后的半行');
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}));
 
-test('缓存按规范化地址分区，无法确认来源的快照或孤立样本在写入前报错', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'tp-vl-source-'));
-  try {
+test('缓存按规范化地址分区，无法确认来源的快照或孤立样本在写入前报错', () => withTempDir('tp-vl-source-', async root => {
     const cache = sourceCache(root, 'HTTPS://EXAMPLE.TEST:443/');
     assert.deepEqual(cache, sourceCache(root, 'https://example.test'));
     assert.equal(cache.source, 'https://example.test');
@@ -448,12 +432,9 @@ test('缓存按规范化地址分区，无法确认来源的快照或孤立样�
       assert.equal(readFileSync(snapshot, 'utf8'), raw);
     }
     assert.equal(readFileSync(file, 'utf8'), 'old data');
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}));
 
-test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉；最后一页与中断留下的行先截掉再重拉，不重复；413 减半；缺口报告', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-ticks-'));
-  try {
+test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉；最后一页与中断留下的行先截掉再重拉，不重复；413 减半；缺口报告', () => withTempDir('tp-vl-ticks-', async dir => {
     // Two pairs sharing the leg rh:BTC; each leg's rows are k = t·1000 + seq.
     const PAIR2 = 'lighter:BTC|rh:BTC';
     const rows = new Map<string, { k: number; row: [number, number | null, number | null] }[]>();
@@ -550,12 +531,9 @@ test('本机拉逐笔与信号：每条腿只拉一次，按游标增量续拉�
     assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /比游标记下的短/);
     writeFileSync(`${tickFile(local, 'rh:BTC')}.cursor.json`, '{');
     assert.throws(() => readTail(tickFile(local, 'rh:BTC')), /已损坏/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
-test('本机拉逐笔：配对对应的 Binance 腿按平台记下的腿键拉，多个配对同一合约只拉一次；没有对应（404）与旧平台（400）跳过，腿键不合规报错', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-binance-'));
-  try {
+test('本机拉逐笔：配对对应的 Binance 腿按平台记下的腿键拉，多个配对同一合约只拉一次；没有对应（404）与旧平台（400）跳过，腿键不合规报错', () => withTempDir('tp-vl-binance-', async dir => {
     const PAIR2 = 'lighter:BTC|rh:BTC', OLD = 'lighter:ETH|rh:ETH', NONE = 'lighter:SOL|rh:SOL';
     const refRows = Array.from({ length: 10 }, (_, i) => ({ k: (T0 + i) * 1000, row: [T0 + i, 100 + i, 101 + i] }));
     const state = { legKey: 'binance:BTCUSDT', probes: [] as string[] };
@@ -592,12 +570,9 @@ test('本机拉逐笔：配对对应的 Binance 腿按平台记下的腿键拉�
     assert.deepEqual(JSON.parse(readFileSync(tickFile(local, 'binance:BTCUSDT'), 'utf8').trim().split('\n').at(-1)!), [T0 + 10, 110, 111, 12.5, 8.2]);
     state.legKey = 'binance:../../x';
     await assert.rejects(pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} }), /Binance 腿键无效/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
-test('本机拉逐笔：配对对应的 Arcus 腿按平台记下的腿键拉，多个配对同一合约只拉一次；没有对应（404）跳过，腿键不合规报错', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-arcus-'));
-  try {
+test('本机拉逐笔：配对对应的 Arcus 腿按平台记下的腿键拉，多个配对同一合约只拉一次；没有对应（404）跳过，腿键不合规报错', () => withTempDir('tp-vl-arcus-', async dir => {
     const PAIR2 = 'lighter:BTC|rh:BTC', NONE = 'lighter:SOL|rh:SOL';
     const refRows = Array.from({ length: 6 }, (_, i) => ({ k: (T0 + i) * 1000, row: [T0 + i, 200 + i, 201 + i] }));
     const state = { legKey: 'arcus:BTC-USD', probes: [] as string[] };
@@ -625,5 +600,4 @@ test('本机拉逐笔：配对对应的 Arcus 腿按平台记下的腿键拉，�
     assert.deepEqual(again.ticks!.filter(item => item.leg.startsWith('arcus:')).map(item => item.added), [0]);
     state.legKey = 'arcus:bad/leg';
     await assert.rejects(pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} }), /Arcus 腿键无效/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));

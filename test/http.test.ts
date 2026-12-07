@@ -6,7 +6,6 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync }
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import type { AddressInfo } from 'node:net';
 import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openSessionStore } from '../src/sessions.ts';
@@ -15,6 +14,7 @@ import { SIM_TRANSFER_PAIR } from '../src/simulation.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestIdForDomain, tradeRequestWritePath } from '../src/trade-request.ts';
 import { bindAccounts, chaseIntent, createHarness, openIntent, settle } from './harness.ts';
+import { closeServer, listenServer, loginCookie, withAuthServer } from './helpers/http-server.ts';
 import { writeTradeRequest } from '../web/src/api.ts';
 import { createTradeRequestTracker } from '../web/src/trade-request-client.ts';
 
@@ -23,23 +23,11 @@ const SESSION = 'http-session-value-0001';
 
 async function startServer(h: ReturnType<typeof createHarness>, accessToken = TOKEN, session = SESSION) {
   const server = createExecutorServer({ executor: h.ex, accessToken, session });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
-  return { server, port, base: `http://127.0.0.1:${port}` };
+  return { server, ...await listenServer(server) };
 }
-/** Logs in through /login and returns the cookie pair the browser would send back. */
-async function login(base: string, token = TOKEN): Promise<string> {
-  const response = await fetch(`${base}/login?token=${encodeURIComponent(token)}`, { redirect: 'manual' });
-  assert.equal(response.status, 303);
-  return (response.headers.get('set-cookie') ?? '').split(';')[0];
-}
-async function withServer(run: (base: string, cookie: string, h: ReturnType<typeof createHarness>) => Promise<void>, options?: Parameters<typeof createHarness>[0]) {
-  const h = createHarness(options);
-  bindAccounts(h.ex);
-  const { server, base } = await startServer(h);
-  try { await run(base, await login(base), h); }
-  finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
-}
+const login = (base: string, token = TOKEN): Promise<string> => loginCookie(base, token, true);
+const withServer = (run: (base: string, cookie: string, h: ReturnType<typeof createHarness>) => Promise<void>, options?: Parameters<typeof createHarness>[0]) =>
+  withAuthServer({ accessToken: TOKEN, session: SESSION, harness: options, assertLoginRedirect: true }, ({ base, cookie, h }) => run(base, cookie, h));
 const post = (base: string, path: string, body: unknown, headers: Record<string, string>) =>
   fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
 
@@ -299,7 +287,7 @@ test('HTTP：不同端口的实例 cookie 名不同，会话互不通用', async
     assert.equal((await fetch(`${two.base}/login?token=token-instance-a`, { redirect: 'manual' })).status, 401);
     assert.equal((await fetch(two.base + '/api/state', { headers: { cookie: `${cookieA}; ${cookieB}` } })).status, 200, '同一浏览器同时持有两个实例的 cookie 时各取各的');
   } finally {
-    await new Promise(resolve => one.server.close(resolve)); await new Promise(resolve => two.server.close(resolve));
+    await closeServer(one.server); await closeServer(two.server);
     a.dispose(); b.dispose();
   }
 });
@@ -341,16 +329,15 @@ test('HTTP：页面导入只在服务提供时开放，读写都要会话与请�
   const imports = { submit: (body: unknown) => { submitted.push(body); return { id: 'req-1', at: 1 }; }, latest: () => ({ id: 'req-1', phase: 'done' }) };
   const open = async () => {
     const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, sessions: openSessionStore({ file: join(h.dir, 'http-session'), epoch: 'e' }), imports });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    return server;
+    return { server, ...await listenServer(server) };
   };
   const plain = await startServer(h);
-  let server = await open();
+  let started = await open();
   try {
     const plainCookie = await login(plain.base);
     assert.equal((await fetch(plain.base + '/api/import', { headers: { cookie: plainCookie } })).status, 404, '没有导入通道时不开放');
 
-    const port = (server.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`, cookie = await login(base);
+    const { base } = started, cookie = await login(base);
     assert.equal((await fetch(base + '/api/import')).status, 401);
     assert.deepEqual(await (await fetch(base + '/api/import', { headers: { cookie } })).json(), { result: { id: 'req-1', phase: 'done' } });
     assert.equal((await fetch(base + '/api/import', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status, 403);
@@ -358,16 +345,16 @@ test('HTTP：页面导入只在服务提供时开放，读写都要会话与请�
     assert.deepEqual(submitted, [{ action: 'preview' }]);
 
     // A restart reads the kept sessions back: the open page's cookie still works.
-    await new Promise(resolve => server.close(resolve));
-    server = await open();
-    const again = (server.address() as AddressInfo).port;
+    await closeServer(started.server);
+    started = await open();
+    const again = started.port;
     const value = cookie.split('=')[1];
     const response = await fetch(`http://127.0.0.1:${again}/api/state`, { headers: { cookie: `${sessionCookieName(again)}=${value}` } });
     assert.equal(response.status, 200);
     assert.doesNotMatch(readFileSync(join(h.dir, 'http-session'), 'utf8'), new RegExp(value!), '文件里只有摘要');
   } finally {
-    await new Promise(resolve => server.close(resolve));
-    await new Promise(resolve => plain.server.close(resolve));
+    await closeServer(started.server);
+    await closeServer(plain.server);
     h.dispose();
   }
 });
@@ -382,9 +369,8 @@ test('HTTP：会话文件写入与删除都失败时，退出与注销全部返�
     removeFile: path => { fail(); rmSync(path, { force: true }); },
     overwrite: (path, text) => { fail(); writeFileSync(path, text); } });
   const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, sessions, log: line => lines.push(line) });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { base } = await listenServer(server);
   try {
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const first = await login(base), second = await login(base);
     broken = true;
     const out = await post(base, '/api/session/logout', {}, { cookie: first });
@@ -402,7 +388,7 @@ test('HTTP：会话文件写入与删除都失败时，退出与注销全部返�
     assert.equal(done.status, 200);
     assert.equal(sessions.persisted(), true);
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose();
   }
 });
@@ -411,17 +397,16 @@ test('HTTP：保留会话的登录 cookie 带 Max-Age，随机会话的不带', 
   const h = createHarness();
   const token = 'kept-token-000001';
   const server = createExecutorServer({ executor: h.ex, accessToken: token, sessions: openSessionStore({ file: join(h.dir, 'http-session'), epoch: 'e' }) });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { base } = await listenServer(server);
   const plain = await startServer(h);
   try {
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const kept = await fetch(`${base}/login?token=${token}`, { redirect: 'manual' });
     assert.match(kept.headers.get('set-cookie') ?? '', /; Max-Age=2592000$/);
     const random = await fetch(`${plain.base}/login?token=${TOKEN}`, { redirect: 'manual' });
     assert.doesNotMatch(random.headers.get('set-cookie') ?? '', /Max-Age/);
   } finally {
-    await new Promise(resolve => server.close(resolve));
-    await new Promise(resolve => plain.server.close(resolve));
+    await closeServer(server);
+    await closeServer(plain.server);
     h.dispose();
   }
 });
@@ -468,9 +453,7 @@ test('HTTP：/api/native-spread/state 返回三币种分离脱敏组合快照，
   const readTokens = createReadTokens({ dir: h.dir, log: () => {} });
   const issued = readTokens.generate({ name: 'ro', scopes: ['public', 'system', 'portfolio'] });
   const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, session: SESSION, readTokens });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
-  const base = `http://127.0.0.1:${port}`;
+  const { base } = await listenServer(server);
   try {
     const cookie = await login(base);
     assert.equal((await post(base, '/api/native-spread/refresh', { extra: 1 }, { cookie })).status, 400);
@@ -505,7 +488,7 @@ test('HTTP：/api/native-spread/state 返回三币种分离脱敏组合快照，
     const state = await (await fetch(base + '/api/native-spread/state', { headers: { cookie } })).json() as typeof body;
     assert.equal(state.portfolio.pairs[0]!.symbol, 'BTCUSDT');
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose();
   }
 });
@@ -799,8 +782,7 @@ test('HTTP v1：正式 v0.166.2 找不到新版写入路径，不确认或启用
   h.ex.registerTransferPair(SIM_TRANSFER_PAIR);
   const server = fixture.createExecutorServer({ executor: h.ex, accessToken: TOKEN });
   try {
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const { base } = await listenServer(server);
     const cookie = await login(base);
     const enable = '/api/transfer-pairs/sim-pair/enable', requestId = randomUUID();
     const preview = await jsonAs<{ id: string }>(await post(base, '/api/preview', openIntent(), { cookie }));
@@ -815,7 +797,7 @@ test('HTTP v1：正式 v0.166.2 找不到新版写入路径，不确认或启用
     assert.equal((await post(base, '/api/confirm', body, { cookie })).status, 200);
     assert.equal((await post(base, enable, { requestId }, { cookie })).status, 200);
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     h.dispose();
   }
 });
@@ -844,7 +826,7 @@ test('正式旧版首次启用原生前没有原生表，同库拒绝主执行�
     assert.equal(h.store.db.prepare('SELECT job_id FROM commands WHERE request_id=?').get(requestId)?.job_id, jobId);
     assert.equal(h.store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='native_spread_rules'").get(), undefined);
   } finally {
-    await new Promise(resolve => first.server.close(resolve));
+    await closeServer(first.server);
     h.ex.close();
   }
 
@@ -854,8 +836,7 @@ test('正式旧版首次启用原生前没有原生表，同库拒绝主执行�
     assert.equal(old.acquire(), true);
     const server = fixture.createExecutorServer({ executor: old, accessToken: TOKEN, session: SESSION });
     try {
-      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-      const port = (server.address() as AddressInfo).port, base = `http://127.0.0.1:${port}`;
+      const { port, base } = await listenServer(server);
       const headers = { cookie: expectedSession(port) };
       const preview = await jsonAs<{ id: string }>(await post(base, '/api/native-spread/preview', {
         symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
@@ -872,7 +853,7 @@ test('正式旧版首次启用原生前没有原生表，同库拒绝主执行�
       assert.equal((await jsonAs<{ duplicate: boolean }>(replay)).duplicate, true);
       assert.equal(store.db.prepare('SELECT id FROM native_spread_rules WHERE request=?').get(legacyId)?.id, preview.id);
     } finally {
-      await new Promise(resolve => server.close(resolve));
+      await closeServer(server);
       old.close();
     }
   } finally { store.close(); }
@@ -888,7 +869,7 @@ test('正式旧版首次启用原生前没有原生表，同库拒绝主执行�
     assert.equal((await jsonAs<{ state: string }>(await query('native-start', requestId))).state, 'unknown');
     assert.equal((await jsonAs<{ state: string }>(await query('native-start', legacyId))).state, 'accepted');
     assert.equal((await jsonAs<{ state: string }>(await query('confirm', requestId, await login(latest.base)))).state, 'unknown');
-  } finally { await new Promise(resolve => latest.server.close(resolve)); }
+  } finally { await closeServer(latest.server); }
 });
 
 test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标记', async t => {
@@ -905,9 +886,8 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
   const server = createExecutorServer({ executor: h.ex, accessToken: TOKEN, moduleHttp, readTokens, tradeRequests: {
     crossex: { operations: ['fixture'], writePaths: [path], read: () => ({ state: 'unknown' }) },
   } });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { base } = await listenServer(server);
   try {
-    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
     const cookie = await login(base), requestId = randomUUID();
     const legacy = await post(base, path, { requestId, numberedTradeWrite: true }, { cookie, 'x-numbered-trade-write': 'true' });
     assert.deepEqual(await legacy.json(), { numbered: false, session: true });
@@ -915,7 +895,7 @@ test('HTTP v1：只有执行器已鉴权的注册别名能设置可信编号标�
     assert.deepEqual(await versioned.json(), { numbered: true, session: true });
     const readOnly = await post(base, tradeRequestWritePath(path), { requestId }, { authorization: 'Bearer ' + issued.token, cookie });
     assert.equal(readOnly.status, 403);
-  } finally { await new Promise(resolve => server.close(resolve)); }
+  } finally { await closeServer(server); }
 });
 
 test('HTTP v1：代理错误、空应答或无效成功正文替换已落盘的确认应答时，页面继续按原号查证', async () => {

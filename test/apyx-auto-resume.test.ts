@@ -1,58 +1,49 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { AbiCoder, Interface, keccak256, Wallet } from 'ethers';
-import { ABI_SELECTORS } from '../src/apyx/abi.ts';
+import { keccak256, Wallet } from 'ethers';
 import {
   APYX_CONTRACTS,
   APYX_EXEC_DB_FILE,
-  APYX_REFERENCE,
   APYX_WALLET_FILE,
   COW_CONTRACTS,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DB_FILE,
   FLASH_LOOP_WALLET_FILE,
 } from '../src/apyx/contracts.ts';
-import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
-import { COW_MAINNET_DOMAIN_SEPARATOR_HEX, packCowOrderUid, type CowCancellationsPayload } from '../src/apyx/cow-eip712.ts';
+import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { APYX_EXEC_SCHEMA_VERSION } from '../src/apyx/exec-store.ts';
 import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
-import {
-  APYX_MORPHO_MARKET_PARAMS,
-  DEFAULT_FLASH_LOOP_GUARD_CONFIG,
-  MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
-  encodeGetPositionStateCall,
-  encodeGetStateCall as encodeFlGetStateCall,
-  encodeIsRouterAllowedCall,
-} from '../src/apyx/flash-loop-codec.ts';
 import { ApyxFlashLoopEngine } from '../src/apyx/flash-loop-engine.ts';
 import { FLASH_LOOP_SCHEMA_VERSION } from '../src/apyx/flash-loop-store.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
-import type { WebSocketConstructor, WebSocketLike } from '../src/apyx/flash-loop-watcher.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
-import type { ApyxSnapshotView } from '../src/apyx/model.ts';
-import {
-  DEFAULT_VAULT_GUARD_CONFIG,
-  computeRuntimeCodeHash,
-  computeVaultDomainSeparator,
-  encodeGetStateCall,
-} from '../src/apyx/vault-codec.ts';
+import { computeRuntimeCodeHash } from '../src/apyx/vault-codec.ts';
 import { computeCreateAddress } from '../src/apyx/wallet.ts';
-import { bytesOf, hexOf } from '../src/mev/codec.ts';
-import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
-import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
+import { bytesOf } from '../src/mev/codec.ts';
+import type { AccountBinding, Instrument, Quote } from '../src/contracts.ts';
+import type { OrderReport, VenueConnector } from '../src/connector.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { openApyx } from '../src/service/apyx.ts';
-import { RpcError, type RpcCall, type RpcClient, type RpcOutcome } from '../src/mev/rpc.ts';
+import { RpcError, type RpcClient, type RpcOutcome } from '../src/mev/rpc.ts';
 import { createHarness } from './harness.ts';
+import {
+  createExecMockRpc,
+  makeAutoResumeFakeBinance as makeFakeBinance,
+  makeAutoResumeFlashLoopRpc,
+  makeAutoResumeSnapshot as makeSnapshot,
+  makeDummyWsClass,
+  makeFakeCow,
+  tempDir as makeTempDir,
+  type ExecMockRpcState,
+} from './helpers/apyx-fixtures.ts';
 
 const EOA_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
 const EOA_ADDR = new Wallet(EOA_PK).address.toLowerCase();
@@ -81,557 +72,30 @@ const BINANCE_B: AccountBinding = {
   credentialVersion: 1,
 };
 
-const coder = AbiCoder.defaultAbiCoder();
-const MULTICALL3_IFACE = new Interface([
-  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[])',
-  'function getBlockNumber() view returns (uint256)',
-  'function getCurrentBlockTimestamp() view returns (uint256)',
-  'function getEthBalance(address addr) view returns (uint256)',
-]);
-const GET_POS_STATE_SEL = encodeGetPositionStateCall().toLowerCase();
-const COW_GET_STATE_SEL = encodeGetStateCall().toLowerCase();
 const MOCK_COW_VAULT_CODE = '0x6080604052' + 'ab'.repeat(64);
 const MOCK_COW_VAULT_CODE_HASH = computeRuntimeCodeHash(MOCK_COW_VAULT_CODE);
 const MOCK_COW_DOMAIN_NAME = 'VaultCore';
 const MOCK_COW_DOMAIN_VERSION = '1';
-
-function tempDir(prefix = 'apyx-ar-'): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
-
-function makeSnapshot(now: number, overrides: { morphoBorrowApy?: number; rpcOk?: boolean } = {}): ApyxSnapshotView {
-  return {
-    generatedAt: now,
-    blockNumber: 25_000_000,
-    blockTimestamp: now,
-    staleAfterMs: 180_000,
-    stale: false,
-    pollIntervalMs: 30_000,
-    activeViewer: true,
-    sources: {
-      rpc: { ok: overrides.rpcOk ?? true, at: now, error: null, detail: 'mock-rpc' },
-      morpho: { ok: true, at: now, error: null, detail: 'mock' },
-      strc: { ok: true, at: now, error: null, detail: 'mock' },
-    },
-    storage: {
-      persisted: true, degraded: false, error: null, oracleRounds: 10, sampleCount: 10,
-      backfillState: 'done', oldestOracleAt: now - 86_400_000, latestOracleAt: now, oldestSampleAt: now - 3_600_000, latestSampleAt: now,
-    },
-    protocol: {
-      apxTotalSupply: 70_000_000, apyTotalSupply: 40_000_000, apyTotalAssetsInApx: 58_000_000,
-      apyVaultRate: 1.45, stakedSharePct: 82, cappedCr: 0.99, cappedCrRoundId: '100',
-      cappedCrUpdatedAt: now - 60_000, cappedCrOffHours: false, cappedCrAtCap: false,
-      strcOracleUsd: 100, strcOracleUpdatedAt: now - 60_000,
-      strcRefUsd: 100, strcRefAt: now - 60_000, strcRefSource: 'chainlink', strcVsRefPct: null,
-      apyOfficialNavUsd: 0.99 * 1.45,
-      estimatedLiveCr: 0.99, estimatedLiveBeta: 0.8,
-    },
-    ratios: {
-      apxToCr: 0.97, apxToCrDiscountPct: -3, zone: 'normal',
-      apxToEstimatedCr: 0.97, apxToEstimatedCrDiscountPct: -3,
-      apyToVault: 0.99, apyToVaultDiscountPct: -1, apyImpliedUsd: 1.40,
-      apyToOfficialNav: 0.97, apyToOfficialNavDiscountPct: -3, apxToStrc100: 0.96, apxToStrc100DiscountPct: -4,
-      reversionToMedianPct: 2,
-    },
-    reference: APYX_REFERENCE,
-    curves: {
-      apxUsdc: {
-        id: 'apx_usdc', name: 'Curve apxUSD / USDC', address: APYX_CONTRACTS.curveApxUsdc,
-        baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true,
-        baseBalance: 2_000_000, quoteBalance: 2_000_000, quoteSharePct: 50, tvlUsd: 4_000_000,
-        spotBuyPrice: 0.962, spotSellPrice: 0.96, spotMidPrice: 0.961, spotSpreadBps: 20, tiers: [],
-      },
-      apyApx: {
-        id: 'apy_apx', name: 'Curve apyUSD / apxUSD', address: APYX_CONTRACTS.curveApyApx,
-        baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true,
-        baseBalance: 1_000_000, quoteBalance: 1_000_000, quoteSharePct: 50, tvlUsd: 2_000_000,
-        spotBuyPrice: 1.45, spotSellPrice: 1.448, spotMidPrice: 1.449, spotSpreadBps: 14, tiers: [],
-      },
-    },
-    morpho: {
-      flashLoanCaps: { apyUsd: 1_000_000, apxUsd: 1_000_000, usdc: 1_000_000, apyUsdValueUsd: 1_400_000 },
-      markets: [{
-        marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId,
-        label: 'apyUSD / USDC',
-        source: 'graphql',
-        listed: true,
-        collateralSymbol: 'apyUSD',
-        collateralAddress: APYX_CONTRACTS.apyUsd,
-        loanSymbol: 'USDC',
-        loanAddress: APYX_CONTRACTS.usdc,
-        lltv: 0.86,
-        oraclePrice: 1.43,
-        oracleVsSpotPct: 2,
-        supplyAssets: 2_000_000,
-        borrowAssets: 800_000,
-        liquidityAssets: 1_200_000,
-        supplyUsd: 2_000_000,
-        borrowUsd: 800_000,
-        liquidityUsd: 1_200_000,
-        utilization: 0.4,
-        borrowApy: overrides.morphoBorrowApy ?? 0.08,
-        supplyApy: 0.03,
-      }],
-    },
-    strc: {
-      source: 'monitor', primaryVenue: 'binance', markPrice: 100, fundingAnnualized: 0.05,
-      oraclePrice: 100, perpVsOraclePct: 0, venues: [],
-    },
-  };
-}
-
-function makeFakeCow(opts: { failList?: () => boolean } = {}) {
-  const orders = new Map<string, CowRemoteOrder>();
-  const canceledBatches: string[][] = [];
-  let postCalls = 0;
-
-  const client: CowClient = {
-    async postOrder(payload, uid) {
-      postCalls++;
-      orders.set(uid, {
-        ...payload,
-        uid,
-        owner: payload.from.toLowerCase(),
-        settlementContract: COW_CONTRACTS.settlement.toLowerCase(),
-        executedSellAmount: '0',
-        executedBuyAmount: '0',
-        executedSellAmountBeforeFees: '0',
-        executedFeeAmount: '0',
-        status: 'open',
-        creationDate: new Date().toISOString(),
-      });
-      return uid;
-    },
-    async cancelOrders(payload: CowCancellationsPayload) {
-      const uids = [...payload.orderUids];
-      canceledBatches.push(uids);
-      for (const uid of uids) {
-        const cur = orders.get(uid);
-        if (cur && cur.status === 'open') cur.status = 'cancelled';
-      }
-    },
-    async getOrder(uid) {
-      return orders.get(uid) ?? null;
-    },
-    async listAccountOrders(owner) {
-      if (opts.failList?.()) throw new Error('cow api down');
-      return [...orders.values()].filter(o => o.owner.toLowerCase() === owner.toLowerCase());
-    },
-  };
-  return { client, orders, canceledBatches, get postCalls() { return postCalls; } };
-}
-
-function makeFakeBinance(state: { now: () => number; shortQty?: string; failBook?: boolean; failNative?: boolean }): { connector: VenueConnector } {
-  const connector = {
-    venue: 'binance' as const,
-    capabilities: {
-      transport: 'live' as const,
-      clientOrderId: true,
-      queryByClientOrderId: true,
-      cancelByClientOrderId: true,
-      maxClientOrderIdLength: 36,
-      requestValidityMs: 10_000,
-    },
-    async instrument(symbol: string): Promise<Instrument> {
-      return {
-        venue: 'binance',
-        symbol,
-        kind: 'linear-perpetual',
-        settleAsset: 'USDT',
-        contractSize: '1',
-        tickSize: '0.01',
-        quantityStep: '0.01',
-        minQuantity: '0.1',
-        maxQuantity: '100000',
-        maxMarketQuantity: '50000',
-        minNotional: '5',
-        catalogVersion: 'test-1',
-        assetClass: 'equity',
-      };
-    },
-    async quote(symbol: string): Promise<Quote> {
-      if (state.failBook) throw new Error('binance book unavailable');
-      return {
-        venue: 'binance',
-        symbol,
-        bid: '100.00',
-        ask: '100.10',
-        receivedAt: state.now(),
-        sourceTime: state.now(),
-        connectionGeneration: 1,
-        sequence: 1,
-        complete: true,
-      };
-    },
-    async account(binding: AccountBinding): Promise<AccountSnapshot> {
-      const shortQty = state.shortQty ?? '0';
-      return {
-        venue: 'binance',
-        accountId: binding.accountId,
-        positionModes: { STRCUSDT: 'one-way' },
-        receivedAt: state.now(),
-        positions: Number(shortQty) > 0 ? [{ symbol: 'STRCUSDT', side: 'short', quantity: shortQty }] : [],
-        openOrders: [],
-      };
-    },
-    async nativePositions(binding: AccountBinding) {
-      if (state.failNative) throw new Error('binance positions unavailable');
-      const shortQty = state.shortQty ?? '0';
-      return {
-        venue: 'binance' as const,
-        accountId: binding.accountId,
-        receivedAt: state.now(),
-        positions: Number(shortQty) > 0
-          ? [{ symbol: 'STRCUSDT', side: 'short' as const, quantity: shortQty }]
-          : [],
-      };
-    },
-    async allOpenOrderSymbols() {
-      return [] as string[];
-    },
-    async place(_binding: AccountBinding, req: OrderRequest): Promise<OrderReport> {
-      return {
-        clientOrderId: req.clientOrderId,
-        remoteId: `rm-${req.clientOrderId}`,
-        symbol: req.symbol,
-        side: req.side,
-        quantity: req.quantity,
-        status: 'filled',
-        terminal: true,
-        filledQuantity: req.quantity,
-        averagePrice: '100.00',
-        updatedAt: state.now(),
-      };
-    },
-    async query(): Promise<OrderReport | null> { return null; },
-  } as unknown as VenueConnector;
-  return { connector };
-}
-
-function makeExecRpc(state: {
-  now: () => number;
-  ethWei?: bigint;
-  usdcRaw?: bigint;
-  usdcAllowRaw?: bigint;
-  failRpc?: boolean;
-  failGetCode?: boolean;
-  vault?: {
-    address: string;
-    owner: string;
-    operator: string;
-    paused: boolean;
-    domainName?: string;
-    domainVersion?: string;
-    runtimeCode?: string;
-  };
-}): RpcClient {
-  const blockHashFor = (n: number) => '0x' + n.toString(16).padStart(64, '0');
-  const usdcLower = APYX_CONTRACTS.usdc.toLowerCase();
-  const apxLower = APYX_CONTRACTS.apxUsd.toLowerCase();
-  const mcLower = APYX_CONTRACTS.multicall3.toLowerCase();
-
-  const callSub = (target: string, data: string, fromAddr?: string): { ok: boolean; result: string } => {
-    const sel = data.slice(0, 10);
-    if (target === usdcLower) {
-      if (sel === ABI_SELECTORS.balanceOf) return { ok: true, result: coder.encode(['uint256'], [state.usdcRaw ?? 50_000n * 10n ** 6n]) };
-      if (sel === ABI_SELECTORS.allowance) return { ok: true, result: coder.encode(['uint256'], [state.usdcAllowRaw ?? 50_000n * 10n ** 6n]) };
-    }
-    if (target === apxLower) {
-      if (sel === ABI_SELECTORS.balanceOf) return { ok: true, result: coder.encode(['uint256'], [0n]) };
-      if (sel === ABI_SELECTORS.allowance) return { ok: true, result: coder.encode(['uint256'], [50_000n * 10n ** 18n]) };
-    }
-    if (target === APYX_CONTRACTS.crOracle.toLowerCase()) {
-      const blockSec = BigInt(Math.floor(state.now() / 1000) - 30);
-      return {
-        ok: true,
-        result: coder.encode(
-          ['uint80', 'int256', 'uint256', 'uint256', 'uint80'],
-          [100n, 99_000_000n, blockSec, blockSec, 100n],
-        ),
-      };
-    }
-    if (state.vault && target === state.vault.address.toLowerCase() && sel === COW_GET_STATE_SEL) {
-      const caller = (fromAddr ?? '').toLowerCase();
-      if (caller !== state.vault.owner.toLowerCase() && caller !== state.vault.operator.toLowerCase()) {
-        throw new RpcError(3, 'execution reverted: NotAuthorized()', '0xea8e4eb5');
-      }
-      const g = DEFAULT_VAULT_GUARD_CONFIG;
-      const domainSep = hexOf(computeVaultDomainSeparator(
-        state.vault.address,
-        state.vault.domainName ?? MOCK_COW_DOMAIN_NAME,
-        state.vault.domainVersion ?? MOCK_COW_DOMAIN_VERSION,
-      ));
-      return {
-        ok: true,
-        result: coder.encode(
-          [
-            'address', 'address', 'address', 'bool', 'uint64',
-            'address', 'address', 'address', 'address', 'uint8', 'uint8',
-            'uint256', 'uint256', 'uint32', 'bool', 'bytes32', 'bytes32',
-          ],
-          [
-            state.vault.owner, ZERO_ADDR, state.vault.operator, state.vault.paused, 1n,
-            COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
-            g.maxBuyPrice, g.minSellPrice, g.maxOrderDuration, g.allowSellOrders, domainSep, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
-          ],
-        ),
-      };
-    }
-    if (target === COW_CONTRACTS.settlement.toLowerCase()) {
-      return { ok: true, result: coder.encode(['uint256'], [0n]) };
-    }
-    return { ok: true, result: coder.encode(['uint256'], [0n]) };
-  };
-
-  const handle = (method: string, params: readonly unknown[] = []): unknown => {
-    if (state.failRpc) throw new Error('rpc timeout');
-    const blockNum = 25_000_000;
-    const blockSec = Math.floor(state.now() / 1000);
-    if (method === 'eth_chainId') return '0x1';
-    if (method === 'eth_blockNumber') return `0x${blockNum.toString(16)}`;
-    if (method === 'eth_getBalance') return `0x${(state.ethWei ?? 200_000_000_000_000_000n).toString(16)}`;
-    if (method === 'eth_getTransactionCount') return '0x5';
-    if (method === 'eth_getCode') {
-      if (state.failGetCode) throw new Error('429 rate limited getCode');
-      const addr = String(params[0] ?? '').toLowerCase();
-      if (state.vault && addr === state.vault.address.toLowerCase()) return state.vault.runtimeCode ?? MOCK_COW_VAULT_CODE;
-      return '0x';
-    }
-    if (method === 'eth_getBlockByNumber') {
-      const tag = String(params[0] ?? 'latest');
-      const n = tag === 'finalized' || tag === 'safe' || tag === 'latest' ? blockNum : Number(tag);
-      return {
-        number: `0x${n.toString(16)}`,
-        hash: blockHashFor(n),
-        parentHash: blockHashFor(n - 1),
-        timestamp: `0x${blockSec.toString(16)}`,
-        baseFeePerGas: '0x3b9aca00',
-        transactions: [],
-      };
-    }
-    if (method === 'eth_getBlockByHash') {
-      const h = String(params[0] ?? '');
-      const n = Number(BigInt(h));
-      return {
-        number: `0x${n.toString(16)}`,
-        hash: h,
-        parentHash: blockHashFor(n - 1),
-        timestamp: `0x${blockSec.toString(16)}`,
-        baseFeePerGas: '0x3b9aca00',
-        transactions: [],
-      };
-    }
-    if (method === 'eth_getTransactionByHash') return null;
-    if (method === 'eth_getTransactionReceipt') return null;
-    if (method === 'eth_getLogs') return [];
-    if (method === 'eth_maxPriorityFeePerGas') return '0x3b9aca00';
-    if (method === 'eth_estimateGas') return '0xc350';
-    if (method === 'eth_sendRawTransaction') return '0x' + 'ee'.repeat(32);
-    if (method === 'eth_call') {
-      const callObj = (params[0] ?? {}) as { from?: string; to?: string; data?: string };
-      const to = (callObj.to ?? '').toLowerCase();
-      const data = (callObj.data ?? '').toLowerCase();
-      if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') {
-        const targetHeight = Number(BigInt(data));
-        return blockHashFor(targetHeight);
-      }
-      if (to === mcLower) {
-        const [calls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', data) as unknown as [
-          Array<{ target: string; allowFailure: boolean; callData: string }>,
-        ];
-        const results = calls.map(c => {
-          const t = c.target.toLowerCase();
-          const d = c.callData.toLowerCase();
-          if (t === mcLower) {
-            const s = d.slice(0, 10);
-            if (s === ABI_SELECTORS.getBlockNumber) return { success: true, returnData: coder.encode(['uint256'], [BigInt(blockNum)]) };
-            if (s === ABI_SELECTORS.getCurrentBlockTimestamp) return { success: true, returnData: coder.encode(['uint256'], [BigInt(blockSec)]) };
-            if (s === ABI_SELECTORS.getEthBalance) return { success: true, returnData: coder.encode(['uint256'], [state.ethWei ?? 200_000_000_000_000_000n]) };
-          }
-          const r = callSub(t, d, undefined);
-          return { success: r.ok, returnData: r.result };
-        });
-        return coder.encode(['tuple(bool success, bytes returnData)[]'], [results]);
-      }
-      return callSub(to, data, callObj.from).result;
-    }
-    if (method === 'eth_sendRawTransaction') {
-      throw new RpcError(-32000, 'unexpected sendRawTransaction in test', undefined);
-    }
-    throw new RpcError(-32601, `unsupported ${method}`, undefined);
-  };
-
-  return {
-    async request(method, params) { return handle(method, params); },
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-      return calls.map(c => {
-        try { return { ok: true, result: handle(c.method, c.params) }; }
-        catch (err) {
-          return { ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) };
-        }
-      });
-    },
-  };
-}
-
 const MOCK_FL_VAULT_CODE = '0x600660005260206000f3';
 const MOCK_FL_VAULT_CODE_HASH = computeRuntimeCodeHash(MOCK_FL_VAULT_CODE);
 const MOCK_FL_MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
-const FL_GET_STATE_SEL = encodeFlGetStateCall().toLowerCase();
-const FL_IS_ROUTER_ALLOWED_SEL = encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.paraswapV62).slice(0, 10).toLowerCase();
 
-function makeFlashLoopRpc(state: {
-  now: () => number;
-  vaultAddress?: string;
-  owner?: string;
-  operator?: string;
-  paused?: boolean;
-  usdcBalance?: bigint;
-  collateralApy?: bigint;
-  borrowShares?: bigint;
-  debtUsdc?: bigint;
-  ethWei?: bigint;
-  failRpc?: boolean;
-  paraswapAllowed?: boolean;
-  pendleAllowed?: boolean;
-}): RpcClient {
-  const vaultAddr = (state.vaultAddress ?? FL_VAULT_ADDR).toLowerCase();
-  const owner = (state.owner ?? OWNER_ADDR).toLowerCase();
-  const operator = (state.operator ?? FL_OP_ADDR).toLowerCase();
-  const blockNum = 25_000_100;
-  const blockHash = '0x' + blockNum.toString(16).padStart(64, '0');
-  const mcLower = APYX_CONTRACTS.multicall3.toLowerCase();
+const tempDir = (prefix = 'apyx-ar-'): string => makeTempDir(prefix);
 
-  const handle = (method: string, params: readonly unknown[] = []): unknown => {
-    if (state.failRpc) throw new Error('flash-loop rpc unavailable');
-    const blockSec = Math.floor(state.now() / 1000);
-    if (method === 'eth_chainId') return '0x1';
-    if (method === 'eth_blockNumber') return `0x${blockNum.toString(16)}`;
-    if (method === 'eth_getBlockByNumber') {
-      return {
-        number: `0x${blockNum.toString(16)}`,
-        hash: blockHash,
-        timestamp: `0x${blockSec.toString(16)}`,
-        baseFeePerGas: '0x3b9aca00',
-      };
-    }
-    if (method === 'eth_getCode') {
-      return String(params[0] ?? '').toLowerCase() === vaultAddr ? MOCK_FL_VAULT_CODE : '0x';
-    }
-    if (method === 'eth_getBalance') {
-      return `0x${(state.ethWei ?? 200_000_000_000_000_000n).toString(16)}`;
-    }
-    if (method === 'eth_getTransactionCount') return '0x2';
-    if (method === 'eth_call') {
-      const callObj = (params[0] ?? {}) as { from?: string; to?: string; data?: string };
-      const to = (callObj.to ?? '').toLowerCase();
-      const from = (callObj.from ?? '').toLowerCase();
-      const data = (callObj.data ?? '').toLowerCase();
-      if (to === mcLower) {
-        const [calls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', data) as unknown as [
-          Array<{ target: string; allowFailure: boolean; callData: string }>,
-        ];
-        const results = calls.map(c => {
-          const t = c.target.toLowerCase();
-          const d = c.callData.toLowerCase();
-          const s = d.slice(0, 10);
-          if (t === mcLower && s === ABI_SELECTORS.getEthBalance) {
-            return { success: true, returnData: coder.encode(['uint256'], [state.ethWei ?? 200_000_000_000_000_000n]) };
-          }
-          if (t === APYX_CONTRACTS.apxUsd.toLowerCase() && s === ABI_SELECTORS.balanceOf) {
-            return { success: true, returnData: coder.encode(['uint256'], [0n]) };
-          }
-          if (t === APYX_CONTRACTS.apyUsd.toLowerCase() && s === ABI_SELECTORS.convertToAssets) {
-            return { success: true, returnData: coder.encode(['uint256'], [1_450_000_000_000_000_000n]) };
-          }
-          if (t === APYX_CONTRACTS.crOracle.toLowerCase() && s === ABI_SELECTORS.latestRoundData) {
-            return { success: true, returnData: coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [100n, 99_000_000n, BigInt(blockSec - 30), BigInt(blockSec - 30), 100n]) };
-          }
-          return { success: false, returnData: '0x' };
-        });
-        return coder.encode(['tuple(bool success, bytes returnData)[]'], [results]);
-      }
-      if (to === vaultAddr) {
-        if (from !== owner && from !== operator) {
-          throw new RpcError(3, 'execution reverted: NotAuthorized', MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR);
-        }
-        if (data.startsWith(FL_GET_STATE_SEL)) {
-          const g = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
-          return coder.encode(
-            [
-              'address', 'address', 'address', 'bool',
-              'address', 'bytes32', 'address', 'address', 'uint8', 'uint8', 'uint256',
-              'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool',
-            ],
-            [
-              owner, ZERO_ADDR, operator, Boolean(state.paused),
-              APYX_CONTRACTS.morphoBlue, MOCK_FL_MARKET_ID, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, APYX_MORPHO_MARKET_PARAMS.lltv,
-              g.maxBuyPrice, g.minSellPrice, g.emergencyMinSellPrice, g.maxLtvBps, g.emergencyLtvBps, g.maxTotalDebt,
-              g.maxDebtIncreasePerTx, g.maxEquityPerTx, g.maxEquityTopUpPerTx, 100_000n * 1_000_000n, g.maxBribeWei, g.allowOperatorDeLoop,
-            ],
-          );
-        }
-        if (data.startsWith(GET_POS_STATE_SEL)) {
-          return coder.encode(
-            ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
-            [
-              state.collateralApy ?? 0n, state.borrowShares ?? 0n, state.debtUsdc ?? 0n, 1_430_000n * 10n ** 18n, 0n, 100_000n,
-              state.usdcBalance ?? 20_000n * 10n ** 6n, 0n, 1_200_000n * 10n ** 6n,
-            ],
-          );
-        }
-        if (data.startsWith(FL_IS_ROUTER_ALLOWED_SEL)) {
-          const [r] = coder.decode(['address'], `0x${data.slice(10)}`);
-          const rl = String(r).toLowerCase();
-          const ok = rl === FLASH_LOOP_CONTRACTS.paraswapV62.toLowerCase()
-            ? (state.paraswapAllowed ?? true)
-            : rl === FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()
-              ? (state.pendleAllowed ?? true)
-              : false;
-          return coder.encode(['bool'], [ok]);
-        }
-      }
-      return coder.encode(['uint256'], [0n]);
-    }
-    throw new RpcError(-32601, `unsupported ${method}`, undefined);
-  };
+const makeExecRpc = (state: ExecMockRpcState & { now: () => number }): RpcClient => createExecMockRpc(state, {
+  mode: 'auto-resume',
+  defaultCowVaultCode: MOCK_COW_VAULT_CODE,
+  defaultCowDomainName: MOCK_COW_DOMAIN_NAME,
+  defaultCowDomainVersion: MOCK_COW_DOMAIN_VERSION,
+});
 
-  return {
-    async request(method, params) { return handle(method, params); },
-    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
-      return calls.map(c => {
-        try { return { ok: true, result: handle(c.method, c.params) }; }
-        catch (err) {
-          return { ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) };
-        }
-      });
-    },
-  };
-}
-
-function makeDummyWsClass(): { Ctor: WebSocketConstructor; created: number } {
-  const tracker = { created: 0 };
-  class DummyWs implements WebSocketLike {
-    readyState = 1;
-    private listeners = new Map<string, Set<(ev: unknown) => void>>();
-    constructor(_url: string) {
-      tracker.created++;
-      queueMicrotask(() => {
-        for (const fn of this.listeners.get('open') ?? []) fn({});
-      });
-    }
-    addEventListener(type: string, listener: (ev: unknown) => void): void {
-      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-      this.listeners.get(type)!.add(listener);
-    }
-    removeEventListener(type: string, listener: (ev: unknown) => void): void {
-      this.listeners.get(type)?.delete(listener);
-    }
-    send(_data: string): void { /* ignore */ }
-    close(): void { this.readyState = 3; }
-  }
-  return { Ctor: DummyWs as unknown as WebSocketConstructor, get created() { return tracker.created; } };
-}
+const makeFlashLoopRpc = (state: Parameters<typeof makeAutoResumeFlashLoopRpc>[0]): RpcClient =>
+  makeAutoResumeFlashLoopRpc(state, {
+    vaultAddress: FL_VAULT_ADDR,
+    owner: OWNER_ADDR,
+    operator: FL_OP_ADDR,
+    runtimeCode: MOCK_FL_VAULT_CODE,
+  });
 
 test('apxUSD 重启自动恢复：observe/live(running/paused) 正常恢复、手动 stop 不恢复、同主体轮换凭据可恢复、零 schema 升级', async () => {
   const dir = tempDir('apyx-ar-cow-basic-');

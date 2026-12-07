@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { AbiCoder, Interface } from 'ethers';
+import { AbiCoder } from 'ethers';
 import { rollbackApyxConfigToV0205, writeJsonAtomic0600 } from '../scripts/apyx-rollback-config.ts';
 import {
   APYX_ALERT_V0206_ONLY_KEYS,
@@ -32,10 +32,8 @@ import { createApyxStrcClient } from '../src/apyx/strc.ts';
 import { openApyx } from '../src/service/apyx.ts';
 import { runIsolatedShutdownSteps } from '../src/service/main.ts';
 import type { PerpetualQuote } from '../src/vendor/perpetual-types.ts';
+import { jsonResponse, MULTICALL3_IFACE as mc3Iface } from './helpers/apyx-fixtures.ts';
 
-const mc3Iface = new Interface([
-  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) view returns ((bool success, bytes returnData)[])',
-]);
 const coder = AbiCoder.defaultAbiCoder();
 
 const u256 = (v: bigint): string => coder.encode(['uint256'], [v]);
@@ -144,13 +142,6 @@ function isIrmBorrowRateViewBatch(init: RequestInit): boolean {
   } catch {
     return false;
   }
-}
-
-function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json', ...headers },
-  });
 }
 
 test('resolveEthRpcUrls 仅接受 https 覆盖并对自定义节点脱敏', () => {

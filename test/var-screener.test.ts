@@ -3,11 +3,11 @@
 // 按需 WS /prices（哨兵、时间戳去重、不支持编码降级黑名单、空闲关闭）、服务配置与 HTTP 接口。
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { READ_TOKEN_TTL_MS } from '../src/read-token.ts';
 import {
   VAR_WS_MARKET_STATUS_URL,
@@ -537,7 +537,7 @@ test('Var 统计限流的秒数与三种 HTTP 日期在非 UTC 时区得到同�
 
 test('只读模块重启沿用 REST 限流截止时间，公开目录与两条 WS 独立重新获取', async t => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
-  const dir = mkdtempSync(join(tmpdir(), 'var-screener-restart-'));
+  const dir = makeTempDir('var-screener-restart-');
   const file = join(dir, 'var-screener-retry-at');
   const requests: number[] = [], sockets: FakeSocket[] = [];
   const options = {
@@ -552,7 +552,7 @@ test('只读模块重启沿用 REST 限流截止时间，公开目录与两条 W
     externalFundingFallback: false,
   };
   let stop = startModule(createVarScreenerModule(options, dir));
-  t.after(async () => { await stop(); mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await stop(); mock.timers.reset(); removeTempDir(dir); });
   await settle();
   assert.equal(Number(readFileSync(file, 'utf8')), T0 + 90_000);
   await stop();
@@ -580,7 +580,7 @@ test('只读模块重启沿用 REST 限流截止时间，公开目录与两条 W
 
 test('无效或过期检查点允许采集，文件写入失败仍遵守内存退避', async t => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
-  const dir = mkdtempSync(join(tmpdir(), 'var-screener-storage-'));
+  const dir = makeTempDir('var-screener-storage-');
   const file = join(dir, 'var-screener-retry-at');
   let requests = 0;
   const logs: string[] = [];
@@ -590,7 +590,7 @@ test('无效或过期检查点允许采集，文件写入失败仍遵守内存�
     externalFundingFallback: false,
     log: line => logs.push(line),
   }, dir);
-  t.after(() => { mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { mock.timers.reset(); removeTempDir(dir); });
   for (const value of ['bad', String(T0 + 120_001), String(T0 - 1)]) {
     writeFileSync(file, value);
     const before = requests;
@@ -616,12 +616,11 @@ test('无效或过期检查点允许采集，文件写入失败仍遵守内存�
 });
 
 test('停服前在途的 429 迟到时不能覆盖新实例的截止时间', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'var-screener-late-'));
+  const dir = makeTempDir('var-screener-late-', t);
   const file = join(dir, 'var-screener-retry-at');
   let finish!: (response: Response) => void;
   const pending = new Promise<Response>(resolve => { finish = resolve; });
   const options = { now: () => T0, connect: (url: string) => new FakeSocket(url), externalFundingFallback: false };
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stopOld = startModule(createVarScreenerModule({ ...options, fetchImpl: () => pending }, dir));
   await stopOld();
   const stopNew = startModule(createVarScreenerModule({ ...options,
@@ -693,7 +692,7 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
   const { createHarness: createExecHarness } = await import('./harness.ts');
   const { createReadTokens } = await import('../src/read-token.ts');
   const eh = createExecHarness();
-  const tokenDir = mkdtempSync(join(tmpdir(), 'tp-vs-token-'));
+  const tokenDir = makeTempDir('tp-vs-token-');
   const httpModule = createVarScreenerModule({
     fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('MCD-PERP', { name: "McDonald's Corporation" })] })),
     connect: url => new FakeSocket(url),
@@ -709,10 +708,9 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     views: { moduleHttp: registerModuleHttp([varScreenerHttp(() => screenerViews)]) },
     readTokens: createReadTokens({ dir: tokenDir, log: () => {} }),
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { base } = await listenServer(server);
   try {
-    const cookie = ((await fetch(`${base}/login?token=vs-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const cookie = await loginCookie(base, 'vs-token-0001');
     const get = (path: string, withCookie = true) => fetch(base + path, { headers: withCookie ? { cookie } : {} });
 
     assert.equal((await get('/api/var-screener', false)).status, 401);
@@ -790,9 +788,9 @@ test('服务配置与 HTTP 接口：开关、401/404/503/200、watch 校验、20
     assert.deepEqual(touches.slice(callsBeforeToken), [false, false], '只读令牌不唤醒订阅，拒绝的查询不读取视图');
   } finally {
     await stopHttpModule?.();
-    await new Promise(resolve => server.close(resolve));
+    await closeServer(server);
     eh.dispose();
-    rmSync(tokenDir, { recursive: true, force: true });
+    removeTempDir(tokenDir);
   }
 });
 
@@ -1278,8 +1276,8 @@ test('资费稳定性统计：带符号均值防高估震荡、0.5% 死区不误
 });
 
 test('SQLite 历史资金费库：延迟建库、重启恢复、L214 单调续录防覆写、8 天清理与损坏降级', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'var-funding-store-'));
-  const badDir = mkdtempSync(join(tmpdir(), 'var-funding-bad-'));
+  const dir = makeTempDir('var-funding-store-');
+  const badDir = makeTempDir('var-funding-bad-');
   let s1: ReturnType<typeof openVarFundingStore> | null = null;
   let s2: ReturnType<typeof openVarFundingStore> | null = null;
   let degraded: ReturnType<typeof openVarFundingStore> | null = null;
@@ -1287,8 +1285,8 @@ test('SQLite 历史资金费库：延迟建库、重启恢复、L214 单调续�
     s1?.close();
     s2?.close();
     degraded?.close();
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(badDir, { recursive: true, force: true });
+    removeTempDir(dir);
+    removeTempDir(badDir);
   });
   const base = bucketFloor(T0);
   let now = base;
@@ -1375,11 +1373,11 @@ test('SQLite 历史资金费库：延迟建库、重启恢复、L214 单调续�
 });
 
 test('运行中 SQLite 故障降级后续写新桶：history 保留全部降级前桶且与 stats 一致、statsCache 立即失效', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'var-funding-runtime-drop-'));
+  const dir = makeTempDir('var-funding-runtime-drop-');
   let store: ReturnType<typeof openVarFundingStore> | null = null;
   t.after(() => {
     store?.close();
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
   const base = bucketFloor(T0);
   let now = base;
@@ -1591,7 +1589,7 @@ test('Var 筛选服务端精准过滤：单标详查附三档原始买卖报价�
   await new Promise(r => setTimeout(r, 30));
 
   let failStatsUnsupported = false;
-  const dir = mkdtempSync(join(tmpdir(), 'tp-vs-screen-'));
+  const dir = makeTempDir('tp-vs-screen-');
   const h = createHarness();
   bindAccounts(h.ex);
   const tokens = createReadTokens({ dir, log: () => {} });
@@ -1606,9 +1604,8 @@ test('Var 筛选服务端精准过滤：单标详查附三档原始买卖报价�
     listingDetail: base => feed.listingDetail(base),
   }))]);
   const server = createExecutorServer({ executor: h.ex, accessToken: 'vs-tok', session: 'vs-sess', readTokens: tokens, moduleHttp: routes, log: () => {} });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { await new Promise(resolve => server.close(resolve)); h.dispose(); rmSync(dir, { recursive: true, force: true }); });
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { base } = await listenServer(server);
+  t.after(async () => { await closeServer(server); h.dispose(); removeTempDir(dir); });
   const { token } = tokens.generate({ name: 'pub', scopes: ['public'] });
   const get = (path: string) => fetch(base + path, { headers: { authorization: `Bearer ${token}` } });
 
@@ -1776,11 +1773,11 @@ test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时�
 });
 
 test('SQLite 历史资金费库异步分批恢复：L214 立即生效、stats/record 按需同步补齐、24h 预热与中途故障/关闭安全', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'var-funding-async-hydrate-'));
+  const dir = makeTempDir('var-funding-async-hydrate-');
   const openedStores: ReturnType<typeof openVarFundingStore>[] = [];
   t.after(() => {
     for (const s of openedStores) s.close();
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
   const base = bucketFloor(T0);
   let now = base;

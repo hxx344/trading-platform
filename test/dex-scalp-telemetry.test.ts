@@ -4,10 +4,9 @@
 // - 引擎缓存与立即失效、routePage 参数严格校验、零外网请求以及 SQLite 向后兼容（user_version 保持 0）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { withTempDir } from './helpers/temp-dir.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { createBinanceScalpFeed } from '../src/varlighter/binance-scalp-feed.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
@@ -42,10 +41,6 @@ import {
 } from '../src/varlighter/scalp-telemetry.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import type { ScalpTelemetryView } from '../src/varlighter/views.ts';
-
-function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
 
 test('链路直方图：正负区间与单点常量分位精度、损坏 JSON 防御跳过', () => {
   const bConst = createLinkBucket();
@@ -85,10 +80,8 @@ test('链路直方图：正负区间与单点常量分位精度、损坏 JSON �
   assert.equal(accMix.n, 100);
 });
 
-test('双分辨率链路直方图：分钟+整点无重无漏、跨重启累加不重算、写盘失败保留有界增量', () => {
-  const dir = tempDir('tp-scalp-hist-');
+test('双分辨率链路直方图：分钟+整点无重无漏、跨重启累加不重算、写盘失败保留有界增量', () => withTempDir('tp-scalp-hist-', dir => {
   const file = join(dir, 'varlighter.sqlite');
-  try {
     const baseHour = Date.UTC(2026, 11, 1, 10, 0, 0);
     const store = openVarLighterStore(file);
     try {
@@ -159,14 +152,9 @@ test('双分辨率链路直方图：分钟+整点无重无漏、跨重启累加�
       const uv = (rawDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
       assert.equal(uv, 0);
     } finally { rawDb.close(); }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
-test('实盘结算回调：flip 建新仓只发 1 笔规范实单、零成交开仓单入账、回调抛错绝不阻断实盘状态机', async () => {
-  const dir = tempDir('tp-scalp-live-cb-');
-  try {
+test('实盘结算回调：flip 建新仓只发 1 笔规范实单、零成交开仓单入账、回调抛错绝不阻断实盘状态机', () => withTempDir('tp-scalp-live-cb-', async dir => {
     const store = openVarLighterStore(join(dir, 'varlighter.sqlite'));
     try {
       const keys = createLiveKeysStore(dir);
@@ -328,17 +316,12 @@ test('实盘结算回调：flip 建新仓只发 1 笔规范实单、零成交开
     } finally {
       store.close();
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
-test('启动幂等回填 + 引擎 GET /api/varlighter/scalp/telemetry 参数校验、时间窗口过滤、缓存失效与零外网请求', async () => {
-  const dir = tempDir('tp-scalp-engine-tel-');
+test('启动幂等回填 + 引擎 GET /api/varlighter/scalp/telemetry 参数校验、时间窗口过滤、缓存失效与零外网请求', () => withTempDir('tp-scalp-engine-tel-', async dir => {
   const file = join(dir, 'varlighter.sqlite');
   let clock = Date.UTC(2026, 11, 4, 18, 0, 0);
   let networkCalls = 0;
-  try {
     const seedStore = openVarLighterStore(file);
     // 预置升级前的 2 笔历史成交（含跨仓同一 clientId 的 flip 拆单）与 1 笔零成交开仓单，覆盖 30 分钟与 30 小时前
     const tRecent = clock - 30 * 60_000;
@@ -455,10 +438,7 @@ test('启动幂等回填 + 引擎 GET /api/varlighter/scalp/telemetry 参数校�
     } finally {
       engine.close();
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
 test('采集回调：Binance onLagSample 与 EntropyExecStream onPingRtt 输出正确样本且抛错不影响行情/连接', async () => {
   const stop = new AbortController();
@@ -578,10 +558,8 @@ test('订单汇总边界：fillRate、filled+iocMiss+otherZero 恒等、截断�
   assert.equal(sumUnknown.byRole.open.sent, 0);
 });
 
-test('P1 回归：非整点起始样本跨整点查询时 firstFeedInWindowAt/firstExecInWindowAt 保持真实分钟时刻而非截断到整点', async () => {
-  const dir = tempDir('tp-scalp-p1-minute-');
+test('P1 回归：非整点起始样本跨整点查询时 firstFeedInWindowAt/firstExecInWindowAt 保持真实分钟时刻而非截断到整点', () => withTempDir('tp-scalp-p1-minute-', async dir => {
   const file = join(dir, 'varlighter.sqlite');
-  try {
     const startMin = Date.UTC(2026, 11, 4, 11, 45, 0);
     const queryNow = Date.UTC(2026, 11, 4, 13, 10, 0);
     const seed = openVarLighterStore(file);
@@ -613,13 +591,9 @@ test('P1 回归：非整点起始样本跨整点查询时 firstFeedInWindowAt/fi
       assert.equal(view.link.firstExecInWindowAt, startMin, '不能被 res=3600 截断到 11:00');
       assert.ok(view.link.firstFeedInWindowAt! >= view.telemetrySince!);
     } finally { engine.close(); }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));
 
-test('引擎缓存命中/过期/时钟回拨失效、写盘失败暂存补写、直方图失败重试、停服刷出当前分钟与回填失败隔离', async () => {
-  const dir = tempDir('tp-scalp-cache-fail-');
+test('引擎缓存命中/过期/时钟回拨失效、写盘失败暂存补写、直方图失败重试、停服刷出当前分钟与回填失败隔离', () => withTempDir('tp-scalp-cache-fail-', async dir => {
   const file = join(dir, 'varlighter.sqlite');
   let clock = Date.UTC(2026, 11, 4, 15, 20, 30);
   const scalpAddr = '0x' + 'ab'.repeat(20);
@@ -629,7 +603,6 @@ test('引擎缓存命中/过期/时钟回拨失效、写盘失败暂存补写、
     sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0.2,
     deployerFeeScale: 1, growthMode: 'enabled', mark: 100, index: 100, fundingHourly: 0,
   };
-  try {
     const keys = createLiveKeysStore(dir);
     keys.set('entropy_scalp', { address: scalpAddr, privateKey: scalpKey });
     const seed = openVarLighterStore(file);
@@ -865,7 +838,4 @@ test('引擎缓存命中/过期/时钟回拨失效、写盘失败暂存补写、
       const res = await routePage(views2, { method: 'GET', path: 'scalp/telemetry', query: [['hours', '1']], noFetch: true }, () => {});
       assert.equal(res.status, 200);
     } finally { engine2.close(); }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+}));

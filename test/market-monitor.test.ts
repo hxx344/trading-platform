@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { describe } from 'node:test';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createMarketClient, type MarketClient } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
@@ -70,7 +69,7 @@ test('Anthropic 新旧行情和采集协议四种组合：混合窗口只停 Bin
   let time = Date.UTC(2026, 10, 23, 12, 0, 5);
   const now = () => time, target = () => Math.floor(time / step) * step;
   const range = (value: number): AnthropicCandleStarts => ({ binance: value, xyz: value, io: value, rh: value });
-  const dir = mkdtempSync(join(tmpdir(), 'tp-ant-protocol-')), socket = socketPath(dir);
+  const dir = makeTempDir('tp-ant-protocol-'), socket = socketPath(dir);
   const oldStore = createMonitorStore({ file: ':memory:', now }), store = createMonitorStore({ file: join(dir, 'monitor.sqlite'), now });
   const signal = new AbortController().signal;
   const venues = fakeAnthropicVenues({ now, listedAt: range(target() - 3 * step) });
@@ -159,13 +158,13 @@ test('Anthropic 新旧行情和采集协议四种组合：混合窗口只停 Bin
     const rolledBack = await oldRound();
     assert.equal(rolledBack.candle, null, '旧协议在新版采集离开后继续受保护');
   } finally {
-    monitor.stop(); conn.close(); worker.close(); oldStore.close(); store.close(); rmSync(dir, { recursive: true, force: true });
+    monitor.stop(); conn.close(); worker.close(); oldStore.close(); store.close(); removeTempDir(dir);
   }
 });
 
 test('独立行情经本机套接字整轮回补；各腿原时间、落盘检查点以及 Var 私有会话留在正确一侧', async () => {
   const at = Date.UTC(2026, 9, 1, 9, 0, 5), now = () => at;
-  const venues = fakeAnthropicVenues({ now, listedAt: { brent: Date.UTC(2026, 3, 1, 9), wti: Date.UTC(2026, 3, 1, 9), skhy: Date.UTC(2026, 6, 10, 15), skhx: Date.UTC(2026, 6, 10, 15) } }), dir = mkdtempSync(join(tmpdir(), 'tp-market-rounds-')), socket = socketPath(dir);
+  const venues = fakeAnthropicVenues({ now, listedAt: { brent: Date.UTC(2026, 3, 1, 9), wti: Date.UTC(2026, 3, 1, 9), skhy: Date.UTC(2026, 6, 10, 15), skhx: Date.UTC(2026, 6, 10, 15) } }), dir = makeTempDir('tp-market-rounds-'), socket = socketPath(dir);
   let publicFailure: 'none' | 'python' | 'challenge' | 'timeout' = 'none';
   const publicVar: string[] = [], privateVar: string[] = [], attemptedLocal: string[] = [];
   const worker = await listen(socket, { fetchImpl: venues.fetch, now, log: quiet, WebSocketImpl: venues.WebSocket,
@@ -230,14 +229,14 @@ test('独立行情经本机套接字整轮回补；各腿原时间、落盘检�
     assert.equal(sent.length, callsBeforeOutage, '缓存中已有 live 行，断开后立即从执行端持久化报价生成快照');
     for (const market of ['anthropic', 'oil', 'hynix'] as const) assert.equal(runtime[market]!.quote()?.status, 'snapshot');
   } finally {
-    stopMonitor(runtime); closeMonitor(runtime); conn.close(); worker.close(); rmSync(dir, { recursive: true, force: true });
+    stopMonitor(runtime); closeMonitor(runtime); conn.close(); worker.close(); removeTempDir(dir);
   }
 });
 
 test('对比面板和双腿共用执行端原始结算，双进程重启保留采集时间，Special 只被对比口径接受', async () => {
   const nextSettlement = Date.UTC(2026, 10, 15, 12);
   let at = nextSettlement - 3.5 * HOUR, specialAt = 0;
-  const now = () => at, dir = mkdtempSync(join(tmpdir(), 'tp-funding-ipc-')), venues = fakeAnthropicVenues({ now });
+  const now = () => at, dir = makeTempDir('tp-funding-ipc-'), venues = fakeAnthropicVenues({ now });
   const reads: { symbol: string; from: number; to: number }[] = [];
   const fetchImpl = async (href: string, init: RequestInit) => {
     const url = new URL(href), reply = await venues.fetch(href, init);
@@ -289,11 +288,11 @@ test('对比面板和双腿共用执行端原始结算，双进程重启保留�
     reads.length = 0;
     await app.runtime.oil!.refreshFunding();
     assert.deepEqual([app.runtime.oil!.funding()!.status, app.runtime.oil!.funding()!.fetchedAt, reads], ['snapshot', kept.fetchedAt, []]);
-  } finally { app.end(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { app.end(); removeTempDir(dir); }
 });
 
 test('Var 公开资金费在真实 IPC 调用中直到执行端 10 秒截止才中止，比较行保留超时原因和公开价格', async () => {
-  const venues = fakeAnthropicVenues(), dir = mkdtempSync(join(tmpdir(), 'tp-market-var-deadline-')), socket = socketPath(dir);
+  const venues = fakeAnthropicVenues(), dir = makeTempDir('tp-market-var-deadline-'), socket = socketPath(dir);
   let started = 0, aborted = 0;
   const worker = await listen(socket, { log: quiet, fetchImpl: venues.fetch, variationalFetch: async (_url, init) => {
     started++;
@@ -312,7 +311,7 @@ test('Var 公开资金费在真实 IPC 调用中直到执行端 10 秒截止才�
     assert.match(quote.fundingError, /Variational 请求超时/);
     await until(() => aborted === 2);
     assert.equal(started, 2);
-  } finally { stopMonitor(runtime); closeMonitor(runtime); client.close(); worker.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { stopMonitor(runtime); closeMonitor(runtime); client.close(); worker.close(); removeTempDir(dir); }
 });
 
 function controlledBooks(now: () => number) {
@@ -337,7 +336,7 @@ function controlledBooks(now: () => number) {
 
 test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时间行情均不能续鲜；历史读验证目录身份', async () => {
   let time = Date.now();
-  const now = () => time, venue = controlledBooks(now), dir = mkdtempSync(join(tmpdir(), 'tp-market-feed-')), path = socketPath(dir);
+  const now = () => time, venue = controlledBooks(now), dir = makeTempDir('tp-market-feed-'), path = socketPath(dir);
   venue.markets[0] = { ...venue.markets[0]!, listedAt: time - 90 * DAY };
   const publicReads: string[] = [];
   const fetchImpl = async (url: string) => {
@@ -405,7 +404,7 @@ test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时�
     collector.stop(); await until(() => !venue.active('book') && !venue.active('ticker'));
   } finally {
     stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close();
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -553,7 +552,7 @@ test('独立行情进程在应答前重新核对上市日，原请求失效后�
   venue.markets[0] = old;
   let release!: () => void, pending = 0;
   const held = new Promise<void>(resolve => { release = resolve; });
-  const dir = mkdtempSync(join(tmpdir(), 'tp-market-listing-')), path = socketPath(dir);
+  const dir = makeTempDir('tp-market-listing-'), path = socketPath(dir);
   const daemon = await listen(path, { now, log: quiet, perpetual: { ...venue.options, discoveryIntervalMs: 40 }, fetchImpl: async url => {
     pending++; await held;
     return new URL(url).pathname.endsWith('/fundingRate') ? Response.json([{ symbol: old.symbol, fundingTime: range.from, fundingRate: '0.0001' }])
@@ -561,7 +560,7 @@ test('独立行情进程在应答前重新核对上市日，原请求失效后�
   } });
   const client = createMarketClient(path), remote = createRemoteMonitor(client, now).perpetual;
   const stop = client.stream('monitor.perpetual.quotes', null, { data() {}, down() {} });
-  t.after(() => { release(); stop(); client.close(); daemon.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { release(); stop(); client.close(); daemon.close(); removeTempDir(dir); });
   await until(() => !!venue.active('book'));
   const initial = venue.active('book');
   const reads = Promise.allSettled([remote.price(old, range), remote.funding(old, range)]);
@@ -575,7 +574,7 @@ test('独立行情进程在应答前重新核对上市日，原请求失效后�
 });
 
 test('合约详情只向行情服务传合约身份；资金、成交和市场指标经原页面入口落入原缓存', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-market-perpetual-')), path = socketPath(dir);
+  const dir = makeTempDir('tp-market-perpetual-'), path = socketPath(dir);
   const venues = fakePerpetualVenues(), daemon = await listen(path, { perpetual: { ...venues, observationIntervalMs: 20 }, log: quiet });
   const conn = createMarketClient(path), seen: { op: string; input: unknown }[] = [];
   const client: MarketClient = { ...conn, call<T>(op: string, input: unknown, signal?: AbortSignal) { seen.push({ op, input }); return conn.call<T>(op, input, signal); } };
@@ -611,7 +610,7 @@ test('合约详情只向行情服务传合约身份；资金、成交和市场�
     assert.ok(runtime.perpetualCache!.loadPriceHistory(pair.longKey).length);
     assert.ok(runtime.perpetualCache!.loadContractMetrics(pair.longKey).length);
   } finally {
-    stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); conn.close(); daemon.close(); rmSync(dir, { recursive: true, force: true });
+    stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); conn.close(); daemon.close(); removeTempDir(dir);
   }
 });
 
@@ -620,7 +619,7 @@ test('原油长区间逐段写入，空区间和单腿历史在中断后从各�
   const width = OIL_CANDLE_WINDOW_MS, listed = HISTORY_START + width, paired = listed + width;
   const at = paired + width + DAY, now = () => at;
   const venues = fakeAnthropicVenues({ now, listedAt: { brent: listed, wti: paired } });
-  const dir = mkdtempSync(join(tmpdir(), 'tp-market-oil-windows-')), path = socketPath(dir), starts: number[] = [];
+  const dir = makeTempDir('tp-market-oil-windows-'), path = socketPath(dir), starts: number[] = [];
   let failing = listed;
   const daemon = await listen(path, { now, log: quiet, fetchImpl: async (url, init) => {
     const q = new URL(url).searchParams, start = Number(q.get('startTime')), end = Number(q.get('endTime'));
@@ -653,12 +652,12 @@ test('原油长区间逐段写入，空区间和单腿历史在中断后从各�
     assert.ok(view.data.find(row => row.time === paired)?.wti);
     assert.equal(view.data.at(-1)!.time, at - OIL_CANDLE_MS);
     assert.equal((runtime.store.readState(OIL_CANDLE_KEY)!.value as { resumeAt: number | null }).resumeAt, null);
-  } finally { stopMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { stopMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); removeTempDir(dir); }
 });
 
 test('Bitget 下一页在途时关闭行情服务，已确认的上一页留在原 SQLite，回补从该覆盖边界继续', async () => {
   let at = Math.floor(Date.now() / HOUR) * HOUR + 1_000;
-  const now = () => at, endOfData = Math.floor(at / HOUR) * HOUR, source = controlledBooks(now), dir = mkdtempSync(join(tmpdir(), 'tp-market-bitget-page-')), path = socketPath(dir);
+  const now = () => at, endOfData = Math.floor(at / HOUR) * HOUR, source = controlledBooks(now), dir = makeTempDir('tp-market-bitget-page-'), path = socketPath(dir);
   let blockSecond = true, waiting = false;
   const market = (exchange: string): PerpetualMarket => ({ id: exchange + ':BZUSDT', exchange, symbol: 'BZUSDT', base: 'BZ', quoteCurrency: 'USDT' });
   const options: PerpetualOptions = { ...source.options, exchanges: [{ id: 'bitget', name: 'Bitget', kind: 'cex' }, { id: 'binance', name: 'Binance', kind: 'cex' }],
@@ -700,7 +699,7 @@ test('Bitget 下一页在途时关闭行情服务，已确认的上一页留在�
     await until(() => (saved()?.records.length ?? 0) > 100);
     assert.ok(inputs.some(request => request.range.to === edge), '已有的连续覆盖给出了下一轮要补的上界');
   } finally {
-    stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); rmSync(dir, { recursive: true, force: true });
+    stopMonitor(runtime); await settleMonitor(runtime); closeMonitor(runtime); client.close(); daemon.close(); removeTempDir(dir);
   }
 });
 });

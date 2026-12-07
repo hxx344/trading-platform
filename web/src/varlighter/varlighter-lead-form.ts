@@ -13,7 +13,8 @@ import type {
   LeadView,
   LeadWatcherConfig,
 } from '../../../src/varlighter/views.ts';
-import { formatDbBytes, type Parsed } from './varlighter-form.ts';
+import { isFiniteNumber as finite, parseRequiredNumber, type NumericFieldSpec, type Parsed } from './form-shared.ts';
+import { formatDbBytes } from './varlighter-form.ts';
 
 export { formatDbBytes };
 
@@ -122,13 +123,9 @@ const WATCHER_SYMBOL_RE = /^[A-Z0-9._-]{1,24}$/;
 const LEAD_REF_SYMBOL_RE = /^[A-Za-z0-9:._-]{1,36}$/;
 const LEG_SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
 
-interface NumField {
-  key: keyof Pick<LeadForm, 'thresholdBps' | 'impulseWindowMs' | 'followRatio' | 'maxWaitMs' | 'cooldownMs'>;
-  label: string;
-  min: number;
-  max: number;
+type NumField = Omit<NumericFieldSpec<keyof Pick<LeadForm, 'thresholdBps' | 'impulseWindowMs' | 'followRatio' | 'maxWaitMs' | 'cooldownMs'>>, 'optional'> & {
   integer: boolean;
-}
+};
 
 export const LEAD_NUM_FIELDS: readonly NumField[] = [
   { key: 'thresholdBps', label: '触发阈值（基点）', min: 0.5, max: 500, integer: false },
@@ -207,12 +204,9 @@ export function leadWatcherRequest(form: LeadForm): Parsed<LeadWatcherConfig> {
 
   const nums = {} as Record<NumField['key'], number>;
   for (const field of LEAD_NUM_FIELDS) {
-    const text = form[field.key].trim();
-    const val = Number(text);
-    if (!text || !Number.isFinite(val)) return { ok: false, error: `${field.label}须填数字` };
-    if (field.integer && !Number.isInteger(val)) return { ok: false, error: `${field.label}须为整数` };
-    if (val < field.min || val > field.max) return { ok: false, error: `${field.label}须在 ${field.min} 到 ${field.max} 之间` };
-    nums[field.key] = val;
+    const parsed = parseRequiredNumber(field, form[field.key]);
+    if (!parsed.ok) return parsed;
+    nums[field.key] = parsed.value;
   }
 
   return {
@@ -225,8 +219,6 @@ export function leadWatcherRequest(form: LeadForm): Parsed<LeadWatcherConfig> {
     },
   };
 }
-
-const finite = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
 
 /** 延迟可读文本：正值表示参考领先源快于目标，负值表示目标更早动。 */
 export function formatLagMs(ms: number | null | undefined): string {

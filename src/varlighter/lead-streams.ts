@@ -49,6 +49,7 @@ import {
 } from './lead.ts';
 import { openLeadStore, type LeadStore, type StoredWatcherRow } from './lead-store.ts';
 import { analyzeLeadDatabase, type LeadAnalyzeJob } from './lead-worker.ts';
+import { isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
 import type { MarketSpec, Venue } from './model.ts';
 import type {
   LeadAnalyzeView,
@@ -1444,32 +1445,17 @@ export function createLeadTester(options: LeadTesterOptions) {
       return analyzeLeadDatabase(store.db, job);
     }
 
-    const worker = new Worker(new URL('./lead-worker.ts', import.meta.url), { workerData: job, env: {}, execArgv: [] });
-    activeWorker = worker;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void worker.terminate();
-    }, analyzeTimeoutMs);
-    try {
-      return await new Promise<LeadAnalyzeView>((resolve, reject) => {
-        let result: LeadAnalyzeView | undefined;
-        worker.once('message', msg => { result = msg as LeadAnalyzeView; });
-        worker.once('error', err => reject(new LeadError(500, 'analyze_failed', `离线分析失败：${errorText(err)}`)));
-        worker.once('exit', code => {
-          if (timedOut) {
-            reject(new LeadError(504, 'analyze_timeout', '分析窗口数据量大，计算超时，请缩短查询时段'));
-          } else if (code === 0 && result) {
-            resolve(result);
-          } else {
-            reject(new LeadError(500, 'analyze_failed', '离线分析未正常完成'));
-          }
-        });
-      });
-    } finally {
-      clearTimeout(timer);
-      if (activeWorker === worker) activeWorker = null;
-    }
+    return runManagedWorker<LeadAnalyzeView>(
+      new Worker(new URL('./lead-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+      {
+        timeoutMs: analyzeTimeoutMs,
+        onStart: worker => { activeWorker = worker; },
+        onFinish: worker => { if (activeWorker === worker) activeWorker = null; },
+        onError: err => new LeadError(500, 'analyze_failed', `离线分析失败：${errorText(err)}`),
+        onTimeout: () => new LeadError(504, 'analyze_timeout', '分析窗口数据量大，计算超时，请缩短查询时段'),
+        onIncomplete: () => new LeadError(500, 'analyze_failed', '离线分析未正常完成'),
+      },
+    );
   }
 
   function clearData(body: unknown): LeadView {

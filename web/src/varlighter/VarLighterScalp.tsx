@@ -5,13 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, LoaderCircle, RotateCcw, Save, SlidersHorizontal, Zap } from 'lucide-react';
 import { ApiError } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
-import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
 import type { ScalpExit, ScalpLiveConfig, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
-import type { ScalpLiveView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
-import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
+import type { ScalpLiveOrder, ScalpLiveView, ScalpTelemetryOrderRow, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
+import { Badge, Metric, stampMsText, stampText, useGuardedWrite } from './parts.tsx';
 import { ScalpProfitPanel } from './ScalpProfitPanel.tsx';
 import {
   IDENTITY_LABELS, SCALP_EXIT_OPTIONS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, bps, entropyAccountModeBadge, holdText, price, signedUsd, tone, usd, varLighterHref, venueShort,
@@ -45,9 +44,8 @@ export function VarLighterScalp({
   const live = useLiveResource<ScalpLiveView>(SCALP_PATH, { intervalMs: SCALP_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseScalpView, onExpired });
   const data = live.data;
   const failure = readFailure(live);
-  const dialog = useDialogGuard();
-  const write = useWrite();
-  const opWrite = useWrite();
+  const write = useGuardedWrite();
+  const opWrite = useGuardedWrite();
 
   const [draft, setDraft] = useState<ScalpDraftState | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>('');
@@ -66,10 +64,6 @@ export function VarLighterScalp({
   const telemetryRefreshRef = useRef(telemetry.refresh);
   telemetryRefreshRef.current = telemetry.refresh;
   const telemetryPathRef = useRef(telemetryPath);
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const opWriteBusyRef = useRef(opWrite.busy);
-  opWriteBusyRef.current = opWrite.busy;
   const haltRef = useRef(data?.halt ?? null);
   haltRef.current = data?.halt ?? null;
   const positionsRef = useRef(data?.positions ?? []);
@@ -171,29 +165,28 @@ export function VarLighterScalp({
     write.clear();
   };
 
-  const handleSave = async () => {
-    if (writeBusyRef.current !== null || !parsed?.ok) return;
+  const handleSave = () => {
+    if (write.busyRef.current !== null || !parsed?.ok) return;
     const confirmedConfig = parsed.value;
     const confirmedText = JSON.stringify(confirmedConfig);
     const confirmPrompt = scalpEnableConfirmText(confirmedConfig);
-    if (confirmPrompt) {
-      if (!await dialog.confirm(confirmPrompt, { title: '确认开启剥头皮实盘', confirmLabel: '确认开启并保存', tone: 'danger' })) return;
-      if (!dialog.isAlive() || writeBusyRef.current !== null) return;
-      const latestParsed = parsedRef.current;
-      if (!latestParsed?.ok || JSON.stringify(latestParsed.value) !== confirmedText) {
-        void dialog.alert('参数在确认期间发生修改，请核对后再保存', { title: '配置已变更', tone: 'warning' });
-        return;
-      }
-    }
-    const submittedForm = formRef.current ?? form;
-    void write.run(
-      'save',
-      async () => {
+    let submittedForm = form;
+    void write.confirmAndRun({
+      key: 'save',
+      confirm: confirmPrompt ? { message: confirmPrompt, title: '确认开启剥头皮实盘', confirmLabel: '确认开启并保存', tone: 'danger' } : undefined,
+      afterConfirm: () => {
+        const latestParsed = parsedRef.current;
+        if (latestParsed?.ok && JSON.stringify(latestParsed.value) === confirmedText) return true;
+        void write.dialog.alert('参数在确认期间发生修改，请核对后再保存', { title: '配置已变更', tone: 'warning' });
+        return false;
+      },
+      send: async () => {
+        submittedForm = formRef.current ?? form;
         const saved = await dexCommand<ScalpLiveConfig>('scalp-config', confirmedConfig, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
         return saved;
       },
-      saved => {
+      done: saved => {
         const nextBase = scalpConfigToForm(saved, candidatesRef.current);
         const nextText = JSON.stringify(saved);
         setDraft(prev => {
@@ -204,58 +197,54 @@ export function VarLighterScalp({
         const onCount = Object.values(saved.pairs).filter(p => p.enabled).length;
         return `剥头皮实盘配置已保存（总开关${saved.on ? '已开启' : '已关闭'}，启用 ${onCount} 个配对）`;
       },
-    );
+    });
   };
 
-  const handleManualClose = async (posId: string, pairKey: string) => {
-    if (opWriteBusyRef.current !== null) return;
-    if (!await dialog.confirm(`确认立即市价保护平仓 ${pairKey}？将以 reduceOnly IOC 平掉全部剩余持仓。`, { title: '确认人工平仓', confirmLabel: '确认平仓', tone: 'danger' })) return;
-    if (!dialog.isAlive() || opWriteBusyRef.current !== null) return;
-    if (!positionsRef.current.some(p => p.id === posId && p.state === 'open' && !p.pending)) return;
-    void opWrite.run(
-      `close:${posId}`,
-      async () => {
-        const res = await dexCommand('scalp-close', { id: posId });
-        await live.refresh().catch(() => {});
-        return res;
-      },
-      () => `已提交 ${pairKey} 人工平仓`,
-    );
-  };
+  const runScalpOp = (
+    key: string,
+    command: 'scalp-close' | 'scalp-dismiss' | 'scalp-resume',
+    body: Record<string, unknown>,
+    doneText: string,
+    opts?: {
+      canRun?: () => boolean;
+      confirm?: { message: string; title: string; confirmLabel: string; tone?: 'danger' | 'default' };
+      afterConfirm?: () => boolean;
+    },
+  ) => opWrite.confirmAndRun({
+    key,
+    ...opts,
+    send: async () => {
+      const res = await dexCommand(command, body);
+      await live.refresh().catch(() => {});
+      return res;
+    },
+    done: () => doneText,
+  });
 
-  const handleDismiss = async (posId: string, pairKey: string) => {
-    if (opWriteBusyRef.current !== null) return;
-    if (!await dialog.confirm(`仅在您已在 Entropy 交易所确认并手工结清 ${pairKey} 实际持仓后使用！将按已记录成交直接结束本地持仓并发送确认码 DISMISS。`, { title: '确认人工结清卡住持仓（DISMISS）', confirmLabel: '确认结清（DISMISS）', tone: 'danger' })) return;
-    if (!dialog.isAlive() || opWriteBusyRef.current !== null) return;
-    if (!positionsRef.current.some(p => p.id === posId && p.state === 'stuck')) return;
-    void opWrite.run(
-      `dismiss:${posId}`,
-      async () => {
-        const res = await dexCommand('scalp-dismiss', { id: posId, confirm: 'DISMISS' });
-        await live.refresh().catch(() => {});
-        return res;
-      },
-      () => `已人工结清 ${pairKey}`,
-    );
-  };
+  const handleManualClose = (posId: string, pairKey: string) => runScalpOp(
+    `close:${posId}`, 'scalp-close', { id: posId }, `已提交 ${pairKey} 人工平仓`,
+    {
+      confirm: { message: `确认立即市价保护平仓 ${pairKey}？将以 reduceOnly IOC 平掉全部剩余持仓。`, title: '确认人工平仓', confirmLabel: '确认平仓', tone: 'danger' },
+      afterConfirm: () => positionsRef.current.some(p => p.id === posId && p.state === 'open' && !p.pending),
+    },
+  );
 
-  const handleResume = async (fromHalt: boolean) => {
-    if (opWriteBusyRef.current !== null) return;
-    if (fromHalt) {
-      if (!haltRef.current) return;
-      if (!await dialog.confirm('确认已在 Entropy 交易所核对过账户实际持仓与在途订单，恢复单边剥头皮实盘？', { title: '恢复单边剥头皮实盘', confirmLabel: '确认恢复', tone: 'danger' })) return;
-      if (!dialog.isAlive() || opWriteBusyRef.current !== null || !haltRef.current) return;
-    }
-    void opWrite.run(
-      'resume',
-      async () => {
-        const res = await dexCommand('scalp-resume', {});
-        await live.refresh().catch(() => {});
-        return res;
-      },
-      () => (fromHalt ? '剥头皮实盘已恢复运行' : '已清除自动暂停状态'),
-    );
-  };
+  const handleDismiss = (posId: string, pairKey: string) => runScalpOp(
+    `dismiss:${posId}`, 'scalp-dismiss', { id: posId, confirm: 'DISMISS' }, `已人工结清 ${pairKey}`,
+    {
+      confirm: { message: `仅在您已在 Entropy 交易所确认并手工结清 ${pairKey} 实际持仓后使用！将按已记录成交直接结束本地持仓并发送确认码 DISMISS。`, title: '确认人工结清卡住持仓（DISMISS）', confirmLabel: '确认结清（DISMISS）', tone: 'danger' },
+      afterConfirm: () => positionsRef.current.some(p => p.id === posId && p.state === 'stuck'),
+    },
+  );
+
+  const handleResume = (fromHalt: boolean) => runScalpOp(
+    'resume', 'scalp-resume', {}, fromHalt ? '剥头皮实盘已恢复运行' : '已清除自动暂停状态',
+    fromHalt ? {
+      canRun: () => Boolean(haltRef.current),
+      confirm: { message: '确认已在 Entropy 交易所核对过账户实际持仓与在途订单，恢复单边剥头皮实盘？', title: '恢复单边剥头皮实盘', confirmLabel: '确认恢复', tone: 'danger' },
+      afterConfirm: () => Boolean(haltRef.current),
+    } : undefined,
+  );
 
   const filteredCandidates = data.candidates.filter(cand => {
     const q = query.trim().toLowerCase();
@@ -819,76 +808,52 @@ export function VarLighterScalp({
         </p>
       ) : null}
       {isLegacyTelemetry ? (
-        latencyStats.recentOrders.length ? (
-          <div className="vl-table">
-            <table>
-              <thead>
-                <tr>
-                  <th>发送时刻</th>
-                  <th>配对 · 角色</th>
-                  <th className="num">领先触发 / 数量</th>
-                  <th className="num">预期 / 限价 / 成交</th>
-                  <th className="num">逆向滑点</th>
-                  <th className="num">总耗时 (准备/请求)</th>
-                  <th>通道与状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {latencyStats.recentOrders.map(({ pairKey, order }) => {
-                  const total = order.totalMs ?? (order.confirmAt - order.sentAt);
-                  return (
-                    <tr key={`${pairKey}-${order.clientId}`}>
-                      <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
-                      <td><strong>{pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
-                      <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
-                      <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
-                      <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
-                      <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
-                      <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : <TableEmpty>暂无下单遥测明细</TableEmpty>
+        latencyStats.recentOrders.length
+          ? <ScalpTelemetryOrdersTable rows={latencyStats.recentOrders} />
+          : <TableEmpty>暂无下单遥测明细</TableEmpty>
       ) : telemetryData ? (
-        telemetryData.orders.length ? (
-          <div className="vl-table">
-            <table>
-              <thead>
-                <tr>
-                  <th>发送时刻</th>
-                  <th>配对 · 角色</th>
-                  <th className="num">领先触发 / 数量</th>
-                  <th className="num">预期 / 限价 / 成交</th>
-                  <th className="num">逆向滑点</th>
-                  <th className="num">总耗时 (准备/请求)</th>
-                  <th>通道与状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {telemetryData.orders.map(order => {
-                  const total = order.totalMs ?? (order.confirmAt - order.sentAt);
-                  return (
-                    <tr key={`${order.pairKey}-${order.clientId}`}>
-                      <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
-                      <td><strong>{order.pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
-                      <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
-                      <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
-                      <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
-                      <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
-                      <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : <TableEmpty>近 {rangeLabel} 暂无下单遥测明细</TableEmpty>
+        telemetryData.orders.length
+          ? <ScalpTelemetryOrdersTable rows={telemetryData.orders.map(order => ({ pairKey: order.pairKey, order }))} />
+          : <TableEmpty>近 {rangeLabel} 暂无下单遥测明细</TableEmpty>
       ) : (
         <TableEmpty>{telemetryLoading ? `正在加载近 ${rangeLabel} 遥测数据…` : telemetryFailure ? '遥测读取失败，稍后自动重试' : '暂无下单遥测明细'}</TableEmpty>
       )}
     </section>
   </>;
+}
+
+function ScalpTelemetryOrdersTable({ rows }: { rows: readonly { pairKey: string; order: ScalpLiveOrder | ScalpTelemetryOrderRow }[] }) {
+  return (
+    <div className="vl-table">
+      <table>
+        <thead>
+          <tr>
+            <th>发送时刻</th>
+            <th>配对 · 角色</th>
+            <th className="num">领先触发 / 数量</th>
+            <th className="num">预期 / 限价 / 成交</th>
+            <th className="num">逆向滑点</th>
+            <th className="num">总耗时 (准备/请求)</th>
+            <th>通道与状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(({ pairKey, order }) => {
+            const total = order.totalMs ?? (order.confirmAt - order.sentAt);
+            return (
+              <tr key={`${pairKey}-${order.clientId}`}>
+                <td>{stampMsText(order.sentAt)}<small>#{order.clientId}</small></td>
+                <td><strong>{pairKey}</strong><small>{order.role} · {order.side === 'buy' ? '买' : '卖'}</small></td>
+                <td className="num">{order.leadMoveBps ? `${order.leadMoveBps.toFixed(1)} bps` : '—'}<small>{price(order.filledQty)} / {price(order.qty)}</small></td>
+                <td className="num">{price(order.expectedPrice)} / {price(order.limitPrice)}<small>成 {price(order.avgPrice)}</small></td>
+                <td className="num">{order.slippageBps === null ? '—' : `${order.slippageBps.toFixed(2)} bps`}</td>
+                <td className="num">{Math.round(total)} ms<small>{order.prepMs ?? '—'} / {order.httpMs ?? '—'} ms</small></td>
+                <td>{order.submitTransport ?? order.confirmSource}<small>{order.status}</small></td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 }

@@ -4,9 +4,8 @@
 // - 验证升级兼容清理（旧配置清空关停、旧版活跃持仓转 stuck+halt 并支持 DISMISS）、崩溃恢复/unknown 查单与引擎+只读接口+MCP 全链路。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandKey } from '../src/dex/command-write.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
@@ -86,9 +85,9 @@ interface Top { bid: number; ask: number; at: number; streamAt?: number }
 type Script = { outcome: OrderOutcome | ((order: VenueOrder) => OrderOutcome); real?: number | ((order: VenueOrder) => number) };
 
 function setupScalpHarness(t: test.TestContext) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-live-'));
+  const dir = makeTempDir('dex-scalp-live-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   const state = {
     clock: T0,
@@ -831,8 +830,9 @@ test('fail-closed 安全闸门：非统一账户（unified/portfolio/未知）�
   assert.equal(trader.active().length, 0);
 
   // 5. 升级前遗留非 Binance 配置与活跃持仓启动兜底
-  const legStore = openVarLighterStore(path.join(mkdtempSync(path.join(tmpdir(), 'dex-scalp-legacy-')), 's.sqlite'));
-  t.after(() => legStore.close());
+  const legDir = makeTempDir('dex-scalp-legacy-');
+  const legStore = openVarLighterStore(path.join(legDir, 's.sqlite'));
+  t.after(() => { legStore.close(); removeTempDir(legDir); });
   legStore.setState(SCALP_LIVE_CONFIG_KEY, {
     on: true,
     limits: DEFAULT_SCALP_LIVE_LIMITS,
@@ -1079,9 +1079,9 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
   assert.equal(rebooted.view().halt, null);
 
   // 4. beforeSend 拦截 notSent + 503 写盘失败回滚
-  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-scalp-notsent-'));
+  const dir2 = makeTempDir('dex-scalp-notsent-');
   const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
-  t.after(() => { store2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  t.after(() => { store2.close(); removeTempDir(dir2); });
   let clock2 = T0, avail2 = 1000, exchangeHit = 0, monoTick = 1000;
   const qLead = new Map<string, Top[]>(), qEnt = new Map<string, Top[]>(), links: unknown[] = [];
   const keysStore2: LiveKeysStore = {
@@ -1157,7 +1157,7 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
 });
 
 test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美股视图与只读/MCP 全链路', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-eng-'));
+  const dir = makeTempDir('dex-scalp-eng-');
   const tickFile = path.join(dir, 'ticks.sqlite');
   const engStore = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   // 一笔带成交明细的历史成交：视图按自编号补出撮合时刻与延时拆分（第 53 节）。
@@ -1179,7 +1179,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     recordedAt: T0,
   }]);
   let engineRef: { close(): void } | null = null;
-  t.after(() => { engineRef?.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engineRef?.close(); removeTempDir(dir); });
   let keysMem: LiveKeys = {
     lighter: ALL_KEYS.lighter,
     rh: ALL_KEYS.rh,
@@ -1404,7 +1404,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal(offScalp.leadFeed.subscribedCount, 0);
 
   // 7. 存在活跃 entropy_scalp 持仓时，仅拦截更换/移除 entropy_scalp，不拦截主 entropy！
-  const posDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-lock2-'));
+  const posDir = makeTempDir('dex-scalp-lock2-');
   const posStore = openVarLighterStore(path.join(posDir, 's.sqlite'));
   posStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
     id: 'active-nvda-1', pairKey: 'binance:NVDAUSDT|entropy:NVDA', symbol: 'NVDA', leadVenue: 'binance', leadSymbol: 'NVDAUSDT', leadMarketId: null,
@@ -1425,7 +1425,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     traders: () => ({ async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'mock' }; }, async resolve() { return { kind: 'absent', reason: 'mock' }; } }),
     accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }, problem: null }),
   });
-  t.after(() => { eng2.close(); rmSync(posDir, { recursive: true, force: true }); });
+  t.after(() => { eng2.close(); removeTempDir(posDir); });
   const views2 = varLighterViews({ engine: eng2, error: null });
   const swapScalp409 = await routePage(views2, { method: 'POST', path: 'live/keys', query: [], body: { venue: 'entropy_scalp', address: '0x' + '55'.repeat(20), privateKey: '0x' + '66'.repeat(32) } }, () => {});
   assert.equal(swapScalp409.status, 409);
@@ -1436,7 +1436,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
   assert.equal((await routePage(views2, { method: 'POST', path: 'scalp/close', query: [], body: { id: 'active-nvda-1' } }, () => {})).status, 200);
 
   // 8. 存在活跃持仓时关闭总开关（或清空启用配对）：引擎仍保持 3 路 Binance WS 订阅，平仓结清后自动全部断开
-  const holdDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-hold-ws-'));
+  const holdDir = makeTempDir('dex-scalp-hold-ws-');
   const holdStore = openVarLighterStore(path.join(holdDir, 'h.sqlite'));
   holdStore.setState(SCALP_LIVE_CONFIG_KEY, {
     on: true,
@@ -1474,7 +1474,7 @@ test('引擎集成：entropy_scalp 凭据隔离、无双腿互斥、Binance 美�
     }),
     accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS }, entropy_scalp: { address: SCALP_ADDRESS } }, problem: null }),
   });
-  t.after(() => { engHold.close(); rmSync(holdDir, { recursive: true, force: true }); });
+  t.after(() => { engHold.close(); removeTempDir(holdDir); });
   await engHold.refreshCatalog(new AbortController().signal, 'entropy');
   engHold.startStreams();
   await new Promise(resolve => setImmediate(resolve));
@@ -1555,9 +1555,9 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
   assert.equal(haltedTrader.active().length, 0);
 
   // 超时平仓同样不被 halt 阻断
-  const timeoutDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-halt-to-'));
+  const timeoutDir = makeTempDir('dex-scalp-halt-to-');
   const timeoutStore = openVarLighterStore(path.join(timeoutDir, 'halt-timeout.sqlite'));
-  t.after(() => { timeoutStore.close(); rmSync(timeoutDir, { recursive: true, force: true }); });
+  t.after(() => { timeoutStore.close(); removeTempDir(timeoutDir); });
   timeoutStore.setState(SCALP_LIVE_ACTIVE_KEY, [{
     id: 'halt-to-pos', pairKey: SNDK_BIN.pairKey, symbol: 'SNDK', leadVenue: 'binance', leadSymbol: 'SNDKUSDT', leadMarketId: null,
     entropySymbol: 'io:SNDK', entropyCode: 'SNDK', entropyMarketId: 1, accountHash: accountHashOf('entropy_scalp', ALL_KEYS)!,
@@ -1582,9 +1582,9 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
   let leadMissingInPlace = false;
   let quoteAt = T0 + 30_000;
   let placeEntered = 0;
-  const envDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-env-gate-'));
+  const envDir = makeTempDir('dex-scalp-env-gate-');
   const envStore = openVarLighterStore(path.join(envDir, 'env-gate.sqlite'));
-  t.after(() => { envStore.close(); rmSync(envDir, { recursive: true, force: true }); });
+  t.after(() => { envStore.close(); removeTempDir(envDir); });
   const keysNoMain: LiveKeysStore = {
     read: () => ({ keys: { entropy_scalp: ALL_KEYS.entropy_scalp }, problem: null }),
     view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: true }),
@@ -1662,9 +1662,9 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
   state.clock = T0 + 60_000;
   envTrader.updateConfig({ pairs: { [SNDK_BIN.pairKey]: { enabled: true, exit: 'flip', triggerBps: 8, exitBps: 8, windowMs: 1000, followShare: 0.5, notionalUsd: 300, cooldownSec: 0 } } }, k => state.candidates.get(k));
   const leadTimeline = new Map<number, number>([[T0 + 59_000, 100.0], [T0 + 60_000, 100.2], [T0 + 61_000, 100.2], [T0 + 62_000, 100.0]]);
-  const flipDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-flip-guard-'));
+  const flipDir = makeTempDir('dex-scalp-flip-guard-');
   const flipStore = openVarLighterStore(path.join(flipDir, 's.sqlite'));
-  t.after(() => { flipStore.close(); rmSync(flipDir, { recursive: true, force: true }); });
+  t.after(() => { flipStore.close(); removeTempDir(flipDir); });
   let flipClock = T0 + 60_000;
   let flipQuoteAt = T0 + 60_000;
   let flipKey = ALL_KEYS.entropy_scalp!;
@@ -1751,7 +1751,7 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
   assert.throws(() => envTrader.updateConfig({ pairs: { 'binance:TSLAUSDT|entropy:TSLA': { enabled: true } } }, () => undefined), /不在当前 Binance/);
 
   // 3. GET scalp 带 noFetch=true 时不得触发外网请求
-  const nfDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-nofetch-'));
+  const nfDir = makeTempDir('dex-scalp-nofetch-');
   const nfStore = openVarLighterStore(path.join(nfDir, 's.sqlite'));
   let nfFetchCount = 0;
   const nfKeys: LiveKeysStore = {
@@ -1776,7 +1776,7 @@ test('R3 第二轮补强：halt 下已有持仓超时与降级平仓、只读主
     signerProblem: () => null,
     accounts: () => ({ accounts: { entropy: { address: ENTROPY_ADDRESS } }, problem: null }),
   });
-  t.after(() => { nfEng.close(); rmSync(nfDir, { recursive: true, force: true }); });
+  t.after(() => { nfEng.close(); removeTempDir(nfDir); });
   nfEng.startStreams();
   await settle();
   const nfViews = varLighterViews({ engine: nfEng, error: null });
@@ -2556,10 +2556,10 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
   assert.ok(Math.abs((mixedView.totals.grossFeesUsd ?? 0) - (mixedView.totals.rebateUsd ?? 0) - (mixedView.totals.feesUsd ?? 0)) < 1e-12);
 
   // 3) 引擎 scalpView：验证独立钱包不跨账户借用主 Entropy 快照、子账户借用主账户快照时推荐折扣置 0、自有快照优先生效，且 feeModel 不含地址/哈希
-  const eDir = mkdtempSync(path.join(tmpdir(), 'dex-scalp-fee-model-'));
+  const eDir = makeTempDir('dex-scalp-fee-model-');
   const eStore = openVarLighterStore(path.join(eDir, 'varlighter.sqlite'));
   let eEngine: ReturnType<typeof createVarLighterEngine> | null = null;
-  t.after(() => { if (eEngine) eEngine.close(); else eStore.close(); rmSync(eDir, { recursive: true, force: true }); });
+  t.after(() => { if (eEngine) eEngine.close(); else eStore.close(); removeTempDir(eDir); });
   let engineKeys: LiveKeys = { ...ALL_KEYS };
   const keysStore: LiveKeysStore = {
     read: () => ({ keys: engineKeys, problem: null }),

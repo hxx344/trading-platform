@@ -7,10 +7,11 @@ import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { BUSY_BLOCK, COST_BLOCK, DECAYED, FALLBACK_BLOCK, FEE_BLOCK, NO_LIVE_TOP, NO_QUOTE_TIME, STALE_QUOTE, THIN_BLOCK, closeSpread, confirmOpen, expectedNetBps, openEconomics, slippageBudgetBps } from '../src/varlighter/strategy.ts';
 import { DEFAULT_COMBOS, SAMPLE_FIELDS, comboPairs, customPairInfo, sameSymbol, targetSpread, formatRatio, varQuoteQty, legacyKeyOf, lighterMarket, pairKey, pairTitle, parseEntropyMarkets, upgradeKey, varMarket, type MarketSpec } from '../src/varlighter/model.ts';
 import type { SamplesView } from '../src/varlighter/views.ts';
@@ -431,7 +432,7 @@ test('旧参数换算：键与方向换新写法、手续费 0 改为按目录�
 });
 
 test('旧库迁移：持仓与成交换成两腿口径复制到新表，参数与冷却换新键，只做一次，旧表与旧键原样保留；引擎启动时迁移并记日志', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const file = path.join(dir, 'varlighter.sqlite');
   const legacyPosition = { id: 'p1', symbol: 'rh:BTC', direction: 'var_rich', openedAt: T0 - 3_600_000, qty: 10, notionalUsd: 1_000, entrySpread: 20, entryBaseline: 0, entryRegime: 'rth', varEntry: 100.3, rhEntry: 100.01, estimated: false };
   try {
@@ -471,10 +472,10 @@ test('旧库迁移：持仓与成交换成两腿口径复制到新表，参数�
     try {
       assert.deepEqual([(check.prepare('SELECT COUNT(*) AS n FROM paper_positions').get() as { n: number }).n, (check.prepare('SELECT COUNT(*) AS n FROM paper_trades').get() as { n: number }).n], [2, 1], '旧表原样保留');
     } finally { check.close(); }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 
   // 迁移失败：整体回滚、模块不可用并关库；问题排除后下次启动重试成功。
-  const failDir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const failDir = makeTempDir('tp-varlighter-');
   try {
     const failFile = path.join(failDir, 'varlighter.sqlite');
     openVarLighterStore(failFile).close();
@@ -499,7 +500,7 @@ test('旧库迁移：持仓与成交换成两腿口径复制到新表，参数�
     } finally { retried.engine?.close(); }
     const check = openVarLighterStore(failFile);
     try { assert.deepEqual(check.positions().map(item => item.symbol), [RH_BTC], '下次启动重试成功（旧持仓留在库里，页面不再显示）'); } finally { check.close(); }
-  } finally { rmSync(failDir, { recursive: true, force: true }); }
+  } finally { removeTempDir(failDir); }
 
   // 引擎启动时迁移：有旧持仓记一行日志；全新安装什么都不记。
   for (const legacy of [true, false]) {
@@ -514,7 +515,7 @@ test('旧库迁移：持仓与成交换成两腿口径复制到新表，参数�
 });
 
 test('样本库升级：旧库补上判断时刻一档的两列，旧样本读成空，重复打开不报错', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const file = path.join(dir, 'varlighter.sqlite');
   try {
     const old = new DatabaseSync(file);
@@ -540,7 +541,7 @@ test('样本库升级：旧库补上判断时刻一档的两列，旧样本读�
         assert.equal(store.latest(RH_BTC)!.bAskRx, 100.01);
       } finally { store.close(); }
     }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 });
 
 test('按金额的成交均价：深度不足为空', () => {
@@ -957,7 +958,7 @@ test('降采样：每格保留机会极值', () => {
 });
 
 test('引擎：各组合各自对齐样本写库，盘口快照，Var 配对只采集不开仓，关闭组合，参数版本冲突', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   let clock = T0;
   const sockets = new Map<string, FakeSocket>();
   const requested: string[] = [];
@@ -1065,7 +1066,7 @@ test('引擎：各组合各自对齐样本写库，盘口快照，Var 配对只�
     view = engine.views.state();
     assert.deepEqual(view.rows.map(item => item.key), [RH_BTC, 'var:OPENAI|rh:OPENAI']);
     assert.deepEqual(view.sources.venues.map(item => [item.venue, item.enabled, item.stream === null]), [['rh', true, false], ['lighter', false, true], ['entropy', false, true]]);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('引擎重启：库里已启用的配对在目录与 Var 报价一到就订阅盘口，断线后写明原因', async () => {
@@ -1261,7 +1262,7 @@ test('Lighter 行情流：握手不完成按超时重连，沉默重连，退避
 
 type SeedStore = ReturnType<typeof openVarLighterStore>;
 function seededEngine(seed: (store: SeedStore) => void, options: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; clock?: () => number; log?: (line: string) => void; raw?: (db: DatabaseSync) => void } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const file = path.join(dir, 'varlighter.sqlite');
   const seeded = openVarLighterStore(file);
   seed(seeded);
@@ -1277,7 +1278,7 @@ function seededEngine(seed: (store: SeedStore) => void, options: { fetchImpl?: (
   const sockets: FakeSocket[] = [];
   const store = openVarLighterStore(file);
   const engine = createVarLighterEngine({ store, fetchImpl, connect: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; }, now, log: options.log });
-  return { dir, file, store, engine, sockets, dispose(keep = false) { engine.close(); if (!keep) rmSync(dir, { recursive: true, force: true }); } };
+  return { dir, file, store, engine, sockets, dispose(keep = false) { engine.close(); if (!keep) removeTempDir(dir); } };
 }
 
 test('详情滑窗经过已落盘的未来报价时及时更新走势', async () => {
@@ -1336,7 +1337,7 @@ test('失联判定：规格改判、数据源连续正常 30 分钟仍无样本�
     const tiers = full ? { size_1k: { bid: '100.29', ask: '100.31' }, size_100k: { bid: '100.28', ask: '100.32' } } : {};
     return Response.json({ listings: [{ ticker: 'BTC', name: 'Bitcoin', mark_price: varMark, quotes: { updated_at: new Date(time - 2_000).toISOString(), base: { bid: '100.29', ask: '100.31' }, ...tiers } }] });
   };
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-')), file = path.join(dir, 'varlighter.sqlite');
+  const dir = makeTempDir('tp-varlighter-'), file = path.join(dir, 'varlighter.sqlite');
   const engines: ReturnType<typeof createVarLighterEngine>[] = [];
   /** 启动一个引擎并连上行情流；advance 拨时钟并推一条消息（行情流按消息间隔判沉默）。 */
   const start = () => {
@@ -1403,7 +1404,7 @@ test('失联判定：规格改判、数据源连续正常 30 分钟仍无样本�
     mismatch.engine.close();
   } finally {
     for (const engine of engines) { try { engine.close(); } catch { /* 已关闭 */ } }
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -1608,7 +1609,7 @@ test('两腿行情流的配对：启用或有持仓的每 5 秒、其余每 20 �
     return Response.json({ listings: [] });
   };
   const sockets = new Map<string, FakeSocket>();
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const file = path.join(dir, 'varlighter.sqlite');
   const seed = openVarLighterStore(file);
   seed.setState(SETTINGS_KEY, settings2({ [LE_SNDK]: { ...DEFAULT_SYMBOL, enabled: true } }, { ...DEFAULT_GLOBAL, entropyFeeBps: null }, ['lighter|entropy']), T0);
@@ -1674,7 +1675,7 @@ test('两腿行情流的配对：启用或有持仓的每 5 秒、其余每 20 �
     const entropyStatus = engine.views.state().sources.venues.find(item => item.venue === 'entropy')!.depth[0];
     assert.deepEqual([entropyStatus.at, depthReady().status], [depthAt, 'warn']);
     assert.match(depthReady().detail, /entropy:SNDK（盘口超过 120 秒/);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('自动配置的推荐参数：入场取偏离 95 分位减半个往返成本、不低于保本加最低净利，止损随往返成本与入场，最长持有按半衰期', () => {
@@ -1734,7 +1735,7 @@ test('自动配置：总览勾选即启用并按推荐参数运行，保存的�
     assert.deepEqual(removed.auto, [], '参数删掉的配对不留在自动配置里');
   } finally { dispose(true); }
   const reopened = openVarLighterStore(file);
-  try { assert.deepEqual(reopened.state<{ auto: string[] }>(SETTINGS_KEY)!.auto, []); } finally { reopened.close(); rmSync(dir, { recursive: true, force: true }); }
+  try { assert.deepEqual(reopened.state<{ auto: string[] }>(SETTINGS_KEY)!.auto, []); } finally { reopened.close(); removeTempDir(dir); }
 
   const thin = seededEngine(store => {
     store.setState(SETTINGS_KEY, { ...settings2({ [RH_BTC]: { ...DEFAULT_SYMBOL, enabled: true } }, global), auto: [RH_BTC] }, T0);
@@ -1879,7 +1880,7 @@ test('后台循环：停服时中断进行中的请求、关掉行情流；启�
     assert.equal(engine.stream('entropy'), null);
   } finally { dispose(); }
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   try {
     const holder = openVarLighter(dir, { fetchImpl: hang, connect: () => new FakeSocket() }, () => {});
     const opened = holder.engine!;
@@ -1887,7 +1888,7 @@ test('后台循环：停服时中断进行中的请求、关掉行情流；启�
     assert.equal(holder.engine, null);
     assert.throws(() => opened.views.state(), /not open|closed|finalized/i, '库已关闭');
     assert.equal(varLighterViews(holder).failure(new Error('x')).status, 500);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 });
 
 test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读写、模块关闭 404、内部错误 500 不带原文', async () => {
@@ -1897,7 +1898,7 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
   const { LoginThrottle } = await import('../src/login-password.ts');
   const { createReadTokens } = await import('../src/read-token.ts');
   const { bindAccounts, createHarness } = await import('./harness.ts');
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-api-'));
+  const dir = makeTempDir('tp-varlighter-api-');
   const h = createHarness();
   bindAccounts(h.ex);
   const holder = openVarLighter(dir, { fetchImpl: async () => Response.json({}), connect: () => new FakeSocket() }, () => {});
@@ -1908,13 +1909,12 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
   const moduleHttp = { match: (method: string, path: string) => current().match(method, path), enabled: (key: string) => current().enabled(key) };
   const server = createExecutorServer({ executor: h.ex, accessToken: 'vl-token-000001', session: 'vl-session-000001', moduleHttp,
     readTokens: createReadTokens({ dir, now: Date.now, log: () => {} }), tokenThrottle: () => new LoginThrottle(Date.now) });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+  const { base } = await listenServer(server);
   const stderr = process.stderr.write;
   const KEY = encodeURIComponent(RH_BTC);
   const writer = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   try {
-    const cookie = ((await fetch(`${base}/login?token=vl-token-000001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const cookie = await loginCookie(base, 'vl-token-000001');
     const get = (route: string, headers: Record<string, string> = { cookie }) => fetch(base + route, { headers });
     const post = (route: string, body: unknown, headers: Record<string, string> = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
     assert.equal((await get('/api/varlighter/state')).status, 404, '模块关闭');
@@ -1973,12 +1973,12 @@ test('接口：未登录 401、POST 缺页面标记 403、只读令牌不能读�
   } finally {
     process.stderr.write = stderr;
     writer.close();
-    await new Promise(resolve => server.close(resolve)); h.dispose(); holder.engine?.close(); rmSync(dir, { recursive: true, force: true });
+    await closeServer(server); h.dispose(); holder.engine?.close(); removeTempDir(dir);
   }
 });
 
 test('样本库：过期样本分批删、只删保留期以前的；近期计数按配对', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const RH_A = 'var:A|rh:A', LIGHTER_A = 'var:A|lighter:A';
   try {
@@ -1992,7 +1992,7 @@ test('样本库：过期样本分批删、只删保留期以前的；近期计�
     assert.equal(store.countSince(LIGHTER_A, 0), 0);
     assert.equal(store.firstSampleAt(), T0 - 60_000);
     assert.equal(store.firstAt(RH_A), T0 - 60_000);
-  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { store.close(); removeTempDir(dir); }
 });
 
 // —— Var token 询价（v0.82.0，docs/varlighter.md 第 3 节）——
@@ -2028,7 +2028,7 @@ test('Var 询价：各类别的合约写法、名义金额折数量、应答核�
 });
 
 test('Var 询价器：没有 token 不发请求；被拒的 token 不再用、换新后恢复；被拦截只标暂不可用；应答不对不算 token 的问题；请求途中换 token 不误判', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-token-'));
+  const dir = makeTempDir('tp-varlighter-token-');
   const file = path.join(dir, VARIATIONAL_SESSION_FILE);
   let pushed = { token: '', problem: '' };
   const save = (token: string, revision: number) => {
@@ -2142,7 +2142,7 @@ test('Var 询价器：没有 token 不发请求；被拒的 token 不再用、�
     pushed = { token: '', problem: '推送的 token 无法读取或内容无效' };
     assert.deepEqual([quoter.usable(), quoter.view().status], [false, 'missing']);
     assert.match(quoter.view().error ?? '', /无法读取或内容无效/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 });
 
 test('按实际数量选择 Var 询价：复核与持仓成交共用，其他金额、时间或数量缺证时用公共档', () => {
@@ -2258,7 +2258,7 @@ test('缺决策盘口的全空和前缀、旧采样与升级混合窗口按逐�
 });
 
 test('早期两腿库重复升级保留 Var 为 B 的旧值且不补造询价量，旧版按原列可继续插入', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-legs-schema-')), file = path.join(dir, 'varlighter.sqlite');
+  const dir = makeTempDir('tp-legs-schema-'), file = path.join(dir, 'varlighter.sqlite');
   const key = 'entropy:COIN|var:BTC@2', oldSample = sample(T0, 100, 50, { symbol: key, ratio: 2, aBidRx: 99.99, aAskRx: 100.01,
     bBidRx: null, bAskRx: null, bBidTk: 45, bAskTk: 55, bTkAt: T0 + 500 });
   try {
@@ -2284,11 +2284,11 @@ test('早期两腿库重复升级保留 Var 为 B 的旧值且不补造询价量
         assert.deepEqual([store.latest(key)!.captureKind, store.latest(key)!.decisionAt], [null, null]);
       } finally { store.close(); }
     }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 });
 
 test('样本库升级：v0.81 的库补上 Var 询价的三列，旧样本读成空，新样本读回，重复打开不报错', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   const file = path.join(dir, 'varlighter.sqlite');
   try {
     const old = new DatabaseSync(file);
@@ -2308,11 +2308,11 @@ test('样本库升级：v0.81 的库补上 Var 询价的三列，旧样本读成
         assert.deepEqual([latest.aBidTk, latest.aAskTk, latest.aTkAt], [100.18, 100.22, 5900]);
       } finally { store.close(); }
     }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTempDir(dir); }
 });
 
 test('DEX 宿主按场所与并发限额询价，阶段超时仍落公共样本，换证与停服丢弃旧结果', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-quote-host-'));
+  const dir = makeTempDir('tp-quote-host-');
   const symbols = ['AAVE', 'BTC', 'ETH', 'HYPE', 'LINK', 'NEAR', 'SOL', 'SUI', 'TRX', 'UNI', 'XMR'];
   const keys = symbols.map(symbol => `var:${symbol}|rh:${symbol}`);
   const seed = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
@@ -2362,7 +2362,7 @@ test('DEX 宿主按场所与并发限额询价，阶段超时仍落公共样本�
     },
   }, line => logs.push(line));
   const engine = holder.engine!;
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const signal = new AbortController().signal, settle = () => new Promise<void>(resolve => setImmediate(resolve));
   engine.startStreams();
   const socket = sockets[0]!;
@@ -2418,7 +2418,7 @@ test('DEX 宿主按场所与并发限额询价，阶段超时仍落公共样本�
 });
 
 test('引擎接 Var 询价：只给已启用的配对询价，询价记进样本；询价失败、过旧或没有 token 时样本不带询价', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-varlighter-'));
+  const dir = makeTempDir('tp-varlighter-');
   let clock = T0, varMid = 100.2, tick = 0, publicAge = 2000, tokenWait = 0;
   const sockets = new Map<string, FakeSocket>();
   const market = (symbol: string, id: number) => ({ symbol, market_id: id, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '100' });
@@ -2546,11 +2546,11 @@ test('引擎接 Var 询价：只给已启用的配对询价，询价记进样本
     assert.match(latency().detail, /判断时刻用 token 询价/);
     clock += 4 * 60_000;
     assert.doesNotMatch(latency().detail, /判断时刻用 token 询价/);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('已提交样本只推进一次：重取同一时刻不重记，重启预热后基线相同；样本写失败时游标不前进，原报价可重试', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-decision-')), file = path.join(dir, 'varlighter.sqlite');
+  const dir = makeTempDir('tp-decision-'), file = path.join(dir, 'varlighter.sqlite');
   const eth = 'var:ETH|rh:ETH', keys = [RH_BTC, eth], signal = new AbortController().signal;
   const settings = settings2(Object.fromEntries(keys.map(key => [key, { ...DEFAULT_SYMBOL, enabled: true, cooldownMinutes: 0 }])), { ...DEFAULT_GLOBAL, minSamples: 10 });
   let clock = T0, quoteAt = T0, ethMid = 100;
@@ -2614,7 +2614,7 @@ test('已提交样本只推进一次：重取同一时刻不重记，重启预�
     denied.mock.restore();
     await engine.pollVar(signal);
     assert.deepEqual([store.latest(RH_BTC)?.t, counts(engine)[0]], [quoteAt, [RH_BTC, 16, 16]]);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('估算开仓在盘口完整时估值，回测期末净盈亏仍标为估算', () => {
@@ -2628,7 +2628,7 @@ test('估算开仓在盘口完整时估值，回测期末净盈亏仍标为估�
 });
 
 test('两腿行情流的配对在风控读取（实盘当日已实现）后检查两腿年龄并落盘供回放', async t => {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-live-decision-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-live-decision-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
@@ -2675,11 +2675,11 @@ test('两腿行情流的配对在风控读取（实盘当日已实现）后检�
     assert.deepEqual(snapshot(validAt).blocked, { 'Lighter RH 账户读数不够新': 1 });
     const result = await engine.views.backtest({ symbol: key, hours: 2 });
     assert.deepEqual([store.liveActive().length, result.open?.openedAt, result.summary.blocked[STALE_QUOTE], result.summary.blocked[NO_QUOTE_TIME]], [0, validAt, 1, 2]);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md 第 18 节）：止损按实际成交价与开仓时记下的平仓规则判断，平仓途中不再判断也不重复下单，结束后冷却；开仓被实盘挡下不留记录也不写样本；实盘没勾的配对不判断', async () => {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-live-push-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-live-push-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
@@ -2772,12 +2772,12 @@ test('两腿行情流的配对按策略信号驱动实盘（docs/dexspread.md �
     const before = stats().checks;
     push('rh', T0 + 71_000, 101.8);
     assert.equal(stats().checks, before, '实盘没勾的配对不判断');
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 /** 第 31 节止损持续确认的引擎替身：持有中的 rh 卖 / lighter 买持仓，止损 60 基点；rh 中间价超过约 101 即触线。 */
 async function stopConfirmRig(confirmMs: number, rules: { maxHoldMinutes?: number; openedAgoMs?: number } = {}) {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-stop-confirm-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-stop-confirm-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
@@ -2824,7 +2824,7 @@ async function stopConfirmRig(confirmMs: number, rules: { maxHoldMinutes?: numbe
     state: () => store.liveActive()[0]?.state,
     /** 把时钟拨到 at 再真实等 ms 毫秒，让到期复判的定时器跑完。 */
     async wait(at: number, ms: number) { rig.clock = at; await new Promise(resolve => setTimeout(resolve, ms)); await engine.live()!.idle(); },
-    cleanup() { engine.close(); rmSync(dir, { recursive: true, force: true }); },
+    cleanup() { engine.close(); removeTempDir(dir); },
   };
 }
 
@@ -3013,7 +3013,7 @@ test('回测只读线程：失败清理后不残留锁，恢复后后续回测�
 
 test('Entropy 默认单边 0.2 基点（往返 0.4）与总览成本列；老库 null 一次性升级且不覆盖清空或自定义值', async () => {
   assert.equal(DEFAULT_GLOBAL.entropyFeeBps, 0.2);
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-fee-'));
+  const dir = makeTempDir('tp-entropy-fee-');
   const file = path.join(dir, 'varlighter.sqlite');
   const fetchImpl = async (url: string) => {
     if (url.includes('orderBookDetails')) return Response.json({ code: 200, order_book_details: [{ symbol: 'SNDK', market_id: 9, market_type: 'perp', status: 'active', size_decimals: 2, price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', taker_fee: '0', maker_fee: '0', mark_price: '100' }] });
@@ -3054,7 +3054,7 @@ test('Entropy 默认单边 0.2 基点（往返 0.4）与总览成本列；老库
     } finally { second.close(); }
 
     // 已有自定义值（0.5）的老库升级时保持 0.5 不覆盖。
-    const customDir = mkdtempSync(path.join(tmpdir(), 'tp-entropy-custom-'));
+    const customDir = makeTempDir('tp-entropy-custom-');
     try {
       const cFile = path.join(customDir, 'varlighter.sqlite');
       const cSeed = openVarLighterStore(cFile);
@@ -3064,12 +3064,12 @@ test('Entropy 默认单边 0.2 基点（往返 0.4）与总览成本列；老库
       try {
         assert.deepEqual([cEngine.views.state().settings.revision, cEngine.views.state().settings.global.entropyFeeBps], [3, 0.5]);
       } finally { cEngine.close(); }
-    } finally { rmSync(customDir, { recursive: true, force: true }); }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally { removeTempDir(customDir); }
+  } finally { removeTempDir(dir); }
 });
 
 test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓意图，名义取较小值，手动参数不带平仓规则，入场价差按实际成交（docs/dexspread.md 第 18 节）', async t => {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-live-open-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-live-open-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
@@ -3123,11 +3123,11 @@ test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓�
     assert.ok(Math.abs(position.entrySpread - (aEntry - bEntry) / bEntry * 1e4) < 1e-9, '入场价差按两腿实际成交均价');
     assert.notEqual(position.entrySpread, opened.strategy!.entrySpread, '替身按含滑点的限价成交，实际成交价差与信号价差不同');
     assert.deepEqual([position.state, engine.views.state().trading.open], ['open', 1]);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('实盘持仓还原成策略持仓：旧记录没有策略读数时名义取 A 腿成交额，部分平掉后按剩余数量，乘数折算 B 腿；失联配对的实盘持仓可手动平仓一次', async () => {
-  const gone = 'rh:GONE|lighter:GONE', key = 'rh:BTC|lighter:BTC@2', dir = mkdtempSync(path.join(tmpdir(), 'tp-live-strategy-'));
+  const gone = 'rh:GONE|lighter:GONE', key = 'rh:BTC|lighter:BTC@2', dir = makeTempDir('tp-live-strategy-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
@@ -3165,7 +3165,7 @@ test('实盘持仓还原成策略持仓：旧记录没有策略读数时名义�
     assert.equal(store.liveActive().find(item => item.id === 'l-gone')?.state, 'closing');
     assert.deepEqual(code(() => engine.views.liveClose({ id: 'l-gone' })), [409, 'busy'], '平仓中的不能再发');
     assert.deepEqual(code(() => engine.views.liveClose({ id: 'l-old' })), [409, 'busy'], '需要人工处理的不能发平仓');
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('#11 orderPlan：A 腿精度更粗取整后重算 B 腿数量，防止两腿名义偏离', () => {
@@ -3241,7 +3241,7 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
   assert.equal(decide(wideLossSample, baseline, { ...DEFAULT_SYMBOL, exitBps: 10, stopBps: 200, maxHoldMinutes: 60 }, { ...basePos, entrySpread: 80 }).kind, 'close');
 
   // 2. 引擎 confirmMs 持续期确认、not_filled 30s 短冷却与 symbol?points=0/5 参数。
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-confirm-pts-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-confirm-pts-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
   keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
@@ -3319,11 +3319,11 @@ test('出场价差护栏、反毛刺 confirmMs、未成短冷却与 symbol point
     push('rh', clock, 101.09); // lighter 此时过期 -> 清掉旧 pendingSignals
     push('lighter', clock + 50, 100.01); // lighter 恢复：此时两腿均有效且偏差 >15bp，应重新从 clock+50 计满 500ms 而非立刻开仓
     assert.equal(placed.length, placedBeforeTimer + 1, '断流清掉陈旧 firstSeenAt，恢复首帧不立刻绕过 confirmMs');
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 async function quietRecheckRig(now: () => number, symbols = ['BTC']) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-quiet-recheck-'));
+  const dir = makeTempDir('tp-quiet-recheck-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
   keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
@@ -3444,7 +3444,7 @@ test('第 25 节 对冲腿静默期满复判：没有后续推送时到点自动
     await wait(250);
     assert.equal(placed.length, 2);
     assert.deepEqual({ ...stats }, atClose, '停服后定时器不再触发');
-  } finally { if (!closed) engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { if (!closed) engine.close(); removeTempDir(dir); }
 });
 
 test('静默复判与持续确认交错：定时采样先到期，复判后同一信号只提交一次', async t => {
@@ -3469,7 +3469,7 @@ test('静默复判与持续确认交错：定时采样先到期，复判后同�
     await engine.live()!.idle();
     assert.deepEqual(placed, [T0 + 1_100]);
     assert.deepEqual(recheck(), { scheduled: 1, traded: 1, gone: 0, blocked: 0 });
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('静默先到期时仍须等新一段信号确认，行情过期或取消勾选时两个定时器均不开仓', async t => {
@@ -3512,7 +3512,7 @@ test('静默先到期时仍须等新一段信号确认，行情过期或取消�
       assert.equal(placed.length, 1);
       assert.deepEqual(recheck(), { scheduled, traded: 0, gone: 0, blocked: 0 });
     }
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('静默复判容量按未到期的不同配对计：替换不占位，切换勾选累计 65 个，释放后能再排', async t => {
@@ -3543,11 +3543,11 @@ test('静默复判容量按未到期的不同配对计：替换不占位，切�
     engine.close(); closed = true;
     t.mock.timers.tick(200);
     assert.deepEqual([placed.length, counts], [0, { scheduled: 65, traded: 0, gone: 0, blocked: 0 }]);
-  } finally { if (!closed) engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { if (!closed) engine.close(); removeTempDir(dir); }
 });
 
 test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderCache（R3 P1 回归）', async () => {
-  const key = 'rh:BTC|lighter:BTC', dir = mkdtempSync(path.join(tmpdir(), 'tp-priv-restart-'));
+  const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-priv-restart-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   keys.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
   keys.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
@@ -3642,7 +3642,7 @@ test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderC
     const liveStatus = engine.views.live().privateStreams;
     assert.equal(liveStatus.rh?.wsHits, 1, '重开后通过新私有流 S2 命中 WS 确认');
     assert.equal(liveStatus.rh?.restFallbacks, 0);
-  } finally { engine.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { engine.close(); removeTempDir(dir); }
 });
 
 test('Lighter 单市场深度停推：同价同量的连续增量可确认，其他市场、心跳与读取不能续期', t => {

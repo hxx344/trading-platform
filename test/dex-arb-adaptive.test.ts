@@ -3,10 +3,9 @@
 // 重启 unknown 恢复、unifiedAccount 共享保证金/权益去重、多切片限额与平仓串行、因果回测与 host/read-token 路由。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 import {
   HyperliquidStream, LighterStream, bookDepthNotional, depthSnapshot, effectiveBookDepth, mergeBookSideLevels, type SocketLike,
@@ -313,9 +312,9 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
   const clipPolicy: ArbClipPolicy = { isArb: true, maxClipsPerPair: 3, maxPairNotionalUsd: 600, clipCooldownMs: 3_000 };
 
   function makeLiveHarness(accountMode: 'unifiedAccount' | 'disabled' = 'unifiedAccount', autoSizeByBalance = false) {
-    const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-live-'));
+    const dir = makeTempDir('dex-arb-live-');
     const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    t.after(() => { store.close(); removeTempDir(dir); });
     const s = {
       clock: T0,
       available: { lighter: 1000, rh: 1000, entropy: 500, xyz: 500 } as Record<LiveVenue, number>,
@@ -609,10 +608,10 @@ test('实盘状态机：parallel_ioc 双腿并发、B 腿先成/A 未成对称�
 });
 
 test('accountsView 统一账户去重、分账模式独立合计、strategyProblem arb 分支与 host/read-token 端点', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-engine-'));
+  const dir = makeTempDir('dex-arb-engine-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   let closeOwner: { close(): void } = store;
-  t.after(() => { closeOwner.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { closeOwner.close(); removeTempDir(dir); });
 
   let clock = T0;
   let mode: 'unifiedAccount' | 'disabled' = 'unifiedAccount';
@@ -724,13 +723,13 @@ test('accountsView 统一账户去重、分账模式独立合计、strategyProbl
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb/config')), false);
 
   // strategyProblem 对 saved.arb 持仓忽略普通设置 revision 变化，仅受 arbConfig 与手续费约束
-  const liveDir = mkdtempSync(path.join(tmpdir(), 'dex-arb-strategy-'));
+  const liveDir = makeTempDir('dex-arb-strategy-');
   const liveStore = openVarLighterStore(path.join(liveDir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(liveDir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
   const credKeys = keys.read().keys;
   let liveEngine: { close(): void } = liveStore;
-  t.after(() => { liveEngine.close(); rmSync(liveDir, { recursive: true, force: true }); });
+  t.after(() => { liveEngine.close(); removeTempDir(liveDir); });
   liveStore.setState(SETTINGS_KEY, {
     revision: 1,
     global: { ...DEFAULT_GLOBAL, minSamples: 10 },
@@ -817,12 +816,12 @@ test('runBacktest 因果步进自适应与多切片：growthMode=disabled 拦截
 });
 
 test('分进程 IPC 转发 POST arb/backtest 应答丢失按 504 dex_timeout 返回，不抛 DexOutcomeUnknown', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-ipc-'));
+  const dir = makeTempDir('dex-arb-ipc-');
   const sock = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-lost` : path.join(dir, 'lost.sock');
   const server = createServer(connection => connection.once('data', () => connection.destroy()));
   await new Promise<void>(resolve => server.listen(sock, resolve));
   const client = createDexClient(sock);
-  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { client.close(); await new Promise(resolve => server.close(resolve)); removeTempDir(dir); });
 
   assert.equal((await client.page({ method: 'POST', path: 'arb/backtest', query: [], body: {} })).status, 504);
   await assert.rejects(client.page({ method: 'POST', path: 'arb/config', query: [], body: {} }), DexOutcomeUnknown);
@@ -842,7 +841,7 @@ class IntegrationFakeSocket implements SocketLike {
 }
 
 test('端到端引擎接线：createVarLighterEngine + agent-proofs 并发/顺序开仓、arbConfig 保活、xyz 校验与迟到授权隔离', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-e2e-'));
+  const dir = makeTempDir('dex-arb-e2e-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -924,7 +923,7 @@ test('端到端引擎接线：createVarLighterEngine + agent-proofs 并发/顺�
     connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
     accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.views.liveSettings({
     exec: { confirmMs: 0, hedgeWaitSec: 2, hedgeRetryMs: 200, hedgeQuietMs: 0, openQuoteMaxAgeMs: 5_000, openSignalMaxLagMs: 1_000, volatilityPauseBps: 0 },
   });
@@ -1050,9 +1049,9 @@ test('端到端引擎接线：createVarLighterEngine + agent-proofs 并发/顺�
 });
 
 test('P1 回归：createEntropyTrader 在 requireAgent 过期抛错时先于 order.beforeSend 拦截，不污染 parallel_ioc 兄弟腿', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-p1-'));
+  const dir = makeTempDir('dex-arb-p1-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   let clock = T0;
   let hlNonce = 0;
@@ -1187,7 +1186,7 @@ test('P1 回归：allStats 回退保留请求时段 regime 语义、防止缓存
 });
 
 test('P1/P2 引擎回归：allStats 回退命中 300s 缓存、updateSettings 计入 arbConfig 10 腿上限', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-quota-'));
+  const dir = makeTempDir('dex-arb-quota-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   let clock = T0; // NY 10:00 -> rth
   const names = Array.from({ length: 11 }, (_, i) => `SYM${i}`);
@@ -1223,7 +1222,7 @@ test('P1/P2 引擎回归：allStats 回退命中 300s 缓存、updateSettings �
   ]);
 
   const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
 
@@ -1273,7 +1272,7 @@ test('v0.142.0 去冗余收口：computeSyncedLivePairs、syncLivePairs 联动�
     '自适应模块关闭时，选入新配对不提前写入实盘白名单',
   );
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-dedup-'));
+  const dir = makeTempDir('dex-arb-dedup-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -1388,7 +1387,7 @@ test('v0.142.0 去冗余收口：computeSyncedLivePairs、syncLivePairs 联动�
     connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
     accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   const pushBbo = (xyzMid: number, ioMid: number) => {
     for (const sock of sockets) {
       const coins = sock.sent
@@ -1744,9 +1743,9 @@ test('v0.143.0 自适应参数因果演化：replayArbHistory 因果性、capArb
   assert.equal(sumCheck.deltaEntryRich, 11);
 
   // 3) 真实临时库 Worker、points=0、400 参数校验、目录变更缓存失效、host 路由与 read-token 权限
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-arb-hist-worker-'));
+  const dir = makeTempDir('tp-arb-hist-worker-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { removeTempDir(dir); });
   let clock = samples.at(-1)!.t + 5_000;
   let xyzGrowthMode: 'enabled' | 'disabled' = 'enabled';
   let xyzFeeRate = 0.00045;
@@ -1877,9 +1876,9 @@ test('v0.143.0 自适应参数因果演化：replayArbHistory 因果性、capArb
 });
 
 test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重启按 cloid 恢复与跨所/异账号不合并', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-batch-'));
+  const dir = makeTempDir('dex-arb-batch-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   let clock = T0;
   const pairHl = makePair(spec('xyz', 'NVDA'), spec('entropy', 'NVDA'));
@@ -2048,9 +2047,9 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
   // batchBeforeSend 拦截（超 openSignalMaxLagMs）：placeBatch 被拒返回 notSent，无成交且结束为 not_filled
   {
     quotes.set('xyz:NVDA', { bid: 180.50, ask: 180.52 });
-    const dirLag = mkdtempSync(path.join(tmpdir(), 'dex-arb-lag-'));
+    const dirLag = makeTempDir('dex-arb-lag-');
     const storeLag = openVarLighterStore(path.join(dirLag, 'varlighter.sqlite'));
-    t.after(() => { storeLag.close(); rmSync(dirLag, { recursive: true, force: true }); });
+    t.after(() => { storeLag.close(); removeTempDir(dirLag); });
     let lagClock = T0;
     let passedToExchange = 0;
     storeLag.setState(LIVE_EXEC_KEY, { ...DEFAULT_LIVE_EXEC, confirmMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 100 }, lagClock);
@@ -2100,9 +2099,9 @@ test('实盘状态机：Hyperliquid placeBatch 同所合并、部分 unknown 重
 });
 
 test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META 追高阻断、优于平第一腿才追、部分成交与估算价兜底）', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-cap-'));
+  const dir = makeTempDir('dex-arb-cap-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   let clock = T0;
   const metaA = spec('xyz', 'META', { id: 8, sizeDecimals: 3, priceDecimals: 2, mark: 650, index: 650, takerFeeBps: 0.9 });
@@ -2298,9 +2297,9 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
   await live.idle();
 
   // ratio=2 + a_cheap + leadName='b'：B 卖出 1 份，A 买一跳越过折算上限 → 不追 A，立刻平 B
-  const dirRatio = mkdtempSync(path.join(tmpdir(), 'dex-arb-ratio-'));
+  const dirRatio = makeTempDir('dex-arb-ratio-');
   const storeRatio = openVarLighterStore(path.join(dirRatio, 'varlighter.sqlite'));
-  t.after(() => { storeRatio.close(); rmSync(dirRatio, { recursive: true, force: true }); });
+  t.after(() => { storeRatio.close(); removeTempDir(dirRatio); });
   let rClock = T0;
   const rPair = makePair(spec('xyz', 'XAU2', { id: 31, sizeDecimals: 2, priceDecimals: 2, takerFeeBps: 0.9 }), spec('entropy', 'PAXG2', { id: 32, sizeDecimals: 2, priceDecimals: 2, takerFeeBps: 0.2 }), 2);
   const rQuotes = new Map<string, { bid: number; ask: number }>([
@@ -2381,7 +2380,7 @@ test('实盘状态机：parallel_ioc 瘸腿硬上限 parallelHedgeLimit（META �
 });
 
 test('v0.146.0 统一策略模式接口 pair-mode：互斥切换、联动实盘白名单、规格原子确认、存量保护、减险绕过代理、并发隔离与状态视图边界', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-mode-'));
+  const dir = makeTempDir('dex-pair-mode-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -2486,7 +2485,7 @@ test('v0.146.0 统一策略模式接口 pair-mode：互斥切换、联动实盘�
     connect: () => { const s = new IntegrationFakeSocket(); sockets.push(s); return s; },
     accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   engine.startStreams();
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
@@ -2613,13 +2612,13 @@ test('v0.146.0 统一策略模式接口 pair-mode：互斥切换、联动实盘�
 
   // 模拟失联配对停用：将一条不存在于目录中的旧自适应配对塞进状态库并验证 mode: 'off' 可清理
   const goneKey = 'xyz:GONE|entropy:GONE';
-  const dir2 = mkdtempSync(path.join(tmpdir(), 'dex-pair-orphan-'));
+  const dir2 = makeTempDir('dex-pair-orphan-');
   const store2 = openVarLighterStore(path.join(dir2, 'varlighter.sqlite'));
   store2.setState(SETTINGS_KEY, engine.views.state().settings, clock);
   store2.setState(ARB_CONFIG_KEY, { ...engine.views.arb().config, enabled: true, pairs: [aaplKey, nvdaKey, goneKey] }, clock);
   const sockets2: IntegrationFakeSocket[] = [];
   const engine2 = createVarLighterEngine({ store: store2, fetchImpl: fetchImpl as typeof fetch, now: () => clock, signerProblem: () => null, liveKeys: keys, connect: () => { const s = new IntegrationFakeSocket(); sockets2.push(s); return s; } });
-  t.after(() => { engine2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  t.after(() => { engine2.close(); removeTempDir(dir2); });
   engine2.startStreams();
   await engine2.refreshCatalog(new AbortController().signal, 'entropy');
   await engine2.refreshCatalog(new AbortController().signal, 'xyz');
@@ -2639,7 +2638,7 @@ test('v0.146.0 统一策略模式接口 pair-mode：互斥切换、联动实盘�
 });
 
 test('pair-mode 达单场所 10 腿上限时原子拒绝且不污染三组配置', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-limit-'));
+  const dir = makeTempDir('dex-pair-limit-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -2660,7 +2659,7 @@ test('pair-mode 达单场所 10 腿上限时原子拒绝且不污染三组配置
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: pairKeys.slice(0, 10) }, T0);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: pairKeys.slice(0, 10) }, T0);
   const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => T0, signerProblem: () => null, liveKeys: keys, connect: () => new IntegrationFakeSocket() });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
   const views = varLighterViews({ engine, error: null });
@@ -2677,7 +2676,7 @@ test('pair-mode 达单场所 10 腿上限时原子拒绝且不污染三组配置
 });
 
 test('P1-1 回归：pair-mode 外层事务 COMMIT 失败回滚时，engine 与 liveTrader 内存及 SQLite 三方保持严格一致', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-pair-txfail-'));
+  const dir = makeTempDir('dex-pair-txfail-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -2707,7 +2706,7 @@ test('P1-1 回归：pair-mode 外层事务 COMMIT 失败回滚时，engine 与 l
   store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, pairs: [nvdaKey] }, T0);
   store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: false, pairs: [nvdaKey] }, T0);
   const engine = createVarLighterEngine({ store, fetchImpl: fetchImpl as typeof fetch, now: () => T0, signerProblem: () => null, liveKeys: keys, connect: () => new IntegrationFakeSocket() });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.refreshCatalog(new AbortController().signal, 'entropy');
   await engine.refreshCatalog(new AbortController().signal, 'xyz');
   const views = varLighterViews({ engine, error: null });
@@ -2898,9 +2897,9 @@ test('自适应套利默认 IOC 滑点 25/50 bps、波动率漂移缓冲与成�
 });
 
 test('实盘状态机：parallel_ioc 实时盘口深度缩量、未就绪/过薄拦截、未核验 30bps 兜底与平仓宽滑点修复', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-depth-'));
+  const dir = makeTempDir('dex-arb-depth-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
 
   let clock = T0;
   const muA = spec('xyz', 'MU', { id: 15, sizeDecimals: 3, priceDecimals: 2, minQuote: 10, takerFeeBps: 0.9 });
@@ -3324,7 +3323,7 @@ test('v0.156.0 修复回归（规则与引擎端到端）：effSlip 封顶防自
   assert.equal(decide(sampleAt(T0 + 60_000, 180.90, 180.0), base, rules, basePos, undefined, { revertMinNetBps: 0, revertSlippageBps: 1 }).kind, 'close');
 
   // 3) 引擎端到端：a) 大滑点开仓拦倒亏 revert 直至 timeout；b) sequential closing(revert) 经引擎升级 stop；c) 冷却期内被拒 revert 抑制刷样本/事件且恢复 pendingStops 防单笔插针
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-v156-'));
+  const dir = makeTempDir('dex-arb-v156-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -3383,7 +3382,7 @@ test('v0.156.0 修复回归（规则与引擎端到端）：effSlip 封顶防自
     connect: () => { const s = new E2ESocket(); sockets.push(s); return s; },
     accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.views.liveSettings({ exec: { confirmMs: 0, hedgeQuietMs: 0, openQuoteMaxAgeMs: 60_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, revertMinNetBps: 0, stopConfirmMs: 500 } });
 
   const pushBoth = (xyzMid: number, ioMid: number) => {
@@ -3487,7 +3486,7 @@ test('v0.156.0 修复回归（规则与引擎端到端）：effSlip 封顶防自
 });
 
 test('自适应持仓出场线演化：快照单向收紧、停用/未就绪回退与时间衰减平仓、回测满仓刷新同步', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-arb-exit-evol-'));
+  const dir = makeTempDir('dex-arb-exit-evol-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
   const keys = createLiveKeysStore(dir);
   keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
@@ -3539,7 +3538,7 @@ test('自适应持仓出场线演化：快照单向收紧、停用/未就绪回�
     connect: () => { const s = new EvolSocket(); sockets.push(s); return s; },
     accounts: () => ({ accounts: { entropy: { address: MAIN_ADDR } }, problem: null }),
   });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { engine.close(); removeTempDir(dir); });
   await engine.views.liveSettings({ exec: { confirmMs: 0, hedgeQuietMs: 0, openQuoteMaxAgeMs: 60_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, revertMinNetBps: 0, stopConfirmMs: 0 } });
 
   const pushBoth = (xyzMid: number, ioMid: number) => {

@@ -4,47 +4,18 @@
 // stop, the cache-unavailable notice and the route.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { AddressInfo } from 'node:net';
-import { PerpetualInspectionError, createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createPerpetualMonitor } from '../src/monitor/perpetual.ts';
 import { PERPETUAL_CACHE_FILE, openPerpetualCache } from '../src/monitor/perpetual-cache.ts';
 import type { PerpetualContractCacheEntry } from '../src/vendor/perpetual-market-metrics-service.mjs';
-import type { PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import type { PerpetualPriceHistoryReport } from '../src/vendor/perpetual-price-history.ts';
-import { parseServiceConfig } from '../src/service/config.ts';
-import { closeMonitor, monitorViews, openMonitor, settleMonitor } from '../src/service/monitor.ts';
-import { createExecutorServer } from './executor-http-fixture.ts';
-import { createHarness } from './harness.ts';
-
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  for (let i = 0; i < 1500; i++) { if (await check()) return; await sleep(4); }
-  assert.fail(`等待超时：${what}`);
-}
-const HOUR = 3_600_000;
+import { withTempDir } from './helpers/temp-dir.ts';
+import { BTC_PAIR as pair, HOUR, createPerpetualOptions, expectInspectionRefused as refused, hangFetch as hang, jsonResponse as json, offlineFetch, until, withPerpetualHttpPair } from './helpers/monitor-perpetual.ts';
 
 /** Binance and Bybit with one BTCUSDT quote each; their hourly klines answered from memory (Binance 100, Bybit 102). */
 function venues() {
   const requests: string[] = [];
-  class FakeSocket {
-    readyState = 0; binaryType = 'blob';
-    readonly listeners = new Map<string, ((event: { data: unknown }) => void)[]>();
-    constructor(url: string) {
-      setTimeout(() => {
-        this.readyState = 1; this.emit('open');
-        const exchange = url.includes('binance') ? 'binance' : 'bybit', mid = exchange === 'binance' ? 100.5 : 102.5;
-        this.emit('message', JSON.stringify({ updates: [{ exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', bid: mid - 0.5, ask: mid + 0.5, mark: mid, fundingRate: 0.0001, fundingIntervalHours: 8 }] }));
-      }, 0);
-    }
-    addEventListener(type: string, listener: (event: { data: unknown }) => void): void { this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]); }
-    emit(type: string, data?: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener({ data }); }
-    send(): void { /* Subscriptions are not checked here. */ }
-    close(): void { this.readyState = 3; }
-  }
-  const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
   const opens = (from: number, to: number) => { const list: number[] = []; for (let time = Math.ceil(from / HOUR) * HOUR; time <= Math.min(to, Date.now()); time += HOUR) list.push(time); return list; };
   const priceFetch = async (input: string) => {
     requests.push(input);
@@ -58,24 +29,15 @@ function venues() {
     }
     throw new Error('offline');
   };
-  const options: PerpetualOptions = {
-    exchanges: [{ id: 'binance', name: 'Binance', kind: 'cex' }, { id: 'bybit', name: 'Bybit', kind: 'cex' }],
-    discover: async exchange => [{ id: `${exchange}:BTCUSDT`, exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, delisting: false, delistingAt: null }],
-    subscriptions: (exchange, markets) => [{ url: `wss://${exchange}.test/ws`, markets, subscribe: [], sendIntervalMs: 1 }],
-    parse: ((_exchange: string, payload: unknown) => (payload as { updates?: PerpetualUpdate[] }).updates ?? []) as PerpetualOptions['parse'],
-    control: (() => null) as PerpetualOptions['control'],
-    WebSocketImpl: FakeSocket, fetchImpl: async () => { throw new Error('offline'); },
-    metrics: { fetchImpl: async () => { throw new Error('offline'); }, intervalMs: 10 },
-    fundingHistory: { fetchImpl: async () => { throw new Error('offline'); } },
+  const options = createPerpetualOptions({
+    metrics: { fetchImpl: offlineFetch as never, intervalMs: 10 },
+    fundingHistory: { fetchImpl: offlineFetch as never },
     priceHistory: { fetchImpl: priceFetch as never },
-    retryMs: 20, observationIntervalMs: 5, broadcastIntervalMs: 15, log: () => undefined,
-  };
+  });
   return { options, requests };
 }
-const pair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' };
 const request = { pair, days: 7 };
 const ready = (report: PerpetualPriceHistoryReport) => report.legs[pair.longKey]?.status === 'ready' && report.legs[pair.shortKey]?.status === 'ready';
-const refused = async (promise: Promise<unknown>) => { try { await promise; } catch (error) { assert.ok(error instanceof PerpetualInspectionError); return [error.status, error.message]; } assert.fail('应当拒绝'); };
 
 test('采集器：运行时读两腿成交价；未运行 503，组合或窗口无效 400；停止时写回缓存，新开的采集器先给缓存里的记录', async () => {
   const { options, requests } = venues();
@@ -107,7 +69,6 @@ test('采集器：运行时读两腿成交价；未运行 503，组合或窗口�
     assert.deepEqual([...saved.keys()].sort(), [pair.longKey, pair.shortKey], '停止时写回两腿');
     assert.equal((await refused(first.priceHistory(request)))[0], 503, '停止后');
     // The restored legs may still owe a backfill; it hangs until stop aborts it, so the cached closes stay readable.
-    const hang = (_url: unknown, init?: { signal?: AbortSignal }) => new Promise<never>((_, reject) => { init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)); });
     second = createPerpetualMonitor({ ...venues().options, priceHistory: { fetchImpl: hang as unknown as typeof fetch }, cache });
     second.start();
     await until(() => second!.snapshot().quotes.length === 2, '新采集器两腿报价');
@@ -130,8 +91,7 @@ test('采集器：缓存库不可用时成交价报告带只存内存的提示',
   } finally { perpetual.stop(); await perpetual.settled(); }
 });
 
-test('缓存库：成交价单独一张表，重开后读回，坏行按缺失处理', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-perpetual-price-cache-'));
+test('缓存库：成交价单独一张表，重开后读回，坏行按缺失处理', () => withTempDir('tp-perpetual-price-cache-', dir => {
   const file = join(dir, PERPETUAL_CACHE_FILE);
   const entry = { key: 'binance:BTCUSDT', lastAccessAt: 2000, value: { status: 'ready', points: [{ time: HOUR, close: 100 }] } };
   let cache = openPerpetualCache(file);
@@ -145,43 +105,21 @@ test('缓存库：成交价单独一张表，重开后读回，坏行按缺失�
     const inspection = new DatabaseSync(file);
     try { inspection.prepare('UPDATE price_history_cache SET payload=? WHERE id=?').run(Buffer.from('corrupt'), 'binance:BTCUSDT'); } finally { inspection.close(); }
     assert.deepEqual(cache.loadPriceHistory(), [], '坏行不返回');
-  } finally { cache.close(); rmSync(dir, { recursive: true, force: true }); }
-});
+  } finally { cache.close(); }
+}));
 
-test('接口：price-history 用 POST；须登录与页面请求标记；未运行 503，无效 400，未配置 404，关闭后 423', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-perpetual-price-'));
-  const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {}, perpetual: {} } }).monitor!;
-  const runtime = openMonitor(config, dir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined, perpetualOptions: venues().options });
-  const bareDir = mkdtempSync(join(tmpdir(), 'tp-perpetual-price-bare-'));
-  const bare = openMonitor(parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', monitor: { hynix: {} } }).monitor!, bareDir, { fetchImpl: async () => { throw new Error('offline'); }, log: () => undefined });
-  const h = createHarness();
-  const servers = [runtime, bare].map(item => createExecutorServer({ executor: h.ex, accessToken: 'perpetual-token-0001', views: { monitor: monitorViews(item) } }));
-  try {
-    const urls: string[] = [];
-    for (const server of servers) { await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); urls.push(`http://127.0.0.1:${(server.address() as AddressInfo).port}`); }
-    const login = async (url: string) => ((await fetch(`${url}/login?token=perpetual-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
-    const cookies = [await login(urls[0]!), await login(urls[1]!)];
-    const call = async (index: number, payload?: unknown, marker = true) => {
-      const response = await fetch(`${urls[index]}/api/monitor/perpetual/price-history`, payload === undefined ? { headers: { cookie: cookies[index]! } } : { method: 'POST', headers: { cookie: cookies[index]!, ...(marker ? { 'x-pa-executor': '1' } : {}), 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-      return { status: response.status, body: await response.json() as Record<string, any> };
-    };
-    assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/price-history`, { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify(request) })).status, 401, '须登录');
-    assert.equal((await call(0, request, false)).status, 403, '须带页面请求标记');
-    assert.equal((await call(0)).status, 404, '不接受 GET');
-    assert.equal((await call(1, request)).status, 404, '未配置合约价差');
-    assert.deepEqual(await call(0, request), { status: 503, body: { code: 'unavailable', message: '合约价差采集未运行，开启后再读取成交价历史' } });
-    runtime.perpetual!.start();
-    await until(() => runtime.perpetual!.snapshot().quotes.length === 2, '两腿报价');
-    await until(async () => { const answer = await call(0, request); return answer.status === 200 && ready(answer.body as PerpetualPriceHistoryReport); }, '接口给出两腿成交价');
-    const invalid = await call(0, { pair, days: 1 });
-    assert.deepEqual([invalid.status, invalid.body.code], [400, 'invalid_request'], '无效窗口');
-    runtime.control.update('perpetual', { enabled: false, revision: 0 });
-    assert.equal((await call(0, request)).status, 423, '关闭后');
-  } finally {
-    runtime.perpetual?.stop();
-    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
-    await settleMonitor(runtime);
-    closeMonitor(runtime); closeMonitor(bare);
-    rmSync(dir, { recursive: true, force: true }); rmSync(bareDir, { recursive: true, force: true });
-  }
-});
+test('接口：price-history 用 POST；须登录与页面请求标记；未运行 503，无效 400，未配置 404，关闭后 423', () => withPerpetualHttpPair('tp-perpetual-price-', venues().options, async ({ runtime, urls, call }) => {
+  const price = (index: number, payload?: unknown, marker = true) => call(index, 'price-history', payload, marker);
+  assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/price-history`, { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify(request) })).status, 401, '须登录');
+  assert.equal((await price(0, request, false)).status, 403, '须带页面请求标记');
+  assert.equal((await price(0)).status, 404, '不接受 GET');
+  assert.equal((await price(1, request)).status, 404, '未配置合约价差');
+  assert.deepEqual(await price(0, request), { status: 503, body: { code: 'unavailable', message: '合约价差采集未运行，开启后再读取成交价历史' } });
+  runtime.perpetual!.start();
+  await until(() => runtime.perpetual!.snapshot().quotes.length === 2, '两腿报价');
+  await until(async () => { const answer = await price(0, request); return answer.status === 200 && ready(answer.body as PerpetualPriceHistoryReport); }, '接口给出两腿成交价');
+  const invalid = await price(0, { pair, days: 1 });
+  assert.deepEqual([invalid.status, invalid.body.code], [400, 'invalid_request'], '无效窗口');
+  runtime.control.update('perpetual', { enabled: false, revision: 0 });
+  assert.equal((await price(0, request)).status, 423, '关闭后');
+}));

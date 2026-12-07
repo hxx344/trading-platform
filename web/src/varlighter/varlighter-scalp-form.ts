@@ -3,6 +3,14 @@
 import type { ScalpExit, ScalpLiveConfig, ScalpLiveLimits, ScalpLivePairParams, ScalpPresetId } from '../../../src/varlighter/scalp.ts';
 import type { ScalpCandidateView, ScalpFeeModelView, ScalpLiveOrder, ScalpLivePosition, ScalpLiveView, ScalpProfitPoint, ScalpProfitReasonStat, ScalpProfitSummary, ScalpProfitView, ScalpTelemetryLinkView, ScalpTelemetryView } from '../../../src/varlighter/views.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
+import {
+  isFiniteNumber as isFiniteNum,
+  mergeServerDraft,
+  parseRangeTuple,
+  quantile,
+  type DraftState,
+  type Parsed,
+} from './form-shared.ts';
 import { SCALP_PRESETS, SCALP_PRESET_MAP, formatScalpFeeBps, parseScalpClientPair, recommendedScalpPresetId } from './varlighter-form.ts';
 
 export { SCALP_PRESETS, SCALP_PRESET_MAP, formatScalpFeeBps, parseScalpClientPair, recommendedScalpPresetId };
@@ -33,8 +41,6 @@ export function scalpProfitUrl(hours: number, symbol: string | null = null, poin
   const base = `${SCALP_PROFIT_PATH}?hours=${encodeURIComponent(String(hours))}&points=${encodeURIComponent(String(points))}`;
   return symbol ? `${base}&symbol=${encodeURIComponent(symbol)}` : base;
 }
-
-const isFiniteNum = (val: unknown): val is number => typeof val === 'number' && Number.isFinite(val);
 
 export function parseScalpProfitView(raw: unknown): ScalpProfitView {
   const value = raw as ScalpProfitView | null;
@@ -242,16 +248,6 @@ export function scalpConfigToForm(cfg: ScalpLiveConfig, candidates: readonly Sca
   return { on: cfg.on, limits: limitsToForm(cfg.limits), pairs };
 }
 
-function readNum(raw: string, [min, max, integer, label]: readonly [number, number, boolean, string], prefix = ''): { ok: true; value: number } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false, error: `${prefix}${label}不能为空` };
-  const val = Number(trimmed);
-  if (!Number.isFinite(val) || (integer && !Number.isInteger(val)) || val < min || val > max) {
-    return { ok: false, error: `${prefix}${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}` };
-  }
-  return { ok: true, value: val };
-}
-
 export function findDuplicateEntropyContracts(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): Map<string, string> {
   const seen = new Map<string, string>();
   const duplicates = new Map<string, string>();
@@ -278,10 +274,10 @@ export function orphanScalpPairs(form: ScalpConfigForm, candidates: readonly Sca
     .map(([pairKey, pf]) => ({ pairKey, form: pf }));
 }
 
-export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): { ok: true; value: ScalpLiveConfig } | { ok: false; error: string } {
+export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly ScalpCandidateView[]): Parsed<ScalpLiveConfig> {
   const limOut = { requireGrowthMode: form.limits.requireGrowthMode } as Record<string, unknown>;
   for (const [field, range] of Object.entries(SCALP_LIVE_LIMIT_RANGES) as [Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, readonly [number, number, boolean, string]][]) {
-    const res = readNum(form.limits[field], range);
+    const res = parseRangeTuple(form.limits[field], range);
     if (!res.ok) return res;
     limOut[field] = res.value;
   }
@@ -306,7 +302,7 @@ export function parseScalpConfigForm(form: ScalpConfigForm, candidates: readonly
     for (const [field, range] of Object.entries(SCALP_LIVE_PAIR_RANGES) as [ScalpPairNumericKey, readonly [number, number, boolean, string]][]) {
       if (field === 'trailBps' && pairForm.exit !== 'trail') continue;
       if (field === 'exitBps' && (pairForm.exit === 'hold' || pairForm.exit === 'trail')) continue;
-      const res = readNum(pairForm[field], range, `${key} `);
+      const res = parseRangeTuple(pairForm[field], range, `${key} `);
       if (!res.ok) return res;
       nums[field] = res.value;
     }
@@ -353,45 +349,39 @@ export function sameScalpConfigForm(a: ScalpConfigForm, b: ScalpConfigForm): boo
   return JSON.stringify(canonicalConfigForm(a)) === JSON.stringify(canonicalConfigForm(b));
 }
 
-export interface ScalpDraftState {
-  serverText: string;
-  base: ScalpConfigForm;
-  form: ScalpConfigForm;
-  diverged: boolean;
+export type ScalpDraftState = DraftState<ScalpConfigForm>;
+
+function fillMissingCandidatePairs(
+  target: Record<string, ScalpPairForm>,
+  nextBase: ScalpConfigForm,
+  candidates: readonly ScalpCandidateView[],
+): Record<string, ScalpPairForm> {
+  const out = { ...target };
+  for (const cand of candidates) {
+    if (!(cand.pairKey in out)) out[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
+  }
+  return out;
 }
 
 export function mergeServerIntoDraft(prev: ScalpDraftState | null, serverCfg: ScalpLiveConfig, candidates: readonly ScalpCandidateView[]): ScalpDraftState {
   const serverText = JSON.stringify(serverCfg);
   const nextBase = scalpConfigToForm(serverCfg, candidates);
-  if (!prev) return { serverText, base: nextBase, form: nextBase, diverged: false };
-  if (prev.serverText === serverText) {
-    const missingInForm = candidates.some(c => !(c.pairKey in prev.form.pairs));
-    const missingInBase = candidates.some(c => !(c.pairKey in prev.base.pairs));
-    if (!missingInForm && !missingInBase) return prev;
-    const basePairs = { ...prev.base.pairs };
-    const formPairs = { ...prev.form.pairs };
-    for (const cand of candidates) {
-      if (!(cand.pairKey in basePairs)) basePairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
-      if (!(cand.pairKey in formPairs)) formPairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
-    }
-    return {
-      serverText,
-      base: { ...prev.base, pairs: basePairs },
-      form: { ...prev.form, pairs: formPairs },
-      diverged: prev.diverged,
-    };
-  }
-  const dirty = !sameScalpConfigForm(prev.form, prev.base);
-  const formPairs = { ...prev.form.pairs };
-  for (const cand of candidates) {
-    if (!(cand.pairKey in formPairs)) formPairs[cand.pairKey] = nextBase.pairs[cand.pairKey]!;
-  }
-  return {
-    serverText,
-    base: nextBase,
-    form: dirty ? { ...prev.form, pairs: formPairs } : nextBase,
-    diverged: dirty,
-  };
+  return mergeServerDraft(prev, serverText, nextBase, sameScalpConfigForm, {
+    convergeOnEqual: false,
+    onSameServer(cur, base) {
+      const missingInForm = candidates.some(c => !(c.pairKey in cur.form.pairs));
+      const missingInBase = candidates.some(c => !(c.pairKey in cur.base.pairs));
+      if (!missingInForm && !missingInBase) return cur;
+      return {
+        ...cur,
+        base: { ...cur.base, pairs: fillMissingCandidatePairs(cur.base.pairs, base, candidates) },
+        form: { ...cur.form, pairs: fillMissingCandidatePairs(cur.form.pairs, base, candidates) },
+      };
+    },
+    patchDirtyForm(curForm, base) {
+      return { ...curForm, pairs: fillMissingCandidatePairs(curForm.pairs, base, candidates) };
+    },
+  });
 }
 
 export function scalpEnableConfirmText(next: ScalpLiveConfig): string | null {
@@ -432,15 +422,14 @@ export function summarizeOrderLatency(view: ScalpLiveView): {
     for (const order of trade.orders) addOrder(trade.pairKey, order);
   }
   const orders = [...byKey.values()].sort((a, b) => b.order.sentAt - a.order.sentAt);
-  const totals = orders.map(item => item.order.totalMs ?? (item.order.confirmAt - item.order.sentAt)).filter(ms => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
-  const quantile = (q: number) => totals.length ? totals[Math.min(totals.length - 1, Math.round((totals.length - 1) * q))]! : null;
+  const totals = orders.map(item => item.order.totalMs ?? (item.order.confirmAt - item.order.sentAt)).filter(ms => Number.isFinite(ms) && ms >= 0);
   const slips = orders.map(item => item.order.slippageBps).filter((v): v is number => v !== null && Number.isFinite(v));
   const filled = orders.filter(item => item.order.filledQty > 0).length;
   return {
     sent: orders.length,
     filled,
-    p50TotalMs: quantile(0.5),
-    p90TotalMs: quantile(0.9),
+    p50TotalMs: quantile(totals, 0.5, 'nearest'),
+    p90TotalMs: quantile(totals, 0.9, 'nearest'),
     avgSlippageBps: slips.length ? slips.reduce((s, v) => s + v, 0) / slips.length : null,
     recentOrders: orders.slice(0, 40),
   };
@@ -450,6 +439,25 @@ export const activePositionRemaining = (pos: Pick<ScalpLivePosition, 'qty' | 'ex
 
 const linkMs = (value: number | null | undefined): string => value === null || value === undefined || !Number.isFinite(value) ? '—' : `${Math.abs(value) < 10 ? value.toFixed(1) : Math.round(value)}ms`;
 
+type LatencyDist = { p50: number | null; p90: number | null; n?: number };
+
+const hasDistSamples = (dist: LatencyDist | null | undefined): dist is LatencyDist =>
+  Boolean(dist && (dist.n === undefined || dist.n > 0));
+
+function formatFeedDist(
+  dist: LatencyDist,
+  opts: { adjusted: boolean; queue?: LatencyDist | null; wire?: LatencyDist | null; countText: string },
+): string {
+  const parts: string[] = [];
+  if (hasDistSamples(opts.queue)) parts.push(`币安内部 P50 ${linkMs(opts.queue.p50)} / P90 ${linkMs(opts.queue.p90)}`);
+  if (hasDistSamples(opts.wire)) parts.push(`网络与本机 P50 ${linkMs(opts.wire.p50)} / P90 ${linkMs(opts.wire.p90)}`);
+  const detail = parts.length ? `（${parts.join(' · ')}）` : '';
+  return `P50 ${linkMs(dist.p50)} / P90 ${linkMs(dist.p90)}${opts.adjusted ? '' : '（未校正时钟差）'}${detail} · ${opts.countText}`;
+}
+
+const formatExecPing = (ping: LatencyDist | null | undefined): string =>
+  ping && (ping.n ?? 0) > 0 ? `P50 ${linkMs(ping.p50)} / P90 ${linkMs(ping.p90)} · ${ping.n} 次` : '—';
+
 /** 发单链路上两段的观测（docs/dexspread.md 第 55、56 节）：Binance 行情到本机（含内部排队与网络本机拆分）、本机到 Hyperliquid 下单连接的往返。旧版服务没有这些字段时返回 null，页面不显示这一行。 */
 export function scalpLinkLatency(view: Pick<ScalpLiveView, 'leadFeed' | 'entropyExec'>): { feed: string; exec: string } | null {
   const lag = view.leadFeed.lag;
@@ -458,22 +466,15 @@ export function scalpLinkLatency(view: Pick<ScalpLiveView, 'leadFeed' | 'entropy
   let feed = '—';
   if (lag && lag.rawMs.n > 0) {
     // 没有时钟差估计时只能给原始差值，它含两边时钟的偏差，要标出来。
-    const dist = lag.adjustedMs ?? lag.rawMs;
-    const parts: string[] = [];
-    if (lag.exchangeQueueMs && lag.exchangeQueueMs.n > 0) {
-      parts.push(`币安内部 P50 ${linkMs(lag.exchangeQueueMs.p50)} / P90 ${linkMs(lag.exchangeQueueMs.p90)}`);
-    }
-    if (lag.wireRawMs && lag.wireRawMs.n > 0) {
-      const wireDist = lag.adjustedMs ? lag.wireAdjustedMs : lag.wireRawMs;
-      if (wireDist) {
-        parts.push(`网络与本机 P50 ${linkMs(wireDist.p50)} / P90 ${linkMs(wireDist.p90)}`);
-      }
-    }
-    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
-    feed = `P50 ${linkMs(dist.p50)} / P90 ${linkMs(dist.p90)}${lag.adjustedMs ? '' : '（未校正时钟差）'}${detail} · ${lag.rawMs.n} 条`;
+    const adjusted = Boolean(lag.adjustedMs);
+    feed = formatFeedDist(lag.adjustedMs ?? lag.rawMs, {
+      adjusted,
+      queue: lag.exchangeQueueMs,
+      wire: lag.wireRawMs && lag.wireRawMs.n > 0 ? (adjusted ? lag.wireAdjustedMs : lag.wireRawMs) : null,
+      countText: `${lag.rawMs.n} 条`,
+    });
   }
-  const exec = ping && ping.n > 0 ? `P50 ${linkMs(ping.p50)} / P90 ${linkMs(ping.p90)} · ${ping.n} 次` : '—';
-  return { feed, exec };
+  return { feed, exec: formatExecPing(ping) };
 }
 
 /** 顶部指标卡里的 Binance WS 连接摘要：区分待机（无实盘标的 0 连接）、多路直连、与旧版服务。 */
@@ -507,33 +508,24 @@ export function formatScalpTelemetrySummary(view: Pick<ScalpTelemetryView, 'summ
 export function formatScalpTelemetryLink(link: ScalpTelemetryLinkView): { feed: string; exec: string } {
   let feed = '—';
   if (link.feedAdjustedMs.n > 0) {
-    const parts: string[] = [];
-    if (link.exchangeQueueMs.n > 0) {
-      parts.push(`币安内部 P50 ${linkMs(link.exchangeQueueMs.p50)} / P90 ${linkMs(link.exchangeQueueMs.p90)}`);
-    }
-    if (link.wireAdjustedMs.n > 0) {
-      parts.push(`网络与本机 P50 ${linkMs(link.wireAdjustedMs.p50)} / P90 ${linkMs(link.wireAdjustedMs.p90)}`);
-    }
-    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
-    const count = link.feedRawMs.n > link.feedAdjustedMs.n
+    const countText = link.feedRawMs.n > link.feedAdjustedMs.n
       ? `已校正 ${link.feedAdjustedMs.n} / ${link.feedRawMs.n} 条`
       : `${link.feedAdjustedMs.n} 条`;
-    feed = `P50 ${linkMs(link.feedAdjustedMs.p50)} / P90 ${linkMs(link.feedAdjustedMs.p90)}${detail} · ${count}`;
+    feed = formatFeedDist(link.feedAdjustedMs, {
+      adjusted: true,
+      queue: link.exchangeQueueMs,
+      wire: link.wireAdjustedMs,
+      countText,
+    });
   } else if (link.feedRawMs.n > 0) {
-    const parts: string[] = [];
-    if (link.exchangeQueueMs.n > 0) {
-      parts.push(`币安内部 P50 ${linkMs(link.exchangeQueueMs.p50)} / P90 ${linkMs(link.exchangeQueueMs.p90)}`);
-    }
-    if (link.wireRawMs.n > 0) {
-      parts.push(`网络与本机 P50 ${linkMs(link.wireRawMs.p50)} / P90 ${linkMs(link.wireRawMs.p90)}`);
-    }
-    const detail = parts.length ? `（${parts.join(' · ')}）` : '';
-    feed = `P50 ${linkMs(link.feedRawMs.p50)} / P90 ${linkMs(link.feedRawMs.p90)}（未校正时钟差）${detail} · ${link.feedRawMs.n} 条`;
+    feed = formatFeedDist(link.feedRawMs, {
+      adjusted: false,
+      queue: link.exchangeQueueMs,
+      wire: link.wireRawMs,
+      countText: `${link.feedRawMs.n} 条`,
+    });
   }
-  const exec = link.execPingRttMs.n > 0
-    ? `P50 ${linkMs(link.execPingRttMs.p50)} / P90 ${linkMs(link.execPingRttMs.p90)} · ${link.execPingRttMs.n} 次`
-    : '—';
-  return { feed, exec };
+  return { feed, exec: formatExecPing(link.execPingRttMs) };
 }
 
 const COVERAGE_SLACK_MS = 5 * 60_000;

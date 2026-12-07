@@ -6,11 +6,10 @@ import test, { type TestContext } from 'node:test';
 import { agentResponse } from './fixtures/dex-agent.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
+import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
@@ -98,9 +97,9 @@ async function waitDone(viewFn: () => OrderBenchView, timeoutMs = 4_000): Promis
 }
 
 function recoveryFixture(t: TestContext) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-legacy-gap-')), file = path.join(dir, VARLIGHTER_FILE);
+  const dir = makeTempDir('dex-legacy-gap-'), file = path.join(dir, VARLIGHTER_FILE);
   const store = openVarLighterStore(file), keys = setupKeys(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const make = () => createOrderBencher({
     store, keys, now: () => T0, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
     fetchImpl: async () => assert.fail('未决期间不能访问交易所'), trader: () => assert.fail('未决期间不能发单'),
@@ -125,7 +124,7 @@ function recoveryFixture(t: TestContext) {
 }
 
 test('测速受理和运行起点一起持久化，发送前崩溃也能查到中止，不重复派发', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bench-acceptance-'));
+  const dir = makeTempDir('dex-bench-acceptance-');
   const file = path.join(dir, VARLIGHTER_FILE), snapshot = path.join(dir, 'before-probes.sqlite');
   const keys = setupKeys(dir), store = openVarLighterStore(file);
   let releaseBaseline!: (value: Response) => void;
@@ -141,7 +140,7 @@ test('测速受理和运行起点一起持久化，发送前崩溃也能查到�
   const db = new DatabaseSync(file, { readOnly: true });
   t.after(async () => {
     const idle = bencher.idle(); releaseBaseline(new Response('{}'));
-    await idle; db.close(); store.close(); rmSync(dir, { recursive: true, force: true });
+    await idle; db.close(); store.close(); removeTempDir(dir);
   });
   const input = { venue: 'lighter', symbol: 'NVDA', confirmed: true, count: 1 };
   const subject = 's'.repeat(43), requestId = dexCommandFixtureId('order-bench-start', input, '33111111-eeee-4333-9444-555555555555');
@@ -290,9 +289,9 @@ test('过渡库仅有逐笔结清事件时，无水位或水位落后都只释�
 });
 
 test('测速意图在发送前单独落盘，模拟进程退出、滚动历史、换账户和错标的都不能解封，原单零成交或人工结清可释放', async t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dex-bench-recover-'));
+  const dir = makeTempDir('dex-bench-recover-');
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { store.close(); removeTempDir(dir); });
   const request = { confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 1, intervalMs: 500 };
   const stopSignal = new AbortController().signal;
   let placeCount = 0, resolveCount = 0, marketId = 110;
@@ -464,8 +463,7 @@ test('分类与汇总：前置拒单不计入成功延时分位（L203），冷�
   assert.deepEqual(summary.totalMs, { n: 3, min: 205, p50: 225, p90: 293, max: 310, mean: 246.7 });
 });
 
-test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 连拒/意外成交/未知中止、持仓锁与 runId 停止', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-'));
+test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 连拒/意外成交/未知中止、持仓锁与 runId 停止', () => withTempDir('tp-dex-bench-', async dir => {
   const ac = new AbortController();
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
   try {
@@ -660,12 +658,10 @@ test('下单测速引擎全场景：Entropy 模式探测、号段持久化、3 �
   } finally {
     ac.abort();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复且同号不再发单', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-host-'));
+test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复且同号不再发单', () => withTempDir('tp-dex-bench-host-', async dir => {
   let holder: ReturnType<typeof openVarLighter> | undefined;
   try {
     setupKeys(dir);
@@ -795,10 +791,8 @@ test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复
     });
     try {
       await new Promise<void>(resolve => dex.server.listen(socket, resolve));
-      await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
-      const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
-      const login = await fetch(base + '/login?token=bench-access-001', { redirect: 'manual' });
-      const cookie = (login.headers.get('set-cookie') ?? '').split(';', 1)[0];
+      const { base } = await listenServer(http);
+      const cookie = await loginCookie(base, 'bench-access-001');
       const requestId = '21d78d70-9662-4c25-8b64-bb75d7c10a78', runId = `ob-${requestId}`;
       const receiptPath = `/api/varlighter/order-bench/request-status?requestId=${requestId}`;
       const readReceipt = () => fetch(base + receiptPath, { headers: { cookie } });
@@ -839,18 +833,16 @@ test('DEX 测速真实 HTTP 和 IPC：保留旧接口，掉答后按原号恢复
     } finally {
       client.close();
       http.closeAllConnections();
-      await new Promise(resolve => http.close(resolve));
+      await closeServer(http);
       dex.close();
       h.dispose();
     }
   } finally {
     holder?.engine?.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期行情、基线降级、place抛错、WS后连与损坏runtime恢复', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-edge-'));
+test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期行情、基线降级、place抛错、WS后连与损坏runtime恢复', () => withTempDir('tp-dex-bench-edge-', async dir => {
   const ac = new AbortController();
   let store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
   try {
@@ -983,9 +975,8 @@ test('下单测速异常中断与状态损坏恢复：中途持仓/断键/过期
   } finally {
     ac.abort();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
 test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () => {
   let dexCalls = 0;
@@ -1020,9 +1011,9 @@ test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () =>
   assert.equal((resA as { note: string }).note, '未成交：Order could not immediately match');
   assert.equal(dexCalls, 1, '并发冷启动只发一次 perpDexs');
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-bidir-'));
-  let holder: ReturnType<typeof openVarLighter> | undefined;
-  try {
+  await withTempDir('tp-dex-bench-bidir-', async dir => {
+    let holder: ReturnType<typeof openVarLighter> | undefined;
+    try {
     setupKeys(dir);
     let wall = T0;
     const preStore = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
@@ -1143,14 +1134,13 @@ test('双向风控、20条告警防挤丢与并发 perpDexs 去重', async () =>
     const [pending] = (views.orderBench() as OrderBenchView).pending;
     assert.equal((await forward.page({ method: 'POST', path: 'order-bench/settle', query: [], body: { ...pending, confirm: String(pending!.clientId) } })).status, 200);
     assert.deepEqual(engine.live()!.blocker(pair, 20), { reason: '实盘持仓已到上限 20 笔', attention: false });
-  } finally {
-    holder?.engine?.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+    } finally {
+      holder?.engine?.close();
+    }
+  });
 });
 
-for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`停止测速在回执故障 (${fault}) 后不中断在途探针，只跳过后续探针`, async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-stop-'));
+for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`停止测速在回执故障 (${fault}) 后不中断在途探针，只跳过后续探针`, () => withTempDir('tp-dex-bench-stop-', async dir => {
   const ac = new AbortController();
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
   try {
@@ -1283,12 +1273,10 @@ for (const fault of ['read', 'claim', 'receipt', 'both-writes'] as const) test(`
   } finally {
     ac.abort();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));
 
-test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/totalMs 含前置落盘且不含间隔暂停，旧历史无 setupMs 兼容加载', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'tp-dex-bench-timing-'));
+test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/totalMs 含前置落盘且不含间隔暂停，旧历史无 setupMs 兼容加载', () => withTempDir('tp-dex-bench-timing-', async dir => {
   const ac = new AbortController();
   const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
   try {
@@ -1461,6 +1449,5 @@ test('测速计时口径：setupMs 单独记录启动预热，单笔 prepMs/tota
   } finally {
     ac.abort();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
-});
+}));

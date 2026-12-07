@@ -1,14 +1,19 @@
 // The gold-oil order form turned into the executor's intent (POST /api/preview, market 'goldoil', docs/goldoil.md). Kept
 // free of the DOM so the server-side tests import it. Same venue: XAUUSDT against CLUSDT or BZUSDT, equal USDT notional;
 // across venues: XAUUSDT only. No four legs (docs/goldoil.md 7).
-import { HEDGE_TYPES, LEAD_TYPES, allowedOrderTypes, OIL_VENUES, VENUE_LABEL, hedgeOrder, hedgeOrderError, hedgeVenueFor, leadTypeAllowed, type OilHedgeType, type OilLeadType, type OilPreset, type OilSide, type OilSymbol, type OilVenue } from './oil-form.ts';
+import {
+  HEDGE_TYPES, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, allowedOrderTypes, describeDualLegIntent, hedgeOrder,
+  hedgeVenueFor, leadChaseBound, opposite, validateCommonIntent, validateSizing,
+  type HeldPositions, type OilHedgeType, type OilLeadType, type OilPreset, type OilSide, type OilVenue,
+} from './dual-leg-form-shared.ts';
+import type { OilSymbol } from './oil-form.ts';
 
 export type GoldOilSymbol = 'XAUUSDT' | OilSymbol;
 export const GOLD: GoldOilSymbol = 'XAUUSDT';
 /** The contracts of the positions table and the books, gold first. */
 export const GOLDOIL_SYMBOLS: readonly GoldOilSymbol[] = ['XAUUSDT', 'CLUSDT', 'BZUSDT'];
 export const GOLDOIL_LABEL: Record<GoldOilSymbol, string> = { XAUUSDT: 'XAU', CLUSDT: 'CL', BZUSDT: 'BZ' };
-export { HEDGE_TYPES, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, allowedOrderTypes, hedgeVenueFor };
+export { HEDGE_TYPES, LEAD_TYPES, OIL_VENUES, VENUE_LABEL, allowedOrderTypes, hedgeVenueFor, type HeldPositions };
 
 export interface GoldOilForm {
   preset: OilPreset;
@@ -56,15 +61,9 @@ export const DEFAULT_GOLDOIL_FORM: GoldOilForm = {
   batchCount: '1', batchIntervalSeconds: '0',
 };
 
-const DECIMAL = /^(0|[1-9]\d{0,11})(\.\d{1,8})?$/;
-const INTEGER = /^[1-9]\d{0,6}$/;
-const COUNT = /^\d{1,6}$/;
-const opposite = (side: OilSide): OilSide => (side === 'long' ? 'short' : 'long');
-const positive = (value: string): boolean => DECIMAL.test(value) && Number(value) > 0;
-
 /** The two legs this form describes, first leg first, sized as the form says; the page shows them while the form is filled. */
 export function draftGoldOilLegs(form: GoldOilForm): [GoldOilLegIntent, GoldOilLegIntent] {
-  const bound = form.leadOrderType === 'local-chase' && form.chaseLimit.trim() ? { limitPrice: form.chaseLimit.trim() } : {};
+  const bound = leadChaseBound(form);
   const size = (quantity: string) => form.sizing === 'notional' ? { notional: form.notional.trim() } : { quantity: quantity.trim() };
   if (form.preset === 'same-exchange') {
     // Long the ratio: long gold, short oil.
@@ -83,51 +82,23 @@ export function draftGoldOilLegs(form: GoldOilForm): [GoldOilLegIntent, GoldOilL
 
 /** The intent for this form, or the first thing to fix; the executor checks the rest at preview (steps, minimums, caps, books). */
 export function goldOilFormToIntent(form: GoldOilForm): { intent: GoldOilIntent } | { error: string } {
-  if (form.action === 'open' && form.sizing !== 'notional') return { error: '开仓须按每腿相同的名义金额下单；按各腿数量只用于平仓' };
-  if (form.sizing === 'notional') {
-    if (!positive(form.notional.trim())) return { error: '每腿名义金额须为正数 USDT（最多 8 位小数）' };
-  } else if (!positive(form.leadQuantity.trim()) || !positive(form.hedgeQuantity.trim())) return { error: '两腿合约数量都须为正数（最多 8 位小数）' };
-  const seconds = form.timeoutSeconds.trim();
-  if (!INTEGER.test(seconds) || Number(seconds) < 30 || Number(seconds) > 3600) return { error: '最长执行时间须为 30–3600 秒的整数' };
-  const bps = form.slippageBps.trim();
-  if (bps !== '' && (!INTEGER.test(bps) || Number(bps) > 1000)) return { error: '价格保护须为 1–1000 的整数基点，或留空用默认值' };
-  if (!leadTypeAllowed(form.venue, form.leadOrderType)) return { error: form.leadOrderType === 'chase' ? `追价策略只有 Bybit 支持；${VENUE_LABEL[form.venue]} 首腿请选市价或本地追价` : '本地追价只用于 Binance 或 OKX 首腿；Bybit 首腿请选追价策略' };
-  if (form.preset === 'cross-exchange' && form.hedgeVenue === form.venue) return { error: '跨所组合的对冲腿须在另一个交易所' };
-  const hedgeError = hedgeOrderError(form);
-  if (hedgeError) return { error: hedgeError };
-  const chaseLimit = form.leadOrderType === 'local-chase' ? form.chaseLimit.trim() : '';
-  if (chaseLimit !== '' && !positive(chaseLimit)) return { error: '追价界限须为正数价格，或留空用价格保护界限' };
-  // The same checks as the hynix form (hynix-form.ts) and the executor's parseIntent.
-  const count = form.batchCount.trim() || '1', interval = form.batchIntervalSeconds.trim() || '0';
-  if (!INTEGER.test(count) || Number(count) > 20) return { error: '批次数须为 1–20 的整数' };
-  // One batch has no interval: whatever the hidden field holds is ignored, not refused.
-  if (Number(count) > 1 && (!COUNT.test(interval) || Number(interval) > 600)) return { error: '批次间隔须为 0–600 秒的整数' };
-  if (Number(count) > 1 && form.leadOrderType === 'chase') return { error: '分批只用于首腿市价或本地追价' };
-  if ((Number(count) - 1) * Number(interval) >= Number(seconds)) return { error: `${count} 批、每批间隔 ${interval} 秒，总间隔须短于最长执行时间` };
-  const common = {
-    market: 'goldoil' as const, action: form.action, timeoutMs: Number(seconds) * 1000, ...(bps ? { maxSlippageBps: Number(bps) } : {}),
-    ...(Number(count) > 1 ? { batches: { count: Number(count), intervalMs: Number(interval) * 1000 } } : {}),
-  };
+  const sizingError = validateSizing(form);
+  if (sizingError) return { error: sizingError };
+  const checked = validateCommonIntent(form);
+  if ('error' in checked) return checked;
+  const { chaseLimit, ...base } = checked.ok;
+  const common = { market: 'goldoil' as const, ...base };
   const legs = draftGoldOilLegs({ ...form, chaseLimit });
   return { intent: form.preset === 'same-exchange' ? { ...common, preset: 'same-exchange', legs } : { ...common, preset: 'cross-exchange', symbol: 'XAUUSDT', legs } };
 }
 
 /** One line for the confirm dialog and the preview heading, e.g. "开仓 Binance 做多金油比：多 XAU / 空 CL". */
-export function describeGoldOilIntent(intent: GoldOilIntent): string {
-  const action = intent.action === 'open' ? '开仓' : '平仓';
-  const legs = intent.legs.map(leg => `${intent.preset === 'cross-exchange' ? VENUE_LABEL[leg.venue] + ' ' : ''}${leg.side === 'long' ? '多' : '空'} ${GOLDOIL_LABEL[leg.symbol ?? intent.symbol ?? GOLD]}`);
-  if (intent.preset === 'same-exchange') {
-    const gold = intent.legs.find(leg => leg.symbol === GOLD);
-    return `${action} ${VENUE_LABEL[intent.legs[0].venue]} ${gold?.side === 'long' ? '做多' : '做空'}金油比：${legs.join(' / ')}`;
-  }
-  return `${action} 跨所 XAU：${legs.join(' / ')}`;
-}
+export const describeGoldOilIntent = (intent: GoldOilIntent): string =>
+  describeDualLegIntent(intent, { primarySymbol: GOLD, spreadWord: '金油比', legLabel: symbol => GOLDOIL_LABEL[symbol ?? GOLD], crossTitle: 'XAU' });
 
 /** The fields that decide which contract and account each leg is: a change to any of them clears the per-leg quantities. */
 export const LEG_FIELDS: readonly (keyof GoldOilForm)[] = ['preset', 'venue', 'hedgeVenue', 'action', 'ratio', 'oilSymbol', 'lead', 'leadSide'];
 
-/** The held amounts a position read gives, by side and contract (null: that account's read has not answered). */
-export interface HeldPositions { venue: string; long: Record<string, string> | null; short: Record<string, string> | null }
 /**
  * What the gold-oil jobs hold on each venue's account, netted over all of them (GET /api/goldoil/state goldoilHeld);
  * uncertain: the contracts, by side, where a gold-oil job's fills are unverified (an order left unknown, a strategy

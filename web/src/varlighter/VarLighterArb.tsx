@@ -5,17 +5,17 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, LoaderCircle, Play, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
-import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { ArbConfig } from '../../../src/varlighter/arb-adaptive.ts';
 import type { ArbCandidateView, ArbSparkPoint, ArbView, BacktestView, StateView } from '../../../src/varlighter/views.ts';
 import { ArbAdaptivePanel, ArbBacktestTraceChart, ArbMiniSpark } from './ArbAdaptivePanel.tsx';
-import { Badge, EquityChart, Metric, useWrite } from './parts.tsx';
+import { mergeServerDraft, type DraftState } from './form-shared.ts';
+import { Badge, EquityChart, Metric, useGuardedWrite, useWrite } from './parts.tsx';
 import {
   ARB_ADVANCED_KEYS, ARB_OPEN_MODE_OPTIONS, arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbVisibleFields,
-  followServerArbForm, growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
-  type ArbCandidateFilter, type ArbConfigForm,
+  growthModeLabel, hasArbErrorsIn, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField,
 } from './varlighter-arb-form.ts';
 import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
@@ -42,9 +42,8 @@ export function VarLighterArb({
 }) {
   const live = useLiveResource<ArbView>(ARB_PATH, { intervalMs: ARB_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseArbView, onExpired });
   const data = live.data;
-  const dialog = useDialogGuard();
   const write = useWrite();
-  const modeWrite = useWrite();
+  const modeWrite = useGuardedWrite();
   const comboWrite = useWrite();
   const [filter, setFilter] = useState<ArbCandidateFilter>('selected');
   const [query, setQuery] = useState('');
@@ -75,32 +74,18 @@ export function VarLighterArb({
   stateViewRef.current = stateView;
   const dataRef = useRef(data);
   dataRef.current = data;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const modeBusyRef = useRef(modeWrite.busy);
-  modeBusyRef.current = modeWrite.busy;
   const formRef = useRef<ArbConfigForm | null>(null);
 
   const savedConfig = data?.config ?? null;
   const savedText = savedConfig ? JSON.stringify(arbConfigForm(savedConfig)) : '';
-  const [formState, setFormState] = useState<{ text: string; base: ArbConfigForm; form: ArbConfigForm; diverged: boolean } | null>(() =>
-    savedConfig ? { text: savedText, base: arbConfigForm(savedConfig), form: arbConfigForm(savedConfig), diverged: false } : null,
+  const [formState, setFormState] = useState<DraftState<ArbConfigForm> | null>(() =>
+    savedConfig ? { serverText: savedText, base: arbConfigForm(savedConfig), form: arbConfigForm(savedConfig), diverged: false } : null,
   );
 
   useEffect(() => {
     if (!savedConfig) return;
     const next = arbConfigForm(savedConfig);
-    setFormState(prev => {
-      if (!prev) return { text: savedText, base: next, form: next, diverged: false };
-      if (prev.text === savedText) return prev;
-      const follow = followServerArbForm(prev.form, prev.base, next);
-      return {
-        text: savedText,
-        base: next,
-        form: follow ? next : prev.form,
-        diverged: !follow,
-      };
-    });
+    setFormState(prev => mergeServerDraft(prev, savedText, next, sameArbForm));
   }, [savedText, savedConfig]);
 
   useEffect(() => {
@@ -160,7 +145,7 @@ export function VarLighterArb({
   const sortedCandidates = sortArbCandidates(data.candidates, query, filter, data.config.enabled);
 
   const saveConfig = () => {
-    if (!parsed.ok || writeBusyRef.current !== null) return;
+    if (!parsed.ok || write.busyRef.current !== null) return;
     const submittedForm = formRef.current ?? form;
     void write.run(
       'save',
@@ -172,14 +157,9 @@ export function VarLighterArb({
       savedCfg => {
         const nextBase = arbConfigForm(savedCfg), nextText = JSON.stringify(nextBase);
         setFormState(prev => {
-          if (!prev) return { text: nextText, base: nextBase, form: nextBase, diverged: false };
+          if (!prev) return { serverText: nextText, base: nextBase, form: nextBase, diverged: false };
           const editedInFlight = !sameArbForm(prev.form, submittedForm);
-          return {
-            text: nextText,
-            base: nextBase,
-            form: editedInFlight ? prev.form : nextBase,
-            diverged: false,
-          };
+          return { serverText: nextText, base: nextBase, form: editedInFlight ? prev.form : nextBase, diverged: false };
         });
         setHydratedSparks({});
         return `自适应套利参数已保存（${savedCfg.enabled ? `当前运行 ${savedCfg.pairs.length} 对` : '当前未启用任何配对'}）`;
@@ -187,46 +167,34 @@ export function VarLighterArb({
     );
   };
 
-  const changePairMode = async (row: ArbCandidateView, targetMode: 'adaptive' | 'off') => {
-    if (modeBusyRef.current !== null) return;
+  const changePairMode = (row: ArbCandidateView, targetMode: 'adaptive' | 'off') => {
+    if (modeWrite.busyRef.current !== null) return;
     const currentMode = pairStrategyMode({ enabled: row.strategyEnabled, arb: dataRef.current?.config.enabled && row.arbSelected });
     const label = `${row.symbol}（${venueShort(row.a.venue)}↔${venueShort(row.b.venue)}）`;
     const baseRevision = stateViewRef.current.settings.revision;
     const liveOnBefore = dataRef.current?.liveOn ?? false;
     const confirmOpts = pairModeConfirmOptions({
-      label,
-      targetMode,
-      currentMode,
-      varPair: false,
-      identity: row.identity,
-      eligible: row.eligible,
-      liveOn: liveOnBefore,
-      wasInLive: row.liveSelected,
+      label, targetMode, currentMode, varPair: false,
+      identity: row.identity, eligible: row.eligible, liveOn: liveOnBefore, wasInLive: row.liveSelected,
     });
-    if (confirmOpts) {
-      const ok = await dialog.confirm(confirmOpts.message, {
-        title: confirmOpts.title,
-        confirmLabel: confirmOpts.confirmLabel,
-        tone: confirmOpts.tone,
-      });
-      if (!ok || !dialog.isAlive() || modeBusyRef.current !== null) return;
-      if ((dataRef.current?.liveOn ?? false) !== liveOnBefore) {
-        void dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
-        return;
-      }
-    }
-    void modeWrite.run(
-      `mode:${row.key}`,
-      async () => {
+    void modeWrite.confirmAndRun({
+      key: `mode:${row.key}`,
+      confirm: confirmOpts ? { message: confirmOpts.message, title: confirmOpts.title, confirmLabel: confirmOpts.confirmLabel, tone: confirmOpts.tone } : undefined,
+      afterConfirm: () => {
+        if ((dataRef.current?.liveOn ?? false) === liveOnBefore) return true;
+        void modeWrite.dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
+        return false;
+      },
+      send: async () => {
         await dexCommand('pair-mode', pairModeBody(row.key, targetMode, { confirmSpec: confirmOpts?.confirmSpec, revision: baseRevision }), VARLIGHTER_AGENT_CHECK_TIMEOUT_MS);
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
-      () => targetMode === 'adaptive' ? `${label} 已启用自适应套利并同步实盘白名单` : `${label} 已停用并移出实盘白名单`,
-    );
+      done: () => targetMode === 'adaptive' ? `${label} 已启用自适应套利并同步实盘白名单` : `${label} 已停用并移出实盘白名单`,
+    });
   };
 
   const clearDormantPairs = () => {
-    if (modeBusyRef.current !== null) return;
+    if (modeWrite.busyRef.current !== null) return;
     void modeWrite.run(
       'clear-dormant',
       async () => {
@@ -234,6 +202,23 @@ export function VarLighterArb({
         await Promise.all([live.refresh(), onStateChanged()]).catch(() => {});
       },
       () => '已清理旧版未启用的自适应配对列表',
+    );
+  };
+
+  const renderArbField = (field: ArbNumberField, showConflict = false) => {
+    const err = errors[field.key];
+    const conflict = showConflict ? conflicts[field.key] : undefined;
+    return (
+      <label className="vl-field" key={field.key}>
+        <span>{field.label}（{field.unit}）</span>
+        <input
+          inputMode={field.min < 0 ? 'text' : 'decimal'}
+          aria-invalid={err ? true : undefined}
+          value={form[field.key]}
+          onChange={e => setForm(v => ({ ...v, [field.key]: e.target.value }))}
+        />
+        <small className={err || conflict ? 'vl-warn' : undefined}>{err ?? conflict ?? field.hint}</small>
+      </label>
     );
   };
 
@@ -368,47 +353,14 @@ export function VarLighterArb({
         </div>
       ) : null}
 
-      <div className="vl-arb-grid">
-        {visible.core.map(field => {
-          const err = errors[field.key];
-          const conflict = conflicts[field.key];
-          return (
-            <label className="vl-field" key={field.key}>
-              <span>{field.label}（{field.unit}）</span>
-              <input
-                inputMode={field.min < 0 ? 'text' : 'decimal'}
-                aria-invalid={err ? true : undefined}
-                value={form[field.key]}
-                onChange={e => setForm(v => ({ ...v, [field.key]: e.target.value }))}
-              />
-              <small className={err || conflict ? 'vl-warn' : undefined}>{err ?? conflict ?? field.hint}</small>
-            </label>
-          );
-        })}
-      </div>
+      <div className="vl-arb-grid">{visible.core.map(field => renderArbField(field, true))}</div>
 
       <details className="vl-help vl-arb-adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}>
         <summary>
           高级调参边界（{visible.advanced.length} 项：入场 / 出场上下限、资金费倾斜与重算周期）
           {hasAdvErrors ? <span className="vl-warn"> · {advErrors} 项格式错误</span> : null}
         </summary>
-        <div className="vl-arb-grid">
-          {visible.advanced.map(field => {
-            const err = errors[field.key];
-            return (
-              <label className="vl-field" key={field.key}>
-                <span>{field.label}（{field.unit}）</span>
-                <input
-                  inputMode={field.min < 0 ? 'text' : 'decimal'}
-                  aria-invalid={err ? true : undefined}
-                  value={form[field.key]}
-                  onChange={e => setForm(v => ({ ...v, [field.key]: e.target.value }))}
-                />
-                <small className={err ? 'vl-warn' : undefined}>{err ?? field.hint}</small>
-              </label>
-            );
-          })}
-        </div>
+        <div className="vl-arb-grid">{visible.advanced.map(field => renderArbField(field))}</div>
       </details>
 
       {formState.diverged ? (

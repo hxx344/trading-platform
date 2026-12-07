@@ -1,14 +1,25 @@
-import { ArrowRightLeft, ChevronDown, Clock3, LoaderCircle, Square } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowRightLeft, ChevronDown, Clock3, LoaderCircle, RefreshCw, Square } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label, stamp } from './labels.ts';
-import { ACTIVE_STATUSES, CONFIRM_ACKNOWLEDGE, CONFIRM_NOT_CREATED, CONFIRM_RELEASE, LEAD_TYPES, VENUE_LABEL, jobActions, type OilLeadType, type OilVenue } from './oil-form.ts';
-import { operationStatus, type OilJob, type OilPositionAccount, type OilPreviewLeg, type OilState } from './oil-types.ts';
-import { groupJobs, groupStatus, type FourLegPreview, type GroupState } from './four-leg.ts';
+import {
+  ACTIVE_STATUSES, CONFIRM_ACKNOWLEDGE, CONFIRM_NOT_CREATED, CONFIRM_RELEASE, HEDGE_TYPES, LEAD_TYPES, OIL_VENUES,
+  VENUE_LABEL, allowedOrderTypes, hedgeVenueFor, jobActions,
+  type FormPreset, type OilHedgeType, type OilLeadType, type OilSide, type OilVenue,
+} from './oil-form.ts';
+import {
+  bookTitle, crossPairs, operationStatus,
+  type CrossRow, type OilBook, type OilConfirmResult, type OilJob, type OilPositionAccount, type OilPreviewLeg, type OilState,
+} from './oil-types.ts';
+import { groupJobs, groupStatus, isFourLegPreview, type FourLegConfirmResult, type FourLegPreview, type GroupState } from './four-leg.ts';
 import { tradeAcceptanceText, tradeRequests } from './trade-request-client.ts';
-import { confirmPendingStop, errorText, LEAVE_UNANSWERED_CONFIRM, statusOf } from './order-confirm.ts';
-import type { LiveResource } from './use-live-resource.ts';
+import {
+  LEAVE_UNANSWERED_CONFIRM, acceptedFourLegText, acceptedJobText, confirmPendingStop, errorText,
+  executeOrderConfirm, leaveOrderPreview, statusOf,
+} from './order-confirm.ts';
+import { StatePanel } from './StateViews.tsx';
+import { useLiveResource, type LiveResource } from './use-live-resource.ts';
 
 export const OIL_READ_TIMEOUT_MS = 10_000;
 export const MARKET_MS = 3_000, ACTIVE_MS = 2_000, IDLE_MS = 5_000;
@@ -99,6 +110,50 @@ export function PositionsPanel({ state, stale, kind }: { state: Pick<OilState, '
 /** The intent fields a four-leg preview card reads, oil or hynix. */
 interface FourLegIntentView { action: 'open' | 'close'; timeoutMs: number; maxSlippageBps?: number; batches?: { count: number; intervalMs: number } }
 
+/** Shared confirmation preview card shell used by TwoLegPreviewCard and FourLegPreviewCard. */
+function PreviewCardShell({
+  idPrefix, fourLeg, title, expiresAt, intent, legs, size, notional, notionalNote, batchDetail,
+  legName, quantityNote, showCustomChaseLimit, help, notes, busy, unknown, onConfirm, onEdit,
+}: {
+  idPrefix: string; fourLeg?: boolean; title: string; expiresAt: number; intent: FourLegIntentView; legs: readonly OilPreviewLeg[];
+  size: readonly [string, string]; notional: string; notionalNote?: string; batchDetail: ReactNode;
+  legName: (symbol: string) => string; quantityNote: (leg: OilPreviewLeg) => string; showCustomChaseLimit?: boolean;
+  help: string; notes: readonly string[]; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void;
+}) {
+  const action = intent.action === 'open' ? '开仓' : '平仓';
+  const accounts = [...new Map(legs.map(leg => [`${leg.venue}:${leg.accountId}`, leg])).values()];
+  const expired = Date.now() > expiresAt;
+  return <section className="execution-review" id={`${idPrefix}Preview`} data-four-leg-preview={fourLeg ? '' : undefined} aria-labelledby={`${idPrefix}-review-title`} tabIndex={-1}>
+    <div className="execution-review-title"><div><h3 id={`${idPrefix}-review-title`}>确认{title}</h3><p>预览有效至 {clock(expiresAt)}（北京时间）</p></div><span className="execution-badge attention">实盘下单</span></div>
+    <div className="execution-review-accounts">{accounts.map(leg => <p key={`${leg.venue}:${leg.accountId}`}><strong>{venueName(leg.venue)}</strong> {label(ACCOUNT_MODE, leg.accountMode)} · 账户 {leg.accountId}</p>)}</div>
+    <dl className="execution-review-settings">
+      <div><dt>{size[0]}</dt><dd>{size[1]}</dd></div>
+      <div><dt>估算名义金额</dt><dd>{notional} USDT{notionalNote ? <small>{notionalNote}</small> : null}</dd></div>
+      <div><dt>价格保护</dt><dd>{intent.maxSlippageBps ? `${intent.maxSlippageBps} 基点` : '执行器默认值'}</dd></div>
+      <div><dt>最长执行</dt><dd>{Math.round(intent.timeoutMs / 1000)} 秒</dd></div>
+      {batchDetail ? <div><dt>分批</dt><dd>{batchDetail}</dd></div> : null}
+    </dl>
+    <div className="execution-review-legs execution-table-wrap"><table className="execution-progress-table execution-review-table">
+      <thead><tr><th scope="col">交易腿</th><th scope="col">数量<small>合约数量</small></th><th scope="col">下单方式</th><th scope="col">价格保护界限<small>USDT</small></th><th scope="col">买一 / 卖一<small>盘口时间</small></th></tr></thead>
+      <tbody>{legs.map(leg => <tr key={fourLeg ? `${leg.venue}:${leg.index}` : leg.index}>
+        <th scope="row"><strong>{venueName(leg.venue)} {legName(leg.symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(intent.action, leg.side)}{leg.reduceOnly ? ' · 只减仓' : ''}</span></th>
+        <td data-label="数量"><strong>{leg.quantity}</strong><small>{quantityNote(leg)}</small></td>
+        <td data-label="下单方式">{leg.index === 0 ? '首腿' : '对冲腿'} · {label(ORDER_TYPE, leg.orderType)}{leg.chaseTimeoutMs ? <small>超过 {leg.chaseTimeoutMs / 1000} 秒剩余转市价</small> : null}</td>
+        <td data-label="价格保护界限">{showCustomChaseLimit && leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}{leg.chaseCeiling ? <small>挂单上限 {leg.chaseCeiling}</small> : null}</td>
+        <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask}<small>{clock(leg.quote.receivedAt)}</small></td>
+      </tr>)}</tbody>
+    </table></div>
+    <p className="execution-help">{help}</p>
+    {notes.length ? <ul className="execution-review-notes">{notes.map((note, index) => <li key={index}>{note}</li>)}</ul> : null}
+    {unknown ? <p className="execution-warning">上次确认没有收到应答，可能已受理：请先再点“确认并实盘{action}”核对（沿用同一请求编号，不会重复下单）。</p>
+      : expired ? <p className="execution-warning" role="status">预览已过期，确认会被执行器拒绝；请返回修改参数后重新预览。</p> : null}
+    <div className="execution-actions">
+      <button className="button primary" type="button" id={`${idPrefix}ConfirmBtn`} disabled={busy} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘{action}</button>
+      <button className="button secondary" type="button" disabled={busy} onClick={onEdit}>返回修改参数</button>
+    </div>
+  </section>;
+}
+
 /**
  * The four-leg confirmation: one card listing all four legs, laid out as the workbench's four-leg preview
  * (project-aggregation 7745181 src/TradingExecution.tsx, one table row per leg); each venue's pair is one job.
@@ -107,40 +162,15 @@ export function FourLegPreviewCard({ preview, title, size, legName, quantityNote
   preview: FourLegPreview<FourLegIntentView>; title: string; size: readonly [string, string]; legName: (symbol: string) => string; quantityNote: (leg: OilPreviewLeg) => string;
   idPrefix: string; busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void;
 }) {
-  const action = preview.intent.action === 'open' ? '开仓' : '平仓';
-  const legs = preview.parts.flatMap(part => part.legs);
-  const accounts = [...new Map(legs.map(leg => [`${leg.venue}:${leg.accountId}`, leg])).values()];
-  const expired = Date.now() > preview.expiresAt;
   const batched = preview.parts.filter(part => part.batches?.length);
-  return <section className="execution-review" id={`${idPrefix}Preview`} data-four-leg-preview aria-labelledby={`${idPrefix}-review-title`} tabIndex={-1}>
-    <div className="execution-review-title"><div><h3 id={`${idPrefix}-review-title`}>确认{title}</h3><p>预览有效至 {clock(preview.expiresAt)}（北京时间）</p></div><span className="execution-badge attention">实盘下单</span></div>
-    <div className="execution-review-accounts">{accounts.map(leg => <p key={`${leg.venue}:${leg.accountId}`}><strong>{venueName(leg.venue)}</strong> {label(ACCOUNT_MODE, leg.accountMode)} · 账户 {leg.accountId}</p>)}</div>
-    <dl className="execution-review-settings">
-      <div><dt>{size[0]}</dt><dd>{size[1]}</dd></div>
-      <div><dt>估算名义金额</dt><dd>{preview.notional} USDT<small>四腿合计</small></dd></div>
-      <div><dt>价格保护</dt><dd>{preview.intent.maxSlippageBps ? `${preview.intent.maxSlippageBps} 基点` : '执行器默认值'}</dd></div>
-      <div><dt>最长执行</dt><dd>{Math.round(preview.intent.timeoutMs / 1000)} 秒</dd></div>
-      {batched.length ? <div><dt>分批</dt><dd>间隔 {Math.round((preview.intent.batches?.intervalMs ?? 0) / 1000)} 秒{batched.map(part => <small key={part.legs[0]!.venue}>{venueName(part.legs[0]!.venue)} {part.batches!.length} 批，首腿每批 {part.batches!.join(' / ')}</small>)}</dd></div> : null}
-    </dl>
-    <div className="execution-review-legs execution-table-wrap"><table className="execution-progress-table execution-review-table">
-      <thead><tr><th scope="col">交易腿</th><th scope="col">数量<small>合约数量</small></th><th scope="col">下单方式</th><th scope="col">价格保护界限<small>USDT</small></th><th scope="col">买一 / 卖一<small>盘口时间</small></th></tr></thead>
-      <tbody>{legs.map(leg => <tr key={`${leg.venue}:${leg.index}`}>
-        <th scope="row"><strong>{venueName(leg.venue)} {legName(leg.symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(preview.intent.action, leg.side)}{leg.reduceOnly ? ' · 只减仓' : ''}</span></th>
-        <td data-label="数量"><strong>{leg.quantity}</strong><small>{quantityNote(leg)}</small></td>
-        <td data-label="下单方式">{leg.index === 0 ? '首腿' : '对冲腿'} · {label(ORDER_TYPE, leg.orderType)}{leg.chaseTimeoutMs ? <small>超过 {leg.chaseTimeoutMs / 1000} 秒剩余转市价</small> : null}</td>
-        <td data-label="价格保护界限">{leg.priceBound ?? '—'}{leg.chaseCeiling ? <small>挂单上限 {leg.chaseCeiling}</small> : null}</td>
-        <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask}<small>{clock(leg.quote.receivedAt)}</small></td>
-      </tr>)}</tbody>
-    </table></div>
-    <p className="execution-help">每个交易所的两腿是一个同所任务，两个任务一起确认、一起占用四个合约；首腿按所选方式下单，对冲腿在首腿成交后按市价跟上。任一所任务失败、停止或需人工处理时，另一所不再发送新的首腿并撤销首腿挂单，已成交部分照常对冲；不会回平已成交的仓位。</p>
-    {preview.notes.length ? <ul className="execution-review-notes">{preview.notes.map((note, index) => <li key={index}>{note}</li>)}</ul> : null}
-    {unknown ? <p className="execution-warning">上次确认没有收到应答，可能已受理：请先再点“确认并实盘{action}”核对（沿用同一请求编号，不会重复下单）。</p>
-      : expired ? <p className="execution-warning" role="status">预览已过期，确认会被执行器拒绝；请返回修改参数后重新预览。</p> : null}
-    <div className="execution-actions">
-      <button className="button primary" type="button" id={`${idPrefix}ConfirmBtn`} disabled={busy} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘{action}</button>
-      <button className="button secondary" type="button" disabled={busy} onClick={onEdit}>返回修改参数</button>
-    </div>
-  </section>;
+  return <PreviewCardShell
+    idPrefix={idPrefix} fourLeg title={title} expiresAt={preview.expiresAt} intent={preview.intent}
+    legs={preview.parts.flatMap(part => part.legs)} size={size} notional={preview.notional} notionalNote="四腿合计"
+    batchDetail={batched.length ? <>间隔 {Math.round((preview.intent.batches?.intervalMs ?? 0) / 1000)} 秒{batched.map(part => <small key={part.legs[0]!.venue}>{venueName(part.legs[0]!.venue)} {part.batches!.length} 批，首腿每批 {part.batches!.join(' / ')}</small>)}</> : null}
+    legName={legName} quantityNote={quantityNote}
+    help="每个交易所的两腿是一个同所任务，两个任务一起确认、一起占用四个合约；首腿按所选方式下单，对冲腿在首腿成交后按市价跟上。任一所任务失败、停止或需人工处理时，另一所不再发送新的首腿并撤销首腿挂单，已成交部分照常对冲；不会回平已成交的仓位。"
+    notes={preview.notes} busy={busy} unknown={unknown} onConfirm={onConfirm} onEdit={onEdit}
+  />;
 }
 
 /** The venue pairs a four-leg form offers, in the service's venue order (the workbench's 跨所组合 list). */
@@ -345,4 +375,441 @@ export function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jo
     {active.length ? <section className="execution-jobs" id="oilActiveJobs" aria-labelledby="oil-active-title"><h3 id="oil-active-title">执行进度</h3>{active.map(view)}</section> : null}
     {past.length ? <details className="execution-history" id="oilHistory"><summary>已结束的任务（最近 {past.length} 个）</summary><div>{past.map(view)}</div></details> : null}
   </>;
+}
+
+/** Shared market view fields for dual-leg spread/premium/ratio trading pages. */
+export interface DualLegMarketBase {
+  now: number; readAt: number | null; readEveryMs: number; timeoutMs: number;
+  books: OilBook[]; crossExchange: CrossRow[];
+}
+export interface MarketCellHelpers {
+  book: (venue: string, symbol: string) => OilBook | undefined;
+  quote: (row: OilBook | undefined) => ReactNode;
+  cell: (heading: string, value: string | null, at: number | null) => ReactNode;
+}
+
+/** Live spread / premium / ratio market panel with staleness checks and optional cross-exchange table. */
+export function DualLegMarketPanel<M extends DualLegMarketBase>({
+  live, idPrefix, title, subtitle, sameTableId, sameCaption, sameHead, renderSameRows, crossSuffix, symbolName,
+}: {
+  live: LiveResource<M>; idPrefix: string; title: string; subtitle: string;
+  sameTableId: string; sameCaption: string; sameHead: ReactNode;
+  renderSameRows: (market: M, helpers: MarketCellHelpers) => ReactNode;
+  crossSuffix: string; symbolName: (symbol: string) => string;
+}) {
+  const market = live.data;
+  const { stale, text } = staleness(live, MARKET_MS);
+  const failed = !market && (live.status === 'error' || live.status === 'offline');
+  const limit = market ? 2 * market.readEveryMs + market.timeoutMs : 0;
+  const old = (at: number | null): boolean => !market || at === null || market.now - at > limit;
+  const book = (venue: string, symbol: string): OilBook | undefined => market?.books.find(row => row.venue === venue && row.symbol === symbol);
+  const quote = (row: OilBook | undefined): ReactNode => {
+    if (!row) return '—';
+    const broken = row.failedAt !== null && (row.receivedAt === null || row.failedAt > row.receivedAt);
+    if (broken && row.bid === null) return <span className="spread-error">读取失败：{row.error ?? '未知原因'}</span>;
+    const late = broken || old(row.receivedAt);
+    return <span className={late ? 'spread-stale' : undefined} title={bookTitle(clock(row.receivedAt), row.source, late)}>{row.bid ?? '—'} / {row.ask ?? '—'}{late ? <small>{broken ? `读取失败：${row.error ?? '未知原因'}` : `已过期 · ${clock(row.receivedAt)}`}</small> : null}</span>;
+  };
+  const cell = (heading: string, value: string | null, at: number | null): ReactNode =>
+    <td data-label={heading} className={value !== null && old(at) ? 'spread-stale' : undefined}>{value ?? '—'}{value !== null && old(at) ? <small>过期</small> : null}</td>;
+  const pairs = market ? crossPairs(market.crossExchange) : [];
+  return <section className="trading-panel spread-panel" id={`${idPrefix}Market`} aria-labelledby={`${idPrefix}-market-title`}>
+    <header className="trading-panel-heading"><div><h2 id={`${idPrefix}-market-title`}>{title}</h2><p>{subtitle}</p></div>
+      <button className="button secondary" type="button" onClick={() => void live.refresh()}><RefreshCw size={15} aria-hidden="true" />刷新行情</button></header>
+    <SyncLine stale={stale || failed} text={failed ? `行情读取失败：${live.error?.message ?? '网络离线'}` : text} every={`每 ${Math.round((market?.readEveryMs ?? MARKET_MS) / 1000)} 秒`} at={market?.readAt ?? null} />
+    {market ? <>
+      <div className="spread-markets oil-spread-markets"><div className="execution-table-wrap"><table className="execution-progress-table spread-table" id={sameTableId}>
+        <caption>{sameCaption}</caption>
+        <thead>{sameHead}</thead>
+        <tbody>{renderSameRows(market, { book, quote, cell })}</tbody>
+      </table></div></div>
+      {pairs.length ? <details className="spread-cross"><summary>跨所价差 · {pairs.map(pair => `${venueName(pair.first)} 与 ${venueName(pair.second)}`).join('、')} {crossSuffix}</summary>
+        {pairs.map(pair => {
+          const [a, b] = [venueName(pair.first), venueName(pair.second)];
+          return <div key={`${pair.first}:${pair.second}`} className="spread-markets oil-spread-markets"><div className="execution-table-wrap"><table className="execution-progress-table spread-table" id={`${idPrefix}Cross-${pair.first}-${pair.second}`}>
+            <thead><tr><th scope="col">合约</th><th scope="col">{a} 买一 / 卖一</th><th scope="col">{b} 买一 / 卖一</th><th scope="col">{a} 买一 − {b} 卖一</th><th scope="col">{b} 买一 − {a} 卖一</th></tr></thead>
+            <tbody>{pair.rows.map(row => <tr key={row.symbol}>
+              <th scope="row">{symbolName(row.symbol)}</th>
+              <td data-label={`${a} 买一 / 卖一`}>{quote(book(pair.first, row.symbol))}</td><td data-label={`${b} 买一 / 卖一`}>{quote(book(pair.second, row.symbol))}</td>
+              {cell(`${a} 买一 − ${b} 卖一`, row.firstOverSecond, row.receivedAt)}{cell(`${b} 买一 − ${a} 卖一`, row.secondOverFirst, row.receivedAt)}
+            </tr>)}</tbody>
+          </table></div></div>;
+        })}
+      </details> : null}
+    </> : failed ? null : <p className="trading-footnote">正在读取盘口…</p>}
+  </section>;
+}
+
+/** Shared preview data fields rendered by TwoLegPreviewCard. */
+export interface TwoLegPreviewData {
+  id: string; expiresAt: number; notional: string; batches?: string[]; notes: string[];
+  intent: FourLegIntentView; legs: OilPreviewLeg[];
+}
+
+/** Two-leg order confirmation preview card shared across dual-leg trading pages. */
+export function TwoLegPreviewCard({
+  preview, title, size, legName, quantityNote, batchSuffix = '', help, idPrefix, busy, unknown, onConfirm, onEdit,
+}: {
+  preview: TwoLegPreviewData; title: string; size: readonly [string, string]; legName: (symbol: string) => string;
+  quantityNote: (leg: OilPreviewLeg) => string; batchSuffix?: string; help: string; idPrefix: string;
+  busy: boolean; unknown: boolean; onConfirm: () => void; onEdit: () => void;
+}) {
+  return <PreviewCardShell
+    idPrefix={idPrefix} title={title} expiresAt={preview.expiresAt} intent={preview.intent} legs={preview.legs}
+    size={size} notional={preview.notional} showCustomChaseLimit
+    batchDetail={preview.batches?.length ? <>{preview.batches.length} 批 · 间隔 {Math.round((preview.intent.batches?.intervalMs ?? 0) / 1000)} 秒<small>首腿每批 {preview.batches.join(' / ')}{batchSuffix}</small></> : null}
+    legName={legName} quantityNote={quantityNote} help={help} notes={preview.notes}
+    busy={busy} unknown={unknown} onConfirm={onConfirm} onEdit={onEdit}
+  />;
+}
+
+/** Shared action + venue + optional hedge venue row with page-specific symbol controls and swap note. */
+export function DualLegVenueRow({
+  idPrefix, form, venues, four, same, crossed, swapNote, onUpdate, setPair, extraNote, children,
+}: {
+  idPrefix: string; form: Pick<DualLegFormBase, 'action' | 'venue' | 'hedgeVenue'>; venues: readonly OilVenue[];
+  four: boolean; same: boolean; crossed: boolean; swapNote: string | null;
+  onUpdate: (patch: Partial<Pick<DualLegFormBase, 'action' | 'venue' | 'hedgeVenue'>>) => void;
+  setPair?: (pair: string) => void; extraNote?: ReactNode; children: ReactNode;
+}) {
+  return <>
+    <div className="execution-row">
+      <Choice label="交易动作" id={`${idPrefix}Action`} value={form.action} options={[['open', '开仓'], ['close', '平仓']]} onChange={action => onUpdate({ action })} />
+      {four && setPair ? <Choice label="跨所组合" id={`${idPrefix}VenuePair`} value={`${form.venue},${form.hedgeVenue}`} options={venuePairs(venues)} onChange={setPair} />
+        : <Choice label={same ? '交易所' : '首腿交易所'} id={`${idPrefix}Venue`} value={form.venue} options={venues.map(venue => [venue, VENUE_LABEL[venue]] as const)} onChange={venue => onUpdate({ venue })} />}
+      {crossed && venues.length > 2
+        ? <Choice label="对冲腿交易所" id={`${idPrefix}HedgeVenue`} value={form.hedgeVenue} options={venues.filter(venue => venue !== form.venue).map(venue => [venue, VENUE_LABEL[venue]] as const)} onChange={hedgeVenue => onUpdate({ hedgeVenue })} /> : null}
+      {children}
+    </div>
+    {extraNote}
+    {swapNote && crossed ? <p className="trading-footnote" id={`${idPrefix}HedgeSwap`} role="status">{swapNote}</p> : null}
+  </>;
+}
+
+/** Shared two-leg per-leg inputs: optional contract quantities, lead/hedge order types and chase bounds. */
+export function TwoLegInputs({
+  legs, defaultSymbol, form, onUpdate, legName, idPrefix, hedgeAmountText, quantity,
+}: {
+  legs: readonly { venue: OilVenue; symbol?: string; side: string }[]; defaultSymbol: string;
+  form: Pick<DualLegFormBase, 'action' | 'venue' | 'leadOrderType' | 'hedgeOrderType' | 'hedgeChaseSeconds' | 'chaseLimit'>;
+  onUpdate: (patch: Partial<Pick<DualLegFormBase, 'leadOrderType' | 'hedgeOrderType' | 'hedgeChaseSeconds' | 'chaseLimit'>>) => void;
+  legName: (symbol: string) => string; idPrefix: string; hedgeAmountText: string;
+  quantity?: { lead: string; hedge: string; onLead: (value: string) => void; onHedge: (value: string) => void };
+}) {
+  return <div className="execution-leg-inputs">{legs.map((leg, index) => {
+    const symbol = leg.symbol ?? defaultSymbol;
+    return <section key={index} className="execution-leg-input" aria-label={`${index === 0 ? '首腿' : '对冲腿'} ${VENUE_LABEL[leg.venue]} ${legName(symbol)} 交易参数`}>
+      <header><strong>{VENUE_LABEL[leg.venue]} {legName(symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(form.action, leg.side)}</span><small className="oil-leg-role">{index === 0 ? '首腿' : '对冲腿'}</small></header>
+      {quantity ? <label className="execution-amount">合约数量<input id={index === 0 ? `${idPrefix}LeadQuantity` : `${idPrefix}HedgeQuantity`} type="text" inputMode="decimal" autoComplete="off" maxLength={24} value={index === 0 ? quantity.lead : quantity.hedge} placeholder={symbol} onChange={event => (index === 0 ? quantity.onLead : quantity.onHedge)(event.target.value)} /></label> : null}
+      {index === 0 ? <Choice label="下单方式" id={`${idPrefix}LeadType`} value={form.leadOrderType} options={LEAD_TYPES[form.venue]} onChange={leadOrderType => onUpdate({ leadOrderType })} /> : null}
+      {index === 1 ? <Choice label="下单方式" id={`${idPrefix}HedgeType`} value={form.hedgeOrderType} options={HEDGE_TYPES[leg.venue]} onChange={hedgeOrderType => onUpdate({ hedgeOrderType })} /> : null}
+      {index === 1 && form.hedgeOrderType === 'local-chase' ? <label className="execution-amount">对冲追价时限 · 秒<input id={`${idPrefix}HedgeChaseSeconds`} type="text" inputMode="numeric" autoComplete="off" maxLength={3} value={form.hedgeChaseSeconds} onChange={event => onUpdate({ hedgeChaseSeconds: event.target.value })} /></label> : null}
+      {index === 0 && form.leadOrderType === 'local-chase' ? <label className="execution-amount">追价界限 · USDT（选填）<input id={`${idPrefix}ChaseLimit`} type="text" inputMode="decimal" autoComplete="off" maxLength={24} value={form.chaseLimit} placeholder="留空用价格保护界限" onChange={event => onUpdate({ chaseLimit: event.target.value })} /></label> : null}
+      <p className="execution-help execution-market-note">{index === 1 ? hedgeNote(form.hedgeOrderType, form.hedgeChaseSeconds, buys(form.action, leg.side), hedgeAmountText)
+        : form.leadOrderType === 'chase' ? 'Bybit 原生追价策略，按本方一档追价，直到成交或达到最长执行时间。'
+        : form.leadOrderType === 'local-chase' ? `只挂单挂在${buys(form.action, leg.side) ? '买一' : '卖一'}，盘口变化后撤单重挂，${buys(form.action, leg.side) ? '最高' : '最低'}追到界限；不吃单，到最长执行时间未成交的部分撤销。`
+        : '市价：按对手盘吃单成交，受价格保护界限约束。'}</p>
+    </section>;
+  })}</div>;
+}
+
+/** Shared collapsible execution settings (timeout, slippage protection, batch count and interval). */
+export function ExecutionAdvanced({
+  idPrefix, open, onToggle, form, onUpdate, help,
+}: {
+  idPrefix: string; open: boolean; onToggle: (open: boolean) => void;
+  form: Pick<DualLegFormBase, 'preset' | 'leadOrderType' | 'peerLeadOrderType' | 'timeoutSeconds' | 'slippageBps' | 'batchCount' | 'batchIntervalSeconds'>;
+  onUpdate: (patch: Partial<Pick<DualLegFormBase, 'timeoutSeconds' | 'slippageBps' | 'batchCount' | 'batchIntervalSeconds'>>) => void;
+  help: string;
+}) {
+  return <details className="execution-advanced" open={open} onToggle={event => onToggle(event.currentTarget.open)}>
+    <summary><span><strong>执行参数</strong><small>最长 {form.timeoutSeconds || '?'} 秒 · 价格保护 {form.slippageBps ? `${form.slippageBps} 基点` : '默认'}{Number(form.batchCount) > 1 ? ` · 分 ${form.batchCount} 批` : ''}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+    <div className="execution-settings">
+      <label>最长执行 · 秒<input id={`${idPrefix}Timeout`} type="text" inputMode="numeric" autoComplete="off" maxLength={4} value={form.timeoutSeconds} onChange={event => onUpdate({ timeoutSeconds: event.target.value })} /></label>
+      <label>价格保护 · 基点（选填）<input id={`${idPrefix}Slippage`} type="text" inputMode="numeric" autoComplete="off" maxLength={4} value={form.slippageBps} placeholder="留空用默认值" onChange={event => onUpdate({ slippageBps: event.target.value })} /></label>
+      {!chased(form) ? <>
+        <label>分批 · 批数<input id={`${idPrefix}BatchCount`} type="text" inputMode="numeric" autoComplete="off" maxLength={2} value={form.batchCount} onChange={event => onUpdate({ batchCount: event.target.value })} /></label>
+        <label>批次间隔 · 秒<input id={`${idPrefix}BatchInterval`} type="text" inputMode="numeric" autoComplete="off" maxLength={3} value={form.batchIntervalSeconds} disabled={Number(form.batchCount) <= 1} onChange={event => onUpdate({ batchIntervalSeconds: event.target.value })} /></label>
+      </> : null}
+    </div>
+    <p className="execution-help">{help}</p>
+  </details>;
+}
+
+/** Shared preset button bar for same-exchange, optional four-leg, and cross-exchange modes. */
+export function DualLegPresets({
+  idPrefix, preset, venues, sameLabel, sameSub, fourSub, crossLabel, crossDetail, onChange,
+}: {
+  idPrefix: string; preset: FormPreset; venues: readonly OilVenue[];
+  sameLabel: string; sameSub: string; fourSub?: string; crossLabel: string; crossDetail: string;
+  onChange: (next: FormPreset) => void;
+}) {
+  const cross = venues.length >= 2;
+  const pairLabel = (sep: string): string => cross ? `${venues.length === 2 ? `${VENUE_LABEL[venues[0]!]} ${sep} ${VENUE_LABEL[venues[1]!]}` : '任选两所'}` : '';
+  const dataAttr = (key: FormPreset): Record<string, string> => ({ [`data-${idPrefix}-preset`]: key });
+  return <div className="execution-presets oil-presets" role="group" aria-label="交易预设">
+    <button type="button" aria-pressed={preset === 'same-exchange'} {...dataAttr('same-exchange')} onClick={() => { if (preset !== 'same-exchange') onChange('same-exchange'); }}>{sameLabel}<small>{sameSub}</small></button>
+    {fourSub ? <button type="button" aria-pressed={preset === 'four-leg'} {...dataAttr('four-leg')} disabled={!cross} onClick={() => { if (preset !== 'four-leg') onChange('four-leg'); }}>四腿组合<small>{cross ? `${pairLabel('与')} · ${fourSub}` : '需配置两个交易所的执行账户'}</small></button> : null}
+    <button type="button" aria-pressed={preset === 'cross-exchange'} {...dataAttr('cross-exchange')} disabled={!cross} onClick={() => { if (preset !== 'cross-exchange') onChange('cross-exchange'); }}>{crossLabel}<small>{cross ? `${pairLabel('对')} · ${crossDetail}` : '需配置两个交易所的执行账户'}</small></button>
+  </div>;
+}
+
+/** Shared direction buttons with leg chips for two-leg and four-leg dual-leg forms. */
+export function DualLegDirectionChoice({
+  idPrefix, action, sides, four, same, venue, hedgeVenue, spreadWord, primarySymbol, defaultSymbol,
+  legName, selected, onSelect, legsFor,
+}: {
+  idPrefix: string; action: 'open' | 'close'; sides: readonly OilSide[]; four: boolean; same: boolean;
+  venue: OilVenue; hedgeVenue: OilVenue; spreadWord: string; primarySymbol: string; defaultSymbol: string;
+  legName: (symbol: string) => string; selected: OilSide | ''; onSelect: (side: OilSide) => void;
+  legsFor: (side: OilSide) => readonly { venue: OilVenue; symbol?: string; side: OilSide }[];
+}) {
+  const heading = action === 'open' ? '开仓方向' : '待平仓方向';
+  const sortPair = <T extends { symbol?: string }>(pair: readonly T[]): T[] =>
+    [...pair].sort((a, b) => Number(b.symbol === primarySymbol) - Number(a.symbol === primarySymbol));
+  return <div className="execution-choice execution-direction"><span aria-hidden="true">{heading}</span>
+    <div className="execution-direction-options" role="group" aria-label={heading}>
+      {sides.map(side => {
+        const pressed = selected === side, shown = legsFor(side);
+        const ordered = four ? [shown.slice(0, 2), shown.slice(2)].flatMap(sortPair) : same ? sortPair(shown) : shown;
+        return <button key={side} type="button" aria-pressed={pressed} {...{ [`data-${idPrefix}-direction`]: side }} onClick={() => { if (!pressed) onSelect(side); }}>
+          {four ? <span className="oil-direction-name">{VENUE_LABEL[venue]} {side === 'long' ? '做多' : '做空'}{spreadWord} · {VENUE_LABEL[hedgeVenue]} {side === 'long' ? '做空' : '做多'}{spreadWord}</span>
+            : same ? <span className="oil-direction-name">{side === 'long' ? `做多${spreadWord}` : `做空${spreadWord}`}</span> : null}
+          {ordered.map(leg => <span key={`${leg.venue}:${leg.symbol ?? defaultSymbol}`} className={`execution-leg-chip ${leg.side}`}>{VENUE_LABEL[leg.venue]} {legName(leg.symbol ?? defaultSymbol)} <b>{leg.side === 'long' ? '多' : '空'}</b></span>)}
+        </button>;
+      })}
+    </div></div>;
+}
+
+/** Shared notional/quantity sizing row for notional-sized dual-leg pages (hynix and gold-oil). */
+export function NotionalSizingRow({
+  idPrefix, action, four, sizing, notional, onSizing, onNotional, onFillHeld, notionalHelp, quantityHelp,
+}: {
+  idPrefix: string; action: 'open' | 'close'; four: boolean; sizing: 'notional' | 'quantity'; notional: string;
+  onSizing: (next: 'notional' | 'quantity') => void; onNotional: (value: string) => void;
+  onFillHeld: () => void; notionalHelp: string; quantityHelp: string;
+}) {
+  return <div className="execution-row execution-sizing">
+    {action === 'close' && !four ? <Choice label="数量方式" id={`${idPrefix}Sizing`} value={sizing} options={[['notional', '等金额'], ['quantity', '按数量']]} onChange={onSizing} /> : null}
+    {sizing === 'notional'
+      ? <label className="execution-amount">每腿名义金额<span className="execution-input-unit"><input id={`${idPrefix}Notional`} type="text" inputMode="decimal" autoComplete="off" maxLength={24} value={notional} placeholder="例如 1000" onChange={event => onNotional(event.target.value)} /><span aria-hidden="true">USDT</span></span></label>
+      : action === 'close' ? <button type="button" className="button secondary" id={`${idPrefix}FillHeld`} onClick={onFillHeld}>按当前持仓填入</button> : null}
+    <p className="execution-help">{sizing === 'notional' ? notionalHelp : quantityHelp}</p>
+  </div>;
+}
+
+/** Shared proportional-hedge batching and price protection help text (hynix and gold-oil). */
+export const PROPORTIONAL_ADVANCED_HELP = '到最长执行时间仍未完成时，停止发送并撤销余单，已成交部分保留。分批时首腿按数量步长均分，每批对冲腿按两腿计划比例跟上，首腿成交并对冲后等满间隔再发下一批；批次间隔合计须短于最长执行时间，任何一批两腿低于最小数量或最小名义金额时预览拒绝。价格保护按预览盘口计算界限：首腿超出界限的部分不成交；对冲腿市价成交时界限只在首腿发出前核对，本地追价时挂单不越过界限，超过对冲追价时限后剩余按市价补齐。';
+
+/** Common fields required by useDualLegOrder. */
+export interface DualLegFormBase {
+  preset: FormPreset; venue: OilVenue; hedgeVenue: OilVenue; action: 'open' | 'close';
+  leadOrderType: OilLeadType; peerLeadOrderType: OilLeadType; chaseLimit: string;
+  hedgeOrderType: OilHedgeType; hedgeChaseSeconds: string;
+  batchCount: string; batchIntervalSeconds: string; timeoutSeconds: string; slippageBps: string;
+}
+
+export type OrderMessage = { tone: 'ok' | 'err' | 'muted'; text: string } | null;
+type DualLegPreviewState<P, I4> = [I4] extends [never] ? P : P | FourLegPreview<I4>;
+
+/** Shared state machine for dual-leg (and optional four-leg) order forms: venue fallback, preview versioning, confirm and leave guards. */
+export function useDualLegOrder<
+  F extends DualLegFormBase,
+  P extends TwoLegPreviewData,
+  I4 extends FourLegIntentView = never,
+>({
+  accounts, defaultForm, normalize, buildIntent, slot, twoLegLabel, twoLegConfirmText,
+  fourLegLabel, fourLegConfirmText, onAccepted,
+}: {
+  accounts: readonly { venue: string }[];
+  defaultForm: F;
+  normalize?: (current: F, patch: Partial<F>, next: F) => void;
+  buildIntent: (form: F) => { intent: { preset: FormPreset } } | { error: string };
+  slot: string; twoLegLabel: string; twoLegConfirmText: (preview: P) => string;
+  fourLegLabel?: string; fourLegConfirmText?: (preview: FourLegPreview<I4>) => string;
+  onAccepted: (job: OilJob) => void;
+}) {
+  const venues = useMemo(() => OIL_VENUES.filter(venue => accounts.some(account => account.venue === venue)), [accounts]);
+  const [form, setForm] = useState<F>(() => ({
+    ...defaultForm,
+    venue: venues[0] ?? 'binance',
+    hedgeVenue: hedgeVenueFor(venues, venues[0] ?? 'binance', defaultForm.hedgeVenue) ?? defaultForm.hedgeVenue,
+  }));
+  const [preview, setPreview] = useState<DualLegPreviewState<P, I4> | null>(null);
+  const [message, setMessage] = useState<OrderMessage>(null);
+  const [busy, setBusy] = useState(false);
+  const [unanswered, setUnanswered] = useState<string | null>(null);
+  const [advanced, setAdvanced] = useState(false);
+  const [swapNote, setSwapNote] = useState<string | null>(null);
+  const dialog = useDialogGuard();
+  const reviewRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const formVersion = useRef(0);
+  const changed = (): void => { formVersion.current++; setPreview(null); };
+  const cross = venues.length >= 2;
+
+  const update = (patch: Partial<F>): void => {
+    if ('venue' in patch || 'hedgeVenue' in patch || 'preset' in patch) {
+      setSwapNote(patch.venue !== undefined && form.preset === 'cross-exchange' && patch.venue === form.hedgeVenue && patch.venue !== form.venue
+        ? `首腿与对冲腿交易所已对调：对冲腿已改为 ${VENUE_LABEL[form.venue]}` : null);
+    }
+    setForm(current => {
+      const next = { ...current, ...patch };
+      if (patch.venue !== undefined && patch.hedgeVenue === undefined && patch.venue === current.hedgeVenue) next.hedgeVenue = current.venue;
+      if (patch.preset === 'four-leg' && OIL_VENUES.indexOf(next.venue) > OIL_VENUES.indexOf(next.hedgeVenue)) [next.venue, next.hedgeVenue] = [next.hedgeVenue, next.venue];
+      Object.assign(next, allowedOrderTypes(next));
+      normalize?.(current, patch, next);
+      if (chased(next)) { next.batchCount = '1'; next.batchIntervalSeconds = '0'; }
+      return next;
+    });
+    changed();
+  };
+  const set = <K extends keyof F>(key: K, value: F[K]): void => update({ [key]: value } as unknown as Partial<F>);
+  const setPair = (pair: string): void => {
+    const [venue, hedgeVenue] = pair.split(',') as [OilVenue, OilVenue];
+    update({ venue, hedgeVenue } as Partial<F>);
+  };
+
+  useEffect(() => {
+    if (venues.length && !venues.includes(form.venue)) update({ venue: venues[0]! } as Partial<F>);
+    if (!cross && form.preset !== 'same-exchange') update({ preset: 'same-exchange' } as Partial<F>);
+    const hedge = hedgeVenueFor(venues, form.venue, form.hedgeVenue);
+    if (hedge && hedge !== form.hedgeVenue) update({ hedgeVenue: hedge } as Partial<F>);
+  }, [venues, cross, form.venue, form.hedgeVenue, form.preset]);
+
+  useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
+
+  async function runPreview(): Promise<void> {
+    const built = buildIntent(form);
+    if ('error' in built) { setMessage({ tone: 'err', text: built.error }); setPreview(null); return; }
+    setBusy(true); setMessage({ tone: 'muted', text: '预览中…' }); setPreview(null);
+    const asked = formVersion.current;
+    const stale = (): boolean => asked !== formVersion.current && (setMessage({ tone: 'muted', text: '表单在预览期间改过，请重新预览' }), true);
+    try {
+      const result = (built.intent.preset === 'four-leg'
+        ? await api<FourLegPreview<I4>>('/api/four-leg/preview', { body: built.intent })
+        : await api<P>('/api/preview', { body: built.intent })) as DualLegPreviewState<P, I4>;
+      if (!stale()) { setPreview(result); setMessage(null); }
+    } catch (error) { if (!stale()) setMessage({ tone: 'err', text: errorText(error) }); }
+    finally { setBusy(false); }
+  }
+
+  const setConfirmBusy = (next: boolean): void => { busyRef.current = next; if (next || dialog.isAlive()) setBusy(next); };
+  const previewIdOf = (): string | undefined => previewRef.current?.id;
+
+  async function runConfirm(current: DualLegPreviewState<P, I4>): Promise<void> {
+    if (isFourLegPreview<I4>(current) && fourLegConfirmText && fourLegLabel) {
+      await executeOrderConfirm({
+        previewId: current.id,
+        confirmText: fourLegConfirmText(current),
+        confirmTitle: '确认四腿实盘执行',
+        dialog, slot, label: fourLegLabel, operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+        send: requestId => writeTradeRequest<FourLegConfirmResult>('/api/four-leg/confirm', { previewId: current.id, requestId, confirmLive: true }),
+        formatAccepted: acceptedFourLegText,
+        onAccepted: result => onAccepted(result.jobs[0]!),
+        clearPreview: () => setPreview(null), setUnanswered, setMessage,
+      });
+      return;
+    }
+    const two = current as P;
+    await executeOrderConfirm({
+      previewId: two.id,
+      confirmText: twoLegConfirmText(two),
+      confirmTitle: '确认实盘执行',
+      dialog, slot, label: twoLegLabel, operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: two.id, requestId, confirmLive: true }),
+      formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? '')),
+      onAccepted: result => onAccepted(result.job),
+      clearPreview: () => setPreview(null), setUnanswered, setMessage,
+    });
+  }
+
+  async function leave(): Promise<void> {
+    await leaveOrderPreview({
+      dialog, isBusy: () => busyRef.current, currentPreviewId: previewIdOf, unansweredId: unanswered,
+      onClear: () => { changed(); setMessage(null); setUnanswered(null); },
+    });
+  }
+
+  return {
+    venues, form, preview, message, setMessage, busy, unanswered, advanced, setAdvanced, swapNote, reviewRef,
+    update, set, setPair, runPreview, runConfirm, leave,
+    four: form.preset === 'four-leg', same: form.preset === 'same-exchange', crossed: form.preset === 'cross-exchange',
+    action: form.action === 'open' ? '开仓' : '平仓',
+  };
+}
+
+/** Shared outer shell for dual-leg order forms: empty account guard, preview area, form fieldset and submit footer. */
+export function DualLegOrderFormShell({
+  idPrefix, formLabel, emptyText, hasVenues, previewNode, hasPreview, busy, message, action, previewDisabled, reviewRef,
+  onSubmit, children,
+}: {
+  idPrefix: string; formLabel: string; emptyText: string; hasVenues: boolean; previewNode: ReactNode; hasPreview: boolean;
+  busy: boolean; message: OrderMessage; action: string; previewDisabled?: boolean;
+  reviewRef: React.RefObject<HTMLDivElement | null>; onSubmit: () => void; children: ReactNode;
+}) {
+  if (!hasVenues) return <p className="execution-message warning" role="status">{emptyText}</p>;
+  const messageView = message ? <p id={`${idPrefix}OrderMsg`} className={message.tone === 'err' ? 'execution-warning' : message.tone === 'ok' ? 'oil-ok' : undefined} role="status">{message.text}</p> : null;
+  return <>
+    <div ref={reviewRef}>{previewNode}</div>
+    <form className="execution-builder" id={`${idPrefix}Order`} aria-label={formLabel} onSubmit={event => { event.preventDefault(); onSubmit(); }}>
+      {hasPreview && messageView ? <div className="oil-review-message">{messageView}</div> : null}
+      <fieldset disabled={busy || hasPreview}>
+        <legend className="visually-hidden">选择组合并填写交易参数</legend>
+        {children}
+        <div className="execution-builder-footer">
+          {hasPreview ? <p>正在确认上方预览；返回修改参数后可重新填写。</p> : messageView ?? <p>预览会重新读取盘口、交易规则与持仓，不会下单。</p>}
+          <button className="button primary" type="submit" id={`${idPrefix}PreviewBtn`} disabled={previewDisabled}>{busy && !hasPreview ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}预览{action}组合</button>
+        </div>
+      </fieldset>
+    </form>
+  </>;
+}
+
+/** Shared top-level dual-leg trading page shell: state/market polling, 404 empty view, positions, jobs and execution panel. */
+export function DualLegTradingPage<S extends OilState, M>({
+  onExpired, statePath, marketPath, idPrefix, pageClassName, pageTitle, pageSubtitle,
+  emptyTitle, emptyDetail, errorTitle, executionTitle, executionSubtitle, positionsKind,
+  renderMarket, renderBetween, renderOrderForm, renderAfter,
+}: {
+  onExpired: () => void; statePath: string; marketPath: string; idPrefix: string; pageClassName: string;
+  pageTitle: string; pageSubtitle: string; emptyTitle: string; emptyDetail: string; errorTitle: string;
+  executionTitle: string; executionSubtitle: string; positionsKind: PositionsKind;
+  renderMarket: (market: LiveResource<M>) => ReactNode;
+  renderBetween?: (state: S, stale: boolean, receivedAt: number | null, refresh: () => void, accepted: (job: OilJob) => void) => ReactNode;
+  renderOrderForm: (state: S, accepted: (job: OilJob) => void) => ReactNode;
+  renderAfter?: (state: S) => ReactNode;
+}) {
+  const [tracked, setTracked] = useState<string | null>(null);
+  const [active, setActive] = useState(false);
+  const state = useLiveResource<S>(statePath, { intervalMs: active ? ACTIVE_MS : IDLE_MS, timeoutMs: OIL_READ_TIMEOUT_MS, onExpired });
+  const market = useLiveResource<M>(marketPath, { intervalMs: MARKET_MS, timeoutMs: OIL_READ_TIMEOUT_MS, onExpired });
+  const jobs = state.data?.jobs;
+  useEffect(() => { setActive(!!jobs?.some(job => ACTIVE_STATUSES.includes(job.status))); }, [jobs]);
+  const refreshMs = active ? ACTIVE_MS : IDLE_MS;
+  const { stale, text } = staleness(state, refreshMs);
+  const accepted = (job: OilJob): void => { setTracked(job.id); setActive(true); void state.refresh(); };
+  if (state.error && statusOf(state.error) === 404) return <StatePanel kind="empty" title={emptyTitle} detail={emptyDetail} />;
+  return <div className={pageClassName}>
+    <header className="wb-heading"><div><h1>{pageTitle}</h1><p>{pageSubtitle}</p></div></header>
+    <div className="trading-trade-top">
+      {renderMarket(market)}
+      {state.data ? <PositionsPanel state={state.data} stale={stale} kind={positionsKind} /> : null}
+    </div>
+    {state.data && renderBetween ? renderBetween(state.data, stale, state.receivedAt, () => { void state.refresh(); }, accepted) : null}
+    {!state.data ? (state.status === 'error' || state.status === 'offline'
+      ? <StatePanel kind="error" title={errorTitle} detail={state.error?.message ?? '网络离线'} />
+      : <StatePanel kind="loading" title="加载中…" />)
+      : <section className="trading-panel execution-panel" aria-labelledby={`${idPrefix}-execution-title`}>
+        <header className="trading-panel-heading"><div><h2 id={`${idPrefix}-execution-title`}>{executionTitle}</h2><p>{executionSubtitle}</p></div>
+          <button className="button secondary" type="button" onClick={() => void state.refresh()}><RefreshCw size={15} aria-hidden="true" />刷新执行状态</button></header>
+        <SyncLine stale={stale} text={text} every={`每 ${refreshMs / 1000} 秒`} at={state.receivedAt} />
+        <JobsSection jobs={state.data.jobs} stale={stale} tracked={tracked} onUntrack={() => setTracked(null)} onChanged={() => { void state.refresh(); }} />
+        {renderOrderForm(state.data, accepted)}
+      </section>}
+    {state.data && renderAfter ? renderAfter(state.data) : null}
+  </div>;
 }

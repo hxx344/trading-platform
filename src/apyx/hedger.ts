@@ -12,6 +12,7 @@ import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import type { ApyxExecStore } from './exec-store.ts';
 import {
+  APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED,
   computeStrcHedgeQty,
   estimatedStrcFeeUsd,
   hedgeAccountKey,
@@ -23,10 +24,17 @@ import {
   type ApyxHedgeRole,
   type ApyxPositionRecord,
 } from './exec-types.ts';
+import type { ApyxL205Coordinator, ApyxL205KnownOrder, ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 
 const RULES_TTL_MS = 60_000;
 const MAX_HEDGE_ATTEMPTS = 3;
 const MAX_UNWIND_ATTEMPTS = 5;
+const LARGE_HEDGE_SLICE_NOTIONAL_USD = 10_000;
+const GTX_MAKER_WAIT_MS = 2_500;
+const MIN_AVAILABLE_MARGIN_RATIO = 0.25;
+const MAX_MAINT_MARGIN_RATIO = 0.70;
+const MIN_LIQUIDATION_DISTANCE_PCT = 15;
+const FINAL_UNWIND_SANITY_SPREAD_BPS = 5_000;
 
 interface UnwindGap {
   numerator: bigint;
@@ -38,10 +46,18 @@ function unwindAtStep(gap: UnwindGap, step: string): string {
   return fromUnits(gap.numerator / (gap.denominator * tick) * tick);
 }
 
+export interface ApyxOrderBookDepth {
+  bids: readonly (readonly [string, string])[];
+  asks: readonly (readonly [string, string])[];
+}
+
 export interface ApyxHedgerDeps {
   store: ApyxExecStore;
   binance?: VenueConnector;
   binanceBinding?: AccountBinding;
+  l205Coordinator?: ApyxL205Coordinator;
+  getFundingAnnualized?: () => number | null;
+  fetchDepth?: (symbol: string, limit: number, signal: AbortSignal) => Promise<ApyxOrderBookDepth | null>;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
@@ -55,6 +71,18 @@ export interface ApyxHedgeOutcome {
   avgPrice: string | null;
   remainingQty: string;
   attentionReason: string | null;
+  adlDetected?: boolean;
+  adlDeficit?: string;
+}
+
+export interface ApyxUnwindOptions {
+  manualClose?: boolean;
+  /** 非紧急平空优先 2–3s BBO GTX Maker（仅当连接器支持 postOnly 时生效）。 */
+  preferMaker?: boolean;
+  /** 红线 #2：2 确认快轨预平空时传入待终局的卖单 apxUSD 原始数量（不改写 pos.apxSoldRaw）。 */
+  provisionalSoldApxRaw?: bigint;
+  /** 红线 #2 (d)：>2 块重组否定成交后自动 reduceOnly 平清预对冲空单。 */
+  reorgUnwind?: boolean;
 }
 
 export interface ApyxStrcRulesView {
@@ -96,6 +124,9 @@ export class ApyxStrcHedger {
   private readonly store: ApyxExecStore;
   private readonly binance?: VenueConnector;
   private readonly binding?: AccountBinding;
+  private readonly l205Coordinator?: ApyxL205Coordinator;
+  private readonly getFundingAnnualized?: () => number | null;
+  private readonly fetchDepth?: (symbol: string, limit: number, signal: AbortSignal) => Promise<ApyxOrderBookDepth | null>;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
@@ -112,6 +143,9 @@ export class ApyxStrcHedger {
     this.store = deps.store;
     this.binance = deps.binance;
     this.binding = deps.binanceBinding;
+    this.l205Coordinator = deps.l205Coordinator;
+    this.getFundingAnnualized = deps.getFundingAnnualized;
+    this.fetchDepth = deps.fetchDepth;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.onAlert = deps.onAlert;
@@ -144,12 +178,70 @@ export class ApyxStrcHedger {
     return null;
   }
 
-  positionExecutionIssue(pos: ApyxPositionRecord): { code: 'position_fill_pending' | 'position_buy_unverified' | 'position_account_mismatch'; reason: string } | null {
+  positionExecutionIssue(
+    pos: ApyxPositionRecord,
+    options: { allowProvisionalHedge?: boolean; allowReorgUnwind?: boolean } = {},
+  ): { code: 'position_fill_pending' | 'position_buy_unverified' | 'position_account_mismatch'; reason: string } | null {
+    const account = this.accountIssue(pos);
+    if (options.allowProvisionalHedge && (pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged')) {
+      if (this.store.hasProvisionalBuyFill(pos)) {
+        return account ? { code: 'position_account_mismatch', reason: account } : null;
+      }
+    }
+    if (options.allowReorgUnwind && this.store.hasProvisionalReorgUnwind(pos)) {
+      return account ? { code: 'position_account_mismatch', reason: account } : null;
+    }
     const state = this.store.positionFillState(pos);
     if (state === 'pending') return { code: 'position_fill_pending', reason: '该仓位的 CoW 实际收付仍待最终链核实，请稍后重试' };
-    const account = this.accountIssue(pos);
     if (state === 'missing') return { code: 'position_buy_unverified', reason: ['缺少已核对实际收付的唯一原 CoW 买单', account].filter(Boolean).join('，') };
     return account ? { code: 'position_account_mismatch', reason: account } : null;
+  }
+
+  /** 构建本模块（cow）在指定 Binance accountKey 下的本地子账本快照（供共享 L205 协调器合并校验）。 */
+  readLocalSubLedger(targetAccountKey: string, positions = this.store.listActivePositions('live')): ApyxL205ParticipantLedger {
+    let ownNetShort = '0';
+    let hasUnknownBinding = false;
+    let hasAttention = false;
+    let ledgerError: string | null = null;
+    let activeOnAccount = false;
+
+    for (const pos of positions) {
+      if (!pos.binanceAccountKey) {
+        hasUnknownBinding = true;
+        continue;
+      }
+      if (pos.binanceAccountKey !== targetAccountKey) continue;
+      activeOnAccount = true;
+      if (pos.status === 'attention') hasAttention = true;
+      const net = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
+      if (cmp(net, '0') < 0) {
+        ledgerError = '本地 STRC 平空累计超过开空，须人工核对';
+      } else {
+        ownNetShort = add(ownNetShort, net);
+      }
+    }
+
+    const unsettledOrders: ApyxL205KnownOrder[] = [];
+    for (const h of this.store.listUnsettledHedges()) {
+      if (h.mode !== 'live') continue;
+      if (!h.binanceAccountKey) {
+        hasUnknownBinding = true;
+        continue;
+      }
+      if (h.binanceAccountKey !== targetAccountKey) continue;
+      activeOnAccount = true;
+      unsettledOrders.push({ clientOrderId: h.clientOrderId, remoteId: h.remoteId });
+    }
+
+    return {
+      hasUnknownBinding,
+      hasAttention,
+      ownNetShort,
+      ledgerError,
+      unsettledOrders,
+      inFlightCount: this.inflightCount,
+      activeOnAccount,
+    };
   }
 
   /** 在真实私有查询/下单前确定凭据所属 UID；配置内的账户名称不足以证明实际身份。 */
@@ -162,8 +254,88 @@ export class ApyxStrcHedger {
     return account;
   }
 
+  /** P1-13：检查极端负资金费率门禁（开新单/对冲决策用）。 */
+  checkFundingGate(): { ok: boolean; fundingAnnualized: number | null; reason: string | null } {
+    const funding = this.getFundingAnnualized?.() ?? null;
+    if (funding !== null && Number.isFinite(funding) && funding < APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED) {
+      return {
+        ok: false,
+        fundingAnnualized: funding,
+        reason: `Binance STRCUSDT 年化资金费率极端为负（${(funding * 100).toFixed(1)}% < ${(APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED * 100).toFixed(0)}%），暂停新开空仓`,
+      };
+    }
+    return { ok: true, fundingAnnualized: funding, reason: null };
+  }
+
+  /** P1-13：开空前校验 Binance 可用保证金、维持保证金率与 STRC 空仓强平距离（仅当连接器提供对应只读方法时执行）。 */
+  async checkOpenMarginPreflight(notionalUsd: number, signal: AbortSignal): Promise<{ ok: boolean; reason: string | null }> {
+    if (!this.binance || !this.binding) return { ok: false, reason: '未配置 Binance 执行账户' };
+    if (typeof this.binance.accountBalance === 'function') {
+      const bal = await this.binance.accountBalance(this.binding, { signal });
+      if (bal.venue !== 'binance' || bal.accountId !== this.binding.accountId) {
+        return { ok: false, reason: 'Binance 保证金快照账户身份与原绑定不一致' };
+      }
+      const available = bal.available !== null ? Number(bal.available) : (bal.usdt?.available != null ? Number(bal.usdt.available) : null);
+      const equity = Number(bal.equity);
+      const maintMargin = bal.maintMargin !== null ? Number(bal.maintMargin) : null;
+      if (available !== null && Number.isFinite(available) && notionalUsd > 0) {
+        const required = notionalUsd * MIN_AVAILABLE_MARGIN_RATIO;
+        if (available < required) {
+          return {
+            ok: false,
+            reason: `Binance 账户可用保证金（$${available.toFixed(1)}）低于本次 STRC 对冲安全门槛 $${required.toFixed(1)}（名义 $${notionalUsd.toFixed(0)}）`,
+          };
+        }
+      }
+      if (Number.isFinite(equity) && equity > 0 && maintMargin !== null && Number.isFinite(maintMargin)) {
+        const mmRatio = maintMargin / equity;
+        if (mmRatio >= MAX_MAINT_MARGIN_RATIO) {
+          return {
+            ok: false,
+            reason: `Binance 账户维持保证金率偏高（${(mmRatio * 100).toFixed(1)}% >= ${(MAX_MAINT_MARGIN_RATIO * 100).toFixed(0)}%），存在连环强平风险`,
+          };
+        }
+      }
+    }
+    if (typeof this.binance.nativePositions === 'function') {
+      const posSnap = await this.binance.nativePositions(this.binding, { symbols: [APYX_HEDGE_SYMBOL], signal });
+      if (posSnap.venue !== 'binance' || posSnap.accountId !== this.binding.accountId) {
+        return { ok: false, reason: 'Binance 持仓快照账户身份与原绑定不一致' };
+      }
+      for (const row of posSnap.positions) {
+        if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL || row.side !== 'short' || isZero(row.quantity)) continue;
+        const liq = row.liquidationPrice ? Number(row.liquidationPrice) : null;
+        const mark = row.markPrice ? Number(row.markPrice) : null;
+        if (liq !== null && mark !== null && Number.isFinite(liq) && Number.isFinite(mark) && liq > 0 && mark > 0) {
+          const distPct = ((liq - mark) / mark) * 100;
+          if (distPct < MIN_LIQUIDATION_DISTANCE_PCT) {
+            return {
+              ok: false,
+              reason: `Binance STRCUSDT 空仓强平距离仅 ${distPct.toFixed(1)}%（强平价 $${liq.toFixed(2)} vs 标记价 $${mark.toFixed(2)}），低于 ${MIN_LIQUIDATION_DISTANCE_PCT}% 安全线`,
+            };
+          }
+        }
+      }
+    }
+    return { ok: true, reason: null };
+  }
+
   netPositionIssue(account: AccountSnapshot, positions = this.store.listActivePositions('live')): string | null {
     const key = hedgeAccountKey(this.binding);
+    if (this.l205Coordinator && key) {
+      const check = this.l205Coordinator.evaluateAccountSnapshot({
+        engineId: 'cow',
+        accountKey: key,
+        snapshot: account,
+        allowOwnUnsettledOrders: true,
+        blockOnPeerUnsettled: false,
+        selfLedgerFallback: this.readLocalSubLedger(key, positions),
+      });
+      if (check.driftKind === 'external_long' || check.driftKind === 'external_short' || check.driftKind === 'adl_deficit' || check.driftKind === 'participant_issue') {
+        return check.reason;
+      }
+      return null;
+    }
     let local = '0';
     for (const pos of positions) {
       if (!pos.binanceAccountKey) return '仍有原 Binance 账户不明的持仓，无法核清净仓归属';
@@ -181,26 +353,100 @@ export class ApyxStrcHedger {
     return cmp(remote, local) === 0 ? null : `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`;
   }
 
-  private async verifyBeforeSend(positionId: string, role: ApyxHedgeRole, signal: AbortSignal): Promise<void> {
+  private async verifyBeforeSend(
+    positionId: string,
+    role: ApyxHedgeRole,
+    signal: AbortSignal,
+  ): Promise<{ adlDetected: boolean; adlDeficit: string; maxCloseableRemoteShort: string | null }> {
     const key = hedgeAccountKey(this.binding);
     const pending = this.store.listUnsettledHedges().filter(h => h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === key));
     if (pending.some(h => !h.binanceAccountKey || h.positionId !== positionId || role !== 'unwind' || h.role !== 'unwind')) {
       throw new Error('同账户还有未核清的 STRC 委托，无法确定可下单数量');
     }
     const account = await this.readBoundAccount(signal);
-    const issue = this.netPositionIssue(account);
-    if (issue) throw new Error(issue);
+    const targetPos = this.store.getPosition(positionId);
+    const thisPosNet = targetPos && targetPos.binanceAccountKey === key
+      ? (() => {
+        const n = sub(targetPos.hedgedStrcQty, targetPos.unwoundStrcQty);
+        return cmp(n, '0') > 0 ? n : '0';
+      })()
+      : '0';
+
+    if (this.l205Coordinator && key) {
+      const check = this.l205Coordinator.evaluateAccountSnapshot({
+        engineId: 'cow',
+        accountKey: key,
+        snapshot: account,
+        allowOwnUnsettledOrders: true,
+        allowedSelfOrders: pending.map(h => ({ clientOrderId: h.clientOrderId, remoteId: h.remoteId })),
+        blockOnPeerUnsettled: true,
+        allowAdlForUnwind: role === 'unwind',
+        selfLedgerFallback: this.readLocalSubLedger(key),
+      });
+      if (check.status !== 'ok') {
+        throw new Error(check.reason ?? '共享 L205 子账本核验未通过');
+      }
+      if (check.driftKind === 'adl_deficit') {
+        // 多仓安全红线：绝不得占用其他活跃仓位（含兄弟引擎）的对冲空仓！仅可平清超出 otherOwnNet 的那部分远端空仓
+        const otherOwnNet = cmp(check.totalOwnNetShort, thisPosNet) > 0 ? sub(check.totalOwnNetShort, thisPosNet) : '0';
+        if (cmp(check.remoteShort, otherOwnNet) <= 0) {
+          throw new Error(
+            `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${check.remoteShort}）与本模块账本（${check.totalOwnNetShort}）不一致，剩余空仓须保留给其他活跃仓位（${otherOwnNet}），禁止占用他仓平空`,
+          );
+        }
+        const safeCloseable = sub(check.remoteShort, otherOwnNet);
+        const msg = check.reason ?? `检测到 Binance STRCUSDT 空仓 ADL 漂移（少 ${check.adlDeficit}）`;
+        this.log(msg);
+        this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${safeCloseable}, 应平量) 平清剩余裸空`);
+        return { adlDetected: true, adlDeficit: check.adlDeficit, maxCloseableRemoteShort: safeCloseable };
+      }
+      return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: check.remoteShort };
+    }
+
+    // 独立无 coordinator 兜底路径（同样支持 ADL 检测与 reduceOnly 非死锁结清，同时严守多仓隔离不占用他仓空仓）
+    let local = '0';
+    for (const pos of this.store.listActivePositions('live')) {
+      if (!pos.binanceAccountKey) throw new Error('仍有原 Binance 账户不明的持仓，无法核清净仓归属');
+      if (pos.binanceAccountKey !== key) continue;
+      const net = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
+      if (cmp(net, '0') < 0) throw new Error('本地 STRC 平空累计超过开空，须人工核对');
+      local = add(local, net);
+    }
+    let remote = '0';
+    for (const row of account.positions) {
+      if (row.symbol !== APYX_HEDGE_SYMBOL) continue;
+      if (row.side === 'long' && !isZero(row.quantity)) throw new Error(`Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`);
+      if (row.side === 'short') remote = add(remote, row.quantity);
+    }
     if (account.openOrders.some(o => o.symbol === APYX_HEDGE_SYMBOL && !pending.some(h =>
       o.clientOrderId === h.clientOrderId && (h.remoteId === null || h.remoteId === o.remoteId)))) {
       throw new Error('原 Binance 账户存在无法归属的 STRC 挂单，须人工核对');
     }
+    const diff = cmp(remote, local);
+    if (diff > 0) {
+      throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`);
+    }
+    if (diff < 0) {
+      const deficit = sub(local, remote);
+      const otherOwnNet = cmp(local, thisPosNet) > 0 ? sub(local, thisPosNet) : '0';
+      if (role !== 'unwind' || cmp(remote, otherOwnNet) <= 0) {
+        throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`);
+      }
+      const safeCloseable = sub(remote, otherOwnNet);
+      const msg = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）低于本模块账本（${local}）少 ${deficit}（疑似 ADL 减仓或外部平仓）`;
+      this.log(msg);
+      this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${safeCloseable}, 应平量) 平清剩余裸空`);
+      return { adlDetected: true, adlDeficit: deficit, maxCloseableRemoteShort: safeCloseable };
+    }
+    return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: remote };
   }
 
-  private unwindGap(pos: ApyxPositionRecord, manual: boolean): UnwindGap {
+  private unwindGap(pos: ApyxPositionRecord, manual: boolean, provisionalSoldApxRaw = 0n): UnwindGap {
     const hedged = units(pos.hedgedStrcQty);
     const total = BigInt(pos.apxQtyRaw);
-    const sold = BigInt(pos.apxSoldRaw);
-    const fullClose = manual || isPositionApxCleared(pos);
+    const rawSold = BigInt(pos.apxSoldRaw) + provisionalSoldApxRaw;
+    const sold = rawSold > total ? total : rawSold;
+    const fullClose = manual || sold >= total || (total > 0n && sold * 1000n >= total * 995n);
     const denominator = fullClose ? 1n : total;
     const targetNumerator = fullClose ? hedged : hedged * sold;
     let reserved = 0n;
@@ -246,9 +492,18 @@ export class ApyxStrcHedger {
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     this.queueVersion++;
+    const key = hedgeAccountKey(this.binding);
     const run = async (): Promise<T> => {
       this.inflightCount++;
-      try { return await fn(); } finally { this.inflightCount--; this.queueVersion++; }
+      try {
+        if (this.l205Coordinator && key) {
+          return await this.l205Coordinator.enqueueHedge(key, 'cow', fn);
+        }
+        return await fn();
+      } finally {
+        this.inflightCount--;
+        this.queueVersion++;
+      }
     };
     const next = this.queueTail.then(run, run);
     this.queueTail = next.catch(() => undefined);
@@ -340,14 +595,31 @@ export class ApyxStrcHedger {
     return { ok: true, qty, notionalUsd: targetNotionalUsd, reason: null };
   }
 
-  /** 对冲某个新成交或补增的 apxUSD 持仓（开空 STRCUSDT）。 */
-  hedgePosition(positionId: string, config: ApyxExecConfig, signal: AbortSignal): Promise<ApyxHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'hedge', config, signal }));
+  /** 对冲某个新成交或补增的 apxUSD 持仓（开空 STRCUSDT，支持红线 #2 2确认快轨预对冲）。 */
+  hedgePosition(positionId: string, config: ApyxExecConfig, signal: AbortSignal, options: { provisional?: boolean } = {}): Promise<ApyxHedgeOutcome> {
+    return this.enqueue(() => this.runLeg({ positionId, role: 'hedge', config, signal, allowProvisionalHedge: options.provisional === true }));
   }
 
-  /** 平清对应比例或全部的 STRCUSDT 空单（reduceOnly 买平，独立 5 轮减险通道 L084）。 */
-  unwindShort(positionId: string, config: ApyxExecConfig, signal: AbortSignal, manualClose = false): Promise<ApyxHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', config, signal, manualClose }));
+  /** 平清对应比例或全部的 STRCUSDT 空单（reduceOnly 买平，独立 5 轮减险通道 L084；支持非紧急 BBO GTX Maker 与 ADL 非死锁截断）。 */
+  unwindShort(
+    positionId: string,
+    config: ApyxExecConfig,
+    signal: AbortSignal,
+    manualCloseOrOpts: boolean | ApyxUnwindOptions = false,
+  ): Promise<ApyxHedgeOutcome> {
+    const opts: ApyxUnwindOptions = typeof manualCloseOrOpts === 'boolean'
+      ? { manualClose: manualCloseOrOpts }
+      : manualCloseOrOpts;
+    return this.enqueue(() => this.runLeg({
+      positionId,
+      role: 'unwind',
+      config,
+      signal,
+      manualClose: opts.manualClose === true,
+      preferMaker: opts.preferMaker === true,
+      provisionalSoldApxRaw: opts.provisionalSoldApxRaw ?? 0n,
+      reorgUnwind: opts.reorgUnwind === true,
+    }));
   }
 
   /** 冷启动或故障恢复：核查全部处于 inflight / unknown 的 Binance 委托（L039 / L091 / L092 / L093）。 */
@@ -383,7 +655,7 @@ export class ApyxStrcHedger {
           quantity: hedge.qty,
           type: hedge.orderType === 'MARKET' ? 'market' : 'limit',
           limitPrice: hedge.limitPrice,
-          timeInForce: 'ioc',
+          timeInForce: hedge.orderType === 'LIMIT_GTX' ? 'gtx' : 'ioc',
           reduceOnly: hedge.reduceOnly,
         };
         const res = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true, hedge.remoteId !== null);
@@ -400,18 +672,77 @@ export class ApyxStrcHedger {
     });
   }
 
+  /** S5：大额对冲（>$10k）按 L5/L20 深度拆 3–5 切片，降低对较薄 STRCUSDT 盘口的扫单冲击。 */
+  private async computeSlicePlan(
+    desiredQty: string,
+    side: 'buy' | 'sell',
+    refPrice: string,
+    rules: ApyxStrcRulesView,
+    signal: AbortSignal,
+  ): Promise<{ sliceCount: number; sliceQty: string }> {
+    const notionalUsd = Number(desiredQty) * Number(refPrice);
+    if (!Number.isFinite(notionalUsd) || notionalUsd <= LARGE_HEDGE_SLICE_NOTIONAL_USD) {
+      return { sliceCount: 1, sliceQty: desiredQty };
+    }
+    const desiredUnits = units(desiredQty);
+    const minUnits = units(rules.minQty);
+    if (minUnits <= 0n || desiredUnits < minUnits * 3n) {
+      return { sliceCount: 1, sliceQty: desiredQty };
+    }
+    let targetSlices = notionalUsd > 60_000 ? 5 : (notionalUsd > 25_000 ? 4 : 3);
+    if (this.fetchDepth && !signal.aborted) {
+      try {
+        const depth = await this.fetchDepth(APYX_HEDGE_SYMBOL, 20, signal);
+        if (depth) {
+          const levels = (side === 'buy' ? depth.asks : depth.bids).slice(0, 5);
+          let l5Qty = 0n;
+          for (const lvl of levels) {
+            try { l5Qty += units(lvl[1]); } catch { /* ignore bad level */ }
+          }
+          if (l5Qty > 0n) {
+            const safeSlice = (l5Qty * 6n) / 10n;
+            if (safeSlice >= minUnits && safeSlice < desiredUnits) {
+              const needed = Number((desiredUnits + safeSlice - 1n) / safeSlice);
+              targetSlices = Math.max(3, Math.min(5, needed));
+            }
+          }
+        }
+      } catch { /* fallback to notional-based 3..5 slices */ }
+    }
+    const maxFeasible = Number(desiredUnits / minUnits);
+    const sliceCount = Math.max(1, Math.min(targetSlices, maxFeasible, 5));
+    if (sliceCount <= 1) return { sliceCount: 1, sliceQty: desiredQty };
+    const perSlice = floorToStep(fromUnits(desiredUnits / BigInt(sliceCount)), rules.qtyStep);
+    if (isZero(perSlice) || cmp(perSlice, rules.minQty) < 0) {
+      return { sliceCount: 1, sliceQty: desiredQty };
+    }
+    return { sliceCount, sliceQty: perSlice };
+  }
+
   private async runLeg(params: {
     positionId: string;
     role: ApyxHedgeRole;
     config: ApyxExecConfig;
     signal: AbortSignal;
     manualClose?: boolean;
+    preferMaker?: boolean;
+    allowProvisionalHedge?: boolean;
+    provisionalSoldApxRaw?: bigint;
+    reorgUnwind?: boolean;
   }): Promise<ApyxHedgeOutcome> {
     const { positionId, role, config, signal } = params;
+    const provisionalSoldApxRaw = params.provisionalSoldApxRaw ?? 0n;
     const canSend = (pos: ApyxPositionRecord | null): pos is ApyxPositionRecord =>
-      pos !== null && (role === 'hedge' ? pos.status === 'hedging'
-        : pos.status === 'hedged' || pos.status === 'unwinding' || (pos.status === 'attention' && params.manualClose === true));
+      pos !== null && (role === 'hedge'
+        ? (pos.status === 'hedging' || (params.allowProvisionalHedge === true && pos.status === 'provisional_hedging'))
+        : (pos.status === 'hedged'
+          || pos.status === 'unwinding'
+          || (pos.status === 'attention' && params.manualClose === true)
+          || ((pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged') && params.reorgUnwind === true)));
     const blocked = '持仓状态已变化，请核对成交与 STRC 对冲';
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
+    }
     let pos = this.store.positionForExecution(positionId);
     if (!canSend(pos)) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: blocked };
@@ -420,11 +751,20 @@ export class ApyxStrcHedger {
     const side: 'buy' | 'sell' = role === 'hedge' ? 'sell' : 'buy';
     const reduceOnly = role === 'unwind';
 
-    const evidence = this.positionExecutionIssue(pos);
+    const evidence = this.positionExecutionIssue(pos, {
+      allowProvisionalHedge: params.allowProvisionalHedge === true,
+      allowReorgUnwind: params.reorgUnwind === true,
+    });
     if (evidence?.code === 'position_fill_pending') return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: evidence.reason };
     const issue = evidence?.reason ?? (role === 'hedge' && this.store.listUnsettledHedges().some(h => h.positionId === positionId)
       ? '持仓仍有在途 STRC 委托，须先核清原单再续对冲' : null);
-    if (issue || (pos.mode === 'live' && reduceOnly && !params.manualClose && !this.store.hasConfirmedSellTotal(pos))) {
+    const sellTotalOk = !reduceOnly
+      || pos.mode !== 'live'
+      || params.manualClose === true
+      || params.reorgUnwind === true
+      || (this.store.hasConfirmedSellTotal(pos)
+        && (provisionalSoldApxRaw === 0n || provisionalSoldApxRaw <= this.store.provisionalSoldApxRawForPosition(pos)));
+    if (issue || !sellTotalOk) {
       const reason = issue ?? '累计已卖 apxUSD 与原钱包的已认领卖单不一致，须人工核对';
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
@@ -433,7 +773,7 @@ export class ApyxStrcHedger {
     let gap: UnwindGap | null = null;
     if (reduceOnly) {
       try {
-        gap = this.unwindGap(pos, params.manualClose === true);
+        gap = this.unwindGap(pos, params.manualClose === true || params.reorgUnwind === true, provisionalSoldApxRaw);
       } catch (error) {
         const reason = sanitizeExecError(error);
         this.escalateAttention(positionId, reason);
@@ -514,6 +854,9 @@ export class ApyxStrcHedger {
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
     }
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
+    }
 
     let desiredQty = '0';
     if (gap) {
@@ -534,6 +877,9 @@ export class ApyxStrcHedger {
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: reason };
     }
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: null };
+    }
 
     pos = this.store.getPosition(positionId);
     if (!canSend(pos)) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: blocked };
@@ -549,8 +895,8 @@ export class ApyxStrcHedger {
       if (updatedTarget !== pos.targetStrcQty) {
         this.store.updatePosition({ ...pos, targetStrcQty: updatedTarget, updatedAt: this.now() });
       }
-      const gap = sub(updatedTarget, pos.hedgedStrcQty);
-      desiredQty = cmp(gap, '0') > 0 ? floorToStep(gap, rules.qtyStep) : '0';
+      const hedgeGap = sub(updatedTarget, pos.hedgedStrcQty);
+      desiredQty = cmp(hedgeGap, '0') > 0 ? floorToStep(hedgeGap, rules.qtyStep) : '0';
       if (isZero(desiredQty) || cmp(desiredQty, rules.minQty) < 0) {
         if (isZero(pos.hedgedStrcQty)) {
           const reason = `折算 STRCUSDT 对冲量（${desiredQty}）低于最小下单量 ${rules.minQty}，仓位完全未对冲，已转人工核对并停机`;
@@ -558,6 +904,26 @@ export class ApyxStrcHedger {
           return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: reason };
         }
         return { ok: true, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: null };
+      }
+
+      // P1-13：开空前校验可用保证金与强平距离，防 -2019 拒单留裸多
+      try {
+        const marginCheck = await this.checkOpenMarginPreflight(Number(desiredQty) * Number(book.bid), signal);
+        if (signal.aborted) {
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: null };
+        }
+        if (!marginCheck.ok) {
+          const reason = marginCheck.reason ?? 'Binance 可用保证金或强平距离未通过预检';
+          this.escalateAttention(positionId, reason);
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: reason };
+        }
+      } catch (error) {
+        if (signal.aborted) {
+          return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: null };
+        }
+        const reason = `Binance 保证金预检失败：${sanitizeExecError(error)}`;
+        this.escalateAttention(positionId, reason);
+        return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: reason };
       }
     }
 
@@ -567,6 +933,8 @@ export class ApyxStrcHedger {
     let totalAvg: string | null = null;
     let totalValue = 0n;
     let lastError: string | null = null;
+    let adlDetected = false;
+    let adlDeficit = '0';
 
     // 每次尝试使用新的 clientOrderId。只计该委托最后已落账的累计回报，含查证中断时的部分成交。
     const countOrder = (order: ApyxHedgeRecord) => {
@@ -575,131 +943,476 @@ export class ApyxStrcHedger {
       totalFilled = add(totalFilled, order.filledQty);
       const qty = units(totalFilled);
       totalAvg = fromUnits((totalValue + qty / 2n) / qty);
-      remaining = floorToStep(sub(desiredQty, totalFilled), rules.qtyStep);
+      const nextRem = sub(desiredQty, totalFilled);
+      remaining = cmp(nextRem, '0') > 0 ? floorToStep(nextRem, rules.qtyStep) : '0';
     };
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const applyAdlCap = (maxRemoteShort: string | null): void => {
+      if (!reduceOnly || maxRemoteShort === null) return;
+      const cap = floorToStep(maxRemoteShort, rules.qtyStep);
+      if (cmp(cap, remaining) < 0) {
+        desiredQty = add(totalFilled, cap);
+        remaining = cap;
+      }
+    };
+
+    // S5：非紧急平空优先尝试 2.5s BBO GTX Maker（降低双向 Taker 手续费），未全成再转常规 IOC/MARKET
+    if (
+      reduceOnly
+      && params.preferMaker === true
+      && !params.manualClose
+      && !params.reorgUnwind
+      && this.binance.capabilities.postOnly === true
+      && !isZero(remaining)
+      && cmp(remaining, rules.minQty) >= 0
+    ) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+      }
+      const gtxLimit = book.bid;
+      let gtxSendQty = floorToStep(min(remaining, rules.maxQty), rules.qtyStep);
+      let gtxAllowed = true;
+      try {
+        const pre = await this.verifyBeforeSend(positionId, role, signal);
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
+        if (pre.adlDetected) {
+          adlDetected = true;
+          adlDeficit = pre.adlDeficit;
+          applyAdlCap(pre.maxCloseableRemoteShort);
+          gtxSendQty = floorToStep(min(remaining, rules.maxQty), rules.qtyStep);
+        }
+      } catch (err) {
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
+        lastError = sanitizeExecError(err);
+        gtxAllowed = false;
+      }
+      if (gtxAllowed && !isZero(gtxSendQty) && cmp(gtxSendQty, rules.minQty) >= 0) {
+        const clientOrderId = makeClientOrderId(role, 0);
+        const gtxReq: OrderRequest = {
+          clientOrderId,
+          symbol: APYX_HEDGE_SYMBOL,
+          side,
+          positionSide: 'short',
+          quantity: gtxSendQty,
+          type: 'limit',
+          limitPrice: gtxLimit,
+          timeInForce: 'gtx',
+          reduceOnly: true,
+        };
+        const gtxRec: ApyxHedgeRecord = {
+          clientOrderId,
+          binanceAccountKey: pos.binanceAccountKey,
+          positionId,
+          mode: 'live',
+          role,
+          attempt: 0,
+          symbol: APYX_HEDGE_SYMBOL,
+          side,
+          positionSide: 'short',
+          reduceOnly: true,
+          orderType: 'LIMIT_GTX',
+          limitPrice: gtxLimit,
+          qty: gtxSendQty,
+          filledQty: '0',
+          avgPrice: null,
+          feeUsd: null,
+          status: 'inflight',
+          remoteId: null,
+          sentAt: this.now(),
+          ackAt: null,
+          error: null,
+        };
+        let persisted = false;
+        let gtxReport: OrderReport | null = null;
+        let gtxErr: unknown = null;
+        try {
+          gtxReport = await this.binance.place(this.binding, gtxReq, {
+            signal,
+            expectedAssetClass: 'equity',
+            beforeSend: () => {
+              const current = this.store.getPosition(positionId);
+              if (!canSend(current) || current.binanceAccountKey !== gtxRec.binanceAccountKey) throw new Error(blocked);
+              const execIssue = this.positionExecutionIssue(current, {
+                allowProvisionalHedge: params.allowProvisionalHedge === true,
+                allowReorgUnwind: params.reorgUnwind === true,
+              });
+              if (execIssue) throw new Error(execIssue.reason);
+              gtxRec.sentAt = this.now();
+              this.store.tx(() => {
+                if (persisted) this.store.upsertHedgeInflight(gtxRec);
+                else this.store.insertHedge(gtxRec);
+              });
+              persisted = true;
+            },
+          });
+        } catch (error) {
+          gtxErr = error;
+        }
+        if (gtxReport !== null) {
+          const ackAt = this.now();
+          const filled = gtxReport.filledQuantity;
+          const avg = gtxReport.averagePrice;
+          const feeUsd = !isZero(filled) && avg ? estimatedStrcFeeUsd(mul(filled, avg)) : null;
+          if (gtxReport.terminal) {
+            const st: ApyxHedgeRecord['status'] = gtxReport.status === 'filled' ? 'filled'
+              : !isZero(filled) ? 'partial' : gtxReport.status === 'rejected' ? 'rejected' : 'canceled';
+            const saved = this.store.saveHedgeAndAccruePosition({
+              ...gtxRec, filledQty: filled, avgPrice: avg, feeUsd, status: st, remoteId: gtxReport.remoteId, ackAt, error: null,
+            }, ackAt);
+            countOrder(saved.hedge);
+          } else {
+            const resting = this.store.saveHedgeAndAccruePosition({
+              ...gtxRec, filledQty: filled, avgPrice: avg, feeUsd, status: 'unknown', remoteId: gtxReport.remoteId, ackAt, error: 'GTX Maker 挂单等待中',
+            }, ackAt).hedge;
+            await this.sleep(GTX_MAKER_WAIT_MS, signal);
+            // P1-4（L084/P1-8）：即使等待期 signal 已中止，仍用独立 3s 未中止控制器尽责撤销静置 LIMIT_GTX 挂单，防残留挂单触发 L205/停机
+            let canceledTerminal: OrderReport | null = null;
+            const cancelCtrl = new AbortController();
+            const cancelTimer = setTimeout(() => cancelCtrl.abort(new DOMException('GTX Maker 撤单超时', 'TimeoutError')), 3_000);
+            cancelTimer.unref?.();
+            try {
+              canceledTerminal = await this.binance.cancel(this.binding, gtxReq, {
+                signal: cancelCtrl.signal,
+                remoteId: resting.remoteId,
+                expectedAssetClass: 'equity',
+                beforeSend: () => {},
+              });
+            } catch { /* fall through to reconcile */ } finally {
+              clearTimeout(cancelTimer);
+            }
+            if (canceledTerminal?.terminal) {
+              const cAt = this.now();
+              const cFilled = canceledTerminal.filledQuantity;
+              const cAvg = canceledTerminal.averagePrice ?? resting.avgPrice;
+              const cFee = !isZero(cFilled) && cAvg ? estimatedStrcFeeUsd(mul(cFilled, cAvg)) : resting.feeUsd;
+              const st: ApyxHedgeRecord['status'] = canceledTerminal.status === 'filled' ? 'filled'
+                : !isZero(cFilled) ? 'partial' : 'canceled';
+              const saved = this.store.saveHedgeAndAccruePosition({
+                ...resting, filledQty: cFilled, avgPrice: cAvg, feeUsd: cFee, status: st, remoteId: canceledTerminal.remoteId, ackAt: cAt, error: null,
+              }, cAt);
+              countOrder(saved.hedge);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+            } else {
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+              const recov = await this.reconcileUnknownHedge(resting, gtxReq, positionId, signal, false, true);
+              countOrder(recov.hedge);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+              if (!recov.settled) {
+                const reason = recov.reason ?? `Binance GTX Maker 平空单 ${clientOrderId} 撤单查证未结清`;
+                this.escalateAttention(positionId, reason);
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+              }
+            }
+          }
+        } else if (gtxErr !== null) {
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
+          if (persisted) {
+            if (gtxErr instanceof VenueError && (gtxErr.kind === 'rejected' || gtxErr.kind === 'not-sent')) {
+              this.store.updateHedge({ ...gtxRec, status: 'rejected', ackAt: this.now(), error: sanitizeExecError(gtxErr) });
+            } else {
+              const unknownRec: ApyxHedgeRecord = { ...gtxRec, status: 'unknown', ackAt: this.now(), error: sanitizeExecError(gtxErr) };
+              this.store.updateHedge(unknownRec);
+              const recov = await this.reconcileUnknownHedge(unknownRec, gtxReq, positionId, signal, false, false);
+              countOrder(recov.hedge);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+              if (!recov.settled) {
+                const reason = recov.reason ?? `Binance GTX 平空单 ${clientOrderId} 结果未知且查证未结清`;
+                this.escalateAttention(positionId, reason);
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // S5 + P0-1：大额对冲（>$10k）采用外层切片循环 + 内层单片 1..maxAttempts 重试循环，每片独立按 LIMIT_IOC -> 兜底递进且单片超限即终止
+    const initialRefPrice = side === 'buy' ? book.ask : book.bid;
+    const slicePlan = await this.computeSlicePlan(remaining, side, initialRefPrice, rules, signal);
+    if (signal.aborted) {
+      return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+    }
+    let orderAttemptSeq = 0;
+
+    for (let sliceIndex = 0; sliceIndex < slicePlan.sliceCount; sliceIndex++) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+      }
       if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) break;
 
-      if (attempt > 1) {
-        try {
-          book = await this.readBook(signal, config.maxStrcStaleSec * 1000);
-        } catch (error) {
-          lastError = `重读 Binance STRCUSDT 盘口失败：${sanitizeExecError(error)}`;
-          if (attempt < maxAttempts) await this.sleep(500, signal);
-          continue;
+      const isLastSlice = sliceIndex >= slicePlan.sliceCount - 1;
+      let sliceBudgetLeft = slicePlan.sliceCount > 1 && !isLastSlice
+        ? min(remaining, slicePlan.sliceQty)
+        : remaining;
+      let sliceCompleted = false;
+
+      const advanceSliceProgress = (filledQty: string, priceRef: string): boolean => {
+        if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) return true;
+        if (slicePlan.sliceCount > 1 && !isLastSlice && !isZero(filledQty)) {
+          const nextSliceRem = sub(sliceBudgetLeft, filledQty);
+          sliceBudgetLeft = cmp(nextSliceRem, '0') > 0 ? nextSliceRem : '0';
+          if (cmp(sliceBudgetLeft, rules.minQty) < 0) return true;
+          // #62 P1：非尾片部分成交后，若本片残余名义低于 Binance minNotional，直接滚入后续切片（不浪费重试也不误中止整单）
+          if (!reduceOnly && cmp(mul(sliceBudgetLeft, priceRef), rules.minNotional) < 0) return true;
         }
-      }
+        return false;
+      };
 
-      const refPrice = side === 'buy' ? book.ask : book.bid;
-      const useMarket = role === 'hedge'
-        ? attempt === MAX_HEDGE_ATTEMPTS
-        : attempt >= 4;
-
-      const capQty = useMarket ? rules.maxMarketQty : rules.maxQty;
-      const sendQty = floorToStep(min(remaining, capQty), rules.qtyStep);
-      if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) break;
-
-      if (!reduceOnly && cmp(mul(sendQty, refPrice), rules.minNotional) < 0) {
-        lastError = `剩余对冲名义低于 Binance 最小下单额 ${rules.minNotional}`;
-        break;
-      }
-
-      if (useMarket) {
-        if (!config.hedgeMarketFallback && role === 'hedge') {
-          lastError = '两轮 IOC 对冲未全成，且已关闭市价兜底';
+      for (let sliceAttempt = 1; sliceAttempt <= maxAttempts; sliceAttempt++) {
+        // P1-8：循环顶部优先检查 signal.aborted，严禁把取消/超时误标 attention 并停机
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
+        if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) {
+          sliceCompleted = true;
           break;
         }
-        const spreadLimit = role === 'unwind' ? Math.max(config.hedgeMaxSpreadBps * 2, 250) : config.hedgeMaxSpreadBps;
-        if (book.spreadBps >= spreadLimit) {
-          lastError = `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
-          if (attempt < maxAttempts) await this.sleep(800, signal);
-          continue;
+        const sliceTarget = slicePlan.sliceCount > 1 && !isLastSlice
+          ? min(remaining, sliceBudgetLeft)
+          : remaining;
+        if (isZero(sliceTarget) || cmp(sliceTarget, rules.minQty) < 0) {
+          sliceCompleted = true;
+          break;
         }
-      }
 
-      const slipBps = attempt === 1
-        ? config.hedgeSlip1Bps
-        : attempt === 2
-          ? config.hedgeSlip2Bps
-          : Math.min(500, config.hedgeSlip2Bps * 2);
-      const limitPrice = useMarket
-        ? null
-        : priceAtOffsetBps(refPrice, side === 'buy' ? slipBps : -slipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
-      const clientOrderId = makeClientOrderId(role, attempt);
-      const orderReq: OrderRequest = {
-        clientOrderId,
-        symbol: APYX_HEDGE_SYMBOL,
-        side,
-        positionSide: 'short',
-        quantity: sendQty,
-        type: useMarket ? 'market' : 'limit',
-        limitPrice,
-        timeInForce: 'ioc',
-        reduceOnly,
-      };
-
-      const rec: ApyxHedgeRecord = {
-        clientOrderId,
-        binanceAccountKey: pos.binanceAccountKey,
-        positionId,
-        mode: 'live',
-        role,
-        attempt,
-        symbol: APYX_HEDGE_SYMBOL,
-        side,
-        positionSide: 'short',
-        reduceOnly,
-        orderType: useMarket ? 'MARKET' : 'LIMIT_IOC',
-        limitPrice,
-        qty: sendQty,
-        filledQty: '0',
-        avgPrice: null,
-        feeUsd: null,
-        status: 'inflight',
-        remoteId: null,
-        sentAt: this.now(),
-        ackAt: null,
-        error: null,
-      };
-
-      let persisted = false;
-      let report: OrderReport | null = null;
-      let placeError: unknown = null;
-      try {
-        // L095 / L212：在 beforeSend 同步刷新 sentAt 并幂等落盘 inflight（兼容 Binance -1021 校时重试）
-        await this.verifyBeforeSend(positionId, role, signal);
-        report = await this.binance.place(this.binding, orderReq, {
-          signal,
-          expectedAssetClass: 'equity',
-          beforeSend: () => {
-            const current = this.store.getPosition(positionId);
-            if (!canSend(current) || current.binanceAccountKey !== rec.binanceAccountKey) throw new Error(blocked);
-            const issue = this.positionExecutionIssue(current);
-            if (issue) throw new Error(issue.reason);
-            rec.sentAt = this.now();
-            this.store.tx(() => {
-              if (persisted) this.store.upsertHedgeInflight(rec);
-              else this.store.insertHedge(rec);
-            });
-            persisted = true;
-          },
-        });
-      } catch (error) {
-        if (!persisted && !canSend(this.store.getPosition(positionId))) {
-          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
+        orderAttemptSeq++;
+        if (orderAttemptSeq > 1) {
+          try {
+            book = await this.readBook(signal, config.maxStrcStaleSec * 1000);
+          } catch (error) {
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            lastError = `重读 Binance STRCUSDT 盘口失败：${sanitizeExecError(error)}`;
+            if (sliceAttempt < maxAttempts) {
+              await this.sleep(500, signal);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+            }
+            continue;
+          }
         }
-        placeError = error;
-      }
 
-      if (report !== null) {
-        const ackAt = this.now();
-        const filled = report.filledQuantity;
-        const avg = report.averagePrice;
-        const feeUsd = !isZero(filled) && avg ? estimatedStrcFeeUsd(mul(filled, avg)) : null;
+        const refPrice = side === 'buy' ? book.ask : book.bid;
+        const useMarket = role === 'hedge'
+          ? sliceAttempt === MAX_HEDGE_ATTEMPTS
+          : sliceAttempt >= 4;
 
-        // 严禁将非终态回执（NEW / PARTIALLY_FILLED）误判为 canceled 立即重发，必须转查证直至终态
-        if (!report.terminal) {
+        const capQty = useMarket ? rules.maxMarketQty : rules.maxQty;
+        let sendQty = floorToStep(min(sliceTarget, capQty), rules.qtyStep);
+        if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) {
+          sliceCompleted = true;
+          break;
+        }
+
+        if (!reduceOnly && cmp(mul(sendQty, refPrice), rules.minNotional) < 0) {
+          // #62 P1 兜底：若非尾片单次残余名义低于 minNotional 但总剩余仍 >= minNotional，滚入后续切片继续完成，绝不误中断整单
+          if (!isLastSlice && cmp(mul(remaining, refPrice), rules.minNotional) >= 0) {
+            sliceCompleted = true;
+            break;
+          }
+          lastError = `剩余对冲名义低于 Binance 最小下单额 ${rules.minNotional}`;
+          break;
+        }
+
+        if (useMarket) {
+          if (!config.hedgeMarketFallback && role === 'hedge') {
+            lastError = '两轮 IOC 对冲未全成，且已关闭市价兜底';
+            break;
+          }
+          // P1-13 (L084)：减险 reduceOnly 终轮放宽宽点差（>=250 bps）限制，防止宽点差永久锁死裸空
+          const isFinalUnwindRound = role === 'unwind' && sliceAttempt === MAX_UNWIND_ATTEMPTS;
+          const spreadLimit = isFinalUnwindRound
+            ? FINAL_UNWIND_SANITY_SPREAD_BPS
+            : (role === 'unwind' ? Math.max(config.hedgeMaxSpreadBps * 2, 250) : config.hedgeMaxSpreadBps);
+          if (isFinalUnwindRound && book.spreadBps >= Math.max(config.hedgeMaxSpreadBps * 2, 250)) {
+            this.log(`减险 reduceOnly 终轮放宽宽点差限制（当前 ${book.spreadBps.toFixed(1)} bps），执行市价平清剩余裸空`);
+          }
+          if (book.spreadBps >= spreadLimit) {
+            lastError = `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
+            if (sliceAttempt < maxAttempts) {
+              await this.sleep(800, signal);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+            }
+            continue;
+          }
+        }
+
+        let preVerify: { adlDetected: boolean; adlDeficit: string; maxCloseableRemoteShort: string | null };
+        try {
+          preVerify = await this.verifyBeforeSend(positionId, role, signal);
+        } catch (error) {
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
+          if (!canSend(this.store.getPosition(positionId))) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
+          }
+          const reason = `对冲单未发出即中止：${sanitizeExecError(error)}`;
+          this.escalateAttention(positionId, reason);
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+        }
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
+        if (preVerify.adlDetected) {
+          adlDetected = true;
+          adlDeficit = preVerify.adlDeficit;
+          applyAdlCap(preVerify.maxCloseableRemoteShort);
+          const cappedTarget = slicePlan.sliceCount > 1 && !isLastSlice
+            ? min(remaining, sliceBudgetLeft)
+            : remaining;
+          sendQty = floorToStep(min(cappedTarget, capQty), rules.qtyStep);
+          if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) {
+            sliceCompleted = isZero(remaining) || cmp(remaining, rules.minQty) < 0;
+            break;
+          }
+        }
+
+        const slipBps = sliceAttempt === 1
+          ? config.hedgeSlip1Bps
+          : sliceAttempt === 2
+            ? config.hedgeSlip2Bps
+            : Math.min(500, config.hedgeSlip2Bps * 2);
+        const limitPrice = useMarket
+          ? null
+          : priceAtOffsetBps(refPrice, side === 'buy' ? slipBps : -slipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
+        const clientOrderId = makeClientOrderId(role, orderAttemptSeq);
+        const orderReq: OrderRequest = {
+          clientOrderId,
+          symbol: APYX_HEDGE_SYMBOL,
+          side,
+          positionSide: 'short',
+          quantity: sendQty,
+          type: useMarket ? 'market' : 'limit',
+          limitPrice,
+          timeInForce: 'ioc',
+          reduceOnly,
+        };
+
+        const rec: ApyxHedgeRecord = {
+          clientOrderId,
+          binanceAccountKey: pos.binanceAccountKey,
+          positionId,
+          mode: 'live',
+          role,
+          attempt: orderAttemptSeq,
+          symbol: APYX_HEDGE_SYMBOL,
+          side,
+          positionSide: 'short',
+          reduceOnly,
+          orderType: useMarket ? 'MARKET' : 'LIMIT_IOC',
+          limitPrice,
+          qty: sendQty,
+          filledQty: '0',
+          avgPrice: null,
+          feeUsd: null,
+          status: 'inflight',
+          remoteId: null,
+          sentAt: this.now(),
+          ackAt: null,
+          error: null,
+        };
+
+        let persisted = false;
+        let report: OrderReport | null = null;
+        let placeError: unknown = null;
+        try {
+          // L095 / L212：在 beforeSend 同步刷新 sentAt 并幂等落盘 inflight（兼容 Binance -1021 校时重试）
+          report = await this.binance.place(this.binding, orderReq, {
+            signal,
+            expectedAssetClass: 'equity',
+            beforeSend: () => {
+              const current = this.store.getPosition(positionId);
+              if (!canSend(current) || current.binanceAccountKey !== rec.binanceAccountKey) throw new Error(blocked);
+              const execIssue = this.positionExecutionIssue(current, {
+                allowProvisionalHedge: params.allowProvisionalHedge === true,
+                allowReorgUnwind: params.reorgUnwind === true,
+              });
+              if (execIssue) throw new Error(execIssue.reason);
+              rec.sentAt = this.now();
+              this.store.tx(() => {
+                if (persisted) this.store.upsertHedgeInflight(rec);
+                else this.store.insertHedge(rec);
+              });
+              persisted = true;
+            },
+          });
+        } catch (error) {
+          if (!persisted && !canSend(this.store.getPosition(positionId))) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
+          }
+          placeError = error;
+        }
+
+        if (report !== null) {
+          const ackAt = this.now();
+          const filled = report.filledQuantity;
+          const avg = report.averagePrice;
+          const feeUsd = !isZero(filled) && avg ? estimatedStrcFeeUsd(mul(filled, avg)) : null;
+
+          // 严禁将非终态回执（NEW / PARTIALLY_FILLED）误判为 canceled 立即重发，必须转查证直至终态
+          if (!report.terminal) {
+            let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
+            try {
+              saved = this.store.saveHedgeAndAccruePosition({
+                ...rec,
+                filledQty: filled,
+                avgPrice: avg,
+                feeUsd,
+                status: 'unknown',
+                remoteId: report.remoteId,
+                ackAt,
+                error: '交易所返回非终态回执，进入查证',
+              }, ackAt);
+            } catch (dbErr) {
+              const reason = `Binance 非终态回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeExecError(dbErr)}`;
+              this.log(reason);
+              this.onHaltNeeded?.(reason);
+              this.onAlert?.('apyx-fault', `【Apyx 数据库写失败】${reason}`);
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+            }
+            const recov = await this.reconcileUnknownHedge(saved.hedge, orderReq, positionId, signal, false, true);
+            countOrder(recov.hedge);
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            if (!recov.settled) {
+              const reason = recov.reason ?? `Binance 非终态委托 ${clientOrderId} 查证未结清`;
+              this.escalateAttention(positionId, reason);
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+            }
+            if (advanceSliceProgress(recov.hedge.filledQty, refPrice)) {
+              sliceCompleted = true;
+              break;
+            }
+            continue;
+          }
+
+          const status: ApyxHedgeRecord['status'] =
+            report.status === 'filled' ? 'filled'
+              : !isZero(filled) ? 'partial'
+                : report.status === 'rejected' ? 'rejected'
+                  : 'canceled';
+
+          // L095 / L212：回执落盘与仓位累加单事务提交，且置于 place() 网络 catch 之外，写库失败直接停机告警而不改写为 unknown
           let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
           try {
             saved = this.store.saveHedgeAndAccruePosition({
@@ -707,90 +1420,85 @@ export class ApyxStrcHedger {
               filledQty: filled,
               avgPrice: avg,
               feeUsd,
-              status: 'unknown',
+              status,
               remoteId: report.remoteId,
               ackAt,
-              error: '交易所返回非终态回执，进入查证',
+              error: null,
             }, ackAt);
           } catch (dbErr) {
-            const reason = `Binance 非终态回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeExecError(dbErr)}`;
+            const reason = `Binance 成交回执（${clientOrderId}，filled=${filled}）落库失败，立即停机防重复对冲：${sanitizeExecError(dbErr)}`;
             this.log(reason);
             this.onHaltNeeded?.(reason);
             this.onAlert?.('apyx-fault', `【Apyx 数据库写失败】${reason}`);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
-          const recov = await this.reconcileUnknownHedge(saved.hedge, orderReq, positionId, signal, false, true);
-          countOrder(recov.hedge);
-          if (!recov.settled) {
-            const reason = recov.reason ?? `Binance 非终态委托 ${clientOrderId} 查证未结清`;
+
+          countOrder(saved.hedge);
+          if (advanceSliceProgress(saved.hedge.filledQty, refPrice)) {
+            sliceCompleted = true;
+            break;
+          }
+        } else {
+          const errAt = this.now();
+          const msg = sanitizeExecError(placeError);
+          lastError = msg;
+
+          if (!persisted) {
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            const reason = `对冲单未发出即中止：${msg}`;
             this.escalateAttention(positionId, reason);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
-          continue;
-        }
 
-        const status: ApyxHedgeRecord['status'] =
-          report.status === 'filled' ? 'filled'
-            : !isZero(filled) ? 'partial'
-              : report.status === 'rejected' ? 'rejected'
-                : 'canceled';
+          if (placeError instanceof VenueError && (placeError.kind === 'rejected' || placeError.kind === 'not-sent')) {
+            this.store.updateHedge({ ...rec, status: 'rejected', ackAt: errAt, error: msg });
+            if (sliceAttempt < maxAttempts) {
+              await this.sleep(300, signal);
+              if (signal.aborted) {
+                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+              }
+            }
+            continue;
+          }
 
-        // L095 / L212：回执落盘与仓位累加单事务提交，且置于 place() 网络 catch 之外，写库失败直接停机告警而不改写为 unknown
-        let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
-        try {
-          saved = this.store.saveHedgeAndAccruePosition({
-            ...rec,
-            filledQty: filled,
-            avgPrice: avg,
-            feeUsd,
-            status,
-            remoteId: report.remoteId,
-            ackAt,
-            error: null,
-          }, ackAt);
-        } catch (dbErr) {
-          const reason = `Binance 成交回执（${clientOrderId}，filled=${filled}）落库失败，立即停机防重复对冲：${sanitizeExecError(dbErr)}`;
-          this.log(reason);
-          this.onHaltNeeded?.(reason);
-          this.onAlert?.('apyx-fault', `【Apyx 数据库写失败】${reason}`);
-          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
-        }
-
-        countOrder(saved.hedge);
-      } else {
-        const errAt = this.now();
-        const msg = sanitizeExecError(placeError);
-        lastError = msg;
-
-        if (!persisted) {
+          // 未知结果：严禁直接重发，走 L039/L091/L092/L093 严格查证
+          const unknownRec: ApyxHedgeRecord = { ...rec, status: 'unknown', ackAt: errAt, error: msg };
+          this.store.updateHedge(unknownRec);
+          const recov = await this.reconcileUnknownHedge(unknownRec, orderReq, positionId, signal, false, false);
+          countOrder(recov.hedge);
           if (signal.aborted) {
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
           }
-          const reason = `对冲单未发出即中止：${msg}`;
-          this.escalateAttention(positionId, reason);
-          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+          if (!recov.settled) {
+            const reason = recov.reason ?? `Binance 委托 ${clientOrderId} 结果未知且查证未结清`;
+            this.escalateAttention(positionId, reason);
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+          }
+          if (advanceSliceProgress(recov.hedge.filledQty, refPrice)) {
+            sliceCompleted = true;
+            break;
+          }
         }
+      }
 
-        if (placeError instanceof VenueError && (placeError.kind === 'rejected' || placeError.kind === 'not-sent')) {
-          this.store.updateHedge({ ...rec, status: 'rejected', ackAt: errAt, error: msg });
-          if (attempt < maxAttempts) await this.sleep(300, signal);
-          continue;
-        }
-
-        // 未知结果：严禁直接重发，走 L039/L091/L092/L093 严格查证
-        const unknownRec: ApyxHedgeRecord = { ...rec, status: 'unknown', ackAt: errAt, error: msg };
-        this.store.updateHedge(unknownRec);
-        const recov = await this.reconcileUnknownHedge(unknownRec, orderReq, positionId, signal, false, false);
-        countOrder(recov.hedge);
-        if (!recov.settled) {
-          const reason = recov.reason ?? `Binance 委托 ${clientOrderId} 结果未知且查证未结清`;
-          this.escalateAttention(positionId, reason);
-          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+      if (!sliceCompleted && !isZero(remaining) && cmp(remaining, rules.minQty) >= 0) {
+        break;
+      }
+      if (!isLastSlice && !isZero(remaining) && cmp(remaining, rules.minQty) >= 0) {
+        await this.sleep(350, signal);
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
         }
       }
     }
 
     const finalRemaining = cmp(remaining, '0') > 0 ? remaining : '0';
+    // P1-8：!ok 判定前优先检查 signal.aborted，严禁误标健康仓 attention
+    if (signal.aborted) {
+      return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: null };
+    }
     const remUsd = Number(finalRemaining) * Number(book.ask);
     const latestPos = this.store.getPosition(positionId);
     const hasAnyHedge = latestPos ? !isZero(latestPos.hedgedStrcQty) : !isZero(totalFilled);
@@ -801,9 +1509,23 @@ export class ApyxStrcHedger {
     if (!ok) {
       const reason = lastError ?? `Binance STRCUSDT ${role === 'hedge' ? '开空对冲' : '平空减仓'}后仍剩余 ${finalRemaining}（约 $${remUsd.toFixed(1)}）`;
       this.escalateAttention(positionId, reason);
-      return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: reason };
+      return {
+        ok: false,
+        filledQty: totalFilled,
+        avgPrice: totalAvg,
+        remainingQty: finalRemaining,
+        attentionReason: reason,
+        ...(adlDetected ? { adlDetected: true, adlDeficit } : {}),
+      };
     }
-    return { ok: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: null };
+    return {
+      ok: true,
+      filledQty: totalFilled,
+      avgPrice: totalAvg,
+      remainingQty: finalRemaining,
+      attentionReason: null,
+      ...(adlDetected ? { adlDetected: true, adlDeficit } : {}),
+    };
   }
 
   /**
@@ -833,11 +1555,16 @@ export class ApyxStrcHedger {
       || hedge.side !== (hedge.role === 'unwind' ? 'buy' : 'sell')) {
       return { ...uncertain, reason: '在途 STRC 委托的合约或开平方向与原账不一致，保留原单待核' };
     }
+    if (signal.aborted) {
+      return { ...uncertain, reason: null };
+    }
     try {
       await this.readBoundAccount(signal);
     } catch (error) {
+      if (signal.aborted) return { ...uncertain, reason: null };
       return { ...uncertain, reason: `核对在途委托的 Binance 账户失败：${sanitizeExecError(error)}` };
     }
+    if (signal.aborted) return { ...uncertain, reason: null };
     const validityMs = Math.max(10_000, this.binance.capabilities.requestValidityMs ?? 10_000);
     const delays = isBootRecovery ? [0, 1500, 3000, 5000] : [1000, 2000, 3500, 5000, 6000, 7000];
     let current = hedge;
@@ -892,6 +1619,45 @@ export class ApyxStrcHedger {
             ackAt: t,
           }, t);
           current = partialSaved.hedge;
+          // P1-4：静置 LIMIT_GTX 挂单在崩重启或撤单瞬态失败后仍处于 NEW/PARTIALLY_FILLED 时，主动先撤单再确认终态结清
+          if (current.orderType === 'LIMIT_GTX' && typeof this.binance.cancel === 'function') {
+            let cancelRep: OrderReport | null = null;
+            const cancelCtrl = new AbortController();
+            const cancelTimer = setTimeout(() => cancelCtrl.abort(new DOMException('GTX 恢复撤单超时', 'TimeoutError')), 3_000);
+            cancelTimer.unref?.();
+            try {
+              cancelRep = await this.binance.cancel(this.binding, orderReq, {
+                signal: cancelCtrl.signal,
+                remoteId: current.remoteId,
+                expectedAssetClass: 'equity',
+                beforeSend: () => {},
+              });
+            } catch { /* next query will re-check */ } finally {
+              clearTimeout(cancelTimer);
+            }
+            if (cancelRep?.terminal) {
+              const ct = this.now();
+              const cFilled = cancelRep.filledQuantity;
+              const cAvg = cancelRep.averagePrice ?? current.avgPrice;
+              const cFee = !isZero(cFilled) && cAvg ? estimatedStrcFeeUsd(mul(cFilled, cAvg)) : current.feeUsd;
+              const cStatus: ApyxHedgeRecord['status'] =
+                cancelRep.status === 'filled' ? 'filled'
+                  : !isZero(cFilled) ? 'partial'
+                    : cancelRep.status === 'rejected' ? 'rejected'
+                      : 'canceled';
+              const settledGtx = this.store.saveHedgeAndAccruePosition({
+                ...current,
+                filledQty: cFilled,
+                avgPrice: cAvg,
+                feeUsd: cFee,
+                status: cStatus,
+                remoteId: cancelRep.remoteId,
+                ackAt: ct,
+                error: null,
+              }, ct);
+              return { settled: true, hedge: settledGtx.hedge, reason: null };
+            }
+          }
           continue;
         }
 
@@ -919,6 +1685,9 @@ export class ApyxStrcHedger {
       }
     }
 
+    if (signal.aborted) {
+      return { settled: false, hedge: current, reason: null };
+    }
     return {
       settled: false,
       hedge: current,
@@ -956,6 +1725,20 @@ export class ApyxStrcHedger {
       snap = await this.readBoundAccount(signal);
     } catch (error) {
       return { confirmedUncreated: false, reason: `后置账户核对读取失败：${sanitizeExecError(error)}` };
+    }
+    if (this.l205Coordinator && key) {
+      const check = this.l205Coordinator.evaluateAccountSnapshot({
+        engineId: 'cow',
+        accountKey: key,
+        snapshot: snap,
+        allowOwnUnsettledOrders: false,
+        excludeClientOrderId: clientOrderId,
+        blockOnPeerUnsettled: true,
+        blockOnPeerAttention: true,
+        allowAdlForUnwind: false,
+        selfLedgerFallback: this.readLocalSubLedger(key),
+      });
+      return { confirmedUncreated: check.status === 'ok', reason: check.reason };
     }
     const openForSym = snap.openOrders.filter(o => o.symbol === APYX_HEDGE_SYMBOL);
     if (openForSym.length > 0) {

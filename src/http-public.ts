@@ -9,10 +9,10 @@ export const PAGE_HEADERS = {
   'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
   'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
 };
-// The built page loads its scripts and styles from /assets.
+// The built page loads its scripts and styles from /assets; connect-src strictly allowlists only self + the 4 preset read-only Ethereum mainnet RPC origins for plugin-free cold-wallet verification.
 export const APP_HEADERS = {
   ...PAGE_HEADERS,
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://ethereum-rpc.publicnode.com https://eth.llamarpc.com https://1rpc.io https://eth.drpc.org; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 export const ASSET_HEADERS = { 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' };
 

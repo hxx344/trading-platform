@@ -17,18 +17,27 @@ import { scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, isVaultRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { apyxCowApproval, createCowClient, CowApiError, verifyApyxCowExecution, verifyApyxCowOrder, type CowClient, type CowRemoteOrder } from './cow-client.ts';
 import {
-  computeCowOrderDigest, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC,
-  hashCowOrderStruct, packCowOrderUid, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
+  computeCowOrderDigest, COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH, COW_INVALIDATED_FILLED_AMOUNT,
+  COW_KNOWN_APP_DATA_HASHES, COW_MAX_BATCH_CANCEL, COW_MIN_TTL_SEC,
+  hashCowOrderStruct, isKnownCowAppDataHash, packCowOrderUid, signCowCancellations, signCowOrder, signVaultCowOrder, unpackCowOrderUid,
 } from './cow-eip712.ts';
 import { ApyxExecStore, cowProofKey, type CowBlockProof } from './exec-store.ts';
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
 import {
+  APYX_CRASH_RESUME_MAX_COUNT,
+  APYX_CRASH_RESUME_WINDOW_MS,
+  APYX_RUNTIME_INTENT_MAX_DOWNTIME_MS,
+  APYX_SHORT_TTL_SEC,
+  APYX_VAULT_URGENT_REPRICE_BPS,
   computeBuyOrderAmounts,
   anchorStrcRef,
   computeConservativeAnchor,
+  computeEffectiveHedgeRatio,
   computeExitSellPricing,
+  computeNetCarryDailyBps,
   computeSellOrderAmounts,
   computeStrcHedgeQty,
+  evaluateProtocolFundamentals,
   hedgeAccountKey,
   idleAutoResumeView,
   isPositionApxCleared,
@@ -54,20 +63,23 @@ import {
   type ConservativeAnchorResult,
 } from './exec-types.ts';
 import { ApyxStrcHedger, type ApyxStrcRulesView } from './hedger.ts';
+import type { ApyxL205Coordinator } from './l205-coordinator.ts';
 import type { ApyxSnapshotView } from './model.ts';
 import {
   broadcastSignedTransaction,
   buildVaultOwnerCalldata,
   checkApproveReceipt,
   checkLegacyNonceBeforeSigning,
+  checkProvisionalBlockStillCanonical,
   type ApyxReceiptSearches,
   cleanApyxWalletTemps,
   createEthMainnetRpc,
+  createFailoverEthMainnetRpc,
   formatRawUnits,
   hasApyxWalletFile,
   inspectOnchainVaultSignature,
   matchesFinalizedCowTrade,
-  parseApyxWalletRpc,
+  parseApyxWalletRpcConfig,
   parseApyxWalletSetup,
   parseDecimalToRaw,
   planApproveTransaction,
@@ -75,10 +87,13 @@ import {
   readApyxWallet,
   readLegacyDeployIdentity,
   readOnchainCowFilledAmount,
+  readOnchainCowLatestFilledAmount,
+  readOnchainCowProvisionalFill,
   readOnchainVaultWalletState,
   readOnchainWalletState,
   removeApyxWallet,
   resolveWalletRpcUrl,
+  resolveWalletRpcUrls,
   signApproveTransaction,
   signVaultOperatorTx,
   tokenContractFor,
@@ -172,6 +187,14 @@ export const FINALIZING_TAIL_POLL_INTERVAL_MS = 30_000;
 export const COW_ROLLOVER_CANCEL_REASON = '临期接力已挂新单，自动撤销旧单';
 type CowOrderEvidence = CowFinalizedFill & { walletEpoch: number };
 const MAX_CONSECUTIVE_COW_ERRORS = 3;
+const COW_API_FREEZE_MS = 60_000;
+const COW_GET_ORDER_CONCURRENCY = 4;
+const COW_QUOTE_TIMEOUT_MS = 2_500;
+const RUNTIME_INTENT_HEARTBEAT_MS = 60_000;
+const VAULT_SHORT_TTL_WINDOW_MS = 10 * 60_000;
+const VAULT_BUMP_EPOCH_BATCH_THRESHOLD = 8;
+const MARGIN_PREFLIGHT_CACHE_MS = 15_000;
+const PROVISIONAL_MIN_CONFIRMATIONS = 2;
 const DRAIN_WAIT_MS = 4_000;
 const DRAIN_CANCEL_TIMEOUT_MS = 3_000;
 const URGENT_STRC_BOOK_TIMEOUT_MS = 2_000;
@@ -211,6 +234,8 @@ export interface ApyxExecEngineDeps {
   otherWallets?: () => readonly string[];
   readLocalL205?: () => ReadonlyMap<string, string>;
   peerBusySymbols?: () => ReadonlySet<string>;
+  /** P1-7 + S5：进程级 L205 同步占号锁 + Apyx 共享 STRCUSDT 子账本协调器（可选；不传则退回单引擎隔离模式）。 */
+  l205Coordinator?: ApyxL205Coordinator;
   cowClient?: CowClient;
   createRpcClient?: (url: string, signal: AbortSignal) => RpcClient;
   fetchImpl?: FetchLike;
@@ -224,6 +249,11 @@ export interface ApyxExecEngineDeps {
   autoResumeMaxAttempts?: number;
   autoResumeMaxWaitMs?: number;
   autoResumeBackoffMs?: readonly number[];
+  runtimeIntentMaxDowntimeMs?: number;
+  crashResumeMaxCount?: number;
+  crashResumeWindowMs?: number;
+  cowApiFreezeMs?: number;
+  provisionalConfirmations?: number;
 }
 
 export interface ApyxTierPreview {
@@ -421,12 +451,24 @@ function orderNotionalUsdc(order: ApyxCowOrderRecord): number {
 }
 
 /** 处于临期接力窗内、且尚未发起撤单的正常 open 买单。 */
-export function isNearExpiryOpenTail(
+export function isActiveProvisionalFill(order: ApyxCowOrderRecord): boolean {
+  return order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged';
+}
+
+/** 统一撤单口径：活跃 2 确认预对冲态不可撤；未过期 reorg_reverted 活单必须可撤，已过期则不再白烧 Vault Gas。 */
+function canCancelProvisionalState(order: ApyxCowOrderRecord, nowSec: number): boolean {
+  if (isActiveProvisionalFill(order)) return false;
+  if (order.provisionalState === 'reorg_reverted') return nowSec < order.validTo;
+  return order.provisionalState === null;
+}
+
+function isNearExpiryOpenTail(
   order: ApyxCowOrderRecord,
   cfg: ApyxExecConfig,
   nowSec: number,
 ): boolean {
   return order.side === 'buy_apx'
+    && order.provisionalState === null
     && order.status === 'open'
     && order.cancelRequestedAt === null
     && order.validTo - nowSec <= cfg.refreshLeadSec;
@@ -434,6 +476,8 @@ export function isNearExpiryOpenTail(
 
 /** 已过 validTo、且经持久化 rolloverState 确认为常规接力到期/撤单、仅待主网 finalized 规范链归档的旧买单。 */
 export function isFinalizingRolloverTail(order: ApyxCowOrderRecord, nowSec: number): boolean {
+  // 硬红线 #1 / #2(b)：已进入 2 确认预对冲态的买单绝不可视为常规待归档尾巴（防降频 30s 轮询与提前释放槽位）
+  if (order.provisionalState !== null) return false;
   if (order.side !== 'buy_apx' || nowSec < order.validTo) return false;
   if (order.status === 'unknown' && order.cancelRequestedAt === null && order.rolloverState === 'natural_expired') {
     return true;
@@ -610,8 +654,13 @@ export class ApyxExecEngine {
   private readonly otherWallets: () => readonly string[];
   private readonly readLocalL205?: () => ReadonlyMap<string, string>;
   private readonly peerBusySymbols?: () => ReadonlySet<string>;
+  private readonly l205Coordinator?: ApyxL205Coordinator;
+  private unregisterL205Participant: (() => void) | null = null;
+  private l205ActiveToken: symbol | null = null;
   private readonly cow: CowClient;
-  private readonly makeRpc: (url: string, signal: AbortSignal) => RpcClient;
+  private readonly customCreateRpcClient?: (url: string, signal: AbortSignal) => RpcClient;
+  private readonly fetchImpl?: FetchLike;
+  private readonly rpcCooldowns = new Map<string, number>();
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onWakeFeed?: () => void;
@@ -622,6 +671,11 @@ export class ApyxExecEngine {
   private readonly autoResumeMaxAttempts: number;
   private readonly autoResumeMaxWaitMs: number;
   private readonly autoResumeBackoffMs: readonly number[];
+  private readonly runtimeIntentMaxDowntimeMs: number;
+  private readonly crashResumeMaxCount: number;
+  private readonly crashResumeWindowMs: number;
+  private readonly cowApiFreezeMs: number;
+  private readonly provisionalConfirmations: number;
 
   // loopStopCtrl 中止周期轮询；ioStopCtrl 保持存活至 drain 完成，防止停机瞬间打断在途对冲或撤单
   private readonly loopStopCtrl = new AbortController();
@@ -648,6 +702,12 @@ export class ApyxExecEngine {
   private bootRecoveryError: string | null = null;
   private bootRecoveryPromise: Promise<void> | null = null;
   private consecutiveCowErrors = 0;
+  private cowApiFrozenUntil = 0;
+  private cowApiFreezeReason: string | null = null;
+  private vaultShortTtlUntil = 0;
+  private lastRuntimeIntentHeartbeatAt = 0;
+  private lastMarginPreflightAt = 0;
+  private lastMarginPreflightResult: { ok: boolean; reason: string | null } = { ok: true, reason: null };
   private lastTickAt = 0;
 
   // 钱包与主网状态
@@ -672,7 +732,8 @@ export class ApyxExecEngine {
   private lastManualOnchainRefresh: { epoch: number; at: number } | null = null;
   private manualOnchainRefreshInflight: { epoch: number; promise: Promise<void> } | null = null;
   private lastViewedAt = 0;
-  private readonly vaultReadHistory = new WeakMap<ApyxVaultWalletFile, { height: number; budget: ApyxOnchainWalletState | null }>();
+  // #14 P2-6：改用复合字符串键 Map（vaultAddress:operatorAddress:expectedCodeHash），更换 RPC 重建钱包对象不丢防回滚高度水位
+  private readonly vaultReadHistory = new Map<string, { height: number; budget: ApyxOnchainWalletState | null }>();
   private pendingAutoResume: {
     intent: ApyxExecRuntimeIntent;
     createdAt: number;
@@ -690,6 +751,10 @@ export class ApyxExecEngine {
   private readonly strcSamples: { at: number; price: number }[] = [];
   private lastSeenCrRoundId: string | null = null;
   private lastSeenCrValue: number | null = null;
+  private lastCrStrcPrice: number | null = null;
+  private peakApyVaultRate: number | null = null;
+  private baselineApxSupply: number | null = null;
+  private baselineApxSupplyAt: number | null = null;
 
   // 串行控制队列、Vault 链上风控交易锁、编号命令并发去重与在途下单/停机追踪
   private lifecycleQueue: Promise<unknown> = Promise.resolve();
@@ -708,6 +773,7 @@ export class ApyxExecEngine {
     this.otherWallets = deps.otherWallets ?? (() => []);
     this.readLocalL205 = deps.readLocalL205;
     this.peerBusySymbols = deps.peerBusySymbols;
+    this.l205Coordinator = deps.l205Coordinator;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.onWakeFeed = deps.onWakeFeed;
@@ -720,9 +786,15 @@ export class ApyxExecEngine {
     this.autoResumeBackoffMs = deps.autoResumeBackoffMs && deps.autoResumeBackoffMs.length > 0
       ? deps.autoResumeBackoffMs
       : AUTO_RESUME_BACKOFF_MS;
+    this.runtimeIntentMaxDowntimeMs = deps.runtimeIntentMaxDowntimeMs ?? APYX_RUNTIME_INTENT_MAX_DOWNTIME_MS;
+    this.crashResumeMaxCount = deps.crashResumeMaxCount ?? APYX_CRASH_RESUME_MAX_COUNT;
+    this.crashResumeWindowMs = deps.crashResumeWindowMs ?? APYX_CRASH_RESUME_WINDOW_MS;
+    this.cowApiFreezeMs = deps.cowApiFreezeMs ?? COW_API_FREEZE_MS;
+    this.provisionalConfirmations = Math.max(2, Math.trunc(deps.provisionalConfirmations ?? PROVISIONAL_MIN_CONFIRMATIONS));
 
     this.cow = deps.cowClient ?? createCowClient({ fetchImpl: deps.fetchImpl });
-    this.makeRpc = deps.createRpcClient ?? ((url, signal) => createEthMainnetRpc(url, { fetchImpl: deps.fetchImpl, signal }));
+    this.customCreateRpcClient = deps.createRpcClient;
+    this.fetchImpl = deps.fetchImpl;
 
     this.store = ApyxExecStore.openInDir(this.dataDir);
     this.configState = this.store.loadConfig(this.now);
@@ -730,11 +802,21 @@ export class ApyxExecEngine {
     this.lastSeenCrRoundId = this.store.getMeta('last_cr_round_id');
     const savedCr = this.store.getMeta('last_cr_value');
     this.lastSeenCrValue = savedCr && Number.isFinite(Number(savedCr)) ? Number(savedCr) : null;
+    const savedCrStrc = this.store.getMeta('last_cr_strc_price');
+    this.lastCrStrcPrice = savedCrStrc && Number.isFinite(Number(savedCrStrc)) && Number(savedCrStrc) > 0 ? Number(savedCrStrc) : null;
+    const savedPeakRate = this.store.getMeta('peak_apy_vault_rate');
+    this.peakApyVaultRate = savedPeakRate && Number.isFinite(Number(savedPeakRate)) && Number(savedPeakRate) > 0 ? Number(savedPeakRate) : null;
+    const savedSupplyBase = this.store.getMeta('baseline_apx_supply');
+    this.baselineApxSupply = savedSupplyBase && Number.isFinite(Number(savedSupplyBase)) && Number(savedSupplyBase) > 0 ? Number(savedSupplyBase) : null;
+    const savedSupplyBaseAt = this.store.getMeta('baseline_apx_supply_at');
+    this.baselineApxSupplyAt = savedSupplyBaseAt && Number.isFinite(Number(savedSupplyBaseAt)) ? Number(savedSupplyBaseAt) : null;
 
     this.hedger = new ApyxStrcHedger({
       store: this.store,
       binance: this.binance,
       binanceBinding: this.binanceBinding,
+      l205Coordinator: this.l205Coordinator,
+      getFundingAnnualized: () => this.getMonitorSnapshot().strc.fundingAnnualized,
       now: this.now,
       sleep: this.sleep,
       onAlert: this.onAlert,
@@ -742,8 +824,85 @@ export class ApyxExecEngine {
       log: this.log,
     });
 
+    if (this.l205Coordinator) {
+      this.unregisterL205Participant = this.l205Coordinator.registerParticipant({
+        engineId: 'cow',
+        accountKey: () => (this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null),
+        readLedger: accountKey => {
+          const base = this.hedger.readLocalSubLedger(accountKey);
+          const curKey = this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null;
+          const hasLiveTrack = curKey === accountKey && this.store.listTrackingCowOrders('live').some(
+            o => o.side === 'buy_apx' && (!o.binanceAccountKey || o.binanceAccountKey === accountKey),
+          );
+          const hasUnknownOrderBinding = this.store.listTrackingCowOrders('live').some(
+            o => o.side === 'buy_apx' && !o.binanceAccountKey,
+          );
+          return {
+            ...base,
+            hasUnknownBinding: base.hasUnknownBinding || hasUnknownOrderBinding,
+            activeOnAccount: base.activeOnAccount || hasLiveTrack || (
+              curKey === accountKey && (
+                (this.mode === 'live' && (this.status === 'running' || this.status === 'paused'))
+                || this.pendingAutoResume?.intent.mode === 'live'
+              )
+            ),
+          };
+        },
+        isExternallyBusy: () => this.busy().length > 0,
+      });
+    }
+
     this.reloadWalletFromDisk();
     this.initAutoResumeFromDisk();
+  }
+
+  private vaultHistoryKey(wallet: ApyxVaultWalletFile): string {
+    return `${lower(wallet.vaultAddress)}:${walletOperatorAddress(wallet)}:${walletExpectedCodeHash(wallet) ?? ''}`;
+  }
+
+  private getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; budget: ApyxOnchainWalletState | null } | undefined {
+    if (!wallet || wallet.mode !== 'vault') return undefined;
+    return this.vaultReadHistory.get(this.vaultHistoryKey(wallet));
+  }
+
+  private setVaultReadHistory(wallet: ApyxVaultWalletFile, entry: { height: number; budget: ApyxOnchainWalletState | null }): void {
+    this.vaultReadHistory.set(this.vaultHistoryKey(wallet), entry);
+  }
+
+  private rpcForWallet(wallet: ApyxWalletFile | null, signal: AbortSignal): RpcClient {
+    const urls = resolveWalletRpcUrls(wallet);
+    if (this.customCreateRpcClient) {
+      if (urls.length <= 1 || !wallet?.rpcUrls?.length) {
+        return this.customCreateRpcClient(urls[0]!, signal);
+      }
+      const createClient = this.customCreateRpcClient;
+      return createFailoverEthMainnetRpc(urls, {
+        signal,
+        cooldowns: this.rpcCooldowns,
+        now: this.now,
+        createClient: url => createClient(url, signal),
+      });
+    }
+    return createFailoverEthMainnetRpc(urls, {
+      fetchImpl: this.fetchImpl,
+      signal,
+      cooldowns: this.rpcCooldowns,
+      now: this.now,
+    });
+  }
+
+  private l205ExternalChecks() {
+    return {
+      readLocalL205: this.readLocalL205,
+      peerBusySymbols: this.peerBusySymbols,
+    };
+  }
+
+  private releaseL205ActiveClaim(): void {
+    if (this.l205Coordinator && this.l205ActiveToken) {
+      this.l205Coordinator.releaseActivation('cow', this.l205ActiveToken);
+      this.l205ActiveToken = null;
+    }
   }
 
   private currentWalletFingerprint(): ApyxExecWalletFingerprint | null {
@@ -774,8 +933,9 @@ export class ApyxExecEngine {
       && expected.domainVersion === actual.domainVersion;
   }
 
-  private buildRuntimeIntent(desiredStatus: 'running' | 'paused'): ApyxExecRuntimeIntent {
+  private buildRuntimeIntent(desiredStatus: 'running' | 'paused', drainedAt?: number | null): ApyxExecRuntimeIntent {
     const isLive = this.mode === 'live';
+    const at = this.now();
     return {
       version: 1,
       desiredStatus,
@@ -783,14 +943,39 @@ export class ApyxExecEngine {
       configRevision: this.configState.revision,
       walletFingerprint: isLive ? this.currentWalletFingerprint() : null,
       binanceAccountKey: isLive ? hedgeAccountKey(this.binanceBinding) : null,
-      updatedAt: this.now(),
+      updatedAt: at,
+      ...(drainedAt !== undefined ? { drainedAt } : {}),
     };
   }
 
-  private persistRuntimeIntent(desiredStatus: 'running' | 'paused'): void {
-    const intent = this.buildRuntimeIntent(desiredStatus);
+  private persistRuntimeIntent(desiredStatus: 'running' | 'paused', drainedAt?: number | null): void {
+    const intent = this.buildRuntimeIntent(desiredStatus, drainedAt);
     if (intent.mode === 'live' && (!intent.walletFingerprint || !intent.binanceAccountKey)) return;
     this.store.saveRuntimeIntent(intent);
+    this.lastRuntimeIntentHeartbeatAt = intent.updatedAt;
+  }
+
+  private readAutoResumeCrashHistory(nowMs: number): number[] {
+    const raw = this.store.getMeta('auto_resume_crash_history');
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const cutoff = nowMs - this.crashResumeWindowMs;
+      return arr
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= cutoff && v <= nowMs + 60_000)
+        .slice(-Math.max(10, this.crashResumeMaxCount * 2));
+    } catch {
+      return [];
+    }
+  }
+
+  private saveAutoResumeCrashHistory(timestamps: readonly number[]): void {
+    try {
+      this.store.setMeta('auto_resume_crash_history', timestamps.length > 0 ? JSON.stringify(timestamps) : null);
+    } catch (err) {
+      this.log(`落盘自动恢复重启计数失败：${sanitizeExecError(err)}`);
+    }
   }
 
   private clearPendingAutoResumeAndIntent(resetView = true): void {
@@ -872,6 +1057,28 @@ export class ApyxExecEngine {
       }
     }
     const at = this.now();
+    // #14 P2-3：停机/断线超期 TTL 门禁（drainedAt 优先，异常崩溃回退心跳 updatedAt），防长时间离线后盲目挂旧策略实盘
+    const refAt = intent.drainedAt ?? intent.updatedAt;
+    const downtimeMs = Math.max(0, at - refAt);
+    if (downtimeMs > this.runtimeIntentMaxDowntimeMs) {
+      this.blockAutoResume(
+        intent,
+        `停机距今已超 ${Math.round(downtimeMs / 60_000)} 分钟（上限 ${Math.round(this.runtimeIntentMaxDowntimeMs / 60_000)} 分钟），已拒绝自动恢复，请核对市场后手动启动`,
+      );
+      return;
+    }
+    // #14 P2-3：持久化跨进程滑动窗口重启/崩溃计数上限，防 OOM/异常崩溃无限循环自动拉起
+    const recentRestarts = this.readAutoResumeCrashHistory(at);
+    if (recentRestarts.length >= this.crashResumeMaxCount) {
+      this.saveAutoResumeCrashHistory(recentRestarts);
+      this.blockAutoResume(
+        intent,
+        `最近 ${Math.round(this.crashResumeWindowMs / 60_000)} 分钟内已连续触发 ${recentRestarts.length} 次重启自动恢复（达上限 ${this.crashResumeMaxCount} 次），疑似崩溃循环，已阻断自动恢复`,
+      );
+      return;
+    }
+    this.saveAutoResumeCrashHistory([...recentRestarts, at]);
+
     this.pendingAutoResume = {
       intent,
       createdAt: at,
@@ -1277,104 +1484,136 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'mode_conflict', '请先停止当前运行会话再切换观察/实盘模式');
       }
 
-      if (input.mode === 'live') {
-        if (!this.bootRecovered) {
-          await this.recoverOnBoot(this.ioStopCtrl.signal);
+      let liveClaimToken: symbol | null = null;
+      let liveClaimAccountKey: string | null = null;
+      let liveClaimCommitted = false;
+      try {
+        if (input.mode === 'live') {
+          if (!this.bootRecovered) {
+            await this.recoverOnBoot(this.ioStopCtrl.signal);
+          }
+          if (!this.bootRecovered) {
+            throw new ContractError(409, 'recovery_incomplete', `冷启动核对尚未完成，禁止启动实盘：${this.bootRecoveryError ?? '未知原因'}`);
+          }
+          const opAddr = this.operatorAddress();
+          const tradeAddr = this.tradingAddress();
+          if (!opAddr || !tradeAddr || !this.wallet) {
+            throw new ContractError(409, 'wallet_missing', '请先在「热钱包与授权」页签录入专用以太坊主网热钱包');
+          }
+          this.verifyDiskWalletForLive();
+          if (!input.confirmWallet || lower(input.confirmWallet) !== tradeAddr) {
+            throw new ContractError(
+              409,
+              'wallet_mismatch',
+              this.walletMode() === 'vault'
+                ? '二次确认的 Vault 金库地址与当前服务端地址不一致，请刷新页面核对'
+                : '二次确认的热钱包地址与当前服务端地址不一致，请刷新页面核对',
+            );
+          }
+          if (!this.hedger.configured() || !this.binanceBinding) {
+            throw new ContractError(409, 'binance_missing', '未配置 oil 的 Binance 执行账户，无法启动实盘 STRCUSDT 对冲');
+          }
+          if (input.confirmBinanceAccount && input.confirmBinanceAccount !== this.binanceBinding.accountId) {
+            throw new ContractError(409, 'binance_mismatch', '二次确认的 Binance 账户编号与当前配置不一致');
+          }
+          const attention = this.store.listActivePositions('live').filter(p => p.status === 'attention');
+          if (attention.length > 0) {
+            throw new ContractError(409, 'attention_pending', `仍有 ${attention.length} 笔待人工核对的异常持仓，请核实归档后再启动实盘`);
+          }
+          // P1-7：异步预检前同步登记进程级 L205 占号锁，消除 CoW 与循环贷并发启动 TOCTOU 竞态
+          const acctKey = hedgeAccountKey(this.binanceBinding);
+          if (this.l205Coordinator && acctKey) {
+            const claim = this.l205Coordinator.beginActivation('cow', acctKey, this.l205ExternalChecks());
+            if (!claim.ok) {
+              this.l205BlockedReason = claim.reason;
+              throw new ContractError(409, 'l205_blocked', claim.reason);
+            }
+            liveClaimToken = claim.token;
+            liveClaimAccountKey = acctKey;
+          }
+          // 启动前强制刷新一次主网钱包状态、Binance 规则/盘口与 L205 检查（fail-closed：刷新失败绝不沿用旧缓存启实盘）
+          const beforeAppliedSeq = this.walletPollAppliedSeq;
+          const walletState = await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
+          if (this.closed || this.draining || this.ioStopCtrl.signal.aborted) {
+            throw new ContractError(503, 'stopping', '服务正在停止，无法启动实盘');
+          }
+          if (
+            (!walletState && this.walletPollAppliedSeq <= beforeAppliedSeq)
+            || !this.onchainWallet
+            || this.onchainWalletError
+          ) {
+            throw new ContractError(502, 'rpc_unavailable', `无法核对以太坊主网钱包状态：${this.onchainWalletError ?? '节点不可用'}`);
+          }
+          try {
+            await this.hedger.readRules(this.ioStopCtrl.signal, true);
+            await this.hedger.readBook(this.ioStopCtrl.signal, this.configState.config.maxStrcStaleSec * 1000);
+          } catch (error) {
+            throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeExecError(error)}`);
+          }
+          await this.refreshL205Status(this.ioStopCtrl.signal, true);
+          if (this.l205BlockedReason) {
+            throw new ContractError(409, 'l205_blocked', this.l205BlockedReason);
+          }
+          const blockers = this.computeLiveBlockers();
+          if (blockers.length > 0) {
+            throw new ContractError(409, 'live_not_ready', blockers[0]!);
+          }
+          // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘钱包未被吊销并晋升同步占号锁
+          this.verifyDiskWalletForLive();
+          if (this.l205Coordinator && liveClaimToken && liveClaimAccountKey) {
+            const committed = this.l205Coordinator.commitActivation('cow', liveClaimAccountKey, liveClaimToken, this.l205ExternalChecks());
+            if (!committed.ok) {
+              this.l205BlockedReason = committed.reason;
+              throw new ContractError(409, 'l205_blocked', committed.reason);
+            }
+            this.l205ActiveToken = liveClaimToken;
+            liveClaimCommitted = true;
+          }
         }
-        if (!this.bootRecovered) {
-          throw new ContractError(409, 'recovery_incomplete', `冷启动核对尚未完成，禁止启动实盘：${this.bootRecoveryError ?? '未知原因'}`);
-        }
+
+        this.mode = input.mode;
+        this.status = 'running';
+        this.sessionSeq++;
+        this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
+        this.controlEpoch++;
+        this.haltReason = null;
+        this.cooldownUntil = null;
+        this.cooldownReason = null;
+        this.blockReason = null;
+        this.consecutiveCowErrors = 0;
+        this.cowApiFrozenUntil = 0;
+        this.cowApiFreezeReason = null;
+        this.pendingAutoResume = null;
+        this.autoResumeView = idleAutoResumeView();
+        const walletMode = this.walletMode();
         const opAddr = this.operatorAddress();
         const tradeAddr = this.tradingAddress();
-        if (!opAddr || !tradeAddr || !this.wallet) {
-          throw new ContractError(409, 'wallet_missing', '请先在「热钱包与授权」页签录入专用以太坊主网热钱包');
+        this.store.tx(() => {
+          this.store.setMeta('halt_reason', null);
+          this.store.setMeta('auto_resume_crash_history', null);
+          this.persistRuntimeIntent('running');
+          if (tradeAddr) {
+            this.store.setMeta('last_wallet_address', tradeAddr);
+            this.store.setMeta('last_trading_address', tradeAddr);
+          }
+          if (opAddr) {
+            this.store.setMeta('last_operator_address', opAddr);
+          }
+          if (walletMode) {
+            this.store.setMeta('last_wallet_mode', walletMode);
+          }
+        });
+        this.onWakeFeed?.();
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 脱锚执行已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，档位 ${this.configState.config.tiers.filter(t => t.enabled).map(t => `-${t.discountPct}%/$${t.amountUsdc}`).join('、')}，总上限 $${this.configState.config.maxTotalUsdc}，对冲率 ${(this.configState.config.hedgeRatio * 100).toFixed(0)}%`,
+        );
+        return { referenceId: this.sessionId, value: this.stateView() };
+      } finally {
+        if (!liveClaimCommitted && this.l205Coordinator && liveClaimToken) {
+          this.l205Coordinator.releaseActivation('cow', liveClaimToken);
         }
-        this.verifyDiskWalletForLive();
-        if (!input.confirmWallet || lower(input.confirmWallet) !== tradeAddr) {
-          throw new ContractError(
-            409,
-            'wallet_mismatch',
-            this.walletMode() === 'vault'
-              ? '二次确认的 Vault 金库地址与当前服务端地址不一致，请刷新页面核对'
-              : '二次确认的热钱包地址与当前服务端地址不一致，请刷新页面核对',
-          );
-        }
-        if (!this.hedger.configured() || !this.binanceBinding) {
-          throw new ContractError(409, 'binance_missing', '未配置 oil 的 Binance 执行账户，无法启动实盘 STRCUSDT 对冲');
-        }
-        if (input.confirmBinanceAccount && input.confirmBinanceAccount !== this.binanceBinding.accountId) {
-          throw new ContractError(409, 'binance_mismatch', '二次确认的 Binance 账户编号与当前配置不一致');
-        }
-        const attention = this.store.listActivePositions('live').filter(p => p.status === 'attention');
-        if (attention.length > 0) {
-          throw new ContractError(409, 'attention_pending', `仍有 ${attention.length} 笔待人工核对的异常持仓，请核实归档后再启动实盘`);
-        }
-        // 启动前强制刷新一次主网钱包状态、Binance 规则/盘口与 L205 检查（fail-closed：刷新失败绝不沿用旧缓存启实盘）
-        const beforeAppliedSeq = this.walletPollAppliedSeq;
-        const walletState = await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
-        if (this.closed || this.draining || this.ioStopCtrl.signal.aborted) {
-          throw new ContractError(503, 'stopping', '服务正在停止，无法启动实盘');
-        }
-        if (
-          (!walletState && this.walletPollAppliedSeq <= beforeAppliedSeq)
-          || !this.onchainWallet
-          || this.onchainWalletError
-        ) {
-          throw new ContractError(502, 'rpc_unavailable', `无法核对以太坊主网钱包状态：${this.onchainWalletError ?? '节点不可用'}`);
-        }
-        try {
-          await this.hedger.readRules(this.ioStopCtrl.signal, true);
-          await this.hedger.readBook(this.ioStopCtrl.signal, this.configState.config.maxStrcStaleSec * 1000);
-        } catch (error) {
-          throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeExecError(error)}`);
-        }
-        await this.refreshL205Status(this.ioStopCtrl.signal, true);
-        if (this.l205BlockedReason) {
-          throw new ContractError(409, 'l205_blocked', this.l205BlockedReason);
-        }
-        const blockers = this.computeLiveBlockers();
-        if (blockers.length > 0) {
-          throw new ContractError(409, 'live_not_ready', blockers[0]!);
-        }
-        // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘钱包未被吊销
-        this.verifyDiskWalletForLive();
       }
-
-      this.mode = input.mode;
-      this.status = 'running';
-      this.sessionSeq++;
-      this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
-      this.controlEpoch++;
-      this.haltReason = null;
-      this.cooldownUntil = null;
-      this.cooldownReason = null;
-      this.blockReason = null;
-      this.consecutiveCowErrors = 0;
-      this.pendingAutoResume = null;
-      this.autoResumeView = idleAutoResumeView();
-      const walletMode = this.walletMode();
-      const opAddr = this.operatorAddress();
-      const tradeAddr = this.tradingAddress();
-      this.store.tx(() => {
-        this.store.setMeta('halt_reason', null);
-        this.persistRuntimeIntent('running');
-        if (tradeAddr) {
-          this.store.setMeta('last_wallet_address', tradeAddr);
-          this.store.setMeta('last_trading_address', tradeAddr);
-        }
-        if (opAddr) {
-          this.store.setMeta('last_operator_address', opAddr);
-        }
-        if (walletMode) {
-          this.store.setMeta('last_wallet_mode', walletMode);
-        }
-      });
-      this.onWakeFeed?.();
-      this.onAlert?.(
-        'apyx-progress',
-        `【Apyx 脱锚执行已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，档位 ${this.configState.config.tiers.filter(t => t.enabled).map(t => `-${t.discountPct}%/$${t.amountUsdc}`).join('、')}，总上限 $${this.configState.config.maxTotalUsdc}，对冲率 ${(this.configState.config.hedgeRatio * 100).toFixed(0)}%`,
-      );
-      return { referenceId: this.sessionId, value: this.stateView() };
     });
   }
 
@@ -1412,6 +1651,7 @@ export class ApyxExecEngine {
         this.status = 'stopped';
         this.sessionId = null;
       }
+      this.releaseL205ActiveClaim();
       markDispatched();
       await this.cancelAllActiveBuyOrders('手动停止会话', this.ioStopCtrl.signal);
       return { referenceId: expectedSessionId, value: this.stateView() };
@@ -1487,8 +1727,9 @@ export class ApyxExecEngine {
           this.store.setMeta('halt_reason', this.haltReason);
           this.store.clearRuntimeIntent();
         });
+        this.releaseL205ActiveClaim();
         markDispatched();
-        await this.cancelAllActiveBuyOrders('手动一键急停全撤', this.ioStopCtrl.signal);
+        await this.cancelAllActiveBuyOrders('手动一键急停全撤', this.ioStopCtrl.signal, 2_000, { urgentGas: true });
         this.onAlert?.('apyx-fault', '【Apyx 一键急停全撤】已撤销全部在途 CoW 买单并冻结新开仓，后台将继续追踪未到期订单与既有持仓');
         return { referenceId: this.sessionId ?? 'emergency', value: this.stateView() };
       }).finally(finalizePreempt);
@@ -1517,10 +1758,11 @@ export class ApyxExecEngine {
       if (pos.status === 'hedging') throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
 
       if (input.forceCloseShortOnly === true) {
-        // 仅平清 Binance STRC 空单（例如用户已在链上自行卖出 apxUSD），与 tick 退出平仓按 positionId 串行互斥
+        // 仅平清 Binance STRC 空单（例如用户已在链上自行卖出 apxUSD，或红线 #2(d) 深重组后平清残余裸空），与 tick 退出平仓按 positionId 串行互斥
         await this.enqueuePositionWork(pos.id, async () => {
+          const initialReorgUnwind = this.store.hasProvisionalReorgUnwind(pos);
           if (pos.mode === 'live' && this.store.listUnsettledHedges().some(h => h.positionId === pos.id)
-              && this.store.positionFillState(pos) === 'verified') {
+              && (this.store.positionFillState(pos) === 'verified' || initialReorgUnwind)) {
             const checked = await this.hedger.recoverUnsettledHedges(this.ioStopCtrl.signal, pos.id);
             if (checked.settled !== checked.checked) throw new ContractError(409, 'position_hedge_pending', '原 Binance 委托尚待核清，已保留在途数量');
           }
@@ -1528,7 +1770,8 @@ export class ApyxExecEngine {
           if (!latestPos) throw new ContractError(404, 'not_found', '持仓记录不存在');
           if (latestPos.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
           if (latestPos.status === 'hedging') throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
-          if (!await this.checkPositionForExecution(latestPos, true)) return;
+          const isReorgUnwind = this.store.hasProvisionalReorgUnwind(latestPos);
+          if (!await this.checkPositionForExecution(latestPos, true, { allowReorgUnwind: isReorgUnwind })) return;
           const netShort = sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty);
           if (cmp(netShort, '0') > 0) {
             if (latestPos.mode === 'live' && !this.hedger.configured()) {
@@ -1536,7 +1779,10 @@ export class ApyxExecEngine {
             }
             // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
             markDispatched();
-            await this.hedger.unwindShort(latestPos.id, this.configState.config, this.ioStopCtrl.signal, true);
+            await this.hedger.unwindShort(latestPos.id, this.configState.config, this.ioStopCtrl.signal, {
+              manualClose: true,
+              reorgUnwind: isReorgUnwind,
+            });
           }
           this.tryFinalizePosition(latestPos.id, true);
         });
@@ -1583,7 +1829,7 @@ export class ApyxExecEngine {
       const parsed = parseApyxWalletSetup(body, this.otherWallets());
 
       // 先在内存中做主网链上核对（expectedCodeHash、协议/币对/自定义 EIP-712 域、expectedOwner 与 ownerSeparationOk），核验通过后再落盘
-      const rpc = this.makeRpc(resolveWalletRpcUrl(parsed.wallet), this.ioStopCtrl.signal);
+      const rpc = this.rpcForWallet(parsed.wallet, this.ioStopCtrl.signal);
       let preOnchainWallet: ApyxOnchainWalletState | null = null;
       let preOnchainVault: ApyxOnchainVaultState | null = null;
       let preOnchainError: string | null = null;
@@ -1664,13 +1910,23 @@ export class ApyxExecEngine {
       this.purgeRevokedWalletMemory();
       throw new ContractError(409, 'wallet_changed', '磁盘上的钱包文件已被移除（L207 吊销），已清空内存热私钥');
     }
-    const disk = readApyxWallet(this.dataDir);
+    let disk: ApyxWalletFile | null;
+    try {
+      disk = readApyxWallet(this.dataDir);
+    } catch (error) {
+      // #14 P2-1：磁盘钱包文件被篡改/损坏时同样立即清空内存热私钥并取消实盘自动恢复（L207）
+      const detail = sanitizeExecError(error);
+      this.purgeRevokedWalletMemory(`磁盘上的钱包文件损坏或不可读（L207 吊销）：${detail}`);
+      this.walletError = detail;
+      throw new ContractError(409, 'wallet_changed', `磁盘上的钱包文件已损坏或不可读（L207 吊销）：${detail}`);
+    }
     if (!disk) {
       this.purgeRevokedWalletMemory();
       throw new ContractError(409, 'wallet_changed', '磁盘上的钱包文件已被移除（L207 吊销），已清空内存热私钥');
     }
     const diskDomain = walletVaultDomain(disk);
     const curDomain = this.wallet ? walletVaultDomain(this.wallet) : null;
+    const rpcUrlsEqual = JSON.stringify(disk.rpcUrls ?? []) === JSON.stringify(this.wallet?.rpcUrls ?? []);
     if (
       !this.wallet
       || walletOperatorPrivateKey(disk) !== walletOperatorPrivateKey(this.wallet)
@@ -1681,7 +1937,9 @@ export class ApyxExecEngine {
       || diskDomain?.domainVersion !== curDomain?.domainVersion
       || walletExpectedOwner(disk) !== walletExpectedOwner(this.wallet)
       || disk.rpcUrl !== this.wallet.rpcUrl
+      || !rpcUrlsEqual
     ) {
+      this.purgeRevokedWalletMemory('磁盘上的钱包文件已更换或配置变更（L207 吊销），已清空内存热私钥');
       throw new ContractError(409, 'wallet_changed', '磁盘上的钱包已移除或更换，请重新核对原钱包');
     }
     return disk;
@@ -1693,12 +1951,17 @@ export class ApyxExecEngine {
         throw new ContractError(409, 'live_running', '实盘运行中禁止更换以太坊主网 RPC 节点');
       }
       if (!this.wallet) throw new ContractError(409, 'wallet_missing', '请先录入热钱包');
-      const nextRpc = parseApyxWalletRpc(body);
+      const nextRpcCfg = parseApyxWalletRpcConfig(body);
       const disk = this.requireActiveWalletOnDisk();
-      const { rpcUrl: _previousRpc, ...identity } = disk;
-      const updated: ApyxWalletFile = { ...identity, ...(nextRpc ? { rpcUrl: nextRpc } : {}) };
+      const { rpcUrl: _previousRpc, rpcUrls: _previousRpcUrls, ...identity } = disk;
+      const updated: ApyxWalletFile = {
+        ...identity,
+        ...(nextRpcCfg.rpcUrl ? { rpcUrl: nextRpcCfg.rpcUrl } : {}),
+        ...(nextRpcCfg.rpcUrls ? { rpcUrls: nextRpcCfg.rpcUrls } : {}),
+      };
       writeApyxWallet(this.dataDir, updated);
       this.walletEpoch++;
+      this.rpcCooldowns.clear();
       this.bootRecovered = false;
       this.bootRecoveryError = null;
       this.wallet = updated;
@@ -1796,7 +2059,7 @@ export class ApyxExecEngine {
       }
       const meta = tokenContractFor(token);
       const amountRaw = parseDecimalToRaw(amount, meta.decimals);
-      const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), this.ioStopCtrl.signal);
+      const rpc = this.rpcForWallet(this.wallet, this.ioStopCtrl.signal);
       let plan;
       try {
         plan = await planApproveTransaction(rpc, opAddr, token, amountRaw);
@@ -1863,7 +2126,7 @@ export class ApyxExecEngine {
       walletVaultDomain(wallet)!,
       this.now,
     );
-    const seenHeight = this.vaultReadHistory.get(wallet)?.height ?? 0;
+    const seenHeight = this.getVaultReadHistory(wallet)?.height ?? 0;
     const currentHead = vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, this.now(), seenHeight);
     if (state.vault.codeVerified && !state.vault.error && !currentHead) {
       state.vault.error = '节点最新区块滞后、超前或低于已核实的金库区块';
@@ -1872,7 +2135,7 @@ export class ApyxExecEngine {
       const usable = !state.vault.error
         && state.vault.paused === false
         && !vaultIdentityError(state.vault, walletExpectedOwner(wallet));
-      this.vaultReadHistory.set(wallet, { height: state.onchain.blockNumber, budget: usable ? state.onchain : null });
+      this.setVaultReadHistory(wallet, { height: state.onchain.blockNumber, budget: usable ? state.onchain : null });
     }
     return state;
   }
@@ -1884,7 +2147,7 @@ export class ApyxExecEngine {
     if (raw?.vaultAddress !== undefined && (typeof raw.vaultAddress !== 'string' || lower(raw.vaultAddress.trim()) !== lower(wallet.vaultAddress))) {
       throw new ContractError(409, 'vault_mismatch', '交易目标与当前绑定金库不一致');
     }
-    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), this.ioStopCtrl.signal);
+    const rpc = this.rpcForWallet(wallet, this.ioStopCtrl.signal);
     const { vault } = await this.readBoundVault(rpc, wallet);
     if (this.closed || this.wallet !== wallet) throw new ContractError(409, 'wallet_changed', '核验期间钱包已更换');
     if (!vault.codeVerified) throw new ContractError(409, 'vault_code_mismatch', vault.error ?? '无法核实金库字节码指纹');
@@ -1952,6 +2215,7 @@ export class ApyxExecEngine {
         this.haltReason = '人工触发 Vault 链上 emergencyPause()';
         this.pendingAutoResume = null;
         this.autoResumeView = idleAutoResumeView();
+        this.releaseL205ActiveClaim();
         this.store.tx(() => {
           this.store.setMeta('halt_reason', this.haltReason);
           this.store.clearRuntimeIntent();
@@ -2109,13 +2373,14 @@ export class ApyxExecEngine {
       signal: AbortSignal;
       markDispatched?: () => void;
       throwOnError?: boolean;
+      urgentGas?: boolean;
     },
-  ): Promise<{ tx: ApyxVaultTxRecord | null; error?: string }> {
+  ): Promise<{ tx: ApyxVaultTxRecord | null; error?: string; errorCode?: string }> {
     return this.enqueueVaultTxWork(async () => {
       if (!this.wallet || this.walletMode() !== 'vault') {
         const err = new ContractError(409, 'vault_mode_required', '当前非 Vault 模式，无法执行链上金库风控交易');
         if (options.throwOnError) throw err;
-        return { tx: null, error: err.message };
+        return { tx: null, error: err.message, errorCode: err.code };
       }
       const vaultAddr = this.vaultAddress()!;
       const opAddr = this.operatorAddress()!;
@@ -2123,20 +2388,21 @@ export class ApyxExecEngine {
       if (this.store.listPendingVaultTxs(vaultAddr).length > 0) {
         const err = new ContractError(409, 'vault_tx_pending', '已有在途 Vault 链上交易等待确认');
         if (options.throwOnError) throw err;
-        return { tx: null, error: err.message };
+        return { tx: null, error: err.message, errorCode: err.code };
       }
 
-      const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), options.signal);
+      const rpc = this.rpcForWallet(this.wallet, options.signal);
       let plan;
       try {
-        plan = await planVaultOperatorTx(rpc, vaultAddr, opAddr, expectedCodeHash, action);
+        plan = await planVaultOperatorTx(rpc, vaultAddr, opAddr, expectedCodeHash, action, { urgentGas: options.urgentGas });
       } catch (error) {
+        const errorCode = error instanceof ContractError ? error.code : undefined;
         if (options.throwOnError) {
           if (error instanceof ContractError) throw error;
           throw new ContractError(502, 'rpc_failed', `估算 Vault 链上交易失败：${sanitizeExecError(error)}`);
         }
         await this.refreshWalletOnchainState(options.signal, true).catch(() => undefined);
-        return { tx: null, error: this.handleVaultTxFailure(error, action.kind) };
+        return { tx: null, error: this.handleVaultTxFailure(error, action.kind), errorCode };
       }
 
       let signed: ReturnType<typeof signVaultOperatorTx>;
@@ -2239,10 +2505,46 @@ export class ApyxExecEngine {
     return work;
   }
 
+  private computeAnchorForSnapshot(
+    snap: ApyxSnapshotView,
+    strcLiveUsd: number | null,
+    minCappedCr: number,
+    nowMs: number,
+    liveFromBinanceConnector: boolean,
+  ): ConservativeAnchorResult {
+    const refUsd = anchorStrcRef(snap.protocol, liveFromBinanceConnector);
+    const sameCrRound = Boolean(
+      snap.protocol.cappedCrRoundId
+      && this.lastSeenCrRoundId === snap.protocol.cappedCrRoundId,
+    );
+    return computeConservativeAnchor({
+      cappedCr: snap.protocol.cappedCr,
+      cappedCrOffHours: snap.protocol.cappedCrOffHours,
+      cappedCrUpdatedAt: snap.protocol.cappedCrUpdatedAt,
+      strcRefUsd: refUsd,
+      strcRefSource: refUsd !== null ? snap.protocol.strcRefSource : null,
+      strcOracleUpdatedAt: snap.protocol.strcOracleUpdatedAt,
+      strcLiveUsd,
+      minCappedCr,
+      nowMs,
+      strcPriceAtCrUpdate: sameCrRound ? this.lastCrStrcPrice : null,
+    });
+  }
+
   private async runTick(signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.closed || this.draining) return;
-    this.lastTickAt = this.now();
+    const tickNow = this.now();
+    this.lastTickAt = tickNow;
     this.scheduleLegacyReceipts(signal);
+
+    // 0. 周期刷新运行态 runtime_intent.updatedAt 心跳（防止长驻进程 OOM 崩溃后因初始 updatedAt 过久被误判停机超期）
+    if ((this.status === 'running' || this.status === 'paused') && tickNow - this.lastRuntimeIntentHeartbeatAt >= RUNTIME_INTENT_HEARTBEAT_MS) {
+      try {
+        this.persistRuntimeIntent(this.status);
+      } catch (err) {
+        this.log(`刷新 runtime_intent 心跳失败：${sanitizeExecError(err)}`);
+      }
+    }
 
     // 1. 首次冷启动恢复
     if (!this.bootRecovered) {
@@ -2281,7 +2583,7 @@ export class ApyxExecEngine {
       const refreshed = await this.refreshWalletOnchainState(signal, true);
       postFillRefreshFailed = refreshed === null || this.onchainWalletError !== null;
       if (postFillRefreshFailed) {
-        const previous = this.wallet?.mode === 'vault' ? this.vaultReadHistory.get(this.wallet)?.budget : null;
+        const previous = this.wallet?.mode === 'vault' ? this.getVaultReadHistory(this.wallet)?.budget : null;
         this.pruneVerifiedLiveBuyFills(epochNow, this.onchainWallet ?? previous ?? null, false);
       }
     }
@@ -2312,7 +2614,7 @@ export class ApyxExecEngine {
     };
     if (unverifiedUsdcRaw > 0n || (needsPostFillRefresh && (postFillRefreshFailed || this.onchainWalletError !== null))) {
       const previous = postFillRefreshFailed && epochNow === this.walletEpoch && this.wallet?.mode === 'vault'
-        ? this.vaultReadHistory.get(this.wallet)?.budget : null;
+        ? this.getVaultReadHistory(this.wallet)?.budget : null;
       const latestOnchain = this.onchainWallet ?? previous;
       const baseBalRaw = latestOnchain ? BigInt(latestOnchain.usdcBalanceRaw) : 0n;
       const baseAllowRaw = latestOnchain ? BigInt(latestOnchain.usdcAllowanceRaw) : 0n;
@@ -2333,9 +2635,13 @@ export class ApyxExecEngine {
       };
     }
 
-    // 5. 仅在 running / paused 状态自动推进待退出或超时持仓（stopped / halted 绝不自动发实盘卖单）
-    if ((this.status === 'running' || this.status === 'paused') && !this.draining) {
-      await this.evaluateExitPositions(snap, strcLive.binanceBook, signal);
+    // 5. running / paused 自动推进退出卖单与平空；halted 绝不发新卖单，但允许继续平清 apxUSD 已卖清仓位的残余裸空（L084 减险）
+    if (!this.draining) {
+      if (this.status === 'running' || this.status === 'paused') {
+        await this.evaluateExitPositions(snap, strcLive.binanceBook, signal, false);
+      } else if (this.status === 'halted') {
+        await this.evaluateExitPositions(snap, strcLive.binanceBook, signal, true);
+      }
     }
 
     // 6. 若未处于 running，不挂新单；记录控制代次与会话编号防止与 pause/stop/emergencyCancel 竞态
@@ -2362,14 +2668,14 @@ export class ApyxExecEngine {
       }
     }
 
-    // 9. 保守实时锚计算与梯度挂单同步
-    const anchor = computeConservativeAnchor({
-      cappedCr: snap.protocol.cappedCr,
-      cappedCrOffHours: snap.protocol.cappedCrOffHours,
-      strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
-      strcLiveUsd: strcLive.price,
-      minCappedCr: cfg.minCappedCr,
-    });
+    // 9. 保守实时锚计算与梯度挂单同步（v0.203.1 CR 时刻基准 + P0-5 7天陈旧上限与异步错位校验）
+    const anchor = this.computeAnchorForSnapshot(
+      snap,
+      strcLive.price,
+      cfg.minCappedCr,
+      this.now(),
+      strcLive.source === 'binance_connector',
+    );
     if (!anchor.ok || anchor.anchorCr === null) {
       this.blockReason = anchor.reason ?? '定价锚不可用';
       await this.cancelAllActiveBuyOrders(this.blockReason, signal);
@@ -2377,7 +2683,7 @@ export class ApyxExecEngine {
     }
     if (!this.isQuoteContextValid(tickEpoch, tickSessionId)) return;
     this.blockReason = null;
-    await this.syncBuyLadder(anchor.anchorCr, strcLive.price, signal, tickEpoch, tickSessionId, hedgeVersion, cfg, postFill);
+    await this.syncBuyLadder(anchor, snap, strcLive.price, signal, tickEpoch, tickSessionId, hedgeVersion, cfg, postFill);
   }
 
   private async tryAutoResume(parentSignal: AbortSignal): Promise<void> {
@@ -2443,228 +2749,287 @@ export class ApyxExecEngine {
         return;
       }
 
-      if (intent.mode === 'live') {
-        const attemptCtrl = new AbortController();
-        this.autoResumeAttemptCtrl = attemptCtrl;
-        try {
-          const bootSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
-          const preflightSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
-          if (!this.bootRecovered) {
-            await this.recoverOnBoot(bootSignal);
+      let resumeClaimToken: symbol | null = null;
+      let resumeClaimAccountKey: string | null = null;
+      let resumeClaimCommitted = false;
+      try {
+        if (intent.mode === 'live') {
+          const attemptCtrl = new AbortController();
+          this.autoResumeAttemptCtrl = attemptCtrl;
+          try {
+            // #14 P3-3：bootSignal 与 preflightSignal 解耦，避免 recoverOnBoot 耗时耗尽后续钱包/Binance/L205 预检超时预算
+            const bootSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+            if (!this.bootRecovered) {
+              await this.recoverOnBoot(bootSignal);
+              if (this.haltReason !== null) return;
+              if (!stillValid()) return;
+              if (!this.bootRecovered) {
+                deferTransient(this.bootRecoveryError ?? '冷启动核对尚未完成');
+                return;
+              }
+            }
+            const preflightSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+
+            if (!this.wallet || this.walletError) {
+              failDeterministic(`热钱包不可用或已移除：${this.walletError ?? '未录入'}`);
+              return;
+            }
+            try {
+              this.verifyDiskWalletForLive();
+            } catch (err) {
+              if (this.autoResumeView.state !== 'blocked') {
+                this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+              }
+              return;
+            }
+            if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
+              failDeterministic('热钱包或 Vault 金库身份已变更，已拒绝自动恢复实盘');
+              return;
+            }
+            if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
+              failDeterministic('Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
+              return;
+            }
+
+            // P1-7：自动恢复异步预检前同步登记进程级 L205 占号锁，消除并发 tryAutoResume/start TOCTOU
+            const resumeKey = hedgeAccountKey(this.binanceBinding);
+            if (this.l205Coordinator && resumeKey) {
+              const claim = this.l205Coordinator.beginActivation('cow', resumeKey, this.l205ExternalChecks());
+              if (!claim.ok) {
+                this.l205BlockedReason = claim.reason;
+                failDeterministic(claim.reason);
+                return;
+              }
+              resumeClaimToken = claim.token;
+              resumeClaimAccountKey = resumeKey;
+            }
+
+            const activeLivePos = this.store.listActivePositions('live');
+            const hasActiveLivePos = activeLivePos.length > 0;
+            const attention = activeLivePos.filter(p => p.status === 'attention');
+            if (attention.length > 0) {
+              failDeterministic(`存在 ${attention.length} 笔待人工核对的异常持仓，已拒绝自动恢复实盘`);
+              return;
+            }
+            const modeNow = this.walletMode();
+            const tradeAddr = this.tradingAddress();
+            if (modeNow && tradeAddr) {
+              const foreignPos = activeLivePos.filter(p => p.walletMode !== modeNow || p.tradingAddress?.toLowerCase() !== tradeAddr);
+              if (foreignPos.length > 0) {
+                failDeterministic(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓`);
+                return;
+              }
+              const foreignOrders = this.store.listTrackingCowOrders('live').filter(o => o.walletMode !== modeNow || lower(o.owner) !== tradeAddr);
+              if (foreignOrders.length > 0) {
+                failDeterministic(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单`);
+                return;
+              }
+            }
+            const key = hedgeAccountKey(this.binanceBinding);
+            if (activeLivePos.some(pos => !key || pos.binanceAccountKey !== key)) {
+              failDeterministic('未结持仓的原 Binance 账户缺失或与当前配置不符');
+              return;
+            }
+            if (this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && (!key || o.binanceAccountKey !== key))) {
+              failDeterministic('未结 CoW 买单的原 Binance 对冲账户缺失或与当前配置不符');
+              return;
+            }
+            if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
+              deferTransient('仍有在途 STRC 对冲委托尚未结清');
+              return;
+            }
+
+            const beforeAppliedSeq = this.walletPollAppliedSeq;
+            const walletState = await this.refreshWalletOnchainState(preflightSignal, true);
             if (this.haltReason !== null) return;
             if (!stillValid()) return;
-            if (!this.bootRecovered) {
-              deferTransient(this.bootRecoveryError ?? '冷启动核对尚未完成');
+            if ((!walletState && this.walletPollAppliedSeq <= beforeAppliedSeq) || !this.onchainWallet || this.onchainWalletError) {
+              deferTransient(`无法核对以太坊主网钱包状态：${this.onchainWalletError ?? '节点不可用'}`);
               return;
             }
-          }
 
-          if (!this.wallet || this.walletError) {
-            failDeterministic(`热钱包不可用或已移除：${this.walletError ?? '未录入'}`);
-            return;
-          }
-          try {
-            this.verifyDiskWalletForLive();
-          } catch (err) {
-            if (this.autoResumeView.state !== 'blocked') {
-              this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+            if (this.wallet.mode === 'vault') {
+              const pendingUnlocated = this.store.unlocatedDeploys(walletOperatorAddress(this.wallet), 1)[0];
+              if (pendingUnlocated) {
+                failDeterministic(`旧金库部署 ${pendingUnlocated.txHash} 的原发送者或 nonce 尚待核实，请核验后再手动启动实盘`);
+                return;
+              }
+              const v = this.onchainVault;
+              if (!v) {
+                deferTransient('尚未读到通用金库合约链上状态');
+                return;
+              }
+              if (!v.codeVerified && !v.codeHashMismatch && !v.codeMissing && !v.stateReadUnauthorized && Boolean(v.error)) {
+                deferTransient(v.error!);
+                return;
+              }
+              const vIssue = vaultIdentityError(v, walletExpectedOwner(this.wallet));
+              if (vIssue) {
+                if (vIssue.status === 502) {
+                  deferTransient(vIssue.message);
+                  return;
+                }
+                failDeterministic(vIssue.message);
+                return;
+              }
+              if (v.error) {
+                deferTransient(`读取通用金库状态失败：${v.error}`);
+                return;
+              }
+              if (v.paused !== false) {
+                failDeterministic('金库当前处于链上暂停状态（paused=true），需冷钱包 Owner 执行 unpause');
+                return;
+              }
+              if (v.orderEpoch === null || BigInt(v.orderEpoch) <= 0n) {
+                failDeterministic('金库 orderEpoch 无效（须 > 0）');
+                return;
+              }
+              if (v.maxBuyPriceRaw === null || BigInt(v.maxBuyPriceRaw) <= 0n) {
+                failDeterministic('金库静态买价上限 maxBuyPrice 为 0，当前禁止挂买单');
+                return;
+              }
+              if (v.maxOrderDuration === null || v.maxOrderDuration < 60) {
+                failDeterministic(`金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration ?? '未知'}s）低于 60s 最低要求`);
+                return;
+              }
+              if (this.configState.config.orderTtlSec > v.maxOrderDuration) {
+                failDeterministic(`配置 orderTtlSec（${this.configState.config.orderTtlSec}s）超出金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration}s）`);
+                return;
+              }
             }
-            return;
-          }
-          if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
-            failDeterministic('热钱包或 Vault 金库身份已变更，已拒绝自动恢复实盘');
-            return;
-          }
-          if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
-            failDeterministic('Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
-            return;
-          }
 
-        const activeLivePos = this.store.listActivePositions('live');
-        const hasActiveLivePos = activeLivePos.length > 0;
-        const attention = activeLivePos.filter(p => p.status === 'attention');
-        if (attention.length > 0) {
-          failDeterministic(`存在 ${attention.length} 笔待人工核对的异常持仓，已拒绝自动恢复实盘`);
-          return;
-        }
-        const modeNow = this.walletMode();
-        const tradeAddr = this.tradingAddress();
-        if (modeNow && tradeAddr) {
-          const foreignPos = activeLivePos.filter(p => p.walletMode !== modeNow || p.tradingAddress?.toLowerCase() !== tradeAddr);
-          if (foreignPos.length > 0) {
-            failDeterministic(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓`);
-            return;
-          }
-          const foreignOrders = this.store.listTrackingCowOrders('live').filter(o => o.walletMode !== modeNow || lower(o.owner) !== tradeAddr);
-          if (foreignOrders.length > 0) {
-            failDeterministic(`存在 ${foreignOrders.length} 笔属于其他交易钱包的未结实盘 CoW 挂单`);
-            return;
-          }
-        }
-        const key = hedgeAccountKey(this.binanceBinding);
-        if (activeLivePos.some(pos => !key || pos.binanceAccountKey !== key)) {
-          failDeterministic('未结持仓的原 Binance 账户缺失或与当前配置不符');
-          return;
-        }
-        if (this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && (!key || o.binanceAccountKey !== key))) {
-          failDeterministic('未结 CoW 买单的原 Binance 对冲账户缺失或与当前配置不符');
-          return;
-        }
-        if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) {
-          deferTransient('仍有在途 STRC 对冲委托尚未结清');
-          return;
-        }
-
-        const beforeAppliedSeq = this.walletPollAppliedSeq;
-        const walletState = await this.refreshWalletOnchainState(preflightSignal, true);
-        if (this.haltReason !== null) return;
-        if (!stillValid()) return;
-        if ((!walletState && this.walletPollAppliedSeq <= beforeAppliedSeq) || !this.onchainWallet || this.onchainWalletError) {
-          deferTransient(`无法核对以太坊主网钱包状态：${this.onchainWalletError ?? '节点不可用'}`);
-          return;
-        }
-
-        if (this.wallet.mode === 'vault') {
-          const pendingUnlocated = this.store.unlocatedDeploys(walletOperatorAddress(this.wallet), 1)[0];
-          if (pendingUnlocated) {
-            failDeterministic(`旧金库部署 ${pendingUnlocated.txHash} 的原发送者或 nonce 尚待核实，请核验后再手动启动实盘`);
-            return;
-          }
-          const v = this.onchainVault;
-          if (!v) {
-            deferTransient('尚未读到通用金库合约链上状态');
-            return;
-          }
-          if (!v.codeVerified && !v.codeHashMismatch && !v.codeMissing && !v.stateReadUnauthorized && Boolean(v.error)) {
-            deferTransient(v.error!);
-            return;
-          }
-          const vIssue = vaultIdentityError(v, walletExpectedOwner(this.wallet));
-          if (vIssue) {
-            if (vIssue.status === 502) {
-              deferTransient(vIssue.message);
+            try {
+              await this.hedger.readRules(preflightSignal, true);
+              await this.hedger.readBook(preflightSignal, this.configState.config.maxStrcStaleSec * 1000);
+            } catch (error) {
+              if (!stillValid()) return;
+              deferTransient(`Binance STRCUSDT 预检失败：${sanitizeExecError(error)}`);
               return;
             }
-            failDeterministic(vIssue.message);
-            return;
-          }
-          if (v.error) {
-            deferTransient(`读取通用金库状态失败：${v.error}`);
-            return;
-          }
-          if (v.paused !== false) {
-            failDeterministic('金库当前处于链上暂停状态（paused=true），需冷钱包 Owner 执行 unpause');
-            return;
-          }
-          if (v.orderEpoch === null || BigInt(v.orderEpoch) <= 0n) {
-            failDeterministic('金库 orderEpoch 无效（须 > 0）');
-            return;
-          }
-          if (v.maxBuyPriceRaw === null || BigInt(v.maxBuyPriceRaw) <= 0n) {
-            failDeterministic('金库静态买价上限 maxBuyPrice 为 0，当前禁止挂买单');
-            return;
-          }
-          if (v.maxOrderDuration === null || v.maxOrderDuration < 60) {
-            failDeterministic(`金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration ?? '未知'}s）低于 60s 最低要求`);
-            return;
-          }
-          if (this.configState.config.orderTtlSec > v.maxOrderDuration) {
-            failDeterministic(`配置 orderTtlSec（${this.configState.config.orderTtlSec}s）超出金库 GuardConfig.maxOrderDuration（${v.maxOrderDuration}s）`);
-            return;
-          }
-        }
+            if (!stillValid()) return;
 
-        try {
-          await this.hedger.readRules(preflightSignal, true);
-          await this.hedger.readBook(preflightSignal, this.configState.config.maxStrcStaleSec * 1000);
-        } catch (error) {
-          if (!stillValid()) return;
-          deferTransient(`Binance STRCUSDT 预检失败：${sanitizeExecError(error)}`);
-          return;
-        }
-        if (!stillValid()) return;
-
-        await this.refreshL205Status(preflightSignal, true);
-        if (!stillValid()) return;
-        if (this.l205BlockedReason) {
-          if (this.l205BlockedReason.startsWith('L205 隔离核验读取失败')) {
-            deferTransient(this.l205BlockedReason);
-          } else {
-            failDeterministic(this.l205BlockedReason);
-          }
-          return;
-        }
-
-        // P0-1：显式按 intent.mode 查当日已实现亏损，禁止误读重启默认 observe 账本
-        const dailyLoss = this.dailyLossReason(this.now(), this.configState.config, intent.mode);
-        if (dailyLoss) {
-          failDeterministic(dailyLoss);
-          return;
-        }
-
-        // P1-1：存在活跃实盘持仓时允许恢复 running（保障自动退出与平空保护，新挂买单仍受运行时风控拦截）；
-        // 无活跃持仓时，瞬态预言机异常走退避重试，确定性资金/授权/Gas 缺口走阻断。
-        if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
-          const cfg = this.configState.config;
-          const gasIssues = this.buyGasBlockers(this.onchainWallet, modeNow, cfg.minEthGas);
-          if (gasIssues.length > 0) {
-            failDeterministic(gasIssues[0]!);
-            return;
-          }
-          const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
-          const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
-          const minTierUsdc = Math.min(...cfg.tiers.filter(t => t.enabled).map(t => t.amountUsdc));
-          const fundPrefix = modeNow === 'vault' ? 'Vault 金库' : '热钱包';
-          if (usdc < minTierUsdc) {
-            failDeterministic(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
-            return;
-          }
-          if (allowUsdc < minTierUsdc) {
-            failDeterministic(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
-            return;
-          }
-        }
-
-          // P2-2（L091/L207）：全部网络 await 结束、切态落盘前同步复核磁盘钱包未被吊销
-          try {
-            this.verifyDiskWalletForLive();
-          } catch (err) {
-            if (this.autoResumeView.state !== 'blocked') {
-              this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+            await this.refreshL205Status(preflightSignal, true);
+            if (!stillValid()) return;
+            if (this.l205BlockedReason) {
+              if (this.l205BlockedReason.startsWith('L205 隔离核验读取失败')) {
+                deferTransient(this.l205BlockedReason);
+              } else {
+                failDeterministic(this.l205BlockedReason);
+              }
+              return;
             }
-            return;
+
+            // P0-1：显式按 intent.mode 查当日已实现亏损，禁止误读重启默认 observe 账本
+            const dailyLoss = this.dailyLossReason(this.now(), this.configState.config, intent.mode);
+            if (dailyLoss) {
+              failDeterministic(dailyLoss);
+              return;
+            }
+
+            // P1-1 + #14 P3-3：存在活跃实盘持仓时允许恢复 running（保障自动退出与平空保护）；
+            // 无活跃持仓时额外预检 cappedCr / 保守锚（CR 跌破安全下限确定性阻断，预言机暂不可用瞬态退避）以及确定性资金/授权/Gas 缺口。
+            if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
+              const cfg = this.configState.config;
+              const snap = this.getMonitorSnapshot();
+              if (snap.protocol.cappedCr !== null && snap.protocol.cappedCr < cfg.minCappedCr) {
+                failDeterministic(`链上 Capped CR（${snap.protocol.cappedCr.toFixed(4)}）跌破安全下限 ${cfg.minCappedCr.toFixed(4)}，拒绝自动恢复实盘`);
+                return;
+              }
+              const snapAttempted = snap.sources.rpc.at !== null
+                || snap.protocol.cappedCr !== null
+                || (snap.sources.rpc.error !== null && snap.sources.rpc.error !== '尚未采集');
+              if (snapAttempted) {
+                if (!snap.sources.rpc.ok || snap.protocol.cappedCr === null) {
+                  deferTransient('以太坊主网监控快照或 Capped CR 预言机尚未就绪');
+                  return;
+                }
+                const bookNow = this.hedger.lastBook();
+                const strcMid = bookNow ? (Number(bookNow.bid) + Number(bookNow.ask)) / 2 : null;
+                const anchorPre = this.computeAnchorForSnapshot(snap, strcMid, cfg.minCappedCr, this.now(), bookNow !== null);
+                if (!anchorPre.ok || anchorPre.anchorCr === null) {
+                  deferTransient(anchorPre.reason ?? 'Capped CR 保守锚预检未就绪');
+                  return;
+                }
+              }
+              const gasIssues = this.buyGasBlockers(this.onchainWallet, modeNow, cfg.minEthGas);
+              if (gasIssues.length > 0) {
+                failDeterministic(gasIssues[0]!);
+                return;
+              }
+              const usdc = scaleBigInt(BigInt(this.onchainWallet.usdcBalanceRaw), APYX_DECIMALS.usdc, 2);
+              const allowUsdc = scaleBigInt(BigInt(this.onchainWallet.usdcAllowanceRaw), APYX_DECIMALS.usdc, 2);
+              const minTierUsdc = Math.min(...cfg.tiers.filter(t => t.enabled).map(t => t.amountUsdc));
+              const fundPrefix = modeNow === 'vault' ? 'Vault 金库' : '热钱包';
+              if (usdc < minTierUsdc) {
+                failDeterministic(`${fundPrefix} USDC 余额（$${usdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+                return;
+              }
+              if (allowUsdc < minTierUsdc) {
+                failDeterministic(`${fundPrefix} USDC 对 CoW VaultRelayer 授权（$${allowUsdc.toFixed(2)}）低于最小单档金额 $${minTierUsdc}`);
+                return;
+              }
+            }
+
+            // P2-2（L091/L207）：全部网络 await 结束、切态落盘前同步复核磁盘钱包未被吊销并晋升同步占号锁
+            try {
+              this.verifyDiskWalletForLive();
+            } catch (err) {
+              if (this.autoResumeView.state !== 'blocked') {
+                this.blockAutoResume(intent, err instanceof Error ? err.message : '磁盘热钱包校验失败（L207）', pending.attempts + 1);
+              }
+              return;
+            }
+            if (this.l205Coordinator && resumeClaimToken && resumeClaimAccountKey) {
+              const committed = this.l205Coordinator.commitActivation('cow', resumeClaimAccountKey, resumeClaimToken, this.l205ExternalChecks());
+              if (!committed.ok) {
+                this.l205BlockedReason = committed.reason;
+                failDeterministic(committed.reason);
+                return;
+              }
+              this.l205ActiveToken = resumeClaimToken;
+              resumeClaimCommitted = true;
+            }
+          } finally {
+            attemptCtrl.abort();
+            if (this.autoResumeAttemptCtrl === attemptCtrl) this.autoResumeAttemptCtrl = null;
           }
-        } finally {
-          attemptCtrl.abort();
-          if (this.autoResumeAttemptCtrl === attemptCtrl) this.autoResumeAttemptCtrl = null;
+        }
+
+        if (!stillValid()) {
+          if (resumeClaimCommitted) this.releaseL205ActiveClaim();
+          return;
+        }
+        this.mode = intent.mode;
+        this.status = intent.desiredStatus;
+        this.sessionSeq++;
+        this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
+        this.controlEpoch++;
+        this.haltReason = null;
+        this.cooldownUntil = null;
+        this.cooldownReason = null;
+        this.blockReason = null;
+        this.consecutiveCowErrors = 0;
+        this.cowApiFrozenUntil = 0;
+        this.cowApiFreezeReason = null;
+        this.pendingAutoResume = null;
+        const msg = `服务更新/重启核验通过，已自动恢复${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态（继续跟踪既有持仓退出）' : '运行'}`;
+        this.autoResumeView = {
+          state: 'resumed',
+          targetStatus: intent.desiredStatus,
+          targetMode: intent.mode,
+          message: msg,
+          at: this.now(),
+          attempts: pending.attempts + 1,
+          lastError: null,
+        };
+        this.persistRuntimeIntent(intent.desiredStatus);
+        this.onWakeFeed?.();
+        this.onAlert?.('apyx-progress', `【Apyx 脱锚执行已自动恢复】${msg}`);
+      } finally {
+        if (!resumeClaimCommitted && this.l205Coordinator && resumeClaimToken) {
+          this.l205Coordinator.releaseActivation('cow', resumeClaimToken);
         }
       }
-
-      if (!stillValid()) return;
-      this.mode = intent.mode;
-      this.status = intent.desiredStatus;
-      this.sessionSeq++;
-      this.sessionId = `apx-s-${this.now()}-${this.sessionSeq}`;
-      this.controlEpoch++;
-      this.haltReason = null;
-      this.cooldownUntil = null;
-      this.cooldownReason = null;
-      this.blockReason = null;
-      this.consecutiveCowErrors = 0;
-      this.pendingAutoResume = null;
-      const msg = `服务更新/重启核验通过，已自动恢复${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态（继续跟踪既有持仓退出）' : '运行'}`;
-      this.autoResumeView = {
-        state: 'resumed',
-        targetStatus: intent.desiredStatus,
-        targetMode: intent.mode,
-        message: msg,
-        at: this.now(),
-        attempts: pending.attempts + 1,
-        lastError: null,
-      };
-      this.persistRuntimeIntent(intent.desiredStatus);
-      this.onWakeFeed?.();
-      this.onAlert?.('apyx-progress', `【Apyx 脱锚执行已自动恢复】${msg}`);
     });
   }
 
@@ -2783,7 +3148,7 @@ export class ApyxExecEngine {
             } else {
               const pair = (remote.sellToken === USDC_LOWER && remote.buyToken === APX_LOWER)
                 || (remote.sellToken === APX_LOWER && remote.buyToken === USDC_LOWER);
-              if (pair && remote.appDataHash === COW_DEFAULT_APP_DATA_HASH) orphanReports.set(remote.uid, remote);
+              if (pair && isKnownCowAppDataHash(remote.appDataHash)) orphanReports.set(remote.uid, remote);
             }
           }
           if (orphanReports.size) this.store.enqueueCowOrphans(tradeAddr, mode, orphanReports.keys());
@@ -2810,7 +3175,7 @@ export class ApyxExecEngine {
               if (!this.store.getCowOrder(uid)) {
                 const remote = orphanReports.get(uid) ?? await this.cow.getOrder(uid, signal);
                 if (epoch !== this.walletEpoch || signal.aborted) return;
-                if (!remote || remote.uid !== uid || remote.appDataHash !== COW_DEFAULT_APP_DATA_HASH) throw new Error('缺少原 UID 的本模块签名订单');
+                if (!remote || remote.uid !== uid || !isKnownCowAppDataHash(remote.appDataHash)) throw new Error('缺少原 UID 的本模块签名订单');
                 if (await this.recoverCowOrphan(walletSnap, remote, epoch, signal)) orphanUids.push(uid);
               }
             } catch (error) {
@@ -2930,7 +3295,7 @@ export class ApyxExecEngine {
     const nowMs = this.now();
     const sell = scaleBigInt(BigInt(remote.sellAmount), isBuy ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, 6);
     const buy = scaleBigInt(BigInt(remote.buyAmount), isBuy ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc, 6);
-    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), signal);
+    const rpc = this.rpcForWallet(wallet, signal);
     const fill = await this.readCowFillAt(rpc, remote.uid);
     if (epoch !== this.walletEpoch || signal.aborted) return false;
     const closedWindow = fill.coversExpiry && nowMs >= (remote.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) * 1000;
@@ -2990,11 +3355,14 @@ export class ApyxExecEngine {
     for (const order of this.store.unverifiedArchivedCowOrders(8)) {
       if (signal.aborted || epoch !== this.walletEpoch) return;
       try {
-        const digest = computeCowOrderDigest(hashCowOrderStruct({
-          sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner, sellAmount: BigInt(order.sellAmountRaw),
-          buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash: COW_DEFAULT_APP_DATA_HASH,
-        }));
-        if (packCowOrderUid(digest, order.owner, order.validTo) !== order.orderUid) throw new Error('旧库签名条款无法还原 UID');
+        const matched = COW_KNOWN_APP_DATA_HASHES.some(appDataHash => {
+          const digest = computeCowOrderDigest(hashCowOrderStruct({
+            sellToken: order.sellToken, buyToken: order.buyToken, receiver: order.owner, sellAmount: BigInt(order.sellAmountRaw),
+            buyAmount: BigInt(order.buyAmountRaw), validTo: order.validTo, appDataHash,
+          }));
+          return packCowOrderUid(digest, order.owner, order.validTo) === order.orderUid;
+        });
+        if (!matched) throw new Error('旧库签名条款无法还原 UID');
       } catch (error) {
         await this.markCowAttention(order, sanitizeExecError(error));
         continue;
@@ -3030,8 +3398,14 @@ export class ApyxExecEngine {
     }
   }
 
-  private async checkPositionForExecution(pos: ApyxPositionRecord, manual = false): Promise<boolean> {
-    const issue = this.hedger.positionExecutionIssue(pos);
+  private async checkPositionForExecution(
+    pos: ApyxPositionRecord,
+    manual = false,
+    options: { allowReorgUnwind?: boolean } = {},
+  ): Promise<boolean> {
+    const issue = this.hedger.positionExecutionIssue(pos, {
+      allowReorgUnwind: options.allowReorgUnwind === true,
+    });
     if (!issue) return true;
     if (issue.code !== 'position_fill_pending') {
       this.store.updatePosition({ ...pos, status: 'attention', attentionReason: issue.reason, updatedAt: this.now() });
@@ -3047,6 +3421,42 @@ export class ApyxExecEngine {
       if (signal.aborted) break;
       const pos = this.store.positionForExecution(snapshot.id);
       if (!pos || pos.status === 'attention' || pos.status === 'closed') continue;
+      if (pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged') {
+        const provIssue = this.hedger.positionExecutionIssue(pos, { allowProvisionalHedge: true });
+        if (provIssue) {
+          if (provIssue.code !== 'position_fill_pending') {
+            this.store.updatePosition({ ...pos, status: 'attention', attentionReason: provIssue.reason, updatedAt: this.now() });
+            await this.triggerHalt(provIssue.reason);
+          }
+          continue;
+        }
+        const buyOrder = this.store.listTrackingCowOrders('live').find(
+          o => o.side === 'buy_apx' && o.positionId === pos.id
+            && (o.provisionalState === 'provisional_hedging' || o.provisionalState === 'provisional_hedged'),
+        );
+        if (buyOrder) {
+          // 硬红线 #2(d) + P1-3：重启续跑预对冲前必须先核验原预确认块/主网规范链成交，已遭深重组否定立即平清停机，绝不盲开新裸空
+          const canonStatus = await this.checkProvisionalOrderReorg(buyOrder, '冷启动恢复核验预对冲买单规范链状态', signal);
+          if (canonStatus !== 'canonical') continue;
+        } else if (pos.status === 'provisional_hedging') {
+          continue;
+        }
+        if (pos.status === 'provisional_hedging') {
+          const res = await this.hedger.hedgePosition(pos.id, this.configState.config, signal, { provisional: true });
+          const latest = this.store.getPosition(pos.id);
+          if (res.ok && latest && latest.status === 'provisional_hedging') {
+            const latestOrder = this.store.listTrackingCowOrders('live').find(
+              o => o.side === 'buy_apx' && o.positionId === latest.id && o.provisionalState === 'provisional_hedging',
+            );
+            if (latestOrder) {
+              this.store.markProvisionalHedged(latestOrder.orderUid, latest.id, this.now());
+            } else {
+              this.store.updatePosition({ ...latest, status: 'provisional_hedged', updatedAt: this.now() });
+            }
+          }
+        }
+        continue;
+      }
       if (!await this.checkPositionForExecution(pos)) continue;
       if (pos.status === 'hedging') {
         const res = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
@@ -3069,7 +3479,7 @@ export class ApyxExecEngine {
     const wallet = this.wallet, epoch = this.walletEpoch;
     const rows = this.store.legacyReceipts(walletOperatorAddress(wallet), walletVaultAddress(wallet), this.now());
     if (!rows.length) return;
-    const rpc = this.makeRpc(resolveWalletRpcUrl(wallet), signal);
+    const rpc = this.rpcForWallet(wallet, signal);
     const work = (async () => {
       for (const row of rows) {
         if (signal.aborted || this.draining || this.closed || this.walletEpoch !== epoch) return;
@@ -3094,7 +3504,7 @@ export class ApyxExecEngine {
     const epoch = this.walletEpoch;
     const pending = this.store.listPendingApproveTxs(walletOperatorAddress(this.wallet));
     if (pending.length === 0) return;
-    const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+    const rpc = this.rpcForWallet(this.wallet, signal);
     for (const tx of pending) {
       if (signal.aborted || epoch !== this.walletEpoch) break;
       if (this.store.closeNeverBroadcast('approve', tx.txHash, this.now())) continue;
@@ -3178,7 +3588,7 @@ export class ApyxExecEngine {
     const epoch = this.walletEpoch, sender = walletOperatorAddress(this.wallet);
     const pending = this.store.listPendingVaultTxs(this.vaultAddress()!).filter(tx => tx.operatorAddress.toLowerCase() === sender);
     if (pending.length === 0) return filledBuyTiers;
-    const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+    const rpc = this.rpcForWallet(this.wallet, signal);
     for (const tx of pending) {
       if (signal.aborted || epoch !== this.walletEpoch) break;
       if (this.store.closeNeverBroadcast('vault', tx.txHash, this.now())) continue;
@@ -3282,6 +3692,13 @@ export class ApyxExecEngine {
     const epoch = this.walletEpoch;
     const walletSnap = this.wallet;
     if (!walletSnap) return null;
+    // #14 P2-1（L207）：每次刷新链上钱包前先核对磁盘钱包文件未被移除、损坏或替换
+    try {
+      this.requireActiveWalletOnDisk();
+    } catch {
+      return null;
+    }
+    if (epoch !== this.walletEpoch || !this.wallet) return null;
     const opAddr = walletOperatorAddress(walletSnap);
     const startedAt = this.now();
     if (!force && this.lastWalletPollAt > 0 && startedAt - this.lastWalletPollAt < this.walletPollIntervalMs(startedAt)) {
@@ -3290,7 +3707,7 @@ export class ApyxExecEngine {
     // L049 / L089：记录请求起点作节流基准，并以已落地高水位丢弃迟到的旧响应（不误弃先发先回的最新响应）
     const seq = ++this.walletPollSeq;
     this.lastWalletPollAt = startedAt;
-    const rpc = this.makeRpc(resolveWalletRpcUrl(walletSnap), signal);
+    const rpc = this.rpcForWallet(walletSnap, signal);
     try {
       const state = walletSnap.mode === 'vault'
         ? await this.readBoundVault(rpc, walletSnap)
@@ -3298,7 +3715,7 @@ export class ApyxExecEngine {
       if (epoch !== this.walletEpoch || seq <= this.walletPollAppliedSeq || this.closed || this.ioStopCtrl.signal.aborted || signal.aborted) {
         return null;
       }
-      if (walletSnap.mode === 'vault' && state.onchain.blockNumber < (this.vaultReadHistory.get(walletSnap)?.height ?? 0)) {
+      if (walletSnap.mode === 'vault' && state.onchain.blockNumber < (this.getVaultReadHistory(walletSnap)?.height ?? 0)) {
         throw new ContractError(502, 'rpc_stale', '本次金库状态低于已核实的区块高度');
       }
       this.walletPollAppliedSeq = seq;
@@ -3473,14 +3890,14 @@ export class ApyxExecEngine {
 
   private async checkRiskAndMaybeHalt(
     snap: ApyxSnapshotView,
-    strcLive: { price: number | null; fresh: boolean; ageMs: number | null },
+    strcLive: { price: number | null; fresh: boolean; ageMs: number | null; source: string },
     cfg: ApyxExecConfig,
-    _signal: AbortSignal,
+    signal: AbortSignal,
     budgetOnlyWallet?: ApyxOnchainWalletState,
   ): Promise<boolean> {
     const t = this.now();
 
-    // 1) 检查链上 Capped CR 绝对下限与单轮骤降（触发 halted）
+    // 1) 检查链上 Capped CR 绝对下限与单轮骤降（触发 halted），并同步记录 CR 更新时刻的 STRC 基线价（P0-5）
     const cr = snap.protocol.cappedCr;
     const crRound = snap.protocol.cappedCrRoundId;
     if (cr !== null) {
@@ -3489,22 +3906,92 @@ export class ApyxExecEngine {
         return true;
       }
       if (crRound && crRound !== this.lastSeenCrRoundId) {
+        const crTs = snap.protocol.cappedCrUpdatedAt;
+        const strcTs = snap.protocol.strcOracleUpdatedAt;
+        const oracleTwoWayAligned = crTs !== null && strcTs !== null && Math.abs(strcTs - crTs) <= 5 * 60_000;
+        const crIsRecent = crTs !== null && Math.abs(t - crTs) <= 5 * 60_000;
+        const canFallbackBinanceLive = crIsRecent
+          && (strcTs === null || strcTs <= crTs + 5 * 60_000)
+          && strcLive.fresh
+          && strcLive.source === 'binance_connector'
+          && strcLive.price !== null
+          && strcLive.price > 0;
+        // v0.203.1 + P0-5：优先使用 Binance 1m K 线精确对齐到 CR 更新时刻的基准价；
+        // 否则仅当 Chainlink STRC 与 CR 预言机双向对齐（|strcTs - crTs| <= 5m）才写入 Chainlink 基价，
+        // 或在 CR 更新 5m 内且 STRC 未超前 CR > 5m 且 Binance 连接器盘口新鲜时写入实时 Binance 盘口价；
+        // 盘前/夜盘 STRC 停在旧收盘（strcTs < crTs - 5m）或 STRC 先于 CR 更新（strcTs > crTs + 5m）且无 Binance K 线时，绝不写入旧价或暴跌价，必须清空基线确保 fail-closed。
+        let nextCrStrc: number | null = null;
+        if (snap.protocol.strcRefSource === 'binance_kline' && snap.protocol.strcRefUsd !== null && snap.protocol.strcRefUsd > 0) {
+          nextCrStrc = snap.protocol.strcRefUsd;
+        } else if (oracleTwoWayAligned) {
+          if (snap.protocol.strcRefSource === 'chainlink' && snap.protocol.strcRefUsd !== null && snap.protocol.strcRefUsd > 0) {
+            nextCrStrc = snap.protocol.strcRefUsd;
+          } else if (snap.protocol.strcOracleUsd !== null && snap.protocol.strcOracleUsd > 0) {
+            nextCrStrc = snap.protocol.strcOracleUsd;
+          } else if (canFallbackBinanceLive) {
+            nextCrStrc = strcLive.price!;
+          }
+        } else if (canFallbackBinanceLive) {
+          nextCrStrc = strcLive.price!;
+        }
+        const persistCrBaseline = () => {
+          this.lastSeenCrRoundId = crRound;
+          this.lastSeenCrValue = cr;
+          this.store.setMeta('last_cr_round_id', crRound);
+          this.store.setMeta('last_cr_value', String(cr));
+          if (nextCrStrc !== null) {
+            this.lastCrStrcPrice = nextCrStrc;
+            this.store.setMeta('last_cr_strc_price', String(nextCrStrc));
+          } else {
+            this.lastCrStrcPrice = null;
+            this.store.setMeta('last_cr_strc_price', null);
+          }
+        };
         if (this.lastSeenCrValue !== null && this.lastSeenCrValue > 0) {
           const dropPct = ((this.lastSeenCrValue - cr) / this.lastSeenCrValue) * 100;
           if (dropPct >= cfg.crDropStepPct) {
-            this.lastSeenCrRoundId = crRound;
-            this.lastSeenCrValue = cr;
-            this.store.setMeta('last_cr_round_id', crRound);
-            this.store.setMeta('last_cr_value', String(cr));
+            persistCrBaseline();
             await this.triggerHalt(`链上 Capped CR 单轮骤降 ${dropPct.toFixed(2)}%（触发 >= ${cfg.crDropStepPct}% 熔断）`);
             return true;
           }
         }
-        this.lastSeenCrRoundId = crRound;
-        this.lastSeenCrValue = cr;
-        this.store.setMeta('last_cr_round_id', crRound);
-        this.store.setMeta('last_cr_value', String(cr));
+        persistCrBaseline();
       }
+    }
+
+    // 1.5) P0-5：协议基本面防接飞刀检查（apyVaultRate 净值回撤、apxTotalSupply 异常增发、apyUSD/金库折价失锚）
+    const curVaultRate = snap.protocol.apyVaultRate;
+    const snapPeakRate = snap.protocol.apyVaultRatePeak ?? null;
+    const effectivePeakRate = Math.max(this.peakApyVaultRate ?? 0, snapPeakRate ?? 0) || null;
+    const curSupply = snap.protocol.apxTotalSupply;
+    const snapSupplyBase = snap.protocol.apxSupplyBaseline ?? null;
+    const effectiveSupplyBase = this.baselineApxSupply ?? snapSupplyBase;
+    const fundamentals = evaluateProtocolFundamentals({
+      apyVaultRate: curVaultRate,
+      peakApyVaultRate: effectivePeakRate,
+      apxTotalSupply: curSupply,
+      baselineApxTotalSupply: effectiveSupplyBase,
+      apyToVault: snap.ratios.apyToVault,
+    });
+    if (fundamentals.haltReason) {
+      await this.triggerHalt(fundamentals.haltReason);
+      return true;
+    }
+    if (curVaultRate !== null && curVaultRate > 0 && (this.peakApyVaultRate === null || curVaultRate > this.peakApyVaultRate)) {
+      this.peakApyVaultRate = curVaultRate;
+      this.store.setMeta('peak_apy_vault_rate', String(curVaultRate));
+    }
+    if (curSupply !== null && curSupply > 0) {
+      if (this.baselineApxSupply === null || this.baselineApxSupplyAt === null || t - this.baselineApxSupplyAt >= 24 * 3_600_000) {
+        this.baselineApxSupply = curSupply;
+        this.baselineApxSupplyAt = t;
+        this.store.setMeta('baseline_apx_supply', String(curSupply));
+        this.store.setMeta('baseline_apx_supply_at', String(t));
+      }
+    }
+    if (fundamentals.blockReason) {
+      this.blockReason = fundamentals.blockReason;
+      return true;
     }
 
     // 2) 检查当日已实现亏损硬熔断
@@ -3514,15 +4001,45 @@ export class ApyxExecEngine {
       return true;
     }
 
-    // 3) 检查待人工核对异常仓位与 L207 磁盘热私钥吊销
+    // 3) 检查待人工核对异常仓位与 L207 磁盘热私钥吊销（每次风控轮次实时复核磁盘文件）
     const attention = this.store.listActivePositions(this.mode).filter(p => p.status === 'attention');
     if (attention.length > 0) {
       await this.triggerHalt(`存在 ${attention.length} 笔待人工核对的异常持仓`);
       return true;
     }
-    if (this.mode === 'live' && !this.wallet) {
-      await this.triggerHalt('热钱包或通用金库配置已从磁盘移除（L207 吊销），实盘自动熔断停机');
-      return true;
+    if (this.mode === 'live') {
+      if (this.wallet) {
+        try {
+          this.requireActiveWalletOnDisk();
+        } catch (err) {
+          await this.triggerHalt(sanitizeExecError(err));
+          return true;
+        }
+      }
+      if (!this.wallet) {
+        await this.triggerHalt('热钱包或通用金库配置已从磁盘移除（L207 吊销），实盘自动熔断停机');
+        return true;
+      }
+    }
+
+    // 3.5) CoW OrderBook API 连续 5xx/超时仅冻结新买单，绝不阻塞退出卖单与残余平空
+    if (this.mode === 'live' && this.cowApiFrozenUntil > 0) {
+      if (t < this.cowApiFrozenUntil) {
+        this.blockReason = this.cowApiFreezeReason ?? 'CoW OrderBook API 连续异常，暂冻结新买单（退出卖单与残余平空不受影响）';
+        return true;
+      }
+      this.cowApiFrozenUntil = 0;
+      this.cowApiFreezeReason = null;
+      this.consecutiveCowErrors = 0;
+    }
+
+    // 3.6) P1-13：极端负资金费率门禁（仅阻断新买单，不影响平仓与减险）
+    if (this.mode === 'live') {
+      const fundingGate = this.hedger.checkFundingGate();
+      if (!fundingGate.ok) {
+        this.blockReason = fundingGate.reason ?? 'Binance STRCUSDT 年化资金费率极端为负，暂停新挂买单';
+        return true;
+      }
     }
 
     // 4) 检查 STRC 1m / 5m 急跌（触发买单全撤 + 冷却）
@@ -3632,6 +4149,25 @@ export class ApyxExecEngine {
       this.blockReason = this.onchainWalletError ?? '尚未读到通用金库链上状态，暂停挂新买单';
       return true;
     }
+
+    // 6) P1-13：开空前 Binance 可用保证金 / 维持保证金率 / 强平距离预检（15s 节流缓存，仅当连接器提供对应只读方法时生效）
+    if (this.mode === 'live' && this.hedger.configured()) {
+      const enabledTiers = cfg.tiers.filter(tier => tier.enabled);
+      const maxTierUsdc = enabledTiers.length > 0 ? Math.max(...enabledTiers.map(tier => tier.amountUsdc)) : 0;
+      const targetNotional = maxTierUsdc * cfg.hedgeRatio;
+      if (t - this.lastMarginPreflightAt >= MARGIN_PREFLIGHT_CACHE_MS || !this.lastMarginPreflightResult.ok) {
+        this.lastMarginPreflightAt = t;
+        try {
+          this.lastMarginPreflightResult = await this.hedger.checkOpenMarginPreflight(targetNotional, signal);
+        } catch (err) {
+          this.lastMarginPreflightResult = { ok: false, reason: `Binance 保证金预检失败：${sanitizeExecError(err)}` };
+        }
+      }
+      if (!this.lastMarginPreflightResult.ok) {
+        this.blockReason = this.lastMarginPreflightResult.reason ?? 'Binance 账户可用保证金或强平距离不足，暂停挂新买单';
+        return true;
+      }
+    }
     return false;
   }
 
@@ -3646,10 +4182,47 @@ export class ApyxExecEngine {
       return;
     }
     const t = this.now();
-    const hedgeVersion = this.hedger.executionVersion();
-    if (!force && this.hedger.activeInFlightCount() === 0 && this.lastL205HedgeVersion === hedgeVersion && t - this.lastL205CheckAt < L205_REFRESH_MS) return;
+    const acctKey = hedgeAccountKey(this.binanceBinding);
+    const hedgeVersion = this.l205Coordinator && acctKey
+      ? this.l205Coordinator.accountVersion(acctKey)
+      : this.hedger.executionVersion();
+    const inFlight = this.l205Coordinator && acctKey
+      ? this.l205Coordinator.accountInFlightCount(acctKey)
+      : this.hedger.activeInFlightCount();
+    if (!force && inFlight === 0 && this.lastL205HedgeVersion === hedgeVersion && t - this.lastL205CheckAt < L205_REFRESH_MS) return;
     this.lastL205CheckAt = t;
     this.lastL205HedgeVersion = hedgeVersion;
+
+    if (this.l205Coordinator) {
+      try {
+        const activeLive = this.store.listActivePositions('live');
+        const issue = this.binanceExposureIssue(activeLive);
+        if (issue) {
+          this.l205BlockedReason = issue;
+          return;
+        }
+        const check = await this.l205Coordinator.verifyAccount({
+          engineId: 'cow',
+          binance: this.binance,
+          binding: this.binanceBinding,
+          signal,
+          queued: force,
+          extraExternal: this.l205ExternalChecks(),
+        });
+        if (check.status === 'busy_inflight') {
+          // 严禁在同账户存在在途对冲时 fail-open 清空既有 l205BlockedReason！
+          return;
+        }
+        if (check.status === 'blocked') {
+          this.l205BlockedReason = check.reason ?? 'L205 共享账本校验未通过';
+          return;
+        }
+        this.l205BlockedReason = null;
+      } catch (error) {
+        this.l205BlockedReason = `L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`;
+      }
+      return;
+    }
 
     try {
       // 1) 同进程本地锁与原生跨所规则（fail-closed）
@@ -3666,7 +4239,7 @@ export class ApyxExecEngine {
         this.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`;
         return;
       }
-      // 3) 先核对原绑定，再以该 UID 的 STRCUSDT 快照检查普通/条件挂单和实际净仓。
+      // 3) 先核对原绑定，再以该 UID 的 STRCUSDT 快照检查外部多头、挂单和实际净仓。
       const activeLive = this.store.listActivePositions('live');
       const issue = this.binanceExposureIssue(activeLive);
       if (issue) {
@@ -3674,6 +4247,16 @@ export class ApyxExecEngine {
         return;
       }
       const account = await this.hedger.readBoundAccount(signal);
+      // 即使在途对冲中，外部多头也零容忍立即阻断
+      const extLong = account.positions.find(p => p.symbol === APYX_HEDGE_SYMBOL && p.side === 'long' && !isZero(p.quantity));
+      if (extLong) {
+        this.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${extLong.quantity}`;
+        return;
+      }
+      if (!force && (inFlight > 0 || this.hedger.activeInFlightCount() > 0)) {
+        // 在途对冲期间不做空仓净额差误判，也绝不清空既有 l205BlockedReason
+        return;
+      }
       const netIssue = this.hedger.netPositionIssue(account);
       if (netIssue) {
         this.l205BlockedReason = `L205 冲突：${netIssue}`;
@@ -3690,7 +4273,45 @@ export class ApyxExecEngine {
     }
   }
 
-  /** 持续跟踪所有未终态 CoW 订单，核对实盘订单簿回报和最终链状态。 */
+  /** CoW API 连续 5xx/超时仅冻结新买单，绝不阻塞退出卖单与残余平空。 */
+  private freezeCowBuyLadder(reason: string): void {
+    const t = this.now();
+    const alreadyFrozen = this.cowApiFrozenUntil > t;
+    this.cowApiFrozenUntil = t + this.cowApiFreezeMs;
+    this.cowApiFreezeReason = reason;
+    this.blockReason = reason;
+    if (!alreadyFrozen) {
+      this.onAlert?.('apyx-fault', `【Apyx CoW 买单暂冻结】${reason}（仅冻结新买单，退出卖单与残余 STRC 平空继续运行）`);
+    }
+  }
+
+  private async prefetchRemoteCowOrders(
+    orders: readonly ApyxCowOrderRecord[],
+    signal: AbortSignal,
+    epoch: number,
+  ): Promise<Map<string, { ok: true; remote: CowRemoteOrder | null } | { ok: false; error: unknown }>> {
+    const results = new Map<string, { ok: true; remote: CowRemoteOrder | null } | { ok: false; error: unknown }>();
+    if (orders.length === 0) return results;
+    let cursor = 0;
+    const workerCount = Math.min(COW_GET_ORDER_CONCURRENCY, orders.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < orders.length) {
+        if (signal.aborted || epoch !== this.walletEpoch) return;
+        const idx = cursor++;
+        const order = orders[idx]!;
+        try {
+          const remote = await this.cow.getOrder(order.orderUid, signal);
+          results.set(order.orderUid, { ok: true, remote });
+        } catch (error) {
+          results.set(order.orderUid, { ok: false, error });
+        }
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  /** 持续跟踪所有未终态 CoW 订单，核对实盘订单簿回报和最终链状态（S5：有界并发拉取远端订单，串行落账）。 */
   private async reconcileTrackingCowOrders(
     snap: ApyxSnapshotView,
     signal: AbortSignal,
@@ -3714,6 +4335,30 @@ export class ApyxExecEngine {
       if (!trackingUids.has(uid)) this.lastFinalizingPollAt.delete(uid);
     }
 
+    // 预筛本拍需查单的实盘订单并以有界并发 4 预取，缩短多单轮询尾延迟
+    const liveToFetch: ApyxCowOrderRecord[] = [];
+    const throttledUids = new Set<string>();
+    for (const order of orderedTracking) {
+      if (order.mode !== 'live') continue;
+      const isThrottledFinalizingTail = isFinalizingRolloverTail(order, nowSec)
+        && nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
+      if (isThrottledFinalizingTail) {
+        const lastPoll = this.lastFinalizingPollAt.get(order.orderUid);
+        if (lastPoll !== undefined && nowMs >= lastPoll && nowMs - lastPoll < FINALIZING_TAIL_POLL_INTERVAL_MS) {
+          throttledUids.add(order.orderUid);
+          continue;
+        }
+        this.lastFinalizingPollAt.set(order.orderUid, nowMs);
+      }
+      liveToFetch.push(order);
+    }
+    const prefetched = liveToFetch.length > 1
+      ? await this.prefetchRemoteCowOrders(liveToFetch, signal, epoch)
+      : null;
+    if (signal.aborted || epoch !== this.walletEpoch) {
+      return { hadAnyLiveFill: false, filledBuyTiers: new Set(), erroredBuyTiers: new Set() };
+    }
+
     let hadAnyLiveFill = false;
     const filledBuyTiers = new Set<number>();
     const erroredBuyTiers = new Set<number>();
@@ -3729,23 +4374,26 @@ export class ApyxExecEngine {
         continue;
       }
 
-      const isThrottledFinalizingTail = isFinalizingRolloverTail(order, nowSec)
-        && nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC;
-      if (isThrottledFinalizingTail) {
-        const lastPoll = this.lastFinalizingPollAt.get(order.orderUid);
-        if (lastPoll !== undefined && nowMs >= lastPoll && nowMs - lastPoll < FINALIZING_TAIL_POLL_INTERVAL_MS) {
-          continue;
-        }
-        this.lastFinalizingPollAt.set(order.orderUid, nowMs);
-      }
+      if (throttledUids.has(order.orderUid)) continue;
 
       // 实盘 CoW 订单查单
       try {
-        const remote = await this.cow.getOrder(order.orderUid, signal);
+        const cached = prefetched?.get(order.orderUid);
+        let remote: CowRemoteOrder | null;
+        if (cached) {
+          if (!cached.ok) throw cached.error;
+          remote = cached.remote;
+        } else {
+          remote = await this.cow.getOrder(order.orderUid, signal);
+        }
         if (signal.aborted || epoch !== this.walletEpoch) {
           return { hadAnyLiveFill, filledBuyTiers, erroredBuyTiers };
         }
         this.consecutiveCowErrors = 0;
+        if (this.cowApiFrozenUntil > 0) {
+          this.cowApiFrozenUntil = 0;
+          this.cowApiFreezeReason = null;
+        }
         if (remote) {
           const fillInfo = await this.applyRemoteCowOrderState(order, remote, signal);
           if (fillInfo.isLiveFill) {
@@ -3756,7 +4404,9 @@ export class ApyxExecEngine {
             }
           }
         } else {
-          // 404 查无：仅在已过 validTo + 60s 宽限且链上 GPv2Settlement.filledAmount === 0 或 INVALIDATED 才判过期
+          // 404 查无：若曾做过 2 确认预对冲且预确认块已被重组否定，立即自动减险平清并停机（红线 #2 d）
+          await this.checkProvisionalOrderReorg(order, 'CoW API 查无先前预确认成交订单', signal);
+          // 仅在已过 validTo + 60s 宽限且链上 GPv2Settlement.filledAmount === 0 或 INVALIDATED 才判过期
           if (nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) {
             if (order.status === 'open' && order.cancelRequestedAt === null) {
               this.store.markCowNaturalExpired(order.orderUid);
@@ -3781,7 +4431,7 @@ export class ApyxExecEngine {
         this.noteTransientOpenCowError(order, reason);
         this.log(`查询 CoW 订单 ${order.orderUid.slice(0, 12)} 失败：${reason}`);
         if (this.consecutiveCowErrors >= MAX_CONSECUTIVE_COW_ERRORS && this.status === 'running' && this.mode === 'live') {
-          await this.triggerHalt(`CoW OrderBook API 连续异常 ${this.consecutiveCowErrors} 次：${reason}`);
+          this.freezeCowBuyLadder(`CoW OrderBook API 连续异常 ${this.consecutiveCowErrors} 次：${reason}`);
         }
         // 已过期超 60s 时，即使 CoW API 挂掉也走主网 RPC 链上核查
         if (nowSec >= order.validTo + COW_EXPIRE_CHAIN_GRACE_SEC) {
@@ -3820,13 +4470,28 @@ export class ApyxExecEngine {
     return 0n;
   }
 
+  private effectiveHedgeRatioForSnapshot(snap: ApyxSnapshotView, cfg: ApyxExecConfig, liveEstimatedCr: number | null): number {
+    return computeEffectiveHedgeRatio({
+      baseHedgeRatio: cfg.hedgeRatio,
+      cappedCrAtCap: snap.protocol.cappedCrAtCap,
+      cappedCr: snap.protocol.cappedCr,
+      liveEstimatedCr,
+    });
+  }
+
   /** 返回成交摘要：isLiveFill 驱动外层统一强刷钱包，buyUsdcRaw 驱动买单成交后 L054 余额证明与超额回撤。 */
   private async accountCowFill(order: ApyxCowOrderRecord, sold: string, bought: string, signal: AbortSignal, finalized?: CowBlockProof & { number?: number }): Promise<CowFillResult> {
     const params = { orderUid: order.orderUid, executedSellRaw: sold, executedBuyRaw: bought, updatedAt: this.now(), finalized };
+    const snap = this.getMonitorSnapshot();
+    const cfg = this.configState.config;
+    const bookNow = this.hedger.lastBook();
+    const strcMid = bookNow ? (Number(bookNow.bid) + Number(bookNow.ask)) / 2 : snap.strc.markPrice;
+    const anchorNow = this.computeAnchorForSnapshot(snap, strcMid, cfg.minCappedCr, this.now(), bookNow !== null);
+    const effectiveRatio = this.effectiveHedgeRatioForSnapshot(snap, cfg, anchorNow.liveEstimatedCr);
     let claim;
     try {
       claim = order.side === 'buy_apx'
-        ? this.store.claimBuyFillAndOpenPosition({ ...params, positionId: randomUUID(), hedgeRatio: this.configState.config.hedgeRatio })
+        ? this.store.claimBuyFillAndOpenPosition({ ...params, positionId: randomUUID(), hedgeRatio: effectiveRatio })
         : this.store.claimSellFillAndRecordExit(params);
     } catch (error) {
       await this.markCowAttention(order, `认领 CoW 成交失败：${sanitizeExecError(error)}（卖出 ${sold}，买入 ${bought}）`);
@@ -3844,6 +4509,182 @@ export class ApyxExecEngine {
       buyUsdcRaw,
       blockNumber: finalized?.number ?? null,
     };
+  }
+
+  /** 红线 #2 (d)：当 >2 块重组否定先前 2 确认预对冲成交时，自动 reduceOnly 平清预对冲空单、标异常并熔断停机告警。 */
+  private async handleProvisionalReorgNegation(
+    order: ApyxCowOrderRecord,
+    detail: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const reverted = this.store.markProvisionalReorgReverted(order.orderUid, detail, this.now());
+    if (!reverted) return;
+    const fullReason = `CoW 单 ${order.orderUid.slice(0, 12)} 预确认成交遭链上深重组否定：${detail}`;
+    this.log(fullReason);
+    this.onAlert?.('apyx-fault', `【Apyx 深重组否定预对冲】${fullReason}`);
+    if (order.side === 'buy_apx' && reverted.position) {
+      const posId = reverted.position.id;
+      await this.enqueuePositionWork(posId, async () => {
+        const latest = this.store.getPosition(posId);
+        if (!latest) return;
+        const netShort = sub(latest.hedgedStrcQty, latest.unwoundStrcQty);
+        if (cmp(netShort, '0') > 0) {
+          await this.hedger.unwindShort(latest.id, this.configState.config, signal, {
+            manualClose: true,
+            reorgUnwind: true,
+          });
+        }
+        const afterUnwind = this.store.getPosition(posId);
+        if (afterUnwind && afterUnwind.status !== 'attention') {
+          this.store.updatePosition({
+            ...afterUnwind,
+            status: 'attention',
+            attentionReason: fullReason,
+            updatedAt: this.now(),
+          });
+        }
+      });
+    } else if (order.side === 'sell_apx' && reverted.position) {
+      // P0-2（红线 #2 d）：退出卖单 2 确认预平空遭深重组否定时，链上仍持有 apxUSD 而 STRC 空单可能已平清（裸多风险），必须转 attention 阻断静默复启
+      const posId = reverted.position.id;
+      const sellReorgReason = `${fullReason}；退出卖单预平空遭重组否定，链上仍持有 apxUSD 而 STRC 空单已平清（裸多风险），请立即人工核对并重补对冲或卖出`;
+      await this.enqueuePositionWork(posId, async () => {
+        const latest = this.store.getPosition(posId);
+        if (!latest || latest.status === 'closed') return;
+        this.store.updatePosition({
+          ...latest,
+          status: 'attention',
+          attentionReason: sellReorgReason,
+          updatedAt: this.now(),
+        });
+      });
+    }
+    await this.triggerHalt(fullReason);
+  }
+
+  private async checkProvisionalOrderReorg(
+    order: ApyxCowOrderRecord,
+    contextReason: string,
+    signal: AbortSignal,
+  ): Promise<'canonical' | 're_included_pending' | 'negated' | 'unknown'> {
+    if (order.provisionalState !== 'provisional_hedging' && order.provisionalState !== 'provisional_hedged') return 'canonical';
+    if (order.provisionalBlockNumber == null || !order.provisionalBlockHash || !this.wallet) return 'unknown';
+    const rpc = this.rpcForWallet(this.wallet, signal);
+    const canon = await checkProvisionalBlockStillCanonical(rpc, order.provisionalBlockNumber, order.provisionalBlockHash);
+    if (canon === 'canonical') return 'canonical';
+    if (canon === 'unknown') return 'unknown';
+
+    // P1-3：原预确认区块哈希被替换时，先核查最新规范块 GPv2Settlement.filledAmount(orderUid)，区分「兄弟块重入规范链」与「真正否定成交」
+    const latestFilled = await readOnchainCowLatestFilledAmount(rpc, order.orderUid);
+    if (latestFilled === null) return 'unknown';
+    const expectedSell = order.provisionalSellRaw != null ? BigInt(order.provisionalSellRaw) : BigInt(order.sellAmountRaw);
+    const expectedBuy = order.provisionalBuyRaw != null ? BigInt(order.provisionalBuyRaw) : BigInt(order.buyAmountRaw);
+    if (expectedSell > 0n && latestFilled === expectedSell) {
+      let refreshed = null;
+      try {
+        refreshed = await readOnchainCowProvisionalFill(rpc, order, expectedSell, expectedBuy, this.provisionalConfirmations);
+      } catch {
+        refreshed = null;
+      }
+      if (refreshed) {
+        this.store.updateProvisionalOrderBlock(order.orderUid, refreshed.blockNumber, refreshed.blockHash, this.now());
+        this.log(
+          `CoW 单 ${order.orderUid.slice(0, 12)} 原块 #${order.provisionalBlockNumber} 遭兄弟块重组但交易已重入规范块 #${refreshed.blockNumber}（${refreshed.confirmations} 确认），已刷新预确认块并保留对冲`,
+        );
+        return 'canonical';
+      }
+      return 're_included_pending';
+    }
+    if (latestFilled === 0n || latestFilled === COW_INVALIDATED_FILLED_AMOUNT) {
+      await this.handleProvisionalReorgNegation(
+        order,
+        `${contextReason}，原预确认区块 #${order.provisionalBlockNumber}（${order.provisionalBlockHash.slice(0, 10)}…）已被主网规范链重组替换且最新链上 filledAmount=${latestFilled === 0n ? '0' : 'INVALIDATED'}`,
+        signal,
+      );
+      return 'negated';
+    }
+    return 'unknown';
+  }
+
+  /** 红线 #2 (a)(b)：在 finalized 尚未追上时，经 >=2 确认规范 Trade 日志 + filledAmount 核验后先落盘再执行快轨预对冲，绝不释放买单槽位。 */
+  private async maybeExecuteProvisionalPreHedge(
+    local: ApyxCowOrderRecord,
+    sold: bigint,
+    bought: bigint,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (local.mode !== 'live' || local.provisionalState !== null || !this.wallet) return false;
+    const orphan = local.side === 'buy_apx' ? local.tierIndex === null : local.positionId === null;
+    if (orphan || this.store.wasArchivedCowOrder(local.orderUid)) return false;
+    if (this.tradingAddress() !== local.owner.toLowerCase() || this.walletMode() !== local.walletMode) return false;
+    if (!isTrackingCowStatus(local.status)) return false;
+
+    const epoch = this.walletEpoch;
+    let prov;
+    try {
+      const rpc = this.rpcForWallet(this.wallet, signal);
+      prov = await readOnchainCowProvisionalFill(rpc, local, sold, bought, this.provisionalConfirmations);
+    } catch {
+      return false;
+    }
+    if (!prov || epoch !== this.walletEpoch || signal.aborted) return false;
+
+    const cfg = this.configState.config;
+    if (local.side === 'buy_apx') {
+      const snap = this.getMonitorSnapshot();
+      const bookNow = this.hedger.lastBook();
+      const strcMid = bookNow ? (Number(bookNow.bid) + Number(bookNow.ask)) / 2 : snap.strc.markPrice;
+      const anchorNow = this.computeAnchorForSnapshot(snap, strcMid, cfg.minCappedCr, this.now(), bookNow !== null);
+      const effectiveRatio = this.effectiveHedgeRatioForSnapshot(snap, cfg, anchorNow.liveEstimatedCr);
+      // 红线 #2 (a)：发 Binance 空单前原子落盘 provisional_hedging（L212），买单仍保持 tracking 不释放预算槽位（红线 #2 b）
+      const claim = this.store.claimProvisionalBuyFill({
+        orderUid: local.orderUid,
+        positionId: randomUUID(),
+        hedgeRatio: effectiveRatio,
+        executedSellRaw: prov.sold,
+        executedBuyRaw: prov.bought,
+        blockNumber: prov.blockNumber,
+        blockHash: prov.blockHash,
+        updatedAt: this.now(),
+      });
+      if (!claim) return false;
+      const res = await this.hedger.hedgePosition(claim.position.id, cfg, signal, { provisional: true });
+      if (res.ok) {
+        this.store.markProvisionalHedged(local.orderUid, claim.position.id, this.now());
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 2 确认快轨预对冲完成】CoW 买单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预做空 STRCUSDT ${res.filledQty}（均价 $${res.avgPrice ?? '-'}），槽位将待 finalized 终局后再释放`,
+        );
+      }
+      return true;
+    }
+
+    const claim = this.store.claimProvisionalSellFill({
+      orderUid: local.orderUid,
+      executedSellRaw: prov.sold,
+      executedBuyRaw: prov.bought,
+      blockNumber: prov.blockNumber,
+      blockHash: prov.blockHash,
+      updatedAt: this.now(),
+    });
+    if (!claim) return false;
+    const netShort = sub(claim.position.hedgedStrcQty, claim.position.unwoundStrcQty);
+    if (cmp(netShort, '0') > 0) {
+      const res = await this.hedger.unwindShort(claim.position.id, cfg, signal, {
+        provisionalSoldApxRaw: sold,
+        preferMaker: true,
+      });
+      if (res.ok) {
+        this.store.markProvisionalHedged(local.orderUid, null, this.now());
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 2 确认快轨预平空完成】CoW 卖单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预平空 STRCUSDT ${res.filledQty}，等待 finalized 终局结清`,
+        );
+      }
+    } else {
+      this.store.markProvisionalHedged(local.orderUid, null, this.now());
+    }
+    return true;
   }
 
   private async markCowAttention(order: ApyxCowOrderRecord, detail: string, fill?: { sold: bigint; bought: bigint }): Promise<void> {
@@ -3886,7 +4727,7 @@ export class ApyxExecEngine {
     }
     try {
       if (!this.wallet) throw new Error('未配置主网 RPC');
-      const fill = await this.readCowFillAt(this.makeRpc(resolveWalletRpcUrl(this.wallet), signal), order.orderUid);
+      const fill = await this.readCowFillAt(this.rpcForWallet(this.wallet, signal), order.orderUid);
       return epoch === this.walletEpoch && !signal.aborted ? { ...fill, walletEpoch: epoch } : null;
     } catch (error) {
       if (!signal.aborted && epoch === this.walletEpoch) this.notePendingCowOrder(order, `等待主网 finalized 规范区块核验：${sanitizeExecError(error)}`);
@@ -3903,7 +4744,7 @@ export class ApyxExecEngine {
     } else {
       try {
         if (!this.wallet) throw new Error('未配置主网 RPC');
-        const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+        const rpc = this.rpcForWallet(this.wallet, signal);
         const matches = await this.withCowProof(order.orderUid, 'trade', progress => matchesFinalizedCowTrade(rpc, fill, order, sold, bought, progress));
         if (fill.walletEpoch !== this.walletEpoch || signal.aborted) return false;
         if (matches) return true;
@@ -3956,7 +4797,28 @@ export class ApyxExecEngine {
 
     if (remote.status === 'fulfilled') {
       const fill = chainFill ?? await this.tryReadCowFill(local, signal);
-      if (!fill) return NO_COW_FILL;
+      // 红线 #2：当主网 finalized 尚未覆盖该成交时，先走 >=2 确认快轨预对冲（绝不释放槽位）；若先前已预对冲则持续检测深重组。
+      if (!fill || (fill.amount === 0n && !fill.coversExpiry)) {
+        if (local.provisionalState === null) {
+          await this.maybeExecuteProvisionalPreHedge(local, sold, bought, signal);
+        } else {
+          await this.checkProvisionalOrderReorg(local, '等待 finalized 期间检测预确认区块规范性', signal);
+        }
+        if (!fill) return NO_COW_FILL;
+        this.notePendingCowOrder(local, `CoW 报全额成交，主网 finalized 的 filledAmount=${fill.amount}，等待最终链覆盖有效期及结算宽限`);
+        return NO_COW_FILL;
+      }
+      // finalized 已覆盖有效期且宽限已过但链上仍为 0 成交，且曾做过预对冲 -> 确定性深重组否定成交，立即自动平清预对冲空单并熔断停机（红线 #2 d）
+      if (fill.amount === 0n && fill.coversExpiry && afterGrace
+          && (local.provisionalState === 'provisional_hedging' || local.provisionalState === 'provisional_hedged')) {
+        await this.handleProvisionalReorgNegation(
+          local,
+          '主网 finalized 已覆盖订单有效期与结算宽限且 filledAmount=0，确认先前 2 确认预对冲成交未进入最终链',
+          signal,
+        );
+        this.store.confirmCowArchive(local, 'expired', fill, this.now());
+        return NO_COW_FILL;
+      }
       if (!await this.verifyCowAmounts(local, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
       // RPC 在途时，另一条恢复路径可能已经记账、撤单或改变钱包。
       const current = this.store.getCowOrder(local.orderUid);
@@ -3968,11 +4830,41 @@ export class ApyxExecEngine {
         await this.markCowAttention(current, `最终链确认卖出 ${sold}、买入 ${bought}，需核对历史归档、订单归属和既有对冲`, { sold, bought });
         return NO_COW_FILL;
       }
+      // 红线 #2 (c)：若该 orderUid 已完成 2 确认预对冲，finalized 到达按 UID 精确去重终结，绝不双倍对冲或双倍平空！
+      if (current.provisionalState === 'provisional_hedging' || current.provisionalState === 'provisional_hedged') {
+        try {
+          const claimParams = { orderUid: current.orderUid, executedSellRaw: remote.executedSellAmount, executedBuyRaw: remote.executedBuyAmount, updatedAt: this.now(), finalized: fill };
+          if (current.side === 'buy_apx') {
+            const finalizedBuy = this.store.finalizeProvisionalBuyFill(claimParams);
+            if (!finalizedBuy) return NO_COW_FILL;
+            if (!finalizedBuy.alreadyHedged) {
+              await this.hedgeOpenedPosition(finalizedBuy.order, finalizedBuy.position, finalizedBuy.deltaApxRaw, finalizedBuy.deltaUsdcRaw, signal);
+            }
+            return { isLiveFill: current.mode === 'live', buyUsdcRaw: finalizedBuy.deltaUsdcRaw, blockNumber: fill.number };
+          }
+          const finalizedSell = this.store.finalizeProvisionalSellFill(claimParams);
+          if (!finalizedSell) return NO_COW_FILL;
+          await this.unwindAfterSellFill(finalizedSell.position, signal);
+          return { isLiveFill: current.mode === 'live', buyUsdcRaw: 0n, blockNumber: fill.number };
+        } catch (error) {
+          await this.markCowAttention(current, `预对冲订单终局核对失败：${sanitizeExecError(error)}`);
+          return NO_COW_FILL;
+        }
+      }
       return await this.accountCowFill(current, remote.executedSellAmount, remote.executedBuyAmount, signal, fill);
     }
     if (chainFill) {
       await this.reconcileCowWithoutDetails(local, signal, `订单簿报告 ${remote.status} 未成交`, chainFill);
       return NO_COW_FILL;
+    }
+
+    // 非 fulfilled 状态下若先前曾做过 2 确认预对冲，立即检测是否发生深重组
+    if (isActiveProvisionalFill(local)) {
+      const reorgOutcome = await this.checkProvisionalOrderReorg(local, `订单簿回报状态变为 ${remote.status}`, signal);
+      if (reorgOutcome === 'negated') {
+        // #68 P1：handleProvisionalReorgNegation 已标 reorg_reverted 并经 triggerHalt -> cancelAllActiveBuyOrders 撤销活买单，绝不用旧 local 快照覆写回 open
+        return NO_COW_FILL;
+      }
     }
 
     if (remote.status === 'expired' || nowSec >= local.validTo) {
@@ -3999,7 +4891,7 @@ export class ApyxExecEngine {
 
     if (remote.status === 'open') {
       const orphan = local.side === 'buy_apx' ? local.tierIndex === null : local.positionId === null;
-      if (local.status === 'canceling' || local.cancelRequestedAt !== null || orphan) {
+      if (local.status === 'canceling' || local.cancelRequestedAt !== null || orphan || (local.provisionalState === 'reorg_reverted' && nowSec < local.validTo)) {
         if (local.walletMode === 'vault') {
           // Vault 模式下若链上作废/递增代次/emergencyPause 已发出（cancelRequestedAt !== null）或在途，绝不因 CoW API 索引延迟重复打链上交易
           if (local.cancelRequestedAt === null && !this.hasPendingVaultCancelFor(local)) {
@@ -4009,7 +4901,7 @@ export class ApyxExecEngine {
           // EOA 模式下先前撤单失败或未生效，远端仍处于 open 时立即持续重发链下撤单
           await this.cancelOrderBatch([local], local.error ?? '远端仍挂单，自动重发 CoW 撤单', signal);
         }
-      } else if (local.status !== 'open' || local.error !== null) {
+      } else if (local.provisionalState === null && (local.status !== 'open' || local.error !== null)) {
         this.store.updateCowOrder({ ...local, status: 'open', updatedAt: nowMs, error: null });
       }
     }
@@ -4055,6 +4947,13 @@ export class ApyxExecEngine {
       // Vault 的 invalidateOrders 只会把零写成 max；EOA 自行调用 GPv2 则可能覆盖先前成交。
       await this.markCowAttention(current, `${detail}，实际收付待核`);
     } else {
+      if (current.provisionalState === 'provisional_hedging' || current.provisionalState === 'provisional_hedged') {
+        await this.handleProvisionalReorgNegation(
+          current,
+          `${detail}，最终链确认该预对冲订单已${invalidated ? '链上作废' : '过期零成交'}`,
+          signal,
+        );
+      }
       this.store.confirmCowArchive(current, invalidated ? 'canceled' : 'expired', fill, this.now());
     }
   }
@@ -4086,11 +4985,31 @@ export class ApyxExecEngine {
     pos: ApyxPositionRecord,
     signal: AbortSignal,
   ): Promise<void> {
+    let adlDetected = false;
+    let adlDeficit = '0';
     if (cmp(pos.hedgedStrcQty, pos.unwoundStrcQty) > 0) {
-      const unwind = await this.hedger.unwindShort(pos.id, this.configState.config, signal);
+      const unwind = await this.hedger.unwindShort(pos.id, this.configState.config, signal, { preferMaker: true });
       if (!unwind.ok) return;
+      if (unwind.adlDetected) {
+        adlDetected = true;
+        adlDeficit = unwind.adlDeficit ?? '0';
+      }
     }
     this.tryFinalizePosition(pos.id, false);
+    // P3-1：若卖出后平空检测到 ADL 漂移截断且账本仍剩残余空单未能结仓，立即转 attention 并停机告警（不依赖下一拍 running/paused 轮询）
+    if (adlDetected) {
+      const after = this.store.getPosition(pos.id);
+      if (after && after.status !== 'closed' && after.status !== 'attention') {
+        const netShort = sub(after.hedgedStrcQty, after.unwoundStrcQty);
+        const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
+        if (!isZero(netShort) && cmp(netShort, minStep) >= 0) {
+          const reason = `平空过程中检测到 Binance ADL 漂移（缺口 ${adlDeficit} STRC），已平清远端可平空仓但账本仍剩 ${netShort} STRC，须人工核对`;
+          this.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+          this.onAlert?.('apyx-fault', `【Apyx ADL 漂移待核对】持仓 ${after.id.slice(0, 8)} ${reason}`);
+          await this.triggerHalt(reason);
+        }
+      }
+    }
   }
 
   private tryFinalizePosition(positionId: string, forceClose: boolean): void {
@@ -4133,11 +5052,12 @@ export class ApyxExecEngine {
     );
   }
 
-  /** 评估已对冲持仓是否达到回归目标或最大持仓时长，自动挂出 CoW 卖单退出（仅 running/paused 且主网行情新鲜）。 */
+  /** 评估已对冲持仓是否达到回归目标或最大持仓时长，自动挂出 CoW 卖单退出（halted 时仅续平 apxUSD 已清零仓位的残余裸空 L084）。 */
   private async evaluateExitPositions(
     snap: ApyxSnapshotView,
     strcBinanceBook: { bid: string; ask: string; receivedAt: number } | null,
     signal: AbortSignal,
+    residualUnwindOnly = false,
   ): Promise<void> {
     const active = this.store.listActivePositions().filter(p => p.status === 'hedged' || p.status === 'unwinding');
     if (active.length === 0) return;
@@ -4154,15 +5074,16 @@ export class ApyxExecEngine {
         // apxUSD 已卖清（含 >=99.5% 残尘口径）但上次平空中断留有净空单时，按 positionId 串行互斥续平 STRC 空单
         await this.enqueuePositionWork(pos.id, async () => {
           const latest = this.store.getPosition(pos.id);
-          if (!latest || latest.status === 'closed' || latest.status === 'hedging' || !isPositionApxCleared(latest)) return;
+          if (!latest || latest.status === 'closed' || latest.status === 'hedging' || latest.status === 'provisional_hedging' || !isPositionApxCleared(latest)) return;
           const netShort = sub(latest.hedgedStrcQty, latest.unwoundStrcQty);
           if (cmp(netShort, '0') > 0) {
-            await this.hedger.unwindShort(latest.id, cfg, signal);
+            await this.hedger.unwindShort(latest.id, cfg, signal, { preferMaker: !residualUnwindOnly });
           }
           this.tryFinalizePosition(latest.id, false);
         });
         continue;
       }
+      if (residualUnwindOnly) continue;
       if (!rpcFresh || curveSell === null || curveSell <= 0) continue;
 
       const existingSell = this.store.listTrackingCowOrders(pos.mode)
@@ -4170,28 +5091,71 @@ export class ApyxExecEngine {
       if (existingSell) continue;
 
       const strcLive = this.resolveFreshStrcPrice(pos.mode, snap, strcBinanceBook, nowMs, maxStrcAgeMs);
-      const anchor = computeConservativeAnchor({
-        cappedCr: snap.protocol.cappedCr,
-        cappedCrOffHours: snap.protocol.cappedCrOffHours,
-        strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
-        strcLiveUsd: strcLive.price,
-        minCappedCr: cfg.minCappedCr,
-      });
+      const anchor = this.computeAnchorForSnapshot(
+        snap,
+        strcLive.price,
+        cfg.minCappedCr,
+        nowMs,
+        strcLive.source === 'binance_connector',
+      );
 
       const timedOut = nowMs - pos.openedAt >= cfg.maxHoldHours * 3_600_000;
       const anchorReady = anchor.ok && anchor.anchorCr !== null;
       // 实盘非紧急退场（无论美股盘中或休市）均须具备新鲜 Binance STRC 盘口，避免对冲端不可用时盲卖或盘中滞后退回高 cappedCr
       const liveStrcReady = pos.mode !== 'live' || strcLive.fresh;
-      const targetReached = anchorReady && liveStrcReady && (curveSell / anchor.anchorCr!) >= cfg.exitTargetRatio;
+      // S5 + P1-2：computeNetCarryDailyBps 返回「日净成本 bps」（正值=做空付资费/负 carry，负值=做空收资费/正 carry）；
+      // 仅在负 carry（netCarryDailyBps > 0，持仓持续付资费失血）时随持有天数平滑下调退出目标，正 carry 时不提前折价卖出
+      const netCarryDailyBps = computeNetCarryDailyBps({
+        strcFundingAnnualized: snap.strc.fundingAnnualized,
+        hedgeRatio: pos.hedgeRatio,
+      });
+      const holdDays = Math.max(0, (nowMs - pos.openedAt) / 86_400_000);
+      const carryAdjust = netCarryDailyBps !== null && netCarryDailyBps > 0
+        ? Math.min(0.015, (netCarryDailyBps / 10_000) * holdDays)
+        : 0;
+      const effectiveExitTargetRatio = Math.max(0.95, cfg.exitTargetRatio - carryAdjust);
+      const targetReached = anchorReady && liveStrcReady && (curveSell / anchor.anchorCr!) >= effectiveExitTargetRatio;
 
       // 非紧急退场（含 unwinding 续挂）严格要求保守锚与实盘 Binance 盘口均就绪，否则 fail-closed 等待恢复；超时强平不受此限（L084）
       if (timedOut || (anchorReady && liveStrcReady && (pos.status === 'unwinding' || targetReached))) {
         try {
-          await this.submitExitSellOrderForPosition(pos.id, timedOut, signal);
+          await this.submitExitSellOrderForPosition(pos.id, timedOut, signal, undefined, effectiveExitTargetRatio);
         } catch (error) {
           this.log(`持仓 ${pos.id.slice(0, 8)} 自动挂退出卖单失败：${sanitizeExecError(error)}`);
         }
       }
+    }
+  }
+
+  private async fetchCowExitQuotePrice(
+    actualSellRaw: bigint,
+    tradeAddr: string,
+    signingScheme: 'eip712' | 'eip1271',
+    urgent: boolean,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    if (typeof this.cow.getQuote !== 'function') return null;
+    const quoteSignal = anySignal([signal], COW_QUOTE_TIMEOUT_MS);
+    try {
+      const quote = await this.cow.getQuote({
+        sellToken: APYX_CONTRACTS.apxUsd,
+        buyToken: APYX_CONTRACTS.usdc,
+        from: tradeAddr,
+        receiver: tradeAddr,
+        sellAmountBeforeFee: actualSellRaw.toString(),
+        signingScheme,
+        priceQuality: urgent ? 'fast' : 'optimal',
+        appData: COW_DEFAULT_APP_DATA,
+        appDataHash: COW_DEFAULT_APP_DATA_HASH,
+      }, quoteSignal);
+      if (!quote) return null;
+      const qSell = BigInt(quote.sellAmount);
+      const qBuy = BigInt(quote.buyAmount);
+      if (qSell <= 0n || qBuy <= 0n) return null;
+      const price = (Number(qBuy) / 1e6) / (Number(qSell) / 1e18);
+      return Number.isFinite(price) && price > 0 ? price : null;
+    } catch {
+      return null;
     }
   }
 
@@ -4200,6 +5164,7 @@ export class ApyxExecEngine {
     urgent: boolean,
     signal: AbortSignal,
     markDispatched?: () => void,
+    exitTargetRatioOverride?: number,
   ): Promise<void> {
     return this.enqueuePositionWork(positionId, async () => {
       const initialPos = this.store.positionForExecution(positionId);
@@ -4209,8 +5174,10 @@ export class ApyxExecEngine {
         }
         return;
       }
-      if (initialPos.status === 'hedging') {
-        if (markDispatched) throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
+      if (initialPos.status === 'hedging' || initialPos.status === 'provisional_hedging' || initialPos.status === 'provisional_hedged') {
+        if (markDispatched) {
+          throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲或等待主网 finalized 终局，请稍后再操作');
+        }
         return;
       }
       if (!await this.checkPositionForExecution(initialPos, Boolean(markDispatched))) return;
@@ -4269,17 +5236,18 @@ export class ApyxExecEngine {
           throw new ContractError(502, 'rpc_stale', '以太坊主网监控行情未就绪或已过期，拒绝盲目挂出退出卖单');
         }
         const strcLive = this.resolveFreshStrcPrice('observe', snap, binanceBook, nowMs, latestMaxStrcAgeMs);
-        const anchor = computeConservativeAnchor({
-          cappedCr: snap.protocol.cappedCr,
-          cappedCrOffHours: snap.protocol.cappedCrOffHours,
-          strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
-          strcLiveUsd: strcLive.price,
-          minCappedCr: latestCfg.minCappedCr,
-        });
+        const anchor = this.computeAnchorForSnapshot(
+          snap,
+          strcLive.price,
+          latestCfg.minCappedCr,
+          nowMs,
+          strcLive.source === 'binance_connector',
+        );
+        const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
         const pricing = computeExitSellPricing({
           curveSellPrice: snap.curves.apxUsdc.spotSellPrice,
           urgent,
-          exitTargetRatio: latestCfg.exitTargetRatio,
+          exitTargetRatio: targetRatio,
           exitDiscountBps: latestCfg.exitDiscountBps,
           anchor,
           fallbackAnchorCr: pos.anchorCrAtEntry,
@@ -4287,7 +5255,7 @@ export class ApyxExecEngine {
         if (!pricing.ok) {
           throw new ContractError(502, pricing.code, pricing.reason);
         }
-        if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < latestCfg.exitTargetRatio) {
+        if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < targetRatio) {
           return;
         }
 
@@ -4392,7 +5360,7 @@ export class ApyxExecEngine {
       if (curMode === 'vault') {
         const v = walletState.vault;
         if (!v || v.error) throw new ContractError(409, 'vault_not_ready', v?.error ?? 'Vault 链上状态未就绪');
-        const minHeight = this.wallet.mode === 'vault' ? (this.vaultReadHistory.get(this.wallet)?.height ?? 0) : 0;
+        const minHeight = this.wallet.mode === 'vault' ? (this.getVaultReadHistory(this.wallet)?.height ?? 0) : 0;
         const issue = vaultSigningError(v, walletExpectedOwner(this.wallet), walletState.onchain, this.now(), minHeight);
         if (issue) throw issue;
         if (!v.allowSellOrders) {
@@ -4421,17 +5389,18 @@ export class ApyxExecEngine {
           'Binance STRCUSDT 实时盘口过期或不可用，按 fail-closed 暂停挂出非紧急退出卖单',
         );
       }
-      const anchor = computeConservativeAnchor({
-        cappedCr: snap.protocol.cappedCr,
-        cappedCrOffHours: snap.protocol.cappedCrOffHours,
-        strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
-        strcLiveUsd: strcLive.price,
-        minCappedCr: latestCfg.minCappedCr,
-      });
+      const anchor = this.computeAnchorForSnapshot(
+        snap,
+        strcLive.price,
+        latestCfg.minCappedCr,
+        nowMs,
+        strcLive.source === 'binance_connector',
+      );
+      const targetRatio = exitTargetRatioOverride ?? latestCfg.exitTargetRatio;
       const pricing = computeExitSellPricing({
         curveSellPrice: snap.curves.apxUsdc.spotSellPrice,
         urgent,
-        exitTargetRatio: latestCfg.exitTargetRatio,
+        exitTargetRatio: targetRatio,
         exitDiscountBps: latestCfg.exitDiscountBps,
         anchor,
         fallbackAnchorCr: pos.anchorCrAtEntry,
@@ -4439,7 +5408,7 @@ export class ApyxExecEngine {
       if (!pricing.ok) {
         throw new ContractError(502, pricing.code, pricing.reason);
       }
-      if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < latestCfg.exitTargetRatio) {
+      if (!urgent && pos.status === 'hedged' && (snap.curves.apxUsdc.spotSellPrice! / anchor.anchorCr!) < targetRatio) {
         return;
       }
 
@@ -4468,7 +5437,36 @@ export class ApyxExecEngine {
             : '热钱包 apxUSD 对 CoW VaultRelayer 授权不足，请先在「热钱包与授权」页签授权 apxUSD',
         );
       }
-      let recomputed = computeSellOrderAmounts(actualSell, pricing.sellLimitPrice);
+
+      // S5：退出卖单发单前先查 CoW quote 动态定价（结合 Curve 现货与非紧急目标底线，减少过紧挂死或白丢 solver 价差改善）
+      const cowQuotePrice = await this.fetchCowExitQuotePrice(
+        actualSell,
+        tradeAddr,
+        curMode === 'vault' ? 'eip1271' : 'eip712',
+        urgent,
+        signal,
+      );
+      let finalSellLimitPrice = pricing.sellLimitPrice;
+      if (cowQuotePrice !== null && cowQuotePrice > 0) {
+        const quoteNetLimit = cowQuotePrice * (1 - latestCfg.exitDiscountBps / 10_000);
+        if (urgent) {
+          // 紧急退出：若 CoW quote 优于 Curve 现货则取更高价；若略低（<=1.5%）则贴近真实成交价提高成交率
+          finalSellLimitPrice = quoteNetLimit >= pricing.sellLimitPrice
+            ? quoteNetLimit
+            : Math.max(pricing.sellLimitPrice * 0.985, quoteNetLimit);
+        } else if (anchor.ok && anchor.anchorCr !== null) {
+          const floorTarget = anchor.anchorCr * targetRatio;
+          if (quoteNetLimit >= pricing.sellLimitPrice) {
+            finalSellLimitPrice = quoteNetLimit;
+          } else if (quoteNetLimit >= floorTarget) {
+            finalSellLimitPrice = quoteNetLimit;
+          } else {
+            finalSellLimitPrice = Math.max(floorTarget, pricing.sellLimitPrice);
+          }
+        }
+      }
+
+      let recomputed = computeSellOrderAmounts(actualSell, finalSellLimitPrice);
       if (recomputed.sellAmountRaw <= 0n || recomputed.buyAmountRaw <= 0n) {
         throw new ContractError(409, 'apx_dust_too_small', '待卖出 apxUSD 金额过小无法构成有效 CoW 卖单，请改用「仅平清 STRC 空单」');
       }
@@ -4494,12 +5492,13 @@ export class ApyxExecEngine {
       }
 
       const nowSec = Math.floor(nowMs / 1000);
-      const liveValidTo = this.computeValidToSec(
+      const sellWindow = this.computeOrderWindowSec(
         nowSec,
         latestCfg,
         walletState.vault,
         walletState.onchain,
       );
+      const liveValidTo = sellWindow.validTo;
       const diskWallet = this.requireActiveWalletOnDisk();
       const opKey = walletOperatorPrivateKey(diskWallet);
       const sellVaultDomain = curMode === 'vault' ? walletVaultDomain(diskWallet)! : null;
@@ -4515,6 +5514,7 @@ export class ApyxExecEngine {
           vaultAddress: vaultAddr!,
           operatorPrivateKey: opKey,
           orderEpoch: BigInt(walletState.vault!.orderEpoch!),
+          validFrom: sellWindow.validFrom,
           domainName: sellVaultDomain!.domainName,
           domainVersion: sellVaultDomain!.domainVersion,
           nowSec,
@@ -4579,7 +5579,7 @@ export class ApyxExecEngine {
         let msg = sanitizeExecError(error);
         if (error instanceof CowApiError && error.kind === 'rejected') {
           if (curMode === 'vault' && vaultAddr && this.wallet) {
-            const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+            const rpc = this.rpcForWallet(this.wallet, signal);
             const diag = await inspectOnchainVaultSignature(rpc, vaultAddr, opAddr, signed.orderDigest, signed.signature);
             if (diag && !diag.valid) {
               msg = `${msg} [Vault=ERC1271_INVALID]`;
@@ -4607,9 +5607,10 @@ export class ApyxExecEngine {
     });
   }
 
-  /** 按三档梯度与总上限同步 CoW 买单（含临期重叠接力 0 空档、锚偏/风控最终链核验、L054 跨拍余额证明与超额自动回撤）。 */
+  /** 按三档梯度与总上限同步 CoW 买单（含红线 #1 分级改价短 validTo=120s 0 Gas 接力、>80bps 急跌链上作废、L054 余额证明与超额回撤）。 */
   private async syncBuyLadder(
-    anchorCr: number,
+    anchor: ConservativeAnchorResult,
+    snap: ApyxSnapshotView,
     strcLivePrice: number | null,
     signal: AbortSignal,
     tickEpoch: number,
@@ -4618,21 +5619,25 @@ export class ApyxExecEngine {
     cfg: ApyxExecConfig,
     postFill: PostFillWalletGuard = EMPTY_POST_FILL_GUARD,
   ): Promise<void> {
+    const anchorCr = anchor.anchorCr!;
+    const effectiveHedgeRatio = this.effectiveHedgeRatioForSnapshot(snap, cfg, anchor.liveEstimatedCr);
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
     const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
 
-    // 1) 判断哪些现有买单因锚价偏移或改档需要撤销（常规临期改走下方重叠接力实现 0 空档；锚价偏移/改档仍严守原撤单最终链核验）
+    // 1) 判断哪些现有买单因锚价偏移或改档需要撤销
+    // 红线 #1（Vault 模式）：35–80 bps 温和下移走短 validTo=120s 自然到期 0 Gas 接力，严禁提前释放槽位；>= 80 bps 急跌或改档才链上作废
     const signingWallet = this.wallet;
     const curMode = this.walletMode();
     const tradeAddr = this.tradingAddress();
     const opAddr = this.operatorAddress();
     const vaultAddr = this.vaultAddress();
     const isVaultLive = this.mode === 'live' && curMode === 'vault';
+    const vaultUrgentRepriceBps = Math.max(cfg.repriceThresholdBps, APYX_VAULT_URGENT_REPRICE_BPS);
     const scope: BuyLadderScope = { mode: this.mode, walletMode: curMode, tradingAddress: tradeAddr };
     const toCancel: ApyxCowOrderRecord[] = [];
     for (const order of trackingBuys) {
-      if (order.status !== 'open') continue;
+      if (order.status !== 'open' || !canCancelProvisionalState(order, nowSec)) continue;
       if (!isOrderInBuyScope(order, scope)) continue;
       const tier = order.tierIndex !== null ? cfg.tiers[order.tierIndex] : undefined;
       const tierChanged = !tier || !tier.enabled
@@ -4642,8 +5647,11 @@ export class ApyxExecEngine {
         const downwardDriftBps = order.anchorCrAtCreate > 0 && anchorCr < order.anchorCrAtCreate
           ? ((order.anchorCrAtCreate - anchorCr) / order.anchorCrAtCreate) * 10_000
           : (order.anchorCrAtCreate <= 0 ? Infinity : 0);
-        if (downwardDriftBps >= cfg.repriceThresholdBps || tierChanged) {
+        if (downwardDriftBps >= vaultUrgentRepriceBps || tierChanged) {
           toCancel.push(order);
+        } else if (downwardDriftBps >= cfg.repriceThresholdBps) {
+          // 温和下移区间（35–80 bps）：不发链上作废，开启短 validTo=120s 0 Gas 自然到期接力窗口
+          this.vaultShortTtlUntil = Math.max(this.vaultShortTtlUntil, nowMs + VAULT_SHORT_TTL_WINDOW_MS);
         }
       } else {
         const driftBps = order.anchorCrAtCreate > 0
@@ -4670,10 +5678,16 @@ export class ApyxExecEngine {
       ? Math.min(rawWalletUsdcAllow, scaleBigInt(postFill.conservativeUsdcAllowRaw, APYX_DECIMALS.usdc, 4))
       : rawWalletUsdcAllow;
 
+    // P1-1：已进入 2 确认预对冲态且已建活跃仓位的买单，其 USDC 已计入 heldUsdc 与链上扣款余额，Step 2 预算回撤核验不再重复计入 nonCancelingBudget（避免误撤无辜档位）；
+    // 同时 Step 3 fitsTotalBudget / planBuyTier 仍保留原买单占位直至 finalized（严守硬红线 #1 / #2(b)）。
+    const isProvisionalAccountedBuy = (o: ApyxCowOrderRecord): boolean => (
+      isActiveProvisionalFill(o) && o.positionId !== null
+    );
     const remainingNonCanceling = () => trackingBuys.filter(
       o => !toCancelUids.has(o.orderUid)
         && o.status !== 'canceling'
-        && !isFinalizingRolloverTail(o, nowSec),
+        && !isFinalizingRolloverTail(o, nowSec)
+        && !isProvisionalAccountedBuy(o),
     );
     const allowedOpenUsdc = Math.min(
       Math.max(0, cfg.maxTotalUsdc - heldUsdc),
@@ -4798,7 +5812,7 @@ export class ApyxExecEngine {
       let effectiveMaxBuy1e8: bigint | null = null;
       if (isVaultLive) {
         const v = tierVault;
-        const minHeight = signingWallet?.mode === 'vault' ? (this.vaultReadHistory.get(signingWallet)?.height ?? 0) : 0;
+        const minHeight = signingWallet?.mode === 'vault' ? (this.getVaultReadHistory(signingWallet)?.height ?? 0) : 0;
         if (!v || v.error || !signingWallet || !tierWallet || vaultSigningError(v, walletExpectedOwner(signingWallet), tierWallet, stepNowMs, minHeight) || v.maxBuyPriceRaw === null) {
           break;
         }
@@ -4814,10 +5828,7 @@ export class ApyxExecEngine {
         if (!market.sources.rpc.ok || market.sources.rpc.at === null
           || stepNowMs - market.sources.rpc.at > cfg.maxRpcStaleSec * 1000) break;
         hedgePrice = this.resolveFreshStrcPrice('live', market, this.hedger.lastBook(), stepNowMs, cfg.maxStrcStaleSec * 1000).price;
-        if (hedgePrice === null || computeConservativeAnchor({
-          cappedCr: market.protocol.cappedCr, cappedCrOffHours: market.protocol.cappedCrOffHours,
-          strcRefUsd: anchorStrcRef(market.protocol, true), strcLiveUsd: hedgePrice, minCappedCr: cfg.minCappedCr,
-        }).anchorCr !== anchorCr) break;
+        if (hedgePrice === null || this.computeAnchorForSnapshot(market, hedgePrice, cfg.minCappedCr, stepNowMs, true).anchorCr !== anchorCr) break;
       }
 
       const rawLimit = anchorCr * (1 - tier.discountPct / 100);
@@ -4837,7 +5848,7 @@ export class ApyxExecEngine {
           amountUsdc: tier.amountUsdc,
           limitPriceUsd,
           anchorCr,
-          hedgeRatio: cfg.hedgeRatio,
+          hedgeRatio: effectiveHedgeRatio,
           strcRefPrice: hedgePrice.toFixed(4),
           rules: strcRules,
         });
@@ -4859,12 +5870,17 @@ export class ApyxExecEngine {
           }
         }
       }
-      const validTo = this.computeValidToSec(
+      const shortVaultTtl = isVaultLive && stepNowMs < this.vaultShortTtlUntil
+        ? Math.min(cfg.orderTtlSec, Math.max(APYX_SHORT_TTL_SEC, cfg.refreshLeadSec + 15, COW_MIN_TTL_SEC))
+        : undefined;
+      const buyWindow = this.computeOrderWindowSec(
         stepNowSec,
         cfg,
         tierVault,
         tierWallet,
+        shortVaultTtl,
       );
+      const validTo = buyWindow.validTo;
       // 硬护栏 3：严防 blockTimestamp 钳制导致新单 TTL < 60s、出生即临期或与既有单同 validTo/orderUid
       if (validTo - stepNowSec < COW_MIN_TTL_SEC || validTo - stepNowSec <= cfg.refreshLeadSec) continue;
       if (validTo <= plan.maxExistingValidTo) continue;
@@ -4937,6 +5953,7 @@ export class ApyxExecEngine {
           vaultAddress: vaultAddr!,
           operatorPrivateKey: opKey,
           orderEpoch: BigInt(tierVault!.orderEpoch!),
+          validFrom: buyWindow.validFrom,
           domainName: buyVaultDomain!.domainName,
           domainVersion: buyVaultDomain!.domainVersion,
           nowSec: stepNowSec,
@@ -4984,7 +6001,7 @@ export class ApyxExecEngine {
       // UID 取决于完整签名条款及秒级 validTo，重启或同秒重挂可能再次得到相同 UID。
       if (!this.store.insertCowOrder(rec)) continue;
 
-      let haltReason: string | null = null;
+      let cowFreezeReason: string | null = null;
       let vaultRejected = false;
       let postedOpen = false;
       const submitWork = (async () => {
@@ -4992,6 +6009,10 @@ export class ApyxExecEngine {
           await this.cow.postOrder(signed.payload, signed.orderUid, signal);
           if (this.closed) return;
           this.consecutiveCowErrors = 0;
+          if (this.cowApiFrozenUntil > 0) {
+            this.cowApiFrozenUntil = 0;
+            this.cowApiFreezeReason = null;
+          }
           // 若发送期间已被急停/暂停/停止，保持 prepared/canceling 交由紧随其后的 cancelAllActiveBuyOrders 撤销
           const current = this.store.getCowOrder(rec.orderUid);
           if (current && current.status === 'prepared') {
@@ -5003,7 +6024,7 @@ export class ApyxExecEngine {
           let msg = sanitizeExecError(error);
           if (error instanceof CowApiError && error.kind === 'rejected') {
             if (isVaultLive && vaultAddr && this.wallet) {
-              const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+              const rpc = this.rpcForWallet(this.wallet, signal);
               const diag = await inspectOnchainVaultSignature(rpc, vaultAddr, opAddr!, signed.orderDigest, signed.signature);
               if (diag && !diag.valid) {
                 msg = `${msg} [Vault=ERC1271_INVALID]`;
@@ -5022,8 +6043,9 @@ export class ApyxExecEngine {
               this.store.updateCowOrder({ ...current, status: 'unknown', updatedAt: this.now(), error: msg });
             }
             if (this.consecutiveCowErrors >= MAX_CONSECUTIVE_COW_ERRORS) {
-              // 严禁在 submitWork 内部 await triggerHalt，否则 cancelAllActiveBuyOrders 等待 inFlightOrderSubmits 会造成自等待死锁
-              haltReason = `CoW 挂单连续异常 ${this.consecutiveCowErrors} 次：${msg}`;
+              // 严禁在 submitWork 内部 await cancelAllActiveBuyOrders，否则等待 inFlightOrderSubmits 会造成自等待死锁；
+              // 且 CoW 连续 5xx 仅冻结新买单，绝不 triggerHalt 阻断退出卖单与残余平空！
+              cowFreezeReason = `CoW 挂单连续异常 ${this.consecutiveCowErrors} 次：${msg}`;
             }
           }
         }
@@ -5032,8 +6054,9 @@ export class ApyxExecEngine {
       });
       this.inFlightOrderSubmits.add(submitWork);
       await submitWork;
-      if (haltReason) {
-        await this.triggerHalt(haltReason);
+      if (cowFreezeReason) {
+        this.freezeCowBuyLadder(cowFreezeReason);
+        await this.cancelAllActiveBuyOrders(cowFreezeReason, signal, 0);
         break;
       }
       if (vaultRejected) {
@@ -5052,7 +6075,12 @@ export class ApyxExecEngine {
     }
   }
 
-  private async cancelAllActiveBuyOrders(reason: string, signal: AbortSignal, waitInFlightMs = 2_000): Promise<void> {
+  private async cancelAllActiveBuyOrders(
+    reason: string,
+    signal: AbortSignal,
+    waitInFlightMs = 2_000,
+    options: { urgentGas?: boolean } = {},
+  ): Promise<void> {
     // 有界等待已进入 postOrder 的在途发单落定（响应 signal 并在上限退出），防止单笔挂起拖垮急停或 drain 撤单
     if (waitInFlightMs > 0 && this.inFlightOrderSubmits.size > 0 && !signal.aborted) {
       await new Promise<void>(resolve => {
@@ -5071,12 +6099,16 @@ export class ApyxExecEngine {
       });
     }
     if (this.closed) return;
-    // 覆盖 prepared / open / canceling / unknown 全部未终态买单，防止先前的撤单失败被跳过
+    // 覆盖 prepared / open / canceling / unknown 全部未终态买单，防止先前的撤单失败被跳过；
+    // #68 P1：仅跳过活跃 2 确认预对冲态（provisional_hedging/provisional_hedged），未过期的 reorg_reverted 活买单必须撤销，防 CoW Solver 在平空后二次撮合成交造成裸多！
+    const nowSec = Math.floor(this.now() / 1000);
     const active = this.store.listTrackingCowOrders().filter(
-      o => o.side === 'buy_apx' && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
+      o => o.side === 'buy_apx'
+        && canCancelProvisionalState(o, nowSec)
+        && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
     );
     if (active.length === 0) return;
-    await this.cancelOrderBatch(active, reason, signal);
+    await this.cancelOrderBatch(active, reason, signal, options);
   }
 
   private hasPendingVaultCancelFor(order: ApyxCowOrderRecord): boolean {
@@ -5097,8 +6129,27 @@ export class ApyxExecEngine {
     cfg: ApyxExecConfig,
     vault: ApyxOnchainVaultState | null,
     wallet: ApyxOnchainWalletState | null,
+    overrideTtlSec?: number,
   ): number {
-    let validTo = nowSec + cfg.orderTtlSec;
+    return this.computeOrderWindowSec(nowSec, cfg, vault, wallet, overrideTtlSec).validTo;
+  }
+
+  /**
+   * 联合计算 CoW 订单 validTo 与 CowSignerVault v2 的 validFrom（uint32）：
+   * - validFrom = max(1, min(nowSec, estBlockSec) - backdate)，严格满足 validTo <= validFrom + maxOrderDuration；
+   * - 支持红线 #1 的短 validTo=120s 覆盖。
+   */
+  private computeOrderWindowSec(
+    nowSec: number,
+    cfg: ApyxExecConfig,
+    vault: ApyxOnchainVaultState | null,
+    wallet: ApyxOnchainWalletState | null,
+    overrideTtlSec?: number,
+  ): { validTo: number; validFrom: number } {
+    const ttlSec = overrideTtlSec ?? cfg.orderTtlSec;
+    let validTo = nowSec + ttlSec;
+    let estBlockSec = nowSec;
+    let hasEstBlock = false;
     if (vault && vault.maxOrderDuration !== null && wallet !== null) {
       const blockSec = Math.floor(wallet.blockTimestamp / 1000);
       const checkedSec = Math.floor(wallet.checkedAt / 1000);
@@ -5110,7 +6161,8 @@ export class ApyxExecEngine {
         && elapsedSec <= MAX_VALID_TO_EXTRAPOLATE_SEC
         && vault.maxOrderDuration > 10
       ) {
-        const estBlockSec = blockSec + Math.max(0, elapsedSec);
+        estBlockSec = blockSec + Math.max(0, elapsedSec);
+        hasEstBlock = true;
         const clamped = estBlockSec + vault.maxOrderDuration - 10;
         if (clamped > estBlockSec && clamped > nowSec) {
           const floorSec = nowSec + COW_MIN_TTL_SEC;
@@ -5118,14 +6170,20 @@ export class ApyxExecEngine {
         }
       }
     }
-    return validTo;
+    const maxDur = vault?.maxOrderDuration ?? null;
+    const refSec = hasEstBlock ? Math.min(nowSec, estBlockSec) : nowSec;
+    let validFrom = Math.max(1, refSec - 15);
+    if (maxDur !== null && maxDur > 0 && validTo > validFrom + maxDur) {
+      validFrom = Math.max(1, Math.min(refSec, validTo - maxDur));
+    }
+    return { validTo, validFrom };
   }
 
   private async cancelOrderBatch(
     orders: readonly ApyxCowOrderRecord[],
     reason: string,
     signal: AbortSignal,
-    options: { rolloverCancel?: boolean } = {},
+    options: { rolloverCancel?: boolean; urgentGas?: boolean } = {},
   ): Promise<void> {
     const nowMs = this.now();
     const obs = orders.filter(o => o.mode === 'observe');
@@ -5146,12 +6204,12 @@ export class ApyxExecEngine {
     for (const order of live.filter(o => o.walletMode === curMode && lower(o.owner) === tradeAddr)) {
       const orphan = order.side === 'buy_apx' ? order.tierIndex === null : order.positionId === null;
       if (orphan) {
-        // 旧库也可能已有孤儿行。发起新的撤销前重新核实本模块签名与 Vault 当前代次。
+        // 旧库也可能已有孤儿行。发起新的撤销前重新核实本模块签名与 Vault 当前代次（兼容新旧无特征 appDataHash）。
         try {
           const remote = await this.cow.getOrder(order.orderUid, signal);
-          if (!remote || remote.appDataHash !== COW_DEFAULT_APP_DATA_HASH) throw new Error('孤儿单缺少本模块的签名订单');
+          if (!remote || !isKnownCowAppDataHash(remote.appDataHash)) throw new Error('孤儿单缺少本模块的签名订单');
           verifyApyxCowOrder(remote, tradeAddr, order.signingScheme, order);
-          const rpc = this.makeRpc(resolveWalletRpcUrl(this.wallet), signal);
+          const rpc = this.rpcForWallet(this.wallet, signal);
           const fill = await this.readCowFillAt(rpc, order.orderUid);
           if (fill.amount !== 0n || fill.coversExpiry || nowMs >= order.validTo * 1000) continue;
           const proof = await verifyCowOrphanApproval(
@@ -5222,7 +6280,7 @@ export class ApyxExecEngine {
       return;
     }
 
-    // Vault 模式：走链上白名单 invalidateOrders / bumpOrderEpoch，按 pendingVaultTxs 去重；缺 Gas 时 fail-closed 不崩溃
+    // Vault 模式：走链上白名单 invalidateOrders / bumpOrderEpoch（大批量 >8 或高 Gas 失败时自动回退省 8x Gas 的 bumpOrderEpoch + L084 高 Gas 预算）
     for (const o of matched) {
       try {
         this.store.updateCowOrder({
@@ -5240,7 +6298,8 @@ export class ApyxExecEngine {
     if (toCancelNow.length === 0) return;
     if (this.store.listPendingVaultTxs(tradeAddr).length > 0) return;
     if (
-      this.onchainWallet
+      !options.urgentGas
+      && this.onchainWallet
       && this.lastVaultCancelFailEthWei !== null
       && BigInt(this.onchainWallet.ethWei) <= BigInt(this.lastVaultCancelFailEthWei)
       && nowMs - this.lastVaultCancelFailAt < VAULT_CANCEL_FAIL_ALERT_MS
@@ -5248,15 +6307,89 @@ export class ApyxExecEngine {
       return;
     }
 
-    const batch = toCancelNow.slice(0, VAULT_MAX_INVALIDATE_BATCH);
-    const action: VaultOperatorTxAction = { kind: 'invalidate_orders', orderUids: batch.map(o => o.orderUid.toLowerCase()) };
-    const res = await this.executeVaultOperatorTx(action, { reason, signal, throwOnError: false });
+    const hasActiveVaultSell = this.store.listTrackingCowOrders('live').some(
+      o => o.side === 'sell_apx' && o.walletMode === 'vault' && lower(o.owner) === tradeAddr
+        && !toCancelNow.some(c => c.orderUid === o.orderUid),
+    );
+    const preferBumpEpoch = toCancelNow.length > VAULT_BUMP_EPOCH_BATCH_THRESHOLD && !hasActiveVaultSell;
+    let usedBumpEpoch = false;
+    let coveredOrders: ApyxCowOrderRecord[] = toCancelNow.slice(0, VAULT_MAX_INVALIDATE_BATCH);
+    let res: { tx: ApyxVaultTxRecord | null; error?: string; errorCode?: string };
+
+    if (preferBumpEpoch) {
+      usedBumpEpoch = true;
+      coveredOrders = toCancelNow;
+      res = await this.executeVaultOperatorTx({ kind: 'bump_epoch' }, {
+        reason: `${reason}（待撤 ${toCancelNow.length} 笔，自动改用 O(1) bumpOrderEpoch 省 Gas 全撤）`,
+        signal,
+        throwOnError: false,
+        urgentGas: options.urgentGas ?? true,
+      });
+    } else {
+      const action: VaultOperatorTxAction = { kind: 'invalidate_orders', orderUids: coveredOrders.map(o => o.orderUid.toLowerCase()) };
+      res = await this.executeVaultOperatorTx(action, {
+        reason,
+        signal,
+        throwOnError: false,
+        urgentGas: options.urgentGas,
+      });
+      const ethWeiNow = this.onchainWallet ? BigInt(this.onchainWallet.ethWei) : 0n;
+      const canTryBumpFallback = !res.tx && (
+        res.errorCode === 'fee_too_high'
+        || res.errorCode === 'gas_too_high'
+        || (res.errorCode === 'low_eth_gas' && toCancelNow.length >= 2 && ethWeiNow >= VAULT_DRAIN_MIN_ETH_WEI)
+      );
+      if (canTryBumpFallback && !hasActiveVaultSell && this.store.listPendingVaultTxs(tradeAddr).length === 0) {
+        // P1-10 + L084：高 Gas / 费用超限（且 Operator 仍有非零 ETH）时自动回退省 8x Gas 的 O(1) bumpOrderEpoch（启用减险独立高 Gas 预算）
+        this.log(`Vault invalidateOrders 因 ${res.errorCode} 受阻，自动回退 O(1) bumpOrderEpoch() 全撤`);
+        usedBumpEpoch = true;
+        coveredOrders = toCancelNow;
+        res = await this.executeVaultOperatorTx({ kind: 'bump_epoch' }, {
+          reason: `${reason}（高 Gas 自动回退 bumpOrderEpoch 全撤）`,
+          signal,
+          throwOnError: false,
+          urgentGas: true,
+        });
+      } else if (canTryBumpFallback && hasActiveVaultSell && !options.urgentGas && res.errorCode === 'fee_too_high' && this.store.listPendingVaultTxs(tradeAddr).length === 0) {
+        // 存在在途退出卖单时避免 bumpOrderEpoch 误伤卖单，启用 L084 减险独立高 Gas 预算重发 invalidateOrders
+        res = await this.executeVaultOperatorTx(action, {
+          reason: `${reason}（L084 高 Gas 减险通道）`,
+          signal,
+          throwOnError: false,
+          urgentGas: true,
+        });
+      }
+    }
+
     if (!res.tx && res.error) {
       this.log(`Vault 链上批量作废未发出：${res.error}`);
     }
     if (res.tx && res.tx.status === 'sent') {
+      // P2-3：回退 bump_epoch 或 L084 高 Gas 通道成功发出后，清除前次 invalidateOrders 失败写入的冻结标志
+      this.lastVaultCancelFailAt = 0;
+      this.lastVaultCancelFailEthWei = null;
+      if (this.blockReason?.startsWith('Vault 链上风控交易')) {
+        this.blockReason = null;
+      }
+      // P2-3：bumpOrderEpoch() 在链上作废该金库全部旧 epoch 挂单，需同步将同金库所有旧 epoch 活动挂单标记为 canceling
+      const targetsToMark = new Map<string, ApyxCowOrderRecord>();
+      for (const o of coveredOrders) targetsToMark.set(o.orderUid, o);
       const ackMs = this.now();
-      for (const o of batch) {
+      const ackSec = Math.floor(ackMs / 1000);
+      if (usedBumpEpoch) {
+        for (const o of this.store.listTrackingCowOrders('live')) {
+          if (
+            o.walletMode === 'vault'
+            && lower(o.owner) === tradeAddr
+            && canCancelProvisionalState(o, ackSec)
+            && !isFinalizingRolloverTail(o, ackSec)
+            && (o.status === 'open' || o.status === 'prepared' || o.status === 'canceling' || o.status === 'unknown')
+          ) {
+            targetsToMark.set(o.orderUid, o);
+          }
+        }
+      }
+      for (const o of targetsToMark.values()) {
         try {
           const cur = this.store.getCowOrder(o.orderUid) ?? o;
           if (cur.status === 'canceling' || cur.status === 'open' || cur.status === 'prepared' || cur.status === 'unknown') {
@@ -5293,6 +6426,7 @@ export class ApyxExecEngine {
     if (this.status === 'halted' && this.haltReason === reason) return;
     this.status = 'halted';
     this.haltReason = reason;
+    this.releaseL205ActiveClaim();
     try {
       this.store.tx(() => {
         this.store.setMeta('halt_reason', reason);
@@ -5301,7 +6435,7 @@ export class ApyxExecEngine {
     } catch (err) {
       this.log(`落盘 halt_reason 失败：${sanitizeExecError(err)}`);
     }
-    await this.cancelAllActiveBuyOrders(`熔断停机：${reason}`, this.ioStopCtrl.signal).catch(() => undefined);
+    await this.cancelAllActiveBuyOrders(`熔断停机：${reason}`, this.ioStopCtrl.signal, 2_000, { urgentGas: true }).catch(() => undefined);
     this.onAlert?.('apyx-fault', `【Apyx 脱锚执行熔断停机】${reason}`);
   }
 
@@ -5414,13 +6548,8 @@ export class ApyxExecEngine {
     const strcSource = book
       ? 'binance_connector'
       : (isLiveActive ? (rawBook ? 'stale' : 'none') : (snap.sources.strc.ok ? snap.strc.source : 'none'));
-    const anchor = computeConservativeAnchor({
-      cappedCr: snap.protocol.cappedCr,
-      cappedCrOffHours: snap.protocol.cappedCrOffHours,
-      strcRefUsd: anchorStrcRef(snap.protocol, book !== null),
-      strcLiveUsd: strcRefPrice,
-      minCappedCr: cfg.minCappedCr,
-    });
+    const anchor = this.computeAnchorForSnapshot(snap, strcRefPrice, cfg.minCappedCr, t, book !== null);
+    const effectiveHedgeRatio = this.effectiveHedgeRatioForSnapshot(snap, cfg, anchor.liveEstimatedCr);
     const drops = this.computeStrcDrops();
     const activeOrders = this.store.listTrackingCowOrders();
     const activePositions = this.store.listActivePositions();
@@ -5455,7 +6584,7 @@ export class ApyxExecEngine {
             amountUsdc: tier.amountUsdc,
             limitPriceUsd,
             anchorCr: anchor.anchorCr,
-            hedgeRatio: cfg.hedgeRatio,
+            hedgeRatio: effectiveHedgeRatio,
             strcRefPrice: strcRefPrice.toFixed(4),
             rules,
           });
@@ -5468,7 +6597,7 @@ export class ApyxExecEngine {
           const comp = computeStrcHedgeQty({
             filledApxRaw: estApxRaw,
             anchorCr: anchor.anchorCr,
-            hedgeRatio: cfg.hedgeRatio,
+            hedgeRatio: effectiveHedgeRatio,
             strcRefPrice: strcRefPrice.toFixed(4),
             qtyStep: '0.01',
           });
@@ -5707,6 +6836,14 @@ export class ApyxExecEngine {
           } else {
             await this.cancelAllActiveBuyOrders('服务停止撤单', cancelSignal, 0).catch(() => undefined);
           }
+          // #14 P2-3：优雅停机落盘 drainedAt 时间戳，供重启后计算真实停机时长 TTL
+          if ((this.status === 'running' || this.status === 'paused') && this.store.getRuntimeIntentRaw()) {
+            try {
+              this.persistRuntimeIntent(this.status, this.now());
+            } catch (err) {
+              this.log(`停机写入 drainedAt 失败：${sanitizeExecError(err)}`);
+            }
+          }
         }
       } finally {
         drainCtrl.abort();
@@ -5723,6 +6860,9 @@ export class ApyxExecEngine {
     if (this.closed) return;
     this.closed = true;
     this.shutdown();
+    this.releaseL205ActiveClaim();
+    this.unregisterL205Participant?.();
+    this.unregisterL205Participant = null;
     if (!this.ioStopCtrl.signal.aborted) {
       this.ioStopCtrl.abort(new DOMException('Apyx 执行服务已关闭', 'AbortError'));
     }

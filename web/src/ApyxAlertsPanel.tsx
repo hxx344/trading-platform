@@ -149,7 +149,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
       <ChevronDown size={15} aria-hidden="true" />
       <div className="apyx-alerts-title">
         <span>飞书行情与砸盘监控</span>
-        <small>大额砸盘、CR 偏离等异常时推送飞书</small>
+        <small>大额砸盘、CR 偏离、协议净值与利率异常时推送飞书</small>
       </div>
       <div className="apyx-pill-row apyx-alerts-summary-right">
         <span className={`apyx-pill ${effectiveEnabled ? (effectiveSwapOk ? 'ok' : 'warn') : 'muted'}`}>
@@ -193,6 +193,15 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               onChange={e => setDraft({ ...draft, sourceStaleEnabled: e.target.checked })}
             />
             <span>RPC 异常超过 5 分钟时告警</span>
+          </label>
+          <label className="apyx-check">
+            <input
+              type="checkbox"
+              disabled={inputsDisabled}
+              checked={draft.subSourceStaleEnabled}
+              onChange={e => setDraft({ ...draft, subSourceStaleEnabled: e.target.checked })}
+            />
+            <span>STRC / Morpho 子数据源断源 ≥ 5 分钟告警</span>
           </label>
           <label className="apyx-check">
             <input
@@ -340,6 +349,66 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               value={draft.morphoUtilMaxPct}
               onChange={e => setDraft({ ...draft, morphoUtilMaxPct: e.target.value })}
               placeholder="95"
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="apyx-alert-morpho-apy">Morpho 借款年化 ≥（%，留空关闭）</label>
+            <input
+              id="apyx-alert-morpho-apy"
+              type="text"
+              inputMode="decimal"
+              disabled={inputsDisabled}
+              value={draft.morphoBorrowApyMaxPct}
+              onChange={e => setDraft({ ...draft, morphoBorrowApyMaxPct: e.target.value })}
+              placeholder="40"
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="apyx-alert-morpho-odev">Morpho 预言机相对现货偏离 ≥（%，留空关闭）</label>
+            <input
+              id="apyx-alert-morpho-odev"
+              type="text"
+              inputMode="decimal"
+              disabled={inputsDisabled}
+              value={draft.morphoOracleDevMaxPct}
+              onChange={e => setDraft({ ...draft, morphoOracleDevMaxPct: e.target.value })}
+              placeholder="5"
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="apyx-alert-strc-funding">STRC 极端负资金费年化 ≤ -（%，留空关闭）</label>
+            <input
+              id="apyx-alert-strc-funding"
+              type="text"
+              inputMode="decimal"
+              disabled={inputsDisabled}
+              value={draft.strcNegFundingMaxPct}
+              onChange={e => setDraft({ ...draft, strcNegFundingMaxPct: e.target.value })}
+              placeholder="40"
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="apyx-alert-vault-dd">apyUSD 金库净值回撤 ≥（bps，留空关闭）</label>
+            <input
+              id="apyx-alert-vault-dd"
+              type="text"
+              inputMode="decimal"
+              disabled={inputsDisabled}
+              value={draft.apyVaultRateDrawdownBps}
+              onChange={e => setDraft({ ...draft, apyVaultRateDrawdownBps: e.target.value })}
+              placeholder="1"
+            />
+          </div>
+          <div className="apyx-field">
+            <label htmlFor="apyx-alert-apx-spike">apxUSD 总供给异常增发 ≥（%，留空关闭）</label>
+            <input
+              id="apyx-alert-apx-spike"
+              type="text"
+              inputMode="decimal"
+              disabled={inputsDisabled}
+              value={draft.apxSupplySpikePct}
+              onChange={e => setDraft({ ...draft, apxSupplySpikePct: e.target.value })}
+              placeholder="10"
             />
           </div>
           <div className="apyx-field">

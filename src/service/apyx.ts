@@ -1,7 +1,7 @@
 // Apyx 独立监控、CoW Swap 实盘执行与 apyUSD 单块循环贷模块接入执行服务（docs/apyx.md）。
 // - 只读监控写 apyx.sqlite；CoW 执行写 apyx-exec.sqlite 与 apyx-wallet.json；循环贷写 apyx-flash-loop.sqlite 与 apyx-flash-loop-wallet.json；
 // - 任一执行库打开失败仅独立 fail-closed 降级该执行面并告警，绝不影响只读监控、另一执行引擎与主服务启动；
-// - CoW 执行引擎与循环贷执行引擎双向共享 peerBusySymbols（L205 STRCUSDT 互斥）与 otherWallets（热钱包互斥）。
+// - CoW 执行引擎与循环贷执行引擎通过共享 ApyxL205Coordinator 协调同账户 STRCUSDT 子账本与串行对冲队列，并双向共享 otherWallets（热钱包互斥）。
 import type { AccountBinding } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
@@ -10,13 +10,75 @@ import { sanitizeExecError } from '../apyx/exec-types.ts';
 import { createApyxFeed, type ApyxFeedOptions, type ApyxLoopContext } from '../apyx/feed.ts';
 import { ApyxFlashLoopEngine, type ApyxFlashLoopEngineDeps } from '../apyx/flash-loop-engine.ts';
 import { sanitizeFlashLoopError } from '../apyx/flash-loop-types.ts';
+import { flashLoopOperatorAddress, flashLoopVaultAddress, readFlashLoopWallet } from '../apyx/flash-loop-wallet.ts';
+import { closeSharedKeepAlivePool } from '../apyx/http-pool.ts';
 import type { ApyxViews } from '../apyx/http.ts';
+import { createApyxL205Coordinator, type ApyxL205Coordinator } from '../apyx/l205-coordinator.ts';
+import { readApyxWallet, walletOperatorAddress, walletTradingAddress } from '../apyx/wallet.ts';
+
+const ETH_QUOTE_VENUE_PRIORITY = new Map<string, number>([
+  ['binance', 0],
+  ['okx', 1],
+  ['bybit', 2],
+  ['hyperliquid', 3],
+  ['lighter', 4],
+  ['gate', 5],
+  ['bitget', 6],
+]);
+
+export interface LiveEthQuoteInput {
+  exchange?: string;
+  symbol?: string;
+  base?: string;
+  displayBase?: string | null;
+  rawBase?: string | null;
+  bid?: number | string | null;
+  ask?: number | string | null;
+  mark?: number | string | null;
+  delisting?: boolean | null;
+}
+
+/** 从永续行情快照提取实时 ETH/USD 参考价（S4：消除循环贷路由比价硬编码 $2,500）。 */
+export function resolveLiveEthPriceUsd(quotes: readonly LiveEthQuoteInput[]): number | null {
+  let best: { priority: number; price: number } | null = null;
+  const toPos = (v: unknown): number | null => {
+    const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() ? Number(v.trim()) : NaN);
+    return Number.isFinite(n) && n > 100 && n < 1_000_000 ? n : null;
+  };
+  for (const q of quotes) {
+    if (q.delisting === true) continue;
+    const bases = [q.base, q.displayBase, q.rawBase].map(s => (typeof s === 'string' ? s.trim().toUpperCase() : ''));
+    const sym = typeof q.symbol === 'string' ? q.symbol.trim().toUpperCase() : '';
+    const isEth = bases.some(b => b === 'ETH') || /^ETH(?:[-_/]?(?:USDT|USDC|USD|PERP))?$/.test(sym);
+    if (!isEth) continue;
+    const mark = toPos(q.mark);
+    const bid = toPos(q.bid);
+    const ask = toPos(q.ask);
+    const price = mark ?? (bid !== null && ask !== null ? (bid + ask) / 2 : null);
+    if (price === null) continue;
+    const venue = typeof q.exchange === 'string' ? q.exchange.toLowerCase() : '';
+    const priority = ETH_QUOTE_VENUE_PRIORITY.get(venue) ?? 99;
+    if (!best || priority < best.priority) {
+      best = { priority, price: Math.round(price * 100) / 100 };
+    }
+  }
+  return best?.price ?? null;
+}
 
 export interface ApyxServiceOptions extends Omit<ApyxFeedOptions, 'dir' | 'log' | 'fastPollActive'> {
   enableExec?: boolean;
   enableFlashLoop?: boolean;
   binance?: VenueConnector;
   binanceBinding?: AccountBinding;
+  /** 可选循环贷独立 Binance 子账户（实现与 CoW 物理隔离）。 */
+  flashLoopBinance?: VenueConnector;
+  flashLoopBinanceBinding?: AccountBinding;
+  /** 可选自定义/测试共享 L205 协调器；未传时默认启用共享 STRCUSDT 子账本协调器。 */
+  l205Coordinator?: ApyxL205Coordinator;
+  /** 是否允许 CoW 与循环贷在同 Binance 账户并发共享 STRCUSDT 子账本（默认 true，S5）。 */
+  allowConcurrentSameAccount?: boolean;
+  /** 实时 ETH/USD 报价读取函数（S4）。 */
+  getEthPriceUsd?: () => number | null;
   otherWallets?: () => readonly string[];
   readLocalL205?: () => ReadonlyMap<string, string>;
   peerBusySymbols?: () => ReadonlySet<string>;
@@ -68,6 +130,11 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     enableFlashLoop = enableExec,
     binance,
     binanceBinding,
+    flashLoopBinance,
+    flashLoopBinanceBinding,
+    l205Coordinator,
+    allowConcurrentSameAccount = true,
+    getEthPriceUsd,
     otherWallets,
     readLocalL205,
     peerBusySymbols,
@@ -81,21 +148,65 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
   let flashLoop: ApyxFlashLoopEngine | undefined;
   let flashLoopError: string | null = null;
 
+  const coordinator = l205Coordinator ?? createApyxL205Coordinator({
+    allowConcurrentSameAccount,
+    readLocalL205,
+    externalPeerBusySymbols: peerBusySymbols,
+  });
+
+  const effectiveGetEthPriceUsd: (() => number | null) | undefined = flashLoopOverrides?.getEthPriceUsd
+    ?? getEthPriceUsd
+    ?? (feedOpts.perpetualQuotes ? () => resolveLiveEthPriceUsd(feedOpts.perpetualQuotes!()) : undefined);
+
   const execBusySymbols = (): ReadonlySet<string> => (
     exec ? exec.busySymbols() : (execError ? new Set([APYX_HEDGE_SYMBOL]) : new Set())
   );
   const flashLoopBusySymbols = (): ReadonlySet<string> => (
     flashLoop ? flashLoop.busySymbols() : (flashLoopError ? new Set([APYX_HEDGE_SYMBOL]) : new Set())
   );
+  // P3-9：单引擎建库失败降级时仍只读扫描磁盘热钱包文件补入跨模块防重列表，避免退化为 []
   const execWalletList = (): string[] => {
     const out: string[] = [];
-    const w = exec?.walletAddress();
-    const t = exec?.tradingAddress();
-    if (w) out.push(w);
-    if (t && t !== w) out.push(t);
+    if (exec) {
+      const w = exec.walletAddress();
+      const t = exec.tradingAddress();
+      if (w) out.push(w);
+      if (t && t !== w) out.push(t);
+      return out;
+    }
+    if (enableExec || execError) {
+      try {
+        const disk = readApyxWallet(dir);
+        if (disk) {
+          const w = walletOperatorAddress(disk);
+          const t = walletTradingAddress(disk);
+          if (w) out.push(w);
+          if (t && t !== w) out.push(t);
+        }
+      } catch {
+        // 磁盘钱包缺失或损坏时忽略，已由 fail-closed 降级保护
+      }
+    }
     return out;
   };
-  const flashLoopWalletList = (): string[] => (flashLoop ? flashLoop.walletAddresses() : []);
+  const flashLoopWalletList = (): string[] => {
+    if (flashLoop) return flashLoop.walletAddresses();
+    const out: string[] = [];
+    if (enableFlashLoop || flashLoopError) {
+      try {
+        const disk = readFlashLoopWallet(dir);
+        if (disk) {
+          const op = flashLoopOperatorAddress(disk);
+          const vault = flashLoopVaultAddress(disk);
+          if (op) out.push(op);
+          if (vault && vault !== op) out.push(vault);
+        }
+      } catch {
+        // 磁盘钱包缺失或损坏时忽略
+      }
+    }
+    return out;
+  };
 
   const feed = createApyxFeed({
     dir,
@@ -116,7 +227,8 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         binanceBinding,
         otherWallets: () => [...(otherWallets?.() ?? []), ...flashLoopWalletList()],
         readLocalL205,
-        peerBusySymbols: () => mergeSymbolSets(peerBusySymbols?.(), flashLoopBusySymbols()),
+        peerBusySymbols,
+        l205Coordinator: coordinator,
         now: feedOpts.now,
         onWakeFeed: () => feed.wake(),
         onAlert: hooks.notify,
@@ -125,6 +237,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       });
     } catch (error) {
       execError = `Apyx 执行状态库初始化失败（仅降级执行面，只读监控照常运行）：${sanitizeExecError(error)}`;
+      coordinator.markDegraded('cow', execError);
       hooks.log(execError);
       hooks.notify?.('apyx-fault', `【Apyx 执行不可用】${execError}`);
       exec = undefined;
@@ -136,19 +249,22 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       flashLoop = new ApyxFlashLoopEngine({
         dataDir: dir,
         getMonitorSnapshot: () => feed.view({ touch: false }),
-        binance,
-        binanceBinding,
+        binance: flashLoopBinance ?? binance,
+        binanceBinding: flashLoopBinanceBinding ?? binanceBinding,
         otherWallets: () => [...(otherWallets?.() ?? []), ...execWalletList()],
         readLocalL205,
-        peerBusySymbols: () => mergeSymbolSets(peerBusySymbols?.(), execBusySymbols()),
+        peerBusySymbols,
+        l205Coordinator: coordinator,
         now: feedOpts.now,
         onWakeFeed: () => feed.wake(),
         onAlert: hooks.notify,
         log: line => hooks.log(`[apyx-flash-loop] ${line}`),
         ...flashLoopOverrides,
+        ...(effectiveGetEthPriceUsd ? { getEthPriceUsd: effectiveGetEthPriceUsd } : {}),
       });
     } catch (error) {
       flashLoopError = `Apyx 循环贷状态库初始化失败（仅降级循环贷执行面，监控与 CoW 照常运行）：${sanitizeFlashLoopError(error)}`;
+      coordinator.markDegraded('flash_loop', flashLoopError);
       hooks.log(flashLoopError);
       hooks.notify?.('apyx-fault', `【Apyx 循环贷不可用】${flashLoopError}`);
       flashLoop = undefined;
@@ -162,6 +278,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     feed.close();
     exec?.close();
     flashLoop?.close();
+    void closeSharedKeepAlivePool().catch(() => undefined);
   };
 
   return {
@@ -190,7 +307,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       ...(exec ? exec.busy() : (execError ? [execError] : [])),
       ...(flashLoop ? flashLoop.busy() : (flashLoopError ? [flashLoopError] : [])),
     ],
-    busySymbols: () => mergeSymbolSets(execBusySymbols(), flashLoopBusySymbols()),
+    busySymbols: () => mergeSymbolSets(coordinator.busySymbols(), execBusySymbols(), flashLoopBusySymbols()),
     walletAddress: () => exec ? exec.walletAddress() : null,
     tradingAddress: () => exec ? exec.tradingAddress() : null,
     walletAddresses: () => [...new Set([...execWalletList(), ...flashLoopWalletList()])],
@@ -206,6 +323,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         flashLoop ? flashLoop.drain() : Promise.resolve(),
       ]);
       close();
+      await closeSharedKeepAlivePool().catch(() => undefined);
     },
     async loop(context: ApyxLoopContext): Promise<void> {
       // 不在 loop 退出时提前关闭 SQLite，留给 onStopped -> drain() 在撤单与对冲排空完成后统一 close()

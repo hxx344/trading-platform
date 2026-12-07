@@ -31,6 +31,7 @@ import {
   flBrowserLiveStartBlocker,
   readFlashLoopBinding,
   saveFlashLoopBinding,
+  subscribeFlashLoopBinding,
   type FlashLoopVaultBinding,
 } from './apyx-flash-loop-binding.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
@@ -49,6 +50,7 @@ import {
   DEFAULT_FLASH_LOOP_BUILDERS,
   etherscanTxUrl,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_MARKET_LABELS,
   FLASH_LOOP_POS_STATUS_LABELS,
   FLASH_LOOP_POS_STATUS_TONES,
   FLASH_LOOP_ROUTER_LABELS,
@@ -77,12 +79,15 @@ import {
   parseBuilderSummaryBadge,
   parseOptionalFiniteNumber,
   previewFlashLoopLeverage,
+  rawLoanToNumber,
   rawToBigInt,
   rawToString,
+  resolveActiveFlashLoopMarket,
   shortHex,
   validateFlashLoopConfigDraft,
   type FlashLoopConfigDraft,
   type FlashLoopHistoryView,
+  type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopQuoteSnapshot,
   type FlashLoopRouterPreference,
@@ -139,10 +144,11 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
   const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
 
-  // 本机 5 元组绑定态（提升至父组件，同时护航冷钱包操作台与「启动实盘」L216 门禁）
+  // 本机 5 元组绑定态（提升至父组件，同时护航冷钱包操作台与「启动实盘」L216 门禁；订阅跨标签页同步 P2-8）
   const [binding, setBinding] = useState<FlashLoopVaultBinding | null>(readFlashLoopBinding);
   const bindingRef = useRef(binding);
   bindingRef.current = binding;
+  useEffect(() => subscribeFlashLoopBinding(setBinding), []);
   const rememberBinding = (pin: FlashLoopVaultBinding) => {
     saveFlashLoopBinding(pin);
     setBinding(pin);
@@ -942,13 +948,18 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     }
   };
 
+  const oc = state.wallet.onchain;
+  const ps = oc?.positionState ?? null;
+  const vs = oc?.vaultState ?? null;
+  // 按本机固定 binding.marketId 优先推导当前市场（观察模式回退 morpho.marketKey / config.marketKey），贯通 6d USDC 与 18d apxUSD 展示及杠杆预演
+  const activeMarket = resolveActiveFlashLoopMarket(state, binding);
+  const loanDecimals = activeMarket.loanDecimals;
+  const loanSymbol = activeMarket.loanSymbol;
+
   // 实时杠杆 & 防周末陈旧 CR 预览（随草稿实时刷新）
   const leveragePreview = useMemo(() => {
     const d = draftState.draft;
-    const oc = state.wallet.onchain;
-    const vs = oc?.vaultState;
-    const ps = oc?.positionState;
-    const curDebt = ps ? Number(rawToBigInt(ps.debt)) / 1e6 : 0;
+    const curDebt = ps ? rawLoanToNumber(ps.debt, loanDecimals) : 0;
     return previewFlashLoopLeverage({
       equityUsdc: Number(d.equityPerTradeUsdc),
       targetSafeLtvPct: Number(d.targetSafeLtvPct),
@@ -963,11 +974,8 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       currentDebtUsdc: curDebt,
       maxTotalDebtUsdc: parseOptionalFiniteNumber(d.maxTotalDebtUsdc, state.config.maxTotalDebtUsdc),
     });
-  }, [draftState.draft, state.anchor, state.morpho, state.wallet.onchain, state.config]);
+  }, [draftState.draft, state.anchor, state.morpho, ps, vs?.maxLtvBps, loanDecimals, state.config]);
 
-  const oc = state.wallet.onchain;
-  const ps = oc?.positionState ?? null;
-  const vs = oc?.vaultState ?? null;
   const liveBlocker = flBrowserLiveStartBlocker(state.wallet, binding, flashLoopLiveStartBlocker(state, liveError));
   const builderHosts = formatBuilderHosts(state.config.builderEndpoints);
   const hfNum = ps && rawToBigInt(ps.healthFactor1e4) > 0n && rawToBigInt(ps.healthFactor1e4) < 1_000_000_000n
@@ -999,9 +1007,22 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
         <span className={`apyx-pill ${!state.config.enableBinanceHedge ? 'muted' : state.binance.externalConflict ? 'err' : state.binance.configured ? 'ok' : 'warn'}`}>
           Binance {state.binance.symbol} {!state.config.enableBinanceHedge ? '已关闭' : state.binance.externalConflict ? '持仓冲突' : state.binance.configured ? `已连 (${state.binance.account ?? '主账户'})` : '未配置'}
         </span>
-        <span className={`apyx-pill ${state.wallet.configured ? (vs?.paused ? 'err' : oc?.codeVerified ? 'ok' : 'warn') : 'muted'}`}>
-          {state.wallet.configured ? (vs?.paused ? '金库已锁定' : oc?.codeVerified ? '金库已核验' : '金库核验中') : '金库未配置'}
+        <span className={`apyx-pill ${state.wallet.configured ? (vs?.paused ? 'err' : state.emergencyPauseState === 'pause_pending_confirmation' ? 'warn' : oc?.codeVerified ? 'ok' : 'warn') : 'muted'}`}>
+          {state.wallet.configured
+            ? (vs?.paused
+              ? '金库已锁定'
+              : state.emergencyPauseState === 'pause_pending_confirmation'
+                ? '急停交易待确认'
+                : oc?.codeVerified
+                  ? '金库已核验'
+                  : '金库核验中')
+            : '金库未配置'}
         </span>
+        {state.config.mevShareEnabled ? (
+          <span className={`apyx-pill ${state.mevShare?.state === 'connected' ? 'ok' : (state.mevShare?.state === 'connecting' || state.mevShare?.state === 'reconnecting') ? 'warn' : 'muted'}`}>
+            MEV-Share {state.mevShare?.state === 'connected' ? '已连' : state.mevShare?.state === 'reconnecting' ? '重连中' : state.mevShare?.state === 'connecting' ? '连接中' : '未连'}
+          </span>
+        ) : null}
       </div>
       <div className="apyx-btn-row">
         <span className="apyx-mono-sub">
@@ -1051,16 +1072,16 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
           </span>
         </div>
         <strong className="num">
-          {ps ? `${formatRawToken(rawToString(ps.collateral), 18, 2)} apy` : '—'} / {ps ? `$${formatRawToken(rawToString(ps.debt), 6, 0)}` : '—'}
+          {ps ? `${formatRawToken(rawToString(ps.collateral), 18, 2)} apy` : '—'} / {ps ? `${formatRawToken(rawToString(ps.debt), loanDecimals, 2)} ${loanSymbol}` : '—'}
         </strong>
         <small>
-          可用 USDC {ps ? `$${formatRawToken(rawToString(ps.loanBalance), 6, 2)}` : '—'} · 现货 apyUSD {ps ? formatRawToken(rawToString(ps.collateralBalance), 18, 2) : '—'}
+          可用 {loanSymbol} {ps ? `${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)}` : '—'} · 现货 apyUSD {ps ? formatRawToken(rawToString(ps.collateralBalance), 18, 2) : '—'}
         </small>
       </div>
 
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>Morpho 可借额度与利率</span>
+          <span>Morpho {activeMarket.label} 可借额度与利率</span>
           <span className={`apyx-pill ${(state.morpho.utilization ?? 0) >= 0.95 ? 'err' : (state.morpho.utilization ?? 0) >= 0.85 ? 'warn' : 'ok'}`}>
             利用率 {fmtFractionPct(state.morpho.utilization, 1)}
           </span>
@@ -1085,6 +1106,8 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
         </strong>
         <small>
           官方 CR {fmtRatio(state.anchor.cappedCr, 5)} / 实时理论 CR {fmtRatio(state.anchor.liveEstimatedCr, 5)} · LTV 上限 {formatLtvBps(state.anchor.realAnchorLtvCapBps)}
+          {state.anchor.projectedLtvPct !== null && state.anchor.projectedLtvPct !== undefined ? ` · 投影 LTV ${state.anchor.projectedLtvPct.toFixed(1)}%` : ''}
+          {state.anchor.oracleSkewDetected ? ' · 预言机时差偏斜' : ''}
         </small>
       </div>
 
@@ -1104,8 +1127,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       </div>
     </div>
 
-    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（含本机 5 元组核对） */}
+    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（含本机 5 元组核对；P2-8 绑定变化时挂载新 key 防陈旧状态残留） */}
     <ApyxLoopVaultPanel
+      key={JSON.stringify(binding)}
       state={state}
       binding={binding}
       onRememberBinding={rememberBinding}
@@ -1124,15 +1148,15 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
         <div>
           <h3><Route size={15} aria-hidden="true" /> ParaSwap / Pendle 实时比价</h3>
           <p className="apyx-ref-foot">
-            金库只走 ParaSwap 和 Pendle，Direct 仅作参考；<strong>平仓建议选「自动比价」</strong>。
+            金库只走链上白名单路由器（Curve Router NG / PoolSwapAdapter / ParaSwap / Pendle），Direct 仅作参考；<strong>平仓建议选「自动比价」</strong>。
           </p>
         </div>
         <div className="apyx-tabs" role="tablist" aria-label="比价方向">
           <button type="button" role="tab" aria-selected={quoteDirection === 'open'} className={`apyx-seg-btn${quoteDirection === 'open' ? ' active' : ''}`} onClick={() => setQuoteDirection('open')}>
-            开仓（USDC → apyUSD）
+            开仓（{loanSymbol} → apyUSD）
           </button>
           <button type="button" role="tab" aria-selected={quoteDirection === 'close'} className={`apyx-seg-btn${quoteDirection === 'close' ? ' active' : ''}`} onClick={() => setQuoteDirection('close')}>
-            平仓（apyUSD → USDC）
+            平仓（apyUSD → {loanSymbol}）
           </button>
         </div>
       </div>
@@ -1140,7 +1164,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       <div className="apyx-form-grid">
         {quoteDirection === 'open' ? (
           <div className="apyx-field">
-            <label>开仓自有本金（USDC）</label>
+            <label>开仓自有本金（{loanSymbol}）</label>
             <input type="text" value={quoteEquityUsdc} onChange={e => setQuoteEquityUsdc(e.target.value)} placeholder="2000" />
           </div>
         ) : (
@@ -1177,10 +1201,10 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       {quoteResult ? (
         <div className="apyx-stack">
           <div className="apyx-fl-quote-meta">
-            <span className="apyx-pill info">{quoteResult.direction === 'open' ? '开仓 USDC → apyUSD' : '平仓 apyUSD → USDC'}</span>
+            <span className="apyx-pill info">{quoteResult.direction === 'open' ? `开仓 ${loanSymbol} → apyUSD` : `平仓 apyUSD → ${loanSymbol}`}</span>
             <span className="apyx-mono-sub">
               输入规模：{quoteResult.direction === 'open'
-                ? `${formatRawToken(quoteResult.inputAmountRaw, 6, 2)} USDC`
+                ? `${formatRawToken(quoteResult.inputAmountRaw, loanDecimals, 2)} ${loanSymbol}`
                 : `${formatRawToken(quoteResult.inputAmountRaw, 18, 4)} apyUSD`}
             </span>
             {quoteResult.selected ? (
@@ -1194,8 +1218,8 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
 
           {quoteResult.sizing ? (
             <div className="apyx-fl-sizing-strip">
-              <span>规划本金 <strong>${formatRawToken(quoteResult.sizing.equityUsdc6, 6, 2)}</strong></span>
-              <span>闪电贷 <strong>${formatRawToken(quoteResult.sizing.flashAmountUsdc6, 6, 2)}</strong></span>
+              <span>规划本金 <strong>{formatRawToken(quoteResult.sizing.equityUsdc6, loanDecimals, 2)} {loanSymbol}</strong></span>
+              <span>闪电贷 <strong>{formatRawToken(quoteResult.sizing.flashAmountUsdc6, loanDecimals, 2)} {loanSymbol}</strong></span>
               <span>LTV <strong>{formatLtvBps(quoteResult.sizing.effectiveOracleLtvBps)}</strong> / 上限 {formatLtvBps(quoteResult.sizing.targetOracleLtvCapBps)}</span>
               <span>预期 HF <strong>{quoteResult.sizing.projectedHf !== null ? quoteResult.sizing.projectedHf.toFixed(3) : '—'}</strong></span>
               {quoteResult.sizing.reason ? <span className="apyx-num-warn">{quoteResult.sizing.reason}</span> : null}
@@ -1221,8 +1245,8 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
                   <tr><td colSpan={8}><TableEmpty>暂无路由候选结果</TableEmpty></td></tr>
                 ) : quoteResult.candidates.map(cand => {
                   const isWinner = quoteResult.selected?.routerMode === cand.routerMode && cand.ok;
-                  const outDec = quoteResult.direction === 'open' ? 18 : 6;
-                  const outSym = quoteResult.direction === 'open' ? 'apyUSD' : 'USDC';
+                  const outDec = quoteResult.direction === 'open' ? 18 : loanDecimals;
+                  const outSym = quoteResult.direction === 'open' ? 'apyUSD' : loanSymbol;
                   const slipBps = cand.ok ? computeRouteSlippageBps(cand.expectedOutRaw, cand.minOutRaw) : null;
                   return <tr key={cand.routerMode} className={isWinner ? 'apyx-fl-winner-row' : undefined}>
                     <td>
@@ -1451,14 +1475,35 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
           <span>允许自动开仓（服务冷启动时仍为停止）</span>
         </label>
         <div className="apyx-field">
+          <label>目标 Morpho 市场</label>
+          <select value={draftState.draft.marketKey} onChange={e => mutateDraft({ marketKey: e.target.value as FlashLoopMarketKey })}>
+            {(Object.keys(FLASH_LOOP_MARKET_LABELS) as FlashLoopMarketKey[]).map(k => (
+              <option key={k} value={k}>{FLASH_LOOP_MARKET_LABELS[k]}</option>
+            ))}
+          </select>
+        </div>
+        <div className="apyx-field">
           <label>开仓最低折价（%，4–40）</label>
           <input type="text" value={draftState.draft.minDiscountPct} onChange={e => mutateDraft({ minDiscountPct: e.target.value })} />
         </div>
+
+        <div className="apyx-field">
+          <label>防接飞刀最高折价上限（%，8–60，须高于触发线）</label>
+          <input type="text" value={draftState.draft.maxDiscountPct} onChange={e => mutateDraft({ maxDiscountPct: e.target.value })} />
+        </div>
+        <div className="apyx-field">
+          <label>CR 单次骤降熔断步长（%，0.5–20）</label>
+          <input type="text" value={draftState.draft.crDropStepPct} onChange={e => mutateDraft({ crDropStepPct: e.target.value })} />
+        </div>
+        <div className="apyx-field">
+          <label>最低允许官方 Capped CR（0.50–0.99）</label>
+          <input type="text" value={draftState.draft.minCappedCr} onChange={e => mutateDraft({ minCappedCr: e.target.value })} />
+        </div>
+
         <div className="apyx-field">
           <label>平仓目标比率（%，85–105）</label>
           <input type="text" value={draftState.draft.targetExitCrRatioPct} onChange={e => mutateDraft({ targetExitCrRatioPct: e.target.value })} />
         </div>
-
         <div className="apyx-field">
           <label>单笔本金（USDC，100–1M）</label>
           <input type="text" value={draftState.draft.equityPerTradeUsdc} onChange={e => mutateDraft({ equityPerTradeUsdc: e.target.value })} />
@@ -1467,27 +1512,36 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
           <label>总负债上限（USDC，0–10M）</label>
           <input type="text" value={draftState.draft.maxTotalDebtUsdc} onChange={e => mutateDraft({ maxTotalDebtUsdc: e.target.value })} />
         </div>
+
         <div className="apyx-field">
           <label>目标 LTV（%，10–78）</label>
           <input type="text" value={draftState.draft.targetSafeLtvPct} onChange={e => mutateDraft({ targetSafeLtvPct: e.target.value })} />
         </div>
-
+        <div className="apyx-field">
+          <label>休市期最大安全 LTV（%，10–78，须 ≤ 目标 LTV）</label>
+          <input type="text" value={draftState.draft.offHoursMaxSafeLtvPct} onChange={e => mutateDraft({ offHoursMaxSafeLtvPct: e.target.value })} />
+        </div>
         <div className="apyx-field">
           <label>紧急减仓 LTV（%，须比目标高 3% 以上）</label>
           <input type="text" value={draftState.draft.emergencyDeLoopLtvPct} onChange={e => mutateDraft({ emergencyDeLoopLtvPct: e.target.value })} />
         </div>
+
         <div className="apyx-field">
-          <label>Morpho 最低可用 USDC（1k–50M）</label>
+          <label>Morpho 最低可用流动（1k–50M）</label>
           <input type="text" value={draftState.draft.minMorphoAvailableUsdc} onChange={e => mutateDraft({ minMorphoAvailableUsdc: e.target.value })} />
         </div>
         <div className="apyx-field">
           <label>Morpho 流动性缓冲（%，50–95）</label>
           <input type="text" value={draftState.draft.morphoLiquidityBufferPct} onChange={e => mutateDraft({ morphoLiquidityBufferPct: e.target.value })} />
         </div>
+        <div className="apyx-field">
+          <label>Morpho 开仓借款 APY 上限（%，5–100）</label>
+          <input type="text" value={draftState.draft.maxMorphoBorrowApyPct} onChange={e => mutateDraft({ maxMorphoBorrowApyPct: e.target.value })} />
+        </div>
 
         <div className="apyx-field">
-          <label>Morpho 借款 APY 上限（%，5–100）</label>
-          <input type="text" value={draftState.draft.maxMorphoBorrowApyPct} onChange={e => mutateDraft({ maxMorphoBorrowApyPct: e.target.value })} />
+          <label>存量高息减仓 APY 阈值（%，10–300，须 ≥ 开仓上限）</label>
+          <input type="text" value={draftState.draft.exitMaxBorrowApyPct} onChange={e => mutateDraft({ exitMaxBorrowApyPct: e.target.value })} />
         </div>
         <div className="apyx-field">
           <label>路由偏好</label>
@@ -1519,6 +1573,19 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
           <input type="text" value={draftState.draft.priorityFeeGwei} onChange={e => mutateDraft({ priorityFeeGwei: e.target.value })} />
         </div>
 
+        <label className="apyx-check">
+          <input type="checkbox" checked={draftState.draft.dynamicPriorityFee} onChange={e => mutateDraft({ dynamicPriorityFee: e.target.checked })} />
+          <span>启用盈利驱动动态优先小费（高竞争开仓按净利出价）</span>
+        </label>
+        <div className="apyx-field">
+          <label>单笔 Operator 贿赂上限（ETH，0–1，默认 0 禁用）</label>
+          <input type="text" value={draftState.draft.maxBribeEth} onChange={e => mutateDraft({ maxBribeEth: e.target.value })} />
+        </div>
+        <label className="apyx-check">
+          <input type="checkbox" checked={draftState.draft.mevShareEnabled} onChange={e => mutateDraft({ mevShareEnabled: e.target.checked })} />
+          <span>订阅 Flashbots MEV-Share SSE 同块 Backrun</span>
+        </label>
+
         <div className="apyx-field">
           <label>Gas 余额下限（ETH，0.002–5）</label>
           <input type="text" value={draftState.draft.minEthGas} onChange={e => mutateDraft({ minEthGas: e.target.value })} />
@@ -1545,7 +1612,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
 
         <div className="apyx-field apyx-field-span-3">
           <div className="apyx-label-row">
-            <label>Builder / Relay 端点（每行一个 https://&lt;host&gt;，不带路径或参数，最多 8 个）</label>
+            <label>Builder / Relay 端点（每行一个 https://&lt;host&gt;，不带路径或参数，最多 12 个）</label>
             <button
               type="button"
               className="apyx-seg-btn"
@@ -1559,6 +1626,17 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
             rows={3}
             value={draftState.draft.builderEndpointsText}
             onChange={e => mutateDraft({ builderEndpointsText: e.target.value })}
+          />
+        </div>
+
+        <div className="apyx-field apyx-field-span-3">
+          <label>执行端多 RPC 备选节点列表（每行一个主网 https:// 或内网 http://，最多 6 个，留空走单主 RPC）</label>
+          <textarea
+            className="apyx-fl-textarea"
+            rows={2}
+            value={draftState.draft.rpcUrlsText}
+            onChange={e => mutateDraft({ rpcUrlsText: e.target.value })}
+            placeholder="https://ethereum-rpc.publicnode.com"
           />
         </div>
 

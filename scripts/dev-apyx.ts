@@ -10,7 +10,9 @@ import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
+import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
+import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
 import {
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
@@ -598,7 +600,16 @@ const devBinance: VenueConnector = {
     const t = Date.now();
     return { venue: 'binance', symbol, bid: '85.39', ask: '85.45', sourceTime: t, receivedAt: t, connectionGeneration: 1, sequence: 1, complete: true };
   },
-  async account() { return { venue: 'binance', accountId: devBnBinding.accountId, positionModes: { STRCUSDT: 'one-way' }, positions: [], openOrders: [], receivedAt: Date.now() }; },
+  async account() {
+    return {
+      venue: 'binance',
+      accountId: devBnBinding.accountId,
+      positionModes: { STRCUSDT: 'one-way' },
+      positions: [{ symbol: 'STRCUSDT', side: 'short', quantity: '51.4', entryPrice: '85.42', markPrice: '85.42', unrealizedPnl: '0' }],
+      openOrders: [],
+      receivedAt: Date.now(),
+    };
+  },
   async nativePositions() { return { venue: 'binance', accountId: devBnBinding.accountId, positions: [], receivedAt: Date.now() }; },
   async allOpenOrderSymbols() { return []; },
   async place(_b, o, opts): Promise<OrderReport> {
@@ -609,11 +620,15 @@ const devBinance: VenueConnector = {
   async cancel(_b, o): Promise<OrderReport> { return { clientOrderId: o.clientOrderId, remoteId: 'dev-c', symbol: o.symbol, side: o.side, quantity: o.quantity, filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: Date.now() }; },
 };
 
+const devL205Coordinator = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+const devBnAccountKey = hedgeAccountKey(devBnBinding);
+
 const apyxExec = new ApyxExecEngine({
   dataDir: dir,
   getMonitorSnapshot: () => feed.view({ touch: false }),
   binance: devBinance,
   binanceBinding: devBnBinding,
+  l205Coordinator: devL205Coordinator,
   cowClient: devCow,
   createRpcClient: () => devRpc(),
   log: () => {},
@@ -779,8 +794,10 @@ interface DevFlVaultState {
   operator: string;
   paused: boolean;
   guard: typeof DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  remainingEquityBudget: bigint;
   paraswapAllowed: boolean;
   pendleAllowed: boolean;
+  curveNgAllowed: boolean;
   collateral: bigint;
   borrowShares: bigint;
   debt: bigint;
@@ -795,8 +812,10 @@ const defaultDevFlVault = (): DevFlVaultState => ({
   operator: DEV_FL_OPERATOR_ADDR,
   paused: false,
   guard: { ...DEFAULT_FLASH_LOOP_GUARD_CONFIG },
+  remainingEquityBudget: 25_000n * 10n ** 6n,
   paraswapAllowed: true,
   pendleAllowed: true,
+  curveNgAllowed: true,
   collateral: 4_320n * 10n ** 18n,
   borrowShares: 3_620n * 10n ** 12n,
   debt: 3_620n * 10n ** 6n,
@@ -839,8 +858,41 @@ const devFlRpc = (): RpcClient => {
     if (method === 'eth_blockNumber') return `0x${devFlBlockNum.toString(16)}`;
     if (method === 'eth_getBlockByNumber') {
       const tag = String(params[0] ?? 'latest');
+      const fullTxs = params[1] === true;
+      const numVal = tag === 'finalized'
+        ? Math.max(1, devFlBlockNum)
+        : (tag.startsWith('0x') ? Number(BigInt(tag)) : devFlBlockNum);
+      const numHex = `0x${numVal.toString(16)}`;
+      const parentHex = `0x${Math.max(0, numVal - 1).toString(16)}`;
+      const txs = fullTxs
+        ? [...devFlReceipts.entries()]
+            .filter(([, rec]) => rec.blockNumber === numHex)
+            .map(([hash, rec]) => ({ hash, from: rec.from, nonce: `0x${Math.max(0, (devFlNonces.get(rec.from) ?? 1) - 1).toString(16)}` }))
+        : [];
+      return {
+        number: numHex,
+        timestamp: `0x${blockSec.toString(16)}`,
+        baseFeePerGas: '0x3b9aca00',
+        hash: blockHashFor(numHex),
+        parentHash: blockHashFor(parentHex),
+        transactions: txs,
+      };
+    }
+    if (method === 'eth_getBlockReceipts') {
+      const tag = String(params[0] ?? 'latest');
       const numHex = tag.startsWith('0x') ? tag : `0x${devFlBlockNum.toString(16)}`;
-      return { number: numHex, timestamp: `0x${blockSec.toString(16)}`, baseFeePerGas: '0x3b9aca00', hash: blockHashFor(numHex) };
+      return [...devFlReceipts.entries()]
+        .filter(([, rec]) => rec.blockNumber === numHex)
+        .map(([hash, rec]) => ({
+          transactionHash: hash,
+          from: rec.from,
+          status: '0x1',
+          blockNumber: rec.blockNumber,
+          blockHash: rec.blockHash,
+          gasUsed: '0x9a420',
+          effectiveGasPrice: '0x77359400',
+          logs: rec.logs,
+        }));
     }
     if (method === 'eth_getCode') {
       const addr = String(params[0] ?? '').toLowerCase();
@@ -1000,12 +1052,14 @@ const devFlRpc = (): RpcClient => {
             [
               'address', 'address', 'address', 'bool',
               'address', 'bytes32', 'address', 'address', 'uint8', 'uint8', 'uint256',
-              'uint256', 'uint256', 'uint16', 'uint256', 'uint256', 'uint256', 'bool',
+              'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool',
             ],
             [
               flVault.owner, flVault.pendingOwner, flVault.operator, flVault.paused,
               APYX_CONTRACTS.morphoBlue, DEV_FL_MARKET_ID, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, APYX_MORPHO_MARKET_PARAMS.lltv,
-              g.maxBuyPrice, g.minSellPrice, g.maxLtvBps, g.maxTotalDebt, g.maxEquityPerTx, g.maxEquityTopUpPerTx, g.allowOperatorDeLoop,
+              g.maxBuyPrice, g.minSellPrice, g.emergencyMinSellPrice, g.maxLtvBps, g.emergencyLtvBps, g.maxTotalDebt,
+              g.maxDebtIncreasePerTx, g.maxEquityPerTx, g.maxEquityTopUpPerTx,
+              flVault.remainingEquityBudget, g.maxBribeWei, g.allowOperatorDeLoop,
             ],
           );
         }
@@ -1030,7 +1084,9 @@ const devFlRpc = (): RpcClient => {
             ? flVault.paraswapAllowed
             : r === FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()
               ? flVault.pendleAllowed
-              : false;
+              : r === APYX_CONTRACTS.curveRouterNg.toLowerCase()
+                ? flVault.curveNgAllowed
+                : false;
           return coder.encode(['bool'], [allowed]);
         }
         if (sel === FL_SEL_EXEC_LOOP || sel === FL_SEL_EXEC_DELOOP || sel === FL_SEL_EMG_PAUSE) {
@@ -1176,10 +1232,12 @@ const apyxFlashLoop = new ApyxFlashLoopEngine({
   getMonitorSnapshot: () => feed.view({ touch: false }),
   binance: devBinance,
   binanceBinding: devBnBinding,
+  l205Coordinator: devL205Coordinator,
   otherWallets: () => [DEV_VAULT_ADDR, DEV_OPERATOR_ADDR],
   createRpcClient: () => devFlRpc(),
   fetchImpl: devFlashLoopFetch,
   directQuote: devDirectQuote,
+  getEthPriceUsd: () => 2_850,
   log: () => {},
 });
 
@@ -1218,6 +1276,9 @@ apyxFlashLoop.store.tx(() => {
     hedgeFeeUsdc: 1.97,
     realizedPnlUsdc: null,
     attentionReason: null,
+    binanceAccountKey: devBnAccountKey,
+    marketKey: 'apyusd-usdc',
+    marketId: DEV_FL_MARKET_ID,
     createdAt: now - 3 * 3_600_000,
     updatedAt: now - 3 * 3_600_000,
     closedAt: null,
@@ -1253,6 +1314,9 @@ apyxFlashLoop.store.tx(() => {
     hedgeFeeUsdc: 3.85,
     realizedPnlUsdc: 248.65,
     attentionReason: null,
+    binanceAccountKey: devBnAccountKey,
+    marketKey: 'apyusd-usdc',
+    marketId: DEV_FL_MARKET_ID,
     createdAt: now - 26 * 3_600_000,
     updatedAt: now - 11 * 3_600_000,
     closedAt: now - 11 * 3_600_000,
@@ -1263,6 +1327,8 @@ apyxFlashLoop.store.tx(() => {
     mode: 'live',
     positionId: flPos1Id,
     status: 'confirmed',
+    finalityState: 'finalized',
+    finalizedBlockHash: `0x${'c1'.repeat(32)}`,
     txHash: `0x${'a1'.repeat(32)}`,
     nonce: 3,
     targetBlock: 25_000_098,
@@ -1328,6 +1394,8 @@ apyxFlashLoop.store.tx(() => {
     mode: 'live',
     positionId: flPos2Id,
     status: 'confirmed',
+    finalityState: 'finalized',
+    finalizedBlockHash: `0x${'c2'.repeat(32)}`,
     txHash: `0x${'b2'.repeat(32)}`,
     nonce: 2,
     targetBlock: 24_997_402,

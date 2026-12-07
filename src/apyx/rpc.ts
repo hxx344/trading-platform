@@ -5,16 +5,26 @@ import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import {
   ABI_SELECTORS,
+  borrowRatePerSecondToApy,
+  computeAdaptiveCurveBorrowRatePerSecond,
+  computeMorphoSupplyApy,
+  decodeAdaptiveCurveBorrowRateView,
+  decodeAdaptiveCurveRateAtTarget,
   decodeAddress,
   decodeAggregate3,
   decodeCurveTokenExchangeLog,
   decodeMorphoMarket,
   decodeRoundData,
   decodeUint256,
+  encodeAdaptiveCurveBorrowRateView,
+  encodeAdaptiveCurveRateAtTarget,
   encodeAddress,
   encodeAggregate3,
   encodeBytes32,
   encodeCall,
+  encodeCurveA,
+  encodeCurveFee,
+  encodeCurveOffpegFeeMultiplier,
   encodeInt128,
   encodeUint256,
   scaleBigInt,
@@ -36,10 +46,12 @@ import {
   resolveEthRpcUrls,
   rpcEndpointLabel,
 } from './contracts.ts';
+import { createKeepAliveFetch, type ApyxFetchImpl } from './http-pool.ts';
 import {
   computeCurveTier,
   roundNum,
   type ApyxOracleRoundPoint,
+  type CurvePoolMathParams,
   type CurvePoolMetrics,
 } from './model.ts';
 
@@ -49,8 +61,13 @@ const DEFAULT_ROUND_BUDGET_MS = 20_000;
 const RATE_LIMIT_COOLDOWN_MS = 45_000;
 const ERROR_COOLDOWN_MS = 30_000;
 const MAX_RETRY_AFTER_MS = 120_000;
+/** 主网区块时间新鲜度阈值（与 contracts.ts vaultHeadIsCurrent 对齐：滞后 >120s 或领先 >30s 即判陈旧并故障转移）。 */
+export const DEFAULT_MAX_BLOCK_AGE_MS = 120_000;
+export const DEFAULT_MAX_FUTURE_BLOCK_MS = 30_000;
+/** 允许的最大区块高度回退容差（覆盖 1–10 块轻度重组/备节点微滞后，超过即判滞后裂脑并切换节点）。 */
+export const DEFAULT_MAX_BLOCK_REGRESSION = 10;
 
-export type FetchImpl = (url: string, init: RequestInit) => Promise<Response>;
+export type FetchImpl = ApyxFetchImpl;
 
 export interface ApyxRpcOptions {
   urls?: readonly string[];
@@ -59,6 +76,20 @@ export interface ApyxRpcOptions {
   now?: () => number;
   perEndpointTimeoutMs?: number;
   roundBudgetMs?: number;
+  /** 允许的区块时间最大滞后（毫秒，默认 120,000；超限拒绝该公共节点并自动故障转移）。 */
+  maxBlockAgeMs?: number;
+  /** 允许相对历史最高有效区块的最大回退块数（默认 10）。 */
+  maxBlockRegression?: number;
+}
+
+export interface OnchainMorphoCoreState {
+  market: MorphoOnchainMarket;
+  oraclePriceRaw: bigint | null;
+  rateAtTargetRaw: bigint | null;
+  borrowRatePerSecondRaw: bigint | null;
+  borrowApy: number | null;
+  supplyApy: number | null;
+  borrowRateSource: 'irm_view' | 'irm_formula' | null;
 }
 
 export interface OnchainSnapshotResult {
@@ -85,6 +116,8 @@ export interface OnchainSnapshotResult {
     apyApx: CurvePoolMetrics;
   };
   morphoCoreMarkets: ReadonlyMap<string, MorphoOnchainMarket>;
+  /** 同块直读的 Morpho 核心两池完整状态（含 AdaptiveCurveIrm borrowApy / supplyApy / rateAtTarget / oraclePriceRaw）。 */
+  morphoCoreDetails?: ReadonlyMap<string, OnchainMorphoCoreState>;
 }
 
 export interface CurveApxUsdcSwapEvent {
@@ -180,7 +213,8 @@ function decodePoolMetrics(params: {
     slice, quoteUsdMultiplier,
   } = params;
   // slice layout: [0]=coins(0), [1]=coins(1), [2]=balances(0), [3]=balances(1),
-  // [4]=spotBuy(1->0), [5]=spotSell(0->1), [6..11]=tiers(buy,sell)*3
+  // [4]=spotBuy(1->0), [5]=spotSell(0->1), [6..11]=tiers(buy,sell)*3,
+  // [12]=A(), [13]=fee(), [14]=offpeg_fee_multiplier()
   const coin0 = safeDecodeAddress(slice[0]);
   const coin1 = safeDecodeAddress(slice[1]);
   const coinsVerified = coin0 !== null && coin1 !== null
@@ -198,11 +232,24 @@ function decodePoolMetrics(params: {
         buyEffPrice: null, buySlippageBps: null, buyAvailable: false, buyReason: '池子币种校验未通过',
         sellEffPrice: null, sellSlippageBps: null, sellAvailable: false, sellReason: '池子币种校验未通过',
       })),
+      math: null,
     };
   }
 
   const rawBal0 = safeDecodeUint(slice[2]);
   const rawBal1 = safeDecodeUint(slice[3]);
+  const rawAmp = safeDecodeUint(slice[12]);
+  const rawFee = safeDecodeUint(slice[13]);
+  const rawOffpeg = safeDecodeUint(slice[14]);
+  const math: CurvePoolMathParams = {
+    amp: rawAmp !== null ? rawAmp.toString() : null,
+    feeRaw: rawFee !== null ? rawFee.toString() : null,
+    offpegFeeMultiplierRaw: rawOffpeg !== null ? rawOffpeg.toString() : null,
+    baseBalanceRaw: rawBal0 !== null ? rawBal0.toString() : null,
+    quoteBalanceRaw: rawBal1 !== null ? rawBal1.toString() : null,
+    baseDecimals,
+    quoteDecimals,
+  };
   const baseBalance = rawBal0 !== null ? roundNum(scaleBigInt(rawBal0, baseDecimals, 4), 2) : null;
   const quoteBalance = rawBal1 !== null ? roundNum(scaleBigInt(rawBal1, quoteDecimals, 4), 2) : null;
 
@@ -256,6 +303,7 @@ function decodePoolMetrics(params: {
     baseBalance, quoteBalance, quoteSharePct, tvlUsd,
     spotBuyPrice, spotSellPrice, spotMidPrice, spotSpreadBps,
     tiers,
+    math,
   };
 }
 
@@ -296,6 +344,12 @@ function buildCurveCalls(pool: string, baseDecimals: number, quoteDecimals: numb
       ]),
     });
   }
+  // 附加 StableSwap-NG 数学参数：A() / fee() / offpeg_fee_multiplier()，供下游本地 0ms 预筛
+  calls.push(
+    { target: pool, allowFailure: true, callData: encodeCurveA() },
+    { target: pool, allowFailure: true, callData: encodeCurveFee() },
+    { target: pool, allowFailure: true, callData: encodeCurveOffpegFeeMultiplier() },
+  );
   return calls;
 }
 
@@ -303,14 +357,17 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
   const resolved = options.urls ? { urls: [...options.urls], customUrl: options.customUrl ?? null } : resolveEthRpcUrls();
   const urls = resolved.urls;
   const customUrl = resolved.customUrl;
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = createKeepAliveFetch(options.fetchImpl);
   const now = options.now ?? Date.now;
   const perEndpointTimeoutMs = options.perEndpointTimeoutMs ?? DEFAULT_PER_ENDPOINT_TIMEOUT_MS;
   const roundBudgetMs = options.roundBudgetMs ?? DEFAULT_ROUND_BUDGET_MS;
+  const maxBlockAgeMs = options.maxBlockAgeMs ?? DEFAULT_MAX_BLOCK_AGE_MS;
+  const maxBlockRegression = options.maxBlockRegression ?? DEFAULT_MAX_BLOCK_REGRESSION;
 
   const cooldownUntil = new Map<string, number>();
   // eth_getLogs 独立冷却表，防止某些公开节点拒绝 getLogs 时连累主 eth_call 快照采集
   const logCooldownUntil = new Map<string, number>();
+  let highestValidBlockNumber = 0;
   let nextRpcId = 1;
 
   function orderedEndpoints(table: ReadonlyMap<string, number> = cooldownUntil): string[] {
@@ -333,8 +390,11 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
     parse: (result: unknown, label: string) => { ok: true; value: T } | { ok: false; error: string };
     signal?: AbortSignal;
     budgetMs?: number;
-  }): Promise<{ label: string; value: T }> {
-    if (urls.length === 0) throw new Error('未配置可用的以太坊 RPC 地址');
+    endpoints?: readonly string[];
+    skipCooldown?: boolean;
+  }): Promise<{ label: string; url: string; value: T }> {
+    const candidates = params.endpoints ?? orderedEndpoints(params.table);
+    if (candidates.length === 0) throw new Error('未配置可用的以太坊 RPC 地址');
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: nextRpcId++,
@@ -344,7 +404,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
     const roundDeadline = now() + (params.budgetMs ?? roundBudgetMs);
     const errors: string[] = [];
 
-    for (const url of orderedEndpoints(params.table)) {
+    for (const url of candidates) {
       if (params.signal?.aborted) throw params.signal.reason ?? new DOMException('已中止', 'AbortError');
       const remaining = roundDeadline - now();
       if (remaining <= 200) break;
@@ -364,7 +424,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           const retryAfter = parseRetryAfterMs(response);
           const err = new RpcHttpError(response.status, retryAfter, `HTTP ${response.status}`);
           const cd = response.status === 429 ? (retryAfter ?? RATE_LIMIT_COOLDOWN_MS) : ERROR_COOLDOWN_MS;
-          params.table.set(url, now() + cd);
+          if (!params.skipCooldown) params.table.set(url, now() + cd);
           errors.push(formatRpcError(label, err));
           continue;
         }
@@ -373,34 +433,47 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
           error?: { message?: unknown };
         };
         if (payload && typeof payload === 'object' && payload.error) {
-          params.table.set(url, now() + ERROR_COOLDOWN_MS);
+          if (!params.skipCooldown) params.table.set(url, now() + ERROR_COOLDOWN_MS);
           errors.push(`${label} JSON-RPC 错误`);
           continue;
         }
         const parsed = params.parse(payload?.result, label);
         if (!parsed.ok) {
-          params.table.set(url, now() + ERROR_COOLDOWN_MS);
+          if (!params.skipCooldown) params.table.set(url, now() + ERROR_COOLDOWN_MS);
           errors.push(parsed.error);
           continue;
         }
-        params.table.delete(url);
-        return { label, value: parsed.value };
+        if (!params.skipCooldown) params.table.delete(url);
+        return { label, url, value: parsed.value };
       } catch (error) {
         if (params.signal?.aborted) throw error;
-        params.table.set(url, now() + ERROR_COOLDOWN_MS);
+        if (!params.skipCooldown) params.table.set(url, now() + ERROR_COOLDOWN_MS);
         errors.push(formatRpcError(label, error));
       }
     }
     throw new Error(errors.length > 0 ? `所有以太坊 RPC 均失败：${errors.slice(0, 3).join('；')}` : '以太坊 RPC 请求超时');
   }
 
-  async function ethCallMulticall(calls: readonly Multicall3Call[], signal?: AbortSignal): Promise<{ label: string; results: Multicall3Result[] }> {
+  async function ethCallMulticall(
+    calls: readonly Multicall3Call[],
+    signal?: AbortSignal,
+    opts?: {
+      blockTag?: string;
+      validate?: (results: Multicall3Result[], label: string) => { ok: true } | { ok: false; error: string };
+      endpoints?: readonly string[];
+      skipCooldown?: boolean;
+      budgetMs?: number;
+    },
+  ): Promise<{ label: string; url: string; results: Multicall3Result[] }> {
     const callData = encodeAggregate3(calls);
-    const { label, value } = await requestRpc<Multicall3Result[]>({
+    const { label, url, value } = await requestRpc<Multicall3Result[]>({
       method: 'eth_call',
-      rpcParams: [{ to: APYX_CONTRACTS.multicall3, data: callData }, 'latest'],
+      rpcParams: [{ to: APYX_CONTRACTS.multicall3, data: callData }, opts?.blockTag ?? 'latest'],
       table: cooldownUntil,
       signal,
+      endpoints: opts?.endpoints,
+      skipCooldown: opts?.skipCooldown,
+      budgetMs: opts?.budgetMs,
       parse(result, epLabel) {
         if (typeof result !== 'string' || !/^0x[0-9a-fA-F]+$/.test(result)) {
           return { ok: false, error: `${epLabel} 返回结果格式无效` };
@@ -409,10 +482,14 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         if (results.length !== calls.length) {
           return { ok: false, error: `${epLabel} Multicall 返回条数不匹配` };
         }
+        if (opts?.validate) {
+          const check = opts.validate(results, epLabel);
+          if (!check.ok) return check;
+        }
         return { ok: true, value: results };
       },
     });
-    return { label, results: value };
+    return { label, url, results: value };
   }
 
   function parseHexUint(value: unknown): number | null {
@@ -442,19 +519,64 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       const curve2Start = curve1Start + curve1Calls.length;
       const curve2Calls = buildCurveCalls(APYX_CONTRACTS.curveApyApx, APYX_DECIMALS.apyUsd, APYX_DECIMALS.apxUsd);
       const morphoStart = curve2Start + curve2Calls.length;
-      const morphoCalls: Multicall3Call[] = MORPHO_CORE_MARKETS.map(m => ({
-        target: APYX_CONTRACTS.morphoBlue,
-        allowFailure: true,
-        callData: encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(m.marketId)]),
-      }));
+      // 每个核心池同块读取 3 项：[0]=Morpho.market(id), [1]=AdaptiveCurveIrm.rateAtTarget(id), [2]=Oracle.price()
+      const morphoCalls: Multicall3Call[] = [];
+      for (const m of MORPHO_CORE_MARKETS) {
+        morphoCalls.push(
+          {
+            target: APYX_CONTRACTS.morphoBlue,
+            allowFailure: true,
+            callData: encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(m.marketId)]),
+          },
+          {
+            target: m.irmAddress,
+            allowFailure: true,
+            callData: encodeAdaptiveCurveRateAtTarget(m.marketId),
+          },
+          {
+            target: m.oracleAddress,
+            allowFailure: true,
+            callData: encodeCall(ABI_SELECTORS.morphoOraclePrice),
+          },
+        );
+      }
 
-      const { label, results } = await ethCallMulticall([...baseCalls, ...curve1Calls, ...curve2Calls, ...morphoCalls], signal);
+      const { label, url: winningUrl, results } = await ethCallMulticall(
+        [...baseCalls, ...curve1Calls, ...curve2Calls, ...morphoCalls],
+        signal,
+        {
+          validate(res, epLabel) {
+            const b = safeDecodeUint(res[0]);
+            const ts = safeDecodeUint(res[1]);
+            if (b === null || ts === null) {
+              return { ok: false, error: `${epLabel} 区块头 Multicall 解码失败` };
+            }
+            const bn = Number(b);
+            const bts = Number(ts) * 1_000;
+            if (!Number.isSafeInteger(bn) || bn <= 0 || !Number.isSafeInteger(bts) || bts <= 0) {
+              return { ok: false, error: `${epLabel} 区块头数值无效` };
+            }
+            const ageMs = now() - bts;
+            if (Number.isFinite(maxBlockAgeMs) && ageMs > maxBlockAgeMs) {
+              return { ok: false, error: `${epLabel} 区块时间滞后（${Math.round(ageMs / 1_000)} 秒）` };
+            }
+            if (ageMs < -DEFAULT_MAX_FUTURE_BLOCK_MS) {
+              return { ok: false, error: `${epLabel} 区块时间超前（${Math.round(-ageMs / 1_000)} 秒）` };
+            }
+            if (highestValidBlockNumber > 0 && bn + maxBlockRegression < highestValidBlockNumber) {
+              return { ok: false, error: `${epLabel} 区块高度回退（#${bn} < #${highestValidBlockNumber}）` };
+            }
+            return { ok: true };
+          },
+        },
+      );
 
       const rawBlock = safeDecodeUint(results[0]);
       const rawTs = safeDecodeUint(results[1]);
       if (rawBlock === null || rawTs === null) throw new Error('区块头 Multicall 解码失败');
       const blockNumber = Number(rawBlock);
       const blockTimestamp = Number(rawTs) * 1_000;
+      if (blockNumber > highestValidBlockNumber) highestValidBlockNumber = blockNumber;
 
       const rawApxSupply = safeDecodeUint(results[2]);
       const rawApySupply = safeDecodeUint(results[3]);
@@ -528,14 +650,94 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       });
 
       const morphoCoreMarkets = new Map<string, MorphoOnchainMarket>();
+      const rawCoreRateAtTarget = new Map<string, bigint | null>();
+      const rawCoreOraclePrice = new Map<string, bigint | null>();
+      const irmViewTargets: { marketIdLower: string; call: Multicall3Call }[] = [];
+
       MORPHO_CORE_MARKETS.forEach((m, idx) => {
-        const res = results[morphoStart + idx];
-        if (res?.success && res.returnData.length >= 386) {
+        const baseIdx = morphoStart + idx * 3;
+        const marketRes = results[baseIdx];
+        const rateAtTargetRes = results[baseIdx + 1];
+        const oraclePriceRes = results[baseIdx + 2];
+        const idLower = m.marketId.toLowerCase();
+
+        if (marketRes?.success && marketRes.returnData.length >= 386) {
           try {
-            morphoCoreMarkets.set(m.marketId.toLowerCase(), decodeMorphoMarket(res.returnData));
+            const market = decodeMorphoMarket(marketRes.returnData);
+            morphoCoreMarkets.set(idLower, market);
+            let rateAtTargetRaw: bigint | null = null;
+            if (rateAtTargetRes?.success && rateAtTargetRes.returnData.length >= 66) {
+              try { rateAtTargetRaw = decodeAdaptiveCurveRateAtTarget(rateAtTargetRes.returnData); } catch { /* ignore */ }
+            }
+            const oraclePriceRaw = safeDecodeUint(oraclePriceRes);
+            rawCoreRateAtTarget.set(idLower, rateAtTargetRaw);
+            rawCoreOraclePrice.set(idLower, oraclePriceRaw !== null && oraclePriceRaw > 0n ? oraclePriceRaw : null);
+            irmViewTargets.push({
+              marketIdLower: idLower,
+              call: {
+                target: m.irmAddress,
+                allowFailure: true,
+                callData: encodeAdaptiveCurveBorrowRateView(m.marketParams, market),
+              },
+            });
           } catch { /* ignore */ }
         }
       });
+
+      // 同块直读 AdaptiveCurveIrm.borrowRateView(MarketParams, Market)；若节点拒绝历史 blockTag 或失败，则无缝回落同块 rateAtTarget 精确公式
+      const irmViewRates = new Map<string, bigint>();
+      if (irmViewTargets.length > 0 && !signal?.aborted) {
+        try {
+          const blockTag = `0x${BigInt(blockNumber).toString(16)}`;
+          const { results: irmResults } = await ethCallMulticall(
+            irmViewTargets.map(t => t.call),
+            signal,
+            {
+              blockTag,
+              endpoints: [winningUrl],
+              skipCooldown: true,
+              budgetMs: Math.min(perEndpointTimeoutMs, 4_000),
+            },
+          );
+          irmViewTargets.forEach((item, idx) => {
+            const r = irmResults[idx];
+            if (r?.success && r.returnData.length >= 66) {
+              try {
+                irmViewRates.set(item.marketIdLower, decodeAdaptiveCurveBorrowRateView(r.returnData));
+              } catch { /* ignore */ }
+            }
+          });
+        } catch {
+          // 备选回落同块已采集的 rateAtTarget 精确公式，不因 borrowRateView 次批次影响主快照可用性
+        }
+      }
+
+      const morphoCoreDetails = new Map<string, OnchainMorphoCoreState>();
+      for (const [idLower, market] of morphoCoreMarkets.entries()) {
+        const rateAtTargetRaw = rawCoreRateAtTarget.get(idLower) ?? null;
+        const oraclePriceRaw = rawCoreOraclePrice.get(idLower) ?? null;
+        const directViewRate = irmViewRates.get(idLower) ?? null;
+        let borrowRatePerSecondRaw: bigint | null = directViewRate;
+        let borrowRateSource: OnchainMorphoCoreState['borrowRateSource'] = directViewRate !== null ? 'irm_view' : null;
+        if (borrowRatePerSecondRaw === null && rateAtTargetRaw !== null) {
+          borrowRatePerSecondRaw = computeAdaptiveCurveBorrowRatePerSecond(market, rateAtTargetRaw, rawTs);
+          if (borrowRatePerSecondRaw !== null) borrowRateSource = 'irm_formula';
+        }
+        const util = market.totalSupplyAssets > 0n
+          ? Math.min(1, Number((market.totalBorrowAssets * 100_000n) / market.totalSupplyAssets) / 100_000)
+          : 0;
+        const borrowApy = borrowRatePerSecondRaw !== null ? borrowRatePerSecondToApy(borrowRatePerSecondRaw) : null;
+        const supplyApy = computeMorphoSupplyApy(borrowApy, util, market.fee);
+        morphoCoreDetails.set(idLower, {
+          market,
+          oraclePriceRaw,
+          rateAtTargetRaw,
+          borrowRatePerSecondRaw,
+          borrowApy,
+          supplyApy,
+          borrowRateSource,
+        });
+      }
 
       return {
         endpointLabel: label,
@@ -558,6 +760,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         },
         curves: { apxUsdc, apyApx },
         morphoCoreMarkets,
+        morphoCoreDetails,
       };
     },
 

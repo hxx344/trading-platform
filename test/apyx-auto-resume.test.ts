@@ -21,7 +21,7 @@ import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { COW_MAINNET_DOMAIN_SEPARATOR_HEX, packCowOrderUid, type CowCancellationsPayload } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { APYX_EXEC_SCHEMA_VERSION } from '../src/apyx/exec-store.ts';
-import { DEFAULT_APYX_EXEC_CONFIG } from '../src/apyx/exec-types.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import {
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
@@ -35,6 +35,7 @@ import { FLASH_LOOP_SCHEMA_VERSION } from '../src/apyx/flash-loop-store.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
 import type { WebSocketConstructor, WebSocketLike } from '../src/apyx/flash-loop-watcher.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
+import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
@@ -43,7 +44,7 @@ import {
   encodeGetStateCall,
 } from '../src/apyx/vault-codec.ts';
 import { computeCreateAddress } from '../src/apyx/wallet.ts';
-import { hexOf } from '../src/mev/codec.ts';
+import { bytesOf, hexOf } from '../src/mev/codec.ts';
 import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
 import { createExecutorServer } from '../src/http.ts';
@@ -486,6 +487,9 @@ function makeFlashLoopRpc(state: {
   operator?: string;
   paused?: boolean;
   usdcBalance?: bigint;
+  collateralApy?: bigint;
+  borrowShares?: bigint;
+  debtUsdc?: bigint;
   ethWei?: bigint;
   failRpc?: boolean;
   paraswapAllowed?: boolean;
@@ -557,12 +561,13 @@ function makeFlashLoopRpc(state: {
             [
               'address', 'address', 'address', 'bool',
               'address', 'bytes32', 'address', 'address', 'uint8', 'uint8', 'uint256',
-              'uint256', 'uint256', 'uint16', 'uint256', 'uint256', 'uint256', 'bool',
+              'uint256', 'uint256', 'uint256', 'uint16', 'uint16', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool',
             ],
             [
               owner, ZERO_ADDR, operator, Boolean(state.paused),
               APYX_CONTRACTS.morphoBlue, MOCK_FL_MARKET_ID, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, APYX_MORPHO_MARKET_PARAMS.lltv,
-              g.maxBuyPrice, g.minSellPrice, g.maxLtvBps, g.maxTotalDebt, g.maxEquityPerTx, g.maxEquityTopUpPerTx, g.allowOperatorDeLoop,
+              g.maxBuyPrice, g.minSellPrice, g.emergencyMinSellPrice, g.maxLtvBps, g.emergencyLtvBps, g.maxTotalDebt,
+              g.maxDebtIncreasePerTx, g.maxEquityPerTx, g.maxEquityTopUpPerTx, 100_000n * 1_000_000n, g.maxBribeWei, g.allowOperatorDeLoop,
             ],
           );
         }
@@ -570,7 +575,7 @@ function makeFlashLoopRpc(state: {
           return coder.encode(
             ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
             [
-              0n, 0n, 0n, 1_430_000n * 10n ** 18n, 0n, 100_000n,
+              state.collateralApy ?? 0n, state.borrowShares ?? 0n, state.debtUsdc ?? 0n, 1_430_000n * 10n ** 18n, 0n, 100_000n,
               state.usdcBalance ?? 20_000n * 10n ** 6n, 0n, 1_200_000n * 10n ** 6n,
             ],
           );
@@ -1141,9 +1146,10 @@ test('双引擎 L205 协同与 HTTP cancel-auto-resume 只读令牌隔离', asyn
   const execRpc = makeExecRpc({ now: () => now });
   const flRpc = makeFlashLoopRpc({ now: () => now });
 
-  const mkManager = () => openApyx(dir, {
+  const mkManager = (allowConcurrentSameAccount = true) => openApyx(dir, {
     enableExec: true,
     enableFlashLoop: true,
+    allowConcurrentSameAccount,
     binance: bn.connector,
     binanceBinding: BINANCE_A,
     now: () => now,
@@ -1189,7 +1195,7 @@ test('双引擎 L205 协同与 HTTP cancel-auto-resume 只读令牌隔离', asyn
     assert.equal(mgr.exec!.stateView().status, 'running');
     assert.equal(mgr.flashLoop!.stateView().status, 'running');
 
-    // 场景 B：强造两引擎同时带 STRCUSDT 对冲意图重启 -> 双向 L205 fail-closed 拦截
+    // 场景 B：严格互斥模式（allowConcurrentSameAccount: false）下强造两引擎同时带 STRCUSDT 对冲意图重启 -> 双向 L205 fail-closed 拦截
     await mgr.exec!.stop({ requestId: 'dual-cow-stop', expectedSessionId: mgr.exec!.stateView().sessionId }, 's1');
     await mgr.flashLoop!.stop({ requestId: 'dual-fl-stop', expectedSessionId: mgr.flashLoop!.stateView().sessionId }, 's1');
     await mgr.flashLoop!.saveConfig({
@@ -1219,7 +1225,7 @@ test('双引擎 L205 协同与 HTTP cancel-auto-resume 只读令牌隔离', asyn
     await mgr.drain();
 
     now += 2_000;
-    mgr = mkManager();
+    mgr = mkManager(false);
     assert.equal(mgr.exec!.stateView().autoResume?.state, 'pending');
     assert.equal(mgr.flashLoop!.stateView().autoResume?.state, 'pending');
     await mgr.exec!.tick();
@@ -1590,6 +1596,9 @@ test('R3 审查回归 P0-1/P0-2/P1-1/P1-2/P1-3/P1-4/P2-2/P2-3：日亏按 intent
     operator: FL_OP_ADDR,
     paused: false,
     usdcBalance: 20_000n * 10n ** 6n,
+    collateralApy: 0n,
+    borrowShares: 0n,
+    debtUsdc: 0n,
     ethWei: 200_000_000_000_000_000n,
     failRpc: false,
   };
@@ -1691,6 +1700,9 @@ test('R3 审查回归 P0-1/P0-2/P1-1/P1-2/P1-3/P1-4/P2-2/P2-3：日亏按 intent
     });
     await flC.drain();
     rpcC.usdcBalance = 0n;
+    rpcC.collateralApy = 4300n * 10n ** 18n;
+    rpcC.borrowShares = 3600n * 10n ** 12n;
+    rpcC.debtUsdc = 3600n * 10n ** 6n;
     borrowApy = 0.45;
     now += 2_000;
     flC = mkFlC();
@@ -2265,6 +2277,7 @@ test('R3 Round-1 回归 [P1-1 / P1-5]：pendingAutoResume 期间 L207 删盘吊�
       mode: 'live',
       status: 'unwinding',
       vaultAddress: FL_VAULT_ADDR,
+      binanceAccountKey: hedgeAccountKey(BINANCE_A),
       equityUsdc: 1000,
       debtUsdc: 1500,
       collateralApy: 2000,
@@ -2322,5 +2335,343 @@ test('R3 Round-1 回归 [P1-1 / P1-5]：pendingAutoResume 期间 L207 删盘吊�
   } finally {
     await r4fl.drain();
     rmSync(dirFlR4, { recursive: true, force: true });
+  }
+});
+
+test('P1-7 + S5 共享 L205 子账本协调器与同步占号锁：双引擎并发实盘、互斥 TOCTOU 阻断、busy_inflight 不清错与降级 fail-closed', async () => {
+  const dir = tempDir('apyx-ar-l205-shared-');
+  let now = 1_800_000_000_000;
+  const cow = makeFakeCow();
+  const bnState = { now: () => now, shortQty: '5.00', longQty: '0' };
+  const bnBase = makeFakeBinance(bnState);
+  const bnConnector: VenueConnector = {
+    ...bnBase.connector,
+    async account(binding, symbols, opts) {
+      const snap = await bnBase.connector.account(binding, symbols, opts);
+      return {
+        ...snap,
+        positions: [
+          ...(bnState.shortQty !== '0' ? [{ symbol: 'STRCUSDT', side: 'short' as const, quantity: bnState.shortQty, entryPrice: '100', unrealizedPnl: '0' }] : []),
+          ...(bnState.longQty !== '0' ? [{ symbol: 'STRCUSDT', side: 'long' as const, quantity: bnState.longQty, entryPrice: '100', unrealizedPnl: '0' }] : []),
+        ],
+      };
+    },
+  };
+  const execRpc = makeExecRpc({ now: () => now });
+  const coordinator = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+
+  // 模拟兄弟引擎 flash_loop 在同一 Binance 账户持有 3.00 STRCUSDT 空仓
+  let flOwnShort = '3.00';
+  let flActive = true;
+  coordinator.registerParticipant({
+    engineId: 'flash_loop',
+    accountKey: () => 'binance:mainnet:ar-acc-1:standard',
+    readLedger: () => ({
+      hasUnknownBinding: false,
+      hasAttention: false,
+      ownNetShort: flOwnShort,
+      ledgerError: null,
+      unsettledOrders: [],
+      inFlightCount: 0,
+      activeOnAccount: flActive,
+    }),
+    isExternallyBusy: () => flActive,
+  });
+
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot(now),
+    binance: bnConnector,
+    binanceBinding: BINANCE_A,
+    l205Coordinator: coordinator,
+    cowClient: cow.client,
+    createRpcClient: () => execRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engine.setupWallet({ mode: 'eoa', privateKey: EOA_PK });
+    // 注入 CoW 自身 2.00 STRCUSDT 空仓及其已核实原买单（与 flash_loop 3.00 合并 = 5.00 == remoteShort）
+    const buyApxRaw = (250n * 10n ** 18n).toString();
+    const buyUsdcRaw = (225n * 10n ** 6n).toString();
+    const buyUid = packCowOrderUid(bytesOf('0x' + '55'.repeat(32)), EOA_ADDR, Math.floor(now / 1000) + 120);
+    engine.store.insertPosition({
+      id: 'pos-l205-cow',
+      mode: 'live',
+      walletMode: 'eoa',
+      vaultAddress: null,
+      tradingAddress: EOA_ADDR,
+      binanceAccountKey: 'binance:mainnet:ar-acc-1:standard',
+      status: 'hedged',
+      apxQtyRaw: buyApxRaw,
+      apxSoldRaw: '0',
+      entryUsdcRaw: buyUsdcRaw,
+      exitUsdcRaw: '0',
+      entryAvgPriceUsd: 0.9,
+      exitAvgPriceUsd: null,
+      anchorCrAtEntry: 0.99,
+      hedgeRatio: 0.8,
+      targetStrcQty: '2.00',
+      hedgedStrcQty: '2.00',
+      unwoundStrcQty: '0',
+      hedgeAvgPrice: '100',
+      unwindAvgPrice: null,
+      hedgeFeeUsd: 0,
+      realizedPnlUsd: null,
+      openedAt: now - 5_000,
+      closedAt: null,
+      updatedAt: now - 5_000,
+      attentionReason: null,
+    });
+    engine.store.insertCowOrder({
+      orderUid: buyUid,
+      mode: 'live',
+      side: 'buy_apx',
+      tierIndex: 0,
+      positionId: 'pos-l205-cow',
+      binanceAccountKey: 'binance:mainnet:ar-acc-1:standard',
+      owner: EOA_ADDR,
+      sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+      buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      sellAmountRaw: buyUsdcRaw,
+      buyAmountRaw: buyApxRaw,
+      executedSellRaw: buyUsdcRaw,
+      executedBuyRaw: buyApxRaw,
+      accountedApxRaw: buyApxRaw,
+      limitPriceUsd: 0.9,
+      anchorCrAtCreate: 0.99,
+      discountPct: 8,
+      validTo: Math.floor(now / 1000) + 120,
+      status: 'filled',
+      createdAt: now - 5_000,
+      updatedAt: now - 5_000,
+      cancelRequestedAt: null,
+      error: null,
+    });
+    const fakeHash = '0x' + (25_000_000).toString(16).padStart(64, '0');
+    engine.store.confirmCowArchive(engine.store.getCowOrder(buyUid)!, 'filled', { hash: fakeHash, anchorHash: fakeHash }, now - 5_000);
+    // 1) 同账户共享子账本核对通过（2.00 + 3.00 = 5.00）-> 解除双引擎粗粒度互锁，允许并发实盘启动！
+    await engine.start({
+      requestId: 'l205-shared-start',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: EOA_ADDR,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    assert.equal(engine.stateView().status, 'running');
+    assert.equal(engine.stateView().binance.l205BlockedReason, null);
+
+    // 2) 外部额外空仓（remoteShort=6.00 > 5.00）零容忍立即阻断
+    bnState.shortQty = '6.00';
+    now += 20_000;
+    await engine.tick();
+    assert.match(engine.stateView().binance.l205BlockedReason ?? '', /超出 Apyx 合并账本/);
+
+    // 3) 兄弟引擎在途对冲期间（busy_inflight），后台轮询严禁清空既有 l205BlockedReason！
+    bnState.shortQty = '5.00';
+    let releasePeerHedge!: () => void;
+    const peerEntered = new Promise<void>(resolve => {
+      void coordinator.enqueueHedge('binance:mainnet:ar-acc-1:standard', 'flash_loop', async () => {
+        resolve();
+        await new Promise<void>(r => { releasePeerHedge = r; });
+      });
+    });
+    await peerEntered;
+    now += 20_000;
+    await engine.tick();
+    assert.match(engine.stateView().binance.l205BlockedReason ?? '', /超出 Apyx 合并账本/, '在途对冲 busy_inflight 严禁 fail-open 清空既有 L205 阻断');
+    releasePeerHedge();
+    await coordinator.waitAccountIdle('binance:mainnet:ar-acc-1:standard', 2_000);
+    now += 20_000;
+    await engine.tick();
+    assert.equal(engine.stateView().binance.l205BlockedReason, null, '远端恢复一致且无在途对冲后正常解除阻断');
+
+    // 4) 兄弟引擎降级 fail-closed
+    coordinator.markDegraded('flash_loop', 'flash-loop sqlite locked');
+    now += 20_000;
+    await engine.tick();
+    assert.match(engine.stateView().binance.l205BlockedReason ?? '', /降级不可用/);
+    coordinator.markDegraded('flash_loop', null);
+
+    // 5) 严格互斥模式下同步占号锁彻底消除并发 start() TOCTOU
+    const exclusiveCoord = createApyxL205Coordinator({ allowConcurrentSameAccount: false });
+    const c1 = exclusiveCoord.beginActivation('flash_loop', 'binance:mainnet:ar-acc-1:standard');
+    assert.equal(c1.ok, true);
+    const c2 = exclusiveCoord.beginActivation('cow', 'binance:mainnet:ar-acc-1:standard');
+    assert.equal(c2.ok, false);
+    if (!c2.ok) assert.match(c2.reason, /并发启动/);
+    if (c1.ok) exclusiveCoord.releaseActivation('flash_loop', c1.token);
+    const c3 = exclusiveCoord.beginActivation('cow', 'binance:mainnet:ar-acc-1:standard');
+    assert.equal(c3.ok, true);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#14 P2-3 / P3-3 回归：runtime_intent drainedAt 30m TTL 超期拒恢复、OOM 崩溃循环持久化上限与 tryAutoResume cappedCr 预检', async () => {
+  const dir = tempDir('apyx-ar-p23-ttl-');
+  let now = 1_800_000_000_000;
+  let cappedCr = 0.99;
+  let rpcOk = true;
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, shortQty: '0' });
+  const execRpc = makeExecRpc({ now: () => now });
+  const mkEngine = (opts: { crashMax?: number } = {}) => new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => {
+      const s = makeSnapshot(now, { rpcOk });
+      return { ...s, protocol: { ...s.protocol, cappedCr } };
+    },
+    binance: bn.connector,
+    binanceBinding: BINANCE_A,
+    cowClient: cow.client,
+    createRpcClient: () => execRpc,
+    now: () => now,
+    sleep: async () => {},
+    crashResumeMaxCount: opts.crashMax ?? 5,
+    log: () => {},
+  });
+
+  let engine = mkEngine();
+  try {
+    await engine.setupWallet({ mode: 'eoa', privateKey: EOA_PK });
+    await engine.start({
+      requestId: 'ttl-start-1',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: EOA_ADDR,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    await engine.drain();
+
+    // 1) drainedAt 超过 30 分钟 TTL -> 启动即确定性阻断自动恢复
+    now += 31 * 60_000;
+    engine = mkEngine();
+    assert.equal(engine.stateView().autoResume?.state, 'blocked');
+    assert.match(engine.stateView().autoResume?.message ?? '', /分钟.*拒绝自动恢复/);
+
+    // 2) 手动 start() 重置崩溃计数；随后模拟 30 分钟内连续 3 次异常崩溃（不走 drain，上限设为 2）-> 第 3 次必须触发崩溃循环阻断
+    await engine.start({
+      requestId: 'ttl-start-2',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: EOA_ADDR,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    engine.close(); // 模拟 OOM 异常崩溃
+    now += 5_000;
+    engine = mkEngine({ crashMax: 2 });
+    assert.equal(engine.stateView().autoResume?.state, 'pending'); // 第 1 次崩溃恢复
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'running');
+    engine.close();
+
+    now += 5_000;
+    engine = mkEngine({ crashMax: 2 });
+    assert.equal(engine.stateView().autoResume?.state, 'pending'); // 第 2 次崩溃恢复
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'running');
+    engine.close();
+
+    now += 5_000;
+    engine = mkEngine({ crashMax: 2 });
+    assert.equal(engine.stateView().autoResume?.state, 'blocked', '连续崩溃次数达上限必须确定性阻断，防 OOM 无限循环自启');
+    assert.match(engine.stateView().autoResume?.message ?? '', /崩溃循环/);
+
+    // 3) P3-3 tryAutoResume cappedCr 预检：CR 跌破 minCappedCr 确定性阻断；rpcOk=false 瞬态退避
+    await engine.start({
+      requestId: 'ttl-start-3',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: EOA_ADDR,
+      confirmBinanceAccount: BINANCE_A.accountId,
+    }, 's1');
+    await engine.drain();
+
+    now += 5_000;
+    rpcOk = false;
+    engine = mkEngine();
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'stopped');
+    assert.equal(engine.stateView().autoResume?.state, 'pending', '主网监控暂不可用时应走瞬态退避重试');
+
+    rpcOk = true;
+    cappedCr = 0.80; // 低于默认 minCappedCr=0.88
+    now += 10_000;
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'stopped');
+    assert.equal(engine.stateView().autoResume?.state, 'blocked', 'Capped CR 跌破安全下限时应确定性阻断自动恢复');
+    assert.match(engine.stateView().autoResume?.message ?? '', /Capped CR.*跌破安全下限/);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#48 P2-1 回归：L205 协调器对已切走子账户的兄弟引擎仍核查目标 accountKey 历史账本，且 commitActivation 二次复核 ledgerError/hasUnknownBinding', () => {
+  const ACC_A = 'binance:mainnet:acc-a:standard';
+  const ACC_B = 'binance:mainnet:acc-b:standard';
+  const coord = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+  let peerUnknown = false;
+  let peerUnsettledOnA = true;
+  coord.registerParticipant({
+    engineId: 'cow',
+    accountKey: () => ACC_A,
+    readLedger: () => ({
+      hasUnknownBinding: false,
+      hasAttention: false,
+      ownNetShort: '0',
+      ledgerError: null,
+      unsettledOrders: [],
+      inFlightCount: 0,
+      activeOnAccount: false,
+    }),
+    isExternallyBusy: () => false,
+  });
+  coord.registerParticipant({
+    engineId: 'flash_loop',
+    // 兄弟引擎当前已切到独立子账户 ACC_B，但在 ACC_A 的 SQLite 仍有未结委托/未知绑定！
+    accountKey: () => ACC_B,
+    readLedger: key => ({
+      hasUnknownBinding: peerUnknown,
+      hasAttention: false,
+      ownNetShort: '0',
+      ledgerError: null,
+      unsettledOrders: key === ACC_A && peerUnsettledOnA ? [{ clientOrderId: 'fl-old-on-a', remoteId: 'rm-a' }] : [],
+      inFlightCount: 0,
+      activeOnAccount: false,
+    }),
+    isExternallyBusy: () => false,
+  });
+
+  // 1) evaluateAccountSnapshot 必须检出已切走子账户的兄弟引擎留在 ACC_A 的未结委托
+  const evalRes = coord.evaluateAccountSnapshot({
+    engineId: 'cow',
+    accountKey: ACC_A,
+    snapshot: {
+      venue: 'binance',
+      accountId: 'acc-a',
+      positionModes: {},
+      positions: [],
+      openOrders: [],
+      receivedAt: 1_800_000_000_000,
+    },
+    blockOnPeerUnsettled: true,
+  });
+  assert.equal(evalRes.status, 'blocked', 'P2-1：即使兄弟引擎已切至 ACC_B，其留在 ACC_A 的历史未结委托也绝不可漏检');
+  assert.equal(evalRes.driftKind, 'participant_issue');
+  assert.match(evalRes.reason ?? '', /fl-old-on-a/);
+
+  // 2) commitActivation 在 allowConcurrentSameAccount=true 下必须二次复核兄弟引擎的 hasUnknownBinding
+  peerUnsettledOnA = false;
+  const claimed = coord.beginActivation('cow', ACC_A);
+  assert.equal(claimed.ok, true);
+  peerUnknown = true;
+  if (claimed.ok) {
+    const committed = coord.commitActivation('cow', ACC_A, claimed.token);
+    assert.equal(committed.ok, false, 'P2-1：commitActivation 须二次复核共享模式下兄弟引擎的未知绑定');
+    assert.match(committed.reason ?? '', /原 Binance 账户不明/);
   }
 });

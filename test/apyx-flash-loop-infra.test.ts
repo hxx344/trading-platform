@@ -8,21 +8,25 @@ import { AbiCoder, id as ethersId, Interface, Transaction, verifyMessage, Wallet
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
 import { RpcError } from '../src/mev/rpc.ts';
 import { selector } from '../src/mev/codec.ts';
-import { ABI_SELECTORS } from '../src/apyx/abi.ts';
-import { APYX_CONTRACTS } from '../src/apyx/contracts.ts';
+import { ABI_SELECTORS, encodeAdaptiveCurveRateAtTarget } from '../src/apyx/abi.ts';
+import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC } from '../src/apyx/contracts.ts';
 import {
+  APYX_MORPHO_APY_APX_MARKET_PARAMS,
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
   MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
+  MORPHO_LOOP_UINT256_MAX,
   computeRuntimeCodeHash,
   encodeExecuteFlashLoopCall,
   encodeGetPositionStateCall,
   encodeGetStateCall,
   encodeIsRouterAllowedCall,
+  encodeOperatorRepayCall,
   encodeWithdrawTokenCall,
 } from '../src/apyx/flash-loop-codec.ts';
 import {
   buildFlashLoopOwnerCalldata,
+  createFailoverFlashLoopRpc,
   flashLoopIdentityPrivateKey,
   flashLoopOperatorAddress,
   parseFlashLoopWalletRpc,
@@ -31,6 +35,7 @@ import {
   readFlashLoopOnchainState,
   readFlashLoopWallet,
   removeFlashLoopWallet,
+  resolveFlashLoopRpcUrls,
   signFlashLoopOperatorTx,
   writeFlashLoopWallet,
 } from '../src/apyx/flash-loop-wallet.ts';
@@ -39,7 +44,9 @@ import {
   computeRealAnchorLtvCapBps,
   DEFAULT_FLASH_LOOP_BUILDERS,
   DEFAULT_FLASH_LOOP_CONFIG,
+  findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
+  getFlashLoopMarket,
   planFlashLoopSizing,
   sanitizeFlashLoopError,
   validateFlashLoopConfig,
@@ -47,12 +54,35 @@ import {
   validWsRpcUrl,
 } from '../src/apyx/flash-loop-types.ts';
 import {
+  borrowRatePerSecondToApyPct,
+  computeApyFullNavMetrics,
+  computeDynamicFeePlan,
+  computeDynamicMinOutRaw,
+  computePostTradeUtilizationBps,
+  computeProjectedLtvBps,
+  computeProjectedLtvPct,
+  curveNgDynamicFee,
+  curveStableSwapGetD,
+  curveStableSwapGetDy,
+  curveStableSwapGetY,
+  estimatePostTradeBorrowApyPct,
+  maxBorrowForUtilizationBps,
+  quoteLocalApyPath,
+  solveOptimalFlashLoopSize,
+  verifyQuotePostLtvAndDiscount,
+  type CurveNgPoolState,
+  type LocalCurveApyPoolBundle,
+} from '../src/apyx/flash-loop-math.ts';
+import {
+  CURVE_ROUTER_NG_ROUTER,
   PARASWAP_V62_ROUTER,
   PENDLE_V4_ROUTER,
   quoteBestFlashLoopRoute,
+  quoteCurveRouterNgRoute,
   quoteDirectCurveVaultRoute,
   quoteParaswapV62Route,
   quotePendleV4Route,
+  quotePoolSwapAdapterRoute,
 } from '../src/apyx/flash-loop-router.ts';
 import {
   cancelFlashLoopBundle,
@@ -61,8 +91,18 @@ import {
   submitFlashLoopTransaction,
 } from '../src/apyx/flash-loop-builder.ts';
 import {
+  buildMevShareBackrunPayload,
+  createMevShareStream,
+  parseMevShareHintPayload,
+  submitMevShareBackrunBundle,
+  type MevShareHintEvent,
+} from '../src/apyx/mev-share.ts';
+import {
   createBlockHeadWatcher,
+  decodeCurveSwapWsLog,
+  type BlockHeadInfo,
   type BlockHeadWatcherStatus,
+  type CurveSwapLogEvent,
   type WebSocketLike,
 } from '../src/apyx/flash-loop-watcher.ts';
 
@@ -158,6 +198,46 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
     builderEndpoints: [],
   });
   assert.deepEqual(pubCfg.builderEndpoints, []);
+
+  // Phase 0/1 新增 10 项配置字段严格校验 + 向后兼容旧库省略字段自动填充默认值
+  assert.equal(valid.maxDiscountPct, 22);
+  assert.equal(valid.crDropStepPct, 3);
+  assert.equal(valid.minCappedCr, 0.88);
+  assert.equal(valid.offHoursMaxSafeLtvPct, 58);
+  assert.equal(valid.exitMaxBorrowApyPct, 45);
+  assert.equal(valid.marketKey, 'apyusd-usdc');
+  assert.equal(valid.mevShareEnabled, false);
+  assert.equal(valid.dynamicPriorityFee, true);
+  assert.equal(valid.maxBribeEth, 0);
+  assert.deepEqual(valid.rpcUrls, []);
+  assert.ok(DEFAULT_FLASH_LOOP_BUILDERS.length >= 5, '默认 Builder 覆盖扩充至 >=5 家');
+
+  // routerPreference 扩展支持 curve_ng 与 adapter；marketKey 支持 apyusd-apxusd 零 STRC 风险池
+  assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, routerPreference: 'curve_ng' }).routerPreference, 'curve_ng');
+  assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, routerPreference: 'adapter' }).routerPreference, 'adapter');
+  assert.equal(validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, marketKey: 'apyusd-apxusd' }).marketKey, 'apyusd-apxusd');
+  assert.equal(getFlashLoopMarket('apyusd-usdc').requiresStrcHedge, true);
+  assert.equal(getFlashLoopMarket('apyusd-apxusd').requiresStrcHedge, false);
+  assert.equal(findFlashLoopMarketById(FLASH_LOOP_CONTRACTS.morphoApyApxMarketId)?.key, 'apyusd-apxusd');
+
+  // 跨字段安全边界拦截
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minDiscountPct: 12, maxDiscountPct: 12 }), /严格高于最低折价/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 60, offHoursMaxSafeLtvPct: 62 }), /休市期最大安全 LTV/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxMorphoBorrowApyPct: 50, exitMaxBorrowApyPct: 40 }), /高利率退出阈值/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, minCappedCr: 0.4 }), /最低允许链上 Capped CR/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, maxBribeEth: 1.5 }), /条件贿赂/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, marketKey: 'unknown' as never }), /marketKey/);
+  assert.throws(() => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, rpcUrls: ['http://public.rpc.example.com'] }), /备选 RPC/);
+
+  // 兼容旧 v0.202.0 配置对象（不含新字段）无损升级
+  const legacyRaw: Record<string, unknown> = { ...DEFAULT_FLASH_LOOP_CONFIG };
+  for (const k of ['maxDiscountPct', 'crDropStepPct', 'minCappedCr', 'offHoursMaxSafeLtvPct', 'exitMaxBorrowApyPct', 'marketKey', 'mevShareEnabled', 'dynamicPriorityFee', 'maxBribeEth', 'rpcUrls']) {
+    delete legacyRaw[k];
+  }
+  const upgraded = validateFlashLoopConfig(legacyRaw);
+  assert.equal(upgraded.maxDiscountPct, 22);
+  assert.equal(upgraded.minCappedCr, 0.88);
+  assert.equal(upgraded.marketKey, 'apyusd-usdc');
 });
 
 test('validWsRpcUrl / validBuilderUrl / sanitizeFlashLoopError：严格 URL 边界与凭据零泄露', () => {
@@ -299,6 +379,62 @@ test('planFlashLoopSizing：正常杠杆计算、Morpho 池流动性不足自动
   assert.equal(weekendDrop.targetOracleLtvCapBps, 5850);
   assert.ok(weekendDrop.flashAmountUsdc6 < normal.flashAmountUsdc6);
   assert.ok(weekendDrop.effectiveOracleLtvBps <= 5850);
+
+  // 7) P0-5：彻底废除 num >= den 满债梭哈分支，硬限 equity * maxLeverage（绝不借满 $50,000 总债顶！）
+  const extremeDip = planFlashLoopSizing({
+    ...baseInput,
+    spotApyPriceUsdc: 0.5, // oracle 1.305 * 0.65 / 0.50 = 1.696 >= 1（旧版会梭哈 $50k！）
+    maxLeverage: 5,
+  });
+  assert.equal(extremeDip.ok, true);
+  assert.equal(extremeDip.cappedBy, 'max_leverage');
+  assert.equal(extremeDip.flashAmountUsdc6, 8_000_000_000n, '硬限 (5 - 1) * $2,000 = $8,000，绝不满债梭哈 $50k');
+  assert.equal(extremeDip.totalUsdc6, 10_000_000_000n);
+
+  // 8) P0-5：防接飞刀 maxDiscountPct 拦截真实脱锚暴跌
+  const fallingKnife = planFlashLoopSizing({
+    ...baseInput,
+    spotApyPriceUsdc: 0.9, // 相对 anchor NAV 1.305 折价 ~31% > 22%
+    maxDiscountPct: 22,
+  });
+  assert.equal(fallingKnife.ok, false);
+  assert.equal(fallingKnife.cappedBy, 'max_discount_exceeded');
+
+  // 9) S3/A1：交易后利用率 u_post <= 92% 拐点护栏自动缩量
+  const utilGuarded = planFlashLoopSizing({
+    ...baseInput,
+    equityUsdc6: 20_000_000_000n,
+    vaultMaxTotalDebtUsdc6: 500_000_000_000n,
+    morphoTotalSupplyUsdc6: 1_000_000_000_000n, // $1M 供给
+    morphoTotalBorrowUsdc6: 900_000_000_000n, // 当前 90%，92% 拐点最多再借 $20k
+    morphoAvailableUsdc6: 100_000_000_000n,
+    minMorphoAvailableUsdc6: 50_000_000_000n,
+    maxPostUtilizationBps: 9_200,
+  });
+  assert.equal(utilGuarded.ok, true);
+  assert.equal(utilGuarded.cappedBy, 'morpho_utilization_cap');
+  assert.equal(utilGuarded.flashAmountUsdc6, 20_000_000_000n);
+  assert.equal(utilGuarded.postUtilizationBps, 9_200);
+
+  // 10) 多市场支持：apyUSD/apxUSD（18d loanToken，oraclePrice = 1.47e36）
+  const apxPoolSizing = planFlashLoopSizing({
+    equityUsdc6: 2_000n * 10n ** 18n,
+    effectiveAnchorCr: 1.0,
+    cappedCr: 1.0,
+    vaultRate18: 1_470_000_000_000_000_000n,
+    morphoOraclePrice24: 1_470_000_000_000_000_000_000_000_000_000_000_000n, // 1.47e36
+    spotApyPriceUsdc: 1.35, // ~8.16% 零 STRC 纯汇率折价
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    vaultCurrentDebtUsdc6: 0n,
+    vaultMaxTotalDebtUsdc6: 50_000n * 10n ** 18n,
+    morphoAvailableUsdc6: 200_000n * 10n ** 18n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc6: 10_000n * 10n ** 18n,
+    loanDecimals: 18,
+  });
+  assert.equal(apxPoolSizing.ok, true);
+  assert.ok(apxPoolSizing.effectiveOracleLtvBps >= 6499 && apxPoolSizing.effectiveOracleLtvBps <= 6500);
 });
 
 test('computeApyUsdHedgeQty：全 BigInt 换算 apyUSD -> STRC 空单量与 L208 最小单位边界', () => {
@@ -601,7 +737,7 @@ test('quoteDirectCurveVaultRoute：链上 Multicall3 自动比较 previewDeposit
 });
 
 test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报错不拖垮其他路、支持 Gas 净产出排序', async () => {
-  // 1) 三路均正常：Pendle 产出最高胜出，同时返回全部 3 个候选供前端展示
+  // 1) 显式 includeDirectBenchmark=true 时三路并报：Pendle 产出最高胜出，同时返回全部 3 个候选供前端展示
   const res1 = await quoteBestFlashLoopRoute({
     direction: 'close',
     amountInRaw: 100_000n * 10n ** 18n,
@@ -609,6 +745,8 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
     routerPreference: 'auto',
+    includeDirectBenchmark: true,
+    softDeadlineMs: 0,
     directQuote: async () => ({ expectedOutRaw: 118_000_000_000n, directSubpath: 'curve_2hop' }),
     fetchImpl: async url => {
       if (url.includes('paraswap.io/prices')) {
@@ -634,6 +772,38 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
   assert.equal(res1.selected?.routerMode, 'pendle');
   assert.equal(res1.selected?.expectedOutRaw, 126_500_000_000n);
 
+  // 1b) 默认实盘模式（不传 includeDirectBenchmark）：绝不触发不可执行 Direct 阻塞 Promise.all（S2）
+  let directCalled = 0;
+  const resLiveNoDirect = await quoteBestFlashLoopRoute({
+    direction: 'close',
+    amountInRaw: 100_000n * 10n ** 18n,
+    vaultAddress: TEST_VAULT,
+    operatorAddress: TEST_OPERATOR,
+    maxSlippageBps: 80,
+    routerPreference: 'auto',
+    directQuote: async () => {
+      directCalled += 1;
+      return { expectedOutRaw: 118_000_000_000n, directSubpath: 'curve_2hop' };
+    },
+    fetchImpl: async url => {
+      if (url.includes('paraswap.io/prices')) {
+        return jsonResponse({
+          priceRoute: { destAmount: '120500000000', gasCost: '700000', contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62 },
+        });
+      }
+      if (url.includes('paraswap.io/transactions')) {
+        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' });
+      }
+      return jsonResponse({
+        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a00' },
+        outputs: [{ token: APYX_CONTRACTS.usdc, amount: '126500000000' }],
+      }, 201);
+    },
+  });
+  assert.equal(resLiveNoDirect.ok, true);
+  assert.equal(directCalled, 0, '实盘默认不得调用 Direct 阻塞热路径');
+  assert.equal(resLiveNoDirect.candidates.length, 2);
+
   // 2) 故障隔离：ParaSwap 卡死超时、Pendle HTTP 500 -> Direct 仅作只读参考（executable=false），绝不被选为可执行路由
   const started = Date.now();
   const res2 = await quoteBestFlashLoopRoute({
@@ -643,6 +813,7 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
     routerPreference: 'auto',
+    includeDirectBenchmark: true,
     timeoutMs: 120,
     directQuote: async () => ({ expectedOutRaw: 7_863n * 10n ** 18n, directSubpath: 'curve_2hop' }),
     fetchImpl: async (url, init) => {
@@ -663,7 +834,7 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
   assert.equal(res2.candidates.find(c => c.routerMode === 'pendle')?.ok, false);
   assert.ok(Date.now() - started < 1_500, '超时控制生效且未阻塞');
 
-  // 3) 启用 Gas 折算时：高 Gas 环境下低耗 Gas 的 ParaSwap 净产出反超略高毛产出的 Pendle（且 Direct 仍不参与执行竞选）
+  // 3) 启用 Gas 折算（含 baseFee + priorityFeeWei）：高 Gas 环境下低耗 Gas 的 ParaSwap 净产出反超略高毛产出的 Pendle
   const res3 = await quoteBestFlashLoopRoute({
     direction: 'close',
     amountInRaw: 10_000n * 10n ** 18n,
@@ -671,7 +842,10 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
     routerPreference: 'auto',
-    gasPriceWei: 100_000_000_000n, // 100 gwei
+    includeDirectBenchmark: true,
+    softDeadlineMs: 0,
+    baseFeePerGasWei: 80_000_000_000n, // 80 gwei
+    priorityFeeWei: 20_000_000_000n, // +20 gwei = 100 gwei（S4 补齐 priorityFeeWei）
     ethPriceUsd: 3_000, // 300k gas 差额 = $90
     directQuote: async () => ({ expectedOutRaw: 13_000_000_000n, directSubpath: 'curve_2hop', estimatedGas: 500_000n }),
     fetchImpl: async url => {
@@ -738,7 +912,8 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
     async batch() { return []; },
   };
 
-  // 1) 2 个 Builder 成功（分别返回对象与字符串 bundleHash），1 个失败
+  // 1) 5 个默认 Builder（>95% 出块覆盖）同块单次签名复用扇出：4 个成功、1 个模拟回滚拒绝
+  const seenSigHeaders = new Set<string>();
   const okBundle = await submitFlashLoopTransaction({
     rawTx: SAMPLE_RAW_TX,
     txHash: SAMPLE_TX_HASH,
@@ -746,14 +921,17 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
     submitMode: 'bundle',
     builderEndpoints: [...DEFAULT_FLASH_LOOP_BUILDERS],
     identityPrivateKey: TEST_IDENTITY_PK,
+    replacementUuid: 'uuid-same-block-reuse',
     fallbackRpc: spyFallbackRpc,
     fetchImpl: async (url, init) => {
       const rawBody = String(init.body);
       const headers = init.headers as Record<string, string>;
       const sigHeader = headers['X-Flashbots-Signature'] ?? '';
+      seenSigHeaders.add(sigHeader);
       const [addr, sig] = sigHeader.split(':');
       const recovered = verifyMessage(ethersId(rawBody), sig!).toLowerCase();
-      const parsed = JSON.parse(rawBody) as { method: string; params: [{ blockNumber: string }] };
+      const parsed = JSON.parse(rawBody) as { method: string; params: [{ blockNumber: string; replacementUuid?: string }] };
+      assert.equal(parsed.params[0].replacementUuid, 'uuid-same-block-reuse');
       captured.push({
         url,
         method: parsed.method,
@@ -762,16 +940,18 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
       });
       if (url.includes('titanbuilder')) return jsonResponse({ jsonrpc: '2.0', id: 1, result: '0xbundle_titan' });
       if (url.includes('flashbots')) return jsonResponse({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0xbundle_fb' } });
-      return jsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'simulation reverted' } });
+      if (url.includes('beaverbuild')) return jsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'simulation reverted' } });
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: '0xbundle_other' });
     },
   });
   assert.equal(okBundle.ok, true);
-  assert.equal(okBundle.acceptedCount, 2);
-  assert.equal(okBundle.attemptedCount, 3);
+  assert.equal(okBundle.acceptedCount, DEFAULT_FLASH_LOOP_BUILDERS.length - 1);
+  assert.equal(okBundle.attemptedCount, DEFAULT_FLASH_LOOP_BUILDERS.length);
+  assert.equal(seenSigHeaders.size, 1, '同块所有 Builder 复用单次签名 X-Flashbots-Signature（S4）');
   assert.equal(okBundle.hasUnknownOutcome, false);
   assert.equal(okBundle.allDeterministicRejected, false);
   assert.equal(fallbackCalls, 0);
-  assert.equal(captured.length, 3);
+  assert.equal(captured.length, DEFAULT_FLASH_LOOP_BUILDERS.length);
   assert.ok(captured.every(c => c.method === 'eth_sendBundle' && c.blockNumber === '0x19575a8' && c.sigValid));
   assert.equal(okBundle.results.find(r => r.endpointLabel === 'rpc.titanbuilder.xyz')?.bundleHash, '0xbundle_titan');
   assert.equal(okBundle.results.find(r => r.endpointLabel === 'rpc.titanbuilder.xyz')?.disposition, 'accepted');
@@ -792,13 +972,13 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
   });
   assert.equal(all503.ok, false);
   assert.equal(all503.acceptedCount, 0);
-  assert.equal(all503.attemptedCount, 3);
+  assert.equal(all503.attemptedCount, DEFAULT_FLASH_LOOP_BUILDERS.length);
   assert.equal(all503.hasUnknownOutcome, true);
   assert.equal(all503.allDeterministicRejected, false);
   assert.ok(all503.results.every(r => r.disposition === 'unknown'));
   assert.equal(fallbackCalls, 0, 'bundle 全败时绝不可滑落到公开 RPC');
 
-  // 2b) 全部明确拒绝（JSON-RPC error + HTTP 400）-> allDeterministicRejected=true、hasUnknownOutcome=false
+  // 2b) 全部明确拒绝（JSON-RPC execution reverted + HTTP 400）-> allDeterministicRejected=true、hasUnknownOutcome=false
   const allRejected = await submitFlashLoopTransaction({
     rawTx: SAMPLE_RAW_TX,
     txHash: SAMPLE_TX_HASH,
@@ -808,7 +988,7 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
     identityPrivateKey: TEST_IDENTITY_PK,
     fallbackRpc: spyFallbackRpc,
     fetchImpl: async url => url.includes('titanbuilder')
-      ? jsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'nonce too low' } })
+      ? jsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'execution reverted' } })
       : jsonResponse({ error: { message: 'invalid bundle' } }, 400),
   });
   assert.equal(allRejected.ok, false);
@@ -844,14 +1024,14 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
   assert.equal(mixedUnknown.results.find(r => r.endpointLabel === 'rpc.beaverbuild.org')?.disposition, 'unknown');
   assert.equal(mixedUnknown.results.find(r => r.endpointLabel === 'relay.flashbots.net')?.disposition, 'unknown');
 
-  // 2d) public_rpc 模式区分确定性 RpcError 与传输超时
+  // 2d) public_rpc 模式区分确定性 RpcError、L213 nonce too low（必须判 unknown！）与传输超时，并校验回显 txHash 一致性
   const pubRejected = await submitFlashLoopTransaction({
     rawTx: SAMPLE_RAW_TX,
     txHash: SAMPLE_TX_HASH,
     targetBlockNumber: 26_572_200,
     submitMode: 'public_rpc',
     fallbackRpc: {
-      async request() { throw new RpcError(-32000, 'nonce too low', null); },
+      async request() { throw new RpcError(-32000, 'insufficient funds for gas * price + value', null); },
       async batch() { return []; },
     },
   });
@@ -859,6 +1039,23 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
   assert.equal(pubRejected.allDeterministicRejected, true);
   assert.equal(pubRejected.hasUnknownOutcome, false);
   assert.equal(pubRejected.results[0]?.disposition, 'rejected');
+
+  // P0-2 / L213：public_rpc 返回错号 txHash 时拒绝盲目采信，保留本地签名哈希并标 unknown
+  const pubHashMismatch = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'public_rpc',
+    fallbackRpc: {
+      async request() { return '0x' + 'cd'.repeat(32); },
+      async batch() { return []; },
+    },
+  });
+  assert.equal(pubHashMismatch.ok, false);
+  assert.equal(pubHashMismatch.txHash, SAMPLE_TX_HASH, '绝不被错号回显覆盖本地签名哈希');
+  assert.equal(pubHashMismatch.hasUnknownOutcome, true);
+  assert.equal(pubHashMismatch.allDeterministicRejected, false);
+  assert.equal(pubHashMismatch.results[0]?.disposition, 'unknown');
 
   const pubUnknown = await submitFlashLoopTransaction({
     rawTx: SAMPLE_RAW_TX,
@@ -876,9 +1073,11 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
   assert.equal(pubUnknown.notSent, false);
   assert.equal(pubUnknown.results[0]?.disposition, 'unknown');
 
-  // 2e) 保守白名单校验（#31 P1-1）：-32603、already known、known transaction、context deadline exceeded、eof、connection reset、未知错误一律 unknown；
-  // 仅典型确定性未入池拒绝（nonce too low / execution reverted / insufficient funds / -32602）判 rejected
+  // 2e) P0-2 / L213 保守白名单校验：nonce too low、replacement transaction underpriced、-32603、already known 等一律 unknown！
   const uncertainCases: Array<{ code: number; message: string }> = [
+    { code: -32000, message: 'nonce too low' },
+    { code: -32000, message: 'replacement transaction underpriced' },
+    { code: -32000, message: 'replacement underpriced' },
     { code: -32603, message: 'internal error' },
     { code: -32603, message: 'execution reverted' },
     { code: -32000, message: 'already known' },
@@ -900,16 +1099,15 @@ test('submitFlashLoopTransaction：bundle 并发扇出验签，全部失败绝�
     });
     assert.equal(r.ok, false);
     assert.equal(r.notSent, false);
-    assert.equal(r.hasUnknownOutcome, true, `应判为 unknown：${JSON.stringify(errCase)}`);
+    assert.equal(r.hasUnknownOutcome, true, `应判为 unknown（L213）：${JSON.stringify(errCase)}`);
     assert.equal(r.allDeterministicRejected, false, `绝不可误判确定性拒绝：${JSON.stringify(errCase)}`);
     assert.equal(r.results[0]?.disposition, 'unknown');
   }
 
   const deterministicCases: Array<{ code: number; message: string }> = [
-    { code: -32000, message: 'nonce too low' },
     { code: -32000, message: 'execution reverted: PriceOutOfBounds' },
     { code: -32000, message: 'insufficient funds for gas * price + value' },
-    { code: -32000, message: 'replacement transaction underpriced' },
+    { code: -32000, message: 'intrinsic gas too low' },
     { code: -32602, message: 'invalid params' },
   ];
   for (const errCase of deterministicCases) {
@@ -1210,12 +1408,15 @@ const TEST_MOCK_RUNTIME_CODE = '0x600460005260206000f3';
 const TEST_EXPECTED_CODE_HASH = computeRuntimeCodeHash(TEST_MOCK_RUNTIME_CODE);
 const TEST_MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
 const MORPHO_LOOP_ABI = [
-  'function getState() view returns (address,address,address,bool,address,bytes32,address,address,uint8,uint8,uint256,uint256,uint256,uint16,uint256,uint256,uint256,bool)',
+  'function getState() view returns (address,address,address,bool,address,bytes32,address,address,uint8,uint8,uint256,uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,uint256,bool)',
   'function getPositionState() view returns (uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)',
   'function isRouterAllowed(address) view returns (bool)',
-  'function setGuardConfig((uint256,uint256,uint16,uint256,uint256,uint256,bool))',
+  'function setGuardConfig((uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,bool))',
   'function setRouter(address,bool)',
-  'function setMarket((address,address,address,address,uint256),(uint256,uint256,uint16,uint256,uint256,uint256,bool))',
+  'function setMarket((address,address,address,address,uint256),(uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,bool))',
+  'function setRemainingEquityBudget(uint256,uint256)',
+  'function addEquityBudget(uint256)',
+  'function operatorRepay(uint256,uint256,uint256)',
   'function ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256)',
   'function ownerRepay(uint256,uint256)',
   'function ownerWithdrawCollateral(uint256,address)',
@@ -1329,10 +1530,15 @@ test('readFlashLoopOnchainState：两批同块锁定、{ from: operator } 隐私
     APYX_MORPHO_MARKET_PARAMS.lltv,
     g.maxBuyPrice,
     g.minSellPrice,
+    g.emergencyMinSellPrice,
     g.maxLtvBps,
+    g.emergencyLtvBps,
     g.maxTotalDebt,
+    g.maxDebtIncreasePerTx,
     g.maxEquityPerTx,
     g.maxEquityTopUpPerTx,
+    15_000_000_000n, // remainingEquityBudget
+    g.maxBribeWei,
     g.allowOperatorDeLoop,
   ]);
   const encodedPositionState = iface.encodeFunctionResult('getPositionState', [
@@ -1386,6 +1592,9 @@ test('readFlashLoopOnchainState：两批同块锁定、{ from: operator } 隐私
             if (data === encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.pendleV4)) {
               return { ok: true, result: coder.encode(['bool'], [opts.pendleOk ?? false]) };
             }
+            if (data === encodeIsRouterAllowedCall(FLASH_LOOP_CONTRACTS.curveRouterNg)) {
+              return { ok: true, result: coder.encode(['bool'], [true]) };
+            }
           }
           return { ok: false, error: new RpcError(-32601, 'unknown', null) };
         });
@@ -1433,22 +1642,26 @@ test('readFlashLoopOnchainState：两批同块锁定、{ from: operator } 隐私
   await assert.rejects(() => readFlashLoopOnchainState(makeStateRpc('0x2105', TEST_MOCK_RUNTIME_CODE), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID), /并非以太坊主网/);
 });
 
-test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验、预模拟拦截、签名对照 ethers、严锁白名单防篡改', async () => {
-  function makeExecRpc(opts: { simRevert?: boolean; baseFeeHex?: string; codeHex?: string } = {}): RpcClient {
+test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：红线 #3（保留 estimateGas+getCode 删冗余 eth_call）、红线 #5 贿赂边界、L084 减险高 Gas 与 v2 operatorRepay', async () => {
+  const seenMethodsByBatch: string[][] = [];
+  function makeExecRpc(opts: { simRevert?: boolean; baseFeeHex?: string; codeHex?: string; ethWeiHex?: string; estGasHex?: string } = {}): RpcClient {
     return {
       async request() { throw new Error('unused'); },
       async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+        seenMethodsByBatch.push(calls.map(c => c.method));
         return calls.map(c => {
           if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
           if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', baseFeePerGas: opts.baseFeeHex ?? '0x2540be400' } };
           if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x7' };
-          if (c.method === 'eth_getBalance') return { ok: true, result: '0xde0b6b3a7640000' };
+          if (c.method === 'eth_getBalance') return { ok: true, result: opts.ethWeiHex ?? '0x2b5e3af16b1880000' }; // 50 ETH
           if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x77359400' };
           if (c.method === 'eth_getCode') return { ok: true, result: opts.codeHex ?? TEST_MOCK_RUNTIME_CODE };
-          if (c.method === 'eth_estimateGas') return { ok: true, result: '0xc3500' };
-          if (c.method === 'eth_call') {
+          if (c.method === 'eth_estimateGas') {
             if (opts.simRevert) return { ok: false, error: new RpcError(3, 'execution reverted: PriceOutOfBounds', null) };
-            return { ok: true, result: '0x' };
+            return { ok: true, result: opts.estGasHex ?? '0xc3500' };
+          }
+          if (c.method === 'eth_call') {
+            throw new Error('红线 #3 违规：planFlashLoopOperatorTx 模拟批次不应再发冗余 eth_call！');
           }
           return { ok: false, error: new RpcError(-32601, 'unknown', null) };
         });
@@ -1465,19 +1678,20 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验�
     deadlineBlock: 26_572_034n,
   };
 
-  // 0) 字节码指纹不匹配在签名前即拒签
+  // 0) 字节码指纹不匹配在签名前即拒签（保留同批 eth_getCode，L216）
   await assert.rejects(
     () => planFlashLoopOperatorTx(makeExecRpc({ codeHex: '0x6099' }), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, { kind: 'execute_flash_loop', params: loopParams }),
     /expectedCodeHash 不一致/,
   );
 
-  // 1) 预模拟回滚在签名前即被拦截
+  // 1) eth_estimateGas 预模拟回滚在签名前即被拦截（无冗余 eth_call）
   await assert.rejects(
     () => planFlashLoopOperatorTx(makeExecRpc({ simRevert: true }), TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, { kind: 'execute_flash_loop', params: loopParams }),
     /链上预模拟回滚/,
   );
 
-  // 2) 正常规划并签名，用 ethers.Transaction 完整验签
+  // 2) 正常规划并签名，用 ethers.Transaction 完整验签，且验证批次严格含 eth_estimateGas + eth_getCode 且无 eth_call
+  seenMethodsByBatch.length = 0;
   const plan = await planFlashLoopOperatorTx(
     makeExecRpc(),
     TEST_VAULT,
@@ -1486,6 +1700,12 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验�
     { kind: 'execute_flash_loop', params: loopParams },
     { maxGasGwei: 80, priorityFeeGwei: 3 },
   );
+  assert.equal(seenMethodsByBatch.length, 1);
+  assert.ok(seenMethodsByBatch[0]!.includes('eth_estimateGas'), '必须保留 eth_estimateGas（红线 #3）');
+  assert.ok(seenMethodsByBatch[0]!.includes('eth_getCode'), '必须保留 eth_getCode（L216）');
+  assert.equal(seenMethodsByBatch[0]!.includes('eth_call'), false, '必须删除冗余 eth_call（红线 #3）');
+  assert.equal(seenMethodsByBatch[0]!.includes('eth_maxPriorityFeePerGas'), false, '显式传 priorityFeeGwei 时不发冗余 eth_maxPriorityFeePerGas');
+
   const signed = signFlashLoopOperatorTx(plan, TEST_OP_PK);
   const parsedTx = Transaction.from(signed.raw);
   assert.equal(parsedTx.hash, signed.hash);
@@ -1494,6 +1714,86 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验�
   assert.equal(parsedTx.to?.toLowerCase(), TEST_VAULT);
   assert.equal(parsedTx.value, 0n);
   assert.equal(parsedTx.data.toLowerCase(), encodeExecuteFlashLoopCall(loopParams));
+
+  // 2b) 红线 #5：条件 msg.value 贿赂仅用 Operator 自身 ETH 且严受 maxBribeWeiCap 约束
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeExecRpc(),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_flash_loop', params: loopParams, bribeWei: 50_000_000_000_000_000n },
+      { maxGasGwei: 80, priorityFeeGwei: 3, maxBribeWeiCap: 10_000_000_000_000_000n },
+    ),
+    /超出上限/,
+  );
+  const bribePlan = await planFlashLoopOperatorTx(
+    makeExecRpc(),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_flash_loop', params: loopParams, bribeWei: 10_000_000_000_000_000n },
+    { maxGasGwei: 80, priorityFeeGwei: 3, maxBribeWeiCap: 20_000_000_000_000_000n },
+  );
+  const signedBribe = signFlashLoopOperatorTx(bribePlan, TEST_OP_PK);
+  assert.equal(Transaction.from(signedBribe.raw).value, 10_000_000_000_000_000n);
+
+  // 2c) L084 高 Gas 独立预算：200 gwei baseFee 崩盘期开仓拒签，但紧急 execute_de_loop / operator_repay / emergency_pause 全部放行！
+  const highGasHex = '0x2e90edd000'; // 200 gwei
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeExecRpc({ baseFeeHex: highGasHex }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_flash_loop', params: loopParams },
+      { maxGasGwei: 80, priorityFeeGwei: 3 },
+    ),
+    /超出 maxGasGwei/,
+  );
+  const repayParams = { repayAssets: 5_000_000_000n, repayShares: 0n, maxAssetsIn: 5_000_000_000n };
+  const repayPlan = await planFlashLoopOperatorTx(
+    makeExecRpc({ baseFeeHex: highGasHex, estGasHex: '0x30d40' }), // 200k gas
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'operator_repay', params: repayParams, emergency: true },
+    { maxGasGwei: 80, priorityFeeGwei: 5 },
+  );
+  assert.equal(repayPlan.kind, 'operator_repay');
+  const signedRepay = signFlashLoopOperatorTx(repayPlan, TEST_OP_PK);
+  assert.equal(Transaction.from(signedRepay.raw).data.toLowerCase(), encodeOperatorRepayCall(repayParams));
+  const pausePlanHighGas = await planFlashLoopOperatorTx(
+    makeExecRpc({ baseFeeHex: highGasHex, estGasHex: '0x11170' }), // 70k gas
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'emergency_pause' },
+    { maxGasGwei: 80, priorityFeeGwei: 5 },
+  );
+  assert.equal(pausePlanHighGas.kind, 'emergency_pause');
+  assert.equal(signFlashLoopOperatorTx(pausePlanHighGas, TEST_OP_PK).tx.value, 0n);
+  const emergDeLoop = await planFlashLoopOperatorTx(
+    makeExecRpc({ baseFeeHex: highGasHex }),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    {
+      kind: 'execute_de_loop',
+      emergency: true,
+      params: {
+        repayShares: MORPHO_LOOP_UINT256_MAX,
+        withdrawCollateral: MORPHO_LOOP_UINT256_MAX,
+        minLoanOut: 1_000_000_000n,
+        router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+        routerData: '0xc872a3c511223344',
+        deadlineBlock: 26_572_099n,
+      },
+    },
+    { maxGasGwei: 80, priorityFeeGwei: 5 },
+  );
+  assert.equal(emergDeLoop.kind, 'execute_de_loop');
+  assert.equal(signFlashLoopOperatorTx(emergDeLoop, TEST_OP_PK).tx.to, TEST_VAULT);
 
   // 3) 篡改 calldata 为 withdrawToken / 篡改 to / 篡改 value 全部被白名单硬锁拦截
   assert.throws(
@@ -1509,7 +1809,7 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：签名前指纹核验�
   );
   assert.throws(
     () => signFlashLoopOperatorTx({ ...plan, tx: { ...plan.tx, value: 1n } }, TEST_OP_PK),
-    /value 必须为 0/,
+    /超出允许的条件贿赂上限/,
   );
   assert.throws(
     () => signFlashLoopOperatorTx(plan, TEST_IDENTITY_PK),
@@ -1574,20 +1874,981 @@ test('buildFlashLoopOwnerCalldata：全部 MorphoLoopVault 冷钱包管理/逃�
   assert.equal(buildFlashLoopOwnerCalldata({ action: 'emergencyPause' }, ctx).data, iface.encodeFunctionData('emergencyPause').toLowerCase());
 });
 
-test('L206 静态门禁：所有 flash-loop 源码禁止直接调用 AbortSignal.any', () => {
+test('L206 静态门禁：所有 flash-loop 与 mev-share 源码禁止直接调用 AbortSignal.any', () => {
   const root = process.cwd();
   const files = [
     'src/apyx/flash-loop-codec.ts',
     'src/apyx/flash-loop-types.ts',
+    'src/apyx/flash-loop-math.ts',
     'src/apyx/flash-loop-router.ts',
     'src/apyx/flash-loop-builder.ts',
     'src/apyx/flash-loop-watcher.ts',
     'src/apyx/flash-loop-wallet.ts',
+    'src/apyx/mev-share.ts',
     'src/apyx/flash-loop-engine.ts',
     'src/apyx/flash-loop-store.ts',
   ];
   for (const rel of files) {
     const content = readFileSync(join(root, rel), 'utf8');
     assert.equal(/\bAbortSignal\.any\s*\(/.test(content), false, `${rel} 严禁调用 AbortSignal.any（须用 anySignal）`);
+  }
+});
+
+// ============================================================================
+// 6. flash-loop-math.ts：0ms 纯 BigInt StableSwap-NG、Net EV 最优 (E*, F*)、u_post <= 92% 与全净值口径
+// ============================================================================
+
+function makeSampleLocalPools(opts: { apxDiscount?: boolean; shallow?: boolean; fallingKnife?: boolean } = {}): LocalCurveApyPoolBundle {
+  // 失衡池（模拟 apxUSD 被砸盘至约 -13% 折价；fallingKnife 时模拟 >50% 崩盘防接飞刀测试）
+  const scale = opts.shallow ? 1n : 10n;
+  const apxUsdcPool: CurveNgPoolState = opts.apxDiscount === false
+    ? {
+        amp: 200n,
+        fee: 4_000_000n, // 4 bps
+        offpegFeeMultiplier: 20_000_000_000n, // 2x
+        balances: [500_000n * scale * 10n ** 18n, 500_000n * scale * 1_000_000n],
+        rates: [10n ** 18n, 10n ** 30n],
+      }
+    : opts.fallingKnife
+      ? {
+          amp: 20n,
+          fee: 4_000_000n,
+          offpegFeeMultiplier: 20_000_000_000n,
+          balances: [1_950_000n * scale * 10n ** 18n, 120_000n * scale * 1_000_000n],
+          rates: [10n ** 18n, 10n ** 30n],
+        }
+      : {
+          amp: 20n, // 低 A 失衡模拟 ~13% 脱锚折价
+          fee: 4_000_000n,
+          offpegFeeMultiplier: 20_000_000_000n,
+          balances: [1_500_000n * scale * 10n ** 18n, 350_000n * scale * 1_000_000n],
+          rates: [10n ** 18n, 10n ** 30n],
+        };
+  const apyApxPool: CurveNgPoolState = {
+    amp: 100n,
+    fee: 4_000_000n,
+    offpegFeeMultiplier: 20_000_000_000n,
+    balances: [400_000n * scale * 10n ** 18n, 400_000n * scale * 10n ** 18n],
+    rates: [1_050_000_000_000_000_000n, 10n ** 18n], // vaultRate = 1.05
+  };
+  return {
+    apxUsdcPool,
+    apyApxPool,
+    vaultRate18: 1_050_000_000_000_000_000n,
+  };
+}
+
+test('flash-loop-math：纯 BigInt StableSwap-NG 不变量精确、单调凹性、动态费与 0ms 路径报价', () => {
+  // 1) 平衡池不动点：xp=[1e24, 1e24], ampPrecise=50000 -> D = 2e24, getY(1e24) = 1e24
+  const xp: [bigint, bigint] = [1_000_000n * 10n ** 18n, 1_000_000n * 10n ** 18n];
+  const D = curveStableSwapGetD(xp, 50_000n);
+  assert.equal(D, 2_000_000n * 10n ** 18n);
+  const yExact = curveStableSwapGetY(1_000_000n * 10n ** 18n, 50_000n, D);
+  assert.ok(yExact >= 1_000_000n * 10n ** 18n - 1n && yExact <= 1_000_000n * 10n ** 18n + 1n);
+
+  // 2) 动态偏锚费率：平衡池返回基础费，失衡池趋近 offpegMultiplier * baseFee
+  const baseFee = 4_000_000n;
+  const offpeg = 20_000_000_000n; // 2x
+  assert.equal(curveNgDynamicFee(10n ** 24n, 10n ** 24n, baseFee, offpeg), baseFee);
+  const imbalFee = curveNgDynamicFee(10n ** 24n, 10n ** 21n, baseFee, offpeg);
+  assert.ok(imbalFee > baseFee && imbalFee <= baseFee * 2n);
+
+  // 3) get_dy 单调性与冲击凹性（大单单位边际产出严格低于小单）
+  const pools = makeSampleLocalPools();
+  const dy1k = curveStableSwapGetDy(pools.apxUsdcPool!, 1, 0, 1_000_000_000n);
+  const dy100k = curveStableSwapGetDy(pools.apxUsdcPool!, 1, 0, 100_000_000_000n);
+  assert.ok(dy1k > 1_050n * 10n ** 18n, '失衡折价池 1k USDC 应买出 > 1050 apxUSD');
+  assert.ok(dy100k > dy1k && dy100k < dy1k * 100n, '满足单调递增且严格凹性滑点');
+
+  // 4) 全路径 0ms 报价：同时覆盖 apyusd-usdc（curve_2hop vs curve_plus_deposit 自动择优）与 apyusd-apxusd
+  const t0 = performance.now();
+  const openUsdc = quoteLocalApyPath({ marketKey: 'apyusd-usdc', direction: 'open', amountInRaw: 10_000_000_000n, pools });
+  const closeUsdc = quoteLocalApyPath({ marketKey: 'apyusd-usdc', direction: 'close', amountInRaw: 10_000n * 10n ** 18n, pools });
+  const openApx = quoteLocalApyPath({ marketKey: 'apyusd-apxusd', direction: 'open', amountInRaw: 10_000n * 10n ** 18n, pools });
+  const elapsed = performance.now() - t0;
+  assert.equal(openUsdc.ok, true);
+  assert.equal(closeUsdc.ok, true);
+  assert.equal(openApx.ok, true);
+  assert.ok(openUsdc.expectedOutRaw > 0n && closeUsdc.expectedOutRaw > 0n && openApx.expectedOutRaw > 0n);
+  assert.ok(elapsed < 50, `本地纯 BigInt 数学报价须亚毫秒完成（实测 ${elapsed.toFixed(2)}ms）`);
+});
+
+test('flash-loop-math：apyUSD 全净值口径、周末投影 LTV、IRM 90% 拐点、报价后 LTV 二次校核、Net EV (E*, F*) 与动态小费', () => {
+  // 1) apyUSD 全净值口径：apyExecPriceUsd / (effectiveAnchorCr * vaultRate)
+  const navUsdc = computeApyFullNavMetrics({
+    marketKey: 'apyusd-usdc',
+    apyExecPrice: 0.945, // 相对 1.00 * 1.05 = 1.05 折价精确 10%
+    effectiveAnchorCr: 1.0,
+    vaultRate18: 1_050_000_000_000_000_000n,
+  });
+  assert.equal(navUsdc.ok, true);
+  assert.ok(Math.abs(navUsdc.navRatio - 0.9) < 1e-6);
+  assert.ok(Math.abs(navUsdc.discountPct - 10) < 1e-4);
+
+  const navApx = computeApyFullNavMetrics({
+    marketKey: 'apyusd-apxusd',
+    apyExecPrice: 1.0, // 相对 1.05 vaultRate 折价 4.7619%，忽略 effectiveAnchorCr（零 STRC 敞口）
+    effectiveAnchorCr: 0.85,
+    vaultRate18: 1_050_000_000_000_000_000n,
+  });
+  assert.equal(navApx.ok, true);
+  assert.ok(Math.abs(navApx.navRatio - 1 / 1.05) < 1e-4);
+
+  // 2) 周末/休市投影 LTV（P0-3）：STRC 跌使 effectiveAnchorCr 低于 cappedCr 时严格放大 LTV，上涨时不缩减
+  assert.ok(Math.abs(computeProjectedLtvPct(72, 0.96, 0.84) - 72 * (0.96 / 0.84)) < 1e-9);
+  assert.equal(computeProjectedLtvPct(72, 0.96, 0.99), 72);
+  assert.equal(computeProjectedLtvBps(7200n, 0.9, 0.8), 8100);
+
+  // 3) Morpho AdaptiveCurveIRM 90% 拐点 4x 陡峭曲线与 u_post <= 92% 护栏
+  assert.equal(computePostTradeUtilizationBps(1_000_000n, 900_000n, 20_000n), 9200);
+  assert.equal(maxBorrowForUtilizationBps(1_000_000n, 900_000n, 9200), 20_000n);
+  const apyAt90 = estimatePostTradeBorrowApyPct(10, 1_000_000n, 900_000n, 0n);
+  const apyAt100 = estimatePostTradeBorrowApyPct(10, 1_000_000n, 900_000n, 100_000n);
+  assert.ok(Math.abs(apyAt90 - 10) < 1e-6);
+  assert.ok(Math.abs(apyAt100 - 40) < 1e-3, '越过 90% 拐点至 100% 利率应跳涨 4x');
+  assert.ok(borrowRatePerSecondToApyPct(3_170_979_198n) > 10); // ~10% APR -> ~10.5% APY
+
+  // 4) S3 报价后 LTV 二次校核：捕获大单滑点触发 MarginalLtvExceeded 并给出安全缩减闪电贷建议
+  const postBad = verifyQuotePostLtvAndDiscount({
+    marketKey: 'apyusd-usdc',
+    equityLoanRaw: 2_000_000_000n,
+    flashAmountLoanRaw: 6_000_000_000n,
+    expectedColOut18: 8_500n * 10n ** 18n, // 均价 0.9412 (< 1.05 -> 折价 10.36%)
+    minColOut18: 8_400n * 10n ** 18n, // maxBorrow @ 65% LTV, oracle=1.05 -> 5733 USDC < 6000 USDC！
+    morphoOraclePrice: 1_050_000_000_000_000_000_000_000n, // 1.05e24
+    targetOracleLtvCapBps: 6500,
+    vaultMaxLtvBps: 6800,
+    effectiveAnchorCr: 1.0,
+    vaultRate18: 1_050_000_000_000_000_000n,
+    minDiscountPct: 8,
+    maxDiscountPct: 22,
+  });
+  assert.equal(postBad.ok, false);
+  assert.equal(postBad.discountOk, true);
+  assert.equal(postBad.ltvOkAtMinOut, false);
+  assert.ok(postBad.recommendedFlashLoanRaw < 6_000_000_000n && postBad.recommendedFlashLoanRaw > 5_700_000_000n);
+
+  const dynMin = computeDynamicMinOutRaw({
+    expectedOutRaw: 10_000n,
+    maxSlippageBps: 80,
+    breakEvenMinOutRaw: 9_950n,
+  });
+  assert.equal(dynMin.ok, true);
+  assert.equal(dynMin.minOutRaw, 9_950n, '动态滑点不得低于盈亏平衡产出');
+
+  // 5) S3/A1 Net EV 全局最优 (E*, F*) 求解器：深砸盘自动放大仓位吃满正 EV 深度并严守 u_post <= 92%
+  const deepPools = makeSampleLocalPools({ apxDiscount: true, shallow: false });
+  const opt = solveOptimalFlashLoopSize({
+    marketKey: 'apyusd-usdc',
+    pools: deepPools,
+    effectiveAnchorCr: 1.0,
+    cappedCr: 1.0,
+    morphoOraclePrice: 1_050_000_000_000_000_000_000_000n,
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    preferredEquityLoanRaw: 2_000_000_000n,
+    maxEquityLoanRaw: 20_000_000_000n,
+    vaultCurrentDebtLoanRaw: 0n,
+    vaultMaxTotalDebtLoanRaw: 200_000_000_000n,
+    morphoAvailableLoanRaw: 500_000_000_000n,
+    morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
+    morphoTotalBorrowLoanRaw: 880_000_000_000n, // 88% -> 92% 拐点最多再借 $40k！
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableLoanRaw: 100_000_000_000n,
+    maxPostUtilizationBps: 9_200,
+    currentBorrowApyPct: 12,
+    expectedHoldDays: 3,
+    targetExitCrRatioPct: 97,
+    minDiscountPct: 5,
+    maxDiscountPct: 30,
+    maxSlippageBps: 80,
+    gasCostUsd: 8,
+    minNetEvUsd: 5,
+  });
+  assert.equal(opt.ok, true, opt.reason ?? '应找到正 EV 最优解');
+  assert.ok(opt.equityLoanRaw > 2_000_000_000n, '大砸盘应自动放大 E* 超过固定 $2k');
+  assert.ok(opt.flashAmountLoanRaw <= 40_000_000_000n, '严守 u_post <= 92% 拐点护栏');
+  assert.ok(opt.postUtilizationBps <= 9_200);
+  assert.ok(opt.netEvUsd > 100);
+
+  // 平衡无折价池 0ms 预筛直接拒绝
+  const calmOpt = solveOptimalFlashLoopSize({
+    marketKey: 'apyusd-usdc',
+    pools: makeSampleLocalPools({ apxDiscount: false }),
+    effectiveAnchorCr: 1.0,
+    cappedCr: 1.0,
+    morphoOraclePrice: 1_050_000_000_000_000_000_000_000n,
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    preferredEquityLoanRaw: 2_000_000_000n,
+    maxEquityLoanRaw: 20_000_000_000n,
+    vaultCurrentDebtLoanRaw: 0n,
+    vaultMaxTotalDebtLoanRaw: 200_000_000_000n,
+    morphoAvailableLoanRaw: 500_000_000_000n,
+    morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
+    morphoTotalBorrowLoanRaw: 500_000_000_000n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableLoanRaw: 100_000_000_000n,
+    currentBorrowApyPct: 12,
+    targetExitCrRatioPct: 97,
+    minDiscountPct: 8,
+    maxDiscountPct: 22,
+    maxSlippageBps: 80,
+    gasCostUsd: 8,
+  });
+  assert.equal(calmOpt.ok, false);
+  assert.match(calmOpt.reason ?? '', /低于最低触发线/);
+
+  // 极端 >50% 崩盘池：0ms 预筛立即触发防接飞刀 maxDiscountPct 拦截
+  const knifeOpt = solveOptimalFlashLoopSize({
+    marketKey: 'apyusd-usdc',
+    pools: makeSampleLocalPools({ fallingKnife: true }),
+    effectiveAnchorCr: 1.0,
+    cappedCr: 1.0,
+    morphoOraclePrice: 1_050_000_000_000_000_000_000_000n,
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    preferredEquityLoanRaw: 2_000_000_000n,
+    maxEquityLoanRaw: 20_000_000_000n,
+    vaultCurrentDebtLoanRaw: 0n,
+    vaultMaxTotalDebtLoanRaw: 200_000_000_000n,
+    morphoAvailableLoanRaw: 500_000_000_000n,
+    morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
+    morphoTotalBorrowLoanRaw: 500_000_000_000n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableLoanRaw: 100_000_000_000n,
+    currentBorrowApyPct: 12,
+    targetExitCrRatioPct: 97,
+    minDiscountPct: 8,
+    maxDiscountPct: 22,
+    maxSlippageBps: 80,
+    gasCostUsd: 8,
+  });
+  assert.equal(knifeOpt.ok, false);
+  assert.match(knifeOpt.reason ?? '', /超过防接飞刀上限/);
+
+  // 6) S4 + 红线 #5 动态 PriorityFee 与条件贿赂
+  const calmFee = computeDynamicFeePlan({
+    urgency: 'close_calm',
+    dynamicEnabled: true,
+    staticPriorityFeeWei: 3_000_000_000n,
+    baseFeePerGasWei: 10_000_000_000n,
+    networkPriorityFeeWei: 400_000_000n, // 0.4 gwei
+    estimatedGas: 400_000n,
+    ethPriceUsd: 3_000,
+    maxGasWeiCap: 80_000_000_000n,
+  });
+  assert.equal(calmFee.priorityFeeWei, 500_000_000n, '常态平仓小费降至 0.5 gwei（省 83%）');
+  assert.equal(calmFee.coinbaseBribeWei, 0n);
+
+  const openBribeFee = computeDynamicFeePlan({
+    urgency: 'open_competitive',
+    dynamicEnabled: true,
+    staticPriorityFeeWei: 3_000_000_000n,
+    baseFeePerGasWei: 10_000_000_000n,
+    networkPriorityFeeWei: 500_000_000n,
+    estimatedGas: 400_000n,
+    ethPriceUsd: 3_000,
+    maxGasWeiCap: 80_000_000_000n,
+    grossEdgeUsd: 500,
+    discountPct: 14,
+    maxBribeWeiCap: 15_000_000_000_000_000n, // 0.015 ETH
+    useCoinbaseBribe: true,
+  });
+  assert.ok(openBribeFee.coinbaseBribeWei > 0n && openBribeFee.coinbaseBribeWei <= 15_000_000_000_000_000n);
+
+  // 回归（#26）：高收益 open_competitive 利润驱动小费钳制至 maxGasWeiCap - baseFeePerGasWei，确保 baseFee + priorityFee <= maxGasWeiCap
+  const openCappedFee = computeDynamicFeePlan({
+    urgency: 'open_competitive',
+    dynamicEnabled: true,
+    staticPriorityFeeWei: 3_000_000_000n,
+    baseFeePerGasWei: 10_000_000_000n, // 10 gwei
+    networkPriorityFeeWei: 500_000_000n,
+    estimatedGas: 400_000n,
+    ethPriceUsd: 3_000,
+    maxGasWeiCap: 80_000_000_000n, // 80 gwei
+    grossEdgeUsd: 5_000, // 极高收益，未钳制前小费远超 80 gwei
+    discountPct: 20,
+    useCoinbaseBribe: false,
+  });
+  assert.equal(openCappedFee.priorityFeeWei, 70_000_000_000n, 'priorityFee 须钳制至 maxGasWeiCap - baseFee = 70 gwei');
+  assert.equal(openCappedFee.maxFeePerGasWei, 80_000_000_000n);
+  assert.ok(10_000_000_000n + openCappedFee.priorityFeeWei <= 80_000_000_000n);
+});
+
+// ============================================================================
+// 7. 零 API 路由（Curve Router NG + PoolSwapAdapter）、Soft-Deadline 竞速与 Pendle Gas 扣费多路线
+// ============================================================================
+
+test('flash-loop-router：零 API Curve Router NG / PoolSwapAdapter 兜底、Soft-Deadline 收口、0ms 预筛与 Pendle 净产出选优', async () => {
+  const pools = makeSampleLocalPools();
+  const adapterAddr = '0x5555555555555555555555555555555555555555';
+
+  // 1) 零 API Curve Router NG 0ms 构造 calldata，验证 selector = 0xc872a3c5 且 receiver 锁死金库地址
+  const ngCand = await quoteCurveRouterNgRoute({
+    direction: 'open',
+    marketKey: 'apyusd-usdc',
+    amountInRaw: 10_000_000_000n,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    localPools: pools,
+  });
+  assert.equal(ngCand.ok, true);
+  assert.equal(ngCand.executable, true);
+  assert.equal(ngCand.routerMode, 'curve_ng');
+  assert.equal(ngCand.routerAddress, CURVE_ROUTER_NG_ROUTER);
+  assert.ok(ngCand.routerData.startsWith('0xc872a3c5'));
+  assert.ok(ngCand.routerData.endsWith(TEST_VAULT.slice(2).padStart(64, '0')));
+
+  // 2) 零 API PoolSwapAdapter 0ms 构造 calldata（0xca644cbb，支持 apyusd-apxusd 零 STRC 市场）
+  const adCand = await quotePoolSwapAdapterRoute({
+    direction: 'open',
+    marketKey: 'apyusd-apxusd',
+    amountInRaw: 10_000n * 10n ** 18n,
+    adapterAddress: adapterAddr,
+    maxSlippageBps: 80,
+    localPools: pools,
+  });
+  assert.equal(adCand.ok, true);
+  assert.equal(adCand.executable, true);
+  assert.equal(adCand.routerMode, 'adapter');
+  assert.equal(adCand.routerAddress, adapterAddr);
+  assert.ok(adCand.routerData.startsWith('0xca644cbb'));
+
+  // 3) P1-11 + S2：ParaSwap 挂起 2s + Pendle 返回 500 -> Curve Router NG 在 Soft-Deadline (80ms) 内直接胜出并中止慢路！
+  const t0 = Date.now();
+  const fallbackRace = await quoteBestFlashLoopRoute({
+    direction: 'close',
+    amountInRaw: 10_000n * 10n ** 18n,
+    vaultAddress: TEST_VAULT,
+    operatorAddress: TEST_OPERATOR,
+    maxSlippageBps: 80,
+    routerPreference: 'auto',
+    allowCurveNg: true,
+    allowParaswap: true,
+    allowPendle: true,
+    localPools: pools,
+    softDeadlineMs: 80,
+    timeoutMs: 2_000,
+    fetchImpl: async (url, init) => {
+      if (url.includes('paraswap.io')) {
+        return await new Promise<Response>((_res, rej) => {
+          init.signal?.addEventListener('abort', () => rej(new Error('soft_aborted')), { once: true });
+        });
+      }
+      return new Response('pendle down', { status: 500 });
+    },
+  });
+  const dt = Date.now() - t0;
+  assert.equal(fallbackRace.ok, true);
+  assert.equal(fallbackRace.selected?.routerMode, 'curve_ng');
+  assert.ok(dt < 600, `Soft-Deadline 须快速收口而非死等 2000ms（实测 ${dt}ms）`);
+
+  // 4) 0ms 本地预筛未过门槛 -> 零外部 API 调用
+  let externalCalls = 0;
+  const preSkipped = await quoteBestFlashLoopRoute({
+    direction: 'open',
+    amountInRaw: 10_000_000_000n,
+    vaultAddress: TEST_VAULT,
+    operatorAddress: TEST_OPERATOR,
+    maxSlippageBps: 80,
+    routerPreference: 'auto',
+    localPools: pools,
+    preScreenMinOutRaw: 999_999n * 10n ** 18n,
+    skipExternalOnLocalPreScreenFail: true,
+    fetchImpl: async () => { externalCalls += 1; return jsonResponse({}); },
+  });
+  assert.equal(preSkipped.ok, false);
+  assert.equal(preSkipped.preScreenedOut, true);
+  assert.equal(externalCalls, 0);
+
+  // 5) S4 修复：Pendle 多路线按扣 (baseFee + priorityFee) * gas 后的 netOutRaw 选优而非盲选毛产出最高
+  const pendleNetBest = await quotePendleV4Route({
+    direction: 'close',
+    amountInRaw: 10_000n * 10n ** 18n,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    baseFeePerGasWei: 80_000_000_000n,
+    priorityFeeWei: 20_000_000_000n, // 100 gwei
+    ethPriceUsd: 3_000, // 500k gas 差额 = $150
+    fetchImpl: async () => jsonResponse({
+      action: 'convert',
+      routes: [
+        {
+          // 毛产出略高 $30 但多耗 500k Gas ($150) -> 净产出更差
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a' + 'aa'.repeat(16), gas: '1000000' },
+          outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10530000000' }],
+        },
+        {
+          // 毛产出略低 $30 但仅耗 500k Gas -> 净产出反超 $120！
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a' + 'bb'.repeat(16), gas: '500000' },
+          outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10500000000' }],
+        },
+      ],
+    }, 201),
+  });
+  assert.equal(pendleNetBest.ok, true);
+  assert.equal(pendleNetBest.expectedOutRaw, 10_500_000_000n, 'Pendle 多路线应选中扣 Gas 后净产出更高的低耗 Gas 路线');
+  assert.equal(pendleNetBest.routerData, '0xa373cf1a' + 'bb'.repeat(16));
+});
+
+// ============================================================================
+// 8. WS newHeads 完整区块头透传 + 同高重组重评 + Curve TokenExchange 日志监听（S1 + R10）
+// ============================================================================
+
+test('createBlockHeadWatcher：透传 newHeads 完整区块头、同高异哈希重组重评与 Curve TokenExchange 毫秒日志监听', () => {
+  FakeWebSocket.instances = [];
+  const receivedHeads: BlockHeadInfo[] = [];
+  const swapLogs: CurveSwapLogEvent[] = [];
+  const coder = AbiCoder.defaultAbiCoder();
+
+  const watcher = createBlockHeadWatcher({
+    wsUrl: 'wss://eth-ws.example.com/ws',
+    WebSocketImpl: FakeWebSocket,
+    readLatestBlock: async () => null,
+    onNewBlock: (_n, _at, _src, head) => {
+      if (head) receivedHeads.push(head);
+    },
+    onSwapLog: ev => {
+      swapLogs.push(ev);
+    },
+  });
+
+  watcher.start();
+  const ws = FakeWebSocket.instances[0]!;
+  ws.emitOpen();
+  assert.equal(ws.sent.length, 2, '同时发送 newHeads 与 Curve TokenExchange logs 订阅');
+  const headsSub = JSON.parse(ws.sent[0]!) as { id: number; params: unknown[] };
+  const logsSub = JSON.parse(ws.sent[1]!) as { id: number; params: [string, { address: string[]; topics: string[] }] };
+  assert.deepEqual(headsSub.params, ['newHeads']);
+  assert.equal(logsSub.params[0], 'logs');
+  assert.deepEqual(logsSub.params[1].topics, [CURVE_TOKEN_EXCHANGE_TOPIC]);
+
+  ws.emitMessage({ jsonrpc: '2.0', id: headsSub.id, result: '0xsub_heads' });
+  ws.emitMessage({ jsonrpc: '2.0', id: logsSub.id, result: '0xsub_logs' });
+  assert.equal(watcher.getStatus().logsSubscribed, true);
+
+  // 透传完整区块头（hash/timestamp/baseFeePerGasWei）
+  const hashA = '0x' + 'aa'.repeat(32);
+  const hashB = '0x' + 'bb'.repeat(32);
+  ws.emitMessage({
+    jsonrpc: '2.0',
+    method: 'eth_subscription',
+    params: {
+      subscription: '0xsub_heads',
+      result: { number: '0x100', hash: hashA, timestamp: '0x69345000', baseFeePerGas: '0x3b9aca00' },
+    },
+  });
+  // 同高同哈希去重
+  ws.emitMessage({
+    jsonrpc: '2.0',
+    method: 'eth_subscription',
+    params: {
+      subscription: '0xsub_heads',
+      result: { number: '0x100', hash: hashA, timestamp: '0x69345000', baseFeePerGas: '0x3b9aca00' },
+    },
+  });
+  // R10：同高异哈希 1 块重组重新触发！
+  ws.emitMessage({
+    jsonrpc: '2.0',
+    method: 'eth_subscription',
+    params: {
+      subscription: '0xsub_heads',
+      result: { number: '0x100', hash: hashB, timestamp: '0x6934500c', baseFeePerGas: '0x77359400' },
+    },
+  });
+  assert.equal(receivedHeads.length, 2);
+  assert.equal(receivedHeads[0]!.hash, hashA);
+  assert.equal(receivedHeads[0]!.baseFeePerGasWei, 1_000_000_000n);
+  assert.equal(receivedHeads[1]!.hash, hashB);
+  assert.equal(receivedHeads[1]!.baseFeePerGasWei, 2_000_000_000n);
+
+  // Curve TokenExchange 砸盘日志推送 + removed=true 过滤
+  const buyerTopic = '0x' + '0'.repeat(24) + TEST_OPERATOR.slice(2);
+  const logData = coder.encode(['int128', 'uint256', 'int128', 'uint256'], [0, 250_000n * 10n ** 18n, 1, 225_000_000_000n]);
+  ws.emitMessage({
+    jsonrpc: '2.0',
+    method: 'eth_subscription',
+    params: {
+      subscription: '0xsub_logs',
+      result: {
+        address: APYX_CONTRACTS.curveApxUsdc,
+        topics: [CURVE_TOKEN_EXCHANGE_TOPIC, buyerTopic],
+        data: logData,
+        blockNumber: '0x100',
+        removed: false,
+      },
+    },
+  });
+  ws.emitMessage({
+    jsonrpc: '2.0',
+    method: 'eth_subscription',
+    params: {
+      subscription: '0xsub_logs',
+      result: {
+        address: APYX_CONTRACTS.curveApxUsdc,
+        topics: [CURVE_TOKEN_EXCHANGE_TOPIC, buyerTopic],
+        data: logData,
+        blockNumber: '0x100',
+        removed: true,
+      },
+    },
+  });
+  assert.equal(swapLogs.length, 1, 'removed=true 日志须过滤不误触发');
+  assert.equal(swapLogs[0]!.soldId, 0);
+  assert.equal(swapLogs[0]!.boughtId, 1);
+  assert.equal(swapLogs[0]!.tokensSoldRaw, 250_000n * 10n ** 18n);
+  assert.equal(swapLogs[0]!.tokensBoughtRaw, 225_000_000_000n);
+  assert.equal(decodeCurveSwapWsLog({ address: APYX_CONTRACTS.curveApxUsdc, topics: [CURVE_TOKEN_EXCHANGE_TOPIC], data: '0x' }, 0), null);
+  watcher.stop();
+});
+
+// ============================================================================
+// 9. mev-share.ts：Flashbots MEV-Share SSE 流解析、断线退避与 mev_sendBundle 同块 N Backrun
+// ============================================================================
+
+test('mev-share：SSE 提示筛选、分片流解析、L206 优雅取消与 mev_sendBundle 验签提交', async () => {
+  const watchSet = new Set([APYX_CONTRACTS.curveApxUsdc.toLowerCase(), APYX_CONTRACTS.curveApyApx.toLowerCase()]);
+  const targetHash = ('0x' + 'fe'.repeat(32)) as `0x${string}`;
+
+  // 1) 过滤无关池，精准命中 Curve apxUSD/USDC TokenExchange 提示
+  const ignored = parseMevShareHintPayload(
+    JSON.stringify({ hash: targetHash, logs: [{ address: APYX_CONTRACTS.usdc, topics: [] }] }),
+    watchSet,
+    1000,
+  );
+  assert.equal(ignored, null);
+
+  const matched = parseMevShareHintPayload(
+    JSON.stringify({
+      hash: targetHash,
+      logs: [{ address: APYX_CONTRACTS.curveApxUsdc, topics: [CURVE_TOKEN_EXCHANGE_TOPIC] }],
+    }),
+    watchSet,
+    1000,
+  );
+  assert.ok(matched);
+  assert.equal(matched.hash, targetHash);
+  assert.equal(matched.hasCurveSwapTopic, true);
+  assert.deepEqual(matched.matchedPools, [APYX_CONTRACTS.curveApxUsdc.toLowerCase()]);
+
+  // 2) SSE 流跨分片解析 + stop() 立即中止
+  const seenHints: MevShareHintEvent[] = [];
+  let streamCancelled = false;
+  const encoder = new TextEncoder();
+  const sseBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const msg = `:ping\n\ndata: ${JSON.stringify({ hash: targetHash, txs: [{ to: APYX_CONTRACTS.curveApyApx, functionSelector: '0x3df02124' }] })}\n\n`;
+      // 刻意拆成 2 片测试跨 chunk 拼接
+      controller.enqueue(encoder.encode(msg.slice(0, 35)));
+      controller.enqueue(encoder.encode(msg.slice(35)));
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  });
+  const stream = createMevShareStream({
+    sseUrl: 'https://mev-share.flashbots.net',
+    fetchImpl: async () => new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    onHint: h => { seenHints.push(h); },
+  });
+  stream.start();
+  await sleep(40);
+  assert.equal(seenHints.length, 1);
+  assert.equal(seenHints[0]!.hash, targetHash);
+  stream.stop();
+  await sleep(10);
+  assert.equal(stream.isRunning(), false);
+  assert.equal(streamCancelled, true);
+
+  // 3) mev_sendBundle 同块 N Backrun 构造与 EIP-191 验签提交
+  const payload = buildMevShareBackrunPayload({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    targetBlockNumber: 26_572_200,
+    maxBlockNumber: 26_572_201,
+    refundPercent: 50,
+  });
+  assert.equal(payload.version, 'v0.1');
+  assert.equal(payload.inclusion.block, '0x19575a8');
+  assert.equal(payload.inclusion.maxBlock, '0x19575a9');
+  assert.deepEqual(payload.body, [{ hash: targetHash }, { tx: SAMPLE_RAW_TX, canRevert: false }]);
+  assert.deepEqual(payload.validity, { refund: [{ bodyIdx: 0, percent: 50 }] });
+
+  const idWallet = new Wallet(TEST_IDENTITY_PK);
+  const subOk = await submitMevShareBackrunBundle({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    backrunTxHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    identityPrivateKey: TEST_IDENTITY_PK,
+    fetchImpl: async (_url, init) => {
+      const rawBody = String(init.body);
+      const sigHdr = (init.headers as Record<string, string>)['X-Flashbots-Signature']!;
+      const [addr, sig] = sigHdr.split(':');
+      assert.equal(verifyMessage(ethersId(rawBody), sig!).toLowerCase(), idWallet.address.toLowerCase());
+      assert.equal(addr, idWallet.address.toLowerCase());
+      const parsed = JSON.parse(rawBody) as { method: string };
+      assert.equal(parsed.method, 'mev_sendBundle');
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0xmev_share_bundle_1' } });
+    },
+  });
+  assert.equal(subOk.ok, true);
+  assert.equal(subOk.disposition, 'accepted');
+  assert.equal(subOk.bundleHash, '0xmev_share_bundle_1');
+
+  const sub503 = await submitMevShareBackrunBundle({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    backrunTxHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    identityPrivateKey: TEST_IDENTITY_PK,
+    fetchImpl: async () => new Response('down', { status: 503 }),
+  });
+  assert.equal(sub503.ok, false);
+  assert.equal(sub503.disposition, 'unknown');
+});
+
+// ============================================================================
+// 10. 多 RPC 故障转移与防裂脑高水位 + 同块单批内联读取 + P2-13 身份密钥隔离 + P2-12 互斥与 v2 Owner 动作
+// ============================================================================
+
+test('flash-loop-wallet：P2-13 禁止复用 operatorPrivateKey、多 RPC 防裂脑故障转移、单批内联 Curve/IRM 读取与 v2 Owner 互斥校验', async () => {
+  // 1) P2-13：显式把 flashbotsIdentityKey 设成 operatorPrivateKey 被拒；缺省时内存生成独立临时密钥且稳定复用
+  assert.throws(
+    () => parseFlashLoopWalletSetup({
+      operatorPrivateKey: TEST_OP_PK,
+      flashbotsIdentityKey: TEST_OP_PK,
+      vaultAddress: TEST_VAULT,
+      expectedOwner: TEST_OWNER_ADDR,
+      expectedCodeHash: TEST_EXPECTED_CODE_HASH,
+      marketId: TEST_MARKET_ID,
+    }, []),
+    /完全独立/,
+  );
+  const eph1 = flashLoopIdentityPrivateKey({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT });
+  const eph2 = flashLoopIdentityPrivateKey({ operatorPrivateKey: TEST_OP_PK, vaultAddress: TEST_VAULT });
+  assert.notEqual(eph1, TEST_OP_PK, '缺省绝不回退复用 operatorPrivateKey');
+  assert.equal(eph1, eph2, '同一金库+Operator 在进程内复用同一临时身份密钥');
+
+  // 支持 apyUSD/apxUSD 零 STRC 市场与多 RPC / adapterAddress 绑定
+  const apxSetup = parseFlashLoopWalletSetup({
+    operatorPrivateKey: TEST_OP_PK,
+    vaultAddress: TEST_VAULT,
+    expectedOwner: TEST_OWNER_ADDR,
+    expectedCodeHash: TEST_EXPECTED_CODE_HASH,
+    marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId,
+    rpcUrl: 'https://rpc1.example.com',
+    rpcUrls: ['https://rpc2.example.com', 'https://rpc3.example.com'],
+    adapterAddress: '0x5555555555555555555555555555555555555555',
+  }, []);
+  assert.equal(apxSetup.marketKey, 'apyusd-apxusd');
+  const resolvedUrls = resolveFlashLoopRpcUrls(apxSetup.wallet, ['https://rpc4.example.com']);
+  assert.equal(resolvedUrls[0], 'https://rpc1.example.com');
+  assert.equal(resolvedUrls[1], 'https://rpc2.example.com');
+  assert.ok(resolvedUrls.includes('https://rpc4.example.com'));
+
+  // 2) 多 RPC 故障转移与防裂脑高水位（P1-12 / R7）
+  const nowSec = Math.floor(Date.now() / 1000);
+  const callLog: string[] = [];
+  const failoverRpc = createFailoverFlashLoopRpc({
+    urls: ['https://primary.example.com', 'https://lagging.example.com', 'https://healthy.example.com'],
+    initialHighWatermark: 20_000_100,
+    createClient: url => ({
+      async request(method) {
+        callLog.push(`${new URL(url).hostname}:${method}`);
+        if (url.includes('primary')) throw new Error('network down');
+        if (url.includes('lagging')) {
+          return { number: '0x' + (20_000_050).toString(16), timestamp: '0x' + nowSec.toString(16) }; // 低于高水位 -> 拒绝裂脑！
+        }
+        return { number: '0x' + (20_000_105).toString(16), timestamp: '0x' + nowSec.toString(16) };
+      },
+      async batch() { return []; },
+    }),
+  });
+  const headObj = await failoverRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+  assert.equal(headObj.number, '0x' + (20_000_105).toString(16));
+  assert.equal(failoverRpc.activeEndpointLabel(), 'healthy.example.com');
+  assert.equal(failoverRpc.getHighWatermark(), 20_000_105);
+  assert.deepEqual(callLog, [
+    'primary.example.com:eth_getBlockByNumber',
+    'lagging.example.com:eth_getBlockByNumber',
+    'healthy.example.com:eth_getBlockByNumber',
+  ]);
+
+  // 3) S1：透传 WS newHeads 区块头 -> 单批 1-RTT 完成全量读取并内联解码 Curve 双池 + Morpho IRM
+  const iface = new Interface(MORPHO_LOOP_ABI);
+  const coder = AbiCoder.defaultAbiCoder();
+  const g = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  const encState = iface.encodeFunctionResult('getState', [
+    TEST_OWNER_ADDR, '0x0000000000000000000000000000000000000000', TEST_OP_ADDR, false,
+    APYX_CONTRACTS.morphoBlue, TEST_MARKET_ID, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd,
+    6, 18, APYX_MORPHO_MARKET_PARAMS.lltv,
+    g.maxBuyPrice, g.minSellPrice, g.emergencyMinSellPrice, g.maxLtvBps, g.emergencyLtvBps,
+    g.maxTotalDebt, g.maxDebtIncreasePerTx, g.maxEquityPerTx, g.maxEquityTopUpPerTx,
+    10_000_000_000n, g.maxBribeWei, g.allowOperatorDeLoop,
+  ]);
+  const encPos = iface.encodeFunctionResult('getPositionState', [0n, 0n, 0n, 1_050_000_000_000_000_000_000_000n, 0n, 0n, 5_000_000_000n, 0n, 500_000_000_000n]);
+  const u256 = (v: bigint) => ({ success: true, returnData: coder.encode(['uint256'], [v]) });
+  const round = (ans: bigint, ts: bigint) => ({ success: true, returnData: coder.encode(['uint80', 'int256', 'uint256', 'uint256', 'uint80'], [1n, ans, ts, ts, 1n]) });
+  const morphoMkt = {
+    success: true,
+    returnData: coder.encode(['uint128', 'uint128', 'uint128', 'uint128', 'uint128', 'uint128'], [
+      1_000_000_000_000n, 1_000_000_000_000n, 850_000_000_000n, 850_000_000_000n, BigInt(nowSec - 60), 0n,
+    ]),
+  };
+  const rateAtTargetItem = { success: true, returnData: coder.encode(['int256'], [3_170_979_198n]) }; // ~10% APR at target
+  const fullMcResult = coder.encode(
+    ['tuple(bool success,bytes returnData)[]'],
+    [[
+      u256(1_000_000_000_000_000_000n), // [0] op ETH
+      u256(0n), // [1] vault ETH
+      u256(0n), // [2] vault apx
+      u256(1_050_000_000_000_000_000n), // [3] vaultRate 1.05
+      round(100_000_000n, BigInt(nowSec - 30)), // [4] CR 1.00
+      // [5..11] Curve apxUSD/USDC
+      u256(200n), u256(4_000_000n), u256(20_000_000_000n),
+      u256(900_000n * 10n ** 18n), u256(400_000_000_000n),
+      u256(1_080n * 10n ** 18n), u256(925_000_000n),
+      // [12..18] Curve apyUSD/apxUSD
+      u256(100n), u256(4_000_000n), u256(20_000_000_000n),
+      u256(400_000n * 10n ** 18n), u256(400_000n * 10n ** 18n),
+      u256(952n * 10n ** 18n), u256(1_050n * 10n ** 18n),
+      // [19..20] Morpho market + rateAtTarget
+      morphoMkt, rateAtTargetItem,
+      // [21..24] apyUSD totalAssets/Supply, STRC oracle, apxUSD totalSupply
+      u256(10_500_000n * 10n ** 18n), u256(10_000_000n * 10n ** 18n),
+      round(95_000_000_00n, BigInt(nowSec - 15)), u256(50_000_000n * 10n ** 18n),
+    ]],
+  );
+  void encodeAdaptiveCurveRateAtTarget;
+  let batchCount = 0;
+  const singleRttRpc: RpcClient = {
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      batchCount += 1;
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x2' };
+        if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+        if (c.method === 'eth_call') {
+          const callObj = c.params[0] as { to: string; data: string };
+          if (callObj.to.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) return { ok: true, result: fullMcResult };
+          const d = callObj.data.toLowerCase();
+          if (d === encodeGetStateCall()) return { ok: true, result: encState };
+          if (d === encodeGetPositionStateCall()) return { ok: true, result: encPos };
+          return { ok: true, result: coder.encode(['bool'], [true]) };
+        }
+        return { ok: false, error: new RpcError(-32601, 'unexpected', null) };
+      });
+    },
+  };
+  const fastState = await readFlashLoopOnchainState(
+    singleRttRpc, TEST_VAULT, TEST_OP_ADDR, TEST_EXPECTED_CODE_HASH, TEST_MARKET_ID, Date.now,
+    {
+      blockHeader: {
+        number: 26_572_200,
+        hash: '0x' + '11'.repeat(32),
+        parentHash: null,
+        timestamp: nowSec * 1000,
+        baseFeePerGasWei: 1_000_000_000n,
+      },
+      adapterAddress: '0x5555555555555555555555555555555555555555',
+    },
+  );
+  assert.equal(batchCount, 1, '透传 WS newHeads 后仅用 1 次批量 RTT 完成全部同块读取（S1）');
+  assert.equal(fastState.curveNgAllowed, true);
+  assert.equal(fastState.adapterAllowed, true);
+  assert.ok(fastState.inlineLocalPools, '同块内联采集本地 0ms Curve 双池数学参数');
+  assert.ok(fastState.inlineBorrowApyPct != null && fastState.inlineBorrowApyPct > 0, '同块直算 Morpho IRM borrowApy');
+  assert.equal(fastState.vaultState?.remainingEquityBudget, 10_000_000_000n);
+  assert.equal(fastState.inlineApxTotalSupply18, (50_000_000n * 10n ** 18n).toString());
+
+  // 4) P2-12 互斥同义金额字段拦截 + v2 Owner 新动作（setRemainingEquityBudget / addEquityBudget / ownerWithdrawCollateral(max)）
+  const ctx = { vaultAddress: TEST_VAULT, operatorAddress: TEST_OP_ADDR };
+  assert.throws(
+    () => buildFlashLoopOwnerCalldata({ action: 'ownerWithdrawCollateral', amount: '10', assets: '10000', to: TEST_OWNER_ADDR }, ctx),
+    /互斥金额字段/,
+  );
+  assert.throws(
+    () => buildFlashLoopOwnerCalldata({
+      action: 'ownerDeLoop',
+      repayShares: '0',
+      withdrawCollateral: '1000',
+      withdrawCollateralApy: '1000',
+      minLoanOut: '100',
+      router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+      routerData: '0xc872a3c500',
+      deadlineBlock: '26572999',
+    }, ctx),
+    /同义金额字段/,
+  );
+  const maxWithdraw = buildFlashLoopOwnerCalldata({ action: 'ownerWithdrawCollateral', withdrawAll: true, to: TEST_OWNER_ADDR }, ctx);
+  assert.equal(maxWithdraw.data, iface.encodeFunctionData('ownerWithdrawCollateral', [MORPHO_LOOP_UINT256_MAX, TEST_OWNER_ADDR]).toLowerCase());
+  const setBudget = buildFlashLoopOwnerCalldata({ action: 'setRemainingEquityBudget', expectedBudget: '0', newBudget: '20000000000' }, ctx);
+  assert.equal(setBudget.data, iface.encodeFunctionData('setRemainingEquityBudget', [0n, 20_000_000_000n]).toLowerCase());
+  const addBudget = buildFlashLoopOwnerCalldata({ action: 'addEquityBudget', delta: '5000000000' }, ctx);
+  assert.equal(addBudget.data, iface.encodeFunctionData('addEquityBudget', [5_000_000_000n]).toLowerCase());
+  assert.ok(APYX_MORPHO_APY_APX_MARKET_PARAMS.oracle.startsWith('0x770661ee'));
+});
+
+test('R3 回归 [P2-3 / P3-3]：dynamicFee 贿赂必须在 eth_estimateGas 前带入 msg.value 模拟，且 private_tx 严判 null/false/空串为 unknown', async () => {
+  // 1) P2-3：options.dynamicFee 产出 coinbaseBribeWei > 0 时，必须在 eth_estimateGas 之前锁定并带入 value，且估算后绝不回写
+  const observedEstimateValues: string[] = [];
+  let seenBatches = 0;
+  function makeBribeSimRpc(opts: { revertOnNonZeroValue?: boolean; baseFeeHex?: string } = {}): RpcClient {
+    return {
+      async request() { throw new Error('unused'); },
+      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+        seenBatches += 1;
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+          if (c.method === 'eth_getBlockByNumber') {
+            return { ok: true, result: { number: '0x1957500', baseFeePerGas: opts.baseFeeHex ?? '0x2540be400' } }; // 10 gwei
+          }
+          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x9' };
+          if (c.method === 'eth_getBalance') return { ok: true, result: '0x2b5e3af16b1880000' }; // 50 ETH
+          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x3b9aca00' }; // 1 gwei
+          if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+          if (c.method === 'eth_estimateGas') {
+            const txObj = (c.params[0] ?? {}) as { value?: string };
+            const valHex = txObj.value ?? '0x0';
+            observedEstimateValues.push(valHex);
+            if (opts.revertOnNonZeroValue && BigInt(valHex) > 0n) {
+              return { ok: false, error: new RpcError(3, 'execution reverted: BribeLimitExceeded', null) };
+            }
+            return { ok: true, result: '0xc3500' }; // 800k gas
+          }
+          return { ok: false, error: new RpcError(-32601, 'unknown', null) };
+        });
+      },
+    };
+  }
+
+  const loopParams = {
+    equityLoan: 2_000_000_000n,
+    flashAmountLoan: 4_800_000_000n,
+    minColOut: 5_500n * 10n ** 18n,
+    router: FLASH_LOOP_CONTRACTS.paraswapV62,
+    routerData: '0xe3ead59e11223344' as const,
+    deadlineBlock: 26_572_034n,
+  };
+  const dynBribeOpts = {
+    maxGasGwei: 80,
+    maxBribeWeiCap: 30_000_000_000_000_000n, // 0.03 ETH
+    dynamicFee: {
+      urgency: 'open_competitive' as const,
+      dynamicEnabled: true,
+      staticPriorityFeeWei: 2_000_000_000n,
+      ethPriceUsd: 2_500,
+      grossEdgeUsd: 500,
+      discountPct: 16,
+      useCoinbaseBribe: true,
+    },
+  };
+
+  observedEstimateValues.length = 0;
+  seenBatches = 0;
+  const dynPlan = await planFlashLoopOperatorTx(
+    makeBribeSimRpc(),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_flash_loop', params: loopParams },
+    dynBribeOpts,
+  );
+  assert.ok(BigInt(dynPlan.bribeWei) > 0n, '动态费应产出正的 coinbaseBribeWei');
+  assert.equal(observedEstimateValues.length, 1);
+  assert.equal(
+    BigInt(observedEstimateValues[0]!),
+    BigInt(dynPlan.bribeWei),
+    'eth_estimateGas 必须带入最终锁定 bribeWei 作为 msg.value 模拟，绝不估算后再回写',
+  );
+  assert.equal(dynPlan.tx.value, BigInt(dynPlan.bribeWei));
+
+  // 若链上金库对带非零 msg.value 的模拟回滚（如 maxBribeWei 不足），必须在签名前即拦截
+  observedEstimateValues.length = 0;
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeBribeSimRpc({ revertOnNonZeroValue: true }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_flash_loop', params: loopParams },
+      dynBribeOpts,
+    ),
+    /链上预模拟回滚/,
+  );
+  assert.equal(observedEstimateValues.length, 1);
+  assert.ok(BigInt(observedEstimateValues[0]!) > 0n);
+
+  // 非 coinbaseBribe 动态费（如 close_calm）仍保持单批 1-RTT 且 value=0
+  observedEstimateValues.length = 0;
+  seenBatches = 0;
+  const calmPlan = await planFlashLoopOperatorTx(
+    makeBribeSimRpc(),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_flash_loop', params: loopParams },
+    {
+      maxGasGwei: 80,
+      dynamicFee: {
+        urgency: 'close_calm',
+        dynamicEnabled: true,
+        staticPriorityFeeWei: 2_000_000_000n,
+        ethPriceUsd: 2_500,
+        useCoinbaseBribe: false,
+      },
+    },
+  );
+  assert.equal(seenBatches, 1);
+  assert.equal(observedEstimateValues[0], '0x0');
+  assert.equal(calmPlan.bribeWei, '0');
+  assert.equal(calmPlan.tx.value, 0n);
+
+  // 2) P3-3：private_tx 仅在 result === true 或非空字符串（含匹配 txHash）时判 accepted；null/false/空串/空对象判 unknown
+  const privTrue = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'private_tx',
+    builderEndpoints: ['https://rpc.titanbuilder.xyz'],
+    fetchImpl: async () => jsonResponse({ jsonrpc: '2.0', id: 1, result: true }),
+  });
+  assert.equal(privTrue.ok, true);
+  assert.equal(privTrue.acceptedCount, 1);
+  assert.equal(privTrue.results[0]?.accepted, true);
+  assert.equal(privTrue.results[0]?.disposition, 'accepted');
+
+  const privMismatch = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'private_tx',
+    builderEndpoints: ['https://rpc.titanbuilder.xyz'],
+    fetchImpl: async () => jsonResponse({ jsonrpc: '2.0', id: 1, result: '0x' + 'cd'.repeat(32) }),
+  });
+  assert.equal(privMismatch.ok, false);
+  assert.equal(privMismatch.acceptedCount, 0);
+  assert.equal(privMismatch.hasUnknownOutcome, true);
+  assert.equal(privMismatch.allDeterministicRejected, false);
+  assert.equal(privMismatch.results[0]?.disposition, 'unknown');
+
+  for (const unconfirmedResult of [null, false, '', '   ', {}, 0]) {
+    const res = await submitFlashLoopTransaction({
+      rawTx: SAMPLE_RAW_TX,
+      txHash: SAMPLE_TX_HASH,
+      targetBlockNumber: 26_572_200,
+      submitMode: 'private_tx',
+      builderEndpoints: ['https://rpc.titanbuilder.xyz'],
+      fetchImpl: async () => jsonResponse({ jsonrpc: '2.0', id: 1, result: unconfirmedResult }),
+    });
+    assert.equal(res.ok, false, `private_tx result=${JSON.stringify(unconfirmedResult)} 不得判 accepted`);
+    assert.equal(res.acceptedCount, 0);
+    assert.equal(res.hasUnknownOutcome, true);
+    assert.equal(res.allDeterministicRejected, false);
+    assert.equal(res.results[0]?.accepted, false);
+    assert.equal(res.results[0]?.disposition, 'unknown');
   }
 });

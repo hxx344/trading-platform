@@ -370,7 +370,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['direction'],
-          ['equityUsdc', 'amountRaw', 'repayShares', 'withdrawApy', 'routerPreference'],
+          ['equityUsdc', 'amountRaw', 'repayShares', 'withdrawApy', 'withdrawApyRaw', 'routerPreference'],
         );
         return ok(await fl.quotePreview(body, request.signal));
       }, 20_000),
@@ -424,7 +424,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['requestId', 'confirmWallet'],
-          ['expectedSessionId', 'positionId', 'closeAll', 'repayShares', 'withdrawApy', 'routerPreference', 'forceCloseShortOnly'],
+          ['expectedSessionId', 'positionId', 'closeAll', 'repayShares', 'withdrawApy', 'withdrawApyRaw', 'routerPreference', 'forceCloseShortOnly'],
         );
         return ok(await fl.manualDeLoop({
           requestId: requireRequestId(body.requestId),
@@ -434,6 +434,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           closeAll: body.closeAll,
           repayShares: body.repayShares,
           withdrawApy: body.withdrawApy,
+          withdrawApyRaw: body.withdrawApyRaw,
           routerPreference: body.routerPreference,
           forceCloseShortOnly: body.forceCloseShortOnly,
         }, sessionId));
@@ -466,12 +467,12 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['operatorPrivateKey', 'vaultAddress', 'expectedOwner', 'expectedCodeHash'],
-          ['marketId', 'flashbotsIdentityKey', 'rpcUrl', 'wsRpcUrl'],
+          ['marketId', 'flashbotsIdentityKey', 'rpcUrl', 'rpcUrls', 'wsRpcUrl', 'adapterAddress'],
         );
         return ok(await fl.setupWallet(body));
       }, 25_000),
       flRoute('POST', `${FL_BASE}/wallet/rpc`, async (fl, request) => {
-        const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'wsRpcUrl']);
+        const body = exactKeys(await request.readJson(), [], ['rpcUrl', 'rpcUrls', 'wsRpcUrl', 'adapterAddress']);
         return ok(await fl.updateWalletRpc(body));
       }, 25_000),
       flRoute('POST', `${FL_BASE}/wallet/reset`, async (fl, request) => {
@@ -486,7 +487,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
             'vaultAddress', 'guardConfig', 'marketParams', 'amount', 'router', 'allowed',
             'newOperator', 'repayShares', 'withdrawCollateral', 'withdrawCollateralApy',
             'minLoanOut', 'minUsdcOut', 'deadlineBlock', 'routerData',
-            'assets', 'shares', 'to', 'amountRaw',
+            'assets', 'shares', 'to', 'amountRaw', 'withdrawAll',
+            'expectedBudget', 'expectedBudgetRaw', 'newBudget', 'newBudgetRaw', 'delta', 'deltaRaw',
             'tokenAddress', 'amountWei', 'amountEth', 'newOwner',
           ],
         );

@@ -21,6 +21,12 @@ export const APYX_ALERT_KINDS = [
   'curve_usdc_low',
   'morpho_util_high',
   'source_stale',
+  'sub_source_stale',
+  'morpho_borrow_apy_high',
+  'morpho_oracle_deviation',
+  'strc_funding_extreme',
+  'apy_vault_rate_drawdown',
+  'apx_supply_spike',
 ] as const;
 
 export type ApyxAlertKind = typeof APYX_ALERT_KINDS[number];
@@ -51,6 +57,18 @@ export interface ApyxAlertConfig {
   morphoUtilMaxPct: number | null;
   /** 主网 ETH RPC 连续异常或快照持续过期 >= 5 分钟时告警。 */
   sourceStaleEnabled: boolean;
+  /** STRC / Morpho 子数据源连续异常或断源 >= 5 分钟时告警（Morpho 链上 IRM 正常供数时不因 GraphQL 降级误报）。 */
+  subSourceStaleEnabled: boolean;
+  /** Morpho 市场借款年化上限（%，如 40 表示 >= 40.0%，null 关闭）。 */
+  morphoBorrowApyMaxPct: number | null;
+  /** Morpho 预言机相对二级市场现货价偏离上限（%，绝对值如 5 表示 |偏离| >= 5.0%，null 关闭）。 */
+  morphoOracleDevMaxPct: number | null;
+  /** STRC 永续极端负资金费年化阈值（%，正数如 40 表示 <= -40.0%，null 关闭）。 */
+  strcNegFundingMaxPct: number | null;
+  /** apyUSD ERC-4626 金库净值汇率相对历史峰值回撤阈值（bps，如 1 表示回撤 >= 1 bps，null 关闭）。 */
+  apyVaultRateDrawdownBps: number | null;
+  /** apxUSD 总供应量相对基线异常增发阈值（%，如 10 表示增发 >= +10.0%，null 关闭）。 */
+  apxSupplySpikePct: number | null;
   /** 同规则重复触发最小冷却时间（分钟，1–1440）。 */
   cooldownMinutes: number;
   /** 百分比类规则退出告警区间的回差重武装幅度（百分点，0–20）。 */
@@ -123,6 +141,9 @@ export const APYX_ALERT_HISTORY_MAX = 100;
 export const APYX_DUMP_WINDOW_MS = 5 * 60_000;
 export const APYX_SOURCE_STALE_ALERT_MS = 5 * 60_000;
 export const APYX_TEST_ALERT_COOLDOWN_MS = 60_000;
+/** 除核心两池外，GraphQL 新发现的高 TVL Morpho 市场纳入利用率/利率/预言机偏离告警的最低存款规模（USD）。 */
+export const APYX_MORPHO_ALERT_MIN_TVL_USD = 500_000;
+const APX_SUPPLY_BASELINE_WINDOW_MS = 24 * 3_600_000;
 const MAX_REPORTED_TXS = 200;
 const MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL = 3;
 const MAX_MESSAGE_CHARS = 1_400;
@@ -131,6 +152,8 @@ const ETH_BLOCK_MS = 12_000;
 export const CURVE_LOG_OVERLAP_BLOCKS = 2;
 const META_LAST_CR_ROUND = 'meta:last_cr_round';
 const META_SWAP_CURSOR = 'meta:swap_cursor';
+const META_VAULT_RATE_PEAK = 'meta:vault_rate_peak';
+const META_APX_SUPPLY_BASELINE = 'meta:apx_supply_baseline';
 
 export const APYX_ALERT_BOUNDS = {
   dumpTxApxUsd: { min: 1_000, max: 50_000_000, digits: 0, label: '单笔大额砸盘阈值（apxUSD）' },
@@ -142,7 +165,12 @@ export const APYX_ALERT_BOUNDS = {
   crRoundDropPct: { min: 0.1, max: 30, digits: 2, label: '官方 CR 单轮骤降阈值（%）' },
   apyVaultDiscountPct: { min: 0.5, max: 50, digits: 2, label: 'apyUSD 金库折价阈值（%）' },
   curveUsdcShareMinPct: { min: 1, max: 45, digits: 2, label: 'Curve 池 USDC 占比下限（%）' },
-  morphoUtilMaxPct: { min: 50, max: 100, digits: 2, label: 'Morpho 核心池利用率上限（%）' },
+  morphoUtilMaxPct: { min: 50, max: 100, digits: 2, label: 'Morpho 市场利用率上限（%）' },
+  morphoBorrowApyMaxPct: { min: 5, max: 500, digits: 2, label: 'Morpho 借款年化上限（%）' },
+  morphoOracleDevMaxPct: { min: 0.5, max: 50, digits: 2, label: 'Morpho 预言机偏离上限（%）' },
+  strcNegFundingMaxPct: { min: 5, max: 500, digits: 2, label: 'STRC 极端负资金费年化阈值（%）' },
+  apyVaultRateDrawdownBps: { min: 0.5, max: 5_000, digits: 2, label: 'apyUSD 金库净值回撤阈值（bps）' },
+  apxSupplySpikePct: { min: 1, max: 200, digits: 2, label: 'apxUSD 异常增发阈值（%）' },
   cooldownMinutes: { min: 1, max: 1_440, digits: 0, label: '同规则冷却时间（分钟）' },
   hysteresisPct: { min: 0, max: 20, digits: 2, label: '回差重武装幅度（百分点）' },
 } as const;
@@ -160,6 +188,12 @@ export const DEFAULT_APYX_ALERT_CONFIG: ApyxAlertConfig = {
   curveUsdcShareMinPct: 15,
   morphoUtilMaxPct: 95,
   sourceStaleEnabled: true,
+  subSourceStaleEnabled: true,
+  morphoBorrowApyMaxPct: 40,
+  morphoOracleDevMaxPct: 5,
+  strcNegFundingMaxPct: 40,
+  apyVaultRateDrawdownBps: 1,
+  apxSupplySpikePct: 10,
   cooldownMinutes: 30,
   hysteresisPct: 0.5,
   notifyRecovery: true,
@@ -199,28 +233,44 @@ function requiredBounded(
 }
 
 export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
-  const input = exactKeys(raw, [
-    'enabled',
-    'dumpTxApxUsd',
-    'dump5mApxUsd',
-    'liveCrDiscountPct',
-    'liveCrPremiumPct',
-    'cappedCrDiscountPct',
-    'cappedCrFloor',
-    'crRoundDropPct',
-    'apyVaultDiscountPct',
-    'curveUsdcShareMinPct',
-    'morphoUtilMaxPct',
-    'sourceStaleEnabled',
-    'cooldownMinutes',
-    'hysteresisPct',
-    'notifyRecovery',
-  ]);
+  const input = exactKeys(
+    raw,
+    [
+      'enabled',
+      'dumpTxApxUsd',
+      'dump5mApxUsd',
+      'liveCrDiscountPct',
+      'liveCrPremiumPct',
+      'cappedCrDiscountPct',
+      'cappedCrFloor',
+      'crRoundDropPct',
+      'apyVaultDiscountPct',
+      'curveUsdcShareMinPct',
+      'morphoUtilMaxPct',
+      'sourceStaleEnabled',
+      'cooldownMinutes',
+      'hysteresisPct',
+      'notifyRecovery',
+    ],
+    [
+      // 6 类新增前兆告警在输入端允许省略并回落默认值，保证旧版 apyx.sqlite 配置与旧前端载荷 100% 无损兼容；
+      // 一旦提供则严格按边界校验，未知键一律拒绝。
+      'subSourceStaleEnabled',
+      'morphoBorrowApyMaxPct',
+      'morphoOracleDevMaxPct',
+      'strcNegFundingMaxPct',
+      'apyVaultRateDrawdownBps',
+      'apxSupplySpikePct',
+    ],
+  );
   if (typeof input.enabled !== 'boolean') {
     throw new ContractError(400, 'invalid_value', 'enabled 须为 true 或 false');
   }
   if (typeof input.sourceStaleEnabled !== 'boolean') {
     throw new ContractError(400, 'invalid_value', 'sourceStaleEnabled 须为 true 或 false');
+  }
+  if (input.subSourceStaleEnabled !== undefined && typeof input.subSourceStaleEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'subSourceStaleEnabled 须为 true 或 false');
   }
   if (typeof input.notifyRecovery !== 'boolean') {
     throw new ContractError(400, 'invalid_value', 'notifyRecovery 须为 true 或 false');
@@ -230,6 +280,12 @@ export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
   if (dumpTxApxUsd !== null && dump5mApxUsd !== null && dump5mApxUsd < dumpTxApxUsd) {
     throw new ContractError(400, 'invalid_value', '5 分钟累计砸盘阈值不能小于单笔大额砸盘阈值');
   }
+  const optionalNullableBounded = (
+    value: unknown,
+    spec: { min: number; max: number; digits: number; label: string },
+    fallback: number | null,
+  ): number | null => (value === undefined ? fallback : nullableBounded(value, spec));
+
   return {
     enabled: input.enabled,
     dumpTxApxUsd,
@@ -243,6 +299,34 @@ export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
     curveUsdcShareMinPct: nullableBounded(input.curveUsdcShareMinPct, APYX_ALERT_BOUNDS.curveUsdcShareMinPct),
     morphoUtilMaxPct: nullableBounded(input.morphoUtilMaxPct, APYX_ALERT_BOUNDS.morphoUtilMaxPct),
     sourceStaleEnabled: input.sourceStaleEnabled,
+    subSourceStaleEnabled: input.subSourceStaleEnabled === undefined
+      ? DEFAULT_APYX_ALERT_CONFIG.subSourceStaleEnabled
+      : input.subSourceStaleEnabled,
+    morphoBorrowApyMaxPct: optionalNullableBounded(
+      input.morphoBorrowApyMaxPct,
+      APYX_ALERT_BOUNDS.morphoBorrowApyMaxPct,
+      DEFAULT_APYX_ALERT_CONFIG.morphoBorrowApyMaxPct,
+    ),
+    morphoOracleDevMaxPct: optionalNullableBounded(
+      input.morphoOracleDevMaxPct,
+      APYX_ALERT_BOUNDS.morphoOracleDevMaxPct,
+      DEFAULT_APYX_ALERT_CONFIG.morphoOracleDevMaxPct,
+    ),
+    strcNegFundingMaxPct: optionalNullableBounded(
+      input.strcNegFundingMaxPct,
+      APYX_ALERT_BOUNDS.strcNegFundingMaxPct,
+      DEFAULT_APYX_ALERT_CONFIG.strcNegFundingMaxPct,
+    ),
+    apyVaultRateDrawdownBps: optionalNullableBounded(
+      input.apyVaultRateDrawdownBps,
+      APYX_ALERT_BOUNDS.apyVaultRateDrawdownBps,
+      DEFAULT_APYX_ALERT_CONFIG.apyVaultRateDrawdownBps,
+    ),
+    apxSupplySpikePct: optionalNullableBounded(
+      input.apxSupplySpikePct,
+      APYX_ALERT_BOUNDS.apxSupplySpikePct,
+      DEFAULT_APYX_ALERT_CONFIG.apxSupplySpikePct,
+    ),
     cooldownMinutes: requiredBounded(input.cooldownMinutes, APYX_ALERT_BOUNDS.cooldownMinutes, true),
     hysteresisPct: requiredBounded(input.hysteresisPct, APYX_ALERT_BOUNDS.hysteresisPct),
     notifyRecovery: input.notifyRecovery,
@@ -262,6 +346,12 @@ export function countActiveApyxAlertRules(config: ApyxAlertConfig): number {
   if (config.curveUsdcShareMinPct !== null) count++;
   if (config.morphoUtilMaxPct !== null) count++;
   if (config.sourceStaleEnabled) count++;
+  if (config.subSourceStaleEnabled) count++;
+  if (config.morphoBorrowApyMaxPct !== null) count++;
+  if (config.morphoOracleDevMaxPct !== null) count++;
+  if (config.strcNegFundingMaxPct !== null) count++;
+  if (config.apyVaultRateDrawdownBps !== null) count++;
+  if (config.apxSupplySpikePct !== null) count++;
   return count;
 }
 
@@ -352,6 +442,16 @@ interface LastCrRoundMeta {
   updatedAt: number | null;
 }
 
+interface VaultRatePeakMeta {
+  peak: number;
+  observedAt: number;
+}
+
+interface ApxSupplyBaselineMeta {
+  supply: number;
+  at: number;
+}
+
 interface WindowDumpEntry {
   txHash: string;
   at: number;
@@ -387,6 +487,30 @@ function parseLastCrRoundMeta(raw: string | null): LastCrRoundMeta | null {
     }
     const updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null;
     return { roundId: parsed.roundId, cr: parsed.cr, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function parseVaultRatePeakMeta(raw: string | null): VaultRatePeakMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { peak?: unknown; observedAt?: unknown };
+    if (typeof parsed.peak !== 'number' || !Number.isFinite(parsed.peak) || parsed.peak <= 0) return null;
+    const observedAt = typeof parsed.observedAt === 'number' && Number.isFinite(parsed.observedAt) ? parsed.observedAt : 0;
+    return { peak: parsed.peak, observedAt };
+  } catch {
+    return null;
+  }
+}
+
+function parseApxSupplyBaselineMeta(raw: string | null): ApxSupplyBaselineMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { supply?: unknown; at?: unknown };
+    if (typeof parsed.supply !== 'number' || !Number.isFinite(parsed.supply) || parsed.supply <= 0) return null;
+    if (typeof parsed.at !== 'number' || !Number.isFinite(parsed.at) || parsed.at <= 0) return null;
+    return { supply: parsed.supply, at: parsed.at };
   } catch {
     return null;
   }
@@ -438,6 +562,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   let swapCursor: SwapCursorMeta = parseSwapCursorMeta(ruleStates.get(META_SWAP_CURSOR)?.meta ?? null);
   let reportedTxSet = new Set<string>(swapCursor.reportedTxs);
   let lastCrRound: LastCrRoundMeta | null = parseLastCrRoundMeta(ruleStates.get(META_LAST_CR_ROUND)?.meta ?? null);
+  let vaultRatePeakMeta: VaultRatePeakMeta | null = parseVaultRatePeakMeta(ruleStates.get(META_VAULT_RATE_PEAK)?.meta ?? null);
+  let apxSupplyBaselineMeta: ApxSupplyBaselineMeta | null = parseApxSupplyBaselineMeta(ruleStates.get(META_APX_SUPPLY_BASELINE)?.meta ?? null);
 
   let windowEntries: WindowDumpEntry[] = [];
   let windowTxSet = new Set<string>();
@@ -448,6 +574,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   let swapScanTruncated = false;
 
   let rpcProblemSince: number | null = null;
+  let strcProblemSince: number | null = null;
+  let morphoProblemSince: number | null = null;
   let lastTestAt = 0;
 
   function persistState(state: ApyxAlertRuleState): void {
@@ -484,6 +612,38 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       meta: JSON.stringify(next),
       updatedAt: at,
     });
+  }
+
+  function persistVaultRatePeak(next: VaultRatePeakMeta, at: number): void {
+    vaultRatePeakMeta = next;
+    persistState({
+      ruleKey: META_VAULT_RATE_PEAK,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: next.peak,
+      meta: JSON.stringify(next),
+      updatedAt: at,
+    });
+  }
+
+  function persistApxSupplyBaseline(next: ApxSupplyBaselineMeta, at: number): void {
+    apxSupplyBaselineMeta = next;
+    persistState({
+      ruleKey: META_APX_SUPPLY_BASELINE,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: next.supply,
+      meta: JSON.stringify(next),
+      updatedAt: at,
+    });
+  }
+
+  function rearmPrefix(prefix: string, at: number): void {
+    for (const [key, state] of ruleStates.entries()) {
+      if (key.startsWith(prefix) && !state.armed) {
+        persistState({ ...state, armed: true, updatedAt: at });
+      }
+    }
   }
 
   function dispatch(row: Omit<ApyxAlertHistoryRow, 'id' | 'delivered'>): ApyxAlertHistoryRow {
@@ -799,7 +959,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       const cfg = configRecord.config;
       const rpcFresh = snapshot.sources.rpc.ok && !snapshot.stale;
 
-      // 无论总开关是否开启，有新鲜官方 CR 轮次时始终维护上一轮基线，防止开关重开瞬间误报陈旧跨天轮次
+      // 无论总开关是否开启，有新鲜官方 CR / 金库净值 / 供应量时始终维护基线，防止开关重开瞬间误报或失忆
       const crVal = snapshot.protocol.cappedCr;
       const crRoundId = snapshot.protocol.cappedCrRoundId;
       let crRoundChanged: { prev: LastCrRoundMeta; curr: LastCrRoundMeta } | null = null;
@@ -817,6 +977,57 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           if (isNewer) {
             crRoundChanged = { prev: lastCrRound, curr: currMeta };
             persistLastCrRound(currMeta, at);
+          }
+        }
+      }
+
+      const vaultRate = snapshot.protocol.apyVaultRate;
+      const snapPeak = typeof snapshot.protocol.apyVaultRatePeak === 'number' && Number.isFinite(snapshot.protocol.apyVaultRatePeak) && snapshot.protocol.apyVaultRatePeak > 0
+        ? snapshot.protocol.apyVaultRatePeak
+        : null;
+      if (rpcFresh && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
+        const candidatePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, snapPeak ?? 0, vaultRate);
+        if (candidatePeak > (vaultRatePeakMeta?.peak ?? 0)) {
+          persistVaultRatePeak({ peak: candidatePeak, observedAt: at }, at);
+        }
+      } else if (snapPeak !== null && snapPeak > (vaultRatePeakMeta?.peak ?? 0)) {
+        persistVaultRatePeak({ peak: snapPeak, observedAt: at }, at);
+      }
+
+      const apxSupply = snapshot.protocol.apxTotalSupply;
+      const snapSupplyBaseline = typeof snapshot.protocol.apxSupplyBaseline === 'number'
+        && Number.isFinite(snapshot.protocol.apxSupplyBaseline)
+        && snapshot.protocol.apxSupplyBaseline > 0
+        ? snapshot.protocol.apxSupplyBaseline
+        : null;
+      const snapSupplyBaselineAt = typeof snapshot.protocol.apxSupplyBaselineAt === 'number'
+        && Number.isFinite(snapshot.protocol.apxSupplyBaselineAt)
+        && snapshot.protocol.apxSupplyBaselineAt > 0
+        ? snapshot.protocol.apxSupplyBaselineAt
+        : null;
+      if (rpcFresh && apxSupply !== null && Number.isFinite(apxSupply) && apxSupply > 0) {
+        if (!apxSupplyBaselineMeta) {
+          persistApxSupplyBaseline(
+            snapSupplyBaseline !== null && snapSupplyBaselineAt !== null
+              ? { supply: snapSupplyBaseline, at: snapSupplyBaselineAt }
+              : { supply: apxSupply, at },
+            at,
+          );
+        } else if (
+          snapSupplyBaseline !== null
+          && snapSupplyBaselineAt !== null
+          && snapSupplyBaselineAt > apxSupplyBaselineMeta.at
+          && snapSupplyBaselineAt - apxSupplyBaselineMeta.at >= 3_600_000
+        ) {
+          // 同步 feed.ts 24h 滚动基线落盘（按小时节流写库），确保连续运行 >24h 重启后不退回过期首日基线
+          persistApxSupplyBaseline({ supply: snapSupplyBaseline, at: snapSupplyBaselineAt }, at);
+        } else if (
+          snapSupplyBaseline === null
+          && at - apxSupplyBaselineMeta.at >= APX_SUPPLY_BASELINE_WINDOW_MS
+        ) {
+          const pct = ((apxSupply - apxSupplyBaselineMeta.supply) / apxSupplyBaselineMeta.supply) * 100;
+          if (pct < (cfg.apxSupplySpikePct ?? DEFAULT_APYX_ALERT_CONFIG.apxSupplySpikePct ?? 10)) {
+            persistApxSupplyBaseline({ supply: apxSupply, at }, at);
           }
         }
       }
@@ -872,12 +1083,109 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         rpcProblemSince = null;
       }
 
+      const strcFresh = snapshot.sources.strc.ok && snapshot.strc.markPrice !== null;
+      const morphoFresh = snapshot.sources.morpho.ok && snapshot.morpho.markets.length > 0;
+
+      // 12. P2 前兆告警(1)：STRC / Morpho 子数据源持续异常或断源 >= 5 分钟（独立于主 RPC 评估）
+      if (cfg.subSourceStaleEnabled) {
+        const staleMin = Math.round(APYX_SOURCE_STALE_ALERT_MS / 60_000);
+        if (!strcFresh) {
+          if (strcProblemSince === null) strcProblemSince = at;
+          const outageMs = at - strcProblemSince;
+          evaluateStateRule({
+            ruleKey: 'sub_source_stale:strc',
+            kind: 'sub_source_stale',
+            severity: outageMs >= APYX_SOURCE_STALE_ALERT_MS * 3 ? 'critical' : 'warning',
+            triggered: outageMs >= APYX_SOURCE_STALE_ALERT_MS,
+            rearm: false,
+            value: roundDigits(outageMs / 60_000, 1),
+            threshold: staleMin,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · STRC 永续断源】STRC 永续行情已连续异常/断源 ${(outageMs / 60_000).toFixed(1)} 分钟（原因：${snapshot.sources.strc.error ?? '无有效报价'}），期间实时理论 CR 折算与对冲参考暂停（${formatAlertTimeBj(at)}）`,
+          });
+        } else {
+          strcProblemSince = null;
+          evaluateStateRule({
+            ruleKey: 'sub_source_stale:strc',
+            kind: 'sub_source_stale',
+            severity: 'info',
+            triggered: false,
+            rearm: true,
+            value: 0,
+            threshold: staleMin,
+            cooldownMs,
+            at,
+            message: '',
+            recoveryMessage: `【Apyx 监控 · STRC 永续源已恢复】STRC 行情恢复正常（${snapshot.strc.primaryVenue ?? snapshot.strc.source} · ${fmtPrice(snapshot.strc.markPrice, 2)}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+
+        if (!morphoFresh) {
+          if (morphoProblemSince === null) morphoProblemSince = at;
+          const outageMs = at - morphoProblemSince;
+          evaluateStateRule({
+            ruleKey: 'sub_source_stale:morpho',
+            kind: 'sub_source_stale',
+            severity: outageMs >= APYX_SOURCE_STALE_ALERT_MS * 3 ? 'critical' : 'warning',
+            triggered: outageMs >= APYX_SOURCE_STALE_ALERT_MS,
+            rearm: false,
+            value: roundDigits(outageMs / 60_000, 1),
+            threshold: staleMin,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · Morpho 数据断源】Morpho 借贷市场数据已连续异常/为空 ${(outageMs / 60_000).toFixed(1)} 分钟（原因：${snapshot.sources.morpho.error ?? '无可用市场'}），请检查主网 RPC 与 Morpho 采集（${formatAlertTimeBj(at)}）`,
+          });
+        } else {
+          morphoProblemSince = null;
+          evaluateStateRule({
+            ruleKey: 'sub_source_stale:morpho',
+            kind: 'sub_source_stale',
+            severity: 'info',
+            triggered: false,
+            rearm: true,
+            value: 0,
+            threshold: staleMin,
+            cooldownMs,
+            at,
+            message: '',
+            recoveryMessage: `【Apyx 监控 · Morpho 数据源已恢复】Morpho 市场数据恢复正常（当前 ${snapshot.morpho.markets.length} 池，${snapshot.sources.morpho.detail ?? '正常'}）｜${ctx}（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      } else {
+        strcProblemSince = null;
+        morphoProblemSince = null;
+      }
+
+      // 13. P2 前兆告警(4)：STRC 永续极端负资金费率（独立于主 ETH RPC，仅要求 STRC 源新鲜）
+      if (
+        cfg.strcNegFundingMaxPct !== null
+        && strcFresh
+        && snapshot.strc.fundingAnnualized !== null
+        && Number.isFinite(snapshot.strc.fundingAnnualized)
+      ) {
+        const negFundingPct = roundDigits(-snapshot.strc.fundingAnnualized * 100, 2);
+        const rearmAt = Math.max(0, roundDigits(cfg.strcNegFundingMaxPct - h, 2));
+        evaluateStateRule({
+          ruleKey: 'strc_funding_extreme',
+          kind: 'strc_funding_extreme',
+          severity: negFundingPct >= Math.max(cfg.strcNegFundingMaxPct * 1.5, 80) ? 'critical' : 'warning',
+          triggered: negFundingPct >= cfg.strcNegFundingMaxPct,
+          rearm: negFundingPct <= rearmAt && negFundingPct < cfg.strcNegFundingMaxPct,
+          value: negFundingPct,
+          threshold: cfg.strcNegFundingMaxPct,
+          cooldownMs,
+          at,
+          message: `【Apyx 监控 · STRC 极端负资金费】STRC 永续年化资金费率降至 ${(-negFundingPct).toFixed(2)}%（空头付费 ≥ ${cfg.strcNegFundingMaxPct}%，主场所 ${snapshot.strc.primaryVenue ?? snapshot.strc.source} · 标记价 ${fmtPrice(snapshot.strc.markPrice, 2)}），请评估对冲持仓 Carry 损耗（${formatAlertTimeBj(at)}）`,
+          recoveryMessage: `【Apyx 监控 · 恢复】STRC 永续年化资金费率已缓和至 ${fmtSignedPct(snapshot.strc.fundingAnnualized * 100)}（恢复线负费 ≤ ${rearmAt}%）（${formatAlertTimeBj(at)}）`,
+        });
+      }
+
       // 后续链上与价差规则均要求 ETH RPC 快照新鲜，严防过期缓存误报（D2/L049）
       if (!rpcFresh) return;
 
       const apxPoolVerified = snapshot.curves.apxUsdc.coinsVerified;
       const apyPoolVerified = snapshot.curves.apyApx.coinsVerified;
-      const strcFresh = snapshot.sources.strc.ok && snapshot.strc.markPrice !== null;
 
       // 3 & 4. apxUSD 偏离全天候实时理论 CR（折价 / 溢价双独立阈值）
       const liveDiff = snapshot.ratios.apxToEstimatedCrDiscountPct;
@@ -1016,27 +1324,149 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         });
       }
 
-      // 10. Morpho 核心池高利用率（按 marketId 独立追踪）
-      if (cfg.morphoUtilMaxPct !== null && snapshot.sources.morpho.ok) {
-        const rearmUtil = Math.max(0, roundDigits(cfg.morphoUtilMaxPct - h, 2));
-        for (const market of snapshot.morpho.markets) {
-          const coreLabel = CORE_MORPHO_MAP.get(market.marketId.toLowerCase());
-          if (!coreLabel || market.utilization === null || !Number.isFinite(market.utilization)) continue;
-          const utilPct = roundDigits(market.utilization * 100, 2);
-          const borrowApyText = market.borrowApy !== null ? `，借款年化 ${(market.borrowApy * 100).toFixed(2)}%` : '';
-          const liqText = market.liquidityAssets !== null ? `，可借余 ${fmtAmount(market.liquidityAssets)} ${market.loanSymbol}` : '';
+      // 10 & 14 & 15. Morpho 市场风险前兆告警（覆盖核心两池 + GraphQL 发现的高 TVL 市场，按 marketId 独立追踪）
+      if (snapshot.sources.morpho.ok) {
+        const monitoredMarkets = snapshot.morpho.markets.filter(market => {
+          const id = market.marketId.toLowerCase();
+          return CORE_MORPHO_MAP.has(id) || (market.supplyUsd !== null && market.supplyUsd >= APYX_MORPHO_ALERT_MIN_TVL_USD);
+        });
+
+        // 10. Morpho 高利用率
+        if (cfg.morphoUtilMaxPct !== null) {
+          const rearmUtil = Math.max(0, roundDigits(cfg.morphoUtilMaxPct - h, 2));
+          for (const market of monitoredMarkets) {
+            if (market.utilization === null || !Number.isFinite(market.utilization)) continue;
+            const id = market.marketId.toLowerCase();
+            const label = CORE_MORPHO_MAP.get(id) ?? market.label;
+            const utilPct = roundDigits(market.utilization * 100, 2);
+            const borrowApyText = market.borrowApy !== null ? `，借款年化 ${(market.borrowApy * 100).toFixed(2)}%` : '';
+            const liqText = market.liquidityAssets !== null ? `，可借余 ${fmtAmount(market.liquidityAssets)} ${market.loanSymbol}` : '';
+            evaluateStateRule({
+              ruleKey: `morpho_util_high:${id}`,
+              kind: 'morpho_util_high',
+              severity: utilPct >= 98 ? 'critical' : 'warning',
+              triggered: utilPct >= cfg.morphoUtilMaxPct,
+              rearm: utilPct <= rearmUtil && utilPct < cfg.morphoUtilMaxPct,
+              value: utilPct,
+              threshold: cfg.morphoUtilMaxPct,
+              cooldownMs,
+              at,
+              message: `【Apyx 监控 · Morpho 高利用率】${label} 利用率升至 ${utilPct.toFixed(2)}%（≥ 阈值 ${cfg.morphoUtilMaxPct}%）${borrowApyText}${liqText}（${formatAlertTimeBj(at)}）`,
+              recoveryMessage: `【Apyx 监控 · 恢复】Morpho ${label} 利用率已回落至 ${utilPct.toFixed(2)}%（恢复线 ≤ ${rearmUtil}%）${liqText}（${formatAlertTimeBj(at)}）`,
+            });
+          }
+        }
+
+        // 14. P2 前兆告警(2)：Morpho 借款利率 borrowApy 偏高
+        if (cfg.morphoBorrowApyMaxPct !== null) {
+          const rearmApy = Math.max(0, roundDigits(cfg.morphoBorrowApyMaxPct - h, 2));
+          for (const market of monitoredMarkets) {
+            if (market.borrowApy === null || !Number.isFinite(market.borrowApy)) continue;
+            const id = market.marketId.toLowerCase();
+            const label = CORE_MORPHO_MAP.get(id) ?? market.label;
+            const apyPct = roundDigits(market.borrowApy * 100, 2);
+            const utilText = market.utilization !== null ? `，利用率 ${(market.utilization * 100).toFixed(2)}%` : '';
+            const srcText = market.borrowApySource === 'onchain_irm' ? '链上 IRM' : (market.source === 'graphql' ? 'GraphQL' : '链上');
+            evaluateStateRule({
+              ruleKey: `morpho_borrow_apy_high:${id}`,
+              kind: 'morpho_borrow_apy_high',
+              severity: apyPct >= Math.max(cfg.morphoBorrowApyMaxPct * 1.5, 80) ? 'critical' : 'warning',
+              triggered: apyPct >= cfg.morphoBorrowApyMaxPct,
+              rearm: apyPct <= rearmApy && apyPct < cfg.morphoBorrowApyMaxPct,
+              value: apyPct,
+              threshold: cfg.morphoBorrowApyMaxPct,
+              cooldownMs,
+              at,
+              message: `【Apyx 监控 · Morpho 高借款利率】${label} 借款年化升至 ${apyPct.toFixed(2)}%（≥ 阈值 ${cfg.morphoBorrowApyMaxPct}%，来源 ${srcText}${utilText}），请注意循环贷负 Carry 磨损（${formatAlertTimeBj(at)}）`,
+              recoveryMessage: `【Apyx 监控 · 恢复】Morpho ${label} 借款年化已回落至 ${apyPct.toFixed(2)}%（恢复线 ≤ ${rearmApy}%${utilText}）（${formatAlertTimeBj(at)}）`,
+            });
+          }
+        }
+
+        // 15. P2 前兆告警(3)：Morpho 预言机相对二级市场现货偏离
+        if (cfg.morphoOracleDevMaxPct !== null) {
+          const rearmDev = Math.max(0, roundDigits(cfg.morphoOracleDevMaxPct - h, 2));
+          for (const market of monitoredMarkets) {
+            if (market.oraclePrice === null || market.oracleVsSpotPct === null || !Number.isFinite(market.oracleVsSpotPct)) continue;
+            const colSym = market.collateralSymbol.toUpperCase();
+            const loanSym = market.loanSymbol.toUpperCase();
+            const needsApxPool = loanSym === 'USDC' || colSym === 'APXUSD';
+            const needsApyPool = colSym === 'APYUSD';
+            if ((needsApxPool && !apxPoolVerified) || (needsApyPool && !apyPoolVerified)) continue;
+            const id = market.marketId.toLowerCase();
+            const label = CORE_MORPHO_MAP.get(id) ?? market.label;
+            const absDev = roundDigits(Math.abs(market.oracleVsSpotPct), 2);
+            const dirText = market.oracleVsSpotPct >= 0 ? '高于现货' : '低于现货';
+            evaluateStateRule({
+              ruleKey: `morpho_oracle_deviation:${id}`,
+              kind: 'morpho_oracle_deviation',
+              severity: absDev >= cfg.morphoOracleDevMaxPct * 2 ? 'critical' : 'warning',
+              triggered: absDev >= cfg.morphoOracleDevMaxPct,
+              rearm: absDev <= rearmDev && absDev < cfg.morphoOracleDevMaxPct,
+              value: absDev,
+              threshold: cfg.morphoOracleDevMaxPct,
+              cooldownMs,
+              at,
+              message: `【Apyx 监控 · Morpho 预言机偏离】${label} 预言机价 ${fmtRatio(market.oraclePrice, 5)} 相对现货偏离 ${fmtSignedPct(market.oracleVsSpotPct)}（${dirText}，阈值 ≥ ${cfg.morphoOracleDevMaxPct}%）｜${ctx}（${formatAlertTimeBj(at)}）`,
+              recoveryMessage: `【Apyx 监控 · 恢复】Morpho ${label} 预言机相对现货偏离已收窄至 ${fmtSignedPct(market.oracleVsSpotPct)}（恢复线 ≤ ${rearmDev}%）（${formatAlertTimeBj(at)}）`,
+            });
+          }
+        }
+      }
+
+      // 16. P2 前兆告警(5)：apyVaultRate（ERC-4626 金库净值汇率）相对历史峰值异常回撤
+      if (cfg.apyVaultRateDrawdownBps !== null && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
+        const effectivePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, snapPeak ?? 0);
+        const computedBps = effectivePeak > 0
+          ? roundDigits(Math.max(0, (effectivePeak - vaultRate) / effectivePeak) * 10_000, 2)
+          : null;
+        const drawdownBps = typeof snapshot.protocol.apyVaultRateDrawdownBps === 'number' && Number.isFinite(snapshot.protocol.apyVaultRateDrawdownBps)
+          ? roundDigits(Math.max(0, snapshot.protocol.apyVaultRateDrawdownBps), 2)
+          : computedBps;
+        if (drawdownBps !== null) {
+          const rearmBps = Math.max(0, roundDigits(Math.min(cfg.apyVaultRateDrawdownBps * 0.5, cfg.apyVaultRateDrawdownBps - 0.1), 2));
           evaluateStateRule({
-            ruleKey: `morpho_util_high:${market.marketId.toLowerCase()}`,
-            kind: 'morpho_util_high',
-            severity: utilPct >= 98 ? 'critical' : 'warning',
-            triggered: utilPct >= cfg.morphoUtilMaxPct,
-            rearm: utilPct <= rearmUtil && utilPct < cfg.morphoUtilMaxPct,
-            value: utilPct,
-            threshold: cfg.morphoUtilMaxPct,
+            ruleKey: 'apy_vault_rate_drawdown',
+            kind: 'apy_vault_rate_drawdown',
+            severity: 'critical',
+            triggered: drawdownBps >= cfg.apyVaultRateDrawdownBps,
+            rearm: drawdownBps <= rearmBps && drawdownBps < cfg.apyVaultRateDrawdownBps,
+            value: drawdownBps,
+            threshold: cfg.apyVaultRateDrawdownBps,
             cooldownMs,
             at,
-            message: `【Apyx 监控 · Morpho 高利用率】${coreLabel} 利用率升至 ${utilPct.toFixed(2)}%（≥ 阈值 ${cfg.morphoUtilMaxPct}%）${borrowApyText}${liqText}（${formatAlertTimeBj(at)}）`,
-            recoveryMessage: `【Apyx 监控 · 恢复】Morpho ${coreLabel} 利用率已回落至 ${utilPct.toFixed(2)}%（恢复线 ≤ ${rearmUtil}%）${liqText}（${formatAlertTimeBj(at)}）`,
+            message: `【Apyx 监控 · apyUSD 金库净值异常回撤】ERC-4626 convertToAssets(1e18) 由峰值 ${fmtRatio(effectivePeak > 0 ? effectivePeak : null, 6)} 回落至 ${fmtRatio(vaultRate, 6)}（回撤 ${drawdownBps.toFixed(2)} bps ≥ 阈值 ${cfg.apyVaultRateDrawdownBps} bps），存在协议坏账/脱锚风险，请立即核查（${formatAlertTimeBj(at)}）`,
+            recoveryMessage: `【Apyx 监控 · 恢复】apyUSD 金库净值汇率已回升至 ${fmtRatio(vaultRate, 6)}（相对峰值回撤 ${drawdownBps.toFixed(2)} bps ≤ ${rearmBps} bps）（${formatAlertTimeBj(at)}）`,
+          });
+        }
+      }
+
+      // 17. P2 前兆告警(6)：apxTotalSupply 相对基线异常增发
+      if (cfg.apxSupplySpikePct !== null && apxSupply !== null && Number.isFinite(apxSupply) && apxSupply > 0) {
+        const baselineSupply = typeof snapshot.protocol.apxSupplyBaseline === 'number'
+          && Number.isFinite(snapshot.protocol.apxSupplyBaseline)
+          && snapshot.protocol.apxSupplyBaseline > 0
+          ? snapshot.protocol.apxSupplyBaseline
+          : (apxSupplyBaselineMeta?.supply ?? null);
+        const supplyChangePct = typeof snapshot.protocol.apxSupplyChangePct === 'number' && Number.isFinite(snapshot.protocol.apxSupplyChangePct)
+          ? roundDigits(snapshot.protocol.apxSupplyChangePct, 2)
+          : (baselineSupply !== null && baselineSupply > 0
+            ? roundDigits(((apxSupply - baselineSupply) / baselineSupply) * 100, 2)
+            : null);
+        if (supplyChangePct !== null) {
+          const rearmSpike = Math.max(0, roundDigits(cfg.apxSupplySpikePct - h, 2));
+          evaluateStateRule({
+            ruleKey: 'apx_supply_spike',
+            kind: 'apx_supply_spike',
+            severity: supplyChangePct >= cfg.apxSupplySpikePct * 2 ? 'critical' : 'warning',
+            triggered: supplyChangePct >= cfg.apxSupplySpikePct,
+            rearm: supplyChangePct <= rearmSpike && supplyChangePct < cfg.apxSupplySpikePct,
+            value: supplyChangePct,
+            threshold: cfg.apxSupplySpikePct,
+            cooldownMs,
+            at,
+            message: `【Apyx 监控 · apxUSD 异常增发】apxUSD 总供应量由基线 ${fmtAmount(baselineSupply)} 增至 ${fmtAmount(apxSupply)}（${fmtSignedPct(supplyChangePct)} ≥ 阈值 +${cfg.apxSupplySpikePct}%），请警惕非正常铸币风险｜${ctx}（${formatAlertTimeBj(at)}）`,
+            recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 总供应量增幅已回落至 ${fmtSignedPct(supplyChangePct)}（恢复线 ≤ +${rearmSpike}%，当前 ${fmtAmount(apxSupply)}）（${formatAlertTimeBj(at)}）`,
           });
         }
       }
@@ -1096,11 +1526,19 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       if (prev.cappedCrFloor !== next.cappedCrFloor) rearmKey('cr_floor', at);
       if (prev.apyVaultDiscountPct !== next.apyVaultDiscountPct) rearmKey('apy_vault_discount', at);
       if (prev.curveUsdcShareMinPct !== next.curveUsdcShareMinPct) rearmKey('curve_usdc_low', at);
-      if (prev.morphoUtilMaxPct !== next.morphoUtilMaxPct) {
-        for (const m of MORPHO_CORE_MARKETS) rearmKey(`morpho_util_high:${m.marketId.toLowerCase()}`, at);
-      }
+      if (prev.morphoUtilMaxPct !== next.morphoUtilMaxPct) rearmPrefix('morpho_util_high:', at);
+      if (prev.morphoBorrowApyMaxPct !== next.morphoBorrowApyMaxPct) rearmPrefix('morpho_borrow_apy_high:', at);
+      if (prev.morphoOracleDevMaxPct !== next.morphoOracleDevMaxPct) rearmPrefix('morpho_oracle_deviation:', at);
+      if (prev.strcNegFundingMaxPct !== next.strcNegFundingMaxPct) rearmKey('strc_funding_extreme', at);
+      if (prev.apyVaultRateDrawdownBps !== next.apyVaultRateDrawdownBps) rearmKey('apy_vault_rate_drawdown', at);
+      if (prev.apxSupplySpikePct !== next.apxSupplySpikePct) rearmKey('apx_supply_spike', at);
 
       if (prev.sourceStaleEnabled && !next.sourceStaleEnabled) rearmKey('source_stale', at);
+      if (prev.subSourceStaleEnabled && !next.subSourceStaleEnabled) {
+        rearmPrefix('sub_source_stale:', at);
+        strcProblemSince = null;
+        morphoProblemSince = null;
+      }
 
       const prevSwapOn = prev.enabled && (prev.dumpTxApxUsd !== null || prev.dump5mApxUsd !== null);
       const nextSwapOn = next.enabled && (next.dumpTxApxUsd !== null || next.dump5mApxUsd !== null);
@@ -1130,6 +1568,8 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
 
       if (!next.enabled) {
         rpcProblemSince = null;
+        strcProblemSince = null;
+        morphoProblemSince = null;
       }
 
       if (prev.enabled !== next.enabled) {

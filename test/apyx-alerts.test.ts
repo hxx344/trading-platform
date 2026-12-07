@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbiCoder } from 'ethers';
 import { encodeAddress } from '../src/apyx/abi.ts';
@@ -57,8 +58,21 @@ function makeSnapshot(overrides: {
   curveUsdcSharePct?: number;
   curveUsdcBalance?: number;
   morphoOk?: boolean;
+  morphoError?: string | null;
+  morphoMarketsEmpty?: boolean;
   morphoUsdcUtil?: number;
   morphoApxUtil?: number;
+  morphoUsdcBorrowApy?: number;
+  morphoUsdcOracleDevPct?: number;
+  extraHighTvlMarket?: { marketId: string; label: string; supplyUsd: number; utilization: number; borrowApy: number; oracleVsSpotPct?: number | null };
+  strcError?: string | null;
+  strcFundingAnnualized?: number | null;
+  apxTotalSupply?: number;
+  apyVaultRatePeak?: number | null;
+  apyVaultRateDrawdownBps?: number | null;
+  apxSupplyBaseline?: number | null;
+  apxSupplyBaselineAt?: number | null;
+  apxSupplyChangePct?: number | null;
 } = {}): ApyxSnapshotView {
   const at = overrides.at ?? 1_775_400_000_000;
   const apxMid = overrides.apxMid ?? 0.94;
@@ -85,8 +99,8 @@ function makeSnapshot(overrides: {
     activeViewer: true,
     sources: {
       rpc: { ok: overrides.rpcOk ?? true, at, error: overrides.rpcError ?? null, detail: 'mock-rpc' },
-      morpho: { ok: overrides.morphoOk ?? true, at, error: null, detail: 'mock-morpho' },
-      strc: { ok: overrides.strcOk ?? true, at, error: null, detail: 'mock-strc' },
+      morpho: { ok: overrides.morphoOk ?? true, at, error: overrides.morphoError ?? null, detail: 'mock-morpho' },
+      strc: { ok: overrides.strcOk ?? true, at, error: overrides.strcError ?? null, detail: 'mock-strc' },
     },
     storage: {
       persisted: true,
@@ -101,7 +115,7 @@ function makeSnapshot(overrides: {
       latestSampleAt: at - 60_000,
     },
     protocol: {
-      apxTotalSupply: 70_000_000,
+      apxTotalSupply: overrides.apxTotalSupply ?? 70_000_000,
       apyTotalSupply: 40_000_000,
       apyTotalAssetsInApx: 58_800_000,
       apyVaultRate,
@@ -117,6 +131,11 @@ function makeSnapshot(overrides: {
       cappedCrAtCap: cappedCr >= 0.9999,
       estimatedLiveCr,
       estimatedLiveBeta: 0.8,
+      ...(overrides.apyVaultRatePeak !== undefined ? { apyVaultRatePeak: overrides.apyVaultRatePeak } : {}),
+      ...(overrides.apyVaultRateDrawdownBps !== undefined ? { apyVaultRateDrawdownBps: overrides.apyVaultRateDrawdownBps } : {}),
+      ...(overrides.apxSupplyBaseline !== undefined ? { apxSupplyBaseline: overrides.apxSupplyBaseline } : {}),
+      ...(overrides.apxSupplyBaselineAt !== undefined ? { apxSupplyBaselineAt: overrides.apxSupplyBaselineAt } : {}),
+      ...(overrides.apxSupplyChangePct !== undefined ? { apxSupplyChangePct: overrides.apxSupplyChangePct } : {}),
     },
     ratios,
     reference: APYX_REFERENCE,
@@ -158,11 +177,11 @@ function makeSnapshot(overrides: {
     },
     morpho: {
       flashLoanCaps: { apyUsd: 27_000_000, apxUsd: 1_800_000, usdc: 150_000_000, apyUsdValueUsd: 37_000_000 },
-      markets: [
+      markets: overrides.morphoMarketsEmpty ? [] : [
         {
           marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
           label: MORPHO_CORE_MARKETS[0].label,
-          source: 'graphql',
+          source: 'onchain_irm',
           listed: true,
           collateralSymbol: 'apyUSD',
           collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -170,7 +189,7 @@ function makeSnapshot(overrides: {
           loanAddress: APYX_CONTRACTS.usdc,
           lltv: 0.86,
           oraclePrice: 1.4,
-          oracleVsSpotPct: 1,
+          oracleVsSpotPct: overrides.morphoUsdcOracleDevPct ?? 1,
           supplyAssets: 25_000_000,
           borrowAssets: 22_000_000,
           liquidityAssets: 3_000_000,
@@ -178,13 +197,14 @@ function makeSnapshot(overrides: {
           borrowUsd: 22_000_000,
           liquidityUsd: 3_000_000,
           utilization: overrides.morphoUsdcUtil ?? 0.88,
-          borrowApy: 0.15,
+          borrowApy: overrides.morphoUsdcBorrowApy ?? 0.15,
+          borrowApySource: 'onchain_irm',
           supplyApy: 0.13,
         },
         {
           marketId: MORPHO_CORE_MARKETS[1].marketId.toLowerCase(),
           label: MORPHO_CORE_MARKETS[1].label,
-          source: 'graphql',
+          source: 'onchain_irm',
           listed: true,
           collateralSymbol: 'apyUSD',
           collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -201,15 +221,39 @@ function makeSnapshot(overrides: {
           liquidityUsd: 550_000,
           utilization: overrides.morphoApxUtil ?? 0.80,
           borrowApy: 0.11,
+          borrowApySource: 'onchain_irm',
           supplyApy: 0.09,
         },
+        ...(overrides.extraHighTvlMarket ? [{
+          marketId: overrides.extraHighTvlMarket.marketId,
+          label: overrides.extraHighTvlMarket.label,
+          source: 'graphql' as const,
+          listed: true,
+          collateralSymbol: 'apxUSD',
+          collateralAddress: APYX_CONTRACTS.apxUsd,
+          loanSymbol: 'USDC',
+          loanAddress: APYX_CONTRACTS.usdc,
+          lltv: 0.86,
+          oraclePrice: 0.99,
+          oracleVsSpotPct: overrides.extraHighTvlMarket.oracleVsSpotPct ?? 0.5,
+          supplyAssets: overrides.extraHighTvlMarket.supplyUsd,
+          borrowAssets: overrides.extraHighTvlMarket.supplyUsd * overrides.extraHighTvlMarket.utilization,
+          liquidityAssets: overrides.extraHighTvlMarket.supplyUsd * (1 - overrides.extraHighTvlMarket.utilization),
+          supplyUsd: overrides.extraHighTvlMarket.supplyUsd,
+          borrowUsd: overrides.extraHighTvlMarket.supplyUsd * overrides.extraHighTvlMarket.utilization,
+          liquidityUsd: overrides.extraHighTvlMarket.supplyUsd * (1 - overrides.extraHighTvlMarket.utilization),
+          utilization: overrides.extraHighTvlMarket.utilization,
+          borrowApy: overrides.extraHighTvlMarket.borrowApy,
+          borrowApySource: 'graphql' as const,
+          supplyApy: overrides.extraHighTvlMarket.borrowApy * overrides.extraHighTvlMarket.utilization,
+        }] : []),
       ],
     },
     strc: {
       source: overrides.strcOk === false ? 'none' : 'monitor',
       primaryVenue: overrides.strcOk === false ? null : 'binance',
       markPrice: strcMark,
-      fundingAnnualized: -0.2,
+      fundingAnnualized: overrides.strcFundingAnnualized === undefined ? -0.2 : overrides.strcFundingAnnualized,
       oraclePrice: 96,
       perpVsOraclePct: strcMark !== null ? Math.round(((strcMark - 96) / 96) * 10_000) / 100 : null,
       venues: [],
@@ -1112,4 +1156,227 @@ test('P2/P3 回归：停用重开不发陈旧恢复、coinsVerified=false 抑制
     delivered: 'log_only',
   });
   assert.equal(memRow.id, beforeMaxId + 1);
+});
+
+test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新增前兆告警触发、动态高 TVL 池与恢复闭环', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-p2-'));
+  let clock = 1_775_500_000_000;
+  const sent: string[] = [];
+
+  // 1) 向 apyx.sqlite 直接写入旧版 15 键配置 JSON（不含 6 类新字段），验证重启无损保留原设置并补齐新默认值
+  const initStore = createApyxStore({ dir, now: () => clock, log: () => {} });
+  initStore.saveAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, liveCrDiscountPct: 3.25 }, 0, clock);
+  initStore.close();
+
+  const legacy15 = {
+    enabled: true,
+    dumpTxApxUsd: 120_000,
+    dump5mApxUsd: 350_000,
+    liveCrDiscountPct: 3.25,
+    liveCrPremiumPct: 2,
+    cappedCrDiscountPct: 6,
+    cappedCrFloor: 0.9,
+    crRoundDropPct: 1,
+    apyVaultDiscountPct: 3,
+    curveUsdcShareMinPct: 15,
+    morphoUtilMaxPct: 95,
+    sourceStaleEnabled: true,
+    cooldownMinutes: 10,
+    hysteresisPct: 1,
+    notifyRecovery: true,
+  };
+  const rawDb = new DatabaseSync(join(dir, APYX_DB_FILE));
+  rawDb.prepare('UPDATE apyx_alert_config SET json = ? WHERE id = 1').run(JSON.stringify(legacy15));
+  rawDb.close();
+
+  const store = createApyxStore({ dir, now: () => clock, log: () => {} });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const loaded = store.getAlertConfig();
+  assert.equal(loaded.revision, 1);
+  assert.equal(loaded.config.enabled, true);
+  assert.equal(loaded.config.dumpTxApxUsd, 120_000);
+  assert.equal(loaded.config.liveCrDiscountPct, 3.25);
+  assert.equal(loaded.config.subSourceStaleEnabled, DEFAULT_APYX_ALERT_CONFIG.subSourceStaleEnabled);
+  assert.equal(loaded.config.morphoBorrowApyMaxPct, DEFAULT_APYX_ALERT_CONFIG.morphoBorrowApyMaxPct);
+  assert.equal(loaded.config.morphoOracleDevMaxPct, DEFAULT_APYX_ALERT_CONFIG.morphoOracleDevMaxPct);
+  assert.equal(loaded.config.strcNegFundingMaxPct, DEFAULT_APYX_ALERT_CONFIG.strcNegFundingMaxPct);
+  assert.equal(loaded.config.apyVaultRateDrawdownBps, DEFAULT_APYX_ALERT_CONFIG.apyVaultRateDrawdownBps);
+  assert.equal(loaded.config.apxSupplySpikePct, DEFAULT_APYX_ALERT_CONFIG.apxSupplySpikePct);
+
+  // 新字段越界仍严格 400 拦截
+  assert.throws(
+    () => parseApyxAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, morphoBorrowApyMaxPct: 2 }),
+    (err: unknown) => err instanceof ContractError && err.status === 400,
+  );
+  assert.throws(
+    () => parseApyxAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, apyVaultRateDrawdownBps: 0.1 }),
+    (err: unknown) => err instanceof ContractError && err.status === 400,
+  );
+
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '行情告警机器人',
+    notify: text => { sent.push(text); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+
+  // 2) 建立正常基线快照（apyVaultRate=1.48, apxTotalSupply=70M），无误报
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: 0.958,
+    apyVaultRate: 1.48,
+    apyInApx: 1.47,
+    apxTotalSupply: 70_000_000,
+    strcFundingAnnualized: -0.15,
+    morphoUsdcBorrowApy: 0.18,
+    morphoUsdcOracleDevPct: 1.2,
+  }), clock);
+  assert.equal(sent.length, 0);
+
+  // 3) 同时触发 5 项数值前兆告警 + GraphQL 高 TVL 新池高利率（低 TVL 新池忽略）
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: 0.958,
+    apyVaultRate: 1.478, // 回撤 ~13.5 bps >= 1 bps
+    apyInApx: 1.47,
+    apxTotalSupply: 79_000_000, // +12.86% >= 10%
+    strcFundingAnnualized: -0.55, // -55% <= -40%
+    morphoUsdcBorrowApy: 0.62, // 62% >= 40%
+    morphoUsdcOracleDevPct: 7.5, // +7.5% >= 5%
+    extraHighTvlMarket: {
+      marketId: '0x' + 'aa'.repeat(32),
+      label: 'apxUSD / USDC (New)',
+      supplyUsd: 1_200_000,
+      utilization: 0.85,
+      borrowApy: 0.55,
+      oracleVsSpotPct: 0.4,
+    },
+  }), clock);
+
+  const triggeredKinds = engine.view().history.map(h => h.kind);
+  assert.ok(triggeredKinds.includes('morpho_borrow_apy_high'));
+  assert.ok(triggeredKinds.includes('morpho_oracle_deviation'));
+  assert.ok(triggeredKinds.includes('strc_funding_extreme'));
+  assert.ok(triggeredKinds.includes('apy_vault_rate_drawdown'));
+  assert.ok(triggeredKinds.includes('apx_supply_spike'));
+  assert.equal(
+    engine.view().history.filter(h => h.kind === 'morpho_borrow_apy_high').length,
+    2,
+    '应同时覆盖核心池与 GraphQL 高 TVL 新池',
+  );
+  assert.equal(
+    engine.view().history.find(h => h.kind === 'apy_vault_rate_drawdown')?.severity,
+    'critical',
+  );
+
+  // 4) 回归正常区间 -> 推送恢复通知并重武装
+  const beforeRec = sent.length;
+  clock += 60_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: 0.958,
+    apyVaultRate: 1.481,
+    apyInApx: 1.475,
+    apxTotalSupply: 71_000_000,
+    strcFundingAnnualized: -0.10,
+    morphoUsdcBorrowApy: 0.15,
+    morphoUsdcOracleDevPct: 0.8,
+    extraHighTvlMarket: {
+      marketId: '0x' + 'aa'.repeat(32),
+      label: 'apxUSD / USDC (New)',
+      supplyUsd: 1_200_000,
+      utilization: 0.70,
+      borrowApy: 0.12,
+      oracleVsSpotPct: 0.4,
+    },
+  }), clock);
+  assert.equal(sent.length - beforeRec, 6);
+
+  // 5) 前兆告警(1)：STRC 与 Morpho 子数据源连续断源 >= 5 分钟触发 sub_source_stale，恢复后分别推送恢复通知
+  const beforeSub = sent.length;
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: null,
+    apyVaultRate: 1.481,
+    apyInApx: 1.475,
+    apxTotalSupply: 71_000_000,
+    strcOk: false,
+    strcMark: null,
+    strcError: 'HTTP 451',
+    morphoOk: false,
+    morphoMarketsEmpty: true,
+    morphoError: '所有 Morpho 数据源失败',
+  }), clock);
+  assert.equal(sent.length, beforeSub, '断源不足 5 分钟不得误报');
+
+  clock += APYX_SOURCE_STALE_ALERT_MS;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: null,
+    apyVaultRate: 1.481,
+    apyInApx: 1.475,
+    apxTotalSupply: 71_000_000,
+    strcOk: false,
+    strcMark: null,
+    strcError: 'HTTP 451',
+    morphoOk: false,
+    morphoMarketsEmpty: true,
+    morphoError: '所有 Morpho 数据源失败',
+  }), clock);
+  assert.equal(sent.length, beforeSub + 2, 'STRC 与 Morpho 断源 >= 5m 须各自触发 sub_source_stale');
+  const subRows = engine.view().history.slice(0, 2);
+  assert.ok(subRows.every(r => r.kind === 'sub_source_stale'));
+
+  clock += 30_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: clock,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: 0.958,
+    apyVaultRate: 1.481,
+    apyInApx: 1.475,
+    apxTotalSupply: 71_000_000,
+    strcOk: true,
+    strcMark: 95,
+    morphoOk: true,
+  }), clock);
+  assert.equal(sent.length, beforeSub + 4, 'STRC 与 Morpho 恢复后应分别推送恢复通知');
+
+  // 6) P2-5 回归：feed 滚动推进 apxSupplyBaselineAt >= 1h 时应持久化更新 meta:apx_supply_baseline，避免运行 >24h 重启退回过期首日基线
+  const rolledAt = clock + 25 * 3_600_000;
+  const rolledBaselineAt = rolledAt - 24 * 3_600_000;
+  engine.evaluateSnapshot(makeSnapshot({
+    at: rolledAt,
+    apxMid: 0.955,
+    cappedCr: 0.96,
+    estimatedLiveCr: 0.958,
+    apyVaultRate: 1.482,
+    apyInApx: 1.476,
+    apxTotalSupply: 75_000_000,
+    apxSupplyBaseline: 74_000_000,
+    apxSupplyBaselineAt: rolledBaselineAt,
+    apxSupplyChangePct: 1.35,
+  }), rolledAt);
+  const savedBaselineRaw = store.getAlertStates().get('meta:apx_supply_baseline')?.meta;
+  assert.ok(savedBaselineRaw);
+  const savedBaseline = JSON.parse(savedBaselineRaw) as { supply: number; at: number };
+  assert.equal(savedBaseline.supply, 74_000_000);
+  assert.equal(savedBaseline.at, rolledBaselineAt);
 });

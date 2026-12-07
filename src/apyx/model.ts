@@ -44,6 +44,38 @@ export interface ApyxProtocolMetrics {
   /** 全天候实时理论 CR（需要链上 Capped CR、该轮次更新时刻的 STRC 基准价与新鲜 STRC 永续价，不覆盖官方 CR）。 */
   estimatedLiveCr: number | null;
   estimatedLiveBeta: number;
+  /** apyVaultRate 历史高水位基线（合并落盘历史与运行期观测，供 P0-5/P2 净值回撤判断）。 */
+  apyVaultRatePeak?: number | null;
+  /** apyVaultRate 相对历史高水位的回撤（bps，非负；正常生息期为 0）。 */
+  apyVaultRateDrawdownBps?: number | null;
+  /** apyVaultRate 相对历史高水位的回撤百分比（%，非负）。 */
+  apyVaultRateDrawdownPct?: number | null;
+  /** apxTotalSupply 滚动窗口基线（用于检测异常增发，默认近 24h 内最早有效基线）。 */
+  apxSupplyBaseline?: number | null;
+  /** apxSupplyBaseline 对应的采样时间戳（毫秒）。 */
+  apxSupplyBaselineAt?: number | null;
+  /** apxTotalSupply 相对基线的变化率（%，正数表示净增发）。 */
+  apxSupplyChangePct?: number | null;
+  /** STRC/USD 预言机相对 Capped CR 预言机更新时间差（秒，正值表示 STRC 预言机晚于 CR 更新）。 */
+  oracleTimeSkewSec?: number | null;
+  /** Capped CR 预言机已停更时长（毫秒，用于 P0-5 7 天绝对超时硬顶判断）。 */
+  cappedCrAgeMs?: number | null;
+}
+
+/** Curve StableSwap-NG 链上数学参数（全部大整数以十进制字符串无损透传，供 fl-infra 本地 0ms BigInt 预筛）。 */
+export interface CurvePoolMathParams {
+  /** StableSwap-NG 放大系数 A（链上 A() 整数字符串）。 */
+  amp: string | null;
+  /** 换币费率（1e10 标度整数字符串）。 */
+  feeRaw: string | null;
+  /** 动态偏离费率乘数（1e10 标度整数字符串，null 表示未读到）。 */
+  offpegFeeMultiplierRaw: string | null;
+  /** coin0（base）链上原始最小单位余额（整数字符串）。 */
+  baseBalanceRaw: string | null;
+  /** coin1（quote）链上原始最小单位余额（整数字符串）。 */
+  quoteBalanceRaw: string | null;
+  baseDecimals: number;
+  quoteDecimals: number;
 }
 
 export interface CurveDepthTierQuote {
@@ -79,12 +111,16 @@ export interface CurvePoolMetrics {
   spotMidPrice: number | null;
   spotSpreadBps: number | null;
   tiers: CurveDepthTierQuote[];
+  /** 同块采集的 StableSwap-NG 数学参数（A / fee / offpeg_fee_multiplier / 原始余额），供下游 0ms 本地预筛。 */
+  math?: CurvePoolMathParams | null;
 }
+
+export type MorphoBorrowApySource = 'onchain_irm' | 'graphql' | null;
 
 export interface MorphoMarketMetrics {
   marketId: string;
   label: string;
-  source: 'graphql' | 'onchain_fallback';
+  source: 'onchain_irm' | 'graphql' | 'onchain_fallback';
   listed: boolean | null;
   collateralSymbol: string;
   collateralAddress: string;
@@ -105,8 +141,20 @@ export interface MorphoMarketMetrics {
   utilization: number | null;
   /** 借款年化（小数，如 0.325 = 32.5%）。 */
   borrowApy: number | null;
+  /** 借款年化来源：优先链上 AdaptiveCurveIrm（onchain_irm），其余扩展池取 graphql。 */
+  borrowApySource?: MorphoBorrowApySource;
   /** 存款年化（小数）。 */
   supplyApy: number | null;
+  /** 链上每秒借款利率原始整数字符串（1e18 WAD，仅链上直读可用时提供）。 */
+  borrowRatePerSecondRaw?: string | null;
+  /** 链上 AdaptiveCurveIrm.rateAtTarget 原始整数字符串（1e18 WAD，供交易后利率估算）。 */
+  rateAtTargetRaw?: string | null;
+  /** 链上 IMorphoOracle.price() 原始整数字符串（1e36 标度）。 */
+  oraclePriceRaw?: string | null;
+  /** Morpho 市场链上 lastUpdate 时间戳（毫秒）。 */
+  lastUpdate?: number | null;
+  /** Morpho 市场链上协议费率原始整数字符串（1e18 WAD）。 */
+  feeRaw?: string | null;
 }
 
 export interface MorphoFlashLoanCaps {

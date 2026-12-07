@@ -40,6 +40,69 @@ const erc20Iface = new Interface([
   'function allowance(address,address) view returns (uint256)',
 ]);
 
+export type StrictAbiWordType = 'address' | 'bool' | 'uint8' | 'uint16' | 'uint128' | 'uint256' | 'bytes32';
+
+const COW_GET_STATE_WORD_TYPES: readonly StrictAbiWordType[] = [
+  'address', // owner
+  'address', // pendingOwner
+  'address', // operator
+  'bool',    // paused
+  'uint256', // orderEpoch
+  'address', // settlement
+  'address', // vaultRelayer
+  'address', // quoteToken
+  'address', // baseToken
+  'uint8',   // quoteDecimals
+  'uint8',   // baseDecimals
+  'uint256', // maxBuyPrice
+  'uint256', // minSellPrice
+  'uint16',  // maxOrderDuration
+  'bool',    // allowSellOrders
+  'bytes32', // domainSeparator
+  'bytes32', // cowDomainSeparator
+];
+
+/**
+ * 严格静态 ABI 词级校验（P3-5）：拒绝尾部多余字节、非规范 bool（如 0x02）及高位污染的 address/uint8/uint16/uint128，
+ * 避免 ethers.js 默认宽松解码放行恶意 RPC 构造的畸形返回载荷。
+ */
+export function assertStrictAbiWords(rawHex: unknown, wordTypes: readonly StrictAbiWordType[], label: string): string {
+  if (typeof rawHex !== 'string' || !/^0x[0-9a-fA-F]+$/.test(rawHex)) {
+    throw new Error(`${label} 返回数据不是合法的十六进制 ABI 载荷`);
+  }
+  const lower = rawHex.toLowerCase();
+  const expectedLen = 2 + wordTypes.length * 64;
+  if (lower.length !== expectedLen) {
+    throw new Error(`${label} 返回长度异常（期望 ${wordTypes.length * 32} 字节，实际 ${(lower.length - 2) / 2} 字节）`);
+  }
+  for (let i = 0; i < wordTypes.length; i++) {
+    const word = lower.slice(2 + i * 64, 2 + (i + 1) * 64);
+    const kind = wordTypes[i]!;
+    if (kind === 'address') {
+      if (word.slice(0, 24) !== '000000000000000000000000') {
+        throw new Error(`${label} 第 ${i + 1} 项 address 高位存在非零脏位`);
+      }
+    } else if (kind === 'bool') {
+      if (word.slice(0, 62) !== '0'.repeat(62) || (word.slice(62) !== '00' && word.slice(62) !== '01')) {
+        throw new Error(`${label} 第 ${i + 1} 项 bool 非规范编码（仅允许 0 或 1）`);
+      }
+    } else if (kind === 'uint8') {
+      if (word.slice(0, 62) !== '0'.repeat(62)) {
+        throw new Error(`${label} 第 ${i + 1} 项 uint8 高位存在非零脏位`);
+      }
+    } else if (kind === 'uint16') {
+      if (word.slice(0, 60) !== '0'.repeat(60)) {
+        throw new Error(`${label} 第 ${i + 1} 项 uint16 高位存在非零脏位`);
+      }
+    } else if (kind === 'uint128') {
+      if (word.slice(0, 32) !== '0'.repeat(32)) {
+        throw new Error(`${label} 第 ${i + 1} 项 uint128 高位存在非零脏位`);
+      }
+    }
+  }
+  return lower;
+}
+
 export function operatorAddressFromKey(key: string): string {
   try { return computeAddress(key).toLowerCase(); }
   catch { throw new Error('Operator 代理热私钥不在有效范围内'); }
@@ -140,6 +203,14 @@ export function encodeVaultIntent(intent: VaultIntent): VaultOwnerCalldataReply 
   };
 }
 
+/** 服务端返回的可执行载荷与浏览器本地独立编码不一致时抛出；恢复降级逻辑严禁吞掉此异常。 */
+export class VaultIntentMismatchError extends Error {
+  constructor(message = '交易载荷与本地确认的目标、金额或完整调用数据不一致，已中止') {
+    super(message);
+    this.name = 'VaultIntentMismatchError';
+  }
+}
+
 /** 服务端网关可拒绝操作。任何可执行字段不符时均中止，预览、签名、复制始终取本地编码结果。 */
 export function verifyVaultIntent(local: VaultOwnerCalldataReply, remote: unknown): VaultOwnerCalldataReply {
   const reply = remote as Partial<VaultOwnerCalldataReply> | null;
@@ -151,7 +222,7 @@ export function verifyVaultIntent(local: VaultOwnerCalldataReply, remote: unknow
     || typeof reply.data !== 'string'
     || reply.data.toLowerCase() !== local.data.toLowerCase()
   ) {
-    throw new Error('交易载荷与本地确认的目标、金额或完整调用数据不一致，已中止');
+    throw new VaultIntentMismatchError();
   }
   return local;
 }
@@ -162,6 +233,7 @@ export interface VerifiedWalletVaultState {
   onchainOperator: string;
   onchainPaused: boolean;
   onchainEpoch: bigint;
+  onchainGuard: SerializedVaultGuardConfig;
 }
 
 /** 通过冷钱包节点独立核对合约代码指纹、自定义 EIP-712 域、CoW 币对与当前角色（带 from: pin.owner 满足隐私门禁）。 */
@@ -205,18 +277,25 @@ export async function verifyWalletVault(
       : null,
   ]);
   checkHead();
-  if (typeof code !== 'string' || code.length <= 2 || keccak256(code).toLowerCase() !== pin.expectedCodeHash.toLowerCase()) {
+  if (typeof code !== 'string' || !/^0x[0-9a-fA-F]+$/.test(code) || code.length <= 2 || code.length % 2 !== 0 || keccak256(code).toLowerCase() !== pin.expectedCodeHash.toLowerCase()) {
     throw new Error('钱包节点读取的金库代码指纹与本机核对的 expectedCodeHash 不一致');
   }
   if (typeof rawState !== 'string' || rawState.length <= 2) {
     throw new Error('钱包节点未能以冷钱包 Owner 身份读取金库状态 getState()');
   }
-  const state = vaultIface.decodeFunctionResult('getState', rawState);
+  const strictStateHex = assertStrictAbiWords(rawState, COW_GET_STATE_WORD_TYPES, 'getState()');
+  const state = vaultIface.decodeFunctionResult('getState', strictStateHex);
   const onchainOwner = String(state.owner).toLowerCase();
   const onchainPendingOwner = String(state.pendingOwner).toLowerCase();
   const onchainOperator = String(state.operator).toLowerCase();
   const onchainPaused = Boolean(state.paused);
   const onchainEpoch = BigInt(state.orderEpoch);
+  const onchainGuard: SerializedVaultGuardConfig = {
+    maxBuyPrice: BigInt(state.maxBuyPrice).toString(),
+    minSellPrice: BigInt(state.minSellPrice).toString(),
+    maxOrderDuration: Number(state.maxOrderDuration),
+    allowSellOrders: Boolean(state.allowSellOrders),
+  };
 
   if (!sameAddress(onchainOwner, pin.owner) || sameAddress(onchainOwner, target) || sameAddress(onchainOwner, onchainOperator)) {
     throw new Error('钱包节点读取的冷钱包 Owner 与本机身份不一致');
@@ -255,12 +334,11 @@ export async function verifyWalletVault(
   if (positive && onchainPaused && (intent.action === 'approveRelayer' || intent.action === 'depositUsdc')) {
     throw new Error('钱包节点显示金库已锁定');
   }
-  if (
-    intent.action === 'approveRelayer'
-    && positive
-    && (typeof allowance !== 'string' || BigInt(erc20Iface.decodeFunctionResult('allowance', allowance)[0]) !== BigInt(intent.expectedAllowanceRaw))
-  ) {
-    throw new Error('钱包节点读取的当前额度与已确认值不同，请刷新后重新预览');
+  if (intent.action === 'approveRelayer' && positive) {
+    const strictAllowanceHex = assertStrictAbiWords(allowance, ['uint256'], 'allowance()');
+    if (BigInt(erc20Iface.decodeFunctionResult('allowance', strictAllowanceHex)[0]) !== BigInt(intent.expectedAllowanceRaw)) {
+      throw new Error('钱包节点读取的当前额度与已确认值不同，请刷新后重新预览');
+    }
   }
-  return { onchainOwner, onchainPendingOwner, onchainOperator, onchainPaused, onchainEpoch };
+  return { onchainOwner, onchainPendingOwner, onchainOperator, onchainPaused, onchainEpoch, onchainGuard };
 }

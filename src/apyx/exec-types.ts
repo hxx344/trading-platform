@@ -65,6 +65,23 @@ export interface ApyxExecConfig {
 export const APYX_MIN_DISCOUNT_PCT = 8.0;
 export const APYX_MAX_DISCOUNT_PCT = 50.0;
 export const APYX_MAX_TIERS = 5;
+/** P0-5：链上 Capped CR 绝对陈旧上限（7 天，即使 STRC 永续新鲜也不得无限外推）。 */
+export const APYX_MAX_CAPPED_CR_STALE_MS = 7 * 24 * 3_600_000;
+/** P0-5：Chainlink STRC/USD 晚于 Capped CR 更新超过 5 分钟视为异步错位，防 β 保护归零。 */
+export const APYX_ORACLE_SKEW_THRESHOLD_MS = 5 * 60_000;
+/** 红线 #1：Vault 模式分级改价急跌作废阈值（35–80 bps 走短 validTo=120s 0 Gas 自然接力，>=80 bps 才链上作废）。 */
+export const APYX_VAULT_URGENT_REPRICE_BPS = 80;
+export const APYX_SHORT_TTL_SEC = 120;
+/** P2-3：runtime_intent 最大允许停机自恢复窗口（30 分钟）与滑动窗口崩溃自启次数上限。 */
+export const APYX_RUNTIME_INTENT_MAX_DOWNTIME_MS = 30 * 60_000;
+export const APYX_CRASH_RESUME_WINDOW_MS = 30 * 60_000;
+export const APYX_CRASH_RESUME_MAX_COUNT = 5;
+/** P1-13：STRC 永续极端负资金费率开仓门禁（年化 < -40% 禁开新空）。 */
+export const APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED = -0.40;
+/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 15% 停机、apyToVault < 0.92 冻买）。 */
+export const APYX_MAX_VAULT_RATE_DRAWDOWN_BPS = 1.0;
+export const APYX_MAX_SUPPLY_SPIKE_PCT = 15.0;
+export const APYX_MIN_APY_TO_VAULT_RATIO = 0.92;
 
 export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
   tiers: [
@@ -244,34 +261,114 @@ export interface ConservativeAnchorResult {
   cappedCr: number | null;
   liveEstimatedCr: number | null;
   strcAdjusted: boolean;
+  oracleSkewDetected?: boolean;
   reason: string | null;
 }
 
 /**
- * 保守实时定价锚：
+ * 保守实时定价锚（含 v0.203.1 CR 更新时刻 STRC 基准价 + P0-5 7 天绝对陈旧上限与预言机异步错位防护）：
  * 1) 以 Chainlink 官方 Capped CR 为硬上限，绝不追 Curve 现价；
- * 2) 当存在新鲜 STRC 永续现价与 CR 轮次更新时刻的 STRC 基准价时，按 β=0.80 折算实时估值，
+ * 2) 即使 STRC 永续新鲜，若 cappedCrUpdatedAt 超过 7 天（maxCappedCrStaleMs）亦按 fail-closed 拒挂；
+ * 3) 当存在新鲜 STRC 永续现价与 CR 轮次更新时刻的 STRC 基准价（strcRefUsd）时，按 β=0.80 折算实时估值，
  *    取 min(cappedCr, liveEstimatedCr) — STRC 盘中或休市下跌立即同步压低买价，STRC 上涨时不高于官方 CR；
- * 3) 美股休市（cappedCrOffHours）且缺少新鲜 STRC 现价时 fail-closed 拒绝挂单，防周末盲挂。
+ *    若 strcOracleUpdatedAt 晚于 cappedCrUpdatedAt 超过 5 分钟（盘中 STRC 预言机先于 CR 更新）：
+ *    当 strcRefUsd 来自 K 线（binance_kline / hyperliquid_kline）时已精确对齐 CR 更新时刻，直接采用 strcRefUsd；
+ *    否则优先使用 CR 更新时刻基价 max(strcRefUsd, strcPriceAtCrUpdate) 恢复 β 保护，缺失基价时 fail-closed 拒挂；
+ * 4) 美股休市（cappedCrOffHours）且缺少新鲜 STRC 现价或 CR 更新时刻基准价时 fail-closed 拒绝挂单，防周末盲挂。
  */
 export function computeConservativeAnchor(input: {
   cappedCr: number | null;
   cappedCrOffHours: boolean;
   /** 当前 CR 轮次更新时刻的 STRC 价格（快照的 protocol.strcRefUsd），不是 Chainlink STRC/USD 最新值。 */
   strcRefUsd: number | null;
+  /** strcRefUsd 的来源（binance_kline / hyperliquid_kline 已精确对齐到 CR 更新时刻，不受 Chainlink STRC 晚更新偏斜影响）。 */
+  strcRefSource?: StrcRefSource | null;
   strcLiveUsd: number | null;
   minCappedCr: number;
   beta?: number;
+  cappedCrUpdatedAt?: number | null;
+  strcOracleUpdatedAt?: number | null;
+  nowMs?: number;
+  maxCappedCrStaleMs?: number;
+  maxOracleSkewMs?: number;
+  strcPriceAtCrUpdate?: number | null;
 }): ConservativeAnchorResult {
-  const { cappedCr, cappedCrOffHours, strcRefUsd, strcLiveUsd, minCappedCr, beta = APYX_REFERENCE.offHoursBeta } = input;
+  const {
+    cappedCr,
+    cappedCrOffHours,
+    strcRefUsd,
+    strcRefSource,
+    strcLiveUsd,
+    minCappedCr,
+    beta = APYX_REFERENCE.offHoursBeta,
+    cappedCrUpdatedAt,
+    strcOracleUpdatedAt,
+    nowMs = Date.now(),
+    maxCappedCrStaleMs = APYX_MAX_CAPPED_CR_STALE_MS,
+    maxOracleSkewMs = APYX_ORACLE_SKEW_THRESHOLD_MS,
+    strcPriceAtCrUpdate,
+  } = input;
   if (cappedCr === null || !Number.isFinite(cappedCr) || cappedCr <= 0) {
     return { ok: false, anchorCr: null, cappedCr: null, liveEstimatedCr: null, strcAdjusted: false, reason: '缺少有效的链上 Capped CR 喂价' };
+  }
+  if (cappedCrUpdatedAt !== undefined && cappedCrUpdatedAt !== null) {
+    if (!Number.isFinite(cappedCrUpdatedAt) || cappedCrUpdatedAt <= 0) {
+      return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: '链上 Capped CR 更新时间无效' };
+    }
+    const crAgeMs = nowMs - cappedCrUpdatedAt;
+    if (crAgeMs > maxCappedCrStaleMs) {
+      const days = (crAgeMs / 86_400_000).toFixed(1);
+      const maxDays = Math.round(maxCappedCrStaleMs / 86_400_000);
+      return {
+        ok: false,
+        anchorCr: null,
+        cappedCr,
+        liveEstimatedCr: null,
+        strcAdjusted: false,
+        reason: `链上 Capped CR 预言机已停更 ${days} 天（超过 ${maxDays} 天绝对上限），按 fail-closed 暂停挂单`,
+      };
+    }
   }
   if (cappedCr < minCappedCr) {
     return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: `链上 Capped CR（${cappedCr.toFixed(4)}）跌破下限 ${minCappedCr.toFixed(4)}` };
   }
-  const hasStrcPair = strcRefUsd !== null && Number.isFinite(strcRefUsd) && strcRefUsd > 0
-    && strcLiveUsd !== null && Number.isFinite(strcLiveUsd) && strcLiveUsd > 0;
+
+  const hasRefUsd = strcRefUsd !== null && Number.isFinite(strcRefUsd) && strcRefUsd > 0;
+  const hasLiveUsd = strcLiveUsd !== null && Number.isFinite(strcLiveUsd) && strcLiveUsd > 0;
+  const hasCrUpdatePrice = strcPriceAtCrUpdate !== undefined && strcPriceAtCrUpdate !== null
+    && Number.isFinite(strcPriceAtCrUpdate) && strcPriceAtCrUpdate > 0;
+  const isKlineAlignedRef = hasRefUsd && (strcRefSource === 'binance_kline' || strcRefSource === 'hyperliquid_kline');
+
+  let effectiveStrcRefBase: number | null = hasRefUsd ? strcRefUsd : null;
+  let oracleSkewDetected = false;
+  if (
+    cappedCrUpdatedAt !== undefined && cappedCrUpdatedAt !== null
+    && strcOracleUpdatedAt !== undefined && strcOracleUpdatedAt !== null
+    && Number.isFinite(cappedCrUpdatedAt) && Number.isFinite(strcOracleUpdatedAt)
+    && strcOracleUpdatedAt > cappedCrUpdatedAt + maxOracleSkewMs
+  ) {
+    if (isKlineAlignedRef) {
+      effectiveStrcRefBase = strcRefUsd!;
+    } else {
+      oracleSkewDetected = true;
+      if (hasCrUpdatePrice) {
+        effectiveStrcRefBase = hasRefUsd ? Math.max(strcRefUsd!, strcPriceAtCrUpdate!) : strcPriceAtCrUpdate!;
+      } else {
+        const skewMin = Math.round((strcOracleUpdatedAt - cappedCrUpdatedAt) / 60_000);
+        return {
+          ok: false,
+          anchorCr: null,
+          cappedCr,
+          liveEstimatedCr: null,
+          strcAdjusted: false,
+          oracleSkewDetected: true,
+          reason: `Chainlink STRC/USD 晚于 Capped CR 更新 ${skewMin} 分钟且缺少 CR 时刻基价，按 fail-closed 暂停挂单以防 β 保护归零`,
+        };
+      }
+    }
+  }
+
+  const hasStrcPair = effectiveStrcRefBase !== null && effectiveStrcRefBase > 0 && hasLiveUsd;
 
   if (cappedCrOffHours && !hasStrcPair) {
     return {
@@ -280,16 +377,28 @@ export function computeConservativeAnchor(input: {
       cappedCr,
       liveEstimatedCr: null,
       strcAdjusted: false,
-      reason: '美股休市期间缺少新鲜 STRC 永续现价，按 fail-closed 暂停挂新单',
+      oracleSkewDetected,
+      reason: '美股休市期间缺少新鲜 STRC 永续现价或 CR 更新时刻基准价，按 fail-closed 暂停挂新单',
+    };
+  }
+  if (oracleSkewDetected && !hasStrcPair) {
+    return {
+      ok: false,
+      anchorCr: null,
+      cappedCr,
+      liveEstimatedCr: null,
+      strcAdjusted: false,
+      oracleSkewDetected: true,
+      reason: 'STRC/CR 预言机存在异步偏斜且缺少新鲜 STRC 永续现价，按 fail-closed 暂停挂单以防 β 保护失效',
     };
   }
 
   let liveEstimatedCr: number | null = null;
   if (hasStrcPair) {
-    const delta = (strcLiveUsd! - strcRefUsd!) / strcRefUsd!;
+    const delta = (strcLiveUsd! - effectiveStrcRefBase!) / effectiveStrcRefBase!;
     const rawEst = cappedCr * (1 + beta * delta);
     if (!Number.isFinite(rawEst) || rawEst <= 0) {
-      return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: 'STRC 折算实时锚无效' };
+      return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, oracleSkewDetected, reason: 'STRC 折算实时锚无效' };
     }
     liveEstimatedCr = Math.round(Math.min(APYX_REFERENCE.peg, rawEst) * 1e6) / 1e6;
   }
@@ -302,6 +411,7 @@ export function computeConservativeAnchor(input: {
       cappedCr,
       liveEstimatedCr,
       strcAdjusted: liveEstimatedCr !== null && liveEstimatedCr < cappedCr,
+      oracleSkewDetected,
       reason: `保守实时锚（${anchorCr.toFixed(4)}）低于安全下限 ${minCappedCr.toFixed(4)}`,
     };
   }
@@ -311,8 +421,128 @@ export function computeConservativeAnchor(input: {
     cappedCr,
     liveEstimatedCr,
     strcAdjusted: liveEstimatedCr !== null && liveEstimatedCr < cappedCr,
+    oracleSkewDetected,
     reason: null,
   };
+}
+
+export interface ProtocolFundamentalCheck {
+  ok: boolean;
+  haltReason: string | null;
+  blockReason: string | null;
+  vaultRateDrawdownBps: number | null;
+  supplySpikePct: number | null;
+}
+
+/** P0-5：协议基本面防接飞刀检查（apyVaultRate 回撤、apxTotalSupply 异常增发、apyToVault 深度折价）。 */
+export function evaluateProtocolFundamentals(input: {
+  apyVaultRate: number | null;
+  peakApyVaultRate: number | null;
+  apxTotalSupply: number | null;
+  baselineApxTotalSupply: number | null;
+  apyToVault?: number | null;
+  maxVaultRateDrawdownBps?: number;
+  maxSupplySpikePct?: number;
+  minApyToVaultRatio?: number;
+}): ProtocolFundamentalCheck {
+  const maxDrawdownBps = input.maxVaultRateDrawdownBps ?? APYX_MAX_VAULT_RATE_DRAWDOWN_BPS;
+  const maxSpikePct = input.maxSupplySpikePct ?? APYX_MAX_SUPPLY_SPIKE_PCT;
+  const minApyToVault = input.minApyToVaultRatio ?? APYX_MIN_APY_TO_VAULT_RATIO;
+
+  let vaultRateDrawdownBps: number | null = null;
+  if (
+    input.apyVaultRate !== null && Number.isFinite(input.apyVaultRate) && input.apyVaultRate > 0
+    && input.peakApyVaultRate !== null && Number.isFinite(input.peakApyVaultRate) && input.peakApyVaultRate > 0
+    && input.apyVaultRate < input.peakApyVaultRate
+  ) {
+    vaultRateDrawdownBps = Math.round(((input.peakApyVaultRate - input.apyVaultRate) / input.peakApyVaultRate) * 10_000 * 100) / 100;
+    if (vaultRateDrawdownBps > maxDrawdownBps) {
+      return {
+        ok: false,
+        haltReason: `apyUSD 金库净值汇率回撤 ${vaultRateDrawdownBps.toFixed(2)} bps（${input.peakApyVaultRate.toFixed(6)} -> ${input.apyVaultRate.toFixed(6)}，超限 ${maxDrawdownBps} bps），触发协议异常熔断`,
+        blockReason: null,
+        vaultRateDrawdownBps,
+        supplySpikePct: null,
+      };
+    }
+  }
+
+  let supplySpikePct: number | null = null;
+  if (
+    input.apxTotalSupply !== null && Number.isFinite(input.apxTotalSupply) && input.apxTotalSupply > 0
+    && input.baselineApxTotalSupply !== null && Number.isFinite(input.baselineApxTotalSupply) && input.baselineApxTotalSupply > 0
+    && input.apxTotalSupply > input.baselineApxTotalSupply
+  ) {
+    supplySpikePct = Math.round(((input.apxTotalSupply - input.baselineApxTotalSupply) / input.baselineApxTotalSupply) * 10_000) / 100;
+    if (supplySpikePct >= maxSpikePct) {
+      return {
+        ok: false,
+        haltReason: `apxUSD 总供应量异常增发 +${supplySpikePct.toFixed(2)}%（${input.baselineApxTotalSupply.toFixed(0)} -> ${input.apxTotalSupply.toFixed(0)}，超限 ${maxSpikePct}%），触发协议异常熔断`,
+        blockReason: null,
+        vaultRateDrawdownBps,
+        supplySpikePct,
+      };
+    }
+  }
+
+  if (
+    input.apyToVault !== undefined && input.apyToVault !== null
+    && Number.isFinite(input.apyToVault) && input.apyToVault > 0
+    && input.apyToVault < minApyToVault
+  ) {
+    const discPct = ((1 - input.apyToVault) * 100).toFixed(2);
+    return {
+      ok: false,
+      haltReason: null,
+      blockReason: `apyUSD 相对金库净值深度折价 ${discPct}%（apyToVault=${input.apyToVault.toFixed(4)} < ${minApyToVault}），暂停挂新买单`,
+      vaultRateDrawdownBps,
+      supplySpikePct,
+    };
+  }
+
+  return { ok: true, haltReason: null, blockReason: null, vaultRateDrawdownBps, supplySpikePct };
+}
+
+/**
+ * S5：在官方 Capped CR 封顶区（cappedCrAtCap=true）且 STRC 未明显下跌时，动态下调对冲比率（仍守 [0.50, baseHedgeRatio] 安全界）
+ * 以减少 STRC 单边上涨时的负 Gamma 磨损；STRC 下跌超 1% 时立刻恢复满额 baseHedgeRatio。
+ */
+export function computeEffectiveHedgeRatio(params: {
+  baseHedgeRatio: number;
+  cappedCrAtCap: boolean;
+  cappedCr?: number | null;
+  liveEstimatedCr?: number | null;
+}): number {
+  const base = Math.max(0.5, Math.min(1.0, params.baseHedgeRatio));
+  if (!params.cappedCrAtCap) return base;
+  const cr = params.cappedCr ?? 1.0;
+  const est = params.liveEstimatedCr;
+  if (est !== null && est !== undefined && Number.isFinite(est) && est < cr * 0.99) {
+    return base;
+  }
+  return Math.max(0.5, Math.round((base - 0.15) * 1000) / 1000);
+}
+
+/**
+ * S5：计算持仓日化净持有成本（bps/天，正值表示每日净损耗，负值表示净正 Carry）：
+ * netCarryDailyBps = (borrowApy + max(0, -strcFundingAnnualized) * hedgeRatio - apxYieldAnnualized) / 365 * 10_000
+ */
+export function computeNetCarryDailyBps(params: {
+  strcFundingAnnualized: number | null;
+  hedgeRatio?: number;
+  borrowApyAnnualized?: number;
+  apxYieldAnnualized?: number;
+}): number | null {
+  if (params.strcFundingAnnualized === null || !Number.isFinite(params.strcFundingAnnualized)) {
+    return null;
+  }
+  const ratio = params.hedgeRatio ?? 0.8;
+  const fundingCost = Math.max(0, -params.strcFundingAnnualized) * ratio;
+  const fundingGain = Math.max(0, params.strcFundingAnnualized) * ratio;
+  const borrow = Math.max(0, params.borrowApyAnnualized ?? 0);
+  const yieldRate = Math.max(0, params.apxYieldAnnualized ?? 0);
+  const netAnnualCost = borrow + fundingCost - fundingGain - yieldRate;
+  return Math.round((netAnnualCost / 365) * 10_000 * 100) / 100;
 }
 
 export interface ExitSellPricingInput {
@@ -559,6 +789,8 @@ export type ApyxWalletMode = 'eoa' | 'vault';
 export type CowOrderSide = 'buy_apx' | 'sell_apx';
 export type CowOrderStatus = 'prepared' | 'open' | 'canceling' | 'filled' | 'canceled' | 'expired' | 'rejected' | 'unknown' | 'attention';
 export type CowRolloverState = 'natural_expired' | 'eoa_rollover_canceled';
+/** 红线 #2：CoW 2 确认快轨预对冲状态（严守 L212/L213：槽位释放与账本终结仍待 finalized）。 */
+export type CowProvisionalState = 'provisional_hedging' | 'provisional_hedged' | 'finalized' | 'reorg_reverted';
 
 export function isTrackingCowStatus(status: CowOrderStatus): boolean {
   return status === 'prepared' || status === 'open' || status === 'canceling' || status === 'unknown';
@@ -594,10 +826,16 @@ export interface ApyxCowOrderRecord {
   updatedAt: number;
   cancelRequestedAt: number | null;
   rolloverState?: CowRolloverState | null;
+  /** 红线 #2：2 确认快轨预对冲落盘状态（未 finalized 前槽位继续占用）。 */
+  provisionalState?: CowProvisionalState | null;
+  provisionalBlockNumber?: number | null;
+  provisionalBlockHash?: string | null;
+  provisionalSellRaw?: string | null;
+  provisionalBuyRaw?: string | null;
   error: string | null;
 }
 
-export type ApyxPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';
+export type ApyxPositionStatus = 'provisional_hedging' | 'provisional_hedged' | 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';
 
 export interface ApyxPositionRecord {
   id: string;
@@ -658,7 +896,7 @@ export interface ApyxHedgeRecord {
   side: 'buy' | 'sell';
   positionSide: 'short';
   reduceOnly: boolean;
-  orderType: 'LIMIT_IOC' | 'MARKET';
+  orderType: 'LIMIT_IOC' | 'LIMIT_GTX' | 'MARKET';
   limitPrice: string | null;
   qty: string;
   filledQty: string;
@@ -769,6 +1007,8 @@ export interface ApyxExecRuntimeIntent {
   walletFingerprint: ApyxExecWalletFingerprint | null;
   binanceAccountKey: string | null;
   updatedAt: number;
+  /** P2-3：优雅停机 drain() 落盘时间戳，用于启动时检查停机时长 TTL（超期拒绝无人工确认自启）。 */
+  drainedAt?: number | null;
 }
 
 const ETH_ADDR_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -829,6 +1069,13 @@ export function parseApyxExecRuntimeIntent(
   if (typeof obj.updatedAt !== 'number' || !Number.isFinite(obj.updatedAt) || obj.updatedAt <= 0) {
     return { ok: false, error: 'runtime_intent.updatedAt 无效' };
   }
+  let drainedAt: number | null = null;
+  if (obj.drainedAt !== undefined && obj.drainedAt !== null) {
+    if (typeof obj.drainedAt !== 'number' || !Number.isFinite(obj.drainedAt) || obj.drainedAt <= 0) {
+      return { ok: false, error: 'runtime_intent.drainedAt 无效' };
+    }
+    drainedAt = obj.drainedAt;
+  }
 
   if (obj.mode === 'observe') {
     if (obj.walletFingerprint !== null && obj.walletFingerprint !== undefined) {
@@ -847,6 +1094,7 @@ export function parseApyxExecRuntimeIntent(
         walletFingerprint: null,
         binanceAccountKey: null,
         updatedAt: obj.updatedAt,
+        ...(drainedAt !== null ? { drainedAt } : {}),
       },
     };
   }
@@ -930,6 +1178,7 @@ export function parseApyxExecRuntimeIntent(
       },
       binanceAccountKey: obj.binanceAccountKey.trim(),
       updatedAt: obj.updatedAt,
+      ...(drainedAt !== null ? { drainedAt } : {}),
     },
   };
 }

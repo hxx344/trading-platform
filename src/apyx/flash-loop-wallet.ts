@@ -1,12 +1,15 @@
-// Apyx apyUSD 单块原子循环贷通用无特征 MorphoLoopVault 钱包管理、同块隐私状态核验、白名单交易签名与冷钱包 Owner Calldata 构造器（R3）。
+// Apyx apyUSD 单块原子循环贷通用无特征 MorphoLoopVault v2 钱包管理、多 RPC 故障转移与防裂脑高水位、同块单批内联读取、白名单交易签名与冷钱包 Owner Calldata 构造器（R3）。
 // 强安全边界：
-// 1) 仅支持私有仓部署的通用无特征 MorphoLoopVault 冷热分权模式（严禁公开字节码部署向导与裸 EOA 循环贷）；
+// 1) 仅支持私有仓部署的通用无特征 MorphoLoopVault v2 冷热分权模式（严禁公开字节码部署向导与裸 EOA 循环贷）；
 //    私钥与绑定指纹落在 apyx-flash-loop-wallet.json（0o600 原子写盘 + fsync + 清理 .tmp）；
 // 2) 与平台全部其他热钱包（ASTER / MEV / Apyx CoW）双向互斥，且严格隔离 owner != operator != vault；
-// 3) Operator 交易白名单硬锁：仅允许 chainId=1、value=0、to=vaultAddress、代码指纹匹配 expectedCodeHash
-//    且方法属于 {executeFlashLoop, executeDeLoop, emergencyPause}，严禁服务器签发提币、改参、路由白名单或 owner 专属方法；
-// 4) 所有对 MorphoLoopVault 的只读视图均以 { from: operator } 隐私调用，绝不经 Multicall3 匿名调用；
-// 5) 所有返回值、报错与日志绝不泄露私钥或完整自定义 RPC / WS URL。
+//    flashLoopIdentityPrivateKey 绝不复用 operatorPrivateKey（P2-13）；
+// 3) Operator 交易白名单硬锁：仅允许 chainId=1、to=vaultAddress、代码指纹匹配 expectedCodeHash
+//    且方法属于 {executeFlashLoop, executeDeLoop, operatorRepay, emergencyPause}；
+//    条件贿赂 msg.value 仅用 Operator 自身 ETH 且严受 maxBribeWei 上限约束（红线 #5），emergencyPause 强制 value=0；
+// 4) 模拟批次删去冗余 eth_call，严格保留 eth_estimateGas（防 OOG 回滚）与同批 eth_getCode（守 L216，红线 #3）；
+// 5) 所有对 MorphoLoopVault 的只读视图均以 { from: operator } 隐私调用，绝不经 Multicall3 匿名调用；
+// 6) 所有返回值、报错与日志绝不泄露私钥或完整自定义 RPC / WS URL。
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -17,19 +20,35 @@ import {
   lower,
   quantity,
   signTransaction,
+  toQuantity,
   type Eip1559Transaction,
   type Hex,
 } from '../mev/codec.ts';
-import { unwrap, type RpcClient } from '../mev/rpc.ts';
+import { createRpc, RpcError, RpcTransportError, unwrap, type FetchLike, type RpcCall, type RpcClient, type RpcOutcome } from '../mev/rpc.ts';
 import {
   ABI_SELECTORS,
+  borrowRatePerSecondToApy,
+  computeAdaptiveCurveBorrowRatePerSecond,
+  decodeAdaptiveCurveBorrowRateView,
+  decodeAdaptiveCurveRateAtTarget,
   decodeAggregate3,
   decodeInt256,
+  decodeMorphoMarket,
   decodeUint256,
+  encodeAdaptiveCurveBorrowRateView,
+  encodeAdaptiveCurveRateAtTarget,
   encodeAddress,
   encodeAggregate3,
+  encodeBytes32,
   encodeCall,
+  encodeCurveA,
+  encodeCurveBalances,
+  encodeCurveFee,
+  encodeCurveGetDy,
+  encodeCurveOffpegFeeMultiplier,
   encodeUint256,
+  scaleBigInt,
+  type MorphoOnchainMarket,
   type Multicall3Call,
 } from './abi.ts';
 import {
@@ -38,17 +57,26 @@ import {
   DEFAULT_ETH_RPC_URLS,
   ETH_MAINNET_CHAIN_ID,
   validEthRpcUrl,
+  vaultHeadIsCurrent,
 } from './contracts.ts';
+import { createKeepAliveFetch } from './http-pool.ts';
 import {
+  APYX_MORPHO_APY_APX_MARKET_PARAMS,
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+  GUARD_CONFIG_TUPLE_SIG,
+  MARKET_PARAMS_TUPLE_SIG,
+  MORPHO_LOOP_MAX_BRIBE_WEI,
+  MORPHO_LOOP_MIN_EMERGENCY_LTV_GAP_BPS,
   MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
+  MORPHO_LOOP_UINT256_MAX,
   computeMorphoMarketId,
   computeRuntimeCodeHash,
   decodeBoolResult,
   decodeFlashLoopPositionState,
   decodeFlashLoopVaultState,
   encodeAcceptOwnershipCall,
+  encodeAddEquityBudgetCall,
   encodeCancelOwnershipTransferCall,
   encodeEmergencyPauseCall,
   encodeExecuteDeLoopCall,
@@ -56,6 +84,7 @@ import {
   encodeGetPositionStateCall,
   encodeGetStateCall,
   encodeIsRouterAllowedCall,
+  encodeOperatorRepayCall,
   encodeOwnerDeLoopCall,
   encodeOwnerRepayCall,
   encodeOwnerWithdrawCollateralCall,
@@ -64,6 +93,7 @@ import {
   encodeSetGuardConfigCall,
   encodeSetMarketCall,
   encodeSetOperatorCall,
+  encodeSetRemainingEquityBudgetCall,
   encodeSetRouterCall,
   encodeTransferOwnershipCall,
   encodeUnpauseCall,
@@ -78,64 +108,113 @@ import {
   type FlashLoopPositionOnchainState,
   type FlashLoopVaultOnchainState,
   type MorphoMarketParams,
+  type OperatorRepayParams,
 } from './flash-loop-codec.ts';
 import {
+  computeDynamicFeePlan,
+  type CurveNgPoolState,
+  type DynamicFeePlanInput,
+  type LocalCurveApyPoolBundle,
+} from './flash-loop-math.ts';
+import {
+  findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_WALLET_FILE,
   MORPHO_APY_USDC_LLTV_18,
+  sanitizeEndpointLabel,
   sanitizeFlashLoopError,
   validWsRpcUrl,
+  type FlashLoopMarketKey,
 } from './flash-loop-types.ts';
+import type { BlockHeadInfo } from './flash-loop-watcher.ts';
 import {
   formatRawUnits,
   parseDecimalToRaw,
 } from './wallet.ts';
 
-/** Operator 交易白名单硬上限：循环贷开平仓 <= 2.2M Gas / 0.15 ETH；应急暂停 <= 150k Gas / 0.02 ETH。 */
+/** Operator 交易白名单硬上限（L084 区分开仓与减险/急停独立预算）： */
 export const MAX_FLASH_LOOP_EXEC_GAS_LIMIT = 2_200_000n;
-export const MAX_FLASH_LOOP_EXEC_FEE_WEI = 150_000_000_000_000_000n;
+export const MAX_FLASH_LOOP_EXEC_FEE_WEI = 150_000_000_000_000_000n; // 0.15 ETH 常态开/平仓
+export const MAX_FLASH_LOOP_EMERGENCY_DELOOP_GAS_LIMIT = 2_600_000n;
+export const MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI = 750_000_000_000_000_000n; // 0.75 ETH L084 危机减杠杆高 Gas 预算
+export const MAX_FLASH_LOOP_OPERATOR_REPAY_GAS_LIMIT = 450_000n;
+export const MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI = 200_000_000_000_000_000n; // 0.20 ETH L084 危机直还高 Gas 预算
 export const MAX_FLASH_LOOP_PAUSE_GAS_LIMIT = 150_000n;
-export const MAX_FLASH_LOOP_PAUSE_FEE_WEI = 20_000_000_000_000_000n;
+export const MAX_FLASH_LOOP_PAUSE_FEE_WEI = 150_000_000_000_000_000n; // 0.15 ETH L084 急停可在 500+ gwei 生效
+export const MAX_FLASH_LOOP_OPERATOR_BRIBE_WEI = 1_000_000_000_000_000_000n; // 1.0 ETH 绝对软上限（须同时 <= vault.maxBribeWei）
 export const DEFAULT_FLASH_LOOP_PRIORITY_FEE_WEI = 2_000_000_000n; // 2 gwei
+export const DEFAULT_EMERGENCY_MAX_GAS_GWEI = 600;
 
 const PRIVATE_KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const ZERO_ADDR_RE = /^0x0{40}$/i;
-const UINT256_MAX = (1n << 256n) - 1n;
+const UINT256_MAX = MORPHO_LOOP_UINT256_MAX;
 const MAX_DEPOSIT_USDC_RAW = 10_000_000n * 1_000_000n;
+const MAX_DEPOSIT_APX_RAW = 10_000_000n * (10n ** 18n);
+const MAX_WALLET_RPC_URLS = 6;
 
 const USDC_LOWER = lower(APYX_CONTRACTS.usdc);
 const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
 const APY_LOWER = lower(APYX_CONTRACTS.apyUsd);
+const CURVE_APX_USDC_LOWER = lower(APYX_CONTRACTS.curveApxUsdc);
+const CURVE_APY_APX_LOWER = lower(APYX_CONTRACTS.curveApyApx);
 const MORPHO_BLUE_LOWER = lower(APYX_CONTRACTS.morphoBlue);
 const MULTICALL3_LOWER = lower(APYX_CONTRACTS.multicall3);
 const CR_ORACLE_LOWER = lower(APYX_CONTRACTS.crOracle);
+const STRC_ORACLE_LOWER = lower(APYX_CONTRACTS.strcOracle);
 const PARASWAP_V62_LOWER = lower(FLASH_LOOP_CONTRACTS.paraswapV62);
 const PENDLE_V4_LOWER = lower(FLASH_LOOP_CONTRACTS.pendleV4);
+const CURVE_ROUTER_NG_LOWER = lower(FLASH_LOOP_CONTRACTS.curveRouterNg);
 const APYX_MARKET_ID_LOWER = lower(FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
 const ONE_WAD_CALL = encodeCall(ABI_SELECTORS.convertToAssets, [encodeUint256(10n ** 18n)]);
+const SPOT_PROBE_1K_USDC_RAW = 1_000n * 1_000_000n;
+const SPOT_PROBE_1K_18D_RAW = 1_000n * (10n ** 18n);
 
 export interface SerializedFlashLoopGuardConfig {
   maxBuyPrice: string;
   minSellPrice: string;
+  emergencyMinSellPrice: string;
   maxLtvBps: number;
+  emergencyLtvBps: number;
   maxTotalDebt: string;
+  maxDebtIncreasePerTx: string;
   maxEquityPerTx: string;
   maxEquityTopUpPerTx: string;
+  maxBribeWei: string;
   allowOperatorDeLoop: boolean;
 }
 
-/** 正式运行钱包文件（apyx-flash-loop-wallet.json，0o600，通用无特征 MorphoLoopVault 冷热分权绑定）。 */
+/** 正式运行钱包文件（apyx-flash-loop-wallet.json，0o600，通用无特征 MorphoLoopVault v2 冷热分权绑定）。 */
 export interface FlashLoopWalletFile {
   operatorPrivateKey: string;
   vaultAddress: string;
   expectedOwner: string;
   expectedCodeHash: string;
   marketId: string;
-  /** 独立 Flashbots/Builder 签名身份私钥（与交易签名热钱包分离，自动生成持久化）。 */
+  /** 独立 Flashbots/Builder 签名身份私钥（与交易签名热钱包严格隔离，绝不复用 operatorPrivateKey）。 */
   flashbotsIdentityKey?: string;
   rpcUrl?: string;
+  /** 可选多主网 RPC 备选列表（按序故障转移并结合 vaultHeadIsCurrent 防裂脑）。 */
+  rpcUrls?: string[];
   wsRpcUrl?: string;
+  /** 可选已部署并加入白名单的无状态 PoolSwapAdapter 合约地址。 */
+  adapterAddress?: string;
+}
+
+export interface InlineCurvePoolTelemetry {
+  amp: string;
+  feeRaw: string;
+  offpegFeeMultiplierRaw: string;
+  balance0Raw: string;
+  balance1Raw: string;
+  /** 1,000 单位买探针产出（coin1 -> coin0，最小单位字符串）。 */
+  spotBuyOutRaw: string | null;
+  /** 1,000 单位卖探针产出（coin0 -> coin1，最小单位字符串）。 */
+  spotSellOutRaw: string | null;
+  /** 买 1 单位 coin0 所需 coin1 单价。 */
+  spotBuyPrice: number | null;
+  /** 卖 1 单位 coin0 所得 coin1 单价。 */
+  spotSellPrice: number | null;
 }
 
 export interface FlashLoopOnchainStatus {
@@ -154,15 +233,31 @@ export interface FlashLoopOnchainStatus {
   codeMissing: boolean;
   stateReadUnauthorized: boolean;
   marketMatches: boolean;
+  marketKey?: FlashLoopMarketKey | null;
   operatorMatches: boolean;
   ownerSeparationOk: boolean;
   paraswapAllowed: boolean | null;
   pendleAllowed: boolean | null;
+  curveNgAllowed?: boolean | null;
+  adapterAllowed?: boolean | null;
+  adapterAddress?: string | null;
   vaultEthWei: string | null;
   apxBalance: string | null;
   vaultRate18: string | null;
   cappedCr1e8: string | null;
   cappedCrUpdatedAtMs: number | null;
+  /** S1 同块内联采集：Curve 双池、Morpho IRM 链上实时借款 APY 与协议基本面防接飞刀遥测。 */
+  inlineCurveApxUsdc?: InlineCurvePoolTelemetry | null;
+  inlineCurveApyApx?: InlineCurvePoolTelemetry | null;
+  inlineLocalPools?: LocalCurveApyPoolBundle | null;
+  inlineMorphoMarket?: MorphoOnchainMarket | null;
+  inlineBorrowRatePerSecondWad?: string | null;
+  inlineBorrowApyPct?: number | null;
+  inlineVaultTotalAssets18?: string | null;
+  inlineVaultTotalSupply18?: string | null;
+  inlineStrcOracle1e8?: string | null;
+  inlineStrcOracleUpdatedAtMs?: number | null;
+  inlineApxTotalSupply18?: string | null;
   vaultState: FlashLoopVaultOnchainState | null;
   positionState: FlashLoopPositionOnchainState | null;
   checkedAt: number;
@@ -170,8 +265,9 @@ export interface FlashLoopOnchainStatus {
 }
 
 export type FlashLoopOperatorAction =
-  | { kind: 'execute_flash_loop'; params: ExecuteFlashLoopParams }
-  | { kind: 'execute_de_loop'; params: ExecuteDeLoopParams }
+  | { kind: 'execute_flash_loop'; params: ExecuteFlashLoopParams; bribeWei?: bigint }
+  | { kind: 'execute_de_loop'; params: ExecuteDeLoopParams; bribeWei?: bigint; emergency?: boolean }
+  | { kind: 'operator_repay'; params: OperatorRepayParams; bribeWei?: bigint; emergency?: boolean }
   | { kind: 'emergency_pause' };
 
 export type FlashLoopOperatorTxKind = FlashLoopOperatorAction['kind'];
@@ -186,6 +282,9 @@ export interface PlannedFlashLoopOperatorTx {
   gasLimit: string;
   maxFeePerGas: string;
   maxPriorityFeePerGas: string;
+  /** Operator 自身 ETH 条件贿赂（wei，默认 '0'，严格 <= maxBribeWeiCap，红线 #5）。 */
+  bribeWei: string;
+  maxBribeWeiCap: string;
   worstFeeWei: string;
   maxFeeWeiCap: string;
   maxGasLimitCap: string;
@@ -211,17 +310,21 @@ function isNonZeroAddress(addr: unknown): addr is string {
   return isAddress(addr) && !ZERO_ADDR_RE.test(addr);
 }
 
-function generateIdentityPrivateKey(): string {
+function generateIdentityPrivateKey(excludeAddress?: string): string {
+  const excl = excludeAddress ? lower(excludeAddress) : null;
   for (;;) {
     const key = `0x${randomBytes(32).toString('hex')}`;
     try {
-      addressOf(key);
-      return key;
+      const addr = lower(addressOf(key));
+      if (!excl || addr !== excl) return key;
     } catch {
       // retry on negligible out-of-range scalar
     }
   }
 }
+
+/** 内存临时身份私钥表：当钱包对象缺少 flashbotsIdentityKey 时生成独立临时密钥，绝不回退复用 operatorPrivateKey（P2-13）。 */
+const ephemeralIdentityKeys = new Map<string, string>();
 
 function normalizePrivateKeyInput(rawKey: unknown, label: string): { privateKey: string; address: string } {
   const keyInput = typeof rawKey === 'string' ? rawKey.trim() : '';
@@ -242,6 +345,29 @@ function parseOptionalEthRpcField(raw: unknown): string | undefined {
     throw new ContractError(400, 'invalid_rpc', '以太坊主网 RPC 地址须为 https://（本机或内网自建节点允许 http://），且不可含账号密码');
   }
   return raw.trim();
+}
+
+function parseOptionalEthRpcListField(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new ContractError(400, 'invalid_rpc', 'rpcUrls 须为以太坊 RPC URL 字符串数组');
+  }
+  if (raw.length > MAX_WALLET_RPC_URLS) {
+    throw new ContractError(400, 'invalid_rpc', `rpcUrls 最多配置 ${MAX_WALLET_RPC_URLS} 个备选节点`);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !validEthRpcUrl(item.trim())) {
+      throw new ContractError(400, 'invalid_rpc', 'rpcUrls 中包含无效的以太坊 RPC 地址');
+    }
+    const clean = item.trim();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 function parseOptionalWsRpcField(raw: unknown): string | undefined {
@@ -272,8 +398,31 @@ export function flashLoopMarketId(wallet: Pick<FlashLoopWalletFile, 'marketId'>)
   return wallet.marketId.toLowerCase();
 }
 
-export function flashLoopIdentityPrivateKey(wallet: Pick<FlashLoopWalletFile, 'operatorPrivateKey' | 'flashbotsIdentityKey'>): string {
-  return wallet.flashbotsIdentityKey ?? wallet.operatorPrivateKey;
+/**
+ * 获取 Flashbots / MEV-Share EIP-191 身份签名私钥（P2-13）：
+ * 绝不复用 operatorPrivateKey！若缺失或与 operator 碰撞，自动签发并缓存独立内存临时身份私钥，杜绝 EIP-191 混域身份暴露。
+ */
+export function flashLoopIdentityPrivateKey(
+  wallet: Pick<FlashLoopWalletFile, 'operatorPrivateKey' | 'flashbotsIdentityKey'> & { vaultAddress?: string },
+): string {
+  const opAddr = lower(addressOf(wallet.operatorPrivateKey));
+  if (typeof wallet.flashbotsIdentityKey === 'string' && PRIVATE_KEY_RE.test(wallet.flashbotsIdentityKey)) {
+    try {
+      const idAddr = lower(addressOf(wallet.flashbotsIdentityKey));
+      if (idAddr !== opAddr) {
+        return wallet.flashbotsIdentityKey;
+      }
+    } catch {
+      // fall through to ephemeral distinct key
+    }
+  }
+  const cacheKey = `${wallet.vaultAddress ? lower(wallet.vaultAddress) : 'vault'}:${opAddr}`;
+  let eph = ephemeralIdentityKeys.get(cacheKey);
+  if (!eph) {
+    eph = generateIdentityPrivateKey(opAddr);
+    ephemeralIdentityKeys.set(cacheKey, eph);
+  }
+  return eph;
 }
 
 export function flashLoopRpcHost(rpcUrl: string | undefined): string {
@@ -281,11 +430,32 @@ export function flashLoopRpcHost(rpcUrl: string | undefined): string {
   try { return new URL(rpcUrl).hostname; } catch { return '自定义以太坊节点'; }
 }
 
-export function resolveFlashLoopRpcUrl(wallet: { rpcUrl?: string } | null): string {
-  if (wallet?.rpcUrl && validEthRpcUrl(wallet.rpcUrl)) return wallet.rpcUrl;
-  const envUrl = process.env.APYX_ETH_RPC_URL?.trim();
-  if (envUrl && validEthRpcUrl(envUrl)) return envUrl;
-  return DEFAULT_ETH_RPC_URLS[0];
+/** 解析优先级排序并去重后的执行端多 RPC 节点列表（wallet.rpcUrl -> wallet.rpcUrls -> configRpcUrls -> env -> DEFAULT_ETH_RPC_URLS）。 */
+export function resolveFlashLoopRpcUrls(
+  wallet: { rpcUrl?: string; rpcUrls?: readonly string[] } | null,
+  extraConfigRpcUrls?: readonly string[],
+): string[] {
+  const out: string[] = [];
+  const push = (u: string | undefined): void => {
+    if (!u) return;
+    const clean = u.trim();
+    if (!validEthRpcUrl(clean)) return;
+    if (!out.includes(clean)) out.push(clean);
+  };
+  push(wallet?.rpcUrl);
+  if (wallet?.rpcUrls) {
+    for (const u of wallet.rpcUrls) push(u);
+  }
+  if (extraConfigRpcUrls) {
+    for (const u of extraConfigRpcUrls) push(u);
+  }
+  push(process.env.APYX_ETH_RPC_URL);
+  for (const u of DEFAULT_ETH_RPC_URLS) push(u);
+  return out;
+}
+
+export function resolveFlashLoopRpcUrl(wallet: { rpcUrl?: string; rpcUrls?: readonly string[] } | null): string {
+  return resolveFlashLoopRpcUrls(wallet)[0] ?? DEFAULT_ETH_RPC_URLS[0];
 }
 
 export function resolveFlashLoopWsRpcUrl(wallet: { wsRpcUrl?: string } | null): string | null {
@@ -293,26 +463,229 @@ export function resolveFlashLoopWsRpcUrl(wallet: { wsRpcUrl?: string } | null): 
   return null;
 }
 
+// ============================================================================
+// 多 RPC 故障转移与防裂脑高水位客户端（P1-12 / R7）
+// ============================================================================
+
+export interface FailoverFlashLoopRpc extends RpcClient {
+  activeEndpointLabel(): string;
+  getHighWatermark(): number;
+  recordHighWatermark(blockNumber: number): void;
+}
+
+export interface FailoverFlashLoopRpcOptions {
+  urls: readonly string[];
+  createClient?: (url: string) => RpcClient;
+  timeoutMs?: number;
+  cooldownMs?: number;
+  fetchImpl?: FetchLike;
+  signal?: AbortSignal;
+  now?: () => number;
+  initialHighWatermark?: number;
+}
+
+function isHeadValidForWatermark(block: unknown, nowMs: number, minHeight: number): { ok: true; num: number } | { ok: false; reason: string } {
+  if (!block || typeof block !== 'object') return { ok: false, reason: '返回空区块' };
+  const obj = block as { number?: unknown; timestamp?: unknown };
+  if (typeof obj.number !== 'string' || !/^0x[0-9a-fA-F]+$/.test(obj.number)) {
+    return { ok: false, reason: '区块号无效' };
+  }
+  const num = Number(quantity(obj.number));
+  if (typeof obj.timestamp === 'string' && /^0x[0-9a-fA-F]+$/.test(obj.timestamp)) {
+    const tsMs = Number(quantity(obj.timestamp)) * 1000;
+    if (!vaultHeadIsCurrent(num, tsMs, nowMs, minHeight)) {
+      return { ok: false, reason: `节点块高(${num})落后于高水位(${minHeight})或区块时间过期` };
+    }
+    return { ok: true, num };
+  }
+  if (num < minHeight) {
+    return { ok: false, reason: `节点块高(${num})低于高水位(${minHeight})` };
+  }
+  return { ok: true, num };
+}
+
+/**
+ * 创建带 60s Keep-Alive、冷却故障转移与 vaultHeadIsCurrent 防裂脑高水位的执行端多 RPC 客户端（P1-12 + S4）。
+ * - 传输错误/超时/HTTP 429/5xx 或检测到切到滞后/倒退备节点时，当前端点进入冷却并自动顺延至下一可用节点；
+ * - 确定性业务 RpcError（如 execution reverted / code 3）直接向上抛出，不误判节点宕机。
+ */
+export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions): FailoverFlashLoopRpc {
+  const validUrls: string[] = [];
+  for (const raw of options.urls) {
+    const clean = raw.trim();
+    if (validEthRpcUrl(clean) && !validUrls.includes(clean)) validUrls.push(clean);
+  }
+  if (validUrls.length === 0) {
+    throw new Error('createFailoverFlashLoopRpc 至少需要 1 个合法 RPC 端点');
+  }
+  const now = options.now ?? Date.now;
+  const cooldownMs = Math.max(1_000, Math.floor(options.cooldownMs ?? 30_000));
+  const timeoutMs = options.timeoutMs ?? 4_000;
+  const keepAliveFetch = createKeepAliveFetch(options.fetchImpl);
+
+  const clients = validUrls.map(url => ({
+    url,
+    label: sanitizeEndpointLabel(url),
+    client: options.createClient
+      ? options.createClient(url)
+      : createRpc({ url, fetchImpl: keepAliveFetch, timeoutMs, signal: options.signal }),
+    cooldownUntil: 0,
+  }));
+
+  let activeIdx = 0;
+  let highWatermark = Math.max(0, Math.floor(options.initialHighWatermark ?? 0));
+
+  function orderedIndices(): number[] {
+    const t = now();
+    const ready: number[] = [];
+    const cooling: number[] = [];
+    for (let offset = 0; offset < clients.length; offset++) {
+      const idx = (activeIdx + offset) % clients.length;
+      if (clients[idx]!.cooldownUntil <= t) ready.push(idx);
+      else cooling.push(idx);
+    }
+    return [...ready, ...cooling];
+  }
+
+  function recordHighWatermark(blockNumber: number): void {
+    if (Number.isSafeInteger(blockNumber) && blockNumber > highWatermark) {
+      highWatermark = blockNumber;
+    }
+  }
+
+  function isRetryableRpcError(err: unknown): boolean {
+    if (err instanceof RpcTransportError) return true;
+    if (err instanceof RpcError) {
+      // 确定性 EVM revert (code 3) / invalid params (-32602) 不切换节点
+      if (err.code === 3 || err.code === -32600 || err.code === -32602) return false;
+      return err.code === -32603 || err.code === -32005 || err.code === 429 || err.code === 408 || (err.code >= 500 && err.code < 600);
+    }
+    return true;
+  }
+
+  async function request(method: string, params: readonly unknown[], timeout = timeoutMs): Promise<unknown> {
+    let lastError: unknown = null;
+    for (const idx of orderedIndices()) {
+      const target = clients[idx]!;
+      try {
+        const res = await target.client.request(method, params, timeout);
+        if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
+          const check = isHeadValidForWatermark(res, now(), highWatermark);
+          if (!check.ok) {
+            target.cooldownUntil = now() + cooldownMs;
+            lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
+            continue;
+          }
+          recordHighWatermark(check.num);
+        }
+        activeIdx = idx;
+        return res;
+      } catch (err) {
+        if (!isRetryableRpcError(err)) throw err;
+        target.cooldownUntil = now() + cooldownMs;
+        lastError = err;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new RpcTransportError('全部以太坊 RPC 端点均不可用');
+  }
+
+  async function batch(calls: readonly RpcCall[], timeout = timeoutMs): Promise<RpcOutcome[]> {
+    let lastError: unknown = null;
+    const latestBlockIdx = calls.findIndex(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'latest');
+    for (const idx of orderedIndices()) {
+      const target = clients[idx]!;
+      try {
+        const outcomes = await target.client.batch(calls, timeout);
+        if (latestBlockIdx >= 0) {
+          const blockOut = outcomes[latestBlockIdx];
+          if (blockOut && blockOut.ok) {
+            const check = isHeadValidForWatermark(blockOut.result, now(), highWatermark);
+            if (!check.ok) {
+              target.cooldownUntil = now() + cooldownMs;
+              lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
+              continue;
+            }
+            recordHighWatermark(check.num);
+          }
+        }
+        activeIdx = idx;
+        return outcomes;
+      } catch (err) {
+        if (!isRetryableRpcError(err)) throw err;
+        target.cooldownUntil = now() + cooldownMs;
+        lastError = err;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new RpcTransportError('全部以太坊 RPC 端点批量调用均失败');
+  }
+
+  return {
+    request,
+    batch,
+    activeEndpointLabel: () => clients[activeIdx]!.label,
+    getHighWatermark: () => highWatermark,
+    recordHighWatermark,
+  };
+}
+
+// ============================================================================
+// GuardConfig v2（11 字段，含独立 emergencyLtvBps 滞回隔离带）解析与序列化
+// ============================================================================
+
 const GUARD_CONFIG_ALLOWED_KEYS = new Set([
   'maxBuyPrice',
   'maxBuyPriceRaw',
   'minSellPrice',
   'minSellPriceRaw',
+  'emergencyMinSellPrice',
+  'emergencyMinSellPriceRaw',
   'maxLtvBps',
+  'emergencyLtvBps',
   'maxTotalDebt',
   'maxTotalDebtRaw',
+  'maxDebtIncreasePerTx',
+  'maxDebtIncreasePerTxRaw',
   'maxEquityPerTx',
   'maxEquityPerTxRaw',
   'maxEquityTopUpPerTx',
   'maxEquityTopUpPerTxRaw',
+  'maxBribeWei',
+  'maxBribeWeiRaw',
   'allowOperatorDeLoop',
 ]);
+
+function normalizeLoanDecimals(loanDecimals?: number): number {
+  if (loanDecimals === undefined) return APYX_DECIMALS.usdc;
+  if (!Number.isSafeInteger(loanDecimals) || loanDecimals < 0 || loanDecimals > 30) {
+    throw new ContractError(400, 'invalid_loan_decimals', 'loanDecimals 须为 0..30 的整数');
+  }
+  return loanDecimals;
+}
+
+function defaultGuardConfigForDecimals(loanDecimals: number): FlashLoopGuardConfig {
+  const scaleLoan = (v6: bigint): bigint => {
+    if (loanDecimals === APYX_DECIMALS.usdc) return v6;
+    if (loanDecimals > APYX_DECIMALS.usdc) return v6 * (10n ** BigInt(loanDecimals - APYX_DECIMALS.usdc));
+    return v6 / (10n ** BigInt(APYX_DECIMALS.usdc - loanDecimals));
+  };
+  const D = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  return {
+    ...D,
+    maxTotalDebt: scaleLoan(D.maxTotalDebt),
+    maxDebtIncreasePerTx: scaleLoan(D.maxDebtIncreasePerTx),
+    maxEquityPerTx: scaleLoan(D.maxEquityPerTx),
+    maxEquityTopUpPerTx: scaleLoan(D.maxEquityTopUpPerTx),
+  };
+}
 
 export function parseFlashLoopGuardConfigInput(
   rawCfg: unknown,
   marketLltv: bigint = MORPHO_APY_USDC_LLTV_18,
+  loanDecimals: number = APYX_DECIMALS.usdc,
 ): FlashLoopGuardConfig {
-  if (rawCfg === undefined || rawCfg === null) return { ...DEFAULT_FLASH_LOOP_GUARD_CONFIG };
+  const decimals = normalizeLoanDecimals(loanDecimals);
+  const D = defaultGuardConfigForDecimals(decimals);
+  if (rawCfg === undefined || rawCfg === null) return { ...D };
   if (typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
     throw new ContractError(400, 'invalid_guard_config', 'guardConfig 须为 JSON 对象');
   }
@@ -350,15 +723,50 @@ export function parseFlashLoopGuardConfigInput(
     return hasRaw ? obj[rawKey] : obj[plainKey];
   };
 
-  const D = DEFAULT_FLASH_LOOP_GUARD_CONFIG;
+  const maxBuyPrice = uBig(pickAlias('maxBuyPriceRaw', 'maxBuyPrice'), D.maxBuyPrice, 'maxBuyPrice');
+  const minSellPrice = uBig(pickAlias('minSellPriceRaw', 'minSellPrice'), D.minSellPrice, 'minSellPrice');
+  const defaultEmergencySell = D.emergencyMinSellPrice <= minSellPrice ? D.emergencyMinSellPrice : minSellPrice;
+  const emergencyMinSellPrice = uBig(
+    pickAlias('emergencyMinSellPriceRaw', 'emergencyMinSellPrice'),
+    defaultEmergencySell,
+    'emergencyMinSellPrice',
+  );
+  const maxTotalDebt = uBig(pickAlias('maxTotalDebtRaw', 'maxTotalDebt'), D.maxTotalDebt, 'maxTotalDebt');
+  const defaultMaxDebtIncrease = D.maxDebtIncreasePerTx <= maxTotalDebt || maxTotalDebt === 0n
+    ? D.maxDebtIncreasePerTx
+    : maxTotalDebt;
+  const maxDebtIncreasePerTx = uBig(
+    pickAlias('maxDebtIncreasePerTxRaw', 'maxDebtIncreasePerTx'),
+    defaultMaxDebtIncrease,
+    'maxDebtIncreasePerTx',
+  );
+  const maxEquityPerTx = uBig(pickAlias('maxEquityPerTxRaw', 'maxEquityPerTx'), D.maxEquityPerTx, 'maxEquityPerTx');
+  const maxEquityTopUpPerTx = uBig(
+    pickAlias('maxEquityTopUpPerTxRaw', 'maxEquityTopUpPerTx'),
+    D.maxEquityTopUpPerTx,
+    'maxEquityTopUpPerTx',
+  );
+  const maxBribeWei = uBig(pickAlias('maxBribeWeiRaw', 'maxBribeWei'), D.maxBribeWei, 'maxBribeWei');
+
+  const maxLtvBps = uInt(obj.maxLtvBps, D.maxLtvBps, 'maxLtvBps');
+  const maxStrictLtvBps = marketLltv > 10n ** 14n ? Number((marketLltv - 1n) / 10n ** 14n) : 0;
+  const defaultEmergencyLtvBps = emergencyMinSellPrice === minSellPrice
+    ? 0
+    : Math.min(maxStrictLtvBps, Math.max(D.emergencyLtvBps, maxLtvBps + MORPHO_LOOP_MIN_EMERGENCY_LTV_GAP_BPS));
+  const emergencyLtvBps = uInt(obj.emergencyLtvBps, defaultEmergencyLtvBps, 'emergencyLtvBps');
+
   try {
     return validateFlashLoopGuardConfig({
-      maxBuyPrice: uBig(pickAlias('maxBuyPriceRaw', 'maxBuyPrice'), D.maxBuyPrice, 'maxBuyPrice'),
-      minSellPrice: uBig(pickAlias('minSellPriceRaw', 'minSellPrice'), D.minSellPrice, 'minSellPrice'),
-      maxLtvBps: uInt(obj.maxLtvBps, D.maxLtvBps, 'maxLtvBps'),
-      maxTotalDebt: uBig(pickAlias('maxTotalDebtRaw', 'maxTotalDebt'), D.maxTotalDebt, 'maxTotalDebt'),
-      maxEquityPerTx: uBig(pickAlias('maxEquityPerTxRaw', 'maxEquityPerTx'), D.maxEquityPerTx, 'maxEquityPerTx'),
-      maxEquityTopUpPerTx: uBig(pickAlias('maxEquityTopUpPerTxRaw', 'maxEquityTopUpPerTx'), D.maxEquityTopUpPerTx, 'maxEquityTopUpPerTx'),
+      maxBuyPrice,
+      minSellPrice,
+      emergencyMinSellPrice,
+      maxLtvBps,
+      emergencyLtvBps,
+      maxTotalDebt,
+      maxDebtIncreasePerTx,
+      maxEquityPerTx,
+      maxEquityTopUpPerTx,
+      maxBribeWei,
       allowOperatorDeLoop: uBool(obj.allowOperatorDeLoop, D.allowOperatorDeLoop, 'allowOperatorDeLoop'),
     }, marketLltv);
   } catch (error) {
@@ -374,10 +782,14 @@ export function serializeFlashLoopGuardConfig(
   return {
     maxBuyPrice: valid.maxBuyPrice.toString(),
     minSellPrice: valid.minSellPrice.toString(),
+    emergencyMinSellPrice: valid.emergencyMinSellPrice.toString(),
     maxLtvBps: valid.maxLtvBps,
+    emergencyLtvBps: valid.emergencyLtvBps,
     maxTotalDebt: valid.maxTotalDebt.toString(),
+    maxDebtIncreasePerTx: valid.maxDebtIncreasePerTx.toString(),
     maxEquityPerTx: valid.maxEquityPerTx.toString(),
     maxEquityTopUpPerTx: valid.maxEquityTopUpPerTx.toString(),
+    maxBribeWei: valid.maxBribeWei.toString(),
     allowOperatorDeLoop: valid.allowOperatorDeLoop,
   };
 }
@@ -385,9 +797,14 @@ export function serializeFlashLoopGuardConfig(
 export function deserializeFlashLoopGuardConfig(
   raw: SerializedFlashLoopGuardConfig,
   marketLltv: bigint = MORPHO_APY_USDC_LLTV_18,
+  loanDecimals: number = APYX_DECIMALS.usdc,
 ): FlashLoopGuardConfig {
-  return parseFlashLoopGuardConfigInput(raw, marketLltv);
+  return parseFlashLoopGuardConfigInput(raw, marketLltv, loanDecimals);
 }
+
+// ============================================================================
+// 钱包文件校验、原子写盘与绑定解析（支持多市场 + 多 RPC + 独立身份密钥）
+// ============================================================================
 
 function validWalletObject(value: unknown): value is FlashLoopWalletFile {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -400,14 +817,16 @@ function validWalletObject(value: unknown): value is FlashLoopWalletFile {
     'marketId',
     'flashbotsIdentityKey',
     'rpcUrl',
+    'rpcUrls',
     'wsRpcUrl',
+    'adapterAddress',
   ]);
   if (Object.keys(raw).some(k => !allowed.has(k))) return false;
   if (typeof raw.operatorPrivateKey !== 'string' || !PRIVATE_KEY_RE.test(raw.operatorPrivateKey)) return false;
   if (!isNonZeroAddress(raw.vaultAddress)) return false;
   if (!isNonZeroAddress(raw.expectedOwner)) return false;
   if (!isValidExpectedCodeHash(raw.expectedCodeHash)) return false;
-  if (typeof raw.marketId !== 'string' || !BYTES32_RE.test(raw.marketId) || raw.marketId.toLowerCase() !== APYX_MARKET_ID_LOWER) {
+  if (typeof raw.marketId !== 'string' || !BYTES32_RE.test(raw.marketId) || !findFlashLoopMarketById(raw.marketId)) {
     return false;
   }
   let opAddr: string;
@@ -417,10 +836,23 @@ function validWalletObject(value: unknown): value is FlashLoopWalletFile {
   if (opAddr === vaultAddr || ownerAddr === opAddr || ownerAddr === vaultAddr) return false;
   if (raw.flashbotsIdentityKey !== undefined) {
     if (typeof raw.flashbotsIdentityKey !== 'string' || !PRIVATE_KEY_RE.test(raw.flashbotsIdentityKey)) return false;
-    try { addressOf(raw.flashbotsIdentityKey); } catch { return false; }
+    try {
+      const idAddr = lower(addressOf(raw.flashbotsIdentityKey));
+      // P2-13：严格禁止 flashbotsIdentityKey 与 operatorPrivateKey 相同
+      if (idAddr === opAddr || idAddr === vaultAddr || idAddr === ownerAddr) return false;
+    } catch { return false; }
   }
   if (raw.rpcUrl !== undefined && !validEthRpcUrl(raw.rpcUrl)) return false;
+  if (raw.rpcUrls !== undefined) {
+    if (!Array.isArray(raw.rpcUrls) || raw.rpcUrls.length > MAX_WALLET_RPC_URLS) return false;
+    if (raw.rpcUrls.some(u => typeof u !== 'string' || !validEthRpcUrl(u))) return false;
+  }
   if (raw.wsRpcUrl !== undefined && !validWsRpcUrl(raw.wsRpcUrl)) return false;
+  if (raw.adapterAddress !== undefined) {
+    if (!isNonZeroAddress(raw.adapterAddress)) return false;
+    const adapterLower = lower(raw.adapterAddress);
+    if (adapterLower === vaultAddr || adapterLower === opAddr || adapterLower === ownerAddr) return false;
+  }
   return true;
 }
 
@@ -486,6 +918,7 @@ export function readFlashLoopWallet(dir: string): FlashLoopWalletFile | null {
     expectedOwner: lower(parsed.expectedOwner),
     expectedCodeHash: parsed.expectedCodeHash.toLowerCase(),
     marketId: parsed.marketId.toLowerCase(),
+    ...(parsed.adapterAddress ? { adapterAddress: lower(parsed.adapterAddress) } : {}),
   };
 }
 
@@ -497,6 +930,7 @@ export function writeFlashLoopWallet(dir: string, wallet: FlashLoopWalletFile): 
     expectedOwner: lower(wallet.expectedOwner),
     expectedCodeHash: wallet.expectedCodeHash.toLowerCase(),
     marketId: wallet.marketId.toLowerCase(),
+    ...(wallet.adapterAddress ? { adapterAddress: lower(wallet.adapterAddress) } : {}),
   });
 }
 
@@ -512,10 +946,12 @@ export interface ParsedFlashLoopWalletSetup {
   expectedOwner: string;
   expectedCodeHash: string;
   marketId: string;
+  marketKey: FlashLoopMarketKey;
   identityAddress: string;
+  adapterAddress?: string;
 }
 
-/** 校验并规范化已部署 MorphoLoopVault 的绑定输入，强制 expectedOwner / expectedCodeHash / marketId 与冷热互斥。 */
+/** 校验并规范化已部署 MorphoLoopVault v2 的绑定输入，支持 apyUSD/USDC 与 apyUSD/apxUSD 双市场，强制身份私钥独立（P2-13）。 */
 export function parseFlashLoopWalletSetup(
   body: unknown,
   otherWallets: readonly string[],
@@ -532,7 +968,9 @@ export function parseFlashLoopWalletSetup(
     'marketId',
     'flashbotsIdentityKey',
     'rpcUrl',
+    'rpcUrls',
     'wsRpcUrl',
+    'adapterAddress',
   ]);
   for (const k of Object.keys(raw)) {
     if (!allowed.has(k)) throw new ContractError(400, 'unknown_field', `循环贷金库配置包含不支持的字段：${k}`);
@@ -562,8 +1000,9 @@ export function parseFlashLoopWalletSetup(
   const rawMarketId = typeof raw.marketId === 'string' && raw.marketId.trim()
     ? raw.marketId.trim().toLowerCase()
     : APYX_MARKET_ID_LOWER;
-  if (!BYTES32_RE.test(rawMarketId) || rawMarketId !== APYX_MARKET_ID_LOWER) {
-    throw new ContractError(400, 'invalid_market_id', `marketId 与当前 apyUSD / USDC Morpho 市场（${APYX_MARKET_ID_LOWER}）不一致`);
+  const marketSpec = BYTES32_RE.test(rawMarketId) ? findFlashLoopMarketById(rawMarketId) : null;
+  if (!marketSpec) {
+    throw new ContractError(400, 'invalid_market_id', `marketId 不在已支持的 Morpho 市场（apyUSD/USDC 或 apyUSD/apxUSD）白名单中`);
   }
 
   if (otherWallets.some(addr => isAddress(addr) && lower(addr) === operatorAddress)) {
@@ -574,12 +1013,32 @@ export function parseFlashLoopWalletSetup(
   }
 
   let flashbotsIdentityKey: string;
+  let identityAddress: string;
   if (raw.flashbotsIdentityKey !== undefined && raw.flashbotsIdentityKey !== null && raw.flashbotsIdentityKey !== '') {
-    flashbotsIdentityKey = normalizePrivateKeyInput(raw.flashbotsIdentityKey, 'Flashbots 身份签名私钥').privateKey;
+    const parsedId = normalizePrivateKeyInput(raw.flashbotsIdentityKey, 'Flashbots 身份签名私钥');
+    if (parsedId.address === operatorAddress || parsedId.address === vaultAddress || parsedId.address === expectedOwner) {
+      throw new ContractError(400, 'wallet_confusion', '安全拦截：Flashbots 身份私钥必须与 Operator/Owner/Vault 完全独立（禁止 EIP-191 混域复用，P2-13）');
+    }
+    flashbotsIdentityKey = parsedId.privateKey;
+    identityAddress = parsedId.address;
   } else {
-    flashbotsIdentityKey = generateIdentityPrivateKey();
+    flashbotsIdentityKey = generateIdentityPrivateKey(operatorAddress);
+    identityAddress = lower(addressOf(flashbotsIdentityKey));
   }
+
+  let adapterAddress: string | undefined;
+  if (raw.adapterAddress !== undefined && raw.adapterAddress !== null && raw.adapterAddress !== '') {
+    if (typeof raw.adapterAddress !== 'string' || !isNonZeroAddress(raw.adapterAddress.trim())) {
+      throw new ContractError(400, 'invalid_address', 'adapterAddress 须为非零以太坊合约地址');
+    }
+    adapterAddress = lower(raw.adapterAddress.trim());
+    if (adapterAddress === vaultAddress || adapterAddress === operatorAddress || adapterAddress === expectedOwner) {
+      throw new ContractError(400, 'wallet_confusion', 'adapterAddress 不能与 Vault/Operator/Owner 地址重合');
+    }
+  }
+
   const rpcUrl = parseOptionalEthRpcField(raw.rpcUrl);
+  const rpcUrls = parseOptionalEthRpcListField(raw.rpcUrls);
   const wsRpcUrl = parseOptionalWsRpcField(raw.wsRpcUrl);
 
   const wallet: FlashLoopWalletFile = {
@@ -587,10 +1046,12 @@ export function parseFlashLoopWalletSetup(
     vaultAddress,
     expectedOwner,
     expectedCodeHash: rawCodeHash,
-    marketId: rawMarketId,
+    marketId: marketSpec.marketId,
     flashbotsIdentityKey,
     ...(rpcUrl ? { rpcUrl } : {}),
+    ...(rpcUrls && rpcUrls.length > 0 ? { rpcUrls } : {}),
     ...(wsRpcUrl ? { wsRpcUrl } : {}),
+    ...(adapterAddress ? { adapterAddress } : {}),
   };
   return {
     wallet,
@@ -598,28 +1059,57 @@ export function parseFlashLoopWalletSetup(
     vaultAddress,
     expectedOwner,
     expectedCodeHash: rawCodeHash,
-    marketId: rawMarketId,
-    identityAddress: lower(addressOf(flashbotsIdentityKey)),
+    marketId: marketSpec.marketId,
+    marketKey: marketSpec.key,
+    identityAddress,
+    ...(adapterAddress ? { adapterAddress } : {}),
   };
 }
 
-export function parseFlashLoopWalletRpc(body: unknown): { rpcUrl?: string; wsRpcUrl?: string; hasRpcUrl: boolean; hasWsRpcUrl: boolean } {
+export function parseFlashLoopWalletRpc(body: unknown): {
+  rpcUrl?: string;
+  rpcUrls?: string[];
+  wsRpcUrl?: string;
+  adapterAddress?: string;
+  hasRpcUrl: boolean;
+  hasRpcUrls: boolean;
+  hasWsRpcUrl: boolean;
+  hasAdapterAddress: boolean;
+} {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
   }
   const raw = body as Record<string, unknown>;
+  const allowed = new Set(['rpcUrl', 'rpcUrls', 'wsRpcUrl', 'adapterAddress']);
   for (const k of Object.keys(raw)) {
-    if (k !== 'rpcUrl' && k !== 'wsRpcUrl') throw new ContractError(400, 'unknown_field', '请求体包含不支持的字段');
+    if (!allowed.has(k)) throw new ContractError(400, 'unknown_field', '请求体包含不支持的字段');
   }
   const hasRpcUrl = Object.hasOwn(raw, 'rpcUrl');
+  const hasRpcUrls = Object.hasOwn(raw, 'rpcUrls');
   const hasWsRpcUrl = Object.hasOwn(raw, 'wsRpcUrl');
+  const hasAdapterAddress = Object.hasOwn(raw, 'adapterAddress');
+  let adapterAddress: string | undefined;
+  if (hasAdapterAddress && raw.adapterAddress !== null && raw.adapterAddress !== '') {
+    if (typeof raw.adapterAddress !== 'string' || !isNonZeroAddress(raw.adapterAddress.trim())) {
+      throw new ContractError(400, 'invalid_address', 'adapterAddress 须为非零以太坊地址');
+    }
+    adapterAddress = lower(raw.adapterAddress.trim());
+  }
   return {
     hasRpcUrl,
+    hasRpcUrls,
     hasWsRpcUrl,
+    hasAdapterAddress,
     rpcUrl: hasRpcUrl ? parseOptionalEthRpcField(raw.rpcUrl) : undefined,
+    rpcUrls: hasRpcUrls ? parseOptionalEthRpcListField(raw.rpcUrls) : undefined,
     wsRpcUrl: hasWsRpcUrl ? parseOptionalWsRpcField(raw.wsRpcUrl) : undefined,
+    adapterAddress,
   };
 }
+
+// ============================================================================
+// 同块单批 Multicall3 链上读取（S1 + P1-12 + v2 对齐）
+// ============================================================================
 
 function parseHexQuantity(value: unknown, label: string): bigint {
   if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) {
@@ -641,14 +1131,49 @@ function isDeterministicCallRevert(error: unknown): boolean {
     || dataStr.toLowerCase().includes(MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR);
 }
 
+export interface ReadFlashLoopOnchainOptions {
+  /** 来自 WS newHeads 的完整区块头；提供且包含 number/timestamp/baseFeePerGasWei 时跳过 Batch 1，单批 1-RTT 完成全量读取！ */
+  blockHeader?: BlockHeadInfo | null;
+  /** 可选防裂脑最小块高水位（<=0 不限）；结合 vaultHeadIsCurrent 拦截滞后/倒退节点。 */
+  minBlockNumber?: number;
+  /** 可选已部署无状态 PoolSwapAdapter 地址（同批读取 isRouterAllowed 状态）。 */
+  adapterAddress?: string | null;
+  /** 是否在同块 Multicall3 内联读取 Curve 双池数学参数/探针、Morpho IRM 与协议基本面（默认 true）。 */
+  inlineMarketTelemetry?: boolean;
+  /** 当同块 rateAtTarget 无法获取或显式要求时，按同 blockTag 直调 AdaptiveCurveIrm.borrowRateView 验证（默认 false，仅缺省兜底）。 */
+  directBorrowRateView?: boolean;
+}
+
+function tryDecodeUint(entry: { success: boolean; returnData: string } | undefined): bigint | null {
+  if (!entry || !entry.success || entry.returnData.length < 66) return null;
+  try {
+    return decodeUint256(entry.returnData, 0);
+  } catch {
+    return null;
+  }
+}
+
+/** 独立在指定 blockTag 直调 AdaptiveCurveIrm.borrowRateView(MarketParams, Market) 读取链上每秒借款利率（1e18 WAD）。 */
+export async function readAdaptiveCurveBorrowRateView(
+  rpc: RpcClient,
+  marketParams: MorphoMarketParams,
+  market: MorphoOnchainMarket,
+  blockTag = 'latest',
+): Promise<{ ratePerSecondWad: bigint; borrowApyPct: number } | null> {
+  const data = encodeAdaptiveCurveBorrowRateView(marketParams, market);
+  const res = await rpc.request('eth_call', [{ to: lower(marketParams.irm), data }, blockTag]);
+  if (typeof res !== 'string' || res.length < 66) return null;
+  const rate = decodeAdaptiveCurveBorrowRateView(res);
+  const apy = borrowRatePerSecondToApy(rate);
+  if (apy === null) return null;
+  return { ratePerSecondWad: rate, borrowApyPct: apy * 100 };
+}
+
 /**
- * 两批同块锁定 JSON-RPC 读取 MorphoLoopVault 字节码指纹、隐私状态视图、白名单路由及公开同块参考数据：
- * - Batch 1：eth_chainId + eth_getBlockByNumber('latest', false) 锁住主网块高 blockTag；
- * - Batch 2（全部带 blockTag）：eth_getTransactionCount(operator)、eth_getCode(vault)、
- *   { from: operator } getState()、{ from: operator } getPositionState()、
- *   { from: operator } isRouterAllowed(ParaSwap)、{ from: operator } isRouterAllowed(Pendle)、
- *   公开 Multicall3（operator/vault ETH、vault apxUSD、apyUSD.convertToAssets(1e18)、CR Oracle latestRoundData）。
- * 注：MorphoLoopVault 全部只读视图启用了 onlyOwnerOrOperator 隐私门禁，绝不能放入 Multicall3。
+ * 同块锁定读取 MorphoLoopVault v2 字节码指纹、隐私状态视图（23 字）、白名单路由（ParaSwap/Pendle/Curve NG/Adapter）
+ * 及同块 Multicall3 内联 Curve 双池 balances/A/fee/get_dy + Morpho.market + AdaptiveCurveIrm + 协议基本面：
+ * - 当传入 WS newHeads 的 options.blockHeader 时，跳过 Batch 1 直接单批 1-RTT 完成全量同块锁定读取（S1）；
+ * - 严格保留所有金库只读视图以 { from: operator } 隐私调用，绝不塞入 Multicall3。
  */
 export async function readFlashLoopOnchainState(
   rpc: RpcClient,
@@ -657,31 +1182,65 @@ export async function readFlashLoopOnchainState(
   expectedCodeHash: string,
   expectedMarketId: string = APYX_MARKET_ID_LOWER,
   now = Date.now,
+  options: ReadFlashLoopOnchainOptions = {},
 ): Promise<FlashLoopOnchainStatus> {
   const vault = lower(vaultAddress);
   const operator = lower(operatorAddress);
   const expectedHashNorm = expectedCodeHash.toLowerCase();
   const expectedMarketNorm = expectedMarketId.toLowerCase();
+  const marketSpec = findFlashLoopMarketById(expectedMarketNorm);
+  const adapterLower = options.adapterAddress && isNonZeroAddress(options.adapterAddress)
+    ? lower(options.adapterAddress)
+    : null;
+  const inlineTelemetry = options.inlineMarketTelemetry !== false;
 
-  // Batch 1：校验主网并锁定同一块高
-  const headReplies = await rpc.batch([
-    { method: 'eth_chainId', params: [] },
-    { method: 'eth_getBlockByNumber', params: ['latest', false] },
-  ]);
-  const head = unwrap(headReplies);
-  const chainId = parseHexQuantity(head[0], 'eth_chainId');
-  if (chainId !== ETH_MAINNET_CHAIN_ID) {
-    throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
+  const canUsePassedHeader = Boolean(
+    options.blockHeader
+    && Number.isSafeInteger(options.blockHeader.number)
+    && options.blockHeader.number > 0
+    && options.blockHeader.timestamp !== null
+    && options.blockHeader.baseFeePerGasWei !== null,
+  );
+
+  let chainId = ETH_MAINNET_CHAIN_ID;
+  let blockNumber: number;
+  let blockTimestamp: number;
+  let baseFeePerGas: bigint;
+
+  if (canUsePassedHeader && options.blockHeader) {
+    blockNumber = options.blockHeader.number;
+    blockTimestamp = options.blockHeader.timestamp!;
+    baseFeePerGas = options.blockHeader.baseFeePerGasWei!;
+    if (options.minBlockNumber !== undefined && !vaultHeadIsCurrent(blockNumber, blockTimestamp, now(), options.minBlockNumber)) {
+      throw new Error(`透传区块头(${blockNumber})落后于高水位(${options.minBlockNumber})或区块时间异常`);
+    }
+  } else {
+    // Batch 1：校验主网并锁定同一块高
+    const headReplies = await rpc.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    ]);
+    const head = unwrap(headReplies);
+    chainId = parseHexQuantity(head[0], 'eth_chainId');
+    if (chainId !== ETH_MAINNET_CHAIN_ID) {
+      throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
+    }
+    const block = head[1] as { number?: unknown; timestamp?: unknown; baseFeePerGas?: unknown } | null;
+    if (!block || typeof block !== 'object') throw new Error('eth_getBlockByNumber 返回空区块');
+    blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
+    blockTimestamp = Number(parseHexQuantity(block.timestamp, 'block.timestamp')) * 1000;
+    baseFeePerGas = block.baseFeePerGas !== undefined ? parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas') : 0n;
+    if (options.minBlockNumber !== undefined && !vaultHeadIsCurrent(blockNumber, blockTimestamp, now(), options.minBlockNumber)) {
+      throw new Error(`RPC 区块头(${blockNumber})落后于高水位(${options.minBlockNumber})或区块时间过期`);
+    }
   }
-  const block = head[1] as { number?: unknown; timestamp?: unknown; baseFeePerGas?: unknown } | null;
-  if (!block || typeof block !== 'object') throw new Error('eth_getBlockByNumber 返回空区块');
-  const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
-  const blockTimestamp = Number(parseHexQuantity(block.timestamp, 'block.timestamp')) * 1000;
-  const baseFeePerGas = block.baseFeePerGas !== undefined ? parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas') : 0n;
-  const blockTag = `0x${BigInt(blockNumber).toString(16)}`;
 
-  // Batch 2：同块读取 Operator nonce、代码指纹、隐私视图与公开 Multicall3
+  const blockTag = `0x${BigInt(blockNumber).toString(16)}`;
+  const targetIrm = marketSpec?.irm ?? lower(FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm);
+
+  // 同块公开 Multicall3（前 5 项固定位序保持完全向后兼容，后 19 项内联 Curve 双池 + Morpho IRM + 协议防接飞刀基本面）
   const mcCalls: Multicall3Call[] = [
+    // [0..4] 核心基础 5 项
     { target: MULTICALL3_LOWER, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getEthBalance, [encodeAddress(operator)]) },
     { target: MULTICALL3_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.getEthBalance, [encodeAddress(vault)]) },
     { target: APX_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(vault)]) },
@@ -689,7 +1248,36 @@ export async function readFlashLoopOnchainState(
     { target: CR_ORACLE_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.latestRoundData) },
   ];
 
-  const replies = await rpc.batch([
+  if (inlineTelemetry) {
+    mcCalls.push(
+      // [5..11] Curve apxUSD/USDC（coins(0)=apxUSD 18d, coins(1)=USDC 6d）
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveA() },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveFee() },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveOffpegFeeMultiplier() },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveBalances(0) },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveBalances(1) },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveGetDy(1, 0, SPOT_PROBE_1K_USDC_RAW) },
+      { target: CURVE_APX_USDC_LOWER, allowFailure: true, callData: encodeCurveGetDy(0, 1, SPOT_PROBE_1K_18D_RAW) },
+      // [12..18] Curve apyUSD/apxUSD（coins(0)=apyUSD 18d, coins(1)=apxUSD 18d）
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveA() },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveFee() },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveOffpegFeeMultiplier() },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveBalances(0) },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveBalances(1) },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveGetDy(1, 0, SPOT_PROBE_1K_18D_RAW) },
+      { target: CURVE_APY_APX_LOWER, allowFailure: true, callData: encodeCurveGetDy(0, 1, SPOT_PROBE_1K_18D_RAW) },
+      // [19..20] Morpho Blue 市场状态 + AdaptiveCurveIrm.rateAtTarget（同块零额外 RTT 计算精确 borrowApy！）
+      { target: MORPHO_BLUE_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(expectedMarketNorm)]) },
+      { target: targetIrm, allowFailure: true, callData: encodeAdaptiveCurveRateAtTarget(expectedMarketNorm) },
+      // [21..24] 协议基本面（P0-5 防接飞刀：apyUSD totalAssets/totalSupply、STRC Oracle、apxUSD totalSupply）
+      { target: APY_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalAssets) },
+      { target: APY_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) },
+      { target: STRC_ORACLE_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.latestRoundData) },
+      { target: APX_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) },
+    );
+  }
+
+  const batchCalls: RpcCall[] = [
     { method: 'eth_getTransactionCount', params: [operator, blockTag] },
     { method: 'eth_getCode', params: [vault, blockTag] },
     { method: 'eth_call', params: [{ from: operator, to: vault, data: encodeGetStateCall() }, blockTag] },
@@ -697,7 +1285,26 @@ export async function readFlashLoopOnchainState(
     { method: 'eth_call', params: [{ from: operator, to: vault, data: encodeIsRouterAllowedCall(PARASWAP_V62_LOWER) }, blockTag] },
     { method: 'eth_call', params: [{ from: operator, to: vault, data: encodeIsRouterAllowedCall(PENDLE_V4_LOWER) }, blockTag] },
     { method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: encodeAggregate3(mcCalls) }, blockTag] },
-  ]);
+    { method: 'eth_call', params: [{ from: operator, to: vault, data: encodeIsRouterAllowedCall(CURVE_ROUTER_NG_LOWER) }, blockTag] },
+  ];
+  const chainIdIdx = canUsePassedHeader ? batchCalls.length : -1;
+  if (canUsePassedHeader) {
+    batchCalls.push({ method: 'eth_chainId', params: [] });
+  }
+  const adapterIdx = adapterLower ? batchCalls.length : -1;
+  if (adapterLower) {
+    batchCalls.push({ method: 'eth_call', params: [{ from: operator, to: vault, data: encodeIsRouterAllowedCall(adapterLower) }, blockTag] });
+  }
+
+  const replies = await rpc.batch(batchCalls);
+  if (chainIdIdx >= 0) {
+    const cidReply = replies[chainIdIdx]!;
+    if (!cidReply.ok) throw cidReply.error;
+    chainId = parseHexQuantity(cidReply.result, 'eth_chainId');
+    if (chainId !== ETH_MAINNET_CHAIN_ID) {
+      throw new Error(`RPC 链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒绝操作`);
+    }
+  }
 
   const nonceReply = replies[0]!;
   const codeReply = replies[1]!;
@@ -706,6 +1313,8 @@ export async function readFlashLoopOnchainState(
   const paraswapReply = replies[4]!;
   const pendleReply = replies[5]!;
   const mcReply = replies[6]!;
+  const curveNgReply = replies[7]!;
+  const adapterReply = adapterIdx >= 0 ? replies[adapterIdx] : undefined;
 
   if (!nonceReply.ok) throw nonceReply.error;
   const operatorNonce = Number(parseHexQuantity(nonceReply.result, 'operator.eth_getTransactionCount'));
@@ -714,25 +1323,37 @@ export async function readFlashLoopOnchainState(
   let vaultEthWei: string | null = null;
   let apxBalance: string | null = null;
   let vaultRate18: string | null = null;
+  let vaultRate18Big: bigint | null = null;
   let cappedCr1e8: string | null = null;
   let cappedCrUpdatedAtMs: number | null = null;
+  let inlineCurveApxUsdc: InlineCurvePoolTelemetry | null = null;
+  let inlineCurveApyApx: InlineCurvePoolTelemetry | null = null;
+  let inlineLocalPools: LocalCurveApyPoolBundle | null = null;
+  let inlineMorphoMarket: MorphoOnchainMarket | null = null;
+  let inlineBorrowRatePerSecondWad: string | null = null;
+  let inlineBorrowApyPct: number | null = null;
+  let inlineVaultTotalAssets18: string | null = null;
+  let inlineVaultTotalSupply18: string | null = null;
+  let inlineStrcOracle1e8: string | null = null;
+  let inlineStrcOracleUpdatedAtMs: number | null = null;
+  let inlineApxTotalSupply18: string | null = null;
 
   if (!mcReply.ok || typeof mcReply.result !== 'string' || mcReply.result.length <= 2) {
     throw mcReply.ok ? new Error('Multicall3 返回为空') : mcReply.error;
   }
   const mc = decodeAggregate3(mcReply.result);
-  if (mc.length !== mcCalls.length || !mc[0]!.success || mc[0]!.returnData.length < 66) {
+  if (mc.length < 5 || !mc[0]!.success || mc[0]!.returnData.length < 66) {
     throw new Error('Multicall3 读取 Operator ETH 余额失败');
   }
   operatorEthWei = decodeUint256(mc[0]!.returnData, 0);
-  if (mc[1]!.success && mc[1]!.returnData.length >= 66) {
-    try { vaultEthWei = decodeUint256(mc[1]!.returnData, 0).toString(); } catch { vaultEthWei = null; }
-  }
-  if (mc[2]!.success && mc[2]!.returnData.length >= 66) {
-    try { apxBalance = decodeUint256(mc[2]!.returnData, 0).toString(); } catch { apxBalance = null; }
-  }
-  if (mc[3]!.success && mc[3]!.returnData.length >= 66) {
-    try { vaultRate18 = decodeUint256(mc[3]!.returnData, 0).toString(); } catch { vaultRate18 = null; }
+  const vEth = tryDecodeUint(mc[1]);
+  if (vEth !== null) vaultEthWei = vEth.toString();
+  const apxBal = tryDecodeUint(mc[2]);
+  if (apxBal !== null) apxBalance = apxBal.toString();
+  const vRate = tryDecodeUint(mc[3]);
+  if (vRate !== null) {
+    vaultRate18Big = vRate;
+    vaultRate18 = vRate.toString();
   }
   if (mc[4]!.success && mc[4]!.returnData.length >= 322) {
     try {
@@ -746,6 +1367,138 @@ export async function readFlashLoopOnchainState(
       cappedCr1e8 = null;
       cappedCrUpdatedAtMs = null;
     }
+  }
+
+  // 解析同块内联 Curve 双池 + Morpho IRM + 协议基本面（当 mock 仅返回 5 项时平滑跳过）
+  if (inlineTelemetry && mc.length >= 25) {
+    const apxAmp = tryDecodeUint(mc[5]);
+    const apxFee = tryDecodeUint(mc[6]);
+    const apxOffpeg = tryDecodeUint(mc[7]);
+    const apxBal0 = tryDecodeUint(mc[8]);
+    const apxBal1 = tryDecodeUint(mc[9]);
+    const apxBuyOut = tryDecodeUint(mc[10]); // 1000 USDC -> apxUSD (18d)
+    const apxSellOut = tryDecodeUint(mc[11]); // 1000 apxUSD -> USDC (6d)
+    if (apxAmp !== null && apxFee !== null && apxBal0 !== null && apxBal1 !== null) {
+      const spotBuyPrice = apxBuyOut && apxBuyOut > 0n ? 1_000 / scaleBigInt(apxBuyOut, 18, 8) : null;
+      const spotSellPrice = apxSellOut && apxSellOut > 0n ? scaleBigInt(apxSellOut, 6, 6) / 1_000 : null;
+      inlineCurveApxUsdc = {
+        amp: apxAmp.toString(),
+        feeRaw: apxFee.toString(),
+        offpegFeeMultiplierRaw: (apxOffpeg ?? 10_000_000_000n).toString(),
+        balance0Raw: apxBal0.toString(),
+        balance1Raw: apxBal1.toString(),
+        spotBuyOutRaw: apxBuyOut ? apxBuyOut.toString() : null,
+        spotSellOutRaw: apxSellOut ? apxSellOut.toString() : null,
+        spotBuyPrice,
+        spotSellPrice,
+      };
+    }
+
+    const apyAmp = tryDecodeUint(mc[12]);
+    const apyFee = tryDecodeUint(mc[13]);
+    const apyOffpeg = tryDecodeUint(mc[14]);
+    const apyBal0 = tryDecodeUint(mc[15]);
+    const apyBal1 = tryDecodeUint(mc[16]);
+    const apyBuyOut = tryDecodeUint(mc[17]); // 1000 apxUSD -> apyUSD (18d)
+    const apySellOut = tryDecodeUint(mc[18]); // 1000 apyUSD -> apxUSD (18d)
+    if (apyAmp !== null && apyFee !== null && apyBal0 !== null && apyBal1 !== null) {
+      const spotBuyPrice = apyBuyOut && apyBuyOut > 0n ? 1_000 / scaleBigInt(apyBuyOut, 18, 8) : null;
+      const spotSellPrice = apySellOut && apySellOut > 0n ? scaleBigInt(apySellOut, 18, 8) / 1_000 : null;
+      inlineCurveApyApx = {
+        amp: apyAmp.toString(),
+        feeRaw: apyFee.toString(),
+        offpegFeeMultiplierRaw: (apyOffpeg ?? 10_000_000_000n).toString(),
+        balance0Raw: apyBal0.toString(),
+        balance1Raw: apyBal1.toString(),
+        spotBuyOutRaw: apyBuyOut ? apyBuyOut.toString() : null,
+        spotSellOutRaw: apySellOut ? apySellOut.toString() : null,
+        spotBuyPrice,
+        spotSellPrice,
+      };
+    }
+
+    const vAssets = tryDecodeUint(mc[21]);
+    const vSupply = tryDecodeUint(mc[22]);
+    if (vAssets !== null) inlineVaultTotalAssets18 = vAssets.toString();
+    if (vSupply !== null) inlineVaultTotalSupply18 = vSupply.toString();
+
+    if (apyAmp !== null && apyFee !== null && apyBal0 !== null && apyBal1 !== null && vaultRate18Big && vaultRate18Big > 0n) {
+      const apyApxPool: CurveNgPoolState = {
+        amp: apyAmp,
+        fee: apyFee,
+        offpegFeeMultiplier: apyOffpeg ?? 10_000_000_000n,
+        balances: [apyBal0, apyBal1],
+        rates: [vaultRate18Big, 10n ** 18n],
+      };
+      const apxUsdcPool: CurveNgPoolState | undefined = (apxAmp !== null && apxFee !== null && apxBal0 !== null && apxBal1 !== null)
+        ? {
+            amp: apxAmp,
+            fee: apxFee,
+            offpegFeeMultiplier: apxOffpeg ?? 10_000_000_000n,
+            balances: [apxBal0, apxBal1],
+            rates: [10n ** 18n, 10n ** 30n],
+          }
+        : undefined;
+      inlineLocalPools = {
+        ...(apxUsdcPool ? { apxUsdcPool } : {}),
+        apyApxPool,
+        vaultRate18: vaultRate18Big,
+        ...(vAssets !== null ? { vaultTotalAssets18: vAssets } : {}),
+        ...(vSupply !== null ? { vaultTotalSupply18: vSupply } : {}),
+      };
+    }
+
+    if (mc[19]!.success && mc[19]!.returnData.length >= 386) {
+      try {
+        inlineMorphoMarket = decodeMorphoMarket(mc[19]!.returnData);
+      } catch {
+        inlineMorphoMarket = null;
+      }
+    }
+    if (inlineMorphoMarket && mc[20]!.success && mc[20]!.returnData.length >= 66) {
+      try {
+        const rateAtTarget = decodeAdaptiveCurveRateAtTarget(mc[20]!.returnData);
+        const ratePerSec = computeAdaptiveCurveBorrowRatePerSecond(
+          inlineMorphoMarket,
+          rateAtTarget,
+          BigInt(Math.floor(blockTimestamp / 1000)),
+        );
+        if (ratePerSec !== null) {
+          inlineBorrowRatePerSecondWad = ratePerSec.toString();
+          const apy = borrowRatePerSecondToApy(ratePerSec);
+          if (apy !== null) inlineBorrowApyPct = apy * 100;
+        }
+      } catch {
+        // fallback to direct borrowRateView below if requested
+      }
+    }
+
+    // 若未算得或调用方要求直读 AdaptiveCurveIrm.borrowRateView，同块补读一次（消除 GraphQL 退场单点）
+    if (inlineMorphoMarket && (inlineBorrowApyPct === null || options.directBorrowRateView) && marketSpec) {
+      const mp = marketSpec.key === 'apyusd-apxusd' ? APYX_MORPHO_APY_APX_MARKET_PARAMS : APYX_MORPHO_MARKET_PARAMS;
+      try {
+        const directIrm = await readAdaptiveCurveBorrowRateView(rpc, mp, inlineMorphoMarket, blockTag);
+        if (directIrm) {
+          inlineBorrowRatePerSecondWad = directIrm.ratePerSecondWad.toString();
+          inlineBorrowApyPct = directIrm.borrowApyPct;
+        }
+      } catch {
+        // keep best available
+      }
+    }
+
+    if (mc[23]!.success && mc[23]!.returnData.length >= 322) {
+      try {
+        const answer = decodeInt256(mc[23]!.returnData, 1);
+        const updatedAtSec = decodeUint256(mc[23]!.returnData, 3);
+        if (answer > 0n && updatedAtSec > 0n) {
+          inlineStrcOracle1e8 = answer.toString();
+          inlineStrcOracleUpdatedAtMs = Number(updatedAtSec) * 1000;
+        }
+      } catch { /* ignore */ }
+    }
+    const apxSup = tryDecodeUint(mc[24]);
+    if (apxSup !== null) inlineApxTotalSupply18 = apxSup.toString();
   }
 
   const checkedAt = now();
@@ -810,37 +1563,30 @@ export async function readFlashLoopOnchainState(
     }
   }
 
-  let paraswapAllowed: boolean | null = null;
-  if (paraswapReply.ok && typeof paraswapReply.result === 'string' && paraswapReply.result.length > 2) {
-    try {
-      paraswapAllowed = decodeBoolResult(paraswapReply.result);
-    } catch (err) {
-      paraswapAllowed = null;
-      if (!vaultError && !stateReadUnauthorized && codeVerified) {
-        vaultError = `解码 ParaSwap 白名单状态失败：${sanitizeFlashLoopError(err)}`;
+  const decodeRouterFlag = (reply: RpcOutcome | undefined, label: string, required: boolean): boolean | null => {
+    if (!reply) return null;
+    if (reply.ok && typeof reply.result === 'string' && reply.result.length > 2) {
+      try {
+        return decodeBoolResult(reply.result);
+      } catch (err) {
+        if (required && !vaultError && !stateReadUnauthorized && codeVerified) {
+          vaultError = `解码 ${label} 白名单状态失败：${sanitizeFlashLoopError(err)}`;
+        }
+        return null;
       }
     }
-  } else if (!vaultError && !stateReadUnauthorized && codeVerified) {
-    vaultError = paraswapReply.ok
-      ? 'isRouterAllowed(ParaSwap) 返回为空'
-      : `读取 ParaSwap 白名单状态失败：${sanitizeFlashLoopError(paraswapReply.error.message)}`;
-  }
+    if (required && !vaultError && !stateReadUnauthorized && codeVerified) {
+      vaultError = reply.ok
+        ? `isRouterAllowed(${label}) 返回为空`
+        : `读取 ${label} 白名单状态失败：${sanitizeFlashLoopError(reply.error.message)}`;
+    }
+    return null;
+  };
 
-  let pendleAllowed: boolean | null = null;
-  if (pendleReply.ok && typeof pendleReply.result === 'string' && pendleReply.result.length > 2) {
-    try {
-      pendleAllowed = decodeBoolResult(pendleReply.result);
-    } catch (err) {
-      pendleAllowed = null;
-      if (!vaultError && !stateReadUnauthorized && codeVerified) {
-        vaultError = `解码 Pendle 白名单状态失败：${sanitizeFlashLoopError(err)}`;
-      }
-    }
-  } else if (!vaultError && !stateReadUnauthorized && codeVerified) {
-    vaultError = pendleReply.ok
-      ? 'isRouterAllowed(Pendle) 返回为空'
-      : `读取 Pendle 白名单状态失败：${sanitizeFlashLoopError(pendleReply.error.message)}`;
-  }
+  const paraswapAllowed = decodeRouterFlag(paraswapReply, 'ParaSwap', true);
+  const pendleAllowed = decodeRouterFlag(pendleReply, 'Pendle', true);
+  const curveNgAllowed = decodeRouterFlag(curveNgReply, 'CurveRouterNG', false);
+  const adapterAllowed = adapterLower ? decodeRouterFlag(adapterReply, 'PoolSwapAdapter', false) : null;
 
   const onOwner = vaultState ? lower(vaultState.owner) : null;
   const onPending = vaultState ? lower(vaultState.pendingOwner) : null;
@@ -854,17 +1600,17 @@ export async function readFlashLoopOnchainState(
   );
   const marketMatches = Boolean(
     vaultState
+    && marketSpec
     && lower(vaultState.morpho) === MORPHO_BLUE_LOWER
     && vaultState.marketId.toLowerCase() === expectedMarketNorm
-    && vaultState.marketId.toLowerCase() === APYX_MARKET_ID_LOWER
-    && lower(vaultState.loanToken) === USDC_LOWER
-    && lower(vaultState.collateralToken) === APY_LOWER
-    && vaultState.loanDecimals === APYX_DECIMALS.usdc
-    && vaultState.collateralDecimals === APYX_DECIMALS.apyUsd
-    && vaultState.lltv === MORPHO_APY_USDC_LLTV_18,
+    && lower(vaultState.loanToken) === marketSpec.loanToken
+    && lower(vaultState.collateralToken) === marketSpec.collateralToken
+    && vaultState.loanDecimals === marketSpec.loanDecimals
+    && vaultState.collateralDecimals === marketSpec.collateralDecimals
+    && vaultState.lltv === marketSpec.lltv18,
   );
   if (codeVerified && vaultState && !marketMatches && !vaultError) {
-    vaultError = '循环贷金库链上 Morpho 市场参数（morpho / marketId / loanToken / collateralToken / lltv）与 apyUSD/USDC 预期不一致';
+    vaultError = `循环贷金库链上 Morpho 市场参数（morpho / marketId / loanToken / collateralToken / lltv）与目标市场（${marketSpec?.label ?? expectedMarketNorm}）预期不一致`;
   }
 
   return {
@@ -883,15 +1629,30 @@ export async function readFlashLoopOnchainState(
     codeMissing,
     stateReadUnauthorized,
     marketMatches,
+    marketKey: marketSpec?.key ?? null,
     operatorMatches,
     ownerSeparationOk,
     paraswapAllowed,
     pendleAllowed,
+    curveNgAllowed,
+    adapterAllowed,
+    adapterAddress: adapterLower,
     vaultEthWei,
     apxBalance,
     vaultRate18,
     cappedCr1e8,
     cappedCrUpdatedAtMs,
+    inlineCurveApxUsdc,
+    inlineCurveApyApx,
+    inlineLocalPools,
+    inlineMorphoMarket,
+    inlineBorrowRatePerSecondWad,
+    inlineBorrowApyPct,
+    inlineVaultTotalAssets18,
+    inlineVaultTotalSupply18,
+    inlineStrcOracle1e8,
+    inlineStrcOracleUpdatedAtMs,
+    inlineApxTotalSupply18,
     vaultState,
     positionState,
     checkedAt,
@@ -899,29 +1660,51 @@ export async function readFlashLoopOnchainState(
   };
 }
 
+// ============================================================================
+// Operator 交易规划与白名单签名（红线 #3 / 红线 #5 / L084 / v2）
+// ============================================================================
+
 function buildOperatorActionCalldata(action: FlashLoopOperatorAction): {
   data: Hex;
   maxGasLimit: bigint;
   maxFeeWei: bigint;
+  bribeWei: bigint;
+  isRiskReducing: boolean;
 } {
   if (action.kind === 'execute_flash_loop') {
     return {
       data: encodeExecuteFlashLoopCall(action.params),
       maxGasLimit: MAX_FLASH_LOOP_EXEC_GAS_LIMIT,
       maxFeeWei: MAX_FLASH_LOOP_EXEC_FEE_WEI,
+      bribeWei: action.bribeWei ?? 0n,
+      isRiskReducing: false,
     };
   }
   if (action.kind === 'execute_de_loop') {
+    const isEmergency = action.emergency === true;
     return {
       data: encodeExecuteDeLoopCall(action.params),
-      maxGasLimit: MAX_FLASH_LOOP_EXEC_GAS_LIMIT,
-      maxFeeWei: MAX_FLASH_LOOP_EXEC_FEE_WEI,
+      maxGasLimit: isEmergency ? MAX_FLASH_LOOP_EMERGENCY_DELOOP_GAS_LIMIT : MAX_FLASH_LOOP_EXEC_GAS_LIMIT,
+      maxFeeWei: isEmergency ? MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI : MAX_FLASH_LOOP_EXEC_FEE_WEI,
+      bribeWei: action.bribeWei ?? 0n,
+      isRiskReducing: isEmergency,
+    };
+  }
+  if (action.kind === 'operator_repay') {
+    return {
+      data: encodeOperatorRepayCall(action.params),
+      maxGasLimit: MAX_FLASH_LOOP_OPERATOR_REPAY_GAS_LIMIT,
+      maxFeeWei: MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI,
+      bribeWei: action.bribeWei ?? 0n,
+      isRiskReducing: true,
     };
   }
   return {
     data: encodeEmergencyPauseCall(),
     maxGasLimit: MAX_FLASH_LOOP_PAUSE_GAS_LIMIT,
     maxFeeWei: MAX_FLASH_LOOP_PAUSE_FEE_WEI,
+    bribeWei: 0n,
+    isRiskReducing: true,
   };
 }
 
@@ -930,11 +1713,27 @@ function gweiToWei(gwei: number): bigint {
   return BigInt(Math.round(gwei * 1_000_000)) * 1_000n;
 }
 
+export interface PlanFlashLoopOperatorTxOptions {
+  maxGasGwei?: number;
+  /** L084：减险/急停专用更高 maxGasGwei 上限（默认 600 gwei）。 */
+  emergencyMaxGasGwei?: number;
+  priorityFeeGwei?: number;
+  /** 可选直接以 wei 指定优先小费（优先于 priorityFeeGwei）。 */
+  priorityFeeWei?: bigint;
+  /** 可选启用盈利驱动动态 PriorityFee 计算。 */
+  dynamicFee?: Omit<DynamicFeePlanInput, 'baseFeePerGasWei' | 'networkPriorityFeeWei' | 'estimatedGas' | 'maxGasWeiCap' | 'maxBribeWeiCap'>;
+  /** 链上金库 vaultState.maxBribeWei 与策略 maxBribeEth 共同约束的贿赂硬顶（wei，默认 0 关闭，红线 #5）。 */
+  maxBribeWeiCap?: bigint;
+  /** 保留兼容参数（已按红线 #3 删除冗余 eth_call，统一由 eth_estimateGas 完成完整 EVM 模拟与准确 Gas 估算）。 */
+  simulate?: boolean;
+  nonceOverride?: number;
+}
+
 /**
- * 规划受白名单硬锁保护的 Operator 交易（仅允许 executeFlashLoop / executeDeLoop / emergencyPause）：
- * 1) 强制同批校对主网 chainId === 1、keccak256(eth_getCode(vault)) === expectedCodeHash 且 operator != vault；
- * 2) 默认先做 eth_call 预模拟（simulate !== false），提前截断会 revert 的单块循环贷；
- * 3) 按配置 maxGasGwei / priorityFeeGwei 与硬顶约束 EIP-1559 费用并校验 ETH 余额。
+ * 规划受白名单硬锁保护的 Operator 交易（executeFlashLoop / executeDeLoop / operatorRepay / emergencyPause）：
+ * 1) 红线 #3：删除同批冗余 eth_call，严格保留 eth_estimateGas（完整 EVM 模拟 + 精确 Gas，防 OOG）与同批 eth_getCode（守 L216）；
+ * 2) 红线 #5：msg.value 条件贿赂仅用 Operator 自身 ETH，严格受 maxBribeWeiCap 与金库 maxBribeWei 双重上限约束；
+ * 3) L084：减险（execute_de_loop emergency / operator_repay / emergency_pause）使用独立高 Gas 与费用顶，确保 100–500 gwei 崩盘期可自救。
  */
 export async function planFlashLoopOperatorTx(
   rpc: RpcClient,
@@ -942,12 +1741,7 @@ export async function planFlashLoopOperatorTx(
   operatorAddress: string,
   expectedCodeHash: string,
   action: FlashLoopOperatorAction,
-  options: {
-    maxGasGwei?: number;
-    priorityFeeGwei?: number;
-    simulate?: boolean;
-    nonceOverride?: number;
-  } = {},
+  options: PlanFlashLoopOperatorTxOptions = {},
 ): Promise<PlannedFlashLoopOperatorTx> {
   if (!isNonZeroAddress(vaultAddress)) throw new ContractError(400, 'invalid_vault_address', '金库地址无效');
   if (!isNonZeroAddress(operatorAddress)) throw new ContractError(400, 'invalid_operator_address', 'Operator 地址无效');
@@ -962,37 +1756,116 @@ export async function planFlashLoopOperatorTx(
   }
 
   const built = buildOperatorActionCalldata(action);
-  const simulate = options.simulate !== false;
+  const maxBribeCapRaw = options.maxBribeWeiCap ?? 0n;
+  if (maxBribeCapRaw < 0n || maxBribeCapRaw > MORPHO_LOOP_MAX_BRIBE_WEI) {
+    throw new ContractError(400, 'invalid_bribe', 'maxBribeWeiCap 超出合法范围');
+  }
+  const effectiveMaxBribeCap = maxBribeCapRaw < MAX_FLASH_LOOP_OPERATOR_BRIBE_WEI
+    ? maxBribeCapRaw
+    : MAX_FLASH_LOOP_OPERATOR_BRIBE_WEI;
+  let bribeWei = built.bribeWei;
+  if (bribeWei < 0n) throw new ContractError(400, 'invalid_bribe', 'bribeWei 不能为负');
+  if (action.kind === 'emergency_pause' && bribeWei > 0n) {
+    throw new ContractError(400, 'invalid_bribe', 'emergencyPause 不可附带 msg.value 贿赂');
+  }
+  if (bribeWei > effectiveMaxBribeCap) {
+    throw new ContractError(409, 'bribe_limit_exceeded', `条件贿赂 ${bribeWei.toString()} wei 超出上限 ${effectiveMaxBribeCap.toString()} wei（红线 #5）`);
+  }
 
-  const calls = [
-    { method: 'eth_chainId', params: [] as unknown[] },
-    { method: 'eth_getBlockByNumber', params: ['latest', false] as unknown[] },
-    { method: 'eth_getTransactionCount', params: [operator, 'latest'] as unknown[] },
-    { method: 'eth_getBalance', params: [operator, 'latest'] as unknown[] },
-    { method: 'eth_maxPriorityFeePerGas', params: [] as unknown[] },
-    { method: 'eth_getCode', params: [vault, 'latest'] as unknown[] },
-    { method: 'eth_estimateGas', params: [{ from: operator, to: vault, value: '0x0', data: built.data }] as unknown[] },
-    ...(simulate ? [{ method: 'eth_call', params: [{ from: operator, to: vault, value: '0x0', data: built.data }, 'latest'] as unknown[] }] : []),
+  // L084：减险/急停允许独立的更高 maxGasGwei 预算，避免崩盘高 Gas 锁死自救
+  const effectiveMaxGasGwei = built.isRiskReducing
+    ? Math.max(options.maxGasGwei ?? 0, options.emergencyMaxGasGwei ?? DEFAULT_EMERGENCY_MAX_GAS_GWEI)
+    : options.maxGasGwei;
+  const maxGasWeiCap = effectiveMaxGasGwei !== undefined ? gweiToWei(effectiveMaxGasGwei) : null;
+
+  const needNetworkTip = options.priorityFeeWei === undefined
+    && (options.priorityFeeGwei === undefined || Boolean(options.dynamicFee?.dynamicEnabled));
+
+  // P2-3：若依赖 options.dynamicFee 产出 coinbaseBribeWei，必须在 eth_estimateGas 之前先取 baseFee/tip 并锁定 bribeWei，
+  // 将真实 msg.value 带入 eth_estimateGas 完整模拟（校验金库 maxBribeWei 护栏与 coinbase 转账气耗），绝不在估算后再回写 bribeWei。
+  const mayDeriveDynamicBribe = options.priorityFeeWei === undefined
+    && bribeWei === 0n
+    && action.kind !== 'emergency_pause'
+    && effectiveMaxBribeCap > 0n
+    && Boolean(options.dynamicFee?.dynamicEnabled)
+    && options.dynamicFee?.urgency === 'open_competitive'
+    && Boolean(options.dynamicFee?.useCoinbaseBribe);
+
+  let preNetworkTipWei: bigint | undefined;
+  let preNetworkTipFetched = false;
+  if (mayDeriveDynamicBribe && options.dynamicFee) {
+    const preReplies = await rpc.batch([
+      { method: 'eth_getBlockByNumber', params: ['latest', false] },
+      { method: 'eth_maxPriorityFeePerGas', params: [] },
+    ]);
+    const rPreBlock = preReplies[0]!;
+    const rPreTip = preReplies[1]!;
+    if (!rPreBlock.ok) throw rPreBlock.error;
+    const preBlock = rPreBlock.result as { baseFeePerGas?: unknown } | null;
+    if (!preBlock || typeof preBlock !== 'object') {
+      throw new ContractError(502, 'rpc_failed', '节点未返回最新区块');
+    }
+    const preBaseFee = parseHexQuantity(preBlock.baseFeePerGas, 'baseFeePerGas');
+    if (rPreTip.ok) {
+      try {
+        preNetworkTipWei = parseHexQuantity(rPreTip.result, 'maxPriorityFeePerGas');
+      } catch { /* ignore */ }
+    }
+    preNetworkTipFetched = true;
+    const preGasSeed = action.kind === 'operator_repay' ? 250_000n : 550_000n;
+    const preDynPlan = computeDynamicFeePlan({
+      ...options.dynamicFee,
+      baseFeePerGasWei: preBaseFee,
+      networkPriorityFeeWei: preNetworkTipWei,
+      estimatedGas: preGasSeed,
+      maxGasWeiCap: maxGasWeiCap ?? gweiToWei(DEFAULT_EMERGENCY_MAX_GAS_GWEI),
+      maxBribeWeiCap: effectiveMaxBribeCap,
+    });
+    bribeWei = preDynPlan.coinbaseBribeWei;
+    if (bribeWei > effectiveMaxBribeCap) {
+      throw new ContractError(409, 'bribe_limit_exceeded', `条件贿赂 ${bribeWei.toString()} wei 超出上限 ${effectiveMaxBribeCap.toString()} wei（红线 #5）`);
+    }
+  }
+  const lockedBribeWei = bribeWei;
+
+  // 红线 #3：严禁再同批加冗余 eth_call；严格保留 eth_getCode（L216）与 eth_estimateGas（完整模拟+精确 Gas）！
+  const calls: RpcCall[] = [
+    { method: 'eth_chainId', params: [] },
+    { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
+    { method: 'eth_getBalance', params: [operator, 'latest'] },
+    { method: 'eth_getCode', params: [vault, 'latest'] },
+    {
+      method: 'eth_estimateGas',
+      params: [{ from: operator, to: vault, value: toQuantity(lockedBribeWei), data: built.data }],
+    },
   ];
+  const needTipInMainBatch = needNetworkTip && !preNetworkTipFetched;
+  const tipCallIdx = needTipInMainBatch ? calls.length : -1;
+  if (needTipInMainBatch) {
+    calls.push({ method: 'eth_maxPriorityFeePerGas', params: [] });
+  }
 
   const replies = await rpc.batch(calls);
-  const r0 = replies[0]!, r1 = replies[1]!, r2 = replies[2]!, r3 = replies[3]!, r4 = replies[4]!, r5 = replies[5]!, r6 = replies[6]!;
+  const r0 = replies[0]!, r1 = replies[1]!, r2 = replies[2]!, r3 = replies[3]!, r4Code = replies[4]!, r5Est = replies[5]!;
+  const rTip = tipCallIdx >= 0 ? replies[tipCallIdx] : undefined;
+
   if (!r0.ok) throw r0.error;
   if (!r1.ok) throw r1.error;
   if (!r2.ok) throw r2.error;
   if (!r3.ok) throw r3.error;
-  if (!r5.ok) throw r5.error;
-  if (typeof r5.result !== 'string' || r5.result.length <= 2 || !/^0x([0-9a-fA-F]{2})+$/.test(r5.result)) {
+  if (!r4Code.ok) throw r4Code.error;
+  if (typeof r4Code.result !== 'string' || r4Code.result.length <= 2 || !/^0x([0-9a-fA-F]{2})+$/.test(r4Code.result)) {
     throw new ContractError(409, 'vault_code_missing', '签名前核验失败：金库地址未检测到已部署合约代码');
   }
-  if (computeRuntimeCodeHash(r5.result) !== expectedHashNorm) {
+  if (computeRuntimeCodeHash(r4Code.result) !== expectedHashNorm) {
     throw new ContractError(409, 'vault_code_mismatch', '签名前核验失败：金库链上合约代码指纹与 expectedCodeHash 不一致，已拒签');
   }
-  if (simulate && replies[7] && !replies[7].ok) {
-    throw new ContractError(409, 'simulation_reverted', `链上预模拟回滚：${sanitizeFlashLoopError(replies[7].error.message)}`);
-  }
-  if (!r6.ok) {
-    throw new ContractError(409, 'estimate_gas_failed', `Gas 估算失败：${sanitizeFlashLoopError(r6.error.message)}`);
+  if (!r5Est.ok) {
+    if (isDeterministicCallRevert(r5Est.error)) {
+      throw new ContractError(409, 'simulation_reverted', `链上预模拟回滚：${sanitizeFlashLoopError(r5Est.error.message)}`);
+    }
+    throw new ContractError(409, 'estimate_gas_failed', `Gas 估算失败：${sanitizeFlashLoopError(r5Est.error.message)}`);
   }
 
   const chainId = parseHexQuantity(r0.result, 'eth_chainId');
@@ -1010,32 +1883,53 @@ export async function planFlashLoopOperatorTx(
   }
   const ethWei = parseHexQuantity(r3.result, 'balance');
 
-  let priorityFee = options.priorityFeeGwei !== undefined
-    ? gweiToWei(options.priorityFeeGwei)
-    : DEFAULT_FLASH_LOOP_PRIORITY_FEE_WEI;
-  if (options.priorityFeeGwei === undefined && r4.ok) {
-    try {
-      const tip = parseHexQuantity(r4.result, 'maxPriorityFeePerGas');
-      if (tip > priorityFee) priorityFee = tip;
-    } catch { /* fallback */ }
-  }
-
-  const maxGasWeiCap = options.maxGasGwei !== undefined ? gweiToWei(options.maxGasGwei) : null;
-  if (maxGasWeiCap !== null && priorityFee > maxGasWeiCap) {
-    throw new ContractError(409, 'gas_too_high', '优先费高于配置的 maxGasGwei 上限');
-  }
-
-  const estGas = parseHexQuantity(r6.result, 'eth_estimateGas');
+  const estGas = parseHexQuantity(r5Est.result, 'eth_estimateGas');
   if (estGas <= 0n) throw new ContractError(502, 'rpc_failed', 'Gas 估算返回 0');
   const gasLimit = (estGas * 125n + 99n) / 100n;
   if (gasLimit > built.maxGasLimit) {
     throw new ContractError(409, 'gas_too_high', `估算 Gas（${gasLimit.toString()}）超出硬上限 ${built.maxGasLimit.toString()}`);
   }
 
+  let networkTipWei: bigint | undefined = preNetworkTipWei;
+  if (rTip && rTip.ok) {
+    try {
+      networkTipWei = parseHexQuantity(rTip.result, 'maxPriorityFeePerGas');
+    } catch { /* ignore */ }
+  }
+
+  let priorityFee: bigint;
+  if (options.priorityFeeWei !== undefined) {
+    if (options.priorityFeeWei < 0n) throw new ContractError(400, 'invalid_gas', 'priorityFeeWei 不能为负');
+    priorityFee = options.priorityFeeWei;
+  } else if (options.dynamicFee) {
+    const dynPlan = computeDynamicFeePlan({
+      ...options.dynamicFee,
+      baseFeePerGasWei: baseFee,
+      networkPriorityFeeWei: networkTipWei,
+      estimatedGas: gasLimit,
+      maxGasWeiCap: maxGasWeiCap ?? gweiToWei(DEFAULT_EMERGENCY_MAX_GAS_GWEI),
+      // P2-3：lockedBribeWei 已在 eth_estimateGas 前确定并带入模拟，此处仅用于计算 priorityFee，严禁再回写 bribeWei
+      useCoinbaseBribe: Boolean(options.dynamicFee.useCoinbaseBribe) && lockedBribeWei > 0n,
+      maxBribeWeiCap: lockedBribeWei > 0n && action.kind !== 'emergency_pause' ? effectiveMaxBribeCap : 0n,
+    });
+    priorityFee = dynPlan.priorityFeeWei;
+  } else if (options.priorityFeeGwei !== undefined) {
+    priorityFee = gweiToWei(options.priorityFeeGwei);
+  } else {
+    priorityFee = DEFAULT_FLASH_LOOP_PRIORITY_FEE_WEI;
+    if (networkTipWei !== undefined && networkTipWei > priorityFee) {
+      priorityFee = networkTipWei;
+    }
+  }
+
+  if (maxGasWeiCap !== null && priorityFee > maxGasWeiCap) {
+    throw new ContractError(409, 'gas_too_high', '优先费高于配置的 maxGasGwei 上限');
+  }
+
   let maxFeePerGas = baseFee * 2n + priorityFee;
   if (maxGasWeiCap !== null) {
     if (baseFee + priorityFee > maxGasWeiCap) {
-      throw new ContractError(409, 'gas_too_high', `当前主网 baseFee + 小费已超出 maxGasGwei（${options.maxGasGwei} gwei）上限`);
+      throw new ContractError(409, 'gas_too_high', `当前主网 baseFee + 小费已超出 maxGasGwei（${effectiveMaxGasGwei} gwei）上限`);
     }
     if (maxFeePerGas > maxGasWeiCap) maxFeePerGas = maxGasWeiCap;
   }
@@ -1043,13 +1937,19 @@ export async function planFlashLoopOperatorTx(
   if (worstFeeWei > built.maxFeeWei) {
     throw new ContractError(409, 'fee_too_high', `最坏 Gas 费超过硬上限 ${(Number(built.maxFeeWei) / 1e18).toFixed(2)} ETH`);
   }
-  if (ethWei < worstFeeWei) {
-    throw new ContractError(409, 'low_eth_gas', `Operator 热钱包 ETH 余额不足（当前 ${formatRawUnits(ethWei, 18, 5)} ETH，最坏需 ${formatRawUnits(worstFeeWei, 18, 5)} ETH）`);
+  // 红线 #5：Operator 自身 ETH 必须覆盖 worstFeeWei + lockedBribeWei，绝不动用金库本金
+  const totalEthNeeded = worstFeeWei + lockedBribeWei;
+  if (ethWei < totalEthNeeded) {
+    throw new ContractError(409, 'low_eth_gas', `Operator 热钱包 ETH 余额不足（当前 ${formatRawUnits(ethWei, 18, 5)} ETH，最坏需 ${formatRawUnits(totalEthNeeded, 18, 5)} ETH）`);
   }
 
+  const finalAction: FlashLoopOperatorAction = action.kind === 'emergency_pause'
+    ? action
+    : { ...action, bribeWei: lockedBribeWei };
+
   return {
-    kind: action.kind,
-    action,
+    kind: finalAction.kind,
+    action: finalAction,
     vaultAddress: vault,
     operatorAddress: operator,
     nonce,
@@ -1057,6 +1957,8 @@ export async function planFlashLoopOperatorTx(
     gasLimit: gasLimit.toString(),
     maxFeePerGas: maxFeePerGas.toString(),
     maxPriorityFeePerGas: priorityFee.toString(),
+    bribeWei: lockedBribeWei.toString(),
+    maxBribeWeiCap: effectiveMaxBribeCap.toString(),
     worstFeeWei: worstFeeWei.toString(),
     maxFeeWeiCap: built.maxFeeWei.toString(),
     maxGasLimitCap: built.maxGasLimit.toString(),
@@ -1067,13 +1969,13 @@ export async function planFlashLoopOperatorTx(
       maxFeePerGas,
       gasLimit,
       to: vault,
-      value: 0n,
+      value: lockedBribeWei,
       data: built.data,
     },
   };
 }
 
-/** 二次白名单硬断言并签名 Operator 交易（严禁任何提币、改参、授权或 owner 专属 calldata 混入）。 */
+/** 二次白名单硬断言并签名 Operator 交易（严禁任何提币、改参、授权或 owner 专属 calldata 混入；红线 #5 校验 msg.value <= maxBribeWeiCap）。 */
 export function signFlashLoopOperatorTx(
   plan: PlannedFlashLoopOperatorTx,
   operatorPrivateKey: string,
@@ -1090,12 +1992,27 @@ export function signFlashLoopOperatorTx(
   }
   const expected = buildOperatorActionCalldata(plan.action);
   if (plan.tx.chainId !== ETH_MAINNET_CHAIN_ID) throw new Error('白名单拦截：仅允许以太坊主网（1）交易');
-  if (plan.tx.value !== 0n) throw new Error('白名单拦截：循环贷 Operator 交易 value 必须为 0');
   if (!plan.tx.to || lower(plan.tx.to) !== lower(plan.vaultAddress)) {
     throw new Error('白名单拦截：目标合约必须严格等于绑定的 MorphoLoopVault');
   }
   if (plan.tx.data.toLowerCase() !== expected.data.toLowerCase()) {
-    throw new Error('白名单拦截：仅允许调用 executeFlashLoop / executeDeLoop / emergencyPause');
+    throw new Error('白名单拦截：仅允许调用 executeFlashLoop / executeDeLoop / operatorRepay / emergencyPause');
+  }
+  // 红线 #5：条件贿赂硬核验
+  const maxBribeCap = BigInt(plan.maxBribeWeiCap || '0');
+  const plannedBribe = BigInt(plan.bribeWei || '0');
+  if (plan.action.kind === 'emergency_pause') {
+    if (plan.tx.value !== 0n) throw new Error('白名单拦截：emergencyPause 交易 value 必须为 0');
+  } else {
+    if (
+      plan.tx.value < 0n
+      || plan.tx.value !== expected.bribeWei
+      || plan.tx.value !== plannedBribe
+      || plan.tx.value > maxBribeCap
+      || plan.tx.value > MAX_FLASH_LOOP_OPERATOR_BRIBE_WEI
+    ) {
+      throw new Error('白名单拦截：循环贷 Operator 交易 value 超出允许的条件贿赂上限（红线 #5）');
+    }
   }
   if (plan.tx.gasLimit <= 0n || plan.tx.gasLimit > expected.maxGasLimit) {
     throw new Error('白名单拦截：Operator 交易 Gas 上限超界');
@@ -1111,15 +2028,46 @@ export function signFlashLoopOperatorTx(
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }
 
+// ============================================================================
+// 冷钱包 Owner Calldata 构造器（v2 全量动作 + P2-12 互斥同义金额字段拦截）
+// ============================================================================
+
 function parseRawUintInput(value: unknown, label: string, allowZero = false): bigint {
   let parsed: bigint | null = null;
   if (typeof value === 'bigint') parsed = value;
-  else if (typeof value === 'string' && /^\d{1,128}$/.test(value.trim())) parsed = BigInt(value.trim());
-  else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) parsed = BigInt(value);
+  else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.toLowerCase() === 'max') parsed = UINT256_MAX;
+    else if (/^\d{1,128}$/.test(trimmed)) parsed = BigInt(trimmed);
+  } else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    parsed = BigInt(value);
+  }
   if (parsed === null || parsed < 0n || parsed > UINT256_MAX || (!allowZero && parsed === 0n)) {
     throw new ContractError(400, 'invalid_amount', `${label} 须为${allowZero ? '非负' : '正'} uint256 整数`);
   }
   return parsed;
+}
+
+function hasPresentField(obj: Record<string, unknown>, key: string): boolean {
+  const val = obj[key];
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  return true;
+}
+
+function pickExclusiveRawField(
+  obj: Record<string, unknown>,
+  primaryKey: string,
+  aliasKey: string,
+  label: string,
+  allowZero: boolean,
+): bigint {
+  const hasPrimary = hasPresentField(obj, primaryKey);
+  const hasAlias = hasPresentField(obj, aliasKey);
+  if (hasPrimary && hasAlias) {
+    throw new ContractError(400, 'invalid_amount', `${primaryKey} 与 ${aliasKey} 为同义金额字段，不能同时传入（P2-12）`);
+  }
+  return parseRawUintInput(hasPrimary ? obj[primaryKey] : obj[aliasKey], label, allowZero);
 }
 
 function parseMarketParamsInput(rawMp: unknown): MorphoMarketParams {
@@ -1151,12 +2099,44 @@ function parseMarketParamsInput(rawMp: unknown): MorphoMarketParams {
   }
 }
 
+export interface BuildFlashLoopOwnerCalldataContext {
+  vaultAddress?: string | null;
+  operatorAddress?: string | null;
+  marketLltv?: bigint;
+  loanDecimals?: number;
+  loanSymbol?: string;
+}
+
+function resolveContextLoanMeta(context: BuildFlashLoopOwnerCalldataContext): { loanDecimals: number; loanSymbol: string } {
+  const explicitSymbol = typeof context.loanSymbol === 'string' && context.loanSymbol.trim().length > 0
+    ? context.loanSymbol.trim()
+    : undefined;
+  const loanDecimals = context.loanDecimals !== undefined
+    ? normalizeLoanDecimals(context.loanDecimals)
+    : (explicitSymbol?.toLowerCase() === 'apxusd' ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc);
+  const loanSymbol = explicitSymbol ?? (loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC');
+  return { loanDecimals, loanSymbol };
+}
+
+function resolveMarketLoanMeta(
+  loanTokenLower: string,
+  fallback: { loanDecimals: number; loanSymbol: string },
+): { loanDecimals: number; loanSymbol: string } {
+  if (loanTokenLower === APX_LOWER) {
+    return { loanDecimals: APYX_DECIMALS.apxUsd, loanSymbol: 'apxUSD' };
+  }
+  if (loanTokenLower === USDC_LOWER) {
+    return { loanDecimals: APYX_DECIMALS.usdc, loanSymbol: 'USDC' };
+  }
+  return fallback;
+}
+
 /**
- * 纯只读构造供冷钱包 Owner / Safe 多签执行的 MorphoLoopVault 应急逃生、资金进出与治理 calldata（绝不碰私钥或广播）。
+ * 纯只读构造供冷钱包 Owner / Safe 多签执行的 MorphoLoopVault v2 应急逃生、累计本金预算、资金进出与治理 calldata（绝不碰私钥或广播）。
  */
 export function buildFlashLoopOwnerCalldata(
   body: unknown,
-  context: { vaultAddress?: string | null; operatorAddress?: string | null; marketLltv?: bigint } = {},
+  context: BuildFlashLoopOwnerCalldataContext = {},
 ): FlashLoopOwnerCalldataReply {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
@@ -1166,6 +2146,7 @@ export function buildFlashLoopOwnerCalldata(
   if (!action) throw new ContractError(400, 'invalid_action', '缺少 action 字段');
 
   const warnings: string[] = [];
+  const ctxLoan = resolveContextLoanMeta(context);
   const candidateVault = typeof raw.vaultAddress === 'string' && raw.vaultAddress.trim()
     ? raw.vaultAddress.trim()
     : (context.vaultAddress ?? '');
@@ -1205,21 +2186,79 @@ export function buildFlashLoopOwnerCalldata(
     };
   }
 
+  if (action === 'depositApxUsd') {
+    if (typeof raw.amount !== 'string' || !raw.amount.trim()) {
+      throw new ContractError(400, 'invalid_amount', 'amount 须为正的 apxUSD 十进制数量');
+    }
+    const amtText = raw.amount.trim();
+    const amountRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.apxUsd);
+    if (amountRaw <= 0n || amountRaw > MAX_DEPOSIT_APX_RAW) {
+      throw new ContractError(400, 'invalid_amount', 'apxUSD 转入数量须大于 0 且不超过单次上限');
+    }
+    return {
+      action,
+      to: APX_LOWER,
+      value: '0',
+      data: encodeCall(ABI_SELECTORS.transfer, [encodeAddress(vault), encodeUint256(amountRaw)]) as Hex,
+      method: 'apxUSD.transfer(address,uint256)',
+      description: `向循环贷金库 ${vault} 转入 ${amtText} apxUSD`,
+      warnings,
+    };
+  }
+
   if (action === 'setGuardConfig') {
     if (raw.guardConfig === undefined || raw.guardConfig === null) {
       throw new ContractError(400, 'invalid_guard_config', 'setGuardConfig 必须显式提供 guardConfig 对象');
     }
     const lltv = context.marketLltv ?? MORPHO_APY_USDC_LLTV_18;
-    const cfg = parseFlashLoopGuardConfigInput(raw.guardConfig, lltv);
+    const cfg = parseFlashLoopGuardConfigInput(raw.guardConfig, lltv, ctxLoan.loanDecimals);
     return {
       action,
       to: vault,
       value: '0',
       data: encodeSetGuardConfigCall(cfg, lltv),
-      method: 'setGuardConfig((uint256,uint256,uint16,uint256,uint256,uint256,bool))',
-      description: `更新金库静态护栏（买价 ≤ ${formatRawUnits(cfg.maxBuyPrice, 8, 4)}，卖价 ≥ ${formatRawUnits(cfg.minSellPrice, 8, 4)}，LTV ≤ ${(cfg.maxLtvBps / 100).toFixed(2)}%，总债 ≤ ${formatRawUnits(cfg.maxTotalDebt, 6, 2)} USDC）`,
+      method: `setGuardConfig(${GUARD_CONFIG_TUPLE_SIG})`,
+      description: `更新金库 11 项静态护栏（买价 ≤ ${formatRawUnits(cfg.maxBuyPrice, 8, 4)}，卖价 ≥ ${formatRawUnits(cfg.minSellPrice, 8, 4)}，紧急卖价 ≥ ${formatRawUnits(cfg.emergencyMinSellPrice, 8, 4)}，LTV ≤ ${(cfg.maxLtvBps / 100).toFixed(2)}%，紧急触发 LTV > ${(cfg.emergencyLtvBps / 100).toFixed(2)}%，总债 ≤ ${formatRawUnits(cfg.maxTotalDebt, ctxLoan.loanDecimals, 2)} ${ctxLoan.loanSymbol}，单笔债增 ≤ ${formatRawUnits(cfg.maxDebtIncreasePerTx, ctxLoan.loanDecimals, 2)} ${ctxLoan.loanSymbol}，单笔本金 ≤ ${formatRawUnits(cfg.maxEquityPerTx, ctxLoan.loanDecimals, 2)} ${ctxLoan.loanSymbol}，补债顶 ≤ ${formatRawUnits(cfg.maxEquityTopUpPerTx, ctxLoan.loanDecimals, 2)} ${ctxLoan.loanSymbol}，贿赂顶 ≤ ${formatRawUnits(cfg.maxBribeWei, 18, 5)} ETH）`,
       warnings,
     };
+  }
+
+  if (action === 'setRemainingEquityBudget') {
+    const expectedBudget = pickExclusiveRawField(raw, 'expectedBudget', 'expectedBudgetRaw', 'expectedBudget', true);
+    const newBudget = pickExclusiveRawField(raw, 'newBudget', 'newBudgetRaw', 'newBudget', true);
+    if (newBudget === 0n) {
+      warnings.push('将 remainingEquityBudget 设为 0 将立即禁止热钱包开新循环贷仓位（不受 expectedBudget CAS 限制）');
+    }
+    try {
+      return {
+        action,
+        to: vault,
+        value: '0',
+        data: encodeSetRemainingEquityBudgetCall(expectedBudget, newBudget),
+        method: 'setRemainingEquityBudget(uint256,uint256)',
+        description: `按 CAS 更新金库累计自有本金预算（旧值 ${expectedBudget.toString()} -> 新值 ${newBudget.toString()}）`,
+        warnings,
+      };
+    } catch (error) {
+      throw new ContractError(400, 'invalid_amount', error instanceof Error ? error.message : '本金预算参数超界');
+    }
+  }
+
+  if (action === 'addEquityBudget') {
+    const delta = pickExclusiveRawField(raw, 'delta', 'deltaRaw', 'delta', false);
+    try {
+      return {
+        action,
+        to: vault,
+        value: '0',
+        data: encodeAddEquityBudgetCall(delta),
+        method: 'addEquityBudget(uint256)',
+        description: `为金库累充自有本金预算 +${delta.toString()}（最小单位）`,
+        warnings,
+      };
+    } catch (error) {
+      throw new ContractError(400, 'invalid_amount', error instanceof Error ? error.message : '累充金额超界');
+    }
   }
 
   if (action === 'setRouter') {
@@ -1235,7 +2274,9 @@ export function buildFlashLoopOwnerCalldata(
       ? 'ParaSwap V6.2'
       : router === PENDLE_V4_LOWER
         ? 'Pendle V4'
-        : router;
+        : router === CURVE_ROUTER_NG_LOWER
+          ? 'Curve Router NG'
+          : router;
     return {
       action,
       to: vault,
@@ -1252,16 +2293,17 @@ export function buildFlashLoopOwnerCalldata(
       throw new ContractError(400, 'invalid_guard_config', 'setMarket 必须显式提供 guardConfig 对象');
     }
     const mp = parseMarketParamsInput(raw.marketParams);
-    const guard = parseFlashLoopGuardConfigInput(raw.guardConfig, mp.lltv);
+    const nextLoan = resolveMarketLoanMeta(mp.loanToken, ctxLoan);
+    const guard = parseFlashLoopGuardConfigInput(raw.guardConfig, mp.lltv, nextLoan.loanDecimals);
     const nextId = computeMorphoMarketId(mp);
-    warnings.push('setMarket 仅在金库 Morpho 仓位完全归零（collateral=0 且 borrowShares=0）时允许执行');
+    warnings.push('setMarket 仅在金库 Morpho 仓位完全归零（collateral=0 且 borrowShares=0）时允许执行，并自动清零 remainingEquityBudget');
     return {
       action,
       to: vault,
       value: '0',
       data: encodeSetMarketCall(mp, guard),
-      method: 'setMarket((address,address,address,address,uint256),(uint256,uint256,uint16,uint256,uint256,uint256,bool))',
-      description: `切换金库 Morpho 市场至 ${nextId.slice(0, 12)}…（LLTV=${(Number(mp.lltv) / 1e16).toFixed(2)}%）并同步更新 7 项护栏`,
+      method: `setMarket(${MARKET_PARAMS_TUPLE_SIG},${GUARD_CONFIG_TUPLE_SIG})`,
+      description: `切换金库 Morpho 市场至 ${nextId.slice(0, 12)}…（loanToken=${nextLoan.loanSymbol}/${nextLoan.loanDecimals}d，LLTV=${(Number(mp.lltv) / 1e16).toFixed(2)}%）并同步更新 11 项护栏（总债 ≤ ${formatRawUnits(guard.maxTotalDebt, nextLoan.loanDecimals, 2)} ${nextLoan.loanSymbol}，单笔债增 ≤ ${formatRawUnits(guard.maxDebtIncreasePerTx, nextLoan.loanDecimals, 2)} ${nextLoan.loanSymbol}，单笔本金 ≤ ${formatRawUnits(guard.maxEquityPerTx, nextLoan.loanDecimals, 2)} ${nextLoan.loanSymbol}，补债顶 ≤ ${formatRawUnits(guard.maxEquityTopUpPerTx, nextLoan.loanDecimals, 2)} ${nextLoan.loanSymbol}）`,
       warnings,
     };
   }
@@ -1293,8 +2335,9 @@ export function buildFlashLoopOwnerCalldata(
 
   if (action === 'ownerDeLoop') {
     const repayShares = parseRawUintInput(raw.repayShares, 'repayShares', true);
-    const withdrawCollateral = parseRawUintInput(raw.withdrawCollateral ?? raw.withdrawCollateralApy, 'withdrawCollateral', false);
-    const minLoanOut = parseRawUintInput(raw.minLoanOut ?? raw.minUsdcOut, 'minLoanOut', true);
+    // P2-12：严禁同时传入互斥同义金额字段
+    const withdrawCollateral = pickExclusiveRawField(raw, 'withdrawCollateral', 'withdrawCollateralApy', 'withdrawCollateral', false);
+    const minLoanOut = pickExclusiveRawField(raw, 'minLoanOut', 'minUsdcOut', 'minLoanOut', true);
     const deadlineBlock = parseRawUintInput(raw.deadlineBlock, 'deadlineBlock', false);
     const router = requireAddr(raw.router, 'router');
     if (router === vault) throw new ContractError(400, 'wallet_confusion', 'router 不能等于金库地址');
@@ -1302,7 +2345,10 @@ export function buildFlashLoopOwnerCalldata(
     if (!/^0x[0-9a-fA-F]{8,}$/.test(routerData) || routerData.length % 2 !== 0) {
       throw new ContractError(400, 'invalid_router_data', 'ownerDeLoop 须提供合法的十六进制白名单路由器 calldata（至少 4 字节）');
     }
-    warnings.push('ownerDeLoop 将绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，请核对滑点与截止块高');
+    warnings.push('ownerDeLoop 将绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，请核对滑点、解码收款人与截止块高');
+    const colDesc = withdrawCollateral === UINT256_MAX
+      ? '全部实时抵押品(MAX)'
+      : `${formatRawUnits(withdrawCollateral, 18, 4)} apyUSD`;
     try {
       return {
         action,
@@ -1317,7 +2363,7 @@ export function buildFlashLoopOwnerCalldata(
           deadlineBlock,
         }),
         method: 'ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256)',
-        description: `冷钱包应急单块平仓解杠杆（撤押 ${formatRawUnits(withdrawCollateral, 18, 4)} apyUSD，经 ${router.slice(0, 10)}… 最低收回 ${formatRawUnits(minLoanOut, 6, 2)} USDC）`,
+        description: `冷钱包应急单块平仓解杠杆（撤押 ${colDesc}，经 ${router.slice(0, 10)}… 最低收回 ${minLoanOut.toString()} 最小单位）`,
         warnings,
       };
     } catch (error) {
@@ -1326,8 +2372,8 @@ export function buildFlashLoopOwnerCalldata(
   }
 
   if (action === 'ownerRepay') {
-    const assets = raw.assets !== undefined ? parseRawUintInput(raw.assets, 'assets', true) : 0n;
-    const shares = raw.shares !== undefined ? parseRawUintInput(raw.shares, 'shares', true) : 0n;
+    const assets = hasPresentField(raw, 'assets') ? parseRawUintInput(raw.assets, 'assets', true) : 0n;
+    const shares = hasPresentField(raw, 'shares') ? parseRawUintInput(raw.shares, 'shares', true) : 0n;
     if ((assets === 0n) === (shares === 0n)) {
       throw new ContractError(400, 'invalid_amount', 'ownerRepay 须且仅能指定 assets 或 shares 其中之一为正整数');
     }
@@ -1338,17 +2384,36 @@ export function buildFlashLoopOwnerCalldata(
       data: encodeOwnerRepayCall(assets, shares),
       method: 'ownerRepay(uint256,uint256)',
       description: assets > 0n
-        ? `用金库余额向 Morpho 直接还债 ${formatRawUnits(assets, 6, 4)} USDC`
-        : `用金库余额向 Morpho 直接偿还 ${shares.toString()} borrowShares`,
+        ? `用金库余额向 Morpho 直接还债 ${assets === UINT256_MAX ? 'MAX(全还)' : `${formatRawUnits(assets, ctxLoan.loanDecimals, 4)} ${ctxLoan.loanSymbol}`}`
+        : `用金库余额向 Morpho 直接偿还 ${shares === UINT256_MAX ? 'MAX(全部 borrowShares)' : `${shares.toString()} borrowShares`}`,
       warnings,
     };
   }
 
   if (action === 'ownerWithdrawCollateral') {
     const to = requireAddr(raw.to, 'to');
-    const assets = raw.amount !== undefined && typeof raw.amount === 'string' && raw.amount.trim()
-      ? parseDecimalToRaw(raw.amount.trim(), APYX_DECIMALS.apyUsd)
-      : parseRawUintInput(raw.assets ?? raw.amountRaw, 'assets', false);
+    // P2-12：严禁同时传入 amount / assets / amountRaw / withdrawAll 等互斥同义字段
+    const hasHuman = hasPresentField(raw, 'amount');
+    const hasAssets = hasPresentField(raw, 'assets');
+    const hasAmountRaw = hasPresentField(raw, 'amountRaw');
+    const hasWithdrawAll = raw.withdrawAll === true;
+    const providedCount = Number(hasHuman) + Number(hasAssets) + Number(hasAmountRaw) + Number(hasWithdrawAll);
+    if (providedCount > 1) {
+      throw new ContractError(400, 'invalid_amount', 'ownerWithdrawCollateral 不能同时传入 amount / assets / amountRaw / withdrawAll 等互斥金额字段（P2-12）');
+    }
+    if (providedCount === 0) {
+      throw new ContractError(400, 'invalid_amount', 'ownerWithdrawCollateral 须传入 amount、assets、amountRaw 或 withdrawAll=true');
+    }
+    let assets: bigint;
+    if (hasWithdrawAll) {
+      assets = UINT256_MAX;
+    } else if (hasHuman) {
+      if (typeof raw.amount !== 'string') throw new ContractError(400, 'invalid_amount', 'amount 须为字符串');
+      const trimmed = raw.amount.trim();
+      assets = trimmed.toLowerCase() === 'max' ? UINT256_MAX : parseDecimalToRaw(trimmed, APYX_DECIMALS.apyUsd);
+    } else {
+      assets = parseRawUintInput(hasAssets ? raw.assets : raw.amountRaw, 'assets', false);
+    }
     if (assets <= 0n || assets > UINT256_MAX) throw new ContractError(400, 'invalid_amount', '提取抵押品数量无效');
     return {
       action,
@@ -1356,7 +2421,9 @@ export function buildFlashLoopOwnerCalldata(
       value: '0',
       data: encodeOwnerWithdrawCollateralCall(assets, to),
       method: 'ownerWithdrawCollateral(uint256,address)',
-      description: `从 Morpho 提取 ${formatRawUnits(assets, 18, 4)} apyUSD 抵押品至 ${to}（如需协议解锁，提到冷钱包后自行与 Apyx 交互）`,
+      description: assets === UINT256_MAX
+        ? `从 Morpho 实时全额提取全部抵押品(type(uint256).max)至 ${to}`
+        : `从 Morpho 提取 ${formatRawUnits(assets, 18, 4)} apyUSD 抵押品至 ${to}（如需协议解锁，提到冷钱包后自行与 Apyx 交互）`,
       warnings,
     };
   }
@@ -1460,4 +2527,4 @@ export function buildFlashLoopOwnerCalldata(
   throw new ContractError(400, 'unsupported_action', `不支持的循环贷金库 Owner 操作：${action}`);
 }
 
-export { APYX_MORPHO_MARKET_PARAMS };
+export { APYX_MORPHO_MARKET_PARAMS, APYX_MORPHO_APY_APX_MARKET_PARAMS };

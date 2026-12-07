@@ -7,10 +7,32 @@ import { ApyxExecStore } from '../src/apyx/exec-store.ts';
 import { FinalityProofPending, parseFinalityBlockHeader, resolveFinalizedAncestor, type FinalityCursor } from '../src/chain-finality.ts';
 import type { ApyxApproveTxRecord, ApyxVaultTxRecord } from '../src/apyx/exec-types.ts';
 import { inspectWalletTx } from '../src/apyx/inspect-wallet-tx.ts';
-import { checkApproveReceipt, checkLegacyNonceBeforeSigning, planApproveTransaction, planVaultOperatorTx, recoverOriginalWalletTx, signApproveTransaction, signVaultOperatorTx, writeApyxWallet, type ApyxReceiptSearches } from '../src/apyx/wallet.ts';
-import { computeRuntimeCodeHash } from '../src/apyx/vault-codec.ts';
+import { AbiCoder, Interface } from 'ethers';
+import {
+  MAX_APPROVE_FEE_WEI,
+  MAX_VAULT_URGENT_OP_FEE_WEI,
+  MAX_VAULT_URGENT_SIMPLE_FEE_WEI,
+  checkApproveReceipt,
+  checkLegacyNonceBeforeSigning,
+  checkProvisionalBlockStillCanonical,
+  createFailoverEthMainnetRpc,
+  parseApyxWalletRpcConfig,
+  parseApyxWalletSetup,
+  planApproveTransaction,
+  planVaultOperatorTx,
+  readOnchainCowProvisionalFill,
+  readOnchainVaultWalletState,
+  recoverOriginalWalletTx,
+  resolveWalletRpcUrls,
+  signApproveTransaction,
+  signVaultOperatorTx,
+  writeApyxWallet,
+  type ApyxReceiptSearches,
+} from '../src/apyx/wallet.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../src/apyx/contracts.ts';
-import { addressOf, toQuantity } from '../src/mev/codec.ts';
+import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
+import { computeRuntimeCodeHash } from '../src/apyx/vault-codec.ts';
+import { abiEncode, addressOf, bytesOf, eventTopic, toQuantity } from '../src/mev/codec.ts';
 import { RpcError, type RpcClient } from '../src/mev/rpc.ts';
 
 const sender = '0x' + '11'.repeat(20);
@@ -381,4 +403,210 @@ test('哈希索引不可用时分批找到较早的同 nonce 最终交易，原�
     assert.equal(recovered.state, 'pending');
   }
   assert.fail('节点历史回执恢复后须自动结清原记录');
+});
+
+test('P1-12 多 RPC 故障转移、P1-10 L084 高 Gas 减险预算与 eth_feeHistory、P3-8 脱敏及红线 #2 两确认快轨探针', async () => {
+  // 1) P1-12：多 RPC 解析、去重与自动故障转移（确定性 revert 不误切，冷却跨调用复用）
+  const rpcCfg = parseApyxWalletRpcConfig({
+    rpcUrl: 'https://eth-primary.example/v1',
+    rpcUrls: ['https://eth-backup1.example/v1', 'https://eth-primary.example/v1', 'https://eth-backup2.example/v1'],
+  });
+  assert.equal(rpcCfg.rpcUrl, 'https://eth-primary.example/v1');
+  assert.equal(rpcCfg.rpcUrls?.length, 3);
+  const resolved = resolveWalletRpcUrls(rpcCfg);
+  assert.equal(resolved[0], 'https://eth-primary.example/v1');
+  assert.equal(resolved[1], 'https://eth-backup1.example/v1');
+
+  let primaryCalls = 0;
+  let backupCalls = 0;
+  let primaryFail = true;
+  let now = 1_800_000_000_000;
+  const cooldowns = new Map<string, number>();
+  const makeFailover = () => createFailoverEthMainnetRpc(
+    ['https://primary.rpc.test', 'https://backup.rpc.test'],
+    {
+      now: () => now,
+      cooldownMs: 30_000,
+      cooldowns,
+      createClient: url => ({
+        async request(method) {
+          if (url.includes('primary')) {
+            primaryCalls++;
+            if (primaryFail) throw new RpcError(-32005, '429 rate limit exceeded', undefined);
+            return `primary:${method}`;
+          }
+          backupCalls++;
+          return `backup:${method}`;
+        },
+        async batch(calls) {
+          if (url.includes('primary')) {
+            primaryCalls++;
+            if (primaryFail) return calls.map(() => ({ ok: false as const, error: new RpcError(-32005, '503 service unavailable', undefined) }));
+            return calls.map(c => ({ ok: true as const, result: `primary:${c.method}` }));
+          }
+          backupCalls++;
+          return calls.map(c => ({ ok: true as const, result: `backup:${c.method}` }));
+        },
+      }),
+    },
+  );
+  assert.equal(await makeFailover().request('eth_blockNumber', []), 'backup:eth_blockNumber');
+  assert.equal(primaryCalls, 1);
+  assert.equal(backupCalls, 1);
+  // 冷却期内新实例复用 cooldowns，不再反复打已挂主 RPC
+  assert.equal(await makeFailover().request('eth_chainId', []), 'backup:eth_chainId');
+  assert.equal(primaryCalls, 1);
+  assert.equal(backupCalls, 2);
+  // 冷却过期且主 RPC 恢复后自动切回主 RPC
+  now += 31_000;
+  primaryFail = false;
+  assert.equal(await makeFailover().request('eth_chainId', []), 'primary:eth_chainId');
+  assert.equal(primaryCalls, 2);
+
+  // 2) P1-10 (L084)：高 Gas + eth_feeHistory p75 场景下，approve 维持 0.02 ETH 硬顶拦截，Vault 减险交易放宽至独立高预算并正常签名/复原
+  const opPk = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const opAddr = addressOf(opPk).toLowerCase();
+  const vaultAddr = '0x7777777777777777777777777777777777777777';
+  const vaultCode = '0x600160005260206000f3';
+  const vaultCodeHash = computeRuntimeCodeHash(vaultCode);
+  const highGasRpc = isolatedRpc((method) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') return { number: '0x100', hash: blockHash(256), parentHash: blockHash(255), timestamp: '0x67000000', baseFeePerGas: toQuantity(150_000_000_000n) }; // 150 gwei baseFee
+    if (method === 'eth_getTransactionCount') return '0x3';
+    if (method === 'eth_getBalance') return toQuantity(2_000_000_000_000_000_000n); // 2 ETH
+    if (method === 'eth_maxPriorityFeePerGas') return toQuantity(15_000_000_000n); // 15 gwei
+    if (method === 'eth_feeHistory') return { reward: [[toQuantity(40_000_000_000n)], [toQuantity(55_000_000_000n)], [toQuantity(60_000_000_000n)]] }; // p75 = 55 gwei
+    if (method === 'eth_estimateGas') return toQuantity(90_000n);
+    if (method === 'eth_getCode') return vaultCode;
+    throw new Error(method);
+  });
+  await assert.rejects(
+    planApproveTransaction(highGasRpc, opAddr, 'USDC', 1_000_000n),
+    /fee_too_high|0\.02 ETH/,
+  );
+  const urgentPlan = await planVaultOperatorTx(highGasRpc, vaultAddr, opAddr, vaultCodeHash, { kind: 'emergency_pause' });
+  assert.ok(BigInt(urgentPlan.maxPriorityFeePerGas) >= 55_000_000_000n, 'L084 紧急减险应采纳 eth_feeHistory p75 tip，不锁死在 10 gwei');
+  assert.ok(BigInt(urgentPlan.worstFeeWei) > MAX_APPROVE_FEE_WEI && BigInt(urgentPlan.worstFeeWei) <= MAX_VAULT_URGENT_SIMPLE_FEE_WEI);
+  const signedUrgent = signVaultOperatorTx(urgentPlan, opPk);
+  const recovered = recoverOriginalWalletTx({
+    txHash: signedUrgent.hash,
+    vaultAddress: vaultAddr,
+    operatorAddress: opAddr,
+    kind: 'emergency_pause',
+    orderUids: [],
+    nonce: signedUrgent.nonce,
+    gasLimit: signedUrgent.gasLimit,
+    maxFeePerGas: signedUrgent.maxFeePerGas,
+    maxPriorityFeePerGas: signedUrgent.maxPriorityFeePerGas,
+    worstFeeWei: signedUrgent.worstFeeWei,
+    status: 'sent',
+    blockNumber: null,
+    blockHash: null,
+    createdAt: now,
+    updatedAt: now,
+    error: null,
+  }, {
+    mode: 'vault',
+    operatorPrivateKey: opPk,
+    vaultAddress: vaultAddr,
+    expectedCodeHash: vaultCodeHash,
+    domainName: 'VaultCore',
+    domainVersion: '1',
+    expectedOwner: '0x9999999999999999999999999999999999999999',
+  }, now);
+  assert.equal(recovered, signedUrgent.raw);
+  assert.ok(MAX_VAULT_URGENT_OP_FEE_WEI >= MAX_VAULT_URGENT_SIMPLE_FEE_WEI);
+
+  // 3) P3-8：readOnchainVaultWalletState 对原始 RPC 报错 URL/密钥路径脱敏
+  const coder = AbiCoder.defaultAbiCoder();
+  const mcIface = new Interface([
+    'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[])',
+  ]);
+  const leakyRpc = isolatedRpc((method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getTransactionCount') return '0x1';
+    if (method === 'eth_getCode') {
+      throw new RpcError(-32000, 'upstream https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_KEY failed', undefined);
+    }
+    if (method === 'eth_call') {
+      const callObj = params[0] as { to?: string };
+      if (callObj.to?.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+        const res = [
+          { success: true, returnData: coder.encode(['uint256'], [25_000_000n]) },
+          { success: true, returnData: coder.encode(['uint256'], [1_800_000_000n]) },
+          { success: true, returnData: coder.encode(['uint256'], [10n ** 17n]) },
+          { success: true, returnData: coder.encode(['uint256'], [10_000_000_000n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [10_000_000_000n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+        ];
+        return mcIface.encodeFunctionResult('aggregate3', [res]);
+      }
+      throw new RpcError(-32000, 'rpc error https://secret.node/key123', undefined);
+    }
+    throw new Error(method);
+  });
+  const leakyState = await readOnchainVaultWalletState(
+    leakyRpc,
+    vaultAddr,
+    opAddr,
+    vaultCodeHash,
+    { domainName: 'VaultCore', domainVersion: '1' },
+    () => now,
+  );
+  assert.ok(leakyState.vault.error && leakyState.vault.error.includes('读取金库合约代码失败'));
+  assert.ok(!leakyState.vault.error.includes('SUPER_SECRET_KEY'), '原始 RPC 错误中的 API 密钥 URL 必须经 sanitizeExecError 脱敏');
+  assert.ok(!leakyState.vault.error.includes('https://'), '原始 RPC 错误中的完整 URL 必须脱敏');
+  const parsedSetup = parseApyxWalletSetup({
+    privateKey: opPk,
+    rpcUrl: 'https://eth-primary.example/v1',
+    rpcUrls: ['https://eth-backup.example/v1'],
+  }, []);
+  assert.deepEqual(parsedSetup.wallet.rpcUrls, ['https://eth-backup.example/v1']);
+
+  // 4) 红线 #2：readOnchainCowProvisionalFill 严格要求 >=2 确认、规范块哈希与 filledAmount===sold；checkProvisionalBlockStillCanonical 检测重组
+  const tradeOwner = vaultAddr;
+  const uid = packCowOrderUid(bytesOf('0x' + '44'.repeat(32)), tradeOwner, 1_800_000_500);
+  const sold = 1_000_000_000n;
+  const bought = 1_100n * 10n ** 18n;
+  const tradeTopic = eventTopic('Trade(address,address,address,uint256,uint256,uint256,bytes)');
+  const ownerTopic = abiEncode(['address'], [tradeOwner]);
+  const tradeData = abiEncode(
+    ['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
+    [APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, sold, bought, 0n, uid],
+  );
+  let latestNum = 101;
+  let canonHash100 = blockHash(100);
+  const provRpc = isolatedRpc((method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') {
+      const tag = params[0];
+      const n = tag === 'latest' ? latestNum : Number(tag);
+      return { ...header(n), hash: n === 100 ? canonHash100 : blockHash(n) };
+    }
+    if (method === 'eth_getLogs') {
+      return [{
+        removed: false,
+        address: COW_CONTRACTS.settlement.toLowerCase(),
+        topics: [tradeTopic, ownerTopic],
+        data: tradeData,
+        blockNumber: toQuantity(100),
+        blockHash: blockHash(100),
+      }];
+    }
+    if (method === 'eth_call') {
+      return '0x' + sold.toString(16).padStart(64, '0');
+    }
+    throw new Error(method);
+  });
+  const ordRef = { orderUid: uid, owner: tradeOwner, sellToken: APYX_CONTRACTS.usdc.toLowerCase(), buyToken: APYX_CONTRACTS.apxUsd.toLowerCase() };
+  assert.equal(await readOnchainCowProvisionalFill(provRpc, ordRef, sold, bought, 2), null, '仅 1 确认不得触发预对冲');
+  latestNum = 102;
+  const prov = await readOnchainCowProvisionalFill(provRpc, ordRef, sold, bought, 2);
+  assert.ok(prov && prov.blockNumber === 100 && prov.confirmations === 2 && prov.blockHash === blockHash(100));
+  assert.equal(await checkProvisionalBlockStillCanonical(provRpc, 100, blockHash(100)), 'canonical');
+  canonHash100 = '0x' + 'ee'.repeat(32);
+  assert.equal(await checkProvisionalBlockStillCanonical(provRpc, 100, blockHash(100)), 'reorged');
+  assert.equal(await readOnchainCowProvisionalFill(provRpc, ordRef, sold, bought, 2), null, '非规范分叉块不得触发预对冲');
 });

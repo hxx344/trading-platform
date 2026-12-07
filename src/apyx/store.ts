@@ -113,6 +113,8 @@ export interface ApyxStore extends ApyxAlertPersistence {
   checkpointOracleScan(phase: string, scan: OracleScan, attempted: readonly bigint[], missing: readonly bigint[]): boolean;
   status(backfillState?: ApyxStorageStatus['backfillState']): ApyxStorageStatus;
   history(range: ApyxHistoryRange, now: number, backfillState?: ApyxStorageStatus['backfillState']): ApyxHistoryView;
+  /** 读取历史样本库（apyx_samples）中观测到的最大 apyVaultRate，供重启恢复净值峰值基线（零库结构变更）。 */
+  maxObservedVaultRate?(): number | null;
   close(): void;
 }
 
@@ -219,6 +221,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     pruneSamples: SqlStmt;
     oracleStats: SqlStmt;
     sampleStats: SqlStmt;
+    maxVaultRate: SqlStmt;
     upsertSample: SqlStmt;
     insertRound: SqlStmt;
     hasRound: SqlStmt;
@@ -304,6 +307,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         oracleStats: conn.prepare(`SELECT (SELECT COUNT(*) FROM oracle_rounds) AS cnt,
           (SELECT MIN(updated_at) FROM oracle_rounds) AS min_at, (SELECT MAX(updated_at) FROM oracle_rounds) AS max_at`),
         sampleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(bucket_at) AS min_at, MAX(bucket_at) AS max_at FROM apyx_samples'),
+        maxVaultRate: conn.prepare('SELECT MAX(apy_vault_rate) AS peak FROM apyx_samples WHERE apy_vault_rate IS NOT NULL AND apy_vault_rate > 0'),
         upsertSample: conn.prepare(`
           INSERT OR REPLACE INTO apyx_samples (
             bucket_at, capped_cr, apx_usd, apy_in_apx, apy_vault_rate, apy_implied_usd, strc_usd,
@@ -673,6 +677,27 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         try { db.close(); } catch { /* ignore */ }
         db = null;
       }
+    },
+
+    maxObservedVaultRate(): number | null {
+      const conn = !degraded && db ? db : null;
+      const prepared = conn ? stmts : null;
+      if (conn && prepared) {
+        try {
+          const row = prepared.maxVaultRate.get() as { peak?: number | null } | undefined;
+          const peak = optNum(row?.peak);
+          return peak !== null && peak > 0 ? peak : null;
+        } catch (error) {
+          degrade('查询金库净值峰值', error);
+        }
+      }
+      let peak: number | null = null;
+      for (const sample of memSamples.values()) {
+        if (sample.apyVaultRate !== null && Number.isFinite(sample.apyVaultRate) && sample.apyVaultRate > 0) {
+          if (peak === null || sample.apyVaultRate > peak) peak = sample.apyVaultRate;
+        }
+      }
+      return peak;
     },
 
     alertStorageAvailable(): boolean {

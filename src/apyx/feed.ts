@@ -21,7 +21,7 @@ import {
   type MorphoMarketMetrics,
   type StrcComparisonMetrics,
 } from './model.ts';
-import { createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
+import { buildOnchainMorphoFallback, createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
 import { createApyxRpcClient, type ApyxRpcClient, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
 import { createApyxStore, type ApyxStore } from './store.ts';
 import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput, type StrcReferencePrice } from './strc.ts';
@@ -40,6 +40,8 @@ const STRC_REF_RETRY_MS = 60_000;
 const STRC_REF_TIMEOUT_MS = 5_000;
 
 const AGGREGATOR_ROUND_MASK = (1n << 64n) - 1n;
+const APX_SUPPLY_WINDOW_MS = 24 * 3_600_000;
+const APX_SUPPLY_HISTORY_MAX = 2_880;
 
 export interface ApyxFeedOptions {
   dir?: string;
@@ -107,6 +109,7 @@ function emptyPool(
     baseBalance: null, quoteBalance: null, quoteSharePct: null, tvlUsd: null,
     spotBuyPrice: null, spotSellPrice: null, spotMidPrice: null, spotSpreadBps: null,
     tiers: [],
+    math: null,
   };
 }
 
@@ -171,6 +174,50 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   let lastStrc: StrcComparisonMetrics = emptyStrc(null);
   const strcRefs = new Map<string, StrcReferencePrice>();
   let strcRefRetry: { key: string; at: number } | null = null;
+
+  // P0-5 协议基本面基线：重启时从历史库与持久化告警元数据恢复 apyVaultRate 峰值与 apxTotalSupply 滚动窗口起点
+  let apyVaultRatePeak: number | null = store.maxObservedVaultRate?.() ?? null;
+  const apxSupplyHistory: { at: number; supply: number }[] = [];
+  try {
+    const persistedStates = store.getAlertStates();
+    const peakMetaRaw = persistedStates.get('meta:vault_rate_peak')?.meta;
+    if (peakMetaRaw) {
+      const parsed = JSON.parse(peakMetaRaw) as { peak?: unknown };
+      if (typeof parsed.peak === 'number' && Number.isFinite(parsed.peak) && parsed.peak > 0) {
+        apyVaultRatePeak = apyVaultRatePeak === null ? parsed.peak : Math.max(apyVaultRatePeak, parsed.peak);
+      }
+    }
+    const supplyMetaRaw = persistedStates.get('meta:apx_supply_baseline')?.meta;
+    if (supplyMetaRaw) {
+      const parsed = JSON.parse(supplyMetaRaw) as { supply?: unknown; at?: unknown };
+      if (
+        typeof parsed.supply === 'number' && Number.isFinite(parsed.supply) && parsed.supply > 0
+        && typeof parsed.at === 'number' && Number.isFinite(parsed.at) && parsed.at > 0
+      ) {
+        apxSupplyHistory.push({ at: parsed.at, supply: parsed.supply });
+      }
+    }
+  } catch { /* ignore malformed baseline metadata */ }
+
+  function recordSupplyObservation(supply: number | null, at: number): void {
+    if (supply === null || !Number.isFinite(supply) || supply <= 0) return;
+    const last = apxSupplyHistory[apxSupplyHistory.length - 1];
+    if (last && at < last.at) return;
+    if (!last || last.supply !== supply || at - last.at >= 60_000) {
+      apxSupplyHistory.push({ at, supply });
+    }
+    pruneSupplyHistory(at);
+  }
+
+  function pruneSupplyHistory(at: number): void {
+    const cutoff = at - APX_SUPPLY_WINDOW_MS;
+    while (apxSupplyHistory.length > 1 && apxSupplyHistory[0]!.at < cutoff) {
+      apxSupplyHistory.shift();
+    }
+    if (apxSupplyHistory.length > APX_SUPPLY_HISTORY_MAX) {
+      apxSupplyHistory.splice(0, apxSupplyHistory.length - APX_SUPPLY_HISTORY_MAX);
+    }
+  }
 
   let rpcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
   let morphoHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
@@ -263,13 +310,38 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     const apxUsdc = onchain?.curves.apxUsdc ?? emptyPool('apx_usdc', 'Curve apxUSD / USDC', APYX_CONTRACTS.curveApxUsdc, 'apxUSD', 'USDC');
     const apyApx = onchain?.curves.apyApx ?? emptyPool('apy_apx', 'Curve apyUSD / apxUSD', APYX_CONTRACTS.curveApyApx, 'apyUSD', 'apxUSD');
 
+    const pollRefAt = lastPollAt || onchain?.blockTimestamp || t;
     const cappedCr = onchain?.cappedCr ?? null;
     const cappedCrUpdatedAt = onchain?.cappedCrUpdatedAt ?? null;
     const cappedCrOffHours = cappedCrUpdatedAt !== null && t - cappedCrUpdatedAt > APYX_REFERENCE.oracleOffHoursMs;
+    // 锚定到最近一轮采集时刻 pollRefAt，避免 GET /api/apyx 轮询间隙每毫秒抖动破坏 ReadViewCache 204 缓存
+    const cappedCrAgeMs = cappedCrUpdatedAt !== null ? Math.max(0, pollRefAt - cappedCrUpdatedAt) : null;
     const strcOracleUsd = onchain?.strcOracleUsd ?? null;
+    const strcOracleUpdatedAt = onchain?.strcOracleUpdatedAt ?? null;
+    const oracleTimeSkewSec = strcOracleUpdatedAt !== null && cappedCrUpdatedAt !== null
+      ? Math.round((strcOracleUpdatedAt - cappedCrUpdatedAt) / 1_000)
+      : null;
     const apyVaultRate = onchain?.apyVaultRate ?? null;
     const apyOfficialNavUsd = cappedCr !== null && apyVaultRate !== null
       ? roundNum(cappedCr * apyVaultRate, 5)
+      : null;
+
+    const effectiveVaultPeak = apyVaultRate !== null && apyVaultRate > 0
+      ? (apyVaultRatePeak !== null ? Math.max(apyVaultRatePeak, apyVaultRate) : apyVaultRate)
+      : apyVaultRatePeak;
+    const apyVaultRateDrawdownBps = effectiveVaultPeak !== null && effectiveVaultPeak > 0 && apyVaultRate !== null && apyVaultRate > 0
+      ? roundNum(Math.max(0, (effectiveVaultPeak - apyVaultRate) / effectiveVaultPeak) * 10_000, 2)
+      : null;
+    const apyVaultRateDrawdownPct = apyVaultRateDrawdownBps !== null
+      ? roundNum(apyVaultRateDrawdownBps / 100, 4)
+      : null;
+
+    const apxTotalSupply = onchain?.apxTotalSupply ?? null;
+    const baselinePoint = apxSupplyHistory[0] ?? (apxTotalSupply !== null && apxTotalSupply > 0 ? { at: pollRefAt, supply: apxTotalSupply } : null);
+    const apxSupplyBaseline = baselinePoint ? baselinePoint.supply : null;
+    const apxSupplyBaselineAt = baselinePoint ? baselinePoint.at : null;
+    const apxSupplyChangePct = apxTotalSupply !== null && apxSupplyBaseline !== null && apxSupplyBaseline > 0
+      ? roundNum(((apxTotalSupply - apxSupplyBaseline) / apxSupplyBaseline) * 100, 3)
       : null;
 
     // P1-1：STRC 与 Morpho 严格校验新鲜度，超期不再复用过期报价计算休市估算锚与比率
@@ -335,7 +407,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       },
       storage: store.status(backfillState),
       protocol: {
-        apxTotalSupply: onchain?.apxTotalSupply ?? null,
+        apxTotalSupply,
         apyTotalSupply: onchain?.apyTotalSupply ?? null,
         apyTotalAssetsInApx: onchain?.apyTotalAssetsInApx ?? null,
         apyVaultRate,
@@ -345,7 +417,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         cappedCrUpdatedAt,
         cappedCrOffHours,
         strcOracleUsd,
-        strcOracleUpdatedAt: onchain?.strcOracleUpdatedAt ?? null,
+        strcOracleUpdatedAt,
         strcRefUsd: strcRef?.price ?? null,
         strcRefAt: strcRef?.at ?? null,
         strcRefSource: strcRef?.source ?? null,
@@ -354,6 +426,14 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         cappedCrAtCap,
         estimatedLiveCr,
         estimatedLiveBeta: APYX_REFERENCE.offHoursBeta,
+        apyVaultRatePeak: effectiveVaultPeak,
+        apyVaultRateDrawdownBps,
+        apyVaultRateDrawdownPct,
+        apxSupplyBaseline,
+        apxSupplyBaselineAt,
+        apxSupplyChangePct,
+        oracleTimeSkewSec,
+        cappedCrAgeMs,
       },
       ratios,
       reference: APYX_REFERENCE,
@@ -387,6 +467,12 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     let rpcSucceeded = false;
     if (rpcRes.status === 'fulfilled') {
       lastOnchain = rpcRes.value;
+      if (rpcRes.value.apyVaultRate !== null && Number.isFinite(rpcRes.value.apyVaultRate) && rpcRes.value.apyVaultRate > 0) {
+        apyVaultRatePeak = apyVaultRatePeak === null
+          ? rpcRes.value.apyVaultRate
+          : Math.max(apyVaultRatePeak, rpcRes.value.apyVaultRate);
+      }
+      recordSupplyObservation(rpcRes.value.apxTotalSupply, tRpc);
       if (backfillState === 'done' && backfilledHeadRoundId !== lastOnchain.cappedCrRoundId) backfillState = 'partial';
       rpcHealth = { ok: true, at: tRpc, error: null, detail: rpcRes.value.endpointLabel };
       rpcSucceeded = true;
@@ -424,10 +510,11 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         : null,
     };
     const coreMap = rpcSucceeded ? (lastOnchain?.morphoCoreMarkets ?? new Map()) : new Map();
+    const coreDetails = rpcSucceeded ? lastOnchain?.morphoCoreDetails : undefined;
     let morphoSucceeded = false;
     if (!mergedSignal.aborted) {
       try {
-        const mOutcome = await morpho.fetchMarkets(coreMap, spots, mergedSignal);
+        const mOutcome = await morpho.fetchMarkets(coreMap, spots, mergedSignal, coreDetails);
         if (mOutcome.ok) {
           lastMorphoMarkets = mOutcome.markets;
           morphoSucceeded = true;
@@ -440,8 +527,21 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         };
       } catch (error) {
         if (!mergedSignal.aborted) {
+          const fallbackMarkets = buildOnchainMorphoFallback(coreMap, spots, coreDetails);
+          const hasOnchainIrm = fallbackMarkets.some(m => m.source === 'onchain_irm');
           const msg = error instanceof Error ? error.message : 'Morpho 采集失败';
-          morphoHealth = { ok: false, at: morphoHealth.at, error: msg, detail: morphoHealth.detail };
+          if (fallbackMarkets.length > 0) {
+            lastMorphoMarkets = fallbackMarkets;
+            morphoSucceeded = true;
+            morphoHealth = {
+              ok: true,
+              at: now(),
+              error: hasOnchainIrm ? null : `${msg}，已降级为链上核心市场`,
+              detail: hasOnchainIrm ? `链上 IRM 直读 ${fallbackMarkets.length} 池（GraphQL 异常）` : '链上核心池兜底',
+            };
+          } else {
+            morphoHealth = { ok: false, at: morphoHealth.at, error: msg, detail: morphoHealth.detail };
+          }
         }
       }
     }

@@ -1,10 +1,10 @@
 // Apyx apyUSD 单块原子循环贷独立状态库 apyx-flash-loop.sqlite（R3，L095 / L212 / L213）。
-// 强制 WAL + synchronous=NORMAL + foreign_keys=ON + busy_timeout=2000 + BEGIN IMMEDIATE；
+// 强制 WAL + synchronous=FULL + foreign_keys=ON + busy_timeout=2000 + BEGIN IMMEDIATE；
 // 任何建库、版本高于当前支持或写入异常直接抛出（fail-closed），绝不触碰 apyx-exec.sqlite 或主库。
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { PageCursor } from '../contracts.ts';
-import { add, cmp, isZero, mul, sub } from '../decimal.ts';
+import { cmp, fromUnits, units, sub } from '../decimal.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
@@ -20,9 +20,11 @@ import {
 export const FLASH_LOOP_SCHEMA_VERSION = 1;
 
 export type FlashLoopPositionStatus = 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';
-export type FlashLoopTxKind = 'open' | 'deloop' | 'emergency_pause' | 'deploy';
+export type FlashLoopTxKind = 'open' | 'deloop' | 'operator_repay' | 'emergency_pause' | 'deploy';
 export type FlashLoopTxStatus = 'prepared' | 'inflight' | 'confirmed' | 'reverted' | 'dropped' | 'replaced' | 'rejected';
+export type FlashLoopTxFinalityState = 'pending' | 'tip_confirmed' | 'finalized' | 'reorged';
 export type FlashLoopHedgeRole = 'hedge' | 'unwind';
+export type FlashLoopHedgeOrderType = 'LIMIT_IOC' | 'LIMIT_GTX' | 'MARKET';
 export type FlashLoopHedgeStatus = 'inflight' | 'filled' | 'partial' | 'canceled' | 'rejected' | 'unknown';
 export type FlashLoopUnlockStatus = 'locked' | 'claimable' | 'claimed' | 'unknown';
 
@@ -63,6 +65,9 @@ export interface FlashLoopPositionRecord {
   hedgeFeeUsdc: number;
   realizedPnlUsdc: number | null;
   attentionReason: string | null;
+  binanceAccountKey: string | null;
+  marketKey: string | null;
+  marketId: string | null;
   createdAt: number;
   updatedAt: number;
   closedAt: number | null;
@@ -74,6 +79,9 @@ export interface FlashLoopTxRecord {
   mode: FlashLoopMode;
   positionId: string | null;
   status: FlashLoopTxStatus;
+  finalityState: FlashLoopTxFinalityState | null;
+  finalizedBlockHash: string | null;
+  replacementTxHash: string | null;
   txHash: string;
   nonce: number;
   targetBlock: number | null;
@@ -107,7 +115,7 @@ export interface FlashLoopHedgeRecord {
   side: 'buy' | 'sell';
   positionSide: 'short';
   reduceOnly: boolean;
-  orderType: 'LIMIT_IOC' | 'MARKET';
+  orderType: FlashLoopHedgeOrderType;
   limitPrice: string | null;
   qty: string;
   filledQty: string;
@@ -118,6 +126,7 @@ export interface FlashLoopHedgeRecord {
   sentAt: number;
   ackAt: number | null;
   error: string | null;
+  binanceAccountKey: string | null;
 }
 
 export interface FlashLoopUnlockRecord {
@@ -155,8 +164,27 @@ export interface FlashLoopStats {
   totalRealizedPnlUsdc: number;
 }
 
-export type FlashLoopPositionInsert = Omit<FlashLoopPositionRecord, 'entryVaultRate18'> & {
+export type FlashLoopPositionInsert = Omit<
+  FlashLoopPositionRecord,
+  'entryVaultRate18' | 'binanceAccountKey' | 'marketKey' | 'marketId'
+> & {
   entryVaultRate18?: string;
+  binanceAccountKey?: string | null;
+  marketKey?: string | null;
+  marketId?: string | null;
+};
+
+export type FlashLoopTxInsert = Omit<
+  FlashLoopTxRecord,
+  'finalityState' | 'finalizedBlockHash' | 'replacementTxHash'
+> & {
+  finalityState?: FlashLoopTxFinalityState | null;
+  finalizedBlockHash?: string | null;
+  replacementTxHash?: string | null;
+};
+
+export type FlashLoopHedgeInsert = Omit<FlashLoopHedgeRecord, 'binanceAccountKey'> & {
+  binanceAccountKey?: string | null;
 };
 
 function defaultVaultRate18FromNumber(rate: number): string {
@@ -166,15 +194,6 @@ function defaultVaultRate18FromNumber(rate: number): string {
 
 function revertResetMetaKey(walletAddress: string, operatorAddress: string): string {
   return `revert_reset_nonce:${walletAddress.toLowerCase()}:${operatorAddress.toLowerCase()}`;
-}
-
-function weightedAvgDec(prevQty: string, prevAvg: string | null, addQty: string, addAvg: string): string {
-  if (isZero(addQty)) return prevAvg ?? addAvg;
-  if (isZero(prevQty) || !prevAvg) return addAvg;
-  const total = add(prevQty, addQty);
-  const sum = add(mul(prevQty, prevAvg), mul(addQty, addAvg));
-  const val = Number(sum) / Number(total);
-  return Number.isFinite(val) ? val.toFixed(4) : addAvg;
 }
 
 interface PreparedStatements {
@@ -200,6 +219,10 @@ interface PreparedStatements {
   listPendingExecTxsMode: StatementSync;
   listPendingExecTxsWallet: StatementSync;
   listPendingExecTxsModeWallet: StatementSync;
+  listTipConfirmedTxsAll: StatementSync;
+  listTipConfirmedTxsMode: StatementSync;
+  listTipConfirmedTxsWallet: StatementSync;
+  listTipConfirmedTxsModeWallet: StatementSync;
   listPendingDeployTxsOpNonce: StatementSync;
   listRecentTxsAll: StatementSync;
   listRecentTxsMode: StatementSync;
@@ -235,7 +258,7 @@ export class ApyxFlashLoopStore {
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;
       `);
@@ -400,6 +423,13 @@ export class ApyxFlashLoopStore {
     `);
 
     this.ensureColumn('fl_positions', 'entry_vault_rate_18', "TEXT NOT NULL DEFAULT '1000000000000000000'");
+    this.ensureColumn('fl_positions', 'binance_account_key', 'TEXT');
+    this.ensureColumn('fl_positions', 'market_key', 'TEXT');
+    this.ensureColumn('fl_positions', 'market_id', 'TEXT');
+    this.ensureColumn('fl_hedges', 'binance_account_key', 'TEXT');
+    this.ensureColumn('fl_txs', 'finality_state', 'TEXT');
+    this.ensureColumn('fl_txs', 'finalized_block_hash', 'TEXT');
+    this.ensureColumn('fl_txs', 'replacement_tx_hash', 'TEXT');
     if (version < FLASH_LOOP_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${FLASH_LOOP_SCHEMA_VERSION}`);
     }
@@ -428,8 +458,9 @@ export class ApyxFlashLoopStore {
           entry_price_usdc, entry_anchor_cr, entry_vault_rate, entry_vault_rate_18, router_used,
           open_tx_hash, close_tx_hash, hedge_symbol, hedge_ratio, target_hedge_qty,
           hedge_qty, unwound_hedge_qty, hedge_avg_price, unwind_avg_price, hedge_fee_usdc,
-          realized_pnl_usdc, attention_reason, created_at, updated_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          realized_pnl_usdc, attention_reason, binance_account_key, market_key, market_id,
+          created_at, updated_at, closed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       updatePosition: this.db.prepare(`
         UPDATE fl_positions SET
@@ -438,7 +469,8 @@ export class ApyxFlashLoopStore {
           closed_collateral_apy_raw = ?, repaid_debt_usdc_raw = ?,
           close_tx_hash = ?, target_hedge_qty = ?, hedge_qty = ?, unwound_hedge_qty = ?,
           hedge_avg_price = ?, unwind_avg_price = ?, hedge_fee_usdc = ?,
-          realized_pnl_usdc = ?, attention_reason = ?, updated_at = ?, closed_at = ?
+          realized_pnl_usdc = ?, attention_reason = ?, binance_account_key = ?,
+          updated_at = ?, closed_at = ?
         WHERE id = ?
       `),
       getPosition: this.db.prepare('SELECT * FROM fl_positions WHERE id = ?'),
@@ -447,15 +479,17 @@ export class ApyxFlashLoopStore {
       listActivePositionsMode: this.db.prepare("SELECT * FROM fl_positions WHERE status != 'closed' AND mode = ? ORDER BY created_at DESC"),
       insertTx: this.db.prepare(`
         INSERT INTO fl_txs (
-          id, kind, mode, position_id, status, tx_hash, nonce, target_block, block_number, block_hash,
+          id, kind, mode, position_id, status, finality_state, finalized_block_hash, replacement_tx_hash,
+          tx_hash, nonce, target_block, block_number, block_hash,
           submit_mode, router_mode, builder_summary_json, gas_used, effective_gas_price_wei, fee_eth,
           equity_usdc, debt_delta_usdc, apy_delta, wallet_address, operator_address, deadline_block,
           context_json, error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       updateTx: this.db.prepare(`
         UPDATE fl_txs SET
-          position_id = ?, status = ?, block_number = ?, block_hash = ?,
+          position_id = ?, status = ?, finality_state = ?, finalized_block_hash = ?, replacement_tx_hash = ?,
+          block_number = ?, block_hash = ?, submit_mode = ?,
           builder_summary_json = ?, gas_used = ?, effective_gas_price_wei = ?, fee_eth = ?,
           equity_usdc = ?, debt_delta_usdc = ?, apy_delta = ?, context_json = ?, error = ?, updated_at = ?
         WHERE id = ?
@@ -464,16 +498,20 @@ export class ApyxFlashLoopStore {
       getTxByHash: this.db.prepare('SELECT * FROM fl_txs WHERE tx_hash = ? ORDER BY created_at DESC LIMIT 1'),
       listPendingTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') ORDER BY nonce ASC, created_at ASC"),
       listPendingTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND mode = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'emergency_pause') ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'emergency_pause') AND mode = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'emergency_pause') AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'emergency_pause') AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listPendingExecTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') ORDER BY nonce ASC, created_at ASC"),
+      listPendingExecTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND mode = ? ORDER BY nonce ASC, created_at ASC"),
+      listPendingExecTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listPendingExecTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listTipConfirmedTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' ORDER BY nonce ASC, created_at ASC"),
+      listTipConfirmedTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? ORDER BY nonce ASC, created_at ASC"),
+      listTipConfirmedTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listTipConfirmedTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
       listPendingDeployTxsOpNonce: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind = 'deploy' AND operator_address = ? AND nonce = ? ORDER BY created_at ASC"),
       listRecentTxsAll: this.db.prepare('SELECT * FROM fl_txs ORDER BY created_at DESC, id DESC LIMIT ?'),
       listRecentTxsMode: this.db.prepare('SELECT * FROM fl_txs WHERE mode = ? ORDER BY created_at DESC, id DESC LIMIT ?'),
       listCanonicalSettlementTxs: this.db.prepare(`
         SELECT status, nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
           AND status IN ('confirmed', 'reverted')
           AND wallet_address = ? AND operator_address = ?
           AND nonce > ?
@@ -482,36 +520,38 @@ export class ApyxFlashLoopStore {
       `),
       listCanonicalSettlementTxsAll: this.db.prepare(`
         SELECT status, nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
           AND status IN ('confirmed', 'reverted')
         ORDER BY nonce DESC, updated_at DESC
         LIMIT 32
       `),
       maxSettledNonce: this.db.prepare(`
         SELECT MAX(nonce) AS max_nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
           AND status IN ('confirmed', 'reverted')
           AND wallet_address = ? AND operator_address = ?
       `),
       maxSettledNonceAll: this.db.prepare(`
         SELECT MAX(nonce) AS max_nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
           AND status IN ('confirmed', 'reverted')
       `),
       insertHedge: this.db.prepare(`
         INSERT INTO fl_hedges (
           client_order_id, position_id, mode, role, attempt, symbol, side, position_side, reduce_only,
-          order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error, binance_account_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       upsertHedgeInflight: this.db.prepare(`
         INSERT INTO fl_hedges (
           client_order_id, position_id, mode, role, attempt, symbol, side, position_side, reduce_only,
-          order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          order_type, limit_price, qty, filled_qty, avg_price, fee_usd, status, remote_id, sent_at, ack_at, error, binance_account_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(client_order_id) DO UPDATE SET
           sent_at = excluded.sent_at
         WHERE fl_hedges.status = 'inflight'
+          AND fl_hedges.position_id = excluded.position_id
+          AND fl_hedges.binance_account_key IS excluded.binance_account_key
       `),
       updateHedge: this.db.prepare(`
         UPDATE fl_hedges
@@ -693,6 +733,9 @@ export class ApyxFlashLoopStore {
       hedgeFeeUsdc: Number(row.hedge_fee_usdc),
       realizedPnlUsdc: row.realized_pnl_usdc === null ? null : Number(row.realized_pnl_usdc),
       attentionReason: row.attention_reason === null ? null : String(row.attention_reason),
+      binanceAccountKey: row.binance_account_key === null || row.binance_account_key === undefined ? null : String(row.binance_account_key),
+      marketKey: row.market_key === null || row.market_key === undefined ? null : String(row.market_key),
+      marketId: row.market_id === null || row.market_id === undefined ? null : String(row.market_id),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       closedAt: row.closed_at === null ? null : Number(row.closed_at),
@@ -710,7 +753,9 @@ export class ApyxFlashLoopStore {
       pos.entryPriceUsdc, pos.entryAnchorCr, pos.entryVaultRate, rate18, pos.routerUsed,
       pos.openTxHash, pos.closeTxHash, pos.hedgeSymbol, pos.hedgeRatio, pos.targetHedgeQty,
       pos.hedgeQty, pos.unwoundHedgeQty, pos.hedgeAvgPrice, pos.unwindAvgPrice, pos.hedgeFeeUsdc,
-      pos.realizedPnlUsdc, pos.attentionReason, pos.createdAt, pos.updatedAt, pos.closedAt,
+      pos.realizedPnlUsdc, pos.attentionReason, pos.binanceAccountKey ?? null, pos.marketKey ?? null,
+      pos.marketId ? pos.marketId.toLowerCase() : null,
+      pos.createdAt, pos.updatedAt, pos.closedAt,
     );
   }
 
@@ -721,7 +766,8 @@ export class ApyxFlashLoopStore {
       pos.closedCollateralApyRaw, pos.repaidDebtUsdcRaw,
       pos.closeTxHash, pos.targetHedgeQty, pos.hedgeQty, pos.unwoundHedgeQty,
       pos.hedgeAvgPrice, pos.unwindAvgPrice, pos.hedgeFeeUsdc,
-      pos.realizedPnlUsdc, pos.attentionReason, pos.updatedAt, pos.closedAt,
+      pos.realizedPnlUsdc, pos.attentionReason, pos.binanceAccountKey ?? null,
+      pos.updatedAt, pos.closedAt,
       pos.id,
     );
   }
@@ -781,6 +827,15 @@ export class ApyxFlashLoopStore {
       mode: row.mode === 'live' ? 'live' : 'observe',
       positionId: row.position_id === null ? null : String(row.position_id),
       status: String(row.status) as FlashLoopTxStatus,
+      finalityState: row.finality_state === null || row.finality_state === undefined
+        ? null
+        : String(row.finality_state) as FlashLoopTxFinalityState,
+      finalizedBlockHash: row.finalized_block_hash === null || row.finalized_block_hash === undefined
+        ? null
+        : String(row.finalized_block_hash),
+      replacementTxHash: row.replacement_tx_hash === null || row.replacement_tx_hash === undefined
+        ? null
+        : String(row.replacement_tx_hash),
       txHash: String(row.tx_hash),
       nonce: Number(row.nonce),
       targetBlock: row.target_block === null ? null : Number(row.target_block),
@@ -805,9 +860,13 @@ export class ApyxFlashLoopStore {
     };
   }
 
-  insertTx(tx: FlashLoopTxRecord): void {
+  insertTx(tx: FlashLoopTxInsert): void {
     this.stmts.insertTx.run(
-      tx.id, tx.kind, tx.mode, tx.positionId, tx.status, tx.txHash.toLowerCase(), tx.nonce,
+      tx.id, tx.kind, tx.mode, tx.positionId, tx.status,
+      tx.finalityState ?? null,
+      tx.finalizedBlockHash ? tx.finalizedBlockHash.toLowerCase() : null,
+      tx.replacementTxHash ? tx.replacementTxHash.toLowerCase() : null,
+      tx.txHash.toLowerCase(), tx.nonce,
       tx.targetBlock, tx.blockNumber, tx.blockHash, tx.submitMode, tx.routerMode,
       tx.builderSummaryJson, tx.gasUsed, tx.effectiveGasPriceWei, tx.feeEth,
       tx.equityUsdc, tx.debtDeltaUsdc, tx.apyDelta,
@@ -819,7 +878,11 @@ export class ApyxFlashLoopStore {
 
   updateTx(tx: FlashLoopTxRecord): void {
     this.stmts.updateTx.run(
-      tx.positionId, tx.status, tx.blockNumber, tx.blockHash,
+      tx.positionId, tx.status,
+      tx.finalityState ?? null,
+      tx.finalizedBlockHash ? tx.finalizedBlockHash.toLowerCase() : null,
+      tx.replacementTxHash ? tx.replacementTxHash.toLowerCase() : null,
+      tx.blockNumber, tx.blockHash, tx.submitMode,
       tx.builderSummaryJson, tx.gasUsed, tx.effectiveGasPriceWei, tx.feeEth,
       tx.equityUsdc, tx.debtDeltaUsdc, tx.apyDelta, tx.contextJson, tx.error, tx.updatedAt,
       tx.id,
@@ -843,7 +906,7 @@ export class ApyxFlashLoopStore {
     return rows.map(r => this.mapTx(r));
   }
 
-  /** P1-3：仅返回在途执行交易（open/deloop/emergency_pause），将 deploy 记录与交易执行隔离。 */
+  /** P1-3：仅返回在途执行交易（open/deloop/operator_repay/emergency_pause），将 deploy 记录与交易执行隔离。 */
   listPendingExecTxs(
     mode?: FlashLoopMode,
     walletAddress?: string | null,
@@ -860,6 +923,27 @@ export class ApyxFlashLoopStore {
       rows = this.stmts.listPendingExecTxsMode.all(mode) as Record<string, unknown>[];
     } else {
       rows = this.stmts.listPendingExecTxsAll.all() as Record<string, unknown>[];
+    }
+    return rows.map(r => this.mapTx(r));
+  }
+
+  /** P0-2（L213 两阶段终局性）：枚举链尖已快轨确认但尚未到达主网 finalized + EIP-2935 证明的交易。 */
+  listTipConfirmedTxs(
+    mode?: FlashLoopMode,
+    walletAddress?: string | null,
+    operatorAddress?: string | null,
+  ): FlashLoopTxRecord[] {
+    const w = walletAddress ? walletAddress.toLowerCase() : null;
+    const o = operatorAddress ? operatorAddress.toLowerCase() : null;
+    let rows: Record<string, unknown>[];
+    if (mode && w && o) {
+      rows = this.stmts.listTipConfirmedTxsModeWallet.all(mode, w, o) as Record<string, unknown>[];
+    } else if (w && o) {
+      rows = this.stmts.listTipConfirmedTxsWallet.all(w, o) as Record<string, unknown>[];
+    } else if (mode) {
+      rows = this.stmts.listTipConfirmedTxsMode.all(mode) as Record<string, unknown>[];
+    } else {
+      rows = this.stmts.listTipConfirmedTxsAll.all() as Record<string, unknown>[];
     }
     return rows.map(r => this.mapTx(r));
   }
@@ -929,7 +1013,11 @@ export class ApyxFlashLoopStore {
       side: row.side === 'buy' ? 'buy' : 'sell',
       positionSide: 'short',
       reduceOnly: Number(row.reduce_only) === 1,
-      orderType: row.order_type === 'MARKET' ? 'MARKET' : 'LIMIT_IOC',
+      orderType: row.order_type === 'MARKET'
+        ? 'MARKET'
+        : row.order_type === 'LIMIT_GTX'
+          ? 'LIMIT_GTX'
+          : 'LIMIT_IOC',
       limitPrice: row.limit_price === null ? null : String(row.limit_price),
       qty: String(row.qty),
       filledQty: String(row.filled_qty),
@@ -940,23 +1028,32 @@ export class ApyxFlashLoopStore {
       sentAt: Number(row.sent_at),
       ackAt: row.ack_at === null ? null : Number(row.ack_at),
       error: row.error === null ? null : String(row.error),
+      binanceAccountKey: row.binance_account_key === null || row.binance_account_key === undefined
+        ? null
+        : String(row.binance_account_key),
     };
   }
 
-  insertHedge(rec: FlashLoopHedgeRecord): void {
+  insertHedge(rec: FlashLoopHedgeInsert): void {
     this.stmts.insertHedge.run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,
       rec.positionSide, rec.reduceOnly ? 1 : 0, rec.orderType, rec.limitPrice, rec.qty, rec.filledQty,
       rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error,
+      rec.binanceAccountKey ?? null,
     );
   }
 
-  upsertHedgeInflight(rec: FlashLoopHedgeRecord): void {
-    this.stmts.upsertHedgeInflight.run(
+  /** P2-7：发单前幂等落盘 inflight，强断言 changes===1 及 position_id/binance_account_key 归属一致。 */
+  upsertHedgeInflight(rec: FlashLoopHedgeInsert): void {
+    const saved = this.stmts.upsertHedgeInflight.run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,
       rec.positionSide, rec.reduceOnly ? 1 : 0, rec.orderType, rec.limitPrice, rec.qty, rec.filledQty,
       rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.sentAt, rec.ackAt, rec.error,
+      rec.binanceAccountKey ?? null,
     );
+    if (Number(saved.changes) !== 1) {
+      throw new Error('Binance 在途委托编号、状态、持仓或账户冲突，已阻止发送');
+    }
   }
 
   updateHedge(rec: FlashLoopHedgeRecord): void {
@@ -971,17 +1068,25 @@ export class ApyxFlashLoopStore {
     return row ? this.mapHedge(row) : null;
   }
 
-  /** 单事务原子落盘对冲单结果并按单调增量累加至所属循环贷仓位（L095 / L212）。 */
-  saveHedgeAndAccruePosition(rec: FlashLoopHedgeRecord, now: number): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
+  /** 单事务原子落盘对冲单结果并按精确 BigInt orderValueDelta 单调累加至所属循环贷仓位（L095 / L212 / P2-7）。 */
+  saveHedgeAndAccruePosition(rec: FlashLoopHedgeInsert, now = Date.now()): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
     return this.tx(() => {
       const existing = this.getHedge(rec.clientOrderId);
+      if (existing && existing.positionId !== rec.positionId) {
+        throw new Error('Binance 对冲回报与原委托所属循环贷持仓不一致，须人工核对');
+      }
       const prevFilled = existing ? existing.filledQty : '0';
       const prevFee = existing?.feeUsd ?? 0;
       const nextFilled = cmp(rec.filledQty, prevFilled) > 0 ? rec.filledQty : prevFilled;
       const nextFee = rec.feeUsd !== null && rec.feeUsd > prevFee ? rec.feeUsd : (existing?.feeUsd ?? rec.feeUsd);
+      const nextAvg = cmp(rec.filledQty, prevFilled) < 0
+        ? existing!.avgPrice
+        : (rec.avgPrice ?? existing?.avgPrice ?? null);
       const saved: FlashLoopHedgeRecord = {
         ...rec,
+        binanceAccountKey: rec.binanceAccountKey ?? existing?.binanceAccountKey ?? null,
         filledQty: nextFilled,
+        avgPrice: nextAvg,
         feeUsd: nextFee,
       };
       if (existing) {
@@ -992,30 +1097,32 @@ export class ApyxFlashLoopStore {
 
       const deltaQty = sub(nextFilled, prevFilled);
       const deltaFee = Math.max(0, (nextFee ?? 0) - prevFee);
-      if (cmp(deltaQty, '0') > 0 && saved.avgPrice) {
+      if (cmp(deltaQty, '0') > 0) {
+        if (!saved.avgPrice) {
+          throw new Error('STRC 新增成交回报缺少成交均价，须人工核对');
+        }
         const pos = this.getPosition(saved.positionId);
         if (pos) {
-          if (saved.role === 'hedge') {
-            const nextAvg = weightedAvgDec(pos.hedgeQty, pos.hedgeAvgPrice, deltaQty, saved.avgPrice);
-            const nextHedged = add(pos.hedgeQty, deltaQty);
-            this.updatePosition({
-              ...pos,
-              hedgeQty: nextHedged,
-              hedgeAvgPrice: nextAvg,
-              hedgeFeeUsdc: Math.round((pos.hedgeFeeUsdc + deltaFee) * 10000) / 10000,
-              updatedAt: now,
-            });
-          } else {
-            const nextAvg = weightedAvgDec(pos.unwoundHedgeQty, pos.unwindAvgPrice, deltaQty, saved.avgPrice);
-            const nextUnwound = add(pos.unwoundHedgeQty, deltaQty);
-            this.updatePosition({
-              ...pos,
-              unwoundHedgeQty: nextUnwound,
-              unwindAvgPrice: nextAvg,
-              hedgeFeeUsdc: Math.round((pos.hedgeFeeUsdc + deltaFee) * 10000) / 10000,
-              updatedAt: now,
-            });
+          const unwind = saved.role === 'unwind';
+          const prior = units(unwind ? pos.unwoundHedgeQty : pos.hedgeQty);
+          const priorAvg = unwind ? pos.unwindAvgPrice : pos.hedgeAvgPrice;
+          if ((prior > 0n && !priorAvg) || units(prevFilled) > prior || (units(prevFilled) > 0n && !existing?.avgPrice)) {
+            throw new Error('STRC 累计回报缺少先前成交账，须人工核对');
           }
+          const total = prior + units(deltaQty);
+          const orderValueDelta = units(nextFilled) * units(saved.avgPrice) - units(prevFilled) * units(existing?.avgPrice ?? '0');
+          if (orderValueDelta <= 0n) {
+            throw new Error('STRC 新增成交量与累计成交额冲突，须人工核对');
+          }
+          const average = fromUnits((prior * units(priorAvg ?? '0') + orderValueDelta + total / 2n) / total);
+          this.updatePosition({
+            ...pos,
+            ...(unwind
+              ? { unwoundHedgeQty: fromUnits(total), unwindAvgPrice: average }
+              : { hedgeQty: fromUnits(total), hedgeAvgPrice: average }),
+            hedgeFeeUsdc: Math.round((pos.hedgeFeeUsdc + deltaFee) * 10000) / 10000,
+            updatedAt: now,
+          });
         }
       }
       return { hedge: saved, deltaQty };

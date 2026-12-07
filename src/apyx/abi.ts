@@ -1,5 +1,9 @@
 // 零外部依赖的最小 EVM ABI 编解码与 Multicall3 封装（docs/apyx.md）。
 // 遵循 L208：全部大整数先在 BigInt 下缩放再转有限精度浮点数，避免 18 位小数直接 Number() 丢失精度。
+export { CURVE_TOKEN_EXCHANGE_TOPIC } from './contracts.ts';
+
+export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
+export const SECONDS_PER_YEAR = 31_536_000;
 
 export const ABI_SELECTORS = {
   totalSupply: '0x18160ddd',
@@ -14,7 +18,16 @@ export const ABI_SELECTORS = {
   coins: '0xc6610657',
   balances: '0x4903b0d1',
   getDyInt128: '0x5e0d443f',
+  curveA: '0xf446c1d0',
+  curveFee: '0xddca3f43',
+  curveOffpegFeeMultiplier: '0x8edfdd5f',
+  curveRouterExchange: '0xc872a3c5',
+  curveRouterGetDy: '0x637653cb',
   morphoMarket: '0x5c60e39a',
+  morphoIdToMarketParams: '0x2c3c9157',
+  morphoOraclePrice: '0xa035b1fe',
+  irmBorrowRateView: '0x8c00bf6b',
+  irmRateAtTarget: '0x01977b57',
   aggregate3: '0x82ad56cb',
   getBlockNumber: '0x42cbb15c',
   getCurrentBlockTimestamp: '0x0f28c97d',
@@ -44,6 +57,14 @@ export interface ChainlinkRoundData {
   answeredInRound: bigint;
 }
 
+export interface MorphoMarketParamsAbi {
+  loanToken: string;
+  collateralToken: string;
+  oracle: string;
+  irm: string;
+  lltv: bigint;
+}
+
 export interface MorphoOnchainMarket {
   totalSupplyAssets: bigint;
   totalSupplyShares: bigint;
@@ -59,6 +80,36 @@ export interface DecodedCurveTokenExchange {
   tokensSoldRaw: bigint;
   boughtId: number;
   tokensBoughtRaw: bigint;
+}
+
+/** Curve Router NG 每跳参数：[i, j, swap_type, pool_type, n_coins]。 */
+export type CurveRouterSwapStepParams = readonly [
+  bigint | number,
+  bigint | number,
+  bigint | number,
+  bigint | number,
+  bigint | number,
+];
+
+export interface CurveRouterExchangeParams {
+  /** 路径数组（3–11 个地址：[token0, pool0, token1, ...]，不足 11 位自动补零地址）。 */
+  route: readonly string[];
+  /** 每跳参数（1–5 组，每组 5 个非负整数，不足 5 组自动补全零组）。 */
+  swapParams: readonly CurveRouterSwapStepParams[];
+  amount: bigint;
+  minDy: bigint;
+  /** 可选底层池地址数组（最多 5 个，不足补零地址）。 */
+  pools?: readonly string[];
+  receiver: string;
+}
+
+export interface DecodedCurveRouterExchange {
+  route: string[];
+  swapParams: [bigint, bigint, bigint, bigint, bigint][];
+  amount: bigint;
+  minDy: bigint;
+  pools: string[];
+  receiver: string;
 }
 
 function strip0x(hex: string): string {
@@ -278,6 +329,278 @@ export function decodeCurveTokenExchangeLog(
       boughtId: Number(boughtIdBig),
       tokensBoughtRaw,
     };
+  } catch {
+    return null;
+  }
+}
+
+function encodeUint128(value: bigint): string {
+  if (value < 0n || value > MASK_128) throw new RangeError('uint128 超出范围');
+  return encodeUint256(value);
+}
+
+/** 编码 Morpho MarketParams 固定 5 字元组：(loanToken, collateralToken, oracle, irm, lltv)。 */
+export function encodeMorphoMarketParamsWords(mp: MorphoMarketParamsAbi): string[] {
+  return [
+    encodeAddress(mp.loanToken),
+    encodeAddress(mp.collateralToken),
+    encodeAddress(mp.oracle),
+    encodeAddress(mp.irm),
+    encodeUint256(mp.lltv),
+  ];
+}
+
+/** 编码 Morpho Market 固定 6 字元组：(totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee)。 */
+export function encodeMorphoMarketWords(m: MorphoOnchainMarket): string[] {
+  return [
+    encodeUint128(m.totalSupplyAssets),
+    encodeUint128(m.totalSupplyShares),
+    encodeUint128(m.totalBorrowAssets),
+    encodeUint128(m.totalBorrowShares),
+    encodeUint128(m.lastUpdate),
+    encodeUint128(m.fee),
+  ];
+}
+
+/**
+ * 编码 AdaptiveCurveIrm.borrowRateView(MarketParams, Market) 调用数据（静态 11 字共 356 字节）。
+ */
+export function encodeAdaptiveCurveBorrowRateView(
+  marketParams: MorphoMarketParamsAbi,
+  market: MorphoOnchainMarket,
+): string {
+  return encodeCall(ABI_SELECTORS.irmBorrowRateView, [
+    ...encodeMorphoMarketParamsWords(marketParams),
+    ...encodeMorphoMarketWords(market),
+  ]);
+}
+
+/** 解码 AdaptiveCurveIrm.borrowRateView 返回的每秒借款利率（1e18 WAD 标度）。 */
+export function decodeAdaptiveCurveBorrowRateView(hex: string): bigint {
+  return decodeUint256(hex, 0);
+}
+
+/** 编码 AdaptiveCurveIrm.rateAtTarget(bytes32 marketId)。 */
+export function encodeAdaptiveCurveRateAtTarget(marketId: string): string {
+  return encodeCall(ABI_SELECTORS.irmRateAtTarget, [encodeBytes32(marketId)]);
+}
+
+/** 解码 AdaptiveCurveIrm.rateAtTarget(bytes32) 返回的 int256 目标利率（1e18 WAD / 秒）。 */
+export function decodeAdaptiveCurveRateAtTarget(hex: string): bigint {
+  return decodeInt256(hex, 0);
+}
+
+/**
+ * 离线复算 Morpho AdaptiveCurveIrm.borrowRateView 的每秒借款利率（1e18 WAD）。
+ * 用于单批 Multicall3 已同步读得 (Market, rateAtTarget, blockTimestamp) 时的零额外 RTT 计算或 borrowRateView 调用降级兜底。
+ */
+export function computeAdaptiveCurveBorrowRatePerSecond(
+  market: MorphoOnchainMarket,
+  rateAtTargetRaw: bigint,
+  blockTimestampSec: bigint,
+): bigint | null {
+  if (rateAtTargetRaw < 0n || blockTimestampSec < 0n) return null;
+  const WAD = 1e18;
+  const TARGET_UTILIZATION = 0.9;
+  const CURVE_STEEPNESS = 4;
+  const ADJUSTMENT_SPEED = 50 / SECONDS_PER_YEAR;
+  const INITIAL_RATE_AT_TARGET = 0.04 / SECONDS_PER_YEAR;
+  const MIN_RATE_AT_TARGET = 0.001 / SECONDS_PER_YEAR;
+  const MAX_RATE_AT_TARGET = 2.0 / SECONDS_PER_YEAR;
+
+  let utilization = 0;
+  if (market.totalSupplyAssets > 0n) {
+    // L208：先在 BigInt 下缩放至 1e12 精度，避免 18 位小数直接转 Number 失真
+    const scaled = (market.totalBorrowAssets * 1_000_000_000_000n) / market.totalSupplyAssets;
+    utilization = Number(scaled) / 1e12;
+  }
+  if (!Number.isFinite(utilization) || utilization < 0) return null;
+
+  const errNormFactor = utilization > TARGET_UTILIZATION ? (1 - TARGET_UTILIZATION) : TARGET_UTILIZATION;
+  const err = (utilization - TARGET_UTILIZATION) / errNormFactor;
+
+  const clampTarget = (v: number): number => Math.max(MIN_RATE_AT_TARGET, Math.min(MAX_RATE_AT_TARGET, v));
+
+  let avgRateAtTarget: number;
+  if (rateAtTargetRaw === 0n) {
+    avgRateAtTarget = INITIAL_RATE_AT_TARGET;
+  } else {
+    const startRateAtTarget = scaleBigInt(rateAtTargetRaw, 18, 18);
+    if (!Number.isFinite(startRateAtTarget) || startRateAtTarget <= 0) return null;
+    const elapsed = blockTimestampSec > market.lastUpdate ? Number(blockTimestampSec - market.lastUpdate) : 0;
+    const linearAdaptation = ADJUSTMENT_SPEED * err * Math.max(0, elapsed);
+    const boundedLin = Math.max(-50, Math.min(50, linearAdaptation));
+    const endRateAtTarget = clampTarget(startRateAtTarget * Math.exp(boundedLin));
+    const midRateAtTarget = clampTarget(startRateAtTarget * Math.exp(boundedLin / 2));
+    avgRateAtTarget = (startRateAtTarget + endRateAtTarget + 2 * midRateAtTarget) / 4;
+  }
+
+  const coeff = err < 0
+    ? (1 - 1 / CURVE_STEEPNESS) * err + 1
+    : (CURVE_STEEPNESS - 1) * err + 1;
+  const avgRate = Math.max(0, coeff * avgRateAtTarget);
+  if (!Number.isFinite(avgRate)) return null;
+  return BigInt(Math.round(avgRate * WAD));
+}
+
+/**
+ * 将 Morpho IRM 返回的每秒借款利率（1e18 WAD）精确换算为连续复利年化 APY（小数，如 0.3157 = 31.57%）。
+ * 公式：APY = exp(ratePerSecond * 31_536_000) - 1。
+ */
+export function borrowRatePerSecondToApy(ratePerSecondRaw: bigint): number | null {
+  if (ratePerSecondRaw < 0n) return null;
+  if (ratePerSecondRaw === 0n) return 0;
+  // 先在 BigInt 下乘以年秒数再按 1e18 缩放，保留 10 位小数精度
+  const annualRate = scaleBigInt(ratePerSecondRaw * BigInt(SECONDS_PER_YEAR), 18, 10);
+  if (!Number.isFinite(annualRate) || annualRate < 0 || annualRate > 50) return null;
+  const apy = Math.expm1(annualRate);
+  if (!Number.isFinite(apy) || apy < 0) return null;
+  return Math.round(apy * 1_000_000) / 1_000_000;
+}
+
+/** 由借款年化、利用率与 Morpho 协议费率（1e18）推算存款年化 APY。 */
+export function computeMorphoSupplyApy(
+  borrowApy: number | null,
+  utilization: number | null,
+  feeRaw: bigint = 0n,
+): number | null {
+  if (borrowApy === null || utilization === null || !Number.isFinite(borrowApy) || !Number.isFinite(utilization)) {
+    return null;
+  }
+  if (borrowApy < 0 || utilization < 0) return null;
+  const feeRatio = feeRaw > 0n ? Math.min(1, Math.max(0, scaleBigInt(feeRaw, 18, 6))) : 0;
+  const supply = borrowApy * Math.min(1, utilization) * (1 - feeRatio);
+  if (!Number.isFinite(supply) || supply < 0) return null;
+  return Math.round(supply * 1_000_000) / 1_000_000;
+}
+
+/** Curve StableSwap-NG 只读状态调用编码辅助。 */
+export const encodeCurveA = (): string => encodeCall(ABI_SELECTORS.curveA);
+export const encodeCurveFee = (): string => encodeCall(ABI_SELECTORS.curveFee);
+export const encodeCurveOffpegFeeMultiplier = (): string => encodeCall(ABI_SELECTORS.curveOffpegFeeMultiplier);
+export const encodeCurveCoins = (index: bigint | number): string =>
+  encodeCall(ABI_SELECTORS.coins, [encodeUint256(index)]);
+export const encodeCurveBalances = (index: bigint | number): string =>
+  encodeCall(ABI_SELECTORS.balances, [encodeUint256(index)]);
+export const encodeCurveGetDy = (i: bigint | number, j: bigint | number, dx: bigint): string =>
+  encodeCall(ABI_SELECTORS.getDyInt128, [encodeInt128(i), encodeInt128(j), encodeUint256(dx)]);
+
+function encodeCurveRouterRouteWords(route: readonly string[]): string[] {
+  if (route.length < 3 || route.length > 11) {
+    throw new RangeError('Curve Router NG route 长度须在 3 到 11 之间');
+  }
+  const words: string[] = [];
+  for (let i = 0; i < 11; i++) {
+    words.push(encodeAddress(route[i] ?? ZERO_ADDRESS));
+  }
+  return words;
+}
+
+function encodeCurveRouterSwapParamsWords(swapParams: readonly CurveRouterSwapStepParams[]): string[] {
+  if (swapParams.length < 1 || swapParams.length > 5) {
+    throw new RangeError('Curve Router NG swapParams 跳数须在 1 到 5 之间');
+  }
+  const words: string[] = [];
+  for (let row = 0; row < 5; row++) {
+    const step = swapParams[row];
+    if (step) {
+      if (step.length !== 5) throw new RangeError('Curve Router NG 每跳参数须为 5 元组');
+      for (let col = 0; col < 5; col++) {
+        words.push(encodeUint256(step[col]!));
+      }
+    } else {
+      for (let col = 0; col < 5; col++) {
+        words.push(encodeUint256(0n));
+      }
+    }
+  }
+  return words;
+}
+
+function encodeCurveRouterPoolsWords(pools?: readonly string[]): string[] {
+  const list = pools ?? [];
+  if (list.length > 5) throw new RangeError('Curve Router NG pools 长度不能超过 5');
+  const words: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    words.push(encodeAddress(list[i] ?? ZERO_ADDRESS));
+  }
+  return words;
+}
+
+/**
+ * 编码 Curve Router NG (0x16C6521D...5353) exchange(address[11],uint256[5][5],uint256,uint256,address[5],address)。
+ * 共 44 个静态 32 字节字（含 4 字节选择器共 1,412 字节）。
+ */
+export function encodeCurveRouterExchange(params: CurveRouterExchangeParams): string {
+  return encodeCall(ABI_SELECTORS.curveRouterExchange, [
+    ...encodeCurveRouterRouteWords(params.route),
+    ...encodeCurveRouterSwapParamsWords(params.swapParams),
+    encodeUint256(params.amount),
+    encodeUint256(params.minDy),
+    ...encodeCurveRouterPoolsWords(params.pools),
+    encodeAddress(params.receiver),
+  ]);
+}
+
+/** 编码 Curve Router NG 只读报价 get_dy(address[11],uint256[5][5],uint256,address[5])。 */
+export function encodeCurveRouterGetDy(params: {
+  route: readonly string[];
+  swapParams: readonly CurveRouterSwapStepParams[];
+  amount: bigint;
+  pools?: readonly string[];
+}): string {
+  return encodeCall(ABI_SELECTORS.curveRouterGetDy, [
+    ...encodeCurveRouterRouteWords(params.route),
+    ...encodeCurveRouterSwapParamsWords(params.swapParams),
+    encodeUint256(params.amount),
+    ...encodeCurveRouterPoolsWords(params.pools),
+  ]);
+}
+
+function decodeStrictAddressWord(body: string, wordIndex: number): string | null {
+  const word = readWordHex(body, wordIndex * 32);
+  if (!/^0{24}[0-9a-fA-F]{40}$/.test(word)) return null;
+  return `0x${word.slice(24).toLowerCase()}`;
+}
+
+/**
+ * 严格解码 Curve Router NG exchange(...) calldata（供冷钱包 P0-1 白名单收款人复核与路由审计）。
+ * 选择器不符、字节长度不等于 1,412 或任一地址字高位非零均返回 null。
+ */
+export function decodeCurveRouterExchange(calldata: string): DecodedCurveRouterExchange | null {
+  if (typeof calldata !== 'string' || !/^0x[0-9a-fA-F]+$/.test(calldata)) return null;
+  if (calldata.length !== 10 + 44 * 64) return null;
+  if (calldata.slice(0, 10).toLowerCase() !== ABI_SELECTORS.curveRouterExchange) return null;
+  const body = calldata.slice(10);
+  try {
+    const route: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const addr = decodeStrictAddressWord(body, i);
+      if (!addr) return null;
+      route.push(addr);
+    }
+    const swapParams: [bigint, bigint, bigint, bigint, bigint][] = [];
+    for (let row = 0; row < 5; row++) {
+      const baseWord = 11 + row * 5;
+      swapParams.push([
+        BigInt(`0x${readWordHex(body, baseWord * 32)}`),
+        BigInt(`0x${readWordHex(body, (baseWord + 1) * 32)}`),
+        BigInt(`0x${readWordHex(body, (baseWord + 2) * 32)}`),
+        BigInt(`0x${readWordHex(body, (baseWord + 3) * 32)}`),
+        BigInt(`0x${readWordHex(body, (baseWord + 4) * 32)}`),
+      ]);
+    }
+    const amount = BigInt(`0x${readWordHex(body, 36 * 32)}`);
+    const minDy = BigInt(`0x${readWordHex(body, 37 * 32)}`);
+    const pools: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const addr = decodeStrictAddressWord(body, 38 + i);
+      if (!addr) return null;
+      pools.push(addr);
+    }
+    const receiver = decodeStrictAddressWord(body, 43);
+    if (!receiver) return null;
+    return { route, swapParams, amount, minDy, pools, receiver };
   } catch {
     return null;
   }

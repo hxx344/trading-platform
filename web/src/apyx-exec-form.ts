@@ -56,6 +56,8 @@ export const EXEC_STATUS_TONES: Record<ApyxExecStatus, 'muted' | 'ok' | 'warn' |
 };
 
 export const POS_STATUS_LABELS: Record<ApyxPositionStatus, string> = {
+  provisional_hedging: '2确认预对冲中',
+  provisional_hedged: '预对冲待终局',
   hedging: '对冲中',
   hedged: '已对冲持仓',
   unwinding: '回归退出中',
@@ -64,6 +66,8 @@ export const POS_STATUS_LABELS: Record<ApyxPositionStatus, string> = {
 };
 
 export const POS_STATUS_TONES: Record<ApyxPositionStatus, 'info' | 'ok' | 'warn' | 'muted' | 'err'> = {
+  provisional_hedging: 'info',
+  provisional_hedged: 'warn',
   hedging: 'info',
   hedged: 'ok',
   unwinding: 'warn',
@@ -573,11 +577,13 @@ export const DEFAULT_VAULT_GUARD_DRAFT: VaultGuardDraft = {
   allowSellOrders: false,
 };
 
-export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | null | undefined): VaultGuardDraft {
+export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | SerializedVaultGuardConfig | null | undefined): VaultGuardDraft {
   if (!vault) return { ...DEFAULT_VAULT_GUARD_DRAFT };
+  const buyRaw = 'maxBuyPriceRaw' in vault ? vault.maxBuyPriceRaw : vault.maxBuyPrice;
+  const sellRaw = 'minSellPriceRaw' in vault ? vault.minSellPriceRaw : vault.minSellPrice;
   return {
-    maxBuyPrice: vault.maxBuyPriceRaw ? format1e8(vault.maxBuyPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.maxBuyPrice,
-    minSellPrice: vault.minSellPriceRaw ? format1e8(vault.minSellPriceRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.minSellPrice,
+    maxBuyPrice: buyRaw ? format1e8(buyRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.maxBuyPrice,
+    minSellPrice: sellRaw ? format1e8(sellRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.minSellPrice,
     maxOrderDuration: vault.maxOrderDuration !== null ? String(vault.maxOrderDuration) : DEFAULT_VAULT_GUARD_DRAFT.maxOrderDuration,
     allowSellOrders: vault.allowSellOrders ?? DEFAULT_VAULT_GUARD_DRAFT.allowSellOrders,
   };
@@ -1042,6 +1048,7 @@ export function buildSafeTxBuilderJson(
       error: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易',
     };
   }
+  const neutralMethod = reply.method.replace(/^[a-zA-Z0-9_]+\.transfer\(/, 'ERC20.transfer(');
   const safeSlug = reply.action.replace(/[^a-zA-Z0-9_-]/g, '-');
   const payload = {
     version: '1.0',
@@ -1049,7 +1056,7 @@ export function buildSafeTxBuilderJson(
     createdAt: options.createdAt ?? Date.now(),
     meta: {
       name: `Vault · ${reply.action}`,
-      description: reply.description,
+      description: `Contract call ${reply.action} (${neutralMethod}) to ${reply.to}`,
       txBuilderVersion: '1.16.5',
     },
     transactions: [

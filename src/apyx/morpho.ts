@@ -1,12 +1,13 @@
-// Morpho Blue 市场采集与链上兜底归并（docs/apyx.md）。
-// 主通道查询公开 GraphQL API 获取 APY、预言机价与扩展池；若 GraphQL 限流、故障或退场，
-// 自动以同轮 Multicall3 直读的 Morpho.market(bytes32) 核心市场兜底，保证池子规模与利用率不空白。
+// Morpho Blue 市场采集与链上 IRM 主供数归并（docs/apyx.md，P1-12）。
+// 核心两池优先采信同块 Multicall3 直读的 Morpho.market + AdaptiveCurveIrm.borrowRateView + Oracle.price；
+// Morpho 公开 GraphQL API 降级为可选增强（发现高 TVL 新市场与补充元数据），任何 GraphQL 失败/超时/退场均无缝供数、绝不阻断实盘。
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { parseRawBigInt, scaleBigInt, type MorphoOnchainMarket } from './abi.ts';
 import { APYX_CONTRACTS, MORPHO_CORE_MARKETS, MORPHO_GRAPHQL_URL, normalizeAddress } from './contracts.ts';
+import { createKeepAliveFetch } from './http-pool.ts';
 import { computeMorphoOraclePrice, roundNum, type MorphoMarketMetrics } from './model.ts';
-import type { FetchImpl } from './rpc.ts';
+import type { FetchImpl, OnchainMorphoCoreState } from './rpc.ts';
 
 const MAX_MORPHO_BYTES = 2 * 1024 * 1024;
 const MORPHO_TIMEOUT_MS = 8_000;
@@ -70,6 +71,9 @@ export interface MorphoFetchOutcome {
   markets: MorphoMarketMetrics[];
   error: string | null;
   detail: string;
+  /** 可选增强 GraphQL 本轮是否成功（失败时核心池仍由链上 IRM 无缝供数且 ok=true）。 */
+  graphqlOk?: boolean;
+  graphqlError?: string | null;
 }
 
 export interface ApyxMorphoClient {
@@ -77,6 +81,7 @@ export interface ApyxMorphoClient {
     onchainCore: ReadonlyMap<string, MorphoOnchainMarket>,
     spots: MorphoSpotPrices,
     signal?: AbortSignal,
+    onchainDetails?: ReadonlyMap<string, OnchainMorphoCoreState>,
   ): Promise<MorphoFetchOutcome>;
 }
 
@@ -174,6 +179,7 @@ function parseGraphqlMarket(item: RawGraphqlMarket, spots: MorphoSpotPrices): Mo
 
   const oraclePrice = computeMorphoOraclePrice(parseRawBigInt(st?.price), loanDec, colDec);
   const listed = typeof item.listed === 'boolean' ? item.listed : null;
+  const borrowApy = roundNum(finiteNum(st?.borrowApy), 5);
 
   return {
     marketId,
@@ -194,7 +200,8 @@ function parseGraphqlMarket(item: RawGraphqlMarket, spots: MorphoSpotPrices): Mo
     borrowUsd,
     liquidityUsd,
     utilization,
-    borrowApy: roundNum(finiteNum(st?.borrowApy), 5),
+    borrowApy,
+    borrowApySource: borrowApy !== null ? 'graphql' : null,
     supplyApy: roundNum(finiteNum(st?.supplyApy), 5),
   };
 }
@@ -202,10 +209,13 @@ function parseGraphqlMarket(item: RawGraphqlMarket, spots: MorphoSpotPrices): Mo
 export function buildOnchainMorphoFallback(
   onchainCore: ReadonlyMap<string, MorphoOnchainMarket>,
   spots: MorphoSpotPrices,
+  onchainDetails?: ReadonlyMap<string, OnchainMorphoCoreState>,
 ): MorphoMarketMetrics[] {
   const out: MorphoMarketMetrics[] = [];
   for (const meta of MORPHO_CORE_MARKETS) {
-    const raw = onchainCore.get(meta.marketId.toLowerCase());
+    const idLower = meta.marketId.toLowerCase();
+    const detail = onchainDetails?.get(idLower);
+    const raw = detail?.market ?? onchainCore.get(idLower);
     if (!raw) continue;
     const supplyAssets = roundNum(scaleBigInt(raw.totalSupplyAssets, meta.loanDecimals, 4), 2);
     const borrowAssets = roundNum(scaleBigInt(raw.totalBorrowAssets, meta.loanDecimals, 4), 2);
@@ -217,18 +227,23 @@ export function buildOnchainMorphoFallback(
     const loanUsdRate = normalizeAddress(meta.loanAddress) === normalizeAddress(APYX_CONTRACTS.usdc)
       ? 1
       : (normalizeAddress(meta.loanAddress) === normalizeAddress(APYX_CONTRACTS.apxUsd) ? spots.apxSpotMid : null);
+    const oraclePriceRaw = detail?.oraclePriceRaw ?? null;
+    const oraclePrice = computeMorphoOraclePrice(oraclePriceRaw, meta.loanDecimals, meta.collateralDecimals);
+    const borrowApy = detail?.borrowApy !== null && detail?.borrowApy !== undefined ? roundNum(detail.borrowApy, 5) : null;
+    const supplyApy = detail?.supplyApy !== null && detail?.supplyApy !== undefined ? roundNum(detail.supplyApy, 5) : null;
+    const hasOnchainIrm = borrowApy !== null;
     out.push({
-      marketId: meta.marketId.toLowerCase(),
+      marketId: idLower,
       label: meta.label,
-      source: 'onchain_fallback',
+      source: hasOnchainIrm ? 'onchain_irm' : 'onchain_fallback',
       listed: true,
       collateralSymbol: meta.collateralSymbol,
       collateralAddress: meta.collateralAddress,
       loanSymbol: meta.loanSymbol,
       loanAddress: meta.loanAddress,
       lltv: meta.lltv,
-      oraclePrice: null,
-      oracleVsSpotPct: null,
+      oraclePrice,
+      oracleVsSpotPct: oracleVsSpotPct(meta.collateralAddress, meta.loanAddress, oraclePrice, spots),
       supplyAssets,
       borrowAssets,
       liquidityAssets,
@@ -236,8 +251,18 @@ export function buildOnchainMorphoFallback(
       borrowUsd: borrowAssets !== null && loanUsdRate !== null ? roundNum(borrowAssets * loanUsdRate, 2) : null,
       liquidityUsd: liquidityAssets !== null && loanUsdRate !== null ? roundNum(liquidityAssets * loanUsdRate, 2) : null,
       utilization,
-      borrowApy: null,
-      supplyApy: null,
+      borrowApy,
+      borrowApySource: hasOnchainIrm ? 'onchain_irm' : null,
+      supplyApy,
+      borrowRatePerSecondRaw: detail?.borrowRatePerSecondRaw !== null && detail?.borrowRatePerSecondRaw !== undefined
+        ? detail.borrowRatePerSecondRaw.toString()
+        : null,
+      rateAtTargetRaw: detail?.rateAtTargetRaw !== null && detail?.rateAtTargetRaw !== undefined
+        ? detail.rateAtTargetRaw.toString()
+        : null,
+      oraclePriceRaw: oraclePriceRaw !== null ? oraclePriceRaw.toString() : null,
+      lastUpdate: raw.lastUpdate > 0n ? Number(raw.lastUpdate) * 1_000 : null,
+      feeRaw: raw.fee.toString(),
     });
   }
   return out;
@@ -247,6 +272,7 @@ export function mergeMorphoMarkets(
   graphqlMarkets: readonly MorphoMarketMetrics[],
   onchainCore: ReadonlyMap<string, MorphoOnchainMarket>,
   spots: MorphoSpotPrices,
+  onchainDetails?: ReadonlyMap<string, OnchainMorphoCoreState>,
 ): MorphoMarketMetrics[] {
   const byId = new Map<string, MorphoMarketMetrics>();
   for (const m of graphqlMarkets) {
@@ -254,8 +280,34 @@ export function mergeMorphoMarkets(
     const emptyUnlisted = !isCore && m.listed === false && (m.supplyUsd ?? 0) < 1 && (m.supplyAssets ?? 0) <= 0;
     if (!emptyUnlisted) byId.set(m.marketId, m);
   }
-  for (const fallback of buildOnchainMorphoFallback(onchainCore, spots)) {
-    if (!byId.has(fallback.marketId)) byId.set(fallback.marketId, fallback);
+  for (const oc of buildOnchainMorphoFallback(onchainCore, spots, onchainDetails)) {
+    const gql = byId.get(oc.marketId);
+    if (!gql) {
+      byId.set(oc.marketId, oc);
+      continue;
+    }
+    if (oc.source === 'onchain_irm') {
+      // 核心池以同块链上 Multicall3 + AdaptiveCurveIrm 为主口径，GraphQL 仅作元数据/缺值补充
+      const mergedOracle = oc.oraclePrice ?? gql.oraclePrice;
+      const mergedOracleDev = oc.oraclePrice !== null ? oc.oracleVsSpotPct : gql.oracleVsSpotPct;
+      byId.set(oc.marketId, {
+        ...oc,
+        listed: gql.listed ?? oc.listed,
+        oraclePrice: mergedOracle,
+        oracleVsSpotPct: mergedOracleDev,
+        supplyUsd: oc.supplyUsd ?? gql.supplyUsd,
+        borrowUsd: oc.borrowUsd ?? gql.borrowUsd,
+        liquidityUsd: oc.liquidityUsd ?? gql.liquidityUsd,
+        supplyApy: oc.supplyApy ?? gql.supplyApy,
+      });
+    } else {
+      // 无链上 IRM 明细（旧版调用/纯 market 兜底）时保留 GraphQL 利率并补齐链上元字段
+      byId.set(oc.marketId, {
+        ...gql,
+        lastUpdate: oc.lastUpdate ?? gql.lastUpdate ?? null,
+        feeRaw: oc.feeRaw ?? gql.feeRaw ?? null,
+      });
+    }
   }
   return [...byId.values()].sort((a, b) => {
     const ca = CORE_ORDER.get(a.marketId) ?? 999;
@@ -280,25 +332,48 @@ function formatMorphoError(error: unknown): string {
 
 export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMorphoClient {
   const url = options.url ?? MORPHO_GRAPHQL_URL;
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = createKeepAliveFetch(options.fetchImpl);
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? MORPHO_TIMEOUT_MS;
   let cooldownUntil = 0;
+
+  function onchainOnlyOutcome(
+    fallback: MorphoMarketMetrics[],
+    graphqlReason: string,
+    detailPrefix: string,
+  ): MorphoFetchOutcome {
+    const hasOnchainIrm = fallback.some(m => m.source === 'onchain_irm');
+    if (hasOnchainIrm) {
+      // 链上 Multicall3 + AdaptiveCurveIrm 完整供数：GraphQL 仅作可选增强，故障/下线不标记异常也不阻断实盘
+      return {
+        ok: true,
+        markets: fallback,
+        error: null,
+        detail: `链上 IRM 直读 ${fallback.length} 池（GraphQL ${detailPrefix}）`,
+        graphqlOk: false,
+        graphqlError: graphqlReason,
+      };
+    }
+    return {
+      ok: fallback.length > 0,
+      markets: fallback,
+      error: fallback.length > 0 ? `${graphqlReason}，已降级为链上核心市场` : graphqlReason,
+      detail: fallback.length > 0 ? `链上核心池兜底（GraphQL ${detailPrefix}）` : graphqlReason,
+      graphqlOk: false,
+      graphqlError: graphqlReason,
+    };
+  }
 
   return {
     async fetchMarkets(
       onchainCore: ReadonlyMap<string, MorphoOnchainMarket>,
       spots: MorphoSpotPrices,
       signal?: AbortSignal,
+      onchainDetails?: ReadonlyMap<string, OnchainMorphoCoreState>,
     ): Promise<MorphoFetchOutcome> {
-      const fallback = buildOnchainMorphoFallback(onchainCore, spots);
+      const fallback = buildOnchainMorphoFallback(onchainCore, spots, onchainDetails);
       if (now() < cooldownUntil) {
-        return {
-          ok: fallback.length > 0,
-          markets: fallback,
-          error: 'Morpho GraphQL 冷却中，已切换链上核心市场兜底',
-          detail: fallback.length > 0 ? '链上核心池兜底（GraphQL 冷却）' : 'GraphQL 冷却中',
-        };
+        return onchainOnlyOutcome(fallback, 'Morpho GraphQL 冷却中', '冷却');
       }
       const reqSignal = anySignal([signal], timeoutMs);
       try {
@@ -320,12 +395,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
             : ERROR_COOLDOWN_MS;
           cooldownUntil = now() + cd;
           const msg = response.status === 429 ? 'Morpho GraphQL 限流（HTTP 429）' : `Morpho GraphQL HTTP ${response.status}`;
-          return {
-            ok: fallback.length > 0,
-            markets: fallback,
-            error: fallback.length > 0 ? `${msg}，已降级为链上核心市场` : msg,
-            detail: fallback.length > 0 ? '链上核心池兜底' : msg,
-          };
+          return onchainOnlyOutcome(fallback, msg, `HTTP ${response.status}`);
         }
         const payload = await readJsonResponse(response, { maxBytes: MAX_MORPHO_BYTES, signal: reqSignal }) as {
           data?: {
@@ -340,36 +410,29 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
         ];
         if (rawItems.length === 0 && Array.isArray(payload?.errors) && payload.errors.length > 0) {
           cooldownUntil = now() + ERROR_COOLDOWN_MS;
-          return {
-            ok: fallback.length > 0,
-            markets: fallback,
-            error: fallback.length > 0 ? 'Morpho GraphQL 查询异常，已降级为链上核心市场' : 'Morpho GraphQL 查询异常',
-            detail: fallback.length > 0 ? '链上核心池兜底' : 'GraphQL 异常',
-          };
+          return onchainOnlyOutcome(fallback, 'Morpho GraphQL 查询异常', '异常');
         }
         const parsed: MorphoMarketMetrics[] = [];
         for (const item of rawItems) {
           const m = parseGraphqlMarket(item, spots);
           if (m) parsed.push(m);
         }
-        const merged = mergeMorphoMarkets(parsed, onchainCore, spots);
+        const merged = mergeMorphoMarkets(parsed, onchainCore, spots, onchainDetails);
+        const hasOnchainIrm = merged.some(m => m.source === 'onchain_irm');
         cooldownUntil = 0;
         return {
           ok: true,
           markets: merged,
           error: null,
-          detail: `GraphQL ${merged.length} 池`,
+          detail: hasOnchainIrm ? `链上 IRM + GraphQL ${merged.length} 池` : `GraphQL ${merged.length} 池`,
+          graphqlOk: true,
+          graphqlError: null,
         };
       } catch (error) {
         if (signal?.aborted) throw error;
         cooldownUntil = now() + ERROR_COOLDOWN_MS;
         const msg = formatMorphoError(error);
-        return {
-          ok: fallback.length > 0,
-          markets: fallback,
-          error: fallback.length > 0 ? `${msg}，已降级为链上核心市场` : msg,
-          detail: fallback.length > 0 ? '链上核心池兜底' : msg,
-        };
+        return onchainOnlyOutcome(fallback, msg, '暂不可用');
       }
     },
   };

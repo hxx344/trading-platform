@@ -6,6 +6,7 @@
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
+import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
 import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
@@ -14,11 +15,25 @@ import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
 import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
 import { ApyxTradeTab } from './ApyxTradeTab.tsx';
+import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
 import { ApyxWalletTab } from './ApyxWalletTab.tsx';
+import {
+  clearFlashLoopBinding,
+  readFlashLoopBinding,
+  saveFlashLoopBinding,
+  subscribeFlashLoopBinding,
+  type FlashLoopVaultBinding,
+} from './apyx-flash-loop-binding.ts';
+import {
+  readVaultBinding,
+  subscribeVaultBinding,
+  type VaultBinding,
+} from './apyx-vault-binding.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import {
   APYX_FLASH_LOOP_BASE,
+  DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_BACKGROUND_POLL_MS,
   FLASH_LOOP_POLL_MS,
   FLASH_LOOP_STATUS_LABELS,
@@ -66,6 +81,188 @@ import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
+const ApyxLoopVaultPanel = lazy(() => import('./ApyxLoopVaultPanel.tsx').then(m => ({ default: m.ApyxLoopVaultPanel })));
+
+async function copyTextOfflineSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fallback below */ }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.className = 'visually-hidden';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** P2-7：后端宕机时按本机固定身份构造最小离线的 CoW 金库应急视图，供冷钱包执行暂停/撤权/提资。 */
+function makeOfflineExecState(pin: VaultBinding): ApyxExecStateView {
+  return {
+    available: false,
+    mode: 'observe',
+    status: 'stopped',
+    sessionId: null,
+    bootRecovered: false,
+    bootRecoveryError: '后端服务当前不可达（纯本机冷钱包应急恢复模式）',
+    haltReason: null,
+    cooldownUntil: null,
+    cooldownReason: null,
+    blockReason: null,
+    config: DEFAULT_APYX_EXEC_CONFIG,
+    configRevision: 0,
+    configUpdatedAt: 0,
+    anchor: {
+      ok: false,
+      anchorCr: null,
+      cappedCr: null,
+      liveEstimatedCr: null,
+      strcAdjusted: false,
+      reason: '后端服务不可达',
+      strcRefPrice: null,
+      strcSource: 'offline',
+      strcDrop1mPct: null,
+      strcDrop5mPct: null,
+      curveApxSpotSell: null,
+    },
+    tierPreviews: [],
+    wallet: {
+      configured: true,
+      mode: 'vault',
+      address: pin.vaultAddress,
+      tradingAddress: pin.vaultAddress,
+      operatorAddress: pin.operator || null,
+      vaultAddress: pin.vaultAddress,
+      expectedCodeHash: pin.expectedCodeHash,
+      domainName: pin.domainName,
+      domainVersion: pin.domainVersion,
+      expectedOwner: pin.owner,
+      approveSupported: false,
+      rpcHost: 'offline',
+      customRpc: false,
+      error: '后端服务不可达',
+      onchain: null,
+      vault: null,
+      onchainError: '后端服务不可达',
+      pendingApproves: [],
+      recentApproves: [],
+      pendingVaultTxs: [],
+      recentVaultTxs: [],
+    },
+    binance: {
+      configured: false,
+      accountId: null,
+      accountMode: null,
+      symbol: 'STRCUSDT',
+      rules: null,
+      book: null,
+      l205BlockedReason: null,
+    },
+    summary: {
+      activeOrderCount: 0,
+      activeBuyNotionalUsdc: 0,
+      grossBuyNotionalUsdc: 0,
+      rolloverOrderCount: 0,
+      openPositionCount: 0,
+      attentionPositionCount: 0,
+      heldApxUsd: 0,
+      heldCostUsdc: 0,
+      netShortStrcQty: '0',
+      todayRealizedPnlUsd: 0,
+      remainingBudgetUsdc: 0,
+    },
+    liveReady: false,
+    liveBlockers: ['后端服务不可达'],
+    activeOrders: [],
+    recentOrders: [],
+    activePositions: [],
+    recentHedges: [],
+    updatedAt: 0,
+  };
+}
+
+/** P2-7：后端宕机时按本机固定 5 元组构造最小离线的循环贷金库应急视图，供冷钱包禁用路由/暂停/逃生/提资。 */
+function makeOfflineFlashState(pin: FlashLoopVaultBinding): FlashLoopStateView {
+  return {
+    status: 'stopped',
+    mode: 'observe',
+    sessionId: null,
+    revision: 0,
+    haltReason: null,
+    lastError: '后端服务当前不可达（纯本机冷钱包应急恢复模式）',
+    lastBlockNumber: null,
+    lastTickAt: null,
+    updatedAt: 0,
+    config: DEFAULT_FLASH_LOOP_CONFIG,
+    watcher: {
+      state: 'stopped',
+      wsConfigured: false,
+      wsConnected: false,
+      fallbackPolling: false,
+      lastBlockNumber: null,
+      lastBlockAt: null,
+      lastSource: null,
+      reconnectAttempts: 0,
+      lastError: null,
+    },
+    wallet: {
+      configured: true,
+      vaultAddress: pin.vaultAddress,
+      operatorAddress: pin.operator || null,
+      expectedOwner: pin.owner,
+      expectedCodeHash: pin.expectedCodeHash,
+      marketId: pin.marketId,
+      rpcHost: 'offline',
+      wsRpcHost: null,
+      flashbotsIdentityAddress: null,
+      onchain: null,
+      lastError: '后端服务不可达',
+    },
+    binance: {
+      configured: false,
+      account: null,
+      symbol: 'STRCUSDT',
+      externalConflict: null,
+    },
+    morpho: {
+      availableUsdc: null,
+      utilization: null,
+      borrowApy: null,
+      oraclePrice: null,
+      vaultRate: null,
+    },
+    anchor: {
+      cappedCr: null,
+      liveEstimatedCr: null,
+      effectiveAnchorCr: null,
+      offHours: false,
+      apxSpotPrice: null,
+      apySpotPrice: null,
+      discountPct: null,
+      realAnchorLtvCapBps: null,
+    },
+    latestQuote: null,
+    activePositions: [],
+    recentTxs: [],
+    unlocks: [],
+    stats: {
+      totalOpens: 0,
+      totalDeLoops: 0,
+      consecutiveReverts: 0,
+      totalRealizedPnlUsdc: 0,
+    },
+    blockers: ['后端服务不可达'],
+  };
+}
 
 function CurvePoolCard({ pool }: { pool: CurvePoolMetrics }) {
   const quoteLow = pool.quoteSharePct !== null && pool.quoteSharePct < 15;
@@ -137,9 +334,17 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const [offlineVaultPin, setOfflineVaultPin] = useState<VaultBinding | null>(readVaultBinding);
+  const [offlineFlashPin, setOfflineFlashPin] = useState<FlashLoopVaultBinding | null>(readFlashLoopBinding);
 
-  useEffect(() => () => {
-    refreshAbortRef.current?.abort();
+  useEffect(() => {
+    const unsubVault = subscribeVaultBinding(setOfflineVaultPin);
+    const unsubFlash = subscribeFlashLoopBinding(setOfflineFlashPin);
+    return () => {
+      unsubVault();
+      unsubFlash();
+      refreshAbortRef.current?.abort();
+    };
   }, []);
 
   const live = useLiveResource<ApyxSnapshotView>(APYX_SNAPSHOT_PATH, {
@@ -326,9 +531,36 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           </Suspense>
         </LazyBoundary>
       ) : flashLive.status === 'error' || flashLive.status === 'offline' ? (
-        <StatePanel kind="error" title="无法读取 apyUSD 循环贷状态" detail={flashLive.error?.message ?? '循环贷引擎不可用或网络离线'}>
-          <button type="button" className="button secondary" onClick={() => void flashLive.refresh()}>重试</button>
-        </StatePanel>
+        <div className="apyx-body">
+          <StatePanel kind="error" title="无法读取 apyUSD 循环贷状态" detail={flashLive.error?.message ?? '循环贷引擎不可用或网络离线'}>
+            <button type="button" className="button secondary" onClick={() => void flashLive.refresh()}>重试</button>
+          </StatePanel>
+          {offlineFlashPin ? (
+            <LazyBoundary what="循环贷冷钱包应急恢复台" className="panel-note err">
+              <Suspense fallback={<StatePanel kind="loading" title="正在载入循环贷冷钱包应急恢复台…" />}>
+                <ApyxLoopVaultPanel
+                  key={`offline-${JSON.stringify(offlineFlashPin)}`}
+                  state={makeOfflineFlashState(offlineFlashPin)}
+                  binding={offlineFlashPin}
+                  liveError={flashLive.error?.message ?? '后端服务不可达'}
+                  offlineEmergency
+                  latestQuote={null}
+                  onRememberBinding={pin => {
+                    saveFlashLoopBinding(pin);
+                    setOfflineFlashPin(pin);
+                  }}
+                  onClearBinding={() => {
+                    clearFlashLoopBinding();
+                    setOfflineFlashPin(null);
+                  }}
+                  onRefresh={async () => { await flashLive.refresh(); }}
+                  onExpired={onExpired}
+                  onCopy={copyTextOfflineSafe}
+                />
+              </Suspense>
+            </LazyBoundary>
+          ) : null}
+        </div>
       ) : <StatePanel kind="loading" title="正在加载 apyUSD 循环贷状态…" />
     ) : tab === 'trade' ? (
       execState ? (
@@ -342,9 +574,23 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       execState ? (
         <ApyxWalletTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onExpired={onExpired} />
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
-        <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
-          <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
-        </StatePanel>
+        <div className="apyx-body">
+          <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
+            <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
+          </StatePanel>
+          {offlineVaultPin ? (
+            <ApyxVaultOwnerPanel
+              key={`offline-${JSON.stringify(offlineVaultPin)}`}
+              state={makeOfflineExecState(offlineVaultPin)}
+              binding={offlineVaultPin}
+              liveError={execLive.error?.message ?? '后端服务不可达'}
+              offlineEmergency
+              onRefresh={async () => { await execLive.refresh(); }}
+              onExpired={onExpired}
+              onCopy={copyTextOfflineSafe}
+            />
+          ) : null}
+        </div>
       ) : <StatePanel kind="loading" title="正在加载热钱包与授权状态…" />
     ) : tab === 'history' ? (
       <ApyxHistoryTab onExpired={onExpired} />
@@ -480,8 +726,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
                   <td>
                     <div className="apyx-market-cell">
                       <strong>{m.label}</strong>
-                      <span className={`apyx-pill ${m.source === 'onchain_fallback' ? 'warn' : 'muted'}`}>
-                        {m.source === 'onchain_fallback' ? '链上兜底' : 'GraphQL'}
+                      <span className={`apyx-pill ${m.source === 'onchain_fallback' ? 'warn' : m.source === 'onchain_irm' ? 'ok' : 'muted'}`}>
+                        {m.source === 'onchain_fallback' ? '链上兜底' : m.source === 'onchain_irm' ? '链上 IRM' : 'GraphQL'}
                       </span>
                     </div>
                     <small className="apyx-cell-sub">{fmtShortAddr(m.marketId)}</small>

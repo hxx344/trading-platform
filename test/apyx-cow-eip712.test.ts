@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AbiCoder, Interface, SigningKey, Transaction, TypedDataEncoder, Wallet, computeAddress, id } from 'ethers';
 import { APYX_CONTRACTS, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from '../src/apyx/contracts.ts';
-import { createCowClient } from '../src/apyx/cow-client.ts';
+import { createCowClient, apyxCowApproval, parseVaultCowCertificate } from '../src/apyx/cow-client.ts';
 import {
   COW_DEFAULT_APP_DATA,
   COW_DEFAULT_APP_DATA_HASH,
   COW_DOMAIN_NAME,
   COW_DOMAIN_VERSION,
+  COW_LEGACY_APP_DATA_HASH,
   COW_MAINNET_DOMAIN_SEPARATOR_HEX,
   COW_ORDER_CANCELLATIONS_TYPEHASH,
   COW_ORDER_TYPEHASH,
   computeAppDataHash,
   encodeCowFilledAmountCall,
+  isKnownCowAppDataHash,
   signCowCancellations,
   signCowOrder,
   signVaultCowOrder,
@@ -20,11 +22,15 @@ import {
 } from '../src/apyx/cow-eip712.ts';
 import {
   anchorStrcRef,
+  APYX_MAX_CAPPED_CR_STALE_MS,
   computeBuyOrderAmounts,
   computeConservativeAnchor,
+  computeEffectiveHedgeRatio,
+  computeNetCarryDailyBps,
   computeSellOrderAmounts,
   computeStrcHedgeQty,
   DEFAULT_APYX_EXEC_CONFIG,
+  evaluateProtocolFundamentals,
   priceAtOffsetBps,
   sanitizeExecError,
   validateApyxExecConfig,
@@ -39,11 +45,13 @@ import {
   computeRuntimeCodeHash,
   computeVaultDomainSeparator,
   computeVaultOrderApprovalDigest,
+  computeVaultV1OrderApprovalDigest,
   decodeVaultState,
   encodeGetStateCall,
   encodeInvalidateOrdersCall,
   encodeIsValidSignatureCall,
   encodeSetGuardConfigCall,
+  encodeVaultV1Eip1271Signature,
   isValidExpectedCodeHash,
 } from '../src/apyx/vault-codec.ts';
 import {
@@ -408,6 +416,7 @@ test('通用金库 vault-codec 编解码、自定义 EIP-712 域隔离签名与 
   }).toLowerCase();
   assert.equal(hexOf(computeVaultDomainSeparator(vaultAddr, domainName, domainVersion)).toLowerCase(), expectedDomainSep);
 
+  const validFrom = nowSec - 15;
   const buy = computeBuyOrderAmounts(1000, 0.891);
   const signed = signVaultCowOrder({
     sellToken: APYX_CONTRACTS.usdc,
@@ -420,6 +429,7 @@ test('通用金库 vault-codec 编解码、自定义 EIP-712 域隔离签名与 
     vaultAddress: vaultAddr,
     operatorPrivateKey: OP_PK,
     orderEpoch: 1n,
+    validFrom,
     domainName,
     domainVersion,
     nowSec,
@@ -429,30 +439,40 @@ test('通用金库 vault-codec 编解码、自定义 EIP-712 域隔离签名与 
   assert.equal(signed.owner, vaultAddr);
   assert.equal(signed.signer, opAddr);
   assert.equal(signed.vaultEpoch, 1n);
+  assert.equal(signed.validFrom, validFrom);
   assert.equal(signed.payload.from, vaultAddr);
   assert.equal(signed.payload.receiver, vaultAddr);
   assert.equal(signed.payload.signingScheme, 'eip1271');
   assert.equal(unpackCowOrderUid(signed.orderUid).owner, vaultAddr);
 
-  const approvalDigest = hexOf(computeVaultOrderApprovalDigest(vaultAddr, signed.orderDigest, 1n, domainName, domainVersion)).toLowerCase();
+  const approvalDigest = hexOf(computeVaultOrderApprovalDigest(vaultAddr, signed.orderDigest, 1n, domainName, domainVersion, 1n, validFrom)).toLowerCase();
   const ethersApprovalDigest = TypedDataEncoder.hash(
     { name: domainName, version: domainVersion, chainId: 1, verifyingContract: vaultAddr },
-    { VaultOrderApproval: [{ name: 'orderDigest', type: 'bytes32' }, { name: 'epoch', type: 'uint256' }] },
-    { orderDigest: signed.orderDigest, epoch: 1n },
+    {
+      VaultOrderApproval: [
+        { name: 'orderDigest', type: 'bytes32' },
+        { name: 'epoch', type: 'uint256' },
+        { name: 'validFrom', type: 'uint32' },
+      ],
+    },
+    { orderDigest: signed.orderDigest, epoch: 1n, validFrom },
   ).toLowerCase();
   assert.equal(approvalDigest, ethersApprovalDigest);
 
-  // 解包 EIP-1271 签名体并校验 ECDSA 恢复地址 == Operator
+  // 解包 v2 EIP-1271 签名体（608 字节，含 uint32 validFrom）并校验 ECDSA 恢复地址 == Operator
+  assert.equal((signed.signature.length - 2) / 2, 608);
   const abiCoder = AbiCoder.defaultAbiCoder();
-  const [, decodedEpoch, decodedSig] = abiCoder.decode(
+  const [, decodedEpoch, decodedValidFrom, decodedSig] = abiCoder.decode(
     [
       'tuple(address,address,address,uint256,uint256,uint32,bytes32,uint256,bytes32,bool,bytes32,bytes32)',
       'uint256',
+      'uint32',
       'bytes',
     ],
     signed.signature,
-  ) as unknown as [unknown, bigint, string];
+  ) as unknown as [unknown, bigint, bigint, string];
   assert.equal(decodedEpoch, 1n);
+  assert.equal(Number(decodedValidFrom), validFrom);
   const recoveredAddr = computeAddress(SigningKey.recoverPublicKey(approvalDigest, decodedSig)).toLowerCase();
   assert.equal(recoveredAddr, opAddr);
 
@@ -770,7 +790,7 @@ test('Vault 钱包校验、静态护栏算术、minEthGas=0、Owner calldata、O
   });
   await assert.rejects(
     cow.cancelOrders({ orderUids: [fakeOrder.orderUid], signature: '0x1234', signingScheme: 'eip1271' as unknown as 'eip712' }),
-    /eip712/,
+    /eip1271|eip712/,
   );
 });
 
@@ -796,4 +816,243 @@ test('缺 STRC 基准价与跨场所基准：非休市退回官方 CR，休市�
   // 跨场所基准在休市时同样落到拒挂
   const offCross = computeConservativeAnchor({ cappedCr: 0.93, cappedCrOffHours: true, strcRefUsd: anchorStrcRef(hl, true), strcLiveUsd: 91.7, minCappedCr: 0.85 });
   assert.equal(offCross.ok, false);
+});
+
+test('方案 A 无特征 appData 隐私红线、v1/v2 Vault 证书双兼容、getQuote 与 P0-5/S5 纯公式回归', async () => {
+  // 1) 方案 A 无特征隐私红线：默认 appData 严禁含 trading-platform / apyx / appCode 链上恒定指纹
+  assert.doesNotMatch(COW_DEFAULT_APP_DATA, /trading-platform|apyx|appCode/i);
+  assert.equal(isKnownCowAppDataHash(COW_DEFAULT_APP_DATA_HASH), true);
+  assert.equal(isKnownCowAppDataHash(COW_LEGACY_APP_DATA_HASH), true);
+  assert.equal(isKnownCowAppDataHash('0x' + '99'.repeat(32)), false);
+
+  // 2) CowSignerVault v2 validFrom 边界校验 + v1 历史证书兼容解析
+  const OP_PK = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const vaultAddr = '0x7777777777777777777777777777777777777777';
+  const nowSec = 1_800_000_000;
+  const buy = computeBuyOrderAmounts(1000, 0.9);
+  assert.throws(() => signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, {
+    vaultAddress: vaultAddr,
+    operatorPrivateKey: OP_PK,
+    orderEpoch: 1n,
+    validFrom: nowSec + 180,
+    domainName: 'VaultCore',
+    domainVersion: '1',
+    nowSec,
+  }), /validFrom/);
+
+  const v2Order = signVaultCowOrder({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+  }, {
+    vaultAddress: vaultAddr,
+    operatorPrivateKey: OP_PK,
+    orderEpoch: 2n,
+    validFrom: nowSec - 15,
+    domainName: 'VaultCore',
+    domainVersion: '1',
+    nowSec,
+  });
+  const baseRemote = {
+    uid: v2Order.orderUid,
+    owner: vaultAddr,
+    receiver: vaultAddr,
+    sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    sellAmount: buy.sellAmountRaw.toString(),
+    buyAmount: buy.buyAmountRaw.toString(),
+    executedSellAmount: '0',
+    executedBuyAmount: '0',
+    executedSellAmountBeforeFees: '0',
+    executedFeeAmount: '0',
+    validTo: nowSec + 180,
+    kind: 'sell' as const,
+    partiallyFillable: false,
+    feeAmount: '0',
+    signingScheme: 'eip1271',
+    signature: v2Order.signature,
+    sellTokenBalance: 'erc20',
+    buyTokenBalance: 'erc20',
+    settlementContract: COW_CONTRACTS.settlement.toLowerCase(),
+    appDataHash: COW_DEFAULT_APP_DATA_HASH,
+    status: 'open' as const,
+    creationDate: null,
+  };
+  const parsedV2 = parseVaultCowCertificate(baseRemote);
+  assert.equal(parsedV2.certVersion, 2);
+  assert.equal(parsedV2.epoch, 2n);
+  assert.equal(parsedV2.validFrom, nowSec - 15);
+  const v2Appr = apyxCowApproval(baseRemote, { domainName: 'VaultCore', domainVersion: '1' });
+  assert.equal(v2Appr.epoch, 2n);
+
+  // 历史 v1 576B 证书兼容解析
+  const v1Digest = computeVaultV1OrderApprovalDigest(vaultAddr, v2Order.orderDigest, 1n, 'VaultCore', '1');
+  const v1OpSig = new Wallet(OP_PK).signingKey.sign(hexOf(v1Digest)).serialized;
+  const v1SigHex = encodeVaultV1Eip1271Signature({
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    receiver: vaultAddr,
+    sellAmount: buy.sellAmountRaw,
+    buyAmount: buy.buyAmountRaw,
+    validTo: nowSec + 180,
+    appData: COW_DEFAULT_APP_DATA_HASH,
+  }, 1n, v1OpSig);
+  const parsedV1 = parseVaultCowCertificate({ ...baseRemote, signature: v1SigHex });
+  assert.equal(parsedV1.certVersion, 1);
+  assert.equal(parsedV1.epoch, 1n);
+  assert.equal(parsedV1.validFrom, 0);
+  const v1Appr = apyxCowApproval({ ...baseRemote, signature: v1SigHex }, { domainName: 'VaultCore', domainVersion: '1' });
+  assert.equal(v1Appr.digest, hexOf(v1Digest));
+
+  // 3) CoW getQuote 正常解析与失败返回 null
+  const cowOk = createCowClient({
+    fetchImpl: async () => new Response(JSON.stringify({
+      quote: {
+        sellToken: APYX_CONTRACTS.apxUsd,
+        buyToken: APYX_CONTRACTS.usdc,
+        sellAmount: (1000n * 10n ** 18n).toString(),
+        buyAmount: (990n * 10n ** 6n).toString(),
+        feeAmount: '0',
+        validTo: nowSec + 120,
+      },
+      verified: true,
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  const q = await cowOk.getQuote!({
+    sellToken: APYX_CONTRACTS.apxUsd,
+    buyToken: APYX_CONTRACTS.usdc,
+    from: vaultAddr,
+    receiver: vaultAddr,
+    sellAmountBeforeFee: (1000n * 10n ** 18n).toString(),
+    signingScheme: 'eip1271',
+  });
+  assert.ok(q && q.buyAmount === (990n * 10n ** 6n).toString() && q.verified === true);
+
+  // 4) P0-5 保守锚：7 天绝对陈旧上限 + STRC/CR 异步错位校验 + v0.203.1 K 线对齐协同 + 协议基本面熔断
+  const nowMs = nowSec * 1000;
+  const staleCr = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: true,
+    cappedCrUpdatedAt: nowMs - APYX_MAX_CAPPED_CR_STALE_MS - 60_000,
+    strcRefUsd: 100,
+    strcRefSource: 'chainlink',
+    strcOracleUpdatedAt: nowMs - APYX_MAX_CAPPED_CR_STALE_MS - 60_000,
+    strcLiveUsd: 100,
+    minCappedCr: 0.88,
+    nowMs,
+  });
+  assert.equal(staleCr.ok, false);
+  assert.match(staleCr.reason ?? '', /7 天|陈旧/);
+
+  // 盘中 STRC 预言机比 CR 晚更新 30 分钟且无 K 线基准/无 CR 基线价 -> 必须 fail-closed（防 β 保护归零）
+  const skewNoBase = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: false,
+    cappedCrUpdatedAt: nowMs - 40 * 60_000,
+    strcRefUsd: 90,
+    strcRefSource: 'chainlink',
+    strcOracleUpdatedAt: nowMs - 60_000,
+    strcLiveUsd: 90,
+    minCappedCr: 0.88,
+    nowMs,
+  });
+  assert.equal(skewNoBase.ok, false);
+  assert.equal(skewNoBase.oracleSkewDetected, true);
+  assert.match(skewNoBase.reason ?? '', /晚于 Capped CR|β 保护/);
+
+  // 提供 CR 更新时刻基线价 $100 后，盘中 STRC 跌至 $90 仍完整触发 β=0.8 下调保护（anchorCr = 0.99 * (1 - 0.08) = 0.9108）
+  const skewWithBase = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: false,
+    cappedCrUpdatedAt: nowMs - 40 * 60_000,
+    strcRefUsd: 90,
+    strcRefSource: 'chainlink',
+    strcOracleUpdatedAt: nowMs - 60_000,
+    strcLiveUsd: 90,
+    strcPriceAtCrUpdate: 100,
+    minCappedCr: 0.88,
+    nowMs,
+  });
+  assert.equal(skewWithBase.ok, true);
+  assert.ok(Math.abs((skewWithBase.anchorCr ?? 0) - 0.9108) < 1e-4);
+
+  // v0.203.1 Binance 1m K 线已精确对齐到 CR 更新时刻（$100）：即使 Chainlink STRC 晚更新且带有更高的历史噪声 strcPriceAtCrUpdate，仍直接采用精确 K 线基准
+  const skewWithBinanceKline = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: false,
+    cappedCrUpdatedAt: nowMs - 40 * 60_000,
+    strcRefUsd: 100,
+    strcRefSource: 'binance_kline',
+    strcOracleUpdatedAt: nowMs - 60_000,
+    strcLiveUsd: 90,
+    strcPriceAtCrUpdate: 115,
+    minCappedCr: 0.88,
+    nowMs,
+  });
+  assert.equal(skewWithBinanceKline.ok, true);
+  assert.equal(skewWithBinanceKline.oracleSkewDetected, false);
+  assert.ok(Math.abs((skewWithBinanceKline.anchorCr ?? 0) - 0.9108) < 1e-4, `kline 基准不得被噪声 strcPriceAtCrUpdate 覆盖，实际 ${skewWithBinanceKline.anchorCr}`);
+
+  // 跨场所 Hyperliquid K 线被 anchorStrcRef 过滤为空 + Chainlink STRC 晚于 CR 更新且无基线 -> 必须 fail-closed 不得退回未折算 cappedCr
+  const skewCrossVenue = computeConservativeAnchor({
+    cappedCr: 0.99,
+    cappedCrOffHours: false,
+    cappedCrUpdatedAt: nowMs - 40 * 60_000,
+    strcRefUsd: anchorStrcRef({ strcRefUsd: 100, strcRefSource: 'hyperliquid_kline' }, true),
+    strcRefSource: null,
+    strcOracleUpdatedAt: nowMs - 60_000,
+    strcLiveUsd: 90,
+    minCappedCr: 0.88,
+    nowMs,
+  });
+  assert.equal(skewCrossVenue.ok, false);
+  assert.equal(skewCrossVenue.oracleSkewDetected, true);
+
+  // 协议基本面防接飞刀
+  const rateDrawdown = evaluateProtocolFundamentals({
+    apyVaultRate: 1.448,
+    peakApyVaultRate: 1.45,
+    apxTotalSupply: 70_000_000,
+    baselineApxTotalSupply: 70_000_000,
+    apyToVault: 0.99,
+  });
+  assert.ok(rateDrawdown.haltReason && /金库净值汇率回撤|净值.*回撤/.test(rateDrawdown.haltReason));
+
+  const supplySpike = evaluateProtocolFundamentals({
+    apyVaultRate: 1.45,
+    peakApyVaultRate: 1.45,
+    apxTotalSupply: 82_000_000,
+    baselineApxTotalSupply: 70_000_000,
+    apyToVault: 0.99,
+  });
+  assert.ok(supplySpike.haltReason && /增发/.test(supplySpike.haltReason));
+
+  const apyDepeg = evaluateProtocolFundamentals({
+    apyVaultRate: 1.45,
+    peakApyVaultRate: 1.45,
+    apxTotalSupply: 70_000_000,
+    baselineApxTotalSupply: 70_000_000,
+    apyToVault: 0.90,
+  });
+  assert.equal(apyDepeg.haltReason, null);
+  assert.ok(apyDepeg.blockReason && /apyUSD/.test(apyDepeg.blockReason));
+
+  // 5) S5 动态对冲率（cappedCrAtCap 区间降负 Gamma）与净持仓 carry
+  assert.equal(computeEffectiveHedgeRatio({ baseHedgeRatio: 0.8, cappedCrAtCap: false, cappedCr: 0.98, liveEstimatedCr: 0.98 }), 0.8);
+  const cappedRatio = computeEffectiveHedgeRatio({ baseHedgeRatio: 0.8, cappedCrAtCap: true, cappedCr: 1.0, liveEstimatedCr: 1.04 });
+  assert.ok(cappedRatio < 0.8 && cappedRatio >= 0.5);
+  const negFundingCost = computeNetCarryDailyBps({ strcFundingAnnualized: -0.365, hedgeRatio: 0.8 });
+  assert.ok(negFundingCost !== null && negFundingCost > 0, '负资金费率应体现为正向每日持仓成本 bps');
+  const posFundingGain = computeNetCarryDailyBps({ strcFundingAnnualized: 0.365, hedgeRatio: 0.8 });
+  assert.ok(posFundingGain !== null && posFundingGain < 0, '正资金费率应体现为负向每日持仓成本（净收益）');
 });

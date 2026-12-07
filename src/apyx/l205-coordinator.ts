@@ -1,0 +1,769 @@
+// Apyx 跨引擎 L205 进程级同步占号锁 + 共享 STRCUSDT 子账本协调器（Phase 0 P1-7 + Phase 1 S5）。
+// 职责：
+// 1) 消除 CoW（exec-engine）与循环贷（flash-loop-engine）并发 start() / tryAutoResume() 的 TOCTOU 竞态；
+// 2) 解除双引擎粗粒度互锁：共享同一 Binance 账户时按 accountKey 合并校验 remoteShort === sum(ownNetShort)，
+//    并通过按 accountKey 隔离的串行对冲队列防止并发下单/查证竞态，解锁 CoW + 循环贷 24×7 并发实盘；
+// 3) 支持独立 Binance 子账户模式（不同 accountKey 完全物理隔离，零互相等待）；
+// 4) 对外部多头、外部额外空头与非归属挂单保持零容忍；对 ADL 减仓漂移（remoteShort < sum(ownNetShort)）
+//    提供明确识别与告警，并在减险 reduceOnly 平空通道放行按 min(remoteShort, needClose) 结清剩余裸空；
+// 5) 任一在途对冲期间绝不 fail-open 清空既有 L205 阻断原因，任一引擎建库降级即 fail-closed 阻断共享账户。
+import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts';
+import type { VenueConnector } from '../connector.ts';
+import { add, cmp, isZero, sub } from '../decimal.ts';
+import { APYX_HEDGE_SYMBOL } from './contracts.ts';
+import { hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
+
+export type ApyxL205EngineId = 'cow' | 'flash_loop';
+
+export interface ApyxL205KnownOrder {
+  clientOrderId: string;
+  remoteId: string | null;
+}
+
+export interface ApyxL205ParticipantLedger {
+  /** 是否存在原 Binance 账户绑定缺失的活跃实盘持仓或在途委托（fail-closed）。 */
+  hasUnknownBinding: boolean;
+  /** 是否存在处于 attention 状态的本账户活跃实盘持仓。 */
+  hasAttention: boolean;
+  /** 本引擎在本账户下归属的净空仓总和（精确十进制字符串，已扣除已平空部分）。 */
+  ownNetShort: string;
+  /** 本地账本完整性异常原因（如平空超过开空）；非 null 时强制阻断。 */
+  ledgerError: string | null;
+  /** 本引擎在本账户下尚未结清（inflight/unknown）的 STRC 委托清单。 */
+  unsettledOrders: readonly ApyxL205KnownOrder[];
+  /** 本引擎当前在内存中正在执行对冲/查证的在途计数。 */
+  inFlightCount: number;
+  /** 本引擎当前是否在该账户上处于活跃/待恢复/有未结实盘占用态。 */
+  activeOnAccount: boolean;
+}
+
+export interface ApyxL205Participant {
+  readonly engineId: ApyxL205EngineId;
+  /** 返回当前绑定的 hedgeAccountKey（如 binance:mainnet:uid:standard）；未配置返回 null。 */
+  accountKey(): string | null;
+  /** 同步读取指定 accountKey 下的本地子账本状态（只读 SQLite/内存，严禁发起网络 IO）。 */
+  readLedger(accountKey: string): ApyxL205ParticipantLedger;
+  /** 供对外（oil 开关、native-spread、aster-wick）判断本引擎是否占用 STRCUSDT。 */
+  isExternallyBusy(): boolean;
+}
+
+export interface ApyxL205ExternalChecks {
+  readLocalL205?: () => ReadonlyMap<string, string>;
+  peerBusySymbols?: () => ReadonlySet<string>;
+}
+
+export type ApyxL205DriftKind =
+  | 'none'
+  | 'degraded'
+  | 'external_conflict'
+  | 'exclusive_conflict'
+  | 'participant_issue'
+  | 'external_long'
+  | 'external_short'
+  | 'adl_deficit'
+  | 'unattributed_orders';
+
+export interface ApyxL205AccountCheckResult {
+  /**
+   * - 'ok'：远端仓位/挂单与共享子账本核对通过（若 allowAdlForUnwind=true 且发生 ADL，driftKind 为 'adl_deficit'，
+   *         调用方须发告警并按 min(maxCloseableRemoteShort, needClose) 截断减仓）；
+   * - 'busy_inflight'：同账户存在在途对冲操作，本次后台轮询未做最终结论，调用方严禁清空既有 l205BlockedReason；
+   * - 'blocked'：存在确定性冲突、账本异常或读取失败，禁止开新单/对冲。
+   */
+  status: 'ok' | 'busy_inflight' | 'blocked';
+  driftKind: ApyxL205DriftKind;
+  reason: string | null;
+  accountKey: string;
+  byEngine: Partial<Record<ApyxL205EngineId, string>>;
+  totalOwnNetShort: string;
+  remoteShort: string;
+  remoteLong: string;
+  /** remoteShort < totalOwnNetShort 时为两者差额，否则 '0'。 */
+  adlDeficit: string;
+  /** remoteShort > totalOwnNetShort 时为两者差额，否则 '0'。 */
+  excessShort: string;
+  /** 减险平空时可安全平清的最大远端空仓量（等于 remoteShort）。 */
+  maxCloseableRemoteShort: string;
+  unattributedOpenOrders: readonly OpenOrder[];
+  accountSnapshot: AccountSnapshot | null;
+}
+
+export type ApyxL205ActivationResult =
+  | { ok: true; token: symbol }
+  | { ok: false; reason: string };
+
+export type ApyxL205CommitResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+export interface ApyxL205CoordinatorOptions {
+  /**
+   * 是否允许 CoW 与 Flash-Loop 在同一 Binance 账户共享 STRCUSDT 子账本并 24×7 并发实盘（默认 true，Phase 1 S5）。
+   * 设为 false 时退回同账户严格互斥模式，由进程级同步占号锁消除 TOCTOU 竞态。
+   */
+  allowConcurrentSameAccount?: boolean;
+  /** 进程外部（locks / native_spread_rules）本地占用读取。 */
+  readLocalL205?: () => ReadonlyMap<string, string>;
+  /** 进程外部（非 Apyx 模块，如 aster-wick）忙碌标的集合。 */
+  externalPeerBusySymbols?: () => ReadonlySet<string>;
+}
+
+const ENGINE_LABELS: Record<ApyxL205EngineId, string> = {
+  cow: 'Apyx CoW 执行',
+  flash_loop: 'Apyx 循环贷',
+};
+
+function defaultSleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function makeBlockedResult(
+  accountKey: string,
+  driftKind: ApyxL205DriftKind,
+  reason: string,
+  partial: Partial<ApyxL205AccountCheckResult> = {},
+): ApyxL205AccountCheckResult {
+  return {
+    status: 'blocked',
+    driftKind,
+    reason,
+    accountKey,
+    byEngine: partial.byEngine ?? {},
+    totalOwnNetShort: partial.totalOwnNetShort ?? '0',
+    remoteShort: partial.remoteShort ?? '0',
+    remoteLong: partial.remoteLong ?? '0',
+    adlDeficit: partial.adlDeficit ?? '0',
+    excessShort: partial.excessShort ?? '0',
+    maxCloseableRemoteShort: partial.maxCloseableRemoteShort ?? '0',
+    unattributedOpenOrders: partial.unattributedOpenOrders ?? [],
+    accountSnapshot: partial.accountSnapshot ?? null,
+  };
+}
+
+export class ApyxL205Coordinator {
+  readonly allowConcurrentSameAccount: boolean;
+  private readonly readLocalL205?: () => ReadonlyMap<string, string>;
+  private readonly externalPeerBusySymbols?: () => ReadonlySet<string>;
+
+  private readonly participants = new Map<ApyxL205EngineId, ApyxL205Participant>();
+  private readonly degradedErrors = new Map<ApyxL205EngineId, string>();
+
+  // 进程级同步占号锁：按 accountKey 追踪 pending（正在异步预检启动中）与 active（已进入 running/live）。
+  private readonly pendingClaims = new Map<ApyxL205EngineId, { accountKey: string; token: symbol }>();
+  private readonly activeClaims = new Map<ApyxL205EngineId, { accountKey: string; token: symbol }>();
+
+  // 按 Binance accountKey 隔离的串行对冲队列与单调版本号（同账户双引擎串行下单/核账，不同子账户完全并行）。
+  private readonly accountQueues = new Map<string, Promise<unknown>>();
+  private readonly inFlightByAccount = new Map<string, number>();
+  private readonly inFlightByEngine = new Map<ApyxL205EngineId, number>();
+  private readonly versionByAccount = new Map<string, number>();
+
+  constructor(options: ApyxL205CoordinatorOptions = {}) {
+    this.allowConcurrentSameAccount = options.allowConcurrentSameAccount ?? true;
+    this.readLocalL205 = options.readLocalL205;
+    this.externalPeerBusySymbols = options.externalPeerBusySymbols;
+  }
+
+  registerParticipant(participant: ApyxL205Participant): () => void {
+    this.participants.set(participant.engineId, participant);
+    this.degradedErrors.delete(participant.engineId);
+    return () => {
+      if (this.participants.get(participant.engineId) === participant) {
+        this.participants.delete(participant.engineId);
+      }
+      this.releaseActivation(participant.engineId);
+    };
+  }
+
+  /** 标记某引擎建库失败/降级（fail-closed：无法读取其子账本时禁止另一引擎操作共享账户）。 */
+  markDegraded(engineId: ApyxL205EngineId, reason: string | null): void {
+    if (reason && reason.trim()) {
+      this.degradedErrors.set(engineId, reason.trim());
+    } else {
+      this.degradedErrors.delete(engineId);
+    }
+  }
+
+  degradedReason(excludeEngineId?: ApyxL205EngineId): string | null {
+    for (const [id, reason] of this.degradedErrors) {
+      if (id !== excludeEngineId) {
+        return `L205 安全阻断：${ENGINE_LABELS[id]}处于降级不可用态，无法核对共享 ${APYX_HEDGE_SYMBOL} 子账本（${reason}）`;
+      }
+    }
+    return null;
+  }
+
+  /** 同步核验进程外部（locks / native-spread / aster-wick 等非 Apyx 模块）是否占用 STRCUSDT。 */
+  checkExternalConflict(extra?: ApyxL205ExternalChecks): string | null {
+    const checkLocal = (fn?: () => ReadonlyMap<string, string>): string | null => {
+      if (!fn) return null;
+      const map = fn();
+      const hit = map.get(APYX_HEDGE_SYMBOL);
+      return hit ? `L205 本地冲突：${hit}` : null;
+    };
+    const localHit = checkLocal(this.readLocalL205) ?? checkLocal(extra?.readLocalL205);
+    if (localHit) return localHit;
+    if (this.externalPeerBusySymbols?.().has(APYX_HEDGE_SYMBOL) || extra?.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
+      return `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块占用`;
+    }
+    return null;
+  }
+
+  /** 检查除 selfEngineId 外是否已有其他 Apyx 引擎在该 accountKey 上激活、正在启动或持有活跃占用。 */
+  private peerClaimReason(selfEngineId: ApyxL205EngineId, accountKey: string): string | null {
+    for (const [id, claim] of this.activeClaims) {
+      if (id !== selfEngineId && claim.accountKey === accountKey) {
+        return `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被 ${ENGINE_LABELS[id]} 实盘占用`;
+      }
+    }
+    for (const [id, claim] of this.pendingClaims) {
+      if (id !== selfEngineId && claim.accountKey === accountKey) {
+        return `L205 冲突：${ENGINE_LABELS[id]} 正在并发启动/自动恢复 ${APYX_HEDGE_SYMBOL}`;
+      }
+    }
+    for (const [id, p] of this.participants) {
+      if (id === selfEngineId) continue;
+      // P2-1：即便兄弟引擎已切至其他子账户或解绑，仍须核查其 SQLite 在目标 accountKey 下的历史持仓/未结单/未知绑定
+      const ledger = p.readLedger(accountKey);
+      const sameBound = p.accountKey() === accountKey;
+      if (ledger.ledgerError) {
+        return `L205 冲突：${ENGINE_LABELS[id]}子账本异常（${ledger.ledgerError}）`;
+      }
+      if (ledger.hasUnknownBinding) {
+        return `L205 冲突：${ENGINE_LABELS[id]}存在原 Binance 账户不明的持仓或委托`;
+      }
+      if (ledger.activeOnAccount || !isZero(ledger.ownNetShort) || ledger.unsettledOrders.length > 0 || (sameBound && ledger.inFlightCount > 0)) {
+        return `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被 ${ENGINE_LABELS[id]} 占用`;
+      }
+    }
+    return null;
+  }
+
+  /** P2-1：共享子账本模式下核查全部已注册兄弟引擎在目标 accountKey 下的账本完整性与未知绑定（含已切走子账户的历史留存）。 */
+  private sharedPeerIntegrityReason(selfEngineId: ApyxL205EngineId, accountKey: string): string | null {
+    for (const [id, p] of this.participants) {
+      if (id === selfEngineId) continue;
+      const ledger = p.readLedger(accountKey);
+      if (ledger.ledgerError) {
+        return `L205 冲突：${ENGINE_LABELS[id]}子账本异常（${ledger.ledgerError}）`;
+      }
+      if (ledger.hasUnknownBinding) {
+        return `L205 冲突：${ENGINE_LABELS[id]}存在原 Binance 账户不明的持仓或委托`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 第一阶段（同步）：在 start() / tryAutoResume() 异步预检前立刻登记同步占号锁，消除双引擎并发 TOCTOU。
+   * 无论成功与否，启动流程中止或结束前必须在 finally 调用 releaseActivation(engineId, token)（若已 commit 则跳过释放）。
+   */
+  beginActivation(
+    engineId: ApyxL205EngineId,
+    accountKey: string,
+    extra?: ApyxL205ExternalChecks,
+  ): ApyxL205ActivationResult {
+    const degraded = this.degradedReason(engineId);
+    if (degraded) return { ok: false, reason: degraded };
+    const ext = this.checkExternalConflict(extra);
+    if (ext) return { ok: false, reason: ext };
+    if (!this.allowConcurrentSameAccount) {
+      const peerReason = this.peerClaimReason(engineId, accountKey);
+      if (peerReason) return { ok: false, reason: peerReason };
+    } else {
+      const peerIntegrity = this.sharedPeerIntegrityReason(engineId, accountKey);
+      if (peerIntegrity) return { ok: false, reason: peerIntegrity };
+    }
+    const token = Symbol(`l205-claim:${engineId}`);
+    this.pendingClaims.set(engineId, { accountKey, token });
+    return { ok: true, token };
+  }
+
+  /**
+   * 第二阶段（同步，严禁在其与 status='running' 之间出现 await）：
+   * 在全部异步 RPC/Binance 预检完成后，最终同步复核外部模块/降级/互斥状态并晋升为 active。
+   */
+  commitActivation(
+    engineId: ApyxL205EngineId,
+    accountKey: string,
+    token: symbol,
+    extra?: ApyxL205ExternalChecks,
+  ): ApyxL205CommitResult {
+    const pending = this.pendingClaims.get(engineId);
+    if (!pending || pending.token !== token || pending.accountKey !== accountKey) {
+      return { ok: false, reason: 'L205 同步占号锁已失效或被并发控制操作抢占' };
+    }
+    const degraded = this.degradedReason(engineId);
+    if (degraded) {
+      this.pendingClaims.delete(engineId);
+      return { ok: false, reason: degraded };
+    }
+    const ext = this.checkExternalConflict(extra);
+    if (ext) {
+      this.pendingClaims.delete(engineId);
+      return { ok: false, reason: ext };
+    }
+    if (!this.allowConcurrentSameAccount) {
+      const peerReason = this.peerClaimReason(engineId, accountKey);
+      if (peerReason) {
+        this.pendingClaims.delete(engineId);
+        return { ok: false, reason: peerReason };
+      }
+    } else {
+      const peerIntegrity = this.sharedPeerIntegrityReason(engineId, accountKey);
+      if (peerIntegrity) {
+        this.pendingClaims.delete(engineId);
+        return { ok: false, reason: peerIntegrity };
+      }
+    }
+    this.pendingClaims.delete(engineId);
+    this.activeClaims.set(engineId, { accountKey, token });
+    return { ok: true };
+  }
+
+  /** 释放 pending 或 active 占号锁（传入 token 时仅释放匹配代次的锁，防止旧协程误清已激活的新会话）。 */
+  releaseActivation(engineId: ApyxL205EngineId, token?: symbol): void {
+    const pending = this.pendingClaims.get(engineId);
+    if (pending && (token === undefined || pending.token === token)) {
+      this.pendingClaims.delete(engineId);
+    }
+    const active = this.activeClaims.get(engineId);
+    if (active && (token === undefined || active.token === token)) {
+      this.activeClaims.delete(engineId);
+    }
+  }
+
+  /** 同步查询指定 accountKey 上除自身外是否有其他已注册引擎共享同一 Binance 账户。 */
+  isSharedAccount(accountKey: string): boolean {
+    let count = 0;
+    for (const p of this.participants.values()) {
+      if (p.accountKey() === accountKey) count++;
+    }
+    return count > 1;
+  }
+
+  /** 按 Binance accountKey 串行化全部实盘对冲/平空/未知单查证操作；不同子账户互不阻塞。 */
+  enqueueHedge<T>(accountKey: string, engineId: ApyxL205EngineId, fn: () => Promise<T>): Promise<T> {
+    this.bumpAccountVersion(accountKey);
+    const prev = this.accountQueues.get(accountKey) ?? Promise.resolve();
+    const run = async (): Promise<T> => {
+      this.inFlightByAccount.set(accountKey, (this.inFlightByAccount.get(accountKey) ?? 0) + 1);
+      this.inFlightByEngine.set(engineId, (this.inFlightByEngine.get(engineId) ?? 0) + 1);
+      try {
+        return await fn();
+      } finally {
+        const nextAcc = Math.max(0, (this.inFlightByAccount.get(accountKey) ?? 1) - 1);
+        if (nextAcc === 0) this.inFlightByAccount.delete(accountKey);
+        else this.inFlightByAccount.set(accountKey, nextAcc);
+
+        const nextEng = Math.max(0, (this.inFlightByEngine.get(engineId) ?? 1) - 1);
+        if (nextEng === 0) this.inFlightByEngine.delete(engineId);
+        else this.inFlightByEngine.set(engineId, nextEng);
+
+        this.bumpAccountVersion(accountKey);
+      }
+    };
+    const next = prev.then(run, run);
+    const tail = next.catch(() => undefined);
+    this.accountQueues.set(accountKey, tail);
+    void tail.finally(() => {
+      if (this.accountQueues.get(accountKey) === tail) {
+        this.accountQueues.delete(accountKey);
+      }
+    });
+    return next;
+  }
+
+  private bumpAccountVersion(accountKey: string): void {
+    this.versionByAccount.set(accountKey, (this.versionByAccount.get(accountKey) ?? 0) + 1);
+  }
+
+  accountVersion(accountKey: string): number {
+    return this.versionByAccount.get(accountKey) ?? 0;
+  }
+
+  /** 统计同一 Binance 账户当前在途对冲任务数（聚合队列内 + 参与者本地自报）。 */
+  accountInFlightCount(accountKey: string, excludeEngineId?: ApyxL205EngineId): number {
+    let total = 0;
+    if (excludeEngineId === undefined) {
+      total = this.inFlightByAccount.get(accountKey) ?? 0;
+    } else {
+      const acc = this.inFlightByAccount.get(accountKey) ?? 0;
+      const self = this.inFlightByEngine.get(excludeEngineId) ?? 0;
+      total = Math.max(0, acc - self);
+    }
+    let participantSum = 0;
+    for (const [id, p] of this.participants) {
+      if (id === excludeEngineId) continue;
+      if (p.accountKey() === accountKey) {
+        participantSum += Math.max(0, p.readLedger(accountKey).inFlightCount);
+      }
+    }
+    return Math.max(total, participantSum);
+  }
+
+  async waitAccountIdle(accountKey: string, timeoutMs = 5_000): Promise<void> {
+    const tail = this.accountQueues.get(accountKey);
+    if (!tail) return;
+    await Promise.race([tail, defaultSleep(timeoutMs)]);
+  }
+
+  /** 对外（oil 开关、native-spread、aster-wick）统一出口：任一引擎降级、忙碌或持有占号锁即标记占用 STRCUSDT。 */
+  busySymbols(): ReadonlySet<string> {
+    if (this.degradedErrors.size > 0 || this.pendingClaims.size > 0 || this.activeClaims.size > 0) {
+      return new Set([APYX_HEDGE_SYMBOL]);
+    }
+    for (const p of this.participants.values()) {
+      if (p.isExternallyBusy()) return new Set([APYX_HEDGE_SYMBOL]);
+    }
+    return new Set();
+  }
+
+  /**
+   * 纯同步核验：对比 Binance AccountSnapshot 与该 accountKey 下所有已注册 Apyx 引擎的合并子账本。
+   * 严格保证：
+   * - remoteLong 必须为 0；
+   * - remoteShort === sum(ownNetShort)（除非 allowAdlForUnwind=true 且为 remoteShort < sum(ownNetShort) 的纯 ADL 减仓场景）；
+   * - 非归属 STRCUSDT 挂单零容忍。
+   */
+  evaluateAccountSnapshot(params: {
+    engineId: ApyxL205EngineId;
+    accountKey: string;
+    snapshot: AccountSnapshot;
+    extraExternal?: ApyxL205ExternalChecks;
+    /** 允许匹配本引擎自身或共享子账本登记的未结委托挂单（默认 false，要求 0 挂单）。 */
+    allowOwnUnsettledOrders?: boolean;
+    /** 仅允许下列本引擎客户订单号作为挂单（若传，则额外过滤本引擎未结委托）。 */
+    allowedSelfOrders?: readonly ApyxL205KnownOrder[];
+    /** 核验某笔未知单零影响时排除该笔自身 clientOrderId。 */
+    excludeClientOrderId?: string;
+    /** 是否要求其他兄弟引擎不得有未结委托（默认 true；发新对冲或零影响判定时严防并发漂移）。 */
+    blockOnPeerUnsettled?: boolean;
+    /** 是否要求其他兄弟引擎不得有 attention 异常仓（零影响判定时必须 true）。 */
+    blockOnPeerAttention?: boolean;
+    /** 仅减险 reduceOnly 平空时设为 true：发现 ADL（remoteShort < totalOwnNetShort）仍放行按 min(remoteShort, needClose) 结清。 */
+    allowAdlForUnwind?: boolean;
+    /** 若调用方未提前注册为 participant，可直接提供自身本地子账本作为兜底。 */
+    selfLedgerFallback?: ApyxL205ParticipantLedger;
+  }): ApyxL205AccountCheckResult {
+    const {
+      engineId,
+      accountKey,
+      snapshot,
+      extraExternal,
+      allowOwnUnsettledOrders = false,
+      allowedSelfOrders,
+      excludeClientOrderId,
+      blockOnPeerUnsettled = true,
+      blockOnPeerAttention = false,
+      allowAdlForUnwind = false,
+      selfLedgerFallback,
+    } = params;
+
+    const degraded = this.degradedReason(engineId);
+    if (degraded) {
+      return makeBlockedResult(accountKey, 'degraded', degraded, { accountSnapshot: snapshot });
+    }
+    const ext = this.checkExternalConflict(extraExternal);
+    if (ext) {
+      return makeBlockedResult(accountKey, 'external_conflict', ext, { accountSnapshot: snapshot });
+    }
+    if (!this.allowConcurrentSameAccount) {
+      const peerReason = this.peerClaimReason(engineId, accountKey);
+      if (peerReason) {
+        return makeBlockedResult(accountKey, 'exclusive_conflict', peerReason, { accountSnapshot: snapshot });
+      }
+    }
+
+    const byEngine: Partial<Record<ApyxL205EngineId, string>> = {};
+    let totalOwnNetShort = '0';
+    const knownOrders: ApyxL205KnownOrder[] = [];
+
+    const inspectedIds = new Set<ApyxL205EngineId>();
+    const inspectLedger = (id: ApyxL205EngineId, ledger: ApyxL205ParticipantLedger): ApyxL205AccountCheckResult | null => {
+      inspectedIds.add(id);
+      if (ledger.ledgerError) {
+        return makeBlockedResult(
+          accountKey,
+          'participant_issue',
+          `${ENGINE_LABELS[id]}本地账本异常：${ledger.ledgerError}`,
+          { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
+        );
+      }
+      if (ledger.hasUnknownBinding) {
+        return makeBlockedResult(
+          accountKey,
+          'participant_issue',
+          `${ENGINE_LABELS[id]}仍有原 Binance 账户不明的持仓或委托，无法核清净仓归属`,
+          { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
+        );
+      }
+      if (cmp(ledger.ownNetShort, '0') < 0) {
+        return makeBlockedResult(
+          accountKey,
+          'participant_issue',
+          `${ENGINE_LABELS[id]}本地 STRC 平空累计超过开空，须人工核对`,
+          { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
+        );
+      }
+      const isPeer = id !== engineId;
+      const filteredUnsettled = ledger.unsettledOrders.filter(o => o.clientOrderId !== excludeClientOrderId);
+      if (isPeer && blockOnPeerUnsettled && filteredUnsettled.length > 0) {
+        return makeBlockedResult(
+          accountKey,
+          'participant_issue',
+          `同账户${ENGINE_LABELS[id]}仍有 ${filteredUnsettled.length} 笔未核清 STRC 委托（${filteredUnsettled[0]!.clientOrderId}）`,
+          { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
+        );
+      }
+      if (isPeer && blockOnPeerAttention && ledger.hasAttention) {
+        return makeBlockedResult(
+          accountKey,
+          'participant_issue',
+          `同账户${ENGINE_LABELS[id]}存在待人工核对的 STRC 异常持仓，拒绝推定净仓未变动`,
+          { byEngine, totalOwnNetShort, accountSnapshot: snapshot },
+        );
+      }
+      byEngine[id] = ledger.ownNetShort;
+      totalOwnNetShort = add(totalOwnNetShort, ledger.ownNetShort);
+      if (allowOwnUnsettledOrders) {
+        if (!isPeer && allowedSelfOrders) {
+          for (const o of allowedSelfOrders) {
+            if (o.clientOrderId !== excludeClientOrderId) knownOrders.push(o);
+          }
+        } else {
+          for (const o of filteredUnsettled) knownOrders.push(o);
+        }
+      }
+      return null;
+    };
+
+    for (const [id, participant] of this.participants) {
+      // P2-1：全量检查所有已注册引擎在目标 accountKey 下的 SQLite 历史仓位/未结单/未知绑定（不因引擎切换子账户而漏检）
+      const fail = inspectLedger(id, participant.readLedger(accountKey));
+      if (fail) return fail;
+    }
+    if (!inspectedIds.has(engineId) && selfLedgerFallback) {
+      const fail = inspectLedger(engineId, selfLedgerFallback);
+      if (fail) return fail;
+    }
+
+    let remoteShort = '0';
+    let remoteLong = '0';
+    for (const row of snapshot.positions) {
+      if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
+      if (row.side === 'long') remoteLong = add(remoteLong, row.quantity);
+      if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
+    }
+
+    if (!isZero(remoteLong)) {
+      return makeBlockedResult(
+        accountKey,
+        'external_long',
+        `Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${remoteLong}`,
+        { byEngine, totalOwnNetShort, remoteShort, remoteLong, maxCloseableRemoteShort: remoteShort, accountSnapshot: snapshot },
+      );
+    }
+
+    const symOpenOrders = snapshot.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
+    const unattributedOpenOrders = symOpenOrders.filter(o => {
+      if (!allowOwnUnsettledOrders) return true;
+      return !knownOrders.some(k =>
+        o.clientOrderId === k.clientOrderId && (k.remoteId === null || k.remoteId === o.remoteId),
+      );
+    });
+    if (unattributedOpenOrders.length > 0) {
+      return makeBlockedResult(
+        accountKey,
+        'unattributed_orders',
+        `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，须人工核对`,
+        {
+          byEngine,
+          totalOwnNetShort,
+          remoteShort,
+          remoteLong,
+          maxCloseableRemoteShort: remoteShort,
+          unattributedOpenOrders,
+          accountSnapshot: snapshot,
+        },
+      );
+    }
+
+    const diff = cmp(remoteShort, totalOwnNetShort);
+    if (diff > 0) {
+      const excessShort = sub(remoteShort, totalOwnNetShort);
+      const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
+      return makeBlockedResult(
+        accountKey,
+        'external_short',
+        `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）超出 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）共 ${excessShort}`,
+        {
+          byEngine,
+          totalOwnNetShort,
+          remoteShort,
+          remoteLong,
+          excessShort,
+          maxCloseableRemoteShort: remoteShort,
+          accountSnapshot: snapshot,
+        },
+      );
+    }
+
+    if (diff < 0) {
+      const adlDeficit = sub(totalOwnNetShort, remoteShort);
+      const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
+      const reason = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）低于 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）少 ${adlDeficit}（疑似 ADL 减仓或外部平仓）`;
+      return {
+        status: allowAdlForUnwind ? 'ok' : 'blocked',
+        driftKind: 'adl_deficit',
+        reason,
+        accountKey,
+        byEngine,
+        totalOwnNetShort,
+        remoteShort,
+        remoteLong,
+        adlDeficit,
+        excessShort: '0',
+        maxCloseableRemoteShort: remoteShort,
+        unattributedOpenOrders: [],
+        accountSnapshot: snapshot,
+      };
+    }
+
+    return {
+      status: 'ok',
+      driftKind: 'none',
+      reason: null,
+      accountKey,
+      byEngine,
+      totalOwnNetShort,
+      remoteShort,
+      remoteLong,
+      adlDeficit: '0',
+      excessShort: '0',
+      maxCloseableRemoteShort: remoteShort,
+      unattributedOpenOrders: [],
+      accountSnapshot: snapshot,
+    };
+  }
+
+  /**
+   * 端到端异步核验：强制调用 binance.account() 并校验真实 UID，结合共享子账本与在途并发保护得出结论。
+   * - queued=true：进入 accountKey 串行队列后再读取并核验（用于 start/tryAutoResume/强刷核对）；
+   * - insideHedgeQueue=true：调用方已在 enqueueHedge 内部（如 hedger.verifyBeforeSend），直接执行不自锁；
+   * - 两者皆 false（后台周期轮询）：若同账户任一引擎在途，返回 status='busy_inflight'，严禁调用方清错！
+   */
+  async verifyAccount(params: {
+    engineId: ApyxL205EngineId;
+    binance: VenueConnector;
+    binding: AccountBinding;
+    signal: AbortSignal;
+    queued?: boolean;
+    insideHedgeQueue?: boolean;
+    extraExternal?: ApyxL205ExternalChecks;
+    allowOwnUnsettledOrders?: boolean;
+    allowedSelfOrders?: readonly ApyxL205KnownOrder[];
+    excludeClientOrderId?: string;
+    blockOnPeerUnsettled?: boolean;
+    blockOnPeerAttention?: boolean;
+    allowAdlForUnwind?: boolean;
+    selfLedgerFallback?: ApyxL205ParticipantLedger;
+  }): Promise<ApyxL205AccountCheckResult> {
+    const key = hedgeAccountKey(params.binding);
+    if (!key) {
+      return makeBlockedResult('invalid', 'participant_issue', 'Binance 执行账户绑定无效');
+    }
+
+    const degraded = this.degradedReason(params.engineId);
+    if (degraded) return makeBlockedResult(key, 'degraded', degraded);
+    const ext = this.checkExternalConflict(params.extraExternal);
+    if (ext) return makeBlockedResult(key, 'external_conflict', ext);
+    if (!this.allowConcurrentSameAccount) {
+      const peerReason = this.peerClaimReason(params.engineId, key);
+      if (peerReason) return makeBlockedResult(key, 'exclusive_conflict', peerReason);
+    }
+
+    const runCheck = async (serialized: boolean): Promise<ApyxL205AccountCheckResult> => {
+      if (params.signal.aborted) {
+        return makeBlockedResult(key, 'participant_issue', 'L205 隔离核验读取失败（请求已中止）');
+      }
+      const inFlightBefore = !serialized && this.accountInFlightCount(key) > 0;
+      const verBefore = this.accountVersion(key);
+      let snapshot: AccountSnapshot;
+      try {
+        snapshot = await params.binance.account(params.binding, [APYX_HEDGE_SYMBOL], { signal: params.signal });
+        if (snapshot.venue !== 'binance' || snapshot.accountId !== params.binding.accountId) {
+          return makeBlockedResult(key, 'participant_issue', 'Binance 返回的真实账户与原绑定不一致');
+        }
+      } catch (error) {
+        return makeBlockedResult(
+          key,
+          'participant_issue',
+          `L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`,
+        );
+      }
+      // 即使存在同账户在途对冲，也绝不放过外部 STRC 多头（零容忍外部反向仓位）
+      let remoteLongNow = '0';
+      for (const row of snapshot.positions) {
+        if (row.symbol.toUpperCase() === APYX_HEDGE_SYMBOL && row.side === 'long') {
+          remoteLongNow = add(remoteLongNow, row.quantity);
+        }
+      }
+      if (!isZero(remoteLongNow)) {
+        return makeBlockedResult(
+          key,
+          'external_long',
+          `Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${remoteLongNow}`,
+          { remoteLong: remoteLongNow, accountSnapshot: snapshot },
+        );
+      }
+      // 非串行后台轮询期间若有引擎正在对冲，放弃空仓净额比对返回 busy_inflight（防瞬态假漂移，且严禁清错）
+      if (inFlightBefore || (!serialized && (this.accountVersion(key) !== verBefore || this.accountInFlightCount(key) > 0))) {
+        return {
+          status: 'busy_inflight',
+          driftKind: 'none',
+          reason: null,
+          accountKey: key,
+          byEngine: {},
+          totalOwnNetShort: '0',
+          remoteShort: '0',
+          remoteLong: '0',
+          adlDeficit: '0',
+          excessShort: '0',
+          maxCloseableRemoteShort: '0',
+          unattributedOpenOrders: [],
+          accountSnapshot: snapshot,
+        };
+      }
+      return this.evaluateAccountSnapshot({
+        engineId: params.engineId,
+        accountKey: key,
+        snapshot,
+        extraExternal: params.extraExternal,
+        allowOwnUnsettledOrders: params.allowOwnUnsettledOrders,
+        allowedSelfOrders: params.allowedSelfOrders,
+        excludeClientOrderId: params.excludeClientOrderId,
+        blockOnPeerUnsettled: params.blockOnPeerUnsettled,
+        blockOnPeerAttention: params.blockOnPeerAttention,
+        allowAdlForUnwind: params.allowAdlForUnwind,
+        selfLedgerFallback: params.selfLedgerFallback,
+      });
+    };
+
+    if (params.insideHedgeQueue) {
+      return runCheck(true);
+    }
+    if (params.queued) {
+      return this.enqueueHedge(key, params.engineId, () => runCheck(true));
+    }
+    return runCheck(false);
+  }
+}
+
+export function createApyxL205Coordinator(options: ApyxL205CoordinatorOptions = {}): ApyxL205Coordinator {
+  return new ApyxL205Coordinator(options);
+}

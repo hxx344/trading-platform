@@ -8,7 +8,7 @@ import { APYX_MAX_TIERS, type ApyxExecMode } from '../../src/apyx/exec-types.ts'
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { boundVaultFundingBlocker, readVaultBinding } from './apyx-vault-binding.ts';
+import { boundVaultFundingBlocker, readVaultBinding, subscribeVaultBinding, type VaultBinding } from './apyx-vault-binding.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { fmtDateTime, fmtRatio, fmtSignedPct, fmtUsdPrice } from './apyx-form.ts';
 import {
@@ -40,9 +40,9 @@ export interface ApyxTradeTabProps {
   onExpired: () => void;
 }
 
-function browserStartBlocker(state: ApyxExecStateView, liveError: string | null): string | null {
+function browserStartBlocker(state: ApyxExecStateView, liveError: string | null, binding: VaultBinding | null): string | null {
   return liveStartBlocker(state, liveError)
-    ?? (state.wallet.mode === 'vault' ? boundVaultFundingBlocker(state.wallet, readVaultBinding()) : null);
+    ?? (state.wallet.mode === 'vault' ? boundVaultFundingBlocker(state.wallet, binding) : null);
 }
 
 export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired }: ApyxTradeTabProps) {
@@ -51,6 +51,10 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
   stateRef.current = state;
   const liveErrorRef = useRef(liveError);
   liveErrorRef.current = liveError;
+  const [vaultBinding, setVaultBinding] = useState<VaultBinding | null>(readVaultBinding);
+  const vaultBindingRef = useRef(vaultBinding);
+  vaultBindingRef.current = vaultBinding;
+  useEffect(() => subscribeVaultBinding(setVaultBinding), []);
 
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -93,7 +97,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     if (busyRef.current) return;
     if (mode === 'live') {
       const snap = stateRef.current;
-      const blocker = browserStartBlocker(snap, liveErrorRef.current);
+      const blocker = browserStartBlocker(snap, liveErrorRef.current, vaultBindingRef.current);
       if (blocker) {
         setNotice({ tone: 'warning', text: blocker });
         return;
@@ -120,7 +124,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       });
       if (!ok || !dialog.isAlive() || busyRef.current) return;
       const cur = stateRef.current;
-      const afterBlocker = browserStartBlocker(cur, liveErrorRef.current);
+      const afterBlocker = browserStartBlocker(cur, liveErrorRef.current, vaultBindingRef.current);
       if (afterBlocker) {
         setNotice({ tone: 'warning', text: `确认期间实盘条件已变化：${afterBlocker}` });
         return;
@@ -627,7 +631,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
-  const clientBlocker = browserStartBlocker(state, liveError);
+  const clientBlocker = browserStartBlocker(state, liveError, vaultBinding);
   const effectiveBlockers = state.liveBlockers.length > 0
     ? state.liveBlockers
     : (clientBlocker && !liveError ? [clientBlocker] : []);

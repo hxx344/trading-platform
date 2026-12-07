@@ -30,12 +30,15 @@ import {
   computeBuyLadderBudget,
   COW_ROLLOVER_CANCEL_REASON,
   FINALIZING_TAIL_POLL_INTERVAL_MS,
+  isFinalizingRolloverTail,
   MAX_FINALIZING_TAIL_AGE_SEC,
 } from '../src/apyx/exec-engine.ts';
 import { ApyxExecStore, cowProofKey } from '../src/apyx/exec-store.ts';
 import { restoreCowProof } from '../src/apyx/cow-finality.ts';
 import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
 import { computeConservativeAnchor, computeExitSellPricing, DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
+import { ApyxStrcHedger } from '../src/apyx/hedger.ts';
+import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
 import type { ApyxSnapshotView } from '../src/apyx/model.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
@@ -48,6 +51,7 @@ import {
   encodeApproveRelayerCall,
   encodeCancelOwnershipTransferCall,
   encodeGetStateCall,
+  encodeInvalidateOrdersCall,
   encodeIsValidSignatureCall,
   encodeSetGuardConfigCall,
   encodeSetOperatorCall,
@@ -141,8 +145,12 @@ function makeSnapshot(overrides: {
       cappedCrUpdatedAt: overrides.cappedCrOffHours ? t - 3 * 3_600_000 : t - 60_000,
       cappedCrOffHours: overrides.cappedCrOffHours ?? false,
       cappedCrAtCap: cappedCr >= 0.9999,
-      strcOracleUsd, strcOracleUpdatedAt: t - 60_000,
-      strcRefUsd: strcOracleUsd, strcRefAt: t - 60_000, strcRefSource: 'chainlink', strcVsRefPct: null,
+      strcOracleUsd,
+      strcOracleUpdatedAt: overrides.cappedCrOffHours ? t - 3 * 3_600_000 : t - 60_000,
+      strcRefUsd: strcOracleUsd,
+      strcRefAt: overrides.cappedCrOffHours ? t - 3 * 3_600_000 : t - 60_000,
+      strcRefSource: 'chainlink',
+      strcVsRefPct: null,
       apyOfficialNavUsd: cappedCr * 1.45,
       estimatedLiveCr: strcMark !== null ? cappedCr * (1 + 0.8 * (strcMark - strcOracleUsd) / strcOracleUsd) : null,
       estimatedLiveBeta: 0.8,
@@ -2892,7 +2900,7 @@ test('R3 故障路径 D/E/F/G：停机禁盲卖、L205 空仓归零检测、stat
     await assert.rejects(() => engine.start({
       requestId: 'l205-zero-check', mode: 'live', expectedRevision: 1,
       confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
-    }, 's1'), /空仓（0）与本模块账本（4）不一致/);
+    }, 's1'), /空仓（0）(?:与本模块账本|低于 Apyx 合并账本)（4/);
 
     // 刷新一次监控快照使 RPC 就绪，同步远端空仓后启动实盘挂单
     await svc.views.refresh();
@@ -2992,12 +3000,13 @@ test('R3 故障路径 H：CoW 连续 3 次挂单失败触发熔断不死锁、Co
       requestId: 'dl-start-1', mode: 'live', expectedRevision: 1,
       confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
     }, 's1');
-    // 若存在 submitWork -> triggerHalt 自等待死锁，此处会永久挂起
+    // 若存在 submitWork -> 撤单自等待死锁，此处会永久挂起；且 CoW 连续 3 次 5xx 仅冻结新买单，绝不 halt 阻塞退出卖单与残余平空
     await eng1.tick();
-    assert.equal(eng1.stateView().status, 'halted');
-    assert.match(eng1.stateView().haltReason ?? '', /CoW 挂单连续异常 3 次/);
-    assert.ok(alerts.some(t => t.includes('熔断停机') && t.includes('CoW 挂单连续异常')));
-    assert.ok(fakeCow1.canceledBatches.length >= 1, '连续失败停机后须尝试撤销已落盘的 unknown 买单');
+    assert.equal(eng1.stateView().status, 'running');
+    assert.equal(eng1.stateView().haltReason, null);
+    assert.match(eng1.stateView().blockReason ?? '', /CoW 挂单连续异常 3 次/);
+    assert.ok(alerts.some(t => t.includes('买单暂冻结') && t.includes('CoW 挂单连续异常')));
+    assert.ok(fakeCow1.canceledBatches.length >= 1, '连续失败冻结买单后须尝试撤销已落盘的 unknown 买单');
     await eng1.emergencyCancel({ requestId: 'dl-emg-after' }, 's1');
   } finally {
     await eng1.drain();
@@ -3255,15 +3264,17 @@ async function createVmVaultWorld(options: {
     try {
       if (paused || operator === ZERO_ADDR) return false;
       const cleanDigest = orderDigest.toLowerCase();
-      const [orderTuple, epochRaw, opSig] = abiCoder.decode(
-        ['(address,address,address,uint256,uint256,uint32,bytes32,uint256,bytes32,bool,bytes32,bytes32)', 'uint256', 'bytes'],
+      const [orderTuple, epochRaw, validFromRaw, opSig] = abiCoder.decode(
+        ['(address,address,address,uint256,uint256,uint32,bytes32,uint256,bytes32,bool,bytes32,bytes32)', 'uint256', 'uint32', 'bytes'],
         sigHex,
       ) as unknown as [
         readonly [string, string, string, bigint, bigint, bigint, string, bigint, string, boolean, string, string],
         bigint,
+        bigint,
         string,
       ];
       if (epochRaw !== orderEpoch) return false;
+      const validFrom = Number(validFromRaw);
       const sellToken = orderTuple[0].toLowerCase();
       const buyToken = orderTuple[1].toLowerCase();
       const receiver = orderTuple[2].toLowerCase();
@@ -3286,7 +3297,12 @@ async function createVmVaultWorld(options: {
       const isSell = sellToken === APYX_CONTRACTS.apxUsd.toLowerCase() && buyToken === APYX_CONTRACTS.usdc.toLowerCase();
       if (!isBuy && !isSell) return false;
       if (isSell && !guard.allowSellOrders) return false;
-      if (BigInt(validTo) <= blockTimestamp || BigInt(validTo) > blockTimestamp + BigInt(guard.maxOrderDuration)) {
+      if (BigInt(validTo) <= blockTimestamp) return false;
+      if (validFrom > 0) {
+        if (blockTimestamp < BigInt(validFrom) || BigInt(validTo) > BigInt(validFrom) + BigInt(guard.maxOrderDuration)) {
+          return false;
+        }
+      } else if (BigInt(validTo) > blockTimestamp + BigInt(guard.maxOrderDuration)) {
         return false;
       }
 
@@ -3313,6 +3329,8 @@ async function createVmVaultWorld(options: {
         epochRaw,
         domainName,
         domainVersion,
+        1n,
+        validFrom,
       ));
       const recovered = recoverAddress(approvalDigest, opSig).toLowerCase();
       return recovered === operator;
@@ -3374,12 +3392,18 @@ async function createVmVaultWorld(options: {
       if (sender !== owner) return { ok: false, fn: parsed.name, gasUsed: 30_000n };
       const cfg = parsed.args[0] as readonly [bigint, bigint, bigint, boolean];
       if (commit) {
-        guard = {
+        const nextGuard = {
           maxBuyPrice: BigInt(cfg[0]),
           minSellPrice: BigInt(cfg[1]),
           maxOrderDuration: Number(cfg[2]),
           allowSellOrders: Boolean(cfg[3]),
         };
+        const changed = nextGuard.maxBuyPrice !== guard.maxBuyPrice
+          || nextGuard.minSellPrice !== guard.minSellPrice
+          || nextGuard.maxOrderDuration !== guard.maxOrderDuration
+          || nextGuard.allowSellOrders !== guard.allowSellOrders;
+        guard = nextGuard;
+        if (changed) orderEpoch += 1n;
       }
       return { ok: true, fn: 'setGuardConfig', gasUsed: 55_000n };
     }
@@ -4381,7 +4405,11 @@ test('Vault 冷热分权实盘全生命周期（真实 @ethereumjs/vm 合约）�
     await world.updateOracleCr(97_500_000n, nowSec);
     snap = makeSnapshot({ now, cappedCr: 0.975, cappedCrRoundId: '103', strcMark: 100, strcOracleUsd: 100 });
     await engine.tick();
-    assert.equal(world.broadcastVaultCalls.length, 1);
+    assert.equal(
+      world.broadcastVaultCalls.length,
+      1,
+      `expected bumpOrderEpoch broadcast, got status=${engine.stateView().status} halt=${engine.stateView().haltReason} block=${engine.stateView().blockReason} orders=${engine.stateView().activeOrders.map(o => `${o.status}:${o.error}`).join('|')}`,
+    );
     assert.equal(world.broadcastVaultCalls[0]!.fn, 'invalidateOrders');
     assert.equal(engine.stateView().wallet.pendingVaultTxs.length, 1);
     assert.equal(engine.stateView().activeOrders.length, 6);
@@ -9932,4 +9960,1693 @@ test('R3 集成修复回归：升级库 apyx_unlocated_deploys 解封、insertVa
     }, { vaultAddress: rotWorld.vaultAddress, operatorAddress: OP_ADDR }),
     /1–50/,
   );
+});
+
+test('红线 #1 & P1-10：Vault 35–80bps 温和下移走短 validTo=120s 零 Gas 接力，>=80bps 才链上作废，高 Gas 自动回退 O(1) bumpOrderEpoch', async () => {
+  const OP_PK = '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const OWNER_ADDR = new Wallet('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').address.toLowerCase();
+  let now = 1_800_000_000_000;
+  let nowSec = Math.floor(now / 1000);
+  const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, nowSec });
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-redline1-'));
+  const cow = makeFakeCow();
+  const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.10', shortQty: '0' });
+  let snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '100', strcMark: 100, strcOracleUsd: 100 });
+  let highGasInvalidate = false;
+  const wrappedRpc: RpcClient = {
+    request: (m, p) => world.rpc.request(m, p),
+    async batch(calls) {
+      const res = await world.rpc.batch(calls);
+      if (!highGasInvalidate) return res;
+      // 模拟极高 baseFee（120 gwei）与多单 invalidateOrders 估算高 Gas，令 invalidateOrders 命中 fee_too_high 而 bumpOrderEpoch（45k gas）顺利通过
+      return calls.map((c, idx) => {
+        if (c.method === 'eth_getBlockByNumber' && c.params[0] === 'latest' && res[idx]?.ok) {
+          return { ok: true as const, result: { ...(res[idx]!.result as Record<string, unknown>), baseFeePerGas: toQuantity(200_000_000_000n) } };
+        }
+        if (c.method === 'eth_estimateGas' && res[idx]?.ok) {
+          const txObj = c.params[0] as { data?: string };
+          const isInvalidate = txObj?.data?.toLowerCase().startsWith(encodeInvalidateOrdersCall(['0x' + '11'.repeat(32) + world.vaultAddress.slice(2) + '67000000']).slice(0, 10));
+          return { ok: true as const, result: toQuantity(isInvalidate ? 260_000n : 45_000n) };
+        }
+        return res[idx]!;
+      });
+    },
+  };
+  const engine = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => wrappedRpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engine.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+    await engine.saveConfig({
+      requestId: 'rl1-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 240, refreshLeadSec: 30, repriceThresholdBps: 35 },
+    }, 's1');
+    await engine.recoverOnBoot(new AbortController().signal);
+    await engine.start({
+      requestId: 'rl1-start', mode: 'live', expectedRevision: 2,
+      confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    // 1) 初始按 240s TTL 挂出 3 档买单
+    await engine.tick();
+    assert.equal(cow.postCalls, 3);
+    const gen1 = engine.stateView().activeOrders;
+    assert.equal(gen1[0]!.validTo - nowSec, 240);
+
+    // 2) 锚价温和下移 50 bps（0.99 -> 0.98505，落在 35–80 bps 区间）：红线 #1 严禁发链上 invalidateOrders！
+    now += 30_000;
+    nowSec = Math.floor(now / 1000);
+    await world.updateOracleCr(98_505_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.98505, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+    await engine.tick();
+    assert.equal(world.broadcastVaultCalls.length, 0, '35–80 bps 温和下移绝不发链上 invalidateOrders');
+
+    // 3) 进入临期接力窗（validTo - 20s）：0 Gas 挂出的接力新单自动缩短为短 validTo=120s！
+    now = (gen1[0]!.validTo - 20) * 1000;
+    nowSec = Math.floor(now / 1000);
+    await world.updateOracleCr(98_505_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.98505, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+    await engine.tick();
+    assert.equal(world.broadcastVaultCalls.length, 0);
+    const gen2 = engine.stateView().activeOrders.filter(o => o.validTo > gen1[0]!.validTo);
+    assert.equal(gen2.length, 3);
+    assert.equal(gen2[0]!.validTo - nowSec, 120, '温和下移接力新单必须采用短 validTo=120s 自然到期接力');
+
+    // 4) 锚价急跌 >= 80 bps（0.985 -> 0.974，跌 112 bps）且主网高 Gas 导致 invalidateOrders 超 0.05 ETH 上限 -> 自动回退 O(1) bumpOrderEpoch()！
+    highGasInvalidate = true;
+    await world.setOperatorEthWei(2n * 10n ** 18n);
+    now += 10_000;
+    nowSec = Math.floor(now / 1000);
+    await world.updateOracleCr(97_400_000n, nowSec);
+    snap = makeSnapshot({ now, cappedCr: 0.974, cappedCrRoundId: '102', strcMark: 100, strcOracleUsd: 100 });
+    await engine.tick();
+    assert.equal(
+      world.broadcastVaultCalls.length,
+      1,
+      `expected bumpOrderEpoch broadcast, got status=${engine.stateView().status} halt=${engine.stateView().haltReason} block=${engine.stateView().blockReason} orders=${engine.stateView().activeOrders.map(o => `${o.status}:${o.error}`).join('|')}`,
+    );
+    assert.equal(world.broadcastVaultCalls[0]!.fn, 'bumpOrderEpoch', '高 Gas invalidateOrders 超限时须自动回退省 8x Gas 的 bumpOrderEpoch()');
+    assert.ok(engine.stateView().activeOrders.every(o => o.status === 'canceling' && o.cancelRequestedAt !== null));
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('红线 #2 四前提回归：CoW 2 确认快轨预对冲（L212 先落盘、槽位不早释、finalized 按 UID 精确去重不双对冲、>2 块重组自动 reduceOnly 平清并停机）', async () => {
+  // ---- A) 2 确认快轨预对冲 -> 槽位保留 -> finalized 到达精确去重不双倍对冲 ----
+  const dirA = mkdtempSync(join(tmpdir(), 'apyx-redline2-ok-'));
+  let now = 1_800_000_000_000;
+  let latestHeight = 25_000_002;
+  let finalizedHeight = 24_999_990;
+  let tradeBlockNum = 25_000_000;
+  let canonicalTradeHash = fakeBlockHash(tradeBlockNum);
+  let finalizedFilled = false;
+  let persistedBeforeBinance = false;
+  const cowA = makeFakeCow();
+  const bnStateA = { now: () => now, bid: '100', ask: '100.10', shortQty: '0' };
+  const bnA = makeFakeBinance(bnStateA);
+  const tradesA: ReturnType<typeof tradeLog>[] = [];
+  const filledMapA = new Map<string, bigint>();
+  const coder = AbiCoder.defaultAbiCoder();
+  let engineA!: ApyxExecEngine;
+
+  const provRpcA: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        const tag = params[0];
+        const h = tag === 'latest' ? latestHeight : tag === 'finalized' ? finalizedHeight : Number(tag);
+        return {
+          number: toQuantity(h),
+          timestamp: toQuantity(Math.floor(now / 1000) - (latestHeight - h) * 12),
+          baseFeePerGas: '0x3b9aca00',
+          hash: h === tradeBlockNum ? canonicalTradeHash : fakeBlockHash(h),
+          parentHash: fakeBlockHash(Math.max(0, h - 1)),
+        };
+      }
+      if (method === 'eth_getLogs') {
+        const filter = params[0] as { fromBlock?: string; toBlock?: string; blockHash?: string };
+        return logsForBlock(tradesA, filter);
+      }
+      if (method === 'eth_call') {
+        const callObj = params[0] as { to: string; data: string };
+        const blockRef = params[1] as { blockHash?: string } | string;
+        if (callObj.to.toLowerCase() === '0x0000f90827f1c53a10cb7a02335b175320002935') {
+          const target = Number(BigInt(callObj.data));
+          return target === tradeBlockNum ? canonicalTradeHash : fakeBlockHash(target);
+        }
+        if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+          const refHash = typeof blockRef === 'object' ? blockRef?.blockHash?.toLowerCase() : null;
+          const isFinalizedRef = refHash === fakeBlockHash(finalizedHeight).toLowerCase();
+          if (isFinalizedRef && !finalizedFilled) return coder.encode(['uint256'], [0n]);
+          for (const [uid, amt] of filledMapA) {
+            if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) {
+              return coder.encode(['uint256'], [amt]);
+            }
+          }
+          return coder.encode(['uint256'], [0n]);
+        }
+        return makeFakeRpc({ now: undefined, blockTime: () => Math.floor(now / 1000) } as Parameters<typeof makeFakeRpc>[0]).request(method, params);
+      }
+      return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+    },
+    async batch(calls) {
+      const out: RpcOutcome[] = [];
+      for (const c of calls) {
+        out.push({ ok: true, result: await this.request(c.method, c.params) });
+      }
+      return out;
+    },
+  };
+
+  const wrappedBnA: VenueConnector = {
+    ...bnA.connector,
+    async place(binding, req, opts) {
+      // 前提 (a)：验证发 Binance 空单瞬间 SQLite 已经事务落盘 provisional_hedging！
+      const orders = engineA.store.listTrackingCowOrders('live');
+      const pos = engineA.store.listActivePositions('live')[0];
+      if (orders.some(o => o.provisionalState === 'provisional_hedging') && pos?.status === 'provisional_hedging') {
+        persistedBeforeBinance = true;
+      }
+      return bnA.connector.place(binding, req, opts);
+    },
+  };
+
+  engineA = new ApyxExecEngine({
+    dataDir: dirA,
+    getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100 }),
+    binance: wrappedBnA,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cowA.client,
+    createRpcClient: () => provRpcA,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engineA.setupWallet({ privateKey: TEST_PK });
+    await engineA.start({
+      requestId: 'rl2-start-a', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engineA.tick();
+    assert.equal(cowA.postCalls, 3);
+    const buyOrder = engineA.stateView().activeOrders.find(o => o.tierIndex === 0)!;
+    const remoteBuy = cowA.orders.get(buyOrder.orderUid)!;
+    fillCowReport(remoteBuy);
+    filledMapA.set(buyOrder.orderUid, BigInt(buyOrder.sellAmountRaw));
+    tradesA.push(tradeLog(remoteBuy, toQuantity(tradeBlockNum), canonicalTradeHash));
+
+    // finalized 仍滞后在 24_999_990，但 latest=25_000_002（已达 2 确认）-> 触发快轨预对冲！
+    now += 5_000;
+    await engineA.tick();
+    assert.equal(persistedBeforeBinance, true, '红线 #2 (a)：发 Binance 空单前必须先事务落盘 provisional_hedging');
+    assert.equal(bnA.placed.length, 1, '2 确认快轨应立即完成首次 STRC 预对冲');
+    const provOrder = engineA.store.getCowOrder(buyOrder.orderUid)!;
+    assert.equal(provOrder.provisionalState, 'provisional_hedged');
+    assert.notEqual(provOrder.status, 'filled', '红线 #2 (b)：未 finalized 前买单绝不转 filled 释放预算槽位');
+    const provPos = engineA.store.listActivePositions('live')[0]!;
+    assert.equal(provPos.status, 'provisional_hedged');
+
+    // finalized 追上并证明 Trade -> 按 orderUid 精确去重终结，绝不双倍对冲！
+    finalizedHeight = 25_000_002;
+    finalizedFilled = true;
+    now += 5_000;
+    await engineA.tick();
+    assert.equal(bnA.placed.length, 1, '红线 #2 (c)：finalized 到达按 UID 精确去重，绝不双倍对冲');
+    assert.equal(engineA.store.getCowOrder(buyOrder.orderUid)?.status, 'filled');
+    assert.equal(engineA.store.getCowOrder(buyOrder.orderUid)?.provisionalState, 'finalized');
+    assert.equal(engineA.store.getPosition(provPos.id)?.status, 'hedged');
+  } finally {
+    await engineA.drain();
+    rmSync(dirA, { recursive: true, force: true });
+  }
+
+  // ---- B) 前提 (d)：>2 块深重组否定先前 2 确认预对冲成交 -> 自动 reduceOnly 平清预对冲空单、标 attention 并停机告警 ----
+  const dirB = mkdtempSync(join(tmpdir(), 'apyx-redline2-reorg-'));
+  now = 1_800_000_000_000;
+  latestHeight = 25_000_002;
+  finalizedHeight = 24_999_990;
+  tradeBlockNum = 25_000_000;
+  canonicalTradeHash = fakeBlockHash(tradeBlockNum);
+  const cowB = makeFakeCow();
+  const bnStateB = { now: () => now, bid: '100', ask: '100.10', shortQty: '0' };
+  const bnB = makeFakeBinance(bnStateB);
+  const tradesB: ReturnType<typeof tradeLog>[] = [];
+  const filledMapB = new Map<string, bigint>();
+  const alertsB: string[] = [];
+
+  const provRpcB: RpcClient = {
+    async request(method, params) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        const tag = params[0];
+        const h = tag === 'latest' ? latestHeight : tag === 'finalized' ? finalizedHeight : Number(tag);
+        return {
+          number: toQuantity(h),
+          timestamp: toQuantity(Math.floor(now / 1000) - (latestHeight - h) * 12),
+          baseFeePerGas: '0x3b9aca00',
+          hash: h === tradeBlockNum ? canonicalTradeHash : fakeBlockHash(h),
+          parentHash: fakeBlockHash(Math.max(0, h - 1)),
+        };
+      }
+      if (method === 'eth_getLogs') return logsForBlock(tradesB, params[0] as Parameters<typeof logsForBlock>[1]);
+      if (method === 'eth_call') {
+        const callObj = params[0] as { to: string; data: string };
+        const blockRef = params[1] as { blockHash?: string } | string;
+        if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+          const refHash = typeof blockRef === 'object' ? blockRef?.blockHash?.toLowerCase() : null;
+          if (refHash === fakeBlockHash(finalizedHeight).toLowerCase()) return coder.encode(['uint256'], [0n]);
+          for (const [uid, amt] of filledMapB) {
+            if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) return coder.encode(['uint256'], [amt]);
+          }
+          return coder.encode(['uint256'], [0n]);
+        }
+        return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+      }
+      return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+    },
+    async batch(calls) {
+      const out: RpcOutcome[] = [];
+      for (const c of calls) out.push({ ok: true, result: await this.request(c.method, c.params) });
+      return out;
+    },
+  };
+  const engineB = new ApyxExecEngine({
+    dataDir: dirB,
+    getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, strcMark: 100, strcOracleUsd: 100 }),
+    binance: bnB.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cowB.client,
+    createRpcClient: () => provRpcB,
+    now: () => now,
+    sleep: async () => {},
+    onAlert: (_c, text) => alertsB.push(text),
+    log: () => {},
+  });
+  try {
+    await engineB.setupWallet({ privateKey: TEST_PK });
+    await engineB.start({
+      requestId: 'rl2-start-b', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await engineB.tick();
+    const buyOrder = engineB.stateView().activeOrders.find(o => o.tierIndex === 0)!;
+    const remoteBuy = cowB.orders.get(buyOrder.orderUid)!;
+    fillCowReport(remoteBuy);
+    filledMapB.set(buyOrder.orderUid, BigInt(buyOrder.sellAmountRaw));
+    tradesB.push(tradeLog(remoteBuy, toQuantity(tradeBlockNum), canonicalTradeHash));
+
+    now += 5_000;
+    await engineB.tick();
+    assert.equal(bnB.placed.length, 1);
+    assert.equal(bnB.placed[0]!.side, 'sell');
+    const posId = engineB.store.listActivePositions('live')[0]!.id;
+
+    // (b1) 兄弟块重组：原块 #25_000_000 哈希被替换，但交易被重打包进 #25_000_001（>=2 确认）且 latest filledAmount 仍等于 sellAmount -> 必须刷新块高并保留对冲，绝不误平！
+    canonicalTradeHash = '0x' + 'cc'.repeat(32);
+    const reincludedBlock = tradeBlockNum + 1;
+    latestHeight = reincludedBlock + 2;
+    tradesB.length = 0;
+    tradesB.push(tradeLog(remoteBuy, toQuantity(reincludedBlock), fakeBlockHash(reincludedBlock)));
+    now += 5_000;
+    await engineB.tick();
+    assert.equal(bnB.placed.length, 1, 'P1-3：兄弟块重组交易重入规范链时严禁误平有效 STRC 对冲空单');
+    assert.equal(engineB.store.getCowOrder(buyOrder.orderUid)?.provisionalBlockNumber, reincludedBlock);
+    assert.equal(engineB.store.getCowOrder(buyOrder.orderUid)?.provisionalState, 'provisional_hedged');
+    assert.equal(engineB.stateView().status, 'running');
+
+    // (b2) 真正 >2 块深重组否定：规范块哈希被替换且最新链上 filledAmount 归零、订单被 CoW 回滚为 open -> 必须自动 reduceOnly 平清并停机！
+    tradeBlockNum = reincludedBlock;
+    canonicalTradeHash = '0x' + 'dd'.repeat(32);
+    filledMapB.delete(buyOrder.orderUid);
+    tradesB.length = 0;
+    remoteBuy.status = 'open';
+    remoteBuy.executedSellAmount = '0';
+    remoteBuy.executedBuyAmount = '0';
+    remoteBuy.executedSellAmountBeforeFees = '0';
+    const cancelsBeforeReorg = cowB.canceledBatches.length;
+    now += 5_000;
+    await engineB.tick();
+
+    assert.equal(bnB.placed.length, 2, '红线 #2 (d)：深重组否定预确认成交后必须自动 reduceOnly 平清预对冲空单');
+    assert.equal(bnB.placed[1]!.side, 'buy');
+    assert.equal(bnB.placed[1]!.reduceOnly, true);
+    const revertedOrder = engineB.store.getCowOrder(buyOrder.orderUid)!;
+    assert.equal(revertedOrder.provisionalState, 'reorg_reverted');
+    assert.equal(revertedOrder.status, 'canceling', '#68 P1：未过期买单遭深重组否定后，triggerHalt -> cancelAllActiveBuyOrders 必须立即撤销该活买单并标 canceling');
+    assert.ok(revertedOrder.cancelRequestedAt !== null, '#68 P1：已发出的 reorg_reverted 买单撤单必须写入 cancelRequestedAt');
+    assert.ok(
+      cowB.canceledBatches.slice(cancelsBeforeReorg).flat().includes(buyOrder.orderUid),
+      '#68 P1：未过期 reorg_reverted 买单必须进入 CoW 撤单批次，防止 Solver 在平空后二次撮合造成裸多',
+    );
+    assert.equal(engineB.store.getPosition(posId)?.status, 'attention');
+    assert.equal(engineB.stateView().status, 'halted');
+    assert.ok(alertsB.some(a => a.includes('深重组')));
+  } finally {
+    await engineB.drain();
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('P1-8/P1-13/S5/P2 回归：中止信号、负费率/保证金门禁、宽点差终轮放宽、单仓 ADL 非死锁、大额拆单、BBO GTX Maker、CoW Quote、CoW 5xx 不阻退出、L207 损毁清零与换 RPC 保水位', async () => {
+  // ---- 1) P1-8 中止信号 + P1-13 宽点差终轮放宽 + 单仓 ADL 非死锁 + S5 大额拆单与 BBO GTX Maker ----
+  const dirH = mkdtempSync(join(tmpdir(), 'apyx-hedger-s5-'));
+  const storeH = ApyxExecStore.openInDir(dirH);
+  let now = 1_800_000_000_000;
+  try {
+    // (a) P1-8：sleep/重试中 signal.aborted 不误标 attention/halt
+    const bnState1 = { now: () => now, bid: '100', ask: '105', shortQty: '0' }; // 487 bps 宽点差触发 sleep 重试
+    const bn1 = makeFakeBinance(bnState1);
+    const ctrl = new AbortController();
+    let haltCount = 0;
+    const hedger1 = new ApyxStrcHedger({
+      store: storeH,
+      binance: bn1.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => now,
+      sleep: async () => { ctrl.abort(); },
+      onHaltNeeded: () => { haltCount++; },
+      log: () => {},
+    });
+    const posAbort = heldApxPosition('pos-abort', now);
+    storeH.insertPosition({ ...posAbort, status: 'hedging', hedgedStrcQty: '0', targetStrcQty: '3.9' });
+    const entryOrder1 = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, BigInt(posAbort.entryUsdcRaw), BigInt(posAbort.apxQtyRaw));
+    fillCowReport(entryOrder1);
+    storeH.insertCowOrder({
+      orderUid: entryOrder1.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: posAbort.id,
+      binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: entryOrder1.sellToken, buyToken: entryOrder1.buyToken,
+      sellAmountRaw: entryOrder1.sellAmount, buyAmountRaw: entryOrder1.buyAmount, executedSellRaw: entryOrder1.sellAmount,
+      executedBuyRaw: entryOrder1.buyAmount, accountedApxRaw: entryOrder1.buyAmount, limitPriceUsd: 0.9, anchorCrAtCreate: 0.99,
+      discountPct: 8, validTo: entryOrder1.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+    });
+    storeH.confirmCowArchive(storeH.getCowOrder(entryOrder1.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+    // 令首轮 place 抛 rejected 触发 sleep 重试，在 sleep 中中止 signal -> 绝不升级 attention 或 halt（P1-8）
+    const zeroFillConnector: VenueConnector = {
+      ...bn1.connector,
+      async place(_binding, _req, opts) {
+        opts?.beforeSend?.();
+        throw new VenueError('rejected', 'temporary post-only reject');
+      },
+    };
+    const hedgerAbort = new ApyxStrcHedger({
+      store: storeH, binance: zeroFillConnector, binanceBinding: BINANCE_BINDING,
+      now: () => now, sleep: async () => { ctrl.abort(); }, onHaltNeeded: () => { haltCount++; }, log: () => {},
+    });
+    const abortOutcome = await hedgerAbort.hedgePosition(posAbort.id, DEFAULT_APYX_EXEC_CONFIG, ctrl.signal);
+    assert.equal(abortOutcome.ok, false);
+    assert.equal(abortOutcome.attentionReason, null, 'P1-8：signal.aborted 不得升级 attention');
+    assert.equal(haltCount, 0, 'P1-8：signal.aborted 不得触发 halt');
+    assert.equal(storeH.getPosition(posAbort.id)?.status, 'hedging');
+
+    // (b) P1-13：单仓 ADL 漂移告警 + 按 min(remote=2.5, needClose=3.9)=2.5 非死锁结清 + 终轮宽点差（300bps >= 250bps）放宽平清！
+    const dirAdl = mkdtempSync(join(tmpdir(), 'apyx-hedger-adl-'));
+    const storeAdl = ApyxExecStore.openInDir(dirAdl);
+    try {
+      const adlAlerts: string[] = [];
+      const bnAdlState = { now: () => now, bid: '98.50', ask: '101.50', shortQty: '2.50' }; // 300 bps 宽点差!
+      const bnAdl = makeFakeBinance(bnAdlState);
+      let placeCount = 0;
+      const wideSpreadConnector: VenueConnector = {
+        ...bnAdl.connector,
+        async place(binding, req, opts) {
+          placeCount++;
+          if (req.type === 'limit') {
+            opts?.beforeSend?.();
+            return {
+              clientOrderId: req.clientOrderId, remoteId: `rm-l-${placeCount}`, symbol: req.symbol, side: req.side,
+              quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'expired', terminal: true, updatedAt: now,
+            };
+          }
+          return bnAdl.connector.place(binding, req, opts);
+        },
+      };
+      const hedgerAdl = new ApyxStrcHedger({
+        store: storeAdl, binance: wideSpreadConnector, binanceBinding: BINANCE_BINDING,
+        now: () => now, sleep: async () => {}, onAlert: (_c, t) => adlAlerts.push(t), log: () => {},
+      });
+      const posAdl = heldApxPosition('pos-adl-1', now);
+      storeAdl.insertPosition({ ...posAdl, status: 'hedged', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+      const adlBuy = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, BigInt(posAdl.entryUsdcRaw), BigInt(posAdl.apxQtyRaw));
+      fillCowReport(adlBuy);
+      storeAdl.insertCowOrder({
+        orderUid: adlBuy.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: posAdl.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: adlBuy.sellToken, buyToken: adlBuy.buyToken,
+        sellAmountRaw: adlBuy.sellAmount, buyAmountRaw: adlBuy.buyAmount, executedSellRaw: adlBuy.sellAmount,
+        executedBuyRaw: adlBuy.buyAmount, accountedApxRaw: adlBuy.buyAmount, limitPriceUsd: 0.9, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: adlBuy.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      storeAdl.confirmCowArchive(storeAdl.getCowOrder(adlBuy.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+      const adlRes = await hedgerAdl.unwindShort(posAdl.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+      assert.equal(adlRes.ok, true, 'P1-13：终轮放宽宽点差（300bps）并按 min(2.5, 3.9)=2.5 平清剩余裸空不锁死');
+      assert.equal(adlRes.adlDetected, true);
+      assert.equal(adlRes.filledQty, '2.5');
+      assert.ok(adlAlerts.some(t => t.includes('ADL')));
+    } finally {
+      storeAdl.close();
+      rmSync(dirAdl, { recursive: true, force: true });
+    }
+
+    // (c) S5：大额对冲（>$10k）按 L5/L20 深度拆 3–5 切片 + 非紧急平空优先 BBO LIMIT_GTX Maker
+    const dirS5 = mkdtempSync(join(tmpdir(), 'apyx-hedger-slice-'));
+    const storeS5 = ApyxExecStore.openInDir(dirS5);
+    try {
+      const bnS5State = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' };
+      const bnS5 = makeFakeBinance(bnS5State);
+      const gtxConnector: VenueConnector = {
+        ...bnS5.connector,
+        capabilities: { ...bnS5.connector.capabilities, postOnly: true },
+      } as unknown as VenueConnector;
+      const hedgerS5 = new ApyxStrcHedger({
+        store: storeS5,
+        binance: gtxConnector,
+        binanceBinding: BINANCE_BINDING,
+        fetchDepth: async () => ({
+          bids: [['100.00', '20'], ['99.95', '20'], ['99.90', '20'], ['99.85', '20'], ['99.80', '20']],
+          asks: [['100.10', '20'], ['100.15', '20'], ['100.20', '20'], ['100.25', '20'], ['100.30', '20']],
+        }),
+        now: () => now,
+        sleep: async () => {},
+        log: () => {},
+      });
+      const bigPos = heldApxPosition('pos-big', now);
+      const bigUsdc = 25_000n * 10n ** 6n;
+      const bigApx = 27_000n * 10n ** 18n;
+      storeS5.insertPosition({
+        ...bigPos, status: 'hedging', entryUsdcRaw: bigUsdc.toString(), apxQtyRaw: bigApx.toString(),
+        targetStrcQty: '213.84', hedgedStrcQty: '0',
+      });
+      const bigBuy = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, bigUsdc, bigApx);
+      fillCowReport(bigBuy);
+      storeS5.insertCowOrder({
+        orderUid: bigBuy.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: bigPos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: bigBuy.sellToken, buyToken: bigBuy.buyToken,
+        sellAmountRaw: bigBuy.sellAmount, buyAmountRaw: bigBuy.buyAmount, executedSellRaw: bigBuy.sellAmount,
+        executedBuyRaw: bigBuy.buyAmount, accountedApxRaw: bigBuy.buyAmount, limitPriceUsd: 0.92, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: bigBuy.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      storeS5.confirmCowArchive(storeS5.getCowOrder(bigBuy.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+      const sliceRes = await hedgerS5.hedgePosition(bigPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
+      assert.equal(sliceRes.ok, true);
+      assert.ok(bnS5.placed.length >= 3 && bnS5.placed.length <= 5, `大额 >$10k 须按 L5/L20 深度拆 3–5 切片，实际 ${bnS5.placed.length}`);
+
+      // 非紧急平空优先 BBO GTX Maker（postOnly=true）
+      const bigSell = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 240, bigApx, bigUsdc, true);
+      fillCowReport(bigSell);
+      storeS5.insertCowOrder({
+        orderUid: bigSell.uid, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: bigPos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: bigSell.sellToken, buyToken: bigSell.buyToken,
+        sellAmountRaw: bigSell.sellAmount, buyAmountRaw: bigSell.buyAmount, executedSellRaw: bigSell.sellAmount,
+        executedBuyRaw: bigSell.buyAmount, accountedApxRaw: bigSell.sellAmount, limitPriceUsd: 0.99, anchorCrAtCreate: 0.99,
+        discountPct: null, validTo: bigSell.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      storeS5.confirmCowArchive(storeS5.getCowOrder(bigSell.uid)!, 'filled', { hash: fakeBlockHash(25_000_001), anchorHash: fakeBlockHash(25_000_001) }, now);
+      const bigUpdated = storeS5.getPosition(bigPos.id)!;
+      storeS5.updatePosition({ ...bigUpdated, status: 'unwinding', apxSoldRaw: bigApx.toString(), exitUsdcRaw: bigUsdc.toString() });
+      const prevPlaced = bnS5.placed.length;
+      const gtxRes = await hedgerS5.unwindShort(bigPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { preferMaker: true });
+      assert.equal(gtxRes.ok, true);
+      assert.equal(bnS5.placed[prevPlaced]!.timeInForce, 'gtx', '非紧急平空应优先挂 BBO GTX Maker 单');
+    } finally {
+      storeS5.close();
+      rmSync(dirS5, { recursive: true, force: true });
+    }
+  } finally {
+    storeH.close();
+    rmSync(dirH, { recursive: true, force: true });
+  }
+
+  // ---- 2) P1-13 负资金费率/保证金门禁 + S5 CoW Quote 退出定价 + CoW 5xx 仅冻结买单不阻退出 + L207 损毁清零与换 RPC 保水位 ----
+  const dirE = mkdtempSync(join(tmpdir(), 'apyx-s5-engine-'));
+  let nowE = 1_800_000_000_000;
+  let fundingAnn = -0.55; // 极端负资金费率 < -40%
+  let availableMargin = '50000';
+  let curveSell = 0.95;
+  const cowE = makeFakeCow();
+  let quoteCalled = false;
+  cowE.client.getQuote = async (req) => {
+    quoteCalled = true;
+    // 返回比 Curve 0.985 更优的 CoW solver 报价 0.992
+    const sellAmt = BigInt(req.sellAmountBeforeFee);
+    const buyAmt = (sellAmt * 992_000n) / 10n ** 18n;
+    return {
+      sellToken: req.sellToken, buyToken: req.buyToken, sellAmount: sellAmt.toString(),
+      buyAmount: buyAmt.toString(), feeAmount: '0', validTo: Math.floor(nowE / 1000) + 120, verified: true,
+    };
+  };
+  const bnStateE = { now: () => nowE, bid: '100', ask: '100.10', shortQty: '0' };
+  const bnE = makeFakeBinance(bnStateE);
+  const bnWithBal: VenueConnector = {
+    ...bnE.connector,
+    async accountBalance(binding: AccountBinding) {
+      return {
+        venue: 'binance', accountId: binding.accountId, asset: 'USDT', equity: '100000',
+        available: availableMargin, marginUsed: '1000', maintMargin: '500', unrealizedPnl: '0',
+        updatedAt: nowE,
+      };
+    },
+  } as unknown as VenueConnector;
+  const engineE = new ApyxExecEngine({
+    dataDir: dirE,
+    getMonitorSnapshot: () => {
+      const s = makeSnapshot({ now: nowE, cappedCr: 0.99, curveSell, curveBuy: curveSell + 0.002 });
+      return { ...s, strc: { ...s.strc, fundingAnnualized: fundingAnn } };
+    },
+    binance: bnWithBal,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cowE.client,
+    createRpcClient: () => makeFakeRpc({ apxBal: 1_000n * 10n ** 18n, apxAllow: 1_000n * 10n ** 18n, blockTime: () => Math.floor(nowE / 1000) }),
+    now: () => nowE,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engineE.setupWallet({ privateKey: TEST_PK });
+    await engineE.saveConfig({
+      requestId: 's5e-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_APYX_EXEC_CONFIG, maxTotalUsdc: 10_000 },
+    }, 's1');
+    await engineE.start({
+      requestId: 's5e-start', mode: 'live', expectedRevision: 2,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+
+    // (a) 极端负资金费率 < -40% 拦截新买单（不 halt）
+    await engineE.tick();
+    assert.equal(cowE.postCalls, 0);
+    assert.equal(engineE.stateView().status, 'running');
+    assert.match(engineE.stateView().blockReason ?? '', /资金费率/);
+
+    // (b) 保证金不足拦截新买单
+    fundingAnn = 0.05;
+    availableMargin = '10'; // 低于单档所需保证金
+    nowE += 20_000;
+    await engineE.tick();
+    assert.equal(cowE.postCalls, 0);
+    assert.match(engineE.stateView().blockReason ?? '', /保证金/);
+
+    // (c) CoW Quote 动态定价 + CoW 5xx 买单冻结期间仍允许退出卖单与残余平空
+    availableMargin = '50000';
+    const posExit = heldApxPosition('pos-s5-exit', nowE);
+    engineE.store.insertPosition({ ...posExit, status: 'hedged', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+    recordProvenBuy(engineE, posExit.id, nowE);
+    bnStateE.shortQty = '3.90';
+    // 先触发 3 次 CoW 挂买单失败进入买单冻结态
+    cowE.forceFailCount = 3;
+    nowE += 20_000;
+    await engineE.tick();
+    assert.equal(engineE.stateView().status, 'running', 'CoW 连续 3 次 5xx 绝不 halt');
+    assert.match(engineE.stateView().blockReason ?? '', /CoW 挂单连续异常 3 次/);
+
+    // 买单仍处于 60s 冻结期，但价格回归至 0.985 -> 退出卖单照常查 CoW getQuote 并成功发单！
+    cowE.forceFailCount = 0;
+    curveSell = 0.985;
+    nowE += 5_000;
+    await engineE.tick();
+    assert.equal(quoteCalled, true, '退出卖单发单前须先查 CoW quote 动态定价');
+    const sellOrder = engineE.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posExit.id);
+    assert.ok(sellOrder, 'CoW 买单冻结期绝不阻塞退出卖单');
+    assert.ok(sellOrder!.limitPriceUsd > 0.985, 'CoW quote 优于 Curve 现货时退出卖单应采纳更优报价');
+
+    // (d) L207 磁盘钱包文件损坏 -> purgeRevokedWalletMemory 清空内存并停机；停机后 apxUSD 已卖清的残余裸空仍允许减险平清（L084）
+    const posRes = heldApxPosition('pos-halted-residual', nowE);
+    const fullApx = BigInt(posRes.apxQtyRaw);
+    engineE.store.insertPosition({
+      ...posRes, status: 'unwinding', apxSoldRaw: fullApx.toString(), exitUsdcRaw: '950000000',
+      targetStrcQty: '3.90', hedgedStrcQty: '3.90', unwoundStrcQty: '0',
+    });
+    recordProvenBuy(engineE, posRes.id, nowE);
+    recordClaimedOrder(engineE, posRes.id, nowE, true, fullApx, 950_000_000n);
+    bnStateE.shortQty = '7.80';
+    writeFileSync(join(dirE, APYX_WALLET_FILE), '{corrupted json!!!');
+    const prevBnPlaces = bnE.placed.length;
+    nowE += 20_000;
+    await engineE.tick();
+    assert.equal(engineE.stateView().wallet.configured, false, 'L207：磁盘钱包损坏必须立即 purgeRevokedWalletMemory');
+    assert.equal(engineE.stateView().status, 'halted');
+    // 即使已切入 halted，已卖清 apxUSD 的残余裸空仍在同拍/后续拍继续减险平清（L084）！
+    if (bnE.placed.length === prevBnPlaces) {
+      nowE += 5_000;
+      await engineE.tick();
+    }
+    assert.ok(bnE.placed.length > prevBnPlaces, 'L084：halted 态仍允许平清 apxUSD 已卖清仓位的残余 STRC 裸空');
+    assert.equal(engineE.store.getPosition(posRes.id)!.status, 'closed');
+  } finally {
+    await engineE.drain();
+    rmSync(dirE, { recursive: true, force: true });
+  }
+
+  // ---- 3) #14 P2-6：vaultReadHistory 改用复合键 Map，updateWalletRpc 更换节点后不丢失防回滚高度水位 ----
+  const dirW = mkdtempSync(join(tmpdir(), 'apyx-watermark-'));
+  const OP_PK_W = '0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
+  const OP_ADDR_W = new Wallet(OP_PK_W).address.toLowerCase();
+  const OWNER_W = new Wallet('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').address.toLowerCase();
+  let nowW = 1_800_000_000_000;
+  let nowSecW = Math.floor(nowW / 1000);
+  const worldHi = await createVmVaultWorld({ ownerAddr: OWNER_W, operatorAddr: OP_ADDR_W, nowSec: nowSecW });
+  for (let i = 0; i < 10; i++) worldHi.advanceBlock(); // 推高主 RPC 区块高度至 +10
+  const worldLag = await createVmVaultWorld({ ownerAddr: OWNER_W, operatorAddr: OP_ADDR_W, nowSec: nowSecW }); // 滞后节点停在低 10 块
+  let useLagRpc = false;
+  const engW = new ApyxExecEngine({
+    dataDir: dirW,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowW, cappedCr: 0.99 }),
+    binance: makeFakeBinance({ now: () => nowW }).connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: makeFakeCow().client,
+    createRpcClient: () => (useLagRpc ? worldLag.rpc : worldHi.rpc),
+    now: () => nowW,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engW.setupWallet({ ...worldHi.binding, operatorPrivateKey: OP_PK_W, rpcUrl: 'https://eth-hi.example/v1' });
+    assert.ok((engW.stateView().wallet.onchain?.blockNumber ?? 0) >= 10);
+    useLagRpc = true;
+    await engW.updateWalletRpc({ rpcUrl: 'https://eth-lag.example/v1' });
+    assert.match(
+      engW.stateView().wallet.onchainError ?? engW.stateView().wallet.vault?.error ?? '',
+      /低于已核实/,
+      'P2-6：更换 RPC 重建钱包对象后，复合键 Map 水位必须拦截滞后节点回滚区块高度',
+    );
+  } finally {
+    await engW.drain();
+    rmSync(dirW, { recursive: true, force: true });
+  }
+});
+
+test('#48 R3 独立审查回归：P0-1 大额切片单片重试、P0-2 sell_apx 深重组 attention、P0-3 STRC/CR 异步错位禁毒化、P1-1~P1-4、P2-2~P2-4 与 P3-1', async () => {
+  const coder = AbiCoder.defaultAbiCoder();
+
+  // ---- 1) P0-1：大额拆单（>$10k）在 hedgeMarketFallback=false 下全部 3-5 切片均走 LIMIT_IOC 完成；单片连败按 maxAttempts 终止不回绕 ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p0-1-'));
+    const store = ApyxExecStore.openInDir(dir);
+    let now = 1_800_000_000_000;
+    try {
+      const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' };
+      const bn = makeFakeBinance(bnState);
+      const hedger = new ApyxStrcHedger({
+        store,
+        binance: bn.connector,
+        binanceBinding: BINANCE_BINDING,
+        fetchDepth: async () => ({
+          bids: [['100.00', '20'], ['99.95', '20'], ['99.90', '20'], ['99.85', '20'], ['99.80', '20']],
+          asks: [['100.10', '20'], ['100.15', '20'], ['100.20', '20'], ['100.25', '20'], ['100.30', '20']],
+        }),
+        now: () => now,
+        sleep: async () => {},
+        log: () => {},
+      });
+      const bigPos = heldApxPosition('pos-p0-1-ok', now);
+      const bigUsdc = 25_000n * 10n ** 6n;
+      const bigApx = 27_000n * 10n ** 18n;
+      store.insertPosition({
+        ...bigPos, status: 'hedging', entryUsdcRaw: bigUsdc.toString(), apxQtyRaw: bigApx.toString(),
+        targetStrcQty: '213.84', hedgedStrcQty: '0',
+      });
+      const buyOrd = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, bigUsdc, bigApx);
+      fillCowReport(buyOrd);
+      store.insertCowOrder({
+        orderUid: buyOrd.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: bigPos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: buyOrd.sellToken, buyToken: buyOrd.buyToken,
+        sellAmountRaw: buyOrd.sellAmount, buyAmountRaw: buyOrd.buyAmount, executedSellRaw: buyOrd.sellAmount,
+        executedBuyRaw: buyOrd.buyAmount, accountedApxRaw: buyOrd.buyAmount, limitPriceUsd: 0.92, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: buyOrd.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyOrd.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+
+      const resOk = await hedger.hedgePosition(bigPos.id, { ...DEFAULT_APYX_EXEC_CONFIG, hedgeMarketFallback: false }, new AbortController().signal);
+      assert.equal(resOk.ok, true, 'P0-1：hedgeMarketFallback=false 下全部大额切片须全部成功');
+      assert.ok(bn.placed.length >= 3 && bn.placed.length <= 5, `期望 3-5 片，实际 ${bn.placed.length}`);
+      assert.ok(bn.placed.every(o => o.type === 'limit' && o.timeInForce === 'ioc'), 'P0-1：第 3+ 切片绝不可误切 MARKET，必须全部为 LIMIT_IOC');
+
+      // 单片连败 2 轮 IOC 且 hedgeMarketFallback=false -> 严格在 2 轮后终止，绝不回绕重试 9-15 轮
+      const failPos = heldApxPosition('pos-p0-1-fail', now);
+      store.insertPosition({
+        ...failPos, status: 'hedging', entryUsdcRaw: bigUsdc.toString(), apxQtyRaw: bigApx.toString(),
+        targetStrcQty: '213.84', hedgedStrcQty: '0',
+      });
+      const buyFail = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 180, bigUsdc, bigApx);
+      fillCowReport(buyFail);
+      store.insertCowOrder({
+        orderUid: buyFail.uid, mode: 'live', side: 'buy_apx', tierIndex: 1, positionId: failPos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: buyFail.sellToken, buyToken: buyFail.buyToken,
+        sellAmountRaw: buyFail.sellAmount, buyAmountRaw: buyFail.buyAmount, executedSellRaw: buyFail.sellAmount,
+        executedBuyRaw: buyFail.buyAmount, accountedApxRaw: buyFail.buyAmount, limitPriceUsd: 0.92, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: buyFail.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyFail.uid)!, 'filled', { hash: fakeBlockHash(25_000_001), anchorHash: fakeBlockHash(25_000_001) }, now);
+      let failAttempts = 0;
+      const rejectBn: VenueConnector = {
+        ...bn.connector,
+        async place(_b, _r, opts) {
+          failAttempts++;
+          opts?.beforeSend?.();
+          throw new VenueError('rejected', 'no liquidity');
+        },
+      };
+      const hedgerFail = new ApyxStrcHedger({
+        store,
+        binance: rejectBn,
+        binanceBinding: BINANCE_BINDING,
+        fetchDepth: async () => ({
+          bids: [['100.00', '20'], ['99.95', '20'], ['99.90', '20'], ['99.85', '20'], ['99.80', '20']],
+          asks: [['100.10', '20'], ['100.15', '20'], ['100.20', '20'], ['100.25', '20'], ['100.30', '20']],
+        }),
+        now: () => now,
+        sleep: async () => {},
+        log: () => {},
+      });
+      const resFail = await hedgerFail.hedgePosition(failPos.id, { ...DEFAULT_APYX_EXEC_CONFIG, hedgeMarketFallback: false }, new AbortController().signal);
+      assert.equal(resFail.ok, false);
+      assert.equal(failAttempts, 2, 'P0-1：单片连败两轮 IOC 且关市价兜底须立即终止（严禁取模回绕重跑 9-15 轮）');
+
+      // P2-4：nativePositions 账户身份不匹配必须 fail-closed
+      const mismatchConnector: VenueConnector = {
+        ...bn.connector,
+        async nativePositions() {
+          return { venue: 'binance', accountId: 'wrong-acc-id', positions: [], updatedAt: now };
+        },
+      } as unknown as VenueConnector;
+      const hedgerMis = new ApyxStrcHedger({ store, binance: mismatchConnector, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {}, log: () => {} });
+      const marginRes = await hedgerMis.checkOpenMarginPreflight(1000, new AbortController().signal);
+      assert.equal(marginRes.ok, false, 'P2-4：nativePositions 返回错误账户身份必须 fail-closed');
+      assert.match(marginRes.reason ?? '', /账户身份/);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 2) P1-4：LIMIT_GTX 2.5s 等待期遇 signal 中止须用独立未中止信号撤单；崩重启 reconcileUnknownHedge 遇静置 LIMIT_GTX 主动撤单结清 ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p1-4-'));
+    const store = ApyxExecStore.openInDir(dir);
+    let now = 1_800_000_000_000;
+    try {
+      const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '3.90' };
+      const bn = makeFakeBinance(bnState);
+      let cancelCalledWithLiveSignal = false;
+      let queryCancelCalled = false;
+      const gtxConn: VenueConnector = {
+        ...bn.connector,
+        capabilities: { ...bn.connector.capabilities, postOnly: true },
+        async place(binding, req, opts) {
+          if (req.timeInForce === 'gtx') {
+            opts?.beforeSend?.();
+            return {
+              clientOrderId: req.clientOrderId, remoteId: 'rm-gtx-1', symbol: req.symbol, side: req.side,
+              quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', terminal: false, updatedAt: now,
+            };
+          }
+          return bn.connector.place(binding, req, opts);
+        },
+        async cancel(_binding, req, opts) {
+          if (!opts?.signal.aborted) cancelCalledWithLiveSignal = true;
+          queryCancelCalled = true;
+          return {
+            clientOrderId: req.clientOrderId, remoteId: opts?.remoteId ?? 'rm-gtx-1', symbol: req.symbol, side: req.side,
+            quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: now,
+          };
+        },
+        async query(_binding, req, opts) {
+          return {
+            clientOrderId: req.clientOrderId, remoteId: opts?.remoteId ?? 'rm-gtx-crash', symbol: req.symbol, side: req.side,
+            quantity: req.quantity, filledQuantity: '0', averagePrice: null, status: 'new', terminal: false, updatedAt: now,
+          };
+        },
+      };
+      const pos = heldApxPosition('pos-gtx-abort', now);
+      const fullApx = BigInt(pos.apxQtyRaw);
+      store.insertPosition({ ...pos, status: 'unwinding', apxSoldRaw: fullApx.toString(), exitUsdcRaw: '950000000', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+      const buyOrd = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, BigInt(pos.entryUsdcRaw), fullApx);
+      fillCowReport(buyOrd);
+      store.insertCowOrder({
+        orderUid: buyOrd.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: pos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: buyOrd.sellToken, buyToken: buyOrd.buyToken,
+        sellAmountRaw: buyOrd.sellAmount, buyAmountRaw: buyOrd.buyAmount, executedSellRaw: buyOrd.sellAmount,
+        executedBuyRaw: buyOrd.buyAmount, accountedApxRaw: buyOrd.buyAmount, limitPriceUsd: 0.9, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: buyOrd.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyOrd.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+      const sellOrd = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 240, fullApx, 950_000_000n, true);
+      fillCowReport(sellOrd);
+      store.insertCowOrder({
+        orderUid: sellOrd.uid, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: sellOrd.sellToken, buyToken: sellOrd.buyToken,
+        sellAmountRaw: sellOrd.sellAmount, buyAmountRaw: sellOrd.buyAmount, executedSellRaw: sellOrd.sellAmount,
+        executedBuyRaw: sellOrd.buyAmount, accountedApxRaw: sellOrd.sellAmount, limitPriceUsd: 0.95, anchorCrAtCreate: 0.99,
+        discountPct: null, validTo: sellOrd.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(sellOrd.uid)!, 'filled', { hash: fakeBlockHash(25_000_001), anchorHash: fakeBlockHash(25_000_001) }, now);
+
+      const ctrl = new AbortController();
+      const hedger = new ApyxStrcHedger({
+        store, binance: gtxConn, binanceBinding: BINANCE_BINDING,
+        now: () => now, sleep: async () => { ctrl.abort(); }, log: () => {},
+      });
+      const out = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, ctrl.signal, { preferMaker: true });
+      assert.equal(out.ok, false);
+      assert.equal(out.attentionReason, null);
+      assert.equal(cancelCalledWithLiveSignal, true, 'P1-4：等待期中止后撤单必须使用未中止的独立 AbortController');
+      assert.equal(store.listUnsettledHedges().length, 0, 'P1-4：撤单成功后数据库不得残留 unknown 静置挂单');
+
+      // 崩重启残留 unknown LIMIT_GTX 单 -> recoverUnsettledHedges 主动撤单并结清
+      queryCancelCalled = false;
+      store.insertHedge({
+        clientOrderId: 'apyx-u-gtx-crash-1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id,
+        mode: 'live', role: 'unwind', attempt: 0, symbol: 'STRCUSDT', side: 'buy', positionSide: 'short',
+        reduceOnly: true, orderType: 'LIMIT_GTX', limitPrice: '100.00', qty: '3.90', filledQty: '0',
+        avgPrice: null, feeUsd: null, status: 'unknown', remoteId: 'rm-gtx-crash', sentAt: now - 5_000, ackAt: now - 4_000, error: 'GTX Maker 挂单等待中',
+      });
+      const recov = await hedger.recoverUnsettledHedges(new AbortController().signal);
+      assert.equal(queryCancelCalled, true, 'P1-4：reconcileUnknownHedge 遇静置 LIMIT_GTX 必须主动调 binance.cancel');
+      assert.equal(recov.settled, 1);
+      assert.equal(store.listUnsettledHedges().length, 0);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 3) P0-2 (sell_apx 深重组) + P1-3 (冷启动 provisional_hedging 重组禁盲开空 + forceCloseShortOnly 应急平清 reorg_reverted) + P3-1 (ADL 即时 attention) ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-reorg-all-'));
+    let now = 1_800_000_000_000;
+    let latestHeight = 25_000_002;
+    let finalizedHeight = 24_999_990;
+    const blockHashMap = new Map<number, string>([[25_000_000, fakeBlockHash(25_000_000)]]);
+    const trades: ReturnType<typeof tradeLog>[] = [];
+    const filledMap = new Map<string, bigint>();
+    const cow = makeFakeCow();
+    const bnState = { now: () => now, bid: '100', ask: '100.10', shortQty: '3.90' };
+    const bn = makeFakeBinance(bnState);
+    const makeReorgRpc = (): RpcClient => ({
+      async request(method, params) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const tag = params[0];
+          const h = tag === 'latest' ? latestHeight : tag === 'finalized' ? finalizedHeight : Number(tag);
+          return {
+            number: toQuantity(h),
+            timestamp: toQuantity(Math.floor(now / 1000) - Math.max(0, latestHeight - h) * 12),
+            baseFeePerGas: '0x3b9aca00',
+            hash: blockHashMap.get(h) ?? fakeBlockHash(h),
+            parentHash: fakeBlockHash(Math.max(0, h - 1)),
+          };
+        }
+        if (method === 'eth_getLogs') return logsForBlock(trades, params[0] as Parameters<typeof logsForBlock>[1]);
+        if (method === 'eth_call') {
+          const callObj = params[0] as { to: string; data: string };
+          const blockRef = params[1] as { blockHash?: string } | string;
+          if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+            const refHash = typeof blockRef === 'object' ? blockRef?.blockHash?.toLowerCase() : null;
+            if (refHash === fakeBlockHash(finalizedHeight).toLowerCase()) return coder.encode(['uint256'], [0n]);
+            for (const [uid, amt] of filledMap) {
+              if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) return coder.encode(['uint256'], [amt]);
+            }
+            return coder.encode(['uint256'], [0n]);
+          }
+          return makeFakeRpc({ apxBal: 1_000n * 10n ** 18n, apxAllow: 1_000n * 10n ** 18n, blockTime: () => Math.floor(now / 1000) }).request(method, params);
+        }
+        return makeFakeRpc({ apxBal: 1_000n * 10n ** 18n, apxAllow: 1_000n * 10n ** 18n, blockTime: () => Math.floor(now / 1000) }).request(method, params);
+      },
+      async batch(calls) {
+        const out: RpcOutcome[] = [];
+        for (const c of calls) out.push({ ok: true, result: await this.request(c.method, c.params) });
+        return out;
+      },
+    });
+    const mkEng = () => new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99, curveSell: 0.985, strcMark: 100, strcOracleUsd: 100 }),
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      createRpcClient: makeReorgRpc,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    let eng = mkEng();
+    try {
+      await eng.setupWallet({ privateKey: TEST_PK });
+      // (a) P0-2：sell_apx 2 确认预平空 -> >2 块重组否定 -> 持仓必须转 attention（防裸多静默复启）
+      const posSell = heldApxPosition('pos-sell-reorg', now);
+      const sellApx = BigInt(posSell.apxQtyRaw);
+      eng.store.insertPosition({ ...posSell, status: 'hedged', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+      recordProvenBuy(eng, posSell.id, now);
+      await eng.start({
+        requestId: 'p0-2-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      await eng.tick();
+      const sellOrder = eng.store.listTrackingCowOrders('live').find(o => o.side === 'sell_apx' && o.positionId === posSell.id)!;
+      assert.ok(sellOrder);
+      const remoteSell = cow.orders.get(sellOrder.orderUid)!;
+      fillCowReport(remoteSell);
+      filledMap.set(sellOrder.orderUid, sellApx);
+      trades.push(tradeLog(remoteSell, toQuantity(25_000_000), fakeBlockHash(25_000_000)));
+      now += 5_000;
+      await eng.tick();
+      assert.equal(eng.store.getCowOrder(sellOrder.orderUid)?.provisionalState, 'provisional_hedged');
+      assert.equal(eng.store.getPosition(posSell.id)?.unwoundStrcQty, '3.9');
+      assert.equal(eng.store.getPosition(posSell.id)?.status, 'unwinding');
+
+      // 发生 >2 块深重组否定卖单
+      blockHashMap.set(25_000_000, '0x' + 'ee'.repeat(32));
+      filledMap.delete(sellOrder.orderUid);
+      trades.length = 0;
+      remoteSell.status = 'open';
+      remoteSell.executedSellAmount = '0';
+      remoteSell.executedBuyAmount = '0';
+      remoteSell.executedSellAmountBeforeFees = '0';
+      now += 5_000;
+      await eng.tick();
+      const afterSellReorg = eng.store.getPosition(posSell.id)!;
+      assert.equal(afterSellReorg.status, 'attention', 'P0-2：sell_apx 预平空遭深重组否定后持仓必须转 attention 阻断静默复启');
+      assert.match(afterSellReorg.attentionReason ?? '', /裸多/);
+      assert.equal(eng.stateView().status, 'halted');
+      await eng.dismissPosition({ requestId: 'p0-2-dismiss', positionId: posSell.id, note: 'checked' }, 's1');
+      await eng.drain();
+
+      // (b) P1-3：崩溃遗留 provisional_hedging 期间发生重组否定 -> 重启 recoverOnBoot 必须先查规范链、绝不盲开裸空；
+      // 另测 reorg_reverted 残余裸空经 unwindPosition({ forceCloseShortOnly: true }) 顺利平清！
+      const prevPlacedBeforeBoot = bn.placed.length;
+      const buyOrderBoot = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, 500_000_000n, 550n * 10n ** 18n);
+      eng = mkEng();
+      eng.store.insertCowOrder({
+        orderUid: buyOrderBoot.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: null,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: buyOrderBoot.sellToken, buyToken: buyOrderBoot.buyToken,
+        sellAmountRaw: buyOrderBoot.sellAmount, buyAmountRaw: buyOrderBoot.buyAmount, executedSellRaw: '0',
+        executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.909, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: buyOrderBoot.validTo, status: 'unknown', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      const claimedBoot = eng.store.claimProvisionalBuyFill({
+        orderUid: buyOrderBoot.uid, positionId: 'pos-boot-reorg', hedgeRatio: 0.8,
+        executedSellRaw: buyOrderBoot.sellAmount, executedBuyRaw: buyOrderBoot.buyAmount,
+        blockNumber: 25_000_000, blockHash: fakeBlockHash(25_000_000), updatedAt: now,
+      })!;
+      assert.equal(claimedBoot.position.status, 'provisional_hedging');
+      // 此时区块 25_000_000 已被重组替换（blockHashMap 仍为 0xee..ee）且 filledMap 无此单 -> recoverOnBoot 绝不可盲开新空单！
+      await eng.recoverOnBoot(new AbortController().signal);
+      assert.equal(bn.placed.length, prevPlacedBeforeBoot, 'P1-3：provisional_hedging 重启前遭深重组否定，绝不可盲开裸空');
+      assert.equal(eng.store.getCowOrder(buyOrderBoot.uid)?.provisionalState, 'reorg_reverted');
+      assert.equal(eng.store.getPosition('pos-boot-reorg')?.status, 'attention');
+
+      // 模拟自动重组平空部分失败遗留 2.00 裸空 -> 人工调 unwindPosition({ forceCloseShortOnly: true }) 必须成功平清！
+      const reorgRemPos = eng.store.getPosition('pos-boot-reorg')!;
+      eng.store.updatePosition({ ...reorgRemPos, targetStrcQty: '2.00', hedgedStrcQty: '2.00', unwoundStrcQty: '0', hedgeAvgPrice: '100' });
+      bnState.shortQty = '2.00';
+      await eng.unwindPosition({ requestId: 'p1-3-manual-reorg-unwind', positionId: 'pos-boot-reorg', forceCloseShortOnly: true }, 's1');
+      assert.equal(eng.store.getPosition('pos-boot-reorg')?.unwoundStrcQty, '2', 'P1-3：forceCloseShortOnly 必须允许平清 reorg_reverted 残余裸空');
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 4) P0-3 (STRC/CR 异步错位禁写错位基线) + P1-1 (满配梯队 2 确认不误撤邻档 & natural_expired 进预对冲清 rolloverState) + P1-2 (netCarryDailyBps 符号) ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p0-3-p1-1-2-'));
+    let now = 1_800_000_000_000;
+    let snapMode: 'skew' | 'normal' | 'neg_carry' | 'pos_carry' = 'skew';
+    const cow = makeFakeCow();
+    const bnState = { now: () => now, bid: '85.00', ask: '85.10', shortQty: '0' };
+    const bn = makeFakeBinance(bnState);
+    let latestHeight = 25_000_002;
+    const finalizedHeight = 24_999_990;
+    const trades: ReturnType<typeof tradeLog>[] = [];
+    const filledMap = new Map<string, bigint>();
+    const rpc: RpcClient = {
+      async request(method, params) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const tag = params[0];
+          const h = tag === 'latest' ? latestHeight : tag === 'finalized' ? finalizedHeight : Number(tag);
+          return { number: toQuantity(h), timestamp: toQuantity(Math.floor(now / 1000)), baseFeePerGas: '0x3b9aca00', hash: fakeBlockHash(h), parentHash: fakeBlockHash(Math.max(0, h - 1)) };
+        }
+        if (method === 'eth_getLogs') return logsForBlock(trades, params[0] as Parameters<typeof logsForBlock>[1]);
+        if (method === 'eth_call') {
+          const callObj = params[0] as { to: string; data: string };
+          const blockRef = params[1] as { blockHash?: string } | string;
+          if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+            const refHash = typeof blockRef === 'object' ? blockRef?.blockHash?.toLowerCase() : null;
+            if (refHash === fakeBlockHash(finalizedHeight).toLowerCase()) return coder.encode(['uint256'], [0n]);
+            for (const [uid, amt] of filledMap) {
+              if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) return coder.encode(['uint256'], [amt]);
+            }
+            return coder.encode(['uint256'], [0n]);
+          }
+          return makeFakeRpc({ usdcBal: 10_000n * 10n ** 6n, usdcAllow: 10_000n * 10n ** 6n, apxBal: 1_000n * 10n ** 18n, apxAllow: 1_000n * 10n ** 18n, blockTime: () => Math.floor(now / 1000) }).request(method, params);
+        }
+        return makeFakeRpc({ usdcBal: 10_000n * 10n ** 6n, usdcAllow: 10_000n * 10n ** 6n, apxBal: 1_000n * 10n ** 18n, apxAllow: 1_000n * 10n ** 18n, blockTime: () => Math.floor(now / 1000) }).request(method, params);
+      },
+      async batch(calls) {
+        const out: RpcOutcome[] = [];
+        for (const c of calls) out.push({ ok: true, result: await this.request(c.method, c.params) });
+        return out;
+      },
+    };
+    const eng = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => {
+        if (snapMode === 'skew') {
+          // P0-3：CR 在 T0 更新（round=100, CR=0.98），20 分钟后 STRC 暴跌至 $85 且 STRC 预言机先更新
+          const base = makeSnapshot({ now, cappedCr: 0.98, cappedCrRoundId: '100', strcMark: 85, strcOracleUsd: 85 });
+          return {
+            ...base,
+            protocol: { ...base.protocol, cappedCrUpdatedAt: now - 25 * 60_000, strcOracleUpdatedAt: now - 5 * 60_000 },
+          };
+        }
+        const curveSell = snapMode === 'normal' ? 0.92 : 0.9642; // 0.9642 / 0.99 = 0.97394（低于默认 0.975，但高于负 carry 持有 2 天下调后的 0.9734）
+        const base = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '101', curveSell, curveBuy: curveSell + 0.002, strcMark: 100, strcOracleUsd: 100 });
+        return {
+          ...base,
+          protocol: { ...base.protocol, cappedCrUpdatedAt: now - 60_000, strcOracleUpdatedAt: now - 60_000 },
+          strc: {
+            ...base.strc,
+            fundingAnnualized: snapMode === 'neg_carry' ? -0.365 : snapMode === 'pos_carry' ? 0.365 : 0,
+          },
+        };
+      },
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      createRpcClient: () => rpc,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await eng.setupWallet({ privateKey: TEST_PK });
+      await eng.start({
+        requestId: 'r3-p03-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      // P0-3：错位首拍不得把 $85 写入 last_cr_strc_price，必须 fail-closed 零挂买单！
+      await eng.tick();
+      assert.equal(eng.store.getMeta('last_cr_strc_price'), null, 'P0-3：STRC/CR 异步错位时绝不可将暴跌现价写入 last_cr_strc_price');
+      assert.equal(cow.postCalls, 0, 'P0-3：异步错位且无基线时必须 fail-closed 拒挂买单');
+
+      // P1-1：恢复对齐行情挂满默认 3 档（tiers=[500,1000,1500], maxTotalUsdc=3000）；第 0 档先标 natural_expired 再 2 确认进预对冲 -> 不清错邻档且清 rolloverState
+      snapMode = 'normal';
+      bnState.bid = '100.00';
+      bnState.ask = '100.10';
+      now += 20_000;
+      await eng.tick();
+      assert.equal(cow.postCalls, 3);
+      const t0 = eng.stateView().activeOrders.find(o => o.tierIndex === 0)!;
+      eng.store.markCowNaturalExpired(t0.orderUid);
+      const r0 = cow.orders.get(t0.orderUid)!;
+      fillCowReport(r0);
+      filledMap.set(t0.orderUid, BigInt(t0.sellAmountRaw));
+      trades.push(tradeLog(r0, toQuantity(25_000_000), fakeBlockHash(25_000_000)));
+      now += 5_000;
+      await eng.tick();
+      const t0After = eng.store.getCowOrder(t0.orderUid)!;
+      assert.equal(t0After.provisionalState, 'provisional_hedged');
+      assert.equal(t0After.rolloverState, null, 'P1-1：claimProvisionalBuyFill 必须清除 rollover_state');
+      assert.equal(isFinalizingRolloverTail(t0After, t0After.validTo + 10), false, 'P1-1：预对冲买单绝不可被 isFinalizingRolloverTail 放行');
+      // 下一拍预算回撤绝不误撤无辜第 1、第 2 档！
+      const cancelsBefore = cow.canceledBatches.length;
+      now += 5_000;
+      await eng.tick();
+      assert.equal(cow.canceledBatches.length, cancelsBefore, 'P1-1：满配梯队第 0 档进 2 确认预对冲后，绝不可因双重计数误撤第 1/2 档');
+      assert.equal(eng.store.listTrackingCowOrders('live').filter(o => o.tierIndex === 1 && o.status === 'open').length, 1);
+      assert.equal(eng.store.listTrackingCowOrders('live').filter(o => o.tierIndex === 2 && o.status === 'open').length, 1);
+
+      // P1-2：netCarryDailyBps 符号验证——持有 2 天（<72h maxHoldHours）：正 carry（+36.5%）不提前降目标卖出，负 carry（-36.5%）平滑下调目标触发卖出！
+      const posCarry = heldApxPosition('pos-carry-sign', now - 2 * 86_400_000);
+      eng.store.insertPosition({ ...posCarry, status: 'hedged', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+      recordProvenBuy(eng, posCarry.id, now - 2 * 86_400_000);
+      bnState.shortQty = (Number(bnState.shortQty) + 3.9).toFixed(2);
+
+      snapMode = 'pos_carry'; // funding = +0.365 -> netCarryDailyBps = -8.0 (正 carry) -> 不提前卖
+      now += 5_000;
+      await eng.tick();
+      assert.equal(
+        eng.store.listTrackingCowOrders('live').some(o => o.side === 'sell_apx' && o.positionId === posCarry.id),
+        false,
+        'P1-2：正 carry（做空收资金费）绝不可下调退出目标提前折价卖出',
+      );
+
+      snapMode = 'neg_carry'; // funding = -0.365 -> netCarryDailyBps = +8.0 (负 carry 失血) -> 下调退出目标并挂出卖单！
+      now += 5_000;
+      await eng.tick();
+      assert.equal(
+        eng.store.listTrackingCowOrders('live').some(o => o.side === 'sell_apx' && o.positionId === posCarry.id),
+        true,
+        'P1-2：负 carry（做空付资金费）持有后应平滑下调退出目标并触发退出卖单',
+      );
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 5) P2-2 (vaultEmergencyPause 释放 L205 锁) + P2-3 (bump_epoch 清冻结标志且标记全部旧 epoch 挂单 canceling) ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p2-2-3-'));
+    const OP_PK = '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
+    const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+    const OWNER = new Wallet('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').address.toLowerCase();
+    let now = 1_800_000_000_000;
+    let nowSec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OWNER, operatorAddr: OP_ADDR, nowSec });
+    await world.setOperatorEthWei(2n * 10n ** 18n);
+    let highGasInvalidate = false;
+    const wrappedRpc: RpcClient = {
+      request: (m, p) => world.rpc.request(m, p),
+      async batch(calls) {
+        const res = await world.rpc.batch(calls);
+        if (!highGasInvalidate) return res;
+        return calls.map((c, idx) => {
+          if (c.method === 'eth_getBlockByNumber' && c.params[0] === 'latest' && res[idx]?.ok) {
+            return { ok: true as const, result: { ...(res[idx]!.result as Record<string, unknown>), baseFeePerGas: toQuantity(200_000_000_000n) } };
+          }
+          if (c.method === 'eth_estimateGas' && res[idx]?.ok) {
+            const txObj = c.params[0] as { data?: string };
+            const isInvalidate = txObj?.data?.toLowerCase().startsWith(encodeInvalidateOrdersCall(['0x' + '11'.repeat(32) + world.vaultAddress.slice(2) + '67000000']).slice(0, 10));
+            return { ok: true as const, result: toQuantity(isInvalidate ? 260_000n : 45_000n) };
+          }
+          return res[idx]!;
+        });
+      },
+    };
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.10', shortQty: '0' });
+    const l205 = createApyxL205Coordinator({ allowConcurrentSameAccount: false });
+    let snap = makeSnapshot({ now, cappedCr: 0.99, cappedCrRoundId: '100', strcMark: 100, strcOracleUsd: 100 });
+    const eng = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => snap,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      l205Coordinator: l205,
+      cowClient: cow.client,
+      createRpcClient: () => wrappedRpc,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      await eng.start({
+        requestId: 'p2-23-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: world.vaultAddress, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      await eng.tick();
+      assert.equal(eng.stateView().activeOrders.length, 3);
+      assert.equal(l205.busySymbols().has('STRCUSDT'), true);
+
+      // 触发高 Gas invalidateOrders -> 自动回退 bumpOrderEpoch() 成功发出 -> 必须清除冻结 blockReason 且全部旧 epoch 挂单均标 canceling！
+      highGasInvalidate = true;
+      now += 10_000;
+      nowSec = Math.floor(now / 1000);
+      await world.updateOracleCr(97_000_000n, nowSec);
+      snap = makeSnapshot({ now, cappedCr: 0.97, cappedCrRoundId: '101', strcMark: 100, strcOracleUsd: 100 });
+      await eng.tick();
+      assert.equal(world.broadcastVaultCalls[0]?.fn, 'bumpOrderEpoch');
+      assert.equal(eng.stateView().blockReason, null, 'P2-3：回退 bumpOrderEpoch 发出成功后必须清除前次 invalidateOrders 写入的冻结 blockReason');
+      assert.ok(eng.stateView().activeOrders.every(o => o.status === 'canceling' && o.cancelRequestedAt !== null), 'P2-3：bumpOrderEpoch 必须将同金库全部旧 epoch 挂单标为 canceling');
+
+      // 结清 bumpOrderEpoch 后调用 vaultEmergencyPause -> 必须释放 L205 activeClaim（P2-2）！
+      highGasInvalidate = false;
+      await world.minePending();
+      now += 5_000;
+      await eng.tick();
+      await eng.vaultEmergencyPause({ requestId: 'p2-2-ep', confirmWallet: world.vaultAddress }, 's1');
+      assert.equal(eng.stateView().status, 'halted');
+      // 结清链上 emergencyPause 回执与全部旧买单归档后，cow 既无在途单也不应滞留 L205 activeClaim
+      await world.minePending();
+      for (const o of eng.store.listTrackingCowOrders('live')) {
+        eng.store.confirmCowArchive(o, 'canceled', { hash: fakeBlockHash(26_600_005), anchorHash: fakeBlockHash(26_600_005) }, now);
+      }
+      now += 5_000;
+      await eng.tick();
+      assert.equal(l205.busySymbols().has('STRCUSDT'), false, 'P2-2：vaultEmergencyPause 停机并结清在途后，L205 busySymbols 不应因滞留 activeClaim 持续报忙');
+      const peerTry = l205.beginActivation('flash_loop', TEST_BINANCE_KEY);
+      assert.equal(peerTry.ok, true, 'P2-2：vaultEmergencyPause 停机后必须调用 releaseL205ActiveClaim 释放占号锁');
+      if (peerTry.ok) l205.releaseActivation('flash_loop', peerTry.token);
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 6) P3-1：stopped 态晚成交退出卖单平空遭遇 ADL 截断 -> unwindAfterSellFill 必须立即转 attention 并停机，不等下一拍 ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p3-1-'));
+    let now = 1_800_000_000_000;
+    const cow = makeFakeCow();
+    const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '2.00' }; // 本地 3.90 vs 远端仅 2.00（ADL 缺口 1.90）
+    const bn = makeFakeBinance(bnState);
+    const trades: ReturnType<typeof tradeLog>[] = [];
+    const filledMap = new Map<string, bigint>();
+    const adlRpc: RpcClient = {
+      async request(method, params) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const tag = params[0];
+          const h = tag === 'latest' || tag === 'finalized' ? 25_000_010 : Number(tag);
+          return { number: toQuantity(h), timestamp: toQuantity(Math.floor(now / 1000)), baseFeePerGas: '0x3b9aca00', hash: fakeBlockHash(h), parentHash: fakeBlockHash(Math.max(0, h - 1)) };
+        }
+        if (method === 'eth_getLogs') return logsForBlock(trades, params[0] as Parameters<typeof logsForBlock>[1]);
+        if (method === 'eth_call') {
+          const callObj = params[0] as { to: string; data: string };
+          if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+            for (const [uid, amt] of filledMap) {
+              if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) return coder.encode(['uint256'], [amt]);
+            }
+            return coder.encode(['uint256'], [0n]);
+          }
+          if (callObj.to.toLowerCase() === historyAddress) {
+            return numericHistoryHash(callObj.data, params[1], 25_000_010);
+          }
+          return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+        }
+        return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+      },
+      async batch(calls) {
+        const out: RpcOutcome[] = [];
+        for (const c of calls) out.push({ ok: true, result: await this.request(c.method, c.params) });
+        return out;
+      },
+    };
+    const eng = new ApyxExecEngine({
+      dataDir: dir,
+      getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: 0.99 }),
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client,
+      createRpcClient: () => adlRpc,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await eng.setupWallet({ privateKey: TEST_PK });
+      const pos = heldApxPosition('pos-p3-1-adl', now);
+      const fullApx = BigInt(pos.apxQtyRaw);
+      eng.store.insertPosition({ ...pos, status: 'hedged', targetStrcQty: '3.90', hedgedStrcQty: '3.90' });
+      recordProvenBuy(eng, pos.id, now);
+      const sellOrd = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, fullApx, 950_000_000n, true);
+      fillCowReport(sellOrd);
+      cow.orders.set(sellOrd.uid, sellOrd);
+      filledMap.set(sellOrd.uid, fullApx);
+      trades.push(tradeLog(sellOrd, toQuantity(25_000_005), fakeBlockHash(25_000_005)));
+      eng.store.insertCowOrder({
+        orderUid: sellOrd.uid, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: sellOrd.sellToken, buyToken: sellOrd.buyToken,
+        sellAmountRaw: sellOrd.sellAmount, buyAmountRaw: sellOrd.buyAmount, executedSellRaw: '0',
+        executedBuyRaw: '0', accountedApxRaw: '0', limitPriceUsd: 0.95, anchorCrAtCreate: 0.99,
+        discountPct: null, validTo: sellOrd.validTo, status: 'open', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      // 引擎处于 stopped 态，tick 仍处理晚成交卖单 -> 触发 ADL 截断平清 2.00 后立即转 attention + halted（绝不滞留 unwinding）
+      assert.equal(eng.stateView().status, 'stopped');
+      await eng.tick();
+      const after = eng.store.getPosition(pos.id)!;
+      assert.equal(after.unwoundStrcQty, '2');
+      assert.equal(after.status, 'attention', 'P3-1：stopped 态晚成交平空遇 ADL 漂移必须立即转 attention');
+      assert.match(after.attentionReason ?? '', /ADL/);
+      assert.equal(eng.stateView().status, 'halted');
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 7) #62 P1 & P2 回归：非尾片部分成交留 [minQty, minNotional/price) 尾差无缝滚入后续切片全成 100%；provisionalState!==null 不被风控全撤；兄弟块重组 updateProvisionalOrderBlock ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-62-'));
+    const store = ApyxExecStore.openInDir(dir);
+    let now = 1_800_000_000_000;
+    try {
+      // (a) #62 P1：213.84 STRC 拆 4 片（每片 53.46），第 0 片部分成交 53.43 留 0.03（$3 < $5 minNotional）-> 无缝滚入后续切片 100% 全部 LIMIT_IOC 成交！
+      const bnState = { now: () => now, bid: '100.00', ask: '100.10', shortQty: '0' };
+      const bn = makeFakeBinance(bnState);
+      let sliceCallIdx = 0;
+      const dustSliceConn: VenueConnector = {
+        ...bn.connector,
+        async instrument(symbol, opts) {
+          const base = await bn.connector.instrument(symbol, opts);
+          return { ...base, quantityStep: '0.01', minQuantity: '0.01', minNotional: '5' };
+        },
+        async place(_binding, req, opts) {
+          sliceCallIdx++;
+          opts?.beforeSend?.();
+          const fillQty = sliceCallIdx === 1
+            // 第 0 片故意少成交 0.03（$3 < $5 minNotional），但 >= minQty=0.01
+            ? (Number(req.quantity) - 0.03).toFixed(2)
+            : Number(req.quantity).toFixed(2);
+          bnState.shortQty = (Number(bnState.shortQty) + Number(fillQty)).toFixed(2);
+          bn.placed.push(req);
+          return {
+            clientOrderId: req.clientOrderId, remoteId: `rm-dust-${sliceCallIdx}`, symbol: req.symbol, side: req.side,
+            quantity: req.quantity, filledQuantity: fillQty, averagePrice: '100.00',
+            status: sliceCallIdx === 1 ? 'canceled' : 'filled', terminal: true, updatedAt: now,
+          };
+        },
+      };
+      const hedgerDust = new ApyxStrcHedger({
+        store,
+        binance: dustSliceConn,
+        binanceBinding: BINANCE_BINDING,
+        fetchDepth: async () => ({
+          bids: [['100.00', '20'], ['99.95', '20'], ['99.90', '20'], ['99.85', '20'], ['99.80', '20']],
+          asks: [['100.10', '20'], ['100.15', '20'], ['100.20', '20'], ['100.25', '20'], ['100.30', '20']],
+        }),
+        now: () => now,
+        sleep: async () => {},
+        log: () => {},
+      });
+      const dustPos = heldApxPosition('pos-62-dust', now);
+      const bigUsdc = 25_000n * 10n ** 6n;
+      const bigApx = 27_000n * 10n ** 18n;
+      store.insertPosition({
+        ...dustPos, status: 'hedging', entryUsdcRaw: bigUsdc.toString(), apxQtyRaw: bigApx.toString(),
+        targetStrcQty: '213.84', hedgedStrcQty: '0',
+      });
+      const buyDust = historicalCowOrder(TEST_ADDR, Math.floor(now / 1000) + 120, bigUsdc, bigApx);
+      fillCowReport(buyDust);
+      store.insertCowOrder({
+        orderUid: buyDust.uid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: dustPos.id,
+        binanceAccountKey: TEST_BINANCE_KEY, owner: TEST_ADDR, sellToken: buyDust.sellToken, buyToken: buyDust.buyToken,
+        sellAmountRaw: buyDust.sellAmount, buyAmountRaw: buyDust.buyAmount, executedSellRaw: buyDust.sellAmount,
+        executedBuyRaw: buyDust.buyAmount, accountedApxRaw: buyDust.buyAmount, limitPriceUsd: 0.92, anchorCrAtCreate: 0.99,
+        discountPct: 8, validTo: buyDust.validTo, status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyDust.uid)!, 'filled', { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) }, now);
+
+      const dustRes = await hedgerDust.hedgePosition(dustPos.id, { ...DEFAULT_APYX_EXEC_CONFIG, hedgeMarketFallback: false }, new AbortController().signal);
+      assert.equal(dustRes.ok, true, '#62 P1：非尾片留 0.03（<$5 minNotional）尾差须无缝滚入后续切片 100% 成交');
+      assert.equal(dustRes.filledQty, '213.84', '#62 P1：尾差滚入后续切片后总成交量须精确达到 213.84');
+      assert.equal(bn.placed.length, 4, '#62 P1：不应浪费额外重试，应恰好 4 片全成');
+      assert.ok(bn.placed.every(o => o.type === 'limit' && o.timeInForce === 'ioc'));
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // (b) #62 P2 #1 & #2：provisionalState !== null 买单绝不被 syncBuyLadder Step 1 / cancelAllActiveBuyOrders 误撤；兄弟块重组刷新块高哈希并保留对冲
+    const dir2 = mkdtempSync(join(tmpdir(), 'apyx-r3-62-eng-'));
+    let latestHeight = 25_000_002;
+    const finalizedHeight = 24_999_990;
+    const hashByHeight = new Map<number, string>([[25_000_000, fakeBlockHash(25_000_000)]]);
+    const trades2: ReturnType<typeof tradeLog>[] = [];
+    const filled2 = new Map<string, bigint>();
+    const cow2 = makeFakeCow();
+    const bnState2 = { now: () => now, bid: '100', ask: '100.10', shortQty: '0' };
+    const bn2 = makeFakeBinance(bnState2);
+    let cappedCr2 = 0.99;
+    const rpc2: RpcClient = {
+      async request(method, params) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const tag = params[0];
+          const h = tag === 'latest' ? latestHeight : tag === 'finalized' ? finalizedHeight : Number(tag);
+          return { number: toQuantity(h), timestamp: toQuantity(Math.floor(now / 1000)), baseFeePerGas: '0x3b9aca00', hash: hashByHeight.get(h) ?? fakeBlockHash(h), parentHash: fakeBlockHash(Math.max(0, h - 1)) };
+        }
+        if (method === 'eth_getLogs') return logsForBlock(trades2, params[0] as Parameters<typeof logsForBlock>[1]);
+        if (method === 'eth_call') {
+          const callObj = params[0] as { to: string; data: string };
+          const blockRef = params[1] as { blockHash?: string } | string;
+          if (callObj.to.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+            const refHash = typeof blockRef === 'object' ? blockRef?.blockHash?.toLowerCase() : null;
+            if (refHash === fakeBlockHash(finalizedHeight).toLowerCase()) return coder.encode(['uint256'], [0n]);
+            for (const [uid, amt] of filled2) {
+              if (callObj.data.toLowerCase().includes(uid.slice(2).toLowerCase())) return coder.encode(['uint256'], [amt]);
+            }
+            return coder.encode(['uint256'], [0n]);
+          }
+          return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+        }
+        return makeFakeRpc({ blockTime: () => Math.floor(now / 1000) }).request(method, params);
+      },
+      async batch(calls) {
+        const out: RpcOutcome[] = [];
+        for (const c of calls) out.push({ ok: true, result: await this.request(c.method, c.params) });
+        return out;
+      },
+    };
+    const eng2 = new ApyxExecEngine({
+      dataDir: dir2,
+      getMonitorSnapshot: () => makeSnapshot({ now, cappedCr: cappedCr2, cappedCrRoundId: cappedCr2 === 0.99 ? '100' : '101', strcMark: 100, strcOracleUsd: 100 }),
+      binance: bn2.connector,
+      binanceBinding: BINANCE_BINDING,
+      cowClient: cow2.client,
+      createRpcClient: () => rpc2,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    try {
+      await eng2.setupWallet({ privateKey: TEST_PK });
+      await eng2.start({
+        requestId: 'r3-62-start', mode: 'live', expectedRevision: 1,
+        confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 's1');
+      await eng2.tick();
+      const t0 = eng2.stateView().activeOrders.find(o => o.tierIndex === 0)!;
+      const r0 = cow2.orders.get(t0.orderUid)!;
+      fillCowReport(r0);
+      filled2.set(t0.orderUid, BigInt(t0.sellAmountRaw));
+      trades2.push(tradeLog(r0, toQuantity(25_000_000), fakeBlockHash(25_000_000)));
+      now += 5_000;
+      await eng2.tick();
+      assert.equal(eng2.store.getCowOrder(t0.orderUid)?.provisionalState, 'provisional_hedged');
+      assert.equal(bn2.placed.length, 1);
+
+      // 兄弟块重组：原块 25_000_000 被替换（fakeBlockHash(25_000_000)=0xaa..aa -> 0xcc..cc）但交易重入 25_000_002（2 确认），latest filledAmount 仍等于 sellAmount -> updateProvisionalOrderBlock 刷新新块高/哈希且保留对冲
+      hashByHeight.set(25_000_000, '0x' + 'cc'.repeat(32));
+      const newBlockNum = 25_000_002;
+      const newBlockHash = '0x' + 'bb'.repeat(32);
+      hashByHeight.set(newBlockNum, newBlockHash);
+      latestHeight = newBlockNum + 2;
+      trades2.length = 0;
+      trades2.push(tradeLog(r0, toQuantity(newBlockNum), newBlockHash));
+      now += 5_000;
+      await eng2.tick();
+      assert.equal(eng2.store.getCowOrder(t0.orderUid)?.provisionalBlockNumber, newBlockNum, '#62 P2-2：兄弟块重组后必须刷新 provisionalBlockNumber');
+      assert.equal(eng2.store.getCowOrder(t0.orderUid)?.provisionalBlockHash, newBlockHash, '#62 P2-2：兄弟块重组后必须刷新 provisionalBlockHash');
+      assert.equal(bn2.placed.length, 1, '#62 P2-2：兄弟块重组重入规范链不得误平有效 STRC 对冲');
+
+      // 触发风控急跌全撤（cancelAllActiveBuyOrders）与 syncBuyLadder Step 1：已 2 确认预对冲的 t0 绝不可进入撤单批次，而其余 2 档活跃买单必须被撤！
+      const cancelsBefore = cow2.canceledBatches.length;
+      cappedCr2 = 0.80; // 跌破 minCappedCr -> triggerHalt -> cancelAllActiveBuyOrders
+      now += 5_000;
+      await eng2.tick();
+      assert.equal(eng2.stateView().status, 'halted', '#68：跌破 minCappedCr 必须触发 halted');
+      const canceledUids = cow2.canceledBatches.slice(cancelsBefore).flat();
+      assert.ok(canceledUids.length >= 2, `#68：风控全撤必须撤销其余 2 档未成交买单（防止空批次弱断言），实际 ${canceledUids.length}`);
+      assert.equal(canceledUids.includes(t0.orderUid), false, '#62 P2-1：cancelAllActiveBuyOrders 绝不可把 provisional_hedged 买单送入撤单批次');
+      assert.equal(eng2.store.getCowOrder(t0.orderUid)?.provisionalState, 'provisional_hedged');
+    } finally {
+      await eng2.drain();
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  }
+});
+
+test('变基复核回归 [#85 P1-1]：跨 CR 轮次（paused / 首拍）绝不泄漏上一轮 lastCrStrcPrice 绕过错位 fail-closed 或覆盖新轮 K 线', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-p1-1-cross-round-'));
+  let now = 1_800_000_000_000;
+  const bnState = { now: () => now, bid: '99.95', ask: '100.05', shortQty: '0', longQty: '0' };
+  const bn = makeFakeBinance(bnState);
+  const cow = makeFakeCow();
+  const rpc = makeFakeRpc({
+    usdcBal: 10_000n * 10n ** 6n,
+    usdcAllow: 10_000n * 10n ** 6n,
+    apxBal: 0n,
+    apxAllow: 0n,
+    blockTime: () => Math.floor(now / 1000),
+  });
+  let snap = makeSnapshot({ now, cappedCr: 0.98, cappedCrRoundId: '100', strcMark: 100, strcOracleUsd: 100 });
+  const eng = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => rpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await eng.setupWallet({ privateKey: TEST_PK });
+    await eng.start({
+      requestId: 'p1-1-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    // 轮次 100：对齐并持久化 last_cr_round_id='100', last_cr_strc_price='100'
+    await eng.tick();
+    assert.equal(eng.store.getMeta('last_cr_round_id'), '100');
+    assert.equal(eng.store.getMeta('last_cr_strc_price'), '100');
+
+    // 暂停引擎（paused 态不再走 step 7 checkRiskAndMaybeHalt，但 stateView/退出评估仍调 computeAnchorForSnapshot）
+    await eng.pause({ requestId: 'p1-1-pause', expectedSessionId: eng.stateView().sessionId! }, 's1');
+    assert.equal(eng.stateView().status, 'paused');
+
+    // CR 切换至新轮次 101，且 STRC 预言机比 CR 晚更新 20 分钟、缺失 K 线基准 -> 绝不可泄漏轮次 100 的 $100 绕过 fail-closed
+    // 选 $95（若泄漏旧基线 $100 则 0.96*(1-0.8*5%)=0.9216 >= 0.85 会误放行 ok:true），并在 paused 态 tick 刷新盘口不走 step 7
+    now += 60_000;
+    bnState.bid = '94.95';
+    bnState.ask = '95.05';
+    const base101 = makeSnapshot({ now, cappedCr: 0.96, cappedCrRoundId: '101', strcMark: 95, strcOracleUsd: 95 });
+    snap = {
+      ...base101,
+      protocol: {
+        ...base101.protocol,
+        cappedCrUpdatedAt: now - 25 * 60_000,
+        strcOracleUpdatedAt: now - 5 * 60_000,
+        strcRefUsd: null,
+        strcRefAt: null,
+        strcRefSource: null,
+      },
+    };
+    await eng.tick();
+    const skewedView = eng.stateView();
+    assert.equal(skewedView.anchor.strcSource, 'binance_connector', 'P1-1：必须持有新鲜 Binance 盘口，避免因 stale 假阳性通过');
+    assert.equal(skewedView.anchor.ok, false, 'P1-1：跨轮次缺 K 线且预言机错位时必须 fail-closed，严禁复用上一轮 lastCrStrcPrice');
+    assert.match(skewedView.anchor.reason ?? '', /缺少 CR 时刻基价/);
+
+    // 新轮次 101 具备精确对齐的 binance_kline=$90（低于旧轮 $100），现价 $90 -> 锚应为 0.96（不被旧轮 $100 重复扣减）
+    bnState.bid = '89.95';
+    bnState.ask = '90.05';
+    snap = {
+      ...base101,
+      protocol: {
+        ...base101.protocol,
+        cappedCrUpdatedAt: now - 25 * 60_000,
+        strcOracleUpdatedAt: now - 5 * 60_000,
+        strcRefUsd: 90,
+        strcRefAt: now - 25 * 60_000,
+        strcRefSource: 'binance_kline',
+      },
+    };
+    await eng.tick();
+    const klineView = eng.stateView();
+    assert.equal(klineView.anchor.strcSource, 'binance_connector', 'P1-1：必须持有新鲜 Binance 盘口参与 delta 折算');
+    assert.equal(klineView.anchor.ok, true);
+    assert.equal(klineView.anchor.liveEstimatedCr, 0.96, 'P1-1：新轮次 liveEstimatedCr 必须按精确 binance_kline=$90 算得 0.96');
+    assert.equal(klineView.anchor.anchorCr, 0.96, 'P1-1：新轮次 binance_kline 基准不得被旧轮更高的 lastCrStrcPrice 覆盖');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('变基复核回归 [#85 P1-2]：盘前/夜盘 strcTs < crTs - 5m 不得将旧收盘 strcOracleUsd 写入基线；仅 5m 内新鲜 Binance 连接器盘口可回落', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-p1-2-premarket-'));
+  let now = 1_800_000_000_000;
+  const bnState = { now: () => now, bid: '91.61', ask: '91.71', shortQty: '0', longQty: '0' };
+  const bn = makeFakeBinance(bnState);
+  const cow = makeFakeCow();
+  const rpc = makeFakeRpc({
+    usdcBal: 10_000n * 10n ** 6n,
+    usdcAllow: 10_000n * 10n ** 6n,
+    apxBal: 0n,
+    apxAllow: 0n,
+    blockTime: () => Math.floor(now / 1000),
+  });
+  // 2026-12-07 实况：CR 在 90 分钟前盘前更新（round=805），Chainlink STRC 仍停在 58 小时前的上周五收盘 $87.10，缺 binance_kline
+  const makePreMarketSnap = (over: {
+    roundId: string;
+    crAgeMs: number;
+    strcOracleAgeMs: number;
+    strcRefUsd?: number | null;
+    strcRefSource?: 'binance_kline' | 'hyperliquid_kline' | 'chainlink' | null;
+  }) => {
+    const base = makeSnapshot({ now, cappedCr: 0.9277, cappedCrRoundId: over.roundId, strcMark: 91.66, strcOracleUsd: 87.10 });
+    return {
+      ...base,
+      protocol: {
+        ...base.protocol,
+        cappedCrUpdatedAt: now - over.crAgeMs,
+        strcOracleUpdatedAt: now - over.strcOracleAgeMs,
+        strcRefUsd: over.strcRefUsd ?? null,
+        strcRefAt: over.strcRefUsd ? now - over.crAgeMs : null,
+        strcRefSource: over.strcRefSource ?? null,
+      },
+    };
+  };
+  let snap = makePreMarketSnap({ roundId: '805', crAgeMs: 90 * 60_000, strcOracleAgeMs: 58 * 3_600_000 });
+  const eng = new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: bn.connector,
+    binanceBinding: BINANCE_BINDING,
+    cowClient: cow.client,
+    createRpcClient: () => rpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await eng.setupWallet({ privateKey: TEST_PK });
+    await eng.start({
+      requestId: 'p1-2-start', mode: 'live', expectedRevision: 1,
+      confirmWallet: TEST_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 's1');
+    await eng.tick();
+    assert.equal(eng.store.getMeta('last_cr_round_id'), '805');
+    assert.equal(eng.store.getMeta('last_cr_strc_price'), null, 'P1-2：盘前 strcTs < crTs - 5m 且 CR 已过 5m 时绝不可写入周五收盘价 $87.10');
+
+    // 美股开盘后 Chainlink STRC 晚于 CR 更新 20m 且仍缺 K 线 -> 刷盘口并 tick 必须严格 fail-closed，不可因旧收盘价绕过且零新挂单
+    now += 60_000;
+    const postsBefore = cow.postCalls;
+    snap = makePreMarketSnap({ roundId: '805', crAgeMs: 91 * 60_000, strcOracleAgeMs: 71 * 60_000 });
+    await eng.tick();
+    const openView = eng.stateView();
+    assert.equal(openView.anchor.strcSource, 'binance_connector', 'P1-2：必须持有新鲜 Binance 盘口，避免因 stale 假阳性通过');
+    assert.equal(openView.anchor.ok, false, 'P1-2：开盘后预言机错位且无基线必须 fail-closed');
+    assert.match(openView.anchor.reason ?? '', /缺少 CR 时刻基价/);
+    assert.equal(cow.postCalls, postsBefore, 'P1-2：开盘错位 fail-closed 期间严禁挂出新买单');
+
+    // 新轮次 806 刚在 30 秒前更新（crIsRecent=true）且实盘 Binance 连接器盘口新鲜（$91.66）-> 写入 $91.66 而非周五收盘 $87.10
+    now += 60_000;
+    snap = makePreMarketSnap({ roundId: '806', crAgeMs: 30_000, strcOracleAgeMs: 58 * 3_600_000 });
+    await eng.tick();
+    assert.equal(eng.store.getMeta('last_cr_round_id'), '806');
+    assert.equal(eng.store.getMeta('last_cr_strc_price'), '91.66', 'P1-2：CR 更新 5m 内且 Binance 盘口新鲜时应写入实时盘口 $91.66 而非旧收盘价');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // observe 模式无 Binance 连接器（strcLive.source === 'monitor'）：即使 CR 在 30 秒前更新，也不得把监控公开价写入 last_cr_strc_price
+  const dirObs = mkdtempSync(join(tmpdir(), 'apyx-p1-2-observe-'));
+  const obsSnap = makePreMarketSnap({ roundId: '807', crAgeMs: 30_000, strcOracleAgeMs: 58 * 3_600_000 });
+  const engObs = new ApyxExecEngine({
+    dataDir: dirObs,
+    getMonitorSnapshot: () => obsSnap,
+    cowClient: cow.client,
+    createRpcClient: () => rpc,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+  try {
+    await engObs.start({ requestId: 'p1-2-obs', mode: 'observe', expectedRevision: 1 }, 's-obs');
+    await engObs.tick();
+    assert.equal(engObs.store.getMeta('last_cr_round_id'), '807');
+    assert.equal(engObs.store.getMeta('last_cr_strc_price'), null, 'P1-2：非 binance_connector 报价不得写入 last_cr_strc_price');
+  } finally {
+    await engObs.drain();
+    rmSync(dirObs, { recursive: true, force: true });
+  }
 });

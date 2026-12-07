@@ -4,6 +4,7 @@
 // 2) 每次发起 eth_sendTransaction 前实时重读 eth_chainId（须为以太坊主网 0x1）与 eth_accounts（校验地址匹配/防切号防切链）；
 // 3) 仅经由浏览器插件标准接口发交易，前端与服务端均永不接触用户冷钱包私钥。
 
+import { DEFAULT_ETH_RPC_URLS, validEthRpcUrl } from '../../src/apyx/contracts.ts';
 import { normalizedApyxAddress, sameApyxAddress } from './apyx-address.ts';
 
 export interface Eip1193Provider {
@@ -38,68 +39,130 @@ export interface BrowserTxReceipt {
 }
 
 export interface PendingBrowserTxRecord {
-  txHash: string | null;
-  kind: 'deploy' | 'owner_action';
+  txHash: string;
+  kind: 'owner_action';
   label: string;
-  from: string | null;
+  from: string;
   startedAt: number;
-  operatorAddress?: string;
   vaultAddress?: string;
-  contractAddress?: string;
-  expectedNonce?: string;
-  setupId?: string;
-  releasedLegacy?: true;
-  creationOwner?: string;
-  historical?: true;
-  deploymentDigest?: string;
-  retryAt?: number;
-  conflict?: string;
-  candidateHash?: string;
-  operation?: 'operator' | 'reset';
-  requestId?: string;
-  previousHash?: string;
-  revision?: string;
-  walletRequestId?: string;
-  archived?: true;
-  finalizedRevert?: true;
 }
 
 export interface PendingBrowserTxScope {
-  kind?: 'deploy' | 'owner_action';
-  operatorAddress?: string;
+  kind?: 'owner_action';
   vaultAddress?: string;
 }
 
-export interface InspectedVaultSource {
-  hash: string;
-  contractAddress: string;
-  owner: string;
-  operator: string;
-  legacy: boolean;
+export const READONLY_MAINNET_RPC_PRESETS: readonly { label: string; url: string }[] = [
+  { label: 'PublicNode', url: DEFAULT_ETH_RPC_URLS[0] },
+  { label: 'LlamaRPC', url: DEFAULT_ETH_RPC_URLS[1] },
+  { label: '1RPC', url: DEFAULT_ETH_RPC_URLS[2] },
+  { label: 'dRPC', url: DEFAULT_ETH_RPC_URLS[3] },
+];
+
+/** 与 src/http-public.ts APP_HEADERS connect-src 精确同步的只读主网公开 RPC 源站白名单（无通配符）。 */
+export const READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS: ReadonlySet<string> = new Set(
+  READONLY_MAINNET_RPC_PRESETS.map(p => new URL(p.url).origin),
+);
+
+const READONLY_RPC_ALLOWED_METHODS = new Set([
+  'eth_chainId',
+  'eth_getBlockByNumber',
+  'eth_getCode',
+  'eth_call',
+  'eth_getBalance',
+  'eth_getTransactionReceipt',
+]);
+
+export function isValidReadOnlyRpcUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!validEthRpcUrl(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS.has(parsed.origin);
+  } catch {
+    return false;
+  }
 }
 
-export function canDiscardBrowserDeployment(record: PendingBrowserTxRecord | null): boolean {
-  return Boolean(record?.conflict && (record.historical || record.finalizedRevert));
-}
+/**
+ * 构造浏览器端独立只读以太坊 JSON-RPC 提供者（用于纯 Safe 无插件模式 L216 独立链上核验）。
+ * 严格限定页面 CSP connect-src 精确白名单源站与只读方法，拒绝任何签名/发交易请求；credentials='omit'、redirect='error'、单次有界超时。
+ */
+export function createReadOnlyJsonRpcProvider(
+  rpcUrl: string,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Eip1193Provider {
+  const url = rpcUrl.trim();
+  if (!isValidReadOnlyRpcUrl(url)) {
+    throw new Error('纯 Safe 浏览器直连仅允许页面 CSP 白名单预设主网只读 RPC（PublicNode / LlamaRPC / 1RPC / dRPC）；如需使用自定义节点，请改用浏览器钱包插件（EIP-1193）');
+  }
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    throw new Error('当前运行环境不支持 fetch，无法连接独立只读 RPC');
+  }
+  const timeoutMs = Math.max(500, options.timeoutMs ?? 12_000);
+  let seq = 0;
 
-export function trackedDeploymentHash(record: PendingBrowserTxRecord | null) {
-  return record?.candidateHash ?? record?.txHash ?? null;
-}
-
-/** 钱包替换交易只能沿用此次确认的发送人、nonce、CREATE 地址和完整构造意图。 */
-export function sameBrowserDeployment(a: PendingBrowserTxRecord | null, b: PendingBrowserTxRecord): boolean {
-  return !!a && !!a.expectedNonce && !!a.contractAddress && !!a.deploymentDigest && a.kind === 'deploy' && b.kind === 'deploy'
-    && sameApyxAddress(a.operatorAddress, b.operatorAddress) && sameApyxAddress(a.from, b.from) && a.startedAt === b.startedAt
-    && a.setupId === b.setupId && a.expectedNonce === b.expectedNonce && sameApyxAddress(a.contractAddress, b.contractAddress) && a.deploymentDigest === b.deploymentDigest;
+  return {
+    async request({ method, params = [] }) {
+      if (!READONLY_RPC_ALLOWED_METHODS.has(method)) {
+        throw new Error(`独立只读 RPC 拒绝非只读方法：${method}`);
+      }
+      const id = ++seq;
+      const ctrl = new AbortController();
+      const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+      let res: Response;
+      try {
+        res = await fetchFn(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [...params] }),
+          credentials: 'omit',
+          redirect: 'error',
+          signal: ctrl.signal,
+        });
+      } catch (err) {
+        globalThis.clearTimeout(timer);
+        if (ctrl.signal.aborted) {
+          throw new Error('独立只读主网 RPC 请求超时，请切换其他预设节点或改用浏览器钱包插件核验');
+        }
+        throw new Error(
+          `无法直连独立只读主网 RPC（节点不可达或受网络/CORS 限制）：请切换其他预设只读节点或连接浏览器钱包插件（EIP-1193）核验（${err instanceof Error ? err.message.slice(0, 80) : 'network error'}）`,
+        );
+      }
+      try {
+        if (!res.ok) {
+          throw new Error(`独立只读主网 RPC 返回 HTTP ${res.status}`);
+        }
+        const json = await res.json() as {
+          jsonrpc?: unknown;
+          id?: unknown;
+          result?: unknown;
+          error?: { code?: unknown; message?: unknown };
+        };
+        if (!json || typeof json !== 'object' || json.jsonrpc !== '2.0' || json.id !== id) {
+          throw new Error('独立只读主网 RPC 返回格式异常');
+        }
+        if (json.error) {
+          const msg = typeof json.error.message === 'string' && json.error.message.trim()
+            ? json.error.message.trim().slice(0, 160)
+            : `RPC 错误 (${String(json.error.code ?? 'unknown')})`;
+          throw new Error(msg);
+        }
+        return json.result;
+      } finally {
+        globalThis.clearTimeout(timer);
+      }
+    },
+  };
 }
 
 const validEthAddress = (input: unknown) => normalizedApyxAddress(input) !== null;
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
-const RPC_NONCE_RE = /^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i;
 export const ETH_MAINNET_CHAIN_HEX = '0x1';
 const PENDING_TX_STORAGE_KEY = 'tp:apyx:pending-browser-tx:v1';
-const pendingDeployKey = (operator: string) => `tp:apyx:deploy:${operator.toLowerCase()}:v1`;
 
 interface Eip6963AnnounceDetail {
   info?: { uuid?: unknown; name?: unknown; rdns?: unknown };
@@ -297,7 +360,7 @@ export async function switchToEthereumMainnet(provider: Eip1193Provider): Promis
 
 /**
  * 经浏览器钱包签署并广播以太坊主网交易：
- * 发送前实时重查 eth_chainId === 0x1 与 eth_accounts[0]，防止弹窗前用户切链或切号造成误签。
+ * 发送前实时重查 eth_chainId === 0x1 与 eth_accounts[0]，显式写入 chainId: '0x1'，防止弹窗前用户切链或切号造成误签。
  */
 export async function sendBrowserTx(
   provider: Eip1193Provider,
@@ -307,14 +370,11 @@ export async function sendBrowserTx(
     to: string | null;
     data: string;
     valueHex?: string;
-    expectedNonce?: string;
-    onWalletRequest?: () => void;
   },
 ): Promise<{ txHash: string; from: string }> {
-  const [chainRaw, accountsRaw, nonceRaw] = await Promise.all([
+  const [chainRaw, accountsRaw] = await Promise.all([
     provider.request({ method: 'eth_chainId' }),
     provider.request({ method: 'eth_accounts' }),
-    params.expectedNonce === undefined ? undefined : provider.request({ method: 'eth_getTransactionCount', params: [params.expectedFrom, 'pending'] }),
   ]);
   const chainIdHex = normalizeChainIdHex(chainRaw);
   if (chainIdHex !== ETH_MAINNET_CHAIN_HEX) {
@@ -335,9 +395,9 @@ export async function sendBrowserTx(
     const trimmed = typeof addr === 'string' ? addr.trim() : '';
     return Boolean(trimmed && validEthAddress(trimmed) && activeLower === trimmed.toLowerCase());
   })) {
-    throw new Error('冷热分权拦截：当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包或独立部署钱包');
+    throw new Error('冷热分权拦截：当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包或独立钱包');
   }
-  if (params.to !== null && (!validEthAddress(params.to) || params.to.toLowerCase() === ZERO_ADDR)) {
+  if (typeof params.to !== 'string' || !validEthAddress(params.to) || params.to.toLowerCase() === ZERO_ADDR) {
     throw new Error('目标合约地址格式无效');
   }
   if (!/^0x[0-9a-fA-F]+$/.test(params.data) || params.data.length % 2 !== 0) {
@@ -346,20 +406,12 @@ export async function sendBrowserTx(
 
   const txObject: Record<string, string> = {
     from: activeLower,
+    to: params.to.toLowerCase(),
     data: params.data,
     value: params.valueHex ?? '0x0',
+    chainId: ETH_MAINNET_CHAIN_HEX,
   };
-  if (params.to !== null) {
-    txObject.to = params.to.toLowerCase();
-  }
-  if (params.expectedNonce !== undefined) {
-    if (params.to !== null || !RPC_NONCE_RE.test(params.expectedNonce) || typeof nonceRaw !== 'string'
-      || nonceRaw.toLowerCase() !== params.expectedNonce.toLowerCase()) throw new Error('钱包部署 nonce 已变更，请重新核对收款金库地址');
-    txObject.nonce = params.expectedNonce;
-    txObject.chainId = ETH_MAINNET_CHAIN_HEX;
-  }
 
-  params.onWalletRequest?.();
   const txHashRaw = await provider.request({
     method: 'eth_sendTransaction',
     params: [txObject],
@@ -522,190 +574,50 @@ function pendingTxStorageKey(namespace?: string): string {
 export function savePendingBrowserTx(record: PendingBrowserTxRecord, namespace?: string): void {
   try {
     const store = browserSessionStorage();
+    if (!TX_HASH_RE.test(record.txHash) || !validEthAddress(record.from)) return;
     const normalized: PendingBrowserTxRecord = {
-      txHash: record.txHash?.toLowerCase() ?? null,
-      kind: record.kind,
+      txHash: record.txHash.toLowerCase(),
+      kind: 'owner_action',
       label: record.label,
-      from: record.from?.toLowerCase() ?? null,
+      from: record.from.toLowerCase(),
       startedAt: record.startedAt,
-      ...(record.historical ? { historical: true } : {}),
-      ...(record.deploymentDigest ? { deploymentDigest: record.deploymentDigest } : {}),
-      ...(record.expectedNonce && RPC_NONCE_RE.test(record.expectedNonce) ? { expectedNonce: record.expectedNonce } : {}),
-      ...(record.setupId ? { setupId: record.setupId } : {}),
-      ...(record.releasedLegacy ? { releasedLegacy: true } : {}),
-      ...(record.creationOwner ? { creationOwner: record.creationOwner } : {}),
-      ...(record.retryAt !== undefined ? { retryAt: record.retryAt } : {}),
-      ...(record.conflict ? { conflict: record.conflict } : {}),
-      ...(record.candidateHash && TX_HASH_RE.test(record.candidateHash) ? { candidateHash: record.candidateHash.toLowerCase() } : {}),
-      ...(record.operation ? { operation: record.operation } : {}),
-      ...(record.requestId ? { requestId: record.requestId } : {}),
-      ...(record.previousHash ? { previousHash: record.previousHash } : {}),
-      ...(record.revision ? { revision: record.revision } : {}),
-      ...(record.finalizedRevert ? { finalizedRevert: true } : {}),
-      ...(record.operatorAddress && validEthAddress(record.operatorAddress) ? { operatorAddress: record.operatorAddress.toLowerCase() } : {}),
       ...(record.vaultAddress && validEthAddress(record.vaultAddress) ? { vaultAddress: record.vaultAddress.toLowerCase() } : {}),
-      ...(record.contractAddress && validEthAddress(record.contractAddress) && record.contractAddress.toLowerCase() !== ZERO_ADDR
-        ? { contractAddress: record.contractAddress.toLowerCase() }
-        : {}),
     };
-    const text = JSON.stringify(normalized);
     const key = pendingTxStorageKey(namespace);
-    if (!namespace && record.kind === 'deploy' && normalized.operatorAddress) {
-      globalThis.localStorage?.setItem(pendingDeployKey(normalized.operatorAddress), text);
-    }
-    store?.setItem(key, text);
+    store?.setItem(key, JSON.stringify(normalized));
   } catch { /* ignore */ }
-}
-
-export type DeploymentLock = (key: string, write: () => void) => Promise<void>;
-const deploymentLock = (key: string, write: () => void, fallback: DeploymentLock) =>
-  globalThis.navigator?.locks ? navigator.locks.request(key, write) : fallback(key, write);
-
-/** 初次回调只补原哈希。后续钱包请求用独立请求标识，常规链上复查不会使慢签失效。 */
-export async function recordWalletDeploymentHash(intent: PendingBrowserTxRecord, hash: string, revision: string, databaseLock: DeploymentLock, retryRequestId?: string): Promise<PendingBrowserTxRecord | null> {
-  const operator = intent.operatorAddress!, key = pendingDeployKey(operator);
-  let next: PendingBrowserTxRecord | null = null;
-  await deploymentLock(key, () => {
-    const current = readPendingBrowserTx({ kind: 'deploy', operatorAddress: operator });
-    if (!current || current.finalizedRevert || !TX_HASH_RE.test(hash) || !sameBrowserDeployment(current, intent)) return;
-    const observed = hash.toLowerCase();
-    if (retryRequestId !== undefined) {
-      if (current.walletRequestId !== retryRequestId || current.txHash === observed || current.candidateHash === observed) return;
-      next = { ...current, candidateHash: observed, conflict: undefined, retryAt: undefined, revision };
-    } else {
-      if (current.txHash) return;
-      next = { ...current, txHash: observed, revision };
-    }
-    globalThis.localStorage.setItem(key, JSON.stringify(next));
-  }, databaseLock);
-  return next;
-}
-
-/** 同源所有部署入口共用一个 Operator 记录。异步返回只可更新当时读到的版本。 */
-export async function replacePendingDeployment(operator: string, expected: PendingBrowserTxRecord | null, next: PendingBrowserTxRecord | null, databaseLock: DeploymentLock, archive = false): Promise<boolean> {
-  const key = pendingDeployKey(operator);
-  let changed = false;
-  const write = () => {
-    const saved = readPendingBrowserTx({ kind: 'deploy', operatorAddress: operator });
-    if (!expected && (saved || globalThis.localStorage.getItem(key) !== null)) return;
-    if (expected && (!saved || (saved.revision || expected.revision ? saved.revision !== expected.revision
-      : saved.startedAt !== expected.startedAt || trackedDeploymentHash(saved) !== trackedDeploymentHash(expected) || saved.contractAddress !== expected.contractAddress))) return;
-    if (next) {
-      if (next.kind !== 'deploy' || !sameApyxAddress(next.operatorAddress, operator) || !next.revision) throw new Error('部署预留缺少身份或版本');
-      globalThis.localStorage.setItem(key, JSON.stringify(next));
-    } else {
-      if (archive) {
-        if (!saved?.txHash || saved.setupId || saved.operation || saved.historical) return;
-        const historyKey = `tp:apyx:released:${saved.txHash}`, entry = JSON.stringify({ ...saved, archived: true });
-        globalThis.localStorage.setItem(historyKey, entry);
-        if (globalThis.localStorage.getItem(historyKey) !== entry) throw new Error('本机未能保存旧交易历史');
-      }
-      globalThis.localStorage.removeItem(key);
-      const session = browserSessionStorage();
-      const old = session?.getItem(PENDING_TX_STORAGE_KEY);
-      if (old) {
-        try { if (JSON.parse(old).operatorAddress?.toLowerCase() === operator.toLowerCase()) session?.removeItem(PENDING_TX_STORAGE_KEY); } catch { /* 旧的无效会话不影响共享记录。 */ }
-      }
-    }
-    changed = true;
-  };
-  await deploymentLock(key, write, databaseLock);
-  return changed;
-}
-
-export function readArchivedDeployments(): PendingBrowserTxRecord[] {
-  try {
-    const entries: PendingBrowserTxRecord[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key?.startsWith('tp:apyx:released:')) continue;
-      const old = JSON.parse(localStorage.getItem(key)!) as PendingBrowserTxRecord;
-      if (old.archived && old.kind === 'deploy' && !old.setupId && !old.operation && old.txHash && TX_HASH_RE.test(old.txHash)
-        && key === `tp:apyx:released:${old.txHash}` && validEthAddress(old.from) && validEthAddress(old.operatorAddress)) entries.push(old);
-    }
-    return entries;
-  } catch { return []; }
-}
-
-export function readReleasedBrowserDeployment(): PendingBrowserTxRecord | null {
-  const session = readPendingBrowserTx({ kind: 'deploy' });
-  const saved = session?.operatorAddress ? readPendingBrowserTx({ kind: 'deploy', operatorAddress: session.operatorAddress }) : null;
-  return saved?.txHash && !saved.setupId && !saved.operation ? saved : null;
 }
 
 export function readPendingBrowserTx(scope?: PendingBrowserTxScope, namespace?: string): PendingBrowserTxRecord | null {
   try {
     const store = browserSessionStorage();
     const key = pendingTxStorageKey(namespace);
-    let raw = store?.getItem(key) ?? null;
-    if (!namespace && scope?.kind === 'deploy' && scope.operatorAddress) {
-      try {
-        const durable = globalThis.localStorage;
-        if (durable) {
-          const shared = durable.getItem(pendingDeployKey(scope.operatorAddress));
-          // 其他标签页已处理的共享记录不能被本标签页的会话副本恢复。兼容旧版只放入会话的哈希。
-          if (shared === null && raw) {
-            const session = JSON.parse(raw) as Partial<PendingBrowserTxRecord>;
-            if (session.deploymentDigest || (session.txHash && TX_HASH_RE.test(session.txHash)
-              && durable.getItem(`tp:apyx:released:${session.txHash.toLowerCase()}`))) return null;
-          }
-          raw = shared ?? raw;
-        }
-      } catch { /* 保留会话中的旧记录。 */ }
-    }
+    const raw = store?.getItem(key) ?? null;
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (
-      ((typeof parsed.txHash === 'string' && TX_HASH_RE.test(parsed.txHash)) || (parsed.txHash === null && parsed.kind === 'deploy'
-        && typeof parsed.deploymentDigest === 'string' && TX_HASH_RE.test(parsed.deploymentDigest)))
-      && (parsed.kind === 'deploy' || parsed.kind === 'owner_action')
+      typeof parsed.txHash === 'string' && TX_HASH_RE.test(parsed.txHash)
+      && parsed.kind === 'owner_action'
       && typeof parsed.label === 'string'
-      && ((typeof parsed.from === 'string' && validEthAddress(parsed.from)) || (parsed.historical === true && parsed.kind === 'deploy' && parsed.from === null))
+      && typeof parsed.from === 'string' && validEthAddress(parsed.from)
       && typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
     ) {
-      // 部署哈希须保留到 finalized 核验成功，等待时长可能超过普通交易的显示期限。
-      if (parsed.kind === 'owner_action' && Date.now() - parsed.startedAt > 30 * 60_000) {
+      if (Date.now() - parsed.startedAt > 30 * 60_000) {
         store?.removeItem(key);
         return null;
       }
-      const operatorAddress = typeof parsed.operatorAddress === 'string' && validEthAddress(parsed.operatorAddress)
-        ? parsed.operatorAddress.toLowerCase()
-        : undefined;
       const vaultAddress = typeof parsed.vaultAddress === 'string' && validEthAddress(parsed.vaultAddress)
         ? parsed.vaultAddress.toLowerCase()
         : undefined;
-      const contractAddress = typeof parsed.contractAddress === 'string'
-        && validEthAddress(parsed.contractAddress)
-        && parsed.contractAddress.toLowerCase() !== ZERO_ADDR
-        ? parsed.contractAddress.toLowerCase()
-        : undefined;
       if (scope?.kind && parsed.kind !== scope.kind) return null;
-      if (scope?.operatorAddress && !sameApyxAddress(operatorAddress, scope.operatorAddress)) return null;
       if (scope?.vaultAddress && !sameApyxAddress(vaultAddress, scope.vaultAddress)) return null;
       return {
-        txHash: typeof parsed.txHash === 'string' ? parsed.txHash.toLowerCase() : null,
-        kind: parsed.kind,
+        txHash: parsed.txHash.toLowerCase(),
+        kind: 'owner_action',
         label: parsed.label,
-        from: typeof parsed.from === 'string' ? parsed.from.toLowerCase() : null,
+        from: parsed.from.toLowerCase(),
         startedAt: parsed.startedAt,
-        ...(parsed.historical === true ? { historical: true as const } : {}),
-        ...(typeof parsed.deploymentDigest === 'string' && TX_HASH_RE.test(parsed.deploymentDigest) ? { deploymentDigest: parsed.deploymentDigest } : {}),
-        ...(typeof parsed.expectedNonce === 'string' && RPC_NONCE_RE.test(parsed.expectedNonce) ? { expectedNonce: parsed.expectedNonce } : {}),
-        ...(typeof parsed.setupId === 'string' && parsed.setupId ? { setupId: parsed.setupId } : {}),
-        ...(parsed.releasedLegacy === true ? { releasedLegacy: true as const } : {}),
-        ...(typeof parsed.creationOwner === 'string' && validEthAddress(parsed.creationOwner) ? { creationOwner: parsed.creationOwner } : {}),
-        ...(typeof parsed.retryAt === 'number' && Number.isSafeInteger(parsed.retryAt) ? { retryAt: parsed.retryAt } : {}),
-        ...(typeof parsed.conflict === 'string' && parsed.conflict ? { conflict: parsed.conflict } : {}),
-        ...(typeof parsed.candidateHash === 'string' && TX_HASH_RE.test(parsed.candidateHash) ? { candidateHash: parsed.candidateHash.toLowerCase() } : {}),
-        ...(parsed.operation === 'operator' || parsed.operation === 'reset' ? { operation: parsed.operation } : {}),
-        ...(typeof parsed.requestId === 'string' && parsed.requestId ? { requestId: parsed.requestId } : {}),
-        ...(typeof parsed.previousHash === 'string' && TX_HASH_RE.test(parsed.previousHash) ? { previousHash: parsed.previousHash } : {}),
-        ...(typeof parsed.revision === 'string' && parsed.revision ? { revision: parsed.revision } : {}),
-        ...(typeof parsed.walletRequestId === 'string' && parsed.walletRequestId ? { walletRequestId: parsed.walletRequestId } : {}),
-        ...(parsed.finalizedRevert === true ? { finalizedRevert: true as const } : {}),
-        ...(operatorAddress ? { operatorAddress } : {}),
         ...(vaultAddress ? { vaultAddress } : {}),
-        ...(contractAddress ? { contractAddress } : {}),
       };
     }
     return null;
@@ -714,14 +626,30 @@ export function readPendingBrowserTx(scope?: PendingBrowserTxScope, namespace?: 
   }
 }
 
-export function clearPendingBrowserTx(deployOperatorOrNamespace?: string, namespace?: string): void {
+export function clearPendingBrowserTx(namespace?: string): void {
   try {
-    if (deployOperatorOrNamespace && validEthAddress(deployOperatorOrNamespace)) {
-      browserSessionStorage()?.removeItem(pendingTxStorageKey(namespace));
-      globalThis.localStorage?.removeItem(pendingDeployKey(deployOperatorOrNamespace));
-      return;
-    }
-    const ns = namespace ?? deployOperatorOrNamespace;
-    browserSessionStorage()?.removeItem(pendingTxStorageKey(ns));
+    browserSessionStorage()?.removeItem(pendingTxStorageKey(namespace));
   } catch { /* ignore */ }
+}
+
+/** 经浏览器钱包或独立只读主网 RPC 实时读取金库主网原生 ETH 余额（wei），不信任服务端回报值。 */
+export async function readOnchainEthBalanceWei(
+  provider: Eip1193Provider,
+  address: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<string> {
+  const target = normalizedApyxAddress(address);
+  if (!target) throw new Error('地址格式无效');
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const [chainRaw, balanceRaw] = await Promise.all([
+    raceWithTimeoutAndSignal(provider.request({ method: 'eth_chainId' }), timeoutMs, options.signal),
+    raceWithTimeoutAndSignal(provider.request({ method: 'eth_getBalance', params: [target, 'latest'] }), timeoutMs, options.signal),
+  ]);
+  if (normalizeChainIdHex(chainRaw) !== ETH_MAINNET_CHAIN_HEX) {
+    throw new Error('节点须为以太坊主网（chainId = 1）');
+  }
+  if (typeof balanceRaw !== 'string' || !/^0x[0-9a-f]+$/i.test(balanceRaw)) {
+    throw new Error('主网节点返回的 ETH 余额格式无效');
+  }
+  return BigInt(balanceRaw).toString();
 }

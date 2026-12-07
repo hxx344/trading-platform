@@ -25,6 +25,12 @@ export interface ApyxAlertDraft {
   curveUsdcShareMinPct: string;
   morphoUtilMaxPct: string;
   sourceStaleEnabled: boolean;
+  subSourceStaleEnabled: boolean;
+  morphoBorrowApyMaxPct: string;
+  morphoOracleDevMaxPct: string;
+  strcNegFundingMaxPct: string;
+  apyVaultRateDrawdownBps: string;
+  apxSupplySpikePct: string;
   cooldownMinutes: string;
   hysteresisPct: string;
   notifyRecovery: boolean;
@@ -46,6 +52,12 @@ export function apyxAlertConfigToDraft(config: ApyxAlertConfig): ApyxAlertDraft 
     curveUsdcShareMinPct: numStr(config.curveUsdcShareMinPct),
     morphoUtilMaxPct: numStr(config.morphoUtilMaxPct),
     sourceStaleEnabled: config.sourceStaleEnabled,
+    subSourceStaleEnabled: config.subSourceStaleEnabled,
+    morphoBorrowApyMaxPct: numStr(config.morphoBorrowApyMaxPct),
+    morphoOracleDevMaxPct: numStr(config.morphoOracleDevMaxPct),
+    strcNegFundingMaxPct: numStr(config.strcNegFundingMaxPct),
+    apyVaultRateDrawdownBps: numStr(config.apyVaultRateDrawdownBps),
+    apxSupplySpikePct: numStr(config.apxSupplySpikePct),
     cooldownMinutes: String(config.cooldownMinutes),
     hysteresisPct: String(config.hysteresisPct),
     notifyRecovery: config.notifyRecovery,
@@ -110,6 +122,16 @@ export function apyxAlertDraftToConfig(draft: ApyxAlertDraft): { config: ApyxAle
   if (!curveMin.ok) return { error: curveMin.error };
   const morphoMax = parseOptionalNumber(draft.morphoUtilMaxPct, APYX_ALERT_BOUNDS.morphoUtilMaxPct);
   if (!morphoMax.ok) return { error: morphoMax.error };
+  const morphoBorrowApy = parseOptionalNumber(draft.morphoBorrowApyMaxPct, APYX_ALERT_BOUNDS.morphoBorrowApyMaxPct);
+  if (!morphoBorrowApy.ok) return { error: morphoBorrowApy.error };
+  const morphoOracleDev = parseOptionalNumber(draft.morphoOracleDevMaxPct, APYX_ALERT_BOUNDS.morphoOracleDevMaxPct);
+  if (!morphoOracleDev.ok) return { error: morphoOracleDev.error };
+  const strcNegFunding = parseOptionalNumber(draft.strcNegFundingMaxPct, APYX_ALERT_BOUNDS.strcNegFundingMaxPct);
+  if (!strcNegFunding.ok) return { error: strcNegFunding.error };
+  const apyRateDrawdown = parseOptionalNumber(draft.apyVaultRateDrawdownBps, APYX_ALERT_BOUNDS.apyVaultRateDrawdownBps);
+  if (!apyRateDrawdown.ok) return { error: apyRateDrawdown.error };
+  const apxSupplySpike = parseOptionalNumber(draft.apxSupplySpikePct, APYX_ALERT_BOUNDS.apxSupplySpikePct);
+  if (!apxSupplySpike.ok) return { error: apxSupplySpike.error };
   const cooldown = parseRequiredNumber(draft.cooldownMinutes, APYX_ALERT_BOUNDS.cooldownMinutes, true);
   if (!cooldown.ok) return { error: cooldown.error };
   const hysteresis = parseRequiredNumber(draft.hysteresisPct, APYX_ALERT_BOUNDS.hysteresisPct, false);
@@ -129,6 +151,12 @@ export function apyxAlertDraftToConfig(draft: ApyxAlertDraft): { config: ApyxAle
       curveUsdcShareMinPct: curveMin.value,
       morphoUtilMaxPct: morphoMax.value,
       sourceStaleEnabled: draft.sourceStaleEnabled,
+      subSourceStaleEnabled: draft.subSourceStaleEnabled,
+      morphoBorrowApyMaxPct: morphoBorrowApy.value,
+      morphoOracleDevMaxPct: morphoOracleDev.value,
+      strcNegFundingMaxPct: strcNegFunding.value,
+      apyVaultRateDrawdownBps: apyRateDrawdown.value,
+      apxSupplySpikePct: apxSupplySpike.value,
       cooldownMinutes: cooldown.value,
       hysteresisPct: hysteresis.value,
       notifyRecovery: draft.notifyRecovery,
@@ -152,6 +180,12 @@ export function apyxAlertDraftDirty(draft: ApyxAlertDraft, base: ApyxAlertConfig
     || c.curveUsdcShareMinPct !== base.curveUsdcShareMinPct
     || c.morphoUtilMaxPct !== base.morphoUtilMaxPct
     || c.sourceStaleEnabled !== base.sourceStaleEnabled
+    || c.subSourceStaleEnabled !== base.subSourceStaleEnabled
+    || c.morphoBorrowApyMaxPct !== base.morphoBorrowApyMaxPct
+    || c.morphoOracleDevMaxPct !== base.morphoOracleDevMaxPct
+    || c.strcNegFundingMaxPct !== base.strcNegFundingMaxPct
+    || c.apyVaultRateDrawdownBps !== base.apyVaultRateDrawdownBps
+    || c.apxSupplySpikePct !== base.apxSupplySpikePct
     || c.cooldownMinutes !== base.cooldownMinutes
     || c.hysteresisPct !== base.hysteresisPct
     || c.notifyRecovery !== base.notifyRecovery;
@@ -170,6 +204,12 @@ export function apyxAlertKindLabel(kind: ApyxAlertKind): string {
     case 'curve_usdc_low': return 'Curve 池失衡';
     case 'morpho_util_high': return 'Morpho 高利用';
     case 'source_stale': return '数据源异常';
+    case 'sub_source_stale': return '子数据源异常';
+    case 'morpho_borrow_apy_high': return 'Morpho 借款高息';
+    case 'morpho_oracle_deviation': return 'Morpho 预言机偏离';
+    case 'strc_funding_extreme': return 'STRC 极端负费率';
+    case 'apy_vault_rate_drawdown': return 'apyUSD 净值回撤';
+    case 'apx_supply_spike': return 'apxUSD 异常增发';
   }
 }
 

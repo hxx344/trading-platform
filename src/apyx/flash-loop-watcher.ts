@@ -1,11 +1,14 @@
-// 以太坊低延迟区块头监听器：Node 24 原生 WebSocket eth_subscribe(["newHeads"]) + 指数退避重连 + HTTP 轮询无缝兜底（L206）。
+// 以太坊低延迟区块头与 Curve Swap 日志监听器：Node 24 原生 WebSocket eth_subscribe(["newHeads"] + ["logs"]) + 指数退避重连 + HTTP 轮询无缝兜底（S1，L206）。
 // 关键保障：
-// 1) 新块号单调去重，WS 推送毫秒级触发 onNewBlock；
-// 2) WS 断线/异常时按 1s -> 2s -> 4s -> 10s -> 30s 指数退避自动重连，期间立即开启短间隔 HTTP 轮询不漏块；
-// 3) 收到 WS 新块后自动暂停 HTTP 兜底轮询；
-// 4) stop() 彻底摘除全部监听器、关闭 WebSocket、清空心跳/重连/轮询计时器并中止在途请求，严守 L206 零泄漏。
+// 1) WS newHeads 完整透传区块头（number/hash/parentHash/timestamp/baseFeePerGasWei），彻底消除冗余 eth_blockNumber 与 eth_getBlockByNumber；
+// 2) 新块号单调去重，且允许同高不同 blockHash 的 1 块短重组重新触发评估（R10）；
+// 3) 可选订阅 Curve apxUSD/USDC 与 apyUSD/apxUSD 的 TokenExchange 日志事件，实现亚秒级大额砸盘毫秒触发；
+// 4) WS 断线/异常时按 1s -> 2s -> 4s -> 10s -> 30s 指数退避自动重连，期间立即开启短间隔 HTTP 轮询不漏块；
+// 5) stop() 彻底摘除全部监听器、关闭 WebSocket、清空心跳/重连/轮询计时器并中止在途请求，严守 L206 零泄漏。
 import { anySignal } from '../any-signal.mjs';
-import { quantity } from '../mev/codec.ts';
+import { isAddress, lower, quantity } from '../mev/codec.ts';
+import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC } from './contracts.ts';
+import { decodeInt256, decodeUint256 } from './abi.ts';
 import { sanitizeEndpointLabel, sanitizeFlashLoopError, validWsRpcUrl } from './flash-loop-types.ts';
 
 export const DEFAULT_RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 10_000, 30_000] as const;
@@ -14,15 +17,46 @@ export const DEFAULT_WS_HEARTBEAT_MS = 25_000;
 export const DEFAULT_WS_STALE_MS = 45_000;
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 
+export const DEFAULT_WATCH_SWAP_POOLS = [
+  lower(APYX_CONTRACTS.curveApxUsdc),
+  lower(APYX_CONTRACTS.curveApyApx),
+] as const;
+
 export type BlockHeadWatcherState = 'stopped' | 'connecting' | 'ws_connected' | 'http_fallback';
+
+export interface BlockHeadInfo {
+  number: number;
+  hash: string | null;
+  parentHash: string | null;
+  /** 区块时间戳（毫秒）。 */
+  timestamp: number | null;
+  baseFeePerGasWei: bigint | null;
+}
+
+export interface CurveSwapLogEvent {
+  poolAddress: string;
+  blockNumber: number | null;
+  blockHash: string | null;
+  transactionHash: string | null;
+  logIndex: number | null;
+  removed: boolean;
+  buyer: string;
+  soldId: number;
+  tokensSoldRaw: bigint;
+  boughtId: number;
+  tokensBoughtRaw: bigint;
+  receivedAt: number;
+}
 
 export interface BlockHeadWatcherStatus {
   state: BlockHeadWatcherState;
   wsConfigured: boolean;
   wsConnected: boolean;
+  logsSubscribed?: boolean;
   fallbackPolling: boolean;
   lastBlockNumber: number | null;
   lastBlockAt: number | null;
+  lastHead?: BlockHeadInfo | null;
   lastSource: 'ws' | 'http' | null;
   reconnectAttempts: number;
   lastError: string | null;
@@ -41,8 +75,14 @@ export type WebSocketConstructor = new (url: string) => WebSocketLike;
 export interface BlockHeadWatcherOptions {
   wsUrl?: string | null;
   httpPollFallbackMs?: number;
-  readLatestBlock: (signal?: AbortSignal) => Promise<number | null>;
-  onNewBlock: (blockNumber: number, receivedAt: number, source: 'ws' | 'http') => void | Promise<void>;
+  readLatestBlock: (signal?: AbortSignal) => Promise<number | BlockHeadInfo | null>;
+  onNewBlock: (blockNumber: number, receivedAt: number, source: 'ws' | 'http', head?: BlockHeadInfo) => void | Promise<void>;
+  /** 可选：监听 Curve TokenExchange 大额砸盘事件（传入时在 WS open 自动增订 eth_subscribe(["logs", ...])）。 */
+  onSwapLog?: (event: CurveSwapLogEvent) => void | Promise<void>;
+  /** 可选：自定义监听的 Curve 池地址列表（默认监听 apxUSD/USDC 与 apyUSD/apxUSD 双池）。 */
+  watchSwapPools?: readonly string[];
+  /** 是否转发 log.removed === true 的重组撤销日志（默认 false，直接过滤防误触发）。 */
+  includeRemovedLogs?: boolean;
   onStatusChange?: (status: BlockHeadWatcherStatus) => void;
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
   WebSocketImpl?: WebSocketConstructor;
@@ -61,6 +101,7 @@ export interface BlockHeadWatcher {
 }
 
 const WS_OPEN = 1;
+const HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
 
 function decodeWsMessageData(data: unknown): string | null {
   if (typeof data === 'string') return data;
@@ -75,6 +116,76 @@ function parseHexBlockNumber(value: unknown): number | null {
     const big = quantity(value);
     if (big <= 0n || big > BigInt(Number.MAX_SAFE_INTEGER)) return null;
     return Number(big);
+  } catch {
+    return null;
+  }
+}
+
+function parseOptionalHexQuantity(value: unknown): bigint | null {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]+$/.test(value)) return null;
+  try {
+    return quantity(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseOptionalHash32(value: unknown): string | null {
+  return typeof value === 'string' && HASH32_RE.test(value) ? value.toLowerCase() : null;
+}
+
+function parseBlockHead(raw: unknown): BlockHeadInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const num = parseHexBlockNumber(obj.number);
+  if (num === null) return null;
+  const tsSec = parseOptionalHexQuantity(obj.timestamp);
+  const tsMs = tsSec !== null && tsSec > 0n && tsSec <= BigInt(Number.MAX_SAFE_INTEGER) / 1000n
+    ? Number(tsSec) * 1000
+    : null;
+  const baseFee = parseOptionalHexQuantity(obj.baseFeePerGas);
+  return {
+    number: num,
+    hash: parseOptionalHash32(obj.hash),
+    parentHash: parseOptionalHash32(obj.parentHash),
+    timestamp: tsMs,
+    baseFeePerGasWei: baseFee,
+  };
+}
+
+/** 严格解析 Curve StableSwap-NG TokenExchange 日志，异常或截断返回 null。 */
+export function decodeCurveSwapWsLog(raw: unknown, receivedAt: number): CurveSwapLogEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.address !== 'string' || !isAddress(obj.address)) return null;
+  if (!Array.isArray(obj.topics) || obj.topics.length !== 2) return null;
+  const [t0, t1] = obj.topics;
+  if (typeof t0 !== 'string' || t0.toLowerCase() !== CURVE_TOKEN_EXCHANGE_TOPIC) return null;
+  if (typeof t1 !== 'string' || !HASH32_RE.test(t1)) return null;
+  if (typeof obj.data !== 'string' || !/^0x[0-9a-fA-F]{256}$/.test(obj.data)) return null;
+  try {
+    const buyer = `0x${t1.slice(26).toLowerCase()}`;
+    const soldIdBig = decodeInt256(obj.data, 0);
+    const tokensSoldRaw = decodeUint256(obj.data, 1);
+    const boughtIdBig = decodeInt256(obj.data, 2);
+    const tokensBoughtRaw = decodeUint256(obj.data, 3);
+    if (soldIdBig < 0n || soldIdBig > 16n || boughtIdBig < 0n || boughtIdBig > 16n) return null;
+    const blockNum = parseHexBlockNumber(obj.blockNumber);
+    const logIdxBig = parseOptionalHexQuantity(obj.logIndex);
+    return {
+      poolAddress: lower(obj.address),
+      blockNumber: blockNum,
+      blockHash: parseOptionalHash32(obj.blockHash),
+      transactionHash: parseOptionalHash32(obj.transactionHash),
+      logIndex: logIdxBig !== null && logIdxBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(logIdxBig) : null,
+      removed: obj.removed === true,
+      buyer,
+      soldId: Number(soldIdBig),
+      tokensSoldRaw,
+      boughtId: Number(boughtIdBig),
+      tokensBoughtRaw,
+      receivedAt,
+    };
   } catch {
     return null;
   }
@@ -95,14 +206,36 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   const heartbeatMs = Math.max(100, Math.floor(options.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS));
   const staleWsMs = Math.max(heartbeatMs + 100, Math.floor(options.staleWsMs ?? DEFAULT_WS_STALE_MS));
   const connectTimeoutMs = Math.max(200, Math.floor(options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS));
+  const includeRemovedLogs = options.includeRemovedLogs === true;
+
+  const swapPools: string[] = [];
+  if (options.onSwapLog) {
+    const rawPools = options.watchSwapPools && options.watchSwapPools.length > 0
+      ? options.watchSwapPools
+      : DEFAULT_WATCH_SWAP_POOLS;
+    const seen = new Set<string>();
+    for (const p of rawPools) {
+      if (isAddress(p)) {
+        const norm = lower(p);
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          swapPools.push(norm);
+        }
+      }
+    }
+  }
+  const wantSwapLogs = Boolean(options.onSwapLog && swapPools.length > 0);
 
   let running = false;
   let stopController: AbortController | null = null;
   let state: BlockHeadWatcherState = 'stopped';
   let wsConnected = false;
+  let logsSubscribed = false;
   let fallbackPolling = false;
   let lastBlockNumber: number | null = null;
+  let lastBlockHash: string | null = null;
   let lastBlockAt: number | null = null;
+  let lastHead: BlockHeadInfo | null = null;
   let lastSource: 'ws' | 'http' | null = null;
   let reconnectAttempts = 0;
   let lastError: string | null = null;
@@ -110,8 +243,10 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   let activeSocket: WebSocketLike | null = null;
   let detachSocketListeners: (() => void) | null = null;
   let subscriptionId: string | null = null;
+  let logsSubscriptionId: string | null = null;
   let nextRpcId = 1;
   let subReqId: number | null = null;
+  let logsSubReqId: number | null = null;
   let pingReqId: number | null = null;
   let lastWsActivityAt = 0;
 
@@ -126,9 +261,11 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       state,
       wsConfigured: wsUrl !== null,
       wsConnected,
+      logsSubscribed,
       fallbackPolling,
       lastBlockNumber,
       lastBlockAt,
+      lastHead,
       lastSource,
       reconnectAttempts,
       lastError,
@@ -163,17 +300,32 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     return null;
   }
 
-  function emitBlock(blockNumber: number, source: 'ws' | 'http'): void {
+  function emitBlock(blockNumber: number, source: 'ws' | 'http', head?: BlockHeadInfo): void {
     if (!running) return;
     if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return;
-    if (lastBlockNumber !== null && blockNumber <= lastBlockNumber) return;
+    if (lastBlockNumber !== null) {
+      if (blockNumber < lastBlockNumber) return;
+      if (blockNumber === lastBlockNumber) {
+        // R10：允许同高度不同 blockHash 的 1 块重组重新触发评估；同块哈希或无哈希仍严格去重
+        if (!head?.hash || !lastBlockHash || head.hash === lastBlockHash) return;
+      }
+    }
     const receivedAt = now();
+    const resolvedHead: BlockHeadInfo = head ?? {
+      number: blockNumber,
+      hash: null,
+      parentHash: null,
+      timestamp: null,
+      baseFeePerGasWei: null,
+    };
     lastBlockNumber = blockNumber;
+    lastBlockHash = resolvedHead.hash;
     lastBlockAt = receivedAt;
+    lastHead = resolvedHead;
     lastSource = source;
     emitStatus();
     try {
-      const maybePromise = options.onNewBlock(blockNumber, receivedAt, source);
+      const maybePromise = options.onNewBlock(blockNumber, receivedAt, source, resolvedHead);
       if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
         void (maybePromise as Promise<void>).catch(err => {
           log('warn', `onNewBlock 异步处理异常：${sanitizeFlashLoopError(err)}`);
@@ -181,6 +333,21 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       }
     } catch (err) {
       log('warn', `onNewBlock 处理异常：${sanitizeFlashLoopError(err)}`);
+    }
+  }
+
+  function emitSwapLog(event: CurveSwapLogEvent): void {
+    if (!running || !options.onSwapLog) return;
+    if (event.removed && !includeRemovedLogs) return;
+    try {
+      const maybePromise = options.onSwapLog(event);
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(err => {
+          log('warn', `onSwapLog 异步处理异常：${sanitizeFlashLoopError(err)}`);
+        });
+      }
+    } catch (err) {
+      log('warn', `onSwapLog 处理异常：${sanitizeFlashLoopError(err)}`);
     }
   }
 
@@ -207,9 +374,13 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     fallbackInFlight = true;
     const signal = anySignal([stopController?.signal], Math.max(1_500, httpPollFallbackMs * 2));
     try {
-      const blockNumber = await options.readLatestBlock(signal);
-      if (running && blockNumber !== null) {
-        emitBlock(blockNumber, 'http');
+      const res = await options.readLatestBlock(signal);
+      if (running && res !== null) {
+        if (typeof res === 'number') {
+          emitBlock(res, 'http');
+        } else {
+          emitBlock(res.number, 'http', res);
+        }
       }
     } catch (err) {
       if (running && !stopController?.signal.aborted) {
@@ -245,9 +416,12 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     const sock = activeSocket;
     activeSocket = null;
     subscriptionId = null;
+    logsSubscriptionId = null;
     subReqId = null;
+    logsSubReqId = null;
     pingReqId = null;
     wsConnected = false;
+    logsSubscribed = false;
     if (closeSocket && sock) {
       try { sock.close(1000, 'closing'); } catch { /* ignore */ }
     }
@@ -341,6 +515,15 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       subReqId = nextRpcId++;
       try {
         sock.send(JSON.stringify({ jsonrpc: '2.0', id: subReqId, method: 'eth_subscribe', params: ['newHeads'] }));
+        if (wantSwapLogs) {
+          logsSubReqId = nextRpcId++;
+          sock.send(JSON.stringify({
+            jsonrpc: '2.0',
+            id: logsSubReqId,
+            method: 'eth_subscribe',
+            params: ['logs', { address: swapPools, topics: [CURVE_TOKEN_EXCHANGE_TOPIC] }],
+          }));
+        }
       } catch (err) {
         handleSocketLoss(sock, `发送 eth_subscribe 失败：${sanitizeFlashLoopError(err)}`);
         return;
@@ -366,12 +549,12 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         return;
       }
 
-      // 1) 订阅回执
+      // 1) newHeads 订阅回执
       if (subReqId !== null && msg.id === subReqId) {
         if (msg.error) {
           const errText = typeof (msg.error as { message?: unknown }).message === 'string'
             ? (msg.error as { message: string }).message
-            : 'eth_subscribe 遭节点拒绝';
+            : 'eth_subscribe(newHeads) 遭节点拒绝';
           handleSocketLoss(sock, `WebSocket(${wsLabel}) 订阅失败：${errText}`);
           return;
         }
@@ -384,6 +567,25 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         return;
       }
 
+      // 1b) Curve TokenExchange logs 订阅回执（降级容错：若节点不支持 logs 订阅，不打断 newHeads）
+      if (logsSubReqId !== null && msg.id === logsSubReqId) {
+        if (msg.error) {
+          logsSubscribed = false;
+          const errText = typeof (msg.error as { message?: unknown }).message === 'string'
+            ? (msg.error as { message: string }).message
+            : 'eth_subscribe(logs) 遭节点拒绝';
+          log('warn', `WebSocket(${wsLabel}) Curve Swap 日志订阅降级：${sanitizeFlashLoopError(errText)}`);
+          emitStatus();
+          return;
+        }
+        if (typeof msg.result === 'string' && msg.result.length > 0) {
+          logsSubscriptionId = msg.result;
+          logsSubscribed = true;
+          emitStatus();
+        }
+        return;
+      }
+
       // 2) 心跳 eth_blockNumber 应答
       if (pingReqId !== null && msg.id === pingReqId) {
         const num = parseHexBlockNumber(msg.result);
@@ -391,23 +593,30 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         return;
       }
 
-      // 3) newHeads 实时推送
+      // 3) eth_subscription 实时推送（newHeads 或 Curve TokenExchange logs）
       if (msg.method === 'eth_subscription' && msg.params && typeof msg.params === 'object') {
         const paramsObj = msg.params as { subscription?: unknown; result?: unknown };
-        if (subscriptionId && typeof paramsObj.subscription === 'string' && paramsObj.subscription !== subscriptionId) {
+        const subId = typeof paramsObj.subscription === 'string' ? paramsObj.subscription : null;
+
+        // 3a) Curve TokenExchange 日志事件
+        if (logsSubscriptionId && subId === logsSubscriptionId) {
+          const swapEv = decodeCurveSwapWsLog(paramsObj.result, now());
+          if (swapEv) emitSwapLog(swapEv);
           return;
         }
-        const header = paramsObj.result;
-        if (header && typeof header === 'object') {
-          const blockNum = parseHexBlockNumber((header as { number?: unknown }).number);
-          if (blockNum !== null) {
-            reconnectAttempts = 0;
-            lastError = null;
-            // 收到 WS 新块后暂停 HTTP 兜底轮询
-            stopFallbackPolling();
-            if (state !== 'ws_connected') setState('ws_connected', null);
-            emitBlock(blockNum, 'ws');
-          }
+
+        // 3b) newHeads 完整区块头透传
+        if (subscriptionId && subId && subId !== subscriptionId) {
+          return;
+        }
+        const head = parseBlockHead(paramsObj.result);
+        if (head !== null) {
+          reconnectAttempts = 0;
+          lastError = null;
+          // 收到 WS 新块后暂停 HTTP 兜底轮询
+          stopFallbackPolling();
+          if (state !== 'ws_connected') setState('ws_connected', null);
+          emitBlock(head.number, 'ws', head);
         }
       }
     };

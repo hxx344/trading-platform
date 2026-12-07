@@ -10,6 +10,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { newsHttp } from '../src/service/news.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { UUID } from '../src/contracts.ts';
+import { APP_HEADERS, PAGE_HEADERS } from '../src/http-public.ts';
 import { WEB_DIST, checkIndexHtml, loadWebApp } from '../src/web-assets.ts';
 import { RequestIds, newRequestId } from '../web/src/request-ids.ts';
 import { ApiError, api } from '../web/src/api.ts';
@@ -97,8 +98,10 @@ test('HTTP：构建出的页面与 /assets 须登录，页面 CSP 不放行内�
     const csp = page.headers.get('content-security-policy') ?? '';
     assert.match(csp, /script-src 'self';/);
     assert.match(csp, /style-src 'self';/);
+    assert.match(csp, /connect-src 'self' https:\/\/ethereum-rpc\.publicnode\.com https:\/\/eth\.llamarpc\.com https:\/\/1rpc\.io https:\/\/eth\.drpc\.org;/);
     assert.match(csp, /base-uri 'none'/);
     assert.doesNotMatch(csp, /unsafe-inline/);
+    assert.doesNotMatch(csp, /\bhttps:(?:\s|;|$)/);
     assert.equal(page.headers.get('cache-control'), 'no-store');
     assert.equal(page.headers.get('x-frame-options'), 'DENY');
 
@@ -407,4 +410,35 @@ test('构建产物分包：目标页面静态依赖不包含已拆出的懒加�
   checkIsolation('CrossexPage-', ['TradingTerminal-', 'ManualHedgePanel-', 'HistoryPanel-', 'SettingsForm-', 'TradeReview-']);
   checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualCrossExSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
+});
+
+test('页面 CSP connect-src 精确白名单：仅放行同源与 4 个预设只读以太坊主网公开 RPC，禁止通配符与其他指令放宽', () => {
+  const csp = APP_HEADERS['content-security-policy'];
+  const directives = new Map<string, string>(
+    csp.split(';').map(part => {
+      const trimmed = part.trim();
+      const idx = trimmed.indexOf(' ');
+      return [trimmed.slice(0, idx), trimmed.slice(idx + 1).trim()];
+    }),
+  );
+  assert.equal(directives.get('default-src'), "'none'");
+  assert.equal(directives.get('script-src'), "'self'");
+  assert.equal(directives.get('style-src'), "'self'");
+  assert.equal(directives.get('img-src'), "'self'");
+  assert.equal(directives.get('font-src'), "'self'");
+  assert.equal(directives.get('form-action'), "'self'");
+  assert.equal(directives.get('frame-ancestors'), "'none'");
+  assert.equal(directives.get('base-uri'), "'none'");
+  assert.deepEqual(
+    (directives.get('connect-src') ?? '').split(/\s+/),
+    [
+      "'self'",
+      'https://ethereum-rpc.publicnode.com',
+      'https://eth.llamarpc.com',
+      'https://1rpc.io',
+      'https://eth.drpc.org',
+    ],
+  );
+  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|\*|\bhttps:(?:\s|;|$)|\bhttp:/);
+  assert.match(PAGE_HEADERS['content-security-policy'], /connect-src 'self';/);
 });

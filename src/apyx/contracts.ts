@@ -1,6 +1,18 @@
 // 以太坊主网 Apyx 2.0 监控常量与公开只读数据源配置（docs/apyx.md）。
 // 全程只读公开链上状态与行情，不包含任何私钥或账户凭据。
 
+/** 以太坊主网通用公共路由器与 Morpho Blue AdaptiveCurveIRM（主网已实证）。 */
+export const CURVE_ROUTER_NG = '0x16C6521Dff6baB339122a0FE25a9116693265353' as const;
+export const ADAPTIVE_CURVE_IRM = '0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC' as const;
+
+export const MORPHO_APY_USDC_MARKET_ID = '0x9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291' as const;
+export const MORPHO_APY_USDC_ORACLE = '0xff1487BDa8049a536F912e41E27B82a8A3845862' as const;
+/** Morpho Blue apyUSD / apxUSD 零 STRC 风险池（主网 idToMarketParams 实证）。 */
+export const MORPHO_APY_APX_MARKET_ID = '0xe23380494e365453f72f736f2d941959ae945773eb67a06cf4f538c7c4201264' as const;
+export const MORPHO_APY_APX_ORACLE = '0x770661EE520Ff9F7D8FaCAdC4EFF885739Bd8872' as const;
+export const MORPHO_APY_APX_LLTV_BPS = 8_600;
+export const MORPHO_APY_APX_LLTV_18 = 860_000_000_000_000_000n;
+
 export const APYX_CONTRACTS = {
   apxUsd: '0x98A878b1Cd98131B271883B390f68D2c90674665',
   apyUsd: '0x38EEb52F0771140d10c4E9A9a72349A329Fe8a6A',
@@ -9,7 +21,11 @@ export const APYX_CONTRACTS = {
   strcOracle: '0xf4d2076277fff631EFC4385Ab36b1f7734218d23',
   curveApxUsdc: '0x6F63deEDc9870D6c16FC644C6654748352cdc87c',
   curveApyApx: '0xe41be7B340f7c2EDA4DA1e99b42Ee1b228b526b7',
+  curveRouterNg: CURVE_ROUTER_NG,
   morphoBlue: '0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb',
+  adaptiveCurveIrm: ADAPTIVE_CURVE_IRM,
+  morphoApyUsdcOracle: MORPHO_APY_USDC_ORACLE,
+  morphoApyApxOracle: MORPHO_APY_APX_ORACLE,
   multicall3: '0xcA11bde05977b3631167028862bE2a173976CA11',
 } as const;
 
@@ -60,8 +76,29 @@ export function isVaultRecoveryAction(intent: { action: string; amount?: unknown
   }
 }
 
+function isCanonicalZeroAmount(value: unknown): boolean {
+  if (typeof value === 'bigint') return value === 0n;
+  if (typeof value === 'number') return Number.isFinite(value) && value === 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return /^0+(?:\.0+)?$/.test(trimmed) || /^0x0+$/i.test(trimmed);
+  }
+  return false;
+}
+
+function isProvidedBudgetField(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return typeof value !== 'string' || value.trim().length > 0;
+}
+
 /** 仅在 action 及其参数经编码器校验后用于判定 MorphoLoopVault 应急恢复通道（Operator 被撤权时仍可离线生成冷钱包自救 calldata）。 */
-export function isFlashLoopRecoveryAction(intent: { action: string; newOperator?: unknown; allowed?: unknown }): boolean {
+export function isFlashLoopRecoveryAction(intent: {
+  action: string;
+  newOperator?: unknown;
+  allowed?: unknown;
+  newBudget?: unknown;
+  newBudgetRaw?: unknown;
+}): boolean {
   switch (intent.action) {
     case 'withdrawToken':
     case 'withdrawETH':
@@ -78,6 +115,14 @@ export function isFlashLoopRecoveryAction(intent: { action: string; newOperator?
       return typeof intent.newOperator === 'string' && /^0x0{40}$/i.test(intent.newOperator.trim());
     case 'setRouter':
       return intent.allowed === false;
+    case 'setRemainingEquityBudget': {
+      const hasBudget = isProvidedBudgetField(intent.newBudget);
+      const hasRaw = isProvidedBudgetField(intent.newBudgetRaw);
+      if (!hasBudget && !hasRaw) return false;
+      if (hasBudget && !isCanonicalZeroAmount(intent.newBudget)) return false;
+      if (hasRaw && !isCanonicalZeroAmount(intent.newBudgetRaw)) return false;
+      return true;
+    }
     default:
       return false;
   }
@@ -99,10 +144,39 @@ export const APYX_DECIMALS = {
   oracle: 8,
 } as const;
 
-/** Morpho Blue 核心市场 bytes32 ID，供主网直读 market(bytes32) 兜底（防止 GraphQL 退场或故障）。 */
+export type ApyxMorphoMarketKey = 'apyusd-usdc' | 'apyusd-apxusd';
+
+export interface MorphoMarketParamsSpec {
+  readonly loanToken: string;
+  readonly collateralToken: string;
+  readonly oracle: string;
+  readonly irm: string;
+  readonly lltv: bigint;
+}
+
+/** Morpho Blue apyUSD / USDC 核心市场标准参数（86% LLTV，含 STRC 敞口）。 */
+export const MORPHO_APY_USDC_MARKET_PARAMS: MorphoMarketParamsSpec = {
+  loanToken: APYX_CONTRACTS.usdc,
+  collateralToken: APYX_CONTRACTS.apyUsd,
+  oracle: MORPHO_APY_USDC_ORACLE,
+  irm: ADAPTIVE_CURVE_IRM,
+  lltv: 860_000_000_000_000_000n,
+} as const;
+
+/** Morpho Blue apyUSD / apxUSD 零 STRC 风险池标准参数（86% LLTV，纯汇率套利池）。 */
+export const MORPHO_APY_APX_MARKET_PARAMS: MorphoMarketParamsSpec = {
+  loanToken: APYX_CONTRACTS.apxUsd,
+  collateralToken: APYX_CONTRACTS.apyUsd,
+  oracle: MORPHO_APY_APX_ORACLE,
+  irm: ADAPTIVE_CURVE_IRM,
+  lltv: MORPHO_APY_APX_LLTV_18,
+} as const;
+
+/** Morpho Blue 核心市场 bytes32 ID 与链上 IRM/预言机参数，供主网直读 market + borrowRateView 彻底消除 GraphQL 单点。 */
 export const MORPHO_CORE_MARKETS = [
   {
-    marketId: '0x9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291',
+    key: 'apyusd-usdc' as const,
+    marketId: MORPHO_APY_USDC_MARKET_ID,
     label: 'apyUSD / USDC',
     collateralSymbol: 'apyUSD',
     collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -110,10 +184,16 @@ export const MORPHO_CORE_MARKETS = [
     loanSymbol: 'USDC',
     loanAddress: APYX_CONTRACTS.usdc,
     loanDecimals: APYX_DECIMALS.usdc,
+    oracleAddress: MORPHO_APY_USDC_ORACLE,
+    irmAddress: ADAPTIVE_CURVE_IRM,
     lltv: 0.86,
+    lltv18: 860_000_000_000_000_000n,
+    marketParams: MORPHO_APY_USDC_MARKET_PARAMS,
+    strcExposed: true,
   },
   {
-    marketId: '0xe23380494e365453f72f736f2d941959ae945773eb67a06cf4f538c7c4201264',
+    key: 'apyusd-apxusd' as const,
+    marketId: MORPHO_APY_APX_MARKET_ID,
     label: 'apyUSD / apxUSD',
     collateralSymbol: 'apyUSD',
     collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -121,7 +201,12 @@ export const MORPHO_CORE_MARKETS = [
     loanSymbol: 'apxUSD',
     loanAddress: APYX_CONTRACTS.apxUsd,
     loanDecimals: APYX_DECIMALS.apxUsd,
+    oracleAddress: MORPHO_APY_APX_ORACLE,
+    irmAddress: ADAPTIVE_CURVE_IRM,
     lltv: 0.86,
+    lltv18: MORPHO_APY_APX_LLTV_18,
+    marketParams: MORPHO_APY_APX_MARKET_PARAMS,
+    strcExposed: false,
   },
 ] as const;
 

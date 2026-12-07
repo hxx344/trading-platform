@@ -20,7 +20,8 @@ export interface VaultBinding {
   domainVersion: string;
 }
 
-const BINDING_KEY = 'tp:apyx:vault-binding:v2';
+export const VAULT_BINDING_STORAGE_KEY = 'tp:apyx:vault-binding:v2';
+const BINDING_KEY = VAULT_BINDING_STORAGE_KEY;
 
 function loadPublicRecord<T>(key: string): T | null {
   try {
@@ -70,6 +71,28 @@ export function clearVaultBinding(): void {
   try { localStorage.removeItem(BINDING_KEY); } catch { /* ignore */ }
 }
 
+/** 订阅跨标签页 localStorage 变更，避免其他标签清除或更改本机绑定后本页仍保留陈旧状态。 */
+export function subscribeVaultBinding(onChange: (pin: VaultBinding | null) => void): () => void {
+  const win = (globalThis as unknown as {
+    window?: {
+      addEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
+      removeEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
+    };
+  }).window;
+  if (!win || typeof win.addEventListener !== 'function' || typeof win.removeEventListener !== 'function') {
+    return () => {};
+  }
+  const handler = (event: { key?: string | null }) => {
+    if (event.key === null || event.key === undefined || event.key === BINDING_KEY) {
+      onChange(readVaultBinding());
+    }
+  };
+  win.addEventListener('storage', handler);
+  return () => {
+    win.removeEventListener?.('storage', handler);
+  };
+}
+
 export function sameAddress(left: unknown, right: unknown): boolean {
   return typeof left === 'string' && isNonZeroEthAddress(left) && sameApyxAddress(left, right);
 }
@@ -112,7 +135,15 @@ export function vaultIntentBlocker(
   pin: VaultBinding | null,
   body: VaultIntent,
   liveError: string | null,
+  options: { offlineEmergency?: boolean } = {},
 ): string | null {
+  const recovery = isVaultRecoveryIntent(body);
+  // P2-7：后端宕机/轮询异常或用户显式开启离线应急自救模式时，所有恢复/撤权/提资操作仅依本机固定身份放行，交由钱包/独立只读节点独立验真，绝不被异常后端 DoS。
+  if (recovery && (options.offlineEmergency || liveError !== null)) {
+    if (!pin) return '请先在本机核对金库 6 元组身份（地址、Owner、代码指纹与 EIP-712 域）后再进入应急自救';
+    if (!sameAddress(pin.vaultAddress, body.vaultAddress)) return '目标地址与本机核对的金库不一致';
+    return null;
+  }
   if (liveError) return '状态刷新失败，请重新读取金库状态';
   const v = wallet.vault;
   if (
@@ -130,9 +161,10 @@ export function vaultIntentBlocker(
   if (!wallet.configured || wallet.mode !== 'vault' || !v || !v.codeVerified) return '金库合约代码指纹未通过核验';
   if (body.action === 'acceptOwnership') {
     if (v.stateReadUnauthorized) return null;
+    if (!v.protocolMatches || !v.pairMatches || !v.domainMatches) return '金库链上协议地址、币对或自定义 EIP-712 域与预期不一致';
     return v.pendingOwner && isNonZeroEthAddress(v.pendingOwner) ? null : '当前没有已核实的待接收 Owner';
   }
-  if (isVaultRecoveryIntent(body)) {
+  if (recovery) {
     if (v.stateReadUnauthorized) return null;
     if (!v.protocolMatches || !v.pairMatches || !v.domainMatches) return '金库链上协议地址、币对或自定义 EIP-712 域与预期不一致';
     if (!sameAddress(pin.owner, v.owner)) return '链上 Owner 与本机核对的冷钱包不一致';

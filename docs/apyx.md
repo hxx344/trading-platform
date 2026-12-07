@@ -529,3 +529,90 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - 已运行：`pnpm check` 通过；`node --test` 跑 12 个 `test/apyx-*.test.ts`，186 项全部通过；`pnpm build:web` 通过；`web/browser/loading.test.mjs` 通过（在审查修复之前跑的）。审查记录见 [reviews/2026-12-07-apyx-simplify-eoa.md](reviews/2026-12-07-apyx-simplify-eoa.md)。
 - 替身后端 `scripts/dev-apyx.ts`（已配置与 `--unconfigured`）上用 Chrome 在 1280 与 390 宽度看过五个页签：无整页横向溢出，控制台只有替身缺失接口的 404（改动前同样存在）。
 - 未运行：全量 `pnpm test`（只跑了 Apyx 相关测试，其余由 CI 覆盖）；已有 EOA 钱包文件的页面状态（替身没有这个场景，只过了类型检查）；真实主网与真实账户。
+
+## 11 Phase 0–2 安全清零、提效降耗与 Vault v2 对齐（R3，回滚版本 v0.205.0）
+
+### 11.1 风险定级、回滚基线与 Vault v2 迁移方式
+
+- **风险定级**：**R3（高风险）** — 同时覆盖以太坊主网 `apxUSD` CoW 与 `apyUSD` 单块循环贷双执行引擎的安全清零、L213 两阶段终局与外部强平对账、冷钱包防盲签与生产 CSP 源站精确白名单、共享 Binance `STRCUSDT` L205 协同、零 API 链上本地路由与 MEV-Share 同块 Backrun，以及私有合约仓 `hxx344/vault-contracts` Vault v2 全接口对齐。
+- **回滚基线与数据库兼容性**：
+  - 公开仓软件回滚基线：**`v0.205.0`**（`c0980e5b`，`sudo bash install.sh --version v0.205.0`）；私有合约仓已推送提交：**`033ee96`**（基线 **`e54a6d3`**，`hxx344/vault-contracts`）。
+  - 两套执行 SQLite 均**不升 schema 版本**（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`），均已启用 **`PRAGMA synchronous = FULL`**，并通过幂等 `ensureColumn` 仅追加可空新列（`apyx-exec.sqlite` 追加 `provisional_state`、`provisional_block_number`、`provisional_block_hash`、`provisional_sell_raw`、`provisional_buy_raw`、`binance_account_key`；`apyx-flash-loop.sqlite` 追加 `binance_account_key`、`market_key`、`market_id`、`finality_state`、`finalized_block_hash`、`replacement_tx_hash`），旧版 `v0.205.0` 打开新库不会因 `PRAGMA user_version` 拒启。
+  - **回退步骤**：(1) 先在页面停止双引擎实盘，待全部在途 CoW 买单/2 确认预对冲单、循环贷链上交易及 Binance `STRCUSDT` 对冲空单全部核清并归零持仓；(2) 若已将循环贷配置改为新版枚举或参数（如 `routerPreference = 'curve_ng' | 'adapter'`、`marketKey = 'apyusd-apxusd'`）或绑定了 v2 11 字段金库，回滚前须改回 `v0.205.0` 兼容项，或停止服务后备份归档新版钱包文件（`apyx-wallet.json` / `apyx-flash-loop-wallet.json`）再降级至 `v0.205.0` 并按需恢复旧版 v1 绑定或以空钱包启动。
+- **旧金库退场与 Vault v2 + `PoolSwapAdapter` 部署绑定**：
+  - 链上合约不可原地升级。旧版 v1 `CowSignerVault` / `MorphoLoopVault` 请先停止实盘、作废挂单或平清 Morpho 杠杆仓与 Binance `STRCUSDT` 空单、撤销授权并将金库资产提至冷钱包。
+  - 在私有合约仓 `hxx344/vault-contracts` 离线编译部署新的 `CowSignerVault` v2、`MorphoLoopVault` v2 与可选无状态 `PoolSwapAdapter`（`scripts/deploy-tool.ts` 新增 `--emergency-ltv-bps` 与 `adapter` 部署模式），导出无敏感键 `profile.json` 后在页面重新绑定：
+    - `MorphoLoopVault` v2 部署后累计本金预算 `remainingEquityBudget` 初始为 `0`，须由冷钱包调用 `addEquityBudget` / `setRemainingEquityBudget` 充入额度并经 `setRouter` 放行路由后方可自动开仓；
+    - 如需在冷钱包页面启用无状态 `PoolSwapAdapter`，须在浏览器本机固定 `tp:apyx:flash-loop-binding:v2` 中成对固化 `adapterAddress` 与 `adapterCodeHash`，由独立节点 `eth_getCode` 核验代码指纹后才开放一键 `setRouter(adapter, true)` 与 `ownerDeLoop` 本地白名单解码。
+
+### 11.2 安全修复（P0-1 ~ P0-5、P1-1 ~ P1-13 与高优 P2/P3）
+
+- **P0-1（冷钱包本地白名单解码与独立节点预演，`web/src/apyx-flash-loop-{intent,form,binding}.ts`、`web/src/ApyxLoopVaultPanel.tsx`）**：
+  - 彻底清除 `ownerDeLoop` 的 `minUsdcOut = '0'` 零滑点默认值；`inspectOwnerDeLoopRouterData` 本地强解白名单路由器的目标函数：ParaSwap V6.2 移出不透明 `swapExactAmountInOnBalancerV2` 仅保留 4 个显式暴露 `srcToken`/`destToken`/`beneficiary`/`partnerAndFee`/`permit` 的函数；Pendle V4 仅放行主网官方 `PENDLE_OFFICIAL_SWAP_ADDRESSES`，强制 `swapType === 0` 且 `extRouter === 0x0`、`extCalldata === '0x'` 拦截不透明外部聚合器载荷，`swapTokensToTokens` 强限 `swaps.length === 1 && netSwaps[0] > 0n`；Curve Router NG（`0xc872a3c5`）与本机已固定指纹的 `PoolSwapAdapter`（`0xca644cbb`/`0x096deee6`）均逐跳核验币种、方向与 ERC-4626 参数，并由 `assertCanonicalReencode` 拦截尾随脏字节与高位污染；
+  - 浏览器弹窗与 Safe JSON 导出均展示 6 项核心参数、本地解码摘要、`keccak256` 哈希、独立节点 `getPositionState()` 与 `eth_call(ownerDeLoop)` 预演，且 `verifyFlashLoopWalletVault` 强校区块新鲜度与 `deadlineBlock > height`。
+- **P0-2（Flash-Loop L213 两阶段终局、EIP-2935 祖先证明与外部强平对账，`src/apyx/flash-loop-{engine,store,builder}.ts`）**：
+  - `fl_txs` 实施 `pending -> tip_confirmed -> finalized | reorged` 两阶段终局追踪与 EIP-2935 规范链祖先证明，`reconcileTipConfirmedFinality` 与 `reconcilePendingTxs` 全部经 `reconcileQueue` 串行收编消除与 `handleConfirmedTx` 并发竞态；
+  - 获 `finalized` 证明前绝不终态判 `reverted`/`reorged`；仅当 `deadlineBlock !== null && latestNum > deadlineBlock + 2 && eth_getTransactionByHash === null`（或过期 `0x0` 回滚）时经按 `tx.id` 去重的 `triggerEarlyReorgProtection` 立即 `security` 熔断并平清孤儿 Binance `STRCUSDT` 空单，同时保持 `finalityState = 'tip_confirmed'` 继续追至 `finalized`；
+  - `handleReorgedTx` 对 `open` 置齐 `closedCollateralApyRaw = collateralApyRaw` 与 `borrowSharesRaw = '0'` 防止后续守恒对账误报；对 `deloop`/`operator_repay` 依据 `handleConfirmedTx` 同事务落盘的前置快照（`deloop_applied:${tx.id}` / `repay_applied:${tx.id}`）精确回滚本地抵押/借债/已平账本并拉回 `attention`，且 `finally` 强制刷新链上仓位；
+  - `flash-loop-builder.ts` 将 `nonce too low` 与 `replacement underpriced` 从确定性拒收表移入传输不确定集（L213），`private_tx`/`public_rpc` 严格核验回显 `txHash` 一致（`null`/`false`/空串一律判 `unknown`）；5 块私有 bundle 记录 `bundleEndBlock` 至少等 `latestBlockNum > bundleExpireBlock + 2` 才判 `dropped`，无 `deadlineBlock` 的 `private_tx`/`public_rpc` 绝不提前判 `dropped`；
+  - `maintenanceTick` 内置 `reconcileOnchainPositionConservation` 链上-本地抵押守恒对账器（覆盖 `hedged`、`unwinding` 及仍有剩余抵押的 `attention` 仓位以防二次级联强平），发现 Morpho 外部强平立即 `security` 熔断并自动平清对应裸空并发告警。
+- **P0-3（周末与休市投影 LTV 主动降杠杆，`src/apyx/flash-loop-{math,engine}.ts`）**：
+  - `evaluateActivePositionExits` 增算 `projectedLtvPct`（即使极端休市跌破 `minCappedCr` 仍保留 `liveEstimatedCr` 防评估盲区），越过 `offHoursMaxSafeLtvPct` 时在周一美股开盘前按整库 `positionId: null` 触发分批降杠杆，并由 `handleConfirmedTx` 按剩余抵押比例分摊至全部活跃仓位与对应 STRC 平空。
+- **P0-4（二分缩量、`operatorRepay` 与红线 #4 分级独立健康因子 Keeper，`src/apyx/flash-loop-engine.ts`）**：
+  - `executeEmergencyDeLeverage` 优先消耗金库闲置 `loanToken` 零滑点调用 v2 `operatorRepay`（仅当 `ps.loanBalance >= ceil(ps.debt * 1002 / 1000)` 留足计息缓冲时用 `repayShares` 全清，否则用 `repayAssets`），余额不足或失败时回落至整库二分缩量（`100% -> 50% -> 25% -> 12.5%`，统一传 `positionId: null` 比例分摊多仓）配合 L084 滑点阶梯；
+  - `maintenanceTick` 独立「只减不开」健康因子 Keeper 由 `checkKeeperSigningAllowed(expectedWalletEpoch?)` 同步守卫并在每次异步 `await` 后签名前复验：遇 `stopped`、非 `ops` 熔断（`haltKind === 'security'`）、观察模式（`mode === 'observe'`）、磁盘钱包 L207 吊销、`codeHashMismatch`、`operatorMatches = false`、`ownerSeparationOk = false`、`pendingOwner != 0`、`vault.paused` 或 `!allowOperatorDeLoop` 时严禁签名发单仅发加急告警；普通 Binance 对冲失败维持 `haltKind = 'ops'` 不锁死 Keeper。
+- **P0-5（废除 `num >= den` 与防接飞刀/基本面/预言机错位熔断，`src/apyx/flash-loop-{types,math,engine}.ts`、`src/apyx/exec-{types,engine}.ts`）**：
+  - `planFlashLoopSizing` 彻底废除 `num >= den` 满债梭哈分支并硬限 `equity * maxLeverage`；
+  - 新增 `maxDiscountPct` 防接飞刀折价上限、`crDropStepPct` 单轮骤降熔断步长、`minCappedCr` 下限、`cappedCrUpdatedAt` 7 天绝对陈旧上限与 `strcOracleUpdatedAt` 5 分钟异步错位保护，并与 §6.6（`v0.203.1`）`strcRefUsd`/`strcRefSource` 深度协同：当 `strcRefSource` 为 `binance_kline`/`hyperliquid_kline`（经 `anchorStrcRef` 同场所核验后）时已精确对齐到 CR 更新时刻直接采用 `strcRefUsd` 保持完整 β 保护；`computeAnchorForSnapshot` 严格按 `sameCrRound`（`lastSeenCrRoundId === cappedCrRoundId`）隔离历史 `lastCrStrcPrice` 杜绝跨轮泄漏；`checkRiskAndMaybeHalt` 仅采信 `binance_kline`、双向对齐（`|strcTs - crTs| <= 5m`）的 Chainlink 基准或 CR 更新 5m 内且 STRC 未超前的新鲜 `binance_connector` 盘口，其余（含盘前 `strcTs < crTs - 5m` 或盘中 `strcTs > crTs + 5m` 且缺 K 线）一律清空基线确保 `computeConservativeAnchor` 严格 fail-closed；
+  - 新增协议基本面守卫 `evaluateProtocolFundamentals`：`apyVaultRate` 相对峰值回撤 >1 bps 与 `apxTotalSupply` 相对基线异常增发 >10% 立即安全熔断；`APY_TO_VAULT_MIN_RATIO = 0.92` 仅作用于需 STRC 对冲的 `apyusd-usdc` 市场（`apyusd-apxusd` 由 `maxDiscountPct` 控制上限）；联动极端负资金费率开仓拦截。
+- **P1-1 ~ P1-13 与高优 P2/P3 收口**：
+  - **生产 CSP 精确 4 源站只读 RPC 白名单与前端抗篡改（`src/http-public.ts`、`web/src/eth-browser-wallet.ts`、`web/src/apyx-*-intent.ts`）**：`APP_HEADERS` 的 `connect-src` 精确放行 `'self'` 与 4 个主网只读 RPC 源站（`https://ethereum-rpc.publicnode.com`、`https://eth.llamarpc.com`、`https://1rpc.io`、`https://eth.drpc.org`），无通配 `https:`，`PAGE_HEADERS` 保持 `connect-src 'self'`；前端 `READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS` 与之精确同步并拒收非白名单外域；显式定义 `VaultIntentMismatchError` / `FlashLoopIntentMismatchError`，双 Owner 面板仅对 `api()` 的网络 `TypeError` 或 `ApiError(status >= 500)` 做恢复通道降级，绝不吞掉载荷篡改、4xx 拒收或独立节点核验异常（详见 [LESSONS.md](../LESSONS.md) `L218`）。
+  - **L205 进程级同步占号锁（`src/apyx/l205-coordinator.ts`）**：`beginActivation`/`commitActivation`/`releaseActivation` 消除双引擎并发 `start()`/`tryAutoResume()` TOCTOU，并跨子账户全量核查兄弟引擎 SQLite 历史账本。
+  - **Binance 对冲与 ADL/保证金加固（`src/apyx/hedger.ts`、`src/apyx/flash-loop-engine.ts`）**：开空前增设可用保证金/强平距离预检（`accountBalance` 与 `nativePositions` 账户不匹配均 fail-closed）与极端负资金费率门禁；减险 `reduceOnly` 终轮放宽宽点差（`>= 250 bps`，L084）；单/多仓 ADL 漂移检测与 `min(remoteShort - otherOwnNet, needClose)` 非死锁平清，且 `unwindAfterSellFill` 见 `adlDetected` 即时转 `attention`；全链路优先检查 `signal.aborted` 不误标停机；大额（`>$10k`）按深度拆 3–5 切片采用外层切片 + 内层单片 `1..maxAttempts` 重试（非尾片残余不足 `minNotional` 自动滚入后续切片）；非紧急平空优先 2.5s BBO `LIMIT_GTX` Maker，遇中止使用独立 3s `AbortController` 尽责撤单且 `reconcileUnknownHedge` 自动撤清滞留挂单。
+  - **高 Gas 应急通道、`bumpOrderEpoch` 与 `vaultEmergencyPause`（`src/apyx/wallet.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts`）**：CoW Vault 链上风控交易接入 L084 独立紧急预算（`MAX_VAULT_URGENT_SIMPLE_FEE_WEI = 0.25 ETH`、`MAX_VAULT_URGENT_OP_FEE_WEI = 0.50 ETH`）与 `eth_feeHistory` p75 动态 tip；批量作废 `>8` 笔或遇 `fee_too_high`/`gas_too_high` 自动回退 O(1) `bumpOrderEpoch()`（存在活动卖单时走高 Gas 通道防误伤卖单），成功后清除冻结标志并将同金库全部旧 epoch 活动买单标记 `canceling`；循环贷 `vaultEmergencyPause` 先升 `controlEpoch` 零延迟熔断再入 `txExecQueue`，兜底 `public_rpc` 前原子更新 `submit_mode` 并按链上实况区分 `pause_pending_confirmation`/`paused`/`none`。
+  - **多 RPC 故障转移与去 Morpho GraphQL 退场单点（`src/apyx/rpc.ts`、`src/apyx/wallet.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/morpho.ts`）**：支持 `rpcUrls[]` 自动冷却故障转移并配 `vaultHeadIsCurrent` 防节点裂脑（`rpc.ts` 拒绝 `blockTimestamp` 滞后 >120s 或超前 >30s、回退 >10 块）；核心两池改由链上 Multicall3 + `AdaptiveCurveIrm` 主供数（`source: 'onchain_irm'`），GraphQL 降级为可选增强且任何异常均返 `ok: true` 绝不阻断实盘。
+  - **6 类前兆告警（`src/apyx/alerts.ts`）**：在完整保留原有 11 项规则及旧版 15 键 `apyx.sqlite` 配置无损兼容基础上，新增 `sub_source_stale`（STRC/Morpho 子数据源断源 >= 5 分钟）、`morpho_borrow_apy_high`、`morpho_oracle_deviation`、`strc_funding_extreme`、`apy_vault_rate_drawdown`（critical）与 `apx_supply_spike`（含 `meta:apx_supply_baseline` 滚动持久化）。
+  - **高优 P2/P3 收口**：全入口 L207 磁盘吊销/损坏/更换触发 `purgeRevokedWalletMemory()` 清空内存私钥；复合键 `Map` 替代 `WeakMap` 保证更换 RPC 不丢防回滚高度水位；移除 `COW_DEFAULT_APP_DATA` 中 `"trading-platform-apyx"` / `"appCode"` 恒定指纹（保留 `COW_LEGACY_APP_DATA_HASH` 兼容历史单）；`runtime_intent` 补齐 `drainedAt` 30 分钟 TTL、60 秒心跳与持久化崩溃重启上限（5 次/30 分钟）；严禁 `flashbotsIdentityKey` 复用 `operatorPrivateKey`；服务 `close()`/`drain()` 统一调用 `closeSharedKeepAlivePool()`；全链路零 `AbortSignal.any`（L206）；两套执行 SQLite 均启用 `PRAGMA synchronous = FULL`。
+
+### 11.3 提效降耗与增利（S1 ~ S5）
+
+- **S1 毫秒级信号与同块内联采集（`src/apyx/flash-loop-watcher.ts`、`src/apyx/rpc.ts`、`src/apyx/flash-loop-wallet.ts`）**：WS `newHeads` 透传完整区块头消除冗余 `eth_blockNumber` 并支持同高异哈希 1 块重组重评；新增 WS `logs` 监听 Curve `apxUSD/USDC` 与 `apyUSD/apxUSD` `TokenExchange` 毫秒信号（过滤 `removed` 并在不支持节点自动降级）；单批同块 Multicall3 内联读取 Curve `A`/`fee`/`offpeg_fee_multiplier`/余额与 Morpho `market`+`AdaptiveCurveIrm`（优先 `borrowRateView`，历史块不支持时无缝回退同块 `rateAtTarget` 精确公式）。
+- **S2 零 API 本地路由与 Soft-Deadline 竞速（`src/apyx/flash-loop-router.ts`、`src/apyx/flash-loop-codec.ts`、`src/apyx/flash-loop-math.ts`）**：默认将不可执行 `Direct` 移出实盘 `Promise.all`；新增两条零 API 本地编码器——主网 **Curve Router NG v1.1**（`0x16C6521Dff6baB339122a0FE25a9116693265353`，`exchange` `0xc872a3c5`）与无状态 **`PoolSwapAdapter`**（`0xca644cbb`/`0x096deee6`）；配合纯 `BigInt` 0ms Curve StableSwap-NG 数学预筛、300ms Soft-Deadline 竞速及含 `baseFee + priorityFeeWei` 净产出选优。
+- **S3 Net EV 最优求解器与 `apyUSD` 全净值口径（`src/apyx/flash-loop-math.ts`、`src/apyx/flash-loop-engine.ts`）**：纯 `BigInt` Net EV 三分搜索联合求解最优 `(E*, F*)`；内置 Morpho IRM 90% 拐点与借后利用率硬护栏 `u_post <= 92%`（`DEFAULT_MAX_POST_UTILIZATION_BPS = 9200`）；报价后执行 LTV/折价二次校核；统一 `apyUSD` 全净值口径 `apyExecPriceUsd / (effectiveAnchorCr * vaultRate)` 防二级折价误卖，并支持 `exitMaxBorrowApyPct` 高息有序退出。
+- **S4 延迟压缩与私有通道扩展（`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-builder.ts`、`src/apyx/http-pool.ts`、`src/service/main.ts`）**：
+  - 严守红线 #3：删除模拟批冗余 `eth_call`，保留 `eth_estimateGas`（1.25x 缓冲；启用 `dynamicFee` 贿赂时在估算前锁定 `msg.value` 一并带入模拟）与同批 `eth_getCode`（L216 代码指纹）；
+  - `src/service/main.ts` 注入实时 `ETHUSDT` 报价替代静态估值；实现盈利驱动动态 PriorityFee（含 `maxGasWeiCap - safeBase` 钳制）与可选条件贿赂；
+  - 新建零外部依赖 `src/apyx/http-pool.ts` 复用 Node 24 undici 60s Keep-Alive 连接池；默认私有 Builder 扩至 5 家（Titan / Beaverbuild / Flashbots Relay / rsync / BuilderNet），支持同块单次签名复用扇出、`replacementUuid` 与 `cancelFlashLoopBundle`。
+- **S5 CoW 2 确认快轨预对冲、分级接力、双引擎协同与多市场/MEV-Share**：
+  - **CoW 2 确认快轨预对冲（严守红线 #1 与红线 #2 四项硬前提，`src/apyx/exec-engine.ts`、`src/apyx/exec-store.ts`、`src/apyx/wallet.ts`）**：
+    1. 发 Binance 空单前单事务落盘 `provisional_hedging`（L212）；
+    2. **严禁提前释放买单槽位**：`isActiveProvisionalFill`（`provisional_hedging | provisional_hedged`）拦截 `isFinalizingRolloverTail` 与 `isNearExpiryOpenTail`，`syncBuyLadder` Step 3 全程计占预算槽位直至主网 `finalized` + EIP-2935 祖先证明（同时 Step 2 排除已建仓计入 `heldUsdc` 的预对冲单，避免双重计数误撤邻档）；
+    3. `finalized` 到达时按 `orderUid` 精确去重晋升并核验成交量，绝不双倍开空或平空；
+    4. `>2` 块深重组时先查 `'latest'` 块 `GPv2Settlement.filledAmount(orderUid)` 区分兄弟块重入（`updateProvisionalOrderBlock` 刷新块高/哈希并保留对冲）与真实否定（买单自动 `reduceOnly` 平清预对冲空单、标 `reorg_reverted`、停机告警且开放 UI `forceCloseShortOnly` 兜底平清；卖单经 `enqueuePositionWork` 将持仓标为 `attention` 并停机告警防裸多；重启恢复 `provisional_hedging` 前先验规范链防盲开裸空；未过期 `reorg_reverted` 买单统一由 `canCancelProvisionalState` 纳入撤单批次防止在剩余 `validTo` 内被重撮合）。
+  - **分级改价接力与动态对冲退出**：Vault 买单 35–80 bps 偏移走短 `validTo = 120s` 0-Gas 自然到期接力，`>= 80 bps` 才链上作废；退出卖单接入 CoW `POST /api/v1/quote` 与 `computeNetCarryDailyBps`（仅负 carry `netCarryDailyBps > 0` 付资费失血时平滑下调退出目标）；`computeEffectiveHedgeRatio` 在 `cappedCrAtCap` 区间动态降低负 Gamma 对冲比；CoW 连续 3 次 5xx 仅冻结新买单，不阻退出卖单与残余空单平清。
+  - **解除双引擎 L205 粗粒度互锁（`src/apyx/l205-coordinator.ts`、`src/service/apyx.ts`）**：引入 Apyx 共享 `STRCUSDT` 子账本协调器（`cow` + `flash_loop` 合并净空校验 `remoteShort === sum(ownNetShort)`、按 `accountKey` 串行对冲队列 `enqueueHedge`、`busy_inflight` 零容忍 `external_long` 且不清既有 `l205BlockedReason`、降级 fail-closed），同时兼容严格互斥与独立子账户模式。
+  - **多市场零 STRC 风险池与 Flashbots MEV-Share 同块 Backrun（`src/apyx/flash-loop-types.ts`、`src/apyx/mev-share.ts`）**：新增 `apyusd-apxusd` 零 STRC 风险池（18 位 `apxUSD` 借出币，`marketId = 0xe23380494e365453f72f736f2d941959ae945773eb67a06cf4f538c7c4201264`、`oracle = 0x770661EE520Ff9F7D8FaCAdC4EFF885739Bd8872`、`LLTV = 86%`）；新建 `src/apyx/mev-share.ts` 订阅 Flashbots MEV-Share SSE 流并发出同块 `N` `mev_sendBundle` Backrun（严守 `maxDiscountPct` 并按纯 `BigInt` 上取整将链上 `minColOut` 抬高至满足 `minDiscountPct` 底线，`canRevert = false` 零 Gas）。
+
+### 11.4 Vault v2 私有仓接口对齐（`hxx344/vault-contracts`）
+
+三份合约均通过 `solc 0.8.30`（`viaIR + runs=200 + cancun + appendCBOR:false`）编译断言：**0 immutable、0 CBOR、0 业务特征词/硬编码地址**，字节码体积均远低于 EIP-170 `24,576 B` 上限：
+
+- **`MorphoLoopVault` v2**（runtime `20,045 B`，`runtimeCodeHash = 0x821f24d89fd384f4de659915faf3787ca73fdd0d4d8f42f0bf4f67c4ccbd2be9`）：
+  - **11 字段 `GuardConfig`**（Slot 1 零额外槽位打包新增 `uint16 emergencyLtvBps`；当 `emergencyMinSellPrice < minSellPrice` 时强制 `emergencyLtvBps >= maxLtvBps + 200` 且 `emergencyLtvBps * 1e14 < lltv`，彻底封堵正常上限 LTV 计息微超触发贱卖漏洞；选择器 `setGuardConfig = 0x1f118080`、`setMarket = 0xa67f2a50`）；
+  - **`getState()`（`0x1865c57d`，`onlyOwnerOrOperator`）升至 23 固定字（736 字节）**，`getPositionState()` 维持 9 固定字（288 字节）；
+  - 新增累计本金预算 `remainingEquityBudget`（冷钱包 CAS `setRemainingEquityBudget` + 单调 `addEquityBudget`，`setMarket` 自动清零；`maxEquityPerTx == 0 || remainingEquityBudget == 0` 禁全部开仓含 `equityLoan == 0`）、单笔借债上限 `maxDebtIncreasePerTx`、零风险直还 `operatorRepay`（`0x8cc8624b`，受 `!paused` 与 `maxAssetsIn` 约束、不受 `allowOperatorDeLoop` 限制，零债带 `msg.value > 0` 直接 `revert ZeroAmount()`）；全量减仓/还债/提押支持链上实时仓位截断与 `type(uint256).max`；
+  - 红线 #5 条件贿赂：`executeFlashLoop`/`executeDeLoop`/`operatorRepay` 接收 Operator 自带 `msg.value <= maxBribeWei`（默认 `0` 关闭），仅在全部不变量通过后付给 `block.coinbase` 并触发 `BribePaid`，不动金库资产；`receive()`/`fallback()` 仍回滚 `EthNotAccepted()`；`PositionAdjusted` 扩展 `actionType = 5`（`operatorRepay`）。
+- **`CowSignerVault` v2**（runtime `8,795 B`，`runtimeCodeHash = 0x9997ce5e67687d5889f048f3bcc4564e974fbe1d07ed942247929f973c72d0fe`）：
+  - `GuardConfig`（4 字段）与 `getState()`（17 固定字 = 544 字节）保持 v1 兼容；`setGuardConfig` 任意变动自动 `_bumpOrderEpoch()`；构造强验 `settlement.domainSeparator()`；`setPairConfig` 严格 CEI；`revokeRelayerApprovals` 跳过零额度代币；`isValidSignature` 对任意畸形 ABI 载荷恒返 `0xffffffff` 不 revert；
+  - 升级 ERC-1271 证书为 **608 字节**（EIP-712 `VaultOrderApproval(bytes32 orderDigest,uint256 epoch,uint32 validFrom)`，`validFrom > 0` 封堵远期超长窗口预签，公开仓保留 v1 576B 解码兼容历史孤儿单）。
+- **无状态通用 `PoolSwapAdapter`**（runtime `3,735 B`，`runtimeCodeHash = 0x2c73be4fe03d8e9aa7a009e82ceb34898e861f503b1a67857ce79b865973976d`，0 `SLOAD`/0 `SSTORE`）：
+  - 零存储、零留权、零手续费、无 `recipient` 参数（最终输出与多跳未消耗入口/中间代币均硬锁退回 `msg.sender`），每跳精确授权并归零断言 `ResidualAllowance`，支持原子多跳 `swap`（`0xca644cbb`）与并行拆单 `swapSplit`（`0x096deee6`），覆盖 Curve `exchange(int128/uint256)` 与 ERC-4626 `deposit`/`redeem`。
+
+### 11.5 明确不做与审查记录
+
+- **明确不做**：
+  - 不提前释放 CoW 买单槽位（2 确认预对冲态全程计占预算直至主网 `finalized`）；
+  - 不把金库或热钱包闲置 USDC 自动停泊至 MetaMorpho 或其他外部生息协议；
+  - 不在公开仓存放任何私有合约源码、字节码、部署脚本或业务特征串；
+  - 本批尚未在真实以太坊主网资金、真实 CoW/ParaSwap/Pendle/Curve Router NG/Builder/MEV-Share 或真实 Binance 实盘账户发单。
+- **审查与验证记录**：四路独立 R3 审查、跨仓 `@ethereumjs/vm` 真实合约字节对拍与双视口浏览器验收详见 [2026-12-07-apyx-phase0-2-security-perf-v2.md](reviews/2026-12-07-apyx-phase0-2-security-perf-v2.md)。

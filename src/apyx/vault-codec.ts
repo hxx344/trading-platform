@@ -26,6 +26,10 @@ const EIP712_DOMAIN_TYPEHASH = keccak256(
   utf8('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)'),
 );
 export const VAULT_ORDER_APPROVAL_TYPEHASH = keccak256(
+  utf8('VaultOrderApproval(bytes32 orderDigest,uint256 epoch,uint32 validFrom)'),
+);
+/** 兼容旧版 v1 576 字节金库证书的历史孤儿单核验。 */
+export const VAULT_V1_ORDER_APPROVAL_TYPEHASH = keccak256(
   utf8('VaultOrderApproval(bytes32 orderDigest,uint256 epoch)'),
 );
 
@@ -220,8 +224,37 @@ export function computeVaultDomainSeparator(
   ));
 }
 
-/** 计算金库 VaultOrderApproval(bytes32 orderDigest,uint256 epoch) 的 EIP-712 摘要。 */
+function requireValidFrom(validFrom: number): number {
+  if (!Number.isSafeInteger(validFrom) || validFrom < 0 || validFrom > 0xffffffff) {
+    throw new RangeError('validFrom 须为有效的 uint32 整数秒（0 表示不启用）');
+  }
+  return validFrom;
+}
+
+/** 计算 CowSignerVault v2 VaultOrderApproval(bytes32 orderDigest,uint256 epoch,uint32 validFrom) 的 EIP-712 摘要。 */
 export function computeVaultOrderApprovalDigest(
+  vaultAddress: string,
+  orderDigest: string,
+  epoch: bigint,
+  domainName: string,
+  domainVersion: string,
+  chainId: bigint = ETH_MAINNET_CHAIN_ID,
+  validFrom = 0,
+): Uint8Array {
+  if (epoch < 0n) throw new RangeError('epoch 不能为负');
+  requireValidFrom(validFrom);
+  const domain = computeVaultDomainSeparator(vaultAddress, domainName, domainVersion, chainId);
+  const structHash = keccak256(concatBytes(
+    VAULT_ORDER_APPROVAL_TYPEHASH,
+    wordBytes32(orderDigest),
+    wordUint(epoch),
+    wordUint(validFrom),
+  ));
+  return keccak256(concatBytes(Uint8Array.of(0x19, 0x01), domain, structHash));
+}
+
+/** 兼容旧版 v1 金库证书 VaultOrderApproval(bytes32 orderDigest,uint256 epoch) 的历史孤儿单摘要。 */
+export function computeVaultV1OrderApprovalDigest(
   vaultAddress: string,
   orderDigest: string,
   epoch: bigint,
@@ -232,14 +265,14 @@ export function computeVaultOrderApprovalDigest(
   if (epoch < 0n) throw new RangeError('epoch 不能为负');
   const domain = computeVaultDomainSeparator(vaultAddress, domainName, domainVersion, chainId);
   const structHash = keccak256(concatBytes(
-    VAULT_ORDER_APPROVAL_TYPEHASH,
+    VAULT_V1_ORDER_APPROVAL_TYPEHASH,
     wordBytes32(orderDigest),
     wordUint(epoch),
   ));
   return keccak256(concatBytes(Uint8Array.of(0x19, 0x01), domain, structHash));
 }
 
-/** 用热钱包私钥签发金库 VaultOrderApproval EIP-712 授权（65 字节低 s 签名）。 */
+/** 用热钱包私钥签发 CowSignerVault v2 VaultOrderApproval EIP-712 授权（65 字节低 s 签名）。 */
 export function signVaultOrderApproval(
   vaultAddress: string,
   orderDigest: string,
@@ -248,9 +281,10 @@ export function signVaultOrderApproval(
   domainName: string,
   domainVersion: string,
   chainId: bigint = ETH_MAINNET_CHAIN_ID,
+  validFrom = 0,
 ): Hex {
   return signDigest(
-    computeVaultOrderApprovalDigest(vaultAddress, orderDigest, epoch, domainName, domainVersion, chainId),
+    computeVaultOrderApprovalDigest(vaultAddress, orderDigest, epoch, domainName, domainVersion, chainId, validFrom),
     privateKey,
   );
 }
@@ -272,15 +306,35 @@ function encodeCowOrderTuple(order: VaultCowOrderStruct): Uint8Array {
   );
 }
 
-/** 编码传入 CoW POST /api/v1/orders 与通用金库 isValidSignature 的完整 signature 字节。 */
+/** 编码 CowSignerVault v2 证书（608 字节）：abi.encode(OrderData, uint256 epoch, uint32 validFrom, bytes operatorSig)。 */
 export function encodeVaultEip1271Signature(
+  order: VaultCowOrderStruct,
+  epoch: bigint,
+  operatorSig: string,
+  validFrom = 0,
+): Hex {
+  if (epoch < 0n) throw new RangeError('epoch 不能为负');
+  requireValidFrom(validFrom);
+  const encodedSig = encodeDynamicBytes(operatorSig);
+  const headOffset = 15n * 32n; // 12 words (OrderData) + 1 word (epoch) + 1 word (validFrom) + 1 word (bytes offset 0x1e0)
+  return hexOf(concatBytes(
+    encodeCowOrderTuple(order),
+    wordUint(epoch),
+    wordUint(validFrom),
+    wordUint(headOffset),
+    encodedSig,
+  ));
+}
+
+/** 编码旧版 v1 金库证书（576 字节）：仅用于历史孤儿单兼容核验。 */
+export function encodeVaultV1Eip1271Signature(
   order: VaultCowOrderStruct,
   epoch: bigint,
   operatorSig: string,
 ): Hex {
   if (epoch < 0n) throw new RangeError('epoch 不能为负');
   const encodedSig = encodeDynamicBytes(operatorSig);
-  const headOffset = 14n * 32n; // 12 words (OrderData) + 1 word (epoch) + 1 word (bytes offset)
+  const headOffset = 14n * 32n;
   return hexOf(concatBytes(
     encodeCowOrderTuple(order),
     wordUint(epoch),

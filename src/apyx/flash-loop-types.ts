@@ -5,56 +5,148 @@ import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
 
 export type FlashLoopMode = 'observe' | 'live';
 export type FlashLoopStatus = 'stopped' | 'running' | 'paused' | 'halted';
-/** 路由类型：实盘仅执行白名单路由器（paraswap / pendle），direct 仅用于链上只读参考基准及历史库记录展示。 */
-export type FlashLoopRouterMode = 'direct' | 'paraswap' | 'pendle';
-export type FlashLoopExecutableRouterMode = 'paraswap' | 'pendle';
-export type FlashLoopRouterPreference = 'auto' | 'paraswap' | 'pendle';
+/** 路由类型：实盘执行白名单路由器（paraswap / pendle / curve_ng / adapter），direct 仅用于链上只读参考基准及历史库记录展示。 */
+export type FlashLoopRouterMode = 'direct' | 'paraswap' | 'pendle' | 'curve_ng' | 'adapter';
+export type FlashLoopExecutableRouterMode = 'paraswap' | 'pendle' | 'curve_ng' | 'adapter';
+export type FlashLoopRouterPreference = 'auto' | 'paraswap' | 'pendle' | 'curve_ng' | 'adapter';
 export type FlashLoopSubmitMode = 'bundle' | 'private_tx' | 'public_rpc';
+/** 支持的 Morpho Blue 市场键：apyusd-usdc（需 STRC 对冲）与 apyusd-apxusd（零 STRC 风险纯汇率折价池）。 */
+export type FlashLoopMarketKey = 'apyusd-usdc' | 'apyusd-apxusd';
 
-/** 以太坊主网单块循环贷白名单核心地址与常量（已在主网块 26572143 实证）。 */
+/** 以太坊主网单块循环贷白名单核心地址与常量（已在主网实证）。 */
 export const FLASH_LOOP_CONTRACTS = {
   paraswapV62: '0x6A000F20005980200259B80c5102003040001068',
   pendleV4: '0x888888888889758F76e7103c6CbF23ABbF58F946',
+  curveRouterNg: '0x16C6521Dff6baB339122a0FE25a9116693265353',
   unlockReceipt: '0x9bf51f33955ec70f87c4b5c49441815589043237',
   morphoApyUsdcMarketId: '0x9c28c8fa039a8df548a7f27adf062d751b0f2e9b9131931810535543adb23291',
   morphoApyUsdcOracle: '0xff1487BDa8049a536F912e41E27B82a8A3845862',
   morphoApyUsdcIrm: '0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC',
+  morphoApyApxMarketId: '0xe23380494e365453f72f736f2d941959ae945773eb67a06cf4f538c7c4201264',
+  morphoApyApxOracle: '0x770661EE520Ff9F7D8FaCAdC4EFF885739Bd8872',
+  morphoApyApxIrm: '0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC',
 } as const;
 
 export const MORPHO_APY_USDC_LLTV_BPS = 8_600;
 export const MORPHO_APY_USDC_LLTV_18 = 860_000_000_000_000_000n;
+export const MORPHO_APY_APX_LLTV_BPS = 8_600;
+export const MORPHO_APY_APX_LLTV_18 = 860_000_000_000_000_000n;
+export const DEFAULT_FLASH_LOOP_MAX_LEVERAGE = 5;
+export const DEFAULT_MAX_POST_UTILIZATION_BPS = 9_200;
+
+export interface FlashLoopMarketDescriptor {
+  key: FlashLoopMarketKey;
+  label: string;
+  marketId: string;
+  loanSymbol: 'USDC' | 'apxUSD';
+  loanToken: string;
+  loanDecimals: number;
+  collateralSymbol: 'apyUSD';
+  collateralToken: string;
+  collateralDecimals: number;
+  lltvBps: number;
+  lltv18: bigint;
+  irm: string;
+  oracle: string | null;
+  requiresStrcHedge: boolean;
+}
+
+export const FLASH_LOOP_MARKETS: Readonly<Record<FlashLoopMarketKey, FlashLoopMarketDescriptor>> = {
+  'apyusd-usdc': {
+    key: 'apyusd-usdc',
+    label: 'apyUSD / USDC',
+    marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase(),
+    loanSymbol: 'USDC',
+    loanToken: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+    loanDecimals: 6,
+    collateralSymbol: 'apyUSD',
+    collateralToken: '0x38eeb52f0771140d10c4e9a9a72349a329fe8a6a',
+    collateralDecimals: 18,
+    lltvBps: MORPHO_APY_USDC_LLTV_BPS,
+    lltv18: MORPHO_APY_USDC_LLTV_18,
+    irm: FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm.toLowerCase(),
+    oracle: FLASH_LOOP_CONTRACTS.morphoApyUsdcOracle.toLowerCase(),
+    requiresStrcHedge: true,
+  },
+  'apyusd-apxusd': {
+    key: 'apyusd-apxusd',
+    label: 'apyUSD / apxUSD',
+    marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId.toLowerCase(),
+    loanSymbol: 'apxUSD',
+    loanToken: '0x98a878b1cd98131b271883b390f68d2c90674665',
+    loanDecimals: 18,
+    collateralSymbol: 'apyUSD',
+    collateralToken: '0x38eeb52f0771140d10c4e9a9a72349a329fe8a6a',
+    collateralDecimals: 18,
+    lltvBps: MORPHO_APY_APX_LLTV_BPS,
+    lltv18: MORPHO_APY_APX_LLTV_18,
+    irm: FLASH_LOOP_CONTRACTS.morphoApyApxIrm.toLowerCase(),
+    oracle: FLASH_LOOP_CONTRACTS.morphoApyApxOracle.toLowerCase(),
+    requiresStrcHedge: false,
+  },
+};
+
+export function getFlashLoopMarket(key: FlashLoopMarketKey): FlashLoopMarketDescriptor {
+  return FLASH_LOOP_MARKETS[key];
+}
+
+export function findFlashLoopMarketById(marketId: string): FlashLoopMarketDescriptor | null {
+  const norm = marketId.trim().toLowerCase();
+  for (const spec of Object.values(FLASH_LOOP_MARKETS)) {
+    if (spec.marketId === norm) return spec;
+  }
+  return null;
+}
 
 export const FLASH_LOOP_WALLET_FILE = 'apyx-flash-loop-wallet.json';
 export const FLASH_LOOP_DB_FILE = 'apyx-flash-loop.sqlite';
 
+/** 扩充至 >95% 以太坊主网出块覆盖的主流私有 Builder / Relay 纯净源站列表。 */
 export const DEFAULT_FLASH_LOOP_BUILDERS = [
   'https://rpc.titanbuilder.xyz',
   'https://rpc.beaverbuild.org',
   'https://relay.flashbots.net',
+  'https://rsync-builder.xyz',
+  'https://rpc.buildernet.org',
 ] as const;
+
+export const DEFAULT_MEV_SHARE_SSE_URL = 'https://mev-share.flashbots.net';
+export const DEFAULT_MEV_SHARE_RPC_URL = 'https://relay.flashbots.net';
 
 export interface FlashLoopConfig {
   /** 仅控制策略配置；服务冷启动仍强制 stopped，须显式启动。 */
   enabled: boolean;
   /** 相对保守实时锚 min(cappedCr, liveEstimatedCr) 的最低折价触发线（%）。 */
   minDiscountPct: number;
+  /** 防接飞刀折价上限（%）：折价超过此阈值判定疑似协议异常/真实脱锚并冻结自动开仓。 */
+  maxDiscountPct: number;
+  /** 链上 Capped CR 单次骤降熔断步长（%）。 */
+  crDropStepPct: number;
+  /** 允许自动开仓的链上 Capped CR 最低下限（默认 0.88，拒绝极低 CR 盲目接飞刀）。 */
+  minCappedCr: number;
   /** 回归触发自动 executeDeLoop 退出的目标 CR 比率（%）。 */
   targetExitCrRatioPct: number;
-  /** 单笔投入自有本金（USDC）。 */
+  /** 单笔投入自有本金（USDC 或 loanToken 等值）。 */
   equityPerTradeUsdc: number;
-  /** 金库在 Morpho 的总负债硬上限（USDC）。 */
+  /** 金库在 Morpho 的总负债硬上限（USDC 或 loanToken 等值）。 */
   maxTotalDebtUsdc: number;
   /** 真实锚下的安全目标 LTV（%）。 */
   targetSafeLtvPct: number;
+  /** 美股休市/周末预言机冻结期允许的最大安全 LTV（%，须 <= targetSafeLtvPct）。 */
+  offHoursMaxSafeLtvPct: number;
   /** 紧急减仓触发 LTV（%，须至少高于 targetSafeLtvPct 3 个百分点）。 */
   emergencyDeLoopLtvPct: number;
-  /** Morpho 池可用 USDC 最低准入门槛（低于此拒绝开新杠杆仓）。 */
+  /** Morpho 池可用流动性最低准入门槛（低于此拒绝开新杠杆仓）。 */
   minMorphoAvailableUsdc: number;
-  /** 单笔最多借走当前 Morpho 可用 USDC 的比例（%，留安全缓冲防竞态 revert）。 */
+  /** 单笔最多借走当前 Morpho 可用流动性的比例（%，留安全缓冲防竞态 revert）。 */
   morphoLiquidityBufferPct: number;
   /** Morpho 借款年化利率上限（%，超限暂停新开循环贷）。 */
   maxMorphoBorrowApyPct: number;
-  /** 路由偏好：auto 并行比价 ParaSwap V6.2 + Pendle V4 + Direct Curve/Vault。 */
+  /** 存量仓位高借款利率自动有序减仓阈值（%，须 >= maxMorphoBorrowApyPct）。 */
+  exitMaxBorrowApyPct: number;
+  /** 目标 Morpho Blue 市场键：apyusd-usdc（需 STRC 对冲）或 apyusd-apxusd（零 STRC 风险池）。 */
+  marketKey: FlashLoopMarketKey;
+  /** 路由偏好：auto 并行竞速全部已启用白名单路由器（Curve Router NG / Adapter / ParaSwap / Pendle）。 */
   routerPreference: FlashLoopRouterPreference;
   /** 兑换允许最大滑点（bps）。 */
   maxSlippageBps: number;
@@ -64,12 +156,20 @@ export interface FlashLoopConfig {
   maxGasGwei: number;
   /** EIP-1559 maxPriorityFeePerGas 矿工小费（gwei）。 */
   priorityFeeGwei: number;
+  /** 是否启用盈利驱动动态优先小费（高竞争开仓按净利比例出价，常态平仓压低小费，紧急减仓提档）。 */
+  dynamicPriorityFee: boolean;
+  /** 单笔允许附带给 block.coinbase 的 Operator 自身 ETH 条件贿赂上限（ETH，默认 0 关闭，严禁动用金库本金）。 */
+  maxBribeEth: number;
   /** 热钱包 ETH Gas 最低警戒线（ETH）。 */
   minEthGas: number;
   /** 链上交易 deadlineBlock 相对当前块高偏移（默认 2，瞄准 N+1..N+2）。 */
   blockDeadlineOffset: number;
   /** 私有 Builder / Relay 纯净源站 HTTPS 端点列表（严禁带路径或查询参数凭据）。 */
   builderEndpoints: string[];
+  /** 是否订阅 Flashbots MEV-Share SSE 并尝试同块 N Backrun。 */
+  mevShareEnabled: boolean;
+  /** 执行端多 RPC 备选节点列表（自动故障转移并配 vaultHeadIsCurrent 防裂脑）。 */
+  rpcUrls: string[];
   /** 是否联动 Binance STRCUSDT 自动做空对冲。 */
   enableBinanceHedge: boolean;
   /** Binance STRCUSDT 对冲比率（0.5–1.0）。 */
@@ -86,20 +186,27 @@ export interface FlashLoopConfig {
 
 export const FLASH_LOOP_CONFIG_BOUNDS = {
   minDiscountPct: { min: 4, max: 40 },
+  maxDiscountPct: { min: 8, max: 60 },
+  crDropStepPct: { min: 0.5, max: 20 },
+  minCappedCr: { min: 0.5, max: 0.99 },
   targetExitCrRatioPct: { min: 85, max: 105 },
   equityPerTradeUsdc: { min: 100, max: 1_000_000 },
   maxTotalDebtUsdc: { min: 0, max: 10_000_000 },
   targetSafeLtvPct: { min: 10, max: 78 },
+  offHoursMaxSafeLtvPct: { min: 10, max: 78 },
   emergencyDeLoopLtvPct: { min: 13, max: 83, minSpreadAboveTargetPct: 3 },
   minMorphoAvailableUsdc: { min: 1_000, max: 50_000_000 },
   morphoLiquidityBufferPct: { min: 50, max: 95 },
   maxMorphoBorrowApyPct: { min: 5, max: 100 },
+  exitMaxBorrowApyPct: { min: 10, max: 300 },
   maxSlippageBps: { min: 10, max: 500 },
   maxGasGwei: { min: 5, max: 500 },
   priorityFeeGwei: { min: 0.1, max: 100 },
+  maxBribeEth: { min: 0, max: 1 },
   minEthGas: { min: 0.002, max: 5 },
   blockDeadlineOffset: { min: 1, max: 10 },
-  builderEndpointsMaxCount: 8,
+  builderEndpointsMaxCount: 12,
+  rpcUrlsMaxCount: 6,
   hedgeRatio: { min: 0.5, max: 1.0 },
   hedgeMaxSpreadBps: { min: 10, max: 300 },
   maxStrcDropPct: { min: 1, max: 30 },
@@ -110,22 +217,32 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
 export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   enabled: false,
   minDiscountPct: 8.0,
+  maxDiscountPct: 22.0,
+  crDropStepPct: 3.0,
+  minCappedCr: 0.88,
   targetExitCrRatioPct: 96.5,
   equityPerTradeUsdc: 2_000,
   maxTotalDebtUsdc: 50_000,
   targetSafeLtvPct: 65,
+  offHoursMaxSafeLtvPct: 58,
   emergencyDeLoopLtvPct: 78,
   minMorphoAvailableUsdc: 100_000,
   morphoLiquidityBufferPct: 85,
   maxMorphoBorrowApyPct: 30,
+  exitMaxBorrowApyPct: 45,
+  marketKey: 'apyusd-usdc',
   routerPreference: 'auto',
   maxSlippageBps: 80,
   submitMode: 'bundle',
   maxGasGwei: 80,
   priorityFeeGwei: 3.0,
+  dynamicPriorityFee: true,
+  maxBribeEth: 0,
   minEthGas: 0.02,
   blockDeadlineOffset: 2,
   builderEndpoints: [...DEFAULT_FLASH_LOOP_BUILDERS],
+  mevShareEnabled: false,
+  rpcUrls: [],
   enableBinanceHedge: true,
   hedgeRatio: 0.8,
   hedgeMaxSpreadBps: 120,
@@ -134,9 +251,20 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   maxConsecutiveReverts: 3,
 };
 
-const VALID_ROUTER_PREFERENCES = new Set<FlashLoopRouterPreference>(['auto', 'paraswap', 'pendle']);
+const VALID_ROUTER_PREFERENCES = new Set<FlashLoopRouterPreference>(['auto', 'paraswap', 'pendle', 'curve_ng', 'adapter']);
 const VALID_SUBMIT_MODES = new Set<FlashLoopSubmitMode>(['bundle', 'private_tx', 'public_rpc']);
+const VALID_MARKET_KEYS = new Set<FlashLoopMarketKey>(['apyusd-usdc', 'apyusd-apxusd']);
 const PRIVATE_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)$/;
+
+/** 校验主网 HTTP(S) RPC URL：允许 https://，或本机/内网/Tailscale 自建节点的 http://，严禁携带账密或 hash。 */
+export function validFlashLoopHttpRpcUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) return false;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
+  return parsed.protocol === 'http:' && PRIVATE_HOST_RE.test(parsed.hostname);
+}
 
 /** 校验 WebSocket RPC URL：允许 wss://，或本机/内网/Tailscale 自建节点的 ws://，严禁携带账密或 hash。 */
 export function validWsRpcUrl(value: unknown): value is string {
@@ -224,7 +352,23 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
   }
 
   const B = FLASH_LOOP_CONFIG_BOUNDS;
+  const D = DEFAULT_FLASH_LOOP_CONFIG;
   const minDiscountPct = roundTo(finiteInRange(obj.minDiscountPct, B.minDiscountPct.min, B.minDiscountPct.max, '最低折价触发线(%)'), 100);
+  const rawMaxDiscount = obj.maxDiscountPct === undefined
+    ? Math.min(B.maxDiscountPct.max, Math.max(D.maxDiscountPct, roundTo(minDiscountPct + 5, 100)))
+    : obj.maxDiscountPct;
+  const maxDiscountPct = roundTo(finiteInRange(rawMaxDiscount, B.maxDiscountPct.min, B.maxDiscountPct.max, '防接飞刀最高折价上限(%)'), 100);
+  if (maxDiscountPct <= minDiscountPct) {
+    throw new ContractError(400, 'invalid_config', `最高折价上限 maxDiscountPct（${maxDiscountPct}%）须严格高于最低折价触发线 minDiscountPct（${minDiscountPct}%）`);
+  }
+  const crDropStepPct = roundTo(
+    finiteInRange(obj.crDropStepPct === undefined ? D.crDropStepPct : obj.crDropStepPct, B.crDropStepPct.min, B.crDropStepPct.max, 'CR 单次骤降熔断步长(%)'),
+    100,
+  );
+  const minCappedCr = roundTo(
+    finiteInRange(obj.minCappedCr === undefined ? D.minCappedCr : obj.minCappedCr, B.minCappedCr.min, B.minCappedCr.max, '最低允许链上 Capped CR'),
+    10_000,
+  );
   const targetExitCrRatioPct = roundTo(finiteInRange(obj.targetExitCrRatioPct, B.targetExitCrRatioPct.min, B.targetExitCrRatioPct.max, '回归退出目标比率(%)'), 100);
   const entryMaxCrRatioPct = roundTo(100 - minDiscountPct, 100);
   if (targetExitCrRatioPct <= entryMaxCrRatioPct) {
@@ -234,15 +378,41 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
   const equityPerTradeUsdc = roundTo(finiteInRange(obj.equityPerTradeUsdc, B.equityPerTradeUsdc.min, B.equityPerTradeUsdc.max, '单笔自有本金(USDC)'), 100);
   const maxTotalDebtUsdc = roundTo(finiteInRange(obj.maxTotalDebtUsdc, B.maxTotalDebtUsdc.min, B.maxTotalDebtUsdc.max, '最大总负债上限(USDC)'), 100);
   const targetSafeLtvPct = roundTo(finiteInRange(obj.targetSafeLtvPct, B.targetSafeLtvPct.min, B.targetSafeLtvPct.max, '真实锚安全目标 LTV(%)'), 100);
+  const rawOffHoursLtv = obj.offHoursMaxSafeLtvPct === undefined
+    ? Math.min(D.offHoursMaxSafeLtvPct, targetSafeLtvPct)
+    : obj.offHoursMaxSafeLtvPct;
+  const offHoursMaxSafeLtvPct = roundTo(
+    finiteInRange(rawOffHoursLtv, B.offHoursMaxSafeLtvPct.min, B.offHoursMaxSafeLtvPct.max, '休市期最大安全 LTV(%)'),
+    100,
+  );
+  if (offHoursMaxSafeLtvPct > targetSafeLtvPct) {
+    throw new ContractError(400, 'invalid_config', `休市期最大安全 LTV（${offHoursMaxSafeLtvPct}%）不能高于常态目标安全 LTV（${targetSafeLtvPct}%）`);
+  }
   const minEmergencyLtv = roundTo(targetSafeLtvPct + B.emergencyDeLoopLtvPct.minSpreadAboveTargetPct, 100);
   const emergencyDeLoopLtvPct = roundTo(finiteInRange(obj.emergencyDeLoopLtvPct, minEmergencyLtv, B.emergencyDeLoopLtvPct.max, '紧急减仓触发 LTV(%)'), 100);
 
   const minMorphoAvailableUsdc = roundTo(finiteInRange(obj.minMorphoAvailableUsdc, B.minMorphoAvailableUsdc.min, B.minMorphoAvailableUsdc.max, 'Morpho 最低可用流动性(USDC)'), 100);
   const morphoLiquidityBufferPct = roundTo(finiteInRange(obj.morphoLiquidityBufferPct, B.morphoLiquidityBufferPct.min, B.morphoLiquidityBufferPct.max, 'Morpho 流动性安全缓冲比例(%)'), 100);
   const maxMorphoBorrowApyPct = roundTo(finiteInRange(obj.maxMorphoBorrowApyPct, B.maxMorphoBorrowApyPct.min, B.maxMorphoBorrowApyPct.max, 'Morpho 最高借款 APY(%)'), 100);
+  const rawExitMaxBorrowApy = obj.exitMaxBorrowApyPct === undefined
+    ? Math.max(D.exitMaxBorrowApyPct, maxMorphoBorrowApyPct)
+    : obj.exitMaxBorrowApyPct;
+  const exitMaxBorrowApyPct = roundTo(
+    finiteInRange(rawExitMaxBorrowApy, B.exitMaxBorrowApyPct.min, B.exitMaxBorrowApyPct.max, '高利率自动减仓触发 APY(%)'),
+    100,
+  );
+  if (exitMaxBorrowApyPct < maxMorphoBorrowApyPct) {
+    throw new ContractError(400, 'invalid_config', `高利率退出阈值 exitMaxBorrowApyPct（${exitMaxBorrowApyPct}%）不能低于新开仓利率上限 maxMorphoBorrowApyPct（${maxMorphoBorrowApyPct}%）`);
+  }
+
+  const rawMarketKey = obj.marketKey === undefined ? D.marketKey : obj.marketKey;
+  if (typeof rawMarketKey !== 'string' || !VALID_MARKET_KEYS.has(rawMarketKey as FlashLoopMarketKey)) {
+    throw new ContractError(400, 'invalid_config', 'marketKey 须为 apyusd-usdc 或 apyusd-apxusd');
+  }
+  const marketKey = rawMarketKey as FlashLoopMarketKey;
 
   if (typeof obj.routerPreference !== 'string' || !VALID_ROUTER_PREFERENCES.has(obj.routerPreference as FlashLoopRouterPreference)) {
-    throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle（通用无特征金库仅执行白名单路由器，Direct 仅作链上只读参考）');
+    throw new ContractError(400, 'invalid_config', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（通用无特征金库仅执行白名单路由器，Direct 仅作链上只读参考）');
   }
   const routerPreference = obj.routerPreference as FlashLoopRouterPreference;
   const maxSlippageBps = intInRange(obj.maxSlippageBps, B.maxSlippageBps.min, B.maxSlippageBps.max, '最大滑点(bps)');
@@ -257,6 +427,15 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
   if (priorityFeeGwei > maxGasGwei) {
     throw new ContractError(400, 'invalid_config', '优先小费 priorityFeeGwei 不能高于最高 Gas 费 maxGasGwei');
   }
+  const rawDynamicPriorityFee = obj.dynamicPriorityFee === undefined ? D.dynamicPriorityFee : obj.dynamicPriorityFee;
+  if (typeof rawDynamicPriorityFee !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'dynamicPriorityFee 须为布尔值');
+  }
+  const dynamicPriorityFee = rawDynamicPriorityFee;
+  const maxBribeEth = roundTo(
+    finiteInRange(obj.maxBribeEth === undefined ? D.maxBribeEth : obj.maxBribeEth, B.maxBribeEth.min, B.maxBribeEth.max, '单笔最大条件贿赂(ETH)'),
+    1_000_000,
+  );
   const minEthGas = roundTo(finiteInRange(obj.minEthGas, B.minEthGas.min, B.minEthGas.max, 'ETH Gas 警戒下限(ETH)'), 10_000);
   const blockDeadlineOffset = intInRange(obj.blockDeadlineOffset, B.blockDeadlineOffset.min, B.blockDeadlineOffset.max, '目标块偏移量');
 
@@ -283,6 +462,33 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
     throw new ContractError(400, 'invalid_config', `${submitMode} 提交模式至少须配置 1 个 Builder 端点`);
   }
 
+  const rawMevShareEnabled = obj.mevShareEnabled === undefined ? D.mevShareEnabled : obj.mevShareEnabled;
+  if (typeof rawMevShareEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'mevShareEnabled 须为布尔值');
+  }
+  const mevShareEnabled = rawMevShareEnabled;
+
+  const rawRpcUrls = obj.rpcUrls === undefined ? D.rpcUrls : obj.rpcUrls;
+  if (!Array.isArray(rawRpcUrls)) {
+    throw new ContractError(400, 'invalid_config', 'rpcUrls 须为 URL 字符串数组');
+  }
+  if (rawRpcUrls.length > B.rpcUrlsMaxCount) {
+    throw new ContractError(400, 'invalid_config', `rpcUrls 最多配置 ${B.rpcUrlsMaxCount} 个备选节点`);
+  }
+  const rpcUrls: string[] = [];
+  const seenRpcs = new Set<string>();
+  for (let i = 0; i < rawRpcUrls.length; i++) {
+    const entry = rawRpcUrls[i];
+    if (typeof entry !== 'string' || !validFlashLoopHttpRpcUrl(entry.trim())) {
+      throw new ContractError(400, 'invalid_config', `第 ${i + 1} 个备选 RPC 端点无效（仅允许 https:// 或内网自建节点 http://，且不可含账密或 hash）`);
+    }
+    const clean = entry.trim();
+    if (!seenRpcs.has(clean)) {
+      seenRpcs.add(clean);
+      rpcUrls.push(clean);
+    }
+  }
+
   if (typeof obj.enableBinanceHedge !== 'boolean') {
     throw new ContractError(400, 'invalid_config', 'enableBinanceHedge 须为布尔值');
   }
@@ -295,22 +501,32 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
   return {
     enabled: obj.enabled,
     minDiscountPct,
+    maxDiscountPct,
+    crDropStepPct,
+    minCappedCr,
     targetExitCrRatioPct,
     equityPerTradeUsdc,
     maxTotalDebtUsdc,
     targetSafeLtvPct,
+    offHoursMaxSafeLtvPct,
     emergencyDeLoopLtvPct,
     minMorphoAvailableUsdc,
     morphoLiquidityBufferPct,
     maxMorphoBorrowApyPct,
+    exitMaxBorrowApyPct,
+    marketKey,
     routerPreference,
     maxSlippageBps,
     submitMode,
     maxGasGwei,
     priorityFeeGwei,
+    dynamicPriorityFee,
+    maxBribeEth,
     minEthGas,
     blockDeadlineOffset,
     builderEndpoints,
+    mevShareEnabled,
+    rpcUrls,
     enableBinanceHedge: obj.enableBinanceHedge,
     hedgeRatio,
     hedgeMaxSpreadBps,
@@ -363,44 +579,59 @@ export function computeRealAnchorLtvCapBps(
 }
 
 export interface FlashLoopSizingInput {
-  /** 本笔投入自有本金（USDC 6d）。 */
+  /** 本笔投入自有本金（loanToken 最小单位；apyusd-usdc 为 USDC 6d，apyusd-apxusd 为 apxUSD 18d）。 */
   equityUsdc6: bigint;
-  /** 实时保守锚 min(cappedCr, liveEstimatedCr)。 */
+  /** 实时保守锚 min(cappedCr, liveEstimatedCr)（apyusd-apxusd 池可传 1）。 */
   effectiveAnchorCr: number;
-  /** 链上 Chainlink Capped CR。 */
+  /** 链上 Chainlink Capped CR（apyusd-apxusd 池可传 1）。 */
   cappedCr: number;
   /** apyUSD.convertToAssets(1e18)（18d）。 */
   vaultRate18: bigint;
-  /** Morpho apyUSD/USDC oracle.price()（24d：1e36 + 6 - 18 = 1e24）。 */
+  /** Morpho oracle.price()（标度 1e(36 + loanDecimals - 18)：USDC 池 1e24，apxUSD 池 1e36）。 */
   morphoOraclePrice24: bigint;
-  /** 当前 apyUSD 买边现货估价（USDC / apyUSD）。 */
+  /** 当前 apyUSD 买边现货估价（loanToken / apyUSD）。 */
   spotApyPriceUsdc: number;
   /** 策略安全目标 LTV（bps，如 6500）。 */
   targetSafeLtvBps: number;
   /** 金库合约链上硬上限 LTV（bps，如 6800）。 */
   vaultMaxLtvBps: number;
-  /** 金库当前已有 Morpho 借款（USDC 6d）。 */
+  /** 金库当前已有 Morpho 借款（loanToken 最小单位）。 */
   vaultCurrentDebtUsdc6: bigint;
-  /** 金库配置/合约总债务上限（USDC 6d）。 */
+  /** 金库配置/合约总债务上限（loanToken 最小单位）。 */
   vaultMaxTotalDebtUsdc6: bigint;
-  /** Morpho apyUSD/USDC 市场当前可用 USDC（6d）。 */
+  /** Morpho 市场当前可用 loanToken（最小单位）。 */
   morphoAvailableUsdc6: bigint;
   /** 单笔最多借走当前 Morpho 可用流动性的百分比（50–95）。 */
   morphoLiquidityBufferPct: number;
-  /** 开新杠杆仓要求的 Morpho 最低可用 USDC 门槛（6d）。 */
+  /** 开新杠杆仓要求的 Morpho 最低可用 loanToken 门槛（最小单位）。 */
   minMorphoAvailableUsdc6: bigint;
   /** 可选：金库当前已有 Morpho 抵押品（apyUSD 18d），用于计算合并后全仓健康因子。 */
   vaultCurrentCollateralApy18?: bigint;
   /** 可选：Morpho 清算阈值（bps，默认 8600）。 */
   lltvBps?: number;
+  /** 可选：最大总杠杆倍数硬上限（(E + F) / E <= maxLeverage，默认 5x，严禁 num >= den 满债梭哈，P0-5）。 */
+  maxLeverage?: number;
+  /** 可选：防接飞刀最高折价上限（%），超过此折价直接拒绝开仓（P0-5）。 */
+  maxDiscountPct?: number;
+  /** 可选：目标市场 loanToken 小数位（默认 6；apyusd-apxusd 传 18）。 */
+  loanDecimals?: number;
+  /** 可选：Morpho 池当前总供给与总借款，用于强约束交易后利用率 u_post <= maxPostUtilizationBps（默认 92%）。 */
+  morphoTotalSupplyUsdc6?: bigint;
+  morphoTotalBorrowUsdc6?: bigint;
+  maxPostUtilizationBps?: number;
+  /** 可选：v2 合约单笔新增债务硬顶（loanToken 最小单位）。 */
+  maxDebtIncreasePerTxUsdc6?: bigint;
 }
 
 export type FlashLoopSizingCapReason =
   | 'none'
   | 'invalid_inputs'
   | 'ltv_cap_zero'
+  | 'max_discount_exceeded'
   | 'morpho_liquidity_below_min'
+  | 'morpho_utilization_cap'
   | 'debt_cap_reached'
+  | 'max_leverage'
   | 'morpho_liquidity_buffer'
   | 'max_total_debt'
   | 'vault_max_ltv';
@@ -418,6 +649,8 @@ export interface FlashLoopSizingPlan {
   projectedDebtUsdc6: bigint;
   /** 合并后健康因子（LLTV / 预言机口径总 LTV），无负债时为 null。 */
   projectedHf: number | null;
+  /** 交易后 Morpho 市场利用率（bps），未传池总额时为 null。 */
+  postUtilizationBps?: number | null;
   cappedBy: FlashLoopSizingCapReason;
   reason: string | null;
 }
@@ -438,27 +671,31 @@ function emptySizingPlan(
     targetOracleLtvCapBps,
     projectedDebtUsdc6: vaultCurrentDebtUsdc6 > 0n ? vaultCurrentDebtUsdc6 : 0n,
     projectedHf: null,
+    postUtilizationBps: null,
     cappedBy,
     reason,
   };
 }
 
-function maxBorrowForCollateral(collateralApy18: bigint, morphoOraclePrice24: bigint, ltvCapBps: number): bigint {
-  if (collateralApy18 <= 0n || morphoOraclePrice24 <= 0n || ltvCapBps <= 0) return 0n;
-  return (collateralApy18 * morphoOraclePrice24 * BigInt(ltvCapBps)) / (ORACLE_PRICE_SCALE * 10_000n);
+function maxBorrowForCollateral(collateralApy18: bigint, morphoOraclePrice: bigint, ltvCapBps: number): bigint {
+  if (collateralApy18 <= 0n || morphoOraclePrice <= 0n || ltvCapBps <= 0) return 0n;
+  return (collateralApy18 * morphoOraclePrice * BigInt(ltvCapBps)) / (ORACLE_PRICE_SCALE * 10_000n);
 }
 
 /**
- * 单块原子循环贷动态规模与缩量规划（全 BigInt 精确计算，L208）：
- * 1) 先用防周末陈旧 CR 爆仓公式计算安全预言机 LTV 硬顶；
- * 2) 当 Morpho 池可用 USDC 低于 minMorphoAvailableUsdc6 时拒绝开新杠杆仓；
- * 3) 当目标闪电贷额超过 Morpho 可用缓冲（morphoAvailable * bufferPct）或剩余总债空间时，
- *    自动缩量 flashAmountUsdc6（而不是 FOK 流单），并严格满足链上边际 LTV 整数不等式。
+ * 单块原子循环贷动态规模与缩量规划（全 BigInt 精确计算，P0-5 / L208）：
+ * 1) 先用防周末陈旧 CR 爆仓公式计算安全预言机 LTV 硬顶，并校验防接飞刀 maxDiscountPct；
+ * 2) 当 Morpho 池可用流动性低于 minMorphoAvailableUsdc6 或超过 92% 交易后利用率拐点时拒绝/缩量；
+ * 3) 彻底废除 num >= den 满债梭哈分支，严格以 equity * maxLeverage、Morpho 可用缓冲、
+ *    交易后利用率上限与剩余总债空间联合封顶，并逐 wei 校对链上边际 LTV 整数不等式。
  */
 export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizingPlan {
   const currentDebt = input.vaultCurrentDebtUsdc6;
   const currentCol = input.vaultCurrentCollateralApy18 ?? 0n;
   const lltvBps = input.lltvBps ?? MORPHO_APY_USDC_LLTV_BPS;
+  const loanDecimals = input.loanDecimals ?? 6;
+  const maxLeverage = input.maxLeverage ?? DEFAULT_FLASH_LOOP_MAX_LEVERAGE;
+  const maxPostUtilBps = input.maxPostUtilizationBps ?? DEFAULT_MAX_POST_UTILIZATION_BPS;
 
   if (
     input.equityUsdc6 <= 0n
@@ -475,6 +712,15 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     || !Number.isSafeInteger(lltvBps)
     || lltvBps <= 0
     || lltvBps > 10_000
+    || !Number.isSafeInteger(loanDecimals)
+    || loanDecimals < 0
+    || loanDecimals > 18
+    || !Number.isFinite(maxLeverage)
+    || maxLeverage <= 1
+    || maxLeverage > 10
+    || !Number.isSafeInteger(maxPostUtilBps)
+    || maxPostUtilBps <= 0
+    || maxPostUtilBps > 10_000
   ) {
     return emptySizingPlan(currentDebt, 0, 'invalid_inputs', '循环贷规模计算参数无效');
   }
@@ -494,8 +740,30 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     return emptySizingPlan(currentDebt, 0, 'ltv_cap_zero', '防陈旧 CR 折算后的安全 LTV 上限为零');
   }
 
+  // P0-5：防接飞刀最大折价上限拦截（真实脱锚/预言机滞后熔断）
+  if (input.maxDiscountPct !== undefined) {
+    if (!Number.isFinite(input.maxDiscountPct) || input.maxDiscountPct <= 0 || input.maxDiscountPct >= 95) {
+      return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'invalid_inputs', 'maxDiscountPct 参数无效');
+    }
+    const anchorCr1e8 = toPositiveScaled1e8(input.effectiveAnchorCr);
+    // anchorNav1e8 = effectiveAnchorCr * (vaultRate18 / 1e18)（1e8 标度）
+    const anchorNav1e8 = (anchorCr1e8 * input.vaultRate18) / (10n ** 18n);
+    if (anchorNav1e8 > 0n && spotPrice1e8 < anchorNav1e8) {
+      const discountBps = ((anchorNav1e8 - spotPrice1e8) * 10_000n) / anchorNav1e8;
+      const maxDiscountBps = BigInt(Math.round(input.maxDiscountPct * 100));
+      if (discountBps > maxDiscountBps) {
+        return emptySizingPlan(
+          currentDebt,
+          targetOracleLtvCapBps,
+          'max_discount_exceeded',
+          `当前折价 ${(Number(discountBps) / 100).toFixed(2)}% 超过防接飞刀上限 ${input.maxDiscountPct}%，已拦截开仓`,
+        );
+      }
+    }
+  }
+
   if (input.morphoAvailableUsdc6 < input.minMorphoAvailableUsdc6) {
-    return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'morpho_liquidity_below_min', 'Morpho 池可用 USDC 低于最低准入门槛');
+    return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'morpho_liquidity_below_min', 'Morpho 池可用流动性低于最低准入门槛');
   }
 
   if (currentDebt >= input.vaultMaxTotalDebtUsdc6) {
@@ -509,46 +777,85 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'morpho_liquidity_below_min', 'Morpho 缓冲后可用借款额为零');
   }
 
-  // 求解 F <= (E + F) * (morphoOraclePrice24 * targetOracleLtvCapBps) / (spotPrice1e8 * 1e20)
-  // k = num / den（分子分母同为 1e28 标度）
+  // 交易后利用率拐点护栏 u_post <= maxPostUtilBps（默认 92%）
+  let utilBorrowCap: bigint | null = null;
+  if (input.morphoTotalSupplyUsdc6 !== undefined && input.morphoTotalBorrowUsdc6 !== undefined) {
+    if (input.morphoTotalSupplyUsdc6 <= 0n || input.morphoTotalBorrowUsdc6 < 0n) {
+      return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'invalid_inputs', 'Morpho 池供给/借款总额无效');
+    }
+    const maxTotalBorrow = (input.morphoTotalSupplyUsdc6 * BigInt(maxPostUtilBps)) / 10_000n;
+    if (input.morphoTotalBorrowUsdc6 >= maxTotalBorrow) {
+      return emptySizingPlan(
+        currentDebt,
+        targetOracleLtvCapBps,
+        'morpho_utilization_cap',
+        `Morpho 池利用率已达或超过 ${(maxPostUtilBps / 100).toFixed(2)}% 拐点护栏`,
+      );
+    }
+    utilBorrowCap = maxTotalBorrow - input.morphoTotalBorrowUsdc6;
+  }
+
+  // 通用小数位精确推导（collateral=18d, loan=loanDecimals）：
+  // collateralScale = 10^(26 - loanDecimals)，denScale = 10^(14 + loanDecimals)
+  const collateralScale = 10n ** BigInt(26 - loanDecimals);
+  const denScale = 10n ** BigInt(14 + loanDecimals);
   const num = input.morphoOraclePrice24 * BigInt(targetOracleLtvCapBps);
-  const den = spotPrice1e8 * (10n ** 20n);
+  const den = spotPrice1e8 * denScale;
 
   const equityUsdc6 = input.equityUsdc6;
+  // P0-5 硬杠杆封顶：(E + F) <= E * maxLeverage => F <= floor(E * (maxLeverage - 1))
+  const maxBorrowMultBps = BigInt(Math.floor((maxLeverage - 1) * 10_000));
+  const maxFlashByLeverage = (equityUsdc6 * maxBorrowMultBps) / 10_000n;
+  if (maxFlashByLeverage <= 0n) {
+    return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'max_leverage', '最大杠杆倍数对应的可借额度为零');
+  }
+
   const vaultCappedLtv = input.vaultMaxLtvBps < Math.floor(input.targetSafeLtvBps)
     && targetOracleLtvCapBps === Math.floor(input.vaultMaxLtvBps);
 
   let flashAmountUsdc6: bigint;
   let cappedBy: FlashLoopSizingCapReason = vaultCappedLtv ? 'vault_max_ltv' : 'none';
 
+  // P0-5：彻底废除 num >= den 满债梭哈分支，改为统一受 maxFlashByLeverage（equity * maxLeverage）硬封顶
   if (num >= den) {
-    // 极端深度折价使 λ * P_oracle / P_spot >= 1，按可用流动性与总债空间封顶
-    if (morphoSafeBorrowCap <= remainingDebtHeadroom) {
-      flashAmountUsdc6 = morphoSafeBorrowCap;
-      cappedBy = 'morpho_liquidity_buffer';
-    } else {
-      flashAmountUsdc6 = remainingDebtHeadroom;
-      cappedBy = 'max_total_debt';
-    }
+    flashAmountUsdc6 = maxFlashByLeverage;
+    cappedBy = 'max_leverage';
   } else {
     const idealFlash = (equityUsdc6 * num) / (den - num);
-    flashAmountUsdc6 = idealFlash;
-    const hardCap = morphoSafeBorrowCap <= remainingDebtHeadroom ? morphoSafeBorrowCap : remainingDebtHeadroom;
-    if (flashAmountUsdc6 > hardCap) {
-      flashAmountUsdc6 = hardCap;
-      cappedBy = morphoSafeBorrowCap <= remainingDebtHeadroom ? 'morpho_liquidity_buffer' : 'max_total_debt';
+    if (idealFlash > maxFlashByLeverage) {
+      flashAmountUsdc6 = maxFlashByLeverage;
+      cappedBy = 'max_leverage';
+    } else {
+      flashAmountUsdc6 = idealFlash;
     }
   }
 
+  // 依次施加池缓冲、总债空间、v2 单笔增量债顶、92% 利用率拐点护栏（取最紧约束）
+  const applyCap = (cap: bigint | null, reason: FlashLoopSizingCapReason): void => {
+    if (cap !== null && cap >= 0n && flashAmountUsdc6 > cap) {
+      flashAmountUsdc6 = cap;
+      cappedBy = reason;
+    }
+  };
+  applyCap(morphoSafeBorrowCap, 'morpho_liquidity_buffer');
+  applyCap(remainingDebtHeadroom, 'max_total_debt');
+  if (input.maxDebtIncreasePerTxUsdc6 !== undefined) {
+    if (input.maxDebtIncreasePerTxUsdc6 <= 0n) {
+      return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'debt_cap_reached', '金库单笔新增债务上限为零');
+    }
+    applyCap(input.maxDebtIncreasePerTxUsdc6, 'max_total_debt');
+  }
+  applyCap(utilBorrowCap, 'morpho_utilization_cap');
+
   // 逐 wei 校对链上整数不等式，避免 floor(apyOut) 舍入导致 flashAmount 越界 1 wei（L208）
   let totalUsdc6 = equityUsdc6 + flashAmountUsdc6;
-  let estimatedApyOut18 = (totalUsdc6 * (10n ** 20n)) / spotPrice1e8;
+  let estimatedApyOut18 = (totalUsdc6 * collateralScale) / spotPrice1e8;
   for (let iter = 0; iter < 4; iter++) {
     const maxAllowed = maxBorrowForCollateral(estimatedApyOut18, input.morphoOraclePrice24, targetOracleLtvCapBps);
     if (flashAmountUsdc6 <= maxAllowed) break;
     flashAmountUsdc6 = maxAllowed;
     totalUsdc6 = equityUsdc6 + flashAmountUsdc6;
-    estimatedApyOut18 = (totalUsdc6 * (10n ** 20n)) / spotPrice1e8;
+    estimatedApyOut18 = (totalUsdc6 * collateralScale) / spotPrice1e8;
   }
 
   if (flashAmountUsdc6 <= 0n || estimatedApyOut18 <= 0n) {
@@ -564,7 +871,6 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     : 0;
 
   // 健康因子 HF = (col * oraclePrice * lltvBps) / (debt * 1e36 * 1e4)
-  // 若传入当前已有抵押品，则按合并后全仓计算；否则按本笔增量仓位口径计算，避免误把旧债计成零抵押。
   let projectedHf: number | null = null;
   const hfColApy18 = input.vaultCurrentCollateralApy18 !== undefined
     ? currentCol + estimatedApyOut18
@@ -578,6 +884,11 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     projectedHf = Number(hfScaled1e6) / 1e6;
   }
 
+  let postUtilizationBps: number | null = null;
+  if (input.morphoTotalSupplyUsdc6 !== undefined && input.morphoTotalBorrowUsdc6 !== undefined && input.morphoTotalSupplyUsdc6 > 0n) {
+    postUtilizationBps = Number(((input.morphoTotalBorrowUsdc6 + flashAmountUsdc6) * 10_000n) / input.morphoTotalSupplyUsdc6);
+  }
+
   return {
     ok: true,
     equityUsdc6,
@@ -588,6 +899,7 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     targetOracleLtvCapBps,
     projectedDebtUsdc6,
     projectedHf,
+    postUtilizationBps,
     cappedBy,
     reason: null,
   };

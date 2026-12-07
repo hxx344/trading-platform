@@ -9,13 +9,19 @@ import {
   computeRealAnchorLtvCapBps,
   DEFAULT_FLASH_LOOP_BUILDERS,
   DEFAULT_FLASH_LOOP_CONFIG,
+  findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_MARKETS,
+  getFlashLoopMarket,
   MORPHO_APY_USDC_LLTV_18,
   MORPHO_APY_USDC_LLTV_BPS,
   validBuilderUrl,
+  validFlashLoopHttpRpcUrl,
   validWsRpcUrl,
   type FlashLoopConfig,
+  type FlashLoopMarketDescriptor,
+  type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopRouterMode,
   type FlashLoopRouterPreference,
@@ -62,11 +68,17 @@ import {
 export {
   DEFAULT_FLASH_LOOP_BUILDERS,
   DEFAULT_FLASH_LOOP_CONFIG,
+  findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_MARKETS,
+  getFlashLoopMarket,
   MORPHO_APY_USDC_LLTV_18,
   MORPHO_APY_USDC_LLTV_BPS,
+  validFlashLoopHttpRpcUrl,
   type FlashLoopConfig,
+  type FlashLoopMarketDescriptor,
+  type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopRouterMode,
   type FlashLoopRouterPreference,
@@ -113,29 +125,51 @@ export const APYX_FLASH_LOOP_BASE = '/api/apyx/flash-loop';
 export const FLASH_LOOP_POLL_MS = 4_000;
 export const FLASH_LOOP_BACKGROUND_POLL_MS = 20_000;
 export const FLASH_LOOP_MAX_DEPOSIT_USDC = 10_000_000;
+/** 主网 Curve Router NG v1.2（零 API 兜底本地编码路由器）。 */
+export const CURVE_ROUTER_NG_ADDRESS = '0x16C6521Dff6baB339122a0FE25a9116693265353';
+
+export function resolveKnownEscapeRouterLabel(router: string | null | undefined, adapterAddress?: string | null): string | null {
+  if (!router || !isNonZeroEthAddress(router)) return null;
+  const lower = router.trim().toLowerCase();
+  if (lower === FLASH_LOOP_CONTRACTS.paraswapV62.toLowerCase()) return 'ParaSwap V6.2';
+  if (lower === FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()) return 'Pendle Router V4';
+  if (lower === CURVE_ROUTER_NG_ADDRESS.toLowerCase()) return 'Curve Router NG';
+  if (adapterAddress && isNonZeroEthAddress(adapterAddress) && lower === adapterAddress.trim().toLowerCase()) {
+    return 'PoolSwapAdapter';
+  }
+  return null;
+}
 
 const BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
 const UINT128_MAX = (1n << 128n) - 1n;
+const UINT96_MAX = (1n << 96n) - 1n;
+export const FLASH_LOOP_UINT256_MAX_STR = ((1n << 256n) - 1n).toString();
 
 export function isValidBytes32Hex(value: unknown): value is string {
   return typeof value === 'string' && BYTES32_HEX_RE.test(value.trim());
 }
 
-// 与 MorphoLoopVault.sol 及 src/apyx/flash-loop-codec.ts 1:1 一致（纯常数，不引入加密或字节码模块）
+// 与 MorphoLoopVault v2 及 src/apyx/flash-loop-codec.ts 1:1 一致（纯常数，不引入加密或字节码模块）
 export const FLASH_LOOP_GUARD_UI_BOUNDS = {
   maxBuyPriceMinRaw: 1n,
   maxBuyPriceMaxRaw: 10n ** 18n,
   minSellPriceMinRaw: 1n,
   minSellPriceMaxRaw: 10n ** 18n,
+  emergencyMinSellPriceMinRaw: 1n,
   maxLtvBpsMin: 1_000,
   maxLtvBpsMax: 8_599,
   maxLtvBpsAbsoluteMax: 9_999,
+  minEmergencyLtvGapBps: 200,
   maxTotalDebtMinRaw: 0n,
   maxTotalDebtMaxRaw: UINT128_MAX,
+  maxDebtIncreasePerTxMinRaw: 0n,
+  maxDebtIncreasePerTxMaxRaw: UINT128_MAX,
   maxEquityPerTxMinRaw: 0n,
   maxEquityPerTxMaxRaw: UINT128_MAX,
   maxEquityTopUpPerTxMinRaw: 0n,
   maxEquityTopUpPerTxMaxRaw: UINT128_MAX,
+  maxBribeWeiMinRaw: 0n,
+  maxBribeWeiMaxRaw: UINT96_MAX,
 } as const;
 
 export function maxLtvBpsUpperBound(lltvRaw: RawNumeric | null | undefined = MORPHO_APY_USDC_LLTV_18): number {
@@ -181,15 +215,24 @@ export const FLASH_LOOP_WATCHER_TONES: Record<BlockHeadWatcherState, 'muted' | '
 };
 
 export const FLASH_LOOP_ROUTER_LABELS: Record<FlashLoopRouterPreference, string> = {
-  auto: '自动比价（ParaSwap / Pendle，推荐）',
+  auto: '自动比价（Curve NG / Adapter / ParaSwap / Pendle，推荐）',
+  curve_ng: 'Curve Router NG（零 API）',
+  adapter: 'PoolSwapAdapter（无状态）',
   paraswap: 'ParaSwap V6.2',
   pendle: 'Pendle V4',
 };
 
 export const FLASH_LOOP_ROUTER_SHORT: Record<FlashLoopRouterMode, string> = {
   direct: 'Direct（只读参考）',
+  curve_ng: 'Curve NG',
+  adapter: 'Adapter',
   paraswap: 'ParaSwap V6.2',
   pendle: 'Pendle V4',
+};
+
+export const FLASH_LOOP_MARKET_LABELS: Record<FlashLoopMarketKey, string> = {
+  'apyusd-usdc': 'apyUSD / USDC（需 STRC 对冲）',
+  'apyusd-apxusd': 'apyUSD / apxUSD（零 STRC 风险池）',
 };
 
 export const FLASH_LOOP_SUBMIT_LABELS: Record<FlashLoopSubmitMode, string> = {
@@ -217,6 +260,7 @@ export const FLASH_LOOP_POS_STATUS_TONES: Record<FlashLoopPositionStatus, 'info'
 export const FLASH_LOOP_TX_KIND_LABELS: Record<FlashLoopTxKind, string> = {
   open: '单块开仓',
   deloop: '单块平仓',
+  operator_repay: '热钱包直还',
   emergency_pause: '链上锁定',
   deploy: '历史部署',
 };
@@ -249,6 +293,25 @@ export function rawToString(value: RawNumeric | null | undefined): string | null
   return /^-?\d+$/.test(trimmed) ? trimmed : null;
 }
 
+/** 按本机固定 pin.marketId 优先推导当前循环贷市场（观察模式回退 state.morpho.marketKey / state.config.marketKey）。 */
+export function resolveActiveFlashLoopMarket(
+  state: Pick<FlashLoopStateView, 'wallet' | 'morpho' | 'config'>,
+  binding?: { marketId?: string | null } | null,
+): FlashLoopMarketDescriptor {
+  const byId = findFlashLoopMarketById(
+    binding?.marketId ?? state.wallet.marketId ?? state.wallet.onchain?.vaultState?.marketId ?? '',
+  );
+  if (byId) return byId;
+  return getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
+}
+
+/** 将链上借出币原始整数按真实 loanDecimals（6 位 USDC / 18 位 apxUSD）安全换算为人类可读数值，防 18d 市场放大 10^12 倍。 */
+export function rawLoanToNumber(raw: RawNumeric | null | undefined, loanDecimals: number): number {
+  const formatted = formatRawToken(rawToString(raw), loanDecimals, 6);
+  const parsed = Number(formatted);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 export function rawToBigInt(value: RawNumeric | null | undefined, fallback = 0n): bigint {
   const s = rawToString(value);
   return s !== null ? BigInt(s) : fallback;
@@ -275,22 +338,32 @@ export function formatLtvBps(raw: RawNumeric | number | null | undefined): strin
 export interface FlashLoopConfigDraft {
   enabled: boolean;
   minDiscountPct: string;
+  maxDiscountPct: string;
+  crDropStepPct: string;
+  minCappedCr: string;
   targetExitCrRatioPct: string;
   equityPerTradeUsdc: string;
   maxTotalDebtUsdc: string;
   targetSafeLtvPct: string;
+  offHoursMaxSafeLtvPct: string;
   emergencyDeLoopLtvPct: string;
   minMorphoAvailableUsdc: string;
   morphoLiquidityBufferPct: string;
   maxMorphoBorrowApyPct: string;
+  exitMaxBorrowApyPct: string;
+  marketKey: FlashLoopMarketKey;
   routerPreference: FlashLoopRouterPreference;
   maxSlippageBps: string;
   submitMode: FlashLoopSubmitMode;
   maxGasGwei: string;
   priorityFeeGwei: string;
+  dynamicPriorityFee: boolean;
+  maxBribeEth: string;
   minEthGas: string;
   blockDeadlineOffset: string;
   builderEndpointsText: string;
+  mevShareEnabled: boolean;
+  rpcUrlsText: string;
   enableBinanceHedge: boolean;
   hedgeRatio: string;
   hedgeMaxSpreadBps: string;
@@ -301,26 +374,42 @@ export interface FlashLoopConfigDraft {
 
 export function flashLoopConfigToDraft(cfg: FlashLoopConfig): FlashLoopConfigDraft {
   const routerPref: FlashLoopRouterPreference =
-    cfg.routerPreference === 'paraswap' || cfg.routerPreference === 'pendle' ? cfg.routerPreference : 'auto';
+    cfg.routerPreference === 'paraswap'
+    || cfg.routerPreference === 'pendle'
+    || cfg.routerPreference === 'curve_ng'
+    || cfg.routerPreference === 'adapter'
+      ? cfg.routerPreference
+      : 'auto';
+  const marketKey: FlashLoopMarketKey = cfg.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc';
   return {
     enabled: cfg.enabled,
     minDiscountPct: String(cfg.minDiscountPct),
+    maxDiscountPct: String(cfg.maxDiscountPct ?? DEFAULT_FLASH_LOOP_CONFIG.maxDiscountPct),
+    crDropStepPct: String(cfg.crDropStepPct ?? DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct),
+    minCappedCr: String(cfg.minCappedCr ?? DEFAULT_FLASH_LOOP_CONFIG.minCappedCr),
     targetExitCrRatioPct: String(cfg.targetExitCrRatioPct),
     equityPerTradeUsdc: String(cfg.equityPerTradeUsdc),
     maxTotalDebtUsdc: String(cfg.maxTotalDebtUsdc),
     targetSafeLtvPct: String(cfg.targetSafeLtvPct),
+    offHoursMaxSafeLtvPct: String(cfg.offHoursMaxSafeLtvPct ?? DEFAULT_FLASH_LOOP_CONFIG.offHoursMaxSafeLtvPct),
     emergencyDeLoopLtvPct: String(cfg.emergencyDeLoopLtvPct),
     minMorphoAvailableUsdc: String(cfg.minMorphoAvailableUsdc),
     morphoLiquidityBufferPct: String(cfg.morphoLiquidityBufferPct),
     maxMorphoBorrowApyPct: String(cfg.maxMorphoBorrowApyPct),
+    exitMaxBorrowApyPct: String(cfg.exitMaxBorrowApyPct ?? DEFAULT_FLASH_LOOP_CONFIG.exitMaxBorrowApyPct),
+    marketKey,
     routerPreference: routerPref,
     maxSlippageBps: String(cfg.maxSlippageBps),
     submitMode: cfg.submitMode,
     maxGasGwei: String(cfg.maxGasGwei),
     priorityFeeGwei: String(cfg.priorityFeeGwei),
+    dynamicPriorityFee: cfg.dynamicPriorityFee ?? DEFAULT_FLASH_LOOP_CONFIG.dynamicPriorityFee,
+    maxBribeEth: String(cfg.maxBribeEth ?? DEFAULT_FLASH_LOOP_CONFIG.maxBribeEth),
     minEthGas: String(cfg.minEthGas),
     blockDeadlineOffset: String(cfg.blockDeadlineOffset),
     builderEndpointsText: cfg.builderEndpoints.join('\n'),
+    mevShareEnabled: cfg.mevShareEnabled ?? DEFAULT_FLASH_LOOP_CONFIG.mevShareEnabled,
+    rpcUrlsText: (cfg.rpcUrls ?? []).join('\n'),
     enableBinanceHedge: cfg.enableBinanceHedge,
     hedgeRatio: String(cfg.hedgeRatio),
     hedgeMaxSpreadBps: String(cfg.hedgeMaxSpreadBps),
@@ -359,6 +448,24 @@ export function validateFlashLoopConfigDraft(
   if (!minDiscount.ok) return minDiscount;
   const minDiscountPct = roundScale(minDiscount.value, 100);
 
+  const maxDiscount = parseFiniteNum(draft.maxDiscountPct, B.maxDiscountPct.min, B.maxDiscountPct.max, '防接飞刀最高折价上限(%)');
+  if (!maxDiscount.ok) return maxDiscount;
+  const maxDiscountPct = roundScale(maxDiscount.value, 100);
+  if (maxDiscountPct <= minDiscountPct) {
+    return {
+      ok: false,
+      error: `防接飞刀最高折价上限（${maxDiscountPct}%）须严格高于最低折价触发线（${minDiscountPct}%）`,
+    };
+  }
+
+  const crDropStep = parseFiniteNum(draft.crDropStepPct, B.crDropStepPct.min, B.crDropStepPct.max, 'CR 单次骤降熔断步长(%)');
+  if (!crDropStep.ok) return crDropStep;
+  const crDropStepPct = roundScale(crDropStep.value, 100);
+
+  const minCappedCrParsed = parseFiniteNum(draft.minCappedCr, B.minCappedCr.min, B.minCappedCr.max, '最低允许链上 Capped CR');
+  if (!minCappedCrParsed.ok) return minCappedCrParsed;
+  const minCappedCr = roundScale(minCappedCrParsed.value, 10_000);
+
   const targetExit = parseFiniteNum(draft.targetExitCrRatioPct, B.targetExitCrRatioPct.min, B.targetExitCrRatioPct.max, '回归退出目标比率(%)');
   if (!targetExit.ok) return targetExit;
   const targetExitCrRatioPct = roundScale(targetExit.value, 100);
@@ -379,6 +486,16 @@ export function validateFlashLoopConfigDraft(
   const targetSafeLtv = parseFiniteNum(draft.targetSafeLtvPct, B.targetSafeLtvPct.min, B.targetSafeLtvPct.max, '真实锚安全目标 LTV(%)');
   if (!targetSafeLtv.ok) return targetSafeLtv;
   const targetSafeLtvPct = roundScale(targetSafeLtv.value, 100);
+
+  const offHoursLtv = parseFiniteNum(draft.offHoursMaxSafeLtvPct, B.offHoursMaxSafeLtvPct.min, B.offHoursMaxSafeLtvPct.max, '休市期最大安全 LTV(%)');
+  if (!offHoursLtv.ok) return offHoursLtv;
+  const offHoursMaxSafeLtvPct = roundScale(offHoursLtv.value, 100);
+  if (offHoursMaxSafeLtvPct > targetSafeLtvPct) {
+    return {
+      ok: false,
+      error: `休市期最大安全 LTV（${offHoursMaxSafeLtvPct}%）不能高于常态目标安全 LTV（${targetSafeLtvPct}%）`,
+    };
+  }
 
   const minEmergencyLtv = roundScale(targetSafeLtvPct + B.emergencyDeLoopLtvPct.minSpreadAboveTargetPct, 100);
   const emergencyDeLoop = parseFiniteNum(
@@ -417,9 +534,29 @@ export function validateFlashLoopConfigDraft(
     'Morpho 最高借款 APY(%)',
   );
   if (!maxBorrowApy.ok) return maxBorrowApy;
+  const maxMorphoBorrowApyPct = roundScale(maxBorrowApy.value, 100);
 
-  if (!['auto', 'paraswap', 'pendle'].includes(draft.routerPreference)) {
-    return { ok: false, error: '路由偏好须为 auto / paraswap / pendle（Direct 仅作只读参考基准）' };
+  const exitBorrowApy = parseFiniteNum(
+    draft.exitMaxBorrowApyPct,
+    B.exitMaxBorrowApyPct.min,
+    B.exitMaxBorrowApyPct.max,
+    '存量仓位高息减仓 APY 阈值(%)',
+  );
+  if (!exitBorrowApy.ok) return exitBorrowApy;
+  const exitMaxBorrowApyPct = roundScale(exitBorrowApy.value, 100);
+  if (exitMaxBorrowApyPct < maxMorphoBorrowApyPct) {
+    return {
+      ok: false,
+      error: `存量仓位高息减仓 APY 阈值（${exitMaxBorrowApyPct}%）不能低于新开仓最高借款 APY（${maxMorphoBorrowApyPct}%）`,
+    };
+  }
+
+  if (draft.marketKey !== 'apyusd-usdc' && draft.marketKey !== 'apyusd-apxusd') {
+    return { ok: false, error: '目标 Morpho 市场须为 apyusd-usdc 或 apyusd-apxusd' };
+  }
+
+  if (!['auto', 'paraswap', 'pendle', 'curve_ng', 'adapter'].includes(draft.routerPreference)) {
+    return { ok: false, error: '路由偏好须为 auto / curve_ng / adapter / paraswap / pendle（Direct 仅作只读参考基准）' };
   }
   const maxSlip = parseFiniteNum(draft.maxSlippageBps, B.maxSlippageBps.min, B.maxSlippageBps.max, '最大滑点(bps)', true);
   if (!maxSlip.ok) return maxSlip;
@@ -438,6 +575,10 @@ export function validateFlashLoopConfigDraft(
   if (priorityFeeGwei > maxGasGwei) {
     return { ok: false, error: '优先小费 priorityFeeGwei 不能高于最高 Gas 费 maxGasGwei' };
   }
+
+  const maxBribe = parseFiniteNum(draft.maxBribeEth, B.maxBribeEth.min, B.maxBribeEth.max, '单笔 Operator 条件贿赂上限(ETH)');
+  if (!maxBribe.ok) return maxBribe;
+  const maxBribeEth = roundScale(maxBribe.value, 10_000);
 
   const minEthGas = parseFiniteNum(draft.minEthGas, B.minEthGas.min, B.minEthGas.max, 'ETH Gas 警戒下限(ETH)');
   if (!minEthGas.ok) return minEthGas;
@@ -487,6 +628,26 @@ export function validateFlashLoopConfigDraft(
     return { ok: false, error: `${draft.submitMode} 提交模式至少须配置 1 个 Builder 端点` };
   }
 
+  const rawRpcLines = draft.rpcUrlsText
+    .split(/[\r\n,]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (rawRpcLines.length > B.rpcUrlsMaxCount) {
+    return { ok: false, error: `备选主网 HTTP RPC 节点最多配置 ${B.rpcUrlsMaxCount} 个` };
+  }
+  const rpcUrls: string[] = [];
+  const seenRpc = new Set<string>();
+  for (let i = 0; i < rawRpcLines.length; i++) {
+    const entry = rawRpcLines[i]!;
+    if (!validFlashLoopHttpRpcUrl(entry)) {
+      return { ok: false, error: `第 ${i + 1} 个备选 RPC URL 无效（须为 https:// 或本机/内网 http://，禁带账密或 hash）` };
+    }
+    if (!seenRpc.has(entry)) {
+      seenRpc.add(entry);
+      rpcUrls.push(entry);
+    }
+  }
+
   const hedgeRatio = parseFiniteNum(draft.hedgeRatio, B.hedgeRatio.min, B.hedgeRatio.max, 'STRC 对冲比率');
   if (!hedgeRatio.ok) return hedgeRatio;
   const hedgeSpread = parseFiniteNum(
@@ -515,22 +676,32 @@ export function validateFlashLoopConfigDraft(
     config: {
       enabled: draft.enabled,
       minDiscountPct,
+      maxDiscountPct,
+      crDropStepPct,
+      minCappedCr,
       targetExitCrRatioPct,
       equityPerTradeUsdc: roundScale(equity.value, 100),
       maxTotalDebtUsdc: roundScale(maxTotalDebt.value, 100),
       targetSafeLtvPct,
+      offHoursMaxSafeLtvPct,
       emergencyDeLoopLtvPct: roundScale(emergencyDeLoop.value, 100),
       minMorphoAvailableUsdc: roundScale(minMorphoAvail.value, 100),
       morphoLiquidityBufferPct: roundScale(morphoBuf.value, 100),
-      maxMorphoBorrowApyPct: roundScale(maxBorrowApy.value, 100),
+      maxMorphoBorrowApyPct,
+      exitMaxBorrowApyPct,
+      marketKey: draft.marketKey,
       routerPreference: draft.routerPreference,
       maxSlippageBps: maxSlip.value,
       submitMode: draft.submitMode,
       maxGasGwei,
       priorityFeeGwei,
+      dynamicPriorityFee: draft.dynamicPriorityFee,
+      maxBribeEth,
       minEthGas: roundScale(minEthGas.value, 10_000),
       blockDeadlineOffset: blockDeadline.value,
       builderEndpoints,
+      mevShareEnabled: draft.mevShareEnabled,
+      rpcUrls,
       enableBinanceHedge: draft.enableBinanceHedge,
       hedgeRatio: roundScale(hedgeRatio.value, 1_000),
       hedgeMaxSpreadBps: hedgeSpread.value,
@@ -749,6 +920,8 @@ export interface ParsedMorphoLoopProfile {
   marketId: string;
   owner?: string;
   operator?: string;
+  adapterAddress?: string;
+  adapterCodeHash?: string;
 }
 
 /** 解析私有合约仓导出的 MorphoLoopVault profile.json（零私钥，强校验主网链号、Morpho 市场与代码指纹）。 */
@@ -797,10 +970,10 @@ export function parseFlashLoopProfileJson(
     }
   }
 
-  const expectedMarketId = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
   const marketId = typeof obj.marketId === 'string' ? obj.marketId.trim().toLowerCase() : '';
-  if (!isValidBytes32Hex(marketId) || marketId !== expectedMarketId) {
-    return { ok: false, error: `profile.json 的 marketId 与当前 apyUSD/USDC Morpho 市场 (${expectedMarketId}) 不一致` };
+  const marketSpec = isValidBytes32Hex(marketId) ? findFlashLoopMarketById(marketId) : null;
+  if (!marketSpec) {
+    return { ok: false, error: 'profile.json 的 marketId 不在已支持的 Morpho 市场（apyUSD/USDC 或 apyUSD/apxUSD）白名单中' };
   }
 
   if (obj.marketParams !== undefined && obj.marketParams !== null) {
@@ -808,20 +981,20 @@ export function parseFlashLoopProfileJson(
       return { ok: false, error: 'profile.json 的 marketParams 须为对象' };
     }
     const mp = obj.marketParams as Record<string, unknown>;
-    if (typeof mp.loanToken !== 'string' || mp.loanToken.trim().toLowerCase() !== APYX_CONTRACTS.usdc.toLowerCase()) {
-      return { ok: false, error: `profile.json 的 marketParams.loanToken 与主网 USDC (${APYX_CONTRACTS.usdc}) 不一致` };
+    if (typeof mp.loanToken !== 'string' || mp.loanToken.trim().toLowerCase() !== marketSpec.loanToken.toLowerCase()) {
+      return { ok: false, error: `profile.json 的 marketParams.loanToken 与 ${marketSpec.label} 借出代币 (${marketSpec.loanToken}) 不一致` };
     }
-    if (typeof mp.collateralToken !== 'string' || mp.collateralToken.trim().toLowerCase() !== APYX_CONTRACTS.apyUsd.toLowerCase()) {
-      return { ok: false, error: `profile.json 的 marketParams.collateralToken 与主网 apyUSD (${APYX_CONTRACTS.apyUsd}) 不一致` };
+    if (typeof mp.collateralToken !== 'string' || mp.collateralToken.trim().toLowerCase() !== marketSpec.collateralToken.toLowerCase()) {
+      return { ok: false, error: `profile.json 的 marketParams.collateralToken 与主网 apyUSD (${marketSpec.collateralToken}) 不一致` };
     }
-    if (typeof mp.oracle !== 'string' || mp.oracle.trim().toLowerCase() !== FLASH_LOOP_CONTRACTS.morphoApyUsdcOracle.toLowerCase()) {
-      return { ok: false, error: 'profile.json 的 marketParams.oracle 与 apyUSD/USDC 市场预言机不一致' };
+    if (marketSpec.oracle && (typeof mp.oracle !== 'string' || mp.oracle.trim().toLowerCase() !== marketSpec.oracle.toLowerCase())) {
+      return { ok: false, error: `profile.json 的 marketParams.oracle 与 ${marketSpec.label} 市场预言机不一致` };
     }
-    if (typeof mp.irm !== 'string' || mp.irm.trim().toLowerCase() !== FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm.toLowerCase()) {
-      return { ok: false, error: 'profile.json 的 marketParams.irm 与 apyUSD/USDC 市场 IRM 不一致' };
+    if (typeof mp.irm !== 'string' || mp.irm.trim().toLowerCase() !== marketSpec.irm.toLowerCase()) {
+      return { ok: false, error: `profile.json 的 marketParams.irm 与 ${marketSpec.label} 市场 IRM 不一致` };
     }
     const lltvStr = typeof mp.lltv === 'string' || typeof mp.lltv === 'number' ? String(mp.lltv).trim() : '';
-    if (!/^\d+$/.test(lltvStr) || BigInt(lltvStr) !== MORPHO_APY_USDC_LLTV_18) {
+    if (!/^\d+$/.test(lltvStr) || BigInt(lltvStr) !== marketSpec.lltv18) {
       return { ok: false, error: 'profile.json 的 marketParams.lltv 与 86% LLTV 不一致' };
     }
   }
@@ -852,6 +1025,31 @@ export function parseFlashLoopProfileJson(
     operator = cleanOp;
   }
 
+  const rawAdapterAddr = obj.adapterAddress ?? obj.poolSwapAdapterAddress;
+  const rawAdapterHash = obj.adapterCodeHash ?? obj.poolSwapAdapterCodeHash;
+  let adapterAddress: string | undefined;
+  let adapterCodeHash: string | undefined;
+  const hasAnyAdapterField = (rawAdapterAddr !== undefined && rawAdapterAddr !== null && rawAdapterAddr !== '')
+    || (rawAdapterHash !== undefined && rawAdapterHash !== null && rawAdapterHash !== '');
+  if (hasAnyAdapterField) {
+    if (typeof rawAdapterAddr !== 'string' || !isNonZeroEthAddress(rawAdapterAddr)) {
+      return { ok: false, error: 'profile.json 中的 adapterAddress 须为有效的非零以太坊地址' };
+    }
+    if (typeof rawAdapterHash !== 'string' || !isValidExpectedCodeHashInput(rawAdapterHash)) {
+      return { ok: false, error: 'profile.json 配置 PoolSwapAdapter 时须同时提供有效的 32 字节 adapterCodeHash' };
+    }
+    const cleanAdapter = rawAdapterAddr.trim();
+    if (
+      cleanAdapter.toLowerCase() === vaultAddress.toLowerCase()
+      || (owner && cleanAdapter.toLowerCase() === owner.toLowerCase())
+      || (operator && !isZeroEthAddress(operator) && cleanAdapter.toLowerCase() === operator.toLowerCase())
+    ) {
+      return { ok: false, error: 'profile.json 中的 adapterAddress 不能与 vaultAddress / owner / operator 重合' };
+    }
+    adapterAddress = cleanAdapter;
+    adapterCodeHash = rawAdapterHash.trim().toLowerCase();
+  }
+
   return {
     ok: true,
     profile: {
@@ -860,43 +1058,60 @@ export function parseFlashLoopProfileJson(
       marketId,
       ...(owner ? { owner } : {}),
       ...(operator ? { operator } : {}),
+      ...(adapterAddress && adapterCodeHash ? { adapterAddress, adapterCodeHash } : {}),
     },
   };
 }
 
-// ---- 金库 7 项静态护栏草稿与 5 元组绑定校验 ----
+// ---- 金库 v2 11 项静态护栏草稿与 5 元组绑定校验 ----
 
 export interface FlashLoopGuardDraft {
   maxBuyPrice: string;
   minSellPrice: string;
+  emergencyMinSellPrice: string;
   maxLtvBps: string;
+  emergencyLtvBps: string;
   maxTotalDebt: string;
+  maxDebtIncreasePerTx: string;
   maxEquityPerTx: string;
   maxEquityTopUpPerTx: string;
+  maxBribeEth: string;
   allowOperatorDeLoop: boolean;
 }
 
 export const DEFAULT_FLASH_LOOP_GUARD_DRAFT: FlashLoopGuardDraft = {
-  maxBuyPrice: '1.50',
-  minSellPrice: '1.55',
+  maxBuyPrice: '1.02',
+  minSellPrice: '1.05',
+  emergencyMinSellPrice: '0.80',
   maxLtvBps: '6800',
+  emergencyLtvBps: '7500',
   maxTotalDebt: '50000',
+  maxDebtIncreasePerTx: '25000',
   maxEquityPerTx: '20000',
   maxEquityTopUpPerTx: '2000',
+  maxBribeEth: '0',
   allowOperatorDeLoop: true,
 };
 
 export function guardDraftFromFlashLoopSerialized(
   cfg: SerializedFlashLoopGuardConfig | SerializedFlashLoopVaultState | null | undefined,
+  loanDecimals: number = APYX_DECIMALS.usdc,
 ): FlashLoopGuardDraft {
   if (!cfg) return { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT };
+  const emgRaw = rawToString(cfg.emergencyMinSellPrice);
+  const maxDebtIncRaw = rawToString(cfg.maxDebtIncreasePerTx);
+  const maxBribeRaw = rawToString(cfg.maxBribeWei);
   return {
     maxBuyPrice: format1e8(rawToString(cfg.maxBuyPrice), 8),
     minSellPrice: format1e8(rawToString(cfg.minSellPrice), 8),
+    emergencyMinSellPrice: emgRaw ? format1e8(emgRaw, 8) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.emergencyMinSellPrice,
     maxLtvBps: String(cfg.maxLtvBps),
-    maxTotalDebt: formatRawToken(rawToString(cfg.maxTotalDebt), APYX_DECIMALS.usdc, 6),
-    maxEquityPerTx: formatRawToken(rawToString(cfg.maxEquityPerTx), APYX_DECIMALS.usdc, 6),
-    maxEquityTopUpPerTx: formatRawToken(rawToString(cfg.maxEquityTopUpPerTx), APYX_DECIMALS.usdc, 6),
+    emergencyLtvBps: cfg.emergencyLtvBps !== undefined ? String(cfg.emergencyLtvBps) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.emergencyLtvBps,
+    maxTotalDebt: formatRawToken(rawToString(cfg.maxTotalDebt), loanDecimals, 6),
+    maxDebtIncreasePerTx: maxDebtIncRaw ? formatRawToken(maxDebtIncRaw, loanDecimals, 6) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxDebtIncreasePerTx,
+    maxEquityPerTx: formatRawToken(rawToString(cfg.maxEquityPerTx), loanDecimals, 6),
+    maxEquityTopUpPerTx: formatRawToken(rawToString(cfg.maxEquityTopUpPerTx), loanDecimals, 6),
+    maxBribeEth: maxBribeRaw ? formatRawToken(maxBribeRaw, 18, 6) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxBribeEth,
     allowOperatorDeLoop: Boolean(cfg.allowOperatorDeLoop),
   };
 }
@@ -904,31 +1119,67 @@ export function guardDraftFromFlashLoopSerialized(
 export function validateFlashLoopGuardDraft(
   draft: FlashLoopGuardDraft,
   marketLltvRaw: RawNumeric | null | undefined = MORPHO_APY_USDC_LLTV_18,
+  loanDecimals: number = APYX_DECIMALS.usdc,
 ): { ok: true; guardConfig: SerializedFlashLoopGuardConfig } | { ok: false; error: string } {
   const b = FLASH_LOOP_GUARD_UI_BOUNDS;
-  const maxBuyPrice = parseDecimalToScaledString(draft.maxBuyPrice, 8, '静态最高买价 (USDC/apyUSD)', {
+  const maxBuyPrice = parseDecimalToScaledString(draft.maxBuyPrice, 8, '静态最高买价 (loan/apyUSD)', {
     minRaw: b.maxBuyPriceMinRaw,
     maxRaw: b.maxBuyPriceMaxRaw,
   });
   if (!maxBuyPrice.ok) return maxBuyPrice;
 
-  const minSellPrice = parseDecimalToScaledString(draft.minSellPrice, 8, '静态最低卖价 (USDC/apyUSD)', {
+  const minSellPrice = parseDecimalToScaledString(draft.minSellPrice, 8, '静态最低卖价 (loan/apyUSD)', {
     minRaw: b.minSellPriceMinRaw,
     maxRaw: b.minSellPriceMaxRaw,
   });
   if (!minSellPrice.ok) return minSellPrice;
 
+  const emergencyMinSellPrice = parseDecimalToScaledString(draft.emergencyMinSellPrice, 8, '紧急降杠杆最低卖价 (loan/apyUSD)', {
+    minRaw: b.emergencyMinSellPriceMinRaw,
+    maxRaw: BigInt(minSellPrice.value),
+  });
+  if (!emergencyMinSellPrice.ok) {
+    return { ok: false, error: '紧急降杠杆最低卖价须严格大于 0 且不高于静态最低卖价 minSellPrice（1e8 标度）' };
+  }
+
   const ltvCap = maxLtvBpsUpperBound(marketLltvRaw);
-  const maxLtvBps = parseFiniteNum(draft.maxLtvBps, b.maxLtvBpsMin, ltvCap, `链上 LTV 硬顶(bps，须严格低于 LLTV)`, true);
+  const maxLtvBps = parseFiniteNum(draft.maxLtvBps, b.maxLtvBpsMin, ltvCap, '链上 LTV 硬顶(bps，须严格低于 LLTV)', true);
   if (!maxLtvBps.ok) return maxLtvBps;
 
-  const maxTotalDebt = parseDecimalToScaledString(draft.maxTotalDebt, APYX_DECIMALS.usdc, '总债务硬顶(USDC)', {
+  const emergencyLtvBps = parseFiniteNum(draft.emergencyLtvBps, 0, b.maxLtvBpsAbsoluteMax, '紧急降杠杆触发 LTV(bps)', true);
+  if (!emergencyLtvBps.ok) return emergencyLtvBps;
+  if (BigInt(emergencyMinSellPrice.value) < BigInt(minSellPrice.value)) {
+    if (emergencyLtvBps.value < maxLtvBps.value + b.minEmergencyLtvGapBps) {
+      return {
+        ok: false,
+        error: `启用紧急低卖价（emergencyMinSellPrice < minSellPrice）时，紧急 LTV 阈值须至少高于 maxLtvBps + ${b.minEmergencyLtvGapBps} bps`,
+      };
+    }
+    if (emergencyLtvBps.value > ltvCap) {
+      return { ok: false, error: '紧急降杠杆触发 LTV 须严格低于当前 Morpho 市场清算阈值 LLTV' };
+    }
+  } else if (emergencyLtvBps.value !== 0) {
+    if (emergencyLtvBps.value < maxLtvBps.value) {
+      return { ok: false, error: '紧急降杠杆触发 LTV 非零时不得低于链上 LTV 硬顶 maxLtvBps' };
+    }
+    if (emergencyLtvBps.value > ltvCap) {
+      return { ok: false, error: '紧急降杠杆触发 LTV 须严格低于当前 Morpho 市场清算阈值 LLTV' };
+    }
+  }
+
+  const maxTotalDebt = parseDecimalToScaledString(draft.maxTotalDebt, loanDecimals, '总债务硬顶', {
     minRaw: b.maxTotalDebtMinRaw,
     maxRaw: b.maxTotalDebtMaxRaw,
   });
   if (!maxTotalDebt.ok) return maxTotalDebt;
 
-  const maxEquityPerTx = parseDecimalToScaledString(draft.maxEquityPerTx, APYX_DECIMALS.usdc, '单笔自有本金硬顶(USDC)', {
+  const maxDebtIncreasePerTx = parseDecimalToScaledString(draft.maxDebtIncreasePerTx, loanDecimals, '单笔新增债务上限', {
+    minRaw: b.maxDebtIncreasePerTxMinRaw,
+    maxRaw: b.maxDebtIncreasePerTxMaxRaw,
+  });
+  if (!maxDebtIncreasePerTx.ok) return maxDebtIncreasePerTx;
+
+  const maxEquityPerTx = parseDecimalToScaledString(draft.maxEquityPerTx, loanDecimals, '单笔自有本金硬顶', {
     minRaw: b.maxEquityPerTxMinRaw,
     maxRaw: b.maxEquityPerTxMaxRaw,
   });
@@ -936,11 +1187,17 @@ export function validateFlashLoopGuardDraft(
 
   const maxEquityTopUpPerTx = parseDecimalToScaledString(
     draft.maxEquityTopUpPerTx,
-    APYX_DECIMALS.usdc,
-    '单笔平仓补债上限(USDC)',
+    loanDecimals,
+    '单笔平仓补债上限',
     { minRaw: b.maxEquityTopUpPerTxMinRaw, maxRaw: b.maxEquityTopUpPerTxMaxRaw },
   );
   if (!maxEquityTopUpPerTx.ok) return maxEquityTopUpPerTx;
+
+  const maxBribeWei = parseDecimalToScaledString(draft.maxBribeEth, 18, '单笔条件贿赂硬顶(ETH)', {
+    minRaw: b.maxBribeWeiMinRaw,
+    maxRaw: b.maxBribeWeiMaxRaw,
+  });
+  if (!maxBribeWei.ok) return maxBribeWei;
 
   if (draft.allowOperatorDeLoop && BigInt(minSellPrice.value) <= BigInt(maxBuyPrice.value)) {
     return { ok: false, error: '开启热钱包平仓时，静态最低卖价必须严格高于静态最高买价（防对敲洗空）' };
@@ -951,10 +1208,14 @@ export function validateFlashLoopGuardDraft(
     guardConfig: {
       maxBuyPrice: maxBuyPrice.value,
       minSellPrice: minSellPrice.value,
+      emergencyMinSellPrice: emergencyMinSellPrice.value,
       maxLtvBps: maxLtvBps.value,
+      emergencyLtvBps: emergencyLtvBps.value,
       maxTotalDebt: maxTotalDebt.value,
+      maxDebtIncreasePerTx: maxDebtIncreasePerTx.value,
       maxEquityPerTx: maxEquityPerTx.value,
       maxEquityTopUpPerTx: maxEquityTopUpPerTx.value,
+      maxBribeWei: maxBribeWei.value,
       allowOperatorDeLoop: draft.allowOperatorDeLoop,
     },
   };
@@ -962,20 +1223,43 @@ export function validateFlashLoopGuardDraft(
 
 export function flashLoopGuardSummary(
   cfg: SerializedFlashLoopGuardConfig | SerializedFlashLoopVaultState | null | undefined,
-  routes?: { paraswapAllowed?: boolean | null; pendleAllowed?: boolean | null },
+  routes?: { paraswapAllowed?: boolean | null; pendleAllowed?: boolean | null; curveNgAllowed?: boolean | null; adapterAllowed?: boolean | null },
 ): string {
-  if (!cfg) return '推荐 7 项静态护栏：买价 ≤ $1.50 · 卖价 ≥ $1.55 · LTV ≤ 68% · 总债 ≤ $50k';
+  if (!cfg) {
+    return '推荐 v2 静态护栏：买价 ≤ $1.02 · 卖价 ≥ $1.05 · 紧急卖价 ≥ $0.80 · LTV ≤ 68% · 紧急 LTV 75% · 总债 ≤ $50k · 单笔债增 ≤ $25k · 单笔本金 ≤ $20k · 单笔补债 ≤ $2k · 贿赂顶 0 ETH · 热钱包平仓 开';
+  }
+  const loanDecimals = 'loanDecimals' in cfg && typeof cfg.loanDecimals === 'number' ? cfg.loanDecimals : APYX_DECIMALS.usdc;
   const ltv = `${(cfg.maxLtvBps / 100).toFixed(2).replace(/\.00$/, '')}%`;
-  const debtCap = `$${formatRawToken(rawToString(cfg.maxTotalDebt), APYX_DECIMALS.usdc, 0)}`;
+  const emgLtvText = cfg.emergencyLtvBps !== undefined
+    ? ` · 紧急 LTV ${cfg.emergencyLtvBps === 0 ? '关闭(0)' : `${(cfg.emergencyLtvBps / 100).toFixed(2).replace(/\.00$/, '')}%`}`
+    : '';
+  const debtCap = `$${formatRawToken(rawToString(cfg.maxTotalDebt), loanDecimals, 0)}`;
+  const debtIncCap = cfg.maxDebtIncreasePerTx !== undefined
+    ? ` · 单笔债增 ≤ $${formatRawToken(rawToString(cfg.maxDebtIncreasePerTx), loanDecimals, 0)}`
+    : '';
+  const equityCap = `$${formatRawToken(rawToString(cfg.maxEquityPerTx), loanDecimals, 0)}`;
+  const topUpCap = `$${formatRawToken(rawToString(cfg.maxEquityTopUpPerTx), loanDecimals, 0)}`;
   const buyCap = `$${format1e8(rawToString(cfg.maxBuyPrice), 4)}`;
   const sellFloor = `$${format1e8(rawToString(cfg.minSellPrice), 4)}`;
+  const emgSellText = cfg.emergencyMinSellPrice !== undefined
+    ? ` · 紧急卖价 ≥ $${format1e8(rawToString(cfg.emergencyMinSellPrice), 4)}`
+    : '';
+  const bribeText = cfg.maxBribeWei !== undefined
+    ? ` · 贿赂顶 ${formatRawToken(rawToString(cfg.maxBribeWei), 18, 4)} ETH`
+    : '';
+  const budgetText = 'remainingEquityBudget' in cfg && cfg.remainingEquityBudget !== undefined
+    ? ` · 剩余本金预算 $${formatRawToken(rawToString(cfg.remainingEquityBudget), loanDecimals, 2)}`
+    : '';
+  const opDeLoopText = cfg.allowOperatorDeLoop ? '热钱包平仓 开' : '热钱包平仓 关';
   const routeParts: string[] = [];
   if (routes?.paraswapAllowed) routeParts.push('ParaSwap');
   if (routes?.pendleAllowed) routeParts.push('Pendle');
+  if (routes?.curveNgAllowed) routeParts.push('Curve NG');
+  if (routes?.adapterAllowed) routeParts.push('Adapter');
   const routeText = routes
     ? ` · 白名单 ${routeParts.length > 0 ? routeParts.join('+') : '未开启'}`
     : '';
-  return `LTV ≤ ${ltv} · 总债 ≤ ${debtCap} · 买价 ≤ ${buyCap} · 卖价 ≥ ${sellFloor}${routeText}`;
+  return `LTV ≤ ${ltv}${emgLtvText} · 总债 ≤ ${debtCap}${debtIncCap} · 单笔本金 ≤ ${equityCap} · 单笔补债 ≤ ${topUpCap} · 买价 ≤ ${buyCap} · 卖价 ≥ ${sellFloor}${emgSellText}${bribeText}${budgetText} · ${opDeLoopText}${routeText}`;
 }
 
 export interface FlashLoopBindDraft {
@@ -1017,10 +1301,10 @@ export function validateFlashLoopBindDraft(
   if (!isValidExpectedCodeHashInput(expectedCodeHash)) {
     return { ok: false, error: 'expectedCodeHash 须为有效的 32 字节 keccak256 哈希（不能为零哈希或空字节码哈希）' };
   }
-  const expectedMarketId = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
-  const marketId = draft.marketId.trim() ? draft.marketId.trim().toLowerCase() : expectedMarketId;
-  if (!isValidBytes32Hex(marketId) || marketId !== expectedMarketId) {
-    return { ok: false, error: `marketId 与当前 apyUSD/USDC Morpho 市场 (${expectedMarketId}) 不一致` };
+  const defaultMarketId = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase();
+  const marketId = draft.marketId.trim() ? draft.marketId.trim().toLowerCase() : defaultMarketId;
+  if (!isValidBytes32Hex(marketId) || !findFlashLoopMarketById(marketId)) {
+    return { ok: false, error: 'marketId 不在已支持的 Morpho 市场（apyUSD/USDC 或 apyUSD/apxUSD）白名单中' };
   }
   const pk = draft.operatorPrivateKey.trim();
   if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(pk)) {
@@ -1088,7 +1372,10 @@ export function buildFlashLoopRpcPatch(input: {
 
 export type FlashLoopOwnerActionId =
   | 'depositUsdc'
+  | 'depositApxUsd'
   | 'setGuardConfig'
+  | 'setRemainingEquityBudget'
+  | 'addEquityBudget'
   | 'setRouter'
   | 'setMarket'
   | 'ownerDeLoop'
@@ -1115,7 +1402,10 @@ export interface SerializedMorphoMarketParamsInput {
 
 export type FlashLoopVaultIntent =
   | { action: 'depositUsdc'; vaultAddress: string; amount: string }
+  | { action: 'depositApxUsd'; vaultAddress: string; amount: string }
   | { action: 'setGuardConfig'; vaultAddress: string; guardConfig: SerializedFlashLoopGuardConfig }
+  | { action: 'setRemainingEquityBudget'; vaultAddress: string; expectedBudget: string; newBudget: string }
+  | { action: 'addEquityBudget'; vaultAddress: string; delta: string }
   | { action: 'setRouter'; vaultAddress: string; router: string; allowed: boolean }
   | { action: 'setMarket'; vaultAddress: string; marketParams: SerializedMorphoMarketParamsInput; guardConfig: SerializedFlashLoopGuardConfig }
   | {
@@ -1129,7 +1419,7 @@ export type FlashLoopVaultIntent =
     deadlineBlock: string;
   }
   | { action: 'ownerRepay'; vaultAddress: string; assets: string; shares: string }
-  | { action: 'ownerWithdrawCollateral'; vaultAddress: string; to: string; amount?: string; amountRaw?: string }
+  | { action: 'ownerWithdrawCollateral'; vaultAddress: string; to: string; withdrawAll?: boolean; amount?: string; amountRaw?: string }
   | { action: 'withdrawToken'; vaultAddress: string; tokenAddress: string; to: string; amount?: string; amountRaw?: string }
   | { action: 'rescueERC20'; vaultAddress: string; tokenAddress: string; to: string }
   | { action: 'withdrawETH'; vaultAddress: string; to: string; amountEth?: string; amountWei?: string }
@@ -1142,12 +1432,15 @@ export type FlashLoopVaultIntent =
   | { action: 'cancelOwnershipTransfer'; vaultAddress: string };
 
 export const FLASH_LOOP_OWNER_ACTIONS: readonly { id: FlashLoopOwnerActionId; label: string; hint: string }[] = [
-  { id: 'setGuardConfig', label: 'setGuardConfig · 修改 7 项链上静态护栏', hint: '调整买价上限、卖价下限、LTV 硬顶、总债上限、单笔本金/补债与热钱包平仓开关' },
-  { id: 'setRouter', label: 'setRouter · 启停单个路由器白名单', hint: '独立开关 ParaSwap V6.2 / Pendle Router V4 或任意指定路由器地址' },
+  { id: 'setGuardConfig', label: 'setGuardConfig · 修改 11 项链上静态护栏', hint: '调整买价上限、卖价/紧急卖价下限、LTV 硬顶、紧急 LTV 触发阈值、总债/单笔债增/本金/补债、贿赂顶与热钱包平仓开关' },
+  { id: 'setRemainingEquityBudget', label: 'setRemainingEquityBudget · CAS 设定或清零本金预算', hint: '设 0 立即停开新仓（绕过 CAS），设正值按 expectedBudget CAS 校验更新累计可用本金预算' },
+  { id: 'addEquityBudget', label: 'addEquityBudget · 累充累计自有本金预算', hint: '在不覆盖现有预算的前提下按 delta 累充 remainingEquityBudget' },
+  { id: 'setRouter', label: 'setRouter · 启停单个路由器白名单', hint: '独立开关 Curve Router NG / PoolSwapAdapter / ParaSwap V6.2 / Pendle Router V4' },
   { id: 'ownerDeLoop', label: 'ownerDeLoop · 冷钱包危机逃生单块平仓', hint: '绕过 paused 与最低卖价护栏，仅守 minLoanOut 与白名单路由器强行解杠杆' },
-  { id: 'ownerRepay', label: 'ownerRepay · 金库自有 USDC 直接还 Morpho 债', hint: '不换币直接偿还 Morpho 借款资产或 borrowShares' },
-  { id: 'ownerWithdrawCollateral', label: 'ownerWithdrawCollateral · 提取 Morpho 抵押 apyUSD', hint: '在安全健康因子下从 Morpho 撤出抵押品（提至冷钱包后可自行发起协议解锁）' },
+  { id: 'ownerRepay', label: 'ownerRepay · 金库自有余额直接还 Morpho 债', hint: '不换币直接偿还 Morpho 借款资产或 borrowShares（支持 max 全额还清）' },
+  { id: 'ownerWithdrawCollateral', label: 'ownerWithdrawCollateral · 提取 Morpho 抵押 apyUSD', hint: '在安全健康因子下从 Morpho 撤出抵押品（支持 max 实时全额防 1 wei 抢跑）' },
   { id: 'depositUsdc', label: 'depositUsdc · 向金库转入 USDC 本金', hint: '由任意持有 USDC 的冷钱包向金库转入自有本金' },
+  { id: 'depositApxUsd', label: 'depositApxUsd · 向金库转入 apxUSD 本金', hint: '用于 apyUSD/apxUSD 零 STRC 市场，向金库转入 apxUSD 自有本金' },
   { id: 'withdrawToken', label: 'withdrawToken · 提取金库指定数额代币', hint: '从金库提取 USDC / apyUSD / apxUSD 或任意 ERC-20' },
   { id: 'rescueERC20', label: 'rescueERC20 · 一键提取金库代币全部余额', hint: '将金库内该 ERC-20 全部余额转至指定接收地址' },
   { id: 'withdrawETH', label: 'withdrawETH · 提取金库滞留 ETH', hint: '从金库合约提取意外滞留的原生 ETH（wei）' },
@@ -1155,7 +1448,7 @@ export const FLASH_LOOP_OWNER_ACTIONS: readonly { id: FlashLoopOwnerActionId; la
   { id: 'pause', label: 'pause · 暂停金库全部 Operator 执行', hint: '链上暂停 executeFlashLoop 与 executeDeLoop' },
   { id: 'unpause', label: 'unpause · 解除金库链上锁定', hint: '仅 Owner 可解除 emergencyPause 或 pause' },
   { id: 'emergencyPause', label: 'emergencyPause · 应急暂停金库', hint: 'Owner 或 Operator 均可触发链上紧急暂停' },
-  { id: 'setMarket', label: 'setMarket · 空仓切换 Morpho 市场与护栏', hint: '仅当 Morpho 抵押与负债均归零时可切换市场并同步更新 7 项护栏' },
+  { id: 'setMarket', label: 'setMarket · 空仓切换 Morpho 市场与护栏', hint: '仅当 Morpho 抵押与负债均归零时可切换市场并同步更新 11 项护栏（同时自动清零本金预算）' },
   { id: 'transferOwnership', label: 'transferOwnership · 两步移交 Owner', hint: '发起所有权转移（需新冷钱包调 acceptOwnership 生效）' },
   { id: 'acceptOwnership', label: 'acceptOwnership · 新 Owner 确认接管', hint: '由待接收的新冷钱包 Owner 地址签名执行' },
   { id: 'cancelOwnershipTransfer', label: 'cancelOwnershipTransfer · 取消移交 Owner', hint: '取消尚未接受的所有权转移' },
@@ -1241,13 +1534,85 @@ export function buildFlSetRouterRequest(
   };
 }
 
+export function buildFlQuickDepositApxRequest(
+  vaultAddress: string,
+  amount: string,
+): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
+  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
+  const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.apxUsd, '转入 apxUSD 数量', {
+    minRaw: 1n,
+    maxRaw: BigInt(FLASH_LOOP_MAX_DEPOSIT_USDC) * 10n ** BigInt(APYX_DECIMALS.apxUsd),
+  });
+  if (!amt.ok) return amt;
+  return {
+    ok: true,
+    body: { action: 'depositApxUsd', vaultAddress: vaultAddress.trim(), amount: amount.trim() },
+  };
+}
+
+export function buildFlSetRemainingEquityBudgetRequest(
+  vaultAddress: string,
+  expectedBudget: string,
+  newBudget: string,
+  loanDecimals: number = APYX_DECIMALS.usdc,
+): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
+  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
+  const exp = parseDecimalToScaledString(expectedBudget, loanDecimals, '预期当前本金预算', {
+    minRaw: 0n,
+    maxRaw: UINT128_MAX,
+  });
+  if (!exp.ok) return exp;
+  const next = parseDecimalToScaledString(newBudget, loanDecimals, '新本金预算', {
+    minRaw: 0n,
+    maxRaw: UINT128_MAX,
+  });
+  if (!next.ok) return next;
+  return {
+    ok: true,
+    body: {
+      action: 'setRemainingEquityBudget',
+      vaultAddress: vaultAddress.trim(),
+      expectedBudget: exp.value,
+      newBudget: next.value,
+    },
+  };
+}
+
+export function buildFlAddEquityBudgetRequest(
+  vaultAddress: string,
+  delta: string,
+  loanDecimals: number = APYX_DECIMALS.usdc,
+): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
+  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
+  const parsed = parseDecimalToScaledString(delta, loanDecimals, '累充本金预算额度', {
+    minRaw: 1n,
+    maxRaw: UINT128_MAX,
+  });
+  if (!parsed.ok) return parsed;
+  return {
+    ok: true,
+    body: {
+      action: 'addEquityBudget',
+      vaultAddress: vaultAddress.trim(),
+      delta: parsed.value,
+    },
+  };
+}
+
 export function buildFlOwnerWithdrawCollateralRequest(
   vaultAddress: string,
   amount: string,
   to: string,
+  withdrawAll = false,
 ): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
   if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
   if (!isNonZeroEthAddress(to)) return { ok: false, error: '接收地址须为有效的非零以太坊地址' };
+  if (withdrawAll || amount.trim().toLowerCase() === 'max') {
+    return {
+      ok: true,
+      body: { action: 'ownerWithdrawCollateral', vaultAddress: vaultAddress.trim(), to: to.trim(), amount: 'max' },
+    };
+  }
   const amt = parseDecimalToScaledString(amount, APYX_DECIMALS.apyUsd, '提取抵押 apyUSD 数量', { minRaw: 1n });
   if (!amt.ok) return amt;
   return {
@@ -1266,8 +1631,13 @@ export function buildFlOwnerDeLoopRequest(input: {
   deadlineBlock: string;
   currentBorrowShares?: RawNumeric | null;
   allowZeroRepay?: boolean;
+  adapterAddress?: string | null;
+  loanDecimals?: number;
+  loanSymbol?: string;
 }): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
   if (!isNonZeroEthAddress(input.vaultAddress)) return { ok: false, error: '缺少有效的循环贷金库地址' };
+  const loanDecimals = input.loanDecimals ?? APYX_DECIMALS.usdc;
+  const loanSymbol = input.loanSymbol ?? (loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC');
   const repayRaw = input.repayShares.trim();
   if (!/^\d+$/.test(repayRaw)) {
     return { ok: false, error: '还债份额 repayShares 须为非负整数 borrowShares（0 仅表示不还债、只撤抵押，并非全部还债）' };
@@ -1291,20 +1661,24 @@ export function buildFlOwnerDeLoopRequest(input: {
     minRaw: 1n,
   });
   if (!withdrawApy.ok) return withdrawApy;
-  const minUsdc = parseDecimalToScaledString(input.minUsdcOut, APYX_DECIMALS.usdc, '最低收回 USDC', {
-    minRaw: 0n,
+  // P0-1 & P0-18d：按当前市场权威 loanDecimals（USDC=6 / apxUSD=18）缩放，严禁为空或 0
+  const minLoan = parseDecimalToScaledString(input.minUsdcOut, loanDecimals, `最低收回 ${loanSymbol}（须严格大于 0）`, {
+    minRaw: 1n,
   });
-  if (!minUsdc.ok) return minUsdc;
+  if (!minLoan.ok) return minLoan;
   const deadlineRaw = input.deadlineBlock.trim();
   if (!/^\d+$/.test(deadlineRaw) || BigInt(deadlineRaw) <= 0n) {
     return { ok: false, error: 'deadlineBlock 须为正整数区块高度' };
   }
   const router = input.router.trim();
   if (!isNonZeroEthAddress(router)) {
-    return { ok: false, error: 'ownerDeLoop 须指定已加入白名单的非零路由器地址（ParaSwap V6.2 或 Pendle V4）' };
+    return { ok: false, error: 'ownerDeLoop 须指定已知白名单路由器地址（ParaSwap V6.2 / Pendle V4 / Curve Router NG / 通用 Adapter）' };
   }
   if (router.toLowerCase() === input.vaultAddress.trim().toLowerCase()) {
     return { ok: false, error: '路由器地址不能等于金库合约地址' };
+  }
+  if (!resolveKnownEscapeRouterLabel(router, input.adapterAddress)) {
+    return { ok: false, error: `高危拦截：路由器地址 ${router} 不在冷钱包可本地解码的已知路由器清单（ParaSwap V6.2 / Pendle V4 / Curve Router NG / PoolSwapAdapter），禁止盲签` };
   }
   const routerData = input.routerData.trim();
   if (!/^0x[0-9a-fA-F]{8,}$/.test(routerData) || routerData.length % 2 !== 0) {
@@ -1317,7 +1691,7 @@ export function buildFlOwnerDeLoopRequest(input: {
       vaultAddress: input.vaultAddress.trim(),
       repayShares: repayRaw,
       withdrawCollateral: withdrawApy.value,
-      minLoanOut: minUsdc.value,
+      minLoanOut: minLoan.value,
       router,
       routerData: routerData.toLowerCase(),
       deadlineBlock: deadlineRaw,
@@ -1331,6 +1705,10 @@ export interface FlashLoopOwnerCalldataDraft {
   newOperator: string;
   newOwner: string;
   depositUsdcAmount: string;
+  depositApxAmount?: string;
+  expectedEquityBudget?: string;
+  newEquityBudget?: string;
+  addEquityBudgetDelta?: string;
   routerAddress: string;
   routerAllowed: boolean;
   repayAssetsUsdc: string;
@@ -1338,6 +1716,7 @@ export interface FlashLoopOwnerCalldataDraft {
   repayBy: 'assets' | 'shares';
   allowZeroRepay?: boolean;
   withdrawCollateralApy: string;
+  withdrawAllCollateral?: boolean;
   minUsdcOut: string;
   routerData: string;
   deadlineBlock: string;
@@ -1355,10 +1734,11 @@ export interface FlashLoopOwnerCalldataDraft {
 
 export function buildFlashLoopOwnerCalldataRequest(
   draft: FlashLoopOwnerCalldataDraft,
-  context: { currentBorrowShares?: RawNumeric | null; marketLltv?: RawNumeric | null } = {},
+  context: { currentBorrowShares?: RawNumeric | null; marketLltv?: RawNumeric | null; loanDecimals?: number; adapterAddress?: string | null } = {},
 ): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
   const action = draft.action;
   const vaultAddress = draft.vaultAddress.trim();
+  const loanDecimals = context.loanDecimals ?? APYX_DECIMALS.usdc;
   if (!isNonZeroEthAddress(vaultAddress)) {
     return { ok: false, error: '请填写有效的循环贷金库合约地址' };
   }
@@ -1366,6 +1746,17 @@ export function buildFlashLoopOwnerCalldataRequest(
   switch (action) {
     case 'depositUsdc':
       return buildFlQuickDepositRequest(vaultAddress, draft.depositUsdcAmount);
+    case 'depositApxUsd':
+      return buildFlQuickDepositApxRequest(vaultAddress, draft.depositApxAmount ?? draft.depositUsdcAmount);
+    case 'setRemainingEquityBudget':
+      return buildFlSetRemainingEquityBudgetRequest(
+        vaultAddress,
+        draft.expectedEquityBudget ?? '0',
+        draft.newEquityBudget ?? '0',
+        loanDecimals,
+      );
+    case 'addEquityBudget':
+      return buildFlAddEquityBudgetRequest(vaultAddress, draft.addEquityBudgetDelta ?? '', loanDecimals);
     case 'setRouter':
       return buildFlSetRouterRequest(vaultAddress, draft.routerAddress, draft.routerAllowed);
     case 'ownerDeLoop':
@@ -1379,23 +1770,36 @@ export function buildFlashLoopOwnerCalldataRequest(
         deadlineBlock: draft.deadlineBlock,
         currentBorrowShares: context.currentBorrowShares,
         allowZeroRepay: draft.allowZeroRepay,
+        adapterAddress: context.adapterAddress,
+        loanDecimals,
       });
     case 'ownerRepay': {
       if (draft.repayBy === 'assets') {
-        const assets = parseDecimalToScaledString(draft.repayAssetsUsdc, APYX_DECIMALS.usdc, '直接还债 USDC 数量', { minRaw: 1n });
+        if (draft.repayAssetsUsdc.trim().toLowerCase() === 'max') {
+          return { ok: true, body: { action, vaultAddress, assets: 'max', shares: '0' } };
+        }
+        const assets = parseDecimalToScaledString(draft.repayAssetsUsdc, loanDecimals, '直接还债数量', { minRaw: 1n });
         if (!assets.ok) return assets;
         return { ok: true, body: { action, vaultAddress, assets: assets.value, shares: '0' } };
       }
       const shares = draft.repayShares.trim();
+      if (shares.toLowerCase() === 'max') {
+        return { ok: true, body: { action, vaultAddress, assets: '0', shares: 'max' } };
+      }
       if (!/^\d+$/.test(shares) || BigInt(shares) <= 0n) {
-        return { ok: false, error: 'repayShares 须为正整数' };
+        return { ok: false, error: 'repayShares 须为正整数或 max' };
       }
       return { ok: true, body: { action, vaultAddress, assets: '0', shares } };
     }
     case 'ownerWithdrawCollateral':
-      return buildFlOwnerWithdrawCollateralRequest(vaultAddress, draft.withdrawCollateralApy, draft.to);
+      return buildFlOwnerWithdrawCollateralRequest(
+        vaultAddress,
+        draft.withdrawCollateralApy,
+        draft.to,
+        Boolean(draft.withdrawAllCollateral),
+      );
     case 'setGuardConfig': {
-      const guard = validateFlashLoopGuardDraft(draft.guard, context.marketLltv ?? MORPHO_APY_USDC_LLTV_18);
+      const guard = validateFlashLoopGuardDraft(draft.guard, context.marketLltv ?? MORPHO_APY_USDC_LLTV_18, loanDecimals);
       if (!guard.ok) return guard;
       return { ok: true, body: { action, vaultAddress, guardConfig: guard.guardConfig } };
     }
@@ -1408,7 +1812,10 @@ export function buildFlashLoopOwnerCalldataRequest(
       if (!/^\d+$/.test(lltvRaw) || BigInt(lltvRaw) <= 0n) {
         return { ok: false, error: 'marketParams.lltv 须为 1e18 正整数（如 860000000000000000）' };
       }
-      const guard = validateFlashLoopGuardDraft(draft.guard, lltvRaw);
+      const nextLoanDecimals = draft.marketLoanToken.trim().toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase()
+        ? APYX_DECIMALS.apxUsd
+        : APYX_DECIMALS.usdc;
+      const guard = validateFlashLoopGuardDraft(draft.guard, lltvRaw, nextLoanDecimals);
       if (!guard.ok) return guard;
       return {
         ok: true,
@@ -1492,14 +1899,16 @@ export function buildFlashLoopSafeTxBuilderJson(
       error: 'Safe Transaction Builder 不支持目标地址为空的交易',
     };
   }
-  const safeSlug = reply.action.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const neutralAction = reply.action === 'depositApxUsd' ? 'depositToken' : reply.action;
+  const neutralMethod = reply.method.replace(/^[a-zA-Z0-9_]+\.transfer\(/, 'ERC20.transfer(');
+  const safeSlug = neutralAction.replace(/[^a-zA-Z0-9_-]/g, '-');
   const payload = {
     version: '1.0',
     chainId: '1',
     createdAt: options.createdAt ?? Date.now(),
     meta: {
-      name: `Vault · ${reply.action}`,
-      description: reply.description,
+      name: `Vault · ${neutralAction}`,
+      description: `Contract call ${neutralAction} (${neutralMethod}) to ${reply.to}`,
       txBuilderVersion: '1.16.5',
     },
     transactions: [
@@ -1551,11 +1960,16 @@ function routerWhitelistBlocker(
   oc: SerializedFlashLoopOnchainStatus | null,
 ): string | null {
   if (!oc || oc.stateReadUnauthorized) return null;
+  const ext = oc as SerializedFlashLoopOnchainStatus & { curveNgAllowed?: boolean | null; adapterAllowed?: boolean | null };
   const psOk = oc.paraswapAllowed === true;
   const pdOk = oc.pendleAllowed === true;
+  const cgOk = ext.curveNgAllowed === true;
+  const adOk = ext.adapterAllowed === true;
   if (pref === 'paraswap' && !psOk) return '金库链上尚未将 ParaSwap V6.2 加入路由器白名单（请冷钱包调用 setRouter）';
   if (pref === 'pendle' && !pdOk) return '金库链上尚未将 Pendle V4 加入路由器白名单（请冷钱包调用 setRouter）';
-  if (!psOk && !pdOk) return '金库链上未启用任何白名单路由器（ParaSwap V6.2 / Pendle V4 均为关闭），请冷钱包调用 setRouter';
+  if (pref === 'curve_ng' && !cgOk) return '金库链上尚未将 Curve Router NG 加入路由器白名单（请冷钱包调用 setRouter）';
+  if (pref === 'adapter' && !adOk) return '金库链上尚未将 PoolSwapAdapter 加入路由器白名单（请冷钱包调用 setRouter）';
+  if (!psOk && !pdOk && !cgOk && !adOk) return '金库链上未启用任何白名单路由器（Curve NG / Adapter / ParaSwap / Pendle 均为关闭），请冷钱包调用 setRouter';
   return null;
 }
 
@@ -1589,22 +2003,35 @@ export function flashLoopReadyChecklist(state: FlashLoopStateView): FlashLoopRea
                     ? '金库已链上锁定（paused = true），须冷钱包 Owner 调 unpause()'
                     : '代码指纹、Morpho 市场、冷热分权与 Operator 均已核验';
 
-  const needUsdcRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6));
-  const usdcBalRaw = ps ? rawToBigInt(ps.loanBalance) : 0n;
-  const depositOk = Boolean(ps && usdcBalRaw >= needUsdcRaw);
+  const activeMarket = findFlashLoopMarketById(state.wallet.marketId ?? vs?.marketId ?? '')
+    ?? getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
+  const loanDecimals = vs?.loanDecimals ?? activeMarket.loanDecimals;
+  const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
+  const needLoanRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6)) * (10n ** BigInt(Math.max(0, loanDecimals - 6)));
+  const loanBalRaw = ps ? rawToBigInt(ps.loanBalance) : 0n;
+  const depositOk = Boolean(ps && loanBalRaw >= needLoanRaw);
   const depositDetail = !ps
-    ? '正在读取金库 USDC 余额…'
+    ? `正在读取金库 ${loanSymbol} 余额…`
     : depositOk
-      ? `当前可用 ${formatRawToken(rawToString(ps.loanBalance), 6, 2)} USDC（满足单笔本金 $${state.config.equityPerTradeUsdc}）`
-      : `当前余额 ${formatRawToken(rawToString(ps.loanBalance), 6, 2)} USDC，需向金库转入至少 $${state.config.equityPerTradeUsdc} USDC`;
+      ? `当前可用 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}（满足单笔本金 $${state.config.equityPerTradeUsdc}）`
+      : `当前余额 ${formatRawToken(rawToString(ps.loanBalance), loanDecimals, 2)} ${loanSymbol}，需向金库转入至少 $${state.config.equityPerTradeUsdc} ${loanSymbol}`;
 
   const opEthWei = oc ? rawToBigInt(oc.operatorEthWei) : 0n;
   const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
   const ethOk = Boolean(oc && opEthWei >= minEthWei);
   const routeErr = routerWhitelistBlocker(state.config.routerPreference, oc);
-  const routesOk = Boolean(oc && !oc.stateReadUnauthorized && !routeErr && (oc.paraswapAllowed === true || oc.pendleAllowed === true));
+  const extOc = oc as (SerializedFlashLoopOnchainStatus & { curveNgAllowed?: boolean | null; adapterAllowed?: boolean | null }) | null;
+  const routesOk = Boolean(
+    oc && !oc.stateReadUnauthorized && !routeErr
+    && (oc.paraswapAllowed === true || oc.pendleAllowed === true || extOc?.curveNgAllowed === true || extOc?.adapterAllowed === true),
+  );
   const routeNote = oc && !oc.stateReadUnauthorized
-    ? `ParaSwap ${oc.paraswapAllowed ? '开' : '关'} · Pendle ${oc.pendleAllowed ? '开' : '关'}`
+    ? [
+      `ParaSwap ${oc.paraswapAllowed ? '开' : '关'}`,
+      `Pendle ${oc.pendleAllowed ? '开' : '关'}`,
+      ...(extOc?.curveNgAllowed !== undefined ? [`Curve NG ${extOc.curveNgAllowed ? '开' : '关'}`] : []),
+      ...(extOc?.adapterAllowed !== undefined ? [`Adapter ${extOc.adapterAllowed ? '开' : '关'}`] : []),
+    ].join(' · ')
     : '路由白名单读取中';
   const gasAndRouteOk = ethOk && routesOk;
   const gasDetail = !oc
@@ -1619,7 +2046,7 @@ export function flashLoopReadyChecklist(state: FlashLoopStateView): FlashLoopRea
     allDone: contractOk && depositOk && gasAndRouteOk,
     steps: [
       { id: 'contract', title: '1. 通用循环贷金库已绑定并核验', done: contractOk, detail: contractDetail },
-      { id: 'deposit', title: '2. 向金库转入自有 USDC 本金', done: depositOk, detail: depositDetail },
+      { id: 'deposit', title: `2. 向金库转入自有 ${loanSymbol} 本金`, done: depositOk, detail: depositDetail },
       { id: 'gas_and_routes', title: '3. Operator Gas 与路由白名单就绪', done: gasAndRouteOk, detail: gasDetail },
     ],
   };
@@ -1651,10 +2078,14 @@ export function flashLoopLiveStartBlocker(state: FlashLoopStateView, liveError: 
   if (routeErr) return routeErr;
   if (!oc.positionState) return '尚未读到金库链上仓位状态';
 
-  const needUsdcRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6));
-  const usdcBalRaw = rawToBigInt(oc.positionState.loanBalance);
-  if (usdcBalRaw < needUsdcRaw) {
-    return `金库 USDC 余额（${formatRawToken(rawToString(oc.positionState.loanBalance), 6, 2)}）不足单笔自有本金 $${state.config.equityPerTradeUsdc}`;
+  const activeMarket = findFlashLoopMarketById(state.wallet.marketId ?? oc.vaultState.marketId ?? '')
+    ?? getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
+  const loanDecimals = oc.vaultState.loanDecimals ?? activeMarket.loanDecimals;
+  const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
+  const needLoanRaw = BigInt(Math.round(state.config.equityPerTradeUsdc * 1e6)) * (10n ** BigInt(Math.max(0, loanDecimals - 6)));
+  const loanBalRaw = rawToBigInt(oc.positionState.loanBalance);
+  if (loanBalRaw < needLoanRaw) {
+    return `金库 ${loanSymbol} 余额（${formatRawToken(rawToString(oc.positionState.loanBalance), loanDecimals, 2)}）不足单笔自有本金 $${state.config.equityPerTradeUsdc}`;
   }
   const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
   if (rawToBigInt(oc.operatorEthWei) < minEthWei) {

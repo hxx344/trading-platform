@@ -2,15 +2,23 @@
 // 使用 anySignal（L206）与有上限 JSON 读取，明确区分“明确被拒（4xx）”、“查无（404）”与“结果不确定（408/429/5xx/超时/断连）”。
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
-import { APYX_CONTRACTS, COW_API_BASE, COW_CONTRACTS } from './contracts.ts';
+import { APYX_CONTRACTS, COW_API_BASE, COW_CONTRACTS, ETH_MAINNET_CHAIN_ID } from './contracts.ts';
 import {
+  COW_DEFAULT_APP_DATA, COW_DEFAULT_APP_DATA_HASH,
   computeAppDataHash, computeCowOrderDigest, hashCowOrderStruct, packCowOrderUid, unpackCowOrderUid,
   type CowCancellationsPayload, type CowOrderCreationPayload, type CowSigningScheme,
 } from './cow-eip712.ts';
 import type { ApyxCowOrderRecord } from './exec-types.ts';
+import { createKeepAliveFetch } from './http-pool.ts';
 import type { FetchImpl } from './rpc.ts';
 import { hexOf } from '../mev/codec.ts';
-import { computeVaultOrderApprovalDigest, encodeVaultEip1271Signature, type VaultDomainIdentity } from './vault-codec.ts';
+import {
+  computeVaultOrderApprovalDigest,
+  computeVaultV1OrderApprovalDigest,
+  encodeVaultEip1271Signature,
+  encodeVaultV1Eip1271Signature,
+  type VaultDomainIdentity,
+} from './vault-codec.ts';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_COW_BYTES = 2 * 1024 * 1024;
@@ -60,11 +68,34 @@ export class CowApiError extends Error {
   }
 }
 
+export interface CowQuoteRequest {
+  sellToken: string;
+  buyToken: string;
+  from: string;
+  receiver: string;
+  sellAmountBeforeFee: string;
+  signingScheme: CowSigningScheme;
+  priceQuality?: 'fast' | 'optimal';
+  appData?: string;
+  appDataHash?: string;
+}
+
+export interface CowQuoteResponse {
+  sellToken: string;
+  buyToken: string;
+  sellAmount: string;
+  buyAmount: string;
+  feeAmount: string;
+  validTo: number;
+  verified: boolean;
+}
+
 export interface CowClient {
   postOrder(payload: CowOrderCreationPayload, expectedUid: string, signal?: AbortSignal): Promise<string>;
   getOrder(orderUid: string, signal?: AbortSignal): Promise<CowRemoteOrder | null>;
   listAccountOrders(owner: string, options: { limit?: number; offset?: number }, signal?: AbortSignal): Promise<CowRemoteOrder[]>;
   cancelOrders(payload: CowCancellationsPayload, signal?: AbortSignal): Promise<void>;
+  getQuote?(request: CowQuoteRequest, signal?: AbortSignal): Promise<CowQuoteResponse | null>;
 }
 
 export interface CowClientOptions {
@@ -150,16 +181,47 @@ function parseRemoteOrder(raw: unknown): CowRemoteOrder | null {
   };
 }
 
-/** 核对 Vault 证书结构体编码并提取 epoch 与 operator 签名（不依赖自定义 EIP-712 域）。 */
-export function parseVaultCowCertificate(remote: CowRemoteOrder): { orderDigest: string; operatorSig: string; epoch: bigint } {
+/** 核对 Vault 证书结构体编码并提取 epoch、validFrom 与 operator 签名（兼容 v2 608B 含 validFrom 与旧版 v1 576B）。 */
+export function parseVaultCowCertificate(remote: CowRemoteOrder): {
+  orderDigest: string;
+  operatorSig: string;
+  epoch: bigint;
+  validFrom: number;
+  certVersion: 1 | 2;
+} {
   const orderDigest = unpackCowOrderUid(remote.uid).orderDigest;
   const sig = remote.signature?.toLowerCase() ?? '';
+  if (remote.signingScheme === 'eip1271' && /^0x[0-9a-f]{1216}$/.test(sig)) {
+    const epoch = BigInt('0x' + sig.slice(2 + 12 * 64, 2 + 13 * 64));
+    const validFromBig = BigInt('0x' + sig.slice(2 + 13 * 64, 2 + 14 * 64));
+    const operatorSig = '0x' + sig.slice(2 + 16 * 64, 2 + 16 * 64 + 130);
+    if (epoch > 0n && validFromBig <= 0xffffffffn) {
+      const validFrom = Number(validFromBig);
+      const expected = encodeVaultEip1271Signature({
+        sellToken: remote.sellToken,
+        buyToken: remote.buyToken,
+        receiver: remote.owner,
+        sellAmount: BigInt(remote.sellAmount),
+        buyAmount: BigInt(remote.buyAmount),
+        validTo: remote.validTo,
+        appData: remote.appDataHash,
+      }, epoch, operatorSig, validFrom);
+      if (sig === expected) return { orderDigest, operatorSig, epoch, validFrom, certVersion: 2 };
+    }
+  }
   if (remote.signingScheme === 'eip1271' && /^0x[0-9a-f]{1152}$/.test(sig)) {
     const epoch = BigInt('0x' + sig.slice(2 + 12 * 64, 2 + 13 * 64));
     const operatorSig = '0x' + sig.slice(2 + 15 * 64, 2 + 15 * 64 + 130);
-    const expected = encodeVaultEip1271Signature({ sellToken: remote.sellToken, buyToken: remote.buyToken, receiver: remote.owner,
-      sellAmount: BigInt(remote.sellAmount), buyAmount: BigInt(remote.buyAmount), validTo: remote.validTo, appData: remote.appDataHash }, epoch, operatorSig);
-    if (epoch > 0n && sig === expected) return { orderDigest, operatorSig, epoch };
+    const expected = encodeVaultV1Eip1271Signature({
+      sellToken: remote.sellToken,
+      buyToken: remote.buyToken,
+      receiver: remote.owner,
+      sellAmount: BigInt(remote.sellAmount),
+      buyAmount: BigInt(remote.buyAmount),
+      validTo: remote.validTo,
+      appData: remote.appDataHash,
+    }, epoch, operatorSig);
+    if (epoch > 0n && sig === expected) return { orderDigest, operatorSig, epoch, validFrom: 0, certVersion: 1 };
   }
   throw new CowApiError('uncertain', 'CoW 签名字节、Vault 证书条款或 epoch 无法核实');
 }
@@ -172,8 +234,26 @@ export function apyxCowApproval(remote: CowRemoteOrder, vaultDomain?: VaultDomai
   if (remote.signingScheme === 'eip1271') {
     if (!vaultDomain) throw new CowApiError('uncertain', 'Vault 订单核验缺少金库自定义 EIP-712 域配置');
     const cert = parseVaultCowCertificate(remote);
+    const approvalDigest = cert.certVersion === 2
+      ? computeVaultOrderApprovalDigest(
+        remote.owner,
+        cert.orderDigest,
+        cert.epoch,
+        vaultDomain.domainName,
+        vaultDomain.domainVersion,
+        ETH_MAINNET_CHAIN_ID,
+        cert.validFrom,
+      )
+      : computeVaultV1OrderApprovalDigest(
+        remote.owner,
+        cert.orderDigest,
+        cert.epoch,
+        vaultDomain.domainName,
+        vaultDomain.domainVersion,
+        ETH_MAINNET_CHAIN_ID,
+      );
     return {
-      digest: hexOf(computeVaultOrderApprovalDigest(remote.owner, cert.orderDigest, cert.epoch, vaultDomain.domainName, vaultDomain.domainVersion)),
+      digest: hexOf(approvalDigest),
       sig: cert.operatorSig,
       epoch: cert.epoch,
     };
@@ -246,7 +326,7 @@ async function readErrorBody(response: Response, signal: AbortSignal): Promise<{
 
 export function createCowClient(options: CowClientOptions = {}): CowClient {
   const baseUrl = (options.baseUrl ?? COW_API_BASE).replace(/\/+$/, '');
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = createKeepAliveFetch(options.fetchImpl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   async function requestJson(
@@ -376,6 +456,67 @@ export function createCowClient(options: CowClientOptions = {}): CowClient {
         throw new CowApiError('rejected', 'CoW 链下撤单仅支持 EOA eip712，Vault eip1271 订单须链上作废');
       }
       await requestJson('DELETE', '/api/v1/orders', payload, signal);
+    },
+
+    async getQuote(req, signal): Promise<CowQuoteResponse | null> {
+      const sellToken = req.sellToken.trim().toLowerCase();
+      const buyToken = req.buyToken.trim().toLowerCase();
+      const from = req.from.trim().toLowerCase();
+      const receiver = req.receiver.trim().toLowerCase();
+      const addrRe = /^0x[0-9a-f]{40}$/;
+      if (!addrRe.test(sellToken) || !addrRe.test(buyToken) || !addrRe.test(from) || !addrRe.test(receiver)) {
+        throw new Error('CoW quote 请求地址格式无效');
+      }
+      if (!/^\d{1,78}$/.test(req.sellAmountBeforeFee) || BigInt(req.sellAmountBeforeFee) <= 0n) {
+        throw new Error('CoW quote sellAmountBeforeFee 须为正整数');
+      }
+      const appData = req.appData ?? COW_DEFAULT_APP_DATA;
+      const appDataHash = (req.appDataHash ?? computeAppDataHash(appData)).toLowerCase();
+      let raw: unknown;
+      try {
+        raw = await requestJson('POST', '/api/v1/quote', {
+          sellToken,
+          buyToken,
+          from,
+          receiver,
+          sellAmountBeforeFee: req.sellAmountBeforeFee,
+          kind: 'sell',
+          sellTokenBalance: 'erc20',
+          buyTokenBalance: 'erc20',
+          partiallyFillable: false,
+          signingScheme: req.signingScheme,
+          priceQuality: req.priceQuality ?? 'fast',
+          appData,
+          appDataHash,
+        }, signal, true);
+      } catch (error) {
+        if (error instanceof CowApiError && (error.kind === 'not_found' || error.kind === 'rejected')) {
+          return null;
+        }
+        throw error;
+      }
+      if (raw === ORDER_NOT_FOUND || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      const root = raw as Record<string, unknown>;
+      const q = root.quote;
+      if (!q || typeof q !== 'object' || Array.isArray(q)) return null;
+      const qr = q as Record<string, unknown>;
+      const qSellToken = typeof qr.sellToken === 'string' ? qr.sellToken.trim().toLowerCase() : '';
+      const qBuyToken = typeof qr.buyToken === 'string' ? qr.buyToken.trim().toLowerCase() : '';
+      const qSell = bigIntStr(qr.sellAmount);
+      const qBuy = bigIntStr(qr.buyAmount);
+      const qFee = bigIntStr(qr.feeAmount);
+      const qValidTo = typeof qr.validTo === 'number' && Number.isSafeInteger(qr.validTo) && qr.validTo > 0 ? qr.validTo : null;
+      if (qSellToken !== sellToken || qBuyToken !== buyToken || !qSell || !qBuy || !qFee || qValidTo === null) return null;
+      if (BigInt(qSell) <= 0n || BigInt(qBuy) <= 0n) return null;
+      return {
+        sellToken: qSellToken,
+        buyToken: qBuyToken,
+        sellAmount: qSell,
+        buyAmount: qBuy,
+        feeAmount: qFee,
+        validTo: qValidTo,
+        verified: root.verified === true,
+      };
     },
   };
 }

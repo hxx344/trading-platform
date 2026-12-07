@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import { Interface } from 'ethers/abi';
 import { getAddress } from 'ethers/address';
 import { keccak256 } from 'ethers/crypto';
 import { TypedDataEncoder } from 'ethers/hash';
+import { APYX_ALERT_KINDS, DEFAULT_APYX_ALERT_CONFIG, parseApyxAlertConfig } from '../src/apyx/alerts.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/contracts.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
@@ -25,17 +26,27 @@ import {
   clearVaultBinding,
   readVaultBinding,
   saveVaultBinding,
+  subscribeVaultBinding,
+  VAULT_BINDING_STORAGE_KEY,
   vaultIntentBlocker,
   type VaultBinding,
 } from '../web/src/apyx-vault-binding.ts';
 import { normalizedApyxAddress, sameApyxAddress } from '../web/src/apyx-address.ts';
 import {
+  assertStrictAbiWords,
   encodeVaultIntent,
   guardIntentSummary,
   operatorAddressFromKey,
+  VaultIntentMismatchError,
   verifyVaultIntent,
   verifyWalletVault,
 } from '../web/src/apyx-vault-intent.ts';
+import {
+  apyxAlertConfigToDraft,
+  apyxAlertDraftDirty,
+  apyxAlertDraftToConfig,
+  apyxAlertKindLabel,
+} from '../web/src/apyx-alerts-form.ts';
 import {
   buildOwnerCalldataRequest,
   buildQuickApproveRequest,
@@ -63,7 +74,10 @@ import {
 import { parseRoute } from '../web/src/route-parse.ts';
 import {
   clearPendingBrowserTx,
+  createReadOnlyJsonRpcProvider,
   fetchBrowserTxReceiptOnce,
+  isValidReadOnlyRpcUrl,
+  readOnchainEthBalanceWei,
   readPendingBrowserTx,
   savePendingBrowserTx,
   sendBrowserTx,
@@ -1477,4 +1491,250 @@ test('refreshLeadSec 10–120s 接力提前量边界：前后端校验完全一�
   assert.equal(validateConfigDraft({ ...shortTtlDraft, refreshLeadSec: '90' }).ok, false);
   assert.doesNotThrow(() => validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120, refreshLeadSec: 89 }));
   assert.throws(() => validateApyxExecConfig({ ...DEFAULT_APYX_EXEC_CONFIG, orderTtlSec: 120, refreshLeadSec: 90 }));
+});
+
+test('Phase 0 冷钱包安全升级（P1-4 / P2-7 / P2-8 / P3-5 / P3-6）：只读 RPC 核验、离线自救、严格 ABI 词级校验、中性 Safe JSON 与跨标签同步', async () => {
+  const sampleCode = '0x600160005260206000f3';
+  const pin: VaultBinding = {
+    vaultAddress: '0x' + 'aa'.repeat(20),
+    owner: '0x' + 'bb'.repeat(20),
+    operator: '0x' + 'cc'.repeat(20),
+    expectedCodeHash: keccak256(sampleCode).toLowerCase(),
+    domainName: 'VaultCore',
+    domainVersion: '1',
+  };
+  const expectedDomainSep = TypedDataEncoder.hashDomain({
+    name: pin.domainName,
+    version: pin.domainVersion,
+    chainId: 1,
+    verifyingContract: pin.vaultAddress,
+  }).toLowerCase();
+
+  // P2-8: sendBrowserTx 必须显式透传 chainId: '0x1'
+  const sentPayloads: Record<string, string>[] = [];
+  const txProvider: Eip1193Provider = {
+    async request({ method, params }) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_accounts') return [pin.owner];
+      if (method === 'eth_sendTransaction') {
+        sentPayloads.push(params?.[0] as Record<string, string>);
+        return '0x' + 'ee'.repeat(32);
+      }
+      return null;
+    },
+  };
+  await sendBrowserTx(txProvider, {
+    expectedFrom: pin.owner,
+    rejectFrom: [pin.operator],
+    to: pin.vaultAddress,
+    data: '0x8456cb59',
+  });
+  assert.equal(sentPayloads[0]?.chainId, '0x1', 'P2-8：eth_sendTransaction 必须显式携带 chainId=0x1');
+
+  // P3-5: assertStrictAbiWords 严拒尾部多余字节、非规范 bool 及高位污染 address/uint8/uint16/uint128
+  const goodAddr = '000000000000000000000000' + 'aa'.repeat(20);
+  const dirtyAddr = '000000000000000000000001' + 'aa'.repeat(20);
+  const badBool = '0'.repeat(62) + '02';
+  const dirtyUint16 = '0'.repeat(59) + '10001';
+  assert.equal(assertStrictAbiWords('0x' + goodAddr, ['address'], 'test'), '0x' + goodAddr);
+  assert.throws(() => assertStrictAbiWords('0x' + goodAddr + '0'.repeat(64), ['address'], 'test'), /长度异常/);
+  assert.throws(() => assertStrictAbiWords('0x' + dirtyAddr, ['address'], 'test'), /address 高位/);
+  assert.throws(() => assertStrictAbiWords('0x' + badBool, ['bool'], 'test'), /bool 非规范/);
+  assert.throws(() => assertStrictAbiWords('0x' + dirtyUint16, ['uint16'], 'test'), /uint16 高位/);
+
+  // P1-4 + P1 #1 (方案 A): 仅放行页面 CSP 精确白名单 4 个只读主网 RPC 源站，拒绝任意外域/http/凭据/fragment
+  assert.equal(isValidReadOnlyRpcUrl('https://ethereum-rpc.publicnode.com'), true);
+  assert.equal(isValidReadOnlyRpcUrl('https://eth.llamarpc.com'), true);
+  assert.equal(isValidReadOnlyRpcUrl('https://1rpc.io/eth'), true);
+  assert.equal(isValidReadOnlyRpcUrl('https://eth.drpc.org'), true);
+  assert.equal(isValidReadOnlyRpcUrl('http://127.0.0.1:8545'), false);
+  assert.equal(isValidReadOnlyRpcUrl('https://custom-rpc.example.com'), false);
+  assert.equal(isValidReadOnlyRpcUrl('http://public-rpc.example.com'), false);
+  assert.equal(isValidReadOnlyRpcUrl('https://user:pass@ethereum-rpc.publicnode.com'), false);
+  assert.equal(isValidReadOnlyRpcUrl('https://ethereum-rpc.publicnode.com#frag'), false);
+
+  // P1 #2: verifyVaultIntent 篡改报错必须抛出显式 VaultIntentMismatchError（恢复降级严禁吞掉）
+  const localPauseCheck = encodeVaultIntent({ action: 'pause', vaultAddress: pin.vaultAddress });
+  assert.throws(
+    () => verifyVaultIntent(localPauseCheck, { ...localPauseCheck, data: '0xdeadbeef' }),
+    err => err instanceof VaultIntentMismatchError,
+  );
+
+  const abi = new Interface([
+    'function getState() view returns (address,address,address,bool,uint256,address,address,address,address,uint8,uint8,uint256,uint256,uint16,bool,bytes32,bytes32)',
+  ]);
+  const headTimeHex = '0x' + Math.floor(Date.now() / 1000).toString(16);
+  const roProvider = createReadOnlyJsonRpcProvider('https://ethereum-rpc.publicnode.com', {
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id: number; method: string; params: unknown[] };
+      let result: unknown = null;
+      if (body.method === 'eth_chainId') result = '0x1';
+      else if (body.method === 'eth_getBlockByNumber') result = { number: '0x100', timestamp: headTimeHex };
+      else if (body.method === 'eth_getCode') result = sampleCode;
+      else if (body.method === 'eth_getBalance') result = '0xde0b6b3a7640000'; // 1 ETH
+      else if (body.method === 'eth_call') {
+        result = abi.encodeFunctionResult('getState', [
+          pin.owner, ZERO_ETH_ADDRESS, pin.operator, false, 3n,
+          COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+          92_000_000n, 94_000_000n, 600, false, expectedDomainSep, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+        ]);
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(roProvider.request({ method: 'eth_sendTransaction', params: [{}] }), /拒绝非只读方法/);
+  const verifiedRo = await verifyWalletVault(roProvider, pin, { action: 'depositUsdc', vaultAddress: pin.vaultAddress, amount: '50' }, null);
+  assert.equal(verifiedRo.onchainOwner, pin.owner);
+  assert.equal(verifiedRo.onchainGuard.maxBuyPrice, '92000000');
+  assert.equal(await readOnchainEthBalanceWei(roProvider, pin.vaultAddress), '1000000000000000000');
+
+  const failingRo = createReadOnlyJsonRpcProvider('https://ethereum-rpc.publicnode.com', {
+    fetchImpl: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  await assert.rejects(failingRo.request({ method: 'eth_chainId' }), /CSP|CORS|浏览器钱包/);
+
+  // P2-7 & P3-5: 离线应急模式仅放行恢复操作，正向操作严禁放行；acceptOwnership 校验域一致性
+  const offlineWallet = {
+    configured: false, mode: null, address: null, tradingAddress: null, operatorAddress: null,
+    vaultAddress: null, expectedCodeHash: null, domainName: null, domainVersion: null, expectedOwner: null,
+    approveSupported: false, rpcHost: 'offline', customRpc: false, error: 'down', onchain: null, vault: null,
+    onchainError: 'down', pendingApproves: [], recentApproves: [], pendingVaultTxs: [], recentVaultTxs: [],
+  } as ApyxExecStateView['wallet'];
+  assert.equal(
+    vaultIntentBlocker(offlineWallet, pin, { action: 'pause', vaultAddress: pin.vaultAddress }, '502 Bad Gateway', { offlineEmergency: true }),
+    null,
+    'P2-7：后端宕机时应急 pause 须仅凭本机身份放行',
+  );
+  assert.equal(
+    vaultIntentBlocker(offlineWallet, pin, { action: 'revokeRelayerApprovals', vaultAddress: pin.vaultAddress }, '502 Bad Gateway'),
+    null,
+  );
+  assert.ok(
+    vaultIntentBlocker(offlineWallet, pin, { action: 'depositUsdc', vaultAddress: pin.vaultAddress, amount: '100' }, '502 Bad Gateway', { offlineEmergency: true }),
+    'P2-7：离线应急模式下仍严禁正向入金',
+  );
+
+  const badDomainAcceptWallet = {
+    ...offlineWallet,
+    configured: true,
+    mode: 'vault' as const,
+    vaultAddress: pin.vaultAddress,
+    expectedCodeHash: pin.expectedCodeHash,
+    domainName: pin.domainName,
+    domainVersion: pin.domainVersion,
+    vault: {
+      vaultAddress: pin.vaultAddress, expectedCodeHash: pin.expectedCodeHash, codeHashActual: pin.expectedCodeHash,
+      codeVerified: true, codeHashMismatch: false, codeMissing: false, stateReadUnauthorized: false,
+      owner: pin.owner, pendingOwner: '0x' + 'dd'.repeat(20), operator: pin.operator,
+      operatorMatches: true, ownerSeparationOk: true, paused: false, orderEpoch: '1',
+      settlement: COW_CONTRACTS.settlement, vaultRelayer: COW_CONTRACTS.vaultRelayer,
+      quoteToken: APYX_CONTRACTS.usdc, baseToken: APYX_CONTRACTS.apxUsd,
+      protocolMatches: true, pairMatches: true, domainMatches: false,
+      maxBuyPriceRaw: '92000000', minSellPriceRaw: '94000000', maxOrderDuration: 600, allowSellOrders: false,
+      vaultEthWei: '0', checkedAt: 1, error: null,
+    },
+  } as ApyxExecStateView['wallet'];
+  assert.match(
+    vaultIntentBlocker(badDomainAcceptWallet, pin, { action: 'acceptOwnership', vaultAddress: pin.vaultAddress }, null) ?? '',
+    /协议|币对|EIP-712/,
+    'P3-5：acceptOwnership 须校核协议/币对/EIP-712 域一致',
+  );
+
+  // P3-6: Safe JSON meta.name & meta.description 严格中性（零中文、零策略或业务词）
+  const localPause = encodeVaultIntent({ action: 'pause', vaultAddress: pin.vaultAddress });
+  const safeJson = buildSafeTxBuilderJson(localPause);
+  assert.equal(safeJson.ok, true);
+  if (safeJson.ok) {
+    const parsedSafe = JSON.parse(safeJson.json) as { meta: { name: string; description: string } };
+    assert.equal(/[\u4e00-\u9fff]/.test(parsedSafe.meta.name + parsedSafe.meta.description), false, 'P3-6：Safe JSON meta 严禁含中文');
+    assert.equal(/apyx|cow|apxusd|apyusd/i.test(parsedSafe.meta.name + parsedSafe.meta.description), false, 'P3-6：Safe JSON meta 严禁泄露策略/协议名');
+  }
+
+  // P2-8: subscribeVaultBinding 跨标签 storage 事件同步
+  const mem = new Map<string, string>();
+  const listeners: ((e: { key?: string | null }) => void)[] = [];
+  const origLocal = (globalThis as { localStorage?: unknown }).localStorage;
+  const origWin = (globalThis as { window?: unknown }).window;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v); },
+      removeItem: (k: string) => { mem.delete(k); },
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener: (_type: string, fn: (e: { key?: string | null }) => void) => { listeners.push(fn); },
+      removeEventListener: (_type: string, fn: (e: { key?: string | null }) => void) => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    },
+  });
+  try {
+    const seen: (VaultBinding | null)[] = [];
+    const unsub = subscribeVaultBinding(next => seen.push(next));
+    saveVaultBinding(pin);
+    for (const fn of listeners) fn({ key: VAULT_BINDING_STORAGE_KEY });
+    clearVaultBinding();
+    for (const fn of listeners) fn({ key: VAULT_BINDING_STORAGE_KEY });
+    unsub();
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[0], pin);
+    assert.equal(seen[1], null);
+  } finally {
+    if (origLocal === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+    else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origLocal });
+    if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin });
+  }
+
+  // 6 类新增前兆告警前端表单与后端 parseApyxAlertConfig 1:1 往返 + 全部 17 项中文标签
+  const alertDraft = apyxAlertConfigToDraft(DEFAULT_APYX_ALERT_CONFIG);
+  assert.equal(apyxAlertDraftDirty(alertDraft, DEFAULT_APYX_ALERT_CONFIG), false);
+  const parsedAlerts = apyxAlertDraftToConfig({
+    ...alertDraft,
+    subSourceStaleEnabled: false,
+    morphoBorrowApyMaxPct: '65',
+    morphoOracleDevMaxPct: '3.5',
+    strcNegFundingMaxPct: '50',
+    apyVaultRateDrawdownBps: '2.5',
+    apxSupplySpikePct: '15',
+  });
+  assert.ok('config' in parsedAlerts);
+  if ('config' in parsedAlerts) {
+    assert.deepEqual(parseApyxAlertConfig(parsedAlerts.config), parsedAlerts.config);
+    assert.equal(apyxAlertDraftDirty({ ...alertDraft, morphoBorrowApyMaxPct: '65' }, DEFAULT_APYX_ALERT_CONFIG), true);
+  }
+  assert.ok('error' in apyxAlertDraftToConfig({ ...alertDraft, morphoBorrowApyMaxPct: '4' }));
+  assert.ok('error' in apyxAlertDraftToConfig({ ...alertDraft, apyVaultRateDrawdownBps: '0.1' }));
+  for (const kind of APYX_ALERT_KINDS) {
+    assert.ok(apyxAlertKindLabel(kind).length > 0, `告警类型 ${kind} 须有中文标签`);
+  }
+
+  // CSP 与隐私静态门禁覆盖全部 CoW / 监控 / 告警页面文件
+  for (const rel of [
+    'web/src/ApyxVaultOwnerPanel.tsx',
+    'web/src/ApyxWalletTab.tsx',
+    'web/src/ApyxTradeTab.tsx',
+    'web/src/ApyxAlertsPanel.tsx',
+    'web/src/ApyxPage.tsx',
+    'web/src/apyx-vault-intent.ts',
+    'web/src/apyx-vault-binding.ts',
+    'web/src/apyx-exec-form.ts',
+    'web/src/eth-browser-wallet.ts',
+  ]) {
+    const raw = readFileSync(join(process.cwd(), rel), 'utf8');
+    const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.equal(/\bstyle\s*=/.test(code), false, `${rel} 禁止内联 style=`);
+    assert.equal(/<script\b/i.test(code), false, `${rel} 禁止 <script>`);
+    assert.equal(/<img\b/i.test(code), false, `${rel} 禁止 <img>`);
+    assert.equal(raw.includes('ApyxCowVault'), false, `${rel} 严禁残留 ApyxCowVault`);
+    assert.equal(raw.includes('ApyxFlashLoopVault'), false, `${rel} 严禁残留 ApyxFlashLoopVault`);
+  }
 });

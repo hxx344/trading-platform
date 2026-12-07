@@ -47,6 +47,7 @@
 | [L215](#l215) | 只读导出要核对同一笔交易在不同记录中的编号 |
 | [L216](#l216) | 金库接入核实创建交易，签名前核实当前权限与本机确认的参数 |
 | [L217](#l217) | 用两个数据源相除估算变化量前，先对齐它们的更新时刻 |
+| [L218](#l218) | 浏览器直连外部只读源须与生产 CSP connect-src 精确对齐 |
 
 ## 条目
 
@@ -451,3 +452,15 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法：** 参考价取基准值更新那一刻的价格，优先用与现价同一场所、同一口径的历史价。读取两个源时同时保留各自的来源时间，时间差超出容许范围就不外推，返回空值并让下游按缺数据处理。换轮次时不沿用上一轮的参考价。
 
 **如何验证：** 用一个源已更新、另一个源停在旧值的现场回放，核对外推结果贴近基准值；再让历史价取不到，核对结果为空而不是退回旧参考价。见 [2026-12-07 的回放用例](test/apyx.test.ts)与[审查记录](docs/reviews/2026-12-07-apyx-live-cr-time-base.md)。未在真实账户上验证。
+
+<a id="l218"></a>
+
+### L218：浏览器直连外部只读源须与生产 CSP connect-src 精确对齐
+
+**适用条件：** 页面需要在浏览器端绕过服务端直连外部只读服务（如纯 Safe 无插件冷钱包核验直连主网公开只读 RPC），且主要依赖 Node 单元测试验证逻辑。
+
+**根因：** 生产页头 `src/http-public.ts` 的 `APP_HEADERS` 将 `content-security-policy` 锁死在 `connect-src 'self'`。Apyx Phase 0–2 首版为纯 Safe 无插件模式加入了 4 个公开只读 RPC 预设与自定义 URL 输入框，Node 单测通过注入模拟 `fetchImpl` 全部通过（23/23），但在真实生产服务页头下浏览器的全部跨源 `fetch` 都会被 CSP 100% 拦截，导致真实用户的独立链上核验入口完全不可用（独立审查 P1，未上线）。
+
+**以后做法：** 凡新增浏览器直连外部只读源，必须在 `src/http-public.ts` 的 `APP_HEADERS['content-security-policy']` 的 `connect-src` 中仅精确白名单列举固定 HTTPS 源站（绝不放开通配 `https:`/`*`，也不放宽 `PAGE_HEADERS` 的 `connect-src 'self'`）；前端导出完全一致的源站集合（如 `READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS`），将 UI 收敛为白名单预设选择器并拒收非白名单外域（自定义节点引导走浏览器钱包插件 EIP-1193），同时限制只读方法、`credentials: 'omit'` 与 `redirect: 'error'`。验收须同时包含 `test/web.test.ts` 的精确 CSP 指令断言与真实浏览器（含生产页头）实测，不能只凭 Node 注入 `fetchImpl` 宣称可用。
+
+**如何验证与证据：** `src/http-public.ts`（`APP_HEADERS` 精确 4 源站白名单）、`web/src/eth-browser-wallet.ts`（`READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS` 与 `isValidReadOnlyRpcUrl`）、`test/web.test.ts`（精确 `connect-src` 与 9 条 CSP 指令断言）、`test/apyx-page.test.ts`（非白名单外域拒收）及无头 Chrome 双视口验收；详见[Apyx Phase 0–2 审查记录](docs/reviews/2026-12-07-apyx-phase0-2-security-perf-v2.md)。未在真实主网账户上执行外部广播。

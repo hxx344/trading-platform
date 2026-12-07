@@ -31,27 +31,38 @@ import { useDialogGuard } from './AppDialog.tsx';
 import {
   flBindingMatchesWallet,
   flVaultIntentBlocker,
+  hasPinnedPoolSwapAdapter,
+  isFlashLoopRecoveryIntent,
   sameFlAddress,
   type FlashLoopVaultBinding,
 } from './apyx-flash-loop-binding.ts';
 import {
   APYX_FLASH_LOOP_BASE,
+  buildFlAddEquityBudgetRequest,
   buildFlOwnerDeLoopRequest,
   buildFlOwnerWithdrawCollateralRequest,
+  buildFlQuickDepositApxRequest,
   buildFlQuickDepositRequest,
   buildFlQuickWithdrawRequest,
+  buildFlSetRemainingEquityBudgetRequest,
   buildFlSetRouterRequest,
   buildFlashLoopOwnerCalldataRequest,
   buildFlashLoopRpcPatch,
   buildFlashLoopSafeTxBuilderJson,
+  CURVE_ROUTER_NG_ADDRESS,
+  DEFAULT_FLASH_LOOP_GUARD_DRAFT,
   etherscanAddressUrl,
   etherscanTxUrl,
+  findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_OWNER_ACTIONS,
   flashLoopGuardSummary,
   flashLoopReadyChecklist,
   formatFlashLoopCalldataJson,
+  formatHealthFactor1e4,
+  formatLtvBps,
   formatRawToken,
+  getFlashLoopMarket,
   guardDraftFromFlashLoopSerialized,
   insecurePage,
   isNonZeroEthAddress,
@@ -62,6 +73,7 @@ import {
   parseFlashLoopProfileJson,
   rawToBigInt,
   rawToString,
+  resolveKnownEscapeRouterLabel,
   shortHex,
   validateFlashLoopBindDraft,
   type FlashLoopGuardDraft,
@@ -73,14 +85,23 @@ import {
   type FlashLoopStateView,
   type FlashLoopVaultIntent,
 } from './apyx-flash-loop-form.ts';
+import type {
+  IndependentFlashLoopSnapshot,
+  VerifiedFlashLoopPositionState,
+  VerifiedOwnerDeLoopSimulation,
+} from './apyx-flash-loop-intent.ts';
 import {
   chainIdLabel,
   clearPendingBrowserTx,
   connectBrowserWallet,
+  createReadOnlyJsonRpcProvider,
   discoverBrowserWallets,
   fetchBrowserTxReceiptOnce,
   formatBrowserWalletError,
+  isValidReadOnlyRpcUrl,
+  READONLY_MAINNET_RPC_PRESETS,
   readBrowserWalletState,
+  readOnchainEthBalanceWei,
   readPendingBrowserTx,
   savePendingBrowserTx,
   sendBrowserTx,
@@ -98,6 +119,60 @@ interface FlashLoopPreview {
   intent: FlashLoopVaultIntent;
   call: FlashLoopOwnerCalldataReply;
   provider: Eip1193Provider | null;
+  unverifiedOffline: boolean;
+  localEmergencyBypass: boolean;
+  onchainPosition?: VerifiedFlashLoopPositionState;
+  deLoopSimulation?: VerifiedOwnerDeLoopSimulation;
+}
+
+interface ReadOnlyFlVerification {
+  url: string;
+  host: string;
+  provider: Eip1193Provider;
+  snapshot: IndependentFlashLoopSnapshot;
+}
+
+function formatSignedLoanDelta(
+  deltaRaw: bigint,
+  loanDecimals: number = APYX_DECIMALS.usdc,
+  loanSymbol: string = loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC',
+): string {
+  const sign = deltaRaw < 0n ? '-' : '+';
+  const abs = deltaRaw < 0n ? -deltaRaw : deltaRaw;
+  return `${sign}${formatRawToken(abs.toString(), loanDecimals, 4)} ${loanSymbol}`;
+}
+
+function formatDeLoopSimulationLines(
+  intent: Extract<FlashLoopVaultIntent, { action: 'ownerDeLoop' }>,
+  pos?: VerifiedFlashLoopPositionState,
+  sim?: VerifiedOwnerDeLoopSimulation,
+  loanDecimals: number = APYX_DECIMALS.usdc,
+  loanSymbol: string = loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC',
+  adapterAddress?: string | null,
+): string[] {
+  const routerLabel = sim?.decodedRoute.routerLabel ?? resolveKnownEscapeRouterLabel(intent.router, adapterAddress) ?? '未知路由器';
+  const lines = [
+    `路由器：${routerLabel} (${intent.router})`,
+    `还债份额 repayShares：${intent.repayShares}`,
+    `撤出抵押 withdrawCollateral：${formatRawToken(intent.withdrawCollateral, APYX_DECIMALS.apyUsd, 6)} apyUSD`,
+    `最低收回 minLoanOut：${formatRawToken(intent.minLoanOut, loanDecimals, 6)} ${loanSymbol}`,
+    `截止块高 deadlineBlock：#${intent.deadlineBlock}`,
+  ];
+  if (sim) {
+    lines.push(
+      `routerData 本地解码：${sim.decodedRoute.summary}`,
+      `routerData keccak256：${sim.decodedRoute.dataHash}`,
+      `eth_call 预演还债：${formatRawToken(sim.repayAssets.toString(), loanDecimals, 4)} ${loanSymbol}`,
+      `eth_call 预演换回：${formatRawToken(sim.loanFromSwap.toString(), loanDecimals, 4)} ${loanSymbol}`,
+      `eth_call 预演净收回 loanToken：${formatSignedLoanDelta(sim.netLoanDelta, loanDecimals, loanSymbol)}`,
+    );
+  }
+  if (pos) {
+    lines.push(
+      `链上实际仓位（独立节点）：抵押 ${formatRawToken(pos.collateral.toString(), APYX_DECIMALS.apyUsd, 4)} apyUSD · 负债 ${formatRawToken(pos.debt.toString(), loanDecimals, 4)} ${loanSymbol} · borrowShares=${pos.borrowShares.toString()} · LTV ${formatLtvBps(Number(pos.ltvBps))} · HF ${formatHealthFactor1e4(Number(pos.healthFactor1e4))}`,
+    );
+  }
+  return lines;
 }
 
 function downloadJsonFile(filename: string, content: string): boolean {
@@ -129,30 +204,46 @@ function GuardFieldsGrid({
 }) {
   return <div className="apyx-form-grid">
     <div className="apyx-field">
-      <label>静态最高买价（USDC / apyUSD，1e8 标度）</label>
-      <input type="text" disabled={disabled} value={guard.maxBuyPrice} onChange={e => onChange({ maxBuyPrice: e.target.value })} placeholder="例如 1.50" />
+      <label>静态最高买价（loan / apyUSD，1e8 标度）</label>
+      <input type="text" disabled={disabled} value={guard.maxBuyPrice} onChange={e => onChange({ maxBuyPrice: e.target.value })} placeholder="例如 1.02" />
     </div>
     <div className="apyx-field">
-      <label>静态最低卖价（USDC / apyUSD，1e8 标度）</label>
-      <input type="text" disabled={disabled} value={guard.minSellPrice} onChange={e => onChange({ minSellPrice: e.target.value })} placeholder="例如 1.55" />
+      <label>静态最低卖价（loan / apyUSD，1e8 标度）</label>
+      <input type="text" disabled={disabled} value={guard.minSellPrice} onChange={e => onChange({ minSellPrice: e.target.value })} placeholder="例如 1.05" />
+    </div>
+    <div className="apyx-field">
+      <label>紧急降杠杆最低卖价（1e8，须 ≤ 最低卖价）</label>
+      <input type="text" disabled={disabled} value={guard.emergencyMinSellPrice} onChange={e => onChange({ emergencyMinSellPrice: e.target.value })} placeholder="例如 0.80" />
     </div>
     <div className="apyx-field">
       <label>LTV 上限（bps，1000–8599，须低于 LLTV）</label>
       <input type="text" disabled={disabled} value={guard.maxLtvBps} onChange={e => onChange({ maxLtvBps: e.target.value })} placeholder="6800" />
     </div>
     <div className="apyx-field">
-      <label>总负债上限（USDC）</label>
+      <label>紧急降杠杆触发 LTV（bps，降价时须 ≥ maxLtvBps+200 且 &lt; LLTV）</label>
+      <input type="text" disabled={disabled} value={guard.emergencyLtvBps} onChange={e => onChange({ emergencyLtvBps: e.target.value })} placeholder="7500" />
+    </div>
+    <div className="apyx-field">
+      <label>总负债上限（loanToken）</label>
       <input type="text" disabled={disabled} value={guard.maxTotalDebt} onChange={e => onChange({ maxTotalDebt: e.target.value })} placeholder="50000" />
     </div>
     <div className="apyx-field">
-      <label>单笔本金上限（USDC）</label>
+      <label>单笔新增负债上限</label>
+      <input type="text" disabled={disabled} value={guard.maxDebtIncreasePerTx} onChange={e => onChange({ maxDebtIncreasePerTx: e.target.value })} placeholder="25000" />
+    </div>
+    <div className="apyx-field">
+      <label>单笔本金上限</label>
       <input type="text" disabled={disabled} value={guard.maxEquityPerTx} onChange={e => onChange({ maxEquityPerTx: e.target.value })} placeholder="20000" />
     </div>
     <div className="apyx-field">
-      <label>单笔平仓补债上限（USDC）</label>
+      <label>单笔平仓补债上限（maxEquityTopUpPerTx）</label>
       <input type="text" disabled={disabled} value={guard.maxEquityTopUpPerTx} onChange={e => onChange({ maxEquityTopUpPerTx: e.target.value })} placeholder="2000" />
     </div>
-    <label className="apyx-check apyx-field-span-2">
+    <div className="apyx-field">
+      <label>单笔 Operator 贿赂硬顶（ETH，默认 0 禁用）</label>
+      <input type="text" disabled={disabled} value={guard.maxBribeEth} onChange={e => onChange({ maxBribeEth: e.target.value })} placeholder="0" />
+    </div>
+    <label className="apyx-check apyx-field-span-3">
       <input type="checkbox" disabled={disabled} checked={guard.allowOperatorDeLoop} onChange={e => onChange({ allowOperatorDeLoop: e.target.checked })} />
       <span>允许 Operator 热钱包平仓（开启时最低卖价须高于最高买价）</span>
     </label>
@@ -163,12 +254,16 @@ function GuardFieldsGrid({
 
 function FlashLoopBindSection({
   state,
+  binding,
+  onOpenOfflineConsole,
   onRememberBinding,
   onRefresh,
   onCommit,
   onExpired,
 }: {
   state: FlashLoopStateView;
+  binding: FlashLoopVaultBinding | null;
+  onOpenOfflineConsole?: () => void;
   onRememberBinding: (pin: FlashLoopVaultBinding) => void;
   onRefresh: () => Promise<void>;
   onCommit?: (next: FlashLoopStateView) => void;
@@ -180,6 +275,8 @@ function FlashLoopBindSection({
   const [expectedOwner, setExpectedOwner] = useState('');
   const [expectedCodeHash, setExpectedCodeHash] = useState('');
   const [marketId, setMarketId] = useState<string>(FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
+  const [adapterAddress, setAdapterAddress] = useState('');
+  const [adapterCodeHash, setAdapterCodeHash] = useState('');
   const [operatorPrivateKey, setOperatorPrivateKey] = useState('');
   const [rpcUrl, setRpcUrl] = useState('');
   const [wsRpcUrl, setWsRpcUrl] = useState('');
@@ -197,10 +294,14 @@ function FlashLoopBindSection({
     setExpectedCodeHash(parsed.profile.expectedCodeHash);
     setMarketId(parsed.profile.marketId);
     setExpectedOwner(parsed.profile.owner ?? '');
+    setAdapterAddress(parsed.profile.adapterAddress ?? '');
+    setAdapterCodeHash(parsed.profile.adapterCodeHash ?? '');
     setProfileJsonInput('');
     setNotice({
       tone: 'info',
-      text: '已从 profile.json 填入金库信息，请核对后填写 Operator 热私钥并绑定',
+      text: parsed.profile.adapterAddress
+        ? '已从 profile.json 填入金库与 PoolSwapAdapter 信息，请核对后填写 Operator 热私钥并绑定'
+        : '已从 profile.json 填入金库信息，请核对后填写 Operator 热私钥并绑定',
     });
   };
 
@@ -239,15 +340,30 @@ function FlashLoopBindSection({
     try {
       const { flOperatorAddressFromKey } = await import('./apyx-flash-loop-intent.ts');
       const operatorAddr = flOperatorAddressFromKey(checked.payload.operatorPrivateKey);
-      const pin: FlashLoopVaultBinding = {
+      const cleanAdapter = adapterAddress.trim();
+      const cleanAdapterHash = adapterCodeHash.trim().toLowerCase();
+      const pinCandidate: FlashLoopVaultBinding = {
         vaultAddress: checked.payload.vaultAddress,
         owner: checked.payload.expectedOwner,
         operator: operatorAddr,
         expectedCodeHash: checked.payload.expectedCodeHash,
         marketId: checked.payload.marketId,
+        ...(cleanAdapter && cleanAdapterHash ? { adapterAddress: cleanAdapter, adapterCodeHash: cleanAdapterHash } : {}),
       };
+      const pin: FlashLoopVaultBinding = hasPinnedPoolSwapAdapter(pinCandidate)
+        ? pinCandidate
+        : {
+          vaultAddress: pinCandidate.vaultAddress,
+          owner: pinCandidate.owner,
+          operator: pinCandidate.operator,
+          expectedCodeHash: pinCandidate.expectedCodeHash,
+          marketId: pinCandidate.marketId,
+        };
+      const setupBody = hasPinnedPoolSwapAdapter(pin)
+        ? { ...checked.payload, adapterAddress: pin.adapterAddress }
+        : checked.payload;
       const next = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/wallet/setup`, {
-        body: checked.payload,
+        body: setupBody,
         timeoutMs: 25_000,
       });
       onRememberBinding(pin);
@@ -256,6 +372,8 @@ function FlashLoopBindSection({
       setVaultAddress('');
       setExpectedOwner('');
       setExpectedCodeHash('');
+      setAdapterAddress('');
+      setAdapterCodeHash('');
       setProfileJsonInput('');
       setRpcUrl('');
       setWsRpcUrl('');
@@ -280,6 +398,14 @@ function FlashLoopBindSection({
     </div>
 
     <div className="apyx-stack">
+      {binding && onOpenOfflineConsole ? (
+        <Callout
+          tone="warning"
+          action={{ label: '打开纯本机应急恢复台', onClick: onOpenOfflineConsole }}
+        >
+          本机保留有已核对的循环贷金库身份（{shortHex(binding.vaultAddress, 10, 8)}），但后端当前回报未配置（可能是服务器重装、磁盘清空或被篡改）。如需立即暂停、禁用路由、撤权或逃生平仓，请直接打开纯本机应急恢复台。
+        </Callout>
+      ) : null}
       {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
       {state.wallet.lastError ? <Callout tone="error">金库配置异常：{state.wallet.lastError}</Callout> : null}
       {typeof window !== 'undefined' && insecurePage(window.location) ? (
@@ -372,6 +498,7 @@ function FlashLoopOwnerConsole({
   state,
   binding,
   liveError,
+  offlineEmergency = false,
   latestQuote,
   onRememberBinding,
   onClearBinding,
@@ -383,6 +510,7 @@ function FlashLoopOwnerConsole({
   state: FlashLoopStateView;
   binding: FlashLoopVaultBinding | null;
   liveError: string | null;
+  offlineEmergency?: boolean;
   latestQuote: FlashLoopQuoteSnapshot | null;
   onRememberBinding: (pin: FlashLoopVaultBinding) => void;
   onClearBinding: () => void;
@@ -394,24 +522,29 @@ function FlashLoopOwnerConsole({
   const dialog = useDialogGuard();
   const stateRef = useRef(state);
   stateRef.current = state;
+  const bindingRef = useRef(binding);
+  bindingRef.current = binding;
   const liveErrorRef = useRef(liveError);
   liveErrorRef.current = liveError;
+  const [forceOfflineRecovery, setForceOfflineRecovery] = useState(false);
+  const offlineRecoveryRef = useRef(false);
+  offlineRecoveryRef.current = Boolean(offlineEmergency || forceOfflineRecovery);
 
   const w = state.wallet;
   const oc = w.onchain;
   const vs = oc?.vaultState ?? null;
   const ps = oc?.positionState ?? null;
   const vaultAddr = binding?.vaultAddress ?? '';
-  const serverVaultAddr = w.vaultAddress ?? '';
+  const serverVaultAddr = w.vaultAddress ?? binding?.vaultAddress ?? '';
   const ownerAddr = binding?.owner ?? '';
   const pendingOwnerAddr = vs?.pendingOwner && !isZeroEthAddress(vs.pendingOwner) ? vs.pendingOwner : '';
   const checklist = flashLoopReadyChecklist(state);
 
-  const bindingMatches = flBindingMatchesWallet(binding, w);
-  const bindingOperatorComplete = Boolean(binding && sameFlAddress(binding.operator, w.operatorAddress));
-  const needsBindingConfirm = !bindingMatches || !bindingOperatorComplete;
+  const bindingMatches = offlineEmergency ? Boolean(binding) : flBindingMatchesWallet(binding, w);
+  const bindingOperatorComplete = offlineEmergency ? Boolean(binding?.operator) : Boolean(binding && sameFlAddress(binding.operator, w.operatorAddress));
+  const needsBindingConfirm = !offlineEmergency && (!bindingMatches || !bindingOperatorComplete);
 
-  const [consoleOpen, setConsoleOpen] = useState<boolean>(() => !checklist.allDone || Boolean(vs?.paused) || needsBindingConfirm);
+  const [consoleOpen, setConsoleOpen] = useState<boolean>(() => offlineEmergency || !checklist.allDone || Boolean(vs?.paused) || needsBindingConfirm);
   const prevPausedRef = useRef<boolean>(Boolean(vs?.paused));
 
   // 本机 5 元组身份核对表单
@@ -422,6 +555,8 @@ function FlashLoopOwnerConsole({
   const [pinOperator, setPinOperator] = useState('');
   const [pinCodeHash, setPinCodeHash] = useState('');
   const [pinMarketId, setPinMarketId] = useState<string>(FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
+  const [pinAdapterAddr, setPinAdapterAddr] = useState('');
+  const [pinAdapterCodeHash, setPinAdapterCodeHash] = useState('');
 
   // 浏览器钱包连接与交易跟踪
   const [wallets, setWallets] = useState<DiscoveredBrowserWallet[]>([]);
@@ -431,7 +566,13 @@ function FlashLoopOwnerConsole({
   const pollAbortRef = useRef<AbortController | null>(null);
   const checkAbortRef = useRef<AbortController | null>(null);
 
-  // 快捷操作卡草稿
+  // P1-4：纯 Safe 无浏览器插件时的独立只读主网 RPC 核验状态（仅限 CSP 精确白名单 4 个预设源站）+ 独立节点快照（P1-3 / P2-7）
+  const [readOnlyRpcUrl, setReadOnlyRpcUrl] = useState(READONLY_MAINNET_RPC_PRESETS[0]?.url ?? '');
+  const [readOnlyCheck, setReadOnlyCheck] = useState<ReadOnlyFlVerification | null>(null);
+  const [readOnlyError, setReadOnlyError] = useState<string | null>(null);
+  const [independentSnap, setIndependentSnap] = useState<IndependentFlashLoopSnapshot | null>(null);
+
+  // 快捷操作卡草稿（P0-1：严禁 minUsdcOut='0' 默认值）
   const [depositAmount, setDepositAmount] = useState(() => String(state.config.equityPerTradeUsdc));
   const [withdrawAsset, setWithdrawAsset] = useState<FlashLoopQuickWithdrawAsset>('USDC');
   const [withdrawAll, setWithdrawAll] = useState(true);
@@ -440,13 +581,24 @@ function FlashLoopOwnerConsole({
 
   const [escapeRepayShares, setEscapeRepayShares] = useState('');
   const [escapeWithdrawApy, setEscapeWithdrawApy] = useState('');
-  const [escapeMinUsdc, setEscapeMinUsdc] = useState('0');
+  const [escapeMinUsdc, setEscapeMinUsdc] = useState('');
   const [escapeRouterAddr, setEscapeRouterAddr] = useState<string>(FLASH_LOOP_CONTRACTS.pendleV4);
   const [escapeRouterData, setEscapeRouterData] = useState('');
   const [escapeDeadlineBlock, setEscapeDeadlineBlock] = useState(() => String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15));
+  const [escapeDecodeState, setEscapeDecodeState] = useState<{
+    status: 'idle' | 'ok' | 'error';
+    summary?: string;
+    dataHash?: string;
+    error?: string;
+  }>({ status: 'idle' });
 
   const [colWithdrawApy, setColWithdrawApy] = useState('');
+  const [colWithdrawAllMax, setColWithdrawAllMax] = useState(false);
   const [colWithdrawTo, setColWithdrawTo] = useState(() => ownerAddr);
+
+  // v2 累计本金预算快捷操作状态
+  const [budgetAddDelta, setBudgetAddDelta] = useState(() => String(state.config.equityPerTradeUsdc));
+  const [budgetNewTarget, setBudgetNewTarget] = useState('');
 
   // 更换 RPC 节点
   const [rpcEditUrl, setRpcEditUrl] = useState('');
@@ -458,13 +610,17 @@ function FlashLoopOwnerConsole({
   const quickDraftSeq = useRef(0);
   const [exportedPreview, setExportedPreview] = useState<FlashLoopPreview | null>(null);
 
-  // 高级 17 项底层 Owner Calldata 工具状态
+  // 高级 20 项底层 Owner Calldata 工具状态（P1-3：禁止静默回填服务端 GuardConfig；P0-1：minUsdcOut 默认空）
   const [advDraft, setAdvDraft] = useState<FlashLoopOwnerCalldataDraft>(() => ({
     action: 'setGuardConfig',
     vaultAddress: vaultAddr,
     newOperator: '',
     newOwner: '',
     depositUsdcAmount: String(state.config.equityPerTradeUsdc),
+    depositApxAmount: String(state.config.equityPerTradeUsdc),
+    expectedEquityBudget: '0',
+    newEquityBudget: '',
+    addEquityBudgetDelta: String(state.config.equityPerTradeUsdc),
     routerAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
     routerAllowed: true,
     repayAssetsUsdc: '1000',
@@ -472,7 +628,8 @@ function FlashLoopOwnerConsole({
     repayBy: 'assets',
     allowZeroRepay: false,
     withdrawCollateralApy: '100',
-    minUsdcOut: '0',
+    withdrawAllCollateral: false,
+    minUsdcOut: '',
     routerData: '',
     deadlineBlock: String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15),
     tokenAddress: APYX_CONTRACTS.usdc,
@@ -484,13 +641,13 @@ function FlashLoopOwnerConsole({
     marketOracle: FLASH_LOOP_CONTRACTS.morphoApyUsdcOracle,
     marketIrm: FLASH_LOOP_CONTRACTS.morphoApyUsdcIrm,
     marketLltv: MORPHO_APY_USDC_LLTV_18.toString(),
-    guard: guardDraftFromFlashLoopSerialized(vs),
+    guard: { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT },
   }));
+  const [advGuardSelected, setAdvGuardSelected] = useState(false);
   const [advPreview, setAdvPreview] = useState<FlashLoopPreview | null>(null);
   const [advError, setAdvError] = useState<string | null>(null);
   const advDraftSeqRef = useRef(0);
-  const advGuardDirtyRef = useRef(false);
-  const lastSyncRef = useRef({ vaultAddr, ownerAddr, guardSynced: Boolean(vs) });
+  const lastSyncRef = useRef({ vaultAddr, ownerAddr });
 
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
@@ -502,14 +659,27 @@ function FlashLoopOwnerConsole({
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
 
   const activeWallet = wallets.find(item => item.id === selectedWalletId) ?? wallets[0] ?? null;
-  const providerRef = useRef(activeWallet?.provider);
-  providerRef.current = activeWallet?.provider;
+  const effectiveReadProvider: Eip1193Provider | null = activeWallet?.provider ?? readOnlyCheck?.provider ?? null;
+  const providerRef = useRef<Eip1193Provider | null>(effectiveReadProvider);
+  providerRef.current = effectiveReadProvider;
+  const hasIndependentOnchainCheck = Boolean(effectiveReadProvider);
 
-  const blockerFor = (body: FlashLoopVaultIntent) =>
-    flVaultIntentBlocker(stateRef.current.wallet, binding, body, liveErrorRef.current);
+  const blockerFor = (body: FlashLoopVaultIntent): string | null => {
+    const base = flVaultIntentBlocker(stateRef.current.wallet, bindingRef.current, body, liveErrorRef.current, {
+      offlineEmergency: offlineRecoveryRef.current,
+    });
+    if (base) return base;
+    if (!isFlashLoopRecoveryIntent(body) && !providerRef.current) {
+      return '未完成本机独立链上核验（无浏览器钱包插件且未通过独立只读主网 RPC 复核），已阻断正向入金/启用路由/改参操作';
+    }
+    if (body.action === 'ownerDeLoop' && !providerRef.current) {
+      return 'ownerDeLoop 签发前须通过浏览器钱包或独立只读主网 RPC 完成 getPositionState() 与 eth_call 预演';
+    }
+    return null;
+  };
 
   const visibleCall = (preview: FlashLoopPreview | null) =>
-    preview && preview.provider === (activeWallet?.provider ?? null) && !blockerFor(preview.intent) ? preview.call : null;
+    preview && preview.provider === effectiveReadProvider && !blockerFor(preview.intent) ? preview.call : null;
   const exportedCall = visibleCall(exportedPreview);
   const advReply = visibleCall(advPreview);
 
@@ -524,6 +694,8 @@ function FlashLoopOwnerConsole({
     setPinOwner(prev => prev || binding.owner);
     setPinCodeHash(prev => prev || binding.expectedCodeHash);
     setPinMarketId(binding.marketId);
+    if (binding.adapterAddress) setPinAdapterAddr(prev => prev || binding.adapterAddress || '');
+    if (binding.adapterCodeHash) setPinAdapterCodeHash(prev => prev || binding.adapterCodeHash || '');
   }, [binding, bindingMatches, bindingOperatorComplete]);
 
   useEffect(() => {
@@ -569,7 +741,7 @@ function FlashLoopOwnerConsole({
   }, [activeWallet]);
 
   const bindingFingerprint = binding
-    ? `${binding.vaultAddress}|${binding.owner}|${binding.operator}|${binding.expectedCodeHash}|${binding.marketId}`
+    ? `${binding.vaultAddress}|${binding.owner}|${binding.operator}|${binding.expectedCodeHash}|${binding.marketId}|${binding.adapterAddress ?? ''}|${binding.adapterCodeHash ?? ''}`
     : '';
   const prevBindingFpRef = useRef(bindingFingerprint);
 
@@ -579,7 +751,13 @@ function FlashLoopOwnerConsole({
     const bindingChanged = bindingFingerprint !== prevBindingFpRef.current;
     prevBindingFpRef.current = bindingFingerprint;
     const identityChanged = vaultChanged || ownerAddr !== prev.ownerAddr || bindingChanged;
-    if (vaultChanged) advGuardDirtyRef.current = false;
+    if (vaultChanged || bindingChanged) {
+      setAdvGuardSelected(false);
+      setReadOnlyCheck(null);
+      setReadOnlyError(null);
+      setIndependentSnap(null);
+      setEscapeDecodeState({ status: 'idle' });
+    }
     if (identityChanged) {
       quickDraftSeq.current += 1;
       advDraftSeqRef.current += 1;
@@ -591,15 +769,14 @@ function FlashLoopOwnerConsole({
       setWithdrawTo(cur => (!cur || cur === prev.ownerAddr ? ownerAddr : cur));
       setColWithdrawTo(cur => (!cur || cur === prev.ownerAddr ? ownerAddr : cur));
     }
-    const needGuard = (!prev.guardSynced || vaultChanged) && Boolean(vs) && !advGuardDirtyRef.current;
+    // P1-3：严禁在此处用后端 vs 轮询静默覆盖 advDraft.guard！
     setAdvDraft(cur => ({
       ...cur,
       vaultAddress: !cur.vaultAddress || cur.vaultAddress === prev.vaultAddr ? vaultAddr : cur.vaultAddress,
       to: !cur.to || cur.to === prev.ownerAddr ? ownerAddr : cur.to,
-      ...(needGuard && vs ? { guard: guardDraftFromFlashLoopSerialized(vs) } : {}),
     }));
-    lastSyncRef.current = { vaultAddr, ownerAddr, guardSynced: prev.guardSynced || Boolean(vs) };
-  }, [vaultAddr, ownerAddr, bindingFingerprint, vs]);
+    lastSyncRef.current = { vaultAddr, ownerAddr };
+  }, [vaultAddr, ownerAddr, bindingFingerprint]);
 
   useEffect(() => {
     const saved = serverVaultAddr ? readPendingBrowserTx({ kind: 'owner_action', vaultAddress: serverVaultAddr }, FL_BROWSER_TX_NS) : null;
@@ -630,6 +807,8 @@ function FlashLoopOwnerConsole({
     setPinMarketId(parsed.profile.marketId);
     setPinOwner(parsed.profile.owner ?? '');
     setPinOperator(parsed.profile.operator && !isZeroEthAddress(parsed.profile.operator) ? parsed.profile.operator : '');
+    setPinAdapterAddr(parsed.profile.adapterAddress ?? '');
+    setPinAdapterCodeHash(parsed.profile.adapterCodeHash ?? '');
     setPinProfileText('');
     setNotice({ tone: 'info', text: '已从 profile.json 填入，请核对后点「核对并保存本机身份」' });
   };
@@ -649,27 +828,48 @@ function FlashLoopOwnerConsole({
 
   const confirmBinding = () => {
     const expectedOwner = vs?.owner ?? w.expectedOwner;
+    const cleanVault = pinVault.trim();
+    const cleanOwner = pinOwner.trim();
     const cleanHash = pinCodeHash.trim().toLowerCase();
     const cleanMarket = pinMarketId.trim().toLowerCase();
     const cleanOp = pinOperator.trim();
+    const cleanAdapter = pinAdapterAddr.trim();
+    const cleanAdapterHash = pinAdapterCodeHash.trim().toLowerCase();
     if (
-      !sameFlAddress(pinVault, w.vaultAddress)
-      || !sameFlAddress(pinOwner, expectedOwner)
+      !isNonZeroEthAddress(cleanVault)
+      || !isNonZeroEthAddress(cleanOwner)
+      || sameFlAddress(cleanVault, cleanOwner)
+      || !sameFlAddress(cleanVault, w.vaultAddress)
+      || !sameFlAddress(cleanOwner, expectedOwner)
       || !isValidExpectedCodeHashInput(cleanHash)
       || cleanHash !== (w.expectedCodeHash ?? '').toLowerCase()
       || !isValidBytes32Hex(cleanMarket)
       || cleanMarket !== (w.marketId ?? '').toLowerCase()
-      || (cleanOp && (!isNonZeroEthAddress(cleanOp) || !sameFlAddress(cleanOp, w.operatorAddress)))
+      || (cleanOp && (!isNonZeroEthAddress(cleanOp) || sameFlAddress(cleanOp, cleanOwner) || sameFlAddress(cleanOp, cleanVault) || !sameFlAddress(cleanOp, w.operatorAddress)))
     ) {
-      setNotice({ tone: 'error', text: '输入的循环贷金库地址、冷钱包 Owner、Operator、代码指纹或 Market ID 与当前记录不一致' });
+      setNotice({ tone: 'error', text: '输入的循环贷金库地址、冷钱包 Owner、Operator、代码指纹或 Market ID 无效或与当前记录不一致' });
       return;
     }
+    const hasAnyAdapter = Boolean(cleanAdapter || cleanAdapterHash);
+    if (hasAnyAdapter) {
+      if (
+        !isNonZeroEthAddress(cleanAdapter)
+        || !isValidExpectedCodeHashInput(cleanAdapterHash)
+        || sameFlAddress(cleanAdapter, cleanVault)
+        || sameFlAddress(cleanAdapter, cleanOwner)
+        || (cleanOp && sameFlAddress(cleanAdapter, cleanOp))
+      ) {
+        setNotice({ tone: 'error', text: '固定 PoolSwapAdapter 时须成对提供有效的非零地址与 32 字节 adapterCodeHash（且不能与金库/Owner/Operator 重合）' });
+        return;
+      }
+    }
     onRememberBinding({
-      vaultAddress: pinVault.trim(),
-      owner: pinOwner.trim(),
+      vaultAddress: cleanVault,
+      owner: cleanOwner,
       operator: cleanOp,
       expectedCodeHash: cleanHash,
       marketId: cleanMarket,
+      ...(hasAnyAdapter ? { adapterAddress: cleanAdapter, adapterCodeHash: cleanAdapterHash } : {}),
     });
     setNotice({
       tone: 'info',
@@ -755,23 +955,171 @@ function FlashLoopOwnerConsole({
     }
   };
 
-  /** 本地意图编码 + 服务端校验 + 逐字节比对 + 可选浏览器钱包节点独立链上复核。 */
-  const fetchCalldata = async (body: FlashLoopVaultIntent, previewOnly = false): Promise<FlashLoopPreview | null> => {
+  // P0 #1 & P0 #2：由本机固定 pin.marketId 推导权威借出/抵押代币精度与符号；PoolSwapAdapter 仅采信已在本机成对固定指纹的 binding.adapterAddress
+  const pinnedMarket = findFlashLoopMarketById(binding?.marketId ?? w.marketId ?? vs?.marketId ?? '')
+    ?? getFlashLoopMarket(state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc');
+  const effectiveLoanToken = pinnedMarket.loanToken;
+  const effectiveCollateralToken = pinnedMarket.collateralToken;
+  const effectiveLoanDecimals = pinnedMarket.loanDecimals;
+  const effectiveLoanSymbol = pinnedMarket.loanSymbol;
+  const effectiveMarketLltv = vs?.lltv ?? pinnedMarket.lltv18;
+  const pinnedAdapterAddr = hasPinnedPoolSwapAdapter(binding) ? binding.adapterAddress.trim() : null;
+
+  const trackedRouters = [
+    FLASH_LOOP_CONTRACTS.paraswapV62,
+    FLASH_LOOP_CONTRACTS.pendleV4,
+    CURVE_ROUTER_NG_ADDRESS,
+    ...(pinnedAdapterAddr ? [pinnedAdapterAddr] : []),
+  ];
+
+  const handleVerifyReadOnlyRpc = async (overrideUrl?: string) => {
+    if (busyRef.current) return;
+    const rawUrl = (overrideUrl ?? readOnlyRpcUrl).trim();
+    if (!isValidReadOnlyRpcUrl(rawUrl)) {
+      setReadOnlyError('纯 Safe 浏览器直连仅支持页面 CSP 白名单预设主网只读 RPC（PublicNode / LlamaRPC / 1RPC / dRPC）；自定义节点请改用浏览器钱包插件（EIP-1193）');
+      return;
+    }
+    const pin = bindingRef.current;
+    if (!pin) {
+      setReadOnlyError('请先完成本机 5 元组身份核对，再执行独立只读 RPC 链上复核');
+      return;
+    }
+    setBusySync('ro-rpc');
+    setReadOnlyError(null);
+    setNotice(null);
+    try {
+      const roProvider = createReadOnlyJsonRpcProvider(rawUrl);
+      const { readFlashLoopIndependentSnapshot } = await import('./apyx-flash-loop-intent.ts');
+      const snap = await readFlashLoopIndependentSnapshot(roProvider, pin, trackedRouters);
+      if (!dialog.isAlive() || bindingRef.current?.vaultAddress !== pin.vaultAddress) return;
+      const host = new URL(rawUrl).host;
+      setReadOnlyRpcUrl(rawUrl);
+      setReadOnlyCheck({ url: rawUrl, host, provider: roProvider, snapshot: snap });
+      setIndependentSnap(snap);
+      setExportedPreview(null);
+      setAdvPreview(null);
+      setNotice({
+        tone: 'info',
+        text: `已通过独立只读主网 RPC（${host}）完成 eth_getCode、getState() 与仓位/白名单核验，纯 Safe 通道与 ownerDeLoop 预演现已解锁`,
+      });
+    } catch (error) {
+      setReadOnlyCheck(null);
+      const msg = formatBrowserWalletError(error, '独立只读 RPC 链上核验失败');
+      setReadOnlyError(msg);
+      setNotice({ tone: 'error', text: msg });
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  const handleRefreshIndependentSnapshot = async (applyToGuardDraft = false) => {
+    if (busyRef.current) return;
+    const readProvider = providerRef.current;
+    const pin = bindingRef.current;
+    if (!readProvider || !pin) {
+      setNotice({ tone: 'error', text: '需要连接浏览器钱包或通过独立只读主网 RPC 核验后才能从独立节点读取链上护栏与仓位' });
+      return;
+    }
+    setBusySync(applyToGuardDraft ? 'load-guard' : 'indep-snap');
+    setNotice(null);
+    try {
+      const { readFlashLoopIndependentSnapshot } = await import('./apyx-flash-loop-intent.ts');
+      const snap = await readFlashLoopIndependentSnapshot(readProvider, pin, trackedRouters);
+      if (!dialog.isAlive() || bindingRef.current?.vaultAddress !== pin.vaultAddress) return;
+      setIndependentSnap(snap);
+      const snapMarket = findFlashLoopMarketById(pin.marketId) ?? pinnedMarket;
+      if (applyToGuardDraft) {
+        setAdvGuardSelected(true);
+        updateAdvDraft(prev => ({ ...prev, guard: guardDraftFromFlashLoopSerialized(snap.onchainGuard, snapMarket.loanDecimals) }));
+        setNotice({ tone: 'info', text: '已直接从独立链上节点载入当前护栏参数，请逐项核对全部字段后再签发' });
+      } else {
+        setNotice({ tone: 'info', text: '已通过独立节点刷新链上仓位、护栏与路由白名单状态' });
+      }
+    } catch (error) {
+      setNotice({ tone: 'error', text: formatBrowserWalletError(error, '独立节点读取链上状态失败') });
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  /** 本地意图编码 + 服务端校验 + 逐字节比对 + 浏览器钱包/独立只读 RPC 节点独立链上复核与 ownerDeLoop 预演。 */
+  const fetchCalldata = async (
+    body: FlashLoopVaultIntent,
+    previewOnly = false,
+    verifyOpts: { allowZeroRepay?: boolean } = {},
+  ): Promise<FlashLoopPreview | null> => {
     const blocker = blockerFor(body);
     if (blocker) throw new Error(blocker);
+    const readProvider = providerRef.current;
+    const isRecovery = isFlashLoopRecoveryIntent(body);
+    if (!isRecovery && !readProvider) {
+      throw new Error('未完成本机独立链上核验（请安装浏览器钱包插件或通过独立只读主网 RPC 核验），已阻断正向操作');
+    }
+    if (body.action === 'ownerDeLoop' && !readProvider) {
+      throw new Error('ownerDeLoop 签发前须经浏览器钱包或独立只读主网 RPC 完成 getPositionState() 与 eth_call 预演');
+    }
+    const pin = bindingRef.current;
+    const activeMarket = findFlashLoopMarketById(pin?.marketId ?? stateRef.current.wallet.marketId ?? '') ?? pinnedMarket;
+    const activePinnedAdapter = hasPinnedPoolSwapAdapter(pin) ? pin.adapterAddress.trim() : null;
+    const pendingSnap = stateRef.current.wallet.onchain?.vaultState?.pendingOwner;
+    const cleanPending = pendingSnap && !isZeroEthAddress(pendingSnap) ? pendingSnap : null;
     try {
       const { encodeFlashLoopVaultIntent, verifyFlashLoopVaultIntent, verifyFlashLoopWalletVault } = await import('./apyx-flash-loop-intent.ts');
-      const local = encodeFlashLoopVaultIntent(body);
-      const [remote] = await Promise.all([
-        api<unknown>(`${APYX_FLASH_LOOP_BASE}/vault/owner-calldata`, { body, timeoutMs: 25_000 }),
-        previewOnly && activeWallet
-          ? verifyFlashLoopWalletVault(activeWallet.provider, binding, body, pendingOwnerAddr || null)
-          : null,
-      ]);
+      const local = encodeFlashLoopVaultIntent(body, {
+        adapterAddress: activePinnedAdapter,
+        collateralToken: activeMarket.collateralToken,
+        loanToken: activeMarket.loanToken,
+        loanDecimals: activeMarket.loanDecimals,
+      });
+      const bypassBackend = isRecovery && offlineRecoveryRef.current;
+      const shouldVerify = Boolean(readProvider && (previewOnly || body.action === 'ownerDeLoop'));
+      let call: FlashLoopOwnerCalldataReply;
+      let verifiedRes: Awaited<ReturnType<typeof verifyFlashLoopWalletVault>> | null = null;
+      let localEmergencyBypass = false;
+
+      if (bypassBackend) {
+        call = local;
+        localEmergencyBypass = true;
+      } else {
+        // P1 #2：仅包裹 api() 的网络/5xx 故障用于恢复通道降级；绝不吞掉 verifyFlashLoopVaultIntent 篡改报错、4xx 拒绝或独立节点核验错。
+        let remoteRes: unknown;
+        let backendOutage = false;
+        try {
+          remoteRes = await api<unknown>(`${APYX_FLASH_LOOP_BASE}/vault/owner-calldata`, { body, timeoutMs: 25_000 });
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) throw err;
+          if (isRecovery && (err instanceof TypeError || (err instanceof ApiError && err.status >= 500))) {
+            backendOutage = true;
+          } else {
+            throw err;
+          }
+        }
+        if (backendOutage) {
+          call = local;
+          localEmergencyBypass = true;
+        } else {
+          call = verifyFlashLoopVaultIntent(local, remoteRes);
+        }
+      }
+      if (shouldVerify && readProvider) {
+        verifiedRes = await verifyFlashLoopWalletVault(readProvider, pin, body, cleanPending, {
+          ...verifyOpts,
+          adapterAddress: activePinnedAdapter,
+        });
+      }
+
       const currentBlocker = blockerFor(body);
       if (currentBlocker) throw new Error(currentBlocker);
-      if (providerRef.current !== activeWallet?.provider) throw new Error('浏览器钱包已切换，请重新核验');
-      return { intent: body, provider: activeWallet?.provider ?? null, call: verifyFlashLoopVaultIntent(local, remote) };
+      if (providerRef.current !== readProvider) throw new Error('浏览器钱包或只读核验节点已切换，请重新核验');
+      return {
+        intent: body,
+        provider: readProvider,
+        call,
+        unverifiedOffline: !readProvider,
+        localEmergencyBypass,
+        ...(verifiedRes?.onchainPosition ? { onchainPosition: verifiedRes.onchainPosition } : {}),
+        ...(verifiedRes?.deLoopSimulation ? { deLoopSimulation: verifiedRes.deLoopSimulation } : {}),
+      };
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
@@ -785,12 +1133,13 @@ function FlashLoopOwnerConsole({
     preview: FlashLoopPreview | null,
     sequence: { current: number },
     write: () => void | Promise<void>,
+    allowZeroRepay = false,
   ) => {
     if (busyRef.current || !preview) return;
     const seq = sequence.current;
     setBusySync('export');
     try {
-      const checked = await fetchCalldata(preview.intent, true);
+      const checked = await fetchCalldata(preview.intent, true, { allowZeroRepay });
       if (checked && seq === sequence.current && checked.call.data === preview.call.data && dialog.isAlive()) {
         await write();
       }
@@ -825,6 +1174,7 @@ function FlashLoopOwnerConsole({
     opts: {
       allowAnySender?: boolean;
       requirePendingOwner?: boolean;
+      allowZeroRepay?: boolean;
       rejectAddresses?: readonly (string | null | undefined)[];
       title: string;
     },
@@ -848,6 +1198,11 @@ function FlashLoopOwnerConsole({
       const curW = stateRef.current.wallet;
       const curVs = curW.onchain?.vaultState;
       const curPending = curVs?.pendingOwner && !isZeroEthAddress(curVs.pendingOwner) ? curVs.pendingOwner : null;
+      const curPin = bindingRef.current;
+      if (offlineRecoveryRef.current && isFlashLoopRecoveryIntent(body)) {
+        return seq === draftSeq.current
+          && Boolean(curPin && sameFlAddress(curPin.vaultAddress, vaultAddr));
+      }
       return seq === draftSeq.current
         && curW.configured
         && curW.vaultAddress === snapId.vaultAddress
@@ -856,7 +1211,12 @@ function FlashLoopOwnerConsole({
     };
 
     try {
-      const preview = await fetchCalldata(body, mode === 'safe' || !activeWallet);
+      // P0-1：钱包直签 ownerDeLoop 也在弹窗确认前先做 getPositionState() + eth_call 预演
+      const preview = await fetchCalldata(
+        body,
+        mode === 'safe' || !activeWallet || body.action === 'ownerDeLoop',
+        { allowZeroRepay: opts.allowZeroRepay },
+      );
       if (!preview || !dialog.isAlive() || seq !== draftSeq.current) return;
       const reply = preview.call;
 
@@ -866,7 +1226,14 @@ function FlashLoopOwnerConsole({
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'info', text: `已生成「${opts.title}」离线载荷（本地核验通过），可下载 Safe JSON 或复制 Calldata` });
+        setNotice({
+          tone: preview.unverifiedOffline ? 'warning' : 'info',
+          text: preview.unverifiedOffline
+            ? `已按本机身份离线编码「${opts.title}」（未完成本机独立链上核验，请在 Safe 签署前独立复核链上合约）`
+            : body.action === 'ownerDeLoop' && preview.deLoopSimulation
+              ? `已通过独立节点仓位核验与 eth_call 预演，生成「${opts.title}」Safe JSON（预演净收回 ${formatSignedLoanDelta(preview.deLoopSimulation.netLoanDelta, effectiveLoanDecimals, effectiveLoanSymbol)}）`
+              : `已生成「${opts.title}」离线载荷（已通过独立节点核验），可下载 Safe JSON 或复制 Calldata`,
+        });
         return;
       }
 
@@ -876,7 +1243,12 @@ function FlashLoopOwnerConsole({
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'warning', text: '未检测到浏览器钱包，已生成离线 Safe JSON / Calldata 载荷' });
+        setNotice({
+          tone: 'warning',
+          text: preview.unverifiedOffline
+            ? '未检测到浏览器钱包且未完成独立只读 RPC 核验，已按本机身份生成应急恢复 Safe JSON'
+            : '未检测到浏览器钱包，已通过独立只读 RPC 核验并生成离线 Safe JSON / Calldata',
+        });
         return;
       }
 
@@ -892,21 +1264,22 @@ function FlashLoopOwnerConsole({
         return;
       }
 
+      const activePin = bindingRef.current;
       let requiredFrom: string;
       if (opts.allowAnySender) {
         requiredFrom = conn.address;
       } else if (opts.requirePendingOwner) {
         if (snapId.pendingOwner) {
           requiredFrom = snapId.pendingOwner;
-        } else if (snapOc?.stateReadUnauthorized && binding) {
+        } else if ((snapOc?.stateReadUnauthorized || offlineRecoveryRef.current) && activePin) {
           const { verifyFlashLoopWalletVault } = await import('./apyx-flash-loop-intent.ts');
-          const verified = await verifyFlashLoopWalletVault(activeWallet.provider, binding, body, null);
+          const verified = await verifyFlashLoopWalletVault(activeWallet.provider, activePin, body, null);
           requiredFrom = verified.onchainPendingOwner;
         } else {
           throw new Error('当前链上无待接收的 pendingOwner，无法执行 acceptOwnership');
         }
       } else {
-        const candidate = binding?.owner;
+        const candidate = activePin?.owner;
         if (!candidate || isZeroEthAddress(candidate)) {
           throw new Error('尚未核对本机金库冷钱包 Owner，已中止签名');
         }
@@ -922,12 +1295,16 @@ function FlashLoopOwnerConsole({
       }
       const rejectList = [
         ...(opts.rejectAddresses ?? []),
-        w.operatorAddress,
+        stateRef.current.wallet.operatorAddress,
+        activePin?.operator,
       ].filter((a): a is string => Boolean(a && !isZeroEthAddress(a)));
       if (rejectList.some(a => a.toLowerCase() === conn.address)) {
         throw new Error('冷热分权拦截：当前浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包');
       }
 
+      const deLoopLines = body.action === 'ownerDeLoop'
+        ? formatDeLoopSimulationLines(body, preview.onchainPosition, preview.deLoopSimulation, effectiveLoanDecimals, effectiveLoanSymbol, pinnedAdapterAddr)
+        : [];
       const ok = await dialog.confirm(
         [
           `确认使用 ${activeWallet.name} 在以太坊主网签署并广播以下交易？`,
@@ -936,6 +1313,8 @@ function FlashLoopOwnerConsole({
           `目标合约：${reply.to}`,
           `方法：${reply.method}`,
           '附带 ETH：0',
+          ...deLoopLines,
+          ...(preview.localEmergencyBypass ? ['通道：纯本机应急独立编码（已绕过后端）'] : []),
           ...(reply.warnings.length > 0 ? [`警示：${reply.warnings.join('；')}`] : []),
         ].join('\n'),
         { title: opts.title, confirmLabel: '唤起钱包签名', cancelLabel: '取消', tone: 'danger' },
@@ -943,7 +1322,13 @@ function FlashLoopOwnerConsole({
       if (!ok || !dialog.isAlive()) return;
 
       const { verifyFlashLoopWalletVault } = await import('./apyx-flash-loop-intent.ts');
-      await verifyFlashLoopWalletVault(activeWallet.provider, binding, body, opts.requirePendingOwner ? requiredFrom : snapId.pendingOwner);
+      await verifyFlashLoopWalletVault(
+        activeWallet.provider,
+        bindingRef.current,
+        body,
+        opts.requirePendingOwner ? requiredFrom : snapId.pendingOwner,
+        { allowZeroRepay: opts.allowZeroRepay, adapterAddress: hasPinnedPoolSwapAdapter(bindingRef.current) ? bindingRef.current.adapterAddress : null },
+      );
       if (!dialog.isAlive() || !isSameIdentity() || blockerFor(body)) {
         setNotice({ tone: 'warning', text: '确认期间金库绑定或链上所有权状态已变更，已中止广播，请核对后重试' });
         return;
@@ -1058,12 +1443,111 @@ function FlashLoopOwnerConsole({
     }
   };
 
+  const handleQuickWithdraw = async (mode: 'wallet' | 'safe') => {
+    if (busyRef.current) return;
+    let ethWei = oc?.vaultEthWei ?? null;
+    if (withdrawAsset === 'ETH' && withdrawAll && effectiveReadProvider && vaultAddr) {
+      setBusySync('wd-eth-read');
+      try {
+        ethWei = await readOnchainEthBalanceWei(effectiveReadProvider, vaultAddr);
+      } catch (error) {
+        if (dialog.isAlive()) {
+          setNotice({ tone: 'error', text: formatBrowserWalletError(error, '从独立节点读取金库 ETH 余额失败') });
+        }
+        return;
+      } finally {
+        setBusySync(null);
+      }
+      if (!dialog.isAlive() || busyRef.current) return;
+    }
+    const req = buildFlQuickWithdrawRequest({
+      vaultAddress: vaultAddr,
+      asset: withdrawAsset,
+      withdrawAll,
+      amount: withdrawAmount,
+      to: withdrawTo,
+      vaultEthWei: ethWei,
+    });
+    if (!req.ok) {
+      setNotice({ tone: 'error', text: req.error });
+      return;
+    }
+    void executeOwnerAction(mode === 'wallet' ? 'wd-w' : 'wd-s', req.body, mode, {
+      title: withdrawAll ? `提取金库全部 ${withdrawAsset}` : `提取 ${withdrawAmount.trim()} ${withdrawAsset}`,
+    });
+  };
+
+  /** P0-1：带入最新平仓报价前先经浏览器本地白名单选择器解码与收款人/零分账强校验，失败即高危拒载。 */
+  const handleImportCloseQuote = async () => {
+    if (!closeQuoteSelected || !vaultAddr) return;
+    const rawRouter = closeQuoteSelected.routerAddress ?? '';
+    const knownLabel = resolveKnownEscapeRouterLabel(rawRouter, pinnedAdapterAddr);
+    if (!knownLabel) {
+      const msg = `高危拦截：报价路由器 ${shortHex(rawRouter, 10, 6)} 不在浏览器本地白名单解码清单内（如使用 PoolSwapAdapter 须先在本机固定地址与代码指纹），已拒绝带入 ownerDeLoop`;
+      setEscapeDecodeState({ status: 'error', error: msg });
+      setNotice({ tone: 'error', text: msg });
+      return;
+    }
+    if (rawToBigInt(closeQuoteSelected.minOutRaw) <= 0n) {
+      const msg = '高危拦截：报价 minOutRaw 为 0 或无效，严禁带入零滑点保护的 ownerDeLoop 参数';
+      setEscapeDecodeState({ status: 'error', error: msg });
+      setNotice({ tone: 'error', text: msg });
+      return;
+    }
+    try {
+      const { inspectOwnerDeLoopRouterData } = await import('./apyx-flash-loop-intent.ts');
+      const inspected = inspectOwnerDeLoopRouterData({
+        router: rawRouter,
+        routerData: closeQuoteSelected.routerData,
+        vaultAddress: vaultAddr,
+        collateralToken: effectiveCollateralToken,
+        loanToken: effectiveLoanToken,
+        adapterAddress: pinnedAdapterAddr,
+      });
+      if (!inspected.ok) {
+        setEscapeDecodeState({ status: 'error', error: inspected.error });
+        setNotice({ tone: 'error', text: `高危拦截：已拒绝带入最新平仓报价 — ${inspected.error}` });
+        return;
+      }
+      const canonicalRouter = sameFlAddress(rawRouter, FLASH_LOOP_CONTRACTS.pendleV4)
+        ? FLASH_LOOP_CONTRACTS.pendleV4
+        : sameFlAddress(rawRouter, FLASH_LOOP_CONTRACTS.paraswapV62)
+          ? FLASH_LOOP_CONTRACTS.paraswapV62
+          : sameFlAddress(rawRouter, CURVE_ROUTER_NG_ADDRESS)
+            ? CURVE_ROUTER_NG_ADDRESS
+            : (pinnedAdapterAddr && sameFlAddress(rawRouter, pinnedAdapterAddr) ? pinnedAdapterAddr : rawRouter);
+      setEscapeRouterAddr(canonicalRouter);
+      setEscapeRouterData(closeQuoteSelected.routerData);
+      setEscapeMinUsdc(formatRawToken(closeQuoteSelected.minOutRaw, effectiveLoanDecimals, effectiveLoanDecimals));
+      if (latestQuote?.inputAmountRaw) {
+        setEscapeWithdrawApy(formatRawToken(latestQuote.inputAmountRaw, 18, 18));
+      }
+      setEscapeDeadlineBlock(String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15));
+      setEscapeDecodeState({
+        status: 'ok',
+        summary: inspected.decoded.summary,
+        dataHash: inspected.decoded.dataHash,
+      });
+      invalidateQuick();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '本地解码平仓报价 calldata 失败';
+      setEscapeDecodeState({ status: 'error', error: msg });
+      setNotice({ tone: 'error', text: msg });
+    }
+  };
+
   const handleGenerateAdvanced = async () => {
     if (busyRef.current) return;
     setAdvError(null);
+    if ((advDraft.action === 'setGuardConfig' || advDraft.action === 'setMarket') && !advGuardSelected) {
+      setAdvError('请先点击「从独立节点载入链上护栏」、「载入服务端快照值」或「使用推荐默认」，并逐项核对全部护栏字段');
+      return;
+    }
     const req = buildFlashLoopOwnerCalldataRequest(advDraft, {
-      currentBorrowShares: rawToString(ps?.borrowShares),
-      marketLltv: vs?.lltv ?? MORPHO_APY_USDC_LLTV_18,
+      currentBorrowShares: effectivePositionExists ? effectivePositionBorrowShares.toString() : rawToString(ps?.borrowShares),
+      marketLltv: effectiveMarketLltv,
+      loanDecimals: effectiveLoanDecimals,
+      adapterAddress: pinnedAdapterAddr,
     });
     if (!req.ok) {
       setAdvError(req.error);
@@ -1072,7 +1556,7 @@ function FlashLoopOwnerConsole({
     const seq = advDraftSeqRef.current;
     setBusySync('adv-gen');
     try {
-      const preview = await fetchCalldata(req.body, true);
+      const preview = await fetchCalldata(req.body, true, { allowZeroRepay: Boolean(advDraft.allowZeroRepay) });
       if (preview && seq === advDraftSeqRef.current && dialog.isAlive()) {
         setAdvPreview(preview);
       }
@@ -1088,12 +1572,22 @@ function FlashLoopOwnerConsole({
   const fundingError = blockerFor({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '1' });
   const recoveryError = blockerFor({ action: 'pause', vaultAddress: vaultAddr });
   const unpauseError = blockerFor({ action: 'unpause', vaultAddress: vaultAddr });
+  const deLoopBlocker = blockerFor({
+    action: 'ownerDeLoop',
+    vaultAddress: vaultAddr,
+    repayShares: '0',
+    withdrawCollateral: '1',
+    minLoanOut: '1',
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: '0x00000000',
+    deadlineBlock: '1',
+  });
   const ownerMatches = Boolean(walletConn && ownerAddr && walletConn.address === ownerAddr.toLowerCase());
   const pendingOwnerMatches = Boolean(walletConn && pendingOwnerAddr && walletConn.address === pendingOwnerAddr.toLowerCase());
   const canSignOwner = Boolean(activeWallet && walletConn && walletConn.isMainnet && ownerAddr && ownerMatches);
   const canSignDeposit = Boolean(activeWallet && walletConn && walletConn.isMainnet && !fundingError);
-  const canSignAccept = Boolean(activeWallet && walletConn && walletConn.isMainnet && (pendingOwnerMatches || Boolean(oc?.stateReadUnauthorized && binding)));
-  const canSignAdvanced = advDraft.action === 'depositUsdc'
+  const canSignAccept = Boolean(activeWallet && walletConn && walletConn.isMainnet && (pendingOwnerMatches || Boolean((oc?.stateReadUnauthorized || offlineEmergency) && binding)));
+  const canSignAdvanced = (advDraft.action === 'depositUsdc' || advDraft.action === 'depositApxUsd')
     ? canSignDeposit
     : advDraft.action === 'acceptOwnership'
       ? canSignAccept
@@ -1101,7 +1595,7 @@ function FlashLoopOwnerConsole({
 
   const ownerBtnTip = recoveryError
     ?? (!activeWallet
-      ? '浏览器未检测到 MetaMask / Rabby 等插件，请点击「Safe JSON」'
+      ? (hasIndependentOnchainCheck ? '浏览器未检测到钱包插件，可使用已通过独立只读 RPC 核验的「Safe JSON」' : '未完成本机独立链上核验，请安装浏览器钱包插件或配置独立只读主网 RPC')
       : !walletConn
         ? '请先点击上方「连接冷钱包」'
         : !walletConn.isMainnet
@@ -1118,12 +1612,23 @@ function FlashLoopOwnerConsole({
     ? latestQuote.selected
     : null;
 
-  const psAllowed = oc?.paraswapAllowed ?? null;
-  const pdAllowed = oc?.pendleAllowed ?? null;
-  const psNextAllowed = psAllowed === false;
-  const pdNextAllowed = pdAllowed === false;
-  const psBtnBlocker = psNextAllowed ? unpauseError : recoveryError;
-  const pdBtnBlocker = pdNextAllowed ? unpauseError : recoveryError;
+  const effectivePositionCollateral = independentSnap ? independentSnap.onchainPosition.collateral : rawToBigInt(ps?.collateral);
+  const effectivePositionBorrowShares = independentSnap ? independentSnap.onchainPosition.borrowShares : rawToBigInt(ps?.borrowShares);
+  const effectivePositionExists = Boolean(independentSnap || ps);
+
+  const serverAdapterAddr = oc?.adapterAddress && isNonZeroEthAddress(oc.adapterAddress) ? oc.adapterAddress : null;
+  const unpinnedServerAdapter = Boolean(serverAdapterAddr && (!pinnedAdapterAddr || !sameFlAddress(serverAdapterAddr, pinnedAdapterAddr)));
+  const psAllowed = independentSnap?.routerAllowed[FLASH_LOOP_CONTRACTS.paraswapV62.toLowerCase()] ?? oc?.paraswapAllowed ?? null;
+  const pdAllowed = independentSnap?.routerAllowed[FLASH_LOOP_CONTRACTS.pendleV4.toLowerCase()] ?? oc?.pendleAllowed ?? null;
+  const curveNgAllowed = independentSnap?.routerAllowed[CURVE_ROUTER_NG_ADDRESS.toLowerCase()] ?? oc?.curveNgAllowed ?? null;
+  const adapterAllowed = pinnedAdapterAddr
+    ? (independentSnap?.routerAllowed[pinnedAdapterAddr.toLowerCase()] ?? (serverAdapterAddr && sameFlAddress(serverAdapterAddr, pinnedAdapterAddr) ? oc?.adapterAllowed ?? null : null))
+    : null;
+  const effectiveBudgetRaw = independentSnap
+    ? independentSnap.onchainRemainingEquityBudget.toString()
+    : (vs?.remainingEquityBudget ?? null);
+  const escapeRouterLabel = resolveKnownEscapeRouterLabel(escapeRouterAddr, pinnedAdapterAddr);
+  const escapeRouterUnknown = !escapeRouterLabel;
 
   return <div className="apyx-stack">
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
@@ -1181,6 +1686,8 @@ function FlashLoopOwnerConsole({
           <div className="apyx-field"><label htmlFor="fl-pin-op">Operator 地址（恢复模式可留空）</label><input id="fl-pin-op" value={pinOperator} onChange={e => setPinOperator(e.target.value)} placeholder="0x…" /></div>
           <div className="apyx-field"><label htmlFor="fl-pin-hash">代码指纹 expectedCodeHash</label><input id="fl-pin-hash" value={pinCodeHash} onChange={e => setPinCodeHash(e.target.value)} placeholder="0x…" /></div>
           <div className="apyx-field apyx-field-span-2"><label htmlFor="fl-pin-market">Morpho Market ID</label><input id="fl-pin-market" value={pinMarketId} onChange={e => setPinMarketId(e.target.value)} placeholder={FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId} /></div>
+          <div className="apyx-field"><label htmlFor="fl-pin-adapter">PoolSwapAdapter 地址（可选，需与指纹成对固定）</label><input id="fl-pin-adapter" value={pinAdapterAddr} onChange={e => setPinAdapterAddr(e.target.value)} placeholder="0x…（未使用请留空）" /></div>
+          <div className="apyx-field"><label htmlFor="fl-pin-adapter-hash">PoolSwapAdapter 代码指纹 adapterCodeHash</label><input id="fl-pin-adapter-hash" value={pinAdapterCodeHash} onChange={e => setPinAdapterCodeHash(e.target.value)} placeholder="0x…（64 位 keccak256）" /></div>
         </div>
         <div className="apyx-btn-row">
           <button type="button" className="button primary" onClick={confirmBinding}>核对并保存本机身份</button>
@@ -1237,11 +1744,13 @@ function FlashLoopOwnerConsole({
       <div className="apyx-toolbar apyx-ready-banner">
         <div className="apyx-ready-title">
           <CheckCircle2 size={16} aria-hidden="true" />
-          <span><strong>金库已就绪：</strong>核验、本金、Gas 与路由均已到位（{shortHex(serverVaultAddr, 8, 6)}）</span>
+          <span><strong>金库已就绪：</strong>核验、{effectiveLoanSymbol} 本金、Gas 与路由均已到位（{shortHex(serverVaultAddr, 8, 6)}）</span>
         </div>
         <div className="apyx-pill-row">
-          <span className={`apyx-pill ${oc?.paraswapAllowed ? 'ok' : 'muted'}`}>ParaSwap {oc?.paraswapAllowed ? '开' : '关'}</span>
-          <span className={`apyx-pill ${oc?.pendleAllowed ? 'ok' : 'muted'}`}>Pendle {oc?.pendleAllowed ? '开' : '关'}</span>
+          <span className={`apyx-pill ${psAllowed ? 'ok' : 'muted'}`}>ParaSwap {psAllowed ? '开' : '关'}</span>
+          <span className={`apyx-pill ${pdAllowed ? 'ok' : 'muted'}`}>Pendle {pdAllowed ? '开' : '关'}</span>
+          <span className={`apyx-pill ${curveNgAllowed ? 'ok' : 'muted'}`}>Curve NG {curveNgAllowed ? '开' : '关'}</span>
+          {pinnedAdapterAddr ? <span className={`apyx-pill ${adapterAllowed ? 'ok' : 'muted'}`}>Adapter {adapterAllowed ? '开' : '关'}</span> : null}
         </div>
       </div>
     ) : (
@@ -1276,7 +1785,7 @@ function FlashLoopOwnerConsole({
         </div>
         <div className="apyx-pill-row apyx-alerts-summary-right">
           <span className={`apyx-pill ${oc?.codeVerified ? 'ok' : 'err'}`}>{oc?.codeVerified ? '指纹已验' : '指纹未验'}</span>
-          <span className="apyx-pill muted">USDC {formatRawToken(rawToString(ps?.loanBalance), 6, 2)}</span>
+          <span className="apyx-pill muted">{effectiveLoanSymbol} {formatRawToken(rawToString(ps?.loanBalance), effectiveLoanDecimals, 2)}</span>
           <span className="apyx-pill muted">Gas {formatRawToken(oc?.operatorEthWei, 18, 4)} ETH</span>
         </div>
       </summary>
@@ -1323,7 +1832,7 @@ function FlashLoopOwnerConsole({
                 type="button"
                 className="apyx-seg-btn"
                 disabled={busy !== null || Boolean(fundingError)}
-                title={fundingError ?? '核验后复制入金地址'}
+                title={fundingError ?? (hasIndependentOnchainCheck ? '核验后复制入金地址' : '未完成本机独立链上核验')}
                 onClick={() => void copyFundingAddress()}
               >
                 <Copy size={12} aria-hidden="true" /> {copiedTag === 'vault' ? '已复制' : '核验并复制地址'}
@@ -1344,6 +1853,7 @@ function FlashLoopOwnerConsole({
                 <button
                   type="button"
                   className="apyx-seg-btn"
+                  disabled={busy !== null}
                   onClick={() => {
                     onClearBinding();
                     setNotice({ tone: 'info', text: '已清除本机核对记录，请在上方重新核对' });
@@ -1366,20 +1876,25 @@ function FlashLoopOwnerConsole({
           <div>
             <dt>金库余额与护栏</dt>
             <dd className="num">
-              {formatRawToken(rawToString(ps?.loanBalance), 6, 2)} USDC · {formatRawToken(rawToString(ps?.collateralBalance), 18, 4)} apyUSD · {formatRawToken(rawToString(oc?.apxBalance), 18, 4)} apxUSD
+              {formatRawToken(rawToString(ps?.loanBalance), effectiveLoanDecimals, 2)} {effectiveLoanSymbol} · {formatRawToken(rawToString(ps?.collateralBalance), 18, 4)} apyUSD{effectiveLoanDecimals === 6 ? ` · ${formatRawToken(rawToString(oc?.apxBalance), 18, 4)} apxUSD` : ''}
               <small className="apyx-cell-sub">
-                {flashLoopGuardSummary(vs, { paraswapAllowed: oc?.paraswapAllowed, pendleAllowed: oc?.pendleAllowed })}
+                {flashLoopGuardSummary(vs, {
+                  paraswapAllowed: psAllowed,
+                  pendleAllowed: pdAllowed,
+                  curveNgAllowed,
+                  ...(pinnedAdapterAddr ? { adapterAllowed } : {}),
+                })}
               </small>
             </dd>
           </div>
         </dl>
 
-        {/* 浏览器钱包连接条 */}
+        {/* 浏览器钱包连接条（无插件时提供独立只读主网 RPC 核验，守 L216） */}
         <div className="apyx-wallet-bar" role="region" aria-label="浏览器冷钱包连接">
           <Wallet size={15} aria-hidden="true" />
           {wallets.length > 0 ? <>
             {wallets.length > 1 ? (
-              <select className="apyx-wallet-select" aria-label="选择浏览器钱包" value={selectedWalletId} onChange={e => setSelectedWalletId(e.target.value)}>
+              <select className="apyx-wallet-select" aria-label="选择浏览器钱包" value={selectedWalletId} disabled={busy !== null} onChange={e => setSelectedWalletId(e.target.value)}>
                 {wallets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
             ) : <strong>{activeWallet?.name}</strong>}
@@ -1398,21 +1913,127 @@ function FlashLoopOwnerConsole({
                 连接冷钱包
               </button>
             )}
+            <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void handleRefreshIndependentSnapshot(false)}>
+              {busy === 'indep-snap' ? '独立读取中…' : '从钱包节点刷新链上状态'}
+            </button>
           </> : (
-            <span className="apyx-ref-foot">未检测到浏览器钱包，所有操作都可导出 Safe JSON。</span>
+            <div className="apyx-stack">
+              <div className="apyx-pill-row">
+                <span className={`apyx-pill ${readOnlyCheck ? 'ok' : 'warn'}`}>
+                  {readOnlyCheck
+                    ? `独立只读 RPC 已核验（${readOnlyCheck.host}）`
+                    : '未完成本机独立链上核验 · 正向入金/启路由/改参/ownerDeLoop 已锁定'}
+                </span>
+                {readOnlyCheck ? <>
+                  <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void handleRefreshIndependentSnapshot(false)}>
+                    {busy === 'indep-snap' ? '刷新中…' : '刷新独立链上状态'}
+                  </button>
+                  <button
+                    type="button"
+                    className="apyx-seg-btn"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setReadOnlyCheck(null);
+                      setIndependentSnap(null);
+                      setExportedPreview(null);
+                      setAdvPreview(null);
+                    }}
+                  >
+                    清除只读核验
+                  </button>
+                </> : null}
+              </div>
+              <p className="apyx-ref-foot">
+                纯 Safe 无浏览器钱包插件时，使用白名单内的 4 个独立主网只读 RPC 完成 <code>eth_getCode</code> + <code>getState()</code> + 仓位核验；如需自定义节点，请连接浏览器钱包插件。未核验前仅开放停机/禁路由/提资离线编码。
+              </p>
+              <div className="apyx-inline-form">
+                <select
+                  aria-label="选择独立只读以太坊主网 RPC 预设"
+                  value={readOnlyRpcUrl}
+                  disabled={busy !== null}
+                  onChange={e => setReadOnlyRpcUrl(e.target.value)}
+                >
+                  {READONLY_MAINNET_RPC_PRESETS.map(preset => (
+                    <option key={preset.url} value={preset.url}>{preset.label}（{new URL(preset.url).host}）</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy !== null || !readOnlyRpcUrl.trim()}
+                  onClick={() => void handleVerifyReadOnlyRpc()}
+                >
+                  <ShieldCheck size={14} aria-hidden="true" /> {busy === 'ro-rpc' ? '核验中…' : '独立链上核验'}
+                </button>
+              </div>
+              <div className="apyx-preset-row">
+                {READONLY_MAINNET_RPC_PRESETS.map(preset => (
+                  <button
+                    key={preset.url}
+                    type="button"
+                    className="apyx-seg-btn"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setReadOnlyRpcUrl(preset.url);
+                      void handleVerifyReadOnlyRpc(preset.url);
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              {readOnlyError ? <p className="apyx-num-err" role="status">{readOnlyError}</p> : null}
+            </div>
           )}
         </div>
 
+        {/* P2-7：后端宕机/异常时提供纯本机应急恢复通道（防 DoS） */}
+        {(offlineEmergency || liveError || forceOfflineRecovery) ? (
+          <Callout tone="warning">
+            <div className="apyx-stack">
+              <span>
+                {offlineEmergency
+                  ? '当前处于纯本机应急恢复模式：后端不可用，冷钱包仍可按本机固定 5 元组身份独立执行禁用路由器、暂停、撤权、提资与 ownerDeLoop 逃生。'
+                  : '检测到后端异常或已启用纯本机应急编码：恢复类操作可绕过后端直接按本机 5 元组独立编码。'}
+              </span>
+              <div className="apyx-btn-row">
+                {!offlineEmergency ? (
+                  <button type="button" className="apyx-seg-btn" onClick={() => setForceOfflineRecovery(prev => !prev)}>
+                    {forceOfflineRecovery ? '关闭纯本机应急绕过' : '启用纯本机应急编码（绕过后端）'}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy !== null || !canSignOwner || Boolean(recoveryError)}
+                  title={ownerBtnTip}
+                  onClick={() => void executeOwnerAction('pause-w', { action: 'pause', vaultAddress: vaultAddr }, 'wallet', { title: '应急暂停循环贷金库 (pause)' })}
+                >
+                  钱包应急暂停 (pause)
+                </button>
+                <button
+                  type="button"
+                  className="apyx-seg-btn"
+                  disabled={busy !== null || Boolean(recoveryError)}
+                  onClick={() => void executeOwnerAction('pause-s', { action: 'pause', vaultAddress: vaultAddr }, 'safe', { title: '应急暂停循环贷金库 (pause)' })}
+                >
+                  导出 pause Safe JSON
+                </button>
+              </div>
+            </div>
+          </Callout>
+        ) : null}
+
         {/* 5 张高频极简冷钱包操作卡 */}
         <div className="apyx-quick-grid">
-          {/* 卡 1：向金库转入 USDC */}
+          {/* 卡 1：向金库转入借出资产本金（USDC 或 apxUSD） */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3><ArrowDownToLine size={14} aria-hidden="true" /> 转入 USDC</h3>
-              <span className="apyx-pill muted">余额 {formatRawToken(rawToString(ps?.loanBalance), 6, 0)}</span>
+              <h3><ArrowDownToLine size={14} aria-hidden="true" /> 转入 {effectiveLoanSymbol}</h3>
+              <span className="apyx-pill muted">余额 {formatRawToken(rawToString(ps?.loanBalance), effectiveLoanDecimals, 2)}</span>
             </div>
             <div className="apyx-field">
-              <label>转入数量（USDC）</label>
+              <label>转入数量（{effectiveLoanSymbol}）</label>
               <input type="text" value={depositAmount} onChange={e => { setDepositAmount(e.target.value); invalidateQuick(); }} placeholder="例如 2000" />
             </div>
             <div className="apyx-btn-row">
@@ -1422,9 +2043,11 @@ function FlashLoopOwnerConsole({
                 disabled={busy !== null || !canSignDeposit}
                 title={fundingError ?? (!canSignDeposit ? '请连接以太坊主网钱包并完成本机身份核对' : undefined)}
                 onClick={() => {
-                  const req = buildFlQuickDepositRequest(vaultAddr, depositAmount);
+                  const req = effectiveLoanDecimals === APYX_DECIMALS.apxUsd
+                    ? buildFlQuickDepositApxRequest(vaultAddr, depositAmount)
+                    : buildFlQuickDepositRequest(vaultAddr, depositAmount);
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('dep-w', req.body, 'wallet', { allowAnySender: true, title: `向金库转入 ${depositAmount.trim()} USDC` });
+                  void executeOwnerAction('dep-w', req.body, 'wallet', { allowAnySender: true, title: `向金库转入 ${depositAmount.trim()} ${effectiveLoanSymbol}` });
                 }}
               >
                 <Send size={13} aria-hidden="true" /> 钱包直签
@@ -1435,9 +2058,11 @@ function FlashLoopOwnerConsole({
                 disabled={busy !== null || Boolean(fundingError)}
                 title={fundingError ?? undefined}
                 onClick={() => {
-                  const req = buildFlQuickDepositRequest(vaultAddr, depositAmount);
+                  const req = effectiveLoanDecimals === APYX_DECIMALS.apxUsd
+                    ? buildFlQuickDepositApxRequest(vaultAddr, depositAmount)
+                    : buildFlQuickDepositRequest(vaultAddr, depositAmount);
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('dep-s', req.body, 'safe', { allowAnySender: true, title: `向金库转入 ${depositAmount.trim()} USDC` });
+                  void executeOwnerAction('dep-s', req.body, 'safe', { allowAnySender: true, title: `向金库转入 ${depositAmount.trim()} ${effectiveLoanSymbol}` });
                 }}
               >
                 <Download size={13} aria-hidden="true" /> Safe JSON
@@ -1482,18 +2107,7 @@ function FlashLoopOwnerConsole({
                 className="button primary"
                 disabled={busy !== null || !canSignOwner || Boolean(recoveryError)}
                 title={ownerBtnTip}
-                onClick={() => {
-                  const req = buildFlQuickWithdrawRequest({
-                    vaultAddress: vaultAddr,
-                    asset: withdrawAsset,
-                    withdrawAll,
-                    amount: withdrawAmount,
-                    to: withdrawTo,
-                    vaultEthWei: oc?.vaultEthWei ?? null,
-                  });
-                  if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('wd-w', req.body, 'wallet', { title: withdrawAll ? `提取金库全部 ${withdrawAsset}` : `提取 ${withdrawAmount.trim()} ${withdrawAsset}` });
-                }}
+                onClick={() => void handleQuickWithdraw('wallet')}
               >
                 <Send size={13} aria-hidden="true" /> 钱包直签
               </button>
@@ -1502,105 +2116,99 @@ function FlashLoopOwnerConsole({
                 className="button secondary"
                 disabled={busy !== null || Boolean(recoveryError)}
                 title={recoveryError ?? undefined}
-                onClick={() => {
-                  const req = buildFlQuickWithdrawRequest({
-                    vaultAddress: vaultAddr,
-                    asset: withdrawAsset,
-                    withdrawAll,
-                    amount: withdrawAmount,
-                    to: withdrawTo,
-                    vaultEthWei: oc?.vaultEthWei ?? null,
-                  });
-                  if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('wd-s', req.body, 'safe', { title: withdrawAll ? `提取金库全部 ${withdrawAsset}` : `提取 ${withdrawAmount.trim()} ${withdrawAsset}` });
-                }}
+                onClick={() => void handleQuickWithdraw('safe')}
               >
                 <Download size={13} aria-hidden="true" /> Safe JSON
               </button>
             </div>
           </div>
 
-          {/* 卡 3：外部路由器白名单开关 setRouter(router, allowed) */}
+          {/* 卡 3：外部路由器白名单独立开关 setRouter(router, allowed)（P2-7：无论后端回显什么状态，始终保留独立禁用按钮） */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
               <h3><Route size={14} aria-hidden="true" /> 路由器白名单</h3>
               <span className="apyx-pill muted">setRouter</span>
             </div>
             <div className="apyx-stack">
-              <div className="apyx-inline-dd">
-                <span>ParaSwap V6.2</span>
-                <span className={`apyx-pill ${psAllowed === true ? 'ok' : 'warn'}`}>
-                  {psAllowed === true ? '白名单已开' : psAllowed === false ? '未启用' : '状态未知'}
-                </span>
-              </div>
-              <div className="apyx-btn-row">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy !== null || !canSignOwner || Boolean(psBtnBlocker)}
-                  title={psBtnBlocker ?? ownerBtnTip}
-                  onClick={() => {
-                    const req = buildFlSetRouterRequest(vaultAddr, FLASH_LOOP_CONTRACTS.paraswapV62, psNextAllowed);
-                    if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                    void executeOwnerAction('rt-ps-w', req.body, 'wallet', { title: `${psNextAllowed ? '启用' : '禁用'} ParaSwap V6.2 路由白名单` });
-                  }}
-                >
-                  <Send size={13} aria-hidden="true" /> 直签{psNextAllowed ? '启用' : '禁用'}
-                </button>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy !== null || Boolean(psBtnBlocker)}
-                  title={psBtnBlocker ?? undefined}
-                  onClick={() => {
-                    const req = buildFlSetRouterRequest(vaultAddr, FLASH_LOOP_CONTRACTS.paraswapV62, psNextAllowed);
-                    if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                    void executeOwnerAction('rt-ps-s', req.body, 'safe', { title: `${psNextAllowed ? '启用' : '禁用'} ParaSwap V6.2 路由白名单` });
-                  }}
-                >
-                  <Download size={13} aria-hidden="true" /> Safe JSON{psNextAllowed ? '（启用）' : '（禁用）'}
-                </button>
-              </div>
-
-              <div className="apyx-inline-dd">
-                <span>Pendle Router V4</span>
-                <span className={`apyx-pill ${pdAllowed === true ? 'ok' : 'warn'}`}>
-                  {pdAllowed === true ? '白名单已开' : pdAllowed === false ? '未启用' : '状态未知'}
-                </span>
-              </div>
-              <div className="apyx-btn-row">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy !== null || !canSignOwner || Boolean(pdBtnBlocker)}
-                  title={pdBtnBlocker ?? ownerBtnTip}
-                  onClick={() => {
-                    const req = buildFlSetRouterRequest(vaultAddr, FLASH_LOOP_CONTRACTS.pendleV4, pdNextAllowed);
-                    if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                    void executeOwnerAction('rt-pd-w', req.body, 'wallet', { title: `${pdNextAllowed ? '启用' : '禁用'} Pendle V4 路由白名单` });
-                  }}
-                >
-                  <Send size={13} aria-hidden="true" /> 直签{pdNextAllowed ? '启用' : '禁用'}
-                </button>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy !== null || Boolean(pdBtnBlocker)}
-                  title={pdBtnBlocker ?? undefined}
-                  onClick={() => {
-                    const req = buildFlSetRouterRequest(vaultAddr, FLASH_LOOP_CONTRACTS.pendleV4, pdNextAllowed);
-                    if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                    void executeOwnerAction('rt-pd-s', req.body, 'safe', { title: `${pdNextAllowed ? '启用' : '禁用'} Pendle V4 路由白名单` });
-                  }}
-                >
-                  <Download size={13} aria-hidden="true" /> Safe JSON{pdNextAllowed ? '（启用）' : '（禁用）'}
-                </button>
-              </div>
+              {unpinnedServerAdapter && serverAdapterAddr ? (
+                <Callout tone="warning">
+                  安全拦截：后端回报了未在本机固定代码指纹的 Adapter 地址（<code>{shortHex(serverAdapterAddr, 10, 6)}</code>），已禁止自动标为 PoolSwapAdapter 开放一键启用；如需使用请在「重设本机核对」中成对固定 <code>adapterAddress</code> 与 <code>adapterCodeHash</code>。
+                </Callout>
+              ) : null}
+              {([
+                { id: 'ps', label: 'ParaSwap V6.2', addr: FLASH_LOOP_CONTRACTS.paraswapV62, allowed: psAllowed },
+                { id: 'pd', label: 'Pendle Router V4', addr: FLASH_LOOP_CONTRACTS.pendleV4, allowed: pdAllowed },
+                { id: 'cg', label: 'Curve Router NG', addr: CURVE_ROUTER_NG_ADDRESS, allowed: curveNgAllowed },
+                ...(pinnedAdapterAddr ? [{ id: 'ad', label: `PoolSwapAdapter（${shortHex(pinnedAdapterAddr, 6, 4)}）`, addr: pinnedAdapterAddr, allowed: adapterAllowed }] : []),
+              ]).map(item => (
+                <div key={item.id} className="apyx-stack">
+                  <div className="apyx-inline-dd">
+                    <span>{item.label}</span>
+                    <span className={`apyx-pill ${item.allowed === true ? 'ok' : 'warn'}`}>
+                      {item.allowed === true ? '白名单已开' : item.allowed === false ? '未启用' : '状态未知'}
+                    </span>
+                  </div>
+                  <div className="apyx-btn-row">
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy !== null || !canSignOwner || Boolean(recoveryError)}
+                      title={ownerBtnTip}
+                      onClick={() => {
+                        const req = buildFlSetRouterRequest(vaultAddr, item.addr, false);
+                        if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                        void executeOwnerAction(`rt-${item.id}-dis-w`, req.body, 'wallet', { title: `熔断禁用 ${item.label} 路由白名单` });
+                      }}
+                    >
+                      <Send size={13} aria-hidden="true" /> 禁用（熔断）
+                    </button>
+                    <button
+                      type="button"
+                      className="apyx-seg-btn"
+                      disabled={busy !== null || Boolean(recoveryError)}
+                      title={recoveryError ?? undefined}
+                      onClick={() => {
+                        const req = buildFlSetRouterRequest(vaultAddr, item.addr, false);
+                        if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                        void executeOwnerAction(`rt-${item.id}-dis-s`, req.body, 'safe', { title: `熔断禁用 ${item.label} 路由白名单` });
+                      }}
+                    >
+                      Safe 禁用
+                    </button>
+                    <button
+                      type="button"
+                      className="apyx-seg-btn"
+                      disabled={busy !== null || !canSignOwner || Boolean(unpauseError)}
+                      title={unpauseError ?? ownerBtnTip}
+                      onClick={() => {
+                        const req = buildFlSetRouterRequest(vaultAddr, item.addr, true);
+                        if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                        void executeOwnerAction(`rt-${item.id}-en-w`, req.body, 'wallet', { title: `启用 ${item.label} 路由白名单` });
+                      }}
+                    >
+                      直签启用
+                    </button>
+                    <button
+                      type="button"
+                      className="apyx-seg-btn"
+                      disabled={busy !== null || Boolean(unpauseError)}
+                      title={unpauseError ?? undefined}
+                      onClick={() => {
+                        const req = buildFlSetRouterRequest(vaultAddr, item.addr, true);
+                        if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                        void executeOwnerAction(`rt-${item.id}-en-s`, req.body, 'safe', { title: `启用 ${item.label} 路由白名单` });
+                      }}
+                    >
+                      Safe 启用
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
-            <p className="apyx-ref-foot">金库只能调用白名单内的路由器；状态未知或 Operator 被撤权时仍可一键禁用。</p>
+            <p className="apyx-ref-foot">金库只能调用白名单内的路由器；禁用按钮始终常驻，状态未知或后端异常时仍可一键禁用。</p>
           </div>
 
-          {/* 卡 4：冷钱包危机逃生 ownerDeLoop */}
+          {/* 卡 4：冷钱包危机逃生 ownerDeLoop（P0-1：禁止盲签、本地白名单解码、eth_call 预演、禁 0 下限） */}
           <div className="apyx-subcard apyx-danger-zone">
             <div className="apyx-subcard-head">
               <h3><ShieldAlert size={14} aria-hidden="true" /> 危机逃生 ownerDeLoop</h3>
@@ -1608,12 +2216,12 @@ function FlashLoopOwnerConsole({
                 <button
                   type="button"
                   className="apyx-seg-btn"
-                  disabled={!ps || (rawToBigInt(ps.collateral) <= 0n && rawToBigInt(ps.borrowShares) <= 0n)}
-                  title={!ps ? '尚未读到链上金库仓位，请刷新状态后重试' : (rawToBigInt(ps.collateral) <= 0n && rawToBigInt(ps.borrowShares) <= 0n ? '当前金库链上无抵押且无借债（空仓）' : undefined)}
+                  disabled={!effectivePositionExists || (effectivePositionCollateral <= 0n && effectivePositionBorrowShares <= 0n)}
+                  title={!effectivePositionExists ? '尚未读到链上金库仓位，请刷新状态或点击上方从独立节点读取' : (effectivePositionCollateral <= 0n && effectivePositionBorrowShares <= 0n ? '当前金库链上无抵押且无借债（空仓）' : undefined)}
                   onClick={() => {
-                    if (!ps || (rawToBigInt(ps.collateral) <= 0n && rawToBigInt(ps.borrowShares) <= 0n)) return;
-                    setEscapeRepayShares(rawToString(ps.borrowShares) ?? '0');
-                    setEscapeWithdrawApy(formatRawToken(rawToString(ps.collateral), 18, 18));
+                    if (!effectivePositionExists || (effectivePositionCollateral <= 0n && effectivePositionBorrowShares <= 0n)) return;
+                    setEscapeRepayShares(effectivePositionBorrowShares.toString());
+                    setEscapeWithdrawApy(formatRawToken(effectivePositionCollateral.toString(), 18, 18));
                     setEscapeDeadlineBlock(String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15));
                     invalidateQuick();
                   }}
@@ -1624,35 +2232,33 @@ function FlashLoopOwnerConsole({
                   <button
                     type="button"
                     className="apyx-seg-btn"
-                    onClick={() => {
-                      const canonicalRouter = sameFlAddress(closeQuoteSelected.routerAddress, FLASH_LOOP_CONTRACTS.pendleV4)
-                        ? FLASH_LOOP_CONTRACTS.pendleV4
-                        : sameFlAddress(closeQuoteSelected.routerAddress, FLASH_LOOP_CONTRACTS.paraswapV62)
-                          ? FLASH_LOOP_CONTRACTS.paraswapV62
-                          : closeQuoteSelected.routerAddress!;
-                      setEscapeRouterAddr(canonicalRouter);
-                      setEscapeRouterData(closeQuoteSelected.routerData);
-                      setEscapeMinUsdc(formatRawToken(closeQuoteSelected.minOutRaw, 6, 6));
-                      if (latestQuote?.inputAmountRaw) {
-                        setEscapeWithdrawApy(formatRawToken(latestQuote.inputAmountRaw, 18, 18));
-                      }
-                      setEscapeDeadlineBlock(String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15));
-                      invalidateQuick();
-                    }}
+                    onClick={() => void handleImportCloseQuote()}
                   >
-                    带入最新平仓报价
+                    核验并带入最新平仓报价
                   </button>
                 ) : null}
               </div>
             </div>
+            {escapeRouterUnknown ? (
+              <Callout tone="error">
+                高危拒载：当前路由地址 <code>{escapeRouterAddr}</code> 不在浏览器本地白名单解码清单内，已禁止签发 ownerDeLoop！
+              </Callout>
+            ) : null}
+            {escapeDecodeState.status === 'error' && escapeDecodeState.error ? (
+              <Callout tone="error">{escapeDecodeState.error}</Callout>
+            ) : escapeDecodeState.status === 'ok' && escapeDecodeState.summary ? (
+              <Callout tone="info">
+                <strong>本地白名单解码已通过：</strong>{escapeDecodeState.summary} · keccak256 {shortHex(escapeDecodeState.dataHash, 10, 6)}
+              </Callout>
+            ) : null}
             <div className="apyx-fl-inline-2">
               <div className="apyx-field">
                 <label>撤出抵押 apyUSD</label>
                 <input type="text" value={escapeWithdrawApy} onChange={e => { setEscapeWithdrawApy(e.target.value); invalidateQuick(); }} placeholder="例 1000" />
               </div>
               <div className="apyx-field">
-                <label>最低收回 USDC</label>
-                <input type="text" value={escapeMinUsdc} onChange={e => { setEscapeMinUsdc(e.target.value); invalidateQuick(); }} placeholder="0" />
+                <label>最低收回 {effectiveLoanSymbol}（严格 &gt; 0，防三明治掏空）</label>
+                <input type="text" value={escapeMinUsdc} onChange={e => { setEscapeMinUsdc(e.target.value); invalidateQuick(); }} placeholder={`须严格大于 0（${effectiveLoanSymbol}）`} />
               </div>
             </div>
             <div className="apyx-fl-inline-2">
@@ -1668,23 +2274,46 @@ function FlashLoopOwnerConsole({
             <div className="apyx-fl-inline-2">
               <div className="apyx-field">
                 <label>白名单路由器</label>
-                <select value={escapeRouterAddr} onChange={e => { setEscapeRouterAddr(e.target.value); invalidateQuick(); }}>
+                <select
+                  value={escapeRouterAddr}
+                  onChange={e => {
+                    setEscapeRouterAddr(e.target.value);
+                    setEscapeDecodeState({ status: 'idle' });
+                    invalidateQuick();
+                  }}
+                >
+                  {escapeRouterUnknown ? (
+                    <option value={escapeRouterAddr}>⚠️ 未知路由器（拒载）：{shortHex(escapeRouterAddr, 8, 6)}</option>
+                  ) : null}
                   <option value={FLASH_LOOP_CONTRACTS.pendleV4}>Pendle Router V4（{pdAllowed === true ? '白名单开' : pdAllowed === false ? '未启用' : '状态未知'}）</option>
                   <option value={FLASH_LOOP_CONTRACTS.paraswapV62}>ParaSwap V6.2（{psAllowed === true ? '白名单开' : psAllowed === false ? '未启用' : '状态未知'}）</option>
+                  <option value={CURVE_ROUTER_NG_ADDRESS}>Curve Router NG（{curveNgAllowed === true ? '白名单开' : curveNgAllowed === false ? '未启用' : '状态未知'}）</option>
+                  {pinnedAdapterAddr ? (
+                    <option value={pinnedAdapterAddr}>PoolSwapAdapter（{adapterAllowed === true ? '白名单开' : adapterAllowed === false ? '未启用' : '状态未知'}）</option>
+                  ) : null}
                 </select>
               </div>
               <div className="apyx-field">
-                <label>routerData（0x…，至少 4 字节）</label>
-                <input type="text" value={escapeRouterData} onChange={e => { setEscapeRouterData(e.target.value); invalidateQuick(); }} placeholder="0x…（可在下方平仓比价后带入）" />
+                <label>routerData（须通过本地白名单解码与收款人核验）</label>
+                <input
+                  type="text"
+                  value={escapeRouterData}
+                  onChange={e => {
+                    setEscapeRouterData(e.target.value);
+                    setEscapeDecodeState({ status: 'idle' });
+                    invalidateQuick();
+                  }}
+                  placeholder="0x…（可在下方平仓比价后核验带入）"
+                />
               </div>
             </div>
-            <p className="apyx-ref-foot">会绕过暂停（paused）和最低卖价护栏，只受最低收回 USDC 与路由器白名单约束；用于极端脱锚或金库锁定时由冷钱包直接解杠杆。</p>
+            <p className="apyx-ref-foot">会绕过暂停（paused）和最低卖价护栏，只受最低收回 {effectiveLoanSymbol} 与路由器白名单约束；签发前会在本地解码校验收款人并经独立节点预演。</p>
             <div className="apyx-btn-row">
               <button
                 type="button"
                 className="button primary"
-                disabled={busy !== null || !canSignOwner || Boolean(recoveryError)}
-                title={ownerBtnTip}
+                disabled={busy !== null || !canSignOwner || Boolean(deLoopBlocker) || escapeRouterUnknown}
+                title={escapeRouterUnknown ? '未知路由器地址已拒载' : (deLoopBlocker ?? ownerBtnTip)}
                 onClick={() => {
                   const req = buildFlOwnerDeLoopRequest({
                     vaultAddress: vaultAddr,
@@ -1694,20 +2323,23 @@ function FlashLoopOwnerConsole({
                     router: escapeRouterAddr,
                     routerData: escapeRouterData,
                     deadlineBlock: escapeDeadlineBlock,
-                    currentBorrowShares: rawToString(ps?.borrowShares),
+                    currentBorrowShares: effectivePositionExists ? effectivePositionBorrowShares.toString() : null,
                     allowZeroRepay: false,
+                    adapterAddress: pinnedAdapterAddr,
+                    loanDecimals: effectiveLoanDecimals,
+                    loanSymbol: effectiveLoanSymbol,
                   });
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
                   void executeOwnerAction('esc-w', req.body, 'wallet', { title: '冷钱包危机逃生 ownerDeLoop' });
                 }}
               >
-                <Send size={13} aria-hidden="true" /> 钱包直签
+                <Send size={13} aria-hidden="true" /> 预演并钱包直签
               </button>
               <button
                 type="button"
                 className="button secondary"
-                disabled={busy !== null || Boolean(recoveryError)}
-                title={recoveryError ?? undefined}
+                disabled={busy !== null || Boolean(deLoopBlocker) || escapeRouterUnknown}
+                title={escapeRouterUnknown ? '未知路由器地址已拒载' : (deLoopBlocker ?? undefined)}
                 onClick={() => {
                   const req = buildFlOwnerDeLoopRequest({
                     vaultAddress: vaultAddr,
@@ -1717,43 +2349,59 @@ function FlashLoopOwnerConsole({
                     router: escapeRouterAddr,
                     routerData: escapeRouterData,
                     deadlineBlock: escapeDeadlineBlock,
-                    currentBorrowShares: rawToString(ps?.borrowShares),
+                    currentBorrowShares: effectivePositionExists ? effectivePositionBorrowShares.toString() : null,
                     allowZeroRepay: false,
+                    adapterAddress: pinnedAdapterAddr,
+                    loanDecimals: effectiveLoanDecimals,
+                    loanSymbol: effectiveLoanSymbol,
                   });
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
                   void executeOwnerAction('esc-s', req.body, 'safe', { title: '冷钱包危机逃生 ownerDeLoop' });
                 }}
               >
-                <Download size={13} aria-hidden="true" /> Safe JSON
+                <Download size={13} aria-hidden="true" /> 预演并导出 Safe JSON
               </button>
             </div>
           </div>
 
-          {/* 卡 5：提取 Morpho 抵押 apyUSD（外部协议解锁两步引导） */}
+          {/* 卡 5：提取 Morpho 抵押 apyUSD（支持 v2 type(uint256).max 实时全额防 1 wei 抢跑） */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
               <h3><Lock size={14} aria-hidden="true" /> 提取抵押 apyUSD</h3>
               <span className="apyx-pill info">ownerWithdrawCollateral</span>
             </div>
-            <div className="apyx-field">
-              <div className="apyx-label-row">
-                <label>提取数量（apyUSD）</label>
-                <button
-                  type="button"
-                  className="apyx-seg-btn"
-                  disabled={!ps || rawToBigInt(ps.collateral) <= 0n}
-                  title={!ps ? '尚未读到金库链上抵押' : rawToBigInt(ps.collateral) <= 0n ? '当前无 Morpho 抵押品' : undefined}
-                  onClick={() => {
-                    if (!ps) return;
-                    setColWithdrawApy(formatRawToken(rawToString(ps.collateral), 18, 18));
-                    invalidateQuick();
-                  }}
-                >
-                  全部抵押
-                </button>
+            <label className="apyx-check">
+              <input
+                type="checkbox"
+                checked={colWithdrawAllMax}
+                onChange={e => {
+                  setColWithdrawAllMax(e.target.checked);
+                  invalidateQuick();
+                }}
+              />
+              <span>提取全部实时抵押（type(uint256).max，防 1 wei 抢跑）</span>
+            </label>
+            {!colWithdrawAllMax ? (
+              <div className="apyx-field">
+                <div className="apyx-label-row">
+                  <label>提取数量（apyUSD）</label>
+                  <button
+                    type="button"
+                    className="apyx-seg-btn"
+                    disabled={!effectivePositionExists || effectivePositionCollateral <= 0n}
+                    title={!effectivePositionExists ? '尚未读到金库链上抵押' : effectivePositionCollateral <= 0n ? '当前无 Morpho 抵押品' : undefined}
+                    onClick={() => {
+                      if (!effectivePositionExists) return;
+                      setColWithdrawApy(formatRawToken(effectivePositionCollateral.toString(), 18, 18));
+                      invalidateQuick();
+                    }}
+                  >
+                    全部抵押
+                  </button>
+                </div>
+                <input type="text" value={colWithdrawApy} onChange={e => { setColWithdrawApy(e.target.value); invalidateQuick(); }} placeholder="例 500（有债时须保持健康因子）" />
               </div>
-              <input type="text" value={colWithdrawApy} onChange={e => { setColWithdrawApy(e.target.value); invalidateQuick(); }} placeholder="例 500（有债时须保持健康因子）" />
-            </div>
+            ) : null}
             <div className="apyx-field">
               <label>接收冷钱包地址</label>
               <input type="text" value={colWithdrawTo} onChange={e => { setColWithdrawTo(e.target.value); invalidateQuick(); }} placeholder="0x…" />
@@ -1768,9 +2416,11 @@ function FlashLoopOwnerConsole({
                 disabled={busy !== null || !canSignOwner || Boolean(recoveryError)}
                 title={ownerBtnTip}
                 onClick={() => {
-                  const req = buildFlOwnerWithdrawCollateralRequest(vaultAddr, colWithdrawApy, colWithdrawTo);
+                  const req = buildFlOwnerWithdrawCollateralRequest(vaultAddr, colWithdrawApy, colWithdrawTo, colWithdrawAllMax);
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('col-w', req.body, 'wallet', { title: `提取 ${colWithdrawApy.trim()} apyUSD 抵押品` });
+                  void executeOwnerAction('col-w', req.body, 'wallet', {
+                    title: colWithdrawAllMax ? '提取全部实时 apyUSD 抵押品 (MAX)' : `提取 ${colWithdrawApy.trim()} apyUSD 抵押品`,
+                  });
                 }}
               >
                 <Send size={13} aria-hidden="true" /> 钱包直签
@@ -1781,13 +2431,103 @@ function FlashLoopOwnerConsole({
                 disabled={busy !== null || Boolean(recoveryError)}
                 title={recoveryError ?? undefined}
                 onClick={() => {
-                  const req = buildFlOwnerWithdrawCollateralRequest(vaultAddr, colWithdrawApy, colWithdrawTo);
+                  const req = buildFlOwnerWithdrawCollateralRequest(vaultAddr, colWithdrawApy, colWithdrawTo, colWithdrawAllMax);
                   if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
-                  void executeOwnerAction('col-s', req.body, 'safe', { title: `提取 ${colWithdrawApy.trim()} apyUSD 抵押品` });
+                  void executeOwnerAction('col-s', req.body, 'safe', {
+                    title: colWithdrawAllMax ? '提取全部实时 apyUSD 抵押品 (MAX)' : `提取 ${colWithdrawApy.trim()} apyUSD 抵押品`,
+                  });
                 }}
               >
                 <Download size={13} aria-hidden="true" /> Safe JSON
               </button>
+            </div>
+          </div>
+
+          {/* 卡 6：v2 累计本金预算管理（remainingEquityBudget：累充 / CAS 更新 / 一键清零停开新仓） */}
+          <div className="apyx-subcard">
+            <div className="apyx-subcard-head">
+              <h3><ShieldCheck size={14} aria-hidden="true" /> 累计本金预算（v2 零单块抽空边界）</h3>
+              <span className="apyx-pill muted">
+                剩余 {effectiveBudgetRaw !== null ? `${formatRawToken(effectiveBudgetRaw, effectiveLoanDecimals, 2)} ${effectiveLoanSymbol}` : '—'}
+              </span>
+            </div>
+            <div className="apyx-field">
+              <label>累充额度 delta（{effectiveLoanSymbol}，调用 addEquityBudget）</label>
+              <input type="text" value={budgetAddDelta} onChange={e => { setBudgetAddDelta(e.target.value); invalidateQuick(); }} placeholder="例如 2000" />
+            </div>
+            <div className="apyx-btn-row">
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy !== null || !canSignOwner || Boolean(unpauseError)}
+                title={unpauseError ?? ownerBtnTip}
+                onClick={() => {
+                  const req = buildFlAddEquityBudgetRequest(vaultAddr, budgetAddDelta, effectiveLoanDecimals);
+                  if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                  void executeOwnerAction('bdg-add-w', req.body, 'wallet', { title: `累充本金预算 +${budgetAddDelta.trim()} ${effectiveLoanSymbol}` });
+                }}
+              >
+                <Send size={13} aria-hidden="true" /> 直签累充
+              </button>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={busy !== null || Boolean(unpauseError)}
+                title={unpauseError ?? undefined}
+                onClick={() => {
+                  const req = buildFlAddEquityBudgetRequest(vaultAddr, budgetAddDelta, effectiveLoanDecimals);
+                  if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                  void executeOwnerAction('bdg-add-s', req.body, 'safe', { title: `累充本金预算 +${budgetAddDelta.trim()} ${effectiveLoanSymbol}` });
+                }}
+              >
+                <Download size={13} aria-hidden="true" /> Safe 累充
+              </button>
+            </div>
+            <div className="apyx-field">
+              <label>按 CAS 重设预算新值（{effectiveLoanSymbol}，填 0 则立即停开新仓）</label>
+              <input type="text" value={budgetNewTarget} onChange={e => { setBudgetNewTarget(e.target.value); invalidateQuick(); }} placeholder="0 表示立即清零停开新仓" />
+            </div>
+            <div className="apyx-btn-row">
+              {(() => {
+                const isPositiveBudgetSet = Boolean(budgetNewTarget.trim() && budgetNewTarget.trim() !== '0');
+                const setBudgetBlocker = isPositiveBudgetSet ? unpauseError : recoveryError;
+                return <>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy !== null || !canSignOwner || Boolean(setBudgetBlocker)}
+                    title={setBudgetBlocker ?? ownerBtnTip}
+                    onClick={() => {
+                      const target = budgetNewTarget.trim() || '0';
+                      const expHuman = effectiveBudgetRaw !== null ? formatRawToken(effectiveBudgetRaw, effectiveLoanDecimals, effectiveLoanDecimals) : '0';
+                      const req = buildFlSetRemainingEquityBudgetRequest(vaultAddr, target === '0' ? '0' : expHuman, target, effectiveLoanDecimals);
+                      if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                      void executeOwnerAction('bdg-set-w', req.body, 'wallet', {
+                        title: target === '0' ? '一键清零本金预算（停开新仓）' : `CAS 设定本金预算为 ${target} ${effectiveLoanSymbol}`,
+                      });
+                    }}
+                  >
+                    <Send size={13} aria-hidden="true" /> {isPositiveBudgetSet ? '直签 CAS 设定' : '一键清零停开仓'}
+                  </button>
+                  <button
+                    type="button"
+                    className="apyx-seg-btn"
+                    disabled={busy !== null || Boolean(setBudgetBlocker)}
+                    title={setBudgetBlocker ?? undefined}
+                    onClick={() => {
+                      const target = budgetNewTarget.trim() || '0';
+                      const expHuman = effectiveBudgetRaw !== null ? formatRawToken(effectiveBudgetRaw, effectiveLoanDecimals, effectiveLoanDecimals) : '0';
+                      const req = buildFlSetRemainingEquityBudgetRequest(vaultAddr, target === '0' ? '0' : expHuman, target, effectiveLoanDecimals);
+                      if (!req.ok) { setNotice({ tone: 'error', text: req.error }); return; }
+                      void executeOwnerAction('bdg-set-s', req.body, 'safe', {
+                        title: target === '0' ? '一键清零本金预算（停开新仓）' : `CAS 设定本金预算为 ${target} ${effectiveLoanSymbol}`,
+                      });
+                    }}
+                  >
+                    Safe 导出
+                  </button>
+                </>;
+              })()}
             </div>
           </div>
         </div>
@@ -1833,14 +2573,29 @@ function FlashLoopOwnerConsole({
                 <button type="button" className="apyx-seg-btn" onClick={() => setExportedPreview(null)}>关闭</button>
               </div>
             </div>
+            {exportedPreview?.unverifiedOffline ? (
+              <Callout tone="warning">
+                ⚠️ 未完成本机独立链上核验：当前既无浏览器钱包插件也未通过独立只读 RPC 复核，此载荷仅按本机固定 5 元组离线编码，请在 Safe 签署前独立核对链上合约。
+              </Callout>
+            ) : null}
+            {exportedPreview?.intent.action === 'ownerDeLoop' && exportedPreview.deLoopSimulation ? (
+              <Callout tone="info">
+                <div className="apyx-stack">
+                  <strong>ownerDeLoop 独立节点预演与解码摘要：</strong>
+                  {formatDeLoopSimulationLines(exportedPreview.intent, exportedPreview.onchainPosition, exportedPreview.deLoopSimulation, effectiveLoanDecimals, effectiveLoanSymbol, pinnedAdapterAddr).map((line, i) => (
+                    <span key={i} className="apyx-mono-sub">{line}</span>
+                  ))}
+                </div>
+              </Callout>
+            ) : null}
             {exportedCall.warnings.length > 0 ? <Callout tone="warning">{exportedCall.warnings.join('；')}</Callout> : null}
             <pre className="apyx-code-block">{formatFlashLoopCalldataJson(exportedCall)}</pre>
           </div>
         ) : null}
 
-        {/* 折叠：完整 17 项底层 Owner Calldata 工具 + RPC 节点与解绑管理 */}
+        {/* 折叠：完整 20 项底层 Owner Calldata 工具 + RPC 节点与解绑管理 */}
         <details className="apyx-details">
-          <summary><ChevronDown size={14} aria-hidden="true" /> <span><Terminal size={13} aria-hidden="true" /> 高级 Owner 工具（17 项）</span></summary>
+          <summary><ChevronDown size={14} aria-hidden="true" /> <span><Terminal size={13} aria-hidden="true" /> 高级 Owner 工具（20 项）</span></summary>
           <div className="apyx-details-body">
             <div className="apyx-form-grid">
               <div className="apyx-field apyx-field-span-2">
@@ -1864,6 +2619,31 @@ function FlashLoopOwnerConsole({
                 </div>
               ) : null}
 
+              {advDraft.action === 'depositApxUsd' ? (
+                <div className="apyx-field">
+                  <label>转入 apxUSD 数量</label>
+                  <input type="text" value={advDraft.depositApxAmount ?? ''} onChange={e => updateAdvDraft({ depositApxAmount: e.target.value })} />
+                </div>
+              ) : null}
+
+              {advDraft.action === 'setRemainingEquityBudget' ? <>
+                <div className="apyx-field">
+                  <label>预期当前预算 expectedBudget（{effectiveLoanSymbol}，设 0 时忽略）</label>
+                  <input type="text" value={advDraft.expectedEquityBudget ?? '0'} onChange={e => updateAdvDraft({ expectedEquityBudget: e.target.value })} />
+                </div>
+                <div className="apyx-field">
+                  <label>新预算 newBudget（{effectiveLoanSymbol}，填 0 立即停开仓）</label>
+                  <input type="text" value={advDraft.newEquityBudget ?? ''} onChange={e => updateAdvDraft({ newEquityBudget: e.target.value })} placeholder="0" />
+                </div>
+              </> : null}
+
+              {advDraft.action === 'addEquityBudget' ? (
+                <div className="apyx-field">
+                  <label>累充本金预算 delta（{effectiveLoanSymbol}）</label>
+                  <input type="text" value={advDraft.addEquityBudgetDelta ?? ''} onChange={e => updateAdvDraft({ addEquityBudgetDelta: e.target.value })} />
+                </div>
+              ) : null}
+
               {advDraft.action === 'setRouter' ? <>
                 <div className="apyx-field">
                   <label>路由器合约地址</label>
@@ -1879,13 +2659,13 @@ function FlashLoopOwnerConsole({
                 <div className="apyx-field">
                   <label>还款口径</label>
                   <select value={advDraft.repayBy} onChange={e => updateAdvDraft({ repayBy: e.target.value as 'assets' | 'shares' })}>
-                    <option value="assets">按 USDC 金额</option>
+                    <option value="assets">按 {effectiveLoanSymbol} 金额</option>
                     <option value="shares">按 borrowShares 份额</option>
                   </select>
                 </div>
                 {advDraft.repayBy === 'assets' ? (
                   <div className="apyx-field">
-                    <label>直接还款 USDC 数量</label>
+                    <label>直接还款 {effectiveLoanSymbol} 数量</label>
                     <input type="text" value={advDraft.repayAssetsUsdc} onChange={e => updateAdvDraft({ repayAssetsUsdc: e.target.value })} />
                   </div>
                 ) : (
@@ -1897,10 +2677,20 @@ function FlashLoopOwnerConsole({
               </> : null}
 
               {advDraft.action === 'ownerWithdrawCollateral' ? <>
-                <div className="apyx-field">
-                  <label>提取抵押 apyUSD 数量</label>
-                  <input type="text" value={advDraft.withdrawCollateralApy} onChange={e => updateAdvDraft({ withdrawCollateralApy: e.target.value })} />
-                </div>
+                <label className="apyx-check apyx-field-span-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(advDraft.withdrawAllCollateral)}
+                    onChange={e => updateAdvDraft({ withdrawAllCollateral: e.target.checked })}
+                  />
+                  <span>提取全部实时抵押（type(uint256).max，防 1 wei 抢跑）</span>
+                </label>
+                {!advDraft.withdrawAllCollateral ? (
+                  <div className="apyx-field">
+                    <label>提取抵押 apyUSD 数量</label>
+                    <input type="text" value={advDraft.withdrawCollateralApy} onChange={e => updateAdvDraft({ withdrawCollateralApy: e.target.value })} />
+                  </div>
+                ) : null}
                 <div className="apyx-field">
                   <label>接收地址 to</label>
                   <input type="text" value={advDraft.to} onChange={e => updateAdvDraft({ to: e.target.value })} />
@@ -1914,12 +2704,12 @@ function FlashLoopOwnerConsole({
                     <button
                       type="button"
                       className="apyx-seg-btn"
-                      disabled={!ps || (rawToBigInt(ps.collateral) <= 0n && rawToBigInt(ps.borrowShares) <= 0n)}
+                      disabled={!effectivePositionExists || (effectivePositionCollateral <= 0n && effectivePositionBorrowShares <= 0n)}
                       onClick={() => {
-                        if (!ps) return;
+                        if (!effectivePositionExists) return;
                         updateAdvDraft({
-                          repayShares: rawToString(ps.borrowShares) ?? '0',
-                          withdrawCollateralApy: formatRawToken(rawToString(ps.collateral), 18, 18),
+                          repayShares: effectivePositionBorrowShares.toString(),
+                          withdrawCollateralApy: formatRawToken(effectivePositionCollateral.toString(), 18, 18),
                           deadlineBlock: String((oc?.blockNumber ?? state.lastBlockNumber ?? 25_000_000) + 15),
                           allowZeroRepay: false,
                         });
@@ -1935,7 +2725,7 @@ function FlashLoopOwnerConsole({
                   <input type="text" value={advDraft.withdrawCollateralApy} onChange={e => updateAdvDraft({ withdrawCollateralApy: e.target.value })} />
                 </div>
                 <div className="apyx-field">
-                  <label>最低收回 USDC</label>
+                  <label>最低收回 {effectiveLoanSymbol}（严格 &gt; 0）</label>
                   <input type="text" value={advDraft.minUsdcOut} onChange={e => updateAdvDraft({ minUsdcOut: e.target.value })} />
                 </div>
                 <div className="apyx-field">
@@ -2008,13 +2798,59 @@ function FlashLoopOwnerConsole({
             </div>
 
             {(advDraft.action === 'setGuardConfig' || advDraft.action === 'setMarket') ? (
-              <GuardFieldsGrid
-                guard={advDraft.guard}
-                onChange={patch => {
-                  advGuardDirtyRef.current = true;
-                  updateAdvDraft(prev => ({ ...prev, guard: { ...prev.guard, ...patch } }));
-                }}
-              />
+              <div className="apyx-subcard">
+                <div className="apyx-subcard-head">
+                  <h3>链上静态护栏参数（严禁后端静默回填）</h3>
+                  <div className="apyx-btn-row">
+                    {hasIndependentOnchainCheck ? (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy !== null}
+                        onClick={() => void handleRefreshIndependentSnapshot(true)}
+                      >
+                        {busy === 'load-guard' ? '读取中…' : '从独立节点载入链上护栏'}
+                      </button>
+                    ) : null}
+                    {vs ? (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          setAdvGuardSelected(true);
+                          updateAdvDraft(prev => ({ ...prev, guard: guardDraftFromFlashLoopSerialized(vs, effectiveLoanDecimals) }));
+                        }}
+                      >
+                        载入服务端快照值（请逐项核对）
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setAdvGuardSelected(true);
+                        updateAdvDraft(prev => ({ ...prev, guard: { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT } }));
+                      }}
+                    >
+                      使用推荐默认
+                    </button>
+                  </div>
+                </div>
+                {!advGuardSelected ? (
+                  <Callout tone="info">
+                    请先显式载入链上护栏、选择推荐默认，或手动编辑下方全部护栏参数后再生成载荷（后端轮询绝不静默覆盖你的输入）。
+                  </Callout>
+                ) : null}
+                <GuardFieldsGrid
+                  guard={advDraft.guard}
+                  onChange={patch => {
+                    setAdvGuardSelected(true);
+                    updateAdvDraft(prev => ({ ...prev, guard: { ...prev.guard, ...patch } }));
+                  }}
+                />
+              </div>
             ) : null}
 
             {advError ? <Callout tone="error">{advError}</Callout> : null}
@@ -2031,13 +2867,16 @@ function FlashLoopOwnerConsole({
                   title={!canSignAdvanced ? (ownerBtnTip ?? '不满足安全签名条件') : undefined}
                   onClick={() => {
                     const req = buildFlashLoopOwnerCalldataRequest(advDraft, {
-                      currentBorrowShares: rawToString(ps?.borrowShares),
-                      marketLltv: vs?.lltv ?? MORPHO_APY_USDC_LLTV_18,
+                      currentBorrowShares: effectivePositionExists ? effectivePositionBorrowShares.toString() : rawToString(ps?.borrowShares),
+                      marketLltv: effectiveMarketLltv,
+                      loanDecimals: effectiveLoanDecimals,
+                      adapterAddress: pinnedAdapterAddr,
                     });
                     if (!req.ok) { setAdvError(req.error); return; }
                     void executeOwnerAction('adv-send', req.body, 'wallet', {
-                      allowAnySender: advDraft.action === 'depositUsdc',
+                      allowAnySender: advDraft.action === 'depositUsdc' || advDraft.action === 'depositApxUsd',
                       requirePendingOwner: advDraft.action === 'acceptOwnership',
+                      allowZeroRepay: Boolean(advDraft.allowZeroRepay),
                       title: `高级操作 · ${advDraft.action}`,
                     });
                   }}
@@ -2051,7 +2890,7 @@ function FlashLoopOwnerConsole({
                     disabled={busy !== null}
                     onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => {
                       downloadJsonFile(advSafeExport.filename, advSafeExport.json);
-                    })}
+                    }, Boolean(advDraft.allowZeroRepay))}
                   >
                     <Download size={14} aria-hidden="true" /> 下载 Safe JSON
                   </button>
@@ -2060,13 +2899,28 @@ function FlashLoopOwnerConsole({
                   type="button"
                   className="button secondary"
                   disabled={busy !== null}
-                  onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => handleCopyTag('adv-json', formatFlashLoopCalldataJson(advReply)).then(() => undefined))}
+                  onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => handleCopyTag('adv-json', formatFlashLoopCalldataJson(advReply)).then(() => undefined), Boolean(advDraft.allowZeroRepay))}
                 >
                   <Copy size={14} aria-hidden="true" /> {copiedTag === 'adv-json' ? '已复制' : '复制 JSON'}
                 </button>
               </> : null}
             </div>
 
+            {advReply && advPreview?.unverifiedOffline ? (
+              <Callout tone="warning">
+                ⚠️ 未完成本机独立链上核验：仅按本机固定 5 元组离线编码，请在 Safe 签署前独立复核链上合约。
+              </Callout>
+            ) : null}
+            {advReply && advPreview?.intent.action === 'ownerDeLoop' && advPreview.deLoopSimulation ? (
+              <Callout tone="info">
+                <div className="apyx-stack">
+                  <strong>ownerDeLoop 独立节点预演与解码摘要：</strong>
+                  {formatDeLoopSimulationLines(advPreview.intent, advPreview.onchainPosition, advPreview.deLoopSimulation, effectiveLoanDecimals, effectiveLoanSymbol, pinnedAdapterAddr).map((line, i) => (
+                    <span key={i} className="apyx-mono-sub">{line}</span>
+                  ))}
+                </div>
+              </Callout>
+            ) : null}
             {advReply ? <pre className="apyx-code-block">{formatFlashLoopCalldataJson(advReply)}</pre> : null}
 
             {/* 更换节点与移除金库 */}
@@ -2126,6 +2980,7 @@ export function ApyxLoopVaultPanel({
   onRememberBinding,
   onClearBinding,
   liveError,
+  offlineEmergency = false,
   latestQuote,
   onRefresh,
   onCommit,
@@ -2137,15 +2992,24 @@ export function ApyxLoopVaultPanel({
   onRememberBinding: (pin: FlashLoopVaultBinding) => void;
   onClearBinding: () => void;
   liveError: string | null;
+  offlineEmergency?: boolean;
   latestQuote: FlashLoopQuoteSnapshot | null;
   onRefresh: () => Promise<void>;
   onCommit?: (next: FlashLoopStateView) => void;
   onExpired: () => void;
   onCopy: (text: string) => Promise<boolean>;
 }) {
-  if (!state.wallet.configured) {
+  // P2-4：后端返回 HTTP 200 { configured: false } 但本机仍保存已核对身份时，提供一键进入纯本机应急恢复台
+  const [forceOfflineConsole, setForceOfflineConsole] = useState(false);
+  useEffect(() => {
+    if (state.wallet.configured || !binding) setForceOfflineConsole(false);
+  }, [state.wallet.configured, binding]);
+
+  if (!state.wallet.configured && !offlineEmergency && !(binding && forceOfflineConsole)) {
     return <FlashLoopBindSection
       state={state}
+      binding={binding}
+      onOpenOfflineConsole={binding ? () => setForceOfflineConsole(true) : undefined}
       onRememberBinding={onRememberBinding}
       onRefresh={onRefresh}
       onCommit={onCommit}
@@ -2153,16 +3017,43 @@ export function ApyxLoopVaultPanel({
     />;
   }
 
-  return <FlashLoopOwnerConsole
-    state={state}
-    binding={binding}
-    liveError={liveError}
-    latestQuote={latestQuote}
-    onRememberBinding={onRememberBinding}
-    onClearBinding={onClearBinding}
-    onRefresh={onRefresh}
-    onCommit={onCommit}
-    onExpired={onExpired}
-    onCopy={onCopy}
-  />;
+  const effectiveOffline = offlineEmergency || (!state.wallet.configured && Boolean(binding && forceOfflineConsole));
+  const effectiveState: FlashLoopStateView = !state.wallet.configured && binding && forceOfflineConsole
+    ? {
+      ...state,
+      wallet: {
+        ...state.wallet,
+        configured: true,
+        vaultAddress: binding.vaultAddress,
+        operatorAddress: binding.operator || null,
+        expectedOwner: binding.owner,
+        expectedCodeHash: binding.expectedCodeHash,
+        marketId: binding.marketId,
+      },
+    }
+    : state;
+
+  return <div className="apyx-stack">
+    {!state.wallet.configured && binding && forceOfflineConsole ? (
+      <Callout
+        tone="warning"
+        action={{ label: '返回金库绑定页', onClick: () => setForceOfflineConsole(false) }}
+      >
+        后端当前回报未配置循环贷金库，现已按本机固定身份（{shortHex(binding.vaultAddress, 10, 8)}）强制进入纯本机应急恢复台。
+      </Callout>
+    ) : null}
+    <FlashLoopOwnerConsole
+      state={effectiveState}
+      binding={binding}
+      liveError={liveError ?? (effectiveOffline && !offlineEmergency ? '后端回报未配置循环贷金库（已按本机固定身份应急接管）' : null)}
+      offlineEmergency={effectiveOffline}
+      latestQuote={latestQuote}
+      onRememberBinding={onRememberBinding}
+      onClearBinding={onClearBinding}
+      onRefresh={onRefresh}
+      onCommit={onCommit}
+      onExpired={onExpired}
+      onCopy={onCopy}
+    />
+  </div>;
 }

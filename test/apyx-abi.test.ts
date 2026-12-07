@@ -1,22 +1,57 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import test from 'node:test';
-import { AbiCoder, id, Interface } from 'ethers';
+import { AbiCoder, id, Interface, keccak256 } from 'ethers';
 import {
   ABI_SELECTORS,
+  borrowRatePerSecondToApy,
+  computeAdaptiveCurveBorrowRatePerSecond,
+  computeMorphoSupplyApy,
+  decodeAdaptiveCurveBorrowRateView,
+  decodeAdaptiveCurveRateAtTarget,
   decodeAggregate3,
+  decodeCurveRouterExchange,
   decodeCurveTokenExchangeLog,
   decodeMorphoMarket,
   decodeRoundData,
+  encodeAdaptiveCurveBorrowRateView,
+  encodeAdaptiveCurveRateAtTarget,
   encodeAddress,
   encodeAggregate3,
   encodeBytes32,
   encodeCall,
+  encodeCurveA,
+  encodeCurveBalances,
+  encodeCurveCoins,
+  encodeCurveFee,
+  encodeCurveGetDy,
+  encodeCurveOffpegFeeMultiplier,
+  encodeCurveRouterExchange,
+  encodeCurveRouterGetDy,
   encodeInt128,
   encodeUint256,
   parseRawBigInt,
   scaleBigInt,
+  ZERO_ADDRESS,
 } from '../src/apyx/abi.ts';
-import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import {
+  ADAPTIVE_CURVE_IRM,
+  APYX_CONTRACTS,
+  CURVE_ROUTER_NG,
+  CURVE_TOKEN_EXCHANGE_TOPIC,
+  isFlashLoopRecoveryAction,
+  MORPHO_APY_APX_MARKET_ID,
+  MORPHO_APY_APX_MARKET_PARAMS,
+  MORPHO_APY_USDC_MARKET_ID,
+  MORPHO_APY_USDC_MARKET_PARAMS,
+  MORPHO_CORE_MARKETS,
+} from '../src/apyx/contracts.ts';
+import {
+  createKeepAliveFetch,
+  createKeepAlivePool,
+  fetchWithKeepAlive,
+} from '../src/apyx/http-pool.ts';
 import { computeMorphoOraclePrice } from '../src/apyx/model.ts';
 
 test('ABI_SELECTORS 与 ethers.id 逐字节一致', () => {
@@ -33,7 +68,16 @@ test('ABI_SELECTORS 与 ethers.id 逐字节一致', () => {
     coins: 'coins(uint256)',
     balances: 'balances(uint256)',
     getDyInt128: 'get_dy(int128,int128,uint256)',
+    curveA: 'A()',
+    curveFee: 'fee()',
+    curveOffpegFeeMultiplier: 'offpeg_fee_multiplier()',
+    curveRouterExchange: 'exchange(address[11],uint256[5][5],uint256,uint256,address[5],address)',
+    curveRouterGetDy: 'get_dy(address[11],uint256[5][5],uint256,address[5])',
     morphoMarket: 'market(bytes32)',
+    morphoIdToMarketParams: 'idToMarketParams(bytes32)',
+    morphoOraclePrice: 'price()',
+    irmBorrowRateView: 'borrowRateView((address,address,address,address,uint256),(uint128,uint128,uint128,uint128,uint128,uint128))',
+    irmRateAtTarget: 'rateAtTarget(bytes32)',
     aggregate3: 'aggregate3((address,bool,bytes)[])',
     getBlockNumber: 'getBlockNumber()',
     getCurrentBlockTimestamp: 'getCurrentBlockTimestamp()',
@@ -146,4 +190,222 @@ test('Curve TokenExchange topic0 与解码结果和 ethers 逐字节一致', () 
   assert.equal(decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], zeroData, CURVE_TOKEN_EXCHANGE_TOPIC), null);
   const badIdData = coder.encode(['int128', 'uint256', 'int128', 'uint256'], [-1n, soldRaw, 1n, boughtRaw]);
   assert.equal(decodeCurveTokenExchangeLog([CURVE_TOKEN_EXCHANGE_TOPIC, topicBuyer], badIdData, CURVE_TOKEN_EXCHANGE_TOPIC), null);
+});
+
+test('Morpho 核心两池 MarketParams keccak256 哈希、AdaptiveCurveIrm 编解码与年化计算精确对齐', () => {
+  const coder = AbiCoder.defaultAbiCoder();
+  // 验证两池市场参数常量与链上 bytes32 marketId 100% 一致
+  const usdcId = keccak256(coder.encode(
+    ['address', 'address', 'address', 'address', 'uint256'],
+    [
+      MORPHO_APY_USDC_MARKET_PARAMS.loanToken,
+      MORPHO_APY_USDC_MARKET_PARAMS.collateralToken,
+      MORPHO_APY_USDC_MARKET_PARAMS.oracle,
+      MORPHO_APY_USDC_MARKET_PARAMS.irm,
+      MORPHO_APY_USDC_MARKET_PARAMS.lltv,
+    ],
+  ));
+  assert.equal(usdcId.toLowerCase(), MORPHO_APY_USDC_MARKET_ID.toLowerCase());
+
+  const apxId = keccak256(coder.encode(
+    ['address', 'address', 'address', 'address', 'uint256'],
+    [
+      MORPHO_APY_APX_MARKET_PARAMS.loanToken,
+      MORPHO_APY_APX_MARKET_PARAMS.collateralToken,
+      MORPHO_APY_APX_MARKET_PARAMS.oracle,
+      MORPHO_APY_APX_MARKET_PARAMS.irm,
+      MORPHO_APY_APX_MARKET_PARAMS.lltv,
+    ],
+  ));
+  assert.equal(apxId.toLowerCase(), MORPHO_APY_APX_MARKET_ID.toLowerCase());
+  assert.equal(APYX_CONTRACTS.curveRouterNg, CURVE_ROUTER_NG);
+  assert.equal(APYX_CONTRACTS.adaptiveCurveIrm, ADAPTIVE_CURVE_IRM);
+
+  const irmIface = new Interface([
+    'function borrowRateView((address loanToken, address collateralToken, address oracle, address irm, uint256 lltv) marketParams, (uint128 totalSupplyAssets, uint128 totalSupplyShares, uint128 totalBorrowAssets, uint128 totalBorrowShares, uint128 lastUpdate, uint128 fee) market) view returns (uint256)',
+    'function rateAtTarget(bytes32 id) view returns (int256)',
+  ]);
+  const market = {
+    totalSupplyAssets: 25_000_000_000_000n,
+    totalSupplyShares: 24_900_000_000_000n,
+    totalBorrowAssets: 24_370_000_000_000n, // ~97.48% util
+    totalBorrowShares: 24_200_000_000_000n,
+    lastUpdate: 1_775_375_600n,
+    fee: 0n,
+  };
+  const encodedView = encodeAdaptiveCurveBorrowRateView(MORPHO_APY_USDC_MARKET_PARAMS, market);
+  const ethersView = irmIface.encodeFunctionData('borrowRateView', [
+    MORPHO_APY_USDC_MARKET_PARAMS,
+    market,
+  ]).toLowerCase();
+  assert.equal(encodedView, ethersView);
+  assert.equal(decodeAdaptiveCurveBorrowRateView(coder.encode(['uint256'], [8_700_238_041n])), 8_700_238_041n);
+
+  const encodedRat = encodeAdaptiveCurveRateAtTarget(MORPHO_APY_APX_MARKET_ID);
+  assert.equal(encodedRat, irmIface.encodeFunctionData('rateAtTarget', [MORPHO_APY_APX_MARKET_ID]).toLowerCase());
+  assert.equal(decodeAdaptiveCurveRateAtTarget(coder.encode(['int256'], [2_298_834_625n])), 2_298_834_625n);
+
+  // 主网实证对拍：borrowRatePerSec = 8,700,238,041 (1e18/s) -> 约 31.5702% 连续复利 APY
+  const apy = borrowRatePerSecondToApy(8_700_238_041n);
+  assert.ok(apy !== null && Math.abs(apy - 0.315702) < 1e-5, `expected ~0.315702 got ${apy}`);
+  assert.equal(borrowRatePerSecondToApy(0n), 0);
+  assert.equal(borrowRatePerSecondToApy(-1n), null);
+
+  // 离线 AdaptiveCurveIrm 公式（同块 rateAtTarget）对拍
+  const calcRate = computeAdaptiveCurveBorrowRatePerSecond(market, 2_678_897_465n, 1_775_375_660n);
+  assert.ok(calcRate !== null && calcRate > 8_000_000_000n && calcRate < 9_500_000_000n);
+  // rateAtTarget=0 时采用 4% 初始目标利率
+  const initRate = computeAdaptiveCurveBorrowRatePerSecond(
+    { ...market, totalBorrowAssets: 22_500_000_000_000n }, // 正好 90% 目标利用率
+    0n,
+    1_775_375_660n,
+  );
+  const initApy = initRate !== null ? borrowRatePerSecondToApy(initRate) : null;
+  assert.ok(initApy !== null && Math.abs(initApy - Math.expm1(0.04)) < 1e-4);
+
+  const supplyApy = computeMorphoSupplyApy(0.32, 0.9, 100_000_000_000_000_000n); // 10% fee
+  assert.equal(supplyApy, 0.2592);
+});
+
+test('Curve StableSwap-NG 读取与 Curve Router NG exchange/get_dy 编解码与 ethers 逐字节一致', () => {
+  const poolIface = new Interface([
+    'function A() view returns (uint256)',
+    'function fee() view returns (uint256)',
+    'function offpeg_fee_multiplier() view returns (uint256)',
+    'function coins(uint256) view returns (address)',
+    'function balances(uint256) view returns (uint256)',
+    'function get_dy(int128,int128,uint256) view returns (uint256)',
+  ]);
+  assert.equal(encodeCurveA(), poolIface.encodeFunctionData('A').toLowerCase());
+  assert.equal(encodeCurveFee(), poolIface.encodeFunctionData('fee').toLowerCase());
+  assert.equal(encodeCurveOffpegFeeMultiplier(), poolIface.encodeFunctionData('offpeg_fee_multiplier').toLowerCase());
+  assert.equal(encodeCurveCoins(1), poolIface.encodeFunctionData('coins', [1]).toLowerCase());
+  assert.equal(encodeCurveBalances(0), poolIface.encodeFunctionData('balances', [0]).toLowerCase());
+  assert.equal(encodeCurveGetDy(1, 0, 1_000_000_000n), poolIface.encodeFunctionData('get_dy', [1, 0, 1_000_000_000n]).toLowerCase());
+
+  const routerIface = new Interface([
+    'function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools, address _receiver) payable returns (uint256)',
+    'function get_dy(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, address[5] _pools) view returns (uint256)',
+  ]);
+  const vault = '0x2222222222222222222222222222222222222222';
+  const shortRoute = [
+    APYX_CONTRACTS.usdc,
+    APYX_CONTRACTS.curveApxUsdc,
+    APYX_CONTRACTS.apxUsd,
+    APYX_CONTRACTS.apyUsd,
+    APYX_CONTRACTS.apyUsd,
+  ];
+  const shortParams = [
+    [1n, 0n, 1n, 1n, 2n],
+    [0n, 0n, 8n, 0n, 0n],
+  ] as const;
+  const amount = 50_000_000_000n;
+  const minDy = 34_000n * 10n ** 18n;
+
+  const encodedEx = encodeCurveRouterExchange({
+    route: shortRoute,
+    swapParams: shortParams,
+    amount,
+    minDy,
+    receiver: vault,
+  });
+  const paddedRoute = [...shortRoute, ...Array(11 - shortRoute.length).fill(ZERO_ADDRESS)];
+  const paddedParams = [...shortParams.map(r => [...r]), [0n, 0n, 0n, 0n, 0n], [0n, 0n, 0n, 0n, 0n], [0n, 0n, 0n, 0n, 0n]];
+  const paddedPools = Array(5).fill(ZERO_ADDRESS);
+  const ethersEx = routerIface.encodeFunctionData('exchange', [
+    paddedRoute,
+    paddedParams,
+    amount,
+    minDy,
+    paddedPools,
+    vault,
+  ]).toLowerCase();
+  assert.equal(encodedEx, ethersEx);
+
+  const decoded = decodeCurveRouterExchange(encodedEx);
+  assert.ok(decoded !== null);
+  assert.equal(decoded.receiver, vault);
+  assert.equal(decoded.amount, amount);
+  assert.equal(decoded.minDy, minDy);
+  assert.equal(decoded.route[0], APYX_CONTRACTS.usdc.toLowerCase());
+  assert.equal(decoded.route[10], ZERO_ADDRESS);
+  assert.deepEqual(decoded.swapParams[0], [1n, 0n, 1n, 1n, 2n]);
+  assert.deepEqual(decoded.swapParams[1], [0n, 0n, 8n, 0n, 0n]);
+
+  // 严格拒绝错误选择器、截断或地址字高位非零污染
+  assert.equal(decodeCurveRouterExchange('0xdeadbeef' + encodedEx.slice(10)), null);
+  assert.equal(decodeCurveRouterExchange(encodedEx.slice(0, -2)), null);
+  const dirtyReceiver = encodedEx.slice(0, -64) + '000000000000000000000001' + vault.slice(2);
+  assert.equal(decodeCurveRouterExchange(dirtyReceiver), null);
+
+  const encodedGetDy = encodeCurveRouterGetDy({ route: shortRoute, swapParams: shortParams, amount });
+  const ethersGetDy = routerIface.encodeFunctionData('get_dy', [
+    paddedRoute,
+    paddedParams,
+    amount,
+    paddedPools,
+  ]).toLowerCase();
+  assert.equal(encodedGetDy, ethersGetDy);
+});
+
+test('http-pool 60s Keep-Alive 复用底层连接并完整兼容自定义测试 fetchImpl 覆盖', async t => {
+  // 1) 自定义 mock fetchImpl 直接透传，不附加 dispatcher
+  let seenInit: RequestInit | null = null;
+  const mockFetch = async (_url: string, init: RequestInit) => {
+    seenInit = init;
+    return new Response('mock-ok', { status: 200 });
+  };
+  const rMock = await fetchWithKeepAlive('https://mock.invalid/rpc', { method: 'POST', body: '{}' }, mockFetch);
+  assert.equal(await rMock.text(), 'mock-ok');
+  assert.equal('dispatcher' in (seenInit ?? {}), false);
+  assert.equal(createKeepAliveFetch(mockFetch), mockFetch);
+
+  // 2) 真实本地 HTTP 服务验证同连接池连续请求复用单一 TCP 连接
+  let tcpConns = 0;
+  const server = createServer((_req, res) => {
+    res.setHeader('content-length', '2');
+    res.end('ok');
+  });
+  server.keepAliveTimeout = 90_000;
+  server.on('connection', () => { tcpConns++; });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const pool = createKeepAlivePool({ keepAliveTimeoutMs: 60_000, keepAliveMaxTimeoutMs: 60_000, connections: 4 });
+  t.after(async () => {
+    await pool.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ping`;
+  for (let i = 0; i < 4; i++) {
+    const res = await fetchWithKeepAlive(base, { method: 'GET' }, undefined, pool);
+    assert.equal(await res.text(), 'ok');
+    // 让出 I/O 回环使 undici 完成当前连接归还空闲池，模拟真实间隔请求复用
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.equal(tcpConns, 1, `60s Keep-Alive 连接池应复用同一 TCP 连接，实际建连 ${tcpConns}`);
+});
+
+test('isFlashLoopRecoveryAction 正确放行 setRemainingEquityBudget 规范零值并拦截非零/冲突参数', () => {
+  // 规范零值（字符串、小数零、hex 零、0n、0 以及 newBudgetRaw）均允许走应急恢复通道
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0' }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: ' 0.000000 ' }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0x0' }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: 0n }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: 0 }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudgetRaw: '0' }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudgetRaw: 0n }), true);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0', newBudgetRaw: '0' }), true);
+
+  // 缺失、非零、NaN/非法字符串或双字段冲突一律拒绝（fail-closed）
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '1' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0.000001' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: 1n }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: Number.NaN }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudgetRaw: '100' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0', newBudgetRaw: '1' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '1', newBudgetRaw: '0' }), false);
+  assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: 'abc' }), false);
 });

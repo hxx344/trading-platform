@@ -8,20 +8,22 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { addressOf, keccak256 } from '../aster/eip712.ts';
-import { ContractError, type AccountBinding, type Instrument, type PageCursor, type Quote } from '../contracts.ts';
+import { ContractError, type AccountBinding, type AccountSnapshot, type Instrument, type PageCursor, type Quote } from '../contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
 import { hexOf, isAddress, lower, quantity, selector, toQuantity, type Hex } from '../mev/codec.ts';
 import { RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import { ABI_SELECTORS, decodeAddress, decodeMorphoMarket, decodeUint256, encodeBytes32, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, ETH_MAINNET_CHAIN_ID, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, ETH_MAINNET_CHAIN_ID, MORPHO_CORE_MARKETS, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
 import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
+import type { ApyxL205Coordinator, ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
 import { decodePositionAdjustedLog } from './flash-loop-codec.ts';
 import {
   buildFlashLoopOwnerCalldata,
   cleanFlashLoopWalletTemps,
+  createFailoverFlashLoopRpc,
   flashLoopExpectedCodeHash,
   flashLoopExpectedOwner,
   flashLoopIdentityPrivateKey,
@@ -36,6 +38,7 @@ import {
   readFlashLoopWallet,
   removeFlashLoopWallet,
   resolveFlashLoopRpcUrl,
+  resolveFlashLoopRpcUrls,
   resolveFlashLoopWsRpcUrl,
   signFlashLoopOperatorTx,
   writeFlashLoopWallet,
@@ -55,19 +58,41 @@ import {
   ApyxFlashLoopStore,
   type FlashLoopCommandRecord,
   type FlashLoopConfigState,
+  type FlashLoopHedgeInsert,
   type FlashLoopHedgeRecord,
   type FlashLoopHedgeRole,
+  type FlashLoopPositionInsert,
   type FlashLoopPositionRecord,
   type FlashLoopStats,
+  type FlashLoopTxFinalityState,
+  type FlashLoopTxInsert,
   type FlashLoopTxRecord,
   type FlashLoopUnlockRecord,
   type FlashLoopUnlockStatus,
 } from './flash-loop-store.ts';
 import {
+  computeApyFullNavMetrics,
+  computeDynamicFeePlan,
+  computeProjectedLtvPct,
+  solveOptimalFlashLoopSize,
+  verifyQuotePostLtvAndDiscount,
+  type CurveNgPoolState,
+  type LocalCurveApyPoolBundle,
+} from './flash-loop-math.ts';
+import {
+  createMevShareStream,
+  submitMevShareBackrunBundle,
+  type MevShareHintEvent,
+  type MevShareStream,
+  type MevShareStreamStatus,
+} from './mev-share.ts';
+import {
   computeApyUsdHedgeQty,
   computeRealAnchorLtvCapBps,
+  findFlashLoopMarketById,
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
+  getFlashLoopMarket,
   MORPHO_APY_USDC_LLTV_BPS,
   parseFlashLoopRuntimeIntent,
   planFlashLoopSizing,
@@ -76,6 +101,7 @@ import {
   validateFlashLoopConfig,
   type ApyxAutoResumeView,
   type FlashLoopConfig,
+  type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopRouterMode,
   type FlashLoopRouterPreference,
@@ -87,14 +113,18 @@ import {
 } from './flash-loop-types.ts';
 import {
   createBlockHeadWatcher,
+  type BlockHeadInfo,
   type BlockHeadWatcher,
   type BlockHeadWatcherStatus,
+  type CurveSwapLogEvent,
   type WebSocketConstructor,
 } from './flash-loop-watcher.ts';
-import type { ApyxSnapshotView } from './model.ts';
+import type { ApyxSnapshotView, CurvePoolMathParams } from './model.ts';
 import {
+  checkApproveReceipt,
   createEthMainnetRpc,
   parseDecimalToRaw,
+  type ApyxReceiptSearches,
 } from './wallet.ts';
 
 const ACTIVE_TICK_MS = 5_000;
@@ -114,14 +144,40 @@ const AUTO_RESUME_BACKOFF_MS: readonly number[] = [5_000, 10_000, 15_000, 30_000
 const AUTO_RESUME_MAX_ATTEMPTS = 30;
 const AUTO_RESUME_MAX_WAIT_MS = 10 * 60_000;
 const AUTO_RESUME_ATTEMPT_TIMEOUT_MS = 15_000;
-const DEFAULT_MIN_CAPPED_CR = 0.7;
+const AUTO_RESUME_MAX_DOWNTIME_MS = 30 * 60_000;
+const AUTO_RESUME_CRASH_WINDOW_MS = 30 * 60_000;
+const AUTO_RESUME_MAX_CRASHES_IN_WINDOW = 5;
+const DEFAULT_MIN_CAPPED_CR = 0.88;
+const DEFAULT_MAX_DISCOUNT_PCT = 25;
+const DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT = 72;
+const DEFAULT_EXIT_MAX_BORROW_APY_PCT = 60;
+const DEFAULT_CR_DROP_STEP_PCT = 2.0;
+const CAPPED_CR_MAX_STALE_MS = 7 * 86_400_000;
+const ORACLE_ASYNC_SKEW_MS = 5 * 60_000;
+const APY_VAULT_RATE_MAX_DRAWDOWN_BPS = 1;
+const APX_SUPPLY_SPIKE_PCT = 10;
+const APY_TO_VAULT_MIN_RATIO = 0.92;
+const BINANCE_MAX_NEG_FUNDING_ANNUALIZED = -0.4;
+const BUNDLE_NULL_MIN_INTERVAL_MS = 4_000;
+const KEEPER_ALERT_COOLDOWN_MS = 60_000;
+const COLLATERAL_RECONCILE_DUST_RAW = 10n ** 14n;
+const DEEP_DEPEG_EXTRA_DISCOUNT_PCT = 3;
+const DEEP_DEPEG_COOLDOWN_SEC = 12;
+const HEDGE_SLICE_THRESHOLD_USD = 10_000;
+const HEDGE_SLICE_TARGET_USD = 4_000;
+const HEDGE_MAX_SLICES = 5;
+const GTX_MAKER_WAIT_MS = 2_000;
+const ALIVE_HEARTBEAT_WRITE_MS = 30_000;
 const DEFAULT_ETH_PRICE_USD = 2_500;
 const PREVIEW_DUMMY_VAULT = '0x1111111111111111111111111111111111111111';
 const PREVIEW_DUMMY_OPERATOR = '0x2222222222222222222222222222222222222222';
+const ORACLE_PRICE_SCALE = 10n ** 36n;
 
 const ZERO_ADDR_LOWER = '0x' + '0'.repeat(40);
 const utf8 = (text: string): Uint8Array => Uint8Array.from(Buffer.from(text, 'utf8'));
 const MORPHO_BLUE_LOWER = lower(APYX_CONTRACTS.morphoBlue);
+const APX_USD_LOWER = lower(APYX_CONTRACTS.apxUsd);
+const MORPHO_APY_APX_MARKET_ID_LOWER = lower(MORPHO_CORE_MARKETS[1].marketId);
 const MORPHO_BORROW_TOPIC = hexOf(
   keccak256(utf8('Borrow(bytes32,address,address,address,uint256,uint256)')),
 ).toLowerCase();
@@ -141,6 +197,20 @@ const UNLOCK_IS_CLAIMABLE_SEL = selector('isClaimable(uint256)'); // 0x89610a09
 const UNLOCK_RECEIPT_LOWER = lower(FLASH_LOOP_CONTRACTS.unlockReceipt);
 const MORPHO_MARKET_ID_LOWER = lower(FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId);
 
+export type FlashLoopHaltKind = 'security' | 'ops';
+export type FlashLoopEmergencyPauseState = 'none' | 'pause_pending_confirmation' | 'paused';
+
+export interface ActiveFlashLoopMarketMeta {
+  marketKey: 'apyusd-usdc' | 'apyusd-apxusd';
+  marketIdLower: string;
+  loanTokenLower: string;
+  loanSymbol: 'USDC' | 'apxUSD';
+  loanDecimals: number;
+  collateralDecimals: number;
+  lltvBps: number;
+  requiresStrcHedge: boolean;
+}
+
 export interface FlashLoopLoopContext {
   stopped(): boolean;
   pause(ms: number): Promise<void>;
@@ -151,6 +221,7 @@ export interface ApyxFlashLoopEngineDeps {
   getMonitorSnapshot: () => ApyxSnapshotView;
   binance?: VenueConnector;
   binanceBinding?: AccountBinding;
+  l205Coordinator?: ApyxL205Coordinator;
   otherWallets?: () => readonly string[];
   readLocalL205?: () => ReadonlyMap<string, string>;
   peerBusySymbols?: () => ReadonlySet<string>;
@@ -169,6 +240,10 @@ export interface ApyxFlashLoopEngineDeps {
   autoResumeMaxAttempts?: number;
   autoResumeMaxWaitMs?: number;
   autoResumeBackoffMs?: readonly number[];
+  autoResumeMaxDowntimeMs?: number;
+  autoResumeMaxCrashesInWindow?: number;
+  autoResumeCrashWindowMs?: number;
+  bundleNullMinIntervalMs?: number;
 }
 
 export interface SerializedFlashLoopVaultState extends SerializedFlashLoopGuardConfig {
@@ -183,6 +258,7 @@ export interface SerializedFlashLoopVaultState extends SerializedFlashLoopGuardC
   loanDecimals: number;
   collateralDecimals: number;
   lltv: string;
+  remainingEquityBudget: string;
 }
 
 export interface SerializedFlashLoopPositionState {
@@ -213,15 +289,20 @@ export interface SerializedFlashLoopOnchainStatus {
   codeMissing: boolean;
   stateReadUnauthorized: boolean;
   marketMatches: boolean;
+  marketKey?: FlashLoopMarketKey | null;
   operatorMatches: boolean;
   ownerSeparationOk: boolean;
   paraswapAllowed: boolean | null;
   pendleAllowed: boolean | null;
+  curveNgAllowed?: boolean | null;
+  adapterAllowed?: boolean | null;
+  adapterAddress?: string | null;
   vaultEthWei: string | null;
   apxBalance: string | null;
   vaultRate18: string | null;
   cappedCr1e8: string | null;
   cappedCrUpdatedAtMs: number | null;
+  inlineBorrowApyPct?: number | null;
   vaultState: SerializedFlashLoopVaultState | null;
   positionState: SerializedFlashLoopPositionState | null;
   checkedAt: number;
@@ -276,12 +357,15 @@ export interface FlashLoopStateView {
   sessionId: string | null;
   revision: number;
   haltReason: string | null;
+  haltKind?: FlashLoopHaltKind | null;
+  emergencyPauseState?: FlashLoopEmergencyPauseState;
   lastError: string | null;
   lastBlockNumber: number | null;
   lastTickAt: number | null;
   updatedAt: number;
   config: FlashLoopConfig;
   watcher: BlockHeadWatcherStatus;
+  mevShare?: MevShareStreamStatus | null;
   wallet: {
     configured: boolean;
     vaultAddress: string | null;
@@ -293,6 +377,7 @@ export interface FlashLoopStateView {
     wsRpcHost: string | null;
     flashbotsIdentityAddress: string | null;
     onchain: SerializedFlashLoopOnchainStatus | null;
+    pendingFinalityTxCount?: number;
     lastError: string | null;
   };
   binance: {
@@ -302,6 +387,9 @@ export interface FlashLoopStateView {
     externalConflict: string | null;
   };
   morpho: {
+    marketKey?: 'apyusd-usdc' | 'apyusd-apxusd';
+    loanSymbol?: 'USDC' | 'apxUSD';
+    requiresStrcHedge?: boolean;
     availableUsdc: number | null;
     utilization: number | null;
     borrowApy: number | null;
@@ -316,7 +404,10 @@ export interface FlashLoopStateView {
     apxSpotPrice: number | null;
     apySpotPrice: number | null;
     discountPct: number | null;
+    apyNavDiscountPct?: number | null;
     realAnchorLtvCapBps: number | null;
+    projectedLtvPct?: number | null;
+    oracleSkewDetected?: boolean;
   };
   latestQuote: FlashLoopQuoteSnapshot | null;
   activePositions: FlashLoopPositionRecord[];
@@ -363,6 +454,10 @@ interface OpenTxContext {
   entryVaultRate18: string;
   hedgeRatio: number;
   enableBinanceHedge: boolean;
+  binanceAccountKey?: string | null;
+  marketKey?: 'apyusd-usdc' | 'apyusd-apxusd';
+  marketId?: string;
+  loanDecimals?: number;
   preCollateralApyRaw: string;
   preDebtUsdcRaw: string;
   preBorrowSharesRaw: string;
@@ -374,24 +469,65 @@ interface DeLoopTxContext {
   positionId: string | null;
   targetPositionIds: string[];
   closeAll: boolean;
+  urgent?: boolean;
   repaySharesRaw: string;
   withdrawApyRaw: string;
   minUsdcOutRaw: string;
   routerMode: FlashLoopRouterMode;
   enableBinanceHedge: boolean;
+  marketId?: string;
+  loanDecimals?: number;
+  bundleEndBlock?: number;
   preCollateralApyRaw: string;
   preDebtUsdcRaw: string;
   preBorrowSharesRaw: string;
+}
+
+interface OperatorRepayTxContext {
+  kind: 'operator_repay';
+  repayAssetsRaw: string;
+  repaySharesRaw: string;
+  maxAssetsInRaw: string;
+  marketId?: string;
+  loanDecimals?: number;
+  bundleEndBlock?: number;
+  preDebtUsdcRaw: string;
+  preBorrowSharesRaw: string;
+}
+
+interface EmergencyPauseTxContext {
+  kind: 'emergency_pause';
+  bundleEndBlock?: number;
+}
+
+interface ReorgPositionSnapshot {
+  positionId: string;
+  prevStatus: FlashLoopPositionRecord['status'];
+  prevClosedCollateralApyRaw: string;
+  prevRepaidDebtUsdcRaw: string;
+  prevBorrowSharesRaw: string;
+  prevCloseTxHash: string | null;
+  prevRealizedPnlUsdc: number | null;
+  prevClosedAt: number | null;
+  prevAttentionReason: string | null;
+}
+
+/** 区分安全完整性类异常（须触发 security 熔断并禁止 Keeper 自动签名）与普通运维类对冲失败（触发 ops 熔断，允许 Keeper 减险）。 */
+function isSecurityAttentionReason(reason: string | null): boolean {
+  if (!reason) return true;
+  return /重组|强平|链上抵押异常减少|账户.*不一致|缺少原.*账户|账户校验失败|UID|归属|篡改|吊销|L207|codeHash|落库失败|operator|owner/i.test(reason);
 }
 
 interface RpcReceiptLog {
   address?: unknown;
   topics?: unknown;
   data?: unknown;
+  removed?: unknown;
 }
 
 interface RpcTxReceipt {
   transactionHash?: unknown;
+  from?: unknown;
   blockNumber?: unknown;
   blockHash?: unknown;
   status?: unknown;
@@ -452,6 +588,15 @@ function makeClientOrderId(role: FlashLoopHedgeRole, attempt: number): string {
   return `fl-${tag}${attempt}-${randomBytes(5).toString('hex')}`;
 }
 
+function clampPriorityFeeForCap(tipWei: bigint, baseFeeWei: bigint, maxGasWeiCap: bigint): bigint {
+  if (maxGasWeiCap <= 0n) return tipWei;
+  const safeBase = (baseFeeWei * 9n + 7n) / 8n;
+  const maxRoom = maxGasWeiCap > safeBase
+    ? maxGasWeiCap - safeBase
+    : (maxGasWeiCap > baseFeeWei ? maxGasWeiCap - baseFeeWei : 0n);
+  return tipWei > maxRoom ? maxRoom : tipWei;
+}
+
 function serializeOnchainStatus(status: FlashLoopOnchainStatus | null): SerializedFlashLoopOnchainStatus | null {
   if (!status) return null;
   const vs = status.vaultState;
@@ -472,15 +617,20 @@ function serializeOnchainStatus(status: FlashLoopOnchainStatus | null): Serializ
     codeMissing: status.codeMissing,
     stateReadUnauthorized: status.stateReadUnauthorized,
     marketMatches: status.marketMatches,
+    ...(status.marketKey !== undefined ? { marketKey: status.marketKey } : {}),
     operatorMatches: status.operatorMatches,
     ownerSeparationOk: status.ownerSeparationOk,
     paraswapAllowed: status.paraswapAllowed,
     pendleAllowed: status.pendleAllowed,
+    ...(status.curveNgAllowed !== undefined ? { curveNgAllowed: status.curveNgAllowed } : {}),
+    ...(status.adapterAllowed !== undefined ? { adapterAllowed: status.adapterAllowed } : {}),
+    ...(status.adapterAddress !== undefined ? { adapterAddress: status.adapterAddress } : {}),
     vaultEthWei: status.vaultEthWei,
     apxBalance: status.apxBalance,
     vaultRate18: status.vaultRate18,
     cappedCr1e8: status.cappedCr1e8,
     cappedCrUpdatedAtMs: status.cappedCrUpdatedAtMs,
+    ...(status.inlineBorrowApyPct !== undefined ? { inlineBorrowApyPct: status.inlineBorrowApyPct } : {}),
     vaultState: vs ? {
       owner: vs.owner,
       pendingOwner: vs.pendingOwner,
@@ -495,10 +645,15 @@ function serializeOnchainStatus(status: FlashLoopOnchainStatus | null): Serializ
       lltv: vs.lltv.toString(),
       maxBuyPrice: vs.maxBuyPrice.toString(),
       minSellPrice: vs.minSellPrice.toString(),
+      emergencyMinSellPrice: vs.emergencyMinSellPrice.toString(),
       maxLtvBps: vs.maxLtvBps,
+      emergencyLtvBps: vs.emergencyLtvBps,
       maxTotalDebt: vs.maxTotalDebt.toString(),
+      maxDebtIncreasePerTx: vs.maxDebtIncreasePerTx.toString(),
       maxEquityPerTx: vs.maxEquityPerTx.toString(),
       maxEquityTopUpPerTx: vs.maxEquityTopUpPerTx.toString(),
+      remainingEquityBudget: vs.remainingEquityBudget.toString(),
+      maxBribeWei: vs.maxBribeWei.toString(),
       allowOperatorDeLoop: vs.allowOperatorDeLoop,
     } : null,
     positionState: ps ? {
@@ -595,9 +750,66 @@ function parseReceiptDeLoopEvent(
   return null;
 }
 
+function parseReceiptOperatorRepayEvent(
+  logs: unknown,
+  vaultAddress: string,
+): { assetsRepaid: bigint; sharesRepaid: bigint } | null {
+  if (!Array.isArray(logs)) return null;
+  for (const item of logs) {
+    const evt = decodePositionAdjustedLog(item as RpcReceiptLog, vaultAddress);
+    if (evt && (evt.actionType === 4 || evt.actionType === 5)) {
+      return { assetsRepaid: evt.amount0, sharesRepaid: evt.amount1 };
+    }
+  }
+  return null;
+}
+
+function toCurveNgPoolState(
+  math: CurvePoolMathParams | null | undefined,
+  rates: readonly [bigint, bigint],
+): CurveNgPoolState | null {
+  if (!math || !math.amp || !math.feeRaw || !math.baseBalanceRaw || !math.quoteBalanceRaw) return null;
+  try {
+    const amp = BigInt(math.amp);
+    const fee = BigInt(math.feeRaw);
+    const b0 = BigInt(math.baseBalanceRaw);
+    const b1 = BigInt(math.quoteBalanceRaw);
+    const offpeg = math.offpegFeeMultiplierRaw ? BigInt(math.offpegFeeMultiplierRaw) : undefined;
+    if (amp <= 0n || fee < 0n || b0 <= 0n || b1 <= 0n) return null;
+    return {
+      amp,
+      fee,
+      ...(offpeg !== undefined ? { offpegFeeMultiplier: offpeg } : {}),
+      balances: [b0, b1],
+      rates,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildLocalCurvePoolBundle(
+  snap: ApyxSnapshotView,
+  vaultRate18: bigint,
+  marketKey: FlashLoopMarketKey,
+): LocalCurveApyPoolBundle | null {
+  if (vaultRate18 <= 0n) return null;
+  // Curve apyUSD/apxUSD: coin0 = apyUSD (18d, stored_rate = vaultRate18), coin1 = apxUSD (18d, 1e18)
+  const apyApxPool = toCurveNgPoolState(snap.curves.apyApx.math, [vaultRate18, 10n ** 18n]);
+  if (!apyApxPool) return null;
+  if (marketKey === 'apyusd-apxusd') {
+    return { apyApxPool, vaultRate18 };
+  }
+  // Curve apxUSD/USDC: coin0 = apxUSD (18d, 1e18), coin1 = USDC (6d, 1e30)
+  const apxUsdcPool = toCurveNgPoolState(snap.curves.apxUsdc.math, [10n ** 18n, 10n ** 30n]);
+  if (!apxUsdcPool) return null;
+  return { apxUsdcPool, apyApxPool, vaultRate18 };
+}
+
 function parseReceiptMorphoRepayEvent(
   logs: unknown,
   vaultAddress: string,
+  marketIdLower: string = MORPHO_MARKET_ID_LOWER,
 ): { assets: bigint; shares: bigint } | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
@@ -606,11 +818,11 @@ function parseReceiptMorphoRepayEvent(
   let totalShares = 0n;
   for (const item of logs) {
     const log = item as RpcReceiptLog | null;
-    if (!log || typeof log !== 'object') continue;
+    if (!log || typeof log !== 'object' || log.removed === true) continue;
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 3) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_REPAY_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== MORPHO_MARKET_ID_LOWER) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
     if (typeof log.topics[2] !== 'string' || log.topics[2].length < 66) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[2], 0); } catch { continue; }
@@ -632,6 +844,7 @@ function parseReceiptMorphoRepayEvent(
 function parseReceiptMorphoWithdrawCollateralEvent(
   logs: unknown,
   vaultAddress: string,
+  marketIdLower: string = MORPHO_MARKET_ID_LOWER,
 ): bigint | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
@@ -639,11 +852,11 @@ function parseReceiptMorphoWithdrawCollateralEvent(
   let totalAssets = 0n;
   for (const item of logs) {
     const log = item as RpcReceiptLog | null;
-    if (!log || typeof log !== 'object') continue;
+    if (!log || typeof log !== 'object' || log.removed === true) continue;
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 3) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_WITHDRAW_COL_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== MORPHO_MARKET_ID_LOWER) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
     if (typeof log.topics[2] !== 'string' || log.topics[2].length < 66) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[2], 0); } catch { continue; }
@@ -663,6 +876,7 @@ function parseReceiptMorphoWithdrawCollateralEvent(
 function parseReceiptMorphoBorrowEvent(
   logs: unknown,
   vaultAddress: string,
+  marketIdLower: string = MORPHO_MARKET_ID_LOWER,
 ): { assets: bigint; shares: bigint } | null {
   if (!Array.isArray(logs)) return null;
   const vaultLower = lower(vaultAddress);
@@ -671,11 +885,11 @@ function parseReceiptMorphoBorrowEvent(
   let totalShares = 0n;
   for (const item of logs) {
     const log = item as RpcReceiptLog | null;
-    if (!log || typeof log !== 'object') continue;
+    if (!log || typeof log !== 'object' || log.removed === true) continue;
     if (typeof log.address !== 'string' || lower(log.address) !== MORPHO_BLUE_LOWER) continue;
     if (!Array.isArray(log.topics) || log.topics.length < 3) continue;
     if (typeof log.topics[0] !== 'string' || log.topics[0].toLowerCase() !== MORPHO_BORROW_TOPIC) continue;
-    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== MORPHO_MARKET_ID_LOWER) continue;
+    if (typeof log.topics[1] !== 'string' || log.topics[1].toLowerCase() !== marketIdLower) continue;
     if (typeof log.topics[2] !== 'string' || log.topics[2].length < 66) continue;
     let onBehalf: string;
     try { onBehalf = decodeAddress(log.topics[2], 0); } catch { continue; }
@@ -692,6 +906,17 @@ function parseReceiptMorphoBorrowEvent(
     }
   }
   return matched ? { assets: totalAssets, shares: totalShares } : null;
+}
+
+function extractReplacementTxHash(detail?: string | null): string | null {
+  if (!detail) return null;
+  const m = detail.match(/0x[0-9a-fA-F]{64}/);
+  return m ? m[0].toLowerCase() : null;
+}
+
+function maxBorrowForCollateralExact(collateral18: bigint, morphoOraclePrice24: bigint, ltvCapBps: number): bigint {
+  if (collateral18 <= 0n || morphoOraclePrice24 <= 0n || ltvCapBps <= 0) return 0n;
+  return (collateral18 * morphoOraclePrice24 * BigInt(ltvCapBps)) / (ORACLE_PRICE_SCALE * 10_000n);
 }
 
 function isDeterministicContractRevert(err: unknown): boolean {
@@ -714,16 +939,18 @@ function parseHexBigInt(value: unknown): bigint | null {
 
 /**
  * 专用 Binance STRCUSDT 串行对冲执行器（服务于 ApyxFlashLoopStore）。
- * 严守 L039 / L084 / L091 / L092 / L093 / L095 / L212，与 CoW 执行器隔离账本。
+ * 严守 L039 / L084 / L091 / L092 / L093 / L095 / L205 / L212（对齐 hedger.ts 账户归属、UID 强验、verifyBeforeSend、ADL 处置与 signal.aborted 防护）。
  */
 export class FlashLoopStrcHedger {
   private readonly store: ApyxFlashLoopStore;
   private readonly binance?: VenueConnector;
   private readonly binding?: AccountBinding;
+  private readonly l205Coordinator?: ApyxL205Coordinator;
+  private readonly readSelfLedger?: (accountKey: string) => ApyxL205ParticipantLedger;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
-  private readonly onHaltNeeded?: (reason: string) => void;
+  private readonly onHaltNeeded?: (reason: string, kind?: FlashLoopHaltKind) => void;
   private readonly log: (line: string) => void;
 
   private queueTail: Promise<unknown> = Promise.resolve();
@@ -735,15 +962,19 @@ export class FlashLoopStrcHedger {
     store: ApyxFlashLoopStore;
     binance?: VenueConnector;
     binanceBinding?: AccountBinding;
+    l205Coordinator?: ApyxL205Coordinator;
+    readSelfLedger?: (accountKey: string) => ApyxL205ParticipantLedger;
     now?: () => number;
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
     onAlert?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
-    onHaltNeeded?: (reason: string) => void;
+    onHaltNeeded?: (reason: string, kind?: FlashLoopHaltKind) => void;
     log?: (line: string) => void;
   }) {
     this.store = deps.store;
     this.binance = deps.binance;
     this.binding = deps.binanceBinding;
+    this.l205Coordinator = deps.l205Coordinator;
+    this.readSelfLedger = deps.readSelfLedger;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.onAlert = deps.onAlert;
@@ -759,6 +990,10 @@ export class FlashLoopStrcHedger {
     return this.binding?.accountId ?? null;
   }
 
+  accountKey(): string | null {
+    return hedgeAccountKey(this.binding);
+  }
+
   activeInFlightCount(): number {
     return this.inflightCount;
   }
@@ -771,17 +1006,147 @@ export class FlashLoopStrcHedger {
     return this.lastQuote;
   }
 
+  /** P1-6：核对实盘持仓及名下 STRC 委托的原 Binance 账户归属（对齐 hedger.ts）。 */
+  accountIssue(pos: FlashLoopPositionRecord): string | null {
+    if (pos.mode !== 'live') return null;
+    const currentKey = hedgeAccountKey(this.binding);
+    if (!currentKey) return '未配置 Binance 执行账户，无法执行循环贷 STRCUSDT 对冲/平空';
+    if (!pos.binanceAccountKey) return '循环贷持仓缺少原 Binance 账户绑定，须人工核对';
+    if (pos.binanceAccountKey !== currentKey) return '当前 Binance 账户或模式与循环贷持仓原绑定不一致';
+    const history = this.store.listHedgesByPosition(pos.id);
+    if (history.some(h => h.mode !== 'live' || (
+      h.binanceAccountKey !== pos.binanceAccountKey
+      && (h.status === 'unknown' || h.status === 'inflight' || !isZero(h.filledQty))
+    ))) {
+      return '循环贷持仓的已成交或在途 STRC 委托缺少一致的原账户证据，须人工核对';
+    }
+    return null;
+  }
+
+  /** P1-6：发单与查证前强校验 Binance 返回的真实账户 UID，杜绝跨账户错配。 */
+  async readBoundAccount(signal: AbortSignal): Promise<AccountSnapshot> {
+    if (!this.binding || !this.binance) throw new Error('未配置 Binance 执行账户');
+    const account = await this.binance.account(this.binding, [APYX_HEDGE_SYMBOL], { signal });
+    if (account.venue !== 'binance' || account.accountId !== this.binding.accountId) {
+      throw new Error('Binance 返回的真实账户与原绑定不一致');
+    }
+    return account;
+  }
+
+  /** P1-6 / P1-13：发单前持仓与挂单预检（兼容共享 L205 子账本及减险通道 ADL 漂移截断平清）。 */
+  private async verifyBeforeSend(
+    pos: FlashLoopPositionRecord,
+    role: FlashLoopHedgeRole,
+    signal: AbortSignal,
+  ): Promise<{ maxCloseableRemoteShort: string | null; adlReason: string | null }> {
+    const issue = this.accountIssue(pos);
+    if (issue) throw new Error(issue);
+    const key = hedgeAccountKey(this.binding);
+    if (!key || !this.binance || !this.binding) {
+      throw new Error('未配置 Binance 执行账户');
+    }
+
+    const pending = this.store.listUnsettledHedges().filter(
+      h => h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === key),
+    );
+    if (pending.some(h => !h.binanceAccountKey || h.positionId !== pos.id || role !== 'unwind' || h.role !== 'unwind')) {
+      throw new Error('同账户还有未核清的 STRC 委托，无法确定可下单数量');
+    }
+    const allowedSelfOrders = pending.map(h => ({ clientOrderId: h.clientOrderId, remoteId: h.remoteId }));
+
+    if (this.l205Coordinator) {
+      const check = await this.l205Coordinator.verifyAccount({
+        engineId: 'flash_loop',
+        binance: this.binance,
+        binding: this.binding,
+        signal,
+        insideHedgeQueue: true,
+        allowOwnUnsettledOrders: role === 'unwind',
+        allowedSelfOrders,
+        blockOnPeerUnsettled: true,
+        allowAdlForUnwind: role === 'unwind',
+        selfLedgerFallback: this.readSelfLedger?.(key),
+      });
+      if (check.status !== 'ok') {
+        throw new Error(check.reason ?? 'Binance 发单前 L205 子账本核验未通过');
+      }
+      if (check.driftKind === 'adl_deficit') {
+        const msg = check.reason ?? `检测到 Binance STRCUSDT 空仓少于本地账本（疑似 ADL）`;
+        this.log(`减险平空检测到 ADL 漂移，按远端剩余空仓上限 ${check.maxCloseableRemoteShort} 截断平清：${msg}`);
+        this.onAlert?.('apyx-fault', `【Apyx 循环贷 Binance ADL 漂移】${msg}；减险通道将按实际远端空仓上限 ${check.maxCloseableRemoteShort} 平清剩余裸空`);
+        return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: msg };
+      }
+      return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: null };
+    }
+
+    // 无共享协调器时的独立强验回落（强制调用 binance.account() 校验 UID）
+    const account = await this.readBoundAccount(signal);
+    const openForSym = account.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
+    const unattributed = openForSym.filter(o =>
+      role !== 'unwind' || !allowedSelfOrders.some(h => o.clientOrderId === h.clientOrderId && (h.remoteId === null || h.remoteId === o.remoteId)),
+    );
+    if (unattributed.length > 0) {
+      throw new Error('原 Binance 账户存在无法归属的 STRC 挂单，须人工核对');
+    }
+    let remoteLong = '0';
+    let remoteShort = '0';
+    for (const row of account.positions) {
+      if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
+      if (row.side === 'long') remoteLong = add(remoteLong, row.quantity);
+      if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
+    }
+    if (!isZero(remoteLong)) {
+      throw new Error(`Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${remoteLong}`);
+    }
+    let localNetShort = '0';
+    for (const p of this.store.listActivePositions('live')) {
+      const hasExposure = !isZero(p.hedgeQty) || !isZero(p.unwoundHedgeQty) || p.status === 'hedging';
+      if (hasExposure && !p.binanceAccountKey) {
+        throw new Error('仍有原 Binance 账户不明的循环贷持仓，无法核清净仓归属');
+      }
+      if (p.binanceAccountKey !== key) continue;
+      const net = sub(p.hedgeQty, p.unwoundHedgeQty);
+      if (cmp(net, '0') < 0) throw new Error('本地循环贷 STRC 平空累计超过开空，须人工核对');
+      localNetShort = add(localNetShort, net);
+    }
+    const diff = cmp(remoteShort, localNetShort);
+    if (diff > 0) {
+      throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）超出本地循环贷账本（${localNetShort}）`);
+    }
+    if (diff < 0) {
+      const deficit = sub(localNetShort, remoteShort);
+      const msg = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）低于本地循环贷账本（${localNetShort}）少 ${deficit}（疑似 ADL 减仓或外部平仓）`;
+      if (role !== 'unwind') {
+        throw new Error(msg);
+      }
+      this.log(`减险平空检测到 ADL 漂移，按远端剩余空仓上限 ${remoteShort} 截断平清：${msg}`);
+      this.onAlert?.('apyx-fault', `【Apyx 循环贷 Binance ADL 漂移】${msg}；减险通道将按实际远端空仓上限 ${remoteShort} 平清剩余裸空`);
+      return { maxCloseableRemoteShort: remoteShort, adlReason: msg };
+    }
+    return { maxCloseableRemoteShort: remoteShort, adlReason: null };
+  }
+
   async waitIdle(timeoutMs = 5_000): Promise<void> {
+    const key = hedgeAccountKey(this.binding);
+    if (this.l205Coordinator && key) {
+      await this.l205Coordinator.waitAccountIdle(key, timeoutMs);
+    }
     if (this.inflightCount === 0) return;
     await Promise.race([this.queueTail, this.sleep(timeoutMs)]);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const run = async (): Promise<T> => {
+    const key = hedgeAccountKey(this.binding);
+    const wrapped = async (): Promise<T> => {
       this.inflightCount++;
       try { return await fn(); } finally { this.inflightCount--; }
     };
-    const next = this.queueTail.then(run, run);
+    if (this.l205Coordinator && key) {
+      const next = this.l205Coordinator.enqueueHedge(key, 'flash_loop', wrapped);
+      this.queueTail = next.catch(() => undefined);
+      return next;
+    }
+    const next = this.queueTail.then(wrapped, wrapped);
     this.queueTail = next.catch(() => undefined);
     return next;
   }
@@ -866,18 +1231,26 @@ export class FlashLoopStrcHedger {
   }
 
   hedgePosition(positionId: string, config: FlashLoopConfig, signal: AbortSignal, fallbackStrcPrice?: number | null): Promise<FlashLoopHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'hedge', targetQtyOverride: null, config, signal, fallbackStrcPrice }));
+    return this.enqueue(() => this.runLeg({ positionId, role: 'hedge', targetQtyOverride: null, config, signal, fallbackStrcPrice, urgent: true }));
   }
 
-  unwindShort(positionId: string, targetCloseQty: string, config: FlashLoopConfig, signal: AbortSignal, fallbackStrcPrice?: number | null): Promise<FlashLoopHedgeOutcome> {
-    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice }));
+  unwindShort(
+    positionId: string,
+    targetCloseQty: string,
+    config: FlashLoopConfig,
+    signal: AbortSignal,
+    fallbackStrcPrice?: number | null,
+    urgent = true,
+  ): Promise<FlashLoopHedgeOutcome> {
+    return this.enqueue(() => this.runLeg({ positionId, role: 'unwind', targetQtyOverride: targetCloseQty, config, signal, fallbackStrcPrice, urgent }));
   }
 
-  recoverUnsettledHedges(signal: AbortSignal): Promise<{ checked: number; settled: number; attentionIds: string[] }> {
+  recoverUnsettledHedges(signal: AbortSignal, positionId?: string): Promise<{ checked: number; settled: number; attentionIds: string[] }> {
     return this.enqueue(async () => {
-      const unsettled = this.store.listUnsettledHedges();
+      const unsettled = this.store.listUnsettledHedges().filter(h => positionId === undefined || h.positionId === positionId);
       const attentionIds: string[] = [];
       let settled = 0;
+      const currentKey = hedgeAccountKey(this.binding);
       for (const hedge of unsettled) {
         if (signal.aborted) break;
         if (hedge.mode === 'observe') {
@@ -887,12 +1260,18 @@ export class FlashLoopStrcHedger {
         }
         const pos = this.store.getPosition(hedge.positionId);
         if (!pos) {
-          this.store.updateHedge({ ...hedge, status: 'canceled', ackAt: this.now(), error: '关联循环贷仓位缺失' });
-          settled++;
+          this.store.updateHedge({ ...hedge, error: '关联循环贷仓位缺失，保留在途 Binance 委托待人工核对' });
+          attentionIds.push(hedge.positionId);
           continue;
         }
-        if (!this.binance || !this.binding) {
+        if (!this.binance || !this.binding || !currentKey) {
           const reason = `重启发现未结实盘循环贷 STRC 对冲单 ${hedge.clientOrderId}，但 Binance 账户未装配`;
+          this.escalateAttention(pos.id, reason);
+          attentionIds.push(pos.id);
+          continue;
+        }
+        if (!hedge.binanceAccountKey || hedge.binanceAccountKey !== currentKey) {
+          const reason = `重启发现未结实盘循环贷 STRC 对冲单 ${hedge.clientOrderId} 缺少原账户绑定或与当前 Binance 账户不一致，须人工核对`;
           this.escalateAttention(pos.id, reason);
           attentionIds.push(pos.id);
           continue;
@@ -905,7 +1284,7 @@ export class FlashLoopStrcHedger {
           quantity: hedge.qty,
           type: hedge.orderType === 'MARKET' ? 'market' : 'limit',
           limitPrice: hedge.limitPrice,
-          timeInForce: 'ioc',
+          timeInForce: hedge.orderType === 'LIMIT_GTX' ? 'gtx' : 'ioc',
           reduceOnly: hedge.reduceOnly,
         };
         const res = await this.reconcileUnknownHedge(hedge, orderReq, pos.id, signal, true, hedge.remoteId !== null);
@@ -929,8 +1308,9 @@ export class FlashLoopStrcHedger {
     config: FlashLoopConfig;
     signal: AbortSignal;
     fallbackStrcPrice?: number | null;
+    urgent: boolean;
   }): Promise<FlashLoopHedgeOutcome> {
-    const { positionId, role, targetQtyOverride, config, signal, fallbackStrcPrice } = params;
+    const { positionId, role, targetQtyOverride, config, signal, fallbackStrcPrice, urgent } = params;
     const pos = this.store.getPosition(positionId);
     if (!pos) {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: '循环贷持仓记录不存在' };
@@ -990,14 +1370,35 @@ export class FlashLoopStrcHedger {
         sentAt: t,
         ackAt: t,
         error: null,
+        binanceAccountKey: null,
       }, t);
       return { ok: true, filledQty: sendQty, avgPrice: simAvg, remainingQty: '0', attentionReason: null };
     }
 
-    if (!this.binance || !this.binding) {
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
+    }
+
+    const currentAccKey = hedgeAccountKey(this.binding);
+    if (!this.binance || !this.binding || !currentAccKey) {
       const reason = '未配置 Binance 执行账户，无法执行循环贷 STRCUSDT 对冲/平空';
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
+    }
+
+    let preCheck: { maxCloseableRemoteShort: string | null; adlReason: string | null };
+    try {
+      preCheck = await this.verifyBeforeSend(pos, role, signal);
+    } catch (error) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
+      }
+      const reason = `Binance 发单前账户与仓位核验未通过：${sanitizeFlashLoopError(error)}`;
+      this.escalateAttention(positionId, reason);
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
+    }
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
     }
 
     let rules: FlashLoopStrcRules;
@@ -1011,6 +1412,9 @@ export class FlashLoopStrcHedger {
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
     }
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
+    }
 
     let book: { bid: string; ask: string; spreadBps: number; receivedAt: number };
     try {
@@ -1022,6 +1426,9 @@ export class FlashLoopStrcHedger {
       const reason = `读取新鲜 Binance STRCUSDT 盘口失败：${sanitizeFlashLoopError(error)}`;
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
+    }
+    if (signal.aborted) {
+      return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
     }
 
     let desiredQty: string;
@@ -1043,7 +1450,11 @@ export class FlashLoopStrcHedger {
     } else {
       const netOpenShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
       const rawTarget = targetQtyOverride ?? netOpenShort;
-      const capped = cmp(rawTarget, netOpenShort) > 0 ? netOpenShort : rawTarget;
+      let capped = cmp(rawTarget, netOpenShort) > 0 ? netOpenShort : rawTarget;
+      // P1-13 / R9④：检测到 ADL 时按 min(remoteShort, needClose) 截断平清剩余裸空，绝不反向开多或死锁
+      if (preCheck.maxCloseableRemoteShort !== null && cmp(capped, preCheck.maxCloseableRemoteShort) > 0) {
+        capped = preCheck.maxCloseableRemoteShort;
+      }
       desiredQty = cmp(capped, '0') > 0 ? floorToStep(capped, rules.qtyStep) : '0';
     }
 
@@ -1053,32 +1464,72 @@ export class FlashLoopStrcHedger {
         this.escalateAttention(positionId, reason);
         return { ok: false, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: reason };
       }
+      if (role === 'unwind' && preCheck.adlReason) {
+        this.escalateAttention(positionId, `${preCheck.adlReason}（远端已无可平空仓）`);
+        return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: preCheck.adlReason };
+      }
       return { ok: true, filledQty: '0', avgPrice: null, remainingQty: desiredQty, attentionReason: null };
     }
 
-    const maxAttempts = role === 'unwind' ? MAX_UNWIND_ATTEMPTS : MAX_HEDGE_ATTEMPTS;
+    // S5：大额对冲（>$10k）自动按深度切片（3–5 笔）降低盘口冲击
+    const estNotional = Number(mul(desiredQty, side === 'buy' ? book.ask : book.bid));
+    const sliceCount = estNotional > HEDGE_SLICE_THRESHOLD_USD
+      ? Math.min(HEDGE_MAX_SLICES, Math.max(3, Math.ceil(estNotional / HEDGE_SLICE_TARGET_USD)))
+      : 1;
+    const perSliceCapQty = sliceCount > 1
+      ? floorToStep((Number(desiredQty) / sliceCount).toFixed(8), rules.qtyStep)
+      : null;
+
+    const baseMaxAttempts = role === 'unwind' ? MAX_UNWIND_ATTEMPTS : MAX_HEDGE_ATTEMPTS;
+    const maxAttempts = baseMaxAttempts + (sliceCount > 1 ? sliceCount - 1 : 0);
     let remaining = desiredQty;
     let totalFilled = '0';
     let totalAvg: string | null = null;
     let lastError: string | null = null;
+    let failedAttempts = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal.aborted) {
+        return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+      }
       if (isZero(remaining) || cmp(remaining, rules.minQty) < 0) break;
 
       if (attempt > 1) {
         try {
           book = await this.readBook(signal, STRC_MAX_STALE_MS);
         } catch (error) {
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           lastError = `重读 Binance STRCUSDT 盘口失败：${sanitizeFlashLoopError(error)}`;
+          failedAttempts++;
           if (attempt < maxAttempts) await this.sleep(500, signal);
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           continue;
         }
       }
 
       const refPrice = side === 'buy' ? book.ask : book.bid;
-      const useMarket = role === 'hedge' ? attempt === MAX_HEDGE_ATTEMPTS : attempt >= 4;
+      const isFinalAttempt = attempt === maxAttempts || failedAttempts >= baseMaxAttempts - 1;
+      const tryGtxMaker = role === 'unwind'
+        && !urgent
+        && attempt === 1
+        && this.binance.capabilities.postOnly === true
+        && this.binance.capabilities.cancelable !== false
+        && book.spreadBps >= 3;
+      const useMarket = !tryGtxMaker && (
+        role === 'hedge'
+          ? (failedAttempts >= MAX_HEDGE_ATTEMPTS - 1 || (sliceCount === 1 && attempt === MAX_HEDGE_ATTEMPTS))
+          : (failedAttempts >= 3 || (sliceCount === 1 && attempt >= 4))
+      );
       const capQty = useMarket ? rules.maxMarketQty : rules.maxQty;
-      const sendQty = floorToStep(min(remaining, capQty), rules.qtyStep);
+      let targetSend = min(remaining, capQty);
+      if (perSliceCapQty && !isZero(perSliceCapQty) && cmp(perSliceCapQty, rules.minQty) >= 0 && !isFinalAttempt && cmp(targetSend, perSliceCapQty) > 0) {
+        targetSend = perSliceCapQty;
+      }
+      const sendQty = floorToStep(targetSend, rules.qtyStep);
       if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) break;
 
       if (!reduceOnly && cmp(mul(sendQty, refPrice), rules.minNotional) < 0) {
@@ -1086,19 +1537,35 @@ export class FlashLoopStrcHedger {
         break;
       }
 
+      // L084 / P1-13：减险 reduceOnly 终轮放宽宽点差限制，避免点差 >= 250 bps 锁死剩余平空
+      let forceWideLimitIoc = false;
       if (useMarket) {
         const spreadLimit = role === 'unwind' ? Math.max(config.hedgeMaxSpreadBps * 2, 250) : config.hedgeMaxSpreadBps;
         if (book.spreadBps >= spreadLimit) {
-          lastError = `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
-          if (attempt < maxAttempts) await this.sleep(800, signal);
-          continue;
+          if (role === 'unwind' && isFinalAttempt) {
+            forceWideLimitIoc = true;
+            this.log(`Binance STRCUSDT 点差 ${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps，减险终轮启用 L084 宽限价 IOC 平空`);
+          } else {
+            lastError = `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
+            failedAttempts++;
+            if (attempt < maxAttempts) await this.sleep(800, signal);
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            continue;
+          }
         }
       }
 
-      const slipBps = attempt === 1 ? 25 : attempt === 2 ? 60 : 120;
-      const limitPrice = useMarket
+      const effectiveMarket = useMarket && !forceWideLimitIoc;
+      const slipBps = forceWideLimitIoc
+        ? Math.min(500, Math.max(250, Math.ceil(book.spreadBps) + 50))
+        : failedAttempts === 0 ? 25 : failedAttempts === 1 ? 60 : 120;
+      const limitPrice = effectiveMarket
         ? null
-        : priceAtOffsetBps(refPrice, side === 'buy' ? slipBps : -slipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
+        : tryGtxMaker
+          ? priceAtOffsetBps(book.bid, 0, rules.tickSize, 'floor')
+          : priceAtOffsetBps(refPrice, side === 'buy' ? slipBps : -slipBps, rules.tickSize, side === 'buy' ? 'ceil' : 'floor');
       const clientOrderId = makeClientOrderId(role, attempt);
       const orderReq: OrderRequest = {
         clientOrderId,
@@ -1106,12 +1573,12 @@ export class FlashLoopStrcHedger {
         side,
         positionSide: 'short',
         quantity: sendQty,
-        type: useMarket ? 'market' : 'limit',
+        type: effectiveMarket ? 'market' : 'limit',
         limitPrice,
-        timeInForce: 'ioc',
+        timeInForce: tryGtxMaker ? 'gtx' : 'ioc',
         reduceOnly,
       };
-      const rec: FlashLoopHedgeRecord = {
+      const rec: FlashLoopHedgeInsert = {
         clientOrderId,
         positionId,
         mode: 'live',
@@ -1121,7 +1588,7 @@ export class FlashLoopStrcHedger {
         side,
         positionSide: 'short',
         reduceOnly,
-        orderType: useMarket ? 'MARKET' : 'LIMIT_IOC',
+        orderType: effectiveMarket ? 'MARKET' : (tryGtxMaker ? 'LIMIT_GTX' : 'LIMIT_IOC'),
         limitPrice,
         qty: sendQty,
         filledQty: '0',
@@ -1132,6 +1599,7 @@ export class FlashLoopStrcHedger {
         sentAt: this.now(),
         ackAt: null,
         error: null,
+        binanceAccountKey: currentAccKey,
       };
 
       let persisted = false;
@@ -1155,6 +1623,24 @@ export class FlashLoopStrcHedger {
       }
 
       if (report !== null) {
+        // S5：非紧急 BBO GTX Maker 若挂在盘口未立刻终结，等待最多 2s 后主动撤单并接续 IOC
+        if (tryGtxMaker && !report.terminal && this.binance.cancel) {
+          await this.sleep(GTX_MAKER_WAIT_MS, signal);
+          if (!signal.aborted) {
+            try {
+              const cancelReport = await this.binance.cancel(this.binding, orderReq, {
+                beforeSend: () => {},
+                signal,
+                remoteId: report.remoteId,
+                expectedAssetClass: 'equity',
+              });
+              if (cancelReport) report = cancelReport;
+            } catch {
+              // 撤单失败交由下方非终态查证闭环处理
+            }
+          }
+        }
+
         const ackAt = this.now();
         const filled = report.filledQuantity;
         const avg = report.averagePrice;
@@ -1176,7 +1662,7 @@ export class FlashLoopStrcHedger {
           } catch (dbErr) {
             const reason = `Binance 非终态回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeFlashLoopError(dbErr)}`;
             this.log(reason);
-            this.onHaltNeeded?.(reason);
+            this.onHaltNeeded?.(reason, 'security');
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
@@ -1186,6 +1672,9 @@ export class FlashLoopStrcHedger {
             remaining = floorToStep(sub(remaining, saved.deltaQty), rules.qtyStep);
           }
           const recov = await this.reconcileUnknownHedge(saved.hedge, orderReq, positionId, signal, false, true);
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           if (!recov.settled) {
             const reason = recov.reason ?? `Binance 非终态委托 ${clientOrderId} 查证未结清`;
             this.escalateAttention(positionId, reason);
@@ -1196,6 +1685,7 @@ export class FlashLoopStrcHedger {
             totalFilled = add(totalFilled, recov.deltaQty);
             remaining = floorToStep(sub(remaining, recov.deltaQty), rules.qtyStep);
           }
+          if (isZero(saved.deltaQty) && isZero(recov.deltaQty)) failedAttempts++;
           continue;
         }
 
@@ -1219,7 +1709,7 @@ export class FlashLoopStrcHedger {
         } catch (dbErr) {
           const reason = `Binance 成交回执（${clientOrderId}）落库失败，立即停机防重复对冲：${sanitizeFlashLoopError(dbErr)}`;
           this.log(reason);
-          this.onHaltNeeded?.(reason);
+          this.onHaltNeeded?.(reason, 'security');
           this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
           return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
         }
@@ -1227,6 +1717,11 @@ export class FlashLoopStrcHedger {
           totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, avg);
           totalFilled = add(totalFilled, saved.deltaQty);
           remaining = floorToStep(sub(remaining, saved.deltaQty), rules.qtyStep);
+          if (sliceCount > 1 && cmp(remaining, rules.minQty) >= 0 && attempt < maxAttempts) {
+            await this.sleep(300, signal);
+          }
+        } else if (!tryGtxMaker) {
+          failedAttempts++;
         }
       } else {
         const errAt = this.now();
@@ -1243,14 +1738,21 @@ export class FlashLoopStrcHedger {
         }
 
         if (placeError instanceof VenueError && (placeError.kind === 'rejected' || placeError.kind === 'not-sent')) {
-          this.store.updateHedge({ ...rec, status: 'rejected', ackAt: errAt, error: msg });
+          this.store.updateHedge({ ...rec, binanceAccountKey: currentAccKey, status: 'rejected', ackAt: errAt, error: msg });
+          if (!tryGtxMaker) failedAttempts++;
           if (attempt < maxAttempts) await this.sleep(300, signal);
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          }
           continue;
         }
 
-        const unknownRec: FlashLoopHedgeRecord = { ...rec, status: 'unknown', ackAt: errAt, error: msg };
+        const unknownRec: FlashLoopHedgeRecord = { ...rec, binanceAccountKey: currentAccKey, status: 'unknown', ackAt: errAt, error: msg };
         this.store.updateHedge(unknownRec);
         const recov = await this.reconcileUnknownHedge(unknownRec, orderReq, positionId, signal, false, false);
+        if (signal.aborted) {
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
         if (!recov.settled) {
           const reason = recov.reason ?? `Binance 委托 ${clientOrderId} 结果未知且查证未结清`;
           this.escalateAttention(positionId, reason);
@@ -1260,8 +1762,14 @@ export class FlashLoopStrcHedger {
           totalAvg = weightedAvg(totalFilled, totalAvg, recov.deltaQty, recov.avgPrice);
           totalFilled = add(totalFilled, recov.deltaQty);
           remaining = floorToStep(sub(remaining, recov.deltaQty), rules.qtyStep);
+        } else {
+          failedAttempts++;
         }
       }
+    }
+
+    if (signal.aborted) {
+      return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
     }
 
     const finalRemaining = cmp(remaining, '0') > 0 ? remaining : '0';
@@ -1275,6 +1783,10 @@ export class FlashLoopStrcHedger {
       const reason = lastError ?? `Binance STRCUSDT ${role === 'hedge' ? '开空对冲' : '平空减仓'}后仍剩余 ${finalRemaining}（约 $${remUsd.toFixed(1)}）`;
       this.escalateAttention(positionId, reason);
       return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: reason };
+    }
+    if (role === 'unwind' && preCheck.adlReason) {
+      this.escalateAttention(positionId, `${preCheck.adlReason}（已按远端实际空仓平清剩余敞口，请人工核对归档）`);
+      return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: preCheck.adlReason };
     }
     return { ok: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: finalRemaining, attentionReason: null };
   }
@@ -1312,7 +1824,8 @@ export class FlashLoopStrcHedger {
           consecutiveNotFound++;
           const elapsed = this.now() - current.sentAt;
           if (!sawWorkingOrder && consecutiveNotFound >= 2 && elapsed >= validityMs) {
-            const verify = await this.verifyZeroImpactOnAccount(current.clientOrderId, positionId, signal);
+            const verify = await this.verifyZeroImpactOnAccount(current, positionId, signal);
+            if (signal.aborted) break;
             if (verify.confirmedUncreated) {
               this.store.updateHedge({
                 ...current,
@@ -1389,39 +1902,70 @@ export class FlashLoopStrcHedger {
   }
 
   private async verifyZeroImpactOnAccount(
-    clientOrderId: string,
+    hedge: FlashLoopHedgeRecord,
     positionId: string,
     signal: AbortSignal,
   ): Promise<{ confirmedUncreated: boolean; reason: string | null }> {
-    if (!this.binance || !this.binding) {
+    const currentKey = hedgeAccountKey(this.binding);
+    if (!this.binance || !this.binding || !currentKey) {
       return { confirmedUncreated: false, reason: 'Binance 连接器不可用' };
     }
-    const otherUnsettled = this.store.listUnsettledHedges().filter(h => h.clientOrderId !== clientOrderId && h.mode === 'live');
+    // P1-6：绝不在缺失原账户绑定或已切换 Binance 账户时按空仓账户推定原委托未创建
+    if (!hedge.binanceAccountKey || hedge.binanceAccountKey !== currentKey) {
+      return { confirmedUncreated: false, reason: '未知对冲单缺少原 Binance 账户绑定或与当前账户不一致，拒绝推定未创建' };
+    }
+    const otherUnsettled = this.store.listUnsettledHedges().filter(
+      h => h.clientOrderId !== hedge.clientOrderId && h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === currentKey),
+    );
     if (otherUnsettled.length > 0) {
       return { confirmedUncreated: false, reason: `存在其他未结 STRC 对冲单（${otherUnsettled[0]!.clientOrderId}）` };
     }
     const activePositions = this.store.listActivePositions('live');
-    if (activePositions.some(p => p.id !== positionId && p.status === 'attention')) {
+    if (activePositions.some(p => p.id !== positionId && p.status === 'attention' && (!p.binanceAccountKey || p.binanceAccountKey === currentKey))) {
       return { confirmedUncreated: false, reason: '存在其他待人工核对的循环贷持仓，拒绝按账户净仓推定未创建' };
     }
-    let snap;
+    if (this.l205Coordinator) {
+      const check = await this.l205Coordinator.verifyAccount({
+        engineId: 'flash_loop',
+        binance: this.binance,
+        binding: this.binding,
+        signal,
+        insideHedgeQueue: true,
+        allowOwnUnsettledOrders: false,
+        excludeClientOrderId: hedge.clientOrderId,
+        blockOnPeerUnsettled: true,
+        blockOnPeerAttention: true,
+        allowAdlForUnwind: false,
+        selfLedgerFallback: this.readSelfLedger?.(currentKey),
+      });
+      if (check.status !== 'ok') {
+        return { confirmedUncreated: false, reason: check.reason ?? '共享 L205 子账本后置核对未通过' };
+      }
+      return { confirmedUncreated: true, reason: null };
+    }
+    let snap: AccountSnapshot;
     try {
-      snap = await this.binance.account(this.binding, [APYX_HEDGE_SYMBOL], { signal });
+      snap = await this.readBoundAccount(signal);
     } catch (error) {
       return { confirmedUncreated: false, reason: `后置账户核对读取失败：${sanitizeFlashLoopError(error)}` };
     }
-    const openForSym = snap.openOrders.filter(o => o.symbol === APYX_HEDGE_SYMBOL);
+    const openForSym = snap.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
     if (openForSym.length > 0) {
       return { confirmedUncreated: false, reason: `Binance 账户仍有 ${openForSym.length} 笔 STRCUSDT 活动挂单` };
     }
-    const longRow = snap.positions.find(p => p.symbol === APYX_HEDGE_SYMBOL && p.side === 'long');
+    const longRow = snap.positions.find(p => p.symbol.toUpperCase() === APYX_HEDGE_SYMBOL && p.side === 'long');
     if (longRow && !isZero(longRow.quantity)) {
       return { confirmedUncreated: false, reason: `Binance 账户存在未预期 STRCUSDT 多头 ${longRow.quantity}` };
     }
-    const shortRow = snap.positions.find(p => p.symbol === APYX_HEDGE_SYMBOL && p.side === 'short');
+    const shortRow = snap.positions.find(p => p.symbol.toUpperCase() === APYX_HEDGE_SYMBOL && p.side === 'short');
     const remoteShort = shortRow ? shortRow.quantity : '0';
     let localNetShort = '0';
     for (const p of activePositions) {
+      const hasExp = !isZero(p.hedgeQty) || !isZero(p.unwoundHedgeQty) || p.status === 'hedging';
+      if (hasExp && !p.binanceAccountKey) {
+        return { confirmedUncreated: false, reason: '存在原账户不明的循环贷持仓，拒绝按账户净仓推定未创建' };
+      }
+      if (p.binanceAccountKey !== currentKey) continue;
       const net = sub(p.hedgeQty, p.unwoundHedgeQty);
       if (cmp(net, '0') > 0) localNetShort = add(localNetShort, net);
     }
@@ -1446,7 +1990,7 @@ export class FlashLoopStrcHedger {
         });
       }
     });
-    this.onHaltNeeded?.(reason);
+    this.onHaltNeeded?.(reason, isSecurityAttentionReason(reason) ? 'security' : 'ops');
     this.onAlert?.('apyx-fault', `【Apyx 循环贷 STRC 对冲异常】持仓 ${positionId.slice(0, 8)} 已转人工核对并触发停机：${reason}`);
   }
 }
@@ -1457,9 +2001,11 @@ export class ApyxFlashLoopEngine {
   private readonly getMonitorSnapshot: () => ApyxSnapshotView;
   private readonly binance?: VenueConnector;
   private readonly binanceBinding?: AccountBinding;
+  private readonly l205Coordinator?: ApyxL205Coordinator;
   private readonly otherWallets: () => readonly string[];
   private readonly readLocalL205?: () => ReadonlyMap<string, string>;
   private readonly peerBusySymbols?: () => ReadonlySet<string>;
+  private readonly customRpcFactory?: (url: string, signal: AbortSignal) => RpcClient;
   private readonly makeRpc: (url: string, signal: AbortSignal) => RpcClient;
   private readonly fetchImpl?: FetchLike;
   private readonly WebSocketImpl?: WebSocketConstructor;
@@ -1475,7 +2021,13 @@ export class ApyxFlashLoopEngine {
   private readonly autoResumeMaxAttempts: number;
   private readonly autoResumeMaxWaitMs: number;
   private readonly autoResumeBackoffMs: readonly number[];
+  private readonly autoResumeMaxDowntimeMs: number;
+  private readonly autoResumeMaxCrashesInWindow: number;
+  private readonly autoResumeCrashWindowMs: number;
+  private readonly bundleNullMinIntervalMs: number;
   private readonly hedger: FlashLoopStrcHedger;
+  private l205Unregister: (() => void) | null = null;
+  private l205ActivationToken: symbol | null = null;
 
   private configState: FlashLoopConfigState;
   private mode: FlashLoopMode = 'observe';
@@ -1486,12 +2038,23 @@ export class ApyxFlashLoopEngine {
   private walletEpoch = 0;
 
   private haltReason: string | null = null;
+  private haltKind: FlashLoopHaltKind | null = null;
   private lastError: string | null = null;
   private lastBlockNumber: number | null = null;
+  private lastBlockHead: BlockHeadInfo | null = null;
+  private lastConsumedBlockHeadHash: string | null = null;
   private lastTickAt: number | null = null;
   private lastExecAt = 0;
+  private lastAliveWriteAt = 0;
+  private lastKeeperAlertAt = 0;
+  private lastSwapTriggerAt = 0;
   private cooldownUntil: number | null = null;
   private simConsecutiveReverts = 0;
+  private lastKnownCappedCr: number | null = null;
+  private apyVaultRatePeak: number | null = null;
+  private apxSupplyBaseline: number | null = null;
+  private readonly receiptSearches: ApyxReceiptSearches = new Map();
+  private emergencyDeLoopInFlight = false;
 
   private bootRecovered = false;
   private bootRecoveryError: string | null = null;
@@ -1522,6 +2085,8 @@ export class ApyxFlashLoopEngine {
 
   private watcher: BlockHeadWatcher | null = null;
   private watcherStatus: BlockHeadWatcherStatus = idleWatcherStatus(false);
+  private mevShareStream: MevShareStream | null = null;
+  private mevShareStatus: MevShareStreamStatus | null = null;
 
   private blockEvalInFlight: Promise<void> | null = null;
   private pendingBlockNumber: number | null = null;
@@ -1545,6 +2110,7 @@ export class ApyxFlashLoopEngine {
     this.getMonitorSnapshot = deps.getMonitorSnapshot;
     this.binance = deps.binance;
     this.binanceBinding = deps.binanceBinding;
+    this.l205Coordinator = deps.l205Coordinator;
     this.otherWallets = deps.otherWallets ?? (() => []);
     this.readLocalL205 = deps.readLocalL205;
     this.peerBusySymbols = deps.peerBusySymbols;
@@ -1564,26 +2130,176 @@ export class ApyxFlashLoopEngine {
     this.autoResumeBackoffMs = deps.autoResumeBackoffMs && deps.autoResumeBackoffMs.length > 0
       ? deps.autoResumeBackoffMs
       : AUTO_RESUME_BACKOFF_MS;
+    this.autoResumeMaxDowntimeMs = deps.autoResumeMaxDowntimeMs ?? AUTO_RESUME_MAX_DOWNTIME_MS;
+    this.autoResumeMaxCrashesInWindow = deps.autoResumeMaxCrashesInWindow ?? AUTO_RESUME_MAX_CRASHES_IN_WINDOW;
+    this.autoResumeCrashWindowMs = deps.autoResumeCrashWindowMs ?? AUTO_RESUME_CRASH_WINDOW_MS;
+    this.bundleNullMinIntervalMs = deps.bundleNullMinIntervalMs ?? BUNDLE_NULL_MIN_INTERVAL_MS;
+    this.customRpcFactory = deps.createRpcClient;
     this.makeRpc = deps.createRpcClient ?? ((url, signal) => createEthMainnetRpc(url, { fetchImpl: deps.fetchImpl, signal }));
 
     this.store = ApyxFlashLoopStore.openInDir(this.dataDir);
     this.configState = this.store.loadConfig(this.now);
     this.haltReason = this.store.getMeta('halt_reason');
+    const savedHaltKind = this.store.getMeta('halt_kind');
+    this.haltKind = this.haltReason !== null
+      ? (savedHaltKind === 'ops' ? 'ops' : 'security')
+      : null;
 
     this.hedger = new FlashLoopStrcHedger({
       store: this.store,
       binance: this.binance,
       binanceBinding: this.binanceBinding,
+      l205Coordinator: this.l205Coordinator,
+      readSelfLedger: key => this.readSelfLedger(key),
       now: this.now,
       sleep: this.sleep,
       onAlert: this.onAlert,
-      onHaltNeeded: reason => { this.scheduleHalt(reason); },
+      onHaltNeeded: (reason, kind = 'security') => { this.scheduleHalt(reason, kind); },
       log: this.log,
     });
+
+    if (this.l205Coordinator) {
+      this.l205Unregister = this.l205Coordinator.registerParticipant({
+        engineId: 'flash_loop',
+        accountKey: () => this.hedger.accountKey(),
+        readLedger: key => this.readSelfLedger(key),
+        isExternallyBusy: () => this.busySymbols().has(APYX_HEDGE_SYMBOL),
+      });
+    }
 
     this.reloadWalletFromDisk();
     this.watcherStatus = idleWatcherStatus(this.resolveEffectiveWsUrl() !== null);
     this.initAutoResumeFromDisk();
+  }
+
+  private activeMarketMeta(): ActiveFlashLoopMarketMeta {
+    const walletDesc = this.wallet ? findFlashLoopMarketById(flashLoopMarketId(this.wallet)) : null;
+    const desc = walletDesc ?? getFlashLoopMarket(this.configState.config.marketKey ?? 'apyusd-usdc');
+    return {
+      marketKey: desc.key,
+      marketIdLower: desc.marketId,
+      loanTokenLower: desc.loanToken,
+      loanSymbol: desc.loanSymbol,
+      loanDecimals: desc.loanDecimals,
+      collateralDecimals: desc.collateralDecimals,
+      lltvBps: desc.lltvBps,
+      requiresStrcHedge: desc.requiresStrcHedge,
+    };
+  }
+
+  private hedgeActiveForCurrentConfig(): boolean {
+    return this.activeMarketMeta().requiresStrcHedge && this.configState.config.enableBinanceHedge;
+  }
+
+  private releaseL205Activation(): void {
+    if (!this.l205Coordinator) return;
+    if (this.l205ActivationToken !== null) {
+      this.l205Coordinator.releaseActivation('flash_loop', this.l205ActivationToken);
+      this.l205ActivationToken = null;
+    } else {
+      this.l205Coordinator.releaseActivation('flash_loop');
+    }
+  }
+
+  private readSelfLedger(accountKey: string): ApyxL205ParticipantLedger {
+    let hasUnknownBinding = false;
+    let hasAttention = false;
+    let ownNetShort = '0';
+    let ledgerError: string | null = null;
+    const unsettledOrders: Array<{ clientOrderId: string; remoteId: string | null }> = [];
+    let hasLiveOnAccount = false;
+
+    const activeLive = this.store.listActivePositions('live');
+    for (const p of activeLive) {
+      const hasStrcExposure = !isZero(p.hedgeQty) || !isZero(p.unwoundHedgeQty) || p.status === 'hedging';
+      if (!hasStrcExposure) {
+        if (p.status === 'attention' && p.binanceAccountKey === accountKey) {
+          hasAttention = true;
+          hasLiveOnAccount = true;
+        }
+        continue;
+      }
+      if (!p.binanceAccountKey) {
+        hasUnknownBinding = true;
+        continue;
+      }
+      if (p.binanceAccountKey !== accountKey) continue;
+      hasLiveOnAccount = true;
+      if (p.status === 'attention') hasAttention = true;
+      const net = sub(p.hedgeQty, p.unwoundHedgeQty);
+      if (cmp(net, '0') < 0) {
+        ledgerError = `持仓 ${p.id.slice(0, 8)} 平空累计(${p.unwoundHedgeQty})超过开空(${p.hedgeQty})`;
+      } else if (cmp(net, '0') > 0) {
+        ownNetShort = add(ownNetShort, net);
+      }
+    }
+
+    for (const h of this.store.listUnsettledHedges()) {
+      if (h.mode !== 'live') continue;
+      if (!h.binanceAccountKey) {
+        hasUnknownBinding = true;
+        continue;
+      }
+      if (h.binanceAccountKey !== accountKey) continue;
+      hasLiveOnAccount = true;
+      unsettledOrders.push({ clientOrderId: h.clientOrderId, remoteId: h.remoteId });
+    }
+
+    const pendingOpenOnAccount = this.store.listPendingExecTxs('live').some(tx => {
+      if (tx.kind !== 'open' || !tx.contextJson) return false;
+      try {
+        const ctx = JSON.parse(tx.contextJson) as Partial<OpenTxContext>;
+        if (!ctx.enableBinanceHedge) return false;
+        if (!ctx.binanceAccountKey) return true;
+        return ctx.binanceAccountKey === accountKey;
+      } catch {
+        return true;
+      }
+    });
+
+    const selfKey = this.hedger.accountKey();
+    const isRunningOnAccount = this.mode === 'live'
+      && (this.status === 'running' || this.status === 'paused')
+      && this.hedgeActiveForCurrentConfig()
+      && selfKey === accountKey;
+    const isAutoResumeOnAccount = this.pendingAutoResume?.intent.mode === 'live'
+      && this.pendingAutoResume.intent.enableBinanceHedge
+      && this.pendingAutoResume.intent.binanceAccountKey === accountKey;
+
+    return {
+      hasUnknownBinding,
+      hasAttention,
+      ownNetShort,
+      ledgerError,
+      unsettledOrders,
+      inFlightCount: this.hedger.activeInFlightCount(),
+      activeOnAccount: isRunningOnAccount || isAutoResumeOnAccount || hasLiveOnAccount || pendingOpenOnAccount,
+    };
+  }
+
+  private persistAliveHeartbeat(force = false): void {
+    if (this.closed) return;
+    if (!force && this.status !== 'running' && this.status !== 'paused') return;
+    const t = this.now();
+    if (!force && t - this.lastAliveWriteAt < ALIVE_HEARTBEAT_WRITE_MS) return;
+    this.lastAliveWriteAt = t;
+    try {
+      this.store.setMeta('last_alive_at', String(t));
+    } catch {
+      // ignore transient meta write error
+    }
+  }
+
+  private pruneReceiptSearches(): void {
+    if (this.closed || this.receiptSearches.size === 0) return;
+    const activeHashes = new Set<string>();
+    for (const tx of this.store.listPendingExecTxs('live')) activeHashes.add(tx.txHash.toLowerCase());
+    for (const tx of this.store.listTipConfirmedTxs('live')) activeHashes.add(tx.txHash.toLowerCase());
+    for (const key of [...this.receiptSearches.keys()]) {
+      if (!activeHashes.has(key.toLowerCase())) {
+        this.receiptSearches.delete(key);
+      }
+    }
   }
 
   private currentWalletFingerprint(): FlashLoopWalletFingerprint | null {
@@ -1676,6 +2392,53 @@ export class ApyxFlashLoopEngine {
       return;
     }
     const intent = parsed.intent;
+    const at = this.now();
+
+    // P2-3：停机超时 TTL 检查（优先取 last_drained_at / last_alive_at / intent.updatedAt 中最新值）
+    const parseMetaTs = (key: string): number | null => {
+      const v = this.store.getMeta(key);
+      if (!v) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const lastDrainedAt = parseMetaTs('last_drained_at');
+    const lastAliveAt = parseMetaTs('last_alive_at');
+    const lastKnownActiveAt = Math.max(
+      lastDrainedAt ?? 0,
+      lastAliveAt ?? 0,
+      intent.updatedAt,
+    );
+    if (this.autoResumeMaxDowntimeMs > 0 && at - lastKnownActiveAt > this.autoResumeMaxDowntimeMs) {
+      const mins = Math.round((at - lastKnownActiveAt) / 60_000);
+      this.blockAutoResume(
+        intent,
+        `服务停机时长已达 ${mins} 分钟（超过自动恢复 TTL 上限 ${Math.round(this.autoResumeMaxDowntimeMs / 60_000)} 分钟），已拒绝自动恢复并保持停止`,
+      );
+      return;
+    }
+
+    // P2-3：持久化滑窗崩溃重启上限（防止崩溃-自动恢复无限循环）
+    let recentRestarts: number[] = [];
+    try {
+      const rawArr = this.store.getMeta('auto_resume_restarts');
+      if (rawArr) {
+        const arr = JSON.parse(rawArr) as unknown;
+        if (Array.isArray(arr)) {
+          recentRestarts = arr.filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && at - n <= this.autoResumeCrashWindowMs);
+        }
+      }
+    } catch {
+      recentRestarts = [];
+    }
+    if (recentRestarts.length >= this.autoResumeMaxCrashesInWindow) {
+      this.store.setMeta('auto_resume_restarts', JSON.stringify(recentRestarts));
+      this.blockAutoResume(
+        intent,
+        `近 ${Math.round(this.autoResumeCrashWindowMs / 60_000)} 分钟内已累计自动恢复重启 ${recentRestarts.length} 次（达上限 ${this.autoResumeMaxCrashesInWindow} 次），已熔断自动恢复`,
+      );
+      return;
+    }
+
     if (this.haltReason !== null) {
       this.blockAutoResume(intent, `存在未清除的循环贷熔断停机原因，已拒绝自动恢复：${this.haltReason}`);
       return;
@@ -1693,18 +2456,30 @@ export class ApyxFlashLoopEngine {
         this.blockAutoResume(intent, '循环贷金库或 Operator 身份已变更，已拒绝自动恢复实盘');
         return;
       }
-      if (this.configState.config.enableBinanceHedge) {
-        if (!intent.enableBinanceHedge || !intent.binanceAccountKey) {
+      const needHedgeBindingCheck = this.hedgeActiveForCurrentConfig()
+        || this.store.listActivePositions('live').some(p => !isZero(sub(p.hedgeQty, p.unwoundHedgeQty)) || p.status === 'hedging')
+        || this.store.listUnsettledHedges().some(h => h.mode === 'live');
+      if (needHedgeBindingCheck) {
+        const expectedAccKey = intent.binanceAccountKey
+          ?? this.store.listActivePositions('live').find(p => p.binanceAccountKey)?.binanceAccountKey
+          ?? this.store.listUnsettledHedges().find(h => h.mode === 'live' && h.binanceAccountKey)?.binanceAccountKey
+          ?? null;
+        if (this.hedgeActiveForCurrentConfig() && (!intent.enableBinanceHedge || !intent.binanceAccountKey)) {
           this.blockAutoResume(intent, '当前已开启 Binance 对冲但重启前未完成对冲账户二次确认，已拒绝自动恢复实盘');
           return;
         }
-        if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
+        if (expectedAccKey && (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== expectedAccKey)) {
           this.blockAutoResume(intent, 'Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
           return;
         }
       }
     }
-    const at = this.now();
+    recentRestarts.push(at);
+    try {
+      this.store.setMeta('auto_resume_restarts', JSON.stringify(recentRestarts));
+    } catch {
+      // ignore meta write error
+    }
     this.pendingAutoResume = {
       intent,
       createdAt: at,
@@ -1723,8 +2498,8 @@ export class ApyxFlashLoopEngine {
     };
   }
 
-  private scheduleHalt(reason: string): void {
-    const p = this.triggerHalt(reason).catch(err => {
+  private scheduleHalt(reason: string, kind: FlashLoopHaltKind = 'security'): void {
+    const p = this.triggerHalt(reason, kind).catch(err => {
       this.log(`异步触发循环贷熔断异常：${sanitizeFlashLoopError(err)}`);
     }).finally(() => {
       this.pendingHalts.delete(p);
@@ -1732,9 +2507,11 @@ export class ApyxFlashLoopEngine {
     this.pendingHalts.add(p);
   }
 
-  private async triggerHalt(reason: string): Promise<void> {
+  private async triggerHalt(reason: string, kind: FlashLoopHaltKind = 'security'): Promise<void> {
     this.controlEpoch++;
     this.stopBlockWatcher();
+    this.stopMevShareStream();
+    this.releaseL205Activation();
     const hadPending = this.pendingAutoResume;
     this.pendingAutoResume = null;
     this.confirmedBinanceAccountKey = null;
@@ -1749,19 +2526,23 @@ export class ApyxFlashLoopEngine {
         lastError: reason,
       };
     }
-    if (this.status === 'halted' && this.haltReason === reason) return;
+    // 红线 #4：安全类熔断优先级永远高于运维类熔断，绝不被后续 ops 降级覆写
+    const effectiveKind: FlashLoopHaltKind = this.haltKind === 'security' || kind === 'security' ? 'security' : 'ops';
+    if (this.status === 'halted' && this.haltReason === reason && this.haltKind === effectiveKind) return;
     this.status = 'halted';
     this.haltReason = reason;
+    this.haltKind = effectiveKind;
     this.lastError = reason;
     try {
       this.store.tx(() => {
         this.store.setMeta('halt_reason', reason);
+        this.store.setMeta('halt_kind', effectiveKind);
         this.store.clearRuntimeIntent();
       });
     } catch (err) {
       this.log(`落盘 halt_reason 失败：${sanitizeFlashLoopError(err)}`);
     }
-    this.onAlert?.('apyx-fault', `【Apyx 循环贷熔断停机】${reason}`);
+    this.onAlert?.('apyx-fault', `【Apyx 循环贷熔断停机（${effectiveKind === 'security' ? '安全级' : '运维级'}）】${reason}`);
   }
 
   private resolveEthPriceUsd(): number {
@@ -1802,6 +2583,8 @@ export class ApyxFlashLoopEngine {
     if (this.pendingAutoResume !== null) return true;
     if (this.store.listActivePositions().length > 0) return true;
     if (this.store.listPendingTxs().length > 0) return true;
+    if (this.store.listTipConfirmedTxs('live').length > 0) return true;
+    if (this.onchainStatus?.positionState && this.onchainStatus.positionState.debt > 0n) return true;
     return false;
   }
 
@@ -1828,17 +2611,16 @@ export class ApyxFlashLoopEngine {
     return reasons;
   }
 
-  /** 供 CoW ApyxExecEngine、native-spread 与 aster-wick L205 双向防撞使用（P1-5 加固）。 */
+  /** 供 CoW ApyxExecEngine、native-spread 与 aster-wick L205 双向防撞使用（P1-7 加固）。 */
   busySymbols(): ReadonlySet<string> {
-    const cfg = this.configState.config;
-    if (this.busy().length > 0 && cfg.enableBinanceHedge) {
+    if (this.busy().length > 0 && this.hedgeActiveForCurrentConfig()) {
       return new Set([APYX_HEDGE_SYMBOL]);
     }
     const activeLive = this.store.listActivePositions('live');
     const hasHedgeExposureOrPending = activeLive.some(p =>
       cmp(sub(p.hedgeQty, p.unwoundHedgeQty), '0') > 0
       || p.status === 'hedging'
-      || p.status === 'attention',
+      || (p.status === 'attention' && (!isZero(p.hedgeQty) || !isZero(p.unwoundHedgeQty) || p.binanceAccountKey !== null)),
     );
     if (hasHedgeExposureOrPending) {
       return new Set([APYX_HEDGE_SYMBOL]);
@@ -1852,7 +2634,8 @@ export class ApyxFlashLoopEngine {
         const ctx = JSON.parse(tx.contextJson) as Partial<OpenTxContext>;
         return ctx.enableBinanceHedge === true;
       } catch {
-        return false;
+        // P1-7：JSON 损坏时 fail-closed 视为占用 STRCUSDT
+        return true;
       }
     });
     if (pendingOpensWithHedge) {
@@ -2041,6 +2824,42 @@ export class ApyxFlashLoopEngine {
     this.watcherStatus = idleWatcherStatus(this.resolveEffectiveWsUrl() !== null);
   }
 
+  private stopMevShareStream(): void {
+    if (this.mevShareStream) {
+      this.mevShareStream.stop();
+      this.mevShareStream = null;
+    }
+    this.mevShareStatus = null;
+  }
+
+  private startMevShareStream(): void {
+    this.stopMevShareStream();
+    if (this.closed || this.draining || this.status !== 'running' || this.mode !== 'live') return;
+    if (!this.configState.config.mevShareEnabled || !this.wallet) return;
+    try {
+      const stream = createMevShareStream({
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+        onHint: hint => {
+          void this.onMevShareHint(hint).catch(err => {
+            this.log(`MEV-Share hint 处理异常：${sanitizeFlashLoopError(err)}`);
+          });
+        },
+        onStatusChange: st => {
+          this.mevShareStatus = st;
+        },
+        log: (level, message) => {
+          if (level === 'error' || level === 'warn') this.log(`[mev-share:${level}] ${message}`);
+        },
+      });
+      this.mevShareStream = stream;
+      stream.start();
+      this.mevShareStatus = stream.getStatus();
+    } catch (err) {
+      this.log(`启动 MEV-Share SSE 流失败：${sanitizeFlashLoopError(err)}`);
+    }
+  }
+
   private startBlockWatcher(): void {
     this.stopBlockWatcher();
     if (this.closed || this.draining || this.status !== 'running') return;
@@ -2065,8 +2884,11 @@ export class ApyxFlashLoopEngine {
         }
         return snap.blockNumber;
       },
-      onNewBlock: (blockNumber, _receivedAt, _source) => {
-        this.onBlockHead(blockNumber);
+      onNewBlock: (blockNumber, _receivedAt, _source, head) => {
+        this.onBlockHead(blockNumber, head);
+      },
+      onSwapLog: event => {
+        this.onCurveSwapLog(event);
       },
       onStatusChange: status => {
         this.watcherStatus = status;
@@ -2080,11 +2902,65 @@ export class ApyxFlashLoopEngine {
     this.watcher = watcher;
     watcher.start();
     this.watcherStatus = watcher.getStatus();
+    this.startMevShareStream();
+  }
+
+  private onCurveSwapLog(event: CurveSwapLogEvent): void {
+    if (event.removed || this.closed || this.draining || this.status !== 'running') return;
+    const t = this.now();
+    if (t - this.lastSwapTriggerAt < 1_500) return;
+    this.lastSwapTriggerAt = t;
+    this.onWakeFeed?.();
+    const targetBlock = event.blockNumber ?? this.lastBlockNumber ?? this.getMonitorSnapshot().blockNumber;
+    if (targetBlock !== null && targetBlock > 0) {
+      this.onBlockHead(targetBlock);
+    }
+  }
+
+  private async onMevShareHint(hint: MevShareHintEvent): Promise<void> {
+    if (
+      this.closed || this.draining || this.status !== 'running' || this.mode !== 'live'
+      || !this.configState.config.mevShareEnabled || !this.wallet
+    ) {
+      return;
+    }
+    const tickEpoch = this.controlEpoch;
+    const tickSessionId = this.sessionId;
+    const t = this.now();
+    if (this.store.listPendingExecTxs('live', this.vaultAddress(), this.operatorAddress()).length > 0) return;
+    if (this.cooldownUntil !== null && t < this.cooldownUntil) return;
+    const snap = this.getMonitorSnapshot();
+    const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
+    if (this.controlEpoch !== tickEpoch || this.status !== 'running' || this.ioStopCtrl.signal.aborted) return;
+    const ctx = this.deriveMarketContext(snap, strc.price);
+    const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false });
+    if (!gate.ok) return;
+    // 仅在折价已接近触发区或同块大额 swap hint 时尝试同块 Backrun（canRevert=false 零失败 Gas）
+    if (ctx.discountPct !== null && ctx.discountPct < this.configState.config.minDiscountPct - 2) return;
+    const baseBlock = this.lastBlockNumber ?? this.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
+    if (baseBlock <= 0) return;
+    await this.executeOpenLoop({
+      blockNumber: baseBlock,
+      snap,
+      ctx,
+      routerPreference: this.configState.config.routerPreference,
+      equityUsdc: this.configState.config.equityPerTradeUsdc,
+      expectedEpoch: tickEpoch,
+      expectedSessionId: tickSessionId,
+      signal: this.ioStopCtrl.signal,
+      manual: false,
+      mevShareHint: hint,
+    }).catch(err => {
+      this.log(`MEV-Share Backrun 跳过（${hint.hash.slice(0, 12)}）：${sanitizeFlashLoopError(err)}`);
+    });
   }
 
   /** 单飞处理区块头推进：新块到达立即调度块 N+1 评估，并发到达时合并至最新块号绝不重叠。 */
-  private onBlockHead(blockNumber: number): void {
+  private onBlockHead(blockNumber: number, head?: BlockHeadInfo): void {
     if (this.closed || this.draining) return;
+    if (head && (this.lastBlockHead === null || head.number >= this.lastBlockHead.number)) {
+      this.lastBlockHead = head;
+    }
     if (this.lastBlockNumber === null || blockNumber > this.lastBlockNumber) {
       this.lastBlockNumber = blockNumber;
     }
@@ -2139,17 +3015,36 @@ export class ApyxFlashLoopEngine {
         this.log(`冷启动恢复发现 ${hedgeRecov.attentionIds.length} 笔需人工核对的 STRC 对冲仓`);
       }
 
-      // 恢复在途对冲/平仓持仓（实盘已确认开仓但崩溃前未完成对冲时立即补对冲；崩溃遗留 unwinding 且无在途 deloop 时补平剩余空单，P0-3）
+      // 恢复在途对冲/平仓持仓（实盘已确认开仓但崩溃前未完成对冲时立即补对冲；崩溃遗留 unwinding 且无在途 deloop 时补平剩余空单，P0-3 / P1-6 / P2-6）
       const activeLive = this.store.listActivePositions('live');
       const pendingDeloops = this.store.listPendingExecTxs('live').filter(tx => tx.kind === 'deloop');
       for (const pos of activeLive) {
         if (signal.aborted || this.closed) break;
-        if (pos.status === 'hedging' && this.configState.config.enableBinanceHedge) {
-          const outcome = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
-          if (outcome.ok) {
-            const fresh = this.store.getPosition(pos.id);
-            if (fresh && fresh.status === 'hedging') {
-              this.store.updatePosition({ ...fresh, status: 'hedged', updatedAt: this.now() });
+        if (pos.status === 'hedging') {
+          if (this.configState.config.enableBinanceHedge) {
+            const outcome = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
+            if (outcome.ok) {
+              const fresh = this.store.getPosition(pos.id);
+              if (fresh && fresh.status === 'hedging') {
+                this.store.updatePosition({ ...fresh, status: 'hedged', updatedAt: this.now() });
+              }
+            }
+          } else {
+            // P2-6：崩溃重启前对冲未完成但当前已关闭 enableBinanceHedge，绝不永久搁置在 hedging 状态
+            const marketSpec = (pos.marketId ? findFlashLoopMarketById(pos.marketId) : null)
+              ?? getFlashLoopMarket(pos.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc');
+            const needsHedge = marketSpec.requiresStrcHedge && pos.hedgeRatio > 0;
+            if (!needsHedge) {
+              this.store.updatePosition({ ...pos, status: 'hedged', updatedAt: this.now() });
+            } else {
+              const reason = '冷启动恢复发现持仓在 STRC 对冲完成前已关闭对冲开关（enableBinanceHedge=false），存在未对冲裸露风险，请人工核对';
+              this.store.updatePosition({
+                ...pos,
+                status: 'attention',
+                attentionReason: reason,
+                updatedAt: this.now(),
+              });
+              this.scheduleHalt(reason, 'ops');
             }
           }
         } else if (pos.status === 'unwinding') {
@@ -2165,8 +3060,15 @@ export class ApyxFlashLoopEngine {
             const excessShort = cmp(netShort, targetRemShort) > 0 ? sub(netShort, targetRemShort) : '0';
             let unwindOk = true;
             if (cmp(excessShort, '0') > 0) {
-              const unwindRes = await this.hedger.unwindShort(pos.id, excessShort, this.configState.config, signal);
-              unwindOk = unwindRes.ok;
+              const issue = this.hedger.accountIssue(pos);
+              if (issue) {
+                this.store.updatePosition({ ...pos, status: 'attention', attentionReason: issue, updatedAt: this.now() });
+                this.scheduleHalt(`冷启动恢复平空账户校验失败：${issue}`, 'security');
+                unwindOk = false;
+              } else {
+                const unwindRes = await this.hedger.unwindShort(pos.id, excessShort, this.configState.config, signal);
+                unwindOk = unwindRes.ok;
+              }
             }
             if (unwindOk && !signal.aborted) {
               this.tryFinalizePosition(pos.id, false);
@@ -2223,11 +3125,55 @@ export class ApyxFlashLoopEngine {
     };
   }
 
+  private createExecutionRpc(wallet: FlashLoopWalletFile | null, signal: AbortSignal): RpcClient {
+    const urls = resolveFlashLoopRpcUrls(wallet, this.configState.config.rpcUrls);
+    if (this.customRpcFactory) {
+      if (urls.length <= 1) return this.customRpcFactory(urls[0] ?? resolveFlashLoopRpcUrl(wallet), signal);
+      // 保留单测自定义 createRpcClient，但在显式配置多 RPC（wallet.rpcUrls / config.rpcUrls）时启用故障转移
+      const hasExplicitMulti = (wallet?.rpcUrls?.length ?? 0) > 0 || this.configState.config.rpcUrls.length > 0;
+      if (!hasExplicitMulti) return this.customRpcFactory(resolveFlashLoopRpcUrl(wallet), signal);
+      return createFailoverFlashLoopRpc({
+        urls,
+        createClient: url => this.customRpcFactory!(url, signal),
+        signal,
+        now: this.now,
+        initialHighWatermark: this.lastBlockNumber ?? 0,
+      });
+    }
+    if (urls.length > 1) {
+      return createFailoverFlashLoopRpc({
+        urls,
+        fetchImpl: this.fetchImpl,
+        signal,
+        now: this.now,
+        initialHighWatermark: this.lastBlockNumber ?? 0,
+      });
+    }
+    return this.makeRpc(resolveFlashLoopRpcUrl(wallet), signal);
+  }
+
   private async readBoundFlashLoopVault(
     rpc: RpcClient,
     wallet: FlashLoopWalletFile,
     recordHeight = true,
+    allowHeadReuse = false,
   ): Promise<FlashLoopOnchainStatus> {
+    const key = this.vaultHeightKey(wallet);
+    const seenHeight = this.vaultSeenHeight.get(key) ?? 0;
+    const head = allowHeadReuse ? this.lastBlockHead : null;
+    const isFreshHead = head !== null && (
+      head.number > seenHeight
+      || (head.number === seenHeight && Boolean(head.hash) && head.hash !== this.lastConsumedBlockHeadHash)
+    );
+    const usableHeader = isFreshHead
+      && head.timestamp !== null
+      && head.baseFeePerGasWei !== null
+      && vaultHeadIsCurrent(head.number, head.timestamp, this.now(), seenHeight)
+      ? head
+      : null;
+    if (usableHeader && usableHeader.hash) {
+      this.lastConsumedBlockHeadHash = usableHeader.hash;
+    }
     const live = await readFlashLoopOnchainState(
       rpc,
       flashLoopVaultAddress(wallet),
@@ -2235,9 +3181,11 @@ export class ApyxFlashLoopEngine {
       flashLoopExpectedCodeHash(wallet),
       flashLoopMarketId(wallet),
       this.now,
+      {
+        ...(usableHeader ? { blockHeader: usableHeader } : {}),
+        ...(wallet.adapterAddress ? { adapterAddress: wallet.adapterAddress } : {}),
+      },
     );
-    const key = this.vaultHeightKey(wallet);
-    const seenHeight = this.vaultSeenHeight.get(key) ?? 0;
     const currentHead = vaultHeadIsCurrent(live.blockNumber, live.blockTimestamp, this.now(), seenHeight);
     if (live.codeVerified && !live.error && !currentHead) {
       live.error = '节点最新区块滞后、超前或低于已核实的金库区块';
@@ -2248,7 +3196,12 @@ export class ApyxFlashLoopEngine {
     return live;
   }
 
-  private async refreshWalletOnchainState(signal: AbortSignal, force = false, minBlockNumber?: number): Promise<boolean> {
+  private async refreshWalletOnchainState(
+    signal: AbortSignal,
+    force = false,
+    minBlockNumber?: number,
+    allowHeadReuse = false,
+  ): Promise<boolean> {
     if (!this.wallet || this.closed || signal.aborted) return false;
     const t = this.now();
     if (!force && minBlockNumber === undefined && t - this.lastWalletPollAt < WALLET_STATE_POLL_MS) {
@@ -2257,7 +3210,7 @@ export class ApyxFlashLoopEngine {
     const wallet = this.ensureWalletOnDisk(this.wallet);
     if (!wallet) return false;
     const epoch = this.walletEpoch;
-    const rpc = this.makeRpc(resolveFlashLoopRpcUrl(wallet), signal);
+    const rpc = this.createExecutionRpc(wallet, signal);
     const retryDelaysMs = minBlockNumber !== undefined ? [0, 250, 500, 1_000] : [0];
     let updated = false;
     for (let i = 0; i < retryDelaysMs.length; i++) {
@@ -2265,7 +3218,7 @@ export class ApyxFlashLoopEngine {
       if (delay > 0) await this.sleep(delay, signal);
       if (epoch !== this.walletEpoch || this.closed || signal.aborted) return false;
       try {
-        const next = await this.readBoundFlashLoopVault(rpc, wallet);
+        const next = await this.readBoundFlashLoopVault(rpc, wallet, true, allowHeadReuse && i === 0 && minBlockNumber === undefined);
         if (epoch !== this.walletEpoch || this.closed) return false;
         this.onchainStatus = next;
         this.onchainError = next.error;
@@ -2287,7 +3240,7 @@ export class ApyxFlashLoopEngine {
   }
 
   private async refreshL205Status(signal: AbortSignal, force = false): Promise<void> {
-    if (!this.configState.config.enableBinanceHedge) {
+    if (!this.hedgeActiveForCurrentConfig()) {
       this.l205BlockedReason = null;
       return;
     }
@@ -2300,6 +3253,41 @@ export class ApyxFlashLoopEngine {
     this.lastL205CheckAt = t;
 
     try {
+      const key = hedgeAccountKey(this.binanceBinding);
+      if (!key) {
+        this.l205BlockedReason = 'Binance 执行账户绑定无效';
+        return;
+      }
+
+      // P1-7 / S5：接入共享 L205 协调器（支持 CoW 与循环贷共享 STRCUSDT 子账本，并在途严禁清错）
+      if (this.l205Coordinator) {
+        const res = await this.l205Coordinator.verifyAccount({
+          engineId: 'flash_loop',
+          binance: this.binance,
+          binding: this.binanceBinding,
+          signal,
+          queued: force,
+          extraExternal: {
+            readLocalL205: this.readLocalL205,
+            peerBusySymbols: this.peerBusySymbols,
+          },
+          selfLedgerFallback: this.readSelfLedger(key),
+        });
+        if (res.status === 'busy_inflight') {
+          // 严禁在途清空既有 l205BlockedReason（fail-closed）
+          return;
+        }
+        if (res.status === 'blocked') {
+          this.l205BlockedReason = res.reason ?? 'L205 共享子账本核验未通过';
+          if (res.driftKind === 'adl_deficit') {
+            this.onAlert?.('apyx-fault', `【Apyx 循环贷 L205 ADL 告警】${this.l205BlockedReason}`);
+          }
+          return;
+        }
+        this.l205BlockedReason = null;
+        return;
+      }
+
       if (this.readLocalL205) {
         const local = this.readLocalL205();
         const hit = local.get(APYX_HEDGE_SYMBOL);
@@ -2312,14 +3300,53 @@ export class ApyxFlashLoopEngine {
         this.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被 Apyx CoW 或其他模块占用`;
         return;
       }
-      const activeLive = this.store.listActivePositions('live');
-      let ownNetShort = '0';
-      for (const p of activeLive) {
-        const net = sub(p.hedgeQty, p.unwoundHedgeQty);
-        if (cmp(net, '0') > 0) ownNetShort = add(ownNetShort, net);
+      // P1-7：在途对冲期间严禁清空既有阻断原因（绝不 fail-open）
+      if (this.hedger.activeInFlightCount() > 0) {
+        return;
       }
+
+      const ledger = this.readSelfLedger(key);
+      if (ledger.ledgerError) {
+        this.l205BlockedReason = `L205 本地账本异常：${ledger.ledgerError}`;
+        return;
+      }
+      if (ledger.hasUnknownBinding) {
+        this.l205BlockedReason = 'L205 阻断：存在原 Binance 账户不明的实盘循环贷持仓或委托';
+        return;
+      }
+
+      // 优先通过 binance.account() 强校验真实账户 UID + 持仓 + 挂单（P1-6 / P1-7）
+      if (typeof this.binance.account === 'function') {
+        const snap = await this.hedger.readBoundAccount(signal);
+        if (this.hedger.activeInFlightCount() > 0) return;
+        let remoteShort = '0';
+        for (const row of snap.positions) {
+          if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
+          if (row.side === 'long' && !isZero(row.quantity)) {
+            this.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`;
+            return;
+          }
+          if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
+        }
+        const diff = cmp(remoteShort, ledger.ownNetShort);
+        if (diff !== 0) {
+          this.l205BlockedReason = diff < 0
+            ? `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）低于本模块账本（${ledger.ownNetShort}）（疑似 ADL 减仓或外部平仓）`
+            : `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）超出本模块账本（${ledger.ownNetShort}）`;
+          return;
+        }
+        const extOpen = snap.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
+        if (extOpen.length > 0) {
+          this.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
+          return;
+        }
+        this.l205BlockedReason = null;
+        return;
+      }
+
       if (this.binance.nativePositions) {
         const posSnap = await this.binance.nativePositions(this.binanceBinding, { symbols: [APYX_HEDGE_SYMBOL], signal });
+        if (this.hedger.activeInFlightCount() > 0) return;
         let remoteShort = '0';
         for (const row of posSnap.positions) {
           if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
@@ -2329,13 +3356,14 @@ export class ApyxFlashLoopEngine {
           }
           if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
         }
-        if (this.hedger.activeInFlightCount() === 0 && cmp(remoteShort, ownNetShort) !== 0) {
-          this.l205BlockedReason = `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）与本模块账本（${ownNetShort}）不一致`;
+        if (cmp(remoteShort, ledger.ownNetShort) !== 0) {
+          this.l205BlockedReason = `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）与本模块账本（${ledger.ownNetShort}）不一致`;
           return;
         }
       }
-      if (this.binance.allOpenOrderSymbols && this.hedger.activeInFlightCount() === 0) {
+      if (this.binance.allOpenOrderSymbols) {
         const openSyms = await this.binance.allOpenOrderSymbols(this.binanceBinding, { signal });
+        if (this.hedger.activeInFlightCount() > 0) return;
         if (openSyms.some(s => s.toUpperCase() === APYX_HEDGE_SYMBOL)) {
           this.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
           return;
@@ -2391,9 +3419,12 @@ export class ApyxFlashLoopEngine {
   // ---- Market & Anchor Derivation ----
 
   private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null): {
+    marketMeta: ActiveFlashLoopMarketMeta;
     morphoMarket: ApyxSnapshotView['morpho']['markets'][number] | null;
     availableUsdc6: bigint | null;
     availableUsdc: number | null;
+    totalSupplyRaw: bigint | null;
+    totalBorrowRaw: bigint | null;
     utilization: number | null;
     borrowApy: number | null;
     oraclePrice24: bigint | null;
@@ -2405,32 +3436,51 @@ export class ApyxFlashLoopEngine {
     effectiveAnchorCr: number | null;
     anchorOk: boolean;
     anchorReason: string | null;
+    oracleSkewDetected: boolean;
     offHours: boolean;
     apxSpotBuyPrice: number | null;
     apxSpotSellPrice: number | null;
+    apyInApxBuy: number | null;
+    apyInApxSell: number | null;
     apySpotBuyPrice: number | null;
+    apySpotSellPrice: number | null;
     discountPct: number | null;
+    apyNavDiscountPct: number | null;
+    apyNavExitCrRatioPct: number | null;
     realAnchorLtvCapBps: number | null;
+    currentLtvPct: number | null;
+    projectedLtvPct: number | null;
   } {
     const cfg = this.configState.config;
-    const market = snap.morpho.markets.find(m => lower(m.marketId) === MORPHO_MARKET_ID_LOWER) ?? null;
+    const marketMeta = this.activeMarketMeta();
+    const market = snap.morpho.markets.find(m => lower(m.marketId) === marketMeta.marketIdLower) ?? null;
     const oc = this.onchainStatus;
     const ps = oc?.positionState ?? null;
     const vs = oc?.vaultState ?? null;
+    const loanDec = marketMeta.loanDecimals;
+    const oracleDecimals = 36 + loanDec - marketMeta.collateralDecimals; // USDC=24, apxUSD=36
+
+    const scaleToLoanRaw = (val: number | null | undefined): bigint | null => {
+      if (val === null || val === undefined || !Number.isFinite(val) || val < 0) return null;
+      const units6 = BigInt(Math.max(0, Math.round(val * 1e6)));
+      return loanDec >= 6 ? units6 * (10n ** BigInt(loanDec - 6)) : units6 / (10n ** BigInt(6 - loanDec));
+    };
 
     const availableUsdc6 = ps
       ? ps.morphoAvailableLoan
-      : (market?.liquidityAssets !== null && market?.liquidityAssets !== undefined && Number.isFinite(market.liquidityAssets)
-        ? BigInt(Math.max(0, Math.round(market.liquidityAssets * 1e6)))
-        : null);
-    const availableUsdc = availableUsdc6 !== null ? scaleBigInt(availableUsdc6, APYX_DECIMALS.usdc, 2) : null;
+      : scaleToLoanRaw(market?.liquidityAssets);
+    const availableUsdc = availableUsdc6 !== null ? scaleBigInt(availableUsdc6, loanDec, 2) : null;
+    const totalSupplyRaw = scaleToLoanRaw(market?.supplyAssets);
+    const totalBorrowRaw = scaleToLoanRaw(market?.borrowAssets);
 
     const oraclePrice24 = ps && ps.oraclePrice > 0n
       ? ps.oraclePrice
-      : (market?.oraclePrice !== null && market?.oraclePrice !== undefined && Number.isFinite(market.oraclePrice) && market.oraclePrice > 0
-        ? BigInt(Math.round(market.oraclePrice * 1e8)) * 10n ** 16n
-        : null);
-    const oraclePrice = oraclePrice24 !== null ? scaleBigInt(oraclePrice24, 24, 6) : null;
+      : (market?.oraclePriceRaw && /^\d+$/.test(market.oraclePriceRaw) && BigInt(market.oraclePriceRaw) > 0n
+        ? BigInt(market.oraclePriceRaw)
+        : (market?.oraclePrice !== null && market?.oraclePrice !== undefined && Number.isFinite(market.oraclePrice) && market.oraclePrice > 0
+          ? BigInt(Math.round(market.oraclePrice * 1e8)) * (10n ** BigInt(oracleDecimals - 8))
+          : null));
+    const oraclePrice = oraclePrice24 !== null ? scaleBigInt(oraclePrice24, oracleDecimals, 6) : null;
 
     const vaultRate18 = oc?.vaultRate18 && BigInt(oc.vaultRate18) > 0n
       ? BigInt(oc.vaultRate18)
@@ -2439,75 +3489,238 @@ export class ApyxFlashLoopEngine {
         : null);
     const vaultRate = vaultRate18 !== null ? scaleBigInt(vaultRate18, 18, 6) : null;
 
-    const cappedCr = oc?.cappedCr1e8 && BigInt(oc.cappedCr1e8) > 0n
-      ? scaleBigInt(BigInt(oc.cappedCr1e8), 8, 6)
-      : snap.protocol.cappedCr;
-    const offHours = snap.protocol.cappedCrOffHours;
-    const book = this.hedger.lastBook();
-    const bookFresh = book && this.now() - book.receivedAt <= STRC_MAX_STALE_MS ? book : null;
-    const strcLiveUsd = strcOverride !== undefined
-      ? strcOverride
-      : (bookFresh
-        ? (Number(bookFresh.bid) + Number(bookFresh.ask)) / 2
-        : (this.mode === 'live' && (this.status === 'running' || this.status === 'paused')
-          ? null
-          : (snap.sources.strc.ok ? snap.strc.markPrice : null)));
-    const minCappedCr = DEFAULT_MIN_CAPPED_CR;
-    // 基准价属于快照那一轮 CR；钱包自读的 CR 已换轮次时不能再配旧基准。
-    // 按喂价更新时间比较：两边对 CR 的小数位处理不同，数值不能直接比。
-    const walletCrUsed = Boolean(oc?.cappedCr1e8 && BigInt(oc.cappedCr1e8) > 0n);
-    const sameCrRound = !walletCrUsed
-      || (oc!.cappedCrUpdatedAtMs !== null && oc!.cappedCrUpdatedAtMs === snap.protocol.cappedCrUpdatedAt);
-    const anchor = computeConservativeAnchor({
-      cappedCr,
-      cappedCrOffHours: offHours,
-      strcRefUsd: sameCrRound ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh)) : null,
-      strcLiveUsd,
-      minCappedCr,
-    });
+    const apxSpotBuyPrice = oc?.inlineCurveApxUsdc?.spotBuyPrice ?? snap.curves.apxUsdc.spotBuyPrice ?? snap.curves.apxUsdc.spotMidPrice;
+    const apxSpotSellPrice = oc?.inlineCurveApxUsdc?.spotSellPrice ?? snap.curves.apxUsdc.spotSellPrice ?? snap.curves.apxUsdc.spotMidPrice;
+    const apyInApxBuy = oc?.inlineCurveApyApx?.spotBuyPrice ?? snap.curves.apyApx.spotBuyPrice ?? snap.curves.apyApx.spotMidPrice ?? vaultRate;
+    const apyInApxSell = oc?.inlineCurveApyApx?.spotSellPrice ?? snap.curves.apyApx.spotSellPrice ?? snap.curves.apyApx.spotMidPrice ?? vaultRate;
 
-    const apxSpotBuyPrice = snap.curves.apxUsdc.spotBuyPrice ?? snap.curves.apxUsdc.spotMidPrice;
-    const apxSpotSellPrice = snap.curves.apxUsdc.spotSellPrice ?? snap.curves.apxUsdc.spotMidPrice;
-    const apyInApx = snap.curves.apyApx.spotBuyPrice ?? snap.curves.apyApx.spotMidPrice ?? vaultRate;
-    const apySpotBuyPrice = apxSpotBuyPrice !== null && apyInApx !== null
-      ? Math.round(apxSpotBuyPrice * apyInApx * 1e6) / 1e6
-      : snap.ratios.apyImpliedUsd;
+    let cappedCr: number | null;
+    let liveEstimatedCr: number | null;
+    let effectiveAnchorCr: number | null;
+    let anchorOk: boolean;
+    let anchorReason: string | null;
+    let oracleSkewDetected = false;
+    let offHours = false;
+    let apySpotBuyPrice: number | null;
+    let apySpotSellPrice: number | null;
 
-    const effectiveAnchorCr = anchor.ok ? anchor.anchorCr : null;
-    const discountPct = effectiveAnchorCr !== null && effectiveAnchorCr > 0 && apxSpotBuyPrice !== null
+    if (!marketMeta.requiresStrcHedge) {
+      // Phase 1 A2：apyUSD / apxUSD 零 STRC 风险池，锚定 1 apxUSD * vaultRate
+      cappedCr = 1;
+      liveEstimatedCr = 1;
+      effectiveAnchorCr = 1;
+      anchorOk = vaultRate18 !== null && vaultRate18 > 0n;
+      anchorReason = anchorOk ? null : '缺少 apyUSD/apxUSD 金库汇率 vaultRate';
+      apySpotBuyPrice = apyInApxBuy;
+      apySpotSellPrice = apyInApxSell;
+    } else {
+      const walletCrUsed = Boolean(oc?.cappedCr1e8 && BigInt(oc.cappedCr1e8) > 0n);
+      cappedCr = walletCrUsed
+        ? scaleBigInt(BigInt(oc!.cappedCr1e8!), 8, 6)
+        : snap.protocol.cappedCr;
+      offHours = snap.protocol.cappedCrOffHours;
+      const book = this.hedger.lastBook();
+      const bookFresh = book && this.now() - book.receivedAt <= STRC_MAX_STALE_MS ? book : null;
+      const strcLiveUsd = strcOverride !== undefined
+        ? strcOverride
+        : (bookFresh
+          ? (Number(bookFresh.bid) + Number(bookFresh.ask)) / 2
+          : (this.mode === 'live' && (this.status === 'running' || this.status === 'paused')
+            ? null
+            : (snap.sources.strc.ok ? snap.strc.markPrice : null)));
+      const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+      // v0.203.1：基准价属于快照那一轮 CR；钱包自读的 CR 已换轮次时不能再配旧基准。
+      // 按喂价更新时间比较：两边对 CR 的小数位处理不同，数值不能直接比。
+      const sameCrRound = !walletCrUsed
+        || (oc!.cappedCrUpdatedAtMs !== null && oc!.cappedCrUpdatedAtMs === snap.protocol.cappedCrUpdatedAt);
+      const strcRefUsd = sameCrRound
+        ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh))
+        : null;
+      const strcRefSource = strcRefUsd !== null ? snap.protocol.strcRefSource : null;
+      const effectiveCrUpdatedAt = walletCrUsed
+        ? (oc!.cappedCrUpdatedAtMs ?? null)
+        : snap.protocol.cappedCrUpdatedAt;
+      const strcOracleUpdatedAt = oc?.inlineStrcOracleUpdatedAtMs ?? snap.protocol.strcOracleUpdatedAt;
+      const anchor = computeConservativeAnchor({
+        cappedCr,
+        cappedCrOffHours: offHours,
+        cappedCrUpdatedAt: effectiveCrUpdatedAt,
+        strcRefUsd,
+        strcRefSource,
+        strcOracleUpdatedAt,
+        strcLiveUsd,
+        nowMs: this.now(),
+        minCappedCr,
+        maxCappedCrStaleMs: CAPPED_CR_MAX_STALE_MS,
+        maxOracleSkewMs: ORACLE_ASYNC_SKEW_MS,
+      });
+      liveEstimatedCr = anchor.liveEstimatedCr;
+      effectiveAnchorCr = anchor.ok ? anchor.anchorCr : null;
+      anchorOk = anchor.ok;
+      anchorReason = anchor.reason;
+      oracleSkewDetected = anchor.oracleSkewDetected === true;
+
+      apySpotBuyPrice = apxSpotBuyPrice !== null && apyInApxBuy !== null
+        ? Math.round(apxSpotBuyPrice * apyInApxBuy * 1e6) / 1e6
+        : snap.ratios.apyImpliedUsd;
+      apySpotSellPrice = apxSpotSellPrice !== null && apyInApxSell !== null
+        ? Math.round(apxSpotSellPrice * apyInApxSell * 1e6) / 1e6
+        : null;
+    }
+
+    // Phase 1 S3：统一 apyUSD 真实全净值开平仓口径（防 apyUSD/apxUSD 折价时盲目平仓）
+    const navBuy = vaultRate18 !== null && effectiveAnchorCr !== null && apySpotBuyPrice !== null
+      ? computeApyFullNavMetrics({
+        marketKey: marketMeta.marketKey,
+        apyExecPrice: apySpotBuyPrice,
+        effectiveAnchorCr,
+        vaultRate18,
+      })
+      : null;
+    const navSell = vaultRate18 !== null && effectiveAnchorCr !== null && apySpotSellPrice !== null
+      ? computeApyFullNavMetrics({
+        marketKey: marketMeta.marketKey,
+        apyExecPrice: apySpotSellPrice,
+        effectiveAnchorCr,
+        vaultRate18,
+      })
+      : null;
+
+    const apyNavDiscountPct = navBuy?.ok ? Math.round(navBuy.discountPct * 100) / 100 : null;
+    const apyNavExitCrRatioPct = navSell?.ok ? Math.round(navSell.crRatioPct * 100) / 100 : null;
+    const legacyApxDiscountPct = marketMeta.requiresStrcHedge && effectiveAnchorCr !== null && effectiveAnchorCr > 0 && apxSpotBuyPrice !== null
       ? Math.round(((effectiveAnchorCr - apxSpotBuyPrice) / effectiveAnchorCr) * 10000) / 100
       : null;
+    const discountPct = apyNavDiscountPct ?? legacyApxDiscountPct;
 
-    const vaultMaxLtvBps = vs ? vs.maxLtvBps : MORPHO_APY_USDC_LLTV_BPS - 400;
-    const realAnchorLtvCapBps = cappedCr !== null && effectiveAnchorCr !== null
-      ? computeRealAnchorLtvCapBps(Math.round(cfg.targetSafeLtvPct * 100), cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
+    const vaultMaxLtvBps = vs ? vs.maxLtvBps : marketMeta.lltvBps - 400;
+    const realAnchorLtvCapBps = !marketMeta.requiresStrcHedge
+      ? Math.min(Math.round(cfg.targetSafeLtvPct * 100), vaultMaxLtvBps)
+      : (cappedCr !== null && effectiveAnchorCr !== null
+        ? computeRealAnchorLtvCapBps(Math.round(cfg.targetSafeLtvPct * 100), cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
+        : null);
+
+    const currentLtvPct = ps && ps.debt > 0n ? Number(ps.ltvBps) / 100 : null;
+    // P0-3：即使周末 STRC 暴跌导致 liveEstimatedCr < minCappedCr 使开仓锚 fail-closed，减险投影 LTV 仍须使用 liveEstimatedCr 避免低估清算风险！
+    const projectionAnchorCr = effectiveAnchorCr ?? liveEstimatedCr;
+    const projectedLtvPct = currentLtvPct !== null
+      ? (marketMeta.requiresStrcHedge && cappedCr !== null && projectionAnchorCr !== null && projectionAnchorCr > 0
+        ? Math.round(computeProjectedLtvPct(currentLtvPct, cappedCr, projectionAnchorCr) * 100) / 100
+        : currentLtvPct)
       : null;
 
+    const inlineBorrowApy = oc?.inlineBorrowApyPct !== null && oc?.inlineBorrowApyPct !== undefined && Number.isFinite(oc.inlineBorrowApyPct)
+      ? oc.inlineBorrowApyPct / 100
+      : null;
+    const effectiveBorrowApy = inlineBorrowApy ?? market?.borrowApy ?? null;
+    const effectiveTotalSupplyRaw = oc?.inlineMorphoMarket?.totalSupplyAssets ?? totalSupplyRaw;
+    const effectiveTotalBorrowRaw = oc?.inlineMorphoMarket?.totalBorrowAssets ?? totalBorrowRaw;
+    const effectiveUtil = oc?.inlineMorphoMarket && oc.inlineMorphoMarket.totalSupplyAssets > 0n
+      ? Number((oc.inlineMorphoMarket.totalBorrowAssets * 10_000n) / oc.inlineMorphoMarket.totalSupplyAssets) / 10_000
+      : (market?.utilization ?? null);
+
     return {
+      marketMeta,
       morphoMarket: market,
       availableUsdc6,
       availableUsdc,
-      utilization: market?.utilization ?? null,
-      borrowApy: market?.borrowApy ?? null,
+      totalSupplyRaw: effectiveTotalSupplyRaw,
+      totalBorrowRaw: effectiveTotalBorrowRaw,
+      utilization: effectiveUtil,
+      borrowApy: effectiveBorrowApy,
       oraclePrice24,
       oraclePrice,
       vaultRate18,
       vaultRate,
       cappedCr,
-      liveEstimatedCr: anchor.liveEstimatedCr,
+      liveEstimatedCr,
       effectiveAnchorCr,
-      anchorOk: anchor.ok,
-      anchorReason: anchor.reason,
+      anchorOk,
+      anchorReason,
+      oracleSkewDetected,
       offHours,
       apxSpotBuyPrice,
       apxSpotSellPrice,
+      apyInApxBuy,
+      apyInApxSell,
       apySpotBuyPrice,
+      apySpotSellPrice,
       discountPct,
+      apyNavDiscountPct,
+      apyNavExitCrRatioPct,
       realAnchorLtvCapBps,
+      currentLtvPct,
+      projectedLtvPct,
     };
   }
 
   // ---- Block N+1 Evaluation & Execution ----
+
+  private checkFundamentalAnomalies(
+    snap: ApyxSnapshotView,
+    ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>,
+  ): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind } {
+    const cfg = this.configState.config;
+
+    // 1) apyVaultRate 回撤 > 1 bps -> 安全级熔断（ERC-4626 正常生息只升不降，出现回撤疑似协议坏账或漏洞）
+    let drawdownBps = snap.protocol.apyVaultRateDrawdownBps ?? null;
+    if (ctx.vaultRate !== null && ctx.vaultRate > 0) {
+      if (this.apyVaultRatePeak === null || ctx.vaultRate > this.apyVaultRatePeak) {
+        this.apyVaultRatePeak = ctx.vaultRate;
+      } else if (drawdownBps === null && this.apyVaultRatePeak > 0) {
+        drawdownBps = ((this.apyVaultRatePeak - ctx.vaultRate) / this.apyVaultRatePeak) * 10_000;
+      }
+    }
+    if (drawdownBps !== null && Number.isFinite(drawdownBps) && drawdownBps > APY_VAULT_RATE_MAX_DRAWDOWN_BPS) {
+      return {
+        ok: false,
+        code: 'apy_vault_rate_drawdown',
+        message: `apyUSD 金库汇率 apyVaultRate 发生异常回撤 ${drawdownBps.toFixed(2)} bps（> ${APY_VAULT_RATE_MAX_DRAWDOWN_BPS} bps），疑似坏账风险，已触发安全熔断`,
+        halt: true,
+        haltKind: 'security',
+      };
+    }
+
+    // 2) apxTotalSupply 异常增发 > 10% -> 安全级熔断
+    let supplyChangePct = snap.protocol.apxSupplyChangePct ?? null;
+    if (snap.protocol.apxTotalSupply !== null && snap.protocol.apxTotalSupply > 0) {
+      if (this.apxSupplyBaseline === null) {
+        this.apxSupplyBaseline = snap.protocol.apxTotalSupply;
+      } else if (supplyChangePct === null && this.apxSupplyBaseline > 0) {
+        supplyChangePct = ((snap.protocol.apxTotalSupply - this.apxSupplyBaseline) / this.apxSupplyBaseline) * 100;
+      }
+    }
+    if (supplyChangePct !== null && Number.isFinite(supplyChangePct) && supplyChangePct > APX_SUPPLY_SPIKE_PCT) {
+      return {
+        ok: false,
+        code: 'apx_supply_spike',
+        message: `apxUSD 总供应量短时异常增发 +${supplyChangePct.toFixed(2)}%（> ${APX_SUPPLY_SPIKE_PCT}%），疑似铸币异常，已触发安全熔断`,
+        halt: true,
+        haltKind: 'security',
+      };
+    }
+
+    // 3) 链上 Capped CR 单轮骤降 >= crDropStepPct -> 运维级熔断（立即停开新仓，但允许红线 #4 健康因子 Keeper 减险）
+    if (ctx.marketMeta.requiresStrcHedge && ctx.cappedCr !== null && ctx.cappedCr > 0) {
+      const prevCr = this.lastKnownCappedCr;
+      this.lastKnownCappedCr = ctx.cappedCr;
+      const stepPct = cfg.crDropStepPct ?? DEFAULT_CR_DROP_STEP_PCT;
+      if (prevCr !== null && prevCr > 0 && ctx.cappedCr < prevCr) {
+        const dropPct = ((prevCr - ctx.cappedCr) / prevCr) * 100;
+        if (dropPct >= stepPct) {
+          return {
+            ok: false,
+            code: 'cr_step_drop',
+            message: `链上 Capped CR 单次骤降 ${dropPct.toFixed(2)}%（${prevCr.toFixed(4)} → ${ctx.cappedCr.toFixed(4)}，>= ${stepPct}%），已触发防接飞刀熔断`,
+            halt: true,
+            haltKind: 'ops',
+          };
+        }
+      }
+    }
+
+    return { ok: true };
+  }
 
   private async evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void> {
     if (this.closed || this.draining || this.status !== 'running' || signal.aborted) return;
@@ -2517,43 +3730,52 @@ export class ApyxFlashLoopEngine {
     const t = this.now();
     this.lastTickAt = t;
 
-    // 1) 首要结清在途链上交易（使块 N+1 刚确认即立刻触发对冲或平仓）
+    // 1) 首要结清在途链上交易与未终局 tip_confirmed 交易（Stage 1 + Stage 2 统一经 reconcileQueue 串行执行）
     await this.reconcilePendingTxs(signal);
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
 
-    // 2) 刷新链上金库状态（实盘每块/按需刷新，验证 L207 凭据仍在磁盘）
-    if (this.wallet) {
-      await this.refreshWalletOnchainState(signal, this.mode === 'live');
-      if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
-    }
-
+    // 2) Phase 1 S4：并行执行链上金库刷新、STRC 盘口采样与 L205 检查，压缩端到端延迟
     const snap = this.getMonitorSnapshot();
-    const strc = await this.sampleStrcPrice(snap, signal);
+    const needL205 = this.mode === 'live' && this.hedgeActiveForCurrentConfig();
+    const [, strc] = await Promise.all([
+      this.wallet ? this.refreshWalletOnchainState(signal, this.mode === 'live', undefined, true) : Promise.resolve(false),
+      this.activeMarketMeta().requiresStrcHedge
+        ? this.sampleStrcPrice(snap, signal)
+        : Promise.resolve({ price: null, fresh: true }),
+      needL205 ? this.refreshL205Status(signal, false) : Promise.resolve(),
+    ]);
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
 
-    if (this.mode === 'live' && cfg.enableBinanceHedge) {
-      await this.refreshL205Status(signal, false);
-      if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
-    }
-
-    // 3) 检查 STRC 急跌熔断
-    const drop5m = this.computeStrcDrop5mPct();
-    if (drop5m !== null && drop5m >= cfg.maxStrcDropPct) {
-      this.cooldownUntil = t + cfg.cooldownSec * 1000;
-      this.lastError = `STRC 5 分钟急跌 ${drop5m.toFixed(2)}%（>= ${cfg.maxStrcDropPct}%），冷却 ${cfg.cooldownSec}s 暂停新开循环贷`;
-      this.onAlert?.('apyx-fault', `【Apyx 循环贷 STRC 急跌熔断】${this.lastError}`);
+    // 3) 检查 STRC 急跌熔断（仅 USDC/STRC 市场）
+    if (this.activeMarketMeta().requiresStrcHedge) {
+      const drop5m = this.computeStrcDrop5mPct();
+      if (drop5m !== null && drop5m >= cfg.maxStrcDropPct) {
+        this.cooldownUntil = t + cfg.cooldownSec * 1000;
+        this.lastError = `STRC 5 分钟急跌 ${drop5m.toFixed(2)}%（>= ${cfg.maxStrcDropPct}%），冷却 ${cfg.cooldownSec}s 暂停新开循环贷`;
+        this.onAlert?.('apyx-fault', `【Apyx 循环贷 STRC 急跌熔断】${this.lastError}`);
+      }
     }
 
     const ctx = this.deriveMarketContext(snap, strc.price);
 
-    // 4) 检查已对冲持仓的自动回归退出与紧急 LTV 减仓（即使处于开仓冷却或 Morpho 100% 利用率也照常允许平仓！）
+    // 4) 基本面异常前置核查（apyVaultRate 回撤 / apxTotalSupply 增发 / Capped CR 单轮骤降）
+    const fundamental = this.checkFundamentalAnomalies(snap, ctx);
+    if (!fundamental.ok && fundamental.halt) {
+      await this.triggerHalt(fundamental.message, fundamental.haltKind);
+      return;
+    }
+
+    // 5) 检查已对冲持仓的自动回归退出、高利率退出、周末投影 LTV 降杠杆与紧急 LTV 减仓（不受开仓冷却或 100% 利用率阻塞！）
     await this.evaluateActivePositionExits(blockNumber, ctx, signal, tickEpoch, tickSessionId);
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
 
-    // 5) 开仓门禁检查
-    if (!this.canOpenNewLoop(snap, strc.fresh, ctx, t)) return;
+    // 6) 开仓门禁检查
+    if (!this.canOpenNewLoop(snap, strc.fresh, ctx, t)) {
+      this.persistAliveHeartbeat();
+      return;
+    }
 
-    // 6) 执行开仓规划、三路并行比价与（观察演练 / 实盘块 N+1 提交）
+    // 7) 执行开仓规划、并行比价与（观察演练 / 实盘块 N+1 提交）
     await this.executeOpenLoop({
       blockNumber,
       snap,
@@ -2565,6 +3787,7 @@ export class ApyxFlashLoopEngine {
       signal,
       manual: false,
     });
+    this.persistAliveHeartbeat();
   }
 
   private async readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number> {
@@ -2586,20 +3809,28 @@ export class ApyxFlashLoopEngine {
     return fallback;
   }
 
-  /** P1-6：自动开仓与人工单块触发共享的实盘安全门禁；仅 manual 时豁免 minDiscountPct 与 cooldownSec。 */
+  /** P0-5 / P1-6 / P1-12：自动开仓与人工单块触发共享的实盘安全门禁；仅 manual 时豁免 minDiscountPct 与 cooldownSec。 */
   private checkOpenSafetyGates(
     snap: ApyxSnapshotView,
     strcFresh: boolean,
     ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>,
     nowMs: number,
     options: { checkOpportunity: boolean },
-  ): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; silent?: boolean } {
+  ): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean } {
     const cfg = this.configState.config;
     if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) {
       return { ok: false, code: 'tx_pending', message: '已有在途循环贷链上交易尚未结清', silent: true };
     }
-    if (this.store.listActivePositions(this.mode).some(p => p.status === 'attention')) {
-      return { ok: false, code: 'attention_position', message: '存在待人工核对的异常循环贷持仓', halt: true };
+    const attentionPositions = this.store.listActivePositions(this.mode).filter(p => p.status === 'attention');
+    if (attentionPositions.length > 0) {
+      const hasSecurityAttention = attentionPositions.some(p => isSecurityAttentionReason(p.attentionReason));
+      return {
+        ok: false,
+        code: 'attention_position',
+        message: '存在待人工核对的异常循环贷持仓',
+        halt: true,
+        haltKind: hasSecurityAttention ? 'security' : 'ops',
+      };
     }
 
     const canonicalReverts = this.store.countCanonicalConsecutiveReverts(this.vaultAddress(), this.operatorAddress());
@@ -2609,6 +3840,18 @@ export class ApyxFlashLoopEngine {
         code: 'consecutive_reverts_limit',
         message: `连续链上/模拟失败已达阈值（${cfg.maxConsecutiveReverts} 次），触发熔断停机`,
         halt: true,
+        haltKind: 'ops',
+      };
+    }
+
+    const fundamental = this.checkFundamentalAnomalies(snap, ctx);
+    if (!fundamental.ok) {
+      return {
+        ok: false,
+        code: fundamental.code,
+        message: fundamental.message,
+        halt: fundamental.halt,
+        haltKind: fundamental.haltKind,
       };
     }
 
@@ -2616,7 +3859,10 @@ export class ApyxFlashLoopEngine {
       if (this.cooldownUntil !== null && nowMs < this.cooldownUntil) {
         return { ok: false, code: 'cooldown', message: '冷却中', silent: true };
       }
-      if (this.lastExecAt > 0 && nowMs - this.lastExecAt < cfg.cooldownSec * 1000) {
+      // 大脱锚快速窗口：折价深度超过触发线 +3% 时允许 12s（1 块）短冷却，其余沿用 cooldownSec
+      const isDeepDepeg = ctx.discountPct !== null && ctx.discountPct >= cfg.minDiscountPct + DEEP_DEPEG_EXTRA_DISCOUNT_PCT;
+      const effectiveCooldownMs = Math.min(cfg.cooldownSec, isDeepDepeg ? DEEP_DEPEG_COOLDOWN_SEC : cfg.cooldownSec) * 1000;
+      if (this.lastExecAt > 0 && nowMs - this.lastExecAt < effectiveCooldownMs) {
         return { ok: false, code: 'cooldown', message: '冷却中', silent: true };
       }
     }
@@ -2627,11 +3873,35 @@ export class ApyxFlashLoopEngine {
     }
 
     if (!ctx.anchorOk || ctx.effectiveAnchorCr === null || ctx.cappedCr === null) {
-      return { ok: false, code: 'anchor_unavailable', message: ctx.anchorReason ?? '保守锚不可用（美股休市缺新鲜 STRC 或 CR 异常）' };
+      return { ok: false, code: 'anchor_unavailable', message: ctx.anchorReason ?? '保守锚不可用（美股休市缺新鲜 STRC、预言机错位或 CR 超期）' };
     }
-    if (ctx.apxSpotBuyPrice === null || ctx.discountPct === null) {
-      return { ok: false, code: 'price_unavailable', message: '缺少有效的 apxUSD 现货买价，跳过新开仓' };
+    if (ctx.apySpotBuyPrice === null || ctx.discountPct === null || (ctx.marketMeta.requiresStrcHedge && ctx.apxSpotBuyPrice === null)) {
+      return { ok: false, code: 'price_unavailable', message: '缺少有效的现货买价，跳过新开仓' };
     }
+
+    // P0-5：防接飞刀最高折价上限（疑似协议坏账/恶性脱锚时冻结自动开仓）
+    const maxDiscountPct = cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT;
+    if (ctx.discountPct > maxDiscountPct) {
+      return {
+        ok: false,
+        code: 'max_discount_exceeded',
+        message: `当前折价 ${ctx.discountPct.toFixed(2)}% 超过防接飞刀上限 ${maxDiscountPct}%，已冻结新开仓`,
+      };
+    }
+
+    // P0-5 + P1-2：仅 apyUSD/USDC 市场检查 apyUSD/apxUSD 二级折价偏离金库汇率（< 0.92）；
+    // apyUSD/apxUSD 市场本身以相对 vaultRate 折价开仓，已有 maxDiscountPct 作为防接飞刀上限
+    if (ctx.marketMeta.requiresStrcHedge && ctx.apyInApxBuy !== null && ctx.vaultRate !== null && ctx.vaultRate > 0) {
+      const apyToVaultRatio = ctx.apyInApxBuy / ctx.vaultRate;
+      if (apyToVaultRatio < APY_TO_VAULT_MIN_RATIO) {
+        return {
+          ok: false,
+          code: 'apy_rate_depeg',
+          message: `apyUSD/apxUSD 相对金库汇率比率 ${(apyToVaultRatio * 100).toFixed(2)}% 低于安全线 ${(APY_TO_VAULT_MIN_RATIO * 100).toFixed(0)}%，暂停新开仓`,
+        };
+      }
+    }
+
     if (options.checkOpportunity && ctx.discountPct < cfg.minDiscountPct) {
       return { ok: false, code: 'discount_below_min', message: '当前折价未达开仓阈值', silent: true };
     }
@@ -2640,7 +3910,7 @@ export class ApyxFlashLoopEngine {
       return {
         ok: false,
         code: 'morpho_liquidity_low',
-        message: `Morpho 可用 USDC（$${ctx.availableUsdc?.toFixed(0) ?? '未知'}）低于最低准入门槛 $${cfg.minMorphoAvailableUsdc}`,
+        message: `Morpho 可用 ${ctx.marketMeta.loanSymbol}（${ctx.availableUsdc?.toFixed(0) ?? '未知'}）低于最低准入门槛 ${cfg.minMorphoAvailableUsdc}`,
       };
     }
     if (ctx.borrowApy !== null && ctx.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
@@ -2654,13 +3924,27 @@ export class ApyxFlashLoopEngine {
       return { ok: false, code: 'morpho_apy_missing', message: '实盘缺少 Morpho 实时借款 APY 数据（fail-closed）' };
     }
 
+    // 极端负资金费率拦截（仅启用 STRC 对冲的 USDC 池）
+    if (
+      this.hedgeActiveForCurrentConfig()
+      && snap.strc.fundingAnnualized !== null
+      && Number.isFinite(snap.strc.fundingAnnualized)
+      && snap.strc.fundingAnnualized < BINANCE_MAX_NEG_FUNDING_ANNUALIZED
+    ) {
+      return {
+        ok: false,
+        code: 'strc_funding_extreme',
+        message: `Binance STRCUSDT 年化资金费率 ${(snap.strc.fundingAnnualized * 100).toFixed(1)}% 极端为负（< ${(BINANCE_MAX_NEG_FUNDING_ANNUALIZED * 100).toFixed(0)}%），暂停新开仓`,
+      };
+    }
+
     if (this.mode === 'live') {
       if (!this.wallet || !this.onchainStatus || this.onchainError) {
         return { ok: false, code: 'onchain_missing', message: this.onchainError ?? '未读到循环贷金库链上状态' };
       }
       const oc = this.onchainStatus;
       if (oc.codeHashMismatch || oc.codeMissing || !oc.codeVerified || oc.stateReadUnauthorized || !oc.marketMatches || !oc.operatorMatches || !oc.ownerSeparationOk) {
-        return { ok: false, code: 'vault_verification_failed', message: oc.error ?? '循环贷金库链上代码指纹、市场参数或冷热分权校验失败', halt: true };
+        return { ok: false, code: 'vault_verification_failed', message: oc.error ?? '循环贷金库链上代码指纹、市场参数或冷热分权校验失败', halt: true, haltKind: 'security' };
       }
       if (oc.error) {
         return { ok: false, code: 'onchain_error', message: oc.error };
@@ -2677,16 +3961,18 @@ export class ApyxFlashLoopEngine {
           code: 'owner_mismatch',
           message: `链上金库 Owner（${vs.owner}）与期望冷钱包（${expOwner}）不一致`,
           halt: true,
+          haltKind: 'security',
         };
       }
       if (lower(vs.pendingOwner) !== ZERO_ADDR_LOWER) {
-        return { ok: false, code: 'pending_owner', message: '金库存在未清零的待接管 pendingOwner，暂停自动执行', halt: true };
+        return { ok: false, code: 'pending_owner', message: '金库存在未清零的待接管 pendingOwner，暂停自动执行', halt: true, haltKind: 'security' };
       }
       if (vs.paused) {
-        return { ok: false, code: 'vault_paused', message: '循环贷金库处于链上暂停状态（paused=true）', halt: true };
+        return { ok: false, code: 'vault_paused', message: '循环贷金库处于链上暂停状态（paused=true）', halt: true, haltKind: 'security' };
       }
-      if (oc.paraswapAllowed !== true && oc.pendleAllowed !== true) {
-        return { ok: false, code: 'no_router_allowed', message: '金库链上尚未启用 ParaSwap V6.2 或 Pendle V4 路由器白名单，请由冷钱包调用 setRouter' };
+      const anyRouterAllowed = oc.paraswapAllowed === true || oc.pendleAllowed === true || oc.curveNgAllowed === true || oc.adapterAllowed === true;
+      if (!anyRouterAllowed) {
+        return { ok: false, code: 'no_router_allowed', message: '金库链上尚未启用白名单路由器，请由冷钱包调用 setRouter' };
       }
       if (cfg.routerPreference === 'paraswap' && oc.paraswapAllowed !== true) {
         return { ok: false, code: 'router_not_allowed', message: '策略路由偏好为 ParaSwap V6.2，但金库链上未将其加入白名单' };
@@ -2694,14 +3980,21 @@ export class ApyxFlashLoopEngine {
       if (cfg.routerPreference === 'pendle' && oc.pendleAllowed !== true) {
         return { ok: false, code: 'router_not_allowed', message: '策略路由偏好为 Pendle V4，但金库链上未将其加入白名单' };
       }
-      if (ctx.cappedCr === null || ctx.cappedCr < DEFAULT_MIN_CAPPED_CR || ctx.cappedCr > 1.05) {
-        return { ok: false, code: 'cr_invalid', message: 'Chainlink Capped CR 当前无效或超出安全区间' };
+      if (cfg.routerPreference === 'curve_ng' && oc.curveNgAllowed !== true) {
+        return { ok: false, code: 'router_not_allowed', message: '策略路由偏好为 Curve Router NG，但金库链上未将其加入白名单' };
+      }
+      if (cfg.routerPreference === 'adapter' && oc.adapterAllowed !== true) {
+        return { ok: false, code: 'router_not_allowed', message: '策略路由偏好为 PoolSwapAdapter，但金库链上未将其加入白名单' };
+      }
+      const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+      if (ctx.marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
+        return { ok: false, code: 'cr_invalid', message: `Chainlink Capped CR 当前无效或低于下限 ${minCappedCr}` };
       }
       const eth = scaleBigInt(BigInt(this.onchainStatus.operatorEthWei), 18, 6);
       if (eth < cfg.minEthGas) {
         return { ok: false, code: 'low_eth_gas', message: `Operator ETH 余额（${eth.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH` };
       }
-      if (cfg.enableBinanceHedge) {
+      if (this.hedgeActiveForCurrentConfig()) {
         if (!this.confirmedBinanceAccountKey || !this.binanceBinding || this.confirmedBinanceAccountKey !== hedgeAccountKey(this.binanceBinding)) {
           return { ok: false, code: 'binance_unconfirmed', message: '运行中新开启了 Binance 对冲或账户已变更，请先停机并通过账户二次确认重启实盘' };
         }
@@ -2711,7 +4004,7 @@ export class ApyxFlashLoopEngine {
         if (this.l205BlockedReason) {
           return { ok: false, code: 'l205_blocked', message: this.l205BlockedReason };
         }
-        if (this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
+        if (!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
           return { ok: false, code: 'l205_blocked', message: `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被兄弟模块占用` };
         }
       }
@@ -2728,7 +4021,7 @@ export class ApyxFlashLoopEngine {
     const gate = this.checkOpenSafetyGates(snap, strcFresh, ctx, nowMs, { checkOpportunity: true });
     if (gate.ok) return true;
     if (gate.halt) {
-      this.scheduleHalt(gate.message);
+      this.scheduleHalt(gate.message, gate.haltKind ?? 'security');
     } else if (!gate.silent) {
       this.lastError = gate.message;
     }
@@ -2742,41 +4035,413 @@ export class ApyxFlashLoopEngine {
     expectedEpoch: number,
     expectedSessionId: string | null,
   ): Promise<void> {
+    if (this.emergencyDeLoopInFlight) return;
     if (this.store.listPendingExecTxs(this.mode, this.vaultAddress(), this.operatorAddress()).length > 0) return;
     const cfg = this.configState.config;
     const hedgedPositions = this.store.listActivePositions(this.mode).filter(p => p.status === 'hedged');
     if (hedgedPositions.length === 0) return;
 
-    const ps = this.onchainStatus?.positionState ?? null;
-    const currentLtvPct = ps && ps.debt > 0n
-      ? Number(ps.ltvBps) / 100
-      : null;
-    const emergencyByLtv = currentLtvPct !== null && currentLtvPct >= cfg.emergencyDeLoopLtvPct;
+    const currentLtvPct = ctx.currentLtvPct;
+    const projectedLtvPct = ctx.projectedLtvPct;
+    const offHoursSafeLtvPct = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
+    const exitMaxBorrowApyPct = cfg.exitMaxBorrowApyPct ?? DEFAULT_EXIT_MAX_BORROW_APY_PCT;
 
-    const crRatioPct = ctx.effectiveAnchorCr !== null && ctx.effectiveAnchorCr > 0 && ctx.apxSpotSellPrice !== null
-      ? (ctx.apxSpotSellPrice / ctx.effectiveAnchorCr) * 100
-      : null;
+    const emergencyByLtv = currentLtvPct !== null && currentLtvPct >= cfg.emergencyDeLoopLtvPct;
+    // P0-3：周末/休市实时锚投影 LTV 触发提前降杠杆（避免周一开盘 Chainlink CR 补跌瞬间击穿 86% 清算线）
+    const emergencyByProjectedLtv = projectedLtvPct !== null && projectedLtvPct >= cfg.emergencyDeLoopLtvPct;
+    const offHoursPreDeLeverage = ctx.offHours && projectedLtvPct !== null && projectedLtvPct > offHoursSafeLtvPct;
+    // P1-12：高借款利率有序退出
+    const exitByHighBorrowApy = ctx.borrowApy !== null && ctx.borrowApy * 100 >= exitMaxBorrowApyPct;
+    // S3：统一 apyUSD 全净值回归退出（防 apyUSD/apxUSD 二级折价时错误贱卖）
+    const crRatioPct = ctx.apyNavExitCrRatioPct;
     const exitByReversion = crRatioPct !== null && crRatioPct >= cfg.targetExitCrRatioPct;
 
-    if (!emergencyByLtv && !exitByReversion) return;
+    if (!emergencyByLtv && !emergencyByProjectedLtv && !offHoursPreDeLeverage && !exitByHighBorrowApy && !exitByReversion) {
+      return;
+    }
+
+    if (emergencyByLtv || emergencyByProjectedLtv) {
+      const reason = emergencyByLtv
+        ? `Morpho 实时 LTV（${currentLtvPct!.toFixed(2)}%）触及紧急减仓线 ${cfg.emergencyDeLoopLtvPct}%`
+        : `休市实时锚投影 LTV（${projectedLtvPct!.toFixed(2)}%，当前预言机 LTV ${currentLtvPct?.toFixed(2) ?? '-'}%）触及紧急减仓线 ${cfg.emergencyDeLoopLtvPct}%`;
+      this.log(`触发紧急降杠杆自救（含闲置还债 + 二分缩量）：${reason}`);
+      await this.executeEmergencyDeLeverage({
+        blockNumber,
+        ctx,
+        reason,
+        signal,
+        expectedEpoch,
+        expectedSessionId,
+        keeperMode: false,
+      });
+      return;
+    }
 
     const targetPos = hedgedPositions[0]!;
-    const reason = emergencyByLtv
-      ? `Morpho 实时 LTV（${currentLtvPct!.toFixed(2)}%）触及紧急减仓线 ${cfg.emergencyDeLoopLtvPct}%`
-      : `apxUSD / 实时锚比率（${crRatioPct!.toFixed(2)}%）触及回归退出目标 ${cfg.targetExitCrRatioPct}%`;
+    if (offHoursPreDeLeverage) {
+      // P0-3 + P0-2：周一开盘前按整库比例分批降杠杆至 offHoursSafeLtvPct 以下，传 positionId: null 确保多仓按比例分摊不丢账
+      const ps = this.onchainStatus?.positionState ?? null;
+      const targetLtvAfter = Math.max(10, offHoursSafeLtvPct - 3);
+      const reduceFrac = projectedLtvPct! > targetLtvAfter
+        ? Math.min(1, Math.max(0.25, (projectedLtvPct! - targetLtvAfter) / projectedLtvPct!))
+        : 0.25;
+      const reduceBps = BigInt(Math.min(10_000, Math.max(2_500, Math.ceil(reduceFrac * 10_000))));
+      const reason = `美股休市实时锚投影 LTV（${projectedLtvPct!.toFixed(2)}%）超过休市安全线 ${offHoursSafeLtvPct}%，周一开盘前分批降杠杆 ${(Number(reduceBps) / 100).toFixed(0)}%`;
+      this.log(`自动触发休市前分批降杠杆（活跃仓 ${hedgedPositions.length} 笔）：${reason}`);
+      if (this.mode === 'live' && ps && ps.collateral > 0n && ps.borrowShares > 0n && reduceBps < 10_000n) {
+        const withdrawPart = (ps.collateral * reduceBps) / 10_000n;
+        const repayPart = (ps.borrowShares * reduceBps) / 10_000n;
+        await this.executeDeLoopInternal({
+          blockNumber,
+          positionId: null,
+          closeAll: false,
+          repaySharesOverride: repayPart > 0n ? repayPart : ps.borrowShares,
+          withdrawApyOverride: withdrawPart > 0n ? withdrawPart : ps.collateral,
+          routerPreference: 'auto',
+          signal,
+          reason,
+          throwOnError: false,
+          manual: false,
+          urgent: true,
+          expectedEpoch,
+          expectedSessionId,
+        });
+      } else {
+        await this.executeDeLoopInternal({
+          blockNumber,
+          positionId: reduceBps >= 10_000n ? null : targetPos.id,
+          closeAll: reduceBps >= 10_000n,
+          routerPreference: 'auto',
+          signal,
+          reason,
+          throwOnError: false,
+          manual: false,
+          urgent: true,
+          expectedEpoch,
+          expectedSessionId,
+        });
+      }
+      return;
+    }
+
+    const reason = exitByHighBorrowApy
+      ? `Morpho 借款年化（${(ctx.borrowApy! * 100).toFixed(2)}%）超过高息自动减仓阈值 ${exitMaxBorrowApyPct}%`
+      : `apyUSD 真实全净值比率（${crRatioPct!.toFixed(2)}%）触及回归退出目标 ${cfg.targetExitCrRatioPct}%`;
 
     this.log(`自动触发单块平仓 executeDeLoop（持仓 ${targetPos.id.slice(0, 8)}）：${reason}`);
     await this.executeDeLoopInternal({
       blockNumber,
       positionId: targetPos.id,
-      closeAll: emergencyByLtv,
-      routerPreference: 'auto', // 平仓始终允许并行比价让 Pendle V4 胜出
+      closeAll: false,
+      routerPreference: 'auto',
       signal,
       reason,
       throwOnError: false,
       manual: false,
+      urgent: false, // 常态回归/高息退出启用低小费 + 非紧急 GTX Maker 降本
       expectedEpoch,
       expectedSessionId,
+    });
+  }
+
+  /**
+   * P0-4：破除紧急解杠杆死锁的梯度降险引擎：
+   * 1) 优先消耗金库闲置 loanToken 调用 v2 operatorRepay（零滑点、零路由依赖直接降债提 HF）；
+   * 2) 回落至二分缩量 executeDeLoop（100% -> 50% -> 25% -> 12.5%）+ L084 紧急滑点阶梯 + 高优 Gas；
+   * 3) 极危（HF < 1.03）多块扇出加速上链。
+   */
+  private async executeEmergencyDeLeverage(params: {
+    blockNumber: number;
+    ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>;
+    reason: string;
+    signal: AbortSignal;
+    expectedEpoch?: number;
+    expectedSessionId?: string | null;
+    keeperMode: boolean;
+  }): Promise<FlashLoopTxRecord | null> {
+    if (this.emergencyDeLoopInFlight) return null;
+    this.emergencyDeLoopInFlight = true;
+    try {
+      const cfg = this.configState.config;
+      const oc = this.onchainStatus;
+      const ps = oc?.positionState ?? null;
+      const effectiveMode: FlashLoopMode = params.keeperMode ? 'live' : this.mode;
+      const activePositions = this.store.listActivePositions(effectiveMode).filter(p => p.status === 'hedged' || p.status === 'unwinding');
+
+      // Priority 1：若金库内存在显著闲置 loanToken 且 v2 钱包可用，优先执行零滑点 operatorRepay 直接降债
+      if (effectiveMode === 'live' && ps && ps.debt > 0n && ps.loanBalance > 0n && this.wallet) {
+        const minUsefulIdle = 100n * (10n ** BigInt(params.ctx.marketMeta.loanDecimals));
+        if (ps.loanBalance >= minUsefulIdle) {
+          // P2-4：预留 >= 0.2% 利息缓冲才改用 repayShares 全清，避免 1 块应计利息超 maxAssetsIn 回滚
+          const fullRepayThreshold = (ps.debt * 1002n + 999n) / 1000n;
+          const canFullRepayByShares = ps.borrowShares > 0n && ps.loanBalance >= fullRepayThreshold;
+          const repayAssets = canFullRepayByShares ? 0n : (ps.loanBalance < ps.debt ? ps.loanBalance : ps.debt);
+          const repayShares = canFullRepayByShares ? ps.borrowShares : 0n;
+          const repayTx = await this.executeOperatorRepayInternal({
+            blockNumber: params.blockNumber,
+            repayAssets,
+            repayShares,
+            maxAssetsIn: ps.loanBalance,
+            reason: `${params.reason}（优先消耗金库闲置 ${params.ctx.marketMeta.loanSymbol} 零滑点降债）`,
+            signal: params.signal,
+            keeperMode: params.keeperMode,
+            expectedEpoch: params.expectedEpoch,
+            expectedSessionId: params.expectedSessionId,
+          });
+          if (repayTx) return repayTx;
+        }
+      }
+
+      // Priority 2：二分缩量（100% -> 50% -> 25% -> 12.5%）+ L084 紧急滑点阶梯（P0-2：整库缩量统一传 positionId: null 按比例分摊多仓）
+      const hf = ps && ps.debt > 0n ? Number(ps.healthFactor1e4) / 10_000 : null;
+      const critical = (hf !== null && hf < 1.03) || (params.ctx.currentLtvPct !== null && params.ctx.currentLtvPct >= 83);
+      const emergencySlippageBps = critical
+        ? Math.min(1_000, Math.max(cfg.maxSlippageBps * 3, 500))
+        : Math.min(500, Math.max(cfg.maxSlippageBps * 2, 200));
+
+      const fractions = [1000n, 500n, 250n, 125n] as const;
+      const totalCol = effectiveMode === 'live' && ps && ps.collateral > 0n
+        ? ps.collateral
+        : activePositions.reduce((acc, p) => {
+          const rem = BigInt(p.collateralApyRaw) - BigInt(p.closedCollateralApyRaw);
+          return rem > 0n ? acc + rem : acc;
+        }, 0n);
+      const totalShares = effectiveMode === 'live' && ps && ps.borrowShares > 0n
+        ? ps.borrowShares
+        : activePositions.reduce((acc, p) => acc + BigInt(p.borrowSharesRaw), 0n);
+
+      for (const frac of fractions) {
+        if (params.signal.aborted || this.closed) break;
+        if (params.keeperMode && !this.checkKeeperSigningAllowed().ok) break;
+        const isFull = frac === 1000n;
+        const withdrawPart = (totalCol * frac) / 1000n;
+        const repayPart = (totalShares * frac) / 1000n;
+        if (withdrawPart <= 0n) break;
+
+        const tx = await this.executeDeLoopInternal({
+          blockNumber: params.blockNumber,
+          positionId: null,
+          closeAll: isFull,
+          ...(isFull ? {} : { repaySharesOverride: repayPart, withdrawApyOverride: withdrawPart }),
+          routerPreference: 'auto',
+          signal: params.signal,
+          reason: `${params.reason}（紧急缩量 ${(Number(frac) / 10).toFixed(1)}%，滑点容忍 ${emergencySlippageBps}bps）`,
+          throwOnError: false,
+          manual: false,
+          keeperMode: params.keeperMode,
+          urgent: true,
+          emergencyFee: true,
+          maxSlippageBpsOverride: emergencySlippageBps,
+          blockSpanOverride: critical ? 5 : 2,
+          allowedMode: effectiveMode,
+          expectedEpoch: params.expectedEpoch,
+          expectedSessionId: params.expectedSessionId,
+        });
+        if (tx) return tx;
+        this.log(`紧急减杠杆 ${(Number(frac) / 10).toFixed(1)}% 档未成交，尝试半量缩减继续降险（P0-4）`);
+      }
+
+      const nowMs = this.now();
+      if (nowMs - this.lastKeeperAlertAt >= KEEPER_ALERT_COOLDOWN_MS) {
+        this.lastKeeperAlertAt = nowMs;
+        this.onAlert?.(
+          'apyx-fault',
+          `【Apyx 循环贷紧急降杠杆全部档位受阻】${params.reason}，100%/50%/25%/12.5% 均未能成交，请立即使用冷钱包执行 ownerRepay 或 ownerDeLoop！`,
+        );
+      }
+      return null;
+    } finally {
+      this.emergencyDeLoopInFlight = false;
+    }
+  }
+
+  /**
+   * P0-3 + 硬红线 #4 + L202 + L207：独立健康因子 Keeper 签名前同步强校验。
+   * 仅允许在实盘模式（mode === 'live'）的 running / paused / halted(ops) 态且全部安全完整性校验通过时自动签名；
+   * observe 观察演练模式、stopped、security 熔断、钱包异常/吊销或任一链上安全核验故障一律严禁签名！
+   */
+  private checkKeeperSigningAllowed(
+    expectedWalletEpoch?: number,
+  ): { ok: true; wallet: FlashLoopWalletFile } | { ok: false; code: string; reason: string } {
+    if (this.closed || this.draining) {
+      return { ok: false, code: 'engine_stopped', reason: '服务正在停机，禁止 Keeper 自动签名' };
+    }
+    if (this.status === 'stopped') {
+      return { ok: false, code: 'engine_stopped', reason: '引擎处于人工 stopped 态，严禁 Keeper 自动签名' };
+    }
+    if (this.status === 'halted' && this.haltKind !== 'ops') {
+      return { ok: false, code: 'security_halted', reason: `引擎处于安全级熔断（${this.haltReason ?? '未知'}），严守红线 #4 禁止自动签名` };
+    }
+    if (this.mode !== 'live') {
+      return { ok: false, code: 'observe_mode_isolated', reason: '当前处于观察演练模式（observe），严禁 Keeper 签发实盘链上交易' };
+    }
+    if (this.walletError) {
+      return { ok: false, code: 'wallet_error', reason: `钱包异常（${this.walletError}），严禁自动签名` };
+    }
+    if (!this.wallet) {
+      return { ok: false, code: 'wallet_missing', reason: '未配置循环贷金库热钱包' };
+    }
+    if (expectedWalletEpoch !== undefined && this.walletEpoch !== expectedWalletEpoch) {
+      return { ok: false, code: 'wallet_changed', reason: '规划期间热钱包已更换，取消 Keeper 签名' };
+    }
+    const diskWallet = this.ensureWalletOnDisk(this.wallet);
+    if (!diskWallet) {
+      return { ok: false, code: 'wallet_revoked', reason: '磁盘热钱包缺失或变更（L207），严禁自动签名' };
+    }
+    const oc = this.onchainStatus;
+    const vs = oc?.vaultState ?? null;
+    const ps = oc?.positionState ?? null;
+    const expOwner = flashLoopExpectedOwner(diskWallet);
+    if (
+      !oc
+      || this.onchainError
+      || oc.error
+      || oc.codeHashMismatch
+      || oc.codeMissing
+      || !oc.codeVerified
+      || oc.stateReadUnauthorized
+      || !oc.operatorMatches
+      || !oc.marketMatches
+      || !oc.ownerSeparationOk
+      || !vs
+      || !ps
+      || lower(vs.owner) !== expOwner
+      || lower(vs.pendingOwner) !== ZERO_ADDR_LOWER
+      || vs.paused
+      || !vs.allowOperatorDeLoop
+    ) {
+      const faultReason = oc?.codeHashMismatch ? 'codeHashMismatch'
+        : oc?.codeMissing ? 'codeMissing'
+        : oc?.stateReadUnauthorized || oc?.operatorMatches === false ? 'operator_mismatch'
+        : oc?.marketMatches === false ? 'market_mismatch'
+        : vs && lower(vs.owner) !== expOwner ? 'owner_mismatch'
+        : vs && lower(vs.pendingOwner) !== ZERO_ADDR_LOWER ? 'pending_owner'
+        : vs?.paused ? 'vault_paused'
+        : vs && !vs.allowOperatorDeLoop ? 'operator_deloop_disabled'
+        : (this.onchainError ?? oc?.error ?? 'onchain_verification_failed');
+      return { ok: false, code: faultReason, reason: faultReason };
+    }
+    return { ok: true, wallet: diskWallet };
+  }
+
+  /**
+   * P0-4 + 硬红线 #4：独立「只减不开」健康因子监测器（在 maintenanceTick 中独立运行，不依赖策略 running 态）：
+   * - 遇到任何安全完整性故障（codeHashMismatch / wallet_revoked / operatorMatches=false / market_mismatch / owner_mismatch / pending_owner / security haltKind / vault.paused）
+   *   或处于 observe 观察演练模式 / stopped 态时**严禁自动签名发单，只发加急告警**；
+   * - 仅在实盘 paused / 非安全类运维熔断（haltKind === 'ops'）/ running 态下，且当场重新校验 L207 磁盘钱包 + expectedCodeHash + !vault.paused 全部通过后，
+   *   才可执行纯减险 operatorRepay / executeDeLoop（永不开新仓）。
+   */
+  private async runHealthFactorKeeper(signal: AbortSignal): Promise<void> {
+    if (!this.wallet || this.closed || this.draining || signal.aborted || this.emergencyDeLoopInFlight) return;
+    const sendThrottledAlert = (title: string, detail: string): void => {
+      const t = this.now();
+      if (t - this.lastKeeperAlertAt < KEEPER_ALERT_COOLDOWN_MS) return;
+      this.lastKeeperAlertAt = t;
+      this.onAlert?.('apyx-fault', `【${title}】${detail}`);
+    };
+    const oc0 = this.onchainStatus;
+    const ps0 = oc0?.positionState ?? null;
+    if (!ps0) {
+      // 硬红线 #4：若本地仍有实盘活跃循环贷仓位，但因代码指纹/Operator 失权/钱包吊销致盲无法读到仓位，严禁自动签名，必须发加急告警！
+      const hasActiveLive = this.store.listActivePositions('live').some(p => p.status !== 'closed');
+      if (hasActiveLive && (this.walletError || oc0?.codeHashMismatch || oc0?.codeMissing || oc0?.stateReadUnauthorized || !oc0?.operatorMatches)) {
+        const cause = this.walletError
+          ? `walletError(${this.walletError})`
+          : oc0?.codeHashMismatch ? 'codeHashMismatch'
+            : oc0?.codeMissing ? 'codeMissing'
+              : oc0?.stateReadUnauthorized ? 'stateReadUnauthorized(operator)'
+                : 'operatorMatches=false';
+        sendThrottledAlert(
+          'Apyx 循环贷健康因子紧急告警（安全完整性故障致盲，禁止自动签名）',
+          `本地存在活跃实盘仓位但链上安全核验失败（${cause}），无法读取实时健康因子；严守红线 #4 仅告警不签名，请立即用冷钱包核查！`,
+        );
+      }
+      return;
+    }
+    if (ps0.debt <= 0n) return;
+
+    const cfg = this.configState.config;
+    const snap = this.getMonitorSnapshot();
+    const strc = this.activeMarketMeta().requiresStrcHedge
+      ? await this.sampleStrcPrice(snap, signal)
+      : { price: null, fresh: true };
+    const ctx = this.deriveMarketContext(snap, strc.price);
+    const ltvPct = Number(ps0.ltvBps) / 100;
+    const hf = Number(ps0.healthFactor1e4) / 10_000;
+    const projectedLtvPct = ctx.projectedLtvPct;
+    const offHoursSafe = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
+
+    const needsAction = ltvPct >= cfg.emergencyDeLoopLtvPct
+      || hf < 1.08
+      || (projectedLtvPct !== null && projectedLtvPct >= cfg.emergencyDeLoopLtvPct);
+    const needsWarning = needsAction
+      || hf < 1.15
+      || ltvPct >= cfg.emergencyDeLoopLtvPct - 3
+      || (ctx.offHours && projectedLtvPct !== null && projectedLtvPct > offHoursSafe);
+
+    if (!needsWarning) return;
+
+    const metricSummary = `当前 LTV=${ltvPct.toFixed(2)}%，投影 LTV=${projectedLtvPct?.toFixed(2) ?? '-'}%，HF=${hf.toFixed(3)}（引擎状态=${this.status}${this.haltKind ? `/${this.haltKind}` : ''}，模式=${this.mode}）`;
+
+    if (!needsAction) {
+      sendThrottledAlert('Apyx 循环贷健康因子预警', `${metricSummary}，请密切关注 Morpho 仓位与休市 STRC 走势`);
+      return;
+    }
+
+    // ---- 硬红线 #4 + P0-3：安全完整性与观察模式强隔离（任一不满足仅发加急告警，严禁自动签名！） ----
+    if (this.status === 'stopped') {
+      sendThrottledAlert('Apyx 循环贷健康因子紧急告警（已停机，未自动发单）', `${metricSummary}；引擎处于人工 stopped 态，请立即人工减仓或使用冷钱包 ownerRepay`);
+      return;
+    }
+    if (this.status === 'halted' && this.haltKind !== 'ops') {
+      sendThrottledAlert('Apyx 循环贷健康因子紧急告警（安全级熔断禁止自动签名）', `${metricSummary}；当前存在安全级熔断（${this.haltReason ?? '未知'}），严守红线 #4 仅告警不签名，请立即用冷钱包处置！`);
+      return;
+    }
+    if (this.mode !== 'live') {
+      sendThrottledAlert('Apyx 循环贷健康因子紧急告警（观察模式禁止自动签名）', `${metricSummary}；当前处于 observe 观察演练模式，严禁签发实盘链上交易，仅告警提示！`);
+      return;
+    }
+    if (this.walletError) {
+      sendThrottledAlert('Apyx 循环贷健康因子紧急告警（钱包异常禁止自动签名）', `${metricSummary}；钱包错误：${this.walletError}，仅告警不签名！`);
+      return;
+    }
+    const keeperWalletEpoch = this.walletEpoch;
+    // 当场复验 L207 磁盘热钱包仍在且未被篡改
+    const diskWallet = this.ensureWalletOnDisk(this.wallet);
+    if (!diskWallet) {
+      sendThrottledAlert('Apyx 循环贷健康因子紧急告警（L207 钱包已吊销，禁止签名）', `${metricSummary}；磁盘热钱包缺失或变更，仅告警不签名，请用冷钱包处置！`);
+      return;
+    }
+    // 当场强制重读链上状态复核 expectedCodeHash / operator / owner / market / !paused
+    const refreshed = await this.refreshWalletOnchainState(signal, true);
+    if (signal.aborted || this.closed || this.draining) return;
+    // P0-3：异步重读链上后、发单前同步复核运行态、熔断级别、观察模式隔离、L207 钱包及全部安全校验
+    const guard = this.checkKeeperSigningAllowed(keeperWalletEpoch);
+    const freshOc = this.onchainStatus;
+    const freshPs = freshOc?.positionState ?? null;
+    if (!refreshed || !guard.ok || !freshOc || !freshPs) {
+      const faultReason = !guard.ok ? guard.reason : 'onchain_verification_failed';
+      sendThrottledAlert(
+        'Apyx 循环贷健康因子紧急告警（安全校验未通过，严禁自动签名）',
+        `${metricSummary}；现场安全复核失败（${faultReason}），严守红线 #4 绝不签名发单，请立即使用冷钱包执行 ownerRepay/ownerDeLoop！`,
+      );
+      return;
+    }
+
+    if (freshPs.debt <= 0n) return;
+    if (this.store.listPendingExecTxs('live', flashLoopVaultAddress(guard.wallet), flashLoopOperatorAddress(guard.wallet)).length > 0) {
+      return;
+    }
+
+    const freshCtx = this.deriveMarketContext(snap, strc.price);
+    const reason = `独立健康因子 Keeper 触发纯减险（${metricSummary}）`;
+    this.log(reason);
+    await this.executeEmergencyDeLeverage({
+      blockNumber: freshOc.blockNumber,
+      ctx: freshCtx,
+      reason,
+      signal,
+      keeperMode: true,
     });
   }
 
@@ -2790,13 +4455,20 @@ export class ApyxFlashLoopEngine {
     expectedSessionId: string | null;
     signal: AbortSignal;
     manual: boolean;
+    mevShareHint?: MevShareHintEvent;
     markDispatched?: () => void;
   }): Promise<{ tx: FlashLoopTxRecord; position: FlashLoopPositionRecord | null }> {
     return this.enqueueTxWork(async () => {
-      const { blockNumber, ctx, routerPreference, equityUsdc, signal, manual, markDispatched } = params;
+      const { blockNumber, ctx, routerPreference, equityUsdc, signal, manual, mevShareHint, markDispatched } = params;
       const cfg = this.configState.config;
       const configRevAtStart = this.configState.revision;
       const walletEpochAtStart = this.walletEpoch;
+      const marketMeta = ctx.marketMeta;
+      const loanDec = marketMeta.loanDecimals;
+      const toLoanRaw = (amount: number): bigint => {
+        const u6 = BigInt(Math.max(0, Math.round(amount * 1e6)));
+        return loanDec >= 6 ? u6 * (10n ** BigInt(loanDec - 6)) : u6 / (10n ** BigInt(6 - loanDec));
+      };
 
       if (!manual && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
         throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次开仓');
@@ -2805,7 +4477,7 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
       }
 
-      const equityUsdc6 = BigInt(Math.round(equityUsdc * 1e6));
+      const equityUsdc6 = toLoanRaw(equityUsdc);
       if (ctx.effectiveAnchorCr === null || ctx.cappedCr === null || ctx.oraclePrice24 === null || ctx.vaultRate18 === null || ctx.apySpotBuyPrice === null || ctx.availableUsdc6 === null) {
         throw new ContractError(409, 'market_not_ready', '缺少计算单块循环贷规模所需的预言机、汇率或 Morpho 流动性数据');
       }
@@ -2815,55 +4487,188 @@ export class ApyxFlashLoopEngine {
       const vs = oc?.vaultState ?? null;
       const vaultCurrentDebt6 = this.mode === 'live' && ps ? ps.debt : this.sumObserveDebt6();
       const vaultCurrentCol18 = this.mode === 'live' && ps ? ps.collateral : this.sumObserveCol18();
-      const cfgMaxDebt6 = BigInt(Math.round(cfg.maxTotalDebtUsdc * 1e6));
+      const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
       const vaultMaxDebt6 = vs && vs.maxTotalDebt < cfgMaxDebt6 ? vs.maxTotalDebt : cfgMaxDebt6;
-      const vaultMaxLtvBps = vs ? vs.maxLtvBps : MORPHO_APY_USDC_LLTV_BPS - 400;
+      const vaultMaxLtvBps = vs ? vs.maxLtvBps : marketMeta.lltvBps - 400;
+      const ethPriceUsd = this.resolveEthPriceUsd();
+      const loanTokenPriceUsd = marketMeta.requiresStrcHedge ? 1 : (ctx.apxSpotBuyPrice ?? 1);
 
       if (this.mode === 'live' && ps && ps.loanBalance < equityUsdc6) {
-        throw new ContractError(409, 'insufficient_vault_usdc', `金库可用 USDC 余额不足本笔自有本金 $${equityUsdc}`);
+        throw new ContractError(409, 'insufficient_vault_usdc', `金库可用 ${marketMeta.loanSymbol} 余额不足本笔自有本金 ${equityUsdc}`);
+      }
+      if (this.mode === 'live' && vs && vs.remainingEquityBudget < equityUsdc6) {
+        throw new ContractError(409, 'insufficient_equity_budget', `金库链上剩余本金预算（remainingEquityBudget）不足本笔自有本金 ${equityUsdc}，请由冷钱包充值`);
+      }
+      // P2-5：在预估/模拟前即拦截单笔自有本金护栏（含 maxEquityPerTx === 0n 禁开新仓语义），避免无效 estimateGas 累计回滚计数
+      if (this.mode === 'live' && vs && vs.maxEquityPerTx < equityUsdc6) {
+        throw new ContractError(
+          409,
+          'equity_exceeds_guard',
+          vs.maxEquityPerTx === 0n
+            ? '金库链上护栏单笔自有本金上限（maxEquityPerTx）为 0，已禁止开新仓，请由冷钱包调整 GuardConfig'
+            : `本笔自有本金 ${equityUsdc} 超过金库链上护栏单笔上限（maxEquityPerTx=${scaleBigInt(vs.maxEquityPerTx, loanDec, 2)} ${marketMeta.loanSymbol}）`,
+        );
       }
 
-      const sizing = planFlashLoopSizing({
-        equityUsdc6,
-        effectiveAnchorCr: ctx.effectiveAnchorCr,
-        cappedCr: ctx.cappedCr,
-        vaultRate18: ctx.vaultRate18,
-        morphoOraclePrice24: ctx.oraclePrice24,
-        spotApyPriceUsdc: ctx.apySpotBuyPrice,
-        targetSafeLtvBps: Math.round(cfg.targetSafeLtvPct * 100),
-        vaultMaxLtvBps,
-        vaultCurrentDebtUsdc6: vaultCurrentDebt6,
-        vaultMaxTotalDebtUsdc6: vaultMaxDebt6,
-        morphoAvailableUsdc6: ctx.availableUsdc6,
-        morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
-        minMorphoAvailableUsdc6: BigInt(Math.round(cfg.minMorphoAvailableUsdc * 1e6)),
-        vaultCurrentCollateralApy18: vaultCurrentCol18,
-      });
+      const localPools = oc?.inlineLocalPools ?? buildLocalCurvePoolBundle(params.snap, ctx.vaultRate18, marketMeta.marketKey);
+      const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
+      const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
+      const maxGasWeiCap = BigInt(Math.round(cfg.maxGasGwei * 1e9));
+      const maxBribeCapFromConfig = cfg.maxBribeEth > 0 ? BigInt(Math.floor(cfg.maxBribeEth * 1e18)) : 0n;
+      const maxBribeWeiCap = vs
+        ? (vs.maxBribeWei < maxBribeCapFromConfig ? vs.maxBribeWei : maxBribeCapFromConfig)
+        : 0n;
+
+      // Phase 1 S3：若具备同块 Curve 池数学参数与 Morpho 供给/借款总额且为自动开仓，优先调用 <1ms Net EV 全局最优 (E*, F*) 求解器
+      let sizing: FlashLoopSizingPlan;
+      let evGrossEdgeUsd: number | undefined;
+      if (
+        !manual
+        && localPools
+        && ctx.totalSupplyRaw !== null
+        && ctx.totalBorrowRaw !== null
+        && ctx.totalSupplyRaw > 0n
+        && ctx.borrowApy !== null
+      ) {
+        let maxEquityRaw = equityUsdc6;
+        if (this.mode === 'live' && ps && vs) {
+          const capByBal = ps.loanBalance;
+          const capByTx = vs.maxEquityPerTx;
+          const capByBudget = vs.remainingEquityBudget;
+          let ceiling = capByBal < capByTx ? capByBal : capByTx;
+          if (capByBudget < ceiling) ceiling = capByBudget;
+          maxEquityRaw = ceiling;
+        }
+        const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
+        const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
+        const evPlan = solveOptimalFlashLoopSize({
+          marketKey: marketMeta.marketKey,
+          preferredEquityLoanRaw: equityUsdc6,
+          maxEquityLoanRaw: maxEquityRaw,
+          pools: localPools,
+          effectiveAnchorCr: ctx.effectiveAnchorCr,
+          cappedCr: ctx.cappedCr,
+          morphoOraclePrice: ctx.oraclePrice24,
+          targetSafeLtvBps: Math.round(cfg.targetSafeLtvPct * 100),
+          vaultMaxLtvBps,
+          vaultCurrentDebtLoanRaw: vaultCurrentDebt6,
+          vaultMaxTotalDebtLoanRaw: vaultMaxDebt6,
+          morphoAvailableLoanRaw: ctx.availableUsdc6,
+          minMorphoAvailableLoanRaw: toLoanRaw(cfg.minMorphoAvailableUsdc),
+          morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
+          morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
+          morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
+          currentBorrowApyPct: ctx.borrowApy * 100,
+          minDiscountPct: cfg.minDiscountPct,
+          maxDiscountPct: cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT,
+          targetExitCrRatioPct: cfg.targetExitCrRatioPct,
+          maxSlippageBps: cfg.maxSlippageBps,
+          maxDebtIncreasePerTxLoanRaw: vs?.maxDebtIncreasePerTx,
+          gasCostUsd: estGasUsd,
+          loanTokenPriceUsd,
+          hedgeEnabled: this.hedgeActiveForCurrentConfig(),
+          hedgeRatio: cfg.hedgeRatio,
+          strcFundingAnnualizedPct: params.snap.strc.fundingAnnualized !== null ? params.snap.strc.fundingAnnualized * 100 : 0,
+          maxBribeUsd,
+        });
+        if (!evPlan.ok) {
+          this.lastError = evPlan.reason ?? 'Net EV 最优仓位求解未通过';
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
+        evGrossEdgeUsd = evPlan.grossEdgeUsd;
+        const projDebt = vaultCurrentDebt6 + evPlan.flashAmountLoanRaw;
+        const projCol = vaultCurrentCol18 + evPlan.estimatedColOut18;
+        const maxAtLltv = maxBorrowForCollateralExact(projCol, ctx.oraclePrice24, marketMeta.lltvBps);
+        const projHf = projDebt > 0n ? Number((maxAtLltv * 10_000n) / projDebt) / 10_000 : null;
+        sizing = {
+          ok: true,
+          equityUsdc6: evPlan.equityLoanRaw,
+          flashAmountUsdc6: evPlan.flashAmountLoanRaw,
+          totalUsdc6: evPlan.totalLoanRaw,
+          estimatedApyOut18: evPlan.estimatedColOut18,
+          effectiveOracleLtvBps: evPlan.effectiveOracleLtvBps,
+          targetOracleLtvCapBps: evPlan.targetOracleLtvCapBps,
+          projectedDebtUsdc6: projDebt,
+          projectedHf: projHf,
+          postUtilizationBps: evPlan.postUtilizationBps,
+          cappedBy: 'none',
+          reason: null,
+        };
+      } else {
+        sizing = planFlashLoopSizing({
+          equityUsdc6,
+          effectiveAnchorCr: ctx.effectiveAnchorCr,
+          cappedCr: ctx.cappedCr,
+          vaultRate18: ctx.vaultRate18,
+          morphoOraclePrice24: ctx.oraclePrice24,
+          spotApyPriceUsdc: ctx.apySpotBuyPrice,
+          targetSafeLtvBps: Math.round(cfg.targetSafeLtvPct * 100),
+          vaultMaxLtvBps,
+          vaultCurrentDebtUsdc6: vaultCurrentDebt6,
+          vaultMaxTotalDebtUsdc6: vaultMaxDebt6,
+          morphoAvailableUsdc6: ctx.availableUsdc6,
+          morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
+          minMorphoAvailableUsdc6: toLoanRaw(cfg.minMorphoAvailableUsdc),
+          vaultCurrentCollateralApy18: vaultCurrentCol18,
+          lltvBps: marketMeta.lltvBps,
+          maxDiscountPct: manual ? undefined : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
+          loanDecimals: loanDec,
+          ...(ctx.totalSupplyRaw !== null && ctx.totalBorrowRaw !== null && ctx.totalSupplyRaw > 0n
+            ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
+            : {}),
+          ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
+        });
+      }
 
       if (!sizing.ok) {
         this.lastError = sizing.reason ?? '循环贷动态缩量规划未通过';
         throw new ContractError(409, 'sizing_rejected', this.lastError);
       }
 
+      let finalEquityRaw = sizing.equityUsdc6;
+      let finalFlashRaw = sizing.flashAmountUsdc6;
+      const totalLoanRaw = finalEquityRaw + finalFlashRaw;
+
       const vaultAddr = this.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
       const opAddr = this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR;
-      const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), signal);
-      const gasPriceWei = oc ? BigInt(oc.baseFeePerGasWei) : undefined;
+      const rpc = this.createExecutionRpc(this.wallet, signal);
+
+      const feePreview = computeDynamicFeePlan({
+        urgency: 'open_competitive',
+        dynamicEnabled: cfg.dynamicPriorityFee === true,
+        staticPriorityFeeWei: staticTipWei,
+        baseFeePerGasWei: baseFeeWei,
+        estimatedGas: 550_000n,
+        ethPriceUsd,
+        maxGasWeiCap,
+        grossEdgeUsd: evGrossEdgeUsd ?? ((Number(totalLoanRaw) / (10 ** loanDec)) * loanTokenPriceUsd * Math.max(0, (ctx.discountPct ?? 0) / 100)),
+        discountPct: ctx.discountPct ?? cfg.minDiscountPct,
+        maxBribeWeiCap,
+        useCoinbaseBribe: maxBribeWeiCap > 0n,
+      });
+      const clampedOpenTipWei = clampPriorityFeeForCap(feePreview.priorityFeeWei, baseFeeWei, maxGasWeiCap);
 
       const route = await quoteBestFlashLoopRoute({
         direction: 'open',
-        amountInRaw: sizing.totalUsdc6,
+        marketKey: marketMeta.marketKey,
+        amountInRaw: totalLoanRaw,
         vaultAddress: vaultAddr,
         operatorAddress: opAddr,
         maxSlippageBps: cfg.maxSlippageBps,
         routerPreference,
         allowParaswap: this.mode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
         allowPendle: this.mode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
+        allowCurveNg: this.mode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
+        allowAdapter: this.mode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
+        adapterAddress: this.wallet?.adapterAddress ?? null,
+        localPools: localPools ?? undefined,
         directQuote: this.directQuote,
         rpcClient: rpc,
-        gasPriceWei,
-        ethPriceUsd: this.resolveEthPriceUsd(),
+        baseFeePerGasWei: baseFeeWei > 0n ? baseFeeWei : undefined,
+        priorityFeeWei: clampedOpenTipWei,
+        ethPriceUsd,
         apyPriceUsd: ctx.apySpotBuyPrice,
+        loanTokenPriceUsd,
         fetchImpl: this.fetchImpl,
         paraswapBaseUrl: this.paraswapBaseUrl,
         pendleBaseUrl: this.pendleBaseUrl,
@@ -2875,7 +4680,7 @@ export class ApyxFlashLoopEngine {
         this.latestQuote = {
           ok: route.ok,
           direction: 'open',
-          inputAmountRaw: sizing.totalUsdc6.toString(),
+          inputAmountRaw: totalLoanRaw.toString(),
           selected: route.selected ? serializeCandidate(route.selected) : null,
           candidates: route.candidates.map(serializeCandidate),
           sizing: serializeSizing(sizing),
@@ -2891,29 +4696,97 @@ export class ApyxFlashLoopEngine {
       const selected = route.selected;
       const selectedRouterAddress = selected.routerAddress!;
 
-      // 观察模式：全流程链上读 + 真实三路比价 + 模拟落盘，绝不签发实盘交易或调用 Binance 下单
+      // S3：拿到真实路由报价后二次校核 LTV 与真实折价（防大单滑点导致 MarginalLtvExceeded 模拟回滚或折价被滑点吞没）
+      const postCheck = verifyQuotePostLtvAndDiscount({
+        marketKey: marketMeta.marketKey,
+        equityLoanRaw: finalEquityRaw,
+        flashAmountLoanRaw: finalFlashRaw,
+        expectedColOut18: selected.expectedOutRaw,
+        minColOut18: selected.minOutRaw,
+        morphoOraclePrice: ctx.oraclePrice24,
+        targetOracleLtvCapBps: sizing.targetOracleLtvCapBps,
+        vaultMaxLtvBps,
+        effectiveAnchorCr: ctx.effectiveAnchorCr,
+        vaultRate18: ctx.vaultRate18,
+        minDiscountPct: manual ? 0 : cfg.minDiscountPct,
+        maxDiscountPct: manual ? 94 : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT),
+      });
+      if (!postCheck.ltvOkAtMinOut) {
+        if (postCheck.recommendedFlashLoanRaw > 0n && postCheck.recommendedFlashLoanRaw < finalFlashRaw) {
+          const adjEquity = totalLoanRaw - postCheck.recommendedFlashLoanRaw;
+          const canCoverEquity = this.mode !== 'live'
+            || (ps && ps.loanBalance >= adjEquity && (!vs || (adjEquity <= vs.maxEquityPerTx && adjEquity <= vs.remainingEquityBudget)));
+          if (canCoverEquity) {
+            finalFlashRaw = postCheck.recommendedFlashLoanRaw;
+            finalEquityRaw = adjEquity;
+          } else {
+            this.lastError = postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛';
+            throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
+          }
+        } else {
+          this.lastError = postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束';
+          throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
+        }
+      }
+      const effectiveMaxDiscountPct = manual ? 94 : (cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT);
+      if (!manual) {
+        // P1-3：MEV-Share Backrun 绝不可绕过 maxDiscountPct 防接飞刀上限或无效净值口径
+        if (!postCheck.navMetrics.ok || postCheck.navMetrics.discountPct > effectiveMaxDiscountPct) {
+          this.lastError = postCheck.reason ?? `真实成交折价超过防接飞刀上限 ${effectiveMaxDiscountPct}%`;
+          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        }
+        if (!postCheck.discountOk && !mevShareHint) {
+          this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
+          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        }
+      }
+
+      // P1-3：MEV-Share Backrun 按纯 BigInt 抬高链上 minColOut 底线至 >= minDiscountPct 对应产出，确保未创造足够折价时 canRevert=false 零 Gas 回滚
+      let effectiveMinColOut = selected.minOutRaw;
+      if (!manual && mevShareHint) {
+        const navPrice1e8 = postCheck.navMetrics.navPrice1e8;
+        if (navPrice1e8 <= 0n) {
+          this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
+          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        }
+        const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(cfg.minDiscountPct * 100))));
+        const num = totalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
+        const den = navPrice1e8 * (10_000n - minDiscBps);
+        const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
+        if (minColForMinDiscount18 > effectiveMinColOut) {
+          effectiveMinColOut = minColForMinDiscount18;
+        }
+      }
+
+      const enableHedge = this.hedgeActiveForCurrentConfig();
+      const boundBinanceAccountKey = enableHedge ? hedgeAccountKey(this.binanceBinding) : null;
+
+      // 观察模式：全流程链上读 + 真实并行比价 + 模拟落盘，绝不签发实盘交易或调用 Binance 下单
       if (this.mode === 'observe') {
         const nowMs = this.now();
         const txId = randomUUID();
         const posId = randomUUID();
         const simTxHash = `0x${createHash('sha256').update(`obs-open-${txId}-${nowMs}`).digest('hex')}`;
         const apyOutNum = scaleBigInt(selected.expectedOutRaw, APYX_DECIMALS.apyUsd, 6);
-        const equityNum = scaleBigInt(sizing.equityUsdc6, APYX_DECIMALS.usdc, 2);
-        const debtNum = scaleBigInt(sizing.flashAmountUsdc6, APYX_DECIMALS.usdc, 2);
+        const equityNum = scaleBigInt(finalEquityRaw, loanDec, 2);
+        const debtNum = scaleBigInt(finalFlashRaw, loanDec, 2);
         const entryPriceUsdc = apyOutNum > 0 ? Math.round(((equityNum + debtNum) / apyOutNum) * 1e6) / 1e6 : ctx.apySpotBuyPrice;
 
-        const pos: FlashLoopPositionRecord = {
+        const pos: FlashLoopPositionInsert = {
           id: posId,
           mode: 'observe',
-          status: cfg.enableBinanceHedge ? 'hedging' : 'hedged',
+          status: enableHedge ? 'hedging' : 'hedged',
           vaultAddress: this.vaultAddress(),
+          binanceAccountKey: boundBinanceAccountKey,
+          marketKey: marketMeta.marketKey,
+          marketId: marketMeta.marketIdLower,
           equityUsdc: equityNum,
           debtUsdc: debtNum,
           collateralApy: apyOutNum,
-          equityUsdcRaw: sizing.equityUsdc6.toString(),
-          debtUsdcRaw: sizing.flashAmountUsdc6.toString(),
+          equityUsdcRaw: finalEquityRaw.toString(),
+          debtUsdcRaw: finalFlashRaw.toString(),
           collateralApyRaw: selected.expectedOutRaw.toString(),
-          borrowSharesRaw: sizing.flashAmountUsdc6.toString(),
+          borrowSharesRaw: finalFlashRaw.toString(),
           closedCollateralApyRaw: '0',
           repaidDebtUsdcRaw: '0',
           entryPriceUsdc,
@@ -2924,7 +4797,7 @@ export class ApyxFlashLoopEngine {
           openTxHash: simTxHash,
           closeTxHash: null,
           hedgeSymbol: APYX_HEDGE_SYMBOL,
-          hedgeRatio: cfg.hedgeRatio,
+          hedgeRatio: enableHedge ? cfg.hedgeRatio : 0,
           targetHedgeQty: '0',
           hedgeQty: '0',
           unwoundHedgeQty: '0',
@@ -2943,6 +4816,9 @@ export class ApyxFlashLoopEngine {
           mode: 'observe',
           positionId: posId,
           status: 'confirmed',
+          finalityState: 'finalized',
+          finalizedBlockHash: null,
+          replacementTxHash: null,
           txHash: simTxHash,
           nonce: 0,
           targetBlock: blockNumber + 1,
@@ -2969,7 +4845,7 @@ export class ApyxFlashLoopEngine {
           this.store.insertPosition(pos);
           this.store.insertTx(txRec);
         });
-        if (cfg.enableBinanceHedge) {
+        if (enableHedge) {
           await this.hedger.hedgePosition(posId, cfg, signal, params.snap.strc.markPrice);
         }
         const refreshed = this.store.getPosition(posId);
@@ -2989,14 +4865,18 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次实盘开仓');
       }
 
-      if (cfg.enableBinanceHedge) {
-        if (this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL) || this.l205BlockedReason) {
+      if (enableHedge) {
+        if ((!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) || this.l205BlockedReason) {
           throw new ContractError(409, 'l205_blocked', this.l205BlockedReason ?? 'L205 隔离阻断');
         }
         const rules = await this.hedger.readRules(signal);
-        const book = await this.hedger.readBook(signal, STRC_MAX_STALE_MS);
+        // S4：优先复用刚采样的同块新鲜 STRC 盘口，消除重复 Binance bookTicker RTT
+        const cachedBook = this.hedger.lastBook();
+        const book = cachedBook && this.now() - cachedBook.receivedAt <= STRC_MAX_STALE_MS
+          ? cachedBook
+          : await this.hedger.readBook(signal, STRC_MAX_STALE_MS);
         const chk = this.hedger.checkApyHedgeable({
-          apyQty18: selected.minOutRaw,
+          apyQty18: effectiveMinColOut,
           vaultRate18: ctx.vaultRate18,
           effectiveAnchorCr: ctx.effectiveAnchorCr,
           hedgeRatio: cfg.hedgeRatio,
@@ -3008,11 +4888,13 @@ export class ApyxFlashLoopEngine {
         }
       }
 
-      const liveRpc = this.makeRpc(resolveFlashLoopRpcUrl(liveWallet), signal);
-      // P1-4：三路比价耗时后重读最新块高，确保 targetBlock = freshLatest + 1 且 deadlineBlock >= targetBlock
-      const freshLatest = await this.readFreshLatestBlockNumber(liveRpc, blockNumber);
+      const liveRpc = this.createExecutionRpc(liveWallet, signal);
+      // S4：跳过多余的 eth_blockNumber RTT（planFlashLoopOperatorTx 自身批读最新块并校对 deadlineBlock）
+      const knownLatest = Math.max(blockNumber, this.lastBlockNumber ?? 0, oc?.blockNumber ?? 0);
+      const freshLatest = knownLatest > 0 ? knownLatest : await this.readFreshLatestBlockNumber(liveRpc, blockNumber);
       const initialTargetBlock = freshLatest + 1;
       const deadlineBlock = BigInt(initialTargetBlock + cfg.blockDeadlineOffset - 1);
+      const bribeWei = feePreview.coinbaseBribeWei <= maxBribeWeiCap ? feePreview.coinbaseBribeWei : 0n;
       let plan;
       try {
         plan = await planFlashLoopOperatorTx(
@@ -3023,25 +4905,27 @@ export class ApyxFlashLoopEngine {
           {
             kind: 'execute_flash_loop',
             params: {
-              equityLoan: sizing.equityUsdc6,
-              flashAmountLoan: sizing.flashAmountUsdc6,
-              minColOut: selected.minOutRaw,
+              equityLoan: finalEquityRaw,
+              flashAmountLoan: finalFlashRaw,
+              minColOut: effectiveMinColOut,
               router: selectedRouterAddress,
               routerData: selected.routerData,
               deadlineBlock,
             },
+            ...(bribeWei > 0n ? { bribeWei } : {}),
           },
           {
             maxGasGwei: cfg.maxGasGwei,
             priorityFeeGwei: cfg.priorityFeeGwei,
-            simulate: true,
+            ...(cfg.dynamicPriorityFee ? { priorityFeeWei: clampedOpenTipWei } : {}),
+            ...(maxBribeWeiCap > 0n ? { maxBribeWeiCap } : {}),
           },
         );
       } catch (error) {
         if (error instanceof ContractError && error.code === 'simulation_reverted') {
           this.simConsecutiveReverts++;
           if (this.simConsecutiveReverts >= cfg.maxConsecutiveReverts) {
-            this.scheduleHalt(`连续 eth_call 模拟回滚达到 ${this.simConsecutiveReverts} 次：${error.message}`);
+            this.scheduleHalt(`连续链上预模拟回滚达到 ${this.simConsecutiveReverts} 次：${error.message}`, 'ops');
           }
         }
         this.lastError = sanitizeFlashLoopError(error);
@@ -3077,15 +4961,19 @@ export class ApyxFlashLoopEngine {
         : 1;
       const txContext: OpenTxContext = {
         kind: 'open',
-        equityUsdcRaw: sizing.equityUsdc6.toString(),
-        flashAmountUsdcRaw: sizing.flashAmountUsdc6.toString(),
-        minApyOutRaw: selected.minOutRaw.toString(),
+        equityUsdcRaw: finalEquityRaw.toString(),
+        flashAmountUsdcRaw: finalFlashRaw.toString(),
+        minApyOutRaw: effectiveMinColOut.toString(),
         routerMode: selected.routerMode,
         entryAnchorCr: ctx.effectiveAnchorCr,
         entryVaultRate: ctx.vaultRate ?? 1,
         entryVaultRate18: ctx.vaultRate18.toString(),
-        hedgeRatio: cfg.hedgeRatio,
-        enableBinanceHedge: cfg.enableBinanceHedge,
+        hedgeRatio: enableHedge ? cfg.hedgeRatio : 0,
+        enableBinanceHedge: enableHedge,
+        binanceAccountKey: boundBinanceAccountKey,
+        marketKey: marketMeta.marketKey,
+        marketId: marketMeta.marketIdLower,
+        loanDecimals: loanDec,
         preCollateralApyRaw: (ps?.collateral ?? 0n).toString(),
         preDebtUsdcRaw: (ps?.debt ?? 0n).toString(),
         preBorrowSharesRaw: (ps?.borrowShares ?? 0n).toString(),
@@ -3097,19 +4985,22 @@ export class ApyxFlashLoopEngine {
         mode: 'live',
         positionId: null,
         status: 'inflight',
+        finalityState: 'pending',
+        finalizedBlockHash: null,
+        replacementTxHash: null,
         txHash: signed.hash,
         nonce: signed.nonce,
         targetBlock,
         blockNumber: null,
         blockHash: null,
-        submitMode: cfg.submitMode,
+        submitMode: mevShareHint ? 'bundle' : cfg.submitMode,
         routerMode: selected.routerMode,
         builderSummaryJson: null,
         gasUsed: null,
         effectiveGasPriceWei: null,
         feeEth: null,
-        equityUsdc: scaleBigInt(sizing.equityUsdc6, APYX_DECIMALS.usdc, 2),
-        debtDeltaUsdc: scaleBigInt(sizing.flashAmountUsdc6, APYX_DECIMALS.usdc, 2),
+        equityUsdc: scaleBigInt(finalEquityRaw, loanDec, 2),
+        debtDeltaUsdc: scaleBigInt(finalFlashRaw, loanDec, 2),
         apyDelta: scaleBigInt(selected.expectedOutRaw, APYX_DECIMALS.apyUsd, 6),
         walletAddress: flashLoopVaultAddress(liveWallet),
         operatorAddress: flashLoopOperatorAddress(liveWallet),
@@ -3126,19 +5017,58 @@ export class ApyxFlashLoopEngine {
       });
       markDispatched?.();
 
-      const submitRes = await submitFlashLoopTransaction({
-        rawTx: signed.raw,
-        txHash: signed.hash,
-        targetBlockNumber: targetBlock,
-        submitMode: cfg.submitMode,
-        builderEndpoints: cfg.builderEndpoints,
-        identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
-        fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
-        blockSpan: bundleSpan,
-        fetchImpl: this.fetchImpl,
-        signal,
-        now: this.now,
-      });
+      let submitRes: SubmitFlashLoopTxResult;
+      if (mevShareHint) {
+        const mevRes = await submitMevShareBackrunBundle({
+          targetTxHash: mevShareHint.hash,
+          backrunRawTx: signed.raw,
+          backrunTxHash: signed.hash,
+          targetBlockNumber: targetBlock,
+          maxBlockNumber: Math.min(targetBlock + 5, Number(deadlineBlock)),
+          identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+          fetchImpl: this.fetchImpl,
+          signal,
+          now: this.now,
+        });
+        submitRes = {
+          ok: mevRes.ok,
+          submitMode: 'bundle',
+          txHash: signed.hash,
+          targetBlockNumber: targetBlock,
+          acceptedCount: mevRes.ok ? 1 : 0,
+          attemptedCount: mevRes.notSent ? 0 : 1,
+          notSent: mevRes.notSent,
+          hasUnknownOutcome: mevRes.disposition === 'unknown',
+          allDeterministicRejected: mevRes.notSent || mevRes.disposition === 'rejected',
+          results: [{
+            endpointLabel: `mev-share:${mevRes.endpointLabel}`,
+            method: 'mev_sendBundle',
+            targetBlockNumber: targetBlock,
+            accepted: mevRes.ok,
+            disposition: mevRes.disposition,
+            httpStatus: mevRes.httpStatus,
+            bundleHash: mevRes.bundleHash,
+            txHash: signed.hash,
+            latencyMs: mevRes.latencyMs,
+            error: mevRes.error,
+          }],
+          error: mevRes.error,
+        };
+      } else {
+        submitRes = await submitFlashLoopTransaction({
+          rawTx: signed.raw,
+          txHash: signed.hash,
+          targetBlockNumber: targetBlock,
+          submitMode: cfg.submitMode,
+          builderEndpoints: cfg.builderEndpoints,
+          identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+          fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
+          blockSpan: bundleSpan,
+          fetchImpl: this.fetchImpl,
+          signal,
+          now: this.now,
+        });
+      }
 
       const outcome = this.recordSubmitOutcome({
         txRec,
@@ -3170,7 +5100,7 @@ export class ApyxFlashLoopEngine {
       this.lastError = null;
       this.onAlert?.(
         'apyx-progress',
-        `【Apyx 循环贷开仓已投递】目标块 #${targetBlock}，路由 ${selected.routerMode}，自有 $${txRec.equityUsdc} / 借入 $${txRec.debtDeltaUsdc}，已受理通道 ${submitRes.acceptedCount}/${submitRes.attemptedCount}`,
+        `【Apyx 循环贷${mevShareHint ? 'MEV-Share Backrun ' : ''}开仓已投递】目标块 #${targetBlock}，路由 ${selected.routerMode}，自有 ${txRec.equityUsdc} / 借入 ${txRec.debtDeltaUsdc} ${marketMeta.loanSymbol}，已受理通道 ${submitRes.acceptedCount}/${submitRes.attemptedCount}`,
       );
       return { tx: outcome.finalTx, position: null };
     });
@@ -3188,6 +5118,11 @@ export class ApyxFlashLoopEngine {
     throwOnError: boolean;
     allowedMode?: FlashLoopMode;
     manual?: boolean;
+    keeperMode?: boolean;
+    urgent?: boolean;
+    emergencyFee?: boolean;
+    maxSlippageBpsOverride?: number;
+    blockSpanOverride?: number;
     expectedEpoch?: number;
     expectedSessionId?: string | null;
     markDispatched?: () => void;
@@ -3197,7 +5132,17 @@ export class ApyxFlashLoopEngine {
         const cfg = this.configState.config;
         const configRevAtStart = this.configState.revision;
         const deLoopWalletEpoch = this.walletEpoch;
-        if (params.manual === false && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
+        const marketMeta = this.activeMarketMeta();
+        const loanDec = marketMeta.loanDecimals;
+        const isUrgent = params.urgent !== false;
+        const isEmergency = params.emergencyFee === true;
+
+        if (params.keeperMode) {
+          const guard = this.checkKeeperSigningAllowed(deLoopWalletEpoch);
+          if (!guard.ok) {
+            throw new ContractError(409, guard.code, guard.reason);
+          }
+        } else if (params.manual === false && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
           throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次自动平仓');
         }
         const pos = params.positionId ? this.store.getPosition(params.positionId) : null;
@@ -3224,10 +5169,12 @@ export class ApyxFlashLoopEngine {
         }
 
         const activeInMode = this.store.listActivePositions(effectiveMode);
+        const activeWithCollateral = activeInMode.filter(p => BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw));
+        const multiTargets = activeWithCollateral.length > 0 ? activeWithCollateral : activeInMode;
         const effectiveCloseAll = params.closeAll || (!pos && params.repaySharesOverride === undefined && params.withdrawApyOverride === undefined);
         const targetPositions: FlashLoopPositionRecord[] = effectiveCloseAll
           ? activeInMode
-          : (pos ? [pos] : activeInMode);
+          : (pos ? [pos] : multiTargets);
 
         let repayShares: bigint;
         let withdrawApy: bigint;
@@ -3270,22 +5217,48 @@ export class ApyxFlashLoopEngine {
 
         const vaultAddr = this.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
         const opAddr = this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR;
-        const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), params.signal);
-        const gasPriceWei = oc ? BigInt(oc.baseFeePerGasWei) : undefined;
+        const rpc = this.createExecutionRpc(this.wallet, params.signal);
+        const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
+        const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
+        const maxGasWeiCap = BigInt(Math.round((isEmergency ? Math.max(cfg.maxGasGwei, 600) : cfg.maxGasGwei) * 1e9));
+        const ethPriceUsd = this.resolveEthPriceUsd();
+        const feePlan = computeDynamicFeePlan({
+          urgency: isEmergency ? 'emergency' : (isUrgent ? 'open_competitive' : 'close_calm'),
+          dynamicEnabled: cfg.dynamicPriorityFee === true || isEmergency,
+          staticPriorityFeeWei: staticTipWei,
+          baseFeePerGasWei: baseFeeWei,
+          estimatedGas: 600_000n,
+          ethPriceUsd,
+          maxGasWeiCap,
+        });
+        const clampedCloseTipWei = clampPriorityFeeForCap(feePlan.priorityFeeWei, baseFeeWei, maxGasWeiCap);
+        const effectiveSlippageBps = params.maxSlippageBpsOverride ?? cfg.maxSlippageBps;
+        const snapForPools = this.getMonitorSnapshot();
+        const vr18 = oc?.vaultRate18 && BigInt(oc.vaultRate18) > 0n
+          ? BigInt(oc.vaultRate18)
+          : (snapForPools.protocol.apyVaultRate ? BigInt(Math.round(snapForPools.protocol.apyVaultRate * 1e8)) * 10n ** 10n : 0n);
+        const localPools = oc?.inlineLocalPools ?? (vr18 > 0n ? buildLocalCurvePoolBundle(snapForPools, vr18, marketMeta.marketKey) : null);
 
         const route = await quoteBestFlashLoopRoute({
           direction: 'close',
+          marketKey: marketMeta.marketKey,
           amountInRaw: withdrawApy,
           vaultAddress: vaultAddr,
           operatorAddress: opAddr,
-          maxSlippageBps: cfg.maxSlippageBps,
+          maxSlippageBps: effectiveSlippageBps,
           routerPreference: params.routerPreference,
           allowParaswap: effectiveMode === 'live' ? oc?.paraswapAllowed === true : (oc?.paraswapAllowed ?? true),
           allowPendle: effectiveMode === 'live' ? oc?.pendleAllowed === true : (oc?.pendleAllowed ?? true),
+          allowCurveNg: effectiveMode === 'live' ? oc?.curveNgAllowed === true : (oc?.curveNgAllowed ?? false),
+          allowAdapter: effectiveMode === 'live' ? oc?.adapterAllowed === true : (oc?.adapterAllowed ?? false),
+          adapterAddress: this.wallet?.adapterAddress ?? null,
+          localPools: localPools ?? undefined,
           directQuote: this.directQuote,
           rpcClient: rpc,
-          gasPriceWei,
-          ethPriceUsd: this.resolveEthPriceUsd(),
+          baseFeePerGasWei: baseFeeWei > 0n ? baseFeeWei : undefined,
+          priorityFeeWei: clampedCloseTipWei,
+          ethPriceUsd,
+          loanTokenPriceUsd: marketMeta.requiresStrcHedge ? 1 : (snapForPools.curves.apxUsdc.spotMidPrice ?? 1),
           fetchImpl: this.fetchImpl,
           paraswapBaseUrl: this.paraswapBaseUrl,
           pendleBaseUrl: this.pendleBaseUrl,
@@ -3324,6 +5297,9 @@ export class ApyxFlashLoopEngine {
             mode: 'observe',
             positionId: effectiveCloseAll ? null : (pos?.id ?? null),
             status: 'confirmed',
+            finalityState: 'finalized',
+            finalizedBlockHash: null,
+            replacementTxHash: null,
             txHash: simTxHash,
             nonce: 0,
             targetBlock: params.blockNumber + 1,
@@ -3361,10 +5337,10 @@ export class ApyxFlashLoopEngine {
             usedSwap += allocSwap;
             const netShort = sub(tp.hedgeQty, tp.unwoundHedgeQty);
             if (cmp(netShort, '0') > 0) {
-              await this.hedger.unwindShort(tp.id, netShort, cfg, params.signal, this.getMonitorSnapshot().strc.markPrice);
+              await this.hedger.unwindShort(tp.id, netShort, cfg, params.signal, this.getMonitorSnapshot().strc.markPrice, isUrgent);
             }
             const latest = this.store.getPosition(tp.id)!;
-            const usdcOutNum = scaleBigInt(allocSwap, APYX_DECIMALS.usdc, 2);
+            const usdcOutNum = scaleBigInt(allocSwap, loanDec, 2);
             const onchainPnl = usdcOutNum - latest.debtUsdc - latest.equityUsdc;
             const hedgePnl = this.computeHedgePnlUsdc(latest);
             this.store.updatePosition({
@@ -3392,10 +5368,12 @@ export class ApyxFlashLoopEngine {
           throw new ContractError(409, 'vault_paused', '金库链上处于暂停状态，Operator 无法平仓，请改用冷钱包 ownerDeLoop');
         }
 
-        const liveRpc = this.makeRpc(resolveFlashLoopRpcUrl(liveWallet), params.signal);
-        const freshLatest = await this.readFreshLatestBlockNumber(liveRpc, params.blockNumber);
+        const liveRpc = this.createExecutionRpc(liveWallet, params.signal);
+        const knownLatest = Math.max(params.blockNumber, this.lastBlockNumber ?? 0, oc?.blockNumber ?? 0);
+        const freshLatest = knownLatest > 0 ? knownLatest : await this.readFreshLatestBlockNumber(liveRpc, params.blockNumber);
         const initialTargetBlock = freshLatest + 1;
-        const deadlineBlock = BigInt(initialTargetBlock + cfg.blockDeadlineOffset - 1);
+        const deadlineOffset = isEmergency ? Math.max(cfg.blockDeadlineOffset, 4) : cfg.blockDeadlineOffset;
+        const deadlineBlock = BigInt(initialTargetBlock + deadlineOffset - 1);
         const plan = await planFlashLoopOperatorTx(
           liveRpc,
           flashLoopVaultAddress(liveWallet),
@@ -3411,25 +5389,31 @@ export class ApyxFlashLoopEngine {
               routerData: selected.routerData,
               deadlineBlock,
             },
+            emergency: isEmergency,
           },
           {
             maxGasGwei: cfg.maxGasGwei,
             priorityFeeGwei: cfg.priorityFeeGwei,
-            simulate: true,
+            ...(cfg.dynamicPriorityFee || isEmergency ? { priorityFeeWei: clampedCloseTipWei } : {}),
           },
         );
         if (plan.blockNumber >= Number(deadlineBlock)) {
           throw new ContractError(409, 'block_advanced', `平仓规划期间区块已推进至 #${plan.blockNumber}，已达截止块 #${deadlineBlock}，中止防无效打包`);
         }
 
-        // P0-1 / P1-B（L207 / L202 / L089）：平仓规划网络 await 完成后、签名前同步复核磁盘热钱包、会话控制态与参数修订
+        // P0-1 / P0-3 / P1-B（L207 / L202 / L089 / 红线 #4）：平仓规划网络 await 完成后、签名前同步复核磁盘热钱包、运行态与安全校验
         if (this.closed || this.draining || params.signal.aborted) {
           throw new ContractError(409, 'engine_stopped', '服务正在停机或请求已中止，取消本次实盘平仓签名');
         }
         if (!this.wallet || this.walletEpoch !== deLoopWalletEpoch || !this.ensureWalletOnDisk(this.wallet)) {
           throw new ContractError(409, 'wallet_revoked', '平仓规划期间磁盘热钱包已吊销或更换（L207），已拦截签名');
         }
-        if (params.manual === false) {
+        if (params.keeperMode) {
+          const guard = this.checkKeeperSigningAllowed(deLoopWalletEpoch);
+          if (!guard.ok) {
+            throw new ContractError(409, guard.code, `Keeper 平仓规划期间安全态或运行态变更，已拦截签名（${guard.reason}）`);
+          }
+        } else if (params.manual === false) {
           if (this.configState.revision !== configRevAtStart) {
             throw new ContractError(409, 'config_changed', '自动平仓规划期间风控参数已修订（L089），已取消本次签名');
           }
@@ -3442,8 +5426,9 @@ export class ApyxFlashLoopEngine {
         const nowMs = this.now();
         const txId = randomUUID();
         const targetBlock = Math.max(initialTargetBlock, plan.blockNumber + 1);
+        const desiredSpan = params.blockSpanOverride ?? 2;
         const bundleSpan = cfg.submitMode === 'bundle'
-          ? Math.max(1, Math.min(2, Number(deadlineBlock) - targetBlock + 1))
+          ? Math.max(1, Math.min(desiredSpan, Number(deadlineBlock) - targetBlock + 1))
           : 1;
         const targetIds = targetPositions.map(p => p.id);
         const txCtx: DeLoopTxContext = {
@@ -3451,11 +5436,15 @@ export class ApyxFlashLoopEngine {
           positionId: effectiveCloseAll ? null : (pos?.id ?? null),
           targetPositionIds: targetIds,
           closeAll: effectiveCloseAll,
+          urgent: isUrgent,
           repaySharesRaw: repayShares.toString(),
           withdrawApyRaw: withdrawApy.toString(),
           minUsdcOutRaw: selected.minOutRaw.toString(),
           routerMode: selected.routerMode,
-          enableBinanceHedge: cfg.enableBinanceHedge,
+          enableBinanceHedge: this.hedgeActiveForCurrentConfig(),
+          marketId: marketMeta.marketIdLower,
+          loanDecimals: loanDec,
+          ...(cfg.submitMode === 'bundle' ? { bundleEndBlock: targetBlock + bundleSpan - 1 } : {}),
           preCollateralApyRaw: (ps?.collateral ?? 0n).toString(),
           preDebtUsdcRaw: (ps?.debt ?? 0n).toString(),
           preBorrowSharesRaw: (ps?.borrowShares ?? 0n).toString(),
@@ -3466,6 +5455,9 @@ export class ApyxFlashLoopEngine {
           mode: 'live',
           positionId: effectiveCloseAll ? null : (pos?.id ?? null),
           status: 'inflight',
+          finalityState: 'pending',
+          finalizedBlockHash: null,
+          replacementTxHash: null,
           txHash: signed.hash,
           nonce: signed.nonce,
           targetBlock,
@@ -3545,6 +5537,165 @@ export class ApyxFlashLoopEngine {
         this.lastError = sanitizeFlashLoopError(error);
         if (params.throwOnError) throw error;
         this.log(`自动平仓失败：${this.lastError}`);
+        return null;
+      }
+    });
+  }
+
+  /** P0-4：使用金库闲置 loanToken 调用 MorphoLoopVault v2 operatorRepay（零滑点、零路由依赖直接降债）。 */
+  private async executeOperatorRepayInternal(params: {
+    blockNumber: number;
+    repayAssets: bigint;
+    repayShares: bigint;
+    maxAssetsIn: bigint;
+    reason: string;
+    signal: AbortSignal;
+    keeperMode: boolean;
+    expectedEpoch?: number;
+    expectedSessionId?: string | null;
+  }): Promise<FlashLoopTxRecord | null> {
+    return this.enqueueTxWork(async () => {
+      try {
+        if (!this.wallet || this.closed || this.draining || params.signal.aborted) return null;
+        const walletEpochAtStart = this.walletEpoch;
+        if (params.keeperMode) {
+          if (!this.checkKeeperSigningAllowed(walletEpochAtStart).ok) return null;
+        } else if (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running' || this.mode !== 'live') {
+          return null;
+        }
+        const liveWallet = this.ensureWalletOnDisk(this.wallet);
+        if (!liveWallet) return null;
+        const vaultAddr = flashLoopVaultAddress(liveWallet);
+        const opAddr = flashLoopOperatorAddress(liveWallet);
+        if (this.store.listPendingExecTxs('live', vaultAddr, opAddr).length > 0) return null;
+
+        const oc = this.onchainStatus;
+        const vs = oc?.vaultState ?? null;
+        const ps = oc?.positionState ?? null;
+        if (!vs || !ps || vs.paused || ps.debt <= 0n || ps.loanBalance <= 0n) return null;
+
+        const cfg = this.configState.config;
+        const marketMeta = this.activeMarketMeta();
+        const liveRpc = this.createExecutionRpc(liveWallet, params.signal);
+        const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
+        const repayCapWei = BigInt(Math.round(Math.max(cfg.maxGasGwei, 600) * 1e9));
+        const feePlan = computeDynamicFeePlan({
+          urgency: 'emergency',
+          dynamicEnabled: true,
+          staticPriorityFeeWei: BigInt(Math.round(cfg.priorityFeeGwei * 1e9)),
+          baseFeePerGasWei: baseFeeWei,
+          estimatedGas: 250_000n,
+          ethPriceUsd: this.resolveEthPriceUsd(),
+          maxGasWeiCap: repayCapWei,
+        });
+        const clampedRepayTipWei = clampPriorityFeeForCap(feePlan.priorityFeeWei, baseFeeWei, repayCapWei);
+
+        const plan = await planFlashLoopOperatorTx(
+          liveRpc,
+          vaultAddr,
+          opAddr,
+          flashLoopExpectedCodeHash(liveWallet),
+          {
+            kind: 'operator_repay',
+            params: {
+              repayAssets: params.repayAssets,
+              repayShares: params.repayShares,
+              maxAssetsIn: params.maxAssetsIn,
+            },
+            emergency: true,
+          },
+          {
+            maxGasGwei: cfg.maxGasGwei,
+            priorityFeeWei: clampedRepayTipWei,
+          },
+        );
+        if (this.closed || this.draining || params.signal.aborted) return null;
+        if (!this.wallet || this.walletEpoch !== walletEpochAtStart || !this.ensureWalletOnDisk(this.wallet)) return null;
+        // P0-3 / L202 / 红线 #4：planFlashLoopOperatorTx await 完成后签名前同步复核运行态、熔断级别与链上安全态
+        if (params.keeperMode) {
+          if (!this.checkKeeperSigningAllowed(walletEpochAtStart).ok) return null;
+        } else if (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running' || this.mode !== 'live') {
+          return null;
+        }
+
+        const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
+        const nowMs = this.now();
+        const targetBlock = plan.blockNumber + 1;
+        const repayBundleSpan = cfg.submitMode === 'bundle' ? 5 : 1;
+        const txCtx: OperatorRepayTxContext = {
+          kind: 'operator_repay',
+          repayAssetsRaw: params.repayAssets.toString(),
+          repaySharesRaw: params.repayShares.toString(),
+          maxAssetsInRaw: params.maxAssetsIn.toString(),
+          marketId: marketMeta.marketIdLower,
+          loanDecimals: marketMeta.loanDecimals,
+          ...(cfg.submitMode === 'bundle' ? { bundleEndBlock: targetBlock + repayBundleSpan - 1 } : {}),
+          preDebtUsdcRaw: ps.debt.toString(),
+          preBorrowSharesRaw: ps.borrowShares.toString(),
+        };
+        const txRec: FlashLoopTxRecord = {
+          id: randomUUID(),
+          kind: 'operator_repay',
+          mode: 'live',
+          positionId: null,
+          status: 'inflight',
+          finalityState: 'pending',
+          finalizedBlockHash: null,
+          replacementTxHash: null,
+          txHash: signed.hash,
+          nonce: signed.nonce,
+          targetBlock,
+          blockNumber: null,
+          blockHash: null,
+          submitMode: cfg.submitMode,
+          routerMode: null,
+          builderSummaryJson: null,
+          gasUsed: null,
+          effectiveGasPriceWei: null,
+          feeEth: null,
+          equityUsdc: null,
+          debtDeltaUsdc: params.repayAssets > 0n ? -scaleBigInt(params.repayAssets, marketMeta.loanDecimals, 2) : null,
+          apyDelta: null,
+          walletAddress: vaultAddr,
+          operatorAddress: opAddr,
+          deadlineBlock: null,
+          contextJson: JSON.stringify(txCtx),
+          error: null,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        this.store.tx(() => {
+          this.store.insertTx(txRec);
+        });
+
+        const submitRes = await submitFlashLoopTransaction({
+          rawTx: signed.raw,
+          txHash: signed.hash,
+          targetBlockNumber: targetBlock,
+          submitMode: cfg.submitMode,
+          builderEndpoints: cfg.builderEndpoints,
+          identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+          fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
+          blockSpan: repayBundleSpan,
+          fetchImpl: this.fetchImpl,
+          signal: params.signal,
+          now: this.now,
+        });
+        const outcome = this.recordSubmitOutcome({
+          txRec,
+          submitRes,
+          rejectedErrorFallback: 'operatorRepay 被全部通道确定性拒绝',
+          unknownErrorFallback: 'operatorRepay 投递结果不确定，已保留在途等待链上核对',
+          revertDeloopTargets: false,
+        });
+        if (outcome.rejected) return null;
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 循环贷零滑点直还已投递】${params.reason}，交易 ${signed.hash.slice(0, 12)}，受理通道 ${submitRes.acceptedCount}/${submitRes.attemptedCount}`,
+        );
+        return outcome.finalTx;
+      } catch (error) {
+        this.log(`零滑点 operatorRepay 未执行，将回落二分缩量平仓：${sanitizeFlashLoopError(error)}`);
         return null;
       }
     });
@@ -3667,22 +5818,85 @@ export class ApyxFlashLoopEngine {
     }
   }
 
-  private async readMorphoBorrowSharesForAssets(rpc: RpcClient, debtAssets6: bigint): Promise<bigint> {
-    if (debtAssets6 <= 0n) return 0n;
+  private async readMorphoBorrowSharesForAssets(
+    rpc: RpcClient,
+    debtAssets: bigint,
+    marketIdLower: string = this.activeMarketMeta().marketIdLower,
+  ): Promise<bigint> {
+    if (debtAssets <= 0n) return 0n;
     try {
-      const callData = encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(MORPHO_MARKET_ID_LOWER)]);
+      const callData = encodeCall(ABI_SELECTORS.morphoMarket, [encodeBytes32(marketIdLower)]);
       const replies = await rpc.batch([
         { method: 'eth_call', params: [{ to: MORPHO_BLUE_LOWER, data: callData }, 'latest'] },
       ]);
       if (replies[0]?.ok && typeof replies[0].result === 'string' && replies[0].result.length >= 2 + 6 * 64) {
         const market = decodeMorphoMarket(replies[0].result);
-        return (debtAssets6 * (market.totalBorrowShares + MORPHO_VIRTUAL_SHARES) + market.totalBorrowAssets)
+        return (debtAssets * (market.totalBorrowShares + MORPHO_VIRTUAL_SHARES) + market.totalBorrowAssets)
           / (market.totalBorrowAssets + MORPHO_VIRTUAL_ASSETS);
       }
     } catch {
       // fall back to virtual offset scale
     }
-    return debtAssets6 * MORPHO_VIRTUAL_SHARES;
+    return debtAssets * MORPHO_VIRTUAL_SHARES;
+  }
+
+  private parseBundleNullState(txId: string): { count: number; lastBlock: number; lastAt: number } | null {
+    const raw = this.store.getMeta(`bundle_null:${txId}`);
+    if (!raw) return null;
+    try {
+      const obj = JSON.parse(raw) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const rec = obj as Record<string, unknown>;
+        if (typeof rec.count === 'number' && typeof rec.lastBlock === 'number' && typeof rec.lastAt === 'number') {
+          return { count: rec.count, lastBlock: rec.lastBlock, lastAt: rec.lastAt };
+        }
+      }
+    } catch {
+      // legacy integer counter fallback
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return { count: n, lastBlock: 0, lastAt: 0 };
+    }
+    return null;
+  }
+
+  private async markTxFinalizedReverted(
+    tx: FlashLoopTxRecord,
+    blockNumber: number | null,
+    blockHash: string | null,
+    gasUsed: string | null,
+    effectiveGasPriceWei: string | null,
+    feeEth: number | null,
+    errorText: string,
+  ): Promise<void> {
+    let transitioned = false;
+    this.store.tx(() => {
+      const freshTx = this.store.getTx(tx.id);
+      if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
+      const nowMs = this.now();
+      const reverted: FlashLoopTxRecord = {
+        ...freshTx,
+        status: 'reverted',
+        finalityState: 'finalized',
+        finalizedBlockHash: blockHash,
+        blockNumber: blockNumber ?? freshTx.blockNumber,
+        blockHash: blockHash ?? freshTx.blockHash,
+        gasUsed: gasUsed ?? freshTx.gasUsed,
+        effectiveGasPriceWei: effectiveGasPriceWei ?? freshTx.effectiveGasPriceWei,
+        feeEth: feeEth ?? freshTx.feeEth,
+        error: errorText,
+        updatedAt: nowMs,
+      };
+      this.store.updateTx(reverted);
+      this.store.setMeta(`bundle_null:${freshTx.id}`, null);
+      this.revertUnwindingTargets(reverted, nowMs);
+      transitioned = true;
+    });
+    if (transitioned) {
+      const revCount = this.store.countCanonicalConsecutiveReverts(tx.walletAddress, tx.operatorAddress);
+      if (revCount >= this.configState.config.maxConsecutiveReverts) {
+        await this.triggerHalt(`链上按原 Nonce 顺序经 finalized 确认连续回滚 ${revCount} 次，触发熔断停机（L213）`, 'ops');
+      }
+    }
   }
 
   /** P0-3：串行单飞收编所有并发触发（newHeads / maintenanceTick / recoverOnBoot）的链上对账。 */
@@ -3705,20 +5919,21 @@ export class ApyxFlashLoopEngine {
       tx => (!tx.walletAddress || lower(tx.walletAddress) === vaultAddr)
         && (!tx.operatorAddress || lower(tx.operatorAddress) === opAddr),
     );
-    if (pending.length === 0) return;
-    const rpc = this.makeRpc(resolveFlashLoopRpcUrl(wallet), signal);
+    const rpc = pending.length > 0 ? this.createExecutionRpc(wallet, signal) : null;
 
     for (const tx of pending) {
-      if (signal.aborted || this.closed) break;
+      if (signal.aborted || this.closed || !rpc) break;
       try {
         const currentCheck = this.store.getTx(tx.id);
         if (!currentCheck || (currentCheck.status !== 'inflight' && currentCheck.status !== 'prepared')) {
           this.clearBundleNullCounter(tx.id);
           continue;
         }
+        const curTx = currentCheck;
+        const sender = lower(tx.operatorAddress ?? opAddr);
         const replies = await rpc.batch([
           { method: 'eth_getTransactionReceipt', params: [tx.txHash] },
-          { method: 'eth_getTransactionCount', params: [tx.operatorAddress ?? opAddr, 'latest'] },
+          { method: 'eth_getTransactionCount', params: [sender, 'latest'] },
           { method: 'eth_getBlockByNumber', params: ['latest', false] },
         ]);
         const rReceipt = replies[0]!;
@@ -3735,6 +5950,10 @@ export class ApyxFlashLoopEngine {
 
         const receipt = rReceipt.result as RpcTxReceipt | null;
         if (receipt && typeof receipt === 'object') {
+          if (typeof receipt.from === 'string' && isAddress(receipt.from) && lower(receipt.from) !== sender) {
+            this.log(`交易 ${tx.txHash.slice(0, 12)} 回执发送者与 Operator 不匹配，忽略（L213）`);
+            continue;
+          }
           const recBlockNumBig = parseHexBigInt(receipt.blockNumber);
           const recBlockHash = typeof receipt.blockHash === 'string' ? receipt.blockHash.toLowerCase() : null;
           if (recBlockNumBig === null || !recBlockHash) continue;
@@ -3759,48 +5978,89 @@ export class ApyxFlashLoopEngine {
           const okStatus = receipt.status === '0x1' || receipt.status === '0x01';
 
           if (!okStatus) {
-            let transitioned = false;
-            this.store.tx(() => {
-              const freshTx = this.store.getTx(tx.id);
-              if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
-              const nowMs = this.now();
-              const reverted: FlashLoopTxRecord = {
-                ...freshTx,
-                status: 'reverted',
-                blockNumber: blockNum,
-                blockHash: recBlockHash,
-                gasUsed: gasUsedBig?.toString() ?? null,
-                effectiveGasPriceWei: effGasBig?.toString() ?? null,
-                feeEth,
-                error: '链上交易执行回滚（status=0x0）',
-                updatedAt: nowMs,
-              };
-              this.store.updateTx(reverted);
-              this.store.setMeta(`bundle_null:${freshTx.id}`, null);
-              this.revertUnwindingTargets(reverted, nowMs);
-              transitioned = true;
+            // P0-2 (L213)：链尖 0x0 回滚绝不提前结案，须经 finalized + EIP-2935 祖先证明确认后再标 reverted
+            const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
+              submittedAt: tx.createdAt,
+              now: this.now,
+              searches: this.receiptSearches,
+              knownBlock: { number: blockNum, hash: recBlockHash },
             });
-            if (transitioned) {
-              const revCount = this.store.countCanonicalConsecutiveReverts(tx.walletAddress, tx.operatorAddress);
-              if (revCount >= this.configState.config.maxConsecutiveReverts) {
-                await this.triggerHalt(`链上按原 Nonce 顺序连续回滚 ${revCount} 次，触发熔断停机（L213）`);
-              }
+            if (finalCheck.state === 'reverted') {
+              await this.markTxFinalizedReverted(
+                tx,
+                finalCheck.blockNumber ?? blockNum,
+                finalCheck.blockHash ?? recBlockHash,
+                finalCheck.gasUsed ?? gasUsedBig?.toString() ?? null,
+                finalCheck.effectiveGasPrice ?? effGasBig?.toString() ?? null,
+                feeEth,
+                '链上交易经 finalized 规范链确认执行回滚（status=0x0）',
+              );
+            } else if (finalCheck.state === 'confirmed') {
+              this.simConsecutiveReverts = 0;
+              this.clearBundleNullCounter(tx.id);
+              await this.handleConfirmedTx(
+                tx,
+                receipt,
+                finalCheck.blockNumber ?? blockNum,
+                finalCheck.blockHash ?? recBlockHash,
+                gasUsedBig,
+                effGasBig,
+                feeEth,
+                rpc,
+                signal,
+                'finalized',
+                finalCheck.blockHash ?? recBlockHash,
+              );
+            } else if (finalCheck.state === 'replaced') {
+              const repHash = extractReplacementTxHash(finalCheck.detail);
+              this.store.tx(() => {
+                const freshTx = this.store.getTx(tx.id);
+                if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
+                const nowMs = this.now();
+                const replaced: FlashLoopTxRecord = {
+                  ...freshTx,
+                  status: 'replaced',
+                  finalityState: 'finalized',
+                  finalizedBlockHash: finalCheck.blockHash,
+                  replacementTxHash: repHash,
+                  error: finalCheck.detail ?? `原 Nonce #${freshTx.nonce} 已被 finalized 规范链上其他交易占号替换`,
+                  updatedAt: nowMs,
+                };
+                this.store.updateTx(replaced);
+                this.store.setMeta(`bundle_null:${freshTx.id}`, null);
+                this.revertUnwindingTargets(replaced, nowMs);
+              });
             }
             continue;
           }
 
-          // Confirmed (0x1)
+          // Stage 1：链尖 confirmed (0x1) -> 写入 finalityState='tip_confirmed' 并立即快速预对冲/预平空
           this.simConsecutiveReverts = 0;
           this.clearBundleNullCounter(tx.id);
-          await this.handleConfirmedTx(tx, receipt, blockNum, recBlockHash, gasUsedBig, effGasBig, feeEth, rpc, signal);
+          await this.handleConfirmedTx(
+            tx,
+            receipt,
+            blockNum,
+            recBlockHash,
+            gasUsedBig,
+            effGasBig,
+            feeEth,
+            rpc,
+            signal,
+            'tip_confirmed',
+            null,
+          );
           continue;
         }
 
-        // Receipt is null: check nonce replacement or deadline drop
-        if (latestNonce > tx.nonce) {
-          // 二次确认回执（防恰好同块落链竞态）
-          const recheck = await rpc.batch([{ method: 'eth_getTransactionReceipt', params: [tx.txHash] }]);
-          if (recheck[0]?.ok && recheck[0].result) continue;
+        // Receipt is null：P0-2 (L213) 绝不凭 'latest' nonce 提前判 replaced，统一经 checkApproveReceipt finalized 规范块验证
+        const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
+          submittedAt: tx.createdAt,
+          now: this.now,
+          searches: this.receiptSearches,
+        });
+        if (finalCheck.state === 'replaced') {
+          const repHash = extractReplacementTxHash(finalCheck.detail);
           this.store.tx(() => {
             const freshTx = this.store.getTx(tx.id);
             if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
@@ -3808,7 +6068,10 @@ export class ApyxFlashLoopEngine {
             const replaced: FlashLoopTxRecord = {
               ...freshTx,
               status: 'replaced',
-              error: `原 Nonce #${freshTx.nonce} 已被其他交易消耗（链上 Nonce=${latestNonce}）`,
+              finalityState: 'finalized',
+              finalizedBlockHash: finalCheck.blockHash,
+              replacementTxHash: repHash,
+              error: finalCheck.detail ?? `原 Nonce #${freshTx.nonce} 已被 finalized 规范链上其他交易占号替换`,
               updatedAt: nowMs,
             };
             this.store.updateTx(replaced);
@@ -3817,29 +6080,109 @@ export class ApyxFlashLoopEngine {
           });
           continue;
         }
+        if (finalCheck.state === 'reverted') {
+          const gasBig = finalCheck.gasUsed ? BigInt(finalCheck.gasUsed) : null;
+          const effBig = finalCheck.effectiveGasPrice ? BigInt(finalCheck.effectiveGasPrice) : null;
+          const fee = gasBig !== null && effBig !== null ? scaleBigInt(gasBig * effBig, 18, 6) : null;
+          await this.markTxFinalizedReverted(
+            tx,
+            finalCheck.blockNumber,
+            finalCheck.blockHash,
+            finalCheck.gasUsed,
+            finalCheck.effectiveGasPrice,
+            fee,
+            '链上交易经 finalized 规范链确认执行回滚（status=0x0）',
+          );
+          continue;
+        }
+        if (finalCheck.state === 'confirmed' && finalCheck.blockNumber !== null && finalCheck.blockHash) {
+          let fullReceipt: RpcTxReceipt = {
+            transactionHash: tx.txHash,
+            from: sender,
+            blockNumber: toQuantity(finalCheck.blockNumber),
+            blockHash: finalCheck.blockHash,
+            status: '0x1',
+            gasUsed: finalCheck.gasUsed ? toQuantity(BigInt(finalCheck.gasUsed)) : undefined,
+            effectiveGasPrice: finalCheck.effectiveGasPrice ? toQuantity(BigInt(finalCheck.effectiveGasPrice)) : undefined,
+            logs: [],
+          };
+          try {
+            const blkReceipts = await rpc.request('eth_getBlockReceipts', [toQuantity(finalCheck.blockNumber)]);
+            if (Array.isArray(blkReceipts)) {
+              const matched = blkReceipts.find(
+                r => r && typeof r === 'object' && typeof (r as RpcTxReceipt).transactionHash === 'string'
+                  && lower((r as RpcTxReceipt).transactionHash as string) === tx.txHash.toLowerCase(),
+              ) as RpcTxReceipt | undefined;
+              if (matched) fullReceipt = matched;
+            }
+          } catch {
+            // fall back to synthesized receipt + onchain position delta
+          }
+          const gasBig = finalCheck.gasUsed ? BigInt(finalCheck.gasUsed) : parseHexBigInt(fullReceipt.gasUsed);
+          const effBig = finalCheck.effectiveGasPrice ? BigInt(finalCheck.effectiveGasPrice) : parseHexBigInt(fullReceipt.effectiveGasPrice);
+          const fee = gasBig !== null && effBig !== null ? scaleBigInt(gasBig * effBig, 18, 6) : null;
+          this.simConsecutiveReverts = 0;
+          this.clearBundleNullCounter(tx.id);
+          await this.handleConfirmedTx(
+            tx,
+            fullReceipt,
+            finalCheck.blockNumber,
+            finalCheck.blockHash,
+            gasBig,
+            effBig,
+            fee,
+            rpc,
+            signal,
+            'finalized',
+            finalCheck.blockHash,
+          );
+          continue;
+        }
 
-        if (latestNonce === tx.nonce) {
-          if (tx.submitMode === 'bundle') {
-            // P1-4：私有 Bundle 须过 deadlineBlock + 2 且连续 2 轮独立空回执（且 nonce 未推进）后方可标 dropped
-            const bundleExpireBlock = tx.deadlineBlock ?? (tx.targetBlock !== null ? tx.targetBlock + 1 : null);
+        // Still pending on finalized chain: apply safe drop criteria only when latestNonce === curTx.nonce
+        if (latestNonce === curTx.nonce) {
+          if (curTx.submitMode === 'bundle') {
+            // P0-2 + P1-5：私有 Bundle 须过截止块/多块窗口末块 + 2 且连续 2 轮**跨块推进且满足时间间隔**的空回执后方可标 dropped
+            let ctxBundleEndBlock: number | null = null;
+            if (curTx.contextJson) {
+              try {
+                const parsed = JSON.parse(curTx.contextJson) as { bundleEndBlock?: unknown };
+                if (typeof parsed.bundleEndBlock === 'number' && Number.isSafeInteger(parsed.bundleEndBlock) && parsed.bundleEndBlock > 0) {
+                  ctxBundleEndBlock = parsed.bundleEndBlock;
+                }
+              } catch {
+                // ignore malformed contextJson
+              }
+            }
+            const bundleExpireBlock = curTx.deadlineBlock ?? ctxBundleEndBlock ?? (curTx.targetBlock !== null ? curTx.targetBlock + 1 : null);
             if (bundleExpireBlock !== null && latestBlockNum > bundleExpireBlock + 2) {
-              const nullKey = `bundle_null:${tx.id}`;
-              const prevCount = Number(this.store.getMeta(nullKey) ?? '0');
-              const nextCount = Number.isFinite(prevCount) ? prevCount + 1 : 1;
+              const nowMs = this.now();
+              const nullKey = `bundle_null:${curTx.id}`;
+              const prev = this.parseBundleNullState(curTx.id);
+              if (!prev) {
+                this.store.setMeta(nullKey, JSON.stringify({ count: 1, lastBlock: latestBlockNum, lastAt: nowMs }));
+                continue;
+              }
+              if (latestBlockNum <= prev.lastBlock || nowMs - prev.lastAt < this.bundleNullMinIntervalMs) {
+                // 同一块或时间间隔不足，绝不重复累加 bundle_null 计数
+                continue;
+              }
+              const nextCount = prev.count + 1;
               if (nextCount < 2) {
-                this.store.setMeta(nullKey, String(nextCount));
+                this.store.setMeta(nullKey, JSON.stringify({ count: nextCount, lastBlock: latestBlockNum, lastAt: nowMs }));
                 continue;
               }
               this.store.tx(() => {
-                const freshTx = this.store.getTx(tx.id);
+                const freshTx = this.store.getTx(curTx.id);
                 if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
-                const nowMs = this.now();
+                if (freshTx.submitMode !== 'bundle') return;
                 const dropped: FlashLoopTxRecord = {
                   ...freshTx,
                   status: 'dropped',
+                  finalityState: 'finalized',
                   error: freshTx.deadlineBlock !== null
                     ? `私有 Bundle 未在截止块 #${freshTx.deadlineBlock} 前入选（零 Gas 损耗）`
-                    : `私有 Bundle 未在目标块窗口入选（零 Gas 损耗）`,
+                    : `私有 Bundle 未在目标块窗口（#${bundleExpireBlock}）入选（零 Gas 损耗）`,
                   updatedAt: nowMs,
                 };
                 this.store.updateTx(dropped);
@@ -3847,21 +6190,26 @@ export class ApyxFlashLoopEngine {
                 this.revertUnwindingTargets(dropped, nowMs);
               });
             }
-          } else {
-            const nonBundleExpireBlock = tx.deadlineBlock ?? tx.targetBlock;
-            if (nonBundleExpireBlock !== null && latestBlockNum > nonBundleExpireBlock + 25) {
-              const txCheck = await rpc.batch([{ method: 'eth_getTransactionByHash', params: [tx.txHash] }]);
-              if (txCheck[0]?.ok && txCheck[0].result === null) {
+          } else if (curTx.deadlineBlock !== null) {
+            // P0-2：无链上 deadlineBlock 的 private_tx / public_rpc 绝不凭 eth_getTransactionByHash === null 提前判 dropped；
+            // 仅当有链上 deadlineBlock、已过 deadlineBlock + 25、finalized 块已越过 deadlineBlock 且不在内存池时才允许标 dropped
+            if (latestBlockNum > curTx.deadlineBlock + 25) {
+              const checks = await rpc.batch([
+                { method: 'eth_getTransactionByHash', params: [curTx.txHash] },
+                { method: 'eth_getBlockByNumber', params: ['finalized', false] },
+              ]);
+              const finalizedBlockObj = checks[1]?.ok ? checks[1].result as { number?: unknown } | null : null;
+              const finalizedNum = Number(parseHexBigInt(finalizedBlockObj?.number) ?? 0n);
+              if (checks[0]?.ok && checks[0].result === null && finalizedNum > curTx.deadlineBlock) {
                 this.store.tx(() => {
-                  const freshTx = this.store.getTx(tx.id);
+                  const freshTx = this.store.getTx(curTx.id);
                   if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
                   const nowMs = this.now();
                   const dropped: FlashLoopTxRecord = {
                     ...freshTx,
                     status: 'dropped',
-                    error: freshTx.deadlineBlock !== null
-                      ? `交易已过截止块 #${freshTx.deadlineBlock} 且不在节点内存池`
-                      : `交易已过目标块窗口且不在节点内存池`,
+                    finalityState: 'finalized',
+                    error: `交易已过截止块 #${freshTx.deadlineBlock}（finalized=#${finalizedNum}）且不在节点内存池`,
                     updatedAt: nowMs,
                   };
                   this.store.updateTx(dropped);
@@ -3876,6 +6224,536 @@ export class ApyxFlashLoopEngine {
         this.log(`核查在途交易 ${tx.txHash.slice(0, 12)} 失败：${sanitizeFlashLoopError(error)}`);
       }
     }
+
+    // 紧接在同一 reconcileQueue 串行槽内推进 Stage 2：将已到达 finalized 的 tip_confirmed 交易升级终局（P0-1：绝不绕过串行队列）
+    await this.runReconcileTipConfirmedFinality(signal);
+    this.pruneReceiptSearches();
+  }
+
+  /** P0-1：对外 Stage 2 入口同样经 reconcileQueue 串行收编，严禁与 handleConfirmedTx 并发竞争。 */
+  private reconcileTipConfirmedFinality(signal: AbortSignal): Promise<void> {
+    const next = this.reconcileQueue.then(
+      () => this.runReconcileTipConfirmedFinality(signal),
+      () => this.runReconcileTipConfirmedFinality(signal),
+    );
+    this.reconcileQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * P0-1 + P0-2 (L213 Stage 2)：后台持续追踪所有 tip_confirmed 交易直至 finalized + EIP-2935 祖先证明（须在 reconcileQueue 内调用）。
+   * - 良性重组重入新规范块：平滑更新 blockNumber/blockHash 继续等待 finalized；
+   * - 未获 finalized 证明前**绝不**终态标 reverted/reorged 或在 deadlineBlock 内误平空单；
+   * - 仅当 deadlineBlock !== null && latestNum > deadlineBlock + 2 && eth_getTransactionByHash === null（已过链上截止块且不在内存池、物理不可再成功）时，
+   *   立即触发安全级熔断与孤儿空单平清保护，同时保留 finalityState='tip_confirmed' 继续追踪直至 finalized 核实规范占号交易！
+   */
+  private async runReconcileTipConfirmedFinality(signal: AbortSignal): Promise<void> {
+    if (!this.wallet || this.closed || signal.aborted) return;
+    const wallet = this.ensureWalletOnDisk(this.wallet);
+    if (!wallet) return;
+    const vaultAddr = flashLoopVaultAddress(wallet);
+    const opAddr = flashLoopOperatorAddress(wallet);
+    const tipTxs = this.store.listTipConfirmedTxs('live', vaultAddr, opAddr);
+    if (tipTxs.length === 0) return;
+
+    const rpc = this.createExecutionRpc(wallet, signal);
+    for (const tx of tipTxs) {
+      if (signal.aborted || this.closed) break;
+      const fresh = this.store.getTx(tx.id);
+      if (!fresh || fresh.status !== 'confirmed' || fresh.finalityState !== 'tip_confirmed') continue;
+      const sender = lower(fresh.operatorAddress ?? opAddr);
+      try {
+        const finalRes = await checkApproveReceipt(rpc, sender, fresh.txHash, fresh.nonce, {
+          submittedAt: fresh.createdAt,
+          now: this.now,
+          searches: this.receiptSearches,
+          knownBlock: fresh.blockNumber !== null && fresh.blockHash
+            ? { number: fresh.blockNumber, hash: fresh.blockHash }
+            : undefined,
+        });
+
+        if (finalRes.state === 'confirmed') {
+          this.store.tx(() => {
+            const latest = this.store.getTx(fresh.id);
+            if (!latest || latest.finalityState !== 'tip_confirmed') return;
+            this.store.updateTx({
+              ...latest,
+              finalityState: 'finalized',
+              finalizedBlockHash: finalRes.blockHash ?? latest.blockHash,
+              blockNumber: finalRes.blockNumber ?? latest.blockNumber,
+              blockHash: finalRes.blockHash ?? latest.blockHash,
+              updatedAt: this.now(),
+            });
+            this.store.setMeta(`deloop_applied:${latest.id}`, null);
+            this.store.setMeta(`repay_applied:${latest.id}`, null);
+            this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
+          });
+          continue;
+        }
+
+        if (finalRes.state === 'reverted' || finalRes.state === 'replaced') {
+          await this.handleReorgedTx(
+            fresh,
+            finalRes.state,
+            finalRes.blockHash,
+            extractReplacementTxHash(finalRes.detail),
+            finalRes.detail ?? `交易 ${fresh.txHash.slice(0, 12)} 遭遇链上重组并在 finalized 规范链变为 ${finalRes.state}`,
+            signal,
+          );
+          continue;
+        }
+
+        // 尚未到达 finalized：在链尖探测良性重入或已过期短重组孤立
+        if (fresh.blockNumber !== null && fresh.blockHash) {
+          const probe = await rpc.batch([
+            { method: 'eth_getTransactionReceipt', params: [fresh.txHash] },
+            { method: 'eth_getBlockByNumber', params: [toQuantity(fresh.blockNumber), false] },
+            { method: 'eth_getBlockByNumber', params: ['latest', false] },
+            { method: 'eth_getTransactionByHash', params: [fresh.txHash] },
+          ]);
+          if (!probe[0]?.ok || !probe[1]?.ok || !probe[2]?.ok) continue;
+          const rec = probe[0].result as RpcTxReceipt | null;
+          const oldCanon = probe[1].result as { hash?: unknown } | null;
+          const latestBlk = probe[2].result as { number?: unknown } | null;
+          const latestNum = Number(parseHexBigInt(latestBlk?.number) ?? 0n);
+
+          if (rec && typeof rec === 'object') {
+            const newBlkBig = parseHexBigInt(rec.blockNumber);
+            const newBlkHash = typeof rec.blockHash === 'string' ? rec.blockHash.toLowerCase() : null;
+            const okStat = rec.status === '0x1' || rec.status === '0x01';
+            if (okStat && newBlkBig !== null && newBlkHash && (Number(newBlkBig) !== fresh.blockNumber || newBlkHash !== fresh.blockHash)) {
+              // 良性重组重入新规范块：校验新块规范哈希后平滑更新指针，继续追踪 finalized
+              const newCanon = await rpc.batch([{ method: 'eth_getBlockByNumber', params: [toQuantity(newBlkBig), false] }]);
+              const newCanonObj = newCanon[0]?.ok ? newCanon[0].result as { hash?: unknown } | null : null;
+              if (newCanonObj && typeof newCanonObj.hash === 'string' && newCanonObj.hash.toLowerCase() === newBlkHash) {
+                this.store.updateTx({
+                  ...fresh,
+                  blockNumber: Number(newBlkBig),
+                  blockHash: newBlkHash,
+                  updatedAt: this.now(),
+                });
+                this.log(`交易 ${fresh.txHash.slice(0, 12)} 经历良性重组重入规范块 #${Number(newBlkBig)}，继续追踪 finalized`);
+              }
+              continue;
+            }
+            if (!okStat && newBlkBig !== null && newBlkHash && newBlkHash !== fresh.blockHash) {
+              // P0-1：链尖 0x0 绝不提前终态标 reverted/reorged；仅在超过 deadlineBlock + 2 时启动安全熔断与孤儿空单保护，继续等待 finalized
+              if (fresh.deadlineBlock !== null && latestNum > fresh.deadlineBlock + 2) {
+                await this.triggerEarlyReorgProtection(
+                  fresh,
+                  `交易 ${fresh.txHash.slice(0, 12)} 短重组后在块 #${Number(newBlkBig)} 回滚（0x0）且已过截止块 #${fresh.deadlineBlock}，已安全熔断并清理孤儿空单（仍追踪至 finalized）`,
+                  signal,
+                );
+              }
+              continue;
+            }
+          } else if (
+            oldCanon && typeof oldCanon.hash === 'string'
+            && oldCanon.hash.toLowerCase() !== fresh.blockHash.toLowerCase()
+            && fresh.deadlineBlock !== null
+            && latestNum > fresh.deadlineBlock + 2
+            && probe[3]?.ok
+            && probe[3].result === null
+          ) {
+            // P0-1：原确认块已孤立 + 已越过 deadlineBlock + 2 + 不在内存池（物理不可能再成功）-> 立即安全熔断并平清孤儿空单，
+            // 同时保持 finalityState='tip_confirmed' 继续追踪直至 finalized 核实规范占号交易并回滚账本！
+            await this.triggerEarlyReorgProtection(
+              fresh,
+              `交易 ${fresh.txHash.slice(0, 12)} 原确认块 #${fresh.blockNumber} 遭遇重组孤立、已过截止块 #${fresh.deadlineBlock} 且不在内存池，已安全熔断并平清孤儿空单（仍追踪至 finalized）`,
+              signal,
+            );
+          }
+        }
+      } catch (error) {
+        this.log(`追踪交易 ${fresh.txHash.slice(0, 12)} finalized 终局性失败：${sanitizeFlashLoopError(error)}`);
+      }
+    }
+  }
+
+  /**
+   * P0-1：已过 deadlineBlock + 2 且不在内存池的短重组孤立提前安全保护（去重仅执行一次，绝不提前终态标 reverted/reorged）。
+   */
+  private async triggerEarlyReorgProtection(
+    tx: FlashLoopTxRecord,
+    reason: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const guardKey = `early_reorg_guard:${tx.id}`;
+    if (this.store.getMeta(guardKey) === '1') return;
+    this.store.setMeta(guardKey, '1');
+
+    await this.triggerHalt(`【重组孤立】${reason}`, 'security');
+
+    if (tx.kind === 'open' && tx.positionId) {
+      const pos = this.store.getPosition(tx.positionId);
+      if (pos && pos.status !== 'closed') {
+        const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
+        this.store.updatePosition({
+          ...pos,
+          status: 'attention',
+          attentionReason: `开仓交易短重组孤立（已过截止块，待 finalized 终局确认），${cmp(netShort, '0') > 0 ? '正自动平清孤儿 Binance STRC 空单' : '请人工核对账本'}：${reason}`,
+          updatedAt: this.now(),
+        });
+        if (cmp(netShort, '0') > 0) {
+          const freshPos = this.store.getPosition(pos.id)!;
+          const issue = this.hedger.accountIssue(freshPos);
+          if (!issue) {
+            const unwindRes = await this.hedger.unwindShort(
+              freshPos.id,
+              netShort,
+              this.configState.config,
+              signal,
+              undefined,
+              true,
+            );
+            const after = this.store.getPosition(freshPos.id);
+            if (after) {
+              this.store.updatePosition({
+                ...after,
+                status: 'attention',
+                attentionReason: unwindRes.ok
+                  ? `开仓短重组孤立：已自动平清孤儿 STRC 空单 ${unwindRes.filledQty}（继续追踪至 finalized 确认规范占号）`
+                  : `开仓短重组孤立：自动平清孤儿空单失败（${unwindRes.attentionReason ?? '未知错误'}），请立即人工处理！`,
+                updatedAt: this.now(),
+              });
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (tx.kind === 'deloop' || tx.kind === 'operator_repay') {
+      const targetIds = new Set<string>();
+      if (tx.positionId) targetIds.add(tx.positionId);
+      const snapKey = tx.kind === 'deloop' ? `deloop_applied:${tx.id}` : `repay_applied:${tx.id}`;
+      const rawSnap = this.store.getMeta(snapKey);
+      if (rawSnap) {
+        try {
+          const snaps = JSON.parse(rawSnap) as ReorgPositionSnapshot[];
+          for (const s of snaps) targetIds.add(s.positionId);
+        } catch {
+          // ignore
+        }
+      }
+      if (tx.kind === 'deloop' && tx.contextJson) {
+        try {
+          const ctx = JSON.parse(tx.contextJson) as Partial<DeLoopTxContext>;
+          if (Array.isArray(ctx.targetPositionIds)) {
+            for (const pid of ctx.targetPositionIds) targetIds.add(pid);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      for (const pid of targetIds) {
+        const pos = this.store.getPosition(pid);
+        if (pos) {
+          this.store.updatePosition({
+            ...pos,
+            status: 'attention',
+            attentionReason: `${tx.kind === 'deloop' ? '平仓' : 'operatorRepay'} 交易短重组孤立（待 finalized 确认后自动回滚本地账本）：${reason}`,
+            updatedAt: this.now(),
+          });
+        }
+      }
+    }
+  }
+
+  private async handleReorgedTx(
+    tx: FlashLoopTxRecord,
+    outcome: 'reverted' | 'replaced',
+    finalizedBlockHash: string | null,
+    replacementTxHash: string | null,
+    reason: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const nowMs = this.now();
+    this.store.tx(() => {
+      const latest = this.store.getTx(tx.id);
+      if (!latest || latest.finalityState === 'reorged') return;
+      this.store.updateTx({
+        ...latest,
+        status: outcome,
+        finalityState: 'reorged',
+        finalizedBlockHash,
+        replacementTxHash,
+        error: reason,
+        updatedAt: nowMs,
+      });
+      this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
+    });
+
+    await this.triggerHalt(`【重组孤立】${reason}`, 'security');
+
+    try {
+      if (tx.kind === 'open' && tx.positionId) {
+        const pos = this.store.getPosition(tx.positionId);
+        if (pos && pos.status !== 'closed') {
+          const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
+          // P0-1：开仓被 finalized 否定后链上无抵押/无债务，置齐 closedCollateralApyRaw 与 borrowSharesRaw='0'，防止守恒对账误报外部强平
+          this.store.updatePosition({
+            ...pos,
+            status: 'attention',
+            closedCollateralApyRaw: pos.collateralApyRaw,
+            borrowSharesRaw: '0',
+            attentionReason: `开仓交易遭遇链上重组孤立（finalized 已确认 ${outcome}），${cmp(netShort, '0') > 0 ? '正自动平清孤儿 Binance STRC 空单' : '已清零本地抵押/债务份额，请人工核对后归档'}：${reason}`,
+            updatedAt: this.now(),
+          });
+          if (cmp(netShort, '0') > 0) {
+            const freshPos = this.store.getPosition(pos.id)!;
+            const issue = this.hedger.accountIssue(freshPos);
+            if (!issue) {
+              const unwindRes = await this.hedger.unwindShort(
+                freshPos.id,
+                netShort,
+                this.configState.config,
+                signal,
+                undefined,
+                true,
+              );
+              const after = this.store.getPosition(freshPos.id);
+              if (after) {
+                this.store.updatePosition({
+                  ...after,
+                  status: 'attention',
+                  closedCollateralApyRaw: after.collateralApyRaw,
+                  borrowSharesRaw: '0',
+                  attentionReason: unwindRes.ok
+                    ? `开仓重组孤立：已自动平清孤儿 STRC 空单 ${unwindRes.filledQty}，请核对后人工归档`
+                    : `开仓重组孤立：自动平清孤儿空单失败（${unwindRes.attentionReason ?? '未知错误'}），请立即人工处理！`,
+                  updatedAt: this.now(),
+                });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (tx.kind === 'deloop') {
+        const snapKey = `deloop_applied:${tx.id}`;
+        const rawSnap = this.store.getMeta(snapKey);
+        let snapshots: ReorgPositionSnapshot[] | null = null;
+        if (rawSnap) {
+          try {
+            const parsed = JSON.parse(rawSnap) as unknown;
+            if (Array.isArray(parsed)) snapshots = parsed as ReorgPositionSnapshot[];
+          } catch {
+            snapshots = null;
+          }
+        }
+        this.store.tx(() => {
+          if (snapshots && snapshots.length > 0) {
+            for (const snap of snapshots) {
+              const pos = this.store.getPosition(snap.positionId);
+              if (!pos) continue;
+              this.store.updatePosition({
+                ...pos,
+                status: 'attention',
+                closedCollateralApyRaw: snap.prevClosedCollateralApyRaw,
+                repaidDebtUsdcRaw: snap.prevRepaidDebtUsdcRaw,
+                borrowSharesRaw: snap.prevBorrowSharesRaw,
+                closeTxHash: snap.prevCloseTxHash,
+                realizedPnlUsdc: snap.prevRealizedPnlUsdc,
+                closedAt: snap.prevClosedAt,
+                attentionReason: `平仓交易遭遇链上重组孤立，已回滚本地平仓账本（可能已平空单但链上抵押未撤），请立即人工核对：${reason}`,
+                updatedAt: this.now(),
+              });
+            }
+            this.store.setMeta(snapKey, null);
+            return;
+          }
+          // Fallback：无快照时依据 DeLoopTxContext 回滚并标 attention（即使此前已归档 closed 也拉回 attention）
+          const targetIds = new Set<string>();
+          if (tx.positionId) targetIds.add(tx.positionId);
+          let ctx: Partial<DeLoopTxContext> | null = null;
+          if (tx.contextJson) {
+            try {
+              ctx = JSON.parse(tx.contextJson) as Partial<DeLoopTxContext>;
+              if (Array.isArray(ctx.targetPositionIds)) {
+                for (const pid of ctx.targetPositionIds) targetIds.add(pid);
+              }
+            } catch {
+              ctx = null;
+            }
+          }
+          const ids = [...targetIds];
+          const ctxWithdrawn = ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n;
+          const ctxRepayShares = ctx?.repaySharesRaw ? BigInt(ctx.repaySharesRaw) : 0n;
+          const count = BigInt(Math.max(1, ids.length));
+          for (let i = 0; i < ids.length; i++) {
+            const pos = this.store.getPosition(ids[i]!);
+            if (!pos) continue;
+            const subCol = i === ids.length - 1 ? ctxWithdrawn - (ctxWithdrawn / count) * BigInt(ids.length - 1) : ctxWithdrawn / count;
+            const addShares = i === ids.length - 1 ? ctxRepayShares - (ctxRepayShares / count) * BigInt(ids.length - 1) : ctxRepayShares / count;
+            const curClosed = BigInt(pos.closedCollateralApyRaw);
+            const nextClosed = curClosed > subCol ? curClosed - subCol : 0n;
+            const nextShares = BigInt(pos.borrowSharesRaw) + addShares;
+            this.store.updatePosition({
+              ...pos,
+              status: 'attention',
+              closedCollateralApyRaw: nextClosed.toString(),
+              borrowSharesRaw: nextShares.toString(),
+              closedAt: null,
+              attentionReason: `平仓交易遭遇链上重组孤立，已按上下文回滚本地平仓账本（可能已平空单但链上抵押未撤），请立即人工核对：${reason}`,
+              updatedAt: this.now(),
+            });
+          }
+        });
+        return;
+      }
+
+      if (tx.kind === 'operator_repay') {
+        const snapKey = `repay_applied:${tx.id}`;
+        const rawSnap = this.store.getMeta(snapKey);
+        let snapshots: ReorgPositionSnapshot[] | null = null;
+        if (rawSnap) {
+          try {
+            const parsed = JSON.parse(rawSnap) as unknown;
+            if (Array.isArray(parsed)) snapshots = parsed as ReorgPositionSnapshot[];
+          } catch {
+            snapshots = null;
+          }
+        }
+        this.store.tx(() => {
+          if (snapshots && snapshots.length > 0) {
+            for (const snap of snapshots) {
+              const pos = this.store.getPosition(snap.positionId);
+              if (!pos) continue;
+              this.store.updatePosition({
+                ...pos,
+                status: 'attention',
+                borrowSharesRaw: snap.prevBorrowSharesRaw,
+                repaidDebtUsdcRaw: snap.prevRepaidDebtUsdcRaw,
+                attentionReason: `operatorRepay 交易遭遇链上重组孤立，已回滚本地还债账本，请人工核对：${reason}`,
+                updatedAt: this.now(),
+              });
+            }
+            this.store.setMeta(snapKey, null);
+          } else {
+            const vaultAddr = tx.walletAddress ? lower(tx.walletAddress) : null;
+            for (const pos of this.store.listActivePositions('live')) {
+              if (vaultAddr && pos.vaultAddress && lower(pos.vaultAddress) !== vaultAddr) continue;
+              this.store.updatePosition({
+                ...pos,
+                status: 'attention',
+                attentionReason: `operatorRepay 交易遭遇链上重组孤立，请人工核对本地借债账本：${reason}`,
+                updatedAt: this.now(),
+              });
+            }
+          }
+        });
+      }
+    } finally {
+      // 重组账本回滚完成后强制刷新链上仓位（避免同一拍 maintenanceTick 后续守恒对账误用重组前的旧 onchainStatus）
+      if (this.wallet && !this.closed && !signal.aborted) {
+        const refreshed = await this.refreshWalletOnchainState(signal, true).catch(() => false);
+        if (!refreshed) this.onchainStatus = null;
+      }
+    }
+  }
+
+  /**
+   * P0-2 + P1-4：链上-本地抵押/债务守恒对账器（自动发现 Morpho 外部强平——含首次或二次级联强平——立即自动平清对应 Binance STRCUSDT 裸空并告警）。
+   */
+  private async reconcileOnchainPositionConservation(signal: AbortSignal): Promise<void> {
+    if (!this.wallet || this.closed || this.draining || signal.aborted) return;
+    const oc = this.onchainStatus;
+    const ps = oc?.positionState ?? null;
+    if (!oc || !ps || !oc.codeVerified || oc.error || this.onchainError) return;
+    const vaultAddr = flashLoopVaultAddress(this.wallet);
+    const opAddr = flashLoopOperatorAddress(this.wallet);
+    // 存在任何在途交易、未终局交易或未结对冲单时等待链上/对冲落定再做守恒核对，避免假阳性
+    if (this.store.listPendingExecTxs('live', vaultAddr, opAddr).length > 0) return;
+    if (this.store.listTipConfirmedTxs('live', vaultAddr, opAddr).length > 0) return;
+    if (this.hedger.activeInFlightCount() > 0) return;
+    if (this.store.listUnsettledHedges().some(h => h.mode === 'live')) return;
+
+    // P1-4：纳入仍有剩余抵押的 attention 活跃仓位，防止首次部分强平转 attention 后遗漏二次级联强平；
+    // 开仓重组孤立的 attention 仓位已由 handleReorgedTx 置齐 closedCollateralApyRaw=collateralApyRaw，不会触发假阳性
+    const active = this.store.listActivePositions('live').filter(
+      p => p.vaultAddress
+        && lower(p.vaultAddress) === vaultAddr
+        && (p.status === 'hedged' || p.status === 'unwinding' || p.status === 'attention')
+        && BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw),
+    );
+    if (active.length === 0) return;
+
+    const remCols = active.map(p => {
+      const col = BigInt(p.collateralApyRaw);
+      const closed = BigInt(p.closedCollateralApyRaw);
+      return col > closed ? col - closed : 0n;
+    });
+    const localTotalRemCol = remCols.reduce((a, b) => a + b, 0n);
+    if (localTotalRemCol <= COLLATERAL_RECONCILE_DUST_RAW) return;
+    if (ps.collateral + COLLATERAL_RECONCILE_DUST_RAW >= localTotalRemCol) return;
+
+    // 检测到 Morpho 链上抵押突降/归零（外部强平或冷钱包链上抽押）！
+    const missingCol = localTotalRemCol - ps.collateral;
+    const missingNum = scaleBigInt(missingCol, APYX_DECIMALS.apyUsd, 4);
+    const onchainNum = scaleBigInt(ps.collateral, APYX_DECIMALS.apyUsd, 4);
+    const localNum = scaleBigInt(localTotalRemCol, APYX_DECIMALS.apyUsd, 4);
+    const reason = `检测到 Morpho 链上抵押异常减少 ${missingNum} apyUSD（本地应剩 ${localNum}，链上实剩 ${onchainNum}，疑似 Morpho 外部强平），已触发安全熔断并自动平清对应 STRC 裸空`;
+
+    const plannedUnwinds: Array<{ positionId: string; unwindQty: string }> = [];
+    const nowMs = this.now();
+    let allocated = 0n;
+    this.store.tx(() => {
+      for (let i = 0; i < active.length; i++) {
+        const p = active[i]!;
+        const rem = remCols[i]!;
+        if (rem <= 0n) continue;
+        const isLast = i === active.length - 1;
+        const deltaMissing = isLast
+          ? (missingCol - allocated > rem ? rem : missingCol - allocated)
+          : (missingCol * rem) / localTotalRemCol;
+        allocated += deltaMissing;
+        const posCol = BigInt(p.collateralApyRaw);
+        const prevClosed = BigInt(p.closedCollateralApyRaw);
+        const nextClosed = ps.collateral === 0n
+          ? posCol
+          : (prevClosed + deltaMissing > posCol ? posCol : prevClosed + deltaMissing);
+        const netShort = sub(p.hedgeQty, p.unwoundHedgeQty);
+        let unwindQty = '0';
+        if (cmp(netShort, '0') > 0) {
+          if (nextClosed >= posCol || posCol <= 0n) {
+            unwindQty = netShort;
+          } else {
+            const remAfter = posCol - nextClosed;
+            const targetRemShortUnits = (units(p.hedgeQty) * remAfter) / posCol;
+            const netShortUnits = units(netShort);
+            if (netShortUnits > targetRemShortUnits) {
+              unwindQty = fromUnits(netShortUnits - targetRemShortUnits);
+            }
+          }
+        }
+        this.store.updatePosition({
+          ...p,
+          status: 'attention',
+          closedCollateralApyRaw: nextClosed.toString(),
+          attentionReason: reason,
+          updatedAt: nowMs,
+        });
+        if (cmp(unwindQty, '0') > 0) {
+          plannedUnwinds.push({ positionId: p.id, unwindQty });
+        }
+      }
+    });
+
+    await this.triggerHalt(reason, 'security');
+
+    for (const item of plannedUnwinds) {
+      if (signal.aborted) break;
+      const pos = this.store.getPosition(item.positionId);
+      if (!pos) continue;
+      const issue = this.hedger.accountIssue(pos);
+      if (issue) {
+        this.log(`外部强平自动平空因账户校验失败跳过（持仓 ${pos.id.slice(0, 8)}）：${issue}`);
+        continue;
+      }
+      await this.hedger.unwindShort(pos.id, item.unwindQty, this.configState.config, signal, undefined, true);
+    }
   }
 
   private async handleConfirmedTx(
@@ -3888,6 +6766,8 @@ export class ApyxFlashLoopEngine {
     feeEth: number | null,
     rpc: RpcClient,
     signal: AbortSignal,
+    initialFinality: FlashLoopTxFinalityState = 'tip_confirmed',
+    finalizedBlockHash: string | null = null,
   ): Promise<void> {
     const nowMs = this.now();
     // L054 + P1-1：确认后强制重读链上真实仓位，若读节点落后于确认块号则短重试对齐
@@ -3898,8 +6778,11 @@ export class ApyxFlashLoopEngine {
 
     if (tx.kind === 'open') {
       const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as OpenTxContext : null;
+      const marketMeta = this.activeMarketMeta();
+      const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+      const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       const evt = vaultAddr ? parseReceiptFlashLoopEvent(receipt.logs, vaultAddr) : null;
-      const borrowEvt = vaultAddr ? parseReceiptMorphoBorrowEvent(receipt.logs, vaultAddr) : null;
+      const borrowEvt = vaultAddr ? parseReceiptMorphoBorrowEvent(receipt.logs, vaultAddr, marketIdLower) : null;
       const preCol = ctx ? BigInt(ctx.preCollateralApyRaw) : 0n;
       const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
       const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
@@ -3914,23 +6797,24 @@ export class ApyxFlashLoopEngine {
         ?? (borrowEvt?.assets && borrowEvt.assets > 0n ? borrowEvt.assets : null)
         ?? (postPosFresh && postPos && postPos.debt > preDebt ? postPos.debt - preDebt : (ctx ? BigInt(ctx.flashAmountUsdcRaw) : 0n));
 
-      // P1-1：优先从 Morpho Borrow 日志精确解析 borrowShares，其次对齐块后的链上差值，再次调用 market() 按 SharesMathLib 换算，绝不用 6d 原始 USDC 充当 shares
+      // P1-1：优先从 Morpho Borrow 日志精确解析 borrowShares，其次对齐块后的链上差值，再次调用 market() 按 SharesMathLib 换算
       let sharesDelta: bigint;
       if (borrowEvt && borrowEvt.shares > 0n) {
         sharesDelta = borrowEvt.shares;
       } else if (postPosFresh && postPos && postPos.borrowShares > preShares) {
         sharesDelta = postPos.borrowShares - preShares;
       } else if (debtDelta > 0n) {
-        sharesDelta = await this.readMorphoBorrowSharesForAssets(rpc, debtDelta);
+        sharesDelta = await this.readMorphoBorrowSharesForAssets(rpc, debtDelta, marketIdLower);
       } else {
         sharesDelta = 0n;
       }
 
-      const equityNum = scaleBigInt(equityRaw, APYX_DECIMALS.usdc, 2);
-      const debtNum = scaleBigInt(debtDelta, APYX_DECIMALS.usdc, 2);
+      const equityNum = scaleBigInt(equityRaw, loanDec, 2);
+      const debtNum = scaleBigInt(debtDelta, loanDec, 2);
       const colNum = scaleBigInt(colDelta, APYX_DECIMALS.apyUsd, 6);
       const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : 0;
-      const enableHedge = ctx ? ctx.enableBinanceHedge : this.configState.config.enableBinanceHedge;
+      const enableHedge = ctx ? ctx.enableBinanceHedge : this.hedgeActiveForCurrentConfig();
+      const posBinanceAccountKey = ctx?.binanceAccountKey ?? (enableHedge ? hedgeAccountKey(this.binanceBinding) : null);
       const onchainVaultRate18 = this.onchainStatus?.vaultRate18 && BigInt(this.onchainStatus.vaultRate18) > 0n
         ? this.onchainStatus.vaultRate18
         : null;
@@ -3951,11 +6835,14 @@ export class ApyxFlashLoopEngine {
         if (existingPos) {
           pos = existingPos;
         } else {
-          const newPos: FlashLoopPositionRecord = {
+          const newPos: FlashLoopPositionInsert = {
             id: randomUUID(),
             mode: 'live',
             status: enableHedge ? 'hedging' : 'hedged',
             vaultAddress: vaultAddr || null,
+            binanceAccountKey: posBinanceAccountKey,
+            marketKey: ctx?.marketKey ?? marketMeta.marketKey,
+            marketId: marketIdLower,
             equityUsdc: equityNum,
             debtUsdc: debtNum,
             collateralApy: colNum,
@@ -3987,12 +6874,14 @@ export class ApyxFlashLoopEngine {
             closedAt: null,
           };
           this.store.insertPosition(newPos);
-          pos = newPos;
+          pos = this.store.getPosition(newPos.id);
         }
         this.store.updateTx({
           ...freshTx,
-          positionId: pos.id,
+          positionId: pos!.id,
           status: 'confirmed',
+          finalityState: initialFinality,
+          finalizedBlockHash,
           blockNumber,
           blockHash,
           gasUsed: gasUsed?.toString() ?? null,
@@ -4018,18 +6907,96 @@ export class ApyxFlashLoopEngine {
           }
           this.onAlert?.(
             'apyx-progress',
-            `【Apyx 循环贷开仓与对冲完成】块 #${blockNumber}，抵押 +${colNum.toFixed(2)} apyUSD / 借入 $${debtNum.toFixed(2)}，已空 STRCUSDT ${hedgeRes.filledQty} @ ${hedgeRes.avgPrice ?? '-'}`,
+            `【Apyx 循环贷开仓与对冲完成】块 #${blockNumber}，抵押 +${colNum.toFixed(2)} apyUSD / 借入 ${debtNum.toFixed(2)} ${marketMeta.loanSymbol}，已空 STRCUSDT ${hedgeRes.filledQty} @ ${hedgeRes.avgPrice ?? '-'}`,
           );
         }
       }
       return;
     }
 
+    if (tx.kind === 'operator_repay') {
+      const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as OperatorRepayTxContext : null;
+      const marketMeta = this.activeMarketMeta();
+      const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+      const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
+      const evt = vaultAddr ? parseReceiptOperatorRepayEvent(receipt.logs, vaultAddr) : null;
+      const repayEvt = vaultAddr ? parseReceiptMorphoRepayEvent(receipt.logs, vaultAddr, marketIdLower) : null;
+      const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
+      const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
+      const repaidAssets = evt?.assetsRepaid
+        ?? repayEvt?.assets
+        ?? (postPosFresh && postPos && preDebt > postPos.debt ? preDebt - postPos.debt : (ctx ? BigInt(ctx.repayAssetsRaw) : 0n));
+      const repaidShares = evt?.sharesRepaid
+        ?? repayEvt?.shares
+        ?? (postPosFresh && postPos && preShares > postPos.borrowShares ? preShares - postPos.borrowShares : (ctx ? BigInt(ctx.repaySharesRaw) : 0n));
+
+      this.store.tx(() => {
+        const freshTx = this.store.getTx(tx.id);
+        if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
+        this.store.updateTx({
+          ...freshTx,
+          status: 'confirmed',
+          finalityState: initialFinality,
+          finalizedBlockHash,
+          blockNumber,
+          blockHash,
+          gasUsed: gasUsed?.toString() ?? null,
+          effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
+          feeEth,
+          debtDeltaUsdc: -scaleBigInt(repaidAssets, loanDec, 2),
+          error: null,
+          updatedAt: nowMs,
+        });
+        const targets = this.store.listActivePositions('live').filter(p => !p.vaultAddress || lower(p.vaultAddress) === lower(vaultAddr));
+        const totalShares = targets.reduce((s, p) => s + BigInt(p.borrowSharesRaw), 0n);
+        const repaySnapshots: ReorgPositionSnapshot[] = [];
+        let usedRepaid = 0n;
+        let usedShares = 0n;
+        for (let i = 0; i < targets.length; i++) {
+          const pos = targets[i]!;
+          repaySnapshots.push({
+            positionId: pos.id,
+            prevStatus: pos.status,
+            prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
+            prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw,
+            prevBorrowSharesRaw: pos.borrowSharesRaw,
+            prevCloseTxHash: pos.closeTxHash,
+            prevRealizedPnlUsdc: pos.realizedPnlUsdc,
+            prevClosedAt: pos.closedAt,
+            prevAttentionReason: pos.attentionReason,
+          });
+          const isLast = i === targets.length - 1;
+          const prevShares = BigInt(pos.borrowSharesRaw);
+          const allocRepaid = isLast
+            ? repaidAssets - usedRepaid
+            : (totalShares > 0n ? (repaidAssets * prevShares) / totalShares : repaidAssets / BigInt(targets.length));
+          const allocShares = isLast
+            ? repaidShares - usedShares
+            : (totalShares > 0n ? (repaidShares * prevShares) / totalShares : repaidShares / BigInt(targets.length));
+          usedRepaid += allocRepaid;
+          usedShares += allocShares;
+          this.store.updatePosition({
+            ...pos,
+            borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
+            repaidDebtUsdcRaw: (BigInt(pos.repaidDebtUsdcRaw) + allocRepaid).toString(),
+            updatedAt: nowMs,
+          });
+        }
+        if (initialFinality === 'tip_confirmed' && repaySnapshots.length > 0) {
+          this.store.setMeta(`repay_applied:${freshTx.id}`, JSON.stringify(repaySnapshots));
+        }
+      });
+      return;
+    }
+
     if (tx.kind === 'deloop') {
       const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as DeLoopTxContext : null;
+      const marketMeta = this.activeMarketMeta();
+      const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+      const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
       const evt = vaultAddr ? parseReceiptDeLoopEvent(receipt.logs, vaultAddr) : null;
-      const repayEvt = vaultAddr ? parseReceiptMorphoRepayEvent(receipt.logs, vaultAddr) : null;
-      const withdrawColEvt = vaultAddr ? parseReceiptMorphoWithdrawCollateralEvent(receipt.logs, vaultAddr) : null;
+      const repayEvt = vaultAddr ? parseReceiptMorphoRepayEvent(receipt.logs, vaultAddr, marketIdLower) : null;
+      const withdrawColEvt = vaultAddr ? parseReceiptMorphoWithdrawCollateralEvent(receipt.logs, vaultAddr, marketIdLower) : null;
       const preCol = ctx ? BigInt(ctx.preCollateralApyRaw) : 0n;
       const preDebt = ctx ? BigInt(ctx.preDebtUsdcRaw) : 0n;
       const preShares = ctx ? BigInt(ctx.preBorrowSharesRaw) : 0n;
@@ -4058,12 +7025,14 @@ export class ApyxFlashLoopEngine {
         this.store.updateTx({
           ...freshTx,
           status: 'confirmed',
+          finalityState: initialFinality,
+          finalizedBlockHash,
           blockNumber,
           blockHash,
           gasUsed: gasUsed?.toString() ?? null,
           effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
           feeEth,
-          debtDeltaUsdc: -scaleBigInt(repaidUsdc, APYX_DECIMALS.usdc, 2),
+          debtDeltaUsdc: -scaleBigInt(repaidUsdc, loanDec, 2),
           apyDelta: -scaleBigInt(withdrawnApy, APYX_DECIMALS.apyUsd, 6),
           error: null,
           updatedAt: nowMs,
@@ -4109,9 +7078,21 @@ export class ApyxFlashLoopEngine {
         let usedShares = 0n;
         let usedSwap = 0n;
         const countBig = BigInt(targets.length);
+        const deloopSnapshots: ReorgPositionSnapshot[] = [];
 
         for (let i = 0; i < targets.length; i++) {
           const pos = targets[i]!;
+          deloopSnapshots.push({
+            positionId: pos.id,
+            prevStatus: pos.status,
+            prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
+            prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw,
+            prevBorrowSharesRaw: pos.borrowSharesRaw,
+            prevCloseTxHash: pos.closeTxHash,
+            prevRealizedPnlUsdc: pos.realizedPnlUsdc,
+            prevClosedAt: pos.closedAt,
+            prevAttentionReason: pos.attentionReason,
+          });
           const isLast = i === targets.length - 1;
           const remCol = remCols[i]!;
           const prevShares = posSharesList[i]!;
@@ -4160,8 +7141,8 @@ export class ApyxFlashLoopEngine {
             }
           }
 
-          const swapUsdcNum = scaleBigInt(allocSwap, APYX_DECIMALS.usdc, 2);
-          const repaidNum = scaleBigInt(allocRepaid, APYX_DECIMALS.usdc, 2);
+          const swapUsdcNum = scaleBigInt(allocSwap, loanDec, 2);
+          const repaidNum = scaleBigInt(allocRepaid, loanDec, 2);
 
           // P1-2：绝不覆写 attention 仓位状态，确保人工核实归档前不可被 deloop 洗白
           const nextStatus = pos.status === 'attention' ? 'attention' : 'unwinding';
@@ -4177,16 +7158,42 @@ export class ApyxFlashLoopEngine {
           });
           plannedUnwinds.push({ positionId: pos.id, unwindQty, fullOnchainClosed });
         }
+        if (initialFinality === 'tip_confirmed' && deloopSnapshots.length > 0) {
+          this.store.setMeta(`deloop_applied:${freshTx.id}`, JSON.stringify(deloopSnapshots));
+        }
       });
 
       if (!settledNow) return;
-      // P0-2：只要该仓存在待平 STRC 既有空单即无条件执行平空（绝不受当前 enableBinanceHedge 开关门控）
+      // P0-2 + P1-6：只要该仓存在待平 STRC 既有空单且归属原 Binance 账户一致，即无条件执行平空（不受当前 enableBinanceHedge 开关门控；账户失配则转 attention 并熔断，严禁误平外部仓！）
+      const urgentUnwind = ctx?.urgent !== false;
       for (const item of plannedUnwinds) {
         if (signal.aborted) break;
         let unwindOk = true;
         if (cmp(item.unwindQty, '0') > 0) {
-          const unwindRes = await this.hedger.unwindShort(item.positionId, item.unwindQty, this.configState.config, signal);
-          unwindOk = unwindRes.ok;
+          const targetPos = this.store.getPosition(item.positionId);
+          const issue = targetPos ? this.hedger.accountIssue(targetPos) : '持仓记录缺失';
+          if (issue) {
+            if (targetPos) {
+              this.store.updatePosition({
+                ...targetPos,
+                status: 'attention',
+                attentionReason: `平仓后平空账户校验失败（严禁误平外部仓）：${issue}`,
+                updatedAt: this.now(),
+              });
+            }
+            this.scheduleHalt(`平仓后平空账户校验失败：${issue}`, 'security');
+            unwindOk = false;
+          } else {
+            const unwindRes = await this.hedger.unwindShort(
+              item.positionId,
+              item.unwindQty,
+              this.configState.config,
+              signal,
+              undefined,
+              urgentUnwind,
+            );
+            unwindOk = unwindRes.ok;
+          }
         }
         if (unwindOk && !signal.aborted) {
           this.tryFinalizePosition(item.positionId, false);
@@ -4208,6 +7215,8 @@ export class ApyxFlashLoopEngine {
       this.store.updateTx({
         ...freshTx,
         status: 'confirmed',
+        finalityState: initialFinality,
+        finalizedBlockHash,
         blockNumber,
         blockHash,
         gasUsed: gasUsed?.toString() ?? null,
@@ -4232,8 +7241,11 @@ export class ApyxFlashLoopEngine {
   private tryFinalizePosition(positionId: string, forceShortOnly: boolean): void {
     const pos = this.store.getPosition(positionId);
     if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
+    // P1-9：仍有未结清（inflight/unknown）对冲单时严禁过早归档持仓
+    if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
     const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
-    const shortClosed = isZero(netShort) || cmp(netShort, '0.0001') <= 0;
+    const minQty = this.hedger.lastRules()?.minQty ?? '0.01';
+    const shortClosed = isZero(netShort) || cmp(netShort, minQty) < 0;
     const onchainClosed = forceShortOnly || BigInt(pos.closedCollateralApyRaw) >= BigInt(pos.collateralApyRaw);
     if (shortClosed && onchainClosed) {
       const hedgePnl = this.computeHedgePnlUsdc(pos);
@@ -4297,6 +7309,13 @@ export class ApyxFlashLoopEngine {
             this.confirmedBinanceAccountKey = null;
           }
           this.persistRuntimeIntent(this.status);
+          if (this.status === 'running' && this.mode === 'live') {
+            if (validated.mevShareEnabled && !this.mevShareStream) {
+              this.startMevShareStream();
+            } else if (!validated.mevShareEnabled && this.mevShareStream) {
+              this.stopMevShareStream();
+            }
+          }
         } else if (this.pendingAutoResume !== null) {
           this.blockAutoResume(
             this.pendingAutoResume.intent,
@@ -4336,83 +7355,119 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'mode_conflict', '请先停止当前循环贷会话再切换观察/实盘模式');
       }
 
-      if (input.mode === 'live') {
-        if (!this.bootRecovered) {
-          await this.recoverOnBoot(this.ioStopCtrl.signal);
-        }
-        if (!this.bootRecovered) {
-          throw new ContractError(409, 'recovery_incomplete', `冷启动恢复尚未完成：${this.bootRecoveryError ?? '未知原因'}`);
-        }
-        if (!this.wallet) {
-          throw new ContractError(409, 'wallet_missing', '请先绑定通用循环贷金库（MorphoLoopVault）');
-        }
-        const liveWallet = this.ensureWalletOnDisk(this.wallet);
-        if (!liveWallet) {
-          throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已移除（L207）');
-        }
-        const vaultAddr = flashLoopVaultAddress(liveWallet);
-        if (!input.confirmWallet || lower(input.confirmWallet.trim()) !== vaultAddr) {
-          throw new ContractError(409, 'wallet_mismatch', '二次确认的循环贷金库地址与当前服务端地址不一致');
-        }
-        if (this.configState.config.enableBinanceHedge) {
-          if (!this.hedger.configured() || !this.binanceBinding) {
-            throw new ContractError(409, 'binance_missing', '已启用 Binance 对冲但未配置 oil 的 Binance 执行账户');
-          }
-          const confirmedAcc = typeof input.confirmBinanceAccount === 'string' ? input.confirmBinanceAccount.trim() : '';
-          if (!confirmedAcc || confirmedAcc !== this.binanceBinding.accountId) {
-            throw new ContractError(409, 'binance_mismatch', '启用 Binance 对冲启动实盘时，必须二次确认当前 Binance 执行账户编号');
-          }
-          try {
-            await this.hedger.readRules(this.ioStopCtrl.signal, true);
-            await this.hedger.readBook(this.ioStopCtrl.signal, STRC_MAX_STALE_MS);
-          } catch (error) {
-            throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
-          }
-          await this.refreshL205Status(this.ioStopCtrl.signal, true);
-          if (this.l205BlockedReason) {
-            throw new ContractError(409, 'l205_blocked', this.l205BlockedReason);
-          }
-        }
-        const prevOnchain = this.onchainStatus;
-        await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
-        if (!this.onchainStatus || this.onchainStatus === prevOnchain || this.onchainError) {
-          throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库链上状态：${this.onchainError ?? '节点不可用'}`);
-        }
-        const blockers = this.computeLiveBlockers();
-        if (blockers.length > 0) {
-          throw new ContractError(409, 'live_not_ready', blockers[0]!);
-        }
-        // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘热钱包未被吊销
-        if (!this.wallet || !this.ensureWalletOnDisk(this.wallet)) {
-          throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已被移除或变更（L207）');
-        }
-      }
-
-      this.mode = input.mode;
-      this.status = 'running';
-      this.sessionSeq++;
-      this.sessionId = `fl-s-${this.now()}-${this.sessionSeq}`;
-      this.controlEpoch++;
-      this.haltReason = null;
-      this.lastError = null;
-      this.cooldownUntil = null;
-      this.simConsecutiveReverts = 0;
-      this.pendingAutoResume = null;
-      this.autoResumeView = idleAutoResumeView();
-      this.confirmedBinanceAccountKey = input.mode === 'live' && this.configState.config.enableBinanceHedge
+      const useHedge = this.hedgeActiveForCurrentConfig();
+      const l205AccKey = input.mode === 'live' && useHedge && this.binanceBinding
         ? hedgeAccountKey(this.binanceBinding)
         : null;
-      this.store.tx(() => {
-        this.store.setMeta('halt_reason', null);
-        this.persistRuntimeIntent('running');
-      });
-      this.startBlockWatcher();
-      this.onWakeFeed?.();
-      this.onAlert?.(
-        'apyx-progress',
-        `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，折价 >=${this.configState.config.minDiscountPct}%，单笔自有 $${this.configState.config.equityPerTradeUsdc}，安全 LTV ${this.configState.config.targetSafeLtvPct}%，提交通道 ${this.configState.config.submitMode}`,
-      );
-      return { referenceId: this.sessionId, value: this.stateView() };
+      const l205Extra = { readLocalL205: this.readLocalL205, peerBusySymbols: this.peerBusySymbols };
+      let claimedToken: symbol | null = null;
+      let activationCommitted = false;
+
+      try {
+        if (input.mode === 'live') {
+          // P1-7：在异步预检前立刻登记进程级同步占号锁，彻底消除 CoW 与循环贷并发 start() TOCTOU 竞态
+          if (useHedge && this.l205Coordinator && l205AccKey) {
+            const claim = this.l205Coordinator.beginActivation('flash_loop', l205AccKey, l205Extra);
+            if (!claim.ok) {
+              throw new ContractError(409, 'l205_blocked', claim.reason);
+            }
+            claimedToken = claim.token;
+          }
+
+          if (!this.bootRecovered) {
+            await this.recoverOnBoot(this.ioStopCtrl.signal);
+          }
+          if (!this.bootRecovered) {
+            throw new ContractError(409, 'recovery_incomplete', `冷启动恢复尚未完成：${this.bootRecoveryError ?? '未知原因'}`);
+          }
+          if (!this.wallet) {
+            throw new ContractError(409, 'wallet_missing', '请先绑定通用循环贷金库（MorphoLoopVault）');
+          }
+          const liveWallet = this.ensureWalletOnDisk(this.wallet);
+          if (!liveWallet) {
+            throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已移除（L207）');
+          }
+          const vaultAddr = flashLoopVaultAddress(liveWallet);
+          if (!input.confirmWallet || lower(input.confirmWallet.trim()) !== vaultAddr) {
+            throw new ContractError(409, 'wallet_mismatch', '二次确认的循环贷金库地址与当前服务端地址不一致');
+          }
+          if (useHedge) {
+            if (!this.hedger.configured() || !this.binanceBinding) {
+              throw new ContractError(409, 'binance_missing', '已启用 Binance 对冲但未配置 oil 的 Binance 执行账户');
+            }
+            const confirmedAcc = typeof input.confirmBinanceAccount === 'string' ? input.confirmBinanceAccount.trim() : '';
+            if (!confirmedAcc || confirmedAcc !== this.binanceBinding.accountId) {
+              throw new ContractError(409, 'binance_mismatch', '启用 Binance 对冲启动实盘时，必须二次确认当前 Binance 执行账户编号');
+            }
+            try {
+              await this.hedger.readRules(this.ioStopCtrl.signal, true);
+              await this.hedger.readBook(this.ioStopCtrl.signal, STRC_MAX_STALE_MS);
+            } catch (error) {
+              throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
+            }
+            await this.refreshL205Status(this.ioStopCtrl.signal, true);
+            if (this.l205BlockedReason) {
+              throw new ContractError(409, 'l205_blocked', this.l205BlockedReason);
+            }
+          }
+          const prevOnchain = this.onchainStatus;
+          await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
+          if (!this.onchainStatus || this.onchainStatus === prevOnchain || this.onchainError) {
+            throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库链上状态：${this.onchainError ?? '节点不可用'}`);
+          }
+          const blockers = this.computeLiveBlockers();
+          if (blockers.length > 0) {
+            throw new ContractError(409, 'live_not_ready', blockers[0]!);
+          }
+          // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘热钱包未被吊销
+          if (!this.wallet || !this.ensureWalletOnDisk(this.wallet)) {
+            throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已被移除或变更（L207）');
+          }
+          // P1-7：同步提交激活锁（与其后 status='running' 之间绝无 await）
+          if (claimedToken !== null && this.l205Coordinator && l205AccKey) {
+            const committed = this.l205Coordinator.commitActivation('flash_loop', l205AccKey, claimedToken, l205Extra);
+            if (!committed.ok) {
+              throw new ContractError(409, 'l205_blocked', committed.reason);
+            }
+            this.l205ActivationToken = claimedToken;
+            activationCommitted = true;
+          }
+        }
+
+        this.mode = input.mode;
+        this.status = 'running';
+        this.sessionSeq++;
+        this.sessionId = `fl-s-${this.now()}-${this.sessionSeq}`;
+        this.controlEpoch++;
+        this.haltReason = null;
+        this.haltKind = null;
+        this.lastError = null;
+        this.cooldownUntil = null;
+        this.simConsecutiveReverts = 0;
+        this.pendingAutoResume = null;
+        this.autoResumeView = idleAutoResumeView();
+        this.confirmedBinanceAccountKey = input.mode === 'live' && useHedge
+          ? hedgeAccountKey(this.binanceBinding)
+          : null;
+        this.store.tx(() => {
+          this.store.setMeta('halt_reason', null);
+          this.store.setMeta('halt_kind', null);
+          this.store.setMeta('last_drained_at', null);
+          this.persistRuntimeIntent('running');
+        });
+        this.persistAliveHeartbeat(true);
+        this.startBlockWatcher();
+        this.onWakeFeed?.();
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 循环贷已启动】模式：${input.mode === 'live' ? '实盘' : '观察'}，市场 ${this.activeMarketMeta().marketKey}，折价 >=${this.configState.config.minDiscountPct}%，单笔自有 ${this.configState.config.equityPerTradeUsdc} ${this.activeMarketMeta().loanSymbol}，安全 LTV ${this.configState.config.targetSafeLtvPct}%，提交通道 ${this.configState.config.submitMode}`,
+        );
+        return { referenceId: this.sessionId, value: this.stateView() };
+      } finally {
+        if (claimedToken !== null && !activationCommitted && this.l205Coordinator) {
+          this.l205Coordinator.releaseActivation('flash_loop', claimedToken);
+        }
+      }
     });
   }
 
@@ -4432,6 +7487,7 @@ export class ApyxFlashLoopEngine {
         this.autoResumeView = idleAutoResumeView();
         this.persistRuntimeIntent('paused');
         this.stopBlockWatcher();
+        this.stopMevShareStream();
       }
       return { referenceId: this.sessionId, value: this.stateView() };
     });
@@ -4445,6 +7501,8 @@ export class ApyxFlashLoopEngine {
       }
       this.controlEpoch++;
       this.stopBlockWatcher();
+      this.stopMevShareStream();
+      this.releaseL205Activation();
       this.confirmedBinanceAccountKey = null;
       this.clearPendingAutoResumeAndIntent(true);
       if (this.status !== 'halted') {
@@ -4505,8 +7563,14 @@ export class ApyxFlashLoopEngine {
 
       let routerPreference = this.configState.config.routerPreference;
       if (input.routerPreference !== undefined) {
-        if (input.routerPreference !== 'auto' && input.routerPreference !== 'paraswap' && input.routerPreference !== 'pendle') {
-          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle（仅执行白名单路由器）');
+        if (
+          input.routerPreference !== 'auto'
+          && input.routerPreference !== 'paraswap'
+          && input.routerPreference !== 'pendle'
+          && input.routerPreference !== 'curve_ng'
+          && input.routerPreference !== 'adapter'
+        ) {
+          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
         }
         routerPreference = input.routerPreference;
       }
@@ -4525,16 +7589,18 @@ export class ApyxFlashLoopEngine {
           throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库最新链上状态：${this.onchainError ?? this.onchainStatus?.error ?? '节点不可用'}`);
         }
       }
-      if (this.mode === 'live' && this.configState.config.enableBinanceHedge) {
+      if (this.mode === 'live' && this.hedgeActiveForCurrentConfig()) {
         await this.refreshL205Status(this.ioStopCtrl.signal, true);
       }
       const snap = this.getMonitorSnapshot();
-      const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
+      const strc = this.activeMarketMeta().requiresStrcHedge
+        ? await this.sampleStrcPrice(snap, this.ioStopCtrl.signal)
+        : { price: null, fresh: true };
       const ctx = this.deriveMarketContext(snap, strc.price);
       // P1-6：复用统一实盘安全门禁，仅豁免 minDiscountPct 与 cooldownSec
       const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, this.now(), { checkOpportunity: false });
       if (!gate.ok) {
-        if (gate.halt) this.scheduleHalt(gate.message);
+        if (gate.halt) this.scheduleHalt(gate.message, gate.haltKind ?? 'security');
         throw new ContractError(409, gate.code, gate.message);
       }
 
@@ -4563,6 +7629,7 @@ export class ApyxFlashLoopEngine {
     closeAll?: unknown;
     repayShares?: unknown;
     withdrawApy?: unknown;
+    withdrawApyRaw?: unknown;
     routerPreference?: unknown;
     forceCloseShortOnly?: unknown;
   }, subject: string): Promise<FlashLoopStateView> {
@@ -4588,6 +7655,13 @@ export class ApyxFlashLoopEngine {
         const pos = targetPos ?? this.store.listActivePositions()[0] ?? null;
         if (!pos) throw new ContractError(404, 'not_found', '无活跃循环贷持仓可平空单');
         if (pos.status === 'closed') throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
+        // P1-6：严禁在对冲进行中或仍有未结清对冲单时提前仅平空单，防止残留对冲成交造成裸空
+        if (pos.status === 'hedging') {
+          throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行开空对冲，请待对冲落定或核查后再执行仅平空单');
+        }
+        if (this.store.listUnsettledHedges().some(h => h.positionId === pos.id)) {
+          throw new ContractError(409, 'unsettled_hedges', '该持仓仍有未结清（inflight/unknown）的 STRC 委托，请先待系统自动核清后再操作');
+        }
         const vaultAddr = this.vaultAddress();
         if (pos.mode === 'live') {
           if (!vaultAddr) throw new ContractError(409, 'wallet_missing', '未配置循环贷金库');
@@ -4603,11 +7677,17 @@ export class ApyxFlashLoopEngine {
         }
         const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
         if (cmp(netShort, '0') > 0) {
-          if (pos.mode === 'live' && !this.hedger.configured()) {
-            throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
+          if (pos.mode === 'live') {
+            if (!this.hedger.configured()) {
+              throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
+            }
+            const issue = this.hedger.accountIssue(pos);
+            if (issue) {
+              throw new ContractError(409, 'binance_account_mismatch', issue);
+            }
           }
           markDispatched();
-          await this.hedger.unwindShort(pos.id, netShort, this.configState.config, this.ioStopCtrl.signal, this.getMonitorSnapshot().strc.markPrice);
+          await this.hedger.unwindShort(pos.id, netShort, this.configState.config, this.ioStopCtrl.signal, this.getMonitorSnapshot().strc.markPrice, true);
         }
         this.tryFinalizePosition(pos.id, true);
         return { referenceId: pos.id, value: this.stateView() };
@@ -4615,19 +7695,30 @@ export class ApyxFlashLoopEngine {
 
       let routerPreference: FlashLoopRouterPreference = 'auto';
       if (input.routerPreference !== undefined) {
-        if (input.routerPreference !== 'auto' && input.routerPreference !== 'paraswap' && input.routerPreference !== 'pendle') {
-          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle（仅执行白名单路由器）');
+        if (
+          input.routerPreference !== 'auto'
+          && input.routerPreference !== 'paraswap'
+          && input.routerPreference !== 'pendle'
+          && input.routerPreference !== 'curve_ng'
+          && input.routerPreference !== 'adapter'
+        ) {
+          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
         }
         routerPreference = input.routerPreference;
       }
       const closeAll = input.closeAll === true;
       let repaySharesOverride: bigint | undefined;
       let withdrawApyOverride: bigint | undefined;
-      if (input.repayShares !== undefined || input.withdrawApy !== undefined) {
+      if (input.repayShares !== undefined || input.withdrawApy !== undefined || input.withdrawApyRaw !== undefined) {
+        if (input.withdrawApy !== undefined && input.withdrawApyRaw !== undefined) {
+          throw new ContractError(400, 'invalid_amount', 'withdrawApy 与 withdrawApyRaw 为互斥字段，不能同时传入（L208）');
+        }
         repaySharesOverride = parseOptionalRawUint(input.repayShares, 'repayShares', true);
-        withdrawApyOverride = parseOptionalRawUint(input.withdrawApy, 'withdrawApy', false);
+        withdrawApyOverride = input.withdrawApyRaw !== undefined
+          ? parseOptionalRawUint(input.withdrawApyRaw, 'withdrawApyRaw', false)
+          : parseOptionalApyHumanAmount(input.withdrawApy);
         if (repaySharesOverride === undefined || withdrawApyOverride === undefined) {
-          throw new ContractError(400, 'invalid_amount', '自定义平仓须同时传入有效 repayShares 与 withdrawApy');
+          throw new ContractError(400, 'invalid_amount', '自定义平仓须同时传入有效 repayShares 与 withdrawApy / withdrawApyRaw');
         }
       }
 
@@ -4718,16 +7809,22 @@ export class ApyxFlashLoopEngine {
     return !this.inFlightCommands.has(flightKey) && !this.store.getCommand(requestId, subject);
   }
 
-  private preemptAutoResumeForEmergency(reason: string): () => void {
-    if (this.pendingAutoResume === null || this.status !== 'stopped') return () => undefined;
+  private preemptAutoResumeForEmergency(reason: string): { preempted: boolean; finalize: (dispatched?: boolean) => void } {
+    if (this.pendingAutoResume === null || this.status !== 'stopped') {
+      return { preempted: false, finalize: () => undefined };
+    }
     const preempted = this.pendingAutoResume;
     preempted.canceled = true;
     this.controlEpoch++;
     this.autoResumeAttemptCtrl?.abort();
-    return () => {
-      if (this.pendingAutoResume === preempted) {
-        this.blockAutoResume(preempted.intent, reason, preempted.attempts);
-      }
+    return {
+      preempted: true,
+      finalize: (dispatched = false) => {
+        if (dispatched) return;
+        if (this.pendingAutoResume === preempted || this.pendingAutoResume === null) {
+          this.blockAutoResume(preempted.intent, reason, preempted.attempts);
+        }
+      },
     };
   }
 
@@ -4737,105 +7834,178 @@ export class ApyxFlashLoopEngine {
       && typeof input.confirmWallet === 'string'
       && lower(input.confirmWallet.trim()) === flashLoopVaultAddress(this.wallet),
     );
-    const finalizePreempt = this.isFreshCommandRequest(input.requestId, subject) && validPrecheck
+    const preempt = this.isFreshCommandRequest(input.requestId, subject) && validPrecheck
       ? this.preemptAutoResumeForEmergency('人工触发循环贷金库链上急停已中止自动恢复，本次链上提交未能落定，请核对后手动处理')
-      : () => undefined;
+      : { preempted: false, finalize: () => undefined };
+    let pauseDispatched = false;
     try {
       return this.runIdempotent('fl-emergency-pause', input.requestId, subject, input, 'apyx-fl-tx', async markDispatched => {
-      if (!this.wallet) throw new ContractError(409, 'wallet_missing', '尚未配置循环贷金库');
-      const pauseWalletEpoch = this.walletEpoch;
-      const liveWallet = this.ensureWalletOnDisk(this.wallet);
-      if (!liveWallet) throw new ContractError(409, 'wallet_revoked', '磁盘热钱包已吊销（L207）');
-      const vaultAddr = flashLoopVaultAddress(liveWallet);
-      const opAddr = flashLoopOperatorAddress(liveWallet);
-      if (typeof input.confirmWallet !== 'string' || lower(input.confirmWallet.trim()) !== vaultAddr) {
-        throw new ContractError(409, 'wallet_mismatch', '确认地址与当前循环贷金库地址不一致');
-      }
+        if (!this.wallet) throw new ContractError(409, 'wallet_missing', '尚未配置循环贷金库');
+        const pauseWalletEpoch = this.walletEpoch;
+        const liveWallet = this.ensureWalletOnDisk(this.wallet);
+        if (!liveWallet) throw new ContractError(409, 'wallet_revoked', '磁盘热钱包已吊销（L207）');
+        const vaultAddr = flashLoopVaultAddress(liveWallet);
+        const opAddr = flashLoopOperatorAddress(liveWallet);
+        if (typeof input.confirmWallet !== 'string' || lower(input.confirmWallet.trim()) !== vaultAddr) {
+          throw new ContractError(409, 'wallet_mismatch', '确认地址与当前循环贷金库地址不一致');
+        }
 
-      const rpc = this.makeRpc(resolveFlashLoopRpcUrl(liveWallet), this.ioStopCtrl.signal);
-      const cfg = this.configState.config;
-      const plan = await planFlashLoopOperatorTx(
-        rpc,
-        vaultAddr,
-        opAddr,
-        flashLoopExpectedCodeHash(liveWallet),
-        { kind: 'emergency_pause' },
-        { maxGasGwei: cfg.maxGasGwei, priorityFeeGwei: cfg.priorityFeeGwei, simulate: true },
-      );
-      if (this.closed || this.draining || this.ioStopCtrl.signal.aborted) {
-        throw new ContractError(409, 'engine_stopped', '服务正在停机，取消 emergencyPause 签名');
-      }
-      if (!this.wallet || this.walletEpoch !== pauseWalletEpoch || !this.ensureWalletOnDisk(this.wallet)) {
-        throw new ContractError(409, 'wallet_revoked', 'emergencyPause 规划期间磁盘热钱包已吊销或更换（L207）');
-      }
-      const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
-      const nowMs = this.now();
-      const txRec: FlashLoopTxRecord = {
-        id: randomUUID(),
-        kind: 'emergency_pause',
-        mode: 'live',
-        positionId: null,
-        status: 'inflight',
-        txHash: signed.hash,
-        nonce: signed.nonce,
-        targetBlock: plan.blockNumber + 1,
-        blockNumber: null,
-        blockHash: null,
-        submitMode: cfg.submitMode,
-        routerMode: null,
-        builderSummaryJson: null,
-        gasUsed: null,
-        effectiveGasPriceWei: null,
-        feeEth: null,
-        equityUsdc: null,
-        debtDeltaUsdc: null,
-        apyDelta: null,
-        walletAddress: vaultAddr,
-        operatorAddress: opAddr,
-        deadlineBlock: null,
-        contextJson: null,
-        error: null,
-        createdAt: nowMs,
-        updatedAt: nowMs,
-      };
-      this.store.tx(() => {
-        this.store.insertTx(txRec);
-      });
-      markDispatched();
+        // P1-5：先立即升 controlEpoch 落盘安全级熔断并停监听（确保即使 RPC 宕机或队列堵塞本地也零延迟停手）
+        await this.triggerHalt('人工触发循环贷金库链上 emergencyPause()（链上暂停交易待确认）', 'security');
+        if (!preempt.preempted) {
+          this.autoResumeView = idleAutoResumeView();
+        }
 
-      const submitRes = await submitFlashLoopTransaction({
-        rawTx: signed.raw,
-        txHash: signed.hash,
-        targetBlockNumber: plan.blockNumber + 1,
-        submitMode: cfg.submitMode,
-        builderEndpoints: cfg.builderEndpoints,
-        identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
-        fallbackRpc: cfg.submitMode === 'public_rpc' ? rpc : undefined,
-        fetchImpl: this.fetchImpl,
-        signal: this.ioStopCtrl.signal,
-        now: this.now,
-      });
+        // P1-5：纳入 txExecQueue 串行执行，避免与在途 open/deloop 发生 Nonce 碰撞
+        return this.enqueueTxWork(async () => {
+          if (this.store.listPendingExecTxs('live', vaultAddr, opAddr).length > 0) {
+            throw new ContractError(
+              409,
+              'tx_pending',
+              '本地循环贷引擎已立即熔断停机，但当前存在未结清的在途链上交易占用 Operator Nonce；为避免 Nonce 碰撞，请使用冷钱包直接调用金库 pause()',
+            );
+          }
 
-      const outcome = this.recordSubmitOutcome({
-        txRec,
-        submitRes,
-        rejectedErrorFallback: '应急暂停交易被所有通道确定性拒绝',
-        unknownErrorFallback: '应急暂停交易投递结果不确定，已保留在途状态等待链上核对',
-        revertDeloopTargets: false,
-      });
-      if (outcome.rejected) {
-        throw new ContractError(502, 'builder_rejected', outcome.finalTx.error ?? '应急暂停交易被通道拒绝');
-      }
-      await this.triggerHalt(
-        !submitRes.ok && !outcome.alreadySettled
-          ? '人工触发循环贷金库链上 emergencyPause()（投递结果待链上核对）'
-          : '人工触发循环贷金库链上 emergencyPause()',
-      );
-      this.autoResumeView = idleAutoResumeView();
-      return { referenceId: signed.hash, value: this.stateView() };
-      }).finally(finalizePreempt);
+          const rpc = this.createExecutionRpc(liveWallet, this.ioStopCtrl.signal);
+          const cfg = this.configState.config;
+          const baseFeeWei = this.onchainStatus ? BigInt(this.onchainStatus.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
+          const pauseCapWei = BigInt(Math.round(Math.max(cfg.maxGasGwei, 600) * 1e9));
+          const feePlan = computeDynamicFeePlan({
+            urgency: 'emergency',
+            dynamicEnabled: true,
+            staticPriorityFeeWei: BigInt(Math.round(cfg.priorityFeeGwei * 1e9)),
+            baseFeePerGasWei: baseFeeWei,
+            estimatedGas: 120_000n,
+            ethPriceUsd: this.resolveEthPriceUsd(),
+            maxGasWeiCap: pauseCapWei,
+          });
+          const clampedPauseTipWei = clampPriorityFeeForCap(feePlan.priorityFeeWei, baseFeeWei, pauseCapWei);
+
+          const plan = await planFlashLoopOperatorTx(
+            rpc,
+            vaultAddr,
+            opAddr,
+            flashLoopExpectedCodeHash(liveWallet),
+            { kind: 'emergency_pause' },
+            {
+              maxGasGwei: cfg.maxGasGwei,
+              priorityFeeWei: clampedPauseTipWei,
+            },
+          );
+          if (this.closed || this.draining || this.ioStopCtrl.signal.aborted) {
+            throw new ContractError(409, 'engine_stopped', '服务正在停机，取消 emergencyPause 签名');
+          }
+          if (!this.wallet || this.walletEpoch !== pauseWalletEpoch || !this.ensureWalletOnDisk(this.wallet)) {
+            throw new ContractError(409, 'wallet_revoked', 'emergencyPause 规划期间磁盘热钱包已吊销或更换（L207）');
+          }
+          const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
+          const nowMs = this.now();
+          const pauseTargetBlock = plan.blockNumber + 1;
+          const pauseBundleSpan = cfg.submitMode === 'bundle' ? 5 : 1;
+          const pauseCtx: EmergencyPauseTxContext | null = cfg.submitMode === 'bundle'
+            ? { kind: 'emergency_pause', bundleEndBlock: pauseTargetBlock + pauseBundleSpan - 1 }
+            : null;
+          let txRec: FlashLoopTxRecord = {
+            id: randomUUID(),
+            kind: 'emergency_pause',
+            mode: 'live',
+            positionId: null,
+            status: 'inflight',
+            finalityState: 'pending',
+            finalizedBlockHash: null,
+            replacementTxHash: null,
+            txHash: signed.hash,
+            nonce: signed.nonce,
+            targetBlock: pauseTargetBlock,
+            blockNumber: null,
+            blockHash: null,
+            submitMode: cfg.submitMode,
+            routerMode: null,
+            builderSummaryJson: null,
+            gasUsed: null,
+            effectiveGasPriceWei: null,
+            feeEth: null,
+            equityUsdc: null,
+            debtDeltaUsdc: null,
+            apyDelta: null,
+            walletAddress: vaultAddr,
+            operatorAddress: opAddr,
+            deadlineBlock: null,
+            contextJson: pauseCtx ? JSON.stringify(pauseCtx) : null,
+            error: null,
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          };
+          this.store.tx(() => {
+            this.store.insertTx(txRec);
+          });
+          pauseDispatched = true;
+          this.autoResumeView = idleAutoResumeView();
+          markDispatched();
+
+          // P1-5：走多块（blockSpan=5）高优可靠通道；仅当全部私有通道确定性拒绝（非 unknown）时兜底主 RPC 直发（急停无 MEV 风险）
+          let submitRes = await submitFlashLoopTransaction({
+            rawTx: signed.raw,
+            txHash: signed.hash,
+            targetBlockNumber: pauseTargetBlock,
+            submitMode: cfg.submitMode,
+            builderEndpoints: cfg.builderEndpoints,
+            identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+            fallbackRpc: cfg.submitMode === 'public_rpc' ? rpc : undefined,
+            blockSpan: pauseBundleSpan,
+            fetchImpl: this.fetchImpl,
+            signal: this.ioStopCtrl.signal,
+            now: this.now,
+          });
+          if (cfg.submitMode !== 'public_rpc' && submitRes.allDeterministicRejected) {
+            // P1-5：兜底发往公开内存池前先同步将 SQLite submitMode 改写为 'public_rpc'，防止后续被 bundle 超时逻辑误判 dropped
+            const switchedAt = this.now();
+            this.store.tx(() => {
+              const cur = this.store.getTx(txRec.id);
+              if (cur && (cur.status === 'inflight' || cur.status === 'prepared')) {
+                const updated: FlashLoopTxRecord = { ...cur, submitMode: 'public_rpc', updatedAt: switchedAt };
+                this.store.updateTx(updated);
+                txRec = updated;
+              }
+            });
+            const pubRes = await submitFlashLoopTransaction({
+              rawTx: signed.raw,
+              txHash: signed.hash,
+              targetBlockNumber: pauseTargetBlock,
+              submitMode: 'public_rpc',
+              fallbackRpc: rpc,
+              fetchImpl: this.fetchImpl,
+              signal: this.ioStopCtrl.signal,
+              now: this.now,
+            });
+            submitRes = {
+              ...pubRes,
+              results: [...submitRes.results, ...pubRes.results],
+            };
+          }
+
+          const outcome = this.recordSubmitOutcome({
+            txRec,
+            submitRes,
+            rejectedErrorFallback: '应急暂停交易被所有通道确定性拒绝',
+            unknownErrorFallback: '应急暂停交易投递结果不确定，已保留在途状态等待链上核对',
+            revertDeloopTargets: false,
+          });
+          if (outcome.rejected) {
+            throw new ContractError(502, 'builder_rejected', outcome.finalTx.error ?? '应急暂停交易被通道拒绝');
+          }
+          await this.triggerHalt(
+            !submitRes.ok && !outcome.alreadySettled
+              ? '人工触发循环贷金库链上 emergencyPause()（投递结果待链上核对）'
+              : '人工触发循环贷金库链上 emergencyPause()',
+            'security',
+          );
+          this.autoResumeView = idleAutoResumeView();
+          return { referenceId: signed.hash, value: this.stateView() };
+        });
+      }).finally(() => preempt.finalize(pauseDispatched));
     } catch (error) {
-      finalizePreempt();
+      preempt.finalize(pauseDispatched);
       throw error;
     }
   }
@@ -4865,6 +8035,7 @@ export class ApyxFlashLoopEngine {
           this.store.setRevertResetNonce(vaultAddr, opAddr, maxSettledNonce);
         }
         this.store.setMeta('halt_reason', null);
+        this.store.setMeta('halt_kind', null);
         if (clearIntent) {
           this.store.clearRuntimeIntent();
         }
@@ -4876,6 +8047,7 @@ export class ApyxFlashLoopEngine {
       }
       this.simConsecutiveReverts = 0;
       this.haltReason = null;
+      this.haltKind = null;
       this.lastError = null;
       if (this.status === 'halted') {
         this.controlEpoch++;
@@ -4888,7 +8060,7 @@ export class ApyxFlashLoopEngine {
     });
   }
 
-  // ---- Real-Time 3-Way Quote Preview ----
+  // ---- Real-Time Multi-Way Quote Preview ----
 
   async quotePreview(body: unknown, signal?: AbortSignal): Promise<FlashLoopQuoteSnapshot> {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -4901,8 +8073,14 @@ export class ApyxFlashLoopEngine {
     }
     let routerPreference: FlashLoopRouterPreference = this.configState.config.routerPreference;
     if (raw.routerPreference !== undefined) {
-      if (raw.routerPreference !== 'auto' && raw.routerPreference !== 'paraswap' && raw.routerPreference !== 'pendle') {
-        throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle（Direct 在自动比价中作为只读链上基准展示）');
+      if (
+        raw.routerPreference !== 'auto'
+        && raw.routerPreference !== 'paraswap'
+        && raw.routerPreference !== 'pendle'
+        && raw.routerPreference !== 'curve_ng'
+        && raw.routerPreference !== 'adapter'
+      ) {
+        throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter');
       }
       routerPreference = raw.routerPreference;
     }
@@ -4910,9 +8088,16 @@ export class ApyxFlashLoopEngine {
     const cfg = this.configState.config;
     const snap = this.getMonitorSnapshot();
     const ctx = this.deriveMarketContext(snap);
+    const marketMeta = ctx.marketMeta;
+    const loanDec = marketMeta.loanDecimals;
     const oc = this.onchainStatus;
     const ps = oc?.positionState ?? null;
     const vs = oc?.vaultState ?? null;
+
+    const toLoanRaw = (amount: number): bigint => {
+      const u6 = BigInt(Math.max(0, Math.round(amount * 1e6)));
+      return loanDec >= 6 ? u6 * (10n ** BigInt(loanDec - 6)) : u6 / (10n ** BigInt(6 - loanDec));
+    };
 
     let inputAmountRaw: bigint;
     let sizing: FlashLoopSizingPlan | null = null;
@@ -4927,9 +8112,9 @@ export class ApyxFlashLoopEngine {
         if (!Number.isFinite(equityUsdc) || equityUsdc < B.min || equityUsdc > B.max) {
           throw new ContractError(400, 'invalid_amount', `equityUsdc 须介于 ${B.min} 与 ${B.max} 之间`);
         }
-        const equityUsdc6 = BigInt(Math.round(equityUsdc * 1e6));
+        const equityUsdc6 = toLoanRaw(equityUsdc);
         if (ctx.effectiveAnchorCr !== null && ctx.cappedCr !== null && ctx.oraclePrice24 !== null && ctx.vaultRate18 !== null && ctx.apySpotBuyPrice !== null && ctx.availableUsdc6 !== null) {
-          const cfgMaxDebt6 = BigInt(Math.round(cfg.maxTotalDebtUsdc * 1e6));
+          const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
           const vaultMaxDebt6 = vs && vs.maxTotalDebt < cfgMaxDebt6 ? vs.maxTotalDebt : cfgMaxDebt6;
           sizing = planFlashLoopSizing({
             equityUsdc6,
@@ -4939,24 +8124,34 @@ export class ApyxFlashLoopEngine {
             morphoOraclePrice24: ctx.oraclePrice24,
             spotApyPriceUsdc: ctx.apySpotBuyPrice,
             targetSafeLtvBps: Math.round(cfg.targetSafeLtvPct * 100),
-            vaultMaxLtvBps: vs ? vs.maxLtvBps : MORPHO_APY_USDC_LLTV_BPS - 400,
+            vaultMaxLtvBps: vs ? vs.maxLtvBps : marketMeta.lltvBps - 400,
             vaultCurrentDebtUsdc6: ps ? ps.debt : this.sumObserveDebt6(),
             vaultMaxTotalDebtUsdc6: vaultMaxDebt6,
             morphoAvailableUsdc6: ctx.availableUsdc6,
             morphoLiquidityBufferPct: cfg.morphoLiquidityBufferPct,
-            minMorphoAvailableUsdc6: BigInt(Math.round(cfg.minMorphoAvailableUsdc * 1e6)),
+            minMorphoAvailableUsdc6: toLoanRaw(cfg.minMorphoAvailableUsdc),
             vaultCurrentCollateralApy18: ps ? ps.collateral : this.sumObserveCol18(),
+            lltvBps: marketMeta.lltvBps,
+            loanDecimals: loanDec,
           });
         }
         inputAmountRaw = sizing?.ok ? sizing.totalUsdc6 : equityUsdc6;
       }
     } else {
+      // P2-8 (L208)：彻底废除 1e12 猜单位启发式，显式拆分 withdrawApy（人类十进制枚数）与 withdrawApyRaw / amountRaw（18d 原始整数 wei）
       const explicitRaw = parseOptionalRawUint(raw.amountRaw, 'amountRaw', false);
-      const explicitWithdraw = parseOptionalApyAmount(raw.withdrawApy);
+      const explicitWithdrawRaw = parseOptionalRawUint(raw.withdrawApyRaw, 'withdrawApyRaw', false);
+      const explicitWithdrawHuman = parseOptionalApyHumanAmount(raw.withdrawApy);
+      const providedCount = Number(explicitRaw !== undefined) + Number(explicitWithdrawRaw !== undefined) + Number(explicitWithdrawHuman !== undefined);
+      if (providedCount > 1) {
+        throw new ContractError(400, 'invalid_amount', 'amountRaw、withdrawApyRaw 与 withdrawApy 为互斥字段，不能同时传入（L208）');
+      }
       if (explicitRaw !== undefined) {
         inputAmountRaw = explicitRaw;
-      } else if (explicitWithdraw !== undefined) {
-        inputAmountRaw = explicitWithdraw;
+      } else if (explicitWithdrawRaw !== undefined) {
+        inputAmountRaw = explicitWithdrawRaw;
+      } else if (explicitWithdrawHuman !== undefined) {
+        inputAmountRaw = explicitWithdrawHuman;
       } else if (ps && ps.collateral > 0n) {
         inputAmountRaw = ps.collateral;
       } else {
@@ -4966,9 +8161,14 @@ export class ApyxFlashLoopEngine {
 
     const reqSignal = anySignal([signal, this.ioStopCtrl.signal], 15_000);
     const quoteWalletEpoch = this.walletEpoch;
-    const rpc = this.makeRpc(resolveFlashLoopRpcUrl(this.wallet), reqSignal);
+    const rpc = this.createExecutionRpc(this.wallet, reqSignal);
+    const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
+    const priorityFeeWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
+    const localPools = oc?.inlineLocalPools ?? (ctx.vaultRate18 ? buildLocalCurvePoolBundle(snap, ctx.vaultRate18, marketMeta.marketKey) : null);
+
     const route = await quoteBestFlashLoopRoute({
       direction,
+      marketKey: marketMeta.marketKey,
       amountInRaw: inputAmountRaw,
       vaultAddress: this.vaultAddress() ?? PREVIEW_DUMMY_VAULT,
       operatorAddress: this.operatorAddress() ?? PREVIEW_DUMMY_OPERATOR,
@@ -4976,12 +8176,18 @@ export class ApyxFlashLoopEngine {
       routerPreference,
       allowParaswap: oc?.paraswapAllowed ?? true,
       allowPendle: oc?.pendleAllowed ?? true,
+      allowCurveNg: oc?.curveNgAllowed ?? false,
+      allowAdapter: oc?.adapterAllowed ?? false,
+      adapterAddress: this.wallet?.adapterAddress ?? null,
+      localPools: localPools ?? undefined,
       includeDirectBenchmark: true,
       directQuote: this.directQuote,
       rpcClient: rpc,
-      gasPriceWei: oc ? BigInt(oc.baseFeePerGasWei) : undefined,
+      baseFeePerGasWei: baseFeeWei > 0n ? baseFeeWei : undefined,
+      priorityFeeWei,
       ethPriceUsd: this.resolveEthPriceUsd(),
       apyPriceUsd: ctx.apySpotBuyPrice ?? undefined,
+      loanTokenPriceUsd: marketMeta.requiresStrcHedge ? 1 : (ctx.apxSpotBuyPrice ?? 1),
       fetchImpl: this.fetchImpl,
       paraswapBaseUrl: this.paraswapBaseUrl,
       pendleBaseUrl: this.pendleBaseUrl,
@@ -5102,7 +8308,9 @@ export class ApyxFlashLoopEngine {
         marketId: liveWallet.marketId,
         ...(liveWallet.flashbotsIdentityKey ? { flashbotsIdentityKey: liveWallet.flashbotsIdentityKey } : {}),
         ...(parsed.hasRpcUrl ? (parsed.rpcUrl ? { rpcUrl: parsed.rpcUrl } : {}) : (liveWallet.rpcUrl ? { rpcUrl: liveWallet.rpcUrl } : {})),
+        ...(parsed.hasRpcUrls ? (parsed.rpcUrls && parsed.rpcUrls.length > 0 ? { rpcUrls: parsed.rpcUrls } : {}) : (liveWallet.rpcUrls && liveWallet.rpcUrls.length > 0 ? { rpcUrls: liveWallet.rpcUrls } : {})),
         ...(parsed.hasWsRpcUrl ? (parsed.wsRpcUrl ? { wsRpcUrl: parsed.wsRpcUrl } : {}) : (liveWallet.wsRpcUrl ? { wsRpcUrl: liveWallet.wsRpcUrl } : {})),
+        ...(parsed.hasAdapterAddress ? (parsed.adapterAddress ? { adapterAddress: parsed.adapterAddress } : {}) : (liveWallet.adapterAddress ? { adapterAddress: liveWallet.adapterAddress } : {})),
       };
       writeFlashLoopWallet(this.dataDir, nextWallet);
       this.wallet = nextWallet;
@@ -5168,12 +8376,23 @@ export class ApyxFlashLoopEngine {
     if (!live.codeVerified) {
       throw new ContractError(409, 'vault_code_mismatch', live.error ?? '无法核实循环贷金库字节码指纹');
     }
+    const boundMarket = findFlashLoopMarketById(flashLoopMarketId(wallet))
+      ?? (live.vaultState?.marketId ? findFlashLoopMarketById(live.vaultState.marketId) : null)
+      ?? getFlashLoopMarket(this.configState.config.marketKey ?? 'apyusd-usdc');
     const reply = buildFlashLoopOwnerCalldata(body, {
       vaultAddress: vaultAddr,
       operatorAddress: flashLoopOperatorAddress(wallet),
-      marketLltv: live.vaultState?.lltv,
+      marketLltv: live.vaultState?.lltv ?? BigInt(boundMarket.lltvBps) * 10n ** 14n,
+      loanDecimals: boundMarket.loanDecimals,
+      loanSymbol: boundMarket.loanSymbol,
     });
-    const recovery = isFlashLoopRecoveryAction({ action: reply.action, newOperator: raw?.newOperator, allowed: raw?.allowed });
+    const recovery = isFlashLoopRecoveryAction({
+      action: reply.action,
+      newOperator: raw?.newOperator,
+      allowed: raw?.allowed,
+      newBudget: raw?.newBudget,
+      newBudgetRaw: raw?.newBudgetRaw,
+    });
     if (recovery) {
       if (!live.stateReadUnauthorized) {
         if (!live.marketMatches) {
@@ -5206,8 +8425,8 @@ export class ApyxFlashLoopEngine {
     if (live.error) {
       throw new ContractError(502, 'rpc_incomplete', live.error);
     }
-    if (live.vaultState.paused && reply.action === 'depositUsdc') {
-      throw new ContractError(409, 'vault_paused', '暂停期间停止向金库转入 USDC');
+    if (live.vaultState.paused && (reply.action === 'depositUsdc' || reply.action === 'depositApxUsd')) {
+      throw new ContractError(409, 'vault_paused', '暂停期间停止向金库转入资金');
     }
     return reply;
   }
@@ -5359,17 +8578,40 @@ export class ApyxFlashLoopEngine {
 
   // ---- Views & Blockers ----
 
+  private computeEmergencyPauseState(vaultAddr: string | null, opAddr: string | null): FlashLoopEmergencyPauseState {
+    if (this.onchainStatus?.vaultState?.paused === true) return 'paused';
+    const onchainUnpaused = this.onchainStatus?.vaultState?.paused === false;
+    const onchainBlock = this.onchainStatus?.blockNumber ?? 0;
+    const recent = this.store.listRecentTxs(30, 'live');
+    for (const tx of recent) {
+      if (tx.kind !== 'emergency_pause') continue;
+      if (vaultAddr && tx.walletAddress && lower(tx.walletAddress) !== vaultAddr) continue;
+      if (opAddr && tx.operatorAddress && lower(tx.operatorAddress) !== opAddr) continue;
+      if (tx.status === 'inflight' || tx.status === 'prepared') return 'pause_pending_confirmation';
+      if (tx.status === 'confirmed' && tx.finalityState !== 'reorged') {
+        // P2-2：冷钱包链上执行 unpause() 且读到更新块 paused === false 后，历史已确认 emergency_pause 不应继续覆盖为 paused
+        if (onchainUnpaused && (tx.blockNumber === null || onchainBlock >= tx.blockNumber)) {
+          continue;
+        }
+        return 'paused';
+      }
+    }
+    return 'none';
+  }
+
   private computeLiveBlockers(): string[] {
     const blockers: string[] = [];
     const cfg = this.configState.config;
+    const marketMeta = this.activeMarketMeta();
+    const loanDec = marketMeta.loanDecimals;
     if (!this.bootRecovered) blockers.push(this.bootRecoveryError ?? '冷启动恢复尚未完成');
     if (!this.wallet) blockers.push('尚未绑定通用循环贷金库（请通过私有仓导出的 profile.json 绑定）');
     if (this.walletError) blockers.push(this.walletError);
 
-    if (cfg.enableBinanceHedge) {
+    if (this.hedgeActiveForCurrentConfig()) {
       if (!this.hedger.configured()) blockers.push('已启用 Binance 对冲，但未配置 oil 的 Binance 执行账户');
       if (this.l205BlockedReason) blockers.push(this.l205BlockedReason);
-      else if (this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
+      else if (!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
         blockers.push(`L205 冲突：${APYX_HEDGE_SYMBOL} 正在被 Apyx CoW 或其他模块占用`);
       }
     }
@@ -5406,7 +8648,7 @@ export class ApyxFlashLoopEngine {
         else if (oc.stateReadUnauthorized) blockers.push('循环贷金库拒绝当前 Operator 读取 getState()（可能已被冷钱包撤销或轮换权限）');
         else {
           if (oc.error) blockers.push(oc.error);
-          if (!oc.marketMatches) blockers.push('循环贷金库链上 Morpho 市场参数与 apyUSD/USDC 预期不一致');
+          if (!oc.marketMatches) blockers.push(`循环贷金库链上 Morpho 市场参数与 ${marketMeta.marketKey} 预期不一致`);
           if (!oc.operatorMatches) blockers.push('链上金库 operator 与当前热钱包不一致');
           if (!oc.ownerSeparationOk) blockers.push('链上金库 owner 与 operator/vault 重合（违反冷热分权）');
           const expOwner = flashLoopExpectedOwner(this.wallet);
@@ -5417,38 +8659,43 @@ export class ApyxFlashLoopEngine {
             blockers.push('金库待接管地址 pendingOwner 未清零');
           }
           if (oc.vaultState?.paused) blockers.push('循环贷金库处于链上暂停状态（paused=true），需冷钱包 unpause');
-          if (oc.paraswapAllowed !== true && oc.pendleAllowed !== true) {
-            blockers.push('金库链上尚未启用 ParaSwap V6.2 或 Pendle V4 路由器白名单，请由冷钱包调用 setRouter(router, true)');
+          const anyRouter = oc.paraswapAllowed === true || oc.pendleAllowed === true || oc.curveNgAllowed === true || oc.adapterAllowed === true;
+          if (!anyRouter) {
+            blockers.push('金库链上尚未启用 ParaSwap V6.2 / Pendle V4 / Curve Router NG / Adapter 白名单路由器，请由冷钱包调用 setRouter(router, true)');
           } else if (cfg.routerPreference === 'paraswap' && oc.paraswapAllowed !== true) {
             blockers.push('策略路由偏好为 ParaSwap V6.2，但金库链上未将其加入白名单');
           } else if (cfg.routerPreference === 'pendle' && oc.pendleAllowed !== true) {
             blockers.push('策略路由偏好为 Pendle V4，但金库链上未将其加入白名单');
+          } else if (cfg.routerPreference === 'curve_ng' && oc.curveNgAllowed !== true) {
+            blockers.push('策略路由偏好为 Curve Router NG，但金库链上未将其加入白名单');
+          } else if (cfg.routerPreference === 'adapter' && oc.adapterAllowed !== true) {
+            blockers.push('策略路由偏好为 PoolSwapAdapter，但金库链上未将其加入白名单');
           }
           if (oc.vaultState && oc.vaultState.maxBuyPrice <= 0n) {
             blockers.push('金库静态买价上限 maxBuyPrice 为 0');
           }
         }
-        if (ctx.cappedCr === null || ctx.cappedCr < DEFAULT_MIN_CAPPED_CR || ctx.cappedCr > 1.05) {
-          blockers.push('Chainlink Capped CR 当前无效或超出安全区间');
+        const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+        if (marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
+          blockers.push(`Chainlink Capped CR 当前无效或低于下限 ${minCappedCr}`);
         }
         const eth = scaleBigInt(BigInt(oc.operatorEthWei), 18, 6);
         if (eth < cfg.minEthGas) blockers.push(`Operator ETH 余额（${eth.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH`);
         if (oc.positionState) {
-          const usdc = scaleBigInt(oc.positionState.loanBalance, APYX_DECIMALS.usdc, 2);
-          if (usdc < cfg.equityPerTradeUsdc) {
-            blockers.push(`金库可用 USDC 余额（$${usdc.toFixed(2)}）低于单笔自有本金 $${cfg.equityPerTradeUsdc}`);
+          const loanBal = scaleBigInt(oc.positionState.loanBalance, loanDec, 2);
+          if (loanBal < cfg.equityPerTradeUsdc) {
+            blockers.push(`金库可用 ${marketMeta.loanSymbol} 余额（${loanBal.toFixed(2)}）低于单笔自有本金 ${cfg.equityPerTradeUsdc}`);
           }
-          const morphoAvail = scaleBigInt(oc.positionState.morphoAvailableLoan, APYX_DECIMALS.usdc, 2);
+          const morphoAvail = scaleBigInt(oc.positionState.morphoAvailableLoan, loanDec, 2);
           if (morphoAvail < cfg.minMorphoAvailableUsdc) {
-            blockers.push(`Morpho 池可用 USDC（$${morphoAvail.toFixed(0)}）低于最低门槛 $${cfg.minMorphoAvailableUsdc}`);
+            blockers.push(`Morpho 池可用 ${marketMeta.loanSymbol}（${morphoAvail.toFixed(0)}）低于最低门槛 ${cfg.minMorphoAvailableUsdc}`);
           }
         }
       }
     }
 
-    const market = snap.morpho.markets.find(m => lower(m.marketId) === MORPHO_MARKET_ID_LOWER);
-    if (market && market.borrowApy !== null && market.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
-      blockers.push(`Morpho 借款年化（${(market.borrowApy * 100).toFixed(2)}%）超过上限 ${cfg.maxMorphoBorrowApyPct}%`);
+    if (ctx.borrowApy !== null && ctx.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
+      blockers.push(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）超过上限 ${cfg.maxMorphoBorrowApyPct}%`);
     }
 
     return blockers;
@@ -5463,6 +8710,7 @@ export class ApyxFlashLoopEngine {
     const opAddr = this.operatorAddress();
     const vaultAddr = this.vaultAddress();
     const identityAddr = this.wallet ? lower(addressOf(flashLoopIdentityPrivateKey(this.wallet))) : null;
+    const pendingFinalityTxCount = this.store.listTipConfirmedTxs('live', vaultAddr, opAddr).length;
 
     return {
       status: this.status,
@@ -5470,12 +8718,15 @@ export class ApyxFlashLoopEngine {
       sessionId: this.sessionId,
       revision: this.configState.revision,
       haltReason: this.haltReason,
+      haltKind: this.haltKind,
+      emergencyPauseState: this.computeEmergencyPauseState(vaultAddr, opAddr),
       lastError: this.lastError,
       lastBlockNumber: this.lastBlockNumber ?? snap.blockNumber,
       lastTickAt: this.lastTickAt,
       updatedAt: this.lastTickAt ?? t,
       config: cfg,
       watcher: this.watcher ? this.watcher.getStatus() : this.watcherStatus,
+      mevShare: this.mevShareStream ? this.mevShareStream.getStatus() : this.mevShareStatus,
       wallet: {
         configured: Boolean(this.wallet),
         vaultAddress: vaultAddr,
@@ -5487,6 +8738,7 @@ export class ApyxFlashLoopEngine {
         wsRpcHost: wsUrl ? sanitizeEndpointLabel(wsUrl) : null,
         flashbotsIdentityAddress: identityAddr,
         onchain: serializeOnchainStatus(this.onchainStatus),
+        pendingFinalityTxCount,
         lastError: this.walletError ?? this.onchainError,
       },
       binance: {
@@ -5496,6 +8748,9 @@ export class ApyxFlashLoopEngine {
         externalConflict: this.l205BlockedReason,
       },
       morpho: {
+        marketKey: ctx.marketMeta.marketKey,
+        loanSymbol: ctx.marketMeta.loanSymbol,
+        requiresStrcHedge: ctx.marketMeta.requiresStrcHedge,
         availableUsdc: ctx.availableUsdc,
         utilization: ctx.utilization,
         borrowApy: ctx.borrowApy,
@@ -5510,7 +8765,10 @@ export class ApyxFlashLoopEngine {
         apxSpotPrice: ctx.apxSpotBuyPrice,
         apySpotPrice: ctx.apySpotBuyPrice,
         discountPct: ctx.discountPct,
+        apyNavDiscountPct: ctx.apyNavDiscountPct,
         realAnchorLtvCapBps: ctx.realAnchorLtvCapBps,
+        projectedLtvPct: ctx.projectedLtvPct,
+        oracleSkewDetected: ctx.oracleSkewDetected,
       },
       latestQuote: this.latestQuote,
       activePositions: this.store.listActivePositions(),
@@ -5559,8 +8817,10 @@ export class ApyxFlashLoopEngine {
     if (this.wallet) {
       await this.refreshWalletOnchainState(signal, false);
       await this.reconcilePendingTxs(signal);
+      await this.reconcileOnchainPositionConservation(signal);
+      await this.runHealthFactorKeeper(signal);
     }
-    if (this.configState.config.enableBinanceHedge) {
+    if (this.hedgeActiveForCurrentConfig()) {
       await this.refreshL205Status(signal, false);
     }
     if (this.pendingAutoResume && !this.draining && !this.closed && !signal.aborted) {
@@ -5569,6 +8829,7 @@ export class ApyxFlashLoopEngine {
     if (this.store.listUnlocks().length > 0) {
       await this.refreshTrackedUnlocks(signal);
     }
+    this.persistAliveHeartbeat();
     this.lastTickAt = this.now();
   }
 
@@ -5636,237 +8897,285 @@ export class ApyxFlashLoopEngine {
       }
 
       const cfg = this.configState.config;
+      const useHedge = this.hedgeActiveForCurrentConfig();
+      const l205AccKey = intent.mode === 'live' && useHedge && this.binanceBinding
+        ? hedgeAccountKey(this.binanceBinding)
+        : null;
+      const l205Extra = { readLocalL205: this.readLocalL205, peerBusySymbols: this.peerBusySymbols };
+      let claimedToken: symbol | null = null;
+      let activationCommitted = false;
 
-      if (intent.mode === 'live') {
-        const attemptCtrl = new AbortController();
-        this.autoResumeAttemptCtrl = attemptCtrl;
-        try {
-          const bootSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
-          const preflightSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
-          if (!this.bootRecovered) {
-            await this.recoverOnBoot(bootSignal);
+      try {
+        if (intent.mode === 'live') {
+          const attemptCtrl = new AbortController();
+          this.autoResumeAttemptCtrl = attemptCtrl;
+          try {
+            // P1-7：同步登记占号锁，消除并发 tryAutoResume/start TOCTOU
+            if (useHedge && this.l205Coordinator && l205AccKey) {
+              const claim = this.l205Coordinator.beginActivation('flash_loop', l205AccKey, l205Extra);
+              if (!claim.ok) {
+                failDeterministic(claim.reason);
+                return;
+              }
+              claimedToken = claim.token;
+            }
+
+            // P3-3：解耦 bootSignal 与 preflightSignal（boot 恢复完成后再创建 preflightSignal，互不挤压超时预算）
+            if (!this.bootRecovered) {
+              const bootSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+              await this.recoverOnBoot(bootSignal);
+              if (this.haltReason !== null) return;
+              if (!stillValid()) return;
+              if (!this.bootRecovered) {
+                deferTransient(this.bootRecoveryError ?? '循环贷冷启动核对尚未完成');
+                return;
+              }
+            }
+            const preflightSignal = anySignal([parentSignal, this.ioStopCtrl.signal, this.loopStopCtrl.signal, attemptCtrl.signal], AUTO_RESUME_ATTEMPT_TIMEOUT_MS);
+
+            if (!this.wallet || this.walletError) {
+              failDeterministic(`循环贷热钱包不可用或已移除：${this.walletError ?? '未配置'}`);
+              return;
+            }
+            const liveWallet = this.ensureWalletOnDisk(this.wallet);
+            if (!liveWallet) {
+              if (this.autoResumeView.state !== 'blocked') {
+                this.blockAutoResume(intent, '磁盘循环贷热钱包已被移除或变更（L207）', pending.attempts + 1);
+              }
+              return;
+            }
+            if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
+              failDeterministic('循环贷金库或 Operator 身份已变更，已拒绝自动恢复实盘');
+              return;
+            }
+
+            const boundVaultLower = flashLoopVaultAddress(liveWallet);
+            const activeLivePos = this.store.listActivePositions('live');
+            const foreign = this.findForeignLiveState(boundVaultLower);
+            if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
+              failDeterministic(`存在归属其他循环贷金库的未结实盘持仓（${foreign.foreignPosCount}）、在途交易（${foreign.foreignTxCount}）或未结清对冲单（${foreign.foreignHedgeCount}），已拒绝自动恢复实盘`);
+              return;
+            }
+            const hasActiveLivePos = activeLivePos.length > 0;
+            const attention = activeLivePos.filter(p => p.status === 'attention');
+            if (attention.length > 0) {
+              failDeterministic(`存在 ${attention.length} 笔待人工核对的循环贷异常持仓，已拒绝自动恢复实盘`);
+              return;
+            }
+            const canonicalReverts = this.store.countCanonicalConsecutiveReverts(this.vaultAddress(), this.operatorAddress());
+            if (canonicalReverts >= cfg.maxConsecutiveReverts) {
+              failDeterministic(`链上连续回滚已达 ${canonicalReverts} 次（上限 ${cfg.maxConsecutiveReverts} 次），已拒绝自动恢复实盘`);
+              return;
+            }
+
+            if (useHedge) {
+              if (!intent.enableBinanceHedge || !intent.binanceAccountKey) {
+                failDeterministic('当前已开启 Binance 对冲但重启前未完成对冲账户二次确认，已拒绝自动恢复实盘');
+                return;
+              }
+              if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
+                failDeterministic('Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
+                return;
+              }
+              try {
+                await this.hedger.readRules(preflightSignal, true);
+                await this.hedger.readBook(preflightSignal, STRC_MAX_STALE_MS);
+              } catch (error) {
+                if (!stillValid()) return;
+                deferTransient(`Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
+                return;
+              }
+              if (!stillValid()) return;
+              await this.refreshL205Status(preflightSignal, true);
+              if (!stillValid()) return;
+              if (this.l205BlockedReason) {
+                if (this.l205BlockedReason.startsWith('L205 隔离核验读取失败')) {
+                  deferTransient(this.l205BlockedReason);
+                } else {
+                  failDeterministic(this.l205BlockedReason);
+                }
+                return;
+              }
+            }
+
+            const prevOnchainStatus = this.onchainStatus;
+            await this.refreshWalletOnchainState(preflightSignal, true);
             if (this.haltReason !== null) return;
             if (!stillValid()) return;
-            if (!this.bootRecovered) {
-              deferTransient(this.bootRecoveryError ?? '循环贷冷启动核对尚未完成');
+            const oc = this.onchainStatus;
+            if (!oc || oc === prevOnchainStatus) {
+              deferTransient(`无法核对循环贷金库链上状态：${this.onchainError ?? '节点不可用'}`);
               return;
             }
-          }
-
-          if (!this.wallet || this.walletError) {
-            failDeterministic(`循环贷热钱包不可用或已移除：${this.walletError ?? '未配置'}`);
-            return;
-          }
-          const liveWallet = this.ensureWalletOnDisk(this.wallet);
-          if (!liveWallet) {
-            if (this.autoResumeView.state !== 'blocked') {
-              this.blockAutoResume(intent, '磁盘循环贷热钱包已被移除或变更（L207）', pending.attempts + 1);
+            if (!oc.codeVerified) {
+              if (oc.codeMissing || oc.codeHashMismatch || !oc.error) {
+                failDeterministic(
+                  oc.codeHashMismatch
+                    ? '循环贷金库合约代码指纹（keccak256）与录入的 expectedCodeHash 不一致'
+                    : '循环贷金库地址未检测到已部署合约代码',
+                );
+              } else {
+                deferTransient(oc.error);
+              }
+              return;
             }
-            return;
-          }
-          if (!this.walletFingerprintMatches(intent.walletFingerprint)) {
-            failDeterministic('循环贷金库或 Operator 身份已变更，已拒绝自动恢复实盘');
-            return;
-          }
-
-          const boundVaultLower = flashLoopVaultAddress(liveWallet);
-          const activeLivePos = this.store.listActivePositions('live');
-          const foreign = this.findForeignLiveState(boundVaultLower);
-          if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
-            failDeterministic(`存在归属其他循环贷金库的未结实盘持仓（${foreign.foreignPosCount}）、在途交易（${foreign.foreignTxCount}）或未结清对冲单（${foreign.foreignHedgeCount}），已拒绝自动恢复实盘`);
-            return;
-          }
-          const hasActiveLivePos = activeLivePos.length > 0;
-          const attention = activeLivePos.filter(p => p.status === 'attention');
-          if (attention.length > 0) {
-            failDeterministic(`存在 ${attention.length} 笔待人工核对的循环贷异常持仓，已拒绝自动恢复实盘`);
-            return;
-          }
-          const canonicalReverts = this.store.countCanonicalConsecutiveReverts(this.vaultAddress(), this.operatorAddress());
-          if (canonicalReverts >= cfg.maxConsecutiveReverts) {
-            failDeterministic(`链上连续回滚已达 ${canonicalReverts} 次（上限 ${cfg.maxConsecutiveReverts} 次），已拒绝自动恢复实盘`);
-            return;
-          }
-
-        if (cfg.enableBinanceHedge) {
-          if (!intent.enableBinanceHedge || !intent.binanceAccountKey) {
-            failDeterministic('当前已开启 Binance 对冲但重启前未完成对冲账户二次确认，已拒绝自动恢复实盘');
-            return;
-          }
-          if (!this.hedger.configured() || !this.binanceBinding || hedgeAccountKey(this.binanceBinding) !== intent.binanceAccountKey) {
-            failDeterministic('Binance STRCUSDT 执行账户缺失或已变更，已拒绝自动恢复实盘');
-            return;
-          }
-          try {
-            await this.hedger.readRules(preflightSignal, true);
-            await this.hedger.readBook(preflightSignal, STRC_MAX_STALE_MS);
-          } catch (error) {
-            if (!stillValid()) return;
-            deferTransient(`Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
-            return;
-          }
-          if (!stillValid()) return;
-          await this.refreshL205Status(preflightSignal, true);
-          if (!stillValid()) return;
-          if (this.l205BlockedReason) {
-            if (this.l205BlockedReason.startsWith('L205 隔离核验读取失败')) {
-              deferTransient(this.l205BlockedReason);
-            } else {
-              failDeterministic(this.l205BlockedReason);
+            if (oc.stateReadUnauthorized) {
+              failDeterministic('循环贷金库拒绝当前 Operator 读取 getState()（可能已被冷钱包撤销或轮换权限）');
+              return;
             }
-            return;
+            if (oc.vaultState) {
+              if (!oc.marketMatches) {
+                failDeterministic(`循环贷金库链上 Morpho 市场参数与 ${this.activeMarketMeta().marketKey} 预期不一致`);
+                return;
+              }
+              if (!oc.operatorMatches) {
+                failDeterministic('链上金库 operator 与当前热钱包不一致');
+                return;
+              }
+              if (!oc.ownerSeparationOk) {
+                failDeterministic('链上金库 owner 与 operator/vault 重合（违反冷热分权）');
+                return;
+              }
+              const expOwner = flashLoopExpectedOwner(liveWallet);
+              if (lower(oc.vaultState.owner) !== expOwner) {
+                failDeterministic(`链上 Owner（${oc.vaultState.owner}）与期望冷钱包（${expOwner}）不一致`);
+                return;
+              }
+              if (lower(oc.vaultState.pendingOwner) !== ZERO_ADDR_LOWER) {
+                failDeterministic('金库待接管地址 pendingOwner 未清零，已拒绝自动恢复实盘');
+                return;
+              }
+              if (oc.vaultState.paused) {
+                failDeterministic('循环贷金库处于链上暂停状态（paused=true），需冷钱包 unpause');
+                return;
+              }
+            }
+            if (oc.error) {
+              deferTransient(oc.error);
+              return;
+            }
+            if (!oc.vaultState) {
+              deferTransient('未能完整读取循环贷金库链上状态');
+              return;
+            }
+            const anyRouter = oc.paraswapAllowed === true || oc.pendleAllowed === true || oc.curveNgAllowed === true || oc.adapterAllowed === true;
+            if (!anyRouter) {
+              failDeterministic('金库链上尚未启用白名单路由器，请由冷钱包调用 setRouter');
+              return;
+            }
+            if (cfg.routerPreference === 'paraswap' && oc.paraswapAllowed !== true) {
+              failDeterministic('策略路由偏好为 ParaSwap V6.2，但金库链上未将其加入白名单');
+              return;
+            }
+            if (cfg.routerPreference === 'pendle' && oc.pendleAllowed !== true) {
+              failDeterministic('策略路由偏好为 Pendle V4，但金库链上未将其加入白名单');
+              return;
+            }
+            if (cfg.routerPreference === 'curve_ng' && oc.curveNgAllowed !== true) {
+              failDeterministic('策略路由偏好为 Curve Router NG，但金库链上未将其加入白名单');
+              return;
+            }
+            if (cfg.routerPreference === 'adapter' && oc.adapterAllowed !== true) {
+              failDeterministic('策略路由偏好为 PoolSwapAdapter，但金库链上未将其加入白名单');
+              return;
+            }
+
+            const marketMeta = this.activeMarketMeta();
+            const loanDec = marketMeta.loanDecimals;
+            if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
+              const eth = scaleBigInt(BigInt(oc.operatorEthWei), 18, 6);
+              if (eth < cfg.minEthGas) {
+                failDeterministic(`Operator ETH 余额（${eth.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH`);
+                return;
+              }
+              if (oc.positionState) {
+                const loanBal = scaleBigInt(oc.positionState.loanBalance, loanDec, 2);
+                if (loanBal < cfg.equityPerTradeUsdc) {
+                  failDeterministic(`金库可用 ${marketMeta.loanSymbol} 余额（${loanBal.toFixed(2)}）低于单笔自有本金 ${cfg.equityPerTradeUsdc}`);
+                  return;
+                }
+                const morphoAvail = scaleBigInt(oc.positionState.morphoAvailableLoan, loanDec, 2);
+                if (morphoAvail < cfg.minMorphoAvailableUsdc) {
+                  deferTransient(`Morpho 池可用 ${marketMeta.loanSymbol}（${morphoAvail.toFixed(0)}）低于最低门槛 ${cfg.minMorphoAvailableUsdc}，稍后重试恢复`);
+                  return;
+                }
+              }
+              const snap = this.getMonitorSnapshot();
+              const ctx = this.deriveMarketContext(snap);
+              const minCappedCr = cfg.minCappedCr ?? DEFAULT_MIN_CAPPED_CR;
+              if (marketMeta.requiresStrcHedge && (ctx.cappedCr === null || ctx.cappedCr < minCappedCr || ctx.cappedCr > 1.05)) {
+                deferTransient('Chainlink Capped CR 当前无效或超界，稍后重试恢复');
+                return;
+              }
+              if (ctx.borrowApy !== null && ctx.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
+                deferTransient(`Morpho 借款年化（${(ctx.borrowApy * 100).toFixed(2)}%）高于上限 ${cfg.maxMorphoBorrowApyPct}%，稍后重试恢复`);
+                return;
+              }
+            }
+
+            // P2-2（L091/L207）：全部网络 await 结束、切态落盘前同步复核磁盘热钱包未被吊销
+            if (!this.wallet || !this.ensureWalletOnDisk(this.wallet)) {
+              if (this.autoResumeView.state !== 'blocked') {
+                this.blockAutoResume(intent, '磁盘循环贷热钱包已被移除或变更（L207）', pending.attempts + 1);
+              }
+              return;
+            }
+          } finally {
+            attemptCtrl.abort();
+            if (this.autoResumeAttemptCtrl === attemptCtrl) this.autoResumeAttemptCtrl = null;
           }
         }
 
-        const prevOnchainStatus = this.onchainStatus;
-        await this.refreshWalletOnchainState(preflightSignal, true);
-        if (this.haltReason !== null) return;
         if (!stillValid()) return;
-        const oc = this.onchainStatus;
-        if (!oc || oc === prevOnchainStatus) {
-          deferTransient(`无法核对循环贷金库链上状态：${this.onchainError ?? '节点不可用'}`);
-          return;
-        }
-        if (!oc.codeVerified) {
-          if (oc.codeMissing || oc.codeHashMismatch || !oc.error) {
-            failDeterministic(
-              oc.codeHashMismatch
-                ? '循环贷金库合约代码指纹（keccak256）与录入的 expectedCodeHash 不一致'
-                : '循环贷金库地址未检测到已部署合约代码',
-            );
-          } else {
-            deferTransient(oc.error);
-          }
-          return;
-        }
-        if (oc.stateReadUnauthorized) {
-          failDeterministic('循环贷金库拒绝当前 Operator 读取 getState()（可能已被冷钱包撤销或轮换权限）');
-          return;
-        }
-        if (oc.vaultState) {
-          if (!oc.marketMatches) {
-            failDeterministic('循环贷金库链上 Morpho 市场参数与 apyUSD/USDC 预期不一致');
+        if (claimedToken !== null && this.l205Coordinator && l205AccKey) {
+          const committed = this.l205Coordinator.commitActivation('flash_loop', l205AccKey, claimedToken, l205Extra);
+          if (!committed.ok) {
+            failDeterministic(committed.reason);
             return;
           }
-          if (!oc.operatorMatches) {
-            failDeterministic('链上金库 operator 与当前热钱包不一致');
-            return;
-          }
-          if (!oc.ownerSeparationOk) {
-            failDeterministic('链上金库 owner 与 operator/vault 重合（违反冷热分权）');
-            return;
-          }
-          const expOwner = flashLoopExpectedOwner(liveWallet);
-          if (lower(oc.vaultState.owner) !== expOwner) {
-            failDeterministic(`链上 Owner（${oc.vaultState.owner}）与期望冷钱包（${expOwner}）不一致`);
-            return;
-          }
-          if (lower(oc.vaultState.pendingOwner) !== ZERO_ADDR_LOWER) {
-            failDeterministic('金库待接管地址 pendingOwner 未清零，已拒绝自动恢复实盘');
-            return;
-          }
-          if (oc.vaultState.paused) {
-            failDeterministic('循环贷金库处于链上暂停状态（paused=true），需冷钱包 unpause');
-            return;
-          }
-        }
-        if (oc.error) {
-          deferTransient(oc.error);
-          return;
-        }
-        if (!oc.vaultState) {
-          deferTransient('未能完整读取循环贷金库链上状态');
-          return;
-        }
-          if (oc.paraswapAllowed !== true && oc.pendleAllowed !== true) {
-            failDeterministic('金库链上尚未启用 ParaSwap V6.2 或 Pendle V4 路由器白名单，请由冷钱包调用 setRouter');
-            return;
-          }
-          if (cfg.routerPreference === 'paraswap' && oc.paraswapAllowed !== true) {
-            failDeterministic('策略路由偏好为 ParaSwap V6.2，但金库链上未将其加入白名单');
-            return;
-          }
-          if (cfg.routerPreference === 'pendle' && oc.pendleAllowed !== true) {
-            failDeterministic('策略路由偏好为 Pendle V4，但金库链上未将其加入白名单');
-            return;
-          }
-
-        // P1-1：存在活跃实盘杠杆仓时允许恢复 running（保障 BlockHeadWatcher 与紧急 LTV 减仓防强平保护，新开仓仍由运行时风控拦截）；
-        // 无活跃实盘仓时，确定性资金/ETH 缺口走阻断，瞬态预言机/Morpho 流动性或利率波动走有界退避重试。
-        if (intent.desiredStatus === 'running' && !hasActiveLivePos) {
-          const eth = scaleBigInt(BigInt(oc.operatorEthWei), 18, 6);
-          if (eth < cfg.minEthGas) {
-            failDeterministic(`Operator ETH 余额（${eth.toFixed(4)}）低于警戒线 ${cfg.minEthGas} ETH`);
-            return;
-          }
-          if (oc.positionState) {
-            const usdc = scaleBigInt(oc.positionState.loanBalance, APYX_DECIMALS.usdc, 2);
-            if (usdc < cfg.equityPerTradeUsdc) {
-              failDeterministic(`金库可用 USDC 余额（$${usdc.toFixed(2)}）低于单笔自有本金 $${cfg.equityPerTradeUsdc}`);
-              return;
-            }
-            const morphoAvail = scaleBigInt(oc.positionState.morphoAvailableLoan, APYX_DECIMALS.usdc, 2);
-            if (morphoAvail < cfg.minMorphoAvailableUsdc) {
-              deferTransient(`Morpho 池可用 USDC（$${morphoAvail.toFixed(0)}）低于最低门槛 $${cfg.minMorphoAvailableUsdc}，稍后重试恢复`);
-              return;
-            }
-          }
-          const snap = this.getMonitorSnapshot();
-          const ctx = this.deriveMarketContext(snap);
-          if (ctx.cappedCr === null || ctx.cappedCr < DEFAULT_MIN_CAPPED_CR || ctx.cappedCr > 1.05) {
-            deferTransient('Chainlink Capped CR 当前无效或超界，稍后重试恢复');
-            return;
-          }
-          const market = snap.morpho.markets.find(m => lower(m.marketId) === MORPHO_MARKET_ID_LOWER);
-          if (market && market.borrowApy !== null && market.borrowApy * 100 > cfg.maxMorphoBorrowApyPct) {
-            deferTransient(`Morpho 借款年化（${(market.borrowApy * 100).toFixed(2)}%）高于上限 ${cfg.maxMorphoBorrowApyPct}%，稍后重试恢复`);
-            return;
-          }
+          this.l205ActivationToken = claimedToken;
+          activationCommitted = true;
         }
 
-          // P2-2（L091/L207）：全部网络 await 结束、切态落盘前同步复核磁盘热钱包未被吊销
-          if (!this.wallet || !this.ensureWalletOnDisk(this.wallet)) {
-            if (this.autoResumeView.state !== 'blocked') {
-              this.blockAutoResume(intent, '磁盘循环贷热钱包已被移除或变更（L207）', pending.attempts + 1);
-            }
-            return;
-          }
-        } finally {
-          attemptCtrl.abort();
-          if (this.autoResumeAttemptCtrl === attemptCtrl) this.autoResumeAttemptCtrl = null;
+        this.mode = intent.mode;
+        this.status = intent.desiredStatus;
+        this.sessionSeq++;
+        this.sessionId = `fl-s-${this.now()}-${this.sessionSeq}`;
+        this.controlEpoch++;
+        this.haltReason = null;
+        this.haltKind = null;
+        this.lastError = null;
+        this.cooldownUntil = null;
+        this.simConsecutiveReverts = 0;
+        this.pendingAutoResume = null;
+        this.confirmedBinanceAccountKey = intent.mode === 'live' && useHedge && intent.enableBinanceHedge
+          ? intent.binanceAccountKey
+          : null;
+        const msg = `服务更新/重启核验通过，已自动恢复循环贷${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态' : '运行'}`;
+        this.autoResumeView = {
+          state: 'resumed',
+          targetStatus: intent.desiredStatus,
+          targetMode: intent.mode,
+          message: msg,
+          at: this.now(),
+          attempts: pending.attempts + 1,
+          lastError: null,
+        };
+        this.store.tx(() => {
+          this.store.setMeta('last_drained_at', null);
+          this.persistRuntimeIntent(intent.desiredStatus);
+        });
+        this.persistAliveHeartbeat(true);
+        if (intent.desiredStatus === 'running') {
+          this.startBlockWatcher();
+        }
+        this.onWakeFeed?.();
+        this.onAlert?.('apyx-progress', `【Apyx 循环贷已自动恢复】${msg}`);
+      } finally {
+        if (claimedToken !== null && !activationCommitted && this.l205Coordinator) {
+          this.l205Coordinator.releaseActivation('flash_loop', claimedToken);
         }
       }
-
-      if (!stillValid()) return;
-      this.mode = intent.mode;
-      this.status = intent.desiredStatus;
-      this.sessionSeq++;
-      this.sessionId = `fl-s-${this.now()}-${this.sessionSeq}`;
-      this.controlEpoch++;
-      this.haltReason = null;
-      this.lastError = null;
-      this.cooldownUntil = null;
-      this.simConsecutiveReverts = 0;
-      this.pendingAutoResume = null;
-      this.confirmedBinanceAccountKey = intent.mode === 'live' && cfg.enableBinanceHedge && intent.enableBinanceHedge
-        ? intent.binanceAccountKey
-        : null;
-      const msg = `服务更新/重启核验通过，已自动恢复循环贷${intent.mode === 'live' ? '实盘' : '观察'}${intent.desiredStatus === 'paused' ? '暂停态' : '运行'}`;
-      this.autoResumeView = {
-        state: 'resumed',
-        targetStatus: intent.desiredStatus,
-        targetMode: intent.mode,
-        message: msg,
-        at: this.now(),
-        attempts: pending.attempts + 1,
-        lastError: null,
-      };
-      this.persistRuntimeIntent(intent.desiredStatus);
-      if (intent.desiredStatus === 'running') {
-        this.startBlockWatcher();
-      }
-      this.onWakeFeed?.();
-      this.onAlert?.('apyx-progress', `【Apyx 循环贷已自动恢复】${msg}`);
     });
   }
 
@@ -5879,6 +9188,7 @@ export class ApyxFlashLoopEngine {
     this.draining = true;
     this.controlEpoch++;
     this.stopBlockWatcher();
+    this.stopMevShareStream();
     if (!this.loopStopCtrl.signal.aborted) {
       this.loopStopCtrl.abort(new DOMException('Apyx 循环贷执行循环正在停止', 'AbortError'));
     }
@@ -5889,6 +9199,14 @@ export class ApyxFlashLoopEngine {
     this.drainPromise = (async () => {
       if (this.drained) return;
       this.drained = true;
+      // P2-3：优雅停机前落盘 last_drained_at，供重启时计算停机时长 TTL
+      if (!this.closed) {
+        try {
+          this.store.setMeta('last_drained_at', String(this.now()));
+        } catch {
+          // ignore
+        }
+      }
       this.shutdown();
       try {
         await Promise.race([
@@ -5917,6 +9235,9 @@ export class ApyxFlashLoopEngine {
     if (this.closed) return;
     this.closed = true;
     this.shutdown();
+    this.releaseL205Activation();
+    this.l205Unregister?.();
+    this.l205Unregister = null;
     if (!this.ioStopCtrl.signal.aborted) {
       this.ioStopCtrl.abort(new DOMException('Apyx 循环贷执行服务已关闭', 'AbortError'));
     }
@@ -5936,27 +9257,24 @@ function parseOptionalRawUint(value: unknown, label: string, allowZero: boolean)
   return n;
 }
 
-function parseOptionalApyAmount(value: unknown): bigint | undefined {
+/** P2-8 (L208)：严格解析人类可读 apyUSD 十进制枚数（绝不再用 1e12 启发式猜测单位，原始 wei 请传 withdrawApyRaw 或 amountRaw）。 */
+function parseOptionalApyHumanAmount(value: unknown): bigint | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value <= 0) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
-    return BigInt(Math.round(value * 1e6)) * 10n ** 12n;
+    const raw = parseDecimalToRaw(value.toFixed(6), APYX_DECIMALS.apyUsd);
+    if (raw <= 0n) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
+    return raw;
   }
   if (typeof value === 'string') {
     const s = value.trim();
-    if (/^\d+\.\d+$/.test(s)) {
+    if (/^\d+(?:\.\d{1,18})?$/.test(s)) {
       const raw = parseDecimalToRaw(s, APYX_DECIMALS.apyUsd);
       if (raw <= 0n) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
       return raw;
     }
-    if (/^\d{1,128}$/.test(s)) {
-      const n = BigInt(s);
-      if (n <= 0n) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
-      // 低于 1e12 视为人类可读枚数（如 "10000"），否则视为 18d 原始最小单位
-      return n < 10n ** 12n ? n * 10n ** 18n : n;
-    }
   }
-  throw new ContractError(400, 'invalid_amount', 'withdrawApy 格式无效');
+  throw new ContractError(400, 'invalid_amount', 'withdrawApy 须为正十进制枚数（原始 18 位最小单位请改传 withdrawApyRaw）');
 }
 
 export type { BuilderEndpointResult };

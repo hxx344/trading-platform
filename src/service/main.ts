@@ -107,7 +107,7 @@ import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-wa
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
-import { openApyx, type ApyxServiceOptions } from './apyx.ts';
+import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
 import type { AiRunner } from '../options/ai-runner.ts';
@@ -791,6 +791,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const apyx = apyxOptions
     ? openApyx(dir, {
         perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
+        getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
         otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
         ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),

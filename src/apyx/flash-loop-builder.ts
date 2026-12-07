@@ -8,6 +8,7 @@ import { readJsonResponse } from '../vendor/response.mjs';
 import { addressOf, keccak256, signDigest } from '../aster/eip712.ts';
 import { concatBytes, hexOf, isHex, toQuantity, type Hex } from '../mev/codec.ts';
 import { RpcError, type RpcClient } from '../mev/rpc.ts';
+import { createKeepAliveFetch } from './http-pool.ts';
 import type { FetchImpl } from './rpc.ts';
 import {
   sanitizeEndpointLabel,
@@ -109,9 +110,11 @@ export interface SubmitFlashLoopTxResult {
   error: string | null;
 }
 
-const UNCERTAIN_RPC_ERROR_RE = /\b(already known|known transaction|already imported|already exists|timeout|timed out|context deadline exceeded|deadline exceeded|eof|connection reset|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again)\b/i;
+const UNCERTAIN_RPC_ERROR_RE = /\b(nonce too low|replacement (?:transaction )?underpriced|already known|known transaction|already imported|already exists|timeout|timed out|context deadline exceeded|deadline exceeded|eof|connection reset|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again)\b/i;
 
-const DETERMINISTIC_REJECT_RE = /\b(nonce too low|nonce too high|insufficient funds|replacement (?:transaction )?underpriced|intrinsic gas too low|gas too low|exceeds block gas limit|max fee per gas less than block base fee|fee cap less than block base fee|max priority fee per gas higher than max fee per gas|invalid sender|invalid signature|bad signature|signature verification failed|invalid x-flashbots-signature|unauthorized|forbidden|execution reverted|simulation reverted|simulation failed|bundle reverted|tx reverted|transaction reverted|evm revert|invalid transaction|invalid raw transaction|invalid bundle|oversized data|tx type not supported|chain id mismatch|invalid chain id|txs cannot be empty|block already passed|past block|block too old)\b|(?:\b(?:block number|target block)\b.*\bpast\b)|\brlp:/i;
+// 严格遵守 L213（对照 src/apyx/wallet.ts broadcastSignedTransaction）：
+// 严禁把 nonce too low / replacement underpriced 判为确定性未入池拒绝，因为本笔交易可能已被其他 Builder 打包或已在内存池中！
+const DETERMINISTIC_REJECT_RE = /\b(nonce too high|insufficient funds|intrinsic gas too low|gas too low|exceeds block gas limit|max fee per gas less than block base fee|fee cap less than block base fee|max priority fee per gas higher than max fee per gas|invalid sender|invalid signature|bad signature|signature verification failed|invalid x-flashbots-signature|unauthorized|forbidden|execution reverted|simulation reverted|simulation failed|bundle reverted|tx reverted|transaction reverted|evm revert|invalid transaction|invalid raw transaction|invalid bundle|oversized data|tx type not supported|chain id mismatch|invalid chain id|txs cannot be empty|block already passed|past block|block too old)\b|(?:\b(?:block number|target block)\b.*\bpast\b)|\brlp:/i;
 
 /** 保守白名单判确定性拒绝（对照 src/apyx/wallet.ts broadcastSignedTransaction）：仅明确未入池错才标 rejected，其余一律 unknown。 */
 function isDeterministicJsonRpcReject(code: unknown, message: string): boolean {
@@ -151,13 +154,13 @@ function extractBundleHash(result: unknown): string | null {
   return null;
 }
 
-function extractTxHash(result: unknown, fallbackTxHash: string): string | null {
+function extractExplicitTxHash(result: unknown): string | null {
   if (typeof result === 'string' && HASH_RE.test(result.trim())) return result.trim().toLowerCase();
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     const rec = result as Record<string, unknown>;
     if (typeof rec.txHash === 'string' && HASH_RE.test(rec.txHash.trim())) return rec.txHash.trim().toLowerCase();
   }
-  return fallbackTxHash.toLowerCase();
+  return null;
 }
 
 async function postBuilderJsonRpc(params: {
@@ -167,6 +170,9 @@ async function postBuilderJsonRpc(params: {
   targetBlockNumber: number | null;
   identityPrivateKey?: string;
   requireSignature: boolean;
+  /** S4：同块多 Builder 扇出时预先序列化并单次签发 X-Flashbots-Signature 复用，避免重复 JSON.stringify 与 secp256k1 签名。 */
+  prebuiltBodyJson?: string;
+  prebuiltSignatureHeader?: string;
   fallbackTxHash: string;
   timeoutMs: number;
   fetchImpl: FetchImpl;
@@ -177,7 +183,7 @@ async function postBuilderJsonRpc(params: {
   const startedAt = params.now();
   const signal = anySignal([params.signal], params.timeoutMs);
 
-  if (!params.identityPrivateKey && params.requireSignature) {
+  if (!params.prebuiltSignatureHeader && !params.identityPrivateKey && params.requireSignature) {
     return {
       endpointLabel,
       method: params.method,
@@ -193,7 +199,7 @@ async function postBuilderJsonRpc(params: {
   }
 
   try {
-    const bodyJson = JSON.stringify({
+    const bodyJson = params.prebuiltBodyJson ?? JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: params.method,
@@ -203,7 +209,9 @@ async function postBuilderJsonRpc(params: {
       'content-type': 'application/json',
       accept: 'application/json',
     };
-    if (params.identityPrivateKey) {
+    if (params.prebuiltSignatureHeader) {
+      headers['X-Flashbots-Signature'] = params.prebuiltSignatureHeader;
+    } else if (params.identityPrivateKey) {
       headers['X-Flashbots-Signature'] = signFlashbotsBody(bodyJson, params.identityPrivateKey).headerValue;
     }
 
@@ -266,7 +274,50 @@ async function postBuilderJsonRpc(params: {
       throw new Error('Builder JSON-RPC 应答缺少 result');
     }
 
-    const isBundle = params.method === 'eth_sendBundle';
+    const isBundle = params.method === 'eth_sendBundle' || params.method === 'eth_cancelBundle';
+    const expectedHash = params.fallbackTxHash.toLowerCase();
+    if (!isBundle) {
+      const echoed = extractExplicitTxHash(body.result);
+      if (echoed && echoed !== expectedHash) {
+        return {
+          endpointLabel,
+          method: params.method,
+          targetBlockNumber: params.targetBlockNumber,
+          accepted: false,
+          disposition: 'unknown',
+          httpStatus,
+          bundleHash: null,
+          txHash: null,
+          latencyMs: Math.max(0, params.now() - startedAt),
+          error: '私有节点回显 txHash 与本地签名哈希不一致（L213：按原哈希继续链上核对）',
+        };
+      }
+      // P3-3：private_tx 通道仅在 result === true、非空字符串或显式匹配 txHash 时判 accepted；null/false/空串/空对象判 unknown（L213）
+      const isPrivateAccepted = body.result === true
+        || (typeof body.result === 'string' && body.result.trim().length > 0)
+        || echoed === expectedHash;
+      if (!isPrivateAccepted) {
+        const resultTag = body.result === null
+          ? 'null'
+          : typeof body.result === 'boolean'
+            ? String(body.result)
+            : typeof body.result === 'string'
+              ? 'empty_string'
+              : typeof body.result;
+        return {
+          endpointLabel,
+          method: params.method,
+          targetBlockNumber: params.targetBlockNumber,
+          accepted: false,
+          disposition: 'unknown',
+          httpStatus,
+          bundleHash: null,
+          txHash: null,
+          latencyMs: Math.max(0, params.now() - startedAt),
+          error: `私有交易端点返回未确认结果（result=${resultTag}，L213：按不确定状态保留链上核对）`,
+        };
+      }
+    }
     return {
       endpointLabel,
       method: params.method,
@@ -274,8 +325,8 @@ async function postBuilderJsonRpc(params: {
       accepted: true,
       disposition: 'accepted',
       httpStatus,
-      bundleHash: isBundle ? extractBundleHash(body.result) : null,
-      txHash: isBundle ? params.fallbackTxHash.toLowerCase() : extractTxHash(body.result, params.fallbackTxHash),
+      bundleHash: params.method === 'eth_sendBundle' ? extractBundleHash(body.result) : null,
+      txHash: expectedHash,
       latencyMs: Math.max(0, params.now() - startedAt),
       error: null,
     };
@@ -316,7 +367,7 @@ function privateTxCallForEndpoint(
       requireSignature: false,
     };
   }
-  // Beaverbuild / Flashbots Protect / 兼容私有 RPC
+  // Beaverbuild / rsync-builder / BuilderNet / Flashbots Protect / 兼容私有 RPC
   return {
     method: 'eth_sendPrivateRawTransaction',
     rpcParams: [rawTx],
@@ -332,7 +383,7 @@ function privateTxCallForEndpoint(
  */
 export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams): Promise<SubmitFlashLoopTxResult> {
   const now = params.now ?? Date.now;
-  const fetchImpl: FetchImpl = params.fetchImpl ?? ((url, init) => fetch(url, init));
+  const fetchImpl: FetchImpl = createKeepAliveFetch(params.fetchImpl);
   const timeoutMs = params.timeoutMs ?? DEFAULT_BUILDER_TIMEOUT_MS;
   const blockSpan = params.blockSpan ?? 1;
 
@@ -371,9 +422,40 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
     const startedAt = now();
     try {
       const rpcResult = await params.fallbackRpc.request('eth_sendRawTransaction', [params.rawTx], timeoutMs);
-      const returnedHash = typeof rpcResult === 'string' && HASH_RE.test(rpcResult)
-        ? rpcResult.toLowerCase()
-        : normalizedHash;
+      const echoedHash = typeof rpcResult === 'string' && HASH_RE.test(rpcResult.trim())
+        ? rpcResult.trim().toLowerCase()
+        : null;
+      // L213 / P0-2：强校验 public_rpc 节点回显 txHash 与本地签名哈希一致，绝不采信错号回显
+      if (!echoedHash || echoedHash !== normalizedHash) {
+        const msg = echoedHash
+          ? 'public_rpc 节点回显 txHash 与本地签名哈希不一致（L213：按原哈希保留在途并走链上权威对账）'
+          : 'public_rpc 节点返回非 32 字节 txHash（L213：按原哈希保留在途并走链上权威对账）';
+        const entry: BuilderEndpointResult = {
+          endpointLabel: 'public-rpc',
+          method: 'eth_sendRawTransaction',
+          targetBlockNumber: params.targetBlockNumber,
+          accepted: false,
+          disposition: 'unknown',
+          httpStatus: 200,
+          bundleHash: null,
+          txHash: null,
+          latencyMs: Math.max(0, now() - startedAt),
+          error: msg,
+        };
+        return {
+          ok: false,
+          submitMode: 'public_rpc',
+          txHash: normalizedHash,
+          targetBlockNumber: params.targetBlockNumber,
+          acceptedCount: 0,
+          attemptedCount: 1,
+          notSent: false,
+          hasUnknownOutcome: true,
+          allDeterministicRejected: false,
+          results: [entry],
+          error: msg,
+        };
+      }
       const entry: BuilderEndpointResult = {
         endpointLabel: 'public-rpc',
         method: 'eth_sendRawTransaction',
@@ -382,14 +464,14 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
         disposition: 'accepted',
         httpStatus: 200,
         bundleHash: null,
-        txHash: returnedHash,
+        txHash: normalizedHash,
         latencyMs: Math.max(0, now() - startedAt),
         error: null,
       };
       return {
         ok: true,
         submitMode: 'public_rpc',
-        txHash: returnedHash,
+        txHash: normalizedHash,
         targetBlockNumber: params.targetBlockNumber,
         acceptedCount: 1,
         attemptedCount: 1,
@@ -460,6 +542,14 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
         blockNumber: toQuantity(blockNum),
       };
       if (params.replacementUuid) bundleParam.replacementUuid = params.replacementUuid;
+      // S4：同块仅序列化 JSON 与签发 X-Flashbots-Signature 一次，复用到全部 Builder 端点
+      const prebuiltBodyJson = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_sendBundle',
+        params: [bundleParam],
+      });
+      const prebuiltSignatureHeader = signFlashbotsBody(prebuiltBodyJson, params.identityPrivateKey).headerValue;
       for (const url of endpoints) {
         tasks.push(postBuilderJsonRpc({
           url,
@@ -468,6 +558,8 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
           targetBlockNumber: blockNum,
           identityPrivateKey: params.identityPrivateKey,
           requireSignature: true,
+          prebuiltBodyJson,
+          prebuiltSignatureHeader,
           fallbackTxHash: normalizedHash,
           timeoutMs,
           fetchImpl,
@@ -539,7 +631,7 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
   };
 }
 
-/** 取消已发送的带 replacementUuid 的 Bundle（支持 Titan / Flashbots Relay）。 */
+/** 取消已发送的带 replacementUuid 的 Bundle（支持 Titan / Flashbots Relay / BuilderNet）。 */
 export async function cancelFlashLoopBundle(params: {
   replacementUuid: string;
   builderEndpoints: readonly string[];
@@ -550,10 +642,17 @@ export async function cancelFlashLoopBundle(params: {
   now?: () => number;
 }): Promise<BuilderEndpointResult[]> {
   const now = params.now ?? Date.now;
-  const fetchImpl: FetchImpl = params.fetchImpl ?? ((url, init) => fetch(url, init));
+  const fetchImpl: FetchImpl = createKeepAliveFetch(params.fetchImpl);
   const timeoutMs = params.timeoutMs ?? DEFAULT_BUILDER_TIMEOUT_MS;
   const endpoints = params.builderEndpoints.map(u => u.trim()).filter(validBuilderUrl);
   if (endpoints.length === 0 || !params.replacementUuid) return [];
+  const prebuiltBodyJson = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'eth_cancelBundle',
+    params: [{ replacementUuid: params.replacementUuid }],
+  });
+  const prebuiltSignatureHeader = signFlashbotsBody(prebuiltBodyJson, params.identityPrivateKey).headerValue;
   return Promise.all(endpoints.map(url => postBuilderJsonRpc({
     url,
     method: 'eth_cancelBundle',
@@ -561,6 +660,8 @@ export async function cancelFlashLoopBundle(params: {
     targetBlockNumber: null,
     identityPrivateKey: params.identityPrivateKey,
     requireSignature: true,
+    prebuiltBodyJson,
+    prebuiltSignatureHeader,
     fallbackTxHash: '0x' + '0'.repeat(64),
     timeoutMs,
     fetchImpl,

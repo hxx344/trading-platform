@@ -19,11 +19,13 @@ export const COW_MIN_TTL_SEC = 60;
 export const COW_MAX_TTL_SEC = 600;
 export const COW_MAX_BATCH_CANCEL = 50;
 
+/** 方案 A 无特征中性默认 appData（去除链上恒定 appCode 指纹，同时保留旧摘要用于孤儿单历史兼容匹配）。 */
 export const COW_DEFAULT_APP_DATA = JSON.stringify({
   version: '1.1.0',
-  appCode: 'trading-platform-apyx',
   metadata: {},
 });
+/** 历史旧版默认 appData 的 32 字节 keccak256 摘要，仅用于升级后孤儿单与历史归档核对兼容。 */
+export const COW_LEGACY_APP_DATA_HASH = '0x75dbf58e7949b93d6067f4b413a558831db27697e1825f4b307b2daab93ae3b7';
 
 const EIP712_DOMAIN_TYPEHASH = keccak256(
   utf8('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)'),
@@ -88,6 +90,20 @@ export function computeAppDataHash(appData: string): string {
 
 export const COW_DEFAULT_APP_DATA_HASH = computeAppDataHash(COW_DEFAULT_APP_DATA);
 
+export const COW_KNOWN_APP_DATA_HASHES: readonly string[] = [
+  COW_DEFAULT_APP_DATA_HASH,
+  COW_LEGACY_APP_DATA_HASH,
+];
+
+/** 兼容当前无特征默认 appData 与历史旧版默认 appData，用于冷启动孤儿单与旧归档识别。 */
+export function isKnownCowAppDataHash(appDataHash: string | null | undefined, extraHashes?: readonly string[]): boolean {
+  if (typeof appDataHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(appDataHash)) return false;
+  const low = appDataHash.toLowerCase();
+  if (COW_KNOWN_APP_DATA_HASHES.includes(low)) return true;
+  if (extraHashes && extraHashes.some(h => h.toLowerCase() === low)) return true;
+  return false;
+}
+
 export interface CowOrderParams {
   sellToken: string;
   buyToken: string;
@@ -130,6 +146,7 @@ export interface SignedCowOrder {
   signer: string;
   signingScheme: CowSigningScheme;
   vaultEpoch: bigint | null;
+  validFrom?: number | null;
   orderStructHash: string;
   orderDigest: string;
   orderUid: string;
@@ -301,6 +318,7 @@ export function signCowOrder(
     signer: owner,
     signingScheme: 'eip712',
     vaultEpoch: null,
+    validFrom: null,
     orderStructHash: hexOf(structHash),
     orderDigest: hexOf(digest),
     orderUid,
@@ -327,10 +345,10 @@ export function signCowOrder(
 }
 
 /**
- * 为通用冷热分权 ERC-1271 金库签发 CoW 限价单：
+ * 为通用冷热分权 ERC-1271 金库（CowSignerVault v2）签发 CoW 限价单：
  * - from / receiver / orderUid.owner 均为金库合约地址；
- * - operator 私钥仅签署金库自定义域隔离的 VaultOrderApproval(orderDigest, epoch)；
- * - 完整 signature = abi.encode(OrderData, epoch, operatorSig)，透传给金库 isValidSignature。
+ * - operator 私钥仅签署金库自定义域隔离的 VaultOrderApproval(orderDigest, epoch, validFrom)；
+ * - 完整 signature = abi.encode(OrderData, epoch, validFrom, operatorSig)（608 字节），透传给金库 isValidSignature。
  */
 export function signVaultCowOrder(
   params: CowOrderParams,
@@ -340,6 +358,7 @@ export function signVaultCowOrder(
     orderEpoch: bigint;
     domainName: string;
     domainVersion: string;
+    validFrom?: number;
     nowSec?: number;
   },
 ): SignedCowOrder {
@@ -355,7 +374,19 @@ export function signVaultCowOrder(
   if (typeof options.orderEpoch !== 'bigint' || options.orderEpoch <= 0n) {
     throw new Error('金库 orderEpoch 须为正整数');
   }
+  const validFrom = options.validFrom ?? 0;
+  if (!Number.isSafeInteger(validFrom) || validFrom < 0 || validFrom > 0xffffffff) {
+    throw new Error('金库 validFrom 须为有效的 uint32 秒数');
+  }
   const checked = validateWhitelistedCowOrder(params, vault, nowSec);
+  if (validFrom > 0) {
+    if (validFrom >= checked.validTo) {
+      throw new Error('白名单拦截：validFrom 必须严格早于 validTo');
+    }
+    if (checked.validTo - validFrom > COW_MAX_TTL_SEC) {
+      throw new Error(`白名单拦截：validTo - validFrom 超出允许范围（最大 ${COW_MAX_TTL_SEC} 秒）`);
+    }
+  }
   const structHash = hashCowOrderStruct(checked);
   const digest = computeCowOrderDigest(structHash);
   const digestHex = hexOf(digest);
@@ -368,6 +399,7 @@ export function signVaultCowOrder(
     options.domainName,
     options.domainVersion,
     ETH_MAINNET_CHAIN_ID,
+    validFrom,
   );
   const signature = encodeVaultEip1271Signature({
     sellToken: checked.sellToken,
@@ -377,13 +409,14 @@ export function signVaultCowOrder(
     buyAmount: checked.buyAmount,
     validTo: checked.validTo,
     appData: checked.appDataHash,
-  }, options.orderEpoch, operatorSig);
+  }, options.orderEpoch, operatorSig, validFrom);
 
   return {
     owner: vault,
     signer: operator,
     signingScheme: 'eip1271',
     vaultEpoch: options.orderEpoch,
+    validFrom,
     orderStructHash: hexOf(structHash),
     orderDigest: digestHex,
     orderUid,

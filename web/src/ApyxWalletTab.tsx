@@ -15,6 +15,7 @@ import {
   readVaultBinding,
   sameAddress,
   saveVaultBinding,
+  subscribeVaultBinding,
   type VaultBinding,
 } from './apyx-vault-binding.ts';
 import { confirmedDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
@@ -27,6 +28,8 @@ import {
   insecurePage,
   isNonZeroEthAddress,
   isValidExpectedCodeHashInput,
+  isValidVaultDomainNameInput,
+  isValidVaultDomainVersionInput,
   isZeroEthAddress,
   parseVaultProfileJson,
   shortHex,
@@ -82,6 +85,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   const [expectedOwnerInput, setExpectedOwnerInput] = useState('');
   const [pinOperator, setPinOperator] = useState('');
   const [binding, setBinding] = useState(readVaultBinding);
+  useEffect(() => subscribeVaultBinding(setBinding), []);
   const rememberBinding = (pin: VaultBinding) => {
     saveVaultBinding(pin);
     setBinding(pin);
@@ -95,7 +99,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     busyRef.current = next;
     setBusy(next);
   };
+  // P2-4：若被入侵或清空磁盘的后端返回 HTTP 200 { configured: false }，允许按本机已固定 6 元组一键打开纯本机应急恢复台
+  const [forceOfflineConsole, setForceOfflineConsole] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
+  useEffect(() => {
+    if (state.wallet.configured || !binding) setForceOfflineConsole(false);
+  }, [state.wallet.configured, binding]);
 
   const handleError = (error: unknown, fallback: string) => {
     if (error instanceof ApiError && error.status === 401) {
@@ -303,25 +312,32 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
 
   const confirmBinding = () => {
     const expectedOwner = v?.owner ?? w.expectedOwner;
+    const cleanVault = vaultAddressInput.trim();
+    const cleanOwner = expectedOwnerInput.trim();
     const cleanHash = expectedCodeHashInput.trim().toLowerCase();
     const cleanDomainName = domainNameInput.trim();
     const cleanDomainVer = domainVersionInput.trim();
     const cleanOp = pinOperator.trim();
     if (
-      !sameAddress(vaultAddressInput, w.vaultAddress)
-      || !sameAddress(expectedOwnerInput, expectedOwner)
+      !isNonZeroEthAddress(cleanVault)
+      || !isNonZeroEthAddress(cleanOwner)
+      || sameAddress(cleanVault, cleanOwner)
+      || !sameAddress(cleanVault, w.vaultAddress)
+      || !sameAddress(cleanOwner, expectedOwner)
       || !isValidExpectedCodeHashInput(cleanHash)
       || cleanHash !== (w.expectedCodeHash ?? '').toLowerCase()
+      || !isValidVaultDomainNameInput(cleanDomainName)
       || cleanDomainName !== (w.domainName ?? '')
+      || !isValidVaultDomainVersionInput(cleanDomainVer)
       || cleanDomainVer !== (w.domainVersion ?? '')
-      || (cleanOp && (!isNonZeroEthAddress(cleanOp) || !sameAddress(cleanOp, w.operatorAddress)))
+      || (cleanOp && (!isNonZeroEthAddress(cleanOp) || sameAddress(cleanOp, cleanOwner) || sameAddress(cleanOp, cleanVault) || !sameAddress(cleanOp, w.operatorAddress)))
     ) {
-      setNotice({ tone: 'error', text: '输入的金库地址、冷钱包 Owner、Operator、代码指纹或 EIP-712 域与当前金库记录不一致' });
+      setNotice({ tone: 'error', text: '输入的金库地址、冷钱包 Owner、Operator、代码指纹或 EIP-712 域无效或与当前金库记录不一致' });
       return;
     }
     rememberBinding({
-      vaultAddress: vaultAddressInput.trim(),
-      owner: expectedOwnerInput.trim(),
+      vaultAddress: cleanVault,
+      owner: cleanOwner,
       operator: cleanOp,
       expectedCodeHash: cleanHash,
       domainName: cleanDomainName,
@@ -370,9 +386,51 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       <Callout tone="warning">链上 Operator 与本地 Operator 代理热钱包不一致，服务器签名将被合约拒绝。</Callout>
     ) : null}
 
-    {!w.configured ? (
+    {!w.configured && binding && forceOfflineConsole ? (
+      <div className="apyx-stack">
+        <Callout
+          tone="warning"
+          action={{ label: '返回接入页', onClick: () => setForceOfflineConsole(false) }}
+        >
+          后端当前回报未配置金库，但本机仍保留已核对的通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}）。现已按本机身份打开纯本机应急恢复台（暂停/撤权/提资/移交不受后端影响）。
+        </Callout>
+        <ApyxVaultOwnerPanel
+          key={`offline-${JSON.stringify(binding)}`}
+          state={{
+            ...state,
+            wallet: {
+              ...w,
+              configured: true,
+              mode: 'vault',
+              address: binding.operator || binding.vaultAddress,
+              vaultAddress: binding.vaultAddress,
+              operatorAddress: binding.operator || null,
+              tradingAddress: binding.vaultAddress,
+              expectedCodeHash: binding.expectedCodeHash,
+              expectedOwner: binding.owner,
+              domainName: binding.domainName,
+              domainVersion: binding.domainVersion,
+            },
+          }}
+          binding={binding}
+          liveError={liveError ?? '后端回报未配置金库（已按本机固定身份应急接管）'}
+          offlineEmergency={true}
+          onRefresh={onRefresh}
+          onExpired={onExpired}
+          onCopy={copyTextSafe}
+        />
+      </div>
+    ) : !w.configured ? (
       /* 态 A：未配置 → 绑定私有离线部署的通用金库 */
       <>
+        {binding ? (
+          <Callout
+            tone="warning"
+            action={{ label: '打开纯本机应急恢复台', onClick: () => setForceOfflineConsole(true) }}
+          >
+            本机保留有已核对的通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}），但后端回报未配置（可能是服务器重装、磁盘清空或被篡改）。如需立即暂停、撤权或提资，请直接打开纯本机应急恢复台。
+          </Callout>
+        ) : null}
         <section className="apyx-card" aria-label="以太坊主网金库接入">
           <div className="apyx-card-head">
             <h3><KeyRound size={14} aria-hidden="true" /> 绑定金库</h3>
@@ -564,6 +622,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                   <button
                     type="button"
                     className="apyx-seg-btn"
+                    disabled={busy}
                     onClick={() => {
                       clearVaultBinding();
                       setBinding(null);

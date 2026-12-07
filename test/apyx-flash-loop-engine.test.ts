@@ -6972,9 +6972,9 @@ test('v0.206.0 [P0 #2]: off-hours de-leveraging genuinely lowers LTV below cap (
       rpcAt: nowMs - 3 * 3_600_000,
       stale: true,
       strcOracleUsd: 100,
-      strcMark: 80,
+      strcMark: 90,
     });
-    const staleCtx = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): { offHours: boolean } }).deriveMarketContext(snap, 80);
+    const staleCtx = (engine as unknown as { deriveMarketContext(s: ApyxSnapshotView, p: number | null): { offHours: boolean } }).deriveMarketContext(snap, 90);
     assert.equal(staleCtx.offHours, false, 'P0 #2(c): stale feed RPC (>2h) MUST NEVER set offHours=true');
     await (engine as unknown as {
       evaluateActivePositionExits(b: number, c: unknown, sig: AbortSignal, e: number, sid: string | null): Promise<void>;

@@ -53,14 +53,18 @@ import {
   COW_CONTRACTS,
   DEFAULT_ETH_RPC_URLS,
   ETH_MAINNET_CHAIN_ID,
+  KYBER_DSLO_CONTRACTS,
+  KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
   validEthRpcUrl,
   vaultHeadIsCurrent,
 } from './contracts.ts';
 import { COW_MAINNET_DOMAIN_SEPARATOR_HEX, encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
 import { sanitizeExecError, type ApyxApproveTxRecord, type ApyxVaultTxKind, type ApyxVaultTxRecord, type ApyxWalletMode } from './exec-types.ts';
 import { createKeepAliveFetch } from './http-pool.ts';
+import { hashKyberOrderStruct, computeKyberOrderDigest, type KyberDsloOrder } from './kyber-eip712.ts';
 import {
   DEFAULT_VAULT_GUARD_CONFIG,
+  DEFAULT_VAULT_GUARD_CONFIG_V3,
   EMPTY_BYTECODE_HASH,
   VAULT_MAX_APX_APPROVAL,
   VAULT_MAX_INVALIDATE_BATCH,
@@ -70,17 +74,22 @@ import {
   computeVaultDomainSeparator,
   decodeVaultState,
   encodeAcceptOwnershipCall,
+  encodeAdvanceProtocolNonceCall,
   encodeApproveRelayerCall,
+  encodeApproveSpenderCall,
   encodeBumpOrderEpochCall,
   encodeCancelOwnershipTransferCall,
+  encodeCancelProtocolOrdersCall,
   encodeEmergencyPauseCall,
   encodeGetStateCall,
   encodeInvalidateOrdersCall,
   encodeIsValidSignatureCall,
   encodePauseCall,
   encodeRescueErc20Call,
+  encodeRevokeAllSpenderApprovalsCall,
   encodeRevokeRelayerApprovalsCall,
   encodeSetGuardConfigCall,
+  encodeSetGuardConfigV3Call,
   encodeSetOperatorCall,
   encodeTransferOwnershipCall,
   encodeUnpauseCall,
@@ -89,11 +98,15 @@ import {
   isValidVaultDomainName,
   isValidVaultDomainVersion,
   validateGuardConfig,
+  validateGuardConfigV3,
   type VaultDomainIdentity,
   type VaultGuardConfig,
+  type VaultGuardConfigV3,
+  type VaultLimitOrderStruct,
 } from './vault-codec.ts';
 
 export type ApyxApproveToken = 'USDC' | 'apxUSD';
+export type ApyxVaultApproveToken = 'USDC' | 'apxUSD' | 'apyUSD';
 
 /** 有界授权硬上限：绝不自动签发 uint256.max 无限授权。 */
 export const MAX_APPROVE_USDC_RAW = 1_000_000n * 10n ** BigInt(APYX_DECIMALS.usdc);
@@ -175,6 +188,20 @@ export interface ApyxOnchainVaultState {
   maxOrderDuration: number | null;
   allowSellOrders: boolean | null;
   vaultEthWei: string | null;
+  /** v3 多协议与双标的金库字段（v2 金库自动回退为 2 / null / false）。 */
+  vaultVersion?: 2 | 3;
+  limitOrderProtocol?: string | null;
+  limitOrderDomainSeparator?: string | null;
+  protocolFeeRecipient?: string | null;
+  maxProtocolFeeUnits?: number | null;
+  secondaryBaseToken?: string | null;
+  secondaryBaseDecimals?: number | null;
+  secondaryMaxBuyPriceRaw?: string | null;
+  secondaryMinSellPriceRaw?: string | null;
+  allowSecondarySellOrders?: boolean | null;
+  protocolNonce?: string | null;
+  kyberProtocolMatches?: boolean;
+  secondaryBaseMatches?: boolean;
   checkedAt: number;
   error: string | null;
 }
@@ -188,21 +215,29 @@ export interface ApyxOnchainWalletState {
   ethWei: string;
   usdcBalanceRaw: string;
   apxBalanceRaw: string;
+  apyBalanceRaw?: string;
   usdcAllowanceRaw: string;
   apxAllowanceRaw: string;
+  apyAllowanceRaw?: string;
+  kyberUsdcAllowanceRaw?: string;
+  kyberApxAllowanceRaw?: string;
+  kyberApyAllowanceRaw?: string;
   checkedAt: number;
 }
 
 export type VaultOperatorTxAction =
   | { kind: 'invalidate_orders'; orderUids: readonly string[] }
   | { kind: 'bump_epoch' }
-  | { kind: 'emergency_pause' };
+  | { kind: 'emergency_pause' }
+  | { kind: 'cancel_kyber_orders'; orders: readonly KyberDsloOrder[] }
+  | { kind: 'advance_kyber_nonce' };
 
 export interface PlannedVaultOperatorTx {
   kind: ApyxVaultTxKind;
   vaultAddress: string;
   operatorAddress: string;
   orderUids: string[];
+  kyberOrdersJson?: string | null;
   nonce: number;
   gasLimit: string;
   maxFeePerGas: string;
@@ -251,8 +286,11 @@ const HASH_RE = /^0x[0-9a-f]{64}$/i;
 const ZERO_ADDR_RE = /^0x0{40}$/i;
 const USDC_LOWER = lower(APYX_CONTRACTS.usdc);
 const APX_LOWER = lower(APYX_CONTRACTS.apxUsd);
+const APY_LOWER = lower(APYX_CONTRACTS.apyUsd);
 const RELAYER_LOWER = lower(COW_CONTRACTS.vaultRelayer);
 const SETTLEMENT_LOWER = lower(COW_CONTRACTS.settlement);
+const KYBER_DSLO_LOWER = lower(KYBER_DSLO_CONTRACTS.protocol);
+const KYBER_FEE_RECIPIENT_LOWER = lower(KYBER_DSLO_CONTRACTS.feeRecipient);
 const MULTICALL3_LOWER = lower(APYX_CONTRACTS.multicall3);
 const ERC1271_MAGIC_WORD = '0x1626ba7e' + '0'.repeat(56);
 
@@ -1323,6 +1361,7 @@ export async function readOnchainVaultWalletState(
   const operatorWord = encodeAddress(operator);
   const balCall = encodeCall(ABI_SELECTORS.balanceOf, [vaultWord]);
   const allowCall = encodeCall(ABI_SELECTORS.allowance, [vaultWord, encodeAddress(RELAYER_LOWER)]);
+  const kyberAllowCall = encodeCall(ABI_SELECTORS.allowance, [vaultWord, encodeAddress(KYBER_DSLO_LOWER)]);
   const vaultStateCall = encodeGetStateCall();
 
   const mcCalls: Multicall3Call[] = [
@@ -1334,6 +1373,11 @@ export async function readOnchainVaultWalletState(
     { target: USDC_LOWER, allowFailure: false, callData: allowCall },
     { target: APX_LOWER, allowFailure: false, callData: allowCall },
     { target: MULTICALL3_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.getEthBalance, [vaultWord]) },
+    { target: APY_LOWER, allowFailure: true, callData: balCall },
+    { target: APY_LOWER, allowFailure: true, callData: allowCall },
+    { target: USDC_LOWER, allowFailure: true, callData: kyberAllowCall },
+    { target: APX_LOWER, allowFailure: true, callData: kyberAllowCall },
+    { target: APY_LOWER, allowFailure: true, callData: kyberAllowCall },
   ];
 
   const replies = await rpc.batch([
@@ -1368,6 +1412,15 @@ export async function readOnchainVaultWalletState(
   const checkedAt = now();
 
   const vaultEthMc = mc[7]!;
+  const decodeOptionalMcUint = (entry: Multicall3Result | undefined): string => {
+    if (!entry || !entry.success || !/^0x[0-9a-fA-F]{64,}$/.test(entry.returnData)) return '0';
+    try { return decodeUint256(entry.returnData, 0).toString(); } catch { return '0'; }
+  };
+  const apyBalanceRaw = decodeOptionalMcUint(mc[8]);
+  const apyAllowanceRaw = decodeOptionalMcUint(mc[9]);
+  const kyberUsdcAllowanceRaw = decodeOptionalMcUint(mc[10]);
+  const kyberApxAllowanceRaw = decodeOptionalMcUint(mc[11]);
+  const kyberApyAllowanceRaw = decodeOptionalMcUint(mc[12]);
 
   let codeVerified = false;
   let codeHashMismatch = false;
@@ -1453,6 +1506,25 @@ export async function readOnchainVaultWalletState(
     }
   }
 
+  const limitOrderProtocol = decoded?.limitOrderProtocol ? lower(decoded.limitOrderProtocol) : null;
+  const limitOrderDomainSeparator = decoded?.limitOrderDomainSeparator ? decoded.limitOrderDomainSeparator.toLowerCase() : null;
+  const protocolFeeRecipient = decoded?.protocolFeeRecipient ? lower(decoded.protocolFeeRecipient) : null;
+  const secondaryBaseToken = decoded?.secondaryBaseToken ? lower(decoded.secondaryBaseToken) : null;
+  const kyberProtocolMatches = Boolean(
+    decoded
+    && decoded.vaultVersion === 3
+    && limitOrderProtocol === KYBER_DSLO_LOWER
+    && limitOrderDomainSeparator === KYBER_DSLO_DOMAIN_SEPARATOR_HEX.toLowerCase()
+    && protocolFeeRecipient === KYBER_FEE_RECIPIENT_LOWER
+    && decoded.maxProtocolFeeUnits >= 100,
+  );
+  const secondaryBaseMatches = Boolean(
+    decoded
+    && decoded.vaultVersion === 3
+    && secondaryBaseToken === APY_LOWER
+    && decoded.secondaryBaseDecimals === APYX_DECIMALS.apyUsd,
+  );
+
   return {
     onchain: {
       address: vault,
@@ -1463,8 +1535,13 @@ export async function readOnchainVaultWalletState(
       ethWei: ethWei.toString(),
       usdcBalanceRaw: usdcBalanceRaw.toString(),
       apxBalanceRaw: apxBalanceRaw.toString(),
+      apyBalanceRaw,
       usdcAllowanceRaw: usdcAllowanceRaw.toString(),
       apxAllowanceRaw: apxAllowanceRaw.toString(),
+      apyAllowanceRaw,
+      kyberUsdcAllowanceRaw,
+      kyberApxAllowanceRaw,
+      kyberApyAllowanceRaw,
       checkedAt,
     },
     vault: {
@@ -1494,6 +1571,19 @@ export async function readOnchainVaultWalletState(
       maxOrderDuration: decoded ? decoded.maxOrderDuration : null,
       allowSellOrders: decoded ? decoded.allowSellOrders : null,
       vaultEthWei,
+      vaultVersion: decoded ? decoded.vaultVersion : 2,
+      limitOrderProtocol,
+      limitOrderDomainSeparator,
+      protocolFeeRecipient,
+      maxProtocolFeeUnits: decoded ? decoded.maxProtocolFeeUnits : null,
+      secondaryBaseToken,
+      secondaryBaseDecimals: decoded ? decoded.secondaryBaseDecimals : null,
+      secondaryMaxBuyPriceRaw: decoded ? decoded.secondaryMaxBuyPrice.toString() : null,
+      secondaryMinSellPriceRaw: decoded ? decoded.secondaryMinSellPrice.toString() : null,
+      allowSecondarySellOrders: decoded ? decoded.allowSecondarySellOrders : null,
+      protocolNonce: decoded ? decoded.protocolNonce.toString() : null,
+      kyberProtocolMatches,
+      secondaryBaseMatches,
       checkedAt,
       error: vaultError,
     },
@@ -2048,11 +2138,75 @@ export function signApproveTransaction(plan: PlannedApproveTx, privateKey: strin
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }
 
+function deserializeKyberOrderJson(raw: unknown): KyberDsloOrder {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('无效的 Kyber 订单 JSON 结构');
+  }
+  const o = raw as Record<string, unknown>;
+  return {
+    salt: BigInt(String(o.salt)),
+    makerAsset: lower(String(o.makerAsset)),
+    takerAsset: lower(String(o.takerAsset)),
+    maker: lower(String(o.maker)),
+    receiver: lower(String(o.receiver)),
+    allowedSender: lower(String(o.allowedSender)),
+    makingAmount: BigInt(String(o.makingAmount)),
+    takingAmount: BigInt(String(o.takingAmount)),
+    feeConfig: BigInt(String(o.feeConfig)),
+    makerAssetData: String(o.makerAssetData) as Hex,
+    takerAssetData: String(o.takerAssetData) as Hex,
+    getMakerAmount: String(o.getMakerAmount) as Hex,
+    getTakerAmount: String(o.getTakerAmount) as Hex,
+    predicate: String(o.predicate) as Hex,
+    interaction: String(o.interaction) as Hex,
+  };
+}
+
+function serializeKyberOrderJson(ord: KyberDsloOrder): Record<string, string> {
+  return {
+    salt: ord.salt.toString(),
+    makerAsset: lower(ord.makerAsset),
+    takerAsset: lower(ord.takerAsset),
+    maker: lower(ord.maker),
+    receiver: lower(ord.receiver),
+    allowedSender: lower(ord.allowedSender),
+    makingAmount: ord.makingAmount.toString(),
+    takingAmount: ord.takingAmount.toString(),
+    feeConfig: ord.feeConfig.toString(),
+    makerAssetData: ord.makerAssetData,
+    takerAssetData: ord.takerAssetData,
+    getMakerAmount: ord.getMakerAmount,
+    getTakerAmount: ord.getTakerAmount,
+    predicate: ord.predicate,
+    interaction: ord.interaction,
+  };
+}
+
+function toVaultLimitOrderStruct(order: KyberDsloOrder): VaultLimitOrderStruct {
+  return {
+    salt: BigInt(order.salt),
+    makerAsset: lower(order.makerAsset),
+    takerAsset: lower(order.takerAsset),
+    maker: lower(order.maker),
+    receiver: lower(order.receiver),
+    allowedSender: lower(order.allowedSender),
+    makingAmount: BigInt(order.makingAmount),
+    takingAmount: BigInt(order.takingAmount),
+    feeConfig: BigInt(order.feeConfig),
+    makerAssetData: order.makerAssetData,
+    takerAssetData: order.takerAssetData,
+    getMakerAmount: order.getMakerAmount,
+    getTakerAmount: order.getTakerAmount,
+    predicate: order.predicate,
+    interaction: order.interaction,
+  };
+}
+
 function buildVaultOperatorCalldata(
   vaultAddress: string,
   action: VaultOperatorTxAction,
   urgentGas = false,
-): { data: Hex; orderUids: string[]; maxGasLimit: bigint; maxFeeWei: bigint; hardMaxFeeWei: bigint } {
+): { data: Hex; orderUids: string[]; kyberOrdersJson: string | null; maxGasLimit: bigint; maxFeeWei: bigint; hardMaxFeeWei: bigint } {
   if (!isNonZeroAddress(vaultAddress)) throw new ContractError(400, 'invalid_vault_address', '金库地址无效');
   const vault = lower(vaultAddress);
   if (action.kind === 'invalidate_orders') {
@@ -2076,15 +2230,55 @@ function buildVaultOperatorCalldata(
     return {
       data: encodeInvalidateOrdersCall(normalized),
       orderUids: normalized,
+      kyberOrdersJson: null,
       maxGasLimit: MAX_VAULT_INVALIDATE_BASE_GAS + MAX_VAULT_INVALIDATE_PER_ORDER_GAS * BigInt(normalized.length),
       maxFeeWei: urgentGas ? MAX_VAULT_URGENT_OP_FEE_WEI : MAX_VAULT_OP_FEE_WEI,
       hardMaxFeeWei: MAX_VAULT_URGENT_OP_FEE_WEI,
+    };
+  }
+  if (action.kind === 'cancel_kyber_orders') {
+    const deduped: KyberDsloOrder[] = [];
+    const hashes: string[] = [];
+    const seen = new Set<string>();
+    for (const ord of action.orders) {
+      if (lower(ord.maker) !== vault) {
+        throw new ContractError(403, 'vault_uid_mismatch', '白名单拦截：Kyber 链上撤单包含不属于当前金库的订单');
+      }
+      const h = computeKyberOrderDigest(ord).toLowerCase();
+      if (!seen.has(h)) {
+        seen.add(h);
+        hashes.push(h);
+        deduped.push(ord);
+      }
+    }
+    if (deduped.length === 0) throw new ContractError(400, 'empty_order_uids', 'Kyber 链上撤单列表不能为空');
+    if (deduped.length > VAULT_MAX_INVALIDATE_BATCH) {
+      throw new ContractError(400, 'batch_too_large', `单批 Kyber 链上撤单数不能超过 ${VAULT_MAX_INVALIDATE_BATCH}`);
+    }
+    return {
+      data: encodeCancelProtocolOrdersCall(deduped.map(toVaultLimitOrderStruct)),
+      orderUids: hashes,
+      kyberOrdersJson: JSON.stringify(deduped.map(serializeKyberOrderJson)),
+      maxGasLimit: MAX_VAULT_INVALIDATE_BASE_GAS + 90_000n * BigInt(deduped.length),
+      maxFeeWei: urgentGas ? MAX_VAULT_URGENT_OP_FEE_WEI : MAX_VAULT_OP_FEE_WEI,
+      hardMaxFeeWei: MAX_VAULT_URGENT_OP_FEE_WEI,
+    };
+  }
+  if (action.kind === 'advance_kyber_nonce') {
+    return {
+      data: encodeAdvanceProtocolNonceCall(),
+      orderUids: [],
+      kyberOrdersJson: null,
+      maxGasLimit: MAX_VAULT_SIMPLE_GAS_LIMIT,
+      maxFeeWei: urgentGas ? MAX_VAULT_URGENT_SIMPLE_FEE_WEI : MAX_APPROVE_FEE_WEI,
+      hardMaxFeeWei: MAX_VAULT_URGENT_SIMPLE_FEE_WEI,
     };
   }
   if (action.kind === 'bump_epoch') {
     return {
       data: encodeBumpOrderEpochCall(),
       orderUids: [],
+      kyberOrdersJson: null,
       maxGasLimit: MAX_VAULT_SIMPLE_GAS_LIMIT,
       maxFeeWei: urgentGas ? MAX_VAULT_URGENT_SIMPLE_FEE_WEI : MAX_APPROVE_FEE_WEI,
       hardMaxFeeWei: MAX_VAULT_URGENT_SIMPLE_FEE_WEI,
@@ -2093,6 +2287,7 @@ function buildVaultOperatorCalldata(
   return {
     data: encodeEmergencyPauseCall(),
     orderUids: [],
+    kyberOrdersJson: null,
     maxGasLimit: MAX_VAULT_SIMPLE_GAS_LIMIT,
     maxFeeWei: urgentGas ? MAX_VAULT_URGENT_SIMPLE_FEE_WEI : MAX_APPROVE_FEE_WEI,
     hardMaxFeeWei: MAX_VAULT_URGENT_SIMPLE_FEE_WEI,
@@ -2141,6 +2336,7 @@ export async function planVaultOperatorTx(
     vaultAddress: vault,
     operatorAddress: operator,
     orderUids: built.orderUids,
+    kyberOrdersJson: built.kyberOrdersJson,
     nonce: planned.nonce,
     gasLimit: planned.gasLimit.toString(),
     maxFeePerGas: planned.maxFeePerGas.toString(),
@@ -2161,15 +2357,25 @@ export function signVaultOperatorTx(plan: PlannedVaultOperatorTx, operatorPrivat
   if (signerAddr === lower(plan.vaultAddress)) {
     throw new Error('白名单拦截：Operator 与 Vault 地址不能相同');
   }
-  const action: VaultOperatorTxAction = plan.kind === 'invalidate_orders'
-    ? { kind: 'invalidate_orders', orderUids: plan.orderUids }
-    : { kind: plan.kind };
+  let action: VaultOperatorTxAction;
+  if (plan.kind === 'invalidate_orders') {
+    action = { kind: 'invalidate_orders', orderUids: plan.orderUids };
+  } else if (plan.kind === 'cancel_kyber_orders') {
+    if (!plan.kyberOrdersJson) throw new Error('白名单拦截：cancel_kyber_orders 缺少原始订单结构');
+    const rawList = JSON.parse(plan.kyberOrdersJson) as unknown[];
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      throw new Error('白名单拦截：cancel_kyber_orders 订单列表无效');
+    }
+    action = { kind: 'cancel_kyber_orders', orders: rawList.map(deserializeKyberOrderJson) };
+  } else {
+    action = { kind: plan.kind };
+  }
   const expected = buildVaultOperatorCalldata(plan.vaultAddress, action, false);
   if (plan.tx.chainId !== ETH_MAINNET_CHAIN_ID) throw new Error('白名单拦截：仅允许以太坊主网交易');
   if (plan.tx.value !== 0n) throw new Error('白名单拦截：金库风控交易 value 必须为 0');
   if (!plan.tx.to || lower(plan.tx.to) !== lower(plan.vaultAddress)) throw new Error('白名单拦截：目标地址必须严格等于 Vault 合约');
   if (plan.tx.data.toLowerCase() !== expected.data.toLowerCase()) {
-    throw new Error('白名单拦截：仅允许调用 invalidateOrders / bumpOrderEpoch / emergencyPause');
+    throw new Error('白名单拦截：仅允许调用 invalidateOrders / bumpOrderEpoch / emergencyPause / cancelProtocolOrders / advanceProtocolNonce');
   }
   if (plan.tx.gasLimit <= 0n || plan.tx.gasLimit > expected.maxGasLimit) {
     throw new Error('白名单拦截：金库风控交易 Gas 上限超界');
@@ -2206,10 +2412,23 @@ export function recoverOriginalWalletTx(row: ApyxApproveTxRecord | ApyxVaultTxRe
     signed = signApproveTransaction({ ...row, tokenAddress: token.address, tx }, key);
   } else {
     if (walletVaultAddress(wallet) !== lower(row.vaultAddress) || lower(row.operatorAddress) !== sender) throw new Error('原交易所属 Vault 或 Operator 不符');
-    if (!['invalidate_orders', 'bump_epoch', 'emergency_pause'].includes(row.kind)) throw new Error('未识别的原 Vault 操作');
-    const action: VaultOperatorTxAction = row.kind === 'invalidate_orders' ? { kind: row.kind, orderUids: row.orderUids } : { kind: row.kind };
+    if (!['invalidate_orders', 'bump_epoch', 'emergency_pause', 'cancel_kyber_orders', 'advance_kyber_nonce'].includes(row.kind)) {
+      throw new Error('未识别的原 Vault 操作');
+    }
+    let action: VaultOperatorTxAction;
+    if (row.kind === 'invalidate_orders') {
+      if (row.orderUids.some(uid => unpackCowOrderUid(uid).validTo * 1000 <= now)) {
+        throw new Error('原作废操作包含已过期 UID，请核对最终结算与当前风险');
+      }
+      action = { kind: row.kind, orderUids: row.orderUids };
+    } else if (row.kind === 'cancel_kyber_orders') {
+      if (!row.kyberOrdersJson) throw new Error('原 Kyber 链上撤单缺少原始订单载荷，无法重建原始字节');
+      const rawList = JSON.parse(row.kyberOrdersJson) as unknown[];
+      action = { kind: 'cancel_kyber_orders', orders: rawList.map(deserializeKyberOrderJson) };
+    } else {
+      action = { kind: row.kind };
+    }
     const built = buildVaultOperatorCalldata(row.vaultAddress, action, true);
-    if (row.orderUids.some(uid => unpackCowOrderUid(uid).validTo * 1000 <= now)) throw new Error('原作废操作包含已过期 UID，请核对最终结算与当前风险');
     tx.to = lower(row.vaultAddress);
     tx.data = built.data;
     signed = signVaultOperatorTx({ ...row, maxFeeWeiCap: built.hardMaxFeeWei.toString(), maxGasLimitCap: built.maxGasLimit.toString(), tx }, key);
@@ -2223,6 +2442,10 @@ export interface SerializedVaultGuardConfig {
   minSellPrice: string;
   maxOrderDuration: number;
   allowSellOrders: boolean;
+  secondaryMaxBuyPrice?: string;
+  secondaryMinSellPrice?: string;
+  allowSecondarySellOrders?: boolean;
+  maxProtocolFeeUnits?: number;
 }
 
 export interface VaultOwnerCalldataReply {
@@ -2287,6 +2510,101 @@ function parseGuardConfigInput(rawCfg: unknown): VaultGuardConfig {
   }
 }
 
+const GUARD_CONFIG_V3_ALLOWED_KEYS = new Set([
+  ...GUARD_CONFIG_ALLOWED_KEYS,
+  'secondaryMaxBuyPrice',
+  'secondaryMaxBuyPriceRaw',
+  'secondaryMinSellPrice',
+  'secondaryMinSellPriceRaw',
+  'allowSecondarySellOrders',
+  'maxProtocolFeeUnits',
+]);
+
+function parseGuardConfigV3Input(rawCfg: unknown): VaultGuardConfigV3 {
+  if (rawCfg === undefined || rawCfg === null) return { ...DEFAULT_VAULT_GUARD_CONFIG_V3 };
+  if (typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
+    throw new ContractError(400, 'invalid_guard_config', 'guardConfig 须为 JSON 对象');
+  }
+  const obj = rawCfg as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!GUARD_CONFIG_V3_ALLOWED_KEYS.has(key)) {
+      throw new ContractError(400, 'invalid_guard_config', `guardConfig 包含未支持字段：${key}`);
+    }
+  }
+  if (obj.maxBuyPrice !== undefined && obj.maxBuyPriceRaw !== undefined) {
+    throw new ContractError(400, 'invalid_guard_config', 'maxBuyPrice 与 maxBuyPriceRaw 不能同时传入');
+  }
+  if (obj.minSellPrice !== undefined && obj.minSellPriceRaw !== undefined) {
+    throw new ContractError(400, 'invalid_guard_config', 'minSellPrice 与 minSellPriceRaw 不能同时传入');
+  }
+  if (obj.secondaryMaxBuyPrice !== undefined && obj.secondaryMaxBuyPriceRaw !== undefined) {
+    throw new ContractError(400, 'invalid_guard_config', 'secondaryMaxBuyPrice 与 secondaryMaxBuyPriceRaw 不能同时传入');
+  }
+  if (obj.secondaryMinSellPrice !== undefined && obj.secondaryMinSellPriceRaw !== undefined) {
+    throw new ContractError(400, 'invalid_guard_config', 'secondaryMinSellPrice 与 secondaryMinSellPriceRaw 不能同时传入');
+  }
+  const uBig = (v: unknown, def: bigint, label: string): bigint => {
+    if (v === undefined) return def;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) return BigInt(v.trim());
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
+    throw new ContractError(400, 'invalid_guard_config', `${label} 须为非负整数`);
+  };
+  const uInt = (v: unknown, def: number, label: string): number => {
+    if (v === undefined) return def;
+    if (typeof v === 'number' && Number.isSafeInteger(v)) return v;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) return Number(v.trim());
+    throw new ContractError(400, 'invalid_guard_config', `${label} 须为整数`);
+  };
+  const allowSell = obj.allowSellOrders === undefined ? DEFAULT_VAULT_GUARD_CONFIG_V3.allowSellOrders : obj.allowSellOrders;
+  if (typeof allowSell !== 'boolean') throw new ContractError(400, 'invalid_guard_config', 'allowSellOrders 须为布尔值');
+  const hasAnySecondaryInput = obj.secondaryMaxBuyPriceRaw !== undefined
+    || obj.secondaryMaxBuyPrice !== undefined
+    || obj.secondaryMinSellPriceRaw !== undefined
+    || obj.secondaryMinSellPrice !== undefined
+    || obj.allowSecondarySellOrders !== undefined;
+  const allowSecondarySell = obj.allowSecondarySellOrders === undefined
+    ? (hasAnySecondaryInput ? DEFAULT_VAULT_GUARD_CONFIG_V3.allowSecondarySellOrders : false)
+    : obj.allowSecondarySellOrders;
+  if (typeof allowSecondarySell !== 'boolean') {
+    throw new ContractError(400, 'invalid_guard_config', 'allowSecondarySellOrders 须为布尔值');
+  }
+  const secondaryMaxBuyPrice = uBig(
+    obj.secondaryMaxBuyPriceRaw ?? obj.secondaryMaxBuyPrice,
+    hasAnySecondaryInput ? DEFAULT_VAULT_GUARD_CONFIG_V3.secondaryMaxBuyPrice : 0n,
+    'secondaryMaxBuyPrice',
+  );
+  const secondaryMinSellPrice = uBig(
+    obj.secondaryMinSellPriceRaw ?? obj.secondaryMinSellPrice,
+    hasAnySecondaryInput ? DEFAULT_VAULT_GUARD_CONFIG_V3.secondaryMinSellPrice : 0n,
+    'secondaryMinSellPrice',
+  );
+  const maxProtocolFeeUnits = uInt(obj.maxProtocolFeeUnits, DEFAULT_VAULT_GUARD_CONFIG_V3.maxProtocolFeeUnits, 'maxProtocolFeeUnits');
+  try {
+    return validateGuardConfigV3({
+      maxBuyPrice: uBig(obj.maxBuyPriceRaw ?? obj.maxBuyPrice, DEFAULT_VAULT_GUARD_CONFIG_V3.maxBuyPrice, 'maxBuyPrice'),
+      minSellPrice: uBig(obj.minSellPriceRaw ?? obj.minSellPrice, DEFAULT_VAULT_GUARD_CONFIG_V3.minSellPrice, 'minSellPrice'),
+      maxOrderDuration: uInt(obj.maxOrderDuration, DEFAULT_VAULT_GUARD_CONFIG_V3.maxOrderDuration, 'maxOrderDuration'),
+      allowSellOrders: allowSell,
+      secondaryMaxBuyPrice,
+      secondaryMinSellPrice,
+      allowSecondarySellOrders: allowSecondarySell,
+      maxProtocolFeeUnits,
+    }, {
+      hasSecondaryBase: secondaryMaxBuyPrice > 0n || secondaryMinSellPrice > 0n || allowSecondarySell,
+      hasLimitOrderProtocol: maxProtocolFeeUnits > 0,
+    });
+  } catch (error) {
+    throw new ContractError(400, 'invalid_guard_config', error instanceof Error ? error.message : 'GuardConfig v3 参数超界');
+  }
+}
+
+function vaultApproveTokenMeta(token: unknown): { token: ApyxVaultApproveToken; decimals: number; cap: bigint } {
+  if (token === 'USDC') return { token: 'USDC', decimals: APYX_DECIMALS.usdc, cap: VAULT_MAX_USDC_APPROVAL };
+  if (token === 'apxUSD') return { token: 'apxUSD', decimals: APYX_DECIMALS.apxUsd, cap: VAULT_MAX_APX_APPROVAL };
+  if (token === 'apyUSD') return { token: 'apyUSD', decimals: APYX_DECIMALS.apyUsd, cap: VAULT_MAX_APX_APPROVAL };
+  throw new ContractError(400, 'invalid_token', 'token 须为 USDC、apxUSD 或 apyUSD');
+}
+
 /** 纯只读构造供冷钱包 Owner / Safe 多签执行的通用金库管理 calldata（不含部署、绝不碰私钥或广播）。 */
 export function buildVaultOwnerCalldata(
   body: unknown,
@@ -2323,18 +2641,13 @@ export function buildVaultOwnerCalldata(
   const vault = resolveVault();
 
   if (action === 'approveRelayer') {
-    if (raw.token !== 'USDC' && raw.token !== 'apxUSD') {
-      throw new ContractError(400, 'invalid_token', 'token 须为 USDC 或 apxUSD');
-    }
+    const meta = vaultApproveTokenMeta(raw.token);
     if (typeof raw.amount !== 'string' || !raw.amount.trim()) {
       throw new ContractError(400, 'invalid_amount', 'amount 须为非负十进制数字字符串');
     }
-    const token = raw.token as ApyxApproveToken;
-    const meta = tokenContractFor(token);
     const amountRaw = parseDecimalToRaw(raw.amount.trim(), meta.decimals);
-    const cap = token === 'USDC' ? VAULT_MAX_USDC_APPROVAL : VAULT_MAX_APX_APPROVAL;
-    if (amountRaw > cap) {
-      throw new ContractError(400, 'invalid_approve_amount', `${token} 授权额度超过合约硬上限`);
+    if (amountRaw > meta.cap) {
+      throw new ContractError(400, 'invalid_approve_amount', `${meta.token} 授权额度超过合约硬上限`);
     }
     if (amountRaw > 0n && (typeof raw.expectedAllowanceRaw !== 'string' || !/^\d{1,78}$/.test(raw.expectedAllowanceRaw))) {
       throw new ContractError(400, 'expected_allowance_required', '更新授权须提供确认时的剩余额度 expectedAllowanceRaw');
@@ -2347,11 +2660,45 @@ export function buildVaultOwnerCalldata(
       action,
       to: vault,
       value: '0',
-      data: encodeApproveRelayerCall(token, expectedAllowance, amountRaw),
+      data: encodeApproveRelayerCall(meta.token, expectedAllowance, amountRaw),
       method: 'approveRelayer(address,uint256,uint256)',
       description: amountRaw === 0n
-        ? `撤销金库对 GPv2VaultRelayer 的 ${token} 授权（归零）`
-        : `授权金库 ${raw.amount.trim()} ${token} 给官方 GPv2VaultRelayer (${COW_CONTRACTS.vaultRelayer})`,
+        ? `撤销金库对 GPv2VaultRelayer 的 ${meta.token} 授权（归零）`
+        : `授权金库 ${raw.amount.trim()} ${meta.token} 给官方 GPv2VaultRelayer (${COW_CONTRACTS.vaultRelayer})`,
+      warnings,
+    };
+  }
+
+  if (action === 'approveSpender') {
+    const spender = requireAddr(raw.spender, 'spender');
+    if (spender !== RELAYER_LOWER && spender !== KYBER_DSLO_LOWER) {
+      throw new ContractError(400, 'invalid_spender', 'v3 金库仅允许向官方 GPv2VaultRelayer 或 KyberSwap DSLO 合约授权');
+    }
+    const meta = vaultApproveTokenMeta(raw.token);
+    if (typeof raw.amount !== 'string' || !raw.amount.trim()) {
+      throw new ContractError(400, 'invalid_amount', 'amount 须为非负十进制数字字符串');
+    }
+    const amountRaw = parseDecimalToRaw(raw.amount.trim(), meta.decimals);
+    if (amountRaw > meta.cap) {
+      throw new ContractError(400, 'invalid_approve_amount', `${meta.token} 授权额度超过合约硬上限`);
+    }
+    if (amountRaw > 0n && (typeof raw.expectedAllowanceRaw !== 'string' || !/^\d{1,78}$/.test(raw.expectedAllowanceRaw))) {
+      throw new ContractError(400, 'expected_allowance_required', '更新授权须提供确认时的剩余额度 expectedAllowanceRaw');
+    }
+    const expectedAllowance = amountRaw === 0n ? 0n : BigInt(raw.expectedAllowanceRaw as string);
+    if (expectedAllowance >= 1n << 256n) {
+      throw new ContractError(400, 'invalid_allowance', '预期剩余额度超出 uint256 上限');
+    }
+    const spenderLabel = spender === KYBER_DSLO_LOWER ? 'KyberSwap DSLO' : 'GPv2VaultRelayer';
+    return {
+      action,
+      to: vault,
+      value: '0',
+      data: encodeApproveSpenderCall(spender, meta.token, expectedAllowance, amountRaw),
+      method: 'approveSpender(address,address,uint256,uint256)',
+      description: amountRaw === 0n
+        ? `撤销金库对 ${spenderLabel} 的 ${meta.token} 授权（归零）`
+        : `授权金库 ${raw.amount.trim()} ${meta.token} 给 ${spenderLabel} (${spender})`,
       warnings,
     };
   }
@@ -2363,7 +2710,31 @@ export function buildVaultOwnerCalldata(
       value: '0',
       data: encodeRevokeRelayerApprovalsCall(),
       method: 'revokeRelayerApprovals()',
-      description: '一键撤销金库对 GPv2VaultRelayer 的全部 USDC 与 apxUSD 授权',
+      description: '一键撤销金库对 GPv2VaultRelayer 的全部 USDC、apxUSD 与 apyUSD 授权',
+      warnings,
+    };
+  }
+
+  if (action === 'revokeAllSpenderApprovals') {
+    return {
+      action,
+      to: vault,
+      value: '0',
+      data: encodeRevokeAllSpenderApprovalsCall(),
+      method: 'revokeAllSpenderApprovals()',
+      description: '一键撤销金库对 CoW GPv2VaultRelayer 与 KyberSwap DSLO 的全部代币授权',
+      warnings,
+    };
+  }
+
+  if (action === 'advanceProtocolNonce') {
+    return {
+      action,
+      to: vault,
+      value: '0',
+      data: encodeAdvanceProtocolNonceCall(),
+      method: 'advanceProtocolNonce()',
+      description: '在 KyberSwap DSLO 合约上 O(1) 递增金库 protocolNonce，即时硬作废全部在途 Kyber 限价单',
       warnings,
     };
   }
@@ -2387,6 +2758,34 @@ export function buildVaultOwnerCalldata(
     return { action, to: vault, value: '0', data: encodeSetOperatorCall(newOp), method: 'setOperator(address)', description: `将金库 Operator 更新为 ${newOp}`, warnings };
   }
   if (action === 'setGuardConfig') {
+    const useV3 = raw.vaultVersion === 3 || (
+      raw.guardConfig !== null
+      && typeof raw.guardConfig === 'object'
+      && !Array.isArray(raw.guardConfig)
+      && (
+        'secondaryMaxBuyPrice' in (raw.guardConfig as Record<string, unknown>)
+        || 'secondaryMaxBuyPriceRaw' in (raw.guardConfig as Record<string, unknown>)
+        || 'secondaryMinSellPrice' in (raw.guardConfig as Record<string, unknown>)
+        || 'secondaryMinSellPriceRaw' in (raw.guardConfig as Record<string, unknown>)
+        || 'allowSecondarySellOrders' in (raw.guardConfig as Record<string, unknown>)
+        || 'maxProtocolFeeUnits' in (raw.guardConfig as Record<string, unknown>)
+      )
+    );
+    if (useV3) {
+      const cfgV3 = parseGuardConfigV3Input(raw.guardConfig);
+      return {
+        action,
+        to: vault,
+        value: '0',
+        data: encodeSetGuardConfigV3Call(cfgV3, {
+          hasSecondaryBase: cfgV3.secondaryMaxBuyPrice > 0n || cfgV3.secondaryMinSellPrice > 0n || cfgV3.allowSecondarySellOrders,
+          hasLimitOrderProtocol: cfgV3.maxProtocolFeeUnits > 0,
+        }),
+        method: 'setGuardConfig((uint256,uint256,uint16,bool,uint256,uint256,bool,uint32))',
+        description: '更新 v3 金库链上双标的静态价格、有效期与协议费率护栏参数',
+        warnings,
+      };
+    }
     const cfg = parseGuardConfigInput(raw.guardConfig);
     return { action, to: vault, value: '0', data: encodeSetGuardConfigCall(cfg), method: 'setGuardConfig((uint256,uint256,uint16,bool))', description: '更新金库链上静态价格与有效期护栏参数', warnings };
   }
@@ -2470,8 +2869,11 @@ export function buildVaultOwnerCalldata(
       } else if (tokenAddress === APX_LOWER) {
         amtRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.apxUsd);
         humanLabel = `${amtText} apxUSD`;
+      } else if (tokenAddress === APY_LOWER) {
+        amtRaw = parseDecimalToRaw(amtText, APYX_DECIMALS.apyUsd);
+        humanLabel = `${amtText} apyUSD`;
       } else {
-        throw new ContractError(400, 'invalid_amount', '非 USDC / apxUSD 代币请传入最小单位整数 amountRaw');
+        throw new ContractError(400, 'invalid_amount', '非 USDC / apxUSD / apyUSD 代币请传入最小单位整数 amountRaw');
       }
     } else if (hasRaw) {
       const rawStr = (raw.amountRaw as string).trim();

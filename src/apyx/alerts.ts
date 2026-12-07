@@ -65,7 +65,7 @@ export interface ApyxAlertConfig {
   crRoundDropPct: number | null;
   /** apyUSD 相对 ERC-4626 金库净值折价阈值（%，正数如 3 表示 <= -3.0%，null 关闭）。 */
   apyVaultDiscountPct: number | null;
-  /** Curve apxUSD/USDC 池 USDC 占比下限（%，如 15 表示 <= 15.0%，null 关闭）。 */
+  /** Curve apxUSD/USDC 池 USDC 占比下限（%，如 8.5 表示 <= 8.50%，null 关闭）。 */
   curveUsdcShareMinPct: number | null;
   /** Morpho 核心池利用率上限（%，如 95 表示 >= 95.0%，null 关闭）。 */
   morphoUtilMaxPct: number | null;
@@ -202,7 +202,7 @@ export const DEFAULT_APYX_ALERT_CONFIG: ApyxAlertConfig = {
   cappedCrFloor: 0.9,
   crRoundDropPct: 1,
   apyVaultDiscountPct: 3,
-  curveUsdcShareMinPct: 15,
+  curveUsdcShareMinPct: 8.5,
   morphoUtilMaxPct: 95,
   sourceStaleEnabled: true,
   subSourceStaleEnabled: true,

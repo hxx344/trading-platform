@@ -22,7 +22,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../src/apyx/contracts.ts';
 import { ApiError } from './api.ts';
 import { sameApyxAddress } from './apyx-address.ts';
 import { downloadJsonFile } from './apyx-browser-utils.ts';
@@ -41,10 +41,12 @@ import {
   APYX_EXEC_BASE,
   buildOwnerCalldataRequest,
   buildQuickApproveRequest,
+  buildQuickApproveSpenderRequest,
   buildQuickDepositRequest,
   buildQuickWithdrawRequest,
   buildSafeTxBuilderJson,
   DEFAULT_VAULT_GUARD_DRAFT,
+  DEFAULT_VAULT_V3_GUARD_DRAFT,
   formatOwnerCalldataPayloadJson,
   formatRawToken,
   guardDraftFromVaultState,
@@ -53,6 +55,7 @@ import {
   VAULT_OWNER_ACTIONS,
   vaultReadyChecklist,
   type QuickWithdrawAsset,
+  type VaultApproveTokenSymbol,
   type VaultGuardDraft,
   type VaultOwnerActionId,
   type VaultOwnerCalldataDraft,
@@ -198,11 +201,12 @@ export function ApyxVaultOwnerPanel({
 
   // 高频 3 张快捷操作卡状态
   const [quick, setQuick] = useState(() => ({
-    approveToken: 'USDC' as 'USDC' | 'apxUSD', approveAmount: String(state.config.maxTotalUsdc),
+    approveSpender: 'cow' as 'cow' | 'kyber',
+    approveToken: 'USDC' as VaultApproveTokenSymbol, approveAmount: String(state.config.maxTotalUsdc),
     depositAmount: String(state.config.maxTotalUsdc), withdrawAsset: 'USDC' as QuickWithdrawAsset,
     withdrawAll: true, withdrawAmount: '', withdrawTo: ownerAddr,
   }));
-  const { approveToken, approveAmount, depositAmount, withdrawAsset, withdrawAll, withdrawAmount, withdrawTo } = quick;
+  const { approveSpender, approveToken, approveAmount, depositAmount, withdrawAsset, withdrawAll, withdrawAmount, withdrawTo } = quick;
   const quickDraftSeq = useRef(0);
   const [exportedPreview, setExportedPreview] = useState<VaultPreview | null>(null);
   const updateQuick = (patch: Partial<typeof quick>) => {
@@ -211,12 +215,13 @@ export function ApyxVaultOwnerPanel({
     setQuick(prev => ({ ...prev, ...patch }));
   };
 
-  // 折叠的高级 13 项原始 Calldata 工具状态
+  // 折叠的高级 16 项原始 Calldata 工具状态
   const [advDraft, setAdvDraft] = useState<VaultOwnerCalldataDraft>(() => ({
     action: 'setGuardConfig',
     vaultAddress: vaultAddr,
     newOperator: '',
     newOwner: '',
+    spender: KYBER_DSLO_CONTRACTS.protocol,
     token: 'USDC',
     approveAmount: String(state.config.maxTotalUsdc),
     tokenAddress: APYX_CONTRACTS.usdc,
@@ -236,6 +241,8 @@ export function ApyxVaultOwnerPanel({
   const [readOnlyCheck, setReadOnlyCheck] = useState<ReadOnlyVaultVerification | null>(null);
   const [readOnlyError, setReadOnlyError] = useState<string | null>(null);
   const [indepPendingOwner, setIndepPendingOwner] = useState<string | null>(null);
+  // FE P1-1：由独立节点 verifyWalletVault 实读出的链上金库版本（2 或 3），不依赖可能被离线/篡改抹掉的后端快照
+  const [indepVaultVersion, setIndepVaultVersion] = useState<2 | 3 | null>(null);
 
   useEffect(() => {
     quickDraftSeq.current += 1;
@@ -245,6 +252,7 @@ export function ApyxVaultOwnerPanel({
     setAdvError(null);
     setAdvSuggestOffline(false);
     setIndepPendingOwner(null);
+    setIndepVaultVersion(null);
   }, [effectiveOffline]);
 
   const walletSession = useBrowserWalletSession({
@@ -253,6 +261,7 @@ export function ApyxVaultOwnerPanel({
     setNotice,
     onProviderChanged: w => {
       setIndepPendingOwner(null);
+      setIndepVaultVersion(null);
       if (w) setReadOnlyCheck(null);
     },
     onAccountOrChainChanged: () => {
@@ -261,6 +270,7 @@ export function ApyxVaultOwnerPanel({
       setExportedPreview(null);
       setAdvPreview(null);
       setIndepPendingOwner(null);
+      setIndepVaultVersion(null);
     },
     connectErrorFallback: '连接浏览器钱包失败',
     switchSuccessText: '已切换到以太坊主网',
@@ -280,6 +290,7 @@ export function ApyxVaultOwnerPanel({
     waitTimeoutFallback: '等待链上确认超时，请稍后刷新查看结果',
     onSettled: async (receipt, labelSnap) => {
       setIndepPendingOwner(null);
+      setIndepVaultVersion(null);
       setReadOnlyCheck(null);
       if (receipt.status === 'confirmed') {
         noteConfirmedBlock(receipt.blockNumber);
@@ -313,7 +324,16 @@ export function ApyxVaultOwnerPanel({
   const fundingError = blockerFor({ action: 'depositUsdc', vaultAddress: vaultAddr, amount: '1' });
   const recoveryError = blockerFor({ action: 'pause', vaultAddress: vaultAddr });
   const unpauseError = blockerFor({ action: 'unpause', vaultAddress: vaultAddr });
-  const allowance = (token: 'USDC' | 'apxUSD') => (token === 'USDC' ? oc?.usdcAllowanceRaw : oc?.apxAllowanceRaw) ?? null;
+  const effectiveVaultVersion: 2 | 3 | null = indepVaultVersion ?? v?.vaultVersion ?? binding?.vaultVersion ?? null;
+  const isV3Vault = effectiveVaultVersion === 3;
+  const isKnownV2Vault = effectiveVaultVersion === 2;
+  const allowance = (token: VaultApproveTokenSymbol, spender: 'cow' | 'kyber' = 'cow') => {
+    if (!oc) return null;
+    if (spender === 'kyber') {
+      return (token === 'USDC' ? oc.kyberUsdcAllowanceRaw : token === 'apyUSD' ? oc.kyberApyAllowanceRaw : oc.kyberApxAllowanceRaw) ?? '0';
+    }
+    return (token === 'USDC' ? oc.usdcAllowanceRaw : token === 'apyUSD' ? oc.apyAllowanceRaw : oc.apxAllowanceRaw) ?? null;
+  };
 
   const visibleCall = (preview: VaultPreview | null) =>
     preview && preview.provider === effectiveReadProvider && !blockerFor(preview.intent) ? preview.call : null;
@@ -330,15 +350,47 @@ export function ApyxVaultOwnerPanel({
   };
   const updateAdvGuard = (patch: Partial<VaultGuardDraft>) => {
     setGuardSelected(true);
-    updateAdvDraft(prev => ({ ...prev, guard: { ...prev.guard, ...patch } }));
+    updateAdvDraft(prev => {
+      const nextIsV3 = patch.vaultVersion === 3 || prev.guard.vaultVersion === 3 || isV3Vault;
+      const merged: VaultGuardDraft = {
+        ...(nextIsV3 ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT),
+        ...prev.guard,
+        ...patch,
+      };
+      if (!nextIsV3) {
+        delete merged.vaultVersion;
+        delete merged.secondaryMaxBuyPrice;
+        delete merged.secondaryMinSellPrice;
+        delete merged.allowSecondarySellOrders;
+        delete merged.maxProtocolFeeUnits;
+      } else {
+        merged.vaultVersion = 3;
+      }
+      return { ...prev, guard: merged };
+    });
   };
+  const replaceAdvGuard = (nextGuard: VaultGuardDraft) => {
+    setGuardSelected(true);
+    updateAdvDraft(prev => ({ ...prev, guard: { ...nextGuard } }));
+  };
+
+  // FE P1-2：金库版本从未知变为 v3 或 v2 且用户尚未编辑护栏时，自动同步默认护栏草稿版本
+  useEffect(() => {
+    if (guardSelected) return;
+    if (isV3Vault && advDraft.guard.vaultVersion !== 3) {
+      setAdvDraft(prev => ({ ...prev, guard: { ...DEFAULT_VAULT_V3_GUARD_DRAFT } }));
+    } else if (isKnownV2Vault && advDraft.guard.vaultVersion === 3) {
+      setAdvDraft(prev => ({ ...prev, guard: { ...DEFAULT_VAULT_GUARD_DRAFT } }));
+    }
+  }, [guardSelected, isV3Vault, isKnownV2Vault, advDraft.guard.vaultVersion]);
 
   useEffect(() => {
     minConfirmedBlockRef.current = 0;
     setReadOnlyCheck(null);
     setReadOnlyError(null);
     setIndepPendingOwner(null);
-  }, [vaultAddr, binding?.owner, binding?.operator, binding?.expectedCodeHash, binding?.domainName, binding?.domainVersion]);
+    setIndepVaultVersion(null);
+  }, [vaultAddr, binding?.owner, binding?.operator, binding?.expectedCodeHash, binding?.domainName, binding?.domainVersion, effectiveOffline]);
 
   const handleVerifyReadOnlyRpc = async (overrideUrl?: string) => {
     if (busyRef.current) return;
@@ -373,6 +425,7 @@ export function ApyxVaultOwnerPanel({
       const host = new URL(rawUrl).host;
       setReadOnlyRpcUrl(rawUrl);
       setIndepPendingOwner(verified.onchainPendingOwner);
+      setIndepVaultVersion(verified.vaultVersion);
       setReadOnlyCheck({
         url: rawUrl,
         host,
@@ -428,7 +481,8 @@ export function ApyxVaultOwnerPanel({
       );
       if (!dialog.isAlive() || !sameVaultBinding(bindingRef.current, pin) || providerRef.current !== readProvider) return;
       setIndepPendingOwner(verified.onchainPendingOwner);
-      updateAdvGuard(guardDraftFromVaultState(verified.onchainGuard));
+      setIndepVaultVersion(verified.vaultVersion);
+      replaceAdvGuard(guardDraftFromVaultState(verified.onchainGuard));
       const pendingConflict = offlineRecoveryRef.current
         ? null
         : vaultPendingOwnerConflictReason(stateRef.current.wallet, verified.onchainPendingOwner);
@@ -469,6 +523,7 @@ export function ApyxVaultOwnerPanel({
         onVerifyError: err => (err instanceof VaultIntentMismatchError ? markSuggestOffline(err) : err),
       });
       let verifiedPendingOwner: string | null = null;
+      let verifiedVersion: 2 | 3 | null = null;
       if (previewOnly && readProvider) {
         const verified = await verifyWalletVault(
           readProvider,
@@ -478,6 +533,7 @@ export function ApyxVaultOwnerPanel({
           vaultVerifyOpts(),
         );
         verifiedPendingOwner = verified.onchainPendingOwner;
+        verifiedVersion = verified.vaultVersion;
         const pendingConflict = offlineRecoveryRef.current
           ? null
           : vaultPendingOwnerConflictReason(stateRef.current.wallet, verified.onchainPendingOwner);
@@ -494,6 +550,9 @@ export function ApyxVaultOwnerPanel({
       }
       if (verifiedPendingOwner !== null && dialog.isAlive()) {
         setIndepPendingOwner(verifiedPendingOwner);
+      }
+      if (verifiedVersion !== null && dialog.isAlive()) {
+        setIndepVaultVersion(verifiedVersion);
       }
       return {
         intent: body,
@@ -650,6 +709,7 @@ export function ApyxVaultOwnerPanel({
         const verifiedAccept = await verifyWalletVault(activeWallet.provider, activePin, body, null, vaultVerifyOpts());
         if (!dialog.isAlive() || providerRef.current !== activeWallet.provider || !sameVaultBinding(bindingRef.current, activePin)) return;
         setIndepPendingOwner(verifiedAccept.onchainPendingOwner);
+        setIndepVaultVersion(verifiedAccept.vaultVersion);
         preVerifiedOperator = verifiedAccept.onchainOperator;
         requiredFrom = verifiedAccept.onchainPendingOwner;
         pendingConflictLine = offlineRecoveryRef.current
@@ -713,6 +773,7 @@ export function ApyxVaultOwnerPanel({
         && (postPin ? sameVaultBinding(bindingRef.current, postPin) : bindingRef.current === null)
       ) {
         setIndepPendingOwner(verifiedPost.onchainPendingOwner);
+        setIndepVaultVersion(verifiedPost.vaultVersion);
       }
       if (
         opts.requirePendingOwner
@@ -756,6 +817,7 @@ export function ApyxVaultOwnerPanel({
         sentNoticeText: `已发送「${opts.title}」（${shortHex(sent.txHash, 10, 6)}），等待链上确认…`,
         onBroadcast: () => {
           setIndepPendingOwner(null);
+          setIndepVaultVersion(null);
           setReadOnlyCheck(null);
         },
       });
@@ -768,19 +830,24 @@ export function ApyxVaultOwnerPanel({
   };
 
   const handleQuickApprove = (mode: 'wallet' | 'safe') => {
-    const req = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken));
+    const useKyber = isV3Vault && approveSpender === 'kyber';
+    const req = useKyber
+      ? buildQuickApproveSpenderRequest(vaultAddr, KYBER_DSLO_CONTRACTS.protocol, approveToken, approveAmount, allowance(approveToken, 'kyber'))
+      : buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken, 'cow'));
     if (!req.ok) {
       setNotice({ tone: 'error', text: req.error });
       return;
     }
+    const targetName = useKyber ? 'KyberSwap DSLO' : 'CoW Relayer';
     void executeOwnerAction(`approve-${mode}`, req.body, mode, {
-      title: `授权 ${approveAmount.trim()} ${approveToken} 给 CoW Relayer`,
+      title: `授权 ${approveAmount.trim()} ${approveToken} 给 ${targetName}`,
     });
   };
 
-  const handleQuickRevokeAll = (mode: 'wallet' | 'safe') => {
-    void executeOwnerAction(`revoke-${mode}`, { action: 'revokeRelayerApprovals', vaultAddress: vaultAddr }, mode, {
-      title: '一键撤销全部 CoW Relayer 授权',
+  const handleQuickRevokeAll = (mode: 'wallet' | 'safe', forceAction?: 'revokeAllSpenderApprovals' | 'revokeRelayerApprovals') => {
+    const action = forceAction ?? (isV3Vault ? 'revokeAllSpenderApprovals' : 'revokeRelayerApprovals');
+    void executeOwnerAction(`revoke-${mode}-${action}`, { action, vaultAddress: vaultAddr }, mode, {
+      title: action === 'revokeAllSpenderApprovals' ? '一键撤销 CoW + Kyber 全部授权' : '一键撤销全部 CoW Relayer 授权',
     });
   };
 
@@ -875,9 +942,15 @@ export function ApyxVaultOwnerPanel({
   const pendingOwnerConflict = effectiveOffline ? null : vaultPendingOwnerConflictReason(w, effectiveIndepPendingOwner);
   const effectiveBackendConflict = backendConflict ?? pendingOwnerConflict;
   const ownerMatchesConnected = Boolean(walletConn && ownerAddr && walletConn.address === ownerAddr.toLowerCase());
-  const quickApprove = buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken));
+  const quickApprove = (isV3Vault && approveSpender === 'kyber')
+    ? buildQuickApproveSpenderRequest(vaultAddr, KYBER_DSLO_CONTRACTS.protocol, approveToken, approveAmount, allowance(approveToken, 'kyber'))
+    : buildQuickApproveRequest(vaultAddr, approveToken, approveAmount, allowance(approveToken, 'cow'));
   const approveBlocked = !quickApprove.ok || Boolean(blockerFor(quickApprove.body));
-  const advRequest = buildOwnerCalldataRequest(advDraft, allowance(advDraft.token));
+  const advSpenderKey: 'cow' | 'kyber' = advDraft.action === 'approveSpender'
+    && (advDraft.spender ?? '').toLowerCase() === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()
+    ? 'kyber'
+    : 'cow';
+  const advRequest = buildOwnerCalldataRequest(advDraft, allowance(advDraft.token, advSpenderKey));
   const advBlocker = advDraft.action === 'setGuardConfig' && !guardSelected
     ? '请先载入当前链上护栏、选择默认护栏或编辑参数'
     : advRequest.ok ? blockerFor(advRequest.body) : advRequest.error;
@@ -930,6 +1003,7 @@ export function ApyxVaultOwnerPanel({
 
   const vaultUsdcText = oc ? formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2) : '—';
   const vaultApxText = oc ? formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, 2) : '—';
+  const vaultApyText = oc ? formatRawToken(oc.apyBalanceRaw ?? '0', APYX_DECIMALS.apyUsd, 2) : '—';
   const vaultEthText = v?.vaultEthWei ? formatRawToken(v.vaultEthWei, 18, 5) : '—';
 
   return <div className="apyx-stack">
@@ -1074,17 +1148,48 @@ export function ApyxVaultOwnerPanel({
 
       {/* 三张高频人话快捷卡 */}
       <div className="apyx-quick-grid">
-        {/* 卡片 A：授权 CoW Relayer */}
-        <div className="apyx-subcard" aria-label="快捷授权 CoW Relayer">
+        {/* 卡片 A：授权 CoW / Kyber DSLO */}
+        <div className="apyx-subcard" aria-label="快捷授权交易协议额度">
           <div className="apyx-subcard-head">
-            <h3><ShieldCheck size={14} aria-hidden="true" /> 1. 授权 CoW 额度</h3>
+            <h3><ShieldCheck size={14} aria-hidden="true" /> 1. 授权交易额度</h3>
             <div className="apyx-tabs" role="tablist" aria-label="授权币种">
-              <button type="button" role="tab" aria-selected={approveToken === 'USDC'} className={`apyx-seg-btn${approveToken === 'USDC' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'USDC' })}>USDC</button>
-              <button type="button" role="tab" aria-selected={approveToken === 'apxUSD'} className={`apyx-seg-btn${approveToken === 'apxUSD' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'apxUSD' })}>apxUSD</button>
+              {(['USDC', 'apxUSD', ...(isV3Vault ? ['apyUSD'] as const : [])] as const).map(tok => (
+                <button
+                  key={tok}
+                  type="button"
+                  role="tab"
+                  aria-selected={approveToken === tok}
+                  className={`apyx-seg-btn${approveToken === tok ? ' active' : ''}`}
+                  onClick={() => updateQuick({ approveToken: tok })}
+                >
+                  {tok}
+                </button>
+              ))}
             </div>
           </div>
+          {isV3Vault ? (
+            <div className="apyx-preset-row">
+              <button
+                type="button"
+                className={`apyx-seg-btn${approveSpender === 'cow' ? ' active' : ''}`}
+                onClick={() => updateQuick({ approveSpender: 'cow' })}
+              >
+                CoW Relayer
+              </button>
+              <button
+                type="button"
+                className={`apyx-seg-btn${approveSpender === 'kyber' ? ' active' : ''}`}
+                onClick={() => updateQuick({ approveSpender: 'kyber' })}
+              >
+                KyberSwap DSLO
+              </button>
+            </div>
+          ) : null}
           <p className="apyx-ref-foot">
-            已授权：<strong>{oc ? (approveToken === 'USDC' ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)} USDC` : `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd)} apxUSD`) : '—'}</strong>（不要无限授权）
+            已授权给 {isV3Vault && approveSpender === 'kyber' ? 'Kyber DSLO' : 'CoW'}：
+            <strong>
+              {oc ? `${formatRawToken(allowance(approveToken, isV3Vault ? approveSpender : 'cow'), approveToken === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd, approveToken === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd)} ${approveToken}` : '—'}
+            </strong>（不要无限授权）
           </p>
           <div className="apyx-field">
             <label htmlFor="apyx-q-app-amt">授权数量（{approveToken}，填 0 撤销）</label>
@@ -1095,9 +1200,13 @@ export function ApyxVaultOwnerPanel({
                 <button
                   type="button"
                   className="apyx-seg-btn"
-                  onClick={() => updateQuick({ approveAmount: approveToken === 'USDC'
+                  onClick={() => updateQuick({
+                    approveAmount: approveToken === 'USDC'
                       ? formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)
-                      : formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd) })}
+                      : approveToken === 'apyUSD'
+                        ? formatRawToken(oc.apyBalanceRaw ?? '0', APYX_DECIMALS.apyUsd, APYX_DECIMALS.apyUsd)
+                        : formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd),
+                  })}
                 >
                   金库余额
                 </button>
@@ -1113,14 +1222,31 @@ export function ApyxVaultOwnerPanel({
               <Download size={14} aria-hidden="true" /> Safe / Calldata
             </button>
           </div>
-          <div className="apyx-btn-row">
-            <button type="button" className="button secondary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet')}>
-              撤销全部授权
-            </button>
-            <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe')}>
-              导出撤销 Safe JSON
-            </button>
-          </div>
+          {effectiveVaultVersion === null ? (
+            <div className="apyx-btn-row">
+              <button type="button" className="button secondary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet', 'revokeAllSpenderApprovals')}>
+                撤销全部授权 (v3 CoW+Kyber)
+              </button>
+              <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe', 'revokeAllSpenderApprovals')}>
+                导出 v3 撤销 Safe JSON
+              </button>
+              <button type="button" className="apyx-seg-btn" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet', 'revokeRelayerApprovals')}>
+                仅撤 CoW (v2)
+              </button>
+              <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe', 'revokeRelayerApprovals')}>
+                导出 v2 撤销 Safe JSON
+              </button>
+            </div>
+          ) : (
+            <div className="apyx-btn-row">
+              <button type="button" className="button secondary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet')}>
+                {isV3Vault ? '撤销全部授权 (CoW+Kyber)' : '撤销全部授权'}
+              </button>
+              <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe')}>
+                导出撤销 Safe JSON
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 卡片 B：向金库转入 USDC */}
@@ -1158,7 +1284,7 @@ export function ApyxVaultOwnerPanel({
           <div className="apyx-subcard-head">
             <h3><ArrowUpFromLine size={14} aria-hidden="true" /> 3. 提取金库资金</h3>
             <div className="apyx-tabs" role="tablist" aria-label="提取币种">
-              {(['USDC', 'apxUSD', 'ETH'] as const).map(asset => (
+              {(['USDC', 'apxUSD', 'apyUSD', 'ETH'] as const).map(asset => (
                 <button
                   key={asset}
                   type="button"
@@ -1173,7 +1299,7 @@ export function ApyxVaultOwnerPanel({
             </div>
           </div>
           <p className="apyx-ref-foot">
-            可提取：<strong>{withdrawAsset === 'USDC' ? `${vaultUsdcText} USDC` : withdrawAsset === 'apxUSD' ? `${vaultApxText} apxUSD` : `${vaultEthText} ETH`}</strong>
+            可提取：<strong>{withdrawAsset === 'USDC' ? `${vaultUsdcText} USDC` : withdrawAsset === 'apxUSD' ? `${vaultApxText} apxUSD` : withdrawAsset === 'apyUSD' ? `${vaultApyText} apyUSD` : `${vaultEthText} ETH`}</strong>
           </p>
           <label className="apyx-check">
             <input type="checkbox" checked={withdrawAll} onChange={e => updateQuick({ withdrawAll: e.target.checked })} />
@@ -1269,9 +1395,11 @@ export function ApyxVaultOwnerPanel({
                 updateAdvDraft({ action: next });
               }}
             >
-              {VAULT_OWNER_ACTIONS.map(item => (
-                <option key={item.id} value={item.id}>{item.label}</option>
-              ))}
+              {VAULT_OWNER_ACTIONS
+                .filter(item => !isKnownV2Vault || (item.id !== 'approveSpender' && item.id !== 'revokeAllSpenderApprovals' && item.id !== 'advanceProtocolNonce'))
+                .map(item => (
+                  <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
             </select>
           </div>
 
@@ -1280,15 +1408,25 @@ export function ApyxVaultOwnerPanel({
             <input id="apyx-adv-vault" type="text" value={advDraft.vaultAddress} onChange={e => updateAdvDraft({ vaultAddress: e.target.value })} />
           </div>
 
-          {advDraft.action === 'approveRelayer' ? <>
+          {(advDraft.action === 'approveRelayer' || advDraft.action === 'approveSpender') ? <>
+            {advDraft.action === 'approveSpender' ? (
+              <div className="apyx-field">
+                <label htmlFor="apyx-adv-spender">被授权协议 (spender)</label>
+                <select id="apyx-adv-spender" value={advDraft.spender ?? KYBER_DSLO_CONTRACTS.protocol} onChange={e => updateAdvDraft({ spender: e.target.value })}>
+                  <option value={KYBER_DSLO_CONTRACTS.protocol}>KyberSwap DSLO ({shortHex(KYBER_DSLO_CONTRACTS.protocol, 8, 4)})</option>
+                  <option value={COW_CONTRACTS.vaultRelayer}>GPv2VaultRelayer ({shortHex(COW_CONTRACTS.vaultRelayer, 8, 4)})</option>
+                </select>
+              </div>
+            ) : null}
             <div className="apyx-field">
               <label htmlFor="apyx-adv-tok">授权代币</label>
-              <select id="apyx-adv-tok" value={advDraft.token} onChange={e => updateAdvDraft({ token: e.target.value as 'USDC' | 'apxUSD' })}>
+              <select id="apyx-adv-tok" value={advDraft.token} onChange={e => updateAdvDraft({ token: e.target.value as VaultApproveTokenSymbol })}>
                 <option value="USDC">USDC</option>
                 <option value="apxUSD">apxUSD</option>
+                {!isKnownV2Vault ? <option value="apyUSD">apyUSD</option> : null}
               </select>
             </div>
-            <div className="apyx-field"><label htmlFor="apyx-adv-amt">授权数量（当前额度 {formatRawToken(allowance(advDraft.token), advDraft.token === 'USDC' ? 6 : 18, 18)} {advDraft.token}）</label><input id="apyx-adv-amt" type="text" value={advDraft.approveAmount} onChange={e => updateAdvDraft({ approveAmount: e.target.value })} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-adv-amt">授权数量（当前额度 {formatRawToken(allowance(advDraft.token, advSpenderKey), advDraft.token === 'USDC' ? 6 : 18, 18)} {advDraft.token}）</label><input id="apyx-adv-amt" type="text" value={advDraft.approveAmount} onChange={e => updateAdvDraft({ approveAmount: e.target.value })} /></div>
           </> : null}
 
           <CommonAdvOwnerActionFields
@@ -1314,8 +1452,10 @@ export function ApyxVaultOwnerPanel({
                     {busy === 'load-guard' ? '读取中…' : '从独立节点载入链上护栏'}
                   </button>
                 ) : null}
-                {v?.maxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => updateAdvGuard(guardDraftFromVaultState(v))}>载入服务端快照护栏</button> : null}
-                <button type="button" className="button secondary" onClick={() => updateAdvGuard(DEFAULT_VAULT_GUARD_DRAFT)}>使用默认护栏</button>
+                {v?.maxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => replaceAdvGuard(guardDraftFromVaultState(v))}>载入服务端快照护栏</button> : null}
+                <button type="button" className="button secondary" onClick={() => replaceAdvGuard(isV3Vault ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT)}>
+                  {isV3Vault ? '使用 v3 默认护栏' : '使用默认护栏'}
+                </button>
               </div>
             </div>
             <div className="apyx-form-grid">
@@ -1329,6 +1469,18 @@ export function ApyxVaultOwnerPanel({
                   <span>允许金库挂退出卖单</span>
                 </label>
               </div>
+              {(isV3Vault || advDraft.guard.vaultVersion === 3) ? <>
+                <div className="apyx-field"><label htmlFor="apyx-ag-secbuy">apyUSD 最高买价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secbuy" type="text" value={advDraft.guard.secondaryMaxBuyPrice ?? '1.20'} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMaxBuyPrice: e.target.value })} /></div>
+                <div className="apyx-field"><label htmlFor="apyx-ag-secsell">apyUSD 最低卖价（USD，禁用须买卖均填 0）</label><input id="apyx-ag-secsell" type="text" value={advDraft.guard.secondaryMinSellPrice ?? '1.22'} onChange={e => updateAdvGuard({ vaultVersion: 3, secondaryMinSellPrice: e.target.value })} /></div>
+                <div className="apyx-field"><label htmlFor="apyx-ag-fee">Kyber 最高协议费（units/100k，100=0.10%）</label><input id="apyx-ag-fee" type="text" value={advDraft.guard.maxProtocolFeeUnits ?? '100'} onChange={e => updateAdvGuard({ vaultVersion: 3, maxProtocolFeeUnits: e.target.value })} /></div>
+                <div className="apyx-field">
+                  <label>apyUSD 卖单开关</label>
+                  <label className="apyx-check">
+                    <input type="checkbox" checked={Boolean(advDraft.guard.allowSecondarySellOrders)} onChange={e => updateAdvGuard({ vaultVersion: 3, allowSecondarySellOrders: e.target.checked })} />
+                    <span>允许金库挂 apyUSD 退出卖单</span>
+                  </label>
+                </div>
+              </> : null}
             </div>
           </div>
         ) : null}

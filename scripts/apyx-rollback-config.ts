@@ -27,7 +27,9 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { APYX_ALERT_V0206_ONLY_KEYS } from '../src/apyx/alerts.ts';
-import { APYX_WALLET_FILE } from '../src/apyx/contracts.ts';
+import { APYX_EXEC_DB_FILE, APYX_WALLET_FILE } from '../src/apyx/contracts.ts';
+import { APYX_EXEC_V0210_ONLY_KEYS } from '../src/apyx/exec-types.ts';
+import { KYBER_FILL_SCAN_CURSOR_KEY } from '../src/apyx/kyber-engine.ts';
 import {
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
@@ -73,6 +75,7 @@ export interface ApyxRollbackConfigResult {
   backupDir: string | null;
   flashLoop: RollbackDbOutcome;
   alerts: RollbackDbOutcome;
+  exec?: RollbackDbOutcome;
   execWallet: RollbackWalletOutcome;
   flashLoopWallet: RollbackWalletOutcome;
 }
@@ -80,9 +83,10 @@ export interface ApyxRollbackConfigResult {
 interface DbPlan {
   outcome: RollbackDbOutcome;
   baseName: string;
-  tableName: 'fl_config' | 'apyx_alert_config';
+  tableName: 'fl_config' | 'apyx_alert_config' | 'apyx_exec_config';
   columnName: 'config_json' | 'json';
   nextObj: Record<string, unknown> | null;
+  deleteMetaKeys?: readonly string[];
 }
 
 interface WalletPlan {
@@ -318,6 +322,110 @@ function planAlertsDb(dataDir: string, allowActiveShm: boolean): DbPlan {
   };
 }
 
+function planExecDb(dataDir: string, allowActiveShm: boolean): DbPlan {
+  const dbPath = join(dataDir, APYX_EXEC_DB_FILE);
+  const outcome: RollbackDbOutcome = {
+    dbPath,
+    found: existsSync(dbPath),
+    hasConfigRow: false,
+    changed: false,
+    strippedKeys: [],
+    normalizedFields: [],
+    backupFiles: [],
+  };
+  if (!outcome.found) {
+    return { outcome, baseName: APYX_EXEC_DB_FILE, tableName: 'apyx_exec_config', columnName: 'config_json', nextObj: null };
+  }
+  ensureSafeForOfflineEdit(dbPath, allowActiveShm);
+
+  let hasScanCursor = false;
+  const activeV0213Blockers: string[] = [];
+  const parsedObj = inspectSqliteSafely(dbPath, APYX_EXEC_DB_FILE, ro => {
+    // P1-8：存在未结清的实盘 Kyber 挂单、待终局成交、碎单缓冲或 Kyber/apyUSD 活跃持仓/挂单时拒绝静默降级，避免回退旧版后孤儿化
+    if (hasTable(ro, 'apyx_kyber_orders')) {
+      const c = ro.prepare(
+        `SELECT COUNT(*) AS cnt FROM apyx_kyber_orders WHERE mode = 'live' AND status IN ('prepared','open','partial','canceling','unknown','attention')`,
+      ).get() as { cnt?: number } | undefined;
+      if ((c?.cnt ?? 0) > 0) activeV0213Blockers.push(`${c!.cnt} 笔未结清实盘 KyberSwap 挂单`);
+    }
+    if (hasTable(ro, 'apyx_kyber_fill_events')) {
+      const c = ro.prepare(
+        `SELECT COUNT(*) AS cnt FROM apyx_kyber_fill_events WHERE state IN ('provisional_hedging','provisional_hedged')`,
+      ).get() as { cnt?: number } | undefined;
+      if ((c?.cnt ?? 0) > 0) activeV0213Blockers.push(`${c!.cnt} 笔待终局 Kyber 成交事件`);
+    }
+    if (hasTable(ro, 'apyx_kyber_dust_buffer')) {
+      const c = ro.prepare(
+        `SELECT COUNT(*) AS cnt FROM apyx_kyber_dust_buffer WHERE accumulated_usdc_raw != '0' OR accumulated_qty_raw != '0'`,
+      ).get() as { cnt?: number } | undefined;
+      if ((c?.cnt ?? 0) > 0) activeV0213Blockers.push(`${c!.cnt} 条非零 Kyber 碎单缓冲余额`);
+    }
+    if (hasTable(ro, 'apyx_positions')) {
+      const cols = ro.prepare('PRAGMA table_info(apyx_positions)').all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map(c => c.name));
+      if (colNames.has('venue') || colNames.has('base_asset')) {
+        const conds: string[] = [];
+        if (colNames.has('venue')) conds.push(`venue = 'kyber'`);
+        if (colNames.has('base_asset')) conds.push(`base_asset = 'apyUSD'`);
+        const c = ro.prepare(
+          `SELECT COUNT(*) AS cnt FROM apyx_positions WHERE status != 'closed' AND (${conds.join(' OR ')})`,
+        ).get() as { cnt?: number } | undefined;
+        if ((c?.cnt ?? 0) > 0) activeV0213Blockers.push(`${c!.cnt} 笔未平仓 Kyber/apyUSD 持仓`);
+      }
+    }
+    if (hasTable(ro, 'apyx_cow_orders')) {
+      const cols = ro.prepare('PRAGMA table_info(apyx_cow_orders)').all() as Array<{ name: string }>;
+      if (cols.some(c => c.name === 'base_asset')) {
+        const c = ro.prepare(
+          `SELECT COUNT(*) AS cnt FROM apyx_cow_orders WHERE mode = 'live' AND base_asset = 'apyUSD' AND status IN ('prepared','open','canceling','unknown','attention')`,
+        ).get() as { cnt?: number } | undefined;
+        if ((c?.cnt ?? 0) > 0) activeV0213Blockers.push(`${c!.cnt} 笔未结清实盘 apyUSD CoW 挂单`);
+      }
+    }
+    if (hasTable(ro, 'apyx_exec_meta')) {
+      const m = ro.prepare('SELECT value FROM apyx_exec_meta WHERE key = ?').get(KYBER_FILL_SCAN_CURSOR_KEY) as { value?: string } | undefined;
+      if (m?.value !== undefined) hasScanCursor = true;
+    }
+    if (!hasTable(ro, 'apyx_exec_config')) return null;
+    const row = ro.prepare('SELECT config_json FROM apyx_exec_config WHERE id = 1').get() as { config_json?: string } | undefined;
+    if (!row?.config_json) return null;
+    outcome.hasConfigRow = true;
+    const parsed: unknown = JSON.parse(row.config_json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`${APYX_EXEC_DB_FILE} 中 apyx_exec_config.config_json 不是合法 JSON 对象`);
+    }
+    return { ...(parsed as Record<string, unknown>) };
+  });
+  if (activeV0213Blockers.length > 0) {
+    throw new Error(
+      `拒绝回滚 ${APYX_EXEC_DB_FILE}：检测到尚未结清的 v0.213.0 资产/订单（${activeV0213Blockers.join('、')}），请先在当前版本硬撤/平清后再降级`,
+    );
+  }
+
+  const deleteMetaKeys: string[] = [];
+  if (hasScanCursor) {
+    deleteMetaKeys.push(KYBER_FILL_SCAN_CURSOR_KEY);
+    outcome.normalizedFields.push(`meta:${KYBER_FILL_SCAN_CURSOR_KEY}->deleted`);
+  }
+  if (parsedObj) {
+    for (const key of APYX_EXEC_V0210_ONLY_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(parsedObj, key)) {
+        delete parsedObj[key];
+        outcome.strippedKeys.push(key);
+      }
+    }
+  }
+  outcome.changed = outcome.strippedKeys.length > 0 || deleteMetaKeys.length > 0;
+  return {
+    outcome,
+    baseName: APYX_EXEC_DB_FILE,
+    tableName: 'apyx_exec_config',
+    columnName: 'config_json',
+    nextObj: outcome.strippedKeys.length > 0 ? parsedObj : null,
+    deleteMetaKeys,
+  };
+}
+
 function readWalletJsonObject(filePath: string, baseName: string): Record<string, unknown> {
   let raw: string;
   try {
@@ -420,14 +528,20 @@ function planFlashLoopWallet(dataDir: string): WalletPlan {
 }
 
 function applyDbPlan(plan: DbPlan, backupDir: string, stamp: string): void {
-  if (!plan.outcome.changed || !plan.nextObj) return;
+  if (!plan.outcome.changed || (!plan.nextObj && (!plan.deleteMetaKeys || plan.deleteMetaKeys.length === 0))) return;
   plan.outcome.backupFiles = backupSqliteFiles(plan.outcome.dbPath, plan.baseName, backupDir, stamp);
   const rw = new DatabaseSync(plan.outcome.dbPath);
   try {
     rw.exec('PRAGMA busy_timeout=5000;');
     rw.exec('BEGIN IMMEDIATE');
     try {
-      rw.prepare(`UPDATE ${plan.tableName} SET ${plan.columnName} = ? WHERE id = 1`).run(JSON.stringify(plan.nextObj));
+      if (plan.nextObj) {
+        rw.prepare(`UPDATE ${plan.tableName} SET ${plan.columnName} = ? WHERE id = 1`).run(JSON.stringify(plan.nextObj));
+      }
+      if (plan.deleteMetaKeys && plan.deleteMetaKeys.length > 0) {
+        const del = rw.prepare('DELETE FROM apyx_exec_meta WHERE key = ?');
+        for (const k of plan.deleteMetaKeys) del.run(k);
+      }
       rw.exec('COMMIT');
     } catch (error) {
       try { rw.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -458,6 +572,7 @@ export function rollbackApyxConfigToV0205(options: ApyxRollbackConfigOptions): A
   // Phase 1：对全部 SQLite 与热钱包 JSON 统一只读预检，任一不满足条件即刻报错退出，防止半回滚
   const flashLoopPlan = planFlashLoopDb(dataDir, allowActiveShm);
   const alertsPlan = planAlertsDb(dataDir, allowActiveShm);
+  const execPlan = planExecDb(dataDir, allowActiveShm);
   const execWalletPlan = planExecWallet(dataDir);
   const flashLoopWalletPlan = planFlashLoopWallet(dataDir);
 
@@ -465,12 +580,14 @@ export function rollbackApyxConfigToV0205(options: ApyxRollbackConfigOptions): A
   if (!dryRun) {
     applyDbPlan(flashLoopPlan, backupDir, stamp);
     applyDbPlan(alertsPlan, backupDir, stamp);
+    applyDbPlan(execPlan, backupDir, stamp);
     applyWalletPlan(execWalletPlan, backupDir, stamp);
     applyWalletPlan(flashLoopWalletPlan, backupDir, stamp);
   }
 
   const anyBackedUp = flashLoopPlan.outcome.backupFiles.length > 0
     || alertsPlan.outcome.backupFiles.length > 0
+    || execPlan.outcome.backupFiles.length > 0
     || execWalletPlan.outcome.backupFiles.length > 0
     || flashLoopWalletPlan.outcome.backupFiles.length > 0;
 
@@ -480,6 +597,7 @@ export function rollbackApyxConfigToV0205(options: ApyxRollbackConfigOptions): A
     backupDir: anyBackedUp ? backupDir : null,
     flashLoop: flashLoopPlan.outcome,
     alerts: alertsPlan.outcome,
+    exec: execPlan.outcome,
     execWallet: execWalletPlan.outcome,
     flashLoopWallet: flashLoopWalletPlan.outcome,
   };
@@ -521,7 +639,7 @@ function main(): void {
   const modeTag = res.dryRun ? '[dry-run] ' : '';
   const describeDb = (name: string, o: RollbackDbOutcome): string => {
     if (!o.found) return `${modeTag}${name}: 未找到 ${o.dbPath}，跳过`;
-    if (!o.hasConfigRow) return `${modeTag}${name}: 无配置记录，跳过`;
+    if (!o.hasConfigRow && !o.changed) return `${modeTag}${name}: 无配置记录，跳过`;
     if (!o.changed) return `${modeTag}${name}: 已兼容 v0.205.0（无需改动）`;
     const parts: string[] = [];
     if (o.strippedKeys.length > 0) parts.push(`剥离字段 ${o.strippedKeys.length} 项 (${o.strippedKeys.join(', ')})`);
@@ -540,6 +658,7 @@ function main(): void {
   };
   process.stdout.write(`${describeDb(FLASH_LOOP_DB_FILE, res.flashLoop)}\n`);
   process.stdout.write(`${describeDb(APYX_DB_FILE, res.alerts)}\n`);
+  if (res.exec) process.stdout.write(`${describeDb(APYX_EXEC_DB_FILE, res.exec)}\n`);
   process.stdout.write(`${describeWallet(APYX_WALLET_FILE, res.execWallet)}\n`);
   process.stdout.write(`${describeWallet(FLASH_LOOP_WALLET_FILE, res.flashLoopWallet)}\n`);
 }

@@ -505,6 +505,7 @@ export function CommonAdvOwnerActionFields(p: {
         {isCow ? <div className="apyx-preset-row">
           <button type="button" className="apyx-seg-btn" onClick={() => p.onChange({ tokenAddress: APYX_CONTRACTS.usdc })}>USDC</button>
           <button type="button" className="apyx-seg-btn" onClick={() => p.onChange({ tokenAddress: APYX_CONTRACTS.apxUsd })}>apxUSD</button>
+          <button type="button" className="apyx-seg-btn" onClick={() => p.onChange({ tokenAddress: APYX_CONTRACTS.apyUsd })}>apyUSD</button>
         </div> : null}
       </div>
       <div className="apyx-field"><label htmlFor={isCow ? 'apyx-adv-to' : undefined}>{isCow ? '接收地址' : '接收地址 to'}</label><input id={isCow ? 'apyx-adv-to' : undefined} type="text" value={p.to} onChange={e => p.onChange({ to: e.target.value })} /></div>

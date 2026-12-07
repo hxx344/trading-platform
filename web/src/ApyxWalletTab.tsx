@@ -637,14 +637,19 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
               <div>
                 <dt>代码指纹 / EIP-712 域</dt>
                 <dd className="apyx-mono">
-                  {shortHex(w.expectedCodeHash, 10, 6)}
+                  {shortHex(w.expectedCodeHash, 10, 6)}{' '}
+                  <span className={`apyx-pill ${v?.vaultVersion === 3 ? 'ok' : 'muted'}`}>{v?.vaultVersion === 3 ? 'v3 双通道' : 'v2 CoW'}</span>
                   <small className="apyx-cell-sub">{w.domainName ?? '—'} v{w.domainVersion ?? '—'}</small>
                 </dd>
               </div>
               <div><dt>USDC 余额</dt><dd className="num">{oc ? `${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC` : '读取中…'}</dd></div>
-              <div><dt>apxUSD 余额</dt><dd className="num">{oc ? `${formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, 2)} apxUSD` : '—'}</dd></div>
+              <div><dt>apxUSD / apyUSD 余额</dt><dd className="num">{oc ? `${formatRawToken(oc.apxBalanceRaw, APYX_DECIMALS.apxUsd, 2)} / ${formatRawToken(oc.apyBalanceRaw ?? '0', APYX_DECIMALS.apyUsd, 2)}` : '—'}</dd></div>
               <div><dt>USDC 授权给 CoW</dt><dd className="num">{oc ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC` : '—'}</dd></div>
-              <div><dt>apxUSD 授权给 CoW</dt><dd className="num">{oc ? `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, 2)} apxUSD` : '—'}</dd></div>
+              <div><dt>apxUSD / apyUSD 授权给 CoW</dt><dd className="num">{oc ? `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, 2)} / ${formatRawToken(oc.apyAllowanceRaw ?? '0', APYX_DECIMALS.apyUsd, 2)}` : '—'}</dd></div>
+              {v?.vaultVersion === 3 ? <>
+                <div><dt>USDC 授权给 Kyber DSLO</dt><dd className="num">{oc ? `${formatRawToken(oc.kyberUsdcAllowanceRaw ?? '0', APYX_DECIMALS.usdc, 2)} USDC` : '—'}</dd></div>
+                <div><dt>Kyber DSLO protocolNonce</dt><dd className="apyx-mono">{v.protocolNonce ?? '0'}</dd></div>
+              </> : null}
               <div><dt>Operator Gas 余额</dt><dd className="num">{oc ? `${formatRawToken(oc.ethWei, 18, 5)} ETH` : '读取中…'}</dd></div>
               <div><dt>主网 RPC 节点 / Nonce</dt><dd className="apyx-mono">{w.rpcHost}{oc ? ` · #${oc.nonce}` : ''}</dd></div>
             </dl>
@@ -660,6 +665,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                   <div><dt>静态最低卖价</dt><dd className="num">{v?.minSellPriceRaw ? `$${format1e8(v.minSellPriceRaw, 4)}` : '—'}</dd></div>
                   <div><dt>卖单开关</dt><dd className="num">{v?.allowSellOrders ? '允许平仓卖单' : '默认禁卖单'}</dd></div>
                   <div><dt>订单最长有效期</dt><dd className="num">{v?.maxOrderDuration ?? '—'}s</dd></div>
+                  {v?.vaultVersion === 3 ? <>
+                    <div><dt>apyUSD 最高买价</dt><dd className="num">{v.secondaryMaxBuyPriceRaw && v.secondaryMaxBuyPriceRaw !== '0' ? `$${format1e8(v.secondaryMaxBuyPriceRaw, 4)}` : '未启用'}</dd></div>
+                    <div><dt>apyUSD 最低卖价</dt><dd className="num">{v.secondaryMinSellPriceRaw && v.secondaryMinSellPriceRaw !== '0' ? `$${format1e8(v.secondaryMinSellPriceRaw, 4)}` : '未启用'}</dd></div>
+                    <div><dt>apyUSD 卖单开关</dt><dd className="num">{v.allowSecondarySellOrders ? '允许卖单' : '禁止卖单'}</dd></div>
+                    <div><dt>Kyber 最高协议费</dt><dd className="num">{v.maxProtocolFeeUnits !== null && v.maxProtocolFeeUnits !== undefined ? `${(v.maxProtocolFeeUnits / 1000).toFixed(2)}%` : '—'}</dd></div>
+                  </> : null}
                 </dl>
                 <div className="apyx-field">
                   <label htmlFor="apyx-rpc-change">更换主网 RPC（留空提交则恢复公共默认节点）</label>
@@ -803,7 +814,15 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
                     <small className="apyx-cell-sub">{fmtDateTime(tx.createdAt)}</small>
                   </td>
                   <td>{VAULT_TX_KIND_LABELS[tx.kind] ?? tx.kind}</td>
-                  <td className="num">{tx.kind === 'invalidate_orders' ? `${tx.orderUids.length} 笔` : tx.kind === 'bump_epoch' ? '全部旧代次' : '整座金库'}</td>
+                  <td className="num">
+                    {tx.kind === 'invalidate_orders' || tx.kind === 'cancel_kyber_orders'
+                      ? `${tx.orderUids.length} 笔`
+                      : tx.kind === 'bump_epoch'
+                        ? '全部旧代次'
+                        : tx.kind === 'advance_kyber_nonce'
+                          ? '全部 Kyber 挂单'
+                          : '整座金库'}
+                  </td>
                   <td className="num">{tx.nonce}</td>
                   <td><span className={`apyx-pill ${TX_STATUS_TONES[tx.status]}`}>{TX_STATUS_LABELS[tx.status] ?? tx.status}</span></td>
                   <td className="num">

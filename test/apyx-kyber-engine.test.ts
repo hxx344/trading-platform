@@ -1,0 +1,1275 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { AbiCoder, Wallet } from 'ethers';
+import { rollbackApyxConfigToV0205 } from '../scripts/apyx-rollback-config.ts';
+import type { Hex } from '../src/mev/codec.ts';
+import type { RpcClient } from '../src/mev/rpc.ts';
+import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../src/contracts.ts';
+import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
+import { DEFAULT_APYX_ALERT_CONFIG } from '../src/apyx/alerts.ts';
+import {
+  APYX_CONTRACTS,
+  APYX_EXEC_DB_FILE,
+  APYX_HEDGE_SYMBOL,
+  COW_CONTRACTS,
+  KYBER_DSLO_CONTRACTS,
+  KYBER_DSLO_DEFAULT_FEE_UNITS,
+  KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
+} from '../src/apyx/contracts.ts';
+import {
+  APYX_EXEC_V0210_ONLY_KEYS,
+  computeApyFullNavUsd,
+  DEFAULT_APYX_EXEC_CONFIG,
+  hedgeAccountKey,
+  type ApyxExecConfig,
+  type ConservativeAnchorResult,
+} from '../src/apyx/exec-types.ts';
+import { ApyxExecStore } from '../src/apyx/exec-store.ts';
+import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
+import { ApyxStrcHedger, type ApyxStrcRulesView } from '../src/apyx/hedger.ts';
+import { createKyberClient, KyberApiError, type KyberClient } from '../src/apyx/kyber-client.ts';
+import {
+  computeKyberOrderDigest,
+  encodeKyberLinearGetters,
+  encodeKyberNonceCall,
+  encodeKyberRemainingRawCall,
+  encodeKyberStandardPredicate,
+  KYBER_FEE_COLLECTED_TOPIC,
+  KYBER_ORDER_FILLED_TOPIC,
+  packKyberFeeConfig,
+  type KyberDsloOrder,
+  type RawRpcLogLike,
+} from '../src/apyx/kyber-eip712.ts';
+import {
+  ApyxKyberChannel,
+  computeKyberCommittedUsdc,
+  KYBER_FILL_SCAN_CURSOR_KEY,
+  splitTierAmounts,
+  type KyberEngineHost,
+} from '../src/apyx/kyber-engine.ts';
+import type { ApyxSnapshotView } from '../src/apyx/model.ts';
+import { ZERO_ADDRESS } from '../src/apyx/vault-codec.ts';
+import type { ApyxOnchainVaultState, ApyxOnchainWalletState, VaultOperatorTxAction } from '../src/apyx/wallet.ts';
+
+const abiCoder = AbiCoder.defaultAbiCoder();
+const HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
+const OP_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
+const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+const OWNER_ADDR = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const VAULT_ADDR = '0x5555555555555555555555555555555555555555';
+const TAKER_ADDR = '0x9999999999999999999999999999999999999999';
+const CODE_HASH = '0x' + 'cc'.repeat(32);
+
+const BINANCE_BINDING: AccountBinding = {
+  venue: 'binance',
+  environment: 'mainnet',
+  accountId: '99887766',
+  accountMode: 'standard',
+  credentialVersion: 1,
+};
+
+const STRC_RULES: ApyxStrcRulesView = {
+  symbol: APYX_HEDGE_SYMBOL,
+  tickSize: '0.01',
+  qtyStep: '0.1',
+  minQty: '0.1',
+  maxQty: '100000',
+  maxMarketQty: '100000',
+  minNotional: '5',
+  fetchedAt: 1_800_000_000_000,
+};
+
+function blockHashFor(num: number, salt = 0): Hex {
+  const body = (BigInt(salt) * 1_000_000_000n + BigInt(num)).toString(16).padStart(64, '0');
+  return `0x${body}` as Hex;
+}
+
+function makeFakeBinance(): {
+  connector: VenueConnector;
+  orders: OrderRequest[];
+  netShortQty: () => number;
+} {
+  const orders: OrderRequest[] = [];
+  let shortQty = 0;
+  const nowMs = 1_800_000_000_000;
+  const connector: VenueConnector = {
+    venue: 'binance',
+    capabilities: {
+      transport: 'live',
+      clientOrderId: true,
+      queryByClientOrderId: true,
+      cancelByClientOrderId: true,
+      maxClientOrderIdLength: 36,
+      requestValidityMs: 10_000,
+    },
+    async instrument(symbol: string): Promise<Instrument> {
+      return {
+        venue: 'binance',
+        symbol,
+        kind: 'linear-perpetual',
+        settleAsset: 'USDT',
+        contractSize: '1',
+        tickSize: '0.01',
+        quantityStep: '0.1',
+        minQuantity: '0.1',
+        maxQuantity: '10000',
+        maxMarketQuantity: '5000',
+        minNotional: '5',
+        catalogVersion: 'test-1',
+        assetClass: 'equity',
+      };
+    },
+    async quote(symbol: string): Promise<Quote> {
+      return {
+        venue: 'binance',
+        symbol,
+        bid: '99.95',
+        ask: '100.05',
+        sourceTime: nowMs,
+        receivedAt: nowMs,
+        connectionGeneration: 1,
+        sequence: 1,
+        complete: true,
+      };
+    },
+    async account(_binding: AccountBinding, symbols: readonly string[]): Promise<AccountSnapshot> {
+      const positions: AccountSnapshot['positions'] = [];
+      const positionModes: AccountSnapshot['positionModes'] = {};
+      for (const sym of symbols) {
+        positionModes[sym] = 'one-way';
+        if (shortQty > 0) positions.push({ symbol: sym, side: 'short', quantity: shortQty.toFixed(1) });
+      }
+      return {
+        venue: 'binance',
+        accountId: BINANCE_BINDING.accountId,
+        positionModes,
+        positions,
+        openOrders: [],
+        receivedAt: nowMs,
+      };
+    },
+    async place(_binding: AccountBinding, req: OrderRequest, options: { beforeSend: () => void }): Promise<OrderReport> {
+      options.beforeSend();
+      orders.push(req);
+      const qty = Number(req.quantity);
+      if (req.side === 'sell') shortQty = Math.round((shortQty + qty) * 10) / 10;
+      else shortQty = Math.max(0, Math.round((shortQty - qty) * 10) / 10);
+      return {
+        clientOrderId: req.clientOrderId,
+        remoteId: `ord-${orders.length}`,
+        symbol: req.symbol,
+        side: req.side,
+        quantity: req.quantity,
+        filledQuantity: req.quantity,
+        averagePrice: req.side === 'sell' ? '99.95' : '100.05',
+        status: 'filled',
+        terminal: true,
+        updatedAt: nowMs,
+      };
+    },
+    async query(): Promise<OrderReport | null> { return null; },
+    async cancel(): Promise<void> { /* noop */ },
+  } as unknown as VenueConnector;
+  return { connector, orders, netShortQty: () => shortQty };
+}
+
+function makeFakeKyberClient(protocolNonce = 0n): {
+  client: KyberClient;
+  posted: Array<{ order: KyberDsloOrder; orderHash: Hex }>;
+} {
+  const posted: Array<{ order: KyberDsloOrder; orderHash: Hex }> = [];
+  let saltSeq = 1000n;
+  const client: KyberClient = {
+    async requestSignMessage(req) {
+      const makingAmount = BigInt(req.makingAmount);
+      const takingAmount = BigInt(req.takingAmount);
+      const getters = encodeKyberLinearGetters(makingAmount, takingAmount);
+      const order: KyberDsloOrder = {
+        salt: saltSeq++,
+        makerAsset: req.makerAsset.toLowerCase(),
+        takerAsset: req.takerAsset.toLowerCase(),
+        maker: req.maker.toLowerCase(),
+        receiver: req.maker.toLowerCase(),
+        allowedSender: ZERO_ADDRESS,
+        makingAmount,
+        takingAmount,
+        feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, KYBER_DSLO_DEFAULT_FEE_UNITS, false),
+        makerAssetData: '0x',
+        takerAssetData: '0x',
+        getMakerAmount: getters.getMakerAmount,
+        getTakerAmount: getters.getTakerAmount,
+        predicate: encodeKyberStandardPredicate(req.maker.toLowerCase(), protocolNonce, req.expiredAt),
+        interaction: '0x',
+      };
+      return {
+        order,
+        orderHash: computeKyberOrderDigest(order),
+        rawMessage: {},
+      };
+    },
+    async postOrder(req, expectedOrderHash) {
+      posted.push({
+        order: {
+          salt: BigInt(req.salt),
+          makerAsset: req.makerAsset.toLowerCase(),
+          takerAsset: req.takerAsset.toLowerCase(),
+          maker: req.maker.toLowerCase(),
+          receiver: req.receiver.toLowerCase(),
+          allowedSender: ZERO_ADDRESS,
+          makingAmount: BigInt(req.makingAmount),
+          takingAmount: BigInt(req.takingAmount),
+          feeConfig: BigInt(req.feeConfig),
+          makerAssetData: req.makerAssetData as Hex,
+          takerAssetData: req.takerAssetData as Hex,
+          getMakerAmount: req.getMakerAmount as Hex,
+          getTakerAmount: req.getTakerAmount as Hex,
+          predicate: req.predicate as Hex,
+          interaction: req.interaction as Hex,
+        },
+        orderHash: expectedOrderHash,
+      });
+      return { id: `kyb-id-${posted.length}`, orderHash: expectedOrderHash };
+    },
+    async listAccountOrders() {
+      return [];
+    },
+  };
+  return { client, posted };
+}
+
+function makeVaultState(version: 2 | 3, protocolNonce = '0'): ApyxOnchainVaultState {
+  return {
+    vaultAddress: VAULT_ADDR,
+    expectedCodeHash: CODE_HASH,
+    codeHashActual: CODE_HASH,
+    codeVerified: true,
+    codeHashMismatch: false,
+    codeMissing: false,
+    stateReadUnauthorized: false,
+    owner: OWNER_ADDR,
+    pendingOwner: ZERO_ADDRESS,
+    operator: OP_ADDR,
+    operatorMatches: true,
+    ownerSeparationOk: true,
+    paused: false,
+    orderEpoch: '1',
+    settlement: COW_CONTRACTS.settlement.toLowerCase(),
+    vaultRelayer: COW_CONTRACTS.vaultRelayer.toLowerCase(),
+    quoteToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    baseToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    protocolMatches: true,
+    pairMatches: true,
+    domainMatches: true,
+    maxBuyPriceRaw: '100000000',
+    minSellPriceRaw: '90000000',
+    maxOrderDuration: 900,
+    allowSellOrders: true,
+    vaultEthWei: '1000000000000000000',
+    vaultVersion: version,
+    limitOrderProtocol: version === 3 ? KYBER_DSLO_CONTRACTS.protocol.toLowerCase() : ZERO_ADDRESS,
+    limitOrderDomainSeparator: version === 3 ? KYBER_DSLO_DOMAIN_SEPARATOR_HEX : null,
+    protocolFeeRecipient: version === 3 ? KYBER_DSLO_CONTRACTS.feeRecipient.toLowerCase() : ZERO_ADDRESS,
+    maxProtocolFeeUnits: version === 3 ? 100 : 0,
+    secondaryBaseToken: version === 3 ? APYX_CONTRACTS.apyUsd.toLowerCase() : ZERO_ADDRESS,
+    secondaryBaseDecimals: version === 3 ? 18 : 0,
+    secondaryMaxBuyPriceRaw: version === 3 ? '125000000' : '0',
+    secondaryMinSellPriceRaw: version === 3 ? '95000000' : '0',
+    allowSecondarySellOrders: version === 3,
+    protocolNonce: version === 3 ? protocolNonce : '0',
+    kyberProtocolMatches: version === 3,
+    secondaryBaseMatches: version === 3,
+    checkedAt: 1_800_000_000_000,
+    error: null,
+  };
+}
+
+function makeWalletState(): ApyxOnchainWalletState {
+  return {
+    address: VAULT_ADDR,
+    chainId: 1,
+    blockNumber: 20_000_100,
+    blockTimestamp: 1_800_000_000_000,
+    nonce: 5,
+    ethWei: '1000000000000000000',
+    usdcBalanceRaw: (200_000n * 1_000_000n).toString(),
+    apxBalanceRaw: '0',
+    apyBalanceRaw: '0',
+    usdcAllowanceRaw: (100_000n * 1_000_000n).toString(),
+    apxAllowanceRaw: '0',
+    apyAllowanceRaw: '0',
+    kyberUsdcAllowanceRaw: (100_000n * 1_000_000n).toString(),
+    kyberApxAllowanceRaw: '0',
+    kyberApyAllowanceRaw: '0',
+    checkedAt: 1_800_000_000_000,
+  };
+}
+
+function makeMockSnap(apyVaultRate = 1.08): ApyxSnapshotView {
+  return {
+    protocol: {
+      apyVaultRate,
+      apxTotalSupply: 50_000_000,
+      apyTotalSupply: 10_000_000,
+      cappedCr: 0.99,
+      cappedCrUpdatedAt: 1_800_000_000_000,
+      strcOracleUsd: 100,
+      strcOracleUpdatedAt: 1_800_000_000_000,
+    },
+  } as unknown as ApyxSnapshotView;
+}
+
+function makeOrderFilledLog(opts: {
+  orderHash: Hex;
+  remainingRawAfter: bigint;
+  makingAmount: bigint;
+  takingAmount: bigint;
+  txHash: Hex;
+  logIndex: number;
+  blockNumber: number;
+  blockHash: Hex;
+}): RawRpcLogLike {
+  return {
+    address: KYBER_DSLO_CONTRACTS.protocol,
+    topics: [
+      KYBER_ORDER_FILLED_TOPIC,
+      `0x000000000000000000000000${TAKER_ADDR.slice(2)}`,
+      opts.orderHash,
+    ],
+    data: abiCoder.encode(
+      ['uint256', 'uint256', 'uint256'],
+      [opts.remainingRawAfter, opts.makingAmount, opts.takingAmount],
+    ),
+    transactionHash: opts.txHash,
+    logIndex: `0x${opts.logIndex.toString(16)}`,
+    blockNumber: `0x${opts.blockNumber.toString(16)}`,
+    blockHash: opts.blockHash,
+  };
+}
+
+function makeFeeLog(opts: {
+  amount: bigint;
+  txHash: Hex;
+  logIndex: number;
+  blockNumber: number;
+  blockHash: Hex;
+}): RawRpcLogLike {
+  return {
+    address: KYBER_DSLO_CONTRACTS.protocol,
+    topics: [
+      KYBER_FEE_COLLECTED_TOPIC,
+      `0x000000000000000000000000${KYBER_DSLO_CONTRACTS.feeRecipient.slice(2)}`,
+      `0x000000000000000000000000${APYX_CONTRACTS.usdc.toLowerCase().slice(2)}`,
+    ],
+    data: abiCoder.encode(['uint256'], [opts.amount]),
+    transactionHash: opts.txHash,
+    logIndex: `0x${opts.logIndex.toString(16)}`,
+    blockNumber: `0x${opts.blockNumber.toString(16)}`,
+    blockHash: opts.blockHash,
+  };
+}
+
+test('createKyberClient：可注入 fetchImpl 完成 sign-message / postOrder / listAccountOrders 与异常分类', async () => {
+  const getters = encodeKyberLinearGetters(1_000_000_000n, 1_100_000_000_000_000_000_000n);
+  const pred = encodeKyberStandardPredicate(VAULT_ADDR, 0n, 1_800_000_180);
+  const orderObj: KyberDsloOrder = {
+    salt: 777n,
+    makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+    takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    maker: VAULT_ADDR,
+    receiver: VAULT_ADDR,
+    allowedSender: ZERO_ADDRESS,
+    makingAmount: 1_000_000_000n,
+    takingAmount: 1_100_000_000_000_000_000_000n,
+    feeConfig: packKyberFeeConfig(),
+    makerAssetData: '0x',
+    takerAssetData: '0x',
+    getMakerAmount: getters.getMakerAmount,
+    getTakerAmount: getters.getTakerAmount,
+    predicate: pred,
+    interaction: '0x',
+  };
+  const expectedHash = computeKyberOrderDigest(orderObj);
+
+  let mode: 'ok' | 'mismatch' | '429' | '500' = 'ok';
+  const client = createKyberClient({
+    baseUrl: 'https://mock.kyber.local',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (mode === '429') return new Response(JSON.stringify({ message: 'rate limit' }), { status: 429 });
+      if (mode === '500') return new Response(JSON.stringify({ message: 'internal' }), { status: 500 });
+      if (u.endsWith('/write/api/v1/orders/sign-message')) {
+        return new Response(JSON.stringify({
+          data: {
+            message: {
+              salt: orderObj.salt.toString(),
+              makerAsset: orderObj.makerAsset,
+              takerAsset: orderObj.takerAsset,
+              maker: orderObj.maker,
+              receiver: orderObj.receiver,
+              allowedSender: orderObj.allowedSender,
+              makingAmount: orderObj.makingAmount.toString(),
+              takingAmount: orderObj.takingAmount.toString(),
+              feeConfig: orderObj.feeConfig.toString(),
+              makerAssetData: orderObj.makerAssetData,
+              takerAssetData: orderObj.takerAssetData,
+              getMakerAmount: orderObj.getMakerAmount,
+              getTakerAmount: orderObj.getTakerAmount,
+              predicate: orderObj.predicate,
+              interaction: orderObj.interaction,
+            },
+          },
+        }), { status: 200 });
+      }
+      if (u.endsWith('/write/api/v1/orders')) {
+        const retHash = mode === 'mismatch' ? ('0x' + 'ff'.repeat(32)) : expectedHash;
+        return new Response(JSON.stringify({ data: { id: '42', orderHash: retHash } }), { status: 200 });
+      }
+      if (u.includes('/read-ks/api/v1/orders')) {
+        return new Response(JSON.stringify({
+          data: {
+            orders: [{
+              id: '42',
+              orderHash: expectedHash,
+              maker: VAULT_ADDR,
+              makerAsset: orderObj.makerAsset,
+              takerAsset: orderObj.takerAsset,
+              makingAmount: orderObj.makingAmount.toString(),
+              takingAmount: orderObj.takingAmount.toString(),
+              filledMakingAmount: '0',
+              filledTakingAmount: '0',
+              status: 'active',
+              expiredAt: 1_800_000_180,
+            }],
+          },
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+
+  const signRes = await client.requestSignMessage({
+    chainId: '1',
+    makerAsset: orderObj.makerAsset,
+    takerAsset: orderObj.takerAsset,
+    maker: VAULT_ADDR,
+    makingAmount: orderObj.makingAmount.toString(),
+    takingAmount: orderObj.takingAmount.toString(),
+    expiredAt: 1_800_000_180,
+  });
+  assert.equal(signRes.orderHash, expectedHash);
+
+  const postRes = await client.postOrder({
+    chainId: '1',
+    makerAsset: orderObj.makerAsset,
+    takerAsset: orderObj.takerAsset,
+    maker: orderObj.maker,
+    receiver: orderObj.receiver,
+    makingAmount: orderObj.makingAmount.toString(),
+    takingAmount: orderObj.takingAmount.toString(),
+    feeConfig: orderObj.feeConfig.toString(),
+    salt: orderObj.salt.toString(),
+    makerAssetData: '0x',
+    takerAssetData: '0x',
+    getMakerAmount: orderObj.getMakerAmount,
+    getTakerAmount: orderObj.getTakerAmount,
+    predicate: orderObj.predicate,
+    interaction: '0x',
+    expiredAt: 1_800_000_180,
+    signature: '0x1234',
+  }, expectedHash);
+  assert.equal(postRes.id, '42');
+  assert.equal(postRes.orderHash, expectedHash);
+
+  const list = await client.listAccountOrders(VAULT_ADDR);
+  assert.equal(list.length, 1);
+  assert.equal(list[0]!.orderHash, expectedHash);
+
+  mode = 'mismatch';
+  await assert.rejects(
+    client.postOrder({
+      chainId: '1',
+      makerAsset: orderObj.makerAsset,
+      takerAsset: orderObj.takerAsset,
+      maker: orderObj.maker,
+      receiver: orderObj.receiver,
+      makingAmount: orderObj.makingAmount.toString(),
+      takingAmount: orderObj.takingAmount.toString(),
+      feeConfig: orderObj.feeConfig.toString(),
+      salt: orderObj.salt.toString(),
+      makerAssetData: '0x',
+      takerAssetData: '0x',
+      getMakerAmount: orderObj.getMakerAmount,
+      getTakerAmount: orderObj.getTakerAmount,
+      predicate: orderObj.predicate,
+      interaction: '0x',
+      expiredAt: 1_800_000_180,
+      signature: '0x1234',
+    }, expectedHash),
+    (err: unknown) => err instanceof KyberApiError && err.kind === 'uncertain',
+  );
+
+  mode = '429';
+  await assert.rejects(
+    client.listAccountOrders(VAULT_ADDR),
+    (err: unknown) => err instanceof KyberApiError && err.kind === 'rate_limited',
+  );
+  mode = '500';
+  await assert.rejects(
+    client.listAccountOrders(VAULT_ADDR),
+    (err: unknown) => err instanceof KyberApiError && err.kind === 'uncertain',
+  );
+});
+
+test('Kyber 共享 maxTotalUsdc 预算 + apyUSD ERC-4626 全额 NAV 定价与 vaultRate 缩放对冲 + 2确认预对冲转 finalized 终局', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-flow-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const fakeBin = makeFakeBinance();
+    const fakeKyber = makeFakeKyberClient(0n);
+    const nowRef = { ms: 1_800_000_000_000 };
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => { /* noop */ },
+      log: () => { /* noop */ },
+    });
+
+    const latestBlockRef = { num: 20_000_101 };
+    const finalizedBlockRef = { num: 20_000_090 };
+    const canonicalHashes = new Map<number, Hex>();
+    for (let b = 20_000_080; b <= 20_000_140; b++) {
+      canonicalHashes.set(b, blockHashFor(b));
+    }
+    const logsByHeight = new Map<number, RawRpcLogLike[]>();
+    const remainingByHash = new Map<string, bigint>();
+
+    const mockRpc = {
+      async request(method: string, params?: unknown[]) {
+        if (method === 'eth_getBlockByNumber') {
+          const tag = String(params?.[0] ?? '');
+          const n = tag === 'latest'
+            ? latestBlockRef.num
+            : tag === 'finalized'
+              ? finalizedBlockRef.num
+              : Number(BigInt(tag));
+          return {
+            number: `0x${n.toString(16)}`,
+            hash: canonicalHashes.get(n) ?? blockHashFor(n),
+            parentHash: canonicalHashes.get(n - 1) ?? blockHashFor(n - 1),
+            timestamp: `0x${Math.floor(nowRef.ms / 1000).toString(16)}`,
+          };
+        }
+        if (method === 'eth_getBlockByHash') {
+          const h = String(params?.[0] ?? '').toLowerCase();
+          for (const [n, ch] of canonicalHashes.entries()) {
+            if (ch.toLowerCase() === h) {
+              return {
+                number: `0x${n.toString(16)}`,
+                hash: ch,
+                parentHash: canonicalHashes.get(n - 1) ?? blockHashFor(n - 1),
+                timestamp: `0x${Math.floor(nowRef.ms / 1000).toString(16)}`,
+              };
+            }
+          }
+          return null;
+        }
+        if (method === 'eth_getLogs') {
+          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; blockHash?: string; topics?: Array<string | null> };
+          const topic0 = filter.topics?.[0]?.toLowerCase() ?? null;
+          let matched: RawRpcLogLike[] = [];
+          if (filter.blockHash) {
+            for (const [n, ch] of canonicalHashes.entries()) {
+              if (ch.toLowerCase() === filter.blockHash.toLowerCase()) {
+                matched = logsByHeight.get(n) ?? [];
+                break;
+              }
+            }
+          } else {
+            const from = Number(BigInt(filter.fromBlock ?? '0x0'));
+            const to = Number(BigInt(filter.toBlock ?? '0x0'));
+            for (let b = from; b <= to; b++) {
+              matched.push(...(logsByHeight.get(b) ?? []));
+            }
+          }
+          return matched.filter(l => !topic0 || l.topics?.[0]?.toLowerCase() === topic0);
+        }
+        if (method === 'eth_call') {
+          const call = (params?.[0] ?? {}) as { to?: string; data?: string };
+          const to = String(call.to ?? '').toLowerCase();
+          const data = String(call.data ?? '').toLowerCase();
+          if (to === HISTORY_STORAGE) {
+            const blk = Number(BigInt(data));
+            return canonicalHashes.get(blk) ?? blockHashFor(blk);
+          }
+          if (to === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()) {
+            for (const [h, rem] of remainingByHash.entries()) {
+              if (data === encodeKyberRemainingRawCall(h)) {
+                return abiCoder.encode(['uint256'], [rem]);
+              }
+            }
+            if (data === encodeKyberNonceCall(VAULT_ADDR)) {
+              return abiCoder.encode(['uint256'], [0n]);
+            }
+          }
+        }
+        throw new Error(`unexpected rpc ${method}`);
+      },
+      async batch() { throw new Error('unused'); },
+    } as unknown as RpcClient;
+
+    const txActions: VaultOperatorTxAction[] = [];
+    const halts: string[] = [];
+    const vaultState = makeVaultState(3, '0');
+    const walletState = makeWalletState();
+    const cowActiveUsdcRef = { value: 1200 }; // 已占 1200 USDC，maxTotalUsdc=3000 -> Kyber 最多再挂 1800 USDC
+
+    const host: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeKyber.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => { /* noop */ },
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK,
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState,
+      getOnchainVault: () => vaultState,
+      createRpc: () => mockRpc,
+      executeVaultOperatorTx: async (action) => {
+        txActions.push(action);
+        return { tx: null, broadcastOutcome: 'sent' };
+      },
+      triggerHalt: async (reason) => { halts.push(reason); },
+      getCowActiveBuyUsdc: () => cowActiveUsdcRef.value,
+      isQuoteContextValid: () => true,
+    };
+
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 50,
+      apyUsdEnabled: true,
+      maxTotalUsdc: 3000,
+      tiers: [
+        { discountPct: 6, amountUsdc: 2000, enabled: true }, // Kyber 份额 = 1000 USDC
+        { discountPct: 10, amountUsdc: 2000, enabled: true }, // 若全挂超 maxTotalUsdc（1200+1000+1000=3200 > 3000），应被预算闸门跳过
+      ],
+      apyUsdTiers: [
+        { discountPct: 8, amountUsdc: 1600, enabled: true }, // Kyber 份额 = 800 USDC -> 1200+1000+800=3000 刚好达 1.0x 上限
+      ],
+    };
+
+    const channel = new ApyxKyberChannel();
+    const anchor: ConservativeAnchorResult = {
+      ok: true,
+      anchorCr: 0.99,
+      cappedCr: 0.99,
+      liveEstimatedCr: 0.99,
+      strcAdjusted: false,
+      reason: null,
+    };
+    const ac = new AbortController();
+
+    await channel.syncBuyLadder(host, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+
+    // 验证严格共享 1.0x maxTotalUsdc：仅应挂出 1 笔 apxUSD (1000) + 1 笔 apyUSD (800)，总计 1800 (+ CoW 1200 = 3000)
+    assert.equal(fakeKyber.posted.length, 2);
+    const activeOrders = store.listActiveKyberOrders('live');
+    assert.equal(activeOrders.length, 2);
+    const apxOrder = activeOrders.find(o => o.baseAsset === 'apxUSD')!;
+    const apyOrder = activeOrders.find(o => o.baseAsset === 'apyUSD')!;
+    assert.equal(apxOrder.makingAmountRaw, '1000000000');
+    assert.equal(apyOrder.makingAmountRaw, '800000000');
+    // apyUSD 挂单价应基于 ERC-4626 全额净值 0.99 * 1.08 = 1.0692 的 8% 折价 = 0.983664
+    const expectedApyRef = computeApyFullNavUsd(0.99, 1.08);
+    assert.ok(Math.abs(apyOrder.limitPriceUsd - expectedApyRef * 0.92) < 1e-4);
+    assert.equal(apyOrder.entryVaultRate, 1.08);
+
+    const committed = computeKyberCommittedUsdc(activeOrders, [], Math.floor(nowRef.ms / 1000));
+    assert.equal(committed.effectiveUsdc, 1800);
+    assert.deepEqual(splitTierAmounts(2000, cfg), { cowUsdc: 1000, kyberUsdc: 1000 });
+
+    // 模拟 apyUSD 买单在块 20_000_100 发生 50% 部分成交（400 USDC -> ~406.64 apyUSD），fee = 0.4 USDC
+    // 当前 latest = 20_000_101 -> confirmations = 2 >= provisionalConfirmations -> 触发 2 确认预对冲
+    const fillTx = ('0x' + 'aa'.repeat(32)) as Hex;
+    const fillBlock = 20_000_100;
+    const fillMaking = 400_000_000n;
+    const fillTaking = BigInt(apyOrder.takingAmountRaw) / 2n;
+    logsByHeight.set(fillBlock, [
+      makeOrderFilledLog({
+        orderHash: apyOrder.orderHash as Hex,
+        remainingRawAfter: 400_000_001n,
+        makingAmount: fillMaking,
+        takingAmount: fillTaking,
+        txHash: fillTx,
+        logIndex: 4,
+        blockNumber: fillBlock,
+        blockHash: canonicalHashes.get(fillBlock)!,
+      }),
+      makeFeeLog({
+        amount: 400_000n,
+        txHash: fillTx,
+        logIndex: 5,
+        blockNumber: fillBlock,
+        blockHash: canonicalHashes.get(fillBlock)!,
+      }),
+    ]);
+    remainingByHash.set(apyOrder.orderHash, 400_000_001n);
+
+    const poll1 = await channel.pollOrdersAndFills(host, {
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(poll1.filledCount, 1);
+    assert.equal(fakeBin.orders.length, 1);
+    // STRC 对冲量应按 apyUSD * entryVaultRate(1.08) * anchorCr(0.99) * hedgeRatio(0.75) / 100 计算（约 3.2 STRC，明显大于不乘 vaultRate 的 3.0）
+    const hedgedQty = Number(fakeBin.orders[0]!.quantity);
+    assert.ok(hedgedQty >= 3.2 && hedgedQty <= 3.4, `expected vaultRate-scaled hedge qty ~3.2-3.3, got ${hedgedQty}`);
+
+    const positionsAfterProvisional = store.listActivePositions('live');
+    assert.equal(positionsAfterProvisional.length, 1);
+    assert.equal(positionsAfterProvisional[0]!.venue, 'kyber');
+    assert.equal(positionsAfterProvisional[0]!.baseAsset, 'apyUSD');
+    assert.equal(positionsAfterProvisional[0]!.status, 'provisional_hedged');
+    assert.equal(store.getKyberFillEvent(fillTx, 4)?.feeAmountRaw, '400000');
+    assert.equal(store.getKyberFillEvent(fillTx, 4)?.state, 'provisional_hedged');
+
+    // 推进 finalized 高度到 20_000_105 -> EIP-2935 终局证明 + remainingRaw 守恒通过 -> 升级为 hedged & finalized
+    finalizedBlockRef.num = 20_000_105;
+    latestBlockRef.num = 20_000_115;
+    await channel.pollOrdersAndFills(host, {
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(store.getKyberFillEvent(fillTx, 4)?.state, 'finalized');
+    assert.equal(store.getPosition(positionsAfterProvisional[0]!.id)?.status, 'hedged');
+    assert.equal(halts.length, 0);
+    assert.equal(txActions.length, 0);
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});
+
+test('Kyber 深重组自动 reduceOnly 回滚空单并停机 + Dust Accumulator 触发链上硬撤与上限冻结', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-reorg-dust-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const fakeBin = makeFakeBinance();
+    const fakeKyber = makeFakeKyberClient(0n);
+    const nowRef = { ms: 1_800_000_000_000 };
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => { /* noop */ },
+      log: () => { /* noop */ },
+    });
+
+    const latestBlockRef = { num: 20_000_201 };
+    const finalizedBlockRef = { num: 20_000_190 };
+    const canonicalHashes = new Map<number, Hex>();
+    for (let b = 20_000_180; b <= 20_000_220; b++) {
+      canonicalHashes.set(b, blockHashFor(b));
+    }
+    const logsByHeight = new Map<number, RawRpcLogLike[]>();
+    const receipts = new Map<string, Record<string, unknown>>();
+
+    const mockRpc = {
+      async request(method: string, params?: unknown[]) {
+        if (method === 'eth_getBlockByNumber') {
+          const tag = String(params?.[0] ?? '');
+          const n = tag === 'latest'
+            ? latestBlockRef.num
+            : tag === 'finalized'
+              ? finalizedBlockRef.num
+              : Number(BigInt(tag));
+          return {
+            number: `0x${n.toString(16)}`,
+            hash: canonicalHashes.get(n) ?? blockHashFor(n),
+            parentHash: canonicalHashes.get(n - 1) ?? blockHashFor(n - 1),
+            timestamp: `0x${Math.floor(nowRef.ms / 1000).toString(16)}`,
+          };
+        }
+        if (method === 'eth_getTransactionReceipt') {
+          return receipts.get(String(params?.[0] ?? '').toLowerCase()) ?? null;
+        }
+        if (method === 'eth_getLogs') {
+          const filter = (params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string; topics?: Array<string | null> };
+          const topic0 = filter.topics?.[0]?.toLowerCase() ?? null;
+          const from = Number(BigInt(filter.fromBlock ?? '0x0'));
+          const to = Number(BigInt(filter.toBlock ?? '0x0'));
+          const matched: RawRpcLogLike[] = [];
+          for (let b = from; b <= to; b++) matched.push(...(logsByHeight.get(b) ?? []));
+          return matched.filter(l => !topic0 || l.topics?.[0]?.toLowerCase() === topic0);
+        }
+        throw new Error(`unexpected rpc ${method}`);
+      },
+      async batch() { throw new Error('unused'); },
+    } as unknown as RpcClient;
+
+    const txActions: VaultOperatorTxAction[] = [];
+    const halts: string[] = [];
+    const vaultState = makeVaultState(3, '0');
+    const walletState = makeWalletState();
+
+    const host: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeKyber.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => { /* noop */ },
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK,
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState,
+      getOnchainVault: () => vaultState,
+      createRpc: () => mockRpc,
+      executeVaultOperatorTx: async (action) => {
+        txActions.push(action);
+        return { tx: null, broadcastOutcome: 'sent' };
+      },
+      triggerHalt: async (reason) => { halts.push(reason); },
+      getCowActiveBuyUsdc: () => 0,
+      isQuoteContextValid: () => true,
+    };
+
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 100,
+      maxTotalUsdc: 5000,
+      maxUnhedgedDustUsd: 5, // 低阈值便于验证碎单上限冻结
+      tiers: [{ discountPct: 6, amountUsdc: 1000, enabled: true }],
+    };
+    const anchor: ConservativeAnchorResult = {
+      ok: true,
+      anchorCr: 0.99,
+      cappedCr: 0.99,
+      liveEstimatedCr: 0.99,
+      strcAdjusted: false,
+      reason: null,
+    };
+    const channel = new ApyxKyberChannel();
+    const ac = new AbortController();
+
+    await channel.syncBuyLadder(host, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    const ord = store.listActiveKyberOrders('live')[0]!;
+
+    // 场景 A：碎单成交（$4 USDC，低于 Binance minNotional $5 -> 进碎单桶 + 立即硬撤剩余挂单）
+    const dustTx = ('0x' + 'dd'.repeat(32)) as Hex;
+    logsByHeight.set(20_000_200, [
+      makeOrderFilledLog({
+        orderHash: ord.orderHash as Hex,
+        remainingRawAfter: 996_000_001n,
+        makingAmount: 4_000_000n, // $4
+        takingAmount: 4_300_000_000_000_000_000n,
+        txHash: dustTx,
+        logIndex: 1,
+        blockNumber: 20_000_200,
+        blockHash: canonicalHashes.get(20_000_200)!,
+      }),
+    ]);
+
+    const dustPoll = await channel.pollOrdersAndFills(host, {
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(dustPoll.dustCancelTriggered, true);
+    assert.equal(txActions.length, 1);
+    assert.equal(txActions[0]!.kind, 'cancel_kyber_orders');
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '4000000');
+
+    // 场景 B：大额成交在块 20_000_200 发生 2 确认预对冲后，块 20_000_200 发生深重组（区块哈希变更且回执消失）
+    const bigTx = ('0x' + 'ee'.repeat(32)) as Hex;
+    logsByHeight.get(20_000_200)!.push(
+      makeOrderFilledLog({
+        orderHash: ord.orderHash as Hex,
+        remainingRawAfter: 496_000_001n,
+        makingAmount: 500_000_000n,
+        takingAmount: 537_000_000_000_000_000_000n,
+        txHash: bigTx,
+        logIndex: 2,
+        blockNumber: 20_000_200,
+        blockHash: canonicalHashes.get(20_000_200)!,
+      }),
+    );
+    await channel.pollOrdersAndFills(host, {
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.ok(fakeBin.netShortQty() > 0);
+    const pos = store.listActivePositions('live')[0]!;
+    assert.equal(pos.status, 'provisional_hedged');
+
+    // 模拟块 20_000_200 重组为新哈希，且原交易回执不存在
+    canonicalHashes.set(20_000_200, blockHashFor(20_000_200, 999));
+    logsByHeight.set(20_000_200, []);
+    receipts.delete(bigTx);
+    await channel.pollOrdersAndFills(host, {
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcLivePrice: 100,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    // 必须自动 reduceOnly 平掉空单、标记 fill 为 reorg_reverted，并触发停机告警
+    assert.equal(fakeBin.netShortQty(), 0);
+    assert.equal(fakeBin.orders.at(-1)?.reduceOnly, true);
+    assert.equal(store.getKyberFillEvent(bigTx, 2)?.state, 'reorg_reverted');
+    assert.equal(store.getKyberFillEvent(dustTx, 1)?.state, 'reorg_reverted');
+    assert.ok(halts.length >= 1);
+    assert.match(halts[0]!, /重组/);
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});
+
+test('锚价急跌 >=80 bps 触发链上硬撤单（>8 笔切换 O(1) advance_kyber_nonce）与 v2 金库静默兼容', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-crash-v2-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const fakeBin = makeFakeBinance();
+    const fakeKyber = makeFakeKyberClient(0n);
+    const nowRef = { ms: 1_800_000_000_000 };
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => { /* noop */ },
+      log: () => { /* noop */ },
+    });
+    const txActions: VaultOperatorTxAction[] = [];
+    let currentVault = makeVaultState(2); // 先测试 v2 金库向后兼容
+
+    const host: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeKyber.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => { /* noop */ },
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK,
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => makeWalletState(),
+      getOnchainVault: () => currentVault,
+      createRpc: () => null,
+      executeVaultOperatorTx: async (action) => {
+        txActions.push(action);
+        return { tx: null, broadcastOutcome: 'sent' };
+      },
+      triggerHalt: async () => { /* noop */ },
+      getCowActiveBuyUsdc: () => 0,
+      isQuoteContextValid: () => true,
+    };
+
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 100,
+      maxTotalUsdc: 20_000,
+      tiers: Array.from({ length: 9 }, (_, i) => ({
+        discountPct: 5 + i,
+        amountUsdc: 1000,
+        enabled: true,
+      })),
+    };
+    const channel = new ApyxKyberChannel();
+    const ac = new AbortController();
+
+    // 1) v2 金库开启 kyberEnabled 时，静默跳过 Kyber 实盘挂单（不报错、不破坏 CoW）
+    await channel.syncBuyLadder(host, {
+      anchor: { ok: true, anchorCr: 0.99, cappedCr: 0.99, liveEstimatedCr: 0.99, strcAdjusted: false, reason: null },
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(fakeKyber.posted.length, 0);
+
+    // 2) 切换为 v3 金库，挂满 9 笔买单（> KYBER_MAX_CANCEL_BATCH=8）
+    currentVault = makeVaultState(3, '0');
+    await channel.syncBuyLadder(host, {
+      anchor: { ok: true, anchorCr: 0.99, cappedCr: 0.99, liveEstimatedCr: 0.99, strcAdjusted: false, reason: null },
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(fakeKyber.posted.length, 9);
+
+    // 3) 锚价瞬间下跌 120 bps（0.99 -> 0.978）-> 超过 8 笔批量上限，自动改走 O(1) advance_kyber_nonce
+    await channel.syncBuyLadder(host, {
+      anchor: { ok: true, anchorCr: 0.978, cappedCr: 0.978, liveEstimatedCr: 0.978, strcAdjusted: false, reason: null },
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 98,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: ac.signal,
+    });
+    assert.equal(txActions.length, 1);
+    assert.equal(txActions[0]!.kind, 'advance_kyber_nonce');
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});
+
+test('放宽后的经验默认阈值 + rollbackApyxConfigToV0205 干净剥离 v0.210.0 字段与游标', () => {
+  // 校验默认阈值放宽落位
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.crDropStepPct, 5);
+  assert.equal(DEFAULT_APYX_EXEC_CONFIG.minCappedCr, 0.8);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.crDropStepPct, 5);
+  assert.equal(DEFAULT_FLASH_LOOP_CONFIG.minCappedCr, 0.8);
+  assert.equal(DEFAULT_APYX_ALERT_CONFIG.curveUsdcShareMinPct, 8.5);
+
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-rollback-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    store.saveConfig({
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 60,
+      apyUsdEnabled: true,
+    }, 1, 1_800_000_000_000);
+    store.setMeta(KYBER_FILL_SCAN_CURSOR_KEY, '21000000');
+    store.close();
+
+    // 1) dry-run 只读探测
+    const dry = rollbackApyxConfigToV0205({ dataDir: dir, dryRun: true });
+    assert.equal(dry.exec?.changed, true);
+    assert.ok((dry.exec?.strippedKeys.length ?? 0) >= APYX_EXEC_V0210_ONLY_KEYS.length);
+    assert.ok(dry.exec?.normalizedFields.includes(`meta:${KYBER_FILL_SCAN_CURSOR_KEY}->deleted`));
+
+    // 2) 实际回滚清理
+    const applied = rollbackApyxConfigToV0205({ dataDir: dir });
+    assert.equal(applied.exec?.changed, true);
+    assert.ok((applied.exec?.backupFiles.length ?? 0) >= 1);
+
+    // 核对库内已彻底剥离 v0.210.0 新增字段与扫描游标
+    const db = new DatabaseSync(join(dir, APYX_EXEC_DB_FILE));
+    try {
+      const row = db.prepare('SELECT config_json FROM apyx_exec_config WHERE id = 1').get() as { config_json: string };
+      const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
+      for (const k of APYX_EXEC_V0210_ONLY_KEYS) {
+        assert.equal(Object.prototype.hasOwnProperty.call(parsed, k), false, `should strip ${k}`);
+      }
+      const meta = db.prepare('SELECT value FROM apyx_exec_meta WHERE key = ?').get(KYBER_FILL_SCAN_CURSOR_KEY);
+      assert.equal(meta, undefined);
+    } finally {
+      db.close();
+    }
+
+    // 3) 再次运行严格幂等
+    const again = rollbackApyxConfigToV0205({ dataDir: dir });
+    assert.equal(again.exec?.changed, false);
+
+    // 4) P1-8：存在未结清实盘 Kyber 挂单或非零碎单缓冲时，拒绝静默降级
+    const store2 = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    store2.insertKyberOrder({
+      orderHash: '0x' + 'ab'.repeat(32),
+      binanceAccountKey: 'acc-1',
+      mode: 'live',
+      walletMode: 'vault',
+      vaultAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      baseAsset: 'apxUSD',
+      side: 'buy',
+      tierIndex: 0,
+      positionId: null,
+      owner: VAULT_ADDR,
+      makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+      takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      makingAmountRaw: '500000000',
+      takingAmountRaw: '550000000000000000000',
+      filledMakingRaw: '0',
+      filledTakingRaw: '0',
+      accountedTakingRaw: '0',
+      feeBps: 10,
+      feeConfig: '0',
+      salt: '1',
+      predicateHex: '0x',
+      orderJson: '{}',
+      limitPriceUsd: 0.9,
+      anchorCrAtCreate: 0.99,
+      entryVaultRate: null,
+      discountPct: 9,
+      expiredAt: 1_900_000_000,
+      protocolNonce: '0',
+      status: 'open',
+      createdAt: 1_800_000_000_000,
+      updatedAt: 1_800_000_000_000,
+      cancelRequestedAt: null,
+      error: null,
+    });
+    store2.close();
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir }),
+      /拒绝回滚.*未结清实盘 KyberSwap 挂单/,
+    );
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});
+
+test('R3 回归：碎单深重组精准扣减 apyx_kyber_dust_buffer，守恒失配仅标记 attention+halt 绝不误平空单', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-r3-store-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const orderHash = '0x' + 'cd'.repeat(32);
+    store.insertKyberOrder({
+      orderHash,
+      binanceAccountKey: 'acc-1',
+      mode: 'live',
+      walletMode: 'vault',
+      vaultAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      baseAsset: 'apxUSD',
+      side: 'buy',
+      tierIndex: 0,
+      positionId: null,
+      owner: VAULT_ADDR,
+      makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+      takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      makingAmountRaw: '1000000000',
+      takingAmountRaw: '1100000000000000000000',
+      filledMakingRaw: '0',
+      filledTakingRaw: '0',
+      accountedTakingRaw: '0',
+      feeBps: 10,
+      feeConfig: '0',
+      salt: '2',
+      predicateHex: '0x',
+      orderJson: '{}',
+      limitPriceUsd: 0.9,
+      anchorCrAtCreate: 0.99,
+      entryVaultRate: null,
+      discountPct: 9,
+      expiredAt: 1_900_000_000,
+      protocolNonce: '0',
+      status: 'open',
+      createdAt: 1_800_000_000_000,
+      updatedAt: 1_800_000_000_000,
+      cancelRequestedAt: null,
+      error: null,
+    });
+
+    // 1) 累入一笔碎单（40 USDC）
+    const txHash = '0x' + 'ef'.repeat(32);
+    const dustRes = store.accumulateKyberDustAndMaybeOpenPosition({
+      orderHash,
+      txHash,
+      logIndex: 3,
+      makingAmountRaw: '40000000',
+      takingAmountRaw: '44000000000000000000',
+      feeAmountRaw: '40000',
+      blockNumber: 21_500_010,
+      blockHash: '0x' + '11'.repeat(32),
+      confirmations: 2,
+      updatedAt: 1_800_000_010_000,
+    });
+    assert.ok(dustRes);
+    assert.equal(dustRes.position, null);
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '40000000');
+
+    // 2) 该笔碎单遭深重组否定 -> apyx_kyber_dust_buffer 必须同步归零
+    const reverted = store.revertKyberProvisionalReorg({
+      txHash,
+      logIndex: 3,
+      reason: 'dust fill reorged',
+      updatedAt: 1_800_000_020_000,
+    });
+    assert.equal(reverted, true);
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '0');
+    assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedQtyRaw, '0');
+    assert.equal(store.getKyberFillEvent(txHash, 3)?.state, 'reorg_reverted');
+
+    // 3) 守恒失配 markKyberConservationMismatch：标记 order/pos attention + halt_reason，不将 fill 标 reorg_reverted
+    const txHash2 = '0x' + 'ab'.repeat(32);
+    const claimed = store.claimKyberFillAndOpenPosition({
+      orderHash,
+      txHash: txHash2,
+      logIndex: 5,
+      makingAmountRaw: '500000000',
+      takingAmountRaw: '550000000000000000000',
+      feeAmountRaw: '500000',
+      blockNumber: 21_500_012,
+      blockHash: '0x' + '22'.repeat(32),
+      confirmations: 2,
+      provisional: true,
+      positionId: 'pos-r3-conservation',
+      hedgeRatio: 0.75,
+      updatedAt: 1_800_000_030_000,
+    });
+    assert.ok(claimed);
+    store.markKyberConservationMismatch({
+      orderHash,
+      txHash: txHash2,
+      logIndex: 5,
+      positionId: claimed.position.id,
+      reason: 'remainingRaw mismatch',
+      updatedAt: 1_800_000_040_000,
+    });
+    assert.equal(store.getKyberOrder(orderHash)?.status, 'attention');
+    assert.equal(store.getPosition(claimed.position.id)?.status, 'attention');
+    assert.equal(store.getKyberFillEvent(txHash2, 5)?.state, 'provisional_hedging');
+    assert.equal(store.getMeta('halt_reason'), 'remainingRaw mismatch');
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});

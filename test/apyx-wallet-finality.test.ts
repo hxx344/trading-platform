@@ -550,6 +550,11 @@ test('P1-12 多 RPC 故障转移、P1-10 L084 高 Gas 减险预算与 eth_feeHis
           { success: true, returnData: coder.encode(['uint256'], [10_000_000_000n]) },
           { success: true, returnData: coder.encode(['uint256'], [0n]) },
           { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
+          { success: true, returnData: coder.encode(['uint256'], [0n]) },
         ];
         return mcIface.encodeFunctionResult('aggregate3', [res]);
       }
@@ -923,6 +928,11 @@ test('P2：CoW 多 RPC 故障转移自动识别并降级返回 HTTP 200 但区�
                   { success: true, returnData: mcCoder.encode(['uint256'], [1_000_000n]) },
                   { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
                   { success: true, returnData: mcCoder.encode(['uint256'], [1_000_000n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
                   { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
                   { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
                 ];

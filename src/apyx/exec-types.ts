@@ -7,6 +7,18 @@ import type { StrcRefSource } from './model.ts';
 
 export type ApyxExecMode = 'observe' | 'live';
 export type ApyxExecStatus = 'stopped' | 'running' | 'paused' | 'halted';
+export type ApyxOrderVenue = 'cow' | 'kyber';
+export type ApyxBaseAsset = 'apxUSD' | 'apyUSD';
+
+/** v0.210.0 新增配置键（回滚脚本用于无损回退至 v0.209.2）。 */
+export const APYX_EXEC_V0210_ONLY_KEYS = [
+  'kyberEnabled',
+  'kyberSharePct',
+  'kyberProvisionalHedgeEnabled',
+  'maxUnhedgedDustUsd',
+  'apyUsdEnabled',
+  'apyUsdTiers',
+] as const;
 
 export interface ApyxTierConfig {
   /** 相对保守定价锚的折价百分比（硬约束 >= 8.0%，最高 50.0%）。 */
@@ -60,6 +72,18 @@ export interface ApyxExecConfig {
   maxDailyLossUsd: number;
   /** 热钱包 ETH 余额最低警戒线（ETH）。 */
   minEthGas: number;
+  /** 是否启用 KyberSwap DSLO 并行限价单接针通道（需 v3 金库支持）。 */
+  kyberEnabled: boolean;
+  /** 启用 KyberSwap 通道时分配给 Kyber 的单档金额占比（%，0–100；0=纯 CoW，100=纯 Kyber）。 */
+  kyberSharePct: number;
+  /** 是否对 Kyber 部分/全成启用 2 确认快轨预对冲（重组时自动 reduceOnly 回滚）。 */
+  kyberProvisionalHedgeEnabled: boolean;
+  /** Kyber 未对冲碎单累计名义上限（USD，1–200；超限暂停新挂 Kyber 买单）。 */
+  maxUnhedgedDustUsd: number;
+  /** 是否同步启用 apyUSD/USDC 接针（按 ERC-4626 full NAV 定价与 vaultRate 缩放对冲，需 v3 金库配置 secondaryBaseToken）。 */
+  apyUsdEnabled: boolean;
+  /** apyUSD/USDC 挂单档位配置（相对 apyFullNavUsd = anchorCr * apyVaultRate 的折价）。 */
+  apyUsdTiers: ApyxTierConfig[];
 }
 
 export const APYX_MIN_DISCOUNT_PCT = 8.0;
@@ -105,12 +129,22 @@ export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {
   strcDrop1mPct: 2.5,
   strcDrop5mPct: 5.0,
   strcCooldownSec: 180,
-  crDropStepPct: 1.5,
-  minCappedCr: 0.85,
+  crDropStepPct: 5.0,
+  minCappedCr: 0.8,
   maxRpcStaleSec: 45,
   maxStrcStaleSec: 20,
   maxDailyLossUsd: 500,
   minEthGas: 0.008,
+  kyberEnabled: false,
+  kyberSharePct: 50,
+  kyberProvisionalHedgeEnabled: true,
+  maxUnhedgedDustUsd: 20,
+  apyUsdEnabled: false,
+  apyUsdTiers: [
+    { discountPct: 8.0, amountUsdc: 500, enabled: true },
+    { discountPct: 10.0, amountUsdc: 1000, enabled: true },
+    { discountPct: 12.0, amountUsdc: 1500, enabled: true },
+  ],
 };
 
 function finiteInRange(value: unknown, min: number, max: number, label: string): number {
@@ -218,6 +252,78 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
   // 允许配置 0（Vault 纯短有效期无 Gas 模式），默认仍为 0.008 ETH
   const minEthGas = Math.round(finiteInRange(obj.minEthGas, 0, 1.0, 'ETH Gas 警戒下限') * 10000) / 10000;
 
+  // v0.210.0 并行通道与 apyUSD/USDC 双标的配置（向后兼容旧版持久化 JSON，缺省回退默认值）
+  const kyberEnabled = obj.kyberEnabled === undefined ? DEFAULT_APYX_EXEC_CONFIG.kyberEnabled : obj.kyberEnabled;
+  if (typeof kyberEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'kyberEnabled 须为布尔值');
+  }
+  const kyberSharePct = obj.kyberSharePct === undefined
+    ? DEFAULT_APYX_EXEC_CONFIG.kyberSharePct
+    : intInRange(obj.kyberSharePct, 0, 100, 'Kyber 通道配额比例(%)');
+  const kyberProvisionalHedgeEnabled = obj.kyberProvisionalHedgeEnabled === undefined
+    ? DEFAULT_APYX_EXEC_CONFIG.kyberProvisionalHedgeEnabled
+    : obj.kyberProvisionalHedgeEnabled;
+  if (typeof kyberProvisionalHedgeEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'kyberProvisionalHedgeEnabled 须为布尔值');
+  }
+  const maxUnhedgedDustUsd = obj.maxUnhedgedDustUsd === undefined
+    ? DEFAULT_APYX_EXEC_CONFIG.maxUnhedgedDustUsd
+    : Math.round(finiteInRange(obj.maxUnhedgedDustUsd, 1, 200, '未对冲碎单熔断上限(USD)') * 100) / 100;
+  const apyUsdEnabled = obj.apyUsdEnabled === undefined ? DEFAULT_APYX_EXEC_CONFIG.apyUsdEnabled : obj.apyUsdEnabled;
+  if (typeof apyUsdEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_config', 'apyUsdEnabled 须为布尔值');
+  }
+  const rawApyTiers = obj.apyUsdTiers === undefined ? DEFAULT_APYX_EXEC_CONFIG.apyUsdTiers : obj.apyUsdTiers;
+  if (!Array.isArray(rawApyTiers) || rawApyTiers.length < 1 || rawApyTiers.length > APYX_MAX_TIERS) {
+    throw new ContractError(400, 'invalid_config', `apyUSD 挂单档位须包含 1–${APYX_MAX_TIERS} 档`);
+  }
+  const apyUsdTiers: ApyxTierConfig[] = [];
+  const seenApyDiscounts = new Set<string>();
+  let apyEnabledCount = 0;
+  let minApyEnabledDiscount = Infinity;
+  for (let i = 0; i < rawApyTiers.length; i++) {
+    const row = rawApyTiers[i];
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new ContractError(400, 'invalid_config', `apyUSD 第 ${i + 1} 档格式无效`);
+    }
+    const rec = row as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      if (k !== 'discountPct' && k !== 'amountUsdc' && k !== 'enabled') {
+        throw new ContractError(400, 'invalid_config', `apyUSD 第 ${i + 1} 档包含未知字段：${k}`);
+      }
+    }
+    const discountPct = Math.round(finiteInRange(rec.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `apyUSD 第 ${i + 1} 档脱锚折价(%)`) * 100) / 100;
+    const amountUsdc = Math.round(finiteInRange(rec.amountUsdc, 50, 500_000, `apyUSD 第 ${i + 1} 档金额(USDC)`) * 100) / 100;
+    if (typeof rec.enabled !== 'boolean') {
+      throw new ContractError(400, 'invalid_config', `apyUSD 第 ${i + 1} 档 enabled 须为布尔值`);
+    }
+    const dk = discountPct.toFixed(2);
+    if (seenApyDiscounts.has(dk)) {
+      throw new ContractError(400, 'invalid_config', `apyUSD 档位折价 ${discountPct}% 重复`);
+    }
+    seenApyDiscounts.add(dk);
+    if (rec.enabled) {
+      apyEnabledCount++;
+      if (discountPct < minApyEnabledDiscount) minApyEnabledDiscount = discountPct;
+    }
+    apyUsdTiers.push({ discountPct, amountUsdc, enabled: rec.enabled });
+  }
+  apyUsdTiers.sort((a, b) => a.discountPct - b.discountPct);
+  if (apyUsdEnabled) {
+    if (apyEnabledCount === 0) {
+      throw new ContractError(400, 'invalid_config', '启用 apyUSD/USDC 时至少须启用一个 apyUSD 挂单档位');
+    }
+    for (const tier of apyUsdTiers) {
+      if (tier.enabled && tier.amountUsdc > maxTotalUsdc) {
+        throw new ContractError(400, 'invalid_config', `apyUSD 启用档位（-${tier.discountPct}%）单档金额 ${tier.amountUsdc} USDC 不能超过总上限 ${maxTotalUsdc} USDC`);
+      }
+    }
+    const shallowestApyBuyRatio = 1 - minApyEnabledDiscount / 100;
+    if (exitTargetRatio <= shallowestApyBuyRatio + 0.01) {
+      throw new ContractError(400, 'invalid_config', `回归退出目标比率（${exitTargetRatio}）须高于 apyUSD 最浅买单比率（${shallowestApyBuyRatio.toFixed(4)}）至少 0.01`);
+    }
+  }
+
   return {
     tiers,
     maxTotalUsdc,
@@ -241,6 +347,12 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
     maxStrcStaleSec,
     maxDailyLossUsd,
     minEthGas,
+    kyberEnabled,
+    kyberSharePct,
+    kyberProvisionalHedgeEnabled,
+    maxUnhedgedDustUsd,
+    apyUsdEnabled,
+    apyUsdTiers,
   };
 }
 
@@ -553,6 +665,8 @@ export interface ExitSellPricingInput {
   exitDiscountBps: number;
   anchor: ConservativeAnchorResult;
   fallbackAnchorCr: number;
+  baseAsset?: ApyxBaseAsset;
+  apyVaultRate?: number | null;
 }
 
 export type ExitSellPricingResult =
@@ -582,12 +696,16 @@ function positiveFinite(value: number | null | undefined): value is number {
  *   anchorCrAtCreate 优先记录当前保守锚或实时保守估值，缺值时回退链上 cappedCr / 建仓锚。
  */
 export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPricingResult {
-  const { curveSellPrice, urgent, exitTargetRatio, exitDiscountBps, anchor, fallbackAnchorCr } = input;
+  const { curveSellPrice, urgent, exitTargetRatio, exitDiscountBps, anchor, fallbackAnchorCr, baseAsset = 'apxUSD', apyVaultRate } = input;
+  const isApy = baseAsset === 'apyUSD';
+  const maxSellClamp = isApy ? 3.5 : 1.05;
   if (!positiveFinite(curveSellPrice)) {
     return {
       ok: false,
       code: 'spot_unavailable',
-      reason: '缺少新鲜 Curve apxUSD/USDC 卖出现价，拒绝回退低价挂单',
+      reason: isApy
+        ? '缺少新鲜 Curve apyUSD/USDC 卖出现价，拒绝回退低价挂单'
+        : '缺少新鲜 Curve apxUSD/USDC 卖出现价，拒绝回退低价挂单',
     };
   }
   if (!Number.isFinite(exitDiscountBps) || exitDiscountBps < 0 || exitDiscountBps >= 10_000) {
@@ -601,7 +719,7 @@ export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPri
   if (urgent) {
     const discountBps = Math.max(exitDiscountBps, 60);
     const rawLimit = curveSellPrice * (1 - discountBps / 10_000);
-    const sellLimitPrice = Math.round(Math.max(0.5, Math.min(1.05, rawLimit)) * 1e6) / 1e6;
+    const sellLimitPrice = Math.round(Math.max(0.5, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
     let anchorCrAtCreate: number;
     if (anchor.ok && positiveFinite(anchor.anchorCr)) {
       anchorCrAtCreate = anchor.anchorCr;
@@ -638,10 +756,18 @@ export function computeExitSellPricing(input: ExitSellPricingInput): ExitSellPri
         : '保守定价锚不可用，按 fail-closed 暂停挂出非紧急退出卖单',
     };
   }
+  if (isApy && !positiveFinite(apyVaultRate)) {
+    return {
+      ok: false,
+      code: 'anchor_unavailable',
+      reason: '缺少有效 apyUSD ERC-4626 金库汇率（apyVaultRate），按 fail-closed 暂停挂出非紧急退出卖单',
+    };
+  }
 
-  const floorTarget = anchor.anchorCr * exitTargetRatio * (1 - exitDiscountBps / 10_000);
+  const effectiveAnchorUsd = isApy ? anchor.anchorCr * (apyVaultRate as number) : anchor.anchorCr;
+  const floorTarget = effectiveAnchorUsd * exitTargetRatio * (1 - exitDiscountBps / 10_000);
   const rawLimit = Math.max(curveSellPrice * (1 - exitDiscountBps / 10_000), floorTarget);
-  const sellLimitPrice = Math.round(Math.max(0.5, Math.min(1.05, rawLimit)) * 1e6) / 1e6;
+  const sellLimitPrice = Math.round(Math.max(0.5, Math.min(maxSellClamp, rawLimit)) * 1e6) / 1e6;
   return {
     ok: true,
     sellLimitPrice,
@@ -671,7 +797,7 @@ export function computeBuyOrderAmounts(amountUsdc: number, limitPriceUsd: number
   effectiveLimitPrice: number;
 } {
   if (!Number.isFinite(amountUsdc) || amountUsdc <= 0) throw new RangeError('买单 USDC 金额无效');
-  if (!Number.isFinite(limitPriceUsd) || limitPriceUsd <= 0 || limitPriceUsd > 1.5) throw new RangeError('买单限价无效');
+  if (!Number.isFinite(limitPriceUsd) || limitPriceUsd <= 0 || limitPriceUsd > 3.5) throw new RangeError('买单限价无效');
   const sellAmountRaw = BigInt(Math.round(amountUsdc * 1e6));
   const priceScaled = BigInt(Math.round(limitPriceUsd * 1e8));
   if (sellAmountRaw <= 0n || priceScaled <= 0n) throw new RangeError('换算数量为零');
@@ -692,7 +818,7 @@ export function computeSellOrderAmounts(sellApxRaw: bigint, minPriceUsd: number)
   effectiveLimitPrice: number;
 } {
   if (sellApxRaw <= 0n) throw new RangeError('卖单 apxUSD 数量无效');
-  if (!Number.isFinite(minPriceUsd) || minPriceUsd <= 0 || minPriceUsd > 1.5) throw new RangeError('卖单最低价无效');
+  if (!Number.isFinite(minPriceUsd) || minPriceUsd <= 0 || minPriceUsd > 3.5) throw new RangeError('卖单最低价无效');
   const priceScaled = BigInt(Math.round(minPriceUsd * 1e8));
   if (priceScaled <= 0n) throw new RangeError('卖单限价标度为零');
   const buyAmountRaw = ceilDiv(sellApxRaw * priceScaled, DEC_DIFF_SCALE * PRICE_SCALE);
@@ -731,6 +857,59 @@ export function computeStrcHedgeQty(params: {
   if (anchorScaled <= 0n || ratioScaled <= 0n || refUnits <= 0n) return { targetNotionalUsd: 0, qty: '0' };
 
   const notional1e8 = (filledApxRaw * anchorScaled * ratioScaled) / (10n ** 24n);
+  const qtyUnits = (notional1e8 * (10n ** 28n)) / refUnits;
+  const floored = floorToStep(fromUnits(qtyUnits), qtyStep);
+  const targetNotionalUsd = Number(notional1e8) / 1e8;
+  return { targetNotionalUsd, qty: floored };
+}
+
+/** 计算 apyUSD 完整理论净值美元价（ERC-4626 full NAV = anchorCr * apyVaultRate）。 */
+export function computeApyFullNavUsd(anchorCr: number, apyVaultRate: number): number {
+  if (!Number.isFinite(anchorCr) || anchorCr <= 0 || !Number.isFinite(apyVaultRate) || apyVaultRate <= 0) {
+    throw new RangeError('计算 apyUSD full NAV 缺少有效的 anchorCr 或 apyVaultRate');
+  }
+  return Math.round(anchorCr * apyVaultRate * 1e6) / 1e6;
+}
+
+/**
+ * 统一计算 apxUSD 或 apyUSD 仓位的 Binance STRCUSDT 目标空单数量（全程定点 BigInt，严守 L208）：
+ * - apxUSD: notional = (filledQtyRaw / 1e18) * anchorCr * hedgeRatio
+ * - apyUSD: notional = (filledQtyRaw / 1e18) * apyVaultRate * anchorCr * hedgeRatio
+ */
+export function computeStrcHedgeQtyForAsset(params: {
+  baseAsset?: ApyxBaseAsset;
+  filledQtyRaw: bigint;
+  anchorCr: number;
+  apyVaultRate?: number | null;
+  hedgeRatio: number;
+  strcRefPrice: string;
+  qtyStep: string;
+}): { targetNotionalUsd: number; qty: string } {
+  const { baseAsset = 'apxUSD', filledQtyRaw, anchorCr, apyVaultRate, hedgeRatio, strcRefPrice, qtyStep } = params;
+  if (baseAsset !== 'apyUSD') {
+    return computeStrcHedgeQty({ filledApxRaw: filledQtyRaw, anchorCr, hedgeRatio, strcRefPrice, qtyStep });
+  }
+  if (filledQtyRaw <= 0n) return { targetNotionalUsd: 0, qty: '0' };
+  if (
+    !Number.isFinite(anchorCr) || anchorCr <= 0
+    || !Number.isFinite(hedgeRatio) || hedgeRatio <= 0
+    || typeof apyVaultRate !== 'number' || !Number.isFinite(apyVaultRate) || apyVaultRate <= 0
+  ) {
+    return { targetNotionalUsd: 0, qty: '0' };
+  }
+  let refUnits: bigint;
+  try {
+    refUnits = units(decimal(strcRefPrice, 'positive'));
+  } catch {
+    return { targetNotionalUsd: 0, qty: '0' };
+  }
+  const anchorScaled = BigInt(Math.round(anchorCr * 1e8));
+  const vaultRateScaled = BigInt(Math.round(apyVaultRate * 1e8));
+  const ratioScaled = BigInt(Math.round(hedgeRatio * 1e6));
+  if (anchorScaled <= 0n || vaultRateScaled <= 0n || ratioScaled <= 0n || refUnits <= 0n) {
+    return { targetNotionalUsd: 0, qty: '0' };
+  }
+  const notional1e8 = (filledQtyRaw * anchorScaled * vaultRateScaled * ratioScaled) / (10n ** 32n);
   const qtyUnits = (notional1e8 * (10n ** 28n)) / refUnits;
   const floored = floorToStep(fromUnits(qtyUnits), qtyStep);
   const targetNotionalUsd = Number(notional1e8) / 1e8;
@@ -807,6 +986,8 @@ export interface ApyxCowOrderRecord {
   operatorAddress: string | null;
   vaultEpoch: string | null;
   side: CowOrderSide;
+  baseAsset?: ApyxBaseAsset;
+  entryVaultRate?: number | null;
   tierIndex: number | null;
   positionId: string | null;
   owner: string;
@@ -845,6 +1026,12 @@ export interface ApyxPositionRecord {
   walletMode: ApyxWalletMode;
   vaultAddress: string | null;
   tradingAddress: string | null;
+  venue?: ApyxOrderVenue;
+  baseAsset?: ApyxBaseAsset;
+  entryVaultRate?: number | null;
+  kyberOrderHash?: string | null;
+  sourceFillTxHash?: string | null;
+  sourceFillLogIndex?: number | null;
   status: ApyxPositionStatus;
   apxQtyRaw: string;
   apxSoldRaw: string;
@@ -931,7 +1118,100 @@ export interface ApyxApproveTxRecord {
   error: string | null;
 }
 
-export type ApyxVaultTxKind = 'invalidate_orders' | 'bump_epoch' | 'emergency_pause';
+export type KyberOrderSide = 'buy' | 'sell';
+export type KyberOrderStatus =
+  | 'prepared'
+  | 'open'
+  | 'partial'
+  | 'canceling'
+  | 'filled'
+  | 'canceled'
+  | 'expired'
+  | 'rejected'
+  | 'unknown'
+  | 'attention';
+
+export function isTrackingKyberStatus(status: KyberOrderStatus): boolean {
+  return status === 'prepared' || status === 'open' || status === 'partial' || status === 'canceling' || status === 'unknown';
+}
+
+export interface ApyxKyberOrderRecord {
+  orderHash: string;
+  binanceAccountKey?: string | null;
+  mode: ApyxExecMode;
+  walletMode: ApyxWalletMode;
+  vaultAddress: string | null;
+  operatorAddress: string | null;
+  baseAsset: ApyxBaseAsset;
+  side: KyberOrderSide;
+  tierIndex: number | null;
+  positionId: string | null;
+  owner: string;
+  makerAsset: string;
+  takerAsset: string;
+  makingAmountRaw: string;
+  takingAmountRaw: string;
+  filledMakingRaw: string;
+  filledTakingRaw: string;
+  accountedTakingRaw: string;
+  feeBps: number;
+  feeConfig: string;
+  salt: string;
+  predicateHex: string;
+  orderJson: string;
+  limitPriceUsd: number;
+  anchorCrAtCreate: number;
+  entryVaultRate: number | null;
+  discountPct: number | null;
+  expiredAt: number;
+  protocolNonce: string;
+  status: KyberOrderStatus;
+  createdAt: number;
+  updatedAt: number;
+  cancelRequestedAt: number | null;
+  error: string | null;
+}
+
+export type KyberFillEventState =
+  | 'provisional_hedging'
+  | 'provisional_hedged'
+  | 'dust_accumulated'
+  | 'finalized'
+  | 'reorg_reverted';
+
+export interface ApyxKyberFillEventRecord {
+  txHash: string;
+  logIndex: number;
+  orderHash: string;
+  baseAsset: ApyxBaseAsset;
+  makingAmountRaw: string;
+  takingAmountRaw: string;
+  feeAmountRaw: string;
+  blockNumber: number;
+  blockHash: string;
+  confirmations: number;
+  state: KyberFillEventState;
+  positionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  error: string | null;
+}
+
+export interface ApyxKyberDustRecord {
+  baseAsset: ApyxBaseAsset;
+  walletAddress: string;
+  accumulatedQtyRaw: string;
+  accumulatedUsdcRaw: string;
+  accumulatedFeeRaw: string;
+  updatedAt: number;
+}
+
+export type ApyxVaultTxKind =
+  | 'invalidate_orders'
+  | 'bump_epoch'
+  | 'emergency_pause'
+  | 'cancel_kyber_orders'
+  | 'advance_kyber_nonce';
 
 export interface ApyxVaultTxRecord {
   txHash: string;
@@ -939,6 +1219,7 @@ export interface ApyxVaultTxRecord {
   operatorAddress: string;
   kind: ApyxVaultTxKind;
   orderUids: string[];
+  kyberOrdersJson?: string | null;
   nonce: number;
   gasLimit: string;
   maxFeePerGas: string;

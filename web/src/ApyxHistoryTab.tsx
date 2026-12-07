@@ -92,8 +92,8 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
             <thead>
               <tr>
                 <th>平仓时间 / 编号</th>
-                <th>模式</th>
-                <th className="num">买入 apxUSD</th>
+                <th>模式 / 通道</th>
+                <th className="num">买入标的</th>
                 <th className="num">入场 / 退出价</th>
                 <th className="num">STRC 空单量</th>
                 <th className="num">开空 / 平空均价</th>
@@ -121,14 +121,17 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
                       <small className="apyx-cell-sub">{fmtDateTime(item.closedAt)}</small>
                     </td>
                     <td>
-                      <span className={`apyx-pill ${item.mode === 'live' ? 'err' : 'info'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span>
+                      <span className={`apyx-pill ${item.mode === 'live' ? 'err' : 'info'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span>{' '}
+                      <span className={`apyx-pill ${item.venue === 'kyber' ? 'warn' : 'muted'}`}>{item.venue === 'kyber' ? 'Kyber' : 'CoW'}</span>
                       <small className="apyx-cell-sub">
                         {item.walletMode === 'vault'
                           ? `金库 ${shortHex(item.vaultAddress ?? item.tradingAddress, 6, 4)}`
                           : 'EOA'}
                       </small>
                     </td>
-                    <td className="num">{formatRawToken(item.apxQtyRaw, APYX_DECIMALS.apxUsd, 2)}</td>
+                    <td className="num">
+                      {formatRawToken(item.apxQtyRaw, APYX_DECIMALS.apxUsd, 2)} {item.baseAsset ?? 'apxUSD'}
+                    </td>
                     <td className="num">${item.entryAvgPriceUsd.toFixed(4)} → {item.exitAvgPriceUsd !== null ? `$${item.exitAvgPriceUsd.toFixed(4)}` : '—'}</td>
                     <td className="num">{item.hedgedStrcQty}</td>
                     <td className="num">{item.hedgeAvgPrice ?? '—'} → {item.unwindAvgPrice ?? '—'}</td>

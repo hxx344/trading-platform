@@ -37,6 +37,17 @@ export const COW_CONTRACTS = {
 } as const;
 export const COW_API_BASE = 'https://api.cow.fi/mainnet';
 export const COW_MAINNET_DOMAIN_SEPARATOR_HEX = '0xc078f884a2676e1345748b1feace7b0abee5d00ecadb6e574dcdd109a63e8943';
+
+/** 以太坊主网 KyberSwap DSLO Limit Order Protocol 核心合约与 API（已在主网实证，docs/apyx.md §13）。 */
+export const KYBER_DSLO_CONTRACTS = {
+  protocol: '0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c',
+  feeRecipient: '0x1111115af63bfbcc151e5753e2ea1a29c79d2f01',
+  router: '0x6131b5fae19ea4f9d964eac0408e4408b66337b5',
+} as const;
+export const KYBER_DSLO_DOMAIN_SEPARATOR_HEX = '0x6be3ed8321cd445839be95cf41496dbcf9e0521c8d780de0e2f49307215eca61';
+export const KYBER_LIMIT_ORDER_API_BASE = 'https://limit-order.kyberswap.com';
+export const KYBER_DSLO_FEE_UNITS = 100_000n;
+export const KYBER_DSLO_DEFAULT_FEE_UNITS = 100n; // 0.10%实测 Maker 费率
 export const APYX_WALLET_FILE = 'apyx-wallet.json';
 
 /** 金库身份读取须覆盖已确认的历史高度，区块时间允许滞后 120 秒或领先本机 30 秒。 */
@@ -60,14 +71,18 @@ export function isVaultRecoveryAction(intent: { action: string; amount?: unknown
     case 'withdrawETH':
     case 'rescueERC20':
     case 'revokeRelayerApprovals':
+    case 'revokeAllSpenderApprovals':
     case 'pause':
     case 'emergencyPause':
     case 'bumpOrderEpoch':
     case 'invalidateOrders':
+    case 'cancelProtocolOrders':
+    case 'advanceProtocolNonce':
     case 'cancelOwnershipTransfer':
     case 'acceptOwnership':
       return true;
     case 'approveRelayer':
+    case 'approveSpender':
       return typeof intent.amount === 'string' && /^0+(?:\.0+)?$/.test(intent.amount.trim());
     case 'setOperator':
       return typeof intent.newOperator === 'string' && /^0x0{40}$/i.test(intent.newOperator.trim());

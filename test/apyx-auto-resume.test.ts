@@ -2062,7 +2062,7 @@ test('#14 P2-3 / P3-3 回归：runtime_intent drainedAt 30m TTL 超期拒恢复�
     assert.equal(engine.stateView().autoResume?.state, 'pending', '主网监控暂不可用时应走瞬态退避重试');
 
     rpcOk = true;
-    cappedCr = 0.80; // 低于默认 minCappedCr=0.88
+    cappedCr = 0.75; // 低于默认 minCappedCr=0.80
     now += 10_000;
     await engine.tick();
     assert.equal(engine.stateView().status, 'stopped');

@@ -1801,9 +1801,9 @@ test('风控熔断（STRC 急跌、CR 单轮骤降、休市缺 STRC）、Binance
     assert.match(engine.stateView().blockReason ?? '', /L205/);
     localL205 = new Map();
 
-    // 3) 链上 CR 单轮骤降 2%（>= 1.5%）-> 立刻 halted
+    // 3) 链上 CR 单轮骤降 6%（>= 默认 5.0%）-> 立刻 halted
     now += 10_000;
-    snap = makeSnapshot({ now, cappedCr: 0.968, cappedCrRoundId: '11', strcMark: 97.05 });
+    snap = makeSnapshot({ now, cappedCr: 0.925, cappedCrRoundId: '11', strcMark: 97.05 });
     await engine.tick();
     assert.equal(engine.stateView().status, 'halted');
     assert.match(engine.stateView().haltReason ?? '', /Capped CR 单轮骤降/);
@@ -6184,13 +6184,13 @@ test('自动退出卖单保守定价锚（观察与实盘 EOA）：休市/滞后
       '实盘休市 Binance 盘口不可用时严禁回落监控公开报价，unwinding 非紧急卖单必须 fail-closed',
     );
 
-    // 边界 B（liveEstimatedCr 跌破 minCappedCr=0.85）：STRC=80 -> liveEstimatedCr=0.8316 < 0.85 -> fail-closed
+    // 边界 B（liveEstimatedCr 跌破默认 minCappedCr=0.80）：STRC=70 -> liveEstimatedCr=0.7524 < 0.80 -> fail-closed
     quoteMode = 'normal';
-    bnState.bid = '79.95';
-    bnState.ask = '80.05';
+    bnState.bid = '69.95';
+    bnState.ask = '70.05';
     now += 5_000;
     snap = makeSnapshot({
-      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 80, curveSell: 0.82, curveBuy: 0.822,
+      now, cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcMark: 70, curveSell: 0.74, curveBuy: 0.742,
     });
     await liveEngine.tick();
     assert.equal(
@@ -6997,16 +6997,22 @@ test('RPC 降耗回归 A：Multicall3 3/5 条同块两批断言、非主网优�
             const [subCalls] = MULTICALL3_IFACE.decodeFunctionData('aggregate3', p.data) as unknown as [
               Array<{ target: string; allowFailure: boolean; callData: string }>,
             ];
-            assert.equal(subCalls.length, 8);
+            assert.equal(subCalls.length, 13);
             assert.equal(subCalls[7]!.allowFailure, true, 'vault.getEthBalance 须允许失败隔离');
+            for (let k = 8; k < 13; k++) {
+              assert.equal(subCalls[k]!.allowFailure, true, `v3 扩展槽位 #${k} 须允许失败隔离`);
+            }
             const resList = subCalls.map((_sc, idx) => {
               if (idx === 0) return { success: true, returnData: abiCoder.encode(['uint256'], [25_000_123n]) };
               if (idx === 1) return { success: true, returnData: abiCoder.encode(['uint256'], [blockTs]) };
               if (idx === 2) return { success: true, returnData: abiCoder.encode(['uint256'], [200_000_000_000_000_000n]) };
               if (idx <= 6) return { success: true, returnData: abiCoder.encode(['uint256'], [5_000_000_000n]) };
-              return failVaultEth
-                ? { success: false, returnData: '0x' }
-                : { success: true, returnData: abiCoder.encode(['uint256'], [12345n]) };
+              if (idx === 7) {
+                return failVaultEth
+                  ? { success: false, returnData: '0x' }
+                  : { success: true, returnData: abiCoder.encode(['uint256'], [12345n]) };
+              }
+              return { success: true, returnData: abiCoder.encode(['uint256'], [0n]) };
             });
             return { ok: true, result: MULTICALL3_IFACE.encodeFunctionResult('aggregate3', [resList]) };
           }

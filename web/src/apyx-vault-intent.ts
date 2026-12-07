@@ -9,6 +9,8 @@ import {
   APYX_DECIMALS,
   COW_CONTRACTS,
   COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+  KYBER_DSLO_CONTRACTS,
+  KYBER_DSLO_DOMAIN_SEPARATOR_HEX,
   vaultHeadIsCurrent,
 } from '../../src/apyx/contracts.ts';
 import type { SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
@@ -19,7 +21,10 @@ import { normalizeChainIdHex, type Eip1193Provider } from './eth-browser-wallet.
 
 const COW_SIGNER_VAULT_ABI = [
   'function approveRelayer(address token, uint256 expectedAllowance, uint256 amount)',
+  'function approveSpender(address spender, address token, uint256 expectedAllowance, uint256 amount)',
   'function revokeRelayerApprovals()',
+  'function revokeAllSpenderApprovals()',
+  'function advanceProtocolNonce()',
   'function setGuardConfig((uint256 maxBuyPrice, uint256 minSellPrice, uint16 maxOrderDuration, bool allowSellOrders) newConfig)',
   'function setOperator(address newOperator)',
   'function pause()',
@@ -34,13 +39,19 @@ const COW_SIGNER_VAULT_ABI = [
   'function getState() view returns (address owner, address pendingOwner, address operator, bool paused, uint256 orderEpoch, address settlement, address vaultRelayer, address quoteToken, address baseToken, uint8 quoteDecimals, uint8 baseDecimals, uint256 maxBuyPrice, uint256 minSellPrice, uint16 maxOrderDuration, bool allowSellOrders, bytes32 domainSeparator, bytes32 cowDomainSeparator)',
 ] as const;
 
+const COW_SIGNER_VAULT_V3_ABI = [
+  'function setGuardConfig((uint256 maxBuyPrice, uint256 minSellPrice, uint16 maxOrderDuration, bool allowSellOrders, uint256 secondaryMaxBuyPrice, uint256 secondaryMinSellPrice, bool allowSecondarySellOrders, uint32 maxProtocolFeeUnits) newConfig)',
+  'function getState() view returns (address owner, address pendingOwner, address operator, bool paused, uint256 orderEpoch, address settlement, address vaultRelayer, address quoteToken, address baseToken, uint8 quoteDecimals, uint8 baseDecimals, uint256 maxBuyPrice, uint256 minSellPrice, uint16 maxOrderDuration, bool allowSellOrders, bytes32 domainSeparator, bytes32 cowDomainSeparator, address limitOrderProtocol, bytes32 limitOrderDomainSeparator, address protocolFeeRecipient, uint32 maxProtocolFeeUnits, address secondaryBaseToken, uint8 secondaryBaseDecimals, uint256 secondaryMaxBuyPrice, uint256 secondaryMinSellPrice, bool allowSecondarySellOrders, uint256 protocolNonce, uint256 vaultVersion)',
+] as const;
+
 const vaultIface = new Interface(COW_SIGNER_VAULT_ABI);
+const vaultV3Iface = new Interface(COW_SIGNER_VAULT_V3_ABI);
 const erc20Iface = new Interface([
   'function transfer(address,uint256)',
   'function allowance(address,address) view returns (uint256)',
 ]);
 
-export type StrictAbiWordType = 'address' | 'bool' | 'uint8' | 'uint16' | 'uint128' | 'uint256' | 'bytes32';
+export type StrictAbiWordType = 'address' | 'bool' | 'uint8' | 'uint16' | 'uint32' | 'uint128' | 'uint256' | 'bytes32';
 
 const COW_GET_STATE_WORD_TYPES: readonly StrictAbiWordType[] = [
   'address', // owner
@@ -60,6 +71,21 @@ const COW_GET_STATE_WORD_TYPES: readonly StrictAbiWordType[] = [
   'bool',    // allowSellOrders
   'bytes32', // domainSeparator
   'bytes32', // cowDomainSeparator
+];
+
+const COW_GET_STATE_V3_WORD_TYPES: readonly StrictAbiWordType[] = [
+  ...COW_GET_STATE_WORD_TYPES,
+  'address', // limitOrderProtocol
+  'bytes32', // limitOrderDomainSeparator
+  'address', // protocolFeeRecipient
+  'uint32',  // maxProtocolFeeUnits
+  'address', // secondaryBaseToken
+  'uint8',   // secondaryBaseDecimals
+  'uint256', // secondaryMaxBuyPrice
+  'uint256', // secondaryMinSellPrice
+  'bool',    // allowSecondarySellOrders
+  'uint256', // protocolNonce
+  'uint256', // vaultVersion
 ];
 
 /**
@@ -94,6 +120,10 @@ export function assertStrictAbiWords(rawHex: unknown, wordTypes: readonly Strict
       if (word.slice(0, 60) !== '0'.repeat(60)) {
         throw new Error(`${label} 第 ${i + 1} 项 uint16 高位存在非零脏位`);
       }
+    } else if (kind === 'uint32') {
+      if (word.slice(0, 56) !== '0'.repeat(56)) {
+        throw new Error(`${label} 第 ${i + 1} 项 uint32 高位存在非零脏位`);
+      }
     } else if (kind === 'uint128') {
       if (word.slice(0, 32) !== '0'.repeat(32)) {
         throw new Error(`${label} 第 ${i + 1} 项 uint128 高位存在非零脏位`);
@@ -109,12 +139,19 @@ export function operatorAddressFromKey(key: string): string {
 }
 
 export function guardIntentSummary(g: SerializedVaultGuardConfig): string {
-  return [
+  const parts = [
     `静态最高买价 $${formatUnits(g.maxBuyPrice, 8)}`,
     `静态最低卖价 $${formatUnits(g.minSellPrice, 8)}`,
     `最长有效期 ${g.maxOrderDuration} 秒`,
     `${g.allowSellOrders ? '允许' : '禁止'}卖单`,
-  ].join('，');
+  ];
+  if (g.secondaryMaxBuyPrice !== undefined || g.maxProtocolFeeUnits !== undefined) {
+    if (g.secondaryMaxBuyPrice !== undefined) parts.push(`apyUSD 最高买价 $${formatUnits(g.secondaryMaxBuyPrice, 8)}`);
+    if (g.secondaryMinSellPrice !== undefined) parts.push(`apyUSD 最低卖价 $${formatUnits(g.secondaryMinSellPrice, 8)}`);
+    if (g.allowSecondarySellOrders !== undefined) parts.push(`apyUSD ${g.allowSecondarySellOrders ? '允许' : '禁止'}卖单`);
+    if (g.maxProtocolFeeUnits !== undefined) parts.push(`Kyber 最高费率 ${(g.maxProtocolFeeUnits / 1000).toFixed(2)}%`);
+  }
+  return parts.join('，');
 }
 
 /** 仅编码浏览器本地已确认的操作参数，不信任服务端返回的 calldata 字节。 */
@@ -139,26 +176,72 @@ export function encodeVaultIntent(intent: VaultIntent): VaultOwnerCalldataReply 
       description = `从签名钱包向金库 ${intent.vaultAddress} 转入 ${intent.amount} USDC`;
       break;
     case 'approveRelayer': {
-      const usdc = intent.token === 'USDC';
-      const tokenAddress = (usdc ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd).toLowerCase();
-      const decimals = usdc ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
+      const tokenAddress = (intent.token === 'USDC'
+        ? APYX_CONTRACTS.usdc
+        : intent.token === 'apyUSD'
+          ? APYX_CONTRACTS.apyUsd
+          : APYX_CONTRACTS.apxUsd).toLowerCase();
+      const decimals = intent.token === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
       const amount = parseUnits(intent.amount, decimals);
-      const expectedAllowance = BigInt(intent.expectedAllowanceRaw);
+      // FE P1-3：撤销授权（amount=0）与后端一致强制 expectedAllowance=0，避免并发消耗时本地与后端编码分叉
+      const expectedAllowance = amount === 0n ? 0n : BigInt(intent.expectedAllowanceRaw);
       params = [tokenAddress, expectedAllowance, amount];
       description = amount === 0n
         ? `撤销 ${intent.token} 对 ${COW_CONTRACTS.vaultRelayer} 的授权`
         : `将 ${intent.token} 对 ${COW_CONTRACTS.vaultRelayer} 的额度从 ${formatUnits(expectedAllowance, decimals)} 改为 ${intent.amount}，当前额度须等于已确认值`;
       break;
     }
-    case 'setGuardConfig':
-      params = [{
-        maxBuyPrice: BigInt(intent.guardConfig.maxBuyPrice),
-        minSellPrice: BigInt(intent.guardConfig.minSellPrice),
-        maxOrderDuration: intent.guardConfig.maxOrderDuration,
-        allowSellOrders: intent.guardConfig.allowSellOrders,
-      }];
+    case 'approveSpender': {
+      const spender = address(intent.spender);
+      const allowedSpenders = new Set([
+        COW_CONTRACTS.vaultRelayer.toLowerCase(),
+        KYBER_DSLO_CONTRACTS.protocol.toLowerCase(),
+      ]);
+      if (!allowedSpenders.has(spender)) {
+        throw new Error(`被授权协议地址不在白名单（仅允许 GPv2VaultRelayer 或 KyberSwap DSLO）：${intent.spender}`);
+      }
+      const tokenAddress = (intent.token === 'USDC'
+        ? APYX_CONTRACTS.usdc
+        : intent.token === 'apyUSD'
+          ? APYX_CONTRACTS.apyUsd
+          : APYX_CONTRACTS.apxUsd).toLowerCase();
+      const decimals = intent.token === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
+      const amount = parseUnits(intent.amount, decimals);
+      const expectedAllowance = amount === 0n ? 0n : BigInt(intent.expectedAllowanceRaw);
+      const spenderLabel = spender === KYBER_DSLO_CONTRACTS.protocol.toLowerCase() ? 'KyberSwap DSLO' : 'GPv2VaultRelayer';
+      params = [spender, tokenAddress, expectedAllowance, amount];
+      description = amount === 0n
+        ? `撤销 ${intent.token} 对 ${spenderLabel} (${spender}) 的授权`
+        : `将 ${intent.token} 对 ${spenderLabel} (${spender}) 的额度从 ${formatUnits(expectedAllowance, decimals)} 改为 ${intent.amount}，当前额度须等于已确认值`;
+      break;
+    }
+    case 'setGuardConfig': {
+      const isV3 = intent.vaultVersion === 3
+        || intent.guardConfig.secondaryMaxBuyPrice !== undefined
+        || intent.guardConfig.maxProtocolFeeUnits !== undefined;
+      if (isV3) {
+        abi = vaultV3Iface;
+        params = [{
+          maxBuyPrice: BigInt(intent.guardConfig.maxBuyPrice),
+          minSellPrice: BigInt(intent.guardConfig.minSellPrice),
+          maxOrderDuration: intent.guardConfig.maxOrderDuration,
+          allowSellOrders: intent.guardConfig.allowSellOrders,
+          secondaryMaxBuyPrice: BigInt(intent.guardConfig.secondaryMaxBuyPrice ?? '0'),
+          secondaryMinSellPrice: BigInt(intent.guardConfig.secondaryMinSellPrice ?? '0'),
+          allowSecondarySellOrders: Boolean(intent.guardConfig.allowSecondarySellOrders),
+          maxProtocolFeeUnits: intent.guardConfig.maxProtocolFeeUnits ?? 0,
+        }];
+      } else {
+        params = [{
+          maxBuyPrice: BigInt(intent.guardConfig.maxBuyPrice),
+          minSellPrice: BigInt(intent.guardConfig.minSellPrice),
+          maxOrderDuration: intent.guardConfig.maxOrderDuration,
+          allowSellOrders: intent.guardConfig.allowSellOrders,
+        }];
+      }
       description = `修改金库静态护栏：${guardIntentSummary(intent.guardConfig)}`;
       break;
+    }
     case 'setOperator':
       params = [address(intent.newOperator)];
       description = `将 Operator 设置为 ${intent.newOperator}`;
@@ -170,7 +253,13 @@ export function encodeVaultIntent(intent: VaultIntent): VaultOwnerCalldataReply 
     case 'withdrawToken':
     case 'rescueERC20': {
       const token = address(intent.tokenAddress);
-      const symbol = token === APYX_CONTRACTS.usdc.toLowerCase() ? 'USDC' : token === APYX_CONTRACTS.apxUsd.toLowerCase() ? 'apxUSD' : null;
+      const symbol = token === APYX_CONTRACTS.usdc.toLowerCase()
+        ? 'USDC'
+        : token === APYX_CONTRACTS.apxUsd.toLowerCase()
+          ? 'apxUSD'
+          : token === APYX_CONTRACTS.apyUsd.toLowerCase()
+            ? 'apyUSD'
+            : null;
       params = [token, address(intent.to)];
       let qty = '全部';
       if (intent.action === 'withdrawToken') {
@@ -184,9 +273,11 @@ export function encodeVaultIntent(intent: VaultIntent): VaultOwnerCalldataReply 
       params = [address(intent.to), BigInt(intent.amountWei)];
       description = `提取 ${formatUnits(intent.amountWei, 18)} ETH 至 ${intent.to}`;
       break;
-    case 'revokeRelayerApprovals': description = '撤销 USDC 与 apxUSD 对 CoW Relayer 的全部授权'; break;
-    case 'pause': description = '暂停金库 CoW 签名'; break;
-    case 'unpause': description = '恢复金库 CoW 签名'; break;
+    case 'revokeRelayerApprovals': description = '撤销对 CoW Relayer 的全部代币授权'; break;
+    case 'revokeAllSpenderApprovals': description = '撤销对 CoW Relayer 与 KyberSwap DSLO 的全部代币授权'; break;
+    case 'advanceProtocolNonce': description = '递增 KyberSwap DSLO protocolNonce，作废全部在途 Kyber 限价单'; break;
+    case 'pause': description = '暂停金库全部签单'; break;
+    case 'unpause': description = '恢复金库签单'; break;
     case 'bumpOrderEpoch': description = '递增 orderEpoch，作废当前代次的全部订单'; break;
     case 'acceptOwnership': description = '接受待移交的金库所有权'; break;
     case 'cancelOwnershipTransfer': description = '取消尚未完成的金库所有权移交'; break;
@@ -229,6 +320,7 @@ export function verifyVaultIntent(local: VaultOwnerCalldataReply, remote: unknow
 
 export interface VerifiedWalletVaultState {
   blockNumber?: number;
+  vaultVersion: 2 | 3;
   onchainOwner: string;
   onchainPendingOwner: string;
   onchainOperator: string;
@@ -259,8 +351,15 @@ export async function verifyWalletVault(
   const target = pin.vaultAddress.toLowerCase();
   const stateData = vaultIface.encodeFunctionData('getState');
   const positive = !isVaultRecoveryIntent(intent);
-  const approvalToken = intent.action === 'approveRelayer' && positive
-    ? (intent.token === 'USDC' ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd)
+  const approvalCheck = (intent.action === 'approveRelayer' || intent.action === 'approveSpender') && positive
+    ? {
+      token: intent.token === 'USDC'
+        ? APYX_CONTRACTS.usdc
+        : intent.token === 'apyUSD'
+          ? APYX_CONTRACTS.apyUsd
+          : APYX_CONTRACTS.apxUsd,
+      spender: intent.action === 'approveSpender' ? intent.spender : COW_CONTRACTS.vaultRelayer,
+    }
     : null;
   const minHeight = options.minBlockNumber !== undefined && Number.isSafeInteger(options.minBlockNumber) && options.minBlockNumber > 0
     ? options.minBlockNumber
@@ -288,8 +387,8 @@ export async function verifyWalletVault(
   const [code, rawState, allowance] = await Promise.all([
     rpc('eth_getCode', [target, block]),
     rpc('eth_call', [{ from: pin.owner.toLowerCase(), to: target, data: stateData }, block]),
-    approvalToken
-      ? rpc('eth_call', [{ to: approvalToken, data: erc20Iface.encodeFunctionData('allowance', [target, COW_CONTRACTS.vaultRelayer]) }, block])
+    approvalCheck
+      ? rpc('eth_call', [{ to: approvalCheck.token, data: erc20Iface.encodeFunctionData('allowance', [target, approvalCheck.spender]) }, block])
       : null,
   ]);
   checkHead();
@@ -299,19 +398,35 @@ export async function verifyWalletVault(
   if (typeof rawState !== 'string' || rawState.length <= 2) {
     throw new Error('钱包节点未能以冷钱包 Owner 身份读取金库状态 getState()');
   }
-  const strictStateHex = assertStrictAbiWords(rawState, COW_GET_STATE_WORD_TYPES, 'getState()');
-  const state = vaultIface.decodeFunctionResult('getState', strictStateHex);
+  const isV3State = rawState.length === 2 + COW_GET_STATE_V3_WORD_TYPES.length * 64;
+  const strictStateHex = assertStrictAbiWords(
+    rawState,
+    isV3State ? COW_GET_STATE_V3_WORD_TYPES : COW_GET_STATE_WORD_TYPES,
+    'getState()',
+  );
+  const state = (isV3State ? vaultV3Iface : vaultIface).decodeFunctionResult('getState', strictStateHex);
   const onchainOwner = String(state.owner).toLowerCase();
   const onchainPendingOwner = String(state.pendingOwner).toLowerCase();
   const onchainOperator = String(state.operator).toLowerCase();
   const onchainPaused = Boolean(state.paused);
   const onchainEpoch = BigInt(state.orderEpoch);
-  const onchainGuard: SerializedVaultGuardConfig = {
-    maxBuyPrice: BigInt(state.maxBuyPrice).toString(),
-    minSellPrice: BigInt(state.minSellPrice).toString(),
-    maxOrderDuration: Number(state.maxOrderDuration),
-    allowSellOrders: Boolean(state.allowSellOrders),
-  };
+  const onchainGuard: SerializedVaultGuardConfig = isV3State
+    ? {
+      maxBuyPrice: BigInt(state.maxBuyPrice).toString(),
+      minSellPrice: BigInt(state.minSellPrice).toString(),
+      maxOrderDuration: Number(state.maxOrderDuration),
+      allowSellOrders: Boolean(state.allowSellOrders),
+      secondaryMaxBuyPrice: BigInt(state.secondaryMaxBuyPrice).toString(),
+      secondaryMinSellPrice: BigInt(state.secondaryMinSellPrice).toString(),
+      allowSecondarySellOrders: Boolean(state.allowSecondarySellOrders),
+      maxProtocolFeeUnits: Number(state.maxProtocolFeeUnits),
+    }
+    : {
+      maxBuyPrice: BigInt(state.maxBuyPrice).toString(),
+      minSellPrice: BigInt(state.minSellPrice).toString(),
+      maxOrderDuration: Number(state.maxOrderDuration),
+      allowSellOrders: Boolean(state.allowSellOrders),
+    };
 
   if (!sameAddress(onchainOwner, pin.owner) || sameAddress(onchainOwner, target) || sameAddress(onchainOwner, onchainOperator)) {
     throw new Error('钱包节点读取的冷钱包 Owner 与本机身份不一致');
@@ -334,6 +449,70 @@ export async function verifyWalletVault(
   ) {
     throw new Error('钱包节点读取的金库协议地址、币对或自定义 EIP-712 域分隔符与本机核对不一致');
   }
+  if (isV3State) {
+    if (Number(state.vaultVersion) !== 3) {
+      throw new Error('钱包节点读取的 v3 金库版本号异常');
+    }
+    const loProto = String(state.limitOrderProtocol).toLowerCase();
+    if (!isZeroEthAddress(loProto)) {
+      if (
+        !sameAddress(loProto, KYBER_DSLO_CONTRACTS.protocol)
+        || String(state.limitOrderDomainSeparator).toLowerCase() !== KYBER_DSLO_DOMAIN_SEPARATOR_HEX.toLowerCase()
+        || !sameAddress(state.protocolFeeRecipient, KYBER_DSLO_CONTRACTS.feeRecipient)
+      ) {
+        throw new Error('钱包节点读取的 v3 金库 KyberSwap DSLO 协议地址、域分隔符或费率接收地址与预期不一致');
+      }
+    }
+    const secBase = String(state.secondaryBaseToken).toLowerCase();
+    if (!isZeroEthAddress(secBase)) {
+      if (!sameAddress(secBase, APYX_CONTRACTS.apyUsd) || Number(state.secondaryBaseDecimals) !== APYX_DECIMALS.apyUsd) {
+        throw new Error('钱包节点读取的 v3 金库副标的代币地址或精度与 apyUSD 不一致');
+      }
+    }
+    // FE P1-2 & P1-3：链上确认为 v3 金库时，强校操作与已配置协议/副标的匹配及 setGuardConfig 版本一致
+    if (
+      (intent.action === 'advanceProtocolNonce'
+        || (intent.action === 'approveSpender' && sameAddress(intent.spender, KYBER_DSLO_CONTRACTS.protocol)))
+      && isZeroEthAddress(loProto)
+    ) {
+      throw new Error('当前 v3 金库未启用 KyberSwap DSLO 协议，禁止执行该操作');
+    }
+    if (
+      (intent.action === 'approveRelayer' || intent.action === 'approveSpender')
+      && intent.token === 'apyUSD'
+      && isZeroEthAddress(secBase)
+    ) {
+      throw new Error('当前 v3 金库未启用 apyUSD 副标的，禁止授权 apyUSD');
+    }
+    if (intent.action === 'setGuardConfig') {
+      const intentIsV3 = intent.vaultVersion === 3
+        || intent.guardConfig.secondaryMaxBuyPrice !== undefined
+        || intent.guardConfig.maxProtocolFeeUnits !== undefined;
+      if (!intentIsV3) {
+        throw new Error('当前链上金库为 v3，禁止发送 v2 护栏载荷（请载入或选择 v3 护栏后再签发）');
+      }
+    }
+  } else {
+    // FE P1-2 & P1-3：链上确认为 v2 金库时，严禁发送 v3 专属方法、apyUSD 授权或 v3 护栏载荷
+    if (
+      intent.action === 'approveSpender'
+      || intent.action === 'revokeAllSpenderApprovals'
+      || intent.action === 'advanceProtocolNonce'
+    ) {
+      throw new Error(`当前链上金库为 v2，不支持 v3 专属操作 ${intent.action}`);
+    }
+    if (intent.action === 'approveRelayer' && intent.token === 'apyUSD') {
+      throw new Error('当前链上金库为 v2，不支持 apyUSD 授权');
+    }
+    if (intent.action === 'setGuardConfig') {
+      const intentIsV3 = intent.vaultVersion === 3
+        || intent.guardConfig.secondaryMaxBuyPrice !== undefined
+        || intent.guardConfig.maxProtocolFeeUnits !== undefined;
+      if (intentIsV3) {
+        throw new Error('当前链上金库为 v2，禁止发送 v3 护栏载荷');
+      }
+    }
+  }
   if (intent.action === 'acceptOwnership') {
     if (
       isZeroEthAddress(onchainPendingOwner)
@@ -347,10 +526,10 @@ export async function verifyWalletVault(
   if (positive && (!sameAddress(onchainOperator, pin.operator) || !isZeroEthAddress(onchainPendingOwner) || onchainEpoch <= 0n)) {
     throw new Error('钱包节点未能核实当前 Operator、orderEpoch 或所有权移交状态');
   }
-  if (positive && onchainPaused && (intent.action === 'approveRelayer' || intent.action === 'depositUsdc')) {
+  if (positive && onchainPaused && (intent.action === 'approveRelayer' || intent.action === 'approveSpender' || intent.action === 'depositUsdc')) {
     throw new Error('钱包节点显示金库已锁定');
   }
-  if (intent.action === 'approveRelayer' && positive) {
+  if ((intent.action === 'approveRelayer' || intent.action === 'approveSpender') && positive) {
     const strictAllowanceHex = assertStrictAbiWords(allowance, ['uint256'], 'allowance()');
     if (BigInt(erc20Iface.decodeFunctionResult('allowance', strictAllowanceHex)[0]) !== BigInt(intent.expectedAllowanceRaw)) {
       throw new Error('钱包节点读取的当前额度与已确认值不同，请刷新后重新预览');
@@ -358,6 +537,7 @@ export async function verifyWalletVault(
   }
   return {
     ...(needLatestBlock && Number.isSafeInteger(height) && height > 0 ? { blockNumber: height } : {}),
+    vaultVersion: isV3State ? 3 : 2,
     onchainOwner,
     onchainPendingOwner,
     onchainOperator,

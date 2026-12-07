@@ -216,8 +216,8 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
 
   // Phase 0/1 新增 10 项配置字段严格校验 + 向后兼容旧库省略字段自动填充默认值
   assert.equal(valid.maxDiscountPct, 22);
-  assert.equal(valid.crDropStepPct, 3);
-  assert.equal(valid.minCappedCr, 0.88);
+  assert.equal(valid.crDropStepPct, 5);
+  assert.equal(valid.minCappedCr, 0.8);
   assert.equal(valid.offHoursMaxSafeLtvPct, 58);
   assert.equal(valid.exitMaxBorrowApyPct, 45);
   assert.equal(valid.marketKey, 'apyusd-usdc');
@@ -251,7 +251,7 @@ test('validateFlashLoopConfig：默认配置合法，且严守全部硬边界与
   }
   const upgraded = validateFlashLoopConfig(legacyRaw);
   assert.equal(upgraded.maxDiscountPct, 22);
-  assert.equal(upgraded.minCappedCr, 0.88);
+  assert.equal(upgraded.minCappedCr, 0.8);
   assert.equal(upgraded.marketKey, 'apyusd-usdc');
 });
 

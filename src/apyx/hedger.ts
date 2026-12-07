@@ -13,12 +13,13 @@ import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import type { ApyxExecStore } from './exec-store.ts';
 import {
   APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED,
-  computeStrcHedgeQty,
+  computeStrcHedgeQtyForAsset,
   estimatedStrcFeeUsd,
   hedgeAccountKey,
   isPositionApxCleared,
   priceAtOffsetBps,
   sanitizeExecError,
+  type ApyxBaseAsset,
   type ApyxExecConfig,
   type ApyxHedgeRecord,
   type ApyxHedgeRole,
@@ -698,9 +699,15 @@ export class ApyxStrcHedger {
     hedgeRatio: number;
     strcRefPrice: string;
     rules: ApyxStrcRulesView;
+    baseAsset?: ApyxBaseAsset;
+    apyVaultRate?: number | null;
   }): { ok: boolean; qty: string; notionalUsd: number; reason: string | null } {
     if (!Number.isFinite(params.anchorCr) || params.anchorCr <= 0) {
       return { ok: false, qty: '0', notionalUsd: 0, reason: '缺少有效的实时定价锚（fail-closed），无法核算对冲量' };
+    }
+    const baseAsset = params.baseAsset ?? 'apxUSD';
+    if (baseAsset === 'apyUSD' && (!params.apyVaultRate || !Number.isFinite(params.apyVaultRate) || params.apyVaultRate <= 0)) {
+      return { ok: false, qty: '0', notionalUsd: 0, reason: '缺少有效的 apyUSD 兑换率 apyVaultRate（fail-closed），无法核算对冲量' };
     }
     const refPriceNum = Number(params.strcRefPrice);
     if (!params.strcRefPrice || !Number.isFinite(refPriceNum) || refPriceNum <= 0) {
@@ -709,10 +716,12 @@ export class ApyxStrcHedger {
     if (!Number.isFinite(params.amountUsdc) || params.amountUsdc <= 0 || !Number.isFinite(params.limitPriceUsd) || params.limitPriceUsd <= 0) {
       return { ok: false, qty: '0', notionalUsd: 0, reason: '挂单金额或限价无效（fail-closed），无法核算对冲量' };
     }
-    const estApxRaw = BigInt(Math.round((params.amountUsdc / params.limitPriceUsd) * 1e6)) * 10n ** 12n;
-    const { qty, targetNotionalUsd } = computeStrcHedgeQty({
-      filledApxRaw: estApxRaw,
+    const estBaseRaw = BigInt(Math.round((params.amountUsdc / params.limitPriceUsd) * 1e6)) * 10n ** 12n;
+    const { qty, targetNotionalUsd } = computeStrcHedgeQtyForAsset({
+      baseAsset,
+      filledQtyRaw: estBaseRaw,
       anchorCr: params.anchorCr,
+      apyVaultRate: params.apyVaultRate ?? null,
       hedgeRatio: params.hedgeRatio,
       strcRefPrice: params.strcRefPrice,
       qtyStep: params.rules.qtyStep,
@@ -879,7 +888,7 @@ export class ApyxStrcHedger {
         ? (pos.status === 'hedging' || (params.allowProvisionalHedge === true && pos.status === 'provisional_hedging'))
         : (pos.status === 'hedged'
           || pos.status === 'unwinding'
-          || (pos.status === 'attention' && params.manualClose === true)
+          || (pos.status === 'attention' && (params.manualClose === true || params.reorgUnwind === true))
           || ((pos.status === 'provisional_hedging' || pos.status === 'provisional_hedged') && params.reorgUnwind === true)));
     const blocked = '持仓状态已变化，请核对成交与 STRC 对冲';
     if (signal.aborted) {
@@ -936,9 +945,11 @@ export class ApyxStrcHedger {
       if (gap) {
         targetQty = unwindAtStep(gap, step);
       } else {
-        const computed = computeStrcHedgeQty({
-          filledApxRaw: BigInt(pos.apxQtyRaw),
+        const computed = computeStrcHedgeQtyForAsset({
+          baseAsset: pos.baseAsset ?? 'apxUSD',
+          filledQtyRaw: BigInt(pos.apxQtyRaw),
           anchorCr: pos.anchorCrAtEntry,
+          apyVaultRate: pos.entryVaultRate ?? null,
           hedgeRatio: pos.hedgeRatio,
           strcRefPrice: refStr,
           qtyStep: step,
@@ -1027,9 +1038,11 @@ export class ApyxStrcHedger {
     pos = this.store.getPosition(positionId);
     if (!canSend(pos)) return { ok: false, filledQty: '0', avgPrice: null, remainingQty: '0', attentionReason: blocked };
     if (role === 'hedge') {
-      const computed = computeStrcHedgeQty({
-        filledApxRaw: BigInt(pos.apxQtyRaw),
+      const computed = computeStrcHedgeQtyForAsset({
+        baseAsset: pos.baseAsset ?? 'apxUSD',
+        filledQtyRaw: BigInt(pos.apxQtyRaw),
         anchorCr: pos.anchorCrAtEntry,
+        apyVaultRate: pos.entryVaultRate ?? null,
         hedgeRatio: pos.hedgeRatio,
         strcRefPrice: book.bid,
         qtyStep: rules.qtyStep,

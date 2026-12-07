@@ -6,9 +6,18 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { AbiCoder, computeAddress, keccak256, recoverAddress, Transaction } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
-import { APYX_CONTRACTS, COW_CONTRACTS, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS, KYBER_DSLO_DOMAIN_SEPARATOR_HEX, MORPHO_CORE_MARKETS } from '../src/apyx/contracts.ts';
 import type { CowClient, CowRemoteOrder } from '../src/apyx/cow-client.ts';
 import { COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../src/apyx/cow-eip712.ts';
+import type { KyberClient } from '../src/apyx/kyber-client.ts';
+import {
+  computeKyberOrderDigest,
+  encodeKyberLinearGetters,
+  encodeKyberNonceCall,
+  encodeKyberRemainingRawCall,
+  encodeKyberStandardPredicate,
+  packKyberFeeConfig,
+} from '../src/apyx/kyber-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import { createApyxFeed } from '../src/apyx/feed.ts';
@@ -35,9 +44,10 @@ import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
 import { createApyxStore } from '../src/apyx/store.ts';
 import {
-  DEFAULT_VAULT_GUARD_CONFIG,
+  DEFAULT_VAULT_GUARD_CONFIG_V3,
   computeRuntimeCodeHash,
   computeVaultDomainSeparator,
+  encodeAdvanceProtocolNonceCall,
   encodeBumpOrderEpochCall,
   encodeEmergencyPauseCall,
   encodeGetStateCall,
@@ -337,6 +347,12 @@ const DEV_DOMAIN_VERSION = '1';
 const SEL_GET_STATE = encodeGetStateCall();
 const SEL_EMERGENCY_PAUSE = encodeEmergencyPauseCall();
 const SEL_BUMP_EPOCH = encodeBumpOrderEpochCall();
+const SEL_ADVANCE_KYBER_NONCE = encodeAdvanceProtocolNonceCall();
+const SEL_CANCEL_KYBER_ORDERS = selector(
+  'cancelProtocolOrders((uint256,address,address,address,address,address,uint256,uint256,uint256,bytes,bytes,bytes,bytes,bytes,bytes)[])',
+).toLowerCase();
+const SEL_KYBER_NONCE = encodeKyberNonceCall(DEV_VAULT_ADDR).slice(0, 10);
+const SEL_KYBER_REMAINING = encodeKyberRemainingRawCall('0x' + '00'.repeat(32)).slice(0, 10);
 const DUMMY_UID = '0x' + '11'.repeat(56);
 const SEL_INVALIDATE_ONE = encodeInvalidateOrderCall(DUMMY_UID).slice(0, 10);
 const SEL_INVALIDATE_MANY = encodeInvalidateOrdersCall([DUMMY_UID]).slice(0, 10);
@@ -356,11 +372,18 @@ const devVaultState = {
   baseDecimals: 18,
   // 设 maxBuyPrice = $0.8000，使 -8% 档位（约 $0.8047）直观触发链上静态护栏拦截，同时 -10% / -12% 正常通过
   guard: {
-    ...DEFAULT_VAULT_GUARD_CONFIG,
+    ...DEFAULT_VAULT_GUARD_CONFIG_V3,
     maxBuyPrice: 80_000_000n,
   },
   domainSeparator: hexOf(computeVaultDomainSeparator(DEV_VAULT_ADDR, DEV_DOMAIN_NAME, DEV_DOMAIN_VERSION)).toLowerCase(),
   cowDomainSeparator: COW_MAINNET_DOMAIN_SEPARATOR_HEX.toLowerCase(),
+  limitOrderProtocol: KYBER_DSLO_CONTRACTS.protocol.toLowerCase(),
+  limitOrderDomainSeparator: KYBER_DSLO_DOMAIN_SEPARATOR_HEX.toLowerCase(),
+  protocolFeeRecipient: KYBER_DSLO_CONTRACTS.feeRecipient.toLowerCase(),
+  secondaryBaseToken: APYX_CONTRACTS.apyUsd.toLowerCase(),
+  secondaryBaseDecimals: 18,
+  protocolNonce: 1n,
+  vaultVersion: 3n,
 };
 const devVaults = new Map<string, typeof devVaultState>([[DEV_VAULT_ADDR, devVaultState]]);
 const invalidatedUids = new Set<string>();
@@ -390,6 +413,43 @@ const devCow: CowClient = {
       const o = cowOrders.get(uid);
       if (o && o.status === 'open') o.status = 'cancelled';
     }
+  },
+};
+
+const devKyberOrders = new Map<string, { id: string; orderHash: string; status: string }>();
+let devKyberSeq = 1;
+const devKyber: KyberClient = {
+  async requestSignMessage(req) {
+    const makingAmount = BigInt(req.makingAmount);
+    const takingAmount = BigInt(req.takingAmount);
+    const getters = encodeKyberLinearGetters(makingAmount, takingAmount);
+    const order = {
+      salt: BigInt(Date.now()) * 1000n + BigInt(devKyberSeq++),
+      makerAsset: req.makerAsset.toLowerCase(),
+      takerAsset: req.takerAsset.toLowerCase(),
+      maker: req.maker.toLowerCase(),
+      receiver: req.maker.toLowerCase(),
+      allowedSender: DEV_ZERO_ADDR,
+      makingAmount,
+      takingAmount,
+      feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 100, false),
+      makerAssetData: '0x' as const,
+      takerAssetData: '0x' as const,
+      getMakerAmount: getters.getMakerAmount,
+      getTakerAmount: getters.getTakerAmount,
+      predicate: encodeKyberStandardPredicate(req.maker, devVaultState.protocolNonce, req.expiredAt),
+      interaction: '0x' as const,
+    };
+    const orderHash = computeKyberOrderDigest(order);
+    return { order, orderHash, rawMessage: {} };
+  },
+  async postOrder(_req, expectedOrderHash) {
+    const id = `dev-kyber-${devKyberSeq++}`;
+    devKyberOrders.set(expectedOrderHash.toLowerCase(), { id, orderHash: expectedOrderHash.toLowerCase(), status: 'active' });
+    return { id, orderHash: expectedOrderHash };
+  },
+  async listAccountOrders() {
+    return [];
   },
 };
 
@@ -438,8 +498,13 @@ const devRpc = (): RpcClient => {
       if (sel === SEL_EMERGENCY_PAUSE) {
         targetVault.paused = true;
         targetVault.orderEpoch += 1n;
+        targetVault.protocolNonce += 1n;
       } else if (sel === SEL_BUMP_EPOCH) {
         targetVault.orderEpoch += 1n;
+      } else if (sel === SEL_ADVANCE_KYBER_NONCE) {
+        targetVault.protocolNonce += 1n;
+      } else if (sel === SEL_CANCEL_KYBER_ORDERS) {
+        // dev mock accepts batch cancel
       } else if (sel === SEL_INVALIDATE_MANY) {
         const uids = coder.decode(['bytes[]'], `0x${dataHex.slice(10)}`)[0] as unknown as string[];
         for (const u of uids) invalidatedUids.add(String(u).toLowerCase());
@@ -524,6 +589,8 @@ const devRpc = (): RpcClient => {
               'address', 'address', 'address', 'address', 'uint8', 'uint8',
               'uint256', 'uint256', 'uint16', 'bool',
               'bytes32', 'bytes32',
+              'address', 'bytes32', 'address', 'uint32',
+              'address', 'uint8', 'uint256', 'uint256', 'bool', 'uint256', 'uint256',
             ],
             [
               matchedVault.owner,
@@ -543,6 +610,17 @@ const devRpc = (): RpcClient => {
               g.allowSellOrders,
               matchedVault.domainSeparator,
               matchedVault.cowDomainSeparator,
+              matchedVault.limitOrderProtocol,
+              matchedVault.limitOrderDomainSeparator,
+              matchedVault.protocolFeeRecipient,
+              g.maxProtocolFeeUnits,
+              matchedVault.secondaryBaseToken,
+              matchedVault.secondaryBaseDecimals,
+              g.secondaryMaxBuyPrice,
+              g.secondaryMinSellPrice,
+              g.allowSecondarySellOrders,
+              matchedVault.protocolNonce,
+              matchedVault.vaultVersion,
             ],
           );
         }
@@ -556,11 +634,21 @@ const devRpc = (): RpcClient => {
       if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === ABI_SELECTORS.balanceOf) {
         return coder.encode(['uint256'], [0n]);
       }
+      if (to === APYX_CONTRACTS.apyUsd.toLowerCase() && sel === ABI_SELECTORS.balanceOf) {
+        return coder.encode(['uint256'], [0n]);
+      }
       if (to === APYX_CONTRACTS.usdc.toLowerCase() && sel === ABI_SELECTORS.allowance) {
         return coder.encode(['uint256'], [5_000_000_000n]);
       }
       if (to === APYX_CONTRACTS.apxUsd.toLowerCase() && sel === ABI_SELECTORS.allowance) {
         return coder.encode(['uint256'], [5_000n * 10n ** 18n]);
+      }
+      if (to === APYX_CONTRACTS.apyUsd.toLowerCase() && sel === ABI_SELECTORS.allowance) {
+        return coder.encode(['uint256'], [5_000n * 10n ** 18n]);
+      }
+      if (to === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()) {
+        if (sel === SEL_KYBER_NONCE) return coder.encode(['uint256'], [devVaultState.protocolNonce]);
+        if (sel === SEL_KYBER_REMAINING) return coder.encode(['uint256'], [0n]);
       }
       if (to === COW_CONTRACTS.settlement.toLowerCase()) {
         const uid = String(coder.decode(['bytes'], `0x${callObj.data.slice(10)}`)[0]);
@@ -630,6 +718,7 @@ const apyxExec = new ApyxExecEngine({
   binanceBinding: devBnBinding,
   l205Coordinator: devL205Coordinator,
   cowClient: devCow,
+  kyberClient: devKyber,
   createRpcClient: () => devRpc(),
   log: () => {},
 });

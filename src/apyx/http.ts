@@ -92,7 +92,7 @@ export function apyxTradeRequests(
   return {
     operations: [
       'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
-      'vault-emergency-pause', 'vault-invalidate',
+      'vault-emergency-pause', 'vault-invalidate', 'kyber-cancel-orders', 'kyber-advance-nonce',
       'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-deloop', 'fl-dismiss',
       'fl-emergency-pause', 'fl-reset-reverts',
     ],
@@ -105,6 +105,8 @@ export function apyxTradeRequests(
       `${EXEC_BASE}/wallet/approve`,
       `${EXEC_BASE}/vault/emergency-pause`,
       `${EXEC_BASE}/vault/invalidate-orders`,
+      `${EXEC_BASE}/cancel-kyber-orders`,
+      `${EXEC_BASE}/advance-kyber-nonce`,
       UNWIND_RE,
       DISMISS_RE,
       `${FL_BASE}/config`,
@@ -457,7 +459,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['action'],
-          ['vaultAddress', 'guardConfig', 'token', 'amount', 'expectedAllowanceRaw', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei', 'amountEth'],
+          ['vaultAddress', 'vaultVersion', 'guardConfig', 'spender', 'token', 'amount', 'expectedAllowanceRaw', 'newOperator', 'orderUids', 'newOwner', 'tokenAddress', 'to', 'amountRaw', 'amountWei', 'amountEth'],
         );
         return ok(await exec.ownerCalldata(body));
       }, 25_000),
@@ -475,6 +477,21 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           confirmWallet: body.confirmWallet,
           mode: body.mode,
           orderUids: body.orderUids,
+        }, sessionId));
+      }, 45_000),
+      execRoute('POST', `${EXEC_BASE}/cancel-kyber-orders`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet', 'orderHashes']);
+        return ok(await exec.cancelKyberOrders({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
+          orderHashes: body.orderHashes,
+        }, sessionId));
+      }, 45_000),
+      execRoute('POST', `${EXEC_BASE}/advance-kyber-nonce`, async (exec, request, sessionId) => {
+        const body = exactKeys(await request.readJson(), ['requestId', 'confirmWallet']);
+        return ok(await exec.advanceKyberNonce({
+          requestId: requireRequestId(body.requestId),
+          confirmWallet: body.confirmWallet,
         }, sessionId));
       }, 45_000),
 

@@ -1,7 +1,7 @@
 // Apyx CoW Swap 执行与对冲前端无 DOM 表单校验、确认文案、Vault Calldata 校验与格式化（供页面与单元测试共用）。
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import type { ApyxOnchainVaultState, SerializedVaultGuardConfig, VaultOwnerCalldataReply } from '../../src/apyx/wallet.ts';
-import { APYX_CONTRACTS, APYX_DECIMALS } from '../../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_DECIMALS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../src/apyx/contracts.ts';
 import {
   buildCommonVaultOwnerActionRequest,
   buildVaultQuickDepositRequest,
@@ -55,6 +55,9 @@ export const VAULT_BOUNDS = {
   minPrice: 0.1,
   maxBuyPrice: 1.05,
   maxSellPrice: 1.2,
+  secondaryMaxBuyPrice: 3.0,
+  secondaryMaxSellPrice: 3.5,
+  maxProtocolFeeUnits: 500,
   minOrderDurationSec: 60,
   maxOrderDurationSec: 600,
   maxRelayerApproveTokens: 10_000_000,
@@ -101,6 +104,7 @@ export const POS_STATUS_TONES: Record<ApyxPositionStatus, 'info' | 'ok' | 'warn'
 export const COW_STATUS_LABELS: Record<string, string> = {
   prepared: '已入库待发',
   open: '挂单中',
+  partial: '部分成交',
   canceling: '撤单保护窗',
   filled: '已成交',
   canceled: '已撤单',
@@ -134,6 +138,8 @@ export const VAULT_TX_KIND_LABELS: Record<ApyxVaultTxKind, string> = {
   invalidate_orders: '作废 CoW 挂单',
   bump_epoch: '递增 orderEpoch',
   emergency_pause: '链上锁定金库',
+  cancel_kyber_orders: '链上硬撤 Kyber 挂单',
+  advance_kyber_nonce: '递增 Kyber protocolNonce',
 };
 
 export interface ApyxTierDraft {
@@ -165,6 +171,12 @@ export interface ApyxExecConfigDraft {
   maxStrcStaleSec: string;
   maxDailyLossUsd: string;
   minEthGas: string;
+  kyberEnabled: boolean;
+  kyberSharePct: string;
+  kyberProvisionalHedgeEnabled: boolean;
+  maxUnhedgedDustUsd: string;
+  apyUsdEnabled: boolean;
+  apyUsdTiers: ApyxTierDraft[];
 }
 
 export function configToDraft(cfg: ApyxExecConfig): ApyxExecConfigDraft {
@@ -195,6 +207,16 @@ export function configToDraft(cfg: ApyxExecConfig): ApyxExecConfigDraft {
     maxStrcStaleSec: String(cfg.maxStrcStaleSec),
     maxDailyLossUsd: String(cfg.maxDailyLossUsd),
     minEthGas: String(cfg.minEthGas),
+    kyberEnabled: cfg.kyberEnabled ?? false,
+    kyberSharePct: String(cfg.kyberSharePct ?? 50),
+    kyberProvisionalHedgeEnabled: cfg.kyberProvisionalHedgeEnabled ?? true,
+    maxUnhedgedDustUsd: String(cfg.maxUnhedgedDustUsd ?? 20),
+    apyUsdEnabled: cfg.apyUsdEnabled ?? false,
+    apyUsdTiers: (cfg.apyUsdTiers ?? []).map(t => ({
+      discountPct: String(t.discountPct),
+      amountUsdc: String(t.amountUsdc),
+      enabled: t.enabled,
+    })),
   };
 }
 
@@ -294,6 +316,52 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   const minEthGas = parseFinite(draft.minEthGas, 0, 1.0, 'ETH Gas 警戒下限');
   if (!minEthGas.ok) return minEthGas;
 
+  const kyberSharePct = parseFinite(draft.kyberSharePct ?? '50', 0, 100, 'Kyber 通道配额比例(%)', true);
+  if (!kyberSharePct.ok) return kyberSharePct;
+  const maxUnhedgedDustUsd = parseFinite(draft.maxUnhedgedDustUsd ?? '20', 1, 200, '未对冲碎单熔断上限(USD)');
+  if (!maxUnhedgedDustUsd.ok) return maxUnhedgedDustUsd;
+
+  const rawApyTiers = Array.isArray(draft.apyUsdTiers) && draft.apyUsdTiers.length > 0
+    ? draft.apyUsdTiers
+    : [{ discountPct: '9', amountUsdc: '500', enabled: true }];
+  if (rawApyTiers.length < 1 || rawApyTiers.length > APYX_MAX_TIERS) {
+    return { ok: false, error: `apyUSD 挂单档位须为 1–${APYX_MAX_TIERS} 档` };
+  }
+  const apyUsdTiers: ApyxExecConfig['apyUsdTiers'] = [];
+  const seenApy = new Set<string>();
+  let apyEnabledCount = 0;
+  let minApyDiscount = Infinity;
+  for (let i = 0; i < rawApyTiers.length; i++) {
+    const row = rawApyTiers[i]!;
+    const d = parseFinite(row.discountPct, APYX_MIN_DISCOUNT_PCT, APYX_MAX_DISCOUNT_PCT, `apyUSD 第 ${i + 1} 档脱锚折价(%)`);
+    if (!d.ok) return d;
+    const a = parseFinite(row.amountUsdc, 50, 500_000, `apyUSD 第 ${i + 1} 档金额(USDC)`);
+    if (!a.ok) return a;
+    const discountPct = Math.round(d.value * 100) / 100;
+    const amountUsdc = Math.round(a.value * 100) / 100;
+    const key = discountPct.toFixed(2);
+    if (seenApy.has(key)) return { ok: false, error: `apyUSD 档位折价 ${discountPct}% 重复` };
+    seenApy.add(key);
+    if (row.enabled) {
+      apyEnabledCount++;
+      if (discountPct < minApyDiscount) minApyDiscount = discountPct;
+    }
+    apyUsdTiers.push({ discountPct, amountUsdc, enabled: row.enabled });
+  }
+  apyUsdTiers.sort((a, b) => a.discountPct - b.discountPct);
+  if (draft.apyUsdEnabled) {
+    if (apyEnabledCount === 0) return { ok: false, error: '启用 apyUSD/USDC 时至少须启用一个 apyUSD 挂单档位' };
+    for (const tier of apyUsdTiers) {
+      if (tier.enabled && tier.amountUsdc > maxTotalRounded) {
+        return { ok: false, error: `apyUSD 启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}` };
+      }
+    }
+    const apyShallowest = 1 - minApyDiscount / 100;
+    if (exitTargetRounded <= apyShallowest + 0.01) {
+      return { ok: false, error: `回归退出目标比率须高于 apyUSD 最浅买单比率（${apyShallowest.toFixed(4)}）至少 0.01` };
+    }
+  }
+
   return {
     ok: true,
     config: {
@@ -319,6 +387,12 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
       maxStrcStaleSec: maxStrcStaleSec.value,
       maxDailyLossUsd: Math.round(maxDailyLossUsd.value * 100) / 100,
       minEthGas: Math.round(minEthGas.value * 10000) / 10000,
+      kyberEnabled: Boolean(draft.kyberEnabled),
+      kyberSharePct: kyberSharePct.value,
+      kyberProvisionalHedgeEnabled: draft.kyberProvisionalHedgeEnabled !== false,
+      maxUnhedgedDustUsd: Math.round(maxUnhedgedDustUsd.value * 100) / 100,
+      apyUsdEnabled: Boolean(draft.apyUsdEnabled),
+      apyUsdTiers,
     },
   };
 }
@@ -467,6 +541,11 @@ export interface VaultGuardDraft {
   minSellPrice: string;
   maxOrderDuration: string;
   allowSellOrders: boolean;
+  vaultVersion?: 2 | 3;
+  secondaryMaxBuyPrice?: string;
+  secondaryMinSellPrice?: string;
+  allowSecondarySellOrders?: boolean;
+  maxProtocolFeeUnits?: string;
 }
 
 export const DEFAULT_VAULT_GUARD_DRAFT: VaultGuardDraft = {
@@ -476,15 +555,45 @@ export const DEFAULT_VAULT_GUARD_DRAFT: VaultGuardDraft = {
   allowSellOrders: false,
 };
 
+export const DEFAULT_VAULT_V3_GUARD_DRAFT: VaultGuardDraft = {
+  maxBuyPrice: '0.92',
+  minSellPrice: '0.94',
+  maxOrderDuration: '600',
+  allowSellOrders: false,
+  vaultVersion: 3,
+  secondaryMaxBuyPrice: '1.20',
+  secondaryMinSellPrice: '1.22',
+  allowSecondarySellOrders: false,
+  maxProtocolFeeUnits: '100',
+};
+
 export function guardDraftFromVaultState(vault: ApyxOnchainVaultState | SerializedVaultGuardConfig | null | undefined): VaultGuardDraft {
   if (!vault) return { ...DEFAULT_VAULT_GUARD_DRAFT };
   const buyRaw = 'maxBuyPriceRaw' in vault ? vault.maxBuyPriceRaw : vault.maxBuyPrice;
   const sellRaw = 'minSellPriceRaw' in vault ? vault.minSellPriceRaw : vault.minSellPrice;
-  return {
+  const isV3 = ('vaultVersion' in vault && vault.vaultVersion === 3)
+    || ('secondaryMaxBuyPrice' in vault && vault.secondaryMaxBuyPrice !== undefined)
+    || ('maxProtocolFeeUnits' in vault && vault.maxProtocolFeeUnits !== undefined);
+  const base: VaultGuardDraft = {
     maxBuyPrice: buyRaw ? format1e8(buyRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.maxBuyPrice,
     minSellPrice: sellRaw ? format1e8(sellRaw, 8) : DEFAULT_VAULT_GUARD_DRAFT.minSellPrice,
     maxOrderDuration: vault.maxOrderDuration !== null ? String(vault.maxOrderDuration) : DEFAULT_VAULT_GUARD_DRAFT.maxOrderDuration,
     allowSellOrders: vault.allowSellOrders ?? DEFAULT_VAULT_GUARD_DRAFT.allowSellOrders,
+  };
+  if (!isV3) return base;
+  const secBuyRaw = 'secondaryMaxBuyPriceRaw' in vault
+    ? vault.secondaryMaxBuyPriceRaw
+    : ('secondaryMaxBuyPrice' in vault ? vault.secondaryMaxBuyPrice : undefined);
+  const secSellRaw = 'secondaryMinSellPriceRaw' in vault
+    ? vault.secondaryMinSellPriceRaw
+    : ('secondaryMinSellPrice' in vault ? vault.secondaryMinSellPrice : undefined);
+  return {
+    ...base,
+    vaultVersion: 3,
+    secondaryMaxBuyPrice: secBuyRaw ? format1e8(secBuyRaw, 8) : '1.20',
+    secondaryMinSellPrice: secSellRaw ? format1e8(secSellRaw, 8) : '1.22',
+    allowSecondarySellOrders: vault.allowSecondarySellOrders ?? false,
+    maxProtocolFeeUnits: vault.maxProtocolFeeUnits !== null && vault.maxProtocolFeeUnits !== undefined ? String(vault.maxProtocolFeeUnits) : '100',
   };
 }
 
@@ -506,6 +615,53 @@ export function validateVaultGuardDraft(draft: VaultGuardDraft): { ok: true; gua
     return { ok: false, error: '开启卖单时静态最低卖价须严格高于静态最高买价（防高买低卖对敲洗空）' };
   }
 
+  if (draft.vaultVersion === 3) {
+    const secBuy = parseDecimalToScaledString(draft.secondaryMaxBuyPrice ?? '0', 8, 'apyUSD 静态最高买价', {
+      minRaw: 0n,
+      maxRaw: 300_000_000n,
+    });
+    if (!secBuy.ok) return secBuy;
+    if (BigInt(secBuy.value) > 0n && BigInt(secBuy.value) < 10_000_000n) {
+      return { ok: false, error: 'apyUSD 静态最高买价非零时须在 0.10–3.00 之间' };
+    }
+    const secSell = parseDecimalToScaledString(draft.secondaryMinSellPrice ?? '0', 8, 'apyUSD 静态最低卖价', {
+      minRaw: 0n,
+      maxRaw: 350_000_000n,
+    });
+    if (!secSell.ok) return secSell;
+    if (BigInt(secSell.value) > 0n && BigInt(secSell.value) < 10_000_000n) {
+      return { ok: false, error: 'apyUSD 静态最低卖价非零时须在 0.10–3.50 之间' };
+    }
+    const allowSecSell = Boolean(draft.allowSecondarySellOrders);
+    const secBuyRaw = BigInt(secBuy.value);
+    const secSellRaw = BigInt(secSell.value);
+    const secActive = secBuyRaw > 0n || secSellRaw > 0n || allowSecSell;
+    if (secActive && (secBuyRaw === 0n || secSellRaw === 0n)) {
+      return {
+        ok: false,
+        error: '启用 apyUSD 护栏时，最高买价与最低卖价均须非零（0.10–3.00 / 3.50）；如需禁用请将两者均设为 0 并关闭 apyUSD 卖单开关',
+      };
+    }
+    if (allowSecSell && secSellRaw <= secBuyRaw) {
+      return { ok: false, error: '开启 apyUSD 卖单时静态最低卖价须严格高于最高买价' };
+    }
+    const feeUnits = parseFinite(draft.maxProtocolFeeUnits ?? '100', 0, VAULT_BOUNDS.maxProtocolFeeUnits, 'Kyber 最高协议费率(units/100k)', true);
+    if (!feeUnits.ok) return feeUnits;
+    return {
+      ok: true,
+      guardConfig: {
+        maxBuyPrice: maxBuyPrice.value,
+        minSellPrice: minSellPrice.value,
+        maxOrderDuration: maxOrderDuration.value,
+        allowSellOrders: draft.allowSellOrders,
+        secondaryMaxBuyPrice: secBuy.value,
+        secondaryMinSellPrice: secSell.value,
+        allowSecondarySellOrders: allowSecSell,
+        maxProtocolFeeUnits: feeUnits.value,
+      },
+    };
+  }
+
   return {
     ok: true,
     guardConfig: {
@@ -519,7 +675,10 @@ export function validateVaultGuardDraft(draft: VaultGuardDraft): { ok: true; gua
 
 export type VaultOwnerActionId =
   | 'approveRelayer'
+  | 'approveSpender'
   | 'revokeRelayerApprovals'
+  | 'revokeAllSpenderApprovals'
+  | 'advanceProtocolNonce'
   | 'setGuardConfig'
   | 'setOperator'
   | 'pause'
@@ -533,14 +692,17 @@ export type VaultOwnerActionId =
   | 'withdrawETH';
 
 export const VAULT_OWNER_ACTIONS: readonly { id: VaultOwnerActionId; label: string; hint: string }[] = [
-  { id: 'approveRelayer', label: 'approveRelayer · 有界授权 GPv2VaultRelayer', hint: '授权 USDC 或 apxUSD 给官方 Relayer（0 = 撤销）' },
-  { id: 'revokeRelayerApprovals', label: 'revokeRelayerApprovals · 一键撤销全部 Relayer 授权', hint: '同时归零 USDC 与 apxUSD 授权' },
-  { id: 'setGuardConfig', label: 'setGuardConfig · 修改链上静态护栏参数', hint: '设置静态最高买价、最低卖价、最长有效期与卖单开关' },
+  { id: 'approveRelayer', label: 'approveRelayer · 有界授权 GPv2VaultRelayer', hint: '授权 USDC、apxUSD 或 apyUSD 给官方 Relayer（0 = 撤销）' },
+  { id: 'approveSpender', label: 'approveSpender · v3 有界授权指定协议（CoW / Kyber DSLO）', hint: 'v3 金库按指定 spender 授权 USDC / apxUSD / apyUSD（0 = 撤销）' },
+  { id: 'revokeRelayerApprovals', label: 'revokeRelayerApprovals · 一键撤销全部 Relayer 授权', hint: '归零对 CoW Relayer 的全部代币授权' },
+  { id: 'revokeAllSpenderApprovals', label: 'revokeAllSpenderApprovals · v3 一键撤销 CoW + Kyber 全部授权', hint: 'v3 金库同时归零对 CoW Relayer 与 KyberSwap DSLO 的全部代币授权' },
+  { id: 'advanceProtocolNonce', label: 'advanceProtocolNonce · v3 递增 Kyber protocolNonce 硬撤单', hint: 'O(1) 即时作废当前金库全部在途 KyberSwap DSLO 限价单' },
+  { id: 'setGuardConfig', label: 'setGuardConfig · 修改链上静态护栏参数', hint: '设置静态最高买价、最低卖价、最长有效期与卖单开关（v3 含 apyUSD 与费率上限）' },
   { id: 'setOperator', label: 'setOperator · 更换或吊销 Operator 热钱包', hint: '传入零地址可立即吊销服务器代理签单权（并自动递增 orderEpoch）' },
-  { id: 'pause', label: 'pause · 暂停金库全部 CoW 签单', hint: '链上暂停 ERC-1271 签名并递增 orderEpoch，需 unpause 恢复' },
+  { id: 'pause', label: 'pause · 暂停金库全部签单', hint: '链上暂停 ERC-1271 签名并递增 orderEpoch（v3 同步递增 Kyber nonce），需 unpause 恢复' },
   { id: 'unpause', label: 'unpause · 解除金库链上锁定', hint: '仅 Owner 可解除 emergencyPause 或 pause（同时递增 orderEpoch）' },
-  { id: 'bumpOrderEpoch', label: 'bumpOrderEpoch · 递增 orderEpoch 全撤', hint: 'O(1) 立即作废当前代次所有 CoW 挂单' },
-  { id: 'withdrawToken', label: 'withdrawToken · 提取指定数额代币', hint: '按最小单位从金库转出 USDC/apxUSD 或任意代币' },
+  { id: 'bumpOrderEpoch', label: 'bumpOrderEpoch · 递增 orderEpoch 全撤 CoW', hint: 'O(1) 立即作废当前代次所有 CoW 挂单' },
+  { id: 'withdrawToken', label: 'withdrawToken · 提取指定数额代币', hint: '按最小单位从金库转出 USDC/apxUSD/apyUSD 或任意代币' },
   { id: 'rescueERC20', label: 'rescueERC20 · 提取代币全部余额', hint: '将金库内该 ERC-20 全部余额转至接收地址' },
   { id: 'transferOwnership', label: 'transferOwnership · 两步移交 Owner', hint: '发起所有权转移（需新 Owner 调 acceptOwnership）' },
   { id: 'acceptOwnership', label: 'acceptOwnership · 新 Owner 接受所有权', hint: '由待接收的新冷钱包 Owner 地址签名执行' },
@@ -548,12 +710,15 @@ export const VAULT_OWNER_ACTIONS: readonly { id: VaultOwnerActionId; label: stri
   { id: 'withdrawETH', label: 'withdrawETH · 提取误转入金库的 ETH', hint: '从金库合约提取意外滞留的原生 ETH（wei）' },
 ];
 
+export type VaultApproveTokenSymbol = 'USDC' | 'apxUSD' | 'apyUSD';
+
 export interface VaultOwnerCalldataDraft {
   action: VaultOwnerActionId;
   vaultAddress: string;
   newOperator: string;
   newOwner: string;
-  token: 'USDC' | 'apxUSD';
+  spender?: string;
+  token: VaultApproveTokenSymbol;
   approveAmount: string;
   tokenAddress: string;
   to: string;
@@ -563,15 +728,27 @@ export interface VaultOwnerCalldataDraft {
 }
 
 export type VaultIntent =
-  | { action: 'setGuardConfig'; vaultAddress: string; guardConfig: SerializedVaultGuardConfig }
-  | { action: 'approveRelayer'; vaultAddress: string; token: 'USDC' | 'apxUSD'; amount: string; expectedAllowanceRaw: string }
+  | { action: 'setGuardConfig'; vaultAddress: string; guardConfig: SerializedVaultGuardConfig; vaultVersion?: 2 | 3 }
+  | { action: 'approveRelayer'; vaultAddress: string; token: VaultApproveTokenSymbol; amount: string; expectedAllowanceRaw: string }
+  | { action: 'approveSpender'; vaultAddress: string; spender: string; token: VaultApproveTokenSymbol; amount: string; expectedAllowanceRaw: string }
   | { action: 'depositUsdc'; vaultAddress: string; amount: string }
   | { action: 'setOperator'; vaultAddress: string; newOperator: string }
   | { action: 'transferOwnership'; vaultAddress: string; newOwner: string }
   | { action: 'withdrawToken'; vaultAddress: string; tokenAddress: string; to: string; amountRaw: string }
   | { action: 'withdrawETH'; vaultAddress: string; to: string; amountWei: string }
   | { action: 'rescueERC20'; vaultAddress: string; tokenAddress: string; to: string }
-  | { action: 'revokeRelayerApprovals' | 'pause' | 'unpause' | 'bumpOrderEpoch' | 'acceptOwnership' | 'cancelOwnershipTransfer'; vaultAddress: string };
+  | {
+    action:
+      | 'revokeRelayerApprovals'
+      | 'revokeAllSpenderApprovals'
+      | 'advanceProtocolNonce'
+      | 'pause'
+      | 'unpause'
+      | 'bumpOrderEpoch'
+      | 'acceptOwnership'
+      | 'cancelOwnershipTransfer';
+    vaultAddress: string;
+  };
 
 type VaultRequestResult = { ok: true; body: VaultIntent } | { ok: false; error: string };
 
@@ -588,7 +765,17 @@ export function buildOwnerCalldataRequest(
   switch (action) {
     case 'approveRelayer':
       return buildQuickApproveRequest(vaultAddress, draft.token, draft.approveAmount, expectedAllowanceRaw);
+    case 'approveSpender':
+      return buildQuickApproveSpenderRequest(
+        vaultAddress,
+        draft.spender ?? KYBER_DSLO_CONTRACTS.protocol,
+        draft.token,
+        draft.approveAmount,
+        expectedAllowanceRaw,
+      );
     case 'revokeRelayerApprovals':
+    case 'revokeAllSpenderApprovals':
+    case 'advanceProtocolNonce':
     case 'pause':
     case 'unpause':
     case 'bumpOrderEpoch':
@@ -598,7 +785,15 @@ export function buildOwnerCalldataRequest(
     case 'setGuardConfig': {
       const guard = validateVaultGuardDraft(draft.guard);
       if (!guard.ok) return guard;
-      return { ok: true, body: { action, vaultAddress, guardConfig: guard.guardConfig } };
+      return {
+        ok: true,
+        body: {
+          action,
+          vaultAddress,
+          guardConfig: guard.guardConfig,
+          ...(draft.guard.vaultVersion === 3 ? { vaultVersion: 3 as const } : {}),
+        },
+      };
     }
     case 'setOperator':
     case 'transferOwnership':
@@ -625,7 +820,16 @@ export function vaultGuardSummaryText(vault: ApyxOnchainVaultState | null | unde
   const sellInfo = vault.allowSellOrders
     ? `允许卖单(底价 $${format1e8(vault.minSellPriceRaw, 8)})`
     : '禁止卖单';
-  return `静态买价≤${buyCap} · TTL≤${ttlCap} · ${sellInfo} · Epoch ${vault.orderEpoch ?? '—'}`;
+  const base = `静态买价≤${buyCap} · TTL≤${ttlCap} · ${sellInfo} · Epoch ${vault.orderEpoch ?? '—'}`;
+  if (vault.vaultVersion !== 3) return base;
+  const secBuy = vault.secondaryMaxBuyPriceRaw && BigInt(vault.secondaryMaxBuyPriceRaw) > 0n
+    ? ` · apy买价≤$${format1e8(vault.secondaryMaxBuyPriceRaw, 4)}`
+    : '';
+  const feeCap = vault.maxProtocolFeeUnits !== null && vault.maxProtocolFeeUnits !== undefined
+    ? ` · Kyber费≤${(vault.maxProtocolFeeUnits / 1000).toFixed(2)}%`
+    : '';
+  const pNonce = vault.protocolNonce !== null && vault.protocolNonce !== undefined ? ` · KyberNonce ${vault.protocolNonce}` : '';
+  return `[v3] ${base}${secBuy}${feeCap}${pNonce}`;
 }
 
 export function filterActiveVaultOrders(state: ApyxExecStateView): ApyxCowOrderRecord[] {
@@ -737,6 +941,15 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
 
 export function liveStartConfirmText(state: ApyxExecStateView): string {
   const tiers = state.config.tiers.filter(t => t.enabled).map(t => `-${t.discountPct}% / $${t.amountUsdc}`).join('，');
+  const apyTiers = state.config.apyUsdEnabled
+    ? state.config.apyUsdTiers.filter(t => t.enabled).map(t => `-${t.discountPct}% / $${t.amountUsdc}`).join('，')
+    : '';
+  const channelLine = state.config.kyberEnabled
+    ? `挂单通道：CoW Swap (${100 - state.config.kyberSharePct}%) + KyberSwap DSLO (${state.config.kyberSharePct}%) 并行`
+    : '挂单通道：仅 CoW Swap';
+  const apyLine = state.config.apyUsdEnabled && apyTiers
+    ? `apyUSD/USDC 档位：${apyTiers}（按 ERC-4626 含息全价锚定）`
+    : null;
   const w = state.wallet;
   if (w.mode === 'vault') {
     const v = w.vault;
@@ -744,13 +957,15 @@ export function liveStartConfirmText(state: ApyxExecStateView): string {
       ? `（待接收移交：${v.pendingOwner}）`
       : '';
     return [
-      '确认启动以太坊主网 CoW Swap 实盘挂单（ERC-1271 代理金库）与 Binance STRCUSDT 自动对冲？',
+      `确认启动以太坊主网${state.config.kyberEnabled ? ' CoW Swap + KyberSwap DSLO ' : ' CoW Swap '}实盘挂单（ERC-1271 代理金库）与 Binance STRCUSDT 自动对冲？`,
       `Vault 金库地址：${w.vaultAddress ?? w.address ?? '未配置'}`,
       `冷钱包 Owner：${v?.owner ?? '未知'}${pendingNote}`,
       `代理 Operator：${w.operatorAddress ?? '未配置'}（节点：${w.rpcHost}）`,
       `对冲账户：Binance #${state.binance.accountId ?? '未配置'}（${state.binance.accountMode ?? '-'}，对冲率 ${(state.config.hedgeRatio * 100).toFixed(0)}%）`,
+      channelLine,
       `链上护栏摘要：${vaultGuardSummaryText(v)}`,
-      `买单档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
+      `apxUSD 档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
+      apyLine,
       `熔断：STRC 1m/5m 跌 ${state.config.strcDrop1mPct}%/${state.config.strcDrop5mPct}% 撤单，CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
       state.haltReason ? `上次停机原因：${state.haltReason}` : null,
     ].filter(Boolean).join('\n');
@@ -759,7 +974,8 @@ export function liveStartConfirmText(state: ApyxExecStateView): string {
     '确认启动以太坊主网 CoW Swap 实盘挂单与 Binance STRCUSDT 自动对冲？',
     `热钱包：${w.address ?? '未配置'}（节点：${w.rpcHost}）`,
     `对冲账户：Binance #${state.binance.accountId ?? '未配置'}（${state.binance.accountMode ?? '-'}，对冲率 ${(state.config.hedgeRatio * 100).toFixed(0)}%）`,
-    `买单档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
+    `apxUSD 档位：${tiers}；总仓位上限：$${state.config.maxTotalUsdc} USDC；挂单 TTL：${state.config.orderTtlSec}s`,
+    apyLine,
     `熔断：STRC 1m/5m 跌 ${state.config.strcDrop1mPct}%/${state.config.strcDrop5mPct}% 撤单，CR 跌破 ${state.config.minCappedCr} 或日亏 $${state.config.maxDailyLossUsd} 停机`,
     state.haltReason ? `上次停机原因：${state.haltReason}` : null,
   ].filter(Boolean).join('\n');
@@ -820,7 +1036,7 @@ export function buildQuickDepositRequest(
 
 export function buildQuickApproveRequest(
   vaultAddress: string,
-  token: 'USDC' | 'apxUSD',
+  token: VaultApproveTokenSymbol,
   amount: string,
   expectedAllowanceRaw: string | null,
 ): VaultRequestResult {
@@ -839,7 +1055,33 @@ export function buildQuickApproveRequest(
   };
 }
 
-export type QuickWithdrawAsset = 'USDC' | 'apxUSD' | 'ETH';
+export function buildQuickApproveSpenderRequest(
+  vaultAddress: string,
+  spender: string,
+  token: VaultApproveTokenSymbol,
+  amount: string,
+  expectedAllowanceRaw: string | null,
+): VaultRequestResult {
+  if (!isNonZeroEthAddress(vaultAddress)) return { ok: false, error: '缺少有效的金库地址' };
+  const sp = spender.trim().toLowerCase();
+  if (sp !== COW_CONTRACTS.vaultRelayer.toLowerCase() && sp !== KYBER_DSLO_CONTRACTS.protocol.toLowerCase()) {
+    return { ok: false, error: 'v3 金库仅允许向官方 GPv2VaultRelayer 或 KyberSwap DSLO 合约授权' };
+  }
+  const decimals = token === 'USDC' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
+  const maxRaw = BigInt(VAULT_BOUNDS.maxRelayerApproveTokens) * 10n ** BigInt(decimals);
+  const amt = parseDecimalToScaledString(amount, decimals, `${token} 授权额度`, { minRaw: 0n, maxRaw });
+  if (!amt.ok) return amt;
+  const previous = amt.value === '0' ? '0' : expectedAllowanceRaw;
+  if (!previous || !/^\d{1,78}$/.test(previous) || BigInt(previous) >= 2n ** 256n) {
+    return { ok: false, error: '尚未核实当前链上授权额度，请刷新后重试' };
+  }
+  return {
+    ok: true,
+    body: { action: 'approveSpender', vaultAddress: vaultAddress.trim(), spender: spender.trim(), token, amount: amount.trim(), expectedAllowanceRaw: previous },
+  };
+}
+
+export type QuickWithdrawAsset = 'USDC' | 'apxUSD' | 'apyUSD' | 'ETH';
 
 export function buildQuickWithdrawRequest(input: {
   vaultAddress: string;
@@ -867,7 +1109,7 @@ export function buildSafeTxBuilderJson(
 }
 
 export interface VaultChecklistStep {
-  id: 'contract' | 'deposit' | 'approve';
+  id: 'contract' | 'deposit' | 'approve' | 'kyber-approve';
   title: string;
   done: boolean;
   detail: string;
@@ -879,16 +1121,47 @@ export interface VaultReadyChecklist {
   steps: readonly VaultChecklistStep[];
 }
 
+function splitTierUsdcForUi(amountUsdc: number, cfg: ApyxExecConfig): { cowUsdc: number; kyberUsdc: number } {
+  if (!cfg.kyberEnabled || cfg.kyberSharePct <= 0) return { cowUsdc: amountUsdc, kyberUsdc: 0 };
+  if (cfg.kyberSharePct >= 100) return { cowUsdc: 0, kyberUsdc: amountUsdc };
+  const kyberUsdc = Math.round(amountUsdc * (cfg.kyberSharePct / 100) * 100) / 100;
+  return { cowUsdc: Math.max(0, Math.round((amountUsdc - kyberUsdc) * 100) / 100), kyberUsdc };
+}
+
 export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: string | null = null): VaultReadyChecklist {
-  const enabledTiers = state.config.tiers.filter(t => t.enabled);
+  const enabledTiers = [
+    ...state.config.tiers.filter(t => t.enabled),
+    ...(state.config.apyUsdEnabled ? state.config.apyUsdTiers.filter(t => t.enabled) : []),
+  ];
   const minTierUsdc = enabledTiers.length > 0 ? Math.min(...enabledTiers.map(t => t.amountUsdc)) : 500;
+  const minCowUsdc = Math.min(
+    ...enabledTiers.map(t => splitTierUsdcForUi(t.amountUsdc, state.config).cowUsdc).filter(x => x > 0),
+    Infinity,
+  );
+  const minKyberUsdc = Math.min(
+    ...enabledTiers.map(t => splitTierUsdcForUi(t.amountUsdc, state.config).kyberUsdc).filter(x => x > 0),
+    Infinity,
+  );
   const minTierRaw = BigInt(Math.round(minTierUsdc * 1e6));
+  const minCowRaw = Number.isFinite(minCowUsdc) ? BigInt(Math.round(minCowUsdc * 1e6)) : 0n;
+  const minKyberRaw = Number.isFinite(minKyberUsdc) ? BigInt(Math.round(minKyberUsdc * 1e6)) : 0n;
   const v = state.wallet.vault;
   const oc = state.wallet.onchain;
 
   const fundingError = localBlocker ?? vaultFundingBlocker(state.wallet);
-  const contractOk = !fundingError && v?.paused === false && v?.orderEpoch !== null && BigInt(v.orderEpoch) > 0n;
-  const contractDetail = fundingError ?? (contractOk ? '代码指纹、协议/域分隔符与冷热角色均已核验' : '金库已锁定或尚未读到暂停/代次状态');
+  const v3Required = state.config.kyberEnabled || state.config.apyUsdEnabled;
+  const v3Ready = !v3Required
+    || (v?.vaultVersion === 3
+      && (!state.config.kyberEnabled || Boolean(v.kyberProtocolMatches))
+      && (!state.config.apyUsdEnabled || (Boolean(v.secondaryBaseMatches) && Boolean(v.secondaryMaxBuyPriceRaw && BigInt(v.secondaryMaxBuyPriceRaw) > 0n))));
+  const contractOk = !fundingError && v?.paused === false && v?.orderEpoch !== null && BigInt(v.orderEpoch) > 0n && v3Ready;
+  const contractDetail = fundingError ?? (
+    !v3Ready
+      ? '已启用 KyberSwap DSLO 或 apyUSD 接针，需绑定已配置对应协议与护栏的 v3 金库'
+      : contractOk
+        ? '代码指纹、协议/域分隔符与冷热角色均已核验'
+        : '金库已锁定或尚未读到暂停/代次状态'
+  );
 
   const usdcBalRaw = oc ? BigInt(oc.usdcBalanceRaw) : 0n;
   const depositOk = Boolean(oc && usdcBalRaw >= minTierRaw);
@@ -899,21 +1172,37 @@ export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: stri
       : fundingError ? '入金已关闭' : `当前余额 ${formatRawToken(oc.usdcBalanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请向金库转入至少 $${minTierUsdc} USDC`;
 
   const usdcAllowRaw = oc ? BigInt(oc.usdcAllowanceRaw) : 0n;
-  const approveOk = Boolean(oc && usdcAllowRaw >= minTierRaw);
-  const approveDetail = !oc
-    ? '正在读取 CoW Relayer 授权额度…'
-    : approveOk
-      ? `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC 给 GPv2VaultRelayer`
-      : fundingError ? '新增授权已关闭' : `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请由冷钱包授权至少 $${minTierUsdc} USDC`;
+  const approveOk = !Number.isFinite(minCowUsdc) || Boolean(oc && usdcAllowRaw >= minCowRaw);
+  const approveDetail = !Number.isFinite(minCowUsdc)
+    ? '当前 CoW 份额为 0%，无需额外授权 CoW Relayer'
+    : !oc
+      ? '正在读取 CoW Relayer 授权额度…'
+      : approveOk
+        ? `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC 给 GPv2VaultRelayer`
+        : fundingError ? '新增授权已关闭' : `当前已授权 ${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, 2)} USDC，请由冷钱包授权至少 $${minCowUsdc.toFixed(2)} USDC`;
+
+  const steps: VaultChecklistStep[] = [
+    { id: 'contract', title: '1. 金库合约已部署并核验', done: contractOk, detail: contractDetail },
+    { id: 'deposit', title: '2. 向金库转入交易 USDC', done: depositOk, detail: depositDetail },
+    { id: 'approve', title: '3. Owner 授权 USDC 给 CoW', done: approveOk, detail: approveDetail },
+  ];
+
+  let kyberApproveOk = true;
+  if (state.config.kyberEnabled && Number.isFinite(minKyberUsdc)) {
+    const kyberAllowRaw = oc ? BigInt(oc.kyberUsdcAllowanceRaw ?? '0') : 0n;
+    kyberApproveOk = Boolean(oc && kyberAllowRaw >= minKyberRaw);
+    const kyberDetail = !oc
+      ? '正在读取 KyberSwap DSLO 授权额度…'
+      : kyberApproveOk
+        ? `当前已授权 ${formatRawToken(oc.kyberUsdcAllowanceRaw ?? '0', APYX_DECIMALS.usdc, 2)} USDC 给 KyberSwap DSLO`
+        : fundingError ? '新增授权已关闭' : `当前已授权 ${formatRawToken(oc.kyberUsdcAllowanceRaw ?? '0', APYX_DECIMALS.usdc, 2)} USDC，请由冷钱包通过 approveSpender 授权至少 $${minKyberUsdc.toFixed(2)} USDC`;
+    steps.push({ id: 'kyber-approve', title: '4. Owner 授权 USDC 给 KyberSwap DSLO', done: kyberApproveOk, detail: kyberDetail });
+  }
 
   return {
-    allDone: contractOk && depositOk && approveOk,
+    allDone: contractOk && depositOk && approveOk && kyberApproveOk,
     minTierUsdc,
-    steps: [
-      { id: 'contract', title: '1. 金库合约已部署并核验', done: contractOk, detail: contractDetail },
-      { id: 'deposit', title: '2. 向金库转入交易 USDC', done: depositOk, detail: depositDetail },
-      { id: 'approve', title: '3. Owner 授权 USDC 给 CoW', done: approveOk, detail: approveDetail },
-    ],
+    steps,
   };
 }
 

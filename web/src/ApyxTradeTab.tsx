@@ -463,10 +463,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     const snapPosStatus = snapPos.status;
     const snapPosUnwound = snapPos.unwoundStrcQty;
     const snapPosUpdatedAt = snapPos.updatedAt;
+    const snapAsset = snapPos.baseAsset ?? 'apxUSD';
     const ok = await dialog.confirm(
       forceCloseShortOnly
-        ? `确认仅平清持仓 ${posId.slice(0, 8)} 的 Binance STRCUSDT 空单？（仅当您已在链上手动卖出 apxUSD 时使用）`
-        : `确认立即为持仓 ${posId.slice(0, 8)} 挂出 CoW 退出卖单（apxUSD → USDC），成交后自动平清 Binance STRCUSDT 空单？`,
+        ? `确认仅平清持仓 ${posId.slice(0, 8)} 的 Binance STRCUSDT 空单？（仅当您已在链上手动卖出 ${snapAsset} 时使用）`
+        : `确认立即为持仓 ${posId.slice(0, 8)} 挂出 CoW 退出卖单（${snapAsset} → USDC），成交后自动平清 Binance STRCUSDT 空单？`,
       {
         title: forceCloseShortOnly ? '仅平清 STRC 空单' : '手动强平退出',
         confirmLabel: '确认执行',
@@ -617,6 +618,108 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     errorFallback: '重置 apyUSD 净值峰值失败',
   });
 
+  const handleCancelKyberOrders = async (orderHashes: string[]) => {
+    if (busyRef.current || orderHashes.length === 0) return;
+    const snapBefore = stateRef.current;
+    const vaultAddr = snapBefore.wallet.vaultAddress;
+    if (snapBefore.wallet.mode !== 'vault' || !vaultAddr || snapBefore.wallet.vault?.vaultVersion !== 3) {
+      setNotice({ tone: 'error', text: '仅实盘 v3 金库支持广播 Kyber 链上硬撤单' });
+      return;
+    }
+    const ok = await dialog.confirm(
+      `确认向主网广播链上硬撤单交易，作废 ${orderHashes.length} 笔 KyberSwap DSLO 挂单？（将消耗 Operator Gas，0 竞态窗口）`,
+      { title: '链上硬撤 Kyber 挂单', confirmLabel: '确认广播硬撤', cancelLabel: '取消', tone: 'danger' },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+    // FE P1-4（L091 防状态漂移）：确认弹窗后重新核对钱包、在途 Vault 交易与目标实盘挂单是否仍有效
+    const cur = stateRef.current;
+    if (
+      cur.wallet.mode !== 'vault'
+      || cur.wallet.vaultAddress !== vaultAddr
+      || cur.wallet.vault?.vaultVersion !== 3
+      || cur.wallet.pendingVaultTxs.length > 0
+    ) {
+      setNotice({ tone: 'warning', text: '确认期间金库状态已变更或出现新的在途 Vault 交易，请刷新核对后再试' });
+      return;
+    }
+    const activeLiveHashes = new Set(
+      (cur.kyber?.activeOrders ?? []).filter(ko => ko.mode === 'live').map(ko => ko.orderHash.toLowerCase()),
+    );
+    const remainingHashes = orderHashes.filter(h => activeLiveHashes.has(h.toLowerCase()));
+    if (remainingHashes.length === 0) {
+      setNotice({ tone: 'warning', text: '确认期间目标 Kyber 实盘挂单已结清或失效，无需重复广播' });
+      return;
+    }
+    const snapExistingHashes = new Set([
+      ...cur.wallet.pendingVaultTxs.map(t => t.txHash),
+      ...cur.wallet.recentVaultTxs.map(t => t.txHash),
+    ]);
+    await runTrade({
+      op: 'kyber-cancel-orders',
+      path: `${APYX_EXEC_BASE}/cancel-kyber-orders`,
+      body: requestId => ({ requestId, confirmWallet: vaultAddr, orderHashes: remainingHashes }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply => [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
+          .some(tx => tx.kind === 'cancel_kyber_orders' && !snapExistingHashes.has(tx.txHash)),
+      },
+      onSubmitted: value => {
+        onCommit?.(value);
+        return { tone: 'info', text: `已提交 ${remainingHashes.length} 笔 Kyber 挂单链上硬撤单交易` };
+      },
+      errorFallback: '链上硬撤 Kyber 挂单失败',
+    });
+  };
+
+  const handleAdvanceKyberNonce = async () => {
+    if (busyRef.current) return;
+    const snapBefore = stateRef.current;
+    const vaultAddr = snapBefore.wallet.vaultAddress;
+    if (snapBefore.wallet.mode !== 'vault' || !vaultAddr || snapBefore.wallet.vault?.vaultVersion !== 3) {
+      setNotice({ tone: 'error', text: '仅 v3 金库支持递增 Kyber protocolNonce' });
+      return;
+    }
+    const snapProtoNonce = snapBefore.kyber?.protocolNonce ?? snapBefore.wallet.vault?.protocolNonce ?? null;
+    const ok = await dialog.confirm(
+      `确认在主网调用 advanceProtocolNonce()，O(1) 即时作废当前金库全部在途 KyberSwap DSLO 限价单？（当前 protocolNonce #${snapProtoNonce ?? '—'}）`,
+      { title: '递增 Kyber protocolNonce 全撤', confirmLabel: '确认全撤', cancelLabel: '取消', tone: 'danger' },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+    const cur = stateRef.current;
+    const curProtoNonce = cur.kyber?.protocolNonce ?? cur.wallet.vault?.protocolNonce ?? null;
+    if (
+      cur.wallet.mode !== 'vault'
+      || cur.wallet.vaultAddress !== vaultAddr
+      || cur.wallet.vault?.vaultVersion !== 3
+      || cur.wallet.pendingVaultTxs.length > 0
+      || (snapProtoNonce !== null && curProtoNonce !== snapProtoNonce)
+    ) {
+      setNotice({ tone: 'warning', text: '确认期间金库状态、protocolNonce 已变化或存在新的在途 Vault 交易，请刷新核对' });
+      return;
+    }
+    const snapExistingHashes = new Set([
+      ...cur.wallet.pendingVaultTxs.map(t => t.txHash),
+      ...cur.wallet.recentVaultTxs.map(t => t.txHash),
+    ]);
+    await runTrade({
+      op: 'kyber-advance-nonce',
+      path: `${APYX_EXEC_BASE}/advance-kyber-nonce`,
+      body: requestId => ({ requestId, confirmWallet: vaultAddr }),
+      timeoutMs: 45_000,
+      tradeOpts: {
+        accepts: reply => [...reply.wallet.pendingVaultTxs, ...reply.wallet.recentVaultTxs]
+          .some(tx => tx.kind === 'advance_kyber_nonce' && !snapExistingHashes.has(tx.txHash))
+          || (snapProtoNonce !== null
+            && (reply.kyber?.protocolNonce ?? reply.wallet.vault?.protocolNonce ?? snapProtoNonce) !== snapProtoNonce),
+      },
+      onSubmitted: value => {
+        onCommit?.(value);
+        return { tone: 'info', text: '已提交 advanceProtocolNonce 交易，正在等待链上确认' };
+      },
+      errorFallback: '递增 Kyber protocolNonce 失败',
+    });
+  };
+
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
@@ -644,6 +747,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <strong>急跌熔断冷却中：</strong>{state.cooldownReason}（{fmtDateTime(state.cooldownUntil)} 解除）
       </Callout>
     ) : null}
+    {state.kyber?.apiFreeze.frozen ? (
+      <Callout tone="warning">
+        <strong>Kyber API 限流/异常冻结中：</strong>{state.kyber.apiFreeze.lastError ?? '连续请求异常'}（暂停新发 Kyber 挂单至 {fmtDateTime(state.kyber.apiFreeze.until)}，CoW 通道不受影响）
+      </Callout>
+    ) : null}
     {state.blockReason && !state.cooldownReason ? (
       <Callout tone="warning">
         <strong>暂停挂新买单：</strong>{state.blockReason}
@@ -660,11 +768,17 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         </span>
         {isVault ? (
           <span className={`apyx-pill ${state.wallet.vault?.paused ? 'err' : 'info'}`}>
-            金库 {shortHex(state.wallet.vaultAddress, 6, 4)}{state.wallet.vault?.paused ? ' · 已锁定' : ''}
+            金库 {state.wallet.vault?.vaultVersion === 3 ? 'v3 ' : ''}{shortHex(state.wallet.vaultAddress, 6, 4)}{state.wallet.vault?.paused ? ' · 已锁定' : ''}
           </span>
         ) : state.wallet.configured ? (
           <span className="apyx-pill muted">EOA {shortHex(state.wallet.address, 6, 4)}</span>
         ) : null}
+        {state.config.kyberEnabled ? (
+          <span className={`apyx-pill ${state.kyber?.vaultReady ? 'ok' : 'warn'}`}>
+            Kyber DSLO {state.config.kyberSharePct}%{state.kyber?.vaultReady ? '' : '（未就绪）'}
+          </span>
+        ) : null}
+        {state.config.apyUsdEnabled ? <span className="apyx-pill info">apyUSD/USDC 已开启</span> : null}
         <span className={`apyx-pill ${canStartLive ? 'ok' : 'warn'}`}>
           {canStartLive ? '实盘可启动' : `实盘未就绪（${effectiveBlockers.length} 项）`}
         </span>
@@ -812,7 +926,21 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           <span>当前持仓</span>
           {state.summary.attentionPositionCount > 0 ? <span className="apyx-pill err">待处理 {state.summary.attentionPositionCount}</span> : null}
         </div>
-        <strong className="num">{state.summary.heldApxUsd.toFixed(2)} apx / -{state.summary.netShortStrcQty} STRC</strong>
+        {(() => {
+          const apxHeld = state.activePositions
+            .filter(p => (p.baseAsset ?? 'apxUSD') === 'apxUSD')
+            .reduce((s, p) => s + Number(formatRawToken(p.apxQtyRaw, APYX_DECIMALS.apxUsd, 4)), 0);
+          const apyHeld = state.activePositions
+            .filter(p => p.baseAsset === 'apyUSD')
+            .reduce((s, p) => s + Number(formatRawToken(p.apxQtyRaw, APYX_DECIMALS.apyUsd, 4)), 0);
+          return (
+            <strong className="num">
+              {apyHeld > 0
+                ? `${apxHeld.toFixed(2)} apx + ${apyHeld.toFixed(2)} apy / -${state.summary.netShortStrcQty} STRC`
+                : `${state.summary.heldApxUsd.toFixed(2)} apx / -${state.summary.netShortStrcQty} STRC`}
+            </strong>
+          );
+        })()}
         <small>成本 ${state.summary.heldCostUsdc.toFixed(2)} · {state.summary.openPositionCount} 笔</small>
       </div>
       <div className="apyx-kpi">
@@ -852,7 +980,12 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <tr key={t.tierIndex}>
                 <td>#{t.tierIndex + 1} {t.enabled ? '' : <span className="apyx-pill muted">停用</span>}</td>
                 <td className="num">-{t.discountPct.toFixed(2)}%</td>
-                <td className="num">${t.amountUsdc.toFixed(0)}</td>
+                <td className="num">
+                  ${t.amountUsdc.toFixed(0)}
+                  {state.config.kyberEnabled && t.cowAmountUsdc !== undefined && t.kyberAmountUsdc !== undefined ? (
+                    <small className="apyx-cell-sub">CoW ${t.cowAmountUsdc.toFixed(0)} / Kyber ${t.kyberAmountUsdc.toFixed(0)}</small>
+                  ) : null}
+                </td>
                 <td className="num">{fmtUsdPrice(t.limitPriceUsd, 5)}</td>
                 <td className="num">{t.estApxQty !== null ? t.estApxQty.toFixed(2) : '—'}</td>
                 <td className="num">{t.estStrcQty ?? '—'}{t.estStrcNotionalUsd !== null ? ` ($${t.estStrcNotionalUsd.toFixed(0)})` : ''}</td>
@@ -881,6 +1014,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                       </small>
                     ) : null}
                   </> : <span className="apyx-mono-sub">空闲</span>}
+                  {t.kyberActiveOrderHash ? (
+                    <small className="apyx-cell-sub">
+                      Kyber · {COW_STATUS_LABELS[t.kyberActiveOrderStatus ?? ''] ?? t.kyberActiveOrderStatus} {shortHex(t.kyberActiveOrderHash, 8, 4)}
+                    </small>
+                  ) : null}
                 </td>
               </tr>
             ))}
@@ -888,6 +1026,161 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         </table>
       </div>
     </section>
+
+    {state.config.apyUsdEnabled && state.apyTierPreviews && state.apyTierPreviews.length > 0 ? (
+      <section className="apyx-card" aria-label="apyUSD/USDC 分档买单预演">
+        <div className="apyx-card-head">
+          <h3>apyUSD/USDC 分档买单（按 ERC-4626 实时净值 full NAV 定价）</h3>
+          <span className="apyx-mono-sub">共享总仓位上限 ${state.config.maxTotalUsdc} USDC</span>
+        </div>
+        <div className="table-wrap">
+          <table className="data apyx-table apyx-exec-table">
+            <thead>
+              <tr>
+                <th>档位</th>
+                <th className="num">折价</th>
+                <th className="num">挂单金额 (USDC)</th>
+                <th className="num">限价 ($)</th>
+                <th className="num">预计买入 apyUSD</th>
+                <th className="num">STRC 空单</th>
+                <th>对冲</th>
+                {isVault ? <th>护栏</th> : null}
+                <th>当前挂单</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.apyTierPreviews.map(t => (
+                <tr key={t.tierIndex}>
+                  <td>#{t.tierIndex + 1} {t.enabled ? '' : <span className="apyx-pill muted">停用</span>}</td>
+                  <td className="num">-{t.discountPct.toFixed(2)}%</td>
+                  <td className="num">
+                    ${t.amountUsdc.toFixed(0)}
+                    {state.config.kyberEnabled && t.cowAmountUsdc !== undefined && t.kyberAmountUsdc !== undefined ? (
+                      <small className="apyx-cell-sub">CoW ${t.cowAmountUsdc.toFixed(0)} / Kyber ${t.kyberAmountUsdc.toFixed(0)}</small>
+                    ) : null}
+                  </td>
+                  <td className="num">{fmtUsdPrice(t.limitPriceUsd, 5)}</td>
+                  <td className="num">{t.estApxQty !== null ? t.estApxQty.toFixed(2) : '—'}</td>
+                  <td className="num">{t.estStrcQty ?? '—'}{t.estStrcNotionalUsd !== null ? ` ($${t.estStrcNotionalUsd.toFixed(0)})` : ''}</td>
+                  <td>
+                    {t.hedgeable ? <span className="apyx-pill ok">可对冲</span>
+                      : <>
+                        <span className="apyx-pill err" title={t.hedgeBlockReason ?? undefined}>不可对冲</span>
+                        {t.hedgeBlockReason ? <small className="apyx-cell-sub apyx-num-err">{t.hedgeBlockReason}</small> : null}
+                      </>}
+                  </td>
+                  {isVault ? (
+                    <td>
+                      {t.vaultAllowed ? <span className="apyx-pill ok">通过</span> : <>
+                        <span className="apyx-pill err" title={t.vaultBlockReason ?? undefined}>被拦截</span>
+                        {t.vaultBlockReason ? <small className="apyx-cell-sub apyx-num-err">{t.vaultBlockReason}</small> : null}
+                      </>}
+                    </td>
+                  ) : null}
+                  <td className="apyx-mono">
+                    {t.activeOrderUid ? <>
+                      <span className="apyx-pill info">{COW_STATUS_LABELS[t.activeOrderStatus ?? ''] ?? t.activeOrderStatus}</span>{' '}
+                      {shortHex(t.activeOrderUid, 10, 6)}
+                    </> : <span className="apyx-mono-sub">空闲</span>}
+                    {t.rolloverOrderUid ? (
+                      <small className="apyx-cell-sub">
+                        接力旧单 · {COW_STATUS_LABELS[t.rolloverOrderStatus ?? ''] ?? t.rolloverOrderStatus} {shortHex(t.rolloverOrderUid, 8, 4)}
+                      </small>
+                    ) : null}
+                    {t.kyberActiveOrderHash ? (
+                      <small className="apyx-cell-sub">
+                        Kyber · {COW_STATUS_LABELS[t.kyberActiveOrderStatus ?? ''] ?? t.kyberActiveOrderStatus} {shortHex(t.kyberActiveOrderHash, 8, 4)}
+                      </small>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    ) : null}
+
+    {state.kyber && (state.config.kyberEnabled || state.kyber.activeOrders.length > 0 || state.kyber.dust.length > 0) ? (
+      <section className="apyx-card" aria-label="KyberSwap DSLO 并行通道挂单与碎单">
+        <div className="apyx-card-head">
+          <h3>KyberSwap DSLO 限价单通道（Maker 协议费 0.10% · 支持部分成交）</h3>
+          <div className="apyx-btn-row">
+            <span className="apyx-mono-sub">
+              protocolNonce #{state.kyber.protocolNonce ?? '0'} · 在途 ${state.kyber.activeBuyNotionalUsdc.toFixed(0)} · 未对冲碎单 ${state.kyber.dustUsdc.toFixed(2)} / ${state.kyber.maxUnhedgedDustUsd}
+            </span>
+            {isVault && state.wallet.vault?.vaultVersion === 3 ? (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={busy || state.wallet.pendingVaultTxs.length > 0}
+                onClick={() => void handleAdvanceKyberNonce()}
+              >
+                <ZapOff size={14} aria-hidden="true" /> 递增 protocolNonce 全撤
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table className="data apyx-table apyx-exec-table">
+            <thead>
+              <tr>
+                <th>订单哈希 / 时间</th>
+                <th>标的 / 折价</th>
+                <th>状态</th>
+                <th className="num">限价 / 锚</th>
+                <th className="num">已成 / 总量 (USDC)</th>
+                <th className="num">协议费</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.kyber.activeOrders.length === 0 ? (
+                <tr><td colSpan={7}><TableEmpty>暂无在途 KyberSwap DSLO 挂单</TableEmpty></td></tr>
+              ) : state.kyber.activeOrders.map(ko => (
+                <tr key={ko.orderHash}>
+                  <td>
+                    <span className="apyx-mono">{shortHex(ko.orderHash, 10, 6)}</span>
+                    <small className="apyx-cell-sub">{fmtDateTime(ko.createdAt)} · TTL 至 {fmtDateTime(ko.expiredAt * 1000)}</small>
+                  </td>
+                  <td>
+                    <span className="apyx-pill warn">{ko.baseAsset}</span> -{ko.discountPct ?? 0}%
+                    <small className="apyx-cell-sub">nonce #{ko.protocolNonce}</small>
+                  </td>
+                  <td><span className={`apyx-pill ${ko.status === 'partial' ? 'warn' : ko.status === 'open' ? 'info' : 'muted'}`}>{COW_STATUS_LABELS[ko.status] ?? ko.status}</span></td>
+                  <td className="num">${ko.limitPriceUsd.toFixed(5)} / {ko.anchorCrAtCreate.toFixed(4)}</td>
+                  <td className="num">
+                    {formatRawToken(ko.filledMakingRaw, APYX_DECIMALS.usdc, 2)} / {formatRawToken(ko.makingAmountRaw, APYX_DECIMALS.usdc, 2)}
+                  </td>
+                  <td className="num">{(ko.feeBps / 100).toFixed(2)}%</td>
+                  <td>
+                    {isVault && state.wallet.vault?.vaultVersion === 3 && ko.mode === 'live' ? (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy || state.wallet.pendingVaultTxs.length > 0}
+                        onClick={() => void handleCancelKyberOrders([ko.orderHash])}
+                      >
+                        链上硬撤
+                      </button>
+                    ) : <span className="apyx-mono-sub">—</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {state.kyber.dust.some(d => d.accumulatedUsdcRaw !== '0' || d.accumulatedQtyRaw !== '0') ? (
+          <p className="apyx-ref-foot">
+            碎单缓冲明细：
+            {state.kyber.dust
+              .filter(d => d.accumulatedUsdcRaw !== '0' || d.accumulatedQtyRaw !== '0')
+              .map(d => `${d.baseAsset} ${formatRawToken(d.accumulatedQtyRaw, APYX_DECIMALS.apxUsd, 4)} ($${formatRawToken(d.accumulatedUsdcRaw, APYX_DECIMALS.usdc, 2)} USDC)`)
+              .join(' · ')}
+          </p>
+        ) : null}
+      </section>
+    ) : null}
 
     <section className="apyx-card" aria-label="活跃持仓与对冲腿">
       <div className="apyx-card-head">
@@ -900,7 +1193,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
             <tr>
               <th>仓位</th>
               <th>状态</th>
-              <th className="num">持有 apxUSD</th>
+              <th className="num">持有数量</th>
               <th className="num">入场均价 / 成本</th>
               <th className="num">STRC 目标 / 已空 / 已平</th>
               <th className="num">开空均价</th>
@@ -913,14 +1206,16 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
             ) : state.activePositions.map(pos => (
               <tr key={pos.id}>
                 <td>
-                  <strong className="apyx-mono">{pos.id.slice(0, 8)}</strong>
+                  <strong className="apyx-mono">{pos.id.slice(0, 8)}</strong>{' '}
+                  <span className={`apyx-pill ${pos.venue === 'kyber' ? 'warn' : 'muted'}`}>{pos.venue === 'kyber' ? 'Kyber' : 'CoW'}</span>{' '}
+                  <span className="apyx-pill info">{pos.baseAsset ?? 'apxUSD'}</span>
                   <small className="apyx-cell-sub">
                     {pos.mode === 'live' ? '实盘' : '观察'} · {pos.walletMode === 'vault' ? '金库' : 'EOA'} · {fmtDateTime(pos.openedAt)}
                   </small>
                 </td>
                 <td><span className={`apyx-pill ${POS_STATUS_TONES[pos.status]}`}>{POS_STATUS_LABELS[pos.status]}</span></td>
                 <td className="num">
-                  {formatRawToken(pos.apxQtyRaw, APYX_DECIMALS.apxUsd, 2)}
+                  {formatRawToken(pos.apxQtyRaw, APYX_DECIMALS.apxUsd, 2)} {pos.baseAsset ?? 'apxUSD'}
                   {pos.apxSoldRaw !== '0' ? <small className="apyx-cell-sub">已卖 {formatRawToken(pos.apxSoldRaw, APYX_DECIMALS.apxUsd, 2)}</small> : null}
                 </td>
                 <td className="num">
@@ -937,7 +1232,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                         挂单平仓
                       </button>
                     ) : null}
-                    {pos.status !== 'hedging' ? (
+                    {pos.status !== 'hedging' && pos.status !== 'provisional_hedging' ? (
                       <button type="button" className="button secondary" disabled={busy} onClick={() => void handleUnwind(pos.id, true)}>
                         仅平 STRC 空单
                       </button>
@@ -1059,6 +1354,94 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 下限（0 = 不预留 Gas）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
       </div>
 
+      <div className="apyx-subcard">
+        <div className="apyx-subcard-head">
+          <h3>KyberSwap DSLO 并行通道与 apyUSD/USDC 双标的</h3>
+        </div>
+        <div className="apyx-form-grid">
+          <div className="apyx-field">
+            <label>KyberSwap DSLO 通道</label>
+            <label className="apyx-check">
+              <input type="checkbox" checked={draft.kyberEnabled} onChange={e => mutateDraft(d => ({ ...d, kyberEnabled: e.target.checked }))} />
+              <span>启用并行 Kyber DSLO 挂单（需 v3 金库）</span>
+            </label>
+          </div>
+          <div className="apyx-field"><label htmlFor="apyx-cfg-kshare">Kyber 配额比例 (0–100%)</label><input id="apyx-cfg-kshare" type="text" value={draft.kyberSharePct} onChange={e => mutateDraft(d => ({ ...d, kyberSharePct: e.target.value }))} /></div>
+          <div className="apyx-field">
+            <label>Kyber 2 确认预对冲</label>
+            <label className="apyx-check">
+              <input type="checkbox" checked={draft.kyberProvisionalHedgeEnabled} onChange={e => mutateDraft(d => ({ ...d, kyberProvisionalHedgeEnabled: e.target.checked }))} />
+              <span>2 区块确认即预对冲 STRC（深重组自动回滚）</span>
+            </label>
+          </div>
+          <div className="apyx-field"><label htmlFor="apyx-cfg-dust">未对冲碎单熔断上限 (1–200 USD)</label><input id="apyx-cfg-dust" type="text" value={draft.maxUnhedgedDustUsd} onChange={e => mutateDraft(d => ({ ...d, maxUnhedgedDustUsd: e.target.value }))} /></div>
+          <div className="apyx-field">
+            <label>apyUSD/USDC 双标的</label>
+            <label className="apyx-check">
+              <input type="checkbox" checked={draft.apyUsdEnabled} onChange={e => mutateDraft(d => ({ ...d, apyUsdEnabled: e.target.checked }))} />
+              <span>同步挂单 apyUSD/USDC（按 full NAV 定价）</span>
+            </label>
+          </div>
+        </div>
+        {draft.apyUsdEnabled ? (
+          <div className="apyx-stack">
+            <div className="apyx-subcard-head">
+              <strong>apyUSD/USDC 买入档位</strong>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={draft.apyUsdTiers.length >= APYX_MAX_TIERS}
+                onClick={() => mutateDraft(d => ({
+                  ...d,
+                  apyUsdTiers: [...d.apyUsdTiers, { discountPct: String(Math.min(50, (Number(d.apyUsdTiers[d.apyUsdTiers.length - 1]?.discountPct ?? 12) || 12) + 2)), amountUsdc: '500', enabled: true }],
+                }))}
+              >
+                <Plus size={14} aria-hidden="true" /> 新增 apyUSD 档位
+              </button>
+            </div>
+            {draft.apyUsdTiers.map((tier, idx) => (
+              <div className="apyx-tier-row" key={idx}>
+                <label className="apyx-check">
+                  <input
+                    type="checkbox"
+                    checked={tier.enabled}
+                    onChange={e => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.map((t, i) => i === idx ? { ...t, enabled: e.target.checked } : t) }))}
+                  />
+                  <span>#{idx + 1}</span>
+                </label>
+                <div className="apyx-field">
+                  <label htmlFor={`apyx-apytier-disc-${idx}`}>折价 (%)</label>
+                  <input
+                    id={`apyx-apytier-disc-${idx}`}
+                    type="text"
+                    value={tier.discountPct}
+                    onChange={e => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.map((t, i) => i === idx ? { ...t, discountPct: e.target.value } : t) }))}
+                  />
+                </div>
+                <div className="apyx-field">
+                  <label htmlFor={`apyx-apytier-amt-${idx}`}>金额 (USDC)</label>
+                  <input
+                    id={`apyx-apytier-amt-${idx}`}
+                    type="text"
+                    value={tier.amountUsdc}
+                    onChange={e => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.map((t, i) => i === idx ? { ...t, amountUsdc: e.target.value } : t) }))}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={draft.apyUsdTiers.length <= 1}
+                  aria-label={`删除 apyUSD 第 ${idx + 1} 档`}
+                  onClick={() => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.filter((_, i) => i !== idx) }))}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
       <details className="apyx-details">
         <summary><ChevronDown size={14} aria-hidden="true" /> <span>基本面守卫基线重置（仅确认正常扩张或异常单点读数后使用）</span></summary>
         <div className="apyx-details-body">
@@ -1107,35 +1490,38 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           <tbody>
             {state.recentOrders.length === 0 ? (
               <tr><td colSpan={7}><TableEmpty>暂无订单</TableEmpty></td></tr>
-            ) : state.recentOrders.map(o => (
-              <tr key={o.orderUid}>
-                <td>
-                  <span className="apyx-mono">{shortHex(o.orderUid, 10, 6)}</span>
-                  <small className="apyx-cell-sub">{fmtDateTime(o.createdAt)}</small>
-                </td>
-                <td>
-                  {o.side === 'buy_apx' ? `买 apxUSD${o.discountPct !== null ? ` (-${o.discountPct}%)` : ''}` : '卖 apxUSD 退出'}
-                  <small className="apyx-cell-sub">
-                    {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `金库(${o.signingScheme})` : 'EOA'}
-                  </small>
-                </td>
-                <td><span className={`apyx-pill ${o.status === 'filled' ? 'ok' : o.status === 'open' ? 'info' : o.status === 'rejected' || o.status === 'unknown' ? 'err' : 'muted'}`}>{COW_STATUS_LABELS[o.status] ?? o.status}</span></td>
-                <td className="num">${o.limitPriceUsd.toFixed(5)} / {o.anchorCrAtCreate.toFixed(4)}</td>
-                <td className="num">
-                  {o.side === 'buy_apx'
-                    ? `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.usdc, 2)} USDC`
-                    : `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.apxUsd, 2)} apxUSD`}
-                </td>
-                <td className="num">
-                  {o.executedBuyRaw !== '0'
-                    ? (o.side === 'buy_apx'
-                      ? `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.apxUsd, 2)} apxUSD`
-                      : `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.usdc, 2)} USDC`)
-                    : '—'}
-                </td>
-                <td>{o.error ?? '—'}</td>
-              </tr>
-            ))}
+            ) : state.recentOrders.map(o => {
+              const asset = o.baseAsset ?? 'apxUSD';
+              return (
+                <tr key={o.orderUid}>
+                  <td>
+                    <span className="apyx-mono">{shortHex(o.orderUid, 10, 6)}</span>
+                    <small className="apyx-cell-sub">{fmtDateTime(o.createdAt)}</small>
+                  </td>
+                  <td>
+                    {o.side === 'buy_apx' ? `买 ${asset}${o.discountPct !== null ? ` (-${o.discountPct}%)` : ''}` : `卖 ${asset} 退出`}
+                    <small className="apyx-cell-sub">
+                      {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `金库(${o.signingScheme})` : 'EOA'}
+                    </small>
+                  </td>
+                  <td><span className={`apyx-pill ${o.status === 'filled' ? 'ok' : o.status === 'open' ? 'info' : o.status === 'rejected' || o.status === 'unknown' ? 'err' : 'muted'}`}>{COW_STATUS_LABELS[o.status] ?? o.status}</span></td>
+                  <td className="num">${o.limitPriceUsd.toFixed(5)} / {o.anchorCrAtCreate.toFixed(4)}</td>
+                  <td className="num">
+                    {o.side === 'buy_apx'
+                      ? `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.usdc, 2)} USDC`
+                      : `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`}
+                  </td>
+                  <td className="num">
+                    {o.executedBuyRaw !== '0'
+                      ? (o.side === 'buy_apx'
+                        ? `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`
+                        : `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.usdc, 2)} USDC`)
+                      : '—'}
+                  </td>
+                  <td>{o.error ?? '—'}</td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

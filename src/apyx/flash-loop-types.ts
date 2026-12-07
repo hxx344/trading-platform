@@ -122,7 +122,7 @@ export interface FlashLoopConfig {
   maxDiscountPct: number;
   /** 链上 Capped CR 单次骤降熔断步长（%）。 */
   crDropStepPct: number;
-  /** 允许自动开仓的链上 Capped CR 最低下限（默认 0.88，拒绝极低 CR 盲目接飞刀）。 */
+  /** 允许自动开仓的链上 Capped CR 最低下限（默认 0.80，拒绝极低 CR 盲目接飞刀）。 */
   minCappedCr: number;
   /** 回归触发自动 executeDeLoop 退出的目标 CR 比率（%）。 */
   targetExitCrRatioPct: number;
@@ -218,8 +218,8 @@ export const DEFAULT_FLASH_LOOP_CONFIG: FlashLoopConfig = {
   enabled: false,
   minDiscountPct: 8.0,
   maxDiscountPct: 22.0,
-  crDropStepPct: 3.0,
-  minCappedCr: 0.88,
+  crDropStepPct: 5.0,
+  minCappedCr: 0.8,
   targetExitCrRatioPct: 96.5,
   equityPerTradeUsdc: 2_000,
   maxTotalDebtUsdc: 50_000,

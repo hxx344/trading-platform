@@ -21,6 +21,8 @@ export interface VaultBinding {
   expectedCodeHash: string;
   domainName: string;
   domainVersion: string;
+  /** 可选：已知的金库合约版本（2 或 3），供离线应急恢复模式保留 v3 能力。 */
+  vaultVersion?: 2 | 3;
 }
 
 export const VAULT_BINDING_STORAGE_KEY = 'tp:apyx:vault-binding:v2';
@@ -54,6 +56,7 @@ export function readVaultBinding(): VaultBinding | null {
     expectedCodeHash: saved.expectedCodeHash.trim().toLowerCase(),
     domainName: saved.domainName.trim(),
     domainVersion: saved.domainVersion.trim(),
+    ...(saved.vaultVersion === 2 || saved.vaultVersion === 3 ? { vaultVersion: saved.vaultVersion } : {}),
   };
 }
 
@@ -66,6 +69,7 @@ export function saveVaultBinding(pin: VaultBinding): void {
       expectedCodeHash: pin.expectedCodeHash.trim().toLowerCase(),
       domainName: pin.domainName.trim(),
       domainVersion: pin.domainVersion.trim(),
+      ...(pin.vaultVersion === 2 || pin.vaultVersion === 3 ? { vaultVersion: pin.vaultVersion } : {}),
     }));
   } catch { /* 当前页仍使用内存中已确认的记录。 */ }
 }
@@ -351,7 +355,7 @@ export function vaultIntentBlocker(
     return null;
   }
   if (!sameAddress(pin.owner, v.owner)) return '链上 Owner 与本机核对的冷钱包不一致';
-  if ((body.action === 'depositUsdc' || body.action === 'approveRelayer') && v.paused !== false) {
+  if ((body.action === 'depositUsdc' || body.action === 'approveRelayer' || body.action === 'approveSpender') && v.paused !== false) {
     return '金库已暂停或尚未核实暂停状态，入金与新增授权已关闭';
   }
   return boundVaultFundingBlocker(wallet, pin);

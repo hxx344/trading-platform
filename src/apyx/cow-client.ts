@@ -268,8 +268,10 @@ export function verifyApyxCowOrder(
   const wallet = owner.toLowerCase();
   const usdc = APYX_CONTRACTS.usdc.toLowerCase();
   const apx = APYX_CONTRACTS.apxUsd.toLowerCase();
-  const buyApx = remote.sellToken === usdc && remote.buyToken === apx;
-  if ((!buyApx && !(remote.sellToken === apx && remote.buyToken === usdc))
+  const apy = APYX_CONTRACTS.apyUsd.toLowerCase();
+  const buyBase = remote.sellToken === usdc && (remote.buyToken === apx || remote.buyToken === apy);
+  const sellBase = (remote.sellToken === apx || remote.sellToken === apy) && remote.buyToken === usdc;
+  if ((!buyBase && !sellBase)
       || remote.owner !== wallet || remote.receiver !== wallet || remote.signingScheme !== scheme
       || remote.settlementContract !== COW_CONTRACTS.settlement.toLowerCase()
       || remote.kind !== 'sell' || remote.partiallyFillable !== false || BigInt(remote.feeAmount) !== 0n
@@ -289,7 +291,7 @@ export function verifyApyxCowOrder(
   if (local && (remote.uid !== local.orderUid || remote.validTo !== local.validTo || local.mode !== 'live'
       || local.signingScheme !== scheme || (local.walletMode === 'vault' && local.vaultAddress?.toLowerCase() !== wallet)
       || (local.walletMode === 'eoa' && (local.vaultAddress !== null || (local.operatorAddress !== null && local.operatorAddress.toLowerCase() !== wallet)))
-      || local.side !== (buyApx ? 'buy_apx' : 'sell_apx') || local.sellToken.toLowerCase() !== remote.sellToken
+      || local.side !== (buyBase ? 'buy_apx' : 'sell_apx') || local.sellToken.toLowerCase() !== remote.sellToken
       || local.buyToken.toLowerCase() !== remote.buyToken || sellAmount !== BigInt(local.sellAmountRaw) || buyAmount !== BigInt(local.buyAmountRaw))) {
     throw new CowApiError('uncertain', 'CoW 回报的身份、有效期或签名数量与本地订单意图不一致');
   }

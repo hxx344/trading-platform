@@ -4,6 +4,7 @@
 // least once: the cursor and the queued messages move in one transaction, and a send whose answer is lost is retried.
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
@@ -429,13 +430,14 @@ export const feishuSign = (timestampSeconds: number, secret: string): string => 
  * One signed post to a custom robot (10-second timeout, no retry here: the caller decides). Throws on an HTTP error or a
  * non-zero robot code, with both in the message.
  */
-export async function sendFeishu(feishu: FeishuSecret, message: Record<string, unknown>, { fetchImpl = (url, init) => fetch(url, init), now = Date.now, opportunityReceipt = false }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; opportunityReceipt?: boolean } = {}): Promise<void> {
+export async function sendFeishu(feishu: FeishuSecret, message: Record<string, unknown>, { fetchImpl = (url, init) => fetch(url, init), now = Date.now, opportunityReceipt = false, signal }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; opportunityReceipt?: boolean; signal?: AbortSignal } = {}): Promise<void> {
   const timestamp = Math.floor(now() / 1000);
   const body = { ...(feishu.secret ? { timestamp: String(timestamp), sign: feishuSign(timestamp, feishu.secret) } : {}), ...message };
   let response: Response;
   try {
+    const reqSignal = signal ? anySignal([signal], SEND_TIMEOUT_MS) : AbortSignal.timeout(SEND_TIMEOUT_MS);
     response = await fetchImpl(feishu.webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-      ...(opportunityReceipt ? { redirect: 'error' } : {}), signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
+      ...(opportunityReceipt ? { redirect: 'error' } : {}), signal: reqSignal });
   } catch (error) {
     if (opportunityReceipt) throw Object.assign(new Error('飞书连接失败或超时'), { uncertain: true });
     throw new Error(redactDiagnostic(error instanceof Error ? error.message : String(error)));

@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Coins, Crosshair, Gauge, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, Cpu, ChevronRight, Coins, Crosshair, FileText, Gauge, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -51,6 +51,7 @@ const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: m
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
 const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
+const DailyReportPage = lazy(() => import('./DailyReportPage.tsx').then(m => ({ default: memo(m.DailyReportPage) })));
 
 function isStale(read: ResourceSnapshot<unknown>) {
   const old = read.receivedAt !== null && Date.now() - read.receivedAt > 2 * REFRESH_MS + READ_TIMEOUT_MS;
@@ -70,8 +71,8 @@ const RETAINED_MODULES = [
   { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ALWAYS: readonly NavEntry[] = ['daily-report', 'pairs', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, crossex: Gauge, ondo: Coins, varlighter: Waves, 'aster-wick': Crosshair, pairs: ShieldCheck, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -195,13 +196,14 @@ export function App() {
   }, [refresh, pairPage, refreshPairs]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = pairPage || ['status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx'].includes(route.page);
+  const aster = pairPage || ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'apyx'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
   function pageContent() {
     switch (route.page) {
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
+      case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
       case 'status': return <StatusPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;

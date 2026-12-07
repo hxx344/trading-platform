@@ -118,6 +118,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '../src/options/iv-http.ts',
       ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
+      '../src/daily-report/http.ts',
     ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
@@ -130,7 +131,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
       '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/history', '/api/aster-wick/telemetry',
-      '/api/apyx/exec/state', '/api/apyx/exec/history'];
+      '/api/apyx/exec/state', '/api/apyx/exec/history',
+      '/api/daily-report', '/api/daily-report/reports/0123456789abcdef'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
       if (path === '/api/read-token/self') continue;   // the token's own route, below
@@ -142,7 +144,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/aster-wick/setup', '/api/aster-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }

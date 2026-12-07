@@ -4,7 +4,7 @@ import type { NativePair } from '../../src/native-contracts.ts';
 import type { AsterWickTab } from './aster-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'crossex'; tab: CrossexTab } | { page: 'ondo' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'overview' } | { page: 'pair'; pairId: string | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'crossex'; tab: CrossexTab } | { page: 'ondo' } | { page: 'news' } | { page: 'var-screener' } | { page: 'varlighter'; tab: VarLighterTab; symbol: string | null } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'aster-wick'; tab: AsterWickTab };
 const ASTER_WICK_ROUTE_TABS: readonly AsterWickTab[] = ['universe', 'settings', 'history'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
@@ -21,6 +21,7 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/logs') return { page: 'logs' };
   if (hash === '#/feishu-alerts') return { page: 'feishu-alerts' };
   if (hash === '#/settings') return { page: 'settings' };
+  if (hash === '#/daily-report') return { page: 'daily-report' };
   if (hash === '#/oil') return { page: 'oil' };
   if (hash === '#/hynix') return { page: 'hynix' };
   if (hash === '#/goldoil') return { page: 'goldoil' };

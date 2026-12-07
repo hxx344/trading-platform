@@ -13,13 +13,15 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
   asset: { workspace: 'overview', text: '资产', href: '#/asset' },
   // 持仓页（A-5）：资产账本已连接账户的持仓，只读；与资产页同条件显示。
   positions: { workspace: 'overview', text: '持仓', href: '#/positions' },
+  // AI 每日汇报（docs/daily-report.md）：全平台每日汇总、资产净值日变动与独立飞书日报机器人；总是显示。
+  'daily-report': { workspace: 'overview', text: 'AI 每日汇报', href: '#/daily-report' },
   monitor: { workspace: 'market', text: '行情监控', href: '#/monitor' },
   // EQN 快讯（docs/news.md）：/api/news 有应答时显示（config.json 写了 "news": false 时没有）。
   news: { workspace: 'market', text: '快讯', href: '#/news' },

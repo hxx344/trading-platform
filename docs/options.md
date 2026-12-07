@@ -315,7 +315,7 @@
 
 ### 影响面
 
-- 新增：`src/options/ai-schema.ts`、`src/options/ai-context.ts`、`src/options/ai-store.ts`、`src/options/ai-runner.ts`、`src/options/ai-service.ts`、`web/src/options-ai-types.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`scripts/dev-options-ai.ts`、`test/options-custom.test.ts`、`test/options-ai-*.test.ts`。
+- 新增：`src/options/ai-schema.ts`、`src/options/ai-context.ts`、`src/options/ai-store.ts`、`src/options/ai-runner.ts`（后续抽离公共底座至 `src/ai/agy-runner.ts` 并经进程级互斥闸门与 [daily-report.md](daily-report.md) 共享 `agy` 登录态，本文件保留兼容重导出）、`src/options/ai-service.ts`、`web/src/options-ai-types.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`scripts/dev-options-ai.ts`、`test/options-custom.test.ts`、`test/options-ai-*.test.ts`。
 - 修改：`src/options/strategy.ts`、`src/options/performance.ts`、`src/options/engine.ts`、`src/options/module-http.ts`、`src/service/options.ts`、`src/service/observer-modules.ts`、`src/service/main.ts`、`src/service/feishu-alerts.ts`、`web/src/route-parse.ts`、`web/src/options-types.ts`、`web/src/options-form.ts`、`web/src/OptionsPage.tsx`、`web/src/styles.css`、`docs/options.md`、`docs/frontend.md`。
 - 不改：`config.json` / `secrets.json` 格式、`src/options/orders.ts`、`src/options/market.ts`、`src/options/store.ts`、`src/options/rfq.ts`、`src/read-token.ts`、`deploy/install.sh` 与 systemd 单元。
 - 运维前提（Linux）：`deploy/trading-platform.service` 启用了 `ProtectHome=yes` 且服务用户为 `trading-platform`（`HOME=/var/lib/trading-platform`），因此 `agy` 须安装在系统路径（如 `/usr/local/bin/agy`）并以 `trading-platform` 用户在 `HOME`（或 `TP_OPTIONS_AI_HOME`）下完成 `agy acp --login`；同 UID 子进程并非内核文件隔离边界（见 LESSONS L211），子进程使用白名单环境变量不透传交易密钥，且最终交易严格依赖服务端校验与人工确认。

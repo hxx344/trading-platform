@@ -119,7 +119,11 @@ import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
-import type { AiRunner } from '../options/ai-runner.ts';
+import { createAgyCliRunner, createAiExecutionGate, withAiExecutionGate, type AiRunner } from '../ai/agy-runner.ts';
+import { createDailyReportService } from '../daily-report/service.ts';
+import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/store.ts';
+import { dailyReportModule } from '../daily-report/module.ts';
+import { buildDailyReportCollectors } from './daily-report-wiring.ts';
 import type { FlashView, NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
@@ -407,6 +411,8 @@ export interface StartOptions {
   optionsRetryMs?: number;
   /** Tests replace the headless agy -p runner for options AI proposals. */
   optionsAiRunner?: AiRunner;
+  /** Tests replace the headless agy runner for platform-wide daily AI reports. */
+  dailyReportAiRunner?: AiRunner;
   /** Tests stand in for Gate and the CrossEx public readers and shorten the start check (only with config.crossex). */
   crossexOptions?: CrossexOptions;
   /** Tests stand in for the Ondo venue (only with config.ondo). */
@@ -459,7 +465,16 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+  const aiGate = createAiExecutionGate();
+  const gatedOptionsAiRunner = withAiExecutionGate(
+    optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
+    aiGate,
+  );
+  const gatedDailyReportRunner = withAiExecutionGate(
+    dailyReportAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'daily-report-work') }),
+    aiGate,
+  );
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -483,7 +498,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         ...(optionsFetch ? { fetchImpl: optionsFetch } : {}),
         ...(optionsPreflightMs === undefined ? {} : { preflightTimeoutMs: optionsPreflightMs }),
         ...(optionsRetryMs === undefined ? {} : { retryMs: optionsRetryMs }),
-        ...(optionsAiRunner ? { aiRunner: optionsAiRunner } : {}),
+        aiRunner: gatedOptionsAiRunner,
         ...(newsEnabled ? { readNewsFlash: () => readNewsFlash ? readNewsFlash() : Promise.resolve(null) } : {}),
       },
       { notify: text => { if (optionsNotify) optionsNotify(text); else optionsEarly.push(text); }, log: line => process.stderr.write(`${line}\n`) }) : undefined;
@@ -523,7 +538,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     try { store.close(); } finally { await releaseOil(); }
     throw error;
   }
-  const { modules: observers, varDirectory, readNewsFlash: newsFlashReader } = observation;
+  const { modules: observers, varDirectory, readNewsFlash: newsFlashReader, readVarScreener: varScreenerReader } = observation;
   readNewsFlash = newsFlashReader ?? null;
   let executorRef: Executor | null = null;
   let notifierRef: Notifier | null = null;
@@ -1033,6 +1048,89 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const moduleLog = (line: string) => { process.stderr.write(`${line}\n`); };
   const moduleNotifier = { notify: notifier.notify, notifyOnce: notifier.notifyOnce };
   const assetSession = asset?.variationalSession;
+  const hostView = async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) });
+  const statusView = () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
+    ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
+    ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) });
+  const oilViewSet = oil ? oilViews(oil, executor, oilRules, oilPnl) : undefined;
+  const hynixViewSet = oil ? hynixViews(oil, executor, hynixBalance!) : undefined;
+  const goldoilViewSet = oil ? goldoilViews(oil, executor) : undefined;
+  const dailyReportStore = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE), { log: moduleLog });
+  let runtimeStatusReader: () => Record<string, unknown> = statusView;
+  const dailyReport = createDailyReportService({
+    store: dailyReportStore,
+    dir,
+    runner: gatedDailyReportRunner,
+    ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
+    notifyFault: text => notifier.notify(text, 'service-fault'),
+    log: moduleLog,
+    collectors: buildDailyReportCollectors({
+      asset: asset ? {
+        state: () => asset.state(),
+        ledger: () => asset.ledger(),
+        dailyChanges: () => asset.dailyChanges(),
+        positions: opts => asset.positions(opts),
+      } : null,
+      host: hostView,
+      status: () => runtimeStatusReader(),
+      ...(logs ? { problemLogs: () => logs.page({ filter: 'problems', before: null, limit: 60 }) } : {}),
+      ...(dependencyHistory ? { dependencyHistory: () => dependencyHistory!.query({ range: '24h', limit: 20 }) } : {}),
+      aster: () => {
+        const pairs = executor.transferPairs();
+        if (!pairs.length) return null;
+        return {
+          pairs: pairs.map(pair => ({
+            id: pair.id,
+            enabled: pair.enabled,
+            blocked: pair.blocked,
+            current: pair.current,
+            unwind: (() => { try { return asterUnwind.views.state(pair.id); } catch { return null; } })(),
+          })),
+          adl: executor.adlPairs(),
+          recentTransfers: executor.recentTransfers(15),
+        };
+      },
+      ...(oilViewSet ? {
+        oilState: () => oilViewSet.state(),
+        ...(oilViewSet.pnl ? { oilPnl: () => oilViewSet.pnl!('7d', 0) } : {}),
+        ...(oilViewSet.rules ? { oilRules: () => oilViewSet.rules!.view() } : {}),
+      } : {}),
+      ...(hynixViewSet ? { hynixState: () => hynixViewSet.state() } : {}),
+      ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.state() } : {}),
+      ...(executor.nativeConfigured() ? { nativeState: () => executor.nativeState() } : {}),
+      options: options ? {
+        running: () => Boolean(options!.running()),
+        state: () => options!.views.state(),
+        performance: () => options!.views.performance(),
+        ai: () => options!.views.ai(),
+      } : null,
+      optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
+      crossex: crossex ? {
+        running: () => Boolean(crossex!.runtime()),
+        state: () => crossex!.views.state(false, false, false),
+      } : null,
+      ondo: ondo ? { state: () => ondo.views.state() } : null,
+      asterWick: { state: () => asterWick.views.state() },
+      dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
+      mev: { state: () => mev.views.state() },
+      apyx: apyx ? {
+        view: () => apyx.views.view({ touch: false }),
+        ...(apyx.views.exec ? { execState: () => apyx.views.exec!.stateView({ touch: false }) } : {}),
+        ...(apyx.views.flashLoop ? { flashLoopState: () => apyx.views.flashLoop!.stateView() } : {}),
+      } : null,
+      fundingbook: { state: () => fundingbook.views.state() },
+      monitor: monitor ? {
+        status: () => monitorStatus(monitor!),
+        ...(monitor.perpetual ? {
+          perpetualSummary: () => monitor!.perpetual!.summary(),
+          perpetualOpportunities: () => monitor!.perpetual!.opportunities(2),
+        } : {}),
+        ...(monitor.chainArbBackground ? { chainArbBackground: () => monitor!.chainArbBackground!.view() } : {}),
+      } : null,
+      varScreener: varScreenerReader ?? null,
+      newsFlash: newsFlashReader ?? null,
+    }),
+  });
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try {
     const { monitor: monitorModule, fundingRanking } = monitorModules(
@@ -1047,7 +1145,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil', run: when(config.oil), busy: when(config.oil) },
         oilModule(oil && {
           markets: { market: oil.market, hynix: oil.hynix, goldoil: oil.goldoil },
-          views: oilViews(oil, executor, oilRules, oilPnl),
+          views: oilViewSet!,
           busy: () => oilSwitchBlockers(
             executor,
             store.db,
@@ -1063,8 +1161,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
           notifyRuleBlocked: (key, text) => notifier.notifyOnce(key, text, 'rules-blocked'),
         }),
       ),
-      hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(oil && hynixViews(oil, executor, hynixBalance!))),
-      goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(oil && goldoilViews(oil, executor))),
+      hynix: declareExecutorModule('executor', { http: 'hynix' }, hynixModule(hynixViewSet)),
+      goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(goldoilViewSet)),
       native: declareExecutorModule('executor',
         { http: 'nativeSpread', shell: 'nativeSpread', run: 'required' },
         nativeSpreadModule(verifyNativeSpreadExecution(nativeSpreadExecution(executor)), {
@@ -1144,11 +1242,14 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       asterWick: declareExecutorModule('executor', {
         http: 'asterWick', configKey: 'asterWick', shell: 'asterWick', run: 'required', beginStop: 'required',
       }, asterWickModule(asterWick)),
+      dailyReport: declareExecutorModule('executor', {
+        http: 'dailyReport', run: 'required', beginStop: 'required',
+      }, dailyReportModule(dailyReport, moduleLog)),
     } satisfies ServiceModuleManifest;
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => asterUnwind.close(), () => asterWick?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1157,6 +1258,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   return runExecutor({
     executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
     moduleHttp: boundModules.http,
+    onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
       ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, crossex: crossex?.views,
         ondo: ondo?.views, mev: mev.views }),
@@ -1166,10 +1268,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     shell: boundModules.shell,
     ...(config.host ? { listen: { address: config.host, urlHost: urlHost(config.host) } } : {}), ...(password ? { password } : {}), passes: oil || executor.nativeConfigured() ? ['jobs', 'transfers', 'adl'] : ['transfers', 'adl'], drainMs: DRAIN_MS,
     views: {
-      host: async () => ({ ...await host.read(), connections: health.connections(watch?.status() ?? null) }),
-      status: () => ({ dependencies: health.view(), budget: client.requestBudget.state(), idleWeight: idleWeight(config, executor.transferPairSettings()), streams: streams.view(), feishu: notifier.status(), summary: summary.status(), samples: { available: samples !== null, error: samplesError },
-        ...(watch ? { watch: watch.status() } : {}), ...(modules && importDir ? { modules } : {}),
-        ...(config.monitor ? { monitor: { available: monitor !== null, error: monitorError, ...(monitor ? monitorStatus(monitor) : { anthropic: null, oil: null, goldoil: null, hynix: null, perpetual: null }) } } : {}) }),
+      host: hostView,
+      status: statusView,
       stateFields: asterPageState(executor),
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
@@ -1255,6 +1355,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       // 全部停机清理步骤独立异常隔离，防止任一模块抛错跳过后续模块关闭与锁释放。
       await runIsolatedShutdownSteps([
         { label: 'apyx.drain', run: () => apyx?.drain() },
+        { label: 'dailyReport.close', run: () => dailyReport.close() },
         {
           label: 'notifier.flush',
           run: () => Promise.race([

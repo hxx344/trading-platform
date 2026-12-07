@@ -41,6 +41,7 @@
 | --- | --- | --- | --- | --- |
 | 总览与资产 | 资产 | `#/asset` | 已配置资产账本，账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
 | 总览与资产 | 持仓 | `#/positions` | 同资产 | 《持仓页与成交标记（Asset A-5）》 |
+| 总览与资产 | AI 每日汇报 | `#/daily-report` | 总是显示 | 《AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.207.0）》 |
 | 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控 | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
 | 市场与机会 | 快讯 | `#/news` | 已启用快讯，后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
 | 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
@@ -1325,3 +1326,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **远端节点 Worker 双平面与设置页**：顶栏胶囊与概览面板展示本机/远端执行平面、节点传输方式（IPC/WS/HTTP）及二期 MEV-Share / Mempool / 长尾发现实时计数；远端模式下隐藏私钥录入框与换节点/移除按钮（主平台零私钥），远端离线/陈旧或协议不兼容时展示告警横幅、禁用「开始实盘」与参数保存并保留「停止实盘」可重试。设置页新增提交通道、Builder 端点编辑与可选 Builder 预设勾选（含 Quasar / Eureka / Builder+）、二期功能开关及主控失联停机阈值（死手开关）。
 - **内置节点与独立 Worker 部署指南（`#/mev/deploy` 与向导内嵌，v0.210.0）**：在 MEV 模块内新增第 6 个页签「部署指南」（`#/mev/deploy`）并在未启用向导页与远端等待连通页内嵌同款 `MevDeployGuide` 组件（无 DOM 命令生成逻辑在 `mev-deploy-guide.ts`）：提供硬件/节点选型基线卡、仅含非敏感参数（节点接入方式 `Reth IPC / HTTPS RPC`、Tailscale IP、端口、`workerId`、`owner`、可选 `executor`、`ipcPath`、`rethGroup`）的实时命令生成器与一键复制、Reth minimal + Lighthouse 参考启动命令、5 步部署清单及日常增量升级/令牌轮换/排障/卸载速查；零密码框，严格保持远端模式主平台零私钥边界。
 - **验收与回滚**：`web/test/mev-form.test.mjs` 及真实无头 Chrome 验收 `web/browser/mev.test.mjs` 覆盖 `1280×800` 与 `390×844` 双视口全部六页签（含 `#/mev/deploy` 动态参数联动）、远端在线/离线与本地启用向导，核验零 `pageerror`、零 CSP 违例、零内联 `[style]`、零横向溢出、远端模式零 `input[type="password"]`。纯前端与文档变更无配置或数据库迁移，可无损回退至 **`v0.209.2`**；跨主网 V2 回退至 Base V1 基线仍按 **`v0.208.0`** 步骤执行（见 [mev.md](mev.md)）。
+
+## AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.210.0）
+
+- **对照与定位**：工作台没有对应页面，沿用本服务 `.aster-desk .aster-module` 面板与期权 AI 页签交互范式，在左侧栏「总览与资产」工作区新增常驻入口「AI 每日汇报」（`#/daily-report`，懒加载 `web/src/DailyReportPage.tsx`，无 DOM 纯函数 `web/src/daily-report-form.ts`，类型 `web/src/daily-report-types.ts`），设计见 [daily-report.md](daily-report.md)。
+- **页面结构**：顶部状态栏（「立即生成」「中止生成」「刷新」、定时/机器人/`agy` 凭据徽章、凭据过期与未配机器人横幅）→ 日报主卡（服务端精确净值 KPI 四格卡、一句话总览与昨日对比、按优先级排序的行动建议、系统健康与异常优先策略卡片、市场机会与快讯、采集源明细折叠表、「重发到飞书」与历史切换）→ 独立飞书日报机器人折叠配置面板（支持脱敏展示、保留原 Webhook/密钥、发送测试卡片与 `AppDialog` 移除确认）→ 定时计划与模型设置折叠面板（默认 12:00 UTC+8、`baseRevision` 乐观锁防 L089 覆盖）→ 历史归档、昨日记忆与运行日志折叠面板。
+- **样式与 CSP**：新增规则全部使用设计令牌放在按需懒加载的独立样式表 `web/src/daily-report.css`（不增加首页入口体积，960px 两列、640px 单列，宽表包裹于 `.dr-table-wrap`），零内联 `style=`、零 `<script>`。
+- **验收与回滚**：通过离线预览 `scripts/dev-daily-report.ts --port 4744` 在真实无头 Chromium 的 `1280×800` 与 `390×844` 双视口完成全流程验收（配置独立机器人、发送测试卡片、`AppDialog` 移除确认、保存定时、生成含精确净值 KPI 日报、`agy` 凭据过期横幅、恢复与历史归档切换、重发卡片，两视口零横向溢出、零 `[style]`、零 JS/CSP 错误）；**回滚版本**：**`v0.210.0`**（`sudo bash install.sh --version v0.210.0`，零配置/数据库迁移）。

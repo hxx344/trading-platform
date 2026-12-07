@@ -104,5 +104,8 @@ export function prepareObserverModules({ config, dir, news, varScreener, marketC
   const readNewsFlash = newsUnit ? async (): Promise<FlashView | null> => {
     try { return await newsUnit.flash(); } catch { return null; }
   } : undefined;
-  return { modules, varDirectory, readNewsFlash };
+  const readVarScreener = varUnit ? async (signal?: AbortSignal): Promise<VarScreenerView | null> => {
+    try { return await varUnit.view({ touch: false, compact: true, onlyOpen: true }, signal ? { signal, guardReply: () => undefined } : undefined); } catch { return null; }
+  } : undefined;
+  return { modules, varDirectory, readNewsFlash, readVarScreener };
 }

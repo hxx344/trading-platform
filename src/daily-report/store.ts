@@ -1,0 +1,290 @@
+// Dedicated SQLite store for platform-wide daily AI reports (daily-report.sqlite), isolated from executor-live.sqlite
+// and config.json so rolling back to v0.207.0 requires zero schema or config migration.
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import {
+  DEFAULT_DAILY_REPORT_SETTINGS,
+  emptyDailyReportMemory,
+  emptyScheduleState,
+  okDailyReportAuth,
+  type DailyReportAuthStatus,
+  type DailyReportMemory,
+  type DailyReportRecord,
+  type DailyReportRunRecord,
+  type DailyReportScheduleState,
+  type DailyReportSettings,
+} from './schema.ts';
+
+export const DAILY_REPORT_DATABASE = 'daily-report.sqlite';
+const MAX_REPORTS = 90;
+const MAX_RUNS = 60;
+const MAX_MEMORY_BYTES = 8 * 1024;
+const MAX_MEMORY_DAYS = 7;
+
+export interface DailyReportNotifyState {
+  lastAuthAlertEpisode: number;
+}
+
+export interface DailyReportStore {
+  readonly available: boolean;
+  readonly error: string | null;
+  loadSettings(): { revision: number; settings: DailyReportSettings };
+  saveSettings(settings: DailyReportSettings, expectedRevision: number, at: number): { revision: number; settings: DailyReportSettings };
+  forceDisableSchedule(at: number): void;
+  saveReport(record: DailyReportRecord): void;
+  getReport(id: string): DailyReportRecord | null;
+  listReports(limit?: number): DailyReportRecord[];
+  loadMemory(): DailyReportMemory;
+  saveMemory(memory: DailyReportMemory, at: number): void;
+  saveRun(record: DailyReportRunRecord): void;
+  listRuns(limit?: number): DailyReportRunRecord[];
+  loadAuthStatus(): DailyReportAuthStatus;
+  saveAuthStatus(status: DailyReportAuthStatus): void;
+  loadScheduleState(): DailyReportScheduleState;
+  saveScheduleState(state: DailyReportScheduleState): void;
+  loadNotifyState(): DailyReportNotifyState;
+  saveNotifyState(state: DailyReportNotifyState): void;
+  close(): void;
+}
+
+function fitMemory(memory: DailyReportMemory): DailyReportMemory {
+  const copy: DailyReportMemory = {
+    updatedAt: memory.updatedAt,
+    lastReportDate: memory.lastReportDate,
+    lastOverallStatus: memory.lastOverallStatus,
+    lastHeadline: memory.lastHeadline ? memory.lastHeadline.slice(0, 140) : null,
+    openRisks: memory.openRisks.slice(0, 8).map(item => item.slice(0, 200)),
+    openActions: memory.openActions.slice(0, 8).map(item => item.slice(0, 200)),
+    recentDays: memory.recentDays.slice(0, MAX_MEMORY_DAYS).map(day => ({
+      ...day,
+      headline: day.headline.slice(0, 120),
+    })),
+  };
+  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.recentDays.length > 1) {
+    copy.recentDays = copy.recentDays.slice(0, -1);
+  }
+  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.openActions.length > 0) {
+    copy.openActions = copy.openActions.slice(0, -1);
+  }
+  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.openRisks.length > 0) {
+    copy.openRisks = copy.openRisks.slice(0, -1);
+  }
+  return copy;
+}
+
+/** Opens daily-report.sqlite; failures degrade persistence to 503 without impacting trading services. */
+export function openDailyReportStore(
+  file: string,
+  { log = (_line: string) => undefined }: { log?: (line: string) => void } = {},
+): DailyReportStore {
+  let db: DatabaseSync | null = null;
+  let openError: string | null = null;
+  let readConfigStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let writeConfigStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let saveReportStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let getReportStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let listReportsStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let pruneReportsStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let readMemoryStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let writeMemoryStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let saveRunStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let listRunsStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let pruneRunsStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let readMetaStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  let writeMetaStmt: ReturnType<DatabaseSync['prepare']> | undefined;
+  try {
+    db = new DatabaseSync(file);
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS dr_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS dr_reports (id TEXT PRIMARY KEY, report_date TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, delivery_status TEXT NOT NULL, json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS dr_reports_created ON dr_reports(created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS dr_memory (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS dr_runs (id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER, status TEXT NOT NULL, json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS dr_runs_started ON dr_runs(started_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS dr_meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);`);
+    readConfigStmt = db.prepare('SELECT revision, json FROM dr_config WHERE id = 1');
+    writeConfigStmt = db.prepare('INSERT INTO dr_config (id, revision, json, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, json = excluded.json, updated_at = excluded.updated_at');
+    saveReportStmt = db.prepare('INSERT INTO dr_reports (id, report_date, created_at, status, delivery_status, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, delivery_status = excluded.delivery_status, json = excluded.json');
+    getReportStmt = db.prepare('SELECT json FROM dr_reports WHERE id = ?');
+    listReportsStmt = db.prepare('SELECT json FROM dr_reports ORDER BY created_at DESC, id DESC LIMIT ?');
+    pruneReportsStmt = db.prepare('DELETE FROM dr_reports WHERE id NOT IN (SELECT id FROM dr_reports ORDER BY created_at DESC, id DESC LIMIT ?)');
+    readMemoryStmt = db.prepare('SELECT json FROM dr_memory WHERE id = 1');
+    writeMemoryStmt = db.prepare('INSERT INTO dr_memory (id, json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
+    saveRunStmt = db.prepare('INSERT INTO dr_runs (id, started_at, finished_at, status, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET finished_at = excluded.finished_at, status = excluded.status, json = excluded.json');
+    listRunsStmt = db.prepare('SELECT json FROM dr_runs ORDER BY started_at DESC, id DESC LIMIT ?');
+    pruneRunsStmt = db.prepare('DELETE FROM dr_runs WHERE id NOT IN (SELECT id FROM dr_runs ORDER BY started_at DESC, id DESC LIMIT ?)');
+    readMetaStmt = db.prepare('SELECT json FROM dr_meta WHERE key = ?');
+    writeMetaStmt = db.prepare('INSERT INTO dr_meta (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json');
+  } catch (failure) {
+    try { db?.close(); } catch { /* best effort */ }
+    db = null;
+    readConfigStmt = undefined;
+    writeConfigStmt = undefined;
+    saveReportStmt = undefined;
+    getReportStmt = undefined;
+    listReportsStmt = undefined;
+    pruneReportsStmt = undefined;
+    readMemoryStmt = undefined;
+    writeMemoryStmt = undefined;
+    saveRunStmt = undefined;
+    listRunsStmt = undefined;
+    pruneRunsStmt = undefined;
+    readMetaStmt = undefined;
+    writeMetaStmt = undefined;
+    openError = `daily-report.sqlite 无法打开，每日汇报持久化不可用：${failure instanceof Error ? failure.message.slice(0, 200) : String(failure)}`;
+    log(openError);
+  }
+
+  const requireDb = (): DatabaseSync => {
+    if (!db) throw new ContractError(503, 'daily_report_store_unavailable', openError ?? '每日汇报存储不可用');
+    return db;
+  };
+
+  const safeParse = <T>(text: string, fallback: T): T => {
+    try { return JSON.parse(text) as T; } catch { return fallback; }
+  };
+
+  const loadSettings = (): { revision: number; settings: DailyReportSettings } => {
+    if (!db || !readConfigStmt) return { revision: 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS } };
+    const row = readConfigStmt.get() as { revision: number; json: string } | undefined;
+    if (!row) return { revision: 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS } };
+    const parsed = safeParse<Partial<DailyReportSettings>>(row.json, {});
+    return { revision: Number(row.revision) || 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS, ...parsed } };
+  };
+
+  return {
+    get available() { return db !== null; },
+    get error() { return openError; },
+    loadSettings,
+    saveSettings(settings, expectedRevision, at) {
+      const conn = requireDb();
+      conn.exec('BEGIN IMMEDIATE');
+      try {
+        const current = loadSettings();
+        if (current.revision !== expectedRevision) {
+          throw new ContractError(409, 'config_changed', '每日汇报设置已被其他会话修改，请刷新后再保存');
+        }
+        const nextRevision = current.revision + 1;
+        writeConfigStmt!.run(nextRevision, JSON.stringify(settings), at);
+        conn.exec('COMMIT');
+        return { revision: nextRevision, settings };
+      } catch (error) {
+        if (conn.isTransaction) conn.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    forceDisableSchedule(at) {
+      if (!db || !writeConfigStmt) return;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current = loadSettings();
+        if (current.settings.enabled) {
+          writeConfigStmt.run(current.revision + 1, JSON.stringify({ ...current.settings, enabled: false }), at);
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    saveReport(record) {
+      const conn = requireDb();
+      conn.exec('BEGIN IMMEDIATE');
+      try {
+        saveReportStmt!.run(
+          record.id,
+          record.reportDate,
+          record.createdAt,
+          record.output.overallStatus,
+          record.deliveryStatus,
+          JSON.stringify(record),
+        );
+        pruneReportsStmt!.run(MAX_REPORTS);
+        conn.exec('COMMIT');
+      } catch (error) {
+        if (conn.isTransaction) conn.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    getReport(id) {
+      if (!db || !getReportStmt) return null;
+      const row = getReportStmt.get(id) as { json: string } | undefined;
+      return row ? safeParse<DailyReportRecord | null>(row.json, null) : null;
+    },
+    listReports(limit = 30) {
+      if (!db || !listReportsStmt) return [];
+      const rows = listReportsStmt.all(Math.max(1, Math.min(MAX_REPORTS, limit))) as { json: string }[];
+      return rows.map(row => safeParse<DailyReportRecord | null>(row.json, null)).filter((item): item is DailyReportRecord => item !== null);
+    },
+    loadMemory() {
+      if (!db || !readMemoryStmt) return emptyDailyReportMemory();
+      const row = readMemoryStmt.get() as { json: string } | undefined;
+      if (!row) return emptyDailyReportMemory();
+      const parsed = safeParse<Partial<DailyReportMemory>>(row.json, {});
+      return {
+        ...emptyDailyReportMemory(),
+        ...parsed,
+        openRisks: Array.isArray(parsed.openRisks) ? parsed.openRisks.slice(0, 8) : [],
+        openActions: Array.isArray(parsed.openActions) ? parsed.openActions.slice(0, 8) : [],
+        recentDays: Array.isArray(parsed.recentDays) ? parsed.recentDays.slice(0, MAX_MEMORY_DAYS) : [],
+      };
+    },
+    saveMemory(memory, at) {
+      const conn = requireDb();
+      const bounded = fitMemory(memory);
+      writeMemoryStmt!.run(JSON.stringify(bounded), at);
+    },
+    saveRun(record) {
+      if (!db || !saveRunStmt || !pruneRunsStmt) return;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        saveRunStmt.run(record.id, record.startedAt, record.finishedAt, record.status, JSON.stringify(record));
+        pruneRunsStmt.run(MAX_RUNS);
+        db.exec('COMMIT');
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    listRuns(limit = 20) {
+      if (!db || !listRunsStmt) return [];
+      const rows = listRunsStmt.all(Math.max(1, Math.min(MAX_RUNS, limit))) as { json: string }[];
+      return rows.map(row => safeParse<DailyReportRunRecord | null>(row.json, null)).filter((item): item is DailyReportRunRecord => item !== null);
+    },
+    loadAuthStatus() {
+      if (!db || !readMetaStmt) return okDailyReportAuth();
+      const row = readMetaStmt.get('auth') as { json: string } | undefined;
+      if (!row) return okDailyReportAuth();
+      return { ...okDailyReportAuth(), ...safeParse<Partial<DailyReportAuthStatus>>(row.json, {}) };
+    },
+    saveAuthStatus(status) {
+      if (!db || !writeMetaStmt) return;
+      writeMetaStmt.run('auth', JSON.stringify(status));
+    },
+    loadScheduleState() {
+      if (!db || !readMetaStmt) return emptyScheduleState();
+      const row = readMetaStmt.get('schedule') as { json: string } | undefined;
+      if (!row) return emptyScheduleState();
+      return { ...emptyScheduleState(), ...safeParse<Partial<DailyReportScheduleState>>(row.json, {}) };
+    },
+    saveScheduleState(state) {
+      if (!db || !writeMetaStmt) return;
+      writeMetaStmt.run('schedule', JSON.stringify(state));
+    },
+    loadNotifyState() {
+      const defaults: DailyReportNotifyState = { lastAuthAlertEpisode: 0 };
+      if (!db || !readMetaStmt) return defaults;
+      const row = readMetaStmt.get('notify') as { json: string } | undefined;
+      if (!row) return defaults;
+      return { ...defaults, ...safeParse<Partial<DailyReportNotifyState>>(row.json, {}) };
+    },
+    saveNotifyState(state) {
+      if (!db || !writeMetaStmt) return;
+      writeMetaStmt.run('notify', JSON.stringify(state));
+    },
+    close() {
+      try { db?.close(); } catch { /* best effort */ }
+      db = null;
+    },
+  };
+}

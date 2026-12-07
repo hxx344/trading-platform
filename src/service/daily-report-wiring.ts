@@ -1,0 +1,1053 @@
+// Read-only module collector wiring for the executor service (keeps src/service/main.ts lean and free of
+// cross-service imports like src/varlighter/, preserving deploy/component-digests.mjs boundaries).
+// Every module view is strictly whitelist-projected here against each module's actual runtime view contract so
+// private order IDs, transfer receipts, ledger IDs, wallet addresses, and raw event logs never enter prompts (L215).
+import type { DailyReportCollectors } from '../daily-report/collector.ts';
+import type { DexPageRequest } from '../dex/ipc.ts';
+import type { FlashView } from '../news/feed.ts';
+import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
+
+type Json = Record<string, unknown>;
+const isObj = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);
+const numOrNull = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+};
+const strOrNull = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value : null);
+const boolOrNull = (value: unknown): boolean | null => (typeof value === 'boolean' ? value : null);
+const cleanText = (value: unknown, maxLen = 160): string | null => {
+  const s = strOrNull(value);
+  if (!s) return null;
+  const cleaned = redactClientAddresses(redactDiagnostic(s)).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+};
+
+export interface DailyReportWiringInput {
+  asset?: {
+    state(): Promise<unknown>;
+    ledger(): Promise<unknown>;
+    dailyChanges(): Promise<unknown>;
+    positions(options: { wait?: boolean; signal?: AbortSignal }): Promise<unknown>;
+  } | null;
+  host: () => Promise<unknown>;
+  status: () => unknown;
+  problemLogs?: () => unknown;
+  dependencyHistory?: () => unknown;
+  aster?: () => unknown;
+  oilState?: () => unknown;
+  oilPnl?: () => unknown;
+  oilRules?: () => unknown;
+  hynixState?: () => unknown;
+  goldoilState?: () => unknown;
+  nativeState?: () => unknown;
+  options?: {
+    running(): boolean;
+    state(): unknown;
+    performance(): unknown;
+    ai(): unknown;
+  } | null;
+  optionsIv?: {
+    view(currency: 'BTC' | 'ETH', window: '30d' | '90d' | '180d' | '365d'): unknown;
+  } | null;
+  crossex?: {
+    running(): boolean;
+    state(): unknown;
+  } | null;
+  ondo?: {
+    state(): unknown;
+  } | null;
+  asterWick?: {
+    state(): unknown;
+  } | null;
+  dexForward?: ((request: DexPageRequest, signal?: AbortSignal) => Promise<{ status: number; body: unknown }>) | null;
+  mev?: {
+    state(): unknown;
+  } | null;
+  apyx?: {
+    view(): unknown;
+    execState?: () => unknown;
+    flashLoopState?: () => unknown;
+  } | null;
+  fundingbook?: {
+    state(): unknown;
+  } | null;
+  monitor?: {
+    status(): unknown;
+    perpetualSummary?: () => unknown;
+    perpetualOpportunities?: () => unknown;
+    chainArbBackground?: () => unknown;
+  } | null;
+  varScreener?: ((signal?: AbortSignal) => Promise<unknown>) | null;
+  newsFlash?: (() => Promise<FlashView | null>) | null;
+}
+
+function safeCall<T>(fn: (() => T) | undefined): T | null {
+  if (!fn) return null;
+  try { return fn(); } catch { return null; }
+}
+
+const TRANSFER_FAILED_STATES = new Set(['rejected', 'not-sent', 'expired-not-executed', 'expired-unverified']);
+
+function projectAster(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const pairsRaw = Array.isArray(raw.pairs) ? raw.pairs.filter(isObj) : [];
+  if (!pairsRaw.length) return null;
+  const pairs = pairsRaw.slice(0, 16).map(pair => {
+    // transferView (src/transfer.ts:696-703): state, sourceSide, destinationSide, asset, amount, basis, note, labelNote
+    const current = isObj(pair.current) ? pair.current : null;
+    // UnwindStateView (src/aster/unwind.ts:175-186): available, error, hasOpenAdl, activeTask, activeOrders, candidates
+    const unwind = isObj(pair.unwind) ? pair.unwind : null;
+    const activeTask = unwind && isObj(unwind.activeTask) ? unwind.activeTask : null;
+    return {
+      id: strOrNull(pair.id),
+      enabled: boolOrNull(pair.enabled),
+      blocked: cleanText(pair.blocked) ?? boolOrNull(pair.blocked),
+      current: current ? {
+        state: strOrNull(current.state),
+        sourceSide: strOrNull(current.sourceSide),
+        destinationSide: strOrNull(current.destinationSide),
+        asset: strOrNull(current.asset),
+        amount: numOrNull(current.amount),
+        basis: strOrNull(current.basis),
+        note: cleanText(current.labelNote) ?? cleanText(current.note),
+      } : null,
+      unwind: unwind ? {
+        available: boolOrNull(unwind.available),
+        error: cleanText(unwind.error),
+        hasOpenAdl: boolOrNull(unwind.hasOpenAdl),
+        activeOrderCount: Array.isArray(unwind.activeOrders) ? unwind.activeOrders.length : 0,
+        activeTask: activeTask ? {
+          symbol: strOrNull(activeTask.symbol),
+          status: strOrNull(activeTask.status),
+          netFilledGap: strOrNull(activeTask.netFilledGap),
+          realizedSpread: strOrNull(activeTask.realizedSpread),
+          reason: cleanText(activeTask.reason),
+          consecutiveGtxMisses: numOrNull(activeTask.consecutiveGtxMisses),
+        } : null,
+      } : null,
+    };
+  });
+  // executor.adlPairs() (src/adl.ts:1077-1082): { pairId, incident: open ? incidentView(open) : null, candidates }
+  const adlRaw = Array.isArray(raw.adl) ? raw.adl.filter(isObj) : [];
+  const adlActive = adlRaw.filter(item => isObj(item.incident));
+  // TransferState (src/transfer.ts:24): 'confirmed' is success; 'rejected'|'not-sent'|'expired-*' failed/unverified; others in-flight
+  const transfersRaw = Array.isArray(raw.recentTransfers) ? raw.recentTransfers.filter(isObj) : [];
+  let transferOk = 0;
+  let transferFailed = 0;
+  let transferPending = 0;
+  for (const t of transfersRaw) {
+    const st = String(t.state ?? '').toLowerCase();
+    if (st === 'confirmed') transferOk += 1;
+    else if (TRANSFER_FAILED_STATES.has(st)) transferFailed += 1;
+    else transferPending += 1;
+  }
+  return {
+    pairTotal: pairsRaw.length,
+    enabledCount: pairsRaw.filter(p => p.enabled === true).length,
+    blockedCount: pairsRaw.filter(p => Boolean(p.blocked)).length,
+    pairs,
+    adl: {
+      pairCount: adlRaw.length,
+      activeCount: adlActive.length,
+      active: adlActive.slice(0, 8).map(item => {
+        const inc = item.incident as Json;
+        return {
+          pairId: strOrNull(item.pairId),
+          status: strOrNull(inc.status),
+          reason: cleanText(inc.reason),
+          haltReason: cleanText(inc.haltReason),
+          symbols: Array.isArray(inc.symbols) ? inc.symbols.filter((s): s is string => typeof s === 'string').slice(0, 8) : [],
+          totalBatches: numOrNull(inc.totalBatches),
+        };
+      }),
+    },
+    recentTransfers: {
+      total: transfersRaw.length,
+      confirmed: transferOk,
+      failedOrExpired: transferFailed,
+      pending: transferPending,
+    },
+  };
+}
+
+function summarizeJobs(rawJobs: unknown): Record<string, unknown> {
+  // JobStatus (src/legs/executor.ts:84): 'accepted' | 'running' | 'completed' | 'failed' | 'stopped' | 'attention'
+  const jobs = Array.isArray(rawJobs) ? rawJobs.filter(isObj) : [];
+  let active = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let stopped = 0;
+  let attention = 0;
+  for (const job of jobs) {
+    const st = String(job.status ?? '').toLowerCase();
+    if (st === 'completed') succeeded += 1;
+    else if (st === 'failed') failed += 1;
+    else if (st === 'stopped') stopped += 1;
+    else if (st === 'attention') attention += 1;
+    else active += 1;
+  }
+  const latest = jobs[0];
+  return {
+    total: jobs.length,
+    active,
+    succeeded,
+    failed,
+    stopped,
+    attention,
+    latest: latest ? {
+      market: strOrNull(latest.market),
+      action: strOrNull(latest.action) ?? strOrNull(latest.side),
+      status: strOrNull(latest.status),
+      createdAt: numOrNull(latest.createdAt),
+      error: cleanText(latest.error) ?? cleanText(latest.reason),
+    } : null,
+  };
+}
+
+function summarizeAccounts(rawAccounts: unknown): Record<string, unknown> {
+  // executor.accounts() (src/legs/executor.ts:2562): { venue, accountMode, credentialVersion, accountId }
+  const list = Array.isArray(rawAccounts) ? rawAccounts.filter(isObj) : [];
+  return {
+    count: list.length,
+    venues: list.slice(0, 8).map(acc => ({
+      venue: strOrNull(acc.venue),
+      accountMode: strOrNull(acc.accountMode),
+    })),
+  };
+}
+
+function countNonZeroRecord(raw: unknown): number {
+  if (!isObj(raw)) return 0;
+  let count = 0;
+  for (const val of Object.values(raw)) {
+    const n = numOrNull(val);
+    if (n !== null && n !== 0) count += 1;
+  }
+  return count;
+}
+
+function summarizeDualLegPositionsView(rawPositions: unknown): Record<string, unknown> | null {
+  // positionsView() (src/dual-leg/market-reader.ts:122-127): { readAt, readEveryMs, timeoutMs, accounts: [{ venue, long, short, openOrders, receivedAt, failedAt, error }] }
+  if (!isObj(rawPositions)) return null;
+  const accounts = Array.isArray(rawPositions.accounts) ? rawPositions.accounts.filter(isObj) : [];
+  let heldCount = 0;
+  let errorCount = 0;
+  let openOrdersTotal = 0;
+  const items = accounts.slice(0, 10).map(acc => {
+    const longCount = countNonZeroRecord(acc.long);
+    const shortCount = countNonZeroRecord(acc.short);
+    const openOrders = numOrNull(acc.openOrders) ?? (Array.isArray(acc.openOrders) ? acc.openOrders.length : 0);
+    const err = cleanText(acc.error);
+    heldCount += longCount + shortCount;
+    openOrdersTotal += openOrders;
+    if (err) errorCount += 1;
+    return {
+      venue: strOrNull(acc.venue),
+      longCount,
+      shortCount,
+      openOrders,
+      receivedAt: numOrNull(acc.receivedAt),
+      failedAt: numOrNull(acc.failedAt),
+      error: err,
+    };
+  });
+  return {
+    readAt: numOrNull(rawPositions.readAt),
+    accountCount: accounts.length,
+    heldCount,
+    openOrdersTotal,
+    errorCount,
+    accounts: items,
+  };
+}
+
+function projectDualLegState(raw: unknown, kind: 'oil' | 'hynix' | 'goldoil'): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const out: Record<string, unknown> = {
+    accounts: summarizeAccounts(raw.accounts),
+    positions: summarizeDualLegPositionsView(raw.positions),
+    jobs: summarizeJobs(raw.jobs),
+  };
+  if (kind === 'hynix' && isObj(raw.balance)) {
+    // BalanceRow (src/hynix/market.ts:79-105 & src/legs/pair-balance.ts:18-21): venue, status, level, reason, percent, gap, netSide
+    const venues = Array.isArray(raw.balance.venues) ? raw.balance.venues.filter(isObj) : [];
+    out.balance = {
+      settingsAvailable: boolOrNull(raw.balance.settingsAvailable),
+      settingsError: cleanText(raw.balance.settingsError),
+      alertEnabled: isObj(raw.balance.settings) ? boolOrNull(raw.balance.settings.alertEnabled) : null,
+      venues: venues.slice(0, 6).map(v => ({
+        venue: strOrNull(v.venue),
+        status: strOrNull(v.status),
+        level: strOrNull(v.level),
+        percent: numOrNull(v.percent),
+        gap: numOrNull(v.gap),
+        netSide: strOrNull(v.netSide),
+        reason: cleanText(v.reason),
+      })),
+    };
+  }
+  if (kind === 'goldoil' && Array.isArray(raw.goldoilHeld)) {
+    out.goldoilHeld = raw.goldoilHeld.filter(isObj).slice(0, 6).map(h => ({
+      venue: strOrNull(h.venue),
+      longCount: countNonZeroRecord(h.long),
+      shortCount: countNonZeroRecord(h.short),
+      uncertainCount: isObj(h.uncertain)
+        ? (Array.isArray(h.uncertain.long) ? h.uncertain.long.length : 0)
+          + (Array.isArray(h.uncertain.short) ? h.uncertain.short.length : 0)
+        : 0,
+    }));
+  }
+  return out;
+}
+
+function projectOilPnl(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  if (raw.available === false) {
+    return { available: false, error: cleanText(raw.error) };
+  }
+  const entries = isObj(raw.entries) ? raw.entries : null;
+  return {
+    available: raw.available ?? true,
+    range: strOrNull(raw.range),
+    totals: isObj(raw.totals) ? raw.totals : null,
+    summary: isObj(raw.summary) ? raw.summary : null,
+    entryTotal: entries ? numOrNull(entries.total) : null,
+  };
+}
+
+function projectOilRules(raw: unknown): Record<string, unknown> | null {
+  // oilRules.view() (src/oil/rules.ts:671-696): rules[].{ mode, observing, problem, config.market, live: { enabled, phase, phaseName, failures, blocked, reason } }
+  if (!isObj(raw)) return null;
+  if (raw.available === false) {
+    return { available: false, error: cleanText(raw.error) };
+  }
+  const rules = Array.isArray(raw.rules) ? raw.rules.filter(isObj) : [];
+  let liveCount = 0;
+  let observingCount = 0;
+  let reviewCount = 0;
+  let blockedCount = 0;
+  const items = rules.slice(0, 10).map(r => {
+    const mode = strOrNull(r.mode);
+    const observing = boolOrNull(r.observing) === true;
+    const live = isObj(r.live) ? r.live : null;
+    const phase = live ? strOrNull(live.phase) : null;
+    const blocked = Boolean(live && isObj(live.blocked));
+    if (mode === 'live') liveCount += 1;
+    if (observing) observingCount += 1;
+    if (phase === 'review') reviewCount += 1;
+    if (blocked) blockedCount += 1;
+    const cfg = isObj(r.config) ? r.config : null;
+    return {
+      title: cleanText(r.title, 80),
+      market: cfg ? strOrNull(cfg.market) : null,
+      mode,
+      observing,
+      phase,
+      phaseName: live ? strOrNull(live.phaseName) : null,
+      failures: live ? numOrNull(live.failures) : null,
+      blocked,
+      problem: cleanText(r.problem),
+      reason: live ? cleanText(live.reason) : null,
+    };
+  });
+  return {
+    available: raw.available ?? true,
+    liveAvailable: boolOrNull(raw.liveAvailable),
+    ruleCount: rules.length,
+    liveCount,
+    observingCount,
+    reviewCount,
+    blockedCount,
+    rules: items,
+  };
+}
+
+function projectNativeState(raw: unknown): Record<string, unknown> | null {
+  // nativeStateView() (src/native-spread/executor-runtime.ts:86-91):
+  // { venues: Venue[], error, transport, rules: Rule[], jobs, portfolio: NativePortfolioView }
+  // Rule.phase: 'waiting' | 'holding' | 'working' | 'review' | 'ended' (src/native-spread/records.ts:4)
+  // NativeAccountPortfolioView: { venue, balance: { error }, positions: { error } } (src/dual-leg/native-portfolio.ts:123-129)
+  // NativeSpreadPositionPair: { symbol, base, longVenue, shortVenue, rulePhase, notional, quoteCurrency, unrealizedPnl, entrySpreadPercent, markSpreadPercent }
+  if (!isObj(raw)) return null;
+  const venues = Array.isArray(raw.venues) ? raw.venues.filter((v): v is string => typeof v === 'string') : [];
+  const rules = Array.isArray(raw.rules) ? raw.rules.filter(isObj) : [];
+  const portfolio = isObj(raw.portfolio) ? raw.portfolio : null;
+  const summary = portfolio && isObj(portfolio.summary) ? portfolio.summary : null;
+  const pairs = portfolio && Array.isArray(portfolio.pairs) ? portfolio.pairs.filter(isObj) : [];
+  const unmatched = portfolio && Array.isArray(portfolio.unmatched) ? portfolio.unmatched.filter(isObj) : [];
+  const accounts = portfolio && Array.isArray(portfolio.accounts) ? portfolio.accounts.filter(isObj) : [];
+  const accountErrors: string[] = [];
+  for (const acct of accounts) {
+    const venue = strOrNull(acct.venue) ?? 'unknown';
+    const balErr = isObj(acct.balance) ? cleanText(acct.balance.error) : null;
+    const posErr = isObj(acct.positions) ? cleanText(acct.positions.error) : null;
+    if (balErr) accountErrors.push(`${venue} balance: ${balErr}`);
+    if (posErr) accountErrors.push(`${venue} positions: ${posErr}`);
+  }
+  return {
+    transport: strOrNull(raw.transport),
+    error: cleanText(raw.error),
+    venues,
+    ruleCount: rules.length,
+    activeRuleCount: rules.filter(r => typeof r.phase === 'string' && r.phase !== 'ended').length,
+    reviewRuleCount: rules.filter(r => r.phase === 'review').length,
+    portfolio: summary ? {
+      readAt: numOrNull(portfolio?.readAt),
+      configuredAccounts: numOrNull(summary.configuredAccounts),
+      complete: boolOrNull(summary.complete),
+      balanceComplete: boolOrNull(summary.balanceComplete),
+      pairCount: numOrNull(summary.pairCount) ?? pairs.length,
+      legCount: numOrNull(summary.legCount),
+      unmatchedCount: numOrNull(summary.unmatchedCount) ?? unmatched.length,
+      accountErrors: accountErrors.slice(0, 6),
+      pairs: pairs.slice(0, 10).map(p => ({
+        symbol: strOrNull(p.symbol) ?? strOrNull(p.base),
+        longVenue: strOrNull(p.longVenue),
+        shortVenue: strOrNull(p.shortVenue),
+        rulePhase: strOrNull(p.rulePhase),
+        notional: numOrNull(p.notional),
+        quoteCurrency: strOrNull(p.quoteCurrency),
+        unrealizedPnl: numOrNull(p.unrealizedPnl),
+        entrySpreadPercent: numOrNull(p.entrySpreadPercent),
+        markSpreadPercent: numOrNull(p.markSpreadPercent),
+      })),
+    } : null,
+    jobs: summarizeJobs(raw.jobs),
+  };
+}
+
+function projectDexState(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const rows = Array.isArray(raw.rows) ? raw.rows.filter(isObj) : [];
+  const active = rows.filter(r => r.enabled === true || r.arb === true || isObj(r.position));
+  const trading = isObj(raw.trading) ? raw.trading : null;
+  return {
+    pairTotal: rows.length,
+    activeCount: active.length,
+    orphanCount: Array.isArray(raw.orphans) ? raw.orphans.length : 0,
+    trading: trading ? {
+      on: boolOrNull(trading.on),
+      pairCount: Array.isArray(trading.pairs) ? trading.pairs.length : 0,
+      open: numOrNull(trading.open),
+      openNotionalUsd: numOrNull(trading.openNotionalUsd),
+      todayNetUsd: numOrNull(trading.todayNetUsd),
+    } : null,
+    activeRows: active.slice(0, 12).map(r => ({
+      key: strOrNull(r.key),
+      symbol: strOrNull(r.symbol),
+      enabled: boolOrNull(r.enabled),
+      arb: boolOrNull(r.arb),
+      mid: numOrNull(r.mid),
+      z: numOrNull(r.z),
+      totalCost: numOrNull(r.totalCost),
+      // GateView (src/varlighter/views.ts:91-101): blocker: string | null, attention: boolean, reached: boolean
+      gate: isObj(r.gate) ? {
+        blocker: cleanText(r.gate.blocker),
+        attention: boolOrNull(r.gate.attention),
+        reached: boolOrNull(r.gate.reached),
+        deviation: numOrNull(r.gate.deviation),
+        expectedNetBps: numOrNull(r.gate.expectedNetBps),
+      } : null,
+      hasPosition: isObj(r.position),
+    })),
+  };
+}
+
+function projectDexLive(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  // LiveView (src/varlighter/views.ts:251-271): settings.on, halt, paused, positions[], marks[p.id], todayNetUsd, totals, outcomes, breakdown
+  const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
+  const marks = isObj(raw.marks) ? raw.marks : null;
+  const settings = isObj(raw.settings) ? raw.settings : null;
+  const breakdown = isObj(raw.breakdown) ? raw.breakdown : null;
+  return {
+    enabled: settings ? boolOrNull(settings.on) : null,
+    halt: cleanText(raw.halt),
+    pausedCount: isObj(raw.paused) ? Object.keys(raw.paused).length : 0,
+    keysProblem: cleanText(raw.keysProblem),
+    signerProblem: cleanText(raw.signerProblem),
+    positionCount: positions.length,
+    positions: positions.slice(0, 10).map(p => {
+      const mark = typeof p.id === 'string' && marks && isObj(marks[p.id]) ? marks[p.id] as Json : null;
+      return {
+        symbol: strOrNull(p.symbol),
+        direction: strOrNull(p.direction),
+        state: strOrNull(p.state),
+        step: strOrNull(p.step),
+        singleLeg: boolOrNull(p.singleLeg),
+        netUsd: numOrNull(p.netUsd),
+        markNetUsd: mark ? numOrNull(mark.netUsd) : null,
+        markPnlBps: mark ? numOrNull(mark.pnlBps) : null,
+        entrySpread: mark ? numOrNull(mark.entrySpread) : null,
+        note: cleanText(p.note),
+      };
+    }),
+    todayNetUsd: numOrNull(raw.todayNetUsd),
+    totals: isObj(raw.totals) ? raw.totals : null,
+    outcomes: isObj(raw.outcomes) ? raw.outcomes : null,
+    byDay: breakdown && Array.isArray(breakdown.byDay) ? breakdown.byDay.slice(0, 7) : null,
+  };
+}
+
+function projectDexScalp(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  // ScalpLiveView (src/varlighter/views.ts:1006-1050) + ScalpStatsView (src/varlighter/scalp-stats.ts:14-41)
+  const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
+  const config = isObj(raw.config) ? raw.config : null;
+  const leadFeed = isObj(raw.leadFeed) ? raw.leadFeed : null;
+  const stats = isObj(raw.stats) ? raw.stats : null;
+  const all = stats && isObj(stats.all) ? stats.all : null;
+  const orders = all && isObj(all.orders) ? all.orders : null;
+  const latency = all && isObj(all.latency) ? all.latency : null;
+  const sendToMatch = latency && isObj(latency.sendToMatchMs) ? latency.sendToMatchMs : null;
+  const slippage = all && isObj(all.slippageBps) ? all.slippageBps : null;
+  return {
+    enabled: config ? boolOrNull(config.on) : null,
+    halt: cleanText(raw.halt),
+    pausedCount: isObj(raw.paused) ? Object.keys(raw.paused).length : 0,
+    positionCount: positions.length,
+    todayNetUsd: numOrNull(raw.todayNetUsd),
+    totals: isObj(raw.totals) ? raw.totals : null,
+    stats: stats ? {
+      historyTrades: numOrNull(stats.historyTrades),
+      activePositions: numOrNull(stats.activePositions),
+      openMisses: isObj(stats.openMisses) ? numOrNull(stats.openMisses.n) : null,
+      ordersSent: orders ? numOrNull(orders.sent) : null,
+      ordersFilled: orders ? numOrNull(orders.filled) : null,
+      fillRate: orders ? numOrNull(orders.fillRate) : null,
+      sendToMatchP50Ms: sendToMatch ? numOrNull(sendToMatch.p50) : null,
+      sendToMatchP90Ms: sendToMatch ? numOrNull(sendToMatch.p90) : null,
+      slippageMeanBps: slippage ? numOrNull(slippage.mean) : null,
+    } : null,
+    leadFeed: leadFeed ? {
+      connected: boolOrNull(leadFeed.connected),
+      targetCount: numOrNull(leadFeed.targetCount),
+      subscribedCount: numOrNull(leadFeed.subscribedCount),
+      lastError: cleanText(leadFeed.lastError),
+    } : null,
+  };
+}
+
+function projectDexArb(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const config = isObj(raw.config) ? raw.config : null;
+  const candidates = Array.isArray(raw.candidates) ? raw.candidates.filter(isObj) : [];
+  const active = candidates.filter(c => c.enabled === true || c.eligible === true || isObj(c.position));
+  return {
+    enabled: config ? boolOrNull(config.enabled) ?? boolOrNull(config.on) : null,
+    liveOn: boolOrNull(raw.liveOn),
+    liveHalt: cleanText(raw.liveHalt),
+    summary: isObj(raw.summary) ? raw.summary : null,
+    candidateCount: candidates.length,
+    activeCount: active.length,
+  };
+}
+
+function projectVarScreener(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const items = Array.isArray(raw.items) ? raw.items.filter(isObj) : [];
+  const rest = isObj(raw.rest) ? raw.rest : null;
+  const ws = isObj(raw.marketStatusWs) ? raw.marketStatusWs : null;
+  return {
+    platform: isObj(raw.platform) ? raw.platform : null,
+    rest: rest ? { stale: boolOrNull(rest.stale), error: cleanText(rest.error) } : null,
+    marketStatusWs: ws ? {
+      state: strOrNull(ws.state),
+      openCount: numOrNull(ws.openCount),
+      closedCount: numOrNull(ws.closedCount),
+    } : null,
+    itemCount: items.length,
+    topItems: items.slice(0, 8).map(it => {
+      const ext = Array.isArray(it.externalFunding) ? it.externalFunding.filter(isObj) : [];
+      const varFund = numOrNull(it.fundingAnnualized);
+      let bestVenue: string | null = null;
+      let bestGap: number | null = null;
+      if (varFund !== null) {
+        for (const e of ext) {
+          const extFund = numOrNull(e.annualized);
+          if (extFund === null) continue;
+          const gap = Math.abs(varFund - extFund);
+          if (bestGap === null || gap > bestGap) {
+            bestGap = Math.round(gap * 10000) / 10000;
+            bestVenue = strOrNull(e.venue);
+          }
+        }
+      }
+      return {
+        symbol: strOrNull(it.symbol),
+        spreadBaseBps: numOrNull(it.spreadBaseBps),
+        spread1kBps: numOrNull(it.spread1kBps),
+        totalOiUsd: numOrNull(it.totalOiUsd),
+        fundingAnnualized: varFund,
+        bestExternalVenue: bestVenue,
+        maxFundingGapAnnualized: bestGap,
+      };
+    }),
+  };
+}
+
+/** Builds DailyReportCollectors from live executor-side module handles. */
+export function buildDailyReportCollectors(input: DailyReportWiringInput): DailyReportCollectors {
+  const collectors: DailyReportCollectors = {
+    system: {
+      host: input.host,
+      status: input.status,
+      ...(input.problemLogs ? { problemLogs: input.problemLogs } : {}),
+      ...(input.dependencyHistory ? { dependencyHistory: input.dependencyHistory } : {}),
+    },
+  };
+
+  if (input.asset) {
+    const asset = input.asset;
+    collectors.asset = {
+      state: () => asset.state(),
+      ledger: () => asset.ledger(),
+      dailyChanges: () => asset.dailyChanges(),
+      positions: signal => asset.positions({ wait: false, signal }),
+    };
+  }
+
+  if (input.aster) {
+    const readAster = input.aster;
+    collectors.aster = () => projectAster(safeCall(readAster));
+  }
+
+  if (input.oilState || input.hynixState || input.goldoilState || input.nativeState) {
+    collectors.dualLeg = () => {
+      const oil = projectDualLegState(safeCall(input.oilState), 'oil');
+      const hynix = projectDualLegState(safeCall(input.hynixState), 'hynix');
+      const goldoil = projectDualLegState(safeCall(input.goldoilState), 'goldoil');
+      const pnl = projectOilPnl(safeCall(input.oilPnl));
+      const rules = projectOilRules(safeCall(input.oilRules));
+      const native = projectNativeState(safeCall(input.nativeState));
+      if (!oil && !hynix && !goldoil && !native) return null;
+      return { oil, hynix, goldoil, pnl, rules, native };
+    };
+  }
+
+  if (input.options || input.optionsIv) {
+    collectors.options = () => {
+      const out: Record<string, unknown> = {};
+      if (input.options) {
+        if (input.options.running()) {
+          // Options stateView (src/options/engine.ts:2356-2369) + AccountHealth (src/options/account.ts:81-88)
+          const state = safeCall(() => input.options!.state());
+          const perf = safeCall(() => input.options!.performance());
+          const ai = safeCall(() => input.options!.ai());
+          const tracked = isObj(state) && isObj(state.tracked) ? state.tracked : null;
+          const health = isObj(state) && isObj(state.health) ? state.health : null;
+          const reconciliation = isObj(state) && isObj(state.reconciliation) ? state.reconciliation : null;
+          const market = isObj(state) && isObj(state.market) ? state.market : null;
+          out.bybit = {
+            state: isObj(state) ? {
+              busy: boolOrNull(state.busy),
+              rfqActive: boolOrNull(state.rfqActive),
+              tracked: tracked ? {
+                active: Boolean(tracked.groupId),
+                mode: strOrNull(tracked.mode),
+                legCount: Array.isArray(tracked.legs) ? tracked.legs.length : 0,
+              } : null,
+              positionCount: isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions.rows.length : 0,
+              positionsError: cleanText(state.positionsError),
+              greeks: isObj(state.greeks) ? state.greeks : null,
+              health: health ? {
+                available: boolOrNull(health.available),
+                message: cleanText(health.message),
+                marginMode: strOrNull(health.marginMode),
+                totalEquityUsd: numOrNull(health.totalEquityUsd),
+                availableBalanceUsd: numOrNull(health.availableBalanceUsd),
+                initialMarginRate: numOrNull(health.initialMarginRate),
+                maintenanceMarginRate: numOrNull(health.maintenanceMarginRate),
+                portfolioMarginMessage: cleanText(health.portfolioMarginMessage),
+              } : null,
+              reconciliation: reconciliation ? {
+                error: cleanText(reconciliation.error),
+                lastSuccessAt: numOrNull(reconciliation.lastSuccessAt),
+                pendingOrders: numOrNull(reconciliation.pendingOrders),
+              } : null,
+              market: market ? {
+                stale: boolOrNull(market.stale),
+                error: cleanText(market.error),
+              } : null,
+            } : null,
+            performance: isObj(perf) ? {
+              error: cleanText(perf.error),
+              groupCount: Array.isArray(perf.groups) ? perf.groups.length : 0,
+              unassignedCloses: Array.isArray(perf.unassignedCloses) ? perf.unassignedCloses.length : 0,
+              ledgerCount: isObj(perf.ledger) ? numOrNull(perf.ledger.count) : null,
+            } : null,
+            ai: isObj(ai) ? {
+              authOk: isObj(ai.auth) ? boolOrNull(ai.auth.ok) : null,
+              latestAction: isObj(ai.latest) && isObj(ai.latest.proposal) && isObj(ai.latest.proposal.output)
+                ? {
+                    action: strOrNull(ai.latest.proposal.output.action),
+                    title: cleanText(ai.latest.proposal.output.title, 100),
+                    status: strOrNull(ai.latest.proposal.status),
+                  }
+                : null,
+            } : null,
+          };
+        } else {
+          out.bybit = { running: false, _degraded: true, note: '期权模块未启动（后台重试中）' };
+        }
+      }
+      if (input.optionsIv) {
+        // optionsIv.view() (src/options/iv-monitor.ts:578-603): { overview: { BTC, ETH }, detail: { ..., stale, errors }, alertsSummary }
+        const btc = safeCall(() => input.optionsIv!.view('BTC', '90d'));
+        const eth = safeCall(() => input.optionsIv!.view('ETH', '90d'));
+        const projectIv = (raw: unknown, ccy: 'BTC' | 'ETH') => {
+          if (!isObj(raw)) return null;
+          const overview = isObj(raw.overview) && isObj(raw.overview[ccy]) ? raw.overview[ccy] as Json : null;
+          const detail = isObj(raw.detail) ? raw.detail : null;
+          return {
+            overview,
+            stale: detail ? boolOrNull(detail.stale) : null,
+            errors: detail && Array.isArray(detail.errors) ? detail.errors.slice(0, 4).map(e => cleanText(e)).filter(Boolean) : [],
+          };
+        };
+        const alertsSummary = isObj(btc) && isObj(btc.alertsSummary) ? {
+          enabled: boolOrNull(btc.alertsSummary.enabled),
+          recentCount: numOrNull(btc.alertsSummary.recentCount),
+        } : null;
+        out.deribitIv = {
+          btc: projectIv(btc, 'BTC'),
+          eth: projectIv(eth, 'ETH'),
+          alertsSummary,
+        };
+      }
+      return Object.keys(out).length ? out : null;
+    };
+  }
+
+  if (input.crossex) {
+    collectors.crossex = () => {
+      if (!input.crossex!.running()) return { running: false, _degraded: true, note: 'CrossEx 未启动（后台重试中）' };
+      const state = safeCall(() => input.crossex!.state());
+      if (!isObj(state)) return null;
+      const live = isObj(state.live) ? state.live : state;
+      const conn = isObj(live.connection) ? live.connection : null;
+      const acct = isObj(live.account) ? live.account : null;
+      const orders = Array.isArray(live.orders) ? live.orders.filter(isObj) : [];
+      const activeOrders = orders.filter(o => {
+        const st = String(o.status ?? o.state ?? '').toUpperCase();
+        return !['FILLED', 'CANCELED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'CLOSED'].includes(st);
+      });
+      const rawReasons = Array.isArray(live.alerts) ? live.alerts : [];
+      return {
+        mode: strOrNull(state.mode),
+        status: strOrNull(live.status) ?? strOrNull(live.freshnessState),
+        stale: boolOrNull(live.stale),
+        partial: boolOrNull(live.partial),
+        tradingAllowed: boolOrNull(live.tradingAllowed),
+        connected: conn ? boolOrNull(conn.enabled) ?? boolOrNull(conn.connected) : null,
+        positionCount: Array.isArray(live.positions) ? live.positions.length : 0,
+        activeOrderCount: activeOrders.length,
+        executionCount: Array.isArray(live.executions) ? live.executions.length : 0,
+        account: acct ? {
+          accountMode: strOrNull(acct.account_mode),
+          positionMode: strOrNull(acct.position_mode),
+          totalEquity: numOrNull(acct.total_equity),
+          availableMargin: numOrNull(acct.total_available_margin),
+          unrealizedPnl: numOrNull(acct.total_unrealized_pnl),
+          maintenanceMarginRate: numOrNull(acct.total_maintenance_margin_rate),
+        } : null,
+        // Named `reasons` so read-redact.ts DIAGNOSTIC_LIST_FIELD also cleans any transport URLs/IPs.
+        reasons: rawReasons.slice(0, 6).map(r => cleanText(r)).filter((r): r is string => Boolean(r)),
+      };
+    };
+  }
+
+  if (input.ondo) {
+    collectors.ondo = () => {
+      // Ondo state() (src/vendor/ondo/mm.mjs:251, 1162): incident is { at, market, reason }
+      const state = safeCall(() => input.ondo!.state());
+      if (!isObj(state)) return null;
+      return {
+        phase: strOrNull(state.phase),
+        live: boolOrNull(state.live),
+        mode: isObj(state.config) ? strOrNull(state.config.mode) : null,
+        paused: boolOrNull(state.paused),
+        pauseReason: cleanText(state.pauseReason),
+        halt: cleanText(state.halt),
+        incident: isObj(state.incident) ? {
+          at: numOrNull(state.incident.at),
+          market: strOrNull(state.incident.market),
+          reason: cleanText(state.incident.reason),
+        } : null,
+        lastError: cleanText(state.lastError),
+        syncError: cleanText(state.syncError),
+        rulesError: cleanText(state.rulesError),
+        loadError: cleanText(state.loadError),
+        recovery: isObj(state.recovery) ? {
+          cleaning: boolOrNull(state.recovery.cleaning),
+          error: cleanText(state.recovery.error),
+        } : null,
+        totals: isObj(state.totals) ? state.totals : null,
+        marketCount: Array.isArray(state.markets) ? state.markets.length : 0,
+        leftPositionCount: Array.isArray(state.leftPositions) ? state.leftPositions.length : 0,
+      };
+    };
+  }
+
+  if (input.asterWick) {
+    collectors.asterWick = () => {
+      const state = safeCall(() => input.asterWick!.state());
+      if (!isObj(state)) return null;
+      const setup = isObj(state.setup) ? state.setup : null;
+      if (typeof state.status !== 'string') {
+        if (!setup || setup.stage === 'none') return null;
+        return {
+          _degraded: true,
+          stage: strOrNull(setup.stage),
+          error: cleanText(setup.error),
+        };
+      }
+      return {
+        status: state.status,
+        mode: strOrNull(state.mode),
+        haltReason: cleanText(state.haltReason),
+        pauseReason: cleanText(state.pauseReason),
+        marginGuarded: boolOrNull(state.marginGuarded),
+        wsOutageGuarded: boolOrNull(state.wsOutageGuarded),
+        asterStreamHealthy: boolOrNull(state.asterStreamHealthy),
+        exposure: isObj(state.exposure) ? state.exposure : null,
+        todayStats: isObj(state.todayStats) ? state.todayStats : null,
+        liveTodayStats: isObj(state.liveTodayStats) ? state.liveTodayStats : null,
+        setupError: setup ? cleanText(setup.error) : null,
+      };
+    };
+  }
+
+  if (input.dexForward) {
+    const forward = input.dexForward;
+    collectors.dex = async signal => {
+      const read = async (path: string) => {
+        try {
+          const reply = await forward({ method: 'GET', path, query: [], noFetch: true }, signal);
+          return reply.status === 200 ? reply.body : null;
+        } catch {
+          return null;
+        }
+      };
+      const [stateRaw, liveRaw, scalpRaw, arbRaw] = await Promise.all([
+        read('state'),
+        read('live'),
+        read('scalp'),
+        read('arb'),
+      ]);
+      if (!stateRaw && !liveRaw && !scalpRaw && !arbRaw) return null;
+      return {
+        state: projectDexState(stateRaw),
+        live: projectDexLive(liveRaw),
+        scalp: projectDexScalp(scalpRaw),
+        arb: projectDexArb(arbRaw),
+      };
+    };
+  }
+
+  if (input.mev) {
+    collectors.mev = () => {
+      const state = safeCall(() => input.mev!.state());
+      if (!isObj(state)) return null;
+      // Unconfigured MEV manager returns { setup } without engine fields (`mode`).
+      if (typeof state.mode !== 'string') return null;
+      const today = isObj(state.today) ? state.today : null;
+      return {
+        mode: state.mode,
+        live: state.mode === 'live',
+        haltReason: cleanText(state.haltReason),
+        fault: cleanText(state.fault),
+        lagging: boolOrNull(state.lagging),
+        rpcError: cleanText(state.rpcError),
+        consecutiveReverts: numOrNull(state.consecutiveReverts),
+        today: today ? {
+          gasSpentEth: numOrNull(today.gasSpentEth),
+          reservedEth: numOrNull(today.reservedEth),
+          budgetEth: numOrNull(today.budgetEth),
+          success: numOrNull(today.success),
+          reverted: numOrNull(today.reverted),
+          profits: Array.isArray(today.profits) ? today.profits.filter(isObj).slice(0, 6).map(p => ({
+            symbol: strOrNull(p.symbol),
+            amount: p.amount ?? null,
+            usd: numOrNull(p.usd),
+          })) : [],
+        } : null,
+        totals: isObj(state.totals) ? state.totals : null,
+      };
+    };
+  }
+
+  if (input.apyx) {
+    collectors.apyx = () => {
+      const view = safeCall(() => input.apyx!.view());
+      const exec = safeCall(input.apyx!.execState);
+      const flash = safeCall(input.apyx!.flashLoopState);
+      if (!view && !exec && !flash) return null;
+      const ratios = isObj(view) && isObj(view.ratios) ? view.ratios : null;
+      const protocol = isObj(view) && isObj(view.protocol) ? view.protocol : null;
+      const sources = isObj(view) && isObj(view.sources) ? view.sources : null;
+      const flashAnchor = isObj(flash) && isObj(flash.anchor) ? flash.anchor : null;
+      return {
+        monitor: isObj(view) ? {
+          stale: boolOrNull(view.stale),
+          sources: sources ? {
+            rpcError: isObj(sources.rpc) ? cleanText(sources.rpc.error) : null,
+            morphoError: isObj(sources.morpho) ? cleanText(sources.morpho.error) : null,
+            strcError: isObj(sources.strc) ? cleanText(sources.strc.error) : null,
+          } : null,
+          ratios: ratios ? {
+            apxToCr: numOrNull(ratios.apxToCr),
+            apxToCrDiscountPct: numOrNull(ratios.apxToCrDiscountPct),
+            zone: strOrNull(ratios.zone),
+            apxToEstimatedCr: numOrNull(ratios.apxToEstimatedCr),
+            apyToOfficialNavDiscountPct: numOrNull(ratios.apyToOfficialNavDiscountPct),
+            reversionToMedianPct: numOrNull(ratios.reversionToMedianPct),
+          } : null,
+          protocol: protocol ? {
+            cappedCr: numOrNull(protocol.cappedCr),
+            estimatedLiveCr: numOrNull(protocol.estimatedLiveCr),
+          } : null,
+        } : null,
+        exec: isObj(exec) ? {
+          available: boolOrNull(exec.available),
+          mode: strOrNull(exec.mode),
+          status: strOrNull(exec.status),
+          haltReason: cleanText(exec.haltReason),
+          blockReason: cleanText(exec.blockReason),
+          liveReady: boolOrNull(exec.liveReady),
+          liveBlockersCount: Array.isArray(exec.liveBlockers) ? exec.liveBlockers.length : 0,
+          summary: isObj(exec.summary) ? exec.summary : null,
+        } : null,
+        flashLoop: isObj(flash) ? {
+          status: strOrNull(flash.status),
+          mode: strOrNull(flash.mode),
+          haltReason: cleanText(flash.haltReason),
+          lastError: cleanText(flash.lastError),
+          activePositionCount: Array.isArray(flash.activePositions) ? flash.activePositions.length : 0,
+          anchor: flashAnchor ? {
+            effectiveAnchorCr: numOrNull(flashAnchor.effectiveAnchorCr),
+            discountPct: numOrNull(flashAnchor.discountPct),
+            projectedLtvPct: numOrNull(flashAnchor.projectedLtvPct),
+            oracleSkewDetected: boolOrNull(flashAnchor.oracleSkewDetected),
+          } : null,
+          stats: isObj(flash.stats) ? flash.stats : null,
+        } : null,
+      };
+    };
+  }
+
+  if (input.fundingbook) {
+    collectors.fundingbook = () => {
+      // FundingBook StateView (src/fundingbook/views.ts:37-70): RoundView uses expectedApr/stepCount/bases, BookView uses equity/initialCapital/funding/fees/realized/accounts[].positions
+      const state = safeCall(() => input.fundingbook!.state());
+      if (!isObj(state)) return null;
+      const settings = isObj(state.settings) ? state.settings : null;
+      if (settings && settings.enabled === false) return null;
+      const round = isObj(state.round) ? state.round : null;
+      const book = isObj(state.book) ? state.book : null;
+      const bookAccounts = book && Array.isArray(book.accounts) ? book.accounts.filter(isObj) : [];
+      const positionCount = bookAccounts.reduce((sum, acct) => sum + (Array.isArray(acct.positions) ? acct.positions.length : 0), 0);
+      return {
+        running: boolOrNull(state.running),
+        enabled: settings ? boolOrNull(settings.enabled) : null,
+        solving: boolOrNull(state.solving),
+        roundError: cleanText(state.roundError),
+        lastRoundAt: numOrNull(state.lastRoundAt),
+        round: round ? {
+          at: numOrNull(round.at),
+          capital: numOrNull(round.capital),
+          gross: numOrNull(round.gross),
+          stepCount: numOrNull(round.stepCount),
+          expectedApr: numOrNull(round.expectedApr),
+          optimisticApr: numOrNull(round.optimisticApr),
+          baseCount: Array.isArray(round.bases) ? round.bases.length : 0,
+          applied: boolOrNull(round.applied),
+        } : null,
+        book: book ? {
+          initialCapital: numOrNull(book.initialCapital),
+          equity: numOrNull(book.equity),
+          funding: numOrNull(book.funding),
+          fees: numOrNull(book.fees),
+          realized: numOrNull(book.realized),
+          accountCount: bookAccounts.length,
+          positionCount,
+        } : null,
+      };
+    };
+  }
+
+  if (input.monitor || input.varScreener) {
+    collectors.market = async signal => {
+      const out: Record<string, unknown> = {};
+      if (input.monitor) {
+        out.monitorStatus = safeCall(() => input.monitor!.status());
+        out.perpetualSummary = safeCall(input.monitor.perpetualSummary);
+        // PerpetualOpportunitiesV2 (src/vendor/perpetual-opportunities-v2.mjs:73-76):
+        // signals[].{ base, pairKey, long: { exchange }, short: { exchange }, grossSpreadPercent }
+        const opp = safeCall(input.monitor.perpetualOpportunities);
+        if (isObj(opp)) {
+          const list = Array.isArray(opp.signals) ? opp.signals.filter(isObj) : [];
+          if (list.length) {
+            out.topPerpetualOpportunities = list.slice(0, 6).map(item => ({
+              base: strOrNull(item.base),
+              pairKey: strOrNull(item.pairKey),
+              longVenue: isObj(item.long) ? strOrNull(item.long.exchange) : null,
+              shortVenue: isObj(item.short) ? strOrNull(item.short.exchange) : null,
+              grossSpreadPercent: numOrNull(item.grossSpreadPercent),
+            }));
+          }
+        }
+        const chainArb = safeCall(input.monitor.chainArbBackground);
+        if (isObj(chainArb)) {
+          const settings = isObj(chainArb.settings) ? chainArb.settings : null;
+          const results = isObj(chainArb.results) ? chainArb.results : null;
+          const rows: Record<string, unknown>[] = [];
+          let venueCount = 0;
+          if (results) {
+            for (const [venue, snap] of Object.entries(results)) {
+              if (!isObj(snap)) continue;
+              venueCount += 1;
+              if (Array.isArray(snap.rows)) {
+                for (const row of snap.rows) {
+                  if (!isObj(row)) continue;
+                  rows.push({
+                    venue,
+                    symbol: strOrNull(row.symbol),
+                    netBps: numOrNull(row.netBps),
+                    phase: strOrNull(snap.phase),
+                  });
+                }
+              }
+            }
+          }
+          rows.sort((a, b) => (numOrNull(b.netBps) ?? -Infinity) - (numOrNull(a.netBps) ?? -Infinity));
+          out.chainArb = {
+            enabled: settings ? boolOrNull(settings.enabled) : null,
+            error: cleanText(chainArb.error),
+            venueCount,
+            opportunityCount: rows.length,
+            top: rows.slice(0, 4),
+          };
+        }
+      }
+      if (input.varScreener) {
+        try {
+          const vs = await input.varScreener(signal);
+          out.varScreener = projectVarScreener(vs);
+        } catch { /* non-fatal */ }
+      }
+      return Object.keys(out).length ? out : null;
+    };
+  }
+
+  if (input.newsFlash) {
+    collectors.news = () => input.newsFlash!();
+  }
+
+  return collectors;
+}

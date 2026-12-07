@@ -71,6 +71,8 @@ export interface RunOptions {
   startedMessage: string;
   /** Extra loops started after the server; each must end soon after `stopped()` turns true. */
   background?: (context: RunContext) => Promise<void>[];
+  /** Called once runtime status (including health.walBytes and loops) is ready so internal modules can read it. */
+  onStatusSource?: (read: () => Record<string, unknown>) => void;
   /** Why the run is ending, before anything is closed: 'signal', 'lease-lost', 'pass-failed', 'listen-failed'. */
   onStopping?: (reason: string, detail: string) => void;
   /** Runs before the store closes. Includes a loss first detected while draining an already announced stop. */
@@ -90,7 +92,7 @@ export function checkSocketOptions(socketPath: string, port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('使用 --socket 时需要有效的页面端口');
 }
 
-export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs', 'transfers', 'adl'], startedMessage, background, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
+export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs', 'transfers', 'adl'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
   if (socketPath !== undefined) checkSocketOptions(socketPath, port);
   let stopping = false;
   let finished!: () => void;
@@ -166,6 +168,7 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
       ...(views?.status?.() ?? {}),
     };
   };
+  onStatusSource?.(status);
   const ready = (): boolean => notReady() === null;
   const server = createExecutorServer({ executor, accessToken, log, ready, moduleHttp, tradeRequests, shell, ...(listen ? { host: listen.urlHost } : {}), ...(password ? { password } : {}),
     ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), views: { ...views, status } });

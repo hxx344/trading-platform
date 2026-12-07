@@ -26,7 +26,8 @@ import { MODULE_FLAGS, MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from
 export { MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
 
 const ACCOUNT_NAME = /^[0-9A-Za-z_-]{1,64}$/;
-const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[0-9A-Za-z_-]{8,128}$/;
+export const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[0-9A-Za-z_-]{8,128}$/;
+export const FEISHU_SECRET_RE = /^[\x21-\x7e]{1,128}$/;
 export const MAX_PAIRS = 20;
 /** `adl` seeds the pair's ADL settings when it is first registered; afterwards the page owns them. */
 export interface ServicePair { id: string; main: string; long: string; short: string; transfer: TransferConfig; adl?: AdlConfig }
@@ -265,7 +266,7 @@ function parseFeishu(raw: unknown, name: string): FeishuSecret | null {
   if (raw === undefined || raw === null) return null;
   const hook = exactSecretKeys(raw, ['webhook'], ['secret']);
   if (typeof hook.webhook !== 'string' || !FEISHU_HOOK.test(hook.webhook)) throw new Error(`${name}.webhook 须为飞书或 Lark 自定义机器人的 https 地址`);
-  if (hook.secret !== undefined && hook.secret !== null && (typeof hook.secret !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(hook.secret))) throw new Error(`${name}.secret 格式无效`);
+  if (hook.secret !== undefined && hook.secret !== null && (typeof hook.secret !== 'string' || !FEISHU_SECRET_RE.test(hook.secret))) throw new Error(`${name}.secret 格式无效`);
   return { webhook: hook.webhook, secret: typeof hook.secret === 'string' ? hook.secret : null };
 }
 

@@ -737,7 +737,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     for (const text of warnings) notifier.notify(`【配置未生效】${text}`, 'service-fault');
   } catch (error) { await closeBeforeRuntime(); throw error; }
   notifierRef = notifier;
-  for (const text of earlyFaults.splice(0)) notifier.notify(text, 'job-fault');
+  for (const text of earlyFaults.splice(0)) { try { notifier.notify(text, 'job-fault'); } catch { /* 已写过日志，补发失败不影响启动 */ } }
   // The host status reporter, health check, read-only tokens, feeds and modules follow below.
 
   // The heartbeat for the second server's main-watch; made once the run loop can say whether it is ready.

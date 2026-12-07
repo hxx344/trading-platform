@@ -265,6 +265,9 @@ test('回退预览：v0.204.0 回到 v0.203.0 时仍有 Hyperliquid 账户文件
   assert.equal(JSON.stringify(unreadable).includes('原生跨所已启用'), false, '读不到时不说已启用');
   // 能读执行器库时按账户行判定：有行即阻断（即使启动时未启用原生跨所），无行即兼容。
   assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ hyperliquidRegistered: true })), 'native-hyperliquid').verdict, 'blocking');
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ dataFiles: null, hyperliquidRegistered: true })), 'native-hyperliquid').verdict, 'blocking');
+  // 读库失败（null）时即使未启用原生跨所也不报兼容。
+  assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ hyperliquidRegistered: null })), 'native-hyperliquid').verdict, 'unknown');
   assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ nativeConfigured: true, hyperliquidRegistered: false })), 'native-hyperliquid').verdict, 'compatible');
   assert.equal(item(report('v0.204.0', 'v0.203.0', facts({ dataFiles: null })), 'native-hyperliquid').verdict, 'unknown');
   // 没有跨过 v0.204.0 这条边界时不出现。

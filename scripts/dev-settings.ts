@@ -28,7 +28,7 @@ const { binance, bybit, aster, asterTrading } = createSimulatedVenues(Date.now);
 const executor = createExecutor({ store, connectors: [binance, bybit], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 
-// Oil, monitor, asset and CrossEx set up (asset switched off), options and Ondo never imported.
+// Oil, monitor, asset and CrossEx set up (asset switched off), options never imported.
 let config: Json = { secretsFile: '/etc/trading-platform/secrets.json', pairs: [], oil: {}, monitor: {}, asset: {}, crossex: {}, disabledModules: ['asset'] };
 let result: ImportResult | null = null;
 const submit = (body: unknown): { id: string; at: number } => {

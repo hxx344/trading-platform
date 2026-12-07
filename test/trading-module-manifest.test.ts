@@ -10,7 +10,6 @@ import { hynixModule } from '../src/hynix/module.ts';
 import { nativeSpreadModule, variationalSessionModule } from '../src/native-spread/module.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { oilModule } from '../src/oil/module.ts';
-import { ondoModule } from '../src/ondo/module.ts';
 import { optionsModule } from '../src/options/module.ts';
 import { crossexSwitchBlockers } from '../src/service/crossex.ts';
 import { assembleExecutorModules } from '../src/service/executor-modules.ts';
@@ -27,7 +26,6 @@ const silentNotifier = { notify: () => null, notifyOnce: () => false };
 const oilDeclaration = { http: 'oil', configKey: 'oil', switchKey: 'oil', shell: 'oil' } as const;
 const optionsDeclaration = { http: 'options', configKey: 'options', switchKey: 'options', shell: 'options' } as const;
 const crossexDeclaration = { http: 'crossex', configKey: 'crossex', switchKey: 'crossex', shell: 'crossex' } as const;
-const ondoDeclaration = { http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo' } as const;
 const lifecycle = { run: 'required', beginStop: 'required' } as const;
 const supervised = { ...lifecycle, busy: 'required' } as const;
 
@@ -70,14 +68,13 @@ test('未配置交易模块保留路由，不启动后台任务或停用探测',
     goldoil: declareExecutorModule('executor', { http: 'goldoil' }, goldoilModule(undefined)),
     options: declareExecutorModule('executor', optionsDeclaration, optionsModule(undefined, silentNotifier)),
     crossex: declareExecutorModule('executor', crossexDeclaration, crossexModule(undefined, silentNotifier, unexpected)),
-    ondo: declareExecutorModule('executor', ondoDeclaration, ondoModule(undefined)),
   });
-  assert.deepEqual(modules.shell(), { modules: { oil: false, options: false, crossex: false, ondo: false }, monitor: null });
+  assert.deepEqual(modules.shell(), { modules: { oil: false, options: false, crossex: false }, monitor: null });
   assert.deepEqual(modules.probes, {});
   assert.deepEqual(modules.run(context), []);
   modules.beginStop();
   for (const [method, path] of [['GET', '/api/oil/rules'], ['GET', '/api/hynix/state'], ['GET', '/api/goldoil/state'],
-    ['POST', '/api/options/rfq/cancel'], ['PUT', '/api/crossex/settings'], ['POST', '/api/ondo/stop']]) {
+    ['POST', '/api/options/rfq/cancel'], ['PUT', '/api/crossex/settings']]) {
     assert.ok(modules.http.match(method!, path!), `${method} ${path}`);
   }
 });
@@ -128,7 +125,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   assert.deepEqual(events, ['refresh', 'native', 'refresh', 'remove', 'asset', 'stop-refresh']);
 });
 
-test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完成撤单', async t => {
+test('期权、CrossEx 与 ASTER 按登记顺序停新动作', async t => {
   const h = createHarness();
   t.after(() => h.dispose());
   const { transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl } = h.ex;
@@ -159,12 +156,6 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
       async loop(_context, { notifyOnce }) { notifyOnce('previous-request', '【CrossEx 已启动】'); },
       abort() { events.push('crossex-abort'); },
     }, notifier, unexpected)),
-    ondo: declareExecutorModule('executor', { ...ondoDeclaration, run: 'required', busy: 'required' }, ondoModule({
-      views: { state: empty, save: empty, start: emptyAsync, stop: emptyAsync, cleanup: emptyAsync, discardRecovery: empty,
-        rewards: empty, saveRewards: empty, book: emptyAsync, failure: unexpected },
-      async loop(ctx) { await ctx.pause(10); events.push('ondo-drain'); },
-      switchBlockers: () => ['有活动挂单'],
-    })),
     ledger: declareExecutorModule('executor', { http: 'asterLedger' },
       asterLedgerModule({ transferHistory, setTransferEnabled, setTransferConfig, adlHistory, setAdlConfig, restartAdl }, undefined)),
     unwind: declareExecutorModule('executor', { http: 'asterUnwind', ...lifecycle }, asterUnwindModule({
@@ -173,20 +164,15 @@ test('期权、CrossEx 与 ASTER 按登记顺序停新动作，Ondo 由循环完
       beginStop() { events.push('unwind-stop'); },
     })),
   });
-  assert.deepEqual(modules.shell().modules, { options: true, crossex: true, ondo: true });
+  assert.deepEqual(modules.shell().modules, { options: true, crossex: true });
   for (let check = 1; check <= 2; check++) {
     assert.match(modules.probes.options?.().join(' ') ?? '', /期权还没有启动成功/);
     assert.match(modules.probes.crossex?.().join(' ') ?? '', /CrossEx 还没有启动成功/);
     assert.equal(optionsInspections, check);
     assert.equal(crossexInspections, check);
   }
-  assert.deepEqual(modules.probes.ondo?.(), ['有活动挂单']);
-  let endDrain!: () => void;
-  const drain = new Promise<void>(resolve => { endDrain = resolve; });
-  const runs = modules.run({ ...context, pause: () => drain });
+  const runs = modules.run(context);
   modules.beginStop();
   assert.deepEqual(events, ['options-progress', 'crossex-progress', 'unwind-run', 'options-abort', 'crossex-abort', 'unwind-stop']);
-  endDrain();
   await Promise.all(runs);
-  assert.equal(events.at(-1), 'ondo-drain');
 });

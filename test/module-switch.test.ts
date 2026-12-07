@@ -42,11 +42,11 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
 
 test('开关计划：有配置块的模块进出 disabledModules，默认开启的功能写 false 或删掉键；没变化不算改动', () => {
   const config = { ...base, monitor: { anthropic: {} }, asset: {}, varLighter: false };
-  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', crossex: 'absent', ondo: 'absent', news: 'on', varScreener: 'on' });
+  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', crossex: 'absent', news: 'on', varScreener: 'on' });
   const off = planModuleSwitch(config, { asset: false, monitor: false, news: false });
   assert.deepEqual(off.config, { ...config, news: false, disabledModules: ['monitor', 'asset'] }, '按模块固定顺序写，其余键原样保留');
   assert.equal(changesText(off.changes), '关闭行情监控、资产账本、快讯与异动行情');
-  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', crossex: 'absent', ondo: 'absent', news: 'off', varScreener: 'on' });
+  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', crossex: 'absent', news: 'off', varScreener: 'on' });
   assert.ok(parseServiceConfig(off.config), '写出的配置通过服务的解析');
   const back = planModuleSwitch(off.config, { monitor: true, asset: true, news: true, varScreener: false });
   assert.deepEqual(back.config, { ...config, varScreener: false });
@@ -170,7 +170,7 @@ test('服务受理前：关闭正忙的模块被拒绝并说明原因；开启�
   refused({ action: 'modules', modules: { oil: false } }, 'module_busy', /执行账户.*有 2 个未结束的执行任务；有 1 条原生跨所套利规则未结束/);
   // A probe that cannot read is not taken for idle.
   refused({ action: 'modules', modules: { crossex: false } }, 'module_busy', /CrossEx：无法确认是否有在途操作（读不到）/);
-  refused({ action: 'modules', modules: { ondo: true } }, 'module_absent', /Ondo 挂单奖励尚未配置/);
+  refused({ action: 'modules', modules: { monitor: true } }, 'module_absent', /行情监控尚未配置/);
   calls.length = 0;
   // Switching on, switching off what is already off, and modules without a probe pass.
   guardModuleSwitch({ action: 'modules', modules: { oil: true, options: false, asset: false, news: false } }, states, probes);
@@ -184,10 +184,10 @@ test('服务受理前：关闭正忙的模块被拒绝并说明原因；开启�
 test('页面：每行的请求被服务端照单接受，确认文案写明影响与重启；未配置的模块没有请求', () => {
   const rows: ModuleState[] = moduleStates({ ...base, oil: {}, asset: {}, disabledModules: ['asset'], news: false });
   assert.deepEqual(Object.keys(SWITCH_EFFECTS).sort(), rows.map(item => item.key).sort(), '页面与服务端的模块清单一致');
-  const oil = rows.find(item => item.key === 'oil')!, asset = rows.find(item => item.key === 'asset')!, ondo = rows.find(item => item.key === 'ondo')!;
+  const oil = rows.find(item => item.key === 'oil')!, asset = rows.find(item => item.key === 'asset')!, optionsRow = rows.find(item => item.key === 'options')!;
   assert.deepEqual(parseImportBody(switchBody(oil)), { action: 'modules', modules: { oil: false } });
   assert.deepEqual(parseImportBody(switchBody(asset)), { action: 'modules', modules: { asset: true } });
-  assert.equal(switchBody(ondo), null);
+  assert.equal(switchBody(optionsRow), null);
   const off = switchConfirm(oil), on = switchConfirm(asset);
   assert.equal(off.danger, true);
   assert.match(off.text, /持仓与挂单不会被平掉或撤销.*配置与密钥保留.*重启/);

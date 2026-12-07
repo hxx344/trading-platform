@@ -17,6 +17,7 @@ import { FAULT_AFTER_MS, FAULT_REPEAT_MS, createNotifier, marginProblem, describ
 import { buildFeishuCard, cardText } from '../src/service/feishu-card.ts';
 import { runUserStream, STREAM_BASE, type SocketLike } from '../src/service/stream.ts';
 import { wireService } from '../src/service/main.ts';
+import { planImport } from '../src/service/import-workbench.ts';
 import { moduleStates } from '../src/service/module-switch.ts';
 import { FakeAster, LONG, MAIN, SHORT, json } from './aster-fake.ts';
 
@@ -1055,7 +1056,7 @@ test('服务进程：没有配对也启动，页面导入接口可用；重启�
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/transfer-pairs/p1/balances?range=1y`, { headers: { cookie } })).status, 400);
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/import`, { headers: { cookie } })).json(), { result: null });
     // The settings page's module switches: the states come with the status, and a module never set up is refused before the helper is asked.
-    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['crossex', 'absent'], ['ondo', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
+    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['crossex', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
     assert.deepEqual([absent.status, ((await absent.json()) as { code: string }).code], [409, 'module_absent']);
     assert.ok(!existsSync(join(importDir, 'request.json')), '被拒绝的开关请求不交给导入助手');
@@ -1274,4 +1275,45 @@ test('飞书告警：页面修改划转参数发一条通知，只列改动字�
     for (const account of [MAIN.user, LONG.user, SHORT.user]) assert.ok(!text.toLowerCase().includes(account.toLowerCase().slice(2, 10)));
     executor.close();
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('旧版 Ondo 遗留配置兼容：config.json、disabledModules、secrets.json 与工作台导入均平滑忽略已移除的 ondo', () => {
+  const ondoOnly = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', ondo: { initial: { mode: 'observe' } } });
+  assert.deepEqual(ondoOnly.pairs, []);
+
+  const withDisabled = parseServiceConfig({
+    secretsFile: '/etc/tp/secrets.json',
+    asset: {},
+    ondo: {},
+    disabledModules: ['ondo', 'asset'],
+  });
+  assert.deepEqual(withDisabled.disabledModules, ['asset']);
+
+  const disabledOnlyOndo = parseServiceConfig({
+    secretsFile: '/etc/tp/secrets.json',
+    ondo: {},
+    disabledModules: ['ondo'],
+  });
+  assert.equal(disabledOnlyOndo.disabledModules, undefined);
+
+  assert.throws(() => parseServiceConfig({
+    secretsFile: '/etc/tp/secrets.json',
+    ondo: {},
+    disabledModules: ['ondo', 'ondo'],
+  }), /重复/);
+
+  const parsedSecrets = parseServiceSecrets({
+    accounts: {},
+    ondo: { keyId: 'legacy-key', secret: 'legacy-secret' },
+  }, []);
+  assert.equal(parsedSecrets.accounts.size, 0);
+
+  const imported = planImport(
+    { accounts: [], pairs: [], env: {} },
+    { config: { secretsFile: '/etc/tp/secrets.json', ondo: {} }, secrets: { accounts: {}, ondo: { keyId: 'k', secret: 's' } } },
+    { secretsFile: '/etc/tp/secrets.json' },
+  );
+  assert.deepEqual(imported.config.pairs, []);
+  assert.deepEqual(imported.config.ondo, {});
+  assert.deepEqual(imported.secrets.ondo, { keyId: 'k', secret: 's' });
 });

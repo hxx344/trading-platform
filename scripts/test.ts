@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
 const timingReporterUrl = pathToFileURL(fileURLToPath(new URL('test-timing-reporter.mjs', import.meta.url))).href;
-export const UNIT_PATTERNS = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'test/ondo/*.test.mjs', 'web/test/perpetual/*.test.mjs'] as const;
+export const UNIT_PATTERNS = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'web/test/perpetual/*.test.mjs'] as const;
 const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
 const executorModulesTest = 'test/executor-modules.test.ts';

@@ -58,9 +58,6 @@ export interface DailyReportWiringInput {
     running(): boolean;
     state(): unknown;
   } | null;
-  ondo?: {
-    state(): unknown;
-  } | null;
   asterWick?: {
     state(): unknown;
   } | null;
@@ -758,38 +755,6 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         } : null,
         // Named `reasons` so read-redact.ts DIAGNOSTIC_LIST_FIELD also cleans any transport URLs/IPs.
         reasons: rawReasons.slice(0, 6).map(r => cleanText(r)).filter((r): r is string => Boolean(r)),
-      };
-    };
-  }
-
-  if (input.ondo) {
-    collectors.ondo = () => {
-      // Ondo state() (src/vendor/ondo/mm.mjs:251, 1162): incident is { at, market, reason }
-      const state = safeCall(() => input.ondo!.state());
-      if (!isObj(state)) return null;
-      return {
-        phase: strOrNull(state.phase),
-        live: boolOrNull(state.live),
-        mode: isObj(state.config) ? strOrNull(state.config.mode) : null,
-        paused: boolOrNull(state.paused),
-        pauseReason: cleanText(state.pauseReason),
-        halt: cleanText(state.halt),
-        incident: isObj(state.incident) ? {
-          at: numOrNull(state.incident.at),
-          market: strOrNull(state.incident.market),
-          reason: cleanText(state.incident.reason),
-        } : null,
-        lastError: cleanText(state.lastError),
-        syncError: cleanText(state.syncError),
-        rulesError: cleanText(state.rulesError),
-        loadError: cleanText(state.loadError),
-        recovery: isObj(state.recovery) ? {
-          cleaning: boolOrNull(state.recovery.cleaning),
-          error: cleanText(state.recovery.error),
-        } : null,
-        totals: isObj(state.totals) ? state.totals : null,
-        marketCount: Array.isArray(state.markets) ? state.markets.length : 0,
-        leftPositionCount: Array.isArray(state.leftPositions) ? state.leftPositions.length : 0,
       };
     };
   }

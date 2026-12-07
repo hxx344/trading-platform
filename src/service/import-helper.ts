@@ -30,7 +30,6 @@ import type { FetchLike } from '../live/http.ts';
 import { readWorkbenchOptions, resolveOptionsAccount, type OptionsSource } from './import-options.ts';
 import { connectionLines, readWorkbenchAsset, readWorkbenchMonitor, writeLedgerAsService, type AssetSource, type LedgerWrite, type WrittenLedger } from './import-modules.ts';
 import { readWorkbenchCrossex, writeCrossexSettingsAsService, type CrossexSource } from './import-crossex.ts';
-import { readWorkbenchOndo, type OndoSource } from './import-ondo.ts';
 import { alertsLine, readWorkbenchAlerts, writeMonitorAlertsAsService, type MonitorAlertsSource } from './import-monitor-alerts.ts';
 import { inspectVariationalAsService, readWorkbenchVariational, variationalLine, writeVariationalAsService, type VariationalWriteResult } from './import-monitor-variational.ts';
 import type { ServiceVariational } from '../monitor/variational-import-writer.ts';
@@ -353,14 +352,13 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   const wantsMonitor = request.action === 'preview' || request.monitor === true;
   const wantsAsset = request.action === 'preview' || request.asset === true;
   const wantsCrossex = request.action === 'preview' || request.crossex === true;
-  const wantsOndo = request.action === 'preview' || request.ondo === true;
   const wantsAlerts = request.action === 'preview' || request.monitorAlerts === true;
   const wantsVariational = request.action === 'preview' || request.monitorVariational === true;
   const wantsPaper = request.action === 'preview' || request.monitorPaper === true;
   const pairsWanted = request.action === 'preview' || (request.pairs?.length ?? 0) > 0;
   let source: ReturnType<typeof readWorkbench>, files: ReturnType<typeof readExisting>;
   try {
-    source = readWorkbench(options.workbenchEnv, options.workbenchData, { asterOptional: wantsOil || wantsOptions || wantsMonitor || wantsAsset || wantsCrossex || wantsOndo });
+    source = readWorkbench(options.workbenchEnv, options.workbenchData, { asterOptional: wantsOil || wantsOptions || wantsMonitor || wantsAsset || wantsCrossex });
     files = readExisting(options.configFile);
   } catch (error) { answer({ phase: 'failed', message: message(error) }); return; }
   // The oil accounts' read failing does not hold the pairs back: the page shows why next to the oil choice.
@@ -393,15 +391,12 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   // The CrossEx account likewise (its database and key, read as their owner).
   let crossex: CrossexSource | undefined, crossexError: string | undefined;
   if (wantsCrossex) { try { crossex = readWorkbenchCrossex(source.data); } catch (error) { crossexError = message(error); } }
-  // The Ondo files likewise (only the masked key id and reasons reach the answer).
-  let ondo: OndoSource | undefined, ondoError: string | undefined;
-  if (wantsOndo) { try { ondo = readWorkbenchOndo(source.data); } catch (error) { ondoError = message(error); } }
   const oilReport = { ...(settings ? { monitorSettings: settings.preview } : {}), ...(oilError !== undefined ? { oilError } : {}), ...(optionsError !== undefined ? { optionsError } : {}), ...(assetError !== undefined ? { assetError } : {}), ...(monitorAlertsError !== undefined ? { monitorAlertsError } : {}), ...(monitorVariationalError !== undefined ? { monitorVariationalError } : {}),
-    ...(monitorPaperError !== undefined ? { monitorPaperError } : {}), ...(crossexError !== undefined ? { crossexError } : {}), ...(ondoError !== undefined ? { ondoError } : {}) };
-  const withOptions = { ...(optionsSource ? { options: optionsSource } : {}), ...(monitor ? { monitor } : {}), ...(alerts ? { monitorAlerts: alerts } : {}), ...(variational ? { monitorVariational: variational } : {}), ...(paper ? { monitorPaper: paper } : {}), ...(asset ? { asset } : {}), ...(crossex ? { crossex } : {}), ...(ondo ? { ondo } : {}) };
+    ...(monitorPaperError !== undefined ? { monitorPaperError } : {}), ...(crossexError !== undefined ? { crossexError } : {}) };
+  const withOptions = { ...(optionsSource ? { options: optionsSource } : {}), ...(monitor ? { monitor } : {}), ...(alerts ? { monitorAlerts: alerts } : {}), ...(variational ? { monitorVariational: variational } : {}), ...(paper ? { monitorPaper: paper } : {}), ...(asset ? { asset } : {}), ...(crossex ? { crossex } : {}) };
   if (request.action === 'preview') {
     try {
-      const { items, oil: oilItems, options: optionsItem, monitor: monitorItem, monitorAlerts: alertsItem, monitorVariational: variationalItem, monitorPaper: paperItem, asset: assetItem, crossex: crossexItem, ondo: ondoItem, notes } = previewImport(source, files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions });
+      const { items, oil: oilItems, options: optionsItem, monitor: monitorItem, monitorAlerts: alertsItem, monitorVariational: variationalItem, monitorPaper: paperItem, asset: assetItem, crossex: crossexItem, notes } = previewImport(source, files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions });
       const pairsLine = items.length ? `工作台有 ${items.length} 个配对，其中 ${items.filter(item => item.importable).length} 个可以导入` : '工作台里没有 ASTER 保证金平衡配对';
       const oilLine = oil ? `；原油执行账户 ${oilItems.length} 个，其中 ${oilItems.filter(item => item.status === 'added').length} 个可以导入` : '';
       const optionsLine = optionsItem ? `；期权账户${optionsItem.status === 'added' ? '可以导入' : '不能导入'}` : '';
@@ -412,16 +407,15 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
       const ready = assetItem?.owners.filter(item => item.importable).length ?? 0;
       const assetLine = assetItem ? `；资产账本${ready ? `可以导入（${ready} 个用户）` : '不能导入'}` : '';
       const crossexLine = crossexItem ? `；CrossEx 账户${crossexItem.status === 'added' ? '可以导入' : '不能导入'}` : '';
-      const ondoLine = ondoItem ? `；Ondo 挂单奖励${ondoItem.status === 'added' ? '可以启用' : '不导入'}` : '';
-      answer({ phase: 'done', message: pairsLine + oilLine + optionsLine + monitorLine + alertsLinePreview + variationalLinePreview + paperLinePreview + assetLine + crossexLine + ondoLine, database: source.database, preview: items, ...(oil ? { oil: oilItems } : {}), ...(optionsItem ? { options: optionsItem } : {}),
-        ...(monitorItem ? { monitor: monitorItem } : {}), ...(alertsItem ? { monitorAlerts: alertsItem } : {}), ...(variationalItem ? { monitorVariational: variationalItem } : {}), ...(paperItem ? { monitorPaper: paperItem } : {}), ...(assetItem ? { asset: assetItem } : {}), ...(crossexItem ? { crossex: crossexItem } : {}), ...(ondoItem ? { ondo: ondoItem } : {}), ...oilReport, notes });
+      answer({ phase: 'done', message: pairsLine + oilLine + optionsLine + monitorLine + alertsLinePreview + variationalLinePreview + paperLinePreview + assetLine + crossexLine, database: source.database, preview: items, ...(oil ? { oil: oilItems } : {}), ...(optionsItem ? { options: optionsItem } : {}),
+        ...(monitorItem ? { monitor: monitorItem } : {}), ...(alertsItem ? { monitorAlerts: alertsItem } : {}), ...(variationalItem ? { monitorVariational: variationalItem } : {}), ...(paperItem ? { monitorPaper: paperItem } : {}), ...(assetItem ? { asset: assetItem } : {}), ...(crossexItem ? { crossex: crossexItem } : {}), ...oilReport, notes });
     } catch (error) { answer({ phase: 'failed', message: message(error), ...oilReport }); }
     return;
   }
   // Nothing to plan: no pair chosen and none of the ticked modules could be read.
-  if (!pairsWanted && !oil && !optionsSource && !monitor && !asset && !crossex && !ondo) {
+  if (!pairsWanted && !oil && !optionsSource && !monitor && !asset && !crossex) {
     const unread = [oilError !== undefined ? `原油执行账户（${oilError}）` : '', optionsError !== undefined ? `期权账户（${optionsError}）` : '', assetError !== undefined ? `资产账本（${assetError}）` : '',
-      crossexError !== undefined ? `CrossEx 账户（${crossexError}）` : '', ondoError !== undefined ? `Ondo 挂单奖励（${ondoError}）` : ''].filter(Boolean).join('；');
+      crossexError !== undefined ? `CrossEx 账户（${crossexError}）` : ''].filter(Boolean).join('；');
     answer({ phase: 'failed', message: `无法读取工作台的${unread || '所选内容'}，配置未改动` }); return;
   }
   let plan: ReturnType<typeof planImport>;
@@ -429,19 +423,19 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   catch (error) { answer({ phase: 'failed', message: message(error), ...oilReport }); return; }
   const oilAdded = plan.oil.filter(item => item.status === 'added').map(item => VENUE_NAMES[item.venue]);
   const optionsAdded = plan.options?.status === 'added', monitorAdded = plan.monitor?.status === 'added', assetAdded = plan.asset?.status === 'added', alertsAdded = plan.monitorAlerts?.status === 'added', variationalAdded = plan.monitorVariational?.status === 'added';
-  const crossexAdded = plan.crossex?.status === 'added', paperAdded = plan.monitorPaper?.status === 'added', ondoAdded = plan.ondo?.status === 'added';
+  const crossexAdded = plan.crossex?.status === 'added', paperAdded = plan.monitorPaper?.status === 'added';
   const assetBefore = files.existing?.config.asset !== undefined;
   const notes = [...plan.notes, ...(oilError !== undefined ? [`原油执行账户未导入：${oilError}`] : []), ...(optionsError !== undefined ? [`期权账户未导入：${optionsError}`] : []), ...(assetError !== undefined ? [`资产账本未导入：${assetError}`] : []), ...(monitorAlertsError !== undefined ? [`行情告警未导入：${monitorAlertsError}`] : []), ...(monitorVariationalError !== undefined ? [`Var token 未导入：${monitorVariationalError}`] : []), ...(monitorPaperError !== undefined ? [`持仓记录未导入：${monitorPaperError}`] : []),
-    ...(crossexError !== undefined ? [`CrossEx 账户未导入：${crossexError}`] : []), ...(ondoError !== undefined ? [`Ondo 挂单奖励未导入：${ondoError}`] : [])];
+    ...(crossexError !== undefined ? [`CrossEx 账户未导入：${crossexError}`] : [])];
   const report = { database: source.database, imported: plan.items, ...(request.oil ? { oil: plan.oil } : {}), ...(request.options && plan.options ? { options: plan.options } : {}),
     ...(request.monitor && plan.monitor ? { monitor: plan.monitor } : {}), ...(request.monitorAlerts && plan.monitorAlerts ? { monitorAlerts: plan.monitorAlerts } : {}), ...(request.monitorVariational && plan.monitorVariational ? { monitorVariational: plan.monitorVariational } : {}), ...(request.monitorPaper && plan.monitorPaper ? { monitorPaper: plan.monitorPaper } : {}), ...(request.asset && plan.asset ? { asset: plan.asset } : {}),
-    ...(request.crossex && plan.crossex ? { crossex: plan.crossex } : {}), ...(request.ondo && plan.ondo ? { ondo: plan.ondo } : {}), ...oilReport, notes };
-  if (plan.added.length === 0 && oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !crossexAdded && !ondoAdded && !settings?.preview.available) {
+    ...(request.crossex && plan.crossex ? { crossex: plan.crossex } : {}), ...oilReport, notes };
+  if (plan.added.length === 0 && oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !crossexAdded && !settings?.preview.available) {
     if (request.monitorSettings && settings && Object.keys(settings.states).length && plan.monitor?.enabled && !pairsWanted
-        && !request.oil && !request.options && !request.asset && !request.crossex && !request.ondo && !request.monitorAlerts && !request.monitorPaper && !request.monitorVariational) {
+        && !request.oil && !request.options && !request.asset && !request.crossex && !request.monitorAlerts && !request.monitorPaper && !request.monitorVariational) {
       answer({ phase: 'done', message: settings.preview.details.join('；'), ...report }); return;
     }
-    const chosen = [pairsWanted ? '所选配对' : '', request.oil ? '原油执行账户' : '', request.options ? '期权账户' : '', request.monitor ? '行情监控' : '', request.monitorAlerts ? '行情告警' : '', request.monitorVariational ? 'Var token' : '', request.monitorPaper ? '持仓记录' : '', request.monitorSettings ? '合约价差设置' : '', request.asset ? '资产账本' : '', request.crossex ? 'CrossEx 账户' : '', request.ondo ? 'Ondo 挂单奖励' : ''].filter(Boolean);
+    const chosen = [pairsWanted ? '所选配对' : '', request.oil ? '原油执行账户' : '', request.options ? '期权账户' : '', request.monitor ? '行情监控' : '', request.monitorAlerts ? '行情告警' : '', request.monitorVariational ? 'Var token' : '', request.monitorPaper ? '持仓记录' : '', request.monitorSettings ? '合约价差设置' : '', request.asset ? '资产账本' : '', request.crossex ? 'CrossEx 账户' : ''].filter(Boolean);
     answer({ phase: 'failed', message: `${chosen.join('与')}${chosen.length > 1 || pairsWanted ? '都' : ''}不能导入，配置未改动`, ...report });
     return;
   }
@@ -538,14 +532,13 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   const tokenWritten = tokenLine !== '';
   const what = [settingsLine, plan.added.length ? `${plan.added.length} 个配对` : '', oilAdded.length ? `原油执行账户（${oilAdded.join('、')}）` : '', optionsAdded ? `期权账户（Bybit ${plan.options?.accountId ?? ''}）` : '',
     monitorAdded ? '行情监控' : '', alertsAdded ? (plan.alertWrite ? (plan.monitorAlerts?.robot.changes ? '行情告警档位与机器人' : '行情告警档位') : plan.monitorAlerts?.robot.changes ? '行情告警机器人' : '') : '', tokenWritten ? 'Var token' : '', recordsLine ? recordsLine : '', assetAdded ? `资产账本（用户 ${plan.asset?.owner ?? ''}）` : '',
-    crossexAdded ? `CrossEx 账户（Gate ${plan.crossex?.accountId ?? ''}）` : '', ondoAdded ? 'Ondo 挂单奖励' : ''].filter(Boolean).join('与');
+    crossexAdded ? `CrossEx 账户（Gate ${plan.crossex?.accountId ?? ''}）` : ''].filter(Boolean).join('与');
   // A module switched off in the settings page stays off through an import (docs/module-switch.md): say so instead of "in effect".
   const off = new Set(moduleStates(plan.config).filter(item => item.state === 'off').map(item => item.key));
-  const parked = (key: 'oil' | 'options' | 'monitor' | 'asset' | 'crossex' | 'ondo', name: string, live: string): string => off.has(key) ? `${name}已写入，但该模块在设置页「模块开关」里是关闭的，开启后生效` : live;
+  const parked = (key: 'oil' | 'options' | 'monitor' | 'asset' | 'crossex', name: string, live: string): string => off.has(key) ? `${name}已写入，但该模块在设置页「模块开关」里是关闭的，开启后生效` : live;
   const after = [plan.added.length ? '配对登记为停用：先在旧工作台删除该配对，再在本页面启用' : '', oilAdded.length ? parked('oil', '原油执行账户', '原油执行账户已生效，页面出现「原油」标签') : '', optionsAdded ? parked('options', '期权账户', '期权账户已生效，页面出现「期权」标签') : '',
     monitorAdded ? parked('monitor', '行情监控', '行情监控已生效，页面出现「行情监控」标签') : '', plan.alertWrite ? parked('monitor', '告警档位', '行情监控 10 秒内换上导入的告警档位') : '', tokenWritten ? parked('monitor', 'Var token ', '行情监控下一次读取即用导入的 Var token') : '', recordsLine ? '导入的持仓记录在服务启动时载入' : '', assetAdded && !assetBefore ? parked('asset', '资产账本', '资产账本已生效，页面出现「资产」标签') : '',
-    crossexAdded ? parked('crossex', 'CrossEx 账户', 'CrossEx 账户已生效，页面出现「CrossEx」标签；请在工作台 CrossEx 设置页断开账户') : '',
-    ondoAdded ? parked('ondo', 'Ondo 挂单奖励', 'Ondo 挂单奖励已生效，页面出现「Ondo 挂单奖励」标签（以观察模式启动）') : ''].filter(Boolean).join('；');
+    crossexAdded ? parked('crossex', 'CrossEx 账户', 'CrossEx 账户已生效，页面出现「CrossEx」标签；请在工作台 CrossEx 设置页断开账户') : ''].filter(Boolean).join('；');
   if (filesUnchanged(plan, files.existing)) {
     const doneWhat = [settingsLine, ledgerLine, tiersLine, tokenLine, recordsLine].filter(Boolean).join('与');
     const effect = [settingsLine ? '合约价差运行时载入，已有设置保留' : '', ledgerLine ? parked('asset', '资产账本', '资产页下次读取即是新账本') : '', tiersLine ? parked('monitor', '告警档位', '行情监控 10 秒内换上新档位') : '', tokenLine ? parked('monitor', 'Var token ', '行情监控下一次读取即用导入的 Var token') : '',

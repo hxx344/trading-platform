@@ -66,7 +66,7 @@ const leakedWorker = [...executor].filter(path => path.startsWith('src/mev-worke
 if (leakedWorker.length) throw new Error('执行面不得导入独立 MEV Worker 运行时：' + leakedWorker.join(', '));
 // Helpers run at import/installation time. The import handoff and service submitter are runtime dependencies.
 const helperOnly = new Set(['update-helper', 'take-handoff', 'watch-config', 'mev-setup', 'import-helper', 'import-helper-channel', 'import-workbench', 'import-shared',
-  'import-modules', 'import-options', 'import-crossex', 'import-ondo', 'import-monitor-alerts',
+  'import-modules', 'import-options', 'import-crossex', 'import-monitor-alerts',
   'import-monitor-variational', 'import-monitor-paper', 'import-perpetual-settings', 'workbench-source'].map(name => 'src/service/' + name + '.ts'));
 helperOnly.add('src/market/probe.ts');
 helperOnly.add('src/dex/probe.ts');

@@ -27,9 +27,8 @@ test('正常行情装配为各组登记真实读能力及共享的关停能力',
     for (const name of ['monitor', 'news', 'varScreener']) {
       assert.deepEqual(Object.keys(modules[name]!).sort(), ['call', 'close', 'stream']);
     }
-    assert.equal(modules.ondo, modules.crossex);
     assert.equal(typeof modules.crossex!.stream, 'function');
-    assert.equal(typeof modules.ondo!.close, 'function');
+    assert.equal(typeof modules.crossex!.close, 'function');
 
     worker.server.listen(0, '127.0.0.1');
     await once(worker.server, 'listening');

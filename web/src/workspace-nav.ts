@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'ondo' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'oil' | 'hynix' | 'goldoil' | 'crossex' | 'varlighter' | 'aster-wick' | 'pairs' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -33,7 +33,6 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   goldoil: { workspace: 'trading', text: '金油', href: '#/goldoil' },
   'native-spread': { workspace: 'trading', text: '原生跨所套利', href: '#/native-spread' },
   crossex: { workspace: 'trading', text: 'CrossEx', href: '#/crossex' },
-  ondo: { workspace: 'trading', text: 'Ondo 挂单奖励', href: '#/ondo' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。
   varlighter: { workspace: 'trading', text: 'DEX 价差', href: '#/varlighter' },
   // Aster 接针 + Binance 同步对冲（docs/aster-wick.md）：总是显示；还没配置账户时页面是账户配置向导。

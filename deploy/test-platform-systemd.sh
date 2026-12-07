@@ -88,9 +88,9 @@ JS
 trap cleanup EXIT
 umask 022
 mkdir "$fixture/source"
-# The actual page import below enables the observe-only Ondo module using an empty fixture, without any keys.
+# The actual page import below enables the read-only monitor module using an empty fixture, without any keys.
 # Keep the executor on loopback throughout this acceptance, including after its import-triggered restart.
-mkdir -p "$fixture/workbench/ondo-mm" "$unitdir/$service.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d"
+mkdir -p "$fixture/workbench/modules/monitor" "$unitdir/$service.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d"
 printf 'DATA_DIR=%s\n' "$fixture/workbench" >"$fixture/workbench.env"
 chmod 600 "$fixture/workbench.env"
 export TP_WORKBENCH_ENV="$fixture/workbench.env"
@@ -306,7 +306,7 @@ assert_market_absent() {
 write_imported_config() (
   umask 077
   mkdir "$conf"
-  printf '{"secretsFile":"%s/secrets.json","pairs":[],"ondo":{},"port":%s}\n' "$conf" "$public_port" >"$conf/config.json"
+  printf '{"secretsFile":"%s/secrets.json","pairs":[],"monitor":{"anthropic":{}},"port":%s}\n' "$conf" "$public_port" >"$conf/config.json"
   printf '{"accounts":{}}\n' >"$conf/secrets.json"
 )
 write_environment() {
@@ -518,7 +518,7 @@ systemctl is-active --quiet "$service-update.path"
 echo 'An actual page import restarts execution once and the subsequent page deployment keeps the imported generation'
 # Exercise the installed reader under its real UID boundary before the page uses the same source.
 setfacl -m u:nobody:--x "$fixture"
-chown nobody:"$(id -gn nobody)" "$fixture/workbench" "$fixture/workbench/ondo-mm"
+chown nobody:"$(id -gn nobody)" "$fixture/workbench" "$fixture/workbench/modules" "$fixture/workbench/modules/monitor"
 printf 'sample' >"$fixture/workbench/owned.txt"
 chown nobody:"$(id -gn nobody)" "$fixture/workbench/owned.txt"
 chmod 600 "$fixture/workbench/owned.txt"
@@ -557,7 +557,7 @@ page_import() {
   echo "Timed out waiting for the $action reply" >&2
   return 1
 }
-page_import '{"action":"import","ondo":true}' import
+page_import '{"action":"import","monitor":true}' import
 [[ $(pid "$service") != "$executor_pid" && $(pid "$control") == "$control_pid" ]]
 executor_pid=$(pid "$service")
 

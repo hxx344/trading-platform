@@ -96,15 +96,12 @@ import { optionsModule } from '../options/module.ts';
 import { OPTIONS_IV_HTTP_CONTRACT } from '../options/iv-http.ts';
 import { optionsIvModule } from '../options/iv-module.ts';
 import { crossexModule } from '../crossex/module.ts';
-import { ondoModule } from '../ondo/module.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
 import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor } from './options.ts';
 import { createOptionsIvService, type OptionsIvServiceOptions } from './options-iv.ts';
 import { optionsSummary } from './options-config.ts';
 import { createCrossexSupervisor, crossexSwitchBlockers, type CrossexOptions, type CrossexSupervisor } from './crossex.ts';
 import { crossexSummary } from './crossex-config.ts';
-import { createOndoModule, type OndoModule } from './ondo.ts';
-import { ondoSummary } from './ondo-config.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createReadTokens } from '../read-token.ts';
 import { createSummary, type Summary, type SummaryInput, type SummaryModule } from './summary.ts';
@@ -415,8 +412,6 @@ export interface StartOptions {
   dailyReportAiRunner?: AiRunner;
   /** Tests stand in for Gate and the CrossEx public readers and shorten the start check (only with config.crossex). */
   crossexOptions?: CrossexOptions;
-  /** Tests stand in for the Ondo venue (only with config.ondo). */
-  ondoOptions?: Parameters<typeof createOndoModule>[3];
   /** Tests stand in for GitHub's latest-release answer (docs/update.md). */
   updateFetch?: UpdateFetch;
   /** Tests stand in for the second server's heartbeat receiver and shorten the cadence (only with config.watch). */
@@ -465,7 +460,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, crossexOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -509,11 +504,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   // rest of the service runs (crossex.ts createCrossexSupervisor). Its runtime closes asynchronously, once.
   let crossex: CrossexSupervisor | undefined;
   const stopCrossex = (): Promise<void> => crossex ? crossex.stop() : Promise.resolve();
-  // Ondo starts nothing on the venue by itself: a live session only starts from the page (docs/ondo.md §4).
-  let ondo: OndoModule | undefined;
   const releaseOil = () => {
     oil?.locks.release();
-    return Promise.allSettled([stopOptions(), stopCrossex(), ondo?.close()]);
+    return Promise.allSettled([stopOptions(), stopCrossex()]);
   };
   try {
     crossex = config.crossex ? createCrossexSupervisor(config.crossex, secrets.gate, dir, {
@@ -710,7 +703,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   // modules this service runs; they are read on each request, once the modules below exist.
   const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'aster', 'aster-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
-    ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(ondo ? ['ondo' as const] : []), ...(dex ? ['dex' as const] : [])]);
+    ...(options ? ['options' as const] : []), ...(crossex ? ['crossex' as const] : []), ...(dex ? ['dex' as const] : [])]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
     onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });
   let notifier: Notifier;
@@ -725,11 +718,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...(oil ? { job: (id: string) => executor.jobView(id) } : {}),
     });
   } catch (error) { alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
-  try {
-    ondo = config.ondo ? await createOndoModule(config.ondo, secrets.ondo, dir, {
-      notifyRisk: (key, text) => notifier.notifyOnce(key, text, 'ondo-risk'), ...ondoOptions, marketClient,
-    }) : undefined;
-  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); locks.release(); releaseOil(); throw error; }
   const streams = createStreamStatus(streamed);
   // The scheduled summary card: the workbench's 定时 robot when imported, else the alert robot.
   const names = new Map(config.pairs.map(pair => [pair.id, { long: pair.long, short: pair.short }]));
@@ -1109,7 +1097,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         running: () => Boolean(crossex!.runtime()),
         state: () => crossex!.views.state(false, false, false),
       } : null,
-      ondo: ondo ? { state: () => ondo.views.state() } : null,
       asterWick: { state: () => asterWick.views.state() },
       dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
       mev: { state: () => mev.views.state() },
@@ -1217,9 +1204,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       }, crossexModule(crossex && {
         views: crossex.views, loop: crossex.loop, abort: crossex.abort, busy: () => crossexSwitchBlockers(crossex),
       }, moduleNotifier, moduleLog)),
-      ondo: declareExecutorModule('executor', {
-        http: 'ondo', configKey: 'ondo', switchKey: 'ondo', shell: 'ondo', run: when(config.ondo), busy: when(config.ondo),
-      }, ondoModule(ondo && { views: ondo.views, loop: ondo.loop, switchBlockers: ondo.switchBlockers })),
       news: declareExecutorModule('executor', {
         http: 'news', configKey: 'news', switchKey: 'news', shell: 'news',
         run: newsLifecycle, beginStop: newsLifecycle,
@@ -1261,7 +1245,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
       ...independentTradeRequestReaders({ unwind: asterUnwind.views, asterWick: asterWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, crossex: crossex?.views,
-        ondo: ondo?.views, mev: mev.views }),
+        mev: mev.views }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1412,7 +1396,7 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${crossexSummary(config.crossex)}${ondoSummary(config.ondo, secrets.ondo)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    process.stdout.write(`配置有效：${config.pairs.length} 个配对（${config.pairs.map(pair => pair.id).join('、') || '尚未导入'}），${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${crossexSummary(config.crossex)}${asterWickSummary(config.asterWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;
   }

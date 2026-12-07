@@ -380,9 +380,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/options/rfq', scope: 'portfolio', query: [] },
   // history=0 only leaves the recent trades and the account book out of the answer; funding would ask the exchange and stays out.
   { path: '/api/crossex/state', scope: 'portfolio', query: ['opportunities', 'history'] },
-  { path: '/api/ondo/state', scope: 'portfolio', query: [] },
-  // Pure in-memory reward statistics (src/ondo/rewards.ts); rewards/book asks the exchange and stays out.
-  { path: '/api/ondo/rewards', scope: 'portfolio', query: ['window'] },
   { path: '/api/update', scope: 'system', query: [] },
   // docs/mcp.md 8.3: Var/Lighter (public market data and the strategy state, local database only), the server's own load,
   // the monitors' quote snapshots and the EQN feed. None asks an exchange; Var/Lighter's POSTs (backtest included) stay out.

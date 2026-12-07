@@ -8,7 +8,7 @@ const displayGets = [
   /^\/api\/monitor\/(?:oil|hynix)\/(?:funding|exchanges\/[a-z]{1,20}(?:\/funding-history)?)$/,
   /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper|opportunities(?:-v2)?)$/,
   /^\/api\/asset\/(?:positions|fills|state|ledger|period|history|daily-changes|withdrawals|cash-flows)$/,
-  /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|ondo\/rewards|crossex\/instruments|logs(?:\/problems)?)$/,
+  /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|crossex\/instruments|logs(?:\/problems)?)$/,
   /^\/api\/transfer-pairs\/[\w-]{1,64}\/(?:history|balances)$/,
   /^\/api\/adl\/pairs\/[\w-]{1,64}\/incidents$/,
   // The page reads these every 2 and 5 seconds, and between two reads the lists mostly stay as they were.

@@ -39,7 +39,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['pairs', 'fundingbook'], '资金费组合在配对组之后');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'feishu-alerts', 'settings']);
-  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'ondo', 'varlighter', 'aster-wick'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，Ondo 之后是 DEX 价差与 Aster 接针');
+  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'varlighter', 'aster-wick'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，随后是 DEX 价差与 Aster 接针');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'system']);
   // A service with only the ASTER pairs (no oil, options, monitor, asset or CrossEx configured).
   const bare = workspaceGroups(new Set<NavEntry>(['pairs', 'status', 'logs', 'settings']));

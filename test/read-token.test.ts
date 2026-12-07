@@ -17,10 +17,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { createRedactor, identifierField } from '../src/read-redact.ts';
-import { createOndoModule } from '../src/service/ondo.ts';
 import type { UpdateView } from '../src/service/update-types.ts';
-import { ONDO_MM_DEFAULTS } from '../src/vendor/ondo/mm.mjs';
-import type { OndoClient } from '../src/vendor/ondo/client.mjs';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { openTickStore, TICK_SEQ } from '../src/varlighter/tick-store.ts';
 import { bindAccounts, createHarness } from './harness.ts';
@@ -114,7 +111,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     // Every /api path literal the routes know, and the dynamic ones by example: each is either on the list or refused.
     const sources = [
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
-      ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'ondo', 'options'].map(module => `../src/${module}/module-http.ts`),
+      ...['aster', 'crossex', 'goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
       ...['apyx', 'asset', 'aster-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
@@ -125,7 +122,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',
       '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
       '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/crossex/instruments', '/api/crossex/market',
-      '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/ondo/rewards', '/api/ondo/rewards/book', '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
+      '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
       '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
       '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account', '/api/native-spread/aster-account', '/api/native-spread/bitget-account', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
@@ -202,7 +199,6 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/aster/unwind/state?pairId=xau', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/transfer-pairs/xau/balances?range=24h', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/native-spread/details', 'http://x')), false);
-    assert.equal(readTokenAllows(new URL('/api/ondo/rewards/book?market=AAPL', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/stream', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/fx', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/chain-arb', 'http://x')), false);
@@ -479,24 +475,15 @@ const UPDATE: UpdateView = {
   job: { id: 'job-1', version: '0.69.1', from: '0.69.0', startedAt: 3, at: 4, phase: 'running', step: 'install', message: '正在安装 /home/svc-trader', output: ['/home/svc-trader/trading-platform/data 已备份'] },
 };
 
-test('只读令牌：执行器状态、划转、ADL 与 Ondo 用真实视图读取，应答里没有会话应答中的任何标识原值，读取不调用交易所客户端；在线更新只给投影', async () => {
+test('只读令牌：执行器状态、划转、ADL 用真实视图读取，应答里没有会话应答中的任何标识原值；在线更新只给投影', async () => {
   clock.now = Date.UTC(2026, 10, 19);
-  const dataDir = mkdtempSync(join(tmpdir(), 'tp-read-token-ondo-'));
-  const clientCalls: string[] = [];
-  const client = {
-    async markets() { clientCalls.push('markets'); return new Map([['NVDA-USD.P', { tick: '0.01', step: '0.01', trading: true, makerFee: null }]]); },
-    async depth(name: string) { clientCalls.push(`depth ${name}`); return { market: name, time: Date.now(), bids: [['100.00', '3']], asks: [['100.02', '4']] }; },
-    close() {},
-  } as unknown as OndoClient;
-  const ondo = await createOndoModule({ initial: { ...structuredClone(ONDO_MM_DEFAULTS), mode: 'observe', markets: ['NVDA-USD.P'], orderUsd: '250', maxPositionUsd: '250' } as never }, undefined, dataDir, { log: () => {}, rewardsClient: () => client, mmIntervalMs: 0 });
-  const s = await start({ extra: { ondo: ondo.views, update: { status: () => structuredClone(UPDATE), check: async () => ({}), apply: () => ({}) } } });
+  const s = await start({ extra: { update: { status: () => structuredClone(UPDATE), check: async () => ({}), apply: () => ({}) } } });
   const realFetch = globalThis.fetch;
   try {
     const token = await s.generate();
-    const before = clientCalls.length;
     // The executor's own state (accounts, jobs, transfers, ADL) and the modules wired here, through the real views.
     const checked = new Set<string>();
-    for (const path of ['/api/state', '/api/status', '/api/logs', '/api/oil/state', '/api/ondo/state', '/api/transfer-pairs/xau/history', '/api/adl/pairs/xau/incidents']) {
+    for (const path of ['/api/state', '/api/status', '/api/logs', '/api/oil/state', '/api/transfer-pairs/xau/history', '/api/adl/pairs/xau/incidents']) {
       const session = await realFetch(s.base + path, { headers: { cookie: s.cookie } });
       const masked = await s.read(token, path);
       assert.equal(masked.status, session.status, path);
@@ -504,7 +491,6 @@ test('只读令牌：执行器状态、划转、ADL 与 Ondo 用真实视图读�
       if (session.headers.get('content-type')?.includes('json')) for (const original of originals(JSON.parse(plain))) { checked.add(`${path} ${original}`); assert.ok(!text.includes(original), `${path} 含原值 ${original}`); }
       assert.doesNotMatch(text, HEX_RUN, path);
     }
-    assert.deepEqual(clientCalls.slice(before), [], '令牌读取 Ondo 状态不调用交易所客户端');
     assert.ok([...checked].some(item => item.startsWith('/api/state ')), `执行器状态里的账户标识也核对过：${[...checked].join('；')}`);
     // The update status: versions, state and times only; no install output, message, notes or links.
     const update = await (await s.read(token, '/api/update')).json() as Record<string, unknown>;
@@ -515,7 +501,7 @@ test('只读令牌：执行器状态、划转、ADL 与 Ondo 用真实视图读�
     });
     assert.match(await (await realFetch(`${s.base}/api/update`, { headers: { cookie: s.cookie } })).text(), /svc-trader/, '会话仍看到完整内容');
   } finally {
-    await s.close(); await ondo.close(); rmSync(dataDir, { recursive: true, force: true });
+    await s.close();
   }
 });
 

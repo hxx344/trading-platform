@@ -932,21 +932,20 @@ export const TOOLS: readonly Tool[] = [
     name: 'module_state', scope: ['public', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请关闭 opportunities/history 或改看单轮 roundId',
-    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、crossex（opportunities/history 布尔裁剪）、ondo（state|rewards+window）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
+    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、crossex（opportunities/history 布尔裁剪）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
     inputSchema: schema({
-      module: { type: 'string', enum: ['options', 'crossex', 'ondo', 'native_spread', 'fundingbook', 'mev'] },
-      view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'iv', 'rewards', 'symbols', 'round'] },
+      module: { type: 'string', enum: ['options', 'crossex', 'native_spread', 'fundingbook', 'mev'] },
+      view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] },
       opportunities: { type: 'boolean' },
       history: { type: 'boolean' },
       expiry: { type: 'string', pattern: EXPIRY_PATTERN.source },
       currency: { type: 'string', enum: ['BTC', 'ETH'] },
       ivWindow: { type: 'string', enum: ['7d', '30d', '90d', '365d'] },
-      window: { type: 'integer', minimum: 1, maximum: 1440 },
       roundId: { type: 'integer', minimum: 1, maximum: 1_000_000_000 },
     }, ['module']),
     run: async (args, get, scopes) => {
-      const module = pick(args, 'module', ['options', 'crossex', 'ondo', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
-      const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'iv', 'rewards', 'symbols', 'round'] as const, 'state');
+      const module = pick(args, 'module', ['options', 'crossex', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
+      const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] as const, 'state');
       requireScope(scopes, module === 'options' && view === 'iv' ? 'public' : 'portfolio', `module_state(${module}:${view})`);
       if (args.opportunities !== undefined && (typeof args.opportunities !== 'boolean' || module !== 'crossex')) {
         throw new ToolInputError('opportunities 只适用于 crossex，取 true 或 false');
@@ -962,9 +961,6 @@ export const TOOLS: readonly Tool[] = [
       }
       if (args.ivWindow !== undefined && (module !== 'options' || view !== 'iv')) {
         throw new ToolInputError('ivWindow 只适用于 options 的 view=iv');
-      }
-      if (args.window !== undefined && (module !== 'ondo' || view !== 'rewards')) {
-        throw new ToolInputError('window 只适用于 ondo 的 view=rewards');
       }
       if (args.roundId !== undefined && (module !== 'fundingbook' || view !== 'round')) {
         throw new ToolInputError('roundId 只适用于 fundingbook 的 view=round');
@@ -1020,14 +1016,6 @@ export const TOOLS: readonly Tool[] = [
         if (args.history === false) qs.set('history', '0');
         const query = qs.toString();
         return optional(get, `/api/crossex/state${query ? `?${query}` : ''}`);
-      }
-      if (module === 'ondo') {
-        if (view !== 'state' && view !== 'rewards') throw new ToolInputError('ondo 的 view 须为 state 或 rewards');
-        if (view === 'rewards') {
-          const w = args.window !== undefined ? `?window=${int(args, 'window', 1, 1440, 60)}` : '';
-          return optional(get, `/api/ondo/rewards${w}`);
-        }
-        return optional(get, '/api/ondo/state');
       }
       if (module === 'native_spread') {
         if (view !== 'state' && view !== 'symbols') throw new ToolInputError('native_spread 的 view 须为 state 或 symbols');

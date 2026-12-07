@@ -356,7 +356,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
         },
       }),
     },
-    ondo: { state: () => ({ phase: 'running', live: true, sessionId: 'PRIV-SESS-1', config: { mode: 'mm' }, halt: null, incident: { at: NOW, market: 'NVDA', reason: '专用账户出现其他永续挂单' }, lastError: null, totals: { fills: 3 }, markets: [{}], leftPositions: [] }) },
     asterWick: { state: () => ({ setup: { stage: 'none', error: null } }) },
     dexForward: async req => {
       if (req.path === 'state') return { status: 200, body: { rows: [{ key: 'k1', symbol: 'NVDA', enabled: true, mid: 12.5, gate: { blocker: '保证金不足', attention: true, reached: true, deviation: 18, expectedNetBps: 7 }, position: null }], orphans: [], trading: { on: true, pairs: ['k1'], open: 1, openNotionalUsd: 2000, todayNetUsd: 42 } } };
@@ -486,10 +485,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   assert.equal(optProj.bybit.state.reconciliation.pendingOrders, 1);
   assert.equal(optProj.bybit.performance.groupCount, 1);
   assert.equal(optProj.deribitIv.btc.overview.dvol, 42.1);
-
-  const ondoProj = collected.payload.strategies.ondo as { incident: { market: string; reason: string } };
-  assert.equal(ondoProj.incident.market, 'NVDA');
-  assert.ok(ondoProj.incident.reason.includes('其他永续挂单'));
 
   const dexProj = collected.payload.strategies.dex as {
     state: { activeRows: { gate: { attention: boolean; blocker: string } }[] };

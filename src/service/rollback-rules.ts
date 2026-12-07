@@ -884,15 +884,15 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     steps: ['按 Ondo 文档在页面停止会话并确认撤单完成'],
     unknownHint: '在 Ondo 页查看会话状态',
     when: moduleState('ondo', '挂单会话'),
-    sources: [src('docs/frontend.md', '回退前按 [ondo.md](ondo.md) 的要求停止会话')],
+    sources: [src('docs/reviews/2026-11-18-ondo-observe-apr-latency.md', '回退版本为 v0.62.1')],
   },
-  { id: 'ondo-ws', before: 'v0.61.0', verdict: 'compatible', title: 'Ondo 盘口改回 REST', detail: '不用改配置；平均值与波动重新累积', steps: [], sources: [readme('v0.61.0'), src('docs/ondo.md', '5 奖励市场采集')] },
+  { id: 'ondo-ws', before: 'v0.61.0', verdict: 'compatible', title: 'Ondo 盘口改回 REST', detail: '不用改配置；平均值与波动重新累积', steps: [], sources: [readme('v0.61.0')] },
   {
     id: 'ondo-config', before: 'v0.60.0', verdict: 'blocking', title: 'Ondo 配置',
     detail: '旧版本不认识 ondo，配置检查失败、整个服务不启动',
     steps: ['在页面停止实盘挂单并确认撤单完成', '从 config.json 与密钥文件删掉 ondo'],
     when: facts => anyKey(facts, [['ondo']], ['ondo']),
-    sources: [readme('v0.60.0'), src('docs/ondo.md', '9 回退')],
+    sources: [readme('v0.60.0')],
   },
   { id: 'oil-ws', before: 'v0.59.0', verdict: 'compatible', title: '原油、海力士盘口改回交易所读取', detail: '不用改配置', steps: [], sources: [readme('v0.59.0'), src('docs/oil.md', '12.4 回滚')] },
   {

@@ -4,11 +4,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'crossex' | 'ondo' | 'dex' | 'mev';
+export type AlertGroup = 'system' | 'aster' | 'aster-wick' | 'apyx' | 'trading' | 'options' | 'crossex' | 'dex' | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
   system: '系统与服务', aster: 'ASTER 配对', 'aster-wick': 'Aster 接针', apyx: 'Apyx 脱锚执行', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
-  crossex: 'CrossEx', ondo: 'Ondo 挂单奖励', dex: 'DEX 价差', mev: 'MEV 套利',
+  crossex: 'CrossEx', dex: 'DEX 价差', mev: 'MEV 套利',
 };
 
 interface CategoryDef {
@@ -48,7 +48,6 @@ export const ALERT_CATEGORIES = [
   { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，AI 提案建议与凭据恢复，重试后已启动', critical: false },
   { id: 'crossex-fault', group: 'crossex', name: 'CrossEx 异常', detail: '订单结果未知、需人工处理、账户读取失败、执行锁失效、恢复后待核对订单与恢复失败、未启动', critical: true },
   { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 进度', detail: '执行已确认、已结束，重试后已启动', critical: false },
-  { id: 'ondo-risk', group: 'ondo', name: 'Ondo 风险提醒', detail: '撤单未获确认、会话停止等挂单引擎的风险提醒', critical: true },
   { id: 'dex-live', group: 'dex', name: 'DEX 价差实盘与测速', detail: '实盘已停止、持仓需人工处理、对冲单或平仓单未发出、当日亏损上限、测速单待核对或意外成交，以及 DEX 价差服务上次异常退出', critical: true },
   { id: 'mev-fault', group: 'mev', name: 'MEV 停止实盘与失联', detail: 'MEV 套利已停止实盘（风控触发、主控断连或页面停止）及远端节点失联', critical: true },
   { id: 'mev-info', group: 'mev', name: 'MEV 运行信息', detail: '开始实盘、日汇总、执行合约部署、热钱包录入与移除及远端节点恢复', critical: false },

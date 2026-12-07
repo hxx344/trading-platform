@@ -556,7 +556,7 @@ test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持�
   for (const page of ['AssetPositions', 'ApyxPage', 'StatusPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage']) {
     assert.match(app, new RegExp(`memo\\(m\\.${page}\\)`), `App.tsx 须用 memo 包裹 ${page}`);
   }
-  for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'OndoPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
+  for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
     assert.doesNotMatch(app, new RegExp(`memo\\([^)]*${desk}`), `交易台/实时页 ${desk} 严禁裸加 memo`);
   }
   const ap = readFileSync(join(srcDir, 'AssetPositions.tsx'), 'utf8');
@@ -567,9 +567,6 @@ test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持�
   const nd = readFileSync(join(srcDir, 'NativeSpreadDetails.tsx'), 'utf8');
   assert.equal(/\bretain\b/.test(nd), false, '双边盘口详情严禁启用 retain');
   assert.match(nd, /export const NativeSpreadDetails = memo\(/);
-  const ondo = readFileSync(join(srcDir, 'ondo/OndoPage.tsx'), 'utf8');
-  assert.equal(/\bretain\b/.test(ondo), false, 'Ondo 挂单状态严禁启用 retain');
-  assert.match(ondo, /memo\(OndoRewards\)/);
   const iv = readFileSync(join(srcDir, 'OptionsIv.tsx'), 'utf8');
   assert.match(iv, /useLiveResource<IvAlertsView>\(IV_ALERTS_PATH,\s*\{[^}]*\}\)/);
   assert.doesNotMatch(iv, /IV_ALERTS_PATH[^}]*retain/);

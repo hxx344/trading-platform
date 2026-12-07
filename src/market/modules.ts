@@ -21,11 +21,10 @@ const marketModules = {
   monitor: feedGroup,
   news: feedGroup,
   varScreener: feedGroup,
-  ondo: feedGroup,
   crossex: feedGroup,
 } as const satisfies Record<string, OwnedCapabilityDeclaration<keyof MarketOperations>>;
 
-/** Static IPC groups. Ranking shares the monitor feed, and both venue groups share one adapter. */
+/** Static IPC groups. Ranking shares the monitor feed. */
 export function createMarketModules(
   directory: string | undefined,
   observers: { news?: NewsOptions; varScreener?: VarScreenerOptions } = {},
@@ -41,7 +40,6 @@ export function createMarketModules(
   const varScreener = bindMarketOperations('varScreener', marketModules.varScreener,
     createVarScreenerOperations(directory, { externalFunding: () => screenerFunding, ...observers.varScreener }));
   const venues = createVenueFeeds();
-  const ondo = bindMarketOperations('ondo', marketModules.ondo, venues);
   const crossex = bindMarketOperations('crossex', marketModules.crossex, venues);
-  return { books, options, deribitIv, fundingRanking, monitor, news, varScreener, ondo, crossex };
+  return { books, options, deribitIv, fundingRanking, monitor, news, varScreener, crossex };
 }

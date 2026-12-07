@@ -19,7 +19,7 @@ export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
   // DEX fills and pending probes can contain a 16-byte client order reference and an account fingerprint.
   'cloid', 'accounthash',
-  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, Ondo `hint`), monitor login, RPC host, URLs.
+  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, `hint`), monitor login, RPC host, URLs.
   'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'url',
 ]);
 

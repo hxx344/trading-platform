@@ -12,7 +12,6 @@ import { registerModuleHttp, type RegisteredModuleHttp } from '../src/module-rou
 import { monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
 import { nativeSpreadHttp, type NativeSpreadHttpViews } from '../src/native-spread/module-http.ts';
 import { oilHttp, type OilHttpViews } from '../src/oil/module-http.ts';
-import { ondoHttp, type OndoHttpViews } from '../src/ondo/module-http.ts';
 import { optionsHttp, type OptionsHttpViews } from '../src/options/module-http.ts';
 import { asterPageState } from '../src/service/aster-page.ts';
 import { monitorScopes } from '../src/shell-view.ts';
@@ -29,7 +28,6 @@ export interface ServiceViews extends ExecutorViews {
   options?: OptionsHttpViews;
   asset?: AssetHttpViews;
   crossex?: CrossexHttpViews;
-  ondo?: OndoHttpViews;
   varlighter?: Parameters<typeof dexHttp>[0];
   mev?: Parameters<typeof mevHttp>[0];
   fundingbook?: Parameters<typeof fundingBookHttp>[0];
@@ -44,7 +42,7 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
   const additional = moduleHttp ?? views?.moduleHttp;
   const fixtures = registerModuleHttp([
     oilHttp(views?.oil), hynixHttp(views?.hynix), goldoilHttp(views?.goldoil), nativeSpreadHttp(executor, views?.nativeSpread),
-    optionsHttp(views?.options), crossexHttp(views?.crossex), ondoHttp(views?.ondo),
+    optionsHttp(views?.options), crossexHttp(views?.crossex),
     asterLedgerHttp(executor, views?.balanceHistory), asterUnwindHttp(views?.asterUnwind),
     monitorHttp(views?.monitor), assetHttp(views?.asset), dexHttp(views?.varlighter),
     mevHttp(views?.mev), fundingBookHttp(views?.fundingbook),
@@ -60,7 +58,7 @@ export function createExecutorServer({ executor, views, moduleHttp, shell, ...op
         ...(executor.nativeConfigured() ? { nativeSpread: true } : {}),
         ...(additional?.enabled('varScreener') ? { varScreener: true } : {}),
         oil: !!views?.oil, options: !!views?.options, asset: !!views?.asset,
-        crossex: !!views?.crossex, ondo: !!views?.ondo, news: additional?.enabled('news') ?? false,
+        crossex: !!views?.crossex, news: additional?.enabled('news') ?? false,
         varlighter: !!views?.varlighter, mev: !!views?.mev, fundingbook: !!views?.fundingbook,
       },
       monitor: monitorScopes(views?.monitor?.state()),

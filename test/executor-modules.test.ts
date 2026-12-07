@@ -297,7 +297,7 @@ test('排行由已配置的合约价差监控挂载', { timeout: 25_000 }, async
           assert.equal(shell.monitor, null);
           for (const [path, status] of [
             ['/api/asset/state', 404], ['/api/varlighter/state', 404], ['/api/oil/state', 404],
-            ['/api/hynix/state', 404], ['/api/goldoil/state', 404], ['/api/ondo/state', 404],
+            ['/api/hynix/state', 404], ['/api/goldoil/state', 404],
             ['/api/news', 404], ['/api/var-screener', 404],
             ['/api/fundingbook/state', 200], ['/api/mev/state', 200], ['/api/native-spread/state', 200],
           ] as const) assert.equal((await page(path)).status, status, path);
@@ -433,26 +433,12 @@ test('生产装配：DEX 原路径只读令牌脱敏，ASTER 会话原号重放�
   assert.ok(state.positions);
 });
 
-test('生产装配：资产和 Ondo 只取得页面与循环能力，原会话路由和停机可用', { timeout: 15_000 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-asset-ondo-projection-'));
+test('生产装配：资产只取得页面与循环能力，原会话路由和停机可用', { timeout: 15_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-asset-projection-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const startService = await loadService('asset-ondo-projection');
-  const options = serviceOptions(dir, { asset: {}, ondo: {} });
-  const run = await startService({
-    ...options,
-    ondoOptions: {
-      fetchImpl: options.fetchImpl, mmIntervalMs: 0,
-      rewardsClient: () => ({
-        cooldownUntil: () => 0, markets: async () => new Map(),
-        async depth() { throw new Error('测试无奖励市场盘口'); },
-        close() {},
-      }),
-      rewardsStream: () => ({
-        start() {}, close() {},
-        status: () => ({ connected: false, publicReady: false, privateReady: false, lastFrameAt: null, error: null }),
-      }),
-    },
-  });
+  const startService = await loadService('asset-projection');
+  const options = serviceOptions(dir, { asset: {} });
+  const run = await startService(options);
   try {
     const { link, cookie } = await serviceLogin(dir);
     const get = (path: string) => fetch(new URL(path, link), { headers: { cookie } });
@@ -468,9 +454,6 @@ test('生产装配：资产和 Ondo 只取得页面与循环能力，原会话�
     });
     assert.equal(notConfigured.status, 400);
     assert.equal((await notConfigured.json() as { code: string }).code, 'refresh_not_configured');
-    const ondo = await get('/api/ondo/state');
-    assert.equal(ondo.status, 200);
-    assert.equal((await ondo.json() as { credentials: { configured: boolean } }).credentials.configured, false);
   } finally { await run.shutdown(); await run.done; }
 });
 
@@ -622,7 +605,7 @@ async function serviceLogin(dir: string) {
 const SUMMARY_CLOSE_FAILURE = '摘要关闭替身报错';
 
 /** Run the actual service entry with test-only substitutes for its direct dependencies. */
-async function loadService(scenario?: 'registration-failure' | 'observer-binding-failure' | 'asset-ondo-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
+async function loadService(scenario?: 'registration-failure' | 'observer-binding-failure' | 'asset-projection'): Promise<typeof import('../src/service/main.ts')['startService']> {
   const entry = new URL('../src/service/main.ts', import.meta.url);
   if (scenario) entry.searchParams.set('test', scenario);
   const substitutes = new Map<string, string>();
@@ -733,8 +716,8 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
       '}; }',
     ].join('\n'));
   }
-  if (scenario === 'asset-ondo-projection') {
-    const asset = new URL('../asset/module.ts', entry).href, ondo = new URL('../ondo/module.ts', entry).href;
+  if (scenario === 'asset-projection') {
+    const asset = new URL('../asset/module.ts', entry).href;
     substitutes.set('../asset/module.ts', `import assert from 'node:assert/strict';
       import { assetModule as mount } from ${JSON.stringify(asset)};
       export function assetModule(views) {
@@ -745,12 +728,6 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
         ]);
         assert.deepEqual(Object.keys(views.variationalSession).sort(), ['refreshNow', 'remove', 'update', 'view']);
         return mount(views);
-      }`);
-    substitutes.set('../ondo/module.ts', `import assert from 'node:assert/strict';
-      import { ondoModule as mount } from ${JSON.stringify(ondo)};
-      export function ondoModule(runtime) {
-        assert.deepEqual(Object.keys(runtime).sort(), ['loop', 'switchBlockers', 'views']);
-        return mount(runtime);
       }`);
   }
   const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
@@ -958,7 +935,7 @@ test('生产回执：control 经执行器到 DEX，独立域按原登录会话�
   }
   assert.equal(reads.length, calls, '只读令牌和未登录请求不会抵达 DEX');
 
-  for (const [domain, operation] of [['options', 'task-start'], ['crossex', 'confirm'], ['ondo', 'start'], ['mev', 'deploy']] as const) {
+  for (const [domain, operation] of [['options', 'task-start'], ['crossex', 'confirm'], ['mev', 'deploy']] as const) {
     const id = randomUUID();
     const noop = await get(statusPath(domain, operation, id));
     const state = domain === 'mev' ? 'unknown' : 'unavailable';

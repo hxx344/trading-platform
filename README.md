@@ -70,7 +70,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
     - 「配对组」（配对开关、两侧余额与走势、持仓、ADL 处理、划转与 ADL 历史、结算依据）
     - 「运行状态」（后台循环、数据库、请求权重、推送连接、飞书发件箱与定时摘要；开了副服务器巡检心跳时多一栏送达情况）
     - 「日志」（服务日志，与 `journalctl -u trading-platform` 相同，可只看告警与问题；数据目录 `logs.sqlite` 保留 14 天、最多 5 万行，删掉只丢页面上的日志）
-    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、划转与 ADL、执行任务、海力士调平、期权、CrossEx、Ondo、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
+    - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、划转与 ADL、执行任务、海力士调平、期权、CrossEx、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
     - 「设置」（每个配对的划转参数与 ADL 设置、从工作台导入）
     - 配置了原油执行账户时还多一个「海力士」页（SK 海力士 ADR 与正股的溢价与盘口、持仓、下单预览与实盘确认、任务；同所两腿名义平衡：净敞口读数、可在页面修改的调平线 / 硬上限 / 最小差额、飞书告警与一键单腿调平，阈值存在数据目录的 `hynix.sqlite`；与原油共用执行账户和执行器，见 [docs/hynix.md](docs/hynix.md)）
     - 配置了原油执行账户时多一个「原油」页（价差与盘口、持仓、下单预览与实盘确认、任务与人工处理、自动开平仓，以及原油总盈亏：每分钟记录持仓浮盈亏、每 5 分钟同步资金费 / 平仓盈亏 / 手续费账单，存在数据目录的 `oil-pnl.sqlite`，这个文件打不开时只是不显示盈亏，其余照常）
@@ -118,8 +118,8 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 | v0.72.0 | 从 `config.json` 删掉 `news`（只在写过时） | 旧版本不认识 `news`，配置检查失败；快讯与异动行情不落库，没有数据要处理 | [docs/news.md](docs/news.md) 第 6 节 |
 | v0.67.0 | 用支持独立行情服务的安装器指定旧版 | 回到 v0.66.0 等双进程版本会停用行情单元，由旧执行进程接回采集，沿用原数据目录 | [docs/update.md](docs/update.md) |
 | v0.64.0 | 用 v0.64.0 或更新的安装器指定旧版本 | 安装器停止控制面、释放页面端口并恢复单进程。返回 v0.63.0 可直接沿用配置和业务库 | [docs/update.md](docs/update.md) |
-| v0.61.0 | 不用改配置 | 旧版本的 Ondo 奖励市场盘口改回每分钟向交易所读一次（REST），重启后平均值与波动重新累积 | [docs/ondo.md](docs/ondo.md) 第 5 节 |
-| v0.60.0 | 从 `config.json` 删掉 `ondo`、从 `secrets.json` 删掉 `ondo`；在实盘挂单的先在页面停止并确认撤单完成 | 旧版本不认识 `ondo`，配置检查失败、整个服务不启动；数据目录的 `ondo-mm/` 旧版本不读，留着即可 | [docs/ondo.md](docs/ondo.md) 第 9 节 |
+| v0.61.0 | 不用改配置 | 旧版本的 Ondo 奖励市场盘口改回每分钟向交易所读一次（REST），重启后平均值与波动重新累积 | （Ondo 模块与文档已移除） |
+| v0.60.0 | 从 `config.json` 删掉 `ondo`、从 `secrets.json` 删掉 `ondo`；在实盘挂单的先在页面停止并确认撤单完成 | 旧版本不认识 `ondo`，配置检查失败、整个服务不启动；数据目录的 `ondo-mm/` 旧版本不读，留着即可 | （Ondo 模块与文档已移除） |
 | v0.59.0 | 不用改配置 | 旧版本的原油、海力士盘口与自动开平仓全部向交易所读取（每 3 秒），合约价差页不再有 Binance 的 RWA 合约 | [docs/oil.md](docs/oil.md) 12.4 |
 | v0.58.0 | 先把四腿任务都处理到结束（待人工处理的先人工确认），再回退 | 旧版本把一组四腿当作两个独立的同所两腿任务：页面不成组，不再联动停止，停止只作用于被点的那个任务，不发四腿成交不等告警；未消费的四腿预览在旧版本确认时报错、不下单。每所剩下的持仓是同所两腿，旧版本可照常平仓 | [docs/oil.md](docs/oil.md) 11.5 |
 | v0.57.0 | 不用改配置 | 旧版本的关联交易在原油、海力士图表下方，Anthropic 没有关联交易 | [docs/monitor.md](docs/monitor.md)《M14》的「详情页右侧栏」 |

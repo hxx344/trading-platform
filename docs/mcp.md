@@ -80,14 +80,14 @@
 | `/api/oil/state`、`/api/hynix/state`、`/api/goldoil/state`、`/api/oil/pnl`、`/api/oil/rules` | 原油、海力士与金油的任务，原油的盈亏与自动规则 |
 | `/api/monitor/state`、`/api/monitor/<oil\|goldoil\|hynix>/alerts` | 行情监控状态与告警记录 |
 | `/api/options/state`、`/api/options/performance` | 期权状态与收益 |
-| `/api/crossex/state`、`/api/ondo/state` | CrossEx、Ondo 状态（CrossEx 只放行 `opportunities` 与 `history` 参数，`history=0` 时应答不带成交与流水；`funding` 会请求交易所，不放行） |
+| `/api/crossex/state` | CrossEx 状态（只放行 `opportunities` 与 `history` 参数，`history=0` 时应答不带成交与流水；`funding` 会请求交易所，不放行） |
 | `/api/update` | 在线更新状态（只读，不含 `check`、`apply`） |
 
 v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控报价与 EQN 快讯，见第 8.3 节。
 
 本期排除：
 
-- 会请求交易所的读取：`/api/monitor/<市场>/exchanges/*`、CrossEx 的 `instruments`、`market`、`bootstrap`，Ondo 的 `rewards/book`，期权的 `preview`（注：`/api/transfer-pairs/<id>/balances`、Ondo `rewards`、期权 `market`/`rfq` 经核实为纯本地库/内存读取，已于第 10 节开放）。
+- 会请求交易所的读取：`/api/monitor/<市场>/exchanges/*`、CrossEx 的 `instruments`、`market`、`bootstrap`，期权的 `preview`（注：`/api/transfer-pairs/<id>/balances`、期权 `market`/`rfq` 经核实为纯本地库/内存读取，已于第 10 节开放）。
 - SSE：`/api/monitor/perpetual/stream`。
 - 资产账本 `/api/asset/*`：初版不开放；v0.178.0 起按用户确认的「方案 A」仅开放实时持仓 `GET /api/asset/positions`（`portfolio` 范围，经白名单脱敏投影并受 TTL/并发/只读权限约束），其余 `/api/asset/*`（净值、流水、出金、历史、成交、连接等）继续 403，见第 9 节。
 - Var/Lighter 的 POST（含服务器上的回测）：回测在客户端机器上跑（第 8.3 节）。
@@ -130,7 +130,7 @@ v0.83.0 增补 Var/Lighter 的读取与样本导出、`/api/host`、行情监控
   | `aster_pair` | 指定配对的划转记录与 ADL 事件 |
   | `oil_hynix` | 原油、海力士与金油的状态，原油的盈亏与规则 |
   | `monitor` | 行情监控状态与告警记录 |
-  | `module_state` | options、crossex、ondo 三者之一的状态 |
+  | `module_state` | options、crossex、native_spread、fundingbook、mev 之一的状态 |
   | `update_status` | 在线更新状态 |
 
 - **参数**：每个工具只接受表中列出的参数，多余参数报错。`logs` 的 `limit` 为 1–200（默认 50），`before` 为数字游标；`aster_pair` 的 `pairId` 只能是字母数字、`_`、`-`；`oil_hynix` 的 `range`、`page` 只配合 `view=pnl`；`module_state` 的 `view=performance` 只对 options 有效，CrossEx 默认不带机会列表（`opportunities=0`）。

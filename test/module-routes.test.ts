@@ -92,7 +92,7 @@ test('模块路由：精确入口、原始参数、最长前缀和注册冲突',
     first: declareExecutorModule('executor', { ...options, configKey: 'oil' }, { ...options, configKey: 'oil' }),
   }), /模块配置和开关键不一致/);
   assert.throws(() => assembleExecutorModules({
-    options: declareExecutorModule('executor', { ...options, configKey: 'ondo', busy: 'required' }, { ...options, configKey: 'ondo', busy: () => [] }),
+    options: declareExecutorModule('executor', { ...options, configKey: 'oil', busy: 'required' }, { ...options, configKey: 'oil', busy: () => [] }),
   }), /模块配置和开关键不一致：options/);
 });
 
@@ -140,7 +140,7 @@ test('模块 HTTP：PUT 仍经过会话与请求标记，读令牌只有白名�
     assert.deepEqual(await shared.json(), { code: 'venue', message: '交易所无效' });
 
     const shell = await (await fetch(base + '/api/shell', { headers: { cookie } })).json() as { modules: unknown; monitor: unknown };
-    assert.deepEqual(shell.modules, { oil: false, options: false, asset: false, crossex: false, ondo: false, news: true, varlighter: false, mev: false, fundingbook: false, asterWick: false });
+    assert.deepEqual(shell.modules, { oil: false, options: false, asset: false, crossex: false, news: true, varlighter: false, mev: false, fundingbook: false, asterWick: false });
     assert.deepEqual(shell.monitor, { perpetual: { enabled: false, revision: 4 } });
 
     const first = await fetch(base + '/api/var-screener', { headers: { cookie, 'x-pa-read-cache': '1' } });

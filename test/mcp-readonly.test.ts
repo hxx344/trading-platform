@@ -295,7 +295,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
     const get = platformGet({ base: new URL(p.base), token: p.token });
     for (const [name, args, pattern] of [
       ['logs', { limit: 500 }, /limit 须为 1–200/], ['logs', { before: '0x1' }, /before/], ['aster_pair', { pairId: '../asset' }, /pairId/], ['aster_pair', {}, /pairId/],
-      ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'ondo', view: 'performance' }, /performance/],
+      ['oil_hynix', { view: 'pnl', range: '../x' }, /range/], ['oil_hynix', { range: '7d' }, /只适用于 view=pnl/], ['module_state', { module: 'asset' }, /module/], ['module_state', { module: 'crossex', view: 'performance' }, /performance/],
       ['platform_status', { path: '/api/asset/state' }, /不支持的参数：path/],
       ['varlighter', { view: 'symbol' }, /需要 symbol/], ['varlighter', { view: 'samples' }, /需要 symbol/],
       ['varlighter', { symbol: 'rh:AAPL' }, /只适用于 view=symbol/], ['varlighter', { view: 'live', points: 10 }, /只适用于 view=symbol/], ['varlighter', { view: 'symbol', symbol: 'AAPL' }, /需要 symbol/],
@@ -1765,7 +1765,6 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     ['module_state', { module: 'options', view: 'market', expiry: '1798156800000' }],
     ['module_state', { module: 'options', view: 'iv', currency: 'BTC', ivWindow: '90d' }],
     ['module_state', { module: 'crossex', history: false }],
-    ['module_state', { module: 'ondo', view: 'rewards', window: 60 }],
     ['module_state', { module: 'native_spread', view: 'state' }],
     ['module_state', { module: 'native_spread', view: 'symbols' }],
     ['module_state', { module: 'fundingbook', view: 'state' }],

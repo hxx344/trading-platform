@@ -71,7 +71,7 @@ test('原回执 503 时只允许核对当前仍可停的目标后明确再次停
   f.setStatusCode(503);
   let running = true, confirmed = false;
   const confirmations = [];
-  const stop = () => submitDomainTrade('ondo', 'stop', f.send, {
+  const stop = () => submitDomainTrade('options', 'task-stop', f.send, {
     accepts: reply => reply?.phase === 'stopped',
     stop: { target: 'session-1', visible: () => true, current: async () => running,
       confirm: async id => { confirmations.push(id); return confirmed; } },
@@ -90,7 +90,7 @@ test('原回执 503 时只允许核对当前仍可停的目标后明确再次停
   assert.deepEqual(confirmations, [old, old]);
   assert.equal(f.posts.length, 2);
   assert.notEqual(f.posts[1].requestId, old);
-  assert.deepEqual(f.pending('ondo').map(item => item.requestId), [old]);
+  assert.deepEqual(f.pending('options').map(item => item.requestId), [old]);
 });
 
 test('残缺 JSON 只凭匹配域、操作和原号的权威答复确认受理', async t => {

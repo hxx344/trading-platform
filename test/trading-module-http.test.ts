@@ -10,7 +10,6 @@ import { hynixHttp } from '../src/hynix/module-http.ts';
 import type { ModuleHttp } from '../src/module-routes.ts';
 import { nativeSpreadHttp } from '../src/native-spread/module-http.ts';
 import { oilHttp } from '../src/oil/module-http.ts';
-import { ondoHttp } from '../src/ondo/module-http.ts';
 import { optionsHttp, type OptionsHttpViews } from '../src/options/module-http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
@@ -157,7 +156,7 @@ test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退'
     failure: () => assert.fail('路径解码错误沿用独立响应'),
   };
   await withTradingHttp(executor => [
-    asterLedgerHttp(executor, undefined), asterUnwindHttp(undefined), crossexHttp(crossex), oilHttp(undefined), ondoHttp(undefined),
+    asterLedgerHttp(executor, undefined), asterUnwindHttp(undefined), crossexHttp(crossex), oilHttp(undefined),
     goldoilHttp({ market: () => ({ available: true }), state: empty }),
     hynixHttp({ market: empty, state: () => ({ balance: 'original' }), saveBalanceSettings: body => body }),
   ], async (base, cookie) => {
@@ -165,8 +164,6 @@ test('静态交易路由保留 PUT、原请求编号和未配置的前缀回退'
     const paths = [
       ['/api/oil/rules/none', '本服务没有配置原油执行'],
       ['/api/oil/none', '不存在'],
-      ['/api/ondo/invalid', '本服务没有配置 Ondo 模块'],
-      ['/api/ondo', '不存在'],
       ['/api/aster/unwind', '本服务未启用双边拆单平仓'],
       ['/api/ASTER/unwind', '不存在'],
       ['/api/transfer-pairs/a%20b/history', '不存在'],

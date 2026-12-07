@@ -98,11 +98,11 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   assert.equal((await post(importPath, headers, 'x'.repeat(16 * 1024 + 1))).status, 413);
   assert.equal(submissions, 0);
   assert.equal(existsSync(join(legacyDir, 'request.json')), false);
-  const imported = await post(importPath, headers, '{"action":"import","ondo":true}');
+  const imported = await post(importPath, headers, '{"action":"import","monitor":true}');
   assert.equal(imported.status, 200);
   const receipt = await imported.json() as { id: string; at: number };
   const owner = statSync(legacyDir);
-  assert.deepEqual(takeImportRequest(legacyDir, owner), { ...receipt, action: 'import', ondo: true, pairs: [] });
+  assert.deepEqual(takeImportRequest(legacyDir, owner), { ...receipt, action: 'import', monitor: true, pairs: [] });
   const reply = { ...receipt, action: 'import', phase: 'done', message: '已处理' } as const;
   writeImportResult(legacyDir, reply, owner);
   assert.deepEqual(await (await fetch(base + importPath, { headers })).json(), { result: reply });

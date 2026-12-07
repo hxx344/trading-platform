@@ -228,12 +228,14 @@ test('/api/mev：没配时是待启用状态，录入接口校验且不回显私
     assert.equal(((await (await get('/api/shell')).json()) as { modules: { mev: boolean } }).modules.mev, true);
     const answer = await get('/api/mev/state');
     assert.equal(answer.status, 200);
-    const text = await answer.text(), state = JSON.parse(text) as { executor: string; owner: string; operator: string; mode: string; chainId: number; setup: { stage: string; managed: boolean } };
+    const text = await answer.text(), state = JSON.parse(text) as { executor: string; owner: string; operator: string; mode: string; chainId: number; setup: { stage: string; managed: boolean; rpcHost: string }; settings: { builderEndpoints: string[] } };
     assert.deepEqual([state.setup.stage, state.setup.managed], ['ready', true]);
     assert.equal(((await (await post('/api/mev/setup', { privateKey: KEY, owner: OWNER })).json()) as { code: string }).code, 'managed');
     assert.deepEqual([state.executor, state.owner, state.operator, state.mode, state.chainId], [EXECUTOR, OWNER, OPERATOR, 'observe', 1]);
-    assert.ok(!text.includes(KEY.slice(2)) && !text.includes('rpc-key-secret') && !text.includes('https://'), '状态里没有私钥与节点地址原文');
-    assert.equal((JSON.parse(text) as { setup: { rpcHost: string } }).setup.rpcHost, 'base.example.invalid', '节点只给主机名');
+    const withoutBuilders = JSON.stringify({ ...state, settings: { ...state.settings, builderEndpoints: [] } });
+    assert.ok(state.settings.builderEndpoints.every(url => /^https:\/\/[^/?#@]+$/.test(url)), 'Builder 列表均为公开纯源站 HTTPS');
+    assert.ok(!text.includes(KEY.slice(2)) && !text.includes('rpc-key-secret') && !text.includes('https://base.example.invalid') && !withoutBuilders.includes('https://'), '状态里没有私钥与节点地址原文');
+    assert.equal(state.setup.rpcHost, 'base.example.invalid', '节点只给主机名');
     assert.equal((await get('/api/mev/unknown')).status, 404);
     const badSettings = await post('/api/mev/settings', { settings: { minNetUsd: -1 } });
     assert.equal(badSettings.status, 400);

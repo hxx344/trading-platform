@@ -216,7 +216,9 @@ rollback_worker() {
   restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || true
   restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" || true
   if [[ -n "$previous_dir" && -d "$previous_dir" ]]; then
-    ln -sfn -- "$previous_dir" "$APP_DIR/.current.next" && mv -Tf -- "$APP_DIR/.current.next" "$APP_DIR/current" || true
+    if ln -sfn -- "$previous_dir" "$APP_DIR/.current.next"; then
+      mv -Tf -- "$APP_DIR/.current.next" "$APP_DIR/current" || true
+    fi
   else
     rm -f -- "$APP_DIR/current" || true
   fi

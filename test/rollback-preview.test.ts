@@ -109,7 +109,7 @@ test('回退预览：非法、相同、更新、过早与未发布版本明确�
     assert.ok(!answer.supported && answer.reason.length > 0);
   }
   assert.equal(evaluateRollback({ current: '', target: 'v0.164.0', facts: facts() }).supported, false);
-  const unreviewed = report('v0.210.0', 'v0.209.0');
+  const unreviewed = report('v0.210.0', 'v0.209.1');
   assert.equal(unreviewed.items.length, 1);
   assert.equal(item(unreviewed, 'unreviewed-range').verdict, 'unknown');
   assert.equal(unreviewed.overall, 'unknown');

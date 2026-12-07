@@ -640,6 +640,7 @@ check '--unset-mev 去掉地址、节点与私钥，配置回到开启前' '[[ $
 run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
 # Dual-plane remote MEV Worker (--set-mev-remote, zero privateKey on main host) and standalone install-mev-worker.sh.
+cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 mev_token=mev_ctrl_token_abcdefghijklmnopqrstuvwxyz0123456789
 run --package "$tmp/a" --set-mev-remote --mev-token-stdin </dev/null && status=0 || status=$?
 check '--set-mev-remote 缺 --mev-worker-url 被拒' '[[ $status -ne 0 ]] && grep -q "须给出 --mev-worker-url" "$tmp/out"'

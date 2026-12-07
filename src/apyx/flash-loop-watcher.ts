@@ -320,8 +320,9 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     if (lastBlockNumber !== null) {
       if (blockNumber < lastBlockNumber) return false;
       if (blockNumber === lastBlockNumber) {
-        // R10：允许同高度不同 blockHash 的 1 块重组重新触发评估；同块哈希或无哈希仍严格去重
-        if (!head?.hash || !lastBlockHash || head.hash === lastBlockHash) return false;
+        // R10 + P2-2：允许同高度不同 blockHash 的 1 块重组，以及原 lastBlockHash===null（心跳/HTTP 兜底仅回报块高）时
+        // 由携带完整 hash 的 newHeads 补全 lastHead/lastBlockHash 并停掉 HTTP 兜底；无 hash 心跳绝不清空已有 lastBlockHash
+        if (!head?.hash || (lastBlockHash !== null && head.hash === lastBlockHash)) return false;
       }
     }
     const receivedAt = now();

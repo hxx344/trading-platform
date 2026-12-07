@@ -627,3 +627,26 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
   - 不在公开仓存放任何私有合约源码、字节码、部署脚本或业务特征串；
   - 本批尚未在真实以太坊主网资金、真实 CoW/ParaSwap/Pendle/Curve Router NG/Builder/MEV-Share 或真实 Binance 实盘账户发单。
 - **审查与验证记录**：四路独立 R3 审查、跨仓 `@ethereumjs/vm` 真实合约字节对拍与双视口浏览器验收详见 [2026-12-07-apyx-phase0-2-security-perf-v2.md](reviews/2026-12-07-apyx-phase0-2-security-perf-v2.md)；`v0.206.0` 双路独立 R3 审查整改记录见 [2026-12-08-apyx-v0206-r3-remediation.md](reviews/2026-12-08-apyx-v0206-r3-remediation.md)。
+
+## 12 全栈跨仓安全审计整改（v0.209.2，R3，回滚版本 v0.209.1）
+
+### 12.1 范围、定级与双仓兼容性
+
+- **风险定级**：**R3（高风险）** — 对公开仓 Apyx 全栈（CoW 引擎、Flash-Loop 引擎、行情/告警/存储/HTTP/服务接线、前端冷钱包面板与离线应急恢复）与私有合约仓 `hxx344/vault-contracts`（`033ee96`，3 份合约 45 选择器 ABI 对拍与 `@ethereumjs/vm` 验证）做全量安全审计后，修复全部确认的 5 条 P0、22 条 P1 与 27 条 P2 缺陷。
+- **双仓兼容性与回滚**：
+  - 私有合约仓**零字节码改动**：三份已部署 Vault v2 合约 `runtimeCodeHash` 100% 保持不变；仅在 `hxx344/vault-contracts` 同步更新 `docs/morpho-loop-integration.md`，明确记录 Morpho 单例内 `flashLoan` + `borrow` 须满足 2 倍余额上限、`executeDeLoop`/`ownerDeLoop` 的 `withdrawCollateral` 须与路由编码输入精确一致（仅 `repayShares` 与 `ownerWithdrawCollateral` 支持 `type(uint256).max`）以及 `getPositionState()` 不含上次计息后未结利息。
+  - 公开仓软件回滚基线为 **`v0.209.1`**（`532d2c52`，`sudo bash install.sh --version v0.209.1`）；两套执行 SQLite 均**不升 schema 版本**（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`），无损回退 `v0.205.0` 的 `scripts/apyx-rollback-config.ts` 已同步加固 `writeJsonAtomic0600` 异常路径的 fd 关闭与临时文件清理。
+
+### 12.2 核心整改摘要
+
+- **CoW 执行、钱包、对冲与终局（`src/apyx/{exec-engine,exec-store,wallet,hedger,cow-finality,l205-coordinator}.ts`）**：
+  - **紧急撤单与双轨 RBF 终局加固**：紧急全撤排除过期滚仓尾单、禁止空批次发单并把未过期 `reorg_reverted` 纳入撤单；`inspectPendingVaultTxsForEmergencyBypass` 按 nonce 分组并记录 `hasAnyTipReceipt`/`hasCandidateReceipt`/`hasError`，同 nonce 组恰好 1 笔 `>=2` 确认且 `latestNonce > nonce` 时才放行；`executeVaultOperatorTx` 与 `wallet.ts:estimateEip1559Plan` 严禁向已消费或有候选回执的死 nonce 发起 RBF（`overrideNonce < chainNonce` 抛 `409 nonce_too_low`），同时在多 nonce 场景且全部低 nonce 组已通过 bypass 时放开对最高卡顿 nonce 的高 Gas RBF；`reconcilePendingVaultTxs` 两阶段收敛在第二阶段命中仍在 `pending` 的己方伴生 RBF 时暂缓结清，不误报 `apyx-fault`、保留覆盖单的 `cancelRequestedAt`。
+  - **对冲记账精度、窗口锚定与原子冲销**：`saveHedgeAndAccruePosition` 将 `dec` 下限锁定为 `>= 4` 并按半 ULP 容差拦截去尾零整数价放宽至 `$1.00` 的漏洞；`archiveFinalizedProvisionalNegation` 与 `listProvisionalReorgRecoveryOrders` 实现单事务归档冲销与重启崩溃恢复；`computeOrderWindowSec` 在有链上估算时间时锚定 `estBlockSec` 不推高 `validFrom`，窗口无效对买单跳过、对卖单抛 `409 order_window_invalid`；新增 `resetSupplyBaseline(overrideSupply?)`、`resetFailoverHeadState` 与 `coordinator.hasPendingActivation()`。
+- **循环贷引擎、数学约束、路由与终局（`src/apyx/{flash-loop-engine,flash-loop-store,flash-loop-wallet,flash-loop-math,flash-loop-types,flash-loop-router,flash-loop-watcher,mev-share}.ts`）**：
+  - **跨仓 Morpho 2× 单例余额约束与精算修正**：`flash-loop-math.ts` 与 `flash-loop-engine.ts` 在开仓 Net EV/规模求解中计入 Morpho 单例 `loanToken` 同笔 `flashLoan` + `borrow` 2 倍可用余额上限（避免 `apyusd-apxusd` 池链上回滚），并考虑未结利息与 `withdrawCollateral` 精确量匹配；HTTP 入参补齐 `uint256` 上界校验；同步支持 `ApyxFlashLoopEngine.resetSupplyBaseline(overrideSupply?)`。
+  - **良性重组终局闭环、高 nonce 冲突与后置 Gas 门禁**：`runReconcileTipConfirmedFinality` 在 `tip_confirmed` 交易经良性重组换块后直达 `finalized` 时先拉取规范完整回执并执行 `syncBenignReorgReceipt`（拉取失败留 `tip_confirmed` 不删快照）；`syncBenignReorgReceipt` 以 `appliedSwapUsdcRaw`/`appliedRepaidUsdcRaw` 增量修正闭仓 PnL，并通过 `listConfirmedTxsAfterNonce` 按 `(mode, wallet, operator)` 检出含 `tip_confirmed` 与 `finalized` 在内的更高 nonce 冲突；`handleReorgedTx` 区分 `isSelfCancel` 及己方未回滚同 nonce `emergency_pause` RBF 替换；`planFlashLoopOperatorTx`/`planFlashLoopSelfCancelTx` 在全部上限裁剪后强校验 RBF 最低费率（超限抛 `409 gas_too_high`，不耗配额不写幽灵行）。
+- **行情、告警、存储、HTTP 与运维脚本（`src/apyx/{feed,alerts,store,backfill,morpho,abi,rpc,strc,http}.ts`、`src/eth/http-pool.ts`、`src/service/{apyx,aster-wick,main}.ts`、`scripts/{apyx-rollback-config,dev-apyx}.ts`）**：
+  - 收口基线重置同步（`POST /api/apyx/exec/reset-supply-baseline` 同步刷新 CoW 与 Flash-Loop 两引擎并返回 `flashLoop` 状态）、多源/回填预算/告警/SQLite 瞬态恢复、HTTP 连接池与路由边界、以及 `scripts/apyx-rollback-config.ts` `writeJsonAtomic0600` 异常清理。
+- **前端冷钱包与纯本机应急恢复隔离（`web/src/{apyx-vault-binding,apyx-vault-intent,ApyxVaultOwnerPanel,apyx-flash-loop-binding,apyx-flash-loop-intent,apyx-flash-loop-form,ApyxLoopVaultPanel,ApyxWalletTab,ApyxTradeTab,ApyxFlashLoopTab,apyx-exec-form,eth-browser-wallet}.*`）**：
+  - 将 `forceOfflineConsole` 上提至 `ApyxFlashLoopTab` 跨 `binding` key 保持应急恢复态；提供常驻「切换至/退出纯本机应急恢复模式」入口与 `4xx`/`*IntentMismatchError`/`TimeoutError` 降级引导；离线/冲突态彻底清空不可信后端 `vault`/`onchain`/`lastBlockNumber`/`latestQuote`/`morpho` 与已填入的 `deadlineBlock`，且已通过独立节点核实 `onchainOperator` 时彻底屏蔽后端 `operatorAddress`；`acceptOwnership` 支持纯独立节点路径并对 `indepPendingOwner` 在全部写/回执/切钱包/刷新快照边界实施 L089 失效同步；`noteConfirmedBlock` 重置 `loading` 并作废旧块快照；`verifyRouterAmountAndMinOut` 无条件拒绝 `minOut <= 0n`。
+- **审查与验证记录**：三轮上下文隔离独立双轨 R3 审查与验证明细见 [2026-12-08-apyx-full-audit-remediation.md](reviews/2026-12-08-apyx-full-audit-remediation.md)。

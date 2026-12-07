@@ -263,6 +263,8 @@ export interface FlashLoopOnchainStatus {
   inlineStrcOracle1e8?: string | null;
   inlineStrcOracleUpdatedAtMs?: number | null;
   inlineApxTotalSupply18?: string | null;
+  /** P1-C1：同块 Multicall3 读取的 loanToken.balanceOf(MORPHO_BLUE)（最小单位），用于单笔闪电贷 <= 余额/2 硬上限。 */
+  morphoSingletonLoanBalance?: string | null;
   vaultState: FlashLoopVaultOnchainState | null;
   positionState: FlashLoopPositionOnchainState | null;
   checkedAt: number;
@@ -435,7 +437,10 @@ export function flashLoopRpcHost(rpcUrl: string | undefined): string {
   try { return new URL(rpcUrl).hostname; } catch { return '自定义以太坊节点'; }
 }
 
-/** 解析优先级排序并去重后的执行端多 RPC 节点列表（wallet.rpcUrl -> wallet.rpcUrls -> configRpcUrls -> env -> DEFAULT_ETH_RPC_URLS）。 */
+/**
+ * 解析优先级排序并去重后的执行端多 RPC 节点列表（wallet.rpcUrl -> wallet.rpcUrls -> configRpcUrls -> env）。
+ * P1-7：配置了任何自定义 RPC 时绝不静默追加默认公共 RPC（防止隐私泄漏/错误故障转移到公共限流节点）；仅在完全未配置自定义 RPC 时回退 DEFAULT_ETH_RPC_URLS。
+ */
 export function resolveFlashLoopRpcUrls(
   wallet: { rpcUrl?: string; rpcUrls?: readonly string[] } | null,
   extraConfigRpcUrls?: readonly string[],
@@ -455,7 +460,9 @@ export function resolveFlashLoopRpcUrls(
     for (const u of extraConfigRpcUrls) push(u);
   }
   push(process.env.APYX_ETH_RPC_URL);
-  for (const u of DEFAULT_ETH_RPC_URLS) push(u);
+  if (out.length === 0) {
+    for (const u of DEFAULT_ETH_RPC_URLS) push(u);
+  }
   return out;
 }
 
@@ -488,6 +495,15 @@ export interface FailoverFlashLoopRpcOptions {
   signal?: AbortSignal;
   now?: () => number;
   initialHighWatermark?: number;
+}
+
+const BLOCK_STATE_NOT_FOUND_RE = /header\s+not\s+found|unknown\s+block|missing\s+trie\s+node|block\s+not\s+found/i;
+
+/** P2-1：判断 RPC 错误是否属于显式 blockTag 指向尚未同步/已裁剪区块头的节点局部状态缺失。 */
+export function isBlockStateNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return BLOCK_STATE_NOT_FOUND_RE.test(msg);
 }
 
 function isHeadValidForWatermark(block: unknown, nowMs: number, minHeight: number): { ok: true; num: number } | { ok: false; reason: string } {
@@ -561,6 +577,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
 
   function isRetryableRpcError(err: unknown): boolean {
     if (err instanceof RpcTransportError) return true;
+    if (isBlockStateNotFoundError(err)) return true;
     if (err instanceof RpcError) {
       // 确定性 EVM revert (code 3) / invalid params (-32602) 不切换节点
       if (err.code === 3 || err.code === -32600 || err.code === -32602) return false;
@@ -724,6 +741,13 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
       const target = clients[idx]!;
       try {
         const outcomes = await target.client.batch(calls, timeout);
+        // P2-1：显式 blockTag 批量查询若任意单项返回 header not found / unknown block / missing trie node，触发备用节点故障转移
+        const blockMissingOutcome = outcomes.find(o => !o.ok && isBlockStateNotFoundError(o.error));
+        if (blockMissingOutcome && !blockMissingOutcome.ok) {
+          target.cooldownUntil = now() + cooldownMs;
+          lastError = blockMissingOutcome.error;
+          continue;
+        }
         if (latestBlockIdx >= 0) {
           const blockOut = outcomes[latestBlockIdx];
           if (blockOut && blockOut.ok) {
@@ -1418,6 +1442,14 @@ export async function readFlashLoopOnchainState(
       { target: APX_LOWER, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) },
     );
   }
+  // P1-C1：追加 Morpho Blue 单例合约当前 loanToken 余额（[25] 或 !inlineTelemetry 时 [5]，保持前 5/25 项索引向后兼容）
+  const targetLoanToken = marketSpec ? lower(marketSpec.loanToken) : USDC_LOWER;
+  const singletonBalanceIdx = mcCalls.length;
+  mcCalls.push({
+    target: targetLoanToken,
+    allowFailure: true,
+    callData: encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(MORPHO_BLUE_LOWER)]),
+  });
 
   const batchCalls: RpcCall[] = [
     { method: 'eth_getTransactionCount', params: [operator, blockTag] },
@@ -1479,6 +1511,7 @@ export async function readFlashLoopOnchainState(
   let inlineStrcOracle1e8: string | null = null;
   let inlineStrcOracleUpdatedAtMs: number | null = null;
   let inlineApxTotalSupply18: string | null = null;
+  let morphoSingletonLoanBalance: string | null = null;
 
   if (!mcReply.ok || typeof mcReply.result !== 'string' || mcReply.result.length <= 2) {
     throw mcReply.ok ? new Error('Multicall3 返回为空') : mcReply.error;
@@ -1642,6 +1675,10 @@ export async function readFlashLoopOnchainState(
     const apxSup = tryDecodeUint(mc[24]);
     if (apxSup !== null) inlineApxTotalSupply18 = apxSup.toString();
   }
+  if (mc.length > singletonBalanceIdx) {
+    const sBal = tryDecodeUint(mc[singletonBalanceIdx]);
+    if (sBal !== null) morphoSingletonLoanBalance = sBal.toString();
+  }
 
   const checkedAt = now();
 
@@ -1795,6 +1832,7 @@ export async function readFlashLoopOnchainState(
     inlineStrcOracle1e8,
     inlineStrcOracleUpdatedAtMs,
     inlineApxTotalSupply18,
+    morphoSingletonLoanBalance,
     vaultState,
     positionState,
     checkedAt,
@@ -1828,6 +1866,10 @@ function buildOperatorActionCalldata(
     };
   }
   if (action.kind === 'execute_de_loop') {
+    // P2-C1：严禁向 executeDeLoop 传入 withdrawCollateral = uint256.max（须传精确抵押品数量）
+    if (action.params.withdrawCollateral === UINT256_MAX) {
+      throw new ContractError(400, 'invalid_amount', 'executeDeLoop 禁止传入 withdrawCollateral = uint256.max，请传精确抵押数量');
+    }
     const isEmergency = action.emergency === true || urgentGas === true;
     return {
       data: encodeExecuteDeLoopCall(action.params),
@@ -1884,6 +1926,9 @@ export interface PlanFlashLoopOperatorTxOptions {
   /** 保留兼容参数（已按红线 #3 删除冗余 eth_call，统一由 eth_estimateGas 完成完整 EVM 模拟与准确 Gas 估算）。 */
   simulate?: boolean;
   nonceOverride?: number;
+  /** P1-12：同 Nonce RBF 替换下限（确保优先费与 maxFeePerGas 至少提价 25%+，仍严格受 maxGasGwei 与单笔费用硬顶约束）。 */
+  minPriorityFeeWei?: bigint;
+  minMaxFeePerGasWei?: bigint;
 }
 
 /**
@@ -1946,8 +1991,12 @@ export async function planFlashLoopOperatorTx(
     : options.maxGasGwei;
   const maxGasWeiCap = effectiveMaxGasGwei !== undefined ? gweiToWei(effectiveMaxGasGwei) : null;
 
+  // P0-5：emergency 动态策略恒启用实时 eth_maxPriorityFeePerGas，不依赖静态回退
+  const effectiveDynamicEnabled = Boolean(options.dynamicFee?.dynamicEnabled)
+    || options.dynamicFee?.urgency === 'emergency';
+
   const needNetworkTip = options.priorityFeeWei === undefined
-    && (options.priorityFeeGwei === undefined || Boolean(options.dynamicFee?.dynamicEnabled));
+    && (options.priorityFeeGwei === undefined || effectiveDynamicEnabled);
 
   // P2-3：若依赖 options.dynamicFee 产出 coinbaseBribeWei，必须在 eth_estimateGas 之前先取 baseFee/tip 并锁定 bribeWei，
   // 将真实 msg.value 带入 eth_estimateGas 完整模拟（校验金库 maxBribeWei 护栏与 coinbase 转账气耗），绝不在估算后再回写 bribeWei。
@@ -1955,7 +2004,7 @@ export async function planFlashLoopOperatorTx(
     && bribeWei === 0n
     && action.kind !== 'emergency_pause'
     && effectiveMaxBribeCap > 0n
-    && Boolean(options.dynamicFee?.dynamicEnabled)
+    && effectiveDynamicEnabled
     && options.dynamicFee?.urgency === 'open_competitive'
     && Boolean(options.dynamicFee?.useCoinbaseBribe);
 
@@ -2072,6 +2121,7 @@ export async function planFlashLoopOperatorTx(
   } else if (options.dynamicFee) {
     const dynPlan = computeDynamicFeePlan({
       ...options.dynamicFee,
+      dynamicEnabled: effectiveDynamicEnabled,
       baseFeePerGasWei: baseFee,
       networkPriorityFeeWei: networkTipWei,
       estimatedGas: gasLimit,
@@ -2090,12 +2140,19 @@ export async function planFlashLoopOperatorTx(
     }
   }
 
+  if (options.minPriorityFeeWei !== undefined && options.minPriorityFeeWei > priorityFee) {
+    priorityFee = options.minPriorityFeeWei;
+  }
+
   if (maxGasWeiCap !== null && priorityFee > maxGasWeiCap) {
     throw new ContractError(409, 'gas_too_high', '优先费高于配置的 maxGasGwei 上限');
   }
 
   const minRequiredMaxFeePerGas = baseFee + priorityFee;
   let maxFeePerGas = baseFee * 2n + priorityFee;
+  if (options.minMaxFeePerGasWei !== undefined && options.minMaxFeePerGasWei > maxFeePerGas) {
+    maxFeePerGas = options.minMaxFeePerGasWei;
+  }
   if (maxGasWeiCap !== null) {
     if (minRequiredMaxFeePerGas > maxGasWeiCap) {
       throw new ContractError(409, 'gas_too_high', `当前主网 baseFee + 小费已超出 maxGasGwei（${effectiveMaxGasGwei} gwei）上限`);
@@ -2115,6 +2172,20 @@ export async function planFlashLoopOperatorTx(
         maxFeePerGas = capByBalance;
       }
     }
+  }
+  if (options.minPriorityFeeWei !== undefined && priorityFee < options.minPriorityFeeWei) {
+    throw new ContractError(
+      409,
+      'gas_too_high',
+      `RBF 优先费受上限钳制后低于最低替换门槛（${formatRawUnits(priorityFee, 9, 2)} < ${formatRawUnits(options.minPriorityFeeWei, 9, 2)} gwei），已拒绝签发欠价替换交易`,
+    );
+  }
+  if (options.minMaxFeePerGasWei !== undefined && maxFeePerGas < options.minMaxFeePerGasWei) {
+    throw new ContractError(
+      409,
+      'gas_too_high',
+      `RBF maxFeePerGas 受上限钳制后低于最低替换门槛（${formatRawUnits(maxFeePerGas, 9, 2)} < ${formatRawUnits(options.minMaxFeePerGasWei, 9, 2)} gwei），已拒绝签发欠价替换交易`,
+    );
   }
   const worstFeeWei = gasLimit * maxFeePerGas;
   if (worstFeeWei > effectiveMaxFeeWei) {
@@ -2211,6 +2282,190 @@ export function signFlashLoopOperatorTx(
     throw new Error('白名单拦截：Operator 交易最坏费用超过安全硬上限');
   }
 
+  const signed = signTransaction(plan.tx, operatorPrivateKey);
+  return { ...plan, hash: signed.hash, raw: signed.raw };
+}
+
+export interface PlannedFlashLoopSelfCancelTx {
+  operatorAddress: string;
+  nonce: number;
+  blockNumber: number;
+  gasLimit: string;
+  maxFeePerGas: string;
+  maxPriorityFeePerGas: string;
+  worstFeeWei: string;
+  maxFeeWeiCap: string;
+  tx: Eip1559Transaction;
+}
+
+export interface SignedFlashLoopSelfCancelTx extends PlannedFlashLoopSelfCancelTx {
+  hash: Hex;
+  raw: Hex;
+}
+
+const SELF_CANCEL_GAS_LIMIT = 21_000n;
+
+/**
+ * P1-12：为长期滞留且无 deadlineBlock 的 operator_repay 构造受控同 Nonce 0-ETH 自转取消交易（to=operator, value=0, data='0x'）。
+ * 严守单笔 Gas 费用硬顶与链 ID=1 校验，不弱化 Operator 合约交易白名单。
+ */
+export async function planFlashLoopSelfCancelTx(
+  rpc: RpcClient,
+  operatorAddress: string,
+  options: {
+    nonce: number;
+    maxGasGwei?: number;
+    emergencyMaxGasGwei?: number;
+    minPriorityFeeWei?: bigint;
+    minMaxFeePerGasWei?: bigint;
+    staticPriorityFeeWei?: bigint;
+    ethPriceUsd?: number;
+  },
+): Promise<PlannedFlashLoopSelfCancelTx> {
+  if (!isNonZeroAddress(operatorAddress)) throw new ContractError(400, 'invalid_operator_address', 'Operator 地址无效');
+  if (!Number.isSafeInteger(options.nonce) || options.nonce < 0) {
+    throw new ContractError(400, 'invalid_nonce', 'RBF 取消交易 Nonce 无效');
+  }
+  const operator = lower(operatorAddress);
+  const replies = await rpc.batch([
+    { method: 'eth_chainId', params: [] },
+    { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    { method: 'eth_getTransactionCount', params: [operator, 'latest'] },
+    { method: 'eth_getBalance', params: [operator, 'latest'] },
+    { method: 'eth_maxPriorityFeePerGas', params: [] },
+  ]);
+  const [rChain, rBlock, rNonce, rBal, rTip] = replies;
+  if (!rChain?.ok) throw rChain?.error ?? new ContractError(502, 'rpc_failed', '读取 eth_chainId 失败');
+  if (!rBlock?.ok) throw rBlock?.error ?? new ContractError(502, 'rpc_failed', '读取最新区块失败');
+  if (!rNonce?.ok) throw rNonce?.error ?? new ContractError(502, 'rpc_failed', '读取 Operator Nonce 失败');
+  if (!rBal?.ok) throw rBal?.error ?? new ContractError(502, 'rpc_failed', '读取 Operator ETH 余额失败');
+
+  const chainId = parseHexQuantity(rChain.result, 'eth_chainId');
+  if (chainId !== ETH_MAINNET_CHAIN_ID) {
+    throw new ContractError(409, 'wrong_chain', `节点链编号为 ${chainId.toString()}，并非以太坊主网（1），已拒签`);
+  }
+  const block = rBlock.result as { number?: unknown; baseFeePerGas?: unknown } | null;
+  if (!block || typeof block !== 'object') throw new ContractError(502, 'rpc_failed', '节点未返回最新区块');
+  const blockNumber = Number(parseHexQuantity(block.number, 'block.number'));
+  const baseFee = parseHexQuantity(block.baseFeePerGas, 'baseFeePerGas');
+  const chainNonce = Number(parseHexQuantity(rNonce.result, 'nonce'));
+  if (options.nonce < chainNonce) {
+    throw new ContractError(409, 'nonce_too_low', '指定 Nonce 低于链上已确认 Nonce');
+  }
+  const ethWei = parseHexQuantity(rBal.result, 'balance');
+  let networkTipWei: bigint | undefined;
+  if (rTip?.ok) {
+    try {
+      networkTipWei = parseHexQuantity(rTip.result, 'maxPriorityFeePerGas');
+    } catch { /* ignore */ }
+  }
+
+  const effectiveMaxGasGwei = Math.max(options.maxGasGwei ?? 0, options.emergencyMaxGasGwei ?? DEFAULT_EMERGENCY_MAX_GAS_GWEI);
+  const maxGasWeiCap = gweiToWei(effectiveMaxGasGwei);
+  const dynPlan = computeDynamicFeePlan({
+    urgency: 'emergency',
+    dynamicEnabled: true,
+    staticPriorityFeeWei: options.staticPriorityFeeWei ?? DEFAULT_FLASH_LOOP_PRIORITY_FEE_WEI,
+    baseFeePerGasWei: baseFee,
+    networkPriorityFeeWei: networkTipWei,
+    estimatedGas: SELF_CANCEL_GAS_LIMIT,
+    ethPriceUsd: options.ethPriceUsd ?? 2_500,
+    maxGasWeiCap,
+  });
+
+  let priorityFee = dynPlan.priorityFeeWei;
+  if (options.minPriorityFeeWei !== undefined && options.minPriorityFeeWei > priorityFee) {
+    priorityFee = options.minPriorityFeeWei;
+  }
+  if (priorityFee > maxGasWeiCap) {
+    throw new ContractError(409, 'gas_too_high', 'RBF 优先费超出 maxGasGwei 上限');
+  }
+  const minRequiredMaxFee = baseFee + priorityFee;
+  if (minRequiredMaxFee > maxGasWeiCap) {
+    throw new ContractError(409, 'gas_too_high', `RBF 当前 baseFee + 优先费超出 maxGasGwei（${effectiveMaxGasGwei} gwei）上限`);
+  }
+  let maxFeePerGas = baseFee * 2n + priorityFee;
+  if (options.minMaxFeePerGasWei !== undefined && options.minMaxFeePerGasWei > maxFeePerGas) {
+    maxFeePerGas = options.minMaxFeePerGasWei;
+  }
+  if (maxFeePerGas > maxGasWeiCap) maxFeePerGas = maxGasWeiCap;
+  if (maxFeePerGas < minRequiredMaxFee) maxFeePerGas = minRequiredMaxFee;
+  if (options.minPriorityFeeWei !== undefined && priorityFee < options.minPriorityFeeWei) {
+    throw new ContractError(
+      409,
+      'gas_too_high',
+      `RBF 取消交易优先费受上限钳制后低于最低替换门槛（${formatRawUnits(priorityFee, 9, 2)} < ${formatRawUnits(options.minPriorityFeeWei, 9, 2)} gwei），已拒绝签发欠价替换交易`,
+    );
+  }
+  if (options.minMaxFeePerGasWei !== undefined && maxFeePerGas < options.minMaxFeePerGasWei) {
+    throw new ContractError(
+      409,
+      'gas_too_high',
+      `RBF 取消交易 maxFeePerGas 受 maxGasGwei（${effectiveMaxGasGwei} gwei）上限钳制后低于最低替换门槛（${formatRawUnits(maxFeePerGas, 9, 2)} < ${formatRawUnits(options.minMaxFeePerGasWei, 9, 2)} gwei），已拒绝签发欠价替换交易`,
+    );
+  }
+
+  const maxFeeWeiCap = MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI;
+  const worstFeeWei = SELF_CANCEL_GAS_LIMIT * maxFeePerGas;
+  if (worstFeeWei > maxFeeWeiCap) {
+    throw new ContractError(409, 'fee_too_high', 'RBF 取消交易最坏 Gas 费超出单笔硬顶');
+  }
+  if (ethWei < worstFeeWei) {
+    throw new ContractError(409, 'low_eth_gas', 'Operator 热钱包 ETH 余额不足以支付 RBF 取消交易 Gas');
+  }
+
+  return {
+    operatorAddress: operator,
+    nonce: options.nonce,
+    blockNumber,
+    gasLimit: SELF_CANCEL_GAS_LIMIT.toString(),
+    maxFeePerGas: maxFeePerGas.toString(),
+    maxPriorityFeePerGas: priorityFee.toString(),
+    worstFeeWei: worstFeeWei.toString(),
+    maxFeeWeiCap: maxFeeWeiCap.toString(),
+    tx: {
+      chainId: ETH_MAINNET_CHAIN_ID,
+      nonce: BigInt(options.nonce),
+      maxPriorityFeePerGas: priorityFee,
+      maxFeePerGas,
+      gasLimit: SELF_CANCEL_GAS_LIMIT,
+      to: operator,
+      value: 0n,
+      data: '0x',
+    },
+  };
+}
+
+/** 二次白名单硬断言并签名 0-ETH 自转取消交易（仅允许 to===operator、value===0、data==='0x'、gasLimit===21000、chainId===1）。 */
+export function signFlashLoopSelfCancelTx(
+  plan: PlannedFlashLoopSelfCancelTx,
+  operatorPrivateKey: string,
+): SignedFlashLoopSelfCancelTx {
+  const signerAddr = lower(addressOf(operatorPrivateKey));
+  if (signerAddr !== lower(plan.operatorAddress)) {
+    throw new Error('白名单拦截：自转取消签名私钥与 Operator 地址不一致');
+  }
+  if (plan.tx.chainId !== ETH_MAINNET_CHAIN_ID) {
+    throw new Error('白名单拦截：仅允许以太坊主网（1）自转取消交易');
+  }
+  if (!plan.tx.to || lower(plan.tx.to) !== signerAddr) {
+    throw new Error('白名单拦截：自转取消目标地址必须严格等于 Operator 自身');
+  }
+  if (plan.tx.value !== 0n) {
+    throw new Error('白名单拦截：自转取消交易 value 必须为 0');
+  }
+  if (plan.tx.data.toLowerCase() !== '0x') {
+    throw new Error('白名单拦截：自转取消交易 data 必须为空（0x）');
+  }
+  if (plan.tx.gasLimit !== SELF_CANCEL_GAS_LIMIT) {
+    throw new Error('白名单拦截：自转取消交易 gasLimit 必须为 21000');
+  }
+  if (plan.tx.maxPriorityFeePerGas < 0n || plan.tx.maxPriorityFeePerGas > plan.tx.maxFeePerGas) {
+    throw new Error('白名单拦截：自转取消优先费超出 maxFeePerGas 范围');
+  }
+  if (plan.tx.maxFeePerGas <= 0n || plan.tx.gasLimit * plan.tx.maxFeePerGas > MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI) {
+    throw new Error('白名单拦截：自转取消最坏费用超出安全硬上限');
+  }
   const signed = signTransaction(plan.tx, operatorPrivateKey);
   return { ...plan, hash: signed.hash, raw: signed.raw };
 }

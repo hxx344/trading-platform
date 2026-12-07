@@ -222,7 +222,7 @@ export class ApyxL205Coordinator {
   // 按 Binance accountKey 隔离的串行对冲队列与单调版本号（同账户双引擎串行下单/核账，不同子账户完全并行）。
   private readonly accountQueues = new Map<string, Promise<unknown>>();
   private readonly inFlightByAccount = new Map<string, number>();
-  private readonly inFlightByEngine = new Map<ApyxL205EngineId, number>();
+  private readonly inFlightByEngine = new Map<string, number>();
   private readonly versionByAccount = new Map<string, number>();
 
   constructor(options: ApyxL205CoordinatorOptions = {}) {
@@ -409,13 +409,23 @@ export class ApyxL205Coordinator {
     return count > 1;
   }
 
+  /** 查询是否存在任一引擎正在进行异步预检/占号激活（pendingClaims 非空）。 */
+  hasPendingActivation(): boolean {
+    return this.pendingClaims.size > 0;
+  }
+
+  private engineAccountKey(accountKey: string, engineId: ApyxL205EngineId): string {
+    return `${accountKey}\0${engineId}`;
+  }
+
   /** 按 Binance accountKey 串行化全部实盘对冲/平空/未知单查证操作；不同子账户互不阻塞。 */
   enqueueHedge<T>(accountKey: string, engineId: ApyxL205EngineId, fn: () => Promise<T>): Promise<T> {
     this.bumpAccountVersion(accountKey);
+    const engAccKey = this.engineAccountKey(accountKey, engineId);
     const prev = this.accountQueues.get(accountKey) ?? Promise.resolve();
     const run = async (): Promise<T> => {
       this.inFlightByAccount.set(accountKey, (this.inFlightByAccount.get(accountKey) ?? 0) + 1);
-      this.inFlightByEngine.set(engineId, (this.inFlightByEngine.get(engineId) ?? 0) + 1);
+      this.inFlightByEngine.set(engAccKey, (this.inFlightByEngine.get(engAccKey) ?? 0) + 1);
       try {
         return await fn();
       } finally {
@@ -423,9 +433,9 @@ export class ApyxL205Coordinator {
         if (nextAcc === 0) this.inFlightByAccount.delete(accountKey);
         else this.inFlightByAccount.set(accountKey, nextAcc);
 
-        const nextEng = Math.max(0, (this.inFlightByEngine.get(engineId) ?? 1) - 1);
-        if (nextEng === 0) this.inFlightByEngine.delete(engineId);
-        else this.inFlightByEngine.set(engineId, nextEng);
+        const nextEng = Math.max(0, (this.inFlightByEngine.get(engAccKey) ?? 1) - 1);
+        if (nextEng === 0) this.inFlightByEngine.delete(engAccKey);
+        else this.inFlightByEngine.set(engAccKey, nextEng);
 
         this.bumpAccountVersion(accountKey);
       }
@@ -456,7 +466,7 @@ export class ApyxL205Coordinator {
       total = this.inFlightByAccount.get(accountKey) ?? 0;
     } else {
       const acc = this.inFlightByAccount.get(accountKey) ?? 0;
-      const self = this.inFlightByEngine.get(excludeEngineId) ?? 0;
+      const self = this.inFlightByEngine.get(this.engineAccountKey(accountKey, excludeEngineId)) ?? 0;
       total = Math.max(0, acc - self);
     }
     let participantSum = 0;

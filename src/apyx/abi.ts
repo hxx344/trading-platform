@@ -232,24 +232,38 @@ export function decodeMorphoMarket(hex: string): MorphoOnchainMarket {
   };
 }
 
-export function decodeAggregate3(hex: string): Multicall3Result[] {
+export function decodeAggregate3(hex: string, expectedCount?: number): Multicall3Result[] {
   const body = strip0x(hex);
-  if (body.length < 128) throw new Error('aggregate3 返回为空或截断');
+  if (body.length < 128 || body.length % 2 !== 0) throw new Error('aggregate3 返回为空或截断');
+  const bodyBytes = body.length / 2;
   const arrayOffset = Number(BigInt(`0x${readWordHex(body, 0)}`));
+  if (!Number.isSafeInteger(arrayOffset) || arrayOffset < 0 || arrayOffset + 32 > bodyBytes) {
+    throw new Error('aggregate3 偏移越界');
+  }
   const count = Number(BigInt(`0x${readWordHex(body, arrayOffset)}`));
   if (!Number.isSafeInteger(count) || count < 0 || count > 2_000) {
     throw new Error('aggregate3 返回条数异常');
   }
+  if (expectedCount !== undefined && count !== expectedCount) {
+    throw new Error(`aggregate3 返回条数不匹配（期望 ${expectedCount}，实际 ${count}）`);
+  }
   const elementsStart = arrayOffset + 32;
   const results: Multicall3Result[] = [];
+  let totalReturnBytes = 0;
   for (let i = 0; i < count; i++) {
     const relOffset = Number(BigInt(`0x${readWordHex(body, elementsStart + i * 32)}`));
+    if (!Number.isSafeInteger(relOffset) || relOffset < 0) throw new Error('aggregate3 元组偏移无效');
     const tupleStart = elementsStart + relOffset;
     const success = BigInt(`0x${readWordHex(body, tupleStart)}`) !== 0n;
     const bytesRelOffset = Number(BigInt(`0x${readWordHex(body, tupleStart + 32)}`));
+    if (!Number.isSafeInteger(bytesRelOffset) || bytesRelOffset < 0) throw new Error('aggregate3 字节偏移无效');
     const bytesStart = tupleStart + bytesRelOffset;
     const byteLen = Number(BigInt(`0x${readWordHex(body, bytesStart)}`));
     if (!Number.isSafeInteger(byteLen) || byteLen < 0) throw new Error('aggregate3 项字节长度无效');
+    totalReturnBytes += byteLen;
+    if (totalReturnBytes > bodyBytes) {
+      throw new Error('aggregate3 项累计字节长度超出载荷上限');
+    }
     const dataHexStart = (bytesStart + 32) * 2;
     const dataHexEnd = dataHexStart + byteLen * 2;
     if (dataHexEnd > body.length) throw new Error('aggregate3 项数据截断');

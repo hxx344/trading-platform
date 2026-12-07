@@ -51,6 +51,14 @@ export const PENDLE_OFFICIAL_SWAP_ADDRESSES: ReadonlySet<string> = new Set([
   '0x633120f8a18e074b66280e92373e8c6b03953e06', // PendleSwap V3/V4 (Ethereum Mainnet)
   '0xd1101d3b549a0c8922c62939c722457054a97d72', // PendleSwap V2 (Ethereum Mainnet)
 ]);
+export const PENDLE_ALLOWED_SY_ADDRESSES: ReadonlySet<string> = new Set([
+  lower(APYX_CONTRACTS.apyUsd),
+]);
+const PENDLE_ALLOWED_TOKENS: ReadonlySet<string> = new Set([
+  lower(APYX_CONTRACTS.usdc),
+  lower(APYX_CONTRACTS.apxUsd),
+  lower(APYX_CONTRACTS.apyUsd),
+]);
 export const ROUTER_QUOTE_TIMEOUT_MS = 1_500;
 export const DEFAULT_ROUTER_SOFT_DEADLINE_MS = 300;
 const MAX_ROUTER_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -615,6 +623,9 @@ export function verifyFlashLoopRouterCalldata(params: {
       if (permit.end !== reader.length) throw new Error('ParaSwap CurveV1 存在尾部脏字节');
     } else if (sel === PARASWAP_SEL_CURVE_V2) {
       method = 'swapExactAmountInOnCurveV2';
+      const curveData = reader.uint(0);
+      const coinI = reader.uint(32);
+      const coinJ = reader.uint(64);
       const poolAddress = reader.address(96);
       if (poolAddress === ZERO_ADDR) throw new Error('ParaSwap CurveV2 poolAddress 不能为零地址');
       srcToken = reader.address(128);
@@ -628,9 +639,29 @@ export function verifyFlashLoopRouterCalldata(params: {
       const permit = readCanonicalDynamicBytes(bodyBytes, reader, permitOff);
       if (permit.hex !== '0x') throw new Error('ParaSwap calldata 携带非空 permit 载荷，已拒绝');
       if (permit.end !== reader.length) throw new Error('ParaSwap CurveV2 存在尾部脏字节');
+      // P2-6：严格校核 CurveV2 池白名单、币种方向索引与 curveData 标志位合法性
+      const poolApxUsdc = lower(APYX_CONTRACTS.curveApxUsdc);
+      const poolApyApx = lower(APYX_CONTRACTS.curveApyApx);
+      const usdcAddr = lower(APYX_CONTRACTS.usdc);
+      const apxAddr = lower(APYX_CONTRACTS.apxUsd);
+      const apyAddr = lower(APYX_CONTRACTS.apyUsd);
+      if (poolAddress !== poolApxUsdc && poolAddress !== poolApyApx) {
+        throw new Error(`ParaSwap CurveV2 poolAddress(${poolAddress}) 不在 Apyx 白名单池清单，已拒绝`);
+      }
+      if (curveData !== 0n && curveData !== 1n) {
+        throw new Error(`ParaSwap CurveV2 curveData(0x${curveData.toString(16)}) 携带非法交换标志，已拒绝`);
+      }
+      const validDir = poolAddress === poolApxUsdc
+        ? ((srcToken === usdcAddr && destToken === apxAddr && coinI === 1n && coinJ === 0n)
+          || (srcToken === apxAddr && destToken === usdcAddr && coinI === 0n && coinJ === 1n))
+        : ((srcToken === apxAddr && destToken === apyAddr && coinI === 1n && coinJ === 0n)
+          || (srcToken === apyAddr && destToken === apxAddr && coinI === 0n && coinJ === 1n));
+      if (!validDir) {
+        throw new Error(`ParaSwap CurveV2 池(${poolAddress})币种索引(i=${coinI.toString()}, j=${coinJ.toString()})与方向不匹配，已拒绝`);
+      }
       verifiedPools.push(poolAddress);
       hasOpaqueAggregatorPayload = false;
-      hopVerified = poolAddress === lower(APYX_CONTRACTS.curveApxUsdc) || poolAddress === lower(APYX_CONTRACTS.curveApyApx);
+      hopVerified = true;
     } else if (sel === PARASWAP_SEL_UNI_V3) {
       method = 'swapExactAmountInOnUniswapV3';
       const uniOff = reader.index(0);
@@ -695,6 +726,8 @@ export function verifyFlashLoopRouterCalldata(params: {
   let routerMinOutRaw: bigint;
   let beneficiary = vaultLower;
   let hasOpaque = false;
+  let syVerified = true;
+  const pendleVerifiedPools: string[] = [];
 
   if (sel === PENDLE_SEL_SWAP_TOKENS) {
     method = 'swapTokensToTokens';
@@ -731,12 +764,19 @@ export function verifyFlashLoopRouterCalldata(params: {
     } else {
       const sy = reader.address(32);
       if (sy === ZERO_ADDR) throw new Error('Pendle swapTokenToTokenViaSy SY 不能为零地址');
+      syVerified = PENDLE_ALLOWED_SY_ADDRESSES.has(sy);
+      if (syVerified) pendleVerifiedPools.push(sy);
     }
     const inOff = reader.index(64);
     const outOff = reader.index(96);
     if (inOff !== 128) throw new Error(`Pendle ${method} input 偏移非规范`);
     tokenIn = reader.address(inOff);
     amountInRaw = reader.uint(inOff + 32);
+    // P2-6：严格解码并校验 tokenMintSy（AbiReader.address 强验高 12 字节清零，且须属预期白名单代币）
+    const tokenMintSy = reader.address(inOff + 64);
+    if (tokenMintSy === ZERO_ADDR || !PENDLE_ALLOWED_TOKENS.has(tokenMintSy)) {
+      throw new Error(`Pendle ${method} input.tokenMintSy(${tokenMintSy}) 不在预期代币白名单，已拒绝`);
+    }
     const inPSwap = reader.address(inOff + 96);
     if (inPSwap !== ZERO_ADDR && !PENDLE_OFFICIAL_SWAP_ADDRESSES.has(inPSwap)) {
       throw new Error(`Pendle ${method} input.pendleSwap(${inPSwap}) 不在官方白名单`);
@@ -744,9 +784,17 @@ export function verifyFlashLoopRouterCalldata(params: {
     const inSdRel = reader.index(inOff + 128);
     if (inSdRel !== 160) throw new Error(`Pendle ${method} input.swapData 偏移非规范`);
     const inSd = decodePendleSwapData(bodyBytes, reader, inOff + inSdRel, 'input');
+    if (inSd.swapType === 0 && tokenMintSy !== tokenIn) {
+      throw new Error(`Pendle ${method} 无前置兑换时 input.tokenMintSy(${tokenMintSy}) 须等于 tokenIn(${tokenIn})，已拒绝`);
+    }
     if (outOff !== inSd.end) throw new Error(`Pendle ${method} output 偏移非规范`);
     tokenOut = reader.address(outOff);
     const outMinOut = reader.uint(outOff + 32);
+    // P2-6：严格解码并校验 tokenRedeemSy（高 12 字节清零，且须属预期白名单代币）
+    const tokenRedeemSy = reader.address(outOff + 64);
+    if (tokenRedeemSy === ZERO_ADDR || !PENDLE_ALLOWED_TOKENS.has(tokenRedeemSy)) {
+      throw new Error(`Pendle ${method} output.tokenRedeemSy(${tokenRedeemSy}) 不在预期代币白名单，已拒绝`);
+    }
     const outPSwap = reader.address(outOff + 96);
     if (outPSwap !== ZERO_ADDR && !PENDLE_OFFICIAL_SWAP_ADDRESSES.has(outPSwap)) {
       throw new Error(`Pendle ${method} output.pendleSwap(${outPSwap}) 不在官方白名单`);
@@ -754,6 +802,9 @@ export function verifyFlashLoopRouterCalldata(params: {
     const outSdRel = reader.index(outOff + 128);
     if (outSdRel !== 160) throw new Error(`Pendle ${method} output.swapData 偏移非规范`);
     const outSd = decodePendleSwapData(bodyBytes, reader, outOff + outSdRel, 'output');
+    if (outSd.swapType === 0 && tokenRedeemSy !== tokenOut) {
+      throw new Error(`Pendle ${method} 无后置兑换时 output.tokenRedeemSy(${tokenRedeemSy}) 须等于 tokenOut(${tokenOut})，已拒绝`);
+    }
     if (outSd.end !== reader.length) throw new Error(`Pendle ${method} 存在尾部脏字节`);
     hasOpaque = inSd.hasOpaque || outSd.hasOpaque;
     routerMinOutRaw = topMinOut !== null && topMinOut < outMinOut ? topMinOut : outMinOut;
@@ -776,6 +827,7 @@ export function verifyFlashLoopRouterCalldata(params: {
   if (routerMinOutRaw <= 0n || routerMinOutRaw < params.minOutRaw) {
     throw new Error(`Pendle V4 minOut(${routerMinOutRaw.toString()}) 低于滑点底线(${params.minOutRaw.toString()})`);
   }
+  const hopVerified = !hasOpaque && syVerified;
   return {
     routerMode: 'pendle',
     selector: sel,
@@ -785,10 +837,10 @@ export function verifyFlashLoopRouterCalldata(params: {
     amountInRaw,
     routerMinOutRaw,
     beneficiary,
-    partnerFeeZero: !hasOpaque,
-    hopVerified: !hasOpaque,
-    hasOpaqueAggregatorPayload: hasOpaque,
-    verifiedPools: [],
+    partnerFeeZero: hopVerified,
+    hopVerified,
+    hasOpaqueAggregatorPayload: hasOpaque || !syVerified,
+    verifiedPools: pendleVerifiedPools,
   };
 }
 

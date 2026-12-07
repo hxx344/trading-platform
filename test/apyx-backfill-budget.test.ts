@@ -153,3 +153,90 @@ for (const holeCount of [1, 72]) test(`Apyx 600 轮含 ${holeCount} 个连续空
   assert.equal(await poll(600n, 0), true);
   assert.equal(store.status().oracleRounds, 600);
 });
+
+test('P1-17 + P2-5：瞬时 SQLite 读锁冲突时 oracleScan/oracleRetries 不落空内存、backfill 保留原游标且 readStatus 不污染 statusCache', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-transient-read-'));
+  let failReads = false;
+  const origPrepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function patchedPrepare(sql: string) {
+    const stmt = origPrepare.call(this, sql);
+    if (sql.includes('FROM oracle_scan') || sql.includes('FROM oracle_retry') || sql.includes('COUNT(*) FROM oracle_rounds')) {
+      const origGet = stmt.get.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const busyErr = () => Object.assign(new Error('SQLITE_BUSY: database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5, errstr: 'database is locked' });
+      stmt.get = ((...args: unknown[]) => {
+        if (failReads) throw busyErr();
+        return origGet(...(args as Parameters<typeof origGet>));
+      }) as typeof stmt.get;
+      stmt.all = ((...args: unknown[]) => {
+        if (failReads) throw busyErr();
+        return origAll(...(args as Parameters<typeof origAll>));
+      }) as typeof stmt.all;
+    }
+    return stmt;
+  };
+
+  let store!: ReturnType<typeof createApyxStore>;
+  t.after(() => {
+    DatabaseSync.prototype.prepare = origPrepare;
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  store = createApyxStore({ dir, busyTimeoutMs: 25, transientDegradeThreshold: 10, log: () => {} });
+  const base = 1n << 64n;
+  const point = (n: bigint) => ({ roundId: String(base + n), at: Number(n) * 1_000, cr: 0.95 });
+  store.upsertOracleRounds([point(10n), point(9n), point(8n)]);
+  // 恢复 prepare 原型（已对本连接目标语句注入瞬时读错误开关，避免影响其他连接）
+  DatabaseSync.prototype.prepare = origPrepare;
+
+  assert.equal(store.checkpointOracleScan('1', { low: 8n, high: 10n, next: 'older' }, [], [5n]), true);
+  assert.deepEqual(store.oracleScan('1'), { low: 8n, high: 10n, next: 'older' });
+  assert.deepEqual(store.oracleRetries('1', 10n, 10), [5n]);
+  // 写入一次新轮次使 statusCache 失效，确保下面读故障期间 readStatus 实际触发 SQLite 查询
+  store.upsertOracleRounds([point(7n)]);
+
+  // 注入瞬时 SQLITE_BUSY（保持 !degraded）
+  failReads = true;
+
+  // 1) tryOracleScan 返回 { ok: false }；oracleScan 抛错而非返回 null 冒充“尚未扫描”
+  assert.deepEqual(store.tryOracleScan!('1'), { ok: false });
+  assert.throws(() => store.oracleScan('1'), /回填进度|瞬时错误/);
+
+  // 2) oracleRetries 返回 null 而非落空 memRetries 返回 []
+  assert.equal(store.oracleRetries('1', 10n, 10), null);
+
+  // 3) readStatus 读库失败时不得把空内存（0 轮）写入 statusCache
+  const transientStatus = store.status();
+  assert.equal(transientStatus.degraded, false);
+  assert.equal(transientStatus.oracleRounds, 0);
+
+  // 4) advanceOracleBackfill 立即中止、零 RPC、不覆盖原游标
+  let rpcCalls = 0;
+  const aborted = await advanceOracleBackfill({
+    head: base + 10n,
+    store,
+    batchSize: 5,
+    maxBatches: 2,
+    pauseMs: 0,
+    scanBudget: 20,
+    stopped: () => false,
+    signal: new AbortController().signal,
+    rpc: {
+      async fetchOracleRoundsBatch() {
+        rpcCalls++;
+        return [];
+      },
+    },
+  });
+  assert.deepEqual(aborted, { complete: false, scanned: 0, requests: 0, scanLimitReached: false });
+  assert.equal(rpcCalls, 0);
+
+  // 5) 瞬时锁解除后，无需任何额外写操作，status() 立即可见真实 SQLite 统计（证明 statusCache 未被空内存污染）且原游标/重试队列完好
+  failReads = false;
+
+  assert.equal(store.status().oracleRounds, 4, '锁释放后 status() 须立即返回真实 SQLite 轮次数，不得命中空内存缓存');
+  assert.deepEqual(store.tryOracleScan!('1'), { ok: true, scan: { low: 8n, high: 10n, next: 'older' } });
+  assert.deepEqual(store.oracleScan('1'), { low: 8n, high: 10n, next: 'older' });
+  assert.deepEqual(store.oracleRetries('1', 10n, 10), [5n]);
+});

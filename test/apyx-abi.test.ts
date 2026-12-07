@@ -48,9 +48,11 @@ import {
   MORPHO_CORE_MARKETS,
 } from '../src/apyx/contracts.ts';
 import {
+  closeSharedKeepAlivePool,
   createKeepAliveFetch,
   createKeepAlivePool,
   fetchWithKeepAlive,
+  getSharedKeepAlivePool,
 } from '../src/apyx/http-pool.ts';
 import { computeMorphoOraclePrice } from '../src/apyx/model.ts';
 
@@ -408,4 +410,79 @@ test('isFlashLoopRecoveryAction 正确放行 setRemainingEquityBudget 规范零�
   assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '0', newBudgetRaw: '1' }), false);
   assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: '1', newBudgetRaw: '0' }), false);
   assert.equal(isFlashLoopRecoveryAction({ action: 'setRemainingEquityBudget', newBudget: 'abc' }), false);
+});
+
+test('P2-3 decodeAggregate3 防别名偏移 OOM 放大并预检 expectedCount', () => {
+  // 构造恶意 ABI 载荷：count=16 但全部 16 个元素 relOffset 指向同一份 512 字节 returnData，总字节 8192 > 载荷体长度
+  const count = 16;
+  const payloadBytes = 512;
+  const arrayOffset = encodeUint256(32n);
+  const countWord = encodeUint256(BigInt(count));
+  // 单个共享 tuple 紧跟在 16 个偏移字（16 * 32 = 512 字节）之后
+  const sharedTupleRelOffset = encodeUint256(BigInt(count * 32));
+  const offsets = Array.from({ length: count }, () => sharedTupleRelOffset).join('');
+  const sharedTuple = [
+    encodeUint256(1n), // success = true
+    encodeUint256(64n), // bytes offset = 64
+    encodeUint256(BigInt(payloadBytes)),
+    'aa'.repeat(payloadBytes),
+  ].join('');
+  const aliasedHex = `0x${arrayOffset}${countWord}${offsets}${sharedTuple}`;
+
+  assert.throws(
+    () => decodeAggregate3(aliasedHex),
+    /累计字节长度超出载荷上限/,
+    '别名偏移导致累计字节超载荷上限必须立即抛错拒绝 OOM 放大',
+  );
+
+  // expectedCount 不匹配时须在进入循环前立即拒绝
+  const mc3 = new Interface([
+    'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) view returns ((bool success, bytes returnData)[])',
+  ]);
+  const validHex = mc3.encodeFunctionResult('aggregate3', [[
+    { success: true, returnData: '0x' + encodeUint256(1n) },
+    { success: true, returnData: '0x' + encodeUint256(2n) },
+  ]]);
+  assert.equal(decodeAggregate3(validHex, 2).length, 2);
+  assert.throws(
+    () => decodeAggregate3(validHex, 3),
+    /返回条数不匹配/,
+  );
+});
+
+test('P3-2 closeSharedKeepAlivePool 追踪在途 closingPromise 确保并发 drain 真正等待关闭完成', async () => {
+  const pool = getSharedKeepAlivePool();
+  const disp = pool.dispatcher;
+  assert.ok(disp, 'Node 24 环境应创建内置 undici dispatcher');
+  const origDestroy = disp.destroy?.bind(disp);
+  const origClose = disp.close?.bind(disp);
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
+  let closeEntered = false;
+  let closeFinished = false;
+  const hook = async () => {
+    closeEntered = true;
+    await closeGate;
+    disp.destroy = origDestroy;
+    disp.close = origClose;
+    if (origDestroy) await origDestroy();
+    else await origClose?.();
+    closeFinished = true;
+  };
+  if (origDestroy) disp.destroy = hook;
+  else disp.close = hook;
+
+  // 模拟 service/apyx.ts：close() 先 fire-and-forget 调用一次，随后 drain() 再 await closeSharedKeepAlivePool()
+  const first = closeSharedKeepAlivePool();
+  let secondSettled = false;
+  const second = closeSharedKeepAlivePool().then(() => { secondSettled = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(closeEntered, true);
+  assert.equal(closeFinished, false);
+  assert.equal(secondSettled, false, '在途关闭未完成前，第二次 closeSharedKeepAlivePool() 绝不得提前返回');
+
+  releaseClose();
+  await Promise.all([first, second]);
+  assert.equal(closeFinished, true);
+  assert.equal(secondSettled, true);
 });

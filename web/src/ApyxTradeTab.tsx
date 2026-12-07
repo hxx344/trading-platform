@@ -8,7 +8,13 @@ import { APYX_MAX_TIERS, type ApyxExecMode } from '../../src/apyx/exec-types.ts'
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
-import { boundVaultFundingBlocker, readVaultBinding, subscribeVaultBinding, type VaultBinding } from './apyx-vault-binding.ts';
+import {
+  boundVaultFundingBlocker,
+  readVaultBinding,
+  resolveTradeLiveStartState,
+  subscribeVaultBinding,
+  type VaultBinding,
+} from './apyx-vault-binding.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { fmtDateTime, fmtRatio, fmtSignedPct, fmtUsdPrice } from './apyx-form.ts';
 import {
@@ -710,11 +716,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
-  const clientBlocker = browserStartBlocker(state, liveError, vaultBinding);
-  const effectiveBlockers = state.liveBlockers.length > 0
-    ? state.liveBlockers
-    : (clientBlocker && !liveError ? [clientBlocker] : []);
-  const canStartLive = state.liveReady && effectiveBlockers.length === 0;
+  const { effectiveBlockers, canStartLive } = resolveTradeLiveStartState(state, liveError, vaultBinding);
   const activeVaultOrders = filterActiveVaultOrders(state);
   const overInvalidateBatch = activeVaultOrders.length > VAULT_MAX_INVALIDATE_BATCH;
 

@@ -159,9 +159,18 @@ export function createReadOnlyJsonRpcProvider(
 }
 
 const validEthAddress = (input: unknown) => normalizedApyxAddress(input) !== null;
+const RAW_ETH_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+const UINT256_MAX = (1n << 256n) - 1n;
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 export const ETH_MAINNET_CHAIN_HEX = '0x1';
+
+class WrongNetworkReceiptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WrongNetworkReceiptError';
+  }
+}
 const PENDING_TX_STORAGE_KEY = 'tp:apyx:pending-browser-tx:v1';
 
 interface Eip6963AnnounceDetail {
@@ -393,7 +402,7 @@ export async function sendBrowserTx(
     : (params.rejectFrom ? [params.rejectFrom] : []);
   if (rejectedList.some(addr => {
     const trimmed = typeof addr === 'string' ? addr.trim() : '';
-    return Boolean(trimmed && validEthAddress(trimmed) && activeLower === trimmed.toLowerCase());
+    return Boolean(trimmed && RAW_ETH_ADDR_RE.test(trimmed) && activeLower === trimmed.toLowerCase());
   })) {
     throw new Error('冷热分权拦截：当前连接的浏览器钱包地址与服务器 Operator 热钱包相同，请切换至冷钱包或独立钱包');
   }
@@ -403,12 +412,20 @@ export async function sendBrowserTx(
   if (!/^0x[0-9a-fA-F]+$/.test(params.data) || params.data.length % 2 !== 0) {
     throw new Error('交易 calldata 格式无效');
   }
+  let normalizedValue = '0x0';
+  if (params.valueHex !== undefined) {
+    const rawVal = typeof params.valueHex === 'string' ? params.valueHex.trim() : '';
+    if (!/^0x[0-9a-fA-F]+$/.test(rawVal) || BigInt(rawVal) > UINT256_MAX) {
+      throw new Error('交易附带 ETH 金额 valueHex 格式无效');
+    }
+    normalizedValue = `0x${BigInt(rawVal).toString(16)}`;
+  }
 
   const txObject: Record<string, string> = {
     from: activeLower,
     to: params.to.toLowerCase(),
     data: params.data,
-    value: params.valueHex ?? '0x0',
+    value: normalizedValue,
     chainId: ETH_MAINNET_CHAIN_HEX,
   };
 
@@ -498,7 +515,7 @@ export async function fetchBrowserTxReceiptOnce(
   );
   const chainIdHex = normalizeChainIdHex(chainRaw);
   if (chainIdHex !== ETH_MAINNET_CHAIN_HEX) {
-    throw new Error(`当前浏览器钱包网络为 ${chainIdLabel(chainIdHex)}，请先切换至以太坊主网（chainId = 1）后再核对交易回执`);
+    throw new WrongNetworkReceiptError(`当前浏览器钱包网络为 ${chainIdLabel(chainIdHex)}，请先切换至以太坊主网（chainId = 1）后再核对交易回执`);
   }
   if (options.signal?.aborted) throw new Error('已取消交易状态轮询');
   const remaining = Math.max(50, timeoutMs - (Date.now() - startedAt));
@@ -530,8 +547,9 @@ export async function waitForBrowserTxReceipt(
         signal: options.signal,
       });
       if (receipt) return receipt;
-    } catch {
+    } catch (err) {
       if (options.signal?.aborted) throw new Error('已取消交易状态轮询');
+      if (err instanceof WrongNetworkReceiptError) throw err;
       // 单次 RPC 瞬态异常或单次超时，继续直至总截止时间
     }
 

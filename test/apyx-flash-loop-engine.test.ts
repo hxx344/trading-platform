@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { AbiCoder, Interface, Wallet } from 'ethers';
+import { AbiCoder, Interface, Transaction, Wallet } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import {
   APYX_CONTRACTS,
@@ -597,8 +597,18 @@ function makeFakeRpc(st: MockChainState): RpcClient {
             const bal = addr.toLowerCase() === st.vaultAddress.toLowerCase() ? 0n : st.operatorEthWei;
             return { success: true, returnData: coder.encode(['uint256'], [bal]) };
           }
-          if (t === APYX_CONTRACTS.apxUsd.toLowerCase() && cd.startsWith(ABI_SELECTORS.balanceOf)) {
-            return { success: true, returnData: coder.encode(['uint256'], [st.apxBalance]) };
+          if ((t === APYX_CONTRACTS.apxUsd.toLowerCase() || t === APYX_CONTRACTS.usdc.toLowerCase()) && cd.startsWith(ABI_SELECTORS.balanceOf)) {
+            const ownerHex = cd.length >= 74 ? ('0x' + cd.slice(34, 74)).toLowerCase() : '';
+            if (ownerHex === APYX_CONTRACTS.morphoBlue.toLowerCase()) {
+              const defaultSingleton = t === APYX_CONTRACTS.apxUsd.toLowerCase()
+                ? 10_000_000n * 10n ** 18n
+                : 180_000_000n * 1_000_000n;
+              const bal = (st as { morphoSingletonLoanBalance?: bigint }).morphoSingletonLoanBalance ?? defaultSingleton;
+              return { success: true, returnData: coder.encode(['uint256'], [bal]) };
+            }
+            if (t === APYX_CONTRACTS.apxUsd.toLowerCase()) {
+              return { success: true, returnData: coder.encode(['uint256'], [st.apxBalance]) };
+            }
           }
           if (t === APYX_CONTRACTS.apyUsd.toLowerCase() && cd.startsWith(ABI_SELECTORS.convertToAssets)) {
             return { success: true, returnData: coder.encode(['uint256'], [st.vaultRate]) };
@@ -7013,6 +7023,8 @@ test('R3 #44 [P1-5 / P1-6 / P1-7 / P2-1 / P2-2 / P2-4 / P2-5 / P2-6]: 5-block bu
     assert.ok(pauseTx);
     assert.equal(pauseTx.submitMode, 'public_rpc', 'P1-5: public_rpc fallback MUST persist submitMode=public_rpc in SQLite');
     assert.equal(chain.sendRawTxCalls, 1);
+    // Keep pauseTx visible in mempool so this P1-5 subtest verifies no premature bundle-drop (P1-12 RBF is tested separately when mempool returns null)
+    chain.txByHash = new Map([[pauseTx.txHash.toLowerCase(), { hash: pauseTx.txHash }]]);
     nowMs += 60_000;
     chain.blockTimestampSec = Math.floor(nowMs / 1000);
     chain.blockNumber += 20;
@@ -10329,6 +10341,3037 @@ test('v0.206.0 R3 #54 [P0 / P1 / P2]: virtual-share asset rounding invariant, em
     assert.ok(quotedSizes.every(q => q < col100k), 'P1 (3d): secondTx builder_rejected MUST NOT fall through to closeAll');
   } finally {
     await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 轨道 B 深度安全审计回归测试集（P0-4 / P0-5 / P1-10~13 / P2-1,3,4,7 / 原P2-2 / resetSupplyBaseline）
+// ============================================================================
+
+test('安全审计 [P0-4 / P1-10 / P1-11]：多笔 tip_confirmed 倒序回滚、良性重组重解 rec.logs 同步账本、链尖 0x0 经重组 finalized 变为 0x1 拉取规范回执', async () => {
+  // ---- 1) P0-4：同一仓位连续两笔 tip_confirmed 部分平仓（nonce 10, nonce 11）同时被 finalized 否定 -> 必须按 nonce DESC 倒序回滚恢复至最早快照 ----
+  const dir1 = tempDir('apyx-fl-audit-p04-');
+  const nowMs1 = 1_810_000_000_000;
+  const blk1 = 26_800_000;
+  const tx10Hash = '0x' + '10'.repeat(32);
+  const tx11Hash = '0x' + '11'.repeat(32);
+  const rep10Hash = '0x' + 'a0'.repeat(32);
+  const rep11Hash = '0x' + 'a1'.repeat(32);
+  const chain1 = defaultMockChain({
+    blockNumber: blk1 + 6,
+    blockTimestampSec: Math.floor(nowMs1 / 1000),
+    finalizedBlockNumber: blk1 + 6,
+    operatorNonce: 12,
+    nonceAtBlock: (b: number) => (b >= blk1 + 2 ? 12 : (b >= blk1 + 1 ? 11 : 10)),
+    collateralApy: 10_000n * 10n ** 18n,
+    debtUsdc: 6_000n * 1_000_000n,
+    borrowShares: 6_000n * 1_000_000n,
+  });
+  // 规范链块 blk1+1 和 blk1+2 已被替换交易 rep10Hash / rep11Hash 占号（nonce 10, 11）
+  const canonBh10 = `0x${(blk1 + 1).toString(16).padStart(64, '0')}`;
+  const canonBh11 = `0x${(blk1 + 2).toString(16).padStart(64, '0')}`;
+  chain1.blockHashes.set(blk1 + 1, canonBh10);
+  chain1.blockHashes.set(blk1 + 2, canonBh11);
+  chain1.receipts.set(rep10Hash, {
+    transactionHash: rep10Hash,
+    from: OP_ADDR,
+    nonce: '0xa',
+    blockNumber: `0x${(blk1 + 1).toString(16)}`,
+    blockHash: canonBh10,
+    status: '0x1',
+  });
+  chain1.receipts.set(rep11Hash, {
+    transactionHash: rep11Hash,
+    from: OP_ADDR,
+    nonce: '0xb',
+    blockNumber: `0x${(blk1 + 2).toString(16)}`,
+    blockHash: canonBh11,
+    status: '0x1',
+  });
+  chain1.blockTxs = new Map([
+    [blk1 + 1, [{ hash: rep10Hash, from: OP_ADDR, nonce: '0xa' }]],
+    [blk1 + 2, [{ hash: rep11Hash, from: OP_ADDR, nonce: '0xb' }]],
+  ]);
+  const bin1: FakeBinanceState = { bid: '100.00', ask: '100.00', now: () => nowMs1, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+  const eng1 = new ApyxFlashLoopEngine({
+    dataDir: dir1,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs1, blockNumber: chain1.blockNumber }),
+    binance: makeFakeBinance(bin1),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain1),
+    now: () => nowMs1,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await eng1.setupWallet(BASE_WALLET);
+    const posId = 'pos-p04-multi-reorg';
+    eng1.store.insertPosition({
+      id: posId,
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 6_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+      collateralApyRaw: (10_000n * 10n ** 18n).toString(),
+      borrowSharesRaw: (1_000n * 1_000_000n).toString(), // 经过两笔部分平仓后剩余 1000 shares
+      closedCollateralApyRaw: (7_000n * 10n ** 18n).toString(), // 0 -> 3000 (tx10) -> 7000 (tx11)
+      repaidDebtUsdcRaw: (5_000n * 1_000_000n).toString(),
+      entryPriceUsdc: 1.0,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '09'.repeat(32),
+      closeTxHash: tx11Hash,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0.8,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: 35,
+      attentionReason: null,
+      createdAt: nowMs1 - 10_000,
+      updatedAt: nowMs1 - 1_000,
+      closedAt: null,
+    });
+    // 插入两笔 tip_confirmed 平仓交易（nonce 10 在前，nonce 11 在后）及各自操作前快照
+    eng1.store.insertTx({
+      id: 'tx-p04-n10',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: posId,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: tx10Hash,
+      nonce: 10,
+      targetBlock: blk1 + 1,
+      blockNumber: blk1 + 1,
+      blockHash: '0x' + 'f0'.repeat(32),
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '400000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.004,
+      equityUsdc: null,
+      debtDeltaUsdc: -2_000,
+      apyDelta: -3_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk1 + 5,
+      contextJson: null,
+      error: null,
+      createdAt: nowMs1 - 5_000,
+      updatedAt: nowMs1 - 5_000,
+    });
+    eng1.store.insertTx({
+      id: 'tx-p04-n11',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: posId,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: tx11Hash,
+      nonce: 11,
+      targetBlock: blk1 + 2,
+      blockNumber: blk1 + 2,
+      blockHash: '0x' + 'f1'.repeat(32),
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '400000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.004,
+      equityUsdc: null,
+      debtDeltaUsdc: -3_000,
+      apyDelta: -4_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk1 + 6,
+      contextJson: null,
+      error: null,
+      createdAt: nowMs1 - 2_000,
+      updatedAt: nowMs1 - 2_000,
+    });
+    eng1.store.setMeta('deloop_applied:tx-p04-n10', JSON.stringify([{
+      positionId: posId,
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: '0',
+      prevRepaidDebtUsdcRaw: '0',
+      prevBorrowSharesRaw: (6_000n * 1_000_000n).toString(),
+      prevCloseTxHash: null,
+      prevRealizedPnlUsdc: null,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+    }]));
+    eng1.store.setMeta('deloop_applied:tx-p04-n11', JSON.stringify([{
+      positionId: posId,
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: (3_000n * 10n ** 18n).toString(),
+      prevRepaidDebtUsdcRaw: (2_000n * 1_000_000n).toString(),
+      prevBorrowSharesRaw: (4_000n * 1_000_000n).toString(),
+      prevCloseTxHash: tx10Hash,
+      prevRealizedPnlUsdc: 12,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+    }]));
+
+    // 调用 reconcileTipConfirmedFinality（若首轮二分定位仍在推进则补一轮，确保两笔在同一轮内同时判定 replaced 并按 nonce DESC 倒序回滚）
+    for (let round = 0; round < 3; round++) {
+      await (eng1 as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+      if (eng1.store.getTx('tx-p04-n10')?.finalityState === 'reorged' && eng1.store.getTx('tx-p04-n11')?.finalityState === 'reorged') break;
+    }
+    const posAfter = eng1.store.getPosition(posId)!;
+    assert.equal(posAfter.closedCollateralApyRaw, '0', 'P0-4: 必须按 nonce DESC 倒序回滚（先11再10），最终还原至 nonce 10 前的 0 撤押！');
+    assert.equal(posAfter.borrowSharesRaw, (6_000n * 1_000_000n).toString(), 'P0-4: borrowSharesRaw 须恢复为最早快照 6000e6');
+    assert.equal(posAfter.repaidDebtUsdcRaw, '0', 'P0-4: repaidDebtUsdcRaw 须恢复为 0');
+    assert.equal(eng1.store.getTx('tx-p04-n10')?.finalityState, 'reorged');
+    assert.equal(eng1.store.getTx('tx-p04-n11')?.finalityState, 'reorged');
+  } finally {
+    await eng1.drain();
+    rmSync(dir1, { recursive: true, force: true });
+  }
+
+  // ---- 2) P1-10：良性重组重入新规范块（status=0x1）重解 rec.logs 同步账本（微变同步 & 大变 >1% 标 attention + 告警 & 无日志标 attention） ----
+  const dir2 = tempDir('apyx-fl-audit-p110-');
+  const nowMs2 = 1_810_000_000_000;
+  const blk2 = 26_810_000;
+  const benignHashSmall = '0x' + '21'.repeat(32);
+  const benignHashBig = '0x' + '22'.repeat(32);
+  const benignHashNoLog = '0x' + '23'.repeat(32);
+  const alerts2: string[] = [];
+  const chain2 = defaultMockChain({
+    blockNumber: blk2 + 3,
+    blockTimestampSec: Math.floor(nowMs2 / 1000),
+    finalizedBlockNumber: blk2 - 32,
+    operatorNonce: 25,
+    nonceAtBlock: () => 22,
+  });
+  const newBlockHash2 = `0x${(blk2 + 2).toString(16).padStart(64, '0')}`;
+  // 小幅变动：原 10,000 apyUSD -> 新块 10,020 apyUSD（+0.2% <= 1%）
+  chain2.receipts.set(benignHashSmall, {
+    transactionHash: benignHashSmall,
+    from: OP_ADDR,
+    blockNumber: `0x${(blk2 + 2).toString(16)}`,
+    blockHash: newBlockHash2,
+    status: '0x1',
+    gasUsed: '0x7a120',
+    effectiveGasPrice: '0x2540be400',
+    logs: [
+      makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_020n * 10n ** 18n, 6_010n * 1_000_000n),
+      {
+        address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+        data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_010n * 1_000_000n, 6_015n * 1_000_000n]),
+      },
+    ],
+  });
+  // 大幅变动：原 10,000 -> 新块 10,350（+3.5% > 1% 对冲误差阈值）
+  chain2.receipts.set(benignHashBig, {
+    transactionHash: benignHashBig,
+    from: OP_ADDR,
+    blockNumber: `0x${(blk2 + 2).toString(16)}`,
+    blockHash: newBlockHash2,
+    status: '0x1',
+    gasUsed: '0x7a120',
+    effectiveGasPrice: '0x2540be400',
+    logs: [
+      makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_350n * 10n ** 18n, 6_000n * 1_000_000n),
+    ],
+  });
+  // 无日志
+  chain2.receipts.set(benignHashNoLog, {
+    transactionHash: benignHashNoLog,
+    from: OP_ADDR,
+    blockNumber: `0x${(blk2 + 2).toString(16)}`,
+    blockHash: newBlockHash2,
+    status: '0x1',
+    gasUsed: '0x7a120',
+    effectiveGasPrice: '0x2540be400',
+    logs: [],
+  });
+  const eng2 = new ApyxFlashLoopEngine({
+    dataDir: dir2,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs2, blockNumber: chain2.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs2, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain2),
+    onAlert: (_cat, text) => alerts2.push(text),
+    now: () => nowMs2,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await eng2.setupWallet(BASE_WALLET);
+    const seedOpen = (id: string, txHash: string, nonce: number) => {
+      eng2.store.insertPosition({
+        id,
+        mode: 'live',
+        status: 'hedged',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        equityUsdc: 4_000,
+        debtUsdc: 6_000,
+        collateralApy: 10_000,
+        equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+        debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+        collateralApyRaw: (10_000n * 10n ** 18n).toString(),
+        borrowSharesRaw: (6_000n * 1_000_000n).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.0,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        routerUsed: 'paraswap',
+        openTxHash: txHash,
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '80',
+        hedgeQty: '80',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs2 - 10_000,
+        updatedAt: nowMs2 - 10_000,
+        closedAt: null,
+      });
+      eng2.store.insertTx({
+        id: `tx-${id}`,
+        kind: 'open',
+        mode: 'live',
+        positionId: id,
+        status: 'confirmed',
+        finalityState: 'tip_confirmed',
+        txHash,
+        nonce,
+        targetBlock: blk2 + 1,
+        blockNumber: blk2 + 1,
+        blockHash: '0x' + 'ee'.repeat(32),
+        submitMode: 'bundle',
+        routerMode: 'paraswap',
+        builderSummaryJson: null,
+        gasUsed: '400000',
+        effectiveGasPriceWei: '10000000000',
+        feeEth: 0.004,
+        equityUsdc: 4_000,
+        debtDeltaUsdc: 6_000,
+        apyDelta: 10_000,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        deadlineBlock: blk2 + 5,
+        contextJson: null,
+        error: null,
+        createdAt: nowMs2 - 10_000,
+        updatedAt: nowMs2 - 10_000,
+      });
+    };
+    seedOpen('pos-small', benignHashSmall, 22);
+    seedOpen('pos-big', benignHashBig, 23);
+    seedOpen('pos-nolog', benignHashNoLog, 24);
+
+    await (eng2 as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const pSmall = eng2.store.getPosition('pos-small')!;
+    assert.equal(pSmall.collateralApyRaw, (10_020n * 10n ** 18n).toString(), 'P1-10: 微变良性重组须同步新抵押量');
+    assert.equal(pSmall.borrowSharesRaw, (6_015n * 1_000_000n).toString(), 'P1-10: 微变良性重组须同步新 borrowShares');
+    assert.equal(pSmall.status, 'hedged', 'P1-10: <=1% 误差内不误标 attention');
+    assert.equal(eng2.store.getTx('tx-pos-small')?.blockNumber, blk2 + 2);
+
+    const pBig = eng2.store.getPosition('pos-big')!;
+    assert.equal(pBig.collateralApyRaw, (10_350n * 10n ** 18n).toString(), 'P1-10: 大变仍同步账本防守恒假阳性');
+    assert.equal(pBig.status, 'attention', 'P1-10: >1% 抵押偏移必须标 attention');
+    const pNoLog = eng2.store.getPosition('pos-nolog')!;
+    assert.equal(pNoLog.status, 'attention', 'P1-10: 无法解析新日志必须标 attention');
+    assert.ok(alerts2.length >= 2, 'P1-10: 大变与无日志均须发 apyx-fault 告警');
+  } finally {
+    await eng2.drain();
+    rmSync(dir2, { recursive: true, force: true });
+  }
+
+  // ---- 3) P1-11：链尖曾见 status=0x0（logs=[]），经重组在 finalized 变为 confirmed(0x1) 时从规范块拉取真实成功回执与日志入账 ----
+  const dir3 = tempDir('apyx-fl-audit-p111-');
+  const nowMs3 = 1_810_000_000_000;
+  const blk3 = 26_820_000;
+  const flipTxHash = '0x' + '31'.repeat(32);
+  const canonBlk3 = blk3 + 1;
+  const canonHash3 = `0x${canonBlk3.toString(16).padStart(64, '0')}`;
+  const forkBlk3 = blk3;
+  const forkHash3 = `0x${forkBlk3.toString(16).padStart(64, '0')}`;
+  const chain3 = defaultMockChain({
+    blockNumber: blk3 + 70,
+    blockTimestampSec: Math.floor(nowMs3 / 1000),
+    finalizedBlockNumber: blk3 + 40,
+    operatorNonce: 31,
+    nonceAtBlock: (b: number) => (b >= canonBlk3 ? 31 : 30),
+    collateralApy: 9_876n * 10n ** 18n,
+    debtUsdc: 5_555n * 1_000_000n,
+    borrowShares: 5_555n * 1_000_000n,
+  });
+  const baseRpc3 = makeFakeRpc(chain3);
+  let receiptReadCount = 0;
+  const realCanonReceipt = {
+    transactionHash: flipTxHash,
+    from: OP_ADDR,
+    blockNumber: `0x${canonBlk3.toString(16)}`,
+    blockHash: canonHash3,
+    status: '0x1',
+    gasUsed: '0x927c0', // 600,000
+    effectiveGasPrice: '0x4a817c800', // 20 gwei
+    logs: [
+      makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 9_876n * 10n ** 18n, 5_555n * 1_000_000n),
+      {
+        address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+        topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+        data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 5_555n * 1_000_000n, 5_560n * 1_000_000n]),
+      },
+    ],
+  };
+  chain3.receipts.set(flipTxHash, realCanonReceipt);
+  const customRpc3: RpcClient = {
+    async request(method, params, timeout) {
+      if (method === 'eth_getBlockReceipts' && BigInt(String(params[0])) === BigInt(canonBlk3)) {
+        return [realCanonReceipt];
+      }
+      return baseRpc3.request(method, params, timeout);
+    },
+    async batch(calls, timeout) {
+      const res = await baseRpc3.batch(calls, timeout);
+      return calls.map((c, idx) => {
+        if (c.method === 'eth_getTransactionReceipt' && String(c.params[0]).toLowerCase() === flipTxHash) {
+          receiptReadCount++;
+          if (receiptReadCount === 1) {
+            // 首次链尖读取返回 status=0x0 的旧分叉回执（无日志），触发 checkApproveReceipt 查 finalized 规范链！
+            return {
+              ok: true,
+              result: {
+                transactionHash: flipTxHash,
+                from: OP_ADDR,
+                blockNumber: `0x${forkBlk3.toString(16)}`,
+                blockHash: forkHash3,
+                status: '0x0',
+                gasUsed: '0x186a0',
+                effectiveGasPrice: '0x3b9aca00',
+                logs: [],
+              },
+            };
+          }
+        }
+        return res[idx]!;
+      });
+    },
+  };
+  const eng3 = new ApyxFlashLoopEngine({
+    dataDir: dir3,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs3, blockNumber: chain3.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs3, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => customRpc3,
+    now: () => nowMs3,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await eng3.setupWallet(BASE_WALLET);
+    eng3.store.insertTx({
+      id: 'tx-p111-flip',
+      kind: 'open',
+      mode: 'live',
+      positionId: null,
+      status: 'inflight',
+      finalityState: 'pending',
+      txHash: flipTxHash,
+      nonce: 30,
+      targetBlock: forkBlk3,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: 3_000,
+      debtDeltaUsdc: 5_555,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk3 + 5,
+      contextJson: JSON.stringify({
+        kind: 'open',
+        equityUsdcRaw: (3_000n * 1_000_000n).toString(),
+        flashAmountUsdcRaw: (5_555n * 1_000_000n).toString(),
+        minApyOutRaw: (9_000n * 10n ** 18n).toString(),
+        routerMode: 'paraswap',
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        entryVaultRate18: '1450000000000000000',
+        hedgeRatio: 0.8,
+        enableBinanceHedge: false,
+        preCollateralApyRaw: '0',
+        preDebtUsdcRaw: '0',
+        preBorrowSharesRaw: '0',
+      }),
+      error: null,
+      createdAt: nowMs3 - 60_000,
+      updatedAt: nowMs3 - 60_000,
+    });
+    await (eng3 as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    const settledTx = eng3.store.getTx('tx-p111-flip')!;
+    assert.equal(settledTx.status, 'confirmed');
+    assert.equal(settledTx.finalityState, 'finalized');
+    assert.equal(settledTx.blockNumber, canonBlk3, 'P1-11: 必须更新为规范块高度');
+    assert.equal(settledTx.blockHash, canonHash3, 'P1-11: 必须更新为规范块哈希');
+    assert.equal(settledTx.gasUsed, '600000', 'P1-11: 必须采用规范块真实成功回执 gasUsed 而非旧 0x0 回执');
+    const createdPos = eng3.store.getPositionByOpenTxHash(flipTxHash)!;
+    assert.ok(createdPos, 'P1-11: 必须按规范块真实 logs 入账新持仓');
+    assert.equal(createdPos.collateralApyRaw, (9_876n * 10n ** 18n).toString());
+    assert.equal(createdPos.borrowSharesRaw, (5_560n * 1_000_000n).toString(), 'P1-11: 须精确提取规范回执 Borrow 日志的 shares');
+  } finally {
+    await eng3.drain();
+    rmSync(dir3, { recursive: true, force: true });
+  }
+});
+
+test('安全审计 [P0-5 / P1-12 / P1-13]：四入口透传 dynamicFee 走实时 eth_maxPriorityFeePerGas、无 deadlineBlock 受控 RBF 与 MEV-Share 单飞去重及零惩罚降级估算', async () => {
+  const dir = tempDir('apyx-fl-audit-p05-p12-');
+  let nowMs = 1_820_000_000_000;
+  const blk = 26_850_000;
+  const chain = defaultMockChain({
+    blockNumber: blk,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk - 32,
+    operatorNonce: 50,
+    collateralApy: 10_000n * 10n ** 18n,
+    debtUsdc: 6_000n * 1_000_000n,
+    borrowShares: 6_000n * 1_000_000n,
+    usdcBalance: 5_000n * 1_000_000n,
+    crUpdatedAtSec: BigInt(Math.floor(nowMs / 1000) - 60),
+  });
+  const baseRpc = makeFakeRpc(chain);
+  let liveTipGwei = 25n; // 高网络小费 25 gwei -> emergency 应达 50 gwei！
+  let maxPriorityFeeQueries = 0;
+  const broadcastedRawTxs: string[] = [];
+  const wrappedRpc: RpcClient = {
+    async request(method, params, timeout) {
+      if (method === 'eth_maxPriorityFeePerGas') {
+        maxPriorityFeeQueries++;
+        return `0x${(liveTipGwei * 1_000_000_000n).toString(16)}`;
+      }
+      if (method === 'eth_sendRawTransaction') {
+        const raw = String(params[0] ?? '');
+        broadcastedRawTxs.push(raw);
+        chain.sendRawTxCalls++;
+        return Transaction.from(raw).hash!;
+      }
+      return baseRpc.request(method, params, timeout);
+    },
+    async batch(calls, timeout) {
+      const res = await baseRpc.batch(calls, timeout);
+      return calls.map((c, idx) => {
+        if (c.method === 'eth_maxPriorityFeePerGas') {
+          maxPriorityFeeQueries++;
+          return { ok: true, result: `0x${(liveTipGwei * 1_000_000_000n).toString(16)}` };
+        }
+        return res[idx]!;
+      });
+    },
+  };
+  const alerts: string[] = [];
+  const builderSubmittedRawTxs: string[] = [];
+  let lastOpenExpectedOutRaw = 0n;
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({
+      now: nowMs,
+      blockNumber: chain.blockNumber,
+      cappedCr: 0.99,
+      cappedCrUpdatedAt: Number(chain.crUpdatedAtSec ?? 0n) * 1000,
+      vaultRate: 1.45,
+      apxBuy: 0.925,
+      apyInApx: 1.43,
+    }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => wrappedRpc,
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('mev-share') || url.includes('flashbots') || url.includes('builder') || url.includes('beaver') || url.includes('rsync') || url.includes('titan')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[] };
+        if (body.method === 'mev_sendBundle') {
+          const p0 = (body.params?.[0] as { body?: Array<{ tx?: string }> })?.body;
+          if (p0?.[1]?.tx) builderSubmittedRawTxs.push(p0[1].tx);
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0xmev_ok' } }), { status: 200 });
+        }
+        const p0 = body.params?.[0];
+        if (typeof p0 === 'string') builderSubmittedRawTxs.push(p0);
+        else if (p0 && typeof p0 === 'object' && 'tx' in p0 && typeof (p0 as { tx?: unknown }).tx === 'string') {
+          builderSubmittedRawTxs.push((p0 as { tx: string }).tx);
+        } else if (p0 && typeof p0 === 'object' && 'txs' in p0 && Array.isArray((p0 as { txs: unknown[] }).txs)) {
+          builderSubmittedRawTxs.push(String((p0 as { txs: unknown[] }).txs[0]));
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: true }), { status: 200 });
+      }
+      if (url.startsWith('https://api.paraswap.io/prices')) {
+        const u = new URL(url);
+        const amtIn = BigInt(u.searchParams.get('amount') ?? '1');
+        const srcTok = (u.searchParams.get('srcToken') ?? '').toLowerCase();
+        // 开仓 USDC -> apyUSD 按 1.33 USDC/apyUSD（折价 ~7.35% < minDiscountPct=9%，触发 P1-13 抬高 effectiveMinColOut）；平仓按 1.25 USDC/apyUSD
+        const destAmt = srcTok === APYX_CONTRACTS.usdc.toLowerCase()
+          ? (amtIn * (10n ** 18n)) / 1_330_000n
+          : (amtIn * 1_250_000n) / (10n ** 18n);
+        if (srcTok === APYX_CONTRACTS.usdc.toLowerCase()) lastOpenExpectedOutRaw = destAmt;
+        return new Response(JSON.stringify({
+          priceRoute: {
+            contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+            srcToken: u.searchParams.get('srcToken'),
+            destToken: u.searchParams.get('destToken'),
+            srcAmount: amtIn.toString(),
+            destAmount: destAmt.toString(),
+            gasCost: '500000',
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://api.paraswap.io/transactions/1')) {
+        const txReq = JSON.parse(String(init?.body ?? '{}')) as {
+          srcToken?: string;
+          destToken?: string;
+          srcAmount?: string;
+          receiver?: string;
+          userAddress?: string;
+          priceRoute?: { destAmount?: string };
+        };
+        const minOut = (BigInt(txReq.priceRoute?.destAmount ?? '1') * 9850n) / 10000n;
+        return new Response(JSON.stringify({
+          to: FLASH_LOOP_CONTRACTS.paraswapV62,
+          value: '0',
+          data: encodeMockParaswapExactIn({
+            srcToken: txReq.srcToken ?? APYX_CONTRACTS.usdc,
+            destToken: txReq.destToken ?? APYX_CONTRACTS.apyUsd,
+            fromAmount: BigInt(txReq.srcAmount ?? '1'),
+            toAmount: minOut,
+            beneficiary: txReq.receiver ?? txReq.userAddress ?? VAULT_ADDR,
+          }),
+          gas: '500000',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('pendle')) return new Response(JSON.stringify({ message: 'skip' }), { status: 500 });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: true }), { status: 200 });
+    }) as typeof fetch,
+    onAlert: (_cat, text) => alerts.push(text),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    await engine.saveConfig({
+      requestId: 'audit-cfg-1',
+      expectedRevision: 1,
+      config: {
+        ...DEFAULT_FLASH_LOOP_CONFIG,
+        submitMode: 'public_rpc',
+        dynamicPriorityFee: true,
+        priorityFeeGwei: 2,
+        maxGasGwei: 120,
+        minDiscountPct: 9,
+        maxDiscountPct: 22,
+        maxSlippageBps: 150,
+        equityPerTradeUsdc: 2_000,
+        enableBinanceHedge: false,
+        mevShareEnabled: true,
+      },
+    }, 'sess-audit');
+
+    // 1) P0-5：vaultEmergencyPause 必须透传 options.dynamicFee 走实时 eth_maxPriorityFeePerGas（25 gwei * 2 = 50 gwei）
+    maxPriorityFeeQueries = 0;
+    broadcastedRawTxs.length = 0;
+    await engine.vaultEmergencyPause({ requestId: 'audit-pause-1', confirmWallet: VAULT_ADDR }, 'sess-audit');
+    assert.ok(maxPriorityFeeQueries >= 1, 'P0-5: vaultEmergencyPause 必须调用实时 eth_maxPriorityFeePerGas');
+    assert.equal(broadcastedRawTxs.length, 1);
+    const pauseDecoded = Transaction.from(broadcastedRawTxs[0]!);
+    assert.equal(pauseDecoded.maxPriorityFeePerGas, 50_000_000_000n, 'P0-5: emergencyPause 优先费应走实时 2x = 50 gwei 而非静态 5 gwei');
+
+    // 2) P1-12：无 deadlineBlock 的 emergency_pause 经 public_rpc 滞留 >= 120s 且 mempool 返回 null -> 发告警 + 保留原行 inflight + 提价 >=25% 同 Nonce RBF！
+    const origPauseTx = engine.stateView().recentTxs.find(t => t.kind === 'emergency_pause' && t.status === 'inflight')!;
+    assert.ok(origPauseTx && origPauseTx.deadlineBlock === null);
+    nowMs += 125_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    chain.blockNumber += 10;
+    await (engine as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.ok(alerts.some(a => a.includes('滞留告警')), 'P1-12: 必须发出 apyx-fault 滞留告警');
+    assert.equal(engine.store.getTx(origPauseTx.id)?.status, 'inflight', 'P1-12 (L213): 原交易绝不得标 dropped');
+    assert.equal(broadcastedRawTxs.length, 2, 'P1-12: 必须发出第 1 次同 Nonce RBF 重发 emergencyPause');
+    const rbfPauseDecoded = Transaction.from(broadcastedRawTxs[1]!);
+    assert.equal(rbfPauseDecoded.nonce, pauseDecoded.nonce, 'P1-12: RBF 须保持相同 nonce');
+    assert.ok(rbfPauseDecoded.maxPriorityFeePerGas! >= (pauseDecoded.maxPriorityFeePerGas! * 125n) / 100n, 'P1-12: RBF 优先费须提价 >=25%');
+
+    // 清理 emergency_pause，测试 operator_repay 的 P0-5 + P1-12（0-ETH 自转取消 + 上限 2 次 + finalized 收敛）
+    for (const ptx of engine.store.listPendingExecTxs('live')) {
+      engine.store.updateTx({ ...ptx, status: 'replaced', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    engine.store.setMeta(`stuck_rbf:${VAULT_ADDR}:${OP_ADDR}:50`, null);
+    engine.store.setMeta('halt_reason', null);
+    engine.store.setMeta('halt_kind', null);
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).status = 'stopped';
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).haltReason = null;
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).haltKind = null;
+    await engine.start({ requestId: 'audit-start-1', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR }, 'sess-audit');
+
+    maxPriorityFeeQueries = 0;
+    broadcastedRawTxs.length = 0;
+    liveTipGwei = 20n; // 20 gwei -> emergency = 40 gwei
+    const repayRec = await (engine as unknown as {
+      executeOperatorRepayInternal(p: Record<string, unknown>): Promise<{ id: string; txHash: string; nonce: number } | null>;
+    }).executeOperatorRepayInternal({
+      blockNumber: chain.blockNumber,
+      repayAssets: 1_000n * 1_000_000n,
+      repayShares: 0n,
+      maxAssetsIn: 1_000n * 1_000_000n,
+      reason: 'audit p0-5 & p1-12',
+      signal: new AbortController().signal,
+      keeperMode: true,
+    });
+    assert.ok(repayRec, 'operatorRepay 应成功发送');
+    assert.ok(maxPriorityFeeQueries >= 1, 'P0-5: executeOperatorRepayInternal 必须走实时 eth_maxPriorityFeePerGas');
+    const repayDecoded = Transaction.from(broadcastedRawTxs[0]!);
+    assert.equal(repayDecoded.maxPriorityFeePerGas, 40_000_000_000n, 'P0-5: operatorRepay 优先费应走实时 2x = 40 gwei');
+
+    // 推进 125s 触发第 1 次 RBF -> 必须发 0-ETH 自转取消 (to=OP_ADDR, value=0, data='0x') 且保留原行 inflight
+    nowMs += 125_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await (engine as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(engine.store.getTx(repayRec.id)?.status, 'inflight', 'P1-12: 原 operator_repay 绝不得标 dropped');
+    assert.equal(broadcastedRawTxs.length, 2, 'P1-12: operator_repay 滞留应发出第 1 次 0-ETH 自转取消');
+    const cancel1 = Transaction.from(broadcastedRawTxs[1]!);
+    assert.equal(cancel1.to?.toLowerCase(), OP_ADDR, 'P1-12: operator_repay RBF 须为自转取消 to=operator');
+    assert.equal(cancel1.value, 0n, 'P1-12: 自转取消 value 必须为 0');
+    assert.equal(cancel1.data, '0x', 'P1-12: 自转取消 data 必须为空 0x');
+    assert.equal(cancel1.nonce, repayDecoded.nonce);
+    assert.ok(cancel1.maxPriorityFeePerGas! >= (repayDecoded.maxPriorityFeePerGas! * 125n) / 100n);
+
+    // 推进 125s 触发第 2 次 RBF，再推进 125s 不得超过最大 2 次 RBF 上限
+    nowMs += 125_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await (engine as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 3, 'P1-12: 最多允许第 2 次 RBF');
+    nowMs += 125_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await (engine as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 3, 'P1-12: 已达最多 2 次 RBF 上限，绝不再继续无限发单');
+
+    // 清理未决交易，先校验第 3 个入口 executeDeLoopInternal 的 P0-5 动态优先费，再测 P1-13
+    for (const ptx of engine.store.listPendingExecTxs('live')) {
+      engine.store.updateTx({ ...ptx, status: 'replaced', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    maxPriorityFeeQueries = 0;
+    broadcastedRawTxs.length = 0;
+    liveTipGwei = 18n; // 18 gwei -> urgent emergency = 36 gwei
+    const deLoopTx = await (engine as unknown as {
+      executeDeLoopInternal(p: Record<string, unknown>): Promise<{ id: string } | null>;
+    }).executeDeLoopInternal({
+      blockNumber: chain.blockNumber,
+      positionId: null,
+      closeAll: true,
+      routerPreference: 'auto',
+      signal: new AbortController().signal,
+      reason: 'audit p0-5 deloop',
+      throwOnError: true,
+      manual: true,
+      urgent: true,
+      emergencyFee: true,
+    });
+    assert.ok(deLoopTx, 'executeDeLoopInternal 应成功发送');
+    assert.ok(maxPriorityFeeQueries >= 1, 'P0-5: executeDeLoopInternal 必须走实时 eth_maxPriorityFeePerGas');
+    const deloopDecoded = Transaction.from(broadcastedRawTxs[0]!);
+    assert.equal(deloopDecoded.maxPriorityFeePerGas, 36_000_000_000n, 'P0-5: urgent executeDeLoop 优先费应走实时 2x = 36 gwei');
+    for (const ptx of engine.store.listPendingExecTxs('live')) {
+      engine.store.updateTx({ ...ptx, status: 'replaced', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    nowMs += 60_000;
+    chain.blockNumber += 2;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    chain.crUpdatedAtSec = BigInt(Math.floor(nowMs / 1000) - 30);
+    chain.collateralApy = 0n;
+    chain.debtUsdc = 0n;
+    chain.borrowShares = 0n;
+    chain.ltvBps = 0n;
+    await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+
+    // 让 eth_estimateGas 对抬高后的 minColOut (> lastOpenExpectedOutRaw) 回滚，但对 selected.minOutRaw (<= lastOpenExpectedOutRaw) 通过！
+    let simRevertTriggered = 0;
+    chain.onEstimateGas = req => {
+      if (req.to?.toLowerCase() === VAULT_ADDR && req.data && req.data.length >= 10 + 192 && lastOpenExpectedOutRaw > 0n) {
+        const minColOut = BigInt('0x' + req.data.slice(10 + 128, 10 + 192));
+        if (minColOut > lastOpenExpectedOutRaw) {
+          simRevertTriggered++;
+          throw new RpcError(3, 'execution reverted: SlippageExceeded()', 'eth_estimateGas');
+        }
+      }
+    };
+    builderSubmittedRawTxs.length = 0;
+    liveTipGwei = 12n;
+    maxPriorityFeeQueries = 0;
+    const hintHash = ('0x' + '9a'.repeat(32)) as `0x${string}`;
+    const hint: { hash: `0x${string}`; matchedPools: string[]; hasCurveSwapTopic: boolean; logs: []; txs: []; mevGasPrice: null; gasUsed: null; receivedAt: number } = {
+      hash: hintHash,
+      matchedPools: [APYX_CONTRACTS.curveApxUsdc.toLowerCase()],
+      hasCurveSwapTopic: true,
+      logs: [],
+      txs: [],
+      mevGasPrice: null,
+      gasUsed: null,
+      receivedAt: nowMs,
+    };
+    // 同一 hash 并发触发两次 -> 单飞锁与 LRU 去重只执行 1 次
+    await Promise.all([
+      (engine as unknown as { onMevShareHint(h: typeof hint): Promise<void> }).onMevShareHint(hint),
+      (engine as unknown as { onMevShareHint(h: typeof hint): Promise<void> }).onMevShareHint(hint),
+    ]);
+    assert.equal(simRevertTriggered, 1, 'P1-13: 首轮按抬高 minColOut 模拟回滚后应自动降级用 selected.minOutRaw 估算 Gas');
+    assert.equal((engine as unknown as { simConsecutiveReverts: number }).simConsecutiveReverts, 0, 'P1-13: MEV-Share 模拟回滚绝不得递增 simConsecutiveReverts');
+    assert.equal(engine.stateView().status, 'running', 'P1-13: MEV-Share 模拟回滚绝不得触发 halt');
+    assert.ok(maxPriorityFeeQueries >= 1, 'P0-5: executeOpenLoop 开启动态费必须调用实时 eth_maxPriorityFeePerGas');
+    assert.equal(builderSubmittedRawTxs.length, 1, 'P1-13: 单飞锁与去重须仅提交 1 笔 Backrun');
+    // 校验最终签名发送的 calldata 仍严格写入抬高后的 effectiveMinColOut (> lastOpenExpectedOutRaw) 保护 canRevert=false 底线！
+    const backrunDecoded = Transaction.from(builderSubmittedRawTxs[0]!);
+    const finalMinColOut = BigInt('0x' + backrunDecoded.data.slice(10 + 128, 10 + 192));
+    assert.ok(lastOpenExpectedOutRaw > 0n && finalMinColOut > lastOpenExpectedOutRaw, 'P1-13: 最终签名交易必须恢复写入抬高后的 effectiveMinColOut');
+
+    // 清理 pending 后 500ms 内发新 hash -> 被 2s 节流拦截
+    for (const ptx of engine.store.listPendingExecTxs('live')) {
+      engine.store.updateTx({ ...ptx, status: 'dropped', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    nowMs += 500;
+    await (engine as unknown as { onMevShareHint(h: typeof hint): Promise<void> }).onMevShareHint({ ...hint, hash: ('0x' + '9b'.repeat(32)) as `0x${string}`, receivedAt: nowMs });
+    assert.equal(builderSubmittedRawTxs.length, 1, 'P1-13: 2s 内高频 hint 必须被节流拦截');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计 [P1-7 / P2-1 / P2-3 / P2-4 / P2-7 / 原P2-2 / resetSupplyBaseline]：块缺失回退、RPC 链ID核验、hedging 强平+shares同步、写库安全熔断、休市10%边界与重算、uint256边界及供给基线重置', async () => {
+  const dir = tempDir('apyx-fl-audit-p2-');
+  let nowMs = 1_830_000_000_000;
+  const blk = 26_900_000;
+  const chain = defaultMockChain({
+    blockNumber: blk,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk - 32,
+    operatorNonce: 70,
+    collateralApy: 5_000n * 10n ** 18n,
+    debtUsdc: 3_000n * 1_000_000n,
+    borrowShares: 3_000n * 1_000_000n,
+  });
+  const baseRpc = makeFakeRpc(chain);
+  let failExplicitBlockTagOnce = false;
+  let explicitTagFailedCount = 0;
+  const peerChainIds = new Map<string, string>();
+  let currentSnap = makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber, apxTotalSupply: 50_000_000 });
+
+  const binState: FakeBinanceState = { bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '40.00', longQty: '0', openOrders: [], placed: [] };
+  const fakeBinance = makeFakeBinance(binState);
+
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => currentSnap,
+    binance: fakeBinance,
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: (url) => ({
+      async request(method, params, timeout) {
+        if (method === 'eth_chainId' && peerChainIds.has(url)) {
+          return peerChainIds.get(url)!;
+        }
+        return baseRpc.request(method, params, timeout);
+      },
+      async batch(calls, timeout) {
+        if (failExplicitBlockTagOnce && calls.some(c => c.method === 'eth_getTransactionCount' && typeof c.params[1] === 'string' && c.params[1].startsWith('0x'))) {
+          failExplicitBlockTagOnce = false;
+          explicitTagFailedCount++;
+          throw new RpcError(-32000, 'header not found', 'eth_getTransactionCount');
+        }
+        return baseRpc.batch(calls, timeout);
+      },
+    }),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.setupWallet(BASE_WALLET);
+
+    // 1) 跨轨道契约：resetSupplyBaseline（带 override 与无参回读新鲜快照 + 持久化）
+    const r1 = await engine.resetSupplyBaseline(42_000_000);
+    assert.deepEqual(r1, { previousSupply: null, baselineSupply: 42_000_000 });
+    assert.equal(engine.store.getMeta('apx_supply_baseline'), '42000000');
+    const r2 = await engine.resetSupplyBaseline();
+    assert.deepEqual(r2, { previousSupply: 42_000_000, baselineSupply: 50_000_000 });
+    assert.equal(engine.store.getMeta('apx_supply_baseline'), '50000000');
+    const r3 = await engine.resetSupplyBaseline(null);
+    assert.deepEqual(r3, { previousSupply: 50_000_000, baselineSupply: null });
+    assert.equal(engine.store.getMeta('apx_supply_baseline'), null);
+
+    // 2) P2-1：refreshWalletOnchainState 在 allowHeadReuse 遇 header not found 时立即用 'latest' 重试一次成功
+    (engine as unknown as { lastBlockHead: { number: number; hash: string; parentHash: string | null; timestamp: number; baseFeePerGasWei: bigint } }).lastBlockHead = {
+      number: blk + 1,
+      hash: '0x' + 'aa'.repeat(32),
+      parentHash: null,
+      timestamp: nowMs,
+      baseFeePerGasWei: 1_000_000_000n,
+    };
+    chain.blockNumber = blk + 1;
+    failExplicitBlockTagOnce = true;
+    const okFallback = await (engine as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean, m?: number, h?: boolean): Promise<boolean> })
+      .refreshWalletOnchainState(new AbortController().signal, true, undefined, true);
+    assert.equal(explicitTagFailedCount, 1, 'P2-1: 应先走显式 blockTag 并捕获 header not found');
+    assert.equal(okFallback, true, 'P2-1: 捕获 header not found 后必须立即用 latest 重试成功');
+
+    // 3) P1-7 / P2-1：updateWalletRpc 校验全部 peer 的 eth_chainId === '0x1'，非主网节点直接拒存
+    peerChainIds.set('https://sepolia-bad.example.com', '0xaa36a7');
+    await assert.rejects(
+      () => engine.updateWalletRpc({ rpcUrl: 'https://sepolia-bad.example.com' }),
+      (err: unknown) => (err as { code?: string })?.code === 'wrong_chain',
+      'P1-7: 非主网 eth_chainId (Sepolia) 必须被 updateWalletRpc 拒绝',
+    );
+    peerChainIds.set('https://mainnet-ok.example.com', '0x1');
+    await engine.updateWalletRpc({ rpcUrl: 'https://mainnet-ok.example.com' });
+    assert.equal((engine as unknown as { cachedFailoverRpc: unknown }).cachedFailoverRpc, null, 'P2-1: 切换单一自定义 RPC 后不保留旧 failover 缓存');
+
+    // 4) 原行情/接口 P2-2：parseOptionalRawUint (>uint256 / >78位) 与 parseOptionalApyHumanAmount (整数位 >30位) 严格返回 400 invalid_amount
+    const tooLargeUint = (1n << 256n).toString();
+    await assert.rejects(
+      () => engine.quotePreview({ direction: 'close', withdrawApyRaw: tooLargeUint }, new AbortController().signal),
+      (err: unknown) => (err as { status?: number; code?: string })?.status === 400 && (err as { code?: string })?.code === 'invalid_amount',
+      '原P2-2: 超过 uint256.max 的 withdrawApyRaw 必须返回 400 invalid_amount',
+    );
+    await assert.rejects(
+      () => engine.quotePreview({ direction: 'close', withdrawApy: '1'.repeat(31) }, new AbortController().signal),
+      (err: unknown) => (err as { status?: number; code?: string })?.status === 400 && (err as { code?: string })?.code === 'invalid_amount',
+      '原P2-2: 整数部分 >30 位的 withdrawApy 必须返回 400 invalid_amount',
+    );
+    await assert.rejects(
+      () => engine.quotePreview({ direction: 'open', amountRaw: '9'.repeat(79) }, new AbortController().signal),
+      (err: unknown) => (err as { status?: number; code?: string })?.status === 400 && (err as { code?: string })?.code === 'invalid_amount',
+      '原P2-2: 超过 78 位的 amountRaw 必须返回 400 invalid_amount',
+    );
+
+    // 5) P2-3：外部强平守恒对账纳入已确认 hedging 仓位，且部分强平时同步扣减本地 borrowSharesRaw 对齐链上剩余份额
+    const hedgingPosId = 'pos-p23-hedging';
+    engSetPos: {
+      engine.store.insertPosition({
+        id: hedgingPosId,
+        mode: 'live',
+        status: 'hedging',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        equityUsdc: 4_000,
+        debtUsdc: 6_000,
+        collateralApy: 10_000,
+        equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+        debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+        collateralApyRaw: (10_000n * 10n ** 18n).toString(),
+        borrowSharesRaw: (6_000n * 1_000_000n).toString(),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1.0,
+        entryAnchorCr: 0.99,
+        entryVaultRate: 1.45,
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + '55'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.8,
+        targetHedgeQty: '40',
+        hedgeQty: '40',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: '100',
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs - 60_000,
+        updatedAt: nowMs - 60_000,
+        closedAt: null,
+      });
+      break engSetPos;
+    }
+    // 链上剩余抵押 5,000 apyUSD、剩余 borrowShares 3,000e6（被部分外部强平了一半）
+    await (engine as unknown as { reconcileOnchainPositionConservation(s: AbortSignal): Promise<void> }).reconcileOnchainPositionConservation(new AbortController().signal);
+    const afterLiq = engine.store.getPosition(hedgingPosId)!;
+    assert.equal(afterLiq.status, 'attention', 'P2-3: hedging 仓位遭外部强平必须被守恒对账检出并转 attention');
+    assert.equal(afterLiq.closedCollateralApyRaw, (5_000n * 10n ** 18n).toString());
+    assert.equal(afterLiq.borrowSharesRaw, (3_000n * 1_000_000n).toString(), 'P2-3: 部分强平必须同步校正本地 borrowSharesRaw');
+    assert.equal(engine.stateView().status, 'halted');
+    assert.equal(engine.stateView().haltKind, 'security');
+
+    // 6) P2-4：reconcileUnknownHedge 遇到 SQLite 写库异常立即触发 security 熔断并带「落库失败」终止重试
+    engine.store.setMeta('halt_reason', null);
+    engine.store.setMeta('halt_kind', null);
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).status = 'stopped';
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).haltReason = null;
+    (engine as unknown as { status: string; haltReason: string | null; haltKind: string | null }).haltKind = null;
+    const origSaveHedge = engine.store.saveHedgeAndAccruePosition.bind(engine.store);
+    let queryCount = 0;
+    const origQuery = fakeBinance.query.bind(fakeBinance);
+    fakeBinance.query = async () => {
+      queryCount++;
+      return {
+        clientOrderId: 'fl-h1-db-fail',
+        remoteId: 'rmt-1',
+        symbol: 'STRCUSDT',
+        side: 'sell',
+        quantity: '10',
+        status: 'filled',
+        filledQuantity: '10',
+        averagePrice: '100',
+        terminal: true,
+        updatedAt: nowMs,
+      };
+    };
+    engine.store.saveHedgeAndAccruePosition = () => {
+      throw new Error('SQLITE_FULL: database or disk is full');
+    };
+    try {
+      const hedger = (engine as unknown as {
+        hedger: {
+          reconcileUnknownHedge(
+            h: Record<string, unknown>,
+            req: OrderRequest,
+            posId: string,
+            s: AbortSignal,
+          ): Promise<{ settled: boolean; reason: string | null }>;
+        };
+      }).hedger;
+      const res = await hedger.reconcileUnknownHedge(
+        {
+          clientOrderId: 'fl-h1-db-fail',
+          positionId: hedgingPosId,
+          mode: 'live',
+          role: 'hedge',
+          attempt: 1,
+          symbol: 'STRCUSDT',
+          side: 'sell',
+          positionSide: 'BOTH',
+          reduceOnly: false,
+          orderType: 'ioc',
+          limitPrice: '99.5',
+          qty: '10',
+          filledQty: '0',
+          avgPrice: null,
+          feeUsd: null,
+          status: 'unknown',
+          remoteId: null,
+          sentAt: nowMs - 10_000,
+          ackAt: null,
+          error: null,
+          binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        },
+        { symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', type: 'limit', quantity: '10', limitPrice: '99.5', timeInForce: 'ioc', clientOrderId: 'fl-h1-db-fail', reduceOnly: false },
+        hedgingPosId,
+        new AbortController().signal,
+      );
+      assert.equal(res.settled, false);
+      assert.match(res.reason ?? '', /落库失败/, 'P2-4: 写库异常必须带「落库失败」关键字');
+      assert.equal(queryCount, 1, 'P2-4: 写库异常必须立即终止循环重试');
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(engine.stateView().status, 'halted', 'P2-4: 写库异常必须触发熔断');
+      assert.equal(engine.stateView().haltKind, 'security', 'P2-4: 写库异常必须触发 security 级熔断');
+      assert.match(engine.stateView().haltReason ?? '', /落库失败/);
+    } finally {
+      engine.store.saveHedgeAndAccruePosition = origSaveHedge;
+      fakeBinance.query = origQuery;
+    }
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计 [P2-7]：offHoursPreDeLeverage 在 actualSellPrice >= estSellPrice 遇 deloop_ltv_not_reduced 时仍先重算再决定是否升级 closeAll', async () => {
+  const dir = tempDir('apyx-fl-audit-p27-');
+  const nowMs = 1_835_000_000_000;
+  const offHoursCrUpdatedAt = nowMs - 4 * 3_600_000;
+  const col100k = 100_000n * 10n ** 18n;
+  const debt110k = 110_000n * 1_000_000n;
+  const chain = defaultMockChain({
+    blockNumber: 26_920_000,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: 26_919_960,
+    operatorNonce: 90,
+    collateralApy: col100k,
+    debtUsdc: debt110k,
+    borrowShares: debt110k,
+    oraclePrice: 1_435_500_000_000_000_000_000_000n,
+    ltvBps: 7_663n,
+    healthFactor1e4: 11_220n,
+    usdcBalance: 3_000n * 1_000_000n,
+    cr: 99_000_000n,
+    crUpdatedAtSec: BigInt(Math.floor(offHoursCrUpdatedAt / 1000)),
+  });
+  const quotedSizes: bigint[] = [];
+  let engRef: ApyxFlashLoopEngine | null = null;
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({
+      now: nowMs,
+      blockNumber: chain.blockNumber,
+      cappedCr: 0.99,
+      cappedCrUpdatedAt: offHoursCrUpdatedAt,
+      cappedCrOffHours: true,
+      cappedCrSampleFresh: true,
+      cappedCrState: 'off_hours',
+      strcMark: 96.2,
+      // 估价 estSellPrice = 0.85 * 1.428 = 1.2138 USDC/apyUSD；首轮规划 withdraw ≈ 52,558 (<100k, closeAll=false)
+      // 路由报价 1.2150 >= estSellPrice，模拟首轮询价期间债务小幅计息增长导致首轮 postLtv=75.43%>74.99% 触发 deloop_ltv_not_reduced；
+      // P2-7 在 actualSellPrice >= estSellPrice 时不再跳过重算直奔 closeAll，重算后扩大至 ~63k (<100k) 即可以同一路由价达标！
+      apxSell: 0.85,
+      apxBuy: 0.855,
+      apyInApx: 1.432,
+    }),
+    binance: makeFakeBinance({ bid: '96.20', ask: '96.20', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.paraswap.io/prices')) {
+        const u = new URL(url);
+        const amtIn = BigInt(u.searchParams.get('amount') ?? '1');
+        quotedSizes.push(amtIn);
+        // 首轮询价期间模拟链上债务因计息/区块同步略增 2,200 USDC，使首轮即使 actualSellPrice(1.2150) >= estSellPrice(1.2138) 仍触发 deloop_ltv_not_reduced
+        if (quotedSizes.length === 1 && engRef) {
+          const oc = (engRef as unknown as { onchainStatus?: { positionState?: { debt: bigint; borrowShares: bigint } } }).onchainStatus;
+          if (oc?.positionState) {
+            oc.positionState.debt = 112_200n * 1_000_000n;
+            oc.positionState.borrowShares = 112_200n * 1_000_000n;
+          }
+          chain.debtUsdc = 112_200n * 1_000_000n;
+          chain.borrowShares = 112_200n * 1_000_000n;
+        }
+        const dest = (amtIn * 1_215_000n) / (10n ** 18n);
+        return new Response(JSON.stringify({
+          priceRoute: {
+            contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
+            srcToken: u.searchParams.get('srcToken'),
+            destToken: u.searchParams.get('destToken'),
+            srcAmount: amtIn.toString(),
+            destAmount: dest.toString(),
+            gasCost: '500000',
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://api.paraswap.io/transactions/1')) {
+        const txReq = JSON.parse(String(init?.body ?? '{}')) as {
+          srcToken?: string;
+          destToken?: string;
+          srcAmount?: string;
+          receiver?: string;
+          userAddress?: string;
+          priceRoute?: { destAmount?: string };
+        };
+        const minOut = (BigInt(txReq.priceRoute?.destAmount ?? '1') * 9800n) / 10000n;
+        return new Response(JSON.stringify({
+          to: FLASH_LOOP_CONTRACTS.paraswapV62,
+          value: '0',
+          data: encodeMockParaswapExactIn({
+            srcToken: txReq.srcToken ?? APYX_CONTRACTS.apyUsd,
+            destToken: txReq.destToken ?? APYX_CONTRACTS.usdc,
+            fromAmount: BigInt(txReq.srcAmount ?? '1'),
+            toAmount: minOut,
+            beneficiary: txReq.receiver ?? txReq.userAddress ?? VAULT_ADDR,
+          }),
+          gas: '500000',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('pendle')) return new Response(JSON.stringify({ message: 'skip' }), { status: 500 });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0xb_p27' } }), { status: 200 });
+    }) as typeof fetch,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  engRef = eng;
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+    await eng.saveConfig({
+      requestId: 'p27-cfg',
+      expectedRevision: 1,
+      config: {
+        ...DEFAULT_FLASH_LOOP_CONFIG,
+        targetSafeLtvPct: 75,
+        offHoursMaxSafeLtvPct: 75,
+        emergencyDeLoopLtvPct: 82,
+        maxSlippageBps: 200,
+        enableBinanceHedge: false,
+      },
+    }, 'sess-p27');
+    await eng.start({ requestId: 'p27-start', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR }, 'sess-p27');
+    chain.usdcBalance = 0n;
+    // 在 start() 完成后再写入测试持仓，避免 start() 内部首拍 watcher 与本次显式 evaluateBlock 抢跑
+    eng.store.insertPosition({
+      id: 'pos-p27',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: null,
+      equityUsdc: 35_000,
+      debtUsdc: 110_000,
+      collateralApy: 100_000,
+      equityUsdcRaw: (35_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt110k.toString(),
+      collateralApyRaw: col100k.toString(),
+      borrowSharesRaw: debt110k.toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: '0',
+      entryPriceUsdc: 1.45,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '66'.repeat(32),
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 60_000,
+      closedAt: null,
+    });
+    await (eng as unknown as { refreshWalletOnchainState(s: AbortSignal, f: boolean): Promise<boolean> }).refreshWalletOnchainState(new AbortController().signal, true);
+    await (eng as unknown as { evaluateBlock(b: number, s: AbortSignal): Promise<void> }).evaluateBlock(chain.blockNumber, new AbortController().signal);
+    assert.equal(quotedSizes.length, 2, 'P2-7: actualSellPrice >= estSellPrice 遇 deloop_ltv_not_reduced 时须先重算，不应跳过重算直奔 closeAll');
+    assert.ok(quotedSizes[1]! > quotedSizes[0]!, 'P2-7: 重算后的撤押量须比首轮更充分');
+    assert.ok(quotedSizes[1]! < col100k, 'P2-7: 重算后部分减仓即可达标，绝不误升级 100% closeAll');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 审查回归 [P1-1]：handleReorgedTx 识别 operator_repay 自转取消（isSelfCancel）绝不误标仓位，被己方同 Nonce 交易替代时不触发安全熔断', async () => {
+  const dir = tempDir('apyx-fl-r3-p11-selfcancel-');
+  const nowMs = 1_840_000_000_000;
+  const blk = 26_930_000;
+  const chain = defaultMockChain({
+    blockNumber: blk + 10,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk + 10,
+    operatorNonce: 43,
+    collateralApy: 10_000n * 10n ** 18n,
+    debtUsdc: 6_000n * 1_000_000n,
+    borrowShares: 6_000n * 1_000_000n,
+  });
+  const logs: string[] = [];
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: (msg) => logs.push(msg),
+  });
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+    await eng.saveConfig({
+      requestId: 'r3-p11-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_FLASH_LOOP_CONFIG, enableBinanceHedge: false },
+    }, 'sess-r3-p11');
+    await eng.start({ requestId: 'r3-p11-start', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR }, 'sess-r3-p11');
+
+    // 插入活跃 hedged 仓位，用于验证自转取消重组绝不将其改标 attention
+    eng.store.insertPosition({
+      id: 'pos-r3-p11-active',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 6_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+      collateralApyRaw: (10_000n * 10n ** 18n).toString(),
+      borrowSharesRaw: (6_000n * 1_000_000n).toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: '0',
+      entryPriceUsdc: 1.0,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '11'.repeat(32),
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 60_000,
+      closedAt: null,
+    });
+
+    // 1) 原 operator_repay（nonce=40）胜出上链替代伴生自转取消（isSelfCancel=true）-> 不标仓位 attention 且不触发 security 熔断
+    const origRepayHash = '0x' + 'a1'.repeat(32);
+    const selfCancelOwnHash = '0x' + 'a2'.repeat(32);
+    const canonBh40 = '0x' + 'b1'.repeat(32);
+    eng.store.insertTx({
+      id: 'tx-r3-p11-orig-repay-40',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'finalized',
+      txHash: origRepayHash,
+      nonce: 40,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: canonBh40,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '120000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0012,
+      equityUsdc: null,
+      debtDeltaUsdc: -1_000,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({
+        kind: 'operator_repay',
+        repayAssetsRaw: (1_000n * 1_000_000n).toString(),
+        repaySharesRaw: (1_000n * 1_000_000n).toString(),
+        maxAssetsInRaw: (1_000n * 1_000_000n).toString(),
+        preDebtUsdcRaw: (6_000n * 1_000_000n).toString(),
+        preBorrowSharesRaw: (6_000n * 1_000_000n).toString(),
+      }),
+      error: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+    });
+    const selfCancelTx40 = {
+      id: 'tx-r3-p11-selfcancel-40',
+      kind: 'operator_repay' as const,
+      mode: 'live' as const,
+      positionId: null,
+      status: 'confirmed' as const,
+      finalityState: 'tip_confirmed' as const,
+      finalizedBlockHash: null,
+      replacementTxHash: null,
+      txHash: selfCancelOwnHash,
+      nonce: 40,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: '0x' + 'c0'.repeat(32),
+      submitMode: 'public_rpc' as const,
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '21000',
+      effectiveGasPriceWei: '20000000000',
+      feeEth: 0.00042,
+      equityUsdc: null,
+      debtDeltaUsdc: 0,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({
+        kind: 'operator_repay',
+        repayAssetsRaw: '0',
+        repaySharesRaw: '0',
+        maxAssetsInRaw: '0',
+        preDebtUsdcRaw: '0',
+        preBorrowSharesRaw: '0',
+        rbfForTxId: 'tx-r3-p11-orig-repay-40',
+        rbfAttempt: 1,
+        isSelfCancel: true,
+      }),
+      error: null,
+      createdAt: nowMs - 10_000,
+      updatedAt: nowMs - 10_000,
+    };
+    eng.store.insertTx(selfCancelTx40);
+
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof selfCancelTx40,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(
+      selfCancelTx40,
+      'replaced',
+      canonBh40,
+      origRepayHash,
+      `同 nonce 的最终交易为 ${origRepayHash}`,
+      new AbortController().signal,
+    );
+
+    const sc40After = eng.store.getTx('tx-r3-p11-selfcancel-40')!;
+    assert.equal(sc40After.status, 'replaced');
+    assert.equal(sc40After.finalityState, 'reorged');
+    assert.equal(sc40After.replacementTxHash, origRepayHash);
+    assert.equal(eng.store.getPosition('pos-r3-p11-active')?.status, 'hedged', '自转取消被己方替代绝不得将活跃仓位改标 attention');
+    assert.equal(eng.stateView().status, 'running', '自转取消被己方同 Nonce 交易替代绝不得触发 security 熔断');
+    assert.equal(eng.stateView().haltKind, null);
+    assert.equal(eng.store.getMeta('halt_reason'), null);
+    assert.ok(logs.some(m => m.includes('伴生自转取消') && m.includes('己方交易')), '应写日志记录被己方同 Nonce 交易替代');
+
+    // 2) 自转取消（nonce=41）被未知外部交易替代 -> 仍绝不改标任何活跃仓位，但必须触发 security 级熔断
+    const selfCancelExtHash = '0x' + 'a3'.repeat(32);
+    const unknownExtHash = '0x' + 'ff'.repeat(32);
+    const canonBh41 = '0x' + 'b2'.repeat(32);
+    const selfCancelTx41 = {
+      ...selfCancelTx40,
+      id: 'tx-r3-p11-selfcancel-41',
+      txHash: selfCancelExtHash,
+      nonce: 41,
+    };
+    eng.store.insertTx(selfCancelTx41);
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof selfCancelTx41,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(
+      selfCancelTx41,
+      'replaced',
+      canonBh41,
+      unknownExtHash,
+      `同 nonce 的最终交易为 ${unknownExtHash}`,
+      new AbortController().signal,
+    );
+
+    const sc41After = eng.store.getTx('tx-r3-p11-selfcancel-41')!;
+    assert.equal(sc41After.status, 'replaced');
+    assert.equal(sc41After.finalityState, 'reorged');
+    assert.equal(sc41After.replacementTxHash, unknownExtHash);
+    assert.equal(eng.store.getPosition('pos-r3-p11-active')?.status, 'hedged', '自转取消被外部替代也绝不得将活跃仓位改标 attention');
+    assert.equal(eng.stateView().status, 'halted', '未知外部交易抢占同 Nonce 必须触发熔断');
+    assert.equal(eng.stateView().haltKind, 'security');
+
+    // 3) 自转取消（nonce=42）发生 reverted -> 同样绝不改标活跃仓位
+    const selfCancelRevHash = '0x' + 'a4'.repeat(32);
+    const selfCancelTx42 = {
+      ...selfCancelTx40,
+      id: 'tx-r3-p11-selfcancel-42',
+      txHash: selfCancelRevHash,
+      nonce: 42,
+    };
+    eng.store.insertTx(selfCancelTx42);
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof selfCancelTx42,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(
+      selfCancelTx42,
+      'reverted',
+      '0x' + 'b3'.repeat(32),
+      null,
+      '自转取消交易在 finalized 块回滚',
+      new AbortController().signal,
+    );
+    const sc42After = eng.store.getTx('tx-r3-p11-selfcancel-42')!;
+    assert.equal(sc42After.status, 'reverted');
+    assert.equal(sc42After.finalityState, 'reorged');
+    assert.equal(eng.store.getPosition('pos-r3-p11-active')?.status, 'hedged', '自转取消 reverted 亦绝不得将活跃仓位改标 attention');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完整盈亏并拦截多笔 tip_confirmed 并发快照覆写', async () => {
+  const dir = tempDir('apyx-fl-r3-p12-benign-');
+  const nowMs = 1_845_000_000_000;
+  const blk = 26_940_000;
+  const alerts: string[] = [];
+  const chain = defaultMockChain({
+    blockNumber: blk + 5,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk - 32,
+    operatorNonce: 36,
+    nonceAtBlock: () => 30,
+    collateralApy: 0n,
+    debtUsdc: 0n,
+    borrowShares: 0n,
+  });
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    onAlert: (_cat, text) => alerts.push(text),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+    const col10k = 10_000n * 10n ** 18n;
+    const debt8k = 8_000n * 1_000_000n;
+
+    // ---- Part A: 已闭仓 deloop 良性重组（含连续两次良性重组 + 旧格式无 applied 字段快照）严禁抹掉 -equityUsdc + hedgePnl - hedgeFeeUsdc ----
+    // 仓位：equity=4000, hedgeQty=80 @ 100, unwound=80 @ 102.5 -> hedgePnl = (100 - 102.5) * 80 = -200, hedgeFee = 10
+    eng.store.insertPosition({
+      id: 'pos-r3-p12-closed',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 8_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt8k.toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: debt8k.toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: '0',
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '21'.repeat(32),
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0.8,
+      targetHedgeQty: '80',
+      hedgeQty: '80',
+      unwoundHedgeQty: '80',
+      hedgeAvgPrice: '100',
+      unwindAvgPrice: '102.5',
+      hedgeFeeUsdc: 10,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 60_000,
+      closedAt: null,
+    });
+    const closedDeloopHash = '0x' + '31'.repeat(32);
+    const oldBh = '0x' + '41'.repeat(32);
+    eng.store.insertTx({
+      id: 'tx-r3-p12-closed-deloop',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r3-p12-closed',
+      status: 'inflight',
+      txHash: closedDeloopHash,
+      nonce: 20,
+      targetBlock: blk,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: null,
+      debtDeltaUsdc: -8_000,
+      apyDelta: -10_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 5,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r3-p12-closed',
+        targetPositionIds: ['pos-r3-p12-closed'],
+        closeAll: true,
+        repaySharesRaw: debt8k.toString(),
+        withdrawApyRaw: col10k.toString(),
+        minUsdcOutRaw: (12_500n * 1_000_000n).toString(),
+        routerMode: 'paraswap',
+        enableBinanceHedge: false,
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+        preCollateralApyRaw: col10k.toString(),
+        preDebtUsdcRaw: debt8k.toString(),
+        preBorrowSharesRaw: debt8k.toString(),
+      }),
+      error: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+    });
+    // 首次 tip_confirmed：swap=13,000, repaid=8,000 -> net=5,000 -> tryFinalizePosition 闭仓 realizedPnl = 5000 - 4000 - 200 - 10 = 790
+    chain.blockHashes.set(blk, oldBh);
+    chain.receipts.set(closedDeloopHash, {
+      transactionHash: closedDeloopHash,
+      from: OP_ADDR,
+      blockNumber: `0x${blk.toString(16)}`,
+      blockHash: oldBh,
+      status: '0x1',
+      gasUsed: '0x7a120',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_000n * 1_000_000n, 13_000n * 1_000_000n),
+      ],
+    });
+    await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    const posAfterInitialClose = eng.store.getPosition('pos-r3-p12-closed')!;
+    assert.equal(posAfterInitialClose.status, 'closed');
+    assert.equal(posAfterInitialClose.realizedPnlUsdc, 790, '初始闭仓 PnL 须包含 -equity(4000) + hedgePnl(-200) - hedgeFee(10)');
+
+    // 良性重组 #1：重入块 blk+1，swap=12,940, repaid=8,005 -> net=4,935 (deltaNet=-65) -> 闭仓 realizedPnl = 790 - 65 = 725
+    const bhReorg1 = `0x${(blk + 1).toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(blk + 1, bhReorg1);
+    chain.receipts.set(closedDeloopHash, {
+      transactionHash: closedDeloopHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 1).toString(16)}`,
+      blockHash: bhReorg1,
+      status: '0x1',
+      gasUsed: '0x7a120',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_005n * 1_000_000n, 12_940n * 1_000_000n),
+      ],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const posAfterReorg1 = eng.store.getPosition('pos-r3-p12-closed')!;
+    assert.equal(posAfterReorg1.status, 'closed');
+    assert.equal(posAfterReorg1.realizedPnlUsdc, 725, 'P1-2: 已闭仓 deloop 良性重组不得抹掉 equity/hedgePnl/hedgeFee（应为 725 而非 4935）');
+    assert.equal(posAfterReorg1.repaidDebtUsdcRaw, (8_005n * 1_000_000n).toString());
+
+    // 良性重组 #2：再重入块 blk+2，swap=12,980, repaid=8,002 -> net=4,978 (deltaNet=+43) -> 闭仓 realizedPnl = 725 + 43 = 768
+    const bhReorg2 = `0x${(blk + 2).toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(blk + 2, bhReorg2);
+    chain.receipts.set(closedDeloopHash, {
+      transactionHash: closedDeloopHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 2).toString(16)}`,
+      blockHash: bhReorg2,
+      status: '0x1',
+      gasUsed: '0x7a120',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_002n * 1_000_000n, 12_980n * 1_000_000n),
+      ],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 768, '连续两次良性重组必须保持幂等增量准确（768）');
+
+    // 模拟历史旧快照（不含 appliedSwapUsdcRaw/appliedRepaidUsdcRaw）在已闭仓位上经历良性重组 #3 -> 仍按完整公式重算不丢项
+    const rawOldSnap = JSON.parse(eng.store.getMeta('deloop_applied:tx-r3-p12-closed-deloop')!) as Array<Record<string, unknown>>;
+    delete rawOldSnap[0]!.appliedSwapUsdcRaw;
+    delete rawOldSnap[0]!.appliedRepaidUsdcRaw;
+    eng.store.setMeta('deloop_applied:tx-r3-p12-closed-deloop', JSON.stringify(rawOldSnap));
+    const bhReorg3 = `0x${(blk + 3).toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(blk + 3, bhReorg3);
+    chain.receipts.set(closedDeloopHash, {
+      transactionHash: closedDeloopHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 3).toString(16)}`,
+      blockHash: bhReorg3,
+      status: '0x1',
+      gasUsed: '0x7a120',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_000n * 1_000_000n, 12_950n * 1_000_000n),
+      ],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 740, '旧格式快照闭仓良性重组仍须按完整公式保留 equity/hedgePnl/hedgeFee（4950-4000-200-10=740）');
+
+    // 清理 Part A 的 tip_confirmed，避免干扰 Part B
+    eng.store.updateTx({ ...eng.store.getTx('tx-r3-p12-closed-deloop')!, finalityState: 'finalized', updatedAt: nowMs });
+    alerts.length = 0;
+
+    // ---- Part B: 多笔 tip_confirmed 并发快照保护（deloop#30 + deloop#31；repay#32 + repay#33；open#34 + repay#35） ----
+    // B1: deloop #30（部分平仓）与 deloop #31（全平关闭）同时处于 tip_confirmed，低 nonce #30 良性重组严禁用前置快照覆盖 #31 已记账变化！
+    eng.store.insertPosition({
+      id: 'pos-r3-p12-multi-deloop',
+      mode: 'live',
+      status: 'closed',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 8_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt8k.toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: '0',
+      closedCollateralApyRaw: col10k.toString(),
+      repaidDebtUsdcRaw: debt8k.toString(),
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '22'.repeat(32),
+      closeTxHash: '0x' + '33'.repeat(32),
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: 950,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 10_000,
+      closedAt: nowMs - 10_000,
+    });
+    const deloopLowHash = '0x' + '32'.repeat(32);
+    const deloopHighHash = '0x' + '33'.repeat(32);
+    const newBhMulti = `0x${(blk + 4).toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(blk + 4, newBhMulti);
+    eng.store.insertTx({
+      id: 'tx-r3-p12-deloop-30',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r3-p12-multi-deloop',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: deloopLowHash,
+      nonce: 30,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: '0x' + '42'.repeat(32),
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '350000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0035,
+      equityUsdc: null,
+      debtDeltaUsdc: -3_000,
+      apyDelta: -4_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 5,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r3-p12-multi-deloop',
+        targetPositionIds: ['pos-r3-p12-multi-deloop'],
+        closeAll: false,
+        repaySharesRaw: (3_000n * 1_000_000n).toString(),
+        withdrawApyRaw: (4_000n * 10n ** 18n).toString(),
+        minUsdcOutRaw: (5_000n * 1_000_000n).toString(),
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+      }),
+      error: null,
+      createdAt: nowMs - 15_000,
+      updatedAt: nowMs - 15_000,
+    });
+    eng.store.setMeta('deloop_applied:tx-r3-p12-deloop-30', JSON.stringify([{
+      positionId: 'pos-r3-p12-multi-deloop',
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: '0',
+      prevRepaidDebtUsdcRaw: '0',
+      prevBorrowSharesRaw: debt8k.toString(),
+      prevCloseTxHash: null,
+      prevRealizedPnlUsdc: null,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+      appliedSwapUsdcRaw: (5_000n * 1_000_000n).toString(),
+      appliedRepaidUsdcRaw: (3_000n * 1_000_000n).toString(),
+    }]));
+    eng.store.insertTx({
+      id: 'tx-r3-p12-deloop-31',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r3-p12-multi-deloop',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: deloopHighHash,
+      nonce: 31,
+      targetBlock: blk + 1,
+      blockNumber: blk + 1,
+      blockHash: bhReorg1,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '350000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0035,
+      equityUsdc: null,
+      debtDeltaUsdc: -5_000,
+      apyDelta: -6_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 6,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r3-p12-multi-deloop',
+        targetPositionIds: ['pos-r3-p12-multi-deloop'],
+        closeAll: true,
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+      }),
+      error: null,
+      createdAt: nowMs - 10_000,
+      updatedAt: nowMs - 10_000,
+    });
+    // 让 #30 在新块 blk+4 良性重入，#31 保持在原块 bhReorg1
+    chain.receipts.set(deloopLowHash, {
+      transactionHash: deloopLowHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 4).toString(16)}`,
+      blockHash: newBhMulti,
+      status: '0x1',
+      gasUsed: '0x55730',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 3_050n * 1_000_000n, 5_020n * 1_000_000n),
+      ],
+    });
+    chain.receipts.set(deloopHighHash, {
+      transactionHash: deloopHighHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 1).toString(16)}`,
+      blockHash: bhReorg1,
+      status: '0x1',
+      logs: [],
+    });
+
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const tx30After = eng.store.getTx('tx-r3-p12-deloop-30')!;
+    assert.equal(tx30After.blockNumber, blk + 4, 'fl_txs 必须更新到新规范块号');
+    assert.equal(tx30After.blockHash, newBhMulti);
+    assert.equal(tx30After.debtDeltaUsdc, -3_050, 'fl_txs 必须同步新回执实际还债数据');
+    const posMultiAfter = eng.store.getPosition('pos-r3-p12-multi-deloop')!;
+    assert.equal(posMultiAfter.status, 'attention', '存在更高 Nonce 未终局交易时须标记 attention 交人工核对');
+    assert.equal(posMultiAfter.closedCollateralApyRaw, col10k.toString(), '严禁用低 Nonce 快照冲掉高 Nonce #31 的 closedCollateralApyRaw');
+    assert.equal(posMultiAfter.borrowSharesRaw, '0', '严禁用低 Nonce 快照冲掉高 Nonce #31 的 borrowSharesRaw');
+    assert.equal(posMultiAfter.repaidDebtUsdcRaw, debt8k.toString(), '严禁用低 Nonce 快照冲掉高 Nonce #31 的 repaidDebtUsdcRaw');
+    assert.equal(posMultiAfter.realizedPnlUsdc, 950, '严禁用低 Nonce 快照冲掉高 Nonce #31 的 realizedPnlUsdc');
+    assert.ok(alerts.some(a => a.includes('并发冲突告警') && a.includes('deloop#31')), '必须发出 apyx-fault 并发冲突告警');
+
+    // 清理 B1，验证 B2（operator_repay #32 + operator_repay #33）与 B3（open #34 + operator_repay #35）
+    eng.store.updateTx({ ...tx30After, finalityState: 'finalized', updatedAt: nowMs });
+    eng.store.updateTx({ ...eng.store.getTx('tx-r3-p12-deloop-31')!, finalityState: 'finalized', updatedAt: nowMs });
+    alerts.length = 0;
+
+    eng.store.insertPosition({
+      id: 'pos-r3-p12-multi-repay',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 8_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt8k.toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: (5_000n * 1_000_000n).toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: (3_000n * 1_000_000n).toString(),
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '23'.repeat(32),
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 10_000,
+      closedAt: null,
+    });
+    const repayLowHash = '0x' + '34'.repeat(32);
+    const repayHighHash = '0x' + '35'.repeat(32);
+    eng.store.insertTx({
+      id: 'tx-r3-p12-repay-32',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: repayLowHash,
+      nonce: 32,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: '0x' + '43'.repeat(32),
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '120000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0012,
+      equityUsdc: null,
+      debtDeltaUsdc: -2_000,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'operator_repay', marketId: MOCK_MARKET_ID, loanDecimals: 6 }),
+      error: null,
+      createdAt: nowMs - 15_000,
+      updatedAt: nowMs - 15_000,
+    });
+    eng.store.setMeta('repay_applied:tx-r3-p12-repay-32', JSON.stringify([{
+      positionId: 'pos-r3-p12-multi-repay',
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: '0',
+      prevRepaidDebtUsdcRaw: '0',
+      prevBorrowSharesRaw: debt8k.toString(),
+      prevCloseTxHash: null,
+      prevRealizedPnlUsdc: null,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+    }]));
+    eng.store.insertTx({
+      id: 'tx-r3-p12-repay-33',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: repayHighHash,
+      nonce: 33,
+      targetBlock: blk + 1,
+      blockNumber: blk + 1,
+      blockHash: bhReorg1,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '120000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0012,
+      equityUsdc: null,
+      debtDeltaUsdc: -1_000,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'operator_repay', marketId: MOCK_MARKET_ID, loanDecimals: 6 }),
+      error: null,
+      createdAt: nowMs - 10_000,
+      updatedAt: nowMs - 10_000,
+    });
+    chain.receipts.set(repayLowHash, {
+      transactionHash: repayLowHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 4).toString(16)}`,
+      blockHash: newBhMulti,
+      status: '0x1',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 4, VAULT_ADDR, 2_010n * 1_000_000n, 2_010n * 1_000_000n),
+      ],
+    });
+    chain.receipts.set(repayHighHash, {
+      transactionHash: repayHighHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 1).toString(16)}`,
+      blockHash: bhReorg1,
+      status: '0x1',
+      logs: [],
+    });
+
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getTx('tx-r3-p12-repay-32')?.blockNumber, blk + 4);
+    assert.equal(eng.store.getTx('tx-r3-p12-repay-32')?.debtDeltaUsdc, -2_010);
+    const posRepayAfter = eng.store.getPosition('pos-r3-p12-multi-repay')!;
+    assert.equal(posRepayAfter.status, 'attention');
+    assert.equal(posRepayAfter.borrowSharesRaw, (5_000n * 1_000_000n).toString(), '严禁用低 Nonce operator_repay 快照冲掉高 Nonce #33 的 borrowSharesRaw');
+    assert.equal(posRepayAfter.repaidDebtUsdcRaw, (3_000n * 1_000_000n).toString(), '严禁用低 Nonce operator_repay 快照冲掉高 Nonce #33 的 repaidDebtUsdcRaw');
+    assert.ok(alerts.some(a => a.includes('并发冲突告警') && a.includes('operator_repay#33')));
+
+    // 清理 B2，验证 B3（open #34 + operator_repay #35）：open 良性重组绝不得覆盖高 Nonce operator_repay 已扣减的 borrowSharesRaw
+    eng.store.updateTx({ ...eng.store.getTx('tx-r3-p12-repay-32')!, finalityState: 'finalized', updatedAt: nowMs });
+    eng.store.updateTx({ ...eng.store.getTx('tx-r3-p12-repay-33')!, finalityState: 'finalized', updatedAt: nowMs });
+    alerts.length = 0;
+
+    const openLowHash = '0x' + '36'.repeat(32);
+    const repayOverOpenHash = '0x' + '37'.repeat(32);
+    eng.store.insertPosition({
+      id: 'pos-r3-p12-open-conflict',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 6_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: (4_000n * 1_000_000n).toString(), // 已被 nonce #35 operator_repay 扣减了 2,000
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: (2_000n * 1_000_000n).toString(),
+      entryPriceUsdc: 1.0,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: openLowHash,
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 10_000,
+      closedAt: null,
+    });
+    eng.store.insertTx({
+      id: 'tx-r3-p12-open-34',
+      kind: 'open',
+      mode: 'live',
+      positionId: 'pos-r3-p12-open-conflict',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: openLowHash,
+      nonce: 34,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: '0x' + '44'.repeat(32),
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '400000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.004,
+      equityUsdc: 4_000,
+      debtDeltaUsdc: 6_000,
+      apyDelta: 10_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 5,
+      contextJson: null,
+      error: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+    });
+    eng.store.insertTx({
+      id: 'tx-r3-p12-repay-35',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: repayOverOpenHash,
+      nonce: 35,
+      targetBlock: blk + 1,
+      blockNumber: blk + 1,
+      blockHash: bhReorg1,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '120000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0012,
+      equityUsdc: null,
+      debtDeltaUsdc: -2_000,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'operator_repay', marketId: MOCK_MARKET_ID, loanDecimals: 6 }),
+      error: null,
+      createdAt: nowMs - 10_000,
+      updatedAt: nowMs - 10_000,
+    });
+    chain.receipts.set(openLowHash, {
+      transactionHash: openLowHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 4).toString(16)}`,
+      blockHash: newBhMulti,
+      status: '0x1',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_010n * 10n ** 18n, 6_005n * 1_000_000n),
+        {
+          address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+          data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_005n * 1_000_000n, 6_005n * 1_000_000n]),
+        },
+      ],
+    });
+    chain.receipts.set(repayOverOpenHash, {
+      transactionHash: repayOverOpenHash,
+      from: OP_ADDR,
+      blockNumber: `0x${(blk + 1).toString(16)}`,
+      blockHash: bhReorg1,
+      status: '0x1',
+      logs: [],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getTx('tx-r3-p12-open-34')?.blockNumber, blk + 4);
+    assert.equal(eng.store.getTx('tx-r3-p12-open-34')?.debtDeltaUsdc, 6_005);
+    const posOpenAfter = eng.store.getPosition('pos-r3-p12-open-conflict')!;
+    assert.equal(posOpenAfter.status, 'attention');
+    assert.equal(posOpenAfter.borrowSharesRaw, (4_000n * 1_000_000n).toString(), 'open 良性重组绝不得覆盖高 Nonce operator_repay #35 已扣减的 borrowSharesRaw');
+    assert.equal(posOpenAfter.collateralApyRaw, col10k.toString(), '并发冲突时不得覆写仓位数值字段');
+    assert.ok(alerts.some(a => a.includes('并发冲突告警') && a.includes('operator_repay#35')));
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 审查回归 [P1-3]：maybeRbfStuckNoDeadlineTx 遇欠价上限拒签时不消耗 RBF 配额、不写幽灵 inflight 行并保留告警', async () => {
+  const dir = tempDir('apyx-fl-r3-p13-rbf-guard-');
+  let nowMs = 1_850_000_000_000;
+  const blk = 26_950_000;
+  const chain = defaultMockChain({
+    blockNumber: blk,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk - 32,
+    operatorNonce: 60,
+    operatorEthWei: 5n * 10n ** 18n,
+    collateralApy: 10_000n * 10n ** 18n,
+    debtUsdc: 6_000n * 1_000_000n,
+    borrowShares: 6_000n * 1_000_000n,
+  });
+  const baseRpc = makeFakeRpc(chain);
+  const broadcastedRawTxs: string[] = [];
+  const wrappedRpc: RpcClient = {
+    async request(method, params, timeout) {
+      if (method === 'eth_maxPriorityFeePerGas') return '0x12a05f200'; // 5 gwei
+      if (method === 'eth_sendRawTransaction') {
+        const raw = String(params[0] ?? '');
+        broadcastedRawTxs.push(raw);
+        chain.sendRawTxCalls++;
+        return Transaction.from(raw).hash!;
+      }
+      return baseRpc.request(method, params, timeout);
+    },
+    async batch(calls, timeout) {
+      const res = await baseRpc.batch(calls, timeout);
+      return calls.map((c, idx) => {
+        if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x12a05f200' };
+        return res[idx]!;
+      });
+    },
+  };
+  const alerts: string[] = [];
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => wrappedRpc,
+    onAlert: (_cat, text) => alerts.push(text),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+    await eng.saveConfig({
+      requestId: 'r3-p13-cfg',
+      expectedRevision: 1,
+      config: {
+        ...DEFAULT_FLASH_LOOP_CONFIG,
+        submitMode: 'public_rpc',
+        maxGasGwei: 120,
+        priorityFeeGwei: 5,
+        enableBinanceHedge: false,
+      },
+    }, 'sess-r3-p13');
+
+    // 1) emergency_pause 原交易 maxFeePerGasWei = 1,400 gwei -> +25% 替换门槛 = 1,750 gwei > 默认 1,500 gwei 上限
+    //    planFlashLoopOperatorTx 必须拒签 409 gas_too_high，不消耗 RBF 配额、不写幽灵 inflight 行且保留告警！
+    eng.store.insertTx({
+      id: 'tx-r3-p13-stuck-pause',
+      kind: 'emergency_pause',
+      mode: 'live',
+      positionId: null,
+      status: 'inflight',
+      finalityState: 'pending',
+      txHash: '0x' + '61'.repeat(32),
+      nonce: 60,
+      targetBlock: blk,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: null,
+      debtDeltaUsdc: null,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({
+        kind: 'emergency_pause',
+        maxFeePerGasWei: (1_400n * 1_000_000_000n).toString(),
+        maxPriorityFeePerGasWei: (20n * 1_000_000_000n).toString(),
+      }),
+      error: null,
+      createdAt: nowMs - 130_000,
+      updatedAt: nowMs - 130_000,
+    });
+
+    await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 0, '超 maxGasWeiCap 欠价 RBF 必须被拒签，严禁广播');
+    assert.equal(eng.store.listPendingExecTxs('live', VAULT_ADDR, OP_ADDR).length, 1, '拒签时绝不得写入幽灵 inflight 行');
+    const rbfMetaPause = JSON.parse(eng.store.getMeta(`stuck_rbf:${VAULT_ADDR}:${OP_ADDR}:60`)!) as { attempts: number };
+    assert.equal(rbfMetaPause.attempts, 0, '拒签时绝不得消耗 MAX_STUCK_RBF_ATTEMPTS 配额');
+    assert.ok(alerts.some(a => a.includes('滞留告警')), '必须保留滞留告警');
+    assert.ok(alerts.some(a => a.includes('RBF 提价受限告警')), '应发出 RBF 提价受限告警提示');
+
+    // 2) emergency_pause 因 Operator ETH 余额偏紧触发 capByBalance < minMaxFeePerGasWei（500 gwei）拒签 -> 不消耗配额；
+    //    随后补足 ETH 余额，保留的配额应能顺利签发达标 RBF（maxFeePerGas >= 500 gwei）
+    for (const ptx of eng.store.listPendingExecTxs('live')) {
+      eng.store.updateTx({ ...ptx, status: 'replaced', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    broadcastedRawTxs.length = 0;
+    alerts.length = 0;
+    chain.operatorNonce = 62;
+    // emergencyPause gasLimit = 62,500; 余额设为 62,500 * 200 gwei -> capByBalance=200 gwei (< 500 gwei 门槛, >= baseFee+25 gwei)
+    chain.operatorEthWei = 62_500n * 200_000_000_000n;
+    eng.store.insertTx({
+      id: 'tx-r3-p13-stuck-pause-bal',
+      kind: 'emergency_pause',
+      mode: 'live',
+      positionId: null,
+      status: 'inflight',
+      finalityState: 'pending',
+      txHash: '0x' + '63'.repeat(32),
+      nonce: 62,
+      targetBlock: blk,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: null,
+      debtDeltaUsdc: null,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({
+        kind: 'emergency_pause',
+        maxFeePerGasWei: (400n * 1_000_000_000n).toString(), // +25% = 500 gwei
+        maxPriorityFeePerGasWei: (20n * 1_000_000_000n).toString(),
+      }),
+      error: null,
+      createdAt: nowMs - 130_000,
+      updatedAt: nowMs - 130_000,
+    });
+    await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 0, 'capByBalance 钳制低于 500 gwei 门槛必须拒签');
+    assert.equal(eng.store.listPendingExecTxs('live', VAULT_ADDR, OP_ADDR).length, 1, 'capByBalance 拒签绝不写幽灵 inflight 行');
+    assert.equal((JSON.parse(eng.store.getMeta(`stuck_rbf:${VAULT_ADDR}:${OP_ADDR}:62`)!) as { attempts: number }).attempts, 0, 'capByBalance 拒签绝不消耗配额');
+
+    // 补足 ETH 后重跑：未消耗的配额顺利签发达标 RBF（>= 500 gwei）
+    chain.operatorEthWei = 5n * 10n ** 18n;
+    await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 1, '补足 ETH 后保留配额应成功签发第 1 次达标 RBF');
+    const decodedPauseRbf = Transaction.from(broadcastedRawTxs[0]!);
+    assert.ok(decodedPauseRbf.maxFeePerGas! >= 500n * 1_000_000_000n, '达标 RBF maxFeePerGas 须 >= 500 gwei');
+    assert.equal((JSON.parse(eng.store.getMeta(`stuck_rbf:${VAULT_ADDR}:${OP_ADDR}:62`)!) as { attempts: number }).attempts, 1);
+
+    // 3) operator_repay 滞留同样验证 planFlashLoopSelfCancelTx 拒签 409 gas_too_high 不消耗配额、不写幽灵行
+    for (const ptx of eng.store.listPendingExecTxs('live')) {
+      eng.store.updateTx({ ...ptx, status: 'replaced', finalityState: 'finalized', updatedAt: nowMs });
+    }
+    broadcastedRawTxs.length = 0;
+    alerts.length = 0;
+    chain.operatorNonce = 61;
+    eng.store.insertTx({
+      id: 'tx-r3-p13-stuck-repay',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'inflight',
+      finalityState: 'pending',
+      txHash: '0x' + '62'.repeat(32),
+      nonce: 61,
+      targetBlock: blk,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: null,
+      debtDeltaUsdc: -1_000,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({
+        kind: 'operator_repay',
+        repayAssetsRaw: (1_000n * 1_000_000n).toString(),
+        repaySharesRaw: (1_000n * 1_000_000n).toString(),
+        maxAssetsInRaw: (1_000n * 1_000_000n).toString(),
+        preDebtUsdcRaw: (6_000n * 1_000_000n).toString(),
+        preBorrowSharesRaw: (6_000n * 1_000_000n).toString(),
+        maxFeePerGasWei: (1_400n * 1_000_000_000n).toString(),
+        maxPriorityFeePerGasWei: (20n * 1_000_000_000n).toString(),
+      }),
+      error: null,
+      createdAt: nowMs - 130_000,
+      updatedAt: nowMs - 130_000,
+    });
+    await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
+    assert.equal(broadcastedRawTxs.length, 0, 'self-cancel 欠价 RBF 必须被拒签');
+    assert.equal(eng.store.listPendingExecTxs('live', VAULT_ADDR, OP_ADDR).length, 1, 'self-cancel 拒签时绝不得写幽灵 inflight 行');
+    const rbfMetaRepay = JSON.parse(eng.store.getMeta(`stuck_rbf:${VAULT_ADDR}:${OP_ADDR}:61`)!) as { attempts: number };
+    assert.equal(rbfMetaRepay.attempts, 0, 'self-cancel 拒签时绝不得消耗配额');
+    assert.ok(alerts.some(a => a.includes('滞留告警')), 'self-cancel 拒签时必须保留滞留告警');
+    assert.ok(alerts.some(a => a.includes('RBF 提价受限告警')), 'self-cancel 拒签时应发出提价受限告警');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 Round-2 回归 [P1-1]：良性重组直达 finalized 须先校验并重算账本（RPC 抖动留 tip_confirmed 不删快照）且 findHigherNonceTipConflicts 覆盖已 finalized 更高 Nonce', async () => {
+  const dir = tempDir('apyx-fl-r3-r2-p11-benign-finalized-');
+  const nowMs = 1_855_000_000_000;
+  const blk = 26_960_000;
+  const col10k = 10_000n * 10n ** 18n;
+  const debt8k = 8_000n * 1_000_000n;
+  const alerts: string[] = [];
+  const logs: string[] = [];
+  const chain = defaultMockChain({
+    blockNumber: blk + 20,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk + 15,
+    operatorNonce: 65,
+    nonceAtBlock: () => 65,
+    collateralApy: 0n,
+    debtUsdc: 0n,
+    borrowShares: 0n,
+  });
+  const baseRpc = makeFakeRpc(chain);
+  let failFullReceiptFetch = false;
+  const customRpc: RpcClient = {
+    async request(method, params, timeout) {
+      if (failFullReceiptFetch && (method === 'eth_getBlockReceipts' || method === 'eth_getTransactionReceipt')) {
+        throw new RpcError(-32000, 'transient rpc timeout', method);
+      }
+      return baseRpc.request(method, params, timeout);
+    },
+    async batch(calls, timeout) {
+      return baseRpc.batch(calls, timeout);
+    },
+  };
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => customRpc,
+    onAlert: (_cat, text) => alerts.push(text),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: (m) => logs.push(m),
+  });
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+
+    // ---- 1A: 良性重组直达 finalized（blockNumber + blockHash 变化）：RPC 抖动须留 tip_confirmed 不删快照；恢复后重算闭仓账本再晋升 finalized ----
+    // 仓位：equity=4000, hedgePnl=(100-102.5)*80=-200, hedgeFee=10；初始 tip_confirmed 闭仓 swap=13000, repaid=8000 -> realizedPnl=790
+    eng.store.insertPosition({
+      id: 'pos-r2-p11-direct-final',
+      mode: 'live',
+      status: 'closed',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 8_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt8k.toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: '0',
+      closedCollateralApyRaw: col10k.toString(),
+      repaidDebtUsdcRaw: debt8k.toString(),
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '71'.repeat(32),
+      closeTxHash: '0x' + '72'.repeat(32),
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0.8,
+      targetHedgeQty: '80',
+      hedgeQty: '80',
+      unwoundHedgeQty: '80',
+      hedgeAvgPrice: '100',
+      unwindAvgPrice: '102.5',
+      hedgeFeeUsdc: 10,
+      realizedPnlUsdc: 790,
+      attentionReason: null,
+      createdAt: nowMs - 120_000,
+      updatedAt: nowMs - 60_000,
+      closedAt: nowMs - 60_000,
+    });
+    const directDeloopHash = '0x' + '72'.repeat(32);
+    const oldBh50 = '0x' + '81'.repeat(32);
+    const newBlk50 = blk + 2;
+    const newBh50 = `0x${newBlk50.toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(newBlk50, newBh50);
+    eng.store.insertTx({
+      id: 'tx-r2-p11-deloop-50',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r2-p11-direct-final',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: directDeloopHash,
+      nonce: 50,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: oldBh50,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '500000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.005,
+      equityUsdc: null,
+      debtDeltaUsdc: -8_000,
+      apyDelta: -10_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 5,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r2-p11-direct-final',
+        targetPositionIds: ['pos-r2-p11-direct-final'],
+        closeAll: true,
+        repaySharesRaw: debt8k.toString(),
+        withdrawApyRaw: col10k.toString(),
+        minUsdcOutRaw: (12_500n * 1_000_000n).toString(),
+        routerMode: 'paraswap',
+        enableBinanceHedge: false,
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+      }),
+      error: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 60_000,
+    });
+    eng.store.setMeta('deloop_applied:tx-r2-p11-deloop-50', JSON.stringify([{
+      positionId: 'pos-r2-p11-direct-final',
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: '0',
+      prevRepaidDebtUsdcRaw: '0',
+      prevBorrowSharesRaw: debt8k.toString(),
+      prevCloseTxHash: null,
+      prevRealizedPnlUsdc: null,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+      appliedSwapUsdcRaw: (13_000n * 1_000_000n).toString(),
+      appliedRepaidUsdcRaw: debt8k.toString(),
+    }]));
+    // 良性重组直达 finalized 块 newBlk50：swap=12,920, repaid=8,010 -> net=4,910 -> realizedPnl = 4910 - 4000 - 200 - 10 = 700
+    chain.receipts.set(directDeloopHash, {
+      transactionHash: directDeloopHash,
+      from: OP_ADDR,
+      blockNumber: `0x${newBlk50.toString(16)}`,
+      blockHash: newBh50,
+      status: '0x1',
+      gasUsed: '0x7c830', // 510,000
+      effectiveGasPrice: '0x2540be400', // 10 gwei
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 8_010n * 1_000_000n, 12_920n * 1_000_000n),
+      ],
+    });
+
+    // 第 1 拍：拉取完整回执遇瞬态 RPC 抖动 -> 严禁直接晋升 finalized 或删除快照！
+    failFullReceiptFetch = true;
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getTx('tx-r2-p11-deloop-50')?.finalityState, 'tip_confirmed', '拉取完整回执失败时严禁晋升 finalized');
+    assert.notEqual(eng.store.getMeta('deloop_applied:tx-r2-p11-deloop-50'), null, '拉取完整回执失败时严禁提前清理 deloop_applied 快照');
+    assert.equal(eng.store.getPosition('pos-r2-p11-direct-final')?.realizedPnlUsdc, 790);
+
+    // 第 2 拍：RPC 恢复 -> 先重解新回执更新账本，再晋升 finalized 并清理快照
+    failFullReceiptFetch = false;
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const tx50After = eng.store.getTx('tx-r2-p11-deloop-50')!;
+    assert.equal(tx50After.finalityState, 'finalized');
+    assert.equal(tx50After.blockNumber, newBlk50);
+    assert.equal(tx50After.blockHash, newBh50);
+    assert.equal(tx50After.finalizedBlockHash, newBh50);
+    assert.equal(tx50After.gasUsed, '510000', '须保留 syncBenignReorgReceipt 写入的新 gasUsed');
+    assert.equal(tx50After.debtDeltaUsdc, -8_010, '须保留 syncBenignReorgReceipt 写入的新 debtDeltaUsdc');
+    assert.equal(eng.store.getMeta('deloop_applied:tx-r2-p11-deloop-50'), null, '重算并晋升 finalized 后再清理快照');
+    const pos50After = eng.store.getPosition('pos-r2-p11-direct-final')!;
+    assert.equal(pos50After.realizedPnlUsdc, 700, '良性重组直达 finalized 须按新规范回执重算已闭仓 realizedPnl（700）');
+    assert.equal(pos50After.repaidDebtUsdcRaw, (8_010n * 1_000_000n).toString());
+
+    // ---- 1B: 同块高但 blockHash 变化的良性重组直达 finalized -> 触发 open 抵押偏移 attention 与告警，且不被后续 updateTx 抹掉 ----
+    alerts.length = 0;
+    const openDirectHash = '0x' + '73'.repeat(32);
+    const blk51 = blk + 3;
+    const oldBh51 = '0x' + '82'.repeat(32);
+    const newBh51 = `0x${blk51.toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(blk51, newBh51);
+    eng.store.insertPosition({
+      id: 'pos-r2-p11-open-same-height',
+      mode: 'live',
+      status: 'hedged',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 6_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: (6_000n * 1_000_000n).toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: (6_000n * 1_000_000n).toString(),
+      closedCollateralApyRaw: '0',
+      repaidDebtUsdcRaw: '0',
+      entryPriceUsdc: 1.0,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: openDirectHash,
+      closeTxHash: null,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0.8,
+      targetHedgeQty: '80',
+      hedgeQty: '80',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: '100',
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 5,
+      realizedPnlUsdc: null,
+      attentionReason: null,
+      createdAt: nowMs - 50_000,
+      updatedAt: nowMs - 50_000,
+      closedAt: null,
+    });
+    eng.store.insertTx({
+      id: 'tx-r2-p11-open-51',
+      kind: 'open',
+      mode: 'live',
+      positionId: 'pos-r2-p11-open-same-height',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: openDirectHash,
+      nonce: 51,
+      targetBlock: blk51,
+      blockNumber: blk51,
+      blockHash: oldBh51,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '400000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.004,
+      equityUsdc: 4_000,
+      debtDeltaUsdc: 6_000,
+      apyDelta: 10_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk51 + 5,
+      contextJson: JSON.stringify({ kind: 'open', marketId: MOCK_MARKET_ID, loanDecimals: 6 }),
+      error: null,
+      createdAt: nowMs - 50_000,
+      updatedAt: nowMs - 50_000,
+    });
+    chain.receipts.set(openDirectHash, {
+      transactionHash: openDirectHash,
+      from: OP_ADDR,
+      blockNumber: `0x${blk51.toString(16)}`,
+      blockHash: newBh51,
+      status: '0x1',
+      gasUsed: '0x64190', // 410,000
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 1, FLASH_LOOP_CONTRACTS.paraswapV62, 10_300n * 10n ** 18n, 6_050n * 1_000_000n),
+        {
+          address: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+          topics: [MORPHO_BORROW_TOPIC, MOCK_MARKET_ID, padTopicAddr(VAULT_ADDR)],
+          data: coder.encode(['address', 'uint256', 'uint256'], [VAULT_ADDR, 6_050n * 1_000_000n, 6_055n * 1_000_000n]),
+        },
+      ],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const tx51After = eng.store.getTx('tx-r2-p11-open-51')!;
+    assert.equal(tx51After.finalityState, 'finalized');
+    assert.equal(tx51After.blockHash, newBh51);
+    assert.equal(tx51After.finalizedBlockHash, newBh51);
+    assert.equal(tx51After.apyDelta, 10_300);
+    const pos51After = eng.store.getPosition('pos-r2-p11-open-same-height')!;
+    assert.equal(pos51After.status, 'attention', '同块高换哈希良性重组直达 finalized 引发的 attention 不得被覆盖');
+    assert.equal(pos51After.collateralApyRaw, (10_300n * 10n ** 18n).toString());
+    assert.equal(pos51After.borrowSharesRaw, (6_055n * 1_000_000n).toString());
+    assert.ok(alerts.some(a => a.includes('对冲偏移告警')), '必须发出对冲偏移告警');
+
+    // ---- 1C: findHigherNonceTipConflicts 必须检测已 finalized 的更高 Nonce 交易，防止低 Nonce 直达 finalized 良性重组用前置快照覆盖后续账本 ----
+    alerts.length = 0;
+    const deloop60Hash = '0x' + '74'.repeat(32);
+    const deloop61Hash = '0x' + '75'.repeat(32);
+    const oldBh60 = '0x' + '83'.repeat(32);
+    const newBlk60 = blk + 5;
+    const newBh60 = `0x${newBlk60.toString(16).padStart(64, '0')}`;
+    const bh61 = `0x${(blk + 6).toString(16).padStart(64, '0')}`;
+    chain.blockHashes.set(newBlk60, newBh60);
+    chain.blockHashes.set(blk + 6, bh61);
+    eng.store.insertPosition({
+      id: 'pos-r2-p11-finalized-higher',
+      mode: 'live',
+      status: 'closed',
+      vaultAddress: VAULT_ADDR,
+      binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      equityUsdc: 4_000,
+      debtUsdc: 8_000,
+      collateralApy: 10_000,
+      equityUsdcRaw: (4_000n * 1_000_000n).toString(),
+      debtUsdcRaw: debt8k.toString(),
+      collateralApyRaw: col10k.toString(),
+      borrowSharesRaw: '0',
+      closedCollateralApyRaw: col10k.toString(),
+      repaidDebtUsdcRaw: debt8k.toString(),
+      entryPriceUsdc: 1.2,
+      entryAnchorCr: 0.99,
+      entryVaultRate: 1.45,
+      routerUsed: 'paraswap',
+      openTxHash: '0x' + '76'.repeat(32),
+      closeTxHash: deloop61Hash,
+      hedgeSymbol: 'STRCUSDT',
+      hedgeRatio: 0,
+      targetHedgeQty: '0',
+      hedgeQty: '0',
+      unwoundHedgeQty: '0',
+      hedgeAvgPrice: null,
+      unwindAvgPrice: null,
+      hedgeFeeUsdc: 0,
+      realizedPnlUsdc: 950,
+      attentionReason: null,
+      createdAt: nowMs - 60_000,
+      updatedAt: nowMs - 10_000,
+      closedAt: nowMs - 10_000,
+    });
+    // 更高 Nonce #61 已经处于 finalized（快照已删），仅保留 contextJson/positionId
+    eng.store.insertTx({
+      id: 'tx-r2-p11-deloop-61-final',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r2-p11-finalized-higher',
+      status: 'confirmed',
+      finalityState: 'finalized',
+      finalizedBlockHash: bh61,
+      txHash: deloop61Hash,
+      nonce: 61,
+      targetBlock: blk + 6,
+      blockNumber: blk + 6,
+      blockHash: bh61,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '350000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0035,
+      equityUsdc: null,
+      debtDeltaUsdc: -5_000,
+      apyDelta: -6_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 10,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r2-p11-finalized-higher',
+        targetPositionIds: ['pos-r2-p11-finalized-higher'],
+        closeAll: true,
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+      }),
+      error: null,
+      createdAt: nowMs - 15_000,
+      updatedAt: nowMs - 10_000,
+    });
+    // 更低 Nonce #60 仍处于 tip_confirmed，本拍良性重组直达 finalized
+    eng.store.insertTx({
+      id: 'tx-r2-p11-deloop-60-tip',
+      kind: 'deloop',
+      mode: 'live',
+      positionId: 'pos-r2-p11-finalized-higher',
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: deloop60Hash,
+      nonce: 60,
+      targetBlock: blk + 4,
+      blockNumber: blk + 4,
+      blockHash: oldBh60,
+      submitMode: 'bundle',
+      routerMode: 'paraswap',
+      builderSummaryJson: null,
+      gasUsed: '350000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0035,
+      equityUsdc: null,
+      debtDeltaUsdc: -3_000,
+      apyDelta: -4_000,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: blk + 9,
+      contextJson: JSON.stringify({
+        kind: 'deloop',
+        positionId: 'pos-r2-p11-finalized-higher',
+        targetPositionIds: ['pos-r2-p11-finalized-higher'],
+        closeAll: false,
+        repaySharesRaw: (3_000n * 1_000_000n).toString(),
+        withdrawApyRaw: (4_000n * 10n ** 18n).toString(),
+        minUsdcOutRaw: (5_000n * 1_000_000n).toString(),
+        marketId: MOCK_MARKET_ID,
+        loanDecimals: 6,
+      }),
+      error: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+    });
+    eng.store.setMeta('deloop_applied:tx-r2-p11-deloop-60-tip', JSON.stringify([{
+      positionId: 'pos-r2-p11-finalized-higher',
+      prevStatus: 'hedged',
+      prevClosedCollateralApyRaw: '0',
+      prevRepaidDebtUsdcRaw: '0',
+      prevBorrowSharesRaw: debt8k.toString(),
+      prevCloseTxHash: null,
+      prevRealizedPnlUsdc: null,
+      prevClosedAt: null,
+      prevAttentionReason: null,
+      appliedSwapUsdcRaw: (5_000n * 1_000_000n).toString(),
+      appliedRepaidUsdcRaw: (3_000n * 1_000_000n).toString(),
+    }]));
+    chain.receipts.set(deloop60Hash, {
+      transactionHash: deloop60Hash,
+      from: OP_ADDR,
+      blockNumber: `0x${newBlk60.toString(16)}`,
+      blockHash: newBh60,
+      status: '0x1',
+      gasUsed: '0x55730',
+      effectiveGasPrice: '0x2540be400',
+      logs: [
+        makePositionAdjustedLog(VAULT_ADDR, OP_ADDR, 2, FLASH_LOOP_CONTRACTS.paraswapV62, 3_080n * 1_000_000n, 5_040n * 1_000_000n),
+      ],
+    });
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    const tx60After = eng.store.getTx('tx-r2-p11-deloop-60-tip')!;
+    assert.equal(tx60After.finalityState, 'finalized');
+    assert.equal(tx60After.blockNumber, newBlk60);
+    assert.equal(tx60After.blockHash, newBh60);
+    assert.equal(tx60After.debtDeltaUsdc, -3_080);
+    assert.equal(eng.store.getMeta('deloop_applied:tx-r2-p11-deloop-60-tip'), null);
+    const pos60After = eng.store.getPosition('pos-r2-p11-finalized-higher')!;
+    assert.equal(pos60After.status, 'attention', '命中已 finalized 更高 Nonce #61 时须标 attention');
+    assert.equal(pos60After.borrowSharesRaw, '0', '严禁用低 Nonce #60 前置快照覆写已 finalized 高 Nonce #61 的 borrowSharesRaw');
+    assert.equal(pos60After.closedCollateralApyRaw, col10k.toString(), '严禁覆写已 finalized 高 Nonce #61 的 closedCollateralApyRaw');
+    assert.equal(pos60After.realizedPnlUsdc, 950, '严禁覆写已 finalized 高 Nonce #61 的 realizedPnlUsdc');
+    assert.ok(alerts.some(a => a.includes('并发冲突告警') && a.includes('deloop#61')), '并发冲突告警须指出已 finalized 的 deloop#61');
+    assert.ok(logs.some(m => m.includes('拉取规范完整回执失败')), '瞬态 RPC 抖动时应记录保留 tip_confirmed 重试日志');
+  } finally {
+    await eng.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 Round-2 回归 [P2-1]：runReconcileTipConfirmedFinality 优先取 finalRes.replacementTxHash，emergency_pause 己方同 Nonce RBF 替换跳过 security 熔断', async () => {
+  const dir = tempDir('apyx-fl-r3-r2-p21-ep-rbf-');
+  const nowMs = 1_856_000_000_000;
+  const blk = 26_970_000;
+  const canonBlk = blk + 1;
+  const epOrigHash = '0x' + '91'.repeat(32);
+  const epRbfHash = '0x' + '92'.repeat(32);
+  const epNonEpHash = '0x' + '93'.repeat(32);
+  const epOrig71Hash = '0x' + '94'.repeat(32);
+  const epOrig72Hash = '0x' + '95'.repeat(32);
+  const canonBh = `0x${canonBlk.toString(16).padStart(64, '0')}`;
+  const chain = defaultMockChain({
+    blockNumber: blk + 20,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk + 15,
+    operatorNonce: 73,
+    nonceAtBlock: (b: number) => (b >= canonBlk ? 73 : 70),
+    collateralApy: 10_000n * 10n ** 18n,
+    debtUsdc: 6_000n * 1_000_000n,
+    borrowShares: 6_000n * 1_000_000n,
+  });
+  chain.blockHashes.set(canonBlk, canonBh);
+  chain.blockTxs = new Map([
+    [canonBlk, [{ hash: epRbfHash.toUpperCase().replace('0X', '0x'), from: OP_ADDR, nonce: `0x${(70).toString(16)}` }]],
+  ]);
+  const logs: string[] = [];
+  const eng = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance({ bid: '100.00', ask: '100.00', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: (m) => logs.push(m),
+  });
+
+  try {
+    await eng.setupWallet(BASE_WALLET);
+    await eng.saveConfig({
+      requestId: 'r2-p21-cfg',
+      expectedRevision: 1,
+      config: { ...DEFAULT_FLASH_LOOP_CONFIG, enableBinanceHedge: false },
+    }, 'sess-r2-p21');
+    await eng.start({ requestId: 'r2-p21-start', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR }, 'sess-r2-p21');
+    // 预设 ops 级暂停（非 security），验证己方 emergency_pause 同 Nonce RBF 替代不会误升级为 security 熔断
+    eng.store.setMeta('halt_reason', '运维手动急停');
+    eng.store.setMeta('halt_kind', 'ops');
+
+    // 1) 端到端走 runReconcileTipConfirmedFinality：tx-ep-orig (tip_confirmed, nonce=70) 被己方同 Nonce emergency_pause (epRbfHash) 替代
+    eng.store.insertTx({
+      id: 'tx-r2-p21-ep-orig-70',
+      kind: 'emergency_pause',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'tip_confirmed',
+      txHash: epOrigHash,
+      nonce: 70,
+      targetBlock: blk,
+      blockNumber: blk,
+      blockHash: '0x' + 'a0'.repeat(32),
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '50000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0005,
+      equityUsdc: null,
+      debtDeltaUsdc: null,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'emergency_pause', reason: 'test' }),
+      error: null,
+      createdAt: nowMs - 30_000,
+      updatedAt: nowMs - 30_000,
+    });
+    eng.store.insertTx({
+      id: 'tx-r2-p21-ep-rbf-70',
+      kind: 'emergency_pause',
+      mode: 'live',
+      positionId: null,
+      status: 'inflight',
+      finalityState: 'pending',
+      txHash: epRbfHash,
+      nonce: 70,
+      targetBlock: canonBlk,
+      blockNumber: null,
+      blockHash: null,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      feeEth: null,
+      equityUsdc: null,
+      debtDeltaUsdc: null,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'emergency_pause', reason: 'test', rbfForTxId: 'tx-r2-p21-ep-orig-70', rbfAttempt: 1 }),
+      error: null,
+      createdAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+    });
+
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    if (eng.store.getTx('tx-r2-p21-ep-orig-70')?.finalityState !== 'reorged') {
+      await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    }
+    const epOrigAfter = eng.store.getTx('tx-r2-p21-ep-orig-70')!;
+    assert.equal(epOrigAfter.status, 'replaced');
+    assert.equal(epOrigAfter.finalityState, 'reorged');
+    assert.equal(epOrigAfter.replacementTxHash, epRbfHash, '须优先采信并规范化 finalRes.replacementTxHash');
+    assert.equal(eng.store.getMeta('halt_kind'), 'ops', '己方同 Nonce emergency_pause RBF 替代不得将 halt_kind 升级为 security');
+    assert.equal(eng.store.getMeta('halt_reason'), '运维手动急停');
+    assert.ok(logs.some(m => m.includes('伴生应急急停交易') && m.includes('不触发安全熔断')), '应写日志记录伴生应急急停交易免熔断');
+
+    // 2) emergency_pause 被同 Nonce 己方非 emergency_pause 交易（如 operator_repay）替代 -> 仍必须触发 security 级熔断！
+    eng.store.insertTx({
+      id: 'tx-r2-p21-non-ep-71',
+      kind: 'operator_repay',
+      mode: 'live',
+      positionId: null,
+      status: 'confirmed',
+      finalityState: 'finalized',
+      txHash: epNonEpHash,
+      nonce: 71,
+      targetBlock: canonBlk,
+      blockNumber: canonBlk,
+      blockHash: canonBh,
+      submitMode: 'public_rpc',
+      routerMode: null,
+      builderSummaryJson: null,
+      gasUsed: '120000',
+      effectiveGasPriceWei: '10000000000',
+      feeEth: 0.0012,
+      equityUsdc: null,
+      debtDeltaUsdc: -500,
+      apyDelta: null,
+      walletAddress: VAULT_ADDR,
+      operatorAddress: OP_ADDR,
+      deadlineBlock: null,
+      contextJson: JSON.stringify({ kind: 'operator_repay' }),
+      error: null,
+      createdAt: nowMs - 15_000,
+      updatedAt: nowMs - 15_000,
+    });
+    const epOrig71 = {
+      ...epOrigAfter,
+      id: 'tx-r2-p21-ep-orig-71',
+      status: 'confirmed' as const,
+      finalityState: 'tip_confirmed' as const,
+      finalizedBlockHash: null,
+      replacementTxHash: null,
+      txHash: epOrig71Hash,
+      nonce: 71,
+      error: null,
+    };
+    eng.store.insertTx(epOrig71);
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof epOrig71,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(epOrig71, 'replaced', canonBh, epNonEpHash, 'replaced by operator_repay', new AbortController().signal);
+    assert.equal(eng.store.getMeta('halt_kind'), 'security', 'emergency_pause 被非 emergency_pause 交易替代必须触发 security 熔断');
+
+    // 3) emergency_pause 链上 reverted -> 必须触发 security 级熔断！
+    eng.store.setMeta('halt_kind', 'ops');
+    eng.store.setMeta('halt_reason', 'reset for revert test');
+    const epOrig72 = {
+      ...epOrig71,
+      id: 'tx-r2-p21-ep-orig-72',
+      txHash: epOrig72Hash,
+      nonce: 72,
+    };
+    eng.store.insertTx(epOrig72);
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof epOrig72,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(epOrig72, 'reverted', canonBh, null, 'reverted on finalized chain', new AbortController().signal);
+    assert.equal(eng.store.getMeta('halt_kind'), 'security', 'emergency_pause 遭遇 reverted 必须触发 security 熔断');
+
+    // 4) Round-3 P2：伴生 emergency_pause 已终局 reverted 时不得豁免 security 熔断，且 listConfirmedTxsAfterNonce 按 operatorAddress 隔离
+    eng.store.setMeta('halt_kind', 'ops');
+    eng.store.setMeta('halt_reason', 'reset for reverted companion ep test');
+    const epRevertedRbfHash = `0x${'dd'.repeat(32)}`;
+    const epOrig73Hash = `0x${'de'.repeat(32)}`;
+    eng.store.insertTx({
+      ...epOrig71,
+      id: 'tx-r3-p2-ep-rbf-reverted',
+      txHash: epRevertedRbfHash,
+      nonce: 73,
+      status: 'reverted',
+      finalityState: 'finalized',
+    });
+    const epOrig73 = {
+      ...epOrig71,
+      id: 'tx-r3-p2-ep-orig-73',
+      txHash: epOrig73Hash,
+      nonce: 73,
+    };
+    eng.store.insertTx(epOrig73);
+    await (eng as unknown as {
+      handleReorgedTx(
+        tx: typeof epOrig73,
+        outcome: 'reverted' | 'replaced',
+        finalizedBlockHash: string | null,
+        replacementTxHash: string | null,
+        reason: string,
+        signal: AbortSignal,
+      ): Promise<void>;
+    }).handleReorgedTx(epOrig73, 'replaced', canonBh, epRevertedRbfHash, 'replaced by reverted companion ep', new AbortController().signal);
+    assert.equal(eng.store.getMeta('halt_kind'), 'security', '伴生 emergency_pause 已 reverted 时不得豁免 security 熔断');
+
+    const oldOpAddr = '0x9999999999999999999999999999999999999999';
+    eng.store.insertTx({
+      ...epOrig71,
+      id: 'tx-r3-p2-old-op-nonce99',
+      kind: 'operator_repay',
+      operatorAddress: oldOpAddr,
+      txHash: `0x${'df'.repeat(32)}`,
+      nonce: 99,
+      status: 'confirmed',
+      finalityState: 'finalized',
+    });
+    const sameOpHigher = eng.store.listConfirmedTxsAfterNonce('live', epOrig71.walletAddress!, 10, epOrig71.operatorAddress);
+    assert.equal(sameOpHigher.some(t => t.id === 'tx-r3-p2-old-op-nonce99'), false, '轮换 Operator 后旧 Operator 的历史高 nonce 不得误报冲突');
+    const oldOpHigher = eng.store.listConfirmedTxsAfterNonce('live', epOrig71.walletAddress!, 10, oldOpAddr);
+    assert.equal(oldOpHigher.some(t => t.id === 'tx-r3-p2-old-op-nonce99'), true, '同 Operator 更高 nonce 已终局交易须能检出');
+  } finally {
+    await eng.drain();
     rmSync(dir, { recursive: true, force: true });
   }
 });

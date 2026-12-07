@@ -160,6 +160,9 @@ export const APYX_MORPHO_ALERT_MIN_TVL_USD = 500_000;
 const APX_SUPPLY_BASELINE_WINDOW_MS = 24 * 3_600_000;
 const MAX_REPORTED_TXS = 200;
 const MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL = 3;
+const MAX_PENDING_DUMP_ALERTS = 50;
+const PENDING_DUMP_ALERT_TTL_MS = 24 * 3_600_000;
+const MAX_SANE_VAULT_RATE = 100;
 const MAX_MESSAGE_CHARS = 1_400;
 const ETH_BLOCK_MS = 12_000;
 /** 正常增量扫描固定回看 2 块，覆盖公开 RPC 备节点 1–2 块同步滞后与链顶 1 块重组（配合 txHash 持久去重，零额外请求）。 */
@@ -554,7 +557,12 @@ function parseVaultRatePeakMeta(raw: string | null): VaultRatePeakMeta | null {
     if (parsed.peak === null) {
       return resetAt !== null ? { peak: null, observedAt, resetAt } : null;
     }
-    if (typeof parsed.peak !== 'number' || !Number.isFinite(parsed.peak) || parsed.peak <= 0) return null;
+    if (
+      typeof parsed.peak !== 'number'
+      || !Number.isFinite(parsed.peak)
+      || parsed.peak <= 0
+      || parsed.peak > MAX_SANE_VAULT_RATE
+    ) return null;
     return resetAt !== null ? { peak: parsed.peak, observedAt, resetAt } : { peak: parsed.peak, observedAt };
   } catch {
     return null;
@@ -600,6 +608,7 @@ export interface ApyxAlertEngine {
   evaluateSnapshot(snapshot: ApyxSnapshotView, at: number): void;
   syncVaultRatePeak?(peak: number, at: number): void;
   resetVaultRatePeak?(peak: number | null, at: number): void;
+  resetSupplyBaseline?(supply: number, at: number): void;
   summary(): ApyxAlertsSummary;
   view(): ApyxAlertsView;
   save(body: unknown): ApyxAlertsView;
@@ -638,6 +647,7 @@ interface PendingApyxAlert {
   value: number | null;
   threshold: number | null;
   stateCommit?: ApyxStateCommit;
+  onSettled?: (delivered: ApyxAlertDelivered) => void;
 }
 
 const SEVERITY_PRIORITY: Readonly<Record<ApyxAlertSeverity, number>> = {
@@ -821,6 +831,149 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   // 推送入队失败时保留规则武装状态并做有界退避重试，避免关键告警永久丢失或刷爆内存历史
   const ENQUEUE_RETRY_BACKOFFS_MS = [0, 15_000, 60_000, 300_000] as const;
   const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number }>();
+  const pendingDumpAlerts = new Map<string, {
+    tx: AggregatedApxDumpTx;
+    attempts: number;
+    lastAttemptAt: number;
+    nextRetryAt: number;
+    firstSeenAt: number;
+  }>();
+  const inFlightDumpTxs = new Set<string>();
+
+  function commitReportedTx(txHash: string): boolean {
+    pendingDumpAlerts.delete(txHash);
+    if (reportedTxSet.has(txHash)) return false;
+    reportedTxSet.add(txHash);
+    swapCursor.reportedTxs.push(txHash);
+    return true;
+  }
+
+  function queuePendingDumpAlert(tx: AggregatedApxDumpTx, at: number, cooldownMs: number): void {
+    const prev = pendingDumpAlerts.get(tx.txHash);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const rawBackoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+    const backoffMs = Math.min(rawBackoff, cooldownMs);
+    pendingDumpAlerts.set(tx.txHash, {
+      tx,
+      attempts,
+      lastAttemptAt: at,
+      nextRetryAt: at + backoffMs,
+      firstSeenAt: prev?.firstSeenAt ?? at,
+    });
+    while (pendingDumpAlerts.size > MAX_PENDING_DUMP_ALERTS) {
+      const oldestKey = pendingDumpAlerts.keys().next().value;
+      if (oldestKey === undefined) break;
+      pendingDumpAlerts.delete(oldestKey);
+    }
+    log(`apyx-alerts: 大额砸盘告警 tx ${shortHex(tx.txHash)} 推送入队失败（第 ${attempts} 次），暂不提交已报去重集合（下次重试延迟 ${Math.round(backoffMs / 1_000)}s）`);
+  }
+
+  function emitLargeDumpBatch(
+    rawTxs: readonly AggregatedApxDumpTx[],
+    snapshot: ApyxSnapshotView,
+    threshold: number,
+    cooldownMs: number,
+    at: number,
+  ): void {
+    const txs = rawTxs.filter(tx => !reportedTxSet.has(tx.txHash) && !inFlightDumpTxs.has(tx.txHash));
+    if (txs.length === 0) return;
+    for (const tx of txs) inFlightDumpTxs.add(tx.txHash);
+
+    const directCount = txs.length <= MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL
+      ? txs.length
+      : MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL - 1;
+
+    for (let i = 0; i < directCount; i++) {
+      const tx = txs[i]!;
+      const crRef = snapshot.protocol.estimatedLiveCr ?? snapshot.protocol.cappedCr;
+      const crLabel = snapshot.protocol.estimatedLiveCr !== null ? '实时 CR' : '官方 CR';
+      const execDisc = crRef !== null && crRef > 0
+        ? roundNum(((tx.avgPrice - crRef) / crRef) * 100, 2)
+        : null;
+      const splitNote = tx.swapCount > 1 ? `（同笔交易拆 ${tx.swapCount} 次换币）` : '';
+      const sev: ApyxAlertSeverity = tx.soldApxUsd >= threshold * 2 ? 'critical' : 'warning';
+      const accent: FeishuTextColor = sev === 'critical' ? 'red' : 'orange';
+      emitAlert({
+        at,
+        kind: 'apx_dump_tx',
+        severity: sev,
+        value: tx.soldApxUsd,
+        threshold,
+        title: 'apxUSD 大额砸盘',
+        summary: `Curve 主池单笔卖出 ${fmtAmount(tx.soldApxUsd)} apxUSD → ${fmtAmount(tx.boughtUsdc)} USDC${splitNote}，均价 ${fmtPrice(tx.avgPrice)}`
+          + (execDisc !== null ? `（较${crLabel} ${fmtSignedPct(execDisc)}）` : '')
+          + ` · #${tx.blockNumber}`,
+        metrics: [
+          {
+            label: '卖出规模',
+            value: `${fmtAmount(tx.soldApxUsd)} apxUSD`,
+            color: accent,
+            sub: `换得 ${fmtAmount(tx.boughtUsdc)} USDC`,
+          },
+          {
+            label: '成交均价',
+            value: fmtPrice(tx.avgPrice),
+            sub: execDisc !== null ? `较${crLabel} ${fmtSignedPct(execDisc)}` : null,
+            subColor: execDisc !== null && execDisc < 0 ? accent : 'grey',
+          },
+        ],
+        detail: `Curve 主池${tx.swapCount > 1 ? ` · 同笔交易拆 ${tx.swapCount} 次换币` : ''} · 区块 #${tx.blockNumber} · tx ${shortHex(tx.txHash)}`,
+        includeMarketFooter: true,
+        onSettled: delivered => {
+          inFlightDumpTxs.delete(tx.txHash);
+          if (delivered !== 'failed') {
+            if (commitReportedTx(tx.txHash)) persistSwapCursor(at);
+          } else {
+            queuePendingDumpAlert(tx, at, cooldownMs);
+          }
+        },
+      });
+    }
+
+    if (txs.length > directCount) {
+      const rest = txs.slice(directCount);
+      const restSold = roundDigits(rest.reduce((s, t) => s + t.soldApxUsd, 0), 2);
+      const restBought = roundDigits(rest.reduce((s, t) => s + t.boughtUsdc, 0), 2);
+      const restAvg = restSold > 0 ? roundDigits(restBought / restSold, 5) : null;
+      const maxTx = rest.reduce((best, t) => (t.soldApxUsd > best.soldApxUsd ? t : best), rest[0]!);
+      emitAlert({
+        at,
+        kind: 'apx_dump_tx',
+        severity: 'critical',
+        value: restSold,
+        threshold,
+        title: 'apxUSD 连续大额砸盘汇总',
+        summary: `本轮另捕获 ${rest.length} 笔超阈砸盘，合计卖出 ${fmtAmount(restSold)} apxUSD → ${fmtAmount(restBought)} USDC（均价 ${fmtPrice(restAvg)}）`,
+        metrics: [
+          {
+            label: `另有 ${rest.length} 笔合计`,
+            value: `${fmtAmount(restSold)} apxUSD`,
+            color: 'red',
+            sub: `换得 ${fmtAmount(restBought)} USDC`,
+          },
+          {
+            label: '成交均价',
+            value: fmtPrice(restAvg),
+            sub: `最大单笔 ${fmtAmount(maxTx.soldApxUsd)} apxUSD`,
+          },
+        ],
+        detail: `最大单笔 tx ${shortHex(maxTx.txHash)}`,
+        includeMarketFooter: true,
+        onSettled: delivered => {
+          let committedAny = false;
+          for (const tx of rest) {
+            inFlightDumpTxs.delete(tx.txHash);
+            if (delivered !== 'failed') {
+              if (commitReportedTx(tx.txHash)) committedAny = true;
+            } else {
+              queuePendingDumpAlert(tx, at, cooldownMs);
+            }
+          }
+          if (committedAny) persistSwapCursor(at);
+        },
+      });
+    }
+  }
 
   function persistState(state: ApyxAlertRuleState): void {
     ruleStates.set(state.ruleKey, state);
@@ -946,34 +1099,36 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         threshold: item.threshold,
         delivered,
       });
-      if (!item.stateCommit) continue;
-      const sc = item.stateCommit;
-      if (delivered === 'failed') {
-        const retry = enqueueRetryState.get(sc.ruleKey);
-        const attempts = (retry?.attempts ?? 0) + 1;
-        const rawBackoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
-        const backoffMs = Math.min(rawBackoff, sc.cooldownMs);
-        enqueueRetryState.set(sc.ruleKey, { attempts, nextRetryAt: sc.at + backoffMs });
-        log(`apyx-alerts: 规则 ${sc.ruleKey} 推送入队失败（第 ${attempts} 次），保持武装状态不解除（下次重试延迟 ${Math.round(backoffMs / 1_000)}s）`);
-        persistState({
-          ruleKey: sc.ruleKey,
-          armed: true,
-          lastTriggeredAt: sc.prev.lastTriggeredAt,
-          lastValue: sc.value,
-          meta: sc.prev.meta,
-          updatedAt: sc.at,
-        });
-      } else {
-        enqueueRetryState.delete(sc.ruleKey);
-        persistState({
-          ruleKey: sc.ruleKey,
-          armed: false,
-          lastTriggeredAt: sc.at,
-          lastValue: sc.value,
-          meta: sc.prev.meta,
-          updatedAt: sc.at,
-        });
+      if (item.stateCommit) {
+        const sc = item.stateCommit;
+        if (delivered === 'failed') {
+          const retry = enqueueRetryState.get(sc.ruleKey);
+          const attempts = (retry?.attempts ?? 0) + 1;
+          const rawBackoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+          const backoffMs = Math.min(rawBackoff, sc.cooldownMs);
+          enqueueRetryState.set(sc.ruleKey, { attempts, nextRetryAt: sc.at + backoffMs });
+          log(`apyx-alerts: 规则 ${sc.ruleKey} 推送入队失败（第 ${attempts} 次），保持武装状态不解除（下次重试延迟 ${Math.round(backoffMs / 1_000)}s）`);
+          persistState({
+            ruleKey: sc.ruleKey,
+            armed: true,
+            lastTriggeredAt: sc.prev.lastTriggeredAt,
+            lastValue: sc.value,
+            meta: sc.prev.meta,
+            updatedAt: sc.at,
+          });
+        } else {
+          enqueueRetryState.delete(sc.ruleKey);
+          persistState({
+            ruleKey: sc.ruleKey,
+            armed: false,
+            lastTriggeredAt: sc.at,
+            lastValue: sc.value,
+            meta: sc.prev.meta,
+            updatedAt: sc.at,
+          });
+        }
       }
+      item.onSettled?.(delivered);
     }
   }
 
@@ -1177,6 +1332,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
     beginPollBatch(): void {
       explicitBatch = true;
       pendingBatch = [];
+      inFlightDumpTxs.clear();
     },
 
     flushPollBatch(snapshot: ApyxSnapshotView, at: number): void {
@@ -1217,16 +1373,15 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           && tx.soldApxUsd >= cfg.dumpTxApxUsd
           && !reportedTxSet.has(tx.txHash)
         ) {
-          largeTxs.push(tx);
+          const pending = pendingDumpAlerts.get(tx.txHash);
+          if (!pending || (at > pending.lastAttemptAt && at >= pending.nextRetryAt)) {
+            largeTxs.push(tx);
+          }
         }
       }
 
-      // 推进游标与已报 txHash 集合，确保跨重启不重复告警
+      // 推进区块游标；单笔砸盘 txHash 仅在 Card 2.0 入队未失败时通过 onSettled 提交去重集合（防短暂故障永久丢告警）
       swapCursor.lastBlock = result.scannedToBlock;
-      for (const tx of largeTxs) {
-        reportedTxSet.add(tx.txHash);
-        swapCursor.reportedTxs.push(tx.txHash);
-      }
       persistSwapCursor(at);
 
       if (!cfg.enabled) return;
@@ -1266,82 +1421,9 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           rearmKey('swap_scan_gap', at);
         }
 
-        // 1. 单笔大额砸盘（按 txHash 持久去重；单轮超过 3 笔时尾部合并防刷屏）
+        // 1. 单笔大额砸盘（按 txHash 持久去重；仅 delivered !== 'failed' 才提交 reportedTxSet，失败入有界重试队列）
         if (cfg.dumpTxApxUsd !== null && largeTxs.length > 0) {
-          const directCount = largeTxs.length <= MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL
-            ? largeTxs.length
-            : MAX_INDIVIDUAL_DUMP_ALERTS_PER_POLL - 1;
-
-          for (let i = 0; i < directCount; i++) {
-            const tx = largeTxs[i]!;
-            const crRef = snapshot.protocol.estimatedLiveCr ?? snapshot.protocol.cappedCr;
-            const crLabel = snapshot.protocol.estimatedLiveCr !== null ? '实时 CR' : '官方 CR';
-            const execDisc = crRef !== null && crRef > 0
-              ? roundNum(((tx.avgPrice - crRef) / crRef) * 100, 2)
-              : null;
-            const splitNote = tx.swapCount > 1 ? `（同笔交易拆 ${tx.swapCount} 次换币）` : '';
-            const sev: ApyxAlertSeverity = tx.soldApxUsd >= cfg.dumpTxApxUsd * 2 ? 'critical' : 'warning';
-            const accent: FeishuTextColor = sev === 'critical' ? 'red' : 'orange';
-            emitAlert({
-              at,
-              kind: 'apx_dump_tx',
-              severity: sev,
-              value: tx.soldApxUsd,
-              threshold: cfg.dumpTxApxUsd,
-              title: 'apxUSD 大额砸盘',
-              summary: `Curve 主池单笔卖出 ${fmtAmount(tx.soldApxUsd)} apxUSD → ${fmtAmount(tx.boughtUsdc)} USDC${splitNote}，均价 ${fmtPrice(tx.avgPrice)}`
-                + (execDisc !== null ? `（较${crLabel} ${fmtSignedPct(execDisc)}）` : '')
-                + ` · #${tx.blockNumber}`,
-              metrics: [
-                {
-                  label: '卖出规模',
-                  value: `${fmtAmount(tx.soldApxUsd)} apxUSD`,
-                  color: accent,
-                  sub: `换得 ${fmtAmount(tx.boughtUsdc)} USDC`,
-                },
-                {
-                  label: '成交均价',
-                  value: fmtPrice(tx.avgPrice),
-                  sub: execDisc !== null ? `较${crLabel} ${fmtSignedPct(execDisc)}` : null,
-                  subColor: execDisc !== null && execDisc < 0 ? accent : 'grey',
-                },
-              ],
-              detail: `Curve 主池${tx.swapCount > 1 ? ` · 同笔交易拆 ${tx.swapCount} 次换币` : ''} · 区块 #${tx.blockNumber} · tx ${shortHex(tx.txHash)}`,
-              includeMarketFooter: true,
-            });
-          }
-
-          if (largeTxs.length > directCount) {
-            const rest = largeTxs.slice(directCount);
-            const restSold = roundDigits(rest.reduce((s, t) => s + t.soldApxUsd, 0), 2);
-            const restBought = roundDigits(rest.reduce((s, t) => s + t.boughtUsdc, 0), 2);
-            const restAvg = restSold > 0 ? roundDigits(restBought / restSold, 5) : null;
-            const maxTx = rest.reduce((best, t) => (t.soldApxUsd > best.soldApxUsd ? t : best), rest[0]!);
-            emitAlert({
-              at,
-              kind: 'apx_dump_tx',
-              severity: 'critical',
-              value: restSold,
-              threshold: cfg.dumpTxApxUsd,
-              title: 'apxUSD 连续大额砸盘汇总',
-              summary: `本轮另捕获 ${rest.length} 笔超阈砸盘，合计卖出 ${fmtAmount(restSold)} apxUSD → ${fmtAmount(restBought)} USDC（均价 ${fmtPrice(restAvg)}）`,
-              metrics: [
-                {
-                  label: `另有 ${rest.length} 笔合计`,
-                  value: `${fmtAmount(restSold)} apxUSD`,
-                  color: 'red',
-                  sub: `换得 ${fmtAmount(restBought)} USDC`,
-                },
-                {
-                  label: '成交均价',
-                  value: fmtPrice(restAvg),
-                  sub: `最大单笔 ${fmtAmount(maxTx.soldApxUsd)} apxUSD`,
-                },
-              ],
-              detail: `最大单笔 tx ${shortHex(maxTx.txHash)}`,
-              includeMarketFooter: true,
-            });
-          }
+          emitLargeDumpBatch(largeTxs, snapshot, cfg.dumpTxApxUsd, cfg.cooldownMinutes * 60_000, at);
         }
 
         // 2. 5 分钟累计砸盘（滑动窗口 + 冷却 + 降回半阈以下静默重武装）
@@ -1411,14 +1493,23 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           }
           if (isNewer) {
             crRoundChanged = { prev: lastCrRound, curr: currMeta };
-            persistLastCrRound(currMeta, at);
+            // 仅在告警停用或未启用单轮骤降规则时立即推进基线；启用骤降规则时须在 Card 2.0 投递未失败后再提交 lastCrRound
+            if (!cfg.enabled || cfg.crRoundDropPct === null) {
+              enqueueRetryState.delete('cr_round_drop');
+              persistLastCrRound(currMeta, at);
+            }
           }
         }
       }
 
       const vaultRate = snapshot.protocol.apyVaultRate;
-      const snapPeak = typeof snapshot.protocol.apyVaultRatePeak === 'number' && Number.isFinite(snapshot.protocol.apyVaultRatePeak) && snapshot.protocol.apyVaultRatePeak > 0
-        ? snapshot.protocol.apyVaultRatePeak
+      const rawSnapPeak = snapshot.protocol.apyVaultRatePeak;
+      const hasManagedPeak = rawSnapPeak !== undefined;
+      const snapPeak = typeof rawSnapPeak === 'number'
+        && Number.isFinite(rawSnapPeak)
+        && rawSnapPeak > 0
+        && rawSnapPeak <= MAX_SANE_VAULT_RATE
+        ? rawSnapPeak
         : null;
       if (snapPeak !== null) {
         // 优先采信 feed.ts 经异常跳变与连续确认守卫后的峰值，避免单次脏读覆盖持久化峰值基线
@@ -1429,7 +1520,14 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
             ...(vaultRatePeakMeta?.resetAt ? { resetAt: vaultRatePeakMeta.resetAt } : {}),
           }, at);
         }
-      } else if (rpcFresh && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
+      } else if (
+        !hasManagedPeak
+        && rpcFresh
+        && vaultRate !== null
+        && Number.isFinite(vaultRate)
+        && vaultRate > 0
+        && vaultRate <= MAX_SANE_VAULT_RATE
+      ) {
         const candidatePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, vaultRate);
         if (candidatePeak > (vaultRatePeakMeta?.peak ?? 0)) {
           persistVaultRatePeak({
@@ -1484,6 +1582,27 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       try {
         const cooldownMs = cfg.cooldownMinutes * 60_000;
         const h = cfg.hysteresisPct;
+
+        // 补发上次入队失败的待重试单笔大额砸盘告警（仅 delivered !== 'failed' 才提交去重集合；排除本批次已在途的 tx）
+        if (cfg.dumpTxApxUsd !== null && pendingDumpAlerts.size > 0) {
+          const dueDumps: AggregatedApxDumpTx[] = [];
+          for (const [txHash, entry] of pendingDumpAlerts.entries()) {
+            if (
+              reportedTxSet.has(txHash)
+              || at - entry.firstSeenAt > PENDING_DUMP_ALERT_TTL_MS
+              || entry.tx.soldApxUsd < cfg.dumpTxApxUsd
+            ) {
+              pendingDumpAlerts.delete(txHash);
+              continue;
+            }
+            if (!inFlightDumpTxs.has(txHash) && at > entry.lastAttemptAt && at >= entry.nextRetryAt) {
+              dueDumps.push(entry.tx);
+            }
+          }
+          if (dueDumps.length > 0) {
+            emitLargeDumpBatch(dueDumps, snapshot, cfg.dumpTxApxUsd, cooldownMs, at);
+          }
+        }
 
         // 无新块时也裁剪 5 分钟砸盘窗口并允许滑出后重武装
         if (cfg.dump5mApxUsd !== null) {
@@ -1852,13 +1971,14 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           });
         }
 
-        // 7. 官方 Capped CR 单轮骤降（仅比对连续新轮次，按 roundId 天然去重）
+        // 7. 官方 Capped CR 单轮骤降（仅比对连续新轮次；仅在投递未失败时才提交 lastCrRound，失败按有界退避重发）
         if (cfg.crRoundDropPct !== null && crRoundChanged) {
           const { prev, curr } = crRoundChanged;
           const gapOk = prev.updatedAt === null || curr.updatedAt === null || curr.updatedAt - prev.updatedAt <= 7 * 86_400_000;
-          if (gapOk && prev.cr > 0) {
-            const dropPct = roundDigits(((prev.cr - curr.cr) / prev.cr) * 100, 2);
-            if (dropPct >= cfg.crRoundDropPct) {
+          const dropPct = gapOk && prev.cr > 0 ? roundDigits(((prev.cr - curr.cr) / prev.cr) * 100, 2) : null;
+          if (dropPct !== null && dropPct >= cfg.crRoundDropPct) {
+            const retry = enqueueRetryState.get('cr_round_drop');
+            if (!retry || at >= retry.nextRetryAt) {
               const sev: ApyxAlertSeverity = dropPct >= cfg.crRoundDropPct * 2 ? 'critical' : 'warning';
               emitAlert({
                 at,
@@ -1881,8 +2001,24 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
                   },
                 ],
                 includeMarketFooter: true,
+                onSettled: delivered => {
+                  if (delivered !== 'failed') {
+                    enqueueRetryState.delete('cr_round_drop');
+                    persistLastCrRound(curr, at);
+                  } else {
+                    const prevRetry = enqueueRetryState.get('cr_round_drop');
+                    const attempts = (prevRetry?.attempts ?? 0) + 1;
+                    const rawBackoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+                    const backoffMs = Math.min(rawBackoff, cooldownMs);
+                    enqueueRetryState.set('cr_round_drop', { attempts, nextRetryAt: at + backoffMs });
+                    log(`apyx-alerts: 官方 CR 单轮骤降告警推送入队失败（第 ${attempts} 次），暂不推进 lastCrRound 基线（下次重试延迟 ${Math.round(backoffMs / 1_000)}s）`);
+                  }
+                },
               });
             }
+          } else {
+            enqueueRetryState.delete('cr_round_drop');
+            persistLastCrRound(curr, at);
           }
         }
 
@@ -2112,8 +2248,11 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         }
 
         // 16. P2 前兆告警(5)：apyVaultRate（ERC-4626 金库净值汇率）相对历史峰值异常回撤
-        if (cfg.apyVaultRateDrawdownBps !== null && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
-          const effectivePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, snapPeak ?? 0);
+        if (cfg.apyVaultRateDrawdownBps !== null && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0 && vaultRate <= MAX_SANE_VAULT_RATE) {
+          const persistedPeak = vaultRatePeakMeta?.peak !== null && vaultRatePeakMeta?.peak !== undefined && vaultRatePeakMeta.peak <= MAX_SANE_VAULT_RATE
+            ? vaultRatePeakMeta.peak
+            : 0;
+          const effectivePeak = Math.max(persistedPeak, snapPeak ?? 0);
           const computedBps = effectivePeak > 0
             ? roundDigits(Math.max(0, (effectivePeak - vaultRate) / effectivePeak) * 10_000, 2)
             : null;
@@ -2213,7 +2352,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
     },
 
     syncVaultRatePeak(peak: number, at: number): void {
-      if (!Number.isFinite(peak) || peak <= 0) return;
+      if (!Number.isFinite(peak) || peak <= 0 || peak > MAX_SANE_VAULT_RATE) return;
       persistVaultRatePeak({
         peak,
         observedAt: at,
@@ -2222,9 +2361,16 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
     },
 
     resetVaultRatePeak(peak: number | null, at: number): void {
-      const normalized = peak !== null && Number.isFinite(peak) && peak > 0 ? peak : null;
+      const normalized = peak !== null && Number.isFinite(peak) && peak > 0 && peak <= MAX_SANE_VAULT_RATE ? peak : null;
       persistVaultRatePeak({ peak: normalized, observedAt: at, resetAt: at }, at);
       rearmKey('apy_vault_rate_drawdown', at);
+    },
+
+    resetSupplyBaseline(supply: number, at: number): void {
+      if (!Number.isFinite(supply) || supply <= 0) return;
+      const ts = Number.isFinite(at) && at > 0 ? at : now();
+      persistApxSupplyBaseline({ supply, at: ts }, ts);
+      rearmKey('apx_supply_spike', ts);
     },
 
     summary(): ApyxAlertsSummary {
@@ -2315,6 +2461,12 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
         swapScanTruncated = false;
         swapScanError = null;
       }
+
+      if (!next.enabled || next.dumpTxApxUsd === null) {
+        pendingDumpAlerts.clear();
+        inFlightDumpTxs.clear();
+      }
+      if (!next.enabled || next.crRoundDropPct === null) enqueueRetryState.delete('cr_round_drop');
 
       if (prev.enabled && !next.enabled) {
         // 关闭总开关时静默重武装所有状态规则（保留冷却时间戳），避免后续重启监控补发陈旧恢复通知

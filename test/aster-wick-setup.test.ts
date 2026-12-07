@@ -40,6 +40,7 @@ import { registerModuleHttp } from '../src/module-routes.ts';
 import type { RunContext } from '../src/executor-module.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
+import { APYX_HEDGE_SYMBOL } from '../src/apyx/contracts.ts';
 import { openAsterWick } from '../src/service/aster-wick.ts';
 import { ASTER_ACCOUNT_FILE, createAsterAccount } from '../src/live/aster-account.ts';
 import { openMev } from '../src/service/mev.ts';
@@ -1271,6 +1272,101 @@ test('R3 重启恢复与凭据管理集成：重启自动恢复影子、setup �
     await mgr4.drain();
     await lp4;
   } finally {
+    store.close();
+    cleanDir(dir);
+  }
+});
+
+test('P1-15 AsterWickManager.isStartingOrDegraded 覆盖 starting / mutating / error 降级态（L205 fail-closed）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wick-p1-15-'));
+  const store = openStore(join(dir, 'service.sqlite'));
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) });
+  const { binance } = createSimulatedVenues(Date.now);
+  const stubWsFactory = () => {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const t = setTimeout(() => { for (const fn of listeners.get('open') ?? []) fn({}); }, 1);
+    t.unref?.();
+    return {
+      readyState: 1,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        let s = listeners.get(type);
+        if (!s) { s = new Set(); listeners.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) { listeners.get(type)?.delete(fn); },
+      close() { clearTimeout(t); },
+    };
+  };
+
+  let failBinanceCreate = true;
+  let releaseLock!: () => void;
+  let holdLock = false;
+  const mgr = openAsterWick({
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
+    otherAddresses: () => [],
+    asterClient: client,
+    executorDb: store.db,
+  }, dir, {
+    locks: async () => {
+      if (holdLock) {
+        holdLock = false;
+        await new Promise<void>(resolve => { releaseLock = resolve; });
+      }
+      return { release() {} };
+    },
+    createAster: () => createStubAster(),
+    createBinance: () => {
+      if (failBinanceCreate) throw new Error('simulated binance init failure');
+      return binance;
+    },
+    wsFactory: stubWsFactory,
+    fetchImpl: (async () => new Response('{"symbols":[]}', { status: 200 })) as typeof fetch,
+  }, { log: () => undefined, notify: () => undefined });
+
+  const { ctx, stop } = makeFakeRunContext();
+  const lp = mgr.loop(ctx);
+  const peerBusyForApyx = (): ReadonlySet<string> => {
+    if (!mgr.usesOilBinance()) return new Set();
+    if (mgr.isStartingOrDegraded()) {
+      const busy = new Set(mgr.busySymbols());
+      busy.add(APYX_HEDGE_SYMBOL);
+      return busy;
+    }
+    return mgr.busySymbols();
+  };
+
+  try {
+    // 1) 未配置时 isStartingOrDegraded 为 false，不误阻断 Apyx
+    assert.equal(mgr.isStartingOrDegraded(), false);
+    assert.equal(peerBusyForApyx().has(APYX_HEDGE_SYMBOL), false);
+
+    // 2) mutating 窗口期（setup 卡在 acquireLocks）：isStartingOrDegraded 为 true 且 peerBusy 含 STRCUSDT
+    holdLock = true;
+    const setupP = mgr.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil' });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(mgr.usesOilBinance(), true);
+    assert.equal(mgr.isStartingOrDegraded(), true);
+    assert.equal(peerBusyForApyx().has(APYX_HEDGE_SYMBOL), true);
+    releaseLock();
+    await setupP;
+
+    // 3) 引擎初始化失败落入 stage === 'error'：isStarting() 已为 false，但 isStartingOrDegraded() 仍为 true（fail-closed）
+    await waitFor(() => (mgr.views.state() as { setup: AsterWickSetupView }).setup.stage === 'error');
+    assert.equal(mgr.isStarting(), false);
+    assert.equal(mgr.isStartingOrDegraded(), true, 'stage === error 时 isStartingOrDegraded 必须保持 true');
+    assert.equal(peerBusyForApyx().has(APYX_HEDGE_SYMBOL), true, 'error 降级态下复用 oil Binance 必须 fail-closed 阻断 STRCUSDT');
+
+    // 4) 恢复正常创建引擎并进入 ready 后，isStartingOrDegraded 回到 false
+    failBinanceCreate = false;
+    await mgr.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil', confirm: USER_A });
+    await waitFor(() => mgr.engine() !== null && (mgr.views.state() as { setup: AsterWickSetupView }).setup.stage === 'ready');
+    assert.equal(mgr.isStartingOrDegraded(), false);
+    assert.equal(peerBusyForApyx().has(APYX_HEDGE_SYMBOL), false);
+  } finally {
+    stop();
+    await mgr.drain();
+    await lp;
     store.close();
     cleanDir(dir);
   }

@@ -19,7 +19,7 @@ import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, APYX_REFERENCE, ETH_M
 import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
 import { computeSafeCloseShortCap, type ApyxL205Coordinator, type ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
-import { decodePositionAdjustedLog } from './flash-loop-codec.ts';
+import { decodePositionAdjustedLog, encodeExecuteFlashLoopCall, MORPHO_LOOP_UINT256_MAX } from './flash-loop-codec.ts';
 import {
   buildFlashLoopOwnerCalldata,
   cleanFlashLoopWalletTemps,
@@ -32,9 +32,11 @@ import {
   flashLoopOperatorAddress,
   flashLoopRpcHost,
   flashLoopVaultAddress,
+  isBlockStateNotFoundError,
   parseFlashLoopWalletRpc,
   parseFlashLoopWalletSetup,
   planFlashLoopOperatorTx,
+  planFlashLoopSelfCancelTx,
   readFlashLoopOnchainState,
   readFlashLoopWallet,
   removeFlashLoopWallet,
@@ -42,6 +44,7 @@ import {
   resolveFlashLoopRpcUrls,
   resolveFlashLoopWsRpcUrl,
   signFlashLoopOperatorTx,
+  signFlashLoopSelfCancelTx,
   writeFlashLoopWallet,
   type FailoverFlashLoopRpc,
   type FlashLoopOnchainStatus,
@@ -78,6 +81,7 @@ import {
   computeEmergencyStrictRepayShares,
   computeProjectedLtvPct,
   computeSafeRepaySharesFromMinOut,
+  estimateAccruedMorphoDebt,
   planDeLeverageToTargetLtv,
   solveOptimalFlashLoopSize,
   verifyDeLoopPostLtvInvariant,
@@ -512,11 +516,20 @@ interface OperatorRepayTxContext {
   bundleEndBlock?: number;
   preDebtUsdcRaw: string;
   preBorrowSharesRaw: string;
+  maxFeePerGasWei?: string;
+  maxPriorityFeePerGasWei?: string;
+  rbfForTxId?: string;
+  rbfAttempt?: number;
+  isSelfCancel?: boolean;
 }
 
 interface EmergencyPauseTxContext {
   kind: 'emergency_pause';
   bundleEndBlock?: number;
+  maxFeePerGasWei?: string;
+  maxPriorityFeePerGasWei?: string;
+  rbfForTxId?: string;
+  rbfAttempt?: number;
 }
 
 interface ReorgPositionSnapshot {
@@ -529,6 +542,8 @@ interface ReorgPositionSnapshot {
   prevRealizedPnlUsdc: number | null;
   prevClosedAt: number | null;
   prevAttentionReason: string | null;
+  appliedSwapUsdcRaw?: string;
+  appliedRepaidUsdcRaw?: string;
 }
 
 /** 区分安全完整性类异常（须触发 security 熔断并禁止 Keeper 自动签名）与普通运维类对冲失败（触发 ops 熔断，允许 Keeper 减险）。 */
@@ -2155,12 +2170,19 @@ export class FlashLoopStrcHedger {
             const verify = await this.verifyZeroImpactOnAccount(current, positionId, signal);
             if (signal.aborted) break;
             if (verify.confirmedUncreated) {
-              this.store.updateHedge({
-                ...current,
-                status: 'rejected',
-                ackAt: this.now(),
-                error: '满请求有效期连续查无且后置账户净仓核对一致，确认未创建',
-              });
+              try {
+                this.store.updateHedge({
+                  ...current,
+                  status: 'rejected',
+                  ackAt: this.now(),
+                  error: '满请求有效期连续查无且后置账户净仓核对一致，确认未创建',
+                });
+              } catch (dbErr) {
+                const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）确认未创建状态落库失败：${sanitizeFlashLoopError(dbErr)}`;
+                this.log(reason);
+                this.onHaltNeeded?.(reason, 'security');
+                return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
+              }
               return { settled: true, filledQty: '0', deltaQty: '0', avgPrice: null, feeUsd: 0, reason: null };
             }
             return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: verify.reason };
@@ -2176,14 +2198,22 @@ export class FlashLoopStrcHedger {
 
         if (!report.terminal) {
           sawWorkingOrder = true;
-          const partialSaved = this.store.saveHedgeAndAccruePosition({
-            ...current,
-            filledQty: filled,
-            avgPrice: avg ?? current.avgPrice,
-            feeUsd: feeUsd > 0 ? feeUsd : current.feeUsd,
-            remoteId: report.remoteId,
-            ackAt: t,
-          }, t);
+          let partialSaved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
+          try {
+            partialSaved = this.store.saveHedgeAndAccruePosition({
+              ...current,
+              filledQty: filled,
+              avgPrice: avg ?? current.avgPrice,
+              feeUsd: feeUsd > 0 ? feeUsd : current.feeUsd,
+              remoteId: report.remoteId,
+              ackAt: t,
+            }, t);
+          } catch (dbErr) {
+            const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）部分成交进度落库失败：${sanitizeFlashLoopError(dbErr)}`;
+            this.log(reason);
+            this.onHaltNeeded?.(reason, 'security');
+            return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
+          }
           current = partialSaved.hedge;
           if (!isZero(partialSaved.deltaQty) && (avg ?? current.avgPrice)) {
             lastAvg = weightedAvg(totalDelta, lastAvg, partialSaved.deltaQty, (avg ?? current.avgPrice)!);
@@ -2197,24 +2227,32 @@ export class FlashLoopStrcHedger {
               GTX_CANCEL_TIMEOUT_MS,
             );
             cancelTimer.unref?.();
+            let canceled: OrderReport | null = null;
             try {
-              const canceled = await this.binance.cancel(this.binding, orderReq, {
+              canceled = await this.binance.cancel(this.binding, orderReq, {
                 beforeSend: () => {},
                 signal: cancelCtrl.signal,
                 remoteId: current.remoteId,
                 expectedAssetClass: 'equity',
               });
-              if (canceled?.terminal) {
-                const cAt = this.now();
-                const cFilled = canceled.filledQuantity;
-                const cAvg = canceled.averagePrice ?? current.avgPrice;
-                const cFee = !isZero(cFilled) && cAvg ? Number((Number(mul(cFilled, cAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4)) : 0;
-                const cStatus: FlashLoopHedgeRecord['status'] =
-                  canceled.status === 'filled' ? 'filled'
-                    : !isZero(cFilled) ? 'partial'
-                      : canceled.status === 'rejected' ? 'rejected'
-                        : 'canceled';
-                const cSaved = this.store.saveHedgeAndAccruePosition({
+            } catch {
+              // 撤单网络异常留待下一轮继续查证
+            } finally {
+              clearTimeout(cancelTimer);
+            }
+            if (canceled?.terminal) {
+              const cAt = this.now();
+              const cFilled = canceled.filledQuantity;
+              const cAvg = canceled.averagePrice ?? current.avgPrice;
+              const cFee = !isZero(cFilled) && cAvg ? Number((Number(mul(cFilled, cAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4)) : 0;
+              const cStatus: FlashLoopHedgeRecord['status'] =
+                canceled.status === 'filled' ? 'filled'
+                  : !isZero(cFilled) ? 'partial'
+                    : canceled.status === 'rejected' ? 'rejected'
+                      : 'canceled';
+              let cSaved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
+              try {
+                cSaved = this.store.saveHedgeAndAccruePosition({
                   ...current,
                   filledQty: cFilled,
                   avgPrice: cAvg,
@@ -2224,16 +2262,17 @@ export class FlashLoopStrcHedger {
                   ackAt: cAt,
                   error: null,
                 }, cAt);
-                if (!isZero(cSaved.deltaQty) && cAvg) {
-                  lastAvg = weightedAvg(totalDelta, lastAvg, cSaved.deltaQty, cAvg);
-                  totalDelta = add(totalDelta, cSaved.deltaQty);
-                }
-                return { settled: true, filledQty: cSaved.hedge.filledQty, deltaQty: totalDelta, avgPrice: cAvg ?? lastAvg, feeUsd: cFee, reason: null };
+              } catch (dbErr) {
+                const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）撤单终态落库失败：${sanitizeFlashLoopError(dbErr)}`;
+                this.log(reason);
+                this.onHaltNeeded?.(reason, 'security');
+                return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
               }
-            } catch {
-              // 撤单异常留待下一轮继续查证
-            } finally {
-              clearTimeout(cancelTimer);
+              if (!isZero(cSaved.deltaQty) && cAvg) {
+                lastAvg = weightedAvg(totalDelta, lastAvg, cSaved.deltaQty, cAvg);
+                totalDelta = add(totalDelta, cSaved.deltaQty);
+              }
+              return { settled: true, filledQty: cSaved.hedge.filledQty, deltaQty: totalDelta, avgPrice: cAvg ?? lastAvg, feeUsd: cFee, reason: null };
             }
           }
           continue;
@@ -2245,16 +2284,24 @@ export class FlashLoopStrcHedger {
               : report.status === 'rejected' ? 'rejected'
                 : 'canceled';
         const effectiveAvg = avg ?? current.avgPrice;
-        const finalSaved = this.store.saveHedgeAndAccruePosition({
-          ...current,
-          filledQty: filled,
-          avgPrice: effectiveAvg,
-          feeUsd: feeUsd > 0 ? feeUsd : null,
-          status: finalStatus,
-          remoteId: report.remoteId,
-          ackAt: t,
-          error: null,
-        }, t);
+        let finalSaved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
+        try {
+          finalSaved = this.store.saveHedgeAndAccruePosition({
+            ...current,
+            filledQty: filled,
+            avgPrice: effectiveAvg,
+            feeUsd: feeUsd > 0 ? feeUsd : null,
+            status: finalStatus,
+            remoteId: report.remoteId,
+            ackAt: t,
+            error: null,
+          }, t);
+        } catch (dbErr) {
+          const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）终态成交落库失败：${sanitizeFlashLoopError(dbErr)}`;
+          this.log(reason);
+          this.onHaltNeeded?.(reason, 'security');
+          return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
+        }
         if (!isZero(finalSaved.deltaQty) && effectiveAvg) {
           lastAvg = weightedAvg(totalDelta, lastAvg, finalSaved.deltaQty, effectiveAvg);
           totalDelta = add(totalDelta, finalSaved.deltaQty);
@@ -2433,6 +2480,9 @@ export class ApyxFlashLoopEngine {
   private readonly tipProbeFailedTxIds = new Set<string>();
   private cachedFailoverRpc: { urlsKey: string; rpc: FailoverFlashLoopRpc } | null = null;
   private emergencyDeLoopInFlight = false;
+  private mevShareInFlight = false;
+  private readonly mevShareSeenHints = new Map<string, number>();
+  private lastMevShareAttemptAt = 0;
 
   private bootRecovered = false;
   private bootRecoveryError: string | null = null;
@@ -2520,6 +2570,11 @@ export class ApyxFlashLoopEngine {
       this.log(`读取持久化循环贷配置时忽略未知字段（向前/回滚兼容）：${unknownKeys.join(', ')}`);
     });
     this.lastKnownCappedCr = this.store.getLastKnownCappedCr();
+    const savedSupplyBaseline = this.store.getMeta('apx_supply_baseline');
+    if (savedSupplyBaseline !== null) {
+      const parsed = Number(savedSupplyBaseline);
+      if (Number.isFinite(parsed) && parsed > 0) this.apxSupplyBaseline = parsed;
+    }
     this.haltReason = this.store.getMeta('halt_reason');
     const savedHaltKind = this.store.getMeta('halt_kind');
     const savedHaltMode = this.store.getMeta('halt_mode');
@@ -2977,6 +3032,33 @@ export class ApyxFlashLoopEngine {
     return { previousPeak, peak: nextPeak };
   }
 
+  /** 跨轨道契约（供 http.ts 调用）：允许运维人工重置循环贷进程内及持久化缓存的 apxSupplyBaseline，行为对齐 resetVaultRatePeak。 */
+  async resetSupplyBaseline(
+    overrideSupply?: number | null,
+  ): Promise<{ previousSupply: number | null; baselineSupply: number | null }> {
+    const previousSupply = this.apxSupplyBaseline;
+    let nextBaseline: number | null;
+    if (overrideSupply !== undefined) {
+      nextBaseline = overrideSupply !== null && Number.isFinite(overrideSupply) && overrideSupply > 0
+        ? overrideSupply
+        : null;
+    } else {
+      const snap = this.getMonitorSnapshot();
+      const confirmed = snap.protocol.apxTotalSupply;
+      const rpcFresh = snap.sources.rpc.ok && !snap.stale;
+      nextBaseline = rpcFresh && typeof confirmed === 'number' && Number.isFinite(confirmed) && confirmed > 0
+        ? confirmed
+        : null;
+    }
+    this.apxSupplyBaseline = nextBaseline;
+    try {
+      this.store.setMeta('apx_supply_baseline', nextBaseline !== null ? String(nextBaseline) : null);
+    } catch {
+      // ignore transient meta write error
+    }
+    return { previousSupply, baselineSupply: nextBaseline };
+  }
+
   private resolveEthPriceUsd(): number {
     try {
       const val = this.getEthPriceUsd?.();
@@ -3358,43 +3440,60 @@ export class ApyxFlashLoopEngine {
     ) {
       return;
     }
-    const tickEpoch = this.controlEpoch;
-    const tickSessionId = this.sessionId;
+    // P1-13：单飞锁 + hint.hash LRU 去重（上限 256）+ 2s 节流，防止突发 SSE 提示并发撞锁/刷爆 RPC
+    if (this.mevShareInFlight) return;
+    const hintHashLower = hint.hash.toLowerCase();
+    if (this.mevShareSeenHints.has(hintHashLower)) return;
     const t = this.now();
-    if (this.store.listPendingExecTxs('live', this.vaultAddress(), this.operatorAddress()).length > 0) return;
-    if (this.cooldownUntil !== null && t < this.cooldownUntil) return;
-    const snap = this.getMonitorSnapshot();
-    const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
-    if (this.controlEpoch !== tickEpoch || this.status !== 'running' || this.ioStopCtrl.signal.aborted) return;
-    const ctx = this.deriveMarketContext(snap, strc.price);
-    const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false });
-    if (!gate.ok) {
-      // P1 #8：MEV-Share hint 路径必须尊重安全门禁的熔断结果（如 cr_step_drop / apy_vault_rate_drawdown / apx_supply_spike / vault_paused）
-      if (gate.halt) {
-        await this.triggerHalt(gate.message, gate.haltKind ?? 'security');
-      } else if (!gate.silent) {
-        this.lastError = gate.message;
-      }
-      return;
+    if (this.lastMevShareAttemptAt > 0 && t - this.lastMevShareAttemptAt < 2_000) return;
+    this.mevShareSeenHints.set(hintHashLower, t);
+    while (this.mevShareSeenHints.size > 256) {
+      const oldestKey = this.mevShareSeenHints.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.mevShareSeenHints.delete(oldestKey);
     }
-    // 仅在折价已接近触发区或同块大额 swap hint 时尝试同块 Backrun（canRevert=false 零失败 Gas）
-    if (ctx.discountPct !== null && ctx.discountPct < this.configState.config.minDiscountPct - 2) return;
-    const baseBlock = this.lastBlockNumber ?? this.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
-    if (baseBlock <= 0) return;
-    await this.executeOpenLoop({
-      blockNumber: baseBlock,
-      snap,
-      ctx,
-      routerPreference: this.configState.config.routerPreference,
-      equityUsdc: this.configState.config.equityPerTradeUsdc,
-      expectedEpoch: tickEpoch,
-      expectedSessionId: tickSessionId,
-      signal: this.ioStopCtrl.signal,
-      manual: false,
-      mevShareHint: hint,
-    }).catch(err => {
-      this.log(`MEV-Share Backrun 跳过（${hint.hash.slice(0, 12)}）：${sanitizeFlashLoopError(err)}`);
-    });
+    this.lastMevShareAttemptAt = t;
+    this.mevShareInFlight = true;
+    try {
+      const tickEpoch = this.controlEpoch;
+      const tickSessionId = this.sessionId;
+      if (this.store.listPendingExecTxs('live', this.vaultAddress(), this.operatorAddress()).length > 0) return;
+      if (this.cooldownUntil !== null && t < this.cooldownUntil) return;
+      const snap = this.getMonitorSnapshot();
+      const strc = await this.sampleStrcPrice(snap, this.ioStopCtrl.signal);
+      if (this.controlEpoch !== tickEpoch || this.status !== 'running' || this.ioStopCtrl.signal.aborted) return;
+      const ctx = this.deriveMarketContext(snap, strc.price);
+      const gate = this.checkOpenSafetyGates(snap, strc.fresh, ctx, t, { checkOpportunity: false });
+      if (!gate.ok) {
+        // P1 #8：MEV-Share hint 路径必须尊重安全门禁的熔断结果（如 cr_step_drop / apy_vault_rate_drawdown / apx_supply_spike / vault_paused）
+        if (gate.halt) {
+          await this.triggerHalt(gate.message, gate.haltKind ?? 'security');
+        } else if (!gate.silent) {
+          this.lastError = gate.message;
+        }
+        return;
+      }
+      // 仅在折价已接近触发区或同块大额 swap hint 时尝试同块 Backrun（canRevert=false 零失败 Gas）
+      if (ctx.discountPct !== null && ctx.discountPct < this.configState.config.minDiscountPct - 2) return;
+      const baseBlock = this.lastBlockNumber ?? this.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
+      if (baseBlock <= 0) return;
+      await this.executeOpenLoop({
+        blockNumber: baseBlock,
+        snap,
+        ctx,
+        routerPreference: this.configState.config.routerPreference,
+        equityUsdc: this.configState.config.equityPerTradeUsdc,
+        expectedEpoch: tickEpoch,
+        expectedSessionId: tickSessionId,
+        signal: this.ioStopCtrl.signal,
+        manual: false,
+        mevShareHint: hint,
+      }).catch(err => {
+        this.log(`MEV-Share Backrun 跳过（${hint.hash.slice(0, 12)}）：${sanitizeFlashLoopError(err)}`);
+      });
+    } finally {
+      this.mevShareInFlight = false;
+    }
   }
 
   /** 单飞处理区块头推进：新块到达立即调度块 N+1 评估，并发到达时合并至最新块号绝不重叠。 */
@@ -3671,8 +3770,19 @@ export class ApyxFlashLoopEngine {
       const delay = retryDelaysMs[i]!;
       if (delay > 0) await this.sleep(delay, signal);
       if (epoch !== this.walletEpoch || this.closed || signal.aborted) return false;
+      const tryHeadReuse = allowHeadReuse && i === 0 && minBlockNumber === undefined;
       try {
-        const next = await this.readBoundFlashLoopVault(rpc, wallet, true, allowHeadReuse && i === 0 && minBlockNumber === undefined);
+        let next: FlashLoopOnchainStatus;
+        try {
+          next = await this.readBoundFlashLoopVault(rpc, wallet, true, tryHeadReuse);
+        } catch (headErr) {
+          // P2-1：WS 透传显式 blockTag 遇 header not found / unknown block / missing trie node 时，立即回退 'latest' 重试一次
+          if (tryHeadReuse && isBlockStateNotFoundError(headErr) && epoch === this.walletEpoch && !this.closed && !signal.aborted) {
+            next = await this.readBoundFlashLoopVault(rpc, wallet, true, false);
+          } else {
+            throw headErr;
+          }
+        }
         if (epoch !== this.walletEpoch || this.closed) return false;
         this.onchainStatus = next;
         this.onchainError = next.error;
@@ -3909,6 +4019,8 @@ export class ApyxFlashLoopEngine {
     realAnchorLtvCapBps: number | null;
     currentLtvPct: number | null;
     projectedLtvPct: number | null;
+    accruedDebtRaw: bigint | null;
+    morphoSingletonLoanBalanceRaw: bigint | null;
   } {
     const cfg = this.configState.config;
     const marketMeta = this.activeMarketMeta();
@@ -4078,15 +4190,6 @@ export class ApyxFlashLoopEngine {
         ? computeRealAnchorLtvCapBps(Math.round(effectiveTargetSafeLtvPct * 100), cappedCr, effectiveAnchorCr, vaultMaxLtvBps)
         : null);
 
-    const currentLtvPct = ps && ps.debt > 0n ? Number(ps.ltvBps) / 100 : null;
-    // P0-3：即使周末 STRC 暴跌导致 liveEstimatedCr < minCappedCr 使开仓锚 fail-closed，减险投影 LTV 仍须使用 liveEstimatedCr 避免低估清算风险！
-    const projectionAnchorCr = effectiveAnchorCr ?? liveEstimatedCr;
-    const projectedLtvPct = currentLtvPct !== null
-      ? (marketMeta.requiresStrcHedge && cappedCr !== null && projectionAnchorCr !== null && projectionAnchorCr > 0
-        ? Math.round(computeProjectedLtvPct(currentLtvPct, cappedCr, projectionAnchorCr) * 100) / 100
-        : currentLtvPct)
-      : null;
-
     const inlineBorrowApy = oc?.inlineBorrowApyPct !== null && oc?.inlineBorrowApyPct !== undefined && Number.isFinite(oc.inlineBorrowApyPct)
       ? oc.inlineBorrowApyPct / 100
       : null;
@@ -4096,6 +4199,59 @@ export class ApyxFlashLoopEngine {
     const effectiveUtil = oc?.inlineMorphoMarket && oc.inlineMorphoMarket.totalSupplyAssets > 0n
       ? Number((oc.inlineMorphoMarket.totalBorrowAssets * 10_000n) / oc.inlineMorphoMarket.totalSupplyAssets) / 10_000
       : (market?.utilization ?? null);
+
+    // P2-C1：按 Morpho market().lastUpdate 与链上借款利率向上估算未结应计利息后的真实债务，仅用于 LTV 评估与还款（不改事件对账原值）
+    const lastUpdateSec: bigint | number | null = oc?.inlineMorphoMarket?.lastUpdate !== undefined && oc.inlineMorphoMarket.lastUpdate > 0n
+      ? oc.inlineMorphoMarket.lastUpdate
+      : (market?.lastUpdate !== null && market?.lastUpdate !== undefined && Number.isFinite(market.lastUpdate) && market.lastUpdate > 0
+        ? Math.floor(market.lastUpdate / 1000)
+        : null);
+    const nowSecForAccrual = Math.max(
+      Math.floor(this.now() / 1000),
+      oc?.blockTimestamp ? Math.floor(oc.blockTimestamp / 1000) : 0,
+    );
+    const rateWadStr = oc?.inlineBorrowRatePerSecondWad ?? market?.borrowRatePerSecondRaw ?? null;
+    const borrowRatePerSecondWad = rateWadStr && /^\d+$/.test(rateWadStr) ? BigInt(rateWadStr) : null;
+    const accruedDebtRaw = ps && ps.debt > 0n
+      ? estimateAccruedMorphoDebt({
+        debtRaw: ps.debt,
+        lastUpdateSec,
+        nowSec: nowSecForAccrual,
+        borrowRatePerSecondWad,
+        borrowApyPct: effectiveBorrowApy !== null ? effectiveBorrowApy * 100 : null,
+      })
+      : (ps ? ps.debt : null);
+
+    let currentLtvPct: number | null = null;
+    if (ps && accruedDebtRaw !== null && accruedDebtRaw > 0n) {
+      let effLtvBps = Number(ps.ltvBps);
+      if (accruedDebtRaw > ps.debt && ps.collateral > 0n && oraclePrice24 !== null && oraclePrice24 > 0n) {
+        const colVal = (ps.collateral * oraclePrice24) / (10n ** 36n);
+        if (colVal > 0n) {
+          const accruedLtvBps = Number((accruedDebtRaw * 10_000n + colVal - 1n) / colVal);
+          if (accruedLtvBps > effLtvBps) effLtvBps = accruedLtvBps;
+        }
+      }
+      currentLtvPct = effLtvBps / 100;
+    }
+    // P0-3：即使周末 STRC 暴跌导致 liveEstimatedCr < minCappedCr 使开仓锚 fail-closed，减险投影 LTV 仍须使用 liveEstimatedCr 避免低估清算风险！
+    const projectionAnchorCr = effectiveAnchorCr ?? liveEstimatedCr;
+    const projectedLtvPct = currentLtvPct !== null
+      ? (marketMeta.requiresStrcHedge && cappedCr !== null && projectionAnchorCr !== null && projectionAnchorCr > 0
+        ? Math.round(computeProjectedLtvPct(currentLtvPct, cappedCr, projectionAnchorCr) * 100) / 100
+        : currentLtvPct)
+      : null;
+
+    // P1-C1：Morpho 单例合约 loanToken 余额（优先同块 Multicall3 读取，缺失则回退 snap.morpho.flashLoanCaps）
+    let morphoSingletonLoanBalanceRaw: bigint | null = null;
+    if (oc?.morphoSingletonLoanBalance && /^\d+$/.test(oc.morphoSingletonLoanBalance)) {
+      morphoSingletonLoanBalanceRaw = BigInt(oc.morphoSingletonLoanBalance);
+    } else if (snap.morpho?.flashLoanCaps) {
+      const capHuman = marketMeta.marketKey === 'apyusd-apxusd'
+        ? snap.morpho.flashLoanCaps.apxUsd
+        : snap.morpho.flashLoanCaps.usdc;
+      morphoSingletonLoanBalanceRaw = scaleToLoanRaw(capHuman);
+    }
 
     return {
       marketMeta,
@@ -4129,6 +4285,8 @@ export class ApyxFlashLoopEngine {
       realAnchorLtvCapBps,
       currentLtvPct,
       projectedLtvPct,
+      accruedDebtRaw,
+      morphoSingletonLoanBalanceRaw,
     };
   }
 
@@ -4601,11 +4759,14 @@ export class ApyxFlashLoopEngine {
 
     const targetPos = hedgedPositions[0]!;
     if (offHoursPreDeLeverage) {
-      // P0 #2 + P0-3：基于目标 LTV 精确求解撤押与还债量（优先使用金库闲置 loanToken 零滑点 operatorRepay，
-      // 再通过 executeDeLoop 将卖出所得全部用于还债），确保交易后投影 LTV 严格压低至 offHoursSafeLtvPct 以下、下块绝不重复触发！
+      // P0 #2 + P0-3 + P2-7：基于目标 LTV 精确求解撤押与还债量（优先使用金库闲置 loanToken 零滑点 operatorRepay，
+      // 再通过 executeDeLoop 将卖出所得全部用于还债），保证 targetLtvBps <= maxPostProjectedLtvBps，确保交易后投影 LTV 严格压低至 offHoursSafeLtvPct 以下！
       const ps = this.onchainStatus?.positionState ?? null;
-      const targetLtvAfter = Math.max(10, offHoursSafeLtvPct - 3);
-      const targetLtvBps = Math.round(targetLtvAfter * 100);
+      const effectiveDebtForPlan = ctx.accruedDebtRaw ?? ps?.debt ?? 0n;
+      const maxPostProjectedLtvBps = Math.max(100, Math.round(offHoursSafeLtvPct * 100) - 1);
+      const rawTargetLtvBps = Math.round(Math.max(1, offHoursSafeLtvPct - 3) * 100);
+      const targetLtvBps = Math.max(100, Math.min(rawTargetLtvBps, maxPostProjectedLtvBps));
+      const targetLtvAfter = targetLtvBps / 100;
       const loanDec = ctx.marketMeta.loanDecimals;
       const minUsefulIdle = 100n * (10n ** BigInt(loanDec));
       const projectionAnchorCr = ctx.effectiveAnchorCr ?? ctx.liveEstimatedCr ?? ctx.cappedCr ?? 1;
@@ -4617,10 +4778,10 @@ export class ApyxFlashLoopEngine {
         ? BigInt(Math.max(1, Math.round(estSellPrice * 1e8)))
         : 0n;
 
-      if (this.mode === 'live' && ps && ps.collateral > 0n && ps.debt > 0n && ps.borrowShares > 0n && ctx.oraclePrice24 !== null && ctx.oraclePrice24 > 0n) {
+      if (this.mode === 'live' && ps && ps.collateral > 0n && effectiveDebtForPlan > 0n && ps.borrowShares > 0n && ctx.oraclePrice24 !== null && ctx.oraclePrice24 > 0n) {
         const plan = planDeLeverageToTargetLtv({
           collateralRaw: ps.collateral,
-          debtRaw: ps.debt,
+          debtRaw: effectiveDebtForPlan,
           borrowSharesRaw: ps.borrowShares,
           morphoOraclePrice: ctx.oraclePrice24,
           cappedCr: ctx.cappedCr ?? 1,
@@ -4635,10 +4796,10 @@ export class ApyxFlashLoopEngine {
 
         // 优先消耗金库闲置 loanToken 零滑点直还降债（不卖抵押品、不产生滑点与对冲损耗）
         if (this.wallet && ps.loanBalance >= minUsefulIdle && plan.idleRepayAssetsRaw >= minUsefulIdle) {
-          const fullRepayThreshold = (ps.debt * 1002n + 999n) / 1000n;
-          const wantsFullDebt = plan.idleRepayAssetsRaw >= ps.debt;
+          const fullRepayThreshold = (effectiveDebtForPlan * 1002n + 999n) / 1000n;
+          const wantsFullDebt = plan.idleRepayAssetsRaw >= effectiveDebtForPlan;
           const canFullRepayByShares = wantsFullDebt && ps.loanBalance >= fullRepayThreshold;
-          const safePartialCap = (ps.debt * 998n) / 1000n;
+          const safePartialCap = (effectiveDebtForPlan * 998n) / 1000n;
           const repayAssets = canFullRepayByShares
             ? 0n
             : (plan.idleRepayAssetsRaw > safePartialCap && safePartialCap > 0n ? safePartialCap : plan.idleRepayAssetsRaw);
@@ -4665,7 +4826,7 @@ export class ApyxFlashLoopEngine {
           morphoOraclePrice: ctx.oraclePrice24,
           cappedCr: ctx.cappedCr ?? 1,
           projectionAnchorCr,
-          maxPostProjectedLtvBps: Math.max(100, Math.round(offHoursSafeLtvPct * 100) - 1),
+          maxPostProjectedLtvBps,
         };
         const submitOffHoursPlan = async (
           targetPlan: typeof plan,
@@ -4721,29 +4882,63 @@ export class ApyxFlashLoopEngine {
         ) {
           const q = this.latestQuote;
           let actualSellPrice1e8 = 0n;
+          let actualMinSellPrice1e8 = 0n;
           if (q && q.direction === 'close' && q.selected?.ok && /^\d+$/.test(q.inputAmountRaw) && /^\d+$/.test(q.selected.expectedOutRaw)) {
             const qIn = BigInt(q.inputAmountRaw);
             const qOut = BigInt(q.selected.expectedOutRaw);
             if (qIn > 0n && qOut > 0n) {
               actualSellPrice1e8 = (qOut * (10n ** BigInt(26 - loanDec))) / qIn;
             }
+            if (qIn > 0n && /^\d+$/.test(q.selected.minOutRaw)) {
+              const qMin = BigInt(q.selected.minOutRaw);
+              if (qMin > 0n) {
+                actualMinSellPrice1e8 = (qMin * (10n ** BigInt(26 - loanDec))) / qIn;
+              }
+            }
           }
           let escalated = false;
           let shouldFallbackCloseAll = true;
-          if (actualSellPrice1e8 > 0n && (estSellPrice1e8 === 0n || actualSellPrice1e8 < estSellPrice1e8)) {
-            const rePlan = planDeLeverageToTargetLtv({
-              collateralRaw: ps.collateral,
-              debtRaw: ps.debt,
-              borrowSharesRaw: ps.borrowShares,
+          // P2-7：无论 actualSellPrice1e8 与 estSellPrice1e8 大小关系，遇 deloop_ltv_not_reduced 均先以真实路由价做充分重算，确认确实不可行再升级 closeAll
+          if (actualSellPrice1e8 > 0n) {
+            const latestPsForRecalc = this.onchainStatus?.positionState ?? ps;
+            const latestDebtForRecalc = latestPsForRecalc.debt > effectiveDebtForPlan ? latestPsForRecalc.debt : effectiveDebtForPlan;
+            const useConservativeBuffer = estSellPrice1e8 > 0n && actualSellPrice1e8 >= estSellPrice1e8;
+            // 仅使用真实预期卖价 actualSellPrice1e8（不重复叠加 maxSlippageBps），在 actual >= est 仍不足降杠杆时加大目标 LTV 余量与缓冲
+            const recalcPrice1e8 = actualSellPrice1e8;
+            const recalcTargetLtvBps = useConservativeBuffer
+              ? Math.max(100, Math.min(targetLtvBps, maxPostProjectedLtvBps) - 150)
+              : targetLtvBps;
+            const recalcSlipBps = Math.min(5_000, cfg.maxSlippageBps + (useConservativeBuffer ? 30 : 20));
+            let rePlan = planDeLeverageToTargetLtv({
+              collateralRaw: latestPsForRecalc.collateral,
+              debtRaw: latestDebtForRecalc,
+              borrowSharesRaw: latestPsForRecalc.borrowShares,
               morphoOraclePrice: ctx.oraclePrice24,
               cappedCr: ctx.cappedCr ?? 1,
               projectionAnchorCr,
-              targetLtvBps,
-              estimatedSellPrice1e8: actualSellPrice1e8,
+              targetLtvBps: recalcTargetLtvBps,
+              estimatedSellPrice1e8: recalcPrice1e8,
               loanDecimals: loanDec,
-              maxSlippageBps: cfg.maxSlippageBps,
-              idleLoanBalanceRaw: ps.loanBalance,
+              maxSlippageBps: recalcSlipBps,
+              idleLoanBalanceRaw: latestPsForRecalc.loanBalance,
             });
+            // 若真实路由价 >= 原估价且重算撤押量未超过首轮，沿剩余抵押空间中点做一次更充分的步长放大，避免原样重发同一失败方案
+            if (!rePlan.alreadySafe && !rePlan.closeAll && rePlan.withdrawCollateralRaw <= plan.withdrawCollateralRaw && plan.withdrawCollateralRaw < ps.collateral) {
+              const bumpedCol = plan.withdrawCollateralRaw + (ps.collateral - plan.withdrawCollateralRaw + 1n) / 2n;
+              if (bumpedCol < ps.collateral) {
+                rePlan = {
+                  ...rePlan,
+                  withdrawCollateralRaw: bumpedCol,
+                };
+              } else {
+                rePlan = {
+                  ...rePlan,
+                  closeAll: true,
+                  withdrawCollateralRaw: ps.collateral,
+                  repaySharesRaw: ps.borrowShares,
+                };
+              }
+            }
             if (!rePlan.alreadySafe) {
               const secondRes = await submitOffHoursPlan(rePlan, '按真实路由均价重算后');
               if (secondRes.tx || rePlan.closeAll) {
@@ -4835,13 +5030,14 @@ export class ApyxFlashLoopEngine {
       const activePositions = this.store.listActivePositions(effectiveMode).filter(p => p.status === 'hedged' || p.status === 'unwinding');
 
       // Priority 1：若金库内存在显著闲置 loanToken 且 v2 钱包可用，优先执行零滑点 operatorRepay 直接降债
-      if (effectiveMode === 'live' && ps && ps.debt > 0n && ps.loanBalance > 0n && this.wallet) {
+      const effectiveDebtForEmergency = params.ctx.accruedDebtRaw ?? ps?.debt ?? 0n;
+      if (effectiveMode === 'live' && ps && effectiveDebtForEmergency > 0n && ps.loanBalance > 0n && this.wallet) {
         const minUsefulIdle = 100n * (10n ** BigInt(params.ctx.marketMeta.loanDecimals));
         if (ps.loanBalance >= minUsefulIdle) {
-          // P2-4：预留 >= 0.2% 利息缓冲才改用 repayShares 全清，避免 1 块应计利息超 maxAssetsIn 回滚
-          const fullRepayThreshold = (ps.debt * 1002n + 999n) / 1000n;
+          // P2-4 + P2-C1：按含未结应计利息的债务估算全清门槛并预留 >= 0.2% 缓冲，避免 1 块应计利息超 maxAssetsIn 回滚
+          const fullRepayThreshold = (effectiveDebtForEmergency * 1002n + 999n) / 1000n;
           const canFullRepayByShares = ps.borrowShares > 0n && ps.loanBalance >= fullRepayThreshold;
-          const repayAssets = canFullRepayByShares ? 0n : (ps.loanBalance < ps.debt ? ps.loanBalance : ps.debt);
+          const repayAssets = canFullRepayByShares ? 0n : (ps.loanBalance < effectiveDebtForEmergency ? ps.loanBalance : effectiveDebtForEmergency);
           const repayShares = canFullRepayByShares ? ps.borrowShares : 0n;
           const repayTx = await this.executeOperatorRepayInternal({
             blockNumber: params.blockNumber,
@@ -5054,8 +5250,15 @@ export class ApyxFlashLoopEngine {
       ? await this.sampleStrcPrice(snap, signal)
       : { price: null, fresh: true };
     const ctx = this.deriveMarketContext(snap, strc.price);
-    const ltvPct = Number(ps0.ltvBps) / 100;
-    const hf = Number(ps0.healthFactor1e4) / 10_000;
+    const ltvPct = ctx.currentLtvPct ?? (Number(ps0.ltvBps) / 100);
+    let hf = Number(ps0.healthFactor1e4) / 10_000;
+    const accruedDebt0 = ctx.accruedDebtRaw ?? ps0.debt;
+    if (accruedDebt0 > ps0.debt && ps0.collateral > 0n && ctx.oraclePrice24 !== null && ctx.oraclePrice24 > 0n) {
+      const lltvBps = BigInt(ctx.marketMeta.lltvBps);
+      const maxAtLltv = (ps0.collateral * ctx.oraclePrice24 * lltvBps) / ((10n ** 36n) * 10_000n);
+      const accruedHf = Number((maxAtLltv * 10_000n) / accruedDebt0) / 10_000;
+      if (accruedHf < hf) hf = accruedHf;
+    }
     const projectedLtvPct = ctx.projectedLtvPct;
     const offHoursSafe = cfg.offHoursMaxSafeLtvPct ?? DEFAULT_OFF_HOURS_MAX_SAFE_LTV_PCT;
 
@@ -5271,11 +5474,13 @@ export class ApyxFlashLoopEngine {
           morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw,
           morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
           currentBorrowApyPct: ctx.borrowApy * 100,
-          minDiscountPct: cfg.minDiscountPct,
+          // P1-13：MEV-Share Backrun 模式下 pending 目标交易尚未上链，预规划折价门槛放宽至 max(0.5, minDiscountPct - 2)，链上仍由抬高的 effectiveMinColOut 守底线
+          minDiscountPct: mevShareHint ? Math.max(0.5, cfg.minDiscountPct - 2) : cfg.minDiscountPct,
           maxDiscountPct: cfg.maxDiscountPct ?? DEFAULT_MAX_DISCOUNT_PCT,
           targetExitCrRatioPct: cfg.targetExitCrRatioPct,
           maxSlippageBps: cfg.maxSlippageBps,
           maxDebtIncreasePerTxLoanRaw: vs?.maxDebtIncreasePerTx,
+          ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           gasCostUsd: estGasUsd,
           loanTokenPriceUsd,
           hedgeEnabled: this.hedgeActiveForCurrentConfig(),
@@ -5343,6 +5548,7 @@ export class ApyxFlashLoopEngine {
             ? { morphoTotalSupplyUsdc6: ctx.totalSupplyRaw, morphoTotalBorrowUsdc6: ctx.totalBorrowRaw }
             : {}),
           ...(vs?.maxDebtIncreasePerTx !== undefined ? { maxDebtIncreasePerTxUsdc6: vs.maxDebtIncreasePerTx } : {}),
+          ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
         });
         if (sizing.ok && trueTargetOracleLtvCapBps > 0) {
           sizing = { ...sizing, targetOracleLtvCapBps: trueTargetOracleLtvCapBps };
@@ -5425,13 +5631,37 @@ export class ApyxFlashLoopEngine {
       const selected = route.selected;
       const selectedRouterAddress = selected.routerAddress!;
 
+      // P1-3 + P1-13：先按纯 BigInt 计算 MEV-Share Backrun 抬高后的链上真实底线 effectiveMinColOut，
+      // 再以其做边际 LTV 二次校核（pending 目标交易尚未上链时 pre-hint selected.minOutRaw 略低，但链上实际强制执行 effectiveMinColOut）
+      let effectiveMinColOut = selected.minOutRaw;
+      if (!manual && mevShareHint) {
+        const preNav = computeApyFullNavMetrics({
+          marketKey: marketMeta.marketKey,
+          loanAmountRaw: totalLoanRaw,
+          apyAmountRaw18: selected.expectedOutRaw,
+          effectiveAnchorCr: ctx.effectiveAnchorCr,
+          vaultRate18: ctx.vaultRate18,
+        });
+        if (!preNav.ok || preNav.navPrice1e8 <= 0n) {
+          this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
+          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        }
+        const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(cfg.minDiscountPct * 100))));
+        const num = totalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
+        const den = preNav.navPrice1e8 * (10_000n - minDiscBps);
+        const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
+        if (minColForMinDiscount18 > effectiveMinColOut) {
+          effectiveMinColOut = minColForMinDiscount18;
+        }
+      }
+
       // S3：拿到真实路由报价后二次校核 LTV 与真实折价（防大单滑点导致 MarginalLtvExceeded 模拟回滚或折价被滑点吞没）
       const postCheck = verifyQuotePostLtvAndDiscount({
         marketKey: marketMeta.marketKey,
         equityLoanRaw: finalEquityRaw,
         flashAmountLoanRaw: finalFlashRaw,
         expectedColOut18: selected.expectedOutRaw,
-        minColOut18: selected.minOutRaw,
+        minColOut18: effectiveMinColOut,
         morphoOraclePrice: ctx.oraclePrice24,
         targetOracleLtvCapBps: sizing.targetOracleLtvCapBps,
         vaultMaxLtvBps,
@@ -5450,11 +5680,11 @@ export class ApyxFlashLoopEngine {
             finalFlashRaw = postCheck.recommendedFlashLoanRaw;
             finalEquityRaw = adjEquity;
           } else {
-            this.lastError = postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛';
+            this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛') : '报价后真实产出不满足链上边际 LTV 硬约束且自有本金不足以收敛';
             throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
           }
         } else {
-          this.lastError = postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束';
+          this.lastError = postCheck.discountOk ? (postCheck.reason ?? '报价后真实产出不满足链上边际 LTV 硬约束') : '报价后真实产出不满足链上边际 LTV 硬约束';
           throw new ContractError(409, 'post_quote_ltv_exceeded', this.lastError);
         }
       }
@@ -5468,23 +5698,6 @@ export class ApyxFlashLoopEngine {
         if (!postCheck.discountOk && !mevShareHint) {
           this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
           throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
-        }
-      }
-
-      // P1-3：MEV-Share Backrun 按纯 BigInt 抬高链上 minColOut 底线至 >= minDiscountPct 对应产出，确保未创造足够折价时 canRevert=false 零 Gas 回滚
-      let effectiveMinColOut = selected.minOutRaw;
-      if (!manual && mevShareHint) {
-        const navPrice1e8 = postCheck.navMetrics.navPrice1e8;
-        if (navPrice1e8 <= 0n) {
-          this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
-          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
-        }
-        const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(cfg.minDiscountPct * 100))));
-        const num = totalLoanRaw * (10n ** BigInt(26 - loanDec)) * 10_000n;
-        const den = navPrice1e8 * (10_000n - minDiscBps);
-        const minColForMinDiscount18 = den > 0n ? (num + den - 1n) / den : 0n;
-        if (minColForMinDiscount18 > effectiveMinColOut) {
-          effectiveMinColOut = minColForMinDiscount18;
         }
       }
 
@@ -5629,42 +5842,95 @@ export class ApyxFlashLoopEngine {
       const freshLatest = knownLatest > 0 ? knownLatest : await this.readFreshLatestBlockNumber(liveRpc, blockNumber);
       const initialTargetBlock = freshLatest + 1;
       const deadlineBlock = BigInt(initialTargetBlock + cfg.blockDeadlineOffset - 1);
-      const bribeWei = feePreview.coinbaseBribeWei <= maxBribeWeiCap ? feePreview.coinbaseBribeWei : 0n;
-      let plan;
-      try {
-        plan = await planFlashLoopOperatorTx(
-          liveRpc,
-          flashLoopVaultAddress(liveWallet),
-          flashLoopOperatorAddress(liveWallet),
-          flashLoopExpectedCodeHash(liveWallet),
-          {
-            kind: 'execute_flash_loop',
-            params: {
-              equityLoan: finalEquityRaw,
-              flashAmountLoan: finalFlashRaw,
-              minColOut: effectiveMinColOut,
-              router: selectedRouterAddress,
-              routerData: selected.routerData,
-              deadlineBlock,
+      const openGrossEdgeUsd = evGrossEdgeUsd
+        ?? ((Number(totalLoanRaw) / (10 ** loanDec)) * loanTokenPriceUsd * Math.max(0, (ctx.discountPct ?? 0) / 100));
+      const openPlanOptions = {
+        maxGasGwei: cfg.maxGasGwei,
+        priorityFeeGwei: cfg.priorityFeeGwei,
+        // P0-5：开启 dynamicPriorityFee 时透传 options.dynamicFee 走实时 eth_maxPriorityFeePerGas 与真实 gasLimit 结算（红线 #5 在估算前锁定 bribeWei）
+        ...(cfg.dynamicPriorityFee === true
+          ? {
+            dynamicFee: {
+              urgency: 'open_competitive' as const,
+              dynamicEnabled: true,
+              staticPriorityFeeWei: staticTipWei,
+              ethPriceUsd,
+              grossEdgeUsd: openGrossEdgeUsd,
+              discountPct: ctx.discountPct ?? cfg.minDiscountPct,
+              useCoinbaseBribe: maxBribeWeiCap > 0n,
             },
-            ...(bribeWei > 0n ? { bribeWei } : {}),
-          },
-          {
-            maxGasGwei: cfg.maxGasGwei,
-            priorityFeeGwei: cfg.priorityFeeGwei,
-            ...(cfg.dynamicPriorityFee ? { priorityFeeWei: clampedOpenTipWei } : {}),
-            ...(maxBribeWeiCap > 0n ? { maxBribeWeiCap } : {}),
-          },
-        );
-      } catch (error) {
-        if (error instanceof ContractError && error.code === 'simulation_reverted') {
-          this.simConsecutiveReverts++;
-          if (this.simConsecutiveReverts >= cfg.maxConsecutiveReverts) {
-            this.scheduleHalt(`连续链上预模拟回滚达到 ${this.simConsecutiveReverts} 次：${error.message}`, 'ops');
           }
+          : {}),
+        ...(maxBribeWeiCap > 0n ? { maxBribeWeiCap } : {}),
+      };
+      const buildOpenPlan = (minColOutForPlan: bigint) => planFlashLoopOperatorTx(
+        liveRpc,
+        flashLoopVaultAddress(liveWallet),
+        flashLoopOperatorAddress(liveWallet),
+        flashLoopExpectedCodeHash(liveWallet),
+        {
+          kind: 'execute_flash_loop',
+          params: {
+            equityLoan: finalEquityRaw,
+            flashAmountLoan: finalFlashRaw,
+            minColOut: minColOutForPlan,
+            router: selectedRouterAddress,
+            routerData: selected.routerData,
+            deadlineBlock,
+          },
+        },
+        openPlanOptions,
+      );
+
+      let plan;
+      let usedFallbackSimMinColOut = false;
+      try {
+        plan = await buildOpenPlan(effectiveMinColOut);
+      } catch (error) {
+        // P1-13：MEV-Share Backrun 在 pending 目标交易尚未上链时，抬高后的 effectiveMinColOut (> selected.expectedOutRaw)
+        // 在当前块估算可能回滚；绝不递增 simConsecutiveReverts 也不触发 halt，降级按 selected.minOutRaw 完成可行性/Gas 估算，
+        // 随后签名交易仍严格写入抬高后的 effectiveMinColOut 保护链上 canRevert=false 底线！
+        if (
+          mevShareHint
+          && error instanceof ContractError
+          && error.code === 'simulation_reverted'
+          && effectiveMinColOut > selected.expectedOutRaw
+        ) {
+          try {
+            plan = await buildOpenPlan(selected.minOutRaw);
+            usedFallbackSimMinColOut = true;
+          } catch (fallbackErr) {
+            this.lastError = sanitizeFlashLoopError(fallbackErr);
+            throw fallbackErr;
+          }
+        } else {
+          if (error instanceof ContractError && error.code === 'simulation_reverted' && !mevShareHint) {
+            this.simConsecutiveReverts++;
+            if (this.simConsecutiveReverts >= cfg.maxConsecutiveReverts) {
+              this.scheduleHalt(`连续链上预模拟回滚达到 ${this.simConsecutiveReverts} 次：${error.message}`, 'ops');
+            }
+          }
+          this.lastError = sanitizeFlashLoopError(error);
+          throw error;
         }
-        this.lastError = sanitizeFlashLoopError(error);
-        throw error;
+      }
+
+      if (usedFallbackSimMinColOut && plan.action.kind === 'execute_flash_loop') {
+        const finalExecParams = {
+          ...plan.action.params,
+          minColOut: effectiveMinColOut,
+        };
+        plan = {
+          ...plan,
+          action: {
+            ...plan.action,
+            params: finalExecParams,
+          },
+          tx: {
+            ...plan.tx,
+            data: encodeExecuteFlashLoopCall(finalExecParams),
+          },
+        };
       }
 
       if (plan.blockNumber >= Number(deadlineBlock)) {
@@ -6049,18 +6315,34 @@ export class ApyxFlashLoopEngine {
           && livePs.debt > 0n
           && livePs.borrowShares > 0n
         ) {
+          // P2-C1：用含未结应计利息的保守债务做还债份额与 LTV 校核，防止低频池长时间无交互低估债务
+          const snapMktForDeLoop = snapForPools.morpho.markets.find(m => lower(m.marketId) === marketMeta.marketIdLower) ?? null;
+          const deLoopLastUpdateSec: bigint | number | null = oc?.inlineMorphoMarket?.lastUpdate !== undefined && oc.inlineMorphoMarket.lastUpdate > 0n
+            ? oc.inlineMorphoMarket.lastUpdate
+            : (snapMktForDeLoop?.lastUpdate ? Math.floor(snapMktForDeLoop.lastUpdate / 1000) : null);
+          const deLoopNowSec = Math.max(Math.floor(this.now() / 1000), oc?.blockTimestamp ? Math.floor(oc.blockTimestamp / 1000) : 0);
+          const deLoopRateStr = oc?.inlineBorrowRatePerSecondWad ?? snapMktForDeLoop?.borrowRatePerSecondRaw ?? null;
+          const deLoopRateWad = deLoopRateStr && /^\d+$/.test(deLoopRateStr) ? BigInt(deLoopRateStr) : null;
+          const deLoopApyPct = oc?.inlineBorrowApyPct ?? (snapMktForDeLoop?.borrowApy !== null && snapMktForDeLoop?.borrowApy !== undefined ? snapMktForDeLoop.borrowApy * 100 : null);
+          const effectiveDeLoopDebt = estimateAccruedMorphoDebt({
+            debtRaw: livePs.debt,
+            lastUpdateSec: deLoopLastUpdateSec,
+            nowSec: deLoopNowSec,
+            borrowRatePerSecondWad: deLoopRateWad,
+            borrowApyPct: deLoopApyPct,
+          });
           const topUpBudgetRaw = vs && livePs.loanBalance > 0n && vs.maxEquityTopUpPerTx > 0n
             ? (livePs.loanBalance < vs.maxEquityTopUpPerTx ? livePs.loanBalance : vs.maxEquityTopUpPerTx)
             : 0n;
           const safeFromMin = computeSafeRepaySharesFromMinOut({
             minLoanOutRaw: selected.minOutRaw,
             topUpBudgetRaw,
-            debtRaw: livePs.debt,
+            debtRaw: effectiveDeLoopDebt,
             borrowSharesRaw: livePs.borrowShares,
           });
           const checkMin = verifyDeLoopPostLtvInvariant({
             beforeCollateralRaw: livePs.collateral,
-            beforeDebtRaw: livePs.debt,
+            beforeDebtRaw: effectiveDeLoopDebt,
             beforeBorrowSharesRaw: livePs.borrowShares,
             withdrawCollateralRaw: withdrawApy,
             repaySharesRaw: safeFromMin.repaySharesRaw,
@@ -6075,7 +6357,7 @@ export class ApyxFlashLoopEngine {
             // 叠加适度降杠杆余量（+75 bps，优先不预占 topUpBudgetRaw），把剩余 swap 空间与未动用 topUpBudgetRaw 全部留作链上真实滑点缓冲！
             const strictPlan = computeEmergencyStrictRepayShares({
               beforeCollateralRaw: livePs.collateral,
-              beforeDebtRaw: livePs.debt,
+              beforeDebtRaw: effectiveDeLoopDebt,
               beforeBorrowSharesRaw: livePs.borrowShares,
               withdrawCollateralRaw: withdrawApy,
               expectedLoanOutRaw: selected.expectedOutRaw,
@@ -6209,7 +6491,26 @@ export class ApyxFlashLoopEngine {
             maxGasGwei: cfg.maxGasGwei,
             ...(isEmergency ? { urgentGas: true } : {}),
             priorityFeeGwei: cfg.priorityFeeGwei,
-            ...(cfg.dynamicPriorityFee || isEmergency ? { priorityFeeWei: clampedCloseTipWei } : {}),
+            // P0-5：透传 options.dynamicFee 走 planFlashLoopOperatorTx 实时 eth_maxPriorityFeePerGas（紧急路径恒启用 emergency 动态费）
+            ...(isEmergency
+              ? {
+                dynamicFee: {
+                  urgency: 'emergency' as const,
+                  dynamicEnabled: true,
+                  staticPriorityFeeWei: staticTipWei,
+                  ethPriceUsd,
+                },
+              }
+              : (cfg.dynamicPriorityFee === true
+                ? {
+                  dynamicFee: {
+                    urgency: (isUrgent ? 'open_competitive' : 'close_calm') as 'open_competitive' | 'close_calm',
+                    dynamicEnabled: true,
+                    staticPriorityFeeWei: staticTipWei,
+                    ethPriceUsd,
+                  },
+                }
+                : {})),
           },
         );
         if (plan.blockNumber >= Number(deadlineBlock)) {
@@ -6395,18 +6696,7 @@ export class ApyxFlashLoopEngine {
         const cfg = this.configState.config;
         const marketMeta = this.activeMarketMeta();
         const liveRpc = this.createExecutionRpc(liveWallet, params.signal);
-        const baseFeeWei = oc ? BigInt(oc.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
-        const repayCapWei = BigInt(Math.round(Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI) * 1e9));
-        const feePlan = computeDynamicFeePlan({
-          urgency: 'emergency',
-          dynamicEnabled: true,
-          staticPriorityFeeWei: BigInt(Math.round(cfg.priorityFeeGwei * 1e9)),
-          baseFeePerGasWei: baseFeeWei,
-          estimatedGas: 250_000n,
-          ethPriceUsd: this.resolveEthPriceUsd(),
-          maxGasWeiCap: repayCapWei,
-        });
-        const clampedRepayTipWei = clampPriorityFeeForCap(feePlan.priorityFeeWei, baseFeeWei, repayCapWei);
+        const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
 
         const plan = await planFlashLoopOperatorTx(
           liveRpc,
@@ -6425,7 +6715,14 @@ export class ApyxFlashLoopEngine {
           {
             maxGasGwei: cfg.maxGasGwei,
             urgentGas: true,
-            priorityFeeWei: clampedRepayTipWei,
+            priorityFeeGwei: cfg.priorityFeeGwei,
+            // P0-5：紧急直还恒透传 options.dynamicFee 走实时 eth_maxPriorityFeePerGas
+            dynamicFee: {
+              urgency: 'emergency',
+              dynamicEnabled: true,
+              staticPriorityFeeWei: staticTipWei,
+              ethPriceUsd: this.resolveEthPriceUsd(),
+            },
           },
         );
         if (this.closed || this.draining || params.signal.aborted) return null;
@@ -6451,6 +6748,8 @@ export class ApyxFlashLoopEngine {
           ...(cfg.submitMode === 'bundle' ? { bundleEndBlock: targetBlock + repayBundleSpan - 1 } : {}),
           preDebtUsdcRaw: ps.debt.toString(),
           preBorrowSharesRaw: ps.borrowShares.toString(),
+          maxFeePerGasWei: plan.maxFeePerGas,
+          maxPriorityFeePerGasWei: plan.maxPriorityFeePerGas,
         };
         const txRec: FlashLoopTxRecord = {
           id: randomUUID(),
@@ -6822,23 +7121,36 @@ export class ApyxFlashLoopEngine {
                 '链上交易经 finalized 规范链确认执行回滚（status=0x0）',
               );
             } else if (finalCheck.state === 'confirmed') {
+              // P1-11：链尖曾见 status=0x0 但经重组在 finalized 变为 confirmed(0x1)，必须拉取规范块真实成功回执与日志，绝不可复用旧 0x0 回执！
+              const canonical = await this.fetchCanonicalConfirmedReceipt(
+                rpc,
+                tx.txHash,
+                sender,
+                {
+                  blockNumber: finalCheck.blockNumber ?? blockNum,
+                  blockHash: finalCheck.blockHash ?? recBlockHash,
+                  gasUsed: finalCheck.gasUsed,
+                  effectiveGasPrice: finalCheck.effectiveGasPrice,
+                },
+              );
               this.simConsecutiveReverts = 0;
               this.clearBundleNullCounter(tx.id);
               await this.handleConfirmedTx(
                 tx,
-                receipt,
-                finalCheck.blockNumber ?? blockNum,
-                finalCheck.blockHash ?? recBlockHash,
-                gasUsedBig,
-                effGasBig,
-                feeEth,
+                canonical.receipt,
+                canonical.blockNumber,
+                canonical.blockHash,
+                canonical.gasUsed,
+                canonical.effectiveGasPrice,
+                canonical.feeEth,
                 rpc,
                 signal,
                 'finalized',
-                finalCheck.blockHash ?? recBlockHash,
+                canonical.blockHash,
               );
             } else if (finalCheck.state === 'replaced') {
-              const repHash = extractReplacementTxHash(finalCheck.detail);
+              const repHash = (finalCheck.replacementTxHash ? finalCheck.replacementTxHash.toLowerCase() : null)
+                ?? extractReplacementTxHash(finalCheck.detail);
               this.store.tx(() => {
                 const freshTx = this.store.getTx(tx.id);
                 if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
@@ -6886,7 +7198,8 @@ export class ApyxFlashLoopEngine {
           searches: this.receiptSearches,
         });
         if (finalCheck.state === 'replaced') {
-          const repHash = extractReplacementTxHash(finalCheck.detail);
+          const repHash = (finalCheck.replacementTxHash ? finalCheck.replacementTxHash.toLowerCase() : null)
+            ?? extractReplacementTxHash(finalCheck.detail);
           this.store.tx(() => {
             const freshTx = this.store.getTx(tx.id);
             if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
@@ -6922,45 +7235,31 @@ export class ApyxFlashLoopEngine {
           continue;
         }
         if (finalCheck.state === 'confirmed' && finalCheck.blockNumber !== null && finalCheck.blockHash) {
-          let fullReceipt: RpcTxReceipt = {
-            transactionHash: tx.txHash,
-            from: sender,
-            blockNumber: toQuantity(finalCheck.blockNumber),
-            blockHash: finalCheck.blockHash,
-            status: '0x1',
-            gasUsed: finalCheck.gasUsed ? toQuantity(BigInt(finalCheck.gasUsed)) : undefined,
-            effectiveGasPrice: finalCheck.effectiveGasPrice ? toQuantity(BigInt(finalCheck.effectiveGasPrice)) : undefined,
-            logs: [],
-          };
-          try {
-            const blkReceipts = await rpc.request('eth_getBlockReceipts', [toQuantity(finalCheck.blockNumber)]);
-            if (Array.isArray(blkReceipts)) {
-              const matched = blkReceipts.find(
-                r => r && typeof r === 'object' && typeof (r as RpcTxReceipt).transactionHash === 'string'
-                  && lower((r as RpcTxReceipt).transactionHash as string) === tx.txHash.toLowerCase(),
-              ) as RpcTxReceipt | undefined;
-              if (matched) fullReceipt = matched;
-            }
-          } catch {
-            // fall back to synthesized receipt + onchain position delta
-          }
-          const gasBig = finalCheck.gasUsed ? BigInt(finalCheck.gasUsed) : parseHexBigInt(fullReceipt.gasUsed);
-          const effBig = finalCheck.effectiveGasPrice ? BigInt(finalCheck.effectiveGasPrice) : parseHexBigInt(fullReceipt.effectiveGasPrice);
-          const fee = gasBig !== null && effBig !== null ? scaleBigInt(gasBig * effBig, 18, 6) : null;
+          const canonical = await this.fetchCanonicalConfirmedReceipt(
+            rpc,
+            tx.txHash,
+            sender,
+            {
+              blockNumber: finalCheck.blockNumber,
+              blockHash: finalCheck.blockHash,
+              gasUsed: finalCheck.gasUsed,
+              effectiveGasPrice: finalCheck.effectiveGasPrice,
+            },
+          );
           this.simConsecutiveReverts = 0;
           this.clearBundleNullCounter(tx.id);
           await this.handleConfirmedTx(
             tx,
-            fullReceipt,
-            finalCheck.blockNumber,
-            finalCheck.blockHash,
-            gasBig,
-            effBig,
-            fee,
+            canonical.receipt,
+            canonical.blockNumber,
+            canonical.blockHash,
+            canonical.gasUsed,
+            canonical.effectiveGasPrice,
+            canonical.feeEth,
             rpc,
             signal,
             'finalized',
-            finalCheck.blockHash,
+            canonical.blockHash,
           );
           continue;
         }
@@ -7044,6 +7343,13 @@ export class ApyxFlashLoopEngine {
                 });
               }
             }
+          } else if (
+            curTx.deadlineBlock === null
+            && (curTx.kind === 'operator_repay' || curTx.kind === 'emergency_pause')
+          ) {
+            // P1-12（严守 L213）：绝不凭 mempool 为空将无 deadlineBlock 交易标 dropped；
+            // 若经 private_tx/public_rpc 滞留 >= 120s 且节点查无，发告警并在 <=2 次与 Gas 硬顶内受控同 Nonce 提价 25%+ RBF 双轨追踪
+            await this.maybeRbfStuckNoDeadlineTx(curTx, wallet, vaultAddr, opAddr, latestBlockNum, rpc, signal);
           }
         }
       } catch (error) {
@@ -7054,6 +7360,366 @@ export class ApyxFlashLoopEngine {
     // 紧接在同一 reconcileQueue 串行槽内推进 Stage 2：将已到达 finalized 的 tip_confirmed 交易升级终局（P0-1：绝不绕过串行队列）
     await this.runReconcileTipConfirmedFinality(signal);
     this.pruneReceiptSearches();
+  }
+
+  /** P1-12：当双轨 RBF 中任一交易在 finalized 规范链确认时，将同 (vault, operator, nonce) 下另一笔仍在途的伴生交易同步收敛为 replaced。 */
+  private convergeSiblingNonceInflight(confirmedTx: FlashLoopTxRecord, finalizedBlockHash: string | null, nowMs: number): void {
+    const w = confirmedTx.walletAddress ? lower(confirmedTx.walletAddress) : null;
+    const o = confirmedTx.operatorAddress ? lower(confirmedTx.operatorAddress) : null;
+    if (!w || !o) return;
+    const siblings = this.store.listPendingExecTxs('live', w, o).filter(
+      t => t.id !== confirmedTx.id && t.nonce === confirmedTx.nonce,
+    );
+    for (const sib of siblings) {
+      this.store.updateTx({
+        ...sib,
+        status: 'replaced',
+        finalityState: 'finalized',
+        finalizedBlockHash,
+        replacementTxHash: confirmedTx.txHash.toLowerCase(),
+        error: `同 Nonce #${sib.nonce} 已被规范确认交易 ${confirmedTx.txHash.slice(0, 12)} 替换收敛`,
+        updatedAt: nowMs,
+      });
+    }
+  }
+
+  /** P1-11：按 finalized 规范块强校验 blockHash 与 status=0x1 拉取真实成功回执与费用（优先 eth_getBlockReceipts，其次重查 eth_getTransactionReceipt）。 */
+  private async fetchCanonicalConfirmedReceipt(
+    rpc: RpcClient,
+    txHash: string,
+    sender: string,
+    finalCheck: {
+      blockNumber: number;
+      blockHash: string;
+      gasUsed?: string | null;
+      effectiveGasPrice?: string | null;
+    },
+  ): Promise<{
+    receipt: RpcTxReceipt;
+    blockNumber: number;
+    blockHash: string;
+    gasUsed: bigint | null;
+    effectiveGasPrice: bigint | null;
+    feeEth: number | null;
+    fromRpc: boolean;
+  }> {
+    const expectedHashLower = finalCheck.blockHash.toLowerCase();
+    const txHashLower = txHash.toLowerCase();
+    const isMatchingSuccess = (r: unknown): r is RpcTxReceipt => {
+      if (!r || typeof r !== 'object') return false;
+      const rec = r as RpcTxReceipt;
+      const statusOk = rec.status === '0x1' || rec.status === '0x01';
+      const blkHashOk = typeof rec.blockHash === 'string' && rec.blockHash.toLowerCase() === expectedHashLower;
+      const blkNumParsed = parseHexBigInt(rec.blockNumber);
+      const blkNumOk = rec.blockNumber === undefined || (blkNumParsed !== null && Number(blkNumParsed) === finalCheck.blockNumber);
+      const txOk = rec.transactionHash === undefined
+        || (typeof rec.transactionHash === 'string' && rec.transactionHash.toLowerCase() === txHashLower);
+      return statusOk && blkHashOk && blkNumOk && txOk;
+    };
+
+    let fullReceipt: RpcTxReceipt | null = null;
+    try {
+      const blkReceipts = await rpc.request('eth_getBlockReceipts', [toQuantity(finalCheck.blockNumber)]);
+      if (Array.isArray(blkReceipts)) {
+        const matched = blkReceipts.find(isMatchingSuccess);
+        if (matched) fullReceipt = matched;
+      }
+    } catch {
+      // fall through to eth_getTransactionReceipt
+    }
+
+    if (!fullReceipt) {
+      try {
+        const single = await rpc.request('eth_getTransactionReceipt', [txHash]);
+        if (isMatchingSuccess(single)) {
+          fullReceipt = single;
+        }
+      } catch {
+        // fall through to synthesized receipt
+      }
+    }
+
+    const fromRpc = fullReceipt !== null;
+    if (!fullReceipt) {
+      fullReceipt = {
+        transactionHash: txHash,
+        from: sender,
+        blockNumber: toQuantity(finalCheck.blockNumber),
+        blockHash: expectedHashLower,
+        status: '0x1',
+        gasUsed: finalCheck.gasUsed ? toQuantity(BigInt(finalCheck.gasUsed)) : undefined,
+        effectiveGasPrice: finalCheck.effectiveGasPrice ? toQuantity(BigInt(finalCheck.effectiveGasPrice)) : undefined,
+        logs: [],
+      };
+    }
+
+    const gasUsed = parseHexBigInt(fullReceipt.gasUsed) ?? (finalCheck.gasUsed ? BigInt(finalCheck.gasUsed) : null);
+    const effectiveGasPrice = parseHexBigInt(fullReceipt.effectiveGasPrice)
+      ?? (finalCheck.effectiveGasPrice ? BigInt(finalCheck.effectiveGasPrice) : null);
+    const feeEth = gasUsed !== null && effectiveGasPrice !== null
+      ? scaleBigInt(gasUsed * effectiveGasPrice, 18, 6)
+      : null;
+
+    return {
+      receipt: fullReceipt,
+      blockNumber: finalCheck.blockNumber,
+      blockHash: expectedHashLower,
+      gasUsed,
+      effectiveGasPrice,
+      feeEth,
+      fromRpc,
+    };
+  }
+
+  /**
+   * P1-12：无 deadlineBlock 交易（operator_repay / emergency_pause）经 private_tx / public_rpc 滞留 >= 120s
+   * 且最新 nonce 未推进、节点内存池查无时的受控同 Nonce RBF 替换（最多 2 次，提价 >= 25%，严格在单笔 Gas 硬顶内，双轨追踪不删原行）。
+   */
+  private async maybeRbfStuckNoDeadlineTx(
+    curTx: FlashLoopTxRecord,
+    wallet: FlashLoopWalletFile,
+    vaultAddr: string,
+    opAddr: string,
+    latestBlockNum: number,
+    rpc: RpcClient,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const STUCK_RBF_AGE_MS = 120_000;
+    const MAX_STUCK_RBF_ATTEMPTS = 2;
+    const nowMs = this.now();
+    if (nowMs - curTx.createdAt < STUCK_RBF_AGE_MS) return;
+
+    // 同一 Nonce 若已有双轨在途交易，仅以该 Nonce 最新创建的一笔为锚点检查是否已满 120s，避免每拍重复触发
+    const sameNonceInflight = this.store
+      .listPendingExecTxs('live', vaultAddr, opAddr)
+      .filter(t => t.nonce === curTx.nonce);
+    if (sameNonceInflight.length === 0) return;
+    let latestForNonce = sameNonceInflight[0]!;
+    for (const t of sameNonceInflight) {
+      if (t.createdAt > latestForNonce.createdAt || (t.createdAt === latestForNonce.createdAt && t.id > latestForNonce.id)) {
+        latestForNonce = t;
+      }
+    }
+    if (latestForNonce.id !== curTx.id) return;
+    if (nowMs - latestForNonce.createdAt < STUCK_RBF_AGE_MS) return;
+
+    const mempoolReplies = await rpc.batch([
+      { method: 'eth_getTransactionByHash', params: [curTx.txHash] },
+    ]);
+    if (!mempoolReplies[0]?.ok || mempoolReplies[0].result !== null) return;
+
+    const rbfKey = `stuck_rbf:${vaultAddr}:${opAddr}:${curTx.nonce}`;
+    let rbfState: { attempts: number; lastAlertAt: number; lastMaxFeeWei?: string; lastPriorityFeeWei?: string } = {
+      attempts: 0,
+      lastAlertAt: 0,
+    };
+    const rawRbf = this.store.getMeta(rbfKey);
+    if (rawRbf) {
+      try {
+        const parsed = JSON.parse(rawRbf) as Partial<typeof rbfState>;
+        if (typeof parsed.attempts === 'number' && Number.isSafeInteger(parsed.attempts) && parsed.attempts >= 0) {
+          rbfState.attempts = parsed.attempts;
+        }
+        if (typeof parsed.lastAlertAt === 'number' && Number.isFinite(parsed.lastAlertAt)) {
+          rbfState.lastAlertAt = parsed.lastAlertAt;
+        }
+        if (typeof parsed.lastMaxFeeWei === 'string') rbfState.lastMaxFeeWei = parsed.lastMaxFeeWei;
+        if (typeof parsed.lastPriorityFeeWei === 'string') rbfState.lastPriorityFeeWei = parsed.lastPriorityFeeWei;
+      } catch {
+        // ignore malformed meta
+      }
+    }
+
+    const alertedThisTick = nowMs - rbfState.lastAlertAt >= STUCK_RBF_AGE_MS;
+    if (alertedThisTick) {
+      this.onAlert?.(
+        'apyx-fault',
+        `【Apyx 循环贷无截止块交易滞留告警】${curTx.kind} 交易 ${curTx.txHash.slice(0, 12)}（Nonce #${curTx.nonce}）滞留超 120s 且节点内存池查无（已发 RBF ${rbfState.attempts}/${MAX_STUCK_RBF_ATTEMPTS} 次）`,
+      );
+      rbfState.lastAlertAt = nowMs;
+      this.store.setMeta(rbfKey, JSON.stringify(rbfState));
+    }
+
+    if (rbfState.attempts >= MAX_STUCK_RBF_ATTEMPTS) return;
+    if (this.closed || this.draining || signal.aborted) return;
+    const liveWallet = this.ensureWalletOnDisk(wallet);
+    if (!liveWallet) return;
+
+    let prevMaxFeeWei = rbfState.lastMaxFeeWei && /^\d+$/.test(rbfState.lastMaxFeeWei) ? BigInt(rbfState.lastMaxFeeWei) : 0n;
+    let prevPriorityFeeWei = rbfState.lastPriorityFeeWei && /^\d+$/.test(rbfState.lastPriorityFeeWei) ? BigInt(rbfState.lastPriorityFeeWei) : 0n;
+    if (curTx.contextJson) {
+      try {
+        const parsedCtx = JSON.parse(curTx.contextJson) as { maxFeePerGasWei?: unknown; maxPriorityFeePerGasWei?: unknown };
+        if (typeof parsedCtx.maxFeePerGasWei === 'string' && /^\d+$/.test(parsedCtx.maxFeePerGasWei)) {
+          const v = BigInt(parsedCtx.maxFeePerGasWei);
+          if (v > prevMaxFeeWei) prevMaxFeeWei = v;
+        }
+        if (typeof parsedCtx.maxPriorityFeePerGasWei === 'string' && /^\d+$/.test(parsedCtx.maxPriorityFeePerGasWei)) {
+          const v = BigInt(parsedCtx.maxPriorityFeePerGasWei);
+          if (v > prevPriorityFeeWei) prevPriorityFeeWei = v;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const cfg = this.configState.config;
+    const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
+    // 至少提价 25%+（无基数时以静态优先费或 5 gwei * 1.25 起步）
+    const baseTipForBump = prevPriorityFeeWei > 0n ? prevPriorityFeeWei : (staticTipWei > 5_000_000_000n ? staticTipWei : 5_000_000_000n);
+    const minPriorityFeeWei = (baseTipForBump * 125n + 99n) / 100n;
+    const minMaxFeePerGasWei = prevMaxFeeWei > 0n ? (prevMaxFeeWei * 125n + 99n) / 100n : undefined;
+    const nextAttempt = rbfState.attempts + 1;
+
+    try {
+      let signedHash: Hex;
+      let signedRaw: Hex;
+      let signedMaxFee: string;
+      let signedPriorityFee: string;
+      let nextCtxJson: string;
+
+      if (curTx.kind === 'emergency_pause') {
+        const plan = await planFlashLoopOperatorTx(
+          rpc,
+          vaultAddr,
+          opAddr,
+          flashLoopExpectedCodeHash(liveWallet),
+          { kind: 'emergency_pause' },
+          {
+            maxGasGwei: cfg.maxGasGwei,
+            urgentGas: true,
+            priorityFeeGwei: cfg.priorityFeeGwei,
+            nonceOverride: curTx.nonce,
+            minPriorityFeeWei,
+            ...(minMaxFeePerGasWei !== undefined ? { minMaxFeePerGasWei } : {}),
+            dynamicFee: {
+              urgency: 'emergency',
+              dynamicEnabled: true,
+              staticPriorityFeeWei: staticTipWei,
+              ethPriceUsd: this.resolveEthPriceUsd(),
+            },
+          },
+        );
+        if (this.closed || this.draining || signal.aborted || !this.wallet || !this.ensureWalletOnDisk(this.wallet)) return;
+        const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
+        signedHash = signed.hash;
+        signedRaw = signed.raw;
+        signedMaxFee = signed.maxFeePerGas;
+        signedPriorityFee = signed.maxPriorityFeePerGas;
+        const pauseCtx: EmergencyPauseTxContext = {
+          kind: 'emergency_pause',
+          rbfForTxId: curTx.id,
+          rbfAttempt: nextAttempt,
+          maxFeePerGasWei: signedMaxFee,
+          maxPriorityFeePerGasWei: signedPriorityFee,
+        };
+        nextCtxJson = JSON.stringify(pauseCtx);
+      } else {
+        const plan = await planFlashLoopSelfCancelTx(rpc, opAddr, {
+          nonce: curTx.nonce,
+          maxGasGwei: cfg.maxGasGwei,
+          minPriorityFeeWei,
+          ...(minMaxFeePerGasWei !== undefined ? { minMaxFeePerGasWei } : {}),
+          staticPriorityFeeWei: staticTipWei,
+          ethPriceUsd: this.resolveEthPriceUsd(),
+        });
+        if (this.closed || this.draining || signal.aborted || !this.wallet || !this.ensureWalletOnDisk(this.wallet)) return;
+        const signed = signFlashLoopSelfCancelTx(plan, liveWallet.operatorPrivateKey);
+        signedHash = signed.hash;
+        signedRaw = signed.raw;
+        signedMaxFee = signed.maxFeePerGas;
+        signedPriorityFee = signed.maxPriorityFeePerGas;
+        const cancelCtx: OperatorRepayTxContext = {
+          kind: 'operator_repay',
+          repayAssetsRaw: '0',
+          repaySharesRaw: '0',
+          maxAssetsInRaw: '0',
+          preDebtUsdcRaw: '0',
+          preBorrowSharesRaw: '0',
+          rbfForTxId: curTx.id,
+          rbfAttempt: nextAttempt,
+          isSelfCancel: true,
+          maxFeePerGasWei: signedMaxFee,
+          maxPriorityFeePerGasWei: signedPriorityFee,
+        };
+        nextCtxJson = JSON.stringify(cancelCtx);
+      }
+
+      const rbfNowMs = this.now();
+      const rbfRec: FlashLoopTxRecord = {
+        id: randomUUID(),
+        kind: curTx.kind,
+        mode: 'live',
+        positionId: null,
+        status: 'inflight',
+        finalityState: 'pending',
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        txHash: signedHash,
+        nonce: curTx.nonce,
+        targetBlock: latestBlockNum > 0 ? latestBlockNum + 1 : curTx.targetBlock,
+        blockNumber: null,
+        blockHash: null,
+        submitMode: curTx.submitMode,
+        routerMode: null,
+        builderSummaryJson: null,
+        gasUsed: null,
+        effectiveGasPriceWei: null,
+        feeEth: null,
+        equityUsdc: null,
+        debtDeltaUsdc: curTx.kind === 'operator_repay' ? 0 : null,
+        apyDelta: null,
+        walletAddress: vaultAddr,
+        operatorAddress: opAddr,
+        deadlineBlock: null,
+        contextJson: nextCtxJson,
+        error: null,
+        createdAt: rbfNowMs,
+        updatedAt: rbfNowMs,
+      };
+      this.store.tx(() => {
+        this.store.insertTx(rbfRec);
+        this.store.setMeta(rbfKey, JSON.stringify({
+          attempts: nextAttempt,
+          lastAlertAt: rbfNowMs,
+          lastMaxFeeWei: signedMaxFee,
+          lastPriorityFeeWei: signedPriorityFee,
+        }));
+      });
+
+      const submitRes = await submitFlashLoopTransaction({
+        rawTx: signedRaw,
+        txHash: signedHash,
+        nonce: curTx.nonce,
+        targetBlockNumber: latestBlockNum > 0 ? latestBlockNum + 1 : (curTx.targetBlock ?? 1),
+        submitMode: curTx.submitMode,
+        builderEndpoints: cfg.builderEndpoints,
+        identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+        fallbackRpc: curTx.submitMode === 'public_rpc' ? rpc : undefined,
+        blockSpan: 1,
+        fetchImpl: this.fetchImpl,
+        signal,
+        now: this.now,
+      });
+      this.recordSubmitOutcome({
+        txRec: rbfRec,
+        submitRes,
+        rejectedErrorFallback: `${curTx.kind} RBF 替换交易被全部通道确定性拒绝`,
+        unknownErrorFallback: `${curTx.kind} RBF 替换交易投递结果不确定，保留同 Nonce 双轨追踪`,
+        revertDeloopTargets: false,
+      });
+      this.log(
+        `已为滞留 ${curTx.kind} 交易 ${curTx.txHash.slice(0, 12)}（Nonce #${curTx.nonce}）发出第 ${nextAttempt} 次同 Nonce RBF（${curTx.kind === 'emergency_pause' ? '重发 emergencyPause' : '0-ETH 自转取消'}，新哈希 ${signedHash.slice(0, 12)}）`,
+      );
+    } catch (rbfErr) {
+      const errDetail = sanitizeFlashLoopError(rbfErr);
+      this.log(`无截止块交易 ${curTx.txHash.slice(0, 12)}（Nonce #${curTx.nonce}）RBF 跳过/受限：${errDetail}`);
+      if (alertedThisTick) {
+        this.onAlert?.(
+          'apyx-fault',
+          `【Apyx 循环贷 RBF 提价受限告警】${curTx.kind} 交易 ${curTx.txHash.slice(0, 12)}（Nonce #${curTx.nonce}）未能签发达标 RBF（未消耗配额 ${rbfState.attempts}/${MAX_STUCK_RBF_ATTEMPTS}）：${errDetail}`,
+        );
+      }
+    }
   }
 
   /** P0-1：对外 Stage 2 入口同样经 reconcileQueue 串行收编，严禁与 handleConfirmedTx 并发竞争。 */
@@ -7083,6 +7749,16 @@ export class ApyxFlashLoopEngine {
     if (tipTxs.length === 0) return;
 
     const rpc = this.createExecutionRpc(wallet, signal);
+    // P0-4：本轮先逐笔核查所有 tip_confirmed 交易；confirmed 立刻晋升 finalized，reverted/replaced 先收集后按 nonce DESC, createdAt DESC 倒序统一回滚，
+    // 避免多笔连续重组时后一笔快照覆盖前一笔恢复的仓位账本！
+    const pendingReorgs: Array<{
+      tx: FlashLoopTxRecord;
+      outcome: 'reverted' | 'replaced';
+      blockHash: string | null;
+      replacementTxHash: string | null;
+      detail: string;
+    }> = [];
+
     for (const tx of tipTxs) {
       if (signal.aborted || this.closed) break;
       const fresh = this.store.getTx(tx.id);
@@ -7099,22 +7775,70 @@ export class ApyxFlashLoopEngine {
         });
 
         if (finalRes.state === 'confirmed') {
+          const finalBlkNum = finalRes.blockNumber;
+          const finalBlkHash = finalRes.blockHash ? finalRes.blockHash.toLowerCase() : null;
+          const freshBlkHash = fresh.blockHash ? fresh.blockHash.toLowerCase() : null;
+          const blockChanged = finalBlkNum !== fresh.blockNumber
+            || (freshBlkHash !== null && finalBlkHash !== null && finalBlkHash !== freshBlkHash)
+            || !freshBlkHash;
+
+          if (blockChanged) {
+            if (finalBlkNum === null || !finalBlkHash) {
+              this.tipProbeFailedTxIds.add(fresh.id);
+              continue;
+            }
+            const canonical = await this.fetchCanonicalConfirmedReceipt(
+              rpc,
+              fresh.txHash,
+              sender,
+              {
+                blockNumber: finalBlkNum,
+                blockHash: finalBlkHash,
+                gasUsed: finalRes.gasUsed,
+                effectiveGasPrice: finalRes.effectiveGasPrice,
+              },
+            );
+            if (signal.aborted || this.closed) break;
+            const recBlkNum = parseHexBigInt(canonical.receipt.blockNumber);
+            const recBlkHash = typeof canonical.receipt.blockHash === 'string'
+              ? canonical.receipt.blockHash.toLowerCase()
+              : null;
+            if (
+              !canonical.fromRpc
+              || canonical.blockNumber !== finalBlkNum
+              || canonical.blockHash !== finalBlkHash
+              || (recBlkNum !== null && Number(recBlkNum) !== finalBlkNum)
+              || recBlkHash !== finalBlkHash
+            ) {
+              this.tipProbeFailedTxIds.add(fresh.id);
+              this.log(
+                `交易 ${fresh.txHash.slice(0, 12)} 良性重组直达 finalized 块 #${finalBlkNum}，但拉取规范完整回执失败或块信息不一致，保留 tip_confirmed 下拍重试`,
+              );
+              continue;
+            }
+            this.syncBenignReorgReceipt(fresh, canonical.receipt, canonical.blockNumber, canonical.blockHash, vaultAddr);
+          }
+
           this.tipOrphanedTxIds.delete(fresh.id);
           this.tipProbeFailedTxIds.delete(fresh.id);
           this.store.tx(() => {
             const latest = this.store.getTx(fresh.id);
             if (!latest || latest.finalityState !== 'tip_confirmed') return;
+            const resolvedBlockNumber = finalBlkNum ?? latest.blockNumber;
+            const resolvedBlockHash = finalBlkHash ?? latest.blockHash;
             this.store.updateTx({
               ...latest,
               finalityState: 'finalized',
-              finalizedBlockHash: finalRes.blockHash ?? latest.blockHash,
-              blockNumber: finalRes.blockNumber ?? latest.blockNumber,
-              blockHash: finalRes.blockHash ?? latest.blockHash,
+              finalizedBlockHash: resolvedBlockHash,
+              blockNumber: resolvedBlockNumber,
+              blockHash: resolvedBlockHash,
               updatedAt: this.now(),
             });
             this.store.setMeta(`deloop_applied:${latest.id}`, null);
             this.store.setMeta(`repay_applied:${latest.id}`, null);
             this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
+            this.store.setMeta(`stuck_rbf:${vaultAddr}:${opAddr}:${latest.nonce}`, null);
+            this.convergeSiblingNonceInflight(latest, resolvedBlockHash, this.now());
           });
           continue;
         }
@@ -7122,14 +7846,14 @@ export class ApyxFlashLoopEngine {
         if (finalRes.state === 'reverted' || finalRes.state === 'replaced') {
           this.tipOrphanedTxIds.delete(fresh.id);
           this.tipProbeFailedTxIds.delete(fresh.id);
-          await this.handleReorgedTx(
-            fresh,
-            finalRes.state,
-            finalRes.blockHash,
-            extractReplacementTxHash(finalRes.detail),
-            finalRes.detail ?? `交易 ${fresh.txHash.slice(0, 12)} 遭遇链上重组并在 finalized 规范链变为 ${finalRes.state}`,
-            signal,
-          );
+          pendingReorgs.push({
+            tx: fresh,
+            outcome: finalRes.state,
+            blockHash: finalRes.blockHash,
+            replacementTxHash: (finalRes.replacementTxHash ? finalRes.replacementTxHash.toLowerCase() : null)
+              ?? extractReplacementTxHash(finalRes.detail),
+            detail: finalRes.detail ?? `交易 ${fresh.txHash.slice(0, 12)} 遭遇链上重组并在 finalized 规范链变为 ${finalRes.state}`,
+          });
           continue;
         }
 
@@ -7156,18 +7880,12 @@ export class ApyxFlashLoopEngine {
             const newBlkHash = typeof rec.blockHash === 'string' ? rec.blockHash.toLowerCase() : null;
             const okStat = rec.status === '0x1' || rec.status === '0x01';
             if (okStat && newBlkBig !== null && newBlkHash && (Number(newBlkBig) !== fresh.blockNumber || newBlkHash !== fresh.blockHash)) {
-              // 良性重组重入新规范块：校验新块规范哈希后平滑更新指针，继续追踪 finalized
+              // P1-10：良性重组重入新规范块：校验新块规范哈希后重解 rec.logs 并在单事务内原子修正 fl_txs 与 fl_positions
               const newCanon = await rpc.batch([{ method: 'eth_getBlockByNumber', params: [toQuantity(newBlkBig), false] }]);
               const newCanonObj = newCanon[0]?.ok ? newCanon[0].result as { hash?: unknown } | null : null;
               if (newCanonObj && typeof newCanonObj.hash === 'string' && newCanonObj.hash.toLowerCase() === newBlkHash) {
                 this.tipOrphanedTxIds.delete(fresh.id);
-                this.store.updateTx({
-                  ...fresh,
-                  blockNumber: Number(newBlkBig),
-                  blockHash: newBlkHash,
-                  updatedAt: this.now(),
-                });
-                this.log(`交易 ${fresh.txHash.slice(0, 12)} 经历良性重组重入规范块 #${Number(newBlkBig)}，继续追踪 finalized`);
+                this.syncBenignReorgReceipt(fresh, rec, Number(newBlkBig), newBlkHash, vaultAddr);
               } else {
                 this.tipOrphanedTxIds.add(fresh.id);
               }
@@ -7217,6 +7935,543 @@ export class ApyxFlashLoopEngine {
         this.log(`追踪交易 ${fresh.txHash.slice(0, 12)} finalized 终局性失败：${sanitizeFlashLoopError(error)}`);
       }
     }
+
+    // P0-4：全部查完后按 nonce DESC, createdAt DESC 倒序统一回滚重组交易，确保高 nonce 先回滚、低 nonce 最终还原到最早快照
+    if (pendingReorgs.length > 0 && !this.closed) {
+      pendingReorgs.sort((a, b) => (b.tx.nonce - a.tx.nonce) || (b.tx.createdAt - a.tx.createdAt));
+      for (const item of pendingReorgs) {
+        if (this.closed) break;
+        await this.handleReorgedTx(
+          item.tx,
+          item.outcome,
+          item.blockHash,
+          item.replacementTxHash,
+          item.detail,
+          signal,
+        );
+      }
+    }
+  }
+
+  /**
+   * 检出同模式、同金库且 nonce 严格高于 currentTx 的已确认交易（含 tip_confirmed 与 finalized）中，与目标仓位或整库操作存在写冲突的交易列表。
+   */
+  private findHigherNonceTipConflicts(
+    currentTx: FlashLoopTxRecord,
+    txVault: string,
+    targetPosIds: ReadonlySet<string>,
+    currentWholeVault: boolean,
+  ): FlashLoopTxRecord[] {
+    if (!txVault) return [];
+    const higherConfirmed = this.store.listConfirmedTxsAfterNonce(
+      currentTx.mode,
+      txVault,
+      currentTx.nonce,
+      currentTx.operatorAddress,
+    );
+    const conflicts: FlashLoopTxRecord[] = [];
+    for (const other of higherConfirmed) {
+      if (other.id === currentTx.id) continue;
+      if (other.nonce <= currentTx.nonce) continue;
+      const otherVault = other.walletAddress ? lower(other.walletAddress) : null;
+      if (!otherVault || otherVault !== txVault) continue;
+      if (other.kind === 'emergency_pause' || other.kind === 'deploy') continue;
+
+      if (other.kind === 'operator_repay') {
+        let otherIsSelfCancel = false;
+        if (other.contextJson) {
+          try {
+            const parsed = JSON.parse(other.contextJson) as Partial<OperatorRepayTxContext>;
+            otherIsSelfCancel = parsed.isSelfCancel === true;
+          } catch {
+            otherIsSelfCancel = false;
+          }
+        }
+        if (otherIsSelfCancel) continue;
+        conflicts.push(other);
+        continue;
+      }
+
+      if (other.kind === 'deloop') {
+        let otherCtx: Partial<DeLoopTxContext> | null = null;
+        if (other.contextJson) {
+          try {
+            otherCtx = JSON.parse(other.contextJson) as Partial<DeLoopTxContext>;
+          } catch {
+            otherCtx = null;
+          }
+        }
+        const otherIds = new Set<string>();
+        if (other.positionId) otherIds.add(other.positionId);
+        if (Array.isArray(otherCtx?.targetPositionIds)) {
+          for (const pid of otherCtx.targetPositionIds) otherIds.add(pid);
+        }
+        const otherRawSnap = this.store.getMeta(`deloop_applied:${other.id}`);
+        if (otherRawSnap) {
+          try {
+            const parsed = JSON.parse(otherRawSnap) as unknown;
+            if (Array.isArray(parsed)) {
+              for (const item of parsed as ReorgPositionSnapshot[]) {
+                if (item?.positionId) otherIds.add(item.positionId);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const otherWholeVault = Boolean(otherCtx?.closeAll) || otherIds.size === 0;
+        if (otherWholeVault || currentWholeVault) {
+          conflicts.push(other);
+          continue;
+        }
+        for (const pid of otherIds) {
+          if (targetPosIds.has(pid)) {
+            conflicts.push(other);
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (other.kind === 'open') {
+        const otherPosId = other.positionId
+          ?? this.store.getPositionByOpenTxHash(other.txHash)?.id
+          ?? null;
+        if (otherPosId && targetPosIds.has(otherPosId)) {
+          conflicts.push(other);
+        }
+      }
+    }
+    return conflicts;
+  }
+
+  /**
+   * P1-10：良性重组重入新规范块（status=0x1）时重解 rec.logs（PositionAdjusted / Morpho Borrow/Repay/WithdrawCollateral），
+   * 对比旧记录在单事务内原子修正 fl_txs 与 fl_positions；若 open 抵押变动超对冲误差阈值（>100 bps）、存在更高 Nonce 并发未终局交易或无法解析新日志，标记 attention + 告警。
+   */
+  private syncBenignReorgReceipt(
+    fresh: FlashLoopTxRecord,
+    rec: RpcTxReceipt,
+    newBlockNumber: number,
+    newBlockHash: string,
+    vaultAddr: string,
+  ): void {
+    const nowMs = this.now();
+    const gasUsedBig = parseHexBigInt(rec.gasUsed);
+    const effGasBig = parseHexBigInt(rec.effectiveGasPrice);
+    const feeEth = gasUsedBig !== null && effGasBig !== null
+      ? scaleBigInt(gasUsedBig * effGasBig, 18, 6)
+      : fresh.feeEth;
+    const marketMeta = this.activeMarketMeta();
+    const txVault = fresh.walletAddress ? lower(fresh.walletAddress) : lower(vaultAddr);
+    let alertText: string | null = null;
+
+    this.store.tx(() => {
+      const latestTx = this.store.getTx(fresh.id);
+      if (!latestTx || latestTx.finalityState !== 'tip_confirmed') return;
+      const baseTxUpdate: FlashLoopTxRecord = {
+        ...latestTx,
+        blockNumber: newBlockNumber,
+        blockHash: newBlockHash,
+        gasUsed: gasUsedBig?.toString() ?? latestTx.gasUsed,
+        effectiveGasPriceWei: effGasBig?.toString() ?? latestTx.effectiveGasPriceWei,
+        feeEth,
+        updatedAt: nowMs,
+      };
+
+      if (latestTx.kind === 'open') {
+        const ctx = latestTx.contextJson ? JSON.parse(latestTx.contextJson) as Partial<OpenTxContext> : null;
+        const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+        const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
+        const evt = txVault ? parseReceiptFlashLoopEvent(rec.logs, txVault) : null;
+        const borrowEvt = txVault ? parseReceiptMorphoBorrowEvent(rec.logs, txVault, marketIdLower) : null;
+        const pos = latestTx.positionId
+          ? this.store.getPosition(latestTx.positionId)
+          : this.store.getPositionByOpenTxHash(latestTx.txHash);
+
+        const targetPosIds = new Set<string>();
+        if (pos) targetPosIds.add(pos.id);
+        else if (latestTx.positionId) targetPosIds.add(latestTx.positionId);
+        const higherConflicts = this.findHigherNonceTipConflicts(latestTx, txVault, targetPosIds, false);
+        if (higherConflicts.length > 0) {
+          if (evt && evt.collateralAdded > 0n) {
+            const newDebt = evt.debtAdded > 0n
+              ? evt.debtAdded
+              : (borrowEvt && borrowEvt.assets > 0n ? borrowEvt.assets : null);
+            this.store.updateTx({
+              ...baseTxUpdate,
+              debtDeltaUsdc: newDebt !== null ? scaleBigInt(newDebt, loanDec, 2) : latestTx.debtDeltaUsdc,
+              apyDelta: scaleBigInt(evt.collateralAdded, APYX_DECIMALS.apyUsd, 6),
+            });
+          } else {
+            this.store.updateTx(baseTxUpdate);
+          }
+          const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
+          const conflictMsg = `开仓交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），为防覆盖后续账本已仅同步交易回执并标记 attention 请人工核对`;
+          for (const pid of targetPosIds) {
+            const targetPos = this.store.getPosition(pid);
+            if (targetPos) {
+              this.store.updatePosition({
+                ...targetPos,
+                status: 'attention',
+                attentionReason: conflictMsg,
+                updatedAt: nowMs,
+              });
+            }
+          }
+          alertText = `【Apyx 循环贷良性重组并发冲突告警】${conflictMsg}`;
+          return;
+        }
+
+        if (!evt || evt.collateralAdded <= 0n || !pos) {
+          this.store.updateTx(baseTxUpdate);
+          const warnMsg = `交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，但无法从新回执 logs 解析开仓 PositionAdjusted 事件，已标记 attention 请人工核对`;
+          if (pos && pos.status !== 'closed') {
+            this.store.updatePosition({
+              ...pos,
+              status: 'attention',
+              attentionReason: warnMsg,
+              updatedAt: nowMs,
+            });
+          }
+          alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
+          return;
+        }
+
+        const oldCol = BigInt(pos.collateralApyRaw);
+        const newCol = evt.collateralAdded;
+        const newDebt = evt.debtAdded > 0n
+          ? evt.debtAdded
+          : (borrowEvt && borrowEvt.assets > 0n ? borrowEvt.assets : BigInt(pos.debtUsdcRaw));
+        const newShares = borrowEvt && borrowEvt.shares > 0n
+          ? borrowEvt.shares
+          : BigInt(pos.borrowSharesRaw);
+
+        const colDiff = newCol > oldCol ? newCol - oldCol : oldCol - newCol;
+        const colDriftExceedsThreshold = oldCol > 0n && colDiff * 10_000n > oldCol * 100n;
+        const colNum = scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 6);
+        const debtNum = scaleBigInt(newDebt, loanDec, 2);
+        const equityNum = scaleBigInt(BigInt(pos.equityUsdcRaw), loanDec, 2);
+        const entryPriceUsdc = colNum > 0 ? Math.round(((equityNum + debtNum) / colNum) * 1e6) / 1e6 : pos.entryPriceUsdc;
+
+        this.store.updateTx({
+          ...baseTxUpdate,
+          debtDeltaUsdc: debtNum,
+          apyDelta: colNum,
+        });
+        const driftMsg = colDriftExceedsThreshold
+          ? `开仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber} 后抵押量由 ${scaleBigInt(oldCol, APYX_DECIMALS.apyUsd, 4)} 变为 ${scaleBigInt(newCol, APYX_DECIMALS.apyUsd, 4)} apyUSD（变动超 1% 对冲误差阈值），已更新本地账本并标记 attention 请核对 STRC 空单`
+          : null;
+        this.store.updatePosition({
+          ...pos,
+          status: colDriftExceedsThreshold ? 'attention' : pos.status,
+          debtUsdc: debtNum,
+          debtUsdcRaw: newDebt.toString(),
+          collateralApy: colNum,
+          collateralApyRaw: newCol.toString(),
+          borrowSharesRaw: newShares.toString(),
+          entryPriceUsdc,
+          attentionReason: driftMsg ?? pos.attentionReason,
+          updatedAt: nowMs,
+        });
+        if (driftMsg) {
+          alertText = `【Apyx 循环贷良性重组对冲偏移告警】${driftMsg}`;
+        }
+        return;
+      }
+
+      if (latestTx.kind === 'deloop') {
+        const ctx = latestTx.contextJson ? JSON.parse(latestTx.contextJson) as Partial<DeLoopTxContext> : null;
+        const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+        const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
+        const evt = txVault ? parseReceiptDeLoopEvent(rec.logs, txVault) : null;
+        const repayEvt = txVault ? parseReceiptMorphoRepayEvent(rec.logs, txVault, marketIdLower) : null;
+        const withdrawColEvt = txVault ? parseReceiptMorphoWithdrawCollateralEvent(rec.logs, txVault, marketIdLower) : null;
+        const rawSnap = this.store.getMeta(`deloop_applied:${latestTx.id}`);
+        let snapshots: ReorgPositionSnapshot[] | null = null;
+        if (rawSnap) {
+          try {
+            const parsed = JSON.parse(rawSnap) as unknown;
+            if (Array.isArray(parsed) && parsed.length > 0) snapshots = parsed as ReorgPositionSnapshot[];
+          } catch {
+            snapshots = null;
+          }
+        }
+
+        const targetPosIds = new Set<string>();
+        if (latestTx.positionId) targetPosIds.add(latestTx.positionId);
+        if (Array.isArray(ctx?.targetPositionIds)) {
+          for (const pid of ctx.targetPositionIds) targetPosIds.add(pid);
+        }
+        if (snapshots) {
+          for (const s of snapshots) targetPosIds.add(s.positionId);
+        }
+        const higherConflicts = this.findHigherNonceTipConflicts(
+          latestTx,
+          txVault,
+          targetPosIds,
+          Boolean(ctx?.closeAll) || targetPosIds.size === 0,
+        );
+        if (higherConflicts.length > 0) {
+          if (evt || repayEvt || withdrawColEvt !== null) {
+            const newWithdrawn = withdrawColEvt ?? (ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n);
+            const newRepaid = evt?.repayAssets ?? repayEvt?.assets ?? 0n;
+            this.store.updateTx({
+              ...baseTxUpdate,
+              debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
+              apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6),
+            });
+          } else {
+            this.store.updateTx(baseTxUpdate);
+          }
+          if (targetPosIds.size === 0) {
+            for (const p of this.store.listActivePositions(latestTx.mode)) {
+              if (!p.vaultAddress || lower(p.vaultAddress) === txVault) targetPosIds.add(p.id);
+            }
+          }
+          const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
+          const conflictMsg = `平仓交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），已禁止用低 Nonce 前置快照覆盖仓位账本，仅同步交易回执并标记 attention 请人工核对`;
+          for (const pid of targetPosIds) {
+            const pos = this.store.getPosition(pid);
+            if (pos) {
+              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: conflictMsg, updatedAt: nowMs });
+            }
+          }
+          alertText = `【Apyx 循环贷良性重组并发冲突告警】${conflictMsg}`;
+          return;
+        }
+
+        if ((!evt && !repayEvt && withdrawColEvt === null) || !snapshots) {
+          this.store.updateTx(baseTxUpdate);
+          const warnMsg = `平仓交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，无法从新回执 logs 或前置快照完整重算账本，已标记 attention 请人工核对`;
+          for (const pid of targetPosIds) {
+            const pos = this.store.getPosition(pid);
+            if (pos && pos.status !== 'closed') {
+              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: warnMsg, updatedAt: nowMs });
+            }
+          }
+          alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
+          return;
+        }
+
+        const newWithdrawn = withdrawColEvt ?? (ctx?.withdrawApyRaw ? BigInt(ctx.withdrawApyRaw) : 0n);
+        const newRepaid = evt?.repayAssets ?? repayEvt?.assets ?? 0n;
+        const newRepaidShares = repayEvt?.shares ?? (ctx?.repaySharesRaw ? BigInt(ctx.repaySharesRaw) : 0n);
+        const newLoanFromSwap = evt?.loanFromSwap ?? (ctx?.minUsdcOutRaw ? BigInt(ctx.minUsdcOutRaw) : newRepaid);
+
+        this.store.updateTx({
+          ...baseTxUpdate,
+          debtDeltaUsdc: -scaleBigInt(newRepaid, loanDec, 2),
+          apyDelta: -scaleBigInt(newWithdrawn, APYX_DECIMALS.apyUsd, 6),
+        });
+
+        const remCols = snapshots.map(s => {
+          const pos = this.store.getPosition(s.positionId);
+          const posCol = pos ? BigInt(pos.collateralApyRaw) : 0n;
+          const prevClosed = BigInt(s.prevClosedCollateralApyRaw);
+          return posCol > prevClosed ? posCol - prevClosed : 0n;
+        });
+        const totalRemCol = remCols.reduce((a, b) => a + b, 0n);
+        const prevSharesList = snapshots.map(s => BigInt(s.prevBorrowSharesRaw));
+        const totalPrevShares = prevSharesList.reduce((a, b) => a + b, 0n);
+        const countBig = BigInt(snapshots.length);
+        let usedWithdrawn = 0n;
+        let usedRepaid = 0n;
+        let usedShares = 0n;
+        let usedSwap = 0n;
+        const updatedSnapshots: ReorgPositionSnapshot[] = [];
+
+        for (let i = 0; i < snapshots.length; i++) {
+          const s = snapshots[i]!;
+          const pos = this.store.getPosition(s.positionId);
+          if (!pos) {
+            updatedSnapshots.push(s);
+            continue;
+          }
+          const isLast = i === snapshots.length - 1;
+          const remCol = remCols[i]!;
+          const prevShares = prevSharesList[i]!;
+          const allocWithdrawn = isLast
+            ? newWithdrawn - usedWithdrawn
+            : (totalRemCol > 0n ? (newWithdrawn * remCol) / totalRemCol : newWithdrawn / countBig);
+          const allocRepaid = isLast
+            ? newRepaid - usedRepaid
+            : (totalRemCol > 0n ? (newRepaid * remCol) / totalRemCol : newRepaid / countBig);
+          const allocShares = isLast
+            ? newRepaidShares - usedShares
+            : (totalPrevShares > 0n
+              ? (newRepaidShares * prevShares) / totalPrevShares
+              : (totalRemCol > 0n ? (newRepaidShares * remCol) / totalRemCol : newRepaidShares / countBig));
+          const allocSwap = isLast
+            ? newLoanFromSwap - usedSwap
+            : (totalRemCol > 0n ? (newLoanFromSwap * remCol) / totalRemCol : newLoanFromSwap / countBig);
+          usedWithdrawn += allocWithdrawn;
+          usedRepaid += allocRepaid;
+          usedShares += allocShares;
+          usedSwap += allocSwap;
+
+          const posCol = BigInt(pos.collateralApyRaw);
+          const prevClosed = BigInt(s.prevClosedCollateralApyRaw);
+          const nextClosed = ctx?.closeAll
+            ? posCol
+            : (prevClosed + allocWithdrawn > posCol ? posCol : prevClosed + allocWithdrawn);
+          const nextRepaid = BigInt(s.prevRepaidDebtUsdcRaw) + allocRepaid;
+          const fullClosed = nextClosed >= posCol;
+          const nextBorrowShares = ctx?.closeAll || fullClosed
+            ? 0n
+            : (prevShares > allocShares ? prevShares - allocShares : 0n);
+          const newSwapNum = scaleBigInt(allocSwap, loanDec, 2);
+          const newRepaidNum = scaleBigInt(allocRepaid, loanDec, 2);
+          const newNetNum = newSwapNum - newRepaidNum;
+          const baseRecomputedPnl = Math.round(((s.prevRealizedPnlUsdc ?? 0) + newNetNum) * 100) / 100;
+          const fullFormulaPnl = pos.status === 'closed'
+            ? Math.round((baseRecomputedPnl - pos.equityUsdc + this.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100
+            : baseRecomputedPnl;
+
+          let nextRealizedPnlUsdc: number;
+          const hasAppliedRaw = typeof s.appliedSwapUsdcRaw === 'string' && /^\d+$/.test(s.appliedSwapUsdcRaw)
+            && typeof s.appliedRepaidUsdcRaw === 'string' && /^\d+$/.test(s.appliedRepaidUsdcRaw);
+          if (hasAppliedRaw && pos.realizedPnlUsdc !== null) {
+            const oldSwapNum = scaleBigInt(BigInt(s.appliedSwapUsdcRaw!), loanDec, 2);
+            const oldRepaidNum = scaleBigInt(BigInt(s.appliedRepaidUsdcRaw!), loanDec, 2);
+            const deltaNet = newNetNum - (oldSwapNum - oldRepaidNum);
+            const deltaPnl = Math.round((pos.realizedPnlUsdc + deltaNet) * 100) / 100;
+            nextRealizedPnlUsdc = Math.abs(deltaPnl - fullFormulaPnl) <= 0.05 ? fullFormulaPnl : deltaPnl;
+          } else {
+            nextRealizedPnlUsdc = fullFormulaPnl;
+          }
+
+          updatedSnapshots.push({
+            ...s,
+            appliedSwapUsdcRaw: allocSwap.toString(),
+            appliedRepaidUsdcRaw: allocRepaid.toString(),
+          });
+
+          this.store.updatePosition({
+            ...pos,
+            borrowSharesRaw: nextBorrowShares.toString(),
+            closedCollateralApyRaw: nextClosed.toString(),
+            repaidDebtUsdcRaw: nextRepaid.toString(),
+            realizedPnlUsdc: nextRealizedPnlUsdc,
+            updatedAt: nowMs,
+          });
+        }
+        this.store.setMeta(`deloop_applied:${latestTx.id}`, JSON.stringify(updatedSnapshots));
+        return;
+      }
+
+      if (latestTx.kind === 'operator_repay') {
+        const ctx = latestTx.contextJson ? JSON.parse(latestTx.contextJson) as Partial<OperatorRepayTxContext> : null;
+        if (ctx?.isSelfCancel) {
+          this.store.updateTx({ ...baseTxUpdate, debtDeltaUsdc: 0 });
+          return;
+        }
+        const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
+        const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
+        const evt = txVault ? parseReceiptOperatorRepayEvent(rec.logs, txVault) : null;
+        const repayEvt = txVault ? parseReceiptMorphoRepayEvent(rec.logs, txVault, marketIdLower) : null;
+        const rawSnap = this.store.getMeta(`repay_applied:${latestTx.id}`);
+        let snapshots: ReorgPositionSnapshot[] | null = null;
+        if (rawSnap) {
+          try {
+            const parsed = JSON.parse(rawSnap) as unknown;
+            if (Array.isArray(parsed) && parsed.length > 0) snapshots = parsed as ReorgPositionSnapshot[];
+          } catch {
+            snapshots = null;
+          }
+        }
+
+        const targetPosIds = new Set<string>();
+        if (snapshots) {
+          for (const s of snapshots) targetPosIds.add(s.positionId);
+        }
+        if (targetPosIds.size === 0) {
+          for (const p of this.store.listActivePositions(latestTx.mode)) {
+            if (!p.vaultAddress || lower(p.vaultAddress) === txVault) targetPosIds.add(p.id);
+          }
+        }
+        const higherConflicts = this.findHigherNonceTipConflicts(
+          latestTx,
+          txVault,
+          targetPosIds,
+          snapshots === null,
+        );
+        if (higherConflicts.length > 0) {
+          if (evt || repayEvt) {
+            const newRepaidAssets = evt?.assetsRepaid ?? repayEvt?.assets ?? 0n;
+            this.store.updateTx({
+              ...baseTxUpdate,
+              debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2),
+            });
+          } else {
+            this.store.updateTx(baseTxUpdate);
+          }
+          const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
+          const conflictMsg = `operatorRepay 交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），已禁止用低 Nonce 前置快照覆盖仓位账本，仅同步交易回执并标记 attention 请人工核对`;
+          for (const pid of targetPosIds) {
+            const pos = this.store.getPosition(pid);
+            if (pos) {
+              this.store.updatePosition({ ...pos, status: 'attention', attentionReason: conflictMsg, updatedAt: nowMs });
+            }
+          }
+          alertText = `【Apyx 循环贷良性重组并发冲突告警】${conflictMsg}`;
+          return;
+        }
+
+        if ((!evt && !repayEvt) || !snapshots) {
+          this.store.updateTx(baseTxUpdate);
+          const warnMsg = `operatorRepay 交易 ${latestTx.txHash.slice(0, 12)} 良性重组重入块 #${newBlockNumber}，无法从新回执 logs 或前置快照完整重算还债账本，已标记 attention`;
+          if (snapshots) {
+            for (const s of snapshots) {
+              const pos = this.store.getPosition(s.positionId);
+              if (pos && pos.status !== 'closed') {
+                this.store.updatePosition({ ...pos, status: 'attention', attentionReason: warnMsg, updatedAt: nowMs });
+              }
+            }
+          }
+          alertText = `【Apyx 循环贷良性重组核验告警】${warnMsg}`;
+          return;
+        }
+        const newRepaidAssets = evt?.assetsRepaid ?? repayEvt?.assets ?? 0n;
+        const newRepaidShares = evt?.sharesRepaid ?? repayEvt?.shares ?? 0n;
+        this.store.updateTx({
+          ...baseTxUpdate,
+          debtDeltaUsdc: -scaleBigInt(newRepaidAssets, loanDec, 2),
+        });
+        const totalShares = snapshots.reduce((sum, s) => sum + BigInt(s.prevBorrowSharesRaw), 0n);
+        let usedRepaid = 0n;
+        let usedShares = 0n;
+        for (let i = 0; i < snapshots.length; i++) {
+          const s = snapshots[i]!;
+          const pos = this.store.getPosition(s.positionId);
+          if (!pos) continue;
+          const isLast = i === snapshots.length - 1;
+          const prevShares = BigInt(s.prevBorrowSharesRaw);
+          const allocRepaid = isLast
+            ? newRepaidAssets - usedRepaid
+            : (totalShares > 0n ? (newRepaidAssets * prevShares) / totalShares : newRepaidAssets / BigInt(snapshots.length));
+          const allocShares = isLast
+            ? newRepaidShares - usedShares
+            : (totalShares > 0n ? (newRepaidShares * prevShares) / totalShares : newRepaidShares / BigInt(snapshots.length));
+          usedRepaid += allocRepaid;
+          usedShares += allocShares;
+          this.store.updatePosition({
+            ...pos,
+            borrowSharesRaw: (prevShares > allocShares ? prevShares - allocShares : 0n).toString(),
+            repaidDebtUsdcRaw: (BigInt(s.prevRepaidDebtUsdcRaw) + allocRepaid).toString(),
+            updatedAt: nowMs,
+          });
+        }
+        return;
+      }
+
+      this.store.updateTx(baseTxUpdate);
+    });
+
+    if (alertText) {
+      this.onAlert?.('apyx-fault', alertText);
+    }
+    this.log(`交易 ${fresh.txHash.slice(0, 12)} 经历良性重组重入规范块 #${newBlockNumber}，已重解日志同步账本并继续追踪 finalized`);
   }
 
   /**
@@ -7321,22 +8576,80 @@ export class ApyxFlashLoopEngine {
     const haltReasonText = `【重组孤立】${reason}`;
     let orphanOpenUnwind: { positionId: string; netShort: string } | null = null;
     let applied = false;
+    let skipSecurityHaltInfo: { txKind: FlashLoopTxRecord['kind']; txHash: string; nonce: number; replacementHash: string; replacementKind: string } | null = null;
 
     // P2：将 fl_txs 标记 reorged、账本回滚（open/deloop/operator_repay）、前置快照清理与安全熔断落盘合并进单一原子 SQLite 事务，
     // 彻底消除中途崩溃导致「交易已标 reorged 但仓位账本未回滚」的撕裂窗口！
     this.store.tx(() => {
       const latest = this.store.getTx(tx.id);
       if (!latest || latest.finalityState === 'reorged') return;
+      const normRepHash = replacementTxHash ? replacementTxHash.toLowerCase() : null;
+
+      let isSelfCancelRepay = false;
+      if (latest.kind === 'operator_repay' && latest.contextJson) {
+        try {
+          const parsedCtx = JSON.parse(latest.contextJson) as Partial<OperatorRepayTxContext>;
+          isSelfCancelRepay = parsedCtx.isSelfCancel === true;
+        } catch {
+          isSelfCancelRepay = false;
+        }
+      }
+      const isEmergencyPause = latest.kind === 'emergency_pause';
+
+      let replacedByOwnSameNonceTx: FlashLoopTxRecord | null = null;
+      if ((isSelfCancelRepay || isEmergencyPause) && outcome === 'replaced' && normRepHash && latest.walletAddress && latest.operatorAddress) {
+        const repTx = this.store.getTxByHash(normRepHash);
+        if (
+          repTx
+          && repTx.id !== latest.id
+          && repTx.mode === latest.mode
+          && repTx.nonce === latest.nonce
+          && repTx.walletAddress
+          && repTx.operatorAddress
+          && lower(repTx.walletAddress) === lower(latest.walletAddress)
+          && lower(repTx.operatorAddress) === lower(latest.operatorAddress)
+          && (!isEmergencyPause || (
+            repTx.kind === 'emergency_pause'
+            && repTx.status !== 'reverted'
+            && repTx.status !== 'rejected'
+            && repTx.status !== 'dropped'
+          ))
+        ) {
+          replacedByOwnSameNonceTx = repTx;
+        }
+      }
+
       this.store.updateTx({
         ...latest,
         status: outcome,
         finalityState: 'reorged',
         finalizedBlockHash,
-        replacementTxHash,
+        replacementTxHash: normRepHash,
         error: reason,
         updatedAt: nowMs,
       });
       this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
+
+      if (isSelfCancelRepay || (isEmergencyPause && replacedByOwnSameNonceTx)) {
+        if (replacedByOwnSameNonceTx) {
+          skipSecurityHaltInfo = {
+            txKind: latest.kind,
+            txHash: latest.txHash,
+            nonce: latest.nonce,
+            replacementHash: replacedByOwnSameNonceTx.txHash,
+            replacementKind: replacedByOwnSameNonceTx.kind,
+          };
+        } else {
+          this.store.setMeta('halt_reason', haltReasonText);
+          this.store.setMeta('halt_kind', 'security');
+          const prevHaltMode = this.store.getMeta('halt_mode');
+          this.store.setMeta('halt_mode', this.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
+          this.store.clearRuntimeIntent();
+        }
+        applied = true;
+        return;
+      }
+
       this.store.setMeta('halt_reason', haltReasonText);
       this.store.setMeta('halt_kind', 'security');
       const prevHaltMode = this.store.getMeta('halt_mode');
@@ -7472,6 +8785,15 @@ export class ApyxFlashLoopEngine {
 
     if (!applied) return;
 
+    if (skipSecurityHaltInfo) {
+      const info = skipSecurityHaltInfo as { txKind: FlashLoopTxRecord['kind']; txHash: string; nonce: number; replacementHash: string; replacementKind: string };
+      const label = info.txKind === 'emergency_pause' ? '伴生应急急停交易' : '伴生自转取消交易';
+      this.log(
+        `${label} ${info.txHash.slice(0, 12)}（Nonce #${info.nonce}）在重组后已被本库同 Nonce 己方交易 ${info.replacementHash.slice(0, 12)}（${info.replacementKind}）替代，不改标仓位且不触发安全熔断`,
+      );
+      return;
+    }
+
     await this.triggerHalt(haltReasonText, 'security');
 
     try {
@@ -7545,12 +8867,13 @@ export class ApyxFlashLoopEngine {
       if (tx.positionId) excludedTipOpenPosIds.add(tx.positionId);
     }
 
-    // P1-4：纳入仍有剩余抵押的 attention 活跃仓位，防止首次部分强平转 attention 后遗漏二次级联强平；
+    // P1-4 + P2-3：纳入已确认且非滞后/孤立的 hedging 仓位以及仍有剩余抵押的 attention 活跃仓位，
+    // 防止在途对冲阶段被强平漏检或首次部分强平转 attention 后遗漏二次级联强平；
     // 开仓重组孤立的 attention 仓位已由 handleReorgedTx 置齐 closedCollateralApyRaw=collateralApyRaw，不会触发假阳性
     const active = this.store.listActivePositions('live').filter(
       p => p.vaultAddress
         && lower(p.vaultAddress) === vaultAddr
-        && (p.status === 'hedged' || p.status === 'unwinding' || p.status === 'attention')
+        && (p.status === 'hedging' || p.status === 'hedged' || p.status === 'unwinding' || p.status === 'attention')
         && BigInt(p.collateralApyRaw) > BigInt(p.closedCollateralApyRaw)
         && !excludedTipOpenPosIds.has(p.id)
         && (!p.openTxHash || !excludedTipOpenHashes.has(p.openTxHash.toLowerCase())),
@@ -7624,28 +8947,70 @@ export class ApyxFlashLoopEngine {
     const plannedUnwinds: Array<{ positionId: string; unwindQty: string }> = [];
     const nowMs = this.now();
     let allocated = 0n;
+    const localTotalShares = active.reduce((sum, p) => sum + BigInt(p.borrowSharesRaw), 0n);
+    const shouldAlignSharesToOnchain = inFlightDeloopCol === 0n && localTotalShares > ps.borrowShares;
     this.store.tx(() => {
+      const nextClosedList: bigint[] = [];
+      const remAfterList: bigint[] = [];
       for (let i = 0; i < active.length; i++) {
         const p = active[i]!;
         const rem = remCols[i]!;
-        if (rem <= 0n) continue;
         const isLast = i === active.length - 1;
-        const deltaMissing = isLast
-          ? (missingCol - allocated > rem ? rem : missingCol - allocated)
-          : (missingCol * rem) / localTotalRemCol;
+        const deltaMissing = rem <= 0n
+          ? 0n
+          : (isLast
+            ? (missingCol - allocated > rem ? rem : missingCol - allocated)
+            : (missingCol * rem) / localTotalRemCol);
         allocated += deltaMissing;
         const posCol = BigInt(p.collateralApyRaw);
         const prevClosed = BigInt(p.closedCollateralApyRaw);
         const nextClosed = (ps.collateral === 0n && inFlightDeloopCol === 0n)
           ? posCol
           : (prevClosed + deltaMissing > posCol ? posCol : prevClosed + deltaMissing);
+        nextClosedList.push(nextClosed);
+        remAfterList.push(posCol > nextClosed ? posCol - nextClosed : 0n);
+      }
+      const totalRemAfter = remAfterList.reduce((a, b) => a + b, 0n);
+      let allocatedRemainingShares = 0n;
+      const survivingIndices = active
+        .map((_, idx) => idx)
+        .filter(idx => remAfterList[idx]! > 0n && BigInt(active[idx]!.borrowSharesRaw) > 0n);
+      const lastSurvivingIdx = survivingIndices.length > 0 ? survivingIndices[survivingIndices.length - 1]! : -1;
+
+      for (let i = 0; i < active.length; i++) {
+        const p = active[i]!;
+        const rem = remCols[i]!;
+        if (rem <= 0n) continue;
+        const posCol = BigInt(p.collateralApyRaw);
+        const nextClosed = nextClosedList[i]!;
+        const remAfter = remAfterList[i]!;
+        const prevShares = BigInt(p.borrowSharesRaw);
+
+        // P2-3：部分外部强平时同步按链上剩余 borrowShares / 剩余抵押比例校正本地 borrowSharesRaw，防止后续平仓/对账债务份额虚高
+        let nextBorrowShares: bigint;
+        if (remAfter === 0n || (inFlightDeloopCol === 0n && ps.borrowShares === 0n)) {
+          nextBorrowShares = 0n;
+        } else if (shouldAlignSharesToOnchain) {
+          if (i === lastSurvivingIdx) {
+            const remTarget = ps.borrowShares > allocatedRemainingShares ? ps.borrowShares - allocatedRemainingShares : 0n;
+            nextBorrowShares = remTarget > prevShares ? prevShares : remTarget;
+          } else {
+            const prop = totalRemAfter > 0n
+              ? (ps.borrowShares * remAfter) / totalRemAfter
+              : (localTotalShares > 0n ? (ps.borrowShares * prevShares) / localTotalShares : 0n);
+            nextBorrowShares = prop > prevShares ? prevShares : prop;
+          }
+          allocatedRemainingShares += nextBorrowShares;
+        } else {
+          nextBorrowShares = rem > 0n ? (prevShares * remAfter) / rem : 0n;
+        }
+
         const netShort = sub(p.hedgeQty, p.unwoundHedgeQty);
         let unwindQty = '0';
         if (cmp(netShort, '0') > 0) {
           if (nextClosed >= posCol || posCol <= 0n) {
             unwindQty = netShort;
           } else {
-            const remAfter = posCol - nextClosed;
             const targetRemShortUnits = (units(p.hedgeQty) * remAfter) / posCol;
             const netShortUnits = units(netShort);
             if (netShortUnits > targetRemShortUnits) {
@@ -7661,6 +9026,7 @@ export class ApyxFlashLoopEngine {
           ...p,
           status: 'attention',
           closedCollateralApyRaw: nextClosed.toString(),
+          borrowSharesRaw: nextBorrowShares.toString(),
           attentionReason: reason,
           updatedAt: nowMs,
         });
@@ -7845,6 +9211,34 @@ export class ApyxFlashLoopEngine {
 
     if (tx.kind === 'operator_repay') {
       const ctx = tx.contextJson ? JSON.parse(tx.contextJson) as OperatorRepayTxContext : null;
+      if (ctx?.isSelfCancel) {
+        // P1-12：0-ETH 自转取消 RBF 交易确认时不扣减仓位债务，仅推进自身确认并清理 stuck_rbf 计数（原交易将在后续 finalized 核对中收敛为 replaced）
+        this.store.tx(() => {
+          const freshTx = this.store.getTx(tx.id);
+          if (!freshTx || (freshTx.status !== 'inflight' && freshTx.status !== 'prepared')) return;
+          this.store.updateTx({
+            ...freshTx,
+            status: 'confirmed',
+            finalityState: initialFinality,
+            finalizedBlockHash,
+            blockNumber,
+            blockHash,
+            gasUsed: gasUsed?.toString() ?? null,
+            effectiveGasPriceWei: effectiveGasPrice?.toString() ?? null,
+            feeEth,
+            debtDeltaUsdc: 0,
+            error: null,
+            updatedAt: nowMs,
+          });
+          if (freshTx.walletAddress && freshTx.operatorAddress) {
+            this.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+          }
+          if (initialFinality === 'finalized') {
+            this.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
+          }
+        });
+        return;
+      }
       const marketMeta = this.activeMarketMeta();
       const marketIdLower = ctx?.marketId ?? marketMeta.marketIdLower;
       const loanDec = ctx?.loanDecimals ?? marketMeta.loanDecimals;
@@ -7913,6 +9307,12 @@ export class ApyxFlashLoopEngine {
         }
         if (initialFinality === 'tip_confirmed' && repaySnapshots.length > 0) {
           this.store.setMeta(`repay_applied:${freshTx.id}`, JSON.stringify(repaySnapshots));
+        }
+        if (freshTx.walletAddress && freshTx.operatorAddress) {
+          this.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+        }
+        if (initialFinality === 'finalized') {
+          this.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
         }
       });
       return;
@@ -8011,17 +9411,6 @@ export class ApyxFlashLoopEngine {
 
         for (let i = 0; i < targets.length; i++) {
           const pos = targets[i]!;
-          deloopSnapshots.push({
-            positionId: pos.id,
-            prevStatus: pos.status,
-            prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
-            prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw,
-            prevBorrowSharesRaw: pos.borrowSharesRaw,
-            prevCloseTxHash: pos.closeTxHash,
-            prevRealizedPnlUsdc: pos.realizedPnlUsdc,
-            prevClosedAt: pos.closedAt,
-            prevAttentionReason: pos.attentionReason,
-          });
           const isLast = i === targets.length - 1;
           const remCol = remCols[i]!;
           const prevShares = posSharesList[i]!;
@@ -8043,6 +9432,19 @@ export class ApyxFlashLoopEngine {
           usedRepaid += allocRepaid;
           usedShares += allocShares;
           usedSwap += allocSwap;
+          deloopSnapshots.push({
+            positionId: pos.id,
+            prevStatus: pos.status,
+            prevClosedCollateralApyRaw: pos.closedCollateralApyRaw,
+            prevRepaidDebtUsdcRaw: pos.repaidDebtUsdcRaw,
+            prevBorrowSharesRaw: pos.borrowSharesRaw,
+            prevCloseTxHash: pos.closeTxHash,
+            prevRealizedPnlUsdc: pos.realizedPnlUsdc,
+            prevClosedAt: pos.closedAt,
+            prevAttentionReason: pos.attentionReason,
+            appliedSwapUsdcRaw: allocSwap.toString(),
+            appliedRepaidUsdcRaw: allocRepaid.toString(),
+          });
 
           const posCol = BigInt(pos.collateralApyRaw);
           const prevClosed = BigInt(pos.closedCollateralApyRaw);
@@ -8154,6 +9556,12 @@ export class ApyxFlashLoopEngine {
         error: null,
         updatedAt: nowMs,
       });
+      if (freshTx.walletAddress && freshTx.operatorAddress) {
+        this.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+      }
+      if (initialFinality === 'finalized') {
+        this.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
+      }
     });
   }
 
@@ -8808,18 +10216,7 @@ export class ApyxFlashLoopEngine {
 
           const rpc = this.createExecutionRpc(liveWallet, this.ioStopCtrl.signal);
           const cfg = this.configState.config;
-          const baseFeeWei = this.onchainStatus ? BigInt(this.onchainStatus.baseFeePerGasWei) : (this.lastBlockHead?.baseFeePerGasWei ?? 0n);
-          const pauseCapWei = BigInt(Math.round(Math.max(cfg.maxGasGwei, DEFAULT_EMERGENCY_MAX_GAS_GWEI) * 1e9));
-          const feePlan = computeDynamicFeePlan({
-            urgency: 'emergency',
-            dynamicEnabled: true,
-            staticPriorityFeeWei: BigInt(Math.round(cfg.priorityFeeGwei * 1e9)),
-            baseFeePerGasWei: baseFeeWei,
-            estimatedGas: 120_000n,
-            ethPriceUsd: this.resolveEthPriceUsd(),
-            maxGasWeiCap: pauseCapWei,
-          });
-          const clampedPauseTipWei = clampPriorityFeeForCap(feePlan.priorityFeeWei, baseFeeWei, pauseCapWei);
+          const staticTipWei = BigInt(Math.round(cfg.priorityFeeGwei * 1e9));
 
           const plan = await planFlashLoopOperatorTx(
             rpc,
@@ -8830,7 +10227,14 @@ export class ApyxFlashLoopEngine {
             {
               maxGasGwei: cfg.maxGasGwei,
               urgentGas: true,
-              priorityFeeWei: clampedPauseTipWei,
+              priorityFeeGwei: cfg.priorityFeeGwei,
+              // P0-5：紧急暂停恒透传 options.dynamicFee 走实时 eth_maxPriorityFeePerGas
+              dynamicFee: {
+                urgency: 'emergency',
+                dynamicEnabled: true,
+                staticPriorityFeeWei: staticTipWei,
+                ethPriceUsd: this.resolveEthPriceUsd(),
+              },
             },
           );
           if (this.closed || this.draining || this.ioStopCtrl.signal.aborted) {
@@ -8843,9 +10247,12 @@ export class ApyxFlashLoopEngine {
           const nowMs = this.now();
           const pauseTargetBlock = plan.blockNumber + 1;
           const pauseBundleSpan = cfg.submitMode === 'bundle' ? 5 : 1;
-          const pauseCtx: EmergencyPauseTxContext | null = cfg.submitMode === 'bundle'
-            ? { kind: 'emergency_pause', bundleEndBlock: pauseTargetBlock + pauseBundleSpan - 1 }
-            : null;
+          const pauseCtx: EmergencyPauseTxContext = {
+            kind: 'emergency_pause',
+            ...(cfg.submitMode === 'bundle' ? { bundleEndBlock: pauseTargetBlock + pauseBundleSpan - 1 } : {}),
+            maxFeePerGasWei: plan.maxFeePerGas,
+            maxPriorityFeePerGasWei: plan.maxPriorityFeePerGas,
+          };
           let txRec: FlashLoopTxRecord = {
             id: randomUUID(),
             kind: 'emergency_pause',
@@ -9101,6 +10508,7 @@ export class ApyxFlashLoopEngine {
             vaultCurrentCollateralApy18: ps ? ps.collateral : this.sumObserveCol18(),
             lltvBps: marketMeta.lltvBps,
             loanDecimals: loanDec,
+            ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           });
         }
         inputAmountRaw = sizing?.ok ? sizing.totalUsdc6 : equityUsdc6;
@@ -9280,9 +10688,43 @@ export class ApyxFlashLoopEngine {
         ...(parsed.hasWsRpcUrl ? (parsed.wsRpcUrl ? { wsRpcUrl: parsed.wsRpcUrl } : {}) : (liveWallet.wsRpcUrl ? { wsRpcUrl: liveWallet.wsRpcUrl } : {})),
         ...(parsed.hasAdapterAddress ? (parsed.adapterAddress ? { adapterAddress: parsed.adapterAddress } : {}) : (liveWallet.adapterAddress ? { adapterAddress: liveWallet.adapterAddress } : {})),
       };
+      // P1-7 + P2-1：校验新配置全部 RPC peer 均返回以太坊主网 eth_chainId === '0x1'，严禁将测试网/错误链节点写入故障转移池
+      if (parsed.hasRpcUrl || parsed.hasRpcUrls) {
+        const peerUrls = resolveFlashLoopRpcUrls(nextWallet, this.configState.config.rpcUrls);
+        const verifySignal = anySignal([this.ioStopCtrl.signal], 5_000);
+        await Promise.all(peerUrls.map(async url => {
+          const client = this.customRpcFactory
+            ? this.customRpcFactory(url, verifySignal)
+            : this.makeRpc(url, verifySignal);
+          let rawChainId: unknown;
+          try {
+            rawChainId = await client.request('eth_chainId', [], 5_000);
+          } catch (err) {
+            throw new ContractError(
+              400,
+              'rpc_chain_verify_failed',
+              `RPC 端点 ${sanitizeEndpointLabel(url)} eth_chainId 校验失败：${sanitizeFlashLoopError(err)}`,
+            );
+          }
+          const normalized = typeof rawChainId === 'string' ? rawChainId.trim().toLowerCase() : '';
+          const parsedCid = /^0x[0-9a-f]+$/.test(normalized) ? BigInt(normalized) : null;
+          if (parsedCid !== ETH_MAINNET_CHAIN_ID) {
+            throw new ContractError(
+              400,
+              'wrong_chain',
+              `RPC 端点 ${sanitizeEndpointLabel(url)} 返回链编号 ${normalized || String(rawChainId)}，并非以太坊主网（0x1），已拒绝保存`,
+            );
+          }
+        }));
+      }
       writeFlashLoopWallet(this.dataDir, nextWallet);
       this.wallet = nextWallet;
       this.walletEpoch++;
+      // P2-1：重建故障转移客户端与水位，防止旧端点冷却态或高水位阻断新节点读取
+      this.cachedFailoverRpc = null;
+      this.vaultSeenHeight.delete(this.vaultHeightKey(nextWallet));
+      this.lastBlockHead = null;
+      this.lastConsumedBlockHeadHash = null;
       await this.refreshWalletOnchainState(this.ioStopCtrl.signal, true);
       if (this.status === 'running') {
         this.startBlockWatcher();
@@ -9550,12 +10992,23 @@ export class ApyxFlashLoopEngine {
     if (this.onchainStatus?.vaultState?.paused === true) return 'paused';
     const onchainUnpaused = this.onchainStatus?.vaultState?.paused === false;
     const onchainBlock = this.onchainStatus?.blockNumber ?? 0;
-    const recent = this.store.listRecentTxs(30, 'live');
+    const recent = this.store.listRecentTxs(30, 'live').filter(tx => {
+      if (tx.kind !== 'emergency_pause') return false;
+      if (vaultAddr && tx.walletAddress && lower(tx.walletAddress) !== vaultAddr) return false;
+      if (opAddr && tx.operatorAddress && lower(tx.operatorAddress) !== opAddr) return false;
+      return true;
+    });
+    // P1-12：双轨 RBF 同 Nonce 下若已有一笔 confirmed，另一笔尚未收敛 replaced 的伴生 inflight 行不再视为 pending
+    const confirmedNonces = new Set<number>();
     for (const tx of recent) {
-      if (tx.kind !== 'emergency_pause') continue;
-      if (vaultAddr && tx.walletAddress && lower(tx.walletAddress) !== vaultAddr) continue;
-      if (opAddr && tx.operatorAddress && lower(tx.operatorAddress) !== opAddr) continue;
-      if (tx.status === 'inflight' || tx.status === 'prepared') return 'pause_pending_confirmation';
+      if (tx.status === 'confirmed' && tx.finalityState !== 'reorged') {
+        confirmedNonces.add(tx.nonce);
+      }
+    }
+    for (const tx of recent) {
+      if ((tx.status === 'inflight' || tx.status === 'prepared') && !confirmedNonces.has(tx.nonce)) {
+        return 'pause_pending_confirmation';
+      }
       if (tx.status === 'confirmed' && tx.finalityState !== 'reorged') {
         // P2-2：冷钱包链上执行 unpause() 且读到更新块 paused === false 后，历史已确认 emergency_pause 不应继续覆盖为 paused
         if (onchainUnpaused && (tx.blockNumber === null || onchainBlock >= tx.blockNumber)) {
@@ -10249,32 +11702,38 @@ function parseOptionalRawUint(value: unknown, label: string, allowZero: boolean)
   if (value === undefined || value === null || value === '') return undefined;
   let n: bigint | null = null;
   if (typeof value === 'bigint') n = value;
-  else if (typeof value === 'string' && /^\d{1,128}$/.test(value.trim())) n = BigInt(value.trim());
+  else if (typeof value === 'string' && /^\d{1,78}$/.test(value.trim())) n = BigInt(value.trim());
   else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) n = BigInt(value);
-  if (n === null || n < 0n || (!allowZero && n === 0n)) {
-    throw new ContractError(400, 'invalid_amount', `${label} 须为${allowZero ? '非负' : '正'}整数`);
+  if (n === null || n < 0n || n > MORPHO_LOOP_UINT256_MAX || (!allowZero && n === 0n)) {
+    throw new ContractError(400, 'invalid_amount', `${label} 须为不超过 uint256 上限的${allowZero ? '非负' : '正'}整数`);
   }
   return n;
 }
 
-/** P2-8 (L208)：严格解析人类可读 apyUSD 十进制枚数（绝不再用 1e12 启发式猜测单位，原始 wei 请传 withdrawApyRaw 或 amountRaw）。 */
+/** P2-8 (L208)：严格解析人类可读 apyUSD 十进制枚数（绝不再用 1e12 启发式猜测单位，原始 wei 请传 withdrawApyRaw 或 amountRaw；整数位限 <=30 位且结果 <= uint256.max）。 */
 function parseOptionalApyHumanAmount(value: unknown): bigint | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value <= 0) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
+    if (!Number.isFinite(value) || value <= 0 || value >= 1e30) {
+      throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零且不超过合法范围');
+    }
     const raw = parseDecimalToRaw(value.toFixed(6), APYX_DECIMALS.apyUsd);
-    if (raw <= 0n) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
+    if (raw <= 0n || raw > MORPHO_LOOP_UINT256_MAX) {
+      throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零且不超过 uint256 上限');
+    }
     return raw;
   }
   if (typeof value === 'string') {
     const s = value.trim();
-    if (/^\d+(?:\.\d{1,18})?$/.test(s)) {
+    if (/^\d{1,30}(?:\.\d{1,18})?$/.test(s)) {
       const raw = parseDecimalToRaw(s, APYX_DECIMALS.apyUsd);
-      if (raw <= 0n) throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零');
+      if (raw <= 0n || raw > MORPHO_LOOP_UINT256_MAX) {
+        throw new ContractError(400, 'invalid_amount', 'withdrawApy 须大于零且不超过 uint256 上限');
+      }
       return raw;
     }
   }
-  throw new ContractError(400, 'invalid_amount', 'withdrawApy 须为正十进制枚数（原始 18 位最小单位请改传 withdrawApyRaw）');
+  throw new ContractError(400, 'invalid_amount', 'withdrawApy 须为正十进制枚数（整数部分最多 30 位，原始 18 位最小单位请改传 withdrawApyRaw）');
 }
 
 export type { BuilderEndpointResult };

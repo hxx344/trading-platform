@@ -116,6 +116,7 @@ export interface AsterWickManager {
   busySymbols(): Set<string>;
   usesOilBinance(): boolean;
   isStarting(): boolean;
+  isStartingOrDegraded(): boolean;
   oilSwitchBlockers(): string[];
   asterWalletAddresses(): readonly string[];
 }
@@ -812,6 +813,7 @@ export function openAsterWick(
     busySymbols: () => (engine ? engine.busySymbols() : new Set()),
     usesOilBinance: () => activeIdentity?.binanceSource === 'oil' || pendingUsesOil,
     isStarting: () => stage === 'starting' || mutating,
+    isStartingOrDegraded: () => stage === 'starting' || mutating || stage === 'error',
     oilSwitchBlockers: () => {
       if (mutating && pendingUsesOil) {
         return ['Aster 接针正在配置复用 oil 的 Binance 账户，请稍候再试'];

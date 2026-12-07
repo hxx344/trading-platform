@@ -9,6 +9,12 @@ import type { ApyxApproveTxRecord, ApyxVaultTxRecord } from '../src/apyx/exec-ty
 import { inspectWalletTx } from '../src/apyx/inspect-wallet-tx.ts';
 import { AbiCoder, Interface } from 'ethers';
 import {
+  COW_TRADE_BLOCK_LOOKBACK,
+  COW_TRADE_MAX_BLOCK_LOOKBACK,
+  resolveCowTradeBlockLookback,
+  restoreCowProof,
+} from '../src/apyx/cow-finality.ts';
+import {
   FailoverBroadcastError,
   MAX_APPROVE_FEE_WEI,
   MAX_VAULT_URGENT_OP_FEE_WEI,
@@ -18,6 +24,7 @@ import {
   checkLegacyNonceBeforeSigning,
   checkProvisionalBlockStillCanonical,
   createFailoverEthMainnetRpc,
+  matchesFinalizedCowTrade,
   parseApyxWalletRpcConfig,
   parseApyxWalletSetup,
   planApproveTransaction,
@@ -25,6 +32,7 @@ import {
   readOnchainCowProvisionalFill,
   readOnchainVaultWalletState,
   recoverOriginalWalletTx,
+  resetFailoverHeadState,
   resolveWalletRpcUrls,
   signApproveTransaction,
   signVaultOperatorTx,
@@ -802,10 +810,24 @@ test('P2：CoW 多 RPC 故障转移自动识别并降级返回 HTTP 200 但区�
         async batch(calls) {
           if (url.includes('lagging')) {
             laggingCalls++;
-            return calls.map(c => ({ ok: true as const, result: c.method === 'eth_blockNumber' ? toQuantity(laggingHeight) : '0x1' }));
+            return calls.map(c => ({
+              ok: true as const,
+              result: c.method === 'eth_blockNumber'
+                ? toQuantity(laggingHeight)
+                : c.method === 'eth_getBlockByNumber'
+                  ? { number: toQuantity(laggingHeight), timestamp: toQuantity(nowSec() - 6) }
+                  : '0x1',
+            }));
           }
           freshCalls++;
-          return calls.map(c => ({ ok: true as const, result: c.method === 'eth_blockNumber' ? toQuantity(freshHeight) : '0x1' }));
+          return calls.map(c => ({
+            ok: true as const,
+            result: c.method === 'eth_blockNumber'
+              ? toQuantity(freshHeight)
+              : c.method === 'eth_getBlockByNumber'
+                ? { number: toQuantity(freshHeight), timestamp: toQuantity(nowSec() - 6) }
+                : '0x1',
+          }));
         },
       }),
     },
@@ -942,4 +964,238 @@ test('P2：CoW 多 RPC 故障转移自动识别并降级返回 HTTP 200 但区�
     () => allStaleRpc.request('eth_getBlockByNumber', ['latest', false]),
     err => err instanceof RpcTransportError && /区块时间滞后/.test(err.message),
   );
+});
+
+test('轨道 A 回归 [P1-7]：自定义 RPC 不追加公共节点、peer 头探测严验 chainId 与块新鲜度、resetFailoverHeadState 清除旧水位', async () => {
+  const prevSingle = process.env.APYX_ETH_RPC_URL;
+  const prevMulti = process.env.APYX_ETH_RPC_URLS;
+  delete process.env.APYX_ETH_RPC_URL;
+  delete process.env.APYX_ETH_RPC_URLS;
+  try {
+    // 1) 无任何自定义 RPC 时回退默认公共节点列表
+    const fallbackOnly = resolveWalletRpcUrls(null);
+    assert.ok(fallbackOnly.length >= 1 && fallbackOnly[0]!.startsWith('https://'));
+
+    // 2) 配置了任意自定义 rpcUrl / rpcUrls 时绝不追加默认公共节点
+    const customSingle = resolveWalletRpcUrls({ rpcUrl: 'https://my-private-eth.example/v1' });
+    assert.deepEqual(customSingle, ['https://my-private-eth.example/v1']);
+
+    const customMulti = resolveWalletRpcUrls({
+      rpcUrl: 'https://my-primary.example/v1',
+      rpcUrls: ['https://my-backup.example/v1', 'https://my-primary.example/v1'],
+    });
+    assert.deepEqual(customMulti, ['https://my-primary.example/v1', 'https://my-backup.example/v1']);
+
+    // 3) 环境变量自定义 RPC 同样不追加默认公共节点
+    process.env.APYX_ETH_RPC_URL = 'https://env-private.example/v1';
+    assert.deepEqual(resolveWalletRpcUrls(null), ['https://env-private.example/v1']);
+  } finally {
+    if (prevSingle === undefined) delete process.env.APYX_ETH_RPC_URL;
+    else process.env.APYX_ETH_RPC_URL = prevSingle;
+    if (prevMulti === undefined) delete process.env.APYX_ETH_RPC_URLS;
+    else process.env.APYX_ETH_RPC_URLS = prevMulti;
+  }
+
+  // 4) maybeProbePeerHeads：恶意/错链/陈旧 peer 绝不可污染 highestBlock
+  const now = 1_800_000_000_000;
+  const nowSec = Math.floor(now / 1000);
+  const cooldowns = new Map<string, number>();
+  const probeRpc = createFailoverEthMainnetRpc(
+    ['https://honest.rpc.test', 'https://wrong-chain.rpc.test', 'https://stale-peer.rpc.test'],
+    {
+      now: () => now,
+      cooldowns,
+      maxBlockLag: 2,
+      createClient: url => ({
+        async request(method) {
+          if (method === 'eth_blockNumber') return toQuantity(20_000_100);
+          return '0x1';
+        },
+        async batch(calls) {
+          return calls.map(c => {
+            if (url.includes('wrong-chain')) {
+              if (c.method === 'eth_chainId') return { ok: true as const, result: '0x89' }; // Polygon 非主网
+              return { ok: true as const, result: { number: toQuantity(99_999_999), timestamp: toQuantity(nowSec - 3) } };
+            }
+            if (url.includes('stale-peer')) {
+              if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+              return { ok: true as const, result: { number: toQuantity(88_888_888), timestamp: toQuantity(nowSec - 600) } };
+            }
+            if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+            return { ok: true as const, result: { number: toQuantity(20_000_100), timestamp: toQuantity(nowSec - 4) } };
+          });
+        },
+      }),
+    },
+  );
+  const res = await probeRpc.request('eth_blockNumber', []);
+  assert.equal(res, toQuantity(20_000_100), '错链与陈旧 peer 不得污染主节点请求');
+  assert.equal(probeRpc.getHighWatermark(), 20_000_100, '恶意/错链/陈旧 peer 的超高块号绝不可写入 highestBlock');
+
+  // 5) resetFailoverHeadState 清除旧水位，换至较低测试/新链高度时不再误判滞后
+  resetFailoverHeadState(cooldowns);
+  const afterResetRpc = createFailoverEthMainnetRpc(
+    ['https://new-node.rpc.test'],
+    {
+      now: () => now,
+      cooldowns,
+      createClient: () => ({
+        async request(method) {
+          if (method === 'eth_blockNumber') return toQuantity(19_000_000);
+          return '0x1';
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  assert.equal(afterResetRpc.getHighWatermark(), 0);
+  assert.equal(await afterResetRpc.request('eth_blockNumber', []), toQuantity(19_000_000));
+  assert.equal(afterResetRpc.getHighWatermark(), 19_000_000);
+});
+
+test('轨道 A 回归 [P1-3]：COW_TRADE_BLOCK_LOOKBACK 覆盖时钟偏斜、按 createdAt 有界扩展至 360 块并放宽 validTradeMap', async () => {
+  // 默认至少覆盖 COW_MAX_TTL_SEC(600) + 180s = 780s -> 65 块；上限 360 块
+  assert.ok(COW_TRADE_BLOCK_LOOKBACK >= 65);
+  assert.equal(COW_TRADE_MAX_BLOCK_LOOKBACK, 360);
+  const refSec = 1_800_010_000;
+  assert.equal(resolveCowTradeBlockLookback(refSec, undefined), COW_TRADE_BLOCK_LOOKBACK);
+  assert.equal(resolveCowTradeBlockLookback(refSec, (refSec - 2400) * 1000), Math.ceil((2400 + 180) / 12)); // 215 块
+  assert.equal(resolveCowTradeBlockLookback(refSec, (refSec - 10_000) * 1000), 360, '超长跨度必须受 360 块硬上限截断');
+
+  // validTradeMap 放行 <= 360 块（如 220 块），仍拦截 > 360 块
+  const anchor = { number: 20_000_500, hash: blockHash(20_000_500), parentHash: blockHash(20_000_499), timestamp: refSec };
+  const ok220 = restoreCowProof(JSON.stringify({
+    anchor,
+    tradeHashes: { [String(anchor.number - 220)]: blockHash(anchor.number - 220) },
+  }));
+  assert.equal(ok220.work?.tradeHashes?.[String(anchor.number - 220)], blockHash(anchor.number - 220));
+  const reject400 = restoreCowProof(JSON.stringify({
+    anchor,
+    tradeHashes: { [String(anchor.number - 400)]: blockHash(anchor.number - 400) },
+  }));
+  assert.equal(reject400.work?.tradeHashes, undefined, '超过最大回溯上限 360 块的 tradeHashes 必须丢弃');
+
+  // matchesFinalizedCowTrade 与 readOnchainCowProvisionalFill 按 order.createdAt 动态回溯找到 200 块前的 Trade
+  const tradeBlock = 20_000_300;
+  const tipBlock = 20_000_500; // 距 tradeBlock 200 块（> 旧固定 50/150 块，<= 360 块）
+  const orderValidTo = refSec - 100;
+  const orderUid = packCowOrderUid(bytesOf('0x' + 'aa'.repeat(32)), sender, orderValidTo);
+  const sold = 500_000_000n;
+  const bought = 510n * 10n ** 18n;
+  const tradeTopic = eventTopic('Trade(address,address,address,uint256,uint256,uint256,bytes)');
+  const ownerTopic = abiEncode(['address'], [sender]);
+  const tradeData = abiEncode(
+    ['address', 'address', 'uint', 'uint', 'uint', 'bytes'],
+    [APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, sold, bought, 0n, orderUid],
+  );
+  const tradeLog = {
+    removed: false,
+    address: COW_CONTRACTS.settlement,
+    topics: [tradeTopic, ownerTopic],
+    data: tradeData,
+    blockNumber: toQuantity(tradeBlock),
+    blockHash: blockHash(tradeBlock),
+  };
+  const rpc = isolatedRpc((method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') {
+      const tag = params[0];
+      const h = tag === 'latest' ? tipBlock : Number(BigInt(String(tag)));
+      return { number: toQuantity(h), hash: blockHash(h), parentHash: blockHash(h - 1), timestamp: toQuantity(refSec - (tipBlock - h) * 12) };
+    }
+    if (method === 'eth_getLogs') {
+      const f = params[0] as { fromBlock?: string; toBlock?: string; blockHash?: string };
+      if (f.blockHash) return f.blockHash.toLowerCase() === blockHash(tradeBlock) ? [tradeLog] : [];
+      const from = Number(BigInt(f.fromBlock!));
+      const to = Number(BigInt(f.toBlock!));
+      return tradeBlock >= from && tradeBlock <= to ? [tradeLog] : [];
+    }
+    if (method === 'eth_call') {
+      // EIP-2935 历史块哈希或 GPv2Settlement.filledAmount
+      const callObj = params[0] as { to?: string };
+      if (callObj.to?.toLowerCase() === COW_CONTRACTS.settlement.toLowerCase()) {
+        return abiEncode(['uint'], [sold]);
+      }
+      return blockHash(tradeBlock);
+    }
+    throw new RpcError(-32601, 'unsupported', null);
+  });
+
+  const orderObj = {
+    orderUid,
+    owner: sender,
+    sellToken: APYX_CONTRACTS.usdc,
+    buyToken: APYX_CONTRACTS.apxUsd,
+    createdAt: (refSec - 3000) * 1000, // 50 分钟前创建，动态窗口扩展至 ~265 块覆盖 200 块前的 Trade
+  };
+  const prov = await readOnchainCowProvisionalFill(rpc, orderObj, sold, bought, 2);
+  assert.ok(prov && prov.blockNumber === tradeBlock && prov.confirmations === 200);
+
+  const finalizedMatch = await matchesFinalizedCowTrade(
+    rpc,
+    { orderUid, amount: sold, number: tipBlock, hash: blockHash(tipBlock), parentHash: blockHash(tipBlock - 1), timestamp: refSec, anchorHash: blockHash(tipBlock), coversExpiry: true },
+    orderObj,
+    sold,
+    bought,
+    { work: { anchor, tradeHashes: { [String(tradeBlock)]: blockHash(tradeBlock) } } },
+  );
+  assert.equal(finalizedMatch, true, '动态扩展回溯窗口后应精准匹配 200 块前的 finalized Trade 日志');
+});
+
+test('R3 P0：estimateEip1559Plan 拦截低于链上已确认 nonce 的 overrideNonce，且 checkApproveReceipt 返回 replacementTxHash', async () => {
+  const vaultAddr = '0x9999999999999999999999999999999999999999';
+  const opAddr = '0x8888888888888888888888888888888888888888';
+  const mockCode = '0x6080604052';
+  const mockCodeHash = computeRuntimeCodeHash(mockCode);
+  const rpc = isolatedRpc((method) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') {
+      return { number: '0x100', hash: blockHash(0x100), parentHash: blockHash(0xff), timestamp: '0x67000000', baseFeePerGas: '0x3b9aca00' };
+    }
+    if (method === 'eth_getTransactionCount') return '0x5';
+    if (method === 'eth_getBalance') return '0xde0b6b3a7640000';
+    if (method === 'eth_maxPriorityFeePerGas') return '0x3b9aca00';
+    if (method === 'eth_getCode') return mockCode;
+    if (method === 'eth_estimateGas') return '0x186a0';
+    if (method === 'eth_feeHistory') return { reward: [['0x3b9aca00']] };
+    throw new RpcError(-32601, 'unsupported', null);
+  });
+
+  await assert.rejects(
+    () => planVaultOperatorTx(rpc, vaultAddr, opAddr, mockCodeHash, { kind: 'emergency_pause' }, { overrideNonce: 4 }),
+    { status: 409, code: 'nonce_too_low' },
+    'overrideNonce < chainNonce 必须抛出 409 nonce_too_low，防止向已消耗死 nonce 广播 RBF',
+  );
+  await assert.rejects(
+    () => planVaultOperatorTx(rpc, vaultAddr, opAddr, mockCodeHash, { kind: 'emergency_pause' }, { overrideNonce: -1 }),
+    { status: 409, code: 'nonce_too_low' },
+  );
+  const okPlan = await planVaultOperatorTx(rpc, vaultAddr, opAddr, mockCodeHash, { kind: 'emergency_pause' }, { overrideNonce: 5 });
+  assert.equal(okPlan.nonce, 5);
+
+  const replRpc = isolatedRpc((method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getTransactionReceipt') return null;
+    if (method === 'eth_call') {
+      const n = Number((params[0] as { data: string }).data);
+      return blockHash(n);
+    }
+    if (method === 'eth_getTransactionCount') {
+      return Number(params[1]) >= 10 ? '0x4' : '0x3';
+    }
+    if (method === 'eth_getBlockByNumber') {
+      const n = params[0] === 'finalized' ? 12 : Number(params[0]);
+      if (params[1] !== true) return header(n);
+      return {
+        ...header(n),
+        transactions: n === 10
+          ? [{ from: sender, nonce: '0x3', hash: other, blockNumber: toQuantity(n), blockHash: blockHash(n) }]
+          : [],
+      };
+    }
+    throw new RpcError(-32601, 'unsupported', null);
+  });
+  const replRes = await checkApproveReceipt(replRpc, sender, original, 3);
+  assert.equal(replRes.state, 'replaced');
+  assert.equal(replRes.replacementTxHash, other.toLowerCase(), 'checkApproveReceipt 返回 replaced 时须携带 replacementTxHash');
 });

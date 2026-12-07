@@ -1130,3 +1130,266 @@ test('[P2 #5] settle-archived-hedge 支持结清 LIMIT_GTX 归档委托并严校
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('轨道 A 回归 [P1-9 / P2-1 / P2-2 / P2-5 / P2-6]：1 ULP 均价重算、GTX 中止尽责撤单、冷启动补等 validityMs、保证金缺字段拒单与 L205 复合键/hasPendingActivation', async () => {
+  // 1) P2-6 + 跨轨道契约：L205Coordinator inFlightByEngine 按 accountKey+engineId 隔离 + hasPendingActivation()
+  {
+    const coord = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+    assert.equal(coord.hasPendingActivation(), false);
+    const act = coord.beginActivation('cow', 'acc-A');
+    assert.equal(act.ok, true);
+    assert.equal(coord.hasPendingActivation(), true, 'beginActivation 后 hasPendingActivation 须返回 true');
+    const committed = coord.commitActivation('cow', 'acc-A', act.token!);
+    assert.equal(committed.ok, true);
+    assert.equal(coord.hasPendingActivation(), false, 'commitActivation 后 hasPendingActivation 须返回 false');
+    coord.releaseActivation('cow', act.token!);
+
+    const act2 = coord.beginActivation('flash_loop', 'acc-A');
+    assert.equal(act2.ok, true);
+    assert.equal(coord.hasPendingActivation(), true);
+    coord.releaseActivation('flash_loop', act2.token!);
+    assert.equal(coord.hasPendingActivation(), false, 'releaseActivation 后 hasPendingActivation 须返回 false');
+
+    // 跨账户并发 enqueueHedge：cow 在 acc-B 在途，flash_loop 在 acc-A 在途，查询 acc-A 排除 cow 时绝不可误扣 cow 在 acc-B 的计数
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    let enteredA!: () => void;
+    let enteredB!: () => void;
+    const waitA = new Promise<void>(r => { enteredA = r; });
+    const waitB = new Promise<void>(r => { enteredB = r; });
+    const pA = coord.enqueueHedge('acc-A', 'flash_loop', async () => {
+      enteredA();
+      await new Promise<void>(r => { releaseA = r; });
+    });
+    const pB = coord.enqueueHedge('acc-B', 'cow', async () => {
+      enteredB();
+      await new Promise<void>(r => { releaseB = r; });
+    });
+    await Promise.all([waitA, waitB]);
+    assert.equal(coord.accountInFlightCount('acc-A', 'cow'), 1, 'acc-A 排除 cow 时仍须准确计入 flash_loop 的 1 笔在途任务');
+    assert.equal(coord.accountInFlightCount('acc-B', 'cow'), 0, 'acc-B 排除 cow 时应为 0');
+    releaseA();
+    releaseB();
+    await Promise.all([pA, pB]);
+  }
+
+  // 2) P1-9：saveHedgeAndAccruePosition 消除 1 ULP avgPrice 舍入倒挂死锁（保留明显异常冲突拦截）
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-p1-9-ulp-'));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    const now = 1_800_000_000_000;
+    try {
+      const pos: ApyxPositionRecord = {
+        id: 'pos-ulp-1', binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', walletMode: 'eoa', vaultAddress: null,
+        tradingAddress: TEST_ADDR, status: 'hedging', apxQtyRaw: (1500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+        entryUsdcRaw: '1425000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.95, exitAvgPriceUsd: null,
+        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '1500.001', hedgedStrcQty: '0', unwoundStrcQty: '0',
+        hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsd: 0, realizedPnlUsd: null,
+        openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
+      };
+      store.insertPosition(pos);
+      // 首次成交 1500 @ 100.0001（4 位小数四舍五入进位）
+      store.saveHedgeAndAccruePosition({
+        clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
+        role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.001', filledQty: '1500', avgPrice: '100.0001',
+        feeUsd: 50, status: 'unknown', remoteId: 'r-ulp-1', sentAt: now, ackAt: now, error: null,
+      }, now);
+      // 增量成交 +0.001，累计 avgPrice 末位舍入回落 1 ULP 至 100.0000（-0.05 <= 半 ULP 上界 ~0.15）
+      const res = store.saveHedgeAndAccruePosition({
+        clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
+        role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.001', filledQty: '1500.001', avgPrice: '100.0000',
+        feeUsd: 50.01, status: 'filled', remoteId: 'r-ulp-1', sentAt: now, ackAt: now + 100, error: null,
+      }, now + 100);
+      assert.equal(res.deltaQty, '0.001');
+      const updatedPos = store.getPosition(pos.id)!;
+      assert.equal(updatedPos.hedgedStrcQty, '1500.001');
+      assert.equal(updatedPos.hedgeAvgPrice, '100', '4 位小数半 ULP 内舍入倒挂应按同方向有效 apyx_hedges 平滑重算加权均价');
+
+      // R3 收紧验证：已去尾零整数价或 $0.01 回落（-14.90 USD > 半 ULP 容差 ~0.15 USD）不得放行
+      assert.throws(() => store.saveHedgeAndAccruePosition({
+        clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
+        role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.002', filledQty: '1500.002', avgPrice: '99.99',
+        feeUsd: 50.02, status: 'filled', remoteId: 'r-ulp-1', sentAt: now, ackAt: now + 150, error: null,
+      }, now + 150), /累计成交额冲突/);
+
+      // 明显非舍入的严重数据损坏（均价从 100 骤跌到 10）仍须抛出冲突异常
+      assert.throws(() => store.saveHedgeAndAccruePosition({
+        clientOrderId: 'apx-ulp-h1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
+        role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '1500.002', filledQty: '1500.002', avgPrice: '10.00',
+        feeUsd: 50.02, status: 'filled', remoteId: 'r-ulp-1', sentAt: now, ackAt: now + 200, error: null,
+      }, now + 200), /累计成交额冲突/);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3) P2-5（前半）：checkOpenMarginPreflight 对缺少 available / maintMargin / equity 字段 fail-closed 拒单；无 accountBalance 方法兼容跳过
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-p2-5-margin-'));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    let now = 1_800_000_000_000;
+    try {
+      const base = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+      // 无 accountBalance 方法时兼容跳过
+      const hedgerNoMethod = new ApyxStrcHedger({ store, binance: base.connector, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {} });
+      assert.equal((await hedgerNoMethod.checkOpenMarginPreflight(1000, new AbortController().signal)).ok, true);
+
+      let mockBal: Record<string, unknown> = { venue: 'binance', accountId: BINANCE_BINDING.accountId, currency: 'USDT', equity: '10000', available: null, maintMargin: '100', usdt: null, receivedAt: now };
+      const connWithBal: VenueConnector = {
+        ...base.connector,
+        async accountBalance() { return mockBal as never; },
+      };
+      const hedger = new ApyxStrcHedger({ store, binance: connWithBal, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {} });
+      const missAvail = await hedger.checkOpenMarginPreflight(1000, new AbortController().signal);
+      assert.equal(missAvail.ok, false, '缺少 available 须保守返回 ok=false');
+      assert.match(missAvail.reason ?? '', /available/);
+
+      mockBal = { venue: 'binance', accountId: BINANCE_BINDING.accountId, currency: 'USDT', equity: '10000', available: '5000', maintMargin: null, usdt: null, receivedAt: now };
+      const missMaint = await hedger.checkOpenMarginPreflight(1000, new AbortController().signal);
+      assert.equal(missMaint.ok, false, '缺少 maintMargin 须保守返回 ok=false');
+      assert.match(missMaint.reason ?? '', /maintMargin/);
+
+      mockBal = { venue: 'binance', accountId: BINANCE_BINDING.accountId, currency: 'USDT', equity: '', available: '5000', maintMargin: '100', usdt: null, receivedAt: now };
+      const missEquity = await hedger.checkOpenMarginPreflight(1000, new AbortController().signal);
+      assert.equal(missEquity.ok, false, '缺少 equity/marginBalance 须保守返回 ok=false');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4) P2-1：GTX 挂单落盘后遇 signal.aborted 用独立 3s AbortController 尽责撤单并按结果落盘终态或 unknown
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-p2-1-gtx-abort-'));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    const now = 1_800_000_000_000;
+    try {
+      const buyUid = makeOrderUid('55', Math.floor(now / 1000) + 120);
+      const pos: ApyxPositionRecord = {
+        id: 'pos-gtx-abort', binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', walletMode: 'eoa', vaultAddress: null,
+        tradingAddress: TEST_ADDR, status: 'unwinding', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: (500n * 10n ** 18n).toString(),
+        entryUsdcRaw: '475000000', exitUsdcRaw: '495000000', entryAvgPriceUsd: 0.95, exitAvgPriceUsd: 0.99,
+        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '5', hedgedStrcQty: '5', unwoundStrcQty: '0',
+        hedgeAvgPrice: '100', unwindAvgPrice: null, hedgeFeeUsd: 0.2, realizedPnlUsd: null,
+        openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
+      };
+      store.insertPosition(pos);
+      store.insertCowOrder({
+        orderUid: buyUid, mode: 'live', side: 'buy_apx', tierIndex: 0, positionId: pos.id, owner: TEST_ADDR,
+        binanceAccountKey: TEST_BINANCE_KEY, sellToken: APYX_CONTRACTS.usdc, buyToken: APYX_CONTRACTS.apxUsd,
+        sellAmountRaw: '475000000', buyAmountRaw: (500n * 10n ** 18n).toString(),
+        executedSellRaw: '475000000', executedBuyRaw: (500n * 10n ** 18n).toString(), accountedApxRaw: (500n * 10n ** 18n).toString(),
+        limitPriceUsd: 0.95, anchorCrAtCreate: 0.99, discountPct: 4, validTo: Math.floor(now / 1000) + 120,
+        status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+        walletMode: 'eoa', vaultAddress: null, signingScheme: 'eip712', operatorAddress: TEST_ADDR, vaultEpoch: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(buyUid)!, 'filled', { hash: fakeBlockHash(10), anchorHash: fakeBlockHash(10) }, now);
+      const sellUid = makeOrderUid('56', Math.floor(now / 1000) + 120);
+      store.insertCowOrder({
+        orderUid: sellUid, mode: 'live', side: 'sell_apx', tierIndex: null, positionId: pos.id, owner: TEST_ADDR,
+        binanceAccountKey: TEST_BINANCE_KEY, sellToken: APYX_CONTRACTS.apxUsd, buyToken: APYX_CONTRACTS.usdc,
+        sellAmountRaw: (500n * 10n ** 18n).toString(), buyAmountRaw: '495000000',
+        executedSellRaw: (500n * 10n ** 18n).toString(), executedBuyRaw: '495000000', accountedApxRaw: (500n * 10n ** 18n).toString(),
+        limitPriceUsd: 0.99, anchorCrAtCreate: 0.99, discountPct: null, validTo: Math.floor(now / 1000) + 120,
+        status: 'filled', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+        walletMode: 'eoa', vaultAddress: null, signingScheme: 'eip712', operatorAddress: TEST_ADDR, vaultEpoch: null,
+      });
+      store.confirmCowArchive(store.getCowOrder(sellUid)!, 'filled', { hash: fakeBlockHash(11), anchorHash: fakeBlockHash(11) }, now);
+
+      const base = makeFakeBinance({ now: () => now, bid: '100.00', ask: '100.10', shortQty: '5' });
+      const abortCtrl = new AbortController();
+      let cancelCalledWithFreshSignal = false;
+      let cancelShouldFail = false;
+      const customConn: VenueConnector = {
+        ...base.connector,
+        async place(binding, req, opts) {
+          opts?.beforeSend?.();
+          abortCtrl.abort(new DOMException('shutdown', 'AbortError'));
+          throw new DOMException('aborted during place', 'AbortError');
+        },
+        async cancel(_binding, req, opts): Promise<OrderReport> {
+          if (opts?.signal && !opts.signal.aborted) cancelCalledWithFreshSignal = true;
+          if (cancelShouldFail) throw new Error('network error');
+          return {
+            clientOrderId: req.clientOrderId, remoteId: 'gtx-c-1', symbol: req.symbol,
+            side: req.side, quantity: req.quantity,
+            status: 'canceled', terminal: true, filledQuantity: '0', averagePrice: null, updatedAt: now,
+          };
+        },
+      };
+      const hedger = new ApyxStrcHedger({ store, binance: customConn, binanceBinding: BINANCE_BINDING, now: () => now, sleep: async () => {} });
+      const res1 = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, abortCtrl.signal, { preferMaker: true });
+      assert.equal(res1.ok, false);
+      assert.equal(cancelCalledWithFreshSignal, true, 'GTX 下单后遇 abort 必须用未中止的独立信号尽责撤单');
+      const hedges1 = store.listHedgesByPosition(pos.id);
+      assert.equal(hedges1.length, 1);
+      assert.equal(hedges1[0]!.status, 'canceled', '尽责撤单返回终态后应落盘 canceled');
+
+      // 撤单本身网络失败时，应落盘 unknown 待后续恢复核对
+      cancelShouldFail = true;
+      const abortCtrl2 = new AbortController();
+      const res2 = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, abortCtrl2.signal, { preferMaker: true });
+      assert.equal(res2.ok, false);
+      const hedges2 = store.listHedgesByPosition(pos.id);
+      assert.equal(hedges2.length, 2);
+      assert.equal(hedges2[1]!.status, 'unknown', '尽责撤单失败时应落盘 unknown');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 5) P2-2：reconcileUnknownHedge 冷启动退避（原总和 9.5s < requestValidityMs=12s）自动补等至 validityMs + 500ms 并结清为 rejected
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-p2-2-validity-'));
+    const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+    let now = 1_800_000_000_000;
+    try {
+      const pos: ApyxPositionRecord = {
+        id: 'pos-boot-val', binanceAccountKey: TEST_BINANCE_KEY, mode: 'live', walletMode: 'eoa', vaultAddress: null,
+        tradingAddress: TEST_ADDR, status: 'hedging', apxQtyRaw: (500n * 10n ** 18n).toString(), apxSoldRaw: '0',
+        entryUsdcRaw: '475000000', exitUsdcRaw: '0', entryAvgPriceUsd: 0.95, exitAvgPriceUsd: null,
+        anchorCrAtEntry: 0.99, hedgeRatio: 1.0, targetStrcQty: '5', hedgedStrcQty: '0', unwoundStrcQty: '0',
+        hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsd: 0, realizedPnlUsd: null,
+        openedAt: now, closedAt: null, updatedAt: now, attentionReason: null,
+      };
+      store.insertPosition(pos);
+      store.insertHedge({
+        clientOrderId: 'apx-boot-unk-1', binanceAccountKey: TEST_BINANCE_KEY, positionId: pos.id, mode: 'live',
+        role: 'hedge', attempt: 1, symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false,
+        orderType: 'LIMIT_IOC', limitPrice: '99.5', qty: '5', filledQty: '0', avgPrice: null, feeUsd: null,
+        status: 'unknown', remoteId: null, sentAt: now, ackAt: null, error: 'timeout',
+      });
+      const base = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
+      let queryCalls = 0;
+      const customConn: VenueConnector = {
+        ...base.connector,
+        capabilities: { ...base.connector.capabilities, requestValidityMs: 12_000 },
+        async query() {
+          queryCalls++;
+          return null;
+        },
+      };
+      const sleptMs: number[] = [];
+      const hedger = new ApyxStrcHedger({
+        store, binance: customConn, binanceBinding: BINANCE_BINDING,
+        now: () => now,
+        sleep: async ms => { sleptMs.push(ms); now += ms; },
+      });
+      const report = await hedger.recoverUnsettledHedges(new AbortController().signal, pos.id);
+      assert.equal(report.checked, 1);
+      assert.equal(report.settled, 1, '冷启动补等至 validityMs + 500ms 后应成功核清未创建单');
+      assert.equal(store.getHedge('apx-boot-unk-1')?.status, 'rejected');
+      assert.ok(queryCalls >= 5, '原 4 轮退避仅 9.5s < 12s，必须补等后再查 1 次');
+      assert.ok(sleptMs.reduce((a, b) => a + b, 0) >= 12_500, '总等待须覆盖 validityMs + 500ms');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

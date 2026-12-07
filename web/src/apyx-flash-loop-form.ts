@@ -143,7 +143,8 @@ export function resolveKnownEscapeRouterLabel(router: string | null | undefined,
 const BYTES32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
 const UINT128_MAX = (1n << 128n) - 1n;
 const UINT96_MAX = (1n << 96n) - 1n;
-export const FLASH_LOOP_UINT256_MAX_STR = ((1n << 256n) - 1n).toString();
+const UINT256_MAX = (1n << 256n) - 1n;
+export const FLASH_LOOP_UINT256_MAX_STR = UINT256_MAX.toString();
 
 export function isValidBytes32Hex(value: unknown): value is string {
   return typeof value === 'string' && BYTES32_HEX_RE.test(value.trim());
@@ -369,8 +370,25 @@ export function createIndependentSnapshotController<TSnap>(): IndependentSnapsho
 
   const noteConfirmedBlock = (blockNumber: number | null | undefined): number => {
     if (typeof blockNumber === 'number' && Number.isSafeInteger(blockNumber) && blockNumber > state.minBlockNumber) {
+      const snapBlock = state.snapshot && typeof state.snapshot === 'object' && 'blockNumber' in state.snapshot
+        ? (state.snapshot as { blockNumber?: unknown }).blockNumber
+        : undefined;
+      const snapshotLagging = state.snapshot !== null && (
+        typeof snapBlock !== 'number'
+        || !Number.isSafeInteger(snapBlock)
+        || snapBlock < blockNumber
+      );
       emit({
         ...state,
+        ...(snapshotLagging
+          ? {
+            snapshot: null,
+            stale: true,
+            staleReason: '链上交易已确认，请从独立节点刷新最新状态',
+          }
+          : {}),
+        loading: false,
+        epoch: state.epoch + 1,
         minBlockNumber: blockNumber,
       });
     }
@@ -419,6 +437,16 @@ export function createIndependentSnapshotController<TSnap>(): IndependentSnapsho
       if (state.epoch !== myEpoch) {
         return { applied: false, superseded: true, snapshot: state.snapshot };
       }
+      const snapBlock = next && typeof next === 'object' && 'blockNumber' in next
+        ? (next as { blockNumber?: unknown }).blockNumber
+        : undefined;
+      if (
+        state.minBlockNumber > 0
+        && typeof snapBlock === 'number'
+        && (!Number.isSafeInteger(snapBlock) || snapBlock < state.minBlockNumber)
+      ) {
+        throw new Error(`独立节点快照块高 #${Number.isFinite(snapBlock) ? snapBlock : '?'} 落后于已确认交易区块 #${state.minBlockNumber}，已丢弃旧快照`);
+      }
       emit({
         snapshot: next,
         stale: false,
@@ -437,12 +465,13 @@ export function createIndependentSnapshotController<TSnap>(): IndependentSnapsho
       const msg = error instanceof Error ? error.message : String(error);
       emit({
         ...state,
+        snapshot: null,
         stale: true,
         staleReason: state.staleReason ?? '独立节点刷新失败，当前快照不可用',
         loading: false,
         lastError: msg,
       });
-      return { applied: false, superseded: false, snapshot: state.snapshot, error };
+      return { applied: false, superseded: false, snapshot: null, error };
     }
   };
 
@@ -881,7 +910,7 @@ export function validateFlashLoopConfigDraft(
 
   const maxBribe = parseFiniteNum(draft.maxBribeEth, B.maxBribeEth.min, B.maxBribeEth.max, '单笔 Operator 条件贿赂上限(ETH)');
   if (!maxBribe.ok) return maxBribe;
-  const maxBribeEth = roundScale(maxBribe.value, 10_000);
+  const maxBribeEth = roundScale(maxBribe.value, 1_000_000);
 
   const minEthGas = parseFiniteNum(draft.minEthGas, B.minEthGas.min, B.minEthGas.max, 'ETH Gas 警戒下限(ETH)');
   if (!minEthGas.ok) return minEthGas;
@@ -1195,24 +1224,31 @@ export function previewFlashLoopLeverage(input: FlashLoopLeveragePreviewInput): 
 const SENSITIVE_KEY_TOKENS = [
   'privatekey',
   'private_key',
+  'private-key',
   'privkey',
   'priv_key',
+  'priv-key',
   'secretkey',
   'secret_key',
+  'secret-key',
   'mnemonic',
   'seedphrase',
   'seed_phrase',
+  'seed-phrase',
   'ciphertext',
 ] as const;
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function containsSensitiveKey(value: unknown, depth = 0): boolean {
   if (!value || typeof value !== 'object') return false;
   if (depth > 16) return true;
   if (Array.isArray(value)) return value.some(item => containsSensitiveKey(item, depth + 1));
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+  const record = value as Record<string, unknown>;
+  for (const k of Object.getOwnPropertyNames(record)) {
     const lk = k.toLowerCase();
-    if (SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) return true;
-    if (containsSensitiveKey(v, depth + 1)) return true;
+    if (FORBIDDEN_PROTO_KEYS.has(lk) || SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) return true;
+    if (containsSensitiveKey(record[k], depth + 1)) return true;
   }
   return false;
 }
@@ -1410,11 +1446,11 @@ export function guardDraftFromFlashLoopSerialized(
     emergencyMinSellPrice: emgRaw ? format1e8(emgRaw, 8) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.emergencyMinSellPrice,
     maxLtvBps: String(cfg.maxLtvBps),
     emergencyLtvBps: cfg.emergencyLtvBps !== undefined ? String(cfg.emergencyLtvBps) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.emergencyLtvBps,
-    maxTotalDebt: formatRawToken(rawToString(cfg.maxTotalDebt), loanDecimals, 6),
-    maxDebtIncreasePerTx: maxDebtIncRaw ? formatRawToken(maxDebtIncRaw, loanDecimals, 6) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxDebtIncreasePerTx,
-    maxEquityPerTx: formatRawToken(rawToString(cfg.maxEquityPerTx), loanDecimals, 6),
-    maxEquityTopUpPerTx: formatRawToken(rawToString(cfg.maxEquityTopUpPerTx), loanDecimals, 6),
-    maxBribeEth: maxBribeRaw ? formatRawToken(maxBribeRaw, 18, 6) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxBribeEth,
+    maxTotalDebt: formatRawToken(rawToString(cfg.maxTotalDebt), loanDecimals, loanDecimals),
+    maxDebtIncreasePerTx: maxDebtIncRaw ? formatRawToken(maxDebtIncRaw, loanDecimals, loanDecimals) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxDebtIncreasePerTx,
+    maxEquityPerTx: formatRawToken(rawToString(cfg.maxEquityPerTx), loanDecimals, loanDecimals),
+    maxEquityTopUpPerTx: formatRawToken(rawToString(cfg.maxEquityTopUpPerTx), loanDecimals, loanDecimals),
+    maxBribeEth: maxBribeRaw ? formatRawToken(maxBribeRaw, 18, 18) : DEFAULT_FLASH_LOOP_GUARD_DRAFT.maxBribeEth,
     allowOperatorDeLoop: Boolean(cfg.allowOperatorDeLoop),
   };
 }
@@ -1859,6 +1895,7 @@ export function buildFlQuickWithdrawRequest(input: {
     if (input.withdrawAll) {
       const wei = input.vaultEthWei && /^\d+$/.test(input.vaultEthWei) ? BigInt(input.vaultEthWei) : 0n;
       if (wei <= 0n) return { ok: false, error: '金库当前没有滞留的 ETH 可提取' };
+      if (wei > UINT256_MAX) return { ok: false, error: '金库 ETH 余额超过 uint256 上限' };
       return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: wei.toString() } };
     }
     const amt = parseDecimalToScaledString(input.amount, 18, '提取 ETH 数量', { minRaw: 1n });
@@ -2009,11 +2046,11 @@ export function buildFlOwnerDeLoopRequest(input: {
   const loanDecimals = input.loanDecimals ?? APYX_DECIMALS.usdc;
   const loanSymbol = input.loanSymbol ?? (loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC');
   const repayRaw = input.repayShares.trim();
-  if (!/^\d+$/.test(repayRaw)) {
-    return { ok: false, error: '还债份额 repayShares 须为非负整数 borrowShares（0 仅表示不还债、只撤抵押，并非全部还债）' };
+  if (!/^\d+$/.test(repayRaw) || BigInt(repayRaw) > UINT256_MAX) {
+    return { ok: false, error: '还债份额 repayShares 须为不超过 uint256 上限的非负整数 borrowShares（0 仅表示不还债、只撤抵押，并非全部还债）' };
   }
   if (BigInt(repayRaw) === 0n && !input.allowZeroRepay) {
-    if (input.currentBorrowShares === null) {
+    if (input.currentBorrowShares == null) {
       return {
         ok: false,
         error: '尚未读到链上借债份额，无法确认当前无负债，请刷新状态或在高级工具显式勾选确认零还债抽押。',
@@ -2037,8 +2074,8 @@ export function buildFlOwnerDeLoopRequest(input: {
   });
   if (!minLoan.ok) return minLoan;
   const deadlineRaw = input.deadlineBlock.trim();
-  if (!/^\d+$/.test(deadlineRaw) || BigInt(deadlineRaw) <= 0n) {
-    return { ok: false, error: 'deadlineBlock 须为正整数区块高度' };
+  if (!/^\d+$/.test(deadlineRaw) || BigInt(deadlineRaw) <= 0n || BigInt(deadlineRaw) > UINT256_MAX) {
+    return { ok: false, error: 'deadlineBlock 须为正整数区块高度且不超过 uint256 上限' };
   }
   const router = input.router.trim();
   if (!isNonZeroEthAddress(router)) {
@@ -2163,8 +2200,8 @@ export function buildFlashLoopOwnerCalldataRequest(
       if (shares.toLowerCase() === 'max') {
         return { ok: true, body: { action, vaultAddress, assets: '0', shares: 'max' } };
       }
-      if (!/^\d+$/.test(shares) || BigInt(shares) <= 0n) {
-        return { ok: false, error: 'repayShares 须为正整数或 max' };
+      if (!/^\d+$/.test(shares) || BigInt(shares) <= 0n || BigInt(shares) > UINT256_MAX) {
+        return { ok: false, error: 'repayShares 须为不超过 uint256 上限的正整数或 max' };
       }
       return { ok: true, body: { action, vaultAddress, assets: '0', shares } };
     }
@@ -2188,11 +2225,14 @@ export function buildFlashLoopOwnerCalldataRequest(
     case 'setMarket': {
       if (!isNonZeroEthAddress(draft.marketLoanToken)) return { ok: false, error: 'marketParams.loanToken 须为有效非零地址' };
       if (!isNonZeroEthAddress(draft.marketCollateralToken)) return { ok: false, error: 'marketParams.collateralToken 须为有效非零地址' };
+      if (draft.marketLoanToken.trim().toLowerCase() === draft.marketCollateralToken.trim().toLowerCase()) {
+        return { ok: false, error: 'marketParams.loanToken 与 collateralToken 不能相同' };
+      }
       if (!isNonZeroEthAddress(draft.marketOracle)) return { ok: false, error: 'marketParams.oracle 须为有效非零地址' };
       if (!isNonZeroEthAddress(draft.marketIrm)) return { ok: false, error: 'marketParams.irm 须为有效非零地址' };
       const lltvRaw = draft.marketLltv.trim();
-      if (!/^\d+$/.test(lltvRaw) || BigInt(lltvRaw) <= 0n) {
-        return { ok: false, error: 'marketParams.lltv 须为 1e18 正整数（如 860000000000000000）' };
+      if (!/^\d+$/.test(lltvRaw) || BigInt(lltvRaw) <= 0n || BigInt(lltvRaw) >= 10n ** 18n) {
+        return { ok: false, error: 'marketParams.lltv 须为严格小于 1e18 的正整数（如 860000000000000000）' };
       }
       const nextLoanDecimals = draft.marketLoanToken.trim().toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase()
         ? APYX_DECIMALS.apxUsd
@@ -2243,8 +2283,8 @@ export function buildFlashLoopOwnerCalldataRequest(
       if (!isNonZeroEthAddress(draft.tokenAddress)) return { ok: false, error: '代币合约地址须为有效的非零以太坊地址' };
       if (!isNonZeroEthAddress(draft.to)) return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
       const raw = draft.amountRaw.trim();
-      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) {
-        return { ok: false, error: 'amountRaw 须为正整数最小单位（USDC 6 位 / apyUSD 18 位）' };
+      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n || BigInt(raw) > UINT256_MAX) {
+        return { ok: false, error: 'amountRaw 须为不超过 uint256 上限的正整数最小单位（USDC 6 位 / apyUSD 18 位）' };
       }
       return {
         ok: true,
@@ -2262,8 +2302,8 @@ export function buildFlashLoopOwnerCalldataRequest(
     case 'withdrawETH': {
       if (!isNonZeroEthAddress(draft.to)) return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
       const wei = draft.amountWei.trim();
-      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n) {
-        return { ok: false, error: 'amountWei 须为正整数 Wei' };
+      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n || BigInt(wei) > UINT256_MAX) {
+        return { ok: false, error: 'amountWei 须为不超过 uint256 上限的正整数 Wei' };
       }
       return { ok: true, body: { action, vaultAddress, to: draft.to.trim(), amountWei: wei } };
     }

@@ -4,6 +4,7 @@
 // 3) 单飞手动刷新（10s 冷却）与优雅停机中止；任一子源故障仅局部降级并保留可读中文错误。
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { anySignal } from '../any-signal.mjs';
+import { ContractError } from '../contracts.ts';
 import { advanceOracleBackfill, APYX_BACKFILL_SCAN_BUDGET } from './backfill.ts';
 import { untilAborted } from '../until-aborted.ts';
 import { createApyxAlertEngine, type ApyxAlertsView } from './alerts.ts';
@@ -94,6 +95,13 @@ export interface ApyxResetVaultPeakResult {
   snapshot: ApyxSnapshotView;
 }
 
+export interface ApyxResetSupplyBaselineResult {
+  previousSupply: number | null;
+  previousAt: number | null;
+  baselineSupply: number;
+  baselineAt: number;
+}
+
 export interface ApyxLoopContext {
   stopped(): boolean;
   pause(ms: number): Promise<void>;
@@ -105,6 +113,7 @@ export interface ApyxFeed {
   refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult>;
   pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView>;
   resetVaultShareRatePeak(): ApyxResetVaultPeakResult;
+  resetApxSupplyBaseline(): ApyxResetSupplyBaselineResult;
   alertsEnabled(): boolean;
   alertsView(): ApyxAlertsView;
   saveAlerts(body: unknown): ApyxAlertsView;
@@ -894,6 +903,35 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         peak: nextPeak,
         resetAt: t,
         snapshot: buildSnapshotView(t),
+      };
+    },
+
+    resetApxSupplyBaseline(): ApyxResetSupplyBaselineResult {
+      const t = now();
+      const effectiveIntervalMs = Math.max(currentPollIntervalMs(t), lastScheduledIntervalMs);
+      const staleAfterMs = Math.max(180_000, effectiveIntervalMs * 2 + 60_000);
+      const stale = rpcHealth.at === null || t - rpcHealth.at > staleAfterMs;
+      const rpcFresh = rpcHealth.ok && !stale;
+      const supply = lastOnchain?.apxTotalSupply ?? null;
+      if (!rpcFresh || supply === null || !Number.isFinite(supply) || supply <= 0) {
+        throw new ContractError(
+          409,
+          'rpc_stale',
+          '当前主网 RPC 快照异常、已过期或缺少有效 apxUSD 总供应量，请先刷新确认链上数据新鲜后再重置供应量基线',
+        );
+      }
+      const prev = apxSupplyHistory[0] ?? null;
+      const previousSupply = prev ? prev.supply : null;
+      const previousAt = prev ? prev.at : null;
+      apxSupplyHistory.length = 0;
+      apxSupplyHistory.push({ at: t, supply });
+      alerts.resetSupplyBaseline?.(supply, t);
+      log(`apyx: 人工重置 apxUSD 供应量基线（${previousSupply ?? 'null'} -> ${supply}）`);
+      return {
+        previousSupply,
+        previousAt,
+        baselineSupply: supply,
+        baselineAt: t,
       };
     },
 

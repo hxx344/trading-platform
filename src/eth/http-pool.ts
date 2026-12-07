@@ -84,6 +84,7 @@ export function createKeepAlivePool(options: KeepAlivePoolOptions = {}): KeepAli
   const pipelining = options.pipelining !== undefined ? Math.max(1, Math.trunc(options.pipelining)) : undefined;
 
   let activeDispatcher: KeepAliveDispatcherLike | null = null;
+  let poolClosePromise: Promise<void> | null = null;
   const AgentCtor = resolveUndiciAgentConstructor();
   if (AgentCtor) {
     try {
@@ -110,26 +111,31 @@ export function createKeepAlivePool(options: KeepAlivePoolOptions = {}): KeepAli
       const reqInit = { ...init, dispatcher: activeDispatcher } as RequestInit;
       return fetch(url, reqInit);
     },
-    async close(): Promise<void> {
+    close(): Promise<void> {
+      if (poolClosePromise) return poolClosePromise;
       const target = activeDispatcher;
       activeDispatcher = null;
-      if (!target) return;
-      try {
-        if (typeof target.destroy === 'function') {
-          await target.destroy();
-        } else if (typeof target.close === 'function') {
-          await target.close();
-        }
-      } catch {
+      if (!target) return Promise.resolve();
+      poolClosePromise = (async () => {
         try {
-          await target.close?.();
-        } catch { /* ignore */ }
-      }
+          if (typeof target.destroy === 'function') {
+            await target.destroy();
+          } else if (typeof target.close === 'function') {
+            await target.close();
+          }
+        } catch {
+          try {
+            await target.close?.();
+          } catch { /* ignore */ }
+        }
+      })();
+      return poolClosePromise;
     },
   };
 }
 
 let sharedPool: KeepAliveHttpPool | null = null;
+let closingPromise: Promise<void> | null = null;
 
 /** 获取共享的 60s Keep-Alive HTTP 连接池（懒初始化，零外部依赖）。 */
 export function getSharedKeepAlivePool(): KeepAliveHttpPool {
@@ -139,11 +145,25 @@ export function getSharedKeepAlivePool(): KeepAliveHttpPool {
   return sharedPool;
 }
 
-/** 优雅停机或测试清理时关闭并释放共享 Keep-Alive 连接池。 */
+/** 优雅停机或测试清理时关闭并释放共享 Keep-Alive 连接池；并发调用共用在途 closingPromise 确保 drain() 真正等待完成。 */
 export async function closeSharedKeepAlivePool(): Promise<void> {
   const target = sharedPool;
   sharedPool = null;
-  if (target) await target.close();
+  const prev = closingPromise;
+  if (!target) {
+    if (prev) await prev;
+    return;
+  }
+  const next = (async () => {
+    if (prev) await prev.catch(() => undefined);
+    await target.close();
+  })();
+  closingPromise = next;
+  try {
+    await next;
+  } finally {
+    if (closingPromise === next) closingPromise = null;
+  }
 }
 
 /** 带 60s Keep-Alive 复用连接的 fetch 封装；自定义测试 fetchImpl 原样透传。 */

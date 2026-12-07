@@ -316,6 +316,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         return res;
       },
       resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+      resetApxSupplyBaseline: () => feed.resetApxSupplyBaseline(),
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),
@@ -326,11 +327,18 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     },
     exec,
     flashLoop,
-    // fail-closed：任一执行库初始化失败时仍阻断 oil 停用与同账户 STRCUSDT L205 冲突
-    busy: () => [
-      ...(exec ? exec.busy() : (execError ? [execError] : [])),
-      ...(flashLoop ? flashLoop.busy() : (flashLoopError ? [flashLoopError] : [])),
-    ],
+    // fail-closed：任一执行库初始化失败或存在在途 L205 启动占号时仍阻断 oil 停用与同账户 STRCUSDT L205 冲突
+    busy: () => {
+      const reasons = [
+        ...(exec ? exec.busy() : (execError ? [execError] : [])),
+        ...(flashLoop ? flashLoop.busy() : (flashLoopError ? [flashLoopError] : [])),
+      ];
+      const coord = coordinator as ApyxL205Coordinator & { hasPendingActivation?: () => boolean };
+      if (typeof coord.hasPendingActivation === 'function' && coord.hasPendingActivation()) {
+        reasons.push('Apyx 执行引擎正在进行 L205 账户核对与启动');
+      }
+      return reasons;
+    },
     busySymbols: () => mergeSymbolSets(coordinator.busySymbols(), execBusySymbols(), flashLoopBusySymbols()),
     walletAddress: () => exec ? exec.walletAddress() : null,
     tradingAddress: () => exec ? exec.tradingAddress() : null,
@@ -360,6 +368,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         }
       } finally {
         close();
+        // closeSharedKeepAlivePool() 追踪在途 closingPromise，此处确保 drain() 真正等待共享连接池关闭完成
         await closeSharedKeepAlivePool().catch(() => undefined);
       }
     },

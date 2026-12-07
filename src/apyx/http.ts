@@ -7,7 +7,7 @@ import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-req
 import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
 import type { ApyxExecMode } from './exec-types.ts';
-import type { ApyxRefreshResult, ApyxResetVaultPeakResult } from './feed.ts';
+import type { ApyxRefreshResult, ApyxResetSupplyBaselineResult, ApyxResetVaultPeakResult } from './feed.ts';
 import type { ApyxFlashLoopEngine } from './flash-loop-engine.ts';
 import { validHistoryRange, type ApyxHistoryRange, type ApyxHistoryView, type ApyxSnapshotView } from './model.ts';
 
@@ -16,6 +16,7 @@ export interface ApyxViews {
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refresh(signal?: AbortSignal): Promise<ApyxRefreshResult>;
   resetVaultShareRatePeak?(): ApyxResetVaultPeakResult;
+  resetApxSupplyBaseline?(): ApyxResetSupplyBaselineResult;
   alertsView?(): ApyxAlertsView;
   saveAlerts?(body: unknown): ApyxAlertsView;
   testAlert?(): Promise<{ ok: true; robot: string; sentAt: number }>;
@@ -25,8 +26,8 @@ export interface ApyxViews {
   flashLoopError?: string | null;
 }
 
-type ApyxExecWithResets = ApyxExecEngine & {
-  resetSupplyBaseline?: () => Promise<{
+type ApyxExecWithResets = Omit<ApyxExecEngine, 'resetSupplyBaseline' | 'resetVaultRatePeak'> & {
+  resetSupplyBaseline?: (overrideSupply?: number | null) => Promise<{
     previousSupply: number | null;
     previousAt: number | null;
     baselineSupply: number | null;
@@ -40,10 +41,23 @@ type ApyxExecWithResets = ApyxExecEngine & {
   }>;
 };
 
-type ApyxFlashLoopWithResets = ApyxFlashLoopEngine & {
+type ApyxFlashLoopWithResets = Omit<ApyxFlashLoopEngine, 'resetVaultRatePeak' | 'resetSupplyBaseline'> & {
   resetVaultRatePeak?: (overridePeak?: number | null) =>
     | { previousPeak: number | null; peak: number | null }
     | Promise<{ previousPeak: number | null; peak: number | null }>;
+  resetSupplyBaseline?: (overrideSupply?: number | null) =>
+    | {
+        previousSupply: number | null;
+        previousAt?: number | null;
+        baselineSupply: number | null;
+        baselineAt?: number | null;
+      }
+    | Promise<{
+        previousSupply: number | null;
+        previousAt?: number | null;
+        baselineSupply: number | null;
+        baselineAt?: number | null;
+      }>;
 };
 
 const EXEC_BASE = '/api/apyx/exec';
@@ -212,7 +226,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           requireSession(request);
           if (!apyx) return missing();
           try {
-            await request.readJson();
+            exactKeys(await request.readJson(), []);
             return { status: 200, body: await apyx.refresh(request.signal) };
           } catch (error) {
             if (error instanceof ContractError) throw error;
@@ -233,16 +247,32 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           const feedRes = apyx.resetVaultShareRatePeak();
           const execCap = apyx.exec as ApyxExecWithResets | undefined;
           const flCap = apyx.flashLoop as ApyxFlashLoopWithResets | undefined;
-          const execRes = typeof execCap?.resetVaultRatePeak === 'function'
-            ? await execCap.resetVaultRatePeak(feedRes.peak)
+          const [execSettled, flSettled] = await Promise.allSettled([
+            Promise.resolve().then(() => (
+              typeof execCap?.resetVaultRatePeak === 'function'
+                ? execCap.resetVaultRatePeak(feedRes.peak)
+                : undefined
+            )),
+            Promise.resolve().then(() => (
+              typeof flCap?.resetVaultRatePeak === 'function'
+                ? flCap.resetVaultRatePeak(feedRes.peak)
+                : undefined
+            )),
+          ]);
+          const execRes = execSettled.status === 'fulfilled' ? execSettled.value : undefined;
+          const execError = execSettled.status === 'rejected'
+            ? (execSettled.reason instanceof Error ? execSettled.reason.message : String(execSettled.reason))
             : undefined;
-          const flashLoopRes = typeof flCap?.resetVaultRatePeak === 'function'
-            ? await flCap.resetVaultRatePeak(feedRes.peak)
+          const flashLoopRes = flSettled.status === 'fulfilled' ? flSettled.value : undefined;
+          const flashLoopError = flSettled.status === 'rejected'
+            ? (flSettled.reason instanceof Error ? flSettled.reason.message : String(flSettled.reason))
             : undefined;
           return ok({
             ...feedRes,
             ...(execRes ? { exec: { previousPeak: execRes.previousPeak, peak: execRes.peak } } : {}),
+            ...(execError ? { execError } : {}),
             ...(flashLoopRes ? { flashLoop: { previousPeak: flashLoopRes.previousPeak, peak: flashLoopRes.peak } } : {}),
+            ...(flashLoopError ? { flashLoopError } : {}),
           });
         },
       },
@@ -272,7 +302,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         async handle(request: ModuleRequest) {
           requireSession(request);
           if (!apyx?.testAlert) return missing();
-          await request.readJson();
+          exactKeys(await request.readJson(), []);
           return ok(await apyx.testAlert());
         },
       },
@@ -325,11 +355,48 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       }),
       execRoute('POST', `${EXEC_BASE}/reset-supply-baseline`, async (exec, request) => {
         exactKeys(await request.readJson(), []);
-        const cap = exec as ApyxExecWithResets;
-        if (typeof cap.resetSupplyBaseline !== 'function') {
+        const execCap = exec as ApyxExecWithResets;
+        if (typeof execCap.resetSupplyBaseline !== 'function') {
           return { status: 503, body: { code: 'exec_unavailable', message: '当前 Apyx CoW 执行引擎不支持重置供应量基线' } };
         }
-        return ok(await cap.resetSupplyBaseline());
+        // P1-14：先经 feed 强校验 rpcFresh 与 apxTotalSupply > 0（不新鲜直接抛 409 rpc_stale），同步重置 feed/alerts，再联动双执行引擎
+        const feedRes = apyx?.resetApxSupplyBaseline ? apyx.resetApxSupplyBaseline() : undefined;
+        const authoritativeSupply = feedRes?.baselineSupply;
+        const flCap = apyx?.flashLoop as ApyxFlashLoopWithResets | undefined;
+        const [execSettled, flSettled] = await Promise.allSettled([
+          Promise.resolve().then(() => (
+            authoritativeSupply !== undefined
+              ? execCap.resetSupplyBaseline!(authoritativeSupply)
+              : execCap.resetSupplyBaseline!()
+          )),
+          Promise.resolve().then(() => (
+            typeof flCap?.resetSupplyBaseline === 'function'
+              ? (authoritativeSupply !== undefined
+                ? flCap.resetSupplyBaseline(authoritativeSupply)
+                : flCap.resetSupplyBaseline())
+              : undefined
+          )),
+        ]);
+        if (execSettled.status === 'rejected') {
+          const reason = execSettled.reason;
+          if (reason instanceof ContractError) throw reason;
+          throw new ContractError(500, 'exec_reset_failed', `重置 CoW 供应量基线失败：${reason instanceof Error ? reason.message : String(reason)}`);
+        }
+        const execRes = execSettled.value;
+        const flashLoopRes = flSettled.status === 'fulfilled' ? flSettled.value : undefined;
+        const flashLoopError = flSettled.status === 'rejected'
+          ? (flSettled.reason instanceof Error ? flSettled.reason.message : String(flSettled.reason))
+          : undefined;
+        return ok({
+          previousSupply: execRes.previousSupply ?? feedRes?.previousSupply ?? null,
+          previousAt: execRes.previousAt ?? feedRes?.previousAt ?? null,
+          baselineSupply: feedRes?.baselineSupply ?? execRes.baselineSupply,
+          baselineAt: feedRes?.baselineAt ?? execRes.baselineAt,
+          state: execRes.state,
+          ...(feedRes ? { feed: feedRes } : {}),
+          ...(flashLoopRes !== undefined ? { flashLoop: flashLoopRes } : {}),
+          ...(flashLoopError ? { flashLoopError } : {}),
+        });
       }),
       execRoute('POST', `${EXEC_BASE}/emergency-cancel`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId'], ['expectedSessionId']);

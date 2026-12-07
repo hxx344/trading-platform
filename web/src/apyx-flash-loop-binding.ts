@@ -6,6 +6,8 @@ import {
   isNonZeroEthAddress,
   isValidBytes32Hex,
   isValidExpectedCodeHashInput,
+  isZeroEthAddress,
+  ZERO_ETH_ADDRESS,
   type FlashLoopVaultIntent,
 } from './apyx-flash-loop-form.ts';
 
@@ -151,6 +153,182 @@ export function flBindingMatchesWallet(
   return true;
 }
 
+/**
+ * 检验循环贷后端回报状态是否与本机 5 元组绑定存在任一关键项冲突（P1-18）。
+ * 只要存在冲突（含未配置、地址/指纹/市场/Owner/Operator 不符、!codeVerified、!marketMatches 或 stateReadUnauthorized），
+ * 即允许冷钱包一键切入纯本机应急恢复模式，绝不被不可信后端 DoS。
+ */
+export function flBackendConflictReason(
+  wallet: FlashLoopStateView['wallet'],
+  pin: FlashLoopVaultBinding | null,
+): string | null {
+  if (!pin) return null;
+  if (!wallet.configured) return '后端回报未配置循环贷金库';
+  const oc = wallet.onchain;
+  const vs = oc?.vaultState ?? null;
+  if (!sameFlAddress(pin.vaultAddress, wallet.vaultAddress) || (oc && !sameFlAddress(pin.vaultAddress, oc.vaultAddress))) {
+    return '后端回报的金库地址与本机绑定不一致';
+  }
+  if (!sameCodeHash(pin.expectedCodeHash, wallet.expectedCodeHash) || (oc && !sameCodeHash(pin.expectedCodeHash, oc.expectedCodeHash))) {
+    return '后端回报的代码指纹与本机绑定不一致';
+  }
+  if (!sameBytes32(pin.marketId, wallet.marketId) || (vs?.marketId && !sameBytes32(pin.marketId, vs.marketId))) {
+    return '后端回报的 Morpho Market ID 与本机绑定不一致';
+  }
+  if (!oc) return '后端未返回循环贷金库链上状态';
+  if (oc.stateReadUnauthorized) return '后端热钱包读取金库状态未授权（可能已被撤权或更换）';
+  if (!oc.codeVerified) return '后端回报金库合约代码指纹未通过核验';
+  if (!oc.marketMatches) return '后端回报金库 Morpho 市场参数与预期不一致';
+  if (oc.ownerSeparationOk === false) {
+    return '后端回报金库冷热分权核验失败（冷热分权冲突）';
+  }
+  const expectedOwner = vs?.owner ?? wallet.expectedOwner;
+  if (!sameFlAddress(pin.owner, expectedOwner)) return '后端回报的 Owner 与本机绑定冷钱包不一致';
+  const pendingOwner = typeof vs?.pendingOwner === 'string' && isNonZeroEthAddress(vs.pendingOwner) ? vs.pendingOwner : null;
+  if (
+    sameFlAddress(wallet.operatorAddress, pin.owner)
+    || sameFlAddress(wallet.operatorAddress, pin.vaultAddress)
+    || (pendingOwner && sameFlAddress(wallet.operatorAddress, pendingOwner))
+    || (vs?.operator && (
+      sameFlAddress(vs.operator, pin.owner)
+      || sameFlAddress(vs.operator, pin.vaultAddress)
+      || (pendingOwner && sameFlAddress(vs.operator, pendingOwner))
+    ))
+  ) {
+    return '后端回报的 Operator 与本机冷钱包 Owner、待接收 Owner 或金库地址重合（冷热分权冲突）';
+  }
+  if (pin.operator && !sameFlAddress(pin.operator, wallet.operatorAddress)) {
+    return '后端回报的 Operator 与本机绑定不一致';
+  }
+  return null;
+}
+
+/** 切入纯本机应急恢复模式时，将循环贷面板的钱包视图归一化为本机固定 5 元组并清空不可信的后端块高、报价、Morpho/Anchor 与 onchain（对齐 makeOfflineFlashState）。 */
+export function normalizeOfflineFlashState(
+  state: FlashLoopStateView,
+  pin: FlashLoopVaultBinding,
+  reason = '纯本机应急恢复模式（已忽略不可信后端金库状态）',
+): FlashLoopStateView {
+  return {
+    ...state,
+    lastBlockNumber: null,
+    lastTickAt: null,
+    latestQuote: null,
+    watcher: {
+      state: 'stopped',
+      wsConfigured: false,
+      wsConnected: false,
+      fallbackPolling: false,
+      lastBlockNumber: null,
+      lastBlockAt: null,
+      lastSource: null,
+      reconnectAttempts: 0,
+      lastError: null,
+    },
+    morpho: {
+      availableUsdc: null,
+      utilization: null,
+      borrowApy: null,
+      oraclePrice: null,
+      vaultRate: null,
+    },
+    anchor: {
+      cappedCr: null,
+      liveEstimatedCr: null,
+      effectiveAnchorCr: null,
+      offHours: false,
+      apxSpotPrice: null,
+      apySpotPrice: null,
+      discountPct: null,
+      apyNavDiscountPct: null,
+      realAnchorLtvCapBps: null,
+      projectedLtvPct: null,
+      oracleSkewDetected: false,
+    },
+    activePositions: [],
+    recentTxs: [],
+    unlocks: [],
+    wallet: {
+      ...state.wallet,
+      configured: true,
+      vaultAddress: pin.vaultAddress,
+      operatorAddress: pin.operator || null,
+      expectedOwner: pin.owner,
+      expectedCodeHash: pin.expectedCodeHash,
+      marketId: pin.marketId,
+      rpcHost: 'offline',
+      wsRpcHost: null,
+      flashbotsIdentityAddress: null,
+      onchain: null,
+      pendingFinalityTxCount: 0,
+      lastError: reason,
+    },
+  };
+}
+
+/**
+ * 构造循环贷冷热分权拒签地址清单：
+ * 只要已由独立节点核实 onchainOperator（有效以太坊地址，含零或非零地址），或处于应急恢复态、liveError 非空、存在后端冲突，
+ * 均严禁纳入不可信后端 wallet.operatorAddress（防后端伪造 Owner / pendingOwner 地址 DoS 冷钱包），
+ * 仅采信 extraReject、本机 pin.operator 与独立节点核实的 onchainOperator。
+ */
+export function buildFlashLoopRejectAddresses(input: {
+  wallet: FlashLoopStateView['wallet'];
+  pin: FlashLoopVaultBinding | null;
+  liveError: string | null;
+  offlineEmergency?: boolean;
+  onchainOperator?: string | null;
+  extraReject?: readonly (string | null | undefined)[];
+}): string[] {
+  const hasVerifiedOnchainOperator = typeof input.onchainOperator === 'string'
+    && (isNonZeroEthAddress(input.onchainOperator) || isZeroEthAddress(input.onchainOperator));
+  const backendUntrusted = Boolean(
+    input.offlineEmergency
+    || input.liveError !== null
+    || flBackendConflictReason(input.wallet, input.pin),
+  );
+  const includeBackendOperator = !hasVerifiedOnchainOperator && !backendUntrusted;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [
+    ...(input.extraReject ?? []),
+    ...(includeBackendOperator ? [input.wallet.operatorAddress] : []),
+    input.pin?.operator,
+    input.onchainOperator,
+  ]) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed || isZeroEthAddress(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** 比对独立节点实读 onchainPendingOwner 与后端回报 pendingOwner；若不一致则明确标出后端状态冲突。 */
+export function flPendingOwnerConflictReason(
+  wallet: FlashLoopStateView['wallet'],
+  onchainPendingOwner: string | null | undefined,
+): string | null {
+  if (typeof onchainPendingOwner !== 'string' || (!isNonZeroEthAddress(onchainPendingOwner) && !isZeroEthAddress(onchainPendingOwner))) {
+    return null;
+  }
+  const oc = wallet.onchain;
+  const vs = oc?.vaultState ?? null;
+  if (!wallet.configured || !oc || oc.stateReadUnauthorized || !vs) return null;
+  const normOnchain = isNonZeroEthAddress(onchainPendingOwner) ? onchainPendingOwner.trim().toLowerCase() : ZERO_ETH_ADDRESS;
+  const normBackend = typeof vs.pendingOwner === 'string' && isNonZeroEthAddress(vs.pendingOwner)
+    ? vs.pendingOwner.trim().toLowerCase()
+    : ZERO_ETH_ADDRESS;
+  if (normOnchain !== normBackend) {
+    const onchainLabel = normOnchain === ZERO_ETH_ADDRESS ? '无 (0x0)' : normOnchain;
+    const backendLabel = normBackend === ZERO_ETH_ADDRESS ? '无 (0x0)' : normBackend;
+    return `后端状态冲突：独立节点实读待接收 Owner（${onchainLabel}）与后端回报（${backendLabel}）不一致`;
+  }
+  return null;
+}
+
 export function flBoundFundingBlocker(
   wallet: FlashLoopStateView['wallet'],
   pin: FlashLoopVaultBinding | null,
@@ -199,14 +377,17 @@ export function flVaultIntentBlocker(
   pin: FlashLoopVaultBinding | null,
   body: FlashLoopVaultIntent,
   liveError: string | null,
-  options: { offlineEmergency?: boolean } = {},
+  options: { offlineEmergency?: boolean; hasIndependentProvider?: boolean } = {},
 ): string | null {
   const recovery = isFlashLoopRecoveryIntent(body);
-  // P2-7：后端宕机/轮询异常或用户开启离线应急自救模式时，路由器禁用、暂停、撤权、提资与 ownerDeLoop 仅依赖本机固定身份与独立节点验真，绝不被异常后端隐藏或 DoS。
+  // P2-7 / P1-18：后端宕机/轮询异常或用户开启纯本机应急恢复模式时，路由器禁用、暂停、撤权、提资与 ownerDeLoop 仅依赖本机固定身份与独立节点验真，绝不被异常或篡改后端隐藏或 DoS。
   if (recovery && (options.offlineEmergency || liveError !== null)) {
     if (!pin) return '请先在本机核对循环贷金库 5 元组身份后再进入应急自救';
     if (!sameFlAddress(pin.vaultAddress, body.vaultAddress)) return '目标地址与本机核对的循环贷金库不一致';
     return null;
+  }
+  if (options.offlineEmergency) {
+    return '当前处于纯本机应急恢复模式，仅开放暂停、禁用路由、逃生平仓、提资与所有权移交等恢复操作，严禁正向入金/启用路由/改参';
   }
   if (liveError) return '状态刷新失败，请重新读取循环贷金库状态';
   const oc = wallet.onchain;
@@ -226,6 +407,7 @@ export function flVaultIntentBlocker(
   if (body.action === 'acceptOwnership') {
     if (oc.stateReadUnauthorized) return null;
     if (!oc.marketMatches) return '金库链上 Morpho 市场参数与预期不一致';
+    if (options.hasIndependentProvider) return null;
     return vs?.pendingOwner && isNonZeroEthAddress(vs.pendingOwner) ? null : '当前没有已核实的待接收 Owner';
   }
   if (recovery) {

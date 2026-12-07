@@ -228,6 +228,7 @@ export function verifyVaultIntent(local: VaultOwnerCalldataReply, remote: unknow
 }
 
 export interface VerifiedWalletVaultState {
+  blockNumber?: number;
   onchainOwner: string;
   onchainPendingOwner: string;
   onchainOperator: string;
@@ -236,12 +237,20 @@ export interface VerifiedWalletVaultState {
   onchainGuard: SerializedVaultGuardConfig;
 }
 
+export interface VerifyWalletVaultOptions {
+  /** L054：交易确认后重读独立状态时指定最低规范块高，防止滞后节点返回确认前旧状态。 */
+  minBlockNumber?: number;
+  /** 强制读取并校核最新区块新鲜度（vaultHeadIsCurrent）并将全部链上读取锁在同一 hex 块高。 */
+  requireCurrentHead?: boolean;
+}
+
 /** 通过冷钱包节点独立核对合约代码指纹、自定义 EIP-712 域、CoW 币对与当前角色（带 from: pin.owner 满足隐私门禁）。 */
 export async function verifyWalletVault(
   provider: Eip1193Provider,
   pin: VaultBinding | null,
   intent: VaultIntent,
   pendingOwner: string | null,
+  options: VerifyWalletVaultOptions = {},
 ): Promise<VerifiedWalletVaultState> {
   if (!pin || !sameAddress(pin.vaultAddress, intent.vaultAddress)) {
     throw new Error('金库地址与本机记录不一致');
@@ -253,9 +262,13 @@ export async function verifyWalletVault(
   const approvalToken = intent.action === 'approveRelayer' && positive
     ? (intent.token === 'USDC' ? APYX_CONTRACTS.usdc : APYX_CONTRACTS.apxUsd)
     : null;
+  const minHeight = options.minBlockNumber !== undefined && Number.isSafeInteger(options.minBlockNumber) && options.minBlockNumber > 0
+    ? options.minBlockNumber
+    : 0;
+  const needLatestBlock = positive || minHeight > 0 || Boolean(options.requireCurrentHead);
   const [chain, latest] = await Promise.all([
     rpc('eth_chainId', []),
-    positive ? rpc('eth_getBlockByNumber', ['latest', false]) : null,
+    needLatestBlock ? rpc('eth_getBlockByNumber', ['latest', false]) : null,
   ]);
   if (normalizeChainIdHex(chain) !== '0x1') throw new Error('钱包节点须为以太坊主网');
   const head = latest as { number?: string; timestamp?: string } | null;
@@ -263,12 +276,15 @@ export async function verifyWalletVault(
   const height = parseQty(head?.number);
   const timestamp = parseQty(head?.timestamp) * 1000;
   const checkHead = () => {
-    if (positive && !vaultHeadIsCurrent(height, timestamp, Date.now(), 0)) {
+    if (minHeight > 0 && (!Number.isSafeInteger(height) || height < minHeight)) {
+      throw new Error(`钱包节点当前块高 #${Number.isFinite(height) ? height : '?'} 落后于交易确认区块 #${minHeight}，已丢弃旧状态`);
+    }
+    if (needLatestBlock && (!Number.isSafeInteger(height) || height <= 0 || !vaultHeadIsCurrent(height, timestamp, Date.now(), minHeight))) {
       throw new Error('钱包节点最新区块过旧或超前，无法确认当前主网金库状态');
     }
   };
   checkHead();
-  const block = positive ? head!.number! : 'latest';
+  const block = needLatestBlock ? `0x${height.toString(16)}` : 'latest';
   const [code, rawState, allowance] = await Promise.all([
     rpc('eth_getCode', [target, block]),
     rpc('eth_call', [{ from: pin.owner.toLowerCase(), to: target, data: stateData }, block]),
@@ -340,5 +356,13 @@ export async function verifyWalletVault(
       throw new Error('钱包节点读取的当前额度与已确认值不同，请刷新后重新预览');
     }
   }
-  return { onchainOwner, onchainPendingOwner, onchainOperator, onchainPaused, onchainEpoch, onchainGuard };
+  return {
+    ...(needLatestBlock && Number.isSafeInteger(height) && height > 0 ? { blockNumber: height } : {}),
+    onchainOwner,
+    onchainPendingOwner,
+    onchainOperator,
+    onchainPaused,
+    onchainEpoch,
+    onchainGuard,
+  };
 }

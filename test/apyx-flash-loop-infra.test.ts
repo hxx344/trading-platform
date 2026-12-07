@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AbiCoder, id as ethersId, Interface, Transaction, verifyMessage, Wallet } from 'ethers';
+import { ContractError } from '../src/contracts.ts';
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
 import { RpcError, RpcTransportError } from '../src/mev/rpc.ts';
 import { FailoverBroadcastError } from '../src/apyx/wallet.ts';
@@ -38,11 +39,13 @@ import {
   parseFlashLoopWalletRpc,
   parseFlashLoopWalletSetup,
   planFlashLoopOperatorTx,
+  planFlashLoopSelfCancelTx,
   readFlashLoopOnchainState,
   readFlashLoopWallet,
   removeFlashLoopWallet,
   resolveFlashLoopRpcUrls,
   signFlashLoopOperatorTx,
+  signFlashLoopSelfCancelTx,
   writeFlashLoopWallet,
 } from '../src/apyx/flash-loop-wallet.ts';
 import {
@@ -71,8 +74,10 @@ import {
   curveStableSwapGetD,
   curveStableSwapGetDy,
   curveStableSwapGetY,
+  estimateAccruedMorphoDebt,
   estimatePostTradeBorrowApyPct,
   maxBorrowForUtilizationBps,
+  planDeLeverageToTargetLtv,
   quoteLocalApyPath,
   solveOptimalFlashLoopSize,
   verifyQuotePostLtvAndDiscount,
@@ -82,6 +87,7 @@ import {
 import {
   CURVE_ROUTER_NG_ROUTER,
   PARASWAP_V62_ROUTER,
+  PENDLE_ALLOWED_SY_ADDRESSES,
   PENDLE_OFFICIAL_SWAP_ADDRESSES,
   PENDLE_V4_ROUTER,
   quoteBestFlashLoopRoute,
@@ -1923,7 +1929,7 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：红线 #3（保留 est
       emergency: true,
       params: {
         repayShares: MORPHO_LOOP_UINT256_MAX,
-        withdrawCollateral: MORPHO_LOOP_UINT256_MAX,
+        withdrawCollateral: 10_000n * 10n ** 18n,
         minLoanOut: 1_000_000_000n,
         router: FLASH_LOOP_CONTRACTS.curveRouterNg,
         routerData: '0xc872a3c511223344',
@@ -1933,6 +1939,29 @@ test('planFlashLoopOperatorTx / signFlashLoopOperatorTx：红线 #3（保留 est
     { maxGasGwei: 80, priorityFeeGwei: 5 },
   );
   assert.equal(emergDeLoop.kind, 'execute_de_loop');
+  // P2-C1：严禁向 executeDeLoop 传入 withdrawCollateral = uint256.max
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeExecRpc({ baseFeeHex: highGasHex }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      {
+        kind: 'execute_de_loop',
+        emergency: true,
+        params: {
+          repayShares: MORPHO_LOOP_UINT256_MAX,
+          withdrawCollateral: MORPHO_LOOP_UINT256_MAX,
+          minLoanOut: 1_000_000_000n,
+          router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+          routerData: '0xc872a3c511223344',
+          deadlineBlock: 26_572_099n,
+        },
+      },
+      { maxGasGwei: 80, priorityFeeGwei: 5 },
+    ),
+    /withdrawCollateral = uint256\.max/,
+  );
   assert.equal(signFlashLoopOperatorTx(emergDeLoop, TEST_OP_PK).tx.to, TEST_VAULT);
 
   // 3) 篡改 calldata 为 withdrawToken / 篡改 to / 篡改 value 全部被白名单硬锁拦截
@@ -3153,7 +3182,7 @@ test('P2 #2 (L084)：高 Gas 尖峰下紧急减杠杆放行并自动收缩 2x ba
 
   const deLoopParams = {
     repayShares: MORPHO_LOOP_UINT256_MAX,
-    withdrawCollateral: MORPHO_LOOP_UINT256_MAX,
+    withdrawCollateral: 10_000n * 10n ** 18n,
     minLoanOut: 1_000_000_000n,
     router: FLASH_LOOP_CONTRACTS.curveRouterNg,
     routerData: '0xc872a3c511223344' as const,
@@ -3696,4 +3725,614 @@ test('P2 #6：MEV-Share SSE 建连超时仅约束初始响应头，健康长连�
   } finally {
     idleStream.stop();
   }
+});
+
+// ============================================================================
+// 轨道 B 安全审计回归测试集（P0-5 / P1-C1 / P1-7 / P1-12 / P2-C1 / P2-1 / P2-2 / P2-5 / P2-6 / P2-7）
+// ============================================================================
+
+test('安全审计 [P1-C1 / P2-C1 / P2-7]：Morpho 单例 2x 余额上限（apyUSD/apxUSD）、未结利息估算与降杠杆二分收敛', () => {
+  const E18 = 10n ** 18n;
+
+  // 1) P1-C1：apyusd-apxusd 池 morphoAvailableLoan=1M, singletonBalance=1M -> 单笔闪电贷严格 <= 500k
+  const apyApxPool: CurveNgPoolState = {
+    amp: 5n,
+    fee: 4_000_000n,
+    offpegFeeMultiplier: 20_000_000_000n,
+    balances: [25_000_000n * E18, 8_000_000n * E18], // 深度充裕且存在显著折价（>5%）
+    rates: [145n * 10n ** 16n, E18], // vaultRate = 1.45
+  };
+  const optRes = solveOptimalFlashLoopSize({
+    marketKey: 'apyusd-apxusd',
+    pools: { apyApxPool, vaultRate18: 145n * 10n ** 16n },
+    effectiveAnchorCr: 1,
+    cappedCr: 1,
+    morphoOraclePrice: 145n * 10n ** 34n, // 1.45e36
+    targetSafeLtvBps: 7500,
+    vaultMaxLtvBps: 8000,
+    preferredEquityLoanRaw: 400_000n * E18,
+    maxEquityLoanRaw: 400_000n * E18,
+    vaultCurrentDebtLoanRaw: 0n,
+    vaultMaxTotalDebtLoanRaw: 2_000_000n * E18,
+    morphoAvailableLoanRaw: 1_000_000n * E18,
+    morphoTotalSupplyLoanRaw: 2_000_000n * E18,
+    morphoTotalBorrowLoanRaw: 1_000_000n * E18,
+    morphoLiquidityBufferPct: 90,
+    minMorphoAvailableLoanRaw: 10_000n * E18,
+    morphoSingletonLoanBalanceRaw: 1_000_000n * E18,
+    currentBorrowApyPct: 5,
+    targetExitCrRatioPct: 99,
+    minDiscountPct: 1,
+    maxDiscountPct: 40,
+    maxSlippageBps: 80,
+    gasCostUsd: 10,
+    loanTokenPriceUsd: 1,
+    hedgeEnabled: false,
+  });
+  assert.equal(optRes.ok, true, `solveOptimalFlashLoopSize 应通过: ${optRes.reason}`);
+  assert.ok(
+    optRes.flashAmountLoanRaw <= 500_000n * E18,
+    `P1-C1: apyusd-apxusd 池单笔闪电贷(${optRes.flashAmountLoanRaw}) 必须 <= singletonBalance/2 (${500_000n * E18})`,
+  );
+
+  // planFlashLoopSizing 同样受 morphoSingletonLoanBalanceRaw / 2n 硬钳制
+  const sizePlan = planFlashLoopSizing({
+    equityUsdc6: 400_000n * E18,
+    effectiveAnchorCr: 1,
+    cappedCr: 1,
+    vaultRate18: 145n * 10n ** 16n,
+    morphoOraclePrice24: 145n * 10n ** 34n,
+    spotApyPriceUsdc: 1.25,
+    targetSafeLtvBps: 7500,
+    vaultMaxLtvBps: 8000,
+    vaultCurrentDebtUsdc6: 0n,
+    vaultMaxTotalDebtUsdc6: 2_000_000n * E18,
+    morphoAvailableUsdc6: 1_000_000n * E18,
+    morphoLiquidityBufferPct: 90,
+    minMorphoAvailableUsdc6: 10_000n * E18,
+    morphoSingletonLoanBalanceRaw: 1_000_000n * E18,
+    loanDecimals: 18,
+  });
+  assert.equal(sizePlan.ok, true);
+  assert.ok(sizePlan.flashAmountUsdc6 <= 500_000n * E18);
+  assert.equal(sizePlan.cappedBy, 'morpho_singleton_balance');
+
+  // 单例余额为 1 wei -> floor(1 / 2) === 0 -> 拒绝
+  const zeroSingletonPlan = planFlashLoopSizing({
+    equityUsdc6: 1_000n * 1_000_000n,
+    effectiveAnchorCr: 1,
+    cappedCr: 1,
+    vaultRate18: 145n * 10n ** 16n,
+    morphoOraclePrice24: 145n * 10n ** 22n,
+    spotApyPriceUsdc: 1.25,
+    targetSafeLtvBps: 6500,
+    vaultMaxLtvBps: 6800,
+    vaultCurrentDebtUsdc6: 0n,
+    vaultMaxTotalDebtUsdc6: 100_000n * 1_000_000n,
+    morphoAvailableUsdc6: 50_000n * 1_000_000n,
+    morphoLiquidityBufferPct: 85,
+    minMorphoAvailableUsdc6: 1_000n * 1_000_000n,
+    morphoSingletonLoanBalanceRaw: 1n,
+    loanDecimals: 6,
+  });
+  assert.equal(zeroSingletonPlan.ok, false);
+  assert.equal(zeroSingletonPlan.cappedBy, 'morpho_singleton_balance');
+
+  // 2) P2-C1：未结应计利息估算（<= 60s 原值；> 60s 按 borrowRateView / borrowApy 向上估算）
+  const baseDebt = 100_000n * 1_000_000n;
+  const t0 = 1_800_000_000;
+  assert.equal(
+    estimateAccruedMorphoDebt({ debtRaw: baseDebt, lastUpdateSec: t0 - 60, nowSec: t0, borrowApyPct: 20 }),
+    baseDebt,
+    '距上次计息 <= 60s 时保持原债务值',
+  );
+  // 30 天未交互、50% APY -> 应显著高于原债务
+  const accruedByApy = estimateAccruedMorphoDebt({
+    debtRaw: baseDebt,
+    lastUpdateSec: t0 - 30 * 86_400,
+    nowSec: t0,
+    borrowApyPct: 50,
+  });
+  assert.ok(accruedByApy > baseDebt + 3_000n * 1_000_000n, `30天50%APY应计利息偏低: ${accruedByApy}`);
+  // 直接传每秒利率 WAD（~31.5% APR ≈ 1e10 wei/s）
+  const accruedByRate = estimateAccruedMorphoDebt({
+    debtRaw: baseDebt,
+    lastUpdateSec: t0 - 10 * 86_400,
+    nowSec: t0,
+    borrowRatePerSecondWad: 10_000_000_000n,
+  });
+  assert.ok(accruedByRate > baseDebt + 800n * 1_000_000n, `10天按borrowRateView估算应计利息应严格递增: ${accruedByRate}`);
+
+  // 3) P2-7：planDeLeverageToTargetLtv 在紧边界（targetLtvBps=999）也能精确二分收敛，绝不返回 postLtv > targetLtvBps
+  const dlPlan = planDeLeverageToTargetLtv({
+    collateralRaw: 10_000n * E18,
+    debtRaw: 1_500n * 1_000_000n,
+    borrowSharesRaw: 1_500n * 1_000_000n,
+    morphoOraclePrice: 1_450_000n * 10n ** 18n, // 1.45 USDC/apyUSD (24d)
+    cappedCr: 0.99,
+    projectionAnchorCr: 0.95,
+    targetLtvBps: 999, // offHoursSafeLtvPct=10% -> maxPostProjectedLtvBps=999
+    estimatedSellPrice1e8: 130_000_000n,
+    loanDecimals: 6,
+    maxSlippageBps: 80,
+  });
+  assert.equal(dlPlan.alreadySafe, false);
+  assert.ok(
+    dlPlan.closeAll || dlPlan.expectedPostProjectedLtvBps <= 999,
+    `P2-7: 非 closeAll 方案预期投影 LTV(${dlPlan.expectedPostProjectedLtvBps}) 必须严格 <= targetLtvBps(999)`,
+  );
+});
+
+test('安全审计 [P0-5 / P1-7 / P1-12 / P2-1]：动态费实时 eth_maxPriorityFeePerGas、自定义 RPC 不追默认池、header not found 故障转移与 0-ETH 自转取消白名单', async () => {
+  // 1) P1-7：配置自定义 RPC 时 resolveFlashLoopRpcUrls 绝不静默追加默认公共 RPC
+  const customOnly = resolveFlashLoopRpcUrls({ rpcUrl: 'https://my-private-rpc.example.com' });
+  assert.deepEqual(customOnly, ['https://my-private-rpc.example.com']);
+  const multiCustom = resolveFlashLoopRpcUrls(
+    { rpcUrl: 'https://rpc-a.example.com', rpcUrls: ['https://rpc-b.example.com'] },
+    ['https://rpc-c.example.com'],
+  );
+  assert.deepEqual(multiCustom, ['https://rpc-a.example.com', 'https://rpc-b.example.com', 'https://rpc-c.example.com']);
+
+  // 2) P2-1：createFailoverFlashLoopRpc.batch() 遇单项 header not found / unknown block / missing trie node 自动切备用节点
+  const batchVisits: string[] = [];
+  const failoverBatchRpc = createFailoverFlashLoopRpc({
+    urls: ['https://node-missing.example.com', 'https://node-ok.example.com'],
+    createClient: url => ({
+      async request() { return '0x1'; },
+      async batch(calls) {
+        batchVisits.push(new URL(url).hostname);
+        if (url.includes('node-missing')) {
+          return calls.map((_, i) => i === 1
+            ? { ok: false, error: new RpcError(-32000, 'header not found', 'eth_call') }
+            : { ok: true, result: '0x1' });
+        }
+        return calls.map(() => ({ ok: true, result: '0x1234' }));
+      },
+    }),
+  });
+  const batchOut = await failoverBatchRpc.batch([
+    { method: 'eth_chainId', params: [] },
+    { method: 'eth_call', params: [{ to: TEST_VAULT, data: '0x' }, '0x1957500'] },
+  ]);
+  assert.deepEqual(batchVisits, ['node-missing.example.com', 'node-ok.example.com']);
+  assert.equal(batchOut[1]?.ok, true);
+  assert.equal(failoverBatchRpc.activeEndpointLabel(), 'node-ok.example.com');
+
+  // 3) P0-5：planFlashLoopOperatorTx 在 emergency / close_calm 下均实际拉取实时 eth_maxPriorityFeePerGas
+  let tipQueries = 0;
+  const makeLiveTipRpc = (netTipGwei: bigint): RpcClient => ({
+    async request() { throw new Error('unused'); },
+    async batch(calls) {
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') return { ok: true, result: { number: '0x1957500', baseFeePerGas: '0x3b9aca00' } }; // 1 gwei
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x5' };
+        if (c.method === 'eth_getBalance') return { ok: true, result: '0x' + (10n * 10n ** 18n).toString(16) };
+        if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x186a0' };
+        if (c.method === 'eth_maxPriorityFeePerGas') {
+          tipQueries++;
+          return { ok: true, result: '0x' + (netTipGwei * 1_000_000_000n).toString(16) };
+        }
+        return { ok: false, error: new RpcError(-32601, 'unknown', c.method) };
+      });
+    },
+  });
+  const emPlan = await planFlashLoopOperatorTx(
+    makeLiveTipRpc(18n), // 18 gwei network tip -> emergency = 36 gwei
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'emergency_pause' },
+    {
+      maxGasGwei: 80,
+      urgentGas: true,
+      priorityFeeGwei: 2,
+      dynamicFee: { urgency: 'emergency', dynamicEnabled: true, staticPriorityFeeWei: 2_000_000_000n, ethPriceUsd: 2_500 },
+    },
+  );
+  assert.equal(tipQueries, 1, 'emergency 动态费必须拉取实时 eth_maxPriorityFeePerGas');
+  assert.equal(BigInt(emPlan.maxPriorityFeePerGas), 36_000_000_000n, 'emergency 优先费应为实时网络小费 2x = 36 gwei');
+
+  // 4) P1-12：planFlashLoopSelfCancelTx & signFlashLoopSelfCancelTx 仅允许 0-ETH 自转取消且校验 +25% 提价与白名单
+  const cancelPlan = await planFlashLoopSelfCancelTx(makeLiveTipRpc(10n), TEST_OP_ADDR, {
+    nonce: 5,
+    maxGasGwei: 80,
+    minPriorityFeeWei: 25_000_000_000n, // 25 gwei
+    minMaxFeePerGasWei: 40_000_000_000n, // 40 gwei
+  });
+  assert.equal(cancelPlan.tx.to?.toLowerCase(), TEST_OP_ADDR.toLowerCase());
+  assert.equal(cancelPlan.tx.value, 0n);
+  assert.equal(cancelPlan.tx.data, '0x');
+  assert.equal(cancelPlan.tx.gasLimit, 21_000n);
+  assert.equal(BigInt(cancelPlan.maxPriorityFeePerGas), 25_000_000_000n);
+  assert.equal(BigInt(cancelPlan.maxFeePerGas), 40_000_000_000n);
+  const signedCancel = signFlashLoopSelfCancelTx(cancelPlan, TEST_OP_PK);
+  const parsedCancel = Transaction.from(signedCancel.raw);
+  assert.equal(parsedCancel.to?.toLowerCase(), TEST_OP_ADDR.toLowerCase());
+  assert.equal(parsedCancel.value, 0n);
+  assert.equal(parsedCancel.data, '0x');
+  // 篡改目标地址或 value 必须被白名单拦截
+  assert.throws(
+    () => signFlashLoopSelfCancelTx({ ...cancelPlan, tx: { ...cancelPlan.tx, to: TEST_VAULT } }, TEST_OP_PK),
+    /必须严格等于 Operator 自身/,
+  );
+  assert.throws(
+    () => signFlashLoopSelfCancelTx({ ...cancelPlan, tx: { ...cancelPlan.tx, value: 1n } }, TEST_OP_PK),
+    /value 必须为 0/,
+  );
+});
+
+test('安全审计 [P2-2 / P2-5 / P2-6]：Watcher 同块补全 hash、MEV-Share 缺 result 与 4xx 不确定错误过滤、Pendle V4 与 CurveV2 路由校验', async () => {
+  // 1) P2-2：心跳先推同高度无 hash，随后 newHeads 推同高度带 hash -> 必须补全 lastHead/lastBlockHash、刷新 lastBlockReceivedAt 并停 HTTP 兜底
+  FakeWebSocket.instances = [];
+  const emitted: Array<{ n: number; hash: string | null; source: string }> = [];
+  const watcher = createBlockHeadWatcher({
+    wsUrl: 'wss://eth-ws.example.com/ws',
+    httpPollFallbackMs: 50,
+    reconnectBackoffMs: [60],
+    heartbeatMs: 100,
+    staleWsMs: 600,
+    staleHeadMs: 500,
+    WebSocketImpl: FakeWebSocket,
+    readLatestBlock: async () => 3000,
+    onNewBlock: (n, _at, source, head) => { emitted.push({ n, hash: head?.hash ?? null, source }); },
+  });
+  try {
+    watcher.start();
+    const ws = FakeWebSocket.instances[0]!;
+    // 先模拟 WS 建连前短暂失连激活 HTTP 兜底，让 HTTP 兜底先回报块 3000（无 hash）
+    ws.emitClose(1006);
+    await sleep(30);
+    assert.equal(watcher.getStatus().lastBlockNumber, 3000);
+    assert.equal(watcher.getStatus().lastHead?.hash ?? null, null);
+    assert.equal(watcher.getStatus().fallbackPolling, true, 'WS 断连期间应处于 HTTP 兜底轮询态');
+    // 等待重连出 ws2 并建连订阅
+    await sleep(80);
+    const ws2 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+    assert.notEqual(ws2, ws);
+    ws2.emitOpen();
+    const sub = JSON.parse(ws2.sent[0]!) as { id: number };
+    ws2.emitMessage({ jsonrpc: '2.0', id: sub.id, result: '0xsub_p22' });
+    // 同高度 newHeads 到达带完整 hash -> 必须补全 lastHead/lastBlockHash、刷新 lastBlockReceivedAt 并停止 HTTP 兜底！
+    const blockHash3000 = '0x' + 'aa'.repeat(32);
+    ws2.emitMessage({
+      jsonrpc: '2.0',
+      method: 'eth_subscription',
+      params: { subscription: '0xsub_p22', result: { number: '0xbb8', hash: blockHash3000, timestamp: '0x67000000', baseFeePerGas: '0x3b9aca00' } },
+    });
+    assert.equal(watcher.getStatus().lastHead?.hash, blockHash3000, '同高度 newHeads 必须补全 lastHead.hash');
+    assert.equal(watcher.getStatus().fallbackPolling, false, '同高度 newHeads 补全后必须停掉 HTTP 兜底');
+    assert.ok(watcher.getStatus().lastBlockReceivedAt !== null, '同高度 newHeads 补全后必须刷新 lastBlockReceivedAt');
+    // 后续同高度无 hash 心跳绝不得清空已补全的 lastBlockHash
+    await sleep(130);
+    const ping = ws2.sent.map(s => JSON.parse(s) as { id: number; method: string }).find(m => m.method === 'eth_blockNumber');
+    assert.ok(ping, '心跳期间应发送 eth_blockNumber');
+    ws2.emitMessage({ jsonrpc: '2.0', id: ping.id, result: '0xbb8' });
+    assert.equal(watcher.getStatus().lastHead?.hash, blockHash3000, '心跳无 hash 绝不得清空已有 lastBlockHash');
+  } finally {
+    watcher.stop();
+  }
+
+  // 2) P2-5：MEV-Share 缺 result 判 unknown；HTTP 4xx 不确定错误判 unknown；确定性 4xx 仍判 rejected
+  const targetHash = ('0x' + 'ef'.repeat(32)) as `0x${string}`;
+  const resMissingResult = await submitMevShareBackrunBundle({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    backrunTxHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    identityPrivateKey: TEST_IDENTITY_PK,
+    fetchImpl: async () => jsonResponse({ jsonrpc: '2.0', id: 1 }),
+  });
+  assert.equal(resMissingResult.ok, false);
+  assert.equal(resMissingResult.disposition, 'unknown', '缺少 body.result 必须保守判 unknown');
+
+  const res400AlreadyKnown = await submitMevShareBackrunBundle({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    backrunTxHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    identityPrivateKey: TEST_IDENTITY_PK,
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'already known in pool' } }), { status: 400 }),
+  });
+  assert.equal(res400AlreadyKnown.ok, false);
+  assert.equal(res400AlreadyKnown.disposition, 'unknown', 'HTTP 400 already known 必须保守判 unknown');
+
+  const res400Det = await submitMevShareBackrunBundle({
+    targetTxHash: targetHash,
+    backrunRawTx: SAMPLE_RAW_TX,
+    backrunTxHash: SAMPLE_TX_HASH,
+    targetBlockNumber: 26_572_200,
+    identityPrivateKey: TEST_IDENTITY_PK,
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'invalid bundle signature' } }), { status: 400 }),
+  });
+  assert.equal(res400Det.ok, false);
+  assert.equal(res400Det.disposition, 'rejected', 'HTTP 400 确定性语法/签错仍判 rejected');
+
+  // 3) P2-6：Pendle V4 tokenMintSy / tokenRedeemSy / sy 白名单 & ParaSwap CurveV2 池/参数校核
+  const zeroAddr = '0x0000000000000000000000000000000000000000';
+  const badToken = '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
+  const amtIn = 100n * 10n ** 18n;
+  const minOut = 120n * 1_000_000n;
+
+  // Pendle: 非预期 tokenMintSy 必须拒绝
+  const badMintSy = PENDLE_TEST_IFACE.encodeFunctionData('swapTokenToToken', [
+    TEST_VAULT,
+    minOut,
+    [APYX_CONTRACTS.apyUsd, amtIn, badToken, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+    [APYX_CONTRACTS.usdc, minOut, APYX_CONTRACTS.usdc, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+  ]).toLowerCase();
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'pendle',
+      routerData: badMintSy,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.usdc,
+      amountInRaw: amtIn,
+      minOutRaw: minOut,
+    }),
+    /tokenMintSy/,
+  );
+
+  // Pendle: tokenRedeemSy 高位非零脏字节必须被拒绝
+  const okSwapToken = PENDLE_TEST_IFACE.encodeFunctionData('swapTokenToToken', [
+    TEST_VAULT,
+    minOut,
+    [APYX_CONTRACTS.apyUsd, amtIn, APYX_CONTRACTS.apyUsd, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+    [APYX_CONTRACTS.usdc, minOut, APYX_CONTRACTS.usdc, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+  ]).toLowerCase();
+  const dirtyRedeemSy = okSwapToken.replace(
+    '000000000000000000000000' + APYX_CONTRACTS.usdc.slice(2).toLowerCase(),
+    '000000000000000000000001' + APYX_CONTRACTS.usdc.slice(2).toLowerCase(),
+  );
+  // 确保替换了 tokenRedeemSy（第二次出现，或者直接污染最后一个 usdc 槽位）
+  const lastIdx = okSwapToken.lastIndexOf('000000000000000000000000' + APYX_CONTRACTS.usdc.slice(2).toLowerCase());
+  assert.ok(lastIdx > 0 && dirtyRedeemSy !== okSwapToken);
+  const dirtyRedeemExact = okSwapToken.slice(0, lastIdx) + '000000000000000000000001' + APYX_CONTRACTS.usdc.slice(2).toLowerCase() + okSwapToken.slice(lastIdx + 64);
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'pendle',
+      routerData: dirtyRedeemExact,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.usdc,
+      amountInRaw: amtIn,
+      minOutRaw: minOut,
+    }),
+    /地址无效|高位|脏|address|非规范/i,
+  );
+
+  // Pendle swapTokenToTokenViaSy：未知 SY 不在白名单 -> hopVerified=false；白名单 SY (apyUsd) -> hopVerified=true
+  assert.ok(PENDLE_ALLOWED_SY_ADDRESSES.has(APYX_CONTRACTS.apyUsd.toLowerCase()));
+  const unknownSyData = PENDLE_TEST_IFACE.encodeFunctionData('swapTokenToTokenViaSy', [
+    TEST_VAULT,
+    badToken,
+    [APYX_CONTRACTS.apyUsd, amtIn, APYX_CONTRACTS.apyUsd, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+    [APYX_CONTRACTS.usdc, minOut, APYX_CONTRACTS.usdc, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+  ]).toLowerCase();
+  const unknownSyVer = verifyFlashLoopRouterCalldata({
+    routerMode: 'pendle',
+    routerData: unknownSyData,
+    vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountInRaw: amtIn,
+    minOutRaw: minOut,
+  });
+  assert.equal(unknownSyVer.hopVerified, false, '非白名单 SY 绝不得置 hopVerified=true');
+  assert.equal(unknownSyVer.partnerFeeZero, false);
+
+  // ParaSwap CurveV2：白名单池 + 合法 i/j + curveData=0 放行；未知池或非法 curveData 或错方向拒绝
+  const curveV2Ok = PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [0n, 0n, 1n, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, amtIn, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), TEST_VAULT],
+    0n,
+    '0x',
+  ]).toLowerCase();
+  const cv2Ver = verifyFlashLoopRouterCalldata({
+    routerMode: 'paraswap',
+    routerData: curveV2Ok,
+    vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.apxUsd,
+    amountInRaw: amtIn,
+    minOutRaw: 135n * 10n ** 18n,
+  });
+  assert.equal(cv2Ver.hopVerified, true);
+  assert.deepEqual(cv2Ver.verifiedPools, [APYX_CONTRACTS.curveApyApx.toLowerCase()]);
+
+  const curveV2BadPool = PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [0n, 0n, 1n, badToken, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, amtIn, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), TEST_VAULT],
+    0n,
+    '0x',
+  ]).toLowerCase();
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'paraswap',
+      routerData: curveV2BadPool,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.apxUsd,
+      amountInRaw: amtIn,
+      minOutRaw: 135n * 10n ** 18n,
+    }),
+    /不在 Apyx 白名单池清单/,
+  );
+
+  const curveV2BadData = PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [2n, 0n, 1n, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, amtIn, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), TEST_VAULT],
+    0n,
+    '0x',
+  ]).toLowerCase();
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'paraswap',
+      routerData: curveV2BadData,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.apxUsd,
+      amountInRaw: amtIn,
+      minOutRaw: 135n * 10n ** 18n,
+    }),
+    /curveData/,
+  );
+
+  const curveV2BadDir = PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [0n, 1n, 0n, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, amtIn, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), TEST_VAULT],
+    0n,
+    '0x',
+  ]).toLowerCase();
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'paraswap',
+      routerData: curveV2BadDir,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.apxUsd,
+      amountInRaw: amtIn,
+      minOutRaw: 135n * 10n ** 18n,
+    }),
+    /币种索引/,
+  );
+});
+
+test('R3 审查回归 [P1-3]：planFlashLoopOperatorTx 与 planFlashLoopSelfCancelTx 严禁静默截断 minMaxFeePerGasWei/minPriorityFeeWei 签发欠价 RBF', async () => {
+  const makeRbfRpc = (opts: {
+    baseFeeGwei?: bigint;
+    tipGwei?: bigint;
+    ethWei?: bigint;
+    estGas?: bigint;
+  } = {}): RpcClient => {
+    const baseFeeWei = (opts.baseFeeGwei ?? 10n) * 1_000_000_000n;
+    const tipWei = (opts.tipGwei ?? 5n) * 1_000_000_000n;
+    const ethWei = opts.ethWei ?? 10n * 10n ** 18n;
+    const estGas = opts.estGas ?? 100_000n;
+    return {
+      async request() { throw new Error('unused'); },
+      async batch(calls) {
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+          if (c.method === 'eth_getBlockByNumber') {
+            return { ok: true, result: { number: '0x1957500', baseFeePerGas: '0x' + baseFeeWei.toString(16) } };
+          }
+          if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x5' };
+          if (c.method === 'eth_getBalance') return { ok: true, result: '0x' + ethWei.toString(16) };
+          if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+          if (c.method === 'eth_estimateGas') return { ok: true, result: '0x' + estGas.toString(16) };
+          if (c.method === 'eth_maxPriorityFeePerGas') return { ok: true, result: '0x' + tipWei.toString(16) };
+          return { ok: false, error: new RpcError(-32601, 'unknown', c.method) };
+        });
+      },
+    };
+  };
+  const isGasTooHigh409 = (err: unknown): boolean =>
+    err instanceof ContractError && err.status === 409 && err.code === 'gas_too_high';
+
+  // 1) planFlashLoopOperatorTx: maxGasWeiCap 钳制低于 minMaxFeePerGasWei -> 必须拒签 409 gas_too_high
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'emergency_pause' },
+      {
+        maxGasGwei: 80,
+        emergencyMaxGasGwei: 100,
+        minPriorityFeeWei: 20_000_000_000n,
+        minMaxFeePerGasWei: 120_000_000_000n, // baseFee+tip=30 <= 100 cap, 但 100 < 120 替换门槛
+      },
+    ),
+    isGasTooHigh409,
+    'maxGasWeiCap 钳制后低于 minMaxFeePerGasWei 必须拒签 409 gas_too_high',
+  );
+
+  // 2) planFlashLoopOperatorTx: isRiskReducing 的 capByFee 钳制低于 minMaxFeePerGasWei -> 必须拒签 409 gas_too_high
+  // estGas=100_000 -> gasLimit=125_000; capByFee = 80 gwei (>= minRequiredMaxFee=30 gwei, 但 < minMaxFeePerGasWei=100 gwei)
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n, estGas: 100_000n }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'emergency_pause' },
+      {
+        emergencyMaxGasGwei: 500,
+        emergencyMaxFeeWei: 125_000n * 80_000_000_000n,
+        minPriorityFeeWei: 20_000_000_000n,
+        minMaxFeePerGasWei: 100_000_000_000n,
+      },
+    ),
+    isGasTooHigh409,
+    'capByFee 钳制后低于 minMaxFeePerGasWei 必须拒签 409 gas_too_high',
+  );
+
+  // 3) planFlashLoopOperatorTx: isRiskReducing 的 capByBalance 钳制低于 minMaxFeePerGasWei -> 必须拒签 409 gas_too_high
+  // gasLimit=125_000; ethWei 仅够 70 gwei (>= minRequiredMaxFee=30 gwei, 但 < minMaxFeePerGasWei=100 gwei)
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n, estGas: 100_000n, ethWei: 125_000n * 70_000_000_000n }),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'emergency_pause' },
+      {
+        emergencyMaxGasGwei: 500,
+        minPriorityFeeWei: 20_000_000_000n,
+        minMaxFeePerGasWei: 100_000_000_000n,
+      },
+    ),
+    isGasTooHigh409,
+    'capByBalance 钳制后低于 minMaxFeePerGasWei 必须拒签 409 gas_too_high',
+  );
+
+  // 4) planFlashLoopOperatorTx: 门槛满足上限时正常放行且不低于门槛
+  const okOpPlan = await planFlashLoopOperatorTx(
+    makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n }),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'emergency_pause' },
+    {
+      emergencyMaxGasGwei: 200,
+      minPriorityFeeWei: 20_000_000_000n,
+      minMaxFeePerGasWei: 120_000_000_000n,
+    },
+  );
+  assert.ok(BigInt(okOpPlan.maxPriorityFeePerGas) >= 20_000_000_000n);
+  assert.ok(BigInt(okOpPlan.maxFeePerGas) >= 120_000_000_000n);
+
+  // 5) planFlashLoopSelfCancelTx: maxGasWeiCap（显式与默认 1500 gwei）钳制低于 minMaxFeePerGasWei -> 必须拒签 409 gas_too_high
+  await assert.rejects(
+    () => planFlashLoopSelfCancelTx(makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n }), TEST_OP_ADDR, {
+      nonce: 5,
+      maxGasGwei: 80,
+      emergencyMaxGasGwei: 100,
+      minPriorityFeeWei: 20_000_000_000n,
+      minMaxFeePerGasWei: 120_000_000_000n,
+    }),
+    isGasTooHigh409,
+    'self-cancel 受显式 emergencyMaxGasGwei 钳制低于 minMaxFeePerGasWei 必须拒签 409 gas_too_high',
+  );
+  await assert.rejects(
+    () => planFlashLoopSelfCancelTx(makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n }), TEST_OP_ADDR, {
+      nonce: 5,
+      maxGasGwei: 80,
+      minPriorityFeeWei: 20_000_000_000n,
+      minMaxFeePerGasWei: 1_600_000_000_000n, // 1600 gwei > 默认 1500 gwei 急停上限
+    }),
+    isGasTooHigh409,
+    'self-cancel 受默认 1500 gwei 上限钳制低于 minMaxFeePerGasWei 必须拒签 409 gas_too_high',
+  );
+  await assert.rejects(
+    () => planFlashLoopSelfCancelTx(makeRbfRpc({ baseFeeGwei: 10n, tipGwei: 5n }), TEST_OP_ADDR, {
+      nonce: 5,
+      maxGasGwei: 80,
+      emergencyMaxGasGwei: 100,
+      minPriorityFeeWei: 120_000_000_000n,
+      minMaxFeePerGasWei: 130_000_000_000n,
+    }),
+    isGasTooHigh409,
+    'self-cancel minPriorityFeeWei 超上限必须拒签 409 gas_too_high',
+  );
 });

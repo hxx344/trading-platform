@@ -1920,3 +1920,359 @@ test('飞书卡片样式与同轮跨步骤合并：砸盘 + Morpho 偏离单卡�
   assert.match(JSON.stringify(bigCards[0]), /另有 \d+ 项未展开，请在 Apyx 页面查看。/);
   assert.equal(bigEngine.view().history.length, 72);
 });
+
+test('P1-14 + P3-1：POST /api/apyx/exec/reset-supply-baseline 四方联动与 rpc_stale 409、空体 exactKeys 与双引擎隔离', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-supply-reset-'));
+  let clock = 1_776_000_000_000;
+  let supply = 70_000_000;
+  let rpcFail = false;
+
+  const feed = createApyxFeed({
+    dir,
+    now: () => clock,
+    log: () => {},
+    enableBackfill: false,
+    alertRobotName: '行情告警机器人',
+    alertNotify: () => true,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        if (rpcFail) throw new Error('RPC unavailable');
+        return {
+          endpointLabel: 'mock',
+          blockNumber: 24_910_001,
+          blockTimestamp: clock,
+          apxTotalSupply: supply,
+          apyTotalSupply: 40_000_000,
+          apyTotalAssetsInApx: 59_200_000,
+          apyVaultRate: 1.48,
+          stakedSharePct: 84,
+          cappedCr: 0.96,
+          cappedCrRoundId: '10',
+          cappedCrUpdatedAt: clock - 60_000,
+          strcOracleUsd: 95,
+          strcOracleUpdatedAt: clock - 60_000,
+          flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1 },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.96, spotSellPrice: 0.96, spotMidPrice: 0.96, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.48, spotSellPrice: 1.48, spotMidPrice: 1.48, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'ok' }; } },
+  });
+
+  // 启用告警并在首轮 70M -> 次轮 80M（+14.3% >= 10%）触发 apx_supply_spike 解除武装
+  feed.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, apxSupplySpikePct: 10 } });
+  await feed.pollOnce();
+  clock += 30_000;
+  supply = 80_000_000;
+  await feed.pollOnce();
+  assert.ok(feed.alertsView().history.some(h => h.kind === 'apx_supply_spike'));
+
+  const execSupplyArgs: Array<number | null | undefined> = [];
+  const flSupplyArgs: Array<number | null | undefined> = [];
+  let failFlSupply = false;
+  let failExecPeak = false;
+  let flPeakCalls = 0;
+
+  const mockExec = {
+    async resetSupplyBaseline(overrideSupply?: number | null) {
+      execSupplyArgs.push(overrideSupply);
+      return {
+        previousSupply: 70_000_000,
+        previousAt: clock - 30_000,
+        baselineSupply: overrideSupply ?? supply,
+        baselineAt: clock,
+        state: { status: 'halted' },
+      };
+    },
+    async resetVaultRatePeak(overridePeak?: number | null) {
+      if (failExecPeak) throw new Error('exec peak boom');
+      return { previousPeak: 1.9, peak: overridePeak ?? null, state: { status: 'halted' } };
+    },
+  };
+  const mockFlashLoop = {
+    resetSupplyBaseline(overrideSupply?: number | null) {
+      flSupplyArgs.push(overrideSupply);
+      if (failFlSupply) throw new Error('flashLoop supply boom');
+      return { previousSupply: 70_000_000, baselineSupply: overrideSupply ?? supply, baselineAt: clock };
+    },
+    resetVaultRatePeak(overridePeak?: number | null) {
+      flPeakCalls++;
+      return { previousPeak: 1.9, peak: overridePeak ?? null };
+    },
+  };
+
+  const harness = createHarness();
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'apyx-p1-14-token',
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view: opts => feed.view(opts),
+      history: r => feed.history(r),
+      refresh: s => feed.refreshNow(s),
+      resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+      resetApxSupplyBaseline: () => feed.resetApxSupplyBaseline(),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+      exec: mockExec as never,
+      flashLoop: mockFlashLoop as never,
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const login = await fetch(`${base}/login?token=apyx-p1-14-token`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+  const postHeaders = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+
+  // P3-1：空体 POST 端点严格拒绝多余字段
+  assert.equal((await fetch(`${base}/api/apyx/refresh`, { method: 'POST', headers: postHeaders, body: JSON.stringify({ extra: 1 }) })).status, 400);
+  assert.equal((await fetch(`${base}/api/apyx/alerts/test`, { method: 'POST', headers: postHeaders, body: JSON.stringify({ extra: 1 }) })).status, 400);
+
+  // P3-1：reset-vault-rate-peak 用 Promise.allSettled 隔离，exec 抛错时 flashLoop 仍完成重置
+  failExecPeak = true;
+  const rPeakIso = await fetch(`${base}/api/apyx/reset-vault-rate-peak`, { method: 'POST', headers: postHeaders, body: '{}' });
+  assert.equal(rPeakIso.status, 200);
+  const peakIsoBody = await rPeakIso.json() as { execError?: string; flashLoop?: { peak: number | null } };
+  assert.match(peakIsoBody.execError ?? '', /exec peak boom/);
+  assert.equal(peakIsoBody.flashLoop?.peak, 1.48);
+  assert.equal(flPeakCalls, 1);
+
+  // P1-14 (1)：新鲜 RPC 时四方联动重置 feed + alerts + exec + flashLoop
+  const rOk = await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: postHeaders, body: '{}' });
+  assert.equal(rOk.status, 200);
+  const okBody = await rOk.json() as {
+    previousSupply: number | null;
+    baselineSupply: number | null;
+    baselineAt: number | null;
+    state?: { status: string };
+    flashLoop?: { baselineSupply: number | null };
+  };
+  assert.equal(okBody.previousSupply, 70_000_000);
+  assert.equal(okBody.baselineSupply, 80_000_000);
+  assert.equal(okBody.baselineAt, clock);
+  assert.equal(okBody.state?.status, 'halted');
+  assert.equal(okBody.flashLoop?.baselineSupply, 80_000_000);
+  assert.deepEqual(execSupplyArgs, [80_000_000]);
+  assert.deepEqual(flSupplyArgs, [80_000_000]);
+  assert.equal(feed.view({ touch: false }).protocol.apxSupplyBaseline, 80_000_000);
+  assert.equal(feed.view({ touch: false }).protocol.apxSupplyChangePct, 0);
+
+  // 验证 SQLite 中 meta:apx_supply_baseline 已更新且 apx_supply_spike 已重武装
+  const checkDb = new DatabaseSync(join(dir, APYX_DB_FILE));
+  try {
+    const baseRow = checkDb.prepare("SELECT meta FROM apyx_alert_state WHERE rule_key = 'meta:apx_supply_baseline'").get() as { meta: string };
+    assert.equal((JSON.parse(baseRow.meta) as { supply: number }).supply, 80_000_000);
+    const ruleRow = checkDb.prepare("SELECT armed FROM apyx_alert_state WHERE rule_key = 'apx_supply_spike'").get() as { armed: number };
+    assert.equal(ruleRow.armed, 1);
+  } finally {
+    checkDb.close();
+  }
+
+  // P1-14 (2)：flashLoop 重置抛错时不阻断 exec/feed 返回，并报告 flashLoopError
+  failFlSupply = true;
+  const rPartial = await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: postHeaders, body: '{}' });
+  assert.equal(rPartial.status, 200);
+  const partialBody = await rPartial.json() as { baselineSupply: number | null; flashLoopError?: string };
+  assert.equal(partialBody.baselineSupply, 80_000_000);
+  assert.match(partialBody.flashLoopError ?? '', /flashLoop supply boom/);
+  failFlSupply = false;
+
+  // P1-14 (3)：RPC 故障/陈旧时必须拒绝重置并返回 409 rpc_stale，绝不调用 exec/flashLoop 或清空基线
+  const execCallsBefore = execSupplyArgs.length;
+  const flCallsBefore = flSupplyArgs.length;
+  clock += 30_000;
+  rpcFail = true;
+  await feed.pollOnce();
+  const rStale = await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: postHeaders, body: '{}' });
+  assert.equal(rStale.status, 409);
+  const staleBody = await rStale.json() as { code: string };
+  assert.equal(staleBody.code, 'rpc_stale');
+  assert.equal(execSupplyArgs.length, execCallsBefore);
+  assert.equal(flSupplyArgs.length, flCallsBefore);
+});
+
+test('P2-6 alerts.ts：砸盘与 CR 骤降入队失败不丢告警且有界重试（含合批不重复）；vaultRatePeak <=100 上界与受控 null 禁原始覆写', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-p2-6-alerts-'));
+  let clock = 1_776_100_000_000;
+  let notifyOk = false;
+  const sent: string[] = [];
+
+  try {
+    // 1) 预先写入越界污染的 meta:vault_rate_peak（500 > 100），验证 parseVaultRatePeakMeta 忽略越界值
+    const store = createApyxStore({ dir, now: () => clock, log: () => {} });
+    store.saveAlertState({
+      ruleKey: 'meta:vault_rate_peak',
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: 500,
+      meta: JSON.stringify({ peak: 500, observedAt: clock - 1_000 }),
+      updatedAt: clock - 1_000,
+    });
+    store.saveAlertConfig({
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      dumpTxApxUsd: 100_000,
+      crRoundDropPct: 2,
+      apyVaultRateDrawdownBps: 5,
+      cooldownMinutes: 10,
+    }, 0, clock);
+
+    const engine = createApyxAlertEngine({
+      store,
+      robotName: '行情告警机器人',
+      notify: text => {
+        if (!notifyOk) return false;
+        sent.push(text);
+        return true;
+      },
+      now: () => clock,
+      log: () => {},
+    });
+
+    // 1a) feed 显式传 apyVaultRatePeak: null（例如刚重置或毛刺被拒）时，绝不拿原始 apyVaultRate（1.55 或 250）覆写持久化峰值
+    engine.evaluateSnapshot(makeSnapshot({
+      at: clock,
+      cappedCr: 0.96,
+      cappedCrRoundId: '100',
+      cappedCrUpdatedAt: clock - 60_000,
+      apyVaultRate: 1.55,
+      apyVaultRatePeak: null,
+    }), clock);
+    const peakAfterNull = store.getAlertStates().get('meta:vault_rate_peak');
+    // 原越界 500 已被忽略，受控 null 未写入 1.55
+    assert.equal(peakAfterNull?.lastValue, 500, 'snapPeak === null 时不得用未确认原始 vaultRate 覆写 meta:vault_rate_peak');
+
+    // 1b) 独立快照省略 apyVaultRatePeak（undefined）但 apyVaultRate=250 (>100) 时同样拒绝写入
+    clock += 5_000;
+    engine.evaluateSnapshot(makeSnapshot({
+      at: clock,
+      cappedCr: 0.96,
+      cappedCrRoundId: '100',
+      cappedCrUpdatedAt: clock - 60_000,
+      apyVaultRate: 250,
+    }), clock);
+    assert.equal(store.getAlertStates().get('meta:vault_rate_peak')?.lastValue, 500);
+
+    // 2) 单笔砸盘入队失败时不提交 reportedTxs；队列恢复后下轮（含显式合批重扫 2 块重叠）自动补发且只发 1 次并提交去重
+    const dumpTxHash = '0x' + 'ab'.repeat(32);
+    const snapBase = makeSnapshot({ at: clock, blockNumber: 25_000_010, cappedCr: 0.96, cappedCrRoundId: '100', cappedCrUpdatedAt: clock - 60_000 });
+    engine.nextSwapScanRange(25_000_005, clock);
+    const range = engine.nextSwapScanRange(25_000_010, clock);
+    assert.ok(range);
+    engine.recordSwapScanResult({
+      endpointLabel: 'mock',
+      requestedFromBlock: range!.fromBlock,
+      scannedFromBlock: range!.fromBlock,
+      scannedToBlock: range!.toBlock,
+      truncated: false,
+      droppedBlocks: 0,
+      events: [{
+        blockNumber: 25_000_008,
+        txHash: dumpTxHash,
+        logIndex: 0,
+        buyer: '0x1111111111111111111111111111111111111111',
+        soldApxUsd: 250_000,
+        boughtUsdc: 230_000,
+        avgPrice: 0.92,
+      }],
+    }, snapBase, clock, range!.epoch);
+
+    const cursorAfterFail = JSON.parse(store.getAlertStates().get('meta:swap_cursor')!.meta!) as { reportedTxs: string[] };
+    assert.equal(cursorAfterFail.reportedTxs.includes(dumpTxHash), false, '入队失败时严禁将 txHash 写入 reportedTxs');
+    assert.equal(sent.length, 0);
+
+    // 第 2 次继续失败进入 15s 退避：+5s 时不刷屏，+17s 恢复后在 beginPollBatch/flushPollBatch 下重扫重叠块仍只发 1 次
+    clock += 2_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, cappedCr: 0.96, cappedCrRoundId: '100', cappedCrUpdatedAt: clock - 60_000 }), clock);
+    const failedCountAfter2nd = engine.view().history.filter(h => h.kind === 'apx_dump_tx' && h.delivered === 'failed').length;
+    assert.equal(failedCountAfter2nd, 2);
+
+    notifyOk = true;
+    clock += 5_000; // 尚在 15s 退避窗口内
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, cappedCr: 0.96, cappedCrRoundId: '100', cappedCrUpdatedAt: clock - 60_000 }), clock);
+    assert.equal(sent.length, 0, '退避窗口内不提前重试');
+
+    clock += 12_000; // 超过 15s 退避，测试同轮显式合批（recordSwapScanResult 重扫到同笔 + evaluateSnapshot）不重复入卡
+    const snapRetry = makeSnapshot({ at: clock, blockNumber: 25_000_011, cappedCr: 0.96, cappedCrRoundId: '100', cappedCrUpdatedAt: clock - 60_000 });
+    engine.beginPollBatch?.();
+    engine.recordSwapScanResult({
+      endpointLabel: 'mock',
+      requestedFromBlock: 25_000_008,
+      scannedFromBlock: 25_000_008,
+      scannedToBlock: 25_000_011,
+      truncated: false,
+      droppedBlocks: 0,
+      events: [{
+        blockNumber: 25_000_008,
+        txHash: dumpTxHash,
+        logIndex: 0,
+        buyer: '0x1111111111111111111111111111111111111111',
+        soldApxUsd: 250_000,
+        boughtUsdc: 230_000,
+        avgPrice: 0.92,
+      }],
+    }, snapRetry, clock, range!.epoch);
+    engine.evaluateSnapshot(snapRetry, clock);
+    engine.flushPollBatch?.(snapRetry, clock);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /大额砸盘/);
+    assert.equal(engine.view().history.filter(h => h.kind === 'apx_dump_tx' && h.delivered === 'queued').length, 1, '同轮合批重扫重叠块不得重复落历史');
+    const cursorAfterOk = JSON.parse(store.getAlertStates().get('meta:swap_cursor')!.meta!) as { reportedTxs: string[] };
+    assert.equal(cursorAfterOk.reportedTxs.includes(dumpTxHash), true, '补发成功后必须持久化去重 txHash');
+
+    // 下轮不再重复发
+    clock += 30_000;
+    engine.evaluateSnapshot(makeSnapshot({ at: clock, cappedCr: 0.96, cappedCrRoundId: '100', cappedCrUpdatedAt: clock - 60_000 }), clock);
+    assert.equal(sent.length, 1);
+
+    // 3) 官方 CR 单轮骤降入队失败时不提交 lastCrRound；恢复后补发并提交新 roundId
+    notifyOk = false;
+    clock += 30_000;
+    engine.evaluateSnapshot(makeSnapshot({
+      at: clock,
+      cappedCr: 0.90, // 0.96 -> 0.90 (-6.25% >= 2%)
+      cappedCrRoundId: '101',
+      cappedCrUpdatedAt: clock - 5_000,
+    }), clock);
+    const lastRoundAfterFail = JSON.parse(store.getAlertStates().get('meta:last_cr_round')!.meta!) as { roundId: string; cr: number };
+    assert.equal(lastRoundAfterFail.roundId, '100', 'CR 骤降告警入队失败时不得推进 lastCrRound');
+
+    notifyOk = true;
+    clock += 5_000;
+    engine.evaluateSnapshot(makeSnapshot({
+      at: clock,
+      cappedCr: 0.90,
+      cappedCrRoundId: '101',
+      cappedCrUpdatedAt: clock - 5_000,
+    }), clock);
+    assert.ok(sent.some(m => m.includes('官方 CR 单轮骤降')), '队列恢复后必须补发 CR 单轮骤降告警');
+    const lastRoundAfterOk = JSON.parse(store.getAlertStates().get('meta:last_cr_round')!.meta!) as { roundId: string; cr: number };
+    assert.equal(lastRoundAfterOk.roundId, '101');
+    const sentBeforeDupCheck = sent.length;
+    clock += 30_000;
+    engine.evaluateSnapshot(makeSnapshot({
+      at: clock,
+      cappedCr: 0.90,
+      cappedCrRoundId: '101',
+      cappedCrUpdatedAt: clock - 5_000,
+    }), clock);
+    assert.equal(sent.length, sentBeforeDupCheck, '提交 lastCrRound 后不得重复告警');
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

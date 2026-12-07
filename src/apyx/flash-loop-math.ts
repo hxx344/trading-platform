@@ -1025,12 +1025,12 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
     };
   }
 
-  // 舍入保护：若整数向下取整使预测后 LTV 略高 1-2 bps，上调撤押量直至严格 <= targetLtvBps
+  // 舍入保护：若整数向下取整使预测后 LTV 略高，先微调 4 步；若仍未收敛则用单调二分求解精确最小撤押量，确保严格 <= targetLtvBps（P2-7）
   let postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
   for (let bump = 0; bump < 4 && postLtvBps > targetLtvBps; bump++) {
     const step = withdrawCol / 100n > 0n ? withdrawCol / 100n : 1n;
+    if (withdrawCol + step >= collateralRaw) break;
     withdrawCol = withdrawCol + step;
-    if (withdrawCol >= collateralRaw) return fullClosePlan();
     netProceeds = computeNetProceeds(withdrawCol);
     if (netProceeds >= debtRaw) {
       return {
@@ -1049,6 +1049,48 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
       };
     }
     postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
+  }
+
+  if (postLtvBps > targetLtvBps) {
+    const maxPartialCol = collateralRaw - 1n;
+    if (maxPartialCol <= withdrawCol) return fullClosePlan();
+    const maxPartialProceeds = computeNetProceeds(maxPartialCol);
+    const maxPartialLtv = maxPartialProceeds >= debtRaw ? 0 : evalPostProjectedLtvBps(maxPartialCol, maxPartialProceeds);
+    if (maxPartialLtv > targetLtvBps) {
+      return fullClosePlan();
+    }
+    let lo = withdrawCol + 1n;
+    let hi = maxPartialCol;
+    while (lo < hi) {
+      const mid = lo + (hi - lo) / 2n;
+      const midProceeds = computeNetProceeds(mid);
+      const midLtv = midProceeds >= debtRaw ? 0 : evalPostProjectedLtvBps(mid, midProceeds);
+      if (midLtv <= targetLtvBps) {
+        hi = mid;
+      } else {
+        lo = mid + 1n;
+      }
+    }
+    withdrawCol = hi;
+    netProceeds = computeNetProceeds(withdrawCol);
+    if (netProceeds >= debtRaw) {
+      return {
+        alreadySafe: false,
+        currentOracleLtvBps,
+        currentProjectedLtvBps,
+        targetLtvBps,
+        debtExcessRaw,
+        idleRepayAssetsRaw,
+        idleRepaySufficient,
+        closeAll: false,
+        withdrawCollateralRaw: withdrawCol,
+        repayDebtAssetsTargetRaw: debtRaw,
+        repaySharesRaw: borrowSharesRaw,
+        expectedPostProjectedLtvBps: 0,
+      };
+    }
+    postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
+    if (postLtvBps > targetLtvBps) return fullClosePlan();
   }
 
   let repaySharesRaw = (borrowSharesRaw * netProceeds) / debtRaw;
@@ -1084,6 +1126,56 @@ export function borrowRatePerSecondToApyPct(ratePerSecondWad: bigint): number {
   // 防止极端利率下 exp 溢出
   if (apr >= 20) return (Math.exp(20) - 1) * 100;
   return (Math.exp(apr) - 1) * 100;
+}
+
+const MAX_ACCRUAL_WINDOW_SEC = 365n * 86_400n;
+const MIN_ACCRUAL_ELAPSED_SEC = 60n;
+
+/**
+ * P2-C1：基于 Morpho market().lastUpdate 与链上 borrowRateView / borrowApy 向上估算未结应计利息后的真实债务，
+ * 防止低频池长时间无交互导致 LTV 被低估或还款预算不足（仅用于 LTV 评估与还款，不改变链上事件对账基准）。
+ */
+export function estimateAccruedMorphoDebt(params: {
+  debtRaw: bigint;
+  lastUpdateSec: bigint | number | null | undefined;
+  nowSec: bigint | number;
+  borrowRatePerSecondWad?: bigint | null;
+  borrowApyPct?: number | null;
+}): bigint {
+  const { debtRaw, lastUpdateSec, nowSec } = params;
+  if (debtRaw <= 0n || lastUpdateSec === null || lastUpdateSec === undefined) return debtRaw;
+  const lastSecBig = typeof lastUpdateSec === 'bigint'
+    ? lastUpdateSec
+    : (Number.isFinite(lastUpdateSec) && lastUpdateSec > 0 ? BigInt(Math.floor(lastUpdateSec)) : 0n);
+  const nowSecBig = typeof nowSec === 'bigint'
+    ? nowSec
+    : (Number.isFinite(nowSec) && nowSec > 0 ? BigInt(Math.floor(nowSec)) : 0n);
+  if (lastSecBig <= 0n || nowSecBig <= lastSecBig) return debtRaw;
+  const rawElapsed = nowSecBig - lastSecBig;
+  if (rawElapsed <= MIN_ACCRUAL_ELAPSED_SEC) return debtRaw;
+  const elapsed = rawElapsed > MAX_ACCRUAL_WINDOW_SEC ? MAX_ACCRUAL_WINDOW_SEC : rawElapsed;
+
+  let ratePerSecWad = params.borrowRatePerSecondWad && params.borrowRatePerSecondWad > 0n
+    ? params.borrowRatePerSecondWad
+    : 0n;
+  if (ratePerSecWad <= 0n && params.borrowApyPct !== null && params.borrowApyPct !== undefined && Number.isFinite(params.borrowApyPct) && params.borrowApyPct > 0) {
+    const cappedApy = Math.min(100_000, params.borrowApyPct);
+    const apr = Math.log(1 + cappedApy / 100);
+    if (Number.isFinite(apr) && apr > 0) {
+      ratePerSecWad = BigInt(Math.max(1, Math.ceil((apr / SECONDS_PER_YEAR) * 1e18)));
+    }
+  }
+  if (ratePerSecWad <= 0n) return debtRaw;
+
+  // 对齐 Morpho MathLib.wTaylorCompounded，并向上取整保证保守不低估
+  const WAD = 10n ** 18n;
+  const firstTerm = ratePerSecWad * elapsed;
+  const secondTerm = (firstTerm * firstTerm + (2n * WAD) - 1n) / (2n * WAD);
+  const thirdTerm = (secondTerm * firstTerm + (3n * WAD) - 1n) / (3n * WAD);
+  const compoundedFactorWad = firstTerm + secondTerm + thirdTerm;
+  if (compoundedFactorWad <= 0n) return debtRaw;
+  const interest = (debtRaw * compoundedFactorWad + WAD - 1n) / WAD;
+  return debtRaw + interest;
 }
 
 /** 纯 BigInt 向上取整交易后 Morpho 市场利用率（bps）。 */
@@ -1319,6 +1411,8 @@ export interface OptimalFlashLoopSizeInput {
   vaultMaxTotalDebtLoanRaw: bigint;
   /** 可选：v2 单笔新增债务上限（loanToken 最小单位）。 */
   maxDebtIncreasePerTxLoanRaw?: bigint;
+  /** 可选：Morpho Blue 单例合约当前持有的 loanToken 余额（最小单位）；单笔闪电贷受 floor(balance / 2) 硬封顶（P1-C1）。 */
+  morphoSingletonLoanBalanceRaw?: bigint;
   /** Morpho 市场当前可用流动性 / 总供给 / 总借款（loanToken 最小单位）。 */
   morphoAvailableLoanRaw: bigint;
   morphoTotalSupplyLoanRaw: bigint;
@@ -1500,6 +1594,13 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   if (utilCap < flashHardCap) flashHardCap = utilCap;
   if (input.maxDebtIncreasePerTxLoanRaw !== undefined && input.maxDebtIncreasePerTxLoanRaw < flashHardCap) {
     flashHardCap = input.maxDebtIncreasePerTxLoanRaw;
+  }
+  if (input.morphoSingletonLoanBalanceRaw !== undefined) {
+    if (input.morphoSingletonLoanBalanceRaw < 0n) {
+      return empty('Morpho 单例合约代币余额参数无效', targetOracleLtvCapBps);
+    }
+    const singletonHalfCap = input.morphoSingletonLoanBalanceRaw / 2n;
+    if (singletonHalfCap < flashHardCap) flashHardCap = singletonHalfCap;
   }
   const maxBorrowByLeverage = (input.maxEquityLoanRaw * BigInt(Math.floor((maxLeverage - 1) * 10_000))) / 10_000n;
   if (maxBorrowByLeverage < flashHardCap) flashHardCap = maxBorrowByLeverage;

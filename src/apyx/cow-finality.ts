@@ -4,7 +4,22 @@ import type { RpcClient } from '../mev/rpc.ts';
 import { COW_MAX_TTL_SEC } from './cow-eip712.ts';
 
 const MAINNET_HISTORY_STORAGE = '0x0000f90827f1c53a10cb7a02335b175320002935';
-export const COW_TRADE_BLOCK_LOOKBACK = Math.ceil(COW_MAX_TTL_SEC / 12);
+export const COW_TRADE_BLOCK_LOOKBACK = Math.ceil((COW_MAX_TTL_SEC + 180) / 12);
+export const COW_TRADE_MAX_BLOCK_LOOKBACK = Math.max(360, COW_TRADE_BLOCK_LOOKBACK);
+
+/**
+ * 动态计算有界 GPv2 Trade 日志回溯块数（默认至少覆盖 COW_MAX_TTL_SEC + 180s 时钟偏斜余量；
+ * 结合订单 createdAt 按 12s/块扩展，并设 360 块 ≈ 72 分钟硬上限）。
+ */
+export function resolveCowTradeBlockLookback(referenceTimestampSec: number, orderCreatedAtMs?: number | null): number {
+  if (orderCreatedAtMs !== undefined && orderCreatedAtMs !== null && Number.isFinite(orderCreatedAtMs) && orderCreatedAtMs > 0) {
+    const createdSec = Math.floor(orderCreatedAtMs / 1000);
+    const spanSec = Math.max(0, referenceTimestampSec - createdSec) + 180;
+    const dynamicBlocks = Math.ceil(spanSec / 12);
+    return Math.min(COW_TRADE_MAX_BLOCK_LOOKBACK, Math.max(COW_TRADE_BLOCK_LOOKBACK, dynamicBlocks));
+  }
+  return COW_TRADE_BLOCK_LOOKBACK;
+}
 const hash = (value: unknown): value is string => typeof value === 'string' && /^0x[0-9a-f]{64}$/.test(value);
 const height = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 
@@ -38,7 +53,7 @@ function validTradeMap<T>(rows: Record<string, T>, root: number, valid: (n: numb
   if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return false;
   return Object.entries(rows).every(([key, row]) => {
     const n = Number(key);
-    return height(n) && String(n) === key && n <= root && root - n <= COW_TRADE_BLOCK_LOOKBACK && valid(n, row);
+    return height(n) && String(n) === key && n <= root && root - n <= COW_TRADE_MAX_BLOCK_LOOKBACK && valid(n, row);
   });
 }
 

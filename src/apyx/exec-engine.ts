@@ -92,6 +92,7 @@ import {
   readOnchainVaultWalletState,
   readOnchainWalletState,
   removeApyxWallet,
+  resetFailoverHeadState,
   resolveWalletRpcUrl,
   resolveWalletRpcUrls,
   signApproveTransaction,
@@ -466,11 +467,11 @@ export function isActiveProvisionalFill(order: ApyxCowOrderRecord): boolean {
   return order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged';
 }
 
-/** 统一撤单口径：活跃 2 确认预对冲态不可撤；未过期 reorg_reverted 活单必须可撤，已过期则不再白烧 Vault Gas。 */
+/** 统一撤单口径：活跃 2 确认预对冲态不可撤；仅未过期活单可撤，已过期则不再白烧 EOA 配额或 Vault Gas。 */
 function canCancelProvisionalState(order: ApyxCowOrderRecord, nowSec: number): boolean {
   if (isActiveProvisionalFill(order)) return false;
   if (order.provisionalState === 'reorg_reverted') return nowSec < order.validTo;
-  return order.provisionalState === null;
+  return order.provisionalState === null && nowSec < order.validTo;
 }
 
 function isNearExpiryOpenTail(
@@ -530,6 +531,8 @@ export interface BuyLadderTierBucket {
 export interface BuyLadderBudget {
   effectiveUsdc: number;
   grossUsdc: number;
+  /** P0-2：仅统计未过期（nowSec < validTo）且尚未入仓（非已建仓 2-conf 预对冲）的活买单毛敞口，不含已过期 finalizing 尾巴。 */
+  liveGrossUsdc: number;
   rolloverOrderCount: number;
   buckets: Map<number, BuyLadderTierBucket>;
 }
@@ -550,12 +553,17 @@ export function computeBuyLadderBudget(
   const buckets = new Map<number, BuyLadderTierBucket>();
   let effectiveUsdc = 0;
   let grossUsdc = 0;
+  let liveGrossUsdc = 0;
   let rolloverOrderCount = 0;
 
   for (const order of trackingBuys) {
     if (order.side !== 'buy_apx') continue;
     const usd = orderNotionalUsdc(order);
     grossUsdc += usd;
+    const alreadyAccountedProvisional = isActiveProvisionalFill(order) && order.positionId !== null;
+    if (nowSec < order.validTo && !alreadyAccountedProvisional) {
+      liveGrossUsdc += usd;
+    }
     if (order.tierIndex !== null && isOrderInBuyScope(order, scope)) {
       let entry = buckets.get(order.tierIndex);
       if (!entry) {
@@ -634,7 +642,7 @@ export function computeBuyLadderBudget(
     rolloverOrderCount += finalizing.length;
   }
 
-  return { effectiveUsdc, grossUsdc, rolloverOrderCount, buckets };
+  return { effectiveUsdc, grossUsdc, liveGrossUsdc, rolloverOrderCount, buckets };
 }
 
 function planBuyTier(orders: ApyxCowOrderRecord[], cfg: ApyxExecConfig, scope: BuyLadderScope, idx: number, nowSec: number) {
@@ -645,12 +653,14 @@ function planBuyTier(orders: ApyxCowOrderRecord[], cfg: ApyxExecConfig, scope: B
   if (finalizing.length >= MAX_FINALIZING_TAILS_PER_TIER
     || finalizing.some(t => nowSec - t.validTo > MAX_FINALIZING_TAIL_AGE_SEC)) return null;
   const openRelayTail = live[0] ?? null;
-  if (live.length > 1 || (openRelayTail && (openRelayTail.validTo <= nowSec || !isNearExpiryOpenTail(openRelayTail, cfg, nowSec)))) return null;
+  const unexpiredLiveCount = live.filter(o => nowSec < o.validTo).length;
+  if (live.length > 1 || unexpiredLiveCount > 1 || (openRelayTail && (openRelayTail.validTo <= nowSec || !isNearExpiryOpenTail(openRelayTail, cfg, nowSec)))) return null;
   const slotUsdc = Math.max(0, ...(bucket?.all ?? []).map(orderNotionalUsdc));
   return {
     openRelayTail,
     maxExistingValidTo: Math.max(0, ...(bucket?.all ?? []).map(o => o.validTo)),
     effectiveUsdc: budget.effectiveUsdc + Math.max(0, cfg.tiers[idx]!.amountUsdc - slotUsdc),
+    liveGrossUsdc: budget.liveGrossUsdc,
   };
 }
 
@@ -718,6 +728,7 @@ export class ApyxExecEngine {
   private vaultShortTtlUntil = 0;
   private lastRuntimeIntentHeartbeatAt = 0;
   private lastMarginPreflightAt = 0;
+  private lastMarginPreflightNotional = 0;
   private lastMarginPreflightResult: { ok: boolean; reason: string | null } = { ok: true, reason: null };
   private lastTickAt = 0;
 
@@ -1813,7 +1824,7 @@ export class ApyxExecEngine {
     });
   }
 
-  resetSupplyBaseline(): Promise<{
+  resetSupplyBaseline(overrideSupply?: number | null): Promise<{
     previousSupply: number | null;
     previousAt: number | null;
     baselineSupply: number | null;
@@ -1824,14 +1835,29 @@ export class ApyxExecEngine {
       if (this.closed) throw new ContractError(503, 'stopping', '服务已关闭');
       const previousSupply = this.baselineApxSupply;
       const previousAt = this.baselineApxSupplyAt;
-      const snap = this.getMonitorSnapshot();
-      const curSupply = snap.protocol.apxTotalSupply;
       const t = this.now();
-      if (curSupply !== null && Number.isFinite(curSupply) && curSupply > 0) {
-        this.baselineApxSupply = curSupply;
+      let nextSupply: number | null;
+      if (overrideSupply !== undefined) {
+        if (overrideSupply === null) {
+          nextSupply = null;
+        } else if (typeof overrideSupply === 'number' && Number.isFinite(overrideSupply) && overrideSupply > 0) {
+          nextSupply = overrideSupply;
+        } else {
+          throw new ContractError(400, 'invalid_supply', '供应量基线须为正数或 null');
+        }
+      } else {
+        const snap = this.getMonitorSnapshot();
+        const curSupply = snap.protocol.apxTotalSupply;
+        if (!snap.sources.rpc.ok || snap.stale || curSupply === null || !Number.isFinite(curSupply) || curSupply <= 0) {
+          throw new ContractError(409, 'rpc_stale', '当前主网 RPC 监控快照过期或缺少有效 apxUSD 供应量，拒绝重置供应量基线');
+        }
+        nextSupply = curSupply;
+      }
+      if (nextSupply !== null) {
+        this.baselineApxSupply = nextSupply;
         this.baselineApxSupplyAt = t;
         this.store.tx(() => {
-          this.store.setMeta('baseline_apx_supply', String(curSupply));
+          this.store.setMeta('baseline_apx_supply', String(nextSupply));
           this.store.setMeta('baseline_apx_supply_at', String(t));
         });
       } else {
@@ -1967,6 +1993,8 @@ export class ApyxExecEngine {
       const parsed = parseApyxWalletSetup(body, this.otherWallets());
 
       // 先在内存中做主网链上核对（expectedCodeHash、协议/币对/自定义 EIP-712 域、expectedOwner 与 ownerSeparationOk），核验通过后再落盘
+      this.rpcCooldowns.clear();
+      resetFailoverHeadState(this.rpcCooldowns);
       const rpc = this.rpcForWallet(parsed.wallet, this.ioStopCtrl.signal);
       let preOnchainWallet: ApyxOnchainWalletState | null = null;
       let preOnchainVault: ApyxOnchainVaultState | null = null;
@@ -2100,6 +2128,7 @@ export class ApyxExecEngine {
       writeApyxWallet(this.dataDir, updated);
       this.walletEpoch++;
       this.rpcCooldowns.clear();
+      resetFailoverHeadState(this.rpcCooldowns);
       this.bootRecovered = false;
       this.bootRecoveryError = null;
       this.wallet = updated;
@@ -2144,6 +2173,8 @@ export class ApyxExecEngine {
       }
       removeApyxWallet(this.dataDir);
       this.walletEpoch++;
+      this.rpcCooldowns.clear();
+      resetFailoverHeadState(this.rpcCooldowns);
       this.wallet = null;
       this.clearLiveAutoResumeIfAny();
       this.walletError = null;
@@ -2349,9 +2380,12 @@ export class ApyxExecEngine {
           throw new ContractError(502, 'vault_tx_failed', res.error ?? '未能发出 Vault emergencyPause() 链上急停交易');
         }
         const tx = res.tx;
+        const isUnknownBroadcast = res.broadcastOutcome === 'unknown';
         this.controlEpoch++;
         this.status = 'halted';
-        this.haltReason = '人工触发 Vault 链上 emergencyPause()';
+        this.haltReason = isUnknownBroadcast
+          ? '人工触发 Vault 链上 emergencyPause()（广播结果待核对）'
+          : '人工触发 Vault 链上 emergencyPause()';
         this.pendingAutoResume = null;
         this.autoResumeView = idleAutoResumeView();
         this.releaseL205ActiveClaim();
@@ -2365,13 +2399,23 @@ export class ApyxExecEngine {
             this.store.updateCowOrder({
               ...order,
               status: 'canceling',
-              cancelRequestedAt: order.cancelRequestedAt ?? nowMs,
+              // P2-4：广播结果不确定时不写死 cancelRequestedAt，以便后续核对或重播
+              cancelRequestedAt: isUnknownBroadcast ? order.cancelRequestedAt : (order.cancelRequestedAt ?? nowMs),
               updatedAt: nowMs,
-              error: 'Vault 已触发 emergencyPause()，等待链上确认与订单结清',
+              error: isUnknownBroadcast
+                ? 'Vault emergencyPause() 广播结果待核对，已本地熔断并保持跟踪'
+                : 'Vault 已触发 emergencyPause()，等待链上确认与订单结清',
             });
           }
         }
-        this.onAlert?.('apyx-fault', `【Apyx Vault 链上紧急熔断已发出】已调用 emergencyPause()，交易 ${tx.txHash.slice(0, 12)}…`);
+        if (isUnknownBroadcast) {
+          this.onAlert?.(
+            'apyx-fault',
+            `【Apyx Vault 急停广播结果待核对】emergencyPause() 交易 ${tx.txHash.slice(0, 12)}… 节点返回不确定结果（${res.error ?? 'unknown'}），已先本地熔断并持续按原哈希对账，必要时请由冷 Owner 执行 pause()`,
+          );
+        } else {
+          this.onAlert?.('apyx-fault', `【Apyx Vault 链上紧急熔断已发出】已调用 emergencyPause()，交易 ${tx.txHash.slice(0, 12)}…`);
+        }
         return { referenceId: tx.txHash, value: this.stateView() };
       }).finally(finalizePreempt);
     } catch (error) {
@@ -2447,6 +2491,7 @@ export class ApyxExecEngine {
         throwOnError: true,
       });
       const tx = res.tx!;
+      const isUnknownBroadcast = res.broadcastOutcome === 'unknown';
       const nowMs = this.now();
       const targetSet = action.kind === 'invalidate_orders' ? new Set(action.orderUids.map(u => u.toLowerCase())) : null;
       for (const order of this.store.listTrackingCowOrders('live')) {
@@ -2456,13 +2501,20 @@ export class ApyxExecEngine {
           this.store.updateCowOrder({
             ...order,
             status: 'canceling',
-            cancelRequestedAt: order.cancelRequestedAt ?? nowMs,
+            cancelRequestedAt: isUnknownBroadcast ? order.cancelRequestedAt : (order.cancelRequestedAt ?? nowMs),
             updatedAt: nowMs,
             error: tx.error ?? '已发送链上作废交易',
           });
         }
       }
-      this.onAlert?.('apyx-progress', `【Apyx Vault 链上作废交易已发出】动作 ${tx.kind}，交易 ${tx.txHash.slice(0, 12)}…`);
+      if (isUnknownBroadcast) {
+        this.onAlert?.(
+          'apyx-fault',
+          `【Apyx Vault 链上作废广播结果待核对】动作 ${tx.kind} 交易 ${tx.txHash.slice(0, 12)}… 广播状态不确定（${res.error ?? 'unknown'}），已保留未确认标记等待链上对账`,
+        );
+      } else {
+        this.onAlert?.('apyx-progress', `【Apyx Vault 链上作废交易已发出】动作 ${tx.kind}，交易 ${tx.txHash.slice(0, 12)}…`);
+      }
       return { referenceId: tx.txHash, value: this.stateView() };
     });
   }
@@ -2535,11 +2587,28 @@ export class ApyxExecEngine {
     maxPendingNonce: number;
     latestNonce: bigint | null;
     reason: string | null;
+    nonceGroups: Map<number, {
+      txs: ApyxVaultTxRecord[];
+      hasAnyTipReceipt: boolean;
+      hasCandidateReceipt: boolean;
+      tipConfirmedCount: number;
+      canonicalReceiptCount: number;
+      hasError: boolean;
+    }>;
   }> {
+    const emptyGroups = new Map<number, {
+      txs: ApyxVaultTxRecord[];
+      hasAnyTipReceipt: boolean;
+      hasCandidateReceipt: boolean;
+      tipConfirmedCount: number;
+      canonicalReceiptCount: number;
+      hasError: boolean;
+    }>();
     if (pending.length === 0) {
-      return { canBypass: true, tipConfirmedHashes: [], maxPendingNonce: -1, latestNonce: null, reason: null };
+      return { canBypass: true, tipConfirmedHashes: [], maxPendingNonce: -1, latestNonce: null, reason: null, nonceGroups: emptyGroups };
     }
     const maxPendingNonce = Math.max(...pending.map(tx => tx.nonce));
+    const groupsByNonce = new Map<number, ApyxVaultTxRecord[]>();
     for (const tx of pending) {
       if (tx.status !== 'sent') {
         return {
@@ -2548,6 +2617,7 @@ export class ApyxExecEngine {
           maxPendingNonce,
           latestNonce: null,
           reason: `在途交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）尚处于 ${tx.status} 状态，未完成广播确认`,
+          nonceGroups: emptyGroups,
         };
       }
       if (lower(tx.operatorAddress) !== opAddr || lower(tx.vaultAddress) !== vaultAddr) {
@@ -2557,8 +2627,12 @@ export class ApyxExecEngine {
           maxPendingNonce,
           latestNonce: null,
           reason: `存在归属其他 Operator/Vault 的在途交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）`,
+          nonceGroups: emptyGroups,
         };
       }
+      const list = groupsByNonce.get(tx.nonce);
+      if (list) list.push(tx);
+      else groupsByNonce.set(tx.nonce, [tx]);
     }
     try {
       const replies = await rpc.batch([
@@ -2569,28 +2643,37 @@ export class ApyxExecEngine {
       ]);
       const [chainReply, latestReply, nonceReply, ...receiptReplies] = replies;
       if (!chainReply?.ok || quantity(chainReply.result) !== ETH_MAINNET_CHAIN_ID) {
-        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '核验在途 Vault 交易链尖回执时 RPC 链编号无效' };
+        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '核验在途 Vault 交易链尖回执时 RPC 链编号无效', nonceGroups: emptyGroups };
       }
       if (!latestReply?.ok || latestReply.result == null) {
-        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '无法读取主网最新区块头以核验在途 Vault 交易' };
+        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '无法读取主网最新区块头以核验在途 Vault 交易', nonceGroups: emptyGroups };
       }
       if (!nonceReply?.ok) {
-        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '无法读取 Operator 链上最新 nonce' };
+        return { canBypass: false, tipConfirmedHashes: [], maxPendingNonce, latestNonce: null, reason: '无法读取 Operator 链上最新 nonce', nonceGroups: emptyGroups };
       }
       const latest = parseApyxBlockHeader(latestReply.result);
       const latestNonce = quantity(nonceReply.result);
-      const receiptsToVerifyBlock: { tx: ApyxVaultTxRecord; blockNumber: number; blockHash: string }[] = [];
+      const candidateReceipts: { tx: ApyxVaultTxRecord; blockNumber: number; blockHash: string; confirmations: number }[] = [];
+      const unprovenOrValidReceiptNonces = new Set<number>();
+      const groupErrors = new Map<number, string>();
+      const noteGroupError = (nonce: number, msg: string) => {
+        if (!groupErrors.has(nonce)) groupErrors.set(nonce, msg);
+      };
       for (let i = 0; i < pending.length; i++) {
         const tx = pending[i]!;
         const receiptReply = receiptReplies[i];
-        if (!receiptReply?.ok || receiptReply.result == null || typeof receiptReply.result !== 'object') {
-          return {
-            canBypass: false,
-            tipConfirmedHashes: [],
-            maxPendingNonce,
-            latestNonce,
-            reason: `在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（${tx.kind}，nonce ${tx.nonce}）尚未获得链尖回执`,
-          };
+        if (!receiptReply?.ok) {
+          noteGroupError(tx.nonce, `查询在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）链尖回执失败`);
+          continue;
+        }
+        if (receiptReply.result == null) {
+          // 同 nonce 双轨 RBF 下落选交易无回执属正常情况，按 nonce 组统一判定
+          continue;
+        }
+        if (typeof receiptReply.result !== 'object') {
+          unprovenOrValidReceiptNonces.add(tx.nonce);
+          noteGroupError(tx.nonce, `在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）链尖回执字段无效或身份不符`);
+          continue;
         }
         const row = receiptReply.result as Record<string, unknown>;
         if (
@@ -2599,83 +2682,130 @@ export class ApyxExecEngine {
           || (row.status !== '0x1' && row.status !== '0x0')
           || typeof row.blockHash !== 'string' || !HASH_HEX_RE.test(row.blockHash)
         ) {
-          return {
-            canBypass: false,
-            tipConfirmedHashes: [],
-            maxPendingNonce,
-            latestNonce,
-            reason: `在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）链尖回执字段无效或身份不符`,
-          };
+          unprovenOrValidReceiptNonces.add(tx.nonce);
+          noteGroupError(tx.nonce, `在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）链尖回执字段无效或身份不符`);
+          continue;
         }
         const blockNumBig = quantity(row.blockNumber);
         const blockNumber = Number(blockNumBig);
         if (!Number.isSafeInteger(blockNumber) || blockNumber < 0 || blockNumber > latest.number) {
-          return {
-            canBypass: false,
-            tipConfirmedHashes: [],
-            maxPendingNonce,
-            latestNonce,
-            reason: `在途 Vault 交易 ${tx.txHash.slice(0, 12)}… 回执块高（${blockNumber}）超前当前链尖（${latest.number}）`,
-          };
+          unprovenOrValidReceiptNonces.add(tx.nonce);
+          noteGroupError(tx.nonce, `在途 Vault 交易 ${tx.txHash.slice(0, 12)}… 回执块高（${blockNumber}）超前当前链尖（${latest.number}）`);
+          continue;
         }
-        if (latestNonce <= BigInt(tx.nonce)) {
-          return {
-            canBypass: false,
-            tipConfirmedHashes: [],
-            maxPendingNonce,
-            latestNonce,
-            reason: `Operator 链上最新 nonce（${latestNonce}）尚未越过在途 Vault 交易 ${tx.txHash.slice(0, 12)}…（nonce ${tx.nonce}）`,
-          };
-        }
-        const blockHash = lower(row.blockHash);
-        if (blockNumber === latest.number) {
-          if (blockHash !== latest.hash) {
-            return {
-              canBypass: false,
-              tipConfirmedHashes: [],
-              maxPendingNonce,
-              latestNonce,
-              reason: `在途 Vault 交易 ${tx.txHash.slice(0, 12)}… 回执块哈希与当前链尖不一致`,
-            };
-          }
-        } else {
-          receiptsToVerifyBlock.push({ tx, blockNumber, blockHash });
-        }
+        const confirmations = latest.number - blockNumber + 1;
+        candidateReceipts.push({ tx, blockNumber, blockHash: lower(row.blockHash), confirmations });
       }
-      if (receiptsToVerifyBlock.length > 0) {
+
+      const canonicalByNonce = new Map<number, { tx: ApyxVaultTxRecord; blockNumber: number; blockHash: string; confirmations: number }[]>();
+      if (candidateReceipts.length > 0) {
+        const uniqueBlockNums = [...new Set(candidateReceipts.map(c => c.blockNumber))];
         const blockReplies = await rpc.batch(
-          receiptsToVerifyBlock.map(item => ({ method: 'eth_getBlockByNumber', params: [toQuantity(item.blockNumber), false] as readonly unknown[] })),
+          uniqueBlockNums.map(num => ({ method: 'eth_getBlockByNumber', params: [toQuantity(num), false] as readonly unknown[] })),
         );
-        for (let i = 0; i < receiptsToVerifyBlock.length; i++) {
-          const item = receiptsToVerifyBlock[i]!;
+        const canonHashByNum = new Map<number, string | null>();
+        for (let i = 0; i < uniqueBlockNums.length; i++) {
+          const num = uniqueBlockNums[i]!;
           const blockReply = blockReplies[i];
           if (!blockReply?.ok || blockReply.result == null) {
-            return {
-              canBypass: false,
-              tipConfirmedHashes: [],
-              maxPendingNonce,
-              latestNonce,
-              reason: `无法核验在途 Vault 交易 ${item.tx.txHash.slice(0, 12)}… 所在区块 #${item.blockNumber} 的规范哈希`,
-            };
+            canonHashByNum.set(num, null);
+            continue;
           }
           const canon = parseApyxBlockHeader(blockReply.result);
-          if (canon.number !== item.blockNumber || canon.hash !== item.blockHash) {
-            return {
-              canBypass: false,
-              tipConfirmedHashes: [],
-              maxPendingNonce,
-              latestNonce,
-              reason: `在途 Vault 交易 ${item.tx.txHash.slice(0, 12)}… 所在区块 #${item.blockNumber} 哈希与规范链不一致，等待重组收敛`,
-            };
-          }
+          canonHashByNum.set(num, canon.number === num ? canon.hash : null);
         }
+        for (const item of candidateReceipts) {
+          const canonHash = canonHashByNum.get(item.blockNumber);
+          if (canonHash === null || canonHash === undefined) {
+            unprovenOrValidReceiptNonces.add(item.tx.nonce);
+            noteGroupError(item.tx.nonce, `无法核验在途 Vault 交易 ${item.tx.txHash.slice(0, 12)}… 所在区块 #${item.blockNumber} 的规范哈希`);
+            continue;
+          }
+          if (canonHash !== item.blockHash) {
+            noteGroupError(item.tx.nonce, `在途 Vault 交易 ${item.tx.txHash.slice(0, 12)}… 所在区块 #${item.blockNumber} 哈希与规范链不一致，等待重组收敛`);
+            continue;
+          }
+          unprovenOrValidReceiptNonces.add(item.tx.nonce);
+          const list = canonicalByNonce.get(item.tx.nonce);
+          if (list) list.push(item);
+          else canonicalByNonce.set(item.tx.nonce, [item]);
+        }
+      }
+
+      const nonceGroups = new Map<number, {
+        txs: ApyxVaultTxRecord[];
+        hasAnyTipReceipt: boolean;
+        hasCandidateReceipt: boolean;
+        tipConfirmedCount: number;
+        canonicalReceiptCount: number;
+        hasError: boolean;
+      }>();
+      const tipConfirmedHashes: string[] = [];
+      let firstFailureReason: string | null = null;
+      const sortedNonces = [...groupsByNonce.keys()].sort((a, b) => a - b);
+      for (const nonce of sortedNonces) {
+        const txs = groupsByNonce.get(nonce)!;
+        const canonical = canonicalByNonce.get(nonce) ?? [];
+        const canonicalReceiptCount = canonical.length;
+        const hasAnyTipReceipt = canonicalReceiptCount > 0;
+        const hasCandidateReceipt = unprovenOrValidReceiptNonces.has(nonce);
+        const tipConfirmed = canonical.filter(c => c.confirmations >= 2);
+        const tipConfirmedCount = tipConfirmed.length;
+        const grpErr = groupErrors.get(nonce);
+        nonceGroups.set(nonce, {
+          txs,
+          hasAnyTipReceipt,
+          hasCandidateReceipt,
+          tipConfirmedCount,
+          canonicalReceiptCount,
+          hasError: grpErr !== undefined,
+        });
+        if (canonicalReceiptCount >= 2) {
+          firstFailureReason ??= `同一 nonce ${nonce} 检测到 ${canonicalReceiptCount} 笔规范回执，链上状态异常，禁止绕过`;
+          continue;
+        }
+        if (grpErr) {
+          firstFailureReason ??= grpErr;
+          continue;
+        }
+        if (canonicalReceiptCount === 1 && tipConfirmedCount === 0) {
+          const r = canonical[0]!;
+          firstFailureReason ??= `在途 Vault 交易 ${r.tx.txHash.slice(0, 12)}…（${r.tx.kind}，nonce ${nonce}）仅 ${r.confirmations} 确认（需 >= 2 确认）`;
+          continue;
+        }
+        if (tipConfirmedCount !== 1) {
+          const sample = txs[0]!;
+          firstFailureReason ??= `在途 Vault 交易 ${sample.txHash.slice(0, 12)}…（${sample.kind}，nonce ${nonce}）尚未获得链尖回执`;
+          continue;
+        }
+        if (latestNonce <= BigInt(nonce)) {
+          const r = tipConfirmed[0]!;
+          firstFailureReason ??= `Operator 链上最新 nonce（${latestNonce}）尚未越过在途 Vault 交易 ${r.tx.txHash.slice(0, 12)}…（nonce ${nonce}）`;
+          continue;
+        }
+        // R3 P0：同 nonce 组内恰好 1 笔获得 >= 2 确认规范回执且 latestNonce > nonce，将该 nonce 组全部 txHash（含伴生 RBF）纳入排除列表
+        for (const tx of txs) {
+          tipConfirmedHashes.push(lower(tx.txHash));
+        }
+      }
+
+      if (firstFailureReason !== null) {
+        return {
+          canBypass: false,
+          tipConfirmedHashes: [],
+          maxPendingNonce,
+          latestNonce,
+          reason: firstFailureReason,
+          nonceGroups,
+        };
       }
       return {
         canBypass: true,
-        tipConfirmedHashes: pending.map(tx => lower(tx.txHash)),
+        tipConfirmedHashes,
         maxPendingNonce,
         latestNonce,
         reason: null,
+        nonceGroups,
       };
     } catch (error) {
       return {
@@ -2684,6 +2814,7 @@ export class ApyxExecEngine {
         maxPendingNonce,
         latestNonce: null,
         reason: `核验在途 Vault 交易链尖状态失败：${sanitizeExecError(error)}`,
+        nonceGroups: emptyGroups,
       };
     }
   }
@@ -2698,7 +2829,7 @@ export class ApyxExecEngine {
       urgentGas?: boolean;
       allowAfterTipReceipt?: boolean;
     },
-  ): Promise<{ tx: ApyxVaultTxRecord | null; error?: string; errorCode?: string }> {
+  ): Promise<{ tx: ApyxVaultTxRecord | null; broadcastOutcome?: 'sent' | 'unknown' | 'rejected'; error?: string; errorCode?: string }> {
     return this.enqueueVaultTxWork(async () => {
       if (!this.wallet || this.walletMode() !== 'vault') {
         const err = new ContractError(409, 'vault_mode_required', '当前非 Vault 模式，无法执行链上金库风控交易');
@@ -2714,25 +2845,108 @@ export class ApyxExecEngine {
       );
       let excludeVaultTxHashes: string[] = [];
       let minAllowedNonce = -1;
+      let rbfOverride: { nonce: number; minMaxFeePerGas: bigint; minPriorityFeePerGas: bigint } | null = null;
       if (pendingForOp.length > 0) {
         if (options.allowAfterTipReceipt) {
           const bypass = await this.inspectPendingVaultTxsForEmergencyBypass(rpc, vaultAddr, opAddr, pendingForOp);
-          if (!bypass.canBypass) {
-            const detail = bypass.reason ?? '已有在途 Vault 交易尚无链尖回执或 nonce 未前进';
-            this.reportEmergencyVaultTxBlocked(action.kind, detail, action.kind === 'emergency_pause' || Boolean(options.urgentGas));
-            const err = new ContractError(
-              409,
-              'vault_tx_pending',
-              `${detail}。需立即急停时，请在钱包页生成 pause() 调用并由冷 Owner 的独立账户提交，在途原哈希继续核对`,
+          if (bypass.canBypass) {
+            excludeVaultTxHashes = bypass.tipConfirmedHashes;
+            minAllowedNonce = bypass.maxPendingNonce;
+            this.log(
+              `在途 Vault 交易（${excludeVaultTxHashes.length} 笔，最高 nonce=${minAllowedNonce}）已获 >=2 链尖确认且链上 nonce=${bypass.latestNonce} 已前进，放行应急 ${action.kind}`,
             );
-            if (options.throwOnError) throw err;
-            return { tx: null, error: err.message, errorCode: err.code };
+          } else {
+            // P1-6 & R3 Round-2 P2：在途 Vault 交易为普通撤单（或同级更低优先级）且 < 2 确认或尚无回执无法发 nonce+1 时，
+            // 对紧急 emergency_pause / 紧急 invalidate_orders / bump_epoch 支持同 nonce 高 Gas RBF（>= 1.25x），原行保留 sent 双轨对账；
+            // 跨多 nonce 待终局场景下，若所有严格更低的 nonce 组均满足 bypass 条件且最高 nonce 组尚未落块，同样放开对最高 nonce 组的同 nonce 高 Gas RBF。
+            const rbfEligibleAction = action.kind === 'emergency_pause'
+              || action.kind === 'bump_epoch'
+              || (action.kind === 'invalidate_orders' && Boolean(options.urgentGas));
+            const allSameOpAndVault = pendingForOp.every(
+              tx => tx.status === 'sent' && lower(tx.operatorAddress) === opAddr && lower(tx.vaultAddress) === vaultAddr,
+            );
+            const sortedUniqueNonces = [...new Set(pendingForOp.map(tx => tx.nonce))].sort((a, b) => a - b);
+            const targetRbfNonce = sortedUniqueNonces.length > 0 ? sortedUniqueNonces[sortedUniqueNonces.length - 1]! : -1;
+            const targetNonceGroup = targetRbfNonce >= 0 ? bypass.nonceGroups.get(targetRbfNonce) : undefined;
+            const targetNonceTxs = targetNonceGroup?.txs ?? pendingForOp.filter(tx => tx.nonce === targetRbfNonce);
+            const hasEmergencyPauseInTargetNonce = targetNonceTxs.some(tx => tx.kind === 'emergency_pause');
+            const rbfPriorityAllowed = action.kind === 'emergency_pause' || !hasEmergencyPauseInTargetNonce;
+            const lowerNonces = sortedUniqueNonces.slice(0, -1);
+            const allLowerNoncesBypassed = lowerNonces.length === 0 || (
+              bypass.latestNonce !== null
+              && lowerNonces.every(n => {
+                const grp = bypass.nonceGroups.get(n);
+                return grp !== undefined
+                  && !grp.hasError
+                  && grp.tipConfirmedCount === 1
+                  && grp.canonicalReceiptCount === 1
+                  && bypass.latestNonce! > BigInt(n);
+              })
+            );
+            // R3 P0：进入同 nonce 高 Gas RBF 前强断言 latestNonce 未越过目标 nonce 且组内尚无 >=1 确认规范回执，严禁向已消耗死 nonce 广播 RBF
+            const rbfNonceStillOpen = lowerNonces.length === 0
+              ? (bypass.latestNonce === null || bypass.latestNonce <= BigInt(targetRbfNonce))
+              : (bypass.latestNonce !== null && targetNonceGroup !== undefined && bypass.latestNonce <= BigInt(targetRbfNonce));
+            const rbfNoTipReceipt = !(targetNonceGroup?.hasAnyTipReceipt) && !(targetNonceGroup?.hasCandidateReceipt);
+            if (
+              rbfEligibleAction
+              && allSameOpAndVault
+              && targetRbfNonce >= 0
+              && allLowerNoncesBypassed
+              && rbfPriorityAllowed
+              && rbfNonceStillOpen
+              && rbfNoTipReceipt
+              && this.store.canRbfVaultNonce(opAddr, targetRbfNonce)
+            ) {
+              let maxPrevFee = 0n;
+              let maxPrevTip = 0n;
+              for (const tx of targetNonceTxs) {
+                const f = BigInt(tx.maxFeePerGas);
+                const p = BigInt(tx.maxPriorityFeePerGas);
+                if (f > maxPrevFee) maxPrevFee = f;
+                if (p > maxPrevTip) maxPrevTip = p;
+              }
+              const bump125 = (v: bigint): bigint => (v * 125n + 99n) / 100n;
+              rbfOverride = {
+                nonce: targetRbfNonce,
+                minMaxFeePerGas: bump125(maxPrevFee),
+                minPriorityFeePerGas: bump125(maxPrevTip),
+              };
+              if (lowerNonces.length > 0) {
+                const excluded: string[] = [];
+                for (const n of lowerNonces) {
+                  for (const tx of bypass.nonceGroups.get(n)!.txs) excluded.push(lower(tx.txHash));
+                }
+                for (const tx of targetNonceTxs) excluded.push(lower(tx.txHash));
+                excludeVaultTxHashes = excluded;
+              } else {
+                excludeVaultTxHashes = pendingForOp.map(tx => lower(tx.txHash));
+              }
+              this.log(
+                lowerNonces.length > 0
+                  ? `在途 Vault 交易（低 nonce [${lowerNonces.join(',')}] 均已 >=2 确认，最高 nonce=${targetRbfNonce} 尚未落块）不满足整体绕过条件（${bypass.reason ?? '未落块'}），改用同 nonce 高 Gas RBF 升级发出 ${action.kind}`
+                  : `在途 Vault 交易（nonce=${targetRbfNonce}）暂不满足 >=2 确认绕过条件（${bypass.reason ?? '未落块'}），改用同 nonce 高 Gas RBF 升级发出 ${action.kind}`,
+              );
+            } else {
+              let detail = bypass.reason ?? '已有在途 Vault 交易尚无 >=2 链尖确认或 nonce 未前进';
+              if (
+                targetRbfNonce >= 0
+                && bypass.latestNonce !== null
+                && bypass.latestNonce > BigInt(targetRbfNonce)
+                && !detail.includes('确认')
+              ) {
+                detail = `${detail}；Operator 链上最新 nonce（${bypass.latestNonce}）已消耗 nonce ${targetRbfNonce}，等待下一块达到 >=2 确认，禁止向已消耗 nonce 广播 RBF`;
+              }
+              this.reportEmergencyVaultTxBlocked(action.kind, detail, action.kind === 'emergency_pause' || Boolean(options.urgentGas));
+              const err = new ContractError(
+                409,
+                'vault_tx_pending',
+                `${detail}。需立即急停时，请在钱包页生成 pause() 调用并由冷 Owner 的独立账户提交，在途原哈希继续核对`,
+              );
+              if (options.throwOnError) throw err;
+              return { tx: null, error: err.message, errorCode: err.code };
+            }
           }
-          excludeVaultTxHashes = bypass.tipConfirmedHashes;
-          minAllowedNonce = bypass.maxPendingNonce;
-          this.log(
-            `在途 Vault 交易（${excludeVaultTxHashes.length} 笔，最高 nonce=${minAllowedNonce}）已获链尖回执且链上 nonce=${bypass.latestNonce} 已前进，放行应急 ${action.kind}`,
-          );
         } else {
           const err = new ContractError(409, 'vault_tx_pending', '已有在途 Vault 链上交易等待确认');
           if (options.throwOnError) throw err;
@@ -2742,7 +2956,12 @@ export class ApyxExecEngine {
 
       let plan;
       try {
-        plan = await planVaultOperatorTx(rpc, vaultAddr, opAddr, expectedCodeHash, action, { urgentGas: options.urgentGas });
+        plan = await planVaultOperatorTx(rpc, vaultAddr, opAddr, expectedCodeHash, action, {
+          urgentGas: rbfOverride ? true : options.urgentGas,
+          overrideNonce: rbfOverride?.nonce,
+          minMaxFeePerGas: rbfOverride?.minMaxFeePerGas,
+          minPriorityFeePerGas: rbfOverride?.minPriorityFeePerGas,
+        });
       } catch (error) {
         const errorCode = error instanceof ContractError ? error.code : undefined;
         if (options.throwOnError) {
@@ -2753,7 +2972,7 @@ export class ApyxExecEngine {
         return { tx: null, error: this.handleVaultTxFailure(error, action.kind), errorCode };
       }
 
-      if (minAllowedNonce >= 0 && plan.nonce <= minAllowedNonce) {
+      if (!rbfOverride && minAllowedNonce >= 0 && plan.nonce <= minAllowedNonce) {
         const detail = `计划 nonce(${plan.nonce}) 未越过在途 Vault 交易最高 nonce(${minAllowedNonce})，疑似链尖回退，已拒绝重用 nonce`;
         this.reportEmergencyVaultTxBlocked(action.kind, detail, true);
         const err = new ContractError(409, 'vault_tx_pending', detail);
@@ -2817,28 +3036,35 @@ export class ApyxExecEngine {
             throw new ContractError(502, 'tx_rejected', `以太坊节点拒绝 Vault 链上交易：${cleanReason}`);
           }
           await this.refreshWalletOnchainState(options.signal, true).catch(() => undefined);
-          return { tx: rejectedRec, error: this.handleVaultTxFailure(new ContractError(502, 'tx_rejected', cleanReason), signed.kind) };
+          return {
+            tx: rejectedRec,
+            broadcastOutcome: 'rejected',
+            error: this.handleVaultTxFailure(new ContractError(502, 'tx_rejected', cleanReason), signed.kind),
+          };
         }
         options.markDispatched?.();
+        const isUnknown = res.outcome === 'unknown';
+        const unknownReason = isUnknown ? sanitizeExecError(res.reason) : undefined;
         const sentRec: ApyxVaultTxRecord = {
           ...rec,
           status: 'sent',
           updatedAt: this.now(),
-          error: res.outcome === 'unknown' ? `广播结果待核对：${sanitizeExecError(res.reason)}` : options.reason,
+          error: isUnknown ? `广播结果待核对：${unknownReason}` : options.reason,
         };
         this.store.updateVaultTx(sentRec);
-        return { tx: sentRec };
+        return { tx: sentRec, broadcastOutcome: isUnknown ? 'unknown' : 'sent', ...(unknownReason ? { error: unknownReason } : {}) };
       } catch (error) {
         if (error instanceof ContractError) throw error;
         options.markDispatched?.();
+        const unknownReason = sanitizeExecError(error);
         const sentRec: ApyxVaultTxRecord = {
           ...rec,
           status: 'sent',
           updatedAt: this.now(),
-          error: `广播结果待核对：${sanitizeExecError(error)}`,
+          error: `广播结果待核对：${unknownReason}`,
         };
         this.store.updateVaultTx(sentRec);
-        return { tx: sentRec };
+        return { tx: sentRec, broadcastOutcome: 'unknown', error: unknownReason };
       }
     });
   }
@@ -3506,7 +3732,9 @@ export class ApyxExecEngine {
 
           const orphanReports = new Map<string, CowRemoteOrder>();
           const knownReports: [ApyxCowOrderRecord, CowRemoteOrder][] = [];
+          const remoteStatusByUid = new Map<string, CowRemoteOrder['status']>();
           for (const remote of remoteOrders) {
+            remoteStatusByUid.set(remote.uid.toLowerCase(), remote.status);
             const local = this.store.getCowOrder(remote.uid);
             if (!local && remote.owner !== tradeAddr && remote.onchainUser === tradeAddr) continue;
             if (remote.owner !== tradeAddr) throw new Error('CoW 历史订单 owner 与所查交易主体不一致');
@@ -3570,7 +3798,7 @@ export class ApyxExecEngine {
                 this.bootRecovered = false;
                 return;
               }
-              if (res.tx.status === 'sent') {
+              if (res.tx.status === 'sent' && res.broadcastOutcome !== 'unknown') {
                 const ackMs = this.now();
                 for (const uid of batch) {
                   const cur = this.store.getCowOrder(uid.toLowerCase());
@@ -3578,6 +3806,11 @@ export class ApyxExecEngine {
                     this.store.updateCowOrder({ ...cur, cancelRequestedAt: ackMs, updatedAt: ackMs });
                   }
                 }
+              } else if (res.broadcastOutcome === 'unknown') {
+                this.onAlert?.(
+                  'apyx-fault',
+                  `【Apyx Vault 冷启动作废广播待核对】交易 ${res.tx.txHash.slice(0, 12)}… 状态不确定（${res.error ?? 'unknown'}），继续按原哈希跟踪`,
+                );
               }
               this.log(`冷启动已发出 Vault 链上作废交易（${action.kind}），覆盖 ${batch.length} 笔远端孤儿挂单`);
             } else {
@@ -3596,10 +3829,25 @@ export class ApyxExecEngine {
             }
           }
           if (epoch !== this.walletEpoch) return;
-          const unsubmitted = this.store.listTrackingCowOrders('live').filter(o => o.walletMode === mode
-            && lower(o.owner) === tradeAddr && o.status === 'canceling' && o.cancelRequestedAt === null
-            && (mode === 'eoa' || !this.hasPendingVaultCancelFor(o)));
           if (historyError) throw new Error(historyError);
+          // P1-5：仅对未过期且远端非 cancelled/expired 的未送达撤单主动补撤并参与 bootRecovered 门禁，避免已过期/终态单永久卡死冷启动
+          const findUnsubmittedLiveCancels = () => {
+            const checkSec = Math.floor(this.now() / 1000);
+            return this.store.listTrackingCowOrders('live').filter(o => {
+              if (o.walletMode !== mode || lower(o.owner) !== tradeAddr) return false;
+              if (o.status !== 'canceling' || o.cancelRequestedAt !== null) return false;
+              if (checkSec >= o.validTo || !canCancelProvisionalState(o, checkSec)) return false;
+              const remSt = remoteStatusByUid.get(o.orderUid.toLowerCase());
+              if (remSt === 'cancelled' || remSt === 'expired') return false;
+              return mode === 'eoa' || !this.hasPendingVaultCancelFor(o);
+            });
+          };
+          const toResubmit = findUnsubmittedLiveCancels();
+          if (toResubmit.length > 0) {
+            await this.cancelOrderBatch(toResubmit, '冷启动主动补撤未送达活单', signal, { allowAfterTipReceipt: true });
+            if (epoch !== this.walletEpoch) return;
+          }
+          const unsubmitted = findUnsubmittedLiveCancels();
           if (unsubmitted.length > 0) {
             const action = mode === 'vault' ? 'Vault 待撤挂单尚未送达链上作废' : 'EOA 待撤挂单尚未送达订单簿';
             const msg = `冷启动仍有 ${unsubmitted.length} 笔 ${action}，已阻止启动实盘`;
@@ -3783,6 +4031,33 @@ export class ApyxExecEngine {
   }
 
   private async recoverInterruptedPositions(signal: AbortSignal): Promise<void> {
+    // R3 P1：先兜底扫描已归档（expired/canceled）仍残留活跃预对冲态的订单，以及已转 reorg_reverted 但关联活跃仓尚未闭环的记录
+    for (const order of this.store.listProvisionalReorgRecoveryOrders()) {
+      if (signal.aborted) break;
+      if (order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged') {
+        await this.handleProvisionalReorgNegation(
+          order,
+          `重启恢复检测到已归档（${order.status}）订单残留未终结预对冲态（${order.provisionalState}）`,
+          signal,
+        );
+        continue;
+      }
+      if (order.provisionalState === 'reorg_reverted' && order.positionId) {
+        const pos = this.store.getPosition(order.positionId);
+        if (!pos || pos.status === 'closed') continue;
+        const hasOpenLiveBuys = this.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && o.status === 'open');
+        const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
+        const needsBuyUnwind = order.side === 'buy_apx' && cmp(netShort, '0') > 0;
+        const needsCloseout = needsBuyUnwind
+          || pos.status !== 'attention'
+          || this.haltReason === null
+          || (hasOpenLiveBuys && this.status !== 'halted');
+        if (!needsCloseout) continue;
+        const fullReason = pos.attentionReason
+          ?? `CoW 单 ${order.orderUid.slice(0, 12)} 预确认成交遭链上深重组否定：重启恢复补完${order.side === 'buy_apx' ? '孤儿空单平清、异常标记与停机' : '卖单重组异常标记与停机'}`;
+        await this.finishProvisionalReorgNegation(order, pos, fullReason, signal);
+      }
+    }
     const activeLive = this.store.listActivePositions('live');
     for (const snapshot of activeLive) {
       if (signal.aborted) break;
@@ -3809,32 +4084,90 @@ export class ApyxExecEngine {
           continue;
         }
         if (pos.status === 'provisional_hedging') {
-          const res = await this.hedger.hedgePosition(pos.id, this.configState.config, signal, { provisional: true });
-          const latest = this.store.getPosition(pos.id);
-          if (res.ok && latest && latest.status === 'provisional_hedging') {
-            const latestOrder = this.store.listTrackingCowOrders('live').find(
-              o => o.side === 'buy_apx' && o.positionId === latest.id && o.provisionalState === 'provisional_hedging',
-            );
-            if (latestOrder) {
-              this.store.markProvisionalHedged(latestOrder.orderUid, latest.id, this.now());
-            } else {
-              this.store.updatePosition({ ...latest, status: 'provisional_hedged', updatedAt: this.now() });
+          await this.enqueuePositionWork(pos.id, async () => {
+            const latestBefore = this.store.positionForExecution(pos.id);
+            if (!latestBefore || latestBefore.status !== 'provisional_hedging') return;
+            const res = await this.hedger.hedgePosition(latestBefore.id, this.configState.config, signal, { provisional: true });
+            const latest = this.store.getPosition(pos.id);
+            if (res.ok && latest && latest.status === 'provisional_hedging') {
+              const latestOrder = this.store.listTrackingCowOrders('live').find(
+                o => o.side === 'buy_apx' && o.positionId === latest.id && o.provisionalState === 'provisional_hedging',
+              );
+              if (latestOrder) {
+                this.store.markProvisionalHedged(latestOrder.orderUid, latest.id, this.now());
+              } else {
+                this.store.updatePosition({ ...latest, status: 'provisional_hedged', updatedAt: this.now() });
+              }
             }
-          }
+          });
         }
+        continue;
+      }
+      // P1-2：扫描关联卖单 provisional_hedging 的活跃仓位，先核验规范链再续平空并 markProvisionalHedged（纳入 positionId 互斥）
+      const pendingProvSell = this.store.listTrackingCowOrders('live').find(
+        o => o.side === 'sell_apx' && o.positionId === pos.id && o.provisionalState === 'provisional_hedging',
+      );
+      if (pendingProvSell && pendingProvSell.provisionalSellRaw != null) {
+        const sellProvIssue = this.hedger.positionExecutionIssue(pos, { allowProvisionalSellUnwind: true });
+        if (sellProvIssue) {
+          if (sellProvIssue.code !== 'position_fill_pending') {
+            this.store.updatePosition({ ...pos, status: 'attention', attentionReason: sellProvIssue.reason, updatedAt: this.now() });
+            await this.triggerHalt(sellProvIssue.reason);
+          }
+          continue;
+        }
+        const canonStatus = await this.checkProvisionalOrderReorg(pendingProvSell, '冷启动恢复核验预平空卖单规范链状态', signal);
+        if (canonStatus !== 'canonical') continue;
+        const adlHaltReason = await this.enqueuePositionWork(pos.id, async (): Promise<string | null> => {
+          const latestPos = this.store.positionForExecution(pos.id);
+          const latestOrder = this.store.getCowOrder(pendingProvSell.orderUid);
+          if (
+            !latestPos || latestPos.status === 'closed' || latestPos.status === 'attention'
+            || !latestOrder || latestOrder.provisionalState !== 'provisional_hedging' || latestOrder.provisionalSellRaw == null
+          ) {
+            return null;
+          }
+          const netShort = sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty);
+          if (cmp(netShort, '0') > 0) {
+            const res = await this.hedger.unwindShort(latestPos.id, this.configState.config, signal, {
+              provisionalSoldApxRaw: BigInt(latestOrder.provisionalSellRaw),
+              preferMaker: true,
+            });
+            if (res.ok) {
+              this.store.markProvisionalHedged(latestOrder.orderUid, null, this.now());
+            }
+            if (res.adlDetected) {
+              const reason = `重启恢复卖单 2 确认预平空检测到 Binance ADL 漂移（缺口 ${res.adlDeficit ?? '0'} STRC），须人工核对`;
+              const after = this.store.getPosition(pos.id);
+              if (after && after.status !== 'closed' && after.status !== 'attention') {
+                this.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+              }
+              this.onAlert?.('apyx-fault', `【Apyx 预平空 ADL 漂移熔断】持仓 ${pos.id.slice(0, 8)} ${reason}`);
+              return reason;
+            }
+          } else {
+            this.store.markProvisionalHedged(latestOrder.orderUid, null, this.now());
+          }
+          return null;
+        });
+        if (adlHaltReason) await this.triggerHalt(adlHaltReason);
         continue;
       }
       if (!await this.checkPositionForExecution(pos)) continue;
       if (pos.status === 'hedging') {
-        const res = await this.hedger.hedgePosition(pos.id, this.configState.config, signal);
-        const latest = this.store.getPosition(pos.id);
-        if (res.ok && latest && latest.status === 'hedging') {
-          this.store.updatePosition({ ...latest, status: 'hedged', updatedAt: this.now() });
-          this.onAlert?.(
-            'apyx-progress',
-            `【Apyx 重启续对冲完成】持仓 ${pos.id.slice(0, 8)} 已补齐 STRCUSDT 对冲（累计空单 ${latest.hedgedStrcQty}）`,
-          );
-        }
+        await this.enqueuePositionWork(pos.id, async () => {
+          const latestBefore = this.store.positionForExecution(pos.id);
+          if (!latestBefore || latestBefore.status !== 'hedging') return;
+          const res = await this.hedger.hedgePosition(latestBefore.id, this.configState.config, signal);
+          const latest = this.store.getPosition(pos.id);
+          if (res.ok && latest && latest.status === 'hedging') {
+            this.store.updatePosition({ ...latest, status: 'hedged', updatedAt: this.now() });
+            this.onAlert?.(
+              'apyx-progress',
+              `【Apyx 重启续对冲完成】持仓 ${pos.id.slice(0, 8)} 已补齐 STRCUSDT 对冲（累计空单 ${latest.hedgedStrcQty}）`,
+            );
+          }
+        });
       } else if ((pos.status === 'unwinding' || pos.status === 'hedged') && BigInt(pos.apxSoldRaw) > 0n) {
         await this.unwindAfterSellFill(pos, signal);
       }
@@ -3956,6 +4289,7 @@ export class ApyxExecEngine {
     const pending = this.store.listPendingVaultTxs(this.vaultAddress()!).filter(tx => tx.operatorAddress.toLowerCase() === sender);
     if (pending.length === 0) return filledBuyTiers;
     const rpc = this.rpcForWallet(this.wallet, signal);
+    const deferredReplaced: { tx: ApyxVaultTxRecord; res: Awaited<ReturnType<typeof checkApproveReceipt>> }[] = [];
     for (const tx of pending) {
       if (signal.aborted || epoch !== this.walletEpoch) break;
       if (this.store.closeNeverBroadcast('vault', tx.txHash, this.now())) continue;
@@ -3970,6 +4304,12 @@ export class ApyxExecEngine {
         if (res.state === 'pending') {
           this.store.savePendingReceiptSearch('vault', tx.txHash, this.receiptSearches.get(tx.txHash));
           if (res.detail && res.detail !== tx.error) this.store.notePendingTx('vault', tx.txHash, res.detail, this.now());
+          continue;
+        }
+        // R3 P0：同拍双轨 RBF（created_at 升序可能先检到被替换原交易）将 replaced 延至本轮 confirmed/reverted 落盘后统一处理，
+        // 避免在伴生 RBF 尚未写入 confirmed 前误清 cancelRequestedAt 或误报 apyx-fault。
+        if (res.state === 'replaced') {
+          deferredReplaced.push({ tx, res });
           continue;
         }
         const nowMs = this.now();
@@ -4056,7 +4396,7 @@ export class ApyxExecEngine {
             }
           }
         } else {
-          // reverted / replaced：解除已送达锁以便下拍重试或人工介入
+          // reverted：解除已送达锁以便下拍重试或人工介入
           const resetUids = new Set(uids);
           for (const order of this.store.listTrackingCowOrders('live')) {
             if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
@@ -4065,15 +4405,93 @@ export class ApyxExecEngine {
                   ...order,
                   cancelRequestedAt: null,
                   updatedAt: nowMs,
-                  error: `Vault 链上撤单交易（${tx.kind}）${res.state === 'reverted' ? '回滚' : '被替换'}，待重发`,
+                  error: `Vault 链上撤单交易（${tx.kind}）回滚，待重发`,
                 });
               }
             }
           }
-          this.onAlert?.('apyx-fault', `【Apyx Vault 链上风控交易异常】动作 ${tx.kind}（${tx.txHash.slice(0, 12)}…）${res.state === 'reverted' ? '链上回滚' : '同 nonce 被替换'}`);
+          this.onAlert?.('apyx-fault', `【Apyx Vault 链上风控交易异常】动作 ${tx.kind}（${tx.txHash.slice(0, 12)}…）链上回滚`);
         }
       } catch (error) {
         this.log(`核对 Vault 链上交易回执失败：${sanitizeExecError(error)}`);
+      }
+    }
+
+    if (!signal.aborted && !this.closed && epoch === this.walletEpoch) {
+      for (const { tx, res } of deferredReplaced) {
+        if (signal.aborted || this.closed || epoch !== this.walletEpoch) break;
+        const nowMs = this.now();
+        const confirmedSiblings = this.store.listConfirmedVaultTxsByNonce(tx.vaultAddress, tx.operatorAddress, tx.nonce);
+        const replHash = res.replacementTxHash ? lower(res.replacementTxHash) : null;
+        const ownConfirmed = replHash
+          ? confirmedSiblings.find(c => lower(c.txHash) === replHash) ?? null
+          : confirmedSiblings[0] ?? null;
+        // R3 Round-2 P1：若替换哈希命中仍在 pending 的己方同 (vault, operator, nonce) 伴生 RBF 交易，
+        // 暂缓本拍结清（不标 replaced、不清 cancelRequestedAt、不发 apyx-fault），待伴生交易落库 confirmed/reverted 后下一拍统一收敛。
+        if (!ownConfirmed && replHash) {
+          const ownPendingSibling = this.store.listPendingVaultTxs(tx.vaultAddress).find(
+            p => lower(p.vaultAddress) === lower(tx.vaultAddress)
+              && lower(p.operatorAddress) === lower(tx.operatorAddress)
+              && p.nonce === tx.nonce
+              && lower(p.txHash) === replHash
+              && lower(p.txHash) !== lower(tx.txHash),
+          );
+          if (ownPendingSibling) {
+            this.log(
+              `Vault 交易 ${tx.kind}（${tx.txHash.slice(0, 12)}…，nonce ${tx.nonce}）命中的替代交易 ${ownPendingSibling.kind}（${ownPendingSibling.txHash.slice(0, 12)}…）仍在 pending，暂缓本拍结清待伴生交易落库后统一收敛`,
+            );
+            continue;
+          }
+        }
+        const changed = this.store.updateVaultTx({
+          ...tx,
+          status: 'replaced',
+          blockNumber: res.blockNumber,
+          blockHash: res.blockHash,
+          updatedAt: nowMs,
+          error: ownConfirmed
+            ? `已被己方同 nonce 交易 ${ownConfirmed.kind}（${ownConfirmed.txHash.slice(0, 12)}…）成功替换`
+            : res.detail ?? null,
+        }, true);
+        if (!changed) continue;
+
+        const resetUids = new Set(tx.orderUids.map(x => x.toLowerCase()));
+        if (ownConfirmed) {
+          this.log(
+            `Vault 交易 ${tx.kind}（${tx.txHash.slice(0, 12)}…，nonce ${tx.nonce}）已被己方同 nonce 伴生交易 ${ownConfirmed.kind}（${ownConfirmed.txHash.slice(0, 12)}…）成功替换，跳过异常误报`,
+          );
+          if (ownConfirmed.kind !== 'bump_epoch' && ownConfirmed.kind !== 'emergency_pause') {
+            const coveredUids = new Set(ownConfirmed.orderUids.map(x => x.toLowerCase()));
+            for (const order of this.store.listTrackingCowOrders('live')) {
+              if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
+                const uidLower = order.orderUid.toLowerCase();
+                if ((tx.kind !== 'invalidate_orders' || resetUids.has(uidLower)) && !coveredUids.has(uidLower)) {
+                  this.store.updateCowOrder({
+                    ...order,
+                    cancelRequestedAt: null,
+                    updatedAt: nowMs,
+                    error: `Vault 链上撤单交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，待重发`,
+                  });
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        for (const order of this.store.listTrackingCowOrders('live')) {
+          if (order.status === 'canceling' && order.walletMode === 'vault' && lower(order.owner) === lower(tx.vaultAddress)) {
+            if (tx.kind !== 'invalidate_orders' || resetUids.has(order.orderUid.toLowerCase())) {
+              this.store.updateCowOrder({
+                ...order,
+                cancelRequestedAt: null,
+                updatedAt: nowMs,
+                error: `Vault 链上撤单交易（${tx.kind}）被替换，待重发`,
+              });
+            }
+          }
+        }
+        this.onAlert?.('apyx-fault', `【Apyx Vault 链上风控交易异常】动作 ${tx.kind}（${tx.txHash.slice(0, 12)}…）同 nonce 被替换`);
       }
     }
     return filledBuyTiers;
@@ -4564,13 +4982,15 @@ export class ApyxExecEngine {
       return true;
     }
 
-    // 6) P1-13：开空前 Binance 可用保证金 / 维持保证金率 / 强平距离预检（15s 节流缓存，仅当连接器提供对应只读方法时生效）
+    // 6) P1-13 / P0-2：开空前按实际可同时在链上成交的总毛买单敞口校验 Binance 可用保证金 / 维持保证金率 / 强平距离
     if (this.mode === 'live' && this.hedger.configured()) {
-      const enabledTiers = cfg.tiers.filter(tier => tier.enabled);
-      const maxTierUsdc = enabledTiers.length > 0 ? Math.max(...enabledTiers.map(tier => tier.amountUsdc)) : 0;
-      const targetNotional = maxTierUsdc * cfg.hedgeRatio;
-      if (t - this.lastMarginPreflightAt >= MARGIN_PREFLIGHT_CACHE_MS || !this.lastMarginPreflightResult.ok) {
+      const nowSec = Math.floor(t / 1000);
+      const concurrentBuyUsdc = this.computeMaxConcurrentBuyExposureUsdc(cfg, nowSec, 0, this.onchainWallet);
+      const targetNotional = concurrentBuyUsdc * cfg.hedgeRatio;
+      const notionalIncreased = targetNotional > this.lastMarginPreflightNotional + 1e-6;
+      if (t - this.lastMarginPreflightAt >= MARGIN_PREFLIGHT_CACHE_MS || !this.lastMarginPreflightResult.ok || notionalIncreased) {
         this.lastMarginPreflightAt = t;
+        this.lastMarginPreflightNotional = targetNotional;
         try {
           this.lastMarginPreflightResult = await this.hedger.checkOpenMarginPreflight(targetNotional, signal);
         } catch (err) {
@@ -4583,6 +5003,55 @@ export class ApyxExecEngine {
       }
     }
     return false;
+  }
+
+  /** P0-2：计算当前实盘可同时在链上成交的最大毛买单敞口（有余额/授权物理封顶时按 min(毛敞口, min(余额, 授权)) 封顶）。 */
+  private computeMaxConcurrentBuyExposureUsdc(
+    cfg: ApyxExecConfig,
+    nowSec: number,
+    extraTierUsdc = 0,
+    walletOverride: ApyxOnchainWalletState | null = this.onchainWallet,
+  ): number {
+    const enabledTiersSum = cfg.tiers.filter(tier => tier.enabled).reduce((sum, tier) => sum + tier.amountUsdc, 0);
+    const activePositions = this.store.listActivePositions(this.mode);
+    const heldUsdc = activePositions.reduce((sum, p) => sum + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
+    const remainingBudget = Math.max(0, cfg.maxTotalUsdc - heldUsdc);
+    const singleGenTarget = Math.min(enabledTiersSum, remainingBudget);
+    const scope: BuyLadderScope = {
+      mode: this.mode,
+      walletMode: this.walletMode(),
+      tradingAddress: this.tradingAddress(),
+    };
+    const trackingBuys = this.store.listTrackingCowOrders(this.mode).filter(o => o.side === 'buy_apx');
+    const budget = computeBuyLadderBudget(trackingBuys, cfg, nowSec, scope);
+
+    let imminentRelayUsdc = 0;
+    if (extraTierUsdc === 0) {
+      for (let idx = 0; idx < cfg.tiers.length; idx++) {
+        const tier = cfg.tiers[idx]!;
+        if (!tier.enabled) continue;
+        const bucket = budget.buckets.get(idx);
+        const live = bucket?.live ?? [];
+        if (live.length === 1 && live[0]!.validTo > nowSec && isNearExpiryOpenTail(live[0]!, cfg, nowSec)) {
+          imminentRelayUsdc += tier.amountUsdc;
+        }
+      }
+    }
+
+    const rawGrossExposure = Math.max(
+      singleGenTarget,
+      budget.liveGrossUsdc + (extraTierUsdc > 0 ? extraTierUsdc : imminentRelayUsdc),
+    );
+    const hardGrossCap = Math.max(0, 2 * cfg.maxTotalUsdc - heldUsdc);
+    const cappedByHardMax = Math.min(hardGrossCap, rawGrossExposure);
+
+    if (walletOverride) {
+      const walletBal = scaleBigInt(BigInt(walletOverride.usdcBalanceRaw), APYX_DECIMALS.usdc, 4);
+      const walletAllow = scaleBigInt(BigInt(walletOverride.usdcAllowanceRaw), APYX_DECIMALS.usdc, 4);
+      const physicalCap = Math.max(0, Math.min(walletBal, walletAllow));
+      return Math.min(cappedByHardMax, physicalCap);
+    }
+    return cappedByHardMax;
   }
 
   private dailyLossReason(at: number, cfg: ApyxExecConfig, mode: ApyxExecMode = this.mode): string | null {
@@ -4962,7 +5431,7 @@ export class ApyxExecEngine {
     };
   }
 
-  /** 红线 #2 (d)：当 >2 块重组否定先前 2 确认预对冲成交时，自动 reduceOnly 平清预对冲空单、标异常并熔断停机告警。 */
+  /** 红线 #2 (d)：当 >2 块重组否定先前 2 确认预对冲成交时，先单事务原子落盘状态，再异步 reduceOnly 平清预对冲空单并停机告警。 */
   private async handleProvisionalReorgNegation(
     order: ApyxCowOrderRecord,
     detail: string,
@@ -4970,14 +5439,23 @@ export class ApyxExecEngine {
   ): Promise<void> {
     const reverted = this.store.markProvisionalReorgReverted(order.orderUid, detail, this.now());
     if (!reverted) return;
-    const fullReason = `CoW 单 ${order.orderUid.slice(0, 12)} 预确认成交遭链上深重组否定：${detail}`;
+    await this.finishProvisionalReorgNegation(reverted.order, reverted.position, reverted.fullReason, signal);
+  }
+
+  /** R3 P1：执行预对冲重组否定后的异步闭环（买单 reduceOnly 平清孤儿空单、确认 attention 标记、熔断停机与告警）。 */
+  private async finishProvisionalReorgNegation(
+    order: ApyxCowOrderRecord,
+    position: ApyxPositionRecord | null,
+    fullReason: string,
+    signal: AbortSignal,
+  ): Promise<void> {
     this.log(fullReason);
     this.onAlert?.('apyx-fault', `【Apyx 深重组否定预对冲】${fullReason}`);
-    if (order.side === 'buy_apx' && reverted.position) {
-      const posId = reverted.position.id;
+    if (order.side === 'buy_apx' && position) {
+      const posId = position.id;
       await this.enqueuePositionWork(posId, async () => {
         const latest = this.store.getPosition(posId);
-        if (!latest) return;
+        if (!latest || latest.status === 'closed') return;
         const netShort = sub(latest.hedgedStrcQty, latest.unwoundStrcQty);
         if (cmp(netShort, '0') > 0) {
           await this.hedger.unwindShort(latest.id, this.configState.config, signal, {
@@ -4986,7 +5464,7 @@ export class ApyxExecEngine {
           });
         }
         const afterUnwind = this.store.getPosition(posId);
-        if (afterUnwind && afterUnwind.status !== 'attention') {
+        if (afterUnwind && afterUnwind.status !== 'closed' && afterUnwind.status !== 'attention') {
           this.store.updatePosition({
             ...afterUnwind,
             status: 'attention',
@@ -4995,19 +5473,23 @@ export class ApyxExecEngine {
           });
         }
       });
-    } else if (order.side === 'sell_apx' && reverted.position) {
+    } else if (order.side === 'sell_apx' && position) {
       // P0-2（红线 #2 d）：退出卖单 2 确认预平空遭深重组否定时，链上仍持有 apxUSD 而 STRC 空单可能已平清（裸多风险），必须转 attention 阻断静默复启
-      const posId = reverted.position.id;
-      const sellReorgReason = `${fullReason}；退出卖单预平空遭重组否定，链上仍持有 apxUSD 而 STRC 空单已平清（裸多风险），请立即人工核对并重补对冲或卖出`;
+      const posId = position.id;
+      const sellReorgReason = fullReason.includes('退出卖单预平空遭重组否定')
+        ? fullReason
+        : `${fullReason}；退出卖单预平空遭重组否定，链上仍持有 apxUSD 而 STRC 空单已平清（裸多风险），请立即人工核对并重补对冲或卖出`;
       await this.enqueuePositionWork(posId, async () => {
         const latest = this.store.getPosition(posId);
         if (!latest || latest.status === 'closed') return;
-        this.store.updatePosition({
-          ...latest,
-          status: 'attention',
-          attentionReason: sellReorgReason,
-          updatedAt: this.now(),
-        });
+        if (latest.status !== 'attention' || latest.attentionReason !== sellReorgReason) {
+          this.store.updatePosition({
+            ...latest,
+            status: 'attention',
+            attentionReason: sellReorgReason,
+            updatedAt: this.now(),
+          });
+        }
       });
     }
     await this.triggerHalt(fullReason);
@@ -5102,12 +5584,12 @@ export class ApyxExecEngine {
     sold: bigint,
     bought: bigint,
     signal: AbortSignal,
-  ): Promise<boolean> {
-    if (local.mode !== 'live' || local.provisionalState !== null || !this.wallet) return false;
+  ): Promise<CowFillResult> {
+    if (local.mode !== 'live' || local.provisionalState !== null || !this.wallet) return NO_COW_FILL;
     const orphan = local.side === 'buy_apx' ? local.tierIndex === null : local.positionId === null;
-    if (orphan || this.store.wasArchivedCowOrder(local.orderUid)) return false;
-    if (this.tradingAddress() !== local.owner.toLowerCase() || this.walletMode() !== local.walletMode) return false;
-    if (!isTrackingCowStatus(local.status)) return false;
+    if (orphan || this.store.wasArchivedCowOrder(local.orderUid)) return NO_COW_FILL;
+    if (this.tradingAddress() !== local.owner.toLowerCase() || this.walletMode() !== local.walletMode) return NO_COW_FILL;
+    if (!isTrackingCowStatus(local.status)) return NO_COW_FILL;
 
     const epoch = this.walletEpoch;
     let prov;
@@ -5115,9 +5597,9 @@ export class ApyxExecEngine {
       const rpc = this.rpcForWallet(this.wallet, signal);
       prov = await readOnchainCowProvisionalFill(rpc, local, sold, bought, this.provisionalConfirmations);
     } catch {
-      return false;
+      return NO_COW_FILL;
     }
-    if (!prov || epoch !== this.walletEpoch || signal.aborted) return false;
+    if (!prov || epoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
 
     const cfg = this.configState.config;
     if (local.side === 'buy_apx') {
@@ -5137,44 +5619,68 @@ export class ApyxExecEngine {
         blockHash: prov.blockHash,
         updatedAt: this.now(),
       });
-      if (!claim) return false;
-      const res = await this.hedger.hedgePosition(claim.position.id, cfg, signal, { provisional: true });
-      if (res.ok) {
-        this.store.markProvisionalHedged(local.orderUid, claim.position.id, this.now());
-        this.onAlert?.(
-          'apyx-progress',
-          `【Apyx 2 确认快轨预对冲完成】CoW 买单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预做空 STRCUSDT ${res.filledQty}（均价 $${res.avgPrice ?? '-'}），槽位将待 finalized 终局后再释放`,
-        );
-      }
-      return true;
+      if (!claim) return NO_COW_FILL;
+      // P0-3：买单预对冲状态推进纳入 positionId 串行互斥
+      await this.enqueuePositionWork(claim.position.id, async () => {
+        const latestPos = this.store.getPosition(claim.position.id);
+        if (!latestPos || latestPos.status !== 'provisional_hedging') return;
+        const res = await this.hedger.hedgePosition(latestPos.id, cfg, signal, { provisional: true });
+        if (res.ok) {
+          this.store.markProvisionalHedged(local.orderUid, latestPos.id, this.now());
+          this.onAlert?.(
+            'apyx-progress',
+            `【Apyx 2 确认快轨预对冲完成】CoW 买单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预做空 STRCUSDT ${res.filledQty}（均价 $${res.avgPrice ?? '-'}），槽位将待 finalized 终局后再释放`,
+          );
+        }
+      });
+      // P1-8：买单 2-conf 预对冲落盘后返回实盘成交摘要，驱动统一 needsPostFillRefresh 与 unverifiedLiveBuyFills 扣减
+      return { isLiveFill: true, buyUsdcRaw: BigInt(prov.sold), blockNumber: prov.blockNumber };
     }
 
-    const claim = this.store.claimProvisionalSellFill({
-      orderUid: local.orderUid,
-      executedSellRaw: prov.sold,
-      executedBuyRaw: prov.bought,
-      blockNumber: prov.blockNumber,
-      blockHash: prov.blockHash,
-      updatedAt: this.now(),
-    });
-    if (!claim) return false;
-    const netShort = sub(claim.position.hedgedStrcQty, claim.position.unwoundStrcQty);
-    if (cmp(netShort, '0') > 0) {
-      const res = await this.hedger.unwindShort(claim.position.id, cfg, signal, {
-        provisionalSoldApxRaw: sold,
-        preferMaker: true,
+    const targetPosId = local.positionId!;
+    // P0-3 + P2-5：卖单 2-conf 预平空纳入 positionId 串行互斥，并在检测到 ADL 漂移时立即告警熔断
+    const sellOutcome = await this.enqueuePositionWork(targetPosId, async (): Promise<{ claimed: boolean; adlHaltReason: string | null }> => {
+      const claim = this.store.claimProvisionalSellFill({
+        orderUid: local.orderUid,
+        executedSellRaw: prov.sold,
+        executedBuyRaw: prov.bought,
+        blockNumber: prov.blockNumber,
+        blockHash: prov.blockHash,
+        updatedAt: this.now(),
       });
-      if (res.ok) {
+      if (!claim) return { claimed: false, adlHaltReason: null };
+      const netShort = sub(claim.position.hedgedStrcQty, claim.position.unwoundStrcQty);
+      if (cmp(netShort, '0') > 0) {
+        const res = await this.hedger.unwindShort(claim.position.id, cfg, signal, {
+          provisionalSoldApxRaw: sold,
+          preferMaker: true,
+        });
+        if (res.ok) {
+          this.store.markProvisionalHedged(local.orderUid, null, this.now());
+          this.onAlert?.(
+            'apyx-progress',
+            `【Apyx 2 确认快轨预平空完成】CoW 卖单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预平空 STRCUSDT ${res.filledQty}，等待 finalized 终局结清`,
+          );
+        }
+        if (res.adlDetected) {
+          const reason = `卖单 2 确认快轨预平空过程中检测到 Binance ADL 漂移（缺口 ${res.adlDeficit ?? '0'} STRC），已平清远端可平空仓，须人工核对`;
+          const after = this.store.getPosition(claim.position.id);
+          if (after && after.status !== 'closed' && after.status !== 'attention') {
+            this.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+          }
+          this.onAlert?.('apyx-fault', `【Apyx 预平空 ADL 漂移熔断】持仓 ${claim.position.id.slice(0, 8)} ${reason}`);
+          return { claimed: true, adlHaltReason: reason };
+        }
+      } else {
         this.store.markProvisionalHedged(local.orderUid, null, this.now());
-        this.onAlert?.(
-          'apyx-progress',
-          `【Apyx 2 确认快轨预平空完成】CoW 卖单 ${local.orderUid.slice(0, 12)} 已在区块 #${prov.blockNumber}（${prov.confirmations} 确认）预平空 STRCUSDT ${res.filledQty}，等待 finalized 终局结清`,
-        );
       }
-    } else {
-      this.store.markProvisionalHedged(local.orderUid, null, this.now());
+      return { claimed: true, adlHaltReason: null };
+    });
+    if (sellOutcome.adlHaltReason) {
+      await this.triggerHalt(sellOutcome.adlHaltReason);
     }
-    return true;
+    if (!sellOutcome.claimed) return NO_COW_FILL;
+    return { isLiveFill: true, buyUsdcRaw: 0n, blockNumber: prov.blockNumber };
   }
 
   private async markCowAttention(order: ApyxCowOrderRecord, detail: string, fill?: { sold: bigint; bought: bigint }): Promise<void> {
@@ -5289,24 +5795,31 @@ export class ApyxExecEngine {
       const fill = chainFill ?? await this.tryReadCowFill(local, signal);
       // 红线 #2：当主网 finalized 尚未覆盖该成交时，先走 >=2 确认快轨预对冲（绝不释放槽位）；若先前已预对冲则持续检测深重组。
       if (!fill || (fill.amount === 0n && !fill.coversExpiry)) {
+        let provFill: CowFillResult = NO_COW_FILL;
         if (local.provisionalState === null) {
-          await this.maybeExecuteProvisionalPreHedge(local, sold, bought, signal);
+          provFill = await this.maybeExecuteProvisionalPreHedge(local, sold, bought, signal);
         } else {
           await this.checkProvisionalOrderReorg(local, '等待 finalized 期间检测预确认区块规范性', signal);
         }
-        if (!fill) return NO_COW_FILL;
-        this.notePendingCowOrder(local, `CoW 报全额成交，主网 finalized 的 filledAmount=${fill.amount}，等待最终链覆盖有效期及结算宽限`);
-        return NO_COW_FILL;
+        if (!fill) return provFill;
+        if (!provFill.isLiveFill) {
+          this.notePendingCowOrder(local, `CoW 报全额成交，主网 finalized 的 filledAmount=${fill.amount}，等待最终链覆盖有效期及结算宽限`);
+        }
+        return provFill;
       }
-      // finalized 已覆盖有效期且宽限已过但链上仍为 0 成交，且曾做过预对冲 -> 确定性深重组否定成交，立即自动平清预对冲空单并熔断停机（红线 #2 d）
+      // R3 P1：finalized 已覆盖有效期且宽限已过但链上仍为 0 成交，且曾做过预对冲 -> 单事务原子归档并转 reorg_reverted / 标仓 / 写停机，再异步平空与停机
       if (fill.amount === 0n && fill.coversExpiry && afterGrace
           && (local.provisionalState === 'provisional_hedging' || local.provisionalState === 'provisional_hedged')) {
-        await this.handleProvisionalReorgNegation(
+        const archived = this.store.archiveFinalizedProvisionalNegation(
           local,
+          'expired',
+          fill,
           '主网 finalized 已覆盖订单有效期与结算宽限且 filledAmount=0，确认先前 2 确认预对冲成交未进入最终链',
-          signal,
+          this.now(),
         );
-        this.store.confirmCowArchive(local, 'expired', fill, this.now());
+        if (archived) {
+          await this.finishProvisionalReorgNegation(archived.order, archived.position, archived.fullReason, signal);
+        }
         return NO_COW_FILL;
       }
       if (!await this.verifyCowAmounts(local, fill, sold, bought, signal) || fill.walletEpoch !== this.walletEpoch || signal.aborted) return NO_COW_FILL;
@@ -5471,14 +5984,23 @@ export class ApyxExecEngine {
       // Vault 的 invalidateOrders 只会把零写成 max；EOA 自行调用 GPv2 则可能覆盖先前成交。
       await this.markCowAttention(current, `${detail}，实际收付待核`);
     } else {
-      if (current.provisionalState === 'provisional_hedging' || current.provisionalState === 'provisional_hedged') {
-        await this.handleProvisionalReorgNegation(
+      const hadActiveProvisional = current.provisionalState === 'provisional_hedging' || current.provisionalState === 'provisional_hedged';
+      const finalStatus = invalidated ? 'canceled' : 'expired';
+      if (hadActiveProvisional) {
+        // R3 P1：单事务原子归档 + reorg_reverted + 仓位异常 + 持久 halt_reason，消除归档与重组否定间的崩溃半状态
+        const archived = this.store.archiveFinalizedProvisionalNegation(
           current,
+          finalStatus,
+          fill,
           `${detail}，最终链确认该预对冲订单已${invalidated ? '链上作废' : '过期零成交'}`,
-          signal,
+          this.now(),
         );
+        if (archived) {
+          await this.finishProvisionalReorgNegation(archived.order, archived.position, archived.fullReason, signal);
+        }
+      } else {
+        this.store.confirmCowArchive(current, finalStatus, fill, this.now());
       }
-      this.store.confirmCowArchive(current, invalidated ? 'canceled' : 'expired', fill, this.now());
     }
     return NO_COW_FILL;
   }
@@ -5490,51 +6012,62 @@ export class ApyxExecEngine {
     deltaUsdcRaw: bigint,
     signal: AbortSignal,
   ): Promise<void> {
-    const cfg = this.configState.config;
-    const apxNum = scaleBigInt(deltaApxRaw, APYX_DECIMALS.apxUsd, 6);
-    const usdcNum = scaleBigInt(deltaUsdcRaw, APYX_DECIMALS.usdc, 6);
-    const avgPrice = pos.entryAvgPriceUsd;
+    await this.enqueuePositionWork(pos.id, async () => {
+      const latest = this.store.getPosition(pos.id);
+      if (!latest || latest.status !== 'hedging') return;
+      const cfg = this.configState.config;
+      const apxNum = scaleBigInt(deltaApxRaw, APYX_DECIMALS.apxUsd, 6);
+      const usdcNum = scaleBigInt(deltaUsdcRaw, APYX_DECIMALS.usdc, 6);
+      const avgPrice = latest.entryAvgPriceUsd;
 
-    const hedgeRes = await this.hedger.hedgePosition(pos.id, cfg, signal);
-    const updated = this.store.getPosition(pos.id);
-    if (hedgeRes.ok && updated?.status === 'hedging') {
-      this.store.updatePosition({ ...updated, status: 'hedged', updatedAt: this.now() });
-      this.onAlert?.(
-        'apyx-progress',
-        `【Apyx 接针成交并完成对冲】${order.mode === 'live' ? '实盘' : '观察'}买入 ${apxNum.toFixed(2)} apxUSD（均价 $${avgPrice.toFixed(4)}，花 $${usdcNum.toFixed(2)} USDC），同步做空 STRCUSDT ${hedgeRes.filledQty}（均价 $${hedgeRes.avgPrice ?? '-'}）`,
-      );
-    }
+      const hedgeRes = await this.hedger.hedgePosition(latest.id, cfg, signal);
+      const updated = this.store.getPosition(latest.id);
+      if (hedgeRes.ok && updated?.status === 'hedging') {
+        this.store.updatePosition({ ...updated, status: 'hedged', updatedAt: this.now() });
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 接针成交并完成对冲】${order.mode === 'live' ? '实盘' : '观察'}买入 ${apxNum.toFixed(2)} apxUSD（均价 $${avgPrice.toFixed(4)}，花 $${usdcNum.toFixed(2)} USDC），同步做空 STRCUSDT ${hedgeRes.filledQty}（均价 $${hedgeRes.avgPrice ?? '-'}）`,
+        );
+      }
+    });
   }
 
   private async unwindAfterSellFill(
     pos: ApyxPositionRecord,
     signal: AbortSignal,
   ): Promise<void> {
-    if (pos.status === 'attention') return;
-    let adlDetected = false;
-    let adlDeficit = '0';
-    if (cmp(pos.hedgedStrcQty, pos.unwoundStrcQty) > 0) {
-      const unwind = await this.hedger.unwindShort(pos.id, this.configState.config, signal, { preferMaker: true });
-      if (!unwind.ok) return;
-      if (unwind.adlDetected) {
-        adlDetected = true;
-        adlDeficit = unwind.adlDeficit ?? '0';
-      }
-    }
-    this.tryFinalizePosition(pos.id, false);
-    // P3-1：若卖出后平空检测到 ADL 漂移截断且账本仍剩残余空单未能结仓，立即转 attention 并停机告警（不依赖下一拍 running/paused 轮询）
-    if (adlDetected) {
-      const after = this.store.getPosition(pos.id);
-      if (after && after.status !== 'closed' && after.status !== 'attention') {
-        const netShort = sub(after.hedgedStrcQty, after.unwoundStrcQty);
-        const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
-        if (!isZero(netShort) && cmp(netShort, minStep) >= 0) {
-          const reason = `平空过程中检测到 Binance ADL 漂移（缺口 ${adlDeficit} STRC），已平清远端可平空仓但账本仍剩 ${netShort} STRC，须人工核对`;
-          this.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: this.now() });
-          this.onAlert?.('apyx-fault', `【Apyx ADL 漂移待核对】持仓 ${after.id.slice(0, 8)} ${reason}`);
-          await this.triggerHalt(reason);
+    const adlHaltReason = await this.enqueuePositionWork(pos.id, async (): Promise<string | null> => {
+      const latest = this.store.getPosition(pos.id);
+      if (!latest || latest.status === 'closed' || latest.status === 'attention') return null;
+      let adlDetected = false;
+      let adlDeficit = '0';
+      if (cmp(latest.hedgedStrcQty, latest.unwoundStrcQty) > 0) {
+        const unwind = await this.hedger.unwindShort(latest.id, this.configState.config, signal, { preferMaker: true });
+        if (!unwind.ok) return null;
+        if (unwind.adlDetected) {
+          adlDetected = true;
+          adlDeficit = unwind.adlDeficit ?? '0';
         }
       }
+      this.tryFinalizePosition(latest.id, false);
+      // P3-1：若卖出后平空检测到 ADL 漂移截断且账本仍剩残余空单未能结仓，立即转 attention 并停机告警（不依赖下一拍 running/paused 轮询）
+      if (adlDetected) {
+        const after = this.store.getPosition(latest.id);
+        if (after && after.status !== 'closed' && after.status !== 'attention') {
+          const netShort = sub(after.hedgedStrcQty, after.unwoundStrcQty);
+          const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
+          if (!isZero(netShort) && cmp(netShort, minStep) >= 0) {
+            const reason = `平空过程中检测到 Binance ADL 漂移（缺口 ${adlDeficit} STRC），已平清远端可平空仓但账本仍剩 ${netShort} STRC，须人工核对`;
+            this.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+            this.onAlert?.('apyx-fault', `【Apyx ADL 漂移待核对】持仓 ${after.id.slice(0, 8)} ${reason}`);
+            return reason;
+          }
+        }
+      }
+      return null;
+    });
+    if (adlHaltReason) {
+      await this.triggerHalt(adlHaltReason);
     }
   }
 
@@ -5542,6 +6075,8 @@ export class ApyxExecEngine {
     const pos = this.store.getPosition(positionId);
     if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
     if (this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
+    // P0-3：无论是否 forceClose，只要该仓仍存在未终局 provisional_hedging/provisional_hedged 买单或卖单，禁止提前标为 closed
+    if (this.store.hasActiveProvisionalOrderForPosition(positionId)) return;
     const soldApx = BigInt(pos.apxSoldRaw);
     const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
     const minStep = this.hedger.lastRules()?.minQty ?? '0.01';
@@ -5964,7 +6499,7 @@ export class ApyxExecEngine {
         );
       }
 
-      // S5：退出卖单发单前先查 CoW quote 动态定价（结合 Curve 现货与非紧急目标底线，减少过紧挂死或白丢 solver 价差改善）
+      // S5 + P2-3：退出卖单发单前先查 CoW quote 动态定价，回包后复核 closed/walletEpoch/仓位状态并对 quote 应用 [0.5, 1.05] 安全带
       const cowQuotePrice = await this.fetchCowExitQuotePrice(
         actualSell,
         tradeAddr,
@@ -5972,9 +6507,58 @@ export class ApyxExecEngine {
         urgent,
         signal,
       );
+      if (signal.aborted || this.closed) {
+        if (markDispatched && this.closed) throw new ContractError(503, 'stopping', '服务已关闭');
+        return;
+      }
+      if (
+        walletEpoch !== this.walletEpoch
+        || !this.wallet
+        || this.walletMode() !== curMode
+        || this.operatorAddress() !== opAddr
+        || this.tradingAddress() !== tradeAddr
+        || this.vaultAddress() !== vaultAddr
+      ) {
+        throw new ContractError(409, 'wallet_changed', '获取 CoW 退出报价期间钱包或金库配置已变更，已中止本次退出卖单');
+      }
+      if (!markDispatched && (this.draining || (this.status !== 'running' && this.status !== 'paused'))) {
+        return;
+      }
+      const posAfterQuote = this.store.getPosition(positionId);
+      if (!posAfterQuote || posAfterQuote.status === 'closed') {
+        if (markDispatched && posAfterQuote?.status === 'closed') throw new ContractError(409, 'already_closed', '获取 CoW 退出报价期间持仓已平仓结清');
+        return;
+      }
+      if (
+        posAfterQuote.status === 'hedging'
+        || posAfterQuote.status === 'provisional_hedging'
+        || posAfterQuote.status === 'provisional_hedged'
+        || posAfterQuote.status === 'attention'
+      ) {
+        if (markDispatched) throw new ContractError(409, 'invalid_status', `持仓当前状态（${posAfterQuote.status}）不可发退出卖单`);
+        return;
+      }
+      const issueAfterQuote = this.hedger.positionExecutionIssue(posAfterQuote);
+      if (issueAfterQuote) throw new ContractError(409, issueAfterQuote.code, issueAfterQuote.reason);
+      if (isPositionApxCleared(posAfterQuote)) return;
+      if (this.store.listTrackingCowOrders(posAfterQuote.mode).some(o => o.side === 'sell_apx' && o.positionId === posAfterQuote.id)) {
+        return;
+      }
+      const remAfterQuote = BigInt(posAfterQuote.apxQtyRaw) - BigInt(posAfterQuote.apxSoldRaw);
+      if (remAfterQuote < actualSell) return;
+
       let finalSellLimitPrice = pricing.sellLimitPrice;
-      if (cowQuotePrice !== null && cowQuotePrice > 0) {
-        const quoteNetLimit = cowQuotePrice * (1 - latestCfg.exitDiscountBps / 10_000);
+      const saneCowQuotePrice = cowQuotePrice !== null
+        && Number.isFinite(cowQuotePrice)
+        && cowQuotePrice >= 0.5
+        && cowQuotePrice <= 1.05
+        ? cowQuotePrice
+        : null;
+      if (cowQuotePrice !== null && saneCowQuotePrice === null) {
+        this.log(`忽略越界 CoW 退出报价（$${cowQuotePrice} 超出安全区间 [0.5, 1.05]），回退本地定价 $${pricing.sellLimitPrice.toFixed(6)}`);
+      }
+      if (saneCowQuotePrice !== null) {
+        const quoteNetLimit = saneCowQuotePrice * (1 - latestCfg.exitDiscountBps / 10_000);
         if (urgent) {
           // 紧急退出：若 CoW quote 优于 Curve 现货则取更高价；若略低（<=1.5%）则贴近真实成交价提高成交率
           finalSellLimitPrice = quoteNetLimit >= pricing.sellLimitPrice
@@ -6024,6 +6608,9 @@ export class ApyxExecEngine {
         walletState.vault,
         walletState.onchain,
       );
+      if (sellWindow.invalidReason) {
+        throw new ContractError(409, 'order_window_invalid', sellWindow.invalidReason);
+      }
       const liveValidTo = sellWindow.validTo;
       const diskWallet = this.requireActiveWalletOnDisk();
       const opKey = walletOperatorPrivateKey(diskWallet);
@@ -6331,9 +6918,19 @@ export class ApyxExecEngine {
       }
       return { nonOverlappingHeldRaw, provisionalAccountedOrderRaw };
     };
-    const fitsTotalBudget = (effectiveUsdc: number, trackingOrders: readonly ApyxCowOrderRecord[]) => {
+    const fitsTotalBudget = (
+      effectiveUsdc: number,
+      liveGrossUsdc: number,
+      newTierUsdc: number,
+      trackingOrders: readonly ApyxCowOrderRecord[],
+    ) => {
       const { nonOverlappingHeldRaw } = computeProvisionalBudgetOverlap(trackingOrders);
-      return nonOverlappingHeldRaw + BigInt(Math.round(effectiveUsdc * 1e6)) <= maxTotalRaw;
+      if (nonOverlappingHeldRaw + BigInt(Math.round(effectiveUsdc * 1e6)) > maxTotalRaw) return false;
+      // P0-2：未过期活单毛敞口硬顶 heldUsdc + liveGrossUsdc + newTierUsdc <= 2 * cfg.maxTotalUsdc（封死多代活单叠加超 2x）
+      const activeHeldRaw = this.store.listActivePositions(this.mode).reduce((s, p) => s + BigInt(p.entryUsdcRaw), 0n);
+      const liveGrossRaw = BigInt(Math.round(liveGrossUsdc * 1e6));
+      const newTierRaw = BigInt(Math.round(newTierUsdc * 1e6));
+      return activeHeldRaw + liveGrossRaw + newTierRaw <= maxTotalRaw * 2n;
     };
     const rolloverCancelTargets: ApyxCowOrderRecord[] = [];
     for (let idx = 0; idx < cfg.tiers.length; idx++) {
@@ -6345,7 +6942,7 @@ export class ApyxExecEngine {
       const before = this.now();
       const beforeTracking = this.store.listTrackingCowOrders(this.mode);
       const planned = planBuyTier(beforeTracking, cfg, scope, idx, Math.floor(before / 1000));
-      if (!planned || !fitsTotalBudget(planned.effectiveUsdc, beforeTracking)) continue;
+      if (!planned || !fitsTotalBudget(planned.effectiveUsdc, planned.liveGrossUsdc, tier.amountUsdc, beforeTracking)) continue;
       // 每笔实盘金库订单使用签名前的同一次角色、护栏和代次快照。
       const tierState = isVaultLive ? await this.refreshWalletOnchainState(signal, true) : null;
       if (!this.isQuoteContextValid(tickEpoch, tickSessionId) || this.wallet !== signingWallet) break;
@@ -6357,7 +6954,7 @@ export class ApyxExecEngine {
       const stepTracking = isVaultLive ? this.store.listTrackingCowOrders(this.mode) : beforeTracking;
       const plan = isVaultLive ? planBuyTier(stepTracking, cfg, scope, idx, stepNowSec) : planned;
       if (!plan || plan.openRelayTail?.orderUid !== planned.openRelayTail?.orderUid
-        || (isVaultLive && !fitsTotalBudget(plan.effectiveUsdc, stepTracking))) continue;
+        || (isVaultLive && !fitsTotalBudget(plan.effectiveUsdc, plan.liveGrossUsdc, tier.amountUsdc, stepTracking))) continue;
       const { openRelayTail } = plan;
       const tierVault = tierState?.vault ?? null;
       const tierWallet = isVaultLive ? tierState?.onchain ?? null : this.onchainWallet;
@@ -6422,6 +7019,25 @@ export class ApyxExecEngine {
         if (!tierWallet || BigInt(tierWallet.usdcBalanceRaw) < requiredRaw || BigInt(tierWallet.usdcAllowanceRaw) < requiredRaw
           || (postFill.conservativeUsdcBalRaw !== null && postFill.conservativeUsdcBalRaw < requiredRaw)
           || (postFill.conservativeUsdcAllowRaw !== null && postFill.conservativeUsdcAllowRaw < requiredRaw)) continue;
+        // P0-2：接力新单导致毛敞口超过已预检敞口或 1x maxTotalUsdc（且无链上余额/授权物理封顶）时，按实际可同时成交总毛敞口复核 Binance 保证金
+        if (this.hedger.configured()) {
+          const stepExecutableGrossUsdc = this.computeMaxConcurrentBuyExposureUsdc(cfg, stepNowSec, tier.amountUsdc, tierWallet);
+          const stepProjectedNotional = stepExecutableGrossUsdc * cfg.hedgeRatio;
+          if (stepProjectedNotional > this.lastMarginPreflightNotional + 1e-6 || !this.lastMarginPreflightResult.ok) {
+            this.lastMarginPreflightAt = stepNowMs;
+            this.lastMarginPreflightNotional = stepProjectedNotional;
+            try {
+              this.lastMarginPreflightResult = await this.hedger.checkOpenMarginPreflight(stepProjectedNotional, signal);
+            } catch (err) {
+              this.lastMarginPreflightResult = { ok: false, reason: `Binance 保证金预检失败：${sanitizeExecError(err)}` };
+            }
+            if (!this.isQuoteContextValid(tickEpoch, tickSessionId) || this.wallet !== signingWallet) break;
+            if (!this.lastMarginPreflightResult.ok) {
+              this.blockReason = this.lastMarginPreflightResult.reason ?? 'Binance 账户可用保证金不足以覆盖重叠接力并发买单敞口，暂停挂接力新单';
+              continue;
+            }
+          }
+        }
         if (!strcRules || hedgePrice === null) continue;
         const hedgeCheck = this.hedger.checkTierHedgeable({
           amountUsdc: tier.amountUsdc,
@@ -6459,6 +7075,10 @@ export class ApyxExecEngine {
         tierWallet,
         shortVaultTtl,
       );
+      if (buyWindow.invalidReason) {
+        this.log(`跳过第 ${idx} 档 CoW 买单：${buyWindow.invalidReason}`);
+        continue;
+      }
       const validTo = buyWindow.validTo;
       // 硬护栏 3：严防 blockTimestamp 钳制导致新单 TTL < 60s、出生即临期或与既有单同 validTo/orderUid
       if (validTo - stepNowSec < COW_MIN_TTL_SEC || validTo - stepNowSec <= cfg.refreshLeadSec) continue;
@@ -6683,6 +7303,8 @@ export class ApyxExecEngine {
     const nowSec = Math.floor(this.now() / 1000);
     const active = this.store.listTrackingCowOrders().filter(
       o => o.side === 'buy_apx'
+        && nowSec < o.validTo
+        && !isFinalizingRolloverTail(o, nowSec)
         && canCancelProvisionalState(o, nowSec)
         && (o.status === 'prepared' || o.status === 'open' || o.status === 'canceling' || o.status === 'unknown'),
     );
@@ -6718,7 +7340,9 @@ export class ApyxExecEngine {
 
   /**
    * 联合计算 CoW 订单 validTo 与 CowSignerVault v2 的 validFrom（uint32）：
-   * - validFrom = max(1, min(nowSec, estBlockSec) - backdate)，严格满足 validTo <= validFrom + maxOrderDuration；
+   * - 有链上估计块时间时令 refSec = estBlockSec，绝不被较慢本机时间拖低 validFrom，也严禁将 validFrom 推到 estBlockSec 之后；
+   * - 严格满足 validTo <= validFrom + maxOrderDuration；
+   * - 若钳制后 validTo - nowSec < COW_MIN_TTL_SEC 或 hasEstBlock && validTo <= estBlockSec + 10，返回 invalidReason 交调用方拒签/跳过；
    * - 支持红线 #1 的短 validTo=120s 覆盖。
    */
   private computeOrderWindowSec(
@@ -6727,7 +7351,7 @@ export class ApyxExecEngine {
     vault: ApyxOnchainVaultState | null,
     wallet: ApyxOnchainWalletState | null,
     overrideTtlSec?: number,
-  ): { validTo: number; validFrom: number } {
+  ): { validTo: number; validFrom: number; hasEstBlock: boolean; estBlockSec: number; invalidReason: string | null } {
     const ttlSec = overrideTtlSec ?? cfg.orderTtlSec;
     let validTo = nowSec + ttlSec;
     let estBlockSec = nowSec;
@@ -6753,12 +7377,22 @@ export class ApyxExecEngine {
       }
     }
     const maxDur = vault?.maxOrderDuration ?? null;
-    const refSec = hasEstBlock ? Math.min(nowSec, estBlockSec) : nowSec;
+    const refSec = hasEstBlock ? estBlockSec : nowSec;
     let validFrom = Math.max(1, refSec - 15);
     if (maxDur !== null && maxDur > 0 && validTo > validFrom + maxDur) {
       validFrom = Math.max(1, Math.min(refSec, validTo - maxDur));
+      // 严禁将 validFrom 推到 estBlockSec 之后；若仍超出 validFrom + maxDur，同步钳制 validTo（与 CowSignerVault.sol:474 严格一致）
+      if (validTo > validFrom + maxDur) {
+        validTo = validFrom + maxDur;
+      }
     }
-    return { validTo, validFrom };
+    let invalidReason: string | null = null;
+    if (validTo - nowSec < COW_MIN_TTL_SEC) {
+      invalidReason = `订单有效窗口不足：钳制后剩余有效期 ${validTo - nowSec}s 低于最小要求 ${COW_MIN_TTL_SEC}s（now=${nowSec}${hasEstBlock ? `, estBlock=${estBlockSec}` : ''}, validFrom=${validFrom}, validTo=${validTo}）`;
+    } else if (hasEstBlock && validTo <= estBlockSec + 10) {
+      invalidReason = `订单链上剩余窗口不足：钳制后 validTo(${validTo}) 距估计区块时间 estBlock(${estBlockSec}) 仅 ${validTo - estBlockSec}s（需 > 10s）`;
+    }
+    return { validTo, validFrom, hasEstBlock, estBlockSec, invalidReason };
   }
 
   private async cancelOrderBatch(
@@ -6782,8 +7416,13 @@ export class ApyxExecEngine {
     const curMode = this.walletMode()!;
     const tradeAddr = this.tradingAddress()!;
     const epoch = this.walletEpoch;
+    const nowSec = Math.floor(nowMs / 1000);
     const matched: ApyxCowOrderRecord[] = [];
     for (const order of live.filter(o => o.walletMode === curMode && lower(o.owner) === tradeAddr)) {
+      // P0-1：非 rolloverCancel 场景严格跳过已过期活单与 finalizing 尾巴（rolloverCancel 允许落盘 EOA 标记，但发往 CoW 撤单仍严格过滤 nowSec < validTo）
+      if (!options.rolloverCancel && (nowSec >= order.validTo || isFinalizingRolloverTail(order, nowSec))) {
+        continue;
+      }
       const orphan = order.side === 'buy_apx' ? order.tierIndex === null : order.positionId === null;
       if (orphan) {
         // 旧库也可能已有孤儿行。发起新的撤销前重新核实本模块签名与 Vault 当前代次（兼容新旧无特征 appDataHash）。
@@ -6835,29 +7474,38 @@ export class ApyxExecEngine {
           this.log(`落盘 canceling 失败（仍继续发送 CoW 链下撤单）：${sanitizeExecError(err)}`);
         }
       }
-      try {
-        const signed = signCowCancellations(matched.map(o => o.orderUid), walletOperatorPrivateKey(this.requireActiveWalletOnDisk()));
-        await this.cow.cancelOrders(signed.payload, signal);
-        this.consecutiveCowErrors = 0;
-        const ackMs = this.now();
-        for (const o of matched) {
-          try {
-            const cur = this.store.getCowOrder(o.orderUid) ?? o;
-            if (cur.status === 'canceling' || cur.status === 'open' || cur.status === 'prepared' || cur.status === 'unknown') {
-              this.store.updateCowOrder({
-                ...cur,
-                status: 'canceling',
-                cancelRequestedAt: ackMs,
-                updatedAt: ackMs,
-                error: reason,
-              });
+      // P0-1：EOA 发送撤单严格过滤 nowSec < o.validTo，按 validTo DESC 优先最新活单并按 COW_MAX_BATCH_CANCEL(50) 分批签名发送
+      const sendNowSec = Math.floor(this.now() / 1000);
+      const toSendEoa = matched
+        .filter(o => sendNowSec < o.validTo)
+        .sort((a, b) => (b.validTo - a.validTo) || (b.createdAt - a.createdAt));
+      for (let i = 0; i < toSendEoa.length; i += COW_MAX_BATCH_CANCEL) {
+        if (signal.aborted || this.closed || epoch !== this.walletEpoch) break;
+        const batch = toSendEoa.slice(i, i + COW_MAX_BATCH_CANCEL);
+        try {
+          const signed = signCowCancellations(batch.map(o => o.orderUid), walletOperatorPrivateKey(this.requireActiveWalletOnDisk()));
+          await this.cow.cancelOrders(signed.payload, signal);
+          this.consecutiveCowErrors = 0;
+          const ackMs = this.now();
+          for (const o of batch) {
+            try {
+              const cur = this.store.getCowOrder(o.orderUid) ?? o;
+              if (cur.status === 'canceling' || cur.status === 'open' || cur.status === 'prepared' || cur.status === 'unknown') {
+                this.store.updateCowOrder({
+                  ...cur,
+                  status: 'canceling',
+                  cancelRequestedAt: ackMs,
+                  updatedAt: ackMs,
+                  error: reason,
+                });
+              }
+            } catch (err) {
+              this.log(`回写撤单确认时间失败：${sanitizeExecError(err)}`);
             }
-          } catch (err) {
-            this.log(`回写撤单确认时间失败：${sanitizeExecError(err)}`);
           }
+        } catch (error) {
+          this.log(`批量撤单 CoW 请求失败（第 ${Math.floor(i / COW_MAX_BATCH_CANCEL) + 1} 批 ${batch.length} 笔，保持 canceling 将在下一拍继续重撤）：${sanitizeExecError(error)}`);
         }
-      } catch (error) {
-        this.log(`批量撤单 CoW 请求失败（保持 canceling 将在下一拍继续重撤）：${sanitizeExecError(error)}`);
       }
       return;
     }
@@ -6876,7 +7524,11 @@ export class ApyxExecEngine {
         this.log(`落盘 Vault canceling 失败：${sanitizeExecError(err)}`);
       }
     }
-    const toCancelNow = matched.filter(o => o.cancelRequestedAt === null && !this.hasPendingVaultCancelFor(o));
+    const vaultNowSec = Math.floor(this.now() / 1000);
+    // P0-1：严格过滤未过期活单并按 validTo DESC（最新活单优先）排序，杜绝截断最新活单
+    const toCancelNow = matched
+      .filter(o => vaultNowSec < o.validTo && o.cancelRequestedAt === null && !this.hasPendingVaultCancelFor(o))
+      .sort((a, b) => (b.validTo - a.validTo) || (b.createdAt - a.createdAt));
     if (toCancelNow.length === 0) return;
     const allowAfterTipReceipt = Boolean(options.allowAfterTipReceipt || options.urgentGas);
     const pendingVaultTxs = this.store.listPendingVaultTxs(tradeAddr);
@@ -6901,7 +7553,15 @@ export class ApyxExecEngine {
     const preferBumpEpoch = toCancelNow.length > VAULT_BUMP_EPOCH_BATCH_THRESHOLD && !hasActiveVaultSell;
     let usedBumpEpoch = false;
     let coveredOrders: ApyxCowOrderRecord[] = toCancelNow.slice(0, VAULT_MAX_INVALIDATE_BATCH);
-    let res: { tx: ApyxVaultTxRecord | null; error?: string; errorCode?: string };
+    const overflowCount = !preferBumpEpoch && toCancelNow.length > VAULT_MAX_INVALIDATE_BATCH
+      ? toCancelNow.length - coveredOrders.length
+      : 0;
+    if (overflowCount > 0) {
+      const overflowMsg = `Vault 待撤未过期活买单共 ${toCancelNow.length} 笔超过单批上限 ${VAULT_MAX_INVALIDATE_BATCH}，因存在活跃退出卖单无法用 bumpOrderEpoch，已优先作废最新 ${coveredOrders.length} 笔，尚余 ${overflowCount} 笔保持 canceling 待后续批次继续作废`;
+      this.log(overflowMsg);
+      this.onAlert?.('apyx-fault', `【Apyx Vault 分批作废告警】${overflowMsg}`);
+    }
+    let res: { tx: ApyxVaultTxRecord | null; broadcastOutcome?: 'sent' | 'unknown' | 'rejected'; error?: string; errorCode?: string };
 
     if (preferBumpEpoch) {
       usedBumpEpoch = true;
@@ -6954,6 +7614,13 @@ export class ApyxExecEngine {
 
     if (!res.tx && res.error) {
       this.log(`Vault 链上批量作废未发出：${res.error}`);
+    }
+    if (res.tx && res.tx.status === 'sent' && res.broadcastOutcome === 'unknown') {
+      // P2-4：广播结果不确定时绝不清除失败冻结标志，也不写死 cancelRequestedAt，发明确告警等待后续链上核对/RBF 重播
+      const unknownMsg = `Vault 链上作废交易（${res.tx.kind}，${res.tx.txHash.slice(0, 12)}…）广播结果待核对（${res.error ?? 'unknown'}），保留冻结标志与未确认标记持续对账`;
+      this.log(unknownMsg);
+      this.onAlert?.('apyx-fault', `【Apyx Vault 链上作废广播结果待核对】${unknownMsg}`);
+      return;
     }
     if (res.tx && res.tx.status === 'sent') {
       // P2-3：回退 bump_epoch 或 L084 高 Gas 通道成功发出后，清除前次 invalidateOrders 失败写入的冻结标志

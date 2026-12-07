@@ -12,10 +12,12 @@ import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
 import {
   bindingMatchesWallet,
   clearVaultBinding,
+  normalizeOfflineExecState,
   readVaultBinding,
   sameAddress,
   saveVaultBinding,
   subscribeVaultBinding,
+  vaultBackendConflictReason,
   type VaultBinding,
 } from './apyx-vault-binding.ts';
 import { confirmedDomainTrade, submitDomainTrade } from './domain-trade-requests.ts';
@@ -99,12 +101,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     busyRef.current = next;
     setBusy(next);
   };
-  // P2-4：若被入侵或清空磁盘的后端返回 HTTP 200 { configured: false }，允许按本机已固定 6 元组一键打开纯本机应急恢复台
+  // P2-4 / P1-18：后端返回 HTTP 200 未配置、mode==='eoa' 或与本机 6 元组任一冲突时，允许按本机身份切入纯本机应急恢复模式
   const [forceOfflineConsole, setForceOfflineConsole] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
   useEffect(() => {
-    if (state.wallet.configured || !binding) setForceOfflineConsole(false);
-  }, [state.wallet.configured, binding]);
+    if (!binding) setForceOfflineConsole(false);
+  }, [binding]);
 
   const handleError = (error: unknown, fallback: string) => {
     if (error instanceof ApiError && error.status === 401) {
@@ -183,6 +185,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         timeoutMs: 25_000,
       });
       rememberBinding(pin);
+      setForceOfflineConsole(false);
       setOperatorPrivateKey('');
       setExpectedOwnerInput('');
       setVaultAddressInput('');
@@ -300,6 +303,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
   const bindingMatches = bindingMatchesWallet(binding, w);
   const bindingOperatorComplete = Boolean(binding && sameAddress(binding.operator, w.operatorAddress));
   const needsBindingConfirm = !bindingMatches || !bindingOperatorComplete;
+  const backendConflict = vaultBackendConflictReason(w, binding);
 
   useEffect(() => {
     if (!binding || !bindingMatches || bindingOperatorComplete) return;
@@ -332,7 +336,7 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       || cleanDomainVer !== (w.domainVersion ?? '')
       || (cleanOp && (!isNonZeroEthAddress(cleanOp) || sameAddress(cleanOp, cleanOwner) || sameAddress(cleanOp, cleanVault) || !sameAddress(cleanOp, w.operatorAddress)))
     ) {
-      setNotice({ tone: 'error', text: '输入的金库地址、冷钱包 Owner、Operator、代码指纹或 EIP-712 域无效或与当前金库记录不一致' });
+      setNotice({ tone: 'error', text: '输入的金库地址、冷钱包 Owner、Operator、代码指纹或 EIP-712 域无效或与当前金库记录不一致（若怀疑后端被篡改，可点击「以纯本机应急恢复模式保存绑定」）' });
       return;
     }
     rememberBinding({
@@ -349,6 +353,50 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         ? '已在本机保存核对过的金库身份'
         : '已保存本机金库身份（未填 Operator，只能撤权、暂停与提取；补填后可入金与授权）',
     });
+  };
+
+  /** P1-18：干净浏览器在后端被篡改/清空/冲突时，不依赖不可信后端直接按本机 profile.json 保存绑定并切入纯本机应急恢复模式（仅开放恢复操作）。 */
+  const saveOfflineEmergencyBinding = async () => {
+    const cleanVault = vaultAddressInput.trim();
+    const cleanOwner = expectedOwnerInput.trim();
+    const cleanHash = expectedCodeHashInput.trim().toLowerCase();
+    const cleanDomainName = domainNameInput.trim();
+    const cleanDomainVer = domainVersionInput.trim();
+    const cleanOp = pinOperator.trim();
+    if (
+      !isNonZeroEthAddress(cleanVault)
+      || !isNonZeroEthAddress(cleanOwner)
+      || sameAddress(cleanVault, cleanOwner)
+      || !isValidExpectedCodeHashInput(cleanHash)
+      || !isValidVaultDomainNameInput(cleanDomainName)
+      || !isValidVaultDomainVersionInput(cleanDomainVer)
+      || (cleanOp && (!isNonZeroEthAddress(cleanOp) || sameAddress(cleanOp, cleanOwner) || sameAddress(cleanOp, cleanVault)))
+    ) {
+      setNotice({ tone: 'error', text: '请先从本机 profile.json 填入有效的金库地址、冷钱包 Owner、代码指纹与 EIP-712 域（Operator 可留空）' });
+      return;
+    }
+    const ok = await dialog.confirm(
+      [
+        '确认以「纯本机应急恢复模式」保存该金库身份并忽略后端状态？',
+        `金库地址：${cleanVault}`,
+        `冷钱包 Owner：${cleanOwner}`,
+        `代码指纹：${cleanHash}`,
+        `EIP-712 域：${cleanDomainName} v${cleanDomainVer}`,
+        '此模式仅开放暂停、撤权、提资与所有权移交等恢复操作，严禁正向入金/授权/改参；签名或导出前仍须经钱包或独立只读 RPC 复核链上合约。',
+      ].join('\n'),
+      { title: '以纯本机应急恢复模式保存绑定', confirmLabel: '保存并进入应急恢复', cancelLabel: '取消', tone: 'danger' },
+    );
+    if (!ok || !dialog.isAlive()) return;
+    rememberBinding({
+      vaultAddress: cleanVault,
+      owner: cleanOwner,
+      operator: cleanOp,
+      expectedCodeHash: cleanHash,
+      domainName: cleanDomainName,
+      domainVersion: cleanDomainVer,
+    });
+    setForceOfflineConsole(true);
+    setNotice({ tone: 'warning', text: '已以纯本机应急恢复模式保存本机身份（仅开放恢复操作，严禁正向入金/授权）' });
   };
 
   const renderBinanceCard = () => (
@@ -386,35 +434,21 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       <Callout tone="warning">链上 Operator 与本地 Operator 代理热钱包不一致，服务器签名将被合约拒绝。</Callout>
     ) : null}
 
-    {!w.configured && binding && forceOfflineConsole ? (
+    {binding && forceOfflineConsole ? (
       <div className="apyx-stack">
         <Callout
           tone="warning"
-          action={{ label: '返回接入页', onClick: () => setForceOfflineConsole(false) }}
+          action={{ label: '退出纯本机应急恢复模式', onClick: () => setForceOfflineConsole(false) }}
         >
-          后端当前回报未配置金库，但本机仍保留已核对的通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}）。现已按本机身份打开纯本机应急恢复台（暂停/撤权/提资/移交不受后端影响）。
+          当前已切换至纯本机应急恢复模式（本机固定金库 {shortHex(binding.vaultAddress, 10, 8)}，原因：{backendConflict ?? '手动开启应急恢复'}）。本模式忽略不可信后端字段，仅开放暂停、撤权、提资与所有权移交等恢复操作，严禁正向入金与授权。
         </Callout>
         <ApyxVaultOwnerPanel
           key={`offline-${JSON.stringify(binding)}`}
-          state={{
-            ...state,
-            wallet: {
-              ...w,
-              configured: true,
-              mode: 'vault',
-              address: binding.operator || binding.vaultAddress,
-              vaultAddress: binding.vaultAddress,
-              operatorAddress: binding.operator || null,
-              tradingAddress: binding.vaultAddress,
-              expectedCodeHash: binding.expectedCodeHash,
-              expectedOwner: binding.owner,
-              domainName: binding.domainName,
-              domainVersion: binding.domainVersion,
-            },
-          }}
+          state={normalizeOfflineExecState(state, binding, backendConflict ?? '纯本机应急恢复模式（已忽略不可信后端金库状态）')}
           binding={binding}
-          liveError={liveError ?? '后端回报未配置金库（已按本机固定身份应急接管）'}
+          liveError={liveError ?? (backendConflict ? `后端状态与本机绑定冲突（${backendConflict}），已切换至纯本机应急恢复模式` : null)}
           offlineEmergency={true}
+          onOfflineEmergencyChange={setForceOfflineConsole}
           onRefresh={onRefresh}
           onExpired={onExpired}
           onCopy={copyTextSafe}
@@ -423,12 +457,12 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
     ) : !w.configured ? (
       /* 态 A：未配置 → 绑定私有离线部署的通用金库 */
       <>
-        {binding ? (
+        {binding && backendConflict ? (
           <Callout
             tone="warning"
-            action={{ label: '打开纯本机应急恢复台', onClick: () => setForceOfflineConsole(true) }}
+            action={{ label: '切换至纯本机应急恢复模式', onClick: () => setForceOfflineConsole(true) }}
           >
-            本机保留有已核对的通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}），但后端回报未配置（可能是服务器重装、磁盘清空或被篡改）。如需立即暂停、撤权或提资，请直接打开纯本机应急恢复台。
+            本机保留有已核对的通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}），但与后端状态冲突（{backendConflict}）。如需立即暂停、撤权、提资或移交所有权，请切换至纯本机应急恢复模式。
           </Callout>
         ) : null}
         <section className="apyx-card" aria-label="以太坊主网金库接入">
@@ -524,6 +558,9 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
               <button type="button" className="button primary" disabled={busy} onClick={() => void handleSetupWallet()}>
                 核验链上状态并绑定金库
               </button>
+              <button type="button" className="button secondary" disabled={busy} onClick={() => void saveOfflineEmergencyBinding()}>
+                以纯本机应急恢复模式保存绑定
+              </button>
             </div>
           </div>
         </section>
@@ -531,6 +568,14 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
       </>
     ) : isVault ? (      /* 态 B：ERC-1271 通用代理金库已就绪 → 本机核对卡片 + 极简 Owner 操作台 + 资产/指纹/护栏/节点/Binance/风控回执 */
       <>
+        {binding && backendConflict ? (
+          <Callout
+            tone="warning"
+            action={{ label: '切换至纯本机应急恢复模式', onClick: () => setForceOfflineConsole(true) }}
+          >
+            检测到后端状态与本机固定金库身份（{shortHex(binding.vaultAddress, 10, 8)}）存在冲突：{backendConflict}。可立即切换至纯本机应急恢复模式，绕过不可信后端执行暂停、撤权、提资或接管所有权。
+          </Callout>
+        ) : null}
         {needsBindingConfirm ? (
           <section className="apyx-card" aria-label="核对本机金库身份">
             <div className="apyx-card-head">
@@ -589,6 +634,9 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
             </div>
             <div className="apyx-btn-row">
               <button type="button" className="button primary" onClick={confirmBinding}>核对并保存本机身份</button>
+              <button type="button" className="button secondary" onClick={() => void saveOfflineEmergencyBinding()}>
+                以纯本机应急恢复模式保存绑定
+              </button>
             </div>
           </section>
         ) : null}
@@ -598,6 +646,8 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
           binding={binding}
           liveError={liveError}
           state={state}
+          offlineEmergency={false}
+          onOfflineEmergencyChange={setForceOfflineConsole}
           onRefresh={onRefresh}
           onExpired={onExpired}
           onCopy={copyTextSafe}
@@ -700,11 +750,73 @@ export function ApyxWalletTab({ state, liveError = null, onRefresh, onExpired }:
         </div>
       </>
     ) : (
-      /* 态 C：已有的 EOA 热钱包配置，只保留撤销授权与移除 */
+      /* 态 C：已有的 EOA 热钱包配置，只保留撤销授权与移除；若本机已有金库绑定或用户导入 profile.json，始终开放纯本机应急恢复通道（P1-18） */
       <>
+        {binding && backendConflict ? (
+          <Callout
+            tone="warning"
+            action={{ label: '切换至纯本机应急恢复模式', onClick: () => setForceOfflineConsole(true) }}
+          >
+            安全警告：本机保留有通用金库身份（{shortHex(binding.vaultAddress, 10, 8)}），但后端当前回报 EOA 模式（{backendConflict}），疑似配置被篡改！请立即切换至纯本机应急恢复模式保护金库资产。
+          </Callout>
+        ) : null}
         <Callout tone="warning">
           EOA 热钱包接入已停用。请撤销下面两项授权、把资金转回自己的钱包，然后移除热钱包并改为绑定金库。
         </Callout>
+        {!binding ? (
+          <details className="apyx-details">
+            <summary>
+              <ChevronDown size={14} aria-hidden="true" />
+              <span>后端疑似被篡改为 EOA？导入本机 profile.json 进入纯本机应急恢复模式</span>
+            </summary>
+            <div className="apyx-details-body">
+              <div className="apyx-btn-row">
+                <input
+                  ref={pinProfileFileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="visually-hidden"
+                  onChange={e => {
+                    void handleProfileFileChange(e.target.files?.[0], true);
+                    e.target.value = '';
+                  }}
+                />
+                <button type="button" className="button secondary" onClick={() => pinProfileFileRef.current?.click()}>
+                  <Upload size={14} aria-hidden="true" /> 从 profile.json 导入
+                </button>
+              </div>
+              <div className="apyx-field">
+                <label htmlFor="apyx-eoa-pin-profile-json">粘贴 profile.json（可选）</label>
+                <textarea
+                  id="apyx-eoa-pin-profile-json"
+                  value={profileJsonInput}
+                  onChange={e => setProfileJsonInput(e.target.value)}
+                  placeholder='{"schemaVersion":1,"contractType":"CowSignerVault","chainId":1,...}'
+                />
+              </div>
+              {profileJsonInput.trim() ? (
+                <div className="apyx-btn-row">
+                  <button type="button" className="button secondary" onClick={() => applyProfileJson(profileJsonInput, true)}>
+                    解析 profile.json 填入
+                  </button>
+                </div>
+              ) : null}
+              <div className="apyx-form-grid">
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-vault">金库地址</label><input id="apyx-eoa-pin-vault" value={vaultAddressInput} onChange={e => setVaultAddressInput(e.target.value)} placeholder="0x…" /></div>
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-owner">冷钱包 Owner</label><input id="apyx-eoa-pin-owner" value={expectedOwnerInput} onChange={e => setExpectedOwnerInput(e.target.value)} placeholder="0x…" /></div>
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-op">Operator 地址（可留空）</label><input id="apyx-eoa-pin-op" value={pinOperator} onChange={e => setPinOperator(e.target.value)} placeholder="0x…" /></div>
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-codehash">代码指纹 expectedCodeHash</label><input id="apyx-eoa-pin-codehash" value={expectedCodeHashInput} onChange={e => setExpectedCodeHashInput(e.target.value)} placeholder="0x…" /></div>
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-dname">EIP-712 domainName</label><input id="apyx-eoa-pin-dname" value={domainNameInput} onChange={e => setDomainNameInput(e.target.value)} placeholder="与部署参数一致" /></div>
+                <div className="apyx-field"><label htmlFor="apyx-eoa-pin-dver">EIP-712 domainVersion</label><input id="apyx-eoa-pin-dver" value={domainVersionInput} onChange={e => setDomainVersionInput(e.target.value)} placeholder="1" /></div>
+              </div>
+              <div className="apyx-btn-row">
+                <button type="button" className="button primary" onClick={() => void saveOfflineEmergencyBinding()}>
+                  以纯本机应急恢复模式保存绑定
+                </button>
+              </div>
+            </div>
+          </details>
+        ) : null}
         <div className="apyx-grid-2">
           <section className="apyx-card" aria-label="传统 EOA 主网热钱包">
             <div className="apyx-card-head">

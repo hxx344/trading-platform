@@ -336,29 +336,38 @@ export interface ParsedCowVaultProfile {
   operator?: string;
 }
 
+const UINT256_MAX = (1n << 256n) - 1n;
+
 const SENSITIVE_KEY_TOKENS = [
   'privatekey',
   'private_key',
+  'private-key',
   'privkey',
   'priv_key',
+  'priv-key',
   'secretkey',
   'secret_key',
+  'secret-key',
   'mnemonic',
   'seedphrase',
   'seed_phrase',
+  'seed-phrase',
   'ciphertext',
 ] as const;
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function containsSensitiveKey(value: unknown, depth = 0): boolean {
   if (!value || typeof value !== 'object') return false;
   if (depth > 16) return true;
   if (Array.isArray(value)) return value.some(item => containsSensitiveKey(item, depth + 1));
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+  const record = value as Record<string, unknown>;
+  for (const k of Object.getOwnPropertyNames(record)) {
     const lk = k.toLowerCase();
-    if (SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) {
+    if (FORBIDDEN_PROTO_KEYS.has(lk) || SENSITIVE_KEY_TOKENS.some(token => lk.includes(token))) {
       return true;
     }
-    if (containsSensitiveKey(v, depth + 1)) return true;
+    if (containsSensitiveKey(record[k], depth + 1)) return true;
   }
   return false;
 }
@@ -481,7 +490,8 @@ export function parseDecimalToScaledString(
   if (bounds?.minRaw !== undefined && scaled < bounds.minRaw) {
     return { ok: false, error: `${label} 低于允许下限` };
   }
-  if (bounds?.maxRaw !== undefined && scaled > bounds.maxRaw) {
+  const effectiveMax = bounds?.maxRaw !== undefined && bounds.maxRaw < UINT256_MAX ? bounds.maxRaw : UINT256_MAX;
+  if (scaled > effectiveMax) {
     return { ok: false, error: `${label} 超过允许上限` };
   }
   return { ok: true, value: scaled.toString() };
@@ -727,8 +737,8 @@ export function buildOwnerCalldataRequest(
         return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
       }
       const raw = draft.amountRaw.trim();
-      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) {
-        return { ok: false, error: 'amountRaw 须为正整数最小单位（如 USDC 为 6 位、apxUSD 为 18 位）' };
+      if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n || BigInt(raw) > UINT256_MAX) {
+        return { ok: false, error: 'amountRaw 须为正整数最小单位且不超过 uint256 上限（如 USDC 为 6 位、apxUSD 为 18 位）' };
       }
       return {
         ok: true,
@@ -752,8 +762,8 @@ export function buildOwnerCalldataRequest(
         return { ok: false, error: '接收地址 to 须为有效的非零以太坊地址' };
       }
       const wei = draft.amountWei.trim();
-      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n) {
-        return { ok: false, error: 'amountWei 须为正整数 Wei' };
+      if (!/^\d+$/.test(wei) || BigInt(wei) <= 0n || BigInt(wei) > UINT256_MAX) {
+        return { ok: false, error: 'amountWei 须为正整数 Wei 且不超过 uint256 上限' };
       }
       return {
         ok: true,
@@ -1017,6 +1027,7 @@ export function buildQuickWithdrawRequest(input: {
     if (input.withdrawAll) {
       const wei = input.vaultEthWei && /^\d+$/.test(input.vaultEthWei) ? BigInt(input.vaultEthWei) : 0n;
       if (wei <= 0n) return { ok: false, error: '金库当前没有滞留的 ETH 可提取' };
+      if (wei > UINT256_MAX) return { ok: false, error: '金库 ETH 余额超过 uint256 上限' };
       return { ok: true, body: { action: 'withdrawETH', vaultAddress, to, amountWei: wei.toString() } };
     }
     const amt = parseDecimalToScaledString(input.amount, 18, '提取 ETH 数量', { minRaw: 1n });

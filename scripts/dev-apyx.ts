@@ -1510,6 +1510,7 @@ const run = runExecutor({
       history: r => feed.history(r),
       refresh: s => feed.refreshNow(s),
       resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+      resetApxSupplyBaseline: () => feed.resetApxSupplyBaseline(),
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),

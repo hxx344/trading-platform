@@ -23,12 +23,18 @@ import { buildVaultOwnerCalldata } from '../src/apyx/wallet.ts';
 import {
   bindingMatchesWallet,
   boundVaultFundingBlocker,
+  buildVaultRejectAddresses,
   clearVaultBinding,
+  normalizeOfflineExecState,
   readVaultBinding,
+  resolveTradeLiveStartState,
+  sameVaultBinding,
   saveVaultBinding,
   subscribeVaultBinding,
   VAULT_BINDING_STORAGE_KEY,
+  vaultBackendConflictReason,
   vaultIntentBlocker,
+  vaultPendingOwnerConflictReason,
   type VaultBinding,
 } from '../web/src/apyx-vault-binding.ts';
 import { normalizedApyxAddress, sameApyxAddress } from '../web/src/apyx-address.ts';
@@ -1742,4 +1748,637 @@ test('Phase 0 冷钱包安全升级（P1-4 / P2-7 / P2-8 / P3-5 / P3-6）：只�
   const tradeTabRaw = readFileSync(join(process.cwd(), 'web/src/ApyxTradeTab.tsx'), 'utf8');
   assert.ok(tradeTabRaw.includes('/reset-supply-baseline'), 'ApyxTradeTab 应接入 apxUSD 供应量基线重置接口');
   assert.ok(tradeTabRaw.includes('/api/apyx/reset-vault-rate-peak'), 'ApyxTradeTab 应接入 apyUSD 净值峰值重置接口');
+});
+
+test('轨道 D 安全回归（P1-18 / P1-21 / P2-3 / P2-5 / P3）：后端冲突应急恢复、CoW 单调块高水位、liveError 禁开与钱包防绕过', async () => {
+  const sampleCode = '0x600160005260206000f3';
+  const pin: VaultBinding = {
+    vaultAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    owner: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    operator: '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a',
+    expectedCodeHash: keccak256(sampleCode).toLowerCase(),
+    domainName: 'VaultCore',
+    domainVersion: '1',
+  };
+  const expectedDomainSep = TypedDataEncoder.hashDomain({
+    name: pin.domainName,
+    version: pin.domainVersion,
+    chainId: 1,
+    verifyingContract: pin.vaultAddress,
+  }).toLowerCase();
+
+  // ---- 1) P1-18：vaultBackendConflictReason 与 offlineEmergency 严格隔离正向操作 ----
+  const healthyWallet: ApyxExecStateView['wallet'] = {
+    configured: true,
+    mode: 'vault',
+    address: pin.operator,
+    tradingAddress: pin.vaultAddress,
+    operatorAddress: pin.operator,
+    vaultAddress: pin.vaultAddress,
+    expectedCodeHash: pin.expectedCodeHash,
+    domainName: pin.domainName,
+    domainVersion: pin.domainVersion,
+    expectedOwner: pin.owner,
+    approveSupported: false,
+    rpcHost: 'rpc.example',
+    customRpc: false,
+    error: null,
+    onchainError: null,
+    onchain: {
+      address: pin.vaultAddress,
+      chainId: 1,
+      blockNumber: 22_000_500,
+      blockTimestamp: Math.floor(Date.now() / 1000),
+      ethWei: '100000000000000000',
+      usdcBalanceRaw: '1000000000',
+      apxBalanceRaw: '0',
+      usdcAllowanceRaw: '1000000000',
+      apxAllowanceRaw: '0',
+      nonce: 1,
+      checkedAt: Date.now(),
+    },
+    vault: {
+      vaultAddress: pin.vaultAddress,
+      expectedCodeHash: pin.expectedCodeHash,
+      codeHashActual: pin.expectedCodeHash,
+      codeVerified: true,
+      codeHashMismatch: false,
+      codeMissing: false,
+      stateReadUnauthorized: false,
+      owner: pin.owner,
+      pendingOwner: ZERO_ETH_ADDRESS,
+      operator: pin.operator,
+      operatorMatches: true,
+      ownerSeparationOk: true,
+      paused: false,
+      orderEpoch: '1',
+      settlement: COW_CONTRACTS.settlement,
+      vaultRelayer: COW_CONTRACTS.vaultRelayer,
+      quoteToken: APYX_CONTRACTS.usdc,
+      baseToken: APYX_CONTRACTS.apxUsd,
+      protocolMatches: true,
+      pairMatches: true,
+      domainMatches: true,
+      maxBuyPriceRaw: '92000000',
+      minSellPriceRaw: '94000000',
+      maxOrderDuration: 600,
+      allowSellOrders: false,
+      vaultEthWei: '0',
+      checkedAt: Date.now(),
+      error: null,
+    },
+    pendingApproves: [],
+    recentApproves: [],
+    pendingVaultTxs: [],
+    recentVaultTxs: [],
+  };
+
+  assert.equal(vaultBackendConflictReason(healthyWallet, pin), null);
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, configured: false }, pin));
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, mode: 'eoa' }, pin), '后端篡改为 EOA 须触发冲突');
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, vaultAddress: '0x9999999999999999999999999999999999999999' }, pin));
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, domainName: 'FakeDomain' }, pin));
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, vault: { ...healthyWallet.vault!, codeVerified: false } }, pin));
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, vault: { ...healthyWallet.vault!, protocolMatches: false } }, pin));
+  assert.ok(vaultBackendConflictReason({ ...healthyWallet, vault: { ...healthyWallet.vault!, stateReadUnauthorized: true } }, pin));
+
+  // 即使后端返回 HTTP 200 mode:'eoa'，切入 offlineEmergency 后所有恢复操作放行，所有正向操作严禁放行
+  const tamperedEoa = { ...healthyWallet, mode: 'eoa' as const, vault: null };
+  assert.equal(vaultIntentBlocker(tamperedEoa, pin, { action: 'pause', vaultAddress: pin.vaultAddress }, null, { offlineEmergency: true }), null);
+  assert.equal(vaultIntentBlocker(tamperedEoa, pin, { action: 'acceptOwnership', vaultAddress: pin.vaultAddress }, null, { offlineEmergency: true }), null);
+  assert.equal(vaultIntentBlocker(tamperedEoa, pin, { action: 'revokeRelayerApprovals', vaultAddress: pin.vaultAddress }, null, { offlineEmergency: true }), null);
+  assert.ok(vaultIntentBlocker(healthyWallet, pin, { action: 'depositUsdc', vaultAddress: pin.vaultAddress, amount: '100' }, null, { offlineEmergency: true }), '纯本机应急恢复模式严禁开放正向入金');
+  assert.ok(vaultIntentBlocker(healthyWallet, pin, { action: 'unpause', vaultAddress: pin.vaultAddress }, null, { offlineEmergency: true }), '纯本机应急恢复模式严禁开放正向解除暂停');
+
+  // P3：sameVaultBinding 完整比对 6 元组
+  assert.equal(sameVaultBinding(pin, { ...pin }), true);
+  assert.equal(sameVaultBinding(pin, { ...pin, domainVersion: '2' }), false);
+  assert.equal(sameVaultBinding(pin, { ...pin, expectedCodeHash: '0x' + '11'.repeat(32) }), false);
+  assert.equal(sameVaultBinding(pin, { ...pin, operator: '' }), false);
+
+  // ---- 2) P1-21：CoW verifyWalletVault 支持 minBlockNumber / requireCurrentHead 并单块锁死 ----
+  const abi = new Interface([
+    'function getState() view returns (address,address,address,bool,uint256,address,address,address,address,uint8,uint8,uint256,uint256,uint16,bool,bytes32,bytes32)',
+  ]);
+  let mockHeadNum = 22_000_500;
+  let mockHeadTs = Math.floor(Date.now() / 1000);
+  const seenCalls: { method: string; tag: unknown }[] = [];
+  const headProvider: Eip1193Provider = {
+    async request({ method, params = [] }) {
+      const p = params as unknown[];
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        seenCalls.push({ method, tag: p[0] });
+        return { number: `0x${mockHeadNum.toString(16)}`, timestamp: `0x${mockHeadTs.toString(16)}` };
+      }
+      if (method === 'eth_getCode') {
+        seenCalls.push({ method, tag: p[1] });
+        return sampleCode;
+      }
+      if (method === 'eth_call') {
+        seenCalls.push({ method, tag: p[1] });
+        return abi.encodeFunctionResult('getState', [
+          pin.owner, ZERO_ETH_ADDRESS, pin.operator, false, 3n,
+          COW_CONTRACTS.settlement, COW_CONTRACTS.vaultRelayer, APYX_CONTRACTS.usdc, APYX_CONTRACTS.apxUsd, 6, 18,
+          92_000_000n, 94_000_000n, 600, false, expectedDomainSep, COW_MAINNET_DOMAIN_SEPARATOR_HEX,
+        ]);
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const verifiedPinned = await verifyWalletVault(
+    headProvider,
+    pin,
+    { action: 'pause', vaultAddress: pin.vaultAddress },
+    null,
+    { minBlockNumber: 22_000_500, requireCurrentHead: true },
+  );
+  assert.equal(verifiedPinned.blockNumber, 22_000_500);
+  const pinnedTag = `0x${(22_000_500).toString(16)}`;
+  assert.ok(seenCalls.some(c => c.method === 'eth_getBlockByNumber' && c.tag === 'latest'));
+  assert.ok(seenCalls.filter(c => c.method === 'eth_getCode' || c.method === 'eth_call').every(c => c.tag === pinnedTag));
+  // 落后于 minBlockNumber 时拒绝
+  mockHeadNum = 22_000_499;
+  await assert.rejects(
+    verifyWalletVault(headProvider, pin, { action: 'pause', vaultAddress: pin.vaultAddress }, null, { minBlockNumber: 22_000_500, requireCurrentHead: true }),
+    /落后于交易确认区块 #22000500/,
+  );
+  // 区块时间戳过旧且 requireCurrentHead=true 时拒绝
+  mockHeadNum = 22_000_500;
+  mockHeadTs = Math.floor(Date.now() / 1000) - 3600;
+  await assert.rejects(
+    verifyWalletVault(headProvider, pin, { action: 'pause', vaultAddress: pin.vaultAddress }, null, { requireCurrentHead: true }),
+    /最新区块过旧或超前/,
+  );
+
+  // ---- 3) P2-3：uint256.max 上界校验 ----
+  const overUint256 = (1n << 256n).toString();
+  const baseAdv: VaultOwnerCalldataDraft = {
+    action: 'withdrawToken',
+    vaultAddress: pin.vaultAddress,
+    newOperator: '',
+    newOwner: '',
+    token: 'USDC',
+    approveAmount: '100',
+    tokenAddress: APYX_CONTRACTS.usdc,
+    to: pin.owner,
+    amountRaw: overUint256,
+    amountWei: overUint256,
+    guard: DEFAULT_VAULT_GUARD_DRAFT,
+  };
+  assert.equal(buildOwnerCalldataRequest({ ...baseAdv, action: 'withdrawToken', amountRaw: overUint256 }).ok, false);
+  assert.equal(buildOwnerCalldataRequest({ ...baseAdv, action: 'withdrawETH', amountWei: overUint256 }).ok, false);
+  assert.equal(
+    buildQuickWithdrawRequest({ vaultAddress: pin.vaultAddress, asset: 'ETH', withdrawAll: true, amount: '', to: pin.owner, vaultEthWei: overUint256 }).ok,
+    false,
+  );
+  assert.equal(
+    buildQuickWithdrawRequest({ vaultAddress: pin.vaultAddress, asset: 'USDC', withdrawAll: false, amount: '1' + '0'.repeat(80), to: pin.owner }).ok,
+    false,
+  );
+
+  // ---- 4) P2-5：ApyxTradeTab resolveTradeLiveStartState 在 liveError 非空时禁开实盘且保留 clientBlocker ----
+  const readyState = {
+    liveReady: true,
+    liveBlockers: [],
+    wallet: healthyWallet,
+    binance: { configured: true, l205BlockedReason: null },
+    config: { ...DEFAULT_APYX_EXEC_CONFIG, minEthGas: 0.01, tiers: [{ enabled: true, amountUsdc: 100 }] },
+    tierPreviews: [{ enabled: true, vaultAllowed: true, vaultBlockReason: null }],
+  } as unknown as ApyxExecStateView;
+  const okLive = resolveTradeLiveStartState(readyState, null, pin);
+  assert.equal(okLive.canStartLive, true);
+  assert.deepEqual(okLive.effectiveBlockers, []);
+  const errLive = resolveTradeLiveStartState(readyState, '502 Bad Gateway', pin);
+  assert.equal(errLive.canStartLive, false, 'liveError 非空时绝不能允许启动实盘');
+  assert.ok(errLive.clientBlocker && errLive.effectiveBlockers.includes(errLive.clientBlocker), 'liveError 时须保留 clientBlocker 展示');
+
+  // ---- 5) P3：eth-browser-wallet rejectFrom 坏 EIP-55 不绕过、valueHex 校验、waitForBrowserTxReceipt 不吞切链错误 ----
+  const badChecksumOp = '0x19E7e376e7C213b7e7e7e46cc70a5dd086daff2A'; // 故意破坏 EIP-55 校验和
+  assert.notEqual(badChecksumOp, getAddress(pin.operator));
+  let curChain = '0x1';
+  let curAcc = pin.operator;
+  const walletProv: Eip1193Provider = {
+    async request({ method }) {
+      if (method === 'eth_chainId') return curChain;
+      if (method === 'eth_accounts') return [curAcc];
+      if (method === 'eth_sendTransaction') return '0x' + 'ab'.repeat(32);
+      if (method === 'eth_getTransactionReceipt') return null;
+      return null;
+    },
+  };
+  await assert.rejects(
+    sendBrowserTx(walletProv, { expectedFrom: pin.operator, rejectFrom: badChecksumOp, to: pin.vaultAddress, data: '0x8456cb59' }),
+    /冷热分权拦截/,
+  );
+  curAcc = pin.owner;
+  await assert.rejects(
+    sendBrowserTx(walletProv, { expectedFrom: pin.owner, rejectFrom: pin.operator, to: pin.vaultAddress, data: '0x8456cb59', valueHex: '0xzz' }),
+    /valueHex/,
+  );
+  await assert.rejects(
+    sendBrowserTx(walletProv, { expectedFrom: pin.owner, rejectFrom: pin.operator, to: pin.vaultAddress, data: '0x8456cb59', valueHex: '100' }),
+    /valueHex/,
+  );
+  // 切链非主网错误必须立即抛出而非吞错轮询至超时
+  curChain = '0x2105';
+  const t0 = Date.now();
+  await assert.rejects(
+    waitForBrowserTxReceipt(walletProv, '0x' + 'ab'.repeat(32), { timeoutMs: 3_000, intervalMs: 50 }),
+    /切换至以太坊主网/,
+  );
+  assert.ok(Date.now() - t0 < 1_000, '切链非主网错误应立即终止轮询而非吞错等到超时');
+
+  // ---- 6) P3：profile.json 敏感键过滤覆盖 __proto__/constructor/prototype 与连字符变体 ----
+  const validProfile = {
+    schemaVersion: 1,
+    contractType: 'CowSignerVault',
+    chainId: 1,
+    vaultAddress: pin.vaultAddress,
+    expectedCodeHash: pin.expectedCodeHash,
+    domainName: pin.domainName,
+    domainVersion: pin.domainVersion,
+    owner: pin.owner,
+  };
+  for (const badJson of [
+    `{"__proto__":{"polluted":true},"schemaVersion":1,"contractType":"CowSignerVault","chainId":1,"vaultAddress":"${pin.vaultAddress}","expectedCodeHash":"${pin.expectedCodeHash}","domainName":"VaultCore","domainVersion":"1"}`,
+    JSON.stringify({ ...validProfile, constructor: { prototype: {} } }),
+    JSON.stringify({ ...validProfile, meta: { prototype: 'x' } }),
+    JSON.stringify({ ...validProfile, 'private-key': '0x1234' }),
+    JSON.stringify({ ...validProfile, 'priv-key': '0x1234' }),
+    JSON.stringify({ ...validProfile, 'secret-key': '0x1234' }),
+    JSON.stringify({ ...validProfile, 'seed-phrase': 'word' }),
+  ]) {
+    const res = parseVaultProfileJson(badJson);
+    assert.equal(res.ok, false, `敏感或原型污染键须被拦截：${badJson.slice(0, 60)}`);
+  }
+
+  // ---- 7) 静态核对 ApyxWalletTab / ApyxVaultOwnerPanel 关键防线 ----
+  const walletTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxWalletTab.tsx'), 'utf8');
+  const ownerPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxVaultOwnerPanel.tsx'), 'utf8');
+  assert.match(walletTabSrc, /切换至纯本机应急恢复模式/);
+  assert.match(walletTabSrc, /以纯本机应急恢复模式保存绑定/);
+  assert.match(walletTabSrc, /vaultBackendConflictReason/);
+  assert.match(ownerPanelSrc, /切换至纯本机应急恢复模式/);
+  assert.match(ownerPanelSrc, /minConfirmedBlockRef/);
+  assert.match(ownerPanelSrc, /requireCurrentHead:\s*true/);
+  assert.match(ownerPanelSrc, /sameVaultBinding/);
+});
+
+test('R3 前端与冷钱包防盲签第 3 组回归（CoW 金库）：仅恢复绑定冲突、rejectList 隔离不可信后端、归一化应急态与 acceptOwnership 独立节点权威', () => {
+  const sampleCode = '0x600160005260206000f3';
+  const pin: VaultBinding = {
+    vaultAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    owner: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    operator: '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a',
+    expectedCodeHash: keccak256(sampleCode).toLowerCase(),
+    domainName: 'VaultCore',
+    domainVersion: '1',
+  };
+  const recoveryOnlyPin: VaultBinding = { ...pin, operator: '' };
+  const newOwner = '0xcccccccccccccccccccccccccccccccccccccccc';
+  const fakeAttacker = '0xdddddddddddddddddddddddddddddddddddddddd';
+
+  const healthyWallet: ApyxExecStateView['wallet'] = {
+    configured: true,
+    mode: 'vault',
+    address: pin.operator,
+    tradingAddress: pin.vaultAddress,
+    operatorAddress: pin.operator,
+    vaultAddress: pin.vaultAddress,
+    expectedCodeHash: pin.expectedCodeHash,
+    domainName: pin.domainName,
+    domainVersion: pin.domainVersion,
+    expectedOwner: pin.owner,
+    approveSupported: false,
+    rpcHost: 'rpc.example',
+    customRpc: false,
+    error: null,
+    onchainError: null,
+    onchain: {
+      address: pin.vaultAddress,
+      chainId: 1,
+      blockNumber: 22_000_500,
+      blockTimestamp: Math.floor(Date.now() / 1000),
+      ethWei: '100000000000000000',
+      usdcBalanceRaw: '1000000000',
+      apxBalanceRaw: '0',
+      usdcAllowanceRaw: '1000000000',
+      apxAllowanceRaw: '0',
+      nonce: 1,
+      checkedAt: Date.now(),
+    },
+    vault: {
+      vaultAddress: pin.vaultAddress,
+      expectedCodeHash: pin.expectedCodeHash,
+      codeHashActual: pin.expectedCodeHash,
+      codeVerified: true,
+      codeHashMismatch: false,
+      codeMissing: false,
+      stateReadUnauthorized: false,
+      owner: pin.owner,
+      pendingOwner: ZERO_ETH_ADDRESS,
+      operator: pin.operator,
+      operatorMatches: true,
+      ownerSeparationOk: true,
+      paused: false,
+      orderEpoch: '1',
+      settlement: COW_CONTRACTS.settlement,
+      vaultRelayer: COW_CONTRACTS.vaultRelayer,
+      quoteToken: APYX_CONTRACTS.usdc,
+      baseToken: APYX_CONTRACTS.apxUsd,
+      protocolMatches: true,
+      pairMatches: true,
+      domainMatches: true,
+      maxBuyPriceRaw: '92000000',
+      minSellPriceRaw: '94000000',
+      maxOrderDuration: 600,
+      allowSellOrders: false,
+      vaultEthWei: '123456789012345678',
+      checkedAt: Date.now(),
+      error: null,
+    },
+    pendingApproves: [],
+    recentApproves: [],
+    pendingVaultTxs: [],
+    recentVaultTxs: [],
+  };
+
+  // 1) 仅恢复绑定（pin.operator === ''）时，后端 operatorAddress 与 pin.owner 或 pin.vaultAddress 重合须立即报冲突
+  assert.equal(vaultBackendConflictReason(healthyWallet, recoveryOnlyPin), null);
+  assert.match(
+    vaultBackendConflictReason({ ...healthyWallet, operatorAddress: pin.owner }, recoveryOnlyPin) ?? '',
+    /冷热分权冲突/,
+  );
+  assert.match(
+    vaultBackendConflictReason({ ...healthyWallet, operatorAddress: pin.vaultAddress }, recoveryOnlyPin) ?? '',
+    /冷热分权冲突/,
+  );
+  assert.match(
+    vaultBackendConflictReason({ ...healthyWallet, vault: { ...healthyWallet.vault!, operator: pin.owner } }, recoveryOnlyPin) ?? '',
+    /冷热分权冲突/,
+  );
+
+  // 2) buildVaultRejectAddresses：应急态 / liveError / 后端冲突时严禁纳入不可信后端 operatorAddress（防伪造 Owner 地址 DoS 冷钱包）
+  const spoofedWallet = { ...healthyWallet, operatorAddress: pin.owner };
+  const rejectOnOffline = buildVaultRejectAddresses({
+    wallet: spoofedWallet,
+    pin: recoveryOnlyPin,
+    liveError: null,
+    offlineEmergency: true,
+    onchainOperator: pin.operator,
+  });
+  assert.equal(rejectOnOffline.some(a => a.toLowerCase() === pin.owner.toLowerCase()), false, '应急态严禁把后端伪造的 Owner 纳入 rejectList');
+  assert.deepEqual(rejectOnOffline, [pin.operator]);
+
+  const rejectOnLiveError = buildVaultRejectAddresses({
+    wallet: { ...healthyWallet, operatorAddress: fakeAttacker },
+    pin,
+    liveError: '502 Bad Gateway',
+    offlineEmergency: false,
+    onchainOperator: pin.operator,
+  });
+  assert.equal(rejectOnLiveError.includes(fakeAttacker), false, 'liveError 非空时严禁纳入后端 operatorAddress');
+  assert.deepEqual(rejectOnLiveError, [pin.operator]);
+
+  const rejectOnConflict = buildVaultRejectAddresses({
+    wallet: spoofedWallet,
+    pin: recoveryOnlyPin,
+    liveError: null,
+    offlineEmergency: false,
+    onchainOperator: pin.operator,
+  });
+  assert.equal(rejectOnConflict.some(a => a.toLowerCase() === pin.owner.toLowerCase()), false, '存在后端冲突时严禁纳入后端 operatorAddress');
+  assert.deepEqual(rejectOnConflict, [pin.operator]);
+
+  // 3) normalizeOfflineExecState：无论后端 configured=true/false，一律归一化为本机 binding 并清空 vault/onchain
+  const rawState = {
+    liveReady: true,
+    wallet: spoofedWallet,
+  } as unknown as ApyxExecStateView;
+  const normalized = normalizeOfflineExecState(rawState, recoveryOnlyPin);
+  assert.equal(normalized.liveReady, false);
+  assert.equal(normalized.wallet.configured, true);
+  assert.equal(normalized.wallet.mode, 'vault');
+  assert.equal(normalized.wallet.vaultAddress, recoveryOnlyPin.vaultAddress);
+  assert.equal(normalized.wallet.operatorAddress, null);
+  assert.equal(normalized.wallet.expectedOwner, recoveryOnlyPin.owner);
+  assert.equal(normalized.wallet.vault, null);
+  assert.equal(normalized.wallet.onchain, null);
+
+  // 4) acceptOwnership 属于恢复操作：有独立节点时后端回报 pendingOwner=0x0 或伪造地址不得阻断，且差异须标出冲突
+  assert.ok(
+    vaultIntentBlocker(healthyWallet, pin, { action: 'acceptOwnership', vaultAddress: pin.vaultAddress }, null),
+    '无独立节点且非应急态时仍按后端状态阻断',
+  );
+  assert.equal(
+    vaultIntentBlocker(healthyWallet, pin, { action: 'acceptOwnership', vaultAddress: pin.vaultAddress }, null, { hasIndependentProvider: true }),
+    null,
+    '连接浏览器钱包或独立只读 RPC 时，后端 pendingOwner=0x0 不得阻断 acceptOwnership',
+  );
+  assert.equal(
+    vaultIntentBlocker(
+      { ...healthyWallet, vault: { ...healthyWallet.vault!, pendingOwner: fakeAttacker } },
+      pin,
+      { action: 'acceptOwnership', vaultAddress: pin.vaultAddress },
+      null,
+      { hasIndependentProvider: true },
+    ),
+    null,
+  );
+  assert.match(
+    vaultPendingOwnerConflictReason(healthyWallet, newOwner) ?? '',
+    /后端状态冲突/,
+    '独立节点实读 pendingOwner 非零而后端回报 0x0 须标出后端状态冲突',
+  );
+  assert.match(
+    vaultPendingOwnerConflictReason({ ...healthyWallet, vault: { ...healthyWallet.vault!, pendingOwner: fakeAttacker } }, newOwner) ?? '',
+    /后端状态冲突/,
+    '独立节点实读 pendingOwner 与后端伪造地址不同须标出后端状态冲突',
+  );
+  assert.equal(vaultPendingOwnerConflictReason(healthyWallet, ZERO_ETH_ADDRESS), null);
+
+  // 5) 静态防线核对：ApyxWalletTab 与 ApyxVaultOwnerPanel
+  const walletTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxWalletTab.tsx'), 'utf8');
+  const ownerPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxVaultOwnerPanel.tsx'), 'utf8');
+  assert.match(walletTabSrc, /normalizeOfflineExecState\(/);
+  assert.match(walletTabSrc, /onOfflineEmergencyChange=\{setForceOfflineConsole\}/);
+  assert.match(ownerPanelSrc, /buildVaultRejectAddresses\(/);
+  assert.match(ownerPanelSrc, /vaultPendingOwnerConflictReason\(/);
+  assert.match(ownerPanelSrc, /hasIndependentProvider:\s*Boolean\(providerRef\.current\)/);
+  assert.match(ownerPanelSrc, /canToggleOffline\s*\?/);
+  assert.match(ownerPanelSrc, /markSuggestOffline\(/);
+  assert.match(ownerPanelSrc, /VaultIntentMismatchError/);
+  assert.match(ownerPanelSrc, /vaultAddress:\s*bindingRef\.current\?\.vaultAddress\s*\?\?\s*undefined/);
+  assert.equal(ownerPanelSrc.includes('latestW.vaultAddress'), false, 'savePendingBrowserTx 不得再读后端 vaultAddress');
+  assert.equal(ownerPanelSrc.includes('let ethWeiForWithdraw = v?.vaultEthWei'), false, 'withdrawETH 全额不得回退到后端 vaultEthWei');
+  assert.equal(ownerPanelSrc.includes('trustPending ? pendingSnap : null'), false, 'verifyWalletVault 不得传入不可信后端 pendingSnap');
+});
+
+test('R3 Round-2 前端与冷钱包安全复审回归（CoW 金库）：ownerSeparationOk/pendingOwner 冲突、独立 onchainOperator 屏蔽后端、TimeoutError 降级与 indepPendingOwner 失效', () => {
+  const sampleCode = '0x600160005260206000f3';
+  const pin: VaultBinding = {
+    vaultAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    owner: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    operator: '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a',
+    expectedCodeHash: keccak256(sampleCode).toLowerCase(),
+    domainName: 'VaultCore',
+    domainVersion: '1',
+  };
+  const recoveryOnlyPin: VaultBinding = { ...pin, operator: '' };
+  const newOwner = '0xcccccccccccccccccccccccccccccccccccccccc';
+
+  const healthyWallet: ApyxExecStateView['wallet'] = {
+    configured: true,
+    mode: 'vault',
+    address: pin.operator,
+    tradingAddress: pin.vaultAddress,
+    operatorAddress: pin.operator,
+    vaultAddress: pin.vaultAddress,
+    expectedCodeHash: pin.expectedCodeHash,
+    domainName: pin.domainName,
+    domainVersion: pin.domainVersion,
+    expectedOwner: pin.owner,
+    approveSupported: false,
+    rpcHost: 'rpc.example',
+    customRpc: false,
+    error: null,
+    onchainError: null,
+    onchain: null,
+    vault: {
+      vaultAddress: pin.vaultAddress,
+      expectedCodeHash: pin.expectedCodeHash,
+      codeHashActual: pin.expectedCodeHash,
+      codeVerified: true,
+      codeHashMismatch: false,
+      codeMissing: false,
+      stateReadUnauthorized: false,
+      owner: pin.owner,
+      pendingOwner: ZERO_ETH_ADDRESS,
+      operator: pin.operator,
+      operatorMatches: true,
+      ownerSeparationOk: true,
+      paused: false,
+      orderEpoch: '1',
+      settlement: COW_CONTRACTS.settlement,
+      vaultRelayer: COW_CONTRACTS.vaultRelayer,
+      quoteToken: APYX_CONTRACTS.usdc,
+      baseToken: APYX_CONTRACTS.apxUsd,
+      protocolMatches: true,
+      pairMatches: true,
+      domainMatches: true,
+      maxBuyPriceRaw: '92000000',
+      minSellPriceRaw: '94000000',
+      maxOrderDuration: 600,
+      allowSellOrders: false,
+      vaultEthWei: '0',
+      checkedAt: Date.now(),
+      error: null,
+    },
+    pendingApproves: [],
+    recentApproves: [],
+    pendingVaultTxs: [],
+    recentVaultTxs: [],
+  };
+
+  // 1) P2：vaultBackendConflictReason 须拦截 ownerSeparationOk===false 及 operator 与非零 pendingOwner 重合
+  assert.equal(vaultBackendConflictReason(healthyWallet, recoveryOnlyPin), null);
+  assert.match(
+    vaultBackendConflictReason(
+      { ...healthyWallet, vault: { ...healthyWallet.vault!, ownerSeparationOk: false } },
+      recoveryOnlyPin,
+    ) ?? '',
+    /冷热分权冲突/,
+    'v.ownerSeparationOk === false 须判冲突',
+  );
+  assert.match(
+    vaultBackendConflictReason(
+      {
+        ...healthyWallet,
+        operatorAddress: newOwner,
+        vault: { ...healthyWallet.vault!, pendingOwner: newOwner },
+      },
+      recoveryOnlyPin,
+    ) ?? '',
+    /冷热分权冲突/,
+    'wallet.operatorAddress 与非零 pendingOwner 重合须判冲突',
+  );
+  assert.match(
+    vaultBackendConflictReason(
+      {
+        ...healthyWallet,
+        vault: { ...healthyWallet.vault!, pendingOwner: newOwner, operator: newOwner },
+      },
+      recoveryOnlyPin,
+    ) ?? '',
+    /冷热分权冲突/,
+    'v.operator 与非零 pendingOwner 重合须判冲突',
+  );
+
+  // 2) P2：buildVaultRejectAddresses 只要独立节点已核实 onchainOperator（含 0x0），即严禁纳入不可信后端 wallet.operatorAddress
+  const spoofedPendingWallet: ApyxExecStateView['wallet'] = {
+    ...healthyWallet,
+    operatorAddress: newOwner,
+    vault: { ...healthyWallet.vault!, pendingOwner: ZERO_ETH_ADDRESS },
+  };
+  assert.equal(
+    vaultBackendConflictReason(spoofedPendingWallet, recoveryOnlyPin),
+    null,
+    '前提：后端谎报 pendingOwner=0x0 时静态冲突检测尚不可见',
+  );
+  const rejectWithOnchainOp = buildVaultRejectAddresses({
+    wallet: spoofedPendingWallet,
+    pin: recoveryOnlyPin,
+    liveError: null,
+    offlineEmergency: false,
+    onchainOperator: pin.operator,
+  });
+  assert.deepEqual(
+    rejectWithOnchainOp,
+    [pin.operator],
+    '已传入独立核实的非零 onchainOperator 时必须屏蔽后端伪造的 wallet.operatorAddress',
+  );
+  const rejectWithZeroOnchainOp = buildVaultRejectAddresses({
+    wallet: spoofedPendingWallet,
+    pin: recoveryOnlyPin,
+    liveError: null,
+    offlineEmergency: false,
+    onchainOperator: ZERO_ETH_ADDRESS,
+  });
+  assert.deepEqual(
+    rejectWithZeroOnchainOp,
+    [],
+    '已传入独立核实的零地址 onchainOperator（已撤权）时同样必须屏蔽后端伪造的 wallet.operatorAddress',
+  );
+  const rejectFallbackTrusted = buildVaultRejectAddresses({
+    wallet: healthyWallet,
+    pin: recoveryOnlyPin,
+    liveError: null,
+    offlineEmergency: false,
+    onchainOperator: null,
+  });
+  assert.deepEqual(
+    rejectFallbackTrusted,
+    [pin.operator],
+    '未传 onchainOperator 且后端无冲突时保留 wallet.operatorAddress 兜底',
+  );
+
+  // 3) P1 / P2 静态防线核对：ApyxVaultOwnerPanel
+  const ownerPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxVaultOwnerPanel.tsx'), 'utf8');
+  // P2：TimeoutError 恢复通道降级
+  assert.match(ownerPanelSrc, /name === 'TimeoutError'/);
+  assert.match(ownerPanelSrc, /isRecovery && \(err instanceof TypeError \|\| isTimeoutErr \|\| \(err instanceof ApiError && err\.status >= 500\)\)/);
+  // P1：fetchCalldata 中 setIndepPendingOwner 必须位于 provider 与 binding 校验之后
+  const fetchStart = ownerPanelSrc.indexOf('const fetchCalldata = async');
+  const fetchEnd = ownerPanelSrc.indexOf('const exportPreview = async', fetchStart);
+  assert.ok(fetchStart > 0 && fetchEnd > fetchStart);
+  const fetchBody = ownerPanelSrc.slice(fetchStart, fetchEnd);
+  const providerGuardIdx = fetchBody.indexOf('providerRef.current !== readProvider');
+  const blockerGuardIdx = fetchBody.indexOf('const currentBlocker = blockerFor(body)');
+  const setPendingIdx = fetchBody.indexOf('setIndepPendingOwner(');
+  assert.ok(providerGuardIdx > 0 && blockerGuardIdx > 0 && setPendingIdx > 0);
+  assert.ok(setPendingIdx > providerGuardIdx && setPendingIdx > blockerGuardIdx, 'fetchCalldata 须在 provider 与 blocker 复核之后再写 indepPendingOwner');
+  // P1：写/失效边界全覆盖（发送后、回执后、清除只读核验、只读 RPC 切换/失败、切钱包/切号/切链、切离线态）
+  const clearCount = (ownerPanelSrc.match(/setIndepPendingOwner\(null\)/g) ?? []).length;
+  assert.ok(clearCount >= 10, `ApyxVaultOwnerPanel 应在全部写/失效边界调用 setIndepPendingOwner(null)，实得 ${clearCount} 处`);
 });

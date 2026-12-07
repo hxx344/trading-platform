@@ -90,6 +90,7 @@ export interface ApyxMorphoOptions {
   fetchImpl?: FetchImpl;
   now?: () => number;
   timeoutMs?: number;
+  log?: (line: string) => void;
 }
 
 interface RawGraphqlMarket {
@@ -154,8 +155,15 @@ function parseGraphqlMarket(item: RawGraphqlMarket, spots: MorphoSpotPrices): Mo
   const col = item.collateralAsset;
   const loan = item.loanAsset;
   if (!col || !loan || typeof col.address !== 'string' || typeof loan.address !== 'string') return null;
-  const colDec = typeof col.decimals === 'number' && Number.isInteger(col.decimals) ? col.decimals : 18;
-  const loanDec = typeof loan.decimals === 'number' && Number.isInteger(loan.decimals) ? loan.decimals : 18;
+  const colDec = col.decimals === undefined || col.decimals === null
+    ? 18
+    : (typeof col.decimals === 'number' && Number.isInteger(col.decimals) ? col.decimals : NaN);
+  const loanDec = loan.decimals === undefined || loan.decimals === null
+    ? 18
+    : (typeof loan.decimals === 'number' && Number.isInteger(loan.decimals) ? loan.decimals : NaN);
+  if (!Number.isInteger(colDec) || colDec < 0 || colDec > 48 || !Number.isInteger(loanDec) || loanDec < 0 || loanDec > 48) {
+    return null;
+  }
   const colSymbol = typeof col.symbol === 'string' && col.symbol.trim() ? col.symbol.trim() : 'UNKNOWN';
   const loanSymbol = typeof loan.symbol === 'string' && loan.symbol.trim() ? loan.symbol.trim() : 'UNKNOWN';
 
@@ -335,6 +343,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
   const fetchImpl = createKeepAliveFetch(options.fetchImpl);
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? MORPHO_TIMEOUT_MS;
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
   let cooldownUntil = 0;
 
   function onchainOnlyOutcome(
@@ -414,8 +423,13 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
         }
         const parsed: MorphoMarketMetrics[] = [];
         for (const item of rawItems) {
-          const m = parseGraphqlMarket(item, spots);
-          if (m) parsed.push(m);
+          try {
+            const m = parseGraphqlMarket(item, spots);
+            if (m) parsed.push(m);
+          } catch (itemError) {
+            const idLabel = typeof item?.marketId === 'string' ? item.marketId.slice(0, 18) : 'unknown';
+            log(`apyx-morpho: 跳过单条异常 GraphQL 市场（${idLabel}）：${itemError instanceof Error ? itemError.message.slice(0, 120) : String(itemError)}`);
+          }
         }
         const merged = mergeMorphoMarkets(parsed, onchainCore, spots, onchainDetails);
         const hasOnchainIrm = merged.some(m => m.source === 'onchain_irm');

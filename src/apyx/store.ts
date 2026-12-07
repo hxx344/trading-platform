@@ -153,6 +153,7 @@ export interface ApyxStore extends ApyxAlertPersistence {
   upsertOracleRounds(rounds: readonly ApyxOracleRoundPoint[]): number;
   hasOracleRound(roundId: string): boolean;
   oracleScan(phase: string): OracleScan | null;
+  tryOracleScan?(phase: string): OracleScanReadResult;
   oracleRetries(phase: string, target: bigint, limit: number): bigint[] | null;
   checkpointOracleScan(phase: string, scan: OracleScan, attempted: readonly bigint[], missing: readonly bigint[]): boolean;
   status(backfillState?: ApyxStorageStatus['backfillState']): ApyxStorageStatus;
@@ -163,6 +164,7 @@ export interface ApyxStore extends ApyxAlertPersistence {
 }
 
 export interface OracleScan { low: bigint; high: bigint; next: 'newer' | 'retry' | 'older' }
+export type OracleScanReadResult = { ok: true; scan: OracleScan | null } | { ok: false };
 // phase 内的 uint64 编号可能超出 SQLite 有符号整数；等长十进制文本可按当前 head 过滤。
 const roundKey = (n: bigint) => n.toString().padStart(20, '0');
 
@@ -559,7 +561,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       }
     }
     const sampleKeys = [...memSamples.keys()].sort((a, b) => a - b);
-    statusCache = {
+    const fallbackStatus: Omit<ApyxStorageStatus, 'backfillState'> = {
       persisted: Boolean(filePath && !degraded && db),
       degraded,
       error: dbError,
@@ -570,7 +572,36 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       oldestSampleAt: sampleKeys.length > 0 ? sampleKeys[0]! : null,
       latestSampleAt: sampleKeys.length > 0 ? sampleKeys[sampleKeys.length - 1]! : null,
     };
-    return { ...statusCache, backfillState: degraded && backfillState === 'done' ? 'partial' : backfillState };
+    // P2-5：仅无文件纯内存模式或已正式降级态才缓存内存统计；有磁盘库但发生瞬时读错时绝不把空内存统计写进 statusCache
+    if (!filePath || degraded) {
+      statusCache = fallbackStatus;
+    }
+    return { ...fallbackStatus, backfillState: degraded && backfillState === 'done' ? 'partial' : backfillState };
+  }
+
+  function readOracleScanInternal(phase: string): OracleScanReadResult {
+    if (closed) return { ok: false };
+    const conn = activeDbForRead();
+    if (conn && stmts) {
+      try {
+        // 旧版两端间每个编号都已证实，可直接作为没有空洞的扫描起点。
+        const row = stmts.readScan.get(phase) ?? stmts.readCoverage.get(phase);
+        recordDbSuccess();
+        const scan = row
+          ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)), next: (row.next_work ?? 'newer') as OracleScan['next'] }
+          : null;
+        return { ok: true, scan };
+      } catch (error) {
+        handleDbError('读取回填进度', error);
+        return { ok: false };
+      }
+    }
+    if (degraded) return { ok: false };
+    if (filePath !== null) {
+      // 延迟建库且尚未写入磁盘文件：磁盘确实无回填游标，不回落内存 memScans
+      return { ok: true, scan: null };
+    }
+    return { ok: true, scan: memScans.get(phase) ?? null };
   }
 
   return {
@@ -664,28 +695,32 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     oracleScan(phase) {
-      const conn = activeDbForRead();
-      if (conn && stmts) {
-        try {
-          // 旧版两端间每个编号都已证实，可直接作为没有空洞的扫描起点。
-          const row = stmts.readScan.get(phase) ?? stmts.readCoverage.get(phase);
-          recordDbSuccess();
-          return row ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)), next: (row.next_work ?? 'newer') as OracleScan['next'] } : null;
-        } catch (error) { handleDbError('读取回填进度', error); }
+      const res = readOracleScanInternal(phase);
+      if (!res.ok) {
+        throw new Error(dbError ?? 'Apyx 历史库读取回填进度失败');
       }
-      return memScans.get(phase) ?? null;
+      return res.scan;
+    },
+
+    tryOracleScan(phase) {
+      return readOracleScanInternal(phase);
     },
 
     oracleRetries(phase, target, limit) {
+      if (closed) return null;
       const conn = activeDbForRead();
       if (conn && stmts) {
         try {
           const out = stmts.nextRetries.all(phase, roundKey(target), limit).map(row => BigInt(String(row.round)));
           recordDbSuccess();
           return out;
-        } catch (error) { handleDbError('读取待补轮次', error); }
+        } catch (error) {
+          handleDbError('读取待补轮次', error);
+          return null;
+        }
       }
-      if (closed || degraded) return null;
+      if (degraded) return null;
+      if (filePath !== null) return [];
       const rows: bigint[] = [];
       for (const n of memRetries.get(phase) ?? []) {
         if (rows.length >= limit) break;

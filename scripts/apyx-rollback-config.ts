@@ -1,28 +1,57 @@
-// Apyx v0.206.0 -> v0.205.0 回滚前配置清理工具（docs/apyx.md §11.1，遵循 L063）：
-// 1) 在修改任意 SQLite 前先以 0600 权限冷备份原库（含可选 -wal / -shm）；存在未提交回滚日志 (-journal) 时拒绝修改；
-// 2) 从 apyx-flash-loop.sqlite (fl_config) 剥离 10 个 v0.206.0 新增字段，并将 v0.206.0 新增路由枚举 (curve_ng / adapter)
-//    归一化为 auto、将超出 v0.205.0 上限 (8 个) 的 builderEndpoints 截断为前 8 个；
-// 3) 从 apyx.sqlite (apyx_alert_config) 剥离 6 个 v0.206.0 新增前兆告警键，完整保留全部 15 个 v0.205.0 键与飞书告警开关；
-// 4) 严格幂等：重复执行若无需修改则不重写库、不生成多余备份；写后执行 WAL TRUNCATE checkpoint 便于旧版直接冷启。
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+// Apyx v0.206.x -> v0.205.0 回滚前配置与钱包清理工具（docs/apyx.md §11.1，遵循 L063）：
+// 1) 统一预检全部目标 SQLite（apyx-flash-loop.sqlite / apyx.sqlite）与两份热钱包 JSON（apyx-wallet.json / apyx-flash-loop-wallet.json），
+//    校验 -journal / -shm 及 apyusd-apxusd 市场约束，全部预检通过后再执行任何写操作（防半回滚）；
+// 2) 冷备目录强制 0700、冷备文件改用 openSync('wx', 0o600) + fsyncSync（防 0644 权限窗口与符号链接覆盖）；
+// 3) 从 apyx-flash-loop.sqlite (fl_config) 剥离 v0.206.x 新增字段、归一化 routerPreference 与 builderEndpoints；
+// 4) 从 apyx.sqlite (apyx_alert_config) 剥离 v0.206.x 新增前兆告警键，完整保留全部 v0.205.0 键与飞书告警开关；
+// 5) 从 apyx-wallet.json 剥离 rpcUrls、从 apyx-flash-loop-wallet.json 剥离 rpcUrls / adapterAddress（若缺 rpcUrl 则用 rpcUrls[0] 补回），
+//    以 0600 临时文件 + fsync + 原子 rename 写回；严格幂等，--dry-run 全程只读不写盘。
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { APYX_ALERT_V0206_ONLY_KEYS } from '../src/apyx/alerts.ts';
+import { APYX_WALLET_FILE } from '../src/apyx/contracts.ts';
 import {
+  findFlashLoopMarketById,
+  FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_DB_FILE,
   FLASH_LOOP_V0205_MAX_BUILDERS,
   FLASH_LOOP_V0205_ROUTERS,
   FLASH_LOOP_V0206_ONLY_KEYS,
+  FLASH_LOOP_WALLET_FILE,
 } from '../src/apyx/flash-loop-types.ts';
 import { APYX_DB_FILE } from '../src/apyx/store.ts';
-
-const FLASH_LOOP_DB_FILE = 'apyx-flash-loop.sqlite';
 
 export interface RollbackDbOutcome {
   dbPath: string;
   found: boolean;
   hasConfigRow: boolean;
+  changed: boolean;
+  strippedKeys: string[];
+  normalizedFields: string[];
+  backupFiles: string[];
+}
+
+export interface RollbackWalletOutcome {
+  filePath: string;
+  found: boolean;
   changed: boolean;
   strippedKeys: string[];
   normalizedFields: string[];
@@ -44,6 +73,22 @@ export interface ApyxRollbackConfigResult {
   backupDir: string | null;
   flashLoop: RollbackDbOutcome;
   alerts: RollbackDbOutcome;
+  execWallet: RollbackWalletOutcome;
+  flashLoopWallet: RollbackWalletOutcome;
+}
+
+interface DbPlan {
+  outcome: RollbackDbOutcome;
+  baseName: string;
+  tableName: 'fl_config' | 'apyx_alert_config';
+  columnName: 'config_json' | 'json';
+  nextObj: Record<string, unknown> | null;
+}
+
+interface WalletPlan {
+  outcome: RollbackWalletOutcome;
+  baseName: string;
+  nextObj: Record<string, unknown> | null;
 }
 
 function formatStamp(ms: number): string {
@@ -59,18 +104,85 @@ function ensureSafeForOfflineEdit(dbPath: string, allowActiveShm: boolean): void
   }
 }
 
-function backupSqliteFiles(dbPath: string, baseName: string, backupDir: string, stamp: string): string[] {
+function ensureBackupDir(backupDir: string): void {
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  try { chmodSync(backupDir, 0o700); } catch { /* Windows ignores POSIX mode */ }
+}
+
+function copyFileExclusive0600(src: string, dst: string): void {
+  const srcFd = openSync(src, 'r');
+  try {
+    const dstFd = openSync(dst, 'wx', 0o600);
+    try {
+      const buf = Buffer.allocUnsafe(64 * 1024);
+      while (true) {
+        const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
+        if (bytesRead <= 0) break;
+        let written = 0;
+        while (written < bytesRead) {
+          written += writeSync(dstFd, buf, written, bytesRead - written);
+        }
+      }
+      fsyncSync(dstFd);
+    } catch (error) {
+      try { closeSync(dstFd); } catch { /* ignore */ }
+      try { rmSync(dst, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
+    closeSync(dstFd);
+  } finally {
+    closeSync(srcFd);
+  }
+  try { chmodSync(dst, 0o600); } catch { /* Windows ignores POSIX mode */ }
+}
+
+export function writeJsonAtomic0600(
+  filePath: string,
+  payload: Record<string, unknown>,
+  ops: { chmod?: typeof chmodSync; rename?: typeof renameSync } = {},
+): void {
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const content = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  let fd: number | null = openSync(tmpPath, 'wx', 0o600);
+  try {
+    let offset = 0;
+    while (offset < content.length) {
+      offset += writeSync(fd, content, offset, content.length - offset);
+    }
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    if (process.platform !== 'win32' || ops.chmod) {
+      (ops.chmod ?? chmodSync)(tmpPath, 0o600);
+    }
+    (ops.rename ?? renameSync)(tmpPath, filePath);
+  } catch (error) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function backupSqliteFiles(dbPath: string, baseName: string, backupDir: string, stamp: string): string[] {
+  ensureBackupDir(backupDir);
   const copied: string[] = [];
   for (const suffix of ['', '-wal', '-shm']) {
     const src = `${dbPath}${suffix}`;
     if (!existsSync(src)) continue;
     const dst = join(backupDir, `${baseName}.${stamp}${suffix}.bak`);
-    copyFileSync(src, dst);
-    try { chmodSync(dst, 0o600); } catch { /* Windows ignores POSIX mode */ }
+    copyFileExclusive0600(src, dst);
     copied.push(dst);
   }
   return copied;
+}
+
+function backupSingleFile(filePath: string, baseName: string, backupDir: string, stamp: string): string[] {
+  ensureBackupDir(backupDir);
+  const dst = join(backupDir, `${baseName}.${stamp}.bak`);
+  copyFileExclusive0600(filePath, dst);
+  return [dst];
 }
 
 function hasTable(db: DatabaseSync, tableName: string): boolean {
@@ -98,13 +210,7 @@ function inspectSqliteSafely<T>(dbPath: string, baseName: string, fn: (db: Datab
   }
 }
 
-function rollbackFlashLoopDb(
-  dataDir: string,
-  backupDir: string,
-  stamp: string,
-  dryRun: boolean,
-  allowActiveShm: boolean,
-): RollbackDbOutcome {
+function planFlashLoopDb(dataDir: string, allowActiveShm: boolean): DbPlan {
   const dbPath = join(dataDir, FLASH_LOOP_DB_FILE);
   const outcome: RollbackDbOutcome = {
     dbPath,
@@ -115,7 +221,9 @@ function rollbackFlashLoopDb(
     normalizedFields: [],
     backupFiles: [],
   };
-  if (!outcome.found) return outcome;
+  if (!outcome.found) {
+    return { outcome, baseName: FLASH_LOOP_DB_FILE, tableName: 'fl_config', columnName: 'config_json', nextObj: null };
+  }
   ensureSafeForOfflineEdit(dbPath, allowActiveShm);
 
   // 先只读检查是否需要改动，幂等场景零写盘、零多余备份（含非空 WAL 安全重放）
@@ -130,7 +238,9 @@ function rollbackFlashLoopDb(
     }
     return { ...(parsed as Record<string, unknown>) };
   });
-  if (!parsedObj) return outcome;
+  if (!parsedObj) {
+    return { outcome, baseName: FLASH_LOOP_DB_FILE, tableName: 'fl_config', columnName: 'config_json', nextObj: null };
+  }
 
   for (const key of FLASH_LOOP_V0206_ONLY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(parsedObj, key)) {
@@ -151,34 +261,16 @@ function rollbackFlashLoopDb(
   }
 
   outcome.changed = outcome.strippedKeys.length > 0 || outcome.normalizedFields.length > 0;
-  if (!outcome.changed || dryRun) return outcome;
-
-  outcome.backupFiles = backupSqliteFiles(dbPath, FLASH_LOOP_DB_FILE, backupDir, stamp);
-  const rw = new DatabaseSync(dbPath);
-  try {
-    rw.exec('PRAGMA busy_timeout=5000;');
-    rw.exec('BEGIN IMMEDIATE');
-    try {
-      rw.prepare('UPDATE fl_config SET config_json = ? WHERE id = 1').run(JSON.stringify(parsedObj));
-      rw.exec('COMMIT');
-    } catch (error) {
-      try { rw.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw error;
-    }
-    rw.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-  } finally {
-    rw.close();
-  }
-  return outcome;
+  return {
+    outcome,
+    baseName: FLASH_LOOP_DB_FILE,
+    tableName: 'fl_config',
+    columnName: 'config_json',
+    nextObj: outcome.changed ? parsedObj : null,
+  };
 }
 
-function rollbackAlertsDb(
-  dataDir: string,
-  backupDir: string,
-  stamp: string,
-  dryRun: boolean,
-  allowActiveShm: boolean,
-): RollbackDbOutcome {
+function planAlertsDb(dataDir: string, allowActiveShm: boolean): DbPlan {
   const dbPath = join(dataDir, APYX_DB_FILE);
   const outcome: RollbackDbOutcome = {
     dbPath,
@@ -189,7 +281,9 @@ function rollbackAlertsDb(
     normalizedFields: [],
     backupFiles: [],
   };
-  if (!outcome.found) return outcome;
+  if (!outcome.found) {
+    return { outcome, baseName: APYX_DB_FILE, tableName: 'apyx_alert_config', columnName: 'json', nextObj: null };
+  }
   ensureSafeForOfflineEdit(dbPath, allowActiveShm);
 
   const parsedObj = inspectSqliteSafely(dbPath, APYX_DB_FILE, ro => {
@@ -203,7 +297,9 @@ function rollbackAlertsDb(
     }
     return { ...(parsed as Record<string, unknown>) };
   });
-  if (!parsedObj) return outcome;
+  if (!parsedObj) {
+    return { outcome, baseName: APYX_DB_FILE, tableName: 'apyx_alert_config', columnName: 'json', nextObj: null };
+  }
 
   for (const key of APYX_ALERT_V0206_ONLY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(parsedObj, key)) {
@@ -213,15 +309,125 @@ function rollbackAlertsDb(
   }
 
   outcome.changed = outcome.strippedKeys.length > 0;
-  if (!outcome.changed || dryRun) return outcome;
+  return {
+    outcome,
+    baseName: APYX_DB_FILE,
+    tableName: 'apyx_alert_config',
+    columnName: 'json',
+    nextObj: outcome.changed ? parsedObj : null,
+  };
+}
 
-  outcome.backupFiles = backupSqliteFiles(dbPath, APYX_DB_FILE, backupDir, stamp);
-  const rw = new DatabaseSync(dbPath);
+function readWalletJsonObject(filePath: string, baseName: string): Record<string, unknown> {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new Error(`读取 ${baseName} 失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`${baseName} 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${baseName} 根节点不是合法 JSON 对象`);
+  }
+  return { ...(parsed as Record<string, unknown>) };
+}
+
+function firstValidRpcUrl(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return null;
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim().length > 0) return item.trim();
+  }
+  return null;
+}
+
+function planExecWallet(dataDir: string): WalletPlan {
+  const filePath = join(dataDir, APYX_WALLET_FILE);
+  const outcome: RollbackWalletOutcome = {
+    filePath,
+    found: existsSync(filePath),
+    changed: false,
+    strippedKeys: [],
+    normalizedFields: [],
+    backupFiles: [],
+  };
+  if (!outcome.found) return { outcome, baseName: APYX_WALLET_FILE, nextObj: null };
+
+  const obj = readWalletJsonObject(filePath, APYX_WALLET_FILE);
+  const hasRpcUrl = typeof obj.rpcUrl === 'string' && obj.rpcUrl.trim().length > 0;
+  if (Object.prototype.hasOwnProperty.call(obj, 'rpcUrls')) {
+    if (!hasRpcUrl) {
+      const firstUrl = firstValidRpcUrl(obj.rpcUrls);
+      if (firstUrl) {
+        obj.rpcUrl = firstUrl;
+        outcome.normalizedFields.push('rpcUrl<-rpcUrls[0]');
+      }
+    }
+    delete obj.rpcUrls;
+    outcome.strippedKeys.push('rpcUrls');
+  }
+  outcome.changed = outcome.strippedKeys.length > 0 || outcome.normalizedFields.length > 0;
+  return { outcome, baseName: APYX_WALLET_FILE, nextObj: outcome.changed ? obj : null };
+}
+
+function planFlashLoopWallet(dataDir: string): WalletPlan {
+  const filePath = join(dataDir, FLASH_LOOP_WALLET_FILE);
+  const outcome: RollbackWalletOutcome = {
+    filePath,
+    found: existsSync(filePath),
+    changed: false,
+    strippedKeys: [],
+    normalizedFields: [],
+    backupFiles: [],
+  };
+  if (!outcome.found) return { outcome, baseName: FLASH_LOOP_WALLET_FILE, nextObj: null };
+
+  const obj = readWalletJsonObject(filePath, FLASH_LOOP_WALLET_FILE);
+  const rawMarketId = typeof obj.marketId === 'string' ? obj.marketId.trim().toLowerCase() : '';
+  const marketSpec = rawMarketId ? findFlashLoopMarketById(rawMarketId) : null;
+  if (
+    rawMarketId === 'apyusd-apxusd'
+    || marketSpec?.key === 'apyusd-apxusd'
+    || rawMarketId === FLASH_LOOP_CONTRACTS.morphoApyApxMarketId.toLowerCase()
+  ) {
+    throw new Error(
+      `检测到 ${FLASH_LOOP_WALLET_FILE} 绑定了 v0.206.x 新增市场 apyusd-apxusd（v0.205.0 不支持），拒绝静默降级；请先彻底平仓并解绑该循环贷金库后再回滚`,
+    );
+  }
+
+  const hasRpcUrl = typeof obj.rpcUrl === 'string' && obj.rpcUrl.trim().length > 0;
+  if (Object.prototype.hasOwnProperty.call(obj, 'rpcUrls')) {
+    if (!hasRpcUrl) {
+      const firstUrl = firstValidRpcUrl(obj.rpcUrls);
+      if (firstUrl) {
+        obj.rpcUrl = firstUrl;
+        outcome.normalizedFields.push('rpcUrl<-rpcUrls[0]');
+      }
+    }
+    delete obj.rpcUrls;
+    outcome.strippedKeys.push('rpcUrls');
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'adapterAddress')) {
+    delete obj.adapterAddress;
+    outcome.strippedKeys.push('adapterAddress');
+  }
+  outcome.changed = outcome.strippedKeys.length > 0 || outcome.normalizedFields.length > 0;
+  return { outcome, baseName: FLASH_LOOP_WALLET_FILE, nextObj: outcome.changed ? obj : null };
+}
+
+function applyDbPlan(plan: DbPlan, backupDir: string, stamp: string): void {
+  if (!plan.outcome.changed || !plan.nextObj) return;
+  plan.outcome.backupFiles = backupSqliteFiles(plan.outcome.dbPath, plan.baseName, backupDir, stamp);
+  const rw = new DatabaseSync(plan.outcome.dbPath);
   try {
     rw.exec('PRAGMA busy_timeout=5000;');
     rw.exec('BEGIN IMMEDIATE');
     try {
-      rw.prepare('UPDATE apyx_alert_config SET json = ? WHERE id = 1').run(JSON.stringify(parsedObj));
+      rw.prepare(`UPDATE ${plan.tableName} SET ${plan.columnName} = ? WHERE id = 1`).run(JSON.stringify(plan.nextObj));
       rw.exec('COMMIT');
     } catch (error) {
       try { rw.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -231,7 +437,12 @@ function rollbackAlertsDb(
   } finally {
     rw.close();
   }
-  return outcome;
+}
+
+function applyWalletPlan(plan: WalletPlan, backupDir: string, stamp: string): void {
+  if (!plan.outcome.changed || !plan.nextObj) return;
+  plan.outcome.backupFiles = backupSingleFile(plan.outcome.filePath, plan.baseName, backupDir, stamp);
+  writeJsonAtomic0600(plan.outcome.filePath, plan.nextObj);
 }
 
 export function rollbackApyxConfigToV0205(options: ApyxRollbackConfigOptions): ApyxRollbackConfigResult {
@@ -244,16 +455,33 @@ export function rollbackApyxConfigToV0205(options: ApyxRollbackConfigOptions): A
   const stamp = formatStamp((options.now ?? Date.now)());
   const backupDir = resolve(options.backupDir ?? join(dataDir, 'apyx-rollback-backups'));
 
-  const flashLoop = rollbackFlashLoopDb(dataDir, backupDir, stamp, dryRun, allowActiveShm);
-  const alerts = rollbackAlertsDb(dataDir, backupDir, stamp, dryRun, allowActiveShm);
-  const anyBackedUp = flashLoop.backupFiles.length > 0 || alerts.backupFiles.length > 0;
+  // Phase 1：对全部 SQLite 与热钱包 JSON 统一只读预检，任一不满足条件即刻报错退出，防止半回滚
+  const flashLoopPlan = planFlashLoopDb(dataDir, allowActiveShm);
+  const alertsPlan = planAlertsDb(dataDir, allowActiveShm);
+  const execWalletPlan = planExecWallet(dataDir);
+  const flashLoopWalletPlan = planFlashLoopWallet(dataDir);
+
+  // Phase 2：全部预检通过且非 dry-run 时，先 0600 独占冷备再落盘清理
+  if (!dryRun) {
+    applyDbPlan(flashLoopPlan, backupDir, stamp);
+    applyDbPlan(alertsPlan, backupDir, stamp);
+    applyWalletPlan(execWalletPlan, backupDir, stamp);
+    applyWalletPlan(flashLoopWalletPlan, backupDir, stamp);
+  }
+
+  const anyBackedUp = flashLoopPlan.outcome.backupFiles.length > 0
+    || alertsPlan.outcome.backupFiles.length > 0
+    || execWalletPlan.outcome.backupFiles.length > 0
+    || flashLoopWalletPlan.outcome.backupFiles.length > 0;
 
   return {
     dataDir,
     dryRun,
     backupDir: anyBackedUp ? backupDir : null,
-    flashLoop,
-    alerts,
+    flashLoop: flashLoopPlan.outcome,
+    alerts: alertsPlan.outcome,
+    execWallet: execWalletPlan.outcome,
+    flashLoopWallet: flashLoopWalletPlan.outcome,
   };
 }
 
@@ -261,10 +489,10 @@ function usage(): string {
   return [
     '用法：node scripts/apyx-rollback-config.ts --data-dir <服务数据目录> [--dry-run] [--backup-dir <备份目录>] [--allow-active-shm]',
     '',
-    '说明：在从 v0.206.0 回退到 v0.205.0 前，先冷备份 SQLite，再剥离 v0.206.0 新增的',
-    '      10 个循环贷配置键（fl_config）与 6 个飞书前兆告警键（apyx_alert_config），',
-    '      并归一化 routerPreference / builderEndpoints，确保 v0.205.0 干净启动且保留飞书告警设置。',
-    '      脚本严格幂等，重复运行无副作用。请先停止 trading-platform 服务再执行。',
+    '说明：在从 v0.206.x 回退到 v0.205.0 前，统一离线安全预检全部 SQLite 与热钱包 JSON，',
+    '      通过后以 0600 独占冷备原文件，再剥离 fl_config、apyx_alert_config、apyx-wallet.json 与',
+    '      apyx-flash-loop-wallet.json 的 v0.206.x 新增字段并归一化兼容值；若循环贷钱包绑定了',
+    '      apyusd-apxusd 市场则直接拒绝静默降级。脚本严格幂等，请先停止 trading-platform 服务再执行。',
   ].join('\n');
 }
 
@@ -291,7 +519,7 @@ function main(): void {
     allowActiveShm: values['allow-active-shm'],
   });
   const modeTag = res.dryRun ? '[dry-run] ' : '';
-  const describe = (name: string, o: RollbackDbOutcome): string => {
+  const describeDb = (name: string, o: RollbackDbOutcome): string => {
     if (!o.found) return `${modeTag}${name}: 未找到 ${o.dbPath}，跳过`;
     if (!o.hasConfigRow) return `${modeTag}${name}: 无配置记录，跳过`;
     if (!o.changed) return `${modeTag}${name}: 已兼容 v0.205.0（无需改动）`;
@@ -301,8 +529,19 @@ function main(): void {
     if (o.backupFiles.length > 0) parts.push(`已备份至 ${o.backupFiles.join(', ')}`);
     return `${modeTag}${name}: ${parts.join('；')}`;
   };
-  process.stdout.write(`${describe('apyx-flash-loop.sqlite', res.flashLoop)}\n`);
-  process.stdout.write(`${describe('apyx.sqlite', res.alerts)}\n`);
+  const describeWallet = (name: string, o: RollbackWalletOutcome): string => {
+    if (!o.found) return `${modeTag}${name}: 未找到 ${o.filePath}，跳过`;
+    if (!o.changed) return `${modeTag}${name}: 已兼容 v0.205.0（无需改动）`;
+    const parts: string[] = [];
+    if (o.strippedKeys.length > 0) parts.push(`剥离字段 ${o.strippedKeys.length} 项 (${o.strippedKeys.join(', ')})`);
+    if (o.normalizedFields.length > 0) parts.push(`归一化 (${o.normalizedFields.join(', ')})`);
+    if (o.backupFiles.length > 0) parts.push(`已备份至 ${o.backupFiles.join(', ')}`);
+    return `${modeTag}${name}: ${parts.join('；')}`;
+  };
+  process.stdout.write(`${describeDb(FLASH_LOOP_DB_FILE, res.flashLoop)}\n`);
+  process.stdout.write(`${describeDb(APYX_DB_FILE, res.alerts)}\n`);
+  process.stdout.write(`${describeWallet(APYX_WALLET_FILE, res.execWallet)}\n`);
+  process.stdout.write(`${describeWallet(FLASH_LOOP_WALLET_FILE, res.flashLoopWallet)}\n`);
 }
 
 if (import.meta.main) {

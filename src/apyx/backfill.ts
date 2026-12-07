@@ -28,7 +28,18 @@ export async function advanceOracleBackfill(options: BackfillOptions) {
   const { head, store, rpc, signal, batchSize, maxBatches, pauseMs, scanBudget } = options;
   const phase = String(head >> 64n), base = (head >> 64n) << 64n, target = head & ROUND_MASK;
   const stopped = () => signal.aborted || options.stopped();
-  let range = store.oracleScan(phase);
+  let range: OracleScan | null;
+  if (typeof store.tryOracleScan === 'function') {
+    const scanRes = store.tryOracleScan(phase);
+    if (!scanRes.ok) return { complete: false, scanned: 0, requests: 0, scanLimitReached: false };
+    range = scanRes.scan;
+  } else {
+    try {
+      range = store.oracleScan(phase);
+    } catch {
+      return { complete: false, scanned: 0, requests: 0, scanLimitReached: false };
+    }
+  }
   if (range && target < range.low) range = null; // 节点回退到扫描区间以外；旧轮次和未解决的空洞仍在库里。
   // 只取本次配额能处理的旧洞。新发现或本次仍不可读的编号进入队尾，留给后续轮询。
   const deferred = options.deferredRounds ?? new Set<bigint>();
@@ -103,6 +114,7 @@ export async function advanceOracleBackfill(options: BackfillOptions) {
     else await nextTurn();
   }
   const scannedAll = target > 0n && range?.low === 1n && range.high >= target;
-  const complete = scannedAll && !blocked && !stopped() && store.oracleRetries(phase, target, 1)?.length === 0;
+  const remainingRetries = scannedAll && !blocked && !stopped() ? store.oracleRetries(phase, target, 1) : null;
+  const complete = remainingRetries !== null && remainingRetries.length === 0;
   return { complete, scanned, requests, scanLimitReached: !scannedAll && !blocked && !stopped() && scanBudget > 0 && scanned >= scanBudget };
 }

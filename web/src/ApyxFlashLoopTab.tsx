@@ -144,18 +144,28 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
   const [notice, setNotice] = useState<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null);
   const [dismissedAutoResumeAt, setDismissedAutoResumeAt] = useState<number | null>(null);
 
-  // 本机 5 元组绑定态（提升至父组件，同时护航冷钱包操作台与「启动实盘」L216 门禁；订阅跨标签页同步 P2-8）
+  // 本机 5 元组绑定态与纯本机应急恢复态（均提升至 key={JSON.stringify(binding)} 之上的父组件，防止保存绑定重挂载时冲掉应急态；订阅跨标签页同步 P2-8）
   const [binding, setBinding] = useState<FlashLoopVaultBinding | null>(readFlashLoopBinding);
   const bindingRef = useRef(binding);
   bindingRef.current = binding;
+  const [forceOfflineConsole, setForceOfflineConsole] = useState(false);
+  const forceOfflineConsoleRef = useRef(false);
+  forceOfflineConsoleRef.current = forceOfflineConsole;
   useEffect(() => subscribeFlashLoopBinding(setBinding), []);
-  const rememberBinding = (pin: FlashLoopVaultBinding) => {
+  useEffect(() => {
+    if (!binding) setForceOfflineConsole(false);
+  }, [binding]);
+  const rememberBinding = (pin: FlashLoopVaultBinding, options?: { offlineEmergency?: boolean }) => {
     saveFlashLoopBinding(pin);
     setBinding(pin);
+    if (options?.offlineEmergency !== undefined) {
+      setForceOfflineConsole(options.offlineEmergency);
+    }
   };
   const clearBinding = () => {
     clearFlashLoopBinding();
     setBinding(null);
+    setForceOfflineConsole(false);
   };
 
   // 三路实时比价状态
@@ -184,6 +194,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
   // UnlockReceipt 链上追踪输入
   const [trackTokenId, setTrackTokenId] = useState('');
   const [trackLoading, setTrackLoading] = useState(false);
+  const trackLoadingRef = useRef(false);
 
   // 历史记录按需加载
   const [historyMode, setHistoryMode] = useState<'all' | FlashLoopMode>('all');
@@ -279,7 +290,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     if (busyRef.current) return;
     if (mode === 'live') {
       const snap = stateRef.current;
-      const blocker = flBrowserLiveStartBlocker(snap.wallet, bindingRef.current, flashLoopLiveStartBlocker(snap, liveErrorRef.current));
+      const blocker = forceOfflineConsoleRef.current
+        ? '当前处于纯本机应急恢复模式，严禁启动实盘'
+        : flBrowserLiveStartBlocker(snap.wallet, bindingRef.current, flashLoopLiveStartBlocker(snap, liveErrorRef.current));
       if (blocker) {
         setNotice({ tone: 'warning', text: blocker });
         return;
@@ -301,7 +314,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       });
       if (!ok || !dialog.isAlive() || busyRef.current) return;
       const cur = stateRef.current;
-      const afterBlocker = flBrowserLiveStartBlocker(cur.wallet, bindingRef.current, flashLoopLiveStartBlocker(cur, liveErrorRef.current));
+      const afterBlocker = forceOfflineConsoleRef.current
+        ? '当前处于纯本机应急恢复模式，严禁启动实盘'
+        : flBrowserLiveStartBlocker(cur.wallet, bindingRef.current, flashLoopLiveStartBlocker(cur, liveErrorRef.current));
       if (afterBlocker) {
         setNotice({ tone: 'warning', text: `确认期间实盘条件已变化：${afterBlocker}` });
         return;
@@ -896,11 +911,13 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
 
   // ---- UnlockReceipt 链上查询追踪 ----
   const handleTrackUnlock = async () => {
+    if (trackLoadingRef.current) return;
     const id = trackTokenId.trim();
     if (!/^\d+$/.test(id)) {
       setNotice({ tone: 'error', text: '请输入非负整数 UnlockReceipt tokenId' });
       return;
     }
+    trackLoadingRef.current = true;
     setTrackLoading(true);
     setNotice(null);
     try {
@@ -912,6 +929,7 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     } catch (error) {
       handleApiError(error, '查询 UnlockReceipt 失败');
     } finally {
+      trackLoadingRef.current = false;
       setTrackLoading(false);
     }
   };
@@ -976,7 +994,9 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
     });
   }, [draftState.draft, state.anchor, state.morpho, ps, vs?.maxLtvBps, loanDecimals, state.config]);
 
-  const liveBlocker = flBrowserLiveStartBlocker(state.wallet, binding, flashLoopLiveStartBlocker(state, liveError));
+  const liveBlocker = forceOfflineConsole
+    ? '当前处于纯本机应急恢复模式，严禁启动实盘'
+    : flBrowserLiveStartBlocker(state.wallet, binding, flashLoopLiveStartBlocker(state, liveError));
   const builderHosts = formatBuilderHosts(state.config.builderEndpoints);
   const hfNum = ps && rawToBigInt(ps.healthFactor1e4) > 0n && rawToBigInt(ps.healthFactor1e4) < 1_000_000_000n
     ? Number(rawToBigInt(ps.healthFactor1e4)) / 10_000
@@ -1127,11 +1147,13 @@ export function ApyxFlashLoopTab({ state, liveError, onRefresh, onCommit, onExpi
       </div>
     </div>
 
-    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（含本机 5 元组核对；P2-8 绑定变化时挂载新 key 防陈旧状态残留） */}
+    {/* 区块 2：通用循环贷金库接入与冷钱包操作台（含本机 5 元组核对；应急恢复态提升至 key 之上防重挂载丢失） */}
     <ApyxLoopVaultPanel
       key={JSON.stringify(binding)}
       state={state}
       binding={binding}
+      offlineEmergency={Boolean(binding && forceOfflineConsole)}
+      onOfflineEmergencyChange={setForceOfflineConsole}
       onRememberBinding={rememberBinding}
       onClearBinding={clearBinding}
       liveError={liveError}

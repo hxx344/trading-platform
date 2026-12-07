@@ -1,26 +1,29 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbiCoder, Interface } from 'ethers';
-import { rollbackApyxConfigToV0205 } from '../scripts/apyx-rollback-config.ts';
+import { rollbackApyxConfigToV0205, writeJsonAtomic0600 } from '../scripts/apyx-rollback-config.ts';
 import {
   APYX_ALERT_V0206_ONLY_KEYS,
   DEFAULT_APYX_ALERT_CONFIG,
 } from '../src/apyx/alerts.ts';
-import { APYX_CONTRACTS, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
+import { APYX_CONTRACTS, APYX_WALLET_FILE, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
 import { buildPreviousOracleRoundIds, createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
+  FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_V0205_MAX_BUILDERS,
   FLASH_LOOP_V0206_ONLY_KEYS,
+  FLASH_LOOP_WALLET_FILE,
   parsePersistedFlashLoopConfig,
   validateFlashLoopConfig,
 } from '../src/apyx/flash-loop-types.ts';
+import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
 import { classifyRatioZone, computeApyxRatios, computeOffHoursAnchor } from '../src/apyx/model.ts';
 import { createApyxMorphoClient } from '../src/apyx/morpho.ts';
 import { createApyxRpcClient } from '../src/apyx/rpc.ts';
@@ -55,6 +58,7 @@ function buildMockSnapshotReturn(opts: {
   crRoundId?: bigint;
   crAnswer?: bigint;
   crUpdatedSec?: bigint;
+  strcUpdatedSec?: bigint;
   blockNumber?: bigint;
   blockTimestampSec?: bigint;
   apxSupplyWhole?: bigint;
@@ -62,6 +66,7 @@ function buildMockSnapshotReturn(opts: {
 } = {}): string {
   const nowSec = opts.crUpdatedSec ?? 1_775_375_531n;
   const blockTsSec = opts.blockTimestampSec ?? (nowSec + 60n);
+  const strcUpdatedSec = opts.strcUpdatedSec ?? (nowSec - 3600n);
   const blockNum = opts.blockNumber ?? 24_811_595n;
   const roundId = opts.crRoundId ?? ((1n << 64n) | 791n);
   const crAnswer = opts.crAnswer ?? 88_841_400n;
@@ -75,7 +80,7 @@ function buildMockSnapshotReturn(opts: {
     { success: true, returnData: u256(58_784_000n * 10n ** 18n) }, // apyTotalAssets
     { success: true, returnData: u256(vaultRate18) }, // convertToAssets(1e18) = 1.4696
     { success: true, returnData: roundData(roundId, crAnswer, nowSec) }, // crOracle
-    { success: true, returnData: roundData((1n << 64n) | 50n, 8_710_040_000n, nowSec - 3600n) }, // strcOracle 87.1004
+    { success: true, returnData: roundData((1n << 64n) | 50n, 8_710_040_000n, strcUpdatedSec) }, // strcOracle 87.1004
     { success: true, returnData: u256(27_800_000n * 10n ** 18n) }, // morpho apyUSD
     { success: true, returnData: u256(1_810_000n * 10n ** 18n) }, // morpho apxUSD
     { success: true, returnData: u256(176_500_000n * 10n ** 6n) }, // morpho USDC
@@ -2181,5 +2186,332 @@ test('P1 #3 http.ts：POST /api/apyx/reset-vault-rate-peak 将 feedRes.peak（�
     assert.deepEqual(flReceived.at(-1), { argc: 1, arg: null });
   } finally {
     feed.close();
+  }
+});
+
+test('P1-16 + P2-7 scripts/apyx-rollback-config.ts：钱包清理、apyusd-apxusd 预检拒降级防半回滚与 0600 独占冷备', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-wallets-'));
+  const backupDir = join(dir, 'backups');
+  try {
+    const flPath = join(dir, 'apyx-flash-loop.sqlite');
+    const flDb = new DatabaseSync(flPath);
+    flDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE fl_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+    flDb.prepare('INSERT INTO fl_config (id, config_json, revision, updated_at) VALUES (1, ?, 1, ?)').run(
+      JSON.stringify({ ...DEFAULT_FLASH_LOOP_CONFIG, routerPreference: 'adapter' }),
+      1_776_200_000_000,
+    );
+    flDb.close();
+
+    const execWalletPath = join(dir, APYX_WALLET_FILE);
+    const flWalletPath = join(dir, FLASH_LOOP_WALLET_FILE);
+    writeFileSync(execWalletPath, JSON.stringify({
+      mode: 'vault',
+      operatorPrivateKey: '0x' + '11'.repeat(32),
+      vaultAddress: '0x2222222222222222222222222222222222222222',
+      expectedCodeHash: '0x' + 'aa'.repeat(32),
+      domainName: 'Vault',
+      domainVersion: '1',
+      rpcUrls: ['https://rpc-primary.example', 'https://rpc-backup.example'],
+    }), 'utf8');
+
+    // 1) apyusd-apxusd 市场绑定必须在预检阶段即拒绝，且绝不半回滚已存在的 fl_config 或生成任何备份
+    writeFileSync(flWalletPath, JSON.stringify({
+      operatorPrivateKey: '0x' + '22'.repeat(32),
+      vaultAddress: '0x3333333333333333333333333333333333333333',
+      expectedOwner: '0x4444444444444444444444444444444444444444',
+      expectedCodeHash: '0x' + 'bb'.repeat(32),
+      marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId,
+      rpcUrls: ['https://fl-rpc-1.example'],
+      adapterAddress: '0x5555555555555555555555555555555555555555',
+    }), 'utf8');
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir, now: () => 1_776_200_001_000 }),
+      /apyusd-apxusd.*拒绝静默降级/,
+    );
+    assert.equal(existsSync(backupDir), false, '预检失败不得创建备份目录或冷备文件');
+    const flUnchanged = new DatabaseSync(flPath);
+    const unchangedJson = (flUnchanged.prepare('SELECT config_json FROM fl_config WHERE id = 1').get() as { config_json: string }).config_json;
+    flUnchanged.close();
+    assert.equal((JSON.parse(unchangedJson) as { routerPreference: string }).routerPreference, 'adapter', '预检失败不得半回滚 SQLite');
+
+    // 2) 合法 apyusd-usdc 市场：先 dry-run 只读预览钱包清理，再真实执行清理 + 独占冷备 + 幂等验证
+    writeFileSync(flWalletPath, JSON.stringify({
+      operatorPrivateKey: '0x' + '22'.repeat(32),
+      vaultAddress: '0x3333333333333333333333333333333333333333',
+      expectedOwner: '0x4444444444444444444444444444444444444444',
+      expectedCodeHash: '0x' + 'bb'.repeat(32),
+      marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId,
+      rpcUrls: ['https://fl-rpc-1.example', 'https://fl-rpc-2.example'],
+      adapterAddress: '0x5555555555555555555555555555555555555555',
+    }), 'utf8');
+
+    const dry = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, dryRun: true, now: () => 1_776_200_002_000 });
+    assert.equal(dry.backupDir, null);
+    assert.equal(dry.execWallet.changed, true);
+    assert.deepEqual(dry.execWallet.strippedKeys, ['rpcUrls']);
+    assert.deepEqual(dry.execWallet.normalizedFields, ['rpcUrl<-rpcUrls[0]']);
+    assert.equal(dry.flashLoopWallet.changed, true);
+    assert.deepEqual(dry.flashLoopWallet.strippedKeys, ['rpcUrls', 'adapterAddress']);
+    assert.deepEqual(dry.flashLoopWallet.normalizedFields, ['rpcUrl<-rpcUrls[0]']);
+    assert.equal(existsSync(backupDir), false);
+    assert.equal('rpcUrls' in (JSON.parse(readFileSync(execWalletPath, 'utf8')) as Record<string, unknown>), true);
+
+    // 3) 预检防半回滚：若目标备份路径已存在同名占位文件，openSync('wx', 0o600) 必须拒绝覆盖
+    const fixedStampMs = 1_776_200_003_000;
+    const collisionStamp = new Date(fixedStampMs).toISOString().replace(/[:.]/g, '-');
+    mkdirSync(backupDir, { recursive: true });
+    const occupiedBak = join(backupDir, `apyx-flash-loop.sqlite.${collisionStamp}.bak`);
+    writeFileSync(occupiedBak, 'sentinel', 'utf8');
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir, now: () => fixedStampMs }),
+      (err: unknown) => err instanceof Error && ((err as NodeJS.ErrnoException).code === 'EEXIST' || /EEXIST/.test(err.message)),
+      '备份目标已存在时 wx 标志必须拒绝覆盖',
+    );
+    assert.equal(readFileSync(occupiedBak, 'utf8'), 'sentinel');
+    rmSync(backupDir, { recursive: true, force: true });
+
+    // 4) 真实执行：剥离 rpcUrls / adapterAddress，补回 rpcUrl，冷备且幂等
+    const applied = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, now: () => 1_776_200_004_000 });
+    assert.equal(applied.backupDir, backupDir);
+    assert.equal(applied.execWallet.backupFiles.length, 1);
+    assert.equal(applied.flashLoopWallet.backupFiles.length, 1);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(backupDir).mode & 0o777, 0o700);
+      assert.equal(statSync(applied.execWallet.backupFiles[0]!).mode & 0o777, 0o600);
+      assert.equal(statSync(execWalletPath).mode & 0o777, 0o600);
+    }
+    const cleanedExecWallet = JSON.parse(readFileSync(execWalletPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(cleanedExecWallet.rpcUrl, 'https://rpc-primary.example');
+    assert.equal('rpcUrls' in cleanedExecWallet, false);
+    const cleanedFlWallet = JSON.parse(readFileSync(flWalletPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(cleanedFlWallet.rpcUrl, 'https://fl-rpc-1.example');
+    assert.equal('rpcUrls' in cleanedFlWallet, false);
+    assert.equal('adapterAddress' in cleanedFlWallet, false);
+
+    // 二次运行完全幂等
+    const again = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, now: () => 1_776_200_005_000 });
+    assert.equal(again.execWallet.changed, false);
+    assert.equal(again.flashLoopWallet.changed, false);
+    assert.equal(again.flashLoop.changed, false);
+    assert.equal(again.backupDir, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-1 morpho.ts：decimals 越界返回 null 且单条解析异常被 try/catch 隔离不阻断其他池', async () => {
+  const logs: string[] = [];
+  const client = createApyxMorphoClient({
+    log: line => logs.push(line),
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: {
+        byCollateral: {
+          items: [
+            {
+              marketId: '0x' + '11'.repeat(32),
+              listed: true,
+              lltv: '860000000000000000',
+              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 99 },
+              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
+            },
+            {
+              marketId: '0x' + '22'.repeat(32),
+              listed: true,
+              lltv: '860000000000000000',
+              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
+              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: -1 },
+              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
+            },
+            {
+              marketId: '0x' + '44'.repeat(32),
+              listed: true,
+              lltv: '860000000000000000',
+              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 1.5 },
+              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
+            },
+            {
+              marketId: '0x' + '33'.repeat(32),
+              listed: true,
+              lltv: '860000000000000000',
+              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
+              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+              state: {
+                supplyAssets: '2000000000000',
+                borrowAssets: '1000000000000',
+                liquidityAssets: '1000000000000',
+                supplyAssetsUsd: 2_000_000,
+                borrowAssetsUsd: 1_000_000,
+                liquidityAssetsUsd: 1_000_000,
+                utilization: 0.5,
+                borrowApy: 0.12,
+                supplyApy: 0.06,
+                price: '1300000000000000000000000',
+              },
+            },
+          ],
+        },
+        byLoan: { items: [] },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  const outcome = await client.fetchMarkets(new Map(), { apxSpotMid: 0.95, apyInApxMid: 1.48, apyImpliedUsd: 1.4 });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.graphqlOk, true);
+  assert.equal(outcome.markets.length, 1);
+  assert.equal(outcome.markets[0]!.marketId, '0x' + '33'.repeat(32));
+  assert.equal(logs.length, 0);
+});
+
+test('P2-4 strc.ts：Binance 公开兜底陈旧或超前 data.time 判失败进入冷却并回落 Hyperliquid', async () => {
+  const t = 1_776_300_000_000;
+  const hlPayload = [
+    { universe: [{ name: 'xyz:STRC' }] },
+    [{ markPx: '94.25', midPx: '94.20', funding: '-0.0001' }],
+  ];
+
+  // 1) 陈旧时间戳（滞后 120s > 60s）-> 回落 Hyperliquid 并进入 Binance 冷却
+  let binanceCalls = 0;
+  const staleClient = createApyxStrcClient({
+    now: () => t,
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) {
+        binanceCalls++;
+        return new Response(JSON.stringify({ symbol: 'STRCUSDT', markPrice: '95.0', lastFundingRate: '-0.0001', time: t - 120_000 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(hlPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const r1 = await staleClient.fetchComparison(95);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.comparison.source, 'hyperliquid_public');
+  assert.equal(binanceCalls, 1);
+  // 冷却期内二次拉取不再打 Binance
+  const r2 = await staleClient.fetchComparison(95);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.comparison.source, 'hyperliquid_public');
+  assert.equal(binanceCalls, 1);
+
+  // 2) 超前时间戳（超前 60s > 30s）-> 回落 Hyperliquid 并进入冷却
+  let futureBinanceCalls = 0;
+  const futureClient = createApyxStrcClient({
+    now: () => t,
+    fetchImpl: async url => {
+      if (url.includes('premiumIndex')) {
+        futureBinanceCalls++;
+        return new Response(JSON.stringify({ symbol: 'STRCUSDT', markPrice: '95.0', lastFundingRate: '-0.0001', time: t + 60_000 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(hlPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const r3 = await futureClient.fetchComparison(95);
+  assert.equal(r3.ok, true);
+  assert.equal(r3.comparison.source, 'hyperliquid_public');
+  assert.equal(futureBinanceCalls, 1);
+  await futureClient.fetchComparison(95);
+  assert.equal(futureBinanceCalls, 1);
+});
+
+test('P2-8 service/apyx.ts：openApyx.busy() 纳入 coordinator.hasPendingActivation()', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-busy-pending-'));
+  let pending = true;
+  const coord = createApyxL205Coordinator();
+  (coord as unknown as { hasPendingActivation: () => boolean }).hasPendingActivation = () => pending;
+  const mgr = openApyx(dir, {
+    enableExec: false,
+    enableFlashLoop: false,
+    enableBackfill: false,
+    l205Coordinator: coord,
+  }, { log: () => {} });
+  try {
+    assert.ok(mgr.busy().some(r => r.includes('L205')), '存在在途启动占号时 busy() 必须非空');
+    pending = false;
+    assert.deepEqual(mgr.busy(), []);
+  } finally {
+    mgr.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P3-3 rpc.ts：预言机 updatedAt 超过 blockTimestamp + 60s 时拒绝采信', async () => {
+  const blockTsSec = 1_776_400_000n;
+  const futureResult = buildMockSnapshotReturn({
+    blockTimestampSec: blockTsSec,
+    crUpdatedSec: blockTsSec + 61n,
+    strcUpdatedSec: blockTsSec + 120n,
+  });
+  const boundaryResult = buildMockSnapshotReturn({
+    blockTimestampSec: blockTsSec,
+    crUpdatedSec: blockTsSec + 60n,
+    strcUpdatedSec: blockTsSec + 60n,
+  });
+
+  const makeClient = (result: string) => createApyxRpcClient({
+    urls: ['https://rpc-oracle-bound.example'],
+    now: () => Number(blockTsSec) * 1_000 + 5_000,
+    fetchImpl: async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  });
+
+  const snapFuture = await makeClient(futureResult).fetchOnchainSnapshot();
+  assert.equal(snapFuture.cappedCr, null);
+  assert.equal(snapFuture.cappedCrUpdatedAt, null);
+  assert.equal(snapFuture.strcOracleUsd, null);
+  assert.equal(snapFuture.strcOracleUpdatedAt, null);
+
+  const snapBoundary = await makeClient(boundaryResult).fetchOnchainSnapshot();
+  assert.ok(snapBoundary.cappedCr !== null && snapBoundary.cappedCr > 0);
+  assert.ok(snapBoundary.strcOracleUsd !== null && snapBoundary.strcOracleUsd > 0);
+});
+
+test('R3 P2 scripts/apyx-rollback-config.ts：writeJsonAtomic0600 在 chmod/rename 任意失败时彻底清理明文私钥 .tmp 残留', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-tmp-clean-'));
+  try {
+    const target = join(dir, 'apyx-wallet.json');
+    const secretPayload = { privateKey: '0x' + '11'.repeat(32), rpcUrl: 'https://eth.example' };
+    const listTmps = () => readdirSync(dir).filter(f => f.endsWith('.tmp'));
+
+    // 1) chmodSync 失败必须删除 tmpPath 并重抛
+    assert.throws(
+      () => writeJsonAtomic0600(target, secretPayload, {
+        chmod: () => { throw new Error('EPERM: simulated chmod failure'); },
+      }),
+      /simulated chmod failure/,
+    );
+    assert.deepEqual(listTmps(), [], 'chmod 失败后绝不可残留 .tmp 明文文件');
+    assert.equal(existsSync(target), false);
+
+    // 2) renameSync 注入失败必须删除 tmpPath 并重抛
+    assert.throws(
+      () => writeJsonAtomic0600(target, secretPayload, {
+        rename: () => { throw new Error('EACCES: simulated rename failure'); },
+      }),
+      /simulated rename failure/,
+    );
+    assert.deepEqual(listTmps(), [], 'rename 失败后绝不可残留 .tmp 明文文件');
+    assert.equal(existsSync(target), false);
+
+    // 3) 真实文件系统 renameSync 失败（目标路径是非空目录）同样删除 tmpPath 并重抛
+    const occupiedDir = join(dir, 'occupied-wallet.json');
+    mkdirSync(occupiedDir);
+    writeFileSync(join(occupiedDir, 'keep'), 'x', 'utf8');
+    assert.throws(() => writeJsonAtomic0600(occupiedDir, secretPayload));
+    assert.deepEqual(listTmps(), [], '真实 rename 失败后绝不可残留 .tmp 明文文件');
+
+    // 4) 正常写入成功且无 .tmp 残留
+    writeJsonAtomic0600(target, secretPayload);
+    assert.deepEqual(listTmps(), []);
+    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), secretPayload);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

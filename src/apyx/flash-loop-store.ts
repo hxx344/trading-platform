@@ -223,6 +223,7 @@ interface PreparedStatements {
   listTipConfirmedTxsMode: StatementSync;
   listTipConfirmedTxsWallet: StatementSync;
   listTipConfirmedTxsModeWallet: StatementSync;
+  listConfirmedTxsAfterNonce: StatementSync;
   listConfirmedOpenTxsAfterBlock: StatementSync;
   listPendingDeployTxsOpNonce: StatementSync;
   listRecentTxsAll: StatementSync;
@@ -507,6 +508,7 @@ export class ApyxFlashLoopStore {
       listTipConfirmedTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? ORDER BY nonce ASC, created_at ASC"),
       listTipConfirmedTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
       listTipConfirmedTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listConfirmedTxsAfterNonce: this.db.prepare("SELECT * FROM fl_txs WHERE mode = ? AND wallet_address = ? COLLATE NOCASE AND (? IS NULL OR operator_address = ? COLLATE NOCASE) AND status = 'confirmed' AND finality_state IN ('tip_confirmed', 'finalized') AND nonce > ? ORDER BY nonce ASC, created_at ASC"),
       listConfirmedOpenTxsAfterBlock: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND kind = 'open' AND mode = ? AND wallet_address = ? AND operator_address = ? AND block_number IS NOT NULL AND block_number > ? ORDER BY block_number DESC"),
       listPendingDeployTxsOpNonce: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind = 'deploy' AND operator_address = ? AND nonce = ? ORDER BY created_at ASC"),
       listRecentTxsAll: this.db.prepare('SELECT * FROM fl_txs ORDER BY created_at DESC, id DESC LIMIT ?'),
@@ -964,6 +966,24 @@ export class ApyxFlashLoopStore {
     } else {
       rows = this.stmts.listTipConfirmedTxsAll.all() as Record<string, unknown>[];
     }
+    return rows.map(r => this.mapTx(r));
+  }
+
+  /** R3 Round-2 P1 + Round-3 P2：枚举同模式、同金库（及同 Operator）且 nonce 严格高于指定值的已确认交易（含 tip_confirmed 与 finalized），用于良性重组写冲突检测。 */
+  listConfirmedTxsAfterNonce(
+    mode: FlashLoopMode,
+    walletAddress: string,
+    afterNonce: number,
+    operatorAddress?: string | null,
+  ): FlashLoopTxRecord[] {
+    const op = operatorAddress ? operatorAddress.toLowerCase() : null;
+    const rows = this.stmts.listConfirmedTxsAfterNonce.all(
+      mode,
+      walletAddress.toLowerCase(),
+      op,
+      op,
+      afterNonce,
+    ) as Record<string, unknown>[];
     return rows.map(r => this.mapTx(r));
   }
 

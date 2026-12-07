@@ -659,6 +659,8 @@ export interface FlashLoopSizingInput {
   maxPostUtilizationBps?: number;
   /** 可选：v2 合约单笔新增债务硬顶（loanToken 最小单位）。 */
   maxDebtIncreasePerTxUsdc6?: bigint;
+  /** 可选：Morpho Blue 单例合约当前持有的 loanToken 余额（最小单位）；单笔闪电贷受 floor(balance / 2) 硬封顶（P1-C1）。 */
+  morphoSingletonLoanBalanceRaw?: bigint;
 }
 
 export type FlashLoopSizingCapReason =
@@ -668,6 +670,7 @@ export type FlashLoopSizingCapReason =
   | 'max_discount_exceeded'
   | 'morpho_liquidity_below_min'
   | 'morpho_utilization_cap'
+  | 'morpho_singleton_balance'
   | 'debt_cap_reached'
   | 'max_leverage'
   | 'morpho_liquidity_buffer'
@@ -884,6 +887,21 @@ export function planFlashLoopSizing(input: FlashLoopSizingInput): FlashLoopSizin
     applyCap(input.maxDebtIncreasePerTxUsdc6, 'max_total_debt');
   }
   applyCap(utilBorrowCap, 'morpho_utilization_cap');
+  if (input.morphoSingletonLoanBalanceRaw !== undefined) {
+    if (input.morphoSingletonLoanBalanceRaw < 0n) {
+      return emptySizingPlan(currentDebt, targetOracleLtvCapBps, 'invalid_inputs', 'Morpho 单例合约代币余额参数无效');
+    }
+    const singletonHalfCap = input.morphoSingletonLoanBalanceRaw / 2n;
+    if (singletonHalfCap <= 0n) {
+      return emptySizingPlan(
+        currentDebt,
+        targetOracleLtvCapBps,
+        'morpho_singleton_balance',
+        'Morpho 单例合约可用代币余额不足（单笔闪电贷上限须 <= 单例余额 / 2）',
+      );
+    }
+    applyCap(singletonHalfCap, 'morpho_singleton_balance');
+  }
 
   // 逐 wei 校对链上整数不等式，避免 floor(apyOut) 舍入导致 flashAmount 越界 1 wei（L208）
   let totalUsdc6 = equityUsdc6 + flashAmountUsdc6;

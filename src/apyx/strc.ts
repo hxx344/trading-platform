@@ -455,10 +455,22 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
         if (markPrice === null) {
           return fetchHyperliquidFallback(oraclePrice, 'Binance STRCUSDT 未返回有效标记价', signal);
         }
+        const rawTime = finitePos(data?.time);
+        const checkNow = now();
+        if (rawTime === null || rawTime < checkNow - BOOK_STALE_MS || rawTime > checkNow + MAX_FUTURE_MS) {
+          const reason = rawTime === null
+            ? 'Binance STRCUSDT 缺少有效时间戳'
+            : rawTime < checkNow - BOOK_STALE_MS
+              ? `Binance STRCUSDT 报价陈旧（滞后 ${Math.round((checkNow - rawTime) / 1_000)}s）`
+              : `Binance STRCUSDT 报价时间超前（超前 ${Math.round((rawTime - checkNow) / 1_000)}s）`;
+          binanceCooldownUntil = checkNow + ERROR_COOLDOWN_MS;
+          binanceCooldownReason = reason;
+          return fetchHyperliquidFallback(oraclePrice, reason, signal);
+        }
         const rate = finiteDecimal(data?.lastFundingRate);
         const intervalHours = await resolveBinanceIntervalHours('STRCUSDT', signal);
         const fundingAnnualized = annualizeFunding(rate, intervalHours);
-        const updatedAt = finitePos(data?.time) ?? now();
+        const updatedAt = rawTime;
 
         binanceCooldownUntil = 0;
         binanceCooldownReason = null;

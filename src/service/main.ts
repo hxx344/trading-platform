@@ -76,6 +76,7 @@ import { ASSET_DB_FILE } from '../asset/db.ts';
 import { assetModule } from '../asset/module.ts';
 import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
+import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { apyxModule } from '../apyx/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
@@ -919,7 +920,15 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
         otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(asterWick?.asterWalletAddresses() ?? [])],
         ...(oilBinanceKey ? { readLocalL205: () => readLocalBinanceL205(store.db, oilBinanceKey) } : {}),
-        peerBusySymbols: () => (asterWick?.usesOilBinance() ? asterWick.busySymbols() : new Set()),
+        peerBusySymbols: () => {
+          if (!asterWick?.usesOilBinance()) return new Set();
+          if (asterWick.isStartingOrDegraded()) {
+            const busy = new Set(asterWick.busySymbols());
+            busy.add(APYX_HEDGE_SYMBOL);
+            return busy;
+          }
+          return asterWick.busySymbols();
+        },
         ...apyxOptions,
       }, {
         log: line => process.stderr.write(`${line}\n`),

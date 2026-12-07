@@ -27,6 +27,36 @@ export const DEFAULT_MEV_SHARE_IDLE_TIMEOUT_MS = 60_000;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 const MAX_MEV_SHARE_RESPONSE_BYTES = 128 * 1024;
 const HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
+const AMBIGUOUS_MEV_SHARE_ERROR_RE = /already\s+known|nonce\s+too\s+low|already\s+submitted|duplicate|rate\s*limit|too\s+many\s+requests|temporar(?:ily|y)|timeout|timed\s+out|busy|overload|try\s+again|internal\s+error|service\s+unavailable/i;
+
+async function readErrorBodyTextLimited(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      if (take > 0) {
+        chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+        total += take;
+      }
+      if (total >= maxBytes) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged).trim();
+}
 
 export const DEFAULT_MEV_SHARE_WATCH_POOLS = [
   lower(APYX_CONTRACTS.curveApxUsdc),
@@ -659,14 +689,32 @@ export async function submitMevShareBackrunBundle(params: MevShareBackrunParams)
     if (!res.ok) {
       let detail = `HTTP ${httpStatus}`;
       try {
-        const errBody = await readJsonResponse(res, { maxBytes: 16 * 1024, signal }) as { error?: { message?: unknown } };
-        if (typeof errBody?.error?.message === 'string' && errBody.error.message.trim()) {
-          detail = `HTTP ${httpStatus}: ${errBody.error.message.trim()}`;
+        const rawErrText = await readErrorBodyTextLimited(res, 16 * 1024);
+        if (rawErrText) {
+          let extracted = '';
+          try {
+            const errBody = JSON.parse(rawErrText) as { error?: { message?: unknown } | string; message?: unknown };
+            if (errBody?.error && typeof errBody.error === 'object' && typeof errBody.error.message === 'string') {
+              extracted = errBody.error.message.trim();
+            } else if (typeof errBody?.error === 'string') {
+              extracted = errBody.error.trim();
+            } else if (typeof errBody?.message === 'string') {
+              extracted = errBody.message.trim();
+            }
+          } catch {
+            extracted = rawErrText.slice(0, 240);
+          }
+          if (extracted) detail = `HTTP ${httpStatus}: ${extracted}`;
         }
       } catch {
         await res.body?.cancel().catch(() => undefined);
       }
-      const isDet = httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408 && httpStatus !== 429;
+      // P2-5：HTTP 4xx 若命中不确定错误（already known / nonce too low / rate limit 等）保守判 unknown
+      const isDet = httpStatus >= 400
+        && httpStatus < 500
+        && httpStatus !== 408
+        && httpStatus !== 429
+        && !AMBIGUOUS_MEV_SHARE_ERROR_RE.test(detail);
       return {
         ok: false,
         disposition: isDet ? 'rejected' : 'unknown',
@@ -690,7 +738,8 @@ export async function submitMevShareBackrunBundle(params: MevShareBackrunParams)
     if (body.error && typeof body.error === 'object') {
       const errObj = body.error as { code?: unknown; message?: unknown };
       const msg = typeof errObj.message === 'string' ? errObj.message : 'MEV-Share 拒绝捆绑包';
-      const isDet = errObj.code === -32600 || errObj.code === -32601 || errObj.code === -32602;
+      const isDet = (errObj.code === -32600 || errObj.code === -32601 || errObj.code === -32602)
+        && !AMBIGUOUS_MEV_SHARE_ERROR_RE.test(msg);
       return {
         ok: false,
         disposition: isDet ? 'rejected' : 'unknown',
@@ -704,6 +753,24 @@ export async function submitMevShareBackrunBundle(params: MevShareBackrunParams)
         latencyMs: Math.max(0, now() - startedAt),
         notSent: false,
         error: sanitizeFlashLoopError(msg),
+      };
+    }
+
+    // P2-5：JSON-RPC 应答缺少 result（undefined / null）不可误判 accepted，保守判 unknown
+    if (body.result === undefined || body.result === null) {
+      return {
+        ok: false,
+        disposition: 'unknown',
+        endpointLabel,
+        targetTxHash: payload.body[0].hash,
+        backrunTxHash: params.backrunTxHash.toLowerCase() as Hex,
+        targetBlockNumber: params.targetBlockNumber,
+        maxBlockNumber,
+        bundleHash: null,
+        httpStatus,
+        latencyMs: Math.max(0, now() - startedAt),
+        notSent: false,
+        error: 'MEV-Share JSON-RPC 应答缺少 result 字段，无法确认是否受理',
       };
     }
 

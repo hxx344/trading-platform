@@ -50,6 +50,8 @@
 | [L218](#l218) | 浏览器直连外部只读源须与生产 CSP connect-src 精确对齐 |
 | [L219](#l219) | 降杠杆须使还债比例严格大于撤押比例，且休市判定须依赖新鲜行情源 |
 | [L220](#l220) | 多节点故障转移广播任一节点结果不明时，不得因后续节点确定性拒收而判为未发出 |
+| [L221](#l221) | Morpho 同一交易内叠加 flashLoan 与 borrow 须受 2 倍单例余额约束，且撤押量须与路由输入严格一致 |
+| [L222](#l222) | 链上双轨 RBF 的应急放行、死 nonce 阻断与重组收敛须按 (operator, nonce) 分组并暂缓己方在途伴生交易 |
 
 ## 条目
 
@@ -492,3 +494,27 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法：** 故障转移广播层按节点逐一记录每次尝试的处置（`accepted` / `rejected` / `unknown`）并通过结构化结果/错误对象暴露；仅当**全部**已尝试节点均明确确定性拒收且零节点出现超时、网络错误、5xx/429、回显哈希不符或 `nonce too low` 时，才允许整体归类为 `rejected`；只要存在任一 `unknown`，整体必须返回 `unknown` 并保留 `txHash` 与 `nonce`，让调用方保持 `sent`/`inflight` 经链上回执与规范 nonce 收敛（配合 L213）。
 
 **如何验证与证据：** `src/apyx/wallet.ts`（`broadcastRawTransaction`、`FailoverBroadcastError`）、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-builder.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中「节点 A 超时 + 节点 B 明确拒收 -> 保留 `unknown` 并持续链上收敛」离线回归用例。未在真实主网节点上执行广播验证。
+
+<a id="l221"></a>
+
+### L221：Morpho 同一交易内叠加 flashLoan 与 borrow 须受 2 倍单例余额约束，且撤押量须与路由输入严格一致
+
+**适用条件：** 通过 Morpho Blue 单例合约（`0xBBBB...`）执行单笔原子循环贷开仓（先 `flashLoan(loanToken, F)` 并在回调中 `supplyCollateral` 后再 `borrow(F)` 归还闪电贷）或执行固定 calldata 路由减仓（`executeDeLoop` / `ownerDeLoop`）。
+
+**根因：** Morpho Blue 单例合约在 `flashLoan` 期间先把 `F` 数量 `loanToken` 转给调用方，随后回调内 `borrow(F)` 再次从同一单例合约账面转出 `F` 数量 `loanToken`，直到回调结束 `transferFrom` 才收回初始 `F`。因此即使市场剩余可借流动性 `>= F`，只要单例合约当前实际持有的 `loanToken` 余额 `< 2F`（在 `apyUSD/apxUSD` 等非 USDC 池尤为显著），`borrow` 就会因 `InsufficientBalance` 回滚。此外，减仓调用第三方路由器时，路由 calldata 已编码固定输入量，向 `executeDeLoop`/`ownerDeLoop` 传入 `withdrawCollateral = uint256.max` 会导致实际撤押与路由输入不匹配或资金滞留（仅 `repayShares` 与无路由 `ownerWithdrawCollateral` 支持 `uint256.max`）。
+
+**以后做法：** 循环贷规模求解与 Net EV 优化同时读取市场可借流动性与 Morpho 单例合约的 `loanToken.balanceOf(MORPHO)`，将最大可闪电贷额约束在 `min(marketLiquidity, floor(singletonLoanBalance / 2))`；减仓路由编码与冷钱包 `ownerDeLoop` 校验强制 `withdrawCollateral` 与解码后的路由器 `amountIn` 精确相等（严禁对带路由减仓填未匹配的 `uint256.max`），并留意 `getPositionState()` 未计入上次计息后的未结利息。
+
+**如何验证与证据：** `src/apyx/flash-loop-math.ts`、`src/apyx/flash-loop-engine.ts`、`web/src/apyx-flash-loop-intent.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-page.test.ts` 及私有仓 `hxx344/vault-contracts` `docs/morpho-loop-integration.md`；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网资金上执行实盘开平仓验证。
+
+<a id="l222"></a>
+
+### L222：链上双轨 RBF 的应急放行、死 nonce 阻断与重组收敛须按 (operator, nonce) 分组并暂缓己方在途伴生交易
+
+**适用条件：** 链上执行引擎对卡顿交易发起同 nonce 高 Gas RBF（保留原交易与伴生交易双轨对账），并在 `tip_confirmed -> finalized` 期间同时存在应急放行（`allowAfterTipReceipt`）、多 nonce 队列与良性/恶性重组收敛。
+
+**根因：** Apyx 全栈审计与多轮独立 R3 审查中暴露出三类同源缺陷：(1) 按单笔 tx 而非 nonce 组校验 `>=2` 确认时，同 nonce 落选的伴生交易永远无回执，会永久阻断紧急撤单/急停；反之若放行前不校 `latestNonce <= targetNonce` 与组内候选回执，就会向已消费的死 nonce 广播无意义 RBF；(2) 双轨收敛时若 `tx1` 先拿到 `replaced(replacementTxHash=tx2)` 而 `tx2` 本拍因 RPC 抖动仍处 `pending`，立即按外部替换结清 `tx1` 会误清订单取消意图、误报故障告警甚至重发多余交易；(3) `tip_confirmed` 交易经良性重组换块后直达 `finalized` 时跳过重新解码会永久错账，且高 nonce 写冲突若只查 `tip_confirmed` 或不按 `operator_address` 隔离，会在高 nonce 先 `finalized` 时漏检或在轮换 Operator 后误报。
+
+**以后做法：** 应急放行与死 nonce 阻断统一按 nonce 分组统计（低 nonce 组须 exact 1 笔 `>=2` 规范确认且 `latestNonce > n`，目标 RBF 最高 nonce 组须 `latestNonce <= maxNonce` 且零规范/未证回执，估算计划强制 `overrideNonce >= chainNonce`）；双轨收敛采用两阶段并在命中仍在 `pending` 的同 `(vault, operator, nonce)` 己方伴生交易时跨拍暂缓结清；`tip_confirmed` 晋升 `finalized` 前检测到块高或块哈希变更须先拉规范回执重算账本（拉取失败留 `tip_confirmed` 不删快照），高 nonce 冲突查询覆盖 `tip_confirmed` 与 `finalized` 并按 `(mode, wallet, operator)` 隔离；`emergency_pause` 己方替换仅在伴生交易未终局失败（非 `reverted`/`rejected`/`dropped`）时才豁免 `security` 熔断。
+
+**如何验证与证据：** `src/apyx/exec-engine.ts`、`src/apyx/wallet.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop-store.ts` 及 `test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中多 nonce RBF、死 nonce 阻断、pending 伴生暂缓、良性重组直达 finalized 与轮换 Operator 隔离离线回归用例；详见[Apyx 全栈安全审计整改记录](docs/reviews/2026-12-08-apyx-full-audit-remediation.md)。未在真实主网节点上验证。

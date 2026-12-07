@@ -33,7 +33,7 @@ import {
   type Eip1559Transaction,
   type Hex,
 } from '../mev/codec.ts';
-import { COW_TRADE_BLOCK_LOOKBACK, cowSettlementBlock, cowTradeBlockHash, type CowProofProgress } from './cow-finality.ts';
+import { cowSettlementBlock, cowTradeBlockHash, resolveCowTradeBlockLookback, type CowProofProgress } from './cow-finality.ts';
 import { createRpc, RpcError, RpcTransportError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import {
   ABI_SELECTORS,
@@ -243,6 +243,7 @@ export interface ApproveReceiptStatus {
   blockHash: string | null;
   gasUsed: string | null;
   effectiveGasPrice: string | null;
+  replacementTxHash?: string | null;
 }
 
 const PRIVATE_KEY_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -427,7 +428,9 @@ export function resolveWalletRpcUrls(wallet: { rpcUrl?: string; rpcUrls?: readon
   if (envMulti) {
     for (const item of envMulti.split(/[\s,]+/)) push(item);
   }
-  for (const fallback of DEFAULT_ETH_RPC_URLS) push(fallback);
+  if (out.length === 0) {
+    for (const fallback of DEFAULT_ETH_RPC_URLS) push(fallback);
+  }
   return out.length > 0 ? out : [DEFAULT_ETH_RPC_URLS[0]];
 }
 
@@ -742,6 +745,17 @@ const DEFAULT_FAILOVER_HEAD_PROBE_INTERVAL_MS = 30_000;
 const DEFAULT_FAILOVER_HEAD_PROBE_TIMEOUT_MS = 1_500;
 const FAILOVER_HEAD_STATE_BY_COOLDOWNS = new WeakMap<Map<string, number>, FailoverRpcHeadState>();
 
+/** 清除故障转移 RPC 的历史最高区块水位与端点高度缓存（更换 RPC/钱包/重置时调用，防止旧节点水位误污染新节点）。 */
+export function resetFailoverHeadState(target: Map<string, number> | FailoverRpcHeadState): void {
+  if (target instanceof Map) {
+    FAILOVER_HEAD_STATE_BY_COOLDOWNS.delete(target);
+    return;
+  }
+  target.highestBlock = 0;
+  target.lastPeerProbeAt = 0;
+  target.endpointHeights.clear();
+}
+
 const UNCERTAIN_BROADCAST_ERR_RE = /\b(nonce too low|replacement (?:transaction )?underpriced|already known|known transaction|already imported|already exists|timeout|timed out|context deadline exceeded|deadline exceeded|eof|connection reset|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again|busy|429|5\d\d)\b/i;
 
 const EXPLICIT_BROADCAST_REJECT_RE = /\b(insufficient funds|intrinsic gas too low|gas too low|exceeds block gas limit|invalid sender|invalid signature|bad signature|max fee per gas less than block base fee|fee cap less than block base fee|max priority fee per gas higher than max fee per gas|nonce too high|invalid transaction|invalid raw transaction|tx type not supported|chain id mismatch|invalid chain id|oversized data|execution reverted|simulation reverted|transaction reverted|evm revert)\b|\brlp:/i;
@@ -945,15 +959,28 @@ export function createFailoverEthMainnetRpc(
     const probed: Array<{ ep: typeof endpoints[number]; height: number }> = [];
     await Promise.all(peers.map(async peer => {
       try {
-        const raw = await peer.client.request('eth_blockNumber', [], peerProbeTimeoutMs);
-        if (typeof raw === 'string' && /^0x[0-9a-fA-F]+$/.test(raw)) {
-          const h = Number(quantity(raw));
-          if (Number.isSafeInteger(h) && h > 0) {
-            headState.endpointHeights.set(peer.url, { blockNumber: h, observedAt: nowFn() });
-            recordHighWatermark(h);
-            probed.push({ ep: peer, height: h });
-          }
+        const [chainReply, blockReply] = await peer.client.batch([
+          { method: 'eth_chainId', params: [] },
+          { method: 'eth_getBlockByNumber', params: ['latest', false] },
+        ], peerProbeTimeoutMs);
+        if (
+          !chainReply?.ok
+          || typeof chainReply.result !== 'string'
+          || chainReply.result.trim().toLowerCase() !== '0x1'
+          || !blockReply?.ok
+        ) {
+          return;
         }
+        const head = extractObservedHead('eth_getBlockByNumber', ['latest', false], blockReply.result);
+        if (!head || head.blockTimestampMs === null) return;
+        const observedAt = nowFn();
+        const ageMs = observedAt - head.blockTimestampMs;
+        if (ageMs > maxBlockAgeMs || ageMs < -30_000 || !vaultHeadIsCurrent(head.blockNumber, head.blockTimestampMs, observedAt, 0)) {
+          return;
+        }
+        headState.endpointHeights.set(peer.url, { blockNumber: head.blockNumber, observedAt });
+        recordHighWatermark(head.blockNumber);
+        probed.push({ ep: peer, height: head.blockNumber });
       } catch {
         // 备用探测失败不打断当前健康节点；待真正切换时按正常故障逻辑冷却
       }
@@ -1572,7 +1599,7 @@ const COW_TRADE_TOPIC = eventTopic('Trade(address,address,address,uint256,uint25
 
 /** FOK 在有效期内最多一个 Trade。由最终头或最后有效块反查，单次 getLogs 至多 32 块。 */
 export async function matchesFinalizedCowTrade(
-  rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string },
+  rpc: RpcClient, block: CowFinalizedFill, order: { orderUid: string; owner: string; sellToken: string; buyToken: string; createdAt?: number },
   sold: bigint, bought: bigint, progress: CowProofProgress,
 ): Promise<boolean> {
   if (block.orderUid !== order.orderUid || unpackCowOrderUid(order.orderUid).owner !== order.owner.toLowerCase()) {
@@ -1596,7 +1623,8 @@ export async function matchesFinalizedCowTrade(
       return data === tradeData(decodeUint256(data, 2), decodeUint256(data, 3));
     });
   };
-  const first = Math.max(0, block.number - COW_TRADE_BLOCK_LOOKBACK);
+  const lookback = resolveCowTradeBlockLookback(block.timestamp, order.createdAt);
+  const first = Math.max(0, block.number - lookback);
   let pending: Error | undefined;
   const defer = (reason: unknown) => { pending ??= reason instanceof Error ? reason : new Error('等待 GPv2 Trade 查询完成'); };
   let sawOtherBranch = false;
@@ -1664,7 +1692,7 @@ export interface CowProvisionalFill {
  */
 export async function readOnchainCowProvisionalFill(
   rpc: RpcClient,
-  order: { orderUid: string; owner: string; sellToken: string; buyToken: string },
+  order: { orderUid: string; owner: string; sellToken: string; buyToken: string; createdAt?: number },
   sold: bigint,
   bought: bigint,
   minConfirmations = 2,
@@ -1692,7 +1720,8 @@ export async function readOnchainCowProvisionalFill(
   ).toLowerCase();
   const filter = { address: SETTLEMENT_LOWER, topics: [COW_TRADE_TOPIC, ownerTopic] };
 
-  const first = Math.max(0, latest.number - COW_TRADE_BLOCK_LOOKBACK);
+  const lookback = resolveCowTradeBlockLookback(latest.timestamp, order.createdAt);
+  const first = Math.max(0, latest.number - lookback);
   for (let to = latest.number; to >= first; to -= 32) {
     const from = Math.max(first, to - 31);
     let logs: unknown;
@@ -1834,6 +1863,9 @@ async function estimateEip1559Plan(
     lowEthLabel: string;
     verifyTargetCodeHash?: string;
     urgentGas?: boolean;
+    overrideNonce?: number;
+    minMaxFeePerGas?: bigint;
+    minPriorityFeePerGas?: bigint;
   },
 ): Promise<{
   nonce: number;
@@ -1890,7 +1922,18 @@ async function estimateEip1559Plan(
   if (!r5.ok) throw r5.error;
   const block = r1.result as { baseFeePerGas?: unknown } | null;
   const baseFee = parseHexQuantity(block?.baseFeePerGas, 'baseFeePerGas');
-  const nonce = Number(parseHexQuantity(r2.result, 'nonce'));
+  const chainNonce = Number(parseHexQuantity(r2.result, 'nonce'));
+  if (!Number.isSafeInteger(chainNonce) || chainNonce < 0) {
+    throw new ContractError(502, 'rpc_failed', '链上账户 Nonce 无效');
+  }
+  if (opts.overrideNonce !== undefined && (!Number.isSafeInteger(opts.overrideNonce) || opts.overrideNonce < chainNonce)) {
+    throw new ContractError(
+      409,
+      'nonce_too_low',
+      `指定 Nonce（${opts.overrideNonce}）低于链上已确认 Nonce（${chainNonce}）`,
+    );
+  }
+  const nonce = opts.overrideNonce !== undefined ? opts.overrideNonce : chainNonce;
   const ethWei = parseHexQuantity(r3.result, 'balance');
   let priorityFee = opts.urgentGas ? MIN_URGENT_PRIORITY_FEE_WEI : DEFAULT_APPROVE_PRIORITY_FEE_WEI;
   if (r4.ok) {
@@ -1908,6 +1951,9 @@ async function estimateEip1559Plan(
   }
   const tipCap = opts.urgentGas ? URGENT_PRIORITY_FEE_CAP_WEI : NORMAL_PRIORITY_FEE_CAP_WEI;
   if (priorityFee > tipCap) priorityFee = tipCap;
+  if (opts.minPriorityFeePerGas !== undefined && opts.minPriorityFeePerGas > priorityFee) {
+    priorityFee = opts.minPriorityFeePerGas;
+  }
 
   const estGas = parseHexQuantity(r5.result, 'eth_estimateGas');
   const gasLimit = (estGas * 125n + 99n) / 100n;
@@ -1915,7 +1961,11 @@ async function estimateEip1559Plan(
     throw new ContractError(409, 'gas_too_high', `${opts.gasLimitLabel}（${gasLimit.toString()}）超出安全上限 ${opts.maxGasLimit.toString()}`);
   }
   const baseFeeMultiplierNum = opts.urgentGas ? 5n : 4n; // urgent: 2.5x baseFee; normal: 2x baseFee
-  const maxFeePerGas = (baseFee * baseFeeMultiplierNum) / 2n + priorityFee;
+  let maxFeePerGas = (baseFee * baseFeeMultiplierNum) / 2n + priorityFee;
+  if (opts.minMaxFeePerGas !== undefined && opts.minMaxFeePerGas > maxFeePerGas) {
+    maxFeePerGas = opts.minMaxFeePerGas;
+  }
+  if (maxFeePerGas < priorityFee) maxFeePerGas = priorityFee;
   const worstFeeWei = gasLimit * maxFeePerGas;
   if (worstFeeWei > opts.maxFeeWei) {
     throw new ContractError(409, 'fee_too_high', opts.feeLimitLabel);
@@ -2056,7 +2106,12 @@ export async function planVaultOperatorTx(
   operatorAddress: string,
   expectedCodeHash: string,
   action: VaultOperatorTxAction,
-  options: { urgentGas?: boolean } = {},
+  options: {
+    urgentGas?: boolean;
+    overrideNonce?: number;
+    minMaxFeePerGas?: bigint;
+    minPriorityFeePerGas?: bigint;
+  } = {},
 ): Promise<PlannedVaultOperatorTx> {
   const vault = lower(vaultAddress);
   const operator = lower(operatorAddress);
@@ -2077,6 +2132,9 @@ export async function planVaultOperatorTx(
     lowEthLabel: 'Operator 热钱包 ETH 余额不足以支付链上风控/作废交易 Gas',
     verifyTargetCodeHash: expectedCodeHash,
     urgentGas,
+    overrideNonce: options.overrideNonce,
+    minMaxFeePerGas: options.minMaxFeePerGas,
+    minPriorityFeePerGas: options.minPriorityFeePerGas,
   });
   return {
     kind: action.kind,
@@ -2747,7 +2805,7 @@ export async function checkApproveReceipt(
     if (tx.hash !== hash) {
       options.searches?.delete(hash);
       return { state: 'replaced', blockNumber: tx.block.number, blockHash: tx.block.hash,
-        gasUsed: null, effectiveGasPrice: null, detail: `同 nonce 的最终交易为 ${tx.hash}` };
+        gasUsed: null, effectiveGasPrice: null, replacementTxHash: tx.hash, detail: `同 nonce 的最终交易为 ${tx.hash}` };
     }
     // 原号已最终入块，即使单笔哈希索引失效，也只能用该原号、区块和发送者吻合的回执判定成功或回滚。
     const result = await originalReceiptInBlock(rpc, tx.block, hash, owner);

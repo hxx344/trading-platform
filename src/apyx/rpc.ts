@@ -495,7 +495,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         if (typeof result !== 'string' || !/^0x[0-9a-fA-F]+$/.test(result)) {
           return { ok: false, error: `${epLabel} 返回结果格式无效` };
         }
-        const results = decodeAggregate3(result);
+        const results = decodeAggregate3(result, calls.length);
         if (results.length !== calls.length) {
           return { ok: false, error: `${epLabel} Multicall 返回条数不匹配` };
         }
@@ -614,7 +614,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       if (results[6]?.success && results[6].returnData.length >= 322) {
         try {
           const rd = decodeRoundData(results[6].returnData);
-          if (rd.answer > 0n && rd.updatedAt > 0n) {
+          if (rd.answer > 0n && rd.updatedAt > 0n && rd.updatedAt <= rawTs + 60n) {
             cappedCr = roundNum(scaleBigInt(rd.answer, APYX_DECIMALS.oracle, 8), 6);
             cappedCrRoundId = rd.roundId.toString();
             cappedCrUpdatedAt = Number(rd.updatedAt) * 1_000;
@@ -627,7 +627,7 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       if (results[7]?.success && results[7].returnData.length >= 322) {
         try {
           const rd = decodeRoundData(results[7].returnData);
-          if (rd.answer > 0n && rd.updatedAt > 0n) {
+          if (rd.answer > 0n && rd.updatedAt > 0n && rd.updatedAt <= rawTs + 60n) {
             strcOracleUsd = roundNum(scaleBigInt(rd.answer, APYX_DECIMALS.oracle, 8), 4);
             strcOracleUpdatedAt = Number(rd.updatedAt) * 1_000;
           }

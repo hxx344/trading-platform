@@ -19,7 +19,7 @@ export type PushedBooks = ((venue: Venue, symbol: string) => PushedBook | null) 
 
 /** The collector's symbol for a contract: OKX lists instrument ids, Binance and Bybit the contract name itself. */
 export function collectorSymbol(venue: Venue, symbol: string): string | null {
-  if (venue === 'variational') return null;
+  if (venue === 'variational' || venue === 'hyperliquid') return null;
   if (venue !== 'okx') return symbol;
   return VENUE_READ_SYMBOLS.okx.includes(symbol) ? INSTRUMENT_IDS[symbol] ?? null : null;
 }

@@ -14,6 +14,12 @@
       "port": 4731
     },
     {
+      "name": "var-screener-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-var-screener.ts", "--port", "4735"],
+      "port": 4735
+    },
+    {
       "name": "varlighter-preview",
       "runtimeExecutable": "node",
       "runtimeArgs": ["scripts/dev-varlighter.ts", "--port", "4746"],

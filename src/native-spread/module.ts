@@ -13,6 +13,11 @@ export interface NativeSpreadModuleSources {
     refreshNow(body: unknown): Promise<{ rotated: boolean }>;
     remove(body: unknown): Promise<unknown>;
   };
+  hyperliquid?: {
+    view(): object;
+    update(body: unknown): Promise<unknown>;
+    remove(body: unknown): Promise<unknown>;
+  };
   nativeBases?(): readonly string[] | null | undefined;
   details(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -20,7 +25,7 @@ export interface NativeSpreadModuleSources {
 }
 
 export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sources: NativeSpreadModuleSources): ExecutorModule {
-  const { variational } = sources;
+  const { variational, hyperliquid } = sources;
   const http = nativeSpreadHttp(execution, {
     varSession: {
       view: () => variational.tradingView(),
@@ -38,6 +43,11 @@ export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sourc
         return reply;
       },
     },
+    ...(hyperliquid ? { hlAccount: {
+      view: () => hyperliquid.view(),
+      async update(body: unknown) { await hyperliquid.update(body); return hyperliquid.view(); },
+      async remove(body: unknown) { await hyperliquid.remove(body); return hyperliquid.view(); },
+    } } : {}),
     symbols() {
       const live = sources.nativeBases?.();
       const bases = live ?? [...NATIVE_BASES];

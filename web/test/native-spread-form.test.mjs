@@ -194,6 +194,19 @@ test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永�
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'CL' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'LUNA' }), null);
   assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'USDT' }), null);
+  // Hyperliquid：加密合约在主盘（同名才认，kPEPE 这类换算合约排除）；股票 / ETF 在 io 盘，筛选数据记在 Entropy 场所下。
+  const hlRow = { venue: 'hyperliquid', symbol: 'KAITO', annualized: 0.6, rate: 0.00007, intervalHours: 1, nextAt: null };
+  assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [...baseItem.externalFunding, hlRow] }), '#/native-spread/KAITOUSDT/variational/hyperliquid');
+  assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [{ ...hlRow, annualized: -0.3 }] }, 'hyperliquid'), '#/native-spread/KAITOUSDT/hyperliquid/variational');
+  assert.equal(varScreenerNativeHref({ ...baseItem, symbol: 'PEPE', externalFunding: [{ ...hlRow, symbol: 'kPEPE' }] }, 'hyperliquid'), null);
+  assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [{ ...hlRow, symbol: 'io:KAITO', venue: 'entropy' }] }, 'entropy'), null, 'Entropy 行只用于已核对的股票');
+  const nvda = { ...baseItem, symbol: 'NVDA', category: 'equity', fundingIntervalS: 28800, fundingAnnualized: 0.02 };
+  const ioRow = { venue: 'entropy', symbol: 'io:NVDA', annualized: 0.11, rate: 0.0000125, intervalHours: 1, nextAt: null };
+  assert.equal(varScreenerNativeHref({ ...nvda, externalFunding: [ioRow] }), '#/native-spread/NVDAUSDT/variational/hyperliquid');
+  assert.equal(varScreenerNativeHref({ ...nvda, externalFunding: [ioRow] }, 'entropy'), '#/native-spread/NVDAUSDT/variational/hyperliquid');
+  assert.equal(varScreenerNativeHref({ ...nvda, externalFunding: [ioRow] }, 'hyperliquid'), '#/native-spread/NVDAUSDT/variational/hyperliquid');
+  assert.equal(varScreenerNativeHref({ ...nvda, externalFunding: [{ ...ioRow, venue: 'hyperliquid', symbol: 'NVDA' }] }), null, '主盘同名合约不当作股票');
+  assert.equal(varScreenerNativeHref({ ...nvda, symbol: 'TSLA', externalFunding: [{ ...ioRow, symbol: 'io:TSLA' }] }), null, 'io 盘未核对的股票不跳转');
   // Empty externalFunding or null fundingAnnualized falls back safely; non-USDT pairs (e.g. BTCUSDC) are skipped
   assert.equal(varScreenerNativeHref({ ...baseItem, externalFunding: [] }), '#/native-spread/KAITOUSDT/binance/variational');
   assert.equal(varScreenerNativeHref({ ...baseItem, fundingAnnualized: null, externalFunding: [{ venue: 'bybit', symbol: 'KAITOUSDT', annualized: 0.1, rate: 0, intervalHours: 8, nextAt: null }] }), '#/native-spread/KAITOUSDT/bybit/variational');

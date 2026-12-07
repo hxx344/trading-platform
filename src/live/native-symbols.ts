@@ -27,6 +27,8 @@ export function normalizeNativeSymbol(raw: string): string | null {
 export function nativeVenueSymbol(venue: string, baseOrSymbol: string): string {
   const base = baseOrSymbol.endsWith('USDT') && baseOrSymbol.length > 4 ? baseOrSymbol.slice(0, -4) : baseOrSymbol;
   if (venue === 'variational') return base;
+  // Hyperliquid：主盘合约名就是标的；已核对的 HIP-3 股票 / ETF 合约在 io 盘，名为 io:<标的>。
+  if (venue === 'hyperliquid') return verifiedEquityTicker('entropy', `io:${base}`) === base ? `io:${base}` : base;
   return venue === 'okx' ? base + '-USDT-SWAP' : base + 'USDT';
 }
 /** Venue identifiers used to resolve verified equity/ETF perpetual tickers across venues. */

@@ -10,6 +10,12 @@ export interface NativeSpreadHttpViews {
     refreshNow?(body: unknown): Promise<unknown>;
     remove?(body: unknown): Promise<unknown>;
   };
+  /** Hyperliquid 下单账户：视图只含打码地址与状态，不含私钥。 */
+  hlAccount?: {
+    view(): unknown;
+    update(body: unknown): Promise<unknown>;
+    remove(body: unknown): Promise<unknown>;
+  };
   symbols?(): unknown;
   details?(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -26,6 +32,7 @@ export interface NativeSpreadHttpExecution {
 }
 
 const noSession = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' } };
+const noHyperliquid = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Hyperliquid 账户' } };
 const noNative = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所交易' } };
 const ok = (body: unknown) => ({ status: 200, body });
 
@@ -35,7 +42,7 @@ function session(request: ModuleRequest): string {
 }
 
 export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: NativeSpreadHttpViews | undefined): ModuleHttp {
-  const variational = views?.varSession;
+  const variational = views?.varSession, hyperliquid = views?.hlAccount;
   return {
     key: 'nativeSpread',
     enabled: () => execution.nativeConfigured(),
@@ -47,6 +54,15 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         ? ok(await variational.refreshNow(await request.readJson())) : noSession },
       { method: 'POST', path: '/api/native-spread/var-session/remove', handle: async request => variational?.remove
         ? ok(await variational.remove(await request.readJson())) : noSession },
+      { method: 'GET', path: '/api/native-spread/hl-account', handle: () => hyperliquid ? ok(hyperliquid.view()) : noHyperliquid },
+      { method: 'POST', path: '/api/native-spread/hl-account', handle: async request => {
+        session(request);
+        return hyperliquid ? ok(await hyperliquid.update(await request.readJson())) : noHyperliquid;
+      } },
+      { method: 'POST', path: '/api/native-spread/hl-account/remove', handle: async request => {
+        session(request);
+        return hyperliquid ? ok(await hyperliquid.remove(await request.readJson())) : noHyperliquid;
+      } },
       { method: 'GET', path: '/api/native-spread/symbols', handle: () => {
         if (!execution.nativeConfigured()) return noNative;
         return ok(views?.symbols ? views.symbols() : { symbols: [...NATIVE_SYMBOLS], core: [...NATIVE_SYMBOLS], source: 'static' });

@@ -21,6 +21,11 @@ export interface HttpRequest {
   headers?: Record<string, string>;
   body?: string;
   maxBytes?: number;
+  /**
+   * A body that is not JSON answers `{ status, data: undefined }` instead of failing: for venues that refuse a request with a
+   * plain-text 4xx (Hyperliquid), where the status alone is the answer. A body over the size limit still fails.
+   */
+  allowUnparsed?: boolean;
 }
 export interface HttpReply { status: number; data: unknown }
 export interface ExchangeOptions {
@@ -64,7 +69,12 @@ export async function exchange(fetchImpl: FetchLike, timeoutMs: number, request:
     if (!response || response.redirected || (response.status >= 300 && response.status < 400)) throw failure('交易所应答被重定向');
     let data: unknown;
     try { data = await readJsonResponse(response, { maxBytes: request.maxBytes ?? MAX_BODY_BYTES, signal: controller.signal, reviver: idReviver }); }
-    catch (error) { throw failure(error instanceof ExchangeResponseError && error.code === 'response_limit' ? '交易所应答超过大小上限' : `交易所应答无法解析（HTTP ${response.status}）`); }
+    catch (error) {
+      const tooLarge = error instanceof ExchangeResponseError && error.code === 'response_limit';
+      // Only a body read to its end that is not JSON; a body cut short by the network still fails.
+      if (request.allowUnparsed && error instanceof ExchangeResponseError && error.code === 'invalid_data' && !controller.signal.aborted) return { status: response.status, data: undefined };
+      throw failure(tooLarge ? '交易所应答超过大小上限' : `交易所应答无法解析（HTTP ${response.status}）`);
+    }
     return { status: response.status, data };
   };
   try { return await Promise.race([run(), interrupted]); }

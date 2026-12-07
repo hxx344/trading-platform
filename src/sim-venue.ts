@@ -61,7 +61,7 @@ export class SimulatedVenue implements VenueConnector {
       cancelByClientOrderId: clientOrderId,
       maxClientOrderIdLength: clientOrderId ? 36 : 0,
       requestValidityMs,
-      ...(venue === 'bybit' ? { chase: true as const } : venue === 'variational' ? {} : { postOnly: true as const }),
+      ...(venue === 'bybit' ? { chase: true as const } : venue === 'variational' || venue === 'hyperliquid' ? {} : { postOnly: true as const }),
     };
   }
 
@@ -240,7 +240,7 @@ export class SimulatedVenue implements VenueConnector {
     this.enter('native-positions', signal); this.readFault('native-positions');
     const account = this.requireAccount(binding.accountId);
     const wanted: (symbol: string) => boolean = symbols ? (() => { const set = new Set(symbols); return sym => set.has(sym); })() : isNativeSymbol;
-    const quoteCurrency: 'USDT' | 'USDC' = this.venue === 'variational' ? 'USDC' : 'USDT';
+    const quoteCurrency: 'USDT' | 'USDC' = this.venue === 'variational' || this.venue === 'hyperliquid' ? 'USDC' : 'USDT';
     const marginMode: 'cross' | 'isolated' | null = this.venue === 'variational' ? null : binding.accountMode === 'isolated' ? 'isolated' : 'cross';
     const positions: NativePositionRow[] = [...account.positions].flatMap(([key, contracts]) => {
       const [symbol, side] = key.split(':') as [string, PositionSide];
@@ -292,7 +292,7 @@ export class SimulatedVenue implements VenueConnector {
     const equity = add(account.walletBalance, upl);
     const initialMargin = mul(notional, '0.1'), maintMargin = mul(notional, '0.005');
     const free = sub(equity, initialMargin), available = cmp(free, '0') > 0 ? free : '0';
-    const currency: AccountBalanceSnapshot['currency'] = this.venue === 'variational'
+    const currency: AccountBalanceSnapshot['currency'] = this.venue === 'variational' || this.venue === 'hyperliquid'
       ? 'USDC'
       : this.venue === 'bybit' || binding.accountMode === 'portfolio-margin' || binding.accountMode === 'unified'
         ? 'USD'

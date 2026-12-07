@@ -335,7 +335,7 @@
 - **OKX**：`/api/v5/account/positions?instType=SWAP` 全量读取下含非加密 TradFi 合约（如美股/商品永续 `instCategory` 跳过而不阻断加密腿）、含 `ctVal` 张数换算（`quantity * markPrice` 与官方一致）及跨全仓/逐仓保证金模式混持时的错配提示与禁手平表现；`/api/v5/account/balance` 与官方账面一致。
 - **Variational**：经 Python 桥调用 `GET /api/portfolio?compute_margin=true` 与 `GET /api/positions` 是否稳定通过 Cloudflare，核实 `balance`（含 `upnl` 与子账户总净权益）、`margin_usage` 与实时仓位 `qty`/`value`/`upnl` 是否与 Omni 官网账户余额及持仓完全一致；验证失效 `401 x-omni-auth: r` 触发立即清槽。
 
-### v0.204.0 新增待实测（原生跨所 Hyperliquid 场所，[native-spread.md](native-spread.md)「Hyperliquid 场所」）
+### v0.205.0 新增待实测（原生跨所 Hyperliquid 场所，[native-spread.md](native-spread.md)「Hyperliquid 场所」）
 
 只在替身 `/info`、`/exchange` 上验证过，没有用真实账户下过单。部署后用专用子账户与最小数量确认：
 
@@ -345,7 +345,7 @@
 - **HIP-3 股票永续**：`io:` 盘在统一账户与标准模式下的保证金来源（是否需先把 USDC 划入该盘）、逐仓限制、休市时段下单的应答，以及 `clearinghouseState` 按盘读取的权益相加是否与官网账户总权益一致。
 - **对冲腿保护价**：对手价外加 5% 的 IOC 在薄盘口上的实际成交滑点；盘口 REST 读取延时对首腿价格界限的影响。
 - **跨币结算**：Hyperliquid（USDC）对 Binance / Bybit / OKX（USDT）配对的保证金占用与收益口径；与 Variational（USDC）配对时页面不再提示跨币。
-- **回退**：移除账户后切回 `v0.203.1` 的回退预览是否放行；留有 Hyperliquid 账户或任务时是否给出阻断项。
+- **回退**：移除账户后切回 `v0.204.0` 的回退预览是否放行；留有 Hyperliquid 账户或任务时是否给出阻断项。
 
 ### v0.153.0 新增待实测（1:1 股票与 ETF 永续原生跨所交易）
 

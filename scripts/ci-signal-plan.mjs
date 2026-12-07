@@ -16,6 +16,7 @@ export const SIGNAL_WATCHLIST = [
   'scripts/release-node-pins.mjs',
   'scripts/wait-ci.ts',
   'scripts/ci-signal-plan.mjs',
+  'scripts/ci-systemd.mjs',
 ];
 
 const SEMVER = /^\d+\.\d+\.\d+$/;
@@ -28,24 +29,86 @@ export function parseNodePin(installScript, label = 'deploy/install.sh') {
   return version;
 }
 
+// Strip // and /* */ comments while preserving string/template literals so commented code cannot spoof parsing.
+function stripJsComments(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      if (i >= n) return null; // Unterminated block comment -> fail closed.
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < n) { out += source[i]; i++; continue; }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 // scripts/check-signal-runtime.mjs only imports DEFAULT_LEG_BUDGETS.leaseTtlMs from src/legs/executor.ts.
-// Any ambiguity (missing/duplicate declaration, nested braces, non-literal value) returns null so CI fails closed.
+// Fail-closed: comments are stripped first, spreads/computed keys/reassignments/multiple declarations all return null.
 export function extractLeaseTtlMs(source) {
-  const text = String(source);
+  const stripped = stripJsComments(String(source));
+  if (stripped === null) return null;
+  // Require exactly one declaration and one assignment of DEFAULT_LEG_BUDGETS across the entire file.
+  const decls = [...stripped.matchAll(/\b(?:const|let|var)\s+DEFAULT_LEG_BUDGETS\b/g)];
+  const assigns = [...stripped.matchAll(/\bDEFAULT_LEG_BUDGETS\b[^=\n;{}]*=(?!=)/g)];
+  if (decls.length !== 1 || assigns.length !== 1) return null;
   const blockRe = /export\s+const\s+DEFAULT_LEG_BUDGETS\b[^=]*=\s*Object\.freeze\(\s*\{([^{}]*)\}\s*\)/g;
-  const blocks = [...text.matchAll(blockRe)];
+  const blocks = [...stripped.matchAll(blockRe)];
   if (blocks.length !== 1) return null;
-  const body = blocks[0][1];
-  const propMatches = [...body.matchAll(/(?:^|[,;\s])leaseTtlMs\s*:\s*([^,}]+)/g)];
-  if (propMatches.length !== 1) return null;
-  const raw = propMatches[0][1].trim();
-  if (!/^\d(?:_?\d)*$/.test(raw)) return null;
-  const value = Number(raw.replaceAll('_', ''));
+  const entries = blocks[0][1].split(',').map(s => s.trim()).filter(Boolean);
+  if (!entries.length) return null;
+  let leaseRaw = null;
+  for (const entry of entries) {
+    // Reject spreads (...x), computed properties ([key]: v), methods, getters, or shorthand identifiers.
+    const match = /^([A-Za-z_$][\w$]*)\s*:\s*([^,\s].*)$/.exec(entry);
+    if (!match) return null;
+    if (match[1] === 'leaseTtlMs') {
+      if (leaseRaw !== null) return null;
+      leaseRaw = match[2].trim();
+    }
+  }
+  if (leaseRaw === null || !/^\d(?:_?\d)*$/.test(leaseRaw)) return null;
+  const value = Number(leaseRaw.replaceAll('_', ''));
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
 function makeGit(cwd) {
   return (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 << 20, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function runGitFetch(cwd, args) {
+  try {
+    execFileSync('git', ['fetch', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    const stderr = String(error?.stderr ?? '').trim();
+    throw new Error(`git fetch ${args.join(' ')} 失败${stderr ? `：${stderr}` : ''}`);
+  }
 }
 
 function gitExitZero(cwd, ...args) {
@@ -117,7 +180,7 @@ export async function planSignalRuntime({
   if (hasBase) {
     if (!gitExitZero(cwd, 'cat-file', '-e', `${base}^{commit}`)) {
       if (ensureCommit) await ensureCommit(base);
-      else execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', base], { cwd, stdio: 'ignore' });
+      else runGitFetch(cwd, ['--no-tags', '--depth=1', 'origin', base]);
     }
     previous = parseNodePin(git('show', `${base}:deploy/install.sh`), `${base}:deploy/install.sh`);
   }
@@ -142,9 +205,9 @@ export async function planSignalRuntime({
     if (ensureFullHistory) {
       await ensureFullHistory();
     } else if (git('rev-parse', '--is-shallow-repository') !== 'false') {
-      execFileSync('git', ['fetch', '--unshallow', '--tags', 'origin'], { cwd, stdio: 'ignore' });
+      runGitFetch(cwd, ['--unshallow', '--tags', '--force', 'origin']);
     } else {
-      execFileSync('git', ['fetch', '--tags', 'origin'], { cwd, stdio: 'ignore' });
+      runGitFetch(cwd, ['--tags', '--force', 'origin']);
     }
     const pins = readReleasePins
       ? await readReleasePins(sha)

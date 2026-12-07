@@ -9,3 +9,4 @@ __pycache__/
 src/varlighter/signer/lighter-signer.wasm
 src/varlighter/signer/wasm_exec.js
 src/varlighter/signer/.*.tmp
+.ci-cache/

@@ -55,8 +55,39 @@ test('extractLeaseTtlMs 严格解析字面量，任何歧义或表达式均 fail
   assert.equal(extractLeaseTtlMs(
     'export const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000 });\nexport const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000 });',
   ), null);
+  // Comment spoofing, object spreads, computed properties, and reassignments must all fail closed.
+  assert.equal(extractLeaseTtlMs('export const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000, ...OVERRIDES });'), null);
+  assert.equal(extractLeaseTtlMs("export const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000, ['leaseTtlMs']: 120_000 });"), null);
+  assert.equal(extractLeaseTtlMs('export const DEFAULT_LEG_BUDGETS = Object.freeze({ ...BASE, // leaseTtlMs: 60_000,\n });'), null);
+  assert.equal(extractLeaseTtlMs(
+    '// export const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000 });\nexport const DEFAULT_LEG_BUDGETS = { leaseTtlMs: 120_000 };',
+  ), null);
+  assert.equal(extractLeaseTtlMs('export const DEFAULT_LEG_BUDGETS = Object.freeze({ leaseTtlMs: 60_000 /* unterminated'), null);
   assert.equal(parseNodePin('NODE_VERSION=24.15.0\r\n'), '24.15.0');
   assert.throws(() => parseNodePin('NODE_VERSION=24.15\n'));
+});
+
+test('check-signal-runtime 的源码依赖链不含任何外部 npm 包（无 node_modules 环境可安全导入）', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const visited = new Set<string>();
+  const queue = ['scripts/check-signal-runtime.mjs'];
+  while (queue.length) {
+    const rel = queue.shift()!;
+    if (visited.has(rel)) continue;
+    visited.add(rel);
+    const full = join(root, rel);
+    const src = readFileSync(full, 'utf8');
+    for (const match of src.matchAll(/\b(?:import|export)\b[^'"]*?\bfrom\s+['"]([^'"]+)['"]/g)) {
+      const spec = match[1];
+      if (spec.startsWith('node:')) continue;
+      assert.ok(spec.startsWith('./') || spec.startsWith('../'), `${rel} 不得在 signal-runtime 链路导入外部包：${spec}`);
+      const nextFull = fileURLToPath(new URL(spec, new URL(`file:///${full.replace(/\\/g, '/')}`)));
+      const nextRel = nextFull.slice(root.length).replace(/^[\\/]/, '').replace(/\\/g, '/');
+      queue.push(nextRel);
+    }
+  }
+  assert.ok(visited.has('src/any-signal.mjs'));
+  assert.ok(visited.has('src/legs/executor.ts'));
 });
 
 test('planSignalRuntime：普通业务改动或仅改 executor 非 leaseTtlMs 代码时跳过，改 leaseTtlMs/any-signal/Node 时触发', async t => {

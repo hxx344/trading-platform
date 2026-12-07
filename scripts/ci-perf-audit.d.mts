@@ -69,13 +69,22 @@ export interface StreakState {
   lastRunId: number;
   warnStreak: number;
   okStreak: number;
+  issueOpen?: boolean;
 }
 
 export const DEFAULT_BUDGETS: Readonly<CiPerfBudgets>;
-export const UNIT_PATTERNS: string[];
+export const UNIT_PATTERNS: readonly string[];
 export const BROWSER_PATTERNS: string[];
 export const PERF_ISSUE_TITLE: string;
 export const PERF_ISSUE_LABEL: string;
+
+export function pickLatestLiveArtifact(artifacts?: Array<{
+  id: number;
+  name: string;
+  expired?: boolean;
+  created_at?: string;
+  workflow_run?: { id?: number; head_branch?: string };
+}>): { artifactId: number; runId: number; createdAt: string } | null;
 
 export function discoverFiles(cwd: string, patterns?: readonly string[]): string[];
 export function readJsonObject(filePath: string): Record<string, unknown>;

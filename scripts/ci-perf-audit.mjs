@@ -5,6 +5,9 @@ import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSy
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { UNIT_PATTERNS } from './test.ts';
+
+export { UNIT_PATTERNS };
 
 export const DEFAULT_BUDGETS = Object.freeze({
   normalWallWarnSec: 60,
@@ -38,15 +41,6 @@ export const DEFAULT_BUDGETS = Object.freeze({
   staticSkewWarn: 1.35,
 });
 
-export const UNIT_PATTERNS = [
-  'test/*.test.ts',
-  'test/crossex/*.test.mjs',
-  'web/test/*.test.mjs',
-  'web/test/crossex/*.test.mjs',
-  'test/perpetual/*.test.mjs',
-  'test/ondo/*.test.mjs',
-  'web/test/perpetual/*.test.mjs',
-];
 export const BROWSER_PATTERNS = ['web/browser/*.test.mjs'];
 export const PERF_ISSUE_TITLE = '[CI 性能退化] 构建耗时超出预算';
 export const PERF_ISSUE_LABEL = 'ci-perf';
@@ -102,13 +96,13 @@ export function mergeTimingsEwma({ staticMap = {}, liveMap = {}, observations = 
 
 function simulateShardSkew(unitFiles, assignWeights, trueWeights, shardCount) {
   if (!unitFiles.length || shardCount < 2) return 1;
-  const assignKnown = unitFiles.map(f => assignWeights[f]).filter(v => typeof v === 'number' && v >= 0).sort((a, b) => a - b);
+  const assignKnown = unitFiles.map(f => assignWeights[f]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
   const assignFallback = assignKnown.length ? assignKnown[Math.floor(assignKnown.length / 2)] : 1;
-  const weightOf = f => (typeof assignWeights[f] === 'number' && assignWeights[f] >= 0 ? assignWeights[f] : assignFallback);
+  const weightOf = f => (typeof assignWeights[f] === 'number' && Number.isFinite(assignWeights[f]) && assignWeights[f] >= 0 ? assignWeights[f] : assignFallback);
 
-  const trueKnown = unitFiles.map(f => trueWeights[f]).filter(v => typeof v === 'number' && v >= 0).sort((a, b) => a - b);
+  const trueKnown = unitFiles.map(f => trueWeights[f]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
   const trueFallback = trueKnown.length ? trueKnown[Math.floor(trueKnown.length / 2)] : assignFallback;
-  const trueWeightOf = f => (typeof trueWeights[f] === 'number' && trueWeights[f] >= 0 ? trueWeights[f] : trueFallback);
+  const trueWeightOf = f => (typeof trueWeights[f] === 'number' && Number.isFinite(trueWeights[f]) && trueWeights[f] >= 0 ? trueWeights[f] : trueFallback);
 
   const order = [...unitFiles].sort((a, b) => weightOf(b) - weightOf(a) || (a < b ? -1 : a > b ? 1 : 0));
   const planned = new Array(shardCount).fill(0);
@@ -170,7 +164,9 @@ function stepDuration(job, predicate) {
 export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], staticDrift = null, budgets = DEFAULT_BUDGETS }) {
   const activeJobs = (jobs ?? []).filter(j => j.conclusion !== 'skipped' && j.started_at && j.completed_at);
   const runStartMs = Date.parse(run.run_started_at || run.created_at);
-  const runEndMs = Math.max(Date.parse(run.updated_at || run.created_at), ...activeJobs.map(j => Date.parse(j.completed_at)));
+  const runEndMs = activeJobs.length
+    ? Math.max(...activeJobs.map(j => Date.parse(j.completed_at)))
+    : Date.parse(run.updated_at || run.created_at);
   const wallSec = Number.isFinite(runStartMs) && Number.isFinite(runEndMs) && runEndMs > runStartMs
     ? Math.round((runEndMs - runStartMs) / 1000) : 0;
 
@@ -181,7 +177,7 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
   const testJobs = activeJobs.filter(j => /^test \(\d+\)$/.test(j.name));
   const installJobs = activeJobs.filter(j => /^install \(.+\)$/.test(j.name));
   const watchJobs = activeJobs.filter(j => j.name === 'watch' || j.name.startsWith('watch ('));
-  const browserJob = activeJobs.find(j => j.name === 'web-browser');
+  const browserJobs = activeJobs.filter(j => j.name === 'web-browser' || j.name.startsWith('web-browser ('));
   const checkJob = activeJobs.find(j => j.name === 'check');
 
   const category = systemdJobs.length && signalJobs.length ? 'full'
@@ -190,7 +186,9 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
         : 'normal';
 
   const jobStats = activeJobs.map(j => {
-    const isDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime');
+    const isDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime')
+      || /^test \(\d+\)$/.test(j.name) || j.name === 'web-browser' || j.name.startsWith('web-browser (');
+    const isHeavyDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime');
     const refMs = isDependent ? planEndMs : runStartMs;
     const startMs = Date.parse(j.started_at);
     const queueSec = Number.isFinite(refMs) && Number.isFinite(startMs) && startMs > refMs ? Math.round((startMs - refMs) / 1000) : 0;
@@ -198,7 +196,7 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
       name: j.name,
       durSec: durationSec(j.started_at, j.completed_at),
       queueSec,
-      isDependent,
+      isDependent: isHeavyDependent,
     };
   }).sort((a, b) => b.durSec - a.durSec);
 
@@ -262,15 +260,21 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     }
   }
 
-  if (browserJob) {
-    const bSec = durationSec(browserJob.started_at, browserJob.completed_at);
-    if (bSec > budgets.browserTotalAlertSec) {
-      pushFinding('alert', 'web_browser_slow', '替身浏览器验收', `${bSec}s`, `<=${budgets.browserTotalAlertSec}s`,
-        `脚本步耗时 ${stepDuration(browserJob, n => n.includes('Chrome') || n.includes('web-browser'))}s`,
-        '检查 web/browser 新增慢用例，必要时将重型用例拆分或调整并发度');
-    } else if (bSec > budgets.browserTotalWarnSec) {
-      pushFinding('warn', 'web_browser_slow', '替身浏览器验收', `${bSec}s`, `<=${budgets.browserTotalWarnSec}s`,
-        `脚本步耗时 ${stepDuration(browserJob, n => n.includes('Chrome') || n.includes('web-browser'))}s`,
+  const maxBrowser = browserJobs
+    .map(j => ({
+      name: j.name,
+      sec: durationSec(j.started_at, j.completed_at),
+      stepSec: stepDuration(j, n => n.includes('Chrome') || n.includes('web-browser')),
+    }))
+    .sort((a, b) => b.sec - a.sec)[0];
+  if (maxBrowser) {
+    if (maxBrowser.sec > budgets.browserTotalAlertSec) {
+      pushFinding('alert', 'web_browser_slow', '替身浏览器验收', `${maxBrowser.name} ${maxBrowser.sec}s`, `<=${budgets.browserTotalAlertSec}s`,
+        `脚本步耗时 ${maxBrowser.stepSec}s`,
+        '检查 web/browser 新增慢用例，必要时再拆重型用例');
+    } else if (maxBrowser.sec > budgets.browserTotalWarnSec) {
+      pushFinding('warn', 'web_browser_slow', '替身浏览器验收', `${maxBrowser.name} ${maxBrowser.sec}s`, `<=${budgets.browserTotalWarnSec}s`,
+        `脚本步耗时 ${maxBrowser.stepSec}s`,
         '关注 web/browser/monitor-loading 与 loading 耗时趋势');
     }
   }
@@ -402,19 +406,28 @@ export function nextStreakState(prev = {}, { runId, status }) {
     lastRunId: Number.isSafeInteger(prev.lastRunId) ? prev.lastRunId : 0,
     warnStreak: Number.isSafeInteger(prev.warnStreak) ? prev.warnStreak : 0,
     okStreak: Number.isSafeInteger(prev.okStreak) ? prev.okStreak : 0,
+    issueOpen: prev.issueOpen === true,
   };
   if (runId && prevState.lastRunId === runId) {
     return { state: prevState, issueAction: 'none' };
   }
   const state = status === 'ok'
-    ? { lastRunId: runId, warnStreak: 0, okStreak: prevState.okStreak + 1 }
-    : { lastRunId: runId, warnStreak: prevState.warnStreak + 1, okStreak: 0 };
-  const issueAction = status === 'alert' || (status === 'warn' && state.warnStreak >= 2)
-    ? 'upsert'
-    : status === 'ok' && state.okStreak >= 3
-      ? 'close'
-      : 'none';
+    ? { lastRunId: runId, warnStreak: 0, okStreak: prevState.okStreak + 1, issueOpen: prevState.issueOpen }
+    : { lastRunId: runId, warnStreak: prevState.warnStreak + 1, okStreak: 0, issueOpen: prevState.issueOpen };
+  const shouldUpsert = status === 'alert' || (status === 'warn' && state.warnStreak >= 2);
+  // Check for an open issue on the 3rd ok streak (handles cache-miss after manual/prior issue) or while issueOpen is true.
+  const shouldClose = status === 'ok' && state.okStreak >= 3 && (prevState.issueOpen || state.okStreak === 3);
+  const issueAction = shouldUpsert ? 'upsert' : shouldClose ? 'close' : 'none';
   return { state, issueAction };
+}
+
+export function pickLatestLiveArtifact(artifacts = []) {
+  const valid = (artifacts ?? []).filter(a =>
+    a && a.name === 'ci-test-durations-live' && a.expired !== true
+    && Number.isSafeInteger(a.workflow_run?.id) && a.workflow_run.id > 0);
+  if (!valid.length) return null;
+  const preferred = valid.find(a => a.workflow_run?.head_branch === 'main') ?? valid[0];
+  return { artifactId: preferred.id, runId: preferred.workflow_run.id, createdAt: preferred.created_at ?? '' };
 }
 
 export function renderAuditMarkdown({ audit, runUrl, staticDrift, streak }) {
@@ -480,11 +493,11 @@ async function fetchAllJobs(api, repo, runId, token) {
 }
 
 async function syncPerfIssue({ api, repo, token, action, markdown, audit, runUrl }) {
-  if (action === 'none') return;
+  if (action === 'none') return 'none';
   const openIssues = await ghJson(api, repo, `issues?state=open&labels=${encodeURIComponent(PERF_ISSUE_LABEL)}&per_page=20`, token);
   const existing = openIssues.find(issue => !issue.pull_request && issue.title === PERF_ISSUE_TITLE);
   if (action === 'close') {
-    if (!existing) return;
+    if (!existing) return 'none';
     await ghJson(api, repo, `issues/${existing.number}/comments`, token, {
       method: 'POST',
       body: JSON.stringify({ body: `连续 3 次主线 CI 均已恢复到预算内（最新 [#${audit.runId}](${runUrl})，墙钟 ${audit.wallSec}s），自动关闭本追踪 Issue。\n\n${markdown}` }),
@@ -493,7 +506,7 @@ async function syncPerfIssue({ api, repo, token, action, markdown, audit, runUrl
       method: 'PATCH',
       body: JSON.stringify({ state: 'closed' }),
     });
-    return;
+    return 'closed';
   }
   if (action === 'upsert') {
     try {
@@ -511,20 +524,22 @@ async function syncPerfIssue({ api, repo, token, action, markdown, audit, runUrl
         method: 'POST',
         body: JSON.stringify({ body: `最新主线运行 [#${audit.runId}](${runUrl})（\`${String(audit.sha ?? '').slice(0, 8)}\`）仍超预算：**${audit.wallSec}s**（${audit.findings.map(f => `${f.metric}: ${f.actual}`).join('；')}）。` }),
       });
-    } else {
-      await ghJson(api, repo, 'issues', token, {
-        method: 'POST',
-        body: JSON.stringify({ title: PERF_ISSUE_TITLE, body: markdown, labels: [PERF_ISSUE_LABEL] }),
-      });
+      return 'updated';
     }
+    await ghJson(api, repo, 'issues', token, {
+      method: 'POST',
+      body: JSON.stringify({ title: PERF_ISSUE_TITLE, body: markdown, labels: [PERF_ISSUE_LABEL] }),
+    });
+    return 'created';
   }
+  return 'none';
 }
 
-async function notifyFeishuIfConfigured({ audit, runUrl, action }) {
+async function notifyFeishuIfConfigured({ audit, runUrl, outcome }) {
   const webhook = (process.env.CI_PERF_FEISHU_WEBHOOK ?? '').trim();
-  if (!webhook || action === 'none') return;
+  if (!webhook || outcome === 'none') return;
   try {
-    const title = action === 'close' ? '【CI 性能已恢复】' : '【CI 构建耗时退化】';
+    const title = outcome === 'closed' ? '【CI 性能已恢复】' : '【CI 构建耗时退化】';
     const summary = audit.findings.length
       ? audit.findings.map(f => `- ${f.metric}：${f.actual}（预算 ${f.budget}）`).join('\n')
       : `连续 3 次主线 CI 恢复正常（最新 ${audit.wallSec}s）。`;
@@ -538,7 +553,19 @@ async function notifyFeishuIfConfigured({ audit, runUrl, action }) {
       payload.timestamp = timestamp;
       payload.sign = createHmac('sha256', `${timestamp}\n${secret}`).digest('base64');
     }
-    await fetch(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(webhook, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      console.warn(`可选飞书通知返回 HTTP ${response.status}`);
+      return;
+    }
+    const body = await response.json().catch(() => null);
+    const code = body?.code ?? body?.StatusCode;
+    if (code !== 0) console.warn(`可选飞书通知未确认送达：code=${String(code)}`);
   } catch (error) {
     console.warn(`可选飞书通知失败（不影响审计）：${error.message}`);
   }
@@ -613,14 +640,13 @@ async function runAudit(opts) {
   const run = await ghJson(api, repo, `actions/runs/${targetRunId}`, token);
   const jobs = await fetchAllJobs(api, repo, targetRunId, token);
 
-  // Rolling baseline: last 10 prior successful main pushes that were normal runs (no systemd / signal-runtime).
-  const historyBody = await ghJson(api, repo, 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=15', token);
+  // Rolling baseline: last 10 strictly earlier successful main pushes that were normal runs.
+  const historyBody = await ghJson(api, repo, 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20', token);
   const recentNormalWallSecs = [];
   for (const r of historyBody.workflow_runs ?? []) {
-    if (r.id === run.id || recentNormalWallSecs.length >= 10) continue;
+    if (r.id >= run.id || recentNormalWallSecs.length >= 10) continue;
     const dur = durationSec(r.run_started_at || r.created_at, r.updated_at);
-    // Skip clearly heavy runs (systemd / signal-runtime > 140s) from normal rolling median without burning extra API calls.
-    if (dur > 0 && dur <= 140) recentNormalWallSecs.push(dur);
+    if (dur > 0 && dur <= 160) recentNormalWallSecs.push(dur);
   }
 
   let staticDrift = null;
@@ -640,17 +666,15 @@ async function runAudit(opts) {
   }
 
   const audit = evaluateRunPerformance({ run, jobs, recentNormalWallSecs, staticDrift });
-  const isMainPush = run.event === 'push' && run.head_branch === 'main';
+  const allowWrite = opts['sync-issue'] === true && run.event === 'push' && run.head_branch === 'main';
   const stateFile = opts['state-file'] ?? '';
   let streak = null;
   let issueAction = 'none';
-  if (isMainPush && stateFile) {
+  if (allowWrite && stateFile) {
     const prev = readJsonObject(stateFile);
     const next = nextStreakState(prev, { runId: audit.runId, status: audit.status });
     streak = next.state;
     issueAction = next.issueAction;
-    mkdirSync(dirname(stateFile), { recursive: true });
-    writeFileSync(stateFile, JSON.stringify(streak, null, 2) + '\n');
   }
 
   const runUrl = `${serverUrl}/${repo}/actions/runs/${audit.runId}`;
@@ -662,27 +686,34 @@ async function runAudit(opts) {
       console.log(`::${f.level === 'alert' ? 'warning' : 'notice'}::[CI 性能] ${f.metric}: ${f.actual}（预算 ${f.budget}）— ${f.action}`);
     }
   }
-  if (isMainPush) {
-    await syncPerfIssue({ api, repo, token, action: issueAction, markdown, audit, runUrl });
-    await notifyFeishuIfConfigured({ audit, runUrl, action: issueAction });
+  if (allowWrite) {
+    const outcome = await syncPerfIssue({ api, repo, token, action: issueAction, markdown, audit, runUrl });
+    if (streak && stateFile) {
+      if (outcome === 'created' || outcome === 'updated') streak.issueOpen = true;
+      else if (outcome === 'closed' || (issueAction === 'close' && outcome === 'none')) streak.issueOpen = false;
+      mkdirSync(dirname(stateFile), { recursive: true });
+      writeFileSync(stateFile, JSON.stringify(streak, null, 2) + '\n');
+    }
+    await notifyFeishuIfConfigured({ audit, runUrl, outcome });
   }
 }
 
 function runSyncDurations() {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const runsJson = execFileSync('gh', ['run', 'list', '--workflow', 'ci-perf-guard.yml', '--branch', 'main', '--status', 'success', '--limit', '1', '--json', 'databaseId'], { cwd: root, encoding: 'utf8' });
-  const runId = JSON.parse(runsJson)[0]?.databaseId;
-  if (!runId) throw new Error('尚未找到主线 ci-perf-guard 成功运行，可先在分支运行 gh workflow run ci.yml -f measure_durations=true');
+  const repo = execFileSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { cwd: root, encoding: 'utf8' }).trim();
+  const artifactsJson = execFileSync('gh', ['api', `repos/${repo}/actions/artifacts?name=ci-test-durations-live&per_page=10`], { cwd: root, encoding: 'utf8' });
+  const picked = pickLatestLiveArtifact(JSON.parse(artifactsJson).artifacts);
+  if (!picked) throw new Error('尚未找到未过期的主线 ci-test-durations-live 产物，可先在分支运行 gh workflow run ci.yml -f measure_durations=true');
   const tmp = mkdtempSync(join(tmpdir(), 'tp-sync-dur-'));
   try {
-    execFileSync('gh', ['run', 'download', String(runId), '-n', 'ci-test-durations-live', '-D', tmp], { cwd: root, stdio: 'inherit' });
+    execFileSync('gh', ['run', 'download', String(picked.runId), '-n', 'ci-test-durations-live', '-D', tmp], { cwd: root, stdio: 'inherit' });
     const downloaded = join(tmp, 'test-durations-live.json');
     const data = cleanDurationMap(readJsonObject(downloaded));
     const currentFiles = new Set(discoverFiles(root));
-    const filtered = Object.fromEntries(Object.entries(data).filter(([k]) => currentFiles.has(k)).sort(([a], [b]) => (a < b ? -1 : 1)));
+    const filtered = Object.fromEntries(Object.entries(data).filter(([k]) => currentFiles.has(k)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
     if (!Object.keys(filtered).length) throw new Error('下载的动态耗时表为空');
     writeFileSync(join(root, 'scripts/test-durations.json'), JSON.stringify(filtered, null, 2) + '\n');
-    console.log(`已同步 ${Object.keys(filtered).length} 项实测耗时到 scripts/test-durations.json（来源运行 #${runId}）`);
+    console.log(`已同步 ${Object.keys(filtered).length} 项实测耗时到 scripts/test-durations.json（来源运行 #${picked.runId}）`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

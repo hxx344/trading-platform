@@ -393,11 +393,7 @@ for fault in missing unreadable invalid; do
   cp -p -- "$tmp/config.before" "$TP_CONF_DIR/config.json"; cp -p -- "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json"
 done
 # Stopped by a signal while the new program checks the imported files: they are put back all the same.
-mkdir -p "$tmp/src-d/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-d/deploy/main-watch/"
-cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-d/"
-mkdir -p "$tmp/src-d/web" && cp -R "$root/web/dist" "$tmp/src-d/web/"
-mkdir -p "$tmp/src-d/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-d/scripts/"
-cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-d/deploy/"
+copy_source_tree "$tmp/src-d"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { (await import('node:fs')).writeFileSync(process.env.TP_TEST_MARK, ''); await new Promise(resolve => setTimeout(resolve, 1500));|" "$tmp/src-d/src/service/main.ts"
 fast_gzip "$tmp/src-d"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
@@ -801,29 +797,82 @@ fi
 exec /usr/bin/sync "$@"
 SH
 chmod 700 "$revocation/bin/sync"
-for outcome in ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync; do
-  rm -f "$revocation/finishing"
-  : >"$revocation/events"
-  printf 'fixture marker\n' >"$TP_DATA_DIR/read-token.json"
-  printf 'fixture-login-123\n' | PATH="$revocation/bin:$PATH" TP_CI_PASSWORD_CYCLE="$revocation" TP_CI_PASSWORD_OUTCOME="$outcome" \
-    bash "$revocation/install.sh" --package "$tmp/a" --set-password --password-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
-  sequence=$(paste -sd' ' "$revocation/events")
-  case "$outcome" in
-    ok) check '新进程读到空状态才确认重启并最后清理' '[[ $status == 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]]' ;;
-    fallback) check '回退旧版同样先清理、读空状态再就绪' '[[ $status != 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-ready final-remove" ]] && grep -q "并确认运行正常" "$tmp/out"' ;;
-    unconfirmed) check '回退未确认时如实报告吊销状态' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-failed" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
-    final-error) check '最后清理失败时保留重试标记' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
-    missing-candidate) check '候选缺证时不能进入服务，上一版清理后可启动' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit fallback-load-empty fallback-ready final-remove" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
-    missing-fallback) check '回退缺证时旧程序也不能进入服务' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
-    receipt-sync) check '完成凭据的目录同步失败时保留重试状态' '[[ $status != 0 && -f "$TP_APP_DIR/.revoking-read-tokens" ]] && grep -q "未能保存只读令牌吊销完成状态" "$tmp/out"' ;;
-  esac
-  case "$outcome" in unconfirmed|final-error|missing-fallback|receipt-sync)
-    check '失败记录持久保留' '[[ -f "$TP_APP_DIR/.revoking-read-tokens" ]]'
-    prepare --package "$tmp/a"
-    ;;
-  esac
-  check '完成或重跑后清除持久标记' '[[ ! -e "$TP_APP_DIR/.revoking-read-tokens" && ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$TP_DATA_DIR/.read-token-start-pending" ]]'
-done
+run_revocation_batch() {
+  local work_rev=$1; shift
+  local outcome sequence status
+  for outcome in "$@"; do
+    rm -f "$work_rev/finishing"
+    : >"$work_rev/events"
+    printf 'fixture marker\n' >"$TP_DATA_DIR/read-token.json"
+    printf 'fixture-login-123\n' | PATH="$work_rev/bin:$PATH" TP_CI_PASSWORD_CYCLE="$work_rev" TP_CI_PASSWORD_OUTCOME="$outcome" \
+      bash "$work_rev/install.sh" --package "$tmp/a" --set-password --password-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+    sequence=$(paste -sd' ' "$work_rev/events")
+    case "$outcome" in
+      ok) check '新进程读到空状态才确认重启并最后清理' '[[ $status == 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]]' ;;
+      fallback) check '回退旧版同样先清理、读空状态再就绪' '[[ $status != 0 && ! -e "$TP_DATA_DIR/read-token.json" && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-ready final-remove" ]] && grep -q "并确认运行正常" "$tmp/out"' ;;
+      unconfirmed) check '回退未确认时如实报告吊销状态' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed fallback-load-empty fallback-failed" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
+      final-error) check '最后清理失败时保留重试标记' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-ready final-remove" ]] && grep -q "令牌吊销尚未确认" "$tmp/out"' ;;
+      missing-candidate) check '候选缺证时不能进入服务，上一版清理后可启动' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit fallback-load-empty fallback-ready final-remove" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+      missing-fallback) check '回退缺证时旧程序也不能进入服务' '[[ $status != 0 && $sequence == "first-remove old-flush old-exit candidate-load-empty candidate-failed" ]] && grep -q "未确认执行服务启动前已清理" "$tmp/out"' ;;
+      receipt-sync) check '完成凭据的目录同步失败时保留重试状态' '[[ $status != 0 && -f "$TP_APP_DIR/.revoking-read-tokens" ]] && grep -q "未能保存只读令牌吊销完成状态" "$tmp/out"' ;;
+    esac
+    case "$outcome" in unconfirmed|final-error|missing-fallback|receipt-sync)
+      check '失败记录持久保留' '[[ -f "$TP_APP_DIR/.revoking-read-tokens" ]]'
+      prepare --package "$tmp/a"
+      ;;
+    esac
+    check '完成或重跑后清除持久标记' '[[ ! -e "$TP_APP_DIR/.revoking-read-tokens" && ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$TP_DATA_DIR/.read-token-start-pending" ]]'
+  done
+}
+if [[ $part == all ]]; then
+  run_revocation_batch "$revocation" ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync
+else
+  # Part 6 runs alone in CI: split the 7 independent revocation outcomes across 2 isolated sandboxes to keep it ~25s.
+  rev_sandbox() {
+    local name=$1; shift
+    local sb="$tmp/rev-$name"
+    mkdir -p "$sb"
+    cp -a "$TP_APP_DIR" "$sb/opt"
+    cp -a "$TP_CONF_DIR" "$sb/etc"
+    cp -a "$TP_DATA_DIR" "$sb/var"
+    cp -a "$TP_IMPORT_DIR" "$sb/import"
+    cp -a "$TP_UPDATE_DIR" "$sb/update"
+    cp -a "$TP_DEX_CONF_DIR" "$sb/etc-dex"
+    cp -a "$TP_UNIT_FILE" "$sb/unit.service"
+    cp -a "$revocation" "$sb/rev"
+    for link in "$sb/opt"/* "$sb/opt"/.deployment; do
+      if [[ -L "$link" ]]; then
+        local link_target
+        link_target=$(readlink "$link")
+        if [[ "$link_target" == "$TP_APP_DIR"* ]]; then
+          ln -sfn "${link_target/#$TP_APP_DIR/$sb/opt}" "$link"
+        fi
+      fi
+    done
+    if [[ -d "$sb/opt/.deployment" ]]; then
+      local dep_file
+      for dep_file in "$sb/opt/.deployment"/*; do
+        [[ -f "$dep_file" ]] && sed -i "s|$TP_APP_DIR|$sb/opt|g" "$dep_file"
+      done
+    fi
+    sed -i "s|$TP_CONF_DIR|$sb/etc|g" "$sb/etc/config.json"
+    (
+      export TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
+      tmp_orig=$tmp
+      tmp=$sb
+      ln -s "$tmp_orig/a" "$sb/a"
+      failures=0
+      run_revocation_batch "$sb/rev" "$@"
+      exit "$failures"
+    ) >"$sb/batch.log" 2>&1
+  }
+  rev_sandbox a ok fallback unconfirmed & rev_pid_a=$!
+  rev_sandbox b final-error missing-candidate missing-fallback receipt-sync & rev_pid_b=$!
+  rev_rc_a=0; wait "$rev_pid_a" || rev_rc_a=$?
+  rev_rc_b=0; wait "$rev_pid_b" || rev_rc_b=$?
+  cat "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log"
+  failures=$((failures + rev_rc_a + rev_rc_b))
+fi
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?
 check '配置 host 后直接给出页面地址' '[[ $status -eq 0 ]] && grep -q "监听 127.0.0.1 与 100.64.0.5，登录密码已设置" "$tmp/out" && grep -q "注意：100.64.0.5 现在不在本机网卡上" "$tmp/out" && grep -q "页面：http://100.64.0.5:4720/ ，用登录密码登录" "$tmp/out"'

@@ -48,7 +48,7 @@ jobs:
           server=$!
           node_modules/.bin/tsc -p web/tsconfig.json --incremental --tsBuildInfoFile "$RUNNER_TEMP/tsc/web.tsbuildinfo" || { wait "$server" || true; exit 1; }
           wait "$server"
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success() && steps.tsc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/tsc
@@ -104,8 +104,29 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       scenarios: ${{ steps.plan.outputs.scenarios }}
       signal_nodes: ${{ steps.runtime.outputs.nodes }}
+      snapshot_artifact: ${{ steps.durations-snapshot.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
+          key: ci-test-durations-v1-${{ github.sha }}
+          restore-keys: |
+            ci-test-durations-v1-
+      - name: 冻结本轮分片耗时快照
+        id: durations-snapshot
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-cache"
+          if [[ ! -s "$RUNNER_TEMP/ci-cache/test-durations-snapshot.json" ]]; then
+            cp scripts/test-durations.json "$RUNNER_TEMP/ci-cache/test-durations-snapshot.json"
+          fi
+          echo "artifact=ci-test-durations-snapshot-attempt-${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.durations-snapshot.outputs.artifact }}
+          path: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
+          retention-days: 1
+          if-no-files-found: error
       - name: 检查安装、单元及进程边界是否变化
         id: affected
         env:
@@ -198,9 +219,12 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: sudo env PATH="$PATH" TP_PLATFORM_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-platform-systemd.sh "$SCENARIO"
 
-  # scripts/test.ts deals the test files into shards by live cached durations (falling back to scripts/test-durations.json).
-  # Regular push concurrency is kept at 20 jobs (check + lint + platform-plan + 2 watch + web-browser + 8 install + 6 test).
+  # All shards download the single immutable duration snapshot frozen by platform-plan, so concurrent cache updates or
+  # `--failed` reruns never split a test file across different shard tables.
+  # Regular concurrency stays within 20 slots (Wave 1: check + lint + platform-plan + 2 watch + 8 install = 13;
+  # Wave 2 after platform-plan finishes: 12 + 2 web-browser + 6 test = 20).
   test:
+    needs: platform-plan
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -210,18 +234,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - uses: actions/cache/restore@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: .ci-cache/test-durations-live.json
-          key: ci-test-durations-v1-${{ github.sha }}
-          restore-keys: |
-            ci-test-durations-v1-
+          name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
+          path: ${{ runner.temp }}/ci-cache
       # Some tests start the service, whose config check requires the built page.
       - run: npm run build:web
       - run: npm test
         env:
           TEST_SHARD: ${{ matrix.shard }}/6
-          TEST_DURATIONS_FILE: .ci-cache/test-durations-live.json
+          TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
@@ -231,31 +253,38 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # Headless Chrome acceptance runs in parallel instead of serially inside a unit-test shard.
+  # Headless Chrome acceptance runs in 2 balanced shards at concurrency=2 using the same immutable duration snapshot.
   web-browser:
+    name: web-browser (${{ matrix.shard }})
+    needs: platform-plan
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - uses: actions/cache/restore@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: .ci-cache/test-durations-live.json
-          key: ci-test-durations-v1-${{ github.sha }}
-          restore-keys: |
-            ci-test-durations-v1-
+          name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
+          path: ${{ runner.temp }}/ci-cache
       - run: npm run build:web
-      - name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
+      - id: browser
+        name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
+          BROWSER_SHARD: ${{ matrix.shard }}/2
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
-          TEST_DURATIONS_FILE: .ci-cache/test-durations-live.json
-          TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser.json
+          TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
+          TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser-${{ matrix.shard }}.json
         run: |
           export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
           "$CHROME_PATH" --version
           npm run test:web-browser
+          if [[ -f "$RUNNER_TEMP/web-loading-baseline.json" ]]; then echo 'has_baseline=true' >>"$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: steps.browser.outputs.has_baseline == 'true' && !cancelled()
         with:
           name: web-loading-baseline
           path: ${{ runner.temp }}/web-loading-baseline.json
@@ -263,8 +292,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         with:
-          name: ci-timings-browser
-          path: ${{ runner.temp }}/timings-browser.json
+          name: ci-timings-browser-${{ matrix.shard }}
+          path: ${{ runner.temp }}/timings-browser-${{ matrix.shard }}.json
           retention-days: 1
           if-no-files-found: ignore
 

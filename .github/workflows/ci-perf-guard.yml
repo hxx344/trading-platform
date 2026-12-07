@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 指定要审计的 ci 运行编号（留空则取最近一次主线成功运行）
+        description: 指定要审计的 ci 运行编号（留空则取最近一次主线成功运行，纯只读审计）
         type: string
         required: false
         default: ''
@@ -14,8 +14,9 @@ permissions:
   contents: read
   actions: read
   issues: write
+# Only main pushes share a serialized group so branch/manual audits never evict a pending main cache/issue update.
 concurrency:
-  group: ci-perf-guard
+  group: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && 'ci-perf-guard-main' || format('ci-perf-guard-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   audit:
@@ -29,21 +30,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: meta
+        env:
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
         run: |
           node_version=$(sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p' deploy/install.sh)
           [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "node=$node_version" >>"$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "${{ github.event.workflow_run.event }}" == push && "${{ github.event.workflow_run.head_branch }}" == main ]]; then
-            echo "is_main=true" >>"$GITHUB_OUTPUT"
-            echo "run_id=${{ github.event.workflow_run.id }}" >>"$GITHUB_OUTPUT"
-            echo "head_sha=${{ github.event.workflow_run.head_sha }}" >>"$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
-            echo "is_main=false" >>"$GITHUB_OUTPUT"
-            echo "run_id=${{ github.event.workflow_run.id }}" >>"$GITHUB_OUTPUT"
-            echo "head_sha=${{ github.event.workflow_run.head_sha }}" >>"$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            [[ "$WR_ID" =~ ^[0-9]+$ && "$WR_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '无效的 workflow_run 元数据' >&2; exit 1; }
+            if [[ "$WR_EVENT" == push && "$WR_BRANCH" == main ]]; then
+              echo 'is_main=true' >>"$GITHUB_OUTPUT"
+            else
+              echo 'is_main=false' >>"$GITHUB_OUTPUT"
+            fi
+            echo "run_id=$WR_ID" >>"$GITHUB_OUTPUT"
+            echo "head_sha=$WR_SHA" >>"$GITHUB_OUTPUT"
           else
-            echo "is_main=false" >>"$GITHUB_OUTPUT"
-            echo "run_id=${{ inputs.run_id }}" >>"$GITHUB_OUTPUT"
+            [[ -z "$INPUT_RUN_ID" || "$INPUT_RUN_ID" =~ ^[0-9]+$ ]] || { echo 'run_id 须为纯数字' >&2; exit 1; }
+            echo 'is_main=false' >>"$GITHUB_OUTPUT"
+            echo "run_id=$INPUT_RUN_ID" >>"$GITHUB_OUTPUT"
             echo "head_sha=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
           fi
       - uses: actions/cache@v4
@@ -55,14 +64,14 @@ jobs:
           node-version: ${{ steps.meta.outputs.node }}
       - uses: actions/cache/restore@v4
         with:
-          path: .ci-cache/test-durations-live.json
+          path: ${{ runner.temp }}/ci-cache/test-durations-live.json
           key: ci-test-durations-v1-${{ steps.meta.outputs.head_sha }}-${{ github.run_id }}
           restore-keys: |
             ci-test-durations-v1-
       - if: steps.meta.outputs.is_main == 'true'
         uses: actions/cache/restore@v4
         with:
-          path: .ci-cache/ci-perf-state.json
+          path: ${{ runner.temp }}/ci-cache/ci-perf-state.json
           key: ci-perf-state-v1-${{ github.run_id }}
           restore-keys: |
             ci-perf-state-v1-
@@ -70,40 +79,43 @@ jobs:
         if: steps.meta.outputs.is_main == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ steps.meta.outputs.run_id }}
         run: |
-          mkdir -p "$RUNNER_TEMP/timings" .ci-cache
-          gh run download "${{ steps.meta.outputs.run_id }}" -p 'ci-timings-*' -D "$RUNNER_TEMP/timings" || true
+          mkdir -p "$RUNNER_TEMP/timings" "$RUNNER_TEMP/ci-cache"
+          gh run download "$TARGET_RUN_ID" -p 'ci-timings-*' -D "$RUNNER_TEMP/timings" || true
           node scripts/ci-perf-audit.mjs --merge-timings \
             --static scripts/test-durations.json \
-            --live .ci-cache/test-durations-live.json \
+            --live "$RUNNER_TEMP/ci-cache/test-durations-live.json" \
             --dir "$RUNNER_TEMP/timings" \
-            --out .ci-cache/test-durations-live.json \
+            --out "$RUNNER_TEMP/ci-cache/test-durations-live.json" \
             --drift-out "$RUNNER_TEMP/static-drift.json"
       - if: steps.meta.outputs.is_main == 'true'
         uses: actions/cache/save@v4
         with:
-          path: .ci-cache/test-durations-live.json
+          path: ${{ runner.temp }}/ci-cache/test-durations-live.json
           key: ci-test-durations-v1-${{ steps.meta.outputs.head_sha }}-${{ github.run_id }}
       - if: steps.meta.outputs.is_main == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ci-test-durations-live
-          path: .ci-cache/test-durations-live.json
+          path: ${{ runner.temp }}/ci-cache/test-durations-live.json
           retention-days: 14
           if-no-files-found: ignore
       - name: 审计构建耗时预算并维护退化追踪
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TARGET_RUN_ID: ${{ steps.meta.outputs.run_id }}
+          IS_MAIN: ${{ steps.meta.outputs.is_main }}
           CI_PERF_FEISHU_WEBHOOK: ${{ secrets.CI_PERF_FEISHU_WEBHOOK }}
           CI_PERF_FEISHU_SECRET: ${{ secrets.CI_PERF_FEISHU_SECRET }}
         run: |
-          node scripts/ci-perf-audit.mjs --audit \
-            --live-file .ci-cache/test-durations-live.json \
-            --drift-file "$RUNNER_TEMP/static-drift.json" \
-            --state-file .ci-cache/ci-perf-state.json
+          args=(--audit --live-file "$RUNNER_TEMP/ci-cache/test-durations-live.json" --drift-file "$RUNNER_TEMP/static-drift.json")
+          if [[ "$IS_MAIN" == true ]]; then
+            args+=(--state-file "$RUNNER_TEMP/ci-cache/ci-perf-state.json" --sync-issue)
+          fi
+          node scripts/ci-perf-audit.mjs "${args[@]}"
       - if: steps.meta.outputs.is_main == 'true'
         uses: actions/cache/save@v4
         with:
-          path: .ci-cache/ci-perf-state.json
+          path: ${{ runner.temp }}/ci-cache/ci-perf-state.json
           key: ci-perf-state-v1-${{ github.run_id }}

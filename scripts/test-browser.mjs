@@ -1,4 +1,4 @@
-// Runs web/browser/*.test.mjs longest-first so heavy suites start immediately, keeping total wall time minimal in 1 CI slot.
+// Runs web/browser/*.test.mjs longest-first with stable concurrency=2 and optional BROWSER_SHARD=i/n deterministic partitioning.
 import { existsSync, globSync, mkdirSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, sep } from 'node:path';
@@ -8,10 +8,10 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const staticDurationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
 const timingReporterUrl = pathToFileURL(fileURLToPath(new URL('test-timing-reporter.mjs', import.meta.url))).href;
 
-// Fallback weights when browser test files are not yet recorded in test-durations.json or live CI cache.
+// Fallback weights when browser test files are not yet recorded in test-durations.json or live CI snapshot.
 const DEFAULT_WEIGHTS = {
-  'web/browser/monitor-loading.test.mjs': 32_000,
-  'web/browser/loading.test.mjs': 21_000,
+  'web/browser/monitor-loading.test.mjs': 31_000,
+  'web/browser/loading.test.mjs': 23_500,
   'web/browser/asset.test.mjs': 17_500,
   'web/browser/m50.test.mjs': 11_500,
   'web/browser/hynix.test.mjs': 8_500,
@@ -33,21 +33,47 @@ function readMap(path) {
   }
 }
 
+function browserWeight(file, durations) {
+  const ms = durations[file];
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) return ms;
+  return DEFAULT_WEIGHTS[file] ?? 4_000;
+}
+
 export function orderBrowserFiles(files, durations = {}) {
-  const weight = file => {
-    const ms = durations[file];
-    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) return ms;
-    return DEFAULT_WEIGHTS[file] ?? 4_000;
-  };
-  return [...files].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
+  return [...files].sort((a, b) => browserWeight(b, durations) - browserWeight(a, durations) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function shardBrowserFiles(files, durations, index, total) {
+  const ordered = orderBrowserFiles(files, durations);
+  const load = new Array(total).fill(0);
+  const picked = [];
+  for (const file of ordered) {
+    let target = 0;
+    for (let i = 1; i < total; i++) if (load[i] < load[target]) target = i;
+    load[target] += browserWeight(file, durations);
+    if (target === index - 1) picked.push(file);
+  }
+  return orderBrowserFiles(picked, durations);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const discovered = globSync('web/browser/*.test.mjs', { cwd: root }).map(f => f.split(sep).join('/'));
+  const discovered = [...new Set(globSync('web/browser/*.test.mjs', { cwd: root }).map(f => f.split(sep).join('/')))].sort();
   const durations = { ...readMap(staticDurationsFile), ...readMap(process.env.TEST_DURATIONS_FILE) };
-  const ordered = orderBrowserFiles([...new Set(discovered)], durations);
-  const rawConcurrency = Number(process.env.TP_BROWSER_CONCURRENCY ?? '3');
-  const concurrency = Number.isInteger(rawConcurrency) && rawConcurrency >= 1 && rawConcurrency <= 8 ? rawConcurrency : 3;
+  let selected = orderBrowserFiles(discovered, durations);
+  const shard = process.env.BROWSER_SHARD;
+  if (shard) {
+    const match = /^(\d+)\/(\d+)$/.exec(shard);
+    const index = Number(match?.[1]), total = Number(match?.[2]);
+    if (!match || index < 1 || index > total) {
+      process.stderr.write(`BROWSER_SHARD 须形如 1/2，收到 ${shard}\n`);
+      process.exit(2);
+    }
+    selected = shardBrowserFiles(discovered, durations, index, total);
+    process.stderr.write(`浏览器分片 ${shard}：${selected.length} / ${discovered.length} 个文件（${selected.join(', ')}）\n`);
+    if (!selected.length) process.exit(0);
+  }
+  const rawConcurrency = Number(process.env.TP_BROWSER_CONCURRENCY ?? '2');
+  const concurrency = Number.isInteger(rawConcurrency) && rawConcurrency >= 1 && rawConcurrency <= 4 ? rawConcurrency : 2;
   const extra = process.argv.slice(2);
   const timingsOut = !extra.length ? process.env.TEST_TIMINGS_OUT : undefined;
   const args = ['--test', `--test-concurrency=${concurrency}`, '--test-timeout=90000'];
@@ -55,7 +81,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     mkdirSync(dirname(timingsOut), { recursive: true });
     args.push('--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${timingReporterUrl}`, `--test-reporter-destination=${timingsOut}`);
   }
-  const run = spawnSync(process.execPath, [...args, ...extra, ...ordered], { cwd: root, stdio: 'inherit' });
+  const run = spawnSync(process.execPath, [...args, ...extra, ...selected], { cwd: root, stdio: 'inherit' });
   if (run.status === null) process.stderr.write(`browser tests 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
   process.exit(run.status ?? 1);
 }

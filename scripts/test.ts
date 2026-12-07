@@ -14,8 +14,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
 const timingReporterUrl = pathToFileURL(fileURLToPath(new URL('test-timing-reporter.mjs', import.meta.url))).href;
-const patterns = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'test/ondo/*.test.mjs', 'web/test/perpetual/*.test.mjs'];
-const discovered = patterns.flatMap(pattern => globSync(pattern, { cwd: root }));
+export const UNIT_PATTERNS = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'test/ondo/*.test.mjs', 'web/test/perpetual/*.test.mjs'] as const;
+const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
 const executorModulesTest = 'test/executor-modules.test.ts';
 
@@ -31,9 +31,9 @@ function testArgs(testFiles: readonly string[], extra: readonly string[] = [], t
 }
 
 export function shardFiles(all: readonly string[], durations: Record<string, number>, index: number, total: number): string[] {
-  const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && ms >= 0).sort((a, b) => a - b);
+  const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
   const fallback = known.length ? known[Math.floor(known.length / 2)] : 1;
-  const weight = (file: string) => { const ms = durations[file]; return typeof ms === 'number' && ms >= 0 ? ms : fallback; };
+  const weight = (file: string) => { const ms = durations[file]; return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback; };
   const order = [...all].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
   const load = new Array<number>(total).fill(0);
   const picked: string[] = [];

@@ -448,9 +448,20 @@ test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTE
     rmSync(dir, { recursive: true, force: true });
   });
   const preload = 'data:text/javascript,' + encodeURIComponent(
-    `const ws = new WebSocket('ws://127.0.0.1:${port}/ws'); ws.addEventListener('error', () => {});`
-    + `process.on('SIGTERM', () => { try { ws.close(); } catch {} });`,
+    `const OrigFetch = globalThis.fetch;`
+    + `globalThis.fetch = (input, init) => { const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url); if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return Promise.reject(new TypeError('offline test')); return OrigFetch(input, init); };`
+    + `const OrigWS = globalThis.WebSocket;`
+    + `const stuck = new OrigWS('ws://127.0.0.1:${port}/ws'); stuck.addEventListener('error', () => {});`
+    + `process.on('SIGTERM', () => { try { stuck.close(); } catch {} });`
+    + `globalThis.WebSocket = class OfflineGuardWebSocket extends OrigWS { constructor(url, protocols) { const u = new URL(String(url)); if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') throw new Error('offline test ws'); super(url, protocols); } };`,
   );
+
+  async function waitExitBounded(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<[number | null, NodeJS.Signals | null]> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`子进程 ${timeoutMs}ms 内未退出`)), timeoutMs);
+      child.once('exit', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
+    });
+  }
 
   async function verifySigterm(entry: string, args: string[], readyText: string) {
     const child = spawn(process.execPath, ['--import', preload, entry, ...args], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -467,11 +478,20 @@ test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTE
     });
     const started = performance.now();
     child.kill('SIGTERM');
-    const [code, signal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
+    const [code, signal] = await waitExitBounded(child, 5_000);
     const elapsed = performance.now() - started;
     assert.equal(code, 0, `${entry} SIGTERM 应以 0 退出，stderr=${stderr}`);
     assert.equal(signal, null);
     assert.ok(elapsed < 3_000, `${entry} SIGTERM 耗时 ${Math.round(elapsed)}ms，不应被 CONNECTING WebSocket 拖满 10s`);
+  }
+
+  async function verifyListenFailure(entry: string, args: string[]) {
+    const failStarted = performance.now();
+    const child = spawn(process.execPath, ['--import', preload, entry, ...args], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+    const [failCode] = await waitExitBounded(child, 5_000);
+    assert.equal(failCode, 1, `${entry} 监听失败应以 1 退出`);
+    assert.ok(performance.now() - failStarted < 4_000, `${entry} 监听失败时也应迅速退出，不被 CONNECTING WebSocket 拖住 10 秒`);
   }
 
   const dexState = path.join(dir, 'dex-state');
@@ -486,12 +506,7 @@ test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTE
 
   await verifySigterm('src/market/main.ts', ['--socket', path.join(dir, 'market.sock')], '公开行情服务已就绪');
 
-  // 失败路径：监听到不存在的目录时迅速以退出码 1 结束，不被 CONNECTING WebSocket 拖住 10 秒。
-  const failStarted = performance.now();
-  const badDex = spawn(process.execPath, ['--import', preload, 'src/dex/main.ts', '--socket', path.join(dir, 'missing', 'dex.sock'), '--state-dir', dexState], {
-    cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const [failCode] = await once(badDex, 'exit') as [number | null];
-  assert.equal(failCode, 1);
-  assert.ok(performance.now() - failStarted < 4_000, 'DEX 监听失败时也应迅速以 1 退出');
+  // 失败路径：DEX 与行情服务监听到不存在目录时，即使存在 CONNECTING WebSocket 也须迅速以退出码 1 结束。
+  await verifyListenFailure('src/dex/main.ts', ['--socket', path.join(dir, 'missing', 'dex.sock'), '--state-dir', dexState]);
+  await verifyListenFailure('src/market/main.ts', ['--socket', path.join(dir, 'missing', 'market.sock')]);
 });

@@ -82,6 +82,32 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   for (const name of scenarios) {
     assert.ok(systemdScript.includes(name), `deploy/test-platform-systemd.sh 缺少场景 ${name}`);
   }
+  // 5b. Immutable historical release checksums stay in sync with deploy/test-platform-systemd.sh & test-dex-handoff.sh.
+  const dexHandoffScript = rootFile('deploy/test-dex-handoff.sh');
+  const checksumText = rootFile('deploy/ci-release-checksums.txt');
+  const checksumMap = new Map<string, Set<string>>();
+  for (const line of checksumText.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split(/\s+/);
+    assert.equal(parts.length, 3, `ci-release-checksums.txt 格式无效：${line}`);
+    assert.match(parts[1]!, /^[a-f0-9]{64}$/, `SHA-256 格式无效：${line}`);
+    const set = checksumMap.get(parts[0]!) ?? new Set<string>();
+    set.add(parts[2]!);
+    checksumMap.set(parts[0]!, set);
+  }
+  const referencedVersions = new Set<string>();
+  for (const text of [systemdScript, dexHandoffScript]) {
+    for (const m of text.matchAll(/\b(?:old|dual|previous|before_split|legacy_update|legacy_var)="\$fixture\/(v\d+\.\d+\.\d+)"/g)) {
+      referencedVersions.add(m[1]!);
+    }
+  }
+  assert.ok(referencedVersions.size >= 6, '应解析到全部历史发布包版本');
+  for (const v of referencedVersions) {
+    const files = checksumMap.get(v);
+    assert.ok(files?.has('install.sh') && files.has('trading-platform.tar.gz'), `deploy/ci-release-checksums.txt 缺少 ${v} 的 install.sh 或 trading-platform.tar.gz 校验和`);
+  }
+  assert.match(ci, /hashFiles\('deploy\/ci-release-checksums\.txt'\)/, 'ci.yml 历史包缓存键须绑定 deploy/ci-release-checksums.txt');
   assert.deepEqual([...AUDIT_UNIT_PATTERNS], [...TEST_UNIT_PATTERNS]);
 
   // 6. Async perf guard security: workflow_run, same-repo filter, no PR checkout, and no ${{ }} inside shell run blocks.

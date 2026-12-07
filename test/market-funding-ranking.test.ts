@@ -481,3 +481,28 @@ test('createMarketServer().close() 幂等并等待资金费排行在途检查点
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('createMarketServer().close() 在单模块同步抛错、异步拒绝、延迟收口与未监听状态下均安全收敛', async () => {
+  let deferredDone = false;
+  let releaseDeferred!: () => void;
+  const deferred = new Promise<void>(resolve => { releaseDeferred = () => { deferredDone = true; resolve(); }; });
+  const closedGroups: string[] = [];
+  const noop = async () => null;
+  const unstarted = createMarketServer({
+    throws: { call: noop, close() { closedGroups.push('throws'); throw new Error('sync close failure'); } },
+    deferred: { call: noop, close() { closedGroups.push('deferred'); return deferred; } },
+    rejects: { call: noop, close() { closedGroups.push('rejects'); return Promise.reject(new Error('async close failure')); } },
+  }, 'close-edge');
+  const first = unstarted.close();
+  const second = unstarted.close();
+  assert.strictEqual(first, second, '未监听且有同步抛错时仍须复用同一关闭承诺');
+  assert.deepEqual(closedGroups, ['throws', 'deferred', 'rejects'], '前面模块同步抛错不得阻断后续模块关闭');
+  let settled = false;
+  void first.then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(settled, false, '在途异步模块关闭未完成前 close() 不得提前 resolve');
+  releaseDeferred();
+  await first;
+  assert.equal(deferredDone, true);
+  assert.equal(settled, true);
+});

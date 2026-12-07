@@ -16,34 +16,51 @@ export async function openStrictServer() {
   const proxyPlugin = {
     name: 'tp-strict-api-proxy',
     configureServer(server) {
-      server.middlewares.use('/api', (req, res, next) => {
+      server.middlewares.use('/api', (req, res) => {
         const id = req.headers[STRICT_HEADER];
         const target = typeof id === 'string' ? targets.get(id) : undefined;
-        if (!target) { next(); return; }
+        if (!target) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'unknown strict proxy target' }));
+          return;
+        }
         const upstream = new URL('/api' + (req.url ?? ''), target);
         const headers = { ...req.headers };
         delete headers[STRICT_HEADER];
         headers.host = upstream.host;
         const proxyReq = http.request(upstream, { method: req.method, headers }, proxyRes => {
+          const dropDownstream = () => { if (!res.destroyed && !res.writableEnded) res.destroy(); };
+          proxyRes.on('error', dropDownstream);
+          proxyRes.on('aborted', dropDownstream);
+          proxyRes.on('close', () => { if (!proxyRes.complete) dropDownstream(); });
           res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
           proxyRes.pipe(res);
         });
         proxyReq.on('error', err => {
-          if (!res.headersSent) res.writeHead(502);
+          if (res.headersSent) { res.destroy(err); return; }
+          res.writeHead(502);
           if (!res.writableEnded) res.end(err.message);
         });
+        req.on('error', () => proxyReq.destroy());
         req.on('aborted', () => proxyReq.destroy());
         res.on('close', () => { if (!res.writableEnded) proxyReq.destroy(); });
         req.pipe(proxyReq);
       });
     },
   };
-  const vite = await createServer({
-    configFile: false, root: fileURLToPath(new URL('../', import.meta.url)), plugins: [react(), proxyPlugin],
-    cacheDir: join(directory, 'vite'), logLevel: 'error', optimizeDeps: { include: ['react', 'react-dom/client', 'react-dom', 'lucide-react'] },
-    server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
-  });
-  await vite.listen();
+  let vite;
+  try {
+    vite = await createServer({
+      configFile: false, root: fileURLToPath(new URL('../', import.meta.url)), plugins: [react(), proxyPlugin],
+      cacheDir: join(directory, 'vite'), logLevel: 'error', optimizeDeps: { include: ['react', 'react-dom/client', 'react-dom', 'lucide-react'] },
+      server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+    });
+    await vite.listen();
+  } catch (error) {
+    await vite?.close().catch(() => {});
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
   const url = 'http://127.0.0.1:' + vite.httpServer.address().port + '/browser/strict.html';
   return {
     url,

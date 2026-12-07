@@ -59,6 +59,7 @@ export function parseTokenPush(input: unknown): DexTokenPush {
 
 export function createDexServer(handlers: DexHandlers, build: string) {
   const instance = randomUUID();
+  let closed = false;
   const loop = monitorEventLoopDelay({ resolution: 20 });
   loop.enable();
   let loopReset = Date.now(), lastLoopMs: number | null = null;
@@ -82,6 +83,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     if (req.headers['content-type'] !== 'application/json') return json(res, 415, { message: 'DEX 请求需要 JSON' });
     if (Number(req.headers['content-length']) > DEX_INPUT_LIMIT) return json(res, 413, { message: 'DEX 请求过大' });
     const input = await readInput(req);
+    if (closed) { res.destroy(); return; }
     if (op === 'var-token') {
       const push = parseTokenPush(input);
       const accepted = handlers.token(push);
@@ -117,5 +119,5 @@ export function createDexServer(handlers: DexHandlers, build: string) {
   // 回测最长约 2 分钟（执行面读超时 120 秒）。
   server.requestTimeout = 150_000;
   server.headersTimeout = 10_000;
-  return { server, instance, close() { loop.disable(); server.close(); server.closeAllConnections(); } };
+  return { server, instance, close() { closed = true; loop.disable(); server.close(); server.closeAllConnections(); } };
 }

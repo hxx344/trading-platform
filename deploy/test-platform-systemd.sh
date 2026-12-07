@@ -101,16 +101,26 @@ cp "$unitdir/$service.service.d/ci-loopback.conf" "$unitdir/$dex.service.d/ci-lo
 old="$fixture/v0.63.0"
 dual="$fixture/v0.64.0"
 previous="$fixture/v0.66.0"
+release_checksums="$root/deploy/ci-release-checksums.txt"
 download_release() {
-  local dir=$1 version=${1##*/} asset cached=""
+  local dir=$1 version=${1##*/} asset cache_owner="" cached="" cache_ok=0
+  local expected_sums="$dir/expected.sha256"
   mkdir "$dir"
+  awk -v v="$version" '$1 == v { print $2 "  " $3 }' "$release_checksums" >"$expected_sums"
+  [[ $(wc -l <"$expected_sums") == 2 ]] || { echo "Missing trusted checksums for $version in $release_checksums" >&2; exit 1; }
   if [[ -n ${TP_CI_RELEASE_CACHE:-} && -d "$TP_CI_RELEASE_CACHE" && ! -L "$TP_CI_RELEASE_CACHE" ]]; then
-    cached="$TP_CI_RELEASE_CACHE/$version"
-    if [[ -d "$cached" && ! -L "$cached" && -f "$cached/SHA256SUMS" && ! -L "$cached/SHA256SUMS" \
-        && -f "$cached/trading-platform.tar.gz" && ! -L "$cached/trading-platform.tar.gz" \
-        && -f "$cached/install.sh" && ! -L "$cached/install.sh" ]]; then
-      cp -f -- "$cached/SHA256SUMS" "$cached/trading-platform.tar.gz" "$cached/install.sh" "$dir/"
-      if (cd "$dir" && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required); then
+    cache_owner=$(stat -c '%U' -- "$TP_CI_RELEASE_CACHE" || true)
+    if [[ -n "$cache_owner" && "$cache_owner" != root ]]; then
+      cached="$TP_CI_RELEASE_CACHE/$version"
+      cache_ok=1
+      for asset in SHA256SUMS trading-platform.tar.gz install.sh; do
+        if ! runuser -u "$cache_owner" -- sh -ec 'test -d "$1" && test ! -L "$1" && test -f "$2" && test ! -L "$2" && cat -- "$2"' _ "$cached" "$cached/$asset" >"$dir/$asset" 2>/dev/null; then
+          cache_ok=0
+          break
+        fi
+      done
+      if ((cache_ok)) && (cd "$dir" && sha256sum -c --quiet expected.sha256 && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required); then
+        rm -f -- "$expected_sums"
         return 0
       fi
       rm -f -- "$dir/SHA256SUMS" "$dir/trading-platform.tar.gz" "$dir/install.sh" "$dir/required"
@@ -120,11 +130,18 @@ download_release() {
     curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 180 \
       "https://github.com/hxx344/trading-platform/releases/download/$version/$asset" -o "$dir/$asset"
   done
-  (cd "$dir" && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required)
-  if [[ -n "$cached" && ! -L "$cached" ]]; then
-    mkdir -p "$cached"
-    cp -f -- "$dir/SHA256SUMS" "$dir/trading-platform.tar.gz" "$dir/install.sh" "$cached/"
-    chown -hR --reference="$TP_CI_RELEASE_CACHE" -- "$cached"
+  (cd "$dir" && sha256sum -c --quiet expected.sha256 && awk '$2 == "install.sh" || $2 == "trading-platform.tar.gz"' SHA256SUMS >required && [[ $(wc -l <required) == 2 ]] && sha256sum -c --quiet required)
+  rm -f -- "$expected_sums"
+  if [[ -n "$cached" && -n "$cache_owner" && "$cache_owner" != root ]]; then
+    (
+      stage=$(runuser -u "$cache_owner" -- mktemp -d "$TP_CI_RELEASE_CACHE/.stage-XXXXXX")
+      trap 'runuser -u "$cache_owner" -- rm -rf -- "$stage" >/dev/null 2>&1 || true' EXIT
+      for asset in SHA256SUMS trading-platform.tar.gz install.sh; do
+        runuser -u "$cache_owner" -- sh -ec 'cat > "$1"' _ "$stage/$asset" <"$dir/$asset"
+      done
+      runuser -u "$cache_owner" -- sh -ec 'rm -rf -- "$2"; mv -T -- "$1" "$2"' _ "$stage" "$cached"
+      trap - EXIT
+    ) || echo "Warning: skipped caching $version into $TP_CI_RELEASE_CACHE" >&2
   fi
 }
 if runs migration || runs topology || runs reconcile; then download_release "$old"; fi

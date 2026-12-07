@@ -102,8 +102,10 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
       stopped.abort(); server.close(); server.closeAllConnections();
       const pending: Promise<unknown>[] = [serverClosed];
       for (const group of new Set(Object.values(groups))) {
-        const result = group.close?.();
-        if (result && typeof (result as Promise<unknown>).then === 'function') pending.push(result);
+        try {
+          const result = group.close?.();
+          if (result && typeof (result as Promise<unknown>).then === 'function') pending.push(result);
+        } catch { /* 单个模块同步清理出错不阻断其余模块关闭 */ }
       }
       closing = Promise.allSettled(pending).then(() => undefined);
       return closing;

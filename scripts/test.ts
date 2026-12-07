@@ -6,7 +6,7 @@
 // `node scripts/test.ts --measure` runs each file on its own, three at a time, and rewrites the durations file; a file
 // that fails keeps its old duration and the command exits 1. The ci workflow's manual run does this on a CI runner.
 import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -39,17 +39,19 @@ function parseConcurrency(raw = process.env.TP_TEST_CONCURRENCY): number | undef
   return Number.isInteger(n) && n >= 1 && n <= 16 ? n : undefined;
 }
 
-export function orderUnitFiles(all: readonly string[], durations: Record<string, number>): string[] {
+function makeWeight(all: readonly string[], durations: Record<string, number>): (file: string) => number {
   const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
   const fallback = known.length ? known[Math.floor(known.length / 2)] : 1;
-  const weight = (file: string) => { const ms = durations[file]; return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback; };
+  return (file: string) => { const ms = durations[file]; return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback; };
+}
+
+export function orderUnitFiles(all: readonly string[], durations: Record<string, number>): string[] {
+  const weight = makeWeight(all, durations);
   return [...all].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function shardFiles(all: readonly string[], durations: Record<string, number>, index: number, total: number): string[] {
-  const known = all.map(file => durations[file]).filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
-  const fallback = known.length ? known[Math.floor(known.length / 2)] : 1;
-  const weight = (file: string) => { const ms = durations[file]; return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback; };
+  const weight = makeWeight(all, durations);
   const order = [...all].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
   const load = new Array<number>(total).fill(0);
   const picked: string[] = [];
@@ -137,21 +139,37 @@ if (import.meta.main) {
     let exitCode = 0;
     const collected: Record<string, number> = {};
     const tempDir = timingsOut ? mkdtempSync(join(tmpdir(), 'tp-test-timings-')) : undefined;
+    const activeChildren = new Set<ReturnType<typeof spawn>>();
+    let aborted = false;
+    const forward = (signal: NodeJS.Signals) => {
+      aborted = true;
+      for (const child of activeChildren) { try { child.kill(signal); } catch { /* exited */ } }
+    };
+    process.on('SIGINT', forward);
+    process.on('SIGTERM', forward);
+    const runChild = (args: string[], buffered: boolean) => new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error; elapsed: number; stdout: Buffer[]; stderr: Buffer[] }>(resolve => {
+      const started = performance.now();
+      const stdout: Buffer[] = [], stderr: Buffer[] = [];
+      const child = spawn(process.execPath, args, { cwd: root, stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+      activeChildren.add(child);
+      if (buffered) {
+        child.stdout?.on('data', chunk => stdout.push(Buffer.from(chunk)));
+        child.stderr?.on('data', chunk => stderr.push(Buffer.from(chunk)));
+      }
+      let settled = false;
+      const done = (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
+        if (settled) return;
+        settled = true;
+        activeChildren.delete(child);
+        resolve({ ...result, elapsed: Math.max(1, Math.round(performance.now() - started)), stdout, stderr });
+      };
+      child.once('error', error => done({ code: null, signal: null, error }));
+      child.once('close', (code, signal) => done({ code, signal }));
+    });
     try {
-      if (hasIsolatedExecutor && mainGroup.length) {
+      if (hasIsolatedExecutor && mainGroup.length && configuredConcurrency !== 1) {
         const groupTimings = tempDir ? join(tempDir, 'group-0.json') : undefined;
         const mainConcurrency = configuredConcurrency ? Math.max(1, configuredConcurrency - 1) : undefined;
-        const runChild = (args: string[], buffered: boolean) => new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error; elapsed: number; stdout: Buffer[]; stderr: Buffer[] }>(resolve => {
-          const started = performance.now();
-          const stdout: Buffer[] = [], stderr: Buffer[] = [];
-          const child = spawn(process.execPath, args, { cwd: root, stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
-          if (buffered) {
-            child.stdout?.on('data', chunk => stdout.push(Buffer.from(chunk)));
-            child.stderr?.on('data', chunk => stderr.push(Buffer.from(chunk)));
-          }
-          child.once('error', error => resolve({ code: null, signal: null, error, elapsed: Math.max(1, Math.round(performance.now() - started)), stdout, stderr }));
-          child.once('close', (code, signal) => resolve({ code, signal, elapsed: Math.max(1, Math.round(performance.now() - started)), stdout, stderr }));
-        });
         const [mainRes, execRes] = await Promise.all([
           runChild(testArgs(mainGroup, extra, groupTimings, mainConcurrency), false),
           runChild(testArgs([executorModulesTest]), true),
@@ -165,18 +183,16 @@ if (import.meta.main) {
         if (execRes.code === 0 && timingsOut) collected[executorModulesTest] = execRes.elapsed;
         if (groupTimings && existsSync(groupTimings)) Object.assign(collected, parseDurationMap(groupTimings, true));
       } else {
-        const groups = hasIsolatedExecutor ? [[executorModulesTest]] : [mainGroup];
+        const groups = [mainGroup, ...(hasIsolatedExecutor ? [[executorModulesTest]] : [])];
         for (const [idx, group] of groups.entries()) {
-          if (!group.length) continue;
+          if (!group.length || aborted) continue;
           const isIsolatedExecutor = !extra.length && group.length === 1 && group[0] === executorModulesTest;
           const groupTimings = tempDir && !isIsolatedExecutor ? join(tempDir, `group-${idx}.json`) : undefined;
-          const started = performance.now();
-          const run = spawnSync(process.execPath, testArgs(group, extra, groupTimings, isIsolatedExecutor ? undefined : configuredConcurrency), { cwd: root, stdio: 'inherit' });
-          const elapsed = Math.max(1, Math.round(performance.now() - started));
-          if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-          exitCode ||= run.status ?? 1;
-          if (isIsolatedExecutor && run.status === 0 && timingsOut) {
-            collected[executorModulesTest] = elapsed;
+          const res = await runChild(testArgs(group, extra, groupTimings, isIsolatedExecutor ? undefined : configuredConcurrency), false);
+          if (res.code === null) process.stderr.write(`node --test 未正常结束：${res.error?.message ?? `信号 ${res.signal}`}\n`);
+          exitCode ||= res.code ?? 1;
+          if (isIsolatedExecutor && res.code === 0 && timingsOut) {
+            collected[executorModulesTest] = res.elapsed;
           } else if (groupTimings && existsSync(groupTimings)) {
             Object.assign(collected, parseDurationMap(groupTimings, true));
           }
@@ -188,8 +204,10 @@ if (import.meta.main) {
         writeFileSync(timingsOut, JSON.stringify(sorted, null, 2) + '\n');
       }
     } finally {
+      process.off('SIGINT', forward);
+      process.off('SIGTERM', forward);
       if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     }
-    process.exit(exitCode);
+    process.exitCode = exitCode;
   }
 }

@@ -32,8 +32,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: ./.github/actions/setup
       - id: tsc-cache
         uses: actions/cache/restore@v4
@@ -150,7 +148,7 @@ jobs:
           fi
           echo "base=$BASE" >>"$GITHUB_OUTPUT"
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"; } &&
-              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/varlighter/signer \
+              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/ci-release-checksums.txt deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/varlighter/signer \
                 src/control src/market src/funding-ranking src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs src/vendor/perpetual-stream.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/vendor/crossex/*-reader.mjs' src/vendor/crossex/terminal-feed.mjs src/vendor/crossex/funding-client.mjs \
                 'src/http*.ts' src/runtime.ts src/component-build.ts src/web-assets.ts src/data-dir.ts src/login-password.ts src/live/setup.ts \
@@ -225,7 +223,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ci-releases
-          key: ci-systemd-releases-${{ matrix.scenario }}-v1-0.63.0-0.64.0-0.66.0-0.89.0-0.131.0-0.166.2
+          key: ci-systemd-releases-${{ matrix.scenario }}-v2-${{ hashFiles('deploy/ci-release-checksums.txt') }}
       - id: build
         run: |
           npm run build:web

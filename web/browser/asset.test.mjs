@@ -9,7 +9,12 @@ import { freeze, hidden, json, lateReply, launchBrowser, nextRequest, openPage, 
 import { openStrictServer } from './strict-server.mjs';
 
 let browser, strict;
-before(async () => { [browser, strict] = await Promise.all([launchBrowser(), openStrictServer()]); });
+before(async () => {
+  await Promise.all([
+    launchBrowser().then(v => { browser = v; }),
+    openStrictServer().then(v => { strict = v; }),
+  ]);
+});
 after(async () => { await Promise.allSettled([browser?.close(), strict?.close()]); });
 
 async function ledgerPage(t, breakChunk = false) {

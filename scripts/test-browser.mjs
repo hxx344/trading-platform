@@ -84,30 +84,38 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const env = { ...process.env };
   let browserServer;
-  if (!env.TP_BROWSER_WS_ENDPOINT) {
-    const { chromium } = await import('playwright-core');
-    browserServer = await chromium.launchServer(env.CHROME_PATH
-      ? { executablePath: env.CHROME_PATH }
-      : { channel: 'chrome' });
-    env.TP_BROWSER_WS_ENDPOINT = browserServer.wsEndpoint();
-  }
   let child;
-  const forward = signal => { try { child?.kill(signal); } catch { /* exited */ } };
+  let aborted = false;
+  const forward = signal => {
+    aborted = true;
+    try { child?.kill(signal); } catch { /* exited */ }
+  };
   process.on('SIGINT', forward);
   process.on('SIGTERM', forward);
   let exitCode = 1;
   try {
-    const run = await new Promise(resolve => {
-      child = spawn(process.execPath, [...args, ...extra, ...selected], { cwd: root, env, stdio: 'inherit' });
-      child.once('error', error => resolve({ status: null, signal: null, error }));
-      child.once('close', (status, signal) => resolve({ status, signal, error: undefined }));
-    });
-    if (run.status === null) process.stderr.write(`browser tests 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-    exitCode = run.status ?? 1;
+    if (!env.TP_BROWSER_WS_ENDPOINT && !aborted) {
+      const { chromium } = await import('playwright-core');
+      browserServer = await chromium.launchServer({
+        ...(env.CHROME_PATH ? { executablePath: env.CHROME_PATH } : { channel: 'chrome' }),
+        handleSIGINT: false,
+        handleSIGTERM: false,
+      });
+      env.TP_BROWSER_WS_ENDPOINT = browserServer.wsEndpoint();
+    }
+    if (!aborted) {
+      const run = await new Promise(resolve => {
+        child = spawn(process.execPath, [...args, ...extra, ...selected], { cwd: root, env, stdio: 'inherit' });
+        child.once('error', error => resolve({ status: null, signal: null, error }));
+        child.once('close', (status, signal) => resolve({ status, signal, error: undefined }));
+      });
+      if (run.status === null) process.stderr.write(`browser tests 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
+      exitCode = run.status ?? 1;
+    }
   } finally {
     process.off('SIGINT', forward);
     process.off('SIGTERM', forward);
     await browserServer?.close().catch(() => {});
   }
-  process.exit(exitCode);
+  process.exitCode = exitCode;
 }

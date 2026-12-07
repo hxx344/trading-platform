@@ -1,0 +1,109 @@
+name: ci-perf-guard
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 指定要审计的 ci 运行编号（留空则取最近一次主线成功运行）
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+  actions: read
+  issues: write
+concurrency:
+  group: ci-perf-guard
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          node_version=$(sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p' deploy/install.sh)
+          [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "node=$node_version" >>"$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "${{ github.event.workflow_run.event }}" == push && "${{ github.event.workflow_run.head_branch }}" == main ]]; then
+            echo "is_main=true" >>"$GITHUB_OUTPUT"
+            echo "run_id=${{ github.event.workflow_run.id }}" >>"$GITHUB_OUTPUT"
+            echo "head_sha=${{ github.event.workflow_run.head_sha }}" >>"$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            echo "is_main=false" >>"$GITHUB_OUTPUT"
+            echo "run_id=${{ github.event.workflow_run.id }}" >>"$GITHUB_OUTPUT"
+            echo "head_sha=${{ github.event.workflow_run.head_sha }}" >>"$GITHUB_OUTPUT"
+          else
+            echo "is_main=false" >>"$GITHUB_OUTPUT"
+            echo "run_id=${{ inputs.run_id }}" >>"$GITHUB_OUTPUT"
+            echo "head_sha=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.tool_cache }}/node/${{ steps.meta.outputs.node }}
+          key: node-tool-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.node }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.meta.outputs.node }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/test-durations-live.json
+          key: ci-test-durations-v1-${{ steps.meta.outputs.head_sha }}-${{ github.run_id }}
+          restore-keys: |
+            ci-test-durations-v1-
+      - if: steps.meta.outputs.is_main == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/ci-perf-state.json
+          key: ci-perf-state-v1-${{ github.run_id }}
+          restore-keys: |
+            ci-perf-state-v1-
+      - name: 汇总主线实测耗时并刷新动态分片缓存
+        if: steps.meta.outputs.is_main == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/timings" .ci-cache
+          gh run download "${{ steps.meta.outputs.run_id }}" -p 'ci-timings-*' -D "$RUNNER_TEMP/timings" || true
+          node scripts/ci-perf-audit.mjs --merge-timings \
+            --static scripts/test-durations.json \
+            --live .ci-cache/test-durations-live.json \
+            --dir "$RUNNER_TEMP/timings" \
+            --out .ci-cache/test-durations-live.json \
+            --drift-out "$RUNNER_TEMP/static-drift.json"
+      - if: steps.meta.outputs.is_main == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ci-cache/test-durations-live.json
+          key: ci-test-durations-v1-${{ steps.meta.outputs.head_sha }}-${{ github.run_id }}
+      - if: steps.meta.outputs.is_main == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-durations-live
+          path: .ci-cache/test-durations-live.json
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: 审计构建耗时预算并维护退化追踪
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ steps.meta.outputs.run_id }}
+          CI_PERF_FEISHU_WEBHOOK: ${{ secrets.CI_PERF_FEISHU_WEBHOOK }}
+          CI_PERF_FEISHU_SECRET: ${{ secrets.CI_PERF_FEISHU_SECRET }}
+        run: |
+          node scripts/ci-perf-audit.mjs --audit \
+            --live-file .ci-cache/test-durations-live.json \
+            --drift-file "$RUNNER_TEMP/static-drift.json" \
+            --state-file .ci-cache/ci-perf-state.json
+      - if: steps.meta.outputs.is_main == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ci-cache/ci-perf-state.json
+          key: ci-perf-state-v1-${{ github.run_id }}

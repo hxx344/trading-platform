@@ -4,6 +4,11 @@
 # 工作台的推送端安装，另加从发布文件引导安装的检查。平台自己的推送与接收端的互通在 test/watch.test.ts。
 # shellcheck disable=SC2015
 set -Eeuo pipefail
+scenario=${1:-all}
+if (( $# > 1 )) || [[ ! $scenario =~ ^(all|fresh|upgrade)$ ]]; then
+  printf '用法：%s [all|fresh|upgrade]\n' "$0" >&2; exit 2
+fi
+runs() { [[ $scenario == all || $scenario == "$1" ]]; }
 [[ ${TP_WATCH_DISPOSABLE_CI:-0} == 1 && ${GITHUB_ACTIONS:-false} == true && $(uname -s) == Linux && $EUID == 0 ]] || {
   echo 'Requires TP_WATCH_DISPOSABLE_CI=1 GITHUB_ACTIONS=true on a disposable Linux root runner.' >&2; exit 1;
 }
@@ -78,6 +83,7 @@ free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.
 fails() { local reason=$1 output; shift; if output=$("$@" 2>&1); then echo "Expected failure: $*" >&2; exit 1; fi
   grep -q -- "$reason" <<< "$output" || { printf 'Unexpected failure reason for %s:\n%s\n' "$*" "$output" >&2; exit 1; }; }
 
+if runs fresh; then
 echo '== a rejected first install leaves no service behind'
 touch "$fixture/fail"
 fails '飞书测试消息发送失败' bash "${installer[@]}" --main "127.0.0.1:$port" --webhook "http://127.0.0.1:$port/hook"
@@ -255,7 +261,9 @@ echo '== management command and uninstall'
 bash "${installer[@]}" --uninstall
 [[ ! -e /etc/systemd/system/main-watch.timer && ! -e /opt/main-watch && -f /etc/main-watch/config ]]
 if systemctl is-active --quiet main-watch.timer; then echo 'Timer still active after uninstall' >&2; exit 1; fi
+fi
 
+if runs upgrade; then
 echo '== upgrade the workbench receiver at 7745181 using its own config and units'
 legacy_source="$fixture/workbench"
 legacy_commit=7745181e4a8faf6e9e40e4cbc4e88a43392ae15f
@@ -265,7 +273,7 @@ mkdir "$legacy_source"
 git -c safe.directory="$legacy_repo" -C "$legacy_repo" archive "$legacy_commit" deploy/install-main-watch.sh tools/main-watch/main_watch.py |
   tar -x -C "$legacy_source" --no-same-owner
 chmod -R go-w,a+rX "$legacy_source"
-mv -- /etc/main-watch/config "$fixture/pre-legacy-config"
+if [[ -e /etc/main-watch/config ]]; then mv -- /etc/main-watch/config "$fixture/pre-legacy-config"; fi
 legacy_listen="127.0.0.1:$(free_port)"
 legacy_token=$(printf 'c%.0s' {1..40})
 legacy_secret='fixture-only-signing-value'
@@ -368,4 +376,5 @@ grep -q '跳过部署' "$fixture/upgrade-again.log"
 [[ $(posts) == "$before" && $(sha256sum "$legacy_config") == "$legacy_hash" ]]
 [[ $(systemctl show --property=ActiveEnterTimestampMonotonic --value main-watch-heartbeat.service) == "$receiver_started" ]]
 if grep -Fq -e "$legacy_token" -e "$legacy_secret" "$fixture"/upgrade*.log; then echo 'Upgrade logged a fixture credential' >&2; exit 1; fi
-echo 'main-watch systemd acceptance passed'
+fi
+printf 'main-watch systemd acceptance passed (%s)\n' "$scenario"

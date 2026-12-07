@@ -12,7 +12,7 @@ test('main reuses successful real service steps only for the same repository, an
   const dir = mkdtempDisposableSync(join(tmpdir(), 'tp-ci-plan-'));
   t.after(() => dir.remove());
   const repo = 'owner/platform', sha = 'a'.repeat(40);
-  const cases = ['migration', 'components', 'execution', 'port', 'topology', 'downgrade', 'reconcile'];
+  const cases = ['migration', 'dex-keys', 'components', 'execution', 'port', 'topology', 'downgrade', 'dex-handoff', 'reconcile'];
   const candidate = { id: 97, run_attempt: 2, event: 'workflow_dispatch', status: 'completed', conclusion: 'success', head_sha: sha,
     path: '.github/workflows/ci.yml', repository: { full_name: repo }, head_repository: { full_name: repo } };
   const job = (name: string, runtime = 'ubuntu24/X64/255.4-1ubuntu8.12', commit = sha) => ({ name: `platform-systemd (${name})`, run_id: 97, run_attempt: 2, head_sha: commit,
@@ -119,7 +119,7 @@ test('main reuses successful real service steps only for the same repository, an
   }
   const code = commit({ 'main.js': '1' }), release = commit(), second = commit();
   assert.equal(await reuse(release, code), 'false');
-  assert.match(readFileSync(summary, 'utf8'), new RegExp(`提交 ${code.slice(0, 12)} 的 7 组.*本次提交 ${release.slice(0, 12)} 相对它只改了 package.json 的版本号.*actions/runs/97`));
+  assert.match(readFileSync(summary, 'utf8'), new RegExp(`提交 ${code.slice(0, 12)} 的 9 组.*本次提交 ${release.slice(0, 12)} 相对它只改了 package\\.json 的版本号.*actions/runs/97`));
   assert.equal(await reuse(second, code), 'false');
   // The first candidate has no run and the second cannot be read: run again.
   unreadable = release; assert.equal(await reuse(second, code), 'true'); unreadable = '';

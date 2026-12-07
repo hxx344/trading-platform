@@ -1,0 +1,21 @@
+export const DEFAULT_CANDIDATE: string;
+export const EXECUTOR_FILE: string;
+export const SIGNAL_WATCHLIST: string[];
+export function parseNodePin(installScript: string, label?: string): string;
+export function extractLeaseTtlMs(source: string): number | null;
+export function planSignalRuntime(options?: {
+  cwd?: string;
+  eventName?: string;
+  sha?: string;
+  base?: string;
+  candidate?: string;
+  defaultCandidate?: string;
+  repo?: string;
+  api?: string;
+  token?: string;
+  fetcher?: typeof fetch;
+  ensureCommit?: (base: string) => Promise<void> | void;
+  ensureFullHistory?: () => Promise<void> | void;
+  readReleasePins?: (sha: string) => Promise<string[]>;
+  fetchMainRunVersions?: () => Promise<string[]>;
+}): Promise<{ nodes: string[]; reason: string }>;

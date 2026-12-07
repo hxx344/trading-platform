@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Sourced in a subshell by the disposable systemd downgrade scenario, using its active services and verified packages.
+# Sourced in a subshell by the disposable systemd dex-handoff scenario, using its active services and verified packages.
 # shellcheck disable=SC2154  # Paths, service names and probe functions come from that scenario.
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo 'Run deploy/test-platform-systemd.sh downgrade on the disposable CI runner.' >&2; exit 2; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo 'Run deploy/test-platform-systemd.sh dex-handoff on the disposable CI runner.' >&2; exit 2; fi
 
 before_split="$fixture/v0.89.0"
 download_release "$before_split"

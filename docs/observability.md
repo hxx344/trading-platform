@@ -64,6 +64,6 @@ Linux 顶栏内存使用率采用同次读取的 `/proc/meminfo` 中的 `MemAvai
 
 ## 5 Node 升级验收
 
-CI 从 `deploy/install.sh` 读取固定 Node。中止信号、运行时验收或固定版本有相关变化时，运行 9 项 GC 守卫，再用回环 HTTP 做 2 轮预热和 6 轮测量，每轮 30 秒。默认候选为 `24.22.1`，手动运行 `ci.yml` 可通过 `signal_runtime_candidate` 指定精确版本。运行报告记录提交、源码摘要、Node/undici、成功与中止数、堆增长、事件循环延迟和续租余量。
+CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 决定是否触发验收。中止信号、运行时验收脚本、固定 Node 版本或 `src/legs/executor.ts` 中的 `DEFAULT_LEG_BUDGETS.leaseTtlMs` 发生变化（或该字段无法严格解析为正整数字面量），或在标签、主线、勾选 `install_full`、显式指定 `signal_runtime_candidate` 时，运行 9 项 GC 守卫，再用回环 HTTP 做 2 轮预热和 6 轮测量，每轮 30 秒；普通未合并分支的手动运行若未改动上述内容则跳过。触发时的默认候选为 `24.22.1`，手动运行 `ci.yml` 可通过 `signal_runtime_candidate` 指定精确版本（留空按变更决定）。运行报告记录提交、源码摘要、Node/undici、成功与中止数、堆增长、事件循环延迟和续租余量。
 
 手动补验沿提交的第一父历史查询各版本标签对应的 GitHub Release，跳过未发布、草稿和预发布版本。找到已公开的正式版后，读取该版及本提交安装器的 Node 固定版，并纳入同一 SHA 主线任务已经安排的版本。发布门禁独立核实公开发布记录，逐版本核对 GC、混合负载和报告上传步骤。无法核实发布记录、版本来源或成功步骤时阻止发布。

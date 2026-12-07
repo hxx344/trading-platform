@@ -5,8 +5,8 @@
 # holds the update-helper and control candidates, port starts from a fresh installation of its base release.
 set -Eeuo pipefail
 scenario=${1-all}
-if (( $# > 1 )) || [[ ! $scenario =~ ^(all|migration|components|execution|port|topology|downgrade|reconcile)$ ]]; then
-  printf 'Usage: %s [all|migration|components|execution|port|topology|downgrade|reconcile]\n' "$0" >&2
+if (( $# > 1 )) || [[ ! $scenario =~ ^(all|migration|dex-keys|components|execution|port|topology|downgrade|dex-handoff|reconcile)$ ]]; then
+  printf 'Usage: %s [all|migration|dex-keys|components|execution|port|topology|downgrade|dex-handoff|reconcile]\n' "$0" >&2
   exit 2
 fi
 runs() { [[ $scenario == all || $scenario == "$1" ]]; }
@@ -275,7 +275,7 @@ write_environment() {
   printf '%s\n' 'NODE_USE_ENV_PROXY=1' 'NO_PROXY=127.0.0.1' "COINGECKO_DEMO_API_KEY=$1" 'CI_EXECUTION_ONLY=marker' >"$conf/environment"
 }
 case $scenario in
-  components|execution)
+  dex-keys|components|execution)
     write_imported_config
     build 1
     install_release 1
@@ -294,8 +294,10 @@ case $scenario in
       grep -q '行情状态目录须与其他服务目录隔离' "$fixture/out"
       [[ $(pid "$market") == "$market_pid" ]]
     fi
-    login
-    assert_page v99.1.1
+    if [[ $scenario != dex-keys ]]; then
+      login
+      assert_page v99.1.1
+    fi
     ;;
   port)
     write_imported_config
@@ -304,7 +306,7 @@ case $scenario in
     login
     assert_page v99.1.8
     ;;
-  topology|downgrade|reconcile)
+  topology|downgrade|dex-handoff|reconcile)
     public_port=14720
     write_imported_config
     write_environment changed-market-key
@@ -321,6 +323,9 @@ case $scenario in
       assert_page v0.64.0
       assert_market_absent
       seed_dex_db "$service" "$data"
+    elif [[ $scenario == dex-handoff ]]; then
+      # Provision all four accounts and the DEX state directory before test-dex-handoff.sh installs v0.89.0.
+      install_release 8
     elif [[ $scenario == reconcile ]]; then
       # The old installer must find a live two-process deployment and a session that survives the downgrade.
       bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
@@ -546,7 +551,7 @@ for version in 2 3 4 5; do
 done
 fi
 
-if runs components; then
+if runs dex-keys; then
 echo 'Missing main configuration preserves the installation while explicit DEX account edits reach the running process'
 mv -- "$conf/config.json" "$fixture/saved-main-config"
 kept_release=$(readlink "$app/current"); kept_record=$(readlink "$app/.deployment"); dex_before=$(pid "$dex")
@@ -585,6 +590,9 @@ bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
 mv -- "$fixture/saved-main-config" "$conf/config.json"
 printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_probe "$app/dex"
+fi
+
+if runs components; then
 echo 'Changing public subscriptions and historical/depth readers refreshes only the market generation and its reported identity'
 for reader in monitor/perpetual-feed.ts vendor/perpetual-exchanges.mjs vendor/perpetual-price-reader.mjs vendor/crossex/depth-reader.mjs; do
   printf '\n// simulated public market reader upgrade\n' >>"$source/src/$reader"
@@ -922,10 +930,12 @@ assert_page v99.1.8
 market_probe "$app/market"
 fi
 
-if runs downgrade; then
+if runs dex-handoff; then
   # shellcheck source=deploy/test-dex-handoff.sh
   (source "$root/deploy/test-dex-handoff.sh")
+fi
 
+if runs downgrade; then
   echo 'The installer carries Var Retry-After from a dead market into v0.166.2 before its executor starts'
   legacy_var="$fixture/v0.166.2"
   download_release "$legacy_var"

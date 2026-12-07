@@ -1,23 +1,29 @@
 // Runs the test suite: `pnpm test` runs every file, extra arguments go to `node --test` (before the files).
 // With TEST_SHARD=i/n only shard i of n runs. Files are dealt longest first, each to the shard with the least time so
-// far, by scripts/test-durations.json (milliseconds per file on a CI runner); a file not listed counts as the median.
+// far, by scripts/test-durations.json overlaid with optional TEST_DURATIONS_FILE (live CI cache); a file not listed
+// counts as the median. When TEST_TIMINGS_OUT is set, passed per-file durations are written there for live rebalancing.
 // The n shards together run every file exactly once whatever the durations say; stale durations only unbalance them.
 // `node scripts/test.ts --measure` runs each file on its own, three at a time, and rewrites the durations file; a file
 // that fails keeps its old duration and the command exits 1. The ci workflow's manual run does this on a CI runner.
-import { globSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
+const timingReporterUrl = pathToFileURL(fileURLToPath(new URL('test-timing-reporter.mjs', import.meta.url))).href;
 const patterns = ['test/*.test.ts', 'test/crossex/*.test.mjs', 'web/test/*.test.mjs', 'web/test/crossex/*.test.mjs', 'test/perpetual/*.test.mjs', 'test/ondo/*.test.mjs', 'web/test/perpetual/*.test.mjs'];
 const discovered = patterns.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
 const executorModulesTest = 'test/executor-modules.test.ts';
 
-function testArgs(testFiles: readonly string[], extra: readonly string[] = []): string[] {
+function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string): string[] {
   const args = ['--test', '--test-reporter=dot'];
+  if (timingsOut) {
+    args.push('--test-reporter-destination=stdout', `--test-reporter=${timingReporterUrl}`, `--test-reporter-destination=${timingsOut}`);
+  }
   // Run this file alone without Node 24.15's result pipe, which can fail when service logs share its stdout.
   // It still has its own OS process. See https://github.com/nodejs/node/issues/64061.
   if (!extra.length && testFiles.length === 1 && testFiles[0] === executorModulesTest) args.push('--test-isolation=none');
@@ -40,12 +46,34 @@ export function shardFiles(all: readonly string[], durations: Record<string, num
   return picked.sort();
 }
 
-function readDurations(): Record<string, number> {
+function parseDurationMap(filePath: string, quietMissing = false): Record<string, number> {
+  if (quietMissing && !existsSync(filePath)) return {};
   let parsed: unknown;
-  try { parsed = JSON.parse(readFileSync(durationsFile, 'utf8')); } catch (error) { process.stderr.write(`读不到 ${durationsFile}（${(error as Error).message}），按空表处理\n`); return {}; }
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, number>;
-  process.stderr.write(`${durationsFile} 不是对象，按空表处理\n`);
-  return {};
+  try { parsed = JSON.parse(readFileSync(filePath, 'utf8')); } catch (error) { process.stderr.write(`读不到 ${filePath}（${(error as Error).message}），按空表处理\n`); return {}; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    process.stderr.write(`${filePath} 不是对象，按空表处理\n`);
+    return {};
+  }
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) clean[k] = v;
+  }
+  return clean;
+}
+
+export function mergeDurations(base: Record<string, number>, overlay: Record<string, number>): Record<string, number> {
+  const merged = { ...base };
+  for (const [k, v] of Object.entries(overlay)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) merged[k] = v;
+  }
+  return merged;
+}
+
+export function readDurations(overridePath = process.env.TEST_DURATIONS_FILE): Record<string, number> {
+  const base = parseDurationMap(durationsFile);
+  if (!overridePath) return base;
+  const overlay = parseDurationMap(overridePath, true);
+  return Object.keys(overlay).length ? mergeDurations(base, overlay) : base;
 }
 
 async function measure(): Promise<void> {
@@ -84,14 +112,35 @@ if (import.meta.main) {
       if (!selected.length) process.exit(0);
     }
     const extra = process.argv.slice(2);
+    const timingsOut = !extra.length ? process.env.TEST_TIMINGS_OUT : undefined;
     // Explicit runner options such as --watch and --test-shard apply to the whole selection.
     const groups = extra.length ? [selected] : [selected.filter(file => file !== executorModulesTest), selected.filter(file => file === executorModulesTest)];
     let exitCode = 0;
-    for (const group of groups) {
-      if (!group.length) continue;
-      const run = spawnSync(process.execPath, testArgs(group, extra), { cwd: root, stdio: 'inherit' });
-      if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
-      exitCode ||= run.status ?? 1;
+    const collected: Record<string, number> = {};
+    const tempDir = timingsOut ? mkdtempSync(join(tmpdir(), 'tp-test-timings-')) : undefined;
+    try {
+      for (const [idx, group] of groups.entries()) {
+        if (!group.length) continue;
+        const isIsolatedExecutor = !extra.length && group.length === 1 && group[0] === executorModulesTest;
+        const groupTimings = tempDir && !isIsolatedExecutor ? join(tempDir, `group-${idx}.json`) : undefined;
+        const started = performance.now();
+        const run = spawnSync(process.execPath, testArgs(group, extra, groupTimings), { cwd: root, stdio: 'inherit' });
+        const elapsed = Math.max(1, Math.round(performance.now() - started));
+        if (run.status === null) process.stderr.write(`node --test 未正常结束：${run.error?.message ?? `信号 ${run.signal}`}\n`);
+        exitCode ||= run.status ?? 1;
+        if (isIsolatedExecutor && run.status === 0 && timingsOut) {
+          collected[executorModulesTest] = elapsed;
+        } else if (groupTimings && existsSync(groupTimings)) {
+          Object.assign(collected, parseDurationMap(groupTimings, true));
+        }
+      }
+      if (timingsOut && Object.keys(collected).length) {
+        mkdirSync(dirname(timingsOut), { recursive: true });
+        const sorted = Object.fromEntries(Object.entries(collected).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+        writeFileSync(timingsOut, JSON.stringify(sorted, null, 2) + '\n');
+      }
+    } finally {
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     }
     process.exit(exitCode);
   }

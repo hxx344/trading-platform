@@ -13,7 +13,7 @@
     "build:web": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts --host 127.0.0.1",
     "test": "node scripts/test.ts",
-    "test:web-browser": "node --test --test-concurrency=2 --test-timeout=90000 web/browser/*.test.mjs",
+    "test:web-browser": "node scripts/test-browser.mjs",
     "measure:web-capacity": "node --test --test-timeout=360000 web/browser/capacity.mjs",
     "start": "node src/main.ts",
     "service": "node src/service/main.ts",

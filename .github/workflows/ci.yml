@@ -15,10 +15,10 @@ on:
         type: boolean
         default: false
       signal_runtime_candidate:
-        description: 与安装器固定 Node 对照验收的确切候选版本
+        description: 与安装器固定 Node 对照验收的确切候选版本（留空按变更决定，触发时默认 24.22.1）
         type: string
         required: false
-        default: '24.22.1'
+        default: ''
 permissions:
   contents: read
 # A new push to a PR supersedes its running checks. Each run on main gets its own group, so none is queued or cancelled.
@@ -33,20 +33,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - id: tsc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/tsc
+          key: tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-
       # The same two projects as "check" in package.json (keep them in step), side by side; both report before a failure.
       - name: tsc（两个项目）
         run: |
-          node_modules/.bin/tsc -p tsconfig.json &
+          mkdir -p "$RUNNER_TEMP/tsc"
+          node_modules/.bin/tsc -p tsconfig.json --incremental --tsBuildInfoFile "$RUNNER_TEMP/tsc/server.tsbuildinfo" &
           server=$!
-          node_modules/.bin/tsc -p web/tsconfig.json || { wait "$server" || true; exit 1; }
+          node_modules/.bin/tsc -p web/tsconfig.json --incremental --tsBuildInfoFile "$RUNNER_TEMP/tsc/web.tsbuildinfo" || { wait "$server" || true; exit 1; }
           wait "$server"
-      - name: 原生策略 SQLite 升级与回退
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tsc
+          key: tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-${{ github.sha }}
+      - name: 专项离线核验（原生回退、MEV 恢复、DEX 询价）
         timeout-minutes: 5
-        run: node scripts/test-native-rollback.ts --fetch
-      - name: MEV 离线恢复矩阵
-        run: node --test --test-reporter=spec --test-name-pattern='MEV 恢复矩阵|MEV 目录刷新期间移出代币|实盘中定期核对读到 operator|替换费用按 nonce' test/mev-engine.test.ts
-      - name: DEX 宿主询价并发、超时与换证
-        run: node --test --test-reporter=spec --test-name-pattern='DEX 宿主按场所与并发限额询价' test/varlighter.test.ts
+        run: |
+          out_dir=$(mktemp -d)
+          node scripts/test-native-rollback.ts --fetch >"$out_dir/rollback.log" 2>&1 & p1=$!
+          node --test --test-reporter=spec --test-name-pattern='MEV 恢复矩阵|MEV 目录刷新期间移出代币|实盘中定期核对读到 operator|替换费用按 nonce' test/mev-engine.test.ts >"$out_dir/mev.log" 2>&1 & p2=$!
+          node --test --test-reporter=spec --test-name-pattern='DEX 宿主按场所与并发限额询价' test/varlighter.test.ts >"$out_dir/dex.log" 2>&1 & p3=$!
+          rc=0
+          wait "$p1" || rc=1; echo '::group::原生策略 SQLite 升级与回退'; cat "$out_dir/rollback.log"; echo '::endgroup::'
+          wait "$p2" || rc=1; echo '::group::MEV 离线恢复矩阵'; cat "$out_dir/mev.log"; echo '::endgroup::'
+          wait "$p3" || rc=1; echo '::group::DEX 宿主询价并发、超时与换证'; cat "$out_dir/dex.log"; echo '::endgroup::'
+          rm -rf "$out_dir"
+          exit "$rc"
 
   # Needs no Node, so it skips the setup the other jobs share.
   lint:
@@ -87,8 +106,6 @@ jobs:
       signal_nodes: ${{ steps.runtime.outputs.nodes }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
       - name: 检查安装、单元及进程边界是否变化
         id: affected
         env:
@@ -99,12 +116,11 @@ jobs:
         run: |
           # A manual run on a branch is compared with the commit where the branch left main; one with install_full, on
           # main or on a tag gets no commit and so runs every scenario.
-          depth=(--depth=1)
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             BASE=$(node scripts/ci-systemd.mjs --base) || BASE=
-            depth=() # Keep release history complete for the Node matrix in the next step.
           fi
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags "${depth[@]}" origin "$BASE"; } &&
+          echo "base=$BASE" >>"$GITHUB_OUTPUT"
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"; } &&
               git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/varlighter/signer \
                 src/control src/market src/funding-ranking src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs src/vendor/perpetual-stream.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/vendor/crossex/*-reader.mjs' src/vendor/crossex/terminal-feed.mjs src/vendor/crossex/funding-client.mjs \
@@ -117,41 +133,10 @@ jobs:
       - name: 选择中止信号回归的 Node 版本
         id: runtime
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.affected.outputs.base }}
           CANDIDATE: ${{ inputs.signal_runtime_candidate }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          pin() { sed -nE 's/^NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p'; }
-          current=$(pin <deploy/install.sh)
-          [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          previous=$current
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
-            git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"
-            previous=$(git show "$BASE:deploy/install.sh" | pin)
-            [[ $previous =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          fi
-          if [[ -n "$CANDIDATE" ]]; then
-            [[ $CANDIDATE =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '候选 Node 需为精确版本'; exit 1; }
-          elif [[ $previous == "$current" && -n "$BASE" && ! "$BASE" =~ ^0+$ ]] &&
-              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup/action.yml src/any-signal.mjs \
-                src/legs/executor.ts test/any-signal.test.ts scripts/check-signal-runtime.mjs scripts/release-node-pins.mjs scripts/wait-ci.ts; then
-            echo 'nodes=[]' >>"$GITHUB_OUTPUT"; exit 0
-          fi
-          versions=("$previous" "$current" "${CANDIDATE:-24.22.1}")
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            release_pins=$(node scripts/release-node-pins.mjs "$GITHUB_SHA")
-            while IFS= read -r version; do versions+=("$version"); done <<<"$release_pins"
-            # A tag recheck has no event.before. Include every version that main scheduled on this exact commit.
-            main_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
-            if [[ -n $main_run ]]; then
-              jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$main_run/jobs?filter=all&per_page=100" --jq '.jobs[].name')
-              while IFS= read -r job; do
-                if [[ $job =~ ^signal-runtime\ \(([0-9]+\.[0-9]+\.[0-9]+)\)$ ]]; then versions+=("${BASH_REMATCH[1]}"); fi
-              done <<<"$jobs"
-            fi
-          fi
-          nodes=$(node -e 'console.log(JSON.stringify([...new Set(process.argv.slice(1))].sort()))' "${versions[@]}")
-          echo "nodes=$nodes" >>"$GITHUB_OUTPUT"
+        run: node scripts/ci-signal-plan.mjs
       - name: 核对已有的 Ubuntu 验收
         id: plan
         env:
@@ -213,44 +198,89 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: sudo env PATH="$PATH" TP_PLATFORM_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-platform-systemd.sh "$SCENARIO"
 
-  # scripts/test.ts deals the test files into shards by their CI durations (scripts/test-durations.json).
+  # scripts/test.ts deals the test files into shards by live cached durations (falling back to scripts/test-durations.json).
+  # Regular push concurrency is kept at 20 jobs (check + lint + platform-plan + 2 watch + web-browser + 8 install + 6 test).
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/test-durations-live.json
+          key: ci-test-durations-v1-${{ github.sha }}
+          restore-keys: |
+            ci-test-durations-v1-
       # Some tests start the service, whose config check requires the built page.
       - run: npm run build:web
       - run: npm test
         env:
-          TEST_SHARD: ${{ matrix.shard }}/8
+          TEST_SHARD: ${{ matrix.shard }}/6
+          TEST_DURATIONS_FILE: .ci-cache/test-durations-live.json
+          TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        with:
+          name: ci-timings-test-${{ matrix.shard }}
+          path: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # Headless Chrome acceptance runs in parallel instead of serially inside a unit-test shard.
+  web-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/test-durations-live.json
+          key: ci-test-durations-v1-${{ github.sha }}
+          restore-keys: |
+            ci-test-durations-v1-
+      - run: npm run build:web
       - name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
-        if: matrix.shard == 1
         env:
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
+          TEST_DURATIONS_FILE: .ci-cache/test-durations-live.json
+          TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser.json
         run: |
           export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
           "$CHROME_PATH" --version
           npm run test:web-browser
       - uses: actions/upload-artifact@v4
-        if: matrix.shard == 1 && !cancelled()
+        if: ${{ !cancelled() }}
         with:
           name: web-loading-baseline
           path: ${{ runner.temp }}/web-loading-baseline.json
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        with:
+          name: ci-timings-browser
+          path: ${{ runner.temp }}/timings-browser.json
+          retention-days: 1
+          if-no-files-found: ignore
 
-  # The second server's watchdog (docs/watch.md) installed on a real systemd: units, sandbox, alert round, upgrade, uninstall.
+  # The second server's watchdog (docs/watch.md) installed on a real systemd: fresh install and legacy upgrade run in parallel.
   watch:
+    name: watch (${{ matrix.scenario }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh, upgrade]
     steps:
       - uses: actions/checkout@v4
       - name: 取工作台旧巡检接收端夹具
+        if: matrix.scenario == 'upgrade'
         uses: actions/checkout@v4
         with:
           repository: hxx344/project-aggregation
@@ -269,7 +299,7 @@ jobs:
             sudo chown root:root "$path"
             sudo chmod go-w "$path"
           done
-      - run: sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin TP_WATCH_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-watch-systemd.sh
+      - run: sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin TP_WATCH_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-watch-systemd.sh ${{ matrix.scenario }}
 
   durations:
     if: github.event_name == 'workflow_dispatch' && inputs.measure_durations

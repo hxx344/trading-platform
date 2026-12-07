@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 
-const scenarios = ['migration', 'components', 'execution', 'port', 'topology', 'downgrade', 'reconcile'];
+const scenarios = ['migration', 'dex-keys', 'components', 'execution', 'port', 'topology', 'downgrade', 'dex-handoff', 'reconcile'];
 const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_SHA: sha, GITHUB_TOKEN: token } = process.env;
 // A hosted Ubuntu pool serves several VM image builds in one matrix, and those builds carry different Ubuntu patch
 // revisions of the systemd package (255.4-1ubuntu8.18 next to 8.19), so a fresh run mixes them too. Compare the

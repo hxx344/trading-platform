@@ -5,9 +5,9 @@
 # the watchdog heartbeat's switches, and a deterministic package. The systemd start, health check and rollback run separately in test-platform-systemd.sh.
 # An optional part (1 to 8) runs only that group after the shared setup and first install, so CI can run the groups in
 # parallel: 1 packaging and arming the page helpers; 2 importing pairs and accounts from the workbench and its failure
-# paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade and key file
-# takeover; 6 repair, DEX account rollback, login password and listen address; 7 importing the monitor, the asset
-# ledger and Ondo; 8 MEV. With no argument all of them run in file order.
+# paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade, key file
+# takeover, repair and DEX account rollback; 6 login password, read-token revocation and listen address; 7 importing
+# the monitor, the asset ledger and Ondo; 8 MEV. With no argument all of them run in file order.
 set -euo pipefail
 part=${1:-all}
 [[ $part =~ ^(all|[1-8])$ ]] || { printf '用法：%s [1-8]\n' "$0" >&2; exit 2; }
@@ -31,11 +31,25 @@ fast_gzip() {
 }
 # A step that a part run alone needs from an earlier part: its failure ends the run with the installer's output.
 prepare() { run "$@" || { printf '前置步骤失败：%s\n' "$*"; cat "$tmp/out"; exit 1; }; }
-# The venue account of the DEX checks in parts 4 and 6.
+# The venue account of the DEX checks in parts 4 and 5.
 dex_account=7654321
 dex_address=0x00000000000000000000000000000000000E0E0E
+copy_source_tree() {
+  local dest=$1
+  mkdir -p "$dest/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$dest/deploy/main-watch/"
+  cp -R "$root/src" "$root/package.json" "$root/README.md" "$dest/"
+  mkdir -p "$dest/web" && cp -R "$root/web/dist" "$dest/web/"
+  mkdir -p "$dest/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$dest/scripts/"
+  cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
+}
 
-bash "$root/deploy/package.sh" "$tmp/a" >/dev/null
+if part_is 1; then
+  bash "$root/deploy/package.sh" "$tmp/a" >/dev/null
+else
+  copy_source_tree "$tmp/src-a"
+  fast_gzip "$tmp/src-a"
+  bash "$tmp/src-a/deploy/package.sh" "$tmp/a" >/dev/null
+fi
 if part_is 1; then
 bash "$root/deploy/package.sh" "$tmp/a2" >/dev/null
 check '同一源码打出的包校验和相同' 'cmp -s "$tmp/a/SHA256SUMS" "$tmp/a2/SHA256SUMS"'
@@ -60,25 +74,19 @@ fi
 
 if part_is 1 || part_is 5 || part_is 6; then
 # A second package with different contents, for the upgrade; part 1 derives the release without the update helper from it.
-mkdir -p "$tmp/src-b/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-b/deploy/main-watch/"
-cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-b/"
-mkdir -p "$tmp/src-b/web" && cp -R "$root/web/dist" "$tmp/src-b/web/"
-mkdir -p "$tmp/src-b/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-b/scripts/"
-cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-b/deploy/"
+copy_source_tree "$tmp/src-b"
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
 node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version="9999.0.2"; fs.writeFileSync(file,JSON.stringify(pkg));' "$tmp/src-b/package.json"
 fast_gzip "$tmp/src-b"
 bash "$tmp/src-b/deploy/package.sh" "$tmp/b" >/dev/null
 fi
-# A program whose config check always fails, used by every part: the files a run changes are put back, the old release stays current.
-mkdir -p "$tmp/src-c/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-c/deploy/main-watch/"
-cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-c/"
-mkdir -p "$tmp/src-c/web" && cp -R "$root/web/dist" "$tmp/src-c/web/"
-mkdir -p "$tmp/src-c/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-c/scripts/"
-cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-c/deploy/"
+if part_is 2 || part_is 3 || part_is 6 || part_is 8; then
+# A program whose config check always fails: the files a run changes are put back, the old release stays current.
+copy_source_tree "$tmp/src-c"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { throw new Error('测试：配置检查失败');|" "$tmp/src-c/src/service/main.ts"
 fast_gzip "$tmp/src-c"
 bash "$tmp/src-c/deploy/package.sh" "$tmp/c" >/dev/null
+fi
 
 run --package "$tmp/a" && status=0 || status=$?
 check '首次安装成功' '[[ $status -eq 0 ]]'
@@ -630,7 +638,7 @@ run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
 fi
 
-if part_is 6; then
+if part_is 5; then
 # Run alone, this part makes the venue account file that part 4 saves for the rollback faults below.
 if [[ ! -f "$tmp/keys.set" ]]; then
   printf '%s\n\n%s\n' "$dex_account" "$dex_address" | prepare --package "$tmp/a" --set-dex-keys --dex-keys-stdin
@@ -722,7 +730,9 @@ fresh="$tmp/fresh-dex"; mkdir "$fresh"
 printf '3456789\n\n\n' | TP_APP_DIR="$fresh/opt" TP_CONF_DIR="$fresh/etc" TP_DEX_CONF_DIR="$fresh/dex" TP_DATA_DIR="$fresh/data" \
   TP_UNIT_FILE="$fresh/unit.service" TP_IMPORT_DIR="$fresh/import" TP_UPDATE_DIR="$fresh/update" run --package "$tmp/a" --set-dex-keys --dex-keys-stdin && status=0 || status=$?
 check '全新程序目录可首次安装并同时设置 DEX 账户' '[[ $status -eq 0 && -L "$fresh/opt/current" && -f "$fresh/etc/config.json" && -f "$fresh/etc/secrets.json" && -s "$fresh/dex/keys.env" ]]'
+fi
 
+if part_is 6; then
 # Login password: one line on stdin outside a terminal; only the digest lands, private, and older page sessions go.
 printf 'test-password-123\n' | run --set-password && status=0 || status=$?
 check '非终端没有 --password-stdin 时不读密码' '[[ $status -ne 0 && ! -e "$TP_CONF_DIR/login-password" ]] && grep -q "加 --password-stdin" "$tmp/out"'

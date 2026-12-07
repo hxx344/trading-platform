@@ -583,6 +583,8 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
   const ctx = accountSetup({ storedVersion: () => stored }), account = ctx.create();
   const settle = () => new Promise(resolve => setTimeout(resolve, 20));
   try {
+    // 服务启动时总会先同步一次账户（此后才允许写回文件）。
+    account.syncTradingAccount();
     stored = 6;
     await account.update({ address: ACCOUNT, privateKey: PRIVATE_KEY });
     assert.equal(account.credentials()!.credentialVersion, 7, '新版本在执行器已登记的版本之上');

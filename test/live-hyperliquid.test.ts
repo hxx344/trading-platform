@@ -600,6 +600,15 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
     assert.equal(account.credentials()!.credentialVersion, 8);
     await settle();
     assert.deepEqual(ctx.targets.at(-1), { action: 'register', address: ACCOUNT, credentialVersion: 8 });
+    // 抬升后的版本已写回文件：仍是 600，没有留下临时文件。
+    const onDisk = () => (JSON.parse(readFileSync(ctx.file, 'utf8')) as Row).credentialVersion;
+    assert.deepEqual([onDisk(), statSync(ctx.file).mode & 0o777, readdirSync(ctx.dir)], [8, 0o600, [HYPERLIQUID_ACCOUNT_FILE]]);
+    // 同一份内容、更低的版本号（旧备份覆盖）：内存不降，文件同样写回，不重新登记。
+    const registrations = ctx.targets.length;
+    writeFileSync(ctx.file, original, { mode: 0o600 });
+    assert.equal(account.credentials()!.credentialVersion, 8);
+    await settle();
+    assert.deepEqual([onDisk(), statSync(ctx.file).mode & 0o777, ctx.targets.length, account.view().error], [8, 0o600, registrations, '']);
 
     // 权限过宽。
     chmodSync(ctx.file, 0o640);
@@ -621,6 +630,7 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
     writeFileSync(ctx.file, JSON.stringify({ ...saved, address: SUB, master: ACCOUNT, privateKey: OTHER_KEY, agent: OTHER_AGENT, credentialVersion: 1 }), { mode: 0o600 });
     const adopted = account.credentials()!;
     assert.deepEqual([adopted.address, adopted.master, adopted.credentialVersion >= 9], [SUB, ACCOUNT, true]);
+    assert.deepEqual([onDisk(), readdirSync(ctx.dir)], [adopted.credentialVersion, [HYPERLIQUID_ACCOUNT_FILE]]);
 
     // 重启后读到手工放进来的低版本文件：仍在执行器登记的版本之上。
     stored = 40;
@@ -646,6 +656,20 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
     busy.syncTradingAccount();
     assert.equal(busy.credentials()!.credentialVersion, 41);
     busy.stop();
+    // 写回失败（目录不可写）：页面视图提示，内存版本照常可用；恢复后自动写回。
+    stored = 50;
+    chmodSync(ctx.dir, 0o500);
+    const stuck = ctx.create();
+    try {
+      stuck.syncTradingAccount();
+      assert.equal(stuck.credentials()!.credentialVersion, 51);
+      assert.match(stuck.view().error, /尚未写回文件/);
+      assert.equal(onDisk(), 41);
+      chmodSync(ctx.dir, 0o700);
+      ctx.state.clock += 6_000;
+      assert.equal(stuck.view().error, '');
+      assert.equal(onDisk(), 51);
+    } finally { chmodSync(ctx.dir, 0o700); stuck.stop(); }
   } finally { account.stop(); ctx.cleanup(); }
 });
 

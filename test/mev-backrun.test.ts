@@ -336,6 +336,51 @@ test('L213/L220 保守分类：HTTP 400 JSON/纯文本返回 already known 与 n
     assert.equal(builderDet.allDeterministicRejected, true);
     assert.equal(builderDet.results[0]?.disposition, 'rejected');
   }
+
+  // 4xx 响应流中途异常中断必须按传输异常保守判 unknown（L213/L220）
+  const brokenStream = () => new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('invalid'));
+      controller.error(new Error('stream reset mid-body'));
+    },
+  });
+  const mevShareBroken = await submitMevShareBackrunBundle({
+    relayUrl: 'https://relay.flashbots.net',
+    identityPrivateKey: ID_KEY,
+    targetTxHash: targetHash,
+    backrunRawTx: RAW_TX_A,
+    backrunTxHash,
+    targetBlockNumber: 22_000_010,
+    fetchImpl: async () => new Response(brokenStream(), { status: 400 }),
+  });
+  assert.equal(mevShareBroken.ok, false);
+  assert.equal(mevShareBroken.disposition, 'unknown', 'MEV-Share 4xx 流中断必须保守判 unknown');
+
+  const builderBroken = await submitEthBundle({
+    builderEndpoints: ['https://relay.flashbots.net'],
+    txs: [RAW_TX_A],
+    txHash: backrunTxHash,
+    targetBlockNumber: 22_000_010,
+    identityPrivateKey: ID_KEY,
+    fetchImpl: async () => new Response(brokenStream(), { status: 400 }),
+  });
+  assert.equal(builderBroken.ok, false);
+  assert.equal(builderBroken.outcome, 'unknown', 'Builder 4xx 流中断必须保守判 unknown');
+  assert.equal(builderBroken.allDeterministicRejected, false);
+
+  // 超过 16KB 的 4xx 错误正文按 16KB 上限截断且不崩溃，保留头部关键错因识别
+  const hugeBody = 'already known: ' + 'x'.repeat(32 * 1024);
+  const mevShareHuge = await submitMevShareBackrunBundle({
+    relayUrl: 'https://relay.flashbots.net',
+    identityPrivateKey: ID_KEY,
+    targetTxHash: targetHash,
+    backrunRawTx: RAW_TX_A,
+    backrunTxHash,
+    targetBlockNumber: 22_000_010,
+    fetchImpl: async () => new Response(hugeBody, { status: 400, headers: { 'content-type': 'text/plain' } }),
+  });
+  assert.equal(mevShareHuge.ok, false);
+  assert.equal(mevShareHuge.disposition, 'unknown', '超 16KB 4xx 正文仍应识别头部 already known 判 unknown');
 });
 
 test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时绝不广播或落库', async t => {

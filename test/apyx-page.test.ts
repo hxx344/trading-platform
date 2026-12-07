@@ -382,19 +382,19 @@ test('Vault 前端表单：Setup 校验、profile.json 安全解析、静态 Gua
 
   // 1) Wallet setup 校验（强制 expectedOwner、expectedCodeHash、domainName、domainVersion）
   const baseSetupDraft = {
-    mode: 'vault' as const,
     vaultAddress: vaultAddr,
     operatorPrivateKey: dummyPk,
     expectedCodeHash: codeHash,
     domainName,
     domainVersion,
     expectedOwner: ownerAddr,
-    privateKey: '',
     rpcUrl: 'https://eth.example.com',
   };
   const okVaultSetup = validateWalletSetupDraft(baseSetupDraft);
   assert.equal(okVaultSetup.ok, true);
-  if (okVaultSetup.ok && okVaultSetup.payload.mode === 'vault') {
+  if (okVaultSetup.ok) {
+    assert.equal(okVaultSetup.payload.mode, 'vault');
+    assert.equal('privateKey' in okVaultSetup.payload, false);
     assert.equal(okVaultSetup.payload.operatorPrivateKey, `0x${dummyPk}`);
     assert.equal(okVaultSetup.payload.expectedOwner, ownerAddr);
     assert.equal(okVaultSetup.payload.expectedCodeHash, codeHash);
@@ -408,9 +408,7 @@ test('Vault 前端表单：Setup 校验、profile.json 安全解析、静态 Gua
   assert.equal(validateWalletSetupDraft({ ...baseSetupDraft, domainVersion: '' }).ok, false);
   assert.equal(validateWalletSetupDraft({ ...baseSetupDraft, vaultAddress: ZERO_ETH_ADDRESS }).ok, false);
   assert.equal(validateWalletSetupDraft({ ...baseSetupDraft, expectedOwner: vaultAddr }).ok, false);
-  assert.equal(validateWalletSetupDraft({
-    ...baseSetupDraft, mode: 'eoa', privateKey: 'bad',
-  }).ok, false);
+  assert.equal(validateWalletSetupDraft({ ...baseSetupDraft, operatorPrivateKey: 'bad' }).ok, false);
 
   // 1b) profile.json 解析与安全拦截（体积/深度/敏感键/非空代码指纹）
   const baseProfile = {

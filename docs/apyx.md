@@ -502,3 +502,30 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - **旧金库退场、审查与回滚基线**：
   - **旧 `ApyxFlashLoopVault` 退场**：升级前先停机并结清旧金库 Morpho 仓位与 Binance `STRCUSDT` 对冲单，再通过私有仓 `hxx344/vault-contracts` 离线部署新的 `MorphoLoopVault` 并导入 `profile.json`；
   - **软件回滚基线**：**`v0.201.1`**（`3f45dc7b`，`sudo bash install.sh --version v0.201.1`）。两套 SQLite 库均未升版；若回退，先停止双引擎实盘并归档新 5 元组 `apyx-flash-loop-wallet.json`（保留旧版备份或空钱包重启）。完整 R3 审查与跨仓 `@ethereumjs/vm` 真实合约对拍记录见 [2026-12-07-apyx-auto-resume-and-flash-loop-privacy.md](reviews/2026-12-07-apyx-auto-resume-and-flash-loop-privacy.md)。
+
+## 10 页面精简与停用传统 EOA 热钱包接入（v0.204.0，R3，回滚版本 v0.203.1）
+
+**用户可见变化**
+
+- 行情监控页签的四张指标卡改为各显示一个数：`apxUSD 市场价`（下方给出比理论值、比官方 CR 的折溢价）、`理论值（实时理论 CR）`（下方给出官方 CR、更新时间与折算比例）、`apyUSD 金库折价`、`Morpho 闪电贷上限`。原来的 `0.96752 / 0.9350` 双数字写法不再使用。市场价取 `curves.apxUsdc.spotMidPrice`，与后端计算各比率用的 `apxSpotMid` 是同一个值。
+- 页头去掉长副标题。数据源胶囊只在不正常时出现，全部正常时合并为「数据源正常」；执行与循环贷状态照常显示，「Vault 冷热分权」胶囊去掉，金库锁定时仍显示「Vault 已锁定」。
+- 「供给与预言机」「全部比率」两张卡收进默认折叠的「更多指标」，Curve、Morpho、STRC 三张卡的标题与胶囊缩短。
+- 其余页签（CoW 执行与对冲、热钱包与授权、成交记录、apyUSD 循环贷、飞书监控面板、走势图、两个 Owner 操作台）缩短标题与说明文字，去掉前端文字里的内部经验编号与重复说明。危险操作警告的后果、二次确认对话框、取值范围与错误信息不变。后端返回的文本没有改，其中仍可能带 `L205` 等编号（如循环贷的持仓冲突提示）。
+- 随文字一起去掉的显示项：行情监控页头的 STRC 行情来源名称（改为只在不正常时显示「STRC 异常 / 未接入」）、Morpho 卡的「0% 闪电贷池」「apyUSD」胶囊、STRC 卡的「标记价」「vs Chainlink STRC」胶囊；循环贷页签的「Vault 兑换率」「Builder 主机」；成交记录对冲明细里的订单类型；已有 EOA 钱包卡片的「最新区块 / Nonce」。飞书监控未开启时页头仍显示灰色「飞书监控未开启」。循环贷 Owner 操作台的代码指纹与 Flashbots ID 保留。
+- 首屏「apxUSD 市场价」卡右上角的区间徽标仍按「市场价 ÷ 官方 CR」划分，小字里注明。
+- 「热钱包与授权」不再提供「传统 EOA 热钱包」接入页签，未配置时只有绑定通用金库。
+
+**停用 EOA 接入的影响面**
+
+- 页面：`web/src/ApyxWalletTab.tsx` 去掉接入方式切换、EOA 私钥表单与新增授权；`web/src/apyx-exec-form.ts` 的 `validateWalletSetupDraft` 只产出 `mode: 'vault'`。
+- 接口：`POST /api/apyx/exec/wallet/setup` 在 `src/apyx/http.ts` 拒绝 `mode` 不是 `vault` 的请求（含不带 `mode` 的旧写法），返回 400 `eoa_setup_removed`，不进入引擎、不改动已有钱包文件。
+- 不变：引擎、钱包文件格式、执行库、签名与撤单路径都没有改。磁盘上已有的 EOA 钱包文件照常加载并继续按原逻辑运行；页面对它只保留余额与授权展示、撤销 USDC / apxUSD 授权、更换 RPC 和移除热钱包，并提示改绑金库。观察单与历史记录里的 `EOA` 标签照常显示。
+- 失败与回滚：页面或接口出问题时回退到 v0.203.1（`sudo bash install.sh --version v0.203.1`），无数据或配置迁移，回退后 EOA 接入入口恢复。
+- 本次不做：从引擎、钱包文件与执行库里彻底删除 EOA 路径。那会让已部署的 EOA 钱包文件在升级后被拒绝，需要单独的升级前置步骤与回退规则，另行登记。引擎的 `parseApyxWalletSetup` 在不带 `mode` 时仍按 EOA 解析，目前只有测试直接调用引擎时能走到；彻底删除时一并去掉。已有 EOA 钱包时，`POST /api/apyx/exec/wallet/approve` 仍接受非零额度（页面只发撤销），也留到那时一并收紧。
+
+**验证**
+
+- `test/apyx-page.test.ts` 覆盖表单只产出金库载荷。`test/apyx-exec.test.ts` 新增一条用例：未绑定钱包时，`mode: 'eoa'`、不带 `mode`、`mode: 'VAULT'`、`mode` 为数组、请求体为数组 / `null` / 字符串都返回 400 `eoa_setup_removed`，钱包保持未配置且不写钱包文件；金库载荷混带 `privateKey` 返回 400 `unknown_field`；正常金库载荷经 HTTP 绑定成功，Operator 取自 `operatorPrivateKey`。另在已绑定金库的用例里断言被拒绝的 EOA 请求不改动金库。
+- 已运行：`pnpm check` 通过；`node --test` 跑 12 个 `test/apyx-*.test.ts`，186 项全部通过；`pnpm build:web` 通过；`web/browser/loading.test.mjs` 通过（在审查修复之前跑的）。审查记录见 [reviews/2026-12-07-apyx-simplify-eoa.md](reviews/2026-12-07-apyx-simplify-eoa.md)。
+- 替身后端 `scripts/dev-apyx.ts`（已配置与 `--unconfigured`）上用 Chrome 在 1280 与 390 宽度看过五个页签：无整页横向溢出，控制台只有替身缺失接口的 404（改动前同样存在）。
+- 未运行：全量 `pnpm test`（只跑了 Apyx 相关测试，其余由 CI 覆盖）；已有 EOA 钱包文件的页面状态（替身没有这个场景，只过了类型检查）；真实主网与真实账户。

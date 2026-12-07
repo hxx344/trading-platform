@@ -487,32 +487,26 @@ export function format1e8(raw: string | null | undefined, digits = 4): string {
   return formatRawToken(raw, 8, digits);
 }
 
-export type WalletSetupMode = 'vault' | 'eoa';
-
 export interface WalletSetupDraft {
-  mode: WalletSetupMode;
   vaultAddress: string;
   expectedCodeHash: string;
   domainName: string;
   domainVersion: string;
   operatorPrivateKey: string;
   expectedOwner: string;
-  privateKey: string;
   rpcUrl: string;
 }
 
-export type WalletSetupPayload =
-  | {
-    mode: 'vault';
-    vaultAddress: string;
-    expectedCodeHash: string;
-    domainName: string;
-    domainVersion: string;
-    operatorPrivateKey: string;
-    expectedOwner: string;
-    rpcUrl?: string;
-  }
-  | { mode: 'eoa'; privateKey: string; rpcUrl?: string };
+export interface WalletSetupPayload {
+  mode: 'vault';
+  vaultAddress: string;
+  expectedCodeHash: string;
+  domainName: string;
+  domainVersion: string;
+  operatorPrivateKey: string;
+  expectedOwner: string;
+  rpcUrl?: string;
+}
 
 export function validateWalletSetupDraft(
   draft: WalletSetupDraft,
@@ -523,21 +517,6 @@ export function validateWalletSetupDraft(
       return { ok: false, error: '以太坊主网 RPC 须为 http(s):// 地址，且不能含内联账号密码' };
     }
   }
-  if (draft.mode === 'eoa') {
-    const pk = draft.privateKey.trim();
-    if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(pk)) {
-      return { ok: false, error: '请输入有效的 64 位十六进制以太坊热钱包私钥（可带 0x）' };
-    }
-    return {
-      ok: true,
-      payload: {
-        mode: 'eoa',
-        privateKey: pk.startsWith('0x') || pk.startsWith('0X') ? `0x${pk.slice(2)}` : `0x${pk}`,
-        ...(rpc ? { rpcUrl: rpc } : {}),
-      },
-    };
-  }
-
   const vaultAddress = draft.vaultAddress.trim();
   if (!isNonZeroEthAddress(vaultAddress)) {
     return { ok: false, error: 'Vault 合约地址须为有效的非零以太坊地址' };
@@ -958,8 +937,6 @@ export function shortHex(hex: string | null | undefined, head = 8, tail = 6): st
 export function startModeLabel(mode: ApyxExecMode): string {
   return mode === 'live' ? '实盘模式' : '观察模式';
 }
-
-export type VaultEntryTab = 'bind' | 'eoa';
 
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 

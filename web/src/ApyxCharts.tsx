@@ -101,9 +101,9 @@ export function ApyxCharts({
     if (tab === 'prices') {
       return <div className="apyx-tip">
         <div className="apyx-tip-time">{fmtDateTime(r.time)}</div>
-        <div className="apyx-tip-row"><span className="apyx-dot warn" /><span>链上 Capped CR</span><strong>{fmtRatio(r.oracleCr)}</strong></div>
+        <div className="apyx-tip-row"><span className="apyx-dot warn" /><span>官方 CR</span><strong>{fmtRatio(r.oracleCr)}</strong></div>
         <div className="apyx-tip-row"><span className="apyx-dot accent" /><span>apxUSD 现货</span><strong>{fmtUsdPrice(r.apxUsd)}</strong></div>
-        <div className="apyx-tip-row"><span className="apyx-dot muted" /><span>STRC / 100 对照</span><strong>{fmtUsdPrice(r.strc100)}</strong></div>
+        <div className="apyx-tip-row"><span className="apyx-dot muted" /><span>STRC ÷ 100</span><strong>{fmtUsdPrice(r.strc100)}</strong></div>
       </div>;
     }
     return <div className="apyx-tip">
@@ -151,24 +151,24 @@ export function ApyxCharts({
         <span><i className="apyx-swatch accent" />apxUSD / CR</span>
         <span><i className="apyx-swatch ok" />apyUSD / 金库净值</span>
         <span><i className="apyx-swatch purple dashed" />apyUSD / 官方净值</span>
-        <span className="apyx-legend-ref">参考线：1.00 · 0.9865 中位 · 0.94 关注 · 0.92 极端</span>
+        <span className="apyx-legend-ref">参考线 1.00、0.9865（中位）、0.94（关注）、0.92（极端）</span>
       </div> : tab === 'prices' ? <div className="apyx-legend-items">
-        <span><i className="apyx-swatch warn" />链上 Capped CR（阶梯）</span>
+        <span><i className="apyx-swatch warn" />官方 CR（链上）</span>
         <span><i className="apyx-swatch accent" />apxUSD 现货</span>
-        <span><i className="apyx-swatch muted dashed" />STRC / 100（对照）</span>
+        <span><i className="apyx-swatch muted dashed" />STRC ÷ 100</span>
       </div> : <div className="apyx-legend-items">
         <span><i className="apyx-swatch accent" />apyUSD/USDC 利用率</span>
         <span><i className="apyx-swatch info" />apyUSD/apxUSD 利用率</span>
         <span><i className="apyx-swatch warn dashed" />USDC 借款年化</span>
         <span><i className="apyx-swatch ok dashed" />apxUSD 借款年化</span>
-        <span className="apyx-legend-ref">红虚线：90% 高利用率警戒</span>
+        <span className="apyx-legend-ref">红线：利用率 90%</span>
       </div>}
       {history ? <span className="apyx-storage-meta">
         预言机 {history.storage.oracleRounds} 轮（{backfillLabel(history.storage.backfillState)}）· 采样 {history.storage.sampleCount} 条
       </span> : null}
     </div>
 
-    {error ? <p className="panel-note err">历史数据拉取失败：{error}</p> : null}
+    {error ? <p className="panel-note err">历史数据读取失败：{error}</p> : null}
 
     <div className="apyx-chart-box">
       {!history && loading ? (
@@ -193,8 +193,8 @@ export function ApyxCharts({
       ) : (
         <TableEmpty>
           {tab === 'prices'
-            ? '尚无链上预言机轮次或采样数据，首次采集完成后会自动填充。'
-            : '当前窗口尚无 5 分钟采样点（服务运行后会持续累积；可先切换「CR 与价格」查看链上历史回填曲线）。'}
+            ? '暂无数据，首次采集后自动显示。'
+            : '这个时间段还没有采样，可先看「CR 与价格」。'}
         </TableEmpty>
       )}
     </div>

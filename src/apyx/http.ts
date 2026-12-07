@@ -308,7 +308,12 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
 
       // ---- 专用热钱包与有界授权 ----
       execRoute('POST', `${EXEC_BASE}/wallet/setup`, async (exec, request) => {
-        return ok(await exec.setupWallet(await request.readJson()));
+        const body: unknown = await request.readJson();
+        // EOA 接入已停用：只接受金库绑定，磁盘上已有的 EOA 配置仍照常加载，供撤销授权与移除。
+        if (!body || typeof body !== 'object' || (body as { mode?: unknown }).mode !== 'vault') {
+          throw new ContractError(400, 'eoa_setup_removed', '传统 EOA 热钱包接入已停用，请绑定通用金库');
+        }
+        return ok(await exec.setupWallet(body));
       }, 25_000),
       execRoute('POST', `${EXEC_BASE}/wallet/rpc`, async (exec, request) => {
         return ok(await exec.updateWalletRpc(await request.readJson()));

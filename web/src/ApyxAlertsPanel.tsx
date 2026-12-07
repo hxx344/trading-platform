@@ -88,7 +88,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
       setEditor({ baseRevision: updated.revision, baseConfig: updated.config, draft: apyxAlertConfigToDraft(updated.config) });
       setNotice({
         tone: 'info',
-        text: updated.config.enabled ? '飞书监控设置已保存并启用（维持 30 秒高频轮询）。' : '飞书监控设置已保存（当前为关闭状态）。',
+        text: updated.config.enabled ? '已保存并启用（每 30 秒检查一次）。' : '已保存（未启用）。',
       });
       onSaved();
     } catch (error) {
@@ -110,7 +110,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
       alerts.commit(latest);
       setEditor({ baseRevision: latest.revision, baseConfig: latest.config, draft: apyxAlertConfigToDraft(latest.config) });
       setStaleConflict(false);
-      setNotice({ tone: 'info', text: '已载入服务端最新飞书监控设置。' });
+      setNotice({ tone: 'info', text: '已载入最新设置。' });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onExpired();
       setNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
@@ -128,7 +128,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
         body: {},
         timeoutMs: APYX_ALERTS_WRITE_TIMEOUT_MS,
       });
-      setNotice({ tone: 'info', text: `已通过「${reply.robot}」发送测试飞书消息（${fmtDateTime(reply.sentAt)}）。` });
+      setNotice({ tone: 'info', text: `已发送测试消息到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onExpired();
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
@@ -149,13 +149,13 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
       <ChevronDown size={15} aria-hidden="true" />
       <div className="apyx-alerts-title">
         <span>飞书行情与砸盘监控</span>
-        <small>apxUSD 大额砸盘 · 偏离实时 CR · 官方 CR 脱锚/骤降 · 金库折价 · 池子失衡 · Morpho 利用率</small>
+        <small>大额砸盘、CR 偏离等异常时推送飞书</small>
       </div>
       <div className="apyx-pill-row apyx-alerts-summary-right">
         <span className={`apyx-pill ${effectiveEnabled ? (effectiveSwapOk ? 'ok' : 'warn') : 'muted'}`}>
           {effectiveEnabled
             ? (effectiveSwapOk ? `已开启${activeCount > 0 ? ` · ${activeCount} 项` : ''}` : '已开启 · 砸盘扫描异常')
-            : '未开启（点击配置）'}
+            : '未开启'}
         </span>
       </div>
     </summary>
@@ -163,15 +163,15 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
     <div className="apyx-details-body">
       {alerts.error ? <p className="apyx-num-err" role="status">读取飞书监控设置失败：{alerts.error.message}</p> : null}
       {data && !data.storageAvailable ? (
-        <p className="apyx-num-err">{data.storageError ?? 'apyx.sqlite 不可用，暂不能保存飞书监控设置。'}</p>
+        <p className="apyx-num-err">{data.storageError ?? '数据库不可用，暂时无法保存设置。'}</p>
       ) : null}
       {data && !data.robotAvailable ? (
         <p className="apyx-ref-foot">
-          当前服务未配置飞书机器人（<code>secrets.json</code> 中无 <code>feishuMonitor</code> 或 <code>feishu</code>）；开启后触发记录仅写入下方历史与日志。
+          未配置飞书机器人（<code>secrets.json</code> 缺 <code>feishuMonitor</code> 或 <code>feishu</code>），告警只记录、不推送。
         </p>
       ) : null}
       {remoteChanged && dirty ? (
-        <p className="apyx-num-err" role="status">远端飞书监控设置已被其他页面更新，继续保存将被拒绝，请先载入最新设置。</p>
+        <p className="apyx-num-err" role="status">设置已在别处更新，请先载入最新设置再保存。</p>
       ) : null}
 
       {data && draft ? <>
@@ -183,7 +183,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               checked={draft.enabled}
               onChange={e => setDraft({ ...draft, enabled: e.target.checked })}
             />
-            <span>启用 Apyx 飞书监控{data.robotName ? `（推送至：${data.robotName}）` : ''}</span>
+            <span>启用飞书监控{data.robotName ? `（推送到 ${data.robotName}）` : ''}</span>
           </label>
           <label className="apyx-check">
             <input
@@ -192,7 +192,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               checked={draft.sourceStaleEnabled}
               onChange={e => setDraft({ ...draft, sourceStaleEnabled: e.target.checked })}
             />
-            <span>ETH RPC 连续异常 ≥ 5 分钟告警</span>
+            <span>RPC 异常超过 5 分钟时告警</span>
           </label>
           <label className="apyx-check">
             <input
@@ -201,7 +201,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               checked={draft.notifyRecovery}
               onChange={e => setDraft({ ...draft, notifyRecovery: e.target.checked })}
             />
-            <span>偏离/异常回归后发送恢复通知</span>
+            <span>恢复正常后发通知</span>
           </label>
         </div>
 
@@ -216,14 +216,14 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             <span className="apyx-pill muted">
               近 5 分钟卖出 {fmtCompactAmount(data.swapScan.window5mSoldApxUsd)} apxUSD（{data.swapScan.window5mTxCount} 笔）
             </span>
-            {data.swapScan.truncated ? <span className="apyx-pill warn">断档已截断至最近 120 块</span> : null}
+            {data.swapScan.truncated ? <span className="apyx-pill warn">中断过久，只补扫最近 120 块</span> : null}
             {data.swapScan.error ? <span className="apyx-num-err">{data.swapScan.error}</span> : null}
           </div>
         ) : null}
 
         <div className="apyx-form-grid">
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-dump-tx">单笔大额砸盘 ≥（apxUSD，留空关闭）</label>
+            <label htmlFor="apyx-alert-dump-tx">单笔砸盘 ≥ apxUSD（留空关闭）</label>
             <input
               id="apyx-alert-dump-tx"
               type="text"
@@ -235,7 +235,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-dump-5m">5 分钟累计砸盘 ≥（apxUSD，留空关闭）</label>
+            <label htmlFor="apyx-alert-dump-5m">5 分钟累计砸盘 ≥ apxUSD（留空关闭）</label>
             <input
               id="apyx-alert-dump-5m"
               type="text"
@@ -247,7 +247,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-live-disc">低于实时理论 CR 折价 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-live-disc">apxUSD 低于实时理论 CR ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-live-disc"
               type="text"
@@ -259,7 +259,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-live-prem">高于实时理论 CR 溢价 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-live-prem">apxUSD 高于实时理论 CR ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-live-prem"
               type="text"
@@ -271,7 +271,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-capped-disc">低于官方 Capped CR 折价 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-capped-disc">低于官方 CR ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-capped-disc"
               type="text"
@@ -283,7 +283,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-cr-floor">官方 Capped CR 下限 ≤（如 0.90，留空关闭）</label>
+            <label htmlFor="apyx-alert-cr-floor">官方 CR 跌破（如 0.90，留空关闭）</label>
             <input
               id="apyx-alert-cr-floor"
               type="text"
@@ -295,7 +295,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-cr-drop">官方 CR 单轮骤降 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-cr-drop">官方 CR 单次下跌 ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-cr-drop"
               type="text"
@@ -307,7 +307,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-apy-disc">apyUSD 相对金库折价 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-apy-disc">apyUSD 低于金库价 ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-apy-disc"
               type="text"
@@ -319,7 +319,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-curve-min">Curve 池 USDC 占比 ≤（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-curve-min">Curve 池 USDC 占比 ≤ %（留空关闭）</label>
             <input
               id="apyx-alert-curve-min"
               type="text"
@@ -331,7 +331,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-morpho-util">Morpho 核心池利用率 ≥（%，留空关闭）</label>
+            <label htmlFor="apyx-alert-morpho-util">Morpho 利用率 ≥ %（留空关闭）</label>
             <input
               id="apyx-alert-morpho-util"
               type="text"
@@ -343,7 +343,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-cooldown">同规则冷却时间（分钟，1–1440）</label>
+            <label htmlFor="apyx-alert-cooldown">同一规则最短间隔（分钟，1–1440）</label>
             <input
               id="apyx-alert-cooldown"
               type="text"
@@ -355,7 +355,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             />
           </div>
           <div className="apyx-field">
-            <label htmlFor="apyx-alert-hysteresis">回差重武装幅度（百分点，0–20）</label>
+            <label htmlFor="apyx-alert-hysteresis">再次告警前需回落（百分点，0–20）</label>
             <input
               id="apyx-alert-hysteresis"
               type="text"
@@ -416,7 +416,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               ? '有未保存修改'
               : data.updatedAt
                 ? `上次保存 ${fmtDateTime(data.updatedAt)}`
-                : '使用默认阈值（开启后立即生效）'}
+                : '使用默认阈值'}
           </span>
         </div>
 
@@ -428,7 +428,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
 
         <div className="apyx-alerts-history">
           <div className="apyx-card-head">
-            <h3>最近触发记录（最多保留 100 条）</h3>
+            <h3>最近触发记录（最多 100 条）</h3>
             <span className="apyx-mono-sub">共 {data.history.length} 条</span>
           </div>
           {data.history.length > 0 ? (
@@ -461,10 +461,10 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
               </table>
             </div>
           ) : (
-            <p className="apyx-ref-foot">暂无告警触发记录。</p>
+            <p className="apyx-ref-foot">暂无触发记录。</p>
           )}
         </div>
-      </> : !alerts.error ? <p className="apyx-ref-foot">正在读取飞书监控配置…</p> : null}
+      </> : !alerts.error ? <p className="apyx-ref-foot">正在读取设置…</p> : null}
     </div>
   </details>;
 }

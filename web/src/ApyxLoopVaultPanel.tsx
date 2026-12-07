@@ -137,15 +137,15 @@ function GuardFieldsGrid({
       <input type="text" disabled={disabled} value={guard.minSellPrice} onChange={e => onChange({ minSellPrice: e.target.value })} placeholder="例如 1.55" />
     </div>
     <div className="apyx-field">
-      <label>链上 LTV 硬顶（bps，1000–8599，严格低于 LLTV）</label>
+      <label>LTV 上限（bps，1000–8599，须低于 LLTV）</label>
       <input type="text" disabled={disabled} value={guard.maxLtvBps} onChange={e => onChange({ maxLtvBps: e.target.value })} placeholder="6800" />
     </div>
     <div className="apyx-field">
-      <label>总债务硬顶（USDC）</label>
+      <label>总负债上限（USDC）</label>
       <input type="text" disabled={disabled} value={guard.maxTotalDebt} onChange={e => onChange({ maxTotalDebt: e.target.value })} placeholder="50000" />
     </div>
     <div className="apyx-field">
-      <label>单笔自有本金硬顶（USDC）</label>
+      <label>单笔本金上限（USDC）</label>
       <input type="text" disabled={disabled} value={guard.maxEquityPerTx} onChange={e => onChange({ maxEquityPerTx: e.target.value })} placeholder="20000" />
     </div>
     <div className="apyx-field">
@@ -154,7 +154,7 @@ function GuardFieldsGrid({
     </div>
     <label className="apyx-check apyx-field-span-2">
       <input type="checkbox" disabled={disabled} checked={guard.allowOperatorDeLoop} onChange={e => onChange({ allowOperatorDeLoop: e.target.checked })} />
-      <span>允许热钱包调用 executeDeLoop 平仓（开启时最低卖价须严格高于最高买价）</span>
+      <span>允许 Operator 热钱包平仓（开启时最低卖价须高于最高买价）</span>
     </label>
   </div>;
 }
@@ -200,7 +200,7 @@ function FlashLoopBindSection({
     setProfileJsonInput('');
     setNotice({
       tone: 'info',
-      text: '已从 profile.json 填入循环贷金库地址、代码指纹、Market ID 与预期冷钱包 Owner；请核对后在下方录入 Operator 代理热私钥并绑定',
+      text: '已从 profile.json 填入金库信息，请核对后填写 Operator 热私钥并绑定',
     });
   };
 
@@ -261,12 +261,12 @@ function FlashLoopBindSection({
       setWsRpcUrl('');
       setNotice({
         tone: 'info',
-        text: '已核验链上状态并绑定通用循环贷金库（MorphoLoopVault），Operator 代理热私钥已原子落盘（0o600），资金与管理权仍由冷钱包 Owner 独占',
+        text: '已绑定循环贷金库，Operator 热私钥已保存；资金与管理权仍只归冷钱包 Owner',
       });
       await onRefresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
-      setNotice({ tone: 'error', text: error instanceof Error ? error.message : '绑定通用循环贷金库失败' });
+      setNotice({ tone: 'error', text: error instanceof Error ? error.message : '绑定循环贷金库失败' });
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -275,23 +275,23 @@ function FlashLoopBindSection({
 
   return <section className="apyx-card" aria-label="绑定通用循环贷金库">
     <div className="apyx-card-head">
-      <h3><ShieldCheck size={15} aria-hidden="true" /> 绑定通用循环贷金库（MorphoLoopVault 冷热分权）</h3>
+      <h3><ShieldCheck size={15} aria-hidden="true" /> 绑定循环贷金库</h3>
       <span className="apyx-pill warn">尚未绑定</span>
     </div>
 
     <div className="apyx-stack">
       {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
-      {state.wallet.lastError ? <Callout tone="error">金库配置加载提示：{state.wallet.lastError}</Callout> : null}
+      {state.wallet.lastError ? <Callout tone="error">金库配置异常：{state.wallet.lastError}</Callout> : null}
       {typeof window !== 'undefined' && insecurePage(window.location) ? (
-        <Callout tone="warning">当前为非本机且非 Tailscale 的明文 HTTP 访问，建议通过 HTTPS、Tailscale 或本机隧道录入私钥。</Callout>
+        <Callout tone="warning">当前是明文 HTTP 访问（非本机、非 Tailscale），录入私钥请改用 HTTPS、Tailscale 或本机隧道。</Callout>
       ) : null}
       <Callout tone="info">
-        公开仓库不内置任何循环贷合约源码或部署字节码。请先在私有合约仓离线部署通用无特征 <code>MorphoLoopVault</code> 并导出 <code>profile.json</code>（零私钥），在此导入后填入独立 Operator 代理热私钥即可完成绑定。
+        先在私有合约仓部署 <code>MorphoLoopVault</code> 并导出 <code>profile.json</code>，在此导入后填入 Operator 热私钥即可绑定。
       </Callout>
 
       <div className="apyx-subcard" aria-label="导入循环贷 profile.json">
         <div className="apyx-subcard-head">
-          <h3>快速导入 profile.json（零私钥）</h3>
+          <h3>导入 profile.json</h3>
           <div className="apyx-btn-row">
             <input
               ref={profileFileRef}
@@ -304,12 +304,12 @@ function FlashLoopBindSection({
               }}
             />
             <button type="button" className="button secondary" disabled={busy} onClick={() => profileFileRef.current?.click()}>
-              <Upload size={14} aria-hidden="true" /> 选择本地 profile.json
+              <Upload size={14} aria-hidden="true" /> 选择文件
             </button>
           </div>
         </div>
         <div className="apyx-field">
-          <label htmlFor="fl-profile-json">或直接粘贴私有合约仓导出的 MorphoLoopVault profile.json 内容</label>
+          <label htmlFor="fl-profile-json">或粘贴 profile.json 内容</label>
           <textarea
             id="fl-profile-json"
             className="apyx-fl-textarea"
@@ -321,22 +321,22 @@ function FlashLoopBindSection({
         </div>
         <div className="apyx-btn-row">
           <button type="button" className="button secondary" disabled={busy || !profileJsonInput.trim()} onClick={() => applyProfileJson(profileJsonInput)}>
-            解析并填入表单
+            解析并填入
           </button>
         </div>
       </div>
 
       <div className="apyx-form-grid">
         <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-vault">循环贷金库合约地址（以太坊主网已部署地址）</label>
+          <label htmlFor="fl-bind-vault">金库合约地址（以太坊主网）</label>
           <input id="fl-bind-vault" type="text" value={vaultAddress} onChange={e => setVaultAddress(e.target.value)} placeholder="0x…" />
         </div>
         <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-owner">预期冷钱包 Owner 地址（必填，录入时链上强核验）</label>
+          <label htmlFor="fl-bind-owner">冷钱包 Owner 地址（必填，绑定时上链核验）</label>
           <input id="fl-bind-owner" type="text" value={expectedOwner} onChange={e => setExpectedOwner(e.target.value)} placeholder="0x…" />
         </div>
         <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-codehash">预期代码指纹 expectedCodeHash（keccak256(eth_getCode)）</label>
+          <label htmlFor="fl-bind-codehash">代码指纹 expectedCodeHash</label>
           <input id="fl-bind-codehash" type="text" value={expectedCodeHash} onChange={e => setExpectedCodeHash(e.target.value)} placeholder="0x…（64 位十六进制）" />
         </div>
         <div className="apyx-field apyx-field-span-2">
@@ -344,22 +344,22 @@ function FlashLoopBindSection({
           <input id="fl-bind-market" type="text" value={marketId} onChange={e => setMarketId(e.target.value)} placeholder={FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId} />
         </div>
         <div className="apyx-field apyx-field-span-2">
-          <label htmlFor="fl-bind-pk">Operator 代理热私钥（64 位 hex，绝不回显或入日志，与 CoW/ASTER/MEV 独立）</label>
+          <label htmlFor="fl-bind-pk">Operator 热私钥（64 位 hex，须为独立私钥，不回显）</label>
           <input id="fl-bind-pk" type="password" autoComplete="off" value={operatorPrivateKey} onChange={e => setOperatorPrivateKey(e.target.value)} placeholder="0x…" />
         </div>
         <div className="apyx-field">
-          <label htmlFor="fl-bind-rpc">自定义主网 HTTP RPC（可选，留空走公共节点）</label>
+          <label htmlFor="fl-bind-rpc">HTTP RPC（可选，留空用公共节点）</label>
           <input id="fl-bind-rpc" type="text" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} placeholder="https://..." />
         </div>
         <div className="apyx-field">
-          <label htmlFor="fl-bind-ws">低延迟 WebSocket RPC（可选，wss://，用于 newHeads）</label>
+          <label htmlFor="fl-bind-ws">WebSocket RPC（可选，wss://）</label>
           <input id="fl-bind-ws" type="text" value={wsRpcUrl} onChange={e => setWsRpcUrl(e.target.value)} placeholder="wss://..." />
         </div>
       </div>
 
       <div className="apyx-btn-row">
         <button type="button" className="button primary" disabled={busy} onClick={() => void handleBind()}>
-          <KeyRound size={14} aria-hidden="true" /> {busy ? '链上核验中…' : '核验链上状态并绑定金库'}
+          <KeyRound size={14} aria-hidden="true" /> {busy ? '链上核验中…' : '核验并绑定金库'}
         </button>
       </div>
     </div>
@@ -631,7 +631,7 @@ function FlashLoopOwnerConsole({
     setPinOwner(parsed.profile.owner ?? '');
     setPinOperator(parsed.profile.operator && !isZeroEthAddress(parsed.profile.operator) ? parsed.profile.operator : '');
     setPinProfileText('');
-    setNotice({ tone: 'info', text: '已从 profile.json 填入本机核对字段，请核对后点击「核对并保存本机身份」' });
+    setNotice({ tone: 'info', text: '已从 profile.json 填入，请核对后点「核对并保存本机身份」' });
   };
 
   const handlePinFileChange = async (file: File | null | undefined) => {
@@ -674,8 +674,8 @@ function FlashLoopOwnerConsole({
     setNotice({
       tone: 'info',
       text: cleanOp
-        ? '已在本机保存核对过的循环贷金库 5 元组公开身份'
-        : '已保存仅恢复模式的本机金库身份（未固定 Operator，已开放撤权/停机/逃生/提资；补填 Operator 后可解锁入金与改参）',
+        ? '已保存本机金库身份'
+        : '已保存本机金库身份（仅恢复模式：可撤权、停机、逃生和提资；补填 Operator 后才能入金和改参）',
     });
   };
 
@@ -866,7 +866,7 @@ function FlashLoopOwnerConsole({
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'info', text: `已生成「${opts.title}」离线载荷（已通过本地逐字节核验），可下载中性 Safe JSON 或复制 Calldata` });
+        setNotice({ tone: 'info', text: `已生成「${opts.title}」离线载荷（本地核验通过），可下载 Safe JSON 或复制 Calldata` });
         return;
       }
 
@@ -876,7 +876,7 @@ function FlashLoopOwnerConsole({
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'warning', text: '未检测到浏览器钱包插件，已为你生成通过本地核验的离线 Safe JSON / Calldata 载荷' });
+        setNotice({ tone: 'warning', text: '未检测到浏览器钱包，已生成离线 Safe JSON / Calldata 载荷' });
         return;
       }
 
@@ -1018,7 +1018,7 @@ function FlashLoopOwnerConsole({
       setClearRpcEdit(false);
       setWsRpcEditUrl('');
       setClearWsRpcEdit(false);
-      setNotice({ tone: 'info', text: '循环贷主网 HTTP / WS RPC 节点已更新' });
+      setNotice({ tone: 'info', text: 'RPC 节点已更新' });
       await onRefresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
@@ -1107,7 +1107,7 @@ function FlashLoopOwnerConsole({
         : !walletConn.isMainnet
           ? '请先切换至以太坊主网'
           : !ownerAddr
-            ? '请先在本机核对金库 5 元组身份'
+            ? '请先核对本机金库身份'
             : !ownerMatches
               ? `当前连接账号不是金库 Owner（须为 ${shortHex(ownerAddr, 8, 6)}）`
               : undefined);
@@ -1132,7 +1132,7 @@ function FlashLoopOwnerConsole({
     {needsBindingConfirm ? (
       <section className="apyx-card" aria-label="核对本机循环贷金库身份">
         <div className="apyx-card-head">
-          <h3>核对本机循环贷金库身份（5 元组防篡改）</h3>
+          <h3>核对本机金库身份</h3>
           <div className="apyx-btn-row">
             <input
               ref={pinFileRef}
@@ -1145,20 +1145,20 @@ function FlashLoopOwnerConsole({
               }}
             />
             <button type="button" className="button secondary" onClick={() => pinFileRef.current?.click()}>
-              <Upload size={14} aria-hidden="true" /> 从 profile.json 导入核对
+              <Upload size={14} aria-hidden="true" /> 从 profile.json 导入
             </button>
           </div>
         </div>
         {bindingMatches && !bindingOperatorComplete ? (
           <Callout tone="warning">
-            当前本机身份处于仅恢复模式（未固定 Operator），已允许撤权、暂停、逃生平仓与提资；如需入金、启用路由器或解除暂停，请补填已知 Operator 地址并保存。
+            当前为仅恢复模式（未填 Operator）：可撤权、暂停、逃生平仓和提资；要入金、启用路由器或解除暂停，请补填 Operator 地址并保存。
           </Callout>
         ) : null}
         <p className="apyx-ref-foot">
-          请从私有仓 <code>profile.json</code> 或离线部署记录填入公开 5 元组。本机核对通过后才开放冷钱包直签、Safe JSON 导出与入金地址复制；仅做逃生/撤权/提资时可留空 Operator。
+          填入 <code>profile.json</code> 或部署记录里的金库信息，核对通过后才能签名、导出 Safe JSON 和复制入金地址。
         </p>
         <div className="apyx-field">
-          <label htmlFor="fl-pin-profile">快速粘贴 profile.json（可选）</label>
+          <label htmlFor="fl-pin-profile">粘贴 profile.json（可选）</label>
           <textarea
             id="fl-pin-profile"
             className="apyx-fl-textarea"
@@ -1171,14 +1171,14 @@ function FlashLoopOwnerConsole({
         {pinProfileText.trim() ? (
           <div className="apyx-btn-row">
             <button type="button" className="button secondary" onClick={() => applyPinProfileJson(pinProfileText)}>
-              解析 profile.json 填入核对框
+              解析并填入
             </button>
           </div>
         ) : null}
         <div className="apyx-form-grid">
-          <div className="apyx-field"><label htmlFor="fl-pin-vault">已知金库地址</label><input id="fl-pin-vault" value={pinVault} onChange={e => setPinVault(e.target.value)} placeholder="0x…" /></div>
+          <div className="apyx-field"><label htmlFor="fl-pin-vault">金库地址</label><input id="fl-pin-vault" value={pinVault} onChange={e => setPinVault(e.target.value)} placeholder="0x…" /></div>
           <div className="apyx-field"><label htmlFor="fl-pin-owner">冷钱包 Owner</label><input id="fl-pin-owner" value={pinOwner} onChange={e => setPinOwner(e.target.value)} placeholder="0x…" /></div>
-          <div className="apyx-field"><label htmlFor="fl-pin-op">已知 Operator 地址（恢复模式可留空）</label><input id="fl-pin-op" value={pinOperator} onChange={e => setPinOperator(e.target.value)} placeholder="0x…" /></div>
+          <div className="apyx-field"><label htmlFor="fl-pin-op">Operator 地址（恢复模式可留空）</label><input id="fl-pin-op" value={pinOperator} onChange={e => setPinOperator(e.target.value)} placeholder="0x…" /></div>
           <div className="apyx-field"><label htmlFor="fl-pin-hash">代码指纹 expectedCodeHash</label><input id="fl-pin-hash" value={pinCodeHash} onChange={e => setPinCodeHash(e.target.value)} placeholder="0x…" /></div>
           <div className="apyx-field apyx-field-span-2"><label htmlFor="fl-pin-market">Morpho Market ID</label><input id="fl-pin-market" value={pinMarketId} onChange={e => setPinMarketId(e.target.value)} placeholder={FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId} /></div>
         </div>
@@ -1190,24 +1190,24 @@ function FlashLoopOwnerConsole({
 
     {/* 链上异常提醒 */}
     {oc && (oc.codeHashMismatch || oc.codeMissing || (!oc.codeVerified && !oc.error)) ? (
-      <Callout tone="error">循环贷金库代码指纹核验未通过：链上字节码哈希与录入的 expectedCodeHash 不一致或合约不存在，实盘已阻断。</Callout>
+      <Callout tone="error">金库代码指纹与录入的不一致或合约不存在，实盘已阻断。</Callout>
     ) : null}
     {oc?.stateReadUnauthorized ? (
-      <Callout tone="warning">金库拒绝当前 Operator 读取 getState()（可能已被冷钱包撤权或轮换）。应急逃生与提资通道仍可经冷钱包节点核验后使用。</Callout>
+      <Callout tone="warning">金库拒绝当前 Operator 读取状态（可能已被撤权或更换），冷钱包仍可执行逃生和提资。</Callout>
     ) : null}
     {oc && oc.codeVerified && !oc.stateReadUnauthorized && vs && !oc.marketMatches ? (
-      <Callout tone="error">金库链上 Morpho 市场参数（morpho / marketId / 币对 / lltv）与 apyUSD/USDC 预期不一致，实盘已阻断。</Callout>
+      <Callout tone="error">金库的 Morpho 市场参数与 apyUSD/USDC 不一致，实盘已阻断。</Callout>
     ) : null}
 
     {/* 暂停态醒目一键解锁条 */}
     {vs?.paused ? (
       <section className="apyx-card apyx-danger-subcard" aria-label="金库已链上锁定">
         <div className="apyx-card-head">
-          <h3><Unlock size={15} aria-hidden="true" /> 循环贷金库已链上锁定（paused = true）</h3>
+          <h3><Unlock size={15} aria-hidden="true" /> 金库已锁定</h3>
           <span className="apyx-pill err">Operator 执行已暂停</span>
         </div>
         <p className="apyx-ref-foot">
-          热钱包已无法发起新的 <code>executeFlashLoop</code> 或 <code>executeDeLoop</code>。冷钱包 Owner 可立即解锁，或在锁定态直接下方调用 <code>ownerDeLoop</code> 危机逃生。
+          热钱包已无法开仓或平仓。冷钱包 Owner 可解锁，或在下方用 <code>ownerDeLoop</code> 逃生。
         </p>
         <div className="apyx-btn-row">
           <button
@@ -1237,7 +1237,7 @@ function FlashLoopOwnerConsole({
       <div className="apyx-toolbar apyx-ready-banner">
         <div className="apyx-ready-title">
           <CheckCircle2 size={16} aria-hidden="true" />
-          <span><strong>循环贷金库已就绪：</strong>指纹/市场核验通过 · USDC 本金到位 · Operator Gas 与路由白名单就绪（{shortHex(serverVaultAddr, 8, 6)}）</span>
+          <span><strong>金库已就绪：</strong>核验、本金、Gas 与路由均已到位（{shortHex(serverVaultAddr, 8, 6)}）</span>
         </div>
         <div className="apyx-pill-row">
           <span className={`apyx-pill ${oc?.paraswapAllowed ? 'ok' : 'muted'}`}>ParaSwap {oc?.paraswapAllowed ? '开' : '关'}</span>
@@ -1247,8 +1247,7 @@ function FlashLoopOwnerConsole({
     ) : (
       <section className="apyx-card" aria-label="开跑前 3 步检查清单">
         <div className="apyx-card-head">
-          <h3><ShieldCheck size={15} aria-hidden="true" /> 循环贷金库开跑前 3 步检查</h3>
-          <span className="apyx-pill info">MorphoLoopVault 冷热分权</span>
+          <h3><ShieldCheck size={15} aria-hidden="true" /> 开跑前检查</h3>
         </div>
         <div className="apyx-checklist">
           {checklist.steps.map(step => (
@@ -1270,9 +1269,9 @@ function FlashLoopOwnerConsole({
       <summary className="apyx-alerts-summary">
         <ChevronDown size={15} aria-hidden="true" />
         <div className="apyx-alerts-title">
-          <span>冷钱包 Owner 操作台与金库管理（{shortHex(serverVaultAddr, 8, 6)}）</span>
+          <span>冷钱包 Owner 操作台（{shortHex(serverVaultAddr, 8, 6)}）</span>
           <small>
-            Owner {shortHex(vs?.owner ?? w.expectedOwner, 6, 4)} · Operator {shortHex(w.operatorAddress, 6, 4)} · 指纹 {shortHex(w.expectedCodeHash, 8, 6)} · 支持 EIP-6963 直签与中性 Safe JSON
+            Owner {shortHex(vs?.owner ?? w.expectedOwner, 6, 4)} · Operator {shortHex(w.operatorAddress, 6, 4)} · 指纹 {shortHex(w.expectedCodeHash, 8, 6)}
           </small>
         </div>
         <div className="apyx-pill-row apyx-alerts-summary-right">
@@ -1317,14 +1316,14 @@ function FlashLoopOwnerConsole({
         {/* 金库身份与余额网格 */}
         <dl className="apyx-kv-grid">
           <div>
-            <dt>循环贷金库地址（MorphoLoopVault）</dt>
+            <dt>金库地址</dt>
             <dd className="apyx-mono apyx-inline-dd">
               <span>{shortHex(serverVaultAddr, 10, 8)}</span>
               <button
                 type="button"
                 className="apyx-seg-btn"
                 disabled={busy !== null || Boolean(fundingError)}
-                title={fundingError ?? '通过冷钱包/服务端双重链上核验后复制入金地址'}
+                title={fundingError ?? '核验后复制入金地址'}
                 onClick={() => void copyFundingAddress()}
               >
                 <Copy size={12} aria-hidden="true" /> {copiedTag === 'vault' ? '已复制' : '核验并复制地址'}
@@ -1337,7 +1336,7 @@ function FlashLoopOwnerConsole({
             </dd>
           </div>
           <div>
-            <dt>冷钱包 Owner{pendingOwnerAddr ? '（存在待接管 pendingOwner）' : ''}</dt>
+            <dt>冷钱包 Owner</dt>
             <dd className="apyx-mono">
               {shortHex(vs?.owner ?? w.expectedOwner, 10, 8) || '读取中…'}
               {pendingOwnerAddr ? <small className="apyx-cell-sub apyx-num-warn">待接管：{shortHex(pendingOwnerAddr, 8, 6)}</small> : null}
@@ -1347,7 +1346,7 @@ function FlashLoopOwnerConsole({
                   className="apyx-seg-btn"
                   onClick={() => {
                     onClearBinding();
-                    setNotice({ tone: 'info', text: '已清除本机 5 元组核对记录，请在上方重新核对或导入 profile.json' });
+                    setNotice({ tone: 'info', text: '已清除本机核对记录，请在上方重新核对' });
                   }}
                 >
                   重设本机核对
@@ -1356,7 +1355,7 @@ function FlashLoopOwnerConsole({
             </dd>
           </div>
           <div>
-            <dt>Operator 热钱包 & 代码指纹</dt>
+            <dt>Operator 与代码指纹</dt>
             <dd className="apyx-mono">
               {shortHex(w.operatorAddress, 10, 8)} · {shortHex(w.expectedCodeHash, 8, 6)}
               <small className="apyx-cell-sub">
@@ -1365,7 +1364,7 @@ function FlashLoopOwnerConsole({
             </dd>
           </div>
           <div>
-            <dt>金库链上现货余额 & 7 项静态护栏</dt>
+            <dt>金库余额与护栏</dt>
             <dd className="num">
               {formatRawToken(rawToString(ps?.loanBalance), 6, 2)} USDC · {formatRawToken(rawToString(ps?.collateralBalance), 18, 4)} apyUSD · {formatRawToken(rawToString(oc?.apxBalance), 18, 4)} apxUSD
               <small className="apyx-cell-sub">
@@ -1396,11 +1395,11 @@ function FlashLoopOwnerConsole({
               ) : null}
             </> : (
               <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleConnectWallet()}>
-                连接冷钱包（EIP-6963）
+                连接冷钱包
               </button>
             )}
           </> : (
-            <span className="apyx-ref-foot">未检测到浏览器钱包插件，全部操作均支持本地逐字节核验后导出中性 Safe Transaction Builder v1.0 JSON。</span>
+            <span className="apyx-ref-foot">未检测到浏览器钱包，所有操作都可导出 Safe JSON。</span>
           )}
         </div>
 
@@ -1409,7 +1408,7 @@ function FlashLoopOwnerConsole({
           {/* 卡 1：向金库转入 USDC */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3><ArrowDownToLine size={14} aria-hidden="true" /> 向金库转入 USDC 本金</h3>
+              <h3><ArrowDownToLine size={14} aria-hidden="true" /> 转入 USDC</h3>
               <span className="apyx-pill muted">余额 {formatRawToken(rawToString(ps?.loanBalance), 6, 0)}</span>
             </div>
             <div className="apyx-field">
@@ -1524,7 +1523,7 @@ function FlashLoopOwnerConsole({
           {/* 卡 3：外部路由器白名单开关 setRouter(router, allowed) */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3><Route size={14} aria-hidden="true" /> 路由器白名单独立开关</h3>
+              <h3><Route size={14} aria-hidden="true" /> 路由器白名单</h3>
               <span className="apyx-pill muted">setRouter</span>
             </div>
             <div className="apyx-stack">
@@ -1564,7 +1563,7 @@ function FlashLoopOwnerConsole({
               </div>
 
               <div className="apyx-inline-dd">
-                <span>Pendle Router V4（平仓主力）</span>
+                <span>Pendle Router V4</span>
                 <span className={`apyx-pill ${pdAllowed === true ? 'ok' : 'warn'}`}>
                   {pdAllowed === true ? '白名单已开' : pdAllowed === false ? '未启用' : '状态未知'}
                 </span>
@@ -1598,7 +1597,7 @@ function FlashLoopOwnerConsole({
                 </button>
               </div>
             </div>
-            <p className="apyx-ref-foot">通用金库仅允许调用白名单外部路由器（无硬编码 Curve）；状态未知或 Operator 撤权后默认提供应急一键禁用（setRouter(..., false)）。</p>
+            <p className="apyx-ref-foot">金库只能调用白名单内的路由器；状态未知或 Operator 被撤权时仍可一键禁用。</p>
           </div>
 
           {/* 卡 4：冷钱包危机逃生 ownerDeLoop */}
@@ -1679,7 +1678,7 @@ function FlashLoopOwnerConsole({
                 <input type="text" value={escapeRouterData} onChange={e => { setEscapeRouterData(e.target.value); invalidateQuick(); }} placeholder="0x…（可在下方平仓比价后带入）" />
               </div>
             </div>
-            <p className="apyx-ref-foot">绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，适合极端脱锚或锁定态冷钱包直接零闪电贷解杠杆。</p>
+            <p className="apyx-ref-foot">会绕过暂停（paused）和最低卖价护栏，只受最低收回 USDC 与路由器白名单约束；用于极端脱锚或金库锁定时由冷钱包直接解杠杆。</p>
             <div className="apyx-btn-row">
               <button
                 type="button"
@@ -1733,12 +1732,12 @@ function FlashLoopOwnerConsole({
           {/* 卡 5：提取 Morpho 抵押 apyUSD（外部协议解锁两步引导） */}
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3><Lock size={14} aria-hidden="true" /> 提取抵押 apyUSD（外部解锁入口）</h3>
+              <h3><Lock size={14} aria-hidden="true" /> 提取抵押 apyUSD</h3>
               <span className="apyx-pill info">ownerWithdrawCollateral</span>
             </div>
             <div className="apyx-field">
               <div className="apyx-label-row">
-                <label>提取 Morpho 抵押 apyUSD 数量</label>
+                <label>提取数量（apyUSD）</label>
                 <button
                   type="button"
                   className="apyx-seg-btn"
@@ -1760,7 +1759,7 @@ function FlashLoopOwnerConsole({
               <input type="text" value={colWithdrawTo} onChange={e => { setColWithdrawTo(e.target.value); invalidateQuick(); }} placeholder="0x…" />
             </div>
             <p className="apyx-ref-foot">
-              <strong>外部解锁两步流程：</strong>通用金库不内置 Apyx 协议解锁调用。请先经本卡（或上方「提取金库代币」）将 <code>apyUSD</code> 提至冷钱包，再由冷钱包直接与 Apyx 协议发起 3–20 天解锁，并在下方凭证表输入 <code>tokenId</code> 追踪费率与可领时间。
+              <strong>解锁分两步：</strong>先把 <code>apyUSD</code> 提到冷钱包，再由冷钱包在 Apyx 发起 3–20 天解锁，之后在下方凭证表输入 <code>tokenId</code> 追踪。
             </p>
             <div className="apyx-btn-row">
               <button
@@ -1798,7 +1797,7 @@ function FlashLoopOwnerConsole({
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
               <div>
-                <h3>Safe 多签 / 离线 Calldata 载荷：{exportedCall.method}</h3>
+                <h3>离线载荷：{exportedCall.method}</h3>
                 <span className="apyx-mono-sub">{exportedCall.description}</span>
               </div>
               <div className="apyx-btn-row">
@@ -1841,11 +1840,11 @@ function FlashLoopOwnerConsole({
 
         {/* 折叠：完整 17 项底层 Owner Calldata 工具 + RPC 节点与解绑管理 */}
         <details className="apyx-details">
-          <summary><ChevronDown size={14} aria-hidden="true" /> <span><Terminal size={13} aria-hidden="true" /> 高级底层 Owner Calldata 工具（完整 17 项：setGuardConfig / setRouter / setMarket / ownerRepay / 更换 Operator / 移交 Owner）</span></summary>
+          <summary><ChevronDown size={14} aria-hidden="true" /> <span><Terminal size={13} aria-hidden="true" /> 高级 Owner 工具（17 项）</span></summary>
           <div className="apyx-details-body">
             <div className="apyx-form-grid">
               <div className="apyx-field apyx-field-span-2">
-                <label>选择冷钱包链上方法</label>
+                <label>选择操作</label>
                 <select value={advDraft.action} onChange={e => updateAdvDraft({ action: e.target.value as FlashLoopOwnerActionId })}>
                   {FLASH_LOOP_OWNER_ACTIONS.map(item => (
                     <option key={item.id} value={item.id}>{item.label}</option>
@@ -1872,7 +1871,7 @@ function FlashLoopOwnerConsole({
                 </div>
                 <label className="apyx-check">
                   <input type="checkbox" checked={advDraft.routerAllowed} onChange={e => updateAdvDraft({ routerAllowed: e.target.checked })} />
-                  <span>允许加入白名单（取消勾选即熔断禁用）</span>
+                  <span>加入白名单（不勾选即禁用）</span>
                 </label>
               </> : null}
 
@@ -1880,8 +1879,8 @@ function FlashLoopOwnerConsole({
                 <div className="apyx-field">
                   <label>还款口径</label>
                   <select value={advDraft.repayBy} onChange={e => updateAdvDraft({ repayBy: e.target.value as 'assets' | 'shares' })}>
-                    <option value="assets">按 USDC 资产数额 (assets)</option>
-                    <option value="shares">按 borrowShares 份额 (shares)</option>
+                    <option value="assets">按 USDC 金额</option>
+                    <option value="shares">按 borrowShares 份额</option>
                   </select>
                 </div>
                 {advDraft.repayBy === 'assets' ? (
@@ -2043,7 +2042,7 @@ function FlashLoopOwnerConsole({
                     });
                   }}
                 >
-                  <Send size={14} aria-hidden="true" /> 钱包直签发送
+                  <Send size={14} aria-hidden="true" /> 钱包直签
                 </button>
                 {advSafeExport?.ok ? (
                   <button
@@ -2073,7 +2072,7 @@ function FlashLoopOwnerConsole({
             {/* 更换节点与移除金库 */}
             <div className="apyx-subcard">
               <div className="apyx-subcard-head">
-                <h3>主网 HTTP / WS RPC 节点与解绑管理</h3>
+                <h3>RPC 节点与解绑</h3>
                 <span className="apyx-mono-sub">HTTP：{w.rpcHost}{w.wsRpcHost ? ` · WS：${w.wsRpcHost}` : ''}</span>
               </div>
               <div className="apyx-form-grid">
@@ -2090,7 +2089,7 @@ function FlashLoopOwnerConsole({
                   <input type="text" disabled={clearWsRpcEdit} placeholder="wss://..." value={wsRpcEditUrl} onChange={e => setWsRpcEditUrl(e.target.value)} />
                   <label className="apyx-check">
                     <input type="checkbox" checked={clearWsRpcEdit} onChange={e => { setClearWsRpcEdit(e.target.checked); if (e.target.checked) setWsRpcEditUrl(''); }} />
-                    <span>清除低延迟 WS RPC</span>
+                    <span>清除 WS RPC</span>
                   </label>
                 </div>
               </div>

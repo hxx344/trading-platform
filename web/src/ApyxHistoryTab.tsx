@@ -67,7 +67,7 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
   return <div className="apyx-body">
     <section className="apyx-card" aria-label="已结清成交与对冲历史">
       <div className="apyx-card-head">
-        <h3>已平仓交易与 STRCUSDT 对冲历史</h3>
+        <h3>已平仓记录</h3>
         <div className="apyx-tabs" role="tablist" aria-label="历史模式筛选">
           {(['all', 'live', 'observe'] as const).map(m => (
             <button
@@ -96,13 +96,13 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
                 <th className="num">买入 apxUSD</th>
                 <th className="num">入场 / 退出价</th>
                 <th className="num">STRC 空单量</th>
-                <th className="num">对冲 / 平空均价</th>
+                <th className="num">开空 / 平空均价</th>
                 <th className="num">净盈亏 (USD)</th>
               </tr>
             </thead>
             <tbody>
               {items.length === 0 ? (
-                <tr><td colSpan={7}><TableEmpty>{loading ? '正在加载成交记录…' : '暂无已平仓历史记录'}</TableEmpty></td></tr>
+                <tr><td colSpan={7}><TableEmpty>{loading ? '正在加载成交记录…' : '暂无已平仓记录'}</TableEmpty></td></tr>
               ) : items.map(item => {
                 const open = Boolean(expanded[item.id]);
                 const pnl = item.realizedPnlUsd;
@@ -124,7 +124,7 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
                       <span className={`apyx-pill ${item.mode === 'live' ? 'err' : 'info'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span>
                       <small className="apyx-cell-sub">
                         {item.walletMode === 'vault'
-                          ? `Vault ${shortHex(item.vaultAddress ?? item.tradingAddress, 6, 4)}`
+                          ? `金库 ${shortHex(item.vaultAddress ?? item.tradingAddress, 6, 4)}`
                           : 'EOA'}
                       </small>
                     </td>
@@ -141,14 +141,14 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
                       <td colSpan={7}>
                         <div className="apyx-subcard">
                           <div className="apyx-subcard-head">
-                            <h3>Binance STRCUSDT 对冲明细（手续费约 ${item.hedgeFeeUsd.toFixed(4)}）</h3>
+                            <h3>对冲明细（手续费约 ${item.hedgeFeeUsd.toFixed(4)}）</h3>
                             {item.attentionReason ? <span className="apyx-pill warn">{item.attentionReason}</span> : null}
                           </div>
-                          {item.hedges.length === 0 ? <p className="apyx-ref-foot">无关联 Binance 委托</p> : (
+                          {item.hedges.length === 0 ? <p className="apyx-ref-foot">无对冲委托</p> : (
                             <ul className="apyx-list">
                               {item.hedges.map(h => (
                                 <li key={h.clientOrderId} className="apyx-mono">
-                                  [{h.role === 'hedge' ? '开空' : '平空'}] {h.clientOrderId} · {h.orderType} · 委托 {h.qty} / 成交 {h.filledQty} @ ${h.avgPrice ?? '—'} · 状态 {h.status}
+                                  [{h.role === 'hedge' ? '开空' : '平空'}] 成交 {h.filledQty} / {h.qty} @ ${h.avgPrice ?? '—'} · {h.status} · {h.clientOrderId}
                                 </li>
                               ))}
                             </ul>
@@ -167,7 +167,7 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
       {nextCursor ? (
         <div className="apyx-btn-row">
           <button type="button" className="button secondary" disabled={loading} onClick={() => void loadPage(nextCursor, true)}>
-            {loading ? '加载中…' : '加载更多历史'}
+            {loading ? '加载中…' : '加载更多'}
           </button>
         </div>
       ) : null}

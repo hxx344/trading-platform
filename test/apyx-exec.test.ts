@@ -4005,6 +4005,77 @@ test('通用金库绑定、6 元组身份校验、三参 approveRelayer 与 Oper
   }
 });
 
+test('HTTP 层停用 EOA 接入：未绑定时拒绝各种非金库载荷且不落盘，金库绑定照常成功', async () => {
+  const now = 1_800_000_000_000;
+  const owner = '0x' + 'a5'.repeat(20);
+  const world = await createVmVaultWorld({ nowSec: now / 1000, ownerAddr: owner, operatorAddr: TEST_ADDR });
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-eoa-removed-'));
+  const snap = makeSnapshot({ now });
+  const engine = new ApyxExecEngine({
+    dataDir: dir, getMonitorSnapshot: () => snap, cowClient: makeFakeCow().client,
+    createRpcClient: () => world.rpc, now: () => now, log: () => {},
+  });
+  const server = createExecutorServer({
+    executor: createHarness().ex,
+    accessToken: 'apyx-eoa-login',
+    readTokens: createReadTokens({ dir }),
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view: () => snap,
+      history: range => ({ range, from: 0, to: 1, generatedAt: 1, storage: snap.storage, reference: APYX_REFERENCE, samples: [], oracleRounds: [] }),
+      refresh: async () => ({ refreshed: true, cooldownRemainingMs: 0, snapshot: snap }),
+      exec: engine,
+    })]),
+    tradeRequests: { apyx: apyxTradeRequests(engine) },
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const walletFile = join(dir, APYX_WALLET_FILE);
+  try {
+    const loginRes = await fetch(`${base}/login?token=apyx-eoa-login`, { redirect: 'manual' });
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+    const headers = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+    const post = (body: unknown) => fetch(`${base}/api/apyx/exec/wallet/setup`, { method: 'POST', headers, body: JSON.stringify(body) });
+    const vaultBody = { ...world.binding, operatorPrivateKey: TEST_PK };
+    assert.equal(vaultBody.mode, 'vault');
+
+    for (const body of [
+      { mode: 'eoa', privateKey: TEST_PK },
+      { privateKey: TEST_PK },
+      { ...world.binding, operatorPrivateKey: TEST_PK, mode: 'VAULT' },
+      { ...world.binding, operatorPrivateKey: TEST_PK, mode: undefined },
+      { mode: ['vault'], privateKey: TEST_PK },
+      [{ mode: 'vault' }],
+      null,
+      'vault',
+    ]) {
+      const res = await post(body);
+      assert.equal(res.status, 400, `非金库载荷必须返回 400：${JSON.stringify(body)}`);
+      assert.match(await res.text(), /eoa_setup_removed/);
+      assert.equal(engine.stateView().wallet.configured, false, '被拒绝的请求不得绑定任何钱包');
+      assert.equal(existsSync(walletFile), false, '被拒绝的请求不得写钱包文件');
+    }
+
+    // 金库载荷混带 privateKey：引擎按未知字段拒绝，不落成 EOA
+    const mixed = await post({ ...vaultBody, privateKey: OTHER_PK });
+    assert.equal(mixed.status, 400);
+    assert.match(await mixed.text(), /unknown_field/);
+    assert.equal(engine.stateView().wallet.configured, false);
+    assert.equal(existsSync(walletFile), false);
+
+    const okRes = await post(vaultBody);
+    assert.equal(okRes.status, 200, await okRes.text());
+    const wallet = engine.stateView().wallet;
+    assert.equal(wallet.configured, true);
+    assert.equal(wallet.mode, 'vault');
+    assert.equal(wallet.vaultAddress?.toLowerCase(), world.vaultAddress.toLowerCase());
+    assert.equal(wallet.operatorAddress?.toLowerCase(), TEST_ADDR.toLowerCase(), 'Operator 必须来自 operatorPrivateKey，而非混带的 privateKey');
+  } finally {
+    await new Promise<void>(resolve => { server.closeAllConnections?.(); server.close(() => resolve()); });
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('第一档买单提交后发生所有权移交、节点失联或 Operator ETH 归零，后续档位须停止签单', async () => {
   const now = 1_800_000_000_000;
   for (const change of ['pendingOwner', 'rpcError', 'lowGas']) {
@@ -5242,6 +5313,16 @@ test('Red Team R2 回归：晚成交/孤儿 sell_apx 闭环、submitWork 不覆�
         method: 'POST', headers, body: JSON.stringify({ confirm: world.vaultAddress, extra: 1 }),
       });
       assert.equal(resetExtra.status, 400, '/wallet/reset 传多余键必须返回 400');
+
+      for (const eoaBody of [{ mode: 'eoa', privateKey: TEST_PK }, { privateKey: TEST_PK }]) {
+        const eoaSetup = await fetch(`${base}/api/apyx/exec/wallet/setup`, {
+          method: 'POST', headers, body: JSON.stringify(eoaBody),
+        });
+        assert.equal(eoaSetup.status, 400, 'EOA 热钱包录入必须被 HTTP 层拒绝');
+        assert.match(await eoaSetup.text(), /eoa_setup_removed/);
+      }
+      assert.equal(engine.stateView().wallet.mode, 'vault', '被拒绝的 EOA 录入不得改动已绑定的金库');
+      assert.equal(engine.stateView().wallet.vaultAddress?.toLowerCase(), world.vaultAddress.toLowerCase());
 
       const calldataExtra = await fetch(`${base}/api/apyx/exec/vault/owner-calldata`, {
         method: 'POST', headers, body: JSON.stringify({ action: 'pause', bogus: true }),

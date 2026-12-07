@@ -230,14 +230,35 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     )
     : null;
   const morphoHasFallback = Boolean(snap?.morpho.markets.some(m => m.source === 'onchain_fallback'));
+  // 页头只列出不正常的数据源，全部正常时合并成一枚胶囊。
+  const sourceIssues = (snap ? [
+    {
+      tone: !snap.sources.rpc.ok || isSnapshotStale || live.status === 'offline' || live.error ? 'err' : syncingCached ? 'warn' : 'ok',
+      label: `ETH RPC ${snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}`,
+    },
+    {
+      tone: snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok',
+      label: `官方 CR ${snap.protocol.cappedCr === null ? '无数据' : snap.protocol.cappedCrOffHours ? '休市暂停' : '活跃'}`,
+    },
+    {
+      tone: snap.sources.morpho.ok ? (morphoHasFallback ? 'warn' : 'ok') : 'err',
+      label: `Morpho ${snap.sources.morpho.ok ? (morphoHasFallback ? '链上兜底' : '正常') : '异常'}`,
+    },
+    {
+      tone: snap.sources.strc.ok ? 'ok' : snap.sources.strc.error ? 'err' : 'muted',
+      label: `STRC ${snap.sources.strc.ok ? '正常' : snap.sources.strc.error ? '异常' : '未接入'}`,
+    },
+    {
+      tone: snap.storage.degraded ? 'warn' : snap.storage.persisted ? 'ok' : 'muted',
+      label: `历史库 ${snap.storage.degraded ? '内存降级' : snap.storage.persisted ? 'SQLite' : '内存中'}`,
+    },
+    ...(snap.alertsSummary?.enabled && !snap.alertsSummary.swapScanOk ? [{ tone: 'warn', label: '飞书监控扫描异常' }] : []),
+  ] : []).filter(item => item.tone !== 'ok');
 
   return <section className="panel apyx-panel" aria-label="Apyx 监控与执行" data-apyx>
     <div className="section-head apyx-head">
       <div>
-        <h2>Apyx（apxUSD · apyUSD · CoW Swap 执行）</h2>
-        <p className="apyx-subtitle">
-          主锚为以太坊链上 Accountable × Chainlink 封顶抵押率（Capped CR），全天候叠加 STRC 永续实时理论 CR（β=0.80，不覆盖官方 CR）；实盘仅在 <code>apxUSD/USDC</code> 挂 CoW 限价单并对冲 Binance <code>STRCUSDT</code>。
-        </p>
+        <h2>Apyx</h2>
       </div>
       <div className="apyx-head-right">
         <div className="apyx-health-strip" role="status" aria-label="数据源与执行状态">
@@ -248,10 +269,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             {execState.autoResume?.state === 'pending' ? (
               <span className="apyx-pill warn">恢复核验中</span>
             ) : null}
-            {execState.wallet.mode === 'vault' ? (
-              <span className={`apyx-pill ${execState.wallet.vault?.paused ? 'err' : 'info'}`}>
-                {execState.wallet.vault?.paused ? 'Vault 已锁定' : 'Vault 冷热分权'}
-              </span>
+            {execState.wallet.mode === 'vault' && execState.wallet.vault?.paused ? (
+              <span className="apyx-pill err">Vault 已锁定</span>
             ) : null}
           </> : null}
           {flashState ? <>
@@ -265,36 +284,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               <span className="apyx-pill err">循环贷金库已锁定</span>
             ) : null}
           </> : null}
-          {snap ? <>
-            <span className={`apyx-pill ${!snap.sources.rpc.ok || isSnapshotStale || live.status === 'offline' || live.error ? 'err' : syncingCached ? 'warn' : 'ok'}`}>
-              ETH RPC {snap.blockNumber ? `#${snap.blockNumber}` : '未就绪'}
-            </span>
-            <span className={`apyx-pill ${snap.protocol.cappedCr === null ? 'muted' : snap.protocol.cappedCrOffHours ? 'warn' : 'ok'}`}>
-              预言机 {snap.protocol.cappedCr === null ? '无数据' : snap.protocol.cappedCrOffHours ? '美股休市' : '活跃'}
-            </span>
-            <span className={`apyx-pill ${snap.sources.morpho.ok ? (morphoHasFallback ? 'warn' : 'ok') : 'err'}`}>
-              Morpho {snap.sources.morpho.ok ? (morphoHasFallback ? '链上兜底' : '正常') : '异常'}
-            </span>
-            <span className={`apyx-pill ${snap.sources.strc.ok ? 'ok' : snap.sources.strc.error ? 'err' : 'muted'}`}>
-              STRC {snap.sources.strc.ok
-                ? (snap.strc.source === 'monitor'
-                  ? '复用监控'
-                  : snap.strc.source === 'binance_public'
-                    ? 'Binance 公开'
-                    : snap.strc.source === 'hyperliquid_public'
-                      ? 'Hyperliquid 公开'
-                      : '正常')
-                : (snap.sources.strc.error ? '异常' : '未接入')}
-            </span>
-            <span className={`apyx-pill ${snap.storage.degraded ? 'warn' : snap.storage.persisted ? 'ok' : 'muted'}`}>
-              历史库 {snap.storage.degraded ? '内存降级' : snap.storage.persisted ? 'SQLite' : '内存中'}
-            </span>
-            {snap.alertsSummary ? (
-              <span className={`apyx-pill ${snap.alertsSummary.enabled ? (snap.alertsSummary.swapScanOk ? 'ok' : 'warn') : 'muted'}`}>
-                飞书监控 {snap.alertsSummary.enabled ? (snap.alertsSummary.swapScanOk ? '已开启' : '扫描异常') : '未开启'}
-              </span>
-            ) : null}
-          </> : null}
+          {snap ? (sourceIssues.length === 0
+            ? <span className="apyx-pill ok">数据源正常</span>
+            : sourceIssues.map(item => <span key={item.label} className={`apyx-pill ${item.tone}`}>{item.label}</span>)
+          ) : null}
+          {snap?.alertsSummary && !snap.alertsSummary.enabled ? <span className="apyx-pill muted">飞书监控未开启</span> : null}
         </div>
         <button
           type="button"
@@ -370,55 +364,51 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     {snap.storage.degraded && snap.storage.error ? <p className="panel-note err">{snap.storage.error}</p> : null}
     {snap.protocol.cappedCrOffHours ? (
       <p className="panel-note">
-        Chainlink Capped CR 距上次更新已 {fmtAge(snap.protocol.cappedCrUpdatedAt, now)}（通常为美股休市/周末暂停喂价）。
-        {snap.protocol.estimatedLiveCr !== null
-          ? ` 全天候实时理论 CR（β=${snap.protocol.estimatedLiveBeta.toFixed(2)}）为 ${fmtRatio(snap.protocol.estimatedLiveCr, 5)}（对应 apxUSD / 理论 CR ${fmtRatio(snap.ratios.apxToEstimatedCr)}，折价 ${fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}，不覆盖官方 CR）。`
-          : ' 暂缺新鲜 STRC 永续价格或 CR 更新时刻的 STRC 基准价，实时理论 CR 暂未计算。'}
+        官方 CR 上次更新于 {fmtAge(snap.protocol.cappedCrUpdatedAt, now)}（美股休市期间暂停更新）
+        {snap.protocol.estimatedLiveCr !== null ? '，当前理论值按 STRC 永续价格实时折算。' : '，且暂缺 STRC 永续价格或 CR 更新时刻的 STRC 基准价，无法估算理论值。'}
       </p>
     ) : null}
     {snap.protocol.cappedCrAtCap ? (
-      <p className="panel-note">
-        提示：官方链上 Capped CR 当前处于 1.00 封顶区间（真实超额抵押率可能高于 1.00），据此向下折算的实时理论 CR 偏保守。
-      </p>
+      <p className="panel-note">官方 CR 已达 1.00 上限，理论值偏保守。</p>
     ) : null}
 
     <div className="apyx-kpis">
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>apxUSD / Capped CR</span>
+          <span>apxUSD 市场价</span>
           <span className={`apyx-pill ${zone.tone}`}>{zone.label}</span>
         </div>
-        <strong className="num">{fmtRatio(snap.ratios.apxToCr)}</strong>
+        <strong className="num">{fmtUsdPrice(snap.curves.apxUsdc.spotMidPrice)}</strong>
         <small>
-          相对官方 CR {fmtSignedPct(snap.ratios.apxToCrDiscountPct)} · 距 128d 中位 {fmtSignedPct(snap.ratios.reversionToMedianPct)}
+          {snap.ratios.apxToEstimatedCrDiscountPct !== null ? `比理论值 ${fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)} · ` : ''}
+          比官方 CR {fmtSignedPct(snap.ratios.apxToCrDiscountPct)}（区间按此划分）
         </small>
       </div>
 
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</span>
+          <span>理论值（实时理论 CR）</span>
           <span className="apyx-kpi-tag">STRC 较 CR 更新时 {fmtSignedPct(snap.protocol.strcVsRefPct)}</span>
         </div>
-        <strong className="num">{fmtRatio(snap.protocol.estimatedLiveCr, 5)} / {fmtRatio(snap.ratios.apxToEstimatedCr)}</strong>
+        <strong className="num">{fmtRatio(snap.protocol.estimatedLiveCr)}</strong>
         <small>
-          apxUSD / 理论 CR 折价 {fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)} · 官方 CR {fmtRatio(snap.protocol.cappedCr, 5)}（{fmtAge(snap.protocol.cappedCrUpdatedAt, now)}）
+          官方 CR {fmtRatio(snap.protocol.cappedCr)}（{fmtAge(snap.protocol.cappedCrUpdatedAt, now)}）{snap.protocol.estimatedLiveCr !== null ? ` · 按 STRC 涨跌的 ${Math.round(snap.protocol.estimatedLiveBeta * 100)}% 折算` : ''}
         </small>
       </div>
 
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>apyUSD / 金库净值</span>
-          <span className="apyx-kpi-tag">隐含 {fmtUsdPrice(snap.ratios.apyImpliedUsd)}</span>
+          <span>apyUSD 金库折价</span>
         </div>
-        <strong className="num">{fmtRatio(snap.ratios.apyToVault)}</strong>
+        <strong className="num">{fmtSignedPct(snap.ratios.apyToVaultDiscountPct)}</strong>
         <small>
-          金库折价 {fmtSignedPct(snap.ratios.apyToVaultDiscountPct)} · 相对官方净值 {fmtRatio(snap.ratios.apyToOfficialNav)} ({fmtSignedPct(snap.ratios.apyToOfficialNavDiscountPct)})
+          市价 {fmtUsdPrice(snap.ratios.apyImpliedUsd)} · 官方净值 {fmtUsdPrice(snap.protocol.apyOfficialNavUsd)}（{fmtSignedPct(snap.ratios.apyToOfficialNavDiscountPct)}）
         </small>
       </div>
 
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>Morpho 0% 闪电贷上限</span>
+          <span>Morpho 闪电贷上限</span>
           {maxMorphoUtil !== null ? (
             <span className={`apyx-pill ${maxMorphoUtil >= 0.9 ? 'err' : maxMorphoUtil >= 0.85 ? 'warn' : 'ok'}`}>
               峰值利用 {fmtFractionPct(maxMorphoUtil, 1)}
@@ -426,9 +416,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           ) : null}
         </div>
         <strong className="num">{fmtCompactAmount(snap.morpho.flashLoanCaps.apyUsd)} apyUSD</strong>
-        <small>
-          约 {fmtCompactUsd(snap.morpho.flashLoanCaps.apyUsdValueUsd)} · apxUSD {fmtCompactAmount(snap.morpho.flashLoanCaps.apxUsd)} · USDC {fmtCompactAmount(snap.morpho.flashLoanCaps.usdc)}
-        </small>
+        <small>约 {fmtCompactUsd(snap.morpho.flashLoanCaps.apyUsdValueUsd)}</small>
       </div>
     </div>
 
@@ -449,86 +437,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
         onTabChange={setChartTab}
       />
 
-      <div className="apyx-grid-2">
-        <section className="apyx-card" aria-label="协议与预言机参数">
-          <div className="apyx-card-head">
-            <h3>协议发行与链上预言机</h3>
-            <span className="apyx-mono-sub">区块更新 {fmtDateTime(snap.blockTimestamp)}</span>
-          </div>
-          <dl className="apyx-kv-grid">
-            <div><dt>apxUSD 总供给</dt><dd className="num">{fmtCompactAmount(snap.protocol.apxTotalSupply)}</dd></div>
-            <div><dt>apyUSD 总供给</dt><dd className="num">{fmtCompactAmount(snap.protocol.apyTotalSupply)}</dd></div>
-            <div><dt>金库锁定 apxUSD</dt><dd className="num">{fmtCompactAmount(snap.protocol.apyTotalAssetsInApx)} ({fmtPct100(snap.protocol.stakedSharePct, 1)})</dd></div>
-            <div><dt>ERC-4626 兑换率</dt><dd className="num">1 apyUSD = {fmtRatio(snap.protocol.apyVaultRate)} apxUSD</dd></div>
-            <div><dt>Chainlink Capped CR</dt><dd className="num">{fmtRatio(snap.protocol.cappedCr, 6)}（{fmtAge(snap.protocol.cappedCrUpdatedAt, now)}）</dd></div>
-            <div><dt>理论 apyUSD 官方净值</dt><dd className="num">{fmtUsdPrice(snap.protocol.apyOfficialNavUsd)}</dd></div>
-            <div><dt>Chainlink STRC / USD</dt><dd className="num">{fmtUsdPrice(snap.protocol.strcOracleUsd, 2)}（{fmtAge(snap.protocol.strcOracleUpdatedAt, now)}）</dd></div>
-            <div>
-              <dt>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</dt>
-              <dd className="num">
-                {snap.protocol.estimatedLiveCr !== null
-                  ? `${fmtRatio(snap.protocol.estimatedLiveCr, 6)}（STRC 较 CR 更新时 ${fmtSignedPct(snap.protocol.strcVsRefPct)}，基准 ${fmtUsdPrice(snap.protocol.strcRefUsd, 2)}）`
-                  : (snap.strc.markPrice === null ? '暂缺新鲜 STRC 永续报价' : '暂缺 CR 更新时刻的 STRC 基准价')}
-              </dd>
-            </div>
-          </dl>
-        </section>
-
-        <section className="apyx-card" aria-label="脱锚比率矩阵">
-          <div className="apyx-card-head">
-            <h3>核心脱锚比率与 128 天参考带</h3>
-            <span className={`apyx-pill ${zone.tone}`}>{zone.label}</span>
-          </div>
-          <div className="table-wrap">
-            <table className="data apyx-table">
-              <thead>
-                <tr>
-                  <th>比率指标</th>
-                  <th className="num">当前比值</th>
-                  <th className="num">偏离 / 折溢价</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>apxUSD / Capped CR</strong><small className="apyx-cell-sub">核心脱锚主锚</small></td>
-                  <td className="num"><strong>{fmtRatio(snap.ratios.apxToCr)}</strong></td>
-                  <td className={`num${(snap.ratios.apxToCrDiscountPct ?? 0) <= -6 ? ' apyx-num-err' : (snap.ratios.apxToCrDiscountPct ?? 0) <= -2.25 ? ' apyx-num-warn' : ''}`}>
-                    {fmtSignedPct(snap.ratios.apxToCrDiscountPct)}
-                  </td>
-                </tr>
-                <tr>
-                  <td>apxUSD / 实时理论 CR<small className="apyx-cell-sub">全天候按 STRC 永续折算（β=0.80，不覆盖官方 CR）</small></td>
-                  <td className="num">{fmtRatio(snap.ratios.apxToEstimatedCr)}</td>
-                  <td className="num">{fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}</td>
-                </tr>
-                <tr>
-                  <td>apyUSD / 金库净值<small className="apyx-cell-sub">反映 20 天解锁冷却折价</small></td>
-                  <td className="num">{fmtRatio(snap.ratios.apyToVault)}</td>
-                  <td className="num">{fmtSignedPct(snap.ratios.apyToVaultDiscountPct)}</td>
-                </tr>
-                <tr>
-                  <td>apyUSD 隐含价 / 官方净值<small className="apyx-cell-sub">两层脱锚叠加（CR × 金库）</small></td>
-                  <td className="num">{fmtRatio(snap.ratios.apyToOfficialNav)}</td>
-                  <td className="num">{fmtSignedPct(snap.ratios.apyToOfficialNavDiscountPct)}</td>
-                </tr>
-                <tr>
-                  <td>apxUSD / (STRC 永续 ÷ 100)<small className="apyx-cell-sub">仅作对照，非协议锚定对象</small></td>
-                  <td className="num">{fmtRatio(snap.ratios.apxToStrc100)}</td>
-                  <td className="num">{fmtSignedPct(snap.ratios.apxToStrc100DiscountPct)}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p className="apyx-ref-foot">
-            128 天历史参考带：常态中位 {snap.reference.calmMedian} · 全部中位 {snap.reference.median128d} · 压力中位 {snap.reference.stressMedian} · P5 低点 {snap.reference.p5Dip} · 关注 &lt;{snap.reference.dipTrigger} · 极端 &lt;{snap.reference.extremeDip}
-          </p>
-        </section>
-      </div>
-
       <section className="apyx-card" aria-label="Curve 流动性与滑点">
         <div className="apyx-card-head">
-          <h3>Curve 二级市场池深与分档滑点</h3>
-          <span className="apyx-mono-sub">实测 get_dy(int128, int128, uint256) · 单档不可用时不阻塞其余档位</span>
+          <h3>Curve 池深与滑点</h3>
         </div>
         <div className="apyx-grid-2">
           <CurvePoolCard pool={snap.curves.apxUsdc} />
@@ -538,11 +449,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
 
       <section className="apyx-card" aria-label="Morpho Blue 借贷池与闪电贷">
         <div className="apyx-card-head">
-          <h3>Morpho Blue 借贷池与 0% 闪电贷上限</h3>
+          <h3>Morpho 借贷池</h3>
           <div className="apyx-pill-row">
-            <span className="apyx-pill info">0% 闪电贷池</span>
-            <span className="apyx-pill muted">apyUSD {fmtCompactAmount(snap.morpho.flashLoanCaps.apyUsd)}</span>
-            <span className="apyx-pill muted">apxUSD {fmtCompactAmount(snap.morpho.flashLoanCaps.apxUsd)}</span>
+            <span className="apyx-pill muted">闪电贷上限 apxUSD {fmtCompactAmount(snap.morpho.flashLoanCaps.apxUsd)}</span>
             <span className="apyx-pill muted">USDC {fmtCompactAmount(snap.morpho.flashLoanCaps.usdc)}</span>
           </div>
         </div>
@@ -614,12 +523,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
 
       <section className="apyx-card" aria-label="STRC 永续合约对照">
         <div className="apyx-card-head">
-          <h3>STRC 永续合约对照</h3>
-          <div className="apyx-pill-row">
-            <span className="apyx-pill muted">主参考：{snap.strc.primaryVenue ? venueDisplayName(snap.strc.primaryVenue) : '—'}</span>
-            <span className="apyx-pill muted">标记价 {fmtUsdPrice(snap.strc.markPrice, 2)}</span>
-            <span className="apyx-pill muted">vs Chainlink STRC {fmtSignedPct(snap.strc.perpVsOraclePct)}</span>
-          </div>
+          <h3>STRC 永续</h3>
+          <span className="apyx-pill muted">主参考：{snap.strc.primaryVenue ? venueDisplayName(snap.strc.primaryVenue) : '—'}</span>
         </div>
         <div className="table-wrap">
           <table className="data apyx-table">
@@ -660,14 +565,95 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       <details className="apyx-details">
         <summary>
           <ChevronDown size={15} aria-hidden="true" />
-          <span>合约地址清单与锚定口径说明（以太坊主网）</span>
+          <span>更多指标：供给、全部比率与 128 天参考带</span>
+        </summary>
+        <div className="apyx-details-body">
+        <div className="apyx-grid-2">
+          <section className="apyx-card" aria-label="协议与预言机参数">
+            <div className="apyx-card-head">
+              <h3>供给与预言机</h3>
+              <span className="apyx-mono-sub">区块更新 {fmtDateTime(snap.blockTimestamp)}</span>
+            </div>
+            <dl className="apyx-kv-grid">
+              <div><dt>apxUSD 总供给</dt><dd className="num">{fmtCompactAmount(snap.protocol.apxTotalSupply)}</dd></div>
+              <div><dt>apyUSD 总供给</dt><dd className="num">{fmtCompactAmount(snap.protocol.apyTotalSupply)}</dd></div>
+              <div><dt>金库锁定 apxUSD</dt><dd className="num">{fmtCompactAmount(snap.protocol.apyTotalAssetsInApx)} ({fmtPct100(snap.protocol.stakedSharePct, 1)})</dd></div>
+              <div><dt>ERC-4626 兑换率</dt><dd className="num">1 apyUSD = {fmtRatio(snap.protocol.apyVaultRate)} apxUSD</dd></div>
+              <div><dt>Chainlink Capped CR</dt><dd className="num">{fmtRatio(snap.protocol.cappedCr, 6)}（{fmtAge(snap.protocol.cappedCrUpdatedAt, now)}）</dd></div>
+              <div><dt>理论 apyUSD 官方净值</dt><dd className="num">{fmtUsdPrice(snap.protocol.apyOfficialNavUsd)}</dd></div>
+              <div><dt>Chainlink STRC / USD</dt><dd className="num">{fmtUsdPrice(snap.protocol.strcOracleUsd, 2)}（{fmtAge(snap.protocol.strcOracleUpdatedAt, now)}）</dd></div>
+              <div>
+                <dt>实时理论 CR</dt>
+                <dd className="num">
+                  {snap.protocol.estimatedLiveCr !== null
+                    ? `${fmtRatio(snap.protocol.estimatedLiveCr, 6)}（STRC 较 CR 更新时 ${fmtSignedPct(snap.protocol.strcVsRefPct)}，基准 ${fmtUsdPrice(snap.protocol.strcRefUsd, 2)}）`
+                    : (snap.strc.markPrice === null ? '暂缺新鲜 STRC 永续报价' : '暂缺 CR 更新时刻的 STRC 基准价')}
+                </dd>
+              </div>
+            </dl>
+          </section>
+  
+          <section className="apyx-card" aria-label="脱锚比率矩阵">
+            <div className="apyx-card-head">
+              <h3>全部比率</h3>
+              <span className={`apyx-pill ${zone.tone}`}>{zone.label}</span>
+            </div>
+            <div className="table-wrap">
+              <table className="data apyx-table">
+                <thead>
+                  <tr>
+                    <th>比率指标</th>
+                    <th className="num">当前比值</th>
+                    <th className="num">偏离 / 折溢价</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>apxUSD / Capped CR</strong><small className="apyx-cell-sub">核心脱锚主锚</small></td>
+                    <td className="num"><strong>{fmtRatio(snap.ratios.apxToCr)}</strong></td>
+                    <td className={`num${(snap.ratios.apxToCrDiscountPct ?? 0) <= -6 ? ' apyx-num-err' : (snap.ratios.apxToCrDiscountPct ?? 0) <= -2.25 ? ' apyx-num-warn' : ''}`}>
+                      {fmtSignedPct(snap.ratios.apxToCrDiscountPct)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>apxUSD / 实时理论 CR<small className="apyx-cell-sub">按 STRC 永续折算</small></td>
+                    <td className="num">{fmtRatio(snap.ratios.apxToEstimatedCr)}</td>
+                    <td className="num">{fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}</td>
+                  </tr>
+                  <tr>
+                    <td>apyUSD / 金库净值<small className="apyx-cell-sub">反映 20 天解锁冷却折价</small></td>
+                    <td className="num">{fmtRatio(snap.ratios.apyToVault)}</td>
+                    <td className="num">{fmtSignedPct(snap.ratios.apyToVaultDiscountPct)}</td>
+                  </tr>
+                  <tr>
+                    <td>apyUSD 隐含价 / 官方净值<small className="apyx-cell-sub">两层脱锚叠加（CR × 金库）</small></td>
+                    <td className="num">{fmtRatio(snap.ratios.apyToOfficialNav)}</td>
+                    <td className="num">{fmtSignedPct(snap.ratios.apyToOfficialNavDiscountPct)}</td>
+                  </tr>
+                  <tr>
+                    <td>apxUSD / (STRC 永续 ÷ 100)<small className="apyx-cell-sub">仅作对照，非协议锚定对象</small></td>
+                    <td className="num">{fmtRatio(snap.ratios.apxToStrc100)}</td>
+                    <td className="num">{fmtSignedPct(snap.ratios.apxToStrc100DiscountPct)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="apyx-ref-foot">
+              距 128 天中位 {fmtSignedPct(snap.ratios.reversionToMedianPct)} · 参考带：常态中位 {snap.reference.calmMedian} · 全部中位 {snap.reference.median128d} · 压力中位 {snap.reference.stressMedian} · P5 低点 {snap.reference.p5Dip} · 关注 &lt;{snap.reference.dipTrigger} · 极端 &lt;{snap.reference.extremeDip}
+            </p>
+          </section>
+        </div>
+        </div>
+      </details>
+      <details className="apyx-details">
+        <summary>
+          <ChevronDown size={15} aria-hidden="true" />
+          <span>合约地址与锚定说明</span>
         </summary>
         <div className="apyx-details-body">
           <p>
-            <strong>锚定机制：</strong>Apyx 2.0 的 <code>apxUSD</code> 并非直接锚定 <code>STRC / 100</code>。二级市场真实合理区间介于
-            赎回净值（Redemption Value，含现金与国债缓冲）与总抵押净值（TCV）之间；链上 Accountable × Chainlink
-            <code> Capped CR</code> 喂价代表封顶于 1.00 的官方抵押率。<code>apyUSD</code> 为 ERC-4626 收益凭证，带 20 天解锁冷却期，
-            因此二级市场折价叠加了 <code>apxUSD / CR</code> 与 <code>apyUSD / 金库净值</code> 两层偏离。
+            <code>apxUSD</code> 不直接锚定 <code>STRC / 100</code>，合理价格以官方 CR（链上 Chainlink <code>Capped CR</code>，封顶 1.00）为准。
+            <code>apyUSD</code> 是带 20 天解锁期的收益凭证，它的折价叠加了 apxUSD 折价与金库折价两层。
           </p>
           <dl className="apyx-addr-grid">
             <div><dt>apxUSD</dt><dd className="apyx-mono">{APYX_CONTRACTS.apxUsd}</dd></div>

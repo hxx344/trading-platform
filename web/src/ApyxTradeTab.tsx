@@ -142,7 +142,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         || cur.mode !== snapMode
         || cur.haltReason !== snapHalt
       ) {
-        setNotice({ tone: 'warning', text: '确认期间配置、钱包/金库状态、Binance 账户或运行状态已变化，已中止启动，请重新核对' });
+        setNotice({ tone: 'warning', text: '确认期间配置、钱包或账户状态有变化，已中止启动，请重新核对' });
         return;
       }
       setBusySync(true);
@@ -163,7 +163,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           }),
           { accepts: reply => reply.status === 'running' && reply.mode === 'live' },
         );
-        if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动 Apyx 实盘模式（CoW 挂单 + Binance STRCUSDT 自动对冲）' });
+        if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动实盘' });
         else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
         await onRefresh();
       } catch (error) {
@@ -186,7 +186,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         }),
         { accepts: reply => reply.status === 'running' && reply.mode === 'observe' },
       );
-      if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动 Apyx 观察模式（零签名虚拟挂单与模拟对冲）' });
+      if (res.state === 'submitted') setNotice({ tone: 'info', text: '已启动观察模式（只模拟，不真实下单）' });
       else if (res.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
       await onRefresh();
     } catch (error) {
@@ -258,24 +258,24 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     const snap = stateRef.current;
     const vaultAddr = snap.wallet.vaultAddress ?? snap.wallet.tradingAddress;
     if (snap.wallet.mode !== 'vault' || !vaultAddr) {
-      setNotice({ tone: 'warning', text: '当前未配置 Vault 代理金库模式' });
+      setNotice({ tone: 'warning', text: '当前不是金库模式' });
       return;
     }
     if (snap.wallet.pendingVaultTxs.length > 0) {
-      setNotice({ tone: 'warning', text: '已有在途 Vault 链上交易正在等待确认，请稍后再试' });
+      setNotice({ tone: 'warning', text: '有链上交易正在等待确认，请稍后再试' });
       return;
     }
     const mode = invalidateMode;
     const activeVaultUids = filterActiveVaultOrders(snap).map(o => o.orderUid);
     if (mode === 'orders') {
       if (activeVaultUids.length === 0) {
-        setNotice({ tone: 'warning', text: '当前没有活动实盘 Vault CoW 挂单；若需作废可能存在的未知挂单，请切换为「递增 orderEpoch 全撤」' });
+        setNotice({ tone: 'warning', text: '当前没有活动挂单；如需作废未知挂单，请改选「作废全部挂单」' });
         return;
       }
       if (activeVaultUids.length > VAULT_MAX_INVALIDATE_BATCH) {
         setNotice({
           tone: 'warning',
-          text: `当前活动 Vault 挂单共 ${activeVaultUids.length} 笔，超过单批链上作废上限 ${VAULT_MAX_INVALIDATE_BATCH} 笔，请切换为「递增 orderEpoch 全撤」`,
+          text: `活动挂单 ${activeVaultUids.length} 笔，超过单次上限 ${VAULT_MAX_INVALIDATE_BATCH} 笔，请改选「作废全部挂单」`,
         });
         return;
       }
@@ -317,7 +317,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       || curEpoch !== snapEpoch
       || (mode === 'orders' && (curUidFingerprint !== snapUidFingerprint || curActiveUids.length === 0 || curActiveUids.length > VAULT_MAX_INVALIDATE_BATCH))
     ) {
-      setNotice({ tone: 'warning', text: '确认期间 Vault 状态、Epoch、在途交易或活动挂单列表已变化，已中止链上作废，请重新核对' });
+      setNotice({ tone: 'warning', text: '确认期间金库状态或挂单有变化，已中止作废，请重新核对' });
       return;
     }
     setBusySync(true);
@@ -348,15 +348,15 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         setNotice({
           tone: 'info',
           text: mode === 'bump_epoch'
-            ? '已广播 Vault bumpOrderEpoch() 主网交易，等待区块确认'
-            : `已广播链上作废 ${activeVaultUids.length} 笔 CoW 挂单交易，等待区块确认`,
+            ? '已发送作废全部挂单交易，等待链上确认'
+            : `已发送作废 ${activeVaultUids.length} 笔挂单的交易，等待链上确认`,
         });
       } else if (res.state === 'recovered') {
         setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
       }
       await onRefresh();
     } catch (error) {
-      handleApiError(error, '发送 Vault 链上作废交易失败');
+      handleApiError(error, '发送链上作废交易失败');
     } finally {
       setBusySync(false);
     }
@@ -367,15 +367,15 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     const snap = stateRef.current;
     const vaultAddr = snap.wallet.vaultAddress ?? snap.wallet.tradingAddress;
     if (snap.wallet.mode !== 'vault' || !vaultAddr) {
-      setNotice({ tone: 'warning', text: '当前未配置 Vault 代理金库模式' });
+      setNotice({ tone: 'warning', text: '当前不是金库模式' });
       return;
     }
     if (snap.wallet.pendingVaultTxs.length > 0) {
-      setNotice({ tone: 'warning', text: '已有在途 Vault 链上交易正在等待确认，请稍后再试' });
+      setNotice({ tone: 'warning', text: '有链上交易正在等待确认，请稍后再试' });
       return;
     }
     if (snap.wallet.vault?.paused === true) {
-      setNotice({ tone: 'warning', text: 'Vault 合约当前已处于链上锁定状态（paused=true），须由冷钱包 Owner 调 unpause() 解锁' });
+      setNotice({ tone: 'warning', text: '金库已在链上锁定，须由冷钱包 Owner 调用 unpause() 解除' });
       return;
     }
     const snapOwner = snap.wallet.vault?.owner ?? null;
@@ -409,7 +409,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       || (cur.wallet.vault?.owner ?? null) !== snapOwner
       || (cur.wallet.vault?.orderEpoch ?? null) !== snapEpoch
     ) {
-      setNotice({ tone: 'warning', text: '确认期间 Vault 状态或挂起交易已变化，已中止链上锁定，请重新核对' });
+      setNotice({ tone: 'warning', text: '确认期间金库状态有变化，已中止锁定，请重新核对' });
       return;
     }
     setBusySync(true);
@@ -432,13 +432,13 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         },
       );
       if (res.state === 'submitted') {
-        setNotice({ tone: 'warning', text: '已广播 Vault.emergencyPause() 主网交易并置为熔断停机，恢复须由冷钱包 Owner 链上调用 unpause()' });
+        setNotice({ tone: 'warning', text: '已发送锁定交易并熔断停机；恢复须由冷钱包 Owner 在链上调用 unpause()' });
       } else if (res.state === 'recovered') {
         setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
       }
       await onRefresh();
     } catch (error) {
-      handleApiError(error, '触发 Vault emergencyPause 失败');
+      handleApiError(error, '锁定金库失败');
     } finally {
       setBusySync(false);
     }
@@ -611,7 +611,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     try {
       const next = await api<ApyxExecStateView>(`${APYX_EXEC_BASE}/cancel-auto-resume`, { body: {}, timeoutMs: 15_000 });
       onCommit?.(next);
-      setNotice({ tone: 'info', text: '已取消重启自动恢复，当前保持停止' });
+      setNotice({ tone: 'info', text: '已取消自动恢复，保持停止' });
       await onRefresh();
     } catch (error) {
       handleApiError(error, '取消自动恢复失败');
@@ -639,32 +639,32 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
     {state.autoResume?.state === 'pending' ? (
       <Callout tone="info" action={{ label: cancelingAutoResume ? '取消中…' : '取消自动恢复', onClick: () => void handleCancelAutoResume() }}>
-        <strong>重启自动恢复核验中：</strong>
+        <strong>自动恢复核验中：</strong>
         {state.autoResume.message}
         {state.autoResume.lastError ? `（最近未就绪：${state.autoResume.lastError}）` : ''}
       </Callout>
     ) : state.autoResume?.state === 'resumed' && state.autoResume.at !== dismissedAutoResumeAt ? (
       <Callout tone="info" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>重启自动恢复：</strong>{state.autoResume.message}
+        <strong>已自动恢复：</strong>{state.autoResume.message}
       </Callout>
     ) : state.autoResume?.state === 'blocked' && state.autoResume.at !== dismissedAutoResumeAt ? (
       <Callout tone="warning" action={{ label: '知道了', onClick: () => setDismissedAutoResumeAt(state.autoResume?.at ?? null) }}>
-        <strong>重启自动恢复已阻止：</strong>{state.autoResume.message}
+        <strong>自动恢复被阻止：</strong>{state.autoResume.message}
       </Callout>
     ) : null}
     {state.haltReason ? (
       <Callout tone="error">
-        <strong>熔断停机原因：</strong>{state.haltReason}
+        <strong>已熔断停机：</strong>{state.haltReason}
       </Callout>
     ) : null}
     {state.cooldownReason ? (
       <Callout tone="warning">
-        <strong>急跌熔断冷却中：</strong>{state.cooldownReason}（解除时间 {fmtDateTime(state.cooldownUntil)}）
+        <strong>急跌熔断冷却中：</strong>{state.cooldownReason}（{fmtDateTime(state.cooldownUntil)} 解除）
       </Callout>
     ) : null}
     {state.blockReason && !state.cooldownReason ? (
       <Callout tone="warning">
-        <strong>当前暂不挂新买单：</strong>{state.blockReason}
+        <strong>暂停挂新买单：</strong>{state.blockReason}
       </Callout>
     ) : null}
 
@@ -678,13 +678,13 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         </span>
         {isVault ? (
           <span className={`apyx-pill ${state.wallet.vault?.paused ? 'err' : 'info'}`}>
-            ERC-1271 金库 {shortHex(state.wallet.vaultAddress, 6, 4)}{state.wallet.vault?.paused ? ' · 已锁定' : ''}
+            金库 {shortHex(state.wallet.vaultAddress, 6, 4)}{state.wallet.vault?.paused ? ' · 已锁定' : ''}
           </span>
         ) : state.wallet.configured ? (
           <span className="apyx-pill muted">EOA {shortHex(state.wallet.address, 6, 4)}</span>
         ) : null}
         <span className={`apyx-pill ${canStartLive ? 'ok' : 'warn'}`}>
-          {canStartLive ? '实盘预检通过' : `实盘待就绪（${effectiveBlockers.length} 项）`}
+          {canStartLive ? '实盘可启动' : `实盘未就绪（${effectiveBlockers.length} 项）`}
         </span>
         {state.sessionId ? <span className="apyx-mono-sub">会话 {state.sessionId}</span> : null}
       </div>
@@ -715,8 +715,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     {effectiveBlockers.length > 0 ? (
       <section className="apyx-card" aria-label="实盘启动前检查清单">
         <div className="apyx-card-head">
-          <h3><AlertTriangle size={14} aria-hidden="true" /> 实盘就绪阻断项（须全部消除才可启动实盘）</h3>
-          <a href="#/apyx/wallet" className="button secondary">前往热钱包与授权</a>
+          <h3><AlertTriangle size={14} aria-hidden="true" /> 启动实盘前需处理</h3>
+          <a href="#/apyx/wallet" className="button secondary">前往钱包与授权</a>
         </div>
         <ul className="apyx-list">
           {effectiveBlockers.map((item, idx) => <li key={idx}>{item}</li>)}
@@ -727,23 +727,22 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     {isVault ? (
       <section className="apyx-card apyx-danger-zone" aria-label="Vault 链上紧急处置">
         <div className="apyx-card-head">
-          <h3><Lock size={14} aria-hidden="true" /> Vault 链上紧急处置（Operator 代理执行 · 二次确认保护）</h3>
+          <h3><Lock size={14} aria-hidden="true" /> 金库紧急处置</h3>
           <div className="apyx-pill-row">
             <span className="apyx-pill info">Epoch {state.wallet.vault?.orderEpoch ?? '—'}</span>
             <span className="apyx-pill muted">活动挂单 {activeVaultOrders.length} 笔</span>
             {state.wallet.pendingVaultTxs.length > 0 ? (
-              <span className="apyx-pill warn">在途 Vault 交易 {state.wallet.pendingVaultTxs.length} 笔</span>
+              <span className="apyx-pill warn">待确认交易 {state.wallet.pendingVaultTxs.length} 笔</span>
             ) : null}
           </div>
         </div>
         <p className="apyx-ref-foot">
-          护栏摘要：{vaultGuardSummaryText(state.wallet.vault)} · 仅在需要强制上链作废或紧急锁仓时使用，均消耗 Operator ETH Gas。
+          护栏：{vaultGuardSummaryText(state.wallet.vault)}。以下操作由 Operator 上链执行，消耗 ETH Gas。
         </p>
         <div className="apyx-vault-emg-grid">
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3>链上作废活动挂单 / 递增 Epoch</h3>
-              <span className="apyx-pill muted">Operator 白名单</span>
+              <h3>作废挂单</h3>
             </div>
             <div className="apyx-field">
               <label htmlFor="apyx-vault-inv-mode">作废范围</label>
@@ -752,8 +751,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 value={invalidateMode}
                 onChange={e => setInvalidateMode(e.target.value as 'orders' | 'bump_epoch')}
               >
-                <option value="orders">作废当前活动挂单（invalidateOrders · {activeVaultOrders.length} 笔）</option>
-                <option value="bump_epoch">递增 orderEpoch（bumpOrderEpoch · O(1) 全撤）</option>
+                <option value="orders">作废当前活动挂单（{activeVaultOrders.length} 笔）</option>
+                <option value="bump_epoch">作废全部挂单（递增 Epoch）</option>
               </select>
             </div>
             <div className="apyx-btn-row">
@@ -764,25 +763,25 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 onClick={() => void handleVaultInvalidateOrders()}
               >
                 <ZapOff size={14} aria-hidden="true" />{' '}
-                {invalidateMode === 'bump_epoch' ? '链上递增 Epoch 全撤' : `链上作废活动挂单 (${activeVaultOrders.length})`}
+                {invalidateMode === 'bump_epoch' ? '链上作废全部挂单' : `链上作废活动挂单 (${activeVaultOrders.length})`}
               </button>
             </div>
             {invalidateMode === 'orders' && overInvalidateBatch ? (
               <p className="apyx-ref-foot apyx-num-warn">
-                当前活动单超过 {VAULT_MAX_INVALIDATE_BATCH} 笔合约上限，请切换「递增 orderEpoch」全撤。
+                活动挂单超过 {VAULT_MAX_INVALIDATE_BATCH} 笔上限，请改选「作废全部挂单」。
               </p>
             ) : null}
           </div>
 
           <div className="apyx-subcard apyx-danger-subcard">
             <div className="apyx-subcard-head">
-              <h3>链上锁定金库 (emergencyPause)</h3>
+              <h3>锁定金库</h3>
               <span className={`apyx-pill ${state.wallet.vault?.paused ? 'err' : 'warn'}`}>
-                {state.wallet.vault?.paused ? '已链上锁定' : '不可逆单向锁'}
+                {state.wallet.vault?.paused ? '已锁定' : '无法自行解除'}
               </span>
             </div>
             <p className="apyx-ref-foot apyx-num-err">
-              危险提示：触发 <code>emergencyPause()</code> 锁死金库后，Operator 无法自行恢复，必须由冷钱包 Owner 在链上调用 <code>unpause()</code> 才能解除！
+              危险：锁定后所有 CoW 签名失效，Operator 与服务器都无法解除，只能由冷钱包 Owner 在链上调用 <code>unpause()</code>。
             </p>
             <div className="apyx-btn-row">
               <button
@@ -792,7 +791,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 onClick={() => void handleVaultEmergencyPause()}
               >
                 <ShieldAlert size={14} aria-hidden="true" />{' '}
-                {state.wallet.vault?.paused ? '金库已锁死 (等待 Owner unpause)' : '链上锁定金库 (emergencyPause)'}
+                {state.wallet.vault?.paused ? '已锁定，等待 Owner 解除' : '链上锁定金库 (emergencyPause)'}
               </button>
             </div>
           </div>
@@ -803,9 +802,9 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     <div className="apyx-kpis">
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>保守实时定价锚</span>
+          <span>定价锚</span>
           <span className={`apyx-pill ${state.anchor.ok ? (state.anchor.strcAdjusted ? 'warn' : 'ok') : 'err'}`}>
-            {state.anchor.ok ? (state.anchor.strcAdjusted ? 'STRC 下行折算' : '官方 CR 锚') : '不可用'}
+            {state.anchor.ok ? (state.anchor.strcAdjusted ? 'STRC 下跌折算' : '官方 CR') : '不可用'}
           </span>
         </div>
         <strong className="num">{fmtRatio(state.anchor.anchorCr, 6)}</strong>
@@ -815,55 +814,55 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       </div>
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>在途 CoW 买单 / 剩余额度</span>
+          <span>在途买单 / 剩余额度</span>
           <span className="apyx-kpi-tag">总上限 ${state.config.maxTotalUsdc}</span>
         </div>
         <strong className="num">${state.summary.activeBuyNotionalUsdc.toFixed(0)} / ${state.summary.remainingBudgetUsdc.toFixed(0)}</strong>
         <small>
-          在途单数 {state.summary.activeOrderCount}
+          共 {state.summary.activeOrderCount} 笔
           {state.summary.rolloverOrderCount > 0
-            ? ` · 临期接力/待最终化 ${state.summary.rolloverOrderCount} 笔（毛名义 $${state.summary.grossBuyNotionalUsdc.toFixed(0)}）`
-            : ' · 临期重叠接力 0 空档 · 改价撤单等待最终链核验'}
+            ? ` · 接力中 ${state.summary.rolloverOrderCount} 笔（合计 $${state.summary.grossBuyNotionalUsdc.toFixed(0)}）`
+            : ''}
         </small>
       </div>
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>活跃持仓（apxUSD / STRC 空单）</span>
-          {state.summary.attentionPositionCount > 0 ? <span className="apyx-pill err">待人工 {state.summary.attentionPositionCount}</span> : null}
+          <span>当前持仓</span>
+          {state.summary.attentionPositionCount > 0 ? <span className="apyx-pill err">待处理 {state.summary.attentionPositionCount}</span> : null}
         </div>
         <strong className="num">{state.summary.heldApxUsd.toFixed(2)} apx / -{state.summary.netShortStrcQty} STRC</strong>
-        <small>持仓成本 ${state.summary.heldCostUsdc.toFixed(2)} · 活跃仓位 {state.summary.openPositionCount}</small>
+        <small>成本 ${state.summary.heldCostUsdc.toFixed(2)} · {state.summary.openPositionCount} 笔</small>
       </div>
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
-          <span>当日已实现净盈亏</span>
-          <span className="apyx-kpi-tag">熔断 -${state.config.maxDailyLossUsd}</span>
+          <span>今日盈亏</span>
+          <span className="apyx-kpi-tag">亏损上限 -${state.config.maxDailyLossUsd}</span>
         </div>
         <strong className={`num${state.summary.todayRealizedPnlUsd > 0 ? ' apyx-num-ok' : state.summary.todayRealizedPnlUsd < 0 ? ' apyx-num-err' : ''}`}>
           {state.summary.todayRealizedPnlUsd >= 0 ? '+' : ''}${state.summary.todayRealizedPnlUsd.toFixed(2)}
         </strong>
-        <small>对冲比率 {(state.config.hedgeRatio * 100).toFixed(0)}% · 目标回归 {state.config.exitTargetRatio}</small>
+        <small>对冲 {(state.config.hedgeRatio * 100).toFixed(0)}% · 退出目标 {state.config.exitTargetRatio}</small>
       </div>
     </div>
 
     <section className="apyx-card" aria-label="三档梯度挂单预演与在途订单">
       <div className="apyx-card-head">
-        <h3>CoW Swap apxUSD / USDC 梯度挂单预演（仅 Fill-or-Kill · 折价 ≥ 8%）</h3>
-        <span className="apyx-mono-sub">TTL {state.config.orderTtlSec}s · 提前 {state.config.refreshLeadSec}s 接力（0 空档） · 偏移 {state.config.repriceThresholdBps}bp 改价</span>
+        <h3>分档买单（仅 Fill-or-Kill，折价 ≥ 8%）</h3>
+        <span className="apyx-mono-sub">有效期 {state.config.orderTtlSec}s · 提前 {state.config.refreshLeadSec}s 接力 · 偏离 {state.config.repriceThresholdBps}bp 改价</span>
       </div>
       <div className="table-wrap">
         <table className="data apyx-table apyx-exec-table">
           <thead>
             <tr>
               <th>档位</th>
-              <th className="num">相对锚折价</th>
+              <th className="num">折价</th>
               <th className="num">挂单金额 (USDC)</th>
-              <th className="num">目标限价 ($)</th>
+              <th className="num">限价 ($)</th>
               <th className="num">预计买入 apxUSD</th>
-              <th className="num">折算 STRC 空单</th>
-              <th>对冲预检</th>
-              {isVault ? <th>金库护栏</th> : null}
-              <th>当前 CoW 挂单</th>
+              <th className="num">STRC 空单</th>
+              <th>对冲</th>
+              {isVault ? <th>护栏</th> : null}
+              <th>当前挂单</th>
             </tr>
           </thead>
           <tbody>
@@ -884,8 +883,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 </td>
                 {isVault ? (
                   <td>
-                    {t.vaultAllowed ? <span className="apyx-pill ok">护栏通过</span> : <>
-                      <span className="apyx-pill err" title={t.vaultBlockReason ?? undefined}>链上拦截</span>
+                    {t.vaultAllowed ? <span className="apyx-pill ok">通过</span> : <>
+                      <span className="apyx-pill err" title={t.vaultBlockReason ?? undefined}>被拦截</span>
                       {t.vaultBlockReason ? <small className="apyx-cell-sub apyx-num-err">{t.vaultBlockReason}</small> : null}
                     </>}
                   </td>
@@ -910,31 +909,31 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
 
     <section className="apyx-card" aria-label="活跃持仓与对冲腿">
       <div className="apyx-card-head">
-        <h3>活跃持仓与 Binance STRCUSDT 对冲管理</h3>
-        <span className="apyx-mono-sub">最长持仓 {state.config.maxHoldHours}h 自动触发回归退出</span>
+        <h3>持仓与对冲</h3>
+        <span className="apyx-mono-sub">持仓超过 {state.config.maxHoldHours}h 自动退出</span>
       </div>
       <div className="table-wrap">
         <table className="data apyx-table apyx-exec-table">
           <thead>
             <tr>
-              <th>仓位 / 模式</th>
+              <th>仓位</th>
               <th>状态</th>
               <th className="num">持有 apxUSD</th>
               <th className="num">入场均价 / 成本</th>
               <th className="num">STRC 目标 / 已空 / 已平</th>
               <th className="num">开空均价</th>
-              <th>异常说明 / 操作</th>
+              <th>异常 / 操作</th>
             </tr>
           </thead>
           <tbody>
             {state.activePositions.length === 0 ? (
-              <tr><td colSpan={7}><TableEmpty>当前无活跃持仓</TableEmpty></td></tr>
+              <tr><td colSpan={7}><TableEmpty>暂无持仓</TableEmpty></td></tr>
             ) : state.activePositions.map(pos => (
               <tr key={pos.id}>
                 <td>
                   <strong className="apyx-mono">{pos.id.slice(0, 8)}</strong>
                   <small className="apyx-cell-sub">
-                    {pos.mode === 'live' ? '实盘' : '观察'} · {pos.walletMode === 'vault' ? 'Vault' : 'EOA'} · {fmtDateTime(pos.openedAt)}
+                    {pos.mode === 'live' ? '实盘' : '观察'} · {pos.walletMode === 'vault' ? '金库' : 'EOA'} · {fmtDateTime(pos.openedAt)}
                   </small>
                 </td>
                 <td><span className={`apyx-pill ${POS_STATUS_TONES[pos.status]}`}>{POS_STATUS_LABELS[pos.status]}</span></td>
@@ -977,11 +976,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
 
     <section className="apyx-card" aria-label="参数与风控设置">
       <div className="apyx-card-head">
-        <h3>档位、对冲与风控熔断参数（修订 v{state.configRevision}）</h3>
+        <h3>参数设置（v{state.configRevision}）</h3>
         <div className="apyx-btn-row">
           {revOutdated ? (
             <button type="button" className="button secondary" onClick={() => setDraftState({ rev: state.configRevision, dirty: false, draft: configToDraft(state.config) })}>
-              载入最新修订 v{state.configRevision}
+              载入最新 v{state.configRevision}
             </button>
           ) : null}
           <button type="button" className="button primary" disabled={busy || !draftState.dirty} onClick={() => void handleSaveConfig()}>
@@ -990,11 +989,11 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         </div>
       </div>
 
-      {revOutdated ? <Callout tone="warning">服务端参数已被其他页面更新至 v{state.configRevision}，您的草稿已保留；可载入最新修订后重新修改。</Callout> : null}
+      {revOutdated ? <Callout tone="warning">参数已在别处更新到 v{state.configRevision}，你的草稿还在，可载入最新版本后再改。</Callout> : null}
 
       <div className="apyx-subcard">
         <div className="apyx-subcard-head">
-          <h3>买入脱锚档位（强约束：相对保守锚折价 ≥ 8.0%）</h3>
+          <h3>买入档位（折价需 ≥ 8%）</h3>
           <button
             type="button"
             className="button secondary"
@@ -1051,10 +1050,10 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       <div className="apyx-form-grid">
         <div className="apyx-field"><label htmlFor="apyx-cfg-max">总仓位上限 (USDC)</label><input id="apyx-cfg-max" type="text" value={draft.maxTotalUsdc} onChange={e => mutateDraft(d => ({ ...d, maxTotalUsdc: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-ttl">CoW 挂单有效期 (120–300s)</label><input id="apyx-cfg-ttl" type="text" value={draft.orderTtlSec} onChange={e => mutateDraft(d => ({ ...d, orderTtlSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-lead">到期前接力提前量 (10–120s)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-reprice">锚偏离重挂阈值 (bps)</label><input id="apyx-cfg-reprice" type="text" value={draft.repriceThresholdBps} onChange={e => mutateDraft(d => ({ ...d, repriceThresholdBps: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-lead">提前接力 (10–120s)</label><input id="apyx-cfg-lead" type="text" value={draft.refreshLeadSec} onChange={e => mutateDraft(d => ({ ...d, refreshLeadSec: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-reprice">偏离多少重新挂单 (bps)</label><input id="apyx-cfg-reprice" type="text" value={draft.repriceThresholdBps} onChange={e => mutateDraft(d => ({ ...d, repriceThresholdBps: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-hr">STRC 对冲比率 (0.50–1.00)</label><input id="apyx-cfg-hr" type="text" value={draft.hedgeRatio} onChange={e => mutateDraft(d => ({ ...d, hedgeRatio: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-exit">回归退出目标比率</label><input id="apyx-cfg-exit" type="text" value={draft.exitTargetRatio} onChange={e => mutateDraft(d => ({ ...d, exitTargetRatio: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-exit">退出目标比率</label><input id="apyx-cfg-exit" type="text" value={draft.exitTargetRatio} onChange={e => mutateDraft(d => ({ ...d, exitTargetRatio: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-exitdisc">退出卖单让利 (bps)</label><input id="apyx-cfg-exitdisc" type="text" value={draft.exitDiscountBps} onChange={e => mutateDraft(d => ({ ...d, exitDiscountBps: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-hold">最长持仓时长 (小时)</label><input id="apyx-cfg-hold" type="text" value={draft.maxHoldHours} onChange={e => mutateDraft(d => ({ ...d, maxHoldHours: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-slip1">对冲第1轮滑点 (bps)</label><input id="apyx-cfg-slip1" type="text" value={draft.hedgeSlip1Bps} onChange={e => mutateDraft(d => ({ ...d, hedgeSlip1Bps: e.target.value }))} /></div>
@@ -1070,25 +1069,25 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <div className="apyx-field"><label htmlFor="apyx-cfg-d1m">STRC 1m 急跌撤单 (%)</label><input id="apyx-cfg-d1m" type="text" value={draft.strcDrop1mPct} onChange={e => mutateDraft(d => ({ ...d, strcDrop1mPct: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-d5m">STRC 5m 急跌撤单 (%)</label><input id="apyx-cfg-d5m" type="text" value={draft.strcDrop5mPct} onChange={e => mutateDraft(d => ({ ...d, strcDrop5mPct: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-cd">急跌冷却时长 (秒)</label><input id="apyx-cfg-cd" type="text" value={draft.strcCooldownSec} onChange={e => mutateDraft(d => ({ ...d, strcCooldownSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-crstep">CR 单轮下移熔断 (%)</label><input id="apyx-cfg-crstep" type="text" value={draft.crDropStepPct} onChange={e => mutateDraft(d => ({ ...d, crDropStepPct: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-crstep">CR 单轮下跌熔断 (%)</label><input id="apyx-cfg-crstep" type="text" value={draft.crDropStepPct} onChange={e => mutateDraft(d => ({ ...d, crDropStepPct: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-mincr">CR 绝对下限</label><input id="apyx-cfg-mincr" type="text" value={draft.minCappedCr} onChange={e => mutateDraft(d => ({ ...d, minCappedCr: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-loss">当日最大亏损熔断 ($)</label><input id="apyx-cfg-loss" type="text" value={draft.maxDailyLossUsd} onChange={e => mutateDraft(d => ({ ...d, maxDailyLossUsd: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-rpcstale">主网 RPC 陈旧上限 (秒)</label><input id="apyx-cfg-rpcstale" type="text" value={draft.maxRpcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxRpcStaleSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-strcstale">STRC 报价陈旧上限 (秒)</label><input id="apyx-cfg-strcstale" type="text" value={draft.maxStrcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxStrcStaleSec: e.target.value }))} /></div>
-        <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 警戒下限（0 = 零 Gas 纯短有效期模式）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-rpcstale">RPC 数据最长延迟 (秒)</label><input id="apyx-cfg-rpcstale" type="text" value={draft.maxRpcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxRpcStaleSec: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-strcstale">STRC 报价最长延迟 (秒)</label><input id="apyx-cfg-strcstale" type="text" value={draft.maxStrcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxStrcStaleSec: e.target.value }))} /></div>
+        <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 下限（0 = 不预留 Gas）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
       </div>
     </section>
 
     <section className="apyx-card" aria-label="近期 CoW 订单流水">
       <div className="apyx-card-head">
-        <h3>近期 CoW Swap 限价单记录（最近 30 条）</h3>
+        <h3>最近 CoW 订单</h3>
       </div>
       <div className="table-wrap">
         <table className="data apyx-table apyx-exec-table">
           <thead>
             <tr>
               <th>时间 / UID</th>
-              <th>方向 / 签名</th>
+              <th>方向</th>
               <th>状态</th>
               <th className="num">限价 / 锚</th>
               <th className="num">挂单量</th>
@@ -1098,7 +1097,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           </thead>
           <tbody>
             {state.recentOrders.length === 0 ? (
-              <tr><td colSpan={7}><TableEmpty>暂无 CoW 订单记录</TableEmpty></td></tr>
+              <tr><td colSpan={7}><TableEmpty>暂无订单</TableEmpty></td></tr>
             ) : state.recentOrders.map(o => (
               <tr key={o.orderUid}>
                 <td>
@@ -1108,7 +1107,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 <td>
                   {o.side === 'buy_apx' ? `买 apxUSD${o.discountPct !== null ? ` (-${o.discountPct}%)` : ''}` : '卖 apxUSD 退出'}
                   <small className="apyx-cell-sub">
-                    {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `Vault(${o.signingScheme})` : 'EOA'}
+                    {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `金库(${o.signingScheme})` : 'EOA'}
                   </small>
                 </td>
                 <td><span className={`apyx-pill ${o.status === 'filled' ? 'ok' : o.status === 'open' ? 'info' : o.status === 'rejected' || o.status === 'unknown' ? 'err' : 'muted'}`}>{COW_STATUS_LABELS[o.status] ?? o.status}</span></td>

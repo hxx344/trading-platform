@@ -256,7 +256,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       if (ctrl.signal.aborted || (stateRef.current.wallet.vaultAddress ?? '') !== snapVault) return;
       if (!receipt) {
         if (!silent) {
-          setNotice({ tone: 'info', text: '交易仍在以太坊主网等待打包确认，稍后可再次点击查回执' });
+          setNotice({ tone: 'info', text: '交易还在等待链上确认，稍后再查' });
         }
         return;
       }
@@ -265,8 +265,8 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       setNotice({
         tone: receipt.status === 'confirmed' ? 'info' : 'error',
         text: receipt.status === 'confirmed'
-          ? `「${labelSnap}」已上链确认（区块 #${receipt.blockNumber ?? '—'}），金库状态已刷新`
-          : `「${labelSnap}」在链上回滚（reverted），请检查 Etherscan 详情`,
+          ? `「${labelSnap}」已确认（区块 #${receipt.blockNumber ?? '—'}）`
+          : `「${labelSnap}」链上执行失败（reverted），请到 Etherscan 查看`,
       });
       await onRefresh();
     } catch (error) {
@@ -312,7 +312,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       await switchToEthereumMainnet(activeWallet.provider);
       const conn = await readBrowserWalletState(activeWallet.provider);
       setWalletConn(conn);
-      setNotice({ tone: 'info', text: '已切换至以太坊主网（chainId = 1）' });
+      setNotice({ tone: 'info', text: '已切换到以太坊主网' });
     } catch (error) {
       setNotice({ tone: 'error', text: formatBrowserWalletError(error, '切换网络失败') });
     } finally {
@@ -415,21 +415,21 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
 
       if (mode === 'safe') {
         if (!isIdentityStillMatch()) {
-          setNotice({ tone: 'warning', text: '生成载荷期间金库绑定或链上所有权状态已变更，请核对后重新导出' });
+          setNotice({ tone: 'warning', text: '生成期间金库或 Owner 有变化，请核对后重新导出' });
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'info', text: `已生成「${opts.title}」离线载荷，可直接下载 Safe JSON 导入多签或复制 Calldata` });
+        setNotice({ tone: 'info', text: `已生成「${opts.title}」，可下载 Safe JSON 或复制 data` });
         return;
       }
 
       if (!activeWallet) {
         if (!isIdentityStillMatch()) {
-          setNotice({ tone: 'warning', text: '生成载荷期间金库绑定或链上所有权状态已变更，请核对后重新导出' });
+          setNotice({ tone: 'warning', text: '生成期间金库或 Owner 有变化，请核对后重新导出' });
           return;
         }
         setExportedPreview(preview);
-        setNotice({ tone: 'warning', text: '未检测到浏览器钱包插件，已为你生成离线 Safe JSON / Calldata 载荷' });
+        setNotice({ tone: 'warning', text: '未检测到钱包插件，已生成 Safe JSON 供离线签名' });
         return;
       }
 
@@ -443,7 +443,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       }
 
       if (!isIdentityStillMatch()) {
-        setNotice({ tone: 'warning', text: '连接钱包期间金库绑定或链上所有权状态已变更，已中止签名，请核对后重试' });
+        setNotice({ tone: 'warning', text: '连接期间金库或 Owner 有变化，已中止签名，请核对后重试' });
         return;
       }
 
@@ -500,7 +500,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
       await verifyWalletVault(activeWallet.provider, binding, body, opts.requirePendingOwner ? requiredFrom : snapIdentity.pendingOwner);
       // 弹窗确认返回后防漂移复核（L091）：若金库绑定或 Owner / pendingOwner 在弹窗期间发生变化，中止广播
       if (!dialog.isAlive() || !isIdentityStillMatch() || blockerFor(body)) {
-        setNotice({ tone: 'warning', text: '确认期间金库绑定或链上所有权状态已变更，已中止签名，请核对后重试' });
+        setNotice({ tone: 'warning', text: '确认期间金库或 Owner 有变化，已中止签名，请核对后重试' });
         return;
       }
       const latestW = stateRef.current.wallet;
@@ -521,7 +521,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         vaultAddress: latestW.vaultAddress ?? undefined,
       });
       setPendingTx({ txHash: sent.txHash, label: opts.title, status: 'pending' });
-      setNotice({ tone: 'info', text: `已发送「${opts.title}」交易（${shortHex(sent.txHash, 10, 6)}），正在等待以太坊主网确认…` });
+      setNotice({ tone: 'info', text: `已发送「${opts.title}」（${shortHex(sent.txHash, 10, 6)}），等待链上确认…` });
 
       pollAbortRef.current?.abort();
       const ctrl = new AbortController();
@@ -532,9 +532,9 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         clearPendingBrowserTx();
         setPendingTx({ txHash: sent.txHash, label: opts.title, status: receipt.status });
         if (receipt.status === 'confirmed') {
-          setNotice({ tone: 'info', text: `「${opts.title}」已上链确认（区块 #${receipt.blockNumber ?? '—'}），金库状态已刷新` });
+          setNotice({ tone: 'info', text: `「${opts.title}」已确认（区块 #${receipt.blockNumber ?? '—'}）` });
         } else {
-          setNotice({ tone: 'error', text: `「${opts.title}」在链上回滚（reverted），请检查余额或 Etherscan 详情` });
+          setNotice({ tone: 'error', text: `「${opts.title}」链上执行失败（reverted），请检查余额或到 Etherscan 查看` });
         }
         await onRefresh();
       } catch (pollErr) {
@@ -657,34 +657,34 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
     ? canSignAcceptOwnership
     : canSignOwnerTx;
   const ownerBtnTip = !activeWallet
-    ? '当前浏览器未检测到 MetaMask / Rabby 等钱包插件，可使用右侧「导出 Safe JSON」'
+    ? '未检测到钱包插件，可改用「Safe / Calldata」导出'
     : !walletConn
-      ? '请先点击上方「连接冷钱包」'
+      ? '请先连接钱包'
       : !walletConn.isMainnet
-        ? '请先将钱包切换至以太坊主网'
+        ? '请先切换到以太坊主网'
         : !ownerAddr
-          ? '尚未读到链上金库 Owner，请先刷新状态后再签名'
+          ? '还没读到金库 Owner，请先刷新'
           : !ownerMatchesConnected
-            ? `当前连接账号不是金库 Owner（须为 ${shortHex(ownerAddr, 8, 6)}）`
+            ? `当前账号不是金库 Owner（应为 ${shortHex(ownerAddr, 8, 6)}）`
             : undefined;
   const depositBtnTip = !activeWallet
-    ? '当前浏览器未检测到钱包插件，可复制金库地址手工转账或导出 Safe JSON'
+    ? '未检测到钱包插件，可复制金库地址手动转账'
     : !walletConn
-      ? '请先点击上方「连接冷钱包」'
+      ? '请先连接钱包'
       : !walletConn.isMainnet
-        ? '请先将钱包切换至以太坊主网'
+        ? '请先切换到以太坊主网'
         : undefined;
   const advWalletBtnTip = advDraft.action === 'acceptOwnership'
     ? (!pendingOwnerAddr && !stateReadUnauthorized
-      ? '当前链上无待接收的 pendingOwner，无法执行所有权接管'
+      ? '没有待接收的新 Owner，无法接管'
       : !activeWallet
-        ? '当前浏览器未检测到 MetaMask / Rabby 等钱包插件，可使用右侧「导出 Safe JSON」'
+        ? '未检测到钱包插件，可改用「Safe / Calldata」导出'
         : !walletConn
-          ? '请先点击上方「连接冷钱包」'
+          ? '请先连接钱包'
           : !walletConn.isMainnet
-            ? '请先将钱包切换至以太坊主网'
+            ? '请先切换到以太坊主网'
             : pendingOwnerAddr && !pendingOwnerMatchesConnected
-              ? `当前连接账号不是待接收的新 Owner（须为 ${shortHex(pendingOwnerAddr, 8, 6)}）`
+              ? `当前账号不是待接收的新 Owner（应为 ${shortHex(pendingOwnerAddr, 8, 6)}）`
               : undefined)
     : ownerBtnTip;
 
@@ -703,16 +703,16 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         <div className="apyx-card-head">
           <div className="apyx-ready-title">
             <CheckCircle2 size={16} className="apyx-num-ok" aria-hidden="true" />
-            <h3>金库合约、资金与授权已全部就绪，可以启动实盘</h3>
+            <h3>金库已就绪，可以启动实盘</h3>
           </div>
-          <a href="#/apyx/trade" className="button primary">前往执行台开跑</a>
+          <a href="#/apyx/trade" className="button primary">去启动实盘</a>
         </div>
       </section>
     ) : (
       <section className="apyx-card" aria-label="开跑前 3 步检查清单">
         <div className="apyx-card-head">
-          <h3><ShieldCheck size={15} aria-hidden="true" /> 开跑前 3 步检查清单</h3>
-          <span className="apyx-pill info">完成后即可在「CoW 执行与对冲」开启实盘</span>
+          <h3><ShieldCheck size={15} aria-hidden="true" /> 启动前检查</h3>
+          <span className="apyx-pill info">完成后可启动实盘</span>
         </div>
         <div className="apyx-checklist">
           {checklist.steps.map(step => (
@@ -735,10 +735,10 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
     {v?.paused === true ? (
       <section className="apyx-card apyx-danger-zone" aria-label="金库已链上锁定">
         <div className="apyx-card-head">
-          <h3><ShieldAlert size={15} className="apyx-num-err" aria-hidden="true" /> 金库已链上锁定（paused = true）</h3>
-          <span className="apyx-pill err">所有 CoW 签名已被合约拒绝</span>
+          <h3><ShieldAlert size={15} className="apyx-num-err" aria-hidden="true" /> 金库已锁定</h3>
+          <span className="apyx-pill err">CoW 签名全部失效</span>
         </div>
-        <p className="apyx-ref-foot">{unpauseError ?? '核对风险已解除后，可由冷钱包 Owner 在链上执行 unpause() 恢复交易。'}</p>
+        <p className="apyx-ref-foot">{unpauseError ?? '确认风险解除后，用冷钱包 Owner 调用 unpause() 恢复交易。'}</p>
         <div className="apyx-btn-row">
           <button
             type="button"
@@ -748,7 +748,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
             onClick={() => handleQuickUnpause('wallet')}
           >
             {busy === 'unpause-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Unlock size={14} aria-hidden="true" />}
-            钱包一键解除锁定 (unpause)
+            用钱包解除锁定 (unpause)
           </button>
           <button type="button" className="button secondary" disabled={busy !== null || !!unpauseError} onClick={() => handleQuickUnpause('safe')}>
             <Download size={14} aria-hidden="true" /> 导出 Safe JSON
@@ -760,8 +760,8 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
     {/* 3. 冷钱包 Owner 快捷操作台 */}
     <section className="apyx-card" aria-label="冷钱包 Owner 快捷操作台">
       <div className="apyx-card-head">
-        <h3><Wallet size={15} aria-hidden="true" /> 冷钱包 Owner 快捷操作台</h3>
-        <span className="apyx-pill info">浏览器钱包直签 · Safe JSON 一键导出 · 服务器绝不碰 Owner 私钥</span>
+        <h3><Wallet size={15} aria-hidden="true" /> 冷钱包 Owner 操作</h3>
+        <span className="apyx-pill info">服务器不接触 Owner 私钥</span>
       </div>
 
       {/* 浏览器钱包连接状态条 */}
@@ -781,7 +781,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           {!walletConn ? (
             <button type="button" className="button primary" disabled={busy !== null} onClick={() => void handleConnectWallet()}>
               {busy === 'connect' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Wallet size={14} aria-hidden="true" />}
-              连接 {activeWallet?.name ?? '浏览器钱包'}（直签免复制）
+              连接 {activeWallet?.name ?? '浏览器钱包'}
             </button>
           ) : <>
             <span className="apyx-pill info">{activeWallet?.name ?? '钱包'} · {shortHex(walletConn.address, 8, 6)}</span>
@@ -790,17 +790,17 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
             </span>
             {ownerAddr ? (
               <span className={`apyx-pill ${ownerMatchesConnected ? 'ok' : 'warn'}`}>
-                {ownerMatchesConnected ? '与金库 Owner 一致' : `非金库 Owner（应为 ${shortHex(ownerAddr, 6, 4)}）`}
+                {ownerMatchesConnected ? '是金库 Owner' : `非金库 Owner（应为 ${shortHex(ownerAddr, 6, 4)}）`}
               </span>
             ) : null}
             {!walletConn.isMainnet ? (
               <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleSwitchMainnet()}>
-                切换至以太坊主网
+                切换到以太坊主网
               </button>
             ) : null}
           </>}
         </> : (
-          <span className="apyx-pill muted">未检测到浏览器钱包插件 · 可使用已启用的 Safe / Calldata 操作离线签名</span>
+          <span className="apyx-pill muted">未检测到钱包插件，可用「Safe / Calldata」离线签名</span>
         )}
       </div>
 
@@ -810,7 +810,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         <Callout tone={pendingTx.status === 'reverted' ? 'error' : 'info'}>
           <div>
             <strong>{pendingTx.label}：</strong>
-            {pendingTx.status === 'pending' ? '等待以太坊主网确认中…' : pendingTx.status === 'confirmed' ? '已上链确认' : '链上回滚 (reverted)'}{' '}
+            {pendingTx.status === 'pending' ? '等待链上确认…' : pendingTx.status === 'confirmed' ? '已确认' : '执行失败 (reverted)'}{' '}
             <a href={etherscanTxUrl(pendingTx.txHash)} target="_blank" rel="noreferrer noopener" className="apyx-link">
               {shortHex(pendingTx.txHash, 10, 6)} <ExternalLink size={12} aria-hidden="true" />
             </a>
@@ -818,7 +818,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           <div className="apyx-btn-row">
             {pendingTx.status === 'pending' && activeWallet ? (
               <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => void checkPendingTxReceipt(false)}>
-                {busy === 'check-receipt' ? '查询中…' : '立即查回执'}
+                {busy === 'check-receipt' ? '查询中…' : '查询结果'}
               </button>
             ) : null}
             <button
@@ -842,17 +842,17 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         {/* 卡片 A：授权 CoW Relayer */}
         <div className="apyx-subcard" aria-label="快捷授权 CoW Relayer">
           <div className="apyx-subcard-head">
-            <h3><ShieldCheck size={14} aria-hidden="true" /> 1. 授权交易额度给 CoW</h3>
+            <h3><ShieldCheck size={14} aria-hidden="true" /> 1. 授权 CoW 额度</h3>
             <div className="apyx-tabs" role="tablist" aria-label="授权币种">
               <button type="button" role="tab" aria-selected={approveToken === 'USDC'} className={`apyx-seg-btn${approveToken === 'USDC' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'USDC' })}>USDC</button>
               <button type="button" role="tab" aria-selected={approveToken === 'apxUSD'} className={`apyx-seg-btn${approveToken === 'apxUSD' ? ' active' : ''}`} onClick={() => updateQuick({ approveToken: 'apxUSD' })}>apxUSD</button>
             </div>
           </div>
           <p className="apyx-ref-foot">
-            当前已授权：<strong>{oc ? (approveToken === 'USDC' ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)} USDC` : `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd)} apxUSD`) : '—'}</strong>（按风险预算设置，不要无限授权）。
+            已授权：<strong>{oc ? (approveToken === 'USDC' ? `${formatRawToken(oc.usdcAllowanceRaw, APYX_DECIMALS.usdc, APYX_DECIMALS.usdc)} USDC` : `${formatRawToken(oc.apxAllowanceRaw, APYX_DECIMALS.apxUsd, APYX_DECIMALS.apxUsd)} apxUSD`) : '—'}</strong>（不要无限授权）
           </p>
           <div className="apyx-field">
-            <label htmlFor="apyx-q-app-amt">授权数量（{approveToken}，填 0 表示撤销该币种）</label>
+            <label htmlFor="apyx-q-app-amt">授权数量（{approveToken}，填 0 撤销）</label>
             <input id="apyx-q-app-amt" type="text" value={approveAmount} onChange={e => updateQuick({ approveAmount: e.target.value })} placeholder="3000" />
             <div className="apyx-preset-row">
               <button type="button" className="apyx-seg-btn" onClick={() => updateQuick({ approveAmount: String(state.config.maxTotalUsdc) })}>总上限 ${state.config.maxTotalUsdc}</button>
@@ -872,7 +872,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           <div className="apyx-btn-row">
             <button type="button" className="button primary" disabled={busy !== null || !canSignOwnerTx || approveBlocked} title={ownerBtnTip} onClick={() => handleQuickApprove('wallet')}>
               {busy === 'approve-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
-              钱包一键授权
+              钱包授权
             </button>
             <button type="button" className="button secondary" disabled={busy !== null || approveBlocked} onClick={() => handleQuickApprove('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
@@ -880,7 +880,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           </div>
           <div className="apyx-btn-row">
             <button type="button" className="button secondary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickRevokeAll('wallet')}>
-              一键撤销全部授权
+              撤销全部授权
             </button>
             <button type="button" className="apyx-seg-btn" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickRevokeAll('safe')}>
               导出撤销 Safe JSON
@@ -897,7 +897,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
             </button> : null}
           </div>
           <p className="apyx-ref-foot">
-            当前金库余额：<strong>{vaultUsdcText} USDC</strong>。{fundingError ?? '可用已连钱包转入，或复制已核实的金库地址从冷钱包转账。'}
+            金库余额：<strong>{vaultUsdcText} USDC</strong>。{fundingError ?? '可用钱包转入，或复制地址手动转账。'}
           </p>
           <div className="apyx-field">
             <label htmlFor="apyx-q-dep-amt">转入数量（USDC）</label>
@@ -910,7 +910,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           <div className="apyx-btn-row">
             <button type="button" className="button primary" disabled={busy !== null || !canSignDepositTx || !!fundingError} title={fundingError ?? depositBtnTip} onClick={() => handleQuickDeposit('wallet')}>
               {busy === 'deposit-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
-              钱包一键转入
+              钱包转入
             </button>
             <button type="button" className="button secondary" disabled={busy !== null || !!fundingError} onClick={() => handleQuickDeposit('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
@@ -932,17 +932,17 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
                   className={`apyx-seg-btn${withdrawAsset === asset ? ' active' : ''}`}
                   onClick={() => updateQuick({ withdrawAsset: asset })}
                 >
-                  {asset === 'ETH' ? '滞留 ETH' : asset}
+                  {asset}
                 </button>
               ))}
             </div>
           </div>
           <p className="apyx-ref-foot">
-            金库当前可提：<strong>{withdrawAsset === 'USDC' ? `${vaultUsdcText} USDC` : withdrawAsset === 'apxUSD' ? `${vaultApxText} apxUSD` : `${vaultEthText} ETH`}</strong>（自动换算精度，无需手算最小单位）。
+            可提取：<strong>{withdrawAsset === 'USDC' ? `${vaultUsdcText} USDC` : withdrawAsset === 'apxUSD' ? `${vaultApxText} apxUSD` : `${vaultEthText} ETH`}</strong>
           </p>
           <label className="apyx-check">
             <input type="checkbox" checked={withdrawAll} onChange={e => updateQuick({ withdrawAll: e.target.checked })} />
-            <span>一键提取全部 {withdrawAsset} 余额</span>
+            <span>提取全部 {withdrawAsset}</span>
           </label>
           {!withdrawAll ? (
             <div className="apyx-field">
@@ -957,7 +957,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           <div className="apyx-btn-row">
             <button type="button" className="button primary" disabled={busy !== null || !canSignOwnerTx} title={ownerBtnTip} onClick={() => handleQuickWithdraw('wallet')}>
               {busy === 'withdraw-wallet' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
-              钱包一键提取
+              钱包提取
             </button>
             <button type="button" className="button secondary" disabled={busy !== null || !!recoveryError} onClick={() => handleQuickWithdraw('safe')}>
               <Download size={14} aria-hidden="true" /> Safe / Calldata
@@ -987,10 +987,10 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
                 className="button primary"
                 onClick={() => void exportPreview(exportedPreview, quickDraftSeq, () => {
                   const ok = downloadJsonFile(exportedSafe.filename, exportedSafe.json);
-                  setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${exportedSafe.filename}，可直接拖入 Safe Transaction Builder 签署` : '浏览器拦截下载，请点右侧复制 Safe JSON' });
+                  setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${exportedSafe.filename}，拖入 Safe Transaction Builder 即可签署` : '下载被浏览器拦截，请改用复制 Safe JSON' });
                 })}
               >
-                <Download size={14} aria-hidden="true" /> 下载 Safe JSON（拖入 Safe App）
+                <Download size={14} aria-hidden="true" /> 下载 Safe JSON
               </button>
               <button type="button" className="button secondary" onClick={() => void exportPreview(exportedPreview, quickDraftSeq, () => handleCopyTag('safe-json', exportedSafe.json))}>
                 <Copy size={14} aria-hidden="true" /> {copiedTag === 'safe-json' ? '已复制 Safe JSON' : '复制 Safe JSON'}
@@ -1009,12 +1009,11 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
     <details className="apyx-details">
       <summary>
         <ChevronDown size={15} aria-hidden="true" />
-        <span>高级 Owner 管理与完整 13 项 Calldata 工具（修改静态护栏 / 更换 Operator / 暂停 / 移交所有权）</span>
+        <span>高级操作（改护栏、换 Operator、移交所有权等）</span>
       </summary>
       <div className="apyx-details-body">
         <div className="apyx-card-head">
-          <h3><Terminal size={14} aria-hidden="true" /> 完整 Owner / Safe 合约调用工具</h3>
-          <span className="apyx-pill muted">支持已连钱包直签或导出 Safe JSON</span>
+          <h3><Terminal size={14} aria-hidden="true" /> 合约调用</h3>
         </div>
 
         <div className="apyx-form-grid">
@@ -1035,7 +1034,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
           </div>
 
           <div className="apyx-field">
-            <label htmlFor="apyx-adv-vault">Vault 金库合约地址</label>
+            <label htmlFor="apyx-adv-vault">金库地址</label>
             <input id="apyx-adv-vault" type="text" value={advDraft.vaultAddress} onChange={e => updateAdvDraft({ vaultAddress: e.target.value })} />
           </div>
 
@@ -1052,14 +1051,14 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
 
           {advDraft.action === 'setOperator' ? (
             <div className="apyx-field apyx-field-span-2">
-              <label htmlFor="apyx-adv-newop">新 Operator 地址（填 0x000…0 吊销热钱包权限）</label>
+              <label htmlFor="apyx-adv-newop">新 Operator 地址（填 0x000…0 撤销热钱包权限）</label>
               <input id="apyx-adv-newop" type="text" value={advDraft.newOperator} onChange={e => updateAdvDraft({ newOperator: e.target.value })} placeholder="0x…" />
             </div>
           ) : null}
 
           {advDraft.action === 'transferOwnership' ? (
             <div className="apyx-field apyx-field-span-2">
-              <label htmlFor="apyx-adv-newowner">新冷钱包 Owner 地址（两步移交，须新 Owner 调 acceptOwnership）</label>
+              <label htmlFor="apyx-adv-newowner">新 Owner 地址（新 Owner 需再调用 acceptOwnership 确认）</label>
               <input id="apyx-adv-newowner" type="text" value={advDraft.newOwner} onChange={e => updateAdvDraft({ newOwner: e.target.value })} placeholder="0x…" />
             </div>
           ) : null}
@@ -1073,14 +1072,14 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
                 <button type="button" className="apyx-seg-btn" onClick={() => updateAdvDraft({ tokenAddress: APYX_CONTRACTS.apxUsd })}>apxUSD</button>
               </div>
             </div>
-            <div className="apyx-field"><label htmlFor="apyx-adv-to">接收地址 to</label><input id="apyx-adv-to" type="text" value={advDraft.to} onChange={e => updateAdvDraft({ to: e.target.value })} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-adv-to">接收地址</label><input id="apyx-adv-to" type="text" value={advDraft.to} onChange={e => updateAdvDraft({ to: e.target.value })} /></div>
             {advDraft.action === 'withdrawToken' ? (
-              <div className="apyx-field"><label htmlFor="apyx-adv-raw">最小单位 amountRaw</label><input id="apyx-adv-raw" type="text" value={advDraft.amountRaw} onChange={e => updateAdvDraft({ amountRaw: e.target.value })} /></div>
+              <div className="apyx-field"><label htmlFor="apyx-adv-raw">数量（最小单位）</label><input id="apyx-adv-raw" type="text" value={advDraft.amountRaw} onChange={e => updateAdvDraft({ amountRaw: e.target.value })} /></div>
             ) : null}
           </> : null}
 
           {advDraft.action === 'withdrawETH' ? <>
-            <div className="apyx-field"><label htmlFor="apyx-adv-ethto">接收地址 to</label><input id="apyx-adv-ethto" type="text" value={advDraft.to} onChange={e => updateAdvDraft({ to: e.target.value })} /></div>
+            <div className="apyx-field"><label htmlFor="apyx-adv-ethto">接收地址</label><input id="apyx-adv-ethto" type="text" value={advDraft.to} onChange={e => updateAdvDraft({ to: e.target.value })} /></div>
             <div className="apyx-field"><label htmlFor="apyx-adv-wei">数量（wei）</label><input id="apyx-adv-wei" type="text" value={advDraft.amountWei} onChange={e => updateAdvDraft({ amountWei: e.target.value })} /></div>
           </> : null}
         </div>
@@ -1088,21 +1087,21 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
         {showAdvGuard ? (
           <div className="apyx-subcard">
             <div className="apyx-subcard-head">
-              <h3>链上静态护栏参数 GuardConfig</h3>
+              <h3>链上护栏</h3>
               <div className="apyx-btn-row">
                 {v?.maxBuyPriceRaw ? <button type="button" className="button secondary" onClick={() => updateAdvGuard(guardDraftFromVaultState(v))}>载入当前链上护栏</button> : null}
                 <button type="button" className="button secondary" onClick={() => updateAdvGuard(DEFAULT_VAULT_GUARD_DRAFT)}>使用默认护栏</button>
               </div>
             </div>
             <div className="apyx-form-grid">
-              <div className="apyx-field"><label htmlFor="apyx-ag-maxbuy">静态最高买价（USD）</label><input id="apyx-ag-maxbuy" type="text" value={advDraft.guard.maxBuyPrice} onChange={e => updateAdvGuard({ maxBuyPrice: e.target.value })} /></div>
-              <div className="apyx-field"><label htmlFor="apyx-ag-minsell">静态最低卖价（USD）</label><input id="apyx-ag-minsell" type="text" value={advDraft.guard.minSellPrice} onChange={e => updateAdvGuard({ minSellPrice: e.target.value })} /></div>
+              <div className="apyx-field"><label htmlFor="apyx-ag-maxbuy">最高买价（USD）</label><input id="apyx-ag-maxbuy" type="text" value={advDraft.guard.maxBuyPrice} onChange={e => updateAdvGuard({ maxBuyPrice: e.target.value })} /></div>
+              <div className="apyx-field"><label htmlFor="apyx-ag-minsell">最低卖价（USD）</label><input id="apyx-ag-minsell" type="text" value={advDraft.guard.minSellPrice} onChange={e => updateAdvGuard({ minSellPrice: e.target.value })} /></div>
               <div className="apyx-field"><label htmlFor="apyx-ag-maxdur">订单最长有效期（60–600s）</label><input id="apyx-ag-maxdur" type="text" value={advDraft.guard.maxOrderDuration} onChange={e => updateAdvGuard({ maxOrderDuration: e.target.value })} /></div>
               <div className="apyx-field">
                 <label>卖单开关</label>
                 <label className="apyx-check">
                   <input type="checkbox" checked={advDraft.guard.allowSellOrders} onChange={e => updateAdvGuard({ allowSellOrders: e.target.checked })} />
-                  <span>允许 Vault 签发退出卖单</span>
+                  <span>允许金库挂退出卖单</span>
                 </label>
               </div>
             </div>
@@ -1133,7 +1132,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
                 className="button secondary"
                 onClick={() => void exportPreview(advPreview, advDraftSeqRef, () => {
                   const ok = downloadJsonFile(advSafe.filename, advSafe.json);
-                  setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${advSafe.filename}，可直接拖入 Safe Transaction Builder 签署` : '浏览器拦截下载，请点右侧复制 JSON 或 data' });
+                  setNotice({ tone: ok ? 'info' : 'warning', text: ok ? `已下载 ${advSafe.filename}，拖入 Safe Transaction Builder 即可签署` : '下载被浏览器拦截，请改用复制 JSON 或 data' });
                 })}
               >
                 <Download size={14} aria-hidden="true" /> 下载 Safe JSON
@@ -1159,7 +1158,7 @@ export function ApyxVaultOwnerPanel({ state, binding, liveError, onRefresh, onEx
               <div><dt>目标合约 (to)</dt><dd className="apyx-mono">{advReply.to ?? 'null（合约部署）'}</dd></div>
               <div><dt>附带 ETH (value)</dt><dd className="apyx-mono">{advReply.value}</dd></div>
             </dl>
-            <p className="apyx-ref-foot"><strong>操作摘要：</strong>{advReply.description}</p>
+            <p className="apyx-ref-foot"><strong>说明：</strong>{advReply.description}</p>
             <pre className="apyx-code-block">{advReply.data}</pre>
           </div>
         ) : null}

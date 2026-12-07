@@ -8,6 +8,23 @@ import { createNotifier, sendFeishu } from '../src/service/feishu.ts';
 
 const route = 'gate:arbitrum:0x' + 'ab'.repeat(20) + ':spot', key = 'chain-arb-deposit:' + route;
 const sample = '【链上折价套利】ARB · Arbitrum One\n经充值地址模拟的样本';
+function cardTexts(payload: Record<string, unknown>): string {
+  assert.equal(payload.msg_type, 'interactive');
+  const card = payload.card as { schema?: string };
+  assert.equal(card.schema, '2.0');
+  const out: string[] = [];
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) node.forEach(walk);
+    else if (node && typeof node === 'object') {
+      const rec = node as Record<string, unknown>;
+      if (rec.tag === 'plain_text' && typeof rec.content === 'string') out.push(rec.content);
+      Object.values(rec).forEach(walk);
+    }
+  };
+  walk(card);
+  return out.join('\n');
+}
+
 function fixture(t: TestContext, reply?: () => Response) {
   const dir = mkdtempSync(join(tmpdir(), 'deposit-outbox-')), file = join(dir, 'notify.sqlite');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -17,7 +34,7 @@ function fixture(t: TestContext, reply?: () => Response) {
     file, events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null, log: () => {},
     feishu: { webhook: 'https://example.invalid', secret: null }, now: () => state.at, chainArbNotificationExpiry: check,
     fetchImpl: async (_url, init) => {
-      sent.push(JSON.parse(String(init.body)).content.text); return reply?.() ?? Response.json({ code: state.fail ? 1 : 0 });
+      sent.push(cardTexts(JSON.parse(String(init.body)) as Record<string, unknown>)); return reply?.() ?? Response.json({ code: state.fail ? 1 : 0 });
     },
   });
   return { file, state, sent, open };
@@ -58,7 +75,9 @@ test('升级前积压的诊断在历史列表和重试投递前脱敏', async t 
     const safe = '【交易服务异常退出】代理 [URL]，vr-token=[隐藏]';
     assert.equal(notifier.status().recent[0].text, safe);
     await notifier.flush();
-    assert.deepEqual(sent, [safe]);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /交易服务异常退出[\s\S]*代理 \[URL\]，vr-token=\[隐藏\]/);
+    assert.ok(!sent[0]!.includes('example.invalid') && !sent[0]!.includes('sample-secret'));
   } finally { notifier.close(); }
 });
 
@@ -79,7 +98,8 @@ test('升级旧飞书库会清理未发送的旧机会，已投递历史和同�
     notifier.notifyRepeating(key, sample);
     notifier.notify('【链上折价套利】回退后旧版入队');
     await notifier.flush();
-    assert.deepEqual(sent, ['【余额提醒】上一版入队']);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /余额提醒[\s\S]*上一版入队/);
     assert.equal(notifier.pending(), 0);
     assert.deepEqual(notifier.status().recent.map(row => row.id), [3, 2]);
   } finally { notifier.close(); }
@@ -95,10 +115,13 @@ test('飞书据真实入队键与正文核验每条机会，丢弃旧证明后�
     active = sample + ' 新一轮';
     notifier.notify('普通通知');
     await notifier.flush();
-    assert.deepEqual(sent, ['普通通知']); assert.equal(notifier.delivery([rejected]).size, 0);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /普通通知/);
+    assert.equal(notifier.delivery([rejected]).size, 0);
     notifier.notifyRepeating(key, active);
     await notifier.flush();
-    assert.deepEqual(sent, ['普通通知', active]);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1]!, /链上折价套利 · ARB · Arbitrum One[\s\S]*经充值地址模拟的样本 新一轮/);
     notifier.notifyRepeating(key, active);
     assert.equal(notifier.pending(), 0);
   } finally { notifier.close(); }
@@ -119,7 +142,9 @@ test('飞书重试须重新核验，读同批其他账户拖过有效期时清�
     assert.equal(notifier.status().retrying, 3); assert.equal(sent.length, 1);
     state.at += 5000; state.fail = false; slow = true;
     await notifier.flush();
-    assert.deepEqual(sent.slice(1), ['普通重试']);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1]!, /普通重试/);
+    assert.ok(!sent[1]!.includes('链上折价套利'));
     assert.equal(notifier.status().recent.length, 1); assert.equal(notifier.pending(), 0);
   } finally { notifier.close(); }
 });
@@ -133,7 +158,9 @@ test('进程重启后旧样本失去证明，两次打开数据库仍能释放�
     await after.flush();
     assert.deepEqual(sent, []); assert.equal(after.status().recent.length, 0);
     after.notifyRepeating(key, sample + ' 已复核');
-    await after.flush(); assert.deepEqual(sent, [sample + ' 已复核']);
+    await after.flush();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /链上折价套利 · ARB · Arbitrum One[\s\S]*经充值地址模拟的样本 已复核/);
   } finally { after.close(); }
 });
 
@@ -173,7 +200,10 @@ test('旧版飞书发送查询在入队和失败重试期间都看不到受保�
         if (i === 1) { assert.equal(restarted.pending(), 1); await restarted.flush(); }
       } finally { restarted.close(); }
     }
-    assert.deepEqual(sent, [sample + '\n' + ordinary, sample]);
+    assert.equal(sent.length, 2);
+    assert.match(sent[0]!, /链上折价套利 · ARB · Arbitrum One[\s\S]*普通通知/);
+    assert.match(sent[1]!, /链上折价套利 · ARB · Arbitrum One/);
+    assert.ok(!sent[1]!.includes('普通通知'));
     assert.deepEqual(oldTexts(state.at + 300_000), []);
   } finally { db.close(); }
 });

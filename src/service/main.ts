@@ -54,6 +54,8 @@ import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { createTakeoverGuard } from './takeover.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
+import { buildDirectAlertPayload, buildTextAlertPayload, type FeishuCard } from './feishu-card.ts';
+import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { healthCategory, mevCategory, openAlertSettings, optionsCategory, unwindCategory, type AlertGroup } from './feishu-alerts.ts';
 import type { AlertHooks, AlertRobot } from '../monitor/alerts.ts';
 import { createStreamStatus, runUserStream, type SocketLike } from './stream.ts';
@@ -783,7 +785,17 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     variationalSession: assetVarSession,
   }) : null;
   if (config.monitor) {
-    const alertHooks = marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutboxError, send: (secret, text, opportunityReceipt) => sendFeishu(secret, { msg_type: 'text', content: { text } }, { fetchImpl: notifyFetch, opportunityReceipt }) });
+    const alertHooks = marketAlertHooks({
+      secrets,
+      notifier,
+      monitorOutbox,
+      monitorOutboxError,
+      send: (secret, text, opportunityReceipt) => sendFeishu(
+        secret,
+        buildTextAlertPayload(text, Date.now(), { redact: redactDiagnostic }),
+        { fetchImpl: notifyFetch, opportunityReceipt },
+      ),
+    });
     try { monitor = openMonitor(config.monitor, dir, { ...(monitorFetch ? { fetchImpl: monitorFetch } : {}),
       variationalSession, variationalFetch: varFetch,
       okxLedger: asset ?? undefined, gateLedger: asset ?? undefined, binanceLedger: asset ?? undefined, bitgetLedger: asset ?? undefined, alertHooks, marketClient }); collector = monitor.perpetual; }
@@ -869,9 +881,17 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
   // Deribit 期权 IV 监控（docs/options.md）与 Apyx 监控飞书告警共用行情告警机器人（feishuMonitor 优先，回落主告警机器人 feishu）。
   const monitorRobot = secrets.feishuMonitor && monitorOutbox
-    ? { name: '行情告警机器人', secret: secrets.feishuMonitor, queue: (text: string) => monitorOutbox!.notify(text) !== null }
+    ? {
+        name: '行情告警机器人',
+        secret: secrets.feishuMonitor,
+        queue: (text: string, card?: FeishuCard) => (card ? monitorOutbox!.notifyCard(text, card) : monitorOutbox!.notify(text)) !== null,
+      }
     : secrets.feishu
-      ? { name: '主告警机器人', secret: secrets.feishu, queue: (text: string) => notifier.notify(text) !== null }
+      ? {
+          name: '主告警机器人',
+          secret: secrets.feishu,
+          queue: (text: string, card?: FeishuCard) => (card ? notifier.notifyCard(text, card) : notifier.notify(text)) !== null,
+        }
       : null;
   const optionsIv = optionsIvOptions ? createOptionsIvService({
     dir,
@@ -879,7 +899,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     options: optionsIvOptions,
     robotName: monitorRobot?.name ?? null,
     notify: monitorRobot ? text => monitorRobot.queue(text) : undefined,
-    sendTest: monitorRobot ? text => sendFeishu(monitorRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined) : undefined,
+    sendTest: monitorRobot
+      ? text => sendFeishu(
+          monitorRobot.secret,
+          buildTextAlertPayload(text, Date.now(), { redact: redactDiagnostic }),
+          { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) },
+        ).then(() => undefined)
+      : undefined,
     log: line => process.stderr.write(`${line}\n`),
   }) : undefined;
   // Apyx 独立监控 + 以太坊主网 CoW Swap 动态限价单与 Binance STRCUSDT 自动对冲（docs/apyx.md）。
@@ -899,9 +925,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         log: line => process.stderr.write(`${line}\n`),
         notify: (category, text) => notifier.notify(text, category),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? text => monitorRobot.queue(text) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
         monitorSendTest: monitorRobot
-          ? text => sendFeishu(monitorRobot.secret, { msg_type: 'text', content: { text } }, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) }).then(() => undefined)
+          ? (text, card) => sendFeishu(
+              monitorRobot.secret,
+              buildDirectAlertPayload(text, card, Date.now(), { redact: redactDiagnostic }),
+              { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) },
+            ).then(() => undefined)
           : undefined,
       })
     : undefined;

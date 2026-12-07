@@ -252,6 +252,7 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
   - **`apy_vault_discount`（apyUSD 金库折价，默认 `≥ 3.0%`）、`curve_usdc_low`（Curve 池 USDC 占比，默认 `≤ 15.0%`）、`morpho_util_high`（Morpho 两核心池利用率，默认 `≥ 95.0%`，按 `marketId` 独立追踪）、`source_stale`（ETH RPC 连续异常/过期 `≥ 5 分钟`）**。
   - 统一 `cooldownMinutes`（默认 30 分钟，1–1440）、`hysteresisPct`（默认 0.5 百分点，0–20）与 `notifyRecovery`（默认开启，状态规则越过回差带回归后推送恢复通知）；所有数值阈值均可留空关闭。
 - **高频轮询联动与存储**：开启飞书监控（`enabled === true`）后 `createApyxFeed` 自动维持 **30 秒**活跃轮询，防止无人看页时退回 5 分钟漏掉短时砸盘与脱锚。配置（含乐观锁 `revision`）、规则状态（含砸盘块游标与最近 200 条已报 `txHash`）与最近 100 条触发历史落盘至 `apyx.sqlite` 新增三表（`apyx_alert_config`、`apyx_alert_state`、`apyx_alert_history`），库损坏时保存答 503 且不影响主快照。
+- **飞书卡片样式与同轮合并（v0.208.0，R2，回滚版本 `v0.207.0`）**：告警、恢复与测试消息统一改为飞书 Card JSON 2.0（`msg_type: 'interactive'`，经 `src/service/feishu-card.ts` 与 `outbox.card_json` 发送）：按严重级别着色（`critical` 红、`warning` 橙、`info` / 测试蓝、`recovery` 绿），每项告警仅展示 2 栏核心 KPI 与简短元信息，去除正文冗余前缀与时间戳；同一轮轮询内砸盘扫描与快照规则同步合批（`beginPollBatch`/`flushPollBatch`），多项告警合并为单张卡片、告警与恢复严格分卡，且底部 `apxUSD / CR / Curve USDC` 共享行情条整卡只出现一次；`apyx_alert_history.message` 同步精简为单行核心摘要，批量入队失败时同批所有状态规则保持 `armed = true` 并退避重试。
 - **接口（`src/apyx/http.ts`，仅登录会话，只读令牌 403，不入 `ReadViewCache`）**：`GET /api/apyx/alerts`、`POST /api/apyx/alerts`（带 `expectedRevision`）、`POST /api/apyx/alerts/test`；`GET /api/apyx` 快照附轻量只读摘要 `alertsSummary`。
 
 ## 8 ERC-1271 代理金库（ApyxCowVault）冷热分权扩展（R3）

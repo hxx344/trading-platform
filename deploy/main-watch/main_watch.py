@@ -468,8 +468,81 @@ def control_target(webhook):
     return f'tcp://{parts.hostname}:{parts.port or (443 if parts.scheme == "https" else 80)}'
 
 
+MAX_CARD_BYTES = 16 * 1024
+
+
+def _truncate_utf8(value, max_bytes):
+    raw = str(value).encode('utf-8')
+    if len(raw) <= max_bytes:
+        return str(value)
+    end = max(0, max_bytes)
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    return raw[:end].decode('utf-8')
+
+
+def feishu_card(text, now):
+    """将巡检纯文本转为飞书 Card JSON 2.0，与主平台告警卡片风格一致，并受 16 KB 上限保护。"""
+    lines = [line for line in str(text).splitlines() if line.strip()]
+    first = lines[0].strip() if lines else '巡检通知'
+    rest = lines[1:]
+    template = 'blue'
+    if first.startswith('🔴'):
+        template, first = 'red', first[1:].strip()
+    elif first.startswith('🟢'):
+        template, first = 'green', first[1:].strip()
+    elif first.startswith('[测试]'):
+        template, first = 'blue', first[4:].strip()
+    stamp_match = re.search(r'\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$', first)
+    if stamp_match:
+        subtitle = stamp_match.group(1)
+        title = first[:stamp_match.start()].strip() or '巡检通知'
+    else:
+        subtitle = time.strftime('%m-%d %H:%M:%S UTC+8', time.gmtime(now + 8 * 3600))
+        title = first or '巡检通知'
+    title = _truncate_utf8(title, 180) or '巡检通知'
+    summary = _truncate_utf8(f'{title}：{rest[0].strip()}' if rest else title, 240)
+
+    def build(elements):
+        return {
+            'schema': '2.0',
+            'config': {'summary': {'content': summary}},
+            'header': {
+                'template': template,
+                'title': {'tag': 'plain_text', 'content': title},
+                'subtitle': {'tag': 'plain_text', 'content': subtitle},
+            },
+            'body': {'direction': 'vertical', 'padding': '16px', 'vertical_spacing': '10px', 'elements': elements},
+        }
+
+    def card_bytes(card):
+        return len(json.dumps(card, ensure_ascii=False).encode('utf-8'))
+
+    if not rest:
+        return build([{'tag': 'div', 'text': {'tag': 'plain_text', 'content': title, 'text_size': 'normal', 'text_color': 'default'}}])
+
+    elements = []
+    omitted = 0
+    for idx, line in enumerate(rest):
+        is_detail = line.startswith('  ')
+        color = 'orange' if (is_detail and template == 'red') else ('grey' if is_detail else 'default')
+        size = 'notation' if is_detail else 'normal'
+        content = _truncate_utf8(line.strip(), 1024)
+        elem = {'tag': 'div', 'text': {'tag': 'plain_text', 'content': content, 'text_size': size, 'text_color': color}}
+        remaining = len(rest) - idx - 1
+        tail = [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'另有 {remaining} 行未展开，请登录副服务器查看巡检日志。', 'text_size': 'notation', 'text_color': 'grey'}}] if remaining > 0 else []
+        if not elements or card_bytes(build([*elements, elem, *tail])) <= MAX_CARD_BYTES:
+            elements.append(elem)
+        else:
+            omitted = len(rest) - idx
+            break
+    if omitted > 0:
+        elements.append({'tag': 'div', 'text': {'tag': 'plain_text', 'content': f'另有 {omitted} 行未展开，请登录副服务器查看巡检日志。', 'text_size': 'notation', 'text_color': 'grey'}})
+    return build(elements)
+
+
 def feishu_body(text, secret, now):
-    body = {'msg_type': 'text', 'content': {'text': text}}
+    body = {'msg_type': 'interactive', 'card': feishu_card(text, now)}
     if secret:
         timestamp = str(int(now))
         body['timestamp'] = timestamp

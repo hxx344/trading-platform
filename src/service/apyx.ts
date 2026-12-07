@@ -4,6 +4,7 @@
 // - CoW 执行引擎与循环贷执行引擎通过共享 ApyxL205Coordinator 协调同账户 STRCUSDT 子账本与串行对冲队列，并双向共享 otherWallets（热钱包互斥）。
 import type { AccountBinding } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
+import type { FeishuCard } from './feishu-card.ts';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { ApyxExecEngine, type ApyxExecEngineDeps } from '../apyx/exec-engine.ts';
 import { sanitizeExecError } from '../apyx/exec-types.ts';
@@ -96,8 +97,8 @@ interface Hooks {
   log: (line: string) => void;
   notify?: (category: 'apyx-fault' | 'apyx-progress', text: string) => void;
   monitorRobotName?: string | null;
-  monitorNotify?: (text: string) => boolean;
-  monitorSendTest?: (text: string) => Promise<void>;
+  monitorNotify?: (text: string, card?: FeishuCard) => boolean;
+  monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
 
 export interface ApyxManager {

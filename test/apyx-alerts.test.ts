@@ -28,6 +28,7 @@ import { createReadTokens } from '../src/read-token.ts';
 import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
 import { openApyx } from '../src/service/apyx.ts';
 import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
+import { isValidFeishuCard, MAX_ALERT_CARD_BYTES, type FeishuCard } from '../src/service/feishu-card.ts';
 import { shouldOpenMonitorOutbox } from '../src/service/main.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import {
@@ -457,7 +458,7 @@ test('单笔与 5 分钟大额砸盘：同 tx 拆单合并、冷启动不补报�
   assert.match(sent[0]!, /同笔交易拆 2 次换币/);
   assert.match(sent[0]!, /115,000 apxUSD/);
 
-  // 2 分钟后再来 4 笔大额砸盘（总计进入 5m 滑窗 > 250k）：前 2 笔单发 + 余 2 笔汇总（共 3 条单笔类）+ 1 条 5m 累计告警
+  // 2 分钟后再来 4 笔大额砸盘（总计进入 5m 滑窗 > 250k）：历史分别落盘 4 条（前 2 笔 + 尾部汇总 + 5m 累计），飞书合并为 1 张卡片防刷屏
   clock += 120_000;
   const snap2 = makeSnapshot({ at: clock, blockNumber: 24_811_612 });
   const scan2: CurveSwapScanResult = {
@@ -473,9 +474,10 @@ test('单笔与 5 分钟大额砸盘：同 tx 拆单合并、冷启动不补报�
     endpointLabel: 'mock',
   };
   engine1.recordSwapScanResult(scan2, snap2, clock);
-  assert.equal(sent.length, 5);
-  assert.match(sent[3]!, /连续大额砸盘汇总/);
-  assert.match(sent[4]!, /5 分钟累计大额砸盘/);
+  assert.equal(sent.length, 2, '同轮多笔砸盘与 5m 累计应合并为单张卡片');
+  assert.match(sent[1]!, /连续大额砸盘汇总/);
+  assert.match(sent[1]!, /5 分钟累计大额砸盘/);
+  assert.equal(engine1.view().history.length, 5);
   store1.close();
 
   // 模拟进程重启：重开同一 apyx.sqlite，同一 txHash 不再重复告警，游标接着上一块继续
@@ -500,11 +502,12 @@ test('单笔与 5 分钟大额砸盘：同 tx 拆单合并、冷启动不补报�
 test('实时 CR 折溢价、官方 CR 脱锚/下限/单轮骤降、apyUSD 金库、Curve 失衡、Morpho 与数据源过期规则', () => {
   let clock = 1_775_400_000_000;
   const sent: string[] = [];
+  const cards: FeishuCard[] = [];
   const store = createApyxStore({ now: () => clock, log: () => {} });
   const engine = createApyxAlertEngine({
     store,
     robotName: '主告警机器人',
-    notify: text => { sent.push(text); return true; },
+    notify: (text, card) => { sent.push(text); if (card) cards.push(card); return true; },
     now: () => clock,
     log: () => {},
   });
@@ -568,7 +571,9 @@ test('实时 CR 折溢价、官方 CR 脱锚/下限/单轮骤降、apyUSD 金库
   assert.ok(kinds1.includes('apy_vault_discount'));
   assert.ok(kinds1.includes('curve_usdc_low'));
   assert.ok(kinds1.includes('morpho_util_high'));
-  assert.equal(sent.length, 7);
+  assert.equal(engine.view().history.length, 7);
+  assert.equal(sent.length, 1, '同轮 7 项告警应合并为 1 张飞书卡片');
+  assert.equal((cards[0]!.header as { template: string }).template, 'red');
 
   // 3) 持续异常：状态型规则处于非武装态、单轮骤降 roundId 相同，不重复刷屏
   clock += 60_000;
@@ -584,9 +589,9 @@ test('实时 CR 折溢价、官方 CR 脱锚/下限/单轮骤降、apyUSD 金库
     morphoUsdcUtil: 0.98,
     morphoApxUtil: 0.82,
   }), clock);
-  assert.equal(sent.length, 7);
+  assert.equal(sent.length, 1);
 
-  // 4) STRC 过期时，不应误触实时 CR 溢价/折价；回升至回差外（包括封顶 CR=1.00 时 cr_floor 须能重武装）应发恢复通知
+  // 4) STRC 过期时，不应误触实时 CR 溢价/折价；回升至回差外（包括封顶 CR=1.00 时 cr_floor 须能重武装）应发单张绿色恢复卡
   clock += 60_000;
   engine.evaluateSnapshot(makeSnapshot({
     at: clock,
@@ -602,6 +607,8 @@ test('实时 CR 折溢价、官方 CR 脱锚/下限/单轮骤降、apyUSD 金库
   }), clock);
   const recoveryRows = engine.view().history.filter(h => h.severity === 'recovery');
   assert.equal(recoveryRows.length, 6); // 除 cr_round_drop 外 6 条状态规则全部恢复并重武装
+  assert.equal(sent.length, 2, '同轮 6 项恢复应合并为 1 张绿色恢复卡');
+  assert.equal((cards[1]!.header as { template: string }).template, 'green');
 
   // 5) 溢价测试：STRC 异常/过期抑制 live_cr_premium；STRC 正常则触发
   const beforePrem = sent.length;
@@ -1302,9 +1309,10 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
       oracleVsSpotPct: 0.4,
     },
   }), clock);
-  assert.equal(sent.length - beforeRec, 6);
+  assert.equal(sent.length - beforeRec, 1, '同轮 6 项前兆恢复应合并为 1 张恢复卡');
+  assert.equal(engine.view().history.filter(h => h.severity === 'recovery').length, 6);
 
-  // 5) 前兆告警(1)：STRC 与 Morpho 子数据源连续断源 >= 5 分钟触发 sub_source_stale，恢复后分别推送恢复通知
+  // 5) 前兆告警(1)：STRC 与 Morpho 子数据源连续断源 >= 5 分钟触发 sub_source_stale，恢复后发恢复卡
   const beforeSub = sent.length;
   clock += 30_000;
   engine.evaluateSnapshot(makeSnapshot({
@@ -1340,7 +1348,7 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
     morphoMarketsEmpty: true,
     morphoError: '所有 Morpho 数据源失败',
   }), clock);
-  assert.equal(sent.length, beforeSub + 2, 'STRC 与 Morpho 断源 >= 5m 须各自触发 sub_source_stale');
+  assert.equal(sent.length, beforeSub + 1, 'STRC 与 Morpho 同轮断源应合并为 1 张告警卡');
   const subRows = engine.view().history.slice(0, 2);
   assert.ok(subRows.every(r => r.kind === 'sub_source_stale'));
 
@@ -1357,7 +1365,9 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
     strcMark: 95,
     morphoOk: true,
   }), clock);
-  assert.equal(sent.length, beforeSub + 4, 'STRC 与 Morpho 恢复后应分别推送恢复通知');
+  assert.equal(sent.length, beforeSub + 2, 'STRC 与 Morpho 同轮恢复应合并为 1 张恢复卡');
+  const subRecRows = engine.view().history.slice(0, 2);
+  assert.ok(subRecRows.every(r => r.kind === 'sub_source_stale' && r.severity === 'recovery'));
 
   // 6) P2-5 回归：feed 滚动推进 apxSupplyBaselineAt >= 1h 时应持久化更新 meta:apx_supply_baseline，避免运行 >24h 重启退回过期首日基线
   const rolledAt = clock + 25 * 3_600_000;
@@ -1659,4 +1669,254 @@ test('P1 #5 & P1 #6：store 读库忽略未知告警字段且保留飞书开关�
   assert.equal(supplyBody.previousSupply, 60_000_000);
   assert.equal(supplyBody.baselineSupply, 70_000_000);
   assert.equal(execSupplyResets, 1);
+});
+
+test('飞书卡片样式与同轮跨步骤合并：砸盘 + Morpho 偏离单卡去重底栏、告警与恢复严格分卡、多规则同批失败全量保持武装', async t => {
+  let clock = 1_776_000_000_000;
+  let block = 26_580_077;
+  let oracleDev = 1.0;
+  let dumpEvents: CurveSwapScanResult['events'] = [];
+  const received: { text: string; card?: FeishuCard }[] = [];
+
+  const feed = createApyxFeed({
+    now: () => clock,
+    enableBackfill: false,
+    log: () => {},
+    alertRobotName: '行情告警机器人',
+    alertNotify: (text, card) => { received.push({ text, card }); return true; },
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock-rpc',
+          blockNumber: block,
+          blockTimestamp: clock - 3_000,
+          apxTotalSupply: 70_000_000,
+          apyTotalSupply: 40_000_000,
+          apyTotalAssetsInApx: 58_800_000,
+          apyVaultRate: 1.47,
+          stakedSharePct: 84,
+          cappedCr: 0.92372,
+          cappedCrRoundId: '700',
+          cappedCrUpdatedAt: clock - 60_000,
+          strcOracleUsd: 92.37,
+          strcOracleUpdatedAt: clock - 60_000,
+          flashLoanCaps: { apyUsd: 10_000_000, apxUsd: 1_000_000, usdc: 100_000_000 },
+          curves: {
+            apxUsdc: {
+              id: 'apx_usdc', name: 'Curve apxUSD / USDC', address: APYX_CONTRACTS.curveApxUsdc,
+              baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true,
+              baseBalance: 3_350_000, quoteBalance: 414_370, quoteSharePct: 11.0, tvlUsd: 3_400_000,
+              spotBuyPrice: 0.893, spotSellPrice: 0.891, spotMidPrice: 0.892, spotSpreadBps: 22, tiers: [],
+            },
+            apyApx: {
+              id: 'apy_apx', name: 'Curve apyUSD / apxUSD', address: APYX_CONTRACTS.curveApyApx,
+              baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true,
+              baseBalance: 1_000_000, quoteBalance: 1_450_000, quoteSharePct: 49, tvlUsd: 2_800_000,
+              spotBuyPrice: 1.461, spotSellPrice: 1.459, spotMidPrice: 1.46, spotSpreadBps: 14, tiers: [],
+            },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+      async fetchCurveApxUsdcSwaps(fromBlock, toBlock) {
+        return { events: dumpEvents, scannedFromBlock: fromBlock, scannedToBlock: toBlock, truncated: false, endpointLabel: 'mock' };
+      },
+    },
+    morpho: {
+      async fetchMarkets() {
+        return {
+          ok: true,
+          error: null,
+          detail: 'mock',
+          markets: [{
+            marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
+            label: MORPHO_CORE_MARKETS[0].label,
+            source: 'onchain_irm',
+            listed: true,
+            collateralSymbol: 'apyUSD',
+            collateralAddress: APYX_CONTRACTS.apyUsd,
+            loanSymbol: 'USDC',
+            loanAddress: APYX_CONTRACTS.usdc,
+            lltv: 0.86,
+            oraclePrice: 1.35887,
+            oracleVsSpotPct: oracleDev,
+            supplyAssets: 25_000_000,
+            borrowAssets: 20_000_000,
+            liquidityAssets: 5_000_000,
+            supplyUsd: 25_000_000,
+            borrowUsd: 20_000_000,
+            liquidityUsd: 5_000_000,
+            utilization: 0.8,
+            borrowApy: 0.12,
+            borrowApySource: 'onchain_irm',
+            supplyApy: 0.1,
+          }],
+        };
+      },
+    },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return {
+          ok: true,
+          error: null,
+          detail: 'mock',
+          comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 92.25, fundingAnnualized: -0.1, oraclePrice, perpVsOraclePct: -0.13, venues: [] },
+        };
+      },
+    },
+  });
+  t.after(() => feed.close());
+
+  feed.saveAlerts({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      dumpTxApxUsd: 40_000,
+      dump5mApxUsd: 300_000,
+      liveCrDiscountPct: null,
+      cappedCrDiscountPct: null,
+      curveUsdcShareMinPct: null,
+      morphoOracleDevMaxPct: 5,
+      notifyRecovery: true,
+    },
+  });
+
+  // 首轮建立砸盘区块基线，不触发
+  await feed.pollOnce();
+  assert.equal(received.length, 0);
+
+  // 同轮同时发生大额砸盘 + Morpho 预言机偏离 +5.74% -> 合并为 1 张橙色卡片，共享底栏仅出现一次
+  clock += 30_000;
+  block += 1;
+  oracleDev = 5.74;
+  dumpEvents = [{
+    blockNumber: block,
+    logIndex: 1,
+    txHash: '0x550c3d8c' + 'aa'.repeat(25) + '5be58e',
+    buyer: '0x1',
+    soldApxUsd: 47_226,
+    boughtUsdc: 42_206,
+    avgPrice: 0.8937,
+  }];
+  await feed.pollOnce();
+  assert.equal(received.length, 1, '同轮砸盘与预言机偏离须合并为 1 张卡片');
+  const combinedCard = received[0]!.card!;
+  assert.equal(combinedCard.schema, '2.0');
+  assert.equal((combinedCard.header as { template: string; title: { content: string } }).template, 'orange');
+  assert.equal((combinedCard.header as { title: { content: string } }).title.content, 'Apyx 监控 · 2 项告警');
+  const serialized = JSON.stringify(combinedCard);
+  assert.match(serialized, /apxUSD 大额砸盘/);
+  assert.match(serialized, /Morpho 预言机偏离/);
+  assert.equal((serialized.match(/apxUSD 现货/g) ?? []).length, 1, '共享行情底栏在整卡中仅出现一次');
+
+  // 下一轮 Morpho 偏离收窄至 +3.84% 且同时发生新一笔大额砸盘 -> 告警卡与恢复卡严格分离为 2 张卡
+  clock += 60_000;
+  block += 2;
+  oracleDev = 3.84;
+  dumpEvents = [{
+    blockNumber: block,
+    logIndex: 1,
+    txHash: '0x660c3d8c' + 'bb'.repeat(25) + '112233',
+    buyer: '0x1',
+    soldApxUsd: 45_000,
+    boughtUsdc: 40_000,
+    avgPrice: 0.8889,
+  }];
+  await feed.pollOnce();
+  assert.equal(received.length, 3, '同轮混合告警与恢复须拆为告警卡 + 绿色恢复卡');
+  assert.equal((received[1]!.card!.header as { template: string }).template, 'orange');
+  assert.equal((received[2]!.card!.header as { template: string }).template, 'green');
+  assert.match(JSON.stringify(received[2]!.card), /Morpho 预言机偏离已恢复/);
+
+  // 多规则同批入队失败时，所有状态规则均保持 armed=true 并在退避后一并补发解除武装
+  const retryStore = createApyxStore({ now: () => clock, log: () => {} });
+  let allowQueue = false;
+  const retryCards: FeishuCard[] = [];
+  const retryEngine = createApyxAlertEngine({
+    store: retryStore,
+    robotName: '行情告警机器人',
+    notify: (_text, card) => {
+      if (!allowQueue) return false;
+      if (card) retryCards.push(card);
+      return true;
+    },
+    now: () => clock,
+    log: () => {},
+  });
+  retryEngine.save({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      dumpTxApxUsd: null,
+      dump5mApxUsd: null,
+      liveCrDiscountPct: null,
+      cappedCrDiscountPct: 5,
+      curveUsdcShareMinPct: 15,
+      cooldownMinutes: 30,
+    },
+  });
+  const badSnap = () => makeSnapshot({ at: clock, apxMid: 0.88, cappedCr: 0.96, curveUsdcSharePct: 10 });
+  retryEngine.evaluateSnapshot(badSnap(), clock);
+  assert.equal(retryCards.length, 0);
+  assert.equal(retryStore.getAlertStates().get('capped_cr_discount')?.armed, true);
+  assert.equal(retryStore.getAlertStates().get('curve_usdc_low')?.armed, true);
+  allowQueue = true;
+  clock += 1_000;
+  retryEngine.evaluateSnapshot(badSnap(), clock);
+  assert.equal(retryCards.length, 1);
+  assert.equal(retryStore.getAlertStates().get('capped_cr_discount')?.armed, false);
+  assert.equal(retryStore.getAlertStates().get('curve_usdc_low')?.armed, false);
+
+  // P2 回归：同轮大量 Morpho 池同时触发超 16 KB 省略时，最终卡片仍严格 <= MAX_ALERT_CARD_BYTES 且通过 isValidFeishuCard
+  const bigStore = createApyxStore({ now: () => clock, log: () => {} });
+  const bigCards: FeishuCard[] = [];
+  const bigEngine = createApyxAlertEngine({
+    store: bigStore,
+    robotName: '行情告警机器人',
+    notify: (_text, card) => { if (card) bigCards.push(card); return true; },
+    now: () => clock,
+    log: () => {},
+  });
+  bigEngine.save({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      morphoUtilMaxPct: 90,
+      morphoBorrowApyMaxPct: 30,
+      morphoOracleDevMaxPct: 4,
+    },
+  });
+  const bigSnap = makeSnapshot({ at: clock, apxMid: 0.955, cappedCr: 0.96, estimatedLiveCr: 0.958 });
+  bigSnap.morpho.markets = Array.from({ length: 24 }, (_, idx) => ({
+    marketId: `0x${String(idx + 1).padStart(64, '0')}`,
+    label: `apyUSD / USDC 高 TVL 扩展测试市场 #${idx + 1}`,
+    source: 'graphql' as const,
+    listed: true,
+    collateralSymbol: 'apyUSD',
+    collateralAddress: APYX_CONTRACTS.apyUsd,
+    loanSymbol: 'USDC',
+    loanAddress: APYX_CONTRACTS.usdc,
+    lltv: 0.86,
+    oraclePrice: 1.5,
+    oracleVsSpotPct: 8.5,
+    supplyAssets: 2_000_000,
+    borrowAssets: 1_960_000,
+    liquidityAssets: 40_000,
+    supplyUsd: 2_000_000,
+    borrowUsd: 1_960_000,
+    liquidityUsd: 40_000,
+    utilization: 0.985,
+    borrowApy: 0.95,
+    borrowApySource: 'graphql' as const,
+    supplyApy: 0.9,
+  }));
+  bigEngine.evaluateSnapshot(bigSnap, clock);
+  assert.equal(bigCards.length, 1);
+  assert.equal(isValidFeishuCard(bigCards[0], MAX_ALERT_CARD_BYTES), true);
+  assert.match(JSON.stringify(bigCards[0]), /另有 \d+ 项未展开，请在 Apyx 页面查看。/);
+  assert.equal(bigEngine.view().history.length, 72);
 });

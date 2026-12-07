@@ -7,6 +7,7 @@ import { anySignal } from '../any-signal.mjs';
 import { advanceOracleBackfill, APYX_BACKFILL_SCAN_BUDGET } from './backfill.ts';
 import { untilAborted } from '../until-aborted.ts';
 import { createApyxAlertEngine, type ApyxAlertsView } from './alerts.ts';
+import type { FeishuCard } from '../service/feishu-card.ts';
 import { APYX_CONTRACTS, APYX_REFERENCE, MORPHO_CORE_MARKETS } from './contracts.ts';
 import {
   computeApyxRatios,
@@ -22,7 +23,7 @@ import {
   type StrcComparisonMetrics,
 } from './model.ts';
 import { buildOnchainMorphoFallback, createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
-import { createApyxRpcClient, type ApyxRpcClient, type CurveSwapScanGapInfo, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
+import { createApyxRpcClient, type ApyxRpcClient, type CurveSwapScanGapInfo, type CurveSwapScanResult, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
 import { createApyxStore, type ApyxStorageErrorEvent, type ApyxStore } from './store.ts';
 import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput, type StrcReferencePrice } from './strc.ts';
 
@@ -70,8 +71,8 @@ export interface ApyxFeedOptions {
   fastPollActive?: () => boolean;
   /** 飞书监控告警推送通道（优先复用 feishuMonitor，其次主告警机器人 feishu）。 */
   alertRobotName?: string | null;
-  alertNotify?: (text: string) => boolean;
-  alertSendTest?: (text: string) => Promise<void>;
+  alertNotify?: (text: string, card?: FeishuCard) => boolean;
+  alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   /** 砸盘日志扫描跨度超 120 块上限发生截断丢块时的可选外部告警回调。 */
   onSwapScanGap?: (info: CurveSwapScanGapInfo) => void;
   /** SQLite 发生瞬时故障或降级时的可选外部运维通知回调。 */
@@ -681,7 +682,8 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     }
 
     if (!mergedSignal.aborted) {
-      // 1) Curve apxUSD/USDC 链上砸盘事件增量扫描（仅在启用砸盘告警、RPC 成功且币种校验通过时执行，失败局部降级）
+      // 1) Curve apxUSD/USDC 链上砸盘事件增量扫描（先完成异步 RPC，再与快照规则同步合批成单卡）
+      let swapScanOutcome: { scan: CurveSwapScanResult; epoch: number } | null = null;
       if (
         rpcSucceeded
         && rpc.fetchCurveApxUsdcSwaps
@@ -694,7 +696,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
           try {
             const scan = await rpc.fetchCurveApxUsdcSwaps(range.fromBlock, range.toBlock, mergedSignal);
             if (!mergedSignal.aborted) {
-              alerts.recordSwapScanResult(scan, snapshot, now(), range.epoch);
+              swapScanOutcome = { scan, epoch: range.epoch };
             }
           } catch (error) {
             if (!mergedSignal.aborted) {
@@ -706,12 +708,29 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         }
       }
 
-      // 2) 全量快照阈值与状态机评估（不依赖页面活跃，内部严控各子源新鲜度）
+      // 2) 同步合批评估本轮砸盘事件与全量快照规则，同轮告警合并单卡、恢复独立绿卡（零 await 重入风险）
       if (!mergedSignal.aborted) {
+        const evalAt = now();
+        alerts.beginPollBatch?.();
         try {
-          alerts.evaluateSnapshot(snapshot, now());
-        } catch (error) {
-          log(`apyx-alerts: 告警评估异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+          if (swapScanOutcome) {
+            try {
+              alerts.recordSwapScanResult(swapScanOutcome.scan, snapshot, evalAt, swapScanOutcome.epoch);
+            } catch (error) {
+              log(`apyx-alerts: 砸盘告警评估异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+            }
+          }
+          try {
+            alerts.evaluateSnapshot(snapshot, evalAt);
+          } catch (error) {
+            log(`apyx-alerts: 告警评估异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+          }
+        } finally {
+          try {
+            alerts.flushPollBatch?.(snapshot, evalAt);
+          } catch (error) {
+            log(`apyx-alerts: 告警卡片发送异常：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`);
+          }
         }
       }
     }

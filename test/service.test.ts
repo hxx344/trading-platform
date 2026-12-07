@@ -14,6 +14,7 @@ import { AsterClient, RequestBudget } from '../src/aster/client.ts';
 import { assertDistinctSigners, pairWeightPerMinute, parseServiceConfig, parseServiceSecrets, type ServiceConfig, type ServiceSecrets } from '../src/service/config.ts';
 import { createTakeoverGuard, TAKEOVER_WINDOW_MS } from '../src/service/takeover.ts';
 import { FAULT_AFTER_MS, FAULT_REPEAT_MS, createNotifier, marginProblem, describeEvent, feishuSign, type EventRow, type PairState } from '../src/service/feishu.ts';
+import { buildFeishuCard, cardText } from '../src/service/feishu-card.ts';
 import { runUserStream, STREAM_BASE, type SocketLike } from '../src/service/stream.ts';
 import { wireService } from '../src/service/main.ts';
 import { moduleStates } from '../src/service/module-switch.ts';
@@ -30,6 +31,45 @@ const tempDir = () => mkdtempSync(join(tmpdir(), 'tp-service-'));
 const secretsRaw = { accounts: { main: MAIN, a: LONG, b: SHORT } };
 const configRaw = (pairs: unknown[] = [{ id: 'p1', main: 'main', long: 'a', short: 'b' }]) => ({ secretsFile: '/etc/tp/secrets.json', pairs });
 const refusedWith = (pattern: RegExp) => (error: unknown) => error instanceof ContractError && error.code === 'takeover_refused' && pattern.test(error.message);
+
+function cardPlainTexts(node: unknown): string[] {
+  const out: string[] = [];
+  const walk = (value: unknown) => {
+    if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object') {
+      const rec = value as Record<string, unknown>;
+      if (rec.tag === 'plain_text' && typeof rec.content === 'string') out.push(rec.content);
+      Object.values(rec).forEach(walk);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+function extractCardAlerts(payload: Record<string, unknown>): string[] {
+  if (payload.msg_type !== 'interactive') return [];
+  const card = payload.card as { header?: { title?: { content?: string } }; body?: { elements?: { tag?: string; text?: { content?: string } }[] } };
+  const elements = card.body?.elements ?? [];
+  if (elements.some(e => e.tag === 'hr')) {
+    const sections: string[] = [];
+    let current: string[] = [];
+    const flush = () => {
+      if (!current.length) return;
+      const [head, ...rest] = current;
+      sections.push(head === '平台通知' ? rest.join('\n') : `【${head}】${rest.join('\n')}`);
+      current = [];
+    };
+    for (const el of elements) {
+      if (el.tag === 'hr') flush();
+      else if (el.text?.content) current.push(el.text.content);
+    }
+    flush();
+    return sections;
+  }
+  const title = card.header?.title?.content ?? '';
+  const body = elements.map(e => e.text?.content).filter((s): s is string => typeof s === 'string').join('\n');
+  return [title && title !== '平台通知' ? `【${title}】${body}` : body];
+}
 
 test('服务配置：默认值、预留额度与配对校验；密钥文件须覆盖用到的账户', () => {
   const config = parseServiceConfig(configRaw());
@@ -177,10 +217,13 @@ test('飞书告警：事件转消息，同一持续问题 30 分钟内只发一�
     assert.equal(notifier.pending(), 2);
     await notifier.flush();
     assert.equal(posts.length, 1);
-    const sent = posts[0]!.body as { timestamp: string; sign: string; msg_type: string; content: { text: string } };
-    assert.equal(sent.msg_type, 'text');
+    const sent = posts[0]!.body as { timestamp: string; sign: string; msg_type: string; card: { schema: string; header: { template: string } } };
+    assert.equal(sent.msg_type, 'interactive');
+    assert.equal(sent.card.schema, '2.0');
+    assert.equal(sent.card.header.template, 'red');
     assert.equal(sent.sign, feishuSign(Number(sent.timestamp), 'sec'));
-    assert.match(sent.content.text, /【划转结果未知】配对 p1 划转 abcdef12[\s\S]*【ADL 受阻】配对 p1：挂单未结束/);
+    const rendered = cardPlainTexts(sent.card).join('\n');
+    assert.match(rendered, /划转结果未知[\s\S]*配对 p1 划转 abcdef12[\s\S]*ADL 受阻[\s\S]*配对 p1：挂单未结束/);
     assert.ok(lines.some(line => /飞书发送失败：.*19021/.test(line)));
     // Backed off: not due again at once.
     await notifier.flush();
@@ -370,7 +413,7 @@ test('保证金告警：事件源故障时仍报告余额恢复，待确认划�
     events: (after, limit) => { if (unreadable) throw new Error('事件不可读'); return rows.slice(after, after + limit); },
     now: () => clock, log: line => lines.push(line), feishu: { webhook: 'https://example.invalid', secret: null },
     fetchImpl: async (_url, init) => {
-      sent.push(...JSON.parse(String(init.body)).content.text.split('\n'));
+      sent.push(...extractCardAlerts(JSON.parse(String(init.body)) as Record<string, unknown>));
       return json({ code: 0 });
     },
   });
@@ -443,15 +486,15 @@ test('飞书告警：超 16 KB 自动分批发送且只更新实际发出的批�
   const dir = tempDir();
   try {
     let clock = 1_800_000_000_000;
-    const posts: string[] = [];
+    const posts: Record<string, unknown>[] = [];
     let failOnPost = 0;
     let oversizedMode: 'none' | 'text' | 'stream' = 'none';
     const notifier = createNotifier({
       file: join(dir, 'notify-batch.sqlite'), events: () => [], latestSeq: () => 0, pairs: () => [], incidentPair: () => null,
       now: () => clock, log: () => {}, feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh', secret: null },
       fetchImpl: async (_url, init) => {
-        const text = (JSON.parse(String(init.body)) as { content: { text: string } }).content.text;
-        posts.push(text);
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        posts.push(body);
         if (oversizedMode === 'text') return new Response('x'.repeat(70 * 1024), { status: 200 });
         if (oversizedMode === 'stream') {
           const stream = new ReadableStream({
@@ -470,9 +513,11 @@ test('飞书告警：超 16 KB 自动分批发送且只更新实际发出的批�
       for (let i = 0; i < 5; i++) notifier.notify(`【分批${i}】${'警'.repeat(1400)}`);
       await notifier.flush();
       assert.ok(posts.length >= 2, `期望拆成多批，实际 ${posts.length}`);
-      for (const sentText of posts) {
-        assert.ok(Buffer.byteLength(sentText, 'utf8') <= 16 * 1024);
-        assert.equal(sentText.includes('\uFFFD'), false);
+      for (const sentBody of posts) {
+        assert.equal(sentBody.msg_type, 'interactive');
+        const serialized = JSON.stringify(sentBody.card);
+        assert.ok(Buffer.byteLength(serialized, 'utf8') <= 16 * 1024);
+        assert.equal(serialized.includes('\uFFFD'), false);
       }
       assert.equal(notifier.pending(), 0);
 
@@ -513,6 +558,38 @@ test('飞书告警：超 16 KB 自动分批发送且只更新实际发出的批�
         await notifier.flush();
         assert.equal(notifier.pending(), 0);
       }
+
+      // 自定义卡片与普通文本混排保持严格 FIFO、畸形 card_json 回落通用卡片不卡死队列、旧版 v0.207.0 SQL 查询兼容。
+      posts.length = 0;
+      clock += 600_000;
+      const customCard = buildFeishuCard({
+        template: 'orange',
+        title: '自定义卡片标题',
+        subtitle: '12-08 02:17:19 UTC+8',
+        summary: '自定义摘要',
+        elements: [cardText('自定义正文内容')],
+      });
+      notifier.notify('【普通前项】第一条');
+      notifier.notifyCard('【自定义卡片标题】可读摘要', customCard);
+      notifier.notify('【普通后项】第三条');
+      // 模拟旧版 v0.207.0 读新库（只查旧列、忽略 card_json）仍可读出清晰文本摘要。
+      const compatDb = new DatabaseSync(join(dir, 'notify-batch.sqlite'));
+      try {
+        const legacyRows = compatDb.prepare('SELECT id, text, attempts, repeat_key AS key, created_at AS created FROM outbox WHERE sent_at IS NULL ORDER BY id').all() as { text: string }[];
+        assert.deepEqual(legacyRows.map(r => r.text), ['【普通前项】第一条', '【自定义卡片标题】可读摘要', '【普通后项】第三条']);
+        // 另注入一条畸形 card_json 与一条超限 card_json，验证均安全降级为通用卡片发送且不阻塞。
+        compatDb.prepare('INSERT INTO outbox(created_at, text, next_at, card_json) VALUES (?, ?, ?, ?)').run(clock, '【畸形卡片回落】仍可送达', clock, '{bad json');
+        compatDb.prepare('INSERT INTO outbox(created_at, text, next_at, card_json) VALUES (?, ?, ?, ?)').run(clock, '【超限卡片回落】仍可送达', clock, JSON.stringify({ schema: '2.0', header: { title: { tag: 'plain_text', content: 'x' } }, body: { elements: [cardText('y'.repeat(20_000))] } }));
+      } finally { compatDb.close(); }
+      await notifier.flush();
+      assert.equal(posts.length, 5);
+      assert.equal((posts[0]!.card as { header: { title: { content: string } } }).header.title.content, '普通前项');
+      assert.equal((posts[1]!.card as { header: { title: { content: string } } }).header.title.content, '自定义卡片标题');
+      assert.equal((posts[2]!.card as { header: { title: { content: string } } }).header.title.content, '普通后项');
+      assert.equal((posts[3]!.card as { header: { title: { content: string } } }).header.title.content, '畸形卡片回落');
+      assert.equal((posts[4]!.card as { header: { title: { content: string } } }).header.title.content, '超限卡片回落');
+      assert.equal(notifier.pending(), 0);
+      assert.equal(notifier.status().recent.some(r => r.text === '【自定义卡片标题】可读摘要'), true);
     } finally { notifier.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -744,8 +821,8 @@ for (const stage of ['运行中', '停止收尾中'] as const) {
       secrets: { accounts: new Map(), feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh', secret: null } },
       fetchImpl: new FakeAster().fetch,
       notifyFetch: async (_url, init) => {
-        const payload = JSON.parse(String(init.body));
-        if (payload.msg_type === 'text') sent.push(...payload.content.text.split('\n'));
+        const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        sent.push(...extractCardAlerts(payload));
         return json({ code: 0 });
       },
     });
@@ -789,8 +866,8 @@ test('服务告警：执行日志持续不可读时，运行中的服务仍投�
     secrets: { accounts: new Map(), feishu: { webhook: 'https://example.invalid', secret: null } },
     fetchImpl: new FakeAster().fetch,
     notifyFetch: async (_url, init) => {
-      const payload = JSON.parse(String(init.body));
-      if (payload.msg_type === 'text') sent.push(...payload.content.text.split('\n'));
+      const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+      sent.push(...extractCardAlerts(payload));
       return json({ code: 0 });
     },
   });

@@ -76,7 +76,28 @@ class ConfigTests(unittest.TestCase):
         body = watch.feishu_body('hi', 'sec', 1700000000)
         expected = base64.b64encode(hmac.new(b'1700000000\nsec', b'', hashlib.sha256).digest()).decode()
         self.assertEqual((body['timestamp'], body['sign']), ('1700000000', expected))
+        self.assertEqual(body['msg_type'], 'interactive')
+        self.assertEqual(body['card']['schema'], '2.0')
         self.assertNotIn('sign', watch.feishu_body('hi', '', 1))
+        down = watch.feishu_body('🔴 主服务器 服务异常 2026-12-08 02:17:19\n• http://127.0.0.1/ready\n  超时（连续 3 次）', '', 1700000000)
+        self.assertEqual(down['card']['header']['template'], 'red')
+        self.assertEqual(down['card']['header']['title']['content'], '主服务器 服务异常')
+        rec = watch.feishu_body('🟢 主服务器 服务恢复 2026-12-08 02:20:00\n• http://127.0.0.1/ready（中断约 3分钟）', '', 1700000000)
+        self.assertEqual(rec['card']['header']['template'], 'green')
+        # 空文本、纯空白、纯表情与 20 目标超长报错均生成合法且 <= 16 KB 的 Card 2.0
+        for edge in ('', '   \n  ', '🔴', '🟢'):
+            edge_card = watch.feishu_body(edge, '', 1700000000)['card']
+            self.assertEqual(edge_card['schema'], '2.0')
+            self.assertTrue(edge_card['header']['title']['content'].strip())
+            self.assertTrue(edge_card['body']['elements'])
+        many = ['🔴 主服务器 服务异常 2026-12-08 02:17:19']
+        for i in range(20):
+            many.append(f'• https://host-{i}.example.invalid/' + ('path/' * 20))
+            many.append('  ' + '连接超时错误详情' * 40 + f'（连续 3 次，目标 {i}）')
+        big = watch.feishu_body('\n'.join(many), '', 1700000000)['card']
+        encoded = json.dumps(big, ensure_ascii=False).encode('utf-8')
+        self.assertLessEqual(len(encoded), watch.MAX_CARD_BYTES)
+        self.assertIn('另有 ', encoded.decode('utf-8'))
 
 
 class RoundTests(unittest.TestCase):
@@ -231,8 +252,12 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(self.server.posts, [], 'probe never sends')
         self.assertEqual(self.main('--test'), 0)
         self.assertIn('sign', self.server.posts[0])
+        self.assertEqual(self.server.posts[0]['msg_type'], 'interactive')
+        self.assertEqual(self.server.posts[0]['card']['header']['template'], 'blue')
         self.assertEqual(self.main(), 0)
-        self.assertIn('/broken', self.server.posts[1]['content']['text'])
+        self.assertEqual(self.server.posts[1]['msg_type'], 'interactive')
+        self.assertEqual(self.server.posts[1]['card']['header']['template'], 'red')
+        self.assertIn('/broken', json.dumps(self.server.posts[1]['card'], ensure_ascii=False))
         self.assertTrue(json.loads(Path(self.state).read_text())[f'{self.base}/broken']['alerted'])
 
     def test_feishu_error_code_fails_test_and_keeps_alert_pending(self):
@@ -350,7 +375,9 @@ class HeartbeatEndToEndTests(unittest.TestCase):
         self.assertEqual(self.send(ready='/down'), 0, 'delivered even when the workbench is not ready')
         self.assertIs(self.beat()['ready'], False)
         self.assertEqual(self.run_watch(), 0)
-        self.assertIn('主服务器自检未就绪：HTTP 503', self.app.posts[-1]['content']['text'])
+        self.assertEqual(self.app.posts[-1]['msg_type'], 'interactive')
+        self.assertEqual(self.app.posts[-1]['card']['header']['template'], 'red')
+        self.assertIn('主服务器自检未就绪：HTTP 503', json.dumps(self.app.posts[-1]['card'], ensure_ascii=False))
 
     def test_receiver_rejects_wrong_token_replay_and_junk(self):
         self.assertEqual(self.send(), 0)

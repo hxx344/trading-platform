@@ -7,6 +7,14 @@ import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
+import {
+  MAX_ALERT_CARD_BYTES,
+  buildTextAlertsCard,
+  isValidFeishuCard,
+  redactCardValue,
+  utf8ByteLength,
+  type FeishuCard,
+} from './feishu-card.ts';
 import { HEDGE_TOLERANCE_BPS } from '../adl-contracts.ts';
 import { cmp, sub } from '../decimal.ts';
 
@@ -18,18 +26,10 @@ const RETENTION_MS = 7 * 24 * 3_600_000, PRUNE_EVERY_MS = 3_600_000;
 const EVENTS_PER_POLL = 500;
 /** Messages joined into one robot post; the robot allows a few posts per second at most. */
 const LINES_PER_POST = 10;
-const MAX_POST_BYTES = 16 * 1024;
+const MAX_POST_BYTES = MAX_ALERT_CARD_BYTES;
 const MAX_TEXT = 1_500;
 
 class ResponseLimitError extends Error {}
-
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let end = maxBytes;
-  const buf = Buffer.from(text, 'utf8');
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
-  return buf.subarray(0, end).toString('utf8');
-}
 
 async function readBoundedJson<T>(response: Response, maxBytes: number): Promise<T> {
   const contentLength = Number(response.headers?.get?.('content-length'));
@@ -463,7 +463,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, sent_at INTEGER, last_error TEXT, repeat_key TEXT, guarded_due_at INTEGER);
+      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, sent_at INTEGER, last_error TEXT, repeat_key TEXT, guarded_due_at INTEGER, card_json TEXT);
     CREATE INDEX IF NOT EXISTS outbox_due ON outbox(sent_at, next_at);
     CREATE TABLE IF NOT EXISTS repeats (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS once (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -481,6 +481,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     const existing = db.prepare("SELECT name FROM pragma_table_info('outbox')").all().map(row => row.name);
     if (!existing.includes('repeat_key')) db.exec('ALTER TABLE outbox ADD COLUMN repeat_key TEXT');
     if (!existing.includes('guarded_due_at')) db.exec('ALTER TABLE outbox ADD COLUMN guarded_due_at INTEGER');
+    if (!existing.includes('card_json')) db.exec('ALTER TABLE outbox ADD COLUMN card_json TEXT');
     // Check on every open: a prior version may have run in between two starts of this one.
     db.exec(`DELETE FROM outbox WHERE sent_at IS NULL AND (repeat_key GLOB 'chain-arb:*' OR
       (repeat_key IS NULL AND text GLOB '【链上折价套利】*'))`);
@@ -488,14 +489,23 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
     db.exec('CREATE INDEX IF NOT EXISTS outbox_current_due ON outbox(COALESCE(guarded_due_at, next_at)) WHERE sent_at IS NULL');
   });
   /** The queued message's id, or null without a robot (the text is only logged then). */
-  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory): number | null => {
+  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory, card: FeishuCard | null = null): number | null => {
     text = redactDiagnostic(text);
     // Switched off on the page: the line still reaches the log tab, nothing is queued.
     if (category && alertEnabled && !alertEnabled(category)) { log(`告警：${text}（「${alertCategoryName(category)}」的飞书通知已关闭，未发送）`); return null; }
+    let cardJson: string | null = null;
+    if (card) {
+      const safeCard = redactCardValue(card, redactDiagnostic);
+      if (isValidFeishuCard(safeCard, MAX_POST_BYTES)) {
+        cardJson = JSON.stringify(safeCard);
+      } else {
+        log(`告警卡片结构无效或超过 ${MAX_POST_BYTES} 字节上限，已回落通用卡片格式`);
+      }
+    }
     // Logged once the row is in (a rolled-back insert would otherwise read as an alert that went out).
     const guarded = repeatKey !== null || text.startsWith('【链上折价套利】');
-    const id = feishu ? Number(db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at) VALUES (?, ?, ?, ?, ?)')
-      .run(at, text.slice(0, MAX_TEXT), guarded ? GUARDED_LEGACY_DUE : at, repeatKey, guarded ? at : null).lastInsertRowid) : null;
+    const id = feishu ? Number(db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at, card_json) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(at, text.slice(0, MAX_TEXT), guarded ? GUARDED_LEGACY_DUE : at, repeatKey, guarded ? at : null, cardJson).lastInsertRowid) : null;
     log(`告警：${text}`);
     return id;
   };
@@ -620,6 +630,8 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
    * without a robot or when its category is switched off. Messages with a setting of their own name no category.
    */
   function notify(text: string, category?: AlertCategory): number | null { return tx(() => insert(text, now(), null, category)); }
+  /** Queues a pre-built Feishu Card 2.0 alert while keeping a concise human-readable `text` for logs, status page and rollback. */
+  function notifyCard(text: string, card: FeishuCard, category?: AlertCategory): number | null { return tx(() => insert(text, now(), null, category, card)); }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');
     tx(() => { const at = now(); if (fresh(key, at)) insert(text, at, guarded ? key : null); });
@@ -627,16 +639,16 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
   /** Like notify, once per key while the key is kept (the outbox retention period); false when already sent, true when queued (or only logged without a robot). */
   function notifyOnce(key: string, text: string, category?: AlertCategory): boolean { return tx(() => { const at = now(); if (!first(key, at)) return false; insert(text, at, null, category); return true; }); }
 
-  async function post(text: string): Promise<void> {
+  async function postCard(card: FeishuCard): Promise<void> {
     if (!feishu) return;
-    await sendFeishu(feishu, { msg_type: 'text', content: { text } }, { fetchImpl, now });
+    await sendFeishu(feishu, { msg_type: 'interactive', card }, { fetchImpl, now });
   }
 
   let sending = false, pruneAt = 0;
   const expireOutbox = db.prepare('DELETE FROM outbox WHERE created_at < ?');
   const expireRepeats = db.prepare('DELETE FROM repeats WHERE at < ?');
   const expireOnce = db.prepare('DELETE FROM once WHERE at < ?');
-  /** Sends what is due, oldest first, several messages per post; a failure backs off the whole batch. */
+  /** Sends what is due, oldest first, as Feishu Card 2.0 messages (custom cards sent solo, plain rows grouped per post). */
   async function flush(): Promise<void> {
     if (sending) return;
     sending = true;
@@ -653,7 +665,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
         pruneAt = at + PRUNE_EVERY_MS;
       }
       if (!feishu) return;
-      const due = db.prepare('SELECT id, text, attempts, repeat_key AS key, created_at AS created FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? ORDER BY id LIMIT ?').all(at, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number }[];
+      const due = db.prepare('SELECT id, text, attempts, repeat_key AS key, created_at AS created, card_json AS cardJson FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? ORDER BY id LIMIT ?').all(at, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number; cardJson: string | null }[];
       if (!due.length) return;
       // Old versions can still have produced rows after a downgrade. Keyless chain-arb alerts and legacy keys never post.
       const candidates = due.map(row => {
@@ -673,22 +685,50 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
         while (offset < candidates.length && candidates[offset]!.deadline <= batchNow) offset++;
         if (offset >= candidates.length) break;
         const batch: typeof due = [];
-        const lines: string[] = [];
-        let usedBytes = 0;
-        while (offset < candidates.length) {
-          const item = candidates[offset]!;
-          if (item.deadline <= batchNow) { offset++; continue; }
-          const rawLine = redactDiagnostic(item.row.text);
-          const line = batch.length === 0 ? truncateUtf8(rawLine, MAX_POST_BYTES) : rawLine;
-          const cost = (batch.length > 0 ? 1 : 0) + Buffer.byteLength(line, 'utf8');
-          if (batch.length > 0 && usedBytes + cost > MAX_POST_BYTES) break;
-          batch.push(item.row);
-          lines.push(line);
-          usedBytes += cost;
+        let card: FeishuCard;
+        const first = candidates[offset]!;
+        if (first.row.cardJson !== null) {
+          batch.push(first.row);
           offset++;
+          let parsedCard: FeishuCard | null = null;
+          try {
+            const raw = JSON.parse(first.row.cardJson) as unknown;
+            const safe = redactCardValue(raw, redactDiagnostic);
+            if (isValidFeishuCard(safe, MAX_POST_BYTES)) parsedCard = safe;
+          } catch { /* fall back to generic card from row.text */ }
+          if (parsedCard) {
+            card = parsedCard;
+          } else {
+            log(`告警卡片 #${first.row.id} 载荷损坏或超限，已回落通用卡片格式发送`);
+            card = buildTextAlertsCard(
+              [{ text: first.row.text, createdAt: first.row.created }],
+              batchNow,
+              { redact: redactDiagnostic, maxBytes: MAX_POST_BYTES, clampSingle: true },
+            );
+          }
+        } else {
+          const textItems: { text: string; createdAt: number }[] = [];
+          let builtCard: FeishuCard | null = null;
+          while (offset < candidates.length) {
+            const item = candidates[offset]!;
+            if (item.deadline <= batchNow) { offset++; continue; }
+            if (item.row.cardJson !== null) break;
+            const nextItems = [...textItems, { text: item.row.text, createdAt: item.row.created }];
+            const candidateCard = buildTextAlertsCard(nextItems, batchNow, {
+              redact: redactDiagnostic,
+              maxBytes: MAX_POST_BYTES,
+              clampSingle: nextItems.length === 1,
+            });
+            if (batch.length > 0 && utf8ByteLength(JSON.stringify(candidateCard)) > MAX_POST_BYTES) break;
+            batch.push(item.row);
+            textItems.push({ text: item.row.text, createdAt: item.row.created });
+            builtCard = candidateCard;
+            offset++;
+          }
+          card = builtCard!;
         }
         try {
-          await post(lines.join('\n'));
+          await postCard(card);
           tx(() => { for (const row of batch) db.prepare('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id); });
         } catch (error) {
           const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
@@ -715,7 +755,7 @@ export function createNotifier({ file, events, latestSeq, pairs, incidentPair, j
   }
 
   return {
-    poll, notify, notifyOnce, notifyRepeating, flush,
+    poll, notify, notifyCard, notifyOnce, notifyRepeating, flush,
     pending: (): number => (db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL').get() as { n: number }).n,
     /** For the status page: the outbox's counts, its last delivery and failure, and its newest messages. */
     status() {

@@ -51,7 +51,8 @@
 ## 4 做法
 
 - 类别表、归类函数与设置库在 `src/service/feishu-alerts.ts`。
-- 通知器的 `notify(text, category?)`、`notifyOnce(key, text, category?)` 多一个可选的类别；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态、ADL 完成按是否有结果未知的减仓单另判）；保证金平衡用 `margin`。入队前（`insert`）判断开关：关闭的只写日志、返回 null。去重键（`once`、`repeats`）、事件游标、保证金与各模块自己的告警状态照常推进，所以关闭期间不积压，重新开启后不补发，也不会只发恢复不发异常之外的错乱。
+- 统一卡片格式（v0.208.0，R2，回滚版本 `v0.207.0`）：所有经 `src/service/feishu.ts` 出站队列（`notify.sqlite` / `notify-monitor.sqlite`）及 `src/service/main.ts` 直发/测试钩子发出的飞书通知统一渲染为飞书 Card JSON 2.0（`src/service/feishu-card.ts`，零 `node:*` 依赖）：按严重红、告警橙、机会青、恢复绿、通知/测试蓝自动着色，标题与时间戳上移至卡片页眉，行情阈值/链上折价/永续机会/期权 IV/保证金等消息结构化分块并弱化底栏；`outbox` 新增可空列 `card_json` 供定制卡片（如 Apyx 监控）单独发卡，同时始终保留脱敏可读的 `outbox.text` 供日志、「运行状态」页与回滚到 `v0.207.0` 时无损降级发送；畸形或超 16 KB 卡片载荷自动回落通用卡片格式不阻塞出站。
+- 通知器的 `notify(text, category?)`、`notifyCard(text, card, category?)`、`notifyOnce(key, text, category?)` 多一个可选的类别；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态、ADL 完成按是否有结果未知的减仓单另判）；保证金平衡用 `margin`。入队前（`insert`）判断开关：关闭的只写日志、返回 null。去重键（`once`、`repeats`）、事件游标、保证金与各模块自己的告警状态照常推进，所以关闭期间不积压，重新开启后不补发，也不会只发恢复不发异常之外的错乱。
 - 各模块的发送回调在 `src/service/main.ts` 接线时带上类别。期权、CrossEx、依赖巡检、双边拆单、MEV 各自只有一个回调，接线处按消息标题归类（`optionsCategory` 等），不改模块内部。
 - 设置存在数据目录 `notify.sqlite` 的新表 `alert_switches(category, enabled, updated_at)`，用单独的连接；只有改过的类别有行。旧版本不读这张表；新版本留下的未知类别行保留并忽略。
 - 接口（须登录；写入另须页面请求标记）：`GET /api/feishu-alerts` 返回 `{ available, error, robot, groups: [{ id, name, categories: [{ id, name, detail, critical, enabled, updatedAt }] }] }`；`POST /api/feishu-alerts` 请求体 `{ category, enabled }`，一次改一个开关，返回新的视图；同值不写库也不通知。只读接口令牌读不到这个接口。

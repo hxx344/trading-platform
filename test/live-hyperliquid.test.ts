@@ -635,6 +635,9 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
     // 重启后读到手工放进来的低版本文件：仍在执行器登记的版本之上。
     stored = 40;
     const restarted = ctx.create();
+    // 拿到写入租约（syncTradingAccount）之前，读视图和凭据都不写文件。
+    const beforeLease = onDisk();
+    assert.deepEqual([restarted.view().credentialVersion, restarted.credentials()!.credentialVersion, onDisk()], [41, 41, beforeLease]);
     restarted.syncTradingAccount();
     // 文件版本低于执行器登记过的版本时抬到其上，登记才不会按「凭据版本不能回退」被拒。
     assert.equal(restarted.credentials()!.credentialVersion, 41);
@@ -656,7 +659,8 @@ test('Hyperliquid 账户文件：外部删除即吊销；权限过宽或内容�
     busy.syncTradingAccount();
     assert.equal(busy.credentials()!.credentialVersion, 41);
     busy.stop();
-    // 写回失败（目录不可写）：页面视图提示，内存版本照常可用；恢复后自动写回。
+    // 写回失败（目录不可写）：页面视图提示，内存版本照常可用；恢复后自动写回。root 不受目录权限限制，跳过。
+    if (process.getuid?.() === 0) return;
     stored = 50;
     chmodSync(ctx.dir, 0o500);
     const stuck = ctx.create();

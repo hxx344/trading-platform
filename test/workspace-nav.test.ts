@@ -8,7 +8,7 @@ import { breadcrumbOf, entryOf, navEntries, workspaceGroups, type NavEntry } fro
 test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
     ['', 'pairs', '策略与风险'], ['#/', 'pairs', '策略与风险'], ['#/pair/xau', 'pairs', '策略与风险'], ['#/pair/', 'pairs', '策略与风险'],
-    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
+    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
     ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
     ['#/crossex', 'crossex', '交易中心'], ['#/crossex/trade', 'crossex', '交易中心'], ['#/crossex/hedge', 'crossex', '交易中心'],
     ['#/crossex/orders', 'crossex', '交易中心'], ['#/crossex/settings', 'crossex', '交易中心'],
@@ -37,7 +37,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '系统']);
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['pairs', 'fundingbook'], '资金费组合在配对组之后');
-  assert.deepEqual(all[0]!.entries, ['asset', 'positions'], '持仓在资产之后');
+  assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'ondo', 'varlighter', 'aster-wick'], '海力士在原油之后，金油之后依次是原生跨所与 CrossEx，Ondo 之后是 DEX 价差与 Aster 接针');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'system']);

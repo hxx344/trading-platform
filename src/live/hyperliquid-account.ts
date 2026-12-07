@@ -188,6 +188,8 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
   let state: Saved | null = loaded.saved, problem = loaded.problem, retryRead = loaded.retry === true;
   /** 内存里的凭据版本高于文件里的版本、尚未写回。 */
   let unsaved = false, flushAt = -Infinity, flushWarned = false;
+  /** syncTradingAccount 之后才为真：那时进程已拿到写入租约。此前任何入口（含 view、credentials）都不写文件。 */
+  let leased = false;
   // 启动时读到的文件版本低于执行器里登记过的版本，说明文件被换成了旧的或外来的一份：抬到登记版本之上，否则登记会按「凭据版本不能回退」被拒。
   // 这里只改内存；写回等到 syncTradingAccount 之后（进程已拿到写入租约），不在构造时动文件。
   if (state) {
@@ -228,7 +230,7 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
    * 之后的重启才是「版本相等、无需重新登记」。失败时页面视图给提示，至多每 5 秒重试一次。
    */
   const flush = (): void => {
-    if (!unsaved || saving || !state || now() < flushAt) return;
+    if (!leased || !unsaved || saving || !state || now() < flushAt) return;
     const written = rewriteFile(file, state, seen);
     if (written) { seen = written; unsaved = false; flushWarned = false; return; }
     flushAt = now() + FLUSH_RETRY_MS;
@@ -245,7 +247,7 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
     retryRead = next.retry === true;
     const had = state;
     if (!next.saved) {
-      state = null; unsaved = false;
+      state = null; unsaved = false; flushWarned = false;
       const reason = next.problem || (had ? 'Hyperliquid 账户文件已被删除，已停用该账户。' : '');
       if (reason && reason !== problem) log(`原生跨所：${reason}`);
       problem = next.problem;
@@ -261,6 +263,8 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
     // 不论内容是否相同：文件里的版本低于内存版本就写回，否则下次重启会按「低于登记版本」再抬一次。
     unsaved = version !== next.saved.credentialVersion; flushAt = -Infinity;
     flush();
+    // 内容相同但文件里的版本更高（别的写者写回过）：内存跟上，并重新登记，否则内存版本与登记版本不一致。
+    if (same && version !== had.credentialVersion) changed();
     if (!same) { log(`原生跨所：已载入数据目录中的 Hyperliquid 账户（${mask(state.address)}，凭据版本 ${version}）`); changed(); }
   };
 
@@ -323,7 +327,7 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
         try {
           // 改名前再核对一次占用：核对授权期间可能有任务开始。
           seen = await writeFile(file, next, seen, () => beforeChange?.());
-          state = next; problem = ''; retryRead = false; epoch = credentialVersion; unsaved = false;
+          state = next; problem = ''; retryRead = false; epoch = credentialVersion; unsaved = false; flushWarned = false;
         } finally { saving = false; }
         log(`原生跨所：已保存 Hyperliquid 账户（${mask(address)}，凭据版本 ${credentialVersion}，授权到期 ${new Date(verified.validUntil).toISOString()}）`);
         sync = { failures: 0, retryAt: now() };
@@ -339,7 +343,7 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
         saving = true;
         try {
           await unlink(file).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new ContractError(500, 'hl_account_remove', 'Hyperliquid 账户文件删除失败，请稍后重试'); });
-          state = null; problem = ''; retryRead = false; unsaved = false; seen = identityOf(file);
+          state = null; problem = ''; retryRead = false; unsaved = false; flushWarned = false; seen = identityOf(file);
         } finally { saving = false; }
         log('原生跨所：已移除 Hyperliquid 账户');
         sync = { failures: 0, retryAt: now() };
@@ -348,6 +352,7 @@ export function createHyperliquidAccount({ dir, verify, now = Date.now, log = li
     },
     /** 启动时把磁盘上的状态同步到执行器（有账户就登记，没有就移除遗留登记）。 */
     syncTradingAccount(): void {
+      leased = true;
       refresh();
       flush();
       sync = { failures: 0, retryAt: now() };

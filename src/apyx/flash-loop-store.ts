@@ -9,7 +9,7 @@ import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_DB_FILE,
-  validateFlashLoopConfig,
+  parsePersistedFlashLoopConfig,
   type FlashLoopConfig,
   type FlashLoopMode,
   type FlashLoopRouterMode,
@@ -223,6 +223,7 @@ interface PreparedStatements {
   listTipConfirmedTxsMode: StatementSync;
   listTipConfirmedTxsWallet: StatementSync;
   listTipConfirmedTxsModeWallet: StatementSync;
+  listConfirmedOpenTxsAfterBlock: StatementSync;
   listPendingDeployTxsOpNonce: StatementSync;
   listRecentTxsAll: StatementSync;
   listRecentTxsMode: StatementSync;
@@ -506,6 +507,7 @@ export class ApyxFlashLoopStore {
       listTipConfirmedTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? ORDER BY nonce ASC, created_at ASC"),
       listTipConfirmedTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
       listTipConfirmedTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listConfirmedOpenTxsAfterBlock: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND kind = 'open' AND mode = ? AND wallet_address = ? AND operator_address = ? AND block_number IS NOT NULL AND block_number > ? ORDER BY block_number DESC"),
       listPendingDeployTxsOpNonce: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind = 'deploy' AND operator_address = ? AND nonce = ? ORDER BY created_at ASC"),
       listRecentTxsAll: this.db.prepare('SELECT * FROM fl_txs ORDER BY created_at DESC, id DESC LIMIT ?'),
       listRecentTxsMode: this.db.prepare('SELECT * FROM fl_txs WHERE mode = ? ORDER BY created_at DESC, id DESC LIMIT ?'),
@@ -623,7 +625,7 @@ export class ApyxFlashLoopStore {
 
   // ---- Config & Meta ----
 
-  loadConfig(now = Date.now): FlashLoopConfigState {
+  loadConfig(now = Date.now, onUnknownKeys?: (keys: string[]) => void): FlashLoopConfigState {
     const row = this.stmts.getConfig.get() as { config_json: string; revision: number; updated_at: number } | undefined;
     if (!row) {
       const t = now();
@@ -647,7 +649,7 @@ export class ApyxFlashLoopStore {
       })()
       : parsed;
     return {
-      config: validateFlashLoopConfig(sanitized),
+      config: parsePersistedFlashLoopConfig(sanitized, onUnknownKeys),
       revision: Number(row.revision),
       updatedAt: Number(row.updated_at),
     };
@@ -692,6 +694,23 @@ export class ApyxFlashLoopStore {
 
   clearRuntimeIntent(): void {
     this.setMeta('runtime_intent', null);
+  }
+
+  /** P1 #8：读取持久化 Capped CR 单轮骤降检测基线（重启后不丢失）。 */
+  getLastKnownCappedCr(): number | null {
+    const raw = this.getMeta('last_known_capped_cr');
+    if (raw === null) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  /** P1 #8：写入或清除持久化 Capped CR 基线（仅在未触发熔断时更新）。 */
+  setLastKnownCappedCr(cr: number | null): void {
+    if (cr === null || !Number.isFinite(cr) || cr <= 0) {
+      this.setMeta('last_known_capped_cr', null);
+    } else {
+      this.setMeta('last_known_capped_cr', String(cr));
+    }
   }
 
   // ---- Positions ----
@@ -948,7 +967,21 @@ export class ApyxFlashLoopStore {
     return rows.map(r => this.mapTx(r));
   }
 
-  /** P2-2：按 (operatorAddress, nonce) 枚举全部同 Nonce 在途 deploy 记录，供多次加速重发终结清理。 */
+  /** L054：枚举已确认但确认块号严格高于指定链上快照块号的 open 交易，避免滞后节点读出旧块零抵押误判新仓被强平。 */
+  listConfirmedOpenTxsAfterBlock(
+    mode: FlashLoopMode,
+    walletAddress: string,
+    operatorAddress: string,
+    blockNumber: number,
+  ): FlashLoopTxRecord[] {
+    const rows = this.stmts.listConfirmedOpenTxsAfterBlock.all(
+      mode,
+      walletAddress.toLowerCase(),
+      operatorAddress.toLowerCase(),
+      blockNumber,
+    ) as Record<string, unknown>[];
+    return rows.map(r => this.mapTx(r));
+  }
   listPendingDeployTxsByOperatorNonce(operatorAddress: string, nonce: number): FlashLoopTxRecord[] {
     const rows = this.stmts.listPendingDeployTxsOpNonce.all(operatorAddress.toLowerCase(), nonce) as Record<string, unknown>[];
     return rows.map(r => this.mapTx(r));

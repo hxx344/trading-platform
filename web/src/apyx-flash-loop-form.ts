@@ -149,13 +149,18 @@ export function isValidBytes32Hex(value: unknown): value is string {
   return typeof value === 'string' && BYTES32_HEX_RE.test(value.trim());
 }
 
-// 与 MorphoLoopVault v2 及 src/apyx/flash-loop-codec.ts 1:1 一致（纯常数，不引入加密或字节码模块）
+// 前端护栏合理单位边界（P2：收窄至 apyUSD 现实单价区间，绝不照搬合约 1..1e18 极端值，拦截 10x/1000x/百分比/bps/1e8 原始整数等错单位输入）
 export const FLASH_LOOP_GUARD_UI_BOUNDS = {
-  maxBuyPriceMinRaw: 1n,
-  maxBuyPriceMaxRaw: 10n ** 18n,
-  minSellPriceMinRaw: 1n,
-  minSellPriceMaxRaw: 10n ** 18n,
-  emergencyMinSellPriceMinRaw: 1n,
+  maxBuyPriceMinRaw: 20_000_000n, // $0.20 (loan/apyUSD, 1e8 标度)
+  maxBuyPriceMaxRaw: 500_000_000n, // $5.00 (loan/apyUSD, 1e8 标度)
+  minSellPriceMinRaw: 20_000_000n, // $0.20
+  minSellPriceMaxRaw: 500_000_000n, // $5.00
+  emergencyMinSellPriceMinRaw: 10_000_000n, // $0.10（允许深度脱锚紧急降杠杆，仍拦截 10x 填小/最小单位错位）
+  emergencyMinSellPriceMaxRaw: 500_000_000n, // $5.00
+  /** 存在参考预言机价时，常规买/卖价允许偏离区间 [0.25x, 2.5x]，紧急卖价允许 [0.15x, 2.5x]。 */
+  referencePriceMinRatio: 0.25,
+  referencePriceEmergencyMinRatio: 0.15,
+  referencePriceMaxRatio: 2.5,
   maxLtvBpsMin: 1_000,
   maxLtvBpsMax: 8_599,
   maxLtvBpsAbsoluteMax: 9_999,
@@ -171,6 +176,304 @@ export const FLASH_LOOP_GUARD_UI_BOUNDS = {
   maxBribeWeiMinRaw: 0n,
   maxBribeWeiMaxRaw: UINT96_MAX,
 } as const;
+
+export const MORPHO_ORACLE_PRICE_SCALE = 10n ** 36n;
+/** ownerDeLoop 相对独立节点预言机参考产出的默认安全下限比率（90.00% = 9000 bps，最大容忍 10% 折价/滑点）。 */
+export const OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS = 9_000;
+/** ownerDeLoop 极危红线（70.00% = 7000 bps，折价超 30%）。 */
+export const OWNER_DELOOP_CRITICAL_FLOOR_RATIO_BPS = 7_000;
+
+export interface OwnerDeLoopOracleReference {
+  oraclePriceRaw: bigint;
+  withdrawCollateralRaw: bigint;
+  oracleReferenceLoanOutRaw: bigint;
+  safeFloorLoanOutRaw: bigint;
+  safeFloorRatioBps: number;
+  quotedMinLoanOutRaw: bigint;
+  /** minLoanOut / oracleReferenceLoanOut 比率（bps，10000 = 100.00%）。 */
+  minOutToOracleBps: number;
+  /** 相对独立预言机的折价百分比（正值=低于预言机，负值=高于预言机）。 */
+  discountVsOraclePct: number;
+  /** 可选：eth_call 预演换回 / 预言机参考比率（bps）。 */
+  simOutToOracleBps: number | null;
+  /** 可选：eth_call 预演换回与 minLoanOut 之间的差价留白（bps，揭示潜在三明治/MEV 夹击敞口）。 */
+  mevSpreadVsSimBps: number | null;
+  belowSafeFloor: boolean;
+  criticalLow: boolean;
+  summary: string;
+}
+
+/** 将 Morpho 预言机原始价（36 + loanDecimals - collateralDecimals 标度）安全转换为人类可读单价（loan/apyUSD）。 */
+export function morphoOraclePriceToNumber(
+  oraclePriceRaw: RawNumeric | null | undefined,
+  loanDecimals: number = APYX_DECIMALS.usdc,
+  collateralDecimals: number = APYX_DECIMALS.apyUsd,
+): number | null {
+  const raw = rawToBigInt(oraclePriceRaw, 0n);
+  if (raw <= 0n) return null;
+  const scaleDecimals = 36 + loanDecimals - collateralDecimals;
+  if (scaleDecimals < 0) return null;
+  const parsed = Number(formatRawToken(raw.toString(), scaleDecimals, 8));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * 基于独立节点 getPositionState().oraclePrice 纯 BigInt 计算 ownerDeLoop 理论参考产出与安全下限（P1 #7）：
+ * - 独立于后端报价，直接计算 (withdrawCollateral * oraclePrice) / 1e36 与 minLoanOut / oracleRef 比率；
+ * - 显式揭示折价比例、是否低于安全下限（默认 90%）及预演换回与 minLoanOut 之间的三明治/MEV 敞口。
+ */
+export function evaluateOwnerDeLoopOracleFloor(input: {
+  withdrawCollateralRaw: bigint;
+  oraclePriceRaw: bigint;
+  quotedMinLoanOutRaw: bigint;
+  simLoanFromSwapRaw?: bigint | null;
+  loanDecimals?: number;
+  loanSymbol?: string;
+  safeFloorRatioBps?: number;
+}): OwnerDeLoopOracleReference | null {
+  if (input.withdrawCollateralRaw <= 0n || input.oraclePriceRaw <= 0n || input.quotedMinLoanOutRaw < 0n) {
+    return null;
+  }
+  const oracleReferenceLoanOutRaw = (input.withdrawCollateralRaw * input.oraclePriceRaw) / MORPHO_ORACLE_PRICE_SCALE;
+  if (oracleReferenceLoanOutRaw <= 0n) return null;
+
+  const loanDecimals = input.loanDecimals ?? APYX_DECIMALS.usdc;
+  const loanSymbol = input.loanSymbol ?? (loanDecimals === APYX_DECIMALS.apxUsd ? 'apxUSD' : 'USDC');
+  const safeFloorRatioBps = input.safeFloorRatioBps ?? OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS;
+  const safeFloorLoanOutRaw = (oracleReferenceLoanOutRaw * BigInt(safeFloorRatioBps)) / 10_000n;
+
+  const minOutBpsBig = (input.quotedMinLoanOutRaw * 10_000n) / oracleReferenceLoanOutRaw;
+  const minOutToOracleBps = minOutBpsBig > 1_000_000n ? 1_000_000 : Number(minOutBpsBig);
+  const discountBpsBig = ((oracleReferenceLoanOutRaw - input.quotedMinLoanOutRaw) * 10_000n) / oracleReferenceLoanOutRaw;
+  const clampedDiscountBps = discountBpsBig > 100_000n
+    ? 100_000
+    : discountBpsBig < -1_000_000n
+      ? -1_000_000
+      : Number(discountBpsBig);
+  const discountVsOraclePct = Math.round(clampedDiscountBps) / 100;
+
+  let simOutToOracleBps: number | null = null;
+  let mevSpreadVsSimBps: number | null = null;
+  if (input.simLoanFromSwapRaw !== undefined && input.simLoanFromSwapRaw !== null && input.simLoanFromSwapRaw > 0n) {
+    const simBpsBig = (input.simLoanFromSwapRaw * 10_000n) / oracleReferenceLoanOutRaw;
+    simOutToOracleBps = simBpsBig > 1_000_000n ? 1_000_000 : Number(simBpsBig);
+    mevSpreadVsSimBps = input.simLoanFromSwapRaw >= input.quotedMinLoanOutRaw
+      ? Number(((input.simLoanFromSwapRaw - input.quotedMinLoanOutRaw) * 10_000n) / input.simLoanFromSwapRaw)
+      : 0;
+  }
+
+  const belowSafeFloor = input.quotedMinLoanOutRaw < safeFloorLoanOutRaw;
+  const criticalLow = input.quotedMinLoanOutRaw * 10_000n < oracleReferenceLoanOutRaw * BigInt(OWNER_DELOOP_CRITICAL_FLOOR_RATIO_BPS);
+  const ratioText = `${(minOutToOracleBps / 100).toFixed(2)}%`;
+  const diffText = discountVsOraclePct >= 0
+    ? `折价 ${discountVsOraclePct.toFixed(2)}%`
+    : `溢价 ${(-discountVsOraclePct).toFixed(2)}%`;
+  const refText = `${formatRawToken(oracleReferenceLoanOutRaw.toString(), loanDecimals, 4)} ${loanSymbol}`;
+  const floorText = `${formatRawToken(safeFloorLoanOutRaw.toString(), loanDecimals, 4)} ${loanSymbol}`;
+  const quotedText = `${formatRawToken(input.quotedMinLoanOutRaw.toString(), loanDecimals, 4)} ${loanSymbol}`;
+  const summary = belowSafeFloor
+    ? `低于安全底线：minLoanOut ${quotedText} 仅为独立预言机参考值 ${refText} 的 ${ratioText}（${diffText}，安全底线 ${(safeFloorRatioBps / 100).toFixed(2)}% = ${floorText}）`
+    : `独立预言机核对通过：minLoanOut ${quotedText} 占独立预言机参考值 ${refText} 的 ${ratioText}（${diffText}，高于 ${(safeFloorRatioBps / 100).toFixed(2)}% 安全底线 ${floorText}）`;
+
+  return {
+    oraclePriceRaw: input.oraclePriceRaw,
+    withdrawCollateralRaw: input.withdrawCollateralRaw,
+    oracleReferenceLoanOutRaw,
+    safeFloorLoanOutRaw,
+    safeFloorRatioBps,
+    quotedMinLoanOutRaw: input.quotedMinLoanOutRaw,
+    minOutToOracleBps,
+    discountVsOraclePct,
+    simOutToOracleBps,
+    mevSpreadVsSimBps,
+    belowSafeFloor,
+    criticalLow,
+    summary,
+  };
+}
+
+/**
+ * 统一裁决 ownerDeLoop 低预言机底线风险确认复选框可见性与生效态（P1 #1）：
+ * - 已加载独立节点快照且当前 minLoanOut 不低于安全底线（或未构成低于底线）时，隐藏复选框、强制 effectiveAllow=false 并触发状态复位；
+ * - 防止复选框隐藏后残留 true 隐式绕过 90% 独立预言机门禁。
+ */
+export function resolveOwnerDeLoopLowFloorAck(input: {
+  hasIndependentSnapshot: boolean;
+  belowSafeFloor: boolean | null | undefined;
+  checked: boolean;
+}): { showCheckbox: boolean; effectiveAllow: boolean; shouldReset: boolean } {
+  const showCheckbox = !input.hasIndependentSnapshot || Boolean(input.belowSafeFloor);
+  const isChecked = Boolean(input.checked);
+  return {
+    showCheckbox,
+    effectiveAllow: showCheckbox && isChecked,
+    shouldReset: !showCheckbox && isChecked,
+  };
+}
+
+export interface IndependentSnapshotState<TSnap> {
+  snapshot: TSnap | null;
+  stale: boolean;
+  staleReason: string | null;
+  loading: boolean;
+  epoch: number;
+  updatedAt: number | null;
+  lastError: string | null;
+  /** L054：按金库/绑定单调递增的已确认链上交易最低块高水位（切换金库/绑定时清零）。 */
+  minBlockNumber: number;
+}
+
+export interface IndependentSnapshotRefreshResult<TSnap> {
+  applied: boolean;
+  superseded: boolean;
+  snapshot: TSnap | null;
+  error?: unknown;
+}
+
+export interface IndependentSnapshotController<TSnap> {
+  getState(): IndependentSnapshotState<TSnap>;
+  subscribe(listener: (state: IndependentSnapshotState<TSnap>) => void): () => void;
+  /** 记录已确认链上交易块高，按单调递增（Math.max）推进最低块高水位（L054）。 */
+  noteConfirmedBlock(blockNumber: number | null | undefined): number;
+  /** 立即作废缓存并递增代次，使所有此前发出的在途读取返回时自动丢弃（L089）。 */
+  invalidate(reason?: string | null, opts?: { onlyIfActive?: boolean; resetWatermark?: boolean }): number;
+  /** 启动一轮独立节点读取；透传当前单调块高水位，若返回时代次已被写操作或更新读取递增，则标 superseded=true 并丢弃旧结果。 */
+  refresh(
+    fetcher: (minBlockNumber: number) => Promise<TSnap>,
+    opts?: { now?: () => number },
+  ): Promise<IndependentSnapshotRefreshResult<TSnap>>;
+  /** 链上交易确认后先推进单调块高水位，再原子作废旧缓存与在途读取，并在提供 fetcher 时立即重读最新独立节点快照（L054 / L089）。 */
+  onTxConfirmed(
+    fetcher?: ((minBlockNumber: number) => Promise<TSnap>) | null,
+    opts?: { reason?: string; minBlockNumber?: number | null; now?: () => number },
+  ): Promise<IndependentSnapshotRefreshResult<TSnap>>;
+}
+
+export function createIndependentSnapshotController<TSnap>(): IndependentSnapshotController<TSnap> {
+  let state: IndependentSnapshotState<TSnap> = {
+    snapshot: null,
+    stale: false,
+    staleReason: null,
+    loading: false,
+    epoch: 0,
+    updatedAt: null,
+    lastError: null,
+    minBlockNumber: 0,
+  };
+  const listeners = new Set<(next: IndependentSnapshotState<TSnap>) => void>();
+
+  const emit = (next: IndependentSnapshotState<TSnap>) => {
+    state = next;
+    for (const fn of listeners) fn(state);
+  };
+
+  const noteConfirmedBlock = (blockNumber: number | null | undefined): number => {
+    if (typeof blockNumber === 'number' && Number.isSafeInteger(blockNumber) && blockNumber > state.minBlockNumber) {
+      emit({
+        ...state,
+        minBlockNumber: blockNumber,
+      });
+    }
+    return state.minBlockNumber;
+  };
+
+  const invalidate = (
+    reason?: string | null,
+    opts?: { onlyIfActive?: boolean; resetWatermark?: boolean },
+  ): number => {
+    const nextWatermark = opts?.resetWatermark ? 0 : state.minBlockNumber;
+    if (opts?.onlyIfActive && state.snapshot === null && !state.loading && !state.stale) {
+      if (nextWatermark !== state.minBlockNumber) {
+        emit({ ...state, minBlockNumber: nextWatermark });
+      }
+      return state.epoch;
+    }
+    const nextEpoch = state.epoch + 1;
+    emit({
+      snapshot: null,
+      stale: true,
+      staleReason: reason ?? '独立节点快照已失效，请重新读取',
+      loading: false,
+      epoch: nextEpoch,
+      updatedAt: state.updatedAt,
+      lastError: null,
+      minBlockNumber: nextWatermark,
+    });
+    return nextEpoch;
+  };
+
+  const refresh = async (
+    fetcher: (minBlockNumber: number) => Promise<TSnap>,
+    opts?: { now?: () => number },
+  ): Promise<IndependentSnapshotRefreshResult<TSnap>> => {
+    const myEpoch = state.epoch + 1;
+    const minBlock = state.minBlockNumber;
+    emit({
+      ...state,
+      loading: true,
+      epoch: myEpoch,
+      lastError: null,
+    });
+    try {
+      const next = await fetcher(minBlock);
+      if (state.epoch !== myEpoch) {
+        return { applied: false, superseded: true, snapshot: state.snapshot };
+      }
+      emit({
+        snapshot: next,
+        stale: false,
+        staleReason: null,
+        loading: false,
+        epoch: myEpoch,
+        updatedAt: (opts?.now ?? Date.now)(),
+        lastError: null,
+        minBlockNumber: state.minBlockNumber,
+      });
+      return { applied: true, superseded: false, snapshot: next };
+    } catch (error) {
+      if (state.epoch !== myEpoch) {
+        return { applied: false, superseded: true, snapshot: state.snapshot, error };
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      emit({
+        ...state,
+        stale: true,
+        staleReason: state.staleReason ?? '独立节点刷新失败，当前快照不可用',
+        loading: false,
+        lastError: msg,
+      });
+      return { applied: false, superseded: false, snapshot: state.snapshot, error };
+    }
+  };
+
+  const onTxConfirmed = async (
+    fetcher?: ((minBlockNumber: number) => Promise<TSnap>) | null,
+    opts?: { reason?: string; minBlockNumber?: number | null; now?: () => number },
+  ): Promise<IndependentSnapshotRefreshResult<TSnap>> => {
+    if (opts?.minBlockNumber !== undefined) {
+      noteConfirmedBlock(opts.minBlockNumber);
+    }
+    invalidate(opts?.reason ?? '链上交易已确认，正在从独立节点刷新最新状态');
+    if (!fetcher) {
+      return { applied: false, superseded: false, snapshot: null };
+    }
+    return refresh(fetcher, opts);
+  };
+
+  return {
+    getState: () => state,
+    subscribe: listener => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    noteConfirmedBlock,
+    invalidate,
+    refresh,
+    onTxConfirmed,
+  };
+}
 
 export function maxLtvBpsUpperBound(lltvRaw: RawNumeric | null | undefined = MORPHO_APY_USDC_LLTV_18): number {
   const lltv = rawToBigInt(lltvRaw, MORPHO_APY_USDC_LLTV_18);
@@ -1116,30 +1419,97 @@ export function guardDraftFromFlashLoopSerialized(
   };
 }
 
+function parseGuardPrice1e8(
+  raw: string,
+  label: string,
+  opts: {
+    minRaw: bigint;
+    maxRaw: bigint;
+    referencePrice?: number | null;
+    minRefRatio: number;
+    maxRefRatio: number;
+  },
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  const syntax = parseDecimalToScaledString(trimmed, 8, label, { minRaw: 1n });
+  if (!syntax.ok) {
+    return {
+      ok: false,
+      error: `${label} 须为正小数单价（单位 loanToken / apyUSD，最多 8 位小数，例如 1.02）`,
+    };
+  }
+  const scaled = BigInt(syntax.value);
+  if (scaled > opts.maxRaw) {
+    return {
+      ok: false,
+      error: `${label}（${trimmed}）超出前端合理单价上限 ${format1e8(opts.maxRaw.toString(), 2)}（单位须为 loanToken / apyUSD 小数单价，如 1.02；请勿填入百分比、bps 或 1e8 原始整数）`,
+    };
+  }
+  if (scaled < opts.minRaw) {
+    return {
+      ok: false,
+      error: `${label}（${trimmed}）低于前端合理单价下限 ${format1e8(opts.minRaw.toString(), 2)}（单位须为 loanToken / apyUSD 小数单价，如 1.02；请核对小数位是否填错或倒置精度）`,
+    };
+  }
+  if (typeof opts.referencePrice === 'number' && Number.isFinite(opts.referencePrice) && opts.referencePrice > 0) {
+    const minProd = opts.referencePrice * opts.minRefRatio * 1e8;
+    const maxProd = opts.referencePrice * opts.maxRefRatio * 1e8;
+    if (!Number.isFinite(minProd) || !Number.isFinite(maxProd)) {
+      return {
+        ok: false,
+        error: `${label} 无法核对参考价区间：预言机参考价数值溢出，请先刷新独立节点快照后重试`,
+      };
+    }
+    const refMinRaw = BigInt(Math.max(1, Math.floor(minProd)));
+    const refMaxRaw = BigInt(Math.max(1, Math.ceil(maxProd)));
+    if (scaled < refMinRaw || scaled > refMaxRaw) {
+      return {
+        ok: false,
+        error: `${label}（${trimmed}）偏离当前预言机参考价（${opts.referencePrice.toFixed(4)} loan/apyUSD）过大，合理区间约 ${(opts.referencePrice * opts.minRefRatio).toFixed(4)}–${(opts.referencePrice * opts.maxRefRatio).toFixed(4)}（请确认单价单位，防误签错位护栏）`,
+      };
+    }
+  }
+  return syntax;
+}
+
 export function validateFlashLoopGuardDraft(
   draft: FlashLoopGuardDraft,
   marketLltvRaw: RawNumeric | null | undefined = MORPHO_APY_USDC_LLTV_18,
   loanDecimals: number = APYX_DECIMALS.usdc,
+  options: { referencePrice?: number | null } = {},
 ): { ok: true; guardConfig: SerializedFlashLoopGuardConfig } | { ok: false; error: string } {
   const b = FLASH_LOOP_GUARD_UI_BOUNDS;
-  const maxBuyPrice = parseDecimalToScaledString(draft.maxBuyPrice, 8, '静态最高买价 (loan/apyUSD)', {
+  const maxBuyPrice = parseGuardPrice1e8(draft.maxBuyPrice, '静态最高买价 (loan/apyUSD)', {
     minRaw: b.maxBuyPriceMinRaw,
     maxRaw: b.maxBuyPriceMaxRaw,
+    referencePrice: options.referencePrice,
+    minRefRatio: b.referencePriceMinRatio,
+    maxRefRatio: b.referencePriceMaxRatio,
   });
   if (!maxBuyPrice.ok) return maxBuyPrice;
 
-  const minSellPrice = parseDecimalToScaledString(draft.minSellPrice, 8, '静态最低卖价 (loan/apyUSD)', {
+  const minSellPrice = parseGuardPrice1e8(draft.minSellPrice, '静态最低卖价 (loan/apyUSD)', {
     minRaw: b.minSellPriceMinRaw,
     maxRaw: b.minSellPriceMaxRaw,
+    referencePrice: options.referencePrice,
+    minRefRatio: b.referencePriceMinRatio,
+    maxRefRatio: b.referencePriceMaxRatio,
   });
   if (!minSellPrice.ok) return minSellPrice;
 
-  const emergencyMinSellPrice = parseDecimalToScaledString(draft.emergencyMinSellPrice, 8, '紧急降杠杆最低卖价 (loan/apyUSD)', {
+  const emergencyMinSellPrice = parseGuardPrice1e8(draft.emergencyMinSellPrice, '紧急降杠杆最低卖价 (loan/apyUSD)', {
     minRaw: b.emergencyMinSellPriceMinRaw,
-    maxRaw: BigInt(minSellPrice.value),
+    maxRaw: b.emergencyMinSellPriceMaxRaw,
+    referencePrice: options.referencePrice,
+    minRefRatio: b.referencePriceEmergencyMinRatio,
+    maxRefRatio: b.referencePriceMaxRatio,
   });
-  if (!emergencyMinSellPrice.ok) {
-    return { ok: false, error: '紧急降杠杆最低卖价须严格大于 0 且不高于静态最低卖价 minSellPrice（1e8 标度）' };
+  if (!emergencyMinSellPrice.ok) return emergencyMinSellPrice;
+  if (BigInt(emergencyMinSellPrice.value) > BigInt(minSellPrice.value)) {
+    return {
+      ok: false,
+      error: `紧急降杠杆最低卖价（${draft.emergencyMinSellPrice.trim()}）不能高于静态最低卖价 minSellPrice（${draft.minSellPrice.trim()}）`,
+    };
   }
 
   const ltvCap = maxLtvBpsUpperBound(marketLltvRaw);
@@ -1715,6 +2085,7 @@ export interface FlashLoopOwnerCalldataDraft {
   repayShares: string;
   repayBy: 'assets' | 'shares';
   allowZeroRepay?: boolean;
+  allowLowOracleFloor?: boolean;
   withdrawCollateralApy: string;
   withdrawAllCollateral?: boolean;
   minUsdcOut: string;
@@ -1734,7 +2105,13 @@ export interface FlashLoopOwnerCalldataDraft {
 
 export function buildFlashLoopOwnerCalldataRequest(
   draft: FlashLoopOwnerCalldataDraft,
-  context: { currentBorrowShares?: RawNumeric | null; marketLltv?: RawNumeric | null; loanDecimals?: number; adapterAddress?: string | null } = {},
+  context: {
+    currentBorrowShares?: RawNumeric | null;
+    marketLltv?: RawNumeric | null;
+    loanDecimals?: number;
+    adapterAddress?: string | null;
+    referencePrice?: number | null;
+  } = {},
 ): { ok: true; body: FlashLoopVaultIntent } | { ok: false; error: string } {
   const action = draft.action;
   const vaultAddress = draft.vaultAddress.trim();
@@ -1799,7 +2176,12 @@ export function buildFlashLoopOwnerCalldataRequest(
         Boolean(draft.withdrawAllCollateral),
       );
     case 'setGuardConfig': {
-      const guard = validateFlashLoopGuardDraft(draft.guard, context.marketLltv ?? MORPHO_APY_USDC_LLTV_18, loanDecimals);
+      const guard = validateFlashLoopGuardDraft(
+        draft.guard,
+        context.marketLltv ?? MORPHO_APY_USDC_LLTV_18,
+        loanDecimals,
+        { referencePrice: context.referencePrice },
+      );
       if (!guard.ok) return guard;
       return { ok: true, body: { action, vaultAddress, guardConfig: guard.guardConfig } };
     }

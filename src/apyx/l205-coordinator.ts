@@ -9,7 +9,7 @@
 // 5) 任一在途对冲期间绝不 fail-open 清空既有 L205 阻断原因，任一引擎建库降级即 fail-closed 阻断共享账户。
 import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
-import { add, cmp, isZero, sub } from '../decimal.ts';
+import { add, cmp, isZero, min, sub } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import { hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
 
@@ -65,8 +65,8 @@ export type ApyxL205DriftKind =
 
 export interface ApyxL205AccountCheckResult {
   /**
-   * - 'ok'：远端仓位/挂单与共享子账本核对通过（若 allowAdlForUnwind=true 且发生 ADL，driftKind 为 'adl_deficit'，
-   *         调用方须发告警并按 min(maxCloseableRemoteShort, needClose) 截断减仓）；
+   * - 'ok'：远端仓位/挂单与共享子账本核对通过（若 allowAdlForUnwind=true 且发生 ADL/外部空仓/非归属挂单，
+   *         driftKind 保留具体漂移类型，调用方须发告警并严格按 maxCloseableRemoteShort 截断减仓）；
    * - 'busy_inflight'：同账户存在在途对冲操作，本次后台轮询未做最终结论，调用方严禁清空既有 l205BlockedReason；
    * - 'blocked'：存在确定性冲突、账本异常或读取失败，禁止开新单/对冲。
    */
@@ -76,16 +76,78 @@ export interface ApyxL205AccountCheckResult {
   accountKey: string;
   byEngine: Partial<Record<ApyxL205EngineId, string>>;
   totalOwnNetShort: string;
+  /** 须保留给其他引擎（及传入 targetPositionNetShort 时本引擎其余活跃仓位）的净空仓总量。 */
+  otherOwnNetShort: string;
   remoteShort: string;
   remoteLong: string;
   /** remoteShort < totalOwnNetShort 时为两者差额，否则 '0'。 */
   adlDeficit: string;
   /** remoteShort > totalOwnNetShort 时为两者差额，否则 '0'。 */
   excessShort: string;
-  /** 减险平空时可安全平清的最大远端空仓量（等于 remoteShort）。 */
+  /**
+   * 统一权威减险平空上限（P0 #1）：
+   *   min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort))
+   * 绝不占用兄弟引擎（或本引擎其他活跃仓位）的对冲空仓，亦绝不误平外部额外空仓。
+   */
   maxCloseableRemoteShort: string;
   unattributedOpenOrders: readonly OpenOrder[];
   accountSnapshot: AccountSnapshot | null;
+}
+
+export interface ApyxCloseShortCapInput {
+  /** 远端 Binance 账户当前 STRCUSDT 实际空仓量。 */
+  remoteShort: string;
+  /** 共享账户下全部已追踪引擎的合并本地净空仓总量（含本引擎与全部兄弟引擎）。 */
+  totalOwnNetShort: string;
+  /** 本引擎在本账户下归属的本地净空仓总量。 */
+  selfEngineNetShort: string;
+  /**
+   * 可选：本次正在减险平空的单个仓位净空仓量。
+   * - 传入时，otherOwnNetShort 保留「全部兄弟引擎 + 本引擎其他活跃仓位」的空仓；
+   * - 省略时，按引擎级保留全部兄弟引擎的空仓。
+   */
+  targetPositionNetShort?: string | null;
+}
+
+export interface ApyxCloseShortCapResult {
+  /** 本次平空可宣称的自身归属空仓量：min(targetPositionNetShort ?? selfEngineNetShort, selfEngineNetShort)。 */
+  selfClaimedNetShort: string;
+  /** 须保留给其他引擎（及本引擎其余活跃仓位）的净空仓总量。 */
+  otherOwnNetShort: string;
+  /** 扣除 otherOwnNetShort 后的远端可用空仓：max(0, remoteShort - otherOwnNetShort)。 */
+  remoteAvailableAfterOthers: string;
+  /** 最终安全可平空上限：min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort))。 */
+  maxCloseableShort: string;
+}
+
+function clampNonNegative(value: string): string {
+  return cmp(value, '0') > 0 ? value : '0';
+}
+
+/**
+ * 统一权威减险平空上限计算（P0 #1，供 CoW 与 Flash-Loop 共用）：
+ * - 在 ADL 或人工减仓（remoteShort < totalOwnNetShort）后，强制先扣减其他引擎（及本引擎其他活跃仓位）的净空仓
+ *   otherOwnNetShort，确保任一引擎最多仅平 max(0, remoteShort - otherOwnNetShort)，绝不误平兄弟引擎对冲空仓；
+ * - 在存在外部额外空仓（remoteShort > totalOwnNetShort）时，进一步由 selfClaimedNetShort 截断，绝不误平外部空仓。
+ */
+export function computeSafeCloseShortCap(input: ApyxCloseShortCapInput): ApyxCloseShortCapResult {
+  const remote = clampNonNegative(input.remoteShort);
+  const total = clampNonNegative(input.totalOwnNetShort);
+  const selfEngine = min(clampNonNegative(input.selfEngineNetShort), total);
+  const selfClaimedNetShort = input.targetPositionNetShort !== undefined && input.targetPositionNetShort !== null
+    ? min(clampNonNegative(input.targetPositionNetShort), selfEngine)
+    : selfEngine;
+  const otherOwnNetShort = sub(total, selfClaimedNetShort);
+  const remoteAvailableAfterOthers = cmp(remote, otherOwnNetShort) > 0
+    ? sub(remote, otherOwnNetShort)
+    : '0';
+  const maxCloseableShort = min(selfClaimedNetShort, remoteAvailableAfterOthers);
+  return {
+    selfClaimedNetShort,
+    otherOwnNetShort,
+    remoteAvailableAfterOthers,
+    maxCloseableShort,
+  };
 }
 
 export type ApyxL205ActivationResult =
@@ -134,6 +196,7 @@ function makeBlockedResult(
     accountKey,
     byEngine: partial.byEngine ?? {},
     totalOwnNetShort: partial.totalOwnNetShort ?? '0',
+    otherOwnNetShort: partial.otherOwnNetShort ?? '0',
     remoteShort: partial.remoteShort ?? '0',
     remoteLong: partial.remoteLong ?? '0',
     adlDeficit: partial.adlDeficit ?? '0',
@@ -424,11 +487,50 @@ export class ApyxL205Coordinator {
   }
 
   /**
+   * 统一权威平空上限查询（P0 #1）：汇总共享账户下全部已注册引擎的本地子账本，
+   * 并调用 computeSafeCloseShortCap 计算本引擎（或指定单仓）可安全平清的 STRCUSDT 空仓上限。
+   */
+  computeCloseShortCap(params: {
+    engineId: ApyxL205EngineId;
+    accountKey: string;
+    remoteShort: string;
+    targetPositionNetShort?: string | null;
+    selfLedgerFallback?: ApyxL205ParticipantLedger;
+  }): ApyxCloseShortCapResult & {
+    byEngine: Partial<Record<ApyxL205EngineId, string>>;
+    totalOwnNetShort: string;
+  } {
+    const byEngine: Partial<Record<ApyxL205EngineId, string>> = {};
+    let totalOwnNetShort = '0';
+    const seen = new Set<ApyxL205EngineId>();
+    const addLedger = (id: ApyxL205EngineId, ledger: ApyxL205ParticipantLedger) => {
+      seen.add(id);
+      const net = clampNonNegative(ledger.ownNetShort);
+      byEngine[id] = net;
+      totalOwnNetShort = add(totalOwnNetShort, net);
+    };
+    for (const [id, participant] of this.participants) {
+      addLedger(id, participant.readLedger(params.accountKey));
+    }
+    if (!seen.has(params.engineId) && params.selfLedgerFallback) {
+      addLedger(params.engineId, params.selfLedgerFallback);
+    }
+    const cap = computeSafeCloseShortCap({
+      remoteShort: params.remoteShort,
+      totalOwnNetShort,
+      selfEngineNetShort: byEngine[params.engineId] ?? '0',
+      targetPositionNetShort: params.targetPositionNetShort,
+    });
+    return { ...cap, byEngine, totalOwnNetShort };
+  }
+
+  /**
    * 纯同步核验：对比 Binance AccountSnapshot 与该 accountKey 下所有已注册 Apyx 引擎的合并子账本。
    * 严格保证：
    * - remoteLong 必须为 0；
-   * - remoteShort === sum(ownNetShort)（除非 allowAdlForUnwind=true 且为 remoteShort < sum(ownNetShort) 的纯 ADL 减仓场景）；
-   * - 非归属 STRCUSDT 挂单零容忍。
+   * - 开仓/巡检/零影响判定（allowAdlForUnwind=false）：remoteShort === sum(ownNetShort) 且非归属挂单零容忍；
+   * - 减险 reduceOnly 平空（allowAdlForUnwind=true）：ADL 减仓、外部额外空仓与非归属挂单不阻断减险，
+   *   但严格通过统一公式 min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort)) 截断可平上限。
    */
   evaluateAccountSnapshot(params: {
     engineId: ApyxL205EngineId;
@@ -445,8 +547,12 @@ export class ApyxL205Coordinator {
     blockOnPeerUnsettled?: boolean;
     /** 是否要求其他兄弟引擎不得有 attention 异常仓（零影响判定时必须 true）。 */
     blockOnPeerAttention?: boolean;
-    /** 仅减险 reduceOnly 平空时设为 true：发现 ADL（remoteShort < totalOwnNetShort）仍放行按 min(remoteShort, needClose) 结清。 */
+    /** 仅减险 reduceOnly 平空时设为 true：发现 ADL（remoteShort < totalOwnNetShort）仍放行按 maxCloseableRemoteShort 结清。 */
     allowAdlForUnwind?: boolean;
+    /** 减险 reduceOnly 平空时是否允许在外部额外空仓或非归属挂单下继续平清本方空仓（默认跟随 allowAdlForUnwind）。 */
+    allowExternalDriftForUnwind?: boolean;
+    /** 可选：本次减险平空针对的单个仓位净空仓量；传入时同步保护本引擎其余活跃仓位与兄弟引擎空仓。 */
+    targetPositionNetShort?: string | null;
     /** 若调用方未提前注册为 participant，可直接提供自身本地子账本作为兜底。 */
     selfLedgerFallback?: ApyxL205ParticipantLedger;
   }): ApyxL205AccountCheckResult {
@@ -461,6 +567,8 @@ export class ApyxL205Coordinator {
       blockOnPeerUnsettled = true,
       blockOnPeerAttention = false,
       allowAdlForUnwind = false,
+      allowExternalDriftForUnwind = allowAdlForUnwind,
+      targetPositionNetShort,
       selfLedgerFallback,
     } = params;
 
@@ -560,12 +668,27 @@ export class ApyxL205Coordinator {
       if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
     }
 
+    const cap = computeSafeCloseShortCap({
+      remoteShort,
+      totalOwnNetShort,
+      selfEngineNetShort: byEngine[engineId] ?? '0',
+      targetPositionNetShort,
+    });
+
     if (!isZero(remoteLong)) {
       return makeBlockedResult(
         accountKey,
         'external_long',
         `Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${remoteLong}`,
-        { byEngine, totalOwnNetShort, remoteShort, remoteLong, maxCloseableRemoteShort: remoteShort, accountSnapshot: snapshot },
+        {
+          byEngine,
+          totalOwnNetShort,
+          otherOwnNetShort: cap.otherOwnNetShort,
+          remoteShort,
+          remoteLong,
+          maxCloseableRemoteShort: '0',
+          accountSnapshot: snapshot,
+        },
       );
     }
 
@@ -576,46 +699,75 @@ export class ApyxL205Coordinator {
         o.clientOrderId === k.clientOrderId && (k.remoteId === null || k.remoteId === o.remoteId),
       );
     });
-    if (unattributedOpenOrders.length > 0) {
-      return makeBlockedResult(
-        accountKey,
-        'unattributed_orders',
-        `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，须人工核对`,
-        {
-          byEngine,
-          totalOwnNetShort,
-          remoteShort,
-          remoteLong,
-          maxCloseableRemoteShort: remoteShort,
-          unattributedOpenOrders,
-          accountSnapshot: snapshot,
-        },
-      );
-    }
 
     const diff = cmp(remoteShort, totalOwnNetShort);
-    if (diff > 0) {
-      const excessShort = sub(remoteShort, totalOwnNetShort);
-      const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
-      return makeBlockedResult(
-        accountKey,
-        'external_short',
-        `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）超出 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）共 ${excessShort}`,
-        {
+    const adlDeficit = diff < 0 ? sub(totalOwnNetShort, remoteShort) : '0';
+    const excessShort = diff > 0 ? sub(remoteShort, totalOwnNetShort) : '0';
+    const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
+
+    if (unattributedOpenOrders.length > 0) {
+      if (diff < 0) {
+        const reason = `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，且空仓（${remoteShort}）低于 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）少 ${adlDeficit}（疑似 ADL 减仓或外部平仓）`;
+        const canUnwind = allowAdlForUnwind && allowExternalDriftForUnwind;
+        return {
+          status: canUnwind ? 'ok' : 'blocked',
+          driftKind: canUnwind ? 'adl_deficit' : 'unattributed_orders',
+          reason,
+          accountKey,
           byEngine,
           totalOwnNetShort,
+          otherOwnNetShort: cap.otherOwnNetShort,
           remoteShort,
           remoteLong,
-          excessShort,
-          maxCloseableRemoteShort: remoteShort,
+          adlDeficit,
+          excessShort: '0',
+          maxCloseableRemoteShort: cap.maxCloseableShort,
+          unattributedOpenOrders,
           accountSnapshot: snapshot,
-        },
-      );
+        };
+      }
+      const reason = diff > 0
+        ? `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，且空仓（${remoteShort}）超出 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）共 ${excessShort}`
+        : `Binance 账户存在 ${unattributedOpenOrders.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单或条件单，须人工核对`;
+      return {
+        status: allowExternalDriftForUnwind ? 'ok' : 'blocked',
+        driftKind: 'unattributed_orders',
+        reason,
+        accountKey,
+        byEngine,
+        totalOwnNetShort,
+        otherOwnNetShort: cap.otherOwnNetShort,
+        remoteShort,
+        remoteLong,
+        adlDeficit: '0',
+        excessShort,
+        maxCloseableRemoteShort: cap.maxCloseableShort,
+        unattributedOpenOrders,
+        accountSnapshot: snapshot,
+      };
+    }
+
+    if (diff > 0) {
+      const reason = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）超出 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）共 ${excessShort}`;
+      return {
+        status: allowExternalDriftForUnwind ? 'ok' : 'blocked',
+        driftKind: 'external_short',
+        reason,
+        accountKey,
+        byEngine,
+        totalOwnNetShort,
+        otherOwnNetShort: cap.otherOwnNetShort,
+        remoteShort,
+        remoteLong,
+        adlDeficit: '0',
+        excessShort,
+        maxCloseableRemoteShort: cap.maxCloseableShort,
+        unattributedOpenOrders: [],
+        accountSnapshot: snapshot,
+      };
     }
 
     if (diff < 0) {
-      const adlDeficit = sub(totalOwnNetShort, remoteShort);
-      const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
       const reason = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）低于 Apyx 合并账本（${totalOwnNetShort}${breakdown ? `：${breakdown}` : ''}）少 ${adlDeficit}（疑似 ADL 减仓或外部平仓）`;
       return {
         status: allowAdlForUnwind ? 'ok' : 'blocked',
@@ -624,11 +776,12 @@ export class ApyxL205Coordinator {
         accountKey,
         byEngine,
         totalOwnNetShort,
+        otherOwnNetShort: cap.otherOwnNetShort,
         remoteShort,
         remoteLong,
         adlDeficit,
         excessShort: '0',
-        maxCloseableRemoteShort: remoteShort,
+        maxCloseableRemoteShort: cap.maxCloseableShort,
         unattributedOpenOrders: [],
         accountSnapshot: snapshot,
       };
@@ -641,11 +794,12 @@ export class ApyxL205Coordinator {
       accountKey,
       byEngine,
       totalOwnNetShort,
+      otherOwnNetShort: cap.otherOwnNetShort,
       remoteShort,
       remoteLong,
       adlDeficit: '0',
       excessShort: '0',
-      maxCloseableRemoteShort: remoteShort,
+      maxCloseableRemoteShort: cap.maxCloseableShort,
       unattributedOpenOrders: [],
       accountSnapshot: snapshot,
     };
@@ -671,6 +825,8 @@ export class ApyxL205Coordinator {
     blockOnPeerUnsettled?: boolean;
     blockOnPeerAttention?: boolean;
     allowAdlForUnwind?: boolean;
+    allowExternalDriftForUnwind?: boolean;
+    targetPositionNetShort?: string | null;
     selfLedgerFallback?: ApyxL205ParticipantLedger;
   }): Promise<ApyxL205AccountCheckResult> {
     const key = hedgeAccountKey(params.binding);
@@ -730,6 +886,7 @@ export class ApyxL205Coordinator {
           accountKey: key,
           byEngine: {},
           totalOwnNetShort: '0',
+          otherOwnNetShort: '0',
           remoteShort: '0',
           remoteLong: '0',
           adlDeficit: '0',
@@ -750,6 +907,8 @@ export class ApyxL205Coordinator {
         blockOnPeerUnsettled: params.blockOnPeerUnsettled,
         blockOnPeerAttention: params.blockOnPeerAttention,
         allowAdlForUnwind: params.allowAdlForUnwind,
+        allowExternalDriftForUnwind: params.allowExternalDriftForUnwind,
+        targetPositionNetShort: params.targetPositionNetShort,
         selfLedgerFallback: params.selfLedgerFallback,
       });
     };

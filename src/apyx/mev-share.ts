@@ -23,6 +23,7 @@ import { signFlashbotsBody, type BuilderSubmissionDisposition } from './flash-lo
 export const DEFAULT_MEV_SHARE_BACKOFF_MS = [1_000, 2_000, 4_000, 10_000, 30_000] as const;
 export const DEFAULT_MEV_SHARE_SUBMIT_TIMEOUT_MS = 2_500;
 export const DEFAULT_MEV_SHARE_CONNECT_TIMEOUT_MS = 10_000;
+export const DEFAULT_MEV_SHARE_IDLE_TIMEOUT_MS = 60_000;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 const MAX_MEV_SHARE_RESPONSE_BYTES = 128 * 1024;
 const HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -81,7 +82,10 @@ export interface MevShareStreamOptions {
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
   fetchImpl?: FetchImpl;
   reconnectBackoffMs?: readonly number[];
+  /** 仅用于初始建连与响应头超时（毫秒，默认 10_000ms）；建连成功后立即清除，绝不中断长连接 SSE 正文流。 */
   connectTimeoutMs?: number;
+  /** 可选独立 SSE 空闲看门狗超时（毫秒，默认 60_000ms，传 0 关闭）；任何字节（含 `:ping` 心跳注释）均重置。 */
+  idleTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -185,6 +189,9 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
     ? options.reconnectBackoffMs
     : DEFAULT_MEV_SHARE_BACKOFF_MS;
   const connectTimeoutMs = Math.max(200, Math.floor(options.connectTimeoutMs ?? DEFAULT_MEV_SHARE_CONNECT_TIMEOUT_MS));
+  const idleTimeoutMs = options.idleTimeoutMs === 0
+    ? 0
+    : Math.max(200, Math.floor(options.idleTimeoutMs ?? DEFAULT_MEV_SHARE_IDLE_TIMEOUT_MS));
 
   const watchSet = new Set<string>();
   const rawAddresses = options.watchAddresses && options.watchAddresses.length > 0
@@ -196,6 +203,7 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
 
   let running = false;
   let stopController: AbortController | null = null;
+  let activeStreamController: AbortController | null = null;
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -305,26 +313,55 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
     if (stopSig.aborted) return;
 
     setState('connecting');
-    const connectSig = anySignal([stopSig], connectTimeoutMs);
+    // P2 #6 (L206)：建连超时仅约束初始 fetch 响应头阶段；建连成功后立即 clearTimeout，绝不误杀健康的 SSE 长连接流！
+    const streamController = new AbortController();
+    activeStreamController = streamController;
+    const onStop = (): void => {
+      streamController.abort(stopSig.reason ?? new DOMException('MevShareStream stopped', 'AbortError'));
+    };
+    stopSig.addEventListener('abort', onStop, { once: true });
+
+    let connectTimedOut = false;
+    let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      connectTimer = null;
+      connectTimedOut = true;
+      streamController.abort(new DOMException(`MEV-Share SSE 建连超过 ${connectTimeoutMs}ms`, 'TimeoutError'));
+    }, connectTimeoutMs);
+    connectTimer.unref?.();
+
     let res: Response;
     try {
       res = await fetchImpl(sseUrl, {
         method: 'GET',
         headers: { accept: 'text/event-stream', 'cache-control': 'no-cache' },
-        signal: connectSig,
+        signal: streamController.signal,
         redirect: 'error',
       });
     } catch (err) {
+      stopSig.removeEventListener('abort', onStop);
+      if (activeStreamController === streamController) activeStreamController = null;
       if (!running || stopSig.aborted) return;
-      scheduleReconnect(err instanceof Error ? err.message : '连接失败');
+      const reason = connectTimedOut
+        ? `MEV-Share SSE 建连超时（>${connectTimeoutMs}ms）`
+        : (err instanceof Error ? err.message : '连接失败');
+      scheduleReconnect(reason);
       return;
+    } finally {
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
     }
 
     if (!running || stopSig.aborted) {
+      stopSig.removeEventListener('abort', onStop);
+      if (activeStreamController === streamController) activeStreamController = null;
       await res.body?.cancel().catch(() => undefined);
       return;
     }
     if (!res.ok || !res.body) {
+      stopSig.removeEventListener('abort', onStop);
+      if (activeStreamController === streamController) activeStreamController = null;
       await res.body?.cancel().catch(() => undefined);
       scheduleReconnect(`HTTP ${res.status}`);
       return;
@@ -338,17 +375,39 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
     activeReader = reader;
     const decoder = new TextDecoder();
     let buffer = '';
+    let idleTimedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const onAbort = (): void => {
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const resetIdleTimer = (): void => {
+      clearIdleTimer();
+      if (idleTimeoutMs <= 0 || !running || stopSig.aborted) return;
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        idleTimedOut = true;
+        streamController.abort(new DOMException(`MEV-Share SSE 空闲超过 ${idleTimeoutMs}ms`, 'TimeoutError'));
+        void reader.cancel().catch(() => undefined);
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
+    const onAbortReader = (): void => {
       void reader.cancel().catch(() => undefined);
     };
-    stopSig.addEventListener('abort', onAbort, { once: true });
+    stopSig.addEventListener('abort', onAbortReader, { once: true });
 
     try {
+      resetIdleTimer();
       while (running && !stopSig.aborted) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        resetIdleTimer();
         buffer += decoder.decode(value, { stream: true });
         if (buffer.length > MAX_SSE_BUFFER_BYTES) {
           throw new Error('MEV-Share SSE 单事件缓冲区超出 256KB 上限');
@@ -365,14 +424,20 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
         }
       }
       if (running && !stopSig.aborted) {
-        scheduleReconnect('MEV-Share SSE 流已关闭');
+        scheduleReconnect(idleTimedOut ? `MEV-Share SSE 空闲超时（>${idleTimeoutMs}ms）` : 'MEV-Share SSE 流已关闭');
       }
     } catch (err) {
       if (running && !stopSig.aborted) {
-        scheduleReconnect(err instanceof Error ? err.message : 'SSE 读取异常');
+        const reason = idleTimedOut
+          ? `MEV-Share SSE 空闲超时（>${idleTimeoutMs}ms）`
+          : (err instanceof Error ? err.message : 'SSE 读取异常');
+        scheduleReconnect(reason);
       }
     } finally {
-      stopSig.removeEventListener('abort', onAbort);
+      clearIdleTimer();
+      stopSig.removeEventListener('abort', onStop);
+      stopSig.removeEventListener('abort', onAbortReader);
+      if (activeStreamController === streamController) activeStreamController = null;
       if (activeReader === reader) activeReader = null;
       await reader.cancel().catch(() => undefined);
       connected = false;
@@ -396,6 +461,9 @@ export function createMevShareStream(options: MevShareStreamOptions): MevShareSt
     const reader = activeReader;
     activeReader = null;
     if (reader) void reader.cancel().catch(() => undefined);
+    const streamCtrl = activeStreamController;
+    activeStreamController = null;
+    streamCtrl?.abort(new DOMException('MevShareStream stopped', 'AbortError'));
     const ctrl = stopController;
     stopController = null;
     ctrl?.abort(new DOMException('MevShareStream stopped', 'AbortError'));

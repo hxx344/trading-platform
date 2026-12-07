@@ -796,12 +796,25 @@ export class ApyxExecStore {
       .get(sender, replacement.nonce, replacement.intentHash.toLowerCase());
   }
 
-  private highestWalletNonce(sender: string, condition: string): number {
-    const row = this.db.prepare(`SELECT max(n) AS n FROM (
-      SELECT max(nonce) AS n FROM apyx_approve_txs WHERE owner = ? COLLATE NOCASE AND ${condition}
-      UNION ALL SELECT max(nonce) FROM apyx_vault_txs WHERE operator_address = ? COLLATE NOCASE AND ${condition}
-    )`).get(sender, sender) as { n: number | null };
-    return row.n ?? -1;
+  private highestWalletNonce(sender: string, condition: string, excludeVaultTxHashes: readonly string[] = []): number {
+    const approveRow = this.db.prepare(
+      `SELECT max(nonce) AS n FROM apyx_approve_txs WHERE owner = ? COLLATE NOCASE AND ${condition}`,
+    ).get(sender) as { n: number | null };
+    let vaultMax: number | null;
+    if (excludeVaultTxHashes.length > 0) {
+      const normalized = excludeVaultTxHashes.map(h => h.toLowerCase());
+      const placeholders = normalized.map(() => '?').join(', ');
+      const vaultRow = this.db.prepare(
+        `SELECT max(nonce) AS n FROM apyx_vault_txs WHERE operator_address = ? COLLATE NOCASE AND (${condition}) AND NOT (status = 'sent' AND lower(tx_hash) IN (${placeholders}))`,
+      ).get(sender, ...normalized) as { n: number | null };
+      vaultMax = vaultRow.n;
+    } else {
+      const vaultRow = this.db.prepare(
+        `SELECT max(nonce) AS n FROM apyx_vault_txs WHERE operator_address = ? COLLATE NOCASE AND ${condition}`,
+      ).get(sender) as { n: number | null };
+      vaultMax = vaultRow.n;
+    }
+    return Math.max(approveRow.n ?? -1, vaultMax ?? -1);
   }
 
   private highestFinalizedNonce(sender: string): number {
@@ -809,13 +822,20 @@ export class ApyxExecStore {
     return Math.max(Number(watermark?.nonce ?? -1), this.highestWalletNonce(sender, `${historicTerminal} AND receipt_recheck_at IS NULL`));
   }
 
-  highestUnverifiedNonce(sender: string, replacement?: DeployReplacement): number | null {
+  highestUnverifiedNonce(
+    sender: string,
+    replacement?: DeployReplacement,
+    options?: { excludeVaultTxHashes?: readonly string[] },
+  ): number | null {
     const owner = sender.toLowerCase();
     const except = replacement && this.canReplaceDeploy(owner, replacement) ? replacement.nonce : -1;
     const deployed = this.db.prepare(`SELECT max(nonce) AS n FROM apyx_deploy_nonces
       WHERE sender = ? AND state = 'pending' AND nonce != ?`).get(owner, except);
-    const outstanding = Math.max(Number(deployed?.n ?? -1), this.highestWalletNonce(owner,
-      `(status IN ('prepared','sent') OR (${historicTerminal} AND receipt_recheck_at IS NOT NULL))`));
+    const outstanding = Math.max(Number(deployed?.n ?? -1), this.highestWalletNonce(
+      owner,
+      `(status IN ('prepared','sent') OR (${historicTerminal} AND receipt_recheck_at IS NOT NULL))`,
+      options?.excludeVaultTxHashes,
+    ));
     // 最终成交、回滚或替换证明这个 nonce 以及此前所有 nonce 已被原账户消耗。
     return outstanding > this.highestFinalizedNonce(owner) ? outstanding : null;
   }
@@ -1170,7 +1190,8 @@ export class ApyxExecStore {
     const pending = this.db.prepare(
       `SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND mode = 'live'
        AND ((status = 'filled' AND finalized_proof_version IS NOT 1)
-         OR (side = 'buy_apx' AND provisional_state IN ('provisional_hedging', 'provisional_hedged')))
+         OR (side = 'buy_apx' AND status IN ('prepared', 'open', 'canceling', 'unknown')
+           AND provisional_state IN ('provisional_hedging', 'provisional_hedged')))
        LIMIT 1`,
     ).get(pos.id);
     if (pending) return 'pending';
@@ -1260,17 +1281,25 @@ export class ApyxExecStore {
 
   confirmCowArchive(order: ApyxCowOrderRecord, status: 'canceled' | 'expired' | 'filled', proof: CowBlockProof, now: number): void {
     this.tx(() => {
-      const saved = this.db.prepare(`UPDATE apyx_cow_orders SET status = ?, finalized_block_hash = ?, finalized_anchor_hash = ?, finalized_proof_version = 1, updated_at = ?, error = NULL
+      const saved = this.db.prepare(`UPDATE apyx_cow_orders SET status = ?, finalized_block_hash = ?, finalized_anchor_hash = ?, finalized_proof_version = 1,
+        provisional_state = CASE WHEN provisional_state IN ('provisional_hedging', 'provisional_hedged') THEN NULL ELSE provisional_state END,
+        updated_at = ?, error = NULL
         WHERE order_uid = ? AND status = ?`).run(status, proof.hash, proof.anchorHash, now, order.orderUid, order.status);
       if (saved.changes) this.clearCowProof(order.orderUid);
     });
   }
 
   private saveCowAccounting(rec: ApyxCowOrderRecord, finalized?: CowBlockProof): void {
+    const provisionalUpdate = finalized
+      ? `CASE WHEN provisional_state IN ('provisional_hedging', 'provisional_hedged') THEN 'finalized' ELSE provisional_state END`
+      : rec.status === 'attention'
+        ? `CASE WHEN provisional_state IN ('provisional_hedging', 'provisional_hedged') THEN NULL ELSE provisional_state END`
+        : 'provisional_state';
     this.db.prepare(`
       UPDATE apyx_cow_orders SET status = ?, executed_sell_raw = ?, executed_buy_raw = ?, accounted_apx_raw = ?,
           position_id = ?, updated_at = ?, error = ?, finalized_block_hash = COALESCE(?, finalized_block_hash),
-          finalized_anchor_hash = COALESCE(?, finalized_anchor_hash), finalized_proof_version = COALESCE(?, finalized_proof_version) WHERE order_uid = ?
+          finalized_anchor_hash = COALESCE(?, finalized_anchor_hash), finalized_proof_version = COALESCE(?, finalized_proof_version),
+          provisional_state = ${provisionalUpdate} WHERE order_uid = ?
     `).run(rec.status, rec.executedSellRaw, rec.executedBuyRaw, rec.accountedApxRaw,
       rec.positionId, rec.updatedAt, rec.error, finalized?.hash ?? null, finalized?.anchorHash ?? null, finalized ? 1 : null, rec.orderUid);
     if (finalized || rec.status === 'attention') this.clearCowProof(rec.orderUid);
@@ -1382,7 +1411,7 @@ export class ApyxExecStore {
       const claim = this.claimCowFill(params, 'sell_apx');
       if (!claim) return null;
       const pos = claim.order.positionId ? this.positionForExecution(claim.order.positionId) : null;
-      if (!pos || (pos.status !== 'hedged' && pos.status !== 'unwinding')
+      if (!pos || (pos.status !== 'hedged' && pos.status !== 'unwinding' && pos.status !== 'attention')
           || pos.mode !== claim.order.mode || pos.walletMode !== claim.order.walletMode
           || (pos.mode === 'live' && (pos.tradingAddress?.toLowerCase() !== claim.order.owner.toLowerCase()
             || (claim.order.binanceAccountKey && claim.order.binanceAccountKey !== pos.binanceAccountKey)))) {
@@ -1397,7 +1426,7 @@ export class ApyxExecStore {
       const exitAvg = soldNum > 0 ? Math.round((exitUsdcNum / soldNum) * 1e6) / 1e6 : claim.order.limitPriceUsd;
       const updatedPos: ApyxPositionRecord = {
         ...pos,
-        status: 'unwinding',
+        status: pos.status === 'attention' ? 'attention' : 'unwinding',
         apxSoldRaw: totalSoldApx.toString(),
         exitUsdcRaw: totalExitUsdc.toString(),
         exitAvgPriceUsd: exitAvg,

@@ -54,6 +54,7 @@ same_digests() { local n; for n in executor control market; do cmp -s "$tmp/fp1/
 check '只改 src/varlighter/ 时执行面、控制面、行情指纹不变，只有 DEX 的变' 'same_digests'
 check '执行面导入 src/varlighter 时打包失败并说明原因' '! node "$root/deploy/component-digests.mjs" "$tmp/fp3" >"$tmp/fp3.out" 2>&1 && grep -Fq "执行面不得导入 DEX 价差引擎" "$tmp/fp3.out"'
 check '发布包含原表转换脚本（资产 A-6）' 'grep -q "/scripts/import-workbook.py$" "$tmp/a.list"'
+check '发布包含 Apyx 回滚清理脚本（docs/apyx.md §11.1）' 'grep -q "/scripts/apyx-rollback-config.ts$" "$tmp/a.list"'
 check '发布文件含副服务器巡检的安装脚本与程序，且与源码、校验清单一致' 'cmp -s "$root/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 4 ]]'
 fi
 
@@ -62,7 +63,7 @@ if part_is 1 || part_is 5 || part_is 6; then
 mkdir -p "$tmp/src-b/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-b/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-b/"
 mkdir -p "$tmp/src-b/web" && cp -R "$root/web/dist" "$tmp/src-b/web/"
-mkdir -p "$tmp/src-b/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-b/scripts/"
+mkdir -p "$tmp/src-b/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-b/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-b/deploy/"
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
 node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version="9999.0.2"; fs.writeFileSync(file,JSON.stringify(pkg));' "$tmp/src-b/package.json"
@@ -73,7 +74,7 @@ fi
 mkdir -p "$tmp/src-c/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-c/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-c/"
 mkdir -p "$tmp/src-c/web" && cp -R "$root/web/dist" "$tmp/src-c/web/"
-mkdir -p "$tmp/src-c/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-c/scripts/"
+mkdir -p "$tmp/src-c/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-c/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-c/deploy/"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { throw new Error('测试：配置检查失败');|" "$tmp/src-c/src/service/main.ts"
 fast_gzip "$tmp/src-c"
@@ -387,7 +388,7 @@ done
 mkdir -p "$tmp/src-d/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$tmp/src-d/deploy/main-watch/"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$tmp/src-d/"
 mkdir -p "$tmp/src-d/web" && cp -R "$root/web/dist" "$tmp/src-d/web/"
-mkdir -p "$tmp/src-d/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$tmp/src-d/scripts/"
+mkdir -p "$tmp/src-d/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$tmp/src-d/scripts/"
 cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$tmp/src-d/deploy/"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { (await import('node:fs')).writeFileSync(process.env.TP_TEST_MARK, ''); await new Promise(resolve => setTimeout(resolve, 1500));|" "$tmp/src-d/src/service/main.ts"
 fast_gzip "$tmp/src-d"

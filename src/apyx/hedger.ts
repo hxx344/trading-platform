@@ -24,7 +24,12 @@ import {
   type ApyxHedgeRole,
   type ApyxPositionRecord,
 } from './exec-types.ts';
-import type { ApyxL205Coordinator, ApyxL205KnownOrder, ApyxL205ParticipantLedger } from './l205-coordinator.ts';
+import {
+  computeSafeCloseShortCap,
+  type ApyxL205Coordinator,
+  type ApyxL205KnownOrder,
+  type ApyxL205ParticipantLedger,
+} from './l205-coordinator.ts';
 
 const RULES_TTL_MS = 60_000;
 const MAX_HEDGE_ATTEMPTS = 3;
@@ -34,7 +39,8 @@ const GTX_MAKER_WAIT_MS = 2_500;
 const MIN_AVAILABLE_MARGIN_RATIO = 0.25;
 const MAX_MAINT_MARGIN_RATIO = 0.70;
 const MIN_LIQUIDATION_DISTANCE_PCT = 15;
-const FINAL_UNWIND_SANITY_SPREAD_BPS = 5_000;
+export const APYX_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS = 500;
+export const APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS = 1_000;
 
 interface UnwindGap {
   numerator: bigint;
@@ -51,12 +57,25 @@ export interface ApyxOrderBookDepth {
   asks: readonly (readonly [string, string])[];
 }
 
+export interface ApyxOpenGateContext {
+  fundingAnnualized?: number | null;
+  strcSampleFresh?: boolean;
+  strcSamplePrice?: number | null;
+  liveAnchorCr?: number | null;
+}
+
 export interface ApyxHedgerDeps {
   store: ApyxExecStore;
   binance?: VenueConnector;
   binanceBinding?: AccountBinding;
   l205Coordinator?: ApyxL205Coordinator;
   getFundingAnnualized?: () => number | null;
+  /** 可选：读取 STRC 永续行情样本新鲜度与参考价（开仓门禁缺失/陈旧一律 fail-closed）。 */
+  getStrcSample?: () => { fresh: boolean; price: number | null } | null;
+  /** 可选：读取实时保守定价锚（开仓门禁缺失/无效一律 fail-closed）。 */
+  getLiveAnchorCr?: () => number | null;
+  /** 可选：减险平空第 5 轮应急市价点差保护上限（bps，默认 500，硬顶 1000）。 */
+  finalUnwindMaxSpreadBps?: number;
   fetchDepth?: (symbol: string, limit: number, signal: AbortSignal) => Promise<ApyxOrderBookDepth | null>;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -126,6 +145,9 @@ export class ApyxStrcHedger {
   private readonly binding?: AccountBinding;
   private readonly l205Coordinator?: ApyxL205Coordinator;
   private readonly getFundingAnnualized?: () => number | null;
+  private readonly getStrcSample?: () => { fresh: boolean; price: number | null } | null;
+  private readonly getLiveAnchorCr?: () => number | null;
+  private readonly finalUnwindMaxSpreadBps?: number;
   private readonly fetchDepth?: (symbol: string, limit: number, signal: AbortSignal) => Promise<ApyxOrderBookDepth | null>;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -145,6 +167,13 @@ export class ApyxStrcHedger {
     this.binding = deps.binanceBinding;
     this.l205Coordinator = deps.l205Coordinator;
     this.getFundingAnnualized = deps.getFundingAnnualized;
+    this.getStrcSample = deps.getStrcSample;
+    this.getLiveAnchorCr = deps.getLiveAnchorCr;
+    this.finalUnwindMaxSpreadBps = deps.finalUnwindMaxSpreadBps !== undefined
+      && Number.isFinite(deps.finalUnwindMaxSpreadBps)
+      && deps.finalUnwindMaxSpreadBps > 0
+      ? Math.min(APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, Math.round(deps.finalUnwindMaxSpreadBps))
+      : undefined;
     this.fetchDepth = deps.fetchDepth;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
@@ -254,16 +283,62 @@ export class ApyxStrcHedger {
     return account;
   }
 
-  /** P1-13：检查极端负资金费率门禁（开新单/对冲决策用）。 */
-  checkFundingGate(): { ok: boolean; fundingAnnualized: number | null; reason: string | null } {
-    const funding = this.getFundingAnnualized?.() ?? null;
-    if (funding !== null && Number.isFinite(funding) && funding < APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED) {
+  /** P1-13 / R3：检查开仓/扩仓前的极端负资金费率、STRC 样本与实时锚门禁（缺失一律 fail-closed，绝不阻断减险平空）。 */
+  checkFundingGate(context?: ApyxOpenGateContext): { ok: boolean; fundingAnnualized: number | null; reason: string | null } {
+    const funding = context && 'fundingAnnualized' in context
+      ? (context.fundingAnnualized ?? null)
+      : (this.getFundingAnnualized?.() ?? null);
+    if (funding === null || !Number.isFinite(funding)) {
+      return {
+        ok: false,
+        fundingAnnualized: null,
+        reason: '缺少有效的 Binance STRCUSDT 年化资金费率数据（fail-closed），暂停新开空仓',
+      };
+    }
+    if (funding < APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED) {
       return {
         ok: false,
         fundingAnnualized: funding,
         reason: `Binance STRCUSDT 年化资金费率极端为负（${(funding * 100).toFixed(1)}% < ${(APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED * 100).toFixed(0)}%），暂停新开空仓`,
       };
     }
+
+    const hasStrcContext = context !== undefined && ('strcSampleFresh' in context || 'strcSamplePrice' in context);
+    if (hasStrcContext || this.getStrcSample) {
+      const sample = hasStrcContext
+        ? {
+          fresh: 'strcSampleFresh' in context! ? context!.strcSampleFresh === true : true,
+          price: 'strcSamplePrice' in context! ? (context!.strcSamplePrice ?? null) : undefined,
+        }
+        : this.getStrcSample!();
+      if (!sample || !sample.fresh) {
+        return {
+          ok: false,
+          fundingAnnualized: funding,
+          reason: '缺少新鲜的 STRC 永续行情样本（fail-closed），暂停新开空仓',
+        };
+      }
+      if (sample.price !== undefined && (sample.price === null || !Number.isFinite(sample.price) || sample.price <= 0)) {
+        return {
+          ok: false,
+          fundingAnnualized: funding,
+          reason: '缺少有效的 STRC 永续价格样本（fail-closed），暂停新开空仓',
+        };
+      }
+    }
+
+    const hasAnchorContext = context !== undefined && 'liveAnchorCr' in context;
+    if (hasAnchorContext || this.getLiveAnchorCr) {
+      const anchor = hasAnchorContext ? (context!.liveAnchorCr ?? null) : this.getLiveAnchorCr!();
+      if (anchor === null || !Number.isFinite(anchor) || anchor <= 0) {
+        return {
+          ok: false,
+          fundingAnnualized: funding,
+          reason: '缺少有效的实时保守定价锚（fail-closed），暂停新开空仓',
+        };
+      }
+    }
+
     return { ok: true, fundingAnnualized: funding, reason: null };
   }
 
@@ -381,29 +456,40 @@ export class ApyxStrcHedger {
         allowedSelfOrders: pending.map(h => ({ clientOrderId: h.clientOrderId, remoteId: h.remoteId })),
         blockOnPeerUnsettled: true,
         allowAdlForUnwind: role === 'unwind',
+        allowExternalDriftForUnwind: role === 'unwind',
+        targetPositionNetShort: role === 'unwind' ? thisPosNet : undefined,
         selfLedgerFallback: this.readLocalSubLedger(key),
       });
       if (check.status !== 'ok') {
         throw new Error(check.reason ?? '共享 L205 子账本核验未通过');
       }
-      if (check.driftKind === 'adl_deficit') {
-        // 多仓安全红线：绝不得占用其他活跃仓位（含兄弟引擎）的对冲空仓！仅可平清超出 otherOwnNet 的那部分远端空仓
-        const otherOwnNet = cmp(check.totalOwnNetShort, thisPosNet) > 0 ? sub(check.totalOwnNetShort, thisPosNet) : '0';
-        if (cmp(check.remoteShort, otherOwnNet) <= 0) {
+      const hasAdl = check.driftKind === 'adl_deficit' || !isZero(check.adlDeficit);
+      const hasExternalDrift = check.driftKind === 'external_short'
+        || check.driftKind === 'unattributed_orders'
+        || !isZero(check.excessShort)
+        || check.unattributedOpenOrders.length > 0;
+      if (role === 'unwind' && hasAdl) {
+        // 多仓安全红线（P0 #1）：统一经协调器扣减 otherOwnNetShort，绝不占用兄弟引擎或他仓对冲空仓
+        if (isZero(check.maxCloseableRemoteShort)) {
           throw new Error(
-            `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${check.remoteShort}）与本模块账本（${check.totalOwnNetShort}）不一致，剩余空仓须保留给其他活跃仓位（${otherOwnNet}），禁止占用他仓平空`,
+            `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${check.remoteShort}）与本模块账本（${check.totalOwnNetShort}）不一致，剩余空仓须保留给其他活跃仓位（${check.otherOwnNetShort}），禁止占用他仓平空`,
           );
         }
-        const safeCloseable = sub(check.remoteShort, otherOwnNet);
         const msg = check.reason ?? `检测到 Binance STRCUSDT 空仓 ADL 漂移（少 ${check.adlDeficit}）`;
         this.log(msg);
-        this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${safeCloseable}, 应平量) 平清剩余裸空`);
-        return { adlDetected: true, adlDeficit: check.adlDeficit, maxCloseableRemoteShort: safeCloseable };
+        this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${check.maxCloseableRemoteShort}, 应平量) 平清剩余裸空`);
+        return { adlDetected: true, adlDeficit: check.adlDeficit, maxCloseableRemoteShort: check.maxCloseableRemoteShort };
       }
-      return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: check.remoteShort };
+      if (role === 'unwind' && hasExternalDrift) {
+        const msg = check.reason ?? `Binance 账户 ${APYX_HEDGE_SYMBOL} 存在外部空仓或无法归属挂单`;
+        this.log(`减险通道放行平空（仅限本仓归属上限 ${check.maxCloseableRemoteShort}）：${msg}`);
+        this.onAlert?.('apyx-fault', `【Apyx STRC 减险平空告警】${msg}；减险通道仅平清本仓归属上限 ${check.maxCloseableRemoteShort}，不阻塞减险`);
+        return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: check.maxCloseableRemoteShort };
+      }
+      return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: check.maxCloseableRemoteShort };
     }
 
-    // 独立无 coordinator 兜底路径（同样支持 ADL 检测与 reduceOnly 非死锁结清，同时严守多仓隔离不占用他仓空仓）
+    // 独立无 coordinator 兜底路径（同样复用统一 computeSafeCloseShortCap 与 L084/L205 减险不阻塞语义）
     let local = '0';
     for (const pos of this.store.listActivePositions('live')) {
       if (!pos.binanceAccountKey) throw new Error('仍有原 Binance 账户不明的持仓，无法核清净仓归属');
@@ -418,27 +504,47 @@ export class ApyxStrcHedger {
       if (row.side === 'long' && !isZero(row.quantity)) throw new Error(`Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`);
       if (row.side === 'short') remote = add(remote, row.quantity);
     }
-    if (account.openOrders.some(o => o.symbol === APYX_HEDGE_SYMBOL && !pending.some(h =>
-      o.clientOrderId === h.clientOrderId && (h.remoteId === null || h.remoteId === o.remoteId)))) {
-      throw new Error('原 Binance 账户存在无法归属的 STRC 挂单，须人工核对');
-    }
+    const unattributed = account.openOrders.filter(o => o.symbol === APYX_HEDGE_SYMBOL && !pending.some(h =>
+      o.clientOrderId === h.clientOrderId && (h.remoteId === null || h.remoteId === o.remoteId)));
+    const cap = computeSafeCloseShortCap({
+      remoteShort: remote,
+      totalOwnNetShort: local,
+      selfEngineNetShort: local,
+      targetPositionNetShort: role === 'unwind' ? thisPosNet : undefined,
+    });
     const diff = cmp(remote, local);
-    if (diff > 0) {
-      throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`);
+    if (role !== 'unwind') {
+      if (unattributed.length > 0) {
+        throw new Error('原 Binance 账户存在无法归属的 STRC 挂单，须人工核对');
+      }
+      if (diff !== 0) {
+        throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`);
+      }
+      return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: cap.maxCloseableShort };
     }
     if (diff < 0) {
       const deficit = sub(local, remote);
-      const otherOwnNet = cmp(local, thisPosNet) > 0 ? sub(local, thisPosNet) : '0';
-      if (role !== 'unwind' || cmp(remote, otherOwnNet) <= 0) {
-        throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致`);
+      if (isZero(cap.maxCloseableShort)) {
+        throw new Error(
+          `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）与本模块账本（${local}）不一致，剩余空仓须保留给其他活跃仓位（${cap.otherOwnNetShort}），禁止占用他仓平空`,
+        );
       }
-      const safeCloseable = sub(remote, otherOwnNet);
-      const msg = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）低于本模块账本（${local}）少 ${deficit}（疑似 ADL 减仓或外部平仓）`;
+      const extraNote = unattributed.length > 0 ? `（且存在 ${unattributed.length} 笔无法归属挂单）` : '';
+      const msg = `Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remote}）低于本模块账本（${local}）少 ${deficit}（疑似 ADL 减仓或外部平仓）${extraNote}`;
       this.log(msg);
-      this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${safeCloseable}, 应平量) 平清剩余裸空`);
-      return { adlDetected: true, adlDeficit: deficit, maxCloseableRemoteShort: safeCloseable };
+      this.onAlert?.('apyx-fault', `【Apyx STRC ADL 漂移告警】${msg}，减险通道将按 min(可平空仓=${cap.maxCloseableShort}, 应平量) 平清剩余裸空`);
+      return { adlDetected: true, adlDeficit: deficit, maxCloseableRemoteShort: cap.maxCloseableShort };
     }
-    return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: remote };
+    if (diff > 0 || unattributed.length > 0) {
+      const parts: string[] = [];
+      if (diff > 0) parts.push(`空仓（${remote}）超出本模块账本（${local}）共 ${sub(remote, local)}`);
+      if (unattributed.length > 0) parts.push(`存在 ${unattributed.length} 笔无法归属的 ${APYX_HEDGE_SYMBOL} 挂单`);
+      const msg = `Binance 账户 ${APYX_HEDGE_SYMBOL} ${parts.join('，且')}`;
+      this.log(`减险通道放行平空（仅限本仓归属上限 ${cap.maxCloseableShort}）：${msg}`);
+      this.onAlert?.('apyx-fault', `【Apyx STRC 减险平空告警】${msg}；减险通道仅平清本仓归属上限 ${cap.maxCloseableShort}，不阻塞减险`);
+      return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: cap.maxCloseableShort };
+    }
+    return { adlDetected: false, adlDeficit: '0', maxCloseableRemoteShort: cap.maxCloseableShort };
   }
 
   private unwindGap(pos: ApyxPositionRecord, manual: boolean, provisionalSoldApxRaw = 0n): UnwindGap {
@@ -567,6 +673,16 @@ export class ApyxStrcHedger {
     strcRefPrice: string;
     rules: ApyxStrcRulesView;
   }): { ok: boolean; qty: string; notionalUsd: number; reason: string | null } {
+    if (!Number.isFinite(params.anchorCr) || params.anchorCr <= 0) {
+      return { ok: false, qty: '0', notionalUsd: 0, reason: '缺少有效的实时定价锚（fail-closed），无法核算对冲量' };
+    }
+    const refPriceNum = Number(params.strcRefPrice);
+    if (!params.strcRefPrice || !Number.isFinite(refPriceNum) || refPriceNum <= 0) {
+      return { ok: false, qty: '0', notionalUsd: 0, reason: '缺少有效的 STRC 参考价（fail-closed），无法核算对冲量' };
+    }
+    if (!Number.isFinite(params.amountUsdc) || params.amountUsdc <= 0 || !Number.isFinite(params.limitPriceUsd) || params.limitPriceUsd <= 0) {
+      return { ok: false, qty: '0', notionalUsd: 0, reason: '挂单金额或限价无效（fail-closed），无法核算对冲量' };
+    }
     const estApxRaw = BigInt(Math.round((params.amountUsdc / params.limitPriceUsd) * 1e6)) * 10n ** 12n;
     const { qty, targetNotionalUsd } = computeStrcHedgeQty({
       filledApxRaw: estApxRaw,
@@ -947,7 +1063,7 @@ export class ApyxStrcHedger {
       remaining = cmp(nextRem, '0') > 0 ? floorToStep(nextRem, rules.qtyStep) : '0';
     };
 
-    const applyAdlCap = (maxRemoteShort: string | null): void => {
+    const applyCloseShortCap = (maxRemoteShort: string | null): void => {
       if (!reduceOnly || maxRemoteShort === null) return;
       const cap = floorToStep(maxRemoteShort, rules.qtyStep);
       if (cmp(cap, remaining) < 0) {
@@ -980,9 +1096,9 @@ export class ApyxStrcHedger {
         if (pre.adlDetected) {
           adlDetected = true;
           adlDeficit = pre.adlDeficit;
-          applyAdlCap(pre.maxCloseableRemoteShort);
-          gtxSendQty = floorToStep(min(remaining, rules.maxQty), rules.qtyStep);
         }
+        applyCloseShortCap(pre.maxCloseableRemoteShort);
+        gtxSendQty = floorToStep(min(remaining, rules.maxQty), rules.qtyStep);
       } catch (err) {
         if (signal.aborted) {
           return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
@@ -1235,16 +1351,22 @@ export class ApyxStrcHedger {
             lastError = '两轮 IOC 对冲未全成，且已关闭市价兜底';
             break;
           }
-          // P1-13 (L084)：减险 reduceOnly 终轮放宽宽点差（>=250 bps）限制，防止宽点差永久锁死裸空
+          // P1-13 / R3 (L084 / L100)：减险 reduceOnly 终轮放宽常规点差限制，但严格受有界应急上限保护（默认 500 bps，硬顶 1000 bps），绝不静默接受极端点差扫单
           const isFinalUnwindRound = role === 'unwind' && sliceAttempt === MAX_UNWIND_ATTEMPTS;
+          const normalUnwindSpreadLimit = Math.max(config.hedgeMaxSpreadBps * 2, 250);
+          const finalUnwindSpreadLimit = this.finalUnwindMaxSpreadBps !== undefined
+            ? Math.min(APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, Math.max(normalUnwindSpreadLimit, this.finalUnwindMaxSpreadBps))
+            : Math.min(APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, Math.max(normalUnwindSpreadLimit * 2, APYX_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS));
           const spreadLimit = isFinalUnwindRound
-            ? FINAL_UNWIND_SANITY_SPREAD_BPS
-            : (role === 'unwind' ? Math.max(config.hedgeMaxSpreadBps * 2, 250) : config.hedgeMaxSpreadBps);
-          if (isFinalUnwindRound && book.spreadBps >= Math.max(config.hedgeMaxSpreadBps * 2, 250)) {
-            this.log(`减险 reduceOnly 终轮放宽宽点差限制（当前 ${book.spreadBps.toFixed(1)} bps），执行市价平清剩余裸空`);
-          }
+            ? finalUnwindSpreadLimit
+            : (role === 'unwind' ? normalUnwindSpreadLimit : config.hedgeMaxSpreadBps);
           if (book.spreadBps >= spreadLimit) {
-            lastError = `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
+            lastError = isFinalUnwindRound
+              ? `Binance STRCUSDT 减险平空终轮盘口点差过大（${book.spreadBps.toFixed(1)} bps >= 应急上限 ${spreadLimit} bps），拒绝市价扫单并转人工介入`
+              : `Binance STRCUSDT 盘口点差过大（${book.spreadBps.toFixed(1)} bps >= ${spreadLimit} bps），拒绝市价兜底`;
+            if (isFinalUnwindRound) {
+              this.log(lastError);
+            }
             if (sliceAttempt < maxAttempts) {
               await this.sleep(800, signal);
               if (signal.aborted) {
@@ -1252,6 +1374,11 @@ export class ApyxStrcHedger {
               }
             }
             continue;
+          }
+          if (isFinalUnwindRound && book.spreadBps >= normalUnwindSpreadLimit) {
+            const msg = `减险 reduceOnly 终轮在应急点差保护带内放宽执行（当前 ${book.spreadBps.toFixed(1)} bps，常规上限 ${normalUnwindSpreadLimit} bps，应急硬上限 ${spreadLimit} bps）`;
+            this.log(msg);
+            this.onAlert?.('apyx-fault', `【Apyx STRC 宽点差应急平空】${msg}`);
           }
         }
 
@@ -1275,7 +1402,9 @@ export class ApyxStrcHedger {
         if (preVerify.adlDetected) {
           adlDetected = true;
           adlDeficit = preVerify.adlDeficit;
-          applyAdlCap(preVerify.maxCloseableRemoteShort);
+        }
+        if (reduceOnly && preVerify.maxCloseableRemoteShort !== null) {
+          applyCloseShortCap(preVerify.maxCloseableRemoteShort);
           const cappedTarget = slicePlan.sliceCount > 1 && !isLastSlice
             ? min(remaining, sliceBudgetLeft)
             : remaining;
@@ -1502,12 +1631,16 @@ export class ApyxStrcHedger {
     const remUsd = Number(finalRemaining) * Number(book.ask);
     const latestPos = this.store.getPosition(positionId);
     const hasAnyHedge = latestPos ? !isZero(latestPos.hedgedStrcQty) : !isZero(totalFilled);
-    // unwind（减险平空）仅当残余为 0 或严格低于 minQty 才判完成，避免 >=minQty 且 <$15 残仓卡死无法结清
+    // unwind（减险平空）仅当残余为 0 或严格低于 minQty 才判完成，避免 >=minQty 且 <$15 残仓卡死无法结清；
+    // 若触发 ADL 漂移且可安全平清余量低于 minQty 导致零成交，绝不静默判完成，须转人工核对。
+    const adlZeroCloseBlocked = role === 'unwind' && adlDetected && isZero(totalFilled);
     const ok = role === 'unwind'
-      ? (isZero(finalRemaining) || cmp(finalRemaining, rules.minQty) < 0)
+      ? (!adlZeroCloseBlocked && (isZero(finalRemaining) || cmp(finalRemaining, rules.minQty) < 0))
       : ((isZero(finalRemaining) || cmp(finalRemaining, rules.minQty) < 0 || remUsd < 15) && hasAnyHedge);
     if (!ok) {
-      const reason = lastError ?? `Binance STRCUSDT ${role === 'hedge' ? '开空对冲' : '平空减仓'}后仍剩余 ${finalRemaining}（约 $${remUsd.toFixed(1)}）`;
+      const reason = adlZeroCloseBlocked
+        ? `Binance STRCUSDT 检测到 ADL 漂移（少 ${adlDeficit}）且可安全平清余量低于最小下单量 ${rules.minQty}，须人工核对`
+        : (lastError ?? `Binance STRCUSDT ${role === 'hedge' ? '开空对冲' : '平空减仓'}后仍剩余 ${finalRemaining}（约 $${remUsd.toFixed(1)}）`);
       this.escalateAttention(positionId, reason);
       return {
         ok: false,

@@ -1,0 +1,1132 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Wallet } from 'ethers';
+import { APYX_CONTRACTS, APYX_HEDGE_SYMBOL } from '../src/apyx/contracts.ts';
+import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
+import { ApyxExecStore } from '../src/apyx/exec-store.ts';
+import {
+  DEFAULT_APYX_EXEC_CONFIG,
+  hedgeAccountKey,
+  type ApyxPositionRecord,
+} from '../src/apyx/exec-types.ts';
+import {
+  APYX_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS,
+  APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS,
+  ApyxStrcHedger,
+} from '../src/apyx/hedger.ts';
+import {
+  computeSafeCloseShortCap,
+  createApyxL205Coordinator,
+  type ApyxL205ParticipantLedger,
+} from '../src/apyx/l205-coordinator.ts';
+import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
+import type {
+  AccountBinding,
+  AccountSnapshot,
+  Instrument,
+  OpenOrder,
+  Quote,
+} from '../src/contracts.ts';
+import type { OrderReport, OrderRequest, VenueConnector } from '../src/connector.ts';
+import { add, cmp, isZero, sub } from '../src/decimal.ts';
+
+const TEST_PK = '0x1111111111111111111111111111111111111111111111111111111111111111';
+const TEST_ADDR = new Wallet(TEST_PK).address.toLowerCase();
+
+const BINANCE_BINDING: AccountBinding = {
+  venue: 'binance',
+  environment: 'mainnet',
+  accountId: '99887766',
+  accountMode: 'standard',
+  credentialVersion: 1,
+};
+const TEST_BINANCE_KEY = hedgeAccountKey(BINANCE_BINDING)!;
+
+function fakeBlockHash(height: number): string {
+  return '0x' + height.toString(16).padStart(64, '0');
+}
+
+function makeOrderUid(seedByte: string, validTo: number): string {
+  const digest = Buffer.from(seedByte.repeat(32), 'hex');
+  return packCowOrderUid(digest, TEST_ADDR, validTo);
+}
+
+interface FakeBinanceState {
+  now: () => number;
+  bid: string;
+  ask: string;
+  shortQty: string;
+  longQty?: string;
+  openOrders?: OpenOrder[];
+  rejectLimitOrders?: boolean;
+}
+
+function makeFakeBinance(state: FakeBinanceState): {
+  connector: VenueConnector;
+  placed: OrderRequest[];
+} {
+  const placed: OrderRequest[] = [];
+  let seq = 0;
+
+  const connector = {
+    venue: 'binance',
+    capabilities: {
+      supportsMarket: true,
+      supportsLimitIoc: true,
+      postOnly: true,
+      requestValidityMs: 10_000,
+    },
+    async instrument(symbol: string): Promise<Instrument> {
+      return {
+        venue: 'binance',
+        symbol,
+        kind: 'linear-perpetual',
+        settleAsset: 'USDT',
+        contractSize: '1',
+        tickSize: '0.01',
+        quantityStep: '0.01',
+        minQuantity: '0.01',
+        maxQuantity: '10000',
+        maxMarketQuantity: '10000',
+        minNotional: '5',
+        catalogVersion: '1',
+        assetClass: 'equity',
+      };
+    },
+    async quote(symbol: string): Promise<Quote> {
+      const t = state.now();
+      return {
+        venue: 'binance',
+        symbol,
+        bid: state.bid,
+        ask: state.ask,
+        sourceTime: t,
+        receivedAt: t,
+        connectionGeneration: 1,
+        sequence: 1,
+        complete: true,
+      };
+    },
+    async account(binding: AccountBinding): Promise<AccountSnapshot> {
+      const positions: AccountSnapshot['positions'] = [];
+      if (!isZero(state.shortQty)) {
+        positions.push({
+          symbol: APYX_HEDGE_SYMBOL,
+          side: 'short',
+          quantity: state.shortQty,
+        });
+      }
+      if (state.longQty && !isZero(state.longQty)) {
+        positions.push({
+          symbol: APYX_HEDGE_SYMBOL,
+          side: 'long',
+          quantity: state.longQty,
+        });
+      }
+      return {
+        venue: 'binance',
+        accountId: binding.accountId,
+        positionModes: { [APYX_HEDGE_SYMBOL]: 'hedge' },
+        positions,
+        openOrders: state.openOrders ?? [],
+        receivedAt: state.now(),
+      };
+    },
+    async place(
+      _binding: AccountBinding,
+      req: OrderRequest,
+      opts?: { beforeSend?: () => void },
+    ): Promise<OrderReport> {
+      seq++;
+      opts?.beforeSend?.();
+      placed.push(req);
+      if (state.rejectLimitOrders && req.type === 'limit') {
+        return {
+          clientOrderId: req.clientOrderId,
+          remoteId: `rm-${seq}`,
+          symbol: req.symbol,
+          side: req.side,
+          quantity: req.quantity,
+          filledQuantity: '0',
+          averagePrice: null,
+          status: 'expired',
+          terminal: true,
+          updatedAt: state.now(),
+        };
+      }
+      const fillPrice = req.side === 'buy' ? state.ask : state.bid;
+      if (req.side === 'sell') {
+        state.shortQty = add(state.shortQty, req.quantity);
+      } else {
+        const next = sub(state.shortQty, req.quantity);
+        state.shortQty = cmp(next, '0') > 0 ? next : '0';
+      }
+      return {
+        clientOrderId: req.clientOrderId,
+        remoteId: `rm-${seq}`,
+        symbol: req.symbol,
+        side: req.side,
+        quantity: req.quantity,
+        filledQuantity: req.quantity,
+        averagePrice: fillPrice,
+        status: 'filled',
+        terminal: true,
+        updatedAt: state.now(),
+      };
+    },
+    async query(): Promise<OrderReport | null> {
+      return null;
+    },
+    async cancel(_binding: AccountBinding, req: OrderRequest): Promise<OrderReport> {
+      return {
+        clientOrderId: req.clientOrderId,
+        remoteId: 'rm-cancel',
+        symbol: req.symbol,
+        side: req.side,
+        quantity: req.quantity,
+        filledQuantity: '0',
+        averagePrice: null,
+        status: 'canceled',
+        terminal: true,
+        updatedAt: state.now(),
+      };
+    },
+  } as unknown as VenueConnector;
+
+  return { connector, placed };
+}
+
+function seedVerifiedLivePosition(
+  store: ApyxExecStore,
+  params: {
+    id: string;
+    seedByte: string;
+    now: number;
+    status: ApyxPositionRecord['status'];
+    targetStrcQty: string;
+    hedgedStrcQty: string;
+    unwoundStrcQty?: string;
+    apxQtyRaw?: string;
+    entryUsdcRaw?: string;
+    attentionReason?: string | null;
+    binanceAccountKey?: string | null;
+  },
+): ApyxPositionRecord {
+  const apxQtyRaw = params.apxQtyRaw ?? (1_250n * 10n ** 18n).toString();
+  const entryUsdcRaw = params.entryUsdcRaw ?? (1_125n * 10n ** 6n).toString();
+  const pos: ApyxPositionRecord = {
+    id: params.id,
+    mode: 'live',
+    walletMode: 'eoa',
+    vaultAddress: null,
+    tradingAddress: TEST_ADDR,
+    binanceAccountKey: params.binanceAccountKey === undefined ? TEST_BINANCE_KEY : params.binanceAccountKey,
+    status: params.status,
+    apxQtyRaw,
+    apxSoldRaw: '0',
+    entryUsdcRaw,
+    exitUsdcRaw: '0',
+    entryAvgPriceUsd: 0.9,
+    exitAvgPriceUsd: null,
+    anchorCrAtEntry: 0.99,
+    hedgeRatio: 0.8,
+    targetStrcQty: params.targetStrcQty,
+    hedgedStrcQty: params.hedgedStrcQty,
+    unwoundStrcQty: params.unwoundStrcQty ?? '0',
+    hedgeAvgPrice: isZero(params.hedgedStrcQty) ? null : '100',
+    unwindAvgPrice: null,
+    hedgeFeeUsd: 0,
+    realizedPnlUsd: null,
+    openedAt: params.now - 10_000,
+    closedAt: params.status === 'closed' ? params.now - 1_000 : null,
+    updatedAt: params.now - 5_000,
+    attentionReason: params.attentionReason ?? null,
+  };
+  store.insertPosition(pos);
+
+  const validTo = Math.floor(params.now / 1000) + 120;
+  const uid = makeOrderUid(params.seedByte, validTo);
+  store.insertCowOrder({
+    orderUid: uid,
+    mode: 'live',
+    side: 'buy_apx',
+    tierIndex: 0,
+    positionId: pos.id,
+    binanceAccountKey: pos.binanceAccountKey,
+    owner: TEST_ADDR,
+    sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    sellAmountRaw: entryUsdcRaw,
+    buyAmountRaw: apxQtyRaw,
+    executedSellRaw: entryUsdcRaw,
+    executedBuyRaw: apxQtyRaw,
+    accountedApxRaw: apxQtyRaw,
+    limitPriceUsd: 0.9,
+    anchorCrAtCreate: 0.99,
+    discountPct: 8,
+    validTo,
+    status: 'filled',
+    createdAt: params.now - 10_000,
+    updatedAt: params.now - 10_000,
+    cancelRequestedAt: null,
+    error: null,
+  });
+  store.confirmCowArchive(
+    store.getCowOrder(uid)!,
+    'filled',
+    { hash: fakeBlockHash(25_000_000), anchorHash: fakeBlockHash(25_000_000) },
+    params.now - 10_000,
+  );
+  return pos;
+}
+
+function makeLedger(ownNetShort: string, overrides: Partial<ApyxL205ParticipantLedger> = {}): ApyxL205ParticipantLedger {
+  return {
+    hasUnknownBinding: false,
+    hasAttention: false,
+    ownNetShort,
+    ledgerError: null,
+    unsettledOrders: [],
+    inFlightCount: 0,
+    activeOnAccount: !isZero(ownNetShort),
+    ...overrides,
+  };
+}
+
+function makeAccountSnap(
+  shortQty: string,
+  opts: { longQty?: string; openOrders?: OpenOrder[]; receivedAt?: number } = {},
+): AccountSnapshot {
+  const positions: AccountSnapshot['positions'] = [];
+  if (!isZero(shortQty)) {
+    positions.push({ symbol: APYX_HEDGE_SYMBOL, side: 'short', quantity: shortQty });
+  }
+  if (opts.longQty && !isZero(opts.longQty)) {
+    positions.push({ symbol: APYX_HEDGE_SYMBOL, side: 'long', quantity: opts.longQty });
+  }
+  return {
+    venue: 'binance',
+    accountId: BINANCE_BINDING.accountId,
+    positionModes: { [APYX_HEDGE_SYMBOL]: 'hedge' },
+    positions,
+    openOrders: opts.openOrders ?? [],
+    receivedAt: opts.receivedAt ?? 1_800_000_000_000,
+  };
+}
+
+test('[P0 #1] 统一平空上限 computeSafeCloseShortCap 与共享 L205 协调器在 ADL/外部减仓后绝不侵占兄弟引擎与他仓空仓', async () => {
+  // 1) 纯公式矩阵：CoW 10 + Loop 10, remote 12 -> 两侧上限均为 2
+  const adlLoop = computeSafeCloseShortCap({
+    remoteShort: '12',
+    totalOwnNetShort: '20',
+    selfEngineNetShort: '10',
+  });
+  assert.equal(adlLoop.otherOwnNetShort, '10');
+  assert.equal(adlLoop.remoteAvailableAfterOthers, '2');
+  assert.equal(adlLoop.maxCloseableShort, '2');
+
+  // 2) 严重 ADL：CoW 10 + Loop 10, remote 8 -> 两侧上限均为 0
+  const severeAdl = computeSafeCloseShortCap({
+    remoteShort: '8',
+    totalOwnNetShort: '20',
+    selfEngineNetShort: '10',
+  });
+  assert.equal(severeAdl.otherOwnNetShort, '10');
+  assert.equal(severeAdl.remoteAvailableAfterOthers, '0');
+  assert.equal(severeAdl.maxCloseableShort, '0');
+
+  // 3) 非对称 ADL：CoW 2 + Loop 10, remote 6 -> Loop 上限 4（保留 CoW 的 2），CoW 上限 0（保留 Loop 的 10）
+  const asymLoop = computeSafeCloseShortCap({
+    remoteShort: '6',
+    totalOwnNetShort: '12',
+    selfEngineNetShort: '10',
+  });
+  assert.equal(asymLoop.maxCloseableShort, '4');
+  assert.equal(asymLoop.otherOwnNetShort, '2');
+  const asymCow = computeSafeCloseShortCap({
+    remoteShort: '6',
+    totalOwnNetShort: '12',
+    selfEngineNetShort: '2',
+  });
+  assert.equal(asymCow.maxCloseableShort, '0');
+  assert.equal(asymCow.otherOwnNetShort, '10');
+
+  // 4) 同引擎多仓 + 兄弟引擎叠加：CoW PosA=4 + CoW PosB=6 + Loop=10 (total=20), remote=18 -> 平 PosA 上限 2（保留 PosB=6 + Loop=10）
+  const multiPos = computeSafeCloseShortCap({
+    remoteShort: '18',
+    totalOwnNetShort: '20',
+    selfEngineNetShort: '10',
+    targetPositionNetShort: '4',
+  });
+  assert.equal(multiPos.selfClaimedNetShort, '4');
+  assert.equal(multiPos.otherOwnNetShort, '16');
+  assert.equal(multiPos.maxCloseableShort, '2');
+
+  // 5) 外部额外空仓：CoW 10 + Loop 10 + 外部 5 (remote=25) -> 各自平空上限仍被自身归属 10 钳制，绝不误平外部空仓
+  const extCap = computeSafeCloseShortCap({
+    remoteShort: '25',
+    totalOwnNetShort: '20',
+    selfEngineNetShort: '10',
+  });
+  assert.equal(extCap.remoteAvailableAfterOthers, '15');
+  assert.equal(extCap.maxCloseableShort, '10');
+
+  // 6) 超额 targetPositionNetShort 宣称不得超过本引擎自身账本，防侵占兄弟引擎
+  const overClaim = computeSafeCloseShortCap({
+    remoteShort: '15',
+    totalOwnNetShort: '20',
+    selfEngineNetShort: '10',
+    targetPositionNetShort: '18',
+  });
+  assert.equal(overClaim.selfClaimedNetShort, '10');
+  assert.equal(overClaim.otherOwnNetShort, '10');
+  assert.equal(overClaim.maxCloseableShort, '5');
+
+  // 7) 协调器 evaluateAccountSnapshot 与 computeCloseShortCap 给出完全一致的权威上限
+  const coord = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+  coord.registerParticipant({
+    engineId: 'cow',
+    accountKey: () => TEST_BINANCE_KEY,
+    readLedger: () => makeLedger('10'),
+    isExternallyBusy: () => true,
+  });
+  coord.registerParticipant({
+    engineId: 'flash_loop',
+    accountKey: () => TEST_BINANCE_KEY,
+    readLedger: () => makeLedger('10'),
+    isExternallyBusy: () => true,
+  });
+
+  const snap12 = makeAccountSnap('12');
+  // 开仓模式严格阻断 ADL
+  const openCheck = coord.evaluateAccountSnapshot({
+    engineId: 'flash_loop',
+    accountKey: TEST_BINANCE_KEY,
+    snapshot: snap12,
+    allowAdlForUnwind: false,
+  });
+  assert.equal(openCheck.status, 'blocked');
+  assert.equal(openCheck.driftKind, 'adl_deficit');
+  assert.equal(openCheck.maxCloseableRemoteShort, '2');
+  assert.equal(openCheck.otherOwnNetShort, '10');
+
+  // 减险平空模式放行且 Loop 与 CoW 上限统一为 2
+  const loopUnwindCheck = coord.evaluateAccountSnapshot({
+    engineId: 'flash_loop',
+    accountKey: TEST_BINANCE_KEY,
+    snapshot: snap12,
+    allowAdlForUnwind: true,
+    targetPositionNetShort: '10',
+  });
+  assert.equal(loopUnwindCheck.status, 'ok');
+  assert.equal(loopUnwindCheck.driftKind, 'adl_deficit');
+  assert.equal(loopUnwindCheck.adlDeficit, '8');
+  assert.equal(loopUnwindCheck.otherOwnNetShort, '10');
+  assert.equal(loopUnwindCheck.maxCloseableRemoteShort, '2');
+
+  const cowUnwindCheck = coord.evaluateAccountSnapshot({
+    engineId: 'cow',
+    accountKey: TEST_BINANCE_KEY,
+    snapshot: snap12,
+    allowAdlForUnwind: true,
+    targetPositionNetShort: '10',
+  });
+  assert.equal(cowUnwindCheck.status, 'ok');
+  assert.equal(cowUnwindCheck.maxCloseableRemoteShort, '2');
+  assert.equal(cowUnwindCheck.otherOwnNetShort, '10');
+
+  const directCap = coord.computeCloseShortCap({
+    engineId: 'flash_loop',
+    accountKey: TEST_BINANCE_KEY,
+    remoteShort: '12',
+    targetPositionNetShort: '10',
+  });
+  assert.equal(directCap.maxCloseableShort, '2');
+  assert.equal(directCap.totalOwnNetShort, '20');
+  assert.equal(directCap.otherOwnNetShort, '10');
+
+  // 8) 端到端 ApyxStrcHedger.unwindShort：CoW=10 + Loop=10, remote=12 -> CoW 仅平 2，保留 Loop 的 10；remote=8 -> 拒绝发单并转 attention
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-l205-adl-cap-'));
+  const store = ApyxExecStore.openInDir(dir);
+  const now = 1_800_000_000_000;
+  try {
+    const alerts: string[] = [];
+    const halts: string[] = [];
+    const bnState: FakeBinanceState = { now: () => now, bid: '99.95', ask: '100.05', shortQty: '12' };
+    const bn = makeFakeBinance(bnState);
+    const shared = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+    shared.registerParticipant({
+      engineId: 'flash_loop',
+      accountKey: () => TEST_BINANCE_KEY,
+      readLedger: () => makeLedger('10'),
+      isExternallyBusy: () => true,
+    });
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      l205Coordinator: shared,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (_c, t) => alerts.push(t),
+      onHaltNeeded: r => halts.push(r),
+      log: () => {},
+    });
+    shared.registerParticipant({
+      engineId: 'cow',
+      accountKey: () => TEST_BINANCE_KEY,
+      readLedger: k => hedger.readLocalSubLedger(k),
+      isExternallyBusy: () => true,
+    });
+
+    const pos = seedVerifiedLivePosition(store, {
+      id: 'pos-cow-10',
+      seedByte: 'a1',
+      now,
+      status: 'hedged',
+      targetStrcQty: '10',
+      hedgedStrcQty: '10',
+    });
+
+    const res = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.adlDetected, true);
+    assert.equal(res.adlDeficit, '8');
+    assert.equal(res.filledQty, '2', 'CoW 仅可平 12 - 10 = 2，绝不可侵占 Loop 的 10');
+    assert.equal(bnState.shortQty, '10', 'Binance 账户必须完整保留 Loop 的 10 空仓');
+    assert.ok(alerts.some(t => t.includes('ADL')));
+
+    // 远端再被 ADL 降至 8（<= Loop 的 10）-> 继续平仓必须拒绝发单并转 attention + halt
+    bnState.shortQty = '8';
+    const placedBefore = bn.placed.length;
+    const resBlocked = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(resBlocked.ok, false);
+    assert.equal(bn.placed.length, placedBefore, '远端剩余空仓 <= otherOwnNetShort 时严禁发单');
+    assert.match(resBlocked.attentionReason ?? '', /保留给其他活跃仓位/);
+    assert.equal(store.getPosition(pos.id)?.status, 'attention');
+    assert.ok(halts.length >= 1);
+
+    // 边界：ADL 剩余可平量 > 0 但低于 minQty（10.004 - 10 = 0.004 < 0.01）-> 绝不可静默返回 ok:true
+    store.updatePosition({ ...store.getPosition(pos.id)!, status: 'hedged', attentionReason: null });
+    bnState.shortQty = '10.004';
+    const placedBeforeDust = bn.placed.length;
+    const resDust = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(resDust.ok, false, 'ADL 残余低于 minQty 且零成交时必须转 attention 不可静默 ok:true');
+    assert.equal(bn.placed.length, placedBeforeDust);
+    assert.equal(store.getPosition(pos.id)?.status, 'attention');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2 #2] 外部空仓与非归属挂单仅阻断开仓，绝不阻塞减险平空且严守本仓归属上限（含协调器与独立兜底双路径）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-l205-ext-unwind-'));
+  const store = ApyxExecStore.openInDir(dir);
+  const now = 1_800_000_000_000;
+  try {
+    const unattributedOrder: OpenOrder = {
+      clientOrderId: 'manual-ext-order-1',
+      remoteId: 'ext-rm-1',
+      symbol: APYX_HEDGE_SYMBOL,
+    };
+    const bnState: FakeBinanceState = {
+      now: () => now,
+      bid: '99.95',
+      ask: '100.05',
+      // CoW 3.9 + Loop 5 + 外部手动空仓 4 = 12.9
+      shortQty: '12.9',
+      openOrders: [unattributedOrder],
+    };
+    const bn = makeFakeBinance(bnState);
+    const alerts: string[] = [];
+    const shared = createApyxL205Coordinator({ allowConcurrentSameAccount: true });
+    let loopShort = '5';
+    let loopUnsettled: ApyxL205ParticipantLedger['unsettledOrders'] = [];
+    shared.registerParticipant({
+      engineId: 'flash_loop',
+      accountKey: () => TEST_BINANCE_KEY,
+      readLedger: () => makeLedger(loopShort, { unsettledOrders: loopUnsettled }),
+      isExternallyBusy: () => true,
+    });
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      l205Coordinator: shared,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (_c, t) => alerts.push(t),
+      log: () => {},
+    });
+    shared.registerParticipant({
+      engineId: 'cow',
+      accountKey: () => TEST_BINANCE_KEY,
+      readLedger: k => hedger.readLocalSubLedger(k),
+      isExternallyBusy: () => true,
+    });
+
+    // 1) 开仓（hedgePosition）遇到外部空仓 + 非归属挂单必须严格阻断（fail-closed）
+    const openPos = seedVerifiedLivePosition(store, {
+      id: 'pos-open-blocked',
+      seedByte: 'b1',
+      now,
+      status: 'hedging',
+      targetStrcQty: '3.9',
+      hedgedStrcQty: '0',
+    });
+    const openRes = await hedger.hedgePosition(openPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal);
+    assert.equal(openRes.ok, false, '开空路径遇到非归属挂单/外部空仓必须 fail-closed 阻断');
+    assert.equal(bn.placed.length, 0);
+    // 清理 openPos 为 closed，避免干扰后续平仓测试账本
+    store.updatePosition({ ...store.getPosition(openPos.id)!, status: 'closed', closedAt: now });
+
+    // 2) 减险平空（unwindShort）遇到外部额外空仓(4) + 非归属挂单时放行，但严格仅平本仓 3.9，完整保留 Loop(5) + 外部(4) = 9
+    const unwindPos = seedVerifiedLivePosition(store, {
+      id: 'pos-unwind-ext',
+      seedByte: 'b2',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.9',
+      hedgedStrcQty: '3.9',
+    });
+    const unwindRes = await hedger.unwindShort(unwindPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(unwindRes.ok, true, '外部空仓与非归属挂单不得阻塞减险 reduceOnly 平空');
+    assert.equal(unwindRes.filledQty, '3.9');
+    assert.equal(bnState.shortQty, '9', '必须保留 Loop 的 5 与外部空仓 4 共 9，绝不误平');
+    assert.ok(alerts.some(t => t.includes('减险平空告警')));
+
+    // 3) 叠加场景：非归属挂单 + ADL 漂移同时发生 -> 仍放行平空但严守 ADL 上限（CoW 10 + Loop 10, remote 12 -> 仅平 2）
+    store.updatePosition({ ...store.getPosition(unwindPos.id)!, status: 'closed', closedAt: now });
+    loopShort = '10';
+    bnState.shortQty = '12';
+    bnState.openOrders = [unattributedOrder];
+    const comboPos = seedVerifiedLivePosition(store, {
+      id: 'pos-combo-adl-order',
+      seedByte: 'b3',
+      now,
+      status: 'hedged',
+      targetStrcQty: '10',
+      hedgedStrcQty: '10',
+    });
+    const comboRes = await hedger.unwindShort(comboPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(comboRes.ok, true);
+    assert.equal(comboRes.adlDetected, true, '非归属挂单与 ADL 同时存在时仍须识别 ADL 漂移');
+    assert.equal(comboRes.filledQty, '2', '非归属挂单 + ADL 下仍严守 max(0, 12 - 10) = 2');
+    assert.equal(bnState.shortQty, '10');
+
+    // 4) 安全边界：外部多头（external_long）与兄弟引擎未结委托仍严格阻断平空
+    store.updatePosition({ ...store.getPosition(comboPos.id)!, status: 'closed', closedAt: now });
+    const guardPos = seedVerifiedLivePosition(store, {
+      id: 'pos-guard-checks',
+      seedByte: 'b4',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.9',
+      hedgedStrcQty: '3.9',
+    });
+    bnState.shortQty = '13.9';
+    bnState.longQty = '1';
+    const placedBeforeLong = bn.placed.length;
+    const longBlocked = await hedger.unwindShort(guardPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(longBlocked.ok, false, '外部多头必须保持零容忍阻断');
+    assert.equal(bn.placed.length, placedBeforeLong);
+    assert.match(longBlocked.attentionReason ?? '', /多头/);
+
+    bnState.longQty = '0';
+    store.updatePosition({ ...store.getPosition(guardPos.id)!, status: 'hedged', attentionReason: null });
+    loopUnsettled = [{ clientOrderId: 'fl-inflight-1', remoteId: 'rm-fl-1' }];
+    const peerBlocked = await hedger.unwindShort(guardPos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(peerBlocked.ok, false, '兄弟引擎存在未核清在途委托时净仓归属未定，必须阻断');
+    assert.equal(bn.placed.length, placedBeforeLong);
+    loopUnsettled = [];
+
+    // 5) 无 coordinator 独立兜底路径同样满足：外部空仓 + 非归属挂单阻断开仓、放行减险平空并严守本仓上限
+    store.updatePosition({ ...store.getPosition(guardPos.id)!, status: 'closed', closedAt: now });
+    const standalonePos = seedVerifiedLivePosition(store, {
+      id: 'pos-standalone-ext',
+      seedByte: 'b5',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.9',
+      hedgedStrcQty: '3.9',
+    });
+    bnState.shortQty = '8.9'; // 本仓 3.9 + 外部 5
+    bnState.openOrders = [unattributedOrder];
+    const standaloneHedger = new ApyxStrcHedger({
+      store,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (_c, t) => alerts.push(t),
+      log: () => {},
+    });
+    const standaloneRes = await standaloneHedger.unwindShort(
+      standalonePos.id,
+      DEFAULT_APYX_EXEC_CONFIG,
+      new AbortController().signal,
+      { manualClose: true },
+    );
+    assert.equal(standaloneRes.ok, true);
+    assert.equal(standaloneRes.filledQty, '3.9');
+    assert.equal(bnState.shortQty, '5', '独立兜底路径同样须仅平本仓 3.9，保留外部 5 空仓');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2 #3] 减险第 5 轮市价平空点差保护收紧：超应急上限拒发市价单并告警升级 attention，硬顶不可突破 1000 bps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-r5-spread-'));
+  const store = ApyxExecStore.openInDir(dir);
+  const now = 1_800_000_000_000;
+  try {
+    // 1) 600 bps 点差（默认配置 hedgeMaxSpreadBps=120 -> 第 5 轮应急上限 500 bps）必须拒绝市价单并转 attention + halt + alert
+    const alerts1: string[] = [];
+    const halts1: string[] = [];
+    const bnState1: FakeBinanceState = {
+      now: () => now,
+      bid: '97.00',
+      ask: '103.00', // (6 / 100) * 10000 = 600 bps >= 500 bps
+      shortQty: '3.90',
+      rejectLimitOrders: true,
+    };
+    const bn1 = makeFakeBinance(bnState1);
+    const hedger1 = new ApyxStrcHedger({
+      store,
+      binance: bn1.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (_c, t) => alerts1.push(t),
+      onHaltNeeded: r => halts1.push(r),
+      log: () => {},
+    });
+    const pos1 = seedVerifiedLivePosition(store, {
+      id: 'pos-spread-600',
+      seedByte: 'c1',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.90',
+      hedgedStrcQty: '3.90',
+    });
+    const res1 = await hedger1.unwindShort(pos1.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(res1.ok, false, '600 bps 点差超过默认 500 bps 第 5 轮应急上限时必须拒绝市价平空');
+    assert.equal(res1.filledQty, '0');
+    assert.equal(bn1.placed.filter(o => o.type === 'market').length, 0, '严禁发出任何市价单');
+    assert.equal(bn1.placed.length, 3, '仅允许前 3 轮受限价保护的 LIMIT_IOC 尝试');
+    assert.match(res1.attentionReason ?? '', /应急上限 500 bps/);
+    assert.equal(store.getPosition(pos1.id)?.status, 'attention');
+    assert.equal(halts1.length, 1);
+    assert.ok(alerts1.some(t => t.includes('应急上限 500 bps')));
+    assert.equal(APYX_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS, 500);
+    assert.equal(APYX_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, 1_000);
+
+    // 2) 传入夸张的 finalUnwindMaxSpreadBps=5000 亦被硬顶钳制到 1000 bps -> 1200 bps 点差仍被拒绝
+    store.updatePosition({ ...store.getPosition(pos1.id)!, status: 'closed', closedAt: now });
+    const bnState2: FakeBinanceState = {
+      now: () => now,
+      bid: '94.00',
+      ask: '106.00', // 1200 bps >= 1000 bps 硬顶
+      shortQty: '3.90',
+      rejectLimitOrders: true,
+    };
+    const bn2 = makeFakeBinance(bnState2);
+    const hedger2 = new ApyxStrcHedger({
+      store,
+      binance: bn2.connector,
+      binanceBinding: BINANCE_BINDING,
+      finalUnwindMaxSpreadBps: 5_000,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const pos2 = seedVerifiedLivePosition(store, {
+      id: 'pos-spread-hardcap',
+      seedByte: 'c2',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.90',
+      hedgedStrcQty: '3.90',
+    });
+    const res2 = await hedger2.unwindShort(pos2.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(res2.ok, false, '即便注入 5000 bps 覆盖参数，硬顶 1000 bps 仍必须拦截 1200 bps 极端点差');
+    assert.equal(bn2.placed.filter(o => o.type === 'market').length, 0);
+    assert.match(res2.attentionReason ?? '', /应急上限 1000 bps/);
+
+    // 3) 300 bps 点差落在 [250, 500) 保护带内 -> 第 4 轮跳过、第 5 轮放行市价平清并显式发出宽点差应急告警
+    store.updatePosition({ ...store.getPosition(pos2.id)!, status: 'closed', closedAt: now });
+    const alerts3: string[] = [];
+    const bnState3: FakeBinanceState = {
+      now: () => now,
+      bid: '98.50',
+      ask: '101.50', // 300 bps
+      shortQty: '3.90',
+      rejectLimitOrders: true,
+    };
+    const bn3 = makeFakeBinance(bnState3);
+    const hedger3 = new ApyxStrcHedger({
+      store,
+      binance: bn3.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => now,
+      sleep: async () => {},
+      onAlert: (_c, t) => alerts3.push(t),
+      log: () => {},
+    });
+    const pos3 = seedVerifiedLivePosition(store, {
+      id: 'pos-spread-300',
+      seedByte: 'c3',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.90',
+      hedgedStrcQty: '3.90',
+    });
+    const res3 = await hedger3.unwindShort(pos3.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.filledQty, '3.9');
+    assert.equal(bn3.placed.filter(o => o.type === 'market').length, 1);
+    assert.ok(alerts3.some(t => t.includes('宽点差应急平空')), '第 5 轮宽点差放行必须发出明确告警');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2 #4] 缺失资金费率、STRC 样本或实时定价锚时开仓门禁严格 fail-closed，且绝不误阻减险平空', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-funding-failclosed-'));
+  const store = ApyxExecStore.openInDir(dir);
+  const now = 1_800_000_000_000;
+  try {
+    // 1) 未提供 getFundingAnnualized -> fail-closed
+    const hedgerNoCb = new ApyxStrcHedger({ store, now: () => now, sleep: async () => {}, log: () => {} });
+    const rNoCb = hedgerNoCb.checkFundingGate();
+    assert.equal(rNoCb.ok, false);
+    assert.equal(rNoCb.fundingAnnualized, null);
+    assert.match(rNoCb.reason ?? '', /fail-closed/);
+
+    // 2) getFundingAnnualized 返回 null / NaN / 极端负费率 -> 全部 fail-closed
+    let fundingVal: number | null = null;
+    let strcSample: { fresh: boolean; price: number | null } | null = { fresh: true, price: 99.5 };
+    let liveAnchor: number | null = 0.99;
+
+    const bnState: FakeBinanceState = { now: () => now, bid: '99.95', ask: '100.05', shortQty: '3.90' };
+    const bn = makeFakeBinance(bnState);
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: bn.connector,
+      binanceBinding: BINANCE_BINDING,
+      getFundingAnnualized: () => fundingVal,
+      getStrcSample: () => strcSample,
+      getLiveAnchorCr: () => liveAnchor,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+    });
+
+    assert.equal(hedger.checkFundingGate().ok, false, 'funding=null 必须 fail-closed');
+    fundingVal = Number.NaN;
+    assert.equal(hedger.checkFundingGate().ok, false, 'funding=NaN 必须 fail-closed');
+    fundingVal = -0.45;
+    const negRes = hedger.checkFundingGate();
+    assert.equal(negRes.ok, false, '极端负费率 < -40% 必须阻断');
+    assert.match(negRes.reason ?? '', /极端为负/);
+
+    // 3) funding 正常，但 STRC 样本缺失/陈旧/价格无效 -> fail-closed
+    fundingVal = 0.05;
+    strcSample = null;
+    assert.equal(hedger.checkFundingGate().ok, false, 'STRC 样本缺失必须 fail-closed');
+    strcSample = { fresh: false, price: 99.5 };
+    assert.equal(hedger.checkFundingGate().ok, false, 'STRC 样本陈旧必须 fail-closed');
+    strcSample = { fresh: true, price: null };
+    assert.equal(hedger.checkFundingGate().ok, false, 'STRC 价格为 null 必须 fail-closed');
+    strcSample = { fresh: true, price: 0 };
+    assert.equal(hedger.checkFundingGate().ok, false, 'STRC 价格 <= 0 必须 fail-closed');
+
+    // 4) STRC 样本恢复，但实时锚缺失/无效 -> fail-closed
+    strcSample = { fresh: true, price: 99.5 };
+    liveAnchor = null;
+    assert.equal(hedger.checkFundingGate().ok, false, '实时锚为 null 必须 fail-closed');
+    liveAnchor = 0;
+    assert.equal(hedger.checkFundingGate().ok, false, '实时锚 <= 0 必须 fail-closed');
+
+    // 5) 三项齐全有效 -> 通过
+    liveAnchor = 0.99;
+    const passRes = hedger.checkFundingGate();
+    assert.equal(passRes.ok, true);
+    assert.equal(passRes.fundingAnnualized, 0.05);
+    assert.equal(passRes.reason, null);
+
+    // 6) context 传参覆盖同样 fail-closed
+    assert.equal(hedger.checkFundingGate({ fundingAnnualized: null }).ok, false);
+    assert.equal(hedger.checkFundingGate({ strcSampleFresh: false }).ok, false);
+    assert.equal(hedger.checkFundingGate({ liveAnchorCr: null }).ok, false);
+
+    // 7) checkTierHedgeable 缺少有效锚或 STRC 参考价时 fail-closed（不抛 RangeError 也不放行）
+    const rules = await hedger.readRules(new AbortController().signal);
+    const badAnchor = hedger.checkTierHedgeable({
+      amountUsdc: 500, limitPriceUsd: 0.9, anchorCr: Number.NaN, hedgeRatio: 0.8, strcRefPrice: '100', rules,
+    });
+    assert.equal(badAnchor.ok, false);
+    const badStrc = hedger.checkTierHedgeable({
+      amountUsdc: 500, limitPriceUsd: 0.9, anchorCr: 0.99, hedgeRatio: 0.8, strcRefPrice: '', rules,
+    });
+    assert.equal(badStrc.ok, false);
+
+    // 8) 即使 funding / STRC 样本 / liveAnchor 全部缺失，减险平空 unwindShort 绝不受影响！
+    fundingVal = null;
+    strcSample = null;
+    liveAnchor = null;
+    assert.equal(hedger.checkFundingGate().ok, false);
+    const pos = seedVerifiedLivePosition(store, {
+      id: 'pos-unwind-missing-feed',
+      seedByte: 'd1',
+      now,
+      status: 'hedged',
+      targetStrcQty: '3.90',
+      hedgedStrcQty: '3.90',
+    });
+    const unwindRes = await hedger.unwindShort(pos.id, DEFAULT_APYX_EXEC_CONFIG, new AbortController().signal, { manualClose: true });
+    assert.equal(unwindRes.ok, true, '缺失资金费率/STRC样本/实时锚绝不得阻塞减险平空');
+    assert.equal(unwindRes.filledQty, '3.9');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2 #5] settle-archived-hedge 支持结清 LIMIT_GTX 归档委托并严校 timeInForce/限价一致性', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-settle-gtx-'));
+  const store = ApyxExecStore.openInDir(dir);
+  const now = Date.now() - 10_000;
+  try {
+    const pos = seedVerifiedLivePosition(store, {
+      id: 'pos-archived-gtx',
+      seedByte: 'e1',
+      now,
+      status: 'closed',
+      targetStrcQty: '5',
+      hedgedStrcQty: '5',
+      unwoundStrcQty: '0',
+      attentionReason: '人工核实归档：已凭流水核清',
+    });
+
+    // 插入三笔 LIMIT_GTX 未结平空委托（全成、部分成交+previousFill、POST_ONLY EXPIRED 零成）及一笔 LIMIT_IOC 对照
+    store.insertHedge({
+      clientOrderId: 'apx-u0-gtx-fill',
+      binanceAccountKey: TEST_BINANCE_KEY,
+      positionId: pos.id,
+      mode: 'live',
+      role: 'unwind',
+      attempt: 0,
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'buy',
+      positionSide: 'short',
+      reduceOnly: true,
+      orderType: 'LIMIT_GTX',
+      limitPrice: '100',
+      qty: '2',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'unknown',
+      remoteId: '900001',
+      sentAt: now - 10_000,
+      ackAt: null,
+      error: 'GTX Maker 挂单等待中',
+    });
+    store.insertHedge({
+      clientOrderId: 'apx-u0-gtx-exp',
+      binanceAccountKey: TEST_BINANCE_KEY,
+      positionId: pos.id,
+      mode: 'live',
+      role: 'unwind',
+      attempt: 0,
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'buy',
+      positionSide: 'short',
+      reduceOnly: true,
+      orderType: 'LIMIT_GTX',
+      limitPrice: '99.5',
+      qty: '1',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'inflight',
+      remoteId: null,
+      sentAt: now - 10_000,
+      ackAt: null,
+      error: null,
+    });
+    store.insertHedge({
+      clientOrderId: 'apx-u0-gtx-partial',
+      binanceAccountKey: TEST_BINANCE_KEY,
+      positionId: pos.id,
+      mode: 'live',
+      role: 'unwind',
+      attempt: 0,
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'buy',
+      positionSide: 'short',
+      reduceOnly: true,
+      orderType: 'LIMIT_GTX',
+      limitPrice: '100',
+      qty: '2',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'unknown',
+      remoteId: '900004',
+      sentAt: now - 10_000,
+      ackAt: null,
+      error: 'GTX Maker 撤单查证超时',
+    });
+    store.saveHedgeAndAccruePosition({
+      ...store.getHedge('apx-u0-gtx-partial')!,
+      filledQty: '0.5',
+      avgPrice: '99.5',
+      feeUsd: 0.025,
+    }, now - 8_000);
+    store.insertHedge({
+      clientOrderId: 'apx-u1-ioc-check',
+      binanceAccountKey: TEST_BINANCE_KEY,
+      positionId: pos.id,
+      mode: 'live',
+      role: 'unwind',
+      attempt: 1,
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'buy',
+      positionSide: 'short',
+      reduceOnly: true,
+      orderType: 'LIMIT_IOC',
+      limitPrice: '100',
+      qty: '1',
+      filledQty: '0',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'unknown',
+      remoteId: '900003',
+      sentAt: now - 10_000,
+      ackAt: null,
+      error: null,
+    });
+
+    const mkPayload = (order: Record<string, unknown>, previousFill?: { executedQty: string; cumQuote: string }) => Buffer.from(JSON.stringify({
+      uid: BINANCE_BINDING.accountId,
+      environment: 'mainnet',
+      accountMode: 'standard',
+      order,
+      ...(previousFill ? { previousFill } : {}),
+    }));
+
+    const baseGtxFill = {
+      clientOrderId: 'apx-u0-gtx-fill',
+      orderId: '900001',
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'BUY',
+      positionSide: 'SHORT',
+      type: 'LIMIT',
+      timeInForce: 'GTX',
+      price: '100.00',
+      origQty: '2',
+      executedQty: '2',
+      avgPrice: '99.80',
+      cumQuote: '199.6',
+      status: 'FILLED',
+      time: now - 10_000,
+      updateTime: now - 5_000,
+    };
+
+    // 1) LIMIT_GTX 委托拒绝非 GTX / 非 LIMIT / 限价不符的回执
+    for (const bad of [
+      { timeInForce: 'IOC' },
+      { timeInForce: 'GTC' },
+      { type: 'MARKET' },
+      { price: '100.50' },
+    ]) {
+      assert.throws(
+        () => settleArchivedHedge(store, mkPayload({ ...baseGtxFill, ...bad })),
+        /原始委托类型、限价或有效方式与本地发送记录不符/,
+      );
+    }
+
+    // 2) 合法 LIMIT_GTX 终态回执成功结清并幂等
+    settleArchivedHedge(store, mkPayload(baseGtxFill));
+    settleArchivedHedge(store, mkPayload(baseGtxFill)); // 幂等重放
+    assert.equal(store.getHedge('apx-u0-gtx-fill')?.status, 'filled');
+    assert.equal(store.getHedge('apx-u0-gtx-fill')?.filledQty, '2');
+    assert.equal(store.getPosition(pos.id)?.unwoundStrcQty, '2.5');
+
+    // 3) LIMIT_GTX 部分成交后撤单终态（CANCELED + previousFill）精确补齐新增成交量与均价
+    settleArchivedHedge(store, mkPayload({
+      clientOrderId: 'apx-u0-gtx-partial',
+      orderId: '900004',
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'BUY',
+      positionSide: 'SHORT',
+      type: 'LIMIT',
+      timeInForce: 'GTX',
+      price: '100',
+      origQty: '2',
+      executedQty: '1.5',
+      avgPrice: '99.7',
+      cumQuote: '149.55',
+      status: 'CANCELED',
+      time: now - 10_000,
+      updateTime: now - 4_000,
+    }, { executedQty: '0.5', cumQuote: '49.75' }));
+    assert.equal(store.getHedge('apx-u0-gtx-partial')?.status, 'partial');
+    assert.equal(store.getHedge('apx-u0-gtx-partial')?.filledQty, '1.5');
+    assert.equal(store.getPosition(pos.id)?.unwoundStrcQty, '3.5');
+
+    // 4) LIMIT_GTX 被交易所 Post-Only 拒单（EXPIRED，0 成交）也可干净结清
+    settleArchivedHedge(store, mkPayload({
+      clientOrderId: 'apx-u0-gtx-exp',
+      orderId: '900002',
+      symbol: APYX_HEDGE_SYMBOL,
+      side: 'BUY',
+      positionSide: 'SHORT',
+      type: 'LIMIT',
+      timeInForce: 'GTX',
+      price: '99.50',
+      origQty: '1',
+      executedQty: '0',
+      avgPrice: '0',
+      cumQuote: '0',
+      status: 'EXPIRED',
+      time: now - 10_000,
+      updateTime: now - 8_000,
+    }));
+    assert.equal(store.getHedge('apx-u0-gtx-exp')?.status, 'canceled');
+    assert.equal(store.getPosition(pos.id)?.unwoundStrcQty, '3.5');
+
+    // 5) LIMIT_IOC 委托不得误接受 GTX 回执（防放宽回归）
+    assert.throws(
+      () => settleArchivedHedge(store, mkPayload({
+        clientOrderId: 'apx-u1-ioc-check',
+        orderId: '900003',
+        symbol: APYX_HEDGE_SYMBOL,
+        side: 'BUY',
+        positionSide: 'SHORT',
+        type: 'LIMIT',
+        timeInForce: 'GTX',
+        price: '100',
+        origQty: '1',
+        executedQty: '0',
+        avgPrice: '0',
+        cumQuote: '0',
+        status: 'CANCELED',
+        time: now - 10_000,
+        updateTime: now - 8_000,
+      })),
+      /原始委托类型、限价或有效方式与本地发送记录不符/,
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

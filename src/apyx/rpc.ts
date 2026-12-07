@@ -69,11 +69,22 @@ export const DEFAULT_MAX_BLOCK_REGRESSION = 10;
 
 export type FetchImpl = ApyxFetchImpl;
 
+export interface CurveSwapScanGapInfo {
+  requestedFromBlock: number;
+  effectiveFromBlock: number;
+  toBlock: number;
+  droppedBlocks: number;
+  maxSpan: number;
+}
+
 export interface ApyxRpcOptions {
   urls?: readonly string[];
   customUrl?: string | null;
   fetchImpl?: FetchImpl;
   now?: () => number;
+  log?: (line: string) => void;
+  /** 砸盘日志扫描跨度超过单轮 120 块上限被迫截断丢弃旧区块时触发的运维告警回调。 */
+  onSwapScanGap?: (info: CurveSwapScanGapInfo) => void;
   perEndpointTimeoutMs?: number;
   roundBudgetMs?: number;
   /** 允许的区块时间最大滞后（毫秒，默认 120,000；超限拒绝该公共节点并自动故障转移）。 */
@@ -138,6 +149,10 @@ export interface CurveSwapScanResult {
   scannedFromBlock: number;
   scannedToBlock: number;
   truncated: boolean;
+  /** 本轮请求起始块号（截断时早于 scannedFromBlock）。 */
+  requestedFromBlock?: number;
+  /** 因跨度超 120 块上限而被迫跳过的旧区块数量（未截断时为 0）。 */
+  droppedBlocks?: number;
   endpointLabel: string;
 }
 
@@ -359,6 +374,8 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
   const customUrl = resolved.customUrl;
   const fetchImpl = createKeepAliveFetch(options.fetchImpl);
   const now = options.now ?? Date.now;
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const onSwapScanGap = options.onSwapScanGap;
   const perEndpointTimeoutMs = options.perEndpointTimeoutMs ?? DEFAULT_PER_ENDPOINT_TIMEOUT_MS;
   const roundBudgetMs = options.roundBudgetMs ?? DEFAULT_ROUND_BUDGET_MS;
   const maxBlockAgeMs = options.maxBlockAgeMs ?? DEFAULT_MAX_BLOCK_AGE_MS;
@@ -796,6 +813,24 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
       const maxSpan = CURVE_LOG_CHUNK_BLOCKS * CURVE_LOG_MAX_CHUNKS_PER_POLL;
       const truncated = toBlock - fromBlock + 1 > maxSpan;
       const effectiveFrom = truncated ? toBlock - maxSpan + 1 : fromBlock;
+      const droppedBlocks = truncated ? effectiveFrom - fromBlock : 0;
+      if (truncated && droppedBlocks > 0) {
+        log(
+          `apyx-rpc: Curve 砸盘日志扫描跨度超限（请求 #${fromBlock}..#${toBlock}，共 ${toBlock - fromBlock + 1} 块 > 上限 ${maxSpan} 块），`
+          + `已截断并跳过 ${droppedBlocks} 个旧区块（#${fromBlock}..#${effectiveFrom - 1}），期间可能遗漏链上大额砸盘事件`,
+        );
+        try {
+          onSwapScanGap?.({
+            requestedFromBlock: fromBlock,
+            effectiveFromBlock: effectiveFrom,
+            toBlock,
+            droppedBlocks,
+            maxSpan,
+          });
+        } catch (cbErr) {
+          log(`apyx-rpc: onSwapScanGap 回调异常：${cbErr instanceof Error ? cbErr.message.slice(0, 160) : String(cbErr)}`);
+        }
+      }
       const poolAddress = normalizeAddress(APYX_CONTRACTS.curveApxUsdc);
 
       const events: CurveApxUsdcSwapEvent[] = [];
@@ -869,6 +904,8 @@ export function createApyxRpcClient(options: ApyxRpcOptions = {}): ApyxRpcClient
         scannedFromBlock: effectiveFrom,
         scannedToBlock: toBlock,
         truncated,
+        requestedFromBlock: fromBlock,
+        droppedBlocks,
         endpointLabel: lastLabel,
       };
     },

@@ -2675,3 +2675,58 @@ test('#48 P2-1 回归：L205 协调器对已切走子账户的兄弟引擎仍核
     assert.match(committed.reason ?? '', /原 Binance 账户不明/);
   }
 });
+
+test('v0.206.0 复审回归 [P1 #6]：长停机重启后 CoW 过期供应量基线自动刷新不死锁，且 24h 内未超期快照仍抓真增发', async () => {
+  const dir = tempDir('apyx-ar-p1-6-');
+  let now = 1_800_000_000_000;
+  let supply = 85_000_000; // 相对 30h 前旧基线 70M 自然增长 +21.4%
+  const mkEngine = () => new ApyxExecEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => {
+      const base = makeSnapshot(now);
+      return {
+        ...base,
+        protocol: {
+          ...base.protocol,
+          apxTotalSupply: supply,
+        },
+      };
+    },
+    cowClient: makeFakeCow().client,
+    now: () => now,
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  let engine = mkEngine();
+  try {
+    await engine.start({ requestId: 'ar-p1-6-start', mode: 'observe', expectedRevision: 1 }, 's1');
+    engine.store.setMeta('baseline_apx_supply', '70000000');
+    engine.store.setMeta('baseline_apx_supply_at', String(now - 30 * 3_600_000));
+    await engine.drain();
+
+    now += 5_000;
+    engine = mkEngine();
+    await engine.tick(); // 自动恢复至 running
+    assert.equal(engine.stateView().status, 'running');
+    now += 5_000;
+    await engine.tick(); // 首拍执行风控检查：过期供应量基线须刷新至 85M，绝不熔断死锁
+    assert.equal(engine.stateView().status, 'running');
+    assert.equal(engine.store.getMeta('baseline_apx_supply'), '85000000');
+
+    // 同一 24h 窗口内突然暴增 +12%（>=10%）-> 必须立即熔断，随后 resetSupplyBaseline 重置可恢复
+    supply = 95_200_000;
+    now += 5_000;
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'halted');
+    const reset = await engine.resetSupplyBaseline();
+    assert.equal(reset.baselineSupply, 95_200_000);
+    await engine.start({ requestId: 'ar-p1-6-restart', mode: 'observe', expectedRevision: 1 }, 's1');
+    now += 5_000;
+    await engine.tick();
+    assert.equal(engine.stateView().status, 'running');
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

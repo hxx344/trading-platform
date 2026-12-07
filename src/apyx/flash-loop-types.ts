@@ -337,14 +337,44 @@ function roundTo(value: number, scale: number): number {
   return Math.round(value * scale) / scale;
 }
 
-export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
+export const FLASH_LOOP_V0206_ONLY_KEYS = [
+  'maxDiscountPct',
+  'crDropStepPct',
+  'minCappedCr',
+  'offHoursMaxSafeLtvPct',
+  'exitMaxBorrowApyPct',
+  'marketKey',
+  'dynamicPriorityFee',
+  'maxBribeEth',
+  'mevShareEnabled',
+  'rpcUrls',
+] as const;
+
+export const FLASH_LOOP_V0205_MAX_BUILDERS = 8;
+export const FLASH_LOOP_V0205_ROUTERS: readonly FlashLoopRouterPreference[] = ['auto', 'paraswap', 'pendle'];
+
+export interface ValidateFlashLoopConfigOptions {
+  /** 为 true 时忽略未知配置字段（仅用于读取持久化 SQLite，保障版本回滚兼容）；默认 false（HTTP 写入严拒未知字段）。 */
+  allowUnknown?: boolean;
+  /** 仅在 allowUnknown 为 true 且发现未知字段时回调，供调用方记录告警日志。 */
+  onUnknownKeys?: (keys: string[]) => void;
+}
+
+export function validateFlashLoopConfig(raw: unknown, options?: ValidateFlashLoopConfigOptions): FlashLoopConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ContractError(400, 'invalid_config', '循环贷配置须为 JSON 对象');
   }
   const obj = raw as Record<string, unknown>;
   const allowed = new Set(Object.keys(DEFAULT_FLASH_LOOP_CONFIG));
+  const unknownKeys: string[] = [];
   for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) throw new ContractError(400, 'invalid_config', `未知配置字段：${key}`);
+    if (!allowed.has(key)) {
+      if (options?.allowUnknown) unknownKeys.push(key);
+      else throw new ContractError(400, 'invalid_config', `未知配置字段：${key}`);
+    }
+  }
+  if (unknownKeys.length > 0) {
+    options?.onUnknownKeys?.(unknownKeys);
   }
 
   if (typeof obj.enabled !== 'boolean') {
@@ -534,6 +564,14 @@ export function validateFlashLoopConfig(raw: unknown): FlashLoopConfig {
     cooldownSec,
     maxConsecutiveReverts,
   };
+}
+
+/** 读取持久化 fl_config 专用解析器：忽略未知字段并回调告警日志，不破坏已知字段与版本回滚兼容。 */
+export function parsePersistedFlashLoopConfig(
+  raw: unknown,
+  onUnknownKeys?: (keys: string[]) => void,
+): FlashLoopConfig {
+  return validateFlashLoopConfig(raw, { allowUnknown: true, onUnknownKeys });
 }
 
 const CR_SCALE = 100_000_000n; // 1e8 精确标度

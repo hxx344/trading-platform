@@ -54,8 +54,10 @@ import {
   computeRemainingShortQty,
   computeRouteSlippageBps,
   computeUnlockReceiptFeeInfo,
+  createIndependentSnapshotController,
   CURVE_ROUTER_NG_ADDRESS,
   DEFAULT_FLASH_LOOP_GUARD_DRAFT,
+  evaluateOwnerDeLoopOracleFloor,
   FLASH_LOOP_GUARD_UI_BOUNDS,
   FLASH_LOOP_OWNER_ACTIONS,
   flashLoopConfigToDraft,
@@ -72,6 +74,8 @@ import {
   formatHealthFactor1e4,
   guardDraftFromFlashLoopSerialized,
   hasFlashLoopLiveToClose,
+  morphoOraclePriceToNumber,
+  OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS,
   parseBuilderSummaryBadge,
   parseFlashLoopProfileJson,
   parseOptionalFiniteNumber,
@@ -80,6 +84,7 @@ import {
   resolveActiveFlashLoopMarket,
   resolveFlashLoopDeLoopMode,
   resolveKnownEscapeRouterLabel,
+  resolveOwnerDeLoopLowFloorAck,
   validateFlashLoopBindDraft,
   validateFlashLoopConfigDraft,
   validateFlashLoopGuardDraft,
@@ -92,6 +97,7 @@ import {
   FlashLoopIntentMismatchError,
   flGuardIntentSummary,
   inspectOwnerDeLoopRouterData,
+  OWNER_DELOOP_KNOWN_POOLS,
   PENDLE_OFFICIAL_SWAP_ADDRESSES,
   readFlashLoopIndependentSnapshot,
   verifyFlashLoopVaultIntent,
@@ -330,9 +336,15 @@ test('循环贷策略配置前端校验与后端 FLASH_LOOP_CONFIG_BOUNDS / vali
   }
 });
 
-test('金库 7 项静态 GuardConfig 护栏常数与后端 1:1 同步且跨边隔离一致', () => {
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw, MORPHO_LOOP_MAX_PRICE_BOUND);
-  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMaxRaw, MORPHO_LOOP_MAX_PRICE_BOUND);
+test('金库静态 GuardConfig 护栏常数收窄至合理单价区间且跨边隔离一致', () => {
+  // P2：前端护栏单价边界必须严格收窄于合约 1..1e18 极端值，杜绝错单位输入通过校验
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMinRaw, 20_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw, 500_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMinRaw, 20_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMaxRaw, 500_000_000n);
+  assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.emergencyMinSellPriceMinRaw, 10_000_000n);
+  assert.ok(FLASH_LOOP_GUARD_UI_BOUNDS.maxBuyPriceMaxRaw < MORPHO_LOOP_MAX_PRICE_BOUND);
+  assert.ok(FLASH_LOOP_GUARD_UI_BOUNDS.minSellPriceMaxRaw < MORPHO_LOOP_MAX_PRICE_BOUND);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxLtvBpsMin, MORPHO_LOOP_MIN_LTV_BPS);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.minEmergencyLtvGapBps, MORPHO_LOOP_MIN_EMERGENCY_LTV_GAP_BPS);
   assert.equal(FLASH_LOOP_GUARD_UI_BOUNDS.maxTotalDebtMaxRaw, MORPHO_LOOP_MAX_AMOUNT_CAP);
@@ -1191,7 +1203,7 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
     'function isRouterAllowed(address) view returns (bool)',
     'function ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256) returns (uint256,uint256)',
   ]);
-  let simLoanFromSwap = 115n * 10n ** 6n;
+  let simLoanFromSwap = 122n * 10n ** 6n;
   let simRevert = false;
   let onchainBorrowShares = 100_000n;
   const headTimeHex = '0x' + Math.floor(Date.now() / 1000).toString(16);
@@ -1244,7 +1256,7 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
     vaultAddress: VAULT_ADDR,
     repayShares: '100000',
     withdrawCollateral: (100n * 10n ** 18n).toString(),
-    minLoanOut: (100n * 10n ** 6n).toString(),
+    minLoanOut: (118n * 10n ** 6n).toString(),
     router: CURVE_ROUTER_NG_ADDRESS,
     routerData: curveGood,
     deadlineBlock: '25000200',
@@ -1253,8 +1265,9 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
   assert.equal(verifiedDeLoop.onchainRemainingEquityBudget, 15_000_000_000n);
   assert.equal(verifiedDeLoop.onchainPosition?.borrowShares, 100_000n);
   assert.equal(verifiedDeLoop.deLoopSimulation?.repayAssets, 100n * 10n ** 6n);
-  assert.equal(verifiedDeLoop.deLoopSimulation?.loanFromSwap, 115n * 10n ** 6n);
-  assert.equal(verifiedDeLoop.deLoopSimulation?.netLoanDelta, 15n * 10n ** 6n);
+  assert.equal(verifiedDeLoop.deLoopSimulation?.loanFromSwap, 122n * 10n ** 6n);
+  assert.equal(verifiedDeLoop.deLoopSimulation?.netLoanDelta, 22n * 10n ** 6n);
+  assert.equal(verifiedDeLoop.deLoopSimulation?.oracleFloor.belowSafeFloor, false);
 
   // 独立节点实测有负债时拒收 repayShares=0（不信后端）
   await assert.rejects(
@@ -1262,9 +1275,9 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
     /未偿还负债/,
   );
   // 模拟收回低于 minLoanOut 必须拦截
-  simLoanFromSwap = 99n * 10n ** 6n;
+  simLoanFromSwap = 117n * 10n ** 6n;
   await assert.rejects(verifyFlashLoopWalletVault(roProvider, pin, deLoopIntent, null), /低于设定下限/);
-  simLoanFromSwap = 115n * 10n ** 6n;
+  simLoanFromSwap = 122n * 10n ** 6n;
   // 模拟 revert 必须拦截
   simRevert = true;
   await assert.rejects(verifyFlashLoopWalletVault(roProvider, pin, deLoopIntent, null), /预演回滚/);
@@ -1570,7 +1583,7 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
           return jsonResp({ jsonrpc: '2.0', id: body.id, result: encoded });
         }
         if (sel === flAbi.getFunction('ownerDeLoop')!.selector.toLowerCase()) {
-          return jsonResp({ jsonrpc: '2.0', id: body.id, result: flAbi.encodeFunctionResult('ownerDeLoop', [100n * 10n ** 6n, 115n * 10n ** 6n]) });
+          return jsonResp({ jsonrpc: '2.0', id: body.id, result: flAbi.encodeFunctionResult('ownerDeLoop', [100n * 10n ** 6n, 122n * 10n ** 6n]) });
         }
       }
       throw new Error(`unexpected ${body.method}`);
@@ -1636,4 +1649,715 @@ test('Phase 0 P0-1 / P1-3 / P1-4 / P2-7 / P2-8 / P3-5 与 v2 全量冷钱包安�
     ],
   ]);
   assert.equal(inspectOwnerDeLoopRouterData({ router: ADAPTER_ADDR, routerData: bad4626Indices, vaultAddress: VAULT_ADDR, adapterAddress: ADAPTER_ADDR }).ok, false);
+});
+
+test('v0.206.0 R3 审查修复：ownerDeLoop 独立预言机底线、白名单池拦截、诚实已证/未证摘要、护栏错单位拦截与 L089/L054 独立快照作废', async () => {
+  const UNKNOWN_POOL = '0x8888888888888888888888888888888888888888';
+  const ADAPTER_ADDR = '0x7777777777777777777777777777777777777777';
+  const EXECUTOR_ADDR = '0x1234567890123456789012345678901234567890';
+  const SY_ADDR = '0x5555555555555555555555555555555555555555';
+  const sampleCode = '0x600560005260206000f3';
+  const pin: FlashLoopVaultBinding = {
+    vaultAddress: VAULT_ADDR,
+    owner: OWNER_ADDR,
+    operator: OP_ADDR,
+    expectedCodeHash: MOCK_CODE_HASH,
+    marketId: MARKET_ID,
+  };
+
+  // ---- 1) P1 #7(a)：独立预言机 minLoanOut 参考底线与折价比率计算（6 位 USDC 与 18 位 apxUSD 双市场） ----
+  const usdcFloorOk = evaluateOwnerDeLoopOracleFloor({
+    withdrawCollateralRaw: 100n * 10n ** 18n,
+    oraclePriceRaw: 1_300_000_000_000_000_000_000_000n, // 1.30 USDC / apyUSD (1e24)
+    quotedMinLoanOutRaw: 120n * 10n ** 6n,
+    simLoanFromSwapRaw: 124n * 10n ** 6n,
+    loanDecimals: 6,
+    loanSymbol: 'USDC',
+  });
+  assert.ok(usdcFloorOk);
+  assert.equal(usdcFloorOk.oracleReferenceLoanOutRaw, 130n * 10n ** 6n);
+  assert.equal(usdcFloorOk.safeFloorLoanOutRaw, 117n * 10n ** 6n);
+  assert.equal(usdcFloorOk.safeFloorRatioBps, OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS);
+  assert.equal(usdcFloorOk.minOutToOracleBps, 9230); // 120/130 = 92.30%
+  assert.equal(usdcFloorOk.discountVsOraclePct, 7.69);
+  assert.equal(usdcFloorOk.belowSafeFloor, false);
+  assert.equal(usdcFloorOk.criticalLow, false);
+  assert.equal(usdcFloorOk.mevSpreadVsSimBps, 322); // (124 - 120) / 124 = 3.22%
+
+  const usdcFloorLow = evaluateOwnerDeLoopOracleFloor({
+    withdrawCollateralRaw: 100n * 10n ** 18n,
+    oraclePriceRaw: 1_300_000_000_000_000_000_000_000n,
+    quotedMinLoanOutRaw: 85n * 10n ** 6n, // 65.38% < 70% critical & < 90% safe floor
+    simLoanFromSwapRaw: 125n * 10n ** 6n,
+    loanDecimals: 6,
+    loanSymbol: 'USDC',
+  });
+  assert.ok(usdcFloorLow);
+  assert.equal(usdcFloorLow.belowSafeFloor, true);
+  assert.equal(usdcFloorLow.criticalLow, true);
+  assert.equal(usdcFloorLow.minOutToOracleBps, 6538);
+  assert.equal(usdcFloorLow.discountVsOraclePct, 34.61);
+  assert.equal(usdcFloorLow.mevSpreadVsSimBps, 3200); // 32% MEV sandwich exposure!
+  assert.match(usdcFloorLow.summary, /低于安全底线/);
+
+  const apxFloor18 = evaluateOwnerDeLoopOracleFloor({
+    withdrawCollateralRaw: 100n * 10n ** 18n,
+    oraclePriceRaw: 1_470_000_000_000_000_000_000_000_000_000_000_000n, // 1.47 apxUSD / apyUSD (1e36)
+    quotedMinLoanOutRaw: 135n * 10n ** 18n,
+    loanDecimals: 18,
+    loanSymbol: 'apxUSD',
+  });
+  assert.ok(apxFloor18);
+  assert.equal(apxFloor18.oracleReferenceLoanOutRaw, 147n * 10n ** 18n);
+  assert.equal(apxFloor18.belowSafeFloor, false);
+  assert.equal(morphoOraclePriceToNumber(1_300_000_000_000_000_000_000_000n, 6), 1.3);
+  assert.equal(morphoOraclePriceToNumber(1_470_000_000_000_000_000_000_000_000_000_000_000n, 18), 1.47);
+
+  // ---- 2) P1 #7(b) & (c)：白名单池强校验 & 严禁在中间跳未证明时宣称「分账/费率=0」 ----
+  assert.equal(OWNER_DELOOP_KNOWN_POOLS.has(APYX_CONTRACTS.curveApyApx.toLowerCase()), true);
+  assert.equal(OWNER_DELOOP_KNOWN_POOLS.has(APYX_CONTRACTS.curveApxUsdc.toLowerCase()), true);
+  assert.equal(OWNER_DELOOP_KNOWN_POOLS.has(APYX_CONTRACTS.apyUsd.toLowerCase()), true);
+  assert.equal(OWNER_DELOOP_KNOWN_POOLS.has(UNKNOWN_POOL), false);
+
+  // Curve Router NG：全部白名单池通过且明确标明已证项（无误导性「分账/费率=0」）
+  const curveGood = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: 100n * 10n ** 18n,
+    minDy: 120n * 10n ** 6n,
+    receiver: VAULT_ADDR,
+  });
+  const curveOk = inspectOwnerDeLoopRouterData({
+    router: CURVE_ROUTER_NG_ADDRESS,
+    routerData: curveGood,
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(curveOk.ok, true);
+  if (curveOk.ok) {
+    assert.equal(curveOk.decoded.intermediateHopsVerified, true);
+    assert.equal(curveOk.decoded.zeroFeeSplitProven, true);
+    assert.deepEqual(curveOk.decoded.unknownPools, []);
+    assert.deepEqual(curveOk.decoded.unprovenAspects, []);
+    assert.match(curveOk.decoded.summary, /Curve apyUSD\/apxUSD/);
+    assert.match(curveOk.decoded.summary, /Curve apxUSD\/USDC/);
+    assert.equal(curveOk.decoded.summary.includes('分账/费率=0'), false);
+  }
+
+  // Curve Router NG：含未知中间池必须高危拦截
+  const curveUnknownHop = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd, UNKNOWN_POOL, APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: 100n * 10n ** 18n,
+    minDy: 120n * 10n ** 6n,
+    receiver: VAULT_ADDR,
+  });
+  const curveUnknownRes = inspectOwnerDeLoopRouterData({
+    router: CURVE_ROUTER_NG_ADDRESS,
+    routerData: curveUnknownHop,
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(curveUnknownRes.ok, false);
+  if (!curveUnknownRes.ok) assert.match(curveUnknownRes.error, /不在主网白名单池清单/);
+
+  // Curve Router NG：_pools 基础池含未知地址必须高危拦截
+  const curveUnknownBasePool = encodeCurveRouterNgExchangeCall({
+    route: [
+      APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd,
+      APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc,
+    ],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: 100n * 10n ** 18n,
+    minDy: 120n * 10n ** 6n,
+    pools: [UNKNOWN_POOL, ZERO_ETH_ADDRESS, ZERO_ETH_ADDRESS, ZERO_ETH_ADDRESS, ZERO_ETH_ADDRESS],
+    receiver: VAULT_ADDR,
+  });
+  assert.equal(
+    inspectOwnerDeLoopRouterData({
+      router: CURVE_ROUTER_NG_ADDRESS,
+      routerData: curveUnknownBasePool,
+      vaultAddress: VAULT_ADDR,
+    }).ok,
+    false,
+  );
+
+  // PoolSwapAdapter：含未知中间池必须高危拦截；白名单池通过
+  const adapterUnknownPool = encodePoolSwapAdapterSwapCall({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: 100n * 10n ** 18n,
+    minAmountOut: 120n * 10n ** 6n,
+    steps: [
+      { kind: 1, pool: UNKNOWN_POOL, tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.apxUsd, i: 0, j: 1, minOut: 0n },
+      { kind: 1, pool: APYX_CONTRACTS.curveApxUsdc, tokenIn: APYX_CONTRACTS.apxUsd, tokenOut: APYX_CONTRACTS.usdc, i: 0, j: 1, minOut: 0n },
+    ],
+  });
+  const adapterUnknownRes = inspectOwnerDeLoopRouterData({
+    router: ADAPTER_ADDR,
+    routerData: adapterUnknownPool,
+    vaultAddress: VAULT_ADDR,
+    adapterAddress: ADAPTER_ADDR,
+  });
+  assert.equal(adapterUnknownRes.ok, false);
+  if (!adapterUnknownRes.ok) assert.match(adapterUnknownRes.error, /不在主网白名单池清单/);
+
+  // ParaSwap V6.2 swapExactAmountInOnCurveV2：白名单池放行，未知池拦截
+  const psCurveV2Iface = new Interface([
+    'function swapExactAmountInOnCurveV2((uint256 curveData, uint256 i, uint256 j, address poolAddress, address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) curveV2Data, uint256 partnerAndFee, bytes permit)',
+  ]);
+  const psV2Known = psCurveV2Iface.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [0n, 0n, 1n, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, 100n * 10n ** 18n, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), VAULT_ADDR],
+    0n,
+    '0x',
+  ]);
+  const psV2KnownRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.paraswapV62,
+    routerData: psV2Known,
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.apxUsd,
+  });
+  assert.equal(psV2KnownRes.ok, true);
+  if (psV2KnownRes.ok) {
+    assert.equal(psV2KnownRes.decoded.intermediateHopsVerified, true);
+    assert.equal(psV2KnownRes.decoded.zeroFeeSplitProven, true);
+    assert.deepEqual(psV2KnownRes.decoded.unknownPools, []);
+  }
+  const psV2Unknown = psCurveV2Iface.encodeFunctionData('swapExactAmountInOnCurveV2', [
+    [0n, 0n, 1n, UNKNOWN_POOL, APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.apxUsd, 100n * 10n ** 18n, 140n * 10n ** 18n, 145n * 10n ** 18n, '0x' + '00'.repeat(32), VAULT_ADDR],
+    0n,
+    '0x',
+  ]);
+  assert.equal(
+    inspectOwnerDeLoopRouterData({
+      router: FLASH_LOOP_CONTRACTS.paraswapV62,
+      routerData: psV2Unknown,
+      vaultAddress: VAULT_ADDR,
+    }).ok,
+    false,
+  );
+
+  // ParaSwap V6.2 swapExactAmountIn（不透明 executorData）：严禁宣称「分账/费率=0」，诚实列明已证与未证并标出未知执行器
+  const psOpaqueIface = new Interface([
+    'function swapExactAmountIn(address executor, (address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) swapData, uint256 partnerAndFee, bytes permit, bytes executorData)',
+  ]);
+  const psOpaque = psOpaqueIface.encodeFunctionData('swapExactAmountIn', [
+    EXECUTOR_ADDR,
+    [APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.usdc, 100n * 10n ** 18n, 120n * 10n ** 6n, 125n * 10n ** 6n, '0x' + '00'.repeat(32), VAULT_ADDR],
+    0n,
+    '0x',
+    '0x1234',
+  ]);
+  const psOpaqueRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.paraswapV62,
+    routerData: psOpaque,
+    vaultAddress: VAULT_ADDR,
+  });
+  assert.equal(psOpaqueRes.ok, true);
+  if (psOpaqueRes.ok) {
+    assert.equal(psOpaqueRes.decoded.intermediateHopsVerified, false);
+    assert.equal(psOpaqueRes.decoded.zeroFeeSplitProven, false);
+    assert.deepEqual(psOpaqueRes.decoded.unknownPools, [EXECUTOR_ADDR]);
+    assert.ok(psOpaqueRes.decoded.provenChecks.length >= 3);
+    assert.ok(psOpaqueRes.decoded.unprovenAspects.length >= 1);
+    assert.equal(psOpaqueRes.decoded.summary.includes('分账/费率=0'), false, '不透明 executorData 绝不能显示「分账/费率=0」');
+    assert.match(psOpaqueRes.decoded.summary, /已证：/);
+    assert.match(psOpaqueRes.decoded.summary, /未证：/);
+  }
+  const encodedOpaqueDeLoop = encodeFlashLoopVaultIntent({
+    action: 'ownerDeLoop',
+    vaultAddress: VAULT_ADDR,
+    repayShares: '100000',
+    withdrawCollateral: (100n * 10n ** 18n).toString(),
+    minLoanOut: (120n * 10n ** 6n).toString(),
+    router: FLASH_LOOP_CONTRACTS.paraswapV62,
+    routerData: psOpaque,
+    deadlineBlock: '25000200',
+  });
+  assert.ok(encodedOpaqueDeLoop.warnings.some(w => /尚未证明全部中间跳/.test(w)));
+
+  // Pendle V4（内部跳与 SY 未在本地白名单核验）：严禁宣称「分账/费率=0」，诚实标注已证/未证及非白名单 SY
+  const pdViaSyIface = new Interface([
+    'function swapTokenToTokenViaSy(address receiver, address SY, (address tokenIn, uint256 netTokenIn, address tokenMintSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) input, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
+  ]);
+  const OFFICIAL_PENDLE_SWAP = [...PENDLE_OFFICIAL_SWAP_ADDRESSES][0]!;
+  const pdViaSy = pdViaSyIface.encodeFunctionData('swapTokenToTokenViaSy', [
+    VAULT_ADDR,
+    SY_ADDR,
+    [APYX_CONTRACTS.apyUsd, 100n * 10n ** 18n, APYX_CONTRACTS.apyUsd, ZERO_ETH_ADDRESS, [0, ZERO_ETH_ADDRESS, '0x', false]],
+    [APYX_CONTRACTS.usdc, 120n * 10n ** 6n, APYX_CONTRACTS.usdc, OFFICIAL_PENDLE_SWAP, [0, ZERO_ETH_ADDRESS, '0x', false]],
+  ]);
+  const pdRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: pdViaSy,
+    vaultAddress: VAULT_ADDR,
+  });
+  assert.equal(pdRes.ok, true);
+  if (pdRes.ok) {
+    assert.equal(pdRes.decoded.intermediateHopsVerified, false);
+    assert.equal(pdRes.decoded.zeroFeeSplitProven, false);
+    assert.deepEqual(pdRes.decoded.unknownPools, [SY_ADDR]);
+    assert.equal(pdRes.decoded.summary.includes('分账/费率=0'), false, 'Pendle V4 未证明内部路由与费率，绝不能显示「分账/费率=0」');
+    assert.match(pdRes.decoded.summary, /已证：/);
+    assert.match(pdRes.decoded.summary, /未证：/);
+  }
+
+  // verifyFlashLoopWalletVault 端到端低报价拦截与 allowLowOracleFloor 显式放行 + 预言机 0 拦截
+  const flAbi = new Interface([
+    'function getState() view returns (address,address,address,bool,address,bytes32,address,address,uint8,uint8,uint256,uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,uint256,bool)',
+    'function getPositionState() view returns (uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)',
+    'function isRouterAllowed(address) view returns (bool)',
+    'function ownerDeLoop(uint256,uint256,uint256,address,bytes,uint256) returns (uint256,uint256)',
+  ]);
+  let mockOraclePrice = 1_300_000_000_000_000_000_000_000n;
+  let mockHeadNumber = 0x100; // 256
+  const makeRpc = (): Eip1193Provider => ({
+    async request({ method, params = [] }) {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        return { number: `0x${mockHeadNumber.toString(16)}`, timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` };
+      }
+      if (method === 'eth_getCode') return sampleCode;
+      if (method === 'eth_call') {
+        const call = (params as unknown[])[0] as { data: string };
+        const sel = call.data.slice(0, 10).toLowerCase();
+        if (sel === flAbi.getFunction('getState')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('getState', [
+            OWNER_ADDR, ZERO_ETH_ADDRESS, OP_ADDR, false, APYX_CONTRACTS.morphoBlue, MARKET_ID,
+            APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, MORPHO_APY_USDC_LLTV_18,
+            102_000_000n, 105_000_000n, 80_000_000n, 6800, 7500, 50_000_000_000n, 25_000_000_000n,
+            20_000_000_000n, 2_000_000_000n, 15_000_000_000n, 0n, true,
+          ]);
+        }
+        if (sel === flAbi.getFunction('isRouterAllowed')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('isRouterAllowed', [true]);
+        }
+        if (sel === flAbi.getFunction('getPositionState')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('getPositionState', [
+            100n * 10n ** 18n, 100_000n, 100n * 10n ** 6n, mockOraclePrice,
+            6000n, 14_333n, 500n * 10n ** 6n, 0n, 200_000n * 10n ** 6n,
+          ]);
+        }
+        if (sel === flAbi.getFunction('ownerDeLoop')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('ownerDeLoop', [100n * 10n ** 6n, 125n * 10n ** 6n]);
+        }
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  const lowMinOutIntent = {
+    action: 'ownerDeLoop' as const,
+    vaultAddress: VAULT_ADDR,
+    repayShares: '100000',
+    withdrawCollateral: (100n * 10n ** 18n).toString(),
+    minLoanOut: (100n * 10n ** 6n).toString(), // 76.92% < 90% 安全底线
+    router: CURVE_ROUTER_NG_ADDRESS,
+    routerData: curveGood,
+    deadlineBlock: '25000200',
+  };
+  await assert.rejects(
+    verifyFlashLoopWalletVault(makeRpc(), pin, lowMinOutIntent, null),
+    /低于安全底线 90\.00%/,
+  );
+  const lowAckRes = await verifyFlashLoopWalletVault(makeRpc(), pin, lowMinOutIntent, null, { allowLowOracleFloor: true });
+  assert.equal(lowAckRes.deLoopSimulation?.oracleFloor.belowSafeFloor, true);
+  assert.equal(lowAckRes.deLoopSimulation?.oracleFloor.minOutToOracleBps, 7692);
+  assert.equal(lowAckRes.deLoopSimulation?.oracleFloor.mevSpreadVsSimBps, 2000); // 20% MEV 敞口
+
+  mockOraclePrice = 0n;
+  await assert.rejects(
+    verifyFlashLoopWalletVault(makeRpc(), pin, { ...lowMinOutIntent, minLoanOut: (120n * 10n ** 6n).toString() }, null),
+    /预言机价格或撤押数量无效/,
+  );
+  mockOraclePrice = 1_300_000_000_000_000_000_000_000n;
+
+  // ---- 3) P2：护栏单价表单拒绝错单位输入（1e8 整数、百分比、bps、10x 放大/缩小、偏离预言机），放行合法单价 ----
+  for (const badBuy of ['102000000', '102', '9500', '10.2', '5.01', '0.19', '0.102', '0.01', '0.00000001']) {
+    const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: badBuy, allowOperatorDeLoop: false });
+    assert.equal(res.ok, false, `maxBuyPrice=${badBuy} 须因单位/范围非法被拦截`);
+    if (!res.ok) assert.match(res.error, /合理单价|小数单价/);
+  }
+  for (const badSell of ['105000000', '105', '10.5', '0.15', '0.0001']) {
+    const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, minSellPrice: badSell, allowOperatorDeLoop: false });
+    assert.equal(res.ok, false, `minSellPrice=${badSell} 须因单位/范围非法被拦截`);
+  }
+  for (const badEmg of ['80000000', '80', '8.0', '0.09', '0.08', '0.00000001']) {
+    const res = validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: badEmg });
+    assert.equal(res.ok, false, `emergencyMinSellPrice=${badEmg} 须被拦截`);
+  }
+  // 带预言机参考价（如 1.30）时拦截明显偏离（例如 4.50 或 0.25），放行合理区间
+  const refOutHigh = validateFlashLoopGuardDraft(
+    { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '4.50', minSellPrice: '4.60', emergencyMinSellPrice: '0.80' },
+    MORPHO_APY_USDC_LLTV_18,
+    6,
+    { referencePrice: 1.3 },
+  );
+  assert.equal(refOutHigh.ok, false);
+  if (!refOutHigh.ok) assert.match(refOutHigh.error, /偏离当前预言机参考价/);
+  const refOutLow = validateFlashLoopGuardDraft(
+    { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '0.25', minSellPrice: '1.05', emergencyMinSellPrice: '0.20' },
+    MORPHO_APY_USDC_LLTV_18,
+    6,
+    { referencePrice: 1.3 },
+  );
+  assert.equal(refOutLow.ok, false);
+  // 合法单价全部放行（含深度脱锚紧急卖价 0.20 与参考价 1.30 下的正常护栏）
+  assert.equal(
+    validateFlashLoopGuardDraft(
+      { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '1.15', minSellPrice: '1.35', emergencyMinSellPrice: '0.25' },
+      MORPHO_APY_USDC_LLTV_18,
+      6,
+      { referencePrice: 1.3 },
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateFlashLoopGuardDraft({ ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, emergencyMinSellPrice: '0.15' }).ok,
+    true,
+  );
+
+  // ---- 4) P2 + L089 + L054：链上交易确认后独立节点快照立即作废、淘汰在途旧读取并重读新快照 ----
+  const ctrl = createIndependentSnapshotController<{ block: number; budget: string }>();
+  const firstRead = await ctrl.refresh(async () => ({ block: 100, budget: '1000' }), { now: () => 10_000 });
+  assert.equal(firstRead.applied, true);
+  assert.deepEqual(ctrl.getState().snapshot, { block: 100, budget: '1000' });
+  assert.equal(ctrl.getState().stale, false);
+
+  // 场景 A：发起慢速旧读取（交易确认前），期间交易确认触发 onTxConfirmed 并快速返回新快照；慢速旧读取迟到时必须被丢弃（L089）
+  let resolveSlowPreTx!: (v: { block: number; budget: string }) => void;
+  const slowPreTxPromise = ctrl.refresh(
+    () => new Promise(resolve => { resolveSlowPreTx = resolve; }),
+    { now: () => 11_000 },
+  );
+  let resolvePostTx!: (v: { block: number; budget: string }) => void;
+  const confirmPromise = ctrl.onTxConfirmed(
+    () => new Promise(resolve => { resolvePostTx = resolve; }),
+    { reason: 'setRemainingEquityBudget 已确认', now: () => 12_000 },
+  );
+  // 确认瞬间旧缓存必须立即清空并标 stale，绝不残留旧值
+  assert.equal(ctrl.getState().snapshot, null);
+  assert.equal(ctrl.getState().stale, true);
+  assert.equal(ctrl.getState().loading, true);
+
+  resolvePostTx({ block: 105, budget: '5000' });
+  const postRes = await confirmPromise;
+  assert.equal(postRes.applied, true);
+  assert.deepEqual(ctrl.getState().snapshot, { block: 105, budget: '5000' });
+  assert.equal(ctrl.getState().stale, false);
+
+  // 交易前发出的慢读取现在迟到返回，绝不能覆盖确认后的新快照！
+  resolveSlowPreTx({ block: 100, budget: '1000' });
+  const slowRes = await slowPreTxPromise;
+  assert.equal(slowRes.applied, false);
+  assert.deepEqual(ctrl.getState().snapshot, { block: 105, budget: '5000' });
+
+  // 场景 B：交易确认后重读失败时，旧缓存必须保持 null（stale=true），绝不恢复交易前陈旧快照
+  const failConfirm = await ctrl.onTxConfirmed(
+    async () => { throw new Error('RPC timeout'); },
+    { reason: '交易已确认' },
+  );
+  assert.equal(failConfirm.applied, false);
+  assert.equal(ctrl.getState().snapshot, null);
+  assert.equal(ctrl.getState().stale, true);
+  assert.match(ctrl.getState().lastError ?? '', /RPC timeout/);
+
+  // 场景 C：readFlashLoopIndependentSnapshot L054 最低确认块高校验（落后节点被拒，达标节点放行）
+  mockHeadNumber = 256;
+  await assert.rejects(
+    readFlashLoopIndependentSnapshot(makeRpc(), pin, [CURVE_ROUTER_NG_ADDRESS], { minBlockNumber: 300 }),
+    /落后于交易确认区块 #300/,
+  );
+  mockHeadNumber = 305;
+  const freshPostTxSnap = await readFlashLoopIndependentSnapshot(makeRpc(), pin, [CURVE_ROUTER_NG_ADDRESS], { minBlockNumber: 300 });
+  assert.equal(freshPostTxSnap.blockNumber, 305);
+  assert.equal(freshPostTxSnap.routerAllowed[CURVE_ROUTER_NG_ADDRESS.toLowerCase()], true);
+});
+
+test('Apyx v0.206.0 R3 独立审查整改回归：低底线复位/L054块高水位锁块/只读RPC切换失效/Pendle redeemSyToToken/P3防护', async () => {
+  const sampleCode = '0x600560005260206000f3';
+  const adapterCode = '0x600760005260206000f3';
+  const ADAPTER_ADDR = '0x4444444444444444444444444444444444444444';
+  const MARKET_ID = FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId;
+  const pin: FlashLoopVaultBinding = {
+    vaultAddress: VAULT_ADDR,
+    owner: OWNER_ADDR,
+    operator: OP_ADDR,
+    expectedCodeHash: computeRuntimeCodeHash(sampleCode),
+    marketId: MARKET_ID,
+    adapterAddress: ADAPTER_ADDR,
+    adapterCodeHash: computeRuntimeCodeHash(adapterCode),
+  };
+
+  // ---- 1) P1 #1：resolveOwnerDeLoopLowFloorAck 杜绝复选框隐藏时残留 true 隐式放行 + 源码复位覆盖 ----
+  // 未加载独立快照时复选框可见且允许用户显式勾选
+  assert.deepEqual(
+    resolveOwnerDeLoopLowFloorAck({ hasIndependentSnapshot: false, belowSafeFloor: null, checked: true }),
+    { showCheckbox: true, effectiveAllow: true, shouldReset: false },
+  );
+  // 加载独立快照后若 minLoanOut >= 90%（belowSafeFloor=false），即使先前 checked=true 也必须隐藏复选框、强制 effectiveAllow=false 并要求复位
+  assert.deepEqual(
+    resolveOwnerDeLoopLowFloorAck({ hasIndependentSnapshot: true, belowSafeFloor: false, checked: true }),
+    { showCheckbox: false, effectiveAllow: false, shouldReset: true },
+  );
+  // 加载独立快照但尚未填写合法金额（belowSafeFloor=null）时同样隐藏且禁止残留 true
+  assert.deepEqual(
+    resolveOwnerDeLoopLowFloorAck({ hasIndependentSnapshot: true, belowSafeFloor: null, checked: true }),
+    { showCheckbox: false, effectiveAllow: false, shouldReset: true },
+  );
+  // 加载独立快照且确属 belowSafeFloor=true 时复选框可见，未勾选拒绝、勾选生效
+  assert.deepEqual(
+    resolveOwnerDeLoopLowFloorAck({ hasIndependentSnapshot: true, belowSafeFloor: true, checked: false }),
+    { showCheckbox: true, effectiveAllow: false, shouldReset: false },
+  );
+  assert.deepEqual(
+    resolveOwnerDeLoopLowFloorAck({ hasIndependentSnapshot: true, belowSafeFloor: true, checked: true }),
+    { showCheckbox: true, effectiveAllow: true, shouldReset: false },
+  );
+
+  // 静态核对 ApyxLoopVaultPanel.tsx：两处「带入全仓」、快照变更、金库/绑定/action/vaultAddress 切换与 exportPreview 均不存在隐式绕过
+  const panelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  assert.match(panelSrc, /resolveOwnerDeLoopLowFloorAck/);
+  assert.equal(
+    panelSrc.includes('allowLowOracleFloor || Boolean(preview.verifyOpts?.allowLowOracleFloor)'),
+    false,
+    'exportPreview 绝不可通过 preview.verifyOpts?.allowLowOracleFloor 沿用旧低底线放行态',
+  );
+  assert.match(panelSrc, /minConfirmedBlockRef/);
+  assert.match(panelSrc, /独立只读 RPC 核验失败，旧快照已作废/);
+  assert.match(panelSrc, /if \(res\.superseded\) return;/);
+
+  // ---- 2) P1 #2：readFlashLoopIndependentSnapshot 无 minBlockNumber 时仍强制 eth_getBlockByNumber + vaultHeadIsCurrent + 全链路单块锁块 ----
+  const flAbi = new Interface([
+    'function getState() view returns (address,address,address,bool,address,bytes32,address,address,uint8,uint8,uint256,uint256,uint256,uint256,uint16,uint16,uint256,uint256,uint256,uint256,uint256,uint256,bool)',
+    'function getPositionState() view returns (uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)',
+    'function isRouterAllowed(address) view returns (bool)',
+  ]);
+  let mockHeadNumber = 22_000_256;
+  let mockHeadTsSec = Math.floor(Date.now() / 1000);
+  const observedCalls: { method: string; tag: unknown }[] = [];
+  const makeTrackedRpc = (): Eip1193Provider => ({
+    async request({ method, params = [] }) {
+      const p = params as unknown[];
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber') {
+        observedCalls.push({ method, tag: p[0] });
+        return { number: `0x${mockHeadNumber.toString(16)}`, timestamp: `0x${mockHeadTsSec.toString(16)}` };
+      }
+      if (method === 'eth_getCode') {
+        observedCalls.push({ method, tag: p[1] });
+        const addr = String(p[0]).toLowerCase();
+        return addr === ADAPTER_ADDR.toLowerCase() ? adapterCode : sampleCode;
+      }
+      if (method === 'eth_call') {
+        observedCalls.push({ method, tag: p[1] });
+        const call = p[0] as { data: string };
+        const sel = call.data.slice(0, 10).toLowerCase();
+        if (sel === flAbi.getFunction('getState')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('getState', [
+            OWNER_ADDR, ZERO_ETH_ADDRESS, OP_ADDR, false, APYX_CONTRACTS.morphoBlue, MARKET_ID,
+            APYX_CONTRACTS.usdc, APYX_CONTRACTS.apyUsd, 6, 18, MORPHO_APY_USDC_LLTV_18,
+            102_000_000n, 105_000_000n, 80_000_000n, 6800, 7500, 50_000_000_000n, 25_000_000_000n,
+            20_000_000_000n, 2_000_000_000n, 15_000_000_000n, 0n, true,
+          ]);
+        }
+        if (sel === flAbi.getFunction('getPositionState')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('getPositionState', [
+            100n * 10n ** 18n, 100_000n, 100n * 10n ** 6n, 1_300_000_000_000_000_000_000_000n,
+            6000n, 14_333n, 500n * 10n ** 6n, 0n, 200_000n * 10n ** 6n,
+          ]);
+        }
+        if (sel === flAbi.getFunction('isRouterAllowed')!.selector.toLowerCase()) {
+          return flAbi.encodeFunctionResult('isRouterAllowed', [true]);
+        }
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+
+  // 不传 minBlockNumber 时依然必须查询 eth_getBlockByNumber('latest', false) 并把所有 eth_getCode / eth_call 锁在同一 hex 块高
+  observedCalls.length = 0;
+  const pinnedSnap = await readFlashLoopIndependentSnapshot(makeTrackedRpc(), pin, [CURVE_ROUTER_NG_ADDRESS]);
+  const expectedTag = `0x${mockHeadNumber.toString(16)}`;
+  assert.equal(pinnedSnap.blockNumber, mockHeadNumber);
+  assert.ok(observedCalls.some(c => c.method === 'eth_getBlockByNumber' && c.tag === 'latest'));
+  const readTags = observedCalls.filter(c => c.method === 'eth_getCode' || c.method === 'eth_call').map(c => c.tag);
+  assert.ok(readTags.length >= 5, '应包含 vault getCode、getState、getPositionState、adapter getCode 与 router isRouterAllowed');
+  assert.ok(readTags.every(tag => tag === expectedTag), `所有独立快照查询必须锁在同一块高 ${expectedTag}，实得 ${JSON.stringify(readTags)}`);
+
+  // 不传 minBlockNumber 时，节点最新区块时间戳过旧也必须被 vaultHeadIsCurrent 拒收
+  mockHeadTsSec = Math.floor(Date.now() / 1000) - 3600;
+  await assert.rejects(
+    readFlashLoopIndependentSnapshot(makeTrackedRpc(), pin, [CURVE_ROUTER_NG_ADDRESS]),
+    /最新区块过旧或超前/,
+  );
+  mockHeadTsSec = Math.floor(Date.now() / 1000);
+
+  // ---- 3) P1 #2 + P2 #3 + P3 #1/#3：控制器单调块高水位、只读 RPC 切换失败作废、首次挂载不误报 stale、过期报错不覆盖 ----
+  const wmCtrl = createIndependentSnapshotController<{ block: number; rpc: string }>();
+  // P3 #1：首次挂载（无快照、非加载中、非 stale）调用 invalidate({ onlyIfActive: true }) 不得误报黄色失效胶囊
+  wmCtrl.invalidate('初始挂载钱包变更', { onlyIfActive: true });
+  assert.equal(wmCtrl.getState().stale, false);
+  assert.equal(wmCtrl.getState().epoch, 0);
+
+  // 正常加载 RPC-A 快照后，P2 #3 切换到 RPC-B 失败并调用 invalidate，旧快照必须清空而非残留
+  const snapA = await wmCtrl.refresh(async () => ({ block: 22_000_256, rpc: 'rpc-a' }));
+  assert.equal(snapA.applied, true);
+  assert.equal(wmCtrl.getState().snapshot?.rpc, 'rpc-a');
+  wmCtrl.invalidate('独立只读 RPC 核验失败，旧快照已作废');
+  assert.equal(wmCtrl.getState().snapshot, null);
+  assert.equal(wmCtrl.getState().stale, true);
+
+  // P1 #2：交易在区块 #22000300 确认后，首次自动重读命中滞后节点 #22000299 失败 -> 后续手动 refresh 仍必须透传 minBlockNumber=22000300 拒收滞后节点
+  mockHeadNumber = 22_000_299;
+  const fetchWithWatermark = async (minBlock: number) => {
+    const snap = await readFlashLoopIndependentSnapshot(
+      makeTrackedRpc(),
+      pin,
+      [CURVE_ROUTER_NG_ADDRESS],
+      minBlock > 0 ? { minBlockNumber: minBlock } : {},
+    );
+    return { block: snap.blockNumber ?? 0, rpc: 'wallet' };
+  };
+  const firstPostTx = await wmCtrl.onTxConfirmed(fetchWithWatermark, {
+    reason: 'tx confirmed #22000300',
+    minBlockNumber: 22_000_300,
+  });
+  assert.equal(firstPostTx.applied, false);
+  assert.equal(firstPostTx.superseded, false);
+  assert.equal(wmCtrl.getState().minBlockNumber, 22_000_300);
+  assert.equal(wmCtrl.getState().snapshot, null);
+
+  // 手动重试仍命中 #22000299：水位保留，绝不能把滞后快照写回并标 stale=false
+  const retryLagging = await wmCtrl.refresh(fetchWithWatermark);
+  assert.equal(retryLagging.applied, false);
+  assert.equal(wmCtrl.getState().snapshot, null);
+  assert.equal(wmCtrl.getState().stale, true);
+  assert.match(wmCtrl.getState().lastError ?? '', /落后于交易确认区块 #22000300/);
+
+  // 节点追上至 #22000300：刷新成功，且水位保持 22000300
+  mockHeadNumber = 22_000_300;
+  const retryFresh = await wmCtrl.refresh(fetchWithWatermark);
+  assert.equal(retryFresh.applied, true);
+  assert.equal(wmCtrl.getState().snapshot?.block, 22_000_300);
+  assert.equal(wmCtrl.getState().stale, false);
+
+  // 即使已刷新成功，后续命中 #22000299 落后副本依然被水位拦截（不倒退至交易前状态）
+  mockHeadNumber = 22_000_299;
+  const regressedRetry = await wmCtrl.refresh(fetchWithWatermark);
+  assert.equal(regressedRetry.applied, false);
+  assert.equal(wmCtrl.getState().stale, true);
+
+  // 切换金库/绑定时 resetWatermark=true 清零水位，允许新金库正常读取
+  wmCtrl.invalidate('切换金库', { resetWatermark: true });
+  assert.equal(wmCtrl.getState().minBlockNumber, 0);
+  assert.equal(wmCtrl.getState().snapshot, null);
+
+  // P3 #3：被更新代次取代的旧 refresh 抛错时必须返回 superseded=true 且不破坏新代次成功快照
+  let rejectOld!: (err: Error) => void;
+  const oldReq = wmCtrl.refresh(() => new Promise((_, reject) => { rejectOld = reject; }));
+  const newReq = await wmCtrl.refresh(async () => ({ block: 22_000_400, rpc: 'fresh' }));
+  assert.equal(newReq.applied, true);
+  assert.equal(newReq.superseded, false);
+  rejectOld(new Error('old slow RPC failure'));
+  const oldRes = await oldReq;
+  assert.equal(oldRes.applied, false);
+  assert.equal(oldRes.superseded, true);
+  assert.deepEqual(wmCtrl.getState().snapshot, { block: 22_000_400, rpc: 'fresh' });
+  assert.equal(wmCtrl.getState().stale, false);
+  assert.equal(wmCtrl.getState().lastError, null);
+
+  // ---- 4) P2 #4：Pendle V4 redeemSyToToken 严格校验 SY 非零 / netSyIn > 0 / SY === collateralToken，且省略参考代币时不虚报「起止代币一致」 ----
+  const pdRedeemIface = new Interface([
+    'function redeemSyToToken(address receiver, address SY, uint256 netSyIn, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
+  ]);
+  const OFFICIAL_PENDLE_SWAP = [...PENDLE_OFFICIAL_SWAP_ADDRESSES][0]!;
+  const WRONG_SY = '0x5555555555555555555555555555555555555555';
+  const makeRedeemSy = (sy: string, netSyIn: bigint, tokenOut: string) =>
+    pdRedeemIface.encodeFunctionData('redeemSyToToken', [
+      VAULT_ADDR,
+      sy,
+      netSyIn,
+      [tokenOut, 120n * 10n ** 6n, tokenOut, OFFICIAL_PENDLE_SWAP, [0, ZERO_ETH_ADDRESS, '0x', false]],
+    ]);
+
+  // 拒绝 SY=0x0
+  const zeroSyRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: makeRedeemSy(ZERO_ETH_ADDRESS, 100n * 10n ** 18n, APYX_CONTRACTS.usdc),
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(zeroSyRes.ok, false);
+  if (!zeroSyRes.ok) assert.match(zeroSyRes.error, /SY 地址为零地址/);
+
+  // 拒绝 netSyIn=0
+  const zeroNetSyRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: makeRedeemSy(APYX_CONTRACTS.apyUsd, 0n, APYX_CONTRACTS.usdc),
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(zeroNetSyRes.ok, false);
+  if (!zeroNetSyRes.ok) assert.match(zeroNetSyRes.error, /netSyIn 须严格大于 0/);
+
+  // 拒绝 SY 与 collateralToken 不匹配
+  const mismatchSyRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: makeRedeemSy(WRONG_SY, 100n * 10n ** 18n, APYX_CONTRACTS.usdc),
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(mismatchSyRes.ok, false);
+  if (!mismatchSyRes.ok) assert.match(mismatchSyRes.error, /SY\(tokenIn\).*不一致/);
+
+  // SY === collateralToken 且 tokenOut === loanToken 时放行，并诚实标注「起止代币一致」
+  const matchedSyRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: makeRedeemSy(APYX_CONTRACTS.apyUsd, 100n * 10n ** 18n, APYX_CONTRACTS.usdc),
+    vaultAddress: VAULT_ADDR,
+    collateralToken: APYX_CONTRACTS.apyUsd,
+    loanToken: APYX_CONTRACTS.usdc,
+  });
+  assert.equal(matchedSyRes.ok, true);
+  if (matchedSyRes.ok) {
+    assert.equal(matchedSyRes.decoded.tokenIn, APYX_CONTRACTS.apyUsd.toLowerCase());
+    assert.equal(matchedSyRes.decoded.tokenOut, APYX_CONTRACTS.usdc.toLowerCase());
+    assert.ok(matchedSyRes.decoded.provenChecks.includes('起止代币一致'));
+    assert.match(matchedSyRes.decoded.summary, /起止代币/);
+  }
+
+  // 省略 collateralToken / loanToken 时绝不能虚报「起止代币一致」
+  const omittedTokensRes = inspectOwnerDeLoopRouterData({
+    router: FLASH_LOOP_CONTRACTS.pendleV4,
+    routerData: makeRedeemSy(WRONG_SY, 100n * 10n ** 18n, APYX_CONTRACTS.usdc),
+    vaultAddress: VAULT_ADDR,
+  });
+  assert.equal(omittedTokensRes.ok, true);
+  if (omittedTokensRes.ok) {
+    assert.equal(omittedTokensRes.decoded.provenChecks.includes('起止代币一致'), false);
+    assert.equal(omittedTokensRes.decoded.summary.includes('起止代币'), false);
+    assert.ok(omittedTokensRes.decoded.unprovenAspects.some(s => /未核对输入代币与输出代币/.test(s)));
+  }
+
+  // ---- 5) P3 #2：parseGuardPrice1e8 面对极大 referencePrice 溢出至 Infinity 时返回结构化错误而非抛 RangeError ----
+  const overflowRefRes = validateFlashLoopGuardDraft(
+    { ...DEFAULT_FLASH_LOOP_GUARD_DRAFT, maxBuyPrice: '1.05', minSellPrice: '1.10', emergencyMinSellPrice: '0.80' },
+    MORPHO_APY_USDC_LLTV_18,
+    6,
+    { referencePrice: 1e308 },
+  );
+  assert.equal(overflowRefRes.ok, false);
+  if (!overflowRefRes.ok) assert.match(overflowRefRes.error, /数值溢出/);
 });

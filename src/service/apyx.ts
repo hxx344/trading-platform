@@ -215,6 +215,23 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     alertRobotName: hooks.monitorRobotName ?? null,
     alertNotify: hooks.monitorNotify,
     alertSendTest: hooks.monitorSendTest,
+    onSwapScanGap(info) {
+      hooks.notify?.(
+        'apyx-fault',
+        `【Apyx 砸盘扫描截断】Curve 日志扫描跨度超 ${info.maxSpan} 块，已跳过 ${info.droppedBlocks} 个旧区块（#${info.requestedFromBlock}..#${info.effectiveFromBlock - 1}）`,
+      );
+      feedOpts.onSwapScanGap?.(info);
+    },
+    onStorageError(event) {
+      if (event.degraded || event.consecutiveErrors === 1) {
+        hooks.notify?.('apyx-fault', `【Apyx 历史库异常】${event.message}`);
+      }
+      feedOpts.onStorageError?.(event);
+    },
+    onStorageRecover(message) {
+      hooks.notify?.('apyx-progress', `【Apyx 历史库恢复】${message}`);
+      feedOpts.onStorageRecover?.(message);
+    },
     log: hooks.log,
   });
 
@@ -275,9 +292,14 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
   const close = (): void => {
     if (closed) return;
     closed = true;
-    feed.close();
-    exec?.close();
-    flashLoop?.close();
+    const steps: Array<[string, () => void]> = [
+      ['feed.close', () => feed.close()],
+      ['exec.close', () => exec?.close()],
+      ['flashLoop.close', () => flashLoop?.close()],
+    ];
+    for (const [label, fn] of steps) {
+      try { fn(); } catch (error) { hooks.log(`apyx: ${label} 异常：${error instanceof Error ? error.message : String(error)}`); }
+    }
     void closeSharedKeepAlivePool().catch(() => undefined);
   };
 
@@ -292,6 +314,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         }
         return res;
       },
+      resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),
@@ -312,18 +335,32 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     tradingAddress: () => exec ? exec.tradingAddress() : null,
     walletAddresses: () => [...new Set([...execWalletList(), ...flashLoopWalletList()])],
     shutdown(): void {
-      feed.shutdown();
-      exec?.shutdown();
-      flashLoop?.shutdown();
+      const steps: Array<[string, () => void]> = [
+        ['feed.shutdown', () => feed.shutdown()],
+        ['exec.shutdown', () => exec?.shutdown()],
+        ['flashLoop.shutdown', () => flashLoop?.shutdown()],
+      ];
+      for (const [label, fn] of steps) {
+        try { fn(); } catch (error) { hooks.log(`apyx: ${label} 异常：${error instanceof Error ? error.message : String(error)}`); }
+      }
     },
     async drain(): Promise<void> {
-      feed.shutdown();
-      await Promise.all([
-        exec ? exec.drain() : Promise.resolve(),
-        flashLoop ? flashLoop.drain() : Promise.resolve(),
-      ]);
-      close();
-      await closeSharedKeepAlivePool().catch(() => undefined);
+      try { feed.shutdown(); } catch (error) { hooks.log(`apyx: feed.shutdown 异常：${error instanceof Error ? error.message : String(error)}`); }
+      try {
+        const settled = await Promise.allSettled([
+          exec ? exec.drain() : Promise.resolve(),
+          flashLoop ? flashLoop.drain() : Promise.resolve(),
+        ]);
+        for (const [idx, res] of settled.entries()) {
+          if (res.status === 'rejected') {
+            const label = idx === 0 ? 'exec.drain' : 'flashLoop.drain';
+            hooks.log(`apyx: ${label} 异常：${res.reason instanceof Error ? res.reason.message : String(res.reason)}`);
+          }
+        }
+      } finally {
+        close();
+        await closeSharedKeepAlivePool().catch(() => undefined);
+      }
     },
     async loop(context: ApyxLoopContext): Promise<void> {
       // 不在 loop 退出时提前关闭 SQLite，留给 onStopped -> drain() 在撤单与对冲排空完成后统一 close()

@@ -1509,6 +1509,7 @@ const run = runExecutor({
       view: opts => feed.view(opts),
       history: r => feed.history(r),
       refresh: s => feed.refreshNow(s),
+      resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
       alertsView: () => feed.alertsView(),
       saveAlerts: body => feed.saveAlerts(body),
       testAlert: () => feed.testAlert(),

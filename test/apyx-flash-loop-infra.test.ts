@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { AbiCoder, id as ethersId, Interface, Transaction, verifyMessage, Wallet } from 'ethers';
 import type { RpcCall, RpcClient, RpcOutcome } from '../src/mev/rpc.ts';
-import { RpcError } from '../src/mev/rpc.ts';
+import { RpcError, RpcTransportError } from '../src/mev/rpc.ts';
+import { FailoverBroadcastError } from '../src/apyx/wallet.ts';
 import { selector } from '../src/mev/codec.ts';
 import { ABI_SELECTORS, encodeAdaptiveCurveRateAtTarget } from '../src/apyx/abi.ts';
 import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC } from '../src/apyx/contracts.ts';
@@ -17,14 +18,19 @@ import {
   MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
   MORPHO_LOOP_UINT256_MAX,
   computeRuntimeCodeHash,
+  encodeCurveRouterNgExchangeCall,
   encodeExecuteFlashLoopCall,
   encodeGetPositionStateCall,
   encodeGetStateCall,
   encodeIsRouterAllowedCall,
   encodeOperatorRepayCall,
+  encodePoolSwapAdapterSwapCall,
   encodeWithdrawTokenCall,
 } from '../src/apyx/flash-loop-codec.ts';
 import {
+  DEFAULT_EMERGENCY_MAX_GAS_GWEI,
+  MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI,
+  MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI,
   buildFlashLoopOwnerCalldata,
   createFailoverFlashLoopRpc,
   flashLoopIdentityPrivateKey,
@@ -76,6 +82,7 @@ import {
 import {
   CURVE_ROUTER_NG_ROUTER,
   PARASWAP_V62_ROUTER,
+  PENDLE_OFFICIAL_SWAP_ADDRESSES,
   PENDLE_V4_ROUTER,
   quoteBestFlashLoopRoute,
   quoteCurveRouterNgRoute,
@@ -83,6 +90,7 @@ import {
   quoteParaswapV62Route,
   quotePendleV4Route,
   quotePoolSwapAdapterRoute,
+  verifyFlashLoopRouterCalldata,
 } from '../src/apyx/flash-loop-router.ts';
 import {
   cancelFlashLoopBundle,
@@ -480,14 +488,99 @@ test('computeApyUsdHedgeQty：全 BigInt 换算 apyUSD -> STRC 空单量与 L208
 // 2. flash-loop-router.ts：ParaSwap V6.2 + Pendle V4 + Direct 三路比价与安全核验
 // ============================================================================
 
+const PARASWAP_TEST_IFACE = new Interface([
+  'function swapExactAmountIn(address executor, (address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) swapData, uint256 partnerAndFee, bytes permit, bytes executorData)',
+  'function swapExactAmountInOnCurveV1((uint256 curveData, uint256 curveAssets, address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) curveV1Data, uint256 partnerAndFee, bytes permit)',
+  'function swapExactAmountInOnCurveV2((uint256 curveData, uint256 i, uint256 j, address poolAddress, address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary) curveV2Data, uint256 partnerAndFee, bytes permit)',
+  'function swapExactAmountInOnUniswapV3((address srcToken, address destToken, uint256 fromAmount, uint256 toAmount, uint256 quotedAmount, bytes32 metadata, address beneficiary, bytes pools) uniData, uint256 partnerAndFee, bytes permit)',
+  'function swapExactAmountInOnBalancerV2(bytes data, uint256 partnerAndFee, bytes permit)',
+]);
+
+const PENDLE_TEST_IFACE = new Interface([
+  'function redeemSyToToken(address receiver, address SY, uint256 netSyIn, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
+  'function swapTokenToToken(address receiver, uint256 minTokenOut, (address tokenIn, uint256 netTokenIn, address tokenMintSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) input, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
+  'function swapTokenToTokenViaSy(address receiver, address SY, (address tokenIn, uint256 netTokenIn, address tokenMintSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) input, (address tokenOut, uint256 minTokenOut, address tokenRedeemSy, address pendleSwap, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData) output)',
+  'function swapTokensToTokens(address pendleSwap, (address tokenIn, address tokenOut, uint256 minOut, (uint8 swapType, address extRouter, bytes extCalldata, bool needScale) swapData)[] swaps, uint256[] netSwaps)',
+]);
+
+const TEST_OFFICIAL_PENDLE_SWAP = [...PENDLE_OFFICIAL_SWAP_ADDRESSES][0]!;
+const TEST_PARASWAP_EXECUTOR = '0x9999999999999999999999999999999999999999';
+
+function encodeTestParaswapSwapData(p: {
+  srcToken: string;
+  destToken: string;
+  fromAmount: bigint;
+  toAmount: bigint;
+  quotedAmount?: bigint;
+  beneficiary?: string;
+  partnerAndFee?: bigint;
+  permit?: string;
+  executorData?: string;
+}): string {
+  return PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountIn', [
+    TEST_PARASWAP_EXECUTOR,
+    [
+      p.srcToken,
+      p.destToken,
+      p.fromAmount,
+      p.toAmount,
+      p.quotedAmount ?? p.toAmount,
+      '0x' + '00'.repeat(32),
+      p.beneficiary ?? TEST_VAULT,
+    ],
+    p.partnerAndFee ?? 0n,
+    p.permit ?? '0x',
+    p.executorData ?? '0x1234',
+  ]).toLowerCase();
+}
+
+function encodeTestPendleSwapData(p: {
+  tokenIn: string;
+  tokenOut: string;
+  amountIn: bigint;
+  minOut: bigint;
+  pendleSwap?: string;
+  swapType?: number;
+  extRouter?: string;
+  extCalldata?: string;
+}): string {
+  const swapType = p.swapType ?? 0;
+  return PENDLE_TEST_IFACE.encodeFunctionData('swapTokensToTokens', [
+    p.pendleSwap ?? TEST_OFFICIAL_PENDLE_SWAP,
+    [[
+      p.tokenIn,
+      p.tokenOut,
+      p.minOut,
+      [
+        swapType,
+        p.extRouter ?? (swapType === 0 ? '0x0000000000000000000000000000000000000000' : PARASWAP_V62_ROUTER),
+        p.extCalldata ?? (swapType === 0 ? '0x' : '0xdeadbeef'),
+        false,
+      ],
+    ]],
+    [p.amountIn],
+  ]).toLowerCase();
+}
+
 test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to / 非零 value / 异常 spender', async () => {
   const seenRequests: Array<{ url: string; method: string; body?: string }> = [];
+  const openAmtIn = 100_000_000_000n;
+  const openDest = 76_631_950_000_000_000_000_000n;
+  const openMinOut = (openDest * 9920n) / 10_000n;
+  const validPsData = encodeTestParaswapSwapData({
+    srcToken: APYX_CONTRACTS.usdc,
+    destToken: APYX_CONTRACTS.apyUsd,
+    fromAmount: openAmtIn,
+    toAmount: openMinOut,
+    quotedAmount: openDest,
+    beneficiary: TEST_VAULT,
+  });
   const goodFetch = async (url: string, init: RequestInit): Promise<Response> => {
     seenRequests.push({ url, method: init.method ?? 'GET', body: typeof init.body === 'string' ? init.body : undefined });
     if (url.includes('/prices?')) {
       return jsonResponse({
         priceRoute: {
-          destAmount: '76631950000000000000000',
+          destAmount: openDest.toString(),
           gasCost: '680000',
           contractAddress: FLASH_LOOP_CONTRACTS.paraswapV62,
           tokenTransferProxy: FLASH_LOOP_CONTRACTS.paraswapV62,
@@ -498,13 +591,13 @@ test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to
     return jsonResponse({
       to: FLASH_LOOP_CONTRACTS.paraswapV62,
       value: '0',
-      data: '0xe3ead59e' + '11'.repeat(64),
+      data: validPsData,
     });
   };
 
   const okRes = await quoteParaswapV62Route({
     direction: 'open',
-    amountInRaw: 100_000_000_000n,
+    amountInRaw: openAmtIn,
     vaultAddress: TEST_VAULT,
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
@@ -514,9 +607,13 @@ test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to
   assert.equal(okRes.routerMode, 'paraswap');
   assert.equal(okRes.executable, true);
   assert.equal(okRes.routerAddress, PARASWAP_V62_ROUTER);
-  assert.equal(okRes.expectedOutRaw, 76_631_950_000_000_000_000_000n);
-  assert.equal(okRes.minOutRaw, (76_631_950_000_000_000_000_000n * 9920n) / 10_000n);
+  assert.equal(okRes.expectedOutRaw, openDest);
+  assert.equal(okRes.minOutRaw, openMinOut);
   assert.equal(okRes.routeSummary, 'CurveV1StableNG+UniswapV4');
+  assert.equal(okRes.calldataVerified?.beneficiary, TEST_VAULT);
+  assert.equal(okRes.calldataVerified?.partnerFeeZero, true);
+  assert.equal(okRes.calldataVerified?.hasOpaqueAggregatorPayload, true);
+  assert.equal(okRes.calldataVerified?.hopVerified, false);
   assert.ok(seenRequests[0]!.url.includes('version=6.2'));
   assert.equal(seenRequests[0]!.url.includes('partner=apyx'), false, '通用无特征路由请求不得携带 partner=apyx');
   const postPayload = JSON.parse(seenRequests[1]!.body!) as Record<string, unknown>;
@@ -587,6 +684,21 @@ test('quoteParaswapV62Route：正常构造 V6.2 calldata，且拒绝伪造 tx.to
 
 test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优），拒绝伪造 to / 非零 value', async () => {
   const capturedBodies: Array<Record<string, unknown>> = [];
+  const closeAmtIn = 100_000n * 10n ** 18n;
+  const route1Out = 124_500_000_000n;
+  const route2Out = 126_800_000_000n;
+  const pdData1 = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: closeAmtIn,
+    minOut: (route1Out * 9920n) / 10_000n,
+  });
+  const pdData2 = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: closeAmtIn,
+    minOut: (route2Out * 9920n) / 10_000n,
+  });
   const pendleFetch = async (_url: string, init: RequestInit): Promise<Response> => {
     capturedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
     return jsonResponse({
@@ -594,13 +706,13 @@ test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优）
       routes: [
         {
           contractParamInfo: { method: 'swapTokensToTokens' },
-          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, data: '0xa373cf1a' + 'aa'.repeat(32) },
-          outputs: [{ token: APYX_CONTRACTS.usdc, amount: '124500000000' }],
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, data: pdData1 },
+          outputs: [{ token: APYX_CONTRACTS.usdc, amount: route1Out.toString() }],
         },
         {
           contractParamInfo: { method: 'swapTokensToTokens' },
-          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a' + 'bb'.repeat(32) },
-          outputs: [{ token: APYX_CONTRACTS.usdc, amount: '126800000000' }],
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pdData2 },
+          outputs: [{ token: APYX_CONTRACTS.usdc, amount: route2Out.toString() }],
         },
       ],
     }, 201);
@@ -608,7 +720,7 @@ test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优）
 
   const res = await quotePendleV4Route({
     direction: 'close',
-    amountInRaw: 100_000n * 10n ** 18n,
+    amountInRaw: closeAmtIn,
     vaultAddress: TEST_VAULT,
     maxSlippageBps: 80,
     fetchImpl: pendleFetch,
@@ -617,8 +729,10 @@ test('quotePendleV4Route：兼容 v3 /convert（HTTP 201 与多 routes 选优）
   assert.equal(res.routerMode, 'pendle');
   assert.equal(res.executable, true);
   assert.equal(res.routerAddress, PENDLE_V4_ROUTER);
-  assert.equal(res.expectedOutRaw, 126_800_000_000n);
-  assert.equal(res.routerData, '0xa373cf1a' + 'bb'.repeat(32));
+  assert.equal(res.expectedOutRaw, route2Out);
+  assert.equal(res.routerData, pdData2);
+  assert.equal(res.calldataVerified?.hopVerified, true);
+  assert.equal(res.calldataVerified?.hasOpaqueAggregatorPayload, false);
   assert.equal(capturedBodies[0]?.slippage, 0.008);
   assert.equal(capturedBodies[0]?.enableAggregator, true);
 
@@ -737,10 +851,23 @@ test('quoteDirectCurveVaultRoute：链上 Multicall3 自动比较 previewDeposit
 });
 
 test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报错不拖垮其他路、支持 Gas 净产出排序', async () => {
+  const amt100k = 100_000n * 10n ** 18n;
+  const ps100kData = encodeTestParaswapSwapData({
+    srcToken: APYX_CONTRACTS.apyUsd,
+    destToken: APYX_CONTRACTS.usdc,
+    fromAmount: amt100k,
+    toAmount: (120_500_000_000n * 9920n) / 10_000n,
+  });
+  const pd100kData = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: amt100k,
+    minOut: (126_500_000_000n * 9920n) / 10_000n,
+  });
   // 1) 显式 includeDirectBenchmark=true 时三路并报：Pendle 产出最高胜出，同时返回全部 3 个候选供前端展示
   const res1 = await quoteBestFlashLoopRoute({
     direction: 'close',
-    amountInRaw: 100_000n * 10n ** 18n,
+    amountInRaw: amt100k,
     vaultAddress: TEST_VAULT,
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
@@ -759,10 +886,10 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
         });
       }
       if (url.includes('paraswap.io/transactions')) {
-        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' });
+        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: ps100kData });
       }
       return jsonResponse({
-        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a00' },
+        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pd100kData },
         outputs: [{ token: APYX_CONTRACTS.usdc, amount: '126500000000' }],
       }, 201);
     },
@@ -776,7 +903,7 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
   let directCalled = 0;
   const resLiveNoDirect = await quoteBestFlashLoopRoute({
     direction: 'close',
-    amountInRaw: 100_000n * 10n ** 18n,
+    amountInRaw: amt100k,
     vaultAddress: TEST_VAULT,
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
@@ -792,10 +919,10 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
         });
       }
       if (url.includes('paraswap.io/transactions')) {
-        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' });
+        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: ps100kData });
       }
       return jsonResponse({
-        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a00' },
+        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pd100kData },
         outputs: [{ token: APYX_CONTRACTS.usdc, amount: '126500000000' }],
       }, 201);
     },
@@ -835,9 +962,22 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
   assert.ok(Date.now() - started < 1_500, '超时控制生效且未阻塞');
 
   // 3) 启用 Gas 折算（含 baseFee + priorityFeeWei）：高 Gas 环境下低耗 Gas 的 ParaSwap 净产出反超略高毛产出的 Pendle
+  const amt10k = 10_000n * 10n ** 18n;
+  const ps10kData = encodeTestParaswapSwapData({
+    srcToken: APYX_CONTRACTS.apyUsd,
+    destToken: APYX_CONTRACTS.usdc,
+    fromAmount: amt10k,
+    toAmount: (12_500_000_000n * 9920n) / 10_000n,
+  });
+  const pd10kData = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: amt10k,
+    minOut: (12_520_000_000n * 9920n) / 10_000n,
+  });
   const res3 = await quoteBestFlashLoopRoute({
     direction: 'close',
-    amountInRaw: 10_000n * 10n ** 18n,
+    amountInRaw: amt10k,
     vaultAddress: TEST_VAULT,
     operatorAddress: TEST_OPERATOR,
     maxSlippageBps: 80,
@@ -859,10 +999,10 @@ test('quoteBestFlashLoopRoute：并行三路比价选最优、单路超时/报�
         });
       }
       if (url.includes('paraswap.io/transactions')) {
-        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: '0xe3ead59e00' });
+        return jsonResponse({ to: FLASH_LOOP_CONTRACTS.paraswapV62, value: '0', data: ps10kData });
       }
       return jsonResponse({
-        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a00', gas: '800000' },
+        tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pd10kData, gas: '800000' },
         outputs: [{ token: APYX_CONTRACTS.usdc, amount: '12520000000' }],
       }, 201);
     },
@@ -2263,6 +2403,18 @@ test('flash-loop-router：零 API Curve Router NG / PoolSwapAdapter 兜底、Sof
   assert.equal(externalCalls, 0);
 
   // 5) S4 修复：Pendle 多路线按扣 (baseFee + priorityFee) * gas 后的 netOutRaw 选优而非盲选毛产出最高
+  const pdHighGasData = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: 10_000n * 10n ** 18n,
+    minOut: (10_530_000_000n * 9920n) / 10_000n,
+  });
+  const pdLowGasData = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: 10_000n * 10n ** 18n,
+    minOut: (10_500_000_000n * 9920n) / 10_000n,
+  });
   const pendleNetBest = await quotePendleV4Route({
     direction: 'close',
     amountInRaw: 10_000n * 10n ** 18n,
@@ -2276,12 +2428,12 @@ test('flash-loop-router：零 API Curve Router NG / PoolSwapAdapter 兜底、Sof
       routes: [
         {
           // 毛产出略高 $30 但多耗 500k Gas ($150) -> 净产出更差
-          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a' + 'aa'.repeat(16), gas: '1000000' },
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pdHighGasData, gas: '1000000' },
           outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10530000000' }],
         },
         {
           // 毛产出略低 $30 但仅耗 500k Gas -> 净产出反超 $120！
-          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: '0xa373cf1a' + 'bb'.repeat(16), gas: '500000' },
+          tx: { to: FLASH_LOOP_CONTRACTS.pendleV4, value: '0', data: pdLowGasData, gas: '500000' },
           outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10500000000' }],
         },
       ],
@@ -2289,7 +2441,7 @@ test('flash-loop-router：零 API Curve Router NG / PoolSwapAdapter 兜底、Sof
   });
   assert.equal(pendleNetBest.ok, true);
   assert.equal(pendleNetBest.expectedOutRaw, 10_500_000_000n, 'Pendle 多路线应选中扣 Gas 后净产出更高的低耗 Gas 路线');
-  assert.equal(pendleNetBest.routerData, '0xa373cf1a' + 'bb'.repeat(16));
+  assert.equal(pendleNetBest.routerData, pdLowGasData);
 });
 
 // ============================================================================
@@ -2850,5 +3002,698 @@ test('R3 回归 [P2-3 / P3-3]：dynamicFee 贿赂必须在 eth_estimateGas 前�
     assert.equal(res.allDeterministicRejected, false);
     assert.equal(res.results[0]?.accepted, false);
     assert.equal(res.results[0]?.disposition, 'unknown');
+  }
+});
+
+// ============================================================================
+// 11. v0.206.0 审查修复回归（P1 #1 / P2 #2 / P2 #4 / P2 #5 / P2 #6）
+// ============================================================================
+
+test('P1 #1：public_rpc 多 RPC 故障转移广播保留逐节点结果，A 超时 + B 拒收必判 unknown，仅全拒收才判 rejected', async () => {
+  // 1) Endpoint A 超时 + Endpoint B 明确拒收（insufficient funds）-> 必须判 unknown（绝不被 B 拒收覆盖）
+  const rpcATimeoutBReject = createFailoverFlashLoopRpc({
+    urls: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+    createClient: url => ({
+      async request() {
+        if (url.includes('rpc-a')) throw new RpcTransportError('RPC 请求超过 4000 毫秒');
+        throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+      },
+      async batch() { return []; },
+    }),
+  });
+  const resMixed = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    nonce: 42,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'public_rpc',
+    fallbackRpc: rpcATimeoutBReject,
+  });
+  assert.equal(resMixed.ok, false);
+  assert.equal(resMixed.outcome, 'unknown');
+  assert.equal(resMixed.hasUnknownOutcome, true);
+  assert.equal(resMixed.allDeterministicRejected, false);
+  assert.equal(resMixed.attemptedCount, 2);
+  assert.equal(resMixed.txHash, SAMPLE_TX_HASH);
+  assert.equal(resMixed.nonce, 42);
+  assert.equal(resMixed.results.length, 2);
+  assert.equal(resMixed.results[0]?.endpointLabel, 'rpc-a.example.com');
+  assert.equal(resMixed.results[0]?.disposition, 'unknown');
+  assert.equal(resMixed.results[1]?.endpointLabel, 'rpc-b.example.com');
+  assert.equal(resMixed.results[1]?.disposition, 'rejected');
+
+  // 直接经 request('eth_sendRawTransaction') 抛出结构化 FailoverBroadcastError
+  await assert.rejects(
+    () => rpcATimeoutBReject.request('eth_sendRawTransaction', [SAMPLE_RAW_TX]),
+    (err: unknown) => {
+      assert.ok(err instanceof FailoverBroadcastError);
+      assert.equal(err.disposition, 'unknown');
+      assert.equal(err.hasUnknownOutcome, true);
+      assert.equal(err.allDeterministicRejected, false);
+      assert.equal(err.attempts.length, 2);
+      return true;
+    },
+  );
+
+  // 2) Endpoint A 明确拒收 + Endpoint B 明确拒收 -> 全部确定性拒收才判 rejected
+  const rpcAllReject = createFailoverFlashLoopRpc({
+    urls: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+    createClient: url => ({
+      async request() {
+        if (url.includes('rpc-a')) throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+        throw new RpcError(-32000, 'max fee per gas less than block base fee', null);
+      },
+      async batch() { return []; },
+    }),
+  });
+  const resAllRej = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    nonce: 42,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'public_rpc',
+    fallbackRpc: rpcAllReject,
+  });
+  assert.equal(resAllRej.ok, false);
+  assert.equal(resAllRej.outcome, 'rejected');
+  assert.equal(resAllRej.hasUnknownOutcome, false);
+  assert.equal(resAllRej.allDeterministicRejected, true);
+  assert.equal(resAllRej.attemptedCount, 2);
+  assert.equal(resAllRej.nonce, 42);
+  assert.ok(resAllRej.results.every(r => r.disposition === 'rejected'));
+
+  // 3) Endpoint A 超时 + Endpoint B 受理回显匹配哈希 -> ok=true, outcome=accepted，同时保留 A 的 unknown 诊断
+  const rpcATimeoutBOk = createFailoverFlashLoopRpc({
+    urls: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+    createClient: url => ({
+      async request() {
+        if (url.includes('rpc-a')) throw new RpcTransportError('RPC 连接失败：ECONNRESET');
+        return SAMPLE_TX_HASH;
+      },
+      async batch() { return []; },
+    }),
+  });
+  const resRecovered = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    nonce: 42,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'public_rpc',
+    fallbackRpc: rpcATimeoutBOk,
+  });
+  assert.equal(resRecovered.ok, true);
+  assert.equal(resRecovered.outcome, 'accepted');
+  assert.equal(resRecovered.acceptedCount, 1);
+  assert.equal(resRecovered.attemptedCount, 2);
+  assert.equal(resRecovered.results[0]?.disposition, 'unknown');
+  assert.equal(resRecovered.results[1]?.disposition, 'accepted');
+
+  // 4) Endpoint A 回显错号 + Endpoint B 明确拒收 -> 仍判 unknown（L213）
+  const rpcAMismatchBRej = createFailoverFlashLoopRpc({
+    urls: ['https://rpc-a.example.com', 'https://rpc-b.example.com'],
+    createClient: url => ({
+      async request() {
+        if (url.includes('rpc-a')) return '0x' + 'ef'.repeat(32);
+        throw new RpcError(-32000, 'insufficient funds', null);
+      },
+      async batch() { return []; },
+    }),
+  });
+  const resMismatch = await submitFlashLoopTransaction({
+    rawTx: SAMPLE_RAW_TX,
+    txHash: SAMPLE_TX_HASH,
+    nonce: 42,
+    targetBlockNumber: 26_572_200,
+    submitMode: 'public_rpc',
+    fallbackRpc: rpcAMismatchBRej,
+  });
+  assert.equal(resMismatch.ok, false);
+  assert.equal(resMismatch.outcome, 'unknown');
+  assert.equal(resMismatch.hasUnknownOutcome, true);
+  assert.equal(resMismatch.allDeterministicRejected, false);
+});
+
+test('P2 #2 (L084)：高 Gas 尖峰下紧急减杠杆放行并自动收缩 2x baseFee 缓冲与可配置费用顶，常态开仓仍严受上限约束', async () => {
+  const makeGasRpc = (baseFeeGwei: bigint, estGas: bigint, ethBalanceWei: bigint): RpcClient => ({
+    async request() { throw new Error('unused'); },
+    async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+      return calls.map(c => {
+        if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+        if (c.method === 'eth_getBlockByNumber') {
+          return { ok: true, result: { number: '0x1957500', baseFeePerGas: '0x' + (baseFeeGwei * 1_000_000_000n).toString(16) } };
+        }
+        if (c.method === 'eth_getTransactionCount') return { ok: true, result: '0x9' };
+        if (c.method === 'eth_getBalance') return { ok: true, result: '0x' + ethBalanceWei.toString(16) };
+        if (c.method === 'eth_getCode') return { ok: true, result: TEST_MOCK_RUNTIME_CODE };
+        if (c.method === 'eth_estimateGas') return { ok: true, result: '0x' + estGas.toString(16) };
+        return { ok: false, error: new RpcError(-32601, 'unknown', null) };
+      });
+    },
+  });
+
+  const deLoopParams = {
+    repayShares: MORPHO_LOOP_UINT256_MAX,
+    withdrawCollateral: MORPHO_LOOP_UINT256_MAX,
+    minLoanOut: 1_000_000_000n,
+    router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+    routerData: '0xc872a3c511223344' as const,
+    deadlineBlock: 26_572_099n,
+  };
+  const openParams = {
+    equityLoan: 2_000_000_000n,
+    flashAmountLoan: 4_800_000_000n,
+    minColOut: 5_500n * 10n ** 18n,
+    router: FLASH_LOOP_CONTRACTS.curveRouterNg,
+    routerData: '0xc872a3c511223344' as const,
+    deadlineBlock: 26_572_099n,
+  };
+
+  // 1) 开仓即使误传 urgentGas=true 仍严受 maxGasGwei 约束，绝不放宽开仓
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeGasRpc(350n, 800_000n, 10n * 10n ** 18n),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_flash_loop', params: openParams },
+      { maxGasGwei: 80, priorityFeeGwei: 5, urgentGas: true },
+    ),
+    /超出 maxGasGwei/,
+  );
+
+  // 2) 400 gwei 高 Gas + 1.4M 估算 Gas（gasLimit=1.75M）：2x baseFee 本需 1.4 ETH，
+  //    通过 urgentGas=true 启用独立紧急上限并自动收缩 2x 缓冲至 1.0 ETH 费用顶内顺利签发
+  assert.ok(DEFAULT_EMERGENCY_MAX_GAS_GWEI >= 1_500);
+  const plan400 = await planFlashLoopOperatorTx(
+    makeGasRpc(400n, 1_400_000n, 5n * 10n ** 18n),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_de_loop', params: deLoopParams },
+    { maxGasGwei: 80, priorityFeeGwei: 10, urgentGas: true },
+  );
+  assert.equal(plan400.action.kind, 'execute_de_loop');
+  assert.equal(plan400.action.emergency, true);
+  assert.ok(BigInt(plan400.worstFeeWei) <= MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI);
+  assert.ok(BigInt(plan400.maxFeePerGas) >= 410_000_000_000n);
+  const signed400 = signFlashLoopOperatorTx(plan400, TEST_OP_PK);
+  assert.equal(Transaction.from(signed400.raw).to?.toLowerCase(), TEST_VAULT);
+
+  // 3) 800 gwei 极端崩盘：支持配置更高 emergencyMaxFeeWei（1.5 ETH <= 2.0 ETH 绝对硬顶）顺利签发
+  const customEmergFee = 1_500_000_000_000_000_000n;
+  const plan800 = await planFlashLoopOperatorTx(
+    makeGasRpc(800n, 1_200_000n, 5n * 10n ** 18n), // gasLimit = 1.5M, baseFee+tip = 820 gwei -> 1.23 ETH
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_de_loop', emergency: true, params: deLoopParams },
+    { maxGasGwei: 80, priorityFeeGwei: 20, emergencyMaxGasGwei: 1_500, emergencyMaxFeeWei: customEmergFee },
+  );
+  assert.equal(plan800.maxFeeWeiCap, customEmergFee.toString());
+  const signed800 = signFlashLoopOperatorTx(plan800, TEST_OP_PK);
+  assert.ok(BigInt(signed800.worstFeeWei) <= customEmergFee);
+
+  // 4) Operator 余额 0.80 ETH（足以覆盖 baseFee+tip=0.7175 ETH，但不足 2x 缓冲 1.4 ETH）-> 自动贴合余额安全签发
+  const planTightEth = await planFlashLoopOperatorTx(
+    makeGasRpc(400n, 1_400_000n, 800_000_000_000_000_000n),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_de_loop', emergency: true, params: deLoopParams },
+    { maxGasGwei: 80, priorityFeeGwei: 10 },
+  );
+  assert.ok(BigInt(planTightEth.worstFeeWei) <= 800_000_000_000_000_000n);
+  assert.ok(BigInt(planTightEth.maxFeePerGas) >= 410_000_000_000n);
+  assert.ok(signFlashLoopOperatorTx(planTightEth, TEST_OP_PK).hash.startsWith('0x'));
+
+  // 5) 越界保护：emergencyMaxFeeWei 超出 2.0 ETH 绝对硬顶拒签；篡改开仓 plan.maxFeeWeiCap 被 sign 拦截
+  await assert.rejects(
+    () => planFlashLoopOperatorTx(
+      makeGasRpc(400n, 1_000_000n, 5n * 10n ** 18n),
+      TEST_VAULT,
+      TEST_OP_ADDR,
+      TEST_EXPECTED_CODE_HASH,
+      { kind: 'execute_de_loop', emergency: true, params: deLoopParams },
+      { emergencyMaxFeeWei: MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI + 1n },
+    ),
+    /emergencyMaxFeeWei/,
+  );
+  const openOkPlan = await planFlashLoopOperatorTx(
+    makeGasRpc(10n, 800_000n, 5n * 10n ** 18n),
+    TEST_VAULT,
+    TEST_OP_ADDR,
+    TEST_EXPECTED_CODE_HASH,
+    { kind: 'execute_flash_loop', params: openParams },
+    { maxGasGwei: 80, priorityFeeGwei: 2 },
+  );
+  assert.throws(
+    () => signFlashLoopOperatorTx({
+      ...openOkPlan,
+      maxFeeWeiCap: MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI.toString(),
+      tx: { ...openOkPlan.tx, maxFeePerGas: 300_000_000_000n },
+    }, TEST_OP_PK),
+    /最坏费用超过安全硬上限/,
+  );
+});
+
+test('P2 #4：路由器 calldata 本地解码与不变量强核验（Curve NG 逐跳池/方向/滑点 + PoolSwapAdapter + ParaSwap/Pendle）', async () => {
+  const amtIn = 10_000n * 10n ** 18n;
+  const minOut = 10_200_000_000n;
+  const attacker = '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
+
+  // 1) Curve Router NG 合法 2 跳（apyUSD -> apxUSD -> USDC）通过逐跳校验
+  const validNg = encodeCurveRouterNgExchangeCall({
+    route: [APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: amtIn,
+    minDy: minOut,
+    receiver: TEST_VAULT,
+  });
+  const ngVer = verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng',
+    routerData: validNg,
+    vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountInRaw: amtIn,
+    minOutRaw: minOut,
+  });
+  assert.equal(ngVer.hopVerified, true);
+  assert.equal(ngVer.hasOpaqueAggregatorPayload, false);
+  assert.deepEqual(ngVer.verifiedPools, [APYX_CONTRACTS.curveApyApx.toLowerCase(), APYX_CONTRACTS.curveApxUsdc.toLowerCase()]);
+
+  // 篡改收款人 / 篡改未知恶意池 / 篡改币种方向 (i,j) / 压低 minDy / 附加尾脏字节 -> 一律拦截
+  const badNgReceiver = encodeCurveRouterNgExchangeCall({
+    route: [APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: amtIn,
+    minDy: minOut,
+    receiver: attacker,
+  });
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng', routerData: badNgReceiver, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /_receiver/);
+
+  const badNgPool = encodeCurveRouterNgExchangeCall({
+    route: [APYX_CONTRACTS.apyUsd, attacker, APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: amtIn,
+    minDy: minOut,
+    receiver: TEST_VAULT,
+  });
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng', routerData: badNgPool, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /不在 Apyx 白名单/);
+
+  const badNgDir = encodeCurveRouterNgExchangeCall({
+    route: [APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc],
+    swapParams: [[1, 0, 1, 10, 2], [0, 1, 1, 10, 2]], // 错误 (i,j)
+    amountIn: amtIn,
+    minDy: minOut,
+    receiver: TEST_VAULT,
+  });
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng', routerData: badNgDir, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /方向或 swap_params 无效/);
+
+  const badNgMinOut = encodeCurveRouterNgExchangeCall({
+    route: [APYX_CONTRACTS.apyUsd, APYX_CONTRACTS.curveApyApx, APYX_CONTRACTS.apxUsd, APYX_CONTRACTS.curveApxUsdc, APYX_CONTRACTS.usdc],
+    swapParams: [[0, 1, 1, 10, 2], [0, 1, 1, 10, 2]],
+    amountIn: amtIn,
+    minDy: minOut - 1n,
+    receiver: TEST_VAULT,
+  });
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng', routerData: badNgMinOut, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /低于滑点底线/);
+
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'curve_ng', routerData: (validNg + 'deadbeef') as `0x${string}`, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /长度异常/);
+
+  // 2) PoolSwapAdapter 拦截非白名单池
+  const badAdapter = encodePoolSwapAdapterSwapCall({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: amtIn,
+    minAmountOut: minOut,
+    steps: [
+      { kind: 1, pool: attacker, tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.apxUsd, i: 0, j: 1, minOut: 0n },
+      { kind: 1, pool: APYX_CONTRACTS.curveApxUsdc, tokenIn: APYX_CONTRACTS.apxUsd, tokenOut: APYX_CONTRACTS.usdc, i: 0, j: 1, minOut },
+    ],
+  });
+  assert.throws(() => verifyFlashLoopRouterCalldata({
+    routerMode: 'adapter', routerData: badAdapter, vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd, tokenOut: APYX_CONTRACTS.usdc, amountInRaw: amtIn, minOutRaw: minOut,
+  }), /不在 Apyx 白名单/);
+
+  // 3) ParaSwap V6.2 自动路径拦截恶意收款人 / 非零 partnerAndFee / 非空 permit / 压低 toAmount / BalancerV2 非白名单选择器
+  const badPsCases: Array<{ label: string; data: string; expectRe: RegExp }> = [
+    {
+      label: '窃取收款人',
+      data: encodeTestParaswapSwapData({ srcToken: APYX_CONTRACTS.apyUsd, destToken: APYX_CONTRACTS.usdc, fromAmount: amtIn, toAmount: minOut, beneficiary: attacker }),
+      expectRe: /beneficiary/,
+    },
+    {
+      label: '隐含抽佣 partnerAndFee',
+      data: encodeTestParaswapSwapData({ srcToken: APYX_CONTRACTS.apyUsd, destToken: APYX_CONTRACTS.usdc, fromAmount: amtIn, toAmount: minOut, partnerAndFee: 50n }),
+      expectRe: /partnerAndFee/,
+    },
+    {
+      label: '携带 permit',
+      data: encodeTestParaswapSwapData({ srcToken: APYX_CONTRACTS.apyUsd, destToken: APYX_CONTRACTS.usdc, fromAmount: amtIn, toAmount: minOut, permit: '0x1234' }),
+      expectRe: /permit/,
+    },
+    {
+      label: '压低 toAmount',
+      data: encodeTestParaswapSwapData({ srcToken: APYX_CONTRACTS.apyUsd, destToken: APYX_CONTRACTS.usdc, fromAmount: amtIn, toAmount: minOut - 10n }),
+      expectRe: /低于滑点底线/,
+    },
+    {
+      label: '非白名单 BalancerV2 选择器',
+      data: PARASWAP_TEST_IFACE.encodeFunctionData('swapExactAmountInOnBalancerV2', ['0x1234', 0n, '0x']).toLowerCase(),
+      expectRe: /非白名单选择器/,
+    },
+  ];
+  for (const tc of badPsCases) {
+    const cand = await quoteParaswapV62Route({
+      direction: 'close',
+      amountInRaw: amtIn,
+      vaultAddress: TEST_VAULT,
+      operatorAddress: TEST_OPERATOR,
+      maxSlippageBps: 80,
+      fetchImpl: async url => url.includes('/prices?')
+        ? jsonResponse({ priceRoute: { destAmount: '10282258065', contractAddress: PARASWAP_V62_ROUTER } })
+        : jsonResponse({ to: PARASWAP_V62_ROUTER, value: '0', data: tc.data }),
+    });
+    assert.equal(cand.ok, false, `ParaSwap 恶意载荷 [${tc.label}] 必须拒绝`);
+    assert.match(cand.error ?? '', tc.expectRe);
+  }
+
+  // 4) Pendle V4 拦截恶意 pendleSwap / 伪造 receiver / 压低 minOut，并对 swapType>0 诚实标注 hasOpaqueAggregatorPayload=true
+  const badPdSwap = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: amtIn,
+    minOut,
+    pendleSwap: attacker,
+  });
+  const badPdCand = await quotePendleV4Route({
+    direction: 'close',
+    amountInRaw: amtIn,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    fetchImpl: async () => jsonResponse({
+      tx: { to: PENDLE_V4_ROUTER, value: '0', data: badPdSwap },
+      outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10282258065' }],
+    }),
+  });
+  assert.equal(badPdCand.ok, false);
+  assert.match(badPdCand.error ?? '', /官方白名单/);
+
+  const opaquePdData = encodeTestPendleSwapData({
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountIn: amtIn,
+    minOut,
+    swapType: 1,
+    extRouter: PARASWAP_V62_ROUTER,
+    extCalldata: '0xdeadbeef',
+  });
+  const opaquePdCand = await quotePendleV4Route({
+    direction: 'close',
+    amountInRaw: amtIn,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    fetchImpl: async () => jsonResponse({
+      tx: { to: PENDLE_V4_ROUTER, value: '0', data: opaquePdData },
+      outputs: [{ token: APYX_CONTRACTS.usdc, amount: '10282258065' }],
+    }),
+  });
+  assert.equal(opaquePdCand.ok, true);
+  assert.equal(opaquePdCand.calldataVerified?.hasOpaqueAggregatorPayload, true);
+  assert.equal(opaquePdCand.calldataVerified?.hopVerified, false);
+
+  // 4b) R3 复核 [P2 #6]：自动执行路径严格排除 Pendle redeemSyToToken（0x339a5572），防止任意 SY + 虚高产出抢占 DoS
+  const redeemSyHijackData = PENDLE_TEST_IFACE.encodeFunctionData('redeemSyToToken', [
+    TEST_VAULT,
+    attacker, // arbitrary SY
+    1n, // tiny netSyIn != amtIn
+    [
+      APYX_CONTRACTS.usdc,
+      minOut * 2n,
+      APYX_CONTRACTS.usdc,
+      TEST_OFFICIAL_PENDLE_SWAP,
+      [0, '0x0000000000000000000000000000000000000000', '0x', false],
+    ],
+  ]).toLowerCase();
+  assert.throws(
+    () => verifyFlashLoopRouterCalldata({
+      routerMode: 'pendle',
+      routerData: redeemSyHijackData,
+      vaultAddress: TEST_VAULT,
+      tokenIn: APYX_CONTRACTS.apyUsd,
+      tokenOut: APYX_CONTRACTS.usdc,
+      amountInRaw: amtIn,
+      minOutRaw: minOut,
+    }),
+    /非白名单选择器 0x339a5572/,
+  );
+  const hijackPdCand = await quotePendleV4Route({
+    direction: 'close',
+    amountInRaw: amtIn,
+    vaultAddress: TEST_VAULT,
+    maxSlippageBps: 80,
+    fetchImpl: async () => jsonResponse({
+      tx: { to: PENDLE_V4_ROUTER, value: '0', data: redeemSyHijackData },
+      outputs: [{ token: APYX_CONTRACTS.usdc, amount: (minOut * 3n).toString() }],
+    }),
+  });
+  assert.equal(hijackPdCand.ok, false, 'redeemSyToToken 畸形抢占报价必须被自动路径拒绝');
+  assert.match(hijackPdCand.error ?? '', /非白名单选择器 0x339a5572/);
+
+  // 另核验其余 2 个白名单 Pendle 选择器（swapTokenToToken 0xafb99d95 / swapTokenToTokenViaSy 0xcc0355d2）均严格校验 tokenIn 与 amountIn
+  const zeroAddr = '0x0000000000000000000000000000000000000000';
+  const swapTokenOkData = PENDLE_TEST_IFACE.encodeFunctionData('swapTokenToToken', [
+    TEST_VAULT,
+    minOut,
+    [APYX_CONTRACTS.apyUsd, amtIn, APYX_CONTRACTS.apyUsd, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+    [APYX_CONTRACTS.usdc, minOut, APYX_CONTRACTS.usdc, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+  ]).toLowerCase();
+  const swapTokenVer = verifyFlashLoopRouterCalldata({
+    routerMode: 'pendle',
+    routerData: swapTokenOkData,
+    vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountInRaw: amtIn,
+    minOutRaw: minOut,
+  });
+  assert.equal(swapTokenVer.selector, '0xafb99d95');
+  assert.equal(swapTokenVer.tokenIn, APYX_CONTRACTS.apyUsd.toLowerCase());
+  assert.equal(swapTokenVer.amountInRaw, amtIn);
+
+  const swapTokenViaSyOkData = PENDLE_TEST_IFACE.encodeFunctionData('swapTokenToTokenViaSy', [
+    TEST_VAULT,
+    APYX_CONTRACTS.apyUsd,
+    [APYX_CONTRACTS.apyUsd, amtIn, APYX_CONTRACTS.apyUsd, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+    [APYX_CONTRACTS.usdc, minOut, APYX_CONTRACTS.usdc, TEST_OFFICIAL_PENDLE_SWAP, [0, zeroAddr, '0x', false]],
+  ]).toLowerCase();
+  const swapTokenViaSyVer = verifyFlashLoopRouterCalldata({
+    routerMode: 'pendle',
+    routerData: swapTokenViaSyOkData,
+    vaultAddress: TEST_VAULT,
+    tokenIn: APYX_CONTRACTS.apyUsd,
+    tokenOut: APYX_CONTRACTS.usdc,
+    amountInRaw: amtIn,
+    minOutRaw: minOut,
+  });
+  assert.equal(swapTokenViaSyVer.selector, '0xcc0355d2');
+  assert.equal(swapTokenViaSyVer.tokenIn, APYX_CONTRACTS.apyUsd.toLowerCase());
+  assert.equal(swapTokenViaSyVer.amountInRaw, amtIn);
+});
+
+test('P2 #5：WS newHeads 静默断流不被 eth_blockNumber 心跳掩盖，超时强制重连并重新订阅', async () => {
+  FakeWebSocket.instances = [];
+  const logs: Array<{ level: string; message: string }> = [];
+  const blocks: Array<{ n: number; source: 'ws' | 'http' }> = [];
+
+  const watcher = createBlockHeadWatcher({
+    wsUrl: 'wss://eth-ws.example.com/ws',
+    httpPollFallbackMs: 80,
+    reconnectBackoffMs: [60, 120],
+    heartbeatMs: 100,
+    staleWsMs: 600,
+    staleHeadMs: 180,
+    WebSocketImpl: FakeWebSocket,
+    readLatestBlock: async () => 2001,
+    onNewBlock: (n, _at, source) => { blocks.push({ n, source }); },
+    log: (level, message) => { logs.push({ level, message }); },
+  });
+
+  try {
+    watcher.start();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.emitOpen();
+    const sub1 = JSON.parse(ws1.sent[0]!) as { id: number; method: string };
+    assert.equal(sub1.method, 'eth_subscribe');
+    ws1.emitMessage({ jsonrpc: '2.0', id: sub1.id, result: '0xsub_live' });
+    ws1.emitMessage({
+      jsonrpc: '2.0',
+      method: 'eth_subscription',
+      params: { subscription: '0xsub_live', result: { number: '0x7d0', hash: '0x' + '11'.repeat(32) } }, // 2000
+    });
+    const firstHeadAt = watcher.getStatus().lastBlockReceivedAt;
+    assert.ok(typeof firstHeadAt === 'number' && firstHeadAt > 0);
+
+    // 模拟 newHeads 静默死亡，同时 WS 心跳 eth_blockNumber 持续正常返回应答！
+    await sleep(125);
+    const pingMsg = ws1.sent.map(s => JSON.parse(s) as { id: number; method: string }).find(m => m.method === 'eth_blockNumber');
+    assert.ok(pingMsg, '心跳期间应发送 eth_blockNumber');
+    ws1.emitMessage({ jsonrpc: '2.0', id: pingMsg.id, result: '0x7d0' });
+    assert.equal(watcher.getStatus().lastBlockReceivedAt, firstHeadAt, '心跳应答绝不得刷新 lastBlockReceivedAt');
+
+    // 等待超过 staleHeadMs (180ms) + reconnectBackoff (60ms) -> 必须识别静默断流、强关 ws1、告警并重连订阅 ws2
+    await sleep(220);
+    assert.equal(ws1.closed, true, '静默断流的 ws1 必须被强制关闭');
+    assert.ok((watcher.getStatus().headStallReconnects ?? 0) >= 1, '应记录 headStallReconnects 计数');
+    assert.ok(logs.some(l => l.level === 'warn' && /newHeads/.test(l.message)), '应输出 newHeads 静默断流告警日志');
+    assert.ok(FakeWebSocket.instances.length >= 2, '应自动重建 WebSocket 连接');
+
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.emitOpen();
+    const sub2 = JSON.parse(ws2.sent[0]!) as { id: number; method: string; params: string[] };
+    assert.equal(sub2.method, 'eth_subscribe');
+    assert.deepEqual(sub2.params, ['newHeads']);
+    ws2.emitMessage({ jsonrpc: '2.0', id: sub2.id, result: '0xsub_live_2' });
+    ws2.emitMessage({
+      jsonrpc: '2.0',
+      method: 'eth_subscription',
+      params: { subscription: '0xsub_live_2', result: { number: '0x7d2', hash: '0x' + '22'.repeat(32) } }, // 2002
+    });
+    assert.equal(watcher.getStatus().state, 'ws_connected');
+    assert.equal(watcher.getStatus().fallbackPolling, false);
+    assert.ok(blocks.some(b => b.n === 2002 && b.source === 'ws'));
+  } finally {
+    watcher.stop();
+  }
+});
+
+test('P2 #6：MEV-Share SSE 建连超时仅约束初始响应头，健康长连接越过 connectTimeoutMs 不被误杀；建连慢与真静默正确重连', async () => {
+  const targetHash1 = ('0x' + 'aa'.repeat(32)) as `0x${string}`;
+  const targetHash2 = ('0x' + 'bb'.repeat(32)) as `0x${string}`;
+  const encoder = new TextEncoder();
+
+  // 1) 健康长连接流跨越 2x connectTimeoutMs (200ms) 仍持续存活并接收后续事件，绝不触发重连！
+  let fetchCalls = 0;
+  let bodyController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let streamAborted = false;
+  const hints: MevShareHintEvent[] = [];
+  const liveStream = createMevShareStream({
+    sseUrl: 'https://mev-share.flashbots.net',
+    connectTimeoutMs: 200,
+    idleTimeoutMs: 1_000,
+    reconnectBackoffMs: [50],
+    fetchImpl: async (_url, init) => {
+      fetchCalls += 1;
+      init.signal?.addEventListener('abort', () => { streamAborted = true; }, { once: true });
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          bodyController = ctrl;
+          ctrl.enqueue(encoder.encode(`data: ${JSON.stringify({ hash: targetHash1, txs: [{ to: APYX_CONTRACTS.curveApyApx }] })}\n\n`));
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+    onHint: h => { hints.push(h); },
+  });
+  try {
+    liveStream.start();
+    await sleep(40);
+    assert.equal(hints.length, 1);
+    assert.equal(liveStream.getStatus().connected, true);
+
+    // 等待超过 connectTimeoutMs (200ms -> 等 280ms)
+    await sleep(280);
+    assert.equal(streamAborted, false, '已建连的 SSE 长连接绝不能被 connectTimeoutMs 中止');
+    assert.equal(fetchCalls, 1, '健康 SSE 流越过 connectTimeoutMs 不得重连');
+    assert.equal(liveStream.getStatus().connected, true);
+    assert.equal(liveStream.getStatus().reconnectAttempts, 0);
+
+    // 在 connectTimeoutMs 之后继续推入事件，仍能正常解析送达
+    bodyController!.enqueue(encoder.encode(`data: ${JSON.stringify({ hash: targetHash2, txs: [{ to: APYX_CONTRACTS.curveApxUsdc }] })}\n\n`));
+    await sleep(30);
+    assert.equal(hints.length, 2);
+    assert.equal(hints[1]?.hash, targetHash2);
+  } finally {
+    liveStream.stop();
+  }
+
+  // 2) 初始建连（响应头迟迟未到）仍受 connectTimeoutMs 保护，超时中止并触发重连
+  let slowConnectAttempts = 0;
+  let connectAborted = false;
+  const slowStream = createMevShareStream({
+    sseUrl: 'https://mev-share.flashbots.net',
+    connectTimeoutMs: 200,
+    idleTimeoutMs: 1_000,
+    reconnectBackoffMs: [40],
+    fetchImpl: async (_url, init) => {
+      slowConnectAttempts += 1;
+      if (slowConnectAttempts === 1) {
+        return await new Promise<Response>((_res, rej) => {
+          init.signal?.addEventListener('abort', () => {
+            connectAborted = true;
+            rej(init.signal?.reason ?? new Error('connect_timeout'));
+          }, { once: true });
+        });
+      }
+      const body = new ReadableStream<Uint8Array>({ start() {} });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+    onHint: () => {},
+  });
+  try {
+    slowStream.start();
+    await sleep(320);
+    assert.equal(connectAborted, true, '初始建连超时必须中止 hang 住的 fetch');
+    assert.ok(slowConnectAttempts >= 2, '建连超时后必须触发重连');
+    assert.equal(slowStream.getStatus().connected, true);
+  } finally {
+    slowStream.stop();
+  }
+
+  // 3) 独立空闲看门狗：持续 :ping 注释保活不重连；彻底静默超 idleTimeoutMs 触发重连
+  let idleFetchCalls = 0;
+  let pingCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const idleStream = createMevShareStream({
+    sseUrl: 'https://mev-share.flashbots.net',
+    connectTimeoutMs: 200,
+    idleTimeoutMs: 220,
+    reconnectBackoffMs: [40],
+    fetchImpl: async () => {
+      idleFetchCalls += 1;
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) { pingCtrl = ctrl; },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+    onHint: () => {},
+  });
+  try {
+    idleStream.start();
+    await sleep(120);
+    pingCtrl!.enqueue(encoder.encode(':ping\n\n'));
+    await sleep(140);
+    assert.equal(idleFetchCalls, 1, 'SSE :ping 心跳注释应重置空闲看门狗不重连');
+    // 停止发送任何字节，超过 idleTimeoutMs (220ms) + backoff (40ms) -> 触发重连
+    await sleep(320);
+    assert.ok(idleFetchCalls >= 2, '彻底静默超过 idleTimeoutMs 应触发重连');
+  } finally {
+    idleStream.stop();
   }
 });

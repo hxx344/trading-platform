@@ -232,35 +232,67 @@ function requiredBounded(
   return integer ? value : roundDigits(value, spec.digits);
 }
 
-export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
+export const APYX_ALERT_V0206_ONLY_KEYS = [
+  'subSourceStaleEnabled',
+  'morphoBorrowApyMaxPct',
+  'morphoOracleDevMaxPct',
+  'strcNegFundingMaxPct',
+  'apyVaultRateDrawdownBps',
+  'apxSupplySpikePct',
+] as const;
+
+const REQUIRED_ALERT_CONFIG_KEYS = [
+  'enabled',
+  'dumpTxApxUsd',
+  'dump5mApxUsd',
+  'liveCrDiscountPct',
+  'liveCrPremiumPct',
+  'cappedCrDiscountPct',
+  'cappedCrFloor',
+  'crRoundDropPct',
+  'apyVaultDiscountPct',
+  'curveUsdcShareMinPct',
+  'morphoUtilMaxPct',
+  'sourceStaleEnabled',
+  'cooldownMinutes',
+  'hysteresisPct',
+  'notifyRecovery',
+] as const;
+
+const ALLOWED_ALERT_CONFIG_KEYS = new Set<string>([
+  ...REQUIRED_ALERT_CONFIG_KEYS,
+  ...APYX_ALERT_V0206_ONLY_KEYS,
+]);
+
+export interface ParseApyxAlertConfigOptions {
+  /** 为 true 时忽略未知配置字段（仅用于读取持久化 apyx.sqlite，保障版本回滚不退回默认值）；默认 false（HTTP 写入严拒未知字段）。 */
+  allowUnknown?: boolean;
+  /** 仅在 allowUnknown 为 true 且发现未知字段时回调，供调用方记录告警日志。 */
+  onUnknownKeys?: (keys: string[]) => void;
+}
+
+export function parseApyxAlertConfig(raw: unknown, options?: ParseApyxAlertConfigOptions): ApyxAlertConfig {
+  let candidate: unknown = raw;
+  if (options?.allowUnknown && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = {};
+    const unknownKeys: string[] = [];
+    for (const [key, value] of Object.entries(obj)) {
+      if (ALLOWED_ALERT_CONFIG_KEYS.has(key)) cleaned[key] = value;
+      else unknownKeys.push(key);
+    }
+    if (unknownKeys.length > 0) {
+      options.onUnknownKeys?.(unknownKeys);
+    }
+    candidate = cleaned;
+  }
   const input = exactKeys(
-    raw,
-    [
-      'enabled',
-      'dumpTxApxUsd',
-      'dump5mApxUsd',
-      'liveCrDiscountPct',
-      'liveCrPremiumPct',
-      'cappedCrDiscountPct',
-      'cappedCrFloor',
-      'crRoundDropPct',
-      'apyVaultDiscountPct',
-      'curveUsdcShareMinPct',
-      'morphoUtilMaxPct',
-      'sourceStaleEnabled',
-      'cooldownMinutes',
-      'hysteresisPct',
-      'notifyRecovery',
-    ],
+    candidate,
+    [...REQUIRED_ALERT_CONFIG_KEYS],
     [
       // 6 类新增前兆告警在输入端允许省略并回落默认值，保证旧版 apyx.sqlite 配置与旧前端载荷 100% 无损兼容；
-      // 一旦提供则严格按边界校验，未知键一律拒绝。
-      'subSourceStaleEnabled',
-      'morphoBorrowApyMaxPct',
-      'morphoOracleDevMaxPct',
-      'strcNegFundingMaxPct',
-      'apyVaultRateDrawdownBps',
-      'apxSupplySpikePct',
+      // 一旦提供则严格按边界校验；HTTP 入口默认严拒未知键，持久化读取通过 allowUnknown 剥离未知键以保回滚兼容。
+      ...APYX_ALERT_V0206_ONLY_KEYS,
     ],
   );
   if (typeof input.enabled !== 'boolean') {
@@ -331,6 +363,14 @@ export function parseApyxAlertConfig(raw: unknown): ApyxAlertConfig {
     hysteresisPct: requiredBounded(input.hysteresisPct, APYX_ALERT_BOUNDS.hysteresisPct),
     notifyRecovery: input.notifyRecovery,
   };
+}
+
+/** 读取持久化 apyx_alert_config 专用解析器：忽略未知字段并回调告警日志，保留全部已知规则与飞书开关。 */
+export function parsePersistedApyxAlertConfig(
+  raw: unknown,
+  onUnknownKeys?: (keys: string[]) => void,
+): ApyxAlertConfig {
+  return parseApyxAlertConfig(raw, { allowUnknown: true, onUnknownKeys });
 }
 
 export function countActiveApyxAlertRules(config: ApyxAlertConfig): number {
@@ -443,8 +483,9 @@ interface LastCrRoundMeta {
 }
 
 interface VaultRatePeakMeta {
-  peak: number;
+  peak: number | null;
   observedAt: number;
+  resetAt?: number | null;
 }
 
 interface ApxSupplyBaselineMeta {
@@ -495,10 +536,16 @@ function parseLastCrRoundMeta(raw: string | null): LastCrRoundMeta | null {
 function parseVaultRatePeakMeta(raw: string | null): VaultRatePeakMeta | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { peak?: unknown; observedAt?: unknown };
-    if (typeof parsed.peak !== 'number' || !Number.isFinite(parsed.peak) || parsed.peak <= 0) return null;
+    const parsed = JSON.parse(raw) as { peak?: unknown; observedAt?: unknown; resetAt?: unknown };
     const observedAt = typeof parsed.observedAt === 'number' && Number.isFinite(parsed.observedAt) ? parsed.observedAt : 0;
-    return { peak: parsed.peak, observedAt };
+    const resetAt = typeof parsed.resetAt === 'number' && Number.isFinite(parsed.resetAt) && parsed.resetAt > 0
+      ? parsed.resetAt
+      : null;
+    if (parsed.peak === null) {
+      return resetAt !== null ? { peak: null, observedAt, resetAt } : null;
+    }
+    if (typeof parsed.peak !== 'number' || !Number.isFinite(parsed.peak) || parsed.peak <= 0) return null;
+    return resetAt !== null ? { peak: parsed.peak, observedAt, resetAt } : { peak: parsed.peak, observedAt };
   } catch {
     return null;
   }
@@ -539,6 +586,8 @@ export interface ApyxAlertEngine {
   recordSwapScanResult(result: CurveSwapScanResult, snapshot: ApyxSnapshotView, at: number, epoch?: number): void;
   recordSwapScanFailure(error: string, at: number, epoch?: number): void;
   evaluateSnapshot(snapshot: ApyxSnapshotView, at: number): void;
+  syncVaultRatePeak?(peak: number, at: number): void;
+  resetVaultRatePeak?(peak: number | null, at: number): void;
   summary(): ApyxAlertsSummary;
   view(): ApyxAlertsView;
   save(body: unknown): ApyxAlertsView;
@@ -577,6 +626,9 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   let strcProblemSince: number | null = null;
   let morphoProblemSince: number | null = null;
   let lastTestAt = 0;
+  // 推送入队失败时保留规则武装状态并做有界退避重试，避免关键告警永久丢失或刷爆内存历史
+  const ENQUEUE_RETRY_BACKOFFS_MS = [0, 15_000, 60_000, 300_000] as const;
+  const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number }>();
 
   function persistState(state: ApyxAlertRuleState): void {
     ruleStates.set(state.ruleKey, state);
@@ -640,8 +692,11 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
 
   function rearmPrefix(prefix: string, at: number): void {
     for (const [key, state] of ruleStates.entries()) {
-      if (key.startsWith(prefix) && !state.armed) {
-        persistState({ ...state, armed: true, updatedAt: at });
+      if (key.startsWith(prefix)) {
+        enqueueRetryState.delete(key);
+        if (!state.armed) {
+          persistState({ ...state, armed: true, updatedAt: at });
+        }
       }
     }
   }
@@ -651,7 +706,12 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
     let delivered: ApyxAlertDelivered = 'log_only';
     if (notify) {
       try {
-        delivered = notify(text) ? 'queued' : 'log_only';
+        if (notify(text)) {
+          delivered = 'queued';
+        } else {
+          delivered = 'failed';
+          log('apyx-alerts: 飞书入队返回 false（队列不可用或被拒），保留规则武装状态以待重试');
+        }
       } catch (error) {
         delivered = 'failed';
         log(`apyx-alerts: 飞书入队失败：${errorSummary(error)}`);
@@ -698,6 +758,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
 
     if (!prev.armed) {
       if (params.rearm) {
+        enqueueRetryState.delete(params.ruleKey);
         persistState({ ...prev, armed: true, lastValue: params.value, updatedAt: params.at });
         if (configRecord.config.notifyRecovery && params.recoveryMessage) {
           dispatch({
@@ -713,10 +774,15 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       return;
     }
 
-    if (!params.triggered) return;
+    if (!params.triggered) {
+      enqueueRetryState.delete(params.ruleKey);
+      return;
+    }
     if (prev.lastTriggeredAt !== null && params.at - prev.lastTriggeredAt < params.cooldownMs) return;
+    const retry = enqueueRetryState.get(params.ruleKey);
+    if (retry && params.at < retry.nextRetryAt) return;
 
-    dispatch({
+    const saved = dispatch({
       at: params.at,
       kind: params.kind,
       severity: params.severity,
@@ -724,6 +790,23 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       value: params.value,
       threshold: params.threshold,
     });
+    if (saved.delivered === 'failed') {
+      const attempts = (retry?.attempts ?? 0) + 1;
+      const rawBackoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+      const backoffMs = Math.min(rawBackoff, params.cooldownMs);
+      enqueueRetryState.set(params.ruleKey, { attempts, nextRetryAt: params.at + backoffMs });
+      log(`apyx-alerts: 规则 ${params.ruleKey} 推送入队失败（第 ${attempts} 次），保持武装状态不解除（下次重试延迟 ${Math.round(backoffMs / 1_000)}s）`);
+      persistState({
+        ruleKey: params.ruleKey,
+        armed: true,
+        lastTriggeredAt: prev.lastTriggeredAt,
+        lastValue: params.value,
+        meta: prev.meta,
+        updatedAt: params.at,
+      });
+      return;
+    }
+    enqueueRetryState.delete(params.ruleKey);
     persistState({
       ruleKey: params.ruleKey,
       armed: false,
@@ -756,6 +839,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   }
 
   function rearmKey(ruleKey: string, at: number): void {
+    enqueueRetryState.delete(ruleKey);
     const prev = ruleStates.get(ruleKey);
     if (prev && !prev.armed) {
       persistState({ ...prev, armed: true, updatedAt: at });
@@ -763,6 +847,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
   }
 
   function rearmAllStateRules(at: number): void {
+    enqueueRetryState.clear();
     for (const [key, state] of ruleStates.entries()) {
       if (key.startsWith('meta:')) continue;
       if (!state.armed) {
@@ -885,6 +970,33 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
 
       if (!cfg.enabled) return;
 
+      // 0. 扫描跨度超 120 块上限发生截断丢块时发出运维告警，禁止静默漏报旧区块砸盘
+      if (result.truncated) {
+        const dropped = typeof result.droppedBlocks === 'number' && result.droppedBlocks > 0
+          ? result.droppedBlocks
+          : (typeof result.requestedFromBlock === 'number' && result.requestedFromBlock < result.scannedFromBlock
+            ? result.scannedFromBlock - result.requestedFromBlock
+            : null);
+        const dropDetail = dropped !== null
+          ? `已跳过 ${dropped} 个旧区块（#${result.requestedFromBlock ?? (result.scannedFromBlock - dropped)}..#${result.scannedFromBlock - 1}）`
+          : `已截断至最近区块 #${result.scannedFromBlock}..#${result.scannedToBlock}`;
+        log(`apyx-alerts: Curve 砸盘扫描发生区块截断（${dropDetail}），期间可能遗漏链上砸盘事件`);
+        evaluateStateRule({
+          ruleKey: 'swap_scan_gap',
+          kind: 'source_stale',
+          severity: 'warning',
+          triggered: true,
+          rearm: false,
+          value: dropped,
+          threshold: 120,
+          cooldownMs: cfg.cooldownMinutes * 60_000,
+          at,
+          message: `【Apyx 监控 · 砸盘扫描跨度截断】Curve apxUSD/USDC 日志扫描跨度超过单轮 120 块上限，${dropDetail}，期间可能遗漏链上大额砸盘，请核查 RPC 可用性与轮询延迟（${formatAlertTimeBj(at)}）`,
+        });
+      } else {
+        rearmKey('swap_scan_gap', at);
+      }
+
       // 1. 单笔大额砸盘（按 txHash 持久去重；单轮超过 3 笔时尾部合并防刷屏）
       if (cfg.dumpTxApxUsd !== null && largeTxs.length > 0) {
         const ctx = buildPriceContext(snapshot);
@@ -985,13 +1097,24 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
       const snapPeak = typeof snapshot.protocol.apyVaultRatePeak === 'number' && Number.isFinite(snapshot.protocol.apyVaultRatePeak) && snapshot.protocol.apyVaultRatePeak > 0
         ? snapshot.protocol.apyVaultRatePeak
         : null;
-      if (rpcFresh && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
-        const candidatePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, snapPeak ?? 0, vaultRate);
-        if (candidatePeak > (vaultRatePeakMeta?.peak ?? 0)) {
-          persistVaultRatePeak({ peak: candidatePeak, observedAt: at }, at);
+      if (snapPeak !== null) {
+        // 优先采信 feed.ts 经异常跳变与连续确认守卫后的峰值，避免单次脏读覆盖持久化峰值基线
+        if (vaultRatePeakMeta === null || snapPeak > (vaultRatePeakMeta.peak ?? 0)) {
+          persistVaultRatePeak({
+            peak: snapPeak,
+            observedAt: at,
+            ...(vaultRatePeakMeta?.resetAt ? { resetAt: vaultRatePeakMeta.resetAt } : {}),
+          }, at);
         }
-      } else if (snapPeak !== null && snapPeak > (vaultRatePeakMeta?.peak ?? 0)) {
-        persistVaultRatePeak({ peak: snapPeak, observedAt: at }, at);
+      } else if (rpcFresh && vaultRate !== null && Number.isFinite(vaultRate) && vaultRate > 0) {
+        const candidatePeak = Math.max(vaultRatePeakMeta?.peak ?? 0, vaultRate);
+        if (candidatePeak > (vaultRatePeakMeta?.peak ?? 0)) {
+          persistVaultRatePeak({
+            peak: candidatePeak,
+            observedAt: at,
+            ...(vaultRatePeakMeta?.resetAt ? { resetAt: vaultRatePeakMeta.resetAt } : {}),
+          }, at);
+        }
       }
 
       const apxSupply = snapshot.protocol.apxTotalSupply;
@@ -1470,6 +1593,21 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           });
         }
       }
+    },
+
+    syncVaultRatePeak(peak: number, at: number): void {
+      if (!Number.isFinite(peak) || peak <= 0) return;
+      persistVaultRatePeak({
+        peak,
+        observedAt: at,
+        ...(vaultRatePeakMeta?.resetAt ? { resetAt: vaultRatePeakMeta.resetAt } : {}),
+      }, at);
+    },
+
+    resetVaultRatePeak(peak: number | null, at: number): void {
+      const normalized = peak !== null && Number.isFinite(peak) && peak > 0 ? peak : null;
+      persistVaultRatePeak({ peak: normalized, observedAt: at, resetAt: at }, at);
+      rearmKey('apy_vault_rate_drawdown', at);
     },
 
     summary(): ApyxAlertsSummary {

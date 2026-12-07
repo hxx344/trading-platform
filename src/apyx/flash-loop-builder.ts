@@ -16,6 +16,11 @@ import {
   validBuilderUrl,
   type FlashLoopSubmitMode,
 } from './flash-loop-types.ts';
+import {
+  FailoverBroadcastError,
+  type FailoverEthMainnetRpc,
+  type RpcBroadcastAttempt,
+} from './wallet.ts';
 
 export const DEFAULT_BUILDER_TIMEOUT_MS = 4_000;
 const MAX_BUILDER_RESPONSE_BYTES = 256 * 1024;
@@ -76,9 +81,13 @@ export interface BuilderEndpointResult {
   error: string | null;
 }
 
+export type SubmitFlashLoopTxOutcome = 'accepted' | 'rejected' | 'unknown';
+
 export interface SubmitFlashLoopTxParams {
   rawTx: Hex;
   txHash: Hex;
+  /** 可选交易 nonce（透传至返回结果，便于调用方在结果不确定时按原哈希与 nonce 做链上权威对账，L213）。 */
+  nonce?: number;
   targetBlockNumber: number;
   submitMode: FlashLoopSubmitMode;
   builderEndpoints?: readonly string[];
@@ -95,8 +104,11 @@ export interface SubmitFlashLoopTxParams {
 
 export interface SubmitFlashLoopTxResult {
   ok: boolean;
+  /** 综合投递结论：accepted（至少 1 通道确认受理）/ rejected（未发出或全部已尝试通道均明确拒收且零不确定）/ unknown（任一通道超时/断连/错号/5xx 等不确定结果，须保留 inflight 走链上回执与 nonce 对账）。 */
+  outcome: SubmitFlashLoopTxOutcome;
   submitMode: FlashLoopSubmitMode;
   txHash: Hex;
+  nonce: number | null;
   targetBlockNumber: number;
   acceptedCount: number;
   attemptedCount: number;
@@ -104,7 +116,7 @@ export interface SubmitFlashLoopTxResult {
   notSent: boolean;
   /** 任一通道出现超时/断连/408/429/5xx/-32603/already known/未知错误等不确定结果时为 true，调用方须保留 inflight 走链上权威对账。 */
   hasUnknownOutcome: boolean;
-  /** 未发出任何请求（notSent）或全部已发通道均命中确定性未入池拒绝白名单时为 true，可安全回退 rejected。 */
+  /** 未发出任何请求（notSent）或全部已发通道均命中确定性未入池拒绝白名单且零不确定时为 true，可安全回退 rejected。 */
   allDeterministicRejected: boolean;
   results: BuilderEndpointResult[];
   error: string | null;
@@ -137,11 +149,40 @@ function summarizeSubmitFlags(results: readonly BuilderEndpointResult[]): {
   acceptedCount: number;
   hasUnknownOutcome: boolean;
   allDeterministicRejected: boolean;
+  outcome: SubmitFlashLoopTxOutcome;
 } {
-  const acceptedCount = results.filter(r => r.accepted).length;
+  const acceptedCount = results.filter(r => r.accepted && r.disposition === 'accepted').length;
   const hasUnknownOutcome = results.some(r => r.disposition === 'unknown');
-  const allDeterministicRejected = results.length > 0 && results.every(r => r.disposition === 'rejected');
-  return { acceptedCount, hasUnknownOutcome, allDeterministicRejected };
+  const allDeterministicRejected = results.length > 0 && !hasUnknownOutcome && results.every(r => r.disposition === 'rejected');
+  const outcome: SubmitFlashLoopTxOutcome = acceptedCount > 0
+    ? 'accepted'
+    : allDeterministicRejected
+      ? 'rejected'
+      : 'unknown';
+  return { acceptedCount, hasUnknownOutcome, allDeterministicRejected, outcome };
+}
+
+function mapRpcAttemptsToBuilderResults(
+  attempts: readonly RpcBroadcastAttempt[],
+  targetBlockNumber: number,
+  normalizedHash: Hex,
+): BuilderEndpointResult[] {
+  return attempts.map(a => {
+    const disposition: BuilderSubmissionDisposition = a.disposition === 'sent' ? 'accepted' : a.disposition;
+    const accepted = disposition === 'accepted';
+    return {
+      endpointLabel: a.endpointLabel,
+      method: 'eth_sendRawTransaction',
+      targetBlockNumber,
+      accepted,
+      disposition,
+      httpStatus: accepted || disposition === 'rejected' ? 200 : null,
+      bundleHash: null,
+      txHash: accepted ? normalizedHash : null,
+      latencyMs: a.latencyMs,
+      error: a.error,
+    };
+  });
 }
 
 function extractBundleHash(result: unknown): string | null {
@@ -387,10 +428,16 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
   const timeoutMs = params.timeoutMs ?? DEFAULT_BUILDER_TIMEOUT_MS;
   const blockSpan = params.blockSpan ?? 1;
 
+  const normalizedNonce = typeof params.nonce === 'number' && Number.isSafeInteger(params.nonce) && params.nonce >= 0
+    ? params.nonce
+    : null;
+
   const emptyFailure = (txHash: Hex, error: string): SubmitFlashLoopTxResult => ({
     ok: false,
+    outcome: 'rejected',
     submitMode: params.submitMode,
     txHash,
+    nonce: normalizedNonce,
     targetBlockNumber: params.targetBlockNumber,
     acceptedCount: 0,
     attemptedCount: 0,
@@ -420,6 +467,58 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
       return emptyFailure(normalizedHash, 'public_rpc 模式缺少 fallbackRpc');
     }
     const startedAt = now();
+    const failoverRpc = params.fallbackRpc as Partial<FailoverEthMainnetRpc>;
+    if (typeof failoverRpc.broadcastRawTransaction === 'function') {
+      try {
+        const br = await failoverRpc.broadcastRawTransaction(params.rawTx, normalizedHash, timeoutMs);
+        const results = mapRpcAttemptsToBuilderResults(br.attempts, params.targetBlockNumber, normalizedHash);
+        const flags = summarizeSubmitFlags(results);
+        return {
+          ok: flags.acceptedCount > 0,
+          outcome: results.length === 0 ? 'unknown' : flags.outcome,
+          submitMode: 'public_rpc',
+          txHash: normalizedHash,
+          nonce: normalizedNonce,
+          targetBlockNumber: params.targetBlockNumber,
+          acceptedCount: flags.acceptedCount,
+          attemptedCount: results.length,
+          notSent: false,
+          hasUnknownOutcome: results.length === 0 ? true : flags.hasUnknownOutcome,
+          allDeterministicRejected: results.length > 0 && flags.allDeterministicRejected,
+          results,
+          error: flags.acceptedCount > 0 ? null : (br.error ?? 'public_rpc 多节点广播未获确认'),
+        };
+      } catch (error) {
+        const msg = sanitizeFlashLoopError(error);
+        const entry: BuilderEndpointResult = {
+          endpointLabel: 'public-rpc',
+          method: 'eth_sendRawTransaction',
+          targetBlockNumber: params.targetBlockNumber,
+          accepted: false,
+          disposition: 'unknown',
+          httpStatus: null,
+          bundleHash: null,
+          txHash: null,
+          latencyMs: Math.max(0, now() - startedAt),
+          error: msg,
+        };
+        return {
+          ok: false,
+          outcome: 'unknown',
+          submitMode: 'public_rpc',
+          txHash: normalizedHash,
+          nonce: normalizedNonce,
+          targetBlockNumber: params.targetBlockNumber,
+          acceptedCount: 0,
+          attemptedCount: 1,
+          notSent: false,
+          hasUnknownOutcome: true,
+          allDeterministicRejected: false,
+          results: [entry],
+          error: msg,
+        };
+      }
+    }
     try {
       const rpcResult = await params.fallbackRpc.request('eth_sendRawTransaction', [params.rawTx], timeoutMs);
       const echoedHash = typeof rpcResult === 'string' && HASH_RE.test(rpcResult.trim())
@@ -444,8 +543,10 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
         };
         return {
           ok: false,
+          outcome: 'unknown',
           submitMode: 'public_rpc',
           txHash: normalizedHash,
+          nonce: normalizedNonce,
           targetBlockNumber: params.targetBlockNumber,
           acceptedCount: 0,
           attemptedCount: 1,
@@ -470,8 +571,10 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
       };
       return {
         ok: true,
+        outcome: 'accepted',
         submitMode: 'public_rpc',
         txHash: normalizedHash,
+        nonce: normalizedNonce,
         targetBlockNumber: params.targetBlockNumber,
         acceptedCount: 1,
         attemptedCount: 1,
@@ -482,6 +585,25 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
         error: null,
       };
     } catch (error) {
+      if (error instanceof FailoverBroadcastError) {
+        const results = mapRpcAttemptsToBuilderResults(error.attempts, params.targetBlockNumber, normalizedHash);
+        const flags = summarizeSubmitFlags(results);
+        return {
+          ok: false,
+          outcome: results.length === 0 ? 'unknown' : flags.outcome,
+          submitMode: 'public_rpc',
+          txHash: normalizedHash,
+          nonce: normalizedNonce,
+          targetBlockNumber: params.targetBlockNumber,
+          acceptedCount: flags.acceptedCount,
+          attemptedCount: results.length,
+          notSent: false,
+          hasUnknownOutcome: results.length === 0 ? true : flags.hasUnknownOutcome,
+          allDeterministicRejected: results.length > 0 && flags.allDeterministicRejected,
+          results,
+          error: sanitizeFlashLoopError(error),
+        };
+      }
       const msg = sanitizeFlashLoopError(error);
       const deterministicReject = error instanceof RpcError && isDeterministicJsonRpcReject(error.code, error.message);
       const entry: BuilderEndpointResult = {
@@ -499,8 +621,10 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
       const flags = summarizeSubmitFlags([entry]);
       return {
         ok: false,
+        outcome: flags.outcome,
         submitMode: 'public_rpc',
         txHash: normalizedHash,
+        nonce: normalizedNonce,
         targetBlockNumber: params.targetBlockNumber,
         acceptedCount: flags.acceptedCount,
         attemptedCount: 1,
@@ -573,8 +697,10 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
     const flags = summarizeSubmitFlags(results);
     return {
       ok: flags.acceptedCount > 0,
+      outcome: flags.outcome,
       submitMode: 'bundle',
       txHash: normalizedHash,
+      nonce: normalizedNonce,
       targetBlockNumber: params.targetBlockNumber,
       acceptedCount: flags.acceptedCount,
       attemptedCount: results.length,
@@ -616,8 +742,10 @@ export async function submitFlashLoopTransaction(params: SubmitFlashLoopTxParams
   const flags = summarizeSubmitFlags(results);
   return {
     ok: flags.acceptedCount > 0,
+    outcome: flags.outcome,
     submitMode: 'private_tx',
     txHash: normalizedHash,
+    nonce: normalizedNonce,
     targetBlockNumber: params.targetBlockNumber,
     acceptedCount: flags.acceptedCount,
     attemptedCount: results.length,

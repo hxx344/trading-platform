@@ -26,8 +26,14 @@ export interface ApyxProtocolMetrics {
   cappedCr: number | null;
   cappedCrRoundId: string | null;
   cappedCrUpdatedAt: number | null;
-  /** 预言机是否已超 2 小时未更新（通常对应美股休市或周末）。 */
+  /** 预言机是否已超 2 小时未更新（仅在主网 RPC 新鲜健康时才为 true；RPC 断线或快照陈旧时恒为 false，防休市误判）。 */
   cappedCrOffHours: boolean;
+  /** 本次 Capped CR 读数对应的主网 RPC 采样是否健康且未过期（true 时 cappedCrOffHours 才代表真实链上休市）。 */
+  cappedCrSampleFresh?: boolean;
+  /** 最近一次成功读取 Capped CR 的主网 RPC 采样时间戳（毫秒；RPC 失败时不推进）。 */
+  cappedCrSampleAt?: number | null;
+  /** Capped CR 明确四态分类：active（盘中活跃）/ off_hours（RPC 健康且链上 CR >2h 未更）/ stale_feed（RPC 断线或过期）/ unknown（尚无读数）。 */
+  cappedCrState?: 'active' | 'off_hours' | 'stale_feed' | 'unknown';
   /** Chainlink STRC/USD 喂价（0xf4d2...8d23）。 */
   strcOracleUsd: number | null;
   strcOracleUpdatedAt: number | null;

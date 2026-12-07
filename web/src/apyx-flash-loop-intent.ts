@@ -8,14 +8,25 @@ import type { FlashLoopOwnerCalldataReply, SerializedFlashLoopGuardConfig } from
 import { normalizedApyxAddress, sameApyxAddress } from './apyx-address.ts';
 import {
   CURVE_ROUTER_NG_ADDRESS,
+  evaluateOwnerDeLoopOracleFloor,
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
   isZeroEthAddress,
   MORPHO_APY_USDC_LLTV_18,
+  OWNER_DELOOP_CRITICAL_FLOOR_RATIO_BPS,
+  OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS,
   resolveKnownEscapeRouterLabel,
   shortHex,
   type FlashLoopVaultIntent,
+  type OwnerDeLoopOracleReference,
 } from './apyx-flash-loop-form.ts';
+
+export {
+  evaluateOwnerDeLoopOracleFloor,
+  OWNER_DELOOP_CRITICAL_FLOOR_RATIO_BPS,
+  OWNER_DELOOP_SAFE_FLOOR_RATIO_BPS,
+  type OwnerDeLoopOracleReference,
+};
 import {
   hasPinnedPoolSwapAdapter,
   isFlashLoopRecoveryIntent,
@@ -133,6 +144,26 @@ const POOL_SWAP_ADAPTER_IFACE = new Interface([
   'function swapSplit(address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, (uint256 amountIn, (uint8 kind, address pool, address tokenIn, address tokenOut, int128 i, int128 j, uint256 minOut)[] steps)[] branches)',
 ]);
 
+/**
+ * 以太坊主网 Apyx 循环贷已知中间流动性池 / ERC-4626 合约白名单（P1 #7）：
+ * - Curve Router NG、PoolSwapAdapter 与 ParaSwap CurveV2 显式暴露中间池时必须命中此白名单；
+ * - 任何未知中间池或未解码的不透明执行器一律拒签或明确标注「未证明」，严禁误报「分账/费率=0」。
+ */
+export const OWNER_DELOOP_KNOWN_POOL_LABELS: Readonly<Record<string, string>> = {
+  [APYX_CONTRACTS.curveApyApx.toLowerCase()]: 'Curve apyUSD/apxUSD',
+  [APYX_CONTRACTS.curveApxUsdc.toLowerCase()]: 'Curve apxUSD/USDC',
+  [APYX_CONTRACTS.apyUsd.toLowerCase()]: 'apyUSD(ERC-4626)',
+};
+
+export const OWNER_DELOOP_KNOWN_POOLS: ReadonlySet<string> = new Set(
+  Object.keys(OWNER_DELOOP_KNOWN_POOL_LABELS),
+);
+
+export function resolveKnownOwnerDeLoopPoolLabel(pool: string | null | undefined): string | null {
+  if (!pool) return null;
+  return OWNER_DELOOP_KNOWN_POOL_LABELS[pool.trim().toLowerCase()] ?? null;
+}
+
 export type OwnerDeLoopRouterKind = 'paraswap_v62' | 'pendle_v4' | 'curve_ng' | 'pool_adapter';
 
 export interface DecodedOwnerDeLoopRoute {
@@ -142,7 +173,20 @@ export interface DecodedOwnerDeLoopRoute {
   selector: string;
   method: string;
   beneficiary: string;
-  partnerFeeRaw: '0';
+  /** 仅当路由器 ABI 显式含顶层分账/费率参数（ParaSwap partnerAndFee）且核验为 0 时为 '0'；其余为 null。 */
+  partnerFeeRaw: '0' | null;
+  /** 是否从解码 calldata 证明了全部中间跳命中主网白名单池且无外部分账/不透明执行器载荷。 */
+  zeroFeeSplitProven: boolean;
+  /** 全部中间池/跳是否已完整解码并全部命中 OWNER_DELOOP_KNOWN_POOLS 白名单。 */
+  intermediateHopsVerified: boolean;
+  /** 在 calldata 中解码出的中间池 / 中间合约地址（小写去重）。 */
+  intermediatePools: string[];
+  /** 解码出但不在主网池白名单内的中间池 / 执行器 / 合约地址（小写去重）。 */
+  unknownPools: string[];
+  /** 本次本地解码实际已证明的安全属性。 */
+  provenChecks: string[];
+  /** 本次本地解码无法证明的风险盲区（为空表示全部中间跳已白名单核实）。 */
+  unprovenAspects: string[];
   tokenIn: string | null;
   tokenOut: string | null;
   routerMinOutRaw: string | null;
@@ -182,20 +226,80 @@ function verifyTokenMatch(
   return null;
 }
 
+function verifyTokenPair(
+  tokenIn: string | null,
+  expectedCollateral: string | null | undefined,
+  inLabel: string,
+  tokenOut: string | null,
+  expectedLoan: string | null | undefined,
+  outLabel: string,
+): {
+  error: string | null;
+  inVerified: boolean;
+  outVerified: boolean;
+  bothVerified: boolean;
+  provenTokenLabels: string[];
+  summaryTokenTag: string | null;
+  unprovenTokenNote: string | null;
+} {
+  const inErr = verifyTokenMatch(tokenIn, expectedCollateral, inLabel);
+  if (inErr) {
+    return { error: inErr, inVerified: false, outVerified: false, bothVerified: false, provenTokenLabels: [], summaryTokenTag: null, unprovenTokenNote: null };
+  }
+  const outErr = verifyTokenMatch(tokenOut, expectedLoan, outLabel);
+  if (outErr) {
+    return { error: outErr, inVerified: false, outVerified: false, bothVerified: false, provenTokenLabels: [], summaryTokenTag: null, unprovenTokenNote: null };
+  }
+  const inVerified = Boolean(tokenIn && !isZeroEthAddress(tokenIn) && expectedCollateral && expectedCollateral.trim().length > 0);
+  const outVerified = Boolean(tokenOut && !isZeroEthAddress(tokenOut) && expectedLoan && expectedLoan.trim().length > 0);
+  const bothVerified = inVerified && outVerified;
+  if (bothVerified) {
+    return {
+      error: null,
+      inVerified: true,
+      outVerified: true,
+      bothVerified: true,
+      provenTokenLabels: ['起止代币一致'],
+      summaryTokenTag: '起止代币',
+      unprovenTokenNote: null,
+    };
+  }
+  const provenTokenLabels: string[] = [];
+  if (inVerified) provenTokenLabels.push('输入代币一致');
+  if (outVerified) provenTokenLabels.push('输出代币一致');
+  const summaryTokenTag = inVerified ? '输入代币' : outVerified ? '输出代币' : null;
+  const missingParts = [
+    ...(!inVerified ? ['输入代币'] : []),
+    ...(!outVerified ? ['输出代币'] : []),
+  ];
+  return {
+    error: null,
+    inVerified,
+    outVerified,
+    bothVerified: false,
+    provenTokenLabels,
+    summaryTokenTag,
+    unprovenTokenNote: `未传入完整市场参考代币，未核对${missingParts.join('与')}`,
+  };
+}
+
 function formatAdapterStepLabel(step: { kind: bigint | number; pool: string }): string {
   const k = Number(step.kind);
   const tag = k === 1 ? 'Curve(int128)' : k === 2 ? 'Curve(uint256)' : k === 3 ? 'ERC4626.deposit' : k === 4 ? 'ERC4626.redeem' : `kind=${k}`;
-  return `${tag}@${shortHex(String(step.pool).toLowerCase(), 6, 4)}`;
+  const poolLower = String(step.pool).toLowerCase();
+  const known = resolveKnownOwnerDeLoopPoolLabel(poolLower);
+  return `${tag}@${known ? `${known}(${shortHex(poolLower, 6, 4)})` : shortHex(poolLower, 6, 4)}`;
 }
 
 function validateAdapterSteps(
   steps: readonly { kind: bigint | number; pool: string; tokenIn: string; tokenOut: string; i: bigint | number; j: bigint | number; minOut: bigint }[],
   expectedIn: string,
   expectedOut: string,
-): { ok: true; detail: string } | { ok: false; error: string } {
+): { ok: true; detail: string; pools: string[] } | { ok: false; error: string } {
   if (steps.length < 1 || steps.length > 4) {
     return { ok: false, error: `PoolSwapAdapter steps 跳数（${steps.length}）超出合约允许范围 1..4` };
   }
+  const pools: string[] = [];
   for (let idx = 0; idx < steps.length; idx++) {
     const s = steps[idx]!;
     const kind = Number(s.kind);
@@ -207,6 +311,12 @@ function validateAdapterSteps(
     const sOut = String(s.tokenOut).toLowerCase();
     if (isZeroEthAddress(pool) || isZeroEthAddress(sIn) || isZeroEthAddress(sOut)) {
       return { ok: false, error: `PoolSwapAdapter 第 ${idx + 1} 跳包含零地址` };
+    }
+    if (!OWNER_DELOOP_KNOWN_POOLS.has(pool)) {
+      return {
+        ok: false,
+        error: `PoolSwapAdapter 第 ${idx + 1} 跳中间池 ${pool} 不在主网白名单池清单内（仅允许 Curve apyUSD/apxUSD、Curve apxUSD/USDC、apyUSD ERC-4626），禁止盲签`,
+      };
     }
     if (sIn === sOut) {
       return { ok: false, error: `PoolSwapAdapter 第 ${idx + 1} 跳 tokenIn 与 tokenOut 不能相同` };
@@ -235,8 +345,9 @@ function validateAdapterSteps(
     if (idx === steps.length - 1 && sOut !== expectedOut) {
       return { ok: false, error: 'PoolSwapAdapter 末跳 tokenOut 与顶层 tokenOut 不一致' };
     }
+    pools.push(pool);
   }
-  return { ok: true, detail: steps.map(formatAdapterStepLabel).join(' → ') };
+  return { ok: true, detail: steps.map(formatAdapterStepLabel).join(' → '), pools };
 }
 
 /**
@@ -308,23 +419,77 @@ export function inspectOwnerDeLoopRouterData(
           error: `高危拦截：ParaSwap 收款人 beneficiary（${beneficiary}）不等于本机固定金库地址（${vaultAddr}），疑似诱导盗币！`,
         };
       }
-      const inErr = verifyTokenMatch(tokenIn, input.collateralToken, 'srcToken');
-      if (inErr) return { ok: false, error: `高危拦截：${inErr}` };
-      const outErr = verifyTokenMatch(tokenOut, input.loanToken, 'destToken');
-      if (outErr) return { ok: false, error: `高危拦截：${outErr}` };
+      const tokenCheck = verifyTokenPair(tokenIn, input.collateralToken, 'srcToken', tokenOut, input.loanToken, 'destToken');
+      if (tokenCheck.error) return { ok: false, error: `高危拦截：${tokenCheck.error}` };
 
-      const hopDetail = parsed.name === 'swapExactAmountIn'
-        ? `executor=${shortHex(String(parsed.args.executor).toLowerCase(), 6, 4)}`
-        : parsed.name === 'swapExactAmountInOnCurveV2'
-          ? `pool=${shortHex(String((parsed.args.curveV2Data as { poolAddress: string }).poolAddress).toLowerCase(), 6, 4)}`
-          : null;
-      const summary = [
-        `ParaSwap V6.2 · ${parsed.name}`,
+      let intermediatePools: string[] = [];
+      let unknownPools: string[] = [];
+      let intermediateHopsVerified = false;
+      let zeroFeeSplitProven = false;
+      const provenChecks = [
         `收款人=金库(${shortHex(beneficiary, 6, 4)})`,
-        '分账/费率=0',
-        ...(hopDetail ? [hopDetail] : []),
-        `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
-      ].join(' · ');
+        ...tokenCheck.provenTokenLabels,
+        '顶层 partnerAndFee=0',
+        '无 permit',
+      ];
+      let unprovenAspects: string[] = tokenCheck.unprovenTokenNote ? [tokenCheck.unprovenTokenNote] : [];
+      let hopDetail: string | null = null;
+
+      if (parsed.name === 'swapExactAmountInOnCurveV2') {
+        const poolAddr = String((parsed.args.curveV2Data as { poolAddress: string }).poolAddress).toLowerCase();
+        const poolLabel = resolveKnownOwnerDeLoopPoolLabel(poolAddr);
+        if (!poolLabel) {
+          return {
+            ok: false,
+            error: `高危拦截：ParaSwap CurveV2 目标池 ${poolAddr} 不在主网白名单池清单内（仅允许 Curve apyUSD/apxUSD、Curve apxUSD/USDC、apyUSD ERC-4626），禁止盲签`,
+          };
+        }
+        intermediatePools = [poolAddr];
+        intermediateHopsVerified = true;
+        zeroFeeSplitProven = true;
+        provenChecks.push(`单跳白名单池=${poolLabel}`);
+        hopDetail = `pool=${poolLabel}(${shortHex(poolAddr, 6, 4)})`;
+      } else if (parsed.name === 'swapExactAmountIn') {
+        const executor = String(parsed.args.executor).toLowerCase();
+        intermediatePools = [executor];
+        unknownPools = OWNER_DELOOP_KNOWN_POOLS.has(executor) ? [] : [executor];
+        hopDetail = `未知执行器 executor=${shortHex(executor, 6, 4)}（executorData 不透明）`;
+        unprovenAspects = [
+          ...unprovenAspects,
+          `未证明中间跳与目标池白名单（executor=${shortHex(executor, 6, 4)}，executorData 不透明）`,
+          '未证明执行器内部无隐藏费率/滑点截留，仅靠链上 minLoanOut 兜底',
+        ];
+      } else if (parsed.name === 'swapExactAmountInOnCurveV1') {
+        unprovenAspects = [
+          ...unprovenAspects,
+          '未解码 CurveV1 打包池地址与中间跳，无法证明目标池白名单与零内部费率，仅靠链上 minLoanOut 兜底',
+        ];
+      } else {
+        unprovenAspects = [
+          ...unprovenAspects,
+          '未核验 Uniswap V3 中间池白名单与池费率，仅靠链上 minLoanOut 兜底',
+        ];
+      }
+
+      const psProvenSummary = [
+        `收款人=金库(${shortHex(beneficiary, 6, 4)})`,
+        ...(tokenCheck.summaryTokenTag ? [tokenCheck.summaryTokenTag] : []),
+        ...(zeroFeeSplitProven && intermediateHopsVerified ? ['白名单池', '顶层 partnerAndFee=0（仅池原生费率）'] : ['顶层 partnerAndFee=0']),
+      ].join('、');
+      const summary = zeroFeeSplitProven && intermediateHopsVerified
+        ? [
+          `ParaSwap V6.2 · ${parsed.name}`,
+          `已证：${psProvenSummary}`,
+          ...(tokenCheck.unprovenTokenNote ? [`未证：${tokenCheck.unprovenTokenNote}`] : []),
+          ...(hopDetail ? [hopDetail] : []),
+          `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
+        ].join(' · ')
+        : [
+          `ParaSwap V6.2 · ${parsed.name}`,
+          `已证：${psProvenSummary}`,
+          `未证：中间跳与内部费率${hopDetail ? `（${hopDetail}）` : '（中间池未核验）'}`,
+          `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
+        ].join(' · ');
       return {
         ok: true,
         decoded: {
@@ -335,6 +500,12 @@ export function inspectOwnerDeLoopRouterData(
           method: parsed.name,
           beneficiary,
           partnerFeeRaw: '0',
+          zeroFeeSplitProven,
+          intermediateHopsVerified,
+          intermediatePools,
+          unknownPools,
+          provenChecks,
+          unprovenAspects,
           tokenIn,
           tokenOut,
           routerMinOutRaw,
@@ -429,27 +600,74 @@ export function inspectOwnerDeLoopRouterData(
         if (parsed.args.input) {
           const inp = parsed.args.input as {
             tokenIn: string;
+            netTokenIn: bigint;
             pendleSwap: string;
             swapData: { swapType: bigint; extRouter: string; extCalldata: string };
           };
+          if (BigInt(inp.netTokenIn) <= 0n) {
+            return { ok: false, error: `高危拦截：Pendle V4 ${parsed.name} 的 input.netTokenIn 须严格大于 0` };
+          }
           const inSwapErr = verifyPendleSwapData(inp.pendleSwap, inp.swapData, 'input', false);
           if (inSwapErr) return { ok: false, error: inSwapErr };
           tokenIn = String(inp.tokenIn).toLowerCase();
         }
         const syRaw = parsed.args.SY ? String(parsed.args.SY).toLowerCase() : null;
+        if (parsed.name === 'redeemSyToToken') {
+          if (!syRaw || isZeroEthAddress(syRaw)) {
+            return { ok: false, error: '高危拦截：Pendle V4 redeemSyToToken 的 SY 地址为零地址' };
+          }
+          if (BigInt(parsed.args.netSyIn) <= 0n) {
+            return { ok: false, error: '高危拦截：Pendle V4 redeemSyToToken 的 netSyIn 须严格大于 0' };
+          }
+          tokenIn = syRaw;
+        } else if (parsed.name === 'swapTokenToTokenViaSy' && (!syRaw || isZeroEthAddress(syRaw))) {
+          return { ok: false, error: '高危拦截：Pendle V4 swapTokenToTokenViaSy 的 SY 地址为零地址' };
+        }
         const syPart = syRaw && !isZeroEthAddress(syRaw) ? ` · SY=${shortHex(syRaw, 6, 4)}` : '';
         hopDetail = `pendleSwap=${shortHex(String(output.pendleSwap).toLowerCase(), 6, 4)}${syPart} · swapType=0(零外部聚合器)`;
       }
 
-      const inErr = verifyTokenMatch(tokenIn, input.collateralToken, 'tokenIn');
-      if (inErr) return { ok: false, error: `高危拦截：${inErr}` };
-      const outErr = verifyTokenMatch(tokenOut, input.loanToken, 'tokenOut');
-      if (outErr) return { ok: false, error: `高危拦截：${outErr}` };
+      const tokenCheck = verifyTokenPair(
+        tokenIn,
+        input.collateralToken,
+        parsed.name === 'redeemSyToToken' ? 'SY(tokenIn)' : 'tokenIn',
+        tokenOut,
+        input.loanToken,
+        'tokenOut',
+      );
+      if (tokenCheck.error) return { ok: false, error: `高危拦截：${tokenCheck.error}` };
 
+      const syRaw = parsed.args.SY ? String(parsed.args.SY).toLowerCase() : null;
+      const pendleIntermediatePools: string[] = [];
+      const pendleUnknownPools: string[] = [];
+      if (syRaw && !isZeroEthAddress(syRaw)) {
+        pendleIntermediatePools.push(syRaw);
+        if (!OWNER_DELOOP_KNOWN_POOLS.has(syRaw)) {
+          pendleUnknownPools.push(syRaw);
+        }
+      }
+      const provenChecks = [
+        `收款人=金库(${shortHex(beneficiary, 6, 4)})`,
+        ...tokenCheck.provenTokenLabels,
+        '官方 pendleSwap 白名单',
+        'swapType=0(无外部聚合器载荷)',
+      ];
+      const unprovenAspects = [
+        ...(tokenCheck.unprovenTokenNote ? [tokenCheck.unprovenTokenNote] : []),
+        pendleUnknownPools.length > 0
+          ? `未证明 Pendle 内部路由跳/协议费率，且 SY=${shortHex(pendleUnknownPools[0]!, 6, 4)} 不在本地池白名单内，仅靠链上 minLoanOut 兜底`
+          : '未证明 Pendle 内部路由跳与协议内部费率，仅靠链上 minLoanOut 兜底',
+      ];
+      const pdProvenSummary = [
+        `收款人=金库(${shortHex(beneficiary, 6, 4)})`,
+        ...(tokenCheck.summaryTokenTag ? [tokenCheck.summaryTokenTag] : []),
+        '官方 pendleSwap',
+        'swapType=0',
+      ].join('、');
       const summary = [
         `Pendle V4 · ${parsed.name}`,
-        `收款人=金库(${shortHex(beneficiary, 6, 4)})`,
-        '分账/费率=0',
+        `已证：${pdProvenSummary}`,
+        '未证：内部路由跳与协议费率',
         ...(hopDetail ? [hopDetail] : []),
         `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
       ].join(' · ');
@@ -462,7 +680,13 @@ export function inspectOwnerDeLoopRouterData(
           selector: selectorHex,
           method: parsed.name,
           beneficiary,
-          partnerFeeRaw: '0',
+          partnerFeeRaw: null,
+          zeroFeeSplitProven: false,
+          intermediateHopsVerified: false,
+          intermediatePools: pendleIntermediatePools,
+          unknownPools: pendleUnknownPools,
+          provenChecks,
+          unprovenAspects,
           tokenIn,
           tokenOut,
           routerMinOutRaw,
@@ -494,7 +718,8 @@ export function inspectOwnerDeLoopRouterData(
       }
       let hops = 0;
       let lastToken = route[0]!;
-      const pools: string[] = [];
+      const poolLabels: string[] = [];
+      const intermediatePoolSet = new Set<string>();
       let ended = false;
       for (let k = 0; k < 5; k++) {
         const pool = route[2 * k + 1]!;
@@ -506,26 +731,62 @@ export function inspectOwnerDeLoopRouterData(
         if (ended || isZeroEthAddress(pool) || isZeroEthAddress(nextToken)) {
           return { ok: false, error: `高危拦截：Curve Router NG _route 第 ${k + 1} 跳格式不连续或存在空洞` };
         }
+        const knownPoolLabel = resolveKnownOwnerDeLoopPoolLabel(pool);
+        if (!knownPoolLabel) {
+          return {
+            ok: false,
+            error: `高危拦截：Curve Router NG 第 ${k + 1} 跳中间池 ${pool} 不在主网白名单池清单内（仅允许 Curve apyUSD/apxUSD、Curve apxUSD/USDC、apyUSD ERC-4626），禁止盲签`,
+          };
+        }
         hops += 1;
-        pools.push(shortHex(pool, 6, 4));
+        intermediatePoolSet.add(pool);
+        poolLabels.push(`${knownPoolLabel}(${shortHex(pool, 6, 4)})`);
         lastToken = nextToken;
       }
       if (hops === 0) {
         return { ok: false, error: '高危拦截：Curve Router NG _route 至少须包含 1 跳池路径' };
       }
+      if (parsed.args.length >= 5 && Array.isArray(parsed.args._pools)) {
+        const basePools = (parsed.args._pools as readonly string[]).map(a => String(a).toLowerCase());
+        for (let k = 0; k < basePools.length; k++) {
+          const bp = basePools[k]!;
+          if (isZeroEthAddress(bp)) continue;
+          if (k >= hops) {
+            return { ok: false, error: `高危拦截：Curve Router NG _pools[${k}] 在路由结束后携带非零地址 ${bp}` };
+          }
+          if (!OWNER_DELOOP_KNOWN_POOLS.has(bp)) {
+            return {
+              ok: false,
+              error: `高危拦截：Curve Router NG _pools[${k}] 基础池 ${bp} 不在主网白名单池清单内，禁止盲签`,
+            };
+          }
+          intermediatePoolSet.add(bp);
+        }
+      }
       const tokenIn = route[0]!;
       const tokenOut = lastToken;
-      const inErr = verifyTokenMatch(tokenIn, input.collateralToken, '_route[0]');
-      if (inErr) return { ok: false, error: `高危拦截：${inErr}` };
-      const outErr = verifyTokenMatch(tokenOut, input.loanToken, '_route 输出代币');
-      if (outErr) return { ok: false, error: `高危拦截：${outErr}` };
+      const tokenCheck = verifyTokenPair(tokenIn, input.collateralToken, '_route[0]', tokenOut, input.loanToken, '_route 输出代币');
+      if (tokenCheck.error) return { ok: false, error: `高危拦截：${tokenCheck.error}` };
 
       const routerMinOutRaw = BigInt(parsed.args._expected).toString();
-      const hopDetail = `${hops} 跳 (${pools.join(' → ')})`;
+      const hopDetail = `${hops} 跳白名单池 (${poolLabels.join(' → ')})`;
+      const provenChecks = [
+        `收款人=金库(${shortHex(receiverArg, 6, 4)})`,
+        ...tokenCheck.provenTokenLabels,
+        '全部中间池命中主网白名单',
+        '无路由器分账（仅池原生费率）',
+      ];
+      const unprovenAspects = tokenCheck.unprovenTokenNote ? [tokenCheck.unprovenTokenNote] : [];
+      const curveProvenSummary = [
+        `收款人=金库(${shortHex(receiverArg, 6, 4)})`,
+        ...(tokenCheck.summaryTokenTag ? [tokenCheck.summaryTokenTag] : []),
+        '全跳白名单池',
+        '无路由器分账（仅池原生费率）',
+      ].join('、');
       const summary = [
         `Curve Router NG · exchange(${parsed.args.length}参)`,
-        `收款人=金库(${shortHex(receiverArg, 6, 4)})`,
-        '分账/费率=0',
+        `已证：${curveProvenSummary}`,
+        ...(tokenCheck.unprovenTokenNote ? [`未证：${tokenCheck.unprovenTokenNote}`] : []),
         hopDetail,
         `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
       ].join(' · ');
@@ -538,7 +799,13 @@ export function inspectOwnerDeLoopRouterData(
           selector: selectorHex,
           method: `exchange(${parsed.args.length})`,
           beneficiary: receiverArg,
-          partnerFeeRaw: '0',
+          partnerFeeRaw: null,
+          zeroFeeSplitProven: true,
+          intermediateHopsVerified: true,
+          intermediatePools: Array.from(intermediatePoolSet),
+          unknownPools: [],
+          provenChecks,
+          unprovenAspects,
           tokenIn,
           tokenOut,
           routerMinOutRaw,
@@ -564,15 +831,15 @@ export function inspectOwnerDeLoopRouterData(
     if (isZeroEthAddress(tokenIn) || isZeroEthAddress(tokenOut) || tokenIn === tokenOut || amountIn <= 0n) {
       return { ok: false, error: '高危拦截：PoolSwapAdapter tokenIn/tokenOut/amountIn 参数无效' };
     }
-    const inErr = verifyTokenMatch(tokenIn, input.collateralToken, 'tokenIn');
-    if (inErr) return { ok: false, error: `高危拦截：${inErr}` };
-    const outErr = verifyTokenMatch(tokenOut, input.loanToken, 'tokenOut');
-    if (outErr) return { ok: false, error: `高危拦截：${outErr}` };
+    const tokenCheck = verifyTokenPair(tokenIn, input.collateralToken, 'tokenIn', tokenOut, input.loanToken, 'tokenOut');
+    if (tokenCheck.error) return { ok: false, error: `高危拦截：${tokenCheck.error}` };
 
     let hopDetail: string;
+    const adapterPoolSet = new Set<string>();
     if (parsed.name === 'swap') {
       const checked = validateAdapterSteps(parsed.args.steps, tokenIn, tokenOut);
       if (!checked.ok) return { ok: false, error: `高危拦截：${checked.error}` };
+      for (const p of checked.pools) adapterPoolSet.add(p);
       hopDetail = checked.detail;
     } else {
       const branches = parsed.args.branches as readonly {
@@ -592,6 +859,7 @@ export function inspectOwnerDeLoopRouterData(
         sumIn += BigInt(br.amountIn);
         const checked = validateAdapterSteps(br.steps, tokenIn, tokenOut);
         if (!checked.ok) return { ok: false, error: `高危拦截：分支 #${b + 1} ${checked.error}` };
+        for (const p of checked.pools) adapterPoolSet.add(p);
         parts.push(`[#${b + 1}: ${checked.detail}]`);
       }
       if (sumIn !== amountIn) {
@@ -600,10 +868,23 @@ export function inspectOwnerDeLoopRouterData(
       hopDetail = parts.join(' + ');
     }
 
+    const provenChecks = [
+      `收款人=链上硬锁金库(${shortHex(vaultAddr, 6, 4)})`,
+      ...tokenCheck.provenTokenLabels,
+      '全部中间池命中主网白名单',
+      '无外部分账（仅池原生费率）',
+    ];
+    const unprovenAspects = tokenCheck.unprovenTokenNote ? [tokenCheck.unprovenTokenNote] : [];
+    const adapterProvenSummary = [
+      `收款人=链上硬锁金库(${shortHex(vaultAddr, 6, 4)})`,
+      ...(tokenCheck.summaryTokenTag ? [tokenCheck.summaryTokenTag] : []),
+      '全跳白名单池',
+      '无外部分账（仅池原生费率）',
+    ].join('、');
     const summary = [
       `PoolSwapAdapter · ${parsed.name}`,
-      `收款人=链上硬锁金库(${shortHex(vaultAddr, 6, 4)})`,
-      '分账/费率=0',
+      `已证：${adapterProvenSummary}`,
+      ...(tokenCheck.unprovenTokenNote ? [`未证：${tokenCheck.unprovenTokenNote}`] : []),
       hopDetail,
       `keccak256=${shortHex(dataHash, 10, 6)} (${byteLength}B)`,
     ].join(' · ');
@@ -616,7 +897,13 @@ export function inspectOwnerDeLoopRouterData(
         selector: selectorHex,
         method: parsed.name,
         beneficiary: vaultAddr,
-        partnerFeeRaw: '0',
+        partnerFeeRaw: null,
+        zeroFeeSplitProven: true,
+        intermediateHopsVerified: true,
+        intermediatePools: Array.from(adapterPoolSet),
+        unknownPools: [],
+        provenChecks,
+        unprovenAspects,
         tokenIn,
         tokenOut,
         routerMinOutRaw: minAmountOut.toString(),
@@ -815,7 +1102,12 @@ export function encodeFlashLoopVaultIntent(
         throw new Error(inspected.error);
       }
       params = [repayShares, withdrawCollateral, minLoanOut, router, routerData, deadlineBlock];
-      warnings.push('ownerDeLoop 将绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，请核对模拟净收回、收款人与截止块高');
+      warnings.push('ownerDeLoop 将绕过 paused 与最低卖价护栏，仅守 minLoanOut 与路由器白名单，请核对独立预言机折价、模拟净收回、收款人与截止块高');
+      if (!inspected.decoded.intermediateHopsVerified || !inspected.decoded.zeroFeeSplitProven) {
+        warnings.push(
+          `本地解码尚未证明全部中间跳与内部费率（${inspected.decoded.unprovenAspects.join('；')}），仅靠链上 minLoanOut 兜底，建议优先选用 Curve Router NG 或 PoolSwapAdapter`,
+        );
+      }
       // P0-1：全量展示 router、repayShares、withdrawCollateral、minLoanOut、deadlineBlock、routerData 解码摘要与 keccak256
       description = [
         '冷钱包应急单块平仓',
@@ -958,9 +1250,12 @@ export interface VerifiedOwnerDeLoopSimulation {
   /** 正值表示平仓净收回 loanToken 进金库，负值表示需金库垫付补债。 */
   netLoanDelta: bigint;
   decodedRoute: DecodedOwnerDeLoopRoute;
+  /** 基于独立节点 getPositionState().oraclePrice 独立核算的理论参考产出与安全底线（P1 #7）。 */
+  oracleFloor: OwnerDeLoopOracleReference;
 }
 
 export interface VerifiedFlashLoopWalletState {
+  blockNumber?: number;
   onchainOwner: string;
   onchainPendingOwner: string;
   onchainOperator: string;
@@ -974,6 +1269,12 @@ export interface VerifiedFlashLoopWalletState {
 
 export interface VerifyFlashLoopWalletOptions {
   allowZeroRepay?: boolean;
+  /** 当 minLoanOut 低于独立预言机 90% 安全底线时，须显式传 true 放行（默认 fail-closed 拦截）。 */
+  allowLowOracleFloor?: boolean;
+  /** L054：交易确认后重读独立快照时指定最低规范块高，防止滞后节点返回确认前旧状态。 */
+  minBlockNumber?: number;
+  /** 强制校核最新区块新鲜度（vaultHeadIsCurrent）并将全部链上读取锁在同一块高（独立节点快照必开）。 */
+  requireCurrentHead?: boolean;
   adapterAddress?: string | null;
 }
 
@@ -1008,9 +1309,13 @@ export async function verifyFlashLoopWalletVault(
     ),
   );
 
+  const minHeight = options.minBlockNumber !== undefined && Number.isSafeInteger(options.minBlockNumber) && options.minBlockNumber > 0
+    ? options.minBlockNumber
+    : 0;
+  const needLatestBlock = positive || intent.action === 'ownerDeLoop' || minHeight > 0 || Boolean(options.requireCurrentHead);
   const [chain, latest] = await Promise.all([
     rpc('eth_chainId', []),
-    positive || intent.action === 'ownerDeLoop' ? rpc('eth_getBlockByNumber', ['latest', false]) : null,
+    needLatestBlock ? rpc('eth_getBlockByNumber', ['latest', false]) : null,
   ]);
   if (normalizeChainIdHex(chain) !== '0x1') throw new Error('钱包节点须为以太坊主网');
   const head = latest as { number?: string; timestamp?: string } | null;
@@ -1018,8 +1323,11 @@ export async function verifyFlashLoopWalletVault(
   const height = parseQty(head?.number);
   const timestamp = parseQty(head?.timestamp) * 1000;
   const checkHead = () => {
-    // P2-1：正向操作与 ownerDeLoop 均须核实节点最新区块新鲜度，防止滞后节点用陈旧仓位/预演放行
-    if ((positive || intent.action === 'ownerDeLoop') && !vaultHeadIsCurrent(height, timestamp, Date.now(), 0)) {
+    // P2-1 & L054：正向操作、ownerDeLoop、独立快照与确认后重读均须核实节点最新区块新鲜度及最低确认块高
+    if (minHeight > 0 && (!Number.isSafeInteger(height) || height < minHeight)) {
+      throw new Error(`独立节点当前块高 #${Number.isFinite(height) ? height : '?'} 落后于交易确认区块 #${minHeight}，已丢弃旧快照`);
+    }
+    if (needLatestBlock && (!Number.isSafeInteger(height) || height <= 0 || !vaultHeadIsCurrent(height, timestamp, Date.now(), minHeight))) {
       throw new Error('钱包节点最新区块过旧或超前，无法确认当前主网循环贷金库状态');
     }
   };
@@ -1030,7 +1338,7 @@ export async function verifyFlashLoopWalletVault(
     }
   }
 
-  const block = (positive || intent.action === 'ownerDeLoop') && typeof head?.number === 'string' ? head.number : 'latest';
+  const block = needLatestBlock ? `0x${height.toString(16)}` : 'latest';
   const [code, rawState, rawRouterAllowed, adapterCode] = await Promise.all([
     rpc('eth_getCode', [target, block]),
     rpc('eth_call', [{ from: ownerFrom, to: target, data: stateData }, block]),
@@ -1177,9 +1485,31 @@ export async function verifyFlashLoopWalletVault(
     const simDecoded = loopVaultIface.decodeFunctionResult('ownerDeLoop', strictSimHex);
     const repayAssets = BigInt(simDecoded[0]);
     const loanFromSwap = BigInt(simDecoded[1]);
-    if (loanFromSwap < BigInt(intent.minLoanOut)) {
+    const minLoanOutBig = BigInt(intent.minLoanOut);
+    if (loanFromSwap < minLoanOutBig) {
       throw new Error(
-        `钱包节点 eth_call(ownerDeLoop) 模拟收回 ${formatUnits(loanFromSwap, marketSpec.loanDecimals)} ${marketSpec.loanSymbol} 低于设定下限 ${formatUnits(intent.minLoanOut, marketSpec.loanDecimals)} ${marketSpec.loanSymbol}，已拦截`,
+        `钱包节点 eth_call(ownerDeLoop) 模拟收回 ${formatUnits(loanFromSwap, marketSpec.loanDecimals)} ${marketSpec.loanSymbol} 低于设定下限 ${formatUnits(minLoanOutBig, marketSpec.loanDecimals)} ${marketSpec.loanSymbol}，已拦截`,
+      );
+    }
+    // P1 #7：直接用独立节点 getPositionState().oraclePrice 独立校验 minLoanOut 安全底线，防后端低报价引发三明治/MEV 夹击
+    const requestedWithdraw = parseUintOrMax(intent.withdrawCollateral, 'withdrawCollateral');
+    const effectiveWithdrawCollateral = requestedWithdraw === UINT256_MAX
+      ? onchainPosition.collateral
+      : requestedWithdraw;
+    const oracleFloor = evaluateOwnerDeLoopOracleFloor({
+      withdrawCollateralRaw: effectiveWithdrawCollateral,
+      oraclePriceRaw: onchainPosition.oraclePrice,
+      quotedMinLoanOutRaw: minLoanOutBig,
+      simLoanFromSwapRaw: loanFromSwap,
+      loanDecimals: marketSpec.loanDecimals,
+      loanSymbol: marketSpec.loanSymbol,
+    });
+    if (!oracleFloor) {
+      throw new Error('高危拦截：独立节点读取的 Morpho 预言机价格或撤押数量无效，无法核验 ownerDeLoop 独立安全底线');
+    }
+    if (oracleFloor.belowSafeFloor && !options.allowLowOracleFloor) {
+      throw new Error(
+        `高危拦截：ownerDeLoop 最低收回 minLoanOut（${formatUnits(minLoanOutBig, marketSpec.loanDecimals)} ${marketSpec.loanSymbol}）仅为独立节点预言机参考值（${formatUnits(oracleFloor.oracleReferenceLoanOutRaw, marketSpec.loanDecimals)} ${marketSpec.loanSymbol}）的 ${(oracleFloor.minOutToOracleBps / 100).toFixed(2)}%（折价 ${oracleFloor.discountVsOraclePct.toFixed(2)}%），低于安全底线 ${(oracleFloor.safeFloorRatioBps / 100).toFixed(2)}%！若确属极端脱锚逃生，请先勾选显式确认低底线风险后再签发`,
       );
     }
     deLoopSimulation = {
@@ -1187,10 +1517,12 @@ export async function verifyFlashLoopWalletVault(
       loanFromSwap,
       netLoanDelta: loanFromSwap - repayAssets,
       decodedRoute: inspected.decoded,
+      oracleFloor,
     };
   }
 
   return {
+    ...(Number.isSafeInteger(height) && height > 0 ? { blockNumber: height } : {}),
     onchainOwner,
     onchainPendingOwner,
     onchainOperator,
@@ -1204,6 +1536,7 @@ export async function verifyFlashLoopWalletVault(
 }
 
 export interface IndependentFlashLoopSnapshot {
+  blockNumber?: number;
   onchainOwner: string;
   onchainOperator: string;
   onchainPaused: boolean;
@@ -1214,18 +1547,27 @@ export interface IndependentFlashLoopSnapshot {
   adapterCodeVerified: boolean;
 }
 
-/** 经冷钱包节点或独立只读主网 RPC 直接读取循环贷金库护栏、仓位与白名单路由状态（P1-3 / P1-4 / P2-7 / P0-2，不信任服务端缓存）。 */
+/** 经冷钱包节点或独立只读主网 RPC 直接读取循环贷金库护栏、仓位与白名单路由状态（P1-3 / P1-4 / P2-7 / P0-2 / L054，不信任服务端缓存）。 */
 export async function readFlashLoopIndependentSnapshot(
   provider: Eip1193Provider,
   pin: FlashLoopVaultBinding,
   routers: readonly string[],
+  options: { minBlockNumber?: number } = {},
 ): Promise<IndependentFlashLoopSnapshot> {
   const verified = await verifyFlashLoopWalletVault(
     provider,
     pin,
     { action: 'pause', vaultAddress: pin.vaultAddress },
     null,
+    {
+      requireCurrentHead: true,
+      ...(options.minBlockNumber !== undefined ? { minBlockNumber: options.minBlockNumber } : {}),
+    },
   );
+  if (verified.blockNumber === undefined || !Number.isSafeInteger(verified.blockNumber) || verified.blockNumber <= 0) {
+    throw new Error('独立节点未返回有效区块号，已拒绝构建独立快照');
+  }
+  const blockTag = `0x${verified.blockNumber.toString(16)}`;
   const target = pin.vaultAddress.toLowerCase();
   const ownerFrom = pin.owner.toLowerCase();
   const pinnedAdapter = hasPinnedPoolSwapAdapter(pin)
@@ -1240,15 +1582,15 @@ export async function readFlashLoopIndependentSnapshot(
   const [rawPosition, adapterCode, ...rawRoutes] = await Promise.all([
     provider.request({
       method: 'eth_call',
-      params: [{ from: ownerFrom, to: target, data: loopVaultIface.encodeFunctionData('getPositionState') }, 'latest'],
+      params: [{ from: ownerFrom, to: target, data: loopVaultIface.encodeFunctionData('getPositionState') }, blockTag],
     }),
     pinnedAdapter
-      ? provider.request({ method: 'eth_getCode', params: [pinnedAdapter.address, 'latest'] })
+      ? provider.request({ method: 'eth_getCode', params: [pinnedAdapter.address, blockTag] })
       : Promise.resolve(null),
     ...normalizedRouters.map(r =>
       provider.request({
         method: 'eth_call',
-        params: [{ from: ownerFrom, to: target, data: loopVaultIface.encodeFunctionData('isRouterAllowed', [r]) }, 'latest'],
+        params: [{ from: ownerFrom, to: target, data: loopVaultIface.encodeFunctionData('isRouterAllowed', [r]) }, blockTag],
       }),
     ),
   ]);
@@ -1288,6 +1630,7 @@ export async function readFlashLoopIndependentSnapshot(
   }
 
   return {
+    ...(verified.blockNumber !== undefined ? { blockNumber: verified.blockNumber } : {}),
     onchainOwner: verified.onchainOwner,
     onchainOperator: verified.onchainOperator,
     onchainPaused: verified.onchainPaused,

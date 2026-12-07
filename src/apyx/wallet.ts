@@ -34,7 +34,7 @@ import {
   type Hex,
 } from '../mev/codec.ts';
 import { COW_TRADE_BLOCK_LOOKBACK, cowSettlementBlock, cowTradeBlockHash, type CowProofProgress } from './cow-finality.ts';
-import { createRpc, RpcError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
+import { createRpc, RpcError, RpcTransportError, unwrap, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import {
   ABI_SELECTORS,
   decodeAggregate3,
@@ -54,6 +54,7 @@ import {
   DEFAULT_ETH_RPC_URLS,
   ETH_MAINNET_CHAIN_ID,
   validEthRpcUrl,
+  vaultHeadIsCurrent,
 } from './contracts.ts';
 import { COW_MAINNET_DOMAIN_SEPARATOR_HEX, encodeCowFilledAmountCall, unpackCowOrderUid } from './cow-eip712.ts';
 import { sanitizeExecError, type ApyxApproveTxRecord, type ApyxVaultTxKind, type ApyxVaultTxRecord, type ApyxWalletMode } from './exec-types.ts';
@@ -647,6 +648,213 @@ export function createEthMainnetRpc(url: string, options: { fetchImpl?: FetchLik
   });
 }
 
+export type RpcBroadcastDisposition = 'sent' | 'rejected' | 'unknown';
+
+export interface RpcBroadcastAttempt {
+  endpointLabel: string;
+  disposition: RpcBroadcastDisposition;
+  txHash: string | null;
+  error: string | null;
+  rpcCode: number | null;
+  latencyMs: number;
+}
+
+export interface FailoverBroadcastResult {
+  outcome: RpcBroadcastDisposition;
+  hash: string;
+  txHash: string;
+  attempts: RpcBroadcastAttempt[];
+  error: string | null;
+}
+
+/**
+ * 多 RPC 故障转移广播失败时抛出的结构化错误（P1 #1 / L213）：
+ * 完整保留全部已尝试端点的结果，绝不让后续节点的明确拒收覆盖先前节点的超时/不确定状态。
+ */
+export class FailoverBroadcastError extends Error {
+  readonly disposition: 'rejected' | 'unknown';
+  readonly hasUnknownOutcome: boolean;
+  readonly allDeterministicRejected: boolean;
+  readonly attempts: readonly RpcBroadcastAttempt[];
+  readonly causeError: unknown;
+  constructor(
+    message: string,
+    info: {
+      disposition: 'rejected' | 'unknown';
+      hasUnknownOutcome: boolean;
+      allDeterministicRejected: boolean;
+      attempts: readonly RpcBroadcastAttempt[];
+      causeError?: unknown;
+    },
+  ) {
+    super(message);
+    this.name = 'FailoverBroadcastError';
+    this.disposition = info.disposition;
+    this.hasUnknownOutcome = info.hasUnknownOutcome;
+    this.allDeterministicRejected = info.allDeterministicRejected;
+    this.attempts = info.attempts;
+    this.causeError = info.causeError;
+  }
+}
+
+export type BroadcastSignedTxResult =
+  | {
+      outcome: 'sent';
+      hash: string;
+      txHash: string;
+      nonce: number | null;
+      attempts: RpcBroadcastAttempt[];
+    }
+  | {
+      outcome: 'rejected';
+      hash: string;
+      txHash: string;
+      nonce: number | null;
+      reason: string;
+      attempts: RpcBroadcastAttempt[];
+    }
+  | {
+      outcome: 'unknown';
+      hash: string;
+      txHash: string;
+      nonce: number | null;
+      reason: string;
+      hasUnknownOutcome: true;
+      allDeterministicRejected: false;
+      attempts: RpcBroadcastAttempt[];
+    };
+
+export interface FailoverRpcHeadState {
+  highestBlock: number;
+  lastPeerProbeAt: number;
+  endpointHeights: Map<string, { blockNumber: number; observedAt: number }>;
+}
+
+export interface FailoverEthMainnetRpc extends RpcClient {
+  getHighWatermark(): number;
+  recordHighWatermark(blockNumber: number): void;
+  broadcastRawTransaction(rawTx: Hex, expectedHash: string, timeoutMs?: number): Promise<FailoverBroadcastResult>;
+}
+
+const DEFAULT_FAILOVER_MAX_BLOCK_LAG = 2;
+const DEFAULT_FAILOVER_MAX_BLOCK_AGE_MS = 120_000;
+const DEFAULT_FAILOVER_HEAD_PROBE_INTERVAL_MS = 30_000;
+const DEFAULT_FAILOVER_HEAD_PROBE_TIMEOUT_MS = 1_500;
+const FAILOVER_HEAD_STATE_BY_COOLDOWNS = new WeakMap<Map<string, number>, FailoverRpcHeadState>();
+
+const UNCERTAIN_BROADCAST_ERR_RE = /\b(nonce too low|replacement (?:transaction )?underpriced|already known|known transaction|already imported|already exists|timeout|timed out|context deadline exceeded|deadline exceeded|eof|connection reset|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again|busy|429|5\d\d)\b/i;
+
+const EXPLICIT_BROADCAST_REJECT_RE = /\b(insufficient funds|intrinsic gas too low|gas too low|exceeds block gas limit|invalid sender|invalid signature|bad signature|max fee per gas less than block base fee|fee cap less than block base fee|max priority fee per gas higher than max fee per gas|nonce too high|invalid transaction|invalid raw transaction|tx type not supported|chain id mismatch|invalid chain id|oversized data|execution reverted|simulation reverted|transaction reverted|evm revert)\b|\brlp:/i;
+
+/**
+ * 保守白名单判明确未入池拒收（严守 L213）：
+ * 仅明确未入池的 JSON-RPC 拒收返回 true；nonce too low / replacement underpriced / already known / 限流 / 5xx / 超时 / 传输异常一律返回 false（unknown）。
+ */
+export function isExplicitBroadcastRpcReject(error: unknown): boolean {
+  if (!(error instanceof RpcError)) return false;
+  const msg = error.message ?? '';
+  if (error.code === -32603 || error.code === -32005 || error.code === 408 || error.code === 429 || (error.code >= 500 && error.code < 600)) {
+    return false;
+  }
+  if (UNCERTAIN_BROADCAST_ERR_RE.test(msg)) return false;
+  if (error.code === -32600 || error.code === -32601 || error.code === -32602) return true;
+  return EXPLICIT_BROADCAST_REJECT_RE.test(msg);
+}
+
+function sanitizeRpcEndpointLabel(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.host || 'rpc';
+  } catch {
+    return 'rpc';
+  }
+}
+
+function getOrCreateFailoverHeadState(
+  cooldownMap: Map<string, number>,
+  explicit?: FailoverRpcHeadState,
+  initialHighWatermark?: number,
+): FailoverRpcHeadState {
+  const initHw = Number.isSafeInteger(initialHighWatermark) && (initialHighWatermark ?? 0) > 0
+    ? Math.floor(initialHighWatermark!)
+    : 0;
+  if (explicit) {
+    if (initHw > explicit.highestBlock) explicit.highestBlock = initHw;
+    return explicit;
+  }
+  let state = FAILOVER_HEAD_STATE_BY_COOLDOWNS.get(cooldownMap);
+  if (!state) {
+    state = {
+      highestBlock: initHw,
+      lastPeerProbeAt: 0,
+      endpointHeights: new Map(),
+    };
+    FAILOVER_HEAD_STATE_BY_COOLDOWNS.set(cooldownMap, state);
+  } else if (initHw > state.highestBlock) {
+    state.highestBlock = initHw;
+  }
+  return state;
+}
+
+interface ObservedRpcHead {
+  blockNumber: number;
+  blockTimestampMs: number | null;
+}
+
+function extractObservedHead(method: string, params: readonly unknown[], result: unknown): ObservedRpcHead | null {
+  if (method === 'eth_blockNumber') {
+    if (typeof result === 'string' && /^0x[0-9a-fA-F]+$/.test(result)) {
+      const n = Number(quantity(result));
+      if (Number.isSafeInteger(n) && n > 0) return { blockNumber: n, blockTimestampMs: null };
+    }
+    return null;
+  }
+  if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
+    if (!result || typeof result !== 'object') return null;
+    const obj = result as { number?: unknown; timestamp?: unknown };
+    if (typeof obj.number !== 'string' || !/^0x[0-9a-fA-F]+$/.test(obj.number)) return null;
+    const n = Number(quantity(obj.number));
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    let tsMs: number | null = null;
+    if (typeof obj.timestamp === 'string' && /^0x[0-9a-fA-F]+$/.test(obj.timestamp)) {
+      const sec = Number(quantity(obj.timestamp));
+      if (Number.isSafeInteger(sec) && sec > 0 && Number.isSafeInteger(sec * 1000)) {
+        tsMs = sec * 1000;
+      }
+    }
+    return { blockNumber: n, blockTimestampMs: tsMs };
+  }
+  if (method === 'eth_call' && params[1] === 'latest' && typeof result === 'string' && /^0x[0-9a-fA-F]{128,}$/.test(result)) {
+    const callObj = params[0] as { to?: unknown; data?: unknown } | undefined;
+    if (
+      callObj
+      && typeof callObj.to === 'string'
+      && callObj.to.toLowerCase() === MULTICALL3_LOWER
+      && typeof callObj.data === 'string'
+    ) {
+      const dataLower = callObj.data.toLowerCase();
+      if (
+        dataLower.startsWith(ABI_SELECTORS.aggregate3)
+        && dataLower.includes(ABI_SELECTORS.getBlockNumber.slice(2))
+        && dataLower.includes(ABI_SELECTORS.getCurrentBlockTimestamp.slice(2))
+      ) {
+        try {
+          const decoded = decodeAggregate3(result);
+          if (decoded.length >= 2 && decoded[0]?.success && decoded[1]?.success) {
+            const { blockNumber, blockTimestamp } = decodeMcBlockHeader(decoded[0], decoded[1]);
+            if (blockNumber > 0 && blockTimestamp >= 1_000_000_000_000) {
+              return { blockNumber, blockTimestampMs: blockTimestamp };
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function isFailoverRpcError(error: unknown): boolean {
   if (error instanceof RpcError) {
     if (error.code === 3 || /execution reverted|revert|NotAuthorized|0xea8e4eb5/i.test(error.message)) return false;
@@ -662,8 +870,11 @@ function isFailoverRpcError(error: unknown): boolean {
 }
 
 /**
- * 执行端多 RPC 故障转移客户端（P1-12）：主 RPC 发生网络/429/5xx/节点级报错时冷却并自动切至备用 RPC；
- * 确定性合约 revert 不触发误切；调用方需配合区块高度单调水位（vaultHeadIsCurrent）防止裂脑旧节点回滚状态。
+ * 执行端多 RPC 故障转移客户端（P1-12 / P1 #1 / P2 滞后节点检测）：
+ * 1) 主 RPC 发生网络/429/5xx/节点级报错时冷却并自动切至备用 RPC；确定性合约 revert 不触发误切；
+ * 2) 持续追踪并比对各端点区块高度与区块时间戳，自动识别并降级返回 HTTP 200 但落后于链头的滞后节点；
+ * 3) 对 eth_sendRawTransaction 完整记录每个端点的投递结果：仅当全部已尝试节点均明确拒收且零超时/不确定时判 rejected，
+ *    任一节点超时/不确定时保留原结果与逐节点诊断（绝不被后续节点的明确拒收覆盖）。
  */
 export function createFailoverEthMainnetRpc(
   urls: readonly string[],
@@ -673,10 +884,16 @@ export function createFailoverEthMainnetRpc(
     signal?: AbortSignal;
     cooldownMs?: number;
     cooldowns?: Map<string, number>;
+    headState?: FailoverRpcHeadState;
+    initialHighWatermark?: number;
+    maxBlockLag?: number;
+    maxBlockAgeMs?: number;
+    headCompareIntervalMs?: number;
+    probePeerHeads?: boolean;
     now?: () => number;
     createClient?: (url: string) => RpcClient;
   } = {},
-): RpcClient {
+): FailoverEthMainnetRpc {
   const uniqueUrls: string[] = [];
   const seen = new Set<string>();
   for (const u of urls) {
@@ -687,17 +904,20 @@ export function createFailoverEthMainnetRpc(
     }
   }
   if (uniqueUrls.length === 0) uniqueUrls.push(DEFAULT_ETH_RPC_URLS[0]);
-  if (uniqueUrls.length === 1) {
-    return options.createClient
-      ? options.createClient(uniqueUrls[0]!)
-      : createEthMainnetRpc(uniqueUrls[0]!, options);
-  }
 
   const nowFn = options.now ?? Date.now;
   const cooldownMs = Math.max(1_000, Math.trunc(options.cooldownMs ?? 30_000));
   const cooldownMap = options.cooldowns ?? new Map<string, number>();
+  const headState = getOrCreateFailoverHeadState(cooldownMap, options.headState, options.initialHighWatermark);
+  const maxBlockLag = Math.max(0, Math.trunc(options.maxBlockLag ?? DEFAULT_FAILOVER_MAX_BLOCK_LAG));
+  const maxBlockAgeMs = Math.max(5_000, Math.trunc(options.maxBlockAgeMs ?? DEFAULT_FAILOVER_MAX_BLOCK_AGE_MS));
+  const headCompareIntervalMs = Math.max(1_000, Math.trunc(options.headCompareIntervalMs ?? DEFAULT_FAILOVER_HEAD_PROBE_INTERVAL_MS));
+  const probePeerHeads = options.probePeerHeads !== false;
+  const peerProbeTimeoutMs = Math.min(options.timeoutMs ?? 8_000, DEFAULT_FAILOVER_HEAD_PROBE_TIMEOUT_MS);
+
   const endpoints = uniqueUrls.map(url => ({
     url,
+    label: sanitizeRpcEndpointLabel(url),
     client: options.createClient ? options.createClient(url) : createEthMainnetRpc(url, options),
   }));
 
@@ -708,9 +928,160 @@ export function createFailoverEthMainnetRpc(
     return [...endpoints].sort((a, b) => (cooldownMap.get(a.url) ?? 0) - (cooldownMap.get(b.url) ?? 0));
   }
 
+  function recordHighWatermark(blockNumber: number): void {
+    if (Number.isSafeInteger(blockNumber) && blockNumber > headState.highestBlock) {
+      headState.highestBlock = blockNumber;
+    }
+  }
+
+  async function maybeProbePeerHeads(currentUrl: string, currentHeight: number): Promise<void> {
+    if (!probePeerHeads || endpoints.length <= 1 || options.signal?.aborted) return;
+    const t = nowFn();
+    if (headState.lastPeerProbeAt > 0 && t - headState.lastPeerProbeAt < headCompareIntervalMs) return;
+    const peers = endpoints.filter(ep => ep.url !== currentUrl && (cooldownMap.get(ep.url) ?? 0) <= t);
+    if (peers.length === 0) return;
+    headState.lastPeerProbeAt = t;
+
+    const probed: Array<{ ep: typeof endpoints[number]; height: number }> = [];
+    await Promise.all(peers.map(async peer => {
+      try {
+        const raw = await peer.client.request('eth_blockNumber', [], peerProbeTimeoutMs);
+        if (typeof raw === 'string' && /^0x[0-9a-fA-F]+$/.test(raw)) {
+          const h = Number(quantity(raw));
+          if (Number.isSafeInteger(h) && h > 0) {
+            headState.endpointHeights.set(peer.url, { blockNumber: h, observedAt: nowFn() });
+            recordHighWatermark(h);
+            probed.push({ ep: peer, height: h });
+          }
+        }
+      } catch {
+        // 备用探测失败不打断当前健康节点；待真正切换时按正常故障逻辑冷却
+      }
+    }));
+    recordHighWatermark(currentHeight);
+    for (const item of probed) {
+      if (headState.highestBlock > 0 && item.height + maxBlockLag < headState.highestBlock) {
+        cooldownMap.set(item.ep.url, nowFn() + cooldownMs);
+      }
+    }
+  }
+
+  async function checkObservedHead(ep: typeof endpoints[number], head: ObservedRpcHead): Promise<RpcTransportError | null> {
+    const t = nowFn();
+    headState.endpointHeights.set(ep.url, { blockNumber: head.blockNumber, observedAt: t });
+    if (head.blockTimestampMs !== null) {
+      const ageMs = t - head.blockTimestampMs;
+      if (ageMs > maxBlockAgeMs || ageMs < -30_000 || !vaultHeadIsCurrent(head.blockNumber, head.blockTimestampMs, t, 0)) {
+        return new RpcTransportError(`节点 ${ep.label} 区块时间滞后或超前（#${head.blockNumber}，age=${Math.round(ageMs / 1000)}s）`);
+      }
+    }
+    await maybeProbePeerHeads(ep.url, head.blockNumber);
+    if (headState.highestBlock > 0 && head.blockNumber + maxBlockLag < headState.highestBlock) {
+      return new RpcTransportError(
+        `节点 ${ep.label} 区块高度滞后（#${head.blockNumber} < 最高观测 #${headState.highestBlock}，落后 ${headState.highestBlock - head.blockNumber} 块）`,
+      );
+    }
+    recordHighWatermark(head.blockNumber);
+    return null;
+  }
+
+  async function broadcastRawTransaction(
+    rawTx: Hex,
+    expectedHash: string,
+    timeoutMs?: number,
+  ): Promise<FailoverBroadcastResult> {
+    const normalizedExpected = HASH_RE.test(expectedHash) ? expectedHash.toLowerCase() : null;
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new Error('RPC 请求已中止');
+    }
+    const order = orderedEndpoints();
+    const attempts: RpcBroadcastAttempt[] = [];
+    let causeError: unknown = null;
+
+    for (let i = 0; i < order.length; i++) {
+      const ep = order[i]!;
+      const startedAt = nowFn();
+      try {
+        const res = await ep.client.request('eth_sendRawTransaction', [rawTx], timeoutMs);
+        const latencyMs = Math.max(0, nowFn() - startedAt);
+        const echoed = typeof res === 'string' && HASH_RE.test(res.trim()) ? res.trim().toLowerCase() : null;
+        if (echoed && (normalizedExpected === null || echoed === normalizedExpected)) {
+          cooldownMap.delete(ep.url);
+          attempts.push({
+            endpointLabel: ep.label,
+            disposition: 'sent',
+            txHash: echoed,
+            error: null,
+            rpcCode: null,
+            latencyMs,
+          });
+          return { outcome: 'sent', hash: echoed, txHash: echoed, attempts, error: null };
+        }
+        const msg = '节点回显的交易哈希不符，继续按原哈希核对';
+        attempts.push({
+          endpointLabel: ep.label,
+          disposition: 'unknown',
+          txHash: echoed,
+          error: msg,
+          rpcCode: null,
+          latencyMs,
+        });
+        causeError = new Error(msg);
+        cooldownMap.set(ep.url, nowFn() + cooldownMs);
+      } catch (err) {
+        const latencyMs = Math.max(0, nowFn() - startedAt);
+        causeError = err;
+        if (options.signal?.aborted) {
+          attempts.push({
+            endpointLabel: ep.label,
+            disposition: 'unknown',
+            txHash: null,
+            error: sanitizeExecError(err),
+            rpcCode: err instanceof RpcError ? err.code : null,
+            latencyMs,
+          });
+          break;
+        }
+        const explicitReject = isExplicitBroadcastRpcReject(err);
+        attempts.push({
+          endpointLabel: ep.label,
+          disposition: explicitReject ? 'rejected' : 'unknown',
+          txHash: null,
+          error: sanitizeExecError(err),
+          rpcCode: err instanceof RpcError ? err.code : null,
+          latencyMs,
+        });
+        const shouldContinue = i < order.length - 1 && (!explicitReject || isFailoverRpcError(err));
+        if (shouldContinue) {
+          cooldownMap.set(ep.url, nowFn() + cooldownMs);
+          continue;
+        }
+        break;
+      }
+    }
+
+    const hasUnknownOutcome = attempts.some(a => a.disposition === 'unknown');
+    const allDeterministicRejected = attempts.length > 0 && !hasUnknownOutcome && attempts.every(a => a.disposition === 'rejected');
+    const outcome: 'rejected' | 'unknown' = allDeterministicRejected ? 'rejected' : 'unknown';
+    const firstUnknown = attempts.find(a => a.disposition === 'unknown');
+    const summaryMsg = hasUnknownOutcome
+      ? (attempts.some(a => a.disposition === 'rejected')
+          ? `多节点广播结果不一致（${firstUnknown?.endpointLabel ?? 'rpc'} 结果不确定：${firstUnknown?.error ?? '未知错误'}，不可按后续节点拒收判未发送）`
+          : (firstUnknown?.error ?? (causeError ? sanitizeExecError(causeError) : '交易广播结果不确定')))
+      : (attempts[attempts.length - 1]?.error ?? '全部以太坊节点明确拒绝交易');
+
+    return {
+      outcome,
+      hash: normalizedExpected ?? '',
+      txHash: normalizedExpected ?? '',
+      attempts,
+      error: summaryMsg,
+    };
+  }
+
   async function runWithFailover<T>(
     invoke: (client: RpcClient) => Promise<T>,
-    inspectResult?: (result: T) => unknown | null,
+    inspectResult?: (ep: typeof endpoints[number], result: T) => Promise<{ error: unknown; throwIfExhausted?: boolean } | null>,
   ): Promise<T> {
     if (options.signal?.aborted) {
       throw options.signal.reason ?? new Error('RPC 请求已中止');
@@ -721,11 +1092,15 @@ export function createFailoverEthMainnetRpc(
       const ep = order[i]!;
       try {
         const res = await invoke(ep.client);
-        const softErr = inspectResult ? inspectResult(res) : null;
-        if (softErr !== null) {
+        const soft = inspectResult ? await inspectResult(ep, res) : null;
+        if (soft !== null) {
           cooldownMap.set(ep.url, nowFn() + cooldownMs);
-          lastError = softErr;
+          lastError = soft.error;
           if (i < order.length - 1 && !options.signal?.aborted) continue;
+          if (soft.throwIfExhausted) {
+            throw soft.error instanceof Error ? soft.error : new Error(sanitizeExecError(soft.error));
+          }
+          return res;
         }
         cooldownMap.delete(ep.url);
         return res;
@@ -740,15 +1115,49 @@ export function createFailoverEthMainnetRpc(
   }
 
   return {
-    request(method, params, timeoutMs) {
-      return runWithFailover(client => client.request(method, params, timeoutMs));
+    getHighWatermark: () => headState.highestBlock,
+    recordHighWatermark,
+    broadcastRawTransaction,
+    async request(method, params, timeoutMs) {
+      if (method === 'eth_sendRawTransaction') {
+        const rawTx = typeof params[0] === 'string' ? params[0] : '';
+        const br = await broadcastRawTransaction(rawTx as Hex, '', timeoutMs);
+        if (br.outcome === 'sent') return br.hash;
+        const hasUnknownOutcome = br.attempts.some(a => a.disposition === 'unknown');
+        const allDeterministicRejected = br.attempts.length > 0 && !hasUnknownOutcome && br.attempts.every(a => a.disposition === 'rejected');
+        throw new FailoverBroadcastError(br.error ?? '交易广播失败', {
+          disposition: allDeterministicRejected ? 'rejected' : 'unknown',
+          hasUnknownOutcome,
+          allDeterministicRejected,
+          attempts: br.attempts,
+        });
+      }
+      return runWithFailover(
+        client => client.request(method, params, timeoutMs),
+        async (ep, res) => {
+          const head = extractObservedHead(method, params, res);
+          if (!head) return null;
+          const headErr = await checkObservedHead(ep, head);
+          return headErr ? { error: headErr, throwIfExhausted: true } : null;
+        },
+      );
     },
     batch(calls, timeoutMs) {
       return runWithFailover(
         client => client.batch(calls, timeoutMs),
-        replies => {
+        async (ep, replies) => {
           if (replies.length > 0 && replies.every(r => !r.ok && isFailoverRpcError(r.error))) {
-            return replies[0]!.ok ? null : replies[0]!.error;
+            return { error: replies[0]!.ok ? null : replies[0]!.error, throwIfExhausted: false };
+          }
+          for (let idx = 0; idx < calls.length && idx < replies.length; idx++) {
+            const reply = replies[idx]!;
+            if (!reply.ok) continue;
+            const call = calls[idx]!;
+            const head = extractObservedHead(call.method, call.params, reply.result);
+            if (head) {
+              const headErr = await checkObservedHead(ep, head);
+              if (headErr) return { error: headErr, throwIfExhausted: true };
+            }
           }
           return null;
         },
@@ -2362,21 +2771,142 @@ async function originalReceiptInBlock(rpc: RpcClient, block: ReceiptBlock, hash:
   return result?.blockNumber === block.number && result.blockHash === block.hash ? result : null;
 }
 
-/** 广播已签名交易，区分节点明确拒收与网络不确定错误。 */
-export async function broadcastSignedTransaction(rpc: RpcClient, signed: { raw: Hex; hash: string }): Promise<{ outcome: 'sent'; hash: string } | { outcome: 'rejected'; reason: string }> {
+/**
+ * 广播已签名交易，严格区分确认发送（sent）、全部节点确定性未入池拒收（rejected）与存在不确定结果（unknown，P1 #1 / L213）。
+ * 仅当所有已尝试节点均明确拒收且零超时/断连/5xx/错号时返回 rejected；
+ * 任一节点结果不确定时返回 unknown（保留 txHash、nonce 与逐节点诊断），调用方必须按原哈希与 nonce 走链上权威对账。
+ */
+export async function broadcastSignedTransaction(
+  rpc: RpcClient,
+  signed: { raw: Hex; hash: string; nonce?: number },
+): Promise<BroadcastSignedTxResult> {
+  const expectedHash = signed.hash.toLowerCase();
+  const nonce = typeof signed.nonce === 'number' && Number.isSafeInteger(signed.nonce) ? signed.nonce : null;
+  const failoverClient = rpc as Partial<FailoverEthMainnetRpc>;
+  if (typeof failoverClient.broadcastRawTransaction === 'function') {
+    const res = await failoverClient.broadcastRawTransaction(signed.raw, expectedHash, 12_000);
+    if (res.outcome === 'sent') {
+      return { outcome: 'sent', hash: expectedHash, txHash: expectedHash, nonce, attempts: res.attempts };
+    }
+    if (res.outcome === 'rejected' && res.attempts.length > 0 && res.attempts.every(a => a.disposition === 'rejected')) {
+      return {
+        outcome: 'rejected',
+        hash: expectedHash,
+        txHash: expectedHash,
+        nonce,
+        reason: sanitizeExecError(res.error ?? '以太坊节点明确拒绝交易', 160),
+        attempts: res.attempts,
+      };
+    }
+    return {
+      outcome: 'unknown',
+      hash: expectedHash,
+      txHash: expectedHash,
+      nonce,
+      reason: sanitizeExecError(res.error ?? '广播结果不确定，继续按原哈希与 nonce 核对', 160),
+      hasUnknownOutcome: true,
+      allDeterministicRejected: false,
+      attempts: res.attempts,
+    };
+  }
+
+  const startedAt = Date.now();
   try {
-    const hash = await rpc.request('eth_sendRawTransaction', [signed.raw], 12_000);
-    if (typeof hash !== 'string' || !HASH_RE.test(hash) || hash.toLowerCase() !== signed.hash) {
-      throw new Error('节点回显的交易哈希不符，继续按原哈希核对');
+    const echoed = await rpc.request('eth_sendRawTransaction', [signed.raw], 12_000);
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (typeof echoed !== 'string' || !HASH_RE.test(echoed) || echoed.toLowerCase() !== expectedHash) {
+      const msg = '节点回显的交易哈希不符，继续按原哈希核对';
+      return {
+        outcome: 'unknown',
+        hash: expectedHash,
+        txHash: expectedHash,
+        nonce,
+        reason: msg,
+        hasUnknownOutcome: true,
+        allDeterministicRejected: false,
+        attempts: [{
+          endpointLabel: 'rpc',
+          disposition: 'unknown',
+          txHash: typeof echoed === 'string' && HASH_RE.test(echoed) ? echoed.toLowerCase() : null,
+          error: msg,
+          rpcCode: null,
+          latencyMs,
+        }],
+      };
     }
-    return { outcome: 'sent', hash: hash.toLowerCase() };
+    return {
+      outcome: 'sent',
+      hash: expectedHash,
+      txHash: expectedHash,
+      nonce,
+      attempts: [{
+        endpointLabel: 'rpc',
+        disposition: 'sent',
+        txHash: expectedHash,
+        error: null,
+        rpcCode: null,
+        latencyMs,
+      }],
+    };
   } catch (error) {
-    if (error instanceof RpcError) {
-      const explicit = error.code === -32601 || error.code === -32602
-        || /^(?:insufficient funds|intrinsic gas too low|invalid sender|max fee per gas less than block base fee)\b/i.test(error.message);
-      if (explicit) return { outcome: 'rejected', reason: sanitizeExecError(error.message).slice(0, 160) };
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (error instanceof FailoverBroadcastError) {
+      if (error.allDeterministicRejected && !error.hasUnknownOutcome) {
+        return {
+          outcome: 'rejected',
+          hash: expectedHash,
+          txHash: expectedHash,
+          nonce,
+          reason: sanitizeExecError(error.message, 160),
+          attempts: [...error.attempts],
+        };
+      }
+      return {
+        outcome: 'unknown',
+        hash: expectedHash,
+        txHash: expectedHash,
+        nonce,
+        reason: sanitizeExecError(error.message, 160),
+        hasUnknownOutcome: true,
+        allDeterministicRejected: false,
+        attempts: [...error.attempts],
+      };
     }
-    throw error;
+    const reason = sanitizeExecError(error, 160);
+    if (isExplicitBroadcastRpcReject(error)) {
+      return {
+        outcome: 'rejected',
+        hash: expectedHash,
+        txHash: expectedHash,
+        nonce,
+        reason,
+        attempts: [{
+          endpointLabel: 'rpc',
+          disposition: 'rejected',
+          txHash: null,
+          error: reason,
+          rpcCode: error instanceof RpcError ? error.code : null,
+          latencyMs,
+        }],
+      };
+    }
+    return {
+      outcome: 'unknown',
+      hash: expectedHash,
+      txHash: expectedHash,
+      nonce,
+      reason,
+      hasUnknownOutcome: true,
+      allDeterministicRejected: false,
+      attempts: [{
+        endpointLabel: 'rpc',
+        disposition: 'unknown',
+        txHash: null,
+        error: reason,
+        rpcCode: error instanceof RpcError ? error.code : null,
+        latencyMs,
+      }],
+    };
   }
 }
 

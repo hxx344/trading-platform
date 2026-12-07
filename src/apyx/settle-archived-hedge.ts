@@ -48,8 +48,14 @@ export function settleArchivedHedge(store: ApyxExecStore, source: Buffer): void 
       || !(order.positionSide === 'SHORT' || (order.positionSide === 'BOTH' && order.reduceOnly === unwind))) {
       throw new Error('合约、买卖或开平方向与原账冲突');
     }
-    if (hedge.orderType === 'MARKET' ? order.type !== 'MARKET'
-      : order.type !== 'LIMIT' || order.timeInForce !== 'IOC' || !hedge.limitPrice || cmp(text(order.price, '原限价'), hedge.limitPrice) !== 0) {
+    const expectedOrderTypeOk = hedge.orderType === 'MARKET'
+      ? order.type === 'MARKET'
+      : (hedge.orderType === 'LIMIT_IOC' || hedge.orderType === 'LIMIT_GTX')
+        && order.type === 'LIMIT'
+        && order.timeInForce === (hedge.orderType === 'LIMIT_GTX' ? 'GTX' : 'IOC')
+        && Boolean(hedge.limitPrice)
+        && cmp(text(order.price, '原限价'), hedge.limitPrice!) === 0;
+    if (!expectedOrderTypeOk) {
       throw new Error('原始委托类型、限价或有效方式与本地发送记录不符');
     }
     const status = oneOf(order.status, ['FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'] as const, '原委托终态');

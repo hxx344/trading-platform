@@ -7,7 +7,7 @@ import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-req
 import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
 import type { ApyxExecMode } from './exec-types.ts';
-import type { ApyxRefreshResult } from './feed.ts';
+import type { ApyxRefreshResult, ApyxResetVaultPeakResult } from './feed.ts';
 import type { ApyxFlashLoopEngine } from './flash-loop-engine.ts';
 import { validHistoryRange, type ApyxHistoryRange, type ApyxHistoryView, type ApyxSnapshotView } from './model.ts';
 
@@ -15,6 +15,7 @@ export interface ApyxViews {
   view(options?: { touch?: boolean }): ApyxSnapshotView;
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refresh(signal?: AbortSignal): Promise<ApyxRefreshResult>;
+  resetVaultShareRatePeak?(): ApyxResetVaultPeakResult;
   alertsView?(): ApyxAlertsView;
   saveAlerts?(body: unknown): ApyxAlertsView;
   testAlert?(): Promise<{ ok: true; robot: string; sentAt: number }>;
@@ -23,6 +24,27 @@ export interface ApyxViews {
   flashLoop?: ApyxFlashLoopEngine;
   flashLoopError?: string | null;
 }
+
+type ApyxExecWithResets = ApyxExecEngine & {
+  resetSupplyBaseline?: () => Promise<{
+    previousSupply: number | null;
+    previousAt: number | null;
+    baselineSupply: number | null;
+    baselineAt: number | null;
+    state: unknown;
+  }>;
+  resetVaultRatePeak?: (overridePeak?: number | null) => Promise<{
+    previousPeak: number | null;
+    peak: number | null;
+    state: unknown;
+  }>;
+};
+
+type ApyxFlashLoopWithResets = ApyxFlashLoopEngine & {
+  resetVaultRatePeak?: (overridePeak?: number | null) =>
+    | { previousPeak: number | null; peak: number | null }
+    | Promise<{ previousPeak: number | null; peak: number | null }>;
+};
 
 const EXEC_BASE = '/api/apyx/exec';
 const UNWIND_RE = /^\/api\/apyx\/exec\/positions\/([0-9A-Fa-f-]{36})\/unwind$/;
@@ -202,6 +224,29 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         },
       },
       {
+        method: 'POST',
+        path: '/api/apyx/reset-vault-rate-peak',
+        async handle(request: ModuleRequest) {
+          requireSession(request);
+          if (!apyx?.resetVaultShareRatePeak) return missing();
+          exactKeys(await request.readJson(), []);
+          const feedRes = apyx.resetVaultShareRatePeak();
+          const execCap = apyx.exec as ApyxExecWithResets | undefined;
+          const flCap = apyx.flashLoop as ApyxFlashLoopWithResets | undefined;
+          const execRes = typeof execCap?.resetVaultRatePeak === 'function'
+            ? await execCap.resetVaultRatePeak(feedRes.peak)
+            : undefined;
+          const flashLoopRes = typeof flCap?.resetVaultRatePeak === 'function'
+            ? await flCap.resetVaultRatePeak(feedRes.peak)
+            : undefined;
+          return ok({
+            ...feedRes,
+            ...(execRes ? { exec: { previousPeak: execRes.previousPeak, peak: execRes.peak } } : {}),
+            ...(flashLoopRes ? { flashLoop: { previousPeak: flashLoopRes.previousPeak, peak: flashLoopRes.peak } } : {}),
+          });
+        },
+      },
+      {
         method: 'GET',
         path: '/api/apyx/alerts',
         handle(request: ModuleRequest) {
@@ -216,6 +261,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         async handle(request: ModuleRequest) {
           requireSession(request);
           if (!apyx?.saveAlerts) return missing();
+          // HTTP 写入入口通过 alerts.save -> parseApyxAlertConfig（allowUnknown=false）严格拒绝未知字段
           return ok(apyx.saveAlerts(await request.readJson()));
         },
       },
@@ -277,6 +323,14 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         exactKeys(await request.readJson(), []);
         return ok(await exec.cancelAutoResume());
       }),
+      execRoute('POST', `${EXEC_BASE}/reset-supply-baseline`, async (exec, request) => {
+        exactKeys(await request.readJson(), []);
+        const cap = exec as ApyxExecWithResets;
+        if (typeof cap.resetSupplyBaseline !== 'function') {
+          return { status: 503, body: { code: 'exec_unavailable', message: '当前 Apyx CoW 执行引擎不支持重置供应量基线' } };
+        }
+        return ok(await cap.resetSupplyBaseline());
+      }),
       execRoute('POST', `${EXEC_BASE}/emergency-cancel`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId'], ['expectedSessionId']);
         return ok(await exec.emergencyCancel({
@@ -298,11 +352,12 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       execRoute('POST', DISMISS_RE, async (exec, request, sessionId) => {
         const match = DISMISS_RE.exec(request.url.pathname);
         if (!match) return missing();
-        const body = exactKeys(await request.readJson(), ['requestId'], ['note']);
+        const body = exactKeys(await request.readJson(), ['requestId'], ['note', 'force']);
         return ok(await exec.dismissPosition({
           requestId: requireRequestId(body.requestId),
           positionId: match[1]!,
           note: body.note,
+          ...(body.force !== undefined ? { force: body.force } : {}),
         }, sessionId));
       }),
 
@@ -376,6 +431,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
       }, 20_000),
       flRoute('POST', `${FL_BASE}/config`, async (fl, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
+        // HTTP 写入入口经 fl.saveConfig -> validateFlashLoopConfig（allowUnknown=false）严格拒绝未知字段
         return ok(await fl.saveConfig({
           requestId: requireRequestId(body.requestId),
           expectedRevision: body.expectedRevision,

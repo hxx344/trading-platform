@@ -128,22 +128,27 @@ import {
 } from './flash-loop-types.ts';
 import type { BlockHeadInfo } from './flash-loop-watcher.ts';
 import {
+  FailoverBroadcastError,
   formatRawUnits,
+  isExplicitBroadcastRpcReject,
   parseDecimalToRaw,
+  type FailoverBroadcastResult,
+  type RpcBroadcastAttempt,
 } from './wallet.ts';
 
 /** Operator 交易白名单硬上限（L084 区分开仓与减险/急停独立预算）： */
 export const MAX_FLASH_LOOP_EXEC_GAS_LIMIT = 2_200_000n;
 export const MAX_FLASH_LOOP_EXEC_FEE_WEI = 150_000_000_000_000_000n; // 0.15 ETH 常态开/平仓
 export const MAX_FLASH_LOOP_EMERGENCY_DELOOP_GAS_LIMIT = 2_600_000n;
-export const MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI = 750_000_000_000_000_000n; // 0.75 ETH L084 危机减杠杆高 Gas 预算
+export const MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI = 1_000_000_000_000_000_000n; // 1.00 ETH L084 危机减杠杆高 Gas 默认预算
+export const MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI = 2_000_000_000_000_000_000n; // 2.00 ETH L084 紧急减险/急停可配置费用绝对硬顶
 export const MAX_FLASH_LOOP_OPERATOR_REPAY_GAS_LIMIT = 450_000n;
 export const MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI = 200_000_000_000_000_000n; // 0.20 ETH L084 危机直还高 Gas 预算
 export const MAX_FLASH_LOOP_PAUSE_GAS_LIMIT = 150_000n;
-export const MAX_FLASH_LOOP_PAUSE_FEE_WEI = 150_000_000_000_000_000n; // 0.15 ETH L084 急停可在 500+ gwei 生效
+export const MAX_FLASH_LOOP_PAUSE_FEE_WEI = 150_000_000_000_000_000n; // 0.15 ETH L084 急停可在 1000+ gwei 生效
 export const MAX_FLASH_LOOP_OPERATOR_BRIBE_WEI = 1_000_000_000_000_000_000n; // 1.0 ETH 绝对软上限（须同时 <= vault.maxBribeWei）
 export const DEFAULT_FLASH_LOOP_PRIORITY_FEE_WEI = 2_000_000_000n; // 2 gwei
-export const DEFAULT_EMERGENCY_MAX_GAS_GWEI = 600;
+export const DEFAULT_EMERGENCY_MAX_GAS_GWEI = 1_500;
 
 const PRIVATE_KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -471,6 +476,7 @@ export interface FailoverFlashLoopRpc extends RpcClient {
   activeEndpointLabel(): string;
   getHighWatermark(): number;
   recordHighWatermark(blockNumber: number): void;
+  broadcastRawTransaction(rawTx: Hex, expectedHash: string, timeoutMs?: number): Promise<FailoverBroadcastResult>;
 }
 
 export interface FailoverFlashLoopRpcOptions {
@@ -563,7 +569,118 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     return true;
   }
 
+  async function broadcastRawTransaction(
+    rawTx: Hex,
+    expectedHash: string,
+    timeout = timeoutMs,
+  ): Promise<FailoverBroadcastResult> {
+    const normalizedExpected = BYTES32_RE.test(expectedHash) ? expectedHash.toLowerCase() : null;
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new RpcTransportError('RPC 请求已中止');
+    }
+    const order = orderedIndices();
+    const attempts: RpcBroadcastAttempt[] = [];
+    let causeError: unknown = null;
+
+    for (let pos = 0; pos < order.length; pos++) {
+      const idx = order[pos]!;
+      const target = clients[idx]!;
+      const startedAt = now();
+      try {
+        const res = await target.client.request('eth_sendRawTransaction', [rawTx], timeout);
+        const latencyMs = Math.max(0, now() - startedAt);
+        const echoed = typeof res === 'string' && BYTES32_RE.test(res.trim()) ? res.trim().toLowerCase() : null;
+        if (echoed && (normalizedExpected === null || echoed === normalizedExpected)) {
+          activeIdx = idx;
+          attempts.push({
+            endpointLabel: target.label,
+            disposition: 'sent',
+            txHash: echoed,
+            error: null,
+            rpcCode: null,
+            latencyMs,
+          });
+          return { outcome: 'sent', hash: echoed, txHash: echoed, attempts, error: null };
+        }
+        const msg = echoed
+          ? 'public_rpc 节点回显 txHash 与本地签名哈希不一致（L213：按原哈希保留在途并走链上权威对账）'
+          : 'public_rpc 节点返回非 32 字节 txHash（L213：按原哈希保留在途并走链上权威对账）';
+        attempts.push({
+          endpointLabel: target.label,
+          disposition: 'unknown',
+          txHash: echoed,
+          error: msg,
+          rpcCode: null,
+          latencyMs,
+        });
+        causeError = new RpcTransportError(msg);
+        target.cooldownUntil = now() + cooldownMs;
+      } catch (err) {
+        const latencyMs = Math.max(0, now() - startedAt);
+        causeError = err;
+        if (options.signal?.aborted) {
+          attempts.push({
+            endpointLabel: target.label,
+            disposition: 'unknown',
+            txHash: null,
+            error: sanitizeFlashLoopError(err),
+            rpcCode: err instanceof RpcError ? err.code : null,
+            latencyMs,
+          });
+          break;
+        }
+        const explicitReject = isExplicitBroadcastRpcReject(err);
+        attempts.push({
+          endpointLabel: target.label,
+          disposition: explicitReject ? 'rejected' : 'unknown',
+          txHash: null,
+          error: sanitizeFlashLoopError(err),
+          rpcCode: err instanceof RpcError ? err.code : null,
+          latencyMs,
+        });
+        const retryableForBroadcast = !explicitReject
+          || (err instanceof RpcError && err.code !== 3 && err.code !== -32600 && err.code !== -32602);
+        if (pos < order.length - 1 && retryableForBroadcast) {
+          target.cooldownUntil = now() + cooldownMs;
+          continue;
+        }
+        break;
+      }
+    }
+
+    const hasUnknownOutcome = attempts.some(a => a.disposition === 'unknown');
+    const allDeterministicRejected = attempts.length > 0 && !hasUnknownOutcome && attempts.every(a => a.disposition === 'rejected');
+    const outcome: 'rejected' | 'unknown' = allDeterministicRejected ? 'rejected' : 'unknown';
+    const firstUnknown = attempts.find(a => a.disposition === 'unknown');
+    const summaryMsg = hasUnknownOutcome
+      ? (attempts.some(a => a.disposition === 'rejected')
+          ? `多 RPC 广播结果不一致（${firstUnknown?.endpointLabel ?? 'rpc'} 结果不确定：${firstUnknown?.error ?? '未知错误'}，不可按后续节点拒收判未发送）`
+          : (firstUnknown?.error ?? (causeError ? sanitizeFlashLoopError(causeError) : 'public_rpc 广播结果不确定')))
+      : (attempts[attempts.length - 1]?.error ?? '全部以太坊 RPC 端点均明确拒绝交易');
+
+    return {
+      outcome,
+      hash: normalizedExpected ?? '',
+      txHash: normalizedExpected ?? '',
+      attempts,
+      error: summaryMsg,
+    };
+  }
+
   async function request(method: string, params: readonly unknown[], timeout = timeoutMs): Promise<unknown> {
+    if (method === 'eth_sendRawTransaction') {
+      const rawTx = typeof params[0] === 'string' ? params[0] : '';
+      const br = await broadcastRawTransaction(rawTx as Hex, '', timeout);
+      if (br.outcome === 'sent') return br.hash;
+      const hasUnknownOutcome = br.attempts.some(a => a.disposition === 'unknown');
+      const allDeterministicRejected = br.attempts.length > 0 && !hasUnknownOutcome && br.attempts.every(a => a.disposition === 'rejected');
+      throw new FailoverBroadcastError(br.error ?? '全部以太坊 RPC 端点广播失败', {
+        disposition: allDeterministicRejected ? 'rejected' : 'unknown',
+        hasUnknownOutcome,
+        allDeterministicRejected,
+        attempts: br.attempts,
+      });
+    }
     let lastError: unknown = null;
     for (const idx of orderedIndices()) {
       const target = clients[idx]!;
@@ -577,6 +694,16 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
             continue;
           }
           recordHighWatermark(check.num);
+        } else if (method === 'eth_blockNumber' && typeof res === 'string' && /^0x[0-9a-fA-F]+$/.test(res)) {
+          const num = Number(quantity(res));
+          if (Number.isSafeInteger(num) && num > 0) {
+            if (num < highWatermark) {
+              target.cooldownUntil = now() + cooldownMs;
+              lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
+              continue;
+            }
+            recordHighWatermark(num);
+          }
         }
         activeIdx = idx;
         return res;
@@ -592,6 +719,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
   async function batch(calls: readonly RpcCall[], timeout = timeoutMs): Promise<RpcOutcome[]> {
     let lastError: unknown = null;
     const latestBlockIdx = calls.findIndex(c => c.method === 'eth_getBlockByNumber' && c.params[0] === 'latest');
+    const blockNumIdx = calls.findIndex(c => c.method === 'eth_blockNumber');
     for (const idx of orderedIndices()) {
       const target = clients[idx]!;
       try {
@@ -606,6 +734,19 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
               continue;
             }
             recordHighWatermark(check.num);
+          }
+        } else if (blockNumIdx >= 0) {
+          const numOut = outcomes[blockNumIdx];
+          if (numOut && numOut.ok && typeof numOut.result === 'string' && /^0x[0-9a-fA-F]+$/.test(numOut.result)) {
+            const num = Number(quantity(numOut.result));
+            if (Number.isSafeInteger(num) && num > 0) {
+              if (num < highWatermark) {
+                target.cooldownUntil = now() + cooldownMs;
+                lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：节点块高(${num})低于高水位(${highWatermark})`);
+                continue;
+              }
+              recordHighWatermark(num);
+            }
           }
         }
         activeIdx = idx;
@@ -625,6 +766,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     activeEndpointLabel: () => clients[activeIdx]!.label,
     getHighWatermark: () => highWatermark,
     recordHighWatermark,
+    broadcastRawTransaction,
   };
 }
 
@@ -1664,10 +1806,14 @@ export async function readFlashLoopOnchainState(
 // Operator 交易规划与白名单签名（红线 #3 / 红线 #5 / L084 / v2）
 // ============================================================================
 
-function buildOperatorActionCalldata(action: FlashLoopOperatorAction): {
+function buildOperatorActionCalldata(
+  action: FlashLoopOperatorAction,
+  urgentGas = false,
+): {
   data: Hex;
   maxGasLimit: bigint;
   maxFeeWei: bigint;
+  hardMaxFeeWei: bigint;
   bribeWei: bigint;
   isRiskReducing: boolean;
 } {
@@ -1676,16 +1822,18 @@ function buildOperatorActionCalldata(action: FlashLoopOperatorAction): {
       data: encodeExecuteFlashLoopCall(action.params),
       maxGasLimit: MAX_FLASH_LOOP_EXEC_GAS_LIMIT,
       maxFeeWei: MAX_FLASH_LOOP_EXEC_FEE_WEI,
+      hardMaxFeeWei: MAX_FLASH_LOOP_EXEC_FEE_WEI,
       bribeWei: action.bribeWei ?? 0n,
       isRiskReducing: false,
     };
   }
   if (action.kind === 'execute_de_loop') {
-    const isEmergency = action.emergency === true;
+    const isEmergency = action.emergency === true || urgentGas === true;
     return {
       data: encodeExecuteDeLoopCall(action.params),
       maxGasLimit: isEmergency ? MAX_FLASH_LOOP_EMERGENCY_DELOOP_GAS_LIMIT : MAX_FLASH_LOOP_EXEC_GAS_LIMIT,
       maxFeeWei: isEmergency ? MAX_FLASH_LOOP_EMERGENCY_DELOOP_FEE_WEI : MAX_FLASH_LOOP_EXEC_FEE_WEI,
+      hardMaxFeeWei: isEmergency ? MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI : MAX_FLASH_LOOP_EXEC_FEE_WEI,
       bribeWei: action.bribeWei ?? 0n,
       isRiskReducing: isEmergency,
     };
@@ -1695,6 +1843,7 @@ function buildOperatorActionCalldata(action: FlashLoopOperatorAction): {
       data: encodeOperatorRepayCall(action.params),
       maxGasLimit: MAX_FLASH_LOOP_OPERATOR_REPAY_GAS_LIMIT,
       maxFeeWei: MAX_FLASH_LOOP_OPERATOR_REPAY_FEE_WEI,
+      hardMaxFeeWei: MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI,
       bribeWei: action.bribeWei ?? 0n,
       isRiskReducing: true,
     };
@@ -1703,6 +1852,7 @@ function buildOperatorActionCalldata(action: FlashLoopOperatorAction): {
     data: encodeEmergencyPauseCall(),
     maxGasLimit: MAX_FLASH_LOOP_PAUSE_GAS_LIMIT,
     maxFeeWei: MAX_FLASH_LOOP_PAUSE_FEE_WEI,
+    hardMaxFeeWei: MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI,
     bribeWei: 0n,
     isRiskReducing: true,
   };
@@ -1715,8 +1865,15 @@ function gweiToWei(gwei: number): bigint {
 
 export interface PlanFlashLoopOperatorTxOptions {
   maxGasGwei?: number;
-  /** L084：减险/急停专用更高 maxGasGwei 上限（默认 600 gwei）。 */
+  /**
+   * L084：显式开启紧急减险高 Gas 通道（仅对减险动作 execute_de_loop / operator_repay / emergency_pause 生效，严禁放宽 execute_flash_loop 开仓）。
+   * 与 action.emergency === true 等效，任一为 true 即激活紧急减险独立上限。
+   */
+  urgentGas?: boolean;
+  /** L084：减险/急停专用更高 maxGasGwei 上限（默认 1500 gwei）。 */
   emergencyMaxGasGwei?: number;
+  /** L084：减险/急停专用可配置最坏 Gas 费硬顶（wei，最高不超过 MAX_FLASH_LOOP_EMERGENCY_HARD_FEE_WEI = 2.0 ETH）。 */
+  emergencyMaxFeeWei?: bigint;
   priorityFeeGwei?: number;
   /** 可选直接以 wei 指定优先小费（优先于 priorityFeeGwei）。 */
   priorityFeeWei?: bigint;
@@ -1755,7 +1912,18 @@ export async function planFlashLoopOperatorTx(
     throw new ContractError(400, 'wallet_confusion', '冷热分权拦截：Operator 与 Vault 地址不能相同');
   }
 
-  const built = buildOperatorActionCalldata(action);
+  const built = buildOperatorActionCalldata(action, options.urgentGas === true);
+  let effectiveMaxFeeWei = built.maxFeeWei;
+  if (built.isRiskReducing && options.emergencyMaxFeeWei !== undefined) {
+    if (options.emergencyMaxFeeWei <= 0n || options.emergencyMaxFeeWei > built.hardMaxFeeWei) {
+      throw new ContractError(
+        400,
+        'invalid_gas',
+        `emergencyMaxFeeWei 须在 (0, ${(Number(built.hardMaxFeeWei) / 1e18).toFixed(2)} ETH] 范围内`,
+      );
+    }
+    effectiveMaxFeeWei = options.emergencyMaxFeeWei;
+  }
   const maxBribeCapRaw = options.maxBribeWeiCap ?? 0n;
   if (maxBribeCapRaw < 0n || maxBribeCapRaw > MORPHO_LOOP_MAX_BRIBE_WEI) {
     throw new ContractError(400, 'invalid_bribe', 'maxBribeWeiCap 超出合法范围');
@@ -1926,16 +2094,31 @@ export async function planFlashLoopOperatorTx(
     throw new ContractError(409, 'gas_too_high', '优先费高于配置的 maxGasGwei 上限');
   }
 
+  const minRequiredMaxFeePerGas = baseFee + priorityFee;
   let maxFeePerGas = baseFee * 2n + priorityFee;
   if (maxGasWeiCap !== null) {
-    if (baseFee + priorityFee > maxGasWeiCap) {
+    if (minRequiredMaxFeePerGas > maxGasWeiCap) {
       throw new ContractError(409, 'gas_too_high', `当前主网 baseFee + 小费已超出 maxGasGwei（${effectiveMaxGasGwei} gwei）上限`);
     }
     if (maxFeePerGas > maxGasWeiCap) maxFeePerGas = maxGasWeiCap;
   }
+  // L084：紧急减险交易若 2x baseFee 缓冲触及费用顶或 Operator 余额，但当前 baseFee + priorityFee 本身在预算内，
+  // 收缩 maxFeePerGas 至可承受上限（不低于 baseFee + priorityFee），避免高 Gas 期因 2x 系数误拦自救！
+  if (built.isRiskReducing) {
+    const capByFee = effectiveMaxFeeWei / gasLimit;
+    if (maxFeePerGas > capByFee && capByFee >= minRequiredMaxFeePerGas) {
+      maxFeePerGas = capByFee;
+    }
+    if (ethWei > lockedBribeWei) {
+      const capByBalance = (ethWei - lockedBribeWei) / gasLimit;
+      if (maxFeePerGas > capByBalance && capByBalance >= minRequiredMaxFeePerGas) {
+        maxFeePerGas = capByBalance;
+      }
+    }
+  }
   const worstFeeWei = gasLimit * maxFeePerGas;
-  if (worstFeeWei > built.maxFeeWei) {
-    throw new ContractError(409, 'fee_too_high', `最坏 Gas 费超过硬上限 ${(Number(built.maxFeeWei) / 1e18).toFixed(2)} ETH`);
+  if (worstFeeWei > effectiveMaxFeeWei) {
+    throw new ContractError(409, 'fee_too_high', `最坏 Gas 费超过硬上限 ${(Number(effectiveMaxFeeWei) / 1e18).toFixed(2)} ETH`);
   }
   // 红线 #5：Operator 自身 ETH 必须覆盖 worstFeeWei + lockedBribeWei，绝不动用金库本金
   const totalEthNeeded = worstFeeWei + lockedBribeWei;
@@ -1945,7 +2128,9 @@ export async function planFlashLoopOperatorTx(
 
   const finalAction: FlashLoopOperatorAction = action.kind === 'emergency_pause'
     ? action
-    : { ...action, bribeWei: lockedBribeWei };
+    : action.kind === 'execute_de_loop' && built.isRiskReducing
+      ? { ...action, emergency: true, bribeWei: lockedBribeWei }
+      : { ...action, bribeWei: lockedBribeWei };
 
   return {
     kind: finalAction.kind,
@@ -1960,7 +2145,7 @@ export async function planFlashLoopOperatorTx(
     bribeWei: lockedBribeWei.toString(),
     maxBribeWeiCap: effectiveMaxBribeCap.toString(),
     worstFeeWei: worstFeeWei.toString(),
-    maxFeeWeiCap: built.maxFeeWei.toString(),
+    maxFeeWeiCap: effectiveMaxFeeWei.toString(),
     maxGasLimitCap: built.maxGasLimit.toString(),
     tx: {
       chainId: ETH_MAINNET_CHAIN_ID,
@@ -2020,7 +2205,9 @@ export function signFlashLoopOperatorTx(
   if (plan.tx.maxPriorityFeePerGas < 0n || plan.tx.maxPriorityFeePerGas > plan.tx.maxFeePerGas) {
     throw new Error('白名单拦截：优先费超出 maxFeePerGas 范围');
   }
-  if (plan.tx.maxFeePerGas <= 0n || plan.tx.gasLimit * plan.tx.maxFeePerGas > expected.maxFeeWei) {
+  const planFeeCap = /^\d+$/.test(plan.maxFeeWeiCap) ? BigInt(plan.maxFeeWeiCap) : expected.maxFeeWei;
+  const effectiveFeeCap = planFeeCap > expected.hardMaxFeeWei ? expected.hardMaxFeeWei : planFeeCap;
+  if (effectiveFeeCap <= 0n || plan.tx.maxFeePerGas <= 0n || plan.tx.gasLimit * plan.tx.maxFeePerGas > effectiveFeeCap) {
     throw new Error('白名单拦截：Operator 交易最坏费用超过安全硬上限');
   }
 

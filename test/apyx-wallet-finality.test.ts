@@ -9,9 +9,11 @@ import type { ApyxApproveTxRecord, ApyxVaultTxRecord } from '../src/apyx/exec-ty
 import { inspectWalletTx } from '../src/apyx/inspect-wallet-tx.ts';
 import { AbiCoder, Interface } from 'ethers';
 import {
+  FailoverBroadcastError,
   MAX_APPROVE_FEE_WEI,
   MAX_VAULT_URGENT_OP_FEE_WEI,
   MAX_VAULT_URGENT_SIMPLE_FEE_WEI,
+  broadcastSignedTransaction,
   checkApproveReceipt,
   checkLegacyNonceBeforeSigning,
   checkProvisionalBlockStillCanonical,
@@ -33,7 +35,7 @@ import { APYX_CONTRACTS, COW_CONTRACTS } from '../src/apyx/contracts.ts';
 import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { computeRuntimeCodeHash } from '../src/apyx/vault-codec.ts';
 import { abiEncode, addressOf, bytesOf, eventTopic, toQuantity } from '../src/mev/codec.ts';
-import { RpcError, type RpcClient } from '../src/mev/rpc.ts';
+import { RpcError, RpcTransportError, type RpcClient } from '../src/mev/rpc.ts';
 
 const sender = '0x' + '11'.repeat(20);
 const original = '0x' + '22'.repeat(32);
@@ -609,4 +611,335 @@ test('P1-12 多 RPC 故障转移、P1-10 L084 高 Gas 减险预算与 eth_feeHis
   canonHash100 = '0x' + 'ee'.repeat(32);
   assert.equal(await checkProvisionalBlockStillCanonical(provRpc, 100, blockHash(100)), 'reorged');
   assert.equal(await readOnchainCowProvisionalFill(provRpc, ordRef, sold, bought, 2), null, '非规范分叉块不得触发预对冲');
+});
+
+test('P1 #1：多 RPC 故障转移广播严禁被后续节点明确拒收覆盖先前节点超时/不确定，仅全节点明确拒收才判 rejected', async () => {
+  const signed = { raw: '0x02f800' as const, hash: original, nonce: 12 };
+
+  // 1) Endpoint A 超时（unknown）+ Endpoint B 明确拒收（insufficient funds）-> 必须判 unknown（保留双节点诊断与 txHash/nonce）
+  const rpcATimeoutBReject = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcTransportError('RPC 请求超过 12000 毫秒');
+          throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resATimeoutBReject = await broadcastSignedTransaction(rpcATimeoutBReject, signed);
+  assert.equal(resATimeoutBReject.outcome, 'unknown', 'A 超时 + B 明确拒收绝不能覆盖成 rejected');
+  assert.equal(resATimeoutBReject.txHash, original);
+  assert.equal(resATimeoutBReject.nonce, 12);
+  assert.equal(resATimeoutBReject.hasUnknownOutcome, true);
+  assert.equal(resATimeoutBReject.allDeterministicRejected, false);
+  assert.equal(resATimeoutBReject.attempts.length, 2);
+  assert.equal(resATimeoutBReject.attempts[0]?.endpointLabel, 'rpc-a.example.test');
+  assert.equal(resATimeoutBReject.attempts[0]?.disposition, 'unknown');
+  assert.equal(resATimeoutBReject.attempts[1]?.endpointLabel, 'rpc-b.example.test');
+  assert.equal(resATimeoutBReject.attempts[1]?.disposition, 'rejected');
+
+  // 直接走 failoverRpc.request('eth_sendRawTransaction', ...)（全新实例，A 超时 + B 明确拒收）同样抛出结构化 FailoverBroadcastError（非原始 RpcError）
+  const rpcATimeoutBRejectDirect = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcTransportError('RPC 请求超过 12000 毫秒');
+          throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  await assert.rejects(
+    () => rpcATimeoutBRejectDirect.request('eth_sendRawTransaction', [signed.raw]),
+    (err: unknown) => {
+      assert.ok(err instanceof FailoverBroadcastError);
+      assert.equal(err.disposition, 'unknown');
+      assert.equal(err.hasUnknownOutcome, true);
+      assert.equal(err.allDeterministicRejected, false);
+      assert.equal(err.attempts.length, 2);
+      return true;
+    },
+  );
+
+  // 2) Endpoint A 断连/503 + Endpoint B 返回 -32602（不可重试错误）-> 仍须保留 A 的 unknown，绝不判 rejected
+  const rpcA503BInvalid = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcTransportError('RPC 返回 HTTP 503');
+          throw new RpcError(-32602, 'invalid params', null);
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resA503BInvalid = await broadcastSignedTransaction(rpcA503BInvalid, signed);
+  assert.equal(resA503BInvalid.outcome, 'unknown');
+  assert.equal(resA503BInvalid.attempts.map(a => a.disposition).join(','), 'unknown,rejected');
+
+  // 3) Endpoint A 明确拒收 + Endpoint B 超时 -> 同样必须判 unknown
+  const rpcARejectBTimeout = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+          throw new RpcTransportError('RPC 连接失败：ECONNRESET');
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resARejectBTimeout = await broadcastSignedTransaction(rpcARejectBTimeout, signed);
+  assert.equal(resARejectBTimeout.outcome, 'unknown');
+  assert.equal(resARejectBTimeout.attempts.map(a => a.disposition).join(','), 'rejected,unknown');
+
+  // 4) Endpoint A 明确拒收 + Endpoint B 明确拒收（全部尝试均确定性拒收且零不确定）-> 唯一合法 rejected
+  const rpcAllReject = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+          throw new RpcError(-32000, 'max fee per gas less than block base fee', null);
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resAllReject = await broadcastSignedTransaction(rpcAllReject, signed);
+  assert.equal(resAllReject.outcome, 'rejected');
+  assert.equal(resAllReject.txHash, original);
+  assert.equal(resAllReject.nonce, 12);
+  assert.equal(resAllReject.attempts.length, 2);
+  assert.ok(resAllReject.attempts.every(a => a.disposition === 'rejected'));
+
+  // 5) Endpoint A 超时 + Endpoint B 受理并回显匹配哈希 -> sent，同时保留 A 的超时诊断
+  const rpcATimeoutBSent = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) throw new RpcTransportError('RPC 请求超过 12000 毫秒');
+          return original;
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resATimeoutBSent = await broadcastSignedTransaction(rpcATimeoutBSent, signed);
+  assert.equal(resATimeoutBSent.outcome, 'sent');
+  assert.equal(resATimeoutBSent.hash, original);
+  assert.equal(resATimeoutBSent.attempts.map(a => a.disposition).join(','), 'unknown,sent');
+
+  // 6) Endpoint A 回显错号哈希 + Endpoint B 明确拒收 -> 必须判 unknown（L213）
+  const rpcAMismatchBReject = createFailoverEthMainnetRpc(
+    ['https://rpc-a.example.test', 'https://rpc-b.example.test'],
+    {
+      createClient: url => ({
+        async request() {
+          if (url.includes('rpc-a')) return other;
+          throw new RpcError(-32000, 'insufficient funds for gas * price + value', null);
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  const resAMismatchBReject = await broadcastSignedTransaction(rpcAMismatchBReject, signed);
+  assert.equal(resAMismatchBReject.outcome, 'unknown');
+  assert.equal(resAMismatchBReject.txHash, original);
+  assert.equal(resAMismatchBReject.attempts[0]?.disposition, 'unknown');
+  assert.equal(resAMismatchBReject.attempts[1]?.disposition, 'rejected');
+
+  // 7) 单普通 RPC 返回 nonce too low 或错号 -> 同样返回 unknown 且保留 txHash/nonce
+  const plainNonceLow: RpcClient = {
+    async request() { throw new RpcError(-32000, 'nonce too low', null); },
+    async batch() { return []; },
+  };
+  const resNonceLow = await broadcastSignedTransaction(plainNonceLow, signed);
+  assert.equal(resNonceLow.outcome, 'unknown');
+  assert.equal(resNonceLow.txHash, original);
+  assert.equal(resNonceLow.nonce, 12);
+  assert.match(resNonceLow.reason, /nonce too low/i);
+});
+
+test('P2：CoW 多 RPC 故障转移自动识别并降级返回 HTTP 200 但区块落后或时间戳陈旧的滞后节点', async () => {
+  let now = 1_800_000_000_000;
+  const nowSec = () => Math.floor(now / 1000);
+  const cooldowns = new Map<string, number>();
+
+  // 1) 主节点返回 HTTP 200 但 eth_blockNumber 落后备节点 50 块 -> 首轮跨节点比对即识别滞后、冷却主节点并切至备节点
+  let laggingCalls = 0;
+  let freshCalls = 0;
+  let laggingHeight = 20_000_000;
+  const freshHeight = 20_000_050;
+  const makeHeightFailover = () => createFailoverEthMainnetRpc(
+    ['https://lagging.rpc.test', 'https://fresh.rpc.test'],
+    {
+      now: () => now,
+      cooldownMs: 30_000,
+      cooldowns,
+      maxBlockLag: 2,
+      createClient: url => ({
+        async request(method) {
+          if (url.includes('lagging')) {
+            laggingCalls++;
+            if (method === 'eth_blockNumber') return toQuantity(laggingHeight);
+            if (method === 'eth_chainId') return '0x1';
+            return 'lagging';
+          }
+          freshCalls++;
+          if (method === 'eth_blockNumber') return toQuantity(freshHeight);
+          if (method === 'eth_chainId') return '0x1';
+          return 'fresh';
+        },
+        async batch(calls) {
+          if (url.includes('lagging')) {
+            laggingCalls++;
+            return calls.map(c => ({ ok: true as const, result: c.method === 'eth_blockNumber' ? toQuantity(laggingHeight) : '0x1' }));
+          }
+          freshCalls++;
+          return calls.map(c => ({ ok: true as const, result: c.method === 'eth_blockNumber' ? toQuantity(freshHeight) : '0x1' }));
+        },
+      }),
+    },
+  );
+
+  const bn1 = await makeHeightFailover().request('eth_blockNumber', []);
+  assert.equal(bn1, toQuantity(freshHeight), '滞后 50 块的主节点即使返回 HTTP 200 也必须被降级切至备节点');
+  assert.equal(makeHeightFailover().getHighWatermark(), freshHeight);
+  // 冷却期内后续普通请求（eth_chainId）不再命中滞后主节点
+  const lagBefore = laggingCalls;
+  assert.equal(await makeHeightFailover().request('eth_chainId', []), '0x1');
+  assert.equal(laggingCalls, lagBefore, '滞后主节点冷却期间应跳过');
+
+  // 冷却过期后，新建实例经共享 cooldowns 保留最高水位：主节点仍落后时直接拒收并再次冷却
+  now += 31_000;
+  laggingHeight = 20_000_010;
+  const bn2 = await makeHeightFailover().request('eth_blockNumber', []);
+  assert.equal(bn2, toQuantity(freshHeight));
+  assert.ok((cooldowns.get('https://lagging.rpc.test') ?? 0) > now, '仍落后的主节点须被重新冷却');
+
+  // 2) 主节点 eth_getBlockByNumber('latest') 与 Multicall3 区块时间戳陈旧（>120s）-> 自动切换至新鲜备节点
+  const tsCooldowns = new Map<string, number>();
+  const staleTsSec = nowSec() - 300;
+  const freshTsSec = nowSec() - 6;
+  const tsFailover = createFailoverEthMainnetRpc(
+    ['https://stale-ts.rpc.test', 'https://good-ts.rpc.test'],
+    {
+      now: () => now,
+      cooldowns: tsCooldowns,
+      createClient: url => ({
+        async request(method) {
+          if (method === 'eth_getBlockByNumber') {
+            return url.includes('stale-ts')
+              ? { number: toQuantity(20_000_000), timestamp: toQuantity(staleTsSec) }
+              : { number: toQuantity(20_000_060), timestamp: toQuantity(freshTsSec) };
+          }
+          if (method === 'eth_blockNumber') {
+            return url.includes('stale-ts') ? toQuantity(20_000_000) : toQuantity(20_000_060);
+          }
+          return '0x1';
+        },
+        async batch(calls) {
+          return calls.map(c => {
+            if (c.method === 'eth_getBlockByNumber') {
+              return {
+                ok: true as const,
+                result: url.includes('stale-ts')
+                  ? { number: toQuantity(20_000_000), timestamp: toQuantity(staleTsSec) }
+                  : { number: toQuantity(20_000_060), timestamp: toQuantity(freshTsSec) },
+              };
+            }
+            return { ok: true as const, result: '0x1' };
+          });
+        },
+      }),
+    },
+  );
+  const latestBlock = await tsFailover.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+  assert.equal(latestBlock.number, toQuantity(20_000_060));
+  assert.ok((tsCooldowns.get('https://stale-ts.rpc.test') ?? 0) > now);
+
+  // 2b) Multicall3 (readOnchainVaultWalletState) 批量读取命中时间戳陈旧的主节点 -> 自动冷却并故障转移至新鲜备节点
+  const mcCoder = AbiCoder.defaultAbiCoder();
+  const mcIface2 = new Interface([
+    'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[])',
+  ]);
+  const mcCooldowns = new Map<string, number>();
+  const vaultCodeHex = '0x600160005260206000f3';
+  const vaultCodeHash2 = computeRuntimeCodeHash(vaultCodeHex);
+  const mcFailover = createFailoverEthMainnetRpc(
+    ['https://mc-stale.rpc.test', 'https://mc-fresh.rpc.test'],
+    {
+      now: () => now,
+      cooldowns: mcCooldowns,
+      createClient: url => ({
+        async request(method) {
+          if (method === 'eth_blockNumber') return url.includes('mc-stale') ? toQuantity(20_000_000) : toQuantity(20_000_070);
+          return '0x1';
+        },
+        async batch(calls) {
+          return calls.map(c => {
+            if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+            if (c.method === 'eth_getTransactionCount') return { ok: true as const, result: '0x2' };
+            if (c.method === 'eth_getCode') return { ok: true as const, result: vaultCodeHex };
+            if (c.method === 'eth_call') {
+              const callObj = c.params[0] as { to?: string };
+              if (callObj.to?.toLowerCase() === APYX_CONTRACTS.multicall3.toLowerCase()) {
+                const isStale = url.includes('mc-stale');
+                const res = [
+                  { success: true, returnData: mcCoder.encode(['uint256'], [isStale ? 20_000_000n : 20_000_070n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [BigInt(isStale ? staleTsSec : freshTsSec)]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [10n ** 18n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [1_000_000n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [1_000_000n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                  { success: true, returnData: mcCoder.encode(['uint256'], [0n]) },
+                ];
+                return { ok: true as const, result: mcIface2.encodeFunctionResult('aggregate3', [res]) };
+              }
+              return { ok: false as const, error: new RpcError(3, 'execution reverted', null) };
+            }
+            return { ok: true as const, result: '0x0' };
+          });
+        },
+      }),
+    },
+  );
+  const mcState = await readOnchainVaultWalletState(
+    mcFailover,
+    vault,
+    sender,
+    vaultCodeHash2,
+    { domainName: 'VaultCore', domainVersion: '1' },
+    () => now,
+  );
+  assert.equal(mcState.onchain.blockNumber, 20_000_070, 'Multicall3 命中陈旧主节点须自动切到新鲜备节点');
+  assert.ok((mcCooldowns.get('https://mc-stale.rpc.test') ?? 0) > now);
+
+  // 3) 全部节点均返回陈旧时间戳 -> fail-closed 抛出 RpcTransportError（绝不静默采信陈旧链头）
+  const allStaleRpc = createFailoverEthMainnetRpc(
+    ['https://stale-1.rpc.test', 'https://stale-2.rpc.test'],
+    {
+      now: () => now,
+      createClient: () => ({
+        async request() {
+          return { number: toQuantity(20_000_000), timestamp: toQuantity(staleTsSec) };
+        },
+        async batch() { return []; },
+      }),
+    },
+  );
+  await assert.rejects(
+    () => allStaleRpc.request('eth_getBlockByNumber', ['latest', false]),
+    err => err instanceof RpcTransportError && /区块时间滞后/.test(err.message),
+  );
 });

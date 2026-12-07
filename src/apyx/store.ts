@@ -11,6 +11,7 @@ import {
   APYX_ALERT_HISTORY_MAX,
   DEFAULT_APYX_ALERT_CONFIG,
   parseApyxAlertConfig,
+  parsePersistedApyxAlertConfig,
   type ApyxAlertConfig,
   type ApyxAlertConfigRecord,
   type ApyxAlertHistoryRow,
@@ -34,6 +35,39 @@ export const APYX_SAMPLE_RETENTION_MS = APYX_SAMPLE_RETENTION_DAYS * 86_400_000;
 export const APYX_PRUNE_INTERVAL_MS = 60 * 60_000;
 export const APYX_MAX_HISTORY_POINTS = 720;
 export const APYX_MEM_SAMPLE_LIMIT = 2_016; // 7 天 × 288 桶/天
+export const APYX_TRANSIENT_DEGRADE_THRESHOLD = 3;
+export const APYX_RECOVERY_RETRY_MS = 30_000;
+export const APYX_MAX_RECOVERY_RETRY_MS = 300_000;
+
+export interface ApyxStorageErrorEvent {
+  action: string;
+  message: string;
+  transient: boolean;
+  degraded: boolean;
+  consecutiveErrors: number;
+}
+
+/** 区分瞬时 SQLite 冲突/IO 错误与结构性/致命损坏错误，防止单次 SQLITE_BUSY 永久降级内存态。 */
+export function isTransientSqliteError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    const msg = String(error ?? '').toLowerCase();
+    return /sqlite_busy|sqlite_locked|sqlite_protocol|sqlite_ioerr|database is locked|database table is locked|ebusy|eagain/.test(msg);
+  }
+  const rec = error as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
+  const errcode = typeof rec.errcode === 'number' ? rec.errcode : null;
+  // SQLite primary result codes: 5=SQLITE_BUSY, 6=SQLITE_LOCKED, 10=SQLITE_IOERR, 15=SQLITE_PROTOCOL
+  if (errcode !== null) {
+    const primary = errcode & 0xff;
+    if (primary === 5 || primary === 6 || primary === 10 || primary === 15) return true;
+    // 11=SQLITE_CORRUPT, 13=SQLITE_FULL, 14=SQLITE_CANTOPEN, 26=SQLITE_NOTADB, 8=SQLITE_READONLY
+    if (primary === 8 || primary === 11 || primary === 13 || primary === 14 || primary === 26) return false;
+  }
+  const combined = `${String(rec.code ?? '')} ${String(rec.errstr ?? '')} ${String(rec.message ?? '')}`.toLowerCase();
+  if (/no such table|sqlite_corrupt|malformed|not a database|sqlite_cantopen|sqlite_readonly|sqlite_full|enoent|enotdir|eacces|eperm|enospc/.test(combined)) {
+    return false;
+  }
+  return /sqlite_busy|sqlite_locked|sqlite_protocol|sqlite_ioerr|database is locked|database table is locked|\bbusy\b|ebusy|eagain|emfile|enfile/.test(combined);
+}
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
@@ -102,6 +136,16 @@ export interface ApyxStoreOptions {
   dir?: string;
   now?: () => number;
   log?: (line: string) => void;
+  /** SQLite busy_timeout（毫秒，默认 2000）。 */
+  busyTimeoutMs?: number;
+  /** 连续多少次瞬时 SQLite 错误才进入临时降级（默认 3，避免单次锁冲突永久放弃磁盘库）。 */
+  transientDegradeThreshold?: number;
+  /** 降级后首次尝试重连 SQLite 的退避时长（毫秒，默认 30,000，指数退避上限 300,000）。 */
+  recoveryRetryMs?: number;
+  /** SQLite 发生瞬时错误或降级时的运维通知回调。 */
+  onStorageError?: (event: ApyxStorageErrorEvent) => void;
+  /** SQLite 从瞬时错误或降级态自动恢复时的回调。 */
+  onStorageRecover?: (message: string) => void;
 }
 
 export interface ApyxStore extends ApyxAlertPersistence {
@@ -113,8 +157,8 @@ export interface ApyxStore extends ApyxAlertPersistence {
   checkpointOracleScan(phase: string, scan: OracleScan, attempted: readonly bigint[], missing: readonly bigint[]): boolean;
   status(backfillState?: ApyxStorageStatus['backfillState']): ApyxStorageStatus;
   history(range: ApyxHistoryRange, now: number, backfillState?: ApyxStorageStatus['backfillState']): ApyxHistoryView;
-  /** 读取历史样本库（apyx_samples）中观测到的最大 apyVaultRate，供重启恢复净值峰值基线（零库结构变更）。 */
-  maxObservedVaultRate?(): number | null;
+  /** 读取历史样本库（apyx_samples）中观测到的最大 apyVaultRate，可选按 sinceAt 过滤重置后的样本。 */
+  maxObservedVaultRate?(sinceAt?: number | null): number | null;
   close(): void;
 }
 
@@ -213,7 +257,19 @@ function rowToSample(row: SqlSampleRow): ApyxSamplePoint {
 
 export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   const filePath = options.dir ? join(options.dir, APYX_DB_FILE) : null;
+  const clock = options.now ?? Date.now;
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const busyTimeoutMs = typeof options.busyTimeoutMs === 'number' && Number.isFinite(options.busyTimeoutMs) && options.busyTimeoutMs >= 0
+    ? Math.round(options.busyTimeoutMs)
+    : 2_000;
+  const transientDegradeThreshold = typeof options.transientDegradeThreshold === 'number' && Number.isSafeInteger(options.transientDegradeThreshold) && options.transientDegradeThreshold >= 1
+    ? options.transientDegradeThreshold
+    : APYX_TRANSIENT_DEGRADE_THRESHOLD;
+  const recoveryRetryMs = typeof options.recoveryRetryMs === 'number' && Number.isFinite(options.recoveryRetryMs) && options.recoveryRetryMs >= 0
+    ? Math.round(options.recoveryRetryMs)
+    : APYX_RECOVERY_RETRY_MS;
+  const onStorageError = options.onStorageError;
+  const onStorageRecover = options.onStorageRecover;
 
   let db: DatabaseSync | null = null;
   type SqlStmt = ReturnType<DatabaseSync['prepare']>;
@@ -222,6 +278,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     oracleStats: SqlStmt;
     sampleStats: SqlStmt;
     maxVaultRate: SqlStmt;
+    maxVaultRateSince: SqlStmt;
     upsertSample: SqlStmt;
     insertRound: SqlStmt;
     hasRound: SqlStmt;
@@ -252,6 +309,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   let degraded = false;
   let dbError: string | null = null;
   let closed = false;
+  let consecutiveTransientErrors = 0;
+  let recoveryAttempts = 0;
+  let nextRecoveryAt = 0;
+  let lastErrorNotifyAt = 0;
 
   let bootMaxBucketAt: number | null = null;
   let lastWrittenBucketAt: number | null = null;
@@ -277,10 +338,43 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     historyCache.clear();
   }
 
-  function degrade(action: string, error: unknown): void {
+  function recordDbSuccess(): void {
+    if (consecutiveTransientErrors === 0 && (degraded || dbError === null)) return;
+    consecutiveTransientErrors = 0;
+    dbError = null;
+    invalidateReadCache();
+    const msg = 'Apyx 历史库 SQLite 瞬时错误已恢复，持续持久化正常';
+    log(`apyx: ${msg}`);
+    try { onStorageRecover?.(msg); } catch { /* ignore */ }
+  }
+
+  function handleDbError(action: string, error: unknown, opts?: { forceDegrade?: boolean }): void {
     const raw = error instanceof Error ? error.message : String(error);
+    const transient = !opts?.forceDegrade && isTransientSqliteError(error) && db !== null;
+    const t = clock();
+    if (transient) {
+      consecutiveTransientErrors += 1;
+      if (consecutiveTransientErrors < transientDegradeThreshold) {
+        const reason = `Apyx 历史库${action}遇到瞬时错误（第 ${consecutiveTransientErrors}/${transientDegradeThreshold} 次，保留 SQLite 连接稍后重试）：${raw.slice(0, 160)}`;
+        dbError = reason;
+        invalidateReadCache();
+        log(`apyx: ${reason}`);
+        try {
+          onStorageError?.({
+            action,
+            message: reason,
+            transient: true,
+            degraded: false,
+            consecutiveErrors: consecutiveTransientErrors,
+          });
+        } catch { /* ignore */ }
+        return;
+      }
+    }
+
+    const wasDegraded = degraded;
     const reason = `Apyx 历史库${action}失败，已降级为内存缓存：${raw.slice(0, 160)}`;
-    if (!degraded) log(`apyx: ${reason}`);
+    if (!wasDegraded) log(`apyx: ${reason}`);
     degraded = true;
     dbError = reason;
     stmts = null;
@@ -289,18 +383,38 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       try { db.close(); } catch { /* ignore */ }
       db = null;
     }
+    const backoff = Math.min(APYX_MAX_RECOVERY_RETRY_MS, recoveryRetryMs * (2 ** Math.min(recoveryAttempts, 4)));
+    recoveryAttempts += 1;
+    nextRecoveryAt = t + backoff;
+    if (!wasDegraded || t - lastErrorNotifyAt >= 60_000) {
+      lastErrorNotifyAt = t;
+      try {
+        onStorageError?.({
+          action,
+          message: reason,
+          transient: isTransientSqliteError(error),
+          degraded: true,
+          consecutiveErrors: Math.max(1, consecutiveTransientErrors),
+        });
+      } catch { /* ignore */ }
+    }
   }
 
   function openDb(): DatabaseSync | null {
-    if (closed || degraded || !filePath) return null;
+    if (closed || !filePath) return null;
     if (db) return db;
+    const wasDegraded = degraded;
+    if (degraded && clock() < nextRecoveryAt) return null;
     let conn: DatabaseSync | null = null;
     try {
       conn = new DatabaseSync(filePath);
       conn.exec(SCHEMA_SQL);
+      if (busyTimeoutMs !== 2_000) {
+        conn.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`);
+      }
       const maxRow = conn.prepare('SELECT MAX(bucket_at) AS max_bucket FROM apyx_samples').get() as { max_bucket?: number | null } | undefined;
       if (typeof maxRow?.max_bucket === 'number' && Number.isFinite(maxRow.max_bucket)) {
-        bootMaxBucketAt = maxRow.max_bucket;
+        bootMaxBucketAt = bootMaxBucketAt === null ? maxRow.max_bucket : Math.max(bootMaxBucketAt, maxRow.max_bucket);
       }
       stmts = {
         pruneSamples: conn.prepare('DELETE FROM apyx_samples WHERE bucket_at < ?'),
@@ -308,6 +422,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           (SELECT MIN(updated_at) FROM oracle_rounds) AS min_at, (SELECT MAX(updated_at) FROM oracle_rounds) AS max_at`),
         sampleStats: conn.prepare('SELECT COUNT(*) AS cnt, MIN(bucket_at) AS min_at, MAX(bucket_at) AS max_at FROM apyx_samples'),
         maxVaultRate: conn.prepare('SELECT MAX(apy_vault_rate) AS peak FROM apyx_samples WHERE apy_vault_rate IS NOT NULL AND apy_vault_rate > 0'),
+        maxVaultRateSince: conn.prepare('SELECT MAX(apy_vault_rate) AS peak FROM apyx_samples WHERE bucket_at >= ? AND apy_vault_rate IS NOT NULL AND apy_vault_rate > 0'),
         upsertSample: conn.prepare(`
           INSERT OR REPLACE INTO apyx_samples (
             bucket_at, capped_cr, apx_usd, apy_in_apx, apy_vault_rate, apy_implied_usd, strc_usd,
@@ -355,7 +470,17 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         `),
       };
       db = conn;
+      degraded = false;
+      dbError = null;
+      consecutiveTransientErrors = 0;
+      recoveryAttempts = 0;
+      nextRecoveryAt = 0;
       invalidateReadCache();
+      if (wasDegraded) {
+        const msg = 'Apyx 历史库已从降级状态自动恢复 SQLite 持久化';
+        log(`apyx: ${msg}`);
+        try { onStorageRecover?.(msg); } catch { /* ignore */ }
+      }
       return db;
     } catch (error) {
       stmts = null;
@@ -363,9 +488,18 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       if (conn) {
         try { conn.close(); } catch { /* ignore */ }
       }
-      degrade('打开', error);
+      handleDbError('打开', error, { forceDegrade: true });
       return null;
     }
+  }
+
+  /** 读取时若当前处于临时降级且已过重试窗口，自动尝试恢复 SQLite 连接；正常未建库时保持延迟建库。 */
+  function activeDbForRead(): DatabaseSync | null {
+    if (closed) return null;
+    if (degraded && filePath && clock() >= nextRecoveryAt) {
+      return openDb();
+    }
+    return !degraded && db ? db : null;
   }
 
   // 仅恢复采样桶边界（L214）。历史轮次按主键分段核对。
@@ -392,9 +526,12 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   }
 
   function readStatus(backfillState: ApyxStorageStatus['backfillState'] = 'idle'): ApyxStorageStatus {
+    if (degraded && filePath && clock() >= nextRecoveryAt) {
+      openDb();
+    }
     if (degraded && backfillState === 'done') backfillState = 'partial';
     if (statusCache) return { ...statusCache, backfillState };
-    const conn = !degraded && db ? db : null;
+    const conn = activeDbForRead();
     const prepared = conn ? stmts : null;
     if (conn && prepared) {
       try {
@@ -404,6 +541,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         const s = prepared.sampleStats.get() as {
           cnt?: number; min_at?: number | null; max_at?: number | null;
         };
+        recordDbSuccess();
         statusCache = {
           persisted: true,
           degraded: false,
@@ -417,7 +555,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         };
         return { ...statusCache, backfillState };
       } catch (error) {
-        degrade('读取状态', error);
+        handleDbError('读取状态', error);
       }
     }
     const sampleKeys = [...memSamples.keys()].sort((a, b) => a - b);
@@ -454,11 +592,12 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             point.morphoUsdcUtil, point.morphoUsdcBorrowApy, point.morphoApxUtil, point.morphoApxBorrowApy,
           );
           maybePrune(conn, at, prepared);
+          recordDbSuccess();
           lastWrittenBucketAt = bucketAt;
           invalidateReadCache();
           return true;
         } catch (error) {
-          degrade('写入采样', error);
+          handleDbError('写入采样', error);
         }
       }
       putMemSample(point);
@@ -491,10 +630,11 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             try { conn.exec('ROLLBACK'); } catch { /* ignore */ }
             throw inner;
           }
+          recordDbSuccess();
           if (inserted > 0) invalidateReadCache();
           return inserted;
         } catch (error) {
-          degrade('写入预言机轮次', error);
+          handleDbError('写入预言机轮次', error);
         }
       }
       let added = 0;
@@ -512,27 +652,38 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     hasOracleRound(roundId: string): boolean {
-      if (stmts) {
-        try { return Boolean(stmts.hasRound.get(roundId)); } catch (error) { degrade('核对预言机轮次', error); }
+      const conn = activeDbForRead();
+      if (conn && stmts) {
+        try {
+          const hit = Boolean(stmts.hasRound.get(roundId));
+          recordDbSuccess();
+          return hit;
+        } catch (error) { handleDbError('核对预言机轮次', error); }
       }
       return memRounds.has(roundId);
     },
 
     oracleScan(phase) {
-      if (stmts) {
+      const conn = activeDbForRead();
+      if (conn && stmts) {
         try {
           // 旧版两端间每个编号都已证实，可直接作为没有空洞的扫描起点。
           const row = stmts.readScan.get(phase) ?? stmts.readCoverage.get(phase);
+          recordDbSuccess();
           return row ? { low: BigInt(String(row.low)), high: BigInt(String(row.high)), next: (row.next_work ?? 'newer') as OracleScan['next'] } : null;
-        } catch (error) { degrade('读取回填进度', error); }
+        } catch (error) { handleDbError('读取回填进度', error); }
       }
       return memScans.get(phase) ?? null;
     },
 
     oracleRetries(phase, target, limit) {
-      if (stmts) {
-        try { return stmts.nextRetries.all(phase, roundKey(target), limit).map(row => BigInt(String(row.round))); }
-        catch (error) { degrade('读取待补轮次', error); }
+      const conn = activeDbForRead();
+      if (conn && stmts) {
+        try {
+          const out = stmts.nextRetries.all(phase, roundKey(target), limit).map(row => BigInt(String(row.round)));
+          recordDbSuccess();
+          return out;
+        } catch (error) { handleDbError('读取待补轮次', error); }
       }
       if (closed || degraded) return null;
       const rows: bigint[] = [];
@@ -544,7 +695,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     checkpointOracleScan(phase, scan, attempted, missing) {
-      if (closed || degraded) return false;
+      if (closed) return false;
       if (filePath) {
         const conn = openDb();
         if (!conn || !stmts) return false;
@@ -554,11 +705,13 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           for (const n of missing) stmts.addRetry.run(phase, roundKey(n));
           stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
           conn.exec('COMMIT');
+          recordDbSuccess();
         } catch (error) {
           try { conn.exec('ROLLBACK'); } catch { /* 连接可能已失效 */ }
-          degrade('保存回填进度', error); return false;
+          handleDbError('保存回填进度', error); return false;
         }
       } else {
+        if (degraded) return false;
         const retry = memRetries.get(phase) ?? new Set<bigint>();
         for (const n of attempted) retry.delete(n);
         for (const n of missing) retry.add(n);
@@ -598,7 +751,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       let rawRounds: ApyxOracleRoundPoint[] = [];
       let readFromDb = false;
 
-      const conn = !degraded && db ? db : null;
+      const conn = activeDbForRead();
       const prepared = conn ? stmts : null;
       if (conn && prepared) {
         try {
@@ -621,9 +774,10 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             } | undefined;
             if (prev) rawRounds = [{ roundId: prev.round_id, at: Number(prev.updated_at), cr: Number(prev.cr) }];
           }
+          recordDbSuccess();
           readFromDb = true;
         } catch (error) {
-          degrade('查询历史', error);
+          handleDbError('查询历史', error);
         }
       }
 
@@ -679,20 +833,25 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       }
     },
 
-    maxObservedVaultRate(): number | null {
-      const conn = !degraded && db ? db : null;
+    maxObservedVaultRate(sinceAt?: number | null): number | null {
+      const hasSince = typeof sinceAt === 'number' && Number.isFinite(sinceAt) && sinceAt > 0;
+      const conn = activeDbForRead();
       const prepared = conn ? stmts : null;
       if (conn && prepared) {
         try {
-          const row = prepared.maxVaultRate.get() as { peak?: number | null } | undefined;
+          const row = (hasSince
+            ? prepared.maxVaultRateSince.get(sinceAt)
+            : prepared.maxVaultRate.get()) as { peak?: number | null } | undefined;
+          recordDbSuccess();
           const peak = optNum(row?.peak);
           return peak !== null && peak > 0 ? peak : null;
         } catch (error) {
-          degrade('查询金库净值峰值', error);
+          handleDbError('查询金库净值峰值', error);
         }
       }
       let peak: number | null = null;
       for (const sample of memSamples.values()) {
+        if (hasSince && sample.at < sinceAt) continue;
         if (sample.apyVaultRate !== null && Number.isFinite(sample.apyVaultRate) && sample.apyVaultRate > 0) {
           if (peak === null || sample.apyVaultRate > peak) peak = sample.apyVaultRate;
         }
@@ -702,6 +861,9 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
     alertStorageAvailable(): boolean {
       if (closed) return false;
+      if (degraded && filePath && clock() >= nextRecoveryAt) {
+        openDb();
+      }
       return !degraded;
     },
 
@@ -710,20 +872,24 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     getAlertConfig(): ApyxAlertConfigRecord {
-      const conn = !degraded && db ? db : null;
+      const conn = activeDbForRead();
       const prepared = conn ? stmts : null;
       if (conn && prepared) {
         try {
           const row = prepared.getAlertConfig.get() as { revision: number; json: string; updatedAt: number } | undefined;
+          recordDbSuccess();
           if (!row) return { revision: 0, config: { ...DEFAULT_APYX_ALERT_CONFIG }, updatedAt: null };
           try {
-            const parsed = parseApyxAlertConfig(JSON.parse(row.json));
+            const parsed = parsePersistedApyxAlertConfig(JSON.parse(row.json), unknownKeys => {
+              log(`apyx: 读取告警配置时忽略未知字段（可能为新版回滚残留）：${unknownKeys.join(', ')}`);
+            });
             return { revision: row.revision, config: parsed, updatedAt: row.updatedAt };
-          } catch {
+          } catch (parseErr) {
+            log(`apyx: 读取告警配置解析失败，回落默认配置：${parseErr instanceof Error ? parseErr.message.slice(0, 160) : String(parseErr)}`);
             return { revision: row.revision, config: { ...DEFAULT_APYX_ALERT_CONFIG }, updatedAt: row.updatedAt };
           }
         } catch (error) {
-          degrade('读取告警配置', error);
+          handleDbError('读取告警配置', error);
         }
       }
       return { revision: memAlertConfig.revision, config: { ...memAlertConfig.config }, updatedAt: memAlertConfig.updatedAt };
@@ -731,7 +897,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
     saveAlertConfig(next: ApyxAlertConfig, expectedRevision: number, at: number): ApyxAlertConfigRecord {
       const validated = parseApyxAlertConfig(next);
-      if (closed || degraded) {
+      if (closed) {
         throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 不可用，无法保存飞书监控配置');
       }
       if (filePath) {
@@ -756,14 +922,18 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
               throw new ContractError(409, 'stale_revision', '飞书监控设置已被其他页面更新，请刷新后再保存');
             }
           }
+          recordDbSuccess();
           const saved: ApyxAlertConfigRecord = { revision, config: validated, updatedAt: at };
           memAlertConfig = { revision, config: { ...validated }, updatedAt: at };
           return saved;
         } catch (error) {
           if (error instanceof ContractError) throw error;
-          degrade('保存告警配置', error);
+          handleDbError('保存告警配置', error);
           throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 写入失败，无法保存飞书监控配置');
         }
+      }
+      if (degraded) {
+        throw new ContractError(503, 'storage_unavailable', dbError ?? 'apyx.sqlite 不可用，无法保存飞书监控配置');
       }
       if (expectedRevision !== memAlertConfig.revision) {
         throw new ContractError(409, 'stale_revision', '飞书监控设置已被其他页面更新，请刷新后再保存');
@@ -774,13 +944,14 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     },
 
     getAlertStates(): Map<string, ApyxAlertRuleState> {
-      const conn = !degraded && db ? db : null;
+      const conn = activeDbForRead();
       const prepared = conn ? stmts : null;
       if (conn && prepared) {
         try {
           const rows = prepared.listAlertStates.all() as {
             ruleKey: string; armed: number; lastTriggeredAt: number | null; lastValue: number | null; meta: string | null; updatedAt: number;
           }[];
+          recordDbSuccess();
           const out = new Map<string, ApyxAlertRuleState>();
           for (const r of rows) {
             out.set(r.ruleKey, {
@@ -794,7 +965,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
           }
           return out;
         } catch (error) {
-          degrade('读取告警状态', error);
+          handleDbError('读取告警状态', error);
         }
       }
       return new Map([...memAlertStates.entries()].map(([k, v]) => [k, { ...v }]));
@@ -815,8 +986,9 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             state.meta,
             state.updatedAt,
           );
+          recordDbSuccess();
         } catch (error) {
-          degrade('保存告警状态', error);
+          handleDbError('保存告警状态', error);
         }
       }
     },
@@ -831,13 +1003,14 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
               row.at, row.kind, row.severity, row.message, row.value, row.threshold, row.delivered,
             );
             prepared.trimAlertHistory.run(APYX_ALERT_HISTORY_MAX);
+            recordDbSuccess();
             const id = Number(info.lastInsertRowid);
             if (id > memAlertHistorySeq) memAlertHistorySeq = id;
             const saved: ApyxAlertHistoryRow = { id, ...row };
             memAlertHistory = [saved, ...memAlertHistory].slice(0, APYX_ALERT_HISTORY_MAX);
             return saved;
           } catch (error) {
-            degrade('写入告警历史', error);
+            handleDbError('写入告警历史', error);
           }
         }
       }
@@ -849,17 +1022,18 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
 
     listAlertHistory(limit = APYX_ALERT_HISTORY_MAX): ApyxAlertHistoryRow[] {
       const cap = Math.max(1, Math.min(APYX_ALERT_HISTORY_MAX, Math.trunc(limit)));
-      const conn = !degraded && db ? db : null;
+      const conn = activeDbForRead();
       const prepared = conn ? stmts : null;
       if (conn && prepared) {
         try {
           const rows = prepared.listAlertHistory.all(cap) as unknown as ApyxAlertHistoryRow[];
+          recordDbSuccess();
           for (const r of rows) {
             if (r.id > memAlertHistorySeq) memAlertHistorySeq = r.id;
           }
           return rows;
         } catch (error) {
-          degrade('查询告警历史', error);
+          handleDbError('查询告警历史', error);
         }
       }
       return memAlertHistory.slice(0, cap);

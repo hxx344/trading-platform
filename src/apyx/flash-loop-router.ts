@@ -6,7 +6,7 @@
 // 4) 全链路严守 L206（使用 anySignal，严禁 AbortSignal.any）与 L208（产出与滑点纯 BigInt 比较），支持 apyusd-usdc 与 apyusd-apxusd 双市场。
 import { anySignal } from '../any-signal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
-import { isAddress, isHex, lower, selector, type Hex } from '../mev/codec.ts';
+import { AbiReader, bytesOf, isAddress, isHex, lower, selector, type Hex } from '../mev/codec.ts';
 import type { RpcClient } from '../mev/rpc.ts';
 import {
   ABI_SELECTORS,
@@ -21,6 +21,9 @@ import { APYX_CONTRACTS, APYX_DECIMALS } from './contracts.ts';
 import { createKeepAliveFetch } from './http-pool.ts';
 import type { FetchImpl } from './rpc.ts';
 import {
+  CURVE_ROUTER_NG_EXCHANGE_SELECTOR,
+  POOL_SWAP_ADAPTER_SPLIT_SELECTOR,
+  POOL_SWAP_ADAPTER_SWAP_SELECTOR,
   encodeCurveRouterNgExchangeCall,
   encodePoolSwapAdapterSwapCall,
   type PoolSwapAdapterStep,
@@ -44,6 +47,10 @@ export const PENDLE_API_BASE = 'https://api-v2.pendle.finance';
 export const PARASWAP_V62_ROUTER = lower(FLASH_LOOP_CONTRACTS.paraswapV62);
 export const PENDLE_V4_ROUTER = lower(FLASH_LOOP_CONTRACTS.pendleV4);
 export const CURVE_ROUTER_NG_ROUTER = lower(FLASH_LOOP_CONTRACTS.curveRouterNg);
+export const PENDLE_OFFICIAL_SWAP_ADDRESSES: ReadonlySet<string> = new Set([
+  '0x633120f8a18e074b66280e92373e8c6b03953e06', // PendleSwap V3/V4 (Ethereum Mainnet)
+  '0xd1101d3b549a0c8922c62939c722457054a97d72', // PendleSwap V2 (Ethereum Mainnet)
+]);
 export const ROUTER_QUOTE_TIMEOUT_MS = 1_500;
 export const DEFAULT_ROUTER_SOFT_DEADLINE_MS = 300;
 const MAX_ROUTER_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -138,6 +145,23 @@ export interface RouteQuoteRequest {
   now?: () => number;
 }
 
+export interface VerifiedRouterCalldata {
+  routerMode: Exclude<FlashLoopRouterMode, 'direct'>;
+  selector: Hex;
+  method: string;
+  tokenIn: string;
+  tokenOut: string;
+  amountInRaw: bigint;
+  routerMinOutRaw: bigint;
+  beneficiary: string;
+  partnerFeeZero: boolean;
+  /** 是否已完成逐跳池地址、币种与方向参数核验（Curve Router NG / PoolSwapAdapter 为 true；ParaSwap generic / Pendle 外部聚合器嵌套为 false）。 */
+  hopVerified: boolean;
+  /** 是否包含未逐跳解码的不透明外部聚合器载荷（如 ParaSwap executorData 或 Pendle swapType > 0 的 extCalldata）。 */
+  hasOpaqueAggregatorPayload: boolean;
+  verifiedPools: string[];
+}
+
 export interface FlashLoopRouteCandidate {
   routerMode: FlashLoopRouterMode;
   routerAddress: string | null;
@@ -152,6 +176,8 @@ export interface FlashLoopRouteCandidate {
   routerData: Hex;
   directSubpath: DirectSubpathKind | null;
   routeSummary: string | null;
+  /** 路由 calldata 解码与白名单不变量核验结果（仅 ok && executable 候选具备）。 */
+  calldataVerified?: VerifiedRouterCalldata;
   latencyMs: number;
   error: string | null;
 }
@@ -199,6 +225,571 @@ function isZeroTxValue(value: unknown, allowEmpty: boolean): boolean {
 
 function validCalldata(value: unknown): value is Hex {
   return typeof value === 'string' && isHex(value) && value.length >= 10;
+}
+
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const PARASWAP_SEL_SWAP_EXACT_IN = selector(
+  'swapExactAmountIn(address,(address,address,uint256,uint256,uint256,bytes32,address),uint256,bytes,bytes)',
+).toLowerCase(); // 0xe3ead59e
+const PARASWAP_SEL_CURVE_V1 = selector(
+  'swapExactAmountInOnCurveV1((uint256,uint256,address,address,uint256,uint256,uint256,bytes32,address),uint256,bytes)',
+).toLowerCase(); // 0x1a01c532
+const PARASWAP_SEL_CURVE_V2 = selector(
+  'swapExactAmountInOnCurveV2((uint256,uint256,uint256,address,address,address,uint256,uint256,uint256,bytes32,address),uint256,bytes)',
+).toLowerCase(); // 0xe37ed256
+const PARASWAP_SEL_UNI_V3 = selector(
+  'swapExactAmountInOnUniswapV3((address,address,uint256,uint256,uint256,bytes32,address,bytes),uint256,bytes)',
+).toLowerCase(); // 0x876a02f6
+
+// Pendle V4 自动执行白名单仅保留严格暴露并核验 tokenIn 与 amountIn 的 3 个选择器
+// （自动路径仅兑换 USDC / apxUSD / apyUSD，从不赎回 Pendle SY，明确排除 redeemSyToToken 0x339a5572 防任意 SY 报价劫持 DoS）。
+const PENDLE_SEL_SWAP_TOKEN = selector(
+  'swapTokenToToken(address,uint256,(address,uint256,address,address,(uint8,address,bytes,bool)),(address,uint256,address,address,(uint8,address,bytes,bool)))',
+).toLowerCase(); // 0xafb99d95
+const PENDLE_SEL_SWAP_TOKEN_SY = selector(
+  'swapTokenToTokenViaSy(address,address,(address,uint256,address,address,(uint8,address,bytes,bool)),(address,uint256,address,address,(uint8,address,bytes,bool)))',
+).toLowerCase(); // 0xcc0355d2
+const PENDLE_SEL_SWAP_TOKENS = selector(
+  'swapTokensToTokens(address,(address,address,uint256,(uint8,address,bytes,bool))[],uint256[])',
+).toLowerCase(); // 0xa373cf1a
+
+function readCanonicalDynamicBytes(rawBodyBytes: Uint8Array, reader: AbiReader, offset: number): { hex: Hex; end: number } {
+  const len = reader.index(offset);
+  const padded = Math.ceil(len / 32) * 32;
+  const end = offset + 32 + padded;
+  if (end > reader.length) throw new Error('ABI bytes 字段越界');
+  for (let i = offset + 32 + len; i < end; i++) {
+    if (rawBodyBytes[i] !== 0) throw new Error('ABI bytes 尾部填充存在非零脏字节');
+  }
+  return { hex: reader.bytesAt(offset).toLowerCase(), end };
+}
+
+function assertWhitelistedCurveNgHop(
+  hopIdx: number,
+  pool: string,
+  hopIn: string,
+  hopOut: string,
+  sp: readonly [bigint, bigint, bigint, bigint, bigint],
+  basePool: string,
+): void {
+  const usdc = lower(APYX_CONTRACTS.usdc);
+  const apx = lower(APYX_CONTRACTS.apxUsd);
+  const apy = lower(APYX_CONTRACTS.apyUsd);
+  const poolApxUsdc = lower(APYX_CONTRACTS.curveApxUsdc);
+  const poolApyApx = lower(APYX_CONTRACTS.curveApyApx);
+  const [i, j, swapType, poolType, nCoins] = sp;
+  if (basePool !== ZERO_ADDR) {
+    throw new Error(`Curve Router NG 第 ${hopIdx + 1} 跳包含未白名单化的 base pool ${basePool}`);
+  }
+  if (pool === poolApxUsdc) {
+    const validDir = (hopIn === usdc && hopOut === apx && i === 1n && j === 0n)
+      || (hopIn === apx && hopOut === usdc && i === 0n && j === 1n);
+    if (!validDir || swapType !== 1n || poolType !== 10n || nCoins !== 2n) {
+      throw new Error(`Curve Router NG 第 ${hopIdx + 1} 跳 apxUSD/USDC 池方向或 swap_params 无效`);
+    }
+    return;
+  }
+  if (pool === poolApyApx) {
+    const validDir = (hopIn === apx && hopOut === apy && i === 1n && j === 0n)
+      || (hopIn === apy && hopOut === apx && i === 0n && j === 1n);
+    if (!validDir || swapType !== 1n || poolType !== 10n || nCoins !== 2n) {
+      throw new Error(`Curve Router NG 第 ${hopIdx + 1} 跳 apyUSD/apxUSD 池方向或 swap_params 无效`);
+    }
+    return;
+  }
+  if (pool === apy) {
+    const validDir = (hopIn === apx && hopOut === apy && i === 0n && j === 0n)
+      || (hopIn === apy && hopOut === apx && i === 1n && j === 0n);
+    if (!validDir || swapType !== 9n || poolType !== 0n || nCoins !== 0n) {
+      throw new Error(`Curve Router NG 第 ${hopIdx + 1} 跳 apyUSD ERC-4626 参数无效`);
+    }
+    return;
+  }
+  throw new Error(`Curve Router NG 第 ${hopIdx + 1} 跳池地址 ${pool} 不在 Apyx 白名单内`);
+}
+
+function assertWhitelistedAdapterStep(
+  stepIdx: number,
+  step: { kind: bigint; pool: string; tokenIn: string; tokenOut: string; i: bigint; j: bigint },
+): void {
+  const usdc = lower(APYX_CONTRACTS.usdc);
+  const apx = lower(APYX_CONTRACTS.apxUsd);
+  const apy = lower(APYX_CONTRACTS.apyUsd);
+  const poolApxUsdc = lower(APYX_CONTRACTS.curveApxUsdc);
+  const poolApyApx = lower(APYX_CONTRACTS.curveApyApx);
+  if (step.pool === poolApxUsdc) {
+    const validDir = (step.tokenIn === usdc && step.tokenOut === apx && step.i === 1n && step.j === 0n)
+      || (step.tokenIn === apx && step.tokenOut === usdc && step.i === 0n && step.j === 1n);
+    if (!validDir || step.kind !== 1n) {
+      throw new Error(`PoolSwapAdapter 第 ${stepIdx + 1} 跳 apxUSD/USDC 池参数无效`);
+    }
+    return;
+  }
+  if (step.pool === poolApyApx) {
+    const validDir = (step.tokenIn === apx && step.tokenOut === apy && step.i === 1n && step.j === 0n)
+      || (step.tokenIn === apy && step.tokenOut === apx && step.i === 0n && step.j === 1n);
+    if (!validDir || step.kind !== 1n) {
+      throw new Error(`PoolSwapAdapter 第 ${stepIdx + 1} 跳 apyUSD/apxUSD 池参数无效`);
+    }
+    return;
+  }
+  if (step.pool === apy) {
+    const validDeposit = step.kind === 3n && step.tokenIn === apx && step.tokenOut === apy && step.i === 0n && step.j === 0n;
+    const validRedeem = step.kind === 4n && step.tokenIn === apy && step.tokenOut === apx && step.i === 0n && step.j === 0n;
+    if (!validDeposit && !validRedeem) {
+      throw new Error(`PoolSwapAdapter 第 ${stepIdx + 1} 跳 apyUSD ERC-4626 参数无效`);
+    }
+    return;
+  }
+  throw new Error(`PoolSwapAdapter 第 ${stepIdx + 1} 跳池地址 ${step.pool} 不在 Apyx 白名单内`);
+}
+
+function decodePendleSwapData(
+  rawBodyBytes: Uint8Array,
+  reader: AbiReader,
+  offset: number,
+  label: string,
+): { swapType: number; extRouter: string; hasOpaque: boolean; end: number } {
+  const swapTypeBig = reader.uint(offset);
+  if (swapTypeBig > 5n) throw new Error(`Pendle ${label}.swapData.swapType=${swapTypeBig.toString()} 超出有效范围`);
+  const swapType = Number(swapTypeBig);
+  const extRouter = reader.address(offset + 32);
+  const extCalldataRelOff = reader.index(offset + 64);
+  if (extCalldataRelOff !== 128) throw new Error(`Pendle ${label}.swapData extCalldata 偏移非规范`);
+  const needScaleRaw = reader.uint(offset + 96);
+  if (needScaleRaw !== 0n && needScaleRaw !== 1n) throw new Error(`Pendle ${label}.swapData.needScale 非布尔值`);
+  const extCalldata = readCanonicalDynamicBytes(rawBodyBytes, reader, offset + extCalldataRelOff);
+  if (swapType === 0) {
+    if (extRouter !== ZERO_ADDR || extCalldata.hex !== '0x') {
+      throw new Error(`Pendle ${label}.swapData 在 swapType=0 下携带非空 extRouter/extCalldata`);
+    }
+  } else if (extRouter === ZERO_ADDR || extCalldata.hex === '0x') {
+    throw new Error(`Pendle ${label}.swapData 在 swapType=${swapType} 下缺少 extRouter/extCalldata`);
+  }
+  return { swapType, extRouter, hasOpaque: swapType > 0, end: extCalldata.end };
+}
+
+/**
+ * 后端自动执行路径路由器 calldata 本地解码与安全不变量核验（P2 #4 / 零外部依赖纯 AbiReader）：
+ * - Curve Router NG（0xc872a3c5）与 PoolSwapAdapter（0xca644cbb/0x096deee6）：逐跳核验池白名单、币种连贯、方向索引、ERC-4626 参数、amountIn、minOut 与收款人；
+ * - ParaSwap V6.2：仅放行 4 个白名单选择器，强验 srcToken/destToken/fromAmount/toAmount>=minOut/beneficiary===vault/partnerAndFee===0/permit==='0x' 与规范 ABI 结尾；
+ * - Pendle V4：仅放行 3 个白名单选择器（swapTokensToTokens 0xa373cf1a / swapTokenToToken 0xafb99d95 / swapTokenToTokenViaSy 0xcc0355d2；明确排除 redeemSyToToken 0x339a5572），全部强验官方 pendleSwap 白名单、receiver===vault、tokenIn/tokenOut/amountIn/minOut>=minOutRaw 与规范 ABI 结尾；
+ *   注：ParaSwap generic executorData 与 Pendle swapType>0 嵌套 extCalldata 属不透明外部聚合器载荷（标注 hopVerified=false, hasOpaqueAggregatorPayload=true），中间跳仍由金库链上滑点与静态价格护栏兜底。
+ */
+export function verifyFlashLoopRouterCalldata(params: {
+  routerMode: Exclude<FlashLoopRouterMode, 'direct'>;
+  routerData: Hex;
+  vaultAddress: string;
+  tokenIn: string;
+  tokenOut: string;
+  amountInRaw: bigint;
+  minOutRaw: bigint;
+}): VerifiedRouterCalldata {
+  if (!validCalldata(params.routerData)) {
+    throw new Error(`${params.routerMode} calldata 不是有效的十六进制载荷`);
+  }
+  const dataLower = params.routerData.toLowerCase();
+  const sel = dataLower.slice(0, 10) as Hex;
+  const bodyHex = ('0x' + dataLower.slice(10)) as Hex;
+  const bodyBytes = bytesOf(bodyHex);
+  const reader = new AbiReader(bodyHex);
+  const vaultLower = lower(params.vaultAddress);
+  const expectedIn = lower(params.tokenIn);
+  const expectedOut = lower(params.tokenOut);
+
+  if (params.routerMode === 'curve_ng') {
+    if (sel !== CURVE_ROUTER_NG_EXCHANGE_SELECTOR) {
+      throw new Error(`Curve Router NG 非白名单选择器 ${sel}（仅允许 exchange ${CURVE_ROUTER_NG_EXCHANGE_SELECTOR}）`);
+    }
+    if (reader.length !== 44 * 32) {
+      throw new Error(`Curve Router NG calldata 长度异常（期望 ${4 + 44 * 32}B，实际 ${4 + reader.length}B）`);
+    }
+    const route: string[] = [];
+    for (let idx = 0; idx < 11; idx++) route.push(reader.address(idx * 32));
+    const swapParams: Array<[bigint, bigint, bigint, bigint, bigint]> = [];
+    for (let r = 0; r < 5; r++) {
+      const base = (11 + r * 5) * 32;
+      swapParams.push([
+        reader.uint(base),
+        reader.uint(base + 32),
+        reader.uint(base + 64),
+        reader.uint(base + 96),
+        reader.uint(base + 128),
+      ]);
+    }
+    const amountIn = reader.uint(36 * 32);
+    const minDy = reader.uint(37 * 32);
+    const pools: string[] = [];
+    for (let idx = 0; idx < 5; idx++) pools.push(reader.address((38 + idx) * 32));
+    const receiver = reader.address(43 * 32);
+
+    if (receiver !== vaultLower) {
+      throw new Error(`Curve Router NG _receiver(${receiver}) 与金库地址(${vaultLower})不一致`);
+    }
+    if (amountIn !== params.amountInRaw) {
+      throw new Error(`Curve Router NG _amount(${amountIn.toString()}) 与输入量(${params.amountInRaw.toString()})不一致`);
+    }
+    if (minDy <= 0n || minDy < params.minOutRaw) {
+      throw new Error(`Curve Router NG _expected(${minDy.toString()}) 低于滑点底线(${params.minOutRaw.toString()})`);
+    }
+    if (route[0] !== expectedIn) {
+      throw new Error(`Curve Router NG 入口代币(${route[0]}) 与预期(${expectedIn})不一致`);
+    }
+
+    let ended = false;
+    let lastToken = route[0]!;
+    const verifiedPools: string[] = [];
+    for (let k = 0; k < 5; k++) {
+      const pool = route[2 * k + 1]!;
+      const nextToken = route[2 * k + 2]!;
+      const sp = swapParams[k]!;
+      const basePool = pools[k]!;
+      if (pool === ZERO_ADDR && nextToken === ZERO_ADDR) {
+        if (sp.some(v => v !== 0n) || basePool !== ZERO_ADDR) {
+          throw new Error(`Curve Router NG 第 ${k + 1} 空跳残留非零 swap_params 或 base pool`);
+        }
+        ended = true;
+        continue;
+      }
+      if (ended || pool === ZERO_ADDR || nextToken === ZERO_ADDR) {
+        throw new Error(`Curve Router NG 第 ${k + 1} 跳路径不连续`);
+      }
+      assertWhitelistedCurveNgHop(k, pool, lastToken, nextToken, sp, basePool);
+      verifiedPools.push(pool);
+      lastToken = nextToken;
+    }
+    if (verifiedPools.length === 0) throw new Error('Curve Router NG 路径缺少有效兑换跳');
+    if (lastToken !== expectedOut) {
+      throw new Error(`Curve Router NG 出口代币(${lastToken}) 与预期(${expectedOut})不一致`);
+    }
+    return {
+      routerMode: 'curve_ng',
+      selector: sel,
+      method: 'exchange',
+      tokenIn: expectedIn,
+      tokenOut: expectedOut,
+      amountInRaw: amountIn,
+      routerMinOutRaw: minDy,
+      beneficiary: receiver,
+      partnerFeeZero: true,
+      hopVerified: true,
+      hasOpaqueAggregatorPayload: false,
+      verifiedPools,
+    };
+  }
+
+  if (params.routerMode === 'adapter') {
+    if (sel !== POOL_SWAP_ADAPTER_SWAP_SELECTOR && sel !== POOL_SWAP_ADAPTER_SPLIT_SELECTOR) {
+      throw new Error(`PoolSwapAdapter 非白名单选择器 ${sel}`);
+    }
+    const tokenIn = reader.address(0);
+    const tokenOut = reader.address(32);
+    const amountIn = reader.uint(64);
+    const minAmountOut = reader.uint(96);
+    const dynOff = reader.index(128);
+    if (dynOff !== 160) throw new Error('PoolSwapAdapter 动态数组偏移非规范');
+    if (tokenIn !== expectedIn || tokenOut !== expectedOut) {
+      throw new Error('PoolSwapAdapter tokenIn/tokenOut 与预期方向不一致');
+    }
+    if (amountIn !== params.amountInRaw) {
+      throw new Error('PoolSwapAdapter amountIn 与输入量不一致');
+    }
+    if (minAmountOut <= 0n || minAmountOut < params.minOutRaw) {
+      throw new Error('PoolSwapAdapter minAmountOut 低于滑点底线');
+    }
+
+    const decodeSteps = (stepsStart: number): { pools: string[]; end: number } => {
+      const count = reader.index(stepsStart);
+      if (count < 1 || count > 4) throw new Error(`PoolSwapAdapter steps 跳数(${count})超出 1..4`);
+      const pools: string[] = [];
+      let prevOut = expectedIn;
+      let cursor = stepsStart + 32;
+      for (let i = 0; i < count; i++) {
+        const kind = reader.uint(cursor);
+        const pool = reader.address(cursor + 32);
+        const sIn = reader.address(cursor + 64);
+        const sOut = reader.address(cursor + 96);
+        const idxI = reader.int(cursor + 128);
+        const idxJ = reader.int(cursor + 160);
+        reader.uint(cursor + 192); // minOut
+        if (sIn !== prevOut) throw new Error(`PoolSwapAdapter 第 ${i + 1} 跳输入代币与上一跳断链`);
+        assertWhitelistedAdapterStep(i, { kind, pool, tokenIn: sIn, tokenOut: sOut, i: idxI, j: idxJ });
+        pools.push(pool);
+        prevOut = sOut;
+        cursor += 224;
+      }
+      if (prevOut !== expectedOut) throw new Error('PoolSwapAdapter 末跳输出代币与目标不一致');
+      return { pools, end: cursor };
+    };
+
+    const verifiedPools: string[] = [];
+    if (sel === POOL_SWAP_ADAPTER_SWAP_SELECTOR) {
+      const res = decodeSteps(dynOff);
+      if (res.end !== reader.length) throw new Error('PoolSwapAdapter swap calldata 存在尾部脏字节');
+      verifiedPools.push(...res.pools);
+    } else {
+      const branchCount = reader.index(dynOff);
+      if (branchCount < 1 || branchCount > 4) throw new Error(`PoolSwapAdapter swapSplit 分支数(${branchCount})超出 1..4`);
+      const elemsBase = dynOff + 32;
+      let sumIn = 0n;
+      let expectedElemCursor = branchCount * 32;
+      for (let b = 0; b < branchCount; b++) {
+        const rel = reader.index(elemsBase + b * 32);
+        if (rel !== expectedElemCursor) throw new Error('PoolSwapAdapter swapSplit 分支偏移非规范');
+        const brStart = elemsBase + rel;
+        const brIn = reader.uint(brStart);
+        if (brIn <= 0n) throw new Error(`PoolSwapAdapter 第 ${b + 1} 分支 amountIn 须大于 0`);
+        sumIn += brIn;
+        const stepsRel = reader.index(brStart + 32);
+        if (stepsRel !== 64) throw new Error('PoolSwapAdapter swapSplit steps 偏移非规范');
+        const stepRes = decodeSteps(brStart + stepsRel);
+        verifiedPools.push(...stepRes.pools);
+        expectedElemCursor = stepRes.end - elemsBase;
+      }
+      if (elemsBase + expectedElemCursor !== reader.length) {
+        throw new Error('PoolSwapAdapter swapSplit calldata 存在尾部脏字节');
+      }
+      if (sumIn !== amountIn) throw new Error('PoolSwapAdapter swapSplit 分支输入之和与顶层 amountIn 不一致');
+    }
+
+    return {
+      routerMode: 'adapter',
+      selector: sel,
+      method: sel === POOL_SWAP_ADAPTER_SWAP_SELECTOR ? 'swap' : 'swapSplit',
+      tokenIn,
+      tokenOut,
+      amountInRaw: amountIn,
+      routerMinOutRaw: minAmountOut,
+      beneficiary: vaultLower,
+      partnerFeeZero: true,
+      hopVerified: true,
+      hasOpaqueAggregatorPayload: false,
+      verifiedPools,
+    };
+  }
+
+  if (params.routerMode === 'paraswap') {
+    let method: string;
+    let srcToken: string;
+    let destToken: string;
+    let fromAmount: bigint;
+    let toAmount: bigint;
+    let beneficiary: string;
+    let partnerAndFee: bigint;
+    let hasOpaqueAggregatorPayload = true;
+    let hopVerified = false;
+    const verifiedPools: string[] = [];
+
+    if (sel === PARASWAP_SEL_SWAP_EXACT_IN) {
+      method = 'swapExactAmountIn';
+      const executor = reader.address(0);
+      if (executor === ZERO_ADDR) throw new Error('ParaSwap V6.2 executor 不能为零地址');
+      srcToken = reader.address(32);
+      destToken = reader.address(64);
+      fromAmount = reader.uint(96);
+      toAmount = reader.uint(128);
+      reader.uint(160); // quotedAmount
+      reader.uint(192); // metadata
+      beneficiary = reader.address(224);
+      partnerAndFee = reader.uint(256);
+      const permitOff = reader.index(288);
+      const execDataOff = reader.index(320);
+      if (permitOff !== 352) throw new Error('ParaSwap swapExactAmountIn permit 偏移非规范');
+      const permit = readCanonicalDynamicBytes(bodyBytes, reader, permitOff);
+      if (permit.hex !== '0x') throw new Error('ParaSwap calldata 携带非空 permit 载荷，已拒绝');
+      if (execDataOff !== permit.end) throw new Error('ParaSwap swapExactAmountIn executorData 偏移非规范');
+      const execData = readCanonicalDynamicBytes(bodyBytes, reader, execDataOff);
+      if (execData.end !== reader.length) throw new Error('ParaSwap swapExactAmountIn 存在尾部脏字节');
+    } else if (sel === PARASWAP_SEL_CURVE_V1) {
+      method = 'swapExactAmountInOnCurveV1';
+      srcToken = reader.address(64);
+      destToken = reader.address(96);
+      fromAmount = reader.uint(128);
+      toAmount = reader.uint(160);
+      beneficiary = reader.address(256);
+      partnerAndFee = reader.uint(288);
+      const permitOff = reader.index(320);
+      if (permitOff !== 352) throw new Error('ParaSwap CurveV1 permit 偏移非规范');
+      const permit = readCanonicalDynamicBytes(bodyBytes, reader, permitOff);
+      if (permit.hex !== '0x') throw new Error('ParaSwap calldata 携带非空 permit 载荷，已拒绝');
+      if (permit.end !== reader.length) throw new Error('ParaSwap CurveV1 存在尾部脏字节');
+    } else if (sel === PARASWAP_SEL_CURVE_V2) {
+      method = 'swapExactAmountInOnCurveV2';
+      const poolAddress = reader.address(96);
+      if (poolAddress === ZERO_ADDR) throw new Error('ParaSwap CurveV2 poolAddress 不能为零地址');
+      srcToken = reader.address(128);
+      destToken = reader.address(160);
+      fromAmount = reader.uint(192);
+      toAmount = reader.uint(224);
+      beneficiary = reader.address(320);
+      partnerAndFee = reader.uint(352);
+      const permitOff = reader.index(384);
+      if (permitOff !== 416) throw new Error('ParaSwap CurveV2 permit 偏移非规范');
+      const permit = readCanonicalDynamicBytes(bodyBytes, reader, permitOff);
+      if (permit.hex !== '0x') throw new Error('ParaSwap calldata 携带非空 permit 载荷，已拒绝');
+      if (permit.end !== reader.length) throw new Error('ParaSwap CurveV2 存在尾部脏字节');
+      verifiedPools.push(poolAddress);
+      hasOpaqueAggregatorPayload = false;
+      hopVerified = poolAddress === lower(APYX_CONTRACTS.curveApxUsdc) || poolAddress === lower(APYX_CONTRACTS.curveApyApx);
+    } else if (sel === PARASWAP_SEL_UNI_V3) {
+      method = 'swapExactAmountInOnUniswapV3';
+      const uniOff = reader.index(0);
+      partnerAndFee = reader.uint(32);
+      const permitOff = reader.index(64);
+      if (uniOff !== 96) throw new Error('ParaSwap UniV3 uniData 偏移非规范');
+      srcToken = reader.address(uniOff);
+      destToken = reader.address(uniOff + 32);
+      fromAmount = reader.uint(uniOff + 64);
+      toAmount = reader.uint(uniOff + 96);
+      beneficiary = reader.address(uniOff + 192);
+      const poolsRelOff = reader.index(uniOff + 224);
+      if (poolsRelOff !== 256) throw new Error('ParaSwap UniV3 pools 偏移非规范');
+      const pools = readCanonicalDynamicBytes(bodyBytes, reader, uniOff + poolsRelOff);
+      if (permitOff !== pools.end) throw new Error('ParaSwap UniV3 permit 偏移非规范');
+      const permit = readCanonicalDynamicBytes(bodyBytes, reader, permitOff);
+      if (permit.hex !== '0x') throw new Error('ParaSwap calldata 携带非空 permit 载荷，已拒绝');
+      if (permit.end !== reader.length) throw new Error('ParaSwap UniV3 存在尾部脏字节');
+    } else {
+      throw new Error(`ParaSwap V6.2 未知或非白名单选择器 ${sel}，已拒绝`);
+    }
+
+    if (partnerAndFee !== 0n) {
+      throw new Error(`ParaSwap calldata 携带非零 partnerAndFee（0x${partnerAndFee.toString(16)}），已拒绝`);
+    }
+    if (beneficiary !== vaultLower) {
+      throw new Error(`ParaSwap 收款人 beneficiary(${beneficiary}) 不等于金库地址(${vaultLower})，已拒绝`);
+    }
+    if (srcToken !== expectedIn) {
+      throw new Error(`ParaSwap srcToken(${srcToken}) 与输入代币(${expectedIn})不一致`);
+    }
+    if (destToken !== expectedOut) {
+      throw new Error(`ParaSwap destToken(${destToken}) 与输出代币(${expectedOut})不一致`);
+    }
+    if (fromAmount !== params.amountInRaw) {
+      throw new Error(`ParaSwap fromAmount(${fromAmount.toString()}) 与输入量(${params.amountInRaw.toString()})不一致`);
+    }
+    if (toAmount <= 0n || toAmount < params.minOutRaw) {
+      throw new Error(`ParaSwap toAmount(${toAmount.toString()}) 低于滑点底线(${params.minOutRaw.toString()})`);
+    }
+    return {
+      routerMode: 'paraswap',
+      selector: sel,
+      method,
+      tokenIn: srcToken,
+      tokenOut: destToken,
+      amountInRaw: fromAmount,
+      routerMinOutRaw: toAmount,
+      beneficiary,
+      partnerFeeZero: true,
+      hopVerified,
+      hasOpaqueAggregatorPayload,
+      verifiedPools,
+    };
+  }
+
+  // Pendle Router V4 白名单解码校验（严格仅允许 3 个强验 tokenIn 与 amountIn 的选择器）
+  let method: string;
+  let tokenIn: string;
+  let tokenOut: string;
+  let amountInRaw: bigint;
+  let routerMinOutRaw: bigint;
+  let beneficiary = vaultLower;
+  let hasOpaque = false;
+
+  if (sel === PENDLE_SEL_SWAP_TOKENS) {
+    method = 'swapTokensToTokens';
+    const pendleSwap = reader.address(0);
+    if (!PENDLE_OFFICIAL_SWAP_ADDRESSES.has(pendleSwap)) {
+      throw new Error(`Pendle swapTokensToTokens pendleSwap(${pendleSwap}) 不在官方白名单`);
+    }
+    const swapsOff = reader.index(32);
+    const netSwapsOff = reader.index(64);
+    if (swapsOff !== 96) throw new Error('Pendle swapTokensToTokens swaps 偏移非规范');
+    const swapsLen = reader.index(swapsOff);
+    if (swapsLen !== 1) throw new Error(`Pendle swapTokensToTokens 仅允许单条兑换（实际 ${swapsLen} 条）`);
+    const elemRel = reader.index(swapsOff + 32);
+    if (elemRel !== 32) throw new Error('Pendle swapTokensToTokens swaps[0] 偏移非规范');
+    const elemBase = swapsOff + 64;
+    tokenIn = reader.address(elemBase);
+    tokenOut = reader.address(elemBase + 32);
+    routerMinOutRaw = reader.uint(elemBase + 64);
+    const sdRel = reader.index(elemBase + 96);
+    if (sdRel !== 128) throw new Error('Pendle swapTokensToTokens swapData 偏移非规范');
+    const sd = decodePendleSwapData(bodyBytes, reader, elemBase + sdRel, 'swaps[0]');
+    hasOpaque = sd.hasOpaque;
+    if (netSwapsOff !== sd.end) throw new Error('Pendle swapTokensToTokens netSwaps 偏移非规范');
+    const netLen = reader.index(netSwapsOff);
+    if (netLen !== 1) throw new Error(`Pendle swapTokensToTokens netSwaps 长度须为 1（实际 ${netLen}）`);
+    amountInRaw = reader.uint(netSwapsOff + 32);
+    if (netSwapsOff + 64 !== reader.length) throw new Error('Pendle swapTokensToTokens 存在尾部脏字节');
+  } else if (sel === PENDLE_SEL_SWAP_TOKEN || sel === PENDLE_SEL_SWAP_TOKEN_SY) {
+    method = sel === PENDLE_SEL_SWAP_TOKEN ? 'swapTokenToToken' : 'swapTokenToTokenViaSy';
+    beneficiary = reader.address(0);
+    let topMinOut: bigint | null = null;
+    if (sel === PENDLE_SEL_SWAP_TOKEN) {
+      topMinOut = reader.uint(32);
+    } else {
+      const sy = reader.address(32);
+      if (sy === ZERO_ADDR) throw new Error('Pendle swapTokenToTokenViaSy SY 不能为零地址');
+    }
+    const inOff = reader.index(64);
+    const outOff = reader.index(96);
+    if (inOff !== 128) throw new Error(`Pendle ${method} input 偏移非规范`);
+    tokenIn = reader.address(inOff);
+    amountInRaw = reader.uint(inOff + 32);
+    const inPSwap = reader.address(inOff + 96);
+    if (inPSwap !== ZERO_ADDR && !PENDLE_OFFICIAL_SWAP_ADDRESSES.has(inPSwap)) {
+      throw new Error(`Pendle ${method} input.pendleSwap(${inPSwap}) 不在官方白名单`);
+    }
+    const inSdRel = reader.index(inOff + 128);
+    if (inSdRel !== 160) throw new Error(`Pendle ${method} input.swapData 偏移非规范`);
+    const inSd = decodePendleSwapData(bodyBytes, reader, inOff + inSdRel, 'input');
+    if (outOff !== inSd.end) throw new Error(`Pendle ${method} output 偏移非规范`);
+    tokenOut = reader.address(outOff);
+    const outMinOut = reader.uint(outOff + 32);
+    const outPSwap = reader.address(outOff + 96);
+    if (outPSwap !== ZERO_ADDR && !PENDLE_OFFICIAL_SWAP_ADDRESSES.has(outPSwap)) {
+      throw new Error(`Pendle ${method} output.pendleSwap(${outPSwap}) 不在官方白名单`);
+    }
+    const outSdRel = reader.index(outOff + 128);
+    if (outSdRel !== 160) throw new Error(`Pendle ${method} output.swapData 偏移非规范`);
+    const outSd = decodePendleSwapData(bodyBytes, reader, outOff + outSdRel, 'output');
+    if (outSd.end !== reader.length) throw new Error(`Pendle ${method} 存在尾部脏字节`);
+    hasOpaque = inSd.hasOpaque || outSd.hasOpaque;
+    routerMinOutRaw = topMinOut !== null && topMinOut < outMinOut ? topMinOut : outMinOut;
+  } else {
+    throw new Error(`Pendle V4 未知或非白名单选择器 ${sel}，已拒绝`);
+  }
+
+  if (beneficiary !== vaultLower) {
+    throw new Error(`Pendle V4 收款人 receiver(${beneficiary}) 不等于金库地址(${vaultLower})，已拒绝`);
+  }
+  if (tokenIn !== expectedIn) {
+    throw new Error(`Pendle V4 tokenIn(${tokenIn}) 与输入代币(${expectedIn})不一致`);
+  }
+  if (tokenOut !== expectedOut) {
+    throw new Error(`Pendle V4 tokenOut(${tokenOut}) 与输出代币(${expectedOut})不一致`);
+  }
+  if (amountInRaw !== params.amountInRaw) {
+    throw new Error(`Pendle V4 输入量(${amountInRaw.toString()}) 与预期(${params.amountInRaw.toString()})不一致`);
+  }
+  if (routerMinOutRaw <= 0n || routerMinOutRaw < params.minOutRaw) {
+    throw new Error(`Pendle V4 minOut(${routerMinOutRaw.toString()}) 低于滑点底线(${params.minOutRaw.toString()})`);
+  }
+  return {
+    routerMode: 'pendle',
+    selector: sel,
+    method,
+    tokenIn,
+    tokenOut,
+    amountInRaw,
+    routerMinOutRaw,
+    beneficiary,
+    partnerFeeZero: !hasOpaque,
+    hopVerified: !hasOpaque,
+    hasOpaqueAggregatorPayload: hasOpaque,
+    verifiedPools: [],
+  };
 }
 
 function resolveEffectiveGasPriceWei(params: {
@@ -619,6 +1210,16 @@ export async function quoteCurveRouterNgRoute(params: {
       minOutRaw,
       vaultAddress: lower(params.vaultAddress),
     });
+    const { tokenIn, tokenOut } = tokensForDirection(params.direction, marketKey);
+    const calldataVerified = verifyFlashLoopRouterCalldata({
+      routerMode: 'curve_ng',
+      routerData: built.routerData,
+      vaultAddress: lower(params.vaultAddress),
+      tokenIn,
+      tokenOut,
+      amountInRaw: params.amountInRaw,
+      minOutRaw,
+    });
     const estimatedGas = quote.estimatedGas ?? built.estimatedGas;
     const effGasPrice = resolveEffectiveGasPriceWei(params);
     const netOutRaw = computeNetOutRaw(
@@ -645,6 +1246,7 @@ export async function quoteCurveRouterNgRoute(params: {
       routerData: built.routerData,
       directSubpath: quote.directSubpath,
       routeSummary: built.routeSummary,
+      calldataVerified,
       latencyMs: Math.max(0, now() - startedAt),
       error: null,
     };
@@ -661,6 +1263,7 @@ export async function quotePoolSwapAdapterRoute(params: {
   marketKey?: FlashLoopMarketKey;
   amountInRaw: bigint;
   adapterAddress: string;
+  vaultAddress?: string;
   maxSlippageBps: number;
   localPools?: LocalCurveApyPoolBundle;
   directQuote?: DirectQuoteProvider;
@@ -704,6 +1307,16 @@ export async function quotePoolSwapAdapterRoute(params: {
       amountInRaw: params.amountInRaw,
       minOutRaw,
     });
+    const { tokenIn, tokenOut } = tokensForDirection(params.direction, marketKey);
+    const calldataVerified = verifyFlashLoopRouterCalldata({
+      routerMode: 'adapter',
+      routerData: built.routerData,
+      vaultAddress: params.vaultAddress && isAddress(params.vaultAddress) ? lower(params.vaultAddress) : cleanAdapter,
+      tokenIn,
+      tokenOut,
+      amountInRaw: params.amountInRaw,
+      minOutRaw,
+    });
     const estimatedGas = quote.estimatedGas ?? built.estimatedGas;
     const effGasPrice = resolveEffectiveGasPriceWei(params);
     const netOutRaw = computeNetOutRaw(
@@ -730,6 +1343,7 @@ export async function quotePoolSwapAdapterRoute(params: {
       routerData: built.routerData,
       directSubpath: quote.directSubpath,
       routeSummary: built.routeSummary,
+      calldataVerified,
       latencyMs: Math.max(0, now() - startedAt),
       error: null,
     };
@@ -854,6 +1468,15 @@ export async function quoteParaswapV62Route(params: {
 
     const estimatedGas = parsePositiveBigInt(pr.gasCost) ?? parsePositiveBigInt(txBody.gas) ?? DEFAULT_PARASWAP_GAS_ESTIMATE;
     const minOutRaw = computeMinOut(expectedOutRaw, params.maxSlippageBps);
+    const calldataVerified = verifyFlashLoopRouterCalldata({
+      routerMode: 'paraswap',
+      routerData: txBody.data.toLowerCase(),
+      vaultAddress: lower(params.vaultAddress),
+      tokenIn,
+      tokenOut,
+      amountInRaw: params.amountInRaw,
+      minOutRaw,
+    });
     const effGasPrice = resolveEffectiveGasPriceWei(params);
     const netOutRaw = computeNetOutRaw(
       params.direction,
@@ -879,6 +1502,7 @@ export async function quoteParaswapV62Route(params: {
       routerData: txBody.data.toLowerCase(),
       directSubpath: null,
       routeSummary: summarizeParaswapRoute(pr),
+      calldataVerified,
       latencyMs: Math.max(0, now() - startedAt),
       error: null,
     };
@@ -891,9 +1515,11 @@ interface ParsedPendleRoute {
   txTo: string;
   txData: Hex;
   expectedOutRaw: bigint;
+  minOutRaw: bigint;
   netOutRaw: bigint;
   estimatedGas: bigint;
   routeSummary: string | null;
+  calldataVerified: VerifiedRouterCalldata;
 }
 
 function extractPendleOutputAmount(entry: Record<string, unknown>, tokenOutLower: string): bigint | null {
@@ -925,7 +1551,11 @@ function extractPendleOutputAmount(entry: Record<string, unknown>, tokenOutLower
 
 function parsePendleSingleRoute(
   entry: unknown,
+  tokenInLower: string,
   tokenOutLower: string,
+  amountInRaw: bigint,
+  vaultAddressLower: string,
+  maxSlippageBps: number,
   actionLabel: string | null,
   gasContext: {
     direction: FlashLoopTradeDirection;
@@ -969,6 +1599,17 @@ function parsePendleSingleRoute(
   if (!expectedOutRaw) {
     throw new Error('Pendle 响应缺少有效的目标代币产出数量');
   }
+  const minOutRaw = computeMinOut(expectedOutRaw, maxSlippageBps);
+  const txData = txObj.data.toLowerCase();
+  const calldataVerified = verifyFlashLoopRouterCalldata({
+    routerMode: 'pendle',
+    routerData: txData,
+    vaultAddress: vaultAddressLower,
+    tokenIn: tokenInLower,
+    tokenOut: tokenOutLower,
+    amountInRaw,
+    minOutRaw,
+  });
   const estimatedGas = parsePositiveBigInt(txObj.gas) ?? parsePositiveBigInt(rec.gas) ?? DEFAULT_PENDLE_GAS_ESTIMATE;
   const netOutRaw = computeNetOutRaw(
     gasContext.direction,
@@ -986,11 +1627,13 @@ function parsePendleSingleRoute(
 
   return {
     txTo: lower(txObj.to),
-    txData: txObj.data.toLowerCase(),
+    txData,
     expectedOutRaw,
+    minOutRaw,
     netOutRaw,
     estimatedGas,
     routeSummary: summaryParts.length > 0 ? summaryParts.join(':') : 'pendle-v4',
+    calldataVerified,
   };
 }
 
@@ -1029,13 +1672,15 @@ export async function quotePendleV4Route(params: {
     if (!isAddress(params.vaultAddress)) throw new TypeError('vaultAddress 格式无效');
     if (params.amountInRaw <= 0n) throw new RangeError('amountInRaw 须大于零');
     const { tokenIn, tokenOut } = tokensForDirection(params.direction, marketKey);
+    const tokenInLower = lower(tokenIn);
     const tokenOutLower = lower(tokenOut);
+    const vaultLower = lower(params.vaultAddress);
 
     const res = await fetchImpl(`${baseUrl}/core/v3/sdk/1/convert`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({
-        receiver: lower(params.vaultAddress),
+        receiver: vaultLower,
         slippage: params.maxSlippageBps / 10_000,
         enableAggregator: true,
         inputs: [{ token: tokenIn, amount: params.amountInRaw.toString() }],
@@ -1067,7 +1712,16 @@ export async function quotePendleV4Route(params: {
           const merged = routeEntry && typeof routeEntry === 'object' && !Array.isArray(routeEntry)
             ? { requiredApprovals: body.requiredApprovals, ...(routeEntry as Record<string, unknown>) }
             : routeEntry;
-          const parsed = parsePendleSingleRoute(merged, tokenOutLower, actionLabel, gasContext);
+          const parsed = parsePendleSingleRoute(
+            merged,
+            tokenInLower,
+            tokenOutLower,
+            params.amountInRaw,
+            vaultLower,
+            params.maxSlippageBps,
+            actionLabel,
+            gasContext,
+          );
           if (
             !bestParsed
             || parsed.netOutRaw > bestParsed.netOutRaw
@@ -1081,10 +1735,19 @@ export async function quotePendleV4Route(params: {
       }
       if (!bestParsed) throw lastErr ?? new Error('Pendle routes 全部校验失败');
     } else {
-      bestParsed = parsePendleSingleRoute(body, tokenOutLower, actionLabel, gasContext);
+      bestParsed = parsePendleSingleRoute(
+        body,
+        tokenInLower,
+        tokenOutLower,
+        params.amountInRaw,
+        vaultLower,
+        params.maxSlippageBps,
+        actionLabel,
+        gasContext,
+      );
     }
 
-    const minOutRaw = computeMinOut(bestParsed.expectedOutRaw, params.maxSlippageBps);
+    const minOutRaw = bestParsed.minOutRaw;
 
     return {
       routerMode: 'pendle',
@@ -1099,6 +1762,7 @@ export async function quotePendleV4Route(params: {
       routerData: bestParsed.txData,
       directSubpath: null,
       routeSummary: bestParsed.routeSummary,
+      calldataVerified: bestParsed.calldataVerified,
       latencyMs: Math.max(0, now() - startedAt),
       error: null,
     };
@@ -1429,6 +2093,7 @@ export async function quoteBestFlashLoopRoute(request: RouteQuoteRequest): Promi
         marketKey,
         amountInRaw: request.amountInRaw,
         adapterAddress: request.adapterAddress,
+        vaultAddress: request.vaultAddress,
         maxSlippageBps: request.maxSlippageBps,
         localPools: request.localPools,
         directQuote: request.directQuote,

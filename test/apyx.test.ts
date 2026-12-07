@@ -1,16 +1,33 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbiCoder, Interface } from 'ethers';
+import { rollbackApyxConfigToV0205 } from '../scripts/apyx-rollback-config.ts';
+import {
+  APYX_ALERT_V0206_ONLY_KEYS,
+  DEFAULT_APYX_ALERT_CONFIG,
+} from '../src/apyx/alerts.ts';
 import { APYX_CONTRACTS, MORPHO_CORE_MARKETS, resolveEthRpcUrls } from '../src/apyx/contracts.ts';
 import { buildPreviousOracleRoundIds, createApyxFeed } from '../src/apyx/feed.ts';
+import { apyxHttp } from '../src/apyx/http.ts';
+import {
+  DEFAULT_FLASH_LOOP_CONFIG,
+  FLASH_LOOP_V0205_MAX_BUILDERS,
+  FLASH_LOOP_V0206_ONLY_KEYS,
+  parsePersistedFlashLoopConfig,
+  validateFlashLoopConfig,
+} from '../src/apyx/flash-loop-types.ts';
 import { classifyRatioZone, computeApyxRatios, computeOffHoursAnchor } from '../src/apyx/model.ts';
 import { createApyxMorphoClient } from '../src/apyx/morpho.ts';
 import { createApyxRpcClient } from '../src/apyx/rpc.ts';
-import { createApyxStore, downsampleMinMax } from '../src/apyx/store.ts';
+import { APYX_DB_FILE, createApyxStore, downsampleMinMax, isTransientSqliteError, type ApyxStorageErrorEvent } from '../src/apyx/store.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
+import { openApyx } from '../src/service/apyx.ts';
+import { runIsolatedShutdownSteps } from '../src/service/main.ts';
 import type { PerpetualQuote } from '../src/vendor/perpetual-types.ts';
 
 const mc3Iface = new Interface([
@@ -1661,4 +1678,508 @@ test('已缓存 Hyperliquid 基准时按冷却间隔继续尝试换成 Binance �
   assert.equal(calls.length, 3);
   assert.equal(logs.filter(l => l.includes('STRC 基准价')).length, 0);
   feed.close();
+});
+
+test('P0 #2：RPC 离线或快照陈旧超过 2 小时不得误判为美股休市，仅在 RPC 新鲜健康且链上 CR >2h 未更新时才判休市', async () => {
+  let t = 1_775_600_000_000;
+  let rpcFail = false;
+  let crUpdatedAt = t - 10 * 60_000; // 盘中活跃：10 分钟前更新
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        if (rpcFail) throw new Error('RPC 连接超时');
+        return refOnchain({
+          cappedCr: 0.96,
+          roundAgg: 50n,
+          cappedCrUpdatedAt: crUpdatedAt,
+          strcOracleUsd: 95,
+          strcOracleUpdatedAt: crUpdatedAt,
+          at: t,
+        });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'ok' }; } },
+  });
+
+  // 1) 盘中健康采样：active，非休市
+  const t0 = t;
+  const sActive = await feed.pollOnce();
+  assert.equal(sActive.stale, false);
+  assert.equal(sActive.sources.rpc.ok, true);
+  assert.equal(sActive.protocol.cappedCrOffHours, false);
+  assert.equal(sActive.protocol.cappedCrSampleFresh, true);
+  assert.equal(sActive.protocol.cappedCrSampleAt, t0);
+  assert.equal(sActive.protocol.cappedCrState, 'active');
+  assert.equal(sActive.protocol.cappedCrAgeMs, 10 * 60_000);
+
+  // 2) 未再轮询但本地时钟推进 2.5 小时（快照过期）：绝不误判为休市
+  t = t0 + 150 * 60_000;
+  const sIdleStale = feed.view({ touch: false });
+  assert.equal(sIdleStale.stale, true);
+  assert.equal(sIdleStale.protocol.cappedCrOffHours, false);
+  assert.equal(sIdleStale.protocol.cappedCrSampleFresh, false);
+  assert.equal(sIdleStale.protocol.cappedCrState, 'stale_feed');
+  assert.equal(sIdleStale.protocol.cappedCrAgeMs, null);
+
+  // 3) RPC 持续离线 2.5 小时后 pollOnce 失败：cappedCrOffHours 必须为 false，cappedCrSampleAt 不得前移
+  rpcFail = true;
+  const sOffline = await feed.pollOnce();
+  assert.equal(sOffline.sources.rpc.ok, false);
+  assert.equal(sOffline.stale, true);
+  assert.equal(sOffline.protocol.cappedCrOffHours, false);
+  assert.equal(sOffline.protocol.cappedCrSampleFresh, false);
+  assert.equal(sOffline.protocol.cappedCrSampleAt, t0);
+  assert.equal(sOffline.protocol.cappedCrState, 'stale_feed');
+  assert.equal(sOffline.protocol.cappedCrAgeMs, null);
+
+  // 4) RPC 恢复健康，且链上 CR 确实已超 3 小时未更新（真实周末/休市）：必须判 off_hours
+  rpcFail = false;
+  t += 60 * 60_000;
+  crUpdatedAt = t - 3 * 3_600_000;
+  const sOffHours = await feed.pollOnce();
+  assert.equal(sOffHours.sources.rpc.ok, true);
+  assert.equal(sOffHours.stale, false);
+  assert.equal(sOffHours.protocol.cappedCrOffHours, true);
+  assert.equal(sOffHours.protocol.cappedCrSampleFresh, true);
+  assert.equal(sOffHours.protocol.cappedCrSampleAt, t);
+  assert.equal(sOffHours.protocol.cappedCrState, 'off_hours');
+  assert.equal(sOffHours.protocol.cappedCrAgeMs, 3 * 3_600_000);
+
+  feed.close();
+});
+
+test('P2 feed.ts:470：apyVaultRate 峰值防单次异常跳变污染 + 连续确认 + 手动重置跨重启持久生效', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-vault-peak-guard-'));
+  let t = 1_775_700_000_000;
+  let rate = 1.48;
+  const makeFeed = () => createApyxFeed({
+    dir,
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          ...refOnchain({ cappedCr: 0.96, roundAgg: 60n, cappedCrUpdatedAt: t - 60_000, strcOracleUsd: 95, strcOracleUpdatedAt: t - 60_000, at: t }),
+          apyVaultRate: rate,
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'ok' }; } },
+  });
+
+  let f1: ReturnType<typeof makeFeed> | null = null;
+  let f2: ReturnType<typeof makeFeed> | null = null;
+  try {
+    f1 = makeFeed();
+    // 1) 冷启动建立基线 1.48
+    const s1 = await f1.pollOnce();
+    assert.equal(s1.protocol.apyVaultRatePeak, 1.48);
+    assert.equal(s1.protocol.apyVaultRateDrawdownBps, 0);
+
+    // 2) 单次异常读数 1.95（即使也写进采样表）不得抬高峰值，下一轮恢复 1.48 后回撤恒为 0
+    t += 300_000;
+    rate = 1.95;
+    const sOutlier = await f1.pollOnce();
+    assert.equal(sOutlier.protocol.apyVaultRatePeak, 1.48, '单次异常高读数不得立即外泄为峰值');
+    assert.equal(sOutlier.protocol.apyVaultRateDrawdownBps, 0);
+
+    t += 300_000;
+    rate = 1.48;
+    const sRecovered = await f1.pollOnce();
+    assert.equal(sRecovered.protocol.apyVaultRatePeak, 1.48);
+    assert.equal(sRecovered.protocol.apyVaultRateDrawdownBps, 0);
+
+    // 3) 极端越界读数（>100）连续多轮也被完全忽略
+    for (let i = 0; i < 3; i++) {
+      t += 300_000;
+      rate = 500;
+      const sAbsurd = await f1.pollOnce();
+      assert.equal(sAbsurd.protocol.apyVaultRatePeak, 1.48);
+    }
+
+    // 4) 正常连续 2 轮增长（1.482 -> 1.485）按保守下界 1.482 确认抬高
+    t += 300_000;
+    rate = 1.482;
+    const sGrow1 = await f1.pollOnce();
+    assert.equal(sGrow1.protocol.apyVaultRatePeak, 1.48);
+    t += 300_000;
+    rate = 1.485;
+    const sGrow2 = await f1.pollOnce();
+    assert.equal(sGrow2.protocol.apyVaultRatePeak, 1.482);
+
+    // 5) >5% 大跳变需连续 3 轮确认（第 1 轮 1.60 仅先确认上一候选 1.485，第 2 轮仍不抬至 1.60，第 3 轮才确认 1.60）
+    rate = 1.60;
+    t += 300_000;
+    assert.equal((await f1.pollOnce()).protocol.apyVaultRatePeak, 1.485);
+    t += 300_000;
+    assert.equal((await f1.pollOnce()).protocol.apyVaultRatePeak, 1.485);
+    t += 300_000;
+    assert.equal((await f1.pollOnce()).protocol.apyVaultRatePeak, 1.60);
+
+    // 6) 回落至 1.48 时触发大幅回撤，人工调用 resetVaultShareRatePeak() 重置为当前净值并跨重启生效
+    t += 300_000;
+    rate = 1.48;
+    const sDrop = await f1.pollOnce();
+    assert.ok((sDrop.protocol.apyVaultRateDrawdownBps ?? 0) > 700);
+    const resetRes = f1.resetVaultShareRatePeak();
+    assert.equal(resetRes.previousPeak, 1.60);
+    assert.equal(resetRes.peak, 1.48);
+    assert.equal(resetRes.snapshot.protocol.apyVaultRatePeak, 1.48);
+    assert.equal(resetRes.snapshot.protocol.apyVaultRateDrawdownBps, 0);
+    f1.close();
+    f1 = null;
+
+    // 重启新实例：即使 apyx_samples 中历史留有 1.95 / 500 / 1.60，重启后峰值仍为 1.48 不复活旧脏峰值
+    f2 = makeFeed();
+    t += 300_000;
+    const sAfterRestart = await f2.pollOnce();
+    assert.equal(sAfterRestart.protocol.apyVaultRatePeak, 1.48);
+    assert.equal(sAfterRestart.protocol.apyVaultRateDrawdownBps, 0);
+    f2.close();
+    f2 = null;
+  } finally {
+    f1?.close();
+    f2?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 #5：持久化配置忽略未知键、API 严格拒收未知键，且 scripts/apyx-rollback-config.ts 幂等备份剥离并保飞书告警完整', () => {
+  // 1) flash-loop-types：持久化读取忽略未知字段并回调，API 严格模式抛 400
+  const unknownSeen: string[] = [];
+  const persisted = parsePersistedFlashLoopConfig(
+    { ...DEFAULT_FLASH_LOOP_CONFIG, enabled: true, minDiscountPct: 12.5, futureV207Flag: 'ok', extraNum: 99 },
+    keys => unknownSeen.push(...keys),
+  );
+  assert.equal(persisted.enabled, true);
+  assert.equal(persisted.minDiscountPct, 12.5);
+  assert.deepEqual(unknownSeen, ['futureV207Flag', 'extraNum']);
+  assert.throws(
+    () => validateFlashLoopConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, futureV207Flag: 'ok' }),
+    /未知配置字段/,
+  );
+
+  // 2) 构造真实 v0.206.0 SQLite 库，验证 dry-run、剥离、备份、幂等与 L063 安全检查
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-rollback-cli-'));
+  const backupDir = join(dir, 'backups');
+  try {
+    const flPath = join(dir, 'apyx-flash-loop.sqlite');
+    const flDb = new DatabaseSync(flPath);
+    flDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE fl_config (id INTEGER PRIMARY KEY CHECK (id = 1), config_json TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+    const v206FlConfig = {
+      ...DEFAULT_FLASH_LOOP_CONFIG,
+      enabled: true,
+      minDiscountPct: 11.5,
+      routerPreference: 'curve_ng',
+      marketKey: 'apyusd-apxusd',
+      builderEndpoints: Array.from({ length: 10 }, (_, i) => `https://builder-${i + 1}.example.com`),
+    };
+    flDb.prepare('INSERT INTO fl_config (id, config_json, revision, updated_at) VALUES (1, ?, 3, ?)').run(JSON.stringify(v206FlConfig), 1_775_700_000_000);
+    flDb.close();
+
+    const alertStore = createApyxStore({ dir, log: () => {} });
+    alertStore.saveAlertConfig({
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      liveCrDiscountPct: 3.5,
+      dumpTxApxUsd: 150_000,
+    }, 0, 1_775_700_000_000);
+    alertStore.close();
+
+    // dry-run 不改库、不生成备份，准确报告待剥离与待归一化项
+    const dry = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, dryRun: true, now: () => 1_775_700_001_000 });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.backupDir, null);
+    assert.equal(dry.flashLoop.changed, true);
+    assert.deepEqual([...dry.flashLoop.strippedKeys].sort(), [...FLASH_LOOP_V0206_ONLY_KEYS].sort());
+    assert.ok(dry.flashLoop.normalizedFields.includes('routerPreference:curve_ng->auto'));
+    assert.ok(dry.flashLoop.normalizedFields.includes(`builderEndpoints:10->${FLASH_LOOP_V0205_MAX_BUILDERS}`));
+    assert.equal(dry.alerts.changed, true);
+    assert.deepEqual([...dry.alerts.strippedKeys].sort(), [...APYX_ALERT_V0206_ONLY_KEYS].sort());
+    assert.equal(existsSync(backupDir), false);
+
+    // 真实通过 CLI 执行回滚剥离
+    const stdout = execFileSync(
+      process.execPath,
+      ['scripts/apyx-rollback-config.ts', '--data-dir', dir, '--backup-dir', backupDir],
+      { encoding: 'utf8' },
+    );
+    assert.match(stdout, /apyx-flash-loop\.sqlite: 剥离字段 10 项/);
+    assert.match(stdout, /apyx\.sqlite: 剥离字段 6 项/);
+    assert.equal(existsSync(backupDir), true);
+
+    // 核验剥离后的 fl_config 精确匹配 v0.205.0 24 键与约束，且保留用户配置
+    const flCheck = new DatabaseSync(flPath);
+    const flRow = flCheck.prepare('SELECT config_json FROM fl_config WHERE id = 1').get() as { config_json: string };
+    flCheck.close();
+    const flObj = JSON.parse(flRow.config_json) as Record<string, unknown>;
+    for (const k of FLASH_LOOP_V0206_ONLY_KEYS) assert.equal(k in flObj, false, `v0.206 键 ${k} 应已剥离`);
+    assert.equal(Object.keys(flObj).length, 24);
+    assert.equal(flObj.enabled, true);
+    assert.equal(flObj.minDiscountPct, 11.5);
+    assert.equal(flObj.routerPreference, 'auto');
+    assert.equal((flObj.builderEndpoints as string[]).length, FLASH_LOOP_V0205_MAX_BUILDERS);
+
+    // 核验剥离后的 apyx_alert_config 精确匹配 v0.205.0 15 键，飞书告警完整保留
+    const alertCheck = new DatabaseSync(join(dir, APYX_DB_FILE));
+    const alertRow = alertCheck.prepare('SELECT json FROM apyx_alert_config WHERE id = 1').get() as { json: string };
+    alertCheck.close();
+    const alertObj = JSON.parse(alertRow.json) as Record<string, unknown>;
+    for (const k of APYX_ALERT_V0206_ONLY_KEYS) assert.equal(k in alertObj, false, `v0.206 告警键 ${k} 应已剥离`);
+    assert.equal(Object.keys(alertObj).length, 15);
+    assert.equal(alertObj.enabled, true);
+    assert.equal(alertObj.liveCrDiscountPct, 3.5);
+    assert.equal(alertObj.dumpTxApxUsd, 150_000);
+
+    // 第二次执行完全幂等（无改动、无多余备份）
+    const second = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, now: () => 1_775_700_002_000 });
+    assert.equal(second.flashLoop.changed, false);
+    assert.equal(second.alerts.changed, false);
+    assert.equal(second.backupDir, null);
+
+    // L063：存在 -journal 时拒绝修改
+    writeFileSync(`${flPath}-journal`, 'pending-journal', 'utf8');
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir }),
+      /回滚日志/,
+    );
+    rmSync(`${flPath}-journal`, { force: true });
+
+    // L063：默认拒绝存在 -shm（疑似服务仍在运行），显式 --allow-active-shm 可放行
+    writeFileSync(`${flPath}-shm`, '', 'utf8');
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir }),
+      /服务可能仍在运行/,
+    );
+    const forced = rollbackApyxConfigToV0205({ dataDir: dir, backupDir, allowActiveShm: true });
+    assert.equal(forced.flashLoop.changed, false);
+    rmSync(`${flPath}-shm`, { force: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2 store.ts:280：单次 SQLITE_BUSY 瞬时锁冲突不永久降级、发出通知并立即恢复；连续故障临时降级后可自动恢复', () => {
+  assert.equal(isTransientSqliteError(new Error('SQLITE_BUSY: database is locked')), true);
+  assert.equal(isTransientSqliteError(new Error('no such table: apyx_samples')), false);
+  assert.equal(isTransientSqliteError(new Error('file is not a database')), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-store-transient-'));
+  let clock = 1_775_800_000_000;
+  const errors: ApyxStorageErrorEvent[] = [];
+  const recoveries: string[] = [];
+  const logs: string[] = [];
+  const store = createApyxStore({
+    dir,
+    now: () => clock,
+    log: line => logs.push(line),
+    busyTimeoutMs: 25,
+    transientDegradeThreshold: 3,
+    recoveryRetryMs: 5_000,
+    onStorageError: ev => errors.push(ev),
+    onStorageRecover: msg => recoveries.push(msg),
+  });
+
+  const sample = {
+    cappedCr: 0.96, apxUsd: 0.95, apyInApx: 1.47, apyVaultRate: 1.48, apyImpliedUsd: 1.39,
+    strcUsd: 95, apxToCr: 0.99, apyToVault: 0.99, apyToNav: 0.98,
+    curveUsdcBal: 2e6, morphoUsdcUtil: 0.85, morphoUsdcBorrowApy: 0.15, morphoApxUtil: 0.7, morphoApxBorrowApy: 0.1,
+  };
+  let locker: DatabaseSync | null = null;
+  try {
+    // 1) 先正常落盘建立数据库
+    assert.equal(store.recordSample(sample, clock), true);
+    assert.equal(store.status().degraded, false);
+    assert.equal(store.status().persisted, true);
+
+    // 2) 用第二连接持有 EXCLUSIVE 写锁制造真实 SQLITE_BUSY（单次瞬时失败）
+    locker = new DatabaseSync(join(dir, APYX_DB_FILE));
+    locker.exec('BEGIN EXCLUSIVE');
+    clock += 300_000;
+    assert.equal(store.recordSample(sample, clock), true);
+    assert.equal(store.status().degraded, false, '单次 SQLITE_BUSY 不得永久降级');
+    assert.equal(store.alertStorageAvailable(), true);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0]!.transient, true);
+    assert.equal(errors[0]!.degraded, false);
+    assert.ok(logs.some(l => l.includes('瞬时错误')));
+
+    // 3) 释放写锁后，下一轮写入直接在原 SQLite 连接上成功落盘并通知恢复
+    locker.exec('ROLLBACK');
+    clock += 300_000;
+    assert.equal(store.recordSample(sample, clock), true);
+    assert.equal(store.status().degraded, false);
+    assert.equal(store.status().sampleCount, 2);
+    assert.equal(recoveries.length, 1);
+
+    // 4) 连续 3 次 SQLITE_BUSY 触发临时降级并发告警，但释放锁且过退避窗口后可自动重连恢复（无需重启）
+    locker.exec('BEGIN EXCLUSIVE');
+    clock += 300_000;
+    store.recordSample(sample, clock);
+    clock += 300_000;
+    store.recordSample(sample, clock);
+    clock += 300_000;
+    store.recordSample(sample, clock);
+    assert.equal(store.status().degraded, true);
+    assert.equal(store.alertStorageAvailable(), false);
+    assert.ok(errors.some(e => e.degraded === true));
+
+    locker.exec('ROLLBACK');
+    locker.close();
+    locker = null;
+    // 退避期未到仍处于临时降级，过退避窗口后自动恢复 SQLite 持久化
+    assert.equal(store.alertStorageAvailable(), false);
+    clock += 6_000;
+    assert.equal(store.alertStorageAvailable(), true);
+    assert.equal(store.status().degraded, false);
+    assert.equal(store.status().persisted, true);
+    assert.ok(recoveries.length >= 2);
+    clock += 300_000;
+    assert.equal(store.recordSample(sample, clock), true);
+    assert.equal(store.status().sampleCount, 3);
+  } finally {
+    try { locker?.close(); } catch { /* ignore */ }
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2 main.ts:1109：Apyx 停机排空抛错不会跳过后续模块清理，且 openApyx 内部 shutdown/drain 隔离异常', async () => {
+  const ran: string[] = [];
+  const logged: string[] = [];
+  const errs = await runIsolatedShutdownSteps([
+    { label: 'apyx.drain', run: async () => { ran.push('apyx.drain'); throw new Error('apyx drain boom'); } },
+    { label: 'notifier.flush', run: () => { ran.push('notifier.flush'); } },
+    { label: 'asterWick.drain', run: () => { ran.push('asterWick.drain'); throw new Error('sync boom'); } },
+    { label: 'locks.release', run: () => { ran.push('locks.release'); } },
+    { label: 'closeLogs', run: () => { ran.push('closeLogs'); } },
+  ], line => logged.push(line));
+
+  assert.deepEqual(ran, ['apyx.drain', 'notifier.flush', 'asterWick.drain', 'locks.release', 'closeLogs']);
+  assert.equal(errs.length, 2);
+  assert.equal(errs[0]!.label, 'apyx.drain');
+  assert.equal(errs[1]!.label, 'asterWick.drain');
+  assert.ok(logged.some(l => l.includes('apyx.drain') && l.includes('apyx drain boom')));
+
+  // openApyx.drain() 与 shutdown()/close() 在关闭时即便重复调用或无执行引擎也不抛出
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-shutdown-iso-'));
+  try {
+    const mgr = openApyx(dir, { enableExec: false, enableFlashLoop: false, enableBackfill: false }, { log: () => {} });
+    await mgr.drain();
+    mgr.shutdown();
+    mgr.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 #3 http.ts：POST /api/apyx/reset-vault-rate-peak 将 feedRes.peak（含陈旧/毛刺时的 null）显式透传给双引擎', async () => {
+  let t = 1_775_950_000_000;
+  let rate = 1.48;
+  let rpcFail = false;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        if (rpcFail) throw new Error('RPC offline');
+        return {
+          ...refOnchain({
+            cappedCr: 0.96,
+            roundAgg: 80n,
+            cappedCrUpdatedAt: t - 60_000,
+            strcOracleUsd: 95,
+            strcOracleUpdatedAt: t - 60_000,
+            at: t,
+          }),
+          apyVaultRate: rate,
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'ok' }; } },
+  });
+
+  const execReceived: Array<{ argc: number; arg: number | null | undefined }> = [];
+  const flReceived: Array<{ argc: number; arg: number | null | undefined }> = [];
+  const mockExec = {
+    async resetVaultRatePeak(overridePeak?: number | null) {
+      execReceived.push({ argc: arguments.length, arg: overridePeak });
+      return { previousPeak: 1.9, peak: overridePeak ?? null, state: {} };
+    },
+  };
+  const mockFl = {
+    resetVaultRatePeak(overridePeak?: number | null) {
+      flReceived.push({ argc: arguments.length, arg: overridePeak });
+      return { previousPeak: 1.9, peak: overridePeak ?? null };
+    },
+  };
+
+  const http = apyxHttp({
+    view: opts => feed.view(opts),
+    history: r => feed.history(r),
+    refresh: s => feed.refreshNow(s),
+    resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+    exec: mockExec as never,
+    flashLoop: mockFl as never,
+  });
+  const route = http.routes.find(r => r.method === 'POST' && r.path === '/api/apyx/reset-vault-rate-peak');
+  assert.ok(route, 'reset-vault-rate-peak 路由应存在');
+
+  const invokeReset = async (): Promise<{ status: number; body: unknown }> => {
+    const reply = await route!.handle({
+      access: 'session',
+      sessionId: 'sess-1',
+      url: new URL('http://127.0.0.1/api/apyx/reset-vault-rate-peak'),
+      signal: new AbortController().signal,
+      readJson: async () => ({}),
+    } as never);
+    assert.ok('status' in reply && 'body' in reply, '期望返回 JSON 响应');
+    return reply;
+  };
+
+  try {
+    // 1) 新鲜健康采样（rate=1.48）：将 1.48 显式透传给 CoW 与 Flash-Loop
+    await feed.pollOnce();
+    const resFresh = await invokeReset();
+    assert.equal(resFresh.status, 200);
+    assert.equal((resFresh.body as { peak: number | null }).peak, 1.48);
+    assert.deepEqual(execReceived.at(-1), { argc: 1, arg: 1.48 });
+    assert.deepEqual(flReceived.at(-1), { argc: 1, arg: 1.48 });
+
+    // 2) 新鲜采样但返回越界异常毛刺（rate=500 > 100）：feedRes.peak 为 null，必须显式透传 null 而非省略参数
+    t += 30_000;
+    rate = 500;
+    await feed.pollOnce();
+    const resOutlier = await invokeReset();
+    assert.equal(resOutlier.status, 200);
+    assert.equal((resOutlier.body as { peak: number | null }).peak, null);
+    assert.deepEqual(execReceived.at(-1), { argc: 1, arg: null });
+    assert.deepEqual(flReceived.at(-1), { argc: 1, arg: null });
+
+    // 3) RPC 离线导致快照陈旧：feedRes.peak 为 null，必须显式透传 null 给双引擎
+    t += 30_000;
+    rate = 1.49;
+    await feed.pollOnce();
+    t += 30_000;
+    rpcFail = true;
+    await feed.pollOnce();
+    const resStale = await invokeReset();
+    assert.equal(resStale.status, 200);
+    assert.equal((resStale.body as { peak: number | null }).peak, null);
+    assert.deepEqual(execReceived.at(-1), { argc: 1, arg: null });
+    assert.deepEqual(flReceived.at(-1), { argc: 1, arg: null });
+  } finally {
+    feed.close();
+  }
 });

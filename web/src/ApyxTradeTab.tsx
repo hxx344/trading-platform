@@ -1,6 +1,6 @@
 // Apyx「CoW 执行与对冲」页签（#/apyx/trade，docs/apyx.md 第 6 节）。
 // 零内联样式与脚本；全部编号写操作经 submitDomainTrade('apyx', ...) 与 useDialogGuard 保护。
-import { AlertTriangle, Lock, Pause, Play, Plus, Save, ShieldAlert, Square, Trash2, ZapOff } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Lock, Pause, Play, Plus, RotateCcw, Save, ShieldAlert, Square, Trash2, ZapOff } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
@@ -628,6 +628,85 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     }
   };
 
+  const handleResetSupplyBaseline = async () => {
+    if (busyRef.current) return;
+    const ok = await dialog.confirm(
+      [
+        '确认将 CoW 执行引擎的 apxUSD 总供应量基线重置为当前最新主网快照？',
+        '',
+        '请先核实本次 apxUSD 增发确属协议正常扩张（而非漏洞增发）；重置仅更新供应量基线，不会自动解除停机或启动实盘。',
+      ].join('\n'),
+      {
+        title: '重置 apxUSD 供应量基线',
+        confirmLabel: '确认重置基线',
+        cancelLabel: '取消',
+        tone: 'danger',
+      },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+    setBusySync(true);
+    setNotice(null);
+    try {
+      const res = await api<{
+        previousSupply: number | null;
+        previousAt: number | null;
+        baselineSupply: number | null;
+        baselineAt: number | null;
+        state: ApyxExecStateView;
+      }>(`${APYX_EXEC_BASE}/reset-supply-baseline`, { body: {}, timeoutMs: 15_000 });
+      if (res.state) onCommit?.(res.state);
+      const prevText = res.previousSupply !== null ? res.previousSupply.toLocaleString() : '—';
+      const nextText = res.baselineSupply !== null ? res.baselineSupply.toLocaleString() : '已清空';
+      setNotice({
+        tone: 'info',
+        text: `已重置 apxUSD 供应量基线（${prevText} → ${nextText}）；停机状态保持不变，请核对后手动重启`,
+      });
+      await onRefresh();
+    } catch (error) {
+      handleApiError(error, '重置 apxUSD 供应量基线失败');
+    } finally {
+      setBusySync(false);
+    }
+  };
+
+  const handleResetVaultRatePeak = async () => {
+    if (busyRef.current) return;
+    const ok = await dialog.confirm(
+      [
+        '确认将行情采集与双执行引擎的 apyUSD 金库净值峰值（apyVaultRatePeak）重置为当前最新主网读数？',
+        '',
+        '仅用于排除单次异常高读数导致的误熔断；若金库底层资产发生真实坏账/回撤，请勿重置！重置不会自动启动实盘。',
+      ].join('\n'),
+      {
+        title: '重置 apyUSD 净值峰值',
+        confirmLabel: '确认重置峰值',
+        cancelLabel: '取消',
+        tone: 'danger',
+      },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+    setBusySync(true);
+    setNotice(null);
+    try {
+      const res = await api<{
+        previousPeak: number | null;
+        peak: number | null;
+        resetAt: number;
+      }>('/api/apyx/reset-vault-rate-peak', { body: {}, timeoutMs: 15_000 });
+      const prevText = res.previousPeak !== null ? res.previousPeak.toFixed(6) : '—';
+      const nextText = res.peak !== null ? res.peak.toFixed(6) : '已清空';
+      setNotice({
+        tone: 'info',
+        text: `已重置 apyUSD 金库净值峰值（${prevText} → ${nextText}），并同步刷新双引擎基线`,
+      });
+      await onRefresh();
+    } catch (error) {
+      handleApiError(error, '重置 apyUSD 净值峰值失败');
+    } finally {
+      setBusySync(false);
+    }
+  };
+
   const draft = draftState.draft;
   const revOutdated = draftState.dirty && draftState.rev !== state.configRevision;
   const isVault = state.wallet.mode === 'vault';
@@ -1080,6 +1159,33 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
         <div className="apyx-field"><label htmlFor="apyx-cfg-strcstale">STRC 报价最长延迟 (秒)</label><input id="apyx-cfg-strcstale" type="text" value={draft.maxStrcStaleSec} onChange={e => mutateDraft(d => ({ ...d, maxStrcStaleSec: e.target.value }))} /></div>
         <div className="apyx-field"><label htmlFor="apyx-cfg-eth">ETH Gas 下限（0 = 不预留 Gas）</label><input id="apyx-cfg-eth" type="text" value={draft.minEthGas} onChange={e => mutateDraft(d => ({ ...d, minEthGas: e.target.value }))} /></div>
       </div>
+
+      <details className="apyx-details">
+        <summary><ChevronDown size={14} aria-hidden="true" /> <span>基本面守卫基线重置（仅确认正常扩张或异常单点读数后使用）</span></summary>
+        <div className="apyx-details-body">
+          <p className="apyx-ref-foot">
+            当协议正常增发 <code>apxUSD</code>（&gt;10%）或单次异常高读数拉高 <code>apyUSD</code> 净值峰值导致熔断时，经人工核实后可在此重置对应基线；重置不会自动启动实盘。
+          </p>
+          <div className="apyx-btn-row">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy}
+              onClick={() => void handleResetSupplyBaseline()}
+            >
+              <RotateCcw size={14} aria-hidden="true" /> 重置 apxUSD 供应量基线
+            </button>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy}
+              onClick={() => void handleResetVaultRatePeak()}
+            >
+              <RotateCcw size={14} aria-hidden="true" /> 重置 apyUSD 净值峰值
+            </button>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section className="apyx-card" aria-label="近期 CoW 订单流水">

@@ -1737,4 +1737,9 @@ test('Phase 0 冷钱包安全升级（P1-4 / P2-7 / P2-8 / P3-5 / P3-6）：只�
     assert.equal(raw.includes('ApyxCowVault'), false, `${rel} 严禁残留 ApyxCowVault`);
     assert.equal(raw.includes('ApyxFlashLoopVault'), false, `${rel} 严禁残留 ApyxFlashLoopVault`);
   }
+
+  // ApyxTradeTab 接入基本面守卫基线重置入口（受确认弹窗与会话保护）
+  const tradeTabRaw = readFileSync(join(process.cwd(), 'web/src/ApyxTradeTab.tsx'), 'utf8');
+  assert.ok(tradeTabRaw.includes('/reset-supply-baseline'), 'ApyxTradeTab 应接入 apxUSD 供应量基线重置接口');
+  assert.ok(tradeTabRaw.includes('/api/apyx/reset-vault-rate-peak'), 'ApyxTradeTab 应接入 apyUSD 净值峰值重置接口');
 });

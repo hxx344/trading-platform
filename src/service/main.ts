@@ -283,6 +283,24 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
  * `feishu` in notify.sqlite. Delivery is read from the outbox each alert was queued in, whatever the robot is now; an
  * outbox that could not be opened throws, which the alert service shows and retries.
  */
+/** 顺序执行停机清理步骤并逐项隔离异常，确保单一模块排空或关闭抛错不会跳过后续模块的落盘、释放锁与停机清理。 */
+export async function runIsolatedShutdownSteps(
+  steps: ReadonlyArray<{ label: string; run: () => unknown }>,
+  log: (line: string) => void = line => process.stderr.write(`${line}\n`),
+): Promise<Array<{ label: string; error: string }>> {
+  const errors: Array<{ label: string; error: string }> = [];
+  for (const step of steps) {
+    try {
+      await step.run();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      errors.push({ label: step.label, error: msg });
+      log(`停机清理 ${step.label} 失败：${msg}`);
+    }
+  }
+  return errors;
+}
+
 /** 独立行情告警出站队列（notify-monitor.sqlite）的开启条件：覆盖行情监控、期权 IV 监控与 Apyx 监控。 */
 export function shouldOpenMonitorOutbox(input: {
   hasMonitor: boolean;
@@ -1105,30 +1123,39 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       if (lateLeaseLoss) {
         try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
       }
-      // 先排空 Apyx 买单与在途 STRC 对冲，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开
-      await apyx?.drain();
-      await Promise.race([Promise.all([notifier.flush(), monitorOutbox?.flush()]), new Promise(resolve => setTimeout(resolve, FINAL_FLUSH_MS).unref())]);
-      if (monitor) await settleMonitor(monitor);
-      readTokens.flush();
-      notifier.close();
-      alertSettings.close();
-      monitorOutbox?.close();
-      summary.close();
-      samples?.close();
-      try { dependencyHistory?.close(); } catch { /* the next start marks the gap from the last sample */ }
-      closeMonitorStore();
-      asset?.close();
-      oilRules?.close();
-      oilPnl?.close();
-      hynixBalance?.close();
-      optionsIv?.close();
-      asterUnwind.close();
-      await asterWick?.drain();
-      locks.release();
-      await stopCrossex();
-      await stopOptions();
-      releaseOil();
-      closeLogs();
+      // 先排空 Apyx 买单与在途 STRC 对冲，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；
+      // 全部停机清理步骤独立异常隔离，防止任一模块抛错跳过后续模块关闭与锁释放。
+      await runIsolatedShutdownSteps([
+        { label: 'apyx.drain', run: () => apyx?.drain() },
+        {
+          label: 'notifier.flush',
+          run: () => Promise.race([
+            Promise.allSettled([notifier.flush(), monitorOutbox?.flush()]),
+            new Promise(resolve => setTimeout(resolve, FINAL_FLUSH_MS).unref()),
+          ]),
+        },
+        ...(monitor ? [{ label: 'settleMonitor', run: () => settleMonitor(monitor) }] : []),
+        { label: 'readTokens.flush', run: () => readTokens.flush() },
+        { label: 'notifier.close', run: () => notifier.close() },
+        { label: 'alertSettings.close', run: () => alertSettings.close() },
+        { label: 'monitorOutbox.close', run: () => monitorOutbox?.close() },
+        { label: 'summary.close', run: () => summary.close() },
+        { label: 'samples.close', run: () => samples?.close() },
+        { label: 'dependencyHistory.close', run: () => dependencyHistory?.close() },
+        { label: 'closeMonitorStore', run: () => closeMonitorStore() },
+        { label: 'asset.close', run: () => asset?.close() },
+        { label: 'oilRules.close', run: () => oilRules?.close() },
+        { label: 'oilPnl.close', run: () => oilPnl?.close() },
+        { label: 'hynixBalance.close', run: () => hynixBalance?.close() },
+        { label: 'optionsIv.close', run: () => optionsIv?.close() },
+        { label: 'asterUnwind.close', run: () => asterUnwind.close() },
+        { label: 'asterWick.drain', run: () => asterWick?.drain() },
+        { label: 'locks.release', run: () => locks.release() },
+        { label: 'stopCrossex', run: () => stopCrossex() },
+        { label: 'stopOptions', run: () => stopOptions() },
+        { label: 'releaseOil', run: () => releaseOil() },
+        { label: 'closeLogs', run: () => closeLogs() },
+      ]);
     },
   });
 }

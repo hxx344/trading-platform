@@ -78,9 +78,10 @@ export const APYX_CRASH_RESUME_WINDOW_MS = 30 * 60_000;
 export const APYX_CRASH_RESUME_MAX_COUNT = 5;
 /** P1-13：STRC 永续极端负资金费率开仓门禁（年化 < -40% 禁开新空）。 */
 export const APYX_MAX_NEGATIVE_FUNDING_ANNUALIZED = -0.40;
-/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 15% 停机、apyToVault < 0.92 冻买）。 */
+/** P0-5：协议基本面熔断默认阈值（apyVaultRate 回撤 > 1 bps 停机、apxTotalSupply 单窗增发 >= 10% 停机、apyToVault < 0.92 冻买）。 */
 export const APYX_MAX_VAULT_RATE_DRAWDOWN_BPS = 1.0;
-export const APYX_MAX_SUPPLY_SPIKE_PCT = 15.0;
+export const APYX_MAX_SUPPLY_SPIKE_PCT = 10.0;
+export const APYX_SUPPLY_BASELINE_TTL_MS = 24 * 3_600_000;
 export const APYX_MIN_APY_TO_VAULT_RATIO = 0.92;
 
 export const DEFAULT_APYX_EXEC_CONFIG: ApyxExecConfig = {

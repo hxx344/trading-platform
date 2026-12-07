@@ -48,6 +48,8 @@
 | [L216](#l216) | 金库接入核实创建交易，签名前核实当前权限与本机确认的参数 |
 | [L217](#l217) | 用两个数据源相除估算变化量前，先对齐它们的更新时刻 |
 | [L218](#l218) | 浏览器直连外部只读源须与生产 CSP connect-src 精确对齐 |
+| [L219](#l219) | 降杠杆须使还债比例严格大于撤押比例，且休市判定须依赖新鲜行情源 |
+| [L220](#l220) | 多节点故障转移广播任一节点结果不明时，不得因后续节点确定性拒收而判为未发出 |
 
 ## 条目
 
@@ -324,6 +326,8 @@ Ubuntu 上还遇到过执行器按 `Content-Length` 收齐请求、返回 200 �
 
 执行任务的终态也不等于可以撤掉处理入口：`attention` 虽计入 `final`，仍保留合约锁，可能还有未核对敞口或结果未知的委托。关闭执行账户或移除场所前，除 `unfinished()` 还要查 `locks` 连 `jobs` 的 `status='attention'`，人工确认释放锁之后才允许关闭。`src/service/oil.ts` 的 `heldAttentionJobs` 与 `test/module-switch.test.ts` 覆盖计数；证据见 `docs/reviews/2026-12-03-module-switch.md`，未在真实账户上验证。
 
+多引擎共享同一交易所账户与合约（如 Apyx CoW 与 Flash-Loop 共用 Binance `STRCUSDT`）并遭遇 ADL 时，若某个引擎按 `min(ownShort, remoteShort)` 限额平空，会吃掉兄弟引擎持有的空单造成裸多。须由共享协调器按 `maxCloseableShort = min(selfClaimedNetShort, max(0, remoteShort - otherOwnNetShort))` 统一扣除全部兄弟引擎及本引擎其余活跃仓位的空仓归属（ADL 使可平量低于最小手数时升级 `attention` 而非返回成功）；同时存在外部空单或未归属挂单时不得阻塞减险平空（在发出告警的前提下仍严格受 `maxCloseableShort` 约束），仅继续阻塞开空、巡检与 `external_long`。见 `src/apyx/l205-coordinator.ts`（`computeSafeCloseShortCap`）、`src/apyx/hedger.ts`、`src/apyx/flash-loop-engine.ts`、`test/apyx-l205-hedger.test.ts` 与 `test/apyx-flash-loop-engine.test.ts`，均使用模拟交易所，未在真实账户上验证。
+
 ### L206：长驻进程不用 AbortSignal.any 组合长期信号
 
 Node 24.15 上，`AbortSignal.any()` 的来源里只要有一个长期存在的信号（服务停止信号、连接生命周期），每次调用都会留下垃圾回收收不回的内存：带 `AbortSignal.timeout()` 时约 1.7 KB 一次，不带约 170 B（强制 GC、超时都已触发后测得）。交易服务每次读行情都这样组合，堆随运行时间上涨。重启约 2 小时后开始出现报价读取失败、EQN 推送断开，每小时卡顿次数逐步升到 30–46 次。最后一次全量回收让主线程停了 67–91 秒，写入租约过期，服务退出重启。近 7 天这样重启了 7 次，间隔越来越短。同机其他进程照常出日志，时钟正常。
@@ -464,3 +468,27 @@ Apyx 的实时理论 CR 用 STRC 永续现价除以 Chainlink `STRC / USD`，再
 **以后做法：** 凡新增浏览器直连外部只读源，必须在 `src/http-public.ts` 的 `APP_HEADERS['content-security-policy']` 的 `connect-src` 中仅精确白名单列举固定 HTTPS 源站（绝不放开通配 `https:`/`*`，也不放宽 `PAGE_HEADERS` 的 `connect-src 'self'`）；前端导出完全一致的源站集合（如 `READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS`），将 UI 收敛为白名单预设选择器并拒收非白名单外域（自定义节点引导走浏览器钱包插件 EIP-1193），同时限制只读方法、`credentials: 'omit'` 与 `redirect: 'error'`。验收须同时包含 `test/web.test.ts` 的精确 CSP 指令断言与真实浏览器（含生产页头）实测，不能只凭 Node 注入 `fetchImpl` 宣称可用。
 
 **如何验证与证据：** `src/http-public.ts`（`APP_HEADERS` 精确 4 源站白名单）、`web/src/eth-browser-wallet.ts`（`READONLY_MAINNET_RPC_ALLOWLIST_ORIGINS` 与 `isValidReadOnlyRpcUrl`）、`test/web.test.ts`（精确 `connect-src` 与 9 条 CSP 指令断言）、`test/apyx-page.test.ts`（非白名单外域拒收）及无头 Chrome 双视口验收；详见[Apyx Phase 0–2 审查记录](docs/reviews/2026-12-07-apyx-phase0-2-security-perf-v2.md)。未在真实主网账户上执行外部广播。
+
+<a id="l219"></a>
+
+### L219：降杠杆须使还债比例严格大于撤押比例，且休市判定须依赖新鲜行情源
+
+**适用条件：** 带抵押借贷仓位（如 Morpho 循环贷）在休市、投影 LTV 越线或健康因子预警时执行部分降杠杆，目标是将 LTV 压低至安全线以下。
+
+**根因：** Apyx `v0.206.0` 初版休市降杠杆按同一比例 `r` 同时撤押并还债（`ΔC = r·C`、`ΔD = r·D`），交易后新 LTV `(D − rD) / ((C − rC)·P) = D / (C·P)` 与原值数学恒等，既无法降低爆仓风险，还会违背合约高 LTV 下 `strictlyReducedDebtAndLtv` 不变量，并在下一区块重复触发无意义的滑点平仓；同时休市开仓上限未同步收紧至 `offHoursMaxSafeLtvPct`，且行情 RPC 断连超 2 小时被误判为「休市」触发错误减仓（R3 复审检出 P0）。
+
+**以后做法：** 降杠杆优先用金库闲置借出币零滑点直还（`operatorRepay`）；需要卖押还债时，按目标 LTV 求解 `(D − ΔD) / ((C − ΔC)·P_proj) <= targetLtv` 并依据路由 `minOutRaw` 计算还债份额，使实际还债比例严格大于撤押比例（`ΔD/D > ΔC/C`），单步把 LTV 压至目标线以下；休市期间同步将新开仓 LTV 上限收紧至 `offHoursMaxSafeLtvPct`（已超线则拒绝开仓）；休市分类须以新鲜行情采样为前提（`rpcHealth.ok && !stale`），将 RPC 断源标记为 `stale_feed` 而非 `off_hours`。
+
+**如何验证与证据：** `src/apyx/flash-loop-math.ts`（`planDeLeverageToTargetLtv`、`computeSafeRepaySharesFromMinOut`）、`src/apyx/flash-loop-engine.ts`、`src/apyx/feed.ts`（`cappedCrSampleFresh`、`cappedCrState`）及 `test/apyx-flash-loop-engine.test.ts`、`test/apyx.test.ts` 中休市单步降 LTV、开仓上限同步与 RPC 断连 >2h 不误判休市的离线回归用例。未在真实主网资金上验证。
+
+<a id="l220"></a>
+
+### L220：多节点故障转移广播任一节点结果不明时，不得因后续节点确定性拒收而判为未发出
+
+**适用条件：** 对已签名链上交易或有副作用的外部写请求执行多 RPC 节点顺序故障转移或并行扇出广播，并依据返回结果决定是否把交易标记为 `rejected` 或继续链上对账。
+
+**根因：** Apyx `v0.206.0` 初版的多 RPC 故障转移封装在节点 A 超时或 5xx 后切到节点 B 重试，仅把最后一次错误抛给调用方。若节点 A 实际已接收交易入池（返回超时），节点 B 随后返回确定性拒收，整体调用被误判为「明确未发出」，导致引擎把已可能上链的交易标为 `rejected` 而退出终局追踪，埋下重复发单或账本漏记风险（R3 复审检出 P1）。
+
+**以后做法：** 故障转移广播层按节点逐一记录每次尝试的处置（`accepted` / `rejected` / `unknown`）并通过结构化结果/错误对象暴露；仅当**全部**已尝试节点均明确确定性拒收且零节点出现超时、网络错误、5xx/429、回显哈希不符或 `nonce too low` 时，才允许整体归类为 `rejected`；只要存在任一 `unknown`，整体必须返回 `unknown` 并保留 `txHash` 与 `nonce`，让调用方保持 `sent`/`inflight` 经链上回执与规范 nonce 收敛（配合 L213）。
+
+**如何验证与证据：** `src/apyx/wallet.ts`（`broadcastRawTransaction`、`FailoverBroadcastError`）、`src/apyx/flash-loop-wallet.ts`、`src/apyx/flash-loop-builder.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts` 及 `test/apyx-wallet-finality.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-exec.test.ts`、`test/apyx-flash-loop-engine.test.ts` 中「节点 A 超时 + 节点 B 明确拒收 -> 保留 `unknown` 并持续链上收敛」离线回归用例。未在真实主网节点上执行广播验证。

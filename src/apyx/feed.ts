@@ -22,8 +22,8 @@ import {
   type StrcComparisonMetrics,
 } from './model.ts';
 import { buildOnchainMorphoFallback, createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
-import { createApyxRpcClient, type ApyxRpcClient, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
-import { createApyxStore, type ApyxStore } from './store.ts';
+import { createApyxRpcClient, type ApyxRpcClient, type CurveSwapScanGapInfo, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
+import { createApyxStore, type ApyxStorageErrorEvent, type ApyxStore } from './store.ts';
 import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput, type StrcReferencePrice } from './strc.ts';
 
 export const APYX_ACTIVE_POLL_MS = 30_000;
@@ -42,6 +42,10 @@ const STRC_REF_TIMEOUT_MS = 5_000;
 const AGGREGATOR_ROUND_MASK = (1n << 64n) - 1n;
 const APX_SUPPLY_WINDOW_MS = 24 * 3_600_000;
 const APX_SUPPLY_HISTORY_MAX = 2_880;
+/** ERC-4626 apyUSD/apxUSD 净值汇率合理上限（过滤明显单位错误或脏读）。 */
+const MAX_SANE_VAULT_RATE = 100;
+/** 净值汇率跳升超过 +5% 时要求连续 3 轮采样确认，常规上行要求连续 2 轮确认，严防单次异常读数永久锁死回撤熔断。 */
+const VAULT_RATE_LARGE_JUMP_RATIO = 1.05;
 
 export interface ApyxFeedOptions {
   dir?: string;
@@ -68,11 +72,24 @@ export interface ApyxFeedOptions {
   alertRobotName?: string | null;
   alertNotify?: (text: string) => boolean;
   alertSendTest?: (text: string) => Promise<void>;
+  /** 砸盘日志扫描跨度超 120 块上限发生截断丢块时的可选外部告警回调。 */
+  onSwapScanGap?: (info: CurveSwapScanGapInfo) => void;
+  /** SQLite 发生瞬时故障或降级时的可选外部运维通知回调。 */
+  onStorageError?: (event: ApyxStorageErrorEvent) => void;
+  /** SQLite 从故障或降级态恢复时的可选外部运维通知回调。 */
+  onStorageRecover?: (message: string) => void;
 }
 
 export interface ApyxRefreshResult {
   refreshed: boolean;
   cooldownRemainingMs: number;
+  snapshot: ApyxSnapshotView;
+}
+
+export interface ApyxResetVaultPeakResult {
+  previousPeak: number | null;
+  peak: number | null;
+  resetAt: number;
   snapshot: ApyxSnapshotView;
 }
 
@@ -86,6 +103,7 @@ export interface ApyxFeed {
   history(range: ApyxHistoryRange): ApyxHistoryView;
   refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult>;
   pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView>;
+  resetVaultShareRatePeak(): ApyxResetVaultPeakResult;
   alertsEnabled(): boolean;
   alertsView(): ApyxAlertsView;
   saveAlerts(body: unknown): ApyxAlertsView;
@@ -152,10 +170,29 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   const enableBackfill = options.enableBackfill ?? true;
   const fastPollActive = options.fastPollActive;
 
-  const rpc = options.rpc ?? createApyxRpcClient({ fetchImpl: options.fetchImpl, now });
+  const rpc = options.rpc ?? createApyxRpcClient({
+    fetchImpl: options.fetchImpl,
+    now,
+    log,
+    onSwapScanGap: options.onSwapScanGap,
+  });
   const morpho = options.morpho ?? createApyxMorphoClient({ fetchImpl: options.fetchImpl, now });
   const strc = options.strc ?? createApyxStrcClient({ perpetualQuotes: options.perpetualQuotes, fetchImpl: options.fetchImpl, now });
-  const store = options.store ?? createApyxStore({ dir: options.dir, now, log });
+  const store = options.store ?? createApyxStore({
+    dir: options.dir,
+    now,
+    log,
+    onStorageError(event) {
+      if (event.degraded || event.consecutiveErrors === 1) {
+        try { options.alertNotify?.(`【Apyx 存储告警】${event.message}`); } catch { /* ignore */ }
+      }
+      options.onStorageError?.(event);
+    },
+    onStorageRecover(message) {
+      try { options.alertNotify?.(`【Apyx 存储恢复】${message}`); } catch { /* ignore */ }
+      options.onStorageRecover?.(message);
+    },
+  });
   const ownsStore = options.store === undefined;
 
   const stopController = new AbortController();
@@ -175,16 +212,31 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   const strcRefs = new Map<string, StrcReferencePrice>();
   let strcRefRetry: { key: string; at: number } | null = null;
 
-  // P0-5 协议基本面基线：重启时从历史库与持久化告警元数据恢复 apyVaultRate 峰值与 apxTotalSupply 滚动窗口起点
-  let apyVaultRatePeak: number | null = store.maxObservedVaultRate?.() ?? null;
+  // P0-5 协议基本面基线：重启时优先从持久化告警元数据恢复经守卫的 apyVaultRate 峰值（防止未确认异常样本污染重启与重置失效）
+  let apyVaultRatePeak: number | null = null;
+  let pendingVaultRatePeak: { value: number; count: number } | null = null;
+  let hasPersistedPeakMeta = false;
+  let peakResetAt: number | null = null;
   const apxSupplyHistory: { at: number; supply: number }[] = [];
   try {
     const persistedStates = store.getAlertStates();
     const peakMetaRaw = persistedStates.get('meta:vault_rate_peak')?.meta;
     if (peakMetaRaw) {
-      const parsed = JSON.parse(peakMetaRaw) as { peak?: unknown };
-      if (typeof parsed.peak === 'number' && Number.isFinite(parsed.peak) && parsed.peak > 0) {
-        apyVaultRatePeak = apyVaultRatePeak === null ? parsed.peak : Math.max(apyVaultRatePeak, parsed.peak);
+      const parsed = JSON.parse(peakMetaRaw) as { peak?: unknown; resetAt?: unknown };
+      if (typeof parsed.resetAt === 'number' && Number.isFinite(parsed.resetAt) && parsed.resetAt > 0) {
+        peakResetAt = parsed.resetAt;
+      }
+      if (parsed.peak === null && peakResetAt !== null) {
+        hasPersistedPeakMeta = true;
+        apyVaultRatePeak = null;
+      } else if (
+        typeof parsed.peak === 'number'
+        && Number.isFinite(parsed.peak)
+        && parsed.peak > 0
+        && parsed.peak <= MAX_SANE_VAULT_RATE
+      ) {
+        hasPersistedPeakMeta = true;
+        apyVaultRatePeak = parsed.peak;
       }
     }
     const supplyMetaRaw = persistedStates.get('meta:apx_supply_baseline')?.meta;
@@ -198,6 +250,12 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       }
     }
   } catch { /* ignore malformed baseline metadata */ }
+  if (!hasPersistedPeakMeta) {
+    const legacyMax = store.maxObservedVaultRate?.(peakResetAt) ?? null;
+    if (legacyMax !== null && Number.isFinite(legacyMax) && legacyMax > 0 && legacyMax <= MAX_SANE_VAULT_RATE) {
+      apyVaultRatePeak = legacyMax;
+    }
+  }
 
   function recordSupplyObservation(supply: number | null, at: number): void {
     if (supply === null || !Number.isFinite(supply) || supply <= 0) return;
@@ -238,6 +296,42 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       if (enabled) maybeWakeForActivePoll(now());
     },
   });
+
+  function observeVaultRatePeak(rate: number | null, at: number): void {
+    if (rate === null || !Number.isFinite(rate) || rate <= 0) return;
+    if (rate > MAX_SANE_VAULT_RATE) {
+      log(`apyx: 忽略异常高金库净值读数 apyVaultRate=${rate}（超上限 ${MAX_SANE_VAULT_RATE}），不更新峰值基线`);
+      pendingVaultRatePeak = null;
+      return;
+    }
+    if (apyVaultRatePeak === null) {
+      apyVaultRatePeak = rate;
+      pendingVaultRatePeak = null;
+      alerts.syncVaultRatePeak?.(rate, at);
+      return;
+    }
+    if (rate <= apyVaultRatePeak) {
+      pendingVaultRatePeak = null;
+      return;
+    }
+    if (!pendingVaultRatePeak) {
+      pendingVaultRatePeak = { value: rate, count: 1 };
+      if (rate > apyVaultRatePeak * 1.01) {
+        log(`apyx: 观测到金库净值单次跳升 ${apyVaultRatePeak.toFixed(6)} -> ${rate.toFixed(6)}，等待连续确认后再更新峰值`);
+      }
+      return;
+    }
+    const confirmed = Math.min(pendingVaultRatePeak.value, rate);
+    const nextCount = pendingVaultRatePeak.count + 1;
+    const requiredConfirmations = confirmed > apyVaultRatePeak * VAULT_RATE_LARGE_JUMP_RATIO ? 3 : 2;
+    if (nextCount < requiredConfirmations) {
+      pendingVaultRatePeak = { value: confirmed, count: nextCount };
+      return;
+    }
+    apyVaultRatePeak = confirmed;
+    alerts.syncVaultRatePeak?.(confirmed, at);
+    pendingVaultRatePeak = rate > confirmed ? { value: rate, count: 1 } : null;
+  }
 
   function isActiveViewer(t: number): boolean {
     return (lastViewedAt > 0 && t - lastViewedAt <= activeViewerTtlMs)
@@ -310,12 +404,28 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     const apxUsdc = onchain?.curves.apxUsdc ?? emptyPool('apx_usdc', 'Curve apxUSD / USDC', APYX_CONTRACTS.curveApxUsdc, 'apxUSD', 'USDC');
     const apyApx = onchain?.curves.apyApx ?? emptyPool('apy_apx', 'Curve apyUSD / apxUSD', APYX_CONTRACTS.curveApyApx, 'apyUSD', 'apxUSD');
 
+    const stale = rpcHealth.at === null || t - rpcHealth.at > staleAfterMs;
+    const rpcFresh = rpcHealth.ok && !stale;
     const pollRefAt = lastPollAt || onchain?.blockTimestamp || t;
     const cappedCr = onchain?.cappedCr ?? null;
     const cappedCrUpdatedAt = onchain?.cappedCrUpdatedAt ?? null;
-    const cappedCrOffHours = cappedCrUpdatedAt !== null && t - cappedCrUpdatedAt > APYX_REFERENCE.oracleOffHoursMs;
-    // 锚定到最近一轮采集时刻 pollRefAt，避免 GET /api/apyx 轮询间隙每毫秒抖动破坏 ReadViewCache 204 缓存
-    const cappedCrAgeMs = cappedCrUpdatedAt !== null ? Math.max(0, pollRefAt - cappedCrUpdatedAt) : null;
+    const cappedCrSampleAt = rpcHealth.at;
+    const cappedCrSampleFresh = rpcFresh && cappedCr !== null && cappedCrUpdatedAt !== null;
+    // 锚定到最近一次健康 RPC 采样时刻 cappedCrSampleAt：
+    // 1) RPC 断线或过期超过 2h 时严禁误判为美股休市（cappedCrOffHours 恒为 false，cappedCrState = 'stale_feed'）；
+    // 2) 仅当主网 RPC 新鲜健康且链上 CR 更新时刻早于采样时刻 > 2h 时才判真实休市，且避免 GET 轮询间隙每毫秒抖动破坏 ReadViewCache 204 缓存。
+    const cappedCrAgeMs = cappedCrSampleFresh && cappedCrSampleAt !== null && cappedCrUpdatedAt !== null
+      ? Math.max(0, cappedCrSampleAt - cappedCrUpdatedAt)
+      : null;
+    const cappedCrState: 'active' | 'off_hours' | 'stale_feed' | 'unknown' =
+      cappedCr === null || cappedCrUpdatedAt === null
+        ? 'unknown'
+        : !rpcFresh
+          ? 'stale_feed'
+          : cappedCrAgeMs! > APYX_REFERENCE.oracleOffHoursMs
+            ? 'off_hours'
+            : 'active';
+    const cappedCrOffHours = cappedCrState === 'off_hours';
     const strcOracleUsd = onchain?.strcOracleUsd ?? null;
     const strcOracleUpdatedAt = onchain?.strcOracleUpdatedAt ?? null;
     const oracleTimeSkewSec = strcOracleUpdatedAt !== null && cappedCrUpdatedAt !== null
@@ -326,9 +436,8 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       ? roundNum(cappedCr * apyVaultRate, 5)
       : null;
 
-    const effectiveVaultPeak = apyVaultRate !== null && apyVaultRate > 0
-      ? (apyVaultRatePeak !== null ? Math.max(apyVaultRatePeak, apyVaultRate) : apyVaultRate)
-      : apyVaultRatePeak;
+    // 仅暴露经异常跳变与连续确认守卫后的峰值，严禁未确认的单次异常读数外泄为新峰值
+    const effectiveVaultPeak = apyVaultRatePeak;
     const apyVaultRateDrawdownBps = effectiveVaultPeak !== null && effectiveVaultPeak > 0 && apyVaultRate !== null && apyVaultRate > 0
       ? roundNum(Math.max(0, (effectiveVaultPeak - apyVaultRate) / effectiveVaultPeak) * 10_000, 2)
       : null;
@@ -390,8 +499,6 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       ? roundNum(flashCaps.apyUsd * ratios.apyImpliedUsd, 2)
       : null;
 
-    const stale = rpcHealth.at === null || t - rpcHealth.at > staleAfterMs;
-
     return {
       generatedAt: lastPollAt || t,
       blockNumber: onchain?.blockNumber ?? null,
@@ -416,6 +523,9 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         cappedCrRoundId: onchain?.cappedCrRoundId ?? null,
         cappedCrUpdatedAt,
         cappedCrOffHours,
+        cappedCrSampleFresh,
+        cappedCrSampleAt,
+        cappedCrState,
         strcOracleUsd,
         strcOracleUpdatedAt,
         strcRefUsd: strcRef?.price ?? null,
@@ -467,11 +577,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     let rpcSucceeded = false;
     if (rpcRes.status === 'fulfilled') {
       lastOnchain = rpcRes.value;
-      if (rpcRes.value.apyVaultRate !== null && Number.isFinite(rpcRes.value.apyVaultRate) && rpcRes.value.apyVaultRate > 0) {
-        apyVaultRatePeak = apyVaultRatePeak === null
-          ? rpcRes.value.apyVaultRate
-          : Math.max(apyVaultRatePeak, rpcRes.value.apyVaultRate);
-      }
+      observeVaultRatePeak(rpcRes.value.apyVaultRate, tRpc);
       recordSupplyObservation(rpcRes.value.apxTotalSupply, tRpc);
       if (backfillState === 'done' && backfilledHeadRoundId !== lastOnchain.cappedCrRoundId) backfillState = 'partial';
       rpcHealth = { ok: true, at: tRpc, error: null, detail: rpcRes.value.endpointLabel };
@@ -746,6 +852,31 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     },
 
     pollOnce,
+
+    resetVaultShareRatePeak(): ApyxResetVaultPeakResult {
+      const t = now();
+      const previousPeak = apyVaultRatePeak;
+      const effectiveIntervalMs = Math.max(currentPollIntervalMs(t), lastScheduledIntervalMs);
+      const staleAfterMs = Math.max(180_000, effectiveIntervalMs * 2 + 60_000);
+      const rpcFresh = rpcHealth.ok && rpcHealth.at !== null && t - rpcHealth.at <= staleAfterMs;
+      const currentRate = rpcFresh ? (lastOnchain?.apyVaultRate ?? null) : null;
+      const nextPeak = currentRate !== null
+        && Number.isFinite(currentRate)
+        && currentRate > 0
+        && currentRate <= MAX_SANE_VAULT_RATE
+        ? currentRate
+        : null;
+      apyVaultRatePeak = nextPeak;
+      pendingVaultRatePeak = null;
+      alerts.resetVaultRatePeak?.(nextPeak, t);
+      log(`apyx: 人工重置 apyVaultRatePeak 基线（${previousPeak ?? 'null'} -> ${nextPeak ?? 'null'}）`);
+      return {
+        previousPeak,
+        peak: nextPeak,
+        resetAt: t,
+        snapshot: buildSnapshotView(t),
+      };
+    },
 
     alertsEnabled(): boolean {
       return alerts.isEnabled();

@@ -15,6 +15,7 @@ export const DEFAULT_RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 10_000, 30_000
 export const DEFAULT_HTTP_POLL_FALLBACK_MS = 2_500;
 export const DEFAULT_WS_HEARTBEAT_MS = 25_000;
 export const DEFAULT_WS_STALE_MS = 45_000;
+export const DEFAULT_WS_HEAD_STALE_MS = 45_000;
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 
 export const DEFAULT_WATCH_SWAP_POOLS = [
@@ -56,6 +57,10 @@ export interface BlockHeadWatcherStatus {
   fallbackPolling: boolean;
   lastBlockNumber: number | null;
   lastBlockAt: number | null;
+  /** 最近一次通过 WS newHeads 订阅实际收到新区块头（或短重组新哈希）的时间戳，独立于心跳 ping/pong。 */
+  lastBlockReceivedAt?: number | null;
+  /** 因 newHeads 订阅静默断流（心跳存活但无新块推送）触发的强制重连次数。 */
+  headStallReconnects?: number;
   lastHead?: BlockHeadInfo | null;
   lastSource: 'ws' | 'http' | null;
   reconnectAttempts: number;
@@ -89,6 +94,8 @@ export interface BlockHeadWatcherOptions {
   reconnectBackoffMs?: readonly number[];
   heartbeatMs?: number;
   staleWsMs?: number;
+  /** newHeads 订阅静默断流阈值（毫秒，默认 45_000ms）：仅在 WS newHeads 推送新块时刷新，不受 ping/pong 心跳掩盖。 */
+  staleHeadMs?: number;
   connectTimeoutMs?: number;
   now?: () => number;
 }
@@ -205,6 +212,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     : DEFAULT_RECONNECT_BACKOFF_MS;
   const heartbeatMs = Math.max(100, Math.floor(options.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS));
   const staleWsMs = Math.max(heartbeatMs + 100, Math.floor(options.staleWsMs ?? DEFAULT_WS_STALE_MS));
+  const staleHeadMs = Math.max(100, Math.floor(options.staleHeadMs ?? DEFAULT_WS_HEAD_STALE_MS));
   const connectTimeoutMs = Math.max(200, Math.floor(options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS));
   const includeRemovedLogs = options.includeRemovedLogs === true;
 
@@ -235,6 +243,8 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   let lastBlockNumber: number | null = null;
   let lastBlockHash: string | null = null;
   let lastBlockAt: number | null = null;
+  let lastBlockReceivedAt: number | null = null;
+  let headStallReconnects = 0;
   let lastHead: BlockHeadInfo | null = null;
   let lastSource: 'ws' | 'http' | null = null;
   let reconnectAttempts = 0;
@@ -249,10 +259,12 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   let logsSubReqId: number | null = null;
   let pingReqId: number | null = null;
   let lastWsActivityAt = 0;
+  let lastWsHeadReceivedAt = 0;
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  let headWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackInFlight = false;
 
@@ -265,6 +277,8 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       fallbackPolling,
       lastBlockNumber,
       lastBlockAt,
+      lastBlockReceivedAt,
+      headStallReconnects,
       lastHead,
       lastSource,
       reconnectAttempts,
@@ -300,14 +314,14 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     return null;
   }
 
-  function emitBlock(blockNumber: number, source: 'ws' | 'http', head?: BlockHeadInfo): void {
-    if (!running) return;
-    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return;
+  function emitBlock(blockNumber: number, source: 'ws' | 'http', head?: BlockHeadInfo): boolean {
+    if (!running) return false;
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return false;
     if (lastBlockNumber !== null) {
-      if (blockNumber < lastBlockNumber) return;
+      if (blockNumber < lastBlockNumber) return false;
       if (blockNumber === lastBlockNumber) {
         // R10：允许同高度不同 blockHash 的 1 块重组重新触发评估；同块哈希或无哈希仍严格去重
-        if (!head?.hash || !lastBlockHash || head.hash === lastBlockHash) return;
+        if (!head?.hash || !lastBlockHash || head.hash === lastBlockHash) return false;
       }
     }
     const receivedAt = now();
@@ -334,6 +348,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     } catch (err) {
       log('warn', `onNewBlock 处理异常：${sanitizeFlashLoopError(err)}`);
     }
+    return true;
   }
 
   function emitSwapLog(event: CurveSwapLogEvent): void {
@@ -410,6 +425,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
   function teardownSocket(closeSocket: boolean): void {
     connectTimer = clearTimer(connectTimer);
     heartbeatTimer = clearTimer(heartbeatTimer);
+    headWatchdogTimer = clearTimer(headWatchdogTimer);
     const detach = detachSocketListeners;
     detachSocketListeners = null;
     detach?.();
@@ -427,6 +443,32 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     }
   }
 
+  function triggerHeadStallReconnect(sock: WebSocketLike, elapsedMs: number): void {
+    headStallReconnects += 1;
+    handleSocketLoss(
+      sock,
+      `WebSocket(${wsLabel}) newHeads 订阅超过 ${staleHeadMs}ms 未推送新块（距上次新块 ${elapsedMs}ms，心跳响应不掩盖订阅静默死亡），强制重连并重新订阅`,
+    );
+  }
+
+  function armHeadWatchdog(sock: WebSocketLike): void {
+    headWatchdogTimer = clearTimer(headWatchdogTimer);
+    if (!running || activeSocket !== sock) return;
+    const elapsed = Math.max(0, now() - lastWsHeadReceivedAt);
+    const waitMs = Math.max(50, staleHeadMs - elapsed);
+    headWatchdogTimer = setTimeout(() => {
+      headWatchdogTimer = null;
+      if (!running || activeSocket !== sock) return;
+      const sinceLastHead = now() - lastWsHeadReceivedAt;
+      if (sinceLastHead >= staleHeadMs) {
+        triggerHeadStallReconnect(sock, sinceLastHead);
+        return;
+      }
+      armHeadWatchdog(sock);
+    }, waitMs);
+    headWatchdogTimer.unref?.();
+  }
+
   function scheduleHeartbeat(sock: WebSocketLike): void {
     heartbeatTimer = clearTimer(heartbeatTimer);
     if (!running || activeSocket !== sock) return;
@@ -435,6 +477,11 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       if (!running || activeSocket !== sock) return;
       if (now() - lastWsActivityAt > staleWsMs) {
         handleSocketLoss(sock, `WebSocket(${wsLabel}) 超过 ${staleWsMs}ms 无心跳响应，触发重连`);
+        return;
+      }
+      const sinceLastHead = now() - lastWsHeadReceivedAt;
+      if (sinceLastHead > staleHeadMs) {
+        triggerHeadStallReconnect(sock, sinceLastHead);
         return;
       }
       if (sock.readyState === WS_OPEN) {
@@ -511,7 +558,9 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       if (!running || activeSocket !== sock) return;
       connectTimer = clearTimer(connectTimer);
       wsConnected = true;
-      lastWsActivityAt = now();
+      const openedAt = now();
+      lastWsActivityAt = openedAt;
+      lastWsHeadReceivedAt = openedAt;
       subReqId = nextRpcId++;
       try {
         sock.send(JSON.stringify({ jsonrpc: '2.0', id: subReqId, method: 'eth_subscribe', params: ['newHeads'] }));
@@ -530,6 +579,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
       }
       setState('ws_connected', null);
       scheduleHeartbeat(sock);
+      armHeadWatchdog(sock);
     };
 
     const onMessage = (rawEvent: unknown): void => {
@@ -586,10 +636,14 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         return;
       }
 
-      // 2) 心跳 eth_blockNumber 应答
+      // 2) 心跳 eth_blockNumber 应答（仅刷新 WS 传输心跳，绝不刷新 lastWsHeadReceivedAt 以防掩盖 newHeads 静默断流）
       if (pingReqId !== null && msg.id === pingReqId) {
         const num = parseHexBlockNumber(msg.result);
         if (num !== null) emitBlock(num, 'ws');
+        const sinceLastHead = now() - lastWsHeadReceivedAt;
+        if (sinceLastHead > staleHeadMs) {
+          triggerHeadStallReconnect(sock, sinceLastHead);
+        }
         return;
       }
 
@@ -611,12 +665,19 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
         }
         const head = parseBlockHead(paramsObj.result);
         if (head !== null) {
-          reconnectAttempts = 0;
-          lastError = null;
-          // 收到 WS 新块后暂停 HTTP 兜底轮询
-          stopFallbackPolling();
-          if (state !== 'ws_connected') setState('ws_connected', null);
-          emitBlock(head.number, 'ws', head);
+          const accepted = emitBlock(head.number, 'ws', head);
+          if (accepted) {
+            const receivedAt = now();
+            lastWsHeadReceivedAt = receivedAt;
+            lastBlockReceivedAt = receivedAt;
+            armHeadWatchdog(sock);
+            reconnectAttempts = 0;
+            lastError = null;
+            // 收到 WS 新块后暂停 HTTP 兜底轮询
+            stopFallbackPolling();
+            if (state !== 'ws_connected') setState('ws_connected', null);
+            else emitStatus();
+          }
         }
       }
     };
@@ -676,6 +737,7 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
     reconnectTimer = clearTimer(reconnectTimer);
     connectTimer = clearTimer(connectTimer);
     heartbeatTimer = clearTimer(heartbeatTimer);
+    headWatchdogTimer = clearTimer(headWatchdogTimer);
     fallbackTimer = clearTimer(fallbackTimer);
     fallbackPolling = false;
     teardownSocket(true);

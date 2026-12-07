@@ -20,7 +20,7 @@ import { APYX_CONTRACTS, APYX_REFERENCE, CURVE_TOKEN_EXCHANGE_TOPIC, MORPHO_CORE
 import { createApyxFeed } from '../src/apyx/feed.ts';
 import { apyxHttp } from '../src/apyx/http.ts';
 import { computeApyxRatios, type ApyxSnapshotView } from '../src/apyx/model.ts';
-import { createApyxRpcClient, type CurveSwapScanResult, type OnchainSnapshotResult } from '../src/apyx/rpc.ts';
+import { createApyxRpcClient, type CurveSwapScanGapInfo, type CurveSwapScanResult, type OnchainSnapshotResult } from '../src/apyx/rpc.ts';
 import { APYX_DB_FILE, createApyxStore } from '../src/apyx/store.ts';
 import { ContractError } from '../src/contracts.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -1379,4 +1379,284 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
   const savedBaseline = JSON.parse(savedBaselineRaw) as { supply: number; at: number };
   assert.equal(savedBaseline.supply, 74_000_000);
   assert.equal(savedBaseline.at, rolledBaselineAt);
+});
+
+test('P2 rpc.ts:796：砸盘扫描跨度超 120 块时必须记录告警日志、触发 onSwapScanGap 回调并由告警引擎推送运维告警', async () => {
+  const rpcLogs: string[] = [];
+  const gapEvents: CurveSwapScanGapInfo[] = [];
+  const rpc = createApyxRpcClient({
+    urls: ['https://rpc-gap.example'],
+    log: line => rpcLogs.push(line),
+    onSwapScanGap: info => gapEvents.push(info),
+    fetchImpl: async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  });
+
+  const scan = await rpc.fetchCurveApxUsdcSwaps!(901, 1120);
+  assert.equal(scan.truncated, true);
+  assert.equal(scan.requestedFromBlock, 901);
+  assert.equal(scan.scannedFromBlock, 1001);
+  assert.equal(scan.scannedToBlock, 1120);
+  assert.equal(scan.droppedBlocks, 100);
+  assert.equal(gapEvents.length, 1);
+  assert.deepEqual(gapEvents[0], {
+    requestedFromBlock: 901,
+    effectiveFromBlock: 1001,
+    toBlock: 1120,
+    droppedBlocks: 100,
+    maxSpan: 120,
+  });
+  assert.ok(rpcLogs.some(l => l.includes('跳过 100 个旧区块')));
+
+  // 告警引擎收到 truncated 扫描结果后须向飞书与告警历史发出运维告警，不得静默丢块
+  let clock = 1_775_900_000_000;
+  const sent: string[] = [];
+  const alertLogs: string[] = [];
+  const store = createApyxStore({ now: () => clock, log: () => {} });
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '行情告警机器人',
+    notify: text => { sent.push(text); return true; },
+    now: () => clock,
+    log: line => alertLogs.push(line),
+  });
+  engine.save({
+    expectedRevision: 0,
+    config: { ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, dumpTxApxUsd: 100_000, dump5mApxUsd: null },
+  });
+  engine.nextSwapScanRange(900, clock);
+  clock += 30_000;
+  engine.recordSwapScanResult(scan, makeSnapshot({ at: clock, blockNumber: 1120 }), clock);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /砸盘扫描跨度截断/);
+  assert.match(sent[0]!, /跳过 100 个旧区块/);
+  assert.ok(alertLogs.some(l => l.includes('区块截断')));
+});
+
+test('P2 alerts.ts:719：飞书入队失败（抛错或返回 false）时保持规则武装不解除，恢复后自动补发并解除武装', () => {
+  let clock = 1_775_910_000_000;
+  let mode: 'throw' | 'false' | 'ok' = 'throw';
+  const sent: string[] = [];
+  const store = createApyxStore({ now: () => clock, log: () => {} });
+  const engine = createApyxAlertEngine({
+    store,
+    robotName: '行情告警机器人',
+    notify: text => {
+      if (mode === 'throw') throw new Error('outbox disk full');
+      if (mode === 'false') return false;
+      sent.push(text);
+      return true;
+    },
+    now: () => clock,
+    log: () => {},
+  });
+  engine.save({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_APYX_ALERT_CONFIG,
+      enabled: true,
+      dumpTxApxUsd: null,
+      dump5mApxUsd: null,
+      liveCrDiscountPct: null,
+      cappedCrDiscountPct: 5,
+      cooldownMinutes: 30,
+    },
+  });
+
+  // 第 1 次触发：notify 抛错 -> 历史记录 failed，规则保持 armed=true 且 lastTriggeredAt=null
+  const triggerSnap = () => makeSnapshot({ at: clock, apxMid: 0.88, cappedCr: 0.96 });
+  engine.evaluateSnapshot(triggerSnap(), clock);
+  assert.equal(sent.length, 0);
+  assert.equal(engine.view().history[0]?.delivered, 'failed');
+  assert.equal(store.getAlertStates().get('capped_cr_discount')?.armed, true);
+  assert.equal(store.getAlertStates().get('capped_cr_discount')?.lastTriggeredAt, null);
+
+  // 第 2 次触发：notify 返回 false -> 仍为 failed，继续保持 armed=true，并进入 15s 有界退避
+  clock += 1_000;
+  mode = 'false';
+  engine.evaluateSnapshot(triggerSnap(), clock);
+  assert.equal(sent.length, 0);
+  assert.equal(engine.view().history[0]?.delivered, 'failed');
+  assert.equal(store.getAlertStates().get('capped_cr_discount')?.armed, true);
+
+  // 退避期内（+5s）不刷屏重试
+  clock += 5_000;
+  mode = 'ok';
+  engine.evaluateSnapshot(triggerSnap(), clock);
+  assert.equal(sent.length, 0);
+
+  // 退避期满后（+15s）恢复正常：补发关键告警成功并解除武装
+  clock += 11_000;
+  engine.evaluateSnapshot(triggerSnap(), clock);
+  assert.equal(sent.length, 1);
+  assert.equal(engine.view().history[0]?.delivered, 'queued');
+  assert.equal(store.getAlertStates().get('capped_cr_discount')?.armed, false);
+  assert.equal(store.getAlertStates().get('capped_cr_discount')?.lastTriggeredAt, clock);
+});
+
+test('P1 #5 & P1 #6：store 读库忽略未知告警字段且保留飞书开关，HTTP 写入严拒未知键，且新增重置端点严格鉴权与 CSRF 防护', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-alerts-p1-http-'));
+  const clock = 1_775_920_000_000;
+  const storeLogs: string[] = [];
+
+  // 1) 在 SQLite 中写入含未知未来字段的告警配置（模拟新版回滚后读库），验证不回落默认值且保留 enabled=true
+  const initStore = createApyxStore({ dir, now: () => clock, log: () => {} });
+  initStore.saveAlertConfig({ ...DEFAULT_APYX_ALERT_CONFIG, enabled: true, liveCrDiscountPct: 3.75 }, 0, clock);
+  initStore.close();
+  const rawDb = new DatabaseSync(join(dir, APYX_DB_FILE));
+  const row = rawDb.prepare('SELECT json FROM apyx_alert_config WHERE id = 1').get() as { json: string };
+  const mutated = { ...(JSON.parse(row.json) as Record<string, unknown>), futureAlertFieldV207: 42, anotherUnknown: 'x' };
+  rawDb.prepare('UPDATE apyx_alert_config SET json = ? WHERE id = 1').run(JSON.stringify(mutated));
+  rawDb.close();
+
+  const store = createApyxStore({ dir, now: () => clock, log: line => storeLogs.push(line) });
+  const loaded = store.getAlertConfig();
+  assert.equal(loaded.config.enabled, true, '含未知键的持久化配置不得静默回落默认值关闭飞书告警');
+  assert.equal(loaded.config.liveCrDiscountPct, 3.75);
+  assert.ok(storeLogs.some(l => l.includes('futureAlertFieldV207')));
+  store.close();
+
+  // 2) HTTP 端点测试：未知告警键 400 + POST /api/apyx/reset-vault-rate-peak + POST /api/apyx/exec/reset-supply-baseline
+  const feed = createApyxFeed({
+    dir,
+    now: () => clock,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return {
+          endpointLabel: 'mock',
+          blockNumber: 24_900_001,
+          blockTimestamp: clock,
+          apxTotalSupply: 70_000_000,
+          apyTotalSupply: 40_000_000,
+          apyTotalAssetsInApx: 59_200_000,
+          apyVaultRate: 1.48,
+          stakedSharePct: 84,
+          cappedCr: 0.96,
+          cappedCrRoundId: '1',
+          cappedCrUpdatedAt: clock - 60_000,
+          strcOracleUsd: 95,
+          strcOracleUpdatedAt: clock - 60_000,
+          flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1 },
+          curves: {
+            apxUsdc: { id: 'apx_usdc', name: 'a', address: APYX_CONTRACTS.curveApxUsdc, baseSymbol: 'apxUSD', quoteSymbol: 'USDC', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 0.96, spotSellPrice: 0.96, spotMidPrice: 0.96, spotSpreadBps: 0, tiers: [] },
+            apyApx: { id: 'apy_apx', name: 'b', address: APYX_CONTRACTS.curveApyApx, baseSymbol: 'apyUSD', quoteSymbol: 'apxUSD', coinsVerified: true, baseBalance: 1, quoteBalance: 1, quoteSharePct: 50, tvlUsd: 2, spotBuyPrice: 1.48, spotSellPrice: 1.48, spotMidPrice: 1.48, spotSpreadBps: 0, tiers: [] },
+          },
+          morphoCoreMarkets: new Map(),
+        };
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'ok' }; } },
+    strc: { async fetchComparison(oraclePrice) { return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 95, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [] }, error: null, detail: 'ok' }; } },
+  });
+  await feed.pollOnce();
+
+  let execSupplyResets = 0;
+  let execPeakResets = 0;
+  let flPeakResets = 0;
+  const mockExec = {
+    async resetSupplyBaseline() {
+      execSupplyResets++;
+      return { previousSupply: 60_000_000, previousAt: clock - 86_400_000, baselineSupply: 70_000_000, baselineAt: clock, state: { status: 'stopped' } };
+    },
+    async resetVaultRatePeak() {
+      execPeakResets++;
+      return { previousPeak: 1.9, peak: 1.48, state: { status: 'stopped' } };
+    },
+  };
+  const mockFlashLoop = {
+    resetVaultRatePeak() {
+      flPeakResets++;
+      return { previousPeak: 1.9, peak: 1.48 };
+    },
+  };
+
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir });
+  const { token } = readTokens.generate({ name: 'apyx-reset-test', scopes: ['public'] });
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'apyx-reset-login',
+    readTokens,
+    moduleHttp: registerModuleHttp([apyxHttp({
+      view: opts => feed.view(opts),
+      history: r => feed.history(r),
+      refresh: s => feed.refreshNow(s),
+      resetVaultShareRatePeak: () => feed.resetVaultShareRatePeak(),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+      exec: mockExec as never,
+      flashLoop: mockFlashLoop as never,
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 未登录 -> 401
+  assert.equal((await fetch(`${base}/api/apyx/reset-vault-rate-peak`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 401);
+  assert.equal((await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 401);
+
+  // 只读令牌 -> 403
+  assert.equal((await fetch(`${base}/api/apyx/reset-vault-rate-peak`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' })).status, 403);
+
+  const login = await fetch(`${base}/login?token=apyx-reset-login`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  // 缺 CSRF 头 -> 403
+  assert.equal((await fetch(`${base}/api/apyx/reset-vault-rate-peak`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status, 403);
+
+  // HTTP POST /api/apyx/alerts 带未知字段严格 400
+  const badAlertPost = await fetch(`${base}/api/apyx/alerts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ expectedRevision: 1, config: { ...DEFAULT_APYX_ALERT_CONFIG, unknownKeyFromClient: 1 } }),
+  });
+  assert.equal(badAlertPost.status, 400);
+
+  // 重置端点带多余字段 400
+  assert.equal((await fetch(`${base}/api/apyx/reset-vault-rate-peak`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ extra: 1 }),
+  })).status, 400);
+
+  // 合法会话 + CSRF 成功重置峰值（同步 feed + exec + flashLoop）
+  const rPeak = await fetch(`${base}/api/apyx/reset-vault-rate-peak`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  });
+  assert.equal(rPeak.status, 200);
+  const peakBody = await rPeak.json() as { previousPeak: number | null; peak: number | null; exec?: { peak: number | null }; flashLoop?: { peak: number | null } };
+  assert.equal(peakBody.peak, 1.48);
+  assert.equal(peakBody.exec?.peak, 1.48);
+  assert.equal(peakBody.flashLoop?.peak, 1.48);
+  assert.equal(execPeakResets, 1);
+  assert.equal(flPeakResets, 1);
+
+  // 合法会话 + CSRF 成功重置 CoW 供应量基线
+  const rSupply = await fetch(`${base}/api/apyx/exec/reset-supply-baseline`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  });
+  assert.equal(rSupply.status, 200);
+  const supplyBody = await rSupply.json() as { previousSupply: number | null; baselineSupply: number | null };
+  assert.equal(supplyBody.previousSupply, 60_000_000);
+  assert.equal(supplyBody.baselineSupply, 70_000_000);
+  assert.equal(execSupplyResets, 1);
 });

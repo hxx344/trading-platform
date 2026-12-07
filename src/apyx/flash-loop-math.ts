@@ -458,6 +458,621 @@ export function computeProjectedLtvBps(
   return Number((cur * capped1e8 + conservative - 1n) / conservative);
 }
 
+export interface SafeRepaySharesFromMinOutInput {
+  minLoanOutRaw: bigint;
+  debtRaw: bigint;
+  borrowSharesRaw: bigint;
+  /** 计息安全缓冲（bps，默认 30 = 0.30%），保证链上 repayAssets <= minLoanOut + topUpBudget。 */
+  interestBufferBps?: number;
+  /** 可选：金库可用补足预算 min(loanBalance, maxEquityTopUpPerTx)（默认 0n）。 */
+  topUpBudgetRaw?: bigint;
+}
+
+export interface SafeRepaySharesFromMinOutResult {
+  repaySharesRaw: bigint;
+  fullDebtRepay: boolean;
+  targetRepayAssetsRaw: bigint;
+}
+
+/**
+ * 依据真实路由报价的 minLoanOutRaw（及可选金库安全补足预算 topUpBudgetRaw）计算 executeDeLoop 安全还债份额（MorphoLoopVault._runDeLoop 不变量）：
+ * - 若可用资金足以覆盖全部债务 + 计息缓冲，返回全部 borrowSharesRaw 一次清零债务（LTV -> 0）；
+ * - 否则将 (1 - interestBufferBps) 的可用资金全部用于还债，保证 repayAssets <= minLoanOut + topUpBudget，
+ *   避免 topUp > maxEquityTopUpPerTx 回滚，同时确保减仓真正压低 LTV（严禁等比例撤押/还债留闲置资金）。
+ */
+export function computeSafeRepaySharesFromMinOut(
+  input: SafeRepaySharesFromMinOutInput,
+): SafeRepaySharesFromMinOutResult {
+  const { minLoanOutRaw, debtRaw, borrowSharesRaw } = input;
+  const topUpBudget = input.topUpBudgetRaw && input.topUpBudgetRaw > 0n ? input.topUpBudgetRaw : 0n;
+  const effectiveAvailable = (minLoanOutRaw > 0n ? minLoanOutRaw : 0n) + topUpBudget;
+  if (effectiveAvailable <= 0n || debtRaw <= 0n || borrowSharesRaw <= 0n) {
+    return { repaySharesRaw: 0n, fullDebtRepay: false, targetRepayAssetsRaw: 0n };
+  }
+  const bufBps = BigInt(Math.max(0, Math.min(2_000, Math.floor(input.interestBufferBps ?? 30))));
+  const fullDebtThreshold = (debtRaw * (10_000n + bufBps) + 9_999n) / 10_000n;
+  if (effectiveAvailable >= fullDebtThreshold) {
+    return {
+      repaySharesRaw: borrowSharesRaw,
+      fullDebtRepay: true,
+      targetRepayAssetsRaw: debtRaw,
+    };
+  }
+  const safeRepayBudget = (effectiveAvailable * (10_000n - bufBps)) / 10_000n;
+  if (safeRepayBudget <= 0n) {
+    return { repaySharesRaw: 0n, fullDebtRepay: false, targetRepayAssetsRaw: 0n };
+  }
+  const targetRepayAssetsRaw = safeRepayBudget < debtRaw ? safeRepayBudget : debtRaw;
+  let repaySharesRaw = (borrowSharesRaw * targetRepayAssetsRaw) / debtRaw;
+  if (repaySharesRaw > borrowSharesRaw) repaySharesRaw = borrowSharesRaw;
+  // 若预算尚未覆盖 fullDebtThreshold，避免恰好取满 borrowSharesRaw 导致 1 块计息触发 topUp
+  if (repaySharesRaw === borrowSharesRaw && borrowSharesRaw > 1n) {
+    repaySharesRaw = borrowSharesRaw - 1n;
+  }
+  return {
+    repaySharesRaw,
+    fullDebtRepay: false,
+    targetRepayAssetsRaw,
+  };
+}
+
+export interface DeLoopPostLtvCheckInput {
+  beforeCollateralRaw: bigint;
+  beforeDebtRaw: bigint;
+  beforeBorrowSharesRaw: bigint;
+  withdrawCollateralRaw: bigint;
+  repaySharesRaw: bigint;
+  /** 可选：用于核算平仓后投影 LTV 是否低于目标上限（如休市安全线）。 */
+  morphoOraclePrice?: bigint | null;
+  cappedCr?: number | null;
+  projectionAnchorCr?: number | null;
+  /** 可选：要求平仓后投影 LTV <= 此上限（bps，如 offHoursSafeLtvBps - 1）。 */
+  maxPostProjectedLtvBps?: number | null;
+}
+
+export interface DeLoopPostLtvCheckResult {
+  fullDebtRepay: boolean;
+  strictlyReducedLtv: boolean;
+  afterCollateralRaw: bigint;
+  afterDebtRaw: bigint;
+  afterProjectedLtvBps: number | null;
+  meetsMaxPostProjectedLtv: boolean;
+  ok: boolean;
+  reason: string | null;
+}
+
+/**
+ * 纯 BigInt 校验单笔 executeDeLoop 交易是否满足 MorphoLoopVault._runDeLoop 严格降杠杆不变量（P0 #1）：
+ * 1) 必须满足 fullDebtRepay（repayShares >= beforeBorrowShares）或严格降 LTV：
+ *      repayShares * beforeCollateral > beforeBorrowShares * withdrawCollateral
+ *    （与 MorphoLoopVault.sol:1085-1091 strictlyReducedDebtAndLtv 完全等价，禁止发出推高 LTV 或触发 TotalLtvExceeded() 回滚的交易）；
+ * 2) 若传入 maxPostProjectedLtvBps（休市降杠杆路径），额外校验平仓后投影 LTV 严格 <= 目标上限。
+ */
+export function verifyDeLoopPostLtvInvariant(input: DeLoopPostLtvCheckInput): DeLoopPostLtvCheckResult {
+  const {
+    beforeCollateralRaw,
+    beforeDebtRaw,
+    beforeBorrowSharesRaw,
+    withdrawCollateralRaw,
+    repaySharesRaw,
+  } = input;
+  if (beforeCollateralRaw <= 0n || beforeDebtRaw <= 0n || beforeBorrowSharesRaw <= 0n) {
+    return {
+      fullDebtRepay: true,
+      strictlyReducedLtv: true,
+      afterCollateralRaw: 0n,
+      afterDebtRaw: 0n,
+      afterProjectedLtvBps: 0,
+      meetsMaxPostProjectedLtv: true,
+      ok: true,
+      reason: null,
+    };
+  }
+  const fullDebtRepay = repaySharesRaw >= beforeBorrowSharesRaw;
+  const afterCollateralRaw = beforeCollateralRaw > withdrawCollateralRaw
+    ? beforeCollateralRaw - withdrawCollateralRaw
+    : 0n;
+  const repaidAssetsFloor = fullDebtRepay
+    ? beforeDebtRaw
+    : (beforeDebtRaw * (repaySharesRaw > 0n ? repaySharesRaw : 0n)) / beforeBorrowSharesRaw;
+  const afterDebtRaw = fullDebtRepay
+    ? 0n
+    : (beforeDebtRaw > repaidAssetsFloor ? beforeDebtRaw - repaidAssetsFloor : 0n);
+
+  // 对齐 MorphoLoopVault.sol:951, 1077-1086：同时校核份额不等式与向上取整资产不等式
+  // afterSnap.debt < beforeSnap.debt && afterSnap.debt * beforeSnap.collateral < beforeSnap.debt * afterSnap.collateral
+  // （afterDebtRaw = beforeDebtRaw - floor(beforeDebtRaw * repaySharesRaw / beforeBorrowSharesRaw) = ceil(beforeDebtRaw * afterShares / beforeBorrowSharesRaw)）
+  const strictlyReducedLtv = fullDebtRepay || (
+    repaySharesRaw > 0n
+    && afterCollateralRaw > 0n
+    && afterDebtRaw < beforeDebtRaw
+    && repaySharesRaw * beforeCollateralRaw > beforeBorrowSharesRaw * withdrawCollateralRaw
+    && afterDebtRaw * beforeCollateralRaw < beforeDebtRaw * afterCollateralRaw
+  );
+
+  let afterProjectedLtvBps: number | null = null;
+  if (fullDebtRepay || afterDebtRaw === 0n) {
+    afterProjectedLtvBps = 0;
+  } else if (input.morphoOraclePrice && input.morphoOraclePrice > 0n) {
+    if (afterCollateralRaw <= 0n) {
+      afterProjectedLtvBps = 10_000;
+    } else {
+      const afterColValLoan = (afterCollateralRaw * input.morphoOraclePrice) / MORPHO_ORACLE_PRICE_SCALE;
+      const capped1e8 = input.cappedCr ? toPositive1e8(input.cappedCr) : 0n;
+      const proj1e8 = input.projectionAnchorCr ? toPositive1e8(input.projectionAnchorCr) : 0n;
+      const conservative1e8 = capped1e8 > 0n && proj1e8 > 0n && proj1e8 < capped1e8 ? proj1e8 : capped1e8;
+      const afterColValProj = capped1e8 > 0n && conservative1e8 > 0n
+        ? (afterColValLoan * conservative1e8) / capped1e8
+        : afterColValLoan;
+      afterProjectedLtvBps = afterColValProj > 0n
+        ? Number((afterDebtRaw * 10_000n + afterColValProj - 1n) / afterColValProj)
+        : 10_000;
+    }
+  }
+
+  const maxBps = input.maxPostProjectedLtvBps ?? null;
+  const meetsMaxPostProjectedLtv = maxBps === null
+    || afterProjectedLtvBps === null
+    || afterProjectedLtvBps <= maxBps;
+
+  if (!strictlyReducedLtv) {
+    const repayPct = Number((repaySharesRaw * 10_000n) / beforeBorrowSharesRaw) / 100;
+    const withdrawPct = Number((withdrawCollateralRaw * 10_000n) / beforeCollateralRaw) / 100;
+    return {
+      fullDebtRepay,
+      strictlyReducedLtv: false,
+      afterCollateralRaw,
+      afterDebtRaw,
+      afterProjectedLtvBps,
+      meetsMaxPostProjectedLtv,
+      ok: false,
+      reason: `减杠杆路由产出不足：还债比例 ${repayPct.toFixed(2)}% <= 撤押比例 ${withdrawPct.toFixed(2)}%，将推高 LTV 或触发合约 TotalLtvExceeded()`,
+    };
+  }
+  if (!meetsMaxPostProjectedLtv) {
+    return {
+      fullDebtRepay,
+      strictlyReducedLtv: true,
+      afterCollateralRaw,
+      afterDebtRaw,
+      afterProjectedLtvBps,
+      meetsMaxPostProjectedLtv: false,
+      ok: false,
+      reason: `减杠杆后投影 LTV（${((afterProjectedLtvBps ?? 0) / 100).toFixed(2)}%）仍高于目标安全上限 ${((maxBps ?? 0) / 100).toFixed(2)}%`,
+    };
+  }
+  return {
+    fullDebtRepay,
+    strictlyReducedLtv: true,
+    afterCollateralRaw,
+    afterDebtRaw,
+    afterProjectedLtvBps,
+    meetsMaxPostProjectedLtv: true,
+    ok: true,
+    reason: null,
+  };
+}
+
+export interface EmergencyStrictRepaySharesInput {
+  beforeCollateralRaw: bigint;
+  beforeDebtRaw: bigint;
+  beforeBorrowSharesRaw: bigint;
+  withdrawCollateralRaw: bigint;
+  expectedLoanOutRaw: bigint;
+  /** 可用金库安全补足预算 min(loanBalance, maxEquityTopUpPerTx)（默认 0n）。 */
+  topUpBudgetRaw?: bigint;
+  /** 仅靠 expectedLoanOut 跨过严格降 LTV 下界时附加的适度降杠杆余量（bps，默认 75 = +0.75%）。 */
+  marginAboveStrictBps?: number;
+  /** 需借用 topUpBudget 才跨过严格降 LTV 下界时附加的最小利息安全余量（bps，默认 25 = +0.25%）。 */
+  topUpMinimalMarginBps?: number;
+  /** 可行性门槛计息缓冲（bps，默认 50）。 */
+  interestBufferBps?: number;
+  /** 可选：额外投影 LTV 约束。 */
+  postLtvGuard?: {
+    morphoOraclePrice?: bigint | null;
+    cappedCr?: number | null;
+    projectionAnchorCr?: number | null;
+    maxPostProjectedLtvBps?: number | null;
+  };
+}
+
+export interface EmergencyStrictRepaySharesResult {
+  ok: boolean;
+  repaySharesRaw: bigint;
+  estimatedRepayAssetsRaw: bigint;
+  minStrictSharesRaw: bigint;
+  usesTopUpAtExpected: boolean;
+  check: DeLoopPostLtvCheckResult;
+  reason: string | null;
+}
+
+/**
+ * 紧急二分缩量在高滑点（500–1000 bps）导致 safeFromMin 未通过严格降 LTV 校验时，计算既满足 MorphoLoopVault._runDeLoop
+ * strictlyReducedDebtAndLtv（含份额与向上取整资产双不等式）、又为链上真实滑点保留最大安全缓冲的 repayShares（P0）：
+ * 1) 先以 expectedLoanOutRaw + topUpBudgetRaw 验证可行性门槛（拦截极端崩盘 Scenario A3）；
+ * 2) 精确求解同时满足份额不等式与向上取整资产不等式（MorphoLoopVault.sol:951, 1084）的最小还债份额 minStrictSharesRaw；
+ * 3) 若单靠 expectedLoanOutRaw（topUpBudgetRaw = 0）即可跨过 minStrictSharesRaw，仅在 minStrictSharesRaw 上加适度余量
+ *    （默认 +75 bps，并截顶于不含 topUpBudgetRaw 的 expectedLoanOutRaw 净额），把其余 swap 空间与 100% topUpBudgetRaw
+ *    全部保留为链上真实滑点缓冲（成交盈余留存金库 loanBalance，下块由 Priority 1 零滑点 operatorRepay 立即清债）；
+ * 4) 仅当单靠 expectedLoanOutRaw 无法跨过 minStrictSharesRaw 时，才动用最小必要份量的 topUpBudgetRaw（minStrictShares + 25 bps，
+ *    截顶于可行上限），绝不预先吃满 99.5% 的 expectedOut + topUpBudget 而在 >50 bps 滑点下触发 EquityLimitExceeded() 回滚！
+ */
+export function computeEmergencyStrictRepayShares(
+  input: EmergencyStrictRepaySharesInput,
+): EmergencyStrictRepaySharesResult {
+  const {
+    beforeCollateralRaw,
+    beforeDebtRaw,
+    beforeBorrowSharesRaw,
+    withdrawCollateralRaw,
+    expectedLoanOutRaw,
+  } = input;
+  const topUpBudgetRaw = input.topUpBudgetRaw && input.topUpBudgetRaw > 0n ? input.topUpBudgetRaw : 0n;
+  const interestBuf = Math.max(0, Math.min(2_000, Math.floor(input.interestBufferBps ?? 50)));
+
+  // 1) 可行性门槛（拦截即使按预期价 + 全部可用 topUpBudget 也无法严格降 LTV 的极端崩盘场景）
+  const maxFeasible = computeSafeRepaySharesFromMinOut({
+    minLoanOutRaw: expectedLoanOutRaw,
+    topUpBudgetRaw,
+    debtRaw: beforeDebtRaw,
+    borrowSharesRaw: beforeBorrowSharesRaw,
+    interestBufferBps: interestBuf,
+  });
+  const checkFeasible = verifyDeLoopPostLtvInvariant({
+    beforeCollateralRaw,
+    beforeDebtRaw,
+    beforeBorrowSharesRaw,
+    withdrawCollateralRaw,
+    repaySharesRaw: maxFeasible.repaySharesRaw,
+    ...input.postLtvGuard,
+  });
+  if (!checkFeasible.ok) {
+    return {
+      ok: false,
+      repaySharesRaw: 0n,
+      estimatedRepayAssetsRaw: 0n,
+      minStrictSharesRaw: 0n,
+      usesTopUpAtExpected: false,
+      check: checkFeasible,
+      reason: checkFeasible.reason ?? '紧急缩量路由报价不足以严格降低 LTV，已拒绝提交',
+    };
+  }
+
+  if (beforeCollateralRaw <= 0n || beforeDebtRaw <= 0n || beforeBorrowSharesRaw <= 0n) {
+    return {
+      ok: true,
+      repaySharesRaw: 0n,
+      estimatedRepayAssetsRaw: 0n,
+      minStrictSharesRaw: 0n,
+      usesTopUpAtExpected: false,
+      check: checkFeasible,
+      reason: null,
+    };
+  }
+
+  // 2) 精确求解满足份额不等式 + 向上取整资产不等式（MorphoLoopVault.sol:951, 1084）的最小还债份额
+  let minStrictShares: bigint;
+  if (withdrawCollateralRaw >= beforeCollateralRaw) {
+    minStrictShares = beforeBorrowSharesRaw;
+  } else {
+    const minShareForShareIneq = (beforeBorrowSharesRaw * withdrawCollateralRaw) / beforeCollateralRaw + 1n;
+    const minRepaidAssetsForAssetIneq = (beforeDebtRaw * withdrawCollateralRaw) / beforeCollateralRaw + 1n;
+    const minShareForAssetIneq = minRepaidAssetsForAssetIneq >= beforeDebtRaw
+      ? beforeBorrowSharesRaw
+      : (minRepaidAssetsForAssetIneq * beforeBorrowSharesRaw + beforeDebtRaw - 1n) / beforeDebtRaw;
+    minStrictShares = minShareForShareIneq > minShareForAssetIneq ? minShareForShareIneq : minShareForAssetIneq;
+    if (minStrictShares > beforeBorrowSharesRaw) minStrictShares = beforeBorrowSharesRaw;
+  }
+
+  // 3) 优先在不预占 topUpBudgetRaw 的前提下在 minStrictShares 上方加适度降杠杆余量，把其余空间全部留作链上真实滑点缓冲
+  const noTopUpCap = computeSafeRepaySharesFromMinOut({
+    minLoanOutRaw: expectedLoanOutRaw,
+    topUpBudgetRaw: 0n,
+    debtRaw: beforeDebtRaw,
+    borrowSharesRaw: beforeBorrowSharesRaw,
+    interestBufferBps: interestBuf,
+  });
+  const marginBps = BigInt(Math.max(0, Math.min(500, Math.floor(input.marginAboveStrictBps ?? 75))));
+  const topUpMinMarginBps = BigInt(Math.max(0, Math.min(200, Math.floor(input.topUpMinimalMarginBps ?? 25))));
+
+  let chosenShares: bigint;
+  let usesTopUpAtExpected = false;
+  if (noTopUpCap.repaySharesRaw >= minStrictShares) {
+    let desired = (minStrictShares * (10_000n + marginBps) + 9_999n) / 10_000n;
+    if (desired > beforeBorrowSharesRaw) desired = beforeBorrowSharesRaw;
+    chosenShares = desired <= noTopUpCap.repaySharesRaw ? desired : noTopUpCap.repaySharesRaw;
+    if (chosenShares < minStrictShares) chosenShares = minStrictShares;
+  } else {
+    // 单靠 expectedLoanOutRaw 无法跨过 minStrictShares，仅动用最小必要份量的 topUpBudgetRaw
+    usesTopUpAtExpected = true;
+    let desired = (minStrictShares * (10_000n + topUpMinMarginBps) + 9_999n) / 10_000n;
+    if (desired > beforeBorrowSharesRaw) desired = beforeBorrowSharesRaw;
+    chosenShares = desired <= maxFeasible.repaySharesRaw ? desired : maxFeasible.repaySharesRaw;
+    if (chosenShares < minStrictShares) chosenShares = minStrictShares;
+    if (chosenShares > maxFeasible.repaySharesRaw) chosenShares = maxFeasible.repaySharesRaw;
+  }
+
+  // 4) 终态复验不变量（若传入了更严格的 postLtvGuard，必要时在可行范围内回退至 maxFeasible）
+  let finalCheck = verifyDeLoopPostLtvInvariant({
+    beforeCollateralRaw,
+    beforeDebtRaw,
+    beforeBorrowSharesRaw,
+    withdrawCollateralRaw,
+    repaySharesRaw: chosenShares,
+    ...input.postLtvGuard,
+  });
+  if (!finalCheck.ok && chosenShares < maxFeasible.repaySharesRaw) {
+    chosenShares = maxFeasible.repaySharesRaw;
+    usesTopUpAtExpected = chosenShares > noTopUpCap.repaySharesRaw;
+    finalCheck = checkFeasible;
+  }
+
+  const estimatedRepayAssetsRaw = chosenShares >= beforeBorrowSharesRaw
+    ? beforeDebtRaw
+    : (beforeDebtRaw * chosenShares + beforeBorrowSharesRaw - 1n) / beforeBorrowSharesRaw;
+
+  return {
+    ok: finalCheck.ok,
+    repaySharesRaw: finalCheck.ok ? chosenShares : 0n,
+    estimatedRepayAssetsRaw: finalCheck.ok ? estimatedRepayAssetsRaw : 0n,
+    minStrictSharesRaw: minStrictShares,
+    usesTopUpAtExpected,
+    check: finalCheck,
+    reason: finalCheck.ok ? null : (finalCheck.reason ?? '紧急缩量路由报价不足以严格降低 LTV，已拒绝提交'),
+  };
+}
+
+export interface DeLeverageToTargetLtvInput {
+  collateralRaw: bigint;
+  debtRaw: bigint;
+  borrowSharesRaw: bigint;
+  /** Morpho oracle.price()（标度 1e36 * 10^(loanDecimals - 18)）。 */
+  morphoOraclePrice: bigint;
+  /** 链上 Capped CR（apyusd-apxusd 池传 1）。 */
+  cappedCr: number;
+  /** 实时保守投影锚（<= cappedCr 时放大投影 LTV；apyusd-apxusd 池传 1）。 */
+  projectionAnchorCr: number;
+  /** 目标投影 LTV（bps，须严格低于触发阈值，如 offHoursMaxSafeLtvPct - 3）。 */
+  targetLtvBps: number;
+  /** 预估卖出执行价（loanToken / apyUSD，1e8 标度）。 */
+  estimatedSellPrice1e8: bigint;
+  /** loanToken 小数位（USDC=6, apxUSD=18）。 */
+  loanDecimals: number;
+  /** 滑点容忍度（bps）。 */
+  maxSlippageBps: number;
+  /** 计息安全缓冲（bps，默认 30 = 0.30%）。 */
+  interestBufferBps?: number;
+  /** 可选：金库当前闲置 loanToken 余额（可优先零滑点 operatorRepay 降债）。 */
+  idleLoanBalanceRaw?: bigint;
+}
+
+export interface DeLeverageToTargetLtvPlan {
+  alreadySafe: boolean;
+  currentOracleLtvBps: number;
+  currentProjectedLtvBps: number;
+  targetLtvBps: number;
+  /** 不卖抵押品时将投影 LTV 压至 targetLtvBps 以下所需的纯降债额。 */
+  debtExcessRaw: bigint;
+  /** 可优先通过零滑点 operatorRepay 偿还的金库闲置余额。 */
+  idleRepayAssetsRaw: bigint;
+  /** 仅靠闲置 loanToken 零滑点还债即可压至 targetLtvBps 以下。 */
+  idleRepaySufficient: boolean;
+  /** 是否需要全平仓（卖盘折价过深或所需撤押 >= 100% 抵押品）。 */
+  closeAll: boolean;
+  /** 需撤回并卖出的 apyUSD 抵押品数量（18d）。 */
+  withdrawCollateralRaw: bigint;
+  /** 本笔对应偿还的债务资产估算（loanDec，<= 保守净卖出产出）。 */
+  repayDebtAssetsTargetRaw: bigint;
+  /** 本笔传入 executeDeLoop 的 borrowShares（与撤押量非等比例，确保 LTV 严格下降）。 */
+  repaySharesRaw: bigint;
+  /** 预期交易完成后的投影 LTV（bps，严格 <= targetLtvBps 或 0）。 */
+  expectedPostProjectedLtvBps: number;
+}
+
+/**
+ * 纯 BigInt 计算将仓位投影 LTV 真正压至 targetLtvBps 以下所需的降杠杆方案（P0 #2，严格对齐 MorphoLoopVault.sol）：
+ * 1) 优先核算金库闲置 loanToken 通过零滑点 operatorRepay 可直接削减的债务；
+ * 2) 若须调用 executeDeLoop，按目标 LTV 求解撤押量 ΔC 与还债量 ΔD = ΔC * P_net，使：
+ *      (D - ΔD) / ((C - ΔC) * P_proj) <= targetLtv
+ *    确保 ΔD / ΔC = P_net > D / C，交易后 on-chain LTV 与 projected LTV 均严格下降至 targetLtvBps 以下，
+ *    绝不出现等比例减仓导致 LTV 不变并在后续区块反复触发清仓的缺陷。
+ */
+export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): DeLeverageToTargetLtvPlan {
+  const {
+    collateralRaw,
+    debtRaw,
+    borrowSharesRaw,
+    morphoOraclePrice,
+    cappedCr,
+    projectionAnchorCr,
+    estimatedSellPrice1e8,
+    loanDecimals,
+  } = input;
+  const targetLtvBps = Math.max(100, Math.min(9_500, Math.floor(input.targetLtvBps)));
+  const slipBps = Math.max(0, Math.min(5_000, Math.floor(input.maxSlippageBps)));
+  const interestBufBps = Math.max(0, Math.min(2_000, Math.floor(input.interestBufferBps ?? 30)));
+  const idleBal = input.idleLoanBalanceRaw && input.idleLoanBalanceRaw > 0n ? input.idleLoanBalanceRaw : 0n;
+
+  if (collateralRaw <= 0n || debtRaw <= 0n || borrowSharesRaw <= 0n || morphoOraclePrice <= 0n) {
+    return {
+      alreadySafe: true,
+      currentOracleLtvBps: 0,
+      currentProjectedLtvBps: 0,
+      targetLtvBps,
+      debtExcessRaw: 0n,
+      idleRepayAssetsRaw: 0n,
+      idleRepaySufficient: false,
+      closeAll: false,
+      withdrawCollateralRaw: 0n,
+      repayDebtAssetsTargetRaw: 0n,
+      repaySharesRaw: 0n,
+      expectedPostProjectedLtvBps: 0,
+    };
+  }
+
+  const colValLoan = (collateralRaw * morphoOraclePrice) / MORPHO_ORACLE_PRICE_SCALE;
+  const currentOracleLtvBps = ltvBpsOf(debtRaw, collateralRaw, morphoOraclePrice);
+  const capped1e8 = toPositive1e8(cappedCr);
+  const proj1e8 = toPositive1e8(projectionAnchorCr);
+  const conservative1e8 = capped1e8 > 0n && proj1e8 > 0n && proj1e8 < capped1e8 ? proj1e8 : capped1e8;
+  const colValProj = capped1e8 > 0n && conservative1e8 > 0n
+    ? (colValLoan * conservative1e8) / capped1e8
+    : colValLoan;
+  const currentProjectedLtvBps = colValProj > 0n
+    ? Number((debtRaw * 10_000n + colValProj - 1n) / colValProj)
+    : 10_000;
+
+  const targetBpsBig = BigInt(targetLtvBps);
+  const maxDebtAtTarget = (colValProj * targetBpsBig) / 10_000n;
+  const debtExcessRaw = debtRaw > maxDebtAtTarget ? debtRaw - maxDebtAtTarget : 0n;
+
+  if (debtExcessRaw === 0n) {
+    return {
+      alreadySafe: true,
+      currentOracleLtvBps,
+      currentProjectedLtvBps,
+      targetLtvBps,
+      debtExcessRaw: 0n,
+      idleRepayAssetsRaw: 0n,
+      idleRepaySufficient: false,
+      closeAll: false,
+      withdrawCollateralRaw: 0n,
+      repayDebtAssetsTargetRaw: 0n,
+      repaySharesRaw: 0n,
+      expectedPostProjectedLtvBps: currentProjectedLtvBps,
+    };
+  }
+
+  const cappedIdleForDebt = idleBal < debtRaw ? idleBal : debtRaw;
+  const idleRepayAssetsRaw = cappedIdleForDebt < debtExcessRaw ? cappedIdleForDebt : debtExcessRaw;
+  const idleRepaySufficient = idleBal >= debtExcessRaw;
+
+  const fullClosePlan = (): DeLeverageToTargetLtvPlan => ({
+    alreadySafe: false,
+    currentOracleLtvBps,
+    currentProjectedLtvBps,
+    targetLtvBps,
+    debtExcessRaw,
+    idleRepayAssetsRaw,
+    idleRepaySufficient,
+    closeAll: true,
+    withdrawCollateralRaw: collateralRaw,
+    repayDebtAssetsTargetRaw: debtRaw,
+    repaySharesRaw: borrowSharesRaw,
+    expectedPostProjectedLtvBps: 0,
+  });
+
+  if (estimatedSellPrice1e8 <= 0n || loanDecimals < 0 || loanDecimals > 18) {
+    return fullClosePlan();
+  }
+
+  const priceDiv = 10n ** BigInt(26 - loanDecimals);
+  const netFactor = BigInt(10_000 - slipBps) * BigInt(10_000 - interestBufBps);
+  const totalNetSwapProceeds = (collateralRaw * estimatedSellPrice1e8 * netFactor) / (priceDiv * 100_000_000n);
+  if (totalNetSwapProceeds <= maxDebtAtTarget) {
+    // 卖价过低：部分卖押不足以压低至目标 LTV，须整仓平清
+    return fullClosePlan();
+  }
+
+  const rhs = totalNetSwapProceeds - maxDebtAtTarget;
+  if (debtExcessRaw >= rhs) {
+    return fullClosePlan();
+  }
+
+  const computeNetProceeds = (col: bigint): bigint =>
+    (col * estimatedSellPrice1e8 * netFactor) / (priceDiv * 100_000_000n);
+
+  const evalPostProjectedLtvBps = (colWithdraw: bigint, repayAmt: bigint): number => {
+    const afterCol = collateralRaw > colWithdraw ? collateralRaw - colWithdraw : 0n;
+    const afterDebt = debtRaw > repayAmt ? debtRaw - repayAmt : 0n;
+    if (afterDebt <= 0n) return 0;
+    if (afterCol <= 0n) return 10_000;
+    const afterColValLoan = (afterCol * morphoOraclePrice) / MORPHO_ORACLE_PRICE_SCALE;
+    const afterColValProj = capped1e8 > 0n && conservative1e8 > 0n
+      ? (afterColValLoan * conservative1e8) / capped1e8
+      : afterColValLoan;
+    if (afterColValProj <= 0n) return 10_000;
+    return Number((afterDebt * 10_000n + afterColValProj - 1n) / afterColValProj);
+  };
+
+  let withdrawCol = (collateralRaw * debtExcessRaw + rhs - 1n) / rhs;
+  if (withdrawCol <= 0n) withdrawCol = 1n;
+  if (withdrawCol >= collateralRaw) return fullClosePlan();
+
+  let netProceeds = computeNetProceeds(withdrawCol);
+  // 若按该撤押量即可覆盖 100% 债务，按刚好覆盖全债的撤押量清债即可（留存其余无债抵押品）
+  if (netProceeds >= debtRaw) {
+    const fullDebtCol = totalNetSwapProceeds > 0n
+      ? (collateralRaw * debtRaw + totalNetSwapProceeds - 1n) / totalNetSwapProceeds
+      : collateralRaw;
+    if (fullDebtCol >= collateralRaw) return fullClosePlan();
+    const boundedCol = fullDebtCol < withdrawCol ? fullDebtCol : withdrawCol;
+    const adjCol = computeNetProceeds(boundedCol) >= debtRaw ? boundedCol : withdrawCol;
+    if (adjCol >= collateralRaw) return fullClosePlan();
+    return {
+      alreadySafe: false,
+      currentOracleLtvBps,
+      currentProjectedLtvBps,
+      targetLtvBps,
+      debtExcessRaw,
+      idleRepayAssetsRaw,
+      idleRepaySufficient,
+      closeAll: false,
+      withdrawCollateralRaw: adjCol,
+      repayDebtAssetsTargetRaw: debtRaw,
+      repaySharesRaw: borrowSharesRaw,
+      expectedPostProjectedLtvBps: 0,
+    };
+  }
+
+  // 舍入保护：若整数向下取整使预测后 LTV 略高 1-2 bps，上调撤押量直至严格 <= targetLtvBps
+  let postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
+  for (let bump = 0; bump < 4 && postLtvBps > targetLtvBps; bump++) {
+    const step = withdrawCol / 100n > 0n ? withdrawCol / 100n : 1n;
+    withdrawCol = withdrawCol + step;
+    if (withdrawCol >= collateralRaw) return fullClosePlan();
+    netProceeds = computeNetProceeds(withdrawCol);
+    if (netProceeds >= debtRaw) {
+      return {
+        alreadySafe: false,
+        currentOracleLtvBps,
+        currentProjectedLtvBps,
+        targetLtvBps,
+        debtExcessRaw,
+        idleRepayAssetsRaw,
+        idleRepaySufficient,
+        closeAll: false,
+        withdrawCollateralRaw: withdrawCol,
+        repayDebtAssetsTargetRaw: debtRaw,
+        repaySharesRaw: borrowSharesRaw,
+        expectedPostProjectedLtvBps: 0,
+      };
+    }
+    postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
+  }
+
+  let repaySharesRaw = (borrowSharesRaw * netProceeds) / debtRaw;
+  if (repaySharesRaw <= 0n) repaySharesRaw = 1n;
+  if (repaySharesRaw >= borrowSharesRaw && borrowSharesRaw > 1n) {
+    repaySharesRaw = borrowSharesRaw - 1n;
+  }
+
+  return {
+    alreadySafe: false,
+    currentOracleLtvBps,
+    currentProjectedLtvBps,
+    targetLtvBps,
+    debtExcessRaw,
+    idleRepayAssetsRaw,
+    idleRepaySufficient,
+    closeAll: false,
+    withdrawCollateralRaw: withdrawCol,
+    repayDebtAssetsTargetRaw: netProceeds,
+    repaySharesRaw,
+    expectedPostProjectedLtvBps: postLtvBps,
+  };
+}
+
 /**
  * 将 Morpho AdaptiveCurveIrm.borrowRateView 返回的每秒利率（WAD = 1e18）换算为年化借款 APY（%）。
  */

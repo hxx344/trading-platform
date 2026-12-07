@@ -165,13 +165,14 @@ export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, sca
   if (readNativeConfigured) {
     try { nativeConfigured = readNativeConfigured(); } catch { nativeConfigured = null; }
   }
-  let hyperliquidRegistered: boolean | null = null;
+  let hyperliquidRegistered: boolean | null | undefined;
   if (readHyperliquidRegistered) {
     try { hyperliquidRegistered = readHyperliquidRegistered(); } catch { hyperliquidRegistered = null; }
   }
   return {
     config, secretKeys: secrets ? Object.keys(secrets) : null, dataFiles,
-    liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured, hyperliquidRegistered,
+    liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured,
+    ...(hyperliquidRegistered === undefined ? {} : { hyperliquidRegistered }),
   };
 }
 

@@ -207,12 +207,13 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     unknownHint: '在「原生跨所套利」页查看 Hyperliquid 账户卡片、自动规则与在途任务',
     when: facts => {
       const has = fileHas(facts, 'hyperliquid-account.json');
+      if (facts.hyperliquidRegistered === true && !has) return { holds: true, evidence: ['执行器库里仍登记着 Hyperliquid 账户（数据目录没有或读不到 hyperliquid-account.json；通常是账户有未结束任务时文件被直接删除）'] };
       if (has === null) return { holds: null, evidence: ['读不到执行面数据目录，无法确认是否仍登记 Hyperliquid 账户'] };
       if (has) return { holds: true, evidence: ['数据目录有 hyperliquid-account.json（Hyperliquid 账户未移除）'] };
       // 文件可以在账户正忙时被直接删掉（吊销），那时执行器库里仍留着账户行与任务，预览不读库，只能交人工核对。
-      if (facts.hyperliquidRegistered === true) return { holds: true, evidence: ['数据目录没有 hyperliquid-account.json，但执行器库里仍登记着 Hyperliquid 账户（通常是账户有未结束任务时文件被直接删除）'] };
       if (facts.hyperliquidRegistered === false) return { holds: false, evidence: ['数据目录没有 hyperliquid-account.json，执行器库里也没有登记 Hyperliquid 账户'] };
-      if (facts.nativeConfigured === false) return { holds: false, evidence: ['数据目录没有 hyperliquid-account.json，且未启用原生跨所套利'] };
+      // 没有提供读库入口（undefined）时才按是否启用原生跨所推断；提供了却读失败（null）一律交人工核对。
+      if (facts.hyperliquidRegistered === undefined && facts.nativeConfigured === false) return { holds: false, evidence: ['数据目录没有 hyperliquid-account.json，且未启用原生跨所套利'] };
       return { holds: null, evidence: [facts.nativeConfigured === true
         ? '数据目录没有 hyperliquid-account.json，但原生跨所已启用；读不到执行器库里是否还登记着 Hyperliquid 账户'
         : '数据目录没有 hyperliquid-account.json；无法确认是否启用原生跨所，也读不到执行器库里是否还登记着 Hyperliquid 账户'] };

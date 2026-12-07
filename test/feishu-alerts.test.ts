@@ -103,13 +103,15 @@ test('设置库：默认全开；关闭后立即生效并在重开后保留；�
     assert.throws(() => settings.save(null), ContractError);
     assert.equal(settings.enabled('margin'), true);
     settings.close();
-    // A row left by a newer version is kept and ignored.
+    // Rows left by a newer or removed version (e.g. legacy 'ondo-risk') are kept and ignored.
     const raw = new DatabaseSync(file);
     raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, 0, 1)').run('from-the-future');
+    raw.prepare('INSERT INTO alert_switches (category, enabled, updated_at) VALUES (?, 0, 1)').run('ondo-risk');
     raw.close();
     settings = open(new Set<AlertGroup>(['system', 'aster', 'mev']));
     assert.deepEqual([settings.enabled('job-hynix-rebalance'), settings.enabled('hynix-balance'), settings.enabled('job-hynix')], [false, false, true]);
     assert.deepEqual(settings.view().groups.map(group => group.id), ['system', 'aster', 'mev']);
+    refused(() => settings.save({ category: 'ondo-risk', enabled: false }), 400, 'alert_category');
     settings.save({ category: 'job-hynix-rebalance', enabled: true });
     assert.equal(settings.enabled('job-hynix-rebalance'), true);
     assert.match(told.at(-1)!, /^【飞书告警设置】已开启「.*海力士调平任务进度」的飞书通知$/);

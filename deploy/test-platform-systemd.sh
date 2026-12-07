@@ -878,6 +878,8 @@ before_legacy=$(readlink "$app/current")
 if bash "$old/install.sh" --version v0.63.0 --upgrade-from v0.62.0 >"$fixture/out" 2>&1; then echo 'Legacy installer ignored the page upgrade condition' >&2; exit 1; fi
 grep -Fq -- '--upgrade-from' "$fixture/out"
 [[ $(readlink "$app/current") == "$before_legacy" ]]
+# Downgrading to v0.63.0-v0.66.0 requires dropping monitor.goldoil (introduced in v0.74.0) when scenario=all ran page_import.
+node -e 'const fs=require("fs"),p=process.argv[1],c=JSON.parse(fs.readFileSync(p,"utf8")); if(c.monitor&&Object.hasOwn(c.monitor,"goldoil")){delete c.monitor.goldoil; fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n");}' "$conf/config.json"
 bash "$root/deploy/install.sh" --package "$old" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$control.service" && ! -e "$app/control" && ! -e /run/trading-platform/execution.sock ]]
 assert_market_absent

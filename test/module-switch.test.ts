@@ -56,6 +56,20 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
   assert.deepEqual([same.changes, same.config], [[], config]);
   assert.throws(() => planModuleSwitch(config, { oil: false }), /尚未配置.*从工作台导入/);
   assert.throws(() => planModuleSwitch(config, { crossex: true }), /尚未配置/);
+
+  // Legacy Ondo block + disabledModules containing 'ondo': toggling other modules yields valid config and accurate moduleStates.
+  const legacy = { ...base, asset: {}, ondo: { initial: { mode: 'observe' } }, disabledModules: ['ondo', 'asset'] };
+  assert.deepEqual(stateOf(legacy), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'off', crossex: 'absent', news: 'on', varScreener: 'on' });
+  const toggledAsset = planModuleSwitch(legacy, { asset: true });
+  assert.deepEqual(toggledAsset.config, { ...base, asset: {}, ondo: { initial: { mode: 'observe' } } });
+  assert.ok(parseServiceConfig(toggledAsset.config));
+  assert.deepEqual(stateOf(toggledAsset.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'on', crossex: 'absent', news: 'on', varScreener: 'on' });
+
+  const legacyOnlyOndo = { ...base, ondo: {}, disabledModules: ['ondo'] };
+  const toggledNews = planModuleSwitch(legacyOnlyOndo, { news: false });
+  assert.deepEqual(toggledNews.config, { ...base, ondo: {}, news: false });
+  assert.ok(parseServiceConfig(toggledNews.config));
+  assert.deepEqual(stateOf(toggledNews.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'absent', crossex: 'absent', news: 'off', varScreener: 'on' });
 });
 
 test('页面请求：modules 只接受已知模块的布尔值，不能和导入内容混用', () => {

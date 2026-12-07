@@ -176,7 +176,7 @@ v0.83.0 起另有 `varlighter`、`varlighter_backtest`、`host_status`、`market
 - **到期提醒**：服务主循环每轮取 `dueReminders()`，在到期前 7 天和前 1 天经飞书各发一次；已发过的记在文件里，重启后不重发。
 - **页面**：设置页「只读接口令牌」面板（`web/src/ReadTokenSettings.tsx`，文案与校验在 `read-token-form.ts`）；侧栏「设置」入口下显示到期提示，与面板共用 `/api/read-token` 的订阅，每分钟刷新。
 - **MCP 服务端**：没有采用官方 SDK，改为无依赖的实现，避免为一个只在客户端机器运行的脚本引入依赖树。
-- **测试**：`test/read-token.test.ts`（令牌分支、白名单穷举、打码、限额、到期与吊销、会话专用管理接口；执行器状态、划转历史、ADL 事件用测试执行器、Ondo 状态用真实模块加替身客户端读取，断言令牌应答里没有会话应答中的任何标识原值，且读取 Ondo 状态不调用交易所客户端；`/api/status`、`/api/logs`、原油状态仍是手写夹具）、`test/mcp-readonly.test.ts`（七个工具对真实执行进程、参数校验、stdio、令牌文件）、`test/read-token-form.test.ts`（面板文案）、`test/control-transport.test.ts`（转发 `Authorization`、执行进程不可达、拆分部署下 `/api/update` 只答投影）。
+- **测试**：`test/read-token.test.ts`（令牌分支、白名单穷举、打码、限额、到期与吊销、会话专用管理接口；执行器状态、划转历史、ADL 事件用测试执行器读取，断言令牌应答里没有会话应答中的任何标识原值；`/api/status`、`/api/logs`、原油状态仍是手写夹具）、`test/mcp-readonly.test.ts`（七个工具对真实执行进程、参数校验、stdio、令牌文件）、`test/read-token-form.test.ts`（面板文案）、`test/control-transport.test.ts`（转发 `Authorization`、执行进程不可达、拆分部署下 `/api/update` 只答投影）。
 - **当时登记的 P2** 后续由 #64 跟进。2026-12-06 已补验真实状态、日志库和模块视图，核对会话与令牌应答、交易所客户端计数及资产持仓许可的读取范围。[逐项验收记录](reviews/2026-11-19-mcp-readonly.md#issue-64)
 - **待实测**：第 5 节最后一条“真实环境”，需在服务器上生成令牌，从另一台机器经 Tailscale 调用，登记在 [live-results.md](live-results.md)。
 
@@ -263,7 +263,7 @@ R3：改动令牌的权限范围，第 8.4 节还会改 `read-token.json` 的格
 - 范围三种，可多选：
   - `public`：行情报价、快讯与异动。
   - `system`：`/api/status`、`/api/host`、`/api/update`。没有 `portfolio` 的令牌读 `/api/status` 只得到列出的字段（`readTokenSystemStatus`：`health`、`dependencies`、`samples`、`watch`，飞书只给计数与最近错误，行情监控只给可用与否），飞书消息原文（含成交、告警、执行提醒）、账户行情流、划转设置与各监控摘要都不给，应答里的 `omitted` 写明这一点。白名单按顶层字段挑选，以后新增的顶层字段不给；`health`、`dependencies`、`watch` 整块给出（`dependencies` 的告警事件会写出哪个账户的推送断开及断开原因原文，账户已打码；`/api/host` 的连线列表同样给出），其中执行循环 `health.loops` 去掉 `lastError` 原文（与日志同一行），只留失败次数与时间。
-  - `portfolio`：其余现有白名单（`/api/logs` 与 `/api/logs/problems`——服务日志里有成交、持仓与额度——执行器状态、划转与 ADL、原油、海力士、金油、行情监控告警、期权、CrossEx、Ondo），以及 Var/Lighter 的全部读取（模拟盘的参数与成交属于策略数据，与账户数据同列）；v0.178.0 起纳入资产账本实时持仓 `GET /api/asset/positions`（见第 9 节）。
+  - `portfolio`：其余现有白名单（`/api/logs` 与 `/api/logs/problems`——服务日志里有成交、持仓与额度——执行器状态、划转与 ADL、原油、海力士、金油、行情监控告警、期权、CrossEx），以及 Var/Lighter 的全部读取（模拟盘的参数与成交属于策略数据，与账户数据同列）；v0.178.0 起纳入资产账本实时持仓 `GET /api/asset/positions`（见第 9 节）。
 - `READ_TOKEN_ROUTES` 每条写明所属范围。令牌校验通过、路径在白名单里但范围不含时，返回 403 `token_scope`。
 - 升级时，已有的 v1 令牌原样迁移为一枚名为「MCP」、范围为三者全选的令牌，编号、到期时间、打码密钥、别名对照都保留，客户端不用改。
 - 限额按令牌分别计算：每分钟 30 次、同时 2 个。另加全进程同时 4 个的上限，不让多个令牌合起来挤占交易处理。
@@ -386,7 +386,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 
 - **用户可见变化**：
   - MCP 新增 `var_screener`（完整覆盖 Var 标的筛选 5 个视图：概览、全量筛选排序与回本、单标全 11 所+三档原始报价详查、历史资费稳定度、15m 桶曲线）与 `perpetual_monitor`（覆盖合约价差监控全部非 SSE 视图与链上折价后台榜单）；
-  - 扩展 `platform_status`（`shell`/`feishu_alerts`/`job`/`all`/`compact`）、`aster_pair`（`balances`/`unwind`）、`oil_hynix`（`market`）、`market_quotes`（`funding`/`candles`）、`module_state`（新增 `native_spread`/`fundingbook`/`mev`，补齐 `options` 的 `rfq`/`market`、`ondo` 的 `rewards`、`crossex` 的 `history=0`）、`news`（`limit`）、`varlighter`（`state` 的 `activeOnly`）、`snapshot`（新增 `market.var_screener`/`market.perpetual` 组与 `compact` 模式）；
+  - 扩展 `platform_status`（`shell`/`feishu_alerts`/`job`/`all`/`compact`）、`aster_pair`（`balances`/`unwind`）、`oil_hynix`（`market`）、`market_quotes`（`funding`/`candles`）、`module_state`（新增 `native_spread`/`fundingbook`/`mev`，补齐 `options` 的 `rfq`/`market`、`crossex` 的 `history=0`；原 `ondo` 已于 v0.212.0 移除）、`news`（`limit`）、`varlighter`（`state` 的 `activeOnly`）、`snapshot`（新增 `market.var_screener`/`market.perpetual` 组与 `compact` 模式）；
   - 平台令牌接口支持 `ETag`/`304`、4 KiB gzip、单令牌 120 次/分与 4 并发（全局 8 并发）；MCP 侧自适应并发、在途去重、有界 `ETag` 缓存、`tools/list` 描述大幅瘦身并补齐全部 16 个工具的只读 `annotations`；
   - 设置页「只读接口令牌」范围说明文案（`web/src/read-token-form.ts`）同步更新，未生成令牌时平台行为与 `v0.178.0` 完全一致。
 - **影响面**：
@@ -396,7 +396,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 - **失败与回滚**：
   - 若某新路由或打码有漏，测试逐路由锁死 0 外网请求与无敏感原值；线上可随时页面吊销令牌，或执行 `sudo bash install.sh --version v0.178.0` 回退，无需配置或数据库迁移，已有 v2 令牌照常可用。新版 MCP 客户端连旧版服务端时通过 `/api/read-token/self` 缺 `limits` 自动回退 2 并发，`var_screener` 遇到旧服 403/404 自动降级到 `/api/var-screener?compact=1`。
 - **本期不做**：
-  - 除第 9 节已开放的 `GET /api/asset/positions` 外，其余 `/api/asset/*` 继续不开放；一切 POST/PUT 写操作、SSE 推送及会触发外部交易所/RPC 查询的 GET（`observe`、`native-spread/details`、`native-spread/funding`、`crossex/{instruments,market}`、`crossex/state?funding=1`、`ondo/rewards/book`、`monitor/*/exchanges/*`、`perpetual/{fx,chain-arb,chain-arb-scan}`、各类会话与凭据接口）继续拒绝 403。
+  - 除第 9 节已开放的 `GET /api/asset/positions` 外，其余 `/api/asset/*` 继续不开放；一切 POST/PUT 写操作、SSE 推送及会触发外部交易所/RPC 查询的 GET（`observe`、`native-spread/details`、`native-spread/funding`、`crossex/{instruments,market}`、`crossex/state?funding=1`、`monitor/*/exchanges/*`、`perpetual/{fx,chain-arb,chain-arb-scan}`、各类会话与凭据接口）继续拒绝 403。
 
 ### 10.2 新增/扩展白名单与打码
 
@@ -413,7 +413,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
   - `/api/state`（新增 `jobs=0`）、`/api/jobs/<uuid>`、`/api/transfer-pairs/<id>/balances`（`range`，实为本地 `samples.sqlite` 读，修正旧文档误记）、`/api/aster/unwind/state`（`pairId`）；
   - `/api/{oil,hynix,goldoil}/market`（纯内存执行盘口）；
   - `/api/native-spread/state`、`/api/native-spread/symbols`、`/api/fundingbook/state`、`/api/fundingbook/round`（`id`）、`/api/mev/state`；
-  - `/api/options/market`（`expiry`）、`/api/options/rfq`、`/api/ondo/rewards`（`window`）；
+  - `/api/options/market`（`expiry`）、`/api/options/rfq`；
   - **`public` 范围另增（v0.181.0）**：`/api/options/iv`（`currency`、`window`，Deribit 公开 IV 监控内存快照，告警配置接口不开放）；`module_state` 的 `options` 同步支持 `view='iv'`（可选 `currency`、`ivWindow`，候选列表按 90 KiB 预算裁剪）。
   - `/api/monitor/perpetual/{alerts,paper,crossex-settings,chain-arb-background}`。
 - **打码补强（`src/read-redact.ts`）**：`IDENTIFIER_FIELDS` 新增 `rpchost` 与 `executor`（MEV 合约地址与私有 RPC 主机名；`operator` 在监控告警规则中为 `gte`/`lte` 比较符，故不加进字段表，MEV 的 `0x` 热钱包地址由按值规则稳定转为 `addr-`）；`DIAGNOSTIC_FIELD` 新增 `[a-z]*fault`（覆盖 `MevStateView.fault`）。

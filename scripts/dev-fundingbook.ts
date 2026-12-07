@@ -1,6 +1,6 @@
 // 资金费组合页（docs/fundingbook.md）的本地预览：替身行情（四个场所、四个标的，确定的资金费与价格序列），不联网、
 // 不用任何密钥。启动时参数已启用，几秒内补齐历史并出第一轮规划；加 --fresh 从「未启用」开始看设置页。
-//   pnpm build:web; node scripts/dev-fundingbook.ts [--port 4735] [--fresh]
+//   pnpm build:web; node scripts/dev-fundingbook.ts [--port 4735] [--fresh] [--positions-down]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,8 +17,9 @@ import { DEFAULT_SETTINGS } from '../src/fundingbook/model.ts';
 import { HOUR } from '../src/fundingbook/stats.ts';
 import { FUNDINGBOOK_FILE, openFundingBookStore } from '../src/fundingbook/store.ts';
 import { openFundingBook } from '../src/service/fundingbook.ts';
+import type { HubPositions } from '../src/asset/positions-types.ts';
 
-const { values } = parseArgs({ options: { port: { type: 'string', default: '4735' }, fresh: { type: 'boolean', default: false } } });
+const { values } = parseArgs({ options: { port: { type: 'string', default: '4735' }, fresh: { type: 'boolean', default: false }, 'positions-down': { type: 'boolean', default: false } } });
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--port 无效');
 
@@ -57,6 +58,25 @@ const source: MarketSource = {
   },
 };
 
+// 真实持仓对照的替身只读持仓（不读任何账户）：Bybit 读取完整并有一笔 USDC 合约（未匹配），OKX 交割合约读取失败（不完整），
+// Binance 全部失败。对照按交易所分别读取，替身只回所请求的那一家；Aster 在替身里有持仓，但对照不会请求它。
+// 加 --positions-down 模拟资产持仓整份不可用。
+function demoPositions(): HubPositions {
+  const at = new Date(Date.now() - 3_000).toISOString();
+  const held = (symbol: string, side: 'long' | 'short', quantity: string, quantityUnit: string, contractSize: string | null = '1') => ({
+    id: `${symbol}:${side}`, symbol, instrumentId: symbol, side, quantity, quantityUnit, contractSize, entryPrice: null, markPrice: null, notional: null,
+    unrealizedPnl: null, leverage: null, liquidationPrice: null, priceCurrency: null, notionalCurrency: null, pnlCurrency: null, marginMode: null, sourceUpdatedAt: null });
+  const scope = (id: string, label: string, status: 'live' | 'error' | 'unsupported', positions: ReturnType<typeof held>[] = []) =>
+    ({ id, label, status, refreshing: false, fetchedAt: status === 'live' ? at : null, error: status === 'error' ? '读取失败' : null, positions });
+  return { schemaVersion: 1, generatedAt: new Date().toISOString(), exchanges: [
+    { id: 'binance', name: 'Binance', accounts: [{ id: 'default', name: '默认账号', configured: true, revision: null, scopes: [scope('um', '普通 USDⓈ-M 合约', 'error'), scope('cm', '普通 COIN-M 合约（张数）', 'error')] }] },
+    { id: 'bybit', name: 'Bybit', accounts: [{ id: 'default', name: '默认账号', configured: true, revision: null, scopes: [
+      scope('linear-usdt', 'USDT 线性合约', 'live', [held('BTCUSDT', 'long', '0.012', 'BTC'), held('SOLUSDT', 'short', '40', 'SOL')]), scope('linear-usdc', 'USDC 线性合约', 'live', [held('ETHPERP', 'long', '0.5', 'ETH')]), scope('inverse', '反向合约', 'live')] }] },
+    { id: 'okx', name: 'OKX', accounts: [{ id: 'default', name: '默认账号', configured: true, revision: null, scopes: [
+      scope('SWAP', '永续合约（张数）', 'live', [held('ETH-USDT-SWAP', 'short', '30', '张（ETH/张）', '0.1')]), scope('FUTURES', '交割合约（张数）', 'error'), scope('OPTION', '期权', 'unsupported')] }] },
+    { id: 'aster', name: 'Aster', accounts: [{ id: 'default', name: '默认账号', configured: true, revision: null, scopes: [scope('perpetual', '合约 · API Pro', 'live', [held('BTCUSDT', 'short', '0.01', 'BTC')])] }] },
+  ] };
+}
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-fundingbook-'));
 if (!values.fresh) {
@@ -72,7 +92,11 @@ const service = createExecutor({ store, connectors: [binance, bybit], transfers:
 if (!service.acquire()) throw new Error('写入租约被占用');
 const run = runExecutor({
   executor: service, store, dir, port, app, passes: [],
-  ...demoHttp(service, { modules: [fundingBookHttp(fundingbook.views)], flags: { fundingbook: true } }),
+  ...demoHttp(service, { modules: [fundingBookHttp(fundingbook.views, { positions: async options => {
+    if (values['positions-down']) throw new Error('替身：资产持仓不可用');
+    const all = demoPositions();
+    return { ...all, exchanges: all.exchanges.filter(item => !options.exchange || item.id === options.exchange) };
+  } })], flags: { fundingbook: true } }),
   startedMessage: `资金费组合预览（替身行情）已启动，数据目录 ${dir}`,
   background: context => [fundingbook.loop(context)],
 });

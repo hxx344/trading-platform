@@ -10,6 +10,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/varlighter/live.ts';
 import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
+import { RebateLedgerPanel } from './VarLighterRebateLedger.tsx';
 import {
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LiveSwitchForm,
@@ -53,6 +54,7 @@ export function VarLighterLive({ stateView, onStateChanged, onExpired }: { state
     <ExecQualityPanel view={data} traded={traded} />
     {data.breakdown ? <BreakdownPanel breakdown={data.breakdown} /> : null}
     <EntropyCostPanel onExpired={onExpired} />
+    <RebateLedgerPanel onExpired={onExpired} />
   </>;
 }
 

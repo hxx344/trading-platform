@@ -536,3 +536,32 @@ a.vl-symbol:hover{color:var(--accent)}
   .vl-scalp-profit-dd-head{padding:6px 10px 0}
   .vl-scalp-profit-dd{height:96px;padding-left:6px}
 }
+/* 返佣对账凭证（VarLighterRebateLedger.tsx） */
+.vl-rebate-gen{display:flex;align-items:center;gap:6px;color:var(--text-secondary);font-size:.75rem;min-width:0}
+.vl-rebate-gen select{min-width:0;max-width:220px}
+.vl-rebate-submit{justify-content:flex-end}
+.vl-rebate-sources{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;border-top:1px solid var(--surface-4)}
+.vl-rebate-source{min-width:0;padding:12px 14px;border-right:1px solid var(--surface-4)}
+.vl-rebate-source:last-child{border-right:0}
+.vl-rebate-source header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.vl-rebate-source h3,.vl-rebate-editor h3{margin:0;font-size:.875rem;color:var(--text-primary)}
+.vl-rebate-source .vl-note{padding:6px 0}
+.vl-rebate-facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:10px 0 0;font-size:.75rem}
+.vl-rebate-facts dt{color:var(--text-tertiary)}
+.vl-rebate-facts dd{margin:0;color:var(--text-primary);font-family:var(--font-mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.vl-rebate-entries{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}
+.vl-rebate-entries>li{min-width:0;padding:8px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);font-size:.75rem;color:var(--text-secondary)}
+.vl-rebate-entries>li.voided{opacity:.6}
+.vl-rebate-entries>li>small{display:block;margin-top:4px;color:var(--text-tertiary);overflow-wrap:anywhere}
+.vl-rebate-entry-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}
+.vl-rebate-entry-head strong{color:var(--text-primary);font-family:var(--font-mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.vl-rebate-entry-head>span{min-width:0;overflow-wrap:anywhere}
+.vl-rebate-entry-actions{display:flex;gap:6px;margin-left:auto}
+.vl-rebate-entry-actions .button{padding:4px 8px;font-size:.75rem;min-height:28px}
+.vl-rebate-history{margin-top:6px}
+.vl-rebate-history summary{cursor:pointer;color:var(--text-secondary)}
+.vl-rebate-history ol{margin:4px 0 0;padding-left:18px;color:var(--text-tertiary);overflow-wrap:anywhere}
+.vl-rebate-editor{border-top:1px solid var(--surface-4);padding-top:12px}
+.vl-rebate-editor h3{padding:0 14px}
+@media (max-width:1100px){.vl-rebate-sources{grid-template-columns:minmax(0,1fr)}.vl-rebate-source{border-right:0;border-bottom:1px solid var(--surface-4)}.vl-rebate-source:last-child{border-bottom:0}}
+@media (max-width:650px){.vl-rebate-gen{width:100%}.vl-rebate-gen select{max-width:none;flex:1}.vl-rebate-entry-actions{margin-left:0}.vl-rebate-submit{justify-content:flex-start}}

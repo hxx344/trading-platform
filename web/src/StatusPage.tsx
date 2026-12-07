@@ -1,3 +1,4 @@
+import { DependencyHistory } from './DependencyHistory.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { ago, stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -130,6 +131,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
       <p className="panel-note">每 30 秒向副服务器的 main-watch 推送一次签名心跳，带上本服务是否就绪；副服务器 90 秒收不到或收到“未就绪”时按它的阈值发飞书告警。推送失败不影响划转与 ADL。</p>
       <Watch watch={data.watch} now={now} />
     </section> : null}
+    <DependencyHistory onExpired={onExpired} />
     {data.samples ? <p className={data.samples.available ? 'status-line' : 'status-line err'}>余额采样：{data.samples.available ? '正常（每分钟一次，保留 30 天）' : `不可用：${data.samples.error ?? '未知原因'}（不影响划转与 ADL）`}</p> : null}
   </>;
 }

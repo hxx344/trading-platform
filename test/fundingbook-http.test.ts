@@ -26,6 +26,9 @@ test('/api/fundingbook：要登录，写请求要页面标记；默认不启用�
     const code = async (answer: Response) => [answer.status, ((await answer.json()) as { code?: string }).code];
 
     assert.equal((await fetch(`${base}/api/fundingbook/state`)).status, 401);
+    assert.equal((await fetch(`${base}/api/fundingbook/holdings`)).status, 401);
+    const holdings = (await (await get('/api/fundingbook/holdings')).json()) as { real: { available: boolean; mode: string }; plan: { mode: string } };
+    assert.deepEqual([holdings.real.available, holdings.real.mode, holdings.plan.mode], [false, 'live-readonly', 'simulated']);
     assert.equal((await fetch(`${base}/api/fundingbook/settings`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status, 403);
     assert.equal(((await (await get('/api/shell')).json()) as { modules: { fundingbook: boolean } }).modules.fundingbook, true);
 

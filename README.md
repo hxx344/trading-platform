@@ -101,6 +101,8 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 
 `sudo bash install.sh --version <版本>`。回退前按下表处理：目标版本早于表中某一行的版本时，那一行就要做；跨过多个版本时，涉及的每一行都要做。旧版本不认识的配置字段会让配置检查失败，安装脚本因此也不会自动回退。
 
+登录后的「系统更新」对话框可按目标版本做只读回退兼容性预览，一次列出跨过的约束、人工步骤与依据；读不到的业务状态会标为「未知」，不会改配置或切换版本。详见 [docs/update.md](docs/update.md)《目标版本回退兼容性只读预览》。
+
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
 | v0.186.0 | 在页面启用过「Aster 接针」的：先在「Aster 接针」页停止策略并结清实盘持仓；不想让专用私钥留在服务器上，就在「参数与风控 → 账户与凭据管理」移除账户凭据，然后回退 | v0.185.1 及更早版本不读数据目录里的 `aster-wick-credentials.json` 与 `aster-wick-account.json`，回退后未写 `config.json` `asterWick` 时入口隐藏、引擎不再运行；文件与 `aster-wick.sqlite` 留着不影响旧版本。用 `config.json` 托管的不受影响（注：从 v0.180.0–v0.185.1 升级到 v0.186.0 前，若 `config.json` 的 `disabledModules` 含 `asterWick`，须先移除该项） | [docs/aster-wick.md](docs/aster-wick.md) 第 9 节 |

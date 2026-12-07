@@ -28,6 +28,7 @@ import {
   type StoredScalpOrder,
 } from './scalp-telemetry.ts';
 import type { ScalpChainTodo, StoredScalpChain } from './scalp-chain.ts';
+import { openRebateLedgerTables, type RebateLedgerTables } from './rebate-ledger.ts';
 import {
   SCALP_PROFIT_RETENTION_DAYS,
   type StoredScalpTrade,
@@ -107,6 +108,10 @@ export interface StoredEntropyFill {
   assumedFeeBps: number | null; catalogFeeBps: number | null; deployerFeeScale: number | null; growthMode: string | null;
   hlCrossRate: number | null; hlReferralDiscount: number | null; hlStakingDiscount: number | null; hypePriceUsd: number | null;
   recordedAt: number;
+}
+export interface EntropyFillAggregate {
+  fills: number; notionalUsd: number; usdcFeeUsd: number; usdcPositiveFeeUsd: number; usdcNotionalUsd: number; nonUsdcFeeCount: number;
+  hypeWeighted: number; hypeNotional: number; digest: string;
 }
 export interface StoredEntropyFeeSnapshot {
   id?: number; accountHash: string; at: number;
@@ -309,6 +314,9 @@ export function openVarLighterStore(file: string) {
     }
     db.exec('COMMIT');
   } catch (error) { db.close(); throw error; }
+  // 返佣对账凭证表独立建立：建表失败只让该功能显示不可用，不拖垮主库。
+  let rebateTables: RebateLedgerTables | null = null, rebateTablesError: string | null = null;
+  try { rebateTables = openRebateLedgerTables(db); } catch (error) { rebateTablesError = error instanceof Error ? error.message : String(error); }
   const insertSample = db.prepare(`INSERT OR IGNORE INTO leg_samples(${LEG_COLUMNS.join(', ')}) VALUES (${LEG_COLUMNS.map(() => '?').join(', ')})`);
   const sampleRange = prepareSampleRange(db);
   // 双流配对只存在于 leg_samples。每次沿主键找上一行 + gap 以后的第一行；不把中间样本或整行成交字段送到 JS。
@@ -428,6 +436,18 @@ export function openVarLighterStore(file: string) {
     hl_cross_rate, hl_referral_discount, hl_staking_discount, hype_price_usd, recorded_at
     FROM entropy_fills WHERE account_hash = ? AND time >= ? AND time <= ? ORDER BY time DESC, tid DESC`);
   const selectEntropyNextFillTime = db.prepare('SELECT MIN(time) AS next FROM entropy_fills WHERE account_hash = ? AND time > ?');
+  // 返佣对账（docs/varlighter.md 第 14 节）：在 SQLite 里聚合，不把整期成交行送到 JS。取模求和只为得到不溢出的变化摘要。
+  const selectEntropyFillAggregate = db.prepare(`SELECT COUNT(*) AS fills,
+    TOTAL(notional_usd) AS notional,
+    TOTAL(CASE WHEN fee_token = 'USDC' THEN fee_usd ELSE 0 END) AS usdc_fee,
+    TOTAL(CASE WHEN fee_token = 'USDC' AND fee_usd > 0 THEN fee_usd ELSE 0 END) AS usdc_fee_positive,
+    TOTAL(CASE WHEN fee_token = 'USDC' THEN notional_usd ELSE 0 END) AS usdc_notional,
+    TOTAL(CASE WHEN fee_token = 'USDC' THEN 0 ELSE 1 END) AS non_usdc,
+    TOTAL(CASE WHEN hype_price_usd > 0 THEN notional_usd * hype_price_usd ELSE 0 END) AS hype_weighted,
+    TOTAL(CASE WHEN hype_price_usd > 0 THEN notional_usd ELSE 0 END) AS hype_notional,
+    TOTAL(tid % 1000000007) AS tid_sum, TOTAL(time % 1000000007) AS time_sum, TOTAL(fee_usd) AS fee_sum
+    FROM entropy_fills WHERE account_hash = ? AND time >= ? AND time <= ?`);
+  const selectEntropyFillPrints = db.prepare('SELECT tid, time, coin, notional_usd, fee_usd, fee_token FROM entropy_fills WHERE account_hash = ? AND time >= ? AND time <= ? ORDER BY tid ASC');
   const selectEntropyFirstFillTimes = db.prepare(`SELECT cloid, MIN(time) AS time FROM entropy_fills
     WHERE account_hash = ? AND time >= ? AND cloid IS NOT NULL GROUP BY cloid ORDER BY time DESC LIMIT ?`);
   const insertEntropySnapshot = db.prepare('INSERT INTO entropy_fee_snapshots(account_hash, at, user_cross_rate, user_add_rate, referral_discount, staking_discount, hype_price_usd, assumed_fee_bps) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
@@ -654,6 +674,8 @@ export function openVarLighterStore(file: string) {
     ? transaction(() => samples.filter(sample => Number(insertSample.run(...legRow(sample)).changes) > 0)) : [];
   const store = {
     file,
+    rebateLedgerTables: (): RebateLedgerTables | null => rebateTables,
+    rebateLedgerTablesError: (): string | null => rebateTablesError,
     /** 写入一批样本，已有同一时刻的忽略；返回新写入的条数。 */
     addSamples(samples: readonly Sample[]): number {
       return addNewSamples(samples).length;
@@ -857,6 +879,19 @@ export function openVarLighterStore(file: string) {
     },
     entropyFillsAll(accountHash: string, from: number, to: number): StoredEntropyFill[] {
       return (selectEntropyFillsAll.all(accountHash, from, to) as Record<string, unknown>[]).map(mapEntropyFill);
+    },
+    /** [from, to] 内成交的聚合（两端都含）；只读。 */
+    entropyFillAggregate(accountHash: string, from: number, to: number): EntropyFillAggregate {
+      const row = selectEntropyFillAggregate.get(accountHash, from, to) as Record<string, number>;
+      return {
+        fills: Number(row.fills), notionalUsd: row.notional!, usdcFeeUsd: row.usdc_fee!, usdcPositiveFeeUsd: row.usdc_fee_positive!, usdcNotionalUsd: row.usdc_notional!,
+        nonUsdcFeeCount: Number(row.non_usdc), hypeWeighted: row.hype_weighted!, hypeNotional: row.hype_notional!,
+        digest: `${row.fills}:${row.tid_sum}:${row.time_sum}:${row.fee_sum}:${row.notional}`,
+      };
+    },
+    /** [from, to] 内成交按编号升序的识别字段（编号、时间、合约、成交额、手续费与币种）；只读。 */
+    entropyFillPrints(accountHash: string, from: number, to: number): { tid: number; time: number; coin: string; notional_usd: number; fee_usd: number; fee_token: string }[] {
+      return selectEntropyFillPrints.all(accountHash, from, to) as { tid: number; time: number; coin: string; notional_usd: number; fee_usd: number; fee_token: string }[];
     },
     entropyNextFillTime(accountHash: string, afterTime: number): number | null {
       const row = selectEntropyNextFillTime.get(accountHash, afterTime) as { next: number | null } | undefined;

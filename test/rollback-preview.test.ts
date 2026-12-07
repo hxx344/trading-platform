@@ -1,0 +1,383 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import { bindAccounts, createHarness } from './harness.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { createRollbackPreviewView, evaluateRollback, readLiveKeysShape, readRollbackFacts, scalpTrailShape } from '../src/service/rollback-preview.ts';
+import { CONFIG_KEY_SINCE, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
+import { operationsHttp } from '../src/http-operations.ts';
+import type { ModuleRequest } from '../src/module-routes.ts';
+import type { RollbackPreviewReport } from '../src/service/rollback-preview-types.ts';
+
+const emptyFiles = () => Object.fromEntries(ROLLBACK_DATA_FILES.map(name => [name, false]));
+const facts = (extra: Partial<RollbackFacts> = {}): RollbackFacts => ({
+  config: {}, secretKeys: [], dataFiles: emptyFiles(), liveKeys: 'absent', scalp: { trailPairs: 0, trailPositions: 0 }, nativeConfigured: false, ...extra,
+});
+const report = (current: string, target: string, state = facts()): RollbackPreviewReport => {
+  const answer = evaluateRollback({ current, target, facts: state, now: 123 });
+  assert.equal(answer.supported, true);
+  return answer as RollbackPreviewReport;
+};
+const item = (answer: RollbackPreviewReport, id: string) => {
+  const found = answer.items.find(row => row.id === id);
+  assert.ok(found, id);
+  return found;
+};
+
+const PRIVATE_KEY = `0x${'11'.repeat(32)}`;
+const ADDRESS = `0x${'ab'.repeat(20)}`;
+const TOKEN = `tpr_${'Z'.repeat(43)}`;
+const WEBHOOK_SECRET = `whk_${'7'.repeat(32)}`;
+const SENSITIVE = [PRIVATE_KEY, ADDRESS, TOKEN, WEBHOOK_SECRET];
+
+function writeJson(path: string, value: unknown): void { writeFileSync(path, JSON.stringify(value, null, 2)); }
+function fixtureFiles() {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-rollback-preview-'));
+  const configPath = join(dir, 'config.json'), secretsPath = join(dir, 'secrets.json'), liveKeysFile = join(dir, 'live-keys.json');
+  writeJson(configPath, {
+    secretsFile: secretsPath, pairs: [{ main: PRIVATE_KEY, long: ADDRESS, note: TOKEN }],
+    asterWick: { enabled: true }, disabledModules: ['asset'], news: {}, monitor: { goldoil: {} }, oil: {},
+  });
+  writeJson(secretsPath, { asterWickBinance: PRIVATE_KEY, okx: { apiKey: TOKEN }, feishu: { webhook: WEBHOOK_SECRET } });
+  writeJson(liveKeysFile, { entropy_scalp: { address: ADDRESS, privateKey: PRIVATE_KEY, master: ADDRESS }, other: { token: TOKEN } });
+  writeFileSync(join(dir, 'executor.sqlite'), Buffer.from([0, 1, 2, 3, 254, 255]));
+  return { dir, configPath, secretsPath, liveKeysFile, database: join(dir, 'executor.sqlite') };
+}
+function bytes(paths: readonly string[]): Buffer[] { return paths.map(path => readFileSync(path)); }
+function assertNoSecrets(value: unknown): void {
+  const serialized = JSON.stringify(value);
+  for (const secret of SENSITIVE) assert.equal(serialized.includes(secret), false, `应答泄露了夹具秘密：${secret.slice(0, 12)}…`);
+}
+
+test('回退预览：有 master 判阻塞，无 master 判兼容，读不到或结构异常判未知', () => {
+  const withMaster = report('v0.165.0', 'v0.164.0', facts({ liveKeys: { scalp: true, scalpMaster: true } }));
+  assert.equal(withMaster.items.length, 1);
+  assert.equal(item(withMaster, 'scalp-subaccount-master').verdict, 'blocking');
+  assert.match(item(withMaster, 'scalp-subaccount-master').steps.join('\n'), /移除整项 Entropy 剥头皮凭据/);
+  assert.equal(withMaster.overall, 'blocking');
+  for (const liveKeys of [{ scalp: true, scalpMaster: false }, { scalp: false, scalpMaster: false }, 'absent'] as const) {
+    const answer = report('v0.165.0', 'v0.164.0', facts({ liveKeys }));
+    assert.equal(item(answer, 'scalp-subaccount-master').verdict, 'compatible');
+    assert.equal(answer.overall, 'compatible');
+  }
+  const unknown = report('v0.165.0', 'v0.164.0', facts({ liveKeys: null }));
+  assert.equal(item(unknown, 'scalp-subaccount-master').verdict, 'unknown');
+  assert.match(item(unknown, 'scalp-subaccount-master').steps.join('\n'), /人工核对/);
+});
+
+test('回退预览：trail 配对或在途持仓判阻塞，未使用判兼容，DEX 视图不可读判未知', () => {
+  for (const scalp of [{ trailPairs: 1, trailPositions: 0 }, { trailPairs: 0, trailPositions: 2 }]) {
+    const answer = report('v0.175.0', 'v0.173.0', facts({ scalp }));
+    assert.equal(answer.items.length, 1);
+    assert.equal(item(answer, 'trail-exit').verdict, 'blocking');
+  }
+  const clean = report('v0.175.0', 'v0.173.0');
+  assert.equal(item(clean, 'trail-exit').verdict, 'compatible');
+  const unknown = report('v0.175.0', 'v0.173.0', facts({ scalp: null }));
+  assert.equal(item(unknown, 'trail-exit').verdict, 'unknown');
+  const disabled = report('v0.175.0', 'v0.173.0', facts({ config: { varLighter: false }, scalp: null, liveKeys: null }));
+  assert.equal(item(disabled, 'trail-exit').verdict, 'compatible');
+});
+
+test('回退预览：单级与跨级都覆盖每条跨过的约束，无迁移相邻边界报兼容', () => {
+  const adjacent = report('v0.73.0', 'v0.72.1');
+  assert.equal(adjacent.overall, 'compatible');
+  assert.deepEqual(adjacent.items, []);
+  assert.equal(adjacent.counts.compatible, 0);
+
+  const crossed = report('v0.75.0', 'v0.71.0', facts({ config: { news: {}, monitor: { goldoil: {} }, oil: {} } }));
+  assert.deepEqual(crossed.items.map(row => row.id), ['sessions-format', 'goldoil-config', 'goldoil-jobs', 'news-config']);
+  assert.equal(item(crossed, 'sessions-format').verdict, 'manual');
+  assert.equal(item(crossed, 'goldoil-config').verdict, 'blocking');
+  assert.equal(item(crossed, 'goldoil-jobs').verdict, 'unknown');
+  assert.equal(item(crossed, 'news-config').verdict, 'blocking');
+  assert.equal(crossed.overall, 'blocking');
+
+  const compatible = report('v0.62.0', 'v0.60.0');
+  assert.deepEqual(compatible.items.map(row => [row.id, row.verdict]), [['ondo-ws', 'compatible']]);
+  assert.equal(compatible.overall, 'compatible');
+});
+
+test('回退预览：非法、相同、更新、过早与未发布版本明确不支持，未核对的新当前版本判未知', () => {
+  for (const target of ['garbage', 'v0.202.0', 'v0.203.0', 'v0.2.0', 'v0.201.99']) {
+    const answer = evaluateRollback({ current: 'v0.202.0', target, facts: facts() });
+    assert.equal(answer.supported, false, target);
+    assert.ok(!answer.supported && answer.reason.length > 0);
+  }
+  assert.equal(evaluateRollback({ current: '', target: 'v0.164.0', facts: facts() }).supported, false);
+  const unreviewed = report('v0.203.0', 'v0.202.0');
+  assert.equal(unreviewed.items.length, 1);
+  assert.equal(item(unreviewed, 'unreviewed-range').verdict, 'unknown');
+  assert.equal(unreviewed.overall, 'unknown');
+});
+
+test('回退预览：配置或密钥状态读不到时不能猜兼容，条件异常也判未知', () => {
+  const answer = report('v0.180.0', 'v0.179.0', facts({ config: null, secretKeys: null }));
+  assert.equal(answer.items.length, 1);
+  assert.equal(item(answer, 'aster-wick-config').verdict, 'unknown');
+  assert.equal(answer.overall, 'unknown');
+  const thrown = evaluateRollback({ current: 'v0.180.0', target: 'v0.179.0', facts: facts(), rules: [{
+    id: 'broken', before: 'v0.180.0', title: '坏条件', detail: '测试', verdict: 'blocking', steps: [],
+    when: () => { throw new Error(PRIVATE_KEY); }, sources: [],
+  }] });
+  assert.ok(thrown.supported);
+  assert.equal(thrown.supported && thrown.items[0]?.verdict, 'unknown');
+  assertNoSecrets(thrown);
+});
+
+test('回退预览：只读取字段名和存在性，配置、密钥、凭据与数据库字节不变且应答不泄密', async () => {
+  const f = fixtureFiles();
+  try {
+    const paths = [f.configPath, f.secretsPath, f.liveKeysFile, f.database], before = bytes(paths);
+    assert.deepEqual(readLiveKeysShape(f.liveKeysFile), { scalp: true, scalpMaster: true });
+    const state = await readRollbackFacts({ configPath: f.configPath, dataDir: f.dir, liveKeysFile: f.liveKeysFile,
+      scalpView: async () => ({ config: { pairs: { one: { exit: 'trail' } } }, positions: [{ plan: { exit: 'trail' } }] }) });
+    assert.deepEqual(state.scalp, { trailPairs: 1, trailPositions: 1 });
+    assert.deepEqual(state.secretKeys, ['asterWickBinance', 'okx', 'feishu']);
+    const answer = evaluateRollback({ current: 'v0.180.0', target: 'v0.164.0', facts: state });
+    assert.equal(answer.supported, true);
+    assertNoSecrets(answer);
+    assert.deepEqual(bytes(paths), before);
+    assert.equal(scalpTrailShape({ config: { pairs: {} }, positions: [], secret: PRIVATE_KEY }) && true, true);
+    assert.equal(scalpTrailShape({ secret: PRIVATE_KEY }), null);
+    assert.equal(scalpTrailShape({ config: { pairs: {} }, positions: [{ id: 1 }] }), null);
+    assert.equal(scalpTrailShape({ config: { pairs: { one: { enabled: true } } }, positions: [] }), null);
+    assert.equal(scalpTrailShape({ config: { pairs: [] }, positions: [] }), null);
+    assert.deepEqual(scalpTrailShape({ config: { pairs: { one: { exit: 'flip' } } }, positions: [{ plan: { exit: 'hold' } }] }), { trailPairs: 0, trailPositions: 0 });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('回退预览：补充模块文档边界，配置可判定时出结论，业务库状态不猜兼容', () => {
+  const m50 = report('v0.99.0', 'v0.98.0', facts({ config: { options: { strategyMode: 'trend_m50' } } }));
+  assert.equal(item(m50, 'options-m50').verdict, 'blocking');
+  // Earlier M50 positions live in the options database, so another strategy mode does not prove there are none.
+  const notM50 = report('v0.99.0', 'v0.98.0', facts({ config: { options: { strategyMode: 'iron_condor' } } }));
+  assert.equal(item(notM50, 'options-m50').verdict, 'unknown');
+  assert.equal(item(report('v0.99.0', 'v0.98.0'), 'options-m50').verdict, 'compatible');
+
+  const dexUnknown = report('v0.135.0', 'v0.134.0');
+  assert.equal(item(dexUnknown, 'dex-order-ledger').verdict, 'unknown');
+  const dexDisabled = report('v0.135.0', 'v0.134.0', facts({ config: { varLighter: false } }));
+  assert.equal(item(dexDisabled, 'dex-order-ledger').verdict, 'compatible');
+
+  const unwindFiles = emptyFiles();
+  unwindFiles['aster-unwind.sqlite'] = true;
+  const unwind = report('v0.132.0', 'v0.131.0', facts({ dataFiles: unwindFiles }));
+  assert.equal(item(unwind, 'aster-unwind-hidden').verdict, 'unknown');
+
+  const native = report('v0.166.0', 'v0.165.0', facts({ nativeConfigured: true }));
+  assert.equal(item(native, 'native-sustained-rules').verdict, 'unknown');
+  const noNative = report('v0.166.0', 'v0.165.0');
+  assert.equal(item(noNative, 'native-sustained-rules').verdict, 'compatible');
+
+  const ant = report('v0.80.3', 'v0.80.2', facts({ config: { monitor: { anthropic: {} } } }));
+  assert.equal(item(ant, 'monitor-ant-binance-symbol').verdict, 'manual');
+  const oil = report('v0.82.1', 'v0.82.0', facts({ config: { oil: {} } }));
+  assert.equal(item(oil, 'oil-unsent-asset-quote').verdict, 'unknown');
+});
+
+test('回退预览 HTTP：登录会话可读，未登录 401、只读令牌 403，参数受控且调用不改文件', async () => {
+  const f = fixtureFiles(), h = createHarness();
+  bindAccounts(h.ex);
+  const tokens = createReadTokens({ dir: f.dir, now: () => 1_800_000_000_000 });
+  const view = createRollbackPreviewView({ root: f.dir, configPath: f.configPath, dataDir: f.dir, liveKeysFile: f.liveKeysFile,
+    scalpView: async () => ({ config: { pairs: { one: { exit: 'trail' } } }, positions: [] }) });
+  writeJson(join(f.dir, 'package.json'), { version: '0.202.0' });
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'rollback-access-token', session: 'rollback-session', views: { rollbackPreview: view }, readTokens: tokens });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const login = await fetch(`${base}/login?token=rollback-access-token`, { redirect: 'manual' });
+    const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const generated = await fetch(`${base}/api/read-token/generate`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ name: 'test', scopes: ['public', 'system', 'portfolio'] }) });
+    assert.equal(generated.status, 200);
+    const readToken = (await generated.json() as { token: string }).token;
+    const paths = [f.configPath, f.secretsPath, f.liveKeysFile, f.database, h.file], before = bytes(paths);
+
+    assert.equal((await fetch(`${base}/api/update/rollback-preview?target=v0.164.0`)).status, 401);
+    const forbidden = await fetch(`${base}/api/update/rollback-preview?target=v0.164.0`, { headers: { authorization: `Bearer ${readToken}` } });
+    assert.equal(forbidden.status, 403);
+    assert.equal((await forbidden.json() as { code: string }).code, 'read_only');
+    const bad = await fetch(`${base}/api/update/rollback-preview?target=v0.164.0&extra=1`, { headers: { cookie } });
+    assert.equal(bad.status, 400);
+
+    const response = await fetch(`${base}/api/update/rollback-preview?target=v0.164.0`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const body = await response.json() as RollbackPreviewReport;
+    assert.equal(body.supported, true);
+    assert.equal(body.current, 'v0.202.0');
+    assert.equal(item(body, 'scalp-subaccount-master').verdict, 'blocking');
+    assert.equal(item(body, 'trail-exit').verdict, 'blocking');
+    assertNoSecrets(body);
+    assert.deepEqual(bytes(paths), before);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    h.dispose(); rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('回退规则表：README 行与规则双向对应，id 唯一、版本已发布、依据文件存在', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const section = readme.split('## 回退到旧版本')[1]?.split('\n## ')[0] ?? '';
+  const rows = [...section.matchAll(/^\| (v\d+\.\d+\.\d+) \|/gm)].map(match => match[1]!);
+  assert.ok(rows.length >= 40);
+  assert.equal(new Set(rows).size, rows.length);
+  const readmeRules = ROLLBACK_RULES.filter(rule => rule.sources.some(source => source.file === 'README.md'));
+  // One README row can need several rules (for example goldoil config and unfinished jobs).
+  assert.deepEqual(new Set(readmeRules.map(rule => rule.before)), new Set(rows));
+  for (const row of rows) {
+    const rule = readmeRules.find(candidate => candidate.before === row);
+    assert.ok(rule, `README ${row} 没有规则`);
+    assert.ok(rule?.sources.some(source => source.file === 'README.md' && source.section.includes(row)), row);
+  }
+  assert.equal(new Set(ROLLBACK_RULES.map(rule => rule.id)).size, ROLLBACK_RULES.length);
+  for (const rule of ROLLBACK_RULES) {
+    assert.ok(ROLLBACK_KNOWN_RELEASES.includes(rule.before), `${rule.id} 的边界未发布：${rule.before}`);
+    assert.ok(rule.sources.length > 0, rule.id);
+    for (const source of rule.sources) {
+      assert.ok(source.section.length > 0, rule.id);
+      const url = new URL(`../${source.file}`, import.meta.url);
+      assert.equal(existsSync(url), true, `${rule.id}: ${source.file}`);
+      // The cited phrase must occur verbatim, so a renamed section or reworded constraint fails here.
+      const row = source.file === 'README.md' ? /^回退到旧版本 · (v\d+\.\d+\.\d+) 行$/.exec(source.section) : null;
+      if (row) assert.ok(section.includes(`| ${row[1]} |`), `${rule.id}: README 没有 ${row[1]} 行`);
+      else assert.ok(readFileSync(url, 'utf8').includes(source.section), `${rule.id}: ${source.file} 找不到「${source.section}」`);
+    }
+  }
+  assert.ok(ROLLBACK_KNOWN_RELEASES.includes(ROLLBACK_RULES_REVIEWED_THROUGH));
+  assert.equal(ROLLBACK_KNOWN_RELEASES.at(-1), ROLLBACK_KNOWN_RELEASES_THROUGH);
+  assert.ok(ROLLBACK_RULES.every(rule => rule.before.localeCompare(ROLLBACK_RULES_REVIEWED_THROUGH, undefined, { numeric: true }) <= 0));
+});
+
+const withFiles = (...names: string[]) => {
+  const files = emptyFiles();
+  for (const name of names) files[name] = true;
+  return files;
+};
+
+test('回退预览：v0.202.0 回到近期版本时模块配置存在或状态读不到不判兼容', () => {
+  const configured = facts({ config: { oil: {}, options: {} }, dataFiles: withFiles('apyx-exec.sqlite', 'apyx-flash-loop-wallet.json'), nativeConfigured: true });
+  const unreadable = facts({ config: null, secretKeys: null, dataFiles: null, nativeConfigured: null, scalp: null, liveKeys: null });
+  for (const target of ['v0.201.1', 'v0.195.0', 'v0.193.0', 'v0.186.0']) {
+    for (const state of [configured, unreadable]) {
+      const answer = report('v0.202.0', target, state);
+      assert.notEqual(answer.overall, 'compatible', target);
+      assert.ok(answer.items.some(row => row.verdict === 'blocking' || row.verdict === 'unknown'), target);
+    }
+  }
+  assert.equal(item(report('v0.202.0', 'v0.201.1', configured), 'apyx-flash-loop-wallet-v5').verdict, 'blocking');
+  assert.equal(item(report('v0.202.0', 'v0.201.0', configured), 'variational-auto-rules').verdict, 'unknown');
+  assert.equal(report('v0.202.0', 'v0.201.1').overall, 'compatible');
+});
+
+test('回退预览：DEX 混合负载回退保留检查点、WAL 与未决订单', () => {
+  const enabled = item(report('v0.196.2', 'v0.195.0'), 'dex-mixed-load-checkpoint');
+  assert.equal(enabled.verdict, 'unknown');
+  assert.match(enabled.steps.join('\n'), /重启 DEX 重建缓存/);
+  assert.match(enabled.steps.join('\n'), /保留原 SQLite 数据库、WAL 和未决订单/);
+  const disabled = item(report('v0.196.2', 'v0.195.0', facts({ config: { varLighter: false } })), 'dex-mixed-load-checkpoint');
+  assert.equal(disabled.verdict, 'compatible');
+});
+
+test('回退预览：Apyx 在 v0.185.0 与 v0.194.0 的边界按目标版本区分', () => {
+  const apyx = facts({ dataFiles: withFiles('apyx-exec.sqlite', 'apyx-wallet.json') });
+  // Orders and hedges live in apyx-exec.sqlite and on chain: present files are unknown, never compatible.
+  const before = report('v0.186.0', 'v0.184.1', apyx);
+  assert.equal(item(before, 'apyx-exec-v1').verdict, 'unknown');
+  assert.equal(item(report('v0.186.0', 'v0.184.1'), 'apyx-exec-v1').verdict, 'compatible');
+  const at = report('v0.186.0', 'v0.185.0', apyx);
+  assert.equal(at.items.some(row => row.id === 'apyx-exec-v1'), false);
+
+  const old = report('v0.202.0', 'v0.184.1', apyx);
+  assert.equal(item(old, 'apyx-cow-vault-v2').verdict, 'compatible');
+  assert.equal(item(old, 'apyx-exec-v1').verdict, 'unknown');
+  assert.equal(item(report('v0.202.0', 'v0.190.0', apyx), 'apyx-cow-vault-v2').verdict, 'blocking');
+  assert.equal(item(report('v0.202.0', 'v0.190.0'), 'apyx-cow-vault-v2').verdict, 'compatible');
+
+  // DEX off and no Aster wick: the Apyx rule is still crossed and stays unknown when the data directory is unreadable.
+  const dexOff = report('v0.185.0', 'v0.184.1', facts({ config: { varLighter: false }, dataFiles: null }));
+  assert.equal(item(dexOff, 'apyx-exec-v1').verdict, 'unknown');
+  assert.notEqual(dexOff.overall, 'compatible');
+});
+
+test('回退预览：原生跨所 v0.151.0/v0.153.0 与 DEX xyz v0.141.0 边界不猜兼容', () => {
+  const native = facts({ nativeConfigured: true });
+  assert.notEqual(item(report('v0.153.0', 'v0.152.1', native), 'native-equity').verdict, 'compatible');
+  assert.notEqual(item(report('v0.151.0', 'v0.150.0', native), 'native-variational').verdict, 'compatible');
+  assert.equal(report('v0.152.1', 'v0.151.2', native).items.some(row => row.id === 'native-equity'), false);
+  assert.equal(item(report('v0.153.0', 'v0.152.1'), 'native-equity').verdict, 'compatible');
+
+  const xyz = report('v0.141.0', 'v0.140.0');
+  assert.equal(item(xyz, 'dex-xyz').verdict, 'unknown');
+  assert.notEqual(xyz.overall, 'compatible');
+  assert.equal(item(report('v0.141.0', 'v0.140.0', facts({ config: { varLighter: false } })), 'dex-xyz').verdict, 'compatible');
+});
+
+test('回退预览：未逐条核对区间按 (max(目标, 核对版本), 当前] 判未知', () => {
+  const evaluate = (current: string, target: string) => evaluateRollback({ current, target, facts: facts(), reviewedThrough: 'v0.190.0', now: 1 }) as RollbackPreviewReport;
+  const crossing = evaluate('v0.202.0', 'v0.186.0');
+  assert.equal(item(crossing, 'unreviewed-range').verdict, 'unknown');
+  assert.match(item(crossing, 'unreviewed-range').detail, /v0\.190\.0 之后到当前 v0\.202\.0/);
+  assert.equal(crossing.reviewedThrough, 'v0.190.0');
+  const above = evaluate('v0.202.0', 'v0.195.0');
+  assert.match(item(above, 'unreviewed-range').detail, /v0\.195\.0 之后到当前 v0\.202\.0/);
+  assert.equal(evaluate('v0.190.0', 'v0.186.0').items.some(row => row.id === 'unreviewed-range'), false);
+  assert.equal(report('v0.202.0', 'v0.201.1').items.some(row => row.id === 'unreviewed-range'), false);
+  // The release list and the review mark are independent: a listed target past the review is still supported.
+  assert.equal(evaluate('v0.202.0', 'v0.201.1').supported, true);
+});
+
+test('回退预览：顶层配置键晚于目标版本时阻塞，规则表外的键判未知', () => {
+  for (const [key, value, current, target, id] of [
+    ['crossex', {}, 'v0.35.0', 'v0.34.0', 'crossex-config'],
+    ['varScreener', false, 'v0.149.0', 'v0.148.0', 'var-screener-flag'],
+    ['varLighter', false, 'v0.80.0', 'v0.79.1', 'var-lighter-module'],
+  ] as const) {
+    const answer = report(current, target, facts({ config: { [key]: value } }));
+    assert.equal(item(answer, id).verdict, 'blocking', key);
+    assert.equal(answer.overall, 'blocking', key);
+    assert.equal(answer.items.some(row => row.id === 'config-key-unlisted'), false, key);
+  }
+  const unlisted = report('v0.73.0', 'v0.72.1', facts({ config: { futureModule: {}, 'bad key\n': 1 } }));
+  assert.equal(item(unlisted, 'config-key-unlisted').verdict, 'unknown');
+  assert.deepEqual(item(unlisted, 'config-key-unlisted').evidence, ['顶层键 futureModule，另有 1 个非常规键名']);
+  assert.equal(unlisted.overall, 'unknown');
+  assert.equal(report('v0.73.0', 'v0.72.1', facts({ config: null })).items.length, 0);
+});
+
+test('回退规则表：每个顶层配置键都有引入版本，且该版本有对应阻塞规则', () => {
+  const moduleConfig = readFileSync(new URL('../src/service/module-config.ts', import.meta.url), 'utf8');
+  const configSource = readFileSync(new URL('../src/service/config.ts', import.meta.url), 'utf8');
+  const moduleKeys = [...moduleConfig.matchAll(/\{ key: '([A-Za-z]+)'/g)].map(match => match[1]!);
+  const literal = configSource.match(/exactKeys\(raw, hasModule \? \[([^\]]*)\] : \[([^\]]*)\], \[([^\]]*)\]/);
+  assert.ok(literal, 'config.ts 的顶层键检查写法变了，请同步 CONFIG_KEY_SINCE');
+  const literalKeys = [literal[1], literal[2], literal[3]].join(',').match(/'([A-Za-z]+)'/g)!.map(key => key.slice(1, -1));
+  assert.deepEqual(new Set(Object.keys(CONFIG_KEY_SINCE)), new Set([...moduleKeys, ...literalKeys]));
+  for (const [key, since] of Object.entries(CONFIG_KEY_SINCE)) {
+    assert.ok(ROLLBACK_KNOWN_RELEASES.includes(since), key);
+    if (since === 'v0.1.0') continue;
+    const blocking = ROLLBACK_RULES.filter(rule => rule.before === since && rule.verdict === 'blocking' && rule.when)
+      .some(rule => rule.when!(facts({ config: { [key]: {} } }), { target: 'v0.3.0' }).holds === true);
+    assert.ok(blocking, `${key}（${since}）没有在该版本阻塞的规则`);
+  }
+});
+
+test('回退预览 HTTP：路由超时中止读取并返回 504，不等不响应取消的视图', async () => {
+  let seen: AbortSignal | undefined;
+  const http = operationsHttp({ rollbackPreview: (_target, signal) => { seen = signal; return new Promise(() => undefined); } });
+  const route = http.routes.find(candidate => candidate.path === '/api/update/rollback-preview')!;
+  assert.equal(route.timeoutMs, 15_000);
+  const controller = new AbortController();
+  const pending = route.handle({ url: new URL('http://x/api/update/rollback-preview?target=v0.164.0'), method: 'GET', params: [], signal: controller.signal,
+    access: 'session', readJson: async () => null, guardReply: () => undefined } as unknown as ModuleRequest);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen, controller.signal);
+  controller.abort();
+  const reply = await pending as { status: number; body: { code: string } };
+  assert.equal(reply.status, 504);
+  assert.equal(reply.body.code, 'timeout');
+});

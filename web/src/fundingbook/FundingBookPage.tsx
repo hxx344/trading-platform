@@ -11,6 +11,7 @@ import { clock } from '../labels.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { fundingBookRetention, invalidateFundingBookDisplay, useLiveResource } from '../use-live-resource.ts';
 import { Badge, EquityChart, Metric, useWrite } from '../varlighter/parts.tsx';
+import { FundingBookHoldings } from './FundingBookHoldings.tsx';
 import type { RoundView, StateView } from '../../../src/fundingbook/views.ts';
 import {
   FUNDINGBOOK_BASE, FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
@@ -52,7 +53,7 @@ export function FundingBookPage({ tab, onExpired }: { tab: FundingBookTab; onExp
   const hint = data ? notice(data) : null;
   return <div className="vl-page" data-fundingbook>
     <header className="wb-heading"><div><h1>资金费组合</h1>
-      <p>多所多账户的资金费套利组合：在资金费高的账户做空、低的账户做多，同一标的各账户合计为零；每个账户留足安全距离，相关的标的互相对冲以腾出额度。现在只做规划与模拟盘，不读账户、不下单。</p></div>
+      <p>多所多账户的资金费套利组合：在资金费高的账户做空、低的账户做多，同一标的各账户合计为零；每个账户留足安全距离，相关的标的互相对冲以腾出额度。现在只做规划与模拟盘，不下单；总览底部另有真实持仓的只读对照。</p></div>
       {data ? <Chips view={data} /> : null}</header>
     {data ? <nav className="vl-tabs" aria-label="资金费组合页签">
       {FUNDINGBOOK_TABS.map(item => <a key={item.id} href={fundingBookHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
@@ -67,7 +68,7 @@ export function FundingBookPage({ tab, onExpired }: { tab: FundingBookTab; onExp
     {hint && (tab !== 'settings' || data?.recovery.settings || data?.recovery.book) ? <Callout tone={hint.tone}>{hint.text}</Callout> : null}
     {!data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取资金费组合模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
-      : tab === 'overview' ? <Overview view={data} />
+      : tab === 'overview' ? <><Overview view={data} /><FundingBookHoldings view={data} onExpired={onExpired} /></>
         : tab === 'plan' ? <PlanTab view={data} write={write} onWrite={applyWrite} onExpired={onExpired} />
           : tab === 'paper' ? <PaperTab view={data} write={write} onWrite={applyWrite} />
             : <SettingsTab view={data} write={write} onWrite={applyWrite} />}

@@ -91,6 +91,7 @@ import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, 
 import { BaselineTracker, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
+import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
@@ -485,6 +486,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     assumedFeeBps: () => settings.global.entropyFeeBps,
     markets: () => live.get('entropy')!.markets,
+  });
+  const rebateLedger = createRebateLedger({
+    tables: () => store.rebateLedgerTables(), tablesError: () => store.rebateLedgerTablesError(), now,
+    basis: entropyCost.rebateBasis, accounts: entropyCost.rebateAccounts, knownAccount: entropyCost.rebateAccountKnown,
   });
   const leadMarketsSnapshot = () => ({
     lighter: live.get('lighter')!.markets,
@@ -4774,6 +4779,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown, account?: unknown) => entropyCost.view(from, to, limit, account),
       entropyCostSync: () => entropyCost.sync(true),
+      rebateLedger: (query: RebateLedgerQuery) => rebateLedger.view(query),
+      rebatePeriod: (body: unknown) => rebateLedger.createPeriod(body),
+      rebateReceipt: (body: unknown) => rebateLedger.addReceipt(body),
+      rebateReceiptCorrect: (body: unknown) => rebateLedger.correctReceipt(body),
+      rebateReceiptVoid: (body: unknown) => rebateLedger.voidReceipt(body),
       lead: (options?: { compact?: boolean; fetchCatalog?: boolean }) => leadTester.view(options),
       leadAddWatcher: (body: unknown) => leadTester.addWatcher(body),
       leadToggleWatcher: (body: unknown) => leadTester.toggleWatcher(body),

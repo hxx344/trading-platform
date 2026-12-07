@@ -5,6 +5,10 @@ export interface OperationsViews {
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
   feishuAlerts?: { view(): unknown; save(body: unknown): unknown };
+  /** The dependency incidents across restarts (src/service/dependency-history.ts); page sessions only, never a read-only token. */
+  dependencyHistory?(query: { key: string | null; range: string | null; from: number | null; to: number | null; before: string | null; limit: number }): unknown;
+  /** Read-only target-version compatibility report; page sessions only, never a read-only token. */
+  rollbackPreview?(target: string, signal: AbortSignal): unknown | Promise<unknown>;
 }
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -23,12 +27,46 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
     }
     return ok(views.logs(filter, before === null ? null : Number(before), limit === null ? 100 : Number(limit)));
   };
+  const dependencyHistory = ({ url, access }: ModuleRequest): ModuleJsonReply => {
+    // Not on the read-only token's list (src/read-token.ts) either; refused here as well should it ever be added there.
+    if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '依赖故障时间线只对登录的页面会话开放' } };
+    if (!views?.dependencyHistory) return missing('本服务没有依赖故障时间线');
+    const get = (name: string) => url.searchParams.get(name);
+    const key = get('key'), range = get('range'), from = get('from'), to = get('to'), before = get('before'), limit = get('limit');
+    const bad = (code: string, message: string): ModuleJsonReply => ({ status: 400, body: { code, message } });
+    if (key !== null && !/^[0-9A-Za-z:_.*-]{1,80}$/.test(key)) return bad('invalid_key', '依赖键无效');
+    if (range !== null && !['1h', '6h', '24h', '7d'].includes(range)) return bad('invalid_range', '时间范围须为 1h、6h、24h 或 7d');
+    for (const value of [from, to]) if (value !== null && !/^\d{1,15}$/.test(value)) return bad('invalid_time', '起止时间须为毫秒时间戳');
+    if (from !== null && to !== null && Number(from) > Number(to)) return bad('invalid_time', '起始时间不能晚于结束时间');
+    if (before !== null && !/^\d{1,15}-[0-9a-f]{16}$/.test(before)) return bad('invalid_cursor', '翻页位置无效');
+    if (limit !== null && (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 100)) return bad('invalid_limit', '每页条数须为 1–100');
+    return ok(views.dependencyHistory({ key, range, from: from === null ? null : Number(from), to: to === null ? null : Number(to), before, limit: limit === null ? 50 : Number(limit) }));
+  };
+  const rollbackPreview = async ({ url, access, signal }: ModuleRequest): Promise<ModuleJsonReply> => {
+    // Deliberately absent from READ_TOKEN_ROUTES: configuration and credential field names stay in the page session.
+    if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '回退兼容性预览只对登录的页面会话开放' } };
+    if (!views?.rollbackPreview) return missing('本服务没有回退兼容性预览');
+    const targets = url.searchParams.getAll('target');
+    if (targets.length !== 1 || [...url.searchParams.keys()].some(key => key !== 'target')) {
+      return { status: 400, body: { code: 'invalid_target', message: '请只提供一个 target 目标版本' } };
+    }
+    const timedOut = { status: 504, body: { code: 'timeout', message: '回退兼容性预览读取超时' } } as const;
+    if (signal.aborted) return timedOut;
+    // The route timeout only aborts the signal; the reply must not wait for a read that ignores it.
+    let stop!: () => void;
+    const aborted = new Promise<ModuleJsonReply>(resolve => { stop = () => resolve(timedOut); signal.addEventListener('abort', stop, { once: true }); });
+    try {
+      return await Promise.race([Promise.resolve(views.rollbackPreview(targets[0]!, signal)).then(ok), aborted]);
+    } finally { signal.removeEventListener('abort', stop); }
+  };
   return {
     key: 'operations',
     enabled: () => true,
     routes: [
       { method: 'GET', path: '/api/logs', handle: logs('all') },
       { method: 'GET', path: '/api/logs/problems', handle: logs('problems') },
+      { method: 'GET', path: '/api/dependencies/history', handle: dependencyHistory },
+      { method: 'GET', path: '/api/update/rollback-preview', timeoutMs: 15_000, handle: rollbackPreview },
       { method: 'GET', path: '/api/feishu-alerts', handle: () =>
         views?.feishuAlerts ? ok(views.feishuAlerts.view()) : missing('本服务没有飞书告警设置') },
       { method: 'POST', path: '/api/feishu-alerts', async handle(request) {

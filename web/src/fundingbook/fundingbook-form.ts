@@ -2,6 +2,7 @@
 import type { Account, Settings } from '../../../src/fundingbook/model.ts';
 import type { PlanStep } from '../../../src/fundingbook/plan.ts';
 import type { StateView } from '../../../src/fundingbook/views.ts';
+import type { Completeness, HoldingsView } from '../../../src/fundingbook/holdings.ts';
 
 export const FUNDINGBOOK_BASE = '/api/fundingbook';
 import type { FundingBookTab } from '../route-parse.ts';
@@ -129,3 +130,23 @@ export function settingsChanged(form: SettingsForm, settings: Settings): boolean
 }
 export const resetConfirmText = (state: Pick<StateView, 'settings' | 'rounds' | 'recovery'>): string =>
   `确认后删除${state.recovery.book ? '原始账本、' : ''}全部模拟持仓、现金和规划记录（最近 ${state.rounds.length} 轮可见）。${state.recovery.settings ? '恢复参数后才能重新规划。' : `下一轮规划按本金 ${usd(state.settings.capital)} 重新开始。`}已回补的行情历史保留。`;
+
+/** 真实持仓对照（/api/fundingbook/holdings）的应答检查；只查页面依赖的骨架。 */
+export function parseHoldings(raw: unknown): HoldingsView {
+  const value = raw as Partial<HoldingsView> | null;
+  if (!value || typeof value !== 'object' || value.schemaVersion !== 1 || !value.real || !Array.isArray(value.real.accounts) || !value.plan || !value.paper
+    || !Array.isArray(value.rows) || !Array.isArray(value.unmatched)) throw new Error('应答格式不对');
+  return value as HoldingsView;
+}
+const COMPLETENESS: Record<Completeness, { label: string; tone: 'ok' | 'warn' | 'bad' | 'info' | '' }> = {
+  complete: { label: '完整', tone: 'ok' }, partial: { label: '不完整', tone: 'warn' }, stale: { label: '已过期', tone: 'warn' },
+  failed: { label: '读取失败', tone: 'bad' }, loading: { label: '读取中', tone: 'info' }, unconfigured: { label: '未连接', tone: '' },
+};
+export const completenessLabel = (value: Completeness) => COMPLETENESS[value] ?? { label: value, tone: '' as const };
+/** 数量未知（读取不完整、过期、对不上）显示「未知」，与读取成功的空仓 0 区分开。 */
+export const knownQuantity = (value: number | null | undefined): string => value === null || value === undefined || !Number.isFinite(value) ? '未知' : quantity(value);
+/** 来源的数据时刻，带秒；没有时为破折号。 */
+export function sourceTime(iso: string | null | undefined): string {
+  const at = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(at) ? new Date(at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+}

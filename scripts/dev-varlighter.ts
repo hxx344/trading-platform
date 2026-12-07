@@ -512,9 +512,16 @@ const now = Date.now();
     deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04,
     hlStakingDiscount: 0, hypePriceUsd: 66.12, recordedAt: now - 1_780_000,
   }]);
+  // 返佣对账凭证预览（docs/varlighter.md 第 14 节）：两天前的两笔成交落在「now−3 天 → now−1 小时」这类已结束的结算期里；
+  // 覆盖起点设在 4 天前、游标推到 1 分钟前，所以该期显示「成交已采全」，期初早于 4 天前的期显示「期初覆盖未知」。
+  const previewFill = { accountHash: previewHash, cloid: null, coin: 'io:NVDA', side: 'B' as const, dir: 'Open Long', crossed: true, feeToken: 'USDC', builderFeeUsd: 0, closedPnl: 0, livePositionId: null, livePurpose: null, assumedFeeBps: 0.2, catalogFeeBps: 0.9, deployerFeeScale: 1, growthMode: 'enabled', hlCrossRate: 0.00045, hlReferralDiscount: 0.04, hlStakingDiscount: 0 };
+  store.upsertEntropyFills([
+    { ...previewFill, tid: 90011, oid: 80011, time: now - 2 * 86_400_000, px: 180, sz: 3, notionalUsd: 540, feeUsd: 0.05, hypePriceUsd: 64.5, recordedAt: now - 2 * 86_400_000 + 10_000 },
+    { ...previewFill, tid: 90012, oid: 80012, time: now - 2 * 86_400_000 + 900_000, side: 'A', dir: 'Close Long', px: 180.5, sz: 3, notionalUsd: 541.5, feeUsd: 0.0375, closedPnl: 1.5, hypePriceUsd: 64.5, recordedAt: now - 2 * 86_400_000 + 910_000 },
+  ]);
   store.setState(ENTROPY_COST_SYNC_KEY, {
-    [previewHash]: { cursorMs: now - 1_800_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null },
-    [scalpPreviewHash]: { cursorMs: now - 1_785_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null },
+    [previewHash]: { cursorMs: now - 60_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null, coveredFromMs: now - 4 * 86_400_000 },
+    [scalpPreviewHash]: { cursorMs: now - 60_000, lastSyncAt: now - 60_000, lastOkAt: now - 60_000, incomplete: false, error: null, coveredFromMs: now - 4 * 86_400_000 },
   }, now);
   // 下单测速历史预览：模拟 Entropy 统一账户（高延时）vs 手动分账（低延时）vs Lighter 主网。
   const buildPreviewBenchRun = (

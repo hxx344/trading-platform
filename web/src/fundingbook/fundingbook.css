@@ -11,3 +11,6 @@
 .fb-corr td.self{color:var(--text-tertiary)}
 .fb-pick{border:0;background:none;padding:0;color:var(--accent);font:inherit;cursor:pointer}
 .fb-pick[aria-pressed=true]{color:var(--text-primary);font-weight:600}
+.fb-sources{flex-wrap:wrap;gap:6px}
+.fb-cell{display:block}
+.fb-cell + .fb-cell{margin-top:4px}

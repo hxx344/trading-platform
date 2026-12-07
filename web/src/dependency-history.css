@@ -1,0 +1,14 @@
+/* 本服务：运行状态页的依赖故障时间线（DependencyHistory.tsx，docs/observability.md 2.1）。工作台没有对应页面，
+   沿用日志页的面板、分段按钮与数据表，筛选框沿用 Var 标的筛选的输入框令牌。 */
+.dep-history-filters{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin:0 0 8px}
+.dep-history-filters label{margin:0;font-size:.75rem;color:var(--text-secondary)}
+.dep-history-filters select{min-width:0;max-width:100%;height:var(--control-height);padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:.8125rem}
+.dep-history-title{color:var(--text-primary);font-weight:550}
+.dep-history-unknown{color:var(--warning)}
+.dep-history-gap td{background:var(--warning-soft);border-top:1px dashed var(--warning-border);border-bottom:1px dashed var(--warning-border)}
+.dep-history-notices{margin:0;padding:0 0 0 14px}
+.dep-history-notices li{margin:0 0 2px}
+.dep-history-table td{vertical-align:top}
+@media (max-width:760px){
+  .dep-history-filters select{font-size:16px;flex:1 1 200px}
+}

@@ -6,6 +6,7 @@
 import { dexStatus, type DexStatus } from '../dex/ipc.ts';
 import { marketHealth } from '../market/ipc.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
+import type { IncidentRecorder, NoticeKind } from './dependency-history.ts';
 import { lasted } from './feishu.ts';
 import type { WatchStatus } from './watch.ts';
 
@@ -21,6 +22,13 @@ export const FEED_DOWN_AFTER_MS = 120_000;
 /** While the market or control process or a user stream stays down, the post is repeated this often. */
 export const HEALTH_REPEAT_MS = 30 * 60_000;
 const PROBE_TIMEOUT_MS = 3_000;
+/**
+ * Right after this service starts, a user stream or venue it has not yet tried shows as down (stream.ts starts every
+ * account unconnected, perpetual.ts every venue connecting). For this long such a state is not recorded in the history:
+ * it would carry on the last process's open event and add a short event per account on every restart. Kept below every
+ * afterMs, so no alert falls inside it; the alerts themselves are not affected.
+ */
+export const STARTUP_GRACE_MS = 30_000;
 
 export interface IncidentView { key: string; title: string; subject: string; problem: string; since: number; alerted: boolean }
 type Incident = IncidentView & { sentAt: number | null; owed: boolean; failing: boolean };
@@ -30,13 +38,23 @@ type Incident = IncidentView & { sentAt: number | null; owed: boolean; failing: 
  * every repeatMs, when given); observe() with null ends it, posting the recovery only if the problem had been posted.
  * A post counts only once notify() returned (the notifier queued it durably): one that throws leaves the incident as it
  * was, so the next observe() tries the same post again, and a recovery is never posted for an alert that was not.
+ * The recorder (dependency-history.ts) is told what was seen and queued; it never throws into the watch.
  */
-export function createIncidents({ notify, now = Date.now, log = line => process.stderr.write(`${line}\n`) }: { notify: (text: string) => void; now?: () => number; log?: (line: string) => void }) {
+export function createIncidents({ notify, now = Date.now, log = line => process.stderr.write(`${line}\n`), recorder }: { notify: (text: string) => number | null | void; now?: () => number; log?: (line: string) => void; recorder?: IncidentRecorder }) {
   const open = new Map<string, Incident>();
+  const startedAt = now();
+  let recorderFailing = false;
+  const record = (write: (target: IncidentRecorder) => void): void => {
+    if (!recorder) return;
+    try { write(recorder); recorderFailing = false; }
+    catch (error) { if (!recorderFailing) log(`依赖故障历史记录出错（巡检照常）：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); recorderFailing = true; }
+  };
   // One log line per incident while its posts keep failing (every 10 s otherwise), another once one goes through.
-  const queued = (entry: Incident, text: string): boolean => {
+  const queued = (entry: Incident, text: string, kind: NoticeKind): boolean => {
     try {
-      notify(text);
+      const id = notify(text);
+      const at = now();
+      record(target => target.notice(entry.key, kind, at, typeof id === 'number' ? id : null));
       if (entry.failing) log(`依赖巡检告警已恢复入队：${entry.title}，${entry.subject}`);
       entry.failing = false;
       return true;
@@ -47,29 +65,38 @@ export function createIncidents({ notify, now = Date.now, log = line => process.
     }
   };
   return {
-    observe(key: string, title: string, subject: string, problem: string | null, { afterMs, repeatMs }: { afterMs: number; repeatMs: number | null }): void {
+    /** starting: the problem is only that the dependency has not been tried since this service started. */
+    observe(key: string, title: string, subject: string, problem: string | null, { afterMs, repeatMs, starting = false }: { afterMs: number; repeatMs: number | null; starting?: boolean }): void {
       const at = now(), entry = open.get(key);
       if (problem === null) {
+        record(target => target.healthy(key, at));
         // Kept open until its recovery is queued. An alert that came due but never got queued is posted now with its
         // recovery, so the problem is not lost because it ended before the queue came back.
-        if (entry?.sentAt != null && !queued(entry, `【${title}恢复】${subject}，异常共约 ${lasted(at - entry.since)}`)) return;
-        if (entry?.sentAt === null && entry.owed && !queued(entry, `【${title}（已恢复）】${subject}：${entry.problem}，共约 ${lasted(at - entry.since)}，告警当时未能入队，现已恢复`)) return;
+        if (entry?.sentAt != null && !queued(entry, `【${title}恢复】${subject}，异常共约 ${lasted(at - entry.since)}`, 'recovery')) return;
+        if (entry?.sentAt === null && entry.owed && !queued(entry, `【${title}（已恢复）】${subject}：${entry.problem}，共约 ${lasted(at - entry.since)}，告警当时未能入队，现已恢复`, 'late-recovery')) return;
+        if (entry) record(target => target.closed(key, at, 'handoff'));
         open.delete(key);
         return;
       }
       const current = entry ?? { key, title, subject, problem, since: at, alerted: false, sentAt: null, owed: false, failing: false };
       current.problem = problem;
       open.set(key, current);
+      if (!starting || at - startedAt >= Math.min(STARTUP_GRACE_MS, afterMs)) record(target => target.problem(key, title, subject, problem, current.since, at));
       if (current.sentAt === null) {
         if (at - current.since < afterMs) return;
-        if (!queued(current, `【${title}】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`)) { current.owed = true; return; }
+        if (!queued(current, `【${title}】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`, 'alert')) { current.owed = true; return; }
         current.sentAt = at; current.alerted = true; current.owed = false;
       } else if (repeatMs !== null && at - current.sentAt >= repeatMs) {
-        if (queued(current, `【${title}仍未恢复】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`)) current.sentAt = at;
+        if (queued(current, `【${title}仍未恢复】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`, 'repeat')) current.sentAt = at;
       }
     },
     /** Drops the problems under a key prefix without a recovery post: what they watched was switched off. */
-    forget(prefix: string): void { for (const key of [...open.keys()]) if (key.startsWith(prefix)) open.delete(key); },
+    forget(prefix: string): void {
+      const at = now();
+      for (const key of [...open.keys()]) if (key.startsWith(prefix)) { record(target => target.closed(key, at, 'forgotten')); open.delete(key); }
+    },
+    /** Writes what the recorder collected this tick (one transaction); a failure stays with the recorder. */
+    flush(): void { const at = now(); record(target => target.flush(at)); },
     view: (): IncidentView[] => [...open.values()].map(({ sentAt: _, owed: _owed, failing: _failing, ...item }) => item),
   };
 }
@@ -102,8 +129,10 @@ export interface HealthWatchOptions {
   streams: () => readonly StreamRow[];
   /** The perpetual collector's status while it runs; null when there is none or it is switched off. */
   perpetual?: () => PerpetualStatusView | null;
-  /** Queues a message durably; throws when it could not (health-watch then tries again on a later tick). */
-  notify: (text: string) => void;
+  /** Queues a message durably and returns its outbox id (null: only logged); throws when it could not (health-watch then tries again on a later tick). */
+  notify: (text: string) => number | null | void;
+  /** Keeps the incidents across restarts for the page's timeline (dependency-history.ts); absent: memory only, as before. */
+  history?: IncidentRecorder;
   now?: () => number;
   log?: (line: string) => void;
   probeMarket?: (socketPath: string) => Promise<unknown>;
@@ -121,8 +150,8 @@ async function probeControlPort(port: number): Promise<void> {
   await response.body?.cancel();
 }
 
-export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, streams, perpetual, notify, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
-  const incidents = createIncidents({ notify, now, log });
+export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, streams, perpetual, notify, history, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
+  const incidents = createIncidents({ notify, now, log, ...(history ? { recorder: history } : {}) });
   /** A market restart seen but not yet queued (retried on the next tick). */
   let restartPending: boolean | 'failing' = false;
   const blank = (): ProcessHealth => ({ ok: null, checkedAt: null, lastOkAt: null, error: null, restarts: 0 });
@@ -177,7 +206,8 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
 
   function checkStreams(): void {
     for (const row of streams()) {
-      incidents.observe(`stream:${row.account}`, 'ASTER 用户推送断开', `账户 ${row.account}`, row.connected ? null : `${row.lastError ? clip(row.lastError, 120) : '尚未连上'}；ADL 改由历史扫描发现，延迟变大`, { afterMs: STREAM_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
+      incidents.observe(`stream:${row.account}`, 'ASTER 用户推送断开', `账户 ${row.account}`, row.connected ? null : `${row.lastError ? clip(row.lastError, 120) : '尚未连上'}；ADL 改由历史扫描发现，延迟变大`,
+        { afterMs: STREAM_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS, starting: !row.connected && row.since === null && row.lastError === null });
     }
   }
 
@@ -188,7 +218,8 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     for (const venue of view.venues) {
       const problem = venue.status === 'live' || venue.status === 'disabled' ? null
         : `${FEED_STATUS[venue.status] ?? venue.status}${venue.lastMessageAt ? `，最后一条消息在 ${lasted(Math.max(0, at - venue.lastMessageAt))}前` : '，尚未收到消息'}${venue.error ? `：${clip(venue.error, 100)}` : ''}`;
-      incidents.observe(`feed:${venue.id}`, '永续行情断流', `${venue.id}`, problem, { afterMs: FEED_DOWN_AFTER_MS, repeatMs: null });
+      incidents.observe(`feed:${venue.id}`, '永续行情断流', `${venue.id}`, problem,
+        { afterMs: FEED_DOWN_AFTER_MS, repeatMs: null, starting: venue.status === 'connecting' && venue.lastMessageAt === null && !venue.error });
     }
   }
 
@@ -197,6 +228,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
       await Promise.all([checkMarket(), checkDex(), checkControl()]);
       checkStreams();
       checkFeeds();
+      incidents.flush();
     },
     view: () => ({ market, ...(dex ? { dex } : {}), control, incidents: incidents.view() }),
     /** What the service is connected to, one line each, for the page's top bar; parts that are not set up are left out. */

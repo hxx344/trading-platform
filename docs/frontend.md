@@ -908,7 +908,8 @@ Bitget 在「资产 → 交易所连接」提供充值核验入口，可选择�
 - 路径规划：这一轮的步骤按执行顺序列出（减仓、划转、加仓），可在规划记录里点选历史轮次；「立即规划」排入下一遍采集之后。页面写明只是规划、不向任何交易所发单。
 - 模拟盘：权益、累计盈亏、资金费、手续费与滑点；各账户的现金与持仓。「重置模拟盘」先弹确认，写明会清掉的内容。
 - 设置：整份参数一起保存，`fundingbook-form.ts` 只查数字格式（不是数字时不发请求、在表单下方给出原因），范围、整数、数量上限与启用前提由服务端 `parseSettings` 校验，拒绝的原因显示在页面顶部；保存成功后表单直接换成刚保存的值；账户行可增删，场所切换时带出该场所的默认费率、保证金率与杠杆。
-- 读取用共享读取层（`useLiveResource`），间隔 5 秒；窄屏（390 px）时表格在面板内横向滚动。本地预览：`pnpm build:web` 后 `node scripts/dev-fundingbook.ts`（替身行情，不联网），加 `--fresh` 从未启用开始。
+- 读取用共享读取层（`useLiveResource`），间隔 5 秒；窄屏（390 px）时表格在面板内横向滚动。
+- 总览底部「真实持仓对照」（#105，R2，回滚版本 v0.202.0）：读 `/api/fundingbook/holdings`，每 15 秒一次；真实账户只读快照、规划目标（模拟）、模拟盘（模拟）分列并各标来源，读取不完整或对不上时数量显示「未知」，权益与保证金未接入也显示「未知」。只沿用 `vl-*` 部件，`fundingbook.css` 加了 `.fb-sources`、`.fb-cell` 两条。见 [fundingbook.md](fundingbook.md) 第 12 节。本地预览：`pnpm build:web` 后 `node scripts/dev-fundingbook.ts`（替身行情，不联网），加 `--fresh` 从未启用开始。
 - v0.105.0 的验证：内置浏览器窗格在本机不可用，改用无界面 Chrome 在 1280 与 390 宽度走了一遍四个页签、保存参数（安全距离填 0 被服务端拒绝并在页面顶部给出原因，改 6 后保存成功）、立即规划（第 2 轮 0 个步骤）、重置模拟盘、`--fresh` 的未启用状态；工作台没有对应页面，未做并排对比；无横向溢出，控制台没有报错。
 
 ## 图表、轮询与参数草稿（回退版本 v0.106.0）
@@ -1278,3 +1279,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **`profile.json` 安全导入与本机 5 元组固定**：未配置绑定表单与已配置冷钱包操作台均支持上传或粘贴私有仓离线工具导出的 `profile.json` 自动回填 `vaultAddress`、`expectedOwner`、`expectedCodeHash`、`marketId`（内置 64 KB 上限、深度 ≤ 16 与 10 项私钥/助记词键拒收，且强校验 `marketId` 匹配 `apyUSD/USDC` 池）；绑定后写入 `tp:apyx:flash-loop-binding:v2` 本机 5 元组，入金地址复制统一经 `copyFundingAddress` 校验本机固定且非暂停/已验指纹。
 - **冷钱包操作台、比价路由与 `UnlockReceipt` 对齐**：高频卡片收敛为 5 张核心操作（转入 USDC、单路由白名单开关 `setRouter`、提取代币/ETH、`ownerDeLoop` 危机逃生带最新报价一键回填、`ownerWithdrawCollateral` 配合外部解锁说明），底部 `<details>` 提供完整 17 项通用动作与 7 项静态护栏编辑；每次浏览器直签与 Safe JSON 导出（中性化为 `Vault · <action>` / `vault-<slug>-safe.json`）均通过懒加载的 `verifyFlashLoopVaultIntent` 逐字节核对本地编码结果，并以 `{ from: pin.owner }` 独立直连钱包节点核验代码指纹与角色；三路实时比价中 `Direct` 标为「只读参考」，路由偏好仅可选自动双路 / ParaSwap V6.2 / Pendle V4；`UnlockReceipt` 区域保留只读追踪与外部解锁指引。
 - **验收与回滚**：实机 Chromium 验收已于 `scripts/dev-apyx.ts --port 4768`（已配置）与 `--port 4769 --unconfigured`（未配置）完成 `1280×800` 与 `390×844` 双视口实测（核验 `#/apyx/flash-loop` 与 `#/apyx/trade` 零 console/pageerror/CSP 报错、零非图表 `[style]`、零 `ApyxFlashLoopVault` 与一键部署残余、Direct 只读参考口径、未固定门禁 → 粘贴示例 `profile.json` 固定 5 元组与「重设本机核对」、卡片 3 `setRouter` 逐字节核对与中性 `Vault · setRouter` Safe JSON、卡片 4 `ownerDeLoop` 带入最新平仓报价、卡片 5 `ownerWithdrawCollateral`、高级抽屉完整 17 项动作与未配置模式 `profile.json` 解析回填，双视口均无横向溢出）；**回滚版本**：**`v0.201.1`**（`3f45dc7b`）。
+
+## DEX 价差：返佣对账凭证面板（`#/varlighter/ready`，#142，R3，回滚版本 v0.202.0）
+
+- 实盘准备页「Entropy 实际成本与返佣核对」下方新增「返佣对账凭证」面板（`web/src/varlighter/VarLighterRebateLedger.tsx`），表单转换、查询串与导出放在无 DOM 的 `web/src/varlighter/varlighter-rebate-form.ts`，由 `web/test/varlighter-rebate-form.test.mjs` 覆盖；样式在 `varlighter.css` 末尾的 `.vl-rebate-*`，只用设计令牌，1100px 以下两来源改单列，650px 以下表单单列。
+- 页面只提交录入原文，金额、换算、差额与状态全部取自后端（[varlighter.md](varlighter.md) 第 14 节）。原面板的「实领 HYPE / 领币时单价」保留为不保存的临时试算。
+- 导出 JSON 是单期详情：原文金额、原始币种、领币价与价格时刻、交易时 HYPE 价、全部修订历史。
+- 写入应答里的视图直接用于页面（同一路径用 `resource.commit`，切到新期次时先显示应答视图、再由新路径的首次读取接上），不再写后额外刷新。写请求发出时锁定账户与代次，应答回来时页面已切到别的账户或代次就只提示、不切换（`rebateWriteOutcome`，有单元测试）。
+- 期次列表每页 60 期，更早的用「更早的结算期」翻页、「回到最新」返回。
+- 稳定选择器：面板根 `section[aria-label="返佣对账凭证"]`；账户切换 `[role=group][aria-label="对账账户"] button`；代次 `select[aria-label="账户代次"]`（多于一个代次时出现）；`input[aria-label="结算期开始"]`、`input[aria-label="结算期结束"]`、`button[aria-label="保存结算期"]`；列表行 `button[aria-label^="查看结算期"]`；来源卡 `section[aria-label="自返"]`、`section[aria-label="推荐返还"]`；`button[aria-label="录入收款"]`；编辑器 `section.vl-rebate-editor` 内 `select[aria-label="来源"]`、`input[aria-label="实收金额"|"币种"|"收款时间"|"凭证引用"|"领币时单价"|"价格时刻"|"价格来源"|"备注"|"更正原因"|"作废原因"]`，提交 `button[aria-label="保存收款"|"保存更正"|"确认作废"]`；记录上的 `button[aria-label="更正"]`、`button[aria-label="作废"]`（在来源卡内定位）；按钮文字「导出本期 JSON」。
+- 浏览器验收场景（由集成阶段执行）：两来源状态独立显示；缺价格或覆盖不完整时显示「不可核对」与原因；更正后修订历史可展开；重复凭证给出 409 文案；切换账户与期次不串数据；1280 与 390 宽度无横向溢出。替身后端用 `node scripts/dev-varlighter.ts --port <端口>`（见第 7 条）：替身预置了主账户两天前的两笔 USDC 成交、覆盖起点 4 天前、游标 1 分钟前，所以「now−3 天 → now−1 小时」的期次是「成交已采全」，期初早于 4 天前的期次是「期初覆盖未知」。

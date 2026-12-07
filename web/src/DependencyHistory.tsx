@@ -1,0 +1,121 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from './api.ts';
+import { More } from './PairHistory.tsx';
+import { StatePanel, TableEmpty } from './StateViews.tsx';
+import { stamp } from './labels.ts';
+import { useLiveResource } from './use-live-resource.ts';
+import {
+  HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyPath, refreshOlder, shownEvents, timelineRows,
+  type DependencyEvent, type DependencyHistoryPage, type HistoryRange, type OlderEvents,
+} from './dependency-history-view.ts';
+import './dependency-history.css';
+
+// The dependency incidents across restarts (docs/observability.md 2.1), on the status page. The workbench has no such
+// view; it is put together from the log page's parts: panel, segmented buttons, data table, "load older".
+// Read only: nothing here recovers, trades or ends an alert.
+
+const REFRESH_MS = 10_000;
+
+function EventRow({ event }: { event: DependencyEvent }) {
+  return <tr data-dep-event={event.id} data-dep-state={event.state}>
+    <td><span className="dep-history-title">{event.title}</span><br /><span className="muted">{event.subject}</span><br /><span className="muted mono">{event.id}</span></td>
+    <td className="num">{stamp(event.detectedAt)}</td>
+    <td><span className="num">{stamp(event.lastEvidenceAt)}</span>{event.observations > 1 ? <span className="muted">（共 {event.observations} 次采样）</span> : null}<br /><span className="log-text">{event.evidence}</span></td>
+    <td>
+      <span className={eventStateClass(event.state)}>{eventStateText(event.state)}</span>
+      {event.recoveredAt ? <><br /><span className="num">恢复于 {stamp(event.recoveredAt)}</span></> : null}
+      {event.relapses ? <><br /><span className="muted">通知交接前又出现 {event.relapses} 次（首次恢复 {stamp(event.firstRecoveredAt)}）</span></> : null}
+      {event.restart ? <><br /><span className="dep-history-unknown">重启边界：{stamp(event.restart.unknownFrom)} 起未采样{event.restart.unknownTo ? `，至 ${stamp(event.restart.unknownTo)} 新进程启动` : ''}（{event.restart.stoppedCleanly ? '正常停止' : '未正常停止'}）</span>
+        {event.restart.healthySeenAt ? <><br /><span className="muted">新进程于 {stamp(event.restart.healthySeenAt)} 首次观察到正常，具体恢复时刻未知</span></> : null}
+        {event.restart.continuedBy ? <><br /><span className="muted">新进程仍观察到故障，接续事件 {event.restart.continuedBy}</span></> : null}</> : null}
+      {event.priorId ? <><br /><span className="muted">接续上一进程未恢复的事件 {event.priorId}（中间停机未知）</span></> : null}
+    </td>
+    <td className="num">{durationText(event.durationMs, event.durationKind)}</td>
+    <td>{event.notices.length ? <ul className="dep-history-notices">{event.notices.map(notice => <li key={`${notice.kind}-${notice.queuedAt}`}>
+      {NOTICE_TEXT[notice.kind]}：入队 {stamp(notice.queuedAt)}，<span className={notice.delivery === 'sent' ? 'ok' : notice.delivery === 'retrying' ? 'err' : 'muted'}>{deliveryText(notice)}</span>{notice.deliveredAt ? ` ${stamp(notice.deliveredAt)}` : ''}
+    </li>)}</ul> : <span className="muted">{event.alerted ? '—' : '未达告警阈值，未发通知'}</span>}</td>
+  </tr>;
+}
+
+export function DependencyHistory({ onExpired }: { onExpired: () => void }) {
+  const [key, setKey] = useState('');
+  const [range, setRange] = useState<HistoryRange>('24h');
+  const path = historyPath({ key, range });
+  const live = useLiveResource<DependencyHistoryPage>(path, { intervalMs: REFRESH_MS, onExpired });
+  const [olderState, setOlder] = useState<OlderEvents | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const refreshing = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setOlder(null); setError(null); setLoading(false);
+    return () => { for (const ref of [pending, refreshing]) { ref.current?.abort(); ref.current = null; } };
+  }, [path]);
+  const page = live.data;
+  const older = olderState?.path === path ? olderState : null;
+  const fetchPage = (before: string, limit: number, signal: AbortSignal) => api<DependencyHistoryPage>(historyPath({ key, range }, before, limit), { signal });
+  // Each new first page fetches the older events again down to the oldest shown, so none drops out between the two
+  // and the open ones keep their state and duration current.
+  useEffect(() => {
+    if (!page || !older || pending.current || refreshing.current || older.asOf === page.now) return;
+    const boundary = older.items.at(-1);
+    if (page.next === null || !boundary) { setOlder(null); return; }
+    const controller = new AbortController(), start = page.next, asOf = page.now, head = page.items;
+    refreshing.current = controller;
+    void refreshOlder((before, limit) => fetchPage(before, limit, controller.signal), start, eventCursor(boundary))
+      .then(result => { if (!controller.signal.aborted) setOlder({ path, start, asOf, head, ...result }); })
+      .catch(() => { /* shown as before; the next first page tries again */ })
+      .finally(() => { if (refreshing.current === controller) refreshing.current = null; });
+  }, [page, older, path]);
+  const { items, next } = useMemo(() => shownEvents(page ?? null, older), [page, older]);
+  const loadMore = async () => {
+    if (!page || !next || pending.current) return;
+    refreshing.current?.abort(); refreshing.current = null;
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true); setError(null);
+    try {
+      const result = await fetchPage(next, HISTORY_LIMIT, controller.signal);
+      if (controller.signal.aborted) return;
+      setOlder(appendOlder(path, page, older, result));
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      if (pending.current === controller) { pending.current = null; setLoading(false); }
+    }
+  };
+  // The unsampled stretches only make sense against the events shown: those older than the oldest one wait for "load older".
+  const oldest = items.at(-1)?.detectedAt ?? page?.from ?? 0;
+  const rows = timelineRows(items, (page?.gaps ?? []).filter(gap => !next || gap.to >= oldest));
+  return <section className="panel" aria-label="依赖故障时间线" data-dep-history>
+    <div className="section-head">
+      <h2>依赖故障时间线</h2>
+      <div className="account-controls" role="group" aria-label="时间范围">
+        {HISTORY_RANGES.map(([value, text]) => <button key={value} type="button" className={`button ${value === range ? 'primary' : 'secondary'}`} data-slot="button" aria-pressed={value === range} data-dep-range={value} onClick={() => setRange(value)}>{text}</button>)}
+      </div>
+    </div>
+    <div className="dep-history-filters">
+      <label htmlFor="dep-history-key">依赖</label>
+      <select id="dep-history-key" value={key} onChange={event => setKey(event.target.value)}>
+        <option value="">全部</option>
+        {(page?.keys ?? []).map(item => <option key={item.key} value={item.key}>{item.title} · {item.subject}</option>)}
+        {key && !(page?.keys ?? []).some(item => item.key === key) ? <option value={key}>{key}</option> : null}
+      </select>
+    </div>
+    <p className="panel-note">依赖巡检看到的每次故障，跨服务重启保留 7 天（最多 5000 条）。检测起点、恢复时刻是本服务实际采样到的时刻；通知的入队与送达另列，通知晚到不代表依赖一直故障。服务停机期间没有采样，标为「未知」，不当作正常。只展示，不会据此恢复、交易或消除告警。</p>
+    {page && !page.available ? <p className="panel-note err">时间线不可用：{page.error ?? '未知原因'}（巡检与告警照常）</p> : null}
+    {page?.writes.failing ? <p className="panel-note err">历史写入失败（自 {stamp(page.writes.since)}）：{page.writes.lastError ?? '未知原因'}；待写 {page.writes.unwritten} 条，巡检与告警照常</p> : null}
+    {live.error && page ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
+    {!page
+      ? live.status === 'error' || live.status === 'offline' ? <StatePanel kind="error" title="读取依赖故障时间线失败" detail={live.error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
+      : rows.length ? <div className="table-wrap"><table className="data dep-history-table">
+        <thead><tr><th>依赖</th><th>检测起点</th><th>最近证据</th><th>状态</th><th>持续时长</th><th>通知（入队 / 投递）</th></tr></thead>
+        <tbody>{rows.map(row => row.kind === 'event' ? <EventRow key={row.event.id} event={row.event} />
+          : <tr key={`gap-${row.gap.from}`} className="dep-history-gap" data-dep-gap>
+            <td colSpan={6}><span className="dep-history-unknown">未知区段：{stamp(row.gap.from)} — {stamp(row.gap.to)}，服务{row.gap.stoppedCleanly ? '正常停止' : '未正常停止'}后到再次启动之间没有采样，依赖状态未知</span></td>
+          </tr>)}</tbody>
+      </table></div> : <TableEmpty>{key ? '该依赖在此时间范围内没有故障记录' : '此时间范围内没有依赖故障记录'}</TableEmpty>}
+    {page?.run ? <p className="status-line">本次启动于 {stamp(page.run.startedAt)}，最近一次采样 {stamp(page.run.lastSeenAt)}</p> : null}
+    <More more={next !== null} loading={loading} error={error} onMore={() => void loadMore()} />
+  </section>;
+}

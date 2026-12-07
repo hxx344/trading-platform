@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, parseSettings, VENUE_SPECS } from '../../src/fundingb
 import {
   FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
   settingsChanged, settingsForm, settingsRequest, signedUsd, stepText, tone, usd, venueDefaults,
+  completenessLabel, knownQuantity, parseHoldings, sourceTime,
 } from '../src/fundingbook/fundingbook-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { FUNDINGBOOK_STALE_MS, fundingBookRetention } from '../src/use-live-resource.ts';
@@ -127,4 +128,19 @@ test('fundingBookRetention：新鲜期、求解中与时钟保护边界', () => 
   assert.equal(fundingBookRetention.fresh(view, T0 + FUNDINGBOOK_STALE_MS), false);
   assert.equal(fundingBookRetention.fresh(view, T0 - 1), false);
   assert.equal(fundingBookRetention.fresh({ ...view, solving: true }, T0 + 1_000), false);
+});
+
+test('真实持仓对照：未知数量与读取成功的 0 区分开，完整性有文字，应答骨架不对时报错', () => {
+  assert.equal(knownQuantity(null), '未知');
+  assert.equal(knownQuantity(undefined), '未知');
+  assert.equal(knownQuantity(0), '0');
+  assert.equal(knownQuantity(-0.3), '−0.3');
+  assert.deepEqual(completenessLabel('failed'), { label: '读取失败', tone: 'bad' });
+  assert.deepEqual(completenessLabel('stale'), { label: '已过期', tone: 'warn' });
+  assert.deepEqual(completenessLabel('partial'), { label: '不完整', tone: 'warn' });
+  assert.equal(completenessLabel('complete').label, '完整');
+  assert.equal(sourceTime(null), '—');
+  assert.throws(() => parseHoldings({ schemaVersion: 1, rows: [] }), /应答格式不对/);
+  const ok = { schemaVersion: 1, real: { accounts: [] }, plan: {}, paper: {}, rows: [], unmatched: [] };
+  assert.equal(parseHoldings(ok), ok);
 });

@@ -1,0 +1,1008 @@
+// Version rules of the rollback compatibility preview (docs/update.md《目标版本回退兼容性只读预览》). Every README
+// 「回退到旧版本」row has one rule here, plus the module-document and docs/reviews constraints the table leaves out; each
+// cites a phrase that occurs verbatim in the cited file (test/rollback-preview.test.ts checks both directions and the
+// phrases). Conditions look only at what the executor can read without writing: key names of config.json and the secrets
+// file, whether files exist in its data directory, the DEX credential file's field names when readable, and the DEX scalp
+// view. Business state that only a module's SQLite or the chain holds stays unknown, with the page or command that settles it.
+import type { RollbackSource, RollbackVerdict } from './rollback-preview-types.ts';
+
+/** Only field names and existence: the preview never holds a credential value. */
+export interface RollbackFacts {
+  /** config.json parsed; null when it could not be read. */
+  config: Record<string, unknown> | null;
+  /** Top-level key names of the secrets file; null when it could not be read. */
+  secretKeys: readonly string[] | null;
+  /** Whether each file in ROLLBACK_DATA_FILES exists in the executor data directory; null when the directory could not be read. */
+  dataFiles: Readonly<Record<string, boolean>> | null;
+  /** The DEX live-keys.json: absent, or which fields its entropy_scalp entry has; null when not readable from here. */
+  liveKeys: 'absent' | { scalp: boolean; scalpMaster: boolean } | null;
+  /** From the DEX scalp view: pairs configured with exit trail and open positions on trail; null when not readable. */
+  scalp: { trailPairs: number; trailPositions: number } | null;
+  /** Whether native-spread pairs are configured; omitted when this process cannot settle it. */
+  nativeConfigured?: boolean | null;
+}
+
+export const ROLLBACK_DATA_FILES = [
+  'aster-wick-credentials.json', 'aster-wick-account.json', 'aster-unwind.sqlite', 'mev-wallet.json', 'read-token.json',
+  'apyx-wallet.json', 'apyx-exec.sqlite', 'apyx-vault-setup.json', 'apyx-flash-loop-wallet.json', 'apyx-flash-loop.sqlite',
+] as const;
+
+export interface RollbackCheck { holds: boolean | null; evidence: string[] }
+export interface RollbackContext { target: string }
+
+export interface RollbackRule {
+  id: string;
+  before: string;
+  title: string;
+  detail: string;
+  /** The verdict when the condition holds (or always, without a condition). */
+  verdict: Exclude<RollbackVerdict, 'unknown'>;
+  steps: string[];
+  /** Added to the steps when the condition cannot be settled read-only. */
+  unknownHint?: string;
+  when?: (facts: RollbackFacts, context: RollbackContext) => RollbackCheck;
+  sources: RollbackSource[];
+}
+
+/**
+ * The newest version whose rollback constraints were reviewed one by one into this table (README rows, module documents
+ * and docs/reviews, see docs/update.md). A current version past it gets an unknown item for the unreviewed range.
+ */
+export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.202.0';
+/** The newest tag in ROLLBACK_KNOWN_RELEASES; independent of the rule review above. */
+export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.202.0';
+/** Rolling back before this goes by docs/plan.md 第 7 节, outside the table. */
+export const ROLLBACK_EARLIEST_TARGET = 'v0.3.0';
+/** Published release tags up to ROLLBACK_KNOWN_RELEASES_THROUGH; a target not in this list is not supported. */
+export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0').split(',');
+
+/**
+ * The first release whose top-level config.json check (exactKeys in src/service/config.ts) accepts each key, from
+ * `git log -S` and `git grep <tag>` on src/service/config.ts and src/service/module-config.ts. Every release rejects a
+ * top-level key it does not know, so a key newer than the target blocks; a key missing here is reported as unknown.
+ */
+export const CONFIG_KEY_SINCE: Readonly<Record<string, string>> = {
+  secretsFile: 'v0.1.0', pairs: 'v0.1.0', port: 'v0.1.0', budget: 'v0.1.0', host: 'v0.4.0', oil: 'v0.8.0', summary: 'v0.10.0',
+  options: 'v0.11.0', monitor: 'v0.12.0', asset: 'v0.12.0', crossex: 'v0.35.0', watch: 'v0.47.0', ondo: 'v0.60.0', news: 'v0.72.0',
+  varLighter: 'v0.80.0', mev: 'v0.84.0', varScreener: 'v0.149.0', disabledModules: 'v0.155.0', asterWick: 'v0.180.0',
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const readme = (row: string): RollbackSource => ({ file: 'README.md', section: `回退到旧版本 · ${row} 行` });
+const src = (file: string, section: string): RollbackSource => ({ file, section });
+const MODULE_ABSENT = (key: string) => `config.json 没有 ${key} 配置块，本条不涉及`;
+
+/** Whether config.json has the key path; null when config.json was not read. */
+function configHas(facts: RollbackFacts, path: readonly string[]): boolean | null {
+  if (!facts.config) return null;
+  let node: unknown = facts.config;
+  for (const key of path) {
+    if (!isRecord(node) || !Object.hasOwn(node, key)) return false;
+    node = node[key];
+  }
+  return true;
+}
+const secretHas = (facts: RollbackFacts, key: string): boolean | null => facts.secretKeys ? facts.secretKeys.includes(key) : null;
+const fileHas = (facts: RollbackFacts, name: string): boolean | null => facts.dataFiles ? facts.dataFiles[name] === true : null;
+
+/** Holds when any of the named config paths or secret keys is present; unknown when some source is unreadable and none was found. */
+function anyKey(facts: RollbackFacts, configPaths: readonly (readonly string[])[], secretKeys: readonly string[] = []): RollbackCheck {
+  const evidence: string[] = [];
+  let unknown = false;
+  for (const path of configPaths) {
+    const has = configHas(facts, path);
+    if (has === null) unknown = true;
+    else if (has) evidence.push(`config.json 含 ${path.join('.')}`);
+  }
+  for (const key of secretKeys) {
+    const has = secretHas(facts, key);
+    if (has === null) unknown = true;
+    else if (has) evidence.push(`密钥文件含 ${key} 项`);
+  }
+  if (evidence.length) return { holds: true, evidence };
+  if (unknown) return { holds: null, evidence: [`读不到${configPaths.length && facts.config === null ? ' config.json' : ''}${secretKeys.length && facts.secretKeys === null ? ' 密钥文件' : ''}，无法确认是否含 ${[...configPaths.map(path => path.join('.')), ...secretKeys].join('、')}`] };
+  return { holds: false, evidence: [`未发现 ${[...configPaths.map(path => path.join('.')), ...secretKeys].join('、')}`] };
+}
+
+/**
+ * Business state kept in a module's own database (unfinished tasks, rules, RFQs): unknown while the module is configured,
+ * not concerned when its config block is absent.
+ */
+function moduleState(key: string, what: string): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const has = configHas(facts, [key]);
+    if (has === null) return { holds: null, evidence: ['读不到 config.json'] };
+    if (!has) return { holds: false, evidence: [MODULE_ABSENT(key)] };
+    return { holds: null, evidence: [`已配置 ${key}；${what}只在模块数据库里，预览不读业务库`] };
+  };
+}
+
+/** Same as moduleState for a nested config block such as monitor.perpetual. */
+function configBlockState(path: readonly string[], what: string): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const has = configHas(facts, path);
+    if (has === null) return { holds: null, evidence: ['读不到 config.json'] };
+    if (!has) return { holds: false, evidence: [`config.json 没有 ${path.join('.')}，本条不涉及`] };
+    return { holds: null, evidence: [`已配置 ${path.join('.')}；${what}只在模块数据库里，预览不读`] };
+  };
+}
+
+/** Module state behind files of the executor data directory: unknown while any exists, not concerned when none does. */
+function filesState(names: readonly string[], what: string): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const found = names.map(name => [name, fileHas(facts, name)] as const);
+    const present = found.filter(([, has]) => has === true).map(([name]) => name);
+    if (present.length) return { holds: null, evidence: [`数据目录有 ${present.join('、')}；${what}只在模块数据库或链上，预览不读`] };
+    if (found.some(([, has]) => has === null)) return { holds: null, evidence: ['读不到执行面数据目录'] };
+    return { holds: false, evidence: [`数据目录没有 ${names.join('、')}，本条不涉及`] };
+  };
+}
+
+const APYX_EXEC_FILES = ['apyx-wallet.json', 'apyx-exec.sqlite', 'apyx-vault-setup.json'] as const;
+const APYX_FLASH_FILES = ['apyx-flash-loop-wallet.json', 'apyx-flash-loop.sqlite'] as const;
+const apyxExecState = filesState(APYX_EXEC_FILES, 'CoW 挂单、apxUSD 持仓与 STRCUSDT 对冲');
+const apyxFlashState = filesState(APYX_FLASH_FILES, 'Morpho 循环贷仓位与 STRCUSDT 空单');
+
+function asterWickState(facts: RollbackFacts): RollbackCheck {
+  const configured = anyKey(facts, [['asterWick']], ['asterWickBinance']);
+  const files = filesState(['aster-wick-credentials.json', 'aster-wick-account.json'], '接针挂单与持仓')(facts);
+  if (configured.holds === true) return { holds: null, evidence: [...configured.evidence, '接针挂单、持仓与在途回执只在 aster-wick.sqlite 和交易所里，预览不读'] };
+  if (configured.holds === false && files.holds === false) return { holds: false, evidence: ['没有 Aster 接针配置或页面凭据文件，本条不涉及'] };
+  return { holds: null, evidence: configured.holds === null ? [...configured.evidence, ...files.evidence] : files.evidence };
+}
+
+const dexEnabled = (facts: RollbackFacts): boolean | null => facts.config ? facts.config.varLighter !== false : null;
+
+function dexBusinessState(what: string): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const enabled = dexEnabled(facts);
+    if (enabled === false) return { holds: false, evidence: ['config.json 写了 "varLighter": false，DEX 价差未启用'] };
+    if (enabled === null) return { holds: null, evidence: ['读不到 config.json，无法确认 DEX 价差是否启用'] };
+    return { holds: null, evidence: [`DEX 价差默认或显式启用；${what}只在 DEX 服务的私有业务库里，预览不读`] };
+  };
+}
+
+function mevBusinessState(facts: RollbackFacts): RollbackCheck {
+  const configured = configHas(facts, ['mev']), wallet = fileHas(facts, 'mev-wallet.json');
+  if (configured === false && wallet === false) return { holds: false, evidence: ['没有 MEV 配置块或页面热钱包文件'] };
+  if (configured === null || wallet === null) return { holds: null, evidence: ['读不到 MEV 配置或数据目录'] };
+  return { holds: null, evidence: ['MEV 已配置；合约部署、白名单、在途交易与任务状态只在 MEV 状态库或链上，预览不读'] };
+}
+
+/** Native-spread rules and tasks live in the executor ledger: unknown unless neither oil accounts nor native pairs exist. */
+function nativeState(what: string): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const oil = configHas(facts, ['oil']);
+    if (oil === false && facts.nativeConfigured === false) return { holds: false, evidence: ['没有原油或原生跨所套利配置'] };
+    if (oil === null || facts.nativeConfigured !== false) return { holds: null, evidence: [`无法只读确认是否存在${what}`] };
+    return { holds: null, evidence: [`已配置原油执行账户；${what}只在执行器业务库里，预览不读`] };
+  };
+}
+
+function readTokenFile(facts: RollbackFacts): RollbackCheck {
+  const has = fileHas(facts, 'read-token.json');
+  if (has === null) return { holds: null, evidence: ['读不到执行面数据目录'] };
+  return has ? { holds: true, evidence: ['数据目录有 read-token.json'] } : { holds: false, evidence: ['数据目录没有 read-token.json'] };
+}
+
+export const ROLLBACK_RULES: readonly RollbackRule[] = [
+  {
+    id: 'apyx-flash-loop-wallet-v5', before: 'v0.202.0', verdict: 'blocking', title: 'Apyx 循环贷通用金库 5 元组钱包',
+    detail: 'v0.202.0 的 apyx-flash-loop-wallet.json 是通用金库 5 元组格式，v0.201.1 不能按它管理循环贷；双引擎的运行意图键旧版忽略',
+    steps: ['在 #/apyx/flash-loop 与 #/apyx/trade 停止双引擎实盘，结清 Morpho 仓位与 STRCUSDT 空单', '停服后私密归档 apyx-flash-loop-wallet.json（保留旧版备份或以空钱包启动旧版）'],
+    when: facts => {
+      const has = fileHas(facts, 'apyx-flash-loop-wallet.json');
+      if (has === null) return { holds: null, evidence: ['读不到执行面数据目录'] };
+      return has ? { holds: true, evidence: ['数据目录有 apyx-flash-loop-wallet.json'] } : { holds: false, evidence: ['数据目录没有 apyx-flash-loop-wallet.json，本条不涉及'] };
+    },
+    sources: [src('docs/apyx.md', '先停止双引擎实盘并归档新 5 元组 `apyx-flash-loop-wallet.json`'), src('docs/reviews/2026-12-07-apyx-auto-resume-and-flash-loop-privacy.md', '启动时 fail-closed 拒启')],
+  },
+  {
+    id: 'variational-auto-rules', before: 'v0.201.1', verdict: 'blocking', title: '含 Variational 的原生自动规则',
+    detail: 'v0.201.0 会重新出现 Variational 成交价逃逸缺陷；回退前须停用含 Variational 的自动规则并核对在途委托',
+    steps: ['在「原生跨所套利 → 自动开平仓」停用含 Variational 腿的规则', '按原任务核对在途 Variational 委托与两腿持仓'],
+    unknownHint: '在「原生跨所套利」页查看自动规则的场所与在途任务',
+    when: nativeState('含 Variational 的原生自动规则'),
+    sources: [src('docs/reviews/2026-12-07-variational-cleared-price.md', '回退前须停用含 Variational 的自动规则并核对在途 Variational 委托')],
+  },
+  {
+    id: 'options-taker-open', before: 'v0.201.0', verdict: 'manual', title: '期权对手价立即成交任务',
+    detail: '旧版本忽略任务文档里的 execution 字段；进行中的任务须先结束',
+    steps: ['在期权页确认没有进行中的任务'],
+    unknownHint: '在期权页「组合执行」查看任务',
+    when: moduleState('options', '进行中的期权任务'),
+    sources: [src('docs/options.md', '回滚前确认没有进行中的任务；旧版本会忽略任务文档里多出的 `execution` 字段')],
+  },
+  {
+    id: 'dex-recorder-retention', before: 'v0.200.0', verdict: 'manual', title: 'DEX 逐笔录制保留天数',
+    detail: '旧版本忽略 retentionDays 按 7 天清理；之前设得更长的，旧版本第一次维护就会删掉 7 天之前的录制数据',
+    steps: ['需要保留 7 天以前的录制数据时，回退前先备份 DEX 服务的录制库，或接受旧版删除'],
+    unknownHint: '在「DEX 价差」录制设置查看保留天数',
+    when: dexBusinessState('录制保留天数'),
+    sources: [src('docs/dexspread.md', '旧版本第一次维护就会删掉 7 天之前的数据')],
+  },
+  {
+    id: 'apyx-generic-vault-wallet', before: 'v0.199.0', verdict: 'blocking', title: 'Apyx 通用无特征金库钱包格式',
+    detail: '新格式 apyx-wallet.json 含 expectedCodeHash 等字段，v0.198.1 的严格白名单会拒绝解析',
+    steps: ['停止 Apyx 实盘并核清在途单与对冲仓位', '停服后私密归档新格式的 apyx-wallet.json，再切回旧版并恢复旧库文件或以空钱包启动'],
+    unknownHint: '在 #/apyx/wallet 查看钱包模式与在途单',
+    when: apyxExecState,
+    sources: [src('docs/apyx.md', '停服务后归档新格式的 `apyx-wallet.json`')],
+  },
+  {
+    id: 'apyx-flash-loop', before: 'v0.198.0', verdict: 'blocking', title: 'Apyx apyUSD 循环贷仓位',
+    detail: 'v0.197.1 没有循环贷模块，回退后 Morpho 仓位与对应 STRCUSDT 空单无人管理',
+    steps: ['在 #/apyx/flash-loop 停机并结清 Morpho apyUSD/USDC 仓位与对应 Binance STRCUSDT 空单'],
+    unknownHint: '在 #/apyx/flash-loop 查看仓位与对冲',
+    when: apyxFlashState,
+    sources: [src('docs/apyx.md', '回滚前在 `#/apyx/flash-loop` 停机并结清 Morpho `apyUSD/USDC` 仓位与对应 Binance `STRCUSDT` 空单')],
+  },
+  {
+    id: 'apyx-vault-strict-config', before: 'v0.197.1', verdict: 'blocking', title: 'Apyx 新版金库与暂存部署',
+    detail: 'v0.197.0 读取金库配置用严格字段白名单且只能管理旧合约',
+    steps: ['用当前版本暂停实盘，等已发部署取得最终结果，核清未结订单和对冲；已部署的新库先撤权、提资和解绑', '停止 trading-platform.service 后私密归档 apyx-wallet.json、apyx-vault-setup.json、apyx-vault-known.json 与 apyx-exec.sqlite（含 -wal、-shm）'],
+    unknownHint: '在 #/apyx/wallet 与 #/apyx/trade 查看暂存部署、在途订单与对冲',
+    when: apyxExecState,
+    sources: [src('docs/apyx.md', '该版读取金库配置时使用严格的字段白名单，并且仅能管理旧合约')],
+  },
+  {
+    id: 'apyx-buy-rollover', before: 'v0.197.0', verdict: 'blocking', title: 'Apyx 买单临期接力提前量',
+    detail: 'v0.196.3 的 refreshLeadSec 下限是 20 秒；接力中的买单由旧版按旧逻辑处理',
+    steps: ['若在页面把 refreshLeadSec 调到 10–19 秒，先改回 20–120 秒并保存', '停止会话，等在途买单结清后再降级'],
+    unknownHint: '在 #/apyx/trade 查看 refreshLeadSec 与在途买单',
+    when: apyxExecState,
+    sources: [src('docs/reviews/2026-12-07-apyx-buy-rollover.md', '降级前须先改回 `20–120s` 并保存'), src('docs/apyx.md', '回滚前须先在页面将其改回 `20–120s` 并保存')],
+  },
+  {
+    id: 'apyx-audit-recovery', before: 'v0.196.2', verdict: 'blocking', title: 'Apyx 成交终态证明与对冲恢复',
+    detail: '旧版不能解释新增的终态证明、孤儿单队列与账户归属，可能按原规则重新处理同一批历史回报',
+    steps: ['停用 Apyx 实盘，按订单 UID 与 Binance 客户端单号核清在途与人工待核订单，结清 apxUSD 与 STRC 敞口', '停服备份 apyx-exec.sqlite（含 WAL）与钱包配置，停服期间把 apyx-wallet.json 安全移出数据目录，回退后保持实盘关闭', '仍有未知单时保持停服并保留较新账本'],
+    unknownHint: '在 #/apyx/trade 与持仓页查看在途、待核订单与对冲',
+    when: apyxExecState,
+    sources: [src('docs/apyx.md', '停服期间将 `apyx-wallet.json` 安全移出数据目录'), src('docs/apyx.md', '按订单 UID 和 Binance 客户端单号核清两腿并结清敞口'), src('docs/reviews/2026-12-06-apyx-vault-audit-integration.md', '回滚前先暂停执行并核对暂存部署、链上授权、CoW 订单和 Binance 在途对冲'), src('docs/reviews/2026-12-06-apyx-transaction-finality.md', '发生故障时先停用新提交，保存并核对在途记录')],
+  },
+  {
+    id: 'aster-wick-ledger', before: 'v0.196.2', verdict: 'blocking', title: 'Aster 接针原单状态与成交核验',
+    detail: '旧版不能安全接管本批尚未核实的委托，可能按旧口径重发替代平仓单',
+    steps: ['停用接针，在原账户核实并结清双所挂单、持仓与在途成交', '备份 aster-wick.sqlite 后再切换版本'],
+    unknownHint: '在「Aster 接针」页与两家交易所核对挂单、持仓和在途回执',
+    when: asterWickState,
+    sources: [src('docs/aster-wick.md', '回退前停用接针，在原账户核实双所挂单、持仓与在途成交'), src('docs/aster-wick.md', '前停用接针，核对并结清双所挂单、仓位和在途回执'), src('docs/reviews/2026-12-06-aster-ledger-audit.md', '前应停止两模块')],
+  },
+  {
+    id: 'aster-unwind-evidence', before: 'v0.196.2', verdict: 'blocking', title: 'ASTER 拆单成交证据',
+    detail: '旧程序可能按旧口径展示缺少价格证据的收益，不能接续本批未核实的原单',
+    steps: ['停止活动的拆单任务并核对原单', '备份 aster-unwind.sqlite'],
+    unknownHint: '在「双边拆单」页查看活动任务与原单',
+    when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
+    sources: [src('docs/aster-unwind.md', '前停止活动任务、核对原单并备份 `aster-unwind.sqlite`')],
+  },
+  {
+    id: 'mev-chain-audit', before: 'v0.196.2', verdict: 'blocking', title: 'MEV 停止回执与在途交易核对',
+    detail: '旧引擎会再次按连续空回执判丢失；旧会话报价与停止回执须先在当前版本核清',
+    steps: ['停止 MEV 实盘，等写锁释放，用当前版本按原哈希和 nonce 核对在途交易与停止回执', '保留 mev.sqlite 与 mev-stop-retries.sqlite', '回退后从观察模式启动，人工重新确认后再开实盘'],
+    unknownHint: '在「MEV 套利」页查看实盘状态与在途交易',
+    when: mevBusinessState,
+    sources: [src('docs/reviews/2026-12-06-chain-audit.md', '前先停止实盘，保留 `mev.sqlite` 和 `mev-stop-retries.sqlite`'), src('docs/reviews/2026-12-06-chain-audit.md', '先停实盘，用原哈希和 nonce 核对仍在途的交易'), src('docs/mev.md', '前停实盘，等写锁释放，按原号核对停止回执'), src('docs/mev.md', '前先停实盘，回退后仍需人工重新确认启动')],
+  },
+  {
+    id: 'options-m50-evidence', before: 'v0.196.2', verdict: 'blocking', title: '期权与 M50 永续对冲的逐笔证据',
+    detail: '旧版本不能按新增的逐笔证据约束结算，可能低报须手动处理的永续持仓',
+    steps: ['暂停新操作并停止跟价，按关联号和交易所订单号逐笔核对所有未决期权与永续订单、确认仓位', '保留 options.sqlite 的订单号、冲突标记与已记账数量', '关闭定时分析并等待在途分析结束'],
+    unknownHint: '在期权页任务列表与 Bybit 账户核对未决委托和仓位',
+    when: moduleState('options', '未决期权与永续任务'),
+    sources: [src('docs/reviews/2026-12-06-options-assets-audit.md', '回滚前必须核实未决永续单'), src('docs/reviews/2026-12-06-m50-hedge-evidence.md', '回滚前暂停新操作，按关联号和交易所订单号逐笔核对所有未决永续'), src('docs/options.md', '前先逐笔核对未决期权与永续订单'), src('docs/options.md', '回退前先关闭定时分析并等待在途分析结束')],
+  },
+  {
+    id: 'read-token-redaction', before: 'v0.196.2', verdict: 'manual', title: '只读令牌的私有引用打码',
+    detail: '旧版本会再次向 portfolio 令牌返回订单与成交原始编号，向 public 令牌返回完整 CrossEx 筛选设置；已发出的应答不能撤回',
+    steps: ['回退前吊销能读账户资料的 portfolio 令牌', '吊销不应读取 CrossEx 设置的 public 令牌'],
+    when: readTokenFile,
+    sources: [src('docs/mcp.md', '回退前应吊销能读相关账户资料的令牌'), src('docs/mcp.md', '前可吊销不应读取 CrossEx 设置的公开行情令牌'), src('docs/reviews/2026-11-19-mcp-readonly.md', '前应吊销相关 `portfolio` 令牌')],
+  },
+  {
+    id: 'oil-submitted-requests', before: 'v0.196.2', verdict: 'manual', title: '已提交的调平与交易请求',
+    detail: '前端回退无需迁移账本，但已发出的编号须在回退或刷新前核对',
+    steps: ['在「待核对交易请求」和任务列表按原编号核清已发送的调平请求与其他已提交操作'],
+    unknownHint: '在海力士页与待核对交易请求列表查看',
+    when: moduleState('oil', '已提交的调平与交易请求'),
+    sources: [src('docs/reviews/2026-12-06-frontend-issue-audit.md', '先核清已发送的调平请求'), src('docs/reviews/2026-12-06-frontend-issue-audit.md', '对已经提交的操作先在待核对交易请求和任务列表核对原编号')],
+  },
+  {
+    id: 'fundingbook-backup', before: 'v0.196.2', verdict: 'manual', title: '资金费模拟盘采集进度',
+    detail: '旧版按旧口径重建采集进度；回退前须保留完整库以便再次升级时重建身份',
+    steps: ['停止资金费采集', '备份完整的 fundingbook.sqlite（含模拟账本、参数与规划历史）后再回退'],
+    sources: [src('docs/fundingbook.md', '停采并备份完整 SQLite 库后切回旧版'), src('docs/reviews/2026-12-06-markets-audit.md', '先停采并保留完整的 `fundingbook.sqlite` 备份')],
+  },
+  {
+    id: 'dex-scalp-paused', before: 'v0.196.2', verdict: 'manual', title: '剥头皮持续拒单暂停',
+    detail: '旧版读取已有暂停标记和未决编号，恢复后重新使用旧版拒单策略',
+    steps: ['回退前核对仍在途的剥头皮订单与已暂停的配对', '回退后恢复运行前核对拒单原因及持仓'],
+    unknownHint: '在「DEX 价差 → 剥头皮」页查看暂停配对与在途订单',
+    when: dexBusinessState('剥头皮暂停配对与在途订单'),
+    sources: [src('docs/dexspread.md', '回退前须核对仍在途的订单与已暂停的配对'), src('docs/reviews/2026-12-06-varlighter-scalp-audit.md', '恢复运行前应核对拒单原因及持仓')],
+  },
+  {
+    id: 'dex-mixed-load-checkpoint', before: 'v0.196.2', verdict: 'manual', title: 'DEX 混合负载检查点与缓存',
+    detail: '旧版恢复同步检查点、价格投影与自适应读取；需要重启 DEX 重建缓存，原数据库、WAL 与未决订单必须保留',
+    steps: ['回退时恢复同步检查点、价格投影与自适应读取，并重启 DEX 重建缓存', '保留原 SQLite 数据库、WAL 和未决订单，不用空库替代'],
+    unknownHint: '核对 DEX 数据目录里的 SQLite、WAL 与未决订单',
+    when: dexBusinessState('数据库、WAL 与未决订单'),
+    sources: [src('docs/reviews/2026-12-06-dex-mixed-load.md', '单独回退时先恢复同步检查点'), src('docs/reviews/2026-12-06-dex-mixed-load.md', '保留原数据库、WAL 和未决订单'), src('docs/dexspread.md', '回滚时恢复原同步检查点并重启 DEX')],
+  },
+  {
+    id: 'installer-pending-revocation', before: 'v0.196.2', verdict: 'manual', title: '安装器未完成的密码吊销与巡检恢复',
+    detail: '未完成的密码吊销与未确认的巡检恢复只能由修复后的安装器收尾',
+    steps: ['若改过页面密码且吊销未完成，先用当前安装器收尾', '巡检回退未确认恢复时保留私有备份'],
+    sources: [src('docs/reviews/2026-12-06-platform-service-audit.md', '未完成的密码吊销须先用修复版安装器收尾')],
+  },
+  {
+    id: 'apyx-cow-vault-v2', before: 'v0.194.0', verdict: 'blocking', title: 'Apyx 执行库 v2 与 ERC-1271 代理金库',
+    detail: 'v0.185.0–v0.193.0 的 ApyxExecStore 只认 v1，会拒绝打开已升到 v2 的 apyx-exec.sqlite；早于 v0.185.0 的版本不打开它（见 v0.185.0 一条）',
+    steps: ['用 invalidateCowOrders / bumpOrderEpoch / emergencyPause 停机作废，等在途 CoW 挂单结清，平清 apxUSD 与 STRCUSDT 持仓，revokeRelayerApprovals 收回授权', '停机后备份归档并移出 apyx-exec.sqlite* 与 apyx-wallet.json，旧版启动后按需重新绑定 EOA 热钱包'],
+    unknownHint: '在 #/apyx/trade 与 #/apyx/wallet 查看在途挂单、持仓与授权',
+    when: (facts, { target }) => {
+      if (compareTags(target, 'v0.185.0') < 0) return { holds: false, evidence: ['目标版本早于 v0.185.0，不打开 apyx-exec.sqlite，见 v0.185.0 一条'] };
+      const db = fileHas(facts, 'apyx-exec.sqlite');
+      if (db === true) return { holds: true, evidence: ['数据目录有 apyx-exec.sqlite（当前版本已升到 v2）'] };
+      return apyxExecState(facts);
+    },
+    sources: [src('docs/reviews/2026-12-06-apyx-cow-vault.md', '回退前须先停机并结清在途 CoW 挂单'), src('docs/apyx.md', '旧版 `v1` `ApyxExecStore` 会拒绝打开已升至 `v2` 的 `apyx-exec.sqlite`'), src('docs/frontend.md', '回退前先停机并由冷钱包/Operator 结清在途 CoW 挂单与 Binance 仓位')],
+  },
+  {
+    id: 'options-ai-custom', before: 'v0.191.0', verdict: 'manual', title: '期权 AI 提案与跨到期日组合',
+    detail: '旧版本不读 options-ai.sqlite；已开出的 ai_custom 持仓旧版仍可手动平仓，但跨期 MTM 采样不完整',
+    steps: ['在「组合执行」确认没有进行中或需人工核对的任务', '跨期持仓建议平仓或等到期后再回退'],
+    unknownHint: '在期权页「组合执行」查看任务与跨期持仓',
+    when: moduleState('options', 'AI 组合任务与跨期持仓'),
+    sources: [src('docs/options.md', '先在「组合执行」确认没有进行中或需人工核对的任务')],
+  },
+  {
+    id: 'apyx-exec-v1', before: 'v0.185.0', verdict: 'blocking', title: 'Apyx CoW 实盘执行',
+    detail: 'v0.184.1 没有 Apyx 实盘执行，忽略 apyx-exec.sqlite 与 apyx-wallet.json；回退后在途 CoW 挂单与 STRCUSDT 对冲无人管理',
+    steps: ['在 #/apyx/trade 点击「急停全撤」，等在途 CoW 挂单过期结清', '平清 apxUSD 与 STRCUSDT 持仓'],
+    unknownHint: '在 #/apyx/trade 查看在途挂单与持仓',
+    when: apyxExecState,
+    sources: [src('docs/apyx.md', '回滚前在 `#/apyx/trade` 点击「急停全撤」并等待在途 CoW 挂单过期结清'), src('docs/reviews/2026-12-06-apyx-exec.md', '回滚前须在 `#/apyx/trade` 点击「一键急停全撤」')],
+  },
+  {
+    id: 'aster-wick-page', before: 'v0.186.0', verdict: 'manual', title: 'Aster 接针页面启用',
+    detail: 'v0.185.1 及更早版本不读数据目录里的 aster-wick-credentials.json 与 aster-wick-account.json，回退后入口隐藏、引擎不再运行',
+    steps: ['在「Aster 接针」页停止策略并结清实盘持仓', '不想让专用私钥留在服务器上，在「参数与风控 → 账户与凭据管理」移除账户凭据'],
+    when: facts => {
+      const files = ['aster-wick-credentials.json', 'aster-wick-account.json'].map(name => [name, fileHas(facts, name)] as const);
+      const present = files.filter(([, has]) => has === true).map(([name]) => `数据目录有 ${name}`);
+      if (present.length) return { holds: true, evidence: present };
+      if (files.some(([, has]) => has === null)) return { holds: null, evidence: ['读不到执行面数据目录'] };
+      return { holds: false, evidence: ['数据目录没有 Aster 接针的页面凭据文件'] };
+    },
+    sources: [readme('v0.186.0'), src('docs/aster-wick.md', '9. 页面直接录入与动态激活（v0.186.0，R3）')],
+  },
+  {
+    id: 'aster-wick-config', before: 'v0.180.0', verdict: 'blocking', title: 'Aster 接针配置块',
+    detail: '旧版本不认识 config.json asterWick / 密钥文件 asterWickBinance，配置检查失败',
+    steps: ['在「Aster 接针」页急停全撤并结清全部实盘持仓', '删去 config.json 的 asterWick 与密钥文件的 asterWickBinance'],
+    when: facts => anyKey(facts, [['asterWick']], ['asterWickBinance']),
+    sources: [readme('v0.180.0'), src('docs/aster-wick.md', '`v0.179.0` 严格校验未知顶层键')],
+  },
+  {
+    id: 'trail-exit', before: 'v0.174.0', verdict: 'blocking', title: '剥头皮 trail 退出模式',
+    detail: 'v0.173.0 拒绝含 trail 的剥头皮配对配置并关停总开关，未识别的 exit 当作 flip 执行',
+    steps: ['平掉全部 trail 持仓', '把配置为 trail 的剥头皮配对切回 reverse / flip / mirror / hold'],
+    unknownHint: '在「DEX 价差 → 剥头皮」页逐个查看配对的退出方式与在途持仓',
+    when: facts => {
+      const enabled = dexEnabled(facts);
+      if (enabled === false) return { holds: false, evidence: ['config.json 写了 "varLighter": false，DEX 价差未启用'] };
+      if (!facts.scalp) return { holds: null, evidence: ['读不到 DEX 价差服务的剥头皮视图，或视图结构与预期不符'] };
+      const { trailPairs, trailPositions } = facts.scalp;
+      const evidence = [`trail 配对 ${trailPairs} 个`, `trail 在途持仓 ${trailPositions} 笔`];
+      return { holds: trailPairs > 0 || trailPositions > 0, evidence };
+    },
+    sources: [src('docs/dexspread.md', '58.3 前端、影响面与回滚'), src('docs/reviews/2026-12-04-dexspread-trail-and-tick-qty.md', '回滚前须先平掉全部 `trail` 实盘持仓')],
+  },
+  {
+    id: 'native-session-recheck', before: 'v0.172.1', verdict: 'manual', title: 'Variational 发送前会话复核',
+    detail: '回退可复用当前配置及账本，已发或发送结果不明的委托仍须按原任务核对',
+    steps: ['按原任务核对已发或发送结果不明的 Variational 委托'],
+    unknownHint: '在「原生跨所套利」任务进度查看结果不明的委托',
+    when: nativeState('结果不明的 Variational 委托'),
+    sources: [src('docs/native-spread.md', '已发或发送结果不明的委托仍须按原任务核对')],
+  },
+  {
+    id: 'trade-request-receipts', before: 'v0.168.0', verdict: 'manual', title: '领域回执与 DEX 受理库的原请求号',
+    detail: '旧版本没有版本化的原编号查询；回退期间已发起的交易只能按原编号和业务记录人工核对',
+    steps: ['先停止新的交易受理', '按原编号、交易所订单和持仓核对未决请求与 DEX 未决命令、在途订单和待核对测速探针', '确认期权定时停发已保存到原主状态，并让当前版本完成会话标记清理', '保留现有账本、请求编号、DEX SQLite 与未决任务，回退后使用对应版本的页面按原编号核对并恢复'],
+    sources: [src('docs/reviews/2026-12-04-architecture-trade-requests.md', '回退固定 `v0.166.2`，先停新受理'), src('docs/trade-requests.md', '老版服务返回 404、代理掉答或无法解析 v1 响应时，原编号仍为未决'), src('docs/dexspread.md', '回滚前按原编号、订单和持仓核对未决请求'), src('docs/reviews/2026-12-04-arch-gaps-dex-commands.md', '回滚前按原号核对未决命令'), src('docs/reviews/2026-12-04-arch-gaps-domains.md', '确认期权定时停发已保存到原主状态'), src('docs/reviews/2026-12-04-arch-gaps-domains.md', '先让当前版本完成该标记的清理'), src('docs/options.md', '回滚到 v0.166.2 前先核对关闭值已落在原主状态'), src('docs/reviews/2026-12-04-arch-gaps-upstream-sync.md', '回退前以原编号、交易所订单和持仓核对未决请求')],
+  },
+  {
+    id: 'var-cooldown-handoff', before: 'v0.168.0', verdict: 'manual', title: 'Var 限流期限的持久交接与两步回退',
+    detail: '旧 executor 只认执行目录的 var-screener-retry-at；交接逻辑只在当前安装器里',
+    steps: ['用当前或更新的安装器执行 sudo bash install.sh --version <目标版本>，不要直接运行旧版本自带的 install.sh', '先回退 market、再回退 executor 时，第二步同样用当前安装器，让它合并执行目录里的交接期限'],
+    sources: [src('docs/var-screener.md', '组件可回退到 `v0.166.2`'), src('docs/reviews/2026-12-04-architecture-public-observers.md', '直接运行 `v0.166.2` 自带的安装器没有交接逻辑'), src('docs/update.md', 'EQN 与 Var 采集迁移后的回退同样用当前或更新的安装器')],
+  },
+  {
+    id: 'native-sustained-rules', before: 'v0.166.0', verdict: 'blocking', title: '原生跨所套利的持续开仓规则',
+    detail: 'v0.165.0 及更早版本不能终结新版持续 30 秒开仓规则，可能一直占用持仓归属',
+    steps: ['在「原生跨所套利 → 自动开平仓」结束全部使用持续开仓的在途规则', '核对交易所两腿数量与本地持仓一致后再回退'],
+    unknownHint: '在「原生跨所套利」页检查自动规则的「持续 30 秒开仓」策略及在途状态',
+    when: nativeState('使用持续策略的原生规则'),
+    sources: [src('docs/reviews/2026-12-03-architecture-strategy.md', '常规回退前在新版停止持续规则'), src('docs/native-spread.md', '常规回退前先停止持续规则，等待在途任务结清')],
+  },
+  {
+    id: 'scalp-subaccount-master', before: 'v0.165.0', verdict: 'blocking', title: '剥头皮凭据的子账户 master 字段',
+    detail: '旧版解析 live-keys.json 遇到不认识的 master 字段会判整份文件无效，所有场所的下单凭据都不可用',
+    steps: ['关闭剥头皮并平掉或结清全部剥头皮持仓', '在「实盘准备 → 下单凭据」移除整项 Entropy 剥头皮凭据（带所属主账户的那一项）；不要只删 master 字段沿用子账户地址'],
+    unknownHint: '在服务器上用 root 查看 DEX 价差服务数据目录里 live-keys.json 的 entropy_scalp 项是否有 master 字段（只看字段名，不要复制或外发文件）',
+    when: facts => {
+      const enabled = dexEnabled(facts);
+      // A disabled DEX still keeps live-keys.json: an old version that re-enables it rejects the whole file.
+      if (enabled === false && facts.liveKeys === null) return { holds: null, evidence: ['config.json 写了 "varLighter": false，但 DEX 价差服务的 live-keys.json 仍可能带 master，旧版重新启用 DEX 时整份凭据失效'] };
+      if (facts.liveKeys === null) return { holds: null, evidence: ['本进程读不到 DEX 价差服务的 live-keys.json'] };
+      if (facts.liveKeys === 'absent') return { holds: false, evidence: ['没有 live-keys.json'] };
+      if (!facts.liveKeys.scalp) return { holds: false, evidence: ['live-keys.json 没有 entropy_scalp 项'] };
+      return facts.liveKeys.scalpMaster
+        ? { holds: true, evidence: ['live-keys.json 的 entropy_scalp 项含 master 字段'] }
+        : { holds: false, evidence: ['live-keys.json 的 entropy_scalp 项没有 master 字段'] };
+    },
+    sources: [src('docs/dexspread.md', '51.3 影响面、失败时的表现与回滚'), src('docs/reviews/2026-12-03-dexspread-scalp-subaccount.md', '回滚到 `v0.164.0` 前须先移除带 `master` 的剥头皮凭据')],
+  },
+  {
+    id: 'dex-scalp-account', before: 'v0.162.0', verdict: 'blocking', title: '独立剥头皮账户 entropy_scalp',
+    detail: '旧版本忽略 entropy_scalp 配置段，活跃的剥头皮持仓回退后无人管理',
+    steps: ['关闭剥头皮开关并平清或结清全部活跃剥头皮持仓'],
+    unknownHint: '在「DEX 价差 → 剥头皮」页查看总开关与持仓',
+    when: dexBusinessState('剥头皮持仓'),
+    sources: [src('docs/dexspread.md', '回滚至 `v0.161.4` 前须先关闭剥头皮开关并平清/结清全部活跃剥头皮持仓')],
+  },
+  {
+    id: 'dex-scalp-live', before: 'v0.157.0', verdict: 'blocking', title: 'Entropy 单边剥头皮实盘',
+    detail: 'v0.156.0 没有剥头皮实盘，在途或卡住的单腿持仓回退后无人管理',
+    steps: ['在 #/varlighter/scalp 关闭剥头皮实盘总开关', '把所有在途或卡住的单腿持仓平仓或人工结清'],
+    unknownHint: '在「DEX 价差 → 剥头皮」页查看持仓',
+    when: dexBusinessState('剥头皮单腿持仓'),
+    sources: [src('docs/dexspread.md', '前必须先在 `#/varlighter/scalp` 关闭剥头皮实盘总开关'), src('docs/reviews/2026-12-03-dexspread-scalp-live.md', '**回滚前必须先关闭剥头皮开关并平清/结清全部活跃单腿持仓**')],
+  },
+  {
+    id: 'disabled-modules', before: 'v0.155.0', verdict: 'blocking', title: '模块开关 disabledModules',
+    detail: '旧版本不认识 disabledModules，配置检查失败',
+    steps: ['在「设置 → 模块开关」把已关闭的模块全部开启（或手工删掉 config.json 的 disabledModules）'],
+    when: facts => anyKey(facts, [['disabledModules']]),
+    sources: [readme('v0.155.0'), src('docs/module-switch.md', '**回退前先在设置页把关闭的模块全部开启**')],
+  },
+  {
+    id: 'native-equity', before: 'v0.153.0', verdict: 'blocking', title: '原生跨所股票/ETF 永续',
+    detail: 'v0.152.1 及更早版本拒绝股票/ETF 永续下单并屏蔽「带入平仓」，遗留锁定资源会让旧版拒绝平仓',
+    steps: ['停止所有股票/ETF 与 variational 自动规则', '在任务进度与各交易所核实并结清在途股票/ETF 单与跨所股票持仓'],
+    unknownHint: '在「原生跨所套利」页查看自动规则与股票/ETF 持仓',
+    when: nativeState('股票/ETF 原生规则与持仓'),
+    sources: [src('docs/native-spread.md', '回退前必须先停止所有股票/ETF 与 `variational` 自动规则'), src('docs/reviews/2026-12-02-native-spread-equities.md', '回退前须停止所有未结束的股票/ETF 自动规则')],
+  },
+  {
+    id: 'native-var-funding-interval', before: 'v0.151.2', verdict: 'blocking', title: 'Variational 4h/8h 资金费周期规则',
+    detail: 'v0.151.1 只认 1 小时周期的 Variational 合约，涉及 4h/8h 周期的规则回退后无法正常管理',
+    steps: ['停止涉及 4h/8h 周期 Variational 规则的自动任务', '核实并结清在途单与双腿持仓'],
+    unknownHint: '在「原生跨所套利」页查看 Variational 规则',
+    when: nativeState('Variational 4h/8h 周期规则'),
+    sources: [src('docs/reviews/2026-12-02-native-spread-var-funding-interval.md', '前须先停止涉及 4h/8h 周期 Variational 规则的自动任务')],
+  },
+  {
+    id: 'native-variational', before: 'v0.151.0', verdict: 'blocking', title: '原生跨所 Variational 场所与动态合约',
+    detail: 'v0.150.0 的 parseNativeTicket 与执行器只接受 Binance、Bybit、OKX；v0.149.1 只接受原 12 币种',
+    steps: ['停止所有自动规则（尤其是含 variational 的规则与 12 币种之外的动态合约规则）', '在任务进度与各交易所核实并结清在途单、两腿持仓及未决敞口'],
+    unknownHint: '在「原生跨所套利」页查看自动规则与持仓',
+    when: nativeState('含 Variational 或动态合约的原生规则'),
+    sources: [src('docs/native-spread.md', '（尤其是含 `variational` 的规则与 12 币种之外的动态合约规则）'), src('docs/reviews/2026-12-02-native-spread-scanner-parity.md', '回退前须停止所有自动规则尤其是新增动态合约规则')],
+  },
+  {
+    id: 'var-screener-flag', before: 'v0.149.0', verdict: 'blocking', title: 'Var 标的筛选开关 varScreener',
+    detail: 'v0.148.0 的顶层键检查不认识 varScreener（包括 "varScreener": false），配置检查失败',
+    steps: ['从 config.json 删掉 varScreener'],
+    when: facts => anyKey(facts, [['varScreener']]),
+    sources: [src('docs/var-screener.md', '`"varScreener"` 字段，须先删除该键')],
+  },
+  {
+    id: 'dex-xyz', before: 'v0.141.0', verdict: 'blocking', title: 'DEX xyz 场所与自适应套利',
+    detail: '旧版 bindingProblem 会把含 xyz 的持仓置为 stuck，旧 settle 可能误结清',
+    steps: ['平清全部 xyz 实盘持仓', '结清所有 opening / closing / stuck 切片'],
+    unknownHint: '在「DEX 价差 → 实盘准备」查看 xyz 持仓与切片',
+    when: dexBusinessState('xyz 持仓与未决切片'),
+    sources: [src('docs/dexspread.md', '回滚前必须先平清全部 `xyz` 实盘持仓并结清所有未决切片')],
+  },
+  {
+    id: 'dex-order-ledger', before: 'v0.135.0', verdict: 'blocking', title: 'DEX 实盘与测速的逐笔未决订单账本',
+    detail: '旧版本没有逐笔订单意图、账户归属和已核对自编号高水位，可能漏掉结果未知或意外成交的委托',
+    steps: ['关闭 DEX 实盘和下单测速', '逐笔核对并处理所有未决订单与持仓，在页面结清待核对测速单', '确认两腿交易所数量与本地记录一致后再回退'],
+    unknownHint: '在「DEX 价差 → 实盘准备 / 下单测速」查看未决订单、待核对测速单与持仓',
+    when: dexBusinessState('未决订单与自编号高水位'),
+    sources: [src('docs/dexspread.md', '退回 v0.134.0 前先关闭实盘和测速')],
+  },
+  {
+    id: 'aster-auto-transfer', before: 'v0.134.1', verdict: 'manual', title: 'ASTER 自动划转签名队列',
+    detail: '划转按评估开始时的账户与开关规划；回退前须让在途开关操作结束、签名队列排空',
+    steps: ['停用自动划转', '等待在途开关操作结束、签名队列排空'],
+    unknownHint: '在「设置」与配对页查看自动划转开关与在途操作',
+    when: facts => {
+      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+      const pairs = facts.config.pairs;
+      if (!Array.isArray(pairs) || pairs.length === 0) return { holds: false, evidence: ['config.json 没有 ASTER 配对'] };
+      return { holds: null, evidence: [`config.json 有 ${pairs.length} 个配对；自动划转开关与签名队列只在执行库里，预览不读`] };
+    },
+    sources: [src('docs/executor.md', '回退到 v0.134.0 前先停用自动划转')],
+  },
+  {
+    id: 'options-schedule-stop', before: 'v0.134.1', verdict: 'manual', title: '期权定时开仓与询价',
+    detail: '回退前须关闭定时开仓，等执行中的任务与询价核清',
+    steps: ['关闭定时开仓', '等待执行中的期权任务与询价核清'],
+    unknownHint: '在期权页查看定时开仓开关、任务与询价',
+    when: moduleState('options', '执行中的期权任务与询价'),
+    sources: [src('docs/options.md', '回退到 v0.134.0 前先关闭定时开仓，等待执行中的任务与询价核清')],
+  },
+  {
+    id: 'dex-live-exec-stop', before: 'v0.133.0', verdict: 'compatible', title: 'DEX 止损持续确认参数',
+    detail: '不用迁移配置；旧版本不读 liveExecStop，止损恢复为一笔触线立即平仓',
+    steps: [],
+    sources: [src('docs/dexspread.md', '31.4 影响面与回滚')],
+  },
+  {
+    id: 'aster-unwind-hidden', before: 'v0.132.0', verdict: 'blocking', title: 'ASTER 拆单 HIDDEN 隐藏单',
+    detail: '旧版本不认识 HIDDEN 任务载荷；活动拆单和 unw-* 挂单不会按新版逻辑继续管理',
+    steps: ['在「双边拆单」页暂停并结束运行中的任务，尤其是 HIDDEN 任务', '在交易所确认已无任何 unw-* 挂单'],
+    unknownHint: '在「双边拆单」页和 ASTER 交易所核对活动任务及 unw-* 挂单',
+    when: filesState(['aster-unwind.sqlite'], '活动拆单任务'),
+    sources: [src('docs/aster-unwind.md', '1. 范围与回滚')],
+  },
+  {
+    id: 'dex-mev-persistence', before: 'v0.127.1', verdict: 'manual', title: 'DEX 终态写入与待保存结算',
+    detail: '旧版本沿用原表和设置键，但「等待保存结算」的记录须先在新版完成；MEV 回退后恢复旧目录筛选',
+    steps: ['关闭 DEX 新开仓', '等所有「等待保存结算」的记录完成，并核对人工处理项'],
+    unknownHint: '在「DEX 价差 → 实盘准备」查看待保存结算与人工处理项',
+    when: dexBusinessState('待保存结算与人工处理项'),
+    sources: [src('docs/reviews/2026-11-30-dex-mev-issues.md', 'DEX 回退前关闭新开仓，等待收尾的记录完成'), src('docs/dexspread.md', '回退到 v0.127.0 前关闭新开仓')],
+  },
+  {
+    id: 'dex-order-bench', before: 'v0.122.0', verdict: 'manual', title: 'DEX 下单测速任务',
+    detail: '旧版本忽略 orderBenchRuntime 与 orderBenchHistory，不会继续或停止新版测速任务',
+    steps: ['等待或手动停止正在进行的测速', '若有意外成交或结果未知的探针，先在原账户核对订单与持仓并处理'],
+    unknownHint: '在「DEX 价差 → 下单测速」检查运行中与待核对的任务',
+    when: dexBusinessState('测速任务与待核对记录'),
+    sources: [src('docs/dexspread.md', '26.3 失败路径、安全护栏与回滚'), src('docs/dexspread.md', '回滚前先等待或手动停止正在进行的测速任务')],
+  },
+  {
+    id: 'dex-first-leg', before: 'v0.118.0', verdict: 'blocking', title: 'DEX 先发 B 腿的开仓中持仓',
+    detail: '旧版本不认 first 与 hedge 字段，可能把第一腿已成交的 B 腿当作未成交，或漏掉应回补的数量',
+    steps: ['关闭 DEX 实盘总开关', '等实盘页没有「开仓中」持仓，并人工核对所有先发 B 腿记录的两腿数量'],
+    unknownHint: '在「DEX 价差 → 实盘准备」查看先发腿设置与「开仓中」持仓',
+    when: dexBusinessState('先发腿记录与开仓中持仓'),
+    sources: [src('docs/dexspread.md', '23.3 影响面、失败与回滚')],
+  },
+  {
+    id: 'mev-factory-fee', before: 'v0.116.0', verdict: 'blocking', title: 'MEV factoryFee 合约与 24 个以上的代币白名单',
+    detail: '旧版核不通过新版部署的合约；旧版白名单最多 24 个，超出会按地址截断，可能截掉 USDC',
+    steps: ['在「MEV 套利」页停止实盘', '若已按新版部署合约，按文档重新部署或保留与旧版匹配的合约', '把代币白名单减到 24 个以内并确认 USDC 保留'],
+    unknownHint: '在「MEV 套利」页核对合约部署版本和代币白名单数量',
+    when: mevBusinessState,
+    sources: [src('docs/mev.md', '1.10 更多池子与代币（v0.116.0，R3）'), src('docs/mev.md', '回滚前先在页面把白名单减到 24 个以内')],
+  },
+  {
+    id: 'dex-live-paper-id', before: 'v0.112.0', verdict: 'blocking', title: 'DEX 独立实盘持仓的 paperId',
+    detail: '旧版本会把找不到模拟持仓对应关系的新版实盘仓按 paper_gone 立即平掉',
+    steps: ['在页面关闭 DEX 实盘', '平掉全部实盘持仓并确认两腿交易所数量一致后再回退'],
+    unknownHint: '在「DEX 价差 → 实盘准备」核对全部实盘持仓；预览不读取私有持仓库',
+    when: dexBusinessState('实盘持仓与 paperId'),
+    sources: [src('docs/dexspread.md', '**回滚到 v0.111.2 之前先在页面关闭实盘并平掉实盘持仓**')],
+  },
+  {
+    id: 'dex-live', before: 'v0.102.0', verdict: 'blocking', title: 'DEX 价差实盘',
+    detail: '旧版本不认识 live_positions 与 live-keys.json，回退后已有的实盘持仓无人管理',
+    steps: ['在页面关闭实盘并把实盘持仓平掉', '不想让凭据留在服务器上，回退前在页面移除'],
+    unknownHint: '在「DEX 价差 → 实盘准备」查看实盘持仓',
+    when: dexBusinessState('实盘持仓'),
+    sources: [src('docs/dexspread.md', '**回滚到 v0.101.0 之前，先在页面关闭实盘并把实盘持仓平掉**'), src('docs/reviews/2026-11-27-dexspread-live-direct.md', '回滚前先在页面关闭实盘并平掉实盘持仓')],
+  },
+  {
+    id: 'chain-arb-alerts', before: 'v0.101.2', verdict: 'manual', title: '链上折价套利后台提醒',
+    detail: '旧版本按旧估算推送机会提醒；回退前须关闭后台提醒或扫描',
+    steps: ['在扫描设置中关闭后台提醒（及后台扫描）'],
+    unknownHint: '在「链上折价套利」扫描设置查看后台提醒',
+    when: configBlockState(['monitor', 'perpetual'], '后台提醒与扫描设置'),
+    sources: [src('docs/chain-arb.md', '回退到 v0.101.1 前先关闭后台提醒'), src('docs/chain-arb.md', '回退前关闭后台提醒'), src('docs/frontend.md', '回退到 v0.101.1 前须关闭后台提醒')],
+  },
+  {
+    id: 'chain-arb-okx', before: 'v0.100.0', verdict: 'manual', title: '链上折价套利的 OKX 扫描',
+    detail: 'v0.99.0 不认识 OKX 及其独立费率',
+    steps: ['在扫描设置取消 OKX 的独立费率，再取消勾选 OKX 并保存'],
+    unknownHint: '在「链上折价套利」扫描设置查看是否选中 OKX',
+    when: configBlockState(['monitor', 'perpetual'], 'OKX 扫描设置'),
+    sources: [src('docs/chain-arb.md', '回退到 v0.99.0 前在扫描设置取消 OKX 及其独立费率'), src('docs/reviews/2026-11-27-chain-arb-okx.md', '回滚前先在费率设置中取消 OKX 独立费率')],
+  },
+  {
+    id: 'options-m50', before: 'v0.99.0', verdict: 'blocking', title: 'M50 期权策略 trend_m50',
+    detail: 'v0.98.0 及更早版本不认识 strategyMode=trend_m50，会拒绝启动；未退役的 M50 跟踪腿在旧版本仍可平仓',
+    steps: ['先平掉 M50 持仓（或等到期退役）', '把 config.json 的 options.strategyMode 改回 iron_condor 或 short_strangle'],
+    unknownHint: '在期权页查看是否还有未退役的 M50 持仓',
+    when: facts => {
+      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+      const options = facts.config.options;
+      if (options === undefined) return { holds: false, evidence: ['config.json 没有 options 配置块'] };
+      if (!isRecord(options)) return { holds: null, evidence: ['options 配置结构无法识别'] };
+      if (options.strategyMode === 'trend_m50') return { holds: true, evidence: ['config.json 的 options.strategyMode 是 trend_m50'] };
+      return { holds: null, evidence: ['config.json 未选择 trend_m50；之前开出的 M50 持仓只在期权库里，预览不读'] };
+    },
+    sources: [src('docs/options.md', '回滚到 v0.98.0：先平掉 M50 持仓（或等到期退役）')],
+  },
+  {
+    id: 'dex-auto-config', before: 'v0.93.0', verdict: 'manual', title: 'DEX 配对自动配置',
+    detail: '旧版本不读 settings.auto；回退后这些配对仍启用，但按保存参数或默认值继续运行，不再使用自动推荐值',
+    steps: ['不想按旧参数继续运行的配对，回退前在总览取消勾选', '需要保留的配对，抄下当前自动生效参数，回退后人工核对'],
+    unknownHint: '在「DEX 价差」总览和详情页核对哪些配对启用了自动配置',
+    when: dexBusinessState('配对自动配置与启用状态'),
+    sources: [src('docs/varlighter.md', '从 v0.93.0 回到 v0.92.1'), src('docs/reviews/2026-11-26-dexspread-auto-config.md', '不想这样就在回退前取消勾选')],
+  },
+  {
+    id: 'dex-installer', before: 'v0.90.0', verdict: 'manual', title: 'DEX 价差独立服务',
+    detail: '新安装器停用 DEX 价差服务并把 varlighter.sqlite 复制回执行面；旧安装器回退时 DEX 服务继续运行',
+    steps: ['用 v0.90.0 或更新的安装器指定旧版，不要直接运行旧版本自带的 install.sh'],
+    sources: [readme('v0.90.0'), src('docs/dexspread.md', '11.6 首次升级、重入与回滚')],
+  },
+  {
+    id: 'dex-two-leg-migration', before: 'v0.88.0', verdict: 'manual', title: 'DEX 两腿库迁移与旧表快照',
+    detail: '旧版本只读旧表与旧参数键，只能看到升级时快照；升级后的样本、成交、配对和参数改动看不到，回退期间的旧表改动也不会再次迁回',
+    steps: ['接受升级后模拟盘记录与参数改动在旧版不可见', '需要旧版继续使用的配对，回退后人工核对并重建；建议清空旧模拟盘重新开始', '不要依赖回退期间的模拟持仓、成交或参数改动再次升级后自动带回'],
+    when: facts => {
+      const enabled = dexEnabled(facts);
+      if (enabled === false) return { holds: false, evidence: ['config.json 写了 "varLighter": false，DEX 价差未启用'] };
+      if (enabled === null) return { holds: null, evidence: ['读不到 config.json，无法确认 DEX 价差是否启用'] };
+      return { holds: true, evidence: ['DEX 价差默认或显式启用，跨过两腿库迁移边界'] };
+    },
+    sources: [src('docs/dexspread.md', '3.3 回滚'), src('docs/dexspread.md', '10.3 存储与迁移'), src('docs/varlighter.md', '从 v0.88.0 回到 v0.87.0')],
+  },
+  {
+    id: 'mev-page', before: 'v0.86.0', verdict: 'manual', title: 'MEV 页面启用的热钱包',
+    detail: 'v0.85.0 不读数据目录里的 mev-wallet.json，回退后「MEV 套利」页消失、引擎不再运行',
+    steps: ['在「MEV 套利」页停止实盘', '不想让热钱包私钥留在服务器上，在「设置」页签移除热钱包'],
+    when: facts => {
+      const has = fileHas(facts, 'mev-wallet.json');
+      if (has === null) return { holds: null, evidence: ['读不到执行面数据目录'] };
+      return has ? { holds: true, evidence: ['数据目录有 mev-wallet.json'] } : { holds: false, evidence: ['数据目录没有 mev-wallet.json'] };
+    },
+    sources: [readme('v0.86.0'), src('docs/mev.md', '1.9 页面启用（v0.86.0，R3）')],
+  },
+  {
+    id: 'read-token-v2', before: 'v0.85.0', verdict: 'manual', title: '只读令牌文件 v2 格式',
+    detail: 'v0.84.0 与之前只认 version 1 的 read-token.json，读到 v2 拒绝全部令牌（不会放宽权限）',
+    steps: ['回退后在令牌面板重新生成令牌；想保留原令牌，回退前从备份恢复 v1 文件'],
+    when: readTokenFile,
+    sources: [src('docs/mcp.md', '**回退**：回退到 v0.84.0。')],
+  },
+  {
+    id: 'mev-config', before: 'v0.84.0', verdict: 'blocking', title: 'MEV 配置',
+    detail: '旧版本不认识 config.json 与密钥文件里的 mev，配置检查失败',
+    steps: ['在「MEV 套利」页停止实盘', '在当前版本下执行 sudo bash install.sh --unset-mev'],
+    when: facts => anyKey(facts, [['mev']], ['mev']),
+    sources: [readme('v0.84.0'), src('docs/mev.md', '1.5 失败时会怎样与怎么回滚')],
+  },
+  {
+    id: 'oil-unsent-asset-quote', before: 'v0.82.1', verdict: 'manual', title: '原油规则待交接通知与资产行 quote 字段',
+    detail: '旧版本忽略可选字段；下一次写规则状态时会丢掉 unsent，已解除阻塞但未交出的通知不再补发，资产行的 quote 也不参与旧版计算',
+    steps: ['回退前让原油规则通知队列全部交接完成', '需要保留通知证据的，先人工记录待交接项；资产报价口径在回退后人工核对'],
+    unknownHint: '在原油页检查规则阻塞通知，在资产页检查报价状态；预览不读业务库',
+    when: facts => {
+      const configured = anyKey(facts, [['oil'], ['asset']]);
+      if (configured.holds === false) return configured;
+      return { holds: null, evidence: configured.evidence.concat('unsent 与资产状态在业务库里，无法只读证明是否为空') };
+    },
+    sources: [src('docs/reviews/2026-11-24-open-defects.md', '原油规则状态 JSON 多一个可选的 `unsent`'), src('docs/oil.md', '7.3 实盘模式（O2b）')],
+  },
+  {
+    id: 'var-token-quote-columns', before: 'v0.82.0', verdict: 'compatible', title: 'Var token 询价新增三列',
+    detail: '不用清理文件；samples 多出的三列可空，旧版按列名读写，token 文件未被本模块修改',
+    steps: [],
+    sources: [src('docs/varlighter.md', '从 v0.82.0 回到 v0.81.0')],
+  },
+  {
+    id: 'var-global-extra', before: 'v0.81.0', verdict: 'compatible', title: 'Var/Lighter globalExtra 与两个可空列',
+    detail: '不用迁移库；旧版按列名读写并忽略 globalExtra，但旧版下次保存参数会丢掉 globalExtra，再升级时新增参数回默认值',
+    steps: [],
+    sources: [src('docs/varlighter.md', '从 v0.81.0 回到 v0.80.x')],
+  },
+  {
+    id: 'monitor-ant-binance-symbol', before: 'v0.80.3', verdict: 'manual', title: 'Anthropic 的 Binance 腿改读 ANTUSDT',
+    detail: '旧版继续读已下线的 ANTHROPICUSDT，也无法解释新版保存的每股历史；跨越此边界回退需旧版升级前的行情库备份才能按当时口径查看',
+    steps: ['只需继续观察时，知悉旧版 Binance 腿报价与历史口径不正确', '需要按旧口径查看历史时，先准备该旧版升级前的行情库备份，不要拿新版库直接回退'],
+    when: facts => {
+      const configured = configHas(facts, ['monitor', 'anthropic']);
+      if (configured === null) return { holds: null, evidence: ['读不到 config.json，无法确认是否配置 Anthropic 监控'] };
+      return configured
+        ? { holds: true, evidence: ['config.json 配置了 monitor.anthropic'] }
+        : { holds: false, evidence: ['config.json 没有 monitor.anthropic'] };
+    },
+    sources: [src('docs/monitor.md', 'Binance 腿改读 ANTUSDT（v0.80.3）')],
+  },
+  {
+    id: 'var-lighter-module', before: 'v0.80.0', verdict: 'blocking', title: 'Var/Lighter 模块与 varLighter 开关',
+    detail: '回退后 Var/Lighter 页面与接口消失、varlighter.sqlite 原样保留；但 v0.79.1 的顶层键检查不认识 varLighter（包括 "varLighter": false），写了这个键时配置检查失败',
+    steps: ['从 config.json 删掉 varLighter'],
+    when: facts => anyKey(facts, [['varLighter']]),
+    sources: [src('docs/varlighter.md', '回到 v0.79.1：页面与接口消失')],
+  },
+  {
+    id: 'sessions-format', before: 'v0.75.0', verdict: 'manual', title: '页面会话格式',
+    detail: '旧版认不出新会话文件时换新，只是需要重新登录；读索引留着不影响旧版，不是数据迁移',
+    steps: ['回退后重新登录页面'],
+    sources: [src('docs/observability.md', '回滚版本 v0.74.0：读索引在迁移之外建立')],
+  },
+  {
+    id: 'goldoil-config', before: 'v0.74.0', verdict: 'blocking', title: '显式 monitor.goldoil',
+    detail: '旧版本不认识 monitor.goldoil，配置检查失败；只由 oil 隐含启用的金油比不写这个键',
+    steps: ['从 config.json 删掉 monitor.goldoil（只配了金油比时删去整个 monitor）'],
+    when: facts => anyKey(facts, [['monitor', 'goldoil']]),
+    sources: [readme('v0.74.0'), src('docs/monitor.md', '回退前须先从 `config.json` 删去 `monitor.goldoil`')],
+  },
+  {
+    id: 'goldoil-jobs', before: 'v0.74.0', verdict: 'blocking', title: '未结束的金油任务',
+    detail: '旧版本不认识 XAUUSDT 与金油任务，无法推进、核对或释放',
+    steps: ['在「金油」页确认没有未结束或待人工处理的金油任务'],
+    unknownHint: '在「金油」页查看任务列表',
+    when: moduleState('oil', '金油任务'),
+    sources: [readme('v0.74.0'), src('docs/goldoil.md', '回退前须在页面确认没有未结束的金油任务')],
+  },
+  {
+    id: 'news-config', before: 'v0.72.0', verdict: 'blocking', title: 'EQN 快讯配置',
+    detail: '旧版本不认识 news，配置检查失败',
+    steps: ['从 config.json 删掉 news'],
+    when: facts => anyKey(facts, [['news']]),
+    sources: [readme('v0.72.0'), src('docs/news.md', '6 回滚')],
+  },
+  {
+    id: 'read-token-auth', before: 'v0.69.0', verdict: 'manual', title: '只读接口令牌',
+    detail: '旧版本不认 Authorization 头，令牌请求一律 401；read-token.json 留着无影响',
+    steps: ['告知令牌使用方（MCP 等）回退期间令牌不可用'],
+    when: readTokenFile,
+    sources: [src('docs/mcp.md', '回退到 v0.68.1：旧版本不认 `Authorization` 头')],
+  },
+  {
+    id: 'market-installer', before: 'v0.67.0', verdict: 'manual', title: '独立行情服务',
+    detail: '回到双进程版本会停用行情单元，由旧执行进程接回采集',
+    steps: ['用支持独立行情服务的安装器指定旧版'],
+    sources: [readme('v0.67.0'), src('docs/update.md', '公开行情独立更新（R3）')],
+  },
+  {
+    id: 'oil-hedge-chase', before: 'v0.65.0', verdict: 'blocking', title: '对冲腿本地追价任务',
+    detail: 'v0.64.1 的对冲腿只能市价，不能接管未结束的对冲腿本地追价任务',
+    steps: ['在原油页、海力士页确认没有未结束的对冲腿本地追价任务'],
+    unknownHint: '在原油页、海力士页查看任务',
+    when: moduleState('oil', '对冲腿本地追价任务'),
+    sources: [src('docs/reviews/2026-11-18-o8-hedge-chase.md', '回退前确认没有未结束的对冲腿本地追价任务')],
+  },
+  {
+    id: 'four-leg-quantity', before: 'v0.64.1', verdict: 'blocking', title: '四腿数量核对与海力士调平归属',
+    detail: '旧版本缺少异常数量任务的原单撤销，也不阻止在规则持仓账户上手动调平',
+    steps: ['结束或核对在途的四腿与调平任务，在交易所核对数量异常任务的原始委托、成交与持仓', '回退后在规则持有期间避免手动调平'],
+    unknownHint: '在原油页、海力士页查看在途任务',
+    when: moduleState('oil', '在途四腿与调平任务'),
+    sources: [src('docs/reviews/2026-11-18-hynix-four-leg.md', '回退前结束或核对本次涉及的在途任务'), src('docs/oil.md', '前，先在交易所核对数量异常任务的原始委托'), src('docs/hynix.md', '前先处理在途任务，回退后避免在仍有规则持仓的账户上调平')],
+  },
+  {
+    id: 'control-installer', before: 'v0.64.0', verdict: 'manual', title: '控制面与执行面拆分',
+    detail: '安装器停止控制面、释放页面端口并恢复单进程',
+    steps: ['用 v0.64.0 或更新的安装器指定旧版本'],
+    sources: [readme('v0.64.0'), src('docs/update.md', 'v0.64.0 控制面和执行面独立更新（R3）')],
+  },
+  {
+    id: 'ondo-session', before: 'v0.63.0', verdict: 'manual', title: 'Ondo 实盘挂单会话',
+    detail: '回退可恢复原页面，但运行中的挂单会话须先停止',
+    steps: ['按 Ondo 文档在页面停止会话并确认撤单完成'],
+    unknownHint: '在 Ondo 页查看会话状态',
+    when: moduleState('ondo', '挂单会话'),
+    sources: [src('docs/frontend.md', '回退前按 [ondo.md](ondo.md) 的要求停止会话')],
+  },
+  { id: 'ondo-ws', before: 'v0.61.0', verdict: 'compatible', title: 'Ondo 盘口改回 REST', detail: '不用改配置；平均值与波动重新累积', steps: [], sources: [readme('v0.61.0'), src('docs/ondo.md', '5 奖励市场采集')] },
+  {
+    id: 'ondo-config', before: 'v0.60.0', verdict: 'blocking', title: 'Ondo 配置',
+    detail: '旧版本不认识 ondo，配置检查失败、整个服务不启动',
+    steps: ['在页面停止实盘挂单并确认撤单完成', '从 config.json 与密钥文件删掉 ondo'],
+    when: facts => anyKey(facts, [['ondo']], ['ondo']),
+    sources: [readme('v0.60.0'), src('docs/ondo.md', '9 回退')],
+  },
+  { id: 'oil-ws', before: 'v0.59.0', verdict: 'compatible', title: '原油、海力士盘口改回交易所读取', detail: '不用改配置', steps: [], sources: [readme('v0.59.0'), src('docs/oil.md', '12.4 回滚')] },
+  {
+    id: 'four-leg', before: 'v0.58.0', verdict: 'blocking', title: '四腿任务',
+    detail: '旧版本把一组四腿当作两个独立的同所两腿任务，不再联动停止',
+    steps: ['把四腿任务都处理到结束（待人工处理的先人工确认）'],
+    unknownHint: '在原油页查看四腿任务',
+    when: moduleState('oil', '四腿任务'),
+    sources: [readme('v0.58.0'), src('docs/oil.md', '11.5 回滚')],
+  },
+  { id: 'related-trades', before: 'v0.57.0', verdict: 'compatible', title: '关联交易位置', detail: '不用改配置', steps: [], sources: [readme('v0.57.0'), src('docs/monitor.md', '**详情页右侧栏**（v0.57.0）')] },
+  {
+    id: 'okx', before: 'v0.56.0', verdict: 'blocking', title: 'OKX 账户',
+    detail: '旧版本见到 okx（配置或密钥文件）启动失败；没平的 OKX 持仓旧版本不再管理',
+    steps: ['在原油页、海力士页把 OKX 腿的任务处理到结束并停用 OKX 规则', '平掉 OKX 上的持仓', '从 config.json 的 oil.accounts 和密钥文件删掉 okx 项'],
+    when: facts => {
+      const secret = secretHas(facts, 'okx');
+      const accounts = facts.config && isRecord(facts.config.oil) ? facts.config.oil.accounts : undefined;
+      const inConfig = facts.config === null ? null : Array.isArray(accounts) ? accounts.some(item => isRecord(item) && item.venue === 'okx') : false;
+      const evidence = [...(inConfig ? ['config.json 的 oil.accounts 含 okx 账户'] : []), ...(secret ? ['密钥文件含 okx 项'] : [])];
+      if (evidence.length) return { holds: true, evidence };
+      if (inConfig === null || secret === null) return { holds: null, evidence: ['读不到 config.json 或密钥文件'] };
+      return { holds: false, evidence: ['未发现 okx 账户或密钥'] };
+    },
+    sources: [readme('v0.56.0'), src('docs/oil.md', '10.5 回滚')],
+  },
+  { id: 'asset-import', before: 'v0.55.0', verdict: 'compatible', title: '资产页导入原表数据', detail: '不用改配置；asset-backups/ 旧版本不读', steps: [], sources: [readme('v0.55.0'), src('docs/asset.md', 'A-6：原表导入（A08）')] },
+  { id: 'fill-cache', before: 'v0.54.0', verdict: 'compatible', title: '持仓页与成交缓存', detail: '不用改配置；fill_cache 只是缓存', steps: [], sources: [readme('v0.54.0'), src('docs/asset.md', 'A-5：持仓与成交（A04、A05）')] },
+  {
+    id: 'hynix-rules', before: 'v0.53.0', verdict: 'blocking', title: '海力士规则与分批原油规则',
+    detail: '旧版本读不了海力士规则与分批规则（不判断、不下单）',
+    steps: ['停用全部海力士规则与分批的原油规则，并处理掉它们的持仓与未结束任务'],
+    unknownHint: '在原油页、海力士页的自动规则区查看',
+    when: moduleState('oil', '海力士规则与分批规则'),
+    sources: [readme('v0.53.0'), src('docs/hynix.md', '8.3 存储与旧版本')],
+  },
+  { id: 'update-probe', before: 'v0.52.1', verdict: 'compatible', title: '每分钟发现新版本', detail: '不用改配置；旧版本每 30 分钟检查一次', steps: [], sources: [readme('v0.52.1'), src('docs/update.md', '3. 每分钟发现新版本（v0.52.1，R2）')] },
+  {
+    id: 'hynix-rebalance', before: 'v0.52.0', verdict: 'blocking', title: '海力士调平任务',
+    detail: '有未结束或待人工处理的调平任务时旧版本启动失败，整个服务不运行',
+    steps: ['在「海力士」页确认没有未结束或待人工处理的调平任务；做过调平任务的建议升到修复版本而不是回退'],
+    unknownHint: '在「海力士」页查看调平任务',
+    when: moduleState('oil', '调平任务'),
+    sources: [readme('v0.52.0'), src('docs/hynix.md', '7.5 影响面、失败与回滚')],
+  },
+  { id: 'online-update', before: 'v0.51.0', verdict: 'compatible', title: '页面在线更新', detail: '不用改配置；更新单元留着无害', steps: [], sources: [readme('v0.51.0'), src('docs/update.md', '2. 实际做法（v0.51.0）')] },
+  {
+    id: 'oil-notional', before: 'v0.50.0', verdict: 'blocking', title: '原油名义金额上限',
+    detail: '旧版本要求 oil.notionalLimits',
+    steps: ['在 config.json 的 oil 里补上 "notionalLimits": { "perJob": "200", "openPer24h": "1000" }'],
+    when: facts => {
+      const oil = configHas(facts, ['oil']);
+      if (oil === null) return { holds: null, evidence: ['读不到 config.json'] };
+      if (!oil) return { holds: false, evidence: [MODULE_ABSENT('oil')] };
+      return configHas(facts, ['oil', 'notionalLimits'])
+        ? { holds: false, evidence: ['config.json 的 oil 已有 notionalLimits'] }
+        : { holds: true, evidence: ['config.json 的 oil 没有 notionalLimits'] };
+    },
+    sources: [readme('v0.50.0'), src('docs/oil.md', '回滚：`sudo bash install.sh --version v0.49.2`')],
+  },
+  {
+    id: 'hynix-jobs', before: 'v0.49.0', verdict: 'blocking', title: '海力士任务',
+    detail: '旧版本不认识海力士合约，无法推进、核对或释放这些任务',
+    steps: ['在「海力士」页确认没有未结束或待人工处理的海力士任务'],
+    unknownHint: '在「海力士」页查看任务',
+    when: moduleState('oil', '海力士任务'),
+    sources: [readme('v0.49.0'), src('docs/hynix.md', '回退前在页面确认没有未结束的海力士任务')],
+  },
+  { id: 'options-start', before: 'v0.48.0', verdict: 'compatible', title: '期权启动检查', detail: '不用改配置；旧版本期权启动检查失败会让整个服务拒绝启动', steps: [], sources: [readme('v0.48.0'), src('docs/options.md', '3 架构')] },
+  {
+    id: 'watch', before: 'v0.47.0', verdict: 'blocking', title: '巡检心跳',
+    detail: '旧版本不认识 config.json 与密钥文件的 watch，配置检查失败',
+    steps: ['执行 sudo bash install.sh --watch-off'],
+    when: facts => anyKey(facts, [['watch']], ['watch']),
+    sources: [readme('v0.47.0'), src('docs/watch.md', '回退前先执行 `sudo bash install.sh --watch-off`')],
+  },
+  {
+    id: 'ready-probe', before: 'v0.46.0', verdict: 'manual', title: '副服务器巡检的 /api/ready',
+    detail: '旧版本没有 /api/ready；巡检地址在副服务器上，本机读不到',
+    steps: ['副服务器巡检指向 /api/ready 的，先改回 tcp://<地址>:4720'],
+    unknownHint: '在副服务器的 main-watch 配置里查看巡检地址',
+    when: () => ({ holds: null, evidence: ['巡检地址只在副服务器上'] }),
+    sources: [readme('v0.46.0')],
+  },
+  {
+    id: 'monitor-perpetual', before: 'v0.36.0', verdict: 'blocking', title: '合约价差监控',
+    detail: '旧版本不认识 monitor.perpetual',
+    steps: ['从 config.json 删掉 monitor.perpetual（只配了合约价差时删掉整个 monitor）'],
+    when: facts => anyKey(facts, [['monitor', 'perpetual']]),
+    sources: [readme('v0.36.0'), src('docs/monitor.md', 'M-4a：采集器与接口')],
+  },
+  {
+    id: 'crossex-config', before: 'v0.35.0', verdict: 'blocking', title: 'CrossEx 配置',
+    detail: '旧版本拒绝未知配置键：不认识 config.json 的 crossex 与密钥文件的 gate',
+    steps: ['在 CrossEx 页确认没有进行中的执行与待处理订单', '从 config.json 删掉 crossex、从密钥文件删掉 gate'],
+    when: facts => anyKey(facts, [['crossex']], ['gate']),
+    sources: [src('docs/crossex.md', '旧版本拒绝未知配置键，须先从 `config.json` 删掉 `crossex`')],
+  },
+  {
+    id: 'feishu-monitor', before: 'v0.30.0', verdict: 'blocking', title: '行情告警机器人',
+    detail: '旧版本按白名单读密钥',
+    steps: ['从密钥文件删掉 feishuMonitor'],
+    when: facts => anyKey(facts, [], ['feishuMonitor']),
+    sources: [readme('v0.30.0'), src('docs/monitor.md', 'M-3b：从工作台导入告警档位与机器人')],
+  },
+  { id: 'oil-pnl', before: 'v0.28.0', verdict: 'compatible', title: '原油盈亏库', detail: '不用改配置；oil-pnl.sqlite 旧版本不读', steps: [], sources: [readme('v0.28.0'), src('docs/oil.md', '9 盈亏、资金费与平仓账本（O4）')] },
+  {
+    id: 'oil-local-chase', before: 'v0.26.0', verdict: 'blocking', title: '原油本地追价与分批任务',
+    detail: '旧版本不认识 local-chase 与 batches，接管未结束的这类任务时行为没有保证',
+    steps: ['在原油页确认没有未结束的本地追价或分批任务'],
+    unknownHint: '在原油页查看任务',
+    when: moduleState('oil', '本地追价与分批任务'),
+    sources: [src('docs/oil.md', '先在原油页确认没有未结束的本地追价或分批任务')],
+  },
+  {
+    id: 'monitor-hynix', before: 'v0.21.0', verdict: 'blocking', title: '海力士溢价监控',
+    detail: '旧版本不认识 hynix 市场',
+    steps: ['从 config.json 删掉 monitor.hynix（只配了海力士时删掉整个 monitor）'],
+    when: facts => anyKey(facts, [['monitor', 'hynix']]),
+    sources: [readme('v0.21.0'), src('docs/monitor.md', 'M-2b：海力士溢价')],
+  },
+  {
+    id: 'monitor-oil', before: 'v0.20.0', verdict: 'blocking', title: '原油价差监控',
+    detail: '旧版本不认识 oil 市场',
+    steps: ['从 config.json 删掉 monitor.oil（只配了原油时删掉整个 monitor）'],
+    when: facts => anyKey(facts, [['monitor', 'oil']]),
+    sources: [readme('v0.20.0'), src('docs/monitor.md', 'M-2a：原油价差')],
+  },
+  { id: 'asset-connections', before: 'v0.19.0', verdict: 'compatible', title: '资产交易所连接', detail: '不用改配置；回退期间资产页不同步', steps: [], sources: [readme('v0.19.0'), src('docs/asset.md', 'A-3/A-4：凭据、交易所同步、行情与汇率')] },
+  { id: 'oil-rules-db', before: 'v0.18.0', verdict: 'compatible', title: '原油自动规则库', detail: '不用改配置；oil-rules.sqlite 旧版本不读', steps: [], sources: [readme('v0.18.0'), src('docs/oil.md', '7 价差自动规则（O2）')] },
+  {
+    id: 'options-rfq', before: 'v0.17.0', verdict: 'manual', title: '期权组合询价',
+    detail: '旧版本不读询价记录；询价成交的组合在收益页显示待核对',
+    steps: ['在期权页「组合询价」确认没有未结束的询价（已成交但还没转成跟踪的也算未结束）'],
+    unknownHint: '在期权页「组合询价」查看',
+    when: moduleState('options', '询价记录'),
+    sources: [readme('v0.17.0'), src('docs/options.md', '4 切换与回退')],
+  },
+  { id: 'asset-locks', before: 'v0.16.0', verdict: 'compatible', title: '资产页写入锁', detail: '不用改配置；资产页回到只读', steps: [], sources: [readme('v0.16.0'), src('docs/asset.md', 'A-2：本地写入')] },
+  { id: 'import-panel', before: 'v0.15.0', verdict: 'compatible', title: '导入面板的行情监控与资产账本', detail: '不用改配置', steps: [], sources: [readme('v0.15.0'), src('docs/module-import.md', '8 回滚')] },
+  { id: 'options-ledger', before: 'v0.14.0', verdict: 'compatible', title: '期权成交台账与收益采样', detail: '不用改配置；回退期间没有收益采样', steps: [], sources: [readme('v0.14.0'), src('docs/options.md', '4 切换与回退')] },
+  {
+    id: 'options-auto-open', before: 'v0.13.0', verdict: 'blocking', title: '期权定时开仓字段',
+    detail: '旧版本按白名单读期权字段，多出字段会拒绝启动',
+    steps: ['在期权页关闭定时开仓、确认没有进行中的期权任务', '从 config.json 的 options 删掉 autoOpen、openHourUtc、openMinuteUtc、openWindowSeconds、marketFallback'],
+    when: facts => anyKey(facts, ['autoOpen', 'openHourUtc', 'openMinuteUtc', 'openWindowSeconds', 'marketFallback'].map(key => ['options', key])),
+    sources: [readme('v0.13.0'), src('docs/reviews/2026-11-13-options-g2a.md', '回退前在期权页关闭定时开仓、确认没有进行中的任务')],
+  },
+  {
+    id: 'monitor-asset', before: 'v0.12.0', verdict: 'blocking', title: '行情监控与资产账本配置',
+    detail: '旧版本不认识 monitor 与 asset',
+    steps: ['从 config.json 删掉 monitor 与 asset'],
+    when: facts => anyKey(facts, [['monitor'], ['asset']]),
+    sources: [readme('v0.12.0'), src('docs/monitor.md', '回退前先删掉 `config.json` 里的 `monitor`'), src('docs/asset.md', '回退前先删掉 `config.json` 里的 `asset`')],
+  },
+  {
+    id: 'options-config', before: 'v0.11.0', verdict: 'blocking', title: '期权配置',
+    detail: '旧版本不认识 options 与 bybitOptions',
+    steps: ['在期权页确认没有进行中的期权任务和未结束订单', '从 config.json 删掉 options、从密钥文件删掉 bybitOptions'],
+    when: facts => anyKey(facts, [['options']], ['bybitOptions']),
+    sources: [readme('v0.11.0'), src('docs/options.md', '4 切换与回退')],
+  },
+  {
+    id: 'summary', before: 'v0.10.0', verdict: 'blocking', title: '定时运行摘要',
+    detail: '旧版本不认识 summary 与 feishuScheduled；页面导入配对时会自动写入 feishuScheduled',
+    steps: ['从 config.json 删掉 summary、从密钥文件删掉 feishuScheduled'],
+    when: facts => anyKey(facts, [['summary']], ['feishuScheduled']),
+    sources: [readme('v0.10.0'), src('docs/frontend.md', '日志页与定时摘要状态（v0.10.0）')],
+  },
+  {
+    id: 'oil-config', before: 'v0.8.0', verdict: 'blocking', title: '原油配置',
+    detail: '旧版本不认识 oil、binance、bybit',
+    steps: ['在原油页确认没有未结束的原油任务', '从 config.json 删掉 oil、从密钥文件删掉 binance / bybit'],
+    when: facts => anyKey(facts, [['oil']], ['binance', 'bybit']),
+    sources: [readme('v0.8.0'), src('docs/oil.md', '4 切换与回退')],
+  },
+  {
+    id: 'transfer-settings', before: 'v0.7.0', verdict: 'manual', title: '页面改过的划转参数',
+    detail: '旧版本每次启动都用 config.json 的 transfer 覆盖页面改过的参数',
+    steps: ['把页面「设置」里改过的划转参数抄回 config.json 的 transfer'],
+    unknownHint: '在「设置」页对照 config.json 的 transfer',
+    when: facts => {
+      if (!facts.config) return { holds: null, evidence: ['读不到 config.json'] };
+      const pairs = facts.config.pairs;
+      if (!Array.isArray(pairs) || pairs.length === 0) return { holds: false, evidence: ['config.json 没有配对'] };
+      return { holds: null, evidence: [`config.json 有 ${pairs.length} 个配对；页面改过的参数在执行库里，预览不读`] };
+    },
+    sources: [readme('v0.7.0'), src('docs/frontend.md', '回退前把页面上的值抄回 `config.json`')],
+  },
+  {
+    id: 'host', before: 'v0.4.0', verdict: 'blocking', title: '监听地址 host',
+    detail: '旧版本不认识 host',
+    steps: ['从 config.json 删掉 host'],
+    when: facts => anyKey(facts, [['host']]),
+    sources: [readme('v0.4.0')],
+  },
+];
+
+function compareTags(a: string, b: string): number {
+  const pa = a.slice(1).split('.').map(Number), pb = b.slice(1).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  return 0;
+}

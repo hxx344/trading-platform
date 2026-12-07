@@ -12,6 +12,7 @@ import { ArrowRight, Check, ChevronRight, CircleAlert, Download, LoaderCircle, R
 import { api, ApiError } from './api.ts';
 import { blockedReason, dateTime, jobLabels, jobPhase, nextLoaded, nextWatched, parseUpdateView, readsInBackground, reloading, stepLabels, summaryOf, toneOf, updating, type UpdateJob, type UpdatePageState, type UpdateView } from './update-view.ts';
 import { useLiveResource } from './use-live-resource.ts';
+import { RollbackPreviewPanel } from './RollbackPreview.tsx';
 import './updates.css';
 
 const IDLE_MS = 60_000;
@@ -174,6 +175,7 @@ export function UpdateStatus({ onExpired, onOpen }: { onExpired: () => void; onO
         {reload ? <div className="update-message setup" role="status"><RefreshCw size={18} className="spin" /><p>更新已完成，正在刷新页面以载入新版本。</p></div> : null}
         {view?.job ? <JobProgress job={view.job} /> : null}
         {view ? <section aria-labelledby="update-modules-title"><div className="update-section-heading"><h3 id="update-modules-title">版本</h3><span>GitHub 正式版</span></div><Versions view={view} /></section> : null}
+        {view ? <RollbackPreviewPanel onExpired={onExpired} /> : null}
         {review ? <section ref={reviewElement} tabIndex={-1} className="update-review" aria-labelledby="update-review-title"><h3 id="update-review-title">确认本次更新</h3>
           <p>将从 {view?.current.version} 更新到 {review}。服务器会校验程序包和配置，按组件更新。更新结果和回退情况可在此查看。</p>
           <p>只更新页面或控制面时，交易、划转和 ADL 会继续运行。执行面需要重启时，任务会短暂停顿，随后按已保存的进度恢复。</p>

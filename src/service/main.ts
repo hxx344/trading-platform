@@ -52,6 +52,7 @@ import { balanceWindow, createBalanceSamples, type BalanceSamples } from './bala
 import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
+import { createRollbackPreviewView } from './rollback-preview.ts';
 import type { UpdateFetch } from './update.ts';
 import { goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
@@ -100,6 +101,7 @@ import { createWatch, watchLoop, watchSummary, type Watch } from './watch.ts';
 import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
+import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, type ApyxServiceOptions } from './apyx.ts';
@@ -304,6 +306,8 @@ export function marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutb
 
 export interface StartOptions {
   config: ServiceConfig;
+  /** Original config.json path for the read-only rollback preview; tests may omit it and get unknown config facts. */
+  configPath?: string;
   secrets: ServiceSecrets;
   dir: string;
   /** Tests stand in for ASTER, the user streams and the robot; production uses the network. */
@@ -382,7 +386,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -693,9 +697,15 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
   let watch: Watch | null = null;
   // The market and control processes, the user streams and the perpetual venues (health-watch.ts).
   const host = createHostStatus({ dataDir: dir, loop: processLoopHistogram() });
+  // The incidents' timeline across restarts (docs/observability.md 2.1): a file that cannot be opened leaves the watch as it was.
+  let dependencyHistory: DependencyHistory | null = null, dependencyHistoryError: string | null = null;
+  const dependencyHistoryFile = join(dir, DEPENDENCY_HISTORY_FILE);
+  try { dependencyHistory = openDependencyHistory({ file: dependencyHistoryFile, delivery: ids => notifier.delivery(ids) }); }
+  catch (error) { dependencyHistoryError = historyOpenError(error, dependencyHistoryFile); process.stderr.write(`依赖故障历史库无法打开，时间线不可用（巡检与告警照常）：${dependencyHistoryError}\n`); }
   const health: HealthWatch = createHealthWatch({
     ...(marketSocketPath ? { marketSocketPath } : {}), ...(dexSocketPath ? { dexSocketPath } : {}), ...(socketPath !== undefined ? { controlPort: port } : {}),
     streams: () => streams.view(), perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
+    ...(dependencyHistory ? { history: dependencyHistory.recorder } : {}),
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
@@ -929,7 +939,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       mev: declareExecutorModule('executor', { http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
         mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
       fundingbook: declareExecutorModule('executor', { http: 'fundingbook', shell: 'fundingbook', run: 'required', beginStop: 'required' },
-        fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown })),
+        fundingBookModule({ views: fundingbook.views, loop: fundingbook.loop, shutdown: fundingbook.shutdown }, asset ? { positions: options => asset.positions(options) } : {})),
       apyx: declareExecutorModule('executor', { http: 'apyx', shell: 'apyx', run: apyxLifecycle, beginStop: apyxLifecycle },
         apyxModule(apyx && { views: apyx.views, loop: apyx.loop, shutdown: apyx.shutdown })),
       asterLedger: declareExecutorModule('executor', { http: 'asterLedger' }, asterLedgerModule(verifyAsterLedgerExecution(asterLedgerExecution(executor)), balanceHistory)),
@@ -968,6 +978,13 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
+      dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
+      rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(),
+        // The DEX service's private live-keys.json is intentionally not read here; that check reports unknown.
+        ...(dex ? { scalpView: async (signal?: AbortSignal) => {
+          const answer = await dex.forward.page({ method: 'GET', path: 'scalp', query: [], noFetch: true }, signal);
+          return answer.status === 200 ? answer.body : null;
+        } } : {}) }),
       ...(updates ? { update: updates } : {}),
     },
     ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], boundModules.probes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
@@ -1047,6 +1064,7 @@ async function startWired({ config, secrets, dir, fetchImpl, connect, notifyFetc
       monitorOutbox?.close();
       summary.close();
       samples?.close();
+      try { dependencyHistory?.close(); } catch { /* the next start marks the gap from the last sample */ }
       closeMonitorStore();
       asset?.close();
       oilRules?.close();
@@ -1102,7 +1120,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

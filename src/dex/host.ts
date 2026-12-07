@@ -59,6 +59,11 @@ export interface VarLighterViews {
   arbBacktest(body: unknown): Promise<unknown> | unknown;
   entropyCost(from: string | null, to: string | null, limit: string | null, account?: string | null): unknown;
   entropyCostSync(): unknown;
+  rebateLedger(query: { account: string | null; hash: string | null; from: string | null; to: string | null; before: string | null }): unknown;
+  rebatePeriod(body: unknown): unknown;
+  rebateReceipt(body: unknown): unknown;
+  rebateReceiptCorrect(body: unknown): unknown;
+  rebateReceiptVoid(body: unknown): unknown;
   lead(options?: { compact?: boolean; fetchCatalog?: boolean }): unknown;
   leadAddWatcher(body: unknown): unknown;
   leadToggleWatcher(body: unknown): unknown;
@@ -133,6 +138,11 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     arbBacktest: body => engine().views.arbBacktest(body),
     entropyCost: (from, to, limit, account) => engine().views.entropyCost(from, to, limit, account),
     entropyCostSync: () => engine().views.entropyCostSync(),
+    rebateLedger: query => engine().views.rebateLedger(query),
+    rebatePeriod: body => engine().views.rebatePeriod(body),
+    rebateReceipt: body => engine().views.rebateReceipt(body),
+    rebateReceiptCorrect: body => engine().views.rebateReceiptCorrect(body),
+    rebateReceiptVoid: body => engine().views.rebateReceiptVoid(body),
     lead: options => engine().views.lead(options),
     leadAddWatcher: body => engine().views.leadAddWatcher(body),
     leadToggleWatcher: body => engine().views.leadToggleWatcher(body),
@@ -303,6 +313,15 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'arb/backtest') return { status: 200, body: await views.arbBacktest(body) };
     if (method === 'GET' && path === 'entropy-cost') return { status: 200, body: views.entropyCost(query.get('from'), query.get('to'), query.get('limit'), query.get('account')) };
     if (method === 'POST' && path === 'entropy-cost/sync') return { status: 200, body: await views.entropyCostSync() };
+    // 返佣对账凭证（docs/varlighter.md 第 14 节）读写都只对网页会话开放，不进只读令牌。
+    if (path === 'rebate-ledger' || path.startsWith('rebate-ledger/')) {
+      if (request.noFetch) return { status: 403, body: { code: 'forbidden', message: '需要网页会话' } };
+      if (method === 'GET' && path === 'rebate-ledger') return { status: 200, body: views.rebateLedger({ account: query.get('account'), hash: query.get('hash'), from: query.get('from'), to: query.get('to'), before: query.get('before') }) };
+      if (method === 'POST' && path === 'rebate-ledger/period') return { status: 200, body: views.rebatePeriod(body) };
+      if (method === 'POST' && path === 'rebate-ledger/receipt') return { status: 200, body: views.rebateReceipt(body) };
+      if (method === 'POST' && path === 'rebate-ledger/receipt/correct') return { status: 200, body: views.rebateReceiptCorrect(body) };
+      if (method === 'POST' && path === 'rebate-ledger/receipt/void') return { status: 200, body: views.rebateReceiptVoid(body) };
+    }
     if (method === 'GET' && path === 'lead') return { status: 200, body: await views.lead({ compact: parseLeadCompact(query), fetchCatalog: request.noFetch !== true }) };
     if (method === 'GET' && path === 'lead/analyze') {
       const { body: reqBody, events, series } = parseLeadAnalyzeQuery(query);

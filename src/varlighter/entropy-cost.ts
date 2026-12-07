@@ -5,11 +5,15 @@
 import { createHash } from 'node:crypto';
 import { ENTROPY_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import type { MarketSpec } from './model.ts';
-import type { StoredEntropyFeeSnapshot, StoredEntropyFill, VarLighterStore } from './store.ts';
+import type { EntropyFillAggregate, StoredEntropyFeeSnapshot, StoredEntropyFill, VarLighterStore } from './store.ts';
 import { ParamsError } from './strategy.ts';
+import type { RebateAccountKey, RebateCoverageState, RebatePeriodBasis } from './rebate-ledger.ts';
 import type { EntropyCostAccountFilter, EntropyCostAccountSummary, EntropyCostSummary, EntropyCostView, EntropyFeeSnapshotView, EntropyFillView } from './views.ts';
 
 export const ENTROPY_COST_SYNC_KEY = 'entropy_cost_sync';
+/** 同步时见过的账户代次 → 账户类型（返佣对账用）。 */
+export const ENTROPY_ACCOUNT_KEYS_KEY = 'entropy_cost_account_keys';
+const REBATE_BASIS_CACHE = 512;
 export const ENTROPY_COST_POLL_MS = 5 * 60_000;
 export const ENTROPY_COST_AFTER_FILL_MS = 8_000;
 /**
@@ -110,6 +114,8 @@ export interface ParsedEntropyFill {
 export interface EntropyCostSyncState {
   cursorMs: number; lastSyncAt: number | null; lastOkAt: number | null; incomplete: boolean; error: string | null;
   probeStartMs?: number | null; probeEndMs?: number | null; pendingQueue?: [number, number][] | null;
+  /** 游标首次推进时那一轮的起点：[coveredFromMs, cursorMs] 内的成交已全部采集。v0.202.0 及更早写的状态没有这一项，视为未知。 */
+  coveredFromMs?: number | null;
 }
 
 export interface EntropyCostSyncResult {
@@ -223,7 +229,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     const raw = store.state<unknown>(ENTROPY_COST_SYNC_KEY);
     return isRecord(raw) ? { ...(raw as Record<string, EntropyCostSyncState>) } : {};
   };
-  const emptySync = (): EntropyCostSyncState => ({ cursorMs: 0, lastSyncAt: null, lastOkAt: null, incomplete: false, error: null, probeStartMs: null, probeEndMs: null, pendingQueue: null });
+  const emptySync = (): EntropyCostSyncState => ({ cursorMs: 0, lastSyncAt: null, lastOkAt: null, incomplete: false, error: null, probeStartMs: null, probeEndMs: null, pendingQueue: null, coveredFromMs: null });
   const readSync = (hash: string): EntropyCostSyncState => {
     const entry = readSyncMap()[hash];
     const pendingQueue = Array.isArray(entry?.pendingQueue)
@@ -236,6 +242,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
           probeStartMs: typeof entry.probeStartMs === 'number' && Number.isFinite(entry.probeStartMs) ? entry.probeStartMs : null,
           probeEndMs: typeof entry.probeEndMs === 'number' && Number.isFinite(entry.probeEndMs) ? entry.probeEndMs : null,
           pendingQueue: pendingQueue?.length ? pendingQueue : null,
+          coveredFromMs: typeof entry.coveredFromMs === 'number' && Number.isFinite(entry.coveredFromMs) ? entry.coveredFromMs : null,
         }
       : emptySync();
   };
@@ -350,6 +357,8 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
           ? [[startFrom, savedProbeEnd], [savedProbeEnd + 1, tNow]]
           : [[startFrom, tNow]];
     }
+    // 失败的窗口会放回队首，所以游标仍为 0 时队首就是最早尚未采到的时刻。
+    const runStart = queue[0]?.[0] ?? null;
     const collected = new Map<number, ParsedEntropyFill>();
     let requests = 0, incomplete = false, sawInvalid = false, safeCoveredUntil = prevSync.cursorMs;
     let prefixIntact = true;
@@ -449,6 +458,11 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     const nextProbeStartMs = pendingHead ? pendingHead[0] : null;
     const nextProbeEndMs = pendingHead && pendingHead[1] < tNow ? pendingHead[1] : null;
     const nextPendingQueue = queue.length ? queue.slice(0, 64) : null;
+    // 游标只在本轮从队首起没有失败、坏行或缺口时才前进，所以 nextCursor > 上一轮游标 意味着 [runStart, nextCursor] 本轮连续采到。
+    // 只有 runStart 不晚于上一轮游标 + 1（与已覆盖段相接）时才能把它当覆盖起点；游标为 0 时没有已覆盖段，本轮起点就是起点。
+    // 升级前或回退期间写的状态没有这一项：从升级后第一次连续成功的一轮重新计起。
+    const coveredFromMs = prevSync.coveredFromMs
+      ?? (nextCursor > prevSync.cursorMs && runStart !== null && (prevSync.cursorMs === 0 || runStart <= prevSync.cursorMs + 1) ? runStart : null);
     const errorText = errors.length ? errors.join('；').slice(0, 300) : null;
     const ok = errors.length === 0 && !incomplete;
     writeSync(hash, {
@@ -460,6 +474,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       probeStartMs: nextProbeStartMs,
       probeEndMs: nextProbeEndMs,
       pendingQueue: nextPendingQueue,
+      coveredFromMs,
     }, tNow);
     if (errorText) log(`varlighter: Entropy 成本采集提示：${errorText}`);
     return { ok, configured: true, added, incomplete, error: errorText };
@@ -507,7 +522,9 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
   }
 
   async function sync(force = false): Promise<EntropyCostSyncResult> {
-    const targets = dedupAccounts(resolvedAccounts());
+    const resolved = resolvedAccounts();
+    rememberAccountKeys(resolved);
+    const targets = dedupAccounts(resolved);
     if (!targets.length) return { ok: true, configured: false, added: 0, incomplete: false, error: null };
     if (targets.length === 1) return syncOne(targets[0]!.address, targets[0]!.hash, force);
     const settled = await Promise.all(targets.map(async t => ({ key: t.key, result: await syncOne(t.address, t.hash, force) })));
@@ -786,5 +803,61 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     };
   }
 
-  return { sync, view, idle: () => Promise.allSettled([...inFlight.values()]).then(() => undefined) };
+  /** 返佣对账用：某账户代次在 [from, toExclusive) 内已落库成交的汇总与覆盖状态；full 时附逐笔摘要指纹。只读本地库，按成交修订号缓存。 */
+  const basisCache = new Map<string, { version: string; aggregate: EntropyFillAggregate; fingerprint: string | null }>();
+  function rebateBasis(hash: string, from: number, toExclusive: number, full = false): RebatePeriodBasis {
+    const tNow = now();
+    const version = store.entropyFillVersion();
+    const cacheKey = `${hash}:${from}:${toExclusive}`;
+    let cached = basisCache.get(cacheKey);
+    if (!cached || cached.version !== version) {
+      cached = { version, aggregate: store.entropyFillAggregate(hash, from, toExclusive - 1), fingerprint: null };
+      basisCache.delete(cacheKey);
+      basisCache.set(cacheKey, cached);
+      while (basisCache.size > REBATE_BASIS_CACHE) basisCache.delete(basisCache.keys().next().value!);
+    }
+    if (full && cached.fingerprint === null) {
+      const digest = createHash('sha256').update('rebate-fills:v1\n');
+      for (const fill of store.entropyFillPrints(hash, from, toExclusive - 1)) digest.update(`${fill.tid}|${fill.time}|${fill.coin}|${fill.notional_usd}|${fill.fee_usd}|${fill.fee_token}\n`);
+      cached.fingerprint = digest.digest('hex').slice(0, 32);
+    }
+    const agg = cached.aggregate;
+    const known = isRecord(readSyncMap()[hash]);
+    const sync = readSync(hash);
+    const state: RebateCoverageState = !known ? 'no_sync'
+      : toExclusive > tNow ? 'open'
+      : sync.cursorMs < toExclusive - 1 ? 'syncing'
+      : sync.coveredFromMs === null || sync.coveredFromMs === undefined || sync.coveredFromMs > from ? 'unknown_start'
+      : 'complete';
+    return {
+      fills: agg.fills, usdcFeeUsd: agg.usdcFeeUsd, usdcNotionalUsd: agg.usdcNotionalUsd, nonUsdcFeeCount: agg.nonUsdcFeeCount,
+      expectedSelfRebateUsd: agg.usdcPositiveFeeUsd * ENTROPY_T3_SELF_REBATE_RATE, expectedReferrerRebateUsd: agg.usdcPositiveFeeUsd * ENTROPY_REFERRER_REBATE_RATE,
+      weightedHypePriceUsd: agg.hypeNotional > 0 ? agg.hypeWeighted / agg.hypeNotional : null,
+      hypeCoveredNotionalRatio: agg.notionalUsd > 0 ? agg.hypeNotional / agg.notionalUsd : null,
+      digest: agg.digest, fingerprint: full ? cached.fingerprint : null,
+      coverage: { state, syncedThrough: known && sync.cursorMs > 0 ? sync.cursorMs : null, coveredFrom: known ? sync.coveredFromMs ?? null : null, lastOkAt: known ? sync.lastOkAt : null },
+    };
+  }
+  const rebateAccounts = (): { key: RebateAccountKey; hash: string }[] => resolvedAccounts().map(({ key, hash }) => ({ key, hash }));
+  /** 账户代次与账户类型的对应只在同步时记下（state 表的独立键，旧版本不读），用来拒绝把一个账户的摘要记到另一个账户下。 */
+  function readAccountKeys(): Record<string, RebateAccountKey[]> {
+    const raw = store.state<unknown>(ENTROPY_ACCOUNT_KEYS_KEY);
+    return isRecord(raw) ? raw as Record<string, RebateAccountKey[]> : {};
+  }
+  function rememberAccountKeys(items: readonly ResolvedAccount[]): void {
+    if (!items.length) return;
+    const all = readAccountKeys();
+    let changed = false;
+    for (const item of items) {
+      const list = Array.isArray(all[item.hash]) ? all[item.hash]! : [];
+      if (!list.includes(item.key)) { all[item.hash] = [...list, item.key]; changed = true; }
+    }
+    if (changed) store.setState(ENTROPY_ACCOUNT_KEYS_KEY, all, now());
+  }
+  const rebateAccountKnown = (key: RebateAccountKey, hash: string): boolean => {
+    const list = readAccountKeys()[hash];
+    return Array.isArray(list) && list.includes(key);
+  };
+
+  return { sync, view, rebateBasis, rebateAccounts, rebateAccountKnown, idle: () => Promise.allSettled([...inFlight.values()]).then(() => undefined) };
 }

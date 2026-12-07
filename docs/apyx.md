@@ -650,3 +650,50 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 - **前端冷钱包与纯本机应急恢复隔离（`web/src/{apyx-vault-binding,apyx-vault-intent,ApyxVaultOwnerPanel,apyx-flash-loop-binding,apyx-flash-loop-intent,apyx-flash-loop-form,ApyxLoopVaultPanel,ApyxWalletTab,ApyxTradeTab,ApyxFlashLoopTab,apyx-exec-form,eth-browser-wallet}.*`）**：
   - 将 `forceOfflineConsole` 上提至 `ApyxFlashLoopTab` 跨 `binding` key 保持应急恢复态；提供常驻「切换至/退出纯本机应急恢复模式」入口与 `4xx`/`*IntentMismatchError`/`TimeoutError` 降级引导；离线/冲突态彻底清空不可信后端 `vault`/`onchain`/`lastBlockNumber`/`latestQuote`/`morpho` 与已填入的 `deadlineBlock`，且已通过独立节点核实 `onchainOperator` 时彻底屏蔽后端 `operatorAddress`；`acceptOwnership` 支持纯独立节点路径并对 `indepPendingOwner` 在全部写/回执/切钱包/刷新快照边界实施 L089 失效同步；`noteConfirmedBlock` 重置 `loading` 并作废旧块快照；`verifyRouterAmountAndMinOut` 无条件拒绝 `minOut <= 0n`。
 - **审查与验证记录**：三轮上下文隔离独立双轨 R3 审查与验证明细见 [2026-12-08-apyx-full-audit-remediation.md](reviews/2026-12-08-apyx-full-audit-remediation.md)。
+
+## 13 KyberSwap DSLO 并行接针通道与 apyUSD/USDC 双标的扩展（v0.213.0，R3，回滚版本 v0.212.1）
+
+### 13.1 背景、范围与定级
+
+- **风险定级**：**R3（高风险）** — 涉及私有金库合约升级（`CowSignerVault` v3 双协议 ERC-1271 验签、多 Spender 授权与链上硬撤单）、共享 `maxTotalUsdc` 执行状态机、SQLite 持久化表结构、`STRCUSDT` 并发对冲与 L205 子账本协调，以及前端冷钱包 Owner/Wallet/Trade/History 页面。
+- **用户可见行为**：
+  1. **保留 CoW Swap 执行引擎，并行新增 KyberSwap DSLO 限价单通道**：接入以太坊主网 `DSLOProtocol`（`0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c`），不替换 CoW、不接 1inch；实测 0.10% Maker 费（`feePercent = 100 / 100_000`，以 `makerAsset` 付至 `0x1111115af63bfbcc151e5753e2ea1a29c79d2f01`）按纯 `BigInt` 含费口径校验（L208）。
+  2. **同步覆盖 `apxUSD/USDC` 与 `apyUSD/USDC`**：金库 v3 原生支持主标的（`baseToken`，如 `apxUSD`）与可选副标的（`secondaryBaseToken`，如 `apyUSD`）两套独立静态价格上下界及卖出开关；公开仓执行引擎以 `apyFullNavUsd = effectiveAnchorCr * apyVaultRate` 计算 `apyUSD/USDC` 买卖挂单限价，并按 `filledApyRaw * apyVaultRate * anchorCr * hedgeRatio / strcPrice` 换算 Binance `STRCUSDT` 对冲量。
+  3. **单金库共享资金池与防超买**：同一金库内 CoW + Kyber（含 `apxUSD` 与 `apyUSD`）共用 `maxTotalUsdc` 上限，硬约束 `CoW 活跃买单 + Kyber 活跃买单 + 未终局/预对冲买单 + 现有持仓 <= 1.0x maxTotalUsdc`。部分成交采用 **Chunk-per-Fill + Dust Accumulator**：单笔成交满足 Binance `minQty` 与 `1.25 * minNotional` 时直接建独立 `apyx_positions` 持仓行并走共享 `ApyxStrcHedger`/`ApyxL205Coordinator` 对冲；碎单并入 `apyx_kyber_dust_buffer` 累计对冲，同时立刻触发剩余挂单撤单防连续碎单扫单。
+  4. **短 TTL 零 Gas 轮转 + 紧急链上硬撤单**：常规价格微调使用短过期窗口（`120–180s`）自然到期接力（零 Gas）；STRC 急跌 / 价格向下漂移 `>= 80 bps` / 紧急停机 / 碎单保护触发 L084 高 Gas 链上硬撤单（`cancelProtocolOrders` 或 O(1) `advanceProtocolNonce` 推进 `DSLO.nonce`，均允许在 `_paused == true` 时调用，封堵 `DSLOProtocol` 首笔成交后缓存 `isValidSignature` 导致 `pause()`/`bumpOrderEpoch()` 无法拦截续笔成交的协议特性）。Vault v3 ERC-1271 明确不开放链下 `CancelOrder` 签名。
+  5. **2 确认快轨预对冲与 EIP-2935 终局核验**：Kyber 通道同步启用 2 确认 `provisional_hedging` 预对冲（含深重组 `reduceOnly` 自动回滚），终局阶段经 EIP-2935 祖先证明复核规范块 `OrderFilled`/`FeeCollected` 日志，并核对 `finalized` 块上 `DSLO.remainingRaw(orderHash)` 守恒（不一致即 fail-closed 停机告警）。
+  6. **风控与告警默认阈值按主网实证放宽**：CoW 与 Flash-Loop 的 `crDropStepPct` 默认值调整为 `5.0%`（原 `1.5%`/`3.0%`），`minCappedCr` 默认值调整为 `0.80`（原 `0.85`/`0.88`）；行情告警 `curveUsdcShareMinPct` 默认值调整为 `8.5%`（原 `15%`）。
+
+### 13.2 影响面与待改文件清单
+
+- **私有合约仓（`hxx344/vault-contracts`，与公开仓零源码/零字节码隔离）**：
+  - `contracts/CowSignerVault.sol`（升级为 v3：支持 CoW + Kyber DSLO 双协议 ERC-1271、主/副双标的独立价格守卫、`approveSpender`/`revokeAllSpenderApprovals`、`cancelProtocolOrders`/`advanceProtocolNonce`、`getState()` 扩展定长视图，仍保持 0 硬编码地址、0 immutable、0 CBOR、`<= 24,576 B`）
+  - `contracts/test/VaultMocks.sol`（新增 `MockDSLOProtocol` 模拟首笔 ERC-1271 缓存、部分成交、nonce 谓词、费率扣除与批量撤单）
+  - `scripts/deploy-tool.ts`、`test/cow-signer-vault.test.ts`、`docs/`
+- **公开仓后端（`d:\trading-platform/src/apyx/` 与 `scripts/`）**：
+  - 新增：`src/apyx/kyber-eip712.ts`、`src/apyx/kyber-client.ts`、`src/apyx/kyber-finality.ts`、`src/apyx/kyber-engine.ts`
+  - 修改：`src/apyx/contracts.ts`、`src/apyx/vault-codec.ts`、`src/apyx/wallet.ts`、`src/apyx/exec-types.ts`、`src/apyx/exec-store.ts`、`src/apyx/exec-engine.ts`、`src/apyx/cow-client.ts`、`src/apyx/hedger.ts`、`src/apyx/http.ts`、`src/apyx/alerts.ts`、`src/apyx/flash-loop-types.ts`、`scripts/apyx-rollback-config.ts`、`scripts/dev-apyx.ts`
+- **公开仓前端（`d:\trading-platform/web/src/`）**：
+  - `apyx-vault-binding.ts`、`apyx-vault-intent.ts`、`apyx-vault-shared.tsx`、`ApyxVaultOwnerPanel.tsx`、`apyx-exec-form.ts`、`ApyxPage.tsx`、`ApyxWalletTab.tsx`、`ApyxTradeTab.tsx`、`ApyxHistoryTab.tsx`（兼容 v2 仅 CoW 与 v3 双协议双标的）
+- **测试（`d:\trading-platform/test/`）**：
+  - 新增 `test/apyx-kyber-eip712.test.ts`、`test/apyx-kyber-finality.test.ts`、`test/apyx-kyber-engine.test.ts`；适配 `test/apyx-exec.test.ts`、`test/apyx-auto-resume.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-engine.test.ts`、`test/apyx-wallet-finality.test.ts`
+
+### 13.3 失败边界、兼容性与回滚方案
+
+- **向后兼容（v2 金库与历史数据）**：
+  - 公开仓同时兼容已部署的 v2 金库（`getState()` 17 字 / 544 B，仅跑 CoW `apxUSD/USDC`）与新部署的 v3 金库（扩展定长视图，自动识别是否配置 `dsloProtocol` 与 `secondaryBaseToken`）；v2 金库下启用 Kyber 或 `apyUSD` 会明确 fail-closed 拦截并提示升级金库。
+  - `apyx-exec.sqlite` **维持 `APYX_EXEC_SCHEMA_VERSION = 2` 不升版本**：新表（`apyx_kyber_orders`、`apyx_kyber_fill_events`、`apyx_kyber_dust_buffer`）与可空增量列（`apyx_positions`、`apyx_vault_txs`）幂等追加，旧版代码可无损读取既有 CoW 持仓与订单。
+  - 配置项默认 `kyberEnabled = false`、`apyUsdEnabled = false`，升级后不经人工开启不会改变既有实盘行为。
+- **失败边界与兜底**：
+  - Kyber API 连续错误仅冻结 Kyber 新买单，不影响 CoW 通道、退出卖单与残余空单平清；
+  - 本机 Windows 直连 `limit-order.kyberswap.com` 存在网络超时，客户端保持可注入 `fetchImpl` 与全链路本地 mock 验收，真实 API 连通性以生产 Linux 服务器实测为准。
+- **回滚方案**：
+  - 软件回滚基线为 **`v0.212.1`**（`99f68f20`，`sudo bash install.sh --version v0.212.1`）；降级前可运行 `node scripts/apyx-rollback-config.ts` 清理新增的 Kyber/`apyUSD` 配置键与游标元数据；
+  - 链上若发现异常，冷钱包或 Operator 可直接调用 `emergencyPause()` + `advanceProtocolNonce()`（或冷钱包 `revokeAllSpenderApprovals()`）零延迟切断 CoW 与 Kyber 全部剩余成交。
+
+### 13.4 明确不做与待实测项
+
+- **明确不做**：不接入 1inch；不替换或削弱现有 CoW 通道；不在 Vault v3 ERC-1271 开放 Kyber 链下 `CancelOrder` 签名；不在公开仓写入任何 Solidity 源码、字节码或私有合约特征串。
+- **待生产实测**：真实以太坊主网 Vault v3 部署、真实 KyberSwap DSLO API（`/write/api/v1/orders/sign-message`、`/write/api/v1/orders`、`/read-ks/api/v1/orders`）在生产 Linux 服务器上的连通性与实盘挂单成交。
+- **R3 审查记录**：[2026-12-08-apyx-kyber-dslo.md](reviews/2026-12-08-apyx-kyber-dslo.md)（私仓 `5df714c` + 主仓变基合入提交 `2acf1893`，由原审查基线 `5e056f20` / `2a483738` 变基至 `v0.212.1`；两轮独立只读 R3 审查通过，P0/P1/P2 清零）。
+

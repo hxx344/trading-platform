@@ -114,6 +114,7 @@ download_release() {
       cached="$TP_CI_RELEASE_CACHE/$version"
       cache_ok=1
       for asset in SHA256SUMS trading-platform.tar.gz install.sh; do
+        # shellcheck disable=SC2016
         if ! runuser -u "$cache_owner" -- sh -ec 'test -d "$1" && test ! -L "$1" && test -f "$2" && test ! -L "$2" && cat -- "$2"' _ "$cached" "$cached/$asset" >"$dir/$asset" 2>/dev/null; then
           cache_ok=0
           break
@@ -134,12 +135,15 @@ download_release() {
   rm -f -- "$expected_sums"
   if [[ -n "$cached" && -n "$cache_owner" && "$cache_owner" != root ]]; then
     (
-      stage=$(runuser -u "$cache_owner" -- mktemp -d "$TP_CI_RELEASE_CACHE/.stage-XXXXXX")
+      stage=$(runuser -u "$cache_owner" -- mktemp -d "$TP_CI_RELEASE_CACHE/.stage-XXXXXX") || exit 1
+      [[ -n "$stage" ]] || exit 1
       trap 'runuser -u "$cache_owner" -- rm -rf -- "$stage" >/dev/null 2>&1 || true' EXIT
       for asset in SHA256SUMS trading-platform.tar.gz install.sh; do
-        runuser -u "$cache_owner" -- sh -ec 'cat > "$1"' _ "$stage/$asset" <"$dir/$asset"
+        # shellcheck disable=SC2016
+        runuser -u "$cache_owner" -- sh -ec 'cat > "$1"' _ "$stage/$asset" <"$dir/$asset" || exit 1
       done
-      runuser -u "$cache_owner" -- sh -ec 'rm -rf -- "$2"; mv -T -- "$1" "$2"' _ "$stage" "$cached"
+      # shellcheck disable=SC2016
+      runuser -u "$cache_owner" -- sh -ec 'rm -rf -- "$2"; mv -T -- "$1" "$2"' _ "$stage" "$cached" || exit 1
       trap - EXIT
     ) || echo "Warning: skipped caching $version into $TP_CI_RELEASE_CACHE" >&2
   fi

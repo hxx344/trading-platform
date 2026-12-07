@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, relative, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { extractLeaseTtlMs, parseNodePin, planSignalRuntime } from '../scripts/ci-signal-plan.mjs';
 
 function makeGit(cwd: string) {
@@ -81,8 +81,8 @@ test('check-signal-runtime 的源码依赖链不含任何外部 npm 包（无 no
       const spec = match[1];
       if (spec.startsWith('node:')) continue;
       assert.ok(spec.startsWith('./') || spec.startsWith('../'), `${rel} 不得在 signal-runtime 链路导入外部包：${spec}`);
-      const nextFull = fileURLToPath(new URL(spec, new URL(`file:///${full.replace(/\\/g, '/')}`)));
-      const nextRel = nextFull.slice(root.length).replace(/^[\\/]/, '').replace(/\\/g, '/');
+      const nextFull = fileURLToPath(new URL(spec, pathToFileURL(full)));
+      const nextRel = relative(root, nextFull).split(sep).join('/');
       queue.push(nextRel);
     }
   }

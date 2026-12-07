@@ -39,6 +39,11 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.doesNotMatch(planBlock, /fetch-depth:\s*['"]?0['"]?/, 'platform-plan 不得无条件全历史检出');
   assert.match(planBlock, /scripts\/ci-signal-plan\.mjs/, 'platform-plan 应使用 scripts/ci-signal-plan.mjs');
   assert.match(planBlock, /snapshot_artifact:/, 'platform-plan 须导出不可变分片耗时快照产物名');
+  // Cache path for ci-test-durations-v1- must match verbatim between ci.yml restore and ci-perf-guard.yml save.
+  const ciDurPath = /path:\s*([^\r\n]+)\r?\n\s*key:\s*ci-test-durations-v1-/.exec(planBlock)?.[1]?.trim();
+  const guardDurPaths = [...perfGuard.matchAll(/path:\s*([^\r\n]+)\r?\n\s*key:\s*ci-test-durations-v1-/g)].map(m => m[1].trim());
+  assert.ok(ciDurPath && guardDurPaths.length >= 2, '应能解析 ci.yml 与 ci-perf-guard.yml 的动态耗时缓存路径');
+  for (const p of guardDurPaths) assert.equal(p, ciDurPath, 'ci.yml 与 ci-perf-guard.yml 的动态耗时缓存 path 必须完全一致');
 
   // 3. test & web-browser consume platform-plan's immutable snapshot (no per-shard cache race or workspace .ci-cache pollution).
   const testBlock = /\n  test:[\s\S]*?(?=\n  web-browser:)/.exec(ci)?.[0] ?? '';
@@ -49,6 +54,9 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.match(browserBlock, /needs:\s*platform-plan/, 'web-browser 须依赖 platform-plan 不可变耗时快照');
   assert.doesNotMatch(testBlock, /actions\/cache\/restore/, 'test 分片不得各自独立模糊恢复缓存');
   assert.doesNotMatch(browserBlock, /actions\/cache\/restore/, 'web-browser 分片不得各自独立模糊恢复缓存');
+  assert.match(testBlock, /ci-timings-test-\$\{\{\s*matrix\.shard\s*\}\}-attempt-\$\{\{\s*github\.run_attempt\s*\}\}/, 'test timings 产物名须带 run_attempt 防重跑 409');
+  assert.match(browserBlock, /ci-timings-browser-\$\{\{\s*matrix\.shard\s*\}\}-attempt-\$\{\{\s*github\.run_attempt\s*\}\}/, 'browser timings 产物名须带 run_attempt 防重跑 409');
+  assert.match(browserBlock, /name:\s*web-loading-baseline[\s\S]*?overwrite:\s*true/, 'web-loading-baseline 须支持重跑覆盖');
   assert.doesNotMatch(ci, /path:\s*\.ci-cache\//, 'ci.yml 不得往工作区写入 .ci-cache 污染 git status');
   assert.doesNotMatch(perfGuard, /path:\s*\.ci-cache\//, 'ci-perf-guard.yml 不得往工作区写入 .ci-cache');
 

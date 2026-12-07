@@ -585,11 +585,18 @@ function parseCliArgs(argv) {
   return opts;
 }
 
+function attemptSortKey(name) {
+  const m = /-attempt-(\d+)$/.exec(name);
+  return m ? Number(m[1]) : 0;
+}
+
 function collectObservationsFromDir(dir) {
   const obs = {};
   if (!dir || !existsSync(dir)) return obs;
   const walk = current => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
+    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
+      attemptSortKey(a.name) - attemptSortKey(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
       const full = join(current, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile() && entry.name.endsWith('.json')) Object.assign(obs, cleanDurationMap(readJsonObject(full)));
@@ -655,7 +662,8 @@ async function runAudit(opts) {
   } else if (existsSync('scripts/test-durations.json')) {
     const cwd = process.cwd();
     const staticMap = readJsonObject('scripts/test-durations.json');
-    const liveMap = opts['live-file'] ? readJsonObject(opts['live-file']) : staticMap;
+    const loadedLive = opts['live-file'] ? readJsonObject(opts['live-file']) : {};
+    const liveMap = Object.keys(loadedLive).length ? loadedLive : staticMap;
     staticDrift = analyzeStaticDrift({
       staticMap,
       liveMap,

@@ -831,46 +831,56 @@ else
   rev_sandbox() {
     local name=$1; shift
     local sb="$tmp/rev-$name"
+    local orig_app=$TP_APP_DIR orig_conf=$TP_CONF_DIR orig_data=$TP_DATA_DIR orig_import=$TP_IMPORT_DIR orig_update=$TP_UPDATE_DIR orig_dex=$TP_DEX_CONF_DIR orig_tmp=$tmp
     mkdir -p "$sb"
-    cp -a "$TP_APP_DIR" "$sb/opt"
-    cp -a "$TP_CONF_DIR" "$sb/etc"
-    cp -a "$TP_DATA_DIR" "$sb/var"
-    cp -a "$TP_IMPORT_DIR" "$sb/import"
-    cp -a "$TP_UPDATE_DIR" "$sb/update"
-    cp -a "$TP_DEX_CONF_DIR" "$sb/etc-dex"
-    cp -a "$TP_UNIT_FILE" "$sb/unit.service"
-    cp -a "$revocation" "$sb/rev"
-    for link in "$sb/opt"/* "$sb/opt"/.deployment; do
-      if [[ -L "$link" ]]; then
-        local link_target
-        link_target=$(readlink "$link")
-        if [[ "$link_target" == "$TP_APP_DIR"* ]]; then
-          ln -sfn "${link_target/#$TP_APP_DIR/$sb/opt}" "$link"
+    {
+      cp -a "$orig_app" "$sb/opt"
+      cp -a "$orig_conf" "$sb/etc"
+      cp -a "$orig_data" "$sb/var"
+      cp -a "$orig_import" "$sb/import"
+      cp -a "$orig_update" "$sb/update"
+      if [[ -d "$orig_dex" ]]; then cp -a "$orig_dex" "$sb/etc-dex"; fi
+      cp -a "$TP_UNIT_FILE" "$sb/unit.service"
+      cp -a "$revocation" "$sb/rev"
+      local link link_target dep_file
+      for link in "$sb/opt"/* "$sb/opt"/.deployment; do
+        if [[ -L "$link" ]]; then
+          link_target=$(readlink "$link")
+          if [[ "$link_target" == "$orig_app"* ]]; then
+            ln -sfn "$sb/opt${link_target#"$orig_app"}" "$link"
+          fi
         fi
-      fi
-    done
-    if [[ -d "$sb/opt/.deployment" ]]; then
-      local dep_file
-      for dep_file in "$sb/opt/.deployment"/*; do
-        [[ -f "$dep_file" ]] && sed -i "s|$TP_APP_DIR|$sb/opt|g" "$dep_file"
       done
-    fi
-    sed -i "s|$TP_CONF_DIR|$sb/etc|g" "$sb/etc/config.json"
-    (
-      export TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
-      tmp_orig=$tmp
-      tmp=$sb
-      ln -s "$tmp_orig/a" "$sb/a"
-      failures=0
+      rewrite_sandbox_paths() {
+        sed -i \
+          -e "s|$orig_app|$sb/opt|g" \
+          -e "s|$orig_conf|$sb/etc|g" \
+          -e "s|$orig_data|$sb/var|g" \
+          -e "s|$orig_import|$sb/import|g" \
+          -e "s|$orig_update|$sb/update|g" \
+          -e "s|$orig_dex|$sb/etc-dex|g" "$1"
+      }
+      rewrite_sandbox_paths "$sb/etc/config.json"
+      rewrite_sandbox_paths "$sb/unit.service"
+      if [[ -d "$sb/opt/.deployment" ]]; then
+        for dep_file in "$sb/opt/.deployment"/*; do
+          if [[ -f "$dep_file" ]]; then rewrite_sandbox_paths "$dep_file"; fi
+        done
+      fi
+      ln -s "$orig_tmp/a" "$sb/a"
+      local TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
+      local tmp="$sb" failures=0
       run_revocation_batch "$sb/rev" "$@"
       exit "$failures"
-    ) >"$sb/batch.log" 2>&1
+    } >"$sb/batch.log" 2>&1
   }
   rev_sandbox a ok fallback unconfirmed & rev_pid_a=$!
   rev_sandbox b final-error missing-candidate missing-fallback receipt-sync & rev_pid_b=$!
   rev_rc_a=0; wait "$rev_pid_a" || rev_rc_a=$?
   rev_rc_b=0; wait "$rev_pid_b" || rev_rc_b=$?
-  cat "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log"
+  for sb_log in "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log"; do
+    if [[ -f "$sb_log" ]]; then cat "$sb_log"; fi
+  done
   failures=$((failures + rev_rc_a + rev_rc_b))
 fi
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"

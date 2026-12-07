@@ -100,6 +100,7 @@ jobs:
           name: ci-test-durations-live
           path: ${{ runner.temp }}/ci-cache/test-durations-live.json
           retention-days: 14
+          overwrite: true
           if-no-files-found: ignore
       - name: 审计构建耗时预算并维护退化追踪
         env:

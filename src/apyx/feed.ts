@@ -24,7 +24,7 @@ import {
 import { createApyxMorphoClient, type ApyxMorphoClient } from './morpho.ts';
 import { createApyxRpcClient, type ApyxRpcClient, type FetchImpl, type OnchainSnapshotResult } from './rpc.ts';
 import { createApyxStore, type ApyxStore } from './store.ts';
-import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput } from './strc.ts';
+import { createApyxStrcClient, type ApyxStrcClient, type StrcPerpetualQuoteInput, type StrcReferencePrice } from './strc.ts';
 
 export const APYX_ACTIVE_POLL_MS = 30_000;
 export const APYX_IDLE_POLL_MS = 300_000;
@@ -33,6 +33,11 @@ export const APYX_REFRESH_COOLDOWN_MS = 10_000;
 export const APYX_BACKFILL_BATCH_SIZE = 50;
 export const APYX_MAX_BACKFILL_BATCHES = 25;
 export const APYX_BACKFILL_PAUSE_MS = 200;
+
+/** Chainlink STRC/USD 与 CR 轮次的更新时刻相差不超过该值，才视为同一时间基准。 */
+const STRC_REF_ALIGN_MS = 5 * 60_000;
+const STRC_REF_RETRY_MS = 60_000;
+const STRC_REF_TIMEOUT_MS = 5_000;
 
 const AGGREGATOR_ROUND_MASK = (1n << 64n) - 1n;
 
@@ -164,6 +169,8 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   let lastOnchain: OnchainSnapshotResult | null = null;
   let lastMorphoMarkets: MorphoMarketMetrics[] = [];
   let lastStrc: StrcComparisonMetrics = emptyStrc(null);
+  const strcRefs = new Map<string, StrcReferencePrice>();
+  let strcRefRetry: { key: string; at: number } | null = null;
 
   let rpcHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
   let morphoHealth: ApyxSourceHealth = { ok: false, at: null, error: '尚未采集', detail: null };
@@ -193,6 +200,56 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
 
   function currentPollIntervalMs(t: number): number {
     return isActiveViewer(t) ? activePollMs : idlePollMs;
+  }
+
+  function crRoundKey(o: OnchainSnapshotResult | null): string | null {
+    return o?.cappedCrRoundId && o.cappedCrUpdatedAt ? `${o.cappedCrRoundId}:${o.cappedCrUpdatedAt}` : null;
+  }
+
+  /**
+   * 实时理论 CR 的 STRC 基准价必须与当前 CR 轮次同一时刻：CR 在盘前、夜盘也会更新，
+   * 而 Chainlink STRC/USD 只在常规时段更新，直接相除会把 CR 已反映的涨跌再算一遍。
+   */
+  function currentStrcRef(o: OnchainSnapshotResult | null): StrcReferencePrice | null {
+    const key = crRoundKey(o);
+    if (key === null || !o) return null;
+    const hit = strcRefs.get(key);
+    if (hit) return hit;
+    if (o.strcOracleUsd !== null && o.strcOracleUsd > 0 && o.strcOracleUpdatedAt !== null
+      && Math.abs(o.strcOracleUpdatedAt - o.cappedCrUpdatedAt!) <= STRC_REF_ALIGN_MS) {
+      return { price: o.strcOracleUsd, at: o.strcOracleUpdatedAt, source: 'chainlink' };
+    }
+    return null;
+  }
+
+  async function refreshStrcRef(o: OnchainSnapshotResult, signal: AbortSignal): Promise<void> {
+    const key = crRoundKey(o);
+    if (key === null || !strc.fetchPriceAt) return;
+    // 实盘引擎的现价来自 Binance，只有 Binance K 线基准能与之配对；
+    // 已缓存的是 Hyperliquid 基准时继续按冷却间隔尝试换成 Binance 的。
+    const cached = strcRefs.get(key);
+    if (cached && cached.source !== 'hyperliquid_kline') return;
+    if (strcRefRetry?.key === key && now() < strcRefRetry.at) return;
+    try {
+      const hit = await strc.fetchPriceAt(o.cappedCrUpdatedAt!, 'binance', anySignal([signal], STRC_REF_TIMEOUT_MS));
+      if (hit && (!cached || hit.source !== 'hyperliquid_kline')) {
+        strcRefs.delete(key);
+        strcRefs.set(key, hit);
+        while (strcRefs.size > 4) strcRefs.delete(strcRefs.keys().next().value!);
+      }
+      if (hit && hit.source !== 'hyperliquid_kline') {
+        strcRefRetry = null;
+        return;
+      }
+    } catch {
+      if (signal.aborted) return;
+    }
+    if (strcRefs.has(key)) {
+      strcRefRetry = { key, at: now() + STRC_REF_RETRY_MS };
+      return;
+    }
+    if (strcRefRetry?.key !== key) log(`apyx: 未取到 CR 轮次 ${o.cappedCrRoundId} 更新时刻的 STRC 基准价，实时理论 CR 暂不计算，每 ${STRC_REF_RETRY_MS / 1000} 秒重试`);
+    strcRefRetry = { key, at: now() + STRC_REF_RETRY_MS };
   }
 
   function buildSnapshotView(t: number): ApyxSnapshotView {
@@ -234,9 +291,13 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       || (!morphoHealth.ok && t - morphoHealth.at > Math.max(180_000, activePollMs * 3));
     const visibleMorphoMarkets = morphoExpired ? [] : lastMorphoMarkets;
 
+    const strcRef = currentStrcRef(onchain);
+    const strcVsRefPct = strcRef !== null && strcComparison.markPrice !== null
+      ? roundNum(((strcComparison.markPrice - strcRef.price) / strcRef.price) * 100, 2)
+      : null;
     const estimatedLiveCr = computeOffHoursAnchor(
       cappedCr,
-      strcOracleUsd,
+      strcRef?.price ?? null,
       strcComparison.markPrice,
       true,
       APYX_REFERENCE.offHoursBeta,
@@ -285,6 +346,10 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         cappedCrOffHours,
         strcOracleUsd,
         strcOracleUpdatedAt: onchain?.strcOracleUpdatedAt ?? null,
+        strcRefUsd: strcRef?.price ?? null,
+        strcRefAt: strcRef?.at ?? null,
+        strcRefSource: strcRef?.source ?? null,
+        strcVsRefPct,
         apyOfficialNavUsd,
         cappedCrAtCap,
         estimatedLiveCr,
@@ -314,7 +379,11 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       strc.fetchComparison(lastOnchain?.strcOracleUsd ?? null, mergedSignal),
     ]);
 
+    // 先取好新轮次的基准价再切换链上快照，避免两者之间的读取看到缺基准的新轮次。
+    // 健康时间戳取两路采集完成的时刻，不被基准价读取的耗时放宽。
     const tRpc = now();
+    if (rpcRes.status === 'fulfilled') await refreshStrcRef(rpcRes.value, mergedSignal);
+
     let rpcSucceeded = false;
     if (rpcRes.status === 'fulfilled') {
       lastOnchain = rpcRes.value;
@@ -338,7 +407,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       const outcome = strcRes.value;
       if (outcome.ok) {
         lastStrc = outcome.comparison;
-        strcHealth = { ok: true, at: now(), error: null, detail: outcome.detail };
+        strcHealth = { ok: true, at: tRpc, error: null, detail: outcome.detail };
         strcSucceeded = true;
       } else {
         strcHealth = { ok: false, at: strcHealth.at, error: outcome.error, detail: outcome.detail };

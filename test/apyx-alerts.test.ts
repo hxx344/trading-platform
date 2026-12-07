@@ -112,6 +112,7 @@ function makeSnapshot(overrides: {
       cappedCrOffHours: false,
       strcOracleUsd: 96,
       strcOracleUpdatedAt: at - 120_000,
+      strcRefUsd: 96, strcRefAt: at - 120_000, strcRefSource: 'chainlink', strcVsRefPct: null,
       apyOfficialNavUsd: cappedCr * apyVaultRate,
       cappedCrAtCap: cappedCr >= 0.9999,
       estimatedLiveCr,

@@ -286,7 +286,7 @@ test('真实 HTTP 宿主集成：ReadViewCache 204 协商、会话/CSRF 鉴权�
     staleAfterMs: 180_000, stale: false, pollIntervalMs: 30_000, activeViewer: true,
     sources: { rpc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, morpho: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' }, strc: { ok: true, at: 1_775_386_000_000, error: null, detail: 'mock' } },
     storage: { persisted: false, degraded: false, error: null, oracleRounds: 1, sampleCount: 1, backfillState: 'done', oldestOracleAt: 1, latestOracleAt: 1, oldestSampleAt: 1, latestSampleAt: 1 },
-    protocol: { apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80, cappedCr: 0.89, cappedCrRoundId: '1', cappedCrUpdatedAt: 1, cappedCrOffHours: false, cappedCrAtCap: false, strcOracleUsd: 87, strcOracleUpdatedAt: 1, apyOfficialNavUsd: 1.3, estimatedLiveCr: 0.89, estimatedLiveBeta: 0.8 },
+    protocol: { apxTotalSupply: 1, apyTotalSupply: 1, apyTotalAssetsInApx: 1, apyVaultRate: 1.47, stakedSharePct: 80, cappedCr: 0.89, cappedCrRoundId: '1', cappedCrUpdatedAt: 1, cappedCrOffHours: false, cappedCrAtCap: false, strcOracleUsd: 87, strcOracleUpdatedAt: 1, strcRefUsd: 87, strcRefAt: 1, strcRefSource: 'chainlink', strcVsRefPct: null, apyOfficialNavUsd: 1.3, estimatedLiveCr: 0.89, estimatedLiveBeta: 0.8 },
     ratios: { apxToCr: 0.95, apxToCrDiscountPct: -5, zone: 'stress', apxToEstimatedCr: null, apxToEstimatedCrDiscountPct: null, apyToVault: 0.98, apyToVaultDiscountPct: -2, apyImpliedUsd: 1.23, apyToOfficialNav: 0.94, apyToOfficialNavDiscountPct: -6, apxToStrc100: 0.97, apxToStrc100DiscountPct: -3, reversionToMedianPct: 3.8 },
     reference: APYX_REFERENCE,
     curves: {

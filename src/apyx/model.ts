@@ -31,11 +31,17 @@ export interface ApyxProtocolMetrics {
   /** Chainlink STRC/USD 喂价（0xf4d2...8d23）。 */
   strcOracleUsd: number | null;
   strcOracleUpdatedAt: number | null;
+  /** 当前 CR 轮次更新时刻的 STRC 价格，是实时理论 CR 的折算基准；取不到时为 null。 */
+  strcRefUsd: number | null;
+  strcRefAt: number | null;
+  strcRefSource: StrcRefSource | null;
+  /** STRC 永续现价相对 strcRefUsd 的涨跌幅（%）。 */
+  strcVsRefPct: number | null;
   /** 理论 apyUSD 官方净值（美元）= cappedCr * apyVaultRate。 */
   apyOfficialNavUsd: number | null;
   /** 链上 Capped CR 是否处于 1.00 封顶区间（此时向下折算偏保守）。 */
   cappedCrAtCap: boolean;
-  /** 全天候实时理论 CR（只要同时有链上 Capped CR、STRC/USD 预言机基价与新鲜 STRC 永续价即可计算，不覆盖官方 CR）。 */
+  /** 全天候实时理论 CR（需要链上 Capped CR、该轮次更新时刻的 STRC 基准价与新鲜 STRC 永续价，不覆盖官方 CR）。 */
   estimatedLiveCr: number | null;
   estimatedLiveBeta: number;
 }
@@ -122,6 +128,8 @@ export interface StrcVenueQuote {
   fundingIntervalHours: number | null;
   updatedAt: number | null;
 }
+
+export type StrcRefSource = 'binance_kline' | 'hyperliquid_kline' | 'chainlink';
 
 export interface StrcComparisonMetrics {
   source: 'monitor' | 'binance_public' | 'hyperliquid_public' | 'none';
@@ -266,19 +274,19 @@ export function classifyRatioZone(apxToCr: number | null): ApyxRatioZone {
 
 /**
  * 全天候实时理论 CR 估算（docs/apyx.md）：
- * 只要同时具备链上 Capped CR、Chainlink STRC/USD 基价与新鲜 STRC 永续现价，即按 β=0.80 折算实时理论 CR，
+ * 只要同时具备链上 Capped CR、该 CR 轮次更新时刻的 STRC 基准价与新鲜 STRC 永续现价，即按 β=0.80 折算实时理论 CR，
  * 上限封顶 1.0，绝不覆盖官方链上 Capped CR。保留 offHours 参数位兼容既有调用签名（忽略开关限制）。
  */
 export function computeOffHoursAnchor(
   cappedCr: number | null,
-  strcOracleUsd: number | null,
+  strcRefUsd: number | null,
   strcPerpUsd: number | null,
   _offHours = true,
   beta = APYX_REFERENCE.offHoursBeta,
 ): number | null {
-  if (cappedCr === null || strcOracleUsd === null || strcPerpUsd === null) return null;
-  if (cappedCr <= 0 || strcOracleUsd <= 0 || strcPerpUsd <= 0) return null;
-  const delta = (strcPerpUsd - strcOracleUsd) / strcOracleUsd;
+  if (cappedCr === null || strcRefUsd === null || strcPerpUsd === null) return null;
+  if (cappedCr <= 0 || strcRefUsd <= 0 || strcPerpUsd <= 0) return null;
+  const delta = (strcPerpUsd - strcRefUsd) / strcRefUsd;
   const est = cappedCr * (1 + beta * delta);
   if (!Number.isFinite(est) || est <= 0) return null;
   return roundNum(Math.min(APYX_REFERENCE.peg, est), 6);

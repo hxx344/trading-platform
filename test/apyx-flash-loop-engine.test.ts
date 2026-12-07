@@ -168,7 +168,9 @@ function makeSnapshot(overrides: {
       cappedCrUpdatedAt: overrides.cappedCrOffHours ? t - 3 * 3_600_000 : t - 60_000,
       cappedCrOffHours: overrides.cappedCrOffHours ?? false,
       cappedCrAtCap: cappedCr >= 0.9999,
-      strcOracleUsd, strcOracleUpdatedAt: t - 60_000, apyOfficialNavUsd: cappedCr * vaultRate,
+      strcOracleUsd, strcOracleUpdatedAt: t - 60_000,
+      strcRefUsd: strcOracleUsd, strcRefAt: t - 60_000, strcRefSource: 'chainlink', strcVsRefPct: null,
+      apyOfficialNavUsd: cappedCr * vaultRate,
       estimatedLiveCr: strcMark !== null ? cappedCr * (1 + 0.8 * (strcMark - strcOracleUsd) / strcOracleUsd) : null,
       estimatedLiveBeta: 0.8,
     },
@@ -4025,6 +4027,55 @@ test('R3 Round-2 复审回归 [P1-A / P1-B / P1-C / P2-1]：refreshWalletOnchain
     await new Promise(r => setTimeout(r, 25));
     assert.equal(builderCalls.length, 0, 'P1-B: 自动平仓规划期间 stop() 必须取消签名广播');
     assert.equal(chain.sendRawTxCalls, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('循环贷定价锚按喂价更新时间判断基准是否同一轮，不受 CR 小数位处理差异影响', async () => {
+  const dir = tempDir();
+  FakeWebSocket.instances = [];
+  const nowMs = 1_800_000_000_000;
+  // 原始值第 7、8 位不小于 50：钱包截断得 0.927728，采集快照四舍五入得 0.927729
+  const chain = defaultMockChain({ cr: 92_772_850n });
+  const build = (crUpdatedAt: number) => {
+    const s = makeSnapshot({ now: nowMs, cappedCr: 0.927729, strcOracleUsd: 100, strcMark: 90, apxBuy: 0.8 });
+    s.protocol.cappedCrUpdatedAt = crUpdatedAt;
+    return s;
+  };
+  const walletRoundAt = 1_799_999_900_000;
+  let snap = build(walletRoundAt);
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: makeFakeBinance({ bid: '90.00', ask: '90.20', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: makeRouterAndBuilderFetch({
+      paraswapOpenOut: 5_000n * 10n ** 18n,
+      pendleOpenOut: 4_900n * 10n ** 18n,
+      paraswapCloseOut: 5_000n * 1_000_000n,
+      pendleCloseOut: 5_100n * 1_000_000n,
+      builderAccepts: true,
+      builderCalls: [],
+    }),
+    WebSocketImpl: FakeWebSocket as unknown as WebSocketConstructor,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    const same = engine.stateView().anchor;
+    assert.equal(same.cappedCr, 0.927728);
+    assert.ok(same.liveEstimatedCr !== null && Math.abs(same.liveEstimatedCr - 0.927728 * 0.92) < 1e-5, `liveEstimatedCr=${same.liveEstimatedCr}`);
+
+    // 采集快照还停在上一轮：基准不属于钱包读到的这一轮，按缺失处理
+    snap = build(walletRoundAt - 3_600_000);
+    const other = engine.stateView().anchor;
+    assert.equal(other.liveEstimatedCr, null);
+    assert.equal(other.effectiveAnchorCr, 0.927728);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });

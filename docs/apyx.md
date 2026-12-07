@@ -69,7 +69,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
 
 - **`apxUSD / 链上 CR`**（核心脱锚比率）：`apxUSD 现货中间价 / Capped CR`（`apxUsdc.spotMidPrice / cappedCr`）。
   - 历史参考带（2026-07-30 至 12-05，128 天实证）：平稳期中位数 **`0.9896`**、全期中位数 **`0.9865`**、压力期中位数 **`0.9775`**、P5 极端线 **`0.9432`**；`≤ 0.94` 标为高关注接针区。
-- **`apxUSD / 实时理论 CR（β=0.80）`**：只要存在有效 Chainlink `Capped CR`、Chainlink `STRC/USD` 基价与新鲜 STRC 永续现价，即**全天候 24/7** 按 `clamp(CR × (1 + 0.80 × (STRC_perp / STRC_oracle − 1)), 0, 1.0)` 实时折算理论赎回净值（`β = 0.80` 对应 Apyx 官网约 78.53% STRC / 21.31% 现金储备结构），并单独展示 `apxUSD / 实时理论 CR` 脱锚折价与 STRC 相对预言机涨跌幅，**绝不覆盖**官方链上 `Capped CR`；当 `Capped CR ≥ 0.9999`（`cappedCrAtCap`）时提示官方 CR 已受 1.00 封顶约束，向下折算属保守估计。
+- **`apxUSD / 实时理论 CR（β=0.80）`**：只要存在有效 Chainlink `Capped CR`、该 CR 轮次更新时刻的 STRC 基准价 `STRC_ref`（取法见 §6.6）与新鲜 STRC 永续现价，即**全天候 24/7** 按 `clamp(CR × (1 + 0.80 × (STRC_perp / STRC_ref − 1)), 0, 1.0)` 实时折算理论赎回净值（`β = 0.80` 对应 Apyx 官网约 78.53% STRC / 21.31% 现金储备结构），并单独展示 `apxUSD / 实时理论 CR` 脱锚折价与 STRC 相对预言机涨跌幅，**绝不覆盖**官方链上 `Capped CR`；当 `Capped CR ≥ 0.9999`（`cappedCrAtCap`）时提示官方 CR 已受 1.00 封顶约束，向下折算属保守估计。
 - **`apyUSD 市场汇率 / 金库净值`**：`Curve(apyUSD/apxUSD) / convertToAssets(1e18)`，反映因 20 天解锁冷却期导致的二级市场折溢价。
 - **`apyUSD 隐含美元价 / 官方 NAV`**：`(Curve_apyUSD_in_apx × Curve_apxUSD_in_USDC) / (CR × convertToAssets(1e18))`，反映 `apyUSD` 相对底层官方净值的综合折价。
 - **`apxUSD / (STRC / 100)`**：对照指标，仅用于观察现金缓冲阻尼与 STRC 对冲基差。
@@ -130,7 +130,7 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
   - `GPv2VaultRelayer`：`0xC92E8bdf79f0507f65a392b0ab4667716BFE0110`（唯一允许 ERC-20 `approve` 的 spender）
   - CoW 主网 OrderBook API：`https://api.cow.fi/mainnet`（`POST /api/v1/orders`、`DELETE /api/v1/orders`、`GET /api/v1/orders/{uid}`、`GET /api/v1/account/{owner}/orders`）
 - **保守实时定价锚**：
-  - 官方 Chainlink `Capped CR` 为上限；当同时存在新鲜 STRC 永续现价与 Chainlink `STRC/USD` 基价时，折算 `liveEstimatedCr = clamp(cappedCr × (1 + β × (STRC_perp / STRC_oracle - 1)), 0, 1.0)`（$\beta = 0.80$），**实盘挂单定价锚取 `min(cappedCr, liveEstimatedCr)`**——盘中或休市 STRC 下跌时立即下调挂单买价防被逆向成交，且绝不高于官方 `Capped CR`、绝不跟随 Curve 盘口追高。
+  - 官方 Chainlink `Capped CR` 为上限；当同时存在新鲜 STRC 永续现价与该 CR 轮次更新时刻的 STRC 基准价 `STRC_ref`（§6.6）时，折算 `liveEstimatedCr = clamp(cappedCr × (1 + β × (STRC_perp / STRC_ref - 1)), 0, 1.0)`（$\beta = 0.80$），**实盘挂单定价锚取 `min(cappedCr, liveEstimatedCr)`**——盘中或休市 STRC 下跌时立即下调挂单买价防被逆向成交，且绝不高于官方 `Capped CR`、绝不跟随 Curve 盘口追高。
   - 美股休市（`cappedCrOffHours === true`，链上 CR 超 2 小时未更新）且 STRC 永续报价缺失或过期时，拒绝挂新买单、撤销活动开仓单并按 fail-closed 暂停挂出非紧急自动退出卖单（详见 §8.7）。
 - **三档梯度买单与短有效期滚动重挂**：
   - 默认三档脱锚折价：**`-8.0%` / `-10.0%` / `-12.0%`**（所有买单折价下限硬约束 `>= 8.0%` 相对实时锚），默认单档保守起步 **`500 / 1,000 / 1,500 USDC`**、总在途+持仓硬上限 **`3,000 USDC`**（均可在页面调大或调整档位）。
@@ -205,6 +205,39 @@ EOA 以热钱包、Vault 以金库作为订单所有者和收款人。单笔查�
 结案按各委托累计成交账重建该方向的仓位均价，手续费沿用 0.045% 估算。原委托、原仓位、回执摘要及文件 SHA-256 与结案结果在同一事务保存。重复输入同一文件只结案一次。逐笔核清后重启，正常启动检查仍会核对原账户实际仓位和挂单。
 
 风险涉及真实钱包卖币、Binance 开平空与跨进程重启。回滚基线为 `v0.195.0`。回退前停止实盘，按订单 UID 和 Binance 客户端单号核清两腿并结清敞口。停服备份执行库、WAL 与钱包配置后再回退。仍有未知单时保持停服并保留较新账本。
+
+### 6.6 实时理论 CR 的 STRC 基准价对齐到 CR 轮次更新时刻（v0.203.1，R3，回滚版本 v0.203.0）
+
+**问题。** 官方 `Capped CR` 在美股盘前和夜盘也会更新，Chainlink `STRC / USD` 只在常规交易时段更新。旧公式用永续现价除以 Chainlink `STRC / USD` 最新值，等于把 CR 已经反映的 STRC 涨跌再算一遍。2026-12-07 08:22 UTC 的实况：CR 在 06:50 更新为 `0.927728`，Chainlink STRC 仍停在上周五收盘的 `87.10`，永续 `91.66`，旧公式得出 `0.968`，正确值在 `0.925` 到 `0.929` 之间。
+
+**用户可见变化。**
+
+- 行情监控的「实时理论 CR」和 `apxUSD / 理论 CR` 折价改按同一时间基准计算，标签由「STRC vs 预言机」改为「STRC 较 CR 更新时」，协议栏显示所用基准价。
+- 「低于 / 高于实时 CR 超阈」飞书告警按新口径评估，文案同步改为「较 CR 更新时」。
+- CoW 买单、退出卖单与循环贷的保守定价锚 `min(cappedCr, liveEstimatedCr)` 使用同一基准。旧口径有两个方向的偏差。CR 已随 STRC 下调、Chainlink STRC 仍是更高的旧值时，锚被压得过低：买单偏保守，非紧急退出的触发比率和底线偏低。CR 已随 STRC 上调、Chainlink STRC 仍是更低的旧值时，旧口径算出的实时 CR 偏高（上面的实况约高 4%），永续随后回落也压不低锚，买价失去这段下跌保护；新口径下永续低于 CR 更新时刻的价格就会压低锚。
+
+**做法。**
+
+- 基准价 `strcRefUsd` 取 `cappedCrUpdatedAt` 所在分钟的 STRC 永续 1 分钟 K 线：前半分钟用开盘价，后半分钟用收盘价。来源依次为 Binance `GET /fapi/v1/markPriceKlines`（标记价）与 Hyperliquid `candleSnapshot`（`xyz:STRC`，成交价），先读 Binance。返回的 K 线开盘时间与请求分钟不一致时拒收。
+- 两处都取不到时，只有 Chainlink `STRC / USD` 的更新时间与 CR 轮次相差不超过 5 分钟才用它作基准，否则 `strcRefUsd` 为空。
+- 基准价按 `轮次号:更新时间` 缓存在内存，取到 Binance 基准后该轮次不再读取，保留最近 4 个轮次。失败后 60 秒内不重试。新轮次的基准价先于链上快照切换写入，轮次之间不沿用旧基准。
+- 快照 `protocol` 增加 `strcRefUsd`、`strcRefAt`、`strcRefSource`、`strcVsRefPct`。`strc.perpVsOraclePct` 保留原义（永续对 Chainlink STRC），只用于「STRC 永续合约对照」栏。
+- `computeConservativeAnchor` 的入参 `strcOracleUsd` 改名 `strcRefUsd`，公式和 β 不变。七处调用经 `anchorStrcRef` 取基准：引擎现价来自 Binance 执行连接器的盘口，基准来源是 Hyperliquid K 线时两者不是同一场所，两所价差会按 β 进入锚，这种组合下基准按缺失处理。Binance K 线和时刻对齐的 Chainlink 基准照常使用。
+- 循环贷引擎用钱包自读的 `cappedCr` 定价，只有钱包读到的喂价更新时间与采集快照的 `cappedCrUpdatedAt` 相同（同一轮次）时才用快照里的基准，否则按缺失处理；钱包没读到 CR、改用快照 CR 时直接用快照的基准。不比较 CR 数值：钱包对 CR 截断到 6 位小数，采集快照四舍五入，同一轮次的数值也可能差 `0.000001`。
+- 采集每轮先读 Binance K 线。只取到 Hyperliquid 基准时照常缓存并用于页面和告警，之后至少间隔 60 秒再试一次 Binance，取到就覆盖。
+- 基准价读取有 5 秒总时限，采集健康时间戳取链上与行情两路读取完成的时刻，不被基准价读取的耗时放宽。同一轮次取不到基准时写一条日志，之后至少间隔 60 秒重试，不重复写。
+
+**缺基准时的行为。** `estimatedLiveCr` 为空，页面只显示官方 CR，实时 CR 告警不评估。休市（CR 超过两小时未更新）时按原规则拒绝挂新买单并暂停非紧急退出卖单。CR 两小时内更新过时，定价锚退回 `cappedCr`，此时锚不再随 STRC 永续下跌而降低，最长持续到基准取到或 CR 满两小时未更新为止。缺基准没有单独的飞书告警和健康状态，只有上面那条日志。
+
+**已知局限。** 页面的实时理论 CR、告警和观察模式用行情监控的主参考场所现价，基准可能来自另一场所的 K 线，两所价差会按 β 带入显示值，不影响实盘定价。循环贷在观察模式或未配置对冲账户时，现价取自行情监控，Hyperliquid 基准仍会被丢弃，方向偏保守。CR 更新时刻落在尚未收盘的那一分钟后半段时，基准取读取那一刻的价格，偏差不超过一分钟内的波动。
+
+**影响面。** `src/apyx/model.ts`、`strc.ts`、`feed.ts`、`exec-types.ts`、`exec-engine.ts`、`flash-loop-engine.ts`、`alerts.ts`、`web/src/ApyxPage.tsx`、`scripts/dev-apyx.ts` 及对应测试。不改数据库、配置、钱包文件、合约和部署脚本。
+
+**回滚。** `sudo bash install.sh --version v0.203.0`，无数据迁移，直接回退即可。
+
+**本次不做。** 不改 β、对冲比率和档位参数；不把基准价落库（重启后按当前轮次重新读取 K 线）；按 `apxUSD / (STRC/100)` 简化开仓条件的方案另行决定。
+
+**未在真实环境验证。** 本机访问不了 Binance，`markPriceKlines` 只用替身应答测过；Hyperliquid `candleSnapshot` 用真实接口读过 2026-12-07 06:50 的 K 线（`92.099`）。未在实盘上观察定价锚变化。CR 轮次的 `updatedAt` 与协议内部取 STRC 价的时刻之间的差值未核实，差值内的 STRC 波动仍会带入实时 CR。
 
 ## 7 Apyx 飞书行情与砸盘监控（v0.188.0，R2）
 

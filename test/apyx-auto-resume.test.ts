@@ -120,7 +120,9 @@ function makeSnapshot(now: number, overrides: { morphoBorrowApy?: number; rpcOk?
       apxTotalSupply: 70_000_000, apyTotalSupply: 40_000_000, apyTotalAssetsInApx: 58_000_000,
       apyVaultRate: 1.45, stakedSharePct: 82, cappedCr: 0.99, cappedCrRoundId: '100',
       cappedCrUpdatedAt: now - 60_000, cappedCrOffHours: false, cappedCrAtCap: false,
-      strcOracleUsd: 100, strcOracleUpdatedAt: now - 60_000, apyOfficialNavUsd: 0.99 * 1.45,
+      strcOracleUsd: 100, strcOracleUpdatedAt: now - 60_000,
+      strcRefUsd: 100, strcRefAt: now - 60_000, strcRefSource: 'chainlink', strcVsRefPct: null,
+      apyOfficialNavUsd: 0.99 * 1.45,
       estimatedLiveCr: 0.99, estimatedLiveBeta: 0.8,
     },
     ratios: {

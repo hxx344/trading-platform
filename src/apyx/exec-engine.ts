@@ -24,6 +24,7 @@ import { ApyxExecStore, cowProofKey, type CowBlockProof } from './exec-store.ts'
 import { restoreCowProof, type CowProofProgress } from './cow-finality.ts';
 import {
   computeBuyOrderAmounts,
+  anchorStrcRef,
   computeConservativeAnchor,
   computeExitSellPricing,
   computeSellOrderAmounts,
@@ -2365,7 +2366,7 @@ export class ApyxExecEngine {
     const anchor = computeConservativeAnchor({
       cappedCr: snap.protocol.cappedCr,
       cappedCrOffHours: snap.protocol.cappedCrOffHours,
-      strcOracleUsd: snap.protocol.strcOracleUsd,
+      strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
       strcLiveUsd: strcLive.price,
       minCappedCr: cfg.minCappedCr,
     });
@@ -4172,7 +4173,7 @@ export class ApyxExecEngine {
       const anchor = computeConservativeAnchor({
         cappedCr: snap.protocol.cappedCr,
         cappedCrOffHours: snap.protocol.cappedCrOffHours,
-        strcOracleUsd: snap.protocol.strcOracleUsd,
+        strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
         strcLiveUsd: strcLive.price,
         minCappedCr: cfg.minCappedCr,
       });
@@ -4271,7 +4272,7 @@ export class ApyxExecEngine {
         const anchor = computeConservativeAnchor({
           cappedCr: snap.protocol.cappedCr,
           cappedCrOffHours: snap.protocol.cappedCrOffHours,
-          strcOracleUsd: snap.protocol.strcOracleUsd,
+          strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
           strcLiveUsd: strcLive.price,
           minCappedCr: latestCfg.minCappedCr,
         });
@@ -4423,7 +4424,7 @@ export class ApyxExecEngine {
       const anchor = computeConservativeAnchor({
         cappedCr: snap.protocol.cappedCr,
         cappedCrOffHours: snap.protocol.cappedCrOffHours,
-        strcOracleUsd: snap.protocol.strcOracleUsd,
+        strcRefUsd: anchorStrcRef(snap.protocol, strcLive.source === 'binance_connector'),
         strcLiveUsd: strcLive.price,
         minCappedCr: latestCfg.minCappedCr,
       });
@@ -4815,7 +4816,7 @@ export class ApyxExecEngine {
         hedgePrice = this.resolveFreshStrcPrice('live', market, this.hedger.lastBook(), stepNowMs, cfg.maxStrcStaleSec * 1000).price;
         if (hedgePrice === null || computeConservativeAnchor({
           cappedCr: market.protocol.cappedCr, cappedCrOffHours: market.protocol.cappedCrOffHours,
-          strcOracleUsd: market.protocol.strcOracleUsd, strcLiveUsd: hedgePrice, minCappedCr: cfg.minCappedCr,
+          strcRefUsd: anchorStrcRef(market.protocol, true), strcLiveUsd: hedgePrice, minCappedCr: cfg.minCappedCr,
         }).anchorCr !== anchorCr) break;
       }
 
@@ -5416,7 +5417,7 @@ export class ApyxExecEngine {
     const anchor = computeConservativeAnchor({
       cappedCr: snap.protocol.cappedCr,
       cappedCrOffHours: snap.protocol.cappedCrOffHours,
-      strcOracleUsd: snap.protocol.strcOracleUsd,
+      strcRefUsd: anchorStrcRef(snap.protocol, book !== null),
       strcLiveUsd: strcRefPrice,
       minCappedCr: cfg.minCappedCr,
     });

@@ -1035,3 +1035,291 @@ test('Apyx 存储缓存与 feed.history 时间戳锚定：稳定命中且写入/
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function refOnchain(over: { cappedCr: number; roundAgg: bigint; cappedCrUpdatedAt: number; strcOracleUsd: number; strcOracleUpdatedAt: number; at: number }) {
+  const pool = (id: 'apx_usdc' | 'apy_apx', mid: number) => ({
+    id, name: id, address: id === 'apx_usdc' ? APYX_CONTRACTS.curveApxUsdc : APYX_CONTRACTS.curveApyApx,
+    baseSymbol: id === 'apx_usdc' ? 'apxUSD' : 'apyUSD', quoteSymbol: id === 'apx_usdc' ? 'USDC' : 'apxUSD', coinsVerified: true,
+    baseBalance: 2_000_000, quoteBalance: 2_000_000, quoteSharePct: 50, tvlUsd: 4_000_000,
+    spotBuyPrice: mid + 0.001, spotSellPrice: mid - 0.001, spotMidPrice: mid, spotSpreadBps: 20, tiers: [],
+  });
+  return {
+    endpointLabel: 'mock-rpc', blockNumber: 24_900_000, blockTimestamp: over.at,
+    apxTotalSupply: 70_000_000, apyTotalSupply: 40_000_000, apyTotalAssetsInApx: 58_784_000, apyVaultRate: 1.4696, stakedSharePct: 83.98,
+    cappedCr: over.cappedCr, cappedCrRoundId: ((1n << 64n) | over.roundAgg).toString(), cappedCrUpdatedAt: over.cappedCrUpdatedAt,
+    strcOracleUsd: over.strcOracleUsd, strcOracleUpdatedAt: over.strcOracleUpdatedAt,
+    flashLoanCaps: { apyUsd: 1, apxUsd: 1, usdc: 1 },
+    curves: { apxUsdc: pool('apx_usdc', 0.9032), apyApx: pool('apy_apx', 1.449) },
+    morphoCoreMarkets: new Map(),
+  };
+}
+
+test('实时理论 CR 的 STRC 基准取 CR 轮次更新时刻的价格，不把 CR 已反映的涨幅再算一遍', async () => {
+  // 2026-12-07 实况：CR 在盘前已更新到 0.927728，Chainlink STRC/USD 仍停在上周五收盘 87.10，永续 91.66
+  let t = Date.parse('2026-12-07T08:22:50Z');
+  let crAt = Date.parse('2026-12-07T06:50:47Z');
+  let cr = 0.927728;
+  let roundAgg = 805n;
+  let klineOk = true;
+  const klineCalls: number[] = [];
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return refOnchain({ cappedCr: cr, roundAgg, cappedCrUpdatedAt: crAt, strcOracleUsd: 87.1004, strcOracleUpdatedAt: Date.parse('2026-12-04T21:00:35Z'), at: t });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return {
+          ok: true,
+          comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 91.66, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 5.24, venues: [] },
+          error: null, detail: 'mock',
+        };
+      },
+      async fetchPriceAt(atMs, preferVenue) {
+        klineCalls.push(atMs);
+        assert.equal(preferVenue === null || preferVenue === 'binance', true);
+        return klineOk ? { price: 91.5, at: atMs, source: 'binance_kline' } : null;
+      },
+    },
+  });
+
+  const s1 = await feed.pollOnce();
+  assert.deepEqual(klineCalls, [crAt]);
+  assert.equal(s1.protocol.strcRefUsd, 91.5);
+  assert.equal(s1.protocol.strcRefAt, crAt);
+  assert.equal(s1.protocol.strcRefSource, 'binance_kline');
+  assert.equal(s1.protocol.strcVsRefPct, 0.17);
+  assert.equal(s1.strc.perpVsOraclePct, 5.23);
+  // 旧算法给出 0.927728 × (1 + 0.8 × 5.24%) ≈ 0.9666；同一时间基准下应贴近官方 CR
+  assert.equal(s1.protocol.estimatedLiveCr, 0.929026);
+  assert.ok(Math.abs(s1.ratios.apxToEstimatedCrDiscountPct! - s1.ratios.apxToCrDiscountPct!) < 0.2);
+
+  // 同一轮次不重复取基准价
+  t += 30_000;
+  await feed.pollOnce();
+  assert.equal(klineCalls.length, 1);
+
+  // 新轮次取不到 K 线、Chainlink 又不是同一时刻：不沿用上一轮基准，实时理论 CR 置空
+  t += 30_000;
+  roundAgg = 806n; cr = 0.9301; crAt = t - 20_000; klineOk = false;
+  const s3 = await feed.pollOnce();
+  assert.equal(klineCalls.length, 2);
+  assert.equal(s3.protocol.strcRefUsd, null);
+  assert.equal(s3.protocol.strcVsRefPct, null);
+  assert.equal(s3.protocol.estimatedLiveCr, null);
+  assert.equal(s3.ratios.apxToEstimatedCr, null);
+
+  // 失败后 60 秒内不重试，之后补取成功
+  t += 30_000;
+  await feed.pollOnce();
+  assert.equal(klineCalls.length, 2);
+  t += 31_000;
+  klineOk = true;
+  const s5 = await feed.pollOnce();
+  assert.equal(klineCalls.length, 3);
+  assert.equal(s5.protocol.strcRefUsd, 91.5);
+  assert.ok(s5.protocol.estimatedLiveCr !== null && Math.abs(s5.protocol.estimatedLiveCr - 0.9301) < 0.003);
+  feed.close();
+});
+
+test('未提供历史 K 线时，只有 Chainlink STRC 与 CR 同一时刻更新才用作基准', async () => {
+  const t = 1_775_386_000_000;
+  let oracleLagMs = 4 * 60_000;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: () => {},
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return refOnchain({ cappedCr: 0.95, roundAgg: 9n, cappedCrUpdatedAt: t - 3_600_000, strcOracleUsd: 90, strcOracleUpdatedAt: t - 3_600_000 - oracleLagMs, at: t });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 85.5, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: -5, venues: [] }, error: null, detail: 'mock' };
+      },
+    },
+  });
+  const aligned = await feed.pollOnce();
+  assert.equal(aligned.protocol.strcRefSource, 'chainlink');
+  assert.equal(aligned.protocol.strcRefUsd, 90);
+  assert.equal(aligned.protocol.estimatedLiveCr, 0.912); // 0.95 × (1 − 0.8 × 5%)
+
+  oracleLagMs = 6 * 60_000;
+  const lagged = await feed.pollOnce();
+  assert.equal(lagged.protocol.strcRefUsd, null);
+  assert.equal(lagged.protocol.estimatedLiveCr, null);
+  feed.close();
+});
+
+test('STRC 历史时刻价格：Binance 1 分钟标记价 K 线、开收盘取近端、错位拒收与 Hyperliquid 兜底', async () => {
+  const now = Date.parse('2026-12-07T08:00:00Z');
+  const minute = Date.parse('2026-12-07T06:50:00Z');
+  const urls: string[] = [];
+  const binance = createApyxStrcClient({
+    now: () => now,
+    fetchImpl: async url => {
+      urls.push(String(url));
+      return jsonResponse([[minute, '91.40', '91.70', '91.30', '91.60', '0', minute + 59_999]]);
+    },
+  });
+  const early = await binance.fetchPriceAt!(minute + 10_000, 'binance');
+  assert.deepEqual(early, { price: 91.4, at: minute + 10_000, source: 'binance_kline' });
+  assert.ok(urls[0].includes(`/fapi/v1/markPriceKlines?symbol=STRCUSDT&interval=1m&startTime=${minute}&limit=1`));
+  const late = await binance.fetchPriceAt!(minute + 47_000, 'binance');
+  assert.equal(late?.price, 91.6);
+  assert.equal(await binance.fetchPriceAt!(now + 3_600_000, 'binance'), null);
+
+  // Binance 返回了别的分钟（该分钟没有 K 线）：拒收并回落 Hyperliquid
+  const bodies: string[] = [];
+  const fallback = createApyxStrcClient({
+    now: () => now,
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('markPriceKlines')) return jsonResponse([[minute + 60_000, '92', '92', '92', '92']]);
+      bodies.push(String(init?.body));
+      return jsonResponse([{ t: minute, T: minute + 59_999, s: 'xyz:STRC', i: '1m', o: '91.45', c: '91.55' }]);
+    },
+  });
+  const hl = await fallback.fetchPriceAt!(minute + 47_000, 'binance');
+  assert.deepEqual(hl, { price: 91.55, at: minute + 47_000, source: 'hyperliquid_kline' });
+  assert.deepEqual(JSON.parse(bodies[0]), { type: 'candleSnapshot', req: { coin: 'xyz:STRC', interval: '1m', startTime: minute, endTime: minute + 59_999 } });
+
+  // 两处都取不到：返回 null，由调用方按缺基准处理
+  const none = createApyxStrcClient({ now: () => now, fetchImpl: async () => new Response('restricted', { status: 451 }) });
+  assert.equal(await none.fetchPriceAt!(minute, 'hyperliquid'), null);
+});
+
+test('STRC 历史价读取顺序跟随主参考场所，外部中止会向上抛出', async () => {
+  const now = Date.parse('2026-12-07T08:00:00Z');
+  const minute = Date.parse('2026-12-07T06:50:00Z');
+  const order: string[] = [];
+  const client = createApyxStrcClient({
+    now: () => now,
+    fetchImpl: async url => {
+      const binance = String(url).includes('markPriceKlines');
+      order.push(binance ? 'binance' : 'hyperliquid');
+      return binance
+        ? jsonResponse([[minute, '91.40', '91.70', '91.30', '91.60']])
+        : jsonResponse([{ t: minute, o: '91.45', c: '91.55' }]);
+    },
+  });
+  assert.equal((await client.fetchPriceAt!(minute, 'hyperliquid'))?.source, 'hyperliquid_kline');
+  assert.equal((await client.fetchPriceAt!(minute, null))?.source, 'binance_kline');
+  assert.deepEqual(order, ['hyperliquid', 'binance']);
+
+  const ctl = new AbortController();
+  const aborting = createApyxStrcClient({
+    now: () => now,
+    fetchImpl: async (_url, init) => {
+      ctl.abort(new DOMException('stop', 'AbortError'));
+      init?.signal?.throwIfAborted();
+      return jsonResponse([]);
+    },
+  });
+  await assert.rejects(() => aborting.fetchPriceAt!(minute, 'binance', ctl.signal), /stop/);
+});
+
+test('基准价读取的耗时不放宽采集时间戳，取不到时写一次日志', async () => {
+  let t = 1_775_386_000_000;
+  const crUpdatedAt = t - 600_000;
+  const logs: string[] = [];
+  const feed = createApyxFeed({
+    now: () => t,
+    log: line => { logs.push(line); },
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return refOnchain({ cappedCr: 0.95, roundAgg: 21n, cappedCrUpdatedAt: crUpdatedAt, strcOracleUsd: 90, strcOracleUpdatedAt: crUpdatedAt - 86_400_000, at: t });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return { ok: true, comparison: { source: 'monitor', primaryVenue: 'binance', markPrice: 89, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: -1.11, venues: [] }, error: null, detail: 'mock' };
+      },
+      async fetchPriceAt() {
+        t += 4_000; // 历史价接口慢
+        return null;
+      },
+    },
+  });
+  const started = t;
+  const s1 = await feed.pollOnce();
+  assert.equal(s1.sources.rpc.at, started);
+  assert.equal(s1.sources.strc.at, started);
+  assert.equal(s1.protocol.estimatedLiveCr, null);
+  assert.equal(logs.filter(l => l.includes('STRC 基准价')).length, 1);
+  // 同一轮次再次失败不重复写日志
+  t += 61_000;
+  await feed.pollOnce();
+  assert.equal(logs.filter(l => l.includes('STRC 基准价')).length, 1);
+  feed.close();
+});
+
+test('已缓存 Hyperliquid 基准时按冷却间隔继续尝试换成 Binance 基准', async () => {
+  let t = 1_775_386_000_000;
+  const crUpdatedAt = t - 600_000;
+  const calls: Array<string | null> = [];
+  const logs: string[] = [];
+  let binanceUp = false;
+  const feed = createApyxFeed({
+    now: () => t,
+    log: line => { logs.push(line); },
+    enableBackfill: false,
+    rpc: {
+      async fetchOnchainSnapshot() {
+        return refOnchain({ cappedCr: 0.95, roundAgg: 22n, cappedCrUpdatedAt: crUpdatedAt, strcOracleUsd: 90, strcOracleUpdatedAt: crUpdatedAt - 86_400_000, at: t });
+      },
+      async fetchOracleRoundsBatch() { return []; },
+    },
+    morpho: { async fetchMarkets() { return { ok: true, markets: [], error: null, detail: 'mock' }; } },
+    strc: {
+      async fetchComparison(oraclePrice) {
+        return { ok: true, comparison: { source: 'monitor', primaryVenue: 'hyperliquid', markPrice: 91, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 1.11, venues: [] }, error: null, detail: 'mock' };
+      },
+      async fetchPriceAt(at, preferVenue) {
+        calls.push(preferVenue);
+        return binanceUp
+          ? { price: 92.1, at, source: 'binance_kline' as const }
+          : { price: 92, at, source: 'hyperliquid_kline' as const };
+      },
+    },
+  });
+  const s1 = await feed.pollOnce();
+  assert.equal(s1.protocol.strcRefSource, 'hyperliquid_kline');
+  assert.equal(s1.protocol.strcRefUsd, 92);
+  assert.deepEqual(calls, ['binance']);
+
+  // 冷却期内不重复请求
+  t += 30_000;
+  await feed.pollOnce();
+  assert.equal(calls.length, 1);
+
+  // 冷却后 Binance 仍取不到：保留 Hyperliquid 基准
+  t += 31_000;
+  const s2 = await feed.pollOnce();
+  assert.equal(calls.length, 2);
+  assert.equal(s2.protocol.strcRefSource, 'hyperliquid_kline');
+
+  // Binance 恢复后覆盖，之后不再请求
+  binanceUp = true;
+  t += 61_000;
+  const s3 = await feed.pollOnce();
+  assert.equal(calls.length, 3);
+  assert.equal(s3.protocol.strcRefSource, 'binance_kline');
+  assert.equal(s3.protocol.strcRefUsd, 92.1);
+  t += 61_000;
+  await feed.pollOnce();
+  assert.equal(calls.length, 3);
+  assert.equal(logs.filter(l => l.includes('STRC 基准价')).length, 0);
+  feed.close();
+});

@@ -141,7 +141,9 @@ function makeSnapshot(overrides: {
       cappedCrUpdatedAt: overrides.cappedCrOffHours ? t - 3 * 3_600_000 : t - 60_000,
       cappedCrOffHours: overrides.cappedCrOffHours ?? false,
       cappedCrAtCap: cappedCr >= 0.9999,
-      strcOracleUsd, strcOracleUpdatedAt: t - 60_000, apyOfficialNavUsd: cappedCr * 1.45,
+      strcOracleUsd, strcOracleUpdatedAt: t - 60_000,
+      strcRefUsd: strcOracleUsd, strcRefAt: t - 60_000, strcRefSource: 'chainlink', strcVsRefPct: null,
+      apyOfficialNavUsd: cappedCr * 1.45,
       estimatedLiveCr: strcMark !== null ? cappedCr * (1 + 0.8 * (strcMark - strcOracleUsd) / strcOracleUsd) : null,
       estimatedLiveBeta: 0.8,
     },
@@ -6184,7 +6186,7 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
   const anchorDown = computeConservativeAnchor({
     cappedCr: 0.99,
     cappedCrOffHours: true,
-    strcOracleUsd: 100,
+    strcRefUsd: 100,
     strcLiveUsd: 93.75,
     minCappedCr: 0.85,
   });
@@ -6225,7 +6227,7 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
 
   // 边界 B：非紧急路径各类锚失效均须 fail-closed 拒挂
   const anchorOffHoursNoStrc = computeConservativeAnchor({
-    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: null, minCappedCr: 0.85,
+    cappedCr: 0.99, cappedCrOffHours: true, strcRefUsd: 100, strcLiveUsd: null, minCappedCr: 0.85,
   });
   const pB1 = computeExitSellPricing({
     curveSellPrice: 0.97, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
@@ -6235,7 +6237,7 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
   if (!pB1.ok) assert.equal(pB1.code, 'anchor_unavailable');
 
   const anchorNullCr = computeConservativeAnchor({
-    cappedCr: null, cappedCrOffHours: false, strcOracleUsd: 100, strcLiveUsd: 100, minCappedCr: 0.85,
+    cappedCr: null, cappedCrOffHours: false, strcRefUsd: 100, strcLiveUsd: 100, minCappedCr: 0.85,
   });
   const pB2 = computeExitSellPricing({
     curveSellPrice: 0.97, urgent: false, exitTargetRatio: 0.975, exitDiscountBps: 15,
@@ -6245,7 +6247,7 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
   if (!pB2.ok) assert.equal(pB2.code, 'anchor_unavailable');
 
   const anchorBelowMin = computeConservativeAnchor({
-    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: 80, minCappedCr: 0.85,
+    cappedCr: 0.99, cappedCrOffHours: true, strcRefUsd: 100, strcLiveUsd: 80, minCappedCr: 0.85,
   });
   assert.equal(anchorBelowMin.ok, false);
   assert.equal(anchorBelowMin.liveEstimatedCr, 0.8316);
@@ -6265,7 +6267,7 @@ test('退出卖单保守锚定价原语（computeExitSellPricing）：覆盖正�
 
   // 边界 C：STRC 盘外上涨（liveEstimatedCr > cappedCr）-> 保守锚封顶 cappedCr = 0.99
   const anchorUp = computeConservativeAnchor({
-    cappedCr: 0.99, cappedCrOffHours: true, strcOracleUsd: 100, strcLiveUsd: 106, minCappedCr: 0.85,
+    cappedCr: 0.99, cappedCrOffHours: true, strcRefUsd: 100, strcLiveUsd: 106, minCappedCr: 0.85,
   });
   assert.equal(anchorUp.ok, true);
   assert.equal(anchorUp.anchorCr, 0.99);

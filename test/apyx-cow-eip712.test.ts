@@ -19,6 +19,7 @@ import {
   unpackCowOrderUid,
 } from '../src/apyx/cow-eip712.ts';
 import {
+  anchorStrcRef,
   computeBuyOrderAmounts,
   computeConservativeAnchor,
   computeSellOrderAmounts,
@@ -313,7 +314,7 @@ test('保守定价锚、BigInt 舍入精度、STRC 对冲换算与配置硬边�
   const down = computeConservativeAnchor({
     cappedCr: 0.99,
     cappedCrOffHours: false,
-    strcOracleUsd: 100,
+    strcRefUsd: 100,
     strcLiveUsd: 95, // -5%, beta 0.8 => -4% => 0.99 * 0.96 = 0.9504
     minCappedCr: 0.85,
   });
@@ -324,7 +325,7 @@ test('保守定价锚、BigInt 舍入精度、STRC 对冲换算与配置硬边�
   const up = computeConservativeAnchor({
     cappedCr: 0.99,
     cappedCrOffHours: false,
-    strcOracleUsd: 100,
+    strcRefUsd: 100,
     strcLiveUsd: 105,
     minCappedCr: 0.85,
   });
@@ -336,7 +337,7 @@ test('保守定价锚、BigInt 舍入精度、STRC 对冲换算与配置硬边�
   const offMissing = computeConservativeAnchor({
     cappedCr: 0.99,
     cappedCrOffHours: true,
-    strcOracleUsd: 100,
+    strcRefUsd: 100,
     strcLiveUsd: null,
     minCappedCr: 0.85,
   });
@@ -771,4 +772,28 @@ test('Vault 钱包校验、静态护栏算术、minEthGas=0、Owner calldata、O
     cow.cancelOrders({ orderUids: [fakeOrder.orderUid], signature: '0x1234', signingScheme: 'eip1271' as unknown as 'eip712' }),
     /eip712/,
   );
+});
+
+test('缺 STRC 基准价与跨场所基准：非休市退回官方 CR，休市拒挂', () => {
+  // 非休市缺基准：不外推，锚等于官方 CR
+  const noRef = computeConservativeAnchor({ cappedCr: 0.93, cappedCrOffHours: false, strcRefUsd: null, strcLiveUsd: 88, minCappedCr: 0.85 });
+  assert.equal(noRef.ok, true);
+  assert.equal(noRef.anchorCr, 0.93);
+  assert.equal(noRef.liveEstimatedCr, null);
+  assert.equal(noRef.strcAdjusted, false);
+  // 休市缺基准：即使有新鲜现价也拒挂
+  const offNoRef = computeConservativeAnchor({ cappedCr: 0.93, cappedCrOffHours: true, strcRefUsd: null, strcLiveUsd: 88, minCappedCr: 0.85 });
+  assert.equal(offNoRef.ok, false);
+  assert.equal(offNoRef.anchorCr, null);
+
+  // 现价来自 Binance 连接器时不接受 Hyperliquid K 线基准，其余来源照用
+  const hl = { strcRefUsd: 92.1, strcRefSource: 'hyperliquid_kline' as const };
+  assert.equal(anchorStrcRef(hl, true), null);
+  assert.equal(anchorStrcRef(hl, false), 92.1);
+  assert.equal(anchorStrcRef({ strcRefUsd: 91.5, strcRefSource: 'binance_kline' }, true), 91.5);
+  assert.equal(anchorStrcRef({ strcRefUsd: 90, strcRefSource: 'chainlink' }, true), 90);
+  assert.equal(anchorStrcRef({ strcRefUsd: null, strcRefSource: null }, true), null);
+  // 跨场所基准在休市时同样落到拒挂
+  const offCross = computeConservativeAnchor({ cappedCr: 0.93, cappedCrOffHours: true, strcRefUsd: anchorStrcRef(hl, true), strcLiveUsd: 91.7, minCappedCr: 0.85 });
+  assert.equal(offCross.ok, false);
 });

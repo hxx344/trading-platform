@@ -6,7 +6,7 @@
 import { anySignal } from '../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { BINANCE_FAPI_BASE } from './contracts.ts';
-import { ratioAndPct, roundNum, type StrcComparisonMetrics, type StrcVenueQuote } from './model.ts';
+import { ratioAndPct, roundNum, type StrcComparisonMetrics, type StrcRefSource, type StrcVenueQuote } from './model.ts';
 import type { FetchImpl } from './rpc.ts';
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
@@ -51,6 +51,19 @@ const VENUE_PRIORITY = new Map<string, number>([
   ['bitget', 6],
 ]);
 
+const KLINE_MS = 60_000;
+
+/** 1 分钟 K 线内取离目标时刻更近的一端：前半分钟用开盘价，后半分钟用收盘价。 */
+function klinePriceAt(atMs: number, start: number, open: number | null, close: number | null): number | null {
+  return atMs - start < KLINE_MS / 2 ? (open ?? close) : (close ?? open);
+}
+
+export interface StrcReferencePrice {
+  price: number;
+  at: number;
+  source: StrcRefSource;
+}
+
 export interface StrcFetchOutcome {
   ok: boolean;
   comparison: StrcComparisonMetrics;
@@ -60,6 +73,8 @@ export interface StrcFetchOutcome {
 
 export interface ApyxStrcClient {
   fetchComparison(oraclePrice: number | null, signal?: AbortSignal): Promise<StrcFetchOutcome>;
+  /** 读取指定历史时刻的 STRC 永续价（1 分钟 K 线：Binance 为标记价，Hyperliquid 为成交价），preferVenue 为 hyperliquid 时先读 Hyperliquid，否则先读 Binance；取不到返回 null。 */
+  fetchPriceAt?(atMs: number, preferVenue: string | null, signal?: AbortSignal): Promise<StrcReferencePrice | null>;
 }
 
 export interface ApyxStrcOptions {
@@ -316,7 +331,72 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
     return null;
   }
 
+  async function binanceKlineAt(atMs: number, signal?: AbortSignal): Promise<StrcReferencePrice | null> {
+    if (now() < binanceCooldownUntil) return null;
+    const start = Math.floor(atMs / KLINE_MS) * KLINE_MS;
+    const reqSignal = anySignal([signal], timeoutMs);
+    const response = await fetchImpl(`${baseUrl}/fapi/v1/markPriceKlines?symbol=STRCUSDT&interval=1m&startTime=${start}&limit=1`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal: reqSignal,
+    });
+    if (!response.ok) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      if (response.status === 451) {
+        binanceCooldownUntil = now() + GEO_BLOCK_COOLDOWN_MS;
+        binanceCooldownReason = 'Binance 公共接口受地区限制（HTTP 451）';
+      } else if (response.status === 418 || response.status === 429) {
+        binanceCooldownUntil = now() + RATE_LIMIT_COOLDOWN_MS;
+        binanceCooldownReason = `Binance 公共接口限流（HTTP ${response.status}）`;
+      }
+      return null;
+    }
+    const rows = await readJsonResponse(response, { maxBytes: MAX_BINANCE_BYTES, signal: reqSignal });
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!Array.isArray(row) || Number(row[0]) !== start) return null;
+    const price = klinePriceAt(atMs, start, finitePos(row[1]), finitePos(row[4]));
+    return price === null ? null : { price: roundNum(price, 4)!, at: atMs, source: 'binance_kline' };
+  }
+
+  async function hyperliquidKlineAt(atMs: number, signal?: AbortSignal): Promise<StrcReferencePrice | null> {
+    if (now() < hlCooldownUntil) return null;
+    const start = Math.floor(atMs / KLINE_MS) * KLINE_MS;
+    const reqSignal = anySignal([signal], timeoutMs);
+    const response = await fetchImpl(hlInfoUrl, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'candleSnapshot', req: { coin: 'xyz:STRC', interval: '1m', startTime: start, endTime: start + KLINE_MS - 1 } }),
+      redirect: 'error',
+      signal: reqSignal,
+    });
+    if (!response.ok) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      return null;
+    }
+    const rows = await readJsonResponse(response, { maxBytes: MAX_BINANCE_BYTES, signal: reqSignal });
+    if (!Array.isArray(rows)) return null;
+    const row = rows.find(item => item && typeof item === 'object' && Number((item as { t?: unknown }).t) === start) as { o?: unknown; c?: unknown } | undefined;
+    if (!row) return null;
+    const price = klinePriceAt(atMs, start, finitePos(row.o), finitePos(row.c));
+    return price === null ? null : { price: roundNum(price, 4)!, at: atMs, source: 'hyperliquid_kline' };
+  }
+
   return {
+    async fetchPriceAt(atMs: number, preferVenue: string | null, signal?: AbortSignal): Promise<StrcReferencePrice | null> {
+      if (!Number.isFinite(atMs) || atMs <= 0 || atMs > now() + MAX_FUTURE_MS) return null;
+      const order = preferVenue === 'hyperliquid' ? [hyperliquidKlineAt, binanceKlineAt] : [binanceKlineAt, hyperliquidKlineAt];
+      for (const read of order) {
+        try {
+          const hit = await read(atMs, signal);
+          if (hit) return hit;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+        }
+      }
+      return null;
+    },
+
     async fetchComparison(oraclePrice: number | null, signal?: AbortSignal): Promise<StrcFetchOutcome> {
       const t = now();
       if (perpetualQuotes) {

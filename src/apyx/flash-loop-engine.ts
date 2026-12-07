@@ -16,7 +16,7 @@ import { RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import { ABI_SELECTORS, decodeAddress, decodeMorphoMarket, decodeUint256, encodeBytes32, encodeCall, encodeUint256, scaleBigInt } from './abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL, ETH_MAINNET_CHAIN_ID, isFlashLoopRecoveryAction, vaultHeadIsCurrent } from './contracts.ts';
-import { computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
+import { anchorStrcRef, computeConservativeAnchor, hedgeAccountKey, idleAutoResumeView, priceAtOffsetBps } from './exec-types.ts';
 import { submitFlashLoopTransaction, type BuilderEndpointResult, type SubmitFlashLoopTxResult } from './flash-loop-builder.ts';
 import { decodePositionAdjustedLog } from './flash-loop-codec.ts';
 import {
@@ -2453,10 +2453,15 @@ export class ApyxFlashLoopEngine {
           ? null
           : (snap.sources.strc.ok ? snap.strc.markPrice : null)));
     const minCappedCr = DEFAULT_MIN_CAPPED_CR;
+    // 基准价属于快照那一轮 CR；钱包自读的 CR 已换轮次时不能再配旧基准。
+    // 按喂价更新时间比较：两边对 CR 的小数位处理不同，数值不能直接比。
+    const walletCrUsed = Boolean(oc?.cappedCr1e8 && BigInt(oc.cappedCr1e8) > 0n);
+    const sameCrRound = !walletCrUsed
+      || (oc!.cappedCrUpdatedAtMs !== null && oc!.cappedCrUpdatedAtMs === snap.protocol.cappedCrUpdatedAt);
     const anchor = computeConservativeAnchor({
       cappedCr,
       cappedCrOffHours: offHours,
-      strcOracleUsd: snap.protocol.strcOracleUsd,
+      strcRefUsd: sameCrRound ? anchorStrcRef(snap.protocol, strcOverride !== undefined || Boolean(bookFresh)) : null,
       strcLiveUsd,
       minCappedCr,
     });

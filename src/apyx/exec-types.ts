@@ -3,6 +3,7 @@
 import { accountKey, ContractError, type AccountBinding } from '../contracts.ts';
 import { decimal, floorToStep, fromUnits, units } from '../decimal.ts';
 import { APYX_DECIMALS, APYX_REFERENCE } from './contracts.ts';
+import type { StrcRefSource } from './model.ts';
 
 export type ApyxExecMode = 'observe' | 'live';
 export type ApyxExecStatus = 'stopped' | 'running' | 'paused' | 'halted';
@@ -225,6 +226,18 @@ export function validateApyxExecConfig(raw: unknown): ApyxExecConfig {
   };
 }
 
+/**
+ * 定价锚可用的 STRC 基准价。现价取自 Binance 执行连接器盘口时，Hyperliquid K 线基准会把两个场所之间的价差
+ * 乘以 β 带进锚，按缺基准处理（非休市退回 cappedCr，休市拒挂）。
+ */
+export function anchorStrcRef(
+  protocol: { strcRefUsd: number | null; strcRefSource: StrcRefSource | null },
+  liveFromBinanceConnector: boolean,
+): number | null {
+  if (liveFromBinanceConnector && protocol.strcRefSource === 'hyperliquid_kline') return null;
+  return protocol.strcRefUsd;
+}
+
 export interface ConservativeAnchorResult {
   ok: boolean;
   anchorCr: number | null;
@@ -237,26 +250,27 @@ export interface ConservativeAnchorResult {
 /**
  * 保守实时定价锚：
  * 1) 以 Chainlink 官方 Capped CR 为硬上限，绝不追 Curve 现价；
- * 2) 当存在新鲜 STRC 永续现价与 Chainlink STRC/USD 基价时，按 β=0.80 折算实时估值，
+ * 2) 当存在新鲜 STRC 永续现价与 CR 轮次更新时刻的 STRC 基准价时，按 β=0.80 折算实时估值，
  *    取 min(cappedCr, liveEstimatedCr) — STRC 盘中或休市下跌立即同步压低买价，STRC 上涨时不高于官方 CR；
  * 3) 美股休市（cappedCrOffHours）且缺少新鲜 STRC 现价时 fail-closed 拒绝挂单，防周末盲挂。
  */
 export function computeConservativeAnchor(input: {
   cappedCr: number | null;
   cappedCrOffHours: boolean;
-  strcOracleUsd: number | null;
+  /** 当前 CR 轮次更新时刻的 STRC 价格（快照的 protocol.strcRefUsd），不是 Chainlink STRC/USD 最新值。 */
+  strcRefUsd: number | null;
   strcLiveUsd: number | null;
   minCappedCr: number;
   beta?: number;
 }): ConservativeAnchorResult {
-  const { cappedCr, cappedCrOffHours, strcOracleUsd, strcLiveUsd, minCappedCr, beta = APYX_REFERENCE.offHoursBeta } = input;
+  const { cappedCr, cappedCrOffHours, strcRefUsd, strcLiveUsd, minCappedCr, beta = APYX_REFERENCE.offHoursBeta } = input;
   if (cappedCr === null || !Number.isFinite(cappedCr) || cappedCr <= 0) {
     return { ok: false, anchorCr: null, cappedCr: null, liveEstimatedCr: null, strcAdjusted: false, reason: '缺少有效的链上 Capped CR 喂价' };
   }
   if (cappedCr < minCappedCr) {
     return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: `链上 Capped CR（${cappedCr.toFixed(4)}）跌破下限 ${minCappedCr.toFixed(4)}` };
   }
-  const hasStrcPair = strcOracleUsd !== null && Number.isFinite(strcOracleUsd) && strcOracleUsd > 0
+  const hasStrcPair = strcRefUsd !== null && Number.isFinite(strcRefUsd) && strcRefUsd > 0
     && strcLiveUsd !== null && Number.isFinite(strcLiveUsd) && strcLiveUsd > 0;
 
   if (cappedCrOffHours && !hasStrcPair) {
@@ -272,7 +286,7 @@ export function computeConservativeAnchor(input: {
 
   let liveEstimatedCr: number | null = null;
   if (hasStrcPair) {
-    const delta = (strcLiveUsd! - strcOracleUsd!) / strcOracleUsd!;
+    const delta = (strcLiveUsd! - strcRefUsd!) / strcRefUsd!;
     const rawEst = cappedCr * (1 + beta * delta);
     if (!Number.isFinite(rawEst) || rawEst <= 0) {
       return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: 'STRC 折算实时锚无效' };

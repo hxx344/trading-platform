@@ -291,6 +291,9 @@ const feed = createApyxFeed({
     },
   },
   strc: {
+    async fetchPriceAt(atMs) {
+      return { price: 86.05, at: atMs, source: 'binance_kline' };
+    },
     async fetchComparison(oraclePrice) {
       const t = Date.now();
       return {

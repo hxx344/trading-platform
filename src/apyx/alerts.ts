@@ -896,7 +896,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
             threshold: cfg.liveCrDiscountPct,
             cooldownMs,
             at,
-            message: `【Apyx 监控 · 低于实时 CR 超阈】apxUSD 相对实时理论 CR 折价 ${discount.toFixed(2)}%（阈值 ≥ ${cfg.liveCrDiscountPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（vs 预言机 ${fmtSignedPct(snapshot.strc.perpVsOraclePct)}）${capHint}（${formatAlertTimeBj(at)}）`,
+            message: `【Apyx 监控 · 低于实时 CR 超阈】apxUSD 相对实时理论 CR 折价 ${discount.toFixed(2)}%（阈值 ≥ ${cfg.liveCrDiscountPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（较 CR 更新时 ${fmtSignedPct(snapshot.protocol.strcVsRefPct)}）${capHint}（${formatAlertTimeBj(at)}）`,
             recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 相对实时理论 CR ${formatDiscountRecovery(discount, rearmAt)}｜${ctx}（${formatAlertTimeBj(at)}）`,
           });
         }
@@ -914,7 +914,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
             threshold: cfg.liveCrPremiumPct,
             cooldownMs,
             at,
-            message: `【Apyx 监控 · 高于实时 CR 超阈】apxUSD 相对实时理论 CR 溢价 +${premium.toFixed(2)}%（阈值 ≥ +${cfg.liveCrPremiumPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（vs 预言机 ${fmtSignedPct(snapshot.strc.perpVsOraclePct)}）${capHint}（${formatAlertTimeBj(at)}）`,
+            message: `【Apyx 监控 · 高于实时 CR 超阈】apxUSD 相对实时理论 CR 溢价 +${premium.toFixed(2)}%（阈值 ≥ +${cfg.liveCrPremiumPct}%）｜${ctx}｜STRC ${fmtPrice(snapshot.strc.markPrice, 2)}（较 CR 更新时 ${fmtSignedPct(snapshot.protocol.strcVsRefPct)}）${capHint}（${formatAlertTimeBj(at)}）`,
             recoveryMessage: `【Apyx 监控 · 恢复】apxUSD 相对实时理论 CR 溢价已回落至 ${fmtSignedPct(liveDiff)}（恢复线 ≤ +${rearmAt}%）｜${ctx}（${formatAlertTimeBj(at)}）`,
           });
         }

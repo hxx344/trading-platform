@@ -373,7 +373,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
         Chainlink Capped CR 距上次更新已 {fmtAge(snap.protocol.cappedCrUpdatedAt, now)}（通常为美股休市/周末暂停喂价）。
         {snap.protocol.estimatedLiveCr !== null
           ? ` 全天候实时理论 CR（β=${snap.protocol.estimatedLiveBeta.toFixed(2)}）为 ${fmtRatio(snap.protocol.estimatedLiveCr, 5)}（对应 apxUSD / 理论 CR ${fmtRatio(snap.ratios.apxToEstimatedCr)}，折价 ${fmtSignedPct(snap.ratios.apxToEstimatedCrDiscountPct)}，不覆盖官方 CR）。`
-          : ' 暂缺新鲜 STRC 永续价格，实时理论 CR 暂未计算。'}
+          : ' 暂缺新鲜 STRC 永续价格或 CR 更新时刻的 STRC 基准价，实时理论 CR 暂未计算。'}
       </p>
     ) : null}
     {snap.protocol.cappedCrAtCap ? (
@@ -397,7 +397,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       <div className="apyx-kpi">
         <div className="apyx-kpi-top">
           <span>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</span>
-          <span className="apyx-kpi-tag">STRC vs 预言机 {fmtSignedPct(snap.strc.perpVsOraclePct)}</span>
+          <span className="apyx-kpi-tag">STRC 较 CR 更新时 {fmtSignedPct(snap.protocol.strcVsRefPct)}</span>
         </div>
         <strong className="num">{fmtRatio(snap.protocol.estimatedLiveCr, 5)} / {fmtRatio(snap.ratios.apxToEstimatedCr)}</strong>
         <small>
@@ -467,8 +467,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               <dt>实时理论 CR（全天候 β={snap.protocol.estimatedLiveBeta.toFixed(2)}）</dt>
               <dd className="num">
                 {snap.protocol.estimatedLiveCr !== null
-                  ? `${fmtRatio(snap.protocol.estimatedLiveCr, 6)}（STRC ${fmtSignedPct(snap.strc.perpVsOraclePct)}）`
-                  : '暂缺新鲜 STRC 永续报价'}
+                  ? `${fmtRatio(snap.protocol.estimatedLiveCr, 6)}（STRC 较 CR 更新时 ${fmtSignedPct(snap.protocol.strcVsRefPct)}，基准 ${fmtUsdPrice(snap.protocol.strcRefUsd, 2)}）`
+                  : (snap.strc.markPrice === null ? '暂缺新鲜 STRC 永续报价' : '暂缺 CR 更新时刻的 STRC 基准价')}
               </dd>
             </div>
           </dl>

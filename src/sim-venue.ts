@@ -2,7 +2,7 @@
 // network code; it only models the observable behavior the executor relies on.
 import { randomUUID } from 'node:crypto';
 import { add, cmp, fromUnits, isMultiple, mul, sub, units } from './decimal.ts';
-import { isBookSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
+import { VENUE_SETTLE_ASSET, isBookSymbol, isCexVenue, type AccountBinding, type AccountSnapshot, type Instrument, type Quote, type Venue, type PositionSide } from './contracts.ts';
 import { isNativeSymbol, nativeBaseOf } from './live/native-symbols.ts';
 import {
   VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type PlaceOptions, type PnlSnapshot, type OrderRequest, type SendOptions, type StrategyAck, type StrategyReport, type StrategyRequest, type StrategyStatus, type VenueConnector,
@@ -61,7 +61,7 @@ export class SimulatedVenue implements VenueConnector {
       cancelByClientOrderId: clientOrderId,
       maxClientOrderIdLength: clientOrderId ? 36 : 0,
       requestValidityMs,
-      ...(venue === 'bybit' ? { chase: true as const } : venue === 'variational' || venue === 'hyperliquid' ? {} : { postOnly: true as const }),
+      ...(venue === 'bybit' ? { chase: true as const } : !isCexVenue(venue) ? {} : { postOnly: true as const }),
     };
   }
 
@@ -240,7 +240,7 @@ export class SimulatedVenue implements VenueConnector {
     this.enter('native-positions', signal); this.readFault('native-positions');
     const account = this.requireAccount(binding.accountId);
     const wanted: (symbol: string) => boolean = symbols ? (() => { const set = new Set(symbols); return sym => set.has(sym); })() : isNativeSymbol;
-    const quoteCurrency: 'USDT' | 'USDC' = this.venue === 'variational' || this.venue === 'hyperliquid' ? 'USDC' : 'USDT';
+    const quoteCurrency = VENUE_SETTLE_ASSET[this.venue];
     const marginMode: 'cross' | 'isolated' | null = this.venue === 'variational' ? null : binding.accountMode === 'isolated' ? 'isolated' : 'cross';
     const positions: NativePositionRow[] = [...account.positions].flatMap(([key, contracts]) => {
       const [symbol, side] = key.split(':') as [string, PositionSide];

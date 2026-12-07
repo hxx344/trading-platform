@@ -186,7 +186,7 @@ WAL 模式、`schema_version = 1`，不改动 `executor-live.sqlite`：
 - **凭据存储与安全边界**：
   - 页面提交至 `POST /api/aster-wick/setup`（移除走 `POST /api/aster-wick/setup/reset`），请求体限 16 KiB，强制登录会话 + `x-pa-executor: 1`，只读令牌一律 403，且不写入 `wick_commands` 与日志。
   - 凭据以 `0o600` 原子临时文件（`O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` + `rename`）保存在服务数据目录 `aster-wick-credentials.json`（与 `mev-wallet.json` 同构），读取校验普通文件、无符号链接、16 KiB 上限及 POSIX 600 权限与属主，启动与移除时清扫遗留 `.tmp`。
-  - 冲突防线：校验私钥推导的 `signer !== user`，与 `secrets.accounts` 全部钱包/signer 及 `MEV` 热钱包双向防撞；`binanceSource === 'dedicated'` 时拒绝与 `oil` 共用 `accountId` 或 `apiKey`；`config.json` 已有 `asterWick` 时托管优先（页面接口返回 `409 managed`）。
+  - 冲突防线：校验私钥推导的 `signer !== user`，与 `secrets.accounts` 全部钱包/signer、原生跨所 Aster 账户及 `MEV` 热钱包双向防撞；接针 `pendingAddresses` 与原生账户的保存期预占都在首个异步等待前生效，双方读取活动与预占地址，覆盖两个方向的核验、取锁和写盘交错。`binanceSource === 'dedicated'` 时拒绝与 `oil` 共用 `accountId` 或 `apiKey`；`config.json` 已有 `asterWick` 时托管优先（页面接口返回 `409 managed`）。
   - 跨账户旧库保护：非秘密元数据 `aster-wick-account.json` 记录上次活跃账户；若 `aster-wick.sqlite` 仍有未平实盘持仓、`attention`、未终结实盘挂单或未结清对冲，禁止直接切换到不同账户（允许重录原账户恢复结清）。
   - L207 吊销核验：非托管模式下每次 `start()` 前核验磁盘凭据文件仍在，手工删除文件后拒绝启动新会话且不回写内存旧凭据。
 - **常驻管理器与动态隔离（`src/service/aster-wick.ts`）**：

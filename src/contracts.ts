@@ -15,10 +15,12 @@ export const reject = (code: string, message: string, status = 400): never => { 
 
 export const CEX_VENUES = ['binance', 'bybit', 'okx'] as const;
 export type CexVenue = typeof CEX_VENUES[number];
-export const VENUES = ['binance', 'bybit', 'okx', 'variational', 'hyperliquid'] as const;
+export const VENUES = ['binance', 'bybit', 'okx', 'variational', 'hyperliquid', 'aster', 'bitget'] as const;
 export type Venue = typeof VENUES[number];
-export const VENUE_NAMES: Record<Venue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational', hyperliquid: 'Hyperliquid' };
-/** Venues without the dedicated oil / hynix / gold contract tables: they only serve native spreads, settled in USDC. */
+export const VENUE_NAMES: Record<Venue, string> = { binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational', hyperliquid: 'Hyperliquid', aster: 'Aster', bitget: 'Bitget' };
+/** The asset each venue's linear perpetuals settle in. Aster and Bitget settle in USDT but only serve native spreads, like the USDC venues. */
+export const VENUE_SETTLE_ASSET: Record<Venue, 'USDT' | 'USDC'> = { binance: 'USDT', bybit: 'USDT', okx: 'USDT', variational: 'USDC', hyperliquid: 'USDC', aster: 'USDT', bitget: 'USDT' };
+/** Venues outside this list have no dedicated oil / hynix / gold contract tables: they only serve native spreads. */
 export const isCexVenue = (venue: Venue): venue is CexVenue => (CEX_VENUES as readonly string[]).includes(venue);
 /** Oil contracts each first-batch venue lists in the baseline catalog; ANT is read-only on Binance and absent on Bybit. */
 export const OIL_SYMBOLS = ['CLUSDT', 'BZUSDT'] as const;
@@ -50,7 +52,7 @@ export function isOrderSymbol(venue: Venue, symbol: string, nativeSpreads: boole
 export function isBookSymbol(venue: Venue, symbol: string, nativeSpreads = true): boolean {
   return (isCexVenue(venue) && VENUE_READ_SYMBOLS[venue].includes(symbol)) || (nativeSpreads && isNativeSymbol(symbol));
 }
-export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'], variational: ['one-way'], hyperliquid: ['one-way'] };
+export const ACCOUNT_MODES: Record<Venue, readonly string[]> = { binance: ['standard', 'portfolio-margin'], bybit: ['unified'], okx: ['cross', 'isolated'], variational: ['one-way'], hyperliquid: ['one-way'], aster: ['one-way'], bitget: ['one-way'] };
 /** Venues whose connector places post-only limit orders, so a local chase lead may run there (docs/oil.md sections 8 and 10). */
 export const LOCAL_CHASE_VENUES: readonly CexVenue[] = ['binance', 'okx'];
 export type Environment = 'simulated' | 'mainnet';
@@ -136,7 +138,7 @@ export interface Instrument {
 export function parseInstrument(value: unknown, venue: Venue, symbol: string): Instrument {
   const raw = exactKeys(value, ['venue', 'symbol', 'kind', 'settleAsset', 'contractSize', 'tickSize', 'quantityStep', 'minQuantity', 'maxQuantity', 'maxMarketQuantity', 'minNotional', 'catalogVersion'], ['assetClass']);
   if (raw.venue !== venue || raw.symbol !== symbol) reject('instrument_identity', '合约目录身份与请求不一致', 502);
-  const settleAssets = isCexVenue(venue) ? (['USDT'] as const) : (['USDC'] as const);
+  const settleAssets = [VENUE_SETTLE_ASSET[venue]] as const;
   const assetClass = raw.assetClass === undefined ? undefined : oneOf(raw.assetClass, ['crypto', 'equity'] as const, '合约资产类别');
   const instrument: Instrument = {
     venue, symbol,

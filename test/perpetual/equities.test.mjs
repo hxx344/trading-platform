@@ -100,7 +100,7 @@ test('Bitget：RWA 合约只收清单里的并按每股配对，其余照旧不�
   assert.deepEqual(markets.map(market => market.symbol).sort(), ['BTCUSDT', 'SOXLUSDT']);
   const soxl = markets.find(market => market.symbol === 'SOXLUSDT'), btc = markets.find(market => market.symbol === 'BTCUSDT');
   assert.deepEqual([soxl.base, soxl.assetClass, soxl.comparable, soxl.contractUnit, soxl.takerFeeRate, soxl.productType], ['EQUITY:SOXL', 'equity', true, '每股', 0.0006, 'USDT-FUTURES']);
-  assert.deepEqual([btc.base, btc.assetClass, btc.comparable], ['BTC', undefined, undefined]);
+  assert.deepEqual([btc.base, btc.assetClass, btc.comparable, btc.identitySource], ['BTC', 'crypto', undefined, 'symbolType=perpetual;isRwa=NO']);
 });
 
 test('Aster：配对后的股票合约保留 RWA 费率', async () => {

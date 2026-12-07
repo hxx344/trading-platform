@@ -1,6 +1,6 @@
 import type { ExecutorModule, RunContext } from '../executor-module.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS } from '../live/native-symbols.ts';
-import { nativeSpreadHttp, type NativeSpreadHttpExecution } from './module-http.ts';
+import { NATIVE_ACCOUNT_VENUES, nativeSpreadHttp, type NativeAccountVenue, type NativeSpreadHttpExecution } from './module-http.ts';
 
 interface NativeSpreadModuleExecution extends NativeSpreadHttpExecution {
   nativeLoop(context: RunContext): Promise<void>;
@@ -18,6 +18,11 @@ export interface NativeSpreadModuleSources {
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   };
+  venueAccounts?: Partial<Record<NativeAccountVenue, {
+    view(): object;
+    update(body: unknown): Promise<unknown>;
+    remove(body: unknown): Promise<unknown>;
+  }>>;
   nativeBases?(): readonly string[] | null | undefined;
   details(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -48,6 +53,14 @@ export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sourc
       async update(body: unknown) { await hyperliquid.update(body); return hyperliquid.view(); },
       async remove(body: unknown) { await hyperliquid.remove(body); return hyperliquid.view(); },
     } } : {}),
+    venueAccounts: Object.fromEntries(NATIVE_ACCOUNT_VENUES.flatMap(venue => {
+      const account = sources.venueAccounts?.[venue];
+      return account ? [[venue, {
+        view: () => account.view(),
+        async update(body: unknown) { await account.update(body); return account.view(); },
+        async remove(body: unknown) { await account.remove(body); return account.view(); },
+      }]] : [];
+    })),
     symbols() {
       const live = sources.nativeBases?.();
       const bases = live ?? [...NATIVE_BASES];

@@ -1,0 +1,536 @@
+// Bitget 实盘连接器（docs/native-spread.md《Aster 与 Bitget 场所》）：经典合约账户 v2 的 USDT-FUTURES，单向持仓、全仓，加密 1:1 合约与
+// 已核对的股票 / ETF 合约。只发 IOC 限价单与市价单（可只减仓），按客户订单号（clientOid）查单与撤单；不做统一账户、双向持仓、挂单和 WS。
+// 应答分类：发送前的任何失败是 not-sent；凭据被拒、时间戳过期与参数类错误码是明确拒绝；限流、超时、断线、5xx、读不懂的应答与
+// 其余错误码一律 uncertain，不重发（L039）。查单只有明确的查无错误码才算查无；成交量由委托详情与成交明细两头核对（L093、L212）。
+import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
+import { parseQuote, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide, type Quote } from '../contracts.ts';
+import { cmp, fromUnits, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
+import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
+import { BITGET_DENIED_CODES, BitgetAccountDenied, maskBitget, verifyBitgetAccount, type BitgetKey, type BitgetReply, type BitgetSignedGet } from './bitget-account.ts';
+import { bitgetDecimal, bitgetInstrument, bitgetSpecOf, bitgetSymbolOf, createBitgetMarket, type BitgetMarket, type BitgetSpec } from './bitget-market.ts';
+import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
+import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
+import { PreflightError } from './permissions.ts';
+import { ShapeError, checkedOrderId, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
+
+/** Bitget 只受理 ACCESS-TIMESTAMP 在服务器时间 30 秒内的请求（官方签名说明；过期答 40008）。 */
+const TIMESTAMP_WINDOW_MS = 30_000;
+/**
+ * 执行器据此判断「未送达」：时间戳按最近校对过的服务器时间签出，校对误差至多为往返时间的一半（≤ 2.5 秒），发送前守卫又要求
+ * 签名后 5 秒内发出，所以签名 30 + 2.5 秒后交易所必然拒收；再留余量取 40 秒。
+ */
+export const BITGET_REQUEST_VALIDITY_MS = 40_000;
+const SIGN_FRESH_MS = 5_000;
+const MAX_CLOCK_OFFSET_MS = 300_000;
+const CLOCK_SYNC_TTL_MS = 600_000;
+const CLOCK_JUMP_MS = 1_000;
+const CLOCK_ROUND_TRIP_MS = 5_000;
+const PAGE_SIZE = 100;
+const MAX_ORDER_PAGES = 20;
+const MAX_FILL_PAGES = 20;
+
+/**
+ * 执行器的 `pa1-<24 位十六进制>-<腿>[r<n>]` 去掉短横线后作为 clientOid（字母数字，至多 32 位），反向同样可还原：
+ * 重启后仍能认出自己的单。Bitget 文档没写 clientOid 的字符集，只用字母数字最稳妥。
+ */
+const CLIENT_ID = /^[A-Za-z0-9]{1,32}$/;
+const EXECUTOR_ID = /^pa1-([0-9a-f]{24})-([01])(r\d{1,3})?$/;
+const NATIVE_ID = /^pa1([0-9a-f]{24})([01])(r\d{1,3})?$/;
+export const toClientOid = (clientOrderId: string): string | null => { const match = EXECUTOR_ID.exec(clientOrderId); return match ? `pa1${match[1]}${match[2]}${match[3] ?? ''}` : null; };
+export const fromClientOid = (clientOid: string): string | null => { const match = NATIVE_ID.exec(clientOid); return match ? `pa1-${match[1]}-${match[2]}${match[3] ?? ''}` : null; };
+
+/** 时间戳无效、过期或超出撮合接收窗口：请求没有被执行。 */
+const TIMESTAMP_CODES = new Set(['40005', '40008', '40078']);
+/** 明确的查无：40109 订单数据不存在，43001 订单不存在。 */
+const NOT_FOUND_CODES = new Set(['40109', '43001']);
+/** clientOid 重复：同号的委托已经存在，结果要靠查单确认，不能当拒绝。 */
+const DUPLICATE_CODES = new Set(['45034', '50060', '43118']);
+/** 没有可撤的委托（已成交、已撤或不存在）。 */
+const NOTHING_TO_CANCEL_CODES = new Set(['22001', '43004']);
+/** 参数、余额与数量类错误：交易所没有受理这笔委托。 */
+const REJECTED_CODES = new Set(['40017', '40020', '40304', '40305', '40402', '40762', '40924', '43011', '43012', '45110']);
+const NOT_FOUND: unique symbol = Symbol('bitget-not-found');
+const ORDER_STATES: Record<string, OrderStatus> = { live: 'new', partially_filled: 'partially-filled', filled: 'filled', canceled: 'canceled' };
+const TERMINAL_STATES = new Set(['filled', 'canceled']);
+const WORKING_STATES = new Set(['live', 'partially_filled']);
+
+type Outcome = 'ok' | 'rate' | 'denied' | 'timestamp' | 'not-found' | 'duplicate' | 'nothing-to-cancel' | 'rejected' | 'unknown';
+function classify(reply: BitgetReply): Outcome {
+  if (reply.status >= 500) return 'unknown';
+  if (reply.status === 429 || reply.code === '429') return 'rate';
+  if (reply.code === null) return 'unknown';
+  if (reply.code === '00000') return reply.status === 200 ? 'ok' : 'unknown';
+  if (Object.hasOwn(BITGET_DENIED_CODES, reply.code)) return 'denied';
+  if (TIMESTAMP_CODES.has(reply.code)) return 'timestamp';
+  if (NOT_FOUND_CODES.has(reply.code)) return 'not-found';
+  if (DUPLICATE_CODES.has(reply.code)) return 'duplicate';
+  if (NOTHING_TO_CANCEL_CODES.has(reply.code)) return 'nothing-to-cancel';
+  return REJECTED_CODES.has(reply.code) ? 'rejected' : 'unknown';
+}
+/** 交易所的文字只进错误说明：去掉控制字符，长串（可能是密钥或签名）打码，截短。 */
+const scrub = (text: unknown): string => typeof text === 'string' ? text.replace(/[\x00-\x1f\x7f]/g, '').replace(/[A-Za-z0-9_+/=-]{24,}/g, '…').slice(0, 120) : '';
+function toBitgetReply(reply: HttpReply): BitgetReply {
+  const body = isRecord(reply.data) ? reply.data : null;
+  const code = typeof body?.code === 'string' && /^\d{1,8}$/.test(body.code) ? body.code : null;
+  let requestTime: number | null = null;
+  try { requestTime = body ? optionalMillis(body.requestTime, '服务器时间') : null; } catch { requestTime = null; }
+  return { status: reply.status, code, msg: scrub(body?.msg), data: body?.data, requestTime };
+}
+const failureText = (reply: BitgetReply): string => `HTTP ${reply.status}${reply.code === null ? '' : ` 错误码 ${reply.code}`}${reply.msg ? `：${reply.msg}` : ''}`;
+/** 写请求失败的归类：能证明没有执行的是 rejected，其余（含限流与 clientOid 重复）一律 uncertain。 */
+function writeFailure(reply: BitgetReply, outcome: Outcome, what: string): VenueError {
+  const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
+  return new VenueError(definite ? 'rejected' : 'uncertain', `Bitget ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`);
+}
+const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide => (side === 'buy') !== reduceOnly ? 'long' : 'short';
+const absolute = (value: string): string => cmp(value, '0') < 0 ? sub('0', value) : value;
+const nonnegativeOrZero = (value: unknown, name: string): string => value === undefined || value === null || value === '' ? '0' : bitgetDecimal(value, name, 'nonnegative');
+
+export interface BitgetRestOptions {
+  market: BitgetMarket;
+  fetchImpl: FetchLike;
+  now: () => number;
+  monotonic: () => number;
+  timeoutMs: number;
+}
+
+/** 已签名的 REST 调用，带服务器时钟校对。写请求才传 beforeSend：它在 fetch 前同步执行，抛错即证明没有发出。 */
+function createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs }: BitgetRestOptions) {
+  let offset = 0, synced: { at: number; mono: number } | null = null;
+  async function syncClock(signal: AbortSignal): Promise<void> {
+    const before = now(), server = await market.serverTime(signal), after = now(), afterMono = monotonic();
+    if (after < before || after - before > CLOCK_ROUND_TRIP_MS) throw new ShapeError('时钟校对的读取耗时过长');
+    const next = Math.round(server - (before + after) / 2);
+    if (!Number.isSafeInteger(next) || Math.abs(next) > MAX_CLOCK_OFFSET_MS) throw new ShapeError(`本机时钟与 Bitget 相差约 ${Math.round(next / 1000)} 秒，超过上限`);
+    offset = next; synced = { at: after, mono: afterMono };
+  }
+  /** 从未校对、超过 10 分钟，或本机时钟相对单调时钟被拨动过，都要重新校对。 */
+  const stale = (): boolean => {
+    if (!synced) return true;
+    const elapsed = now() - synced.at, elapsedMono = monotonic() - synced.mono;
+    return elapsedMono < 0 || elapsedMono > CLOCK_SYNC_TTL_MS || Math.abs(elapsed - elapsedMono) > CLOCK_JUMP_MS;
+  };
+  async function signed(key: BitgetCredentials, method: 'GET' | 'POST', path: string, params: Record<string, string>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<BitgetReply> {
+    const mutation = beforeSend !== undefined;
+    const fail = (message: string): VenueError => new VenueError(mutation ? 'not-sent' : 'read-failed', message);
+    if (signal.aborted) throw fail('请求已取消，未发送');
+    if (stale()) {
+      try { await syncClock(signal); } catch (error) { throw fail(`Bitget 时钟校对失败${mutation ? '，请求未发送' : ''}：${describe(error)}`); }
+    }
+    const query = mutation ? '' : bitgetQuery(params), body = mutation ? JSON.stringify(params) : '';
+    let headers: Record<string, string>, signedAt: number;
+    try {
+      signedAt = now() + offset;
+      headers = bitgetHeaders(key, { timestamp: String(signedAt), method, requestPath: path, query, body });
+    } catch (error) { throw fail(`Bitget 请求签名失败：${describe(error)}`); }
+    // 非 JSON 的应答（网关 429/5xx 页面）也要按状态码归类，不能一律当成解析失败。
+    const reply = toBitgetReply(await exchange(fetchImpl, timeoutMs, { url: `${BITGET_HOST}${path}${query ? `?${query}` : ''}`, method, headers, allowUnparsed: true, ...(mutation ? { body } : {}) }, {
+      signal,
+      ...(mutation ? {
+        beforeSend: () => {
+          if (now() + offset - signedAt > SIGN_FRESH_MS) throw new Error('签名已超过时效');
+          beforeSend();
+        },
+      } : {}),
+    }));
+    // 时间戳被拒说明校对已不可信：下一次请求先重新校对。
+    if (classify(reply) === 'timestamp') synced = null;
+    return reply;
+  }
+  return { signed };
+}
+
+export interface BitgetSignedGetOptions { market?: BitgetMarket; fetchImpl?: FetchLike; now?: () => number; monotonic?: () => number; timeoutMs?: number }
+/** 账户保存时核对凭据用的已签名 GET（verifyBitgetAccount 的 request 参数）。失败抛 VenueError，由核对按「暂时无法核实」处理。 */
+export function createBitgetSignedGet(options: BitgetSignedGetOptions = {}): BitgetSignedGet {
+  const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now, monotonic = options.monotonic ?? (options.now ? options.now : () => performance.now()), timeoutMs = options.timeoutMs ?? 8_000;
+  const rest = createBitgetRest({ market: options.market ?? createBitgetMarket({ fetchImpl, now, timeoutMs }), fetchImpl, now, monotonic, timeoutMs });
+  return (key, path, params, signal) => rest.signed(key, 'GET', path, params, { signal });
+}
+
+export interface BitgetConnectorOptions {
+  /** 当前可用的凭据；null 表示未配置或已移除。每次调用都重新取，连接器不留密钥。 */
+  credentials: () => BitgetKey | null;
+  market?: BitgetMarket;
+  fetchImpl?: FetchLike;
+  now?: () => number;
+  /** 单调毫秒，用来发现本机时钟在上次校对后被拨动；只注入 now 时两者共用（测试）。 */
+  monotonic?: () => number;
+  timeoutMs?: number;
+}
+
+interface PositionLine { row: Record<string, unknown>; venueSymbol: string; side: PositionSide; quantity: string; marginMode: 'cross' | 'isolated' }
+
+export function createBitgetConnector(options: BitgetConnectorOptions): VenueConnector {
+  const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now, monotonic = options.monotonic ?? (options.now ? options.now : () => performance.now()), timeoutMs = options.timeoutMs ?? 8_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('Bitget 连接器单次请求超时须在 100–15000 毫秒之间');
+  const market = options.market ?? createBitgetMarket({ fetchImpl, now, timeoutMs });
+  const rest = createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs });
+  /**
+   * 交易所最近一次明确拒绝这组凭据的本机时刻（按 API Key 与凭据版本）。之后不再下单，直到一次在拒绝之后才开始的完整核对
+   * （preflight）通过（L209）：拒绝之前发出、之后才到的成功应答不能解除拒绝。
+   */
+  let denial: { apiKey: string; credentialVersion: number; at: number } | null = null;
+  const deniedFor = (key: BitgetKey): boolean => denial !== null && denial.apiKey === key.apiKey && denial.credentialVersion === key.credentialVersion;
+
+  function credentialsOf(binding: AccountBinding, mutation: boolean): BitgetKey {
+    const fail = (message: string): never => { throw new VenueError(mutation ? 'not-sent' : 'read-failed', message); };
+    if (binding.venue !== 'bitget' || binding.environment !== 'mainnet' || binding.accountMode !== 'one-way') fail('Bitget 实盘连接器只接受 mainnet 的 Bitget 单向持仓账户');
+    let key: BitgetKey | null;
+    try { key = options.credentials(); } catch { return fail('Bitget 凭据不可用'); }
+    if (!key) return fail('Bitget 账户未配置或已移除');
+    if (key.userId !== binding.accountId || key.credentialVersion !== binding.credentialVersion) fail('Bitget 账户已更换，与本次操作绑定的账户不一致');
+    if (mutation && deniedFor(key)) fail('Bitget 曾明确拒绝这组凭据，须重新通过启动核对后才能下单');
+    return key;
+  }
+
+  async function call(key: BitgetKey, method: 'GET' | 'POST', path: string, params: Record<string, string>, signal: AbortSignal, beforeSend?: () => void): Promise<{ reply: BitgetReply; outcome: Outcome }> {
+    const reply = await rest.signed(key, method, path, params, { signal, ...(beforeSend ? { beforeSend } : {}) });
+    const outcome = classify(reply);
+    if (outcome === 'denied') denial = { apiKey: key.apiKey, credentialVersion: key.credentialVersion, at: now() };
+    return { reply, outcome };
+  }
+  /**
+   * 已签名读取：成功给 data；allowNotFound 时明确查无错误码给 NOT_FOUND；其余都是读取失败。成功应答里 data 为空不是查无，
+   * 由调用方按应答无法使用处理（L039）。
+   */
+  async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
+    const { reply, outcome } = await call(key, 'GET', path, params, signal);
+    if (outcome === 'ok') return reply.data;
+    if (outcome === 'not-found' && allowNotFound) return NOT_FOUND;
+    throw new VenueError('read-failed', `Bitget 读取失败（${failureText(reply)}）`);
+  }
+  /** 发送前最后一刻再核对一次凭据文件（L207），再交给执行器的守卫。 */
+  const guard = (binding: AccountBinding, key: BitgetKey, beforeSend: () => void) => (): void => {
+    const current = credentialsOf(binding, true);
+    if (current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret || current.passphrase !== key.passphrase) throw new Error('Bitget 凭据已更换');
+    beforeSend();
+  };
+
+  async function reading<T>(work: () => Promise<T>): Promise<T> {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof ShapeError) throw new VenueError('read-failed', `Bitget 应答无法使用：${error.message}`);
+      throw error;
+    }
+  }
+
+  /** 一笔委托的全部成交：按 endId 翻页，合计数量与按最小单位加权的均价；游标不前进或超过页数上限都按读取失败。 */
+  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<{ quantity: string; averagePrice: string | null }> {
+    let size = 0n, value = 0n, cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < MAX_FILL_PAGES; page++) {
+      const data = record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
+      const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, '成交明细', PAGE_SIZE);
+      for (const item of rows) {
+        const row = record(item, '成交明细');
+        if (identifier(row.orderId, '成交的委托编号') !== orderId || row.symbol !== venueSymbol) throw new ShapeError('成交明细的委托或合约与请求不一致');
+        if (row.side !== undefined && row.side !== side) throw new ShapeError('成交明细的方向与委托不一致');
+        const tradeId = identifier(row.tradeId, '成交编号');
+        if (seen.has(tradeId)) throw new ShapeError('成交编号重复');
+        seen.add(tradeId);
+        const quantity = units(bitgetDecimal(row.baseVolume, '成交数量'));
+        size += quantity; value += quantity * units(bitgetDecimal(row.price, '成交价格'));
+      }
+      if (rows.length < PAGE_SIZE) return { quantity: fromUnits(size), averagePrice: size === 0n ? null : fromUnits(value / size) };
+      const next = identifier(data.endId, '分页游标');
+      if (next === cursor) throw new ShapeError('成交明细翻页不前进');
+      cursor = next;
+    }
+    throw new ShapeError(`成交明细超过 ${MAX_FILL_PAGES} 页，无法确认读全`);
+  }
+
+  /**
+   * 按交易所编号（没有时按 clientOid）读原单。null 只在交易所答明确的查无错误码时返回。成交量取委托详情的 baseVolume，并要求与成交
+   * 明细的合计一致；两头对不上（含索引滞后）、满页或读不懂都按读取失败，等下一次再读，不采信任何一边。均价取逐笔加权，
+   * 与详情里的 priceAvg 相差超过一个价格步长视为矛盾。
+   */
+  async function findOrder(key: BitgetKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
+    const clientOid = toClientOid(request.clientOrderId);
+    if (!clientOid || !bitgetSymbolOf(request.symbol)) throw new VenueError('read-failed', 'Bitget 查单：合约或客户订单号无效');
+    const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
+    try {
+      const spec = await market.spec(request.symbol, signal);
+      const data = await read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...(byId ? { orderId: remoteId! } : { clientOid }) }, signal, true);
+      if (data === NOT_FOUND) return null;
+      const row = record(data, '委托详情');
+      if (row.symbol !== spec.venueSymbol) throw new ShapeError('委托的合约与请求不一致');
+      const id = checkedOrderId(row.orderId, byId ? remoteId : null);
+      checkOrderOwner(id, row.clientOid, byId ? remoteId : null, clientOid, kind, CLIENT_ID);
+      if (row.clientOid !== clientOid || row.side !== request.side) throw new ShapeError('委托的客户订单号或方向与请求不一致');
+      if (row.orderType !== request.type) throw new ShapeError('委托类型与请求不一致');
+      if (row.marginMode !== 'crossed' || (row.marginCoin !== undefined && String(row.marginCoin).toUpperCase() !== 'USDT')) throw new ShapeError('委托的保证金模式或币种与请求不一致');
+      if ((row.posMode !== undefined && row.posMode !== 'one_way_mode') || (row.posSide !== undefined && row.posSide !== '' && row.posSide !== 'net')) throw new ShapeError('委托不是单向持仓委托');
+      if (row.reduceOnly !== (request.reduceOnly ? 'YES' : 'NO')) throw new ShapeError('委托的只减仓标记与请求不一致');
+      if (request.type === 'limit') {
+        if (cmp(bitgetDecimal(row.price, '委托价格'), request.limitPrice!) !== 0) throw new ShapeError('委托价格与请求不一致');
+        if (typeof row.force !== 'string' || row.force.toLowerCase() !== 'ioc') throw new ShapeError('委托不是 IOC');
+      }
+      const quantity = bitgetDecimal(row.size, '委托数量'), filled = nonnegativeOrZero(row.baseVolume, '成交数量');
+      if (cmp(quantity, request.quantity) !== 0) throw new ShapeError('委托数量与请求不一致');
+      if (cmp(filled, quantity) > 0) throw new ShapeError('成交数量超过委托数量');
+      const state = typeof row.state === 'string' ? row.state : typeof row.status === 'string' ? row.status : '';
+      if (!Object.hasOwn(ORDER_STATES, state)) throw new ShapeError(`委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
+      const terminal = TERMINAL_STATES.has(state);
+      if (state === 'filled' && cmp(filled, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
+      const fills = await fillsOf(key, spec.venueSymbol, id, request.side, signal);
+      if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
+      const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');
+      const averagePrice = fills.averagePrice;
+      if (averagePrice !== null && listed !== null && !isZero(listed) && cmp(absolute(sub(averagePrice, listed)), spec.tickSize) > 0) throw new ShapeError('委托的成交均价与成交明细不一致');
+      let status: OrderStatus = ORDER_STATES[state]!;
+      if (!terminal) status = isZero(filled) ? 'new' : 'partially-filled';
+      return {
+        clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity: filled, averagePrice,
+        status, terminal, updatedAt: millis(row.uTime ?? row.cTime, '委托更新时间'),
+      };
+    } catch (error) {
+      if (error instanceof ShapeError) throw new VenueError(kind, `Bitget 委托回报无法使用：${error.message}`);
+      if (error instanceof VenueError && error.kind === 'read-failed' && kind === 'uncertain' && error.constructor === VenueError) throw new VenueError('uncertain', error.message);
+      throw error;
+    }
+  }
+
+  /** 全部 USDT 保证金持仓（该接口不分页，一次给全）。 */
+  async function allPositions(key: BitgetKey, signal: AbortSignal): Promise<PositionLine[]> {
+    const rows = list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '持仓列表', 2_000);
+    return rows.map(item => {
+      const row = record(item, '持仓');
+      if (typeof row.symbol !== 'string' || !/^[A-Z0-9]{1,40}$/.test(row.symbol)) throw new ShapeError('持仓合约名无效');
+      if (row.marginCoin !== undefined && String(row.marginCoin).toUpperCase() !== 'USDT') throw new ShapeError('持仓保证金币种不是 USDT');
+      if (row.holdSide !== 'long' && row.holdSide !== 'short') throw new ShapeError('持仓方向无法识别');
+      if (row.posMode !== undefined && row.posMode !== 'one_way_mode') throw new ShapeError(row.posMode === 'hedge_mode' ? 'Bitget 账户是双向持仓，只支持单向持仓' : '持仓模式无法识别');
+      if (row.marginMode !== 'crossed' && row.marginMode !== 'isolated') throw new ShapeError('持仓保证金模式无法识别');
+      return { row, venueSymbol: row.symbol, side: row.holdSide, quantity: bitgetDecimal(row.total, '持仓数量', 'nonnegative'), marginMode: row.marginMode === 'crossed' ? 'cross' as const : 'isolated' as const };
+    });
+  }
+
+  const capabilities: ConnectorCapabilities = {
+    // 执行器的 34 位客户订单号去掉短横线后作为 clientOid 发出（至多 32 位）。
+    transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 34,
+    requestValidityMs: BITGET_REQUEST_VALIDITY_MS,
+  };
+
+  const connector: VenueConnector = {
+    venue: 'bitget',
+    capabilities,
+    available: () => { try { const key = options.credentials(); return key !== null && !deniedFor(key); } catch { return false; } },
+    matchesBinding: (binding: AccountBinding) => {
+      try { const key = options.credentials(); return key !== null && !deniedFor(key) && key.userId === binding.accountId && key.credentialVersion === binding.credentialVersion; } catch { return false; }
+    },
+
+    preflight: async (binding: AccountBinding, { signal }: CallOptions) => {
+      const key = credentialsOf(binding, false), startedAt = now();
+      let verified: { userId: string };
+      try { verified = await verifyBitgetAccount(async (_credentials, path, params, inner) => (await call(key, 'GET', path, params, inner)).reply, key, signal); }
+      catch (error) {
+        if (error instanceof BitgetAccountDenied) throw new PreflightError(error.message);
+        throw new VenueError('read-failed', describe(error));
+      }
+      if (verified.userId !== binding.accountId) throw new PreflightError(`Bitget 密钥属于用户 ${maskBitget(verified.userId)}，与配置的账户不一致`);
+      if (denial && deniedFor(key) && startedAt > denial.at) denial = null;
+    },
+
+    instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => bitgetInstrument(await market.spec(symbol, signal))),
+
+    quote: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Quote> => {
+      const book = await market.book(symbol, signal);
+      return parseQuote({ venue: 'bitget', symbol, bid: book.bids[0]!.price, ask: book.asks[0]!.price, sourceTime: book.sourceTime, receivedAt: book.receivedAt, connectionGeneration: 0, sequence: null, complete: true }, 'bitget', symbol);
+    }),
+
+    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      // 快照的时效从开始取样算：之后读到的每一项都不早于这一刻。
+      const startedAt = now(), key = credentialsOf(binding, false);
+      if (symbols.length === 0 || symbols.some(symbol => !bitgetSymbolOf(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
+      const wanted = new Map(symbols.map(symbol => [bitgetSymbolOf(symbol)!.venueSymbol, symbol]));
+      const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, 'one-way'> = {};
+      for (const [venueSymbol, symbol] of wanted) {
+        const settings = record(await read(key, '/api/v2/mix/account/account', { symbol: venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '合约账户');
+        if (settings.posMode !== 'one_way_mode') throw new VenueError('read-failed', settings.posMode === 'hedge_mode' ? 'Bitget 合约账户是双向持仓，只支持单向持仓' : 'Bitget 持仓模式无法确认');
+        if (settings.marginMode !== 'crossed') throw new VenueError('read-failed', settings.marginMode === 'isolated' ? `Bitget ${venueSymbol} 是逐仓模式，只支持全仓` : `Bitget ${venueSymbol} 的保证金模式无法确认`);
+        positionModes[symbol] = 'one-way';
+        // 先委托后持仓：两次读取之间成交的委托，仍会出现在后读的持仓里。
+        const seenOrders = new Set<string>();
+        let cursor: string | undefined;
+        for (let page = 0; ; page++) {
+          if (page >= MAX_ORDER_PAGES) throw new ShapeError(`活动委托超过 ${MAX_ORDER_PAGES} 页`);
+          const data = record(await read(key, '/api/v2/mix/order/orders-pending', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '活动委托');
+          const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, '活动委托', PAGE_SIZE);
+          for (const item of rows) {
+            const row = record(item, '活动委托');
+            if (row.symbol !== venueSymbol) throw new ShapeError('活动委托合约与请求不一致');
+            const id = identifier(row.orderId, '交易所订单号');
+            if (row.state !== undefined && row.status !== undefined && row.state !== row.status) throw new ShapeError('活动委托状态字段不一致');
+            const state = typeof row.state === 'string' ? row.state : typeof row.status === 'string' ? row.status : '';
+            if (!WORKING_STATES.has(state)) throw new ShapeError(`活动委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
+            if (seenOrders.has(id)) throw new ShapeError('活动委托重复（翻页不前进）');
+            seenOrders.add(id);
+            const clientOid = typeof row.clientOid === 'string' && /^[\x21-\x7e]{1,64}$/.test(row.clientOid) ? row.clientOid : null;
+            openOrders.push({ symbol, clientOrderId: clientOid === null ? null : fromClientOid(clientOid) ?? clientOid, remoteId: id });
+          }
+          if (rows.length < PAGE_SIZE) break;
+          const next = identifier(data.endId, '分页游标');
+          if (next === cursor) throw new ShapeError('活动委托翻页不前进');
+          cursor = next;
+        }
+      }
+      const seen = new Set<string>();
+      for (const line of await allPositions(key, signal)) {
+        const symbol = wanted.get(line.venueSymbol);
+        if (symbol === undefined || isZero(line.quantity)) continue;
+        if (line.marginMode !== 'cross') throw new VenueError('read-failed', `Bitget ${line.venueSymbol} 有逐仓持仓，只支持全仓`);
+        if (seen.has(symbol)) throw new ShapeError('同一合约的持仓重复');
+        seen.add(symbol);
+        positions.push({ symbol, side: line.side, quantity: line.quantity });
+      }
+      return { venue: 'bitget', accountId: key.userId, positionModes, positions, openOrders, receivedAt: startedAt };
+    }),
+
+    async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode, expectedAssetClass, ackOnly }: PlaceOptions): Promise<OrderReport> {
+      const refuse = (message: string): never => { throw new VenueError('not-sent', `Bitget 委托未发送：${message}`); };
+      const clientOid = toClientOid(request.clientOrderId);
+      if (!clientOid) return refuse('客户订单号格式无效');
+      if (!bitgetSymbolOf(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
+      try { bitgetDecimal(request.quantity, '数量'); if (request.limitPrice !== null) bitgetDecimal(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
+      if (request.type === 'market' ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc') : request.limitPrice === null || request.timeInForce !== 'ioc') refuse('只支持 IOC：限价单须带价格并标明 IOC，市价单不带价格');
+      if (positionMode !== undefined && positionMode !== 'one-way') refuse('持仓模式与已确认的委托不一致');
+      if (positionSideOf(request.side, request.reduceOnly) !== request.positionSide) refuse('仓位方向与买卖方向、只减仓标记不一致');
+      const key = credentialsOf(binding, true);
+      let spec: BitgetSpec;
+      try {
+        spec = await market.spec(request.symbol, signal);
+        if (expectedAssetClass !== undefined && spec.assetClass !== expectedAssetClass) throw new ShapeError('合约类别与预览时不一致');
+        if (!isMultiple(request.quantity, spec.quantityStep)) throw new ShapeError('数量不是数量步长的整数倍');
+        if (cmp(request.quantity, spec.minQuantity) < 0) throw new ShapeError('数量低于最小下单量');
+        if (cmp(request.quantity, request.type === 'market' ? spec.maxMarketQuantity : spec.maxQuantity) > 0) throw new ShapeError('数量超过单笔上限');
+        if (request.type === 'limit' && !isMultiple(request.limitPrice!, spec.tickSize)) throw new ShapeError('限价不是价格步长的整数倍');
+      } catch (error) { return refuse(describe(error)); }
+      // 单向持仓不传 tradeSide；全仓、USDT 保证金。
+      const body: Record<string, string> = {
+        symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, marginMode: 'crossed', marginCoin: 'USDT', size: request.quantity, side: request.side,
+        orderType: request.type, ...(request.type === 'limit' ? { price: request.limitPrice!, force: 'ioc' } : {}), clientOid, reduceOnly: request.reduceOnly ? 'YES' : 'NO',
+      };
+      const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/place-order', body, signal, guard(binding, key, beforeSend));
+      if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托');
+      let orderId: string | null;
+      try {
+        const data = record(reply.data, '下单回执');
+        if (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== clientOid) throw new ShapeError('下单回执的客户订单号与请求不一致');
+        // 单向持仓下最新的只减仓单可能不带 orderId（官方说明），按 clientOid 查单补上。
+        orderId = data.orderId === undefined || data.orderId === null || data.orderId === '' ? null : identifier(data.orderId, '交易所订单号');
+      } catch (error) { throw new VenueError('uncertain', `Bitget 下单回执无法使用：${describe(error)}`); }
+      const ack: OrderReport | null = orderId === null ? null : {
+        clientOrderId: request.clientOrderId, remoteId: orderId, symbol: request.symbol, side: request.side, quantity: request.quantity,
+        filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: now(),
+      };
+      if (ackOnly && ack) return ack;
+      // 受理应答不带成交信息（含 IOC 部分成交）：成交量一律由查单与成交明细确认。
+      let report: OrderReport | null;
+      try { report = await findOrder(key, request, signal, 'read-failed', orderId); }
+      catch (error) {
+        if (error instanceof OrderOwnerConflict) throw new OrderOwnerConflict('uncertain', error.message);
+        if (error instanceof VenueError && error.kind === 'read-failed') {
+          if (ack) return ack;
+          throw new VenueError('uncertain', `Bitget 委托已受理但应答没有交易所订单号，查单也失败：${describe(error)}`);
+        }
+        throw error;
+      }
+      if (report) return report;
+      if (ack) return ack;
+      throw new VenueError('uncertain', 'Bitget 委托已受理但应答没有交易所订单号，暂时也查不到该委托');
+    },
+
+    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
+      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
+    },
+
+    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
+      const clientOid = toClientOid(request.clientOrderId), resolved = bitgetSymbolOf(request.symbol);
+      if (!clientOid || !resolved) throw new VenueError('not-sent', 'Bitget 撤单未发送：合约或客户订单号无效');
+      const key = credentialsOf(binding, true);
+      const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
+      const body = { symbol: resolved.venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT', ...(byId ? { orderId: remoteId! } : { clientOid }) };
+      const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/cancel-order', body, signal, guard(binding, key, beforeSend));
+      // 撤单应答只说明是否受理（已成交或已撤的单答「无单可撤」）；委托的结局一律以查单为准。
+      let refused: string | null = null;
+      if (outcome === 'nothing-to-cancel' || outcome === 'not-found') refused = failureText(reply);
+      else if (outcome !== 'ok') throw writeFailure(reply, outcome, '撤单');
+      else {
+        const data = isRecord(reply.data) ? reply.data : null;
+        if (!data || (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== '' && data.clientOid !== clientOid)
+          || (byId && data.orderId !== undefined && data.orderId !== null && String(data.orderId) !== remoteId)) throw new VenueError('uncertain', 'Bitget 撤单应答读不懂');
+      }
+      let report: OrderReport | null;
+      try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
+      catch (error) {
+        if (error instanceof OrderOwnerConflict) throw error;
+        throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
+      }
+      if (report === null) throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，但查不到该委托`);
+      if (refused !== null && !report.terminal) throw new VenueError('rejected', `Bitget 拒绝撤单（${refused}）`);
+      return report;
+    },
+
+    nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
+      const startedAt = now(), key = credentialsOf(binding, false);
+      let wanted: Set<string> | null = null;
+      if (symbols !== undefined) {
+        if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
+        wanted = new Set(symbols);
+      }
+      const [lines, catalog] = await Promise.all([allPositions(key, signal), market.catalog(signal)]);
+      const positions: NativePositionRow[] = [], seen = new Set<string>();
+      for (const line of lines) {
+        if (isZero(line.quantity)) continue;
+        const meta = catalog.get(line.venueSymbol), verified = verifiedEquityBase('bitget', line.venueSymbol);
+        const underlying = verified === null ? null : verifiedEquityUnderlyingOf('bitget', line.venueSymbol);
+        const verifiedMatches = verified !== null && underlying !== null && meta?.baseCoin === underlying;
+        const isEquity = verifiedMatches || meta?.isRwa === 'YES';
+        const listedBase = typeof meta?.baseCoin === 'string' && /^[A-Z0-9.]{1,20}$/.test(meta.baseCoin) ? meta.baseCoin : null;
+        const canonicalBase = verifiedMatches ? verified : listedBase ?? (line.venueSymbol.endsWith('USDT') && line.venueSymbol.length > 4 ? line.venueSymbol.slice(0, -4) : line.venueSymbol);
+        if (!wanted && (canonicalBase === 'USDT' || isDedicatedCommodityBase(canonicalBase))) continue;
+        const symbol = `${canonicalBase}USDT`;
+        let tradableNative = false;
+        if (meta && isNativeSymbol(symbol) && bitgetSymbolOf(symbol)?.venueSymbol === line.venueSymbol) {
+          try { bitgetSpecOf(symbol, meta, startedAt); tradableNative = true; } catch { tradableNative = false; }
+        }
+        if (wanted && (!tradableNative || !wanted.has(symbol))) continue;
+        const dedupKey = `${line.venueSymbol}:${line.side}:${line.marginMode}`;
+        if (seen.has(dedupKey)) throw new ShapeError('同一方向和保证金模式的持仓重复');
+        seen.add(dedupKey);
+        const markPrice = optionalPositiveCash(line.row.markPrice, '标记价格');
+        positions.push({
+          symbol, venueSymbol: line.venueSymbol, canonicalBase, assetClass: isEquity ? 'equity' : tradableNative ? 'crypto' : 'other', tradableNative,
+          side: line.side, quantity: line.quantity, contracts: line.quantity, contractSize: '1',
+          entryPrice: optionalPositiveCash(line.row.openPriceAvg, '开仓均价'), markPrice, notional: markPrice ? mul(line.quantity, markPrice) : null,
+          unrealizedPnl: optionalCash(line.row.unrealizedPL, '未实现盈亏'), leverage: optionalPositiveCash(line.row.leverage, '杠杆倍数'),
+          liquidationPrice: optionalPositiveCash(line.row.liquidationPrice, '强平价'), updatedAt: optionalMillis(line.row.uTime, '持仓更新时间'),
+          quoteCurrency: 'USDT', marginMode: line.marginMode,
+        });
+      }
+      return { venue: 'bitget', accountId: key.userId, positions, receivedAt: startedAt };
+    }),
+
+    accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
+      const startedAt = now(), key = credentialsOf(binding, false);
+      const rows = list(await read(key, '/api/v2/mix/account/accounts', { productType: BITGET_PRODUCT_TYPE }, signal), '合约账户', 50).map(item => record(item, '合约账户'));
+      const usdt = rows.filter(row => typeof row.marginCoin === 'string' && row.marginCoin.toUpperCase() === 'USDT');
+      if (usdt.length !== 1) throw new ShapeError('没有唯一的 USDT 保证金账户');
+      const row = usdt[0]!;
+      const accountEquity = bitgetDecimal(row.accountEquity, '账户权益', 'any');
+      const equity = row.usdtEquity === undefined || row.usdtEquity === null || row.usdtEquity === '' ? accountEquity : bitgetDecimal(row.usdtEquity, 'USDT 折算权益', 'any');
+      const available = optionalCash(row.available, '可用余额'), unrealizedPnl = optionalCash(row.unrealizedPL, '未实现盈亏');
+      return {
+        venue: 'bitget', accountId: key.userId, currency: 'USDT', equity, available: optionalCash(row.crossedMaxAvailable, '全仓最大可用') ?? available,
+        walletBalance: null, unrealizedPnl, initialMargin: optionalCash(row.crossedMargin, '全仓占用保证金'), maintMargin: null,
+        usdt: { equity: accountEquity, walletBalance: null, available, unrealizedPnl }, receivedAt: startedAt,
+      };
+    }),
+  };
+  return connector;
+}
+
+/** 测试与接线用：签名时间戳的有效窗口。 */
+export const BITGET_TIMESTAMP_WINDOW_MS = TIMESTAMP_WINDOW_MS;

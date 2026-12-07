@@ -335,6 +335,22 @@
 - **OKX**：`/api/v5/account/positions?instType=SWAP` 全量读取下含非加密 TradFi 合约（如美股/商品永续 `instCategory` 跳过而不阻断加密腿）、含 `ctVal` 张数换算（`quantity * markPrice` 与官方一致）及跨全仓/逐仓保证金模式混持时的错配提示与禁手平表现；`/api/v5/account/balance` 与官方账面一致。
 - **Variational**：经 Python 桥调用 `GET /api/portfolio?compute_margin=true` 与 `GET /api/positions` 是否稳定通过 Cloudflare，核实 `balance`（含 `upnl` 与子账户总净权益）、`margin_usage` 与实时仓位 `qty`/`value`/`upnl` 是否与 Omni 官网账户余额及持仓完全一致；验证失效 `401 x-omni-auth: r` 触发立即清槽。
 
+### v0.207.0 新增待实测（原生跨所 Aster 与 Bitget 场所，[native-spread.md](native-spread.md)「Aster 与 Bitget 场所」）
+
+以下结论都只在替身交易所上验证过，真实账户用最小数量实测后把结果记在这里。
+
+- **Aster 账户核对**：真实账户上 `canTrade`、持仓模式与多资产模式的返回形态，以及读多资产模式需要的 API 钱包权限；多资产模式打开时保存是否被拒绝。
+- **Aster 下单**：IOC 限价单与市价单 `RESULT` 应答的真实字段；客户订单号 36 位上限；请求有效期 120 秒是否覆盖 nonce 窗口；`-4061`（持仓方向不符）按明确拒绝处理是否正确。
+- **Aster 股票合约**：`symbolType` 与 `underlyingSubType` 的实际取值，已核对股票合约能否通过合约核验并成交。
+- **Aster 资金费周期**：`fundingInfo` 没列出的合约，详情与资金费差是否如实显示为空。
+- **Bitget 账户核对**：经典合约账户的权限码、`posMode` 字段是否总返回；统一交易账户是否稳定以 40085 被拒；带提现权限的 Key 是否出现警告。
+- **Bitget 下单**：`clientOid` 只含字母数字的 30 余位编号是否被接受；IOC 下单应答形态；部分成交与完全未成交时查单与成交明细是否一致；`reduceOnly: YES` 的减仓在单向持仓下是否按预期；活动委托实际返回 `state` 还是 `status`，百笔以上成交的 `endId` / `idLessThan` 分页是否连续。
+- **Bitget 查无与重复**：查无错误码 43001、重复 `clientOid`（45034、50060、43118）与无单可撤（22001、43004）的真实返回；`/api/v2/public/time` 的 `serverTime` 字段。
+- **Bitget 股票合约**：`<代码>STOCKUSDT` 合约在休市时段的下单拒绝码与盘口形态。
+- **跨所组合**：Aster / Bitget 对 Binance、Bybit、OKX（同为 USDT）与对 Variational、Hyperliquid（USDC，跨币提醒）的手动开平仓、自动规则与持仓归属。
+- **账户隔离**：原生跨所的 Aster 账户与 ASTER 配对、接针、拆单账户相同时保存被拒；接针页面录入原生跨所账户时被拒；两个方向同时保存时也只有一方能成功。
+- **回退**：移除两个账户后切回 `v0.206.1` 的回退预览是否放行；留有账户或任务时是否给出阻断项。
+- **Bitget 资金费结算时间**（[monitor.md](monitor.md)）：合约价差页 Bitget 腿的下次结算倒计时与交易所页面一致，1 小时、4 小时、8 小时周期的合约各看一个。
 ### v0.205.0 新增待实测（原生跨所 Hyperliquid 场所，[native-spread.md](native-spread.md)「Hyperliquid 场所」）
 
 只在替身 `/info`、`/exchange` 上验证过，没有用真实账户下过单。部署后用专用子账户与最小数量确认：

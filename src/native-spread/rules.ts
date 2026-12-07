@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { ContractError, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
+import { ContractError, isCexVenue, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { cmp, mul, sub } from '../decimal.ts';
 import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
@@ -263,8 +263,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (rule.phase === 'review') return;
     const action: Action = rule.phase === 'holding' ? 'close' : 'open', spec = rule.ticket.automation;
     const continuous = action === 'open' && strategy.needsContinuity;
-    // Variational 的询价与 Hyperliquid 的盘口都是逐次 REST 读取，按同一间隔节流。
-    if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => venue === 'variational' || venue === 'hyperliquid')) {
+    // Variational 的询价与 Hyperliquid、Aster、Bitget 的盘口都是逐次 REST 读取，按同一间隔节流。
+    if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => !isCexVenue(venue))) {
       const currentAt = { wallAt: hooks.now(), monotonicAt: monotonicNow() };
       const prevAt = lastVarPollAt.get(rule.id);
       if (prevAt) {

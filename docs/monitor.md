@@ -1315,3 +1315,11 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 ## 原生跨所交易入口
 
 支持的同标的 USDT 永续组合可在机会列表或展开详情中带入原生交易页。切换到交易页后重新读取两所可成交盘口。手动和按阈值自动开平仓见 [原生跨所套利](native-spread.md)。
+
+## Bitget 批量快照的资金费结算时间（R2）
+
+Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 秒一次的 `tickers` 批量快照。`tickers` 带资金费率，不带下次结算时间，这些合约在合约价差页的结算倒计时一直显示「待更新」。
+
+批量快照现在同时读取 `current-fund-rate`（不带 `symbol`，一次返回该产品全部合约的 `nextUpdate` 与 `fundingRateInterval`），用它补上下次结算时间，周期也以它为准（合约目录的 `fundInterval` 只在它缺失时使用）。结算时间表每分钟重读一次，表内最早的结算时间已过时每次快照都重读，直到交易所给出新一期。已过的结算时间不写入报价。该接口失败时沿用上一份结算时间表，盘口与费率照常更新。
+
+只多一个公开只读请求，不碰凭据、下单与数据库。回滚到 `v0.206.0` 不需要改配置。[实现](../src/vendor/perpetual-exchanges.mjs) · [测试](../test/perpetual/bitget-funding-schedule.test.mjs)

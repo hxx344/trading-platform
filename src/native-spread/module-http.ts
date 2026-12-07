@@ -1,7 +1,11 @@
-import { ContractError, UUID, exactKeys, isExecutionRequestId } from '../contracts.ts';
+import { ContractError, UUID, VENUE_NAMES, exactKeys, isExecutionRequestId } from '../contracts.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS } from '../dual-leg/native-portfolio.ts';
 import { NATIVE_SYMBOLS } from '../live/native-symbols.ts';
-import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
+import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+
+/** 在原生跨所页面录入下单账户的场所（Hyperliquid 沿用原有的 hl-account 路由）。 */
+export const NATIVE_ACCOUNT_VENUES = ['aster', 'bitget'] as const;
+export type NativeAccountVenue = typeof NATIVE_ACCOUNT_VENUES[number];
 
 export interface NativeSpreadHttpViews {
   varSession?: {
@@ -16,6 +20,12 @@ export interface NativeSpreadHttpViews {
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   };
+  /** Aster 与 Bitget 下单账户：视图只含打码标识与状态，不含密钥。 */
+  venueAccounts?: Partial<Record<NativeAccountVenue, {
+    view(): unknown;
+    update(body: unknown): Promise<unknown>;
+    remove(body: unknown): Promise<unknown>;
+  }>>;
   symbols?(): unknown;
   details?(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -63,6 +73,22 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         session(request);
         return hyperliquid ? ok(await hyperliquid.remove(await request.readJson())) : noHyperliquid;
       } },
+      ...NATIVE_ACCOUNT_VENUES.flatMap((venue): ModuleRoute[] => {
+        const account = views?.venueAccounts?.[venue];
+        const missing = { status: 404, body: { code: 'not_found', message: `本服务未启用原生跨所 ${VENUE_NAMES[venue]} 账户` } };
+        const path = `/api/native-spread/${venue}-account` as const;
+        return [
+          { method: 'GET', path, handle: () => account ? ok(account.view()) : missing },
+          { method: 'POST', path, handle: async request => {
+            session(request);
+            return account ? ok(await account.update(await request.readJson())) : missing;
+          } },
+          { method: 'POST', path: `${path}/remove`, handle: async request => {
+            session(request);
+            return account ? ok(await account.remove(await request.readJson())) : missing;
+          } },
+        ];
+      }),
       { method: 'GET', path: '/api/native-spread/symbols', handle: () => {
         if (!execution.nativeConfigured()) return noNative;
         return ok(views?.symbols ? views.symbols() : { symbols: [...NATIVE_SYMBOLS], core: [...NATIVE_SYMBOLS], source: 'static' });

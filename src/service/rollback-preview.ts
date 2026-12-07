@@ -147,9 +147,12 @@ export interface RollbackSources {
   nativeConfigured?: () => boolean;
   /** Whether the executor ledger still has a Hyperliquid account row; one indexed read, no rules database. */
   hyperliquidRegistered?: () => boolean;
+  /** Same read for the page-configured Aster / Bitget native accounts. */
+  asterRegistered?: () => boolean;
+  bitgetRegistered?: () => boolean;
 }
 
-export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, scalpView, nativeConfigured: readNativeConfigured, hyperliquidRegistered: readHyperliquidRegistered }: RollbackSources, signal?: AbortSignal): Promise<RollbackFacts> {
+export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, scalpView, nativeConfigured: readNativeConfigured, hyperliquidRegistered: readHyperliquidRegistered, asterRegistered: readAsterRegistered, bitgetRegistered: readBitgetRegistered }: RollbackSources, signal?: AbortSignal): Promise<RollbackFacts> {
   const config = configPath === undefined ? null : readJsonObject(configPath);
   const secretsFile = config && typeof config.secretsFile === 'string' && isAbsolute(config.secretsFile) ? config.secretsFile : null;
   const secrets = secretsFile ? readJsonObject(secretsFile) : null;
@@ -165,14 +168,18 @@ export async function readRollbackFacts({ configPath, dataDir, liveKeysFile, sca
   if (readNativeConfigured) {
     try { nativeConfigured = readNativeConfigured(); } catch { nativeConfigured = null; }
   }
-  let hyperliquidRegistered: boolean | null | undefined;
-  if (readHyperliquidRegistered) {
-    try { hyperliquidRegistered = readHyperliquidRegistered(); } catch { hyperliquidRegistered = null; }
-  }
+  // undefined：没有提供读库入口；null：提供了但读失败。
+  const registered = (read: (() => boolean) | undefined): boolean | null | undefined => {
+    if (!read) return undefined;
+    try { return read(); } catch { return null; }
+  };
+  const hyperliquidRegistered = registered(readHyperliquidRegistered), asterRegistered = registered(readAsterRegistered), bitgetRegistered = registered(readBitgetRegistered);
   return {
     config, secretKeys: secrets ? Object.keys(secrets) : null, dataFiles,
     liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured,
     ...(hyperliquidRegistered === undefined ? {} : { hyperliquidRegistered }),
+    ...(asterRegistered === undefined ? {} : { asterRegistered }),
+    ...(bitgetRegistered === undefined ? {} : { bitgetRegistered }),
   };
 }
 

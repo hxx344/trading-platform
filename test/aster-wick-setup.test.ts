@@ -41,6 +41,7 @@ import type { RunContext } from '../src/executor-module.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { openAsterWick } from '../src/service/aster-wick.ts';
+import { ASTER_ACCOUNT_FILE, createAsterAccount } from '../src/live/aster-account.ts';
 import { openMev } from '../src/service/mev.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
@@ -898,6 +899,66 @@ test('HTTP 路由鉴权、双向 MEV 钱包防撞与前端表单纯函数校验'
     await wickMgr.drain();
     store.close();
     cleanDir(dir);
+  }
+});
+
+test('原生 Aster 与接针保存互斥：两个方向的核验/写盘交错都必有一方拒绝，不留下两份凭据', async () => {
+  for (const first of ['native', 'wick'] as const) {
+    const dir = tempDir(), store = openStore(join(dir, 'exec.sqlite'));
+    const { binance } = createSimulatedVenues(Date.now);
+    binance.openAccount(OIL_BINDING.accountId, { BTCUSDT: 'one-way' });
+    let verifyStarted!: () => void, releaseVerify!: () => void, lockStarted!: () => void, releaseLock!: () => void;
+    const verifying = new Promise<void>(resolve => { verifyStarted = resolve; }), verifyGate = new Promise<void>(resolve => { releaseVerify = resolve; });
+    const locking = new Promise<void>(resolve => { lockStarted = resolve; }), lockGate = new Promise<void>(resolve => { releaseLock = resolve; });
+    let operation: Promise<unknown> | null = null;
+    const native = createAsterAccount({
+      dir,
+      reserved: () => wick.asterWalletAddresses().map(address => ({ user: address, signer: address })),
+      verify: async () => { if (first === 'native') { verifyStarted(); await verifyGate; } },
+      log: () => undefined,
+    });
+    const wick = openAsterWick({
+      oilBinanceBinding: OIL_BINDING,
+      oilBinanceCredentials: { apiKey: OIL_API_KEY, apiSecret: OIL_API_SECRET },
+      otherAddresses: () => native.walletAddresses(),
+      asterClient: new AsterClient({ budget: new RequestBudget({ limitPerMinute: 1200, adlReserve: 200 }) }),
+      executorDb: store.db,
+    }, dir, {
+      locks: async () => { if (first === 'wick') { lockStarted(); await lockGate; } return { release() {} }; },
+      createAster: () => createStubAster(),
+      createBinance: () => binance,
+      fetchImpl: (async () => new Response('[]', { status: 200 })) as typeof fetch,
+    }, { log: () => undefined, notify: () => undefined });
+    try {
+      if (first === 'native') {
+        operation = native.update({ user: USER_A, signer: SIGNER_A, privateKey: KEY_A });
+        await verifying;
+        assert.deepEqual(new Set(native.walletAddresses()), new Set([USER_A, SIGNER_A]), '核验期间必须公开原生预占地址');
+        await assert.rejects(wick.views.setup({ asterUser: USER_B, asterPrivateKey: KEY_A, binanceSource: 'oil' }),
+          (error: unknown) => error instanceof ContractError && error.code === 'shared_signer');
+        releaseVerify();
+        await operation; operation = null;
+        assert.equal(existsSync(join(dir, ASTER_ACCOUNT_FILE)), true);
+        assert.equal(credentialsFilePresent(dir), false);
+      } else {
+        operation = wick.views.setup({ asterUser: USER_A, asterPrivateKey: KEY_A, binanceSource: 'oil' });
+        await locking;
+        assert.ok(wick.asterWalletAddresses().includes(SIGNER_A), '取锁期间必须公开接针预占地址');
+        await assert.rejects(native.update({ user: USER_B, signer: SIGNER_A, privateKey: KEY_A }),
+          (error: unknown) => error instanceof ContractError && error.status === 409 && error.code === 'aster_account_reserved');
+        releaseLock();
+        await operation; operation = null;
+        assert.equal(credentialsFilePresent(dir), true);
+        assert.equal(existsSync(join(dir, ASTER_ACCOUNT_FILE)), false);
+      }
+    } finally {
+      releaseVerify(); releaseLock();
+      if (operation) await operation.catch(() => undefined);
+      native.stop();
+      await wick.drain();
+      store.close();
+      cleanDir(dir);
+    }
   }
 });
 

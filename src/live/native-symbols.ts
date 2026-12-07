@@ -29,6 +29,8 @@ export function nativeVenueSymbol(venue: string, baseOrSymbol: string): string {
   if (venue === 'variational') return base;
   // Hyperliquid：主盘合约名就是标的；已核对的 HIP-3 股票 / ETF 合约在 io 盘，名为 io:<标的>。
   if (venue === 'hyperliquid') return verifiedEquityTicker('entropy', `io:${base}`) === base ? `io:${base}` : base;
+  // Bitget：已核对的股票 / ETF 合约名是 <代码>STOCKUSDT；加密合约与其余情况是 <标的>USDT。
+  if (venue === 'bitget') return verifiedEquityTicker('bitget', `${base}STOCKUSDT`) === base ? `${base}STOCKUSDT` : base + 'USDT';
   return venue === 'okx' ? base + '-USDT-SWAP' : base + 'USDT';
 }
 /** Venue identifiers used to resolve verified equity/ETF perpetual tickers across venues. */

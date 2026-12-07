@@ -281,7 +281,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       return assertArray(data.data, exchangeId)
         .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
         // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
-        .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : {}) })).filter(item => item.identity)
+        .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : { assetClass: 'crypto', identitySource: `symbolType=${row.symbolType};isRwa=${row.isRwa ?? ''}` }) })).filter(item => item.identity)
         .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     // Publishing the other product alone would retire contracts from the last complete catalog.
@@ -468,6 +468,37 @@ function gateTickerTime(row, envelope) {
   return [timestamp(envelope.time, 's'), envelope.time, 's'];
 }
 
+const BITGET_FUNDING_SCHEDULE_MS = 60_000;
+const bitgetFundingSchedules = new WeakMap();
+
+/** Bitget's bulk tickers carry the funding rate without its settlement time; only the WS ticker has nextFundingTime.
+ * current-fund-rate without a symbol returns nextUpdate and the interval for every contract of the product.
+ * The schedule only changes at a settlement, so it is reread once a minute, and on every snapshot while a cached
+ * settlement time has passed. A failed read keeps the last schedule and never fails the book snapshot.
+ * https://www.bitget.com/api-doc/contract/market/Get-Current-Funding-Rate
+ */
+async function bitgetFundingSchedule(product, options, now) {
+  let products = bitgetFundingSchedules.get(options.fetchImpl);
+  if (!products) bitgetFundingSchedules.set(options.fetchImpl, products = new Map());
+  const held = products.get(product);
+  if (held && now >= held.at && now - held.at < BITGET_FUNDING_SCHEDULE_MS && now < held.earliest) return held.rows;
+  try {
+    const data = await request(`https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=${encodeURIComponent(product)}`, options);
+    const rows = new Map();
+    let earliest = Infinity;
+    for (const row of assertArray(data.data, 'bitget')) {
+      const nextAt = timestamp(row.nextUpdate);
+      if (typeof row.symbol !== 'string' || nextAt === null) continue;
+      rows.set(row.symbol, { nextAt, intervalHours: number(row.fundingRateInterval, true) ?? undefined });
+      if (nextAt < earliest) earliest = nextAt;
+    }
+    products.set(product, { at: now, earliest, rows });
+    return rows;
+  } catch {
+    return held?.rows ?? new Map();
+  }
+}
+
 /** Bulk confirmation of actual best bid/ask; never substitute mark or last.
  * Bybit also confirms funding from the same response: WS deltas omit unchanged
  * rates. Use response-generation time without adding another request.
@@ -486,8 +517,11 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
   if (exchangeId === 'bitget') {
     const products = [...new Set([...bySymbol.values()].map(row => row.productType || `${row.quoteCurrency}-FUTURES`))];
     const results = await Promise.allSettled(products.map(async product => {
-      const data = await request(`https://api.bitget.com/api/v2/mix/market/tickers?productType=${encodeURIComponent(product)}`, options);
-      return { rows: assertArray(data.data, exchangeId), responseTime: timestamp(data.requestTime) };
+      const [data, schedule] = await Promise.all([
+        request(`https://api.bitget.com/api/v2/mix/market/tickers?productType=${encodeURIComponent(product)}`, options),
+        bitgetFundingSchedule(product, options, now),
+      ]);
+      return { rows: assertArray(data.data, exchangeId), responseTime: timestamp(data.requestTime), schedule };
     }));
     if (results.every(result => result.status === 'rejected')) throw results[0].reason;
     const updates = [];
@@ -496,11 +530,12 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
       for (const row of result.value.rows) {
         const market = bySymbol.get(row.symbol);
         if (!market) continue;
+        const terms = result.value.schedule.get(row.symbol);
         const update = quote(market, now, timestamp(row.ts) ?? result.value.responseTime, {
           bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz),
           mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate,
-          fundingIntervalHours: row.fundingRate === undefined ? undefined : market.fundingIntervalHours,
-          nextFundingAt: row.nextFundingTime,
+          fundingIntervalHours: row.fundingRate === undefined ? undefined : terms?.intervalHours ?? market.fundingIntervalHours,
+          nextFundingAt: row.nextFundingTime ?? (terms && terms.nextAt > now ? terms.nextAt : undefined),
         });
         if (update) { update.transport = 'rest'; updates.push(update); }
       }

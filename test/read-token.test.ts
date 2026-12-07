@@ -126,7 +126,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/crossex/instruments', '/api/crossex/market',
       '/api/crossex/bootstrap', '/api/crossex/requests/x', '/api/ondo/rewards', '/api/ondo/rewards/book', '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
       '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
-      '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account', '/api/asset/state', '/api/asset/ledger',
+      '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account', '/api/native-spread/aster-account', '/api/native-spread/bitget-account', '/api/asset/state', '/api/asset/ledger',
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
       '/api/aster-wick/state', '/api/aster-wick/universe', '/api/aster-wick/history', '/api/aster-wick/telemetry',
@@ -157,7 +157,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     // The list itself: only pure local GET reads (plus /api/asset/positions, docs/mcp.md 9); never other asset, import, observe, exchange/RPC fetch, SSE, credential or write routes.
     for (const { path } of READ_TOKEN_ROUTES) {
       if (path === '/api/asset/positions') continue;
-      assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|rewards\/book|crossex\/(?:instruments|market|bootstrap|requests)|options\/preview|native-spread\/(?:details|var-session|hl-account)|perpetual\/(?:fx|chain-arb$|chain-arb-scan)|session|read-token|check|apply/);
+      assert.doesNotMatch(String(path), /asset|import|observe|exchanges|stream|rewards\/book|crossex\/(?:instruments|market|bootstrap|requests)|options\/preview|native-spread\/(?:details|var-session|hl-account|aster-account|bitget-account)|perpetual\/(?:fx|chain-arb$|chain-arb-scan)|session|read-token|check|apply/);
     }
     assert.equal(readTokenScope(new URL('/api/asset/positions', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/asset/positions?exchange=binance&wait=1&schemaVersion=1', 'http://x')), 'portfolio');

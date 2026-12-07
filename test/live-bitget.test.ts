@@ -1,0 +1,844 @@
+// Bitget 连接器与账户文件（docs/native-spread.md《Aster 与 Bitget 场所》）对替身交易所的测试：签名对拍、合约核验与规则换算、
+// 下单应答分类、查单与成交明细核对、撤单、账户与持仓、凭据核对、凭据文件的保存、移除、吊销与版本只升不降。不访问网络。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
+import { ContractError, type AccountBinding } from '../src/contracts.ts';
+import { BITGET_REQUEST_VALIDITY_MS, BITGET_TIMESTAMP_WINDOW_MS, createBitgetConnector, createBitgetSignedGet, fromClientOid, toClientOid } from '../src/live/bitget.ts';
+import { BITGET_ACCOUNT_FILE, BitgetAccountDenied, createBitgetAccount, verifyBitgetAccount, type BitgetAccountTarget, type BitgetKey } from '../src/live/bitget-account.ts';
+import { bitgetInstrument, bitgetSymbolOf, createBitgetMarket } from '../src/live/bitget-market.ts';
+import { bitgetHeaders, bitgetQuery, bitgetSign } from '../src/live/bitget-signing.ts';
+import { PreflightError } from '../src/live/permissions.ts';
+
+type Row = Record<string, unknown>;
+const SECRET = 'test-secret', API_KEY = 'bg_0123456789abcdef', PASSPHRASE = 'Passphrase01';
+const OTHER_SECRET = 'other-secret-value', USER_ID = '1234567890';
+const CLIENT_ID = 'pa1-0123456789abcdef01234567-0', CLIENT_OID = 'pa10123456789abcdef012345670';
+const START = 1_800_000_000_000;
+const HOST = 'https://api.bitget.com';
+
+const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const contractRow = (overrides: Row): Row => ({
+  baseCoin: 'BTC', quoteCoin: 'USDT', symbolType: 'perpetual', symbolStatus: 'normal', supportMarginCoins: ['USDT'], offTime: '-1', limitOpenTime: '-1',
+  deliveryTime: '', pricePlace: '1', priceEndStep: '1', volumePlace: '4', sizeMultiplier: '0.0001', minTradeNum: '0.0001', maxOrderQty: '1200', maxMarketOrderQty: '220',
+  minTradeUSDT: '5', fundInterval: '8', maxLever: '125', isRwa: 'NO', ...overrides,
+});
+const equityRow = (symbol: string, baseCoin: string, overrides: Row = {}): Row => contractRow({
+  symbol, baseCoin, isRwa: 'YES', pricePlace: '2', priceEndStep: '1', volumePlace: '2', sizeMultiplier: '0.01', minTradeNum: '0.01', maxOrderQty: '500', maxMarketOrderQty: '100', ...overrides,
+});
+
+interface Call { method: string; path: string; query: URLSearchParams; rawBody: string; body: Row | null; headers: Record<string, string> }
+
+class FakeBitget {
+  clock = START;
+  skew = 0;
+  /** 每次请求后时钟前进的毫秒数。 */
+  step = 0;
+  calls: Call[] = [];
+  replies = new Map<string, ((call: Call) => Response | Promise<Response>)[]>();
+  contracts: Row[] = [
+    contractRow({ symbol: 'BTCUSDT' }),
+    contractRow({ symbol: 'ETHUSDT', baseCoin: 'ETH', pricePlace: '2', volumePlace: '2', sizeMultiplier: '0.01', minTradeNum: '0.01', maxOrderQty: '5000', maxMarketOrderQty: '1000' }),
+    contractRow({ symbol: 'DOGEUSDT', baseCoin: 'DOGE', pricePlace: '5', priceEndStep: '5', volumePlace: '0', sizeMultiplier: '1', minTradeNum: '10', maxOrderQty: '9000000', maxMarketOrderQty: '3000000', fundInterval: '4' }),
+    equityRow('NVDAUSDT', 'NVDA'),
+    equityRow('ACNSTOCKUSDT', 'ACN'),
+    contractRow({ symbol: 'XYZWUSDT', baseCoin: 'XYZW', isRwa: 'YES' }),
+    contractRow({ symbol: '1000BONKUSDT', baseCoin: '1000BONK' }),
+    contractRow({ symbol: 'SOLUSDT', baseCoin: 'SOL', symbolStatus: 'maintain' }),
+    contractRow({ symbol: 'XRPUSDT', baseCoin: 'XRP', offTime: String(START + 86_400_000) }),
+    contractRow({ symbol: 'LTCUSDT', baseCoin: 'LTC', limitOpenTime: String(START) }),
+    contractRow({ symbol: 'ADAUSDT', baseCoin: 'ADA', symbolType: 'delivery', deliveryTime: String(START + 86_400_000) }),
+    contractRow({ symbol: 'LINKUSDT', baseCoin: 'LINK', supportMarginCoins: ['USDC'] }),
+  ];
+  marks: Record<string, string> = { BTCUSDT: '65000.5', ETHUSDT: '3000.45', NVDAUSDT: '130.15', ACNSTOCKUSDT: '250.1', DOGEUSDT: '0.12345' };
+  books: Record<string, { bids: unknown[]; asks: unknown[] }> = { ETHUSDT: { bids: [['3000.4', '3'], ['3000.3', '5']], asks: [['3000.5', '4'], ['3000.6', '1']] } };
+  orders = new Map<string, Row>();
+  fills: Row[] = [];
+  pending: Row[] = [];
+  positions: Row[] = [];
+  settings: Row = { marginCoin: 'USDT', posMode: 'one_way_mode', marginMode: 'crossed', assetMode: 'single', available: '800.25' };
+  accounts: Row[] = [{ marginCoin: 'USDT', accountEquity: '1000.5', usdtEquity: '1000.5', available: '800.25', crossedMaxAvailable: '790', unrealizedPL: '12.5', crossedMargin: '120' }];
+  info: Row = { userId: USER_ID, authorities: ['coor', 'coow', 'cpor', 'cpow'], ips: '', traderType: 'not_trader' };
+
+  count(path: string): number { return this.calls.filter(call => call.path === path).length; }
+  last(path: string): Call { return this.calls.filter(call => call.path === path).at(-1)!; }
+  queue(path: string, reply: (call: Call) => Response | Promise<Response>): void { this.replies.set(path, [...(this.replies.get(path) ?? []), reply]); }
+  ok = (data: unknown): Response => json({ code: '00000', msg: 'success', requestTime: this.clock + this.skew, data });
+  fail = (code: string, msg: string, status = 400): Response => json({ code, msg, requestTime: this.clock + this.skew, data: null }, status);
+  /** 登记一笔交易所里的委托（默认 ETHUSDT 买 0.5，IOC 限价全部成交）。 */
+  addOrder(orderId: string, overrides: Row = {}): void {
+    this.orders.set(orderId, {
+      symbol: 'ETHUSDT', size: '0.5', orderId, clientOid: CLIENT_OID, baseVolume: '0.5', priceAvg: '3000.5', fee: '-0.1', price: '3000.5', state: 'filled', side: 'buy',
+      force: 'ioc', posSide: 'net', marginCoin: 'USDT', orderType: 'limit', marginMode: 'crossed', reduceOnly: 'NO', posMode: 'one_way_mode',
+      cTime: String(this.clock - 1_000), uTime: String(this.clock - 900), ...overrides,
+    });
+  }
+  addFill(orderId: string, tradeId: string, baseVolume: string, price: string, symbol = 'ETHUSDT', side = 'buy'): void {
+    this.fills.push({ tradeId, symbol, orderId, price, baseVolume, side, tradeSide: side === 'buy' ? 'buy_single' : 'sell_single', cTime: String(this.clock - 950) });
+  }
+
+  fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    assert.equal(init.redirect, 'error');
+    const parsed = new URL(url);
+    assert.equal(parsed.origin, HOST);
+    const headers = (init.headers ?? {}) as Record<string, string>, rawBody = typeof init.body === 'string' ? init.body : '';
+    const call: Call = { method: init.method!, path: parsed.pathname, query: parsed.searchParams, rawBody, body: rawBody ? JSON.parse(rawBody) as Row : null, headers };
+    this.calls.push(call);
+    try {
+      const scripted = this.replies.get(call.path)?.shift();
+      if (scripted) return await scripted(call);
+      const isPublic = call.path.startsWith('/api/v2/mix/market/') || call.path === '/api/v2/public/time';
+      if (!isPublic) {
+        assert.equal(headers['ACCESS-KEY'], API_KEY);
+        assert.equal(headers['ACCESS-PASSPHRASE'], PASSPHRASE);
+        assert.equal(headers['Content-Type'], 'application/json');
+        assert.equal(headers.locale, 'en-US');
+        const timestamp = headers['ACCESS-TIMESTAMP']!;
+        if (headers['ACCESS-SIGN'] !== bitgetSign(SECRET, timestamp, call.method, call.path, parsed.search.slice(1), rawBody)) return this.fail('40009', 'sign signature error');
+        if (Math.abs(Number(timestamp) - (this.clock + this.skew)) > 30_000) return this.fail('40008', 'Request timestamp expired');
+      }
+      const q = (name: string): string | null => parsed.searchParams.get(name);
+      switch (`${call.method} ${call.path}`) {
+        case 'GET /api/v2/public/time': return this.ok({ serverTime: String(this.clock + this.skew) });
+        case 'GET /api/v2/mix/market/contracts': assert.equal(q('productType'), 'USDT-FUTURES'); return this.ok(this.contracts);
+        case 'GET /api/v2/mix/market/ticker': {
+          const symbol = q('symbol')!;
+          return this.ok([{ symbol, lastPr: this.marks[symbol], markPrice: this.marks[symbol], indexPrice: this.marks[symbol], fundingRate: '0.0001', ts: String(this.clock - 100) }]);
+        }
+        case 'GET /api/v2/mix/market/current-fund-rate': return this.ok([{ symbol: q('symbol'), fundingRate: '0.000125', fundingRateInterval: '4', nextUpdate: String(START + 3_600_000), minFundingRate: '-0.003', maxFundingRate: '0.003' }]);
+        case 'GET /api/v2/mix/market/merge-depth': {
+          const book = this.books[q('symbol')!];
+          return book ? this.ok({ ...book, ts: String(this.clock + this.skew - 200), precision: 'scale0' }) : this.fail('40034', 'Parameter does not exist');
+        }
+        case 'POST /api/v2/mix/order/place-order': return this.ok({ orderId: '1001', clientOid: call.body!.clientOid });
+        case 'GET /api/v2/mix/order/detail': {
+          const found = q('orderId') !== null ? this.orders.get(q('orderId')!) : [...this.orders.values()].find(row => row.clientOid === q('clientOid'));
+          return found ? this.ok(found) : this.fail('40109', 'The data of the order cannot be found, please confirm the order number');
+        }
+        case 'GET /api/v2/mix/order/fills': {
+          const before = q('idLessThan'), limit = Number(q('limit') ?? 100);
+          const rows = this.fills.filter(row => row.orderId === q('orderId')).sort((a, b) => Number(b.tradeId) - Number(a.tradeId))
+            .filter(row => before === null || Number(row.tradeId) < Number(before)).slice(0, limit);
+          return this.ok({ fillList: rows.length ? rows : null, endId: rows.at(-1)?.tradeId ?? null });
+        }
+        case 'GET /api/v2/mix/order/orders-pending': {
+          const before = q('idLessThan'), limit = Number(q('limit') ?? 100);
+          const page = this.pending.filter(row => row.symbol === q('symbol')).sort((a, b) => Number(b.orderId) - Number(a.orderId))
+            .filter(row => before === null || Number(row.orderId) < Number(before)).slice(0, limit);
+          return this.ok({ entrustedList: page.length ? page : null, endId: page.at(-1)?.orderId ?? null });
+        }
+        case 'POST /api/v2/mix/order/cancel-order': {
+          const body = call.body!, found = body.orderId !== undefined ? this.orders.get(body.orderId as string) : [...this.orders.values()].find(row => row.clientOid === body.clientOid);
+          if (!found || (found.state !== 'live' && found.state !== 'partially_filled')) return this.fail('22001', 'No order to cancel');
+          found.state = 'canceled';
+          return this.ok({ orderId: found.orderId, clientOid: found.clientOid });
+        }
+        case 'GET /api/v2/mix/position/all-position': return this.ok(this.positions);
+        case 'GET /api/v2/mix/account/account': return this.ok({ ...this.settings });
+        case 'GET /api/v2/mix/account/accounts': return this.ok(this.accounts);
+        case 'GET /api/v2/spot/account/info': return this.ok(this.info);
+        default: return json({ code: '40404', msg: 'Request URL NOT FOUND' }, 404);
+      }
+    } finally { this.clock += this.step; }
+  };
+}
+
+const key = (overrides: Partial<BitgetKey> = {}): BitgetKey => ({ userId: USER_ID, apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE, credentialVersion: 1, ...overrides });
+const binding = (overrides: Partial<AccountBinding> = {}): AccountBinding => ({ venue: 'bitget', environment: 'mainnet', accountId: USER_ID, accountMode: 'one-way', credentialVersion: 1, ...overrides });
+const order = (overrides: Partial<OrderRequest> = {}): OrderRequest => ({
+  clientOrderId: CLIENT_ID, symbol: 'ETHUSDT', side: 'buy', positionSide: 'long', quantity: '0.5', type: 'limit', limitPrice: '3000.5', timeInForce: 'ioc', reduceOnly: false, ...overrides,
+});
+const signal = () => new AbortController().signal;
+const send = (beforeSend: () => void = () => undefined) => ({ signal: signal(), beforeSend });
+const kind = (expected: string, pattern?: RegExp) => (error: unknown) => error instanceof VenueError && error.kind === expected && (!pattern || pattern.test(error.message))
+  && !error.message.includes(SECRET) && !error.message.includes(PASSPHRASE);
+function setup(current: () => BitgetKey | null = () => key(), timeoutMs?: number) {
+  const venue = new FakeBitget();
+  return { venue, connector: createBitgetConnector({ credentials: current, fetchImpl: venue.fetch, now: () => venue.clock, ...(timeoutMs ? { timeoutMs } : {}) }) };
+}
+
+test('Bitget 签名：与官方示例明文对拍，查询串与请求体都参与签名，请求头齐全', () => {
+  const body = '{"productType":"usdt-futures","symbol":"BTCUSDT","size":"8","marginMode":"crossed","side":"buy","orderType":"limit","clientOid":"channel#123456"}';
+  assert.equal(bitgetSign(SECRET, '16273667805456', 'POST', '/api/v2/mix/order/place-order', '', body), 'ZAUpvHG6S9IfE+kSdR9bv9Hmf/7EfK3aHX+Fk12+bAg=');
+  const get = bitgetSign(SECRET, '1684814440729', 'GET', '/api/v2/mix/account/account', 'marginCoin=usdt&symbol=btcusdt', '');
+  assert.equal(get, 'OvWUwOTppinYhIYQxOhgGegM1C+V6Cfc7vazrsCpdlk=');
+  assert.equal(bitgetSign(SECRET, '1684814440729', 'get', '/api/v2/mix/account/account', 'marginCoin=usdt&symbol=btcusdt', ''), get, '方法按大写签');
+  assert.notEqual(bitgetSign(SECRET, '1684814440729', 'GET', '/api/v2/mix/account/account', 'marginCoin=usdt', ''), get);
+  assert.equal(bitgetQuery({ symbol: 'BTCUSDT', productType: 'USDT-FUTURES', idLessThan: undefined, limit: '100' }), 'symbol=BTCUSDT&productType=USDT-FUTURES&limit=100');
+  const credentials = { apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE };
+  assert.deepEqual(bitgetHeaders(credentials, { timestamp: '1684814440729', method: 'GET', requestPath: '/api/v2/mix/account/account', query: 'marginCoin=usdt&symbol=btcusdt' }), {
+    'ACCESS-KEY': API_KEY, 'ACCESS-SIGN': get, 'ACCESS-TIMESTAMP': '1684814440729', 'ACCESS-PASSPHRASE': PASSPHRASE, 'Content-Type': 'application/json', locale: 'en-US',
+  });
+  for (const bad of [{ ...credentials, apiKey: 'has space' }, { ...credentials, passphrase: '' }, { ...credentials, apiSecret: 'line\nbreak' }]) {
+    assert.throws(() => bitgetHeaders(bad, { timestamp: '1684814440729', method: 'GET', requestPath: '/x' }), (error: unknown) => error instanceof Error && /凭据格式无效/.test(error.message) && !error.message.includes(SECRET));
+  }
+  assert.throws(() => bitgetHeaders(credentials, { timestamp: '16848144407', method: 'GET', requestPath: '/x' }), /时间戳/);
+  assert.equal(BITGET_TIMESTAMP_WINDOW_MS, 30_000);
+  assert.ok(BITGET_REQUEST_VALIDITY_MS > BITGET_TIMESTAMP_WINDOW_MS);
+});
+
+test('Bitget clientOid：执行器订单号去掉短横线可逆映射，补单序号保留，其他格式不认', () => {
+  assert.equal(toClientOid(CLIENT_ID), CLIENT_OID);
+  assert.equal(fromClientOid(CLIENT_OID), CLIENT_ID);
+  for (const id of ['pa1-0123456789abcdef01234567-1', 'pa1-0123456789abcdef01234567-0r1', 'pa1-fedcba9876543210fedcba98-1r12', 'pa1-0123456789abcdef01234567-0r999']) {
+    const clientOid = toClientOid(id)!;
+    assert.match(clientOid, /^[A-Za-z0-9]{1,32}$/);
+    assert.equal(fromClientOid(clientOid), id);
+  }
+  for (const id of ['pa1-0123456789abcdef01234567-2', 'pa1-0123456789ABCDEF01234567-0', 'pa1-0123456789abcdef01234567-0r1000', 'x', '']) assert.equal(toClientOid(id), null);
+  for (const clientOid of ['channel#123456', 'pa10123456789abcdef012345672', '']) assert.equal(fromClientOid(clientOid), null);
+});
+
+test('Bitget 合约核验：加密与已核对股票通过；未核对 RWA、倍数合约、非 normal、下架、限制开仓、交割与非 USDT 保证金拒绝', async () => {
+  const venue = new FakeBitget(), market = createBitgetMarket({ fetchImpl: venue.fetch, now: () => venue.clock });
+  const s = signal();
+  const btc = bitgetInstrument(await market.spec('BTCUSDT', s));
+  assert.deepEqual({ ...btc, catalogVersion: undefined }, {
+    venue: 'bitget', symbol: 'BTCUSDT', kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', tickSize: '0.1', quantityStep: '0.0001', minQuantity: '0.0001',
+    maxQuantity: '1200', maxMarketQuantity: '220', minNotional: '5', catalogVersion: undefined, assetClass: 'crypto',
+  });
+  assert.match(btc.catalogVersion, /^bg-[0-9a-f]{16}$/);
+  const eth = bitgetInstrument(await market.spec('ETHUSDT', s)), doge = bitgetInstrument(await market.spec('DOGEUSDT', s));
+  assert.deepEqual([eth.tickSize, eth.quantityStep, eth.minQuantity], ['0.01', '0.01', '0.01']);
+  assert.deepEqual([doge.tickSize, doge.quantityStep, doge.minQuantity], ['0.00005', '1', '10'], 'tick = priceEndStep × 10^−pricePlace');
+  assert.notEqual(eth.catalogVersion, btc.catalogVersion);
+  const nvda = await market.spec('NVDAUSDT', s), acn = await market.spec('ACNUSDT', s);
+  assert.deepEqual([nvda.venueSymbol, nvda.assetClass, acn.venueSymbol, acn.assetClass, bitgetInstrument(acn).symbol], ['NVDAUSDT', 'equity', 'ACNSTOCKUSDT', 'equity', 'ACNUSDT']);
+  assert.equal(venue.count('/api/v2/mix/market/contracts'), 1, '目录缓存复用');
+  for (const [symbol, pattern] of [['XYZWUSDT', /RWA/], ['SOLUSDT', /maintain/], ['XRPUSDT', /下架/], ['LTCUSDT', /限制开仓/], ['ADAUSDT', /不是永续/], ['LINKUSDT', /USDT 保证金/]] as const) {
+    await assert.rejects(market.spec(symbol, s), (error: unknown) => error instanceof Error && pattern.test(error.message), symbol);
+  }
+  assert.equal(bitgetSymbolOf('1000BONKUSDT'), null);
+  await assert.rejects(market.spec('1000BONKUSDT', s), kind('read-failed', /没有已核对/));
+  // 目录换了内容：加密或股票合约的标的不符、股票合约没标 RWA，都拒绝。
+  const other = new FakeBitget();
+  other.contracts = [contractRow({ symbol: 'ETHUSDT', baseCoin: 'ETHW' }), equityRow('NVDAUSDT', 'OTHER'), equityRow('ACNSTOCKUSDT', 'ACN', { isRwa: 'NO' })];
+  const otherMarket = createBitgetMarket({ fetchImpl: other.fetch, now: () => other.clock });
+  await assert.rejects(otherMarket.spec('ETHUSDT', s), /标的不是 ETH/);
+  await assert.rejects(otherMarket.spec('NVDAUSDT', s), /标的不是 NVDA/);
+  await assert.rejects(otherMarket.spec('ACNUSDT', s), /未标为股票/);
+  await assert.rejects(otherMarket.spec('DOGEUSDT', s), /没有 DOGEUSDT/);
+
+  // 合约加行情：标记价、当前资金费率、周期与下次结算时间。
+  const contract = await market.contract('ETHUSDT', s);
+  assert.deepEqual([contract.markPrice, contract.indexPrice, contract.fundingRate, contract.fundingIntervalHours, contract.nextFundingTime, contract.receivedAt],
+    ['3000.45', '3000.45', '0.000125', 4, START + 3_600_000, START]);
+  await market.contract('ETHUSDT', s);
+  assert.equal(venue.count('/api/v2/mix/market/ticker'), 1, '时效内复用');
+  venue.clock += 2_000;
+  await market.contract('ETHUSDT', s, 1_000);
+  assert.equal(venue.count('/api/v2/mix/market/ticker'), 2);
+
+  const { connector } = setup();
+  assert.deepEqual(await connector.instrument('ETHUSDT', { signal: s }), eth);
+  await assert.rejects(connector.instrument('XYZWUSDT', { signal: s }), kind('read-failed', /RWA/));
+});
+
+test('Bitget 盘口：买卖各侧有序且不交叉；数字形式的档位也按十进制读；空盘或交叉按读取失败', async () => {
+  const { venue, connector } = setup();
+  const quote = await connector.quote('ETHUSDT', { signal: signal() });
+  assert.deepEqual([quote.venue, quote.bid, quote.ask, quote.sourceTime, quote.receivedAt, quote.complete], ['bitget', '3000.4', '3000.5', START - 200, START, true]);
+  assert.equal(venue.last('/api/v2/mix/market/merge-depth').query.get('limit'), '15');
+  venue.books.ETHUSDT = { bids: [[3000.4, 3]], asks: [[3000.5, 0.25]] };
+  const market = createBitgetMarket({ fetchImpl: venue.fetch, now: () => venue.clock });
+  const book = await market.book('ETHUSDT', signal(), '5');
+  assert.deepEqual([book.bids, book.asks], [[{ price: '3000.4', quantity: '3' }], [{ price: '3000.5', quantity: '0.25' }]]);
+  venue.books.ETHUSDT = { bids: [['3000.6', '1']], asks: [['3000.5', '1']] };
+  await assert.rejects(connector.quote('ETHUSDT', { signal: signal() }), kind('read-failed', /交叉/));
+  venue.books.ETHUSDT = { bids: [], asks: [['3000.5', '1']] };
+  await assert.rejects(connector.quote('ETHUSDT', { signal: signal() }), kind('read-failed', /为空/));
+  venue.books.ETHUSDT = { bids: [['3000.3', '1'], ['3000.4', '1']], asks: [['3000.5', '1']] };
+  await assert.rejects(connector.quote('ETHUSDT', { signal: signal() }), kind('read-failed', /顺序/));
+});
+
+test('Bitget 下单：受理后查单确认成交，均价取逐笔加权；请求体是全仓单向、IOC、不带 tradeSide', async () => {
+  const { venue, connector } = setup();
+  venue.addOrder('1001', { priceAvg: '3000.46' });
+  venue.addFill('1001', 't1', '0.2', '3000.4');
+  venue.addFill('1001', 't2', '0.3', '3000.5');
+  let guarded = 0;
+  const report = await connector.place(binding(), order(), send(() => { guarded++; }));
+  assert.deepEqual(report, { clientOrderId: CLIENT_ID, remoteId: '1001', symbol: 'ETHUSDT', side: 'buy', quantity: '0.5', filledQuantity: '0.5', averagePrice: '3000.46', status: 'filled', terminal: true, updatedAt: START - 900 });
+  assert.equal(guarded, 1);
+  const placed = venue.last('/api/v2/mix/order/place-order');
+  assert.deepEqual(placed.body, { symbol: 'ETHUSDT', productType: 'USDT-FUTURES', marginMode: 'crossed', marginCoin: 'USDT', size: '0.5', side: 'buy', orderType: 'limit', price: '3000.5', force: 'ioc', clientOid: CLIENT_OID, reduceOnly: 'NO' });
+  assert.equal(venue.count('/api/v2/public/time'), 1, '发单前先对时');
+  assert.equal(venue.last('/api/v2/mix/order/detail').query.get('orderId'), '1001');
+
+  // IOC 零成交：撤销、无均价。
+  const zero = setup();
+  zero.venue.addOrder('1001', { state: 'canceled', baseVolume: '0', priceAvg: '' });
+  assert.deepEqual(await zero.connector.place(binding(), order(), send()), { clientOrderId: CLIENT_ID, remoteId: '1001', symbol: 'ETHUSDT', side: 'buy', quantity: '0.5', filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true, updatedAt: START - 900 });
+  // IOC 部分成交：成交量以查单与成交明细为准。
+  const partial = setup();
+  partial.venue.addOrder('1001', { state: 'canceled', baseVolume: '0.2', priceAvg: '3000.4' });
+  partial.venue.addFill('1001', 't1', '0.2', '3000.4');
+  const partialReport = await partial.connector.place(binding(), order(), send());
+  assert.deepEqual([partialReport.status, partialReport.filledQuantity, partialReport.averagePrice], ['canceled', '0.2', '3000.4']);
+
+  // 市价只减仓：不带价格与 force，reduceOnly 为 YES。
+  const market = setup();
+  market.venue.addOrder('1001', { side: 'sell', orderType: 'market', reduceOnly: 'YES', price: '', force: 'gtc', priceAvg: '3000.4' });
+  market.venue.addFill('1001', 't1', '0.5', '3000.4', 'ETHUSDT', 'sell');
+  const closing = await market.connector.place(binding(), order({ side: 'sell', type: 'market', limitPrice: null, timeInForce: undefined, reduceOnly: true }), send());
+  assert.deepEqual([closing.status, closing.filledQuantity, closing.averagePrice], ['filled', '0.5', '3000.4']);
+  assert.deepEqual(market.venue.last('/api/v2/mix/order/place-order').body, { symbol: 'ETHUSDT', productType: 'USDT-FUTURES', marginMode: 'crossed', marginCoin: 'USDT', size: '0.5', side: 'sell', orderType: 'market', clientOid: CLIENT_OID, reduceOnly: 'YES' });
+
+  // 只要回执：不查单。
+  const ack = setup();
+  assert.deepEqual(await ack.connector.place(binding(), order(), { ...send(), ackOnly: true }), { clientOrderId: CLIENT_ID, remoteId: '1001', symbol: 'ETHUSDT', side: 'buy', quantity: '0.5', filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: START });
+  assert.equal(ack.venue.count('/api/v2/mix/order/detail'), 0);
+  // 有交易所订单号但暂时查不到：只记受理。
+  assert.equal((await ack.connector.place(binding(), order(), send())).status, 'acknowledged');
+
+  // 只减仓单的回执可能不带 orderId：按 clientOid 查单补上；查不到就结果未知。
+  const noId = setup();
+  noId.venue.queue('/api/v2/mix/order/place-order', () => noId.venue.ok({ clientOid: CLIENT_OID }));
+  noId.venue.addOrder('1007');
+  noId.venue.addFill('1007', 't1', '0.5', '3000.5');
+  assert.equal((await noId.connector.place(binding(), order(), { ...send(), ackOnly: true })).remoteId, '1007');
+  assert.equal(noId.venue.last('/api/v2/mix/order/detail').query.get('clientOid'), CLIENT_OID);
+  const lost = setup();
+  lost.venue.queue('/api/v2/mix/order/place-order', () => lost.venue.ok({ clientOid: CLIENT_OID }));
+  await assert.rejects(lost.connector.place(binding(), order(), send()), kind('uncertain', /没有交易所订单号/));
+});
+
+test('Bitget 下单应答分类：凭据被拒、时间戳过期与参数错误是 rejected；限流、重复、未知码、5xx、超时与读不懂是 uncertain', async () => {
+  const cases: [string, (venue: FakeBitget) => Response | Promise<Response>, string][] = [
+    ['余额不足', venue => venue.fail('43012', 'Insufficient balance'), 'rejected'],
+    ['低于最小金额', venue => venue.fail('45110', 'less than the minimum order quantity'), 'rejected'],
+    ['限流', venue => venue.fail('429', 'Too Many Requests', 429), 'uncertain'],
+    ['限流（无信封）', () => new Response('Too Many Requests', { status: 429 }), 'uncertain'],
+    ['权限不足', venue => venue.fail('40014', 'Incorrect permissions'), 'rejected'],
+    ['时间戳过期', venue => venue.fail('40008', 'Request timestamp expired'), 'rejected'],
+    ['clientOid 重复', venue => venue.fail('45034', 'Duplicate clientOid'), 'uncertain'],
+    ['请求超时码', venue => venue.fail('40010', 'Request timed out'), 'uncertain'],
+    ['未知错误码', venue => venue.fail('49999', 'unknown'), 'uncertain'],
+    ['5xx', venue => venue.fail('50000', 'system error', 500), 'uncertain'],
+    ['网关 HTML', () => new Response('<html>bad gateway</html>', { status: 502 }), 'uncertain'],
+    ['成功但回执为空', venue => venue.ok(null), 'uncertain'],
+    ['回执客户订单号不符', venue => venue.ok({ orderId: '1001', clientOid: 'pa1ffffffffffffffffffffffff0' }), 'uncertain'],
+    ['成功码但 HTTP 非 200', () => json({ code: '00000', msg: 'success', data: { orderId: '1001' } }, 202), 'uncertain'],
+    ['断线', () => { throw new TypeError('fetch failed'); }, 'uncertain'],
+  ];
+  for (const [name, reply, expected] of cases) {
+    const { venue, connector } = setup();
+    venue.queue('/api/v2/mix/order/place-order', () => reply(venue));
+    await assert.rejects(connector.place(binding(), order(), send()), kind(expected), name);
+    assert.equal(venue.count('/api/v2/mix/order/place-order'), 1, `${name}：不重发`);
+  }
+  // 超时：结果未知，不重发。
+  const slow = setup(() => key(), 100);
+  slow.venue.queue('/api/v2/mix/order/place-order', () => new Promise<Response>(() => undefined));
+  await assert.rejects(slow.connector.place(binding(), order(), send()), kind('uncertain', /超过 100 毫秒/));
+  assert.equal(slow.venue.count('/api/v2/mix/order/place-order'), 1);
+  // 时间戳被拒后下一次请求先重新对时。
+  const stale = setup();
+  stale.venue.queue('/api/v2/mix/order/place-order', () => stale.venue.fail('40008', 'Request timestamp expired'));
+  await assert.rejects(stale.connector.place(binding(), order(), send()), kind('rejected'));
+  stale.venue.addOrder('1001');
+  stale.venue.addFill('1001', 't1', '0.5', '3000.5');
+  assert.equal((await stale.connector.place(binding(), order(), send())).status, 'filled');
+  assert.equal(stale.venue.count('/api/v2/public/time'), 2);
+});
+
+test('Bitget 下单：发送前的任何不成立都是 not-sent，且没有委托请求到达交易所', async () => {
+  const aborted = new AbortController();
+  aborted.abort();
+  const cases: [string, (ctx: ReturnType<typeof setup>) => Promise<unknown>, RegExp?][] = [
+    ['已取消', ({ connector }) => connector.place(binding(), order(), { signal: aborted.signal, beforeSend: () => undefined })],
+    ['守卫拒绝', ({ connector }) => connector.place(binding(), order(), send(() => { throw new Error('任务已暂停'); })), /任务已暂停/],
+    ['数量不是步长整数倍', ({ connector }) => connector.place(binding(), order({ quantity: '0.505' }), send()), /步长/],
+    ['数量低于最小量', ({ connector }) => connector.place(binding(), order({ symbol: 'DOGEUSDT', quantity: '5', limitPrice: '0.12345' }), send()), /最小/],
+    ['市价超过单笔上限', ({ connector }) => connector.place(binding(), order({ type: 'market', limitPrice: null, quantity: '1000.01' }), send()), /上限/],
+    ['限价不是步长整数倍', ({ connector }) => connector.place(binding(), order({ limitPrice: '3000.555' }), send()), /价格步长|数量或价格/],
+    ['GTC 限价', ({ connector }) => connector.place(binding(), order({ timeInForce: 'gtc' }), send()), /IOC/],
+    ['市价带价格', ({ connector }) => connector.place(binding(), order({ type: 'market' }), send()), /IOC/],
+    ['仓位方向不符', ({ connector }) => connector.place(binding(), order({ positionSide: 'short' }), send()), /仓位方向/],
+    ['双向持仓', ({ connector }) => connector.place(binding(), order(), { ...send(), positionMode: 'hedge' }), /持仓模式/],
+    ['资产类别不符', ({ connector }) => connector.place(binding(), order(), { ...send(), expectedAssetClass: 'equity' }), /类别/],
+    ['未核对 RWA', ({ connector }) => connector.place(binding(), order({ symbol: 'XYZWUSDT', limitPrice: '1' }), send()), /RWA/],
+    ['客户订单号格式', ({ connector }) => connector.place(binding(), order({ clientOrderId: 'manual-1' }), send()), /客户订单号/],
+    ['凭据版本不符', ({ connector }) => connector.place(binding({ credentialVersion: 2 }), order(), send()), /已更换/],
+    ['账户模式不符', ({ connector }) => connector.place(binding({ accountMode: 'hedge' }), order(), send()), /单向持仓账户/],
+    ['对时失败', ctx => { ctx.venue.queue('/api/v2/public/time', () => json({}, 500)); return ctx.connector.place(binding(), order(), send()); }, /时钟/],
+    ['本机时钟偏差过大', ctx => { ctx.venue.skew = 400_000; return ctx.connector.place(binding(), order(), send()); }, /时钟/],
+  ];
+  for (const [name, run, pattern] of cases) {
+    const ctx = setup();
+    await assert.rejects(run(ctx), kind('not-sent', pattern), name);
+    assert.equal(ctx.venue.count('/api/v2/mix/order/place-order'), 0, name);
+  }
+  const missing = setup(() => null);
+  await assert.rejects(missing.connector.place(binding(), order(), send()), kind('not-sent', /未配置/));
+  // 发送前一刻凭据文件被换了：不发。
+  let reads = 0;
+  const swapped = setup(() => (++reads > 1 ? key({ apiSecret: OTHER_SECRET }) : key()));
+  await assert.rejects(swapped.connector.place(binding(), order(), send()), kind('not-sent', /凭据已更换/));
+  assert.equal(swapped.venue.count('/api/v2/mix/order/place-order'), 0);
+});
+
+test('Bitget 查单：只有明确查无码才算查无；成交量须与分页成交明细一致，超委托量、分页超限、均价矛盾都按读取失败', async () => {
+  const lookup = (remoteId: string | null = '1001') => ({ signal: signal(), remoteId });
+  const { venue, connector } = setup();
+  assert.equal(await connector.query(binding(), order(), lookup(null)), null);
+  assert.equal(venue.last('/api/v2/mix/order/detail').query.get('clientOid'), CLIENT_OID);
+  venue.queue('/api/v2/mix/order/detail', () => venue.fail('40010', 'Request timed out'));
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed', /40010/));
+  venue.queue('/api/v2/mix/order/detail', () => venue.fail('50000', 'system error', 500));
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed'));
+  venue.queue('/api/v2/mix/order/detail', () => venue.ok(null));
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed'), '成功但没有委托不算查无');
+
+  venue.addOrder('1001', { state: 'partially_filled', baseVolume: '0.2', priceAvg: '3000.4' });
+  venue.addFill('1001', 't1', '0.2', '3000.4');
+  assert.deepEqual(await connector.query(binding(), order(), lookup()), { clientOrderId: CLIENT_ID, remoteId: '1001', symbol: 'ETHUSDT', side: 'buy', quantity: '0.5', filledQuantity: '0.2', averagePrice: '3000.4', status: 'partially-filled', terminal: false, updatedAt: START - 900 });
+  venue.orders.get('1001')!.state = 'live';
+  assert.equal((await connector.query(binding(), order(), lookup()))!.status, 'partially-filled');
+
+  // 成交明细滞后：详情说 0.5、明细只有 0.2。
+  venue.orders.get('1001')!.state = 'filled';
+  venue.orders.get('1001')!.baseVolume = '0.5';
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed', /不一致/));
+  venue.addFill('1001', 't2', '0.3', '3000.5');
+  venue.orders.get('1001')!.priceAvg = '3000.46';
+  assert.equal((await connector.query(binding(), order(), lookup()))!.status, 'filled');
+  // 均价矛盾。
+  venue.orders.get('1001')!.priceAvg = '3010';
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed', /均价/));
+  venue.orders.get('1001')!.priceAvg = '3000.46';
+  // 成交编号重复。
+  venue.fills.push({ ...venue.fills[0]! });
+  await assert.rejects(connector.query(binding(), order(), lookup()), kind('read-failed', /重复/));
+  venue.fills.pop();
+  // 恰好 100 笔与 101 笔：按 endId 读完，满页后再读一页确认结束。
+  for (const count of [100, 101]) {
+    const paged = setup();
+    paged.venue.addOrder('1001', { baseVolume: String(count), size: String(count) });
+    for (let i = 0; i < count; i++) paged.venue.addFill('1001', String(1_000_000 + i), '1', '3000.5');
+    const report = await paged.connector.query(binding(), order({ quantity: String(count) }), lookup());
+    assert.deepEqual([report?.filledQuantity, report?.averagePrice, report?.status], [String(count), '3000.5', 'filled']);
+    assert.equal(paged.venue.count('/api/v2/mix/order/fills'), 2);
+    assert.equal(paged.venue.last('/api/v2/mix/order/fills').query.get('idLessThan'), String(1_000_000 + count - 100));
+  }
+  // 超过分页上限：不能假装已经读全。
+  const full = setup();
+  full.venue.addOrder('1001', { baseVolume: '2001', size: '2001' });
+  for (let i = 0; i < 2001; i++) full.venue.addFill('1001', String(2_000_000 + i), '1', '3000.5');
+  await assert.rejects(full.connector.query(binding(), order({ quantity: '2001' }), lookup()), kind('read-failed', /超过 20 页/));
+  assert.equal(full.venue.count('/api/v2/mix/order/fills'), 20);
+  // 成交量超过委托量、委托量与请求不符、状态不认识、合约不符、方向不符。
+  for (const [overrides, pattern] of [[{ baseVolume: '0.6' }, /超过委托数量/], [{ size: '0.6' }, /委托数量/], [{ state: 'new' }, /状态/], [{ symbol: 'BTCUSDT' }, /合约/],
+    [{ side: 'sell' }, /方向/], [{ marginMode: 'isolated' }, /保证金/], [{ reduceOnly: 'YES' }, /只减仓/], [{ force: 'gtc' }, /IOC/], [{ posMode: 'hedge_mode' }, /单向/]] as const) {
+    const ctx = setup();
+    ctx.venue.addOrder('1001', overrides);
+    ctx.venue.addFill('1001', 't1', '0.5', '3000.5');
+    await assert.rejects(ctx.connector.query(binding(), order(), lookup()), kind('read-failed', pattern), JSON.stringify(overrides));
+  }
+  // 原交易所编号返回了另一客户订单号：需人工核对。
+  const foreign = setup();
+  foreign.venue.addOrder('1001', { clientOid: 'pa1ffffffffffffffffffffffff0' });
+  await assert.rejects(foreign.connector.query(binding(), order(), lookup()), (error: unknown) => error instanceof OrderOwnerConflict);
+});
+
+test('Bitget 撤单：结局一律以查单为准；无单可撤且已终态返回终态，仍在挂才算拒绝，读不到是 uncertain', async () => {
+  const { venue, connector } = setup();
+  venue.addOrder('1001', { state: 'live', baseVolume: '0', priceAvg: '' });
+  const canceled = await connector.cancel(binding(), order(), { ...send(), remoteId: '1001' });
+  assert.deepEqual([canceled.status, canceled.terminal, canceled.filledQuantity], ['canceled', true, '0']);
+  assert.deepEqual(venue.last('/api/v2/mix/order/cancel-order').body, { symbol: 'ETHUSDT', productType: 'USDT-FUTURES', marginCoin: 'USDT', orderId: '1001' });
+  // 已成交的单：无单可撤，返回成交结果。
+  const filled = setup();
+  filled.venue.addOrder('1001');
+  filled.venue.addFill('1001', 't1', '0.5', '3000.5');
+  assert.equal((await filled.connector.cancel(binding(), order(), send())).status, 'filled');
+  assert.deepEqual(filled.venue.last('/api/v2/mix/order/cancel-order').body, { symbol: 'ETHUSDT', productType: 'USDT-FUTURES', marginCoin: 'USDT', clientOid: CLIENT_OID });
+  // 无单可撤但委托仍在挂：拒绝。
+  const resting = setup();
+  resting.venue.addOrder('1001', { state: 'live', baseVolume: '0', priceAvg: '' });
+  resting.venue.queue('/api/v2/mix/order/cancel-order', () => resting.venue.fail('22001', 'No order to cancel'));
+  await assert.rejects(resting.connector.cancel(binding(), order(), send()), kind('rejected', /拒绝撤单/));
+  // 5xx 与已受理但查不到：结果未知。
+  const broken = setup();
+  broken.venue.queue('/api/v2/mix/order/cancel-order', () => broken.venue.fail('50000', 'system error', 500));
+  await assert.rejects(broken.connector.cancel(binding(), order(), send()), kind('uncertain'));
+  broken.venue.queue('/api/v2/mix/order/cancel-order', () => broken.venue.ok({ orderId: '1001', clientOid: CLIENT_OID }));
+  await assert.rejects(broken.connector.cancel(binding(), order(), send()), kind('uncertain', /查不到/));
+  await assert.rejects(broken.connector.cancel(binding(), order({ clientOrderId: 'manual' }), send()), kind('not-sent'));
+});
+
+test('Bitget 账户快照：先读设置与委托后读持仓，活动委托翻页读完，时效取开始取样时刻；双向持仓与逐仓明确报错', async () => {
+  const { venue, connector } = setup();
+  venue.step = 10;
+  for (let i = 0; i < 150; i++) venue.pending.push({ symbol: 'ETHUSDT', orderId: String(5000 + i), clientOid: i === 7 ? CLIENT_OID : `manual${i}`, ...(i === 0 ? { state: 'live' } : { status: i % 2 ? 'live' : 'partially_filled' }) });
+  venue.positions = [
+    { symbol: 'ETHUSDT', marginCoin: 'USDT', holdSide: 'long', total: '0.5', marginMode: 'crossed', posMode: 'one_way_mode' },
+    { symbol: 'BTCUSDT', marginCoin: 'USDT', holdSide: 'short', total: '0.01', marginMode: 'isolated', posMode: 'one_way_mode' },
+  ];
+  const snapshot = await connector.account(binding(), ['ETHUSDT', 'NVDAUSDT'], { signal: signal() });
+  assert.deepEqual([snapshot.venue, snapshot.accountId, snapshot.positionModes, snapshot.positions, snapshot.receivedAt],
+    ['bitget', USER_ID, { ETHUSDT: 'one-way', NVDAUSDT: 'one-way' }, [{ symbol: 'ETHUSDT', side: 'long', quantity: '0.5' }], START]);
+  assert.equal(snapshot.openOrders.length, 150);
+  assert.deepEqual(snapshot.openOrders.find(row => row.remoteId === '5007'), { symbol: 'ETHUSDT', clientOrderId: CLIENT_ID, remoteId: '5007' });
+  assert.equal(venue.calls.filter(call => call.path === '/api/v2/mix/order/orders-pending' && call.query.get('symbol') === 'ETHUSDT').length, 2);
+  const positionsAt = venue.calls.findIndex(call => call.path === '/api/v2/mix/position/all-position');
+  assert.ok(venue.calls.findLastIndex(call => call.path === '/api/v2/mix/order/orders-pending') < positionsAt, '先委托后持仓');
+
+  // 翻页不前进：按读取失败。
+  const stuck = setup();
+  for (let i = 0; i < 100; i++) stuck.venue.pending.push({ symbol: 'ETHUSDT', orderId: String(7000 + i), clientOid: `m${i}`, status: 'live' });
+  stuck.venue.queue('/api/v2/mix/order/orders-pending', () => stuck.venue.ok({ entrustedList: stuck.venue.pending, endId: '7000' }));
+  stuck.venue.queue('/api/v2/mix/order/orders-pending', () => stuck.venue.ok({ entrustedList: stuck.venue.pending, endId: '7000' }));
+  await assert.rejects(stuck.connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /重复|不前进/));
+
+  for (const [settings, pattern] of [[{ posMode: 'hedge_mode' }, /双向持仓/], [{ marginMode: 'isolated' }, /逐仓/], [{ posMode: undefined }, /持仓模式/]] as const) {
+    const ctx = setup();
+    ctx.venue.settings = { ...ctx.venue.settings, ...settings };
+    await assert.rejects(ctx.connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', pattern), JSON.stringify(settings));
+  }
+  const isolated = setup();
+  isolated.venue.positions = [{ symbol: 'ETHUSDT', marginCoin: 'USDT', holdSide: 'long', total: '0.5', marginMode: 'isolated', posMode: 'one_way_mode' }];
+  await assert.rejects(isolated.connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /逐仓持仓/));
+  await assert.rejects(connector.account(binding(), ['1000BONKUSDT'], { signal: signal() }), kind('read-failed'));
+  await assert.rejects(connector.account(binding({ accountId: '999' }), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /已更换/));
+});
+
+test('Bitget 原生持仓与资产：全量持仓按合约归类，已核对股票与加密可执行，未核对 RWA 与倍数合约只展示', async () => {
+  const { venue, connector } = setup();
+  const position = (symbol: string, holdSide: string, total: string, extra: Row = {}): Row => ({
+    symbol, marginCoin: 'USDT', holdSide, total, available: total, marginMode: 'crossed', posMode: 'one_way_mode', leverage: '10', openPriceAvg: '100', markPrice: '110',
+    unrealizedPL: '5', liquidationPrice: '0', uTime: String(START - 5_000), ...extra,
+  });
+  venue.positions = [
+    position('ETHUSDT', 'long', '0.5', { openPriceAvg: '3000', markPrice: '3000.45', liquidationPrice: '1500.5' }),
+    position('NVDAUSDT', 'short', '2', { marginMode: 'isolated' }),
+    position('ACNSTOCKUSDT', 'long', '1'),
+    position('XYZWUSDT', 'long', '3'),
+    position('1000BONKUSDT', 'long', '100'),
+    position('BTCUSDT', 'short', '0'),
+  ];
+  const all = await connector.nativePositions!(binding(), { signal: signal() });
+  const brief = all.positions.map(row => [row.symbol, row.venueSymbol, row.canonicalBase, row.assetClass, row.tradableNative, row.side, row.quantity, row.marginMode]);
+  assert.deepEqual(brief, [
+    ['ETHUSDT', 'ETHUSDT', 'ETH', 'crypto', true, 'long', '0.5', 'cross'],
+    ['NVDAUSDT', 'NVDAUSDT', 'NVDA', 'equity', true, 'short', '2', 'isolated'],
+    ['ACNUSDT', 'ACNSTOCKUSDT', 'ACN', 'equity', true, 'long', '1', 'cross'],
+    ['XYZWUSDT', 'XYZWUSDT', 'XYZW', 'equity', false, 'long', '3', 'cross'],
+    ['1000BONKUSDT', '1000BONKUSDT', '1000BONK', 'other', false, 'long', '100', 'cross'],
+  ]);
+  const eth = all.positions[0]!;
+  assert.deepEqual([eth.entryPrice, eth.markPrice, eth.notional, eth.unrealizedPnl, eth.leverage, eth.liquidationPrice, eth.updatedAt, eth.contractSize, eth.quoteCurrency],
+    ['3000', '3000.45', '1500.225', '5', '10', '1500.5', START - 5_000, '1', 'USDT']);
+  assert.equal(all.positions[1]!.liquidationPrice, null, '强平价不大于 0 表示没有');
+  assert.deepEqual([all.accountId, all.receivedAt], [USER_ID, START]);
+  const some = await connector.nativePositions!(binding(), { signal: signal(), symbols: ['ACNUSDT', 'XYZWUSDT', 'BTCUSDT'] });
+  assert.deepEqual(some.positions.map(row => row.symbol), ['ACNUSDT']);
+  // 已核对合约名仍在，但目录标的被换掉：按实际标的展示，不再标为可执行。
+  const mismatched = setup();
+  mismatched.venue.contracts = mismatched.venue.contracts.map(row => row.symbol === 'NVDAUSDT' ? { ...row, baseCoin: 'OTHER' } : row);
+  mismatched.venue.positions = [position('NVDAUSDT', 'short', '2')];
+  const mismatchRows = await mismatched.connector.nativePositions!(binding(), { signal: signal() });
+  assert.deepEqual(mismatchRows.positions.map(row => [row.symbol, row.venueSymbol, row.canonicalBase, row.assetClass, row.tradableNative]), [['OTHERUSDT', 'NVDAUSDT', 'OTHER', 'equity', false]]);
+  await assert.rejects(connector.nativePositions!(binding(), { signal: signal(), symbols: [] }), kind('read-failed'));
+  venue.positions = [position('ETHUSDT', 'long', '1', { posMode: 'hedge_mode' })];
+  await assert.rejects(connector.nativePositions!(binding(), { signal: signal() }), kind('read-failed', /双向持仓/));
+
+  const balance = await connector.accountBalance!(binding(), { signal: signal() });
+  assert.deepEqual(balance, {
+    venue: 'bitget', accountId: USER_ID, currency: 'USDT', equity: '1000.5', available: '790', walletBalance: null, unrealizedPnl: '12.5', initialMargin: '120', maintMargin: null,
+    usdt: { equity: '1000.5', walletBalance: null, available: '800.25', unrealizedPnl: '12.5' }, receivedAt: START,
+  });
+  venue.accounts = [];
+  await assert.rejects(connector.accountBalance!(binding(), { signal: signal() }), kind('read-failed', /USDT/));
+});
+
+test('Bitget 凭据核对：取得用户编号；只读 Key、UTA、双向持仓、密钥错误明确拒绝；限流、5xx、断线与时间戳问题只是暂时无法核实', async () => {
+  const credentials = { apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE };
+  const make = () => { const venue = new FakeBitget(); return { venue, request: createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock }) }; };
+  const ok = make();
+  assert.deepEqual(await verifyBitgetAccount(ok.request, credentials, signal()), { userId: USER_ID, warnings: [] });
+  assert.deepEqual(ok.venue.last('/api/v2/mix/account/account').query.toString(), 'symbol=BTCUSDT&productType=USDT-FUTURES&marginCoin=USDT');
+  ok.venue.info = { ...ok.venue.info, userId: 9876543210, authorities: ['coow', 'cpow', 'wwow'] };
+  const warned = await verifyBitgetAccount(ok.request, credentials, signal());
+  assert.equal(warned.userId, '9876543210');
+  assert.match(warned.warnings.join(), /提现/);
+  const denied: [string, (venue: FakeBitget) => void, RegExp][] = [
+    ['只读 Key', venue => { venue.info = { ...venue.info, authorities: ['coor', 'cpor'] }; }, /只读/],
+    ['没有持仓权限', venue => { venue.info = { ...venue.info, authorities: ['coow'] }; }, /持仓/],
+    ['UTA', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40085', 'The account is already a unified account')); }, /统一账户/],
+    ['UTA（合约账户接口）', venue => { venue.queue('/api/v2/mix/account/account', () => venue.fail('40085', 'unified account')); }, /经典合约账户/],
+    ['密钥错误', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40012', 'apikey/password is incorrect')); }, /Passphrase 不正确/],
+    ['IP 白名单', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40038', 'not in the ip white list', 403)); }, /白名单/],
+    ['双向持仓', venue => { venue.settings = { ...venue.settings, posMode: 'hedge_mode' }; }, /单向持仓/],
+  ];
+  for (const [name, arrange, pattern] of denied) {
+    const ctx = make();
+    arrange(ctx.venue);
+    await assert.rejects(verifyBitgetAccount(ctx.request, credentials, signal()), (error: unknown) => error instanceof BitgetAccountDenied && pattern.test(error.message), name);
+  }
+  const temporary: [string, (venue: FakeBitget) => void][] = [
+    ['5xx', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('50000', 'system error', 500)); }],
+    ['限流', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('429', 'Too Many Requests', 429)); }],
+    ['时间戳过期', venue => { venue.queue('/api/v2/mix/account/account', () => venue.fail('40008', 'Request timestamp expired')); }],
+    ['断线', venue => { venue.queue('/api/v2/spot/account/info', () => { throw new TypeError(`connect ECONNREFUSED ${SECRET}`); }); }],
+    ['对时失败', venue => { venue.queue('/api/v2/public/time', () => json({}, 503)); }],
+    ['用户编号缺失', venue => { venue.info = { ...venue.info, userId: '' }; }],
+    ['持仓模式缺失', venue => { venue.settings = { ...venue.settings, posMode: undefined }; }],
+  ];
+  for (const [name, arrange] of temporary) {
+    const ctx = make();
+    arrange(ctx.venue);
+    await assert.rejects(verifyBitgetAccount(ctx.request, credentials, signal()), (error: unknown) => error instanceof Error && !(error instanceof BitgetAccountDenied) && /^暂时无法/.test(error.message) && !error.message.includes(SECRET), name);
+  }
+});
+
+test('Bitget 启动核对与拒权恢复：用户编号不符或权限不足拒绝启动；被拒后停止下单，晚于拒绝开始的核对通过才恢复（L209）', async () => {
+  const { venue, connector } = setup();
+  await connector.preflight!(binding(), { signal: signal() });
+  await assert.rejects(connector.preflight!(binding({ accountId: '42' }), { signal: signal() }), kind('read-failed', /已更换/));
+  venue.info = { ...venue.info, userId: '42' };
+  await assert.rejects(connector.preflight!(binding(), { signal: signal() }), (error: unknown) => error instanceof PreflightError && /不一致/.test(error.message));
+  venue.info = { ...venue.info, userId: USER_ID, authorities: ['coor', 'cpor'] };
+  await assert.rejects(connector.preflight!(binding(), { signal: signal() }), (error: unknown) => error instanceof PreflightError && /只读/.test(error.message));
+  venue.info = { ...venue.info, authorities: ['coow', 'cpow'] };
+  venue.queue('/api/v2/spot/account/info', () => venue.fail('50000', 'system error', 500));
+  await assert.rejects(connector.preflight!(binding(), { signal: signal() }), kind('read-failed', /暂时无法/));
+
+  // 下单时权限被拒：之后不再下单，也不再报告可用。
+  venue.queue('/api/v2/mix/order/place-order', () => venue.fail('40014', 'Incorrect permissions'));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('rejected', /40014/));
+  assert.deepEqual([connector.available!(), connector.matchesBinding!(binding())], [false, false]);
+  await assert.rejects(connector.place(binding(), order(), send()), kind('not-sent', /明确拒绝/));
+  assert.equal(venue.count('/api/v2/mix/order/place-order'), 1);
+  // 读取不受影响。
+  assert.equal(await connector.query(binding(), order(), { signal: signal() }), null);
+
+  // 核对开始之后才出现的拒绝，不会被这次核对解除。
+  venue.queue('/api/v2/spot/account/info', async () => {
+    venue.clock += 10;
+    venue.queue('/api/v2/mix/order/detail', () => venue.fail('40014', 'Incorrect permissions'));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+    return venue.ok(venue.info);
+  });
+  await connector.preflight!(binding(), { signal: signal() });
+  assert.equal(connector.available!(), false);
+  venue.clock += 10;
+  await connector.preflight!(binding(), { signal: signal() });
+  assert.deepEqual([connector.available!(), connector.matchesBinding!(binding()), connector.matchesBinding!(binding({ credentialVersion: 2 }))], [true, true, false]);
+  venue.addOrder('1001');
+  venue.addFill('1001', 't1', '0.5', '3000.5');
+  assert.equal((await connector.place(binding(), order(), send())).status, 'filled');
+  // 换了凭据版本：旧的拒绝不再适用。
+  const rotated = setup(() => key({ credentialVersion: 2 }));
+  assert.equal(rotated.connector.available!(), true);
+});
+
+function accountSetup(options: { storedVersion?: () => number; beforeChange?: () => void } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'bitget-account-')), file = join(dir, BITGET_ACCOUNT_FILE);
+  const state = { clock: START, verified: 0, deny: null as Error | null, userId: USER_ID, warnings: [] as string[] };
+  const logs: string[] = [], targets: BitgetAccountTarget[] = [];
+  const create = (onChange: (target: BitgetAccountTarget) => void = target => { targets.push(target); }) => createBitgetAccount({
+    dir, now: () => state.clock, log: line => { logs.push(line); }, onChange, ...options,
+    verify: async () => { state.verified++; if (state.deny) throw state.deny; return { userId: state.userId, warnings: state.warnings }; },
+  });
+  return { dir, file, state, logs, targets, create, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+const contract = (status: number, code: string) => (error: unknown) => error instanceof ContractError && error.status === status && error.code === code && !error.message.includes(SECRET) && !error.message.includes(PASSPHRASE);
+const credentialsBody = (overrides: Row = {}): Row => ({ apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE, ...overrides });
+
+test('Bitget 账户文件：请求体只收三项且格式受限；核对被拒与暂时失败分开，都不写文件、不回显密钥；移除只收空对象', async () => {
+  const ctx = accountSetup(), account = ctx.create();
+  try {
+    assert.deepEqual(account.view(), { available: true, configured: false, status: 'missing', apiKeyMasked: null, userIdMasked: null, savedAt: null, credentialVersion: 0, warnings: [], versionUnsaved: false, error: '' });
+    assert.equal(account.credentials(), null);
+    await assert.rejects(account.update({ apiKey: API_KEY, apiSecret: SECRET }), contract(400, 'missing_field'));
+    await assert.rejects(account.update(credentialsBody({ userId: USER_ID })), contract(400, 'unknown_field'));
+    await assert.rejects(account.update(credentialsBody({ apiKey: 'has space' })), contract(400, 'bitget_account'));
+    await assert.rejects(account.update(credentialsBody({ apiSecret: '' })), contract(400, 'bitget_account'));
+    await assert.rejects(account.update(credentialsBody({ passphrase: 'x'.repeat(200) })), contract(400, 'bitget_account'));
+    await assert.rejects(account.update(credentialsBody({ passphrase: '中文口令' })), contract(400, 'bitget_account'));
+    await assert.rejects(account.remove({ force: true }), (error: unknown) => error instanceof ContractError && error.status === 400);
+    assert.equal(ctx.state.verified, 0, '格式不对时不去核对');
+    ctx.state.deny = new BitgetAccountDenied('Bitget 拒绝了这组凭据：API Key 权限不足');
+    await assert.rejects(account.update(credentialsBody()), contract(400, 'bitget_denied'));
+    await assert.rejects(account.update(credentialsBody()), contract(429, 'bitget_account_rate'));
+    ctx.state.clock += 5_000;
+    ctx.state.deny = new Error(`connect ECONNREFUSED ${SECRET}`);
+    await assert.rejects(account.update(credentialsBody()), (error: unknown) => contract(503, 'bitget_unavailable')(error) && !(error as Error).message.includes('ECONNREFUSED'));
+    assert.deepEqual([existsSync(ctx.file), account.credentials(), ctx.targets], [false, null, []]);
+    assert.equal(ctx.logs.join('\n').includes(SECRET), false);
+  } finally { account.stop(); ctx.cleanup(); }
+});
+
+// 账户文件按 600 权限核对；Windows 没有这套权限位，只在 CI（Linux）上跑。
+const posix = { skip: process.platform === 'win32' ? '需要 POSIX 文件权限' : false };
+
+test('Bitget 账户文件：保存后 600 权限、视图只给打码 Key 与用户编号，Secret 与 Passphrase 不进视图与日志', posix, async () => {
+  const ctx = accountSetup(), account = ctx.create();
+  try {
+    ctx.state.warnings = ['该 API Key 开启了提现权限，本平台不使用提现，建议在 Bitget 关闭'];
+    await account.update(credentialsBody({ apiKey: ` ${API_KEY} ` }));
+    assert.equal(statSync(ctx.file).mode & 0o777, 0o600);
+    const view = account.view();
+    assert.deepEqual(view, {
+      available: true, configured: true, status: 'ready', apiKeyMasked: 'bg_0…cdef', userIdMasked: '1234…7890', savedAt: new Date(START).toISOString(), credentialVersion: 1,
+      warnings: ctx.state.warnings, versionUnsaved: false, error: '',
+    });
+    assert.deepEqual(account.credentials(), key());
+    assert.deepEqual(ctx.targets, [{ action: 'register', accountId: USER_ID, credentialVersion: 1 }]);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(ctx.file, 'utf8')) as Row).sort(), ['apiKey', 'apiSecret', 'credentialVersion', 'passphrase', 'savedAt', 'userId', 'warnings']);
+    for (const leak of [JSON.stringify(view), ctx.logs.join('\n')]) {
+      for (const secret of [SECRET, PASSPHRASE, API_KEY, USER_ID]) assert.equal(leak.includes(secret), false, secret);
+    }
+    assert.deepEqual(readdirSync(ctx.dir), [BITGET_ACCOUNT_FILE], '不留临时文件');
+
+    // 重启后从文件载入，提醒仍在。
+    const reopened = ctx.create();
+    assert.deepEqual([reopened.credentials(), reopened.view().warnings], [account.credentials(), ctx.state.warnings]);
+
+    // 更换：版本加一，用户编号以核对结果为准。
+    ctx.state.clock += 5_000;
+    ctx.state.userId = '555666777';
+    ctx.state.warnings = [];
+    await account.update(credentialsBody({ apiSecret: OTHER_SECRET }));
+    assert.deepEqual(account.credentials(), key({ userId: '555666777', apiSecret: OTHER_SECRET, credentialVersion: 2 }));
+    assert.deepEqual([ctx.targets.at(-1), account.view().warnings], [{ action: 'register', accountId: '555666777', credentialVersion: 2 }, []]);
+
+    // 移除：文件删掉，执行账户注销；再保存时版本继续上升。
+    await account.remove({});
+    assert.equal(existsSync(ctx.file), false);
+    assert.deepEqual([account.credentials(), account.view().status, ctx.targets.at(-1)], [null, 'missing', { action: 'unregister' }]);
+    await account.remove({});
+    ctx.state.clock += 5_000;
+    await account.update(credentialsBody());
+    assert.equal(account.credentials()!.credentialVersion, 3);
+  } finally { account.stop(); ctx.cleanup(); }
+});
+
+test('Bitget 账户文件：外部删除即吊销；权限过宽、符号链接或内容无效的文件不用；外来文件版本只升不降', posix, async () => {
+  let stored = 0;
+  const ctx = accountSetup({ storedVersion: () => stored }), account = ctx.create();
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  const onDisk = () => (JSON.parse(readFileSync(ctx.file, 'utf8')) as Row).credentialVersion;
+  try {
+    account.syncTradingAccount();
+    stored = 6;
+    await account.update(credentialsBody());
+    assert.equal(account.credentials()!.credentialVersion, 7, '新版本在执行器已登记的版本之上');
+    const original = readFileSync(ctx.file, 'utf8');
+
+    unlinkSync(ctx.file);
+    assert.equal(account.credentials(), null, '文件删除后下一次取凭据就没有');
+    assert.equal(account.view().status, 'missing');
+    await settle();
+    assert.deepEqual(ctx.targets.at(-1), { action: 'unregister' });
+
+    // 放回同一份旧文件（版本 7）：算外来文件，版本须高于见过的，并写回文件。
+    stored = 7;
+    writeFileSync(ctx.file, original, { mode: 0o600 });
+    assert.equal(account.credentials()!.credentialVersion, 8);
+    await settle();
+    assert.deepEqual(ctx.targets.at(-1), { action: 'register', accountId: USER_ID, credentialVersion: 8 });
+    assert.deepEqual([onDisk(), statSync(ctx.file).mode & 0o777, readdirSync(ctx.dir)], [8, 0o600, [BITGET_ACCOUNT_FILE]]);
+    // 同一份内容、更低的版本号：内存不降，文件同样写回，不重新登记。
+    const registrations = ctx.targets.length;
+    writeFileSync(ctx.file, original, { mode: 0o600 });
+    assert.equal(account.credentials()!.credentialVersion, 8);
+    await settle();
+    assert.deepEqual([onDisk(), ctx.targets.length, account.view().error], [8, registrations, '']);
+
+    // 权限过宽。
+    chmodSync(ctx.file, 0o640);
+    assert.equal(account.credentials(), null);
+    assert.match(account.view().error, /权限不是 600/);
+    chmodSync(ctx.file, 0o600);
+    assert.notEqual(account.credentials(), null);
+
+    // 内容无效：缺 Passphrase、不是 JSON。
+    const saved = JSON.parse(original) as Row;
+    writeFileSync(ctx.file, JSON.stringify({ ...saved, passphrase: undefined }), { mode: 0o600 });
+    assert.equal(account.credentials(), null);
+    assert.match(account.view().error, /内容无效/);
+    writeFileSync(ctx.file, 'not json', { mode: 0o600 });
+    assert.equal(account.credentials(), null);
+
+    // 符号链接：不跟随。
+    const elsewhere = join(ctx.dir, 'elsewhere.json');
+    writeFileSync(elsewhere, original, { mode: 0o600 });
+    unlinkSync(ctx.file);
+    const { symlinkSync } = await import('node:fs');
+    symlinkSync(elsewhere, ctx.file);
+    assert.equal(account.credentials(), null);
+    unlinkSync(ctx.file);
+    unlinkSync(elsewhere);
+
+    // 另一份有效文件（别的用户、更低的版本号）：接纳，但版本在见过的之上。
+    writeFileSync(ctx.file, JSON.stringify({ ...saved, userId: '555', apiSecret: OTHER_SECRET, credentialVersion: 1 }), { mode: 0o600 });
+    const adopted = account.credentials()!;
+    assert.deepEqual([adopted.userId, adopted.apiSecret, adopted.credentialVersion >= 9], ['555', OTHER_SECRET, true]);
+    assert.deepEqual([onDisk(), readdirSync(ctx.dir)], [adopted.credentialVersion, [BITGET_ACCOUNT_FILE]]);
+    assert.equal(ctx.logs.join('\n').includes(OTHER_SECRET), false);
+
+    // 重启后读到低于登记版本的文件：拿到写入租约之前不写文件，之后抬到登记版本之上并写回。
+    stored = 40;
+    const restarted = ctx.create();
+    const beforeLease = onDisk();
+    assert.deepEqual([restarted.view().credentialVersion, restarted.view().versionUnsaved, restarted.credentials()!.credentialVersion, onDisk()], [41, true, 41, beforeLease]);
+    restarted.syncTradingAccount();
+    assert.equal(restarted.credentials()!.credentialVersion, 41);
+    await settle();
+    restarted.stop();
+    assert.deepEqual([onDisk(), statSync(ctx.file).mode & 0o777], [41, 0o600]);
+    stored = 41;
+    for (let round = 0; round < 2; round++) {
+      const again = ctx.create();
+      again.syncTradingAccount();
+      assert.equal(again.credentials()!.credentialVersion, 41);
+      again.stop();
+    }
+    // 写回失败（目录不可写）：页面视图提示，内存版本照常可用；恢复后自动写回。root 不受目录权限限制，跳过。
+    if (process.getuid?.() === 0) return;
+    stored = 50;
+    chmodSync(ctx.dir, 0o500);
+    const stuck = ctx.create();
+    try {
+      stuck.syncTradingAccount();
+      assert.equal(stuck.credentials()!.credentialVersion, 51);
+      assert.deepEqual([/尚未写回文件/.test(stuck.view().error), stuck.view().versionUnsaved, onDisk()], [true, true, 41]);
+      chmodSync(ctx.dir, 0o700);
+      ctx.state.clock += 6_000;
+      assert.deepEqual([stuck.view().error, stuck.view().versionUnsaved, onDisk()], ['', false, 51]);
+    } finally { chmodSync(ctx.dir, 0o700); stuck.stop(); }
+  } finally { account.stop(); ctx.cleanup(); }
+});
+
+test('Bitget 账户文件：账户正忙时拒绝更换与移除；登记失败重试并在视图里提示', posix, async () => {
+  let busy = false, failures = 0;
+  const ctx = accountSetup({ beforeChange: () => { if (busy) throw new ContractError(409, 'account_busy', 'Bitget 账户有未结束的任务'); } });
+  const calls: BitgetAccountTarget[] = [];
+  const account = ctx.create(target => { calls.push(target); if (failures > 0) { failures--; throw new Error('database is locked'); } });
+  try {
+    await account.update(credentialsBody());
+    busy = true;
+    ctx.state.clock += 5_000;
+    const verifiedBefore = ctx.state.verified;
+    await assert.rejects(account.update(credentialsBody({ apiSecret: OTHER_SECRET })), contract(409, 'account_busy'));
+    assert.equal(ctx.state.verified, verifiedBefore, '正忙时不去核对凭据');
+    await assert.rejects(account.remove({}), contract(409, 'account_busy'));
+    assert.equal(account.credentials()!.apiSecret, SECRET);
+    assert.equal(existsSync(ctx.file), true);
+    busy = false;
+
+    failures = 1;
+    ctx.state.clock += 5_000;
+    await account.update(credentialsBody({ apiSecret: OTHER_SECRET }));
+    assert.equal(account.view().accountSync, 'retrying');
+    assert.match(account.view().error, /尚待同步/);
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    assert.equal(account.view().accountSync, undefined);
+    assert.deepEqual(calls.at(-1), { action: 'register', accountId: USER_ID, credentialVersion: 2 });
+  } finally { account.stop(); ctx.cleanup(); }
+});

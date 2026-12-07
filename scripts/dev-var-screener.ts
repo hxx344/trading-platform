@@ -101,7 +101,58 @@ const hlMarket = {
     };
   },
 };
-
+// Aster / Bitget 替身：模拟场所各加一个只在内存里的账户卡片（不落盘、不留密钥），用来走页面流程。
+const pagedBooks: Record<string, { bid: string; ask: string }> = { BTC: { bid: '59853', ask: '59856' }, ETH: { bid: '2679.7', ask: '2680.3' } };
+function pagedVenue(venue: 'aster' | 'bitget', masked: (body: Record<string, unknown>) => Record<string, string> | string) {
+  const sim = new SimulatedVenue(venue, () => Date.now());
+  const rules = { kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: `sim-${venue}-1` };
+  for (const [base, book] of Object.entries(pagedBooks)) sim.listInstrument({ ...rules, symbol: `${base}USDT` }, book);
+  let saved: { id: string; fields: Record<string, string>; savedAt: string; version: number } | null = null, version = 0;
+  (sim as { available?: () => boolean }).available = () => saved !== null;
+  const account = {
+    view: () => ({ available: true, configured: saved !== null, status: saved ? 'ready' : 'missing', ...(saved?.fields ?? {}), savedAt: saved?.savedAt ?? null, credentialVersion: saved?.version ?? 0, warnings: [], error: '' }),
+    async update(body: unknown) {
+      const fields = masked((body ?? {}) as Record<string, unknown>);
+      if (typeof fields === 'string') throw new ContractError(400, `${venue}_account`, fields);
+      const id = `${venue}-sim-account`;
+      if (!sim.accounts.has(id)) sim.openAccount(id, { BTCUSDT: 'one-way', ETHUSDT: 'one-way' });
+      saved = { id, fields, savedAt: new Date().toISOString(), version: ++version };
+      executor.registerAccount({ venue, environment: 'simulated', accountId: id, accountMode: 'one-way', credentialVersion: saved.version });
+    },
+    async remove() {
+      if (!executor.unregisterAccount(venue)) throw new ContractError(409, 'account_busy', `${venue} 账户有未结束的任务，暂不能移除`);
+      saved = null;
+    },
+  };
+  const market = {
+    async contract(symbol: string) {
+      const book = pagedBooks[symbol.slice(0, -4)];
+      if (!book) throw new Error(`${venue} 没有 ${symbol} 合约`);
+      return { markPrice: book.bid, indexPrice: book.bid, fundingRate: venue === 'aster' ? '0.00005' : '-0.000128', fundingIntervalHours: venue === 'aster' ? 8 : 4, nextFundingAt: Date.now() + 3_600_000 };
+    },
+    async book(symbol: string) {
+      const book = pagedBooks[symbol.slice(0, -4)];
+      if (!book) throw new Error(`${venue} 没有 ${symbol} 盘口`);
+      const level = (price: string, offset: number, quantity: string) => ({ price: String(Math.round((Number(price) + offset) * 10) / 10), quantity });
+      return { sourceTime: Date.now() - 300, bids: [level(book.bid, 0, '0.8'), level(book.bid, -1, '3')], asks: [level(book.ask, 0, '0.9'), level(book.ask, 1, '3')] };
+    },
+  };
+  return { sim, account, market };
+}
+const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+const asterSim = pagedVenue('aster', body => {
+  const user = text(body.user).toLowerCase(), signer = text(body.signer).toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(user) || !/^0x[0-9a-f]{40}$/.test(signer) || user === signer) return '交易账户地址与 API 钱包地址须为不同的 0x 地址';
+  if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(text(body.privateKey))) return 'API 钱包私钥须为 64 位十六进制';
+  if (user.endsWith('dead')) return 'Aster 拒绝了该 API 钱包的签名请求';
+  return { userMasked: `${user.slice(0, 6)}…${user.slice(-4)}`, signerMasked: `${signer.slice(0, 6)}…${signer.slice(-4)}` };
+});
+const bitgetSim = pagedVenue('bitget', body => {
+  const apiKey = text(body.apiKey);
+  if (!apiKey || !text(body.apiSecret) || !text(body.passphrase)) return 'API Key、Secret Key 与口令都要填';
+  if (apiKey.endsWith('dead')) return 'Bitget 拒绝了该 API Key';
+  return { apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}` : `${apiKey.slice(0, 1)}…`, userIdMasked: '1234…6789' };
+});
 const fakeJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
   const path = new URL(url).pathname;
@@ -152,7 +203,7 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
 };
 
 
-const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid], transfers: aster, adl: asterTrading, positions: asterTrading });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim], transfers: aster, adl: asterTrading, positions: asterTrading });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -176,8 +227,9 @@ const nativeDetails = createNativeSpreadDetails({
   variationalFetch: fakeVarFetch as never,
   variationalSession: varSession,
   hyperliquidMarket: hlMarket,
-  connectors: [binance, bybit, variational, hyperliquid],
-  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
+  venueMarkets: { aster: asterSim.market, bitget: bitgetSim.market },
+  connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim],
+  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid' | 'aster' | 'bitget'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
     .map(r => ({ venue: r.venue, environment: r.environment, accountId: r.account_id, accountMode: r.account_mode, credentialVersion: r.credential_version })),
   varScreenerDetail: base => screener.listingDetail(base),
 });
@@ -191,7 +243,7 @@ const run = runExecutor({
   passes: ['jobs', 'transfers'],
   ...demoHttp(executor, {
     modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: varSession, hyperliquid: hlAccount, nativeBases: () => screener.nativeBases(), details: nativeDetails,
+      variational: varSession, hyperliquid: hlAccount, venueAccounts: { aster: asterSim.account, bitget: bitgetSim.account }, nativeBases: () => screener.nativeBases(), details: nativeDetails,
     }).http!],
     flags: { varScreener: true },
   }),

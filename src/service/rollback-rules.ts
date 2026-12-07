@@ -22,12 +22,15 @@ export interface RollbackFacts {
   nativeConfigured?: boolean | null;
   /** 执行器库里是否仍登记着 Hyperliquid 账户；读不到或没有提供时为 null / 缺省。 */
   hyperliquidRegistered?: boolean | null;
+  /** 执行器库里是否仍登记着原生跨所的 Aster / Bitget 账户；口径同 hyperliquidRegistered。 */
+  asterRegistered?: boolean | null;
+  bitgetRegistered?: boolean | null;
 }
 
 export const ROLLBACK_DATA_FILES = [
   'aster-wick-credentials.json', 'aster-wick-account.json', 'aster-unwind.sqlite', 'mev-wallet.json', 'read-token.json',
   'apyx-wallet.json', 'apyx-exec.sqlite', 'apyx-vault-setup.json', 'apyx-flash-loop-wallet.json', 'apyx-flash-loop.sqlite',
-  'hyperliquid-account.json',
+  'hyperliquid-account.json', 'aster-account.json', 'bitget-account.json',
 ] as const;
 
 export interface RollbackCheck { holds: boolean | null; evidence: string[] }
@@ -51,13 +54,13 @@ export interface RollbackRule {
  * The newest version whose rollback constraints were reviewed one by one into this table (README rows, module documents
  * and docs/reviews, see docs/update.md). A current version past it gets an unknown item for the unreviewed range.
  */
-export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.205.0';
+export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.207.0';
 /** The newest tag in ROLLBACK_KNOWN_RELEASES; independent of the rule review above. */
-export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.205.0';
+export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.207.0';
 /** Rolling back before this goes by docs/plan.md 第 7 节, outside the table. */
 export const ROLLBACK_EARLIEST_TARGET = 'v0.3.0';
 /** Published release tags up to ROLLBACK_KNOWN_RELEASES_THROUGH; a target not in this list is not supported. */
-export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0').split(',');
+export const ROLLBACK_KNOWN_RELEASES: readonly string[] = ('v0.1.0,v0.2.0,v0.2.1,v0.3.0,v0.4.0,v0.4.1,v0.4.2,v0.4.3,v0.4.4,v0.5.0,v0.6.0,v0.7.0,v0.8.0,v0.8.1,v0.9.0,v0.10.0,v0.10.1,v0.11.0,v0.12.0,v0.13.0,v0.14.0,v0.15.0,v0.16.0,v0.17.0,v0.18.0,v0.19.0,v0.20.0,v0.21.0,v0.22.0,v0.23.0,v0.24.0,v0.25.0,v0.26.0,v0.27.0,v0.28.0,v0.29.0,v0.29.1,v0.29.2,v0.30.0,v0.31.0,v0.32.0,v0.33.0,v0.34.0,v0.35.0,v0.36.0,v0.37.0,v0.38.0,v0.39.0,v0.40.0,v0.41.0,v0.42.0,v0.43.0,v0.44.0,v0.45.0,v0.46.0,v0.47.0,v0.47.1,v0.48.0,v0.48.1,v0.49.0,v0.49.1,v0.49.2,v0.50.0,v0.51.0,v0.52.0,v0.52.1,v0.53.0,v0.54.0,v0.55.0,v0.56.0,v0.57.0,v0.58.0,v0.59.0,v0.60.0,v0.61.0,v0.62.0,v0.62.1,v0.63.0,v0.64.0,v0.64.1,v0.65.0,v0.66.0,v0.67.0,v0.67.1,v0.68.0,v0.68.1,v0.69.0,v0.69.1,v0.70.0,v0.70.1,v0.70.2,v0.71.0,v0.72.0,v0.72.1,v0.73.0,v0.74.0,v0.75.0,v0.76.0,v0.77.0,v0.78.0,v0.79.0,v0.79.1,v0.80.0,v0.80.1,v0.80.2,v0.80.3,v0.81.0,v0.82.0,v0.82.1,v0.82.2,v0.83.0,v0.84.0,v0.85.0,v0.86.0,v0.87.0,v0.88.0,v0.89.0,v0.90.0,v0.90.1,v0.91.0,v0.92.0,v0.92.1,v0.93.0,v0.94.0,v0.95.0,v0.96.0,v0.97.0,v0.98.0,v0.99.0,v0.100.0,v0.100.1,v0.101.0,v0.101.1,v0.101.2,v0.102.0,v0.103.0,v0.104.0,v0.105.0,v0.105.1,v0.106.0,v0.106.1,v0.106.2,v0.107.0,v0.108.0,v0.108.1,v0.109.0,v0.110.0,v0.110.1,v0.111.0,v0.111.1,v0.111.2,v0.112.0,v0.112.1,v0.112.2,v0.113.0,v0.114.0,v0.115.0,v0.116.0,v0.116.1,v0.117.0,v0.118.0,v0.119.0,v0.120.0,v0.121.0,v0.122.0,v0.123.0,v0.124.0,v0.125.0,v0.126.0,v0.126.1,v0.126.2,v0.127.0,v0.127.1,v0.128.0,v0.129.0,v0.130.0,v0.131.0,v0.132.0,v0.133.0,v0.134.0,v0.134.1,v0.135.0,v0.135.1,v0.136.0,v0.137.0,v0.137.1,v0.138.0,v0.139.0,v0.139.1,v0.140.0,v0.141.0,v0.142.0,v0.143.0,v0.144.0,v0.144.1,v0.145.0,v0.146.0,v0.147.0,v0.148.0,v0.149.0,v0.149.1,v0.150.0,v0.151.0,v0.151.1,v0.151.2,v0.152.0,v0.152.1,v0.153.0,v0.154.0,v0.154.1,v0.155.0,v0.156.0,v0.157.0,v0.158.0,v0.158.1,v0.158.2,v0.158.3,v0.159.0,v0.159.1,v0.159.2,v0.160.0,v0.160.1,v0.160.2,v0.161.0,v0.161.1,v0.161.2,v0.161.3,v0.161.4,v0.162.0,v0.162.1,v0.163.0,v0.163.1,v0.164.0,v0.165.0,v0.166.0,v0.166.1,v0.166.2,v0.167.0,v0.167.1,v0.168.0,v0.169.0,v0.169.1,v0.170.0,v0.171.0,v0.171.1,v0.172.0,v0.172.1,v0.173.0,v0.174.0,v0.175.0,v0.176.0,v0.177.0,v0.178.0,v0.179.0,v0.180.0,v0.181.0,v0.182.0,v0.183.0,v0.183.1,v0.184.0,v0.184.1,v0.185.0,v0.185.1,v0.186.0,v0.186.1,v0.186.2,v0.186.3,v0.187.0,v0.188.0,v0.189.0,v0.190.0,v0.191.0,v0.192.0,v0.192.1,v0.193.0,v0.194.0,v0.194.1,v0.195.0,v0.196.0,v0.196.1,v0.196.2,v0.196.3,v0.197.0,v0.197.1,v0.198.0,v0.198.1,v0.199.0,v0.199.1,v0.200.0,v0.201.0,v0.201.1,v0.202.0,v0.203.0,v0.203.1,v0.204.0,v0.205.0,v0.206.0,v0.206.1,v0.207.0').split(',');
 
 /**
  * The first release whose top-level config.json check (exactKeys in src/service/config.ts) accepts each key, from
@@ -182,6 +185,21 @@ function nativeState(what: string): (facts: RollbackFacts) => RollbackCheck {
   };
 }
 
+/**
+ * 页面配置的原生跨所场所账户（Aster、Bitget）：账户文件还在，或执行器库里仍登记着该场所账户，即阻断。文件可以在账户
+ * 正忙时被直接删掉（吊销），那时库里仍留着账户行与任务；读账户行失败时交人工核对，不报兼容。
+ */
+function nativeVenueAccount(name: string, file: string, registered: (facts: RollbackFacts) => boolean | null | undefined): (facts: RollbackFacts) => RollbackCheck {
+  return facts => {
+    const has = fileHas(facts, file), row = registered(facts);
+    if (row === true && !has) return { holds: true, evidence: [`执行器库里仍登记着 ${name} 账户（数据目录没有或读不到 ${file}；通常是账户有未结束任务时文件被直接删除）`] };
+    if (has === null) return { holds: null, evidence: [`读不到执行面数据目录，无法确认是否仍登记 ${name} 账户`] };
+    if (has) return { holds: true, evidence: [`数据目录有 ${file}（${name} 账户未移除）`] };
+    if (row === false) return { holds: false, evidence: [`数据目录没有 ${file}，执行器库里也没有登记 ${name} 账户`] };
+    if (row === undefined && facts.nativeConfigured === false) return { holds: false, evidence: [`数据目录没有 ${file}，且未启用原生跨所套利`] };
+    return { holds: null, evidence: [`数据目录没有 ${file}；读不到执行器库里是否还登记着 ${name} 账户`] };
+  };
+}
 function readTokenFile(facts: RollbackFacts): RollbackCheck {
   const has = fileHas(facts, 'read-token.json');
   if (has === null) return { holds: null, evidence: ['读不到执行面数据目录'] };
@@ -189,6 +207,34 @@ function readTokenFile(facts: RollbackFacts): RollbackCheck {
 }
 
 export const ROLLBACK_RULES: readonly RollbackRule[] = [
+  {
+    id: 'native-aster', before: 'v0.207.0', verdict: 'blocking', title: '原生跨所 Aster 场所',
+    detail: 'v0.206.0 及更早版本的 parseBinding 不认 aster，库里留着该场所的账户或任务时旧版读到会报错',
+    steps: ['停止所有含 Aster 的原生自动规则', '在任务进度与 Aster 上核实并结清在途单和两腿持仓', '在「原生跨所套利」页移除 Aster 账户'],
+    unknownHint: '在「原生跨所套利」页查看 Aster 账户卡片、自动规则与在途任务',
+    when: nativeVenueAccount('Aster', 'aster-account.json', facts => facts.asterRegistered),
+    sources: [readme('v0.207.0'), src('docs/native-spread.md', '回退前停止含 Aster / Bitget 的自动规则')],
+  },
+  {
+    id: 'native-bitget', before: 'v0.207.0', verdict: 'blocking', title: '原生跨所 Bitget 场所',
+    detail: 'v0.206.0 及更早版本的 parseBinding 不认 bitget，库里留着该场所的账户或任务时旧版读到会报错',
+    steps: ['停止所有含 Bitget 的原生自动规则', '在任务进度与 Bitget 上核实并结清在途单和两腿持仓', '在「原生跨所套利」页移除 Bitget 账户'],
+    unknownHint: '在「原生跨所套利」页查看 Bitget 账户卡片、自动规则与在途任务',
+    when: nativeVenueAccount('Bitget', 'bitget-account.json', facts => facts.bitgetRegistered),
+    sources: [readme('v0.207.0'), src('docs/native-spread.md', '回退前停止含 Aster / Bitget 的自动规则')],
+  },
+  {
+    id: 'apyx-phase02-bindings', before: 'v0.206.0', verdict: 'blocking', title: 'Apyx Phase 0–2 新枚举与 v2 金库绑定',
+    detail: 'v0.205.0 不认新版循环贷枚举与新增配置键（routerPreference、marketKey、前兆告警键等）及 v2 11 字段金库绑定；在途 CoW 买单、预对冲单与循环贷交易须先核清',
+    steps: [
+      '在页面停止双引擎实盘，核清在途 CoW 买单、预对冲单、循环贷链上交易与 Binance STRCUSDT 对冲空单',
+      '停止 trading-platform 服务，先运行 node scripts/apyx-rollback-config.ts --data-dir /var/lib/trading-platform --dry-run 只读预览，确认后去掉 --dry-run 执行离线清理',
+      '若已绑定 v2 11 字段金库，备份归档 apyx-wallet.json 与 apyx-flash-loop-wallet.json 后再降级，按需恢复旧版 v1 绑定或以空钱包启动',
+    ],
+    unknownHint: '在 #/apyx/trade 与 #/apyx/flash-loop 查看在途单、循环贷配置与金库绑定',
+    when: filesState([...APYX_EXEC_FILES, ...APYX_FLASH_FILES], 'Apyx 在途单、循环贷配置与金库绑定'),
+    sources: [src('docs/apyx.md', '运行离线幂等回滚清理工具 `scripts/apyx-rollback-config.ts`')],
+  },
   {
     id: 'apyx-flash-loop-wallet-v5', before: 'v0.202.0', verdict: 'blocking', title: 'Apyx 循环贷通用金库 5 元组钱包',
     detail: 'v0.202.0 的 apyx-flash-loop-wallet.json 是通用金库 5 元组格式，v0.201.1 不能按它管理循环贷；双引擎的运行意图键旧版忽略',

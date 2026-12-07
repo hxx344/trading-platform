@@ -4,7 +4,7 @@
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import {
-  VENUES, VENUE_NAMES, exactKeys, oneOf, reject, type AccountBinding, type Instrument, type Venue,
+  VENUES, VENUE_NAMES, VENUE_SETTLE_ASSET, exactKeys, oneOf, reject, type AccountBinding, type Instrument, type Venue,
 } from '../contracts.ts';
 import { add, cmp, decimal, fromUnits, isZero, mul, sub, units } from '../decimal.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
@@ -189,12 +189,22 @@ export interface PerpetualQuoteSnapshot {
   contractKind?: 'linear' | 'quanto';
 }
 
+/** Aster 与 Bitget 的公开行情读取：合约名用原生合约名（如 BTCUSDT），价格与数量是十进制字符串。 */
+export interface NativeVenueMarket {
+  contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{
+    markPrice: string | null; indexPrice: string | null;
+    fundingRate: string | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
+  }>;
+  book(symbol: string, signal: AbortSignal): Promise<{ bids: readonly { price: string; quantity: string }[]; asks: readonly { price: string; quantity: string }[]; sourceTime: number }>;
+}
+
 export interface NativeSpreadDetailsDeps {
   fetchImpl?: FetchLike;
   variationalFetch: VariationalFetcher;
   variationalSession: Pick<VariationalSession, 'tradingCredentials'>;
   /** Hyperliquid 的公开行情读取（盘口、标记价、资金费）；不给时 Hyperliquid 腿只有合约规格与持仓。 */
   hyperliquidMarket?: Pick<HyperliquidMarket, 'contract' | 'book'>;
+  venueMarkets?: Partial<Record<'aster' | 'bitget', NativeVenueMarket>>;
   connectors: ReadonlyMap<Venue, VenueConnector> | readonly VenueConnector[];
   accounts: () => readonly AccountBinding[];
   perpetualQuotes?: () => readonly PerpetualQuoteSnapshot[];
@@ -614,7 +624,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
 
   async function readCexLeg(
     side: 'long' | 'short',
-    venue: 'binance' | 'bybit' | 'okx' | 'hyperliquid',
+    venue: Exclude<Venue, 'variational'>,
     symbol: string,
     base: string,
     targetQty: string | null,
@@ -637,6 +647,15 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             market && coin ? market.contract(symbol, anySignal([signal], timeoutMs), 5_000) : unavailable(),
           ]);
           return { kind: 'hyperliquid' as const, bookRes, contractRes };
+        }
+        if (venue === 'aster' || venue === 'bitget') {
+          const market = deps.venueMarkets?.[venue];
+          const unavailable = (): Promise<never> => Promise.reject(new Error('行情读取未启用'));
+          const [bookRes, contractRes] = await Promise.allSettled([
+            market ? market.book(symbol, anySignal([signal], timeoutMs)) : unavailable(),
+            market ? market.contract(symbol, anySignal([signal], timeoutMs), 5_000) : unavailable(),
+          ]);
+          return { kind: 'market' as const, name: VENUE_NAMES[venue], bookRes, contractRes };
         }
         if (venue === 'binance') {
           const monitorHasFunding = monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null
@@ -676,7 +695,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     let indexPrice: string | null = monitor?.equityIndex !== null && monitor?.equityIndex !== undefined ? formatPriceNumber(monitor.equityIndex) : null;
     let quoteTime: number | null = null;
     let quoteSource: string | null = null;
-    const settleAsset = venue === 'hyperliquid' ? 'USDC' as const : 'USDT' as const;
+    const settleAsset = VENUE_SETTLE_ASSET[venue];
     let spec: LegSpecDetail = {
       settleAsset,
       contractSize: instrument?.contractSize ?? (venue === 'okx' ? null : '1'),
@@ -694,7 +713,29 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       source: null,
     };
 
-    if (bookAndFund.kind === 'hyperliquid') {
+    if (bookAndFund.kind === 'market') {
+      const name = bookAndFund.name;
+      if (bookAndFund.bookRes.status === 'fulfilled') {
+        const book = bookAndFund.bookRes.value;
+        rawBids = book.bids.map(level => [level.price, level.quantity]);
+        rawAsks = book.asks.map(level => [level.price, level.quantity]);
+        quoteTime = book.sourceTime;
+        quoteSource = `${name} REST L2`;
+      } else {
+        warnings.push(`${name} 盘口读取失败：${describe(bookAndFund.bookRes.reason)}`);
+      }
+      if (bookAndFund.contractRes.status === 'fulfilled') {
+        const contract = bookAndFund.contractRes.value;
+        if (contract.markPrice !== null) markPrice = contract.markPrice;
+        if (contract.indexPrice !== null) indexPrice = contract.indexPrice;
+        // 周期读不到时不按 8 小时猜：该腿的资金费留空。
+        const nums = contract.fundingRate === null || contract.fundingIntervalHours === null
+          ? null : fundingNumbers(finiteNumber(contract.fundingRate), contract.fundingIntervalHours);
+        if (nums && nums.rate !== null) funding = { ...nums, nextAt: contract.nextFundingAt, source: 'rest' };
+      } else {
+        warnings.push(`${name} 标记价与资金费读取失败：${describe(bookAndFund.contractRes.reason)}`);
+      }
+    } else if (bookAndFund.kind === 'hyperliquid') {
       if (bookAndFund.bookRes.status === 'fulfilled') {
         const book = bookAndFund.bookRes.value;
         rawBids = book.bids.map(level => [level.price, level.quantity]);

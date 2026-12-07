@@ -1,4 +1,4 @@
-import { CEX_VENUES, VENUES, type CexVenue, type Venue } from '../../src/contracts.ts';
+import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type Venue } from '../../src/contracts.ts';
 import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
@@ -8,13 +8,7 @@ import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } f
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
 import type { ExternalVenueFunding, VarStatsListing } from '../../src/var-screener/model.ts';
 
-export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = {
-  binance: 'USDT',
-  bybit: 'USDT',
-  okx: 'USDT',
-  variational: 'USDC',
-  hyperliquid: 'USDC',
-};
+export const VENUE_SETTLE: Record<Venue, 'USDT' | 'USDC'> = VENUE_SETTLE_ASSET;
 
 export interface NativeSpreadImportOptions {
   connected: boolean;

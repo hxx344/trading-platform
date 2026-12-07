@@ -127,3 +127,60 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - 客户订单号：执行器的 `pa1-<24 位十六进制>-<腿>[r<n>]` 一一映射为 Hyperliquid 的 16 字节 `cloid`（`0xa1…`），查单与撤单都按它定位。
 - 测试：`test/live-hyperliquid.test.ts`（替身 `/info` 与 `/exchange`，覆盖下单各应答分类、未送达、查单核对、撤单、授权核对与账户文件；账户文件 3 项依赖 POSIX 权限位，Windows 跳过，只在 CI 执行）、`test/native-spread-hyperliquid.test.ts`（合约映射、详情、资金费、账户接口鉴权）、`web/test/native-hyperliquid.test.mjs`、`web/test/native-spread-form.test.mjs`。
 - 浏览器（`node scripts/dev-var-screener.ts --port 4735` 替身，1280 与 390 宽度）：账户卡片展开、格式不合提示、授权被拒提示、保存成功后场所由「未绑定」变为可选且已绑定账户数加一、到期前提醒、移除确认框与移除后恢复未配置；`#/native-spread/BTCUSDT/binance/hyperliquid` 与 `#/native-spread/ETHUSDT/hyperliquid/variational` 直开能带入两腿；两个宽度下整页无横向溢出，控制台只有替身未提供的 `/api/update`、`/api/host`、`/api/read-token` 404。替身筛选数据里没有 Hyperliquid 外所费率行，筛选页到 Hyperliquid 的跳转方向由 `web/test/native-spread-form.test.mjs` 覆盖。
+
+## Aster 与 Bitget 场所（`v0.207.0`，R3）
+
+原生跨所新增两个可下单场所：Aster（场所标识 `aster`）与 Bitget（`bitget`），都是 USDT 结算的线性永续，可与其余场所任意一腿配对。接入方式与 Hyperliquid 相同：只进 `VENUES`，不进 `CEX_VENUES`，原油、海力士、金油模块看不到它们。
+
+### 用户可见行为
+
+- **账户录入**：原生跨所页新增「Aster 账户」与「Bitget 账户」卡片。
+  - Aster 填交易账户地址（`user`）、API 钱包地址（`signer`）与 API 钱包私钥，走 Aster Pro API v3 的 EIP-712 签名。
+  - Bitget 填 API Key、Secret 与 Passphrase（经典合约账户，需要合约交易读写权限）。
+  - 保存前向交易所核对凭据可用、账户可交易、持仓模式为单向。不能确认就不保存。
+  - 密钥只写入数据目录下 600 权限的 `aster-account.json`、`bitget-account.json`，接口与页面只回显掩码与状态。
+- **可交易合约**：USDT 线性永续里与标的 1:1 的加密合约，以及 `perpetual-equities.mjs` 已核对的股票 / ETF 合约。倍数合约、USD1 / USDC 计价合约、未核对的 RWA 合约不可交易。
+- **下单**：首腿发 IOC 限价单，对冲腿发市价单（或带保护价的 IOC 限价），减仓带 reduce-only。不挂单、不追价。
+- **机会表入口**：「合约价差机会」里一腿在 Aster 或 Bitget 的组合可以带入原生跨所。
+
+### 影响面
+
+- 资金：新增两个可下真实订单的场所。仓位与保证金留在用户自己的交易所账户，本服务不划转资金、不改杠杆和保证金模式。
+- 凭据：新增两份服务端私有文件，只有执行进程读写；删除文件即吊销，连接器每次读写前核对文件身份（L207）。
+- 唯一写者：账户登记在执行器 `accounts` 表（`venue = 'aster'` / `'bitget'`），有未结束任务时拒绝更换或移除。不新增表、不改库结构。
+- 与现有 Aster 模块的隔离：原生跨所的 Aster 账户不得与 ASTER 配对、接针、拆单使用的账户或 API 钱包相同（拆单会撤掉同账户里不属于它的挂单，共用 API 钱包会争抢签名序号）。保存时拒绝重复；原生保存与接针配置都在首个异步等待前预占地址，双方检查活动与预占地址，直至写入和登记结束。
+- 共享代码：`Venue` 联合类型加两项；Aster 的签名与客户端从 `src/aster/` 挪到 `src/live/`（执行面分层要求），原文件转出，既有调用方不变。
+- 原有场所的下单、查单、撤单路径不改。
+
+### 失败与回滚
+
+- 发送前失败一律 `not-sent`；交易所明确拒绝记 `rejected`；超时、断线、5xx、读不懂的应答记 `uncertain`，不重发，沿原客户订单号查单。
+- 「查无」须过了请求有效期并累计多次才判未送达（L039、L212），成交量与成交明细不一致时按读取失败处理（L093）。
+- **回滚到 `v0.206.1`（或 `v0.206.0`）**：旧版 `parseBinding` 不认这两个场所。回退前停止含 Aster / Bitget 的自动规则，核实并结清在途单和两腿持仓，在页面移除两个账户，再切回旧版并保留数据目录。回退预览在账户文件还在或 `accounts` 表仍有对应行时给阻断项。
+
+### 本次不做
+
+- 自动划转、杠杆与保证金模式设置。
+- 挂单（GTC / 只挂单）与本地追价，WebSocket 下单与盘口推送。
+- Bitget 统一账户（UTA）与双向持仓，Aster 双向持仓。
+- 真实账户实测：结论来自替身交易所，登记在 [live-results.md](live-results.md) 待实测。
+- 从工作台导入这两所的执行凭据；Var 标的筛选直接跳到 Aster / Bitget 组合。
+### 实际做法（`v0.207.0`）
+
+- **场所登记**（`src/contracts.ts`）：`VENUES` 加 `aster`、`bitget`，`ACCOUNT_MODES` 都是 `one-way`；新增 `VENUE_SETTLE_ASSET`，合约目录的结算币、详情的结算币与页面的跨币提醒都从它取。两所不进 `CEX_VENUES`，因此不走公共推送盘口（`pushed-books.ts` 返回空），自动规则对它们按非 CEX 场所节流逐次读 REST 盘口。
+- **合约名**（`src/live/native-symbols.ts`）：Aster 是 `<标的>USDT`；Bitget 已核对的股票 / ETF 是 `<代码>STOCKUSDT`，其余 `<标的>USDT`。行情监控的 Bitget 普通加密合约行现在带 `assetClass: 'crypto'` 与身份来源，机会表带入时能通过 `checkNativeLeg`。
+- **Aster**（`src/live/aster-signing.ts`、`aster-client.ts`、`aster-market.ts`、`aster-account.ts`、`aster.ts`）：
+  - 签名与客户端从 `src/aster/` 原样下沉，`src/aster/eip712.ts`、`client.ts` 只转出，既有调用方不变。
+  - 原生跨所用自己的客户端与权重预算（每分钟 600），不占 ASTER 配对的预算；账户与 API 钱包与配对、接针、拆单分开后 nonce 队列互不相干。
+  - 保存时核对 `canTrade`、单向持仓、多资产模式关闭（读不到多资产状态时不阻止）；`user`、`signer` 与密钥文件里任何 ASTER 账户或接针页面凭据相同就回 409 `aster_account_reserved`，运行中发现冲突则停用该账户。原生账户从首次检查前到登记结束公开预占地址，接针也沿用自己的 `pendingAddresses`，双方读取未经冲突过滤的活动与预占地址，因此两个方向的核验、取锁和写盘交错都必有一方拒绝。
+  - 只下 IOC 限价单或市价单（`positionSide: 'BOTH'`），客户订单号最长 36 位，请求有效期 120 秒；资金费周期取自 `fundingInfo`，没列出的合约报空，不按 8 小时猜。
+- **Bitget**（`src/live/bitget-signing.ts`、`bitget-market.ts`、`bitget-account.ts`、`bitget.ts`）：
+  - V2 经典合约接口，产品 `USDT-FUTURES`；HMAC-SHA256 签名，时间戳须在服务器时间 30 秒内，连接器按服务器时间校对后签名，请求有效期 40 秒。
+  - 保存时读 API Key 信息：须有合约下单权限；带提现权限给警告不拒绝；`hedge_mode` 明确拒绝，统一交易账户（错误码 40085）拒绝，读不出持仓模式按暂时无法核实处理。账户标识是 Bitget 的 `userId`。
+  - 下单固定全仓、单向、IOC，不带 `tradeSide`；`clientOid` 是执行器订单号去掉短横线后的可逆映射（只含字母数字）。下单应答只当「已受理」，成交一律查单确认，均价取逐笔成交加权。股票 / ETF 除已核对合约名与 RWA 标记外，还要求目录 `baseCoin` 等于核对时的官方标的；持仓发现目录标的不符时按实际标的展示并保持不可执行。
+  - 只有明确的查无错误码（40109、43001）算查无；交易所答成功但内容为空按读取失败处理。HTTP 或信封 429 的写应答不能证明订单未执行，按 `uncertain` 核对。成交明细按 `endId` / `idLessThan` 最多读 20 页，恰好满页会再读一页确认结束，游标不前进、明细重复、后续页失败或超过上限都按读取失败；活动委托兼容 `state` / `status`，两字段同时存在却不一致时拒绝。
+- **账户接口**（`src/native-spread/module-http.ts`）：`GET /api/native-spread/{aster,bitget}-account` 返回打码视图，`POST` 同路径保存，`POST …/remove` 移除；写请求须登录并带会话头，只读令牌一律 403。账户有未结束任务时更换或移除回 409 `account_busy`。
+- **服务接线**（`src/service/main.ts`）：两个连接器进执行器的连接器表，启动时按账户文件登记或注销 `accounts` 行（`syncNativeVenueAccount`）；任一账户已配置即启用原生跨所。详情与资金费经 `venueMarkets` 读两所的盘口、标记价与资金费。
+- **回退预览**（`src/service/rollback-rules.ts`）：`native-aster`、`native-bitget` 两条规则，口径同 `native-hyperliquid`。
+- **页面**（`web/src/NativeVenueAccount.tsx`、`native-venue-account.ts`）：两张账户卡片共用一个表单组件，输入值只留在输入框里；下单表单选了未配置的 Aster / Bitget 时提示并给出展开按钮。Var 标的筛选到原生跨所的跳转仍只到 CEX 与 Hyperliquid。
+- **测试**：`test/live-aster.test.ts`、`test/live-bitget.test.ts`（替身交易所：签名、合约核验、下单各应答分类、未送达、查单、100/101 笔成交分页与分页上限、撤单、账户核对与账户文件；依赖 POSIX 权限位的账户文件用例 Windows 跳过，只在 CI 执行）、`test/aster-wick-setup.test.ts`（原生账户与接针双向保存交错）、`test/native-spread-venues.test.ts`（合约名、详情、资金费、账户接口鉴权、模拟场所走单）、`test/rollback-preview.test.ts`、`web/test/native-venue-account.test.mjs`。

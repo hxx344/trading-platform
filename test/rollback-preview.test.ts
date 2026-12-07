@@ -109,7 +109,7 @@ test('回退预览：非法、相同、更新、过早与未发布版本明确�
     assert.ok(!answer.supported && answer.reason.length > 0);
   }
   assert.equal(evaluateRollback({ current: '', target: 'v0.164.0', facts: facts() }).supported, false);
-  const unreviewed = report('v0.206.0', 'v0.205.0');
+  const unreviewed = report('v0.208.0', 'v0.207.0');
   assert.equal(unreviewed.items.length, 1);
   assert.equal(item(unreviewed, 'unreviewed-range').verdict, 'unknown');
   assert.equal(unreviewed.overall, 'unknown');
@@ -274,11 +274,44 @@ test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件
   assert.equal(report('v0.204.0', 'v0.203.0').items.some(row => row.id === 'native-hyperliquid'), false);
 });
 
+test('回退预览：v0.207.0 回到 v0.206.0 时仍有 Aster / Bitget 账户文件或账户行即阻断', () => {
+  for (const [id, file, key, name] of [['native-aster', 'aster-account.json', 'asterRegistered', 'Aster'], ['native-bitget', 'bitget-account.json', 'bitgetRegistered', 'Bitget']] as const) {
+    const kept = item(report('v0.207.0', 'v0.206.0', facts({ dataFiles: { ...emptyFiles(), [file]: true } })), id);
+    assert.equal(kept.verdict, 'blocking');
+    assert.ok(kept.steps.some(step => step.includes(`移除 ${name} 账户`)));
+    assert.equal(item(report('v0.207.0', 'v0.206.0'), id).verdict, 'compatible');
+    // 文件被直接删掉时库里可能还留着账户行：有行即阻断，读库失败交人工核对，无行才兼容。
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ [key]: true })), id).verdict, 'blocking');
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ dataFiles: null, [key]: true })), id).verdict, 'blocking');
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ [key]: null })), id).verdict, 'unknown');
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ nativeConfigured: true })), id).verdict, 'unknown');
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ nativeConfigured: true, [key]: false })), id).verdict, 'compatible');
+    assert.equal(item(report('v0.207.0', 'v0.206.0', facts({ dataFiles: null })), id).verdict, 'unknown');
+    assert.equal(report('v0.206.0', 'v0.205.0').items.some(row => row.id === id), false);
+  }
+  // 一个场所的账户不牵连另一个场所的结论。
+  const onlyAster = report('v0.207.0', 'v0.206.0', facts({ asterRegistered: true, bitgetRegistered: false }));
+  assert.equal(item(onlyAster, 'native-aster').verdict, 'blocking');
+  assert.equal(item(onlyAster, 'native-bitget').verdict, 'compatible');
+});
 const withFiles = (...names: string[]) => {
   const files = emptyFiles();
   for (const name of names) files[name] = true;
   return files;
 };
+
+test('回退预览：v0.206.1 是合法目标，Apyx Phase 0–2 使用新版离线清理步骤', () => {
+  assert.equal(report('v0.207.0', 'v0.206.1').overall, 'compatible');
+  const kept = item(report('v0.206.1', 'v0.205.0', facts({ dataFiles: withFiles('apyx-flash-loop.sqlite') })), 'apyx-phase02-bindings');
+  assert.equal(kept.verdict, 'unknown');
+  const steps = kept.steps.join('\n');
+  assert.match(steps, /核清在途 CoW 买单/);
+  assert.match(steps, /apyx-rollback-config\.ts --data-dir \/var\/lib\/trading-platform --dry-run/);
+  assert.match(steps, /去掉 --dry-run 执行离线清理/);
+  assert.match(steps, /归档 apyx-wallet\.json/);
+  assert.doesNotMatch(steps, /改回 v0\.205\.0 兼容项/);
+  assert.equal(item(report('v0.206.1', 'v0.205.0'), 'apyx-phase02-bindings').verdict, 'compatible');
+});
 
 test('回退预览：v0.202.0 回到近期版本时模块配置存在或状态读不到不判兼容', () => {
   const configured = facts({ config: { oil: {}, options: {} }, dataFiles: withFiles('apyx-exec.sqlite', 'apyx-flash-loop-wallet.json'), nativeConfigured: true });

@@ -10,7 +10,7 @@ import { list, record } from '../live/values.ts';
 import { NATIVE_FUNDING_MAX_PAIRS } from '../native-contracts.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import { VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher } from '../vendor/variational-market.mjs';
-import { finiteNumber, fundingNumbers, normalizeTimestampMs, type LegFundingDetail, type PerpetualQuoteSnapshot } from './details.ts';
+import { finiteNumber, fundingNumbers, normalizeTimestampMs, type LegFundingDetail, type NativeVenueMarket, type PerpetualQuoteSnapshot } from './details.ts';
 
 export interface NativePairFunding {
   symbol: string;
@@ -34,6 +34,7 @@ export interface NativeSpreadFundingDeps {
   variationalFetch: VariationalFetcher;
   /** Hyperliquid 的公开行情读取；不给时 Hyperliquid 腿没有资金费。 */
   hyperliquidMarket?: Pick<HyperliquidMarket, 'contract'>;
+  venueMarkets?: Partial<Record<'aster' | 'bitget', Pick<NativeVenueMarket, 'contract'>>>;
   perpetualQuotes?: () => readonly PerpetualQuoteSnapshot[];
   varScreenerDetail?: (base: string) => VarListingDetail | null;
   now?: () => number;
@@ -162,6 +163,15 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return { ...fundingNumbers(contract.fundingRate === null ? null : finiteNumber(contract.fundingRate), 1), nextAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000, source: 'rest' };
   }
 
+  /** Aster 与 Bitget：行情监控里没有可用的资金费时读各所的公开接口；周期读不到时不猜。 */
+  async function readVenueMarket(venue: 'aster' | 'bitget', symbol: string, signal: AbortSignal): Promise<LegFundingDetail> {
+    const market = deps.venueMarkets?.[venue];
+    if (!market) return NO_FUNDING;
+    const contract = await market.contract(symbol, anySignal([signal], timeoutMs), 30_000);
+    if (contract.fundingRate === null || contract.fundingIntervalHours === null) return NO_FUNDING;
+    return { ...fundingNumbers(finiteNumber(contract.fundingRate), contract.fundingIntervalHours), nextAt: contract.nextFundingAt, source: 'rest' };
+  }
+
   function intervalHoursOf(seconds: number | null | undefined): number {
     return seconds !== null && seconds !== undefined && seconds >= 60 && seconds <= 86_400 ? Math.round((seconds / 3600) * 1000) / 1000 : 1;
   }
@@ -207,6 +217,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     try {
       if (venue === 'variational') funding = await readVariational(base, signal);
       else if (venue === 'hyperliquid') funding = await readHyperliquid(symbol, signal);
+      else if (venue === 'aster' || venue === 'bitget') funding = monitorFunding(venue, nativeVenueSymbol(venue, symbol), base) ?? await readVenueMarket(venue, symbol, signal);
       else {
         const venueSymbol = nativeVenueSymbol(venue, symbol);
         funding = monitorFunding(venue, venueSymbol, base) ?? await readCex(venue, venueSymbol, signal);

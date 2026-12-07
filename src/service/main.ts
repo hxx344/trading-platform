@@ -33,16 +33,22 @@ import { asterPageState } from './aster-page.ts';
 import { asterLedgerExecution, nativeSpreadExecution, verifyAsterLedgerExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
 import { activeConfig, assertDistinctSigners, checkIntervalBudget, enableBudget, idleWeight, loadServiceConfig, loadServiceSecrets, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
-import { accountKey, ContractError, TRANSFER_CONFIG_KEYS, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
+import { accountKey, ContractError, TRANSFER_CONFIG_KEYS, VENUE_NAMES, parseTransferConfig, type AccountBinding, type TransferConfig, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
 import { createVariationalConnector } from '../live/variational.ts';
 import { createHyperliquidConnector } from '../live/hyperliquid.ts';
 import { createHyperliquidAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget } from '../live/hyperliquid-account.ts';
 import { createHyperliquidMarket } from '../live/hyperliquid-market.ts';
+import { createAsterConnector } from '../live/aster.ts';
+import { createAsterAccount, verifyAsterAccount } from '../live/aster-account.ts';
+import { createAsterMarket } from '../live/aster-market.ts';
+import { createBitgetConnector, createBitgetSignedGet } from '../live/bitget.ts';
+import { createBitgetAccount, verifyBitgetAccount } from '../live/bitget-account.ts';
+import { createBitgetMarket } from '../live/bitget-market.ts';
 import { createVariationalSession, type VariationalAccountTarget } from '../monitor/variational-session.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
-import { createNativeSpreadDetails } from '../native-spread/details.ts';
+import { createNativeSpreadDetails, type NativeVenueMarket } from '../native-spread/details.ts';
 import { createNativeSpreadFunding } from '../native-spread/funding.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
@@ -157,8 +163,33 @@ export function syncHyperliquidAccount(executor: Pick<Executor, 'registerAccount
   }
 }
 
+type NativeAccountVenue = 'aster' | 'bitget';
+type NativeVenueAccountTarget = { action: 'unregister' } | { action: 'register'; accountId: string; credentialVersion: number };
+
+export function syncNativeVenueAccount(executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>, venue: NativeAccountVenue, target: NativeVenueAccountTarget, onRemovalBlocked: () => void): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount(venue)) onRemovalBlocked();
+  } else {
+    executor.registerAccount({ venue, environment: 'mainnet', accountId: target.accountId, accountMode: 'one-way', credentialVersion: target.credentialVersion });
+  }
+}
+
+interface VenueMarketSource {
+  contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{ markPrice: string | null; indexPrice: string | null; fundingRate: string | null; fundingIntervalHours: number | null; nextFundingTime: number | null }>;
+  book(symbol: string, signal: AbortSignal): Promise<{ bids: readonly { price: string; quantity: string }[]; asks: readonly { price: string; quantity: string }[]; sourceTime: number }>;
+}
+function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
+  return {
+    async contract(symbol, signal, maxAgeMs) {
+      const { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingTime } = await market.contract(symbol, signal, maxAgeMs);
+      return { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingAt: nextFundingTime };
+    },
+    book: (symbol, signal) => market.book(symbol, signal),
+  };
+}
+
 /** Builds the connectors and the executor on an open store and brings the registered pairs in line with the config. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
   assertDistinctSigners(config, secrets);
   const address = (name: string): string => secrets.accounts.get(name)!.user;
   const byAddress = new Map([...secrets.accounts.values()].map(item => [item.user, item]));
@@ -184,7 +215,7 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   const transferConfigGuard = (pairId: string, next: Readonly<TransferConfig>, pairs: readonly { id: string; enabled: boolean; config: TransferConfig }[]): void => checkIntervalBudget(config, pairs, pairId, next.checkIntervalMs);
   // With oil or Variational / screener, enable native spreads and register available connectors.
   const nativeSpreads = !!oil || !!enableNativeSpreads || !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
-  const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : [])];
+  const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : []), ...venueConnectors];
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now, transfers, adl: trading, positions: trading, enableGuard, transferConfigGuard, adlOnlyEnabledPairs: true,
     ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
@@ -207,9 +238,11 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
     if (oil) registerOilAccounts(oil, executor);
     syncVariationalAccount?.(executor);
     syncHyperliquidAccount?.(executor);
+    syncVenueAccounts?.(executor);
     const extraVenues: Venue[] = [
       ...(variationalConnector && executor.accounts().some(account => account.venue === 'variational') ? ['variational' as const] : []),
       ...(hyperliquidConnector && executor.accounts().some(account => account.venue === 'hyperliquid') ? ['hyperliquid' as const] : []),
+      ...venueConnectors.map(connector => connector.venue).filter(venue => executor.accounts().some(account => account.venue === venue)),
     ];
     for (const text of strandedOilJobs(executor, oil?.config, extraVenues)) { log(text); warnings.push(text); }
     for (const pair of executor.transferPairs()) {
@@ -391,6 +424,8 @@ export interface StartOptions {
   variationalFetch?: VariationalFetcher;
   /** 测试替换 Hyperliquid 的行情、核对与下单传输。 */
   hyperliquidFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /** 测试替换 Bitget 的行情、核对与下单传输。原生跨所的 Aster 场所沿用 fetchImpl。 */
+  bitgetFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** 测试替换 MEV 套利模块的节点传输（只在 config.mev 存在时有用）。 */
   mevOptions?: MevOptions;
   /** Deribit 期权 IV 监控（docs/options.md）；不给就不启。命令行入口默认开启。 */
@@ -421,7 +456,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, connect, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, optionsIv: optionsIvOptions, crossexOptions, ondoOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, dexSocketPath, mevOptions, asterWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const updates = socketPath === undefined ? (await import('./update.ts')).createServiceUpdates(importDir, updateFetch) : undefined;
   // Bound to the password, so `install.sh --set-password` ends every session (sessions.ts).
   const sessions = openSessionStore({ file: join(dir, 'http-session'), epoch: sessionEpoch(password) });
@@ -554,6 +589,45 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
   let oilRules: OilRulesRuntime | undefined;
   let asterWick: AsterWickManager | undefined;
   let apyxRef: ReturnType<typeof openApyx> | undefined;
+  // Aster 与 Bitget 下单账户（docs/native-spread.md《Aster 与 Bitget 场所》）：凭据只在执行进程的数据目录与内存里。
+  const venueRow = (venue: NativeAccountVenue) => store.db.prepare('SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?').get(venue, 'mainnet') as { account_key: string; credential_version: number } | undefined;
+  const venueAccountHooks = (venue: NativeAccountVenue) => ({
+    dir,
+    storedVersion: () => venueRow(venue)?.credential_version ?? 0,
+    beforeChange: () => {
+      const current = executorRef ? venueRow(venue) : undefined;
+      if (!current) return;
+      const busy = !!store.db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+      if (busy) throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务，先完成核对再更换或移除账户`);
+    },
+    log: (line: string) => process.stderr.write(`${line}\n`),
+  });
+  const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
+    if (executorRef) syncNativeVenueAccount(executorRef, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
+  };
+  // 原生跨所的 Aster 请求用自己的权重预算，不占 ASTER 配对的预算；账户与 API 钱包须与配对、接针、拆单分开，nonce 互不相干。
+  const asterMarket = createAsterMarket(fetchImpl ? { fetchImpl } : {});
+  const asterAccount = createAsterAccount({
+    ...venueAccountHooks('aster'),
+    verify: (credentials, signal) => verifyAsterAccount(asterMarket.client, credentials, signal),
+    onChange: target => venueAccountChanged('aster', target.action === 'register' ? { action: 'register', accountId: target.address, credentialVersion: target.credentialVersion } : target),
+    reserved: () => [
+      ...[...secrets.accounts.values()].map(account => ({ user: account.user, signer: account.signer })),
+      ...(asterWick?.asterWalletAddresses() ?? []).map(address => ({ user: address, signer: address })),
+    ],
+  });
+  const asterConnector = createAsterConnector({ credentials: asterAccount.credentials, market: asterMarket, ...(fetchImpl ? { fetchImpl } : {}) });
+  // 接针必须看到原生账户的活动与保存中地址；不能用会被 conflicts 过滤成 null 的 credentials()。
+  const nativeAsterWallets = (): string[] => asterAccount.walletAddresses();
+  const bitgetMarket = createBitgetMarket(bitgetFetch ? { fetchImpl: bitgetFetch } : {});
+  const bitgetSignedGet = createBitgetSignedGet({ market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+  const bitgetAccount = createBitgetAccount({
+    ...venueAccountHooks('bitget'),
+    verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
+    onChange: target => venueAccountChanged('bitget', target),
+  });
+  const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+  const venueMarkets = { aster: nativeVenueMarket(asterMarket), bitget: nativeVenueMarket(bitgetMarket) };
   try {
     wiring = await wireService(config, secrets, store, {
       ...(fetchImpl ? { fetchImpl } : {}),
@@ -561,7 +635,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),
       variationalConnector: varConnector,
       hyperliquidConnector: hlConnector,
-      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured || hyperliquidAccount.view().configured),
+      venueConnectors: [asterConnector, bitgetConnector],
+      enableNativeSpreads: Boolean(varDirectory || variationalSession.view().configured || hyperliquidAccount.view().configured || asterAccount.view().configured || bitgetAccount.view().configured),
       syncVariationalAccount: exec => {
         executorRef = exec;
         variationalSession.syncTradingAccount();
@@ -569,6 +644,11 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       syncHyperliquidAccount: exec => {
         executorRef = exec;
         hyperliquidAccount.syncTradingAccount();
+      },
+      syncVenueAccounts: exec => {
+        executorRef = exec;
+        asterAccount.syncTradingAccount();
+        bitgetAccount.syncTradingAccount();
       },
       checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
         if (!venues.includes('binance')) return;
@@ -853,6 +933,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
     otherAddresses: () => [
       ...asterWallets,
+      ...nativeAsterWallets(),
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
       ...(apyxRef?.walletAddresses() ?? []),
     ],
@@ -862,6 +943,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
         if (account.user.toLowerCase() === address) return ` ASTER 账户「${name}」的账户地址`;
         if (account.signer.toLowerCase() === address) return ` ASTER 账户「${name}」的 API 钱包`;
       }
+      if (nativeAsterWallets().some(wallet => wallet.toLowerCase() === address)) return '原生跨所的 Aster 账户或其 API 钱包';
       if (mev.operatorAddress()?.toLowerCase() === address) return ' MEV 热钱包';
       if (apyxRef?.walletAddresses().some(a => a.toLowerCase() === address)) return ' Apyx 钱包';
       return null;
@@ -882,7 +964,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     variationalFetch: varFetch,
     variationalSession,
     hyperliquidMarket,
-    connectors: [...(oil?.connectors ?? []), varConnector, hlConnector],
+    venueMarkets,
+    connectors: [...(oil?.connectors ?? []), varConnector, hlConnector, asterConnector, bitgetConnector],
     accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('mainnet') as unknown as {
       venue: Venue; environment: AccountBinding['environment']; account_id: string; account_mode: AccountBinding['accountMode']; credential_version: number;
     }[]).map(row => ({
@@ -899,6 +982,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
     ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
     variationalFetch: varFetch,
     hyperliquidMarket,
+    venueMarkets,
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
   });
@@ -950,12 +1034,16 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
             refreshNow: variationalSession.refreshNow, remove: variationalSession.remove,
           },
           hyperliquid: { view: hyperliquidAccount.view, update: hyperliquidAccount.update, remove: hyperliquidAccount.remove },
+          venueAccounts: {
+            aster: { view: asterAccount.view, update: asterAccount.update, remove: asterAccount.remove },
+            bitget: { view: bitgetAccount.view, update: bitgetAccount.update, remove: bitgetAccount.remove },
+          },
           nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails, funding: nativeFunding,
           markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
         }),
       ),
       variationalSession: declareExecutorModule('executor', { run: 'required', beginStop: 'required' },
-        variationalSessionModule({ loop: variationalSession.loop, stop: () => { variationalSession.stop(); hyperliquidAccount.stop(); } }, moduleLog)),
+        variationalSessionModule({ loop: variationalSession.loop, stop: () => { variationalSession.stop(); hyperliquidAccount.stop(); asterAccount.stop(); bitgetAccount.stop(); } }, moduleLog)),
       monitor: declareExecutorModule('executor', {
         http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
         run: when(monitor), beginStop: when(monitor),
@@ -1049,6 +1137,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, connect
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
       rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(), hyperliquidRegistered: () => hyperliquidRow() !== undefined,
+        asterRegistered: () => venueRow('aster') !== undefined, bitgetRegistered: () => venueRow('bitget') !== undefined,
         // The DEX service's private live-keys.json is intentionally not read here; that check reports unknown.
         ...(dex ? { scalpView: async (signal?: AbortSignal) => {
           const answer = await dex.forward.page({ method: 'GET', path: 'scalp', query: [], noFetch: true }, signal);
